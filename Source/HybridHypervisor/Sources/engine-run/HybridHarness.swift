@@ -384,6 +384,10 @@ final class HybridHarness {
                 FileHandle.standardError.write(
                     Data("engine stop: \(String(cString: engine_error_text(handle)))\n".utf8))
                 return 2
+            case ENGINE_RUN_TCG:
+                FileHandle.standardError.write(
+                    Data("engine asked for TCG after part 0 filled\n".utf8))
+                return 10
             default:
                 FileHandle.standardError.write(Data("guest halted for good\n".utf8))
                 return 7

@@ -454,7 +454,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSMutableArray *items=[NSMutableArray new];
         // SDL device selection is currently next-start only. Keep it in Sound
         // settings, not among controls that imply a live device change.
-        for(NSString *child in @[@"GuestApps",@"GuestCPU",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"])
+        NSArray *deviceItems=self.machine.windowsGuest?
+            @[@"GuestCPU",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestControls"]:
+            @[@"GuestApps",@"GuestCPU",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
+        for(NSString *child in deviceItems)
             [items addObject:[self toolbar:toolbar itemForItemIdentifier:child willBeInsertedIntoToolbar:NO]];
         group.subitems=items;
         if(@available(macOS 26.0,*))return group;
@@ -754,8 +757,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     session.repairRequested=YES;session.explicitRepair=YES;[session refreshGuestStatus];return YES;
 }
 - (BOOL)launch:(NSError **)error {
+    BOOL windowsGuest=self.machine.windowsGuest;
     NSString *installer=self.machine.configuration[@"InstallerMedia"];
-    if(installer.length) {
+    if(!windowsGuest&&installer.length) {
         NSURL *URL=[self.machine.configuration[@"InstallerMediaShared"] boolValue]?
             [NSURL fileURLWithPath:installer]:[self.machine.URL URLByAppendingPathComponent:installer];
         if(![VIMInstallerAssembly validatePreparedMedia:URL guest:self.machine.guest error:error])return NO;
@@ -776,14 +780,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Explicit development qualification of recovery/update environments that
     // do not contain the installed system's graphics support. This never edits
     // the VM receipt or discards its verified graphics transaction.
-    BOOL installerDisplay=self.machine.requiresInstallerDisplayForBoot||
+    BOOL installerDisplay=windowsGuest||self.machine.requiresInstallerDisplayForBoot||
         [NSProcessInfo.processInfo.arguments containsObject:@"--installer-display"];
-    BOOL openGLSVGA=self.machine.preMetalGuest&&
+    BOOL openGLSVGA=!windowsGuest&&self.machine.preMetalGuest&&
         [self.machine.configuration[@"LegacyDisplayAdapter"] isEqual:@"vmware"]&&
         !self.machine.requiresStandardVGAForUpdate;
     BOOL openGLDirectDisplay=openGLSVGA&&self.machine.passthroughOpenGLEnabled;
     NSString *qemu=[root stringByAppendingPathComponent:installerDisplay?
         @"artifacts/host-arm64/qemu-arm64-app-installer":@"artifacts/host-arm64/qemu-arm64-alternate-lookup-v2"];
+    if(windowsGuest&&appleSilicon&&root.length) {
+        NSString *windowsQEMU=[root stringByAppendingPathComponent:@"Build/QEMU-arm64/qemu-system-x86_64"];
+        if([NSFileManager.defaultManager isExecutableFileAtPath:windowsQEMU])qemu=windowsQEMU;
+    }
     NSString *helper=[root stringByAppendingPathComponent:@"artifacts/host-arm64/apple-gfx-helper-app"];
     NSString *donor=[root stringByAppendingPathComponent:@"artifacts/host-arm64/donor-v2/Out/System/Library/Frameworks/ParavirtualizedGraphics.framework/Versions/A/ParavirtualizedGraphics"];
     NSString *bios=[root stringByAppendingPathComponent:@"vendor/qemu/pc-bios"];
@@ -1063,9 +1071,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(fd>=0)close(fd);
         if(!valid){if(error)*error=VIMSessionError(@"--guest-efi requires an absolute path to a regular GPT EFI disk image. The VM’s firmware was not changed.");[self cleanUp];return NO;}
     }
-    for(NSString *file in @[firmwareCode,efiOverride?:firmwareEFI])if(![NSFileManager.defaultManager fileExistsAtPath:file]) {
-        if(error)*error=VIMSessionError(VIMLocalized(@"session.this-app-is-missing-its-firmware-rebuild-or-reinstall-the", @"This app is missing its firmware. Rebuild or reinstall the complete app."));
-        [self cleanUp];return NO;
+    if(!windowsGuest) {
+        for(NSString *file in @[firmwareCode,efiOverride?:firmwareEFI])if(![NSFileManager.defaultManager fileExistsAtPath:file]) {
+            if(error)*error=VIMSessionError(VIMLocalized(@"session.this-app-is-missing-its-firmware-rebuild-or-reinstall-the", @"This app is missing its firmware. Rebuild or reinstall the complete app."));
+            [self cleanUp];return NO;
+        }
     }
     NSString *(^path)(NSString *)=^NSString *(NSString *key){
         if([key isEqual:@"Firmware"])return VIMOptionPath(packageResearchFirmware?
@@ -1165,7 +1175,73 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         xhciDevice=[xhciDevice stringByAppendingString:@",msi=on,msix=off,conditional-intr-mapping=on"];
     // Only the early AppleUSBXHCI stack needs a low BAR and bulk-ring help.
     if(earlyAppleXHCI)xhciDevice=[xhciDevice stringByAppendingString:@",x-bar-32bit=on,x-bulk-event-data=on"];
-    NSMutableArray *baseArguments=[NSMutableArray arrayWithArray:@[@"-name",VIMOptionPath(self.machine.name),@"-L",bios,@"-machine",@"q35,i8042=off",@"-accel",(appleSilicon||emulation)?@"tcg,thread=multi":@"hvf",
+    NSString *audioInput=VIMAudioSelection(config,YES);
+    if(![audioInput isEqual:@"disabled"]&&
+       [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]!=AVAuthorizationStatusAuthorized)
+        audioInput=@"disabled";
+    NSMutableDictionary<NSNumber *,NSString *> *unavailableImages=[NSMutableDictionary new];
+    NSMutableArray *baseArguments=nil;
+    if(windowsGuest) {
+        // SeaBIOS + standard VGA via vim-display + Hybrid Hypervisor (or TCG fallback).
+        // Windows client editions enforce a 2-socket limit; expose 1 socket x N cores.
+        baseArguments=[NSMutableArray arrayWithArray:@[
+            @"-name",VIMOptionPath(self.machine.name),
+            @"-L",bios,
+            @"-machine",@"pc,hpet=on",
+            @"-accel",(appleSilicon||emulation)?@"tcg,thread=multi":@"hvf",
+            @"-cpu",cpu,
+            @"-smp",[NSString stringWithFormat:@"%lu,sockets=1,cores=%lu,threads=1",(unsigned long)effectiveCPU,(unsigned long)effectiveCPU],
+            @"-m",memory,
+            @"-rtc",@"base=localtime",
+            @"-nodefaults",
+            @"-vga",@"std",
+            @"-display",@"none",
+            @"-usb",
+            @"-device",@"usb-kbd,id=keyboard",
+            @"-device",@"usb-tablet,id=tablet",
+            @"-device",@"qemu-xhci,id=xhci",
+            @"-device",@"ahci,id=ahci0",
+            @"-drive",[NSString stringWithFormat:@"id=system,if=none,format=qcow2,file=%@",path(@"Disk")],
+            @"-device",@"ide-hd,id=system-disk,bus=ahci0.0,drive=system,bootindex=2",
+            @"-device",[NSString stringWithFormat:@"%@,id=ethernet,netdev=net0,mac=%@",
+                VIMNetworkDeviceModel(self.machine.guest,config),mac],
+            @"-netdev",network,
+            @"-qmp",[NSString stringWithFormat:@"unix:%@,server=on,wait=off",qmp],
+            @"-monitor",@"none",
+            @"-action",@"reboot=shutdown"]];
+        if(!config[@"AudioEnabled"]||[config[@"AudioEnabled"] boolValue]) {
+            NSMutableString *audio=[NSMutableString stringWithString:@"sdl,id=audio0"];
+            [audio appendFormat:@",out.frequency=%lu",(unsigned long)VIMHostOutputSampleRate(VIMAudioSelection(config,NO))];
+            [audio appendFormat:@",in.frequency=%lu",(unsigned long)VIMHostInputSampleRate(audioInput)];
+            if([audioInput isEqual:@"disabled"])[audio appendString:@",in.voices=0"];
+            if([VIMAudioSelection(config,NO) isEqual:@"disabled"])[audio appendString:@",out.voices=0"];
+            [baseArguments addObjectsFromArray:@[@"-audiodev",audio]];
+            // Vista's in-box HDA driver lacks MSI and is unreliable here; use USB audio.
+            if([self.machine.guest isEqual:@"vista"])
+                [baseArguments addObjectsFromArray:@[@"-device",@"usb-audio,audiodev=audio0,multi=off"]];
+            else
+                [baseArguments addObjectsFromArray:@[@"-device",@"intel-hda,id=hda",@"-device",@"hda-duplex,bus=hda.0,audiodev=audio0"]];
+        }
+        if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])[baseArguments addObject:@"-S"];
+        NSString *optical=config[@"OpticalMedia"];
+        NSError *opticalFailure=nil;
+        NSString *opticalFormat=optical.length?VIMOpticalImageFormat(optical,&opticalFailure):nil;
+        if(optical.length&&!opticalFormat) {
+            if([opticalFailure.domain isEqual:NSPOSIXErrorDomain]&&(opticalFailure.code==ENOENT||opticalFailure.code==ENOTDIR)) {
+                unavailableImages[@0]=optical;optical=nil;
+            } else {
+                if(error)*error=VIMFriendlyDiscImageError(optical,opticalFailure);
+                [self cleanUp];return NO;
+            }
+        }
+        NSString *opticalDrive=optical.length?[NSString stringWithFormat:@"id=cdrom,if=none,media=cdrom,format=raw,readonly=on,file=%@",VIMOptionPath(optical)]:@"id=cdrom,if=none,media=cdrom,readonly=on";
+        [baseArguments addObjectsFromArray:@[@"-drive",opticalDrive,@"-device",@"ide-cd,id=cdrom-device,bus=ide.1,unit=0,drive=cdrom,bootindex=1"]];
+        self.insertedMediaPath=optical?:@"";self.insertedMediaFormat=opticalFormat;
+        self.additionalMedia=[NSMutableDictionary new];
+        self.imageDevices=[NSMutableSet new];
+        self.task.arguments=baseArguments;
+    } else {
+    baseArguments=[NSMutableArray arrayWithArray:@[@"-name",VIMOptionPath(self.machine.name),@"-L",bios,@"-machine",@"q35,i8042=off",@"-accel",(appleSilicon||emulation)?@"tcg,thread=multi":@"hvf",
         // v1 does not implement reliable S3/S4 resume. Do not advertise these
         // states to macOS in the first place; pmset sleep=0 remains a second
         // safeguard, rather than the sole defense against an idle timer.
@@ -1246,10 +1322,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Do not let a pending host microphone permission prevent even QMP from
     // starting. The existing Microphone settings action can grant access for
     // a subsequent boot; retain the user's saved routing and enable playback.
-    NSString *audioInput=VIMAudioSelection(config,YES);
-    if(![audioInput isEqual:@"disabled"]&&
-       [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]!=AVAuthorizationStatusAuthorized)
-        audioInput=@"disabled";
     if(!config[@"AudioEnabled"]||[config[@"AudioEnabled"] boolValue]) {
         NSMutableString *audio=[NSMutableString stringWithString:@"sdl,id=audio0"];
         // QEMU otherwise fixes its mixer at 44.1 kHz even on a 48 kHz host.
@@ -1361,7 +1433,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSString *optical=config[@"OpticalMedia"];
     NSError *opticalFailure=nil;
     NSString *opticalFormat=optical.length?VIMOpticalImageFormat(optical,&opticalFailure):nil;
-    NSMutableDictionary<NSNumber *,NSString *> *unavailableImages=[NSMutableDictionary new];
     if(optical.length&&!opticalFormat) {
         // Removable media can disappear when a library moves to another Mac.
         // Boot with an empty drive and forget the unavailable optional image
@@ -1463,17 +1534,31 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 @"ide-cd,bus=ide.2,unit=0,drive=installer,bootindex=3"]];
         self.task.arguments=arguments;
     }
-    NSMutableDictionary *environment=[NSProcessInfo.processInfo.environment mutableCopy];
-    // The VM preference, not a leftover research-shell variable, owns the
-    // backend. Keep optional experimental modes and diagnostic polling off.
-    for(NSString *key in environment.allKeys)
-        if([key hasPrefix:@"LC_HVDBT"]||[key hasPrefix:@"ENGINE_"]||
-           [key isEqual:@"VIM_HYBRID_WATCHDOG"])[environment removeObjectForKey:key];
-    [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
-    environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
-    [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] CPU backend: %@\n",
-        emulation?@"Emulation (TCG)":appleSilicon?@"Hybrid Hypervisor (TCG fallback)":@"Native Hypervisor"] dataUsingEncoding:NSUTF8StringEncoding]];
-    if(headlessOpenGL) {
+    }
+    {
+        NSMutableDictionary *environment=[NSProcessInfo.processInfo.environment mutableCopy];
+        // The VM preference, not a leftover research-shell variable, owns the
+        // backend. Keep optional experimental modes and diagnostic polling off.
+        for(NSString *key in environment.allKeys)
+            if([key hasPrefix:@"LC_HVDBT"]||[key hasPrefix:@"ENGINE_"]||
+               [key isEqual:@"VIM_HYBRID_WATCHDOG"])[environment removeObjectForKey:key];
+        [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
+        environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
+        [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] CPU backend: %@\n",
+            emulation?@"Emulation (TCG)":appleSilicon?@"Hybrid Hypervisor (TCG fallback)":@"Native Hypervisor"] dataUsingEncoding:NSUTF8StringEncoding]];
+        if(windowsGuest) {
+            for(NSString *key in environment.allKeys)
+                if([key hasPrefix:@"PVG_"])[environment removeObjectForKey:key];
+            [environment removeObjectForKey:@"DYLD_INSERT_LIBRARIES"];
+            [environment removeObjectForKey:@"VIM_AUDIO_OUTPUT_DEVICE"];
+            [environment removeObjectForKey:@"VIM_AUDIO_INPUT_DEVICE"];
+            environment[@"VIM_INPUT_BACKPRESSURE"]=@"1";
+            environment[@"VIM_INSTALLER_DISPLAY_SOCKET"]=self.displayConnection.socketPath;
+            environment[@"VIM_DISPLAY_EVENT_DRIVEN"]=@"1";
+            environment[@"VIM_DISPLAY_REFRESH_MS"]=@"16";
+            self.task.environment=environment;
+        } else {
+        if(headlessOpenGL) {
         if(![NSFileManager.defaultManager isReadableFileAtPath:inprocessLibrary]) {
             if(error)*error=VIMSessionError(VIMLocalized(@"vimsession.the-passthroughopengl-command-executor-is-missing", @"The PassthroughOpenGL command executor is missing."));
             [self cleanUp];return NO;
@@ -1558,6 +1643,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [environment removeObjectForKey:key];
     BOOL referenceTCG=VIMApplyTCGReferenceEnvironment(environment,appleSilicon,emulation,NSProcessInfo.processInfo.arguments);
     self.task.environment=environment;
+    if(referenceTCG)[self.log writeData:[@"\n[Virtual Intel Mac] Development TCG control: optional CPU fast paths disabled; graphics unchanged.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+    }
     if(![self.machine prepareUpdaterDisplayForBoot:error]){[self cleanUp];return NO;}
     NSString *logPath=[self.machine.URL.path stringByAppendingPathComponent:@"State/session.log"];
     if(![NSFileManager.defaultManager fileExistsAtPath:logPath]) [NSFileManager.defaultManager createFileAtPath:logPath contents:nil attributes:nil];
@@ -1565,7 +1653,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!self.log) { if(error)*error=VIMSessionError(VIMLocalized(@"session.could-not-open-the-vm-session-log", @"Could not open the VM session log."));[self cleanUp];return NO; }
     [self.log seekToEndOfFile];self.task.standardOutput=self.log;self.task.standardError=self.log;
     [self.log writeData:[@"\n[Virtual Intel Mac] Memory ordering: normal runtime barriers\n" dataUsingEncoding:NSUTF8StringEncoding]];
-    if(referenceTCG)[self.log writeData:[@"\n[Virtual Intel Mac] Development TCG control: optional CPU fast paths disabled; graphics unchanged.\n" dataUsingEncoding:NSUTF8StringEncoding]];
     [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] %@ runtime: %@\n",
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
@@ -2447,6 +2534,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }];
 }
 - (void)refreshGuestStatus {
+    if(self.machine.windowsGuest) {
+        self.guestStatus.stringValue=VIMLocalized(@"session.running", @"Running");
+        return;
+    }
     if(self.guestPending||self.preparing||self.shutdownRequested||self.relaunchForGraphics||!self.task.running)return;
     if(self.diagnosticPending||self.clipboardPending||self.bootPolicyPending) {
         // A one-shot status timer may fire during a diagnostic command. Keep
@@ -3457,7 +3548,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self refreshAudioChoices];return;
     }
     if([kind isEqual:@"Keyboard"]) {
-        NSArray *shortcuts=@[@[@"Command–Option–Escape",@[@"meta_l",@"alt",@"esc"]],
+        NSArray *shortcuts=self.machine.windowsGuest?
+            @[@[@"Ctrl–Alt–Delete",@[@"ctrl",@"alt",@"delete"]],
+              @[@"Ctrl–Shift–Esc (Task Manager)",@[@"ctrl",@"shift",@"esc"]],
+              @[@"Windows Key",@[@"meta_l"]],
+              @[@"Alt–Tab",@[@"alt",@"tab"]],
+              @[@"Alt–F4",@[@"alt",@"f4"]],
+              @[@"Win–D (Desktop)",@[@"meta_l",@"d"]],
+              @[@"Win–R (Run)",@[@"meta_l",@"r"]],
+              @[@"Win–E (Explorer)",@[@"meta_l",@"e"]]]:
+            @[@[@"Command–Option–Escape",@[@"meta_l",@"alt",@"esc"]],
             @[@"Command–Tab",@[@"meta_l",@"tab"]],@[@"Command–Space",@[@"meta_l",@"spc"]],
             @[@"Control–Command–Q",@[@"ctrl",@"meta_l",@"q"]],@[VIMLocalized(@"session.control-up-arrow", @"Control–Up Arrow"),@[@"ctrl",@"up"]],
             @[VIMLocalized(@"session.control-down-arrow", @"Control–Down Arrow"),@[@"ctrl",@"down"]],@[VIMLocalized(@"session.control-left-arrow", @"Control–Left Arrow"),@[@"ctrl",@"left"]],
@@ -3641,7 +3741,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(error)VIMPresentError(error,self.window);
     }];
 }
-- (BOOL)supportsRetinaDisplay {return VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);}
+- (BOOL)supportsRetinaDisplay {return !self.machine.windowsGuest&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);}
 - (NSString *)displayScalingFilter {return VIMDisplayScalingFilter(self.machine.editableConfiguration);}
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];

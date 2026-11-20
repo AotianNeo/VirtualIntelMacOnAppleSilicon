@@ -3,15 +3,15 @@
 <plist version="1.0"><dict>
     <key>NSRemovableVolumesUsageDescription</key><string>Allow a USB drive you choose to be connected to your virtual Mac instead of this Mac.</string>
     <key>CFBundleDocumentTypes</key><array><dict>
-        <key>CFBundleTypeName</key><string>Virtual Intel Mac</string>
+        <key>CFBundleTypeName</key><string>Virtual Aero Glass Machine</string>
         <key>CFBundleTypeRole</key><string>Editor</string>
         <key>LSHandlerRank</key><string>Owner</string>
-        <key>LSItemContentTypes</key><array><string>com.mac.virtualintelmac.machine</string></array>
+        <key>LSItemContentTypes</key><array><string>com.hongyus.virtualaeroglass.machine</string></array>
         <key>LSTypeIsPackage</key><true/>
     </dict></array>
     <key>UTExportedTypeDeclarations</key><array><dict>
-        <key>UTTypeIdentifier</key><string>com.mac.virtualintelmac.machine</string>
-        <key>UTTypeDescription</key><string>Virtual Intel Mac</string>
+        <key>UTTypeIdentifier</key><string>com.hongyus.virtualaeroglass.machine</string>
+        <key>UTTypeDescription</key><string>Virtual Aero Glass Machine</string>
         <key>UTTypeConformsTo</key><array><string>com.apple.package</string></array>
         <key>UTTypeTagSpecification</key><dict>
             <key>public.filename-extension</key><array><string>vintelmac</string></array>

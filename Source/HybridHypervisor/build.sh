@@ -26,7 +26,7 @@ xcrun ld -arch arm64 -preload -e _mon_init -no_uuid -pagezero_size 0 \
     echo '};'
     echo 'const unsigned char *engine_monitor_macho_ptr(void) { return blob; }'
     echo 'long engine_monitor_macho_size(void) { return sizeof blob; }'
-    for sym in mon_init mon_vectors mon_enter_guest; do
+    for sym in mon_init mon_vectors mon_enter_guest mon_redirect_entry; do
         addr=$(nm "$out/monitor.macho" | awk -v s="_$sym" '$3 == s { print $1 }')
         echo "const unsigned long long engine_sym_$sym = 0x$addr;"
     done
@@ -42,7 +42,7 @@ cd "$here"
 swift_flags=(--build-system native --triple arm64-apple-macosx11.0
     -Xswiftc -target -Xswiftc arm64-apple-macosx11.0 -Xcc -mmacosx-version-min=11.0)
 if [[ -z "$library_only" ]]; then
-    xcrun swift build "${swift_flags[@]}" -c "$config" --product engine-run
+    xcrun swift build "${swift_flags[@]}" --disable-sandbox -c "$config" --product engine-run
     codesign --force --sign - --entitlements "$here/Engine.entitlements" "$here/.build/$config/engine-run"
 fi
-xcrun swift build "${swift_flags[@]}" -c "$config" --product Engine
+xcrun swift build "${swift_flags[@]}" --disable-sandbox -c "$config" --product Engine

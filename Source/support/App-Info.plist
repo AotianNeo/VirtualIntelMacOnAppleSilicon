@@ -2,15 +2,15 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleDocumentTypes</key><array><dict>
-<key>CFBundleTypeName</key><string>Virtual Intel Mac</string>
+<key>CFBundleTypeName</key><string>Virtual Aero Glass Machine</string>
 <key>CFBundleTypeRole</key><string>Editor</string>
 <key>LSHandlerRank</key><string>Owner</string>
-<key>LSItemContentTypes</key><array><string>com.mac.virtualintelmac.machine</string></array>
+<key>LSItemContentTypes</key><array><string>com.hongyus.virtualaeroglass.machine</string></array>
 <key>LSTypeIsPackage</key><true/>
 </dict></array>
 <key>UTExportedTypeDeclarations</key><array><dict>
-<key>UTTypeIdentifier</key><string>com.mac.virtualintelmac.machine</string>
-<key>UTTypeDescription</key><string>Virtual Intel Mac</string>
+<key>UTTypeIdentifier</key><string>com.hongyus.virtualaeroglass.machine</string>
+<key>UTTypeDescription</key><string>Virtual Aero Glass Machine</string>
 <key>UTTypeConformsTo</key><array><string>com.apple.package</string></array>
 <key>UTTypeTagSpecification</key><dict>
 <key>public.filename-extension</key><array><string>vintelmac</string></array>

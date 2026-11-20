@@ -54,6 +54,9 @@ public enum RunOutcome: Equatable, Sendable {
     case halted(rax: UInt64)
     case exited(code: Int32)
     case fallback(rip: UInt64)
+    /// This vCPU must finish on the host's TCG: part 0 cannot be reset while its peers run. The state
+    /// returned by the engine is at "rip", and QEMU keeps the vCPU there until a VM reset.
+    case tcg(rip: UInt64)
 }
 
 /// Who is in the code cache. Resetting it needs them all out, each at an x86 boundary or out of the engine, and none back in until it is done.
@@ -63,15 +66,17 @@ final class CodeCacheGate: @unchecked Sendable {
     var flushing = false
     var engines: [Engine] = []
 
-    func enter() {
+    func enter(_ engine: Engine) {
         condition.lock()
         while flushing { condition.wait() }
+        engine.inGate = true
         inside += 1
         condition.unlock()
     }
 
-    func leave() {
+    func leave(_ engine: Engine) {
         condition.lock()
+        engine.inGate = false
         inside -= 1
         condition.broadcast()
         condition.unlock()
@@ -82,6 +87,10 @@ final class CodeCacheGate: @unchecked Sendable {
 public final class Engine {
     public let options: EngineOptions
     public let cpuIndex: UInt32
+    /// Part 0's opt-in structural fallback: leave a vCPU that cannot translate on the host's TCG
+    /// instead of making every peer leave the code cache for a global reset. QEMU's hybrid mode
+    /// gets it by default; other hosts turn it on with ENGINE_RUN_TCG=1. ENGINE_RUN_TCG=0 disables it.
+    private let tcgFallbackOnPart0Full: Bool
     private let translatorLock: TranslationLock
     private let gate: CodeCacheGate
     public let ram: UnsafeMutableRawPointer
@@ -103,6 +112,8 @@ public final class Engine {
     /// One past the highest RAM GPA. Below it there can be holes, which `PI_RAM` tells apart.
     public let ramTop: UInt64
     public var tally: Tally?
+    // Protected by gate.condition: true while this vCPU is counted in gate.inside.
+    fileprivate var inGate = false
     // For stall reports, read from another thread. One word each, written around each exit.
     private nonisolated(unsafe) var inVCPURun = false
     private nonisolated(unsafe) var lastHostCall = 0
@@ -137,6 +148,9 @@ public final class Engine {
         }
         self.options = options
         cpuIndex = 0
+        // With the single-step/IRQ livelock fixed, multi-vCPU global reset completes in milliseconds;
+        // keep permanent per-vCPU TCG exile strictly opt-in (ENGINE_RUN_TCG=1).
+        tcgFallbackOnPart0Full = ProcessInfo.processInfo.environment["ENGINE_RUN_TCG"] == "1"
         translatorLock = try TranslationLock()
         gate = CodeCacheGate()
         let below = options.ramBelow4G
@@ -190,6 +204,14 @@ public final class Engine {
         config.retain_shared_dead = environment["LC_HVDBT_RETAIN_SHARED_DEAD"] == "1"
         config.profile_compile_inputs = environment["LC_HVDBT_PROFILE_COMPILE_INPUTS"] == "1"
         config.page_rep = environment["LC_HVDBT_PAGE_REP"] == "1"
+        // Experimental: copy a view's full part 1 chunks to congruent part 0 slots and continue in a fresh
+        // chunk. Several vCPUs pin the generation each is running and acknowledge two epochs before the old
+        // part 1 chunks are cleared; a timeout leaves them RETIRED and falls back to the global reset.
+        config.p0_spill = environment["ENGINE_P0_SPILL"] == "1"
+        config.share_user_pfn = options.hybrid
+            ? environment["ENGINE_SHARE_PFN"] != "0"
+            : environment["ENGINE_SHARE_PFN"] == "1"
+        config.p1_proactive_evict = environment["ENGINE_P1_EVICT"] != "0"
         config.no_return_prediction = options.hybrid && environment["LC_HVDBT_NO_RETURN_PREDICTION"] == "1"
         config.all_flags_live = options.hybrid && environment["LC_HVDBT_ALL_FLAGS"] == "1"
         config.keep_kernel_tables = !options.hybrid || environment["LC_HVDBT_KEEP_KPTI"] == "1"
@@ -211,6 +233,7 @@ public final class Engine {
     public init(secondaryOf first: Engine, index: UInt32) throws {
         options = first.options
         cpuIndex = index
+        tcgFallbackOnPart0Full = first.tcgFallbackOnPart0Full
         translatorLock = first.translatorLock
         gate = first.gate
         ram = first.ram
@@ -235,27 +258,117 @@ public final class Engine {
     private func resetCodeCacheWithOthersOut() {
         gate.condition.lock()
         if gate.flushing { // another vCPU got here first: this one counts as out
+            inGate = false
             gate.inside -= 1
             gate.condition.broadcast()
             while gate.flushing { gate.condition.wait() }
+            inGate = true
             gate.inside += 1
             gate.condition.unlock()
             return
         }
         gate.flushing = true
+        FileHandle.standardError.write(Data("RESET start inside \(gate.inside)\n".utf8))
+        var waits = 0
         while gate.inside > 1 {
-            for engine in gate.engines where engine !== self { engine.requestBoundary() }
+            for engine in gate.engines where engine !== self && engine.inGate {
+                if waits == 0 {
+                    engine.requestBoundary()
+                } else {
+                    if engine.ctx.pointee.stop_requested == 0 {
+                        engine_ctx_set_stop(engine.ctx)
+                    }
+                    // Do not hammer hv_vcpus_exit while a vCPU is already single-stepping toward
+                    // a boundary; only re-kick periodically if it is still unstepped in hv_vcpu_run.
+                    if engine.inVCPURun && engine.ctx.pointee.stepping == 0 && waits % 5 == 0 {
+                        engine.interruptRequested()
+                    }
+                }
+            }
+            waits += 1
+            if waits % 1000 == 0 {
+                var line = "RESET wait \(waits) inside \(gate.inside)"
+                for e in gate.engines where e !== self && e.inGate {
+                    line += " cpu\(e.cpuIndex):stop\(e.ctx.pointee.stop_requested):step\(e.ctx.pointee.stepping):run\(e.inVCPURun):hc\(e.lastHostCall)"
+                }
+                FileHandle.standardError.write(Data((line + "\n").utf8))
+            }
             gate.condition.wait(until: Date(timeIntervalSinceNow: 0.001))
         }
+        FileHandle.standardError.write(Data("RESET done waits \(waits) inside \(gate.inside)\n".utf8))
         gate.condition.unlock()
         translatorLock.lock()
-        if tr_needs_flush() { tr_flush_parked(false) }
+        // The caller came here because the translating view needed room, not necessarily because the whole pool
+        // was empty: another view may still hold a chunk with room. Reset unconditionally now that the others
+        // are out. Part 0 hard full or past its soft watermark needs a full reset, because a private reset keeps
+        // part 0's cursor and the same watermark would fire again on the next translation.
+        tr_flush_parked(tr_needs_full_reset())
         for engine in gate.engines { engine.ctx.pointee.tr_flushed = 1 }
         translatorLock.unlock()
         gate.condition.lock()
         gate.flushing = false
         gate.condition.broadcast()
         gate.condition.unlock()
+    }
+
+    /// Part 0 is past the point where an ordinary translation can continue (hard full, or the P0
+    /// soft watermark that keeps the metadata reserve), and its reset needs every peer out of the
+    /// cache. With the host's TCG hand-off allowed this vCPU leaves instead; only a host without it
+    /// takes the global reset. Caller holds the translator lock, and the scoped release below frees
+    /// it before .tcg reaches QEMU. Reads the same predicate as the reset paths in hostCall.
+    private var part0NeedsTCG: Bool {
+        tcgFallbackOnPart0Full && tr_needs_full_reset()
+    }
+
+    /// The translator needs part 0 reset with every peer out, and that is the wait this VM cannot
+    /// make. Leave this vCPU to the host's TCG at the instruction the translation was for; the other
+    /// vCPUs keep every translated block they already have. Nothing was published for this block.
+    /// The caller holds translatorLock; hostCall's scoped defer releases it before .tcg reaches QEMU.
+    /// That is the transition invariant: TCG's exclusive work may stop the peers, and any peer that
+    /// needs the translator lock at its boundary must find it free.
+    private func fallBackToTCG(rip: UInt64, why: String) -> RunOutcome {
+        boundaryRIP = rip
+        engine_ctx_spill_set_resume(ctx, rip)
+        // The vCPU stopped inside this host call. Leave the redirect a spill publisher uses so a later
+        // run (after a VM reset) enters mon_redirect_entry and translates the then-current rip instead
+        // of resuming the half-finished call.
+        engine_ctx_spill_set_redirect(ctx, rip)
+        FileHandle.standardError.write(Data("tcg-fallback: vCPU \(cpuIndex) at rip \(hex(rip)): \(why)\n".utf8))
+        return .tcg(rip: rip)
+    }
+
+    /// Completes a published part 0 spill: wait for E1, poison the old entries under the lock, wait for E2,
+    /// then clear the old part 1 chunks. The translator lock is never held across a wait. Returns false when
+    /// either wait times out or another reset canceled the flight; the caller then falls back to the reset.
+    private func completePendingSpill() -> Bool {
+        let w1 = tr_spill_wait(UInt32(TR_SPILL_PHASE_PIN), 300)
+        FileHandle.standardError.write(Data("spill wait1 \(w1)\n".utf8))
+        if w1 == 0 {
+            translatorLock.lock()
+            tr_spill_abandon()
+            translatorLock.unlock()
+            return false
+        }
+        translatorLock.lock()
+        let poisoned = tr_spill_poison()
+        translatorLock.unlock()
+        // Poisoning emptied the view's lookups, so any vCPU still in an old block can leave at this
+        // boundary and be translated into the copied part 0 code. A vCPU that reached the monitor
+        // during the first phase must pass one more entry before the old chunks may be cleared.
+        for engine in gate.engines where engine !== self { engine.requestBoundary() }
+        let w2 = tr_spill_wait(UInt32(TR_SPILL_PHASE_POISON), 300)
+        FileHandle.standardError.write(Data("spill wait2 \(w2) poisoned \(poisoned)\n".utf8))
+        if !poisoned || w2 == 0 {
+            translatorLock.lock()
+            tr_spill_abandon()
+            translatorLock.unlock()
+            return false
+        }
+        translatorLock.lock()
+        let reclaimed = tr_spill_reclaim()
+        if !reclaimed { tr_spill_abandon() }
+        translatorLock.unlock()
+        return reclaimed
     }
 
     /// On the first vCPU, before any vCPU runs: how many this VM will have.
@@ -382,6 +495,15 @@ public final class Engine {
         ctx.pointee.apic_id = cpuIndex << 24
         ctx.pointee.ram_size = ramTop
         ctx.pointee.hybrid = options.hybrid ? 1 : 0
+        // A spill publisher may pre-acknowledge this vCPU before it is created or started. The
+        // resume rip stays ~0 until run()/setState records one; the first entry then runs mon_init,
+        // which translates whatever entry the host configured, so a pending gate is harmless.
+        ctx.pointee.spill_gate = 0
+        ctx.pointee.spill_in_engine = 0
+        ctx.pointee.spill_parked = 0
+        ctx.pointee.spill_redirects = 0
+        ctx.pointee.spill_boundary_redirects = 0
+        ctx.pointee.spill_resume_rip = ~0
         let environment = ProcessInfo.processInfo.environment
         ctx.pointee.profile_mmu_observations = latencyTracing || environment["LC_HVDBT_MMU_OBSERVATIONS"] == "1" ? 1 : 0
         ctx.pointee.keeper_inactive_guard = environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] == "1" ? 1 : 0
@@ -415,6 +537,9 @@ public final class Engine {
     /// Starts the x86 CPU at `rip`. The caller filled registers in `ctx` and page tables in RAM.
     public func run(entry rip: UInt64) throws -> RunOutcome {
         ctx.pointee.req_a.0 = rip
+        // Before the first entry, so a spill publisher that finds this vCPU outside hv_vcpu_run can
+        // acknowledge it and still know the rip its next (mon_init) entry starts from.
+        engine_ctx_spill_set_resume(ctx, rip)
         if let seconds = ProcessInfo.processInfo.environment["ENGINE_WATCHDOG"].flatMap(Double.init) {
             let target = vcpu
             Thread.detachNewThread { [weak self] in
@@ -428,6 +553,10 @@ public final class Engine {
         try hvCheck("set cpsr") { hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x3C5) }
         return try runLoop()
     }
+
+    /// True once mon_init has entered the guest at least once. A redirect entry may then resume
+    /// through mon_redirect_entry; before that the vCPU still needs the full first-entry setup.
+    private var enteredGuest = false
 
     // For the tally: ticks inside hv_vcpu_run, and per host call their number and the ticks from the exit to the end of handling.
     var ticksInVCPU: UInt64 = 0
@@ -448,19 +577,51 @@ public final class Engine {
         translatorWaitTicks &+= mach_absolute_time() &- start
     }
 
+    /// Transition diagnostic: true when no thread holds the translator lock. A vCPU that leaves the
+    /// engine for TCG must be outside every translating host call: TCG's next exclusive work stops its
+    /// peers and waits for them to call cpu_exec_end, so a peer blocked on this lock would deadlock the
+    /// whole VM. Uses try-lock so a leak is reported rather than waited on.
+    func translatorLockIsFree() -> Bool {
+        if translatorLock.tryLock() {
+            translatorLock.unlock()
+            return true
+        }
+        return false
+    }
+
     private func runLoop() throws -> RunOutcome {
         let counted = severalVCPUs
-        if counted { gate.enter() }
-        defer { if counted { gate.leave() } }
+        if counted { gate.enter(self) }
+        engine_ctx_spill_set_in_engine(ctx, true)
+        defer {
+            engine_ctx_spill_set_in_engine(ctx, false)
+            if counted { gate.leave(self) }
+        }
         while true {
             // The hypervisor forgets a pending interrupt at each exit, so the line is held here until the monitor takes it.
+
             if irqLine { hv_vcpu_set_pending_interrupt(vcpu, HV_INTERRUPT_TYPE_IRQ, true) }
+            // A spill may have acknowledged this vCPU while it was out of hv_vcpu_run. Resuming the
+            // translated address would run the generation being reclaimed, so enter through the monitor's
+            // fresh translation of the x86 rip the host recorded instead. A first entry still needs
+            // mon_init's setup; the gate value it consumes is harmless.
+            if engine_ctx_spill_enter(ctx) == UInt32(ENGINE_SPILL_REDIRECT), enteredGuest {
+                if ctx.pointee.spill_resume_rip == ~0 {
+                    throw EngineError.stop("spill redirect with no resume rip")
+                }
+                ctx.pointee.req_r.0 = ctx.pointee.spill_resume_rip
+                ctx.pointee.spill_redirects &+= 1
+                try hvCheck("set spill redirect pc") { hv_vcpu_set_reg(vcpu, HV_REG_PC, engine_sym_mon_redirect_entry) }
+                try hvCheck("set spill redirect cpsr") { hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x3C5) }
+            }
             inVCPURun = true
             let entered = mach_absolute_time()
             let r = hv_vcpu_run(vcpu)
+            engine_ctx_spill_leave(ctx)
             let left = mach_absolute_time()
             ticksInVCPU &+= left &- entered
             inVCPURun = false
+            enteredGuest = true
             if r != HV_SUCCESS { throw EngineError.hypervisor("hv_vcpu_run", r) }
             exitCount += 1
             switch vcpuExit.pointee.reason {
@@ -528,6 +689,7 @@ public final class Engine {
                 // A kick means a device interrupt, a posted vector or a stop request: the monitor sorts out which.
                 hv_vcpu_get_reg(vcpu, HV_REG_PC, &pcAtKick)  // the only live view of a vCPU that stays in the monitor, for the stall report
                 hv_vcpu_get_reg(vcpu, HV_REG_LR, &lrAtKick)
+
                 irqLine = true
                 continue
             case HV_EXIT_REASON_VTIMER_ACTIVATED:
@@ -569,36 +731,111 @@ public final class Engine {
             + "admitted \(t.compile_inputs_admitted) exact \(t.compile_inputs_exact) evictions \(t.compile_inputs_evictions)"
         line += "\npage REP: enabled \(t.page_rep_enabled) (global configuration; repeated), "
             + "this vCPU committed prefixes \(ctx.pointee.stat_rep_page_prefixes) bytes \(ctx.pointee.stat_rep_page_bytes)"
+        if t.spill_enabled != 0 {
+            line += "\npart 0 spill (experimental; global translator counters, repeated): enabled \(t.spill_enabled) "
+                + "chunks \(t.spill_chunks) bytes \(t.spill_bytes) failures \(t.spill_failures) released \(t.spill_released) "
+                + "reclaimed \(t.spill_reclaimed) timeouts \(t.spill_timeouts)"
+            line += "\npart 0 spill entry (this vCPU): preAcknowledged \(t.spill_preacked) redirects \(ctx.pointee.spill_redirects) "
+                + "boundaryRedirects \(ctx.pointee.spill_boundary_redirects)"
+            line += "\npart 0 direct (experimental; same counters): chunks \(t.p0_direct_chunks) "
+                + "declines \(t.p0_direct_declines) released \(t.p0_direct_released)"
+        }
         return line
     }
 
     private func hostCall(_ code: Int) throws -> RunOutcome? {
         let c = ctx
+
         // The translator's tables are one set for the VM. Taken here, in the slow path of a host exit that costs far more.
         let translating = code == Int(HC_TRANSLATE) || code == Int(HC_SMC) || code == Int(HC_VIEW_INVALIDATE_VA) || code == Int(HC_VIEW_FORGET) || code == Int(HC_VIEW_DROP) || code == Int(HC_CALL_TAIL)
         var cacheWasReset = false
-        if code == Int(HC_TRANSLATE) && severalVCPUs {
+        // Ownership of the translator lock across every return from this call. A part 0 fallback
+        // returns .tcg from inside the translating branch below, so a `defer` placed after that
+        // branch would never run and would leave the lock held by a vCPU that is now on TCG.
+        // TCG's next exclusive work then waits for the peers to call cpu_exec_end while a peer
+        // stopping at its next boundary waits for this lock: the frozen-VM deadlock.
+        var translatorLockHeld = false
+        func takeTranslatorLock() {
             lockTranslator()
-            while tr_needs_flush() {
-                translatorLock.unlock()
+            translatorLockHeld = true
+        }
+        func releaseTranslatorLock() {
+            translatorLockHeld = false
+            translatorLock.unlock()
+        }
+        defer { if translatorLockHeld { translatorLock.unlock() } }
+        if code == Int(HC_TRANSLATE) && severalVCPUs {
+            let translateView = Int32(c.pointee.req_a.0)
+            takeTranslatorLock()
+            // A view with no room of its own first tries the generation-pinned spill. The copy is published
+            // under the lock; the two acknowledgement waits run with the lock released.
+            let spill = tr_needs_flush_view(translateView) ? tr_spill_start(translateView, c) : Int32(TR_SPILL_DECLINED)
+            if spill == TR_SPILL_NEEDS_ACK {
+                releaseTranslatorLock()
+                for engine in gate.engines where engine !== self { engine.requestBoundary() }
+                if completePendingSpill() {
+                    takeTranslatorLock()
+                    cacheWasReset = true
+                } else {
+                    // A timed-out spill leaves its RETIRED chunks and part 0 copy alone. If part 0 is
+                    // what cannot continue, this vCPU goes to TCG and its peers keep running; the
+                    // global reset stays the fallback for a spill timeout that was about part 1.
+                    takeTranslatorLock()
+                    if part0NeedsTCG {
+                        return fallBackToTCG(rip: c.pointee.req_a.1, why: "part 0 spill timed out")
+                    }
+                    releaseTranslatorLock()
+                    resetCodeCacheWithOthersOut()
+                    cacheWasReset = true
+                    takeTranslatorLock()
+                }
+            } else if spill == TR_SPILL_DONE {
+                cacheWasReset = true
+            }
+            while tr_needs_flush_view(translateView) {
+                if part0NeedsTCG {
+                    return fallBackToTCG(rip: c.pointee.req_a.1, why: "part 0 cannot continue")
+                }
+                releaseTranslatorLock()
                 resetCodeCacheWithOthersOut()
                 cacheWasReset = true
-                lockTranslator()
+                takeTranslatorLock()
             }
         } else if translating {
             let start = code == Int(HC_VIEW_INVALIDATE_VA) ? mach_absolute_time() : 0
-            lockTranslator()
+            takeTranslatorLock()
             if start != 0 { invalidationWaitTicks &+= mach_absolute_time() &- start }
         }
-        defer { if translating { translatorLock.unlock() } }
         switch code {
         case Int(HC_TRANSLATE):
+
             let view = Int32(c.pointee.req_a.0)
             let rip = c.pointee.req_a.1
             let site = c.pointee.req_a.2
             let kind = Int32(c.pointee.req_a.3)
             let coldBefore = tally != nil ? tr_stats().blocks : 0
-            let result = tr_translate(view, c.pointee.req_a.5, Int32(c.pointee.cpl), c.pointee.compat != 0, rip, c.pointee.req_a.4 != 0)
+            var result = tr_translate(view, c.pointee.req_a.5, Int32(c.pointee.cpl), c.pointee.compat != 0, rip, c.pointee.req_a.4 != 0)
+            if result.needs_reset != 0 {
+                // Part 0 reached its soft limit (or a part 1 race left no chunk) with several vCPUs in the cache.
+                // The translator published nothing. With the fallback on, this vCPU moves to TCG and the
+                // translation is not retried; otherwise take every other vCPU out, flush, and retry.
+                if severalVCPUs {
+                    if tcgFallbackOnPart0Full {
+                        return fallBackToTCG(rip: rip, why: "translator needs a part 0 reset")
+                    }
+                    releaseTranslatorLock()
+                    resetCodeCacheWithOthersOut()
+                    cacheWasReset = true
+                    takeTranslatorLock()
+                } else {
+                    tr_flush_all()
+                    cacheWasReset = true
+                }
+                result = tr_translate(view, c.pointee.req_a.5, Int32(c.pointee.cpl), c.pointee.compat != 0, rip, c.pointee.req_a.4 != 0)
+                if result.needs_reset != 0 {
+                    throw EngineError.stop("code cache refused a translation after a reset")
+                }
+            }
             if let tally, c.pointee.cpl == 3, tr_stats().blocks != coldBefore { tally.coldUserBlock(rip: rip, cr3: c.pointee.req_a.5) }
             if result.fetch_fault_va != 0 {
                 c.pointee.req_r.1 = result.fetch_fault_va + 1
@@ -632,8 +869,8 @@ public final class Engine {
         case Int(HC_YIELD):
             sched_yield()
         case Int(HC_PARK):
-            gate.leave()
-            gate.enter()
+            gate.leave(self)
+            gate.enter(self)
         case Int(HC_CALL_TAIL):
             if !tr_needs_flush() { tr_lookup_tail(c.pointee.req_a.0, c.pointee.req_a.1) }
         case Int(HC_VIEW_FORGET):
@@ -692,9 +929,9 @@ public final class Engine {
             }
             // Asleep it holds nothing in the code cache: it resumes through translate_here. A code cache reset need not wait for this vCPU's next interrupt.
             let asleep = severalVCPUs
-            if asleep { gate.leave() }
+            if asleep { gate.leave(self) }
             let wake = machine.waitForInterrupt(deadlineNanos: deadlineNanos)
-            if asleep { gate.enter() }
+            if asleep { gate.enter(self) }
             // With IF clear, the monitor can keep sleeping in the HLT host-call
             // loop without reaching HC_BOUNDARY. HLT has already completed here.
             if !options.hybrid && machine.shouldStopRun { return .halted(rax: c.pointee.x.0) }
@@ -708,19 +945,31 @@ public final class Engine {
             machine?.apicEOI(vector: UInt8(truncatingIfNeeded: c.pointee.req_a.0))
         case Int(HC_APIC_ICR):
             machine?.apicICR(c.pointee.req_a.0)
+
         case Int(HC_BOUNDARY):
             if !options.hybrid && severalVCPUs && machine?.shouldStopRun != true { // a cache reset keeps this vCPU in the monitor; an explicit machine stop does not
-                gate.leave()
-                gate.enter()
+                gate.leave(self)
+                gate.enter(self)
                 return nil
             }
+            // In hybrid mode exit_check skips HC_IRQ while stopping; clear any latched kick line so
+            // re-entry does not take a spurious virtual IRQ (hvdbt_run re-arms irq_line if needed).
+            if options.hybrid {
+                irqLine = false
+                if vtimerMasked {
+                    vtimerMasked = false
+                    hv_vcpu_set_vtimer_mask(vcpu, false)
+                }
+            }
             boundaryRIP = c.pointee.req_a.0
+            engine_ctx_spill_set_resume(c, boundaryRIP)
             tally?.boundary(rip: boundaryRIP, cpl: c.pointee.cpl, cr3: c.pointee.cr3)
             return .boundary(rip: boundaryRIP)
         case Int(HC_NOTE):
             tally?.processNote()
         case Int(HC_FALLBACK):
             boundaryRIP = c.pointee.req_a.1
+            engine_ctx_spill_set_resume(c, boundaryRIP)
             fallbackCount += 1
             if let tally {
                 tally.fallback(
@@ -752,6 +1001,9 @@ public final class Engine {
                 c.pointee.req_r.0 = ~0
             }
         case Int(HC_STOP):
+            // The stop is final for most reasons, but keep a resume rip: a halted vCPU that is entered
+            // again re-runs the hlt rather than a stale translated address.
+            engine_ctx_spill_set_resume(c, c.pointee.req_a.1)
             return try stopReport()
         case Int(HC_CODE_FETCH_RETRY):
             let a = c.pointee.req_a
@@ -991,6 +1243,8 @@ public final class Engine {
         o += "at the last kick: pc \(hex(pcAtKick)) lr \(hex(lrAtKick))\n"
         o += "monitor: elr \(hex(c.elr)) esr \(hex(c.esr)) far \(hex(c.far)) spsr \(hex(c.spsr)) cpl \(c.cpl) view \(c.view) cr0 \(hex(c.cr0)) cr3 \(hex(c.cr3)) cr4 \(hex(c.cr4))\n"
         o += "interrupts: rflags_sys \(hex(c.rflags_sys)) irq_line \(c.irq_line) irq_pending \(c.irq_pending) stop_requested \(c.stop_requested) stepping \(c.stepping) steps \(c.stat_steps) irqs \(c.stat_irq)\n"
+        // Why a spill wait could not reach this vCPU: out of the engine, inside a host call, or in the HLT wait.
+        o += "spill entry: gate \(c.spill_gate) in_engine \(c.spill_in_engine) parked \(c.spill_parked) resume_rip \(hex(c.spill_resume_rip)) redirects \(c.spill_redirects) boundaryRedirects \(c.spill_boundary_redirects)\n"
         o += "engine TSC by its formula: \(hex(tsc))\n"
         // When the vCPU will not stop, this says what it last entered the monitor from. The monitor's own loops do not move elr.
         let codeBase = kPrivVA + UInt64(kOffCC)

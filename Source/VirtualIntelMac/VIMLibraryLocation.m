@@ -161,7 +161,7 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
 + (NSURL *)currentURL { return self.rootURL; }
 + (NSURL *)defaultURL {
     NSURL *support=[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
-    return [support URLByAppendingPathComponent:@"Virtual Intel Mac" isDirectory:YES];
+    return [support URLByAppendingPathComponent:@"Virtual Aero Glass" isDirectory:YES];
 }
 + (BOOL)prepareLayout:(NSError **)error {
     // Create the standard library even when the user currently uses an external

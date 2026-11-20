@@ -9,6 +9,7 @@
 .set CTX_RFLAGS_SYS, 304
 .set CTX_CODE_GEN, 30680 // engine_abi.h asserts both
 .set CTX_CODE_SYNCED, 30688
+.set CTX_SPILL_ACTIVE, 30704 // engine_abi.h asserts this one too
 .set SVC_LOOKUP_MISS, 4
 .set SVC_REP_PAGE, 71
 .set HASH_MASK, 0xFFFF
@@ -97,6 +98,15 @@ Lserror:
 // The host starts every vCPU here, and every monitor path leaves here.
     .globl _mon_enter_guest
 _mon_enter_guest:
+    // A spill waits for every vCPU to acknowledge its epoch and to have pinned a block
+    // outside the generation being reclaimed. Record the block this vCPU is about to
+    // run before restoring any guest register: the C hook reads c->elr and the saved LR.
+    movz x17, #CTX_SPILL_ACTIVE
+    add x17, x18, x17
+    ldar w17, [x17]
+    cbz w17, 1f
+    bl _mon_spill_pin
+1:
     ldp x0, x1, [x18, #CTX_ELR]
     msr elr_el1, x0
     msr spsr_el1, x1
@@ -127,6 +137,16 @@ _mon_restart:
     mrs x0, tpidr_el1 // the host keeps this vCPU's stack top here
     mov sp, x0
     bl _mon_after_stop
+    b _mon_enter_guest
+
+// Host entry after a spill acknowledged this vCPU while it was outside hv_vcpu_run: start over
+// on an empty stack and translate the x86 rip the host recorded, instead of resuming the
+// translated address that the generation being reclaimed may own.
+    .globl _mon_redirect_entry
+_mon_redirect_entry:
+    mrs x0, tpidr_el1
+    mov sp, x0
+    bl _mon_spill_redirect
     b _mon_enter_guest
 
 // Host call: hvc #code. The host runs with the vCPU stopped here and resumes at the next instruction.
@@ -166,6 +186,13 @@ _stub_base:
 // x16: x86 target. Returns the translation in x22. Keeps NZCV. Clobbers x17, x20, x23.
     .globl _stub_lookup
 _stub_lookup:
+    // While a spill is in flight an indirect branch may hold a stale table entry, or one
+    // that points into the generation being reclaimed. Resolve it through the monitor
+    // instead, which knows the block's current generation and canonical address.
+    movz x17, #CTX_SPILL_ACTIVE
+    add x17, x18, x17
+    ldar w17, [x17]
+    cbnz w17, 2f
     crc32cx w17, wzr, x16
     and w17, w17, #HASH_MASK
 1:  add x23, x19, x17, lsl #4

@@ -238,7 +238,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     if(self.view.window.toolbar)return;
     NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:@"VIMLibraryToolbar"];
     toolbar.delegate=self;toolbar.displayMode=NSToolbarDisplayModeIconOnly;
-    self.view.window.title=VIMLocalized(@"app.virtual-intel-mac-library", @"Virtual Intel Mac Library");self.view.window.titleVisibility=NSWindowTitleVisible;
+    self.view.window.title=@"Virtual Aero Glass";self.view.window.titleVisibility=NSWindowTitleVisible;
     self.view.window.toolbar=toolbar;VIMApplyToolbarAppearance(self.view.window);
     self.view.window.tabbingMode=NSWindowTabbingModeDisallowed;
     [self sizeLibraryWindow];

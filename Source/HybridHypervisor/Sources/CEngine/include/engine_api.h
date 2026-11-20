@@ -54,6 +54,8 @@ typedef enum {
     ENGINE_RUN_HALTED, // hlt with nothing able to wake it
     ENGINE_RUN_ERROR, // a clear stop: engine_error_text says why
     ENGINE_RUN_FALLBACK, // hybrid only: run the instruction at state.rip elsewhere, engine_set_state, engine_run
+    ENGINE_RUN_TCG, // the engine cannot continue this vCPU: leave it on the host's TCG until the VM resets
+                    // (the translator's part 0 needs a stop-the-world reset that several running vCPUs cannot give it)
 } EngineRunResult;
 
 // CPU state in QEMU's terms, to fill CPUX86State at a boundary. Segment bases beyond fs and gs are always zero in long mode.
@@ -117,6 +119,8 @@ void engine_request_exit(EngineHandle *engine);
 
 // Any thread.
 void engine_request_boundary(EngineHandle *engine); // kick: engine_run returns ENGINE_RUN_BOUNDARY at the next x86 boundary
+// Same-thread host callback: mark stop_requested without calling hv_vcpus_exit (which would latch a self-cancel).
+void engine_set_stop(EngineHandle *engine);
 void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pending vectors
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
@@ -124,6 +128,11 @@ void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
 void engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
 // Hybrid: an interrupt may be waiting. The monitor asks acknowledge_interrupt once IF allows.
 void engine_set_irq_line(EngineHandle *engine, bool level);
+// Hybrid lazy TPR sync: read the monitor's current TPR shadow, and publish QEMU APIC's highest pending IRR class.
+uint32_t engine_get_tpr(EngineHandle *engine);
+void engine_set_irr_prio(EngineHandle *engine, uint32_t prio);
+// Hybrid HPET main counter fast path: publish (enabled, base_ns) onto c0 under a seqlock.
+void engine_set_hpet(EngineHandle *engine, bool enabled, uint64_t base_ns);
 
 // While stopped. The guest's TSC in QEMU's terms: ns is the host's uptime clock plus ns_offset, TSC = ns + ns * num / den + tsc_offset.
 void engine_set_tsc(EngineHandle *engine, uint64_t ns_offset, uint64_t tsc_offset, uint64_t num, uint64_t den);
@@ -149,6 +158,21 @@ void engine_debug_text(EngineHandle *engine, char *out, unsigned long size);
 void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
 void engine_ctx_set_stop(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
+uint32_t engine_ctx_get_tpr(void *ctx);
+void engine_ctx_set_irr_prio(void *ctx, uint32_t prio);
+void engine_ctx_set_hpet(void *ctx, bool enabled, uint64_t base_ns);
+// The host's side of the spill entry handshake. While a part 0 spill waits for acknowledgements
+// a publisher may pre-acknowledge a vCPU that is outside hv_vcpu_run and set spill_gate to
+// ENGINE_SPILL_REDIRECT. The entry returns that value once; the run loop must then resume at
+// mon_redirect_entry with the rip in spill_resume_rip instead of the translated address it
+// would otherwise use. The monitor writes spill_parked around its HLT host wait; the gate
+// states are ENGINE_SPILL_* in engine_abi.h.
+uint32_t engine_ctx_spill_enter(void *ctx); // atomic: spill_gate = IN, returns the old value
+void engine_ctx_spill_leave(void *ctx); // atomic: spill_gate = OUT
+void engine_ctx_spill_set_in_engine(void *ctx, bool in);
+void engine_ctx_spill_set_resume(void *ctx, uint64_t rip); // ~0: no entry rip recorded yet
+// A vCPU that left the engine on ENGINE_RUN_TCG: its next run enters mon_redirect_entry at rip.
+void engine_ctx_spill_set_redirect(void *ctx, uint64_t rip);
 void engine_spin_hint(void);
 bool engine_ctx_note_write(void *ctx, const unsigned char *page_info, uint64_t gpa, uint64_t bytes);
 void *engine_test_shared_ram(uint64_t bytes);

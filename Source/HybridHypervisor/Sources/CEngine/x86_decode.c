@@ -781,7 +781,8 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 MODRM();
                 in->op = OP_MOVBE;
                 in->to_reg = false;
-            } else if (mand == 0x66 && ((opc == 0x38 && (p[0] <= 0x0B || (p[0] >= 0x1C && p[0] <= 0x1E))) || (opc == 0x3A && p[0] == 0x0F))) {
+            } else if ((mand == 0x66 || mand == 0) &&
+                       ((opc == 0x38 && (p[0] <= 0x0B || (p[0] >= 0x1C && p[0] <= 0x1E))) || (opc == 0x3A && p[0] == 0x0F))) {
                 // SSSE3. macOS compilers assume it for x86_64, so real binaries contain it.
                 bool imm = opc == 0x3A;
                 opc = *p++;
@@ -802,7 +803,7 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                     in->writes = F_ARITH; // ptest
             } else if (mand == 0x66 && opc == 0x3A &&
                        ((p[0] >= 0x08 && p[0] <= 0x0E) || (p[0] >= 0x14 && p[0] <= 0x17) || (p[0] >= 0x20 && p[0] <= 0x22) ||
-                        p[0] == 0x44 || p[0] == 0xDF)) {
+                        p[0] == 0x42 || p[0] == 0x44 || p[0] == 0xDF)) {
                 opc = *p++;
                 SSE_FORM();
                 in->sub = 4;

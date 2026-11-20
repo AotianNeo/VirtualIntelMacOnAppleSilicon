@@ -7,12 +7,17 @@
  * engine takes (to 16-bit code, say, or a segment with a base) just means TCG goes on running until a TB miss finds the state acceptable again. Since a
  * normal TB is never generated for an acceptable state, there is always a miss to catch.
  *
+ * One stop is not single-instruction: when the engine's part 0 cache fills and cannot be reset with the
+ * other vCPUs running, it returns ENGINE_RUN_TCG. That vCPU then stays on TCG until a VM reset, while its
+ * peers keep every translated block they already have.
+ *
  * The APIC stays QEMU's, for both halves: the engine's in-VM one is off. So APIC accesses go through the host here, which DESIGN.md's rates don't assume.
  * Device models, timers and vCPU stop and start remain QEMU's. SMP uses the engine's bounded vCPU set.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include <mach/mach_time.h>
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/cutils.h"
@@ -45,6 +50,8 @@
 #include "hvdbt-write-span.h"
 
 #define HIGH_RAM (1ULL << 32)
+/* The lowest address in x86-64's kernel half. */
+#define HVDBT_KERNEL_ADDR_MIN 0xffff800000000000ULL
 /* What the monitor's CR4_OK allows. */
 #define ENGINE_CR4 (CR4_TSD_MASK | CR4_DE_MASK | CR4_PSE_MASK | CR4_PAE_MASK | CR4_MCE_MASK | CR4_PGE_MASK | CR4_PCE_MASK | CR4_OSFXSR_MASK | \
                     CR4_OSXMMEXCPT_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK)
@@ -57,6 +64,8 @@ static struct {
     uint64_t ram_bytes, below_4g;
     uint64_t kernel_base, kernel_slide, kernel_data, kernel_data_bytes;
     bool shutdown_dumped;
+    bool hpet_synced;
+    bool hpet_fast;
 } hv;
 
 /* As the engine's MAX_VCPUS. */
@@ -67,6 +76,7 @@ typedef struct {
     bool in_engine;
     bool until_kernel; /* after a reset: firmware and boot loaders stay on TCG, as on a first boot */
     bool tcg_ran; /* normal TBs have been generated: engine writes may have made them stale, and nothing tells TCG */
+    bool tcg_only; /* part 0 cannot continue: this vCPU stays on TCG until a VM reset */
     bool fallback_quantum;
     unsigned fallback_left;
     bool transition_guard; /* temporary selector/interrupt state, checked at every TB */
@@ -80,18 +90,50 @@ typedef struct {
 static HvCpu hv_cpus[HVDBT_MAX_CPUS];
 #define HV(cs) (&hv_cpus[(cs)->cpu_index])
 
+/* ENGINE_AP_TCG=1: keep every AP on TCG, even when its state is live. For validating a fresh
+ * multi-vCPU Windows installation while the AP hand-off bugchecks (0xFC/0x0A). The BSP is unchanged. */
+static bool hvdbt_ap_tcg;
+
 static void hvdbt_dump_kernel(CPUState *cs, const char *path);
 
 /* ---- Devices: the vCPU thread, BQL taken here, as TCG's slow path would. ---- */
 
+/* Publish the highest pending QEMU APIC IRR priority class (vector & 0xf0) so the monitor's lazy
+ * TPR write path knows whether lowering TPR can unmask a waiting interrupt. */
+static void hvdbt_publish_irr_prio(CPUState *cs)
+{
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
+    int irrv = apic ? apic_get_highest_priority_irr(apic) : -1;
+    engine_set_irr_prio(HV(cs)->engine, irrv > 0 ? (uint32_t)(irrv & 0xf0) : 0);
+}
+
+/* Pull the monitor's lazily-held TPR shadow into QEMU's APIC before QEMU reads or updates IRQs. */
+static void hvdbt_sync_tpr(CPUState *cs, bool update_irq)
+{
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
+    if (!apic) {
+        return;
+    }
+    uint32_t tpr = engine_get_tpr(HV(cs)->engine) & 0xffu;
+    if (apic->tpr != tpr) {
+        apic->tpr = tpr;
+        if (update_irq) {
+            apic_poll_irq(apic);
+        }
+    }
+}
+
 /* A device model running here can raise an interrupt or stop this vCPU, with no kick since it is on the vCPU's own thread. */
 static void hvdbt_after_device(CPUState *cs)
 {
+    hvdbt_publish_irr_prio(cs);
     if (cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL)) {
         engine_set_irq_line(HV(cs)->engine, true);
     }
     if (cpu_test_interrupt(cs, OTHER_INTERRUPTS) || !cpu_can_run(cs) || !cpu_work_list_empty(cs)) {
-        engine_request_boundary(HV(cs)->engine);
+        /* Same vCPU thread inside a host call: mark stop_requested without hv_vcpus_exit so we
+         * do not latch a self-cancel for the next hv_vcpu_run; exit_check sees it on return. */
+        engine_set_stop(HV(cs)->engine);
     }
 }
 
@@ -175,6 +217,7 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
 {
     uint64_t v = 0;
     bql_lock();
+    hvdbt_sync_tpr(opaque, false);
     hvdbt_name_device(gpa);
     address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
     hvdbt_after_device(opaque);
@@ -182,11 +225,53 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
     return v;
 }
 
+/* Calibrate the monitor's HPET main counter fast path against QEMU's HPET (0xfed000f0, 10 ns/tick).
+ * Caller holds BQL and hv.engine is valid. Disabled cleanly if -no-hpet, HPET_CFG_ENABLE==0, or ENGINE_HPET_FAST=0. */
+static void hvdbt_sync_hpet(void)
+{
+    if (!hv.engine || !hv.hpet_fast) {
+        if (hv.engine) {
+            engine_set_hpet(hv.engine, false, 0);
+        }
+        return;
+    }
+    bool is_hpet = false;
+    {
+        RCU_READ_LOCK_GUARD();
+        hwaddr offset, length = 1;
+        MemoryRegion *mr = address_space_translate(&address_space_memory, 0xfed00000ULL, &offset, &length, false,
+                                                   MEMTXATTRS_UNSPECIFIED);
+        const char *name = mr ? memory_region_name(mr) : NULL;
+        is_hpet = name && !strcmp(name, "hpet");
+    }
+    if (!is_hpet) {
+        engine_set_hpet(hv.engine, false, 0);
+        return;
+    }
+    uint32_t cfg = 0;
+    address_space_read(&address_space_memory, 0xfed00010ULL, MEMTXATTRS_UNSPECIFIED, &cfg, 4);
+    if (!(cfg & 1u)) {
+        engine_set_hpet(hv.engine, false, 0);
+        return;
+    }
+    uint64_t t0 = mach_absolute_time();
+    uint64_t ticks = 0;
+    address_space_read(&address_space_memory, 0xfed000f0ULL, MEMTXATTRS_UNSPECIFIED, &ticks, 8);
+    uint64_t t1 = mach_absolute_time();
+    uint64_t host_ns = (t0 + (t1 - t0) / 2) * 125 / 3;
+    uint64_t base_ns = ticks * 10ULL - host_ns;
+    engine_set_hpet(hv.engine, true, base_ns);
+}
+
 static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t value)
 {
     bql_lock();
+    hvdbt_sync_tpr(opaque, false);
     hvdbt_name_device(gpa);
     address_space_write(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &value, size);
+    if ((gpa & ~0xfffULL) == 0xfed00000ULL) {
+        hvdbt_sync_hpet();
+    }
     hvdbt_after_device(opaque);
     bql_unlock();
 }
@@ -195,6 +280,7 @@ static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
 {
     uint32_t v = 0;
     bql_lock();
+    hvdbt_sync_tpr(opaque, false);
     address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, size);
     hvdbt_after_device(opaque);
     bql_unlock();
@@ -260,6 +346,7 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
 {
     hvdbt_watch_power_ports(opaque, port, size, value);
     bql_lock();
+    hvdbt_sync_tpr(opaque, false);
     address_space_write(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &value, size);
     hvdbt_after_device(opaque);
     bql_unlock();
@@ -286,6 +373,34 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
     cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
 }
 
+/*
+ * True when QEMU holds the BQL while it waits for this vCPU to reach
+ * cpu_exec_end: another vCPU is in an exclusive section (start_exclusive
+ * waits for it), or a stop is waiting (pause_all_vcpus waits for it with the
+ * BQL). The boundary callback must answer without the BQL then, or it waits
+ * behind the very thread that waits for the boundary. The interrupt stays
+ * pending; TCG or the next engine entry re-arms the line.
+ */
+static bool hvdbt_bql_waits(CPUState *cs)
+{
+    return qatomic_read(&cs->stop) || cpu_exclusive_pending();
+}
+
+/*
+ * True when QEMU is taking this vCPU out of execution, so hvdbt_run must not
+ * enter the engine: hvdbt_bql_waits(), the VM is stopping, or work is queued
+ * for this vCPU's TCG loop. Queued work and a VM stop do not block the
+ * boundary callbacks the same way: their waiters release the BQL while they
+ * wait, and answering "no interrupt" there hides a pending SIPI that an AP is
+ * waiting for. The callbacks ask hvdbt_bql_waits() instead; the kick's
+ * boundary still gets the vCPU back to TCG to process the work.
+ */
+static bool hvdbt_must_leave(CPUState *cs)
+{
+    return hvdbt_bql_waits(cs) || !cpu_can_run(cs) ||
+           !cpu_work_list_empty(cs);
+}
+
 static bool hvdbt_has_interrupt(void *opaque)
 {
     CPUState *cs = opaque;
@@ -294,14 +409,23 @@ static bool hvdbt_has_interrupt(void *opaque)
     if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | CPU_INTERRUPT_HARD | OTHER_INTERRUPTS)) { /* most kicks: not worth waiting for the BQL to learn it */
         return false;
     }
+    if (hvdbt_bql_waits(cs)) { /* only a stop or an exclusive section waits on this vCPU: see hvdbt_bql_waits */
+        return false;
+    }
     bql_lock();
+    if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) { /* TCG delivers these, when the boundary stop gets back to its loop */
+        /* Same-thread callback inside HC_IRQ: do not call hv_vcpus_exit(self) or return true here;
+         * exit_check re-reads stop_requested right after HC_IRQ and steps cleanly to a boundary. */
+        engine_set_stop(HV(cs)->engine);
+        bql_unlock();
+        return false;
+    }
+    hvdbt_sync_tpr(cs, true);
     if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) { /* what the IO-APIC raises from another thread, as x86_cpu_exec_interrupt handles it */
         cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
         apic_poll_irq(X86_CPU(cs)->apic_state);
     }
-    if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) { /* TCG delivers these, when the boundary stop gets back to its loop */
-        engine_request_boundary(HV(cs)->engine);
-    }
+    hvdbt_publish_irr_prio(cs);
     hard = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
     bql_unlock();
     return hard;
@@ -312,9 +436,19 @@ static int hvdbt_acknowledge_interrupt(void *opaque)
     CPUState *cs = opaque;
     int vector;
 
+    if (hvdbt_bql_waits(cs)) { /* the boundary must not wait for the BQL: see hvdbt_bql_waits */
+        return -1;
+    }
     bql_lock();
+    hvdbt_sync_tpr(cs, true);
+    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
+        hvdbt_publish_irr_prio(cs);
+        bql_unlock();
+        return -1;
+    }
     cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
     vector = cpu_get_pic_interrupt(cpu_env(cs));
+    hvdbt_publish_irr_prio(cs);
     bql_unlock();
     return vector;
 }
@@ -336,6 +470,7 @@ static void hvdbt_apic_icr(void *opaque, uint64_t icr)
     APICCommonState *apic = X86_CPU(cs)->apic_state;
 
     bql_lock();
+    hvdbt_sync_tpr(cs, false);
     apic->icr[1] = icr >> 32;
     hvdbt_name_device(apic->apicbase & MSR_IA32_APICBASE_BASE);
     uint32_t low = icr;
@@ -419,6 +554,7 @@ static void hvdbt_put_state(CPUState *cs)
         s.hybrid_apic_page = mapped ? apic->apicbase & MSR_IA32_APICBASE_BASE : 0;
         s.hybrid_icr_lo = apic ? apic->icr[0] : 0;
         s.hybrid_icr_hi = apic ? apic->icr[1] : 0;
+        s.apic_tpr = apic ? apic->tpr : 0;
     }
     s.rip = env->eip;
     s.rflags = env->eflags; /* cpu_exec_exit made it whole */
@@ -474,6 +610,11 @@ static void hvdbt_put_state(CPUState *cs)
     s.fip = env->fpip;
     s.fdp = env->fpdp;
     engine_set_state(HV(cs)->engine, &s);
+    hvdbt_publish_irr_prio(cs);
+    if (!hv.hpet_synced) {
+        hv.hpet_synced = true;
+        hvdbt_sync_hpet();
+    }
 
     /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */
     uint32_t khz = env->user_tsc_khz;
@@ -490,6 +631,15 @@ static void hvdbt_put_state(CPUState *cs)
     engine_set_tsc(HV(cs)->engine, cpu_get_ticks_offset(), env->tsc_offset, num / g, den / g);
 }
 
+/*
+ * Copy the engine's complete architectural state back into CPUX86State. This is
+ * everything TCG needs to resume at the returned RIP: all GPRs (so RSP too) and
+ * RIP/RFLAGS; CR0/CR2/CR3/CR4 and EFER; STAR/LSTAR/CSTAR/SFMASK, SYSENTER and
+ * KERNELGSBASE; GDTR and IDTR; the six segment caches plus TR and LDTR; the
+ * interrupt shadow; and the x87/MMX/SSE state (MXCSR, XMM0-15, the eight x87
+ * registers with TOP and tags, FCW/FSW/FOP and the last instruction pointers).
+ * The TLB is flushed last, so the walks that follow use the CR3 copied above.
+ */
 static void hvdbt_get_state(CPUState *cs)
 {
     CPUX86State *env = cpu_env(cs);
@@ -498,8 +648,13 @@ static void hvdbt_get_state(CPUState *cs)
     engine_get_state(HV(cs)->engine, &s);
     memcpy(env->regs, s.gpr, sizeof s.gpr);
     if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
-        X86_CPU(cs)->apic_state->icr[0] = s.hybrid_icr_lo;
-        X86_CPU(cs)->apic_state->icr[1] = s.hybrid_icr_hi;
+        APICCommonState *apic = X86_CPU(cs)->apic_state;
+        apic->icr[0] = s.hybrid_icr_lo;
+        apic->icr[1] = s.hybrid_icr_hi;
+        if (apic->tpr != s.apic_tpr) {
+            apic->tpr = s.apic_tpr;
+            apic_poll_irq(apic);
+        }
     }
     env->eip = s.rip;
     env->eflags = s.rflags; /* cpu_exec_enter splits it again */
@@ -668,9 +823,15 @@ static void hvdbt_find_kernel(CPUState *cs);
 static void hvdbt_reset(void *opaque)
 {
     engine_forget_all(hv.engine);
+    hv.hpet_synced = false;
+    if (hv.engine) {
+        engine_set_hpet(hv.engine, false, 0);
+    }
     for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
         hv_cpus[i].until_kernel = true;
         hv_cpus[i].protect_all = true;
+        hv_cpus[i].tcg_only = false; /* a VM reset puts such a vCPU back on the engine */
+        hv_cpus[i].refused[0] = 0;
         hv_cpus[i].fallback_quantum = false;
         hv_cpus[i].fallback_left = 0;
         hv_cpus[i].transition_guard = false;
@@ -765,6 +926,26 @@ static bool hvdbt_create_secondary(CPUState *cs)
     return true;
 }
 
+/*
+ * An application processor's state is live once the kernel has switched it to its own stack and installed its own IDT:
+ * only then do rsp, CR3, GDTR and IDTR describe the AP, rather than the snapshot the firmware left behind. Handing the
+ * engine that snapshot made it reset the VM at the AP's first kernel access (rsp 0, the boot CR3, stale GDT/IDT).
+ * CR4.PAE is not a liveness signal: firmware sets it before the kernel reaches the AP, and the stale snapshot had it
+ * set. CR4.MCE is what XNU and Windows enable on every CPU before they take kernel interrupts, so the gate requires
+ * that bit; long mode already implies PAE.
+ */
+static bool hvdbt_ap_state_live(CPUX86State *env)
+{
+    /* Vista (NT 6.0) brings APs into the 64-bit kernel with CR4=0x6b8
+     * (and transiently 0x638 during global TLB flushes) before enabling
+     * CR4.MCE, whereas boot snapshots have rsp=0 and low/stale GDT/IDT.
+     * Require a kernel-high stack, kernel GDT/IDT, and either MCE or OSFXSR. */
+    return env->regs[R_ESP] >= HVDBT_KERNEL_ADDR_MIN &&
+           env->idt.base >= HVDBT_KERNEL_ADDR_MIN &&
+           env->gdt.base >= HVDBT_KERNEL_ADDR_MIN &&
+           (env->cr[4] & (CR4_MCE_MASK | CR4_OSFXSR_MASK));
+}
+
 static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
 {
     /* Do not mix extra untracked TCG CPUs with the bounded engine arrays. */
@@ -776,6 +957,14 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
     bool ok;
 
     if (hv.dead) {
+        return false;
+    }
+    /*
+     * ENGINE_RUN_TCG: part 0 reached the point where the engine would need a stop-the-world reset. This
+     * vCPU stays in TCG for the rest of the VM's life; hvdbt_reset clears the flag on a reset or reboot.
+     * Its peers keep their translated blocks, and the APIC stays QEMU's, so interrupts arrive normally.
+     */
+    if (cpu->tcg_only) {
         return false;
     }
     /*
@@ -800,7 +989,26 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
     char why[sizeof cpu->refused];
     bool guarded_transition = false;
     why[0] = 0;
-    if (flags & HF_INHIBIT_IRQ_MASK) {
+    if (cs->cpu_index > 0 && hvdbt_ap_tcg) {
+        /* ENGINE_AP_TCG=1: never hand an AP to the engine, even once its state is live. */
+        snprintf(why, sizeof why, "refused: ENGINE_AP_TCG");
+        cpu->tcg_ran = true;
+        if (strcmp(why, cpu->refused)) { /* on a change only: this runs at each TB miss while on TCG */
+            info_report("hvdbt: vCPU %d AP hand-off stays on TCG: ENGINE_AP_TCG=1", cs->cpu_index);
+        }
+    } else if (cs->cpu_index > 0 && !hvdbt_ap_state_live(env)) {
+        /* Taking the boot snapshot over here hands the engine a zero rsp and
+         * the boot CR3, and it resets the VM. The BSP's rule is unchanged. */
+        snprintf(why, sizeof why, "refused: AP state not live");
+        if (strcmp(why, cpu->refused)) { /* on a change only: this runs at each TB miss while on TCG */
+            /* A diagnostic, not a rule: a boot CR3 is a symptom of the stale
+             * snapshot, so report the state instead of matching that value. */
+            info_report("hvdbt: vCPU %d AP hand-off stays on TCG: rsp 0x%" PRIx64
+                        ", cr3 0x%" PRIx64 ", cr4 0x%" PRIx64,
+                        cs->cpu_index, (uint64_t)env->regs[R_ESP],
+                        (uint64_t)env->cr[3], (uint64_t)env->cr[4]);
+        }
+    } else if (flags & HF_INHIBIT_IRQ_MASK) {
         /* The input ABI contains RFLAGS but not TCG's one-instruction
          * interrupt shadow. Finish the protected instruction in TCG
          * rather than admitting IRQs early on return to the engine. */
@@ -880,6 +1088,16 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
         return cflags;
     }
     HvCpu *cpu = HV(cs);
+    if (cpu->tcg_only) {
+        /* This vCPU is out of the engine for good. The engine's stores bypass TCG's notdirty path,
+         * so keep its blocks small, guarded and unchained: every entry rechecks the decoded bytes. */
+        if (exact) {
+            return cflags;
+        }
+        unsigned count = cflags & CF_COUNT_MASK;
+        return (cflags & ~CF_COUNT_MASK) | CF_HANDOFF_GUARD |
+            CF_NO_GOTO_TB | CF_NO_GOTO_PTR | (count ? count : 256);
+    }
     if (!cpu->fallback_quantum && !cpu->transition_guard) {
         return cflags;
     }
@@ -939,15 +1157,24 @@ static void hvdbt_prepare_step(CPUState *cs)
     /* A cached fallback is checked against the bytes actually decoded for
      * that TB before every execution. It is never chained or entered as a
      * normal TCG block, even if another CPU compiles the same address. */
-    cs->cflags_next_tb = (cs->tcg_cflags & ~CF_COUNT_MASK) | CF_NOIRQ |
+    /* Run the one-instruction fallback serially: a parallel locked access that
+     * spans pages would otherwise enter cpu_exec_step_atomic, whose
+     * start_exclusive waits for the engine vCPUs to call cpu_exec_end.  Keeping
+     * the step out of the parallel path avoids that deadlock while the engine
+     * still owns the other vCPUs. */
+    cs->cflags_next_tb = (cs->tcg_cflags & ~(CF_COUNT_MASK | CF_PARALLEL)) | CF_NOIRQ |
         CF_NO_GOTO_TB | CF_NO_GOTO_PTR | CF_HANDOFF_GUARD | instructions;
 }
 
 static void hvdbt_run(CPUState *cs)
 {
+    CPUX86State *env = cpu_env(cs);
     HvCpu *cpu = HV(cs);
     EngineRunResult result;
 
+    if (cpu->tcg_only) { /* should be unreachable: want_engine refuses these */
+        return;
+    }
     if (!cpu->engine && !(hv.engine ? hvdbt_create_secondary(cs) : hvdbt_create(cs))) {
         hv.dead = true;
         return;
@@ -958,7 +1185,11 @@ static void hvdbt_run(CPUState *cs)
     }
     hvdbt_protect_written(cpu);
     qatomic_set_mb(&cpu->in_engine, true);
-    if (!cpu_can_run(cs) || !cpu_work_list_empty(cs)) {
+    /* Re-check after publishing in_engine: a stop, an exclusive section, a
+     * VM stop or queued work that raced with entry would otherwise leave
+     * pause_all_vcpus or the work queue waiting for a vCPU that never stops.
+     * The callbacks ask the narrower hvdbt_bql_waits() question. */
+    if (hvdbt_must_leave(cs)) {
         qatomic_set(&cpu->in_engine, false);
         return;
     }
@@ -978,19 +1209,56 @@ static void hvdbt_run(CPUState *cs)
     cpu_exec_end(cs);
     bql_lock();
     qatomic_set(&cpu->in_engine, false);
-    hvdbt_get_state(cs);
 
     switch (result) {
     case ENGINE_RUN_FALLBACK:
+        hvdbt_get_state(cs);
         hvdbt_prepare_step(cs);
         break;
     case ENGINE_RUN_BOUNDARY: /* whatever asked for the stop is in TCG's loop now */
+        hvdbt_get_state(cs);
         break;
     case ENGINE_RUN_ERROR:
+        hvdbt_get_state(cs);
         error_report("hvdbt: %s", engine_error_text(cpu->engine));
         hvdbt_finish(cs);
         break;
+    case ENGINE_RUN_TCG:
+        /*
+         * The engine has no non-blocking part 0 reset: making room would need every vCPU out of the
+         * cache, which is the wait that deadlocks at OOBE. Leave this one to QEMU's TCG instead. Its
+         * peers keep their translated blocks, and the APIC, timers and devices were QEMU's already.
+         * Only a VM reset clears the flag (hvdbt_reset).
+         *
+         * Copy the engine's live state before the flag below makes every later hvdbt_run return:
+         * CR0/CR2/CR3/CR4, EFER, GDTR/IDTR, the six segment caches with TR/LDTR, RSP/RIP and all
+         * GPRs, plus the x87/SSE state. TCG runs from the refusal point to the next VM reset, so
+         * it must start from this state, not the one left in CPUX86State before the engine ran.
+         */
+        hvdbt_get_state(cs);
+        cpu->tcg_only = true;
+        cpu->tcg_ran = true; /* a later re-entry after a reset flushes the TBs first */
+        snprintf(cpu->refused, sizeof cpu->refused, "refused: part 0 full, TCG only");
+        engine_tally_refused(cpu->engine, cpu->refused);
+        /*
+         * A tcg_only vCPU never reaches the top-of-run flush that tcg_ran would ask for, so queue
+         * the full TB flush here. It runs from the work queue after hvdbt_get_state above has put
+         * the current CR3 (and the registers) in CPUX86State: the blocks and the soft TLB that
+         * follow are rebuilt under that CR3, never the one from before the engine ran. The jump
+         * cache is dropped now as well, so the refusal RIP cannot hit a pre-handoff block before
+         * the queued work runs.
+         */
+        queue_tb_flush(cs);
+        tcg_flush_jmp_cache(cs);
+        info_report("hvdbt: vCPU %d stays on TCG: the engine's part 0 cannot continue"
+                    " (rip 0x%" PRIx64 ", rsp 0x%" PRIx64 ", cr3 0x%" PRIx64 ", cr4 0x%" PRIx64
+                    ", gdt 0x%" PRIx64 ", idt 0x%" PRIx64 ")",
+                    cs->cpu_index, (uint64_t)env->eip, (uint64_t)env->regs[R_ESP],
+                    (uint64_t)env->cr[3], (uint64_t)env->cr[4],
+                    (uint64_t)env->gdt.base, (uint64_t)env->idt.base);
+        break;
     default:
+        hvdbt_get_state(cs);
         error_report("hvdbt: engine_run returned %d", result);
         hvdbt_finish(cs);
         break;
@@ -1202,7 +1470,9 @@ static void *hvdbt_watchdog(void *arg)
          * shortcut: a store by a vCPU on the engine doesn't reach TBs a vCPU staying on TCG already has, so such a stay could run stale code past another's store. Flushing once a
          * second bounds that, and costs an exclusive stop a second, only during a stay. Exact would be TCG hearing of engine stores; if stale code ever shows, start there.
          */
-        if (cpu->refused[0] && current_machine->smp.max_cpus > 1) {
+        if (cpu->refused[0] && !cpu->tcg_only && current_machine->smp.max_cpus > 1) {
+            /* A vCPU kept on TCG by ENGINE_RUN_TCG stays guarded and unchained instead: a periodic
+             * global flush would stop the engine vCPUs whose blocks must keep running. */
             queue_tb_flush(cs);
         }
         if (!qatomic_read(&cpu->in_engine)) { /* racy reads, and only for a human: does TCG's rip move? */
@@ -1242,7 +1512,11 @@ static const TcgHandoffOps hvdbt_ops = {
 static void __attribute__((constructor)) hvdbt_init(void)
 {
     const char *on = getenv("LC_HVDBT");
+    const char *ap_tcg = getenv("ENGINE_AP_TCG");
+    const char *hpet_fast = getenv("ENGINE_HPET_FAST");
 
+    hvdbt_ap_tcg = ap_tcg && !strcmp(ap_tcg, "1");
+    hv.hpet_fast = !hpet_fast || strcmp(hpet_fast, "0") != 0;
     if (on && !strcmp(on, "1")) {
         tcg_handoff = &hvdbt_ops;
     }

@@ -1,14 +1,14 @@
 /* Main Menu */
 "AYu-sK-qS6.title" = "主菜单";
 
-/* Virtual Intel Mac */
-"1Xt-HY-uBw.title" = "虚拟Intel Mac";
+/* Virtual Aero Glass */
+"1Xt-HY-uBw.title" = "Virtual Aero Glass";
 
-/* Virtual Intel Mac */
-"uQy-DD-JDr.title" = "虚拟Intel Mac";
+/* Virtual Aero Glass */
+"uQy-DD-JDr.title" = "Virtual Aero Glass";
 
-/* About Virtual Intel Mac */
-"5kV-Vb-QxS.title" = "关于虚拟Intel Mac";
+/* About Virtual Aero Glass */
+"5kV-Vb-QxS.title" = "关于 Virtual Aero Glass";
 
 /* Preferences… */
 "BOF-NM-1cW.title" = "偏好设置…";
@@ -19,8 +19,8 @@
 /* Services */
 "hz9-B4-Xy5.title" = "服务";
 
-/* Hide Virtual Intel Mac */
-"Olw-nP-bQN.title" = "隐藏虚拟Intel Mac";
+/* Hide Virtual Aero Glass */
+"Olw-nP-bQN.title" = "隐藏 Virtual Aero Glass";
 
 /* Hide Others */
 "Vdr-fp-XzO.title" = "隐藏其他";
@@ -28,8 +28,8 @@
 /* Show All */
 "Kd2-mp-pUS.title" = "全部显示";
 
-/* Quit Virtual Intel Mac */
-"4sb-4s-VLi.title" = "退出虚拟Intel Mac";
+/* Quit Virtual Aero Glass */
+"4sb-4s-VLi.title" = "退出 Virtual Aero Glass";
 
 /* File */
 "dMs-cI-mzQ.title" = "文件";
@@ -370,5 +370,5 @@
 /* Help */
 "F2S-fz-NVQ.title" = "帮助";
 
-/* Virtual Intel Mac Help */
-"FKE-Sm-Kum.title" = "虚拟Intel Mac帮助";
+/* Virtual Aero Glass Help */
+"FKE-Sm-Kum.title" = "Virtual Aero Glass 帮助";

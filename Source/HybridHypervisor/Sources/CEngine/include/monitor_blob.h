@@ -4,7 +4,8 @@
 
 const unsigned char *engine_monitor_macho_ptr(void);
 long engine_monitor_macho_size(void);
-extern const unsigned long long engine_sym_mon_init, engine_sym_mon_vectors, engine_sym_mon_enter_guest;
+extern const unsigned long long engine_sym_mon_init, engine_sym_mon_vectors, engine_sym_mon_enter_guest,
+    engine_sym_mon_redirect_entry;
 
 static const uint64_t kPrivIPA = PRIV_IPA, kPrivVA = PRIV_VA, kPrivSize = PRIV_SIZE, kRamAliasVA = RAM_ALIAS_VA;
 static const uint64_t kOffMonText = OFF_MON_TEXT, kOffMonData = OFF_MON_DATA, kOffStubs = OFF_STUBS, kOffStubs2 = OFF_STUBS2, kOffCC2 = OFF_CC2, kOffCC = OFF_CC, kCCSize = CC_SIZE;

@@ -410,6 +410,19 @@ static void emit_sse41(const Insn *in, int live) {
                         E(0x4E041C00u | (u32)i << 19 | (u32)XZR << 5 | d);
                 return;
             }
+            case 0x42: { // mpsadbw: 8 sums of 4 |d[d_off + i + j] - s[s_off + j]|
+                int s = src_op(in, 4, true), d_off = (imm & 4) ? 4 : 0, s_off = (imm & 3) * 4;
+                for (int j = 0; j < 4; j++) {
+                    if (d_off + j == 0)
+                        vmov(V_S0, d);
+                    else
+                        E(0x6E000000u | (u32)d << 16 | (u32)(d_off + j) << 11 | (u32)d << 5 | V_S0);
+                    E(0x4E000400u | (u32)((s_off + j) * 2 + 1) << 16 | (u32)s << 5 | V_S1);
+                    RRR(j == 0 ? 0x2E207000u : 0x2E205000u, 27, V_S0, V_S1);
+                }
+                vmov(d, 27);
+                return;
+            }
             case 0x44: { // pclmulqdq
                 int s = src_op(in, 4, true);
                 ins_elem(V_S0, 0, d, imm & 1, 8);
@@ -674,6 +687,46 @@ static void emit_mmx(const Insn *in, int live) {
     mmx_enter();
 }
 
+static void emit_mmx_ssse3(const Insn *in) {
+    enum { A = 28, B = 29 };
+    int opc = in->opc, dm = in->reg & 7, sm = in->rm & 7;
+    mm_ldst(true, A, dm);
+    if (in->rm_reg)
+        mm_ldst(true, B, sm);
+    else
+        vldst(3, true, B, addr_prepare(in, 8));
+    if (in->sub == 2) {
+        int n = (int)(in->imm & 0xff);
+        if (n >= 16) {
+            E(0x6E201C00u | A << 16 | A << 5 | A);
+        } else if (n == 0) {
+            vmov(A, B);
+        } else {
+            ins_elem(B, 1, A, 0, 8);
+            E(0x6E201C00u | V_S0 << 16 | V_S0 << 5 | V_S0);
+            E(0x6E000000u | V_S0 << 16 | (u32)n << 11 | B << 5 | A);
+        }
+    } else if (opc == 0x00) {
+        E(0x4F04E400u | 7 << 5 | V_S0); // movi v24.16b, #0x87: bit 7 clears, bits 2:0 select mm1 byte
+        E(0x4E201C00u | V_S0 << 16 | B << 5 | B);
+        E(0x4E000000u | B << 16 | A << 5 | A);
+    } else {
+        Insn t = *in;
+        t.pfx = 0x66;
+        t.reg = A;
+        t.rm_reg = true;
+        if (opc == 0x01 || opc == 0x02 || opc == 0x03 || opc == 0x05 || opc == 0x06 || opc == 0x07) {
+            ins_elem(A, 1, B, 0, 8);
+            t.rm = A;
+        } else {
+            t.rm = B;
+        }
+        emit_ssse3(&t);
+    }
+    mm_ldst(false, A, dm);
+    mmx_enter();
+}
+
 void emit_sse(const Insn *in, int live) {
     int opc = in->opc, pfx = in->pfx, d = in->reg;
     if (in->op == OP_SSE && in->sub >= 3) {
@@ -681,7 +734,10 @@ void emit_sse(const Insn *in, int live) {
         return;
     }
     if (in->op == OP_SSE && in->sub) {
-        emit_ssse3(in);
+        if (pfx == 0)
+            emit_mmx_ssse3(in);
+        else
+            emit_ssse3(in);
         return;
     }
     if (in->op == OP_LDMXCSR) {
@@ -1183,7 +1239,21 @@ void emit_sse(const Insn *in, int live) {
             emit_shift_xmm(in, 64, 0);
             break;
         case 0xD6:
-            if (pfx != 0x66) {
+            if (pfx == 0xF3) {
+                if (!in->rm_reg)
+                    svc(SVC_UD);
+                else {
+                    mm_ldst(true, d, in->rm & 7);
+                    mmx_enter();
+                }
+            } else if (pfx == 0xF2) {
+                if (!in->rm_reg)
+                    svc(SVC_UD);
+                else {
+                    mm_ldst(false, in->rm, d & 7);
+                    mmx_enter();
+                }
+            } else if (pfx != 0x66) {
                 bad(in, "movq2dq or movdq2q (MMX)");
             } else if (in->rm_reg)
                 RR(0x1E604000u, in->rm, d);

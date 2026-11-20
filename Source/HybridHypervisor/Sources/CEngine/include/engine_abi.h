@@ -36,6 +36,9 @@
 #define CTX_SLOT (64ULL << 10)
 #define OFF_MON_CPU (OFF_MON_DATA + (3ULL << 19)) // EL1 rw: per vCPU, CTX_SLOT apart too, the monitor's own state and stack
 #define OFF_CTX_END (126ULL << 20)
+// Unified code-slot directory, in the free gap between the contexts and the block table.
+// One slot per 1 MiB of either code cache part; see CodeSlot below.
+#define OFF_CODE_DIR (192ULL << 20)
 #define OFF_HASH (1024ULL << 20) // EL0 ro, per view: indirect-branch table
 #define HASH_ENTRIES (1ULL << 16)
 #define HASH_BYTES (HASH_ENTRIES * 16)
@@ -71,6 +74,9 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_BLOCKS2 (936ULL << 20)
 #define OFF_PCMAP2 (952ULL << 20)
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
+// A part 1 block moves to part 0 by CC_PART2_WORD words; its relative branches keep their immediates only if the
+// part 1 and part 0 stub copies are the same distance apart.
+_Static_assert(OFF_STUBS2 - OFF_STUBS == OFF_CC2 - OFF_CC, "the stub copies must be congruent with the code parts");
 
 // RAM alias, EL1 only: x86 GPA + RAM_ALIAS_VA reaches guest RAM for the monitor's walker.
 #define RAM_ALIAS_VA 0xF10000000000ULL
@@ -108,6 +114,7 @@ enum {
     SVC_STOP, // literal: u32 stop reason index
     SVC_SINGLE_DONE, // end of a one-off single-instruction block, literal target follows
     // x86 events
+    SVC_STOP_CHECK = 15, // internal only: backward-branch stop poll; x16 = branch start
     SVC_SYSCALL = 16, // x16 next rip
     SVC_SYSRET,
     SVC_IRET,
@@ -237,6 +244,11 @@ typedef struct {
 
 // Why translated blocks die, for the tally.
 enum { KILL_STORE, KILL_NOTE, KILL_PT_LEAF, KILL_PT_TABLE, KILL_PT_FLOOD, KILL_RECLAIM, KILL_VIEW_DROP, KILL_DEVICE_MOVED, KILL_KINDS };
+
+// The host's part 0 spill entry handshake, stored in EngineCtx.spill_gate. See that field
+// and Engine.runLoop: only a spill publisher changes OUT to REDIRECT, and the host turns
+// that into a mon_redirect_entry resume before the next hv_vcpu_run.
+enum { ENGINE_SPILL_OUT = 0, ENGINE_SPILL_IN = 1, ENGINE_SPILL_REDIRECT = 2 };
 
 typedef struct {
     uint64_t x[31]; // +0: x0-x30, saved on every monitor entry
@@ -370,6 +382,46 @@ typedef struct {
     // cores only this vCPU's own ISB discards instructions fetched before that write.
     uint64_t code_gen __attribute__((aligned(8)));
     uint64_t code_synced;
+    // Part 0 spill generation pin/ack, appended so every earlier offset stays put. While
+    // spill_active is set, translated lookups and _mon_enter_guest consult the generation of
+    // the block a vCPU is about to run, and each vCPU acknowledges c0->spill_epoch. See the
+    // spill state machine in translate.c.
+    uint64_t spill_epoch; // host-published epoch of the phase being acknowledged
+    uint32_t spill_active; // nonzero while a spill waits for ack or reclaim: lookups go to the monitor
+    uint32_t spill_pad0;
+    uint64_t spill_pin_gen; // generation of the code slot holding this vCPU's current block
+    uint32_t spill_pin_view; // its owner view, or ~0 when the block is unknown
+    uint32_t spill_pad1;
+    uint64_t spill_ack; // the last c0->spill_epoch this vCPU acknowledged
+    // A spill cannot wait for a vCPU that is parked outside hv_vcpu_run, so the publisher may
+    // acknowledge it there, but only when the next entry is guaranteed to translate before it
+    // can run the generation being reclaimed. Appended like the fields above.
+    //   spill_resume_rip: host, the x86 rip this vCPU's next engine entry resumes at. ~0 until
+    //     the host has run or resumed it, which also marks a first entry (mon_init translates).
+    //   spill_gate: host exchange: 0 out of hv_vcpu_run, 1 entering or inside. A publisher
+    //     changes 0 to 2; the host then enters through mon_redirect_entry instead of resuming
+    //     a translated address.
+    //   spill_in_engine: host, the vCPU's run loop is active. With gate 0 it is inside a host
+    //     call, which resumes its own monitor path unless spill_parked says otherwise.
+    //   spill_parked: monitor, asleep in the HLT host wait. Its wake path translates the rip
+    //     after hlt before entering the guest, so the publisher may acknowledge it as it is.
+    uint64_t spill_resume_rip;
+    uint32_t spill_gate;
+    uint32_t spill_in_engine;
+    uint32_t spill_parked;
+    uint32_t spill_redirects; // host: entries resumed through mon_redirect_entry
+    uint32_t spill_boundary_redirects; // monitor: boundaries re-translated while a spill waited
+    uint32_t apic_irr_prio; // hybrid: highest pending QEMU APIC IRR priority class (vector & 0xf0), or 0 when empty
+    // Part 1 chunk pressure published on c0 so the monitor can proactively evict LRU chunk-holding views
+    // before the 118-chunk pool runs dry and forces a global reset.
+    uint32_t p1_free_chunks;
+    uint32_t p1_evict_low;
+    uint64_t p1_chunk_views[4]; // 256-bit mask of views currently holding >= 1 part 1 chunk
+    // HPET main counter fast path (c0 only): seqlock-protected calibration against QEMU's HPET
+    // (0xfed000f0/0xf4, 10 ns/tick). ticks = ((cntvct_el0 + tsc_counter_offset) * 125 / 3 + hpet_base_ns) / 10.
+    uint64_t hpet_base_ns;
+    uint32_t hpet_enabled;
+    uint32_t hpet_seq;
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these two from x18 with fixed offsets.
@@ -377,19 +429,106 @@ _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing p
 #define CTX_CODE_SYNCED_OFFSET 30688
 _Static_assert(__builtin_offsetof(EngineCtx, code_gen) == CTX_CODE_GEN_OFFSET, "update CTX_CODE_GEN in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, code_synced) == CTX_CODE_SYNCED_OFFSET, "update CTX_CODE_SYNCED in Monitor/vectors.s");
+// Monitor/vectors.s tests this flag before returning to EL0 and in the lookup stub; both use a fixed offset.
+#define CTX_SPILL_ACTIVE_OFFSET 30704
+_Static_assert(__builtin_offsetof(EngineCtx, spill_active) == CTX_SPILL_ACTIVE_OFFSET, "update CTX_SPILL_ACTIVE in Monitor/vectors.s");
 
 // Block table, one entry per translated block, ordered by arm_off because the code cache only grows.
+// Translation domain tag for per-PFN shared user blocks (Windows DLLs mapped by per-process page tables
+// onto identical physical frames). Bit 30 is set (same as KEY_DOMAIN) so they live in part 0 and participate
+// in shared_hash_views; bit 29 separates them from kernel/XNU directory keys (pfn < 2^23) and bit 31 = 0
+// separates them from compat directory keys (0xC0000000 | i).
+#define KEY_PFN_USER 0x60000000u
+#define KEY_PFN_COMPAT 0x01000000u
+#define IS_KEY_PFN_USER(k) (((uint32_t)(k) & 0xE0000000u) == KEY_PFN_USER)
+
 typedef struct {
     uint64_t rip;
     uint32_t arm_off; // words from the code cache base
     uint32_t arm_words;
     uint32_t map_off; // index of the first PcMap in the map array
     uint32_t map_count;
-    uint32_t key, pad; // a view, or a shared domain: links stay within one
+    uint32_t key, hb_index; // a view/shared domain, and the HostBlock index
 } BlockEntry;
+
+// The second code cache part is a pool of 1 MiB chunks. The monitor needs the geometry to find a block from an
+// ARM PC without the translator's private arrays: each chunk owns a slice of the block table whose entry 0 is a
+// header, not a block, and a slice of the pc map. The translator publishes the used count last.
+#define CC_CHUNKS 118 // CC_SIZE / (1 MiB)
+#define CC_CHUNK_WORDS (1u << 18) // 1 MiB in 32-bit words
+#define CC_CHUNK_BLOCKS 4096u // block table entries per chunk, including the header
+#define CC_CHUNK_MAPS 97748u // pc map entries per chunk
+typedef struct {
+    uint32_t used; // block table slots 1..used in this chunk are published
+    uint32_t reserved[7];
+} BlockChunkHeader;
+_Static_assert(sizeof(BlockChunkHeader) == sizeof(BlockEntry), "a chunk header must occupy one block table entry");
+_Static_assert(CC_CHUNKS == (CC_SIZE >> 20), "the chunk count must cover the second code cache part");
+_Static_assert((uint64_t)CC_CHUNKS * CC_CHUNK_BLOCKS <= BLOCKS_MAX, "part 1's chunk tables must fit its block table");
 
 // One x86 instruction boundary inside a block.
 typedef struct {
     uint16_t arm_word;
     uint16_t rip_off;
 } PcMap;
+
+// ---- Unified code-slot directory ----
+// One slot per 1 MiB of either code cache part. The monitor and the translator
+// both resolve a code address to its metadata through this table, so a block's
+// code can move between parts without changing how it is found. The table is
+// fixed in private memory and holds no pointers.
+#define CODE_SLOTS (2 * CC_CHUNKS)
+typedef struct {
+    uint64_t meta; // kind:3, owner:8, gen:16; see SLOT_*
+    uint64_t addr; // table_off:32 | map_off:32, byte offsets from private memory
+} CodeSlot;
+
+enum {
+    SLOT_FREE = 0, // no published code in this slice
+    SLOT_P1,       // a part 1 chunk: its own table and map slices
+    SLOT_LINEAR,   // part 0's append-only table and map
+    SLOT_SPILL,    // code copied out of part 1, with copied metadata
+    SLOT_RETIRED,  // no vCPU may enter this slice again
+    SLOT_P0DIRECT, // a view's part 0 chunk when part 1 has no room left: its own slices, written in place
+};
+
+#define SLOT_KIND_META(meta) ((uint32_t)((meta) & 7u))
+#define SLOT_KIND(slot) SLOT_KIND_META((slot)->meta)
+#define SLOT_OWNER_META(meta) ((uint32_t)(((meta) >> 3) & 0xffu))
+#define SLOT_GEN_META(meta) ((uint32_t)(((meta) >> 11) & 0xffffu))
+#define SLOT_META(kind, owner, gen) ((uint64_t)(uint32_t)(kind) | ((uint64_t)(uint32_t)(owner) << 3) | ((uint64_t)(uint32_t)(gen) << 11))
+#define SLOT_ADDR(table_off, map_off) ((uint64_t)(uint32_t)(table_off) | ((uint64_t)(uint32_t)(map_off) << 32))
+#define SLOT_TABLE_OFF(slot) ((uint32_t)((slot)->addr))
+#define SLOT_MAP_OFF(slot) ((uint32_t)((slot)->addr >> 32))
+
+// The index of the 1 MiB slice holding a 32-bit code word. A macro, so host
+// fixtures can shrink the geometry; `word` must be side-effect free.
+#define code_slot_index(word) ((uint32_t)((word) < (uint32_t)CC_PART2_WORD ? (word) / CC_CHUNK_WORDS : CC_CHUNKS + ((word) - (uint32_t)CC_PART2_WORD) / CC_CHUNK_WORDS))
+
+// The last entry in a sorted metadata slice with arm_off <= word, or NULL.
+// The monitor checks that the word falls inside the entry; the translator
+// leaves that to its callers, exactly as it did before the directory existed.
+static inline BlockEntry *block_in_slice(BlockEntry *table, uint32_t first, uint32_t used, uint32_t word) {
+    uint32_t lo = first, hi = first + used;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (table[mid].arm_off <= word)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo == first ? 0 : &table[lo - 1];
+}
+
+// A chunk-format metadata slice's published entry count: slot 0 is its header.
+static inline uint32_t block_slice_used(const BlockEntry *table) {
+    const BlockChunkHeader *h = (const BlockChunkHeader *)table;
+    uint32_t used = __atomic_load_n((uint32_t *)&h->used, __ATOMIC_ACQUIRE);
+    return used > CC_CHUNK_BLOCKS - 1 ? CC_CHUNK_BLOCKS - 1 : used;
+}
+
+_Static_assert(CODE_SLOTS == 2 * CC_CHUNKS && CODE_SLOTS == 236, "one slot per MiB of the two 118 MiB code cache parts");
+_Static_assert(sizeof(CodeSlot) == 16, "a code slot is two 64-bit words");
+_Static_assert(OFF_CODE_DIR >= OFF_CTX_END, "the code directory overlaps the contexts");
+_Static_assert(OFF_CODE_DIR + (uint64_t)CODE_SLOTS * sizeof(CodeSlot) <= OFF_BLOCKS, "the code directory overlaps the block table");
+_Static_assert((uint64_t)CC_CHUNKS * CC_CHUNK_MAPS <= PCMAP_BYTES / sizeof(PcMap), "part 1's chunk pc maps must fit its map region");

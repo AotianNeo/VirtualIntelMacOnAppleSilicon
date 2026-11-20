@@ -32,7 +32,7 @@ static int CredentialDirectory(BOOL create,NSError **error) {
 }
 static BOOL PrivateCredential(struct stat *st) {return S_ISREG(st->st_mode)&&st->st_uid==getuid()&&st->st_nlink==1&&!(st->st_mode&0077)&&st->st_size<=511;}
 @implementation VIMAutomaticSetup
-+ (BOOL)supportsGuest:(NSString *)guest {return [VIMSupportedGuests() containsObject:guest];}
++ (BOOL)supportsGuest:(NSString *)guest {return !VIMIsWindowsGuest(guest)&&[VIMSupportedGuests() containsObject:guest];}
 + (NSDictionary *)installerConfigurationForVolumeUUID:(NSString *)UUID error:(NSError **)error {
     if(![UUID isKindOfClass:NSString.class]||![[NSUUID alloc] initWithUUIDString:UUID]||
        [UUID isEqual:@"00000000-0000-0000-0000-000000000000"]){SetupFailure(error,VIMLocalized(@"automaticsetup.the-new-macintosh-hd-could-not-be-identified-safely", @"The new Macintosh HD could not be identified safely."));return nil;}

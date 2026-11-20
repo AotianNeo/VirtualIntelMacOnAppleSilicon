@@ -141,6 +141,7 @@ public func engine_run(_ h: OpaquePointer) -> UInt32 {
         case .halted: return ENGINE_RUN_HALTED.rawValue
         case .boundary: return ENGINE_RUN_BOUNDARY.rawValue
         case .fallback: return ENGINE_RUN_FALLBACK.rawValue
+        case .tcg: return ENGINE_RUN_TCG.rawValue
         }
     } catch {
         free(box.error)
@@ -176,6 +177,17 @@ public func engine_note_write(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64
 
 @_cdecl("engine_set_irq_line")
 public func engine_set_irq_line(_ h: OpaquePointer, _ level: Bool) { engine_ctx_set_irq_line(handle(h).engine.ctx, level) }
+
+@_cdecl("engine_get_tpr")
+public func engine_get_tpr(_ h: OpaquePointer) -> UInt32 { engine_ctx_get_tpr(handle(h).engine.ctx) }
+
+@_cdecl("engine_set_irr_prio")
+public func engine_set_irr_prio(_ h: OpaquePointer, _ prio: UInt32) { engine_ctx_set_irr_prio(handle(h).engine.ctx, prio) }
+
+@_cdecl("engine_set_hpet")
+public func engine_set_hpet(_ h: OpaquePointer, _ enabled: Bool, _ baseNs: UInt64) {
+    engine_ctx_set_hpet(handle(h).engine.ctx, enabled, baseNs)
+}
 
 @_cdecl("engine_set_tsc")
 public func engine_set_tsc(_ h: OpaquePointer, _ nsOffset: UInt64, _ tscOffset: UInt64, _ num: UInt64, _ den: UInt64) {
@@ -236,6 +248,9 @@ public func engine_request_exit(_ h: OpaquePointer) { handle(h).engine.requestSt
 
 @_cdecl("engine_request_boundary")
 public func engine_request_boundary(_ h: OpaquePointer) { handle(h).engine.requestBoundary() }
+
+@_cdecl("engine_set_stop")
+public func engine_set_stop(_ h: OpaquePointer) { engine_ctx_set_stop(handle(h).engine.ctx) }
 
 @_cdecl("engine_kick")
 public func engine_kick(_ h: OpaquePointer) { handle(h).engine.interruptRequested() }
@@ -352,6 +367,7 @@ extension Engine {
         c.pointee.cpl = s.cpl
         c.pointee.mxcsr = s.mxcsr & 0xFFC0
         c.pointee.hybrid_apic_page = s.hybrid_apic_page
+        c.pointee.apic_tpr = s.apic_tpr
         c.pointee.apic_icr_lo = s.hybrid_icr_lo
         c.pointee.apic_icr_hi = s.hybrid_icr_hi
         c.pointee.resume_mxcsr = s.mxcsr
@@ -375,6 +391,8 @@ extension Engine {
         c.pointee.fip = s.fip
         c.pointee.fdp = s.fdp
         c.pointee.req_r.0 = s.rip
+        // A spill may find this vCPU out of the engine and redirect its next entry here.
+        engine_ctx_spill_set_resume(c, s.rip)
     }
 
     func rflags() -> UInt64 {

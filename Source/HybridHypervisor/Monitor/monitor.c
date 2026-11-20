@@ -112,6 +112,7 @@ static inline void mon_lock(void) {
         __asm__ volatile("yield");
         if (!(spins & 0x3FFF)) // a long wait: the holder's thread may have lost its core, and with more vCPUs than free cores, spinning here is what keeps it off
             hostcall(HC_YIELD);
+
     }
 }
 static inline void mon_unlock(void) {
@@ -141,6 +142,7 @@ _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d);
 static inline void hostcall(u64 code) {
     register u64 x0 __asm__("x0") = code;
     __asm__ volatile("hvc #1" : : "r"(x0) : "memory");
+
 }
 
 // ---- Layout ----
@@ -149,6 +151,7 @@ static inline void hostcall(u64 code) {
 #define IPA_TO_VA(ipa) (PRIV_VA + ((ipa) - PRIV_IPA))
 #define VA_TO_IPA(va) (PRIV_IPA + ((va) - PRIV_VA))
 #define SPSR_NZCV_C (1ULL << 29)
+#define SPSR_I (1ULL << 7)
 #define SPSR_SS (1ULL << 21)
 
 #define PTE_VALID 3ULL
@@ -453,26 +456,32 @@ static void write_protect_frame(u64 gpa) {
 }
 
 // ---- Boundary lookup: ARM pc to x86 rip ----
-static BlockEntry *find_block(u64 pc) {
+// A RETIRED chunk is still executable until the host acknowledges two generations and clears it. Execution
+// and rip lookup accept it; a link must not: a new branch into a copy that is about to be cleared would
+// outlive the link. So there are two entry points over one implementation.
+static BlockEntry *find_block_kind(u64 pc, bool allow_retired) {
     u64 cc = PRIV_VA + OFF_CC;
     if ((pc < cc || pc >= cc + CC_SIZE) && (pc < PRIV_VA + OFF_CC2 || pc >= PRIV_VA + OFF_CC2 + CC_SIZE))
         return 0;
     u32 word = (u32)((pc - cc) >> 2);
-    BlockEntry *t = (BlockEntry *)PRIV(OFF_BLOCKS);
-    bool private_part = word >= CC_PART2_WORD; // two tables, each sorted
-    u64 first = private_part ? (OFF_BLOCKS2 - OFF_BLOCKS) / sizeof(BlockEntry) : 0, lo = first, hi = first + (private_part ? c0->block_count_private : c0->block_count);
-    while (lo < hi) {
-        u64 mid = (lo + hi) / 2;
-        if (t[mid].arm_off <= word)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    if (lo == first)
+    // The directory says which metadata slice this 1 MiB of code belongs to.
+    // Publish meta first, then the count it points at: both are release-stored
+    // by the host, so an acquire load of each sees a complete slice.
+    CodeSlot *s = (CodeSlot *)PRIV(OFF_CODE_DIR) + code_slot_index(word);
+    u32 kind = SLOT_KIND_META(__atomic_load_n(&s->meta, __ATOMIC_ACQUIRE));
+    if (kind != SLOT_LINEAR && kind != SLOT_P1 && kind != SLOT_SPILL && kind != SLOT_RETIRED &&
+        kind != SLOT_P0DIRECT)
         return 0;
-    BlockEntry *b = &t[lo - 1];
-    return word < b->arm_off + b->arm_words ? b : 0;
+    if (kind == SLOT_RETIRED && !allow_retired)
+        return 0;
+    BlockEntry *t = (BlockEntry *)PRIV(SLOT_TABLE_OFF(s));
+    u32 first = kind == SLOT_LINEAR ? 0 : 1;
+    u32 used = kind == SLOT_LINEAR ? (u32)c0->block_count : block_slice_used(t);
+    BlockEntry *b = block_in_slice(t, first, used, word);
+    return b && word < b->arm_off + b->arm_words ? b : 0;
 }
+static BlockEntry *find_block(u64 pc) { return find_block_kind(pc, false); }
+static BlockEntry *find_block_exec(u64 pc) { return find_block_kind(pc, true); }
 
 // x86 rip of the instruction containing pc. exact is set when pc is its first word.
 static inline u64 stubs_of(u64 pc) { return PRIV_VA + (pc >= PRIV_VA + OFF_STUBS2 ? OFF_STUBS2 : OFF_STUBS); } // of the copy in pc's part
@@ -493,6 +502,32 @@ static bool rep_page_site(u64 pc, bool *movs) {
     return false;
 }
 
+// Called from _mon_enter_guest before any guest register is restored: the vCPU is about to run
+// the block containing c->elr (or the block whose REP stub runs at c->elr). Publish that block's
+// code-slot generation and owner, then acknowledge the host's current spill epoch. An unknown
+// block pins generation 0 and view ~0, which cannot match a spilled view's generation.
+void mon_spill_pin(void) {
+    if (!__atomic_load_n(&c0->spill_active, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&c->spill_ack, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    u64 epoch = __atomic_load_n(&c0->spill_epoch, __ATOMIC_ACQUIRE);
+    u64 gen = 0, view = ~0u;
+    u64 pc = c->elr;
+    BlockEntry *b = in_rep_stub(pc) ? find_block_exec(c->x[R_LR] - 4) : find_block_exec(pc);
+    if (b) {
+        CodeSlot *s = (CodeSlot *)PRIV(OFF_CODE_DIR) + code_slot_index(b->arm_off);
+        u64 meta = __atomic_load_n(&s->meta, __ATOMIC_ACQUIRE);
+        if (meta) {
+            gen = SLOT_GEN_META(meta);
+            view = SLOT_OWNER_META(meta);
+        }
+    }
+    c->spill_pin_gen = gen;
+    c->spill_pin_view = (u32)view;
+    __atomic_store_n(&c->spill_ack, epoch, __ATOMIC_RELEASE);
+}
+
 static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
     if (in_rep_stub(pc)) { // inside a rep instruction, called from its block; the loop heads are boundaries
         bool e;
@@ -501,7 +536,7 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
                  pc == s + STUB_OFF_REP_PAGE_MOVS_HEAD || pc == s + STUB_OFF_REP_PAGE_STOS_HEAD;
         return rip;
     }
-    BlockEntry *b = find_block(pc);
+    BlockEntry *b = find_block_exec(pc); // a vCPU may still be inside a spilled, not-yet-cleared block
     *exact = false;
     *found = b != 0;
     if (!b)
@@ -637,7 +672,8 @@ static inline u32 view_asid(u32 v);
 static bool view_pinned(u32 idx) {
     for (u32 cpu = 0; cpu < c0->vcpu_count; cpu++) {
         MonCpu *m = (MonCpu *)(PRIV_VA + OFF_MON_CPU + cpu * CTX_SLOT);
-        if (m->pin[0] == idx + 1 || m->pin[1] == idx + 1 || m->pin[2] == idx + 1)
+        EngineCtx *oc = (EngineCtx *)(PRIV_VA + OFF_CTX + cpu * CTX_SLOT);
+        if (m->pin[0] == idx + 1 || m->pin[1] == idx + 1 || m->pin[2] == idx + 1 || oc->view == idx)
             return true;
     }
     return false;
@@ -650,6 +686,26 @@ static u32 view_evict(void) {
     for (u32 i = 0; i < view_count; i++)
         if (views[i].valid && !views[i].keeper && i != c->view && !view_pinned(i) && (best == MAX_VIEWS || views[i].last_used < views[best].last_used))
             best = i;
+    if (best == MAX_VIEWS)
+        return best;
+    view_drop(best);
+    return best;
+}
+
+// Proactive eviction under part 1 chunk pressure: only considers LRU evictable views that actually hold
+// >= 1 part 1 chunk, so dead/idle processes return their chunks before the pool runs dry.
+static u32 view_evict_p1(void) {
+    u64 mask[4];
+    for (u32 w = 0; w < 4; w++)
+        mask[w] = __atomic_load_n(&c0->p1_chunk_views[w], __ATOMIC_ACQUIRE);
+    u32 best = MAX_VIEWS;
+    for (u32 i = 0; i < view_count; i++) {
+        if (!(mask[i >> 6] & (1ULL << (i & 63))))
+            continue;
+        if (views[i].valid && !views[i].keeper && i != c->view && !view_pinned(i) &&
+            (best == MAX_VIEWS || views[i].last_used < views[best].last_used))
+            best = i;
+    }
     if (best == MAX_VIEWS)
         return best;
     view_drop(best);
@@ -991,13 +1047,17 @@ static inline void code_changed(u32 *word) {
 // tr_link, for a target this view already knows, with no way out of the VM. Half of all host calls in a fork loop did only this.
 static void link_here(u64 site, u32 kind, u64 arm) {
     BlockEntry *from = find_block(site), *to = find_block(arm);
-    if (from && to && from->key != to->key && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
+    // PFN-shared user blocks are only guaranteed to share the same mapping within a single 4 KiB page;
+    // cross-page transfers use a per-view lookup tail so each process resolves its own neighbor page.
+    bool same_domain = from && to && from->key == to->key &&
+        (!IS_KEY_PFN_USER(from->key) || (from->rip & ~0xfffULL) == (to->rip & ~0xfffULL));
+    if (from && to && !same_domain && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
         c->req_a[0] = site;
         c->req_a[1] = to->rip;
         hostcall(HC_CALL_TAIL);
         return;
     }
-    if (!from || !to || from->key != to->key)
+    if (!same_domain)
         return; // a link is forever, so it may only join blocks of one domain
     u32 *s = (u32 *)site, was = *s;
     if (site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // as in tr_link: a dead block's entry may have come back
@@ -1111,7 +1171,11 @@ static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
 again:;
     View *v = view_current();
     if (!single) {
-        u64 hit = view_lookup(rip);
+        // While a spill waits for acknowledgements the view's indirect-branch table can still hold the
+        // entry word of the generation being retired. Skip it: the translator's block map already points
+        // at the canonical part 0 copy, so a vCPU that takes this path leaves the old generation, which
+        // is exactly what its pin must record before the host may poison and reclaim.
+        u64 hit = __atomic_load_n(&c0->spill_active, __ATOMIC_ACQUIRE) ? 0 : view_lookup(rip);
         if (hit) {
             if (site && kind)
                 link_here(site, kind, hit);
@@ -1135,6 +1199,16 @@ again:;
     mon_lock();
     me->lock_site = 2;
     int shared = single ? -1 : shared_row(&w, v, rip);
+    if (!single) {
+        u32 p1_low = __atomic_load_n(&c0->p1_evict_low, __ATOMIC_RELAXED);
+        if (p1_low && __atomic_load_n(&c0->p1_free_chunks, __ATOMIC_ACQUIRE) < p1_low) {
+            u32 target = p1_low + 8;
+            for (int tries = 0; tries < 8 && __atomic_load_n(&c0->p1_free_chunks, __ATOMIC_ACQUIRE) < target; tries++) {
+                if (view_evict_p1() == MAX_VIEWS)
+                    break;
+            }
+        }
+    }
     mon_unlock();
     c->req_a[0] = c->view;
     c->req_a[1] = rip;
@@ -1144,6 +1218,7 @@ again:;
     c->req_a[5] = c->cr3;
     hostcall(HC_TRANSLATE);
     u64 fault = c->req_r[1];
+
     if (fault) {
         if (!c->model_kernel)
             shim_fault(14, 0x10, rip, fault - 1);
@@ -1769,18 +1844,42 @@ static void vapic_write(u32 off, u32 v) {
 }
 
 // ---- Faults ----
+// Mask virtual IRQs while software-stepping one ARM instruction in EL0: otherwise a pending IRQ
+// (e.g. from another vCPU's boundary kick) is taken before ELR_EL1 executes, livelocking ELR.
 static void step_on(void) {
-    c->spsr |= SPSR_SS;
+    c->spsr |= SPSR_SS | SPSR_I;
     if (!c->stepping) { // MDSCR_EL1.SS with SPSR.SS clear would trap at once, so it is only on while stepping
         WSR(mdscr_el1, 1);
         c->stepping = 1;
     }
 }
 static void step_off(void) {
-    c->spsr &= ~SPSR_SS;
+    c->spsr &= ~(SPSR_SS | SPSR_I);
     if (c->stepping) {
         WSR(mdscr_el1, 0);
         c->stepping = 0;
+    }
+}
+
+// Hybrid lazy APIC TPR sync: raising or repeating TPR cannot unmask a pending QEMU interrupt
+// (QEMU pulls c->apic_tpr on HC_IRQ / MMIO / exit). Lowering TPR only exits to QEMU when a
+// higher-priority IRR vector is known to be waiting or irq_line is already asserted.
+static inline void hybrid_write_tpr(u32 new_tpr) {
+    u32 old_tpr = c->apic_tpr;
+    new_tpr &= 0xffu;
+    __atomic_store_n(&c->apic_tpr, new_tpr, __ATOMIC_RELEASE);
+    if (!c->hybrid || !c->hybrid_apic_page)
+        return;
+    if ((new_tpr & 0xf0u) < (old_tpr & 0xf0u)) {
+        u32 irr_prio = __atomic_load_n(&c->apic_irr_prio, __ATOMIC_ACQUIRE);
+        if (irr_prio > (new_tpr & 0xf0u) || __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
+            c->req_a[0] = c->hybrid_apic_page + 0x80;
+            c->req_a[1] = 4;
+            c->req_a[2] = 1;
+            c->req_a[3] = new_tpr;
+            c->req_a[4] = 0;
+            hostcall(HC_MMIO);
+        }
     }
 }
 
@@ -1870,7 +1969,13 @@ static void handle_data_abort(bool lower) {
         u64 val = a.rt == 31 ? 0 : c->x[a.rt];
         u64 r = 0;
         u64 reg = (w.gpa & ~0xfffULL) == c->hybrid_apic_page && a.bytes == 4 ? w.gpa & 0xfff : 0;
-        if (reg == 0x300 || reg == 0x310) { // the kernel reads both and writes both for each IPI, and only the last write needs QEMU
+        if (reg == 0x80) { // TPR: keep the monitor's copy current, and sync lazily to QEMU's APIC
+            if (a.load)
+                r = c->apic_tpr;
+            else
+                hybrid_write_tpr((u32)val);
+            c->stat_mmio_vm++;
+        } else if (reg == 0x300 || reg == 0x310) { // the kernel reads both and writes both for each IPI, and only the last write needs QEMU
             if (a.load)
                 r = reg == 0x300 ? c->apic_icr_lo : c->apic_icr_hi;
             else if (reg == 0x310)
@@ -1881,6 +1986,33 @@ static void handle_data_abort(bool lower) {
                 hostcall(HC_APIC_ICR);
             }
             c->stat_mmio_vm++;
+        } else if (c->hybrid && a.load &&
+                   ((w.gpa == 0xfed000f0ULL && (a.bytes == 4 || a.bytes == 8)) ||
+                    (w.gpa == 0xfed000f4ULL && a.bytes == 4))) {
+            // HPET main counter read fast path: compute ticks directly from CNTVCT_EL0 using the
+            // seqlock-published QEMU HPET calibration, avoiding an HC_MMIO + BQL exit on every query.
+            u32 seq1 = __atomic_load_n(&c0->hpet_seq, __ATOMIC_ACQUIRE);
+            u32 en = __atomic_load_n(&c0->hpet_enabled, __ATOMIC_ACQUIRE);
+            u64 base_ns = __atomic_load_n(&c0->hpet_base_ns, __ATOMIC_ACQUIRE);
+            u32 seq2 = __atomic_load_n(&c0->hpet_seq, __ATOMIC_ACQUIRE);
+            if (!(seq1 & 1u) && seq1 == seq2 && en) {
+                u64 host_ns = (RSR(cntvct_el0) + c->tsc_counter_offset) * 125 / 3;
+                i64 hpet_ns = (i64)(host_ns + base_ns);
+                u64 ticks = hpet_ns > 0 ? (u64)hpet_ns / 10 : 0;
+                r = (w.gpa & 4) ? (ticks >> 32) : ticks;
+                if (a.bytes == 4)
+                    r = (u32)r;
+                c->stat_mmio_vm++;
+            } else {
+                c->req_a[0] = w.gpa;
+                c->req_a[1] = a.bytes;
+                c->req_a[2] = 0;
+                c->req_a[3] = 0;
+                c->req_a[4] = (c->stat_mmio & 255) == 0 ? rip_here(c->elr) : 0;
+                hostcall(HC_MMIO);
+                r = c->req_r[0];
+                c->stat_mmio++;
+            }
         } else if (vapic_owns(w.gpa)) {
             if (a.load)
                 r = vapic_read((u32)(w.gpa & 0xfff));
@@ -2412,7 +2544,7 @@ again:
     }
     step_off();
     if (pt_step_slot) {
-        if (refresh_host_irq)
+        if (refresh_host_irq && !(c->hybrid && __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)))
             sync_host_irq(false);
         step_on();
         return;
@@ -2426,7 +2558,7 @@ again:
     }
     if (c->hybrid)
         notes_drain();
-    bool stop_now = c->stop_requested;
+    bool stop_now = __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) != 0;
     u32 apic_vector = 0;
     bool if_open = c->rflags_sys & RF_IF;
     if (if_open)
@@ -2449,9 +2581,15 @@ again:
     }
     // Do not dequeue an interrupt before a complete x86 boundary. In the
     // shadowed fallback case the pending vector must stay visible to TCG.
+    // Skip HC_IRQ while stopping in hybrid mode: HC_BOUNDARY clears irqLine and
+    // returns to TCG's loop without contending on QEMU's BQL.
     bool can_acknowledge = !stop_now && if_open && found && exact && rip != c->irq_shadow_rip;
-    if (refresh_host_irq || (c->hybrid && can_acknowledge && !c->irq_pending && c->irq_line)) {
+    if (!stop_now && (refresh_host_irq || (c->hybrid && can_acknowledge && !c->irq_pending && c->irq_line))) {
         sync_host_irq(can_acknowledge);
+        refresh_host_irq = false;
+        stop_now = __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) != 0;
+    } else if (refresh_host_irq && !c->hybrid) {
+        sync_host_irq(false);
         refresh_host_irq = false;
     }
     waiting = if_open && (apic_vector || c->irq_pending || (c->hybrid && c->irq_line));
@@ -2465,7 +2603,15 @@ again:
             hostcall(HC_BOUNDARY);
             if (c->hybrid)
                 host_resync();
-            else if (c->req_r[0] != rip || c->tr_flushed) { // the host moved the x86 pc, or reset the code cache this pc is in
+            else if (__atomic_load_n(&c0->spill_active, __ATOMIC_ACQUIRE)) {
+                // A spill is waiting for this vCPU to pin a generation, and this boundary is the way out
+                // of a block in the copy being retired. Resuming the same translated address would pin
+                // the old generation for ever, so translate the boundary afresh: with the spill active,
+                // translate_here skips the view's stale lookup and lands on the canonical part 0 copy.
+                event_delivered = false;
+                c->spill_boundary_redirects++;
+                c->elr = translate_here(c->req_r[0], 0, 0, false);
+            } else if (c->req_r[0] != rip || c->tr_flushed) { // the host moved the x86 pc, or reset the code cache this pc is in
                 event_delivered = false;
                 c->elr = translate_here(c->req_r[0], 0, 0, false);
             }
@@ -2890,9 +3036,7 @@ static void do_mov_cr_write(void) {
             c->cr4 = v;
             break;
         case 8:
-            if (c->hybrid)
-                stop(STOP_FALLBACK, here, FB_CR8, 0, 0);
-            c->apic_tpr = (u32)(v & 15) << 4;
+            hybrid_write_tpr((u32)(v & 15) << 4);
             break;
     }
 }
@@ -3620,6 +3764,12 @@ void mon_sync(void) {
                 c->elr = c->x[R_LR];
                 break;
             }
+
+
+
+            case SVC_STOP_CHECK:
+                c->elr = c->x[16];
+                break;
             case SVC_DEAD: {
                 // Entry of an invalidated block: find it and go to a fresh translation.
                 u64 entry = c->elr - 4;
@@ -3671,6 +3821,7 @@ void mon_sync(void) {
                 }
                 u64 next = next_rip_lit();
                 if (c->hybrid) {
+
                     // Waking through TCG and the host's condition variable costs tens of us, and threads that take turns across vCPUs do it each turn. So wait a
                     // little here first, as KVM's halt polling does: it costs an idle vCPU this long per hlt, and a stop still takes it straight to TCG.
                     if ((c->rflags_sys & RF_IF) && !c->irq_pending) {
@@ -3698,7 +3849,13 @@ void mon_sync(void) {
                     c->req_a[0] = next;
                     // How long the host may sleep: until the APIC timer, in counter ticks. 0 means no deadline.
                     c->req_a[1] = c->apic_deadline_cnt;
+                    // A spill may find this vCPU here and never see it enter the monitor: publish that
+                    // the wake path below translates the rip after hlt before returning to guest code,
+                    // so the publisher can acknowledge this phase without waiting for it to wake.
+                    __atomic_store_n(&c->spill_parked, 1u, __ATOMIC_RELEASE);
                     hostcall(HC_HLT); // returns when an interrupt may be pending
+                    __atomic_store_n(&c->spill_parked, 0u, __ATOMIC_RELEASE);
+
                     if (c->req_r[0] != ~0ULL)
                         c->irq_pending = (u32)c->req_r[0] + 1;
                     else if (c->req_r[1])
@@ -3775,8 +3932,6 @@ void mon_sync(void) {
                         c->x[R_S0] = c->cr4;
                         break;
                     case 8:
-                        if (c->hybrid)
-                            stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CR8, 0, 0);
                         c->x[R_S0] = c->apic_tpr >> 4;
                         break;
                     default:
@@ -3951,6 +4106,32 @@ void mon_irq(void) {
 }
 
 void mon_fiq(void) { stop(STOP_MONITOR_FAULT, 0, 0, 0, c->elr); }
+
+// The host points a pre-acknowledged vCPU here after a spill found it outside hv_vcpu_run. req_r[0]
+// holds the x86 rip the last host exit recorded. The monitor stack the vCPU left is abandoned, so
+// translate that rip in the current view and enter the guest: mon_enter_guest then pins the
+// generation it is about to run and acknowledges the current spill epoch. Nothing can resume the
+// retired part 1 generation after reclaim.
+void mon_spill_redirect(void) {
+    step_off();
+    mon_resync = false;
+    if (c->hybrid) {
+        // Another emulator ran instructions for this vCPU: take its state, as after a fallback.
+        host_resync();
+    } else {
+        // The monitor still owns the guest state; only the address space may have moved, and a reset
+        // may have made every return stack stale. With a spill active translate_here also skips the
+        // view's stale lookup, so this lands on the copied part 0 code.
+        view_switch(cr3_key(c->cr3), view_mode());
+        if (c->tr_flushed) {
+            c->tr_flushed = 0;
+            reset_all_return_stacks();
+        }
+        deliver_depth = 0;
+        c->elr = translate_here(c->req_r[0], 0, 0, false);
+    }
+    mon_enter_guest();
+}
 
 // Set by the host once: runs first, on the initial entry.
 void mon_init(void) {

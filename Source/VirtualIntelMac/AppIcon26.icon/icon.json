@@ -1,53 +1,73 @@
 {
   "fill-specializations": [
-    { "value": { "automatic-gradient": "extended-srgb:0.925,0.935,0.950,1" } },
-    { "appearance": "dark", "value": { "automatic-gradient": "extended-srgb:0.055,0.070,0.090,1" } }
+    {
+      "value": {
+        "automatic-gradient": "extended-srgb:0.05500,0.14500,0.31000,1.00000"
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "automatic-gradient": "extended-srgb:0.02000,0.05000,0.11500,1.00000"
+      }
+    }
   ],
   "groups": [
     {
-      "blur-material": 0.25,
+      "blur-material": 0.22,
       "layers": [
         {
-          "name": "Mac",
-          "image-name": "laptop-1.svg",
-          "glass": true,
           "fill-specializations": [
-            { "value": { "solid": "extended-srgb:0.24,0.28,0.33,1" } },
-            { "appearance": "dark", "value": { "solid": "extended-srgb:0.88,0.93,0.99,1" } }
-          ]
-        }
-      ]
-    },
-    {
-      "blur-material": 0.25,
-      "opacity": 0.68,
-      "layers": [
+            {
+              "value": {
+                "automatic-gradient": "extended-srgb:0.95500,0.28500,0.13500,1.00000"
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "pane-red.svg",
+          "name": "Red Pane"
+        },
         {
-          "name": "Virtual Mac",
-          "image-name": "laptop-2.svg",
-          "glass": true,
           "fill-specializations": [
-            { "value": { "solid": "extended-srgb:0.24,0.28,0.33,1" } },
-            { "appearance": "dark", "value": { "solid": "extended-srgb:0.88,0.93,0.99,1" } }
-          ]
-        }
-      ]
-    },
-    {
-      "blur-material": 0.25,
-      "opacity": 0.58,
-      "layers": [
+            {
+              "value": {
+                "automatic-gradient": "extended-srgb:0.48500,0.78500,0.08500,1.00000"
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "pane-green.svg",
+          "name": "Green Pane"
+        },
         {
-          "name": "Intel Mac",
-          "image-name": "laptop-3.svg",
-          "glass": true,
           "fill-specializations": [
-            { "value": { "solid": "extended-srgb:0.24,0.28,0.33,1" } },
-            { "appearance": "dark", "value": { "solid": "extended-srgb:0.88,0.93,0.99,1" } }
-          ]
+            {
+              "value": {
+                "automatic-gradient": "extended-srgb:0.04500,0.65500,0.96500,1.00000"
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "pane-blue.svg",
+          "name": "Blue Pane"
+        },
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "automatic-gradient": "extended-srgb:1.00000,0.75000,0.05500,1.00000"
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "pane-yellow.svg",
+          "name": "Yellow Pane"
         }
       ]
     }
   ],
-  "supported-platforms": { "squares": "shared" }
+  "supported-platforms": {
+    "squares": "shared"
+  }
 }

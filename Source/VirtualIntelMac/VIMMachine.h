@@ -5,6 +5,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSDictionary *configuration;
 @property(nonatomic, readonly) NSString *name;
 @property(nonatomic, readonly) NSString *guest;
+/// Windows Vista / Windows 7 guest (SeaBIOS + Hybrid Hypervisor).
+@property(nonatomic, readonly) BOOL windowsGuest;
 /// PassthroughOpenGL family; independent of developer instrumentation flags.
 @property(nonatomic, readonly) BOOL preMetalGuest;
 @property(nonatomic, readonly) BOOL passthroughOpenGLEnabled;
@@ -57,6 +59,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable instancetype)createGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram
     bootMedia:(NSURL *)bootMedia installer:(NSURL *)installer qemuImage:(NSURL *)qemuImage error:(NSError **)error;
+/// Creates a SeaBIOS Windows VM package with a sparse QCOW2 disk and optional ISO.
++ (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(nullable NSURL *)installerISO
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error;
 /// Recover/publish only, under the worker ownership lock. Nil without an error
 /// means no completed disk yet; no installer, credential or scratch budget needed.
 + (nullable instancetype)recoverHostInstallJob:(NSURL *)job library:(NSURL *)library guest:(NSString *)guest

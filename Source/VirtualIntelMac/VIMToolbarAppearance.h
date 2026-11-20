@@ -3,7 +3,7 @@
 
 static inline BOOL VIMCompactToolbarEnabled(void) {
     NSNumber *saved=[NSUserDefaults.standardUserDefaults objectForKey:@"VIMCompactToolbar"];
-    return saved?saved.boolValue:YES;
+    return saved?saved.boolValue:NO;
 }
 static inline BOOL VIMUsesUnifiedToolbar(NSWindow *window) {
     return [@[@"VIMLibraryToolbar",@"GuestRunning",@"GuestStopped"] containsObject:window.toolbar.identifier?:@""];

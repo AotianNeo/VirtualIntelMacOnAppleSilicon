@@ -12,6 +12,32 @@ typedef uint64_t u64;
 typedef int32_t i32;
 typedef int64_t i64;
 
+// Why one part 1 chunk cannot move to its congruent part 0 slot. The spill's collect failure log names the
+// first refused chunk with this reason; a host fixture can check the same values.
+enum {
+    P0_FIT_OK = 0,
+    P0_FIT_CHUNK_OWNER, // the chunk is not (or no longer) in this view's write list
+    P0_FIT_CHUNK_EMPTY, // nothing published: no code, no table entries or no pc map
+    P0_FIT_CHUNK_GEOMETRY, // the counters are past the chunk's fixed slice
+    P0_FIT_SLOT_BUSY, // the congruent part 0 slot holds a spill or a P0-direct chunk
+    P0_FIT_SLOT_PAST_PART0, // the slot's end is past the part 0 code cache
+    P0_FIT_OVER_CC_LIMIT, // the slot's end is past this run's code cache budget
+    P0_FIT_STUB_REACH, // part 0 stubs cannot branch to the slot
+    P0_FIT_ENTRY_RANGE, // a published entry points outside its part 1 chunk
+    P0_FIT_REASON_COUNT
+};
+
+// Part 0 headroom policy. Part 0 is shared by kernel/shared code, spill copies and P0-direct chunks, and a
+// P0-direct slot reserves a whole 1 MiB plus a metadata slice even when only part of it is written. Leaving a
+// fraction of both the code budget and the metadata tables to everyone else keeps a kernel/shared translation
+// (which cannot use a view's P0-direct room) from arriving at a part 0 that has no append room left.
+#define P0_DIRECT_CAP_NUM 3u // P0-direct may hold at most 3/5 of part 0's words (or one slot, if smaller)
+#define P0_DIRECT_CAP_DEN 5u
+#define P0_SOFT_NUM 3u // past 3/4 of the byte budget, ask the host for a controlled reset
+#define P0_SOFT_DEN 4u
+#define P0_SOFT_META_NUM 1u // and when less than 1/8 of the block table or pc map is left for ordinary part 0
+#define P0_SOFT_META_DEN 8u
+
 #define S0 R_S0
 #define S1 R_S1
 #define S2 R_S2

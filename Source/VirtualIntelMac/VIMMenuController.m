@@ -77,8 +77,8 @@
     [self buildGuestMenus:session];
     [self.fileMenu removeAllItems];
     if(!guest) {
-        [self add:VIMLocalized(@"menu.new-virtual-intel-mac", @"New Virtual Intel Mac…") action:@selector(newMac:) key:@"n" to:self.fileMenu target:NSApp.delegate];
-        [self add:VIMLocalized(@"menu.open-virtual-intel-mac", @"Open Virtual Intel Mac…") action:@selector(openExistingMac:) key:@"o" to:self.fileMenu target:self.library];
+        [self add:@"New Virtual Machine…" action:@selector(newMac:) key:@"n" to:self.fileMenu target:NSApp.delegate];
+        [self add:@"Open Virtual Machine…" action:@selector(openExistingMac:) key:@"o" to:self.fileMenu target:self.library];
         VIMMachine *selected=self.library.selectedMachine;
         if(selected&&self.activeWindow==self.library.view.window) {
             [self.fileMenu addItem:NSMenuItem.separatorItem];

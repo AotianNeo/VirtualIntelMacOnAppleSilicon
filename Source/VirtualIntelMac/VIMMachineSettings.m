@@ -284,9 +284,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         });
     });
 }
-- (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {return @[@"General",@"Hardware",@"Sharing",NSToolbarFlexibleSpaceItemIdentifier];}
+- (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
+    return self.machine.windowsGuest?@[@"General",@"Hardware",NSToolbarFlexibleSpaceItemIdentifier]:@[@"General",@"Hardware",@"Sharing",NSToolbarFlexibleSpaceItemIdentifier];
+}
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {return [self toolbarDefaultItemIdentifiers:toolbar];}
-- (NSArray *)toolbarSelectableItemIdentifiers:(NSToolbar *)toolbar {return @[@"General",@"Hardware",@"Sharing"];}
+- (NSArray *)toolbarSelectableItemIdentifiers:(NSToolbar *)toolbar {
+    return self.machine.windowsGuest?@[@"General",@"Hardware"]:@[@"General",@"Hardware",@"Sharing"];
+}
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSString *)identifier willBeInsertedIntoToolbar:(BOOL)insert {
     NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];item.label=VIMLocalizedLabel(identifier);
     NSString *symbol=@{@"General":@"gearshape",@"Hardware":@"cpu",@"Sharing":@"folder"}[identifier];

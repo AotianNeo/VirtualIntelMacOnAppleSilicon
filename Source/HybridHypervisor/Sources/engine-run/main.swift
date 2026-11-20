@@ -4,6 +4,8 @@ import Foundation
 
 // engine-run <image> [arg0 [arg1]]: runs a flat x86-64 image under the engine's user-mode shim.
 // ENGINE_FAST_FLAGS=1 drops flag precision at faulting instructions. ENGINE_STATS=1 prints counters to stderr.
+// ENGINE_RUN_TCG=1 makes a part 0 translation stop return ENGINE_RUN_TCG instead of a global reset; the
+// --smp harness then expects ENGINE_TCG_FALLBACK_TEST=1 to treat that as the test's success condition.
 
 alarm(UInt32(ProcessInfo.processInfo.environment["ENGINE_ALARM"] ?? "") ?? 29)
 pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)

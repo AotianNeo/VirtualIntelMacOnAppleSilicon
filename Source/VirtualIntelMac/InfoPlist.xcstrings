@@ -7,13 +7,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac"
+            "value" : "Virtual Aero Glass"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac"
+            "value" : "Virtual Aero Glass"
           }
         }
       }
@@ -38,13 +38,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow your virtual Macs to use this Mac’s microphone when a guest app records audio."
+            "value" : "Allow your Windows virtual machines to use this Mac’s microphone when a guest app records audio."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "允许虚拟Intel Mac在客户机应用录音时使用此Mac的麦克风。"
+            "value" : "允许 Windows 虚拟机在客户机应用录音时使用此 Mac 的麦克风。"
           }
         }
       }
@@ -56,13 +56,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow a USB drive you choose to be connected to your virtual Mac instead of this Mac."
+            "value" : "Allow a USB drive you choose to be connected to your Windows virtual machine instead of this Mac."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "允许将你选择的USB驱动器连接到虚拟Intel Mac，供虚拟Intel Mac使用。"
+            "value" : "允许将你选择的 USB 驱动器连接到 Windows 虚拟机使用。"
           }
         }
       }
@@ -73,13 +73,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac"
+            "value" : "Virtual Aero Glass"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac"
+            "value" : "Virtual Aero Glass"
           }
         }
       }

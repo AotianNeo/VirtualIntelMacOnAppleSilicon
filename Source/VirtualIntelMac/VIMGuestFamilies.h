@@ -1,10 +1,16 @@
 #pragma once
 #import <Foundation/Foundation.h>
 
+/// Windows Vista and Windows 7 guests (SeaBIOS + Hybrid Hypervisor).
+NS_INLINE BOOL VIMIsWindowsGuest(NSString *guest) {
+    return [@[@"vista",@"win7"] containsObject:guest?:@""];
+}
+
 /// Every guest the app can create, oldest first. One source of truth for the
 /// creation grid, the installer catalog and per-family policy below.
 NS_INLINE NSArray<NSString *> *VIMSupportedGuests(void) {
-    return @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",
+    return @[@"win7",@"vista",
+             @"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",
              @"elcapitan",@"sierra",@"highsierra",@"mojave",@"catalina",@"bigsur",
              @"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"];
 }
@@ -26,14 +32,10 @@ NS_INLINE BOOL VIMIsPostBigSurGuest(NSString *guest) {
     return [@[@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
 }
 
-// Keep newer guest bring-up available without advertising it in the release
-// wizard. This is a creation policy, not a restriction on existing VM boots.
+// Creation wizard targets Windows 7 and Windows Vista by default.
 NS_INLINE NSArray<NSString *> *VIMCreationGuestChoices(BOOL experimental) {
-    if(experimental)return VIMSupportedGuests();
-    NSMutableArray<NSString *> *guests=[NSMutableArray array];
-    for(NSString *guest in VIMSupportedGuests())
-        if(!VIMIsPostBigSurGuest(guest))[guests addObject:guest];
-    return guests;
+    (void)experimental;
+    return @[@"win7",@"vista"];
 }
 
 // Budget populated System/Data bytes, their sparse QCOW2 export and working
@@ -55,6 +57,7 @@ NS_INLINE BOOL VIMUsesVirtIONetwork(NSString *guest) {
 /// 8254X driver's incompatible PHY-status interpretation. Existing Macs keep
 /// their current adapter unless the profile explicitly selects this device.
 NS_INLINE NSString *VIMNetworkDeviceModel(NSString *guest,NSDictionary *configuration) {
+    if(VIMIsWindowsGuest(guest))return @"e1000";
     if([guest isEqual:@"leopard"]&&[configuration[@"NetworkAdapter"] isEqual:@"rtl8139"])return @"rtl8139";
     return VIMUsesVirtIONetwork(guest)?@"virtio-net-pci":@"e1000-82545em";
 }
@@ -65,6 +68,7 @@ NS_INLINE NSString *VIMNetworkDeviceModel(NSString *guest,NSDictionary *configur
 /// or a forced dyld subtype. Older guests retain their qualified CPU model.
 /// QEMU's noTSX alias defaults to stepping 1, which XNU rejects as pre-C0.
 NS_INLINE NSString *VIMEmulatedCPUModel(NSString *guest,BOOL appleSilicon) {
+    if(VIMIsWindowsGuest(guest))return appleSilicon?@"max,-avx,-xsave":@"host";
     BOOL cryptex=[@[@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
     NSString *model=cryptex?
         @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid":
@@ -102,7 +106,8 @@ NS_INLINE BOOL VIMRequiresAPFSTarget(NSString *guest) {
 
 /// Release name without the "macOS" prefix, e.g. "Monterey".
 NS_INLINE NSString *VIMReleaseNameForGuest(NSString *guest) {
-    return @{@"tiger":@"Tiger",@"leopard":@"Leopard",@"snowleopard":@"Snow Leopard",@"lion":@"Lion",
+    return @{@"win7":@"7",@"vista":@"Vista",
+             @"tiger":@"Tiger",@"leopard":@"Leopard",@"snowleopard":@"Snow Leopard",@"lion":@"Lion",
              @"mountainlion":@"Mountain Lion",@"mavericks":@"Mavericks",@"yosemite":@"Yosemite",
              @"elcapitan":@"El Capitan",@"sierra":@"Sierra",@"highsierra":@"High Sierra",@"mojave":@"Mojave",
              @"catalina":@"Catalina",@"bigsur":@"Big Sur",@"monterey":@"Monterey",@"ventura":@"Ventura",
@@ -111,7 +116,8 @@ NS_INLINE NSString *VIMReleaseNameForGuest(NSString *guest) {
 
 /// Full marketing title, e.g. "macOS Monterey 12".
 NS_INLINE NSString *VIMSystemTitleForGuest(NSString *guest) {
-    return @{@"tiger":@"Mac OS X Tiger 10.4",@"leopard":@"Mac OS X Leopard 10.5",@"snowleopard":@"Mac OS X Snow Leopard 10.6",
+    return @{@"win7":@"Windows 7",@"vista":@"Windows Vista",
+             @"tiger":@"Mac OS X Tiger 10.4",@"leopard":@"Mac OS X Leopard 10.5",@"snowleopard":@"Mac OS X Snow Leopard 10.6",
              @"lion":@"Mac OS X Lion 10.7",@"mountainlion":@"OS X Mountain Lion 10.8",@"mavericks":@"OS X Mavericks 10.9",
              @"yosemite":@"OS X Yosemite 10.10",@"elcapitan":@"OS X El Capitan 10.11",@"sierra":@"macOS Sierra 10.12",
              @"highsierra":@"macOS High Sierra 10.13",@"mojave":@"macOS Mojave 10.14",@"catalina":@"macOS Catalina 10.15",
