@@ -1181,8 +1181,29 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         audioInput=@"disabled";
     NSMutableDictionary<NSNumber *,NSString *> *unavailableImages=[NSMutableDictionary new];
     NSMutableArray *baseArguments=nil;
+    BOOL windowsNeptuneGPU=NO;
+    NSString *neptuneLibPath=nil;
+    NSString *neptuneRenderServer=nil;
     if(windowsGuest) {
-        // SeaBIOS + standard VGA via vim-display + Hybrid Hypervisor (or TCG fallback).
+        NSString *gpuPref=NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"]?:config[@"WindowsGPU"];
+        if(![gpuPref isEqual:@"vga"]) {
+            NSString *bundleRuntime=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime"];
+            NSString *bundleServer=[bundleRuntime stringByAppendingPathComponent:@"libexec/virgl_render_server"];
+            NSString *bundleLib=[bundleRuntime stringByAppendingPathComponent:@"lib"];
+            NSString *devServer=root.length?[root stringByAppendingPathComponent:@"Build/GPU-arm64/libexec/virgl_render_server"]:nil;
+            NSString *devLib=root.length?[root stringByAppendingPathComponent:@"Build/GPU-arm64/lib"]:nil;
+            NSString *devAngle=root.length?[root stringByAppendingPathComponent:@"Build/GPU-arm64/ANGLE.xcarchive/Products/usr/local/lib"]:nil;
+            if([NSFileManager.defaultManager isExecutableFileAtPath:bundleServer]) {
+                neptuneRenderServer=bundleServer;
+                neptuneLibPath=bundleLib;
+                windowsNeptuneGPU=YES;
+            } else if(devServer.length&&[NSFileManager.defaultManager isExecutableFileAtPath:devServer]) {
+                neptuneRenderServer=devServer;
+                neptuneLibPath=[NSString stringWithFormat:@"%@:%@",devLib,devAngle];
+                windowsNeptuneGPU=YES;
+            }
+        }
+        // SeaBIOS + virtio-vga-gl (Neptune/DXMT) or std VGA via vim-display + Hybrid Hypervisor.
         // Windows client editions enforce a 2-socket limit; expose 1 socket x N cores.
         baseArguments=[NSMutableArray arrayWithArray:@[
             @"-name",VIMOptionPath(self.machine.name),
@@ -1194,7 +1215,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-m",memory,
             @"-rtc",@"base=localtime",
             @"-nodefaults",
-            @"-vga",@"std",
+            @"-vga",windowsNeptuneGPU?@"none":@"std",
             @"-display",@"none",
             @"-usb",
             @"-device",@"usb-kbd,id=keyboard",
@@ -1209,6 +1230,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-qmp",[NSString stringWithFormat:@"unix:%@,server=on,wait=off",qmp],
             @"-monitor",@"none",
             @"-action",@"reboot=shutdown"]];
+        if(windowsNeptuneGPU) {
+            [baseArguments addObjectsFromArray:@[@"-device",@"virtio-vga-gl,hostmem=2G,blob=true,neptune=true"]];
+            NSString *com1Log=[self.machine.URL.path stringByAppendingPathComponent:@"State/com1.log"];
+            [baseArguments addObjectsFromArray:@[@"-serial",[NSString stringWithFormat:@"file:%@",VIMOptionPath(com1Log)]]];
+        }
         if(!config[@"AudioEnabled"]||[config[@"AudioEnabled"] boolValue]) {
             NSMutableString *audio=[NSMutableString stringWithString:@"sdl,id=audio0"];
             [audio appendFormat:@",out.frequency=%lu",(unsigned long)VIMHostOutputSampleRate(VIMAudioSelection(config,NO))];
@@ -1556,6 +1582,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             environment[@"VIM_INSTALLER_DISPLAY_SOCKET"]=self.displayConnection.socketPath;
             environment[@"VIM_DISPLAY_EVENT_DRIVEN"]=@"1";
             environment[@"VIM_DISPLAY_REFRESH_MS"]=@"16";
+            if(windowsNeptuneGPU) {
+                environment[@"VIM_DISPLAY_GL"]=@"1";
+                environment[@"NPT_BACKEND"]=@"dxmt";
+                environment[@"ANGLE_DEFAULT_PLATFORM"]=@"metal";
+                environment[@"DYLD_FALLBACK_LIBRARY_PATH"]=neptuneLibPath;
+                environment[@"RENDER_SERVER_EXEC_PATH"]=neptuneRenderServer;
+                if(!environment[@"VIRGL_LOG_LEVEL"])environment[@"VIRGL_LOG_LEVEL"]=@"info";
+            }
             self.task.environment=environment;
         } else {
         if(headlessOpenGL) {

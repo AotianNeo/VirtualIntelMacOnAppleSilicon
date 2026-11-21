@@ -146,7 +146,8 @@ static bool hvdbt_direct_section(MemoryRegionSection *section)
     const char *name = memory_region_name(section->mr);
 
     if (!name || (strcmp(name, "vga.vram") && strcmp(name, "vmsvga.fifo") &&
-                  strcmp(name, "vim-gl-headless-mailbox")) || !memory_region_is_ram(section->mr)) {
+                  strcmp(name, "vim-gl-headless-mailbox") &&
+                  strcmp(name, "hostmem-background")) || !memory_region_is_ram(section->mr)) {
         return false;
     }
     /* Whole, aligned and at its BAR: the low VGA window is an alias of the same RAM, and it keeps its device path. */
@@ -155,11 +156,31 @@ static bool hvdbt_direct_section(MemoryRegionSection *section)
            QEMU_IS_ALIGNED(section->offset_within_address_space | int128_get64(section->size), qemu_real_host_page_size());
 }
 
+static uint64_t hv_hostmem_gpa;
+
+void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size);
+void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size)
+{
+    if (!hv.engine || !hv_hostmem_gpa || !host_ptr || !size) {
+        return;
+    }
+    uint64_t page = qemu_real_host_page_size();
+    uint64_t aligned = (size + page - 1) & ~(page - 1);
+    bool ok = engine_remap_direct(hv.engine, hv_hostmem_gpa + offset, host_ptr, aligned);
+    if (!ok) {
+        fprintf(stderr, "hvdbt: remap hostmem blob gpa=0x%llx size=0x%llx failed\n",
+                (unsigned long long)(hv_hostmem_gpa + offset), (unsigned long long)aligned);
+    }
+}
+
 static void hvdbt_direct_add(MemoryListener *listener, MemoryRegionSection *section)
 {
     if (hvdbt_direct_section(section)) {
         bool done = engine_map_direct(hv.engine, section->offset_within_address_space,
                                       memory_region_get_ram_ptr(section->mr), int128_get64(section->size));
+        if (done && strcmp(memory_region_name(section->mr), "hostmem-background") == 0) {
+            hv_hostmem_gpa = section->offset_within_address_space;
+        }
         char line[120];
         snprintf(line, sizeof(line), "direct map of '%s' at 0x%llx: %s", memory_region_name(section->mr),
                  (unsigned long long)section->offset_within_address_space, done ? "done" : "refused");
@@ -177,7 +198,8 @@ static void hvdbt_direct_del(MemoryListener *listener, MemoryRegionSection *sect
 /* shortcut: everything counts as written at each sync, so legacy VGA redraws whole frames. It is only the boot screens; narrow it with write protection if they ever matter. */
 static void hvdbt_direct_sync(MemoryListener *listener, MemoryRegionSection *section)
 {
-    if (hvdbt_direct_section(section)) {
+    if (hvdbt_direct_section(section) &&
+        strcmp(memory_region_name(section->mr), "hostmem-background") != 0) {
         physical_memory_set_dirty_range(memory_region_get_ram_addr(section->mr), int128_get64(section->size),
                                         1 << DIRTY_MEMORY_VGA);
     }
@@ -996,9 +1018,11 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
         if (strcmp(why, cpu->refused)) { /* on a change only: this runs at each TB miss while on TCG */
             info_report("hvdbt: vCPU %d AP hand-off stays on TCG: ENGINE_AP_TCG=1", cs->cpu_index);
         }
-    } else if (cs->cpu_index > 0 && !hvdbt_ap_state_live(env)) {
+    } else if (cs->cpu_index > 0 && !cpu->engine && !hvdbt_ap_state_live(env)) {
         /* Taking the boot snapshot over here hands the engine a zero rsp and
-         * the boot CR3, and it resets the VM. The BSP's rule is unchanged. */
+         * the boot CR3, and it resets the VM. Once cpu->engine exists the AP
+         * has already joined the live kernel and may legitimately fall back to
+         * TCG in Ring 3 with a user-mode rsp (< HVDBT_KERNEL_ADDR_MIN). */
         snprintf(why, sizeof why, "refused: AP state not live");
         if (strcmp(why, cpu->refused)) { /* on a change only: this runs at each TB miss while on TCG */
             /* A diagnostic, not a rule: a boot CR3 is a symptom of the stale

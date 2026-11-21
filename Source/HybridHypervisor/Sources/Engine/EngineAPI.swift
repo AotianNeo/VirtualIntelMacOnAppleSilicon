@@ -159,6 +159,11 @@ public func engine_map_direct(_ h: OpaquePointer, _ gpa: UInt64, _ host: UnsafeM
     handle(h).engine.mapDirect(gpa: gpa, host: host, bytes: bytes)
 }
 
+@_cdecl("engine_remap_direct")
+public func engine_remap_direct(_ h: OpaquePointer, _ gpa: UInt64, _ host: UnsafeMutableRawPointer, _ bytes: UInt64) -> Bool {
+    handle(h).engine.remapDirect(gpa: gpa, host: host, bytes: bytes)
+}
+
 @_cdecl("engine_forget_all")
 public func engine_forget_all(_ h: OpaquePointer) {
     handle(h).engine.forgetAll()

@@ -422,6 +422,9 @@ typedef struct {
     uint64_t hpet_base_ns;
     uint32_t hpet_enabled;
     uint32_t hpet_seq;
+    // Direct-mapped 64-bit PCI BAR ranges above ram_size (c0 only, e.g. virtio-gpu hostmem-background).
+    uint64_t high_direct_base[4];
+    uint64_t high_direct_end[4];
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these two from x18 with fixed offsets.

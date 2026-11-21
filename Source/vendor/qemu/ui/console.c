@@ -1458,6 +1458,12 @@ void qemu_display_early_init(DisplayOptions *opts)
 {
     assert(opts->type < DISPLAY_TYPE__MAX);
     if (opts->type == DISPLAY_TYPE_NONE) {
+#if defined(__APPLE__) && defined(CONFIG_PIXMAN) && defined(CONFIG_OPENGL)
+        if (g_strcmp0(getenv("VIM_DISPLAY_GL"), "1") == 0) {
+            extern int display_opengl;
+            display_opengl = 1;
+        }
+#endif
         return;
     }
     if (dpys[opts->type] == NULL) {

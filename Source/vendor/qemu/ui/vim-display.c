@@ -9,14 +9,26 @@
 #include "qemu/timer.h"
 #include "ui/console.h"
 #include "ui/vim-display.h"
+#include "system/system.h"
+#ifdef CONFIG_OPENGL
+#include <epoxy/egl.h>
+#include <epoxy/gl.h>
+#include "ui/egl-helpers.h"
+#endif
 #include "hw/display/apple-gfx-app-wire.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/mman.h>
 
+extern bool vim_metal_texture_copy_bgra(void *mtl_texture,
+                                        uint32_t x, uint32_t y,
+                                        uint32_t w, uint32_t h,
+                                        void *dst, uint32_t dst_stride);
+
 #define VIM_FRAME_SIZE (8192u * 8192u * 4u)
 typedef struct VIMDisplay {
     DisplayChangeListener dcl;
+    DisplayGLCtx glctx;
     uint8_t *frame;
     int socket;
     bool dirty, busy;
@@ -29,6 +41,19 @@ typedef struct VIMDisplay {
     bool cursor_dirty, visibility_dirty, cursor_visible;
     uint8_t *output;
     size_t output_size, output_sent;
+    void *metal_handle;
+    void (*metal_release)(void *);
+    uint32_t metal_x, metal_y, metal_w, metal_h;
+#ifdef CONFIG_OPENGL
+    EGLDisplay egl_dpy;
+    EGLConfig egl_cfg;
+    EGLSurface egl_surf;
+    EGLContext egl_ctx;
+    GLuint gl_tex_id;
+    GLuint gl_fbo;
+    bool gl_y_0_top;
+    uint32_t gl_x, gl_y, gl_w, gl_h;
+#endif
     /* Explicit numeric diagnosis only; no pixel capture or normal logging. */
     bool timing;
     uint64_t timing_start, last_refresh, frame_sent;
@@ -36,6 +61,7 @@ typedef struct VIMDisplay {
     uint64_t refresh_gaps, refresh_gap_ns, refresh_gap_max, refresh_work_ns, copy_ns;
     uint64_t acks, ack_ns, ack_max;
 } VIMDisplay;
+static VIMDisplay *g_vim_display;
 static void vim_read(void *opaque);
 static void vim_kick(VIMDisplay *s)
 {
@@ -221,6 +247,107 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
         }
         return;
     }
+    if (s->metal_handle) {
+        unsigned w = s->metal_w, h = s->metal_h;
+        if (w < 320 || h < 200 || w > 8192 || h > 8192) {
+            return;
+        }
+        unsigned stride = (w * 4 + 255) & ~255u;
+        uint64_t started = s->timing ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+        if (!vim_metal_texture_copy_bgra(s->metal_handle, s->metal_x, s->metal_y,
+                                         w, h, s->frame, stride)) {
+            return;
+        }
+        if (s->timing) {
+            s->copy_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - started;
+        }
+        AppleGFXAppMessage message = {.magic = APPLE_GFX_APP_MAGIC,
+            .operation = APPLE_GFX_APP_FRAME, .sequence = ++s->sequence,
+            .width = w, .height = h, .stride = stride};
+        vim_send(s, &message, NULL, 0);
+        s->busy = true;
+        s->dirty = false;
+        if (s->timing) {
+            s->frames++;
+            s->frame_sent = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        }
+        return;
+    }
+#ifdef CONFIG_OPENGL
+    if (s->gl_tex_id && s->egl_dpy != EGL_NO_DISPLAY && s->egl_ctx != EGL_NO_CONTEXT) {
+        unsigned w = s->gl_w, h = s->gl_h;
+        if (w < 320 || h < 200 || w > 8192 || h > 8192) {
+            return;
+        }
+        unsigned stride = (w * 4 + 255) & ~255u;
+        EGLContext prev_ctx = eglGetCurrentContext();
+        EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
+        EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
+        bool switched = (prev_ctx != s->egl_ctx);
+        if (switched) {
+            eglMakeCurrent(s->egl_dpy, s->egl_surf, s->egl_surf, s->egl_ctx);
+        }
+        if (!s->gl_fbo) {
+            glGenFramebuffers(1, &s->gl_fbo);
+        }
+        GLint prev_fbo = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, s->gl_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, s->gl_tex_id, 0);
+        GLenum fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        static bool logged_gl_readback = false;
+        if (!logged_gl_readback) {
+            fprintf(stderr, "vim-display: gl readback tex=%u %ux%u fbo_status=0x%x\n",
+                    s->gl_tex_id, w, h, (unsigned)fbo_status);
+            logged_gl_readback = true;
+        }
+        if (fbo_status == GL_FRAMEBUFFER_COMPLETE) {
+            size_t tight_row = (size_t)w * 4;
+            uint8_t *tmp = (uint8_t *)g_malloc(tight_row * h);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels((GLint)s->gl_x, (GLint)s->gl_y, (GLsizei)w, (GLsizei)h,
+                         GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+            static int logged_gl_px = 0;
+            if (logged_gl_px < 3) {
+                unsigned nz = 0;
+                for (size_t i = 0; i < tight_row * h; i += 4) {
+                    if (tmp[i] | tmp[i + 1] | tmp[i + 2]) nz++;
+                }
+                fprintf(stderr, "vim-display: gl frame #%d tex=%u %ux%u nonzero_px=%u\n",
+                        logged_gl_px, s->gl_tex_id, w, h, nz);
+                logged_gl_px++;
+            }
+            for (unsigned y = 0; y < h; y++) {
+                unsigned src_y = s->gl_y_0_top ? (h - 1 - y) : y;
+                const uint8_t *src = tmp + src_y * tight_row;
+                uint8_t *dst = s->frame + (size_t)y * stride;
+                for (unsigned x = 0; x < w; x++) {
+                    dst[x * 4 + 0] = src[x * 4 + 2];
+                    dst[x * 4 + 1] = src[x * 4 + 1];
+                    dst[x * 4 + 2] = src[x * 4 + 0];
+                    dst[x * 4 + 3] = 0xFF;
+                }
+            }
+            g_free(tmp);
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
+            if (switched) {
+                eglMakeCurrent(s->egl_dpy, prev_draw, prev_read, prev_ctx);
+            }
+            AppleGFXAppMessage message = {.magic = APPLE_GFX_APP_MAGIC,
+                .operation = APPLE_GFX_APP_FRAME, .sequence = ++s->sequence,
+                .width = w, .height = h, .stride = stride};
+            vim_send(s, &message, NULL, 0);
+            s->busy = true;
+            s->dirty = false;
+            return;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
+        if (switched) {
+            eglMakeCurrent(s->egl_dpy, prev_draw, prev_read, prev_ctx);
+        }
+    }
+#endif
     DisplaySurface *surface = qemu_console_surface(dcl->con);
     if (!surface || surface_is_placeholder(surface)) {
         /* QEMU's text placeholder is not guest output. Keep AppKit black until
@@ -318,6 +445,178 @@ static void vim_event_refresh(void *opaque)
     vim_refresh(&s->dcl);
 }
 
+static void vim_release_metal(VIMDisplay *s)
+{
+    if (s->metal_handle) {
+        void *h = s->metal_handle;
+        void (*cb)(void *) = s->metal_release;
+        s->metal_handle = NULL;
+        s->metal_release = NULL;
+        s->metal_x = s->metal_y = s->metal_w = s->metal_h = 0;
+        if (cb) {
+            cb(h);
+        }
+    }
+}
+
+bool vim_display_set_metal_scanout(QemuConsole *con,
+                                   void *mtl_texture,
+                                   void (*release_cb)(void *),
+                                   uint32_t x, uint32_t y,
+                                   uint32_t w, uint32_t h)
+{
+    VIMDisplay *s = g_vim_display;
+    if (!s || !mtl_texture || (con && s->dcl.con != con)) {
+        return false;
+    }
+    vim_release_metal(s);
+#ifdef CONFIG_OPENGL
+    s->gl_tex_id = 0;
+#endif
+    s->metal_handle = mtl_texture;
+    s->metal_release = release_cb;
+    s->metal_x = x;
+    s->metal_y = y;
+    s->metal_w = w;
+    s->metal_h = h;
+    s->dirty = true;
+    vim_kick(s);
+    return true;
+}
+
+static void vim_gl_scanout_disable(DisplayChangeListener *dcl)
+{
+    VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
+    vim_release_metal(s);
+#ifdef CONFIG_OPENGL
+    s->gl_tex_id = 0;
+#endif
+    s->dirty = true;
+    vim_kick(s);
+}
+
+static void vim_gl_scanout_texture(DisplayChangeListener *dcl,
+                                   uint32_t backing_id,
+                                   bool backing_y_0_top,
+                                   uint32_t backing_width,
+                                   uint32_t backing_height,
+                                   uint32_t x, uint32_t y,
+                                   uint32_t w, uint32_t h,
+                                   void *d3d_tex2d)
+{
+    VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
+    (void)backing_width;
+    (void)backing_height;
+    (void)d3d_tex2d;
+    vim_release_metal(s);
+#ifdef CONFIG_OPENGL
+    static bool logged_scanout = false;
+    if (!logged_scanout && backing_id) {
+        fprintf(stderr, "vim-display: scanout_texture id=%u %ux%u y0top=%d\n",
+                backing_id, w, h, (int)backing_y_0_top);
+        logged_scanout = true;
+    }
+    s->gl_tex_id = backing_id;
+    s->gl_y_0_top = backing_y_0_top;
+    s->gl_x = x;
+    s->gl_y = y;
+    s->gl_w = w;
+    s->gl_h = h;
+#else
+    (void)backing_id;
+    (void)backing_y_0_top;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+#endif
+    s->dirty = true;
+    vim_kick(s);
+}
+
+static void vim_gl_update(DisplayChangeListener *dcl,
+                          uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+    s->dirty = true;
+    vim_kick(s);
+}
+
+static QEMUGLContext vim_gl_create_context(DisplayGLCtx *dgc, QEMUGLParams *params)
+{
+#ifdef CONFIG_OPENGL
+    VIMDisplay *s = container_of(dgc, VIMDisplay, glctx);
+    if (s->egl_dpy != EGL_NO_DISPLAY) {
+        EGLint ctx_attribs[] = {
+            EGL_CONTEXT_MAJOR_VERSION, 3,
+            EGL_CONTEXT_MINOR_VERSION, 0,
+            EGL_NONE,
+        };
+        eglBindAPI(EGL_OPENGL_ES_API);
+        EGLContext ctx = eglCreateContext(s->egl_dpy, s->egl_cfg, s->egl_ctx, ctx_attribs);
+        if (ctx != EGL_NO_CONTEXT) {
+            return (QEMUGLContext)ctx;
+        }
+        EGLint ctx_attribs2[] = {
+            EGL_CONTEXT_MAJOR_VERSION, 2,
+            EGL_NONE,
+        };
+        ctx = eglCreateContext(s->egl_dpy, s->egl_cfg, s->egl_ctx, ctx_attribs2);
+        if (ctx == EGL_NO_CONTEXT) {
+            fprintf(stderr, "vim-display: eglCreateContext failed: 0x%x\n", eglGetError());
+        }
+        return (QEMUGLContext)ctx;
+    }
+#endif
+    (void)dgc;
+    (void)params;
+    return NULL;
+}
+
+static void vim_gl_destroy_context(DisplayGLCtx *dgc, QEMUGLContext ctx)
+{
+#ifdef CONFIG_OPENGL
+    VIMDisplay *s = container_of(dgc, VIMDisplay, glctx);
+    if (s->egl_dpy != EGL_NO_DISPLAY && ctx && (EGLContext)ctx != s->egl_ctx) {
+        eglDestroyContext(s->egl_dpy, (EGLContext)ctx);
+    }
+#else
+    (void)dgc;
+    (void)ctx;
+#endif
+}
+
+static int vim_gl_make_context_current(DisplayGLCtx *dgc, QEMUGLContext ctx)
+{
+#ifdef CONFIG_OPENGL
+    VIMDisplay *s = container_of(dgc, VIMDisplay, glctx);
+    if (s->egl_dpy != EGL_NO_DISPLAY) {
+        EGLSurface surf = ctx ? s->egl_surf : EGL_NO_SURFACE;
+        return eglMakeCurrent(s->egl_dpy, surf, surf, (EGLContext)ctx) ? 0 : -1;
+    }
+#endif
+    (void)dgc;
+    (void)ctx;
+    return -1;
+}
+
+static bool vim_gl_is_compatible_dcl(DisplayGLCtx *dgc, DisplayChangeListener *dcl)
+{
+    (void)dgc;
+    return dcl->ops->dpy_gl_update != NULL;
+}
+
+static const DisplayGLCtxOps vim_gl_ctx_ops = {
+    .dpy_gl_ctx_is_compatible_dcl = vim_gl_is_compatible_dcl,
+    .dpy_gl_ctx_create = vim_gl_create_context,
+    .dpy_gl_ctx_destroy = vim_gl_destroy_context,
+    .dpy_gl_ctx_make_current = vim_gl_make_context_current,
+};
+
 static const DisplayChangeListenerOps vim_ops = {
     .dpy_name = "virtual-intel-mac-installer",
     .dpy_gfx_update = vim_update,
@@ -326,6 +625,9 @@ static const DisplayChangeListenerOps vim_ops = {
     .dpy_cursor_define = vim_cursor_define,
     .dpy_mouse_set = vim_mouse_set,
     .dpy_gfx_check_format = qemu_pixman_check_format,
+    .dpy_gl_scanout_disable = vim_gl_scanout_disable,
+    .dpy_gl_scanout_texture = vim_gl_scanout_texture,
+    .dpy_gl_update = vim_gl_update,
 };
 
 void vim_display_init(void)
@@ -390,6 +692,38 @@ void vim_display_init(void)
     s->dcl.con = qemu_console_lookup_default();
     if (!s->dcl.con) {
         vim_fail("no graphical console");
+    }
+    g_vim_display = s;
+    if (display_opengl) {
+#ifdef CONFIG_OPENGL
+        s->egl_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (s->egl_dpy != EGL_NO_DISPLAY && eglInitialize(s->egl_dpy, NULL, NULL)) {
+            eglBindAPI(EGL_OPENGL_ES_API);
+            EGLint cfg_attribs[] = {
+                EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                EGL_RED_SIZE, 8,
+                EGL_GREEN_SIZE, 8,
+                EGL_BLUE_SIZE, 8,
+                EGL_ALPHA_SIZE, 8,
+                EGL_NONE,
+            };
+            EGLint ncfg = 0;
+            if (eglChooseConfig(s->egl_dpy, cfg_attribs, &s->egl_cfg, 1, &ncfg) && ncfg > 0) {
+                EGLint pb_attribs[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+                s->egl_surf = eglCreatePbufferSurface(s->egl_dpy, s->egl_cfg, pb_attribs);
+                EGLint master_attribs[] = {
+                    EGL_CONTEXT_MAJOR_VERSION, 3,
+                    EGL_CONTEXT_MINOR_VERSION, 0,
+                    EGL_NONE,
+                };
+                s->egl_ctx = eglCreateContext(s->egl_dpy, s->egl_cfg, EGL_NO_CONTEXT, master_attribs);
+                qemu_egl_display = s->egl_dpy;
+            }
+        }
+#endif
+        s->glctx.ops = &vim_gl_ctx_ops;
+        qemu_console_set_display_gl_ctx(s->dcl.con, &s->glctx);
     }
     qemu_set_fd_handler(s->socket, vim_read, NULL, s);
     qemu_console_register_listener(s->dcl.con, &s->dcl, &vim_ops);

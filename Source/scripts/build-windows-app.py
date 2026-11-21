@@ -35,6 +35,10 @@ def main():
     engine_pkg = engine_out / "Package"
     qemu_src = source / "vendor/qemu"
     qemu_build = build_root / "QEMU-arm64"
+    gpu_prefix = build_root / "GPU-arm64"
+    angle_inc = build_root / "GPU-src/WebKit/Source/ThirdParty/ANGLE/include"
+    angle_lib = gpu_prefix / "ANGLE.xcarchive/Products/usr/local/lib"
+    has_gpu_stack = (gpu_prefix / "lib/libvirglrenderer.1.dylib").is_file() and (gpu_prefix / "libexec/virgl_render_server").is_file()
     app_derived = build_root / "App"
     output_app = args.output or (build_root / "Products" / "Virtual Aero Glass.app")
 
@@ -45,7 +49,7 @@ def main():
     # 2. arm64 QEMU with HybridHypervisor (--disable-pvg)
     qemu_build.mkdir(parents=True, exist_ok=True)
     if args.rebuild_qemu or not (qemu_build / "build.ninja").is_file():
-        run([
+        qemu_cfg = [
             str(qemu_src / "configure"),
             "--target-list=x86_64-softmmu",
             "--without-default-features",
@@ -66,7 +70,18 @@ def main():
             "--disable-plugins",
             f"--python={sys.executable}",
             f"-Dhvdbt_engine={engine_pkg}",
-        ], cwd=qemu_build)
+        ]
+        cfg_env = os.environ.copy()
+        if has_gpu_stack:
+            qemu_cfg.extend([
+                "--enable-cocoa",
+                "--enable-opengl",
+                "--enable-virglrenderer",
+                f"--extra-cflags=-I{angle_inc}",
+                f"--extra-ldflags=-L{angle_lib} -Wl,-rpath,@executable_path/../lib",
+            ])
+            cfg_env["PKG_CONFIG_PATH"] = f"{gpu_prefix / 'lib/pkgconfig'}:/opt/homebrew/lib/pkgconfig"
+        run(qemu_cfg, cwd=qemu_build, env=cfg_env)
 
     if args.rebuild_qemu or not (qemu_build / "qemu-system-x86_64").is_file() or not (qemu_build / "qemu-img").is_file():
         run(["ninja", f"-j{args.jobs}", "qemu-system-x86_64", "qemu-img"], cwd=qemu_build)
@@ -97,6 +112,8 @@ def main():
 
     runtime_dir = output_app / "Contents/Resources/Runtime"
     bin_dir = runtime_dir / "bin"
+    lib_dir = runtime_dir / "lib"
+    libexec_dir = runtime_dir / "libexec"
     bios_dir = runtime_dir / "pc-bios"
     bin_dir.mkdir(parents=True, exist_ok=True)
     bios_dir.mkdir(parents=True, exist_ok=True)
@@ -105,6 +122,54 @@ def main():
         dst = bin_dir / tool
         shutil.copy2(qemu_build / tool, dst)
         dst.chmod(0o755)
+
+    bundled_dylibs = []
+    bundled_server = None
+    if has_gpu_stack:
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        libexec_dir.mkdir(parents=True, exist_ok=True)
+        gpu_libs = [
+            gpu_prefix / "lib/libvirglrenderer.1.dylib",
+            gpu_prefix / "lib/libdxmt-native.dylib",
+            gpu_prefix / "lib/libepoxy.0.dylib",
+            angle_lib / "libEGL.dylib",
+            angle_lib / "libGLESv2.dylib",
+        ]
+        for src_lib in gpu_libs:
+            if src_lib.is_file():
+                dst_lib = lib_dir / src_lib.name
+                shutil.copy2(src_lib, dst_lib)
+                dst_lib.chmod(0o755)
+                bundled_dylibs.append(dst_lib)
+        bundled_server = libexec_dir / "virgl_render_server"
+        shutil.copy2(gpu_prefix / "libexec/virgl_render_server", bundled_server)
+        bundled_server.chmod(0o755)
+        # Ensure bundled binaries resolve GPU dylibs from Runtime/lib via @rpath
+        for binary in [bin_dir / "qemu-system-x86_64", bundled_server] + bundled_dylibs:
+            if binary in (bin_dir / "qemu-system-x86_64", bundled_server):
+                subprocess.run(
+                    ["install_name_tool", "-add_rpath", "@executable_path/../lib", str(binary)],
+                    check=False,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                subprocess.run(
+                    ["install_name_tool", "-id", f"@rpath/{binary.name}", str(binary)],
+                    check=False,
+                    stderr=subprocess.DEVNULL,
+                )
+                subprocess.run(
+                    ["install_name_tool", "-add_rpath", "@loader_path", str(binary)],
+                    check=False,
+                    stderr=subprocess.DEVNULL,
+                )
+            for old_prefix in (str(gpu_prefix / "lib"), str(angle_lib), "/usr/local/lib"):
+                for name in ("libvirglrenderer.1.dylib", "libdxmt-native.dylib", "libepoxy.0.dylib", "libEGL.dylib", "libGLESv2.dylib"):
+                    subprocess.run(
+                        ["install_name_tool", "-change", f"{old_prefix}/{name}", f"@rpath/{name}", str(binary)],
+                        check=False,
+                        stderr=subprocess.DEVNULL,
+                    )
 
     bios_src = qemu_src / "pc-bios"
     patterns = ("*.rom", "bios*.bin", "vgabios*.bin", "kvmvapic.bin", "linuxboot*.bin", "multiboot*.bin", "pvh.bin")
@@ -115,6 +180,10 @@ def main():
 
     # 5. Clear xattrs & codesign nested binaries with Hypervisor entitlement
     run(["xattr", "-cr", str(output_app)])
+    for dylib in bundled_dylibs:
+        run(["codesign", "--force", "--sign", "-", str(dylib)])
+    if bundled_server:
+        run(["codesign", "--force", "--sign", "-", str(bundled_server)])
     run([
         "codesign", "--force", "--sign", "-",
         "--entitlements", str(qemu_src / "accel/hvf/entitlements.plist"),

@@ -241,7 +241,16 @@ static inline u64 *pool_page(u32 idx) { return (u64 *)(POOL_VA + (u64)idx * 4096
 static inline u32 pool_index(const void *p) { return (u32)(((u64)p - POOL_VA) >> 12); }
 // ram_size is the top of RAM: below it there can be holes, which belong to devices.
 static inline bool is_ram(u64 gpa) { return gpa < c->ram_size && (page_info[gpa >> 12] & PI_RAM); }
-static inline bool is_direct(u64 gpa) { return gpa < c->ram_size && (page_info[gpa >> 12] & PI_DIRECT); }
+static inline bool is_direct(u64 gpa) {
+    if (gpa < c->ram_size)
+        return (page_info[gpa >> 12] & PI_DIRECT) != 0;
+    for (u32 i = 0; i < 4; i++) {
+        u64 end = __atomic_load_n(&c0->high_direct_end[i], __ATOMIC_ACQUIRE);
+        if (end && gpa >= c0->high_direct_base[i] && gpa < end)
+            return true;
+    }
+    return false;
+}
 
 
 static u32 pool_alloc(u32 view, u32 level, u64 guest_table, u64 va_base) {
@@ -396,6 +405,8 @@ static bool guest_write(u64 va, const void *in, u32 n, u32 access) {
 
 // ---- rmap: who maps this frame writable ----
 static void rmap_add(u64 gpa, u64 *pte) {
+    if (gpa >= c->ram_size)
+        return;
     LOCK_REQUIRED();
     u32 node;
     if (rmap_free) {
@@ -412,6 +423,8 @@ static void rmap_add(u64 gpa, u64 *pte) {
     rmap_head[fr] = node;
 }
 static void rmap_remove(u64 gpa, u64 *pte) {
+    if (gpa >= c->ram_size)
+        return;
     u32 fr = (u32)(gpa >> 12), want = (u32)(((u64)pte - POOL_VA) >> 3);
     u32 *link = &rmap_head[fr];
     while (*link) {
@@ -436,6 +449,8 @@ static u64 pte_va(const u64 *pte, const ShadowDesc *d) {
 
 // Clears writability of every shadow mapping of this frame.
 static void write_protect_frame(u64 gpa) {
+    if (gpa >= c->ram_size)
+        return;
     u32 fr = (u32)(gpa >> 12);
     u32 it = rmap_head[fr];
     rmap_head[fr] = 0;
@@ -2045,7 +2060,7 @@ static void handle_data_abort(bool lower) {
         }
     }
     u64 gpa = w.gpa & ~0xfffULL;
-    u8 pi = page_info[gpa >> 12];
+    u8 pi = gpa < c->ram_size ? page_info[gpa >> 12] : 0;
     if (write && (pi & PI_CODE)) {
         // A store to a frame holding translated code. Kill those translations, run the store from a one-off block so that later
         // instructions in the same block see the new bytes, and leave the page writable until code runs from it again.

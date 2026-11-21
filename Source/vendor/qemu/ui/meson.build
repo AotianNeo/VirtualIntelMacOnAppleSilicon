@@ -48,11 +48,11 @@ libui_sources = files(
 if pixman.found()
   libui_sources += files('cp437.c', 'vt100.c')
   if host_os == 'darwin'
-    libui_sources += files('vim-display.c')
+    libui_sources += files('vim-display.c', 'vim-display-metal.m')
   endif
 endif
 libui = static_library('qemuui', libui_sources + genh,
-  dependencies: [pixman, spice_headers],
+  dependencies: [pixman, spice_headers, opengl],
   build_by_default: false)
 ui = declare_dependency(objects: libui.extract_all_objects(recursive: false), dependencies: [pixman])
 system_ss.add(png)

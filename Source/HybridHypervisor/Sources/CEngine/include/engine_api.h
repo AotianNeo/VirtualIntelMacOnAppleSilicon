@@ -102,6 +102,7 @@ void *engine_ram(EngineHandle *engine);
 // Maps device memory that is plain host RAM into the VM, so that guest access needs no exit. The caller keeps it coherent with anything that watches
 // it, such as a display's dirty log. Page-aligned to the host's page. False if it cannot be done, and the device path goes on serving it.
 bool engine_map_direct(EngineHandle *engine, uint64_t gpa, void *host, uint64_t bytes);
+bool engine_remap_direct(EngineHandle *engine, uint64_t gpa, void *host, uint64_t bytes);
 // Takes it out again, while no guest code is running on the vCPU.
 void engine_unmap_direct(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
 void engine_mark_device(EngineHandle *engine, uint64_t gpa, uint64_t bytes);

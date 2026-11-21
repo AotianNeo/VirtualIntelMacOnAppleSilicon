@@ -160,6 +160,10 @@ public final class Engine {
         try hvCheck("hv_vm_create") {
             if #available(macOS 13.0, *) {
                 let config = hv_vm_config_create()
+                var maxIPA: UInt32 = 0
+                if hv_vm_config_get_max_ipa_size(&maxIPA) == HV_SUCCESS && maxIPA > 36 {
+                    _ = hv_vm_config_set_ipa_size(config, maxIPA)
+                }
                 if #available(macOS 26.0, *) {
                     _ = hv_vm_config_set_ipa_granule(config, HV_IPA_GRANULE_16KB)
                 }
@@ -476,9 +480,9 @@ public final class Engine {
             throw EngineError.stop("Hybrid hardware TSO requires macOS 15 or later")
         }
         try sys(HV_SYS_REG_MAIR_EL1, 0xFF)
-        // 48-bit VA both ways, 4 KB granule, 16-bit ASIDs from TTBR0, 36-bit IPA.
+        // 48-bit VA both ways, 4 KB granule, 16-bit ASIDs from TTBR0, 40-bit IPA (1 TB, for 64-bit PCI BARs).
         let tcr: UInt64 =
-            16 | 16 << 16 | 3 << 12 | 1 << 10 | 1 << 8 | 3 << 28 | 1 << 26 | 1 << 24 | 2 << 30 | 1 << 32 | 1 << 36
+            16 | 16 << 16 | 3 << 12 | 1 << 10 | 1 << 8 | 3 << 28 | 1 << 26 | 1 << 24 | 2 << 30 | 2 << 32 | 1 << 36
         try sys(HV_SYS_REG_TCR_EL1, tcr)
         try sys(HV_SYS_REG_TTBR0_EL1, bootTTBR)
         try sys(HV_SYS_REG_TTBR1_EL1, bootTTBR)
@@ -1097,14 +1101,41 @@ public final class Engine {
     }
 
     public func mapDirect(gpa: UInt64, host: UnsafeMutableRawPointer, bytes: UInt64) -> Bool {
-        // A frame must be describable to the monitor, and must not be RAM already.
-        guard gpa + bytes <= ramTop else { return false }
-        let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
-        for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) where pageInfo[Int(frame)] & UInt8(PI_RAM) != 0 { return false }
         let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
+        if gpa + bytes <= ramTop {
+            // A frame must be describable to the monitor, and must not be RAM already.
+            let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
+            for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) where pageInfo[Int(frame)] & UInt8(PI_RAM) != 0 { return false }
+            guard hv_vm_map(host, gpa, Int(bytes), rwx) == HV_SUCCESS else { return false }
+            for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) { pageInfo[Int(frame)] |= UInt8(PI_DIRECT) }
+            return true
+        }
+        guard gpa >= ramTop, bytes > 0, gpa &+ bytes > gpa else { return false }
+        var slot = -1
+        withUnsafePointer(to: &firstContext.pointee.high_direct_end) { ptr in
+            ptr.withMemoryRebound(to: UInt64.self, capacity: 4) { ends in
+                for i in 0..<4 where ends[i] == 0 { slot = i; break }
+            }
+        }
+        guard slot >= 0 else { return false }
         guard hv_vm_map(host, gpa, Int(bytes), rwx) == HV_SUCCESS else { return false }
-        for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) { pageInfo[Int(frame)] |= UInt8(PI_DIRECT) }
+        withUnsafeMutablePointer(to: &firstContext.pointee.high_direct_base) { ptr in
+            ptr.withMemoryRebound(to: UInt64.self, capacity: 4) { $0[slot] = gpa }
+        }
+        withUnsafeMutablePointer(to: &firstContext.pointee.high_direct_end) { ptr in
+            ptr.withMemoryRebound(to: UInt64.self, capacity: 4) { $0[slot] = gpa + bytes }
+        }
         return true
+    }
+
+    /// Refresh Hypervisor.framework's Stage-2 backing pages for a sub-range of an
+    /// already direct-mapped region (e.g. after mmap(MAP_FIXED) replaces a virtio-gpu
+    /// hostmem blob's backing shm_fd pages on macOS, where there is no mmu_notifier).
+    public func remapDirect(gpa: UInt64, host: UnsafeMutableRawPointer, bytes: UInt64) -> Bool {
+        let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
+        let rcUnmap = hv_vm_unmap(gpa, Int(bytes))
+        let rcMap = hv_vm_map(host, gpa, Int(bytes), rwx)
+        return rcUnmap == HV_SUCCESS && rcMap == HV_SUCCESS
     }
 
     public func forgetAll() {
@@ -1120,8 +1151,24 @@ public final class Engine {
     }
 
     public func unmapDirect(gpa: UInt64, bytes: UInt64) {
-        let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
-        for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) { pageInfo[Int(frame)] &= ~UInt8(PI_DIRECT) }
+        if gpa + bytes <= ramTop {
+            let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
+            for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) { pageInfo[Int(frame)] &= ~UInt8(PI_DIRECT) }
+        } else {
+            withUnsafeMutablePointer(to: &firstContext.pointee.high_direct_base) { basePtr in
+                basePtr.withMemoryRebound(to: UInt64.self, capacity: 4) { bases in
+                    withUnsafeMutablePointer(to: &firstContext.pointee.high_direct_end) { endPtr in
+                        endPtr.withMemoryRebound(to: UInt64.self, capacity: 4) { ends in
+                            for i in 0..<4 where bases[i] == gpa && ends[i] == gpa + bytes {
+                                ends[i] = 0
+                                bases[i] = 0
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
         gate.condition.lock()
         for engine in gate.engines { engine.ctx.pointee.direct_flush = 1 }
         gate.condition.unlock()
