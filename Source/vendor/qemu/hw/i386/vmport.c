@@ -531,6 +531,38 @@ static const char *vmport_guestrpc_guestinfo_override(const char *key)
         return "release";
     }
 
+    /*
+     * Host-side WDDM VSync pacing controls queried by vm3dmp.sys on boot via
+     * guestinfo.svga.wddm.*.
+     *
+     * By default vm3dmp.sys uses a coarse KeSetTimerEx DPC timer whose period
+     * drifts to ~43-52 Hz on Windows, causing DWM/browser 60 fps video drops.
+     * Defaulting vsyncThread="TRUE" switches vm3dmp.sys to its dedicated
+     * QPC-paced VSync thread (measured 59.998 Hz WaitForVBlank / 60.012 Hz
+     * DwmFlush with <1 ms jitter) with zero guest edits or CLI flags.
+     * Explicit env overrides: VMVGA_VSYNC_THREAD (e.g. FALSE), VMVGA_VSYNC_HZ,
+     * VMVGA_VSYNC_TOLERANCE.
+     */
+    if (!strcmp(key, "guestinfo.svga.wddm.vsyncDefaultHz")) {
+        const char *v = g_getenv("VMVGA_VSYNC_HZ");
+        if (v != NULL && v[0] != '\0') {
+            return v;
+        }
+    }
+    if (!strcmp(key, "guestinfo.svga.wddm.vsyncThread")) {
+        const char *v = g_getenv("VMVGA_VSYNC_THREAD");
+        if (v != NULL && v[0] != '\0') {
+            return v;
+        }
+        return "TRUE";
+    }
+    if (!strcmp(key, "guestinfo.svga.wddm.vsyncToleranceFactor")) {
+        const char *v = g_getenv("VMVGA_VSYNC_TOLERANCE");
+        if (v != NULL && v[0] != '\0') {
+            return v;
+        }
+    }
+
     return NULL;
 }
 

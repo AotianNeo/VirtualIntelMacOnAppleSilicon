@@ -2994,6 +2994,69 @@ static void vmsvga3d_renderer_realize(struct vmsvga_state_s *s)
         return;
     }
 
+#ifdef __APPLE__
+    /*
+     * Out-of-the-box DXVK/MoltenVK defaults (respect explicit user overrides):
+     * - MoltenVK lifetime & attachment preservation fixes: prevent GPU page
+     *   faults from premature chunk frees / early timeline signals and stop
+     *   MoltenVK from discarding DWM partial-damage render-target contents.
+     * - DXVK_ASYNC_PIPELINES=1 + DXVK_ASYNC_WAIT_MS=500: prevents cold
+     *   glyph-atlas draws from being dropped on Chrome/DWM startup while
+     *   avoiding synchronous multi-second stalls.
+     * - DXVK_MVK_STATIC_VERTEX_STRIDES=0 on vGPU10/11: D3D11 multi-binding
+     *   video shaders (e.g. Chrome ANGLE D3D11) fail compilation with
+     *   VK_ERROR_INITIALIZATION_FAILED when static strides are forced; keep
+     *   static strides enabled by default only on legacy D3D9 vGPU9 (Win7).
+     */
+    g_setenv("DXVK_CHUNK_FREE_GRACE", "1", false);
+    g_setenv("DXVK_HOLD_EMPTY_CHUNKS", "1", false);
+    g_setenv("DXVK_MVK_COMPLETION_FENCE", "1", false);
+    g_setenv("DXVK_FORCE_DEPTH_LOAD", "1", false);
+    g_setenv("DXVK_FORCE_COLOR_LOAD", "1", false);
+    g_setenv("DXVK_NO_COLOR_STORE_DISCARD", "1", false);
+    g_setenv("DXVK_ASYNC_PIPELINES", "1", false);
+    g_setenv("DXVK_ASYNC_WAIT_MS", "500", false);
+    g_setenv("DXVK_CONFIG", "dxvk.numCompilerThreads = 3", false);
+    g_setenv("DXVK_MVK_STATIC_VERTEX_STRIDES",
+             s->vgpu_generation >= VMSVGA_VGPU_10 ? "0" : "1", false);
+
+    /*
+     * MoltenVK's monolithic vkCreatePipelineCache() deserialization scales
+     * poorly (~1 s/MiB) and holds DXVK's global pipeline cache mutex across
+     * all compiler workers on the first DWM draw call; an unbounded 13+ MiB
+     * cache stalls desktop login for 11+ seconds and drops initial Aero draws.
+     * Auto-rotate oversized caches (default cap 2 MiB; override in KiB via
+     * VMVGA_PIPELINE_CACHE_MAX_KB, 0 disables).
+     */
+    {
+        const char *cache_path = getenv("DXVK_PIPELINE_CACHE_FILE");
+        if (cache_path != NULL && cache_path[0] != '\0') {
+            uint64_t max_kb = 2048;
+            const char *cap_env = getenv("VMVGA_PIPELINE_CACHE_MAX_KB");
+            if (cap_env != NULL && cap_env[0] != '\0') {
+                char *end = NULL;
+                unsigned long long v = strtoull(cap_env, &end, 10);
+                if (end != cap_env) {
+                    max_kb = (uint64_t)v;
+                }
+            }
+            if (max_kb > 0) {
+                struct stat st;
+                if (stat(cache_path, &st) == 0 && st.st_size > 0 &&
+                    (uint64_t)st.st_size > max_kb * 1024ULL) {
+                    if (unlink(cache_path) == 0) {
+                        fprintf(stderr,
+                                "VMVGA: rotated oversized DXVK pipeline cache "
+                                "%s (%" PRIu64 " KiB > %" PRIu64 " KiB)\n",
+                                cache_path,
+                                (uint64_t)st.st_size / 1024ULL, max_kb);
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     s->dxvk = vmsvga3d_dxvk_create(
         s->active_valid ? s->active_width : 0,
         s->active_valid ? s->active_height : 0, s->debug, &local_err);
@@ -20568,8 +20631,11 @@ static uint32_t vmsvga3d_devcap[SVGA3D_DEVCAP_MAX] = {
       [SVGA3D_DEVCAP_SURFACEFMT_ATI1] = 0x00006005,
       [SVGA3D_DEVCAP_SURFACEFMT_ATI2] = 0x00006005,
       [SVGA3D_DEVCAP_DEAD1] = 0x00000000,
-      /* Historical name: SVGA3D_DEVCAP_VIDEO_DECODE. */
-      [SVGA3D_DEVCAP_DEAD8] = 0x00000001,
+      /* Historical name: SVGA3D_DEVCAP_VIDEO_DECODE.
+       * Keep 0 by default because SVGA_3D_CMD_VIDEO_* (1228-1235) are probe
+       * stubs; advertising 1 tricks guests/browsers into enabling broken
+       * hardware H.264 / VideoProcessor paths. Opt-in via VMVGA_VIDEO_PROBE=1. */
+      [SVGA3D_DEVCAP_DEAD8] = 0x00000000,
       [SVGA3D_DEVCAP_DEAD9] = 0x00000000,
       [SVGA3D_DEVCAP_LINE_AA] = 0x00000001,
       [SVGA3D_DEVCAP_LINE_STIPPLE] = 0x00000000,
@@ -20974,13 +21040,22 @@ static bool vmsvga3d_dx_devcap_definition_supported(uint32_t index)
     case SVGA3D_DEVCAP_DXFMT_CxV8U8:
     case SVGA3D_DEVCAP_DXFMT_X8L8V8U8:
     case SVGA3D_DEVCAP_DXFMT_A2W10V10U10:
+    case SVGA3D_DEVCAP_DXFMT_P8:
+    case SVGA3D_DEVCAP_DXFMT_R10G10B10_XR_BIAS_A2_UNORM:
+        return true;
+    /*
+     * Do NOT force-advertise YUV/NV12 DXFMTs (UYVY/YUY2/NV12/YV12) when the
+     * live DXVK/MoltenVK backend cannot create them natively.  Reporting
+     * SVGA3D_DXFMT_SUPPORTED for unmaterializable NV12 surfaces tricks
+     * Chromium's DirectComposition video overlay into creating NV12 textures
+     * that stay non-resident (resident=0) and render black/green video.
+     * Keep an env opt-in (VMVGA_FAKE_YUV_DXFMT=1) for legacy diagnostics.
+     */
     case SVGA3D_DEVCAP_DXFMT_UYVY:
     case SVGA3D_DEVCAP_DXFMT_YUY2:
     case SVGA3D_DEVCAP_DXFMT_NV12:
-    case SVGA3D_DEVCAP_DXFMT_P8:
-    case SVGA3D_DEVCAP_DXFMT_R10G10B10_XR_BIAS_A2_UNORM:
     case SVGA3D_DEVCAP_DXFMT_YV12:
-        return true;
+        return g_strcmp0(getenv("VMVGA_FAKE_YUV_DXFMT"), "1") == 0;
     default:
         return false;
     }
@@ -21072,6 +21147,10 @@ static uint32_t vmsvga3d_get_devcap(struct vmsvga_state_s *s,
     }
 
     value = vmsvga3d_devcap[index];
+
+    if (index == SVGA3D_DEVCAP_DEAD8) {
+        return g_strcmp0(getenv("VMVGA_VIDEO_PROBE"), "1") == 0 ? 1 : 0;
+    }
 
     if (index == SVGA3D_DEVCAP_SM5) {
         return s != NULL && s->vgpu_generation == VMSVGA_VGPU_11 ? 1 : 0;

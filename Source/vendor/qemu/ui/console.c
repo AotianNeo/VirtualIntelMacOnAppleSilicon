@@ -1633,6 +1633,14 @@ bool qemu_metal_zc_acquire_mtl_texture(int expected_w, int expected_h,
                                     out_w, out_h, out_seq);
 }
 
+void qemu_metal_zc_release_mtl_texture(void *mtl_tex)
+{
+    const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);
+    if (ops && ops->release_mtl_texture) {
+        ops->release_mtl_texture(mtl_tex);
+    }
+}
+
 void qemu_metal_zc_record_present(uint64_t elapsed_us)
 {
     const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);

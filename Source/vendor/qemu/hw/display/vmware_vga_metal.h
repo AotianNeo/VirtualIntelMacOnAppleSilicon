@@ -46,13 +46,15 @@ bool vmsvga_metal_zc_present_sdl(void *sdl_renderer, int surf_w, int surf_h,
 
 /*
  * Native Metal frontend (ui/cocoa.m CAMetalLayer) zero-copy acquisition API.
- * On success, *out_mtl_tex receives a retained id<MTLTexture> backed by the
- * latest completed IOSurfaceRef (caller must release it via Objective-C
- * release). expected_w/expected_h <= 0 accepts any dimensions.
+ * On success, *out_mtl_tex receives a retained, reader-pinned id<MTLTexture>
+ * backed by the latest completed IOSurfaceRef.  Caller must release it via
+ * vmsvga_metal_zc_release_mtl_texture() once GPU sampling has completed.
+ * expected_w/expected_h <= 0 accepts any dimensions.
  */
 bool vmsvga_metal_zc_acquire_mtl_texture(int expected_w, int expected_h,
                                          void **out_mtl_tex, uint32_t *out_w,
                                          uint32_t *out_h, uint64_t *out_seq);
+void vmsvga_metal_zc_release_mtl_texture(void *mtl_tex);
 void vmsvga_metal_zc_record_present(uint64_t elapsed_us);
 void vmsvga_metal_zc_set_notify_cb(VMSVGAMetalNotifyFn cb);
 

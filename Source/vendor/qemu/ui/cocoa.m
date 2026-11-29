@@ -281,6 +281,11 @@ static void handleAnyDeviceErrors(Error * err)
     id<MTLSamplerState> metalSamplerLinear;
     uint64_t iosurfPresentedSeq;
     BOOL iosurfActive;
+    BOOL metalLayerConfigured;
+    CGRect metalLayerFrame;
+    CGFloat metalLayerScale;
+    BOOL metalLayerFramebufferOnly;
+    CGSize metalLayerDrawableSize;
     NSTimer *resizeDebounceTimer;
     uint32_t pendingResizeW;
     uint32_t pendingResizeH;
@@ -931,8 +936,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         metalLayer.framebufferOnly = YES;
         metalLayer.maximumDrawableCount = 3;
         metalLayer.presentsWithTransaction = NO;
+        metalLayer.displaySyncEnabled = YES;
         metalLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         [[self layer] insertSublayer:metalLayer below:cursorLayer];
+        metalLayerConfigured = NO;
     }
     metalLayer.device = dev;
 
@@ -1024,14 +1031,29 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                     ? [[self window] backingScaleFactor]
                     : 1.0;
 
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    metalLayer.frame = [self bounds];
-    metalLayer.contentsScale = scale;
-    metalLayer.framebufferOnly = canSample ? YES : NO;
-    metalLayer.drawableSize = CGSizeMake((CGFloat)dw, (CGFloat)dh);
-    metalLayer.hidden = NO;
-    [CATransaction commit];
+    CGRect targetFrame = [self bounds];
+    BOOL targetFbOnly = canSample ? YES : NO;
+    CGSize targetDrawableSize = CGSizeMake((CGFloat)dw, (CGFloat)dh);
+    if (!metalLayerConfigured ||
+        !CGRectEqualToRect(metalLayerFrame, targetFrame) ||
+        metalLayerScale != scale ||
+        metalLayerFramebufferOnly != targetFbOnly ||
+        !CGSizeEqualToSize(metalLayerDrawableSize, targetDrawableSize) ||
+        metalLayer.hidden) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        metalLayer.frame = targetFrame;
+        metalLayer.contentsScale = scale;
+        metalLayer.framebufferOnly = targetFbOnly;
+        metalLayer.drawableSize = targetDrawableSize;
+        metalLayer.hidden = NO;
+        [CATransaction commit];
+        metalLayerFrame = targetFrame;
+        metalLayerScale = scale;
+        metalLayerFramebufferOnly = targetFbOnly;
+        metalLayerDrawableSize = targetDrawableSize;
+        metalLayerConfigured = YES;
+    }
 
     id<CAMetalDrawable> drawable = [metalLayer nextDrawable];
     if (!drawable) {
@@ -1106,7 +1128,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     uint64_t seq = 0;
     if (!qemu_metal_zc_acquire_mtl_texture(0, 0, &raw_tex, &tw, &th, &seq) ||
         raw_tex == NULL) {
-        if (iosurfActive) {
+        if (iosurfActive && !qemu_metal_zc_is_active()) {
             iosurfActive = NO;
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
@@ -1117,15 +1139,21 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         return;
     }
 
-    id<MTLTexture> tex = (id<MTLTexture>)raw_tex; /* retained by producer */
+    id<MTLTexture> tex = (id<MTLTexture>)raw_tex; /* retained & reader-pinned */
     if (!force && iosurfActive && seq == iosurfPresentedSeq) {
-        [tex release];
+        qemu_metal_zc_release_mtl_texture(raw_tex);
         return;
     }
 
     uint64_t t0_us = cocoa_now_us();
-    BOOL ok = [self drawMetalTexture:tex done:NULL opaque:NULL];
-    [tex release];
+    /*
+     * Keep the IOSurface ring slot pinned until CAMetalLayer's GPU command
+     * buffer completes sampling it (drawMetalTexture invokes done(opaque)
+     * inside [command addCompletedHandler:] and on every early-error path).
+     */
+    BOOL ok = [self drawMetalTexture:tex
+                                done:qemu_metal_zc_release_mtl_texture
+                              opaque:raw_tex];
 
     if (ok) {
         iosurfActive = YES;
@@ -3100,6 +3128,9 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
 
     qemu_console_register_listener(qemu_console_lookup_default(),
                                    &dcl, &dcl_ops);
+    /* Pump display services (pending D3D10 queries, cursor, IRQ drain) at
+     * ~62.5 Hz rather than the 30 ms / 33 Hz default to match 60 fps playback. */
+    qemu_console_listener_set_refresh(&dcl, 16);
     kbd = qkbd_state_init(dcl.con);
     qemu_add_mouse_mode_change_notifier(&mouse_mode_change_notifier);
     [cocoaView notifyMouseModeChange];

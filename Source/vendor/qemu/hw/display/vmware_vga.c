@@ -6474,8 +6474,25 @@ static bool vmsvga_cmd_requires_bql(struct vmsvga_state_s *s, uint32_t cmd)
 
     case SVGA_3D_CMD_DEFINE_GB_SCREENTARGET:
     case SVGA_3D_CMD_DESTROY_GB_SCREENTARGET:
-    case SVGA_3D_CMD_BIND_GB_SCREENTARGET:
         return true;
+
+    case SVGA_3D_CMD_BIND_GB_SCREENTARGET:
+#ifdef __APPLE__
+        /* Steady-state IOSurface zero-copy flips only touch render_lock-owned
+         * ScreenTarget metadata and never call BQL display helpers; keep them
+         * off-BQL to eliminate per-frame render-thread -> BQL handoff jitter. */
+        return !s->svga3d_capable || !s->active_valid ||
+               s->screen_direct_active || s->screen_handoff_active ||
+               s->screen_frontend_deferred ||
+               s->svga3d->legacy_present_pending ||
+               s->svga3d->screen_target_dirty_sid != SVGA3D_INVALID_ID ||
+               s->svga3d->screen_target_dirty_count != 0 ||
+               s->svga3d->screen_target_retired_pending ||
+               s->svga3d->screen_target_frontend_commit_pending ||
+               !vmsvga_metal_zc_is_active();
+#else
+        return true;
+#endif
 
     case SVGA_3D_CMD_UPDATE_GB_SCREENTARGET:
         return !s->svga3d_capable;
@@ -12658,6 +12675,7 @@ static const QemuMetalZcOps vmsvga_metal_zc_ops = {
     .is_active = vmsvga_metal_zc_is_active,
     .has_new_frame = vmsvga_metal_zc_has_new_frame,
     .acquire_mtl_texture = vmsvga_metal_zc_acquire_mtl_texture,
+    .release_mtl_texture = vmsvga_metal_zc_release_mtl_texture,
     .record_present = vmsvga_metal_zc_record_present,
     .set_notify_cb = vmsvga_metal_zc_set_notify_cb,
 };

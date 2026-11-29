@@ -496,6 +496,7 @@ typedef struct QemuMetalZcOps {
     bool (*acquire_mtl_texture)(int expected_w, int expected_h,
                                 void **out_mtl_tex, uint32_t *out_w,
                                 uint32_t *out_h, uint64_t *out_seq);
+    void (*release_mtl_texture)(void *mtl_tex);
     void (*record_present)(uint64_t elapsed_us);
     void (*set_notify_cb)(QemuMetalZcNotifyFn cb);
 } QemuMetalZcOps;
@@ -508,6 +509,7 @@ bool qemu_metal_zc_has_new_frame(uint64_t last_presented_seq);
 bool qemu_metal_zc_acquire_mtl_texture(int expected_w, int expected_h,
                                        void **out_mtl_tex, uint32_t *out_w,
                                        uint32_t *out_h, uint64_t *out_seq);
+void qemu_metal_zc_release_mtl_texture(void *mtl_tex);
 void qemu_metal_zc_record_present(uint64_t elapsed_us);
 void qemu_metal_zc_set_notify_cb(QemuMetalZcNotifyFn cb);
 
