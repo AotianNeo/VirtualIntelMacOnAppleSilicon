@@ -34,6 +34,28 @@ static const ZydisDecoder *active_decoder(void) {
     return tr_compat ? &dec32 : &dec64;
 }
 
+// Pure x86 instruction byte-length probe (1..15) via Zydis without mutating translator state.
+// Used by static TCG fallback lookahead to advance past unsupported VEX/EVEX/x87/etc. opcodes.
+int x86_ext_insn_len(const u8 *b, int avail, bool compat, bool *out_is_ud) {
+    if (out_is_ud)
+        *out_is_ud = false;
+    if (!b || avail <= 0)
+        return 0;
+    ensure_decoders();
+    ZydisDecodedInstruction zi;
+    const ZydisDecoder *dec = compat ? &dec32 : &dec64;
+    ZyanStatus st = ZydisDecoderDecodeInstruction(dec, (ZydisDecoderContext *)0,
+                                                  b, (ZyanUSize)avail, &zi);
+    if (!ZYAN_SUCCESS(st) || zi.length == 0 || zi.length > 15 || zi.length > (u8)avail)
+        return 0;
+    if (out_is_ud && (zi.mnemonic == ZYDIS_MNEMONIC_UD0 ||
+                      zi.mnemonic == ZYDIS_MNEMONIC_UD1 ||
+                      zi.mnemonic == ZYDIS_MNEMONIC_UD2)) {
+        *out_is_ud = true;
+    }
+    return (int)zi.length;
+}
+
 static int zydis_gpr_idx(ZydisRegister r, u8 *sz, bool *high) {
     if (high)
         *high = false;

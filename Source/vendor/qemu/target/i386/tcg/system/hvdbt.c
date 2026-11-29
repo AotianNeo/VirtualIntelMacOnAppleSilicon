@@ -78,13 +78,36 @@ static struct {
 /* As the engine's MAX_VCPUS. */
 #define HVDBT_MAX_CPUS 16
 
+/* Adaptive TCG fallback lookahead & quota progression (P2 #13). */
+#define HVDBT_FALLBACK_LOOKAHEAD_INSNS   8
+#define HVDBT_FALLBACK_STEP_0            64u
+#define HVDBT_FALLBACK_STEP_1            512u
+#define HVDBT_FALLBACK_STEP_2            4096u
+#define HVDBT_FALLBACK_REPEAT_WINDOW_NS  (20LL * 1000 * 1000) /* 20 ms */
+#define HVDBT_FALLBACK_REPEAT_SLOTS      4
+
+typedef struct {
+    uint64_t rip;
+    uint64_t cr3;
+    int64_t last_ns;
+    uint8_t streak;
+} HvFallbackHistEntry;
+
 typedef struct {
     EngineHandle *engine;
     bool in_engine;
     bool until_kernel; /* after a reset: firmware and boot loaders stay on TCG, as on a first boot */
     bool tcg_ran; /* normal TBs have been generated: engine writes may have made them stale, and nothing tells TCG */
     bool fallback_quantum;
+    bool fallback_isolated;
+    bool fallback_hard_tripped;
     unsigned fallback_left;
+    uint8_t fallback_step; /* 0 -> 64, 1 -> 512, 2 -> 4096 */
+    uint8_t fallback_entry_cpl;
+    uint64_t fallback_entry_cr3;
+    int64_t fallback_last_ext_ns;
+    HvFallbackHistEntry fallback_hist[HVDBT_FALLBACK_REPEAT_SLOTS];
+    uint8_t fallback_hist_next;
     bool transition_guard; /* temporary selector/interrupt state, checked at every TB */
     /* Pages TCG wrote since DIRTY_MEMORY_CODE was last cleared for them. Only the vCPU thread touches this. */
     HvdbtWriteSpan written;
@@ -967,6 +990,9 @@ static void hvdbt_sync_tlb_flush(CPUState *cs)
     }
     if (cpu->fallback_quantum) {
         cpu->fallback_left = 0;
+        cpu->fallback_step = 0;
+        cpu->fallback_last_ext_ns = 0;
+        cpu->fallback_hard_tripped = true;
     }
 }
 
@@ -1073,7 +1099,15 @@ static void hvdbt_reset(void *opaque)
         hv_cpus[i].until_kernel = true;
         hv_cpus[i].protect_all = true;
         hv_cpus[i].fallback_quantum = false;
+        hv_cpus[i].fallback_isolated = false;
+        hv_cpus[i].fallback_hard_tripped = false;
         hv_cpus[i].fallback_left = 0;
+        hv_cpus[i].fallback_step = 0;
+        hv_cpus[i].fallback_entry_cpl = 0;
+        hv_cpus[i].fallback_entry_cr3 = 0;
+        hv_cpus[i].fallback_last_ext_ns = 0;
+        memset(hv_cpus[i].fallback_hist, 0, sizeof(hv_cpus[i].fallback_hist));
+        hv_cpus[i].fallback_hist_next = 0;
         hv_cpus[i].transition_guard = false;
     }
 }
@@ -1302,10 +1336,71 @@ static void hvdbt_finish(CPUState *cs)
     vm_stop(RUN_STATE_INTERNAL_ERROR);
 }
 
-/* Keep the soft TLB and compiled blocks while TCG owns dense VEX work.
+static unsigned hvdbt_adaptive_quota(uint8_t step)
+{
+    static const unsigned quotas[3] = {
+        HVDBT_FALLBACK_STEP_0,
+        HVDBT_FALLBACK_STEP_1,
+        HVDBT_FALLBACK_STEP_2,
+    };
+    return quotas[step < 3 ? step : 2];
+}
+
+/* Side-effect-free read of guest instruction bytes across up to two RAM pages. */
+static size_t hvdbt_read_guest_code(CPUState *cs, vaddr pc, uint8_t *out, size_t max_len)
+{
+    uint8_t *ram = memory_region_get_ram_ptr(current_machine->ram);
+    size_t got = 0;
+
+    while (got < max_len) {
+        vaddr va = pc + got;
+        TranslateForDebugResult page;
+        if (!cpu_translate_for_debug(cs, va & TARGET_PAGE_MASK, &page)) {
+            break;
+        }
+        if (page.physaddr < HIGH_RAM && page.physaddr >= hv.below_4g) {
+            break;
+        }
+        uint64_t off = page.physaddr >= HIGH_RAM
+            ? page.physaddr - HIGH_RAM + hv.below_4g
+            : page.physaddr;
+        if (off >= hv.ram_bytes) {
+            break;
+        }
+        size_t page_off = (size_t)(va & ~TARGET_PAGE_MASK);
+        if (off + page_off >= hv.ram_bytes) {
+            break;
+        }
+        size_t chunk = MIN(max_len - got, (size_t)TARGET_PAGE_SIZE - page_off);
+        if (off + page_off + chunk > hv.ram_bytes) {
+            chunk = (size_t)(hv.ram_bytes - (off + page_off));
+        }
+        memcpy(out + got, ram + off + page_off, chunk);
+        got += chunk;
+    }
+    return got;
+}
+
+/* Hard privilege/address-space circuit breaker invoked from TCG helpers
+ * (syscall/sysenter/sysret/sysexit/int/iret/CR3 switch). */
+static void hvdbt_trip_fallback(CPUState *cs)
+{
+    if (cs->cpu_index >= HVDBT_MAX_CPUS) {
+        return;
+    }
+    HvCpu *cpu = HV(cs);
+    if (cpu->fallback_quantum) {
+        cpu->fallback_left = 0;
+        cpu->fallback_step = 0;
+        cpu->fallback_last_ext_ns = 0;
+        cpu->fallback_hard_tripped = true;
+    }
+}
+
+/* Keep the soft TLB and compiled blocks while TCG owns dense unimplemented work.
  * Every block remains guarded and unchained, even across exceptions or a
- * temporary state the engine cannot accept. Interrupts are normal after the
- * first forced fallback. Exact debugger/icount/SMC requests keep their count. */
+ * temporary state the engine cannot accept. Privilege/CR3 boundaries hard-trip
+ * any extended quota immediately back to HVDBT. */
 static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
                                    uint32_t cflags, bool exact, bool *handoff)
 {
@@ -1316,6 +1411,28 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
     if (!cpu->fallback_quantum && !cpu->transition_guard) {
         return cflags;
     }
+    if (cpu->fallback_quantum && cpu->fallback_left > 0 && !exact) {
+        CPUX86State *env = cpu_env(cs);
+        bool trip = cpu->fallback_hard_tripped ||
+            env->cr[3] != cpu->fallback_entry_cr3 ||
+            (uint8_t)(flags & HF_CPL_MASK) != cpu->fallback_entry_cpl;
+        if (!trip) {
+            uint8_t peek[16];
+            size_t got = hvdbt_read_guest_code(cs, pc, peek, sizeof(peek));
+            if (got > 0 &&
+                engine_is_priv_boundary_insn(pc, peek, got,
+                                             (int)(flags & HF_CPL_MASK),
+                                             !(flags & HF_CS64_MASK))) {
+                trip = true;
+            }
+        }
+        if (trip) {
+            cpu->fallback_left = 0;
+            cpu->fallback_step = 0;
+            cpu->fallback_last_ext_ns = 0;
+            cpu->fallback_hard_tripped = false;
+        }
+    }
     if ((cpu->transition_guard || !cpu->fallback_left) && !exact) {
         if (hvdbt_want_engine(cs, pc, flags)) {
             /* Keep the request armed until hvdbt_run actually enters the
@@ -1324,12 +1441,30 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
             return cflags;
         }
         if (!cpu->transition_guard) {
-            cpu->fallback_left = 65536;
+            if (cpu->fallback_isolated) {
+                cpu->fallback_quantum = false;
+                cpu->fallback_isolated = false;
+                cpu->fallback_left = 0;
+                cpu->fallback_hard_tripped = false;
+                return cflags;
+            }
+            if (!cpu->fallback_hard_tripped && cpu->fallback_step < 2) {
+                cpu->fallback_step++;
+            }
+            cpu->fallback_left = hvdbt_adaptive_quota(cpu->fallback_step);
+            CPUX86State *env = cpu_env(cs);
+            cpu->fallback_entry_cr3 = env->cr[3];
+            cpu->fallback_entry_cpl = (uint8_t)(flags & HF_CPL_MASK);
+            cpu->fallback_hard_tripped = false;
         }
     }
     unsigned count = cflags & CF_COUNT_MASK;
+    if (!count) {
+        count = (cpu->fallback_quantum && cpu->fallback_left > 0)
+            ? MIN(cpu->fallback_left, 256u) : 256u;
+    }
     return (cflags & ~CF_COUNT_MASK) | CF_HANDOFF_GUARD |
-        CF_NO_GOTO_TB | CF_NO_GOTO_PTR | (count ? count : 256);
+        CF_NO_GOTO_TB | CF_NO_GOTO_PTR | count;
 }
 
 static void hvdbt_completed_tb(CPUState *cs, unsigned instructions)
@@ -1342,31 +1477,106 @@ static void hvdbt_completed_tb(CPUState *cs, unsigned instructions)
     }
 }
 
-/* Run the unsupported instruction without an interrupt ahead of it. Dense
- * VEX workloads otherwise retranslate/invalidate a whole page for every AVX
- * instruction (for example XNU's AVX2 SHA routines). Let TCG execute a bounded
- * block there instead; normal control-flow/fault exits still end the block.
- * Other fallbacks retain their single-instruction hand-off. */
+/* Run the unsupported instruction without an interrupt ahead of it.
+ * Use CEngine's x86 decoder to look ahead up to 8 instructions (stopping at
+ * branches/ret/syscall): isolated rare instructions (e.g. x87 fyl2x) get
+ * fallback_left = 1 for immediate HVDBT re-entry, while confirmed consecutive
+ * unimplemented sequences or rapid same-RIP repeats escalate 64 -> 512 -> 4096. */
 static void hvdbt_prepare_step(CPUState *cs)
 {
     CPUX86State *env = cpu_env(cs);
+    HvCpu *cpu = HV(cs);
     unsigned instructions = 1;
+    bool allow_extend = !(env->hflags & HF_INHIBIT_IRQ_MASK) &&
+        (env->hflags & HF_LMA_MASK) &&
+        ((env->hflags & HF_CS64_MASK) || (env->hflags & HF_CS32_MASK));
 
-    TranslateForDebugResult page;
-    if ((env->hflags & HF_CS64_MASK) && !(env->hflags & HF_INHIBIT_IRQ_MASK) &&
-        cpu_translate_for_debug(cs, env->eip & TARGET_PAGE_MASK, &page)) {
-        uint64_t off = page.physaddr >= HIGH_RAM ? page.physaddr - HIGH_RAM + hv.below_4g : page.physaddr;
-        if ((page.physaddr >= HIGH_RAM || page.physaddr < hv.below_4g) && off < hv.ram_bytes) {
-            uint64_t byte = off + (env->eip & ~TARGET_PAGE_MASK);
-            if (byte < hv.ram_bytes) {
-                uint8_t *ram = memory_region_get_ram_ptr(current_machine->ram);
-                uint8_t opcode = qatomic_read(&ram[byte]);
-                if (opcode == 0xc4 || opcode == 0xc5) {
-                    instructions = 256;
-                    HV(cs)->fallback_quantum = true;
-                    HV(cs)->fallback_left = 65536;
+    cpu->fallback_quantum = false;
+    cpu->fallback_isolated = false;
+    cpu->fallback_left = 0;
+    cpu->fallback_hard_tripped = false;
+
+    if (allow_extend) {
+        uint8_t buf[144];
+        size_t got = hvdbt_read_guest_code(cs, env->eip, buf, sizeof(buf));
+        int cpl = (int)(env->hflags & HF_CPL_MASK);
+        bool compat = !(env->hflags & HF_CS64_MASK);
+        EngineFallbackProbe probe;
+
+        engine_probe_fallback_lookahead(env->eip, buf, got, cpl, compat,
+                                        HVDBT_FALLBACK_LOOKAHEAD_INSNS, &probe);
+
+        if (probe.current_decoded && !probe.current_is_priv_or_io) {
+            int64_t now_ns = g_get_monotonic_time() * 1000LL;
+            uint64_t rip = env->eip;
+            uint64_t cr3 = env->cr[3];
+            bool same_rip_repeat = false;
+            uint8_t repeat_streak = 0;
+            int match = -1;
+
+            for (int i = 0; i < HVDBT_FALLBACK_REPEAT_SLOTS; i++) {
+                if (cpu->fallback_hist[i].rip == rip &&
+                    cpu->fallback_hist[i].cr3 == cr3 &&
+                    cpu->fallback_hist[i].last_ns != 0) {
+                    match = i;
+                    break;
                 }
             }
+            if (match >= 0) {
+                if (now_ns - cpu->fallback_hist[match].last_ns <=
+                    HVDBT_FALLBACK_REPEAT_WINDOW_NS) {
+                    same_rip_repeat = true;
+                    if (cpu->fallback_hist[match].streak < 3) {
+                        cpu->fallback_hist[match].streak++;
+                    }
+                    repeat_streak = cpu->fallback_hist[match].streak;
+                } else {
+                    cpu->fallback_hist[match].streak = 0;
+                }
+                cpu->fallback_hist[match].last_ns = now_ns;
+            } else {
+                int slot = cpu->fallback_hist_next++ & (HVDBT_FALLBACK_REPEAT_SLOTS - 1);
+                cpu->fallback_hist[slot].rip = rip;
+                cpu->fallback_hist[slot].cr3 = cr3;
+                cpu->fallback_hist[slot].last_ns = now_ns;
+                cpu->fallback_hist[slot].streak = 0;
+            }
+
+            bool consecutive_unimpl = probe.lookahead_unsupported > 0;
+            if (!consecutive_unimpl && !same_rip_repeat) {
+                cpu->fallback_quantum = true;
+                cpu->fallback_isolated = true;
+                cpu->fallback_left = 1;
+                cpu->fallback_step = 0;
+                cpu->fallback_last_ext_ns = 0;
+                instructions = 1;
+            } else {
+                uint8_t step = 0;
+                if (consecutive_unimpl) {
+                    if (cpu->fallback_last_ext_ns != 0 &&
+                        now_ns - cpu->fallback_last_ext_ns <=
+                            HVDBT_FALLBACK_REPEAT_WINDOW_NS) {
+                        step = cpu->fallback_step < 2 ? (uint8_t)(cpu->fallback_step + 1) : 2;
+                    } else {
+                        step = 0;
+                    }
+                }
+                if (same_rip_repeat && repeat_streak > 0) {
+                    uint8_t rep_step = (uint8_t)MIN(repeat_streak - 1, 2);
+                    if (!consecutive_unimpl || rep_step > step) {
+                        step = rep_step;
+                    }
+                }
+                unsigned quota = hvdbt_adaptive_quota(step);
+                cpu->fallback_quantum = true;
+                cpu->fallback_isolated = false;
+                cpu->fallback_step = step;
+                cpu->fallback_left = quota;
+                cpu->fallback_last_ext_ns = now_ns;
+                instructions = MIN(quota, 256u);
+            }
+            cpu->fallback_entry_cr3 = cr3;
+            cpu->fallback_entry_cpl = (uint8_t)cpl;
         }
     }
     /* A cached fallback is checked against the bytes actually decoded for
@@ -1408,6 +1618,8 @@ static void hvdbt_run(CPUState *cs)
         return;
     }
     cpu->fallback_quantum = false;
+    cpu->fallback_isolated = false;
+    cpu->fallback_hard_tripped = false;
     cpu->fallback_left = 0;
     cpu->transition_guard = false;
     hvdbt_put_state(cs);
@@ -1770,6 +1982,7 @@ static const TcgHandoffOps hvdbt_ops = {
     .kick = hvdbt_kick,
     .note_write = hvdbt_note_write,
     .sync_tlb_flush = hvdbt_sync_tlb_flush,
+    .trip_fallback = hvdbt_trip_fallback,
 };
 
 static void __attribute__((constructor)) hvdbt_init(void)

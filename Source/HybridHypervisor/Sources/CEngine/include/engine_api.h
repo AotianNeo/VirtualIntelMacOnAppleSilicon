@@ -4,6 +4,7 @@
 #pragma once
 #include "latency.h"
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -164,6 +165,27 @@ void engine_tally_sample(EngineHandle *engine, uint64_t rip, uint32_t cpl, uint6
 uint64_t engine_progress(EngineHandle *engine);
 // Any thread, for a stall report: whether the vCPU is in hv_vcpu_run, the last host call, the monitor's interrupt state and its last-saved registers.
 void engine_debug_text(EngineHandle *engine, char *out, unsigned long size);
+
+// Static lookahead probe at a TCG fallback site (thread-safe, zero translator state mutation).
+typedef struct {
+    bool current_decoded;          // true if instruction at rip had a valid x86 length (1..15)
+    bool current_supported;        // true if CEngine natively translates instruction at rip
+    bool current_is_priv_or_io;    // true if instruction at rip is hlt/priv/system/IO (always single-step)
+    uint8_t current_len;           // byte length of instruction at rip (0 if undecodable/truncated)
+    uint8_t lookahead_scanned;     // number of subsequent instructions decoded (0..max_lookahead)
+    uint8_t lookahead_unsupported; // number of subsequent instructions not natively translatable by CEngine
+    bool stopped_at_branch;        // stopped early on branch/call/ret/syscall/sysenter/int/iret/boundary
+    bool truncated;                // ran out of readable bytes before scanning max_lookahead or branch
+} EngineFallbackProbe;
+
+void engine_probe_fallback_lookahead(uint64_t rip, const uint8_t *code, size_t code_len,
+                                     int cpl, bool compat, int max_lookahead,
+                                     EngineFallbackProbe *out);
+
+// True if the instruction at rip is a privilege or CR3 boundary
+// (syscall, sysenter, sysret, sysexit, int, int3, iret, or mov cr3, reg).
+bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code_len,
+                                   int cpl, bool compat);
 
 // Atomic helpers the Swift side needs, implemented in C.
 void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);

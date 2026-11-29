@@ -33,6 +33,9 @@
 #include "qemu/log.h"
 #ifdef CONFIG_TCG
 #include "accel/tcg/cpu-loop.h"
+#ifndef CONFIG_USER_ONLY
+#include "accel/tcg/handoff.h"
+#endif
 #include "tcg/insn-start-words.h"
 #endif
 
@@ -220,6 +223,9 @@ void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
             tlb_flush(env_cpu(env));
         }
     }
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+    tcg_handoff_trip_fallback(env_cpu(env));
+#endif
 }
 
 void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)
