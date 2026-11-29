@@ -34,6 +34,7 @@
 #include "hw/isa/isa.h"
 #include "hw/i386/vmport.h"
 #include "hw/i386/vmport-vmvga.h"
+#include "hw/i386/vmport_hgfs.h"
 #include "target/i386/cpu.h"
 
 #ifndef QEMU_VERSION_MAJOR
@@ -91,7 +92,7 @@
 #define VMPORT_RUN_PROGRAM_DONE_MAX    64
 #define VMPORT_GUESTRPC_COOKIE_FLAG    0x80000000
 #define VMPORT_GUESTRPC_MAX_CHANNELS   128
-#define VMPORT_GUESTRPC_MAX_MESSAGE    (64 * 1024)
+#define VMPORT_GUESTRPC_MAX_MESSAGE    (1024 * 1024)
 #define VMPORT_GUESTRPC_TIMEOUT_US     (80 * G_USEC_PER_SEC)
 
 /* VMware Tools GuestNicInfoV1 wire layout (open-vm-tools guestInfo.h). */
@@ -332,6 +333,9 @@ struct VMPortState {
 
     /* Ring buffer of Run_Program_Done RPCI completion events */
     GQueue run_prog_done;
+
+    /* HGFS (Host-Guest File System) shared folders server */
+    VMPortHgfsState *hgfs;
 };
 
 static VMPortState *port_state;
@@ -2063,6 +2067,28 @@ static void vmport_guestrpc_finish_request(VMPortState *s,
         return;
     }
 
+    /* Binary HGFS RPCI transport ("f <packet>"): handle before C-string conversion. */
+    if (s->hgfs &&
+        ((channel->state.request_size == 1 && channel->request[0] == 'f') ||
+         (channel->state.request_size >= 2 &&
+          channel->request[0] == 'f' && channel->request[1] == ' '))) {
+        size_t hgfs_req_off = (channel->state.request_size >= 2) ? 2 : 1;
+        size_t hgfs_reply_len = 0;
+        uint8_t *hgfs_reply = vmport_hgfs_handle_request(
+            s->hgfs,
+            channel->request + hgfs_req_off,
+            channel->state.request_size - hgfs_req_off,
+            &hgfs_reply_len);
+        if (hgfs_reply && hgfs_reply_len > 0) {
+            vmport_guestrpc_set_reply_bytes(channel, hgfs_reply,
+                                            hgfs_reply_len);
+        } else {
+            g_free(hgfs_reply);
+            vmport_guestrpc_set_reply(channel, g_strdup("0 HGFS error"));
+        }
+        return;
+    }
+
     /* Binary CopyPaste V4 RPCI transport: handle before C-string conversion. */
     if (channel->state.request_size > VMPORT_CP_CMD_PREFIX_LEN &&
         memcmp(channel->request, VMPORT_CP_CMD_PREFIX,
@@ -2717,6 +2743,16 @@ static void vmport_realizefn(DeviceState *dev, Error **errp)
                                          g_free, vmport_tclo_rpc_free);
     s->tclo_next_rpc_id = 0;
     g_queue_init(&s->run_prog_done);
+    s->hgfs = vmport_hgfs_init();
+    /*
+     * Official VMware Tools hgfsServer plugin skips starting vmhgfs.sys when
+     * vmware-vmx-type reports ESX (2 = VMX_TYPE_SCALABLE_SERVER). Promote the
+     * default to VMware Workstation (4) when shared folders are configured so
+     * \\vmware-host\Shared Folders works automatically at boot.
+     */
+    if (vmport_hgfs_share_count(s->hgfs) > 0 && s->vmware_vmx_type == 2) {
+        s->vmware_vmx_type = 4;
+    }
 
     s->cbpeer.name = "vmport";
     s->cbpeer.notifier.notify = vmport_clipboard_notify;
@@ -2795,6 +2831,7 @@ static void vmport_reset(DeviceState *dev)
     VMPortState *s = VMPORT(dev);
 
     vmport_guestrpc_reset_runtime(s);
+    vmport_hgfs_reset(s->hgfs);
 }
 
 static void vmport_class_initfn(ObjectClass *klass, VMPORT_CLASS_INIT_DATA data)
