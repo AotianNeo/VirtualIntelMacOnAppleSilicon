@@ -1516,7 +1516,11 @@ static bool vmsvga3d_state_shader_define(
     }
 
     if (shader == NULL || shader->bytecode == NULL) {
-        vmsvga3d_shader_free(shader);
+        if (shader != NULL && s->dxvk != NULL && shader->d3d9_native_shader != NULL) {
+        vmsvga3d_dxvk_shader_cache_invalidate_ptr(
+            s->dxvk, shader->d3d9_native_shader);
+    }
+    vmsvga3d_shader_free(shader);
         return false;
     }
 
@@ -1527,6 +1531,10 @@ static bool vmsvga3d_state_shader_define(
     memcpy(shader->bytecode, bytecode, bytecode_size);
 
     if (old_shader != NULL) {
+        if (s->dxvk != NULL && old_shader->d3d9_native_shader != NULL) {
+            vmsvga3d_dxvk_shader_cache_invalidate_ptr(
+                s->dxvk, old_shader->d3d9_native_shader);
+        }
         vmsvga3d_shader_free(old_shader);
     }
 
@@ -1567,6 +1575,10 @@ static bool vmsvga3d_state_shader_destroy(struct vmsvga_state_s *s,
         state->shader_bytes = 0;
     }
 
+    if (shader != NULL && s->dxvk != NULL && shader->d3d9_native_shader != NULL) {
+        vmsvga3d_dxvk_shader_cache_invalidate_ptr(
+            s->dxvk, shader->d3d9_native_shader);
+    }
     vmsvga3d_shader_free(shader);
     context->shader[type_index][shid] = NULL;
     if (context->bound_shader[type_index] == shid) {

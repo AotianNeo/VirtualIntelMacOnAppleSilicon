@@ -319,6 +319,13 @@ static bool ppm_save(int fd, pixman_image_t *image, Error **errp)
     return true;
 }
 
+static QemuScreendumpSyncSurfaceFn qemu_screendump_sync_surface_cb;
+
+void qemu_screendump_set_sync_surface_cb(QemuScreendumpSyncSurfaceFn cb)
+{
+    qemu_screendump_sync_surface_cb = cb;
+}
+
 /* Safety: coroutine-only, concurrent-coroutine safe, main thread only */
 void coroutine_fn
 qmp_screendump(const char *filename, const char *device,
@@ -361,6 +368,9 @@ qmp_screendump(const char *filename, const char *device,
         error_setg(errp, "no surface");
         object_unref(con);
         return;
+    }
+    if (qemu_screendump_sync_surface_cb) {
+        qemu_screendump_sync_surface_cb(surface);
     }
     image = pixman_image_ref(surface->image);
     object_unref(con);

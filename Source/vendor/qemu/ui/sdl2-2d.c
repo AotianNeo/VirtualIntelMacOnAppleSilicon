@@ -32,21 +32,37 @@
 #include <pthread.h>
 #endif
 
+static Sdl2IosurfaceHasNewFn sdl2_iosurf_has_new;
+static Sdl2IosurfacePresentFn sdl2_iosurf_present;
+
+void sdl2_2d_set_iosurface_hooks(Sdl2IosurfaceHasNewFn has_new_fn,
+                                 Sdl2IosurfacePresentFn present_fn)
+{
+    sdl2_iosurf_has_new = has_new_fn;
+    sdl2_iosurf_present = present_fn;
+}
+
+static int sdl2_2d_scale_filter_mode(void)
+{
+    static int forced = -1; /* -1 unread, 0 auto, 1 nearest, 2 linear */
+    if (forced < 0) {
+        const char *f = getenv("VMVGA_SCALE_FILTER");
+        forced = f && !strcmp(f, "nearest") ? 1 :
+                 f && !strcmp(f, "linear") ? 2 : 0;
+    }
+    return forced;
+}
+
 /* Crisp text: at an integer scale (e.g. exactly 2x on a Retina panel) use
  * nearest so every guest pixel becomes a sharp block; at any other scale use
  * linear so no pixel rows/columns are dropped.  VMVGA_SCALE_FILTER=nearest|
  * linear forces one. */
 static void sdl2_2d_pick_scale_mode(struct sdl2_console *scon)
 {
-    static int forced = -1;             /* -1 unread, 0 auto, 1 nearest, 2 linear */
+    int forced = sdl2_2d_scale_filter_mode();
     int ow = 0, oh = 0, sw, sh;
     SDL_ScaleMode mode = SDL_ScaleModeLinear;
 
-    if (forced < 0) {
-        const char *f = getenv("VMVGA_SCALE_FILTER");
-        forced = f && !strcmp(f, "nearest") ? 1 :
-                 f && !strcmp(f, "linear") ? 2 : 0;
-    }
     sw = surface_width(scon->surface);
     sh = surface_height(scon->surface);
     if (forced == 1) {
@@ -68,7 +84,18 @@ static void sdl2_2d_pick_scale_mode(struct sdl2_console *scon)
 static void sdl2_2d_present(struct sdl2_console *scon)
 {
     scon->updates = 0;
-    if (!scon->texture || !scon->real_renderer || !scon->surface) {
+    if (!scon->real_renderer || !scon->surface) {
+        return;
+    }
+    if (scon->idx == 0 && sdl2_iosurf_present != NULL &&
+        sdl2_iosurf_present(scon->real_renderer,
+                            surface_width(scon->surface),
+                            surface_height(scon->surface),
+                            sdl2_2d_scale_filter_mode(),
+                            &scon->iosurf_presented_seq)) {
+        return;
+    }
+    if (!scon->texture) {
         return;
     }
 
@@ -229,6 +256,10 @@ void sdl2_2d_refresh(DisplayChangeListener *dcl)
         sdl2_2d_redraw(scon);
     }
     scon->in_refresh = false;
+    if (scon->idx == 0 && sdl2_iosurf_has_new != NULL &&
+        sdl2_iosurf_has_new(scon->iosurf_presented_seq)) {
+        scon->updates++;
+    }
     if (scon->updates) {
         sdl2_2d_present(scon);
     }

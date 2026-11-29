@@ -568,6 +568,14 @@ bool vmsvga3d_dxvk_d3d9_zero_copy_present(
     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source, uint32_t source_level,
     const struct vmsvga3d_d3d9_rect_s *source_rect);
 void *vmsvga3d_dxvk_zero_copy_window(VMSVGA3DDxvk *dxvk);
+bool vmsvga3d_dxvk_d3d9_metal_present(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source, uint32_t source_level,
+    uint32_t width, uint32_t height, bool use_iosurface, bool force_full,
+    int *tilediff_rc);
+bool vmsvga3d_dxvk_d3d11_metal_present(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source, uint32_t subresource,
+    uint32_t width, uint32_t height, bool use_iosurface, bool force_full,
+    int *tilediff_rc);
 bool vmsvga3d_dxvk_d3d9_legacy_present_copy(
     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source,
     uint32_t source_level, uint32_t width, uint32_t height, uint32_t format,
@@ -623,10 +631,27 @@ bool vmsvga3d_dxvk_set_clip_plane(VMSVGA3DDxvk *dxvk, uint32_t index,
 void *vmsvga3d_dxvk_shader_create(VMSVGA3DDxvk *dxvk, uint32_t stage,
                                   const uint32_t *bytecode);
 void vmsvga3d_dxvk_shader_destroy(void *shader);
+void vmsvga3d_dxvk_shader_cache_invalidate_ptr(VMSVGA3DDxvk *dxvk,
+                                               void *shader);
 bool vmsvga3d_dxvk_shader_bind(VMSVGA3DDxvk *dxvk, uint32_t stage,
                                void *shader);
 bool vmsvga3d_dxvk_shader_constant(VMSVGA3DDxvk *dxvk, uint32_t target,
                                    uint32_t reg, const uint32_t values[4]);
+bool vmsvga3d_dxvk_shader_constants_range(VMSVGA3DDxvk *dxvk, uint32_t target,
+                                          uint32_t start_reg, uint32_t count,
+                                          const uint32_t (*values)[4]);
+typedef struct vmsvga3d_dxvk_state_cache_stats_s {
+    uint64_t rs_hit, rs_miss;
+    uint64_t tex_hit, tex_miss;
+    uint64_t tss_hit, tss_miss;
+    uint64_t samp_hit, samp_miss;
+    uint64_t shader_hit, shader_miss;
+    uint64_t const_hit, const_miss, const_batches;
+    uint64_t vp_sc_hit, vp_sc_miss;
+    uint64_t dx11_hit, dx11_miss;
+} VMSVGA3DDxvkStateCacheStats;
+void vmsvga3d_dxvk_get_state_cache_stats(const VMSVGA3DDxvk *dxvk,
+                                         VMSVGA3DDxvkStateCacheStats *out);
 void *vmsvga3d_dxvk_vertex_declaration_create(
     VMSVGA3DDxvk *dxvk,
     const struct vmsvga3d_d3d9_vertex_element_s *elements);

@@ -45,6 +45,7 @@ struct sdl2_console {
     bool surface_switch_pending;
     bool window_resize_pending;
     bool redraw_pending;
+    uint64_t iosurf_presented_seq;
     int idle_counter;
     int ignore_hotkeys;
     bool gui_keysym;
@@ -71,6 +72,13 @@ void sdl2_release_modifiers(struct sdl2_console *scon);
 
 void sdl2_2d_update(DisplayChangeListener *dcl,
                     int x, int y, int w, int h);
+typedef bool (*Sdl2IosurfaceHasNewFn)(uint64_t presented_seq);
+typedef bool (*Sdl2IosurfacePresentFn)(void *renderer,
+                                       int surface_w, int surface_h,
+                                       int scale_filter_mode,
+                                       uint64_t *presented_seq);
+void sdl2_2d_set_iosurface_hooks(Sdl2IosurfaceHasNewFn has_new_fn,
+                                 Sdl2IosurfacePresentFn present_fn);
 void sdl2_2d_switch(DisplayChangeListener *dcl,
                     DisplaySurface *new_surface);
 void sdl2_2d_refresh(DisplayChangeListener *dcl);

@@ -1207,8 +1207,12 @@ static void vmsvga3d_gbo_cache_run(VMSVGA3DGBORun *run)
      * serve both directions.  Normal guest RAM gets a direct host pointer;
      * other mappings fall back to the cached MemoryRegion accessors.
      */
-    cached_size = address_space_cache_init(&run->cache, &address_space_memory,
-                                           run->gpa, run_size, true);
+    {
+        RCU_READ_LOCK_GUARD();
+        cached_size = address_space_cache_init(&run->cache,
+                                               &address_space_memory,
+                                               run->gpa, run_size, true);
+    }
     if (cached_size < 0) {
         return;
     }
@@ -10098,6 +10102,179 @@ static bool vmsvga3d_legacy_scanout_ready(
  * overlay over QEMU's window.  No GPU->CPU readback, no CPU copy.  Anything
  * else falls back to the readback path and hides the overlay. */
 void *sdl2_vmvga_primary_window(void);
+#ifndef __APPLE__
+SDL_Renderer *sdl2_vmvga_primary_renderer(void);
+#endif
+
+static bool vmsvga3d_blit_full_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        enabled = g_strcmp0(getenv("VMVGA_BLIT_FULL"), "1") == 0;
+    }
+    return enabled != 0;
+}
+
+static void vmsvga3d_metal_tilediff_poll(struct vmsvga_state_s *s, bool wait)
+{
+#ifdef __APPLE__
+    VMSVGAMetalRect rects[VMSVGA3D_SCREEN_TARGET_DAMAGE_RECTS];
+    uint8_t *screen_base = NULL;
+    size_t screen_size = 0;
+    uint32_t screen_stride = 0;
+    uint32_t rect_count = 0;
+    int poll_rc;
+
+    if (s == NULL || !vmsvga_metal_tilediff_enabled() ||
+        vmsvga_metal_zc_is_active() ||
+        !vmsvga_screen_storage(s, &screen_base, &screen_size, &screen_stride) ||
+        screen_size > UINT32_MAX || s->screen_width == 0 ||
+        s->screen_height == 0) {
+        return;
+    }
+
+    poll_rc = vmsvga_metal_tilediff_poll(
+        wait, screen_base, screen_stride, (uint32_t)screen_size,
+        s->screen_width, s->screen_height, rects, G_N_ELEMENTS(rects),
+        &rect_count);
+    if (poll_rc != 1) {
+        return;
+    }
+    for (uint32_t i = 0; i < rect_count && i < G_N_ELEMENTS(rects); i++) {
+        uint32_t x = rects[i].x;
+        uint32_t y = rects[i].y;
+        uint32_t w = rects[i].w;
+        uint32_t h = rects[i].h;
+        if (w == 0 || h == 0 || x >= s->screen_width || y >= s->screen_height) {
+            continue;
+        }
+        if (w > s->screen_width - x) {
+            w = s->screen_width - x;
+        }
+        if (h > s->screen_height - y) {
+            h = s->screen_height - y;
+        }
+        if (s->screen_backing_valid) {
+            vmsvga_mark_vram_dirty_rect(s, s->screen_backing_offset,
+                                        screen_stride, 4, x, y, w, h);
+        }
+        vmsvga_damage_add_visible(s, x, y, w, h);
+    }
+#else
+    (void)s;
+    (void)wait;
+#endif
+}
+
+static bool vmsvga3d_iosurface_zc_try(struct vmsvga_state_s *s,
+                                      VMSVGA3DSurface *surface,
+                                      const SVGA3dCmdBlitSurfaceToScreen *body,
+                                      uint32_t clip_count)
+{
+#ifdef __APPLE__
+    VMSVGA3DD3D9TransferSurface info;
+    uint32_t w = s->screen_width;
+    uint32_t h = s->screen_height;
+
+    (void)clip_count;
+    if (!vmsvga_metal_zc_enabled() || !vmsvga_render_sdl_ready(s) ||
+        s->screen_direct_active || s->screen_handoff_active ||
+        s->screen_frontend_deferred || surface == NULL ||
+        surface->dxvk_surface == NULL || surface->mip_count == 0 ||
+        w == 0 || h == 0 ||
+        body->srcRect.left != 0 || body->srcRect.top != 0 ||
+        body->srcRect.right != (int32_t)w || body->srcRect.bottom != (int32_t)h ||
+        body->destRect.left != 0 || body->destRect.top != 0 ||
+        body->destRect.right != (int32_t)w || body->destRect.bottom != (int32_t)h ||
+        surface->mips[0].size.width != w || surface->mips[0].size.height != h) {
+        return false;
+    }
+
+    if (vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) &&
+        info.resident &&
+        !vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
+        return vmsvga3d_dxvk_d3d9_metal_present(
+            s->dxvk, surface->dxvk_surface, 0, w, h, true, false, NULL);
+    }
+    if (vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
+        return vmsvga3d_dxvk_d3d11_metal_present(
+            s->dxvk, surface->dxvk_surface, 0, w, h, true, false, NULL);
+    }
+    return false;
+#else
+    (void)s; (void)surface; (void)body; (void)clip_count;
+    return false;
+#endif
+}
+
+static bool vmsvga3d_screen_target_async_format_compatible(
+    const VMSVGA3DSurface *surface, const struct svga3d_surface_desc *desc);
+
+static bool vmsvga3d_metal_tilediff_try(struct vmsvga_state_s *s,
+                                        VMSVGA3DSurface *surface,
+                                        const SVGA3dCmdBlitSurfaceToScreen *body,
+                                        uint32_t clip_count)
+{
+#ifdef __APPLE__
+    const struct svga3d_surface_desc *desc = NULL;
+    VMSVGA3DD3D9TransferSurface info;
+    uint32_t w = s->screen_width;
+    uint32_t h = s->screen_height;
+    int td_rc = -1;
+    bool d3d9_ok, d3d11_ok;
+
+    /* Like vmsvga3d_iosurface_zc_try / vmsvga3d_zero_copy_try, ignore clip
+     * hints here: the GPU backbuffer holds the full frame and the Metal
+     * 32x16 diff kernel already isolates changed tiles with finer accuracy. */
+    (void)clip_count;
+    if (!vmsvga_metal_tilediff_enabled() || surface == NULL ||
+        surface->dxvk_surface == NULL || surface->mip_count == 0 ||
+        s->screen_direct_active || s->screen_handoff_active ||
+        w == 0 || h == 0 ||
+        body->srcRect.left != 0 || body->srcRect.top != 0 ||
+        body->srcRect.right != (int32_t)w || body->srcRect.bottom != (int32_t)h ||
+        body->destRect.left != 0 || body->destRect.top != 0 ||
+        body->destRect.right != (int32_t)w || body->destRect.bottom != (int32_t)h ||
+        surface->mips[0].size.width != w || surface->mips[0].size.height != h ||
+        !vmsvga3d_present_format(surface, &desc) ||
+        !vmsvga3d_screen_target_async_format_compatible(surface, desc)) {
+        return false;
+    }
+
+    d3d11_ok = vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface);
+    d3d9_ok = !d3d11_ok &&
+              vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) &&
+              info.resident;
+    if (!d3d9_ok && !d3d11_ok) {
+        return false;
+    }
+
+    if (bql_locked()) {
+        vmsvga3d_metal_tilediff_poll(s, false);
+    }
+    if (d3d9_ok) {
+        vmsvga3d_dxvk_d3d9_metal_present(s->dxvk, surface->dxvk_surface, 0,
+                                         w, h, false, false, &td_rc);
+    } else {
+        vmsvga3d_dxvk_d3d11_metal_present(s->dxvk, surface->dxvk_surface, 0,
+                                          w, h, false, false, &td_rc);
+    }
+    if (td_rc == 0 && bql_locked()) {
+        vmsvga3d_metal_tilediff_poll(s, true);
+        if (d3d9_ok) {
+            vmsvga3d_dxvk_d3d9_metal_present(s->dxvk, surface->dxvk_surface, 0,
+                                             w, h, false, false, &td_rc);
+        } else {
+            vmsvga3d_dxvk_d3d11_metal_present(s->dxvk, surface->dxvk_surface, 0,
+                                              w, h, false, false, &td_rc);
+        }
+    }
+    return td_rc == 1;
+#else
+    (void)s; (void)surface; (void)body; (void)clip_count;
+    return false;
+#endif
+}
 static void vmsvga_zero_copy_hide(struct vmsvga_state_s *s)
 {
     if (vmsvga_zero_copy_visible && s != NULL && s->dxvk != NULL) {
@@ -10362,8 +10539,6 @@ static bool vmsvga3d_handle_blit_surface_to_screen_body(
         vmsvga3d_fifo_rewind(s, len, fifo_start);
         return true;
     }
-    vmsvga3d_legacy_present_snapshot_invalidate_live(s);
-    vmsvga_screen_record_surface_to_screen(s);
     state = s->svga3d;
 
     if (state == NULL || body->srcImage.sid >= SVGA3D_MAX_SURFACE_IDS ||
@@ -10406,13 +10581,15 @@ static bool vmsvga3d_handle_blit_surface_to_screen_body(
             }
         }
 
-        accel = vmsvga3d_d3d9_try_screen_blit(s, body, clips, clip_count);
-        if (trace_3d) {
-            fprintf(stderr, "VMVGA-SCREEN-BLIT3D accel=%s\n",
-                    vmsvga3d_d3d9_accel_result_name(accel));
-        }
-        if (accel == VMSVGA3D_D3D9_ACCEL_FAILED) {
-            valid = false;
+        if (bql_locked()) {
+            accel = vmsvga3d_d3d9_try_screen_blit(s, body, clips, clip_count);
+            if (trace_3d) {
+                fprintf(stderr, "VMVGA-SCREEN-BLIT3D accel=%s\n",
+                        vmsvga3d_d3d9_accel_result_name(accel));
+            }
+            if (accel == VMSVGA3D_D3D9_ACCEL_FAILED) {
+                valid = false;
+            }
         }
     } else {
         valid = false;
@@ -10437,6 +10614,30 @@ static bool vmsvga3d_handle_blit_surface_to_screen_body(
             !vmsvga3d_present_format(surface, &desc) || image == NULL) {
             valid = false;
         }
+        if (valid && !scaling &&
+            vmsvga3d_iosurface_zc_try(s, surface, body, clip_count)) {
+            vmsvga3d_legacy_present_snapshot_invalidate_live(s);
+            vmsvga_screen_record_surface_to_screen(s);
+            copy_count = 1;
+            goto async_blit_done;
+        }
+        if (valid && !scaling &&
+            vmsvga3d_metal_tilediff_try(s, surface, body, clip_count)) {
+            vmsvga3d_legacy_present_snapshot_invalidate_live(s);
+            vmsvga_screen_record_surface_to_screen(s);
+            copy_count = 1;
+            goto async_blit_done;
+        }
+        if (!bql_locked()) {
+            /* CPU fallback / scaling / async-blit touches BQL-owned scanout
+             * storage and damage rects: rewind cleanly and let BQL execute. */
+            vmsvga3d_fifo_release_payload(s, payload);
+            vmsvga3d_fifo_rewind(s, len, fifo_start);
+            s->render_needs_bql_inline = true;
+            return true;
+        }
+        vmsvga3d_legacy_present_snapshot_invalidate_live(s);
+        vmsvga_screen_record_surface_to_screen(s);
         if (valid && !scaling &&
             vmsvga3d_zero_copy_try(s, surface, body, clip_count)) {
             copy_count = 1;
@@ -10479,12 +10680,16 @@ static bool vmsvga3d_handle_blit_surface_to_screen_body(
          * frames and caption buttons.  Independently, a Screen Object handoff
          * gets one complete present when tracked writes do not cover the new
          * scanout; steady-state frames return to the guest clip list. */
-        if (g_strcmp0(getenv("VMVGA_BLIT_FULL"), "1") == 0 ||
+        bool handoff_full_dest =
+            s->screen_handoff_active && !scaling &&
+            body->destRect.left <= 0 && body->destRect.top <= 0 &&
+            body->destRect.right >= (int32_t)s->screen_width &&
+            body->destRect.bottom >= (int32_t)s->screen_height;
+        if (vmsvga3d_blit_full_enabled() || handoff_full_dest ||
             (s->screen_handoff_active &&
              !vmsvga3d_screen_handoff_coverage_full_live(
                  s, surface, NULL, NULL, NULL, NULL))) {
-            if (clip_count != 0 &&
-                g_strcmp0(getenv("VMVGA_BLIT_FULL"), "1") != 0) {
+            if (clip_count != 0 && !vmsvga3d_blit_full_enabled()) {
                 vmsvga3d_transition_capture_get()->forced_full_presents++;
                 fprintf(stderr,
                         "VMVGA-TRANSITION-PRESENT sid=%u action=force-full "
@@ -10527,6 +10732,43 @@ static bool vmsvga3d_handle_blit_surface_to_screen_body(
                     valid = vmsvga3d_present_screen_rect(
                         s, surface, image, desc, &copies[i], true);
                 }
+            }
+            if (valid && handoff_full_dest && clip_count == 0) {
+                /* A full-screen 3D BlitSurfaceToScreen (e.g. Win7 Aero DWM
+                 * after a resolution switch) replaces the entire scanout
+                 * without any 2D BLIT_GMRFB_TO_SCREEN. Sync the transition
+                 * mirror into the Screen Object backing store and end the
+                 * handoff so steady-state Metal/async paths engage next frame. */
+                if (s->screen_backing_valid && s->screen_base != NULL) {
+                    uint8_t *dst_base = NULL;
+                    size_t dst_size = 0;
+                    uint32_t dst_stride = 0;
+                    if (vmsvga_screen_base_layer_storage(s, &dst_base,
+                                                         &dst_size,
+                                                         &dst_stride)) {
+                        size_t row_bytes = (size_t)s->screen_width * 4u;
+                        for (uint32_t y = 0; y < s->screen_height; y++) {
+                            size_t src_off = (size_t)y * s->screen_stride;
+                            size_t dst_off = (size_t)y * dst_stride;
+                            if (src_off + row_bytes <= s->screen_base_size &&
+                                dst_off + row_bytes <= dst_size) {
+                                memcpy(dst_base + dst_off,
+                                       s->screen_base + src_off, row_bytes);
+                            }
+                        }
+                        vmsvga_mark_vram_dirty_rect(
+                            s, s->screen_backing_offset, dst_stride, 4,
+                            0, 0, s->screen_width, s->screen_height);
+                    }
+                }
+                s->screen_handoff_active = false;
+                fprintf(stderr,
+                        "VMVGA-HANDOFF end site=vmware_vga_3d.c:blit-surface\n");
+                s->screen_handoff_same_backing = false;
+                s->screen_handoff_skipped_same_backing_full = false;
+                s->svga_surface_bound = false;
+                vmsvga_invalidate(s, "screen-handoff-3d-complete");
+                vmsvga_check_size(s);
             }
         } else if (valid) {
             for (i = 0; valid && i < copy_count; i++) {
@@ -11598,6 +11840,7 @@ struct vmsvga_command_buffer_work_s {
     uint64_t sequence;
     uint32_t context;
     bool prepend;
+    bool mob_pending;
     uint8_t *commands;
 };
 
@@ -11632,38 +11875,10 @@ static void vmsvga3d_command_buffer_write_status(
 static void vmsvga3d_command_buffer_raise_irq(struct vmsvga_state_s *s,
                                                uint32_t flags)
 {
-    bool trace_flight;
-
     if (s == NULL || flags == 0) {
         return;
     }
-
-    trace_flight = vmsvga_trace_flight_enabled();
-    if (trace_flight) {
-        fprintf(stderr,
-                "VMVGA-IRQ event=cb-request flags=0x%08x mask=0x%08x "
-                "status=0x%08x enabled=%u\n",
-                flags, s->irq_mask, s->irq_status, !!(flags & s->irq_mask));
-    }
-    if ((flags & s->irq_mask) == 0) {
-        return;
-    }
-
-    s->irq_status |= flags;
-    if (trace_flight) {
-        fprintf(stderr,
-                "VMVGA-IRQ event=raise reason=command-buffer "
-                "flags=0x%08x mask=0x%08x status=0x%08x line=1\n",
-                flags, s->irq_mask, s->irq_status);
-    }
-
-#ifndef RAISE_IRQ_OFF
-    {
-        struct pci_vmsvga_state_s *pci_vmsvga =
-            container_of(s, struct pci_vmsvga_state_s, chip);
-        pci_set_irq(PCI_DEVICE(pci_vmsvga), 1);
-    }
-#endif
+    vmsvga_raise_irq_flags(s, flags, "command-buffer");
 }
 
 static void vmsvga3d_command_buffer_work_free(
@@ -11704,7 +11919,140 @@ vmsvga3d_command_buffer_pop(struct vmsvga_state_s *s)
     assert(s->cb_queue_context_count[work->context] != 0);
     s->cb_queue_count--;
     s->cb_queue_context_count[work->context]--;
+    if (s->render_thread_started) {
+        qatomic_dec(&s->cb_inflight_context_count[work->context]);
+    }
     return work;
+}
+
+static void vmsvga_render_splice_incoming_cbs(struct vmsvga_state_s *s)
+{
+    uint32_t ctx;
+
+    if (s == NULL || !s->render_locks_inited) {
+        return;
+    }
+    qemu_mutex_lock(&s->render_wake_lock);
+    if (s->render_in_count != 0) {
+        if (s->render_in_prepend_head != NULL) {
+            if (s->cb_prepend_tail != NULL) {
+                s->cb_prepend_tail->next = s->render_in_prepend_head;
+            } else {
+                s->cb_prepend_head = s->render_in_prepend_head;
+            }
+            s->cb_prepend_tail = s->render_in_prepend_tail;
+            s->render_in_prepend_head = NULL;
+            s->render_in_prepend_tail = NULL;
+        }
+        if (s->render_in_queue_head != NULL) {
+            if (s->cb_queue_tail != NULL) {
+                s->cb_queue_tail->next = s->render_in_queue_head;
+            } else {
+                s->cb_queue_head = s->render_in_queue_head;
+            }
+            s->cb_queue_tail = s->render_in_queue_tail;
+            s->render_in_queue_head = NULL;
+            s->render_in_queue_tail = NULL;
+        }
+        s->cb_queue_count += s->render_in_count;
+        s->cb_queue_depth_max = MAX(s->cb_queue_depth_max, s->cb_queue_count);
+        for (ctx = 0; ctx < SVGA_CB_CONTEXT_MAX; ctx++) {
+            s->cb_queue_context_count[ctx] += s->render_in_context_count[ctx];
+            s->render_in_context_count[ctx] = 0;
+        }
+        s->render_in_count = 0;
+    }
+    qemu_mutex_unlock(&s->render_wake_lock);
+}
+
+static bool vmsvga3d_cb_resolve_mob(struct vmsvga_state_s *s,
+                                    struct vmsvga_command_buffer_work_s *work)
+{
+    VMSVGA3DMob *mob;
+    uint8_t *commands;
+
+    if (work == NULL || !work->mob_pending) {
+        return true;
+    }
+    work->mob_pending = false;
+    if (work->header.length == 0) {
+        return true;
+    }
+    commands = g_try_malloc(work->header.length);
+    if (commands == NULL) {
+        return false;
+    }
+    mob = vmsvga3d_mob_get(s, work->header.ptr.mob.mobid);
+    if (mob == NULL ||
+        !vmsvga3d_mob_read(s, mob, work->header.ptr.mob.mobOffset,
+                           commands, work->header.length)) {
+        g_free(commands);
+        return false;
+    }
+    work->commands = commands;
+    return true;
+}
+
+static bool vmsvga3d_cb_requires_bql(struct vmsvga_state_s *s,
+                                     const struct vmsvga_command_buffer_work_s *work)
+{
+    const uint8_t *bytes;
+    uint32_t size;
+    uint32_t pos = 0;
+
+    if (s == NULL || work == NULL) {
+        return true;
+    }
+    if (work->header.length <= work->header.offset) {
+        return false;
+    }
+    size = work->header.length - work->header.offset;
+    if (work->commands == NULL || (size & 3u) != 0) {
+        return true;
+    }
+    bytes = work->commands + work->header.offset;
+
+    while (pos < size) {
+        uint32_t cmd;
+
+        if (size - pos < sizeof(uint32_t)) {
+            return true;
+        }
+        memcpy(&cmd, bytes + pos, sizeof(cmd));
+        cmd = le32_to_cpu(cmd);
+
+        if (vmsvga_cmd_requires_bql(s, cmd)) {
+            return true;
+        }
+
+        if (cmd >= SVGA_3D_CMD_BASE && cmd < SVGA_3D_CMD_MAX) {
+            uint32_t body_size;
+
+            if (size - pos < 2u * sizeof(uint32_t)) {
+                return true;
+            }
+            memcpy(&body_size, bytes + pos + sizeof(uint32_t), sizeof(body_size));
+            body_size = le32_to_cpu(body_size);
+            if ((body_size & 3u) != 0 ||
+                body_size > size - pos - 2u * sizeof(uint32_t)) {
+                return true;
+            }
+            pos += 2u * sizeof(uint32_t) + body_size;
+        } else if (cmd == SVGA_CMD_FENCE) {
+            if (size - pos < 2u * sizeof(uint32_t)) {
+                return true;
+            }
+            pos += 2u * sizeof(uint32_t);
+        } else if (cmd == SVGA_CMD_DEFINE_GMR2) {
+            if (size - pos < 3u * sizeof(uint32_t)) {
+                return true;
+            }
+            pos += 3u * sizeof(uint32_t);
+        } else {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool vmsvga3d_command_buffer_enqueue(
@@ -11795,6 +12143,9 @@ static uint32_t vmsvga3d_command_buffer_preempt_list(
             assert(s->cb_queue_context_count[work->context] != 0);
             s->cb_queue_count--;
             s->cb_queue_context_count[work->context]--;
+            if (s->render_thread_started) {
+                qatomic_dec(&s->cb_inflight_context_count[work->context]);
+            }
             vmsvga3d_command_buffer_write_status(
                 s, work->header_gpa, SVGA_CB_STATUS_PREEMPTED,
                 0, work->header.offset);
@@ -11961,6 +12312,18 @@ static void vmsvga3d_command_buffer_execute_work(
                      ? work->header.dxContext
                      : SVGA3D_INVALID_ID;
 
+    if (work->mob_pending && !vmsvga3d_cb_resolve_mob(s, work)) {
+        status = SVGA_CB_STATUS_CB_HEADER_ERROR;
+        irq_flags = SVGA_IRQFLAG_ERROR | SVGA_IRQFLAG_COMMAND_BUFFER;
+        vmsvga3d_command_buffer_write_status(
+            s, work->header_gpa, status, processed, processed);
+        vmsvga3d_command_buffer_raise_irq(s, irq_flags);
+        s->cb_queue_executed++;
+        s->perf.cb_executed++;
+        vmsvga3d_command_buffer_work_free(work);
+        return;
+    }
+
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
         "CB-ASYNC phase=execute seq=%" PRIu64 " kind=%s header=0x%016" PRIx64
@@ -12081,6 +12444,9 @@ static void vmsvga3d_command_buffer_drain(struct vmsvga_state_s *s,
     if (s->cb_bh != NULL) {
         qemu_bh_cancel(s->cb_bh);
     }
+    if (s->render_thread_started) {
+        vmsvga_render_splice_incoming_cbs(s);
+    }
 
     s->cb_bh_running = true;
     if (s->cb_queue_count != 0) {
@@ -12124,6 +12490,9 @@ static void vmsvga3d_command_buffer_discard(struct vmsvga_state_s *s,
     }
     if (s->cb_bh != NULL) {
         qemu_bh_cancel(s->cb_bh);
+    }
+    if (s->render_thread_started) {
+        vmsvga_render_splice_incoming_cbs(s);
     }
 
     while (s->cb_queue_count != 0) {
@@ -12263,20 +12632,102 @@ static void vmsvga3d_command_buffer_submit(struct vmsvga_state_s *s,
     /* The protocol requires queue exhaustion to be reported synchronously and
      * without an IRQ.  Device-context commands are synchronous and do not
      * consume a normal rendering queue slot. */
-    if (context < SVGA_CB_CONTEXT_MAX &&
-        s->cb_queue_context_count[context] >= SVGA_CB_MAX_QUEUED_PER_CONTEXT) {
-        s->perf.cb_enqueue_rejects++;
-        status = SVGA_CB_STATUS_QUEUE_FULL;
-        goto out;
+    if (context < SVGA_CB_CONTEXT_MAX) {
+        uint32_t queued = s->render_thread_started
+            ? qatomic_read(&s->cb_inflight_context_count[context])
+            : s->cb_queue_context_count[context];
+        if (queued >= SVGA_CB_MAX_QUEUED_PER_CONTEXT) {
+            s->perf.cb_enqueue_rejects++;
+            status = SVGA_CB_STATUS_QUEUE_FULL;
+            goto out;
+        }
     }
     if (context != SVGA_CB_CONTEXT_DEVICE && context >= SVGA_CB_CONTEXT_MAX) {
         status = SVGA_CB_STATUS_QUEUE_FULL;
         goto out;
     }
 
+    if (s->render_thread_started && context != SVGA_CB_CONTEXT_DEVICE) {
+        bool mob_pending = (header.flags & SVGA_CB_FLAG_MOB) != 0;
+        struct vmsvga_command_buffer_work_s *work;
+
+        if (!mob_pending && header.length != 0) {
+            commands = g_try_malloc(header.length);
+            if (commands == NULL) {
+                s->perf.cb_enqueue_rejects++;
+                status = SVGA_CB_STATUS_QUEUE_FULL;
+                goto out;
+            }
+            if (!vmsvga3d_guest_memory_read(s, header.ptr.pa, commands,
+                                            header.length)) {
+                irq_flags = SVGA_IRQFLAG_ERROR | SVGA_IRQFLAG_COMMAND_BUFFER;
+                goto out;
+            }
+        }
+
+        if (qatomic_read(&s->sync) && vmsvga_fifo_pending(s)) {
+            vmsvga_render_lock_quiesce(s);
+            vmsvga_render_splice_incoming_cbs(s);
+            vmsvga_fifo_run(s, false, SVGA3D_INVALID_ID);
+            vmsvga_render_unlock_resume(s);
+        }
+
+        work = g_try_new0(struct vmsvga_command_buffer_work_s, 1);
+        if (work == NULL) {
+            s->perf.cb_enqueue_rejects++;
+            status = SVGA_CB_STATUS_QUEUE_FULL;
+            goto out;
+        }
+        work->header = header;
+        work->header_gpa = header_gpa;
+        work->context = context;
+        work->prepend = prepend;
+        work->mob_pending = mob_pending;
+        work->commands = commands;
+
+        qemu_mutex_lock(&s->render_wake_lock);
+        work->sequence = ++s->cb_queue_sequence;
+        if (prepend) {
+            if (s->render_in_prepend_tail != NULL) {
+                s->render_in_prepend_tail->next = work;
+            } else {
+                s->render_in_prepend_head = work;
+            }
+            s->render_in_prepend_tail = work;
+        } else {
+            if (s->render_in_queue_tail != NULL) {
+                s->render_in_queue_tail->next = work;
+            } else {
+                s->render_in_queue_head = work;
+            }
+            s->render_in_queue_tail = work;
+        }
+        s->render_in_count++;
+        s->render_in_context_count[context]++;
+        qatomic_inc(&s->cb_inflight_context_count[context]);
+        s->cb_queue_submitted++;
+        s->perf.cb_submitted++;
+        s->cb_queue_bytes += header.length - header.offset;
+        s->render_cb_kick = true;
+        if (s->render_pause_req == 0 && !qatomic_read(&s->render_needs_bql)) {
+            qemu_cond_signal(&s->render_cond);
+        }
+        qemu_mutex_unlock(&s->render_wake_lock);
+        commands = NULL;
+        return;
+    }
+
+    if (context == SVGA_CB_CONTEXT_DEVICE && s->render_thread_started) {
+        vmsvga_render_lock_quiesce(s);
+        vmsvga_render_splice_incoming_cbs(s);
+    }
+
     if (header.length != 0) {
         commands = g_try_malloc(header.length);
         if (commands == NULL) {
+            if (context == SVGA_CB_CONTEXT_DEVICE && s->render_thread_started) {
+                vmsvga_render_unlock_resume(s);
+            }
             s->perf.cb_enqueue_rejects++;
             status = SVGA_CB_STATUS_QUEUE_FULL;
             goto out;
@@ -12288,6 +12739,9 @@ static void vmsvga3d_command_buffer_submit(struct vmsvga_state_s *s,
             if (mob == NULL ||
                 !vmsvga3d_mob_read(s, mob, header.ptr.mob.mobOffset,
                                     commands, header.length)) {
+                if (context == SVGA_CB_CONTEXT_DEVICE && s->render_thread_started) {
+                    vmsvga_render_unlock_resume(s);
+                }
                 VMVGA_TRACE_LOCAL(
                     VMVGA_TRACE_3D,
                     "CB-SOURCE kind=%s source=MOB mobid=%u offset=0x%08x "
@@ -12308,6 +12762,9 @@ static void vmsvga3d_command_buffer_submit(struct vmsvga_state_s *s,
                 header.length);
         } else if (!vmsvga3d_guest_memory_read(s, header.ptr.pa, commands,
                                                header.length)) {
+            if (context == SVGA_CB_CONTEXT_DEVICE && s->render_thread_started) {
+                vmsvga_render_unlock_resume(s);
+            }
             VMVGA_TRACE_LOCAL(
                 VMVGA_TRACE_3D,
                 "CB-SOURCE kind=%s source=PA gpa=0x%016" PRIx64
@@ -12332,6 +12789,9 @@ static void vmsvga3d_command_buffer_submit(struct vmsvga_state_s *s,
         status = vmsvga3d_device_command_buffer_process(
             s, commands != NULL ? commands + header.offset : NULL,
             header.length - header.offset, &local_offset);
+        if (s->render_thread_started) {
+            vmsvga_render_unlock_resume(s);
+        }
         processed = header.offset + local_offset;
         if ((header.flags & SVGA_CB_FLAG_NO_IRQ) == 0) {
             irq_flags |= SVGA_IRQFLAG_COMMAND_BUFFER;
@@ -17058,6 +17518,64 @@ static bool vmsvga3d_screen_target_flush_live_mode(
 
             if (allow_async && direct_candidate &&
                 (d3d9_resident || d3d11_resident)) {
+#ifdef __APPLE__
+                /* P1.5 #6.1: Try single-window IOSurface zero-copy first, then
+                 * Metal 32x16 tile-diff async readback for WDDM 2.0 DX11/D3D9
+                 * ScreenTarget updates before falling back to DXVK staging. */
+                if (!s->screen_frontend_deferred && !s->screen_handoff_active &&
+                    surface->mips[0].size.width == s->screen_width &&
+                    surface->mips[0].size.height == s->screen_height) {
+                    bool zc_ok = false;
+                    if (vmsvga_metal_zc_enabled() &&
+                        vmsvga_render_sdl_ready(s)) {
+                        zc_ok = d3d11_resident
+                            ? vmsvga3d_dxvk_d3d11_metal_present(
+                                  s->dxvk, surface->dxvk_surface, 0,
+                                  s->screen_width, s->screen_height, true,
+                                  false, NULL)
+                            : vmsvga3d_dxvk_d3d9_metal_present(
+                                  s->dxvk, surface->dxvk_surface, 0,
+                                  s->screen_width, s->screen_height, true,
+                                  false, NULL);
+                    }
+                    if (zc_ok) {
+                        vmsvga3d_screen_target_write_tracking_reset_live(
+                            s, full_refresh || narrowed_by_write_damage);
+                        state->screen_target_dirty_sid = SVGA3D_INVALID_ID;
+                        state->screen_target_dirty_count = 0;
+                        memset(state->screen_target_dirty_rects, 0,
+                               sizeof(state->screen_target_dirty_rects));
+                        return true;
+                    }
+                    if (vmsvga_metal_tilediff_enabled()) {
+                        int td_rc = -1;
+                        vmsvga3d_metal_tilediff_poll(s, false);
+                        if (d3d11_resident) {
+                            vmsvga3d_dxvk_d3d11_metal_present(
+                                s->dxvk, surface->dxvk_surface, 0,
+                                s->screen_width, s->screen_height, false,
+                                false, &td_rc);
+                        } else {
+                            vmsvga3d_dxvk_d3d9_metal_present(
+                                s->dxvk, surface->dxvk_surface, 0,
+                                s->screen_width, s->screen_height, false,
+                                false, &td_rc);
+                        }
+                        if (td_rc == 1) {
+                            vmsvga3d_screen_target_write_tracking_reset_live(
+                                s, full_refresh || narrowed_by_write_damage);
+                            state->screen_target_dirty_sid = SVGA3D_INVALID_ID;
+                            state->screen_target_dirty_count = 0;
+                            memset(state->screen_target_dirty_rects, 0,
+                                   sizeof(state->screen_target_dirty_rects));
+                            return true;
+                        }
+                        if (td_rc == 0) {
+                            return true;
+                        }
+                    }
+                }
+#endif
                 VMSVGA3DDxvkScreenReadbackPollResult poll =
                     VMSVGA3D_DXVK_SCREEN_READBACK_POLL_IDLE;
                 uint64_t submit_sequence = 0;
@@ -17396,6 +17914,104 @@ static bool vmsvga3d_screen_target_flush_live(struct vmsvga_state_s *s)
         return true;
     }
     return vmsvga3d_screen_target_flush_live_mode(s, true, false);
+}
+
+/* P1.5 #6.3: On the dedicated Render Thread (off-BQL), immediately submit a
+ * dirty WDDM 2.0 ScreenTarget to IOSurface Zero-Copy or Metal Tile-Diff
+ * without waiting for QEMU's 60Hz BQL display timer.  Falls back to BQL flush
+ * whenever neither Metal path handles the frame. */
+static void vmsvga3d_screen_target_try_metal_from_rt(struct vmsvga_state_s *s)
+{
+#ifdef __APPLE__
+    struct vmsvga3d_state_s *state;
+    VMSVGA3DSurface *surface;
+    const struct svga3d_surface_desc *desc = NULL;
+    VMSVGA3DD3D9TransferSurface d3d9_info = {0};
+    uint32_t sid;
+    bool d3d11_resident;
+    bool d3d9_resident;
+
+    if (s == NULL || s->svga3d == NULL || !s->active_valid || s->hidden ||
+        s->screen_direct_active || s->screen_handoff_active ||
+        s->screen_frontend_deferred || s->screen_frontend_hold_frames != 0) {
+        return;
+    }
+    state = s->svga3d;
+    sid = state->screen_target_dirty_sid;
+    if (sid == SVGA3D_INVALID_ID || sid != state->active_screen_target_sid ||
+        sid >= SVGA3D_MAX_SURFACE_IDS || state->screen_target_retired_pending) {
+        return;
+    }
+    surface = state->surfaces[sid];
+    if (surface == NULL || surface->dxvk_surface == NULL ||
+        surface->mip_count == 0 ||
+        surface->mips[0].size.width != s->screen_width ||
+        surface->mips[0].size.height != s->screen_height ||
+        !vmsvga3d_present_format(surface, &desc) ||
+        !vmsvga3d_screen_target_async_format_compatible(surface, desc)) {
+        qatomic_set(&s->screen_target_needs_bql_flush, true);
+        return;
+    }
+
+    d3d11_resident = vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface);
+    d3d9_resident = !d3d11_resident &&
+                    vmsvga3d_d3d9_runtime_surface_info(s, surface, &d3d9_info) &&
+                    d3d9_info.resident;
+    if (!d3d11_resident && !d3d9_resident) {
+        qatomic_set(&s->screen_target_needs_bql_flush, true);
+        return;
+    }
+
+    if (vmsvga_metal_zc_enabled() && vmsvga_render_sdl_ready(s)) {
+        bool zc_ok = d3d11_resident
+            ? vmsvga3d_dxvk_d3d11_metal_present(
+                  s->dxvk, surface->dxvk_surface, 0,
+                  s->screen_width, s->screen_height, true, false, NULL)
+            : vmsvga3d_dxvk_d3d9_metal_present(
+                  s->dxvk, surface->dxvk_surface, 0,
+                  s->screen_width, s->screen_height, true, false, NULL);
+        if (zc_ok) {
+            vmsvga3d_screen_target_write_tracking_reset_live(s, true);
+            state->screen_target_dirty_sid = SVGA3D_INVALID_ID;
+            state->screen_target_dirty_count = 0;
+            state->screen_target_full_present_pending = false;
+            memset(state->screen_target_dirty_rects, 0,
+                   sizeof(state->screen_target_dirty_rects));
+            qatomic_set(&s->screen_target_needs_bql_flush, false);
+            return;
+        }
+    }
+
+    if (vmsvga_metal_tilediff_enabled()) {
+        int td_rc = -1;
+        if (d3d11_resident) {
+            vmsvga3d_dxvk_d3d11_metal_present(
+                s->dxvk, surface->dxvk_surface, 0,
+                s->screen_width, s->screen_height, false, false, &td_rc);
+        } else {
+            vmsvga3d_dxvk_d3d9_metal_present(
+                s->dxvk, surface->dxvk_surface, 0,
+                s->screen_width, s->screen_height, false, false, &td_rc);
+        }
+        if (td_rc == 1) {
+            vmsvga3d_screen_target_write_tracking_reset_live(s, true);
+            state->screen_target_dirty_sid = SVGA3D_INVALID_ID;
+            state->screen_target_dirty_count = 0;
+            state->screen_target_full_present_pending = false;
+            memset(state->screen_target_dirty_rects, 0,
+                   sizeof(state->screen_target_dirty_rects));
+            qatomic_set(&s->screen_target_needs_bql_flush, false);
+            return;
+        }
+    }
+
+    qatomic_set(&s->screen_target_needs_bql_flush, true);
+#else
+    if (s != NULL && s->svga3d != NULL &&
+        s->svga3d->screen_target_dirty_sid != SVGA3D_INVALID_ID) {
+        qatomic_set(&s->screen_target_needs_bql_flush, true);
+    }
+#endif
 }
 
 static bool vmsvga3d_screen_target_flush_switch_live(

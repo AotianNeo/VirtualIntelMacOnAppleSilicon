@@ -1,0 +1,91 @@
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 9b72bb2e..cc3cde73 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -7280,12 +7280,16 @@ namespace dxvk {
+   void D3D9DeviceEx::BindTexture(DWORD StateSampler) {
+     bool srgb = m_state.samplerStates[StateSampler][D3DSAMP_SRGBTEXTURE] & 0x1;
+     D3D9CommonTexture* commonTex = GetCommonTexture(m_state.textures[StateSampler]);
++    bool isShadow = commonTex->IsShadow();
+ 
+     EmitCs([
+       cSlot       = StateSampler,
++      cIsShadow   = isShadow,
+       cImageView  = commonTex->GetSampleView(srgb)
+     ](DxvkContext* ctx) mutable {
+       auto [stage, slot] = D3D9ShaderResourceMapping::getTextureSlotInfo(cSlot);
++      auto [drefStage, drefSlot] = D3D9ShaderResourceMapping::getDrefTextureSlotInfo(cSlot);
++      ctx->bindResourceImageView(drefStage, drefSlot, cIsShadow ? cImageView : nullptr);
+       ctx->bindResourceImageView(stage, slot, std::move(cImageView));
+     });
+   }
+@@ -7295,7 +7299,9 @@ namespace dxvk {
+     EmitCs([cMask = mask] (DxvkContext* ctx) {
+       for (uint32_t i : bit::BitMask(cMask)) {
+         auto [stage, slot] = D3D9ShaderResourceMapping::getTextureSlotInfo(i);
++        auto [drefStage, drefSlot] = D3D9ShaderResourceMapping::getDrefTextureSlotInfo(i);
+         ctx->bindResourceImageView(stage, slot, nullptr);
++        ctx->bindResourceImageView(drefStage, drefSlot, nullptr);
+       }
+     });
+   }
+@@ -8829,7 +8835,9 @@ namespace dxvk {
+     ] (DxvkContext* ctx) {
+       for (uint32_t i = 0; i < cSize; i++) {
+         auto [stage, slot] = D3D9ShaderResourceMapping::getTextureSlotInfo(i);
++        auto [drefStage, drefSlot] = D3D9ShaderResourceMapping::getDrefTextureSlotInfo(i);
+         ctx->bindResourceImageView(stage, slot, nullptr);
++        ctx->bindResourceImageView(drefStage, drefSlot, nullptr);
+       }
+     });
+ 
+diff --git a/src/d3d9/d3d9_shader.cpp b/src/d3d9/d3d9_shader.cpp
+index e0f77eb4..eb342f35 100644
+--- a/src/d3d9/d3d9_shader.cpp
++++ b/src/d3d9/d3d9_shader.cpp
+@@ -1145,6 +1145,11 @@ namespace dxvk {
+           return regIndex;
+ 
+         case dxbc_spv::ir::ScalarType::eSrv:
++          if (regIndex >= dxbc_spv::sm3::DrefTextureBindingOffset)
++            return D3D9ShaderResourceMapping::computeDrefTextureBinding(
++              shaderType, regIndex - dxbc_spv::sm3::DrefTextureBindingOffset);
++          return D3D9ShaderResourceMapping::computeTextureBinding(shaderType, regIndex);
++
+         case dxbc_spv::ir::ScalarType::eSampler:
+           return D3D9ShaderResourceMapping::computeTextureBinding(shaderType, regIndex);
+ 
+diff --git a/src/d3d9/d3d9_shader.h b/src/d3d9/d3d9_shader.h
+index 8428df19..5f3452dc 100644
+--- a/src/d3d9/d3d9_shader.h
++++ b/src/d3d9/d3d9_shader.h
+@@ -63,11 +63,17 @@ namespace dxvk {
+       Count
+     };
+ 
++    static constexpr uint32_t DrefTextureSlotOffset = caps::MaxTextures + 1u;
++
+     static constexpr uint32_t computeTextureBinding(D3D9ShaderType shaderType, uint32_t index) {
+       auto base = (shaderType == D3D9ShaderType::VertexShader) ? FirstVSSamplerSlot : 0u;
+       return base + index;
+     }
+ 
++    static constexpr uint32_t computeDrefTextureBinding(D3D9ShaderType shaderType, uint32_t index) {
++      return computeTextureBinding(shaderType, index) + DrefTextureSlotOffset;
++    }
++
+     static constexpr uint32_t getSwvpBufferIndex() {
+       return caps::MaxTextures;
+     }
+@@ -76,6 +82,11 @@ namespace dxvk {
+       // Sampler slot and binding indices match 1:1, see above
+       return std::make_pair(IsVSSampler(index) ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT, index);
+     }
++
++    static constexpr std::pair<VkShaderStageFlags, uint32_t> getDrefTextureSlotInfo(uint32_t index) {
++      auto [stage, slot] = getTextureSlotInfo(index);
++      return std::make_pair(stage, slot + DrefTextureSlotOffset);
++    }
+   };
+ 
+   /**

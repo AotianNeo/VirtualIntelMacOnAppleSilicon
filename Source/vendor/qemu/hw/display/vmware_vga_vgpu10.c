@@ -9300,6 +9300,68 @@ static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
     p->prof2d_refresh_max_us = 0;
     p->prof2d_gap_max_us = 0;
     vmsvga3d_cmd_prof_report();
+    {
+        static VMSVGA3DDxvkStateCacheStats sc_last;
+        VMSVGA3DDxvkStateCacheStats sc_now;
+        vmsvga3d_dxvk_get_state_cache_stats(s->dxvk, &sc_now);
+#ifdef __APPLE__
+        static VMSVGAMetalStats m_last;
+        VMSVGAMetalStats m_now;
+        vmsvga_metal_get_stats(&m_now);
+        if (m_now.zc_submits != m_last.zc_submits ||
+            m_now.td_submits != m_last.td_submits ||
+            sc_now.rs_hit != sc_last.rs_hit ||
+            sc_now.rs_miss != sc_last.rs_miss ||
+            sc_now.const_hit != sc_last.const_hit ||
+            sc_now.const_batches != sc_last.const_batches ||
+            sc_now.dx11_hit != sc_last.dx11_hit ||
+            p->rt_fifo_passes != l->rt_fifo_passes ||
+            p->rt_cb_exec != l->rt_cb_exec) {
+            fprintf(stderr,
+                    "VMVGA-PROFILE-PERF t-ms=%" PRIu64
+                    " zc-sub=%" PRIu64 " zc-sub-us=%" PRIu64
+                    " zc-pres=%" PRIu64 " zc-pres-us=%" PRIu64
+                    " td-sub=%" PRIu64 " td-ready=%" PRIu64
+                    " td-tiles=%" PRIu64 "/%" PRIu64
+                    " td-sub-us=%" PRIu64 " td-unp-us=%" PRIu64
+                    " sc-rs=%" PRIu64 "/%" PRIu64
+                    " sc-tex=%" PRIu64 "/%" PRIu64
+                    " sc-samp=%" PRIu64 "/%" PRIu64
+                    " sc-const=%" PRIu64 "/%" PRIu64 "(b=%" PRIu64 ")"
+                    " sc-dx11=%" PRIu64 "/%" PRIu64
+                    " rt-fifo=%" PRIu64 " rt-cb=%" PRIu64
+                    " rt-bql=%" PRIu64 " rt-us=%" PRIu64 "\n",
+                    elapsed_ms,
+                    m_now.zc_submits - m_last.zc_submits,
+                    m_now.zc_submit_us - m_last.zc_submit_us,
+                    m_now.zc_presents - m_last.zc_presents,
+                    m_now.zc_present_us - m_last.zc_present_us,
+                    m_now.td_submits - m_last.td_submits,
+                    m_now.td_polls_ready - m_last.td_polls_ready,
+                    m_now.td_tiles_dirty - m_last.td_tiles_dirty,
+                    m_now.td_tiles_total - m_last.td_tiles_total,
+                    m_now.td_submit_us - m_last.td_submit_us,
+                    m_now.td_unpack_us - m_last.td_unpack_us,
+                    sc_now.rs_hit - sc_last.rs_hit,
+                    sc_now.rs_miss - sc_last.rs_miss,
+                    sc_now.tex_hit - sc_last.tex_hit,
+                    sc_now.tex_miss - sc_last.tex_miss,
+                    sc_now.samp_hit - sc_last.samp_hit,
+                    sc_now.samp_miss - sc_last.samp_miss,
+                    sc_now.const_hit - sc_last.const_hit,
+                    sc_now.const_miss - sc_last.const_miss,
+                    sc_now.const_batches - sc_last.const_batches,
+                    sc_now.dx11_hit - sc_last.dx11_hit,
+                    sc_now.dx11_miss - sc_last.dx11_miss,
+                    p->rt_fifo_passes - l->rt_fifo_passes,
+                    p->rt_cb_exec - l->rt_cb_exec,
+                    p->rt_bql_bounces - l->rt_bql_bounces,
+                    p->rt_us - l->rt_us);
+        }
+        m_last = m_now;
+#endif
+        sc_last = sc_now;
+    }
 
     p->report_last_us = now_us;
     s->perf_last = *p;

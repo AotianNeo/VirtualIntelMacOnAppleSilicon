@@ -1,0 +1,178 @@
+diff --git a/sm3/sm3_resources.cpp b/sm3/sm3_resources.cpp
+index af1c591..82f4f88 100644
+--- a/sm3/sm3_resources.cpp
++++ b/sm3/sm3_resources.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "sm3_resources.h"
+ 
+ #include "sm3_converter.h"
+@@ -343,12 +344,16 @@ bool ResourceMap::handleDclSampler(ir::Builder& builder, const Instruction& op)
+   SamplerStateType textureType = samplerStateTypeFromTextureType(dcl.getTextureType());
+ 
+   auto sampler = dclSampler(builder, samplerIndex);
+-  auto texture = dclTexture(builder, textureType, samplerIndex);
++  auto texture = dclTexture(builder, textureType, samplerIndex, false);
+ 
+   auto& resourceInfo = m_samplers.at(samplerIndex);
+   resourceInfo.regIndex = samplerIndex;
+   resourceInfo.samplerDef = sampler;
+   resourceInfo.textureDefs[uint32_t(textureType)] = texture;
++  if (textureType != SamplerStateType::eTexture3D) {
++    resourceInfo.drefTextureDefs[uint32_t(textureType)] =
++      dclTexture(builder, textureType, samplerIndex, true);
++  }
+   resourceInfo.textureType = std::optional(textureType);
+   return true;
+ }
+@@ -358,16 +363,20 @@ bool ResourceMap::dclSamplerAndAllTextureTypes(ir::Builder& builder, uint32_t sa
+   auto sampler = dclSampler(builder, samplerIndex);
+ 
+   std::array<ir::SsaDef, uint32_t(SamplerStateType::eCount)> textures;
++  std::array<ir::SsaDef, uint32_t(SamplerStateType::eCount)> drefTextures = { };
+ 
+   for (uint32_t i = 0; i < textures.size(); i++) {
+     SamplerStateType textureType = SamplerStateType(i);
+-    textures[i] = dclTexture(builder, textureType, samplerIndex);
++    textures[i] = dclTexture(builder, textureType, samplerIndex, false);
++    if (textureType != SamplerStateType::eTexture3D)
++      drefTextures[i] = dclTexture(builder, textureType, samplerIndex, true);
+   }
+ 
+   auto& resourceInfo = m_samplers.at(samplerIndex);
+   resourceInfo.regIndex = samplerIndex;
+   resourceInfo.samplerDef = sampler;
+   resourceInfo.textureDefs = textures;
++  resourceInfo.drefTextureDefs = drefTextures;
+   return true;
+ }
+ 
+@@ -405,9 +414,10 @@ ir::SsaDef ResourceMap::dclSampler(ir::Builder& builder, uint32_t samplerIndex)
+ }
+ 
+ 
+-ir::SsaDef ResourceMap::dclTexture(ir::Builder& builder, SamplerStateType textureType, uint32_t samplerIndex) {
++ir::SsaDef ResourceMap::dclTexture(ir::Builder& builder, SamplerStateType textureType, uint32_t samplerIndex, bool isDref) {
++  uint32_t regIndex = isDref ? (samplerIndex + DrefTextureBindingOffset) : samplerIndex;
+   auto textureDef = builder.add(ir::Op::DclSrv(ir::ScalarType::eF32, m_converter.getEntryPoint(), TextureBindingsRegSpace,
+-    samplerIndex, 1u, resourceKindFromTextureType(textureTypeFromSamplerStateType(textureType))));
++    regIndex, 1u, resourceKindFromTextureType(textureTypeFromSamplerStateType(textureType))));
+ 
+   if (m_converter.m_options.includeDebugNames) {
+     const ConstantInfo* ctabEntry = nullptr;
+@@ -433,6 +443,8 @@ ir::SsaDef ResourceMap::dclTexture(ir::Builder& builder, SamplerStateType textur
+ 
+     nameStream << "_";
+     nameStream << textureTypeFromSamplerStateType(textureType);
++    if (isDref)
++      nameStream << "_dref";
+ 
+     std::string name = nameStream.str();
+     builder.add(ir::Op::DebugName(textureDef, name.c_str()));
+@@ -525,7 +537,8 @@ ir::SsaDef ResourceMap::emitSampleImageFunction(
+       samplerInfo.textureDefs[uint32_t(textureType)], builder.makeConstant(0u)));
+ 
+     emitSampleColorOrDref(builder, texCoord, textureType,
+-      samplerIndex, descriptor, sampler, lod, lodBias, dx, dy);
++      samplerIndex, descriptor, samplerInfo.drefTextureDefs[uint32_t(textureType)],
++      sampler, lod, lodBias, dx, dy);
+   } else {
+     dxbc_spv_assert(m_converter.getShaderInfo().getType() == ShaderType::ePixel);
+ 
+@@ -543,7 +556,8 @@ ir::SsaDef ResourceMap::emitSampleImageFunction(
+         builder.makeConstant(0u)));
+ 
+       emitSampleColorOrDref(builder, texCoord, SamplerStateType(i),
+-        samplerIndex, descriptor, sampler, lod, lodBias, dx, dy);
++        samplerIndex, descriptor, samplerInfo.drefTextureDefs[i],
++        sampler, lod, lodBias, dx, dy);
+ 
+       builder.add(ir::Op::ScopedSwitchBreak(textureTypeSwitch));
+     }
+@@ -600,19 +614,32 @@ void ResourceMap::emitSampleColorOrDref(
+         SamplerStateType  textureType,
+         uint32_t          samplerIndex,
+         ir::SsaDef        descriptor,
++        ir::SsaDef        drefTextureDef,
+         ir::SsaDef        sampler,
+         ir::SsaDef        lod,
+         ir::SsaDef        lodBias,
+         ir::SsaDef        dx,
+         ir::SsaDef        dy) {
+-  if (textureType != SamplerStateType::eTexture3D) {
++  /* Metal/MSL statically types textures as texture2d vs depth2d.  Using a
++   * dedicated SRV descriptor (DrefTextureBindingOffset) for OpImageSampleDref*
++   * keeps the colour descriptor strictly texture2d<float> while enabling real
++   * hardware depth-compare shadow sampling via depth2d<float> on MoltenVK.
++   * Set DXBC_SPV_EMIT_DREF=0 to disable Dref emission for debugging. */
++  static const bool emitDref = [] {
++    const char* v = std::getenv("DXBC_SPV_EMIT_DREF");
++    return v == nullptr || v[0] != '0';
++  }();
++
++  if (emitDref && textureType != SamplerStateType::eTexture3D && drefTextureDef) {
+     auto isDepth = loadSamplerState(builder, samplerIndex,
+       ir::LegacySamplerStateLayout::eUseDepthCompare);
+ 
+-    /* if (isDepth) return sampleDref(...); */
++    /* if (isDepth) return sampleDref(drefDescriptor, ...); */
+     auto isDepthIf = builder.add(ir::Op::ScopedIf(ir::SsaDef(), isDepth));
++    auto drefDescriptor = builder.add(ir::Op::DescriptorLoad(ir::ScalarType::eSrv,
++      drefTextureDef, builder.makeConstant(0u)));
+     emitSampleDref(builder, texCoord, textureType, samplerIndex,
+-      descriptor, sampler, lod, lodBias, dx, dy);
++      drefDescriptor, sampler, lod, lodBias, dx, dy);
+ 
+     auto isDepthEnd = builder.add(ir::Op::ScopedEndIf(isDepthIf));
+     builder.rewriteOp(isDepthIf, ir::Op(builder.getOp(isDepthIf)).setOperand(0u, isDepthEnd));
+diff --git a/sm3/sm3_resources.h b/sm3/sm3_resources.h
+index d3c8550..7d6045c 100644
+--- a/sm3/sm3_resources.h
++++ b/sm3/sm3_resources.h
+@@ -38,6 +38,10 @@ struct SamplerRegister {
+    * One for each texture type on SM1 and only one on SM2+ */
+   std::array<ir::SsaDef, 3u> textureDefs = { };
+ 
++  /** Dedicated depth-compare SRV declarations (2D and Cube only) so Dref
++   * sampling never promotes the colour texture descriptor to depth2d in MSL. */
++  std::array<ir::SsaDef, 3u> drefTextureDefs = { };
++
+   /** The type of the texture. This is only set on SM2+ as there are no dcl_samplerType instructions
+    * on SM1. This texture type represents the index of the one valid `textureDef` on SM2. */
+   std::optional<SamplerStateType> textureType = std::nullopt;
+@@ -130,7 +134,7 @@ private:
+ 
+   ir::SsaDef dclSampler(ir::Builder& builder, uint32_t samplerIndex);
+ 
+-  ir::SsaDef dclTexture(ir::Builder& builder, SamplerStateType textureType, uint32_t samplerIndex);
++  ir::SsaDef dclTexture(ir::Builder& builder, SamplerStateType textureType, uint32_t samplerIndex, bool isDref = false);
+ 
+   ir::SsaDef emitSampleImageFunction(
+           ir::Builder&      builder,
+@@ -143,6 +147,7 @@ private:
+           SamplerStateType  textureType,
+           uint32_t          samplerIndex,
+           ir::SsaDef        descriptor,
++          ir::SsaDef        drefTextureDef,
+           ir::SsaDef        sampler,
+           ir::SsaDef        lod,
+           ir::SsaDef        lodBias,
+diff --git a/sm3/sm3_types.h b/sm3/sm3_types.h
+index cc943e5..f254574 100644
+--- a/sm3/sm3_types.h
++++ b/sm3/sm3_types.h
+@@ -14,8 +14,12 @@ using util::WriteMask;
+ using util::Swizzle;
+ 
+ /* Texture sampling binding constants */
+-constexpr uint32_t TextureBindingsRegSpace = 0u;
+-constexpr uint32_t SamplerBindingsRegSpace = 1u;
++constexpr uint32_t TextureBindingsRegSpace  = 0u;
++constexpr uint32_t SamplerBindingsRegSpace  = 1u;
++/* Dedicated SRV register offset for OpImageSampleDref* so color textures stay
++ * plain texture2d/texturecube in MSL (SPIRV-Cross / MoltenVK) while hardware
++ * depth-compare sampling binds a separate depth2d/depthcube descriptor. */
++constexpr uint32_t DrefTextureBindingOffset = 32u;
+ 
+ /* Constant limits */
+ constexpr uint32_t MaxFloatConstantsVS       = 256;

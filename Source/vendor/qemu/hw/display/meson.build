@@ -26,8 +26,10 @@ system_ss.add(when: 'CONFIG_VGA_MMIO', if_true: files('vga-mmio.c'))
 if host_os == 'darwin' and sdl.found()
   specific_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: [files('vmware_vga.c'), pixman, sdl])
   system_ss.add(when: 'CONFIG_VMWARE_VGA',
-                if_true: [files('vmware_vga_overlay.m'), sdl,
-                          dependency('appleframeworks', modules: ['Cocoa', 'QuartzCore', 'Metal'])])
+                if_true: [files('vmware_vga_overlay.m', 'vmware_vga_metal.m'), sdl,
+                          dependency('appleframeworks',
+                                     modules: ['Cocoa', 'QuartzCore', 'Metal',
+                                               'IOSurface', 'CoreVideo', 'OpenGL'])])
 else
   specific_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: [files('vmware_vga.c'), pixman])
 endif

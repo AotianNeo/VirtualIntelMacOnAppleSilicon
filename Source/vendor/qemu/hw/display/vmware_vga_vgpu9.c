@@ -3735,9 +3735,16 @@ static bool vmsvga3d_dxvk_apply_context_shaders(
          * alone, or a value the guest set for a previously bound shader will
          * overwrite them.  Win7 Aero's PS 8 defines its own opaque alpha this
          * way.  Set VMVGA_SHADER_DEF_COMPAT=0 to restore the old behavior. */
-        if (shid != SVGA3D_INVALID_ID && shid < SVGA3D_MAX_SHADERIDS &&
-            g_strcmp0(getenv("VMVGA_SHADER_DEF_COMPAT"), "0") != 0) {
-            bound_shader = context->shader[type_index][shid];
+        {
+            static int shader_def_compat = -1;
+            if (shader_def_compat < 0) {
+                shader_def_compat =
+                    g_strcmp0(getenv("VMVGA_SHADER_DEF_COMPAT"), "0") != 0;
+            }
+            if (shid != SVGA3D_INVALID_ID && shid < SVGA3D_MAX_SHADERIDS &&
+                shader_def_compat) {
+                bound_shader = context->shader[type_index][shid];
+            }
         }
 
         for (ctype = SVGA3D_CONST_TYPE_MIN; ctype < SVGA3D_CONST_TYPE_MAX;
@@ -3752,6 +3759,7 @@ static bool vmsvga3d_dxvk_apply_context_shaders(
                     type, (SVGA3dShaderConstType)ctype);
             uint64_t *dirty = NULL;
             uint32_t reg;
+            uint32_t batch_vals[SVGA3D_CONSTREG_MAX][4];
 
             if (constants == NULL || limit == 0 ||
                 target == VMSVGA3D_D3D9_CONST_TARGET_INVALID) {
@@ -3772,41 +3780,47 @@ static bool vmsvga3d_dxvk_apply_context_shaders(
                 return false;
             }
 
-            if (full_replay) {
-                for (reg = 0; reg < limit; reg++) {
-                    if (vmsvga3d_shader_const_is_shader_defined(
-                            bound_shader, (SVGA3dShaderConstType)ctype, reg)) {
+            /* Coalesce contiguous valid (or dirty) registers into batched
+             * Set*ShaderConstant* calls so 16-reg matrices / full-replay runs
+             * issue 1 COM call instead of 16+ individual calls. */
+            reg = 0;
+            while (reg < limit) {
+                if (!full_replay) {
+                    uint32_t word = reg / 64u;
+                    uint64_t mask = dirty[word] >> (reg % 64u);
+                    if (mask == 0) {
+                        reg = (word + 1u) * 64u;
                         continue;
                     }
-                    if (constants[reg].valid &&
-                        !vmsvga3d_dxvk_shader_constant(
-                            s->dxvk, target, reg, constants[reg].values)) {
-                        return false;
+                    if ((mask & 1u) == 0) {
+                        reg += vmsvga3d_legacy_dirty_first_bit(mask);
+                        if (reg >= limit) {
+                            break;
+                        }
                     }
                 }
-            } else {
-                uint32_t word_count = (limit + 63u) / 64u;
-                uint32_t word;
-
-                for (word = 0; word < word_count; word++) {
-                    uint64_t pending = dirty[word];
-
-                    while (pending != 0) {
-                        uint32_t bit =
-                            vmsvga3d_legacy_dirty_first_bit(pending);
-
-                        reg = word * 64u + bit;
-                        if (reg < limit && constants[reg].valid &&
-                            !vmsvga3d_shader_const_is_shader_defined(
-                                bound_shader, (SVGA3dShaderConstType)ctype,
-                                reg) &&
-                            !vmsvga3d_dxvk_shader_constant(
-                                s->dxvk, target, reg,
-                                constants[reg].values)) {
-                            return false;
-                        }
-                        pending &= pending - 1;
-                    }
+                if (!constants[reg].valid ||
+                    vmsvga3d_shader_const_is_shader_defined(
+                        bound_shader, (SVGA3dShaderConstType)ctype, reg)) {
+                    reg++;
+                    continue;
+                }
+                uint32_t run_start = reg;
+                uint32_t run_len = 0;
+                while (reg < limit && run_len < G_N_ELEMENTS(batch_vals) &&
+                       (full_replay ||
+                        (dirty[reg / 64u] & (UINT64_C(1) << (reg % 64u))) != 0) &&
+                       constants[reg].valid &&
+                       !vmsvga3d_shader_const_is_shader_defined(
+                           bound_shader, (SVGA3dShaderConstType)ctype, reg)) {
+                    memcpy(batch_vals[run_len], constants[reg].values, 16u);
+                    run_len++;
+                    reg++;
+                }
+                if (!vmsvga3d_dxvk_shader_constants_range(
+                        s->dxvk, target, run_start, run_len,
+                        (const uint32_t (*)[4])batch_vals)) {
+                    return false;
                 }
             }
         }
@@ -4564,12 +4578,18 @@ VMSVGA3DD3D9AccelResult vmsvga3d_d3d9_runtime_draw_primitives(
     }
 
     ps8_target_sid = context->render_targets[SVGA3D_RT_COLOR0].sid;
-    ps8_trace =
-        g_strcmp0(getenv("VMVGA_ARTIFACT_PS8_TRACE"), "1") == 0 &&
-        context->bound_shader[SVGA3D_SHADERTYPE_PS -
-                              SVGA3D_SHADERTYPE_MIN] ==
-            vmsvga3d_artifact_ps8_shader_id() &&
-        vmsvga3d_artifact_ps8_is_target(ps8_target_sid);
+    {
+        static int ps8_trace_env = -1;
+        if (ps8_trace_env < 0) {
+            ps8_trace_env =
+                g_strcmp0(getenv("VMVGA_ARTIFACT_PS8_TRACE"), "1") == 0;
+        }
+        ps8_trace = ps8_trace_env &&
+                    context->bound_shader[SVGA3D_SHADERTYPE_PS -
+                                          SVGA3D_SHADERTYPE_MIN] ==
+                        vmsvga3d_artifact_ps8_shader_id() &&
+                    vmsvga3d_artifact_ps8_is_target(ps8_target_sid);
+    }
     if (ps8_trace) {
         const uint32_t ps =
             SVGA3D_SHADERTYPE_PS - SVGA3D_SHADERTYPE_MIN;

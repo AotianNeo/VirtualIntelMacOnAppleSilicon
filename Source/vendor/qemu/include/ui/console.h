@@ -471,4 +471,8 @@ bool qemu_console_fill_device_address(QemuConsole *con,
                                       size_t size,
                                       Error **errp);
 
+/* Optional host GPU zero-copy surface sync callback for QMP screendump. */
+typedef void (*QemuScreendumpSyncSurfaceFn)(DisplaySurface *surface);
+void qemu_screendump_set_sync_surface_cb(QemuScreendumpSyncSurfaceFn cb);
+
 #endif
