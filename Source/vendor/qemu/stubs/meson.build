@@ -84,6 +84,7 @@ if have_system
   stub_ss.add(files('qmp-i386-rtc.c'))
   stub_ss.add(files('qmp-i386-sev.c'))
   stub_ss.add(files('qmp-i386-sgx.c'))
+  stub_ss.add(files('qmp-i386-vmport.c'))
   stub_ss.add(files('qmp-i386-xen.c'))
   stub_ss.add(files('qmp-cpu.c'))
   stub_ss.add(files('qmp-cpu-s390x.c'))

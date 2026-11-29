@@ -63,6 +63,8 @@
 #include "ui/input.h"
 #include "trace.h"
 #include "qom/object.h"
+#include "qapi/error.h"
+#include "qapi/qapi-commands-misc-i386.h"
 
 #if QEMU_VERSION_MAJOR == 11
 #define VMPORT_PROPERTY_QUALIFIER const
@@ -85,10 +87,19 @@
  * sending its reply to the previous command and receiving the next one. */
 #define VMPORT_GUESTRPC_PROTOCOL_TCLO  0x4f4c4354 /* "TCLO" */
 #define VMPORT_TCLO_MAX_PENDING        64
+#define VMPORT_TCLO_MAX_RPCS           128
+#define VMPORT_RUN_PROGRAM_DONE_MAX    64
 #define VMPORT_GUESTRPC_COOKIE_FLAG    0x80000000
 #define VMPORT_GUESTRPC_MAX_CHANNELS   128
 #define VMPORT_GUESTRPC_MAX_MESSAGE    (64 * 1024)
 #define VMPORT_GUESTRPC_TIMEOUT_US     (80 * G_USEC_PER_SEC)
+
+/* VMware Tools GuestNicInfoV1 wire layout (open-vm-tools guestInfo.h). */
+#define VMPORT_GUESTINFO_V1_MAX_NICS   16u
+#define VMPORT_GUESTINFO_V1_MAX_IPS    8u
+#define VMPORT_GUESTINFO_V1_MAC_SIZE   19u
+#define VMPORT_GUESTINFO_V1_IP_SIZE    16u
+#define VMPORT_GUESTINFO_V1_ENTRY_SIZE 152u /* 4 + 19 + 8*16 = 151 -> 4B align */
 
 /* GUI options bitmask (open-vm-tools tclodefs.h). */
 #define VMWARE_GUI_AUTO_GRAB              0x001u
@@ -164,7 +175,26 @@ typedef enum VMPortGuestRPCType {
 typedef struct VMPortTcloMsg {
     uint8_t *data;
     size_t size;
+    uint64_t rpc_id;
 } VMPortTcloMsg;
+
+typedef struct VMPortTcloRpc {
+    uint64_t id;
+    bool done;
+    uint8_t *reply;
+    size_t reply_len;
+    char *error;
+    int64_t created_us;
+} VMPortTcloRpc;
+
+typedef struct VMPortRunProgDoneEntry {
+    char *request_name;
+    int64_t vix_error;
+    int64_t sys_error;
+    int64_t exit_code;
+    int64_t pid;
+    int64_t timestamp_ms;
+} VMPortRunProgDoneEntry;
 
 typedef struct VMPortGuestRPCChannelState {
     bool open;
@@ -182,6 +212,8 @@ typedef struct VMPortGuestRPCChannelState {
     bool tclo_last_was_res;
     bool tclo_last_was_cp_poll;
     int64_t tclo_identified_at;
+    uint64_t tclo_reply_rpc_id;
+    uint64_t tclo_inflight_rpc_id;
     char tclo_app[32];
 } VMPortGuestRPCChannelState;
 
@@ -293,6 +325,13 @@ struct VMPortState {
     uint8_t *v1_g2h_buf;
     uint32_t v1_g2h_len;
     uint32_t v1_g2h_pos;
+
+    /* Tracked QMP TCLO RPC table (uint64_t *id -> VMPortTcloRpc *) */
+    GHashTable *tclo_rpcs;
+    uint64_t tclo_next_rpc_id;
+
+    /* Ring buffer of Run_Program_Done RPCI completion events */
+    GQueue run_prog_done;
 };
 
 static VMPortState *port_state;
@@ -327,21 +366,142 @@ static void vmport_tclo_msg_free(VMPortTcloMsg *msg)
     g_free(msg);
 }
 
-static void vmport_tclo_channel_enqueue_bytes(VMPortGuestRPCChannel *channel,
-                                              const uint8_t *data, size_t size)
+static void vmport_tclo_rpc_free(gpointer p)
+{
+    VMPortTcloRpc *rpc = p;
+
+    if (!rpc) {
+        return;
+    }
+    g_free(rpc->reply);
+    g_free(rpc->error);
+    g_free(rpc);
+}
+
+static void vmport_run_prog_done_free(VMPortRunProgDoneEntry *entry)
+{
+    if (!entry) {
+        return;
+    }
+    g_free(entry->request_name);
+    g_free(entry);
+}
+
+static void vmport_tclo_rpc_fail(VMPortState *s, uint64_t rpc_id,
+                                 const char *err_msg)
+{
+    VMPortTcloRpc *rpc;
+
+    if (!s || !s->tclo_rpcs || rpc_id == 0) {
+        return;
+    }
+    rpc = g_hash_table_lookup(s->tclo_rpcs, &rpc_id);
+    if (!rpc || rpc->done) {
+        return;
+    }
+    rpc->done = true;
+    g_free(rpc->error);
+    rpc->error = g_strdup(err_msg ? err_msg : "TCLO channel error");
+}
+
+static void vmport_tclo_rpc_complete(VMPortState *s, uint64_t rpc_id,
+                                     const uint8_t *reply, size_t reply_len)
+{
+    VMPortTcloRpc *rpc;
+
+    if (!s || !s->tclo_rpcs || rpc_id == 0) {
+        return;
+    }
+    rpc = g_hash_table_lookup(s->tclo_rpcs, &rpc_id);
+    if (!rpc || rpc->done) {
+        return;
+    }
+    g_free(rpc->reply);
+    rpc->reply = (reply && reply_len > 0) ? g_memdup2(reply, reply_len) : NULL;
+    rpc->reply_len = reply ? reply_len : 0;
+    rpc->done = true;
+}
+
+static void vmport_tclo_rpc_prune(VMPortState *s)
+{
+    GHashTableIter iter;
+    gpointer key, value;
+    uint64_t evict_id = 0;
+    int64_t oldest_us = G_MAXINT64;
+    bool found_done = false;
+
+    if (!s || !s->tclo_rpcs ||
+        g_hash_table_size(s->tclo_rpcs) < VMPORT_TCLO_MAX_RPCS) {
+        return;
+    }
+
+    g_hash_table_iter_init(&iter, s->tclo_rpcs);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        VMPortTcloRpc *rpc = value;
+        if (rpc->done && (!found_done || rpc->created_us < oldest_us)) {
+            found_done = true;
+            oldest_us = rpc->created_us;
+            evict_id = rpc->id;
+        } else if (!found_done && rpc->created_us < oldest_us) {
+            oldest_us = rpc->created_us;
+            evict_id = rpc->id;
+        }
+    }
+    if (evict_id != 0) {
+        g_hash_table_remove(s->tclo_rpcs, &evict_id);
+    }
+}
+
+static void vmport_run_prog_done_record(VMPortState *s,
+                                        const char *request_name,
+                                        int64_t vix_error,
+                                        int64_t sys_error,
+                                        int64_t exit_code,
+                                        int64_t pid)
+{
+    VMPortRunProgDoneEntry *entry;
+
+    if (!s || !request_name || request_name[0] == '\0') {
+        return;
+    }
+    while (g_queue_get_length(&s->run_prog_done) >= VMPORT_RUN_PROGRAM_DONE_MAX) {
+        VMPortRunProgDoneEntry *old = g_queue_pop_head(&s->run_prog_done);
+        vmport_run_prog_done_free(old);
+    }
+    entry = g_new0(VMPortRunProgDoneEntry, 1);
+    entry->request_name = g_strdup(request_name);
+    entry->vix_error = vix_error;
+    entry->sys_error = sys_error;
+    entry->exit_code = exit_code;
+    entry->pid = pid;
+    entry->timestamp_ms = g_get_monotonic_time() / 1000;
+    g_queue_push_tail(&s->run_prog_done, entry);
+}
+
+static bool vmport_tclo_channel_enqueue_rpc(VMPortGuestRPCChannel *channel,
+                                            const uint8_t *data, size_t size,
+                                            uint64_t rpc_id)
 {
     VMPortTcloMsg *msg;
 
-    if (!channel || !data || size == 0) {
-        return;
+    if (!channel || !data || size == 0 || size > VMPORT_GUESTRPC_MAX_MESSAGE) {
+        return false;
     }
     if (g_queue_get_length(&channel->tclo_queue) >= VMPORT_TCLO_MAX_PENDING) {
-        return;
+        return false;
     }
     msg = g_new(VMPortTcloMsg, 1);
     msg->data = g_memdup2(data, size);
     msg->size = size;
+    msg->rpc_id = rpc_id;
     g_queue_push_tail(&channel->tclo_queue, msg);
+    return true;
+}
+
+static void vmport_tclo_channel_enqueue_bytes(VMPortGuestRPCChannel *channel,
+                                              const uint8_t *data, size_t size)
+{
+    (void)vmport_tclo_channel_enqueue_rpc(channel, data, size, 0);
 }
 
 static void vmport_tclo_channel_enqueue_str(VMPortGuestRPCChannel *channel,
@@ -412,17 +572,23 @@ void vmport_tclo_queue(const char *command)
     }
 }
 
+static void vmport_guestinfo_set_local(VMPortState *s, const char *key,
+                                       const char *value)
+{
+    if (s == NULL || key == NULL || value == NULL) {
+        return;
+    }
+    if (!s->guestinfo) {
+        s->guestinfo = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, g_free);
+    }
+    g_hash_table_replace(s->guestinfo, g_strdup(key), g_strdup(value));
+}
+
 /* Host-side guestinfo writer (read by guest agents via "info-get"). */
 void vmport_guestinfo_set(const char *key, const char *value)
 {
-    if (port_state == NULL || key == NULL || value == NULL) {
-        return;
-    }
-    if (!port_state->guestinfo) {
-        port_state->guestinfo = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                                      g_free, g_free);
-    }
-    g_hash_table_replace(port_state->guestinfo, g_strdup(key), g_strdup(value));
+    vmport_guestinfo_set_local(port_state, key, value);
 }
 
 void vmport_register(VMPortCommand command, VMPortReadFunc *func, void *opaque)
@@ -563,7 +729,17 @@ static void vmport_guestrpc_reset_channel(VMPortState *s,
                    strcmp(channel->state.tclo_app, "toolbox-dnd") == 0;
     VMPortTcloMsg *msg;
 
+    if (s) {
+        vmport_tclo_rpc_fail(s, channel->state.tclo_inflight_rpc_id,
+                             "TCLO channel closed/reset");
+        vmport_tclo_rpc_fail(s, channel->state.tclo_reply_rpc_id,
+                             "TCLO channel closed/reset");
+    }
+
     while ((msg = g_queue_pop_head(&channel->tclo_queue)) != NULL) {
+        if (s && msg->rpc_id != 0) {
+            vmport_tclo_rpc_fail(s, msg->rpc_id, "TCLO channel closed/reset");
+        }
         vmport_tclo_msg_free(msg);
     }
     g_free(channel->request);
@@ -580,12 +756,29 @@ static void vmport_guestrpc_reset_runtime(VMPortState *s)
 {
     uint32_t i;
     char *gcmd;
+    VMPortRunProgDoneEntry *rpd;
 
     for (i = 0; i < VMPORT_GUESTRPC_MAX_CHANNELS; i++) {
         vmport_guestrpc_reset_channel(s, &s->guestrpc[i]);
     }
     while ((gcmd = g_queue_pop_head(&vmport_tclo_global_pending)) != NULL) {
         g_free(gcmd);
+    }
+    while ((rpd = g_queue_pop_head(&s->run_prog_done)) != NULL) {
+        vmport_run_prog_done_free(rpd);
+    }
+    if (s->tclo_rpcs) {
+        GHashTableIter iter;
+        gpointer key, value;
+        g_hash_table_iter_init(&iter, s->tclo_rpcs);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            VMPortTcloRpc *rpc = value;
+            if (!rpc->done) {
+                rpc->done = true;
+                g_free(rpc->error);
+                rpc->error = g_strdup("VM reset");
+            }
+        }
     }
 
     memset(&s->guestrpc_runtime, 0, sizeof(s->guestrpc_runtime));
@@ -1351,6 +1544,8 @@ static void vmport_cp_poll_cb(void *opaque)
     if (!s->cp_poll_inflight &&
         s->cp_tx_buf == NULL &&
         s->cp_rx_buf == NULL &&
+        dnd_ch->state.tclo_inflight_rpc_id == 0 &&
+        dnd_ch->state.tclo_reply_rpc_id == 0 &&
         g_queue_is_empty(&dnd_ch->tclo_queue)) {
         s->cp_session_id++;
         if (s->cp_session_id == 0) {
@@ -1503,6 +1698,8 @@ static void vmport_tclo_dequeue_reply(VMPortState *s,
 {
     VMPortTcloMsg *msg;
 
+    channel->state.tclo_reply_rpc_id = 0;
+
     if (!channel->state.tclo_reset_sent) {
         channel->state.tclo_reset_sent = true;
         vmport_guestrpc_set_reply(channel, g_strdup("reset"));
@@ -1514,12 +1711,14 @@ static void vmport_tclo_dequeue_reply(VMPortState *s,
 
     msg = g_queue_pop_head(&channel->tclo_queue);
     if (msg != NULL) {
-        bool is_cp_poll = (msg->size == VMPORT_CP_CMD_PREFIX_LEN + VMPORT_CP_V4_HDR_SIZE &&
+        bool is_cp_poll = (msg->rpc_id == 0 &&
+                           msg->size == VMPORT_CP_CMD_PREFIX_LEN + VMPORT_CP_V4_HDR_SIZE &&
                            memcmp(msg->data, VMPORT_CP_CMD_PREFIX,
                                   VMPORT_CP_CMD_PREFIX_LEN) == 0 &&
                            ldl_le_p(msg->data + VMPORT_CP_CMD_PREFIX_LEN) ==
                                CP_CMD_REQUEST_CLIPBOARD);
         channel->state.tclo_last_was_cp_poll = is_cp_poll;
+        channel->state.tclo_reply_rpc_id = msg->rpc_id;
         vmport_guestrpc_set_reply_bytes(channel, msg->data, msg->size);
         msg->data = NULL;
         g_free(msg);
@@ -1626,6 +1825,166 @@ static void vmport_tclo_on_guest_identified(VMPortState *s,
     }
 }
 
+static bool vmport_ip_is_preferred(const char *ip)
+{
+    if (!ip || ip[0] == '\0') {
+        return false;
+    }
+    if (strcmp(ip, "0.0.0.0") == 0 || strcmp(ip, "unknown") == 0) {
+        return false;
+    }
+    if (g_str_has_prefix(ip, "127.") || g_str_has_prefix(ip, "169.254.")) {
+        return false;
+    }
+    return true;
+}
+
+static void vmport_guestrpc_handle_set_guest_info(VMPortState *s,
+                                                  VMPortGuestRPCChannel *channel)
+{
+    const uint8_t *buf = channel->request;
+    size_t len = channel->state.request_size;
+    size_t pos = strlen("SetGuestInfo");
+    unsigned int info_type = 0;
+    bool have_digits = false;
+    const uint8_t *payload;
+    size_t payload_len;
+
+    while (pos < len && buf[pos] == ' ') {
+        pos++;
+    }
+    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
+        info_type = info_type * 10u + (unsigned int)(buf[pos] - '0');
+        have_digits = true;
+        pos++;
+    }
+    if (!have_digits || pos >= len || buf[pos] != ' ') {
+        vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+        return;
+    }
+    pos++; /* skip single delimiter space */
+    payload = buf + pos;
+    payload_len = len - pos;
+
+    /* Reject XDR V2/V3 NIC payloads so open-vm-tools falls back immediately
+     * to GuestNicInfoV1 (type 2), which has a fixed, simple binary layout. */
+    if (info_type == 9 || info_type == 10) {
+        vmport_guestrpc_set_reply(channel, g_strdup("0 Unknown command"));
+        return;
+    }
+
+    if (info_type == 2) { /* INFO_IPADDRESS */
+        if (payload_len >= 4 + VMPORT_GUESTINFO_V1_ENTRY_SIZE) {
+            uint32_t num_nics = ldl_le_p(payload);
+            uint32_t max_nics = (uint32_t)((payload_len - 4) /
+                                           VMPORT_GUESTINFO_V1_ENTRY_SIZE);
+            uint32_t n;
+            char primary_ip[VMPORT_GUESTINFO_V1_IP_SIZE + 1] = { 0 };
+            char fallback_ip[VMPORT_GUESTINFO_V1_IP_SIZE + 1] = { 0 };
+            GString *nics_str = g_string_new("");
+
+            num_nics = MIN(num_nics, MIN(max_nics, VMPORT_GUESTINFO_V1_MAX_NICS));
+            for (n = 0; n < num_nics; n++) {
+                const uint8_t *ent = payload + 4 +
+                                     (size_t)n * VMPORT_GUESTINFO_V1_ENTRY_SIZE;
+                uint32_t num_ips = MIN(ldl_le_p(ent),
+                                       VMPORT_GUESTINFO_V1_MAX_IPS);
+                char mac[VMPORT_GUESTINFO_V1_MAC_SIZE + 1];
+                uint32_t j;
+
+                memcpy(mac, ent + 4, VMPORT_GUESTINFO_V1_MAC_SIZE);
+                mac[VMPORT_GUESTINFO_V1_MAC_SIZE] = '\0';
+                if (nics_str->len > 0) {
+                    g_string_append_c(nics_str, ';');
+                }
+                g_string_append_printf(nics_str, "%s=", mac);
+
+                for (j = 0; j < num_ips; j++) {
+                    char ip[VMPORT_GUESTINFO_V1_IP_SIZE + 1];
+                    memcpy(ip,
+                           ent + 4 + VMPORT_GUESTINFO_V1_MAC_SIZE +
+                               (size_t)j * VMPORT_GUESTINFO_V1_IP_SIZE,
+                           VMPORT_GUESTINFO_V1_IP_SIZE);
+                    ip[VMPORT_GUESTINFO_V1_IP_SIZE] = '\0';
+                    if (ip[0] == '\0') {
+                        continue;
+                    }
+                    if (j > 0) {
+                        g_string_append_c(nics_str, ',');
+                    }
+                    g_string_append(nics_str, ip);
+                    if (fallback_ip[0] == '\0' && strcmp(ip, "0.0.0.0") != 0) {
+                        g_strlcpy(fallback_ip, ip, sizeof(fallback_ip));
+                    }
+                    if (primary_ip[0] == '\0' && vmport_ip_is_preferred(ip)) {
+                        g_strlcpy(primary_ip, ip, sizeof(primary_ip));
+                    }
+                }
+            }
+            if (primary_ip[0] != '\0') {
+                vmport_guestinfo_set_local(s, "guestinfo.ip", primary_ip);
+            } else if (fallback_ip[0] != '\0') {
+                vmport_guestinfo_set_local(s, "guestinfo.ip", fallback_ip);
+            }
+            if (nics_str->len > 0) {
+                vmport_guestinfo_set_local(s, "guestinfo.nics", nics_str->str);
+            }
+            if (vmport_guestrpc_debug_enabled(s)) {
+                fprintf(stderr,
+                        "vmport-guestinfo: GuestNicInfoV1 nics=%u ip=%s (%s)\n",
+                        num_nics,
+                        primary_ip[0] ? primary_ip : fallback_ip,
+                        nics_str->str);
+            }
+            g_string_free(nics_str, TRUE);
+        } else if (payload_len > 0) {
+            size_t slen = strnlen((const char *)payload, payload_len);
+            if (slen > 0 && slen < 64) {
+                char *ip = g_strndup((const char *)payload, slen);
+                if (strcmp(ip, "unknown") != 0) {
+                    vmport_guestinfo_set_local(s, "guestinfo.ip", ip);
+                }
+                g_free(ip);
+            }
+        }
+        vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+        return;
+    }
+
+    /* Text GuestInfo types (guestInfo.h). */
+    const char *key_name = NULL;
+    switch (info_type) {
+    case 1:
+        key_name = "guestinfo.dns_name";
+        break;
+    case 4:
+        key_name = "guestinfo.build_number";
+        break;
+    case 5:
+        key_name = "guestinfo.os_name_full";
+        break;
+    case 6:
+        key_name = "guestinfo.os_name";
+        break;
+    case 7:
+        key_name = "guestinfo.uptime";
+        break;
+    default:
+        break;
+    }
+    if (key_name != NULL && payload_len > 0) {
+        size_t slen = strnlen((const char *)payload, payload_len);
+        char *val = g_strndup((const char *)payload, slen);
+        vmport_guestinfo_set_local(s, key_name, val);
+        if (vmport_guestrpc_debug_enabled(s)) {
+            fprintf(stderr, "vmport-guestinfo: %s=\"%.120s\"\n",
+                    key_name, val);
+        }
+        g_free(val);
+    }
+    vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+}
+
 static void vmport_guestrpc_finish_request(VMPortState *s,
                                             VMPortGuestRPCChannel *channel)
 {
@@ -1637,6 +1996,15 @@ static void vmport_guestrpc_finish_request(VMPortState *s,
     const char *separator;
 
     if (channel->state.tclo) {
+        /* Deliver exact raw bytes (binary-safe, embedded NULs preserved) to
+         * any tracked QMP TCLO RPC awaiting this guest reply. */
+        if (channel->state.tclo_inflight_rpc_id != 0) {
+            uint64_t done_id = channel->state.tclo_inflight_rpc_id;
+            channel->state.tclo_inflight_rpc_id = 0;
+            vmport_tclo_rpc_complete(s, done_id, channel->request,
+                                     channel->state.request_size);
+        }
+
         /* Guest's message is its reply to the previous TCLO command (or ""). */
         if (channel->state.request_size) {
             request = g_strndup((const char *)channel->request,
@@ -1645,14 +2013,18 @@ static void vmport_guestrpc_finish_request(VMPortState *s,
             request = g_strdup("");
         }
 
-        if (request[0] != '\0') {
+        if (channel->state.request_size > 0) {
             if ((!channel->state.tclo_last_was_cp_poll &&
                  vmport_guestrpc_debug_enabled(s)) ||
                 channel->state.tclo_last_was_res ||
                 g_str_has_prefix(request, "OK ATR ")) {
-                fprintf(stderr, "vmport-tclo[%s]: guest replied \"%.120s\"\n",
+                GString *line = vmport_guestrpc_format_line(
+                    "vmport-tclo: guest replied: ",
+                    channel->request, channel->state.request_size);
+                fprintf(stderr, "[%s] %s\n",
                         channel->state.tclo_app[0] ? channel->state.tclo_app : "?",
-                        request);
+                        line->str);
+                g_string_free(line, true);
             }
             channel->state.tclo_last_was_cp_poll = false;
 
@@ -1705,6 +2077,12 @@ static void vmport_guestrpc_finish_request(VMPortState *s,
     if (channel->state.request_size >= 14 &&
         memcmp(channel->request, "dnd.transport ", 14) == 0) {
         vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+        return;
+    }
+    /* SetGuestInfo may carry binary GuestNicInfoV1/XDR payloads. */
+    if (channel->state.request_size >= 13 &&
+        memcmp(channel->request, "SetGuestInfo ", 13) == 0) {
+        vmport_guestrpc_handle_set_guest_info(s, channel);
         return;
     }
 
@@ -1803,8 +2181,28 @@ static void vmport_guestrpc_finish_request(VMPortState *s,
             s->guest_can_resolution_set = (val != 0);
         }
         vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+    } else if (g_str_has_prefix(request, "Run_Program_Done ")) {
+        char req_name[128] = { 0 };
+        long long vix_err = 0, sys_err = 0, exit_code = 0, pid = -1;
+        if (sscanf(request + strlen("Run_Program_Done "),
+                   "%127s %lld %lld %lld %lld",
+                   req_name, &vix_err, &sys_err, &exit_code, &pid) >= 4) {
+            vmport_run_prog_done_record(s, req_name,
+                                        (int64_t)vix_err,
+                                        (int64_t)sys_err,
+                                        (int64_t)exit_code,
+                                        (int64_t)pid);
+            if (vmport_guestrpc_debug_enabled(s)) {
+                fprintf(stderr,
+                        "vmport-rpc: Run_Program_Done req=%s err=%lld "
+                        "sys=%lld exit=%lld pid=%lld\n",
+                        req_name, vix_err, sys_err, exit_code, pid);
+            }
+        }
+        vmport_guestrpc_set_reply(channel, g_strdup("1 "));
     } else if (g_str_has_prefix(request, "tools.") ||
                g_str_has_prefix(request, "SetGuestInfo") ||
+               g_str_has_prefix(request, "SetGuestDiskInfo") ||
                g_str_has_prefix(request, "update.tools.health") ||
                g_str_has_prefix(request, "vmx.capability.")) {
         if (vmport_guestrpc_debug_enabled(s)) {
@@ -1901,6 +2299,12 @@ static uint32_t vmport_cmd_message(void *opaque, uint32_t addr)
             return vmport_guestrpc_status(cpu, 0);
         }
 
+        if (channel->state.tclo && channel->state.tclo_reply_rpc_id != 0) {
+            vmport_tclo_rpc_fail(s, channel->state.tclo_reply_rpc_id,
+                                 "TCLO reply superseded before guest ack");
+            channel->state.tclo_reply_rpc_id = 0;
+        }
+
         g_free(channel->request);
         g_free(channel->reply);
         channel->request = NULL;
@@ -1985,6 +2389,11 @@ static uint32_t vmport_cmd_message(void *opaque, uint32_t addr)
         channel = vmport_guestrpc_channel(s, id, cookie, now);
         if (!channel) {
             return vmport_guestrpc_status(cpu, 0);
+        }
+        if (channel->state.tclo) {
+            channel->state.tclo_inflight_rpc_id =
+                channel->state.tclo_reply_rpc_id;
+            channel->state.tclo_reply_rpc_id = 0;
         }
         g_clear_pointer(&channel->reply, g_free);
         channel->state.reply_size = 0;
@@ -2304,6 +2713,10 @@ static void vmport_realizefn(DeviceState *dev, Error **errp)
     port_state = s;
     s->gui_options = VMWARE_GUI_DEFAULT_OPTIONS;
     s->cp_poll_timer = timer_new_ms(QEMU_CLOCK_REALTIME, vmport_cp_poll_cb, s);
+    s->tclo_rpcs = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                         g_free, vmport_tclo_rpc_free);
+    s->tclo_next_rpc_id = 0;
+    g_queue_init(&s->run_prog_done);
 
     s->cbpeer.name = "vmport";
     s->cbpeer.notifier.notify = vmport_clipboard_notify;
@@ -2407,6 +2820,228 @@ static const TypeInfo vmport_info = {
     .instance_size = sizeof(VMPortState),
     .class_init    = vmport_class_initfn,
 };
+
+/* =========================================================================
+ * QMP Bridge for Host `vmrun` / VIX FoundryTools & GuestInfo Control
+ * ========================================================================= */
+
+VMPortTcloSendResult *qmp_x_vmport_tclo_send(const char *app,
+                                             const char *payload_b64,
+                                             Error **errp)
+{
+    VMPortState *s = port_state;
+    const char *target_app = (app && app[0] != '\0') ? app : "toolbox";
+    VMPortGuestRPCChannel *channel;
+    guchar *decoded = NULL;
+    gsize decoded_len = 0;
+    uint64_t req_id;
+    VMPortTcloRpc *rpc;
+    VMPortTcloSendResult *res;
+
+    if (!s) {
+        error_setg(errp, "VMPort device is not realized");
+        return NULL;
+    }
+    if (!payload_b64 || payload_b64[0] == '\0') {
+        error_setg(errp, "payload-b64 must not be empty");
+        return NULL;
+    }
+
+    channel = vmport_tclo_find_by_app(s, target_app);
+    if (!channel) {
+        error_setg(errp, "VMware Tools TCLO channel \"%s\" is not connected",
+                   target_app);
+        return NULL;
+    }
+
+    decoded = g_base64_decode(payload_b64, &decoded_len);
+    if (!decoded || decoded_len == 0 ||
+        decoded_len > VMPORT_GUESTRPC_MAX_MESSAGE) {
+        g_free(decoded);
+        error_setg(errp, "Invalid or oversized TCLO payload (%zu bytes)",
+                   (size_t)decoded_len);
+        return NULL;
+    }
+
+    vmport_tclo_rpc_prune(s);
+
+    req_id = ++s->tclo_next_rpc_id;
+    if (req_id == 0) {
+        req_id = ++s->tclo_next_rpc_id;
+    }
+
+    if (!vmport_tclo_channel_enqueue_rpc(channel, decoded, decoded_len,
+                                         req_id)) {
+        g_free(decoded);
+        error_setg(errp, "TCLO channel \"%s\" queue is full", target_app);
+        return NULL;
+    }
+    g_free(decoded);
+
+    rpc = g_new0(VMPortTcloRpc, 1);
+    rpc->id = req_id;
+    rpc->done = false;
+    rpc->created_us = g_get_monotonic_time();
+    g_hash_table_replace(s->tclo_rpcs, g_memdup2(&req_id, sizeof(req_id)), rpc);
+
+    res = g_new0(VMPortTcloSendResult, 1);
+    res->id = req_id;
+    res->app = g_strdup(target_app);
+    return res;
+}
+
+VMPortTcloPollResult *qmp_x_vmport_tclo_poll(uint64_t id,
+                                             bool has_remove,
+                                             bool remove,
+                                             Error **errp)
+{
+    VMPortState *s = port_state;
+    VMPortTcloRpc *rpc;
+    VMPortTcloPollResult *res;
+
+    if (!s || !s->tclo_rpcs) {
+        error_setg(errp, "VMPort device is not realized");
+        return NULL;
+    }
+
+    rpc = g_hash_table_lookup(s->tclo_rpcs, &id);
+    if (!rpc) {
+        error_setg(errp, "Unknown VMPort TCLO request id %" PRIu64, id);
+        return NULL;
+    }
+
+    res = g_new0(VMPortTcloPollResult, 1);
+    res->id = rpc->id;
+    res->done = rpc->done;
+
+    if (rpc->done) {
+        if (rpc->error) {
+            res->error = g_strdup(rpc->error);
+        } else {
+            res->reply_b64 = g_base64_encode(
+                rpc->reply ? rpc->reply : (const guchar *)"",
+                rpc->reply_len);
+        }
+        if (!has_remove || remove) {
+            g_hash_table_remove(s->tclo_rpcs, &id);
+        }
+    }
+
+    return res;
+}
+
+VMPortInfo *qmp_x_vmport_info(Error **errp)
+{
+    VMPortState *s = port_state;
+    VMPortInfo *info;
+    VMPortTcloChannelInfoList **ch_tail;
+    VMPortKeyValueList **gi_tail;
+    VMPortRunProgramDoneList **rpd_tail;
+    int64_t now;
+    uint32_t i;
+
+    if (!s) {
+        error_setg(errp, "VMPort device is not realized");
+        return NULL;
+    }
+
+    now = g_get_monotonic_time();
+    info = g_new0(VMPortInfo, 1);
+    ch_tail = &info->channels;
+    gi_tail = &info->guestinfo;
+    rpd_tail = &info->run_program_done;
+
+    for (i = 0; i < VMPORT_GUESTRPC_MAX_CHANNELS; i++) {
+        VMPortGuestRPCChannel *ch = &s->guestrpc[i];
+        VMPortTcloChannelInfo *item;
+
+        if (!ch->state.open || !ch->state.tclo) {
+            continue;
+        }
+        item = g_new0(VMPortTcloChannelInfo, 1);
+        item->id = (uint16_t)(i + 1);
+        item->app = g_strdup(ch->state.tclo_app);
+        item->identified = ch->state.tclo_identified;
+        item->queue_len = g_queue_get_length(&ch->tclo_queue);
+        item->inflight_rpc_id = ch->state.tclo_inflight_rpc_id;
+        item->last_activity_ms = (now - ch->state.last_activity) / 1000;
+        QAPI_LIST_APPEND(ch_tail, item);
+    }
+
+    if (s->guestinfo) {
+        GHashTableIter iter;
+        gpointer k, v;
+
+        g_hash_table_iter_init(&iter, s->guestinfo);
+        while (g_hash_table_iter_next(&iter, &k, &v)) {
+            VMPortKeyValue *kv = g_new0(VMPortKeyValue, 1);
+            kv->key = g_strdup((const char *)k);
+            kv->value = g_strdup((const char *)v);
+            QAPI_LIST_APPEND(gi_tail, kv);
+        }
+    }
+
+    for (GList *l = s->run_prog_done.head; l != NULL; l = l->next) {
+        VMPortRunProgDoneEntry *src = l->data;
+        VMPortRunProgramDone *dst = g_new0(VMPortRunProgramDone, 1);
+
+        dst->request_name = g_strdup(src->request_name);
+        dst->vix_error = src->vix_error;
+        dst->sys_error = src->sys_error;
+        dst->exit_code = src->exit_code;
+        dst->pid = src->pid;
+        dst->timestamp_ms = src->timestamp_ms;
+        QAPI_LIST_APPEND(rpd_tail, dst);
+    }
+
+    return info;
+}
+
+VMPortGuestInfoValue *qmp_x_vmport_guestinfo_get(const char *key,
+                                                 Error **errp)
+{
+    VMPortState *s = port_state;
+    const char *val = NULL;
+    VMPortGuestInfoValue *res;
+
+    if (!s) {
+        error_setg(errp, "VMPort device is not realized");
+        return NULL;
+    }
+    if (!key || key[0] == '\0') {
+        error_setg(errp, "key must not be empty");
+        return NULL;
+    }
+
+    val = vmport_guestrpc_guestinfo_override(key);
+    if (!val && s->guestinfo) {
+        val = g_hash_table_lookup(s->guestinfo, key);
+    }
+
+    res = g_new0(VMPortGuestInfoValue, 1);
+    res->found = (val != NULL);
+    if (val != NULL) {
+        res->value = g_strdup(val);
+    }
+    return res;
+}
+
+void qmp_x_vmport_guestinfo_set(const char *key,
+                                const char *value,
+                                Error **errp)
+{
+    VMPortState *s = port_state;
+
+    if (!s) {
+        error_setg(errp, "VMPort device is not realized");
+        return;
+    }
+    if (!key || key[0] == '\0') {
+        error_setg(errp, "key must not be empty");
+        return;
+    }
+    vmport_guestinfo_set_local(s, key, value ? value : "");
+}
 
 static void vmport_register_types(void)
 {

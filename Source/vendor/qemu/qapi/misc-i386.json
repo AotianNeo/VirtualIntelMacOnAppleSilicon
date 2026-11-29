@@ -448,3 +448,229 @@
 ##
 { 'command': 'xen-event-inject',
   'data': { 'port': 'uint32' } }
+
+##
+# @VMPortTcloSendResult:
+#     Result of enqueueing a TCLO command to VMware Tools.
+#
+# @id: Monotonic request identifier for `x-vmport-tclo-poll`.
+#
+# @app: Name of the target TCLO channel (e.g. "toolbox").
+#
+# Since: 11.0
+##
+{ 'struct': 'VMPortTcloSendResult',
+  'data': { 'id': 'uint64',
+            'app': 'str' } }
+
+##
+# @VMPortTcloPollResult:
+#     Status and reply of a previously enqueued TCLO command.
+#
+# @id: Request identifier returned by `x-vmport-tclo-send`.
+#
+# @done: True once the guest has replied or the channel failed.
+#
+# @reply-b64: Base64-encoded raw reply bytes from the guest when
+#     @done is true and no transport error occurred.
+#
+# @error: Error description if the TCLO channel closed or reset
+#     before a reply was received.
+#
+# Since: 11.0
+##
+{ 'struct': 'VMPortTcloPollResult',
+  'data': { 'id': 'uint64',
+            'done': 'bool',
+            '*reply-b64': 'str',
+            '*error': 'str' } }
+
+##
+# @VMPortTcloChannelInfo:
+#     Information about an active VMware Tools TCLO channel.
+#
+# @id: GuestRPC channel identifier (1-based).
+#
+# @app: Identified Tools application name (e.g. "toolbox").
+#
+# @identified: True once the guest sent its "OK ATR" greeting.
+#
+# @queue-len: Number of host->guest TCLO messages queued.
+#
+# @inflight-rpc-id: Tracked RPC identifier currently awaiting a
+#     guest reply, or 0 if idle.
+#
+# @last-activity-ms: Milliseconds since the last channel activity.
+#
+# Since: 11.0
+##
+{ 'struct': 'VMPortTcloChannelInfo',
+  'data': { 'id': 'uint16',
+            'app': 'str',
+            'identified': 'bool',
+            'queue-len': 'uint32',
+            'inflight-rpc-id': 'uint64',
+            'last-activity-ms': 'int64' } }
+
+##
+# @VMPortKeyValue:
+#     A single key-value pair from the VMPort guestinfo dictionary.
+#
+# @key: GuestInfo key name.
+#
+# @value: GuestInfo value string.
+#
+# Since: 11.0
+##
+{ 'struct': 'VMPortKeyValue',
+  'data': { 'key': 'str',
+            'value': 'str' } }
+
+##
+# @VMPortRunProgramDone:
+#     Completion record reported via RPCI `Run_Program_Done`.
+#
+# @request-name: VIX request name matching the original command.
+#
+# @vix-error: VIX error code reported by VMware Tools (0 on ok).
+#
+# @sys-error: Guest OS error number reported alongside @vix-error.
+#
+# @exit-code: Process exit code in the guest.
+#
+# @pid: Guest process identifier.
+#
+# @timestamp-ms: Monotonic timestamp in ms when completion arrived.
+#
+# Since: 11.0
+##
+{ 'struct': 'VMPortRunProgramDone',
+  'data': { 'request-name': 'str',
+            'vix-error': 'int64',
+            'sys-error': 'int64',
+            'exit-code': 'int64',
+            'pid': 'int64',
+            'timestamp-ms': 'int64' } }
+
+##
+# @VMPortInfo:
+#     Snapshot of VMPort TCLO channels, guestinfo variables, and
+#     recent `Run_Program_Done` events.
+#
+# @channels: Currently open TCLO channels.
+#
+# @guestinfo: Current guestinfo key-value pairs (including cached
+#     `SetGuestInfo` values such as `guestinfo.ip`).
+#
+# @run-program-done: Recent `Run_Program_Done` RPCI completions.
+#
+# Since: 11.0
+##
+{ 'struct': 'VMPortInfo',
+  'data': { 'channels': ['VMPortTcloChannelInfo'],
+            'guestinfo': ['VMPortKeyValue'],
+            'run-program-done': ['VMPortRunProgramDone'] } }
+
+##
+# @VMPortGuestInfoValue:
+#     Lookup result for a single VMPort guestinfo variable.
+#
+# @found: True if a value exists for the requested key.
+#
+# @value: Value string when @found is true.
+#
+# Since: 11.0
+##
+{ 'struct': 'VMPortGuestInfoValue',
+  'data': { 'found': 'bool',
+            '*value': 'str' } }
+
+##
+# @x-vmport-tclo-send:
+#     Enqueue a binary-safe TCLO command onto an active VMware Tools
+#     TCLO channel and return a tracking identifier for polling.
+#
+# @app: Target TCLO application name (default: "toolbox").
+#
+# @payload-b64: Base64-encoded raw TCLO command bytes.
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.0
+##
+{ 'command': 'x-vmport-tclo-send',
+  'data': { '*app': 'str', 'payload-b64': 'str' },
+  'returns': 'VMPortTcloSendResult',
+  'features': [ 'unstable' ] }
+
+##
+# @x-vmport-tclo-poll:
+#     Poll completion status and raw reply of a tracked TCLO RPC.
+#
+# @id: Request identifier returned by `x-vmport-tclo-send`.
+#
+# @remove: If true (default), remove the completed record after
+#     returning it.
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.0
+##
+{ 'command': 'x-vmport-tclo-poll',
+  'data': { 'id': 'uint64', '*remove': 'bool' },
+  'returns': 'VMPortTcloPollResult',
+  'features': [ 'unstable' ] }
+
+##
+# @x-vmport-info:
+#     Return active VMPort TCLO channels, cached guestinfo variables,
+#     and recent `Run_Program_Done` RPCI completion records.
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.0
+##
+{ 'command': 'x-vmport-info',
+  'returns': 'VMPortInfo',
+  'features': [ 'unstable' ] }
+
+##
+# @x-vmport-guestinfo-get:
+#     Read a VMPort guestinfo variable.
+#
+# @key: GuestInfo key name (e.g. "guestinfo.ip").
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.0
+##
+{ 'command': 'x-vmport-guestinfo-get',
+  'data': { 'key': 'str' },
+  'returns': 'VMPortGuestInfoValue',
+  'features': [ 'unstable' ] }
+
+##
+# @x-vmport-guestinfo-set:
+#     Set a VMPort guestinfo variable.
+#
+# @key: GuestInfo key name (e.g. "guestinfo.foo").
+#
+# @value: Value to store.
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.0
+##
+{ 'command': 'x-vmport-guestinfo-set',
+  'data': { 'key': 'str', 'value': 'str' },
+  'features': [ 'unstable' ] }

@@ -1,0 +1,1574 @@
+#!/usr/bin/env python3
+"""
+vmrun — Native VMware VIX FoundryTools & TCLO CLI for QEMU VMPort.
+
+Zero external dependencies (Python 3 stdlib only), zero QGA dependency:
+speaks official VMware Tools VIX FoundryTools (`Vix_1_Relayed_Command`),
+HGFS-over-VIX (`VMXI_HGFS_SEND_PACKET_COMMAND`), TCLO power operations
+(`OS_Halt` / `OS_Reboot`), and GuestInfo directly over QEMU's QMP VMPort bridge.
+"""
+
+import base64
+import html
+import json
+import os
+import re
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import xml.etree.ElementTree as ET
+import zlib
+
+# =============================================================================
+# VMware VIX FoundryTools Wire Constants (open-vm-tools vixCommands.h / vix.h)
+# =============================================================================
+
+VIX_COMMAND_MAGIC_WORD = 0xD00D0001
+VIX_COMMAND_MESSAGE_VERSION = 5
+
+VIX_COMMAND_REQUEST = 0x01
+VIX_COMMAND_GUEST_RETURNS_STRING = 0x08
+VIX_COMMAND_GUEST_RETURNS_BINARY = 0x80
+
+VIX_USER_CREDENTIAL_NONE = 0
+VIX_USER_CREDENTIAL_NAME_PASSWORD = 1
+VIX_USER_CREDENTIAL_NAME_PASSWORD_OBFUSCATED = 4
+VIX_USER_CREDENTIAL_NAMED_INTERACTIVE_USER = 8
+
+VIX_COMMAND_RUN_PROGRAM = 4
+VIX_COMMAND_DELETE_GUEST_FILE = 18
+VIX_COMMAND_GUEST_FILE_EXISTS = 19
+VIX_COMMAND_DIRECTORY_EXISTS = 70
+VIX_COMMAND_DELETE_GUEST_DIRECTORY = 72
+VIX_COMMAND_LIST_PROCESSES = 75
+VIX_COMMAND_CREATE_DIRECTORY = 77
+VIX_COMMAND_LIST_DIRECTORY = 79
+VMXI_HGFS_SEND_PACKET_COMMAND = 84
+VIX_COMMAND_KILL_PROCESS = 85
+VIX_COMMAND_READ_VARIABLE = 88
+VIX_COMMAND_WRITE_VARIABLE = 89
+VIX_COMMAND_GET_GUEST_NETWORKING_CONFIG = 116
+
+VIX_LIST_DIRECTORY_USE_OFFSET = 0x01
+VIX_FILE_ATTRIBUTES_DIRECTORY = 0x0001
+VIX_FILE_ATTRIBUTES_SYMLINK = 0x0002
+
+VIX_RUNPROGRAM_RETURN_IMMEDIATELY = 0x0001
+VIX_RUNPROGRAM_ACTIVATE_WINDOW = 0x0002
+
+VIX_GUEST_ENVIRONMENT_VARIABLE = 3
+
+VIX_OK = 0
+VIX_E_EMPTY_PASSWORD_NOT_ALLOWED_IN_GUEST = 3033
+
+VIX_ERROR_NAMES = {
+    0: "VIX_OK",
+    1: "VIX_E_FAIL",
+    2: "VIX_E_OUT_OF_MEMORY",
+    3: "VIX_E_INVALID_ARG",
+    4: "VIX_E_FILE_NOT_FOUND",
+    6: "VIX_E_NOT_SUPPORTED",
+    13: "VIX_E_FILE_ACCESS_ERROR",
+    16: "VIX_E_FILE_ALREADY_EXISTS",
+    20: "VIX_E_NOT_A_FILE",
+    21: "VIX_E_NOT_A_DIRECTORY",
+    29: "VIX_E_DIRECTORY_NOT_EMPTY",
+    3006: "VIX_E_TOOLS_NOT_RUNNING",
+    3015: "VIX_E_AUTHENTICATION_FAIL",
+    3016: "VIX_E_PROGRAM_NOT_STARTED",
+    3017: "VIX_E_PROGRAM_NOT_FOUND",
+    3033: "VIX_E_EMPTY_PASSWORD_NOT_ALLOWED_IN_GUEST",
+    3035: "VIX_E_GUEST_USER_PERMISSIONS",
+    3041: "VIX_E_INVALID_LOGIN_CREDENTIALS",
+    3043: "VIX_E_NO_SUCH_PROCESS",
+    10000: "VIX_E_INVALID_MESSAGE_HEADER",
+    10001: "VIX_E_INVALID_MESSAGE_BODY",
+}
+
+# HGFS V1 opcodes & open modes/flags (open-vm-tools hgfsProto.h / hgfs.h)
+HGFS_OP_OPEN = 0
+HGFS_OP_READ = 1
+HGFS_OP_WRITE = 2
+HGFS_OP_CLOSE = 3
+
+HGFS_OPEN_MODE_READ_ONLY = 0
+HGFS_OPEN_MODE_WRITE_ONLY = 1
+HGFS_OPEN_MODE_READ_WRITE = 2
+
+HGFS_OPEN = 0
+HGFS_OPEN_EMPTY = 1
+HGFS_OPEN_CREATE = 2
+HGFS_OPEN_CREATE_SAFE = 3
+HGFS_OPEN_CREATE_EMPTY = 4
+
+HGFS_PERM_RW = 6  # HGFS_PERM_READ (4) | HGFS_PERM_WRITE (2)
+HGFS_CHUNK_SIZE = 49152  # 48 KiB: fits cleanly inside 64 KiB TCLO message
+
+HGFS_STATUS_NAMES = {
+    0: "SUCCESS",
+    1: "NO_SUCH_FILE_OR_DIR",
+    2: "INVALID_HANDLE",
+    3: "OPERATION_NOT_PERMITTED",
+    4: "FILE_EXISTS",
+    5: "NOT_DIRECTORY",
+    6: "DIR_NOT_EMPTY",
+    7: "PROTOCOL_ERROR",
+    8: "ACCESS_DENIED",
+    9: "INVALID_NAME",
+    10: "GENERIC_ERROR",
+    11: "SHARING_VIOLATION",
+    12: "NO_SPACE",
+    13: "OPERATION_NOT_SUPPORTED",
+    14: "NAME_TOO_LONG",
+    15: "INVALID_PARAMETER",
+}
+
+
+class VMRunError(Exception):
+    def __init__(self, message, exit_code=1, vix_error=None, sys_error=None):
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.vix_error = vix_error
+        self.sys_error = sys_error
+
+
+# =============================================================================
+# QMP Client & Running VM Auto-Discovery
+# =============================================================================
+
+class QMPClient:
+    def __init__(self, endpoint, timeout=30.0, verbose=False):
+        self.endpoint = endpoint
+        self.timeout = timeout
+        self.verbose = verbose
+        self.sock = None
+        self._buf = b""
+        self._connect()
+
+    def _connect(self):
+        ep = self.endpoint
+        if ep.startswith("tcp:"):
+            ep = ep[4:]
+        if (
+            not os.path.exists(ep)
+            and ":" in ep
+            and not ep.startswith("/")
+        ):
+            host, port_s = ep.rsplit(":", 1)
+            s = socket.create_connection((host, int(port_s)), timeout=self.timeout)
+        else:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(self.timeout)
+            s.connect(ep)
+        self.sock = s
+        greeting = self._recv_json()
+        if "QMP" not in greeting:
+            raise VMRunError(f"Unexpected QMP greeting from {self.endpoint}: {greeting}")
+        self.execute("qmp_capabilities")
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def _recv_json(self):
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = self._buf[:nl]
+                self._buf = self._buf[nl + 1 :]
+                if not line.strip():
+                    continue
+                return json.loads(line.decode("utf-8", errors="replace"))
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise VMRunError(f"QMP connection closed unexpectedly ({self.endpoint})")
+            self._buf += chunk
+
+    def execute(self, command, arguments=None, timeout=None):
+        old_to = self.sock.gettimeout()
+        if timeout is not None:
+            self.sock.settimeout(timeout)
+        try:
+            req = {"execute": command}
+            if arguments is not None:
+                req["arguments"] = arguments
+            raw = (json.dumps(req) + "\n").encode("utf-8")
+            self.sock.sendall(raw)
+            while True:
+                msg = self._recv_json()
+                if "event" in msg:
+                    continue
+                if "error" in msg:
+                    err = msg["error"]
+                    desc = err.get("desc", str(err))
+                    raise VMRunError(f"QMP {command} failed: {desc}")
+                if "return" in msg:
+                    return msg["return"]
+        finally:
+            if timeout is not None:
+                self.sock.settimeout(old_to)
+
+    def vmport_info(self):
+        return self.execute("x-vmport-info")
+
+    def guestinfo_get(self, key):
+        return self.execute("x-vmport-guestinfo-get", {"key": key})
+
+    def guestinfo_set(self, key, value):
+        return self.execute("x-vmport-guestinfo-set", {"key": key, "value": value})
+
+    def tclo_call(self, payload_bytes, app="toolbox", timeout=None):
+        to = self.timeout if timeout is None else timeout
+        b64 = base64.b64encode(payload_bytes).decode("ascii")
+        sent = self.execute(
+            "x-vmport-tclo-send", {"app": app, "payload-b64": b64}
+        )
+        req_id = sent["id"]
+        deadline = time.monotonic() + to
+        sleep_s = 0.008
+        while True:
+            polled = self.execute("x-vmport-tclo-poll", {"id": req_id, "remove": True})
+            if polled.get("done"):
+                if "error" in polled and polled["error"]:
+                    raise VMRunError(f"TCLO({app}) transport error: {polled['error']}")
+                reply_b64 = polled.get("reply-b64", "")
+                return base64.b64decode(reply_b64) if reply_b64 else b""
+            if time.monotonic() >= deadline:
+                raise VMRunError(
+                    f"Timed out after {to:.1f}s waiting for TCLO reply from channel '{app}'"
+                )
+            time.sleep(sleep_s)
+            sleep_s = min(sleep_s * 1.25, 0.025)
+
+
+def is_unix_socket(path):
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def discover_qemu_vms():
+    """Inspect running qemu-system-* processes and extract their QMP endpoints."""
+    vms = []
+    try:
+        out = subprocess.check_output(
+            ["ps", "-ax", "-o", "pid=,args="], text=True, errors="replace"
+        )
+    except Exception:
+        return vms
+
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        pid_s, args = parts
+        if "qemu-system-" not in args:
+            continue
+
+        # Parse -qmp unix:<path>,... or -qmp tcp:<host>:<port>,...
+        qmp_eps = []
+        for m in re.finditer(r"(?:^|\s)-qmp\s+(\S+)", args):
+            spec = m.group(1)
+            if spec.startswith("unix:"):
+                qmp_eps.append(spec[5:].split(",", 1)[0])
+            elif spec.startswith("tcp:"):
+                qmp_eps.append("tcp:" + spec[4:].split(",", 1)[0])
+
+        # Also support -chardev socket,id=<id>,path=<path> + -mon chardev=<id>,mode=control
+        chardevs = {}
+        for m in re.finditer(r"(?:^|\s)-chardev\s+(\S+)", args):
+            kvs = {}
+            for tok in m.group(1).split(","):
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    kvs[k] = v
+            if "id" in kvs and "path" in kvs:
+                chardevs[kvs["id"]] = kvs["path"]
+        for m in re.finditer(r"(?:^|\s)-mon\s+(\S+)", args):
+            kvs = {}
+            for tok in m.group(1).split(","):
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    kvs[k] = v
+            if kvs.get("mode") == "control" and kvs.get("chardev") in chardevs:
+                ep = chardevs[kvs["chardev"]]
+                if ep not in qmp_eps:
+                    qmp_eps.append(ep)
+
+        name_m = re.search(r"(?:^|\s)-name\s+(\S+)", args)
+        vm_name = name_m.group(1).split(",", 1)[0] if name_m else ""
+
+        for ep in qmp_eps:
+            if ep.startswith("tcp:") or is_unix_socket(ep):
+                vms.append(
+                    {
+                        "pid": int(pid_s),
+                        "qmp": ep,
+                        "name": vm_name,
+                        "args": args,
+                    }
+                )
+                break
+    return vms
+
+
+def resolve_qmp_endpoint(explicit_qmp, target):
+    if explicit_qmp:
+        return explicit_qmp
+    if target:
+        if target.startswith("tcp:"):
+            return target
+        if is_unix_socket(target):
+            return target
+        if ":" in target and not os.path.sep in target:
+            return "tcp:" + target
+
+    vms = discover_qemu_vms()
+    if target:
+        matches = [
+            vm
+            for vm in vms
+            if target == vm["qmp"]
+            or target == vm["name"]
+            or target in vm["qmp"]
+            or target in vm["args"]
+        ]
+        if len(matches) == 1:
+            return matches[0]["qmp"]
+        if len(matches) > 1:
+            eps = ", ".join(m["qmp"] for m in matches)
+            raise VMRunError(
+                f"Ambiguous VM target '{target}'; matches: {eps}. Pass --qmp <sock>."
+            )
+        raise VMRunError(
+            f"Cannot resolve VM target '{target}' to a QMP socket. "
+            f"Pass --qmp <socket> or specify the QMP socket path directly."
+        )
+    if len(vms) == 1:
+        return vms[0]["qmp"]
+    if not vms:
+        raise VMRunError("No running QEMU VMs with QMP sockets found. Pass --qmp <socket>.")
+    eps = ", ".join(m["qmp"] for m in vms)
+    raise VMRunError(f"Multiple running VMs found ({eps}); specify target or --qmp <socket>.")
+
+
+# =============================================================================
+# VIX FoundryTools & HGFS-over-VIX Client
+# =============================================================================
+
+def vix_obfuscate_name_password(user, password):
+    """VixMsg_ObfuscateNamePassword: base64(user\\0pass\\0) + \\0."""
+    u_b = (user or "").encode("utf-8")
+    p_b = (password or "").encode("utf-8")
+    packed = u_b + b"\x00" + p_b + b"\x00"
+    b64 = base64.b64encode(packed)
+    return struct.pack("<II", len(u_b), len(p_b)) + b64 + b"\x00"
+
+
+def encode_hgfs_cpname(guest_path):
+    """Convert Windows/POSIX absolute guest path into HGFS root-share CPName."""
+    p = guest_path.strip()
+    if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
+        # Windows drive path: C:\Windows\Temp\foo.bin -> root\0drive\0C\0Windows\0Temp\0foo.bin
+        drive = p[0]
+        rest = p[2:].replace("/", "\\")
+        parts = [c for c in rest.split("\\") if c]
+        comps = ["root", "drive", drive] + parts
+    elif p.startswith("\\\\"):
+        parts = [c for c in p[2:].replace("/", "\\").split("\\") if c]
+        comps = ["root", "unc"] + parts
+    else:
+        parts = [c for c in p.replace("\\", "/").split("/") if c]
+        comps = ["root"] + parts
+    return b"\x00".join(c.encode("utf-8") for c in comps)
+
+
+def vix_error_str(code):
+    name = VIX_ERROR_NAMES.get(code, f"VIX_E_{code}")
+    return f"{name} ({code})"
+
+
+def hgfs_status_str(code):
+    name = HGFS_STATUS_NAMES.get(code, f"HGFS_STATUS_{code}")
+    return f"{name} ({code})"
+
+
+class VixClient:
+    def __init__(self, qmp, user="", password="", channel=None, verbose=False):
+        self.qmp = qmp
+        self.user = user or ""
+        self.password = password or ""
+        self.explicit_channel = channel
+        self.verbose = verbose
+        self._cookie = 1
+        self._hgfs_req_id = 1
+        self._channels_cache = None
+
+    def _active_channels(self):
+        if self._channels_cache is None:
+            info = self.qmp.vmport_info()
+            self._channels_cache = {
+                ch["app"]
+                for ch in info.get("channels", [])
+                if ch.get("identified") and ch.get("app")
+            }
+        return self._channels_cache
+
+    def _choose_channel_and_cred(self, interactive=False):
+        channels = self._active_channels()
+        if self.explicit_channel:
+            ch = self.explicit_channel
+            cred = (
+                VIX_USER_CREDENTIAL_NAMED_INTERACTIVE_USER
+                if ch == "toolbox-dnd"
+                else VIX_USER_CREDENTIAL_NAME_PASSWORD_OBFUSCATED
+            )
+            return ch, cred
+
+        if interactive:
+            if "toolbox-dnd" not in channels:
+                raise VMRunError(
+                    "Interactive mode requires the VMware Tools user session "
+                    "('toolbox-dnd' / vmusr), which is not currently connected."
+                )
+            return "toolbox-dnd", VIX_USER_CREDENTIAL_NAMED_INTERACTIVE_USER
+
+        # Windows LogonUser rejects empty passwords on toolbox (vmsvc);
+        # when no password is provided and toolbox-dnd (vmusr) is connected,
+        # use NAMED_INTERACTIVE_USER directly for a seamless zero-password flow.
+        if self.password == "" and "toolbox-dnd" in channels:
+            return "toolbox-dnd", VIX_USER_CREDENTIAL_NAMED_INTERACTIVE_USER
+
+        if "toolbox" in channels:
+            return "toolbox", VIX_USER_CREDENTIAL_NAME_PASSWORD_OBFUSCATED
+        if "toolbox-dnd" in channels:
+            return "toolbox-dnd", VIX_USER_CREDENTIAL_NAMED_INTERACTIVE_USER
+
+        raise VMRunError(
+            "VMware Tools is not running or not yet connected "
+            "(no identified 'toolbox' or 'toolbox-dnd' TCLO channel)."
+        )
+
+    def _build_vix_frame(
+        self,
+        req_name,
+        opcode,
+        extra_hdr,
+        body,
+        cred_type,
+        returns_binary=False,
+        timeout_sec=30,
+    ):
+        self._cookie += 1
+        # VixMsgHeader.headerLength MUST be sizeof(VixCommandRequestHeader) == 51;
+        # command-specific fixed fields (extra_hdr) belong to bodyLength.
+        hdr_len = 51  # VixMsgHeader (23) + VixCommandRequestHeader tail (28)
+        body_len = len(extra_hdr) + len(body)
+        cred_bytes = vix_obfuscate_name_password(self.user, self.password)
+        total_len = hdr_len + body_len + len(cred_bytes)
+
+        common_flags = VIX_COMMAND_REQUEST | (
+            VIX_COMMAND_GUEST_RETURNS_BINARY
+            if returns_binary
+            else VIX_COMMAND_GUEST_RETURNS_STRING
+        )
+
+        msg_hdr = struct.pack(
+            "<IHIIIIB",
+            VIX_COMMAND_MAGIC_WORD,
+            VIX_COMMAND_MESSAGE_VERSION,
+            total_len,
+            hdr_len,
+            body_len,
+            len(cred_bytes),
+            common_flags,
+        )
+        req_hdr = struct.pack(
+            "<IIIQII",
+            opcode,
+            0,  # requestFlags
+            int(timeout_sec),
+            self._cookie,
+            0,  # clientHandleId
+            cred_type,
+        )
+        prefix = f'Vix_1_Relayed_Command "{req_name}"\x00'.encode("ascii")
+        return prefix + msg_hdr + req_hdr + extra_hdr + body + cred_bytes
+
+    def _parse_vix_reply(self, raw, returns_binary=False):
+        if raw.startswith(b"OK "):
+            rest = raw[3:]
+        elif raw.startswith(b"ERROR"):
+            msg = raw.rstrip(b"\x00").decode("utf-8", errors="replace")
+            raise VMRunError(f"VMware Tools TCLO error: {msg}")
+        else:
+            msg = raw.rstrip(b"\x00").decode("utf-8", errors="replace")
+            raise VMRunError(f"Unexpected TCLO reply: {msg!r}")
+
+        if returns_binary:
+            hash_idx = rest.find(b"#")
+            if hash_idx == -1:
+                txt = rest.rstrip(b"\x00").decode("utf-8", errors="replace")
+                parts = txt.split(None, 2)
+                vix_err = int(parts[0]) if parts else 1
+                add_err = int(parts[1]) if len(parts) > 1 else 0
+                return vix_err, add_err, b""
+            hdr_txt = rest[:hash_idx].decode("ascii", errors="replace").strip()
+            parts = hdr_txt.split()
+            vix_err = int(parts[0]) if parts else 1
+            add_err = int(parts[1]) if len(parts) > 1 else 0
+            return vix_err, add_err, rest[hash_idx + 1 :]
+
+        txt = rest.rstrip(b"\x00").decode("utf-8", errors="replace")
+        m = re.match(r"^(-?\d+)\s+(-?\d+)(?:\s(.*))?$", txt, re.S)
+        if not m:
+            raise VMRunError(f"Malformed VIX reply: {txt!r}")
+        return int(m.group(1)), int(m.group(2)), m.group(3) or ""
+
+    def call(
+        self,
+        opcode,
+        extra_hdr=b"",
+        body=b"",
+        returns_binary=False,
+        interactive=False,
+        req_name=None,
+        timeout=None,
+    ):
+        if not req_name:
+            req_name = f"vmrun_{uuid.uuid4().hex[:12]}"
+        channel, cred_type = self._choose_channel_and_cred(interactive=interactive)
+
+        if self.verbose:
+            print(
+                f"[vmrun] VIX op={opcode} ch={channel} cred={cred_type} req={req_name}",
+                file=sys.stderr,
+            )
+
+        frame = self._build_vix_frame(
+            req_name,
+            opcode,
+            extra_hdr,
+            body,
+            cred_type,
+            returns_binary=returns_binary,
+            timeout_sec=int(timeout or self.qmp.timeout),
+        )
+        raw = self.qmp.tclo_call(frame, app=channel, timeout=timeout)
+        vix_err, add_err, payload = self._parse_vix_reply(
+            raw, returns_binary=returns_binary
+        )
+
+        # Smart fallback: if Windows LogonUser rejected empty password on toolbox,
+        # transparently retry on toolbox-dnd with NAMED_INTERACTIVE_USER.
+        if (
+            vix_err == VIX_E_EMPTY_PASSWORD_NOT_ALLOWED_IN_GUEST
+            and channel == "toolbox"
+            and not self.explicit_channel
+            and "toolbox-dnd" in self._active_channels()
+        ):
+            if self.verbose:
+                print(
+                    "[vmrun] Empty password rejected on toolbox; retrying via toolbox-dnd",
+                    file=sys.stderr,
+                )
+            frame = self._build_vix_frame(
+                req_name,
+                opcode,
+                extra_hdr,
+                body,
+                VIX_USER_CREDENTIAL_NAMED_INTERACTIVE_USER,
+                returns_binary=returns_binary,
+                timeout_sec=int(timeout or self.qmp.timeout),
+            )
+            raw = self.qmp.tclo_call(frame, app="toolbox-dnd", timeout=timeout)
+            vix_err, add_err, payload = self._parse_vix_reply(
+                raw, returns_binary=returns_binary
+            )
+
+        if vix_err != VIX_OK:
+            raise VMRunError(
+                f"Guest operation failed: {vix_error_str(vix_err)} "
+                f"(guestErr={add_err})",
+                vix_error=vix_err,
+                sys_error=add_err,
+            )
+        return payload, req_name
+
+    # --- HGFS-over-VIX helpers (VMXI_HGFS_SEND_PACKET_COMMAND = 84) ---
+
+    def _hgfs_transact(self, packet, timeout=None):
+        extra = struct.pack("<Ii", len(packet), int(timeout or self.qmp.timeout))
+        reply, _ = self.call(
+            VMXI_HGFS_SEND_PACKET_COMMAND,
+            extra_hdr=extra,
+            body=packet,
+            returns_binary=True,
+            timeout=timeout,
+        )
+        if len(reply) < 8:
+            raise VMRunError(f"Short HGFS reply ({len(reply)} bytes)")
+        _rep_id, status = struct.unpack_from("<II", reply, 0)
+        if status != 0:
+            raise VMRunError(f"HGFS error: {hgfs_status_str(status)}")
+        return reply
+
+    def hgfs_open(self, guest_path, mode, flags, perms=HGFS_PERM_RW):
+        self._hgfs_req_id += 1
+        cpname = encode_hgfs_cpname(guest_path)
+        pkt = (
+            struct.pack(
+                "<IIIIBI",
+                self._hgfs_req_id,
+                HGFS_OP_OPEN,
+                mode,
+                flags,
+                perms,
+                len(cpname),
+            )
+            + cpname
+            + b"\x00"
+        )
+        rep = self._hgfs_transact(pkt)
+        if len(rep) < 12:
+            raise VMRunError("Malformed HGFS Open reply")
+        return struct.unpack_from("<I", rep, 8)[0]
+
+    def hgfs_read(self, handle, offset, req_size=HGFS_CHUNK_SIZE):
+        self._hgfs_req_id += 1
+        pkt = struct.pack("<IIIQI", self._hgfs_req_id, HGFS_OP_READ, handle, offset, req_size)
+        rep = self._hgfs_transact(pkt)
+        if len(rep) < 12:
+            raise VMRunError("Malformed HGFS Read reply")
+        actual = struct.unpack_from("<I", rep, 8)[0]
+        return rep[12 : 12 + actual]
+
+    def hgfs_write(self, handle, offset, data):
+        self._hgfs_req_id += 1
+        pkt = (
+            struct.pack(
+                "<IIIBQI",
+                self._hgfs_req_id,
+                HGFS_OP_WRITE,
+                handle,
+                0,  # flags
+                offset,
+                len(data),
+            )
+            + data
+        )
+        rep = self._hgfs_transact(pkt)
+        if len(rep) < 12:
+            raise VMRunError("Malformed HGFS Write reply")
+        return struct.unpack_from("<I", rep, 8)[0]
+
+    def hgfs_close(self, handle):
+        self._hgfs_req_id += 1
+        pkt = struct.pack("<III", self._hgfs_req_id, HGFS_OP_CLOSE, handle)
+        self._hgfs_transact(pkt)
+
+
+# =============================================================================
+# PPM -> PNG Helper (for captureScreen with zero external dependencies)
+# =============================================================================
+
+def convert_ppm_to_png(ppm_path, png_path):
+    # Fast native macOS conversion via sips
+    if os.path.exists("/usr/bin/sips"):
+        r = subprocess.run(
+            ["/usr/bin/sips", "-s", "format", "png", ppm_path, "--out", png_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if r.returncode == 0 and os.path.exists(png_path) and os.path.getsize(png_path) > 0:
+            return
+
+    # Pure-Python fallback for binary P6 PPM -> PNG
+    with open(ppm_path, "rb") as f:
+        data = f.read()
+    pos = 0
+    tokens = []
+    while len(tokens) < 4:
+        while pos < len(data) and data[pos] in b" \t\r\n":
+            pos += 1
+        if pos < len(data) and data[pos : pos + 1] == b"#":
+            nl = data.find(b"\n", pos)
+            pos = len(data) if nl == -1 else nl + 1
+            continue
+        start = pos
+        while pos < len(data) and data[pos] not in b" \t\r\n":
+            pos += 1
+        tokens.append(data[start:pos])
+    if tokens[0] != b"P6":
+        raise VMRunError(f"Unsupported screendump PPM format: {tokens[0]!r}")
+    w, h, maxval = int(tokens[1]), int(tokens[2]), int(tokens[3])
+    if maxval != 255:
+        raise VMRunError(f"Unsupported PPM maxval {maxval}")
+    pos += 1  # single whitespace byte after header
+    rgb = data[pos : pos + w * h * 3]
+    stride = w * 3
+    raw_rows = b"".join(b"\x00" + rgb[y * stride : (y + 1) * stride] for y in range(h))
+
+    def png_chunk(ctype, payload):
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", zlib.compress(raw_rows, level=6))
+        + png_chunk(b"IEND", b"")
+    )
+    with open(png_path, "wb") as f:
+        f.write(png)
+
+
+# =============================================================================
+# XML Parsers for VIX listProcesses / listDirectory
+# =============================================================================
+
+def parse_vix_processes(xml_text):
+    procs = []
+    if not xml_text.strip():
+        return procs
+    try:
+        root = ET.fromstring(f"<procs>{xml_text}</procs>")
+        for el in root.findall("proc"):
+            procs.append(
+                {
+                    "pid": int(el.findtext("pid", "0")),
+                    "owner": el.findtext("owner", ""),
+                    "name": el.findtext("name", ""),
+                    "cmd": el.findtext("cmd", "") or el.findtext("name", ""),
+                    "start": el.findtext("start", ""),
+                }
+            )
+        return procs
+    except ET.ParseError:
+        # Fallback regex if guest cmd contains unescaped control chars
+        for m in re.finditer(r"<proc>(.*?)</proc>", xml_text, re.S):
+            blk = m.group(1)
+
+            def tag(t):
+                tm = re.search(rf"<{t}>(.*?)</{t}>", blk, re.S)
+                return html.unescape(tm.group(1)) if tm else ""
+
+            procs.append(
+                {
+                    "pid": int(tag("pid") or "0"),
+                    "owner": tag("owner"),
+                    "name": tag("name"),
+                    "cmd": tag("cmd") or tag("name"),
+                    "start": tag("start"),
+                }
+            )
+        return procs
+
+
+def parse_vix_directory(xml_text):
+    entries = []
+    remaining = 0
+    rem_m = re.search(r"<rem>(\d+)</rem>", xml_text)
+    if rem_m:
+        remaining = int(rem_m.group(1))
+    for m in re.finditer(r"<FileInfo>(.*?)</FileInfo>", xml_text, re.S):
+        blk = m.group(1)
+
+        def tag(t):
+            tm = re.search(rf"<{t}>(.*?)</{t}>", blk, re.S)
+            return html.unescape(tm.group(1)) if tm else ""
+
+        flags = int(tag("FileFlags") or "0")
+        entries.append(
+            {
+                "name": tag("Name"),
+                "is_dir": bool(flags & VIX_FILE_ATTRIBUTES_DIRECTORY),
+                "is_symlink": bool(flags & VIX_FILE_ATTRIBUTES_SYMLINK),
+                "flags": flags,
+                "size": int(tag("FileSize") or "0"),
+                "mtime": int(tag("ModTime") or "0"),
+            }
+        )
+    return entries, remaining
+
+
+# =============================================================================
+# Subcommand Implementations
+# =============================================================================
+
+def cmd_list(opts, args):
+    vms = discover_qemu_vms()
+    enriched = []
+    for vm in vms:
+        entry = {
+            "pid": vm["pid"],
+            "qmp": vm["qmp"],
+            "name": vm["name"],
+            "status": "unknown",
+            "channels": [],
+            "ip": "",
+        }
+        try:
+            qmp = QMPClient(vm["qmp"], timeout=3.0)
+            try:
+                st = qmp.execute("query-status")
+                entry["status"] = st.get("status", "unknown")
+                vi = qmp.vmport_info()
+                entry["channels"] = [
+                    ch["app"]
+                    for ch in vi.get("channels", [])
+                    if ch.get("identified") and ch.get("app")
+                ]
+                for kv in vi.get("guestinfo", []):
+                    if kv["key"] == "guestinfo.ip":
+                        entry["ip"] = kv["value"]
+            finally:
+                qmp.close()
+        except Exception:
+            pass
+        enriched.append(entry)
+
+    if opts["json"]:
+        print(json.dumps(enriched, indent=2))
+        return 0
+
+    print(f"Total running VMs: {len(enriched)}")
+    for e in enriched:
+        meta = []
+        if e["name"]:
+            meta.append(f"name={e['name']}")
+        meta.append(f"pid={e['pid']}")
+        meta.append(f"status={e['status']}")
+        if e["channels"]:
+            meta.append(f"tools={','.join(e['channels'])}")
+        if e["ip"]:
+            meta.append(f"ip={e['ip']}")
+        print(f"{e['qmp']}  ({', '.join(meta)})")
+    return 0
+
+
+def cmd_info(qmp, opts, args):
+    info = qmp.vmport_info()
+    if opts["json"]:
+        print(json.dumps(info, indent=2))
+        return 0
+    print("TCLO channels:")
+    for ch in info.get("channels", []):
+        print(
+            f"  id={ch['id']} app={ch['app'] or '?'} identified={ch['identified']} "
+            f"queue={ch['queue-len']} inflight={ch['inflight-rpc-id']} "
+            f"idle_ms={ch['last-activity-ms']}"
+        )
+    print("GuestInfo:")
+    for kv in sorted(info.get("guestinfo", []), key=lambda x: x["key"]):
+        print(f"  {kv['key']} = {kv['value']}")
+    rpd = info.get("run-program-done", [])
+    if rpd:
+        print("Recent Run_Program_Done:")
+        for e in rpd[-10:]:
+            print(
+                f"  req={e['request-name']} pid={e['pid']} exit={e['exit-code']} "
+                f"vix_err={e['vix-error']}"
+            )
+    return 0
+
+
+def cmd_stop(qmp, opts, args):
+    mode = (args[0].lower() if args else "soft")
+    if mode not in ("soft", "hard"):
+        raise VMRunError(f"Invalid stop mode '{mode}' (expected 'soft' or 'hard')")
+    if mode == "hard":
+        qmp.execute("quit")
+        if opts["json"]:
+            print(json.dumps({"action": "stop", "mode": "hard", "ok": True}))
+        return 0
+    reply = qmp.tclo_call(b"OS_Halt", app="toolbox", timeout=opts["timeout"])
+    txt = reply.rstrip(b"\x00").decode("utf-8", errors="replace")
+    if not txt.startswith("OK"):
+        raise VMRunError(f"OS_Halt rejected by guest VMware Tools: {txt}")
+    if opts["json"]:
+        print(json.dumps({"action": "stop", "mode": "soft", "reply": txt}))
+    return 0
+
+
+def cmd_reset(qmp, opts, args):
+    mode = (args[0].lower() if args else "soft")
+    if mode not in ("soft", "hard"):
+        raise VMRunError(f"Invalid reset mode '{mode}' (expected 'soft' or 'hard')")
+    if mode == "hard":
+        qmp.execute("system_reset")
+        if opts["json"]:
+            print(json.dumps({"action": "reset", "mode": "hard", "ok": True}))
+        return 0
+    reply = qmp.tclo_call(b"OS_Reboot", app="toolbox", timeout=opts["timeout"])
+    txt = reply.rstrip(b"\x00").decode("utf-8", errors="replace")
+    if not txt.startswith("OK"):
+        raise VMRunError(f"OS_Reboot rejected by guest VMware Tools: {txt}")
+    if opts["json"]:
+        print(json.dumps({"action": "reset", "mode": "soft", "reply": txt}))
+    return 0
+
+
+def cmd_run_program(qmp, opts, args):
+    no_wait = False
+    active_window = False
+    interactive = False
+    rest = list(args)
+    while rest and rest[0].startswith("-"):
+        flag = rest[0]
+        if flag in ("-noWait", "--no-wait"):
+            no_wait = True
+            rest.pop(0)
+        elif flag in ("-activeWindow", "--active-window"):
+            active_window = True
+            rest.pop(0)
+        elif flag in ("-interactive", "--interactive"):
+            interactive = True
+            rest.pop(0)
+        elif flag == "--":
+            rest.pop(0)
+            break
+        else:
+            break
+
+    if not rest:
+        raise VMRunError(
+            "Usage: runProgramInGuest <target> [-noWait] [-activeWindow] "
+            "[-interactive] <programPath> [args...]"
+        )
+
+    program = rest[0]
+    prog_args = " ".join(rest[1:]) if len(rest) > 1 else ""
+
+    run_opts = 0
+    if no_wait:
+        run_opts |= VIX_RUNPROGRAM_RETURN_IMMEDIATELY
+    if active_window:
+        run_opts |= VIX_RUNPROGRAM_ACTIVATE_WINDOW
+
+    prog_b = program.encode("utf-8")
+    args_b = prog_args.encode("utf-8")
+    extra = struct.pack("<iII", run_opts, len(prog_b), len(args_b))
+    body = prog_b + b"\x00" + (args_b + b"\x00" if len(args_b) > 0 else b"")
+
+    vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+    pid_str, req_name = vix.call(
+        VIX_COMMAND_RUN_PROGRAM,
+        extra_hdr=extra,
+        body=body,
+        interactive=interactive,
+        timeout=opts["timeout"],
+    )
+    pid = int(pid_str.strip()) if pid_str.strip().lstrip("-").isdigit() else -1
+
+    if no_wait:
+        if opts["json"]:
+            print(json.dumps({"pid": pid, "request_name": req_name, "waited": False}))
+        else:
+            print(f"Guest program started (pid={pid})")
+        return 0
+
+    # Wait for RPCI `Run_Program_Done <req_name> <vixErr> <sysErr> <exitCode> <pid>`
+    deadline = time.monotonic() + opts["timeout"]
+    while True:
+        info = qmp.vmport_info()
+        for ev in reversed(info.get("run-program-done", [])):
+            if ev.get("request-name") == req_name:
+                vix_err = ev.get("vix-error", 0)
+                exit_code = ev.get("exit-code", 0)
+                ev_pid = ev.get("pid", pid)
+                if opts["json"]:
+                    print(
+                        json.dumps(
+                            {
+                                "pid": ev_pid,
+                                "exit_code": exit_code,
+                                "vix_error": vix_err,
+                                "request_name": req_name,
+                                "waited": True,
+                            }
+                        )
+                    )
+                if vix_err != VIX_OK:
+                    raise VMRunError(
+                        f"Guest program failed: {vix_error_str(vix_err)}",
+                        exit_code=1,
+                        vix_error=vix_err,
+                    )
+                return int(exit_code)
+        if time.monotonic() >= deadline:
+            raise VMRunError(
+                f"Timed out after {opts['timeout']:.1f}s waiting for guest program "
+                f"(pid={pid}, req={req_name}) to exit"
+            )
+        time.sleep(0.05)
+
+
+def cmd_list_processes(qmp, opts, args):
+    vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+    xml_out, _ = vix.call(VIX_COMMAND_LIST_PROCESSES, timeout=opts["timeout"])
+    procs = parse_vix_processes(xml_out)
+    if opts["json"]:
+        print(json.dumps(procs, indent=2))
+        return 0
+    print(f"Process list: {len(procs)}")
+    for p in procs:
+        print(f"pid={p['pid']}, owner={p['owner']}, cmd={p['cmd']}")
+    return 0
+
+
+def cmd_kill_process(qmp, opts, args):
+    if not args:
+        raise VMRunError("Usage: killProcessInGuest <target> <pid>")
+    pid = int(args[0])
+    extra = struct.pack("<QI", pid, 0)
+    vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+    vix.call(VIX_COMMAND_KILL_PROCESS, extra_hdr=extra, timeout=opts["timeout"])
+    if opts["json"]:
+        print(json.dumps({"pid": pid, "killed": True}))
+    return 0
+
+
+def _simple_file_op(qmp, opts, opcode, path):
+    p_b = path.encode("utf-8")
+    extra = struct.pack("<iI", 0, len(p_b))
+    body = p_b + b"\x00"
+    vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+    res, _ = vix.call(opcode, extra_hdr=extra, body=body, timeout=opts["timeout"])
+    return res
+
+
+def cmd_file_exists(qmp, opts, args):
+    if not args:
+        raise VMRunError("Usage: fileExistsInGuest <target> <guestFilePath>")
+    res = _simple_file_op(qmp, opts, VIX_COMMAND_GUEST_FILE_EXISTS, args[0])
+    exists = res.strip() == "1"
+    if opts["json"]:
+        print(json.dumps({"path": args[0], "exists": exists}))
+    else:
+        print("The file exists." if exists else "The file does not exist.")
+    return 0
+
+
+def cmd_dir_exists(qmp, opts, args):
+    if not args:
+        raise VMRunError("Usage: directoryExistsInGuest <target> <guestDirPath>")
+    res = _simple_file_op(qmp, opts, VIX_COMMAND_DIRECTORY_EXISTS, args[0])
+    exists = res.strip() == "1"
+    if opts["json"]:
+        print(json.dumps({"path": args[0], "exists": exists}))
+    else:
+        print("The directory exists." if exists else "The directory does not exist.")
+    return 0
+
+
+def cmd_create_dir(qmp, opts, args):
+    if not args:
+        raise VMRunError("Usage: createDirectoryInGuest <target> <guestDirPath>")
+    p_b = args[0].encode("utf-8")
+    # VixMsgCreateFileRequest: int32 fileOptions, uint32 guestPathNameLength, uint32 filePropertiesLength
+    extra = struct.pack("<iII", 0, len(p_b), 0)
+    body = p_b + b"\x00"
+    vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+    vix.call(
+        VIX_COMMAND_CREATE_DIRECTORY,
+        extra_hdr=extra,
+        body=body,
+        timeout=opts["timeout"],
+    )
+    if opts["json"]:
+        print(json.dumps({"path": args[0], "created": True}))
+    return 0
+
+
+def cmd_delete_file(qmp, opts, args):
+    if not args:
+        raise VMRunError("Usage: deleteFileInGuest <target> <guestFilePath>")
+    _simple_file_op(qmp, opts, VIX_COMMAND_DELETE_GUEST_FILE, args[0])
+    if opts["json"]:
+        print(json.dumps({"path": args[0], "deleted": True}))
+    return 0
+
+
+def cmd_delete_dir(qmp, opts, args):
+    if not args:
+        raise VMRunError("Usage: deleteDirectoryInGuest <target> <guestDirPath>")
+    _simple_file_op(qmp, opts, VIX_COMMAND_DELETE_GUEST_DIRECTORY, args[0])
+    if opts["json"]:
+        print(json.dumps({"path": args[0], "deleted": True}))
+    return 0
+
+
+def cmd_list_dir(qmp, opts, args):
+    if not args:
+        raise VMRunError("Usage: listDirectoryInGuest <target> <guestDirPath>")
+    path = args[0]
+    p_b = path.encode("utf-8")
+    body = p_b + b"\x00"
+    vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+
+    all_entries = []
+    offset = 0
+    while True:
+        extra = struct.pack("<iIq", VIX_LIST_DIRECTORY_USE_OFFSET, len(p_b), offset)
+        xml_out, _ = vix.call(
+            VIX_COMMAND_LIST_DIRECTORY,
+            extra_hdr=extra,
+            body=body,
+            timeout=opts["timeout"],
+        )
+        entries, remaining = parse_vix_directory(xml_out)
+        all_entries.extend(entries)
+        if remaining <= 0 or not entries:
+            break
+        offset += len(entries)
+
+    if opts["json"]:
+        print(json.dumps(all_entries, indent=2))
+        return 0
+    print(f"Directory list: {len(all_entries)}")
+    for e in all_entries:
+        print(e["name"])
+    return 0
+
+
+def cmd_copy_host_to_guest(qmp, opts, args):
+    if len(args) < 2:
+        raise VMRunError("Usage: copyFileFromHostToGuest <target> <hostPath> <guestPath>")
+    host_path, guest_path = args[0], args[1]
+    if not os.path.isfile(host_path):
+        raise VMRunError(f"Host file not found: {host_path}")
+
+    vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+    handle = vix.hgfs_open(
+        guest_path,
+        mode=HGFS_OPEN_MODE_WRITE_ONLY,
+        flags=HGFS_OPEN_CREATE_EMPTY,
+        perms=HGFS_PERM_RW,
+    )
+    total = 0
+    try:
+        with open(host_path, "rb") as f:
+            while True:
+                chunk = f.read(HGFS_CHUNK_SIZE)
+                if not chunk:
+                    break
+                off = 0
+                while off < len(chunk):
+                    written = vix.hgfs_write(handle, total, chunk[off:])
+                    if written <= 0:
+                        raise VMRunError("HGFS short/zero write")
+                    off += written
+                    total += written
+    finally:
+        try:
+            vix.hgfs_close(handle)
+        except Exception:
+            pass
+
+    if opts["json"]:
+        print(
+            json.dumps(
+                {
+                    "host_path": host_path,
+                    "guest_path": guest_path,
+                    "bytes": total,
+                }
+            )
+        )
+    return 0
+
+
+def cmd_copy_guest_to_host(qmp, opts, args):
+    if len(args) < 2:
+        raise VMRunError("Usage: copyFileFromGuestToHost <target> <guestPath> <hostPath>")
+    guest_path, host_path = args[0], args[1]
+
+    vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+    handle = vix.hgfs_open(
+        guest_path,
+        mode=HGFS_OPEN_MODE_READ_ONLY,
+        flags=HGFS_OPEN,
+        perms=HGFS_PERM_RW,
+    )
+    total = 0
+    parent = os.path.dirname(os.path.abspath(host_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = host_path + f".vmrun.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            while True:
+                data = vix.hgfs_read(handle, total, HGFS_CHUNK_SIZE)
+                if not data:
+                    break
+                f.write(data)
+                total += len(data)
+        os.replace(tmp_path, host_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        try:
+            vix.hgfs_close(handle)
+        except Exception:
+            pass
+
+    if opts["json"]:
+        print(
+            json.dumps(
+                {
+                    "guest_path": guest_path,
+                    "host_path": host_path,
+                    "bytes": total,
+                }
+            )
+        )
+    return 0
+
+
+def _norm_guestinfo_key(name):
+    return name if name.startswith("guestinfo.") else f"guestinfo.{name}"
+
+
+def cmd_read_variable(qmp, opts, args):
+    if len(args) < 2:
+        raise VMRunError(
+            "Usage: readVariable <target> <runtimeConfig|guestEnv|guestVar> <name>"
+        )
+    var_type, name = args[0], args[1]
+    if var_type in ("guestVar", "runtimeConfig"):
+        key = _norm_guestinfo_key(name)
+        res = qmp.guestinfo_get(key)
+        val = res.get("value", "") if res.get("found") else ""
+        if opts["json"]:
+            print(json.dumps({"type": var_type, "key": key, "found": res.get("found", False), "value": val}))
+        else:
+            print(val)
+        return 0
+    if var_type == "guestEnv":
+        n_b = name.encode("utf-8")
+        extra = struct.pack("<iiI", VIX_GUEST_ENVIRONMENT_VARIABLE, 0, len(n_b))
+        body = n_b + b"\x00"
+        vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+        val, _ = vix.call(
+            VIX_COMMAND_READ_VARIABLE,
+            extra_hdr=extra,
+            body=body,
+            timeout=opts["timeout"],
+        )
+        if opts["json"]:
+            print(json.dumps({"type": var_type, "name": name, "value": val}))
+        else:
+            print(val)
+        return 0
+    raise VMRunError(f"Unsupported variable type '{var_type}' (use guestVar, runtimeConfig, or guestEnv)")
+
+
+def cmd_write_variable(qmp, opts, args):
+    if len(args) < 3:
+        raise VMRunError(
+            "Usage: writeVariable <target> <runtimeConfig|guestEnv|guestVar> <name> <value>"
+        )
+    var_type, name, value = args[0], args[1], args[2]
+    if var_type in ("guestVar", "runtimeConfig"):
+        key = _norm_guestinfo_key(name)
+        qmp.guestinfo_set(key, value)
+        if opts["json"]:
+            print(json.dumps({"type": var_type, "key": key, "value": value, "ok": True}))
+        return 0
+    if var_type == "guestEnv":
+        n_b = name.encode("utf-8")
+        v_b = value.encode("utf-8")
+        extra = struct.pack("<iiII", VIX_GUEST_ENVIRONMENT_VARIABLE, 0, len(n_b), len(v_b))
+        body = n_b + b"\x00" + v_b + b"\x00"
+        vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+        vix.call(
+            VIX_COMMAND_WRITE_VARIABLE,
+            extra_hdr=extra,
+            body=body,
+            timeout=opts["timeout"],
+        )
+        if opts["json"]:
+            print(json.dumps({"type": var_type, "name": name, "value": value, "ok": True}))
+        return 0
+    raise VMRunError(f"Unsupported variable type '{var_type}' (use guestVar, runtimeConfig, or guestEnv)")
+
+
+def cmd_get_ip(qmp, opts, args):
+    wait = any(a in ("-wait", "--wait") for a in args)
+    deadline = time.monotonic() + (opts["timeout"] if wait else 0.0)
+    ip = ""
+
+    while True:
+        res = qmp.guestinfo_get("guestinfo.ip")
+        if res.get("found") and res.get("value") and res["value"] != "unknown":
+            ip = res["value"].strip()
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+
+    # Fallback: query VIX_COMMAND_GET_GUEST_NETWORKING_CONFIG if credentials supplied
+    if not ip and opts["user"]:
+        try:
+            vix = VixClient(qmp, opts["user"], opts["password"], opts["channel"], opts["verbose"])
+            raw, _ = vix.call(
+                VIX_COMMAND_GET_GUEST_NETWORKING_CONFIG,
+                returns_binary=False,
+                timeout=opts["timeout"],
+            )
+            m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", raw)
+            if m:
+                ip = m.group(1)
+        except Exception:
+            pass
+
+    if not ip:
+        raise VMRunError("Guest IP address is not available yet (ensure guest has a NIC and VMware Tools is running)")
+    if opts["json"]:
+        print(json.dumps({"ip": ip}))
+    else:
+        print(ip)
+    return 0
+
+
+def cmd_capture_screen(qmp, opts, args):
+    if not args:
+        raise VMRunError("Usage: captureScreen <target> <hostOutputPath.png>")
+    out_path = os.path.abspath(args[0])
+    parent = os.path.dirname(out_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    if out_path.lower().endswith(".ppm"):
+        qmp.execute("screendump", {"filename": out_path})
+    else:
+        fd, tmp_ppm = tempfile.mkstemp(prefix="vmrun_screen_", suffix=".ppm", dir=parent or None)
+        os.close(fd)
+        try:
+            qmp.execute("screendump", {"filename": tmp_ppm})
+            convert_ppm_to_png(tmp_ppm, out_path)
+        finally:
+            try:
+                os.unlink(tmp_ppm)
+            except OSError:
+                pass
+
+    if opts["json"]:
+        print(json.dumps({"path": out_path, "bytes": os.path.getsize(out_path)}))
+    return 0
+
+
+# =============================================================================
+# CLI Dispatcher
+# =============================================================================
+
+COMMANDS = {
+    "list": (cmd_list, False, 0),
+    "info": (cmd_info, True, 0),
+    "stop": (cmd_stop, True, 0),
+    "reset": (cmd_reset, True, 0),
+    "runProgramInGuest": (cmd_run_program, True, 1),
+    "listProcessesInGuest": (cmd_list_processes, True, 0),
+    "killProcessInGuest": (cmd_kill_process, True, 1),
+    "fileExistsInGuest": (cmd_file_exists, True, 1),
+    "directoryExistsInGuest": (cmd_dir_exists, True, 1),
+    "listDirectoryInGuest": (cmd_list_dir, True, 1),
+    "createDirectoryInGuest": (cmd_create_dir, True, 1),
+    "deleteFileInGuest": (cmd_delete_file, True, 1),
+    "deleteDirectoryInGuest": (cmd_delete_dir, True, 1),
+    "copyFileFromHostToGuest": (cmd_copy_host_to_guest, True, 2),
+    "copyFileFromGuestToHost": (cmd_copy_guest_to_host, True, 2),
+    "readVariable": (cmd_read_variable, True, 2),
+    "writeVariable": (cmd_write_variable, True, 3),
+    "getGuestIPAddress": (cmd_get_ip, True, 0),
+    "captureScreen": (cmd_capture_screen, True, 1),
+}
+
+# Case-insensitive command lookup
+COMMAND_ALIASES = {k.lower(): k for k in COMMANDS}
+
+USAGE = """Usage: vmrun [global-options] <command> [target] [command-args...]
+
+Global options:
+  --qmp <sock|tcp:host:port>   QEMU QMP socket/endpoint (or pass as <target>)
+  -gu, --guest-user <user>     Guest username (VMware Tools VIX auth)
+  -gp, --guest-password <pass> Guest password (empty uses interactive vmusr if present)
+  -T <type>                    VMware host type (accepted for script compatibility)
+  --channel <toolbox|toolbox-dnd>  Override TCLO target channel
+  --timeout <seconds>          Command timeout in seconds (default: 60)
+  --json                       Emit machine-readable JSON output
+  -v, --verbose                Print protocol debug traces to stderr
+
+Commands:
+  list
+  info <target>
+  stop <target> [soft|hard]
+  reset <target> [soft|hard]
+  runProgramInGuest <target> [-noWait] [-activeWindow] [-interactive] <prog> [args...]
+  listProcessesInGuest <target>
+  killProcessInGuest <target> <pid>
+  fileExistsInGuest <target> <guestPath>
+  directoryExistsInGuest <target> <guestPath>
+  listDirectoryInGuest <target> <guestPath>
+  createDirectoryInGuest <target> <guestPath>
+  deleteFileInGuest <target> <guestPath>
+  deleteDirectoryInGuest <target> <guestPath>
+  copyFileFromHostToGuest <target> <hostPath> <guestPath>
+  copyFileFromGuestToHost <target> <guestPath> <hostPath>
+  readVariable <target> <runtimeConfig|guestEnv|guestVar> <name>
+  writeVariable <target> <runtimeConfig|guestEnv|guestVar> <name> <value>
+  getGuestIPAddress <target> [-wait]
+  captureScreen <target> <hostOutputPath.png>
+"""
+
+
+def parse_cli(argv):
+    opts = {
+        "qmp": os.environ.get("VMRUN_QMP", ""),
+        "user": os.environ.get("VMRUN_GUEST_USER", ""),
+        "password": os.environ.get("VMRUN_GUEST_PASSWORD", ""),
+        "channel": None,
+        "timeout": 60.0,
+        "json": False,
+        "verbose": False,
+    }
+    positional = []
+    i = 0
+    cmd_seen = False
+    while i < len(argv):
+        a = argv[i]
+        # After runProgramInGuest's program path begins, stop consuming global flags
+        # so guest program arguments like -v or -T pass through untouched.
+        if cmd_seen and positional and positional[0].lower() == "runprograminguest":
+            # Only consume global flags before the first non-flag program arg
+            pass
+        if a in ("-h", "--help") and not cmd_seen:
+            print(USAGE)
+            sys.exit(0)
+        elif a in ("--qmp", "-qmp") and i + 1 < len(argv):
+            opts["qmp"] = argv[i + 1]
+            i += 2
+        elif a in ("-gu", "--guest-user") and i + 1 < len(argv):
+            opts["user"] = argv[i + 1]
+            i += 2
+        elif a in ("-gp", "--guest-password") and i + 1 < len(argv):
+            opts["password"] = argv[i + 1]
+            i += 2
+        elif a == "-T" and i + 1 < len(argv):
+            i += 2
+        elif a == "--channel" and i + 1 < len(argv):
+            opts["channel"] = argv[i + 1]
+            i += 2
+        elif a == "--timeout" and i + 1 < len(argv):
+            opts["timeout"] = float(argv[i + 1])
+            i += 2
+        elif a == "--json" and not cmd_seen:
+            opts["json"] = True
+            i += 1
+        elif a in ("-v", "--verbose") and not cmd_seen:
+            opts["verbose"] = True
+            i += 1
+        else:
+            if not cmd_seen and a.lower() in COMMAND_ALIASES:
+                cmd_seen = True
+                positional.append(COMMAND_ALIASES[a.lower()])
+                i += 1
+                if positional[0] == "runProgramInGuest":
+                    # Remaining arguments belong strictly to runProgramInGuest
+                    positional.extend(argv[i:])
+                    break
+            else:
+                positional.append(a)
+                i += 1
+    return opts, positional
+
+
+def main(argv):
+    opts, positional = parse_cli(argv)
+    if not positional:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    cmd_name = COMMAND_ALIASES.get(positional[0].lower())
+    if not cmd_name:
+        print(f"Error: unknown command '{positional[0]}'\n", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    handler, needs_vm, min_cmd_args = COMMANDS[cmd_name]
+    rest = positional[1:]
+
+    if not needs_vm:
+        return handler(opts, rest)
+
+    # Determine whether rest[0] is the <target> or omitted when --qmp was given.
+    target = None
+    cmd_args = rest
+    if opts["qmp"]:
+        # If caller explicitly passed --qmp AND still included a target (e.g.
+        # vmrun --qmp /tmp/q.sock fileExistsInGuest myvm C:\foo), peel target
+        # ONLY when the first arg is a socket or len(rest) > min_cmd_args and
+        # for stop/reset/getGuestIPAddress it's not a known command keyword.
+        if rest:
+            first = rest[0]
+            if is_unix_socket(first) or first.startswith("tcp:"):
+                target = first
+                cmd_args = rest[1:]
+            elif cmd_name in ("stop", "reset") and first.lower() not in ("soft", "hard"):
+                target = first
+                cmd_args = rest[1:]
+            elif cmd_name == "getGuestIPAddress" and first not in ("-wait", "--wait"):
+                target = first
+                cmd_args = rest[1:]
+            elif cmd_name in ("info", "listProcessesInGuest"):
+                target = first
+                cmd_args = rest[1:]
+            elif cmd_name == "runProgramInGuest":
+                # If first arg is not a runProgram flag and not an obvious guest path
+                # when len(rest) > 1? Safer: when --qmp is given, accept optional
+                # target ONLY if it is a socket or matches a running VM name/path.
+                pass
+            elif len(rest) > min_cmd_args:
+                target = first
+                cmd_args = rest[1:]
+    else:
+        if not rest:
+            raise VMRunError(f"Command '{cmd_name}' requires a VM target or --qmp <socket>")
+        target = rest[0]
+        cmd_args = rest[1:]
+
+    endpoint = resolve_qmp_endpoint(opts["qmp"], target)
+    qmp = QMPClient(endpoint, timeout=opts["timeout"], verbose=opts["verbose"])
+    try:
+        return handler(qmp, opts, cmd_args)
+    finally:
+        qmp.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except VMRunError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(e.exit_code)
+    except KeyboardInterrupt:
+        sys.exit(130)
