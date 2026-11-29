@@ -54,6 +54,7 @@
 #include "qemu/timer.h"
 #include <Carbon/Carbon.h>
 #include "hw/core/cpu.h"
+#include "hw/i386/vmport_hgfs.h"
 
 #ifndef MAC_OS_VERSION_14_0
 #define MAC_OS_VERSION_14_0 140000
@@ -153,9 +154,25 @@ static uint64_t cocoa_now_us(void)
     return (mach_absolute_time() * tb.numer) / (tb.denom * 1000ULL);
 }
 
+static int cocoa_dynamic_res_override = -1;    /* -1 env default, 0 off, 1 on */
+static int cocoa_clipboard_sync_override = -1; /* -1 env default, 0 off, 1 on */
+
 static bool cocoa_dynamic_res_enabled(void)
 {
+    int ov = qatomic_read(&cocoa_dynamic_res_override);
+    if (ov >= 0) {
+        return ov != 0;
+    }
     return g_strcmp0(getenv("VMVGA_DYNAMIC_RES"), "0") != 0;
+}
+
+static bool cocoa_clipboard_sync_enabled(void)
+{
+    int ov = qatomic_read(&cocoa_clipboard_sync_override);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    return g_strcmp0(getenv("VMPORT_COPYPASTE"), "0") != 0;
 }
 
 static bool cocoa_no_activate_enabled(void)
@@ -2376,6 +2393,337 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 @end
 
+@interface QemuVMToolsPanelDelegate : NSObject <NSOpenSavePanelDelegate, NSTextFieldDelegate>
+{
+    NSTextField *nameField;
+    BOOL userEditedName;
+}
+- (instancetype)initWithNameField:(NSTextField *)field;
+@end
+
+@implementation QemuVMToolsPanelDelegate
+- (instancetype)initWithNameField:(NSTextField *)field
+{
+    self = [super init];
+    if (self) {
+        nameField = [field retain];
+        userEditedName = NO;
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    [nameField release];
+    [super dealloc];
+}
+
+- (void)controlTextDidChange:(NSNotification *)notification
+{
+    (void)notification;
+    userEditedName = ([[nameField stringValue] length] > 0);
+}
+
+- (void)panelSelectionDidChange:(id)sender
+{
+    if (userEditedName || ![sender isKindOfClass:[NSOpenPanel class]]) {
+        return;
+    }
+    NSURL *url = [(NSOpenPanel *)sender URL];
+    if (url) {
+        NSString *leaf = [url lastPathComponent];
+        if (leaf && [leaf length] > 0 && ![leaf isEqualToString:@"/"]) {
+            [nameField setStringValue:leaf];
+        }
+    }
+}
+@end
+
+@interface QemuVMToolsMenuController : NSObject <NSMenuDelegate>
+@end
+
+@implementation QemuVMToolsMenuController
+- (void)menuNeedsUpdate:(NSMenu *)menu
+{
+    [menu removeAllItems];
+    [menu setAutoenablesItems:NO];
+
+    __block BOOL vmportAvail = NO;
+    __block BOOL hgfsEnabled = NO;
+    __block BOOL cpEnabled = cocoa_clipboard_sync_enabled();
+    __block GPtrArray *shares = NULL;
+
+    with_bql(^{
+        vmportAvail = vmport_runtime_available();
+        if (vmportAvail) {
+            hgfsEnabled = vmport_runtime_hgfs_is_enabled();
+            shares = vmport_runtime_hgfs_list_shares();
+        }
+    });
+
+    NSMenuItem *enableItem = [[[NSMenuItem alloc]
+        initWithTitle:@"Enable Shared Folders"
+               action:@selector(toggleSharedFoldersEnabled:)
+        keyEquivalent:@""] autorelease];
+    [enableItem setTarget:self];
+    [enableItem setEnabled:vmportAvail];
+    [enableItem setState:hgfsEnabled ? NSControlStateValueOn : NSControlStateValueOff];
+    [menu addItem:enableItem];
+
+    NSMenuItem *addItem = [[[NSMenuItem alloc]
+        initWithTitle:@"Add Shared Folder…"
+               action:@selector(addSharedFolder:)
+        keyEquivalent:@""] autorelease];
+    [addItem setTarget:self];
+    [addItem setEnabled:vmportAvail];
+    [menu addItem:addItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    if (shares && shares->len > 0) {
+        for (guint i = 0; i < shares->len; i++) {
+            const VMPortHgfsShareSnapshot *snap = g_ptr_array_index(shares, i);
+            NSString *shareName = [NSString stringWithUTF8String:snap->name] ?: @"";
+            NSString *hostPath = [NSString stringWithUTF8String:snap->host_path] ?: @"";
+            NSString *title = [NSString stringWithFormat:@"%@  [%@]  —  %@",
+                               shareName,
+                               snap->read_only ? @"RO" : @"RW",
+                               hostPath];
+            NSMenuItem *shItem = [[[NSMenuItem alloc]
+                initWithTitle:title
+                       action:nil
+                keyEquivalent:@""] autorelease];
+            NSMenu *sub = [[[NSMenu alloc] initWithTitle:shareName] autorelease];
+            [sub setAutoenablesItems:NO];
+
+            NSMenuItem *roItem = [[[NSMenuItem alloc]
+                initWithTitle:@"Read-Only"
+                       action:@selector(toggleSharedFolderReadOnly:)
+                keyEquivalent:@""] autorelease];
+            [roItem setTarget:self];
+            [roItem setRepresentedObject:shareName];
+            [roItem setTag:snap->read_only ? 1 : 0];
+            [roItem setState:snap->read_only ? NSControlStateValueOn : NSControlStateValueOff];
+            [sub addItem:roItem];
+
+            NSMenuItem *revealItem = [[[NSMenuItem alloc]
+                initWithTitle:@"Reveal in Finder"
+                       action:@selector(revealSharedFolderInFinder:)
+                keyEquivalent:@""] autorelease];
+            [revealItem setTarget:self];
+            [revealItem setRepresentedObject:hostPath];
+            [sub addItem:revealItem];
+
+            [sub addItem:[NSMenuItem separatorItem]];
+
+            NSMenuItem *rmItem = [[[NSMenuItem alloc]
+                initWithTitle:@"Remove"
+                       action:@selector(removeSharedFolder:)
+                keyEquivalent:@""] autorelease];
+            [rmItem setTarget:self];
+            [rmItem setRepresentedObject:shareName];
+            [sub addItem:rmItem];
+
+            [shItem setSubmenu:sub];
+            [menu addItem:shItem];
+        }
+    } else {
+        NSMenuItem *emptyItem = [[[NSMenuItem alloc]
+            initWithTitle:vmportAvail ? @"No Shared Folders Configured"
+                                      : @"Shared Folders Unavailable (No VMPort)"
+                   action:nil
+            keyEquivalent:@""] autorelease];
+        [emptyItem setEnabled:NO];
+        [menu addItem:emptyItem];
+    }
+
+    if (shares) {
+        g_ptr_array_unref(shares);
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *autoFitItem = [[[NSMenuItem alloc]
+        initWithTitle:@"Auto-Fit Guest Resolution"
+               action:@selector(toggleDynamicResolution:)
+        keyEquivalent:@""] autorelease];
+    [autoFitItem setTarget:self];
+    [autoFitItem setState:cocoa_dynamic_res_enabled()
+                          ? NSControlStateValueOn
+                          : NSControlStateValueOff];
+    [menu addItem:autoFitItem];
+
+    NSMenuItem *cpItem = [[[NSMenuItem alloc]
+        initWithTitle:@"Clipboard Sync"
+               action:@selector(toggleClipboardSync:)
+        keyEquivalent:@""] autorelease];
+    [cpItem setTarget:self];
+    [cpItem setState:cpEnabled ? NSControlStateValueOn : NSControlStateValueOff];
+    [menu addItem:cpItem];
+}
+
+- (void)toggleSharedFoldersEnabled:(id)sender
+{
+    (void)sender;
+    __block Error *err = NULL;
+    with_bql(^{
+        bool next = !vmport_runtime_hgfs_is_enabled();
+        vmport_runtime_hgfs_set_enabled(next, &err);
+    });
+    if (err) {
+        QEMU_Alert([NSString stringWithUTF8String:error_get_pretty(err)]);
+        error_free(err);
+    }
+}
+
+- (void)addSharedFolder:(id)sender
+{
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    [panel setTitle:@"Add Shared Folder"];
+    [panel setPrompt:@"Share"];
+    [panel setCanChooseFiles:NO];
+    [panel setCanChooseDirectories:YES];
+    [panel setCanCreateDirectories:YES];
+    [panel setAllowsMultipleSelection:NO];
+
+    NSView *accessory = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 380, 66)] autorelease];
+    NSTextField *label = [[[NSTextField alloc] initWithFrame:NSMakeRect(8, 38, 88, 20)] autorelease];
+    [label setStringValue:@"Share Name:"];
+    [label setBezeled:NO];
+    [label setDrawsBackground:NO];
+    [label setEditable:NO];
+    [label setSelectable:NO];
+    [accessory addSubview:label];
+
+    NSTextField *nameField = [[[NSTextField alloc] initWithFrame:NSMakeRect(100, 36, 272, 24)] autorelease];
+    [nameField setPlaceholderString:@"Folder name shown in guest"];
+    [accessory addSubview:nameField];
+
+    NSButton *roCheck = [[[NSButton alloc] initWithFrame:NSMakeRect(100, 8, 272, 20)] autorelease];
+    [roCheck setButtonType:NSButtonTypeSwitch];
+    [roCheck setTitle:@"Read-Only (disallow guest writes)"];
+    [roCheck setState:NSControlStateValueOff];
+    [accessory addSubview:roCheck];
+
+    QemuVMToolsPanelDelegate *panelDelegate =
+        [[[QemuVMToolsPanelDelegate alloc] initWithNameField:nameField] autorelease];
+    [nameField setDelegate:panelDelegate];
+    [panel setDelegate:panelDelegate];
+    [panel setAccessoryView:accessory];
+
+    if ([panel runModal] != NSModalResponseOK) {
+        [nameField setDelegate:nil];
+        [panel setDelegate:nil];
+        return;
+    }
+    [nameField setDelegate:nil];
+    [panel setDelegate:nil];
+
+    NSURL *url = [[panel URLs] firstObject];
+    NSString *hostPath = [url path];
+    if (!hostPath || [hostPath length] == 0) {
+        QEMU_Alert(@"No host directory selected.");
+        return;
+    }
+
+    NSString *rawName = [[nameField stringValue]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!rawName || [rawName length] == 0) {
+        rawName = [hostPath lastPathComponent];
+    }
+    bool readOnly = ([roCheck state] == NSControlStateValueOn);
+
+    __block Error *err = NULL;
+    __block bool ok = false;
+    const char *cName = [rawName UTF8String];
+    const char *cPath = [hostPath fileSystemRepresentation];
+    with_bql(^{
+        ok = vmport_runtime_hgfs_add_share(cName, cPath, readOnly, &err);
+        if (ok && !vmport_runtime_hgfs_is_enabled()) {
+            vmport_runtime_hgfs_set_enabled(true, NULL);
+        }
+    });
+    if (!ok && err) {
+        QEMU_Alert([NSString stringWithUTF8String:error_get_pretty(err)]);
+        error_free(err);
+    }
+}
+
+- (void)toggleSharedFolderReadOnly:(id)sender
+{
+    NSString *shareName = [sender representedObject];
+    if (!shareName || [shareName length] == 0) {
+        return;
+    }
+    bool nextRo = ([sender tag] == 0);
+    __block Error *err = NULL;
+    const char *cName = [shareName UTF8String];
+    with_bql(^{
+        vmport_runtime_hgfs_set_share_readonly(cName, nextRo, &err);
+    });
+    if (err) {
+        QEMU_Alert([NSString stringWithUTF8String:error_get_pretty(err)]);
+        error_free(err);
+    }
+}
+
+- (void)revealSharedFolderInFinder:(id)sender
+{
+    NSString *hostPath = [sender representedObject];
+    if (hostPath && [hostPath length] > 0) {
+        [[NSWorkspace sharedWorkspace] selectFile:hostPath
+                         inFileViewerRootedAtPath:@""];
+    }
+}
+
+- (void)removeSharedFolder:(id)sender
+{
+    NSString *shareName = [sender representedObject];
+    if (!shareName || [shareName length] == 0) {
+        return;
+    }
+    __block Error *err = NULL;
+    const char *cName = [shareName UTF8String];
+    with_bql(^{
+        vmport_runtime_hgfs_remove_share(cName, &err);
+    });
+    if (err) {
+        QEMU_Alert([NSString stringWithUTF8String:error_get_pretty(err)]);
+        error_free(err);
+    }
+}
+
+- (void)toggleDynamicResolution:(id)sender
+{
+    (void)sender;
+    bool next = !cocoa_dynamic_res_enabled();
+    qatomic_set(&cocoa_dynamic_res_override, next ? 1 : 0);
+    if (next && cocoaView) {
+        NSWindow *win = [cocoaView window];
+        if (win) {
+            win.styleMask |= NSWindowStyleMaskResizable;
+        }
+        [cocoaView scheduleDynamicResizeWithDelay:0.05];
+    }
+}
+
+- (void)toggleClipboardSync:(id)sender
+{
+    (void)sender;
+    bool next = !cocoa_clipboard_sync_enabled();
+    qatomic_set(&cocoa_clipboard_sync_override, next ? 1 : 0);
+    with_bql(^{
+        vmport_runtime_cp_set_enabled(next);
+    });
+    if (next) {
+        cocoa_clipboard_poll_main();
+    }
+}
+@end
+
+static QemuVMToolsMenuController *vmToolsMenuController;
+
 @interface QemuApplication : NSApplication
 @end
 
@@ -2427,6 +2775,17 @@ static void create_initial_menus(void)
     [menu addItem: [[[NSMenuItem alloc] initWithTitle: @"Reset" action: @selector(restartQEMU:) keyEquivalent: @""] autorelease]];
     [menu addItem: [[[NSMenuItem alloc] initWithTitle: @"Power Down" action: @selector(powerDownQEMU:) keyEquivalent: @""] autorelease]];
     menuItem = [[[NSMenuItem alloc] initWithTitle: @"Machine" action:nil keyEquivalent:@""] autorelease];
+    [menuItem setSubmenu:menu];
+    [[NSApp mainMenu] addItem:menuItem];
+
+    // VMware Tools menu (dynamically populated via NSMenuDelegate on open)
+    if (!vmToolsMenuController) {
+        vmToolsMenuController = [[QemuVMToolsMenuController alloc] init];
+    }
+    menu = [[NSMenu alloc] initWithTitle:@"VMware Tools"];
+    [menu setAutoenablesItems:NO];
+    [menu setDelegate:vmToolsMenuController];
+    menuItem = [[[NSMenuItem alloc] initWithTitle:@"VMware Tools" action:nil keyEquivalent:@""] autorelease];
     [menuItem setSubmenu:menu];
     [[NSApp mainMenu] addItem:menuItem];
 
@@ -2893,7 +3252,8 @@ static void cocoa_clipboard_wake_waiters(void)
 
 static void cocoa_clipboard_update_info(QemuClipboardInfo *info)
 {
-    if (info->owner == &cbpeer ||
+    if (!cocoa_clipboard_sync_enabled() ||
+        info->owner == &cbpeer ||
         info->selection != QEMU_CLIPBOARD_SELECTION_CLIPBOARD) {
         return;
     }
@@ -3016,7 +3376,7 @@ static void cocoa_clipboard_request(QemuClipboardInfo *info,
 static void cocoa_clipboard_poll_main(void)
 {
     qatomic_set(&cocoa_cb_poll_pending, false);
-    if (!allow_events) {
+    if (!allow_events || !cocoa_clipboard_sync_enabled()) {
         return;
     }
 

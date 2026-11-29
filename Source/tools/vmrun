@@ -1377,6 +1377,73 @@ def cmd_capture_screen(qmp, opts, args):
     return 0
 
 
+def cmd_add_shared_folder(qmp, opts, args):
+    readonly = False
+    pos = []
+    for a in args:
+        if a in ("-ro", "--readonly", "--read-only", "readonly"):
+            readonly = True
+        elif a in ("-rw", "--readwrite", "--writable", "writable"):
+            readonly = False
+        else:
+            pos.append(a)
+    if len(pos) != 2:
+        raise VMRunError("Usage: addSharedFolder <target> <shareName> <hostPath> [--readonly]")
+    name, raw_path = pos[0], pos[1]
+    host_path = os.path.abspath(os.path.expanduser(raw_path))
+    qmp.execute("x-vmport-hgfs-add", {"name": name, "path": host_path, "readonly": readonly})
+    if opts["json"]:
+        print(json.dumps({"name": name, "path": host_path, "readonly": readonly}))
+    else:
+        mode = "ro" if readonly else "rw"
+        print(f"Shared folder '{name}' -> {host_path} ({mode})")
+    return 0
+
+
+def cmd_remove_shared_folder(qmp, opts, args):
+    if len(args) != 1:
+        raise VMRunError("Usage: removeSharedFolder <target> <shareName>")
+    name = args[0]
+    qmp.execute("x-vmport-hgfs-remove", {"name": name})
+    if opts["json"]:
+        print(json.dumps({"removed": name}))
+    else:
+        print(f"Removed shared folder '{name}'")
+    return 0
+
+
+def cmd_list_shared_folders(qmp, opts, args):
+    res = qmp.execute("x-vmport-hgfs-list")
+    if opts["json"]:
+        print(json.dumps(res, indent=2))
+        return 0
+    enabled = res.get("enabled", False)
+    shares = res.get("shares", [])
+    print(f"Shared Folders: {'enabled' if enabled else 'disabled'} ({len(shares)})")
+    for sh in shares:
+        mode = "ro" if sh.get("readonly") else "rw"
+        print(f"  {sh['name']} -> {sh['path']} [{mode}]")
+    return 0
+
+
+def cmd_enable_shared_folders(qmp, opts, args):
+    qmp.execute("x-vmport-hgfs-enable", {"enabled": True})
+    if opts["json"]:
+        print(json.dumps({"enabled": True}))
+    else:
+        print("Shared Folders enabled")
+    return 0
+
+
+def cmd_disable_shared_folders(qmp, opts, args):
+    qmp.execute("x-vmport-hgfs-enable", {"enabled": False})
+    if opts["json"]:
+        print(json.dumps({"enabled": False}))
+    else:
+        print("Shared Folders disabled")
+    return 0
+
+
 # =============================================================================
 # CLI Dispatcher
 # =============================================================================
@@ -1401,6 +1468,11 @@ COMMANDS = {
     "writeVariable": (cmd_write_variable, True, 3),
     "getGuestIPAddress": (cmd_get_ip, True, 0),
     "captureScreen": (cmd_capture_screen, True, 1),
+    "addSharedFolder": (cmd_add_shared_folder, True, 2),
+    "removeSharedFolder": (cmd_remove_shared_folder, True, 1),
+    "listSharedFolders": (cmd_list_shared_folders, True, 0),
+    "enableSharedFolders": (cmd_enable_shared_folders, True, 0),
+    "disableSharedFolders": (cmd_disable_shared_folders, True, 0),
 }
 
 # Case-insensitive command lookup
@@ -1438,6 +1510,11 @@ Commands:
   writeVariable <target> <runtimeConfig|guestEnv|guestVar> <name> <value>
   getGuestIPAddress <target> [-wait]
   captureScreen <target> <hostOutputPath.png>
+  addSharedFolder <target> <shareName> <hostPath> [--readonly]
+  removeSharedFolder <target> <shareName>
+  listSharedFolders <target>
+  enableSharedFolders <target>
+  disableSharedFolders <target>
 """
 
 
@@ -1539,9 +1616,20 @@ def main(argv):
             elif cmd_name == "getGuestIPAddress" and first not in ("-wait", "--wait"):
                 target = first
                 cmd_args = rest[1:]
-            elif cmd_name in ("info", "listProcessesInGuest"):
+            elif cmd_name in ("info", "listProcessesInGuest",
+                              "listSharedFolders", "enableSharedFolders",
+                              "disableSharedFolders"):
                 target = first
                 cmd_args = rest[1:]
+            elif cmd_name == "addSharedFolder":
+                non_flags = [
+                    a for a in rest
+                    if a not in ("-ro", "--readonly", "--read-only", "readonly",
+                                 "-rw", "--readwrite", "--writable", "writable")
+                ]
+                if len(non_flags) > 2:
+                    target = first
+                    cmd_args = rest[1:]
             elif cmd_name == "runProgramInGuest":
                 # If first arg is not a runProgram flag and not an obvious guest path
                 # when len(rest) > 1? Safer: when --qmp is given, accept optional

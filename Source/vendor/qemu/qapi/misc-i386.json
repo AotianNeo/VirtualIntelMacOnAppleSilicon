@@ -674,3 +674,100 @@
 { 'command': 'x-vmport-guestinfo-set',
   'data': { 'key': 'str', 'value': 'str' },
   'features': [ 'unstable' ] }
+
+##
+# @VMPortHgfsShareInfo:
+#     Metadata for one runtime-configured VMware HGFS shared folder.
+#
+# @name: Guest-visible share name under Shared Folders.
+#
+# @path: Canonical absolute host directory path.
+#
+# @readonly: True if guest write operations are disallowed.
+#
+# Since: 11.0
+##
+{ 'struct': 'VMPortHgfsShareInfo',
+  'data': { 'name': 'str',
+            'path': 'str',
+            'readonly': 'bool' } }
+
+##
+# @VMPortHgfsListResult:
+#     Current HGFS master toggle state and active shared folders list.
+#
+# @enabled: True if shared folders are enabled for the guest.
+#
+# @shares: Active shared folders configured on the HGFS server.
+#
+# Since: 11.0
+##
+{ 'struct': 'VMPortHgfsListResult',
+  'data': { 'enabled': 'bool',
+            'shares': ['VMPortHgfsShareInfo'] } }
+
+##
+# @x-vmport-hgfs-add:
+#     Add or update an HGFS shared folder at runtime without reboot.
+#
+# @name: Guest-visible share name.
+#
+# @path: Absolute host directory path.
+#
+# @readonly: If true, mount read-only (default: false).
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.0
+##
+{ 'command': 'x-vmport-hgfs-add',
+  'data': { 'name': 'str', 'path': 'str', '*readonly': 'bool' },
+  'features': [ 'unstable' ] }
+
+##
+# @x-vmport-hgfs-remove:
+#     Remove an HGFS shared folder at runtime and close its handles.
+#
+# @name: Guest-visible share name to remove.
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.0
+##
+{ 'command': 'x-vmport-hgfs-remove',
+  'data': { 'name': 'str' },
+  'features': [ 'unstable' ] }
+
+##
+# @x-vmport-hgfs-list:
+#     List configured HGFS shared folders and master enable state.
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.0
+##
+{ 'command': 'x-vmport-hgfs-list',
+  'returns': 'VMPortHgfsListResult',
+  'features': [ 'unstable' ] }
+
+##
+# @x-vmport-hgfs-enable:
+#     Enable or disable HGFS shared folders globally at runtime.
+#
+# @enabled: True to enable shared folders, false to disable them.
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.0
+##
+{ 'command': 'x-vmport-hgfs-enable',
+  'data': { 'enabled': 'bool' },
+  'features': [ 'unstable' ] }

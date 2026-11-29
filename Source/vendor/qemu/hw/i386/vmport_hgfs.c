@@ -794,6 +794,7 @@ typedef struct HgfsSession {
 } HgfsSession;
 
 struct VMPortHgfsState {
+    GMutex lock;
     GArray *shares;        /* array of HgfsShare */
     GHashTable *files;     /* uint32_t handle -> HgfsOpenFile* */
     GHashTable *searches;  /* uint32_t handle -> HgfsSearch* */
@@ -801,6 +802,7 @@ struct VMPortHgfsState {
     uint64_t next_session_id;
     uint32_t next_file_handle;
     uint32_t next_search_handle;
+    bool enabled;
     bool debug;
 };
 
@@ -1299,6 +1301,11 @@ static uint32_t hgfs_resolve_cpname(const VMPortHgfsState *hgfs,
         g_ptr_array_free(comps, TRUE);
         out->kind = HGFS_PATH_VIRTUAL_ROOT;
         return HGFS_STATUS_SUCCESS;
+    }
+
+    if (!hgfs->enabled) {
+        g_ptr_array_free(comps, TRUE);
+        return HGFS_STATUS_NO_SUCH_FILE_OR_DIR;
     }
 
     /* Component 0 is the share name. */
@@ -2205,15 +2212,18 @@ static uint8_t *hgfs_op_search_open(HgfsReqCtx *ctx, size_t *reply_len)
         g_array_append_val(search->entries, dot);
         g_array_append_val(search->entries, dotdot);
 
-        for (i = 0; i < ctx->hgfs->shares->len; i++) {
-            const HgfsShare *sh = &g_array_index(ctx->hgfs->shares, HgfsShare, i);
-            HgfsSearchEntry ent = {
-                .utf8_name = g_strdup(sh->name),
-                .host_path = g_strdup(sh->real_root),
-                .is_virtual_dot = false,
-                .read_only = sh->read_only,
-            };
-            g_array_append_val(search->entries, ent);
+        if (ctx->hgfs->enabled) {
+            for (i = 0; i < ctx->hgfs->shares->len; i++) {
+                const HgfsShare *sh = &g_array_index(ctx->hgfs->shares,
+                                                     HgfsShare, i);
+                HgfsSearchEntry ent = {
+                    .utf8_name = g_strdup(sh->name),
+                    .host_path = g_strdup(sh->real_root),
+                    .is_virtual_dot = false,
+                    .read_only = sh->read_only,
+                };
+                g_array_append_val(search->entries, ent);
+            }
         }
     } else {
         DIR *dir = opendir(rp.host_path);
@@ -3350,10 +3360,10 @@ static uint8_t *hgfs_op_server_lock_change(HgfsReqCtx *ctx, size_t *reply_len)
  * Main Entry Point & Share Management API
  * ========================================================================= */
 
-uint8_t *vmport_hgfs_handle_request(VMPortHgfsState *hgfs,
-                                    const uint8_t *req,
-                                    size_t req_len,
-                                    size_t *reply_len)
+static uint8_t *vmport_hgfs_handle_request_locked(VMPortHgfsState *hgfs,
+                                                  const uint8_t *req,
+                                                  size_t req_len,
+                                                  size_t *reply_len)
 {
     HgfsReqCtx ctx;
     const HgfsRequest *legacy_req;
@@ -3518,6 +3528,70 @@ uint8_t *vmport_hgfs_handle_request(VMPortHgfsState *hgfs,
     }
 }
 
+uint8_t *vmport_hgfs_handle_request(VMPortHgfsState *hgfs,
+                                    const uint8_t *req,
+                                    size_t req_len,
+                                    size_t *reply_len)
+{
+    uint8_t *reply;
+
+    if (!hgfs || !reply_len) {
+        return NULL;
+    }
+    g_mutex_lock(&hgfs->lock);
+    reply = vmport_hgfs_handle_request_locked(hgfs, req, req_len, reply_len);
+    g_mutex_unlock(&hgfs->lock);
+    return reply;
+}
+
+typedef struct HgfsHandleInvalidateCtx {
+    const char *share_name;
+    bool writable_only;
+} HgfsHandleInvalidateCtx;
+
+static gboolean hgfs_match_file_share(gpointer key, gpointer val, gpointer ud)
+{
+    const HgfsOpenFile *of = val;
+    const HgfsHandleInvalidateCtx *ic = ud;
+
+    (void)key;
+    if (!of->share_name || g_ascii_strcasecmp(of->share_name, ic->share_name) != 0) {
+        return FALSE;
+    }
+    if (ic->writable_only && of->read_only) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void hgfs_invalidate_share_handles_locked(VMPortHgfsState *hgfs,
+                                                 const char *share_name,
+                                                 bool writable_only)
+{
+    HgfsHandleInvalidateCtx ic = {
+        .share_name = share_name,
+        .writable_only = writable_only,
+    };
+
+    g_hash_table_foreach_remove(hgfs->files, hgfs_match_file_share, &ic);
+    if (!writable_only) {
+        /* Clear active search handles so removed shares vanish cleanly. */
+        g_hash_table_remove_all(hgfs->searches);
+    }
+}
+
+void vmport_hgfs_share_snapshot_free(gpointer data)
+{
+    VMPortHgfsShareSnapshot *snap = data;
+
+    if (!snap) {
+        return;
+    }
+    g_free(snap->name);
+    g_free(snap->host_path);
+    g_free(snap);
+}
+
 bool vmport_hgfs_add_share(VMPortHgfsState *hgfs,
                            const char *name,
                            const char *host_path,
@@ -3552,16 +3626,26 @@ bool vmport_hgfs_add_share(VMPortHgfsState *hgfs,
         return false;
     }
 
+    g_mutex_lock(&hgfs->lock);
+
     /* Replace existing share with same name (case-insensitive). */
     for (i = 0; i < hgfs->shares->len; i++) {
         HgfsShare *existing = &g_array_index(hgfs->shares, HgfsShare, i);
         if (g_ascii_strcasecmp(existing->name, name) == 0) {
+            bool path_changed = strcmp(existing->real_root, resolved) != 0;
+            bool became_ro = (!existing->read_only && read_only);
+            if (path_changed) {
+                hgfs_invalidate_share_handles_locked(hgfs, existing->name, false);
+            } else if (became_ro) {
+                hgfs_invalidate_share_handles_locked(hgfs, existing->name, true);
+            }
             g_free(existing->name);
             g_free(existing->real_root);
             existing->name = g_strdup(name);
             existing->real_root = g_strdup(resolved);
             existing->real_root_len = strlen(resolved);
             existing->read_only = read_only;
+            g_mutex_unlock(&hgfs->lock);
             return true;
         }
     }
@@ -3571,6 +3655,7 @@ bool vmport_hgfs_add_share(VMPortHgfsState *hgfs,
     sh.real_root_len = strlen(resolved);
     sh.read_only = read_only;
     g_array_append_val(hgfs->shares, sh);
+    g_mutex_unlock(&hgfs->lock);
     return true;
 }
 
@@ -3581,19 +3666,90 @@ bool vmport_hgfs_remove_share(VMPortHgfsState *hgfs, const char *name)
     if (!hgfs || !name) {
         return false;
     }
+    g_mutex_lock(&hgfs->lock);
     for (i = 0; i < hgfs->shares->len; i++) {
         const HgfsShare *sh = &g_array_index(hgfs->shares, HgfsShare, i);
         if (g_ascii_strcasecmp(sh->name, name) == 0) {
+            hgfs_invalidate_share_handles_locked(hgfs, sh->name, false);
             g_array_remove_index(hgfs->shares, i);
+            g_mutex_unlock(&hgfs->lock);
             return true;
         }
     }
+    g_mutex_unlock(&hgfs->lock);
     return false;
 }
 
-size_t vmport_hgfs_share_count(const VMPortHgfsState *hgfs)
+bool vmport_hgfs_set_share_readonly(VMPortHgfsState *hgfs,
+                                    const char *name,
+                                    bool read_only,
+                                    Error **errp)
 {
-    return hgfs ? hgfs->shares->len : 0;
+    guint i;
+
+    if (!hgfs || !name) {
+        error_setg(errp, "HGFS share name is required");
+        return false;
+    }
+    g_mutex_lock(&hgfs->lock);
+    for (i = 0; i < hgfs->shares->len; i++) {
+        HgfsShare *sh = &g_array_index(hgfs->shares, HgfsShare, i);
+        if (g_ascii_strcasecmp(sh->name, name) == 0) {
+            if (!sh->read_only && read_only) {
+                hgfs_invalidate_share_handles_locked(hgfs, sh->name, true);
+            }
+            sh->read_only = read_only;
+            g_mutex_unlock(&hgfs->lock);
+            return true;
+        }
+    }
+    g_mutex_unlock(&hgfs->lock);
+    error_setg(errp, "HGFS share '%s' not found", name);
+    return false;
+}
+
+void vmport_hgfs_set_enabled(VMPortHgfsState *hgfs, bool enabled)
+{
+    if (!hgfs) {
+        return;
+    }
+    g_mutex_lock(&hgfs->lock);
+    hgfs->enabled = enabled;
+    if (!enabled) {
+        g_hash_table_remove_all(hgfs->files);
+        g_hash_table_remove_all(hgfs->searches);
+    }
+    if (hgfs->debug) {
+        fprintf(stderr, "vmport-hgfs: shared folders %s\n",
+                enabled ? "enabled" : "disabled");
+    }
+    g_mutex_unlock(&hgfs->lock);
+}
+
+bool vmport_hgfs_is_enabled(VMPortHgfsState *hgfs)
+{
+    bool enabled;
+
+    if (!hgfs) {
+        return false;
+    }
+    g_mutex_lock(&hgfs->lock);
+    enabled = hgfs->enabled;
+    g_mutex_unlock(&hgfs->lock);
+    return enabled;
+}
+
+size_t vmport_hgfs_share_count(VMPortHgfsState *hgfs)
+{
+    size_t count;
+
+    if (!hgfs) {
+        return 0;
+    }
+    g_mutex_lock(&hgfs->lock);
+    count = hgfs->shares->len;
+    g_mutex_unlock(&hgfs->lock);
+    return count;
 }
 
 bool vmport_hgfs_get_share(const VMPortHgfsState *hgfs,
@@ -3618,6 +3774,28 @@ bool vmport_hgfs_get_share(const VMPortHgfsState *hgfs,
         *read_only_out = sh->read_only;
     }
     return true;
+}
+
+GPtrArray *vmport_hgfs_list_shares(VMPortHgfsState *hgfs)
+{
+    GPtrArray *out = g_ptr_array_new_with_free_func(
+        vmport_hgfs_share_snapshot_free);
+    guint i;
+
+    if (!hgfs) {
+        return out;
+    }
+    g_mutex_lock(&hgfs->lock);
+    for (i = 0; i < hgfs->shares->len; i++) {
+        const HgfsShare *sh = &g_array_index(hgfs->shares, HgfsShare, i);
+        VMPortHgfsShareSnapshot *snap = g_new0(VMPortHgfsShareSnapshot, 1);
+        snap->name = g_strdup(sh->name);
+        snap->host_path = g_strdup(sh->real_root);
+        snap->read_only = sh->read_only;
+        g_ptr_array_add(out, snap);
+    }
+    g_mutex_unlock(&hgfs->lock);
+    return out;
 }
 
 static void hgfs_parse_env_shares(VMPortHgfsState *hgfs, const char *spec)
@@ -3680,6 +3858,7 @@ VMPortHgfsState *vmport_hgfs_init(void)
         dbg = g_getenv("VMPORT_DEBUG");
     }
 
+    g_mutex_init(&hgfs->lock);
     hgfs->shares = g_array_new(FALSE, TRUE, sizeof(HgfsShare));
     g_array_set_clear_func(hgfs->shares, hgfs_share_clear);
     hgfs->files = g_hash_table_new_full(g_direct_hash, g_direct_equal,
@@ -3689,6 +3868,7 @@ VMPortHgfsState *vmport_hgfs_init(void)
     hgfs->next_session_id = 0;
     hgfs->next_file_handle = 1;
     hgfs->next_search_handle = 1;
+    hgfs->enabled = g_strcmp0(g_getenv("VMPORT_HGFS_ENABLED"), "0") != 0;
     hgfs->debug = (dbg != NULL && g_strcmp0(dbg, "1") == 0);
 
     hgfs_parse_env_shares(hgfs, g_getenv("VMPORT_SHARED_FOLDERS"));
@@ -3700,9 +3880,11 @@ void vmport_hgfs_reset(VMPortHgfsState *hgfs)
     if (!hgfs) {
         return;
     }
+    g_mutex_lock(&hgfs->lock);
     g_hash_table_remove_all(hgfs->files);
     g_hash_table_remove_all(hgfs->searches);
     memset(hgfs->sessions, 0, sizeof(hgfs->sessions));
+    g_mutex_unlock(&hgfs->lock);
 }
 
 void vmport_hgfs_destroy(VMPortHgfsState *hgfs)
@@ -3710,8 +3892,11 @@ void vmport_hgfs_destroy(VMPortHgfsState *hgfs)
     if (!hgfs) {
         return;
     }
+    g_mutex_lock(&hgfs->lock);
     g_hash_table_destroy(hgfs->files);
     g_hash_table_destroy(hgfs->searches);
     g_array_free(hgfs->shares, TRUE);
+    g_mutex_unlock(&hgfs->lock);
+    g_mutex_clear(&hgfs->lock);
     g_free(hgfs);
 }

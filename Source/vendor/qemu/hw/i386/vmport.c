@@ -630,8 +630,14 @@ bool vmport_register_screen_size_provider(
     return true;
 }
 
+static int vmport_cp_runtime_override = -1; /* -1 env default, 0 off, 1 on */
+
 static bool vmport_cp_enabled(void)
 {
+    int ov = qatomic_read(&vmport_cp_runtime_override);
+    if (ov >= 0) {
+        return ov != 0;
+    }
     return g_strcmp0(getenv("VMPORT_COPYPASTE"), "0") != 0;
 }
 
@@ -2744,15 +2750,6 @@ static void vmport_realizefn(DeviceState *dev, Error **errp)
     s->tclo_next_rpc_id = 0;
     g_queue_init(&s->run_prog_done);
     s->hgfs = vmport_hgfs_init();
-    /*
-     * Official VMware Tools hgfsServer plugin skips starting vmhgfs.sys when
-     * vmware-vmx-type reports ESX (2 = VMX_TYPE_SCALABLE_SERVER). Promote the
-     * default to VMware Workstation (4) when shared folders are configured so
-     * \\vmware-host\Shared Folders works automatically at boot.
-     */
-    if (vmport_hgfs_share_count(s->hgfs) > 0 && s->vmware_vmx_type == 2) {
-        s->vmware_vmx_type = 4;
-    }
 
     s->cbpeer.name = "vmport";
     s->cbpeer.notifier.notify = vmport_clipboard_notify;
@@ -2821,7 +2818,12 @@ static VMPORT_PROPERTY_QUALIFIER Property vmport_properties[] = {
      * 4 - VMware Workstation
      * 5 - ACE 1.x (Deprecated)
      */
-    DEFINE_PROP_UINT8("vmware-vmx-type", VMPortState, vmware_vmx_type, 2),
+    /*
+     * Default to VMware Workstation (4) so official VMware Tools (hgfsServer)
+     * automatically starts vmhgfs.sys at boot even with 0 initial shares,
+     * allowing zero-reboot runtime shared folder hot-mount via Cocoa/QMP/vmrun.
+     */
+    DEFINE_PROP_UINT8("vmware-vmx-type", VMPortState, vmware_vmx_type, 4),
 
     VMPORT_PROPERTY_END
 };
@@ -3078,6 +3080,166 @@ void qmp_x_vmport_guestinfo_set(const char *key,
         return;
     }
     vmport_guestinfo_set_local(s, key, value ? value : "");
+}
+
+/* =========================================================================
+ * Runtime VMware Tools / HGFS Controls & QMP Commands
+ * ========================================================================= */
+
+bool vmport_runtime_available(void)
+{
+    return port_state != NULL && port_state->hgfs != NULL;
+}
+
+bool vmport_runtime_hgfs_is_enabled(void)
+{
+    if (!port_state || !port_state->hgfs) {
+        return false;
+    }
+    return vmport_hgfs_is_enabled(port_state->hgfs);
+}
+
+bool vmport_runtime_hgfs_set_enabled(bool enabled, Error **errp)
+{
+    if (!port_state || !port_state->hgfs) {
+        error_setg(errp, "VMPort HGFS server is not realized");
+        return false;
+    }
+    vmport_hgfs_set_enabled(port_state->hgfs, enabled);
+    return true;
+}
+
+bool vmport_runtime_hgfs_add_share(const char *name,
+                                   const char *host_path,
+                                   bool read_only,
+                                   Error **errp)
+{
+    if (!port_state || !port_state->hgfs) {
+        error_setg(errp, "VMPort HGFS server is not realized");
+        return false;
+    }
+    return vmport_hgfs_add_share(port_state->hgfs, name, host_path,
+                                 read_only, errp);
+}
+
+bool vmport_runtime_hgfs_remove_share(const char *name, Error **errp)
+{
+    if (!port_state || !port_state->hgfs) {
+        error_setg(errp, "VMPort HGFS server is not realized");
+        return false;
+    }
+    if (!name || name[0] == '\0') {
+        error_setg(errp, "HGFS share name must not be empty");
+        return false;
+    }
+    if (!vmport_hgfs_remove_share(port_state->hgfs, name)) {
+        error_setg(errp, "HGFS share '%s' not found", name);
+        return false;
+    }
+    return true;
+}
+
+bool vmport_runtime_hgfs_set_share_readonly(const char *name,
+                                            bool read_only,
+                                            Error **errp)
+{
+    if (!port_state || !port_state->hgfs) {
+        error_setg(errp, "VMPort HGFS server is not realized");
+        return false;
+    }
+    return vmport_hgfs_set_share_readonly(port_state->hgfs, name,
+                                          read_only, errp);
+}
+
+GPtrArray *vmport_runtime_hgfs_list_shares(void)
+{
+    if (!port_state || !port_state->hgfs) {
+        return g_ptr_array_new_with_free_func(vmport_hgfs_share_snapshot_free);
+    }
+    return vmport_hgfs_list_shares(port_state->hgfs);
+}
+
+bool vmport_runtime_cp_is_enabled(void)
+{
+    return vmport_cp_enabled();
+}
+
+void vmport_runtime_cp_set_enabled(bool enabled)
+{
+    VMPortState *s = port_state;
+
+    qatomic_set(&vmport_cp_runtime_override, enabled ? 1 : 0);
+    if (!s) {
+        return;
+    }
+
+    if (!enabled) {
+        s->cp_poll_inflight = false;
+        if (s->cp_poll_timer) {
+            timer_del(s->cp_poll_timer);
+        }
+        g_clear_pointer(&s->v1_h2g_buf, g_free);
+        s->v1_h2g_len = 0;
+        s->v1_h2g_pos = 0;
+        s->v1_h2g_ready = false;
+    }
+
+    VMPortGuestRPCChannel *dnd_ch = vmport_tclo_find_by_app(s, "toolbox-dnd");
+    if (dnd_ch) {
+        vmport_tclo_channel_enqueue_str(
+            dnd_ch,
+            enabled ? "Set_Option copypaste 1" : "Set_Option copypaste 0");
+    }
+}
+
+void qmp_x_vmport_hgfs_add(const char *name,
+                           const char *path,
+                           bool has_readonly,
+                           bool readonly,
+                           Error **errp)
+{
+    vmport_runtime_hgfs_add_share(name, path, has_readonly ? readonly : false,
+                                  errp);
+}
+
+void qmp_x_vmport_hgfs_remove(const char *name, Error **errp)
+{
+    vmport_runtime_hgfs_remove_share(name, errp);
+}
+
+VMPortHgfsListResult *qmp_x_vmport_hgfs_list(Error **errp)
+{
+    VMPortState *s = port_state;
+    VMPortHgfsListResult *res;
+    VMPortHgfsShareInfoList **tail;
+    g_autoptr(GPtrArray) snaps = NULL;
+    guint i;
+
+    if (!s || !s->hgfs) {
+        error_setg(errp, "VMPort HGFS server is not realized");
+        return NULL;
+    }
+
+    res = g_new0(VMPortHgfsListResult, 1);
+    res->enabled = vmport_hgfs_is_enabled(s->hgfs);
+    tail = &res->shares;
+
+    snaps = vmport_hgfs_list_shares(s->hgfs);
+    for (i = 0; i < snaps->len; i++) {
+        const VMPortHgfsShareSnapshot *snap = g_ptr_array_index(snaps, i);
+        VMPortHgfsShareInfo *item = g_new0(VMPortHgfsShareInfo, 1);
+        item->name = g_strdup(snap->name);
+        item->path = g_strdup(snap->host_path);
+        item->readonly = snap->read_only;
+        QAPI_LIST_APPEND(tail, item);
+    }
+
+    return res;
+}
+
+void qmp_x_vmport_hgfs_enable(bool enabled, Error **errp)
+{
+    vmport_runtime_hgfs_set_enabled(enabled, errp);
 }
 
 static void vmport_register_types(void)
