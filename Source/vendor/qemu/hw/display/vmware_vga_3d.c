@@ -3798,32 +3798,66 @@ static bool vmsvga3d_surface_image_layout(
     return true;
 }
 
-/* VMVGA_SURFACE_NO_BUDGET_REJECT=1: a SURFACE_DEFINE that would push the
- * host's surface accounting past the advertised budget used to be dropped
- * silently.  The guest still believes the surface exists, so its sid keeps
- * pointing at nothing or at an older surface with the same id, and later
- * draws/DMA land in the wrong place - a global corruption once a D3D app
- * allocates heavily.  Host memory is not the constraint here: accept the
- * define and log the first overcommits. */
+/* VMVGA_SURFACE_NO_BUDGET_REJECT (default ON; set to "0" to restore strict
+ * legacy 512 MiB rejection): a SURFACE_DEFINE / DEFINE_GB_SURFACE that pushed
+ * host surface accounting past the legacy 512 MiB SVGA_REG_MEMORY_SIZE budget
+ * used to be dropped silently.  The guest still believes the surface exists
+ * (especially on vGPU10/11 GB-mode where surfaces are backed by guest RAM MOBs,
+ * and 4K D3D11 browsers/compositors routinely exceed 512 MiB - 1 GiB), so its
+ * sid keeps pointing at NULL (black blocks) or an older surface with the same
+ * id (global texture aliasing).  Accept overcommit by default up to a host
+ * safety ceiling (4 GiB default; override in MiB via VMVGA_SURFACE_HARD_CAP_MB,
+ * 0 disables the ceiling). */
 static bool vmsvga3d_surface_budget_overcommit(uint32_t sid, size_t bytes,
                                                size_t current, size_t old,
                                                size_t limit)
 {
     static int enabled = -1;
+    static size_t hard_cap = (size_t)4096U * 1024U * 1024U;
     static unsigned long events;
+    bool accept;
 
     if (enabled < 0) {
-        enabled = g_strcmp0(getenv("VMVGA_SURFACE_NO_BUDGET_REJECT"), "1") == 0;
+        const char *env = getenv("VMVGA_SURFACE_NO_BUDGET_REJECT");
+        const char *cap_env = getenv("VMVGA_SURFACE_HARD_CAP_MB");
+
+        enabled = (env == NULL || g_strcmp0(env, "0") != 0);
+        if (cap_env != NULL && cap_env[0] != '\0') {
+            char *end = NULL;
+            unsigned long long mb = strtoull(cap_env, &end, 10);
+
+            if (end != cap_env && *end == '\0') {
+                if (mb == 0) {
+                    hard_cap = 0;
+                } else if (mb <= (unsigned long long)(SIZE_MAX / (1024U * 1024U))) {
+                    hard_cap = (size_t)mb * 1024U * 1024U;
+                }
+            }
+        }
     }
+
+    accept = enabled != 0;
+    if (accept) {
+        if (current < old) {
+            accept = false;
+        } else if (hard_cap > 0 &&
+                   (bytes > hard_cap || current - old > hard_cap - bytes)) {
+            accept = false;
+        } else if (bytes > SIZE_MAX - (current - old)) {
+            accept = false;
+        }
+    }
+
     events++;
-    if (events <= 32 || events % 1024 == 0) {
+    if ((!accept && (events <= 32 || events % 1024 == 0)) ||
+        (accept && (events == 1 || events == 32 || events % 1024 == 0))) {
         fprintf(stderr,
                 "VMVGA-SURFACE-BUDGET n=%lu sid=%u bytes=%zu current=%zu "
-                "old=%zu limit=%zu action=%s\n",
-                events, sid, bytes, current, old, limit,
-                enabled ? "accept" : "reject");
+                "old=%zu limit=%zu hard_cap=%zu action=%s\n",
+                events, sid, bytes, current, old, limit, hard_cap,
+                accept ? "accept" : "reject");
     }
-    return enabled;
+    return accept;
 }
 
 static void vmsvga3d_surface_install(
