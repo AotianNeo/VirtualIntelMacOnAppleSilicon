@@ -5755,7 +5755,7 @@ static void vmsvga_render_unlock_resume(struct vmsvga_state_s *s)
     assert(s->render_pause_req > 0);
     qatomic_set(&s->render_pause_req, s->render_pause_req - 1);
     if (s->render_pause_req == 0 && !qatomic_read(&s->render_needs_bql) &&
-        (s->render_fifo_kick || s->render_cb_kick)) {
+        (s->render_fifo_kick || s->render_cb_kick || s->render_in_count != 0)) {
         qemu_cond_signal(&s->render_cond);
     }
     qemu_mutex_unlock(&s->render_wake_lock);
@@ -6593,9 +6593,9 @@ static void vmsvga_fifo_run_body(struct vmsvga_state_s *s, bool flush_damage,
         }
         if (!in_cb) {
             qatomic_set(&s->sync, 0);
-        }
-        if (vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
-            s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(0);
+            if (vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
+                s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(0);
+            }
         }
         if (trace_flight) {
             fprintf(stderr,
@@ -6608,7 +6608,7 @@ static void vmsvga_fifo_run_body(struct vmsvga_state_s *s, bool flush_damage,
         return;
     }
 
-    if (vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
+    if (!in_cb && vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
         s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(1);
     }
 
@@ -8272,13 +8272,11 @@ static void vmsvga_fifo_run_body(struct vmsvga_state_s *s, bool flush_damage,
          * Pending work includes fairness-budget exhaustion, a BQL bounce, and
          * a command which was rewound/stalled. Preserve SYNC and BUSY.
          */
-        if (vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
+        if (!in_cb && vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
             s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(1);
         }
-    } else {
-        if (!in_cb) {
-            qatomic_set(&s->sync, 0);
-        }
+    } else if (!in_cb) {
+        qatomic_set(&s->sync, 0);
         if (vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
             s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(0);
         }
@@ -8452,22 +8450,28 @@ static void *vmsvga_render_thread_fn(void *opaque)
         }
 
         /* 2. Service legacy FIFO commands when no CB is ahead of them. */
+        bool ran_fifo_pass = false;
         if (!bounce_bql && s->cb_queue_count == 0 &&
-            s->enable && s->config &&
-            (do_fifo || vmsvga_fifo_pending(s)) &&
-            qatomic_read(&s->render_pause_req) == 0) {
-            uint32_t prev_stop = le32_to_cpu(s->fifo[SVGA_FIFO_STOP]);
+            qatomic_read(&s->render_pause_req) == 0 &&
+            (do_fifo || vmsvga_fifo_pending(s) || qatomic_read(&s->sync))) {
+            if (s->enable && s->config) {
+                uint32_t prev_stop = le32_to_cpu(s->fifo[SVGA_FIFO_STOP]);
 
-            s->render_needs_bql_inline = false;
-            vmsvga_fifo_run(s, false, SVGA3D_INVALID_ID);
-            s->perf.rt_fifo_passes++;
-            if (s->render_needs_bql_inline) {
                 s->render_needs_bql_inline = false;
-                bounce_bql = true;
-            } else if (le32_to_cpu(s->fifo[SVGA_FIFO_STOP]) != prev_stop) {
-                fifo_progressed = true;
+                vmsvga_fifo_run(s, false, SVGA3D_INVALID_ID);
+                s->perf.rt_fifo_passes++;
+                ran_fifo_pass = true;
+                if (s->render_needs_bql_inline) {
+                    s->render_needs_bql_inline = false;
+                    bounce_bql = true;
+                } else if (le32_to_cpu(s->fifo[SVGA_FIFO_STOP]) != prev_stop) {
+                    fifo_progressed = true;
+                }
+                vmsvga3d_screen_target_try_metal_from_rt(s);
+            } else {
+                qatomic_set(&s->sync, 0);
+                ran_fifo_pass = true;
             }
-            vmsvga3d_screen_target_try_metal_from_rt(s);
         }
 
         s->perf.rt_us += (uint64_t)(g_get_monotonic_time() - t0);
@@ -8479,7 +8483,8 @@ static void *vmsvga_render_thread_fn(void *opaque)
             if (s->cb_queue_count != 0 || s->render_in_count != 0) {
                 s->render_cb_kick = true;
             }
-            if (s->enable && s->config && vmsvga_fifo_pending(s)) {
+            if (s->enable && s->config &&
+                (vmsvga_fifo_pending(s) || do_fifo || qatomic_read(&s->sync))) {
                 s->render_fifo_kick = true;
             }
             if (s->render_bql_bh != NULL) {
@@ -8489,8 +8494,9 @@ static void *vmsvga_render_thread_fn(void *opaque)
             if (s->cb_queue_count != 0 || s->render_in_count != 0) {
                 s->render_cb_kick = true;
             }
-            if (fifo_progressed && s->enable && s->config &&
-                vmsvga_fifo_pending(s)) {
+            if (s->enable && s->config &&
+                ((fifo_progressed && vmsvga_fifo_pending(s)) ||
+                 (!ran_fifo_pass && (do_fifo || qatomic_read(&s->sync))))) {
                 s->render_fifo_kick = true;
             }
         }
@@ -8540,7 +8546,18 @@ static void vmsvga_render_service_bql_step(struct vmsvga_state_s *s)
     if (s->cb_queue_count != 0 || s->render_in_count != 0) {
         s->render_cb_kick = true;
     }
-    if (progress && s->enable && s->config && vmsvga_fifo_pending(s)) {
+    if (s->cb_queue_count == 0 && s->render_in_count == 0 &&
+        (!s->enable || !s->config || !vmsvga_fifo_pending(s))) {
+        if (qatomic_read(&s->sync)) {
+            qatomic_set(&s->sync, 0);
+            if (s->fifo != NULL && s->config &&
+                vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
+                s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(0);
+            }
+        }
+    } else if (s->enable && s->config &&
+               ((progress && vmsvga_fifo_pending(s)) ||
+                qatomic_read(&s->sync))) {
         s->render_fifo_kick = true;
     }
     qemu_mutex_unlock(&s->render_wake_lock);
@@ -10430,16 +10447,38 @@ static uint32_t vmsvga_value_read(void *opaque, uint32_t address)
             s->trace_activity_seq++;
         }
         if (s->render_thread_started) {
-            if (qatomic_read(&s->sync)) {
-                if (vmsvga_fifo_pending(s)) {
-                    vmsvga_render_kick_fifo(s);
-                }
-                if (qatomic_read(&s->render_needs_bql)) {
-                    vmsvga_render_service_bql_step(s);
+            if (qatomic_read(&s->render_needs_bql)) {
+                vmsvga_render_service_bql_step(s);
+            }
+            if (vmsvga_fifo_pending(s)) {
+                vmsvga_render_kick_fifo(s);
+            }
+            if (qatomic_read(&s->sync) &&
+                !qatomic_read(&s->render_thread_busy) &&
+                !qatomic_read(&s->render_needs_bql) &&
+                !vmsvga_fifo_pending(s)) {
+                if (qemu_mutex_trylock(&s->render_lock) == 0) {
+                    vmsvga_render_splice_incoming_cbs(s);
+                    if (s->cb_queue_count == 0 && !vmsvga_fifo_pending(s)) {
+                        qatomic_set(&s->sync, 0);
+                        vmsvga_fifo_set_busy(s, false);
+                    } else if (s->cb_queue_count != 0) {
+                        qemu_mutex_lock(&s->render_wake_lock);
+                        s->render_cb_kick = true;
+                        if (s->render_pause_req == 0 &&
+                            !qatomic_read(&s->render_needs_bql)) {
+                            qemu_cond_signal(&s->render_cond);
+                        }
+                        qemu_mutex_unlock(&s->render_wake_lock);
+                    } else {
+                        vmsvga_render_kick_fifo(s);
+                    }
+                    qemu_mutex_unlock(&s->render_lock);
                 }
             }
             ret = (qatomic_read(&s->sync) ||
                    qatomic_read(&s->render_thread_busy) ||
+                   qatomic_read(&s->render_needs_bql) ||
                    vmsvga_fifo_pending(s)) ? 1 : 0;
         } else {
             if (s->sync) {
@@ -10908,14 +10947,25 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
       }
       if (s->enable && s->config) {
           if (s->render_thread_started) {
-              if (vmsvga_fifo_pending(s)) {
+              qemu_mutex_lock(&s->render_wake_lock);
+              if (vmsvga_fifo_pending(s) || s->render_in_count != 0 ||
+                  s->render_cb_kick || qatomic_read(&s->render_thread_busy) ||
+                  qatomic_read(&s->render_needs_bql)) {
                   qatomic_set(&s->sync, 1);
-                  vmsvga_render_kick_fifo(s);
+                  s->render_fifo_kick = true;
+                  if (s->render_in_count != 0) {
+                      s->render_cb_kick = true;
+                  }
+                  if (s->render_pause_req == 0 &&
+                      !qatomic_read(&s->render_needs_bql)) {
+                      qemu_cond_signal(&s->render_cond);
+                  }
                   sync_scheduled = true;
-              } else if (!qatomic_read(&s->render_thread_busy)) {
+              } else {
                   qatomic_set(&s->sync, 0);
                   vmsvga_fifo_set_busy(s, false);
               }
+              qemu_mutex_unlock(&s->render_wake_lock);
           } else if (vmsvga_fifo_pending(s)) {
               s->sync = 1;
               qemu_bh_schedule(s->fifo_bh);
@@ -11344,7 +11394,8 @@ static VMVGA_GFX_UPDATE_RET vmsvga_update_display(void *opaque)
         if (qatomic_read(&s->render_needs_bql)) {
             vmsvga_render_service_bql_step(s);
         }
-        if (s->enable && s->config && vmsvga_fifo_pending(s)) {
+        if (s->enable && s->config &&
+            (vmsvga_fifo_pending(s) || qatomic_read(&s->sync))) {
             vmsvga_render_kick_fifo(s);
         }
         cursor_update_from_fifo(s);

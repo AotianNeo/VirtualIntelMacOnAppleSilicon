@@ -15443,13 +15443,28 @@ static bool vmsvga3d_d3d10_present_blt_live(
     /* A 1:1 unfiltered same-format PRESENTBLT does not need the private
      * shader blitter.  Copying the resource directly avoids view/pipeline
      * setup, constant-buffer updates and a Draw, and it leaves guest pipeline
-     * state untouched.  Restrict this to the same simple 2D resource shape
-     * that the shader path can view directly, and keep the shader fallback for
-     * scaling, filtering, sRGB conversion, MSAA and overlapping copies within
-     * one subresource.
+     * state untouched.  Also treat legacy SVGA3D_A8R8G8B8 and DXGI
+     * SVGA3D_B8G8R8A8_UNORM as equivalent here since both materialize as
+     * DXGI_B8G8R8A8_TYPELESS with identical BGRA8 bit layout (e.g. D3D11
+     * Chromium/Supermium presenting to Win7 DWM's A8R8G8B8 redirection
+     * surface).  Restrict this to the same simple 2D resource shape that the
+     * shader path can view directly, and keep the shader fallback for scaling,
+     * filtering, sRGB conversion, MSAA and overlapping copies within one
+     * subresource.
      */
-    if (command->mode == 0 &&
-        source->format == destination->format &&
+    static int presentblt_no_fastcopy = -1;
+    if (presentblt_no_fastcopy < 0) {
+        presentblt_no_fastcopy =
+            g_strcmp0(getenv("VMVGA_PRESENTBLT_NO_FASTCOPY"), "1") == 0;
+    }
+
+    if (!presentblt_no_fastcopy &&
+        command->mode == 0 &&
+        (source->format == destination->format ||
+         ((source->format == SVGA3D_A8R8G8B8 ||
+           source->format == SVGA3D_B8G8R8A8_UNORM) &&
+          (destination->format == SVGA3D_A8R8G8B8 ||
+           destination->format == SVGA3D_B8G8R8A8_UNORM))) &&
         source_format.dxgi_format == destination_format.dxgi_format &&
         !vmsvga3d_d3d10_is_srgb_format(source_format.dxgi_format) &&
         source_box.w == destination_box.w &&
