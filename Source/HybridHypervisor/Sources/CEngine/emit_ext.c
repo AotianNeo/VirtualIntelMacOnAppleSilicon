@@ -6085,7 +6085,8 @@ bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
         ext_load256_pair(in0, V_MEM, V_S2);
 
     if (tr_opt_ymm_cache) {
-        if (accum && tmp != dst_reg && tmp >= 8)
+        if (accum && tmp != dst_reg && tmp >= 8 &&
+            tmp != u_reg && (!s_is_vec || tmp != s_reg) && tmp != ones_reg)
             ymm_cache_drop_xreg(tmp);
         u8 pin = 0;
         int u_hi = ymm_cache_get(u_reg, true, false, &pin);
@@ -6316,7 +6317,7 @@ bool ext_try_emit_sxt_madd_dot(const Insn *list, int idx, int count, const bool 
                 acc = e1->op_reg[2];
             else if (e1->op_reg[2] == (u8)tmp && e1->op_reg[1] != (u8)tmp && e1->op_reg[0] == e1->op_reg[1])
                 acc = e1->op_reg[1];
-            if (acc >= 0) {
+            if (acc >= 0 && !ymm_reg_is_pinned(tmp)) {
                 int dk = ext_vec_dead_after_nofault(list, idx + 1, count, is_target, tmp);
                 if (dk >= 0) {
                     accum = true;
@@ -6367,7 +6368,8 @@ bool ext_try_emit_sxt_madd_dot(const Insn *list, int idx, int count, const bool 
         return false;
 
     if (tr_opt_ymm_cache) {
-        if (accum && tmp != dst_reg && tmp >= 8)
+        if (accum && tmp != dst_reg && tmp >= 8 &&
+            tmp != n_reg && tmp != s_reg)
             ymm_cache_drop_xreg(tmp);
         u8 pin = 0;
         int n_hi = ymm_cache_get(n_reg, true, false, &pin);

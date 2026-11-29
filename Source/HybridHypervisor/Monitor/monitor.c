@@ -200,10 +200,14 @@ static inline void spin_seq_lock(u32 *word, u32 site_tag) {
         }
         __asm__ volatile("yield");
         if (!(spins & 0xFFFF)) {
+            u64 sa0 = c->req_a[0], sa1 = c->req_a[1], sa2 = c->req_a[2];
             c->req_a[0] = cpu_index();
             c->req_a[1] = RSR(cntvct_el0) - waiting_from;
             c->req_a[2] = site_tag;
             hostcall(HC_YIELD);
+            c->req_a[0] = sa0;
+            c->req_a[1] = sa1;
+            c->req_a[2] = sa2;
         }
     }
 }
@@ -358,12 +362,16 @@ static inline void mon_read_lock(void) {
         }
         __asm__ volatile("yield");
         if (!(spins & 0xFFFF)) {
+            u64 sa0 = c->req_a[0], sa1 = c->req_a[1], sa2 = c->req_a[2];
             u32 owner = __atomic_load_n(&mon_lock_owner, __ATOMIC_RELAXED);
             MonCpu *om = (MonCpu *)(PRIV_VA + OFF_MON_CPU + (u64)owner * CTX_SLOT);
             c->req_a[0] = owner;
             c->req_a[1] = RSR(cntvct_el0) - waiting_from;
             c->req_a[2] = om->lock_site;
             hostcall(HC_YIELD);
+            c->req_a[0] = sa0;
+            c->req_a[1] = sa1;
+            c->req_a[2] = sa2;
         }
     }
 }
@@ -396,12 +404,16 @@ static inline void mon_lock(void) {
             }
             __asm__ volatile("yield");
             if (!(spins & 0xFFFF)) {
+                u64 sa0 = c->req_a[0], sa1 = c->req_a[1], sa2 = c->req_a[2];
                 u32 owner = __atomic_load_n(&mon_lock_owner, __ATOMIC_RELAXED);
                 MonCpu *om = (MonCpu *)(PRIV_VA + OFF_MON_CPU + (u64)owner * CTX_SLOT);
                 c->req_a[0] = owner;
                 c->req_a[1] = RSR(cntvct_el0) - waiting_from;
                 c->req_a[2] = om->lock_site;
                 hostcall(HC_YIELD);
+                c->req_a[0] = sa0;
+                c->req_a[1] = sa1;
+                c->req_a[2] = sa2;
             }
         }
     }
@@ -419,10 +431,14 @@ static inline void mon_lock(void) {
                 for (u32 rspins = 1; __atomic_load_n(&om->read_active, __ATOMIC_ACQUIRE) != 0; rspins++) {
                     __asm__ volatile("yield");
                     if (!(rspins & 0xFFFF)) {
+                        u64 sa0 = c->req_a[0], sa1 = c->req_a[1], sa2 = c->req_a[2];
                         c->req_a[0] = cpu;
                         c->req_a[1] = RSR(cntvct_el0) - waiting_from;
                         c->req_a[2] = 100u;
                         hostcall(HC_YIELD);
+                        c->req_a[0] = sa0;
+                        c->req_a[1] = sa1;
+                        c->req_a[2] = sa2;
                     }
                 }
             }
@@ -2291,6 +2307,7 @@ again:;
     }
     if (single)
         return c->req_r[0]; // runs once and stays unregistered: nothing to protect, and its page must stay writable
+    u64 tr_arm = c->req_r[0], tr_f0 = c->req_r[2], tr_f1 = c->req_r[3];
     mon_lock();
     me->lock_site = 3;
     // A vCPU writing a code frame gets to finish first. Otherwise another calling into that frame translates and protects it again before the one-off store runs, and the
@@ -2298,7 +2315,7 @@ again:;
     for (u32 cpu = 0; smp && cpu < c0->vcpu_count; cpu++) {
         MonCpu *m = (MonCpu *)(PRIV_VA + OFF_MON_CPU + cpu * CTX_SLOT);
         u64 held = __atomic_load_n(&m->smc_held, __ATOMIC_ACQUIRE);
-        if (m != me && held && (held == (c->req_r[2] & ~1ULL) + 1 || held == (c->req_r[3] & ~1ULL) + 1)) {
+        if (m != me && held && (held == (tr_f0 & ~1ULL) + 1 || held == (tr_f1 & ~1ULL) + 1)) {
             mon_unlock();
             __asm__ volatile("yield");
             if (c->stop_requested) // that vCPU may itself be waiting for this one to leave the code cache, which it can do here
@@ -2319,8 +2336,9 @@ again:;
     bool newly_code = false;
     // Every frame code was read from is write-protected, so a later store invalidates it, and every page-table entry on the
     // way is tracked by marking the leaf slot.
-    for (int i = 2; i < 4; i++) {
-        u64 fr = c->req_r[i];
+    u64 tr_frames[2] = {tr_f0, tr_f1};
+    for (int i = 0; i < 2; i++) {
+        u64 fr = tr_frames[i];
         if (!(fr & 1))
             continue;
         u64 gpa = fr & ~1ULL;
@@ -2337,7 +2355,7 @@ again:;
             newly_code = true;
         }
     }
-    if (!c->req_r[0]) { // the host refused until the frame was protected, which it is now
+    if (!tr_arm) { // the host refused until the frame was protected, which it is now
         mon_unlock();
         if (++attempts >= 8) { // a writer keeps opening it: one instruction from a one-off block is progress
             single = true;
@@ -2351,7 +2369,7 @@ again:;
         shadow_slot(v, rip, &w, 0, 0);
         v->sees_shared = 1;
         shared_mark(shared, rip, v);
-        if (c->req_r[3])
+        if (tr_f1)
             shared_mark(shared, (rip & ~0xfffULL) + 4096, v);
     } else if (c->share_user && c->cpl == 0 && (rip >> 47)) {
         // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
@@ -2359,7 +2377,7 @@ again:;
         v->sees_shared = 1;
         View *keeper = domain_keeper(*w.chain[3] & X_ADDR, v);
         mark_x_slot(keeper, rip, &w);
-        if (c->req_r[3]) {
+        if (tr_f1) {
             u64 next = (rip & ~0xfffULL) + 4096;
             Walk w2 = x86_walk(c->cr3, next, 0, false);
             if (w2.ok)
@@ -2372,7 +2390,7 @@ again:;
             if (keeper != v)
                 mark_x_slot(keeper, rip, &w);
         }
-        if (c->req_r[3]) { // a straddling instruction: a change to the next page's mapping must invalidate this block as well
+        if (tr_f1) { // a straddling instruction: a change to the next page's mapping must invalidate this block as well
             u64 next = (rip & ~0xfffULL) + 4096;
             Walk w2 = x86_walk(c->cr3, next, 0, false);
             if (w2.ok)
@@ -2383,21 +2401,20 @@ again:;
         // The host read tables with nothing protecting them, and a frame's mark may have gone since. From here a store or remap finds this block, and anything earlier
         // shows now: look again, and if it moved or the frame needed marking again, what was translated may be stale.
         Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
-        bool moved = !now.ok || (now.gpa & ~0xfffULL) != (c->req_r[2] & ~1ULL);
-        if (c->req_r[3]) { // a block that runs onto the next page
+        bool moved = !now.ok || (now.gpa & ~0xfffULL) != (tr_f0 & ~1ULL);
+        if (tr_f1) { // a block that runs onto the next page
             Walk next = x86_walk(c->cr3, (rip & ~0xfffULL) + 4096, 16 | (c->cpl == 3 ? 4 : 0), false);
-            moved = moved || !next.ok || (next.gpa & ~0xfffULL) != (c->req_r[3] & ~1ULL);
+            moved = moved || !next.ok || (next.gpa & ~0xfffULL) != (tr_f1 & ~1ULL);
         }
         if (newly_code || moved) {
-            u64 r2 = c->req_r[2], r3 = c->req_r[3];
             mon_unlock();
             c->req_a[1] = KILL_STORE;
             c->req_a[2] = 4096u;
             c->req_a[3] = ~0u;
-            c->req_a[0] = r2 & ~1ULL;
+            c->req_a[0] = tr_f0 & ~1ULL;
             hostcall(HC_SMC);
-            if (r3 & 1) {
-                c->req_a[0] = r3 & ~1ULL;
+            if (tr_f1 & 1) {
+                c->req_a[0] = tr_f1 & ~1ULL;
                 c->req_a[2] = 4096u;
                 c->req_a[3] = ~0u;
                 hostcall(HC_SMC);
@@ -2412,7 +2429,7 @@ again:;
         }
     }
     mon_unlock();
-    return c->req_r[0];
+    return tr_arm;
 }
 
 // ---- Page-table writes ----
@@ -2546,13 +2563,11 @@ static void zap_table(u32 idx) {
 // A frame written many times with no walk through it in between has stopped being a page table (a freed one reused as data, say). Unshadow
 // it, or every store to it would trap for as long as the frame lives.
 #define PT_FLOOD_WRITES 64u
-#define PT_FLOOD_L0_BURST 16u
 #define PT_FLOOD_L1_ACTIVE 256u
 static inline u32 pt_flood_threshold(const ShadowDesc *d, bool nobody_home, bool is_wide_zero) {
+    (void)is_wide_zero;
     if (c->profile_mmu_observations || (c->keeper_inactive_guard && views[d->view].keeper))
         return PT_FLOOD_WRITES;
-    if (d->level == 0)
-        return is_wide_zero ? 0u : PT_FLOOD_L0_BURST;
     if (d->level == 1 && !nobody_home)
         return PT_FLOOD_L1_ACTIVE;
     return PT_FLOOD_WRITES;
@@ -4499,6 +4514,8 @@ static void handle_data_abort(bool lower) {
             u32 max_end = (u32)__atomic_load_n(&smc_max_chunk[fr], __ATOMIC_ACQUIRE) << 4;
 
             // Fast Path 1: End-append beyond max_translated_off (zero overlapping blocks on this page!).
+            // Never increment smc_hits or promote bump-allocated JIT pages to PI_HOT_SMC: existing blocks on this
+            // page are untouched and must stay at full Tier-1/Tier-2/DAG native speed with zero entry CRC overhead.
             if (cross_page_writer && known_range && max_end < 4080u && ea_off >= max_end && ea_off + slen <= 4096u) {
                 if (slen == 8u && !(base_gpa & 7ULL)) {
                     u64 v8;
@@ -4514,31 +4531,12 @@ static void handle_data_abort(bool lower) {
                         c->x[srn] += (u64)swb_delta;
                     c->elr += 4;
                 }
-                u8 h = smc_hits[fr];
-                if (h < 255u)
-                    smc_hits[fr] = ++h;
-                if (h >= 6u) {
-                    // Bulk user-mode JIT code emission onto a live code page: promote to PI_HOT_SMC (0 future traps).
-                    __atomic_fetch_or(&page_info[fr], (u8)PI_HOT_SMC, __ATOMIC_RELEASE);
-                    __atomic_fetch_and(&page_info[fr], (u8)~PI_CODE, __ATOMIC_RELEASE);
-                    c->req_a[0] = gpa;
-                    c->req_a[1] = KILL_STORE;
-                    c->req_a[2] = 4096u;
-                    c->req_a[3] = ~0u;
-                    c->stat_smc++;
-                    t2_sync_on_trap();
-                    hostcall(HC_SMC);
-                    fex_unspill_state();
-                    reset_all_return_stacks();
-                    shadow_install(v, far, &w, true);
-                    tlbi_va(view_asid(c->view), far);
-                }
                 mon_unlock();
                 return;
             }
 
-            // Fast Path 2: Cross-page Hot-SMC JIT page promotion (hits >= 3).
-            if (cross_page_writer && smc_hits[fr] >= 3u) {
+            // Fast Path 2: Cross-page Hot-SMC JIT page promotion (only after >= 24 real in-place code overwrites).
+            if (cross_page_writer && smc_hits[fr] >= 24u) {
                 __atomic_fetch_or(&page_info[fr], (u8)PI_HOT_SMC, __ATOMIC_RELEASE);
                 __atomic_fetch_and(&page_info[fr], (u8)~PI_CODE, __ATOMIC_RELEASE);
                 c->req_a[0] = gpa;
@@ -5131,6 +5129,7 @@ static void mxcsr_apply(u32 v);
 
 // The host may have run instructions: anything the monitor derives from x86 state is stale.
 static void host_resync(void) {
+    u64 entry = c->req_r[0];
     mxcsr_apply(c->resume_mxcsr);
     fp_trap_sync();
     if (c->compat) // TCG leaves the top halves as it found them
@@ -5145,7 +5144,7 @@ static void host_resync(void) {
         code_cache_reset = true;
         reset_all_return_stacks();
     }
-    c->elr = translate_here(c->req_r[0], 0, 0, false);
+    c->elr = translate_here(entry, 0, 0, false);
 }
 
 static void sync_host_irq(bool can_acknowledge) {
@@ -7730,6 +7729,8 @@ void mon_fiq(void) {
 
 // Set by the host once: runs first, on the initial entry.
 void mon_init(void) {
+    // Capture entry RIP before view_find()/mon_lock() can issue any hostcall (e.g. HC_YIELD / HC_VIEW_DROP).
+    u64 entry = c->req_a[0];
     zap_why = KILL_RECLAIM;
     c->irq_shadow_rip = ~0ULL;
     WSR(cntkctl_el1, 2); // EL0VCTEN: rdtsc in translated code reads the virtual counter
@@ -7765,7 +7766,6 @@ void mon_init(void) {
     if (!c->hybrid && !c->fcw)
         c->fcw = 0x37F;
     fp_trap_sync();
-    u64 entry = c->req_a[0];
     c->elr = translate_here(entry, 0, 0, false);
     exit_check(false, false);
     mon_enter_guest();

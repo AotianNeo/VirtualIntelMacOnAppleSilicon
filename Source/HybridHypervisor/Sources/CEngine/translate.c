@@ -235,9 +235,9 @@ static inline bool pic_has_capacity(int part) {
     return __atomic_load_n(&pic_linear_next[1], __ATOMIC_RELAXED) + 64U < PIC_TABLE_ENTRIES;
 }
 
-// Strict capacity gating for polymorphic 2..4-way inline PIC (P2 #12):
-//   OP_CALLI (call reg / call [reg+off]): 4-way when <60% full, 2-way at 60..85%, else 0 (inline L1).
-//   OP_JMPI  (jmp [reg+off] non-indexed): 2-way when <75% full, else 0 (inline L1).
+// Strict capacity gating for polymorphic 2-way inline PIC (P2 #12):
+//   OP_CALLI (call reg / call [reg+off]): 2-way when <60% full, else 0 (inline L1).
+//   OP_JMPI  (jmp [reg+off] non-indexed): 2-way when <50% full, else 0 (inline L1).
 static inline u8 pic_poly_ways(int part, bool is_call) {
     if (!pic_table)
         return 0;
@@ -262,14 +262,9 @@ static inline u8 pic_poly_ways(int part, bool is_call) {
         return 0;
     u32 used = cur > base ? (cur - base) : 0U;
     u32 cap = limit - base;
-    if (is_call) {
-        if (used * 100U < cap * 60U)
-            return 4U;
-        if (used * 100U < cap * 85U)
-            return 2U;
-        return 0U;
-    }
-    return (used * 100U < cap * 75U) ? 2U : 0U;
+    if (is_call)
+        return (used * 100U < cap * 60U) ? 2U : 0U;
+    return (used * 100U < cap * 50U) ? 2U : 0U;
 }
 
 static u32 pic_slot_alloc_n(int part, u32 alloc_slot, u8 ways) {
@@ -396,6 +391,7 @@ typedef struct {
     u8 cpl;
     u8 p0_slot;
     bool t2_has_loop;
+    bool hot_smc;
     u16 read_off, read_bytes; // what translating it read of its frame, a copy of which is at read_copy. 0 bytes: never reused
     u32 read_copy;
     u32 first_word; // its entry word, which a kill overwrites
@@ -1576,7 +1572,9 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     if (hb->compat != tr_compat) return reuse_rejected(TR_REUSE_COMPAT);
     if (!fetch_walk(rip, &gpa)) return reuse_rejected(TR_REUSE_FETCH);
     if ((gpa & ~0xfffULL) != hb->frame[0]) return reuse_rejected(TR_REUSE_FRAME);
-    if (frame_is_hot_smc(hb->frame[0]) || (hb->frame[1] != ~0ULL && frame_is_hot_smc(hb->frame[1])))
+    bool want_hot = frame_allows_hot_smc(hb->frame[0], cpl, tr_compat) ||
+                    (hb->frame[1] != ~0ULL && frame_allows_hot_smc(hb->frame[1], cpl, tr_compat));
+    if (hb->hot_smc != want_hot)
         return reuse_rejected(TR_REUSE_FRAME);
     if (hb->t2_has_loop && hb->t2_patch_word != hb->entry_word)
         return reuse_rejected(TR_REUSE_SMP_ENTRY);
@@ -4518,11 +4516,19 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             break;
         }
         if (hot_smc) {
-            // Keep hot-SMC blocks single-page, <=240B, and ending at calls or backward branches so every call return / loop re-verifies guest bytes.
+            // Keep hot-SMC blocks single-page, <=240B, and ending at calls, backward branches, or any memory-writing
+            // instruction so every call return, loop iteration, and same-block self-modifying store re-verifies guest bytes.
             if (pc - rip >= 240ULL)
                 break;
             if (in->op == OP_CALL || in->op == OP_CALLI ||
                 ((in->op == OP_JCC || in->op == OP_JRCXZ) && in->target < in->next))
+                break;
+            bool may_store = (in->op == OP_STRING && (in->sub == 0 || in->sub == 2)) ||
+                             (in->memop && (!in->to_reg || in->op == OP_XCHG || in->op == OP_CMPXCHG ||
+                                            in->op == OP_CMPXCHG8B || in->op == OP_XADD ||
+                                            in->op == OP_X87 || in->op == OP_SSE ||
+                                            (in->op == OP_EXT && in->ext.op_type[0] == EXT_OP_MEM)));
+            if (may_store)
                 break;
         }
         if (!single && t2_enabled() && (in->op == OP_JCC || in->op == OP_JRCXZ) &&
@@ -5363,6 +5369,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     hb->compat = tr_compat;
     hb->first_word = *start;
     hb->t2_has_loop = t2_head_i >= 0;
+    hb->hot_smc = any_hot_smc;
     hb->t2_patch_word = t2_patch_word;
     hb->on_frame = hb->on_page = hb->on_view = true;
     if (!single)

@@ -32,7 +32,7 @@
 #define T2_MAX_BAIL 16
 #define T2_WINDOW_MS 2000ULL
 #define T2_OLD_WINDOW_MS 400ULL
-#define T2_POLL_US 4000U
+#define T2_POLL_US 10000U
 #define T2_OLD_POLL_US 15000U
 
 enum { T2_IDLE = 0, T2_COMPILING = 1, T2_PROMOTED = 2, T2_REJECTED = 3, T2_DEAD = 4 };
@@ -2487,7 +2487,7 @@ static void *t2_worker_main(void *arg) {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     struct timespec ts = {0, (long)(t2_old_promo ? T2_OLD_POLL_US : T2_POLL_US) * 1000L};
     const u64 win_ms = t2_old_promo ? T2_OLD_WINDOW_MS : T2_WINDOW_MS;
-    const int batch_max = t2_old_promo ? 4 : 16;
+    const int batch_max = t2_old_promo ? 4 : 8;
 
     while (!__atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE)) {
         nanosleep(&ts, NULL);
@@ -2611,7 +2611,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
         atexit(t2_print_summary);
         t2_summary_registered = true;
     }
-    t2_hit_thresh = t2_old_promo ? 4U : 2U;
+    t2_hit_thresh = t2_old_promo ? 4U : 3U;
     if (thresh && thresh[0]) {
         int v = atoi(thresh);
         if (v >= 1 && v <= 1000)
