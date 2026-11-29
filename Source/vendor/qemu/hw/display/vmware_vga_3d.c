@@ -6428,18 +6428,34 @@ static bool vmsvga3d_draw_vertex_surfaces_valid(
 }
 
 
-static uint32_t vmsvga3d_build_vertex_decls(VMSVGA3DContext *context,
-                                            SVGA3dVertexDecl *decls)
+static uint32_t vmsvga3d_build_vertex_decls(
+    VMSVGA3DContext *context, SVGA3dVertexDecl *decls,
+    SVGA3dVertexDivisor *divisors, uint32_t *divisor_count_out)
 {
     uint32_t i;
+    uint32_t decl_count;
+    uint32_t max_streams;
+    uint32_t max_divisors;
+    bool has_nonzero_divisor = false;
+
+    if (divisor_count_out != NULL) {
+        *divisor_count_out = 0;
+    }
 
     if (context == NULL) {
         return 0;
     }
 
-    for (i = 0; i < MIN(context->num_vertex_decls,
-                       SVGA3D_MAX_VERTEX_ARRAYS); i++) {
+    decl_count = MIN(context->num_vertex_decls,
+                     (uint32_t)SVGA3D_MAX_VERTEX_ARRAYS);
+    max_streams = MIN(context->num_vertex_streams,
+                      (uint32_t)SVGA3D_MAX_VERTEX_ARRAYS);
+    max_divisors = MIN(context->num_vertex_divisors,
+                       (uint32_t)SVGA3D_MAX_VERTEX_ARRAYS);
+
+    for (i = 0; i < decl_count; i++) {
         SVGA3dVertexElement *element = &context->vertex_decls[i];
+        uint32_t stream_idx;
 
         memset(&decls[i], 0, sizeof(decls[i]));
         decls[i].identity.type = element->type;
@@ -6447,10 +6463,21 @@ static uint32_t vmsvga3d_build_vertex_decls(VMSVGA3DContext *context,
         decls[i].identity.usage = element->usage;
         decls[i].identity.usageIndex = element->usageIndex;
 
-        if (element->stream < MIN(context->num_vertex_streams,
-                                      SVGA3D_MAX_VERTEX_ARRAYS)) {
+        /*
+         * Per svga3d_cmd.h (SVGA3D_VERTEX_ELEMENT_RESPECT_STREAM):
+         * bit 7 set   -> low 7 bits select vertex_streams[stream_idx].
+         * bit 7 clear -> ignore element->stream and use element index i.
+         */
+        if (element->stream & SVGA3D_VERTEX_ELEMENT_RESPECT_STREAM) {
+            stream_idx =
+                element->stream & ~SVGA3D_VERTEX_ELEMENT_RESPECT_STREAM;
+        } else {
+            stream_idx = i;
+        }
+
+        if (stream_idx < max_streams) {
             SVGA3dVertexStream *stream =
-                &context->vertex_streams[element->stream];
+                &context->vertex_streams[stream_idx];
 
             decls[i].array.surfaceId = stream->sid;
             decls[i].array.offset = stream->offset + element->streamOffset;
@@ -6458,22 +6485,40 @@ static uint32_t vmsvga3d_build_vertex_decls(VMSVGA3DContext *context,
         } else {
             decls[i].array.surfaceId = SVGA3D_INVALID_ID;
         }
+
+        if (divisors != NULL) {
+            if (stream_idx < max_divisors) {
+                divisors[i] = context->vertex_divisors[stream_idx];
+                if (divisors[i].value != 0) {
+                    has_nonzero_divisor = true;
+                }
+            } else {
+                divisors[i].value = 0;
+            }
+        }
     }
 
-    return context->num_vertex_decls;
+    if (divisor_count_out != NULL && has_nonzero_divisor) {
+        *divisor_count_out = decl_count;
+    }
+
+    return decl_count;
 }
 
 static bool vmsvga3d_handle_draw(struct vmsvga_state_s *s,
                                   uint32_t cmd, int32_t *len,
                                   uint32_t fifo_start)
 {
+    int64_t t0 = g_get_monotonic_time();
     SVGA3dCmdDraw *body;
     SVGA3dVertexDecl decls[SVGA3D_MAX_VERTEX_ARRAYS];
+    SVGA3dVertexDivisor divisors[SVGA3D_MAX_VERTEX_ARRAYS];
     SVGA3dPrimitiveRange range;
     VMSVGA3DContext *context;
     void *payload;
     uint32_t size;
     uint32_t numDecls;
+    uint32_t divisor_count = 0;
 
     (void)cmd;
     if (!vmsvga3d_fifo_read_payload(s, len, fifo_start, &payload, &size)) {
@@ -6485,7 +6530,10 @@ static bool vmsvga3d_handle_draw(struct vmsvga_state_s *s,
         context = vmsvga3d_context(s, body->cid);
 
         if (context != NULL) {
-            numDecls = vmsvga3d_build_vertex_decls(context, decls);
+            s->perf.d3d9_draw_calls++;
+            s->perf.d3d9_draw_ranges++;
+            numDecls = vmsvga3d_build_vertex_decls(context, decls, divisors,
+                                                   &divisor_count);
 
             memset(&range, 0, sizeof(range));
             range.primType = body->primitiveType;
@@ -6493,15 +6541,33 @@ static bool vmsvga3d_handle_draw(struct vmsvga_state_s *s,
             range.indexArray.surfaceId = SVGA3D_INVALID_ID;
             range.indexBias = body->startVertexLocation;
 
-            if (vmsvga3d_state_draw_primitives(
+            if (!vmsvga3d_state_draw_primitives(
                     s, body->cid, numDecls, decls, 1, &range,
-                    context->num_vertex_divisors, context->vertex_divisors)) {
+                    divisor_count, divisor_count != 0 ? divisors : NULL)) {
+                static unsigned long draw_state_fail;
+                if (++draw_state_fail <= 50 || draw_state_fail % 500 == 0) {
+                    fprintf(stderr,
+                            "VMVGA-DRAW-DROP n=%lu cid=%u cmd=DRAW stage=state "
+                            "decls=%u streams=%u divs=%u\n",
+                            draw_state_fail, body->cid, numDecls,
+                            context->num_vertex_streams, divisor_count);
+                }
+            } else {
+                VMSVGA3DD3D9AccelResult dr;
+
                 vmsvga3d_screen_target_prepare_d3d9_draw_live(s, body->cid);
-                if (vmsvga3d_d3d9_runtime_draw_primitives(
-                        s, body->cid, numDecls, decls, 1, &range,
-                        context->num_vertex_divisors,
-                        context->vertex_divisors) ==
-                    VMSVGA3D_D3D9_ACCEL_COMPLETE) {
+                dr = vmsvga3d_d3d9_runtime_draw_primitives(
+                    s, body->cid, numDecls, decls, 1, &range,
+                    divisor_count, divisor_count != 0 ? divisors : NULL);
+                if (dr != VMSVGA3D_D3D9_ACCEL_COMPLETE) {
+                    static unsigned long draw_run_fail;
+                    if (++draw_run_fail <= 50 || draw_run_fail % 500 == 0) {
+                        fprintf(stderr,
+                                "VMVGA-DRAW-DROP n=%lu cid=%u cmd=DRAW "
+                                "stage=d3d9 result=%d\n",
+                                draw_run_fail, body->cid, (int)dr);
+                    }
+                } else {
                     vmsvga3d_screen_target_note_d3d9_draw_live(s, body->cid);
                     if (VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D)) {
                         vmsvga3d_trace_vgpu9_render_target_write(
@@ -6512,6 +6578,8 @@ static bool vmsvga3d_handle_draw(struct vmsvga_state_s *s,
         }
     }
 
+    s->perf.prof2d_draw++;
+    s->perf.prof2d_draw_us += (uint64_t)(g_get_monotonic_time() - t0);
     vmsvga3d_fifo_release_payload(s, payload);
     return true;
 }
@@ -6520,13 +6588,16 @@ static bool vmsvga3d_handle_draw_indexed(struct vmsvga_state_s *s,
                                           uint32_t cmd, int32_t *len,
                                           uint32_t fifo_start)
 {
+    int64_t t0 = g_get_monotonic_time();
     SVGA3dCmdDrawIndexed *body;
     SVGA3dVertexDecl decls[SVGA3D_MAX_VERTEX_ARRAYS];
+    SVGA3dVertexDivisor divisors[SVGA3D_MAX_VERTEX_ARRAYS];
     SVGA3dPrimitiveRange range;
     VMSVGA3DContext *context;
     void *payload;
     uint32_t size;
     uint32_t numDecls;
+    uint32_t divisor_count = 0;
 
     (void)cmd;
     if (!vmsvga3d_fifo_read_payload(s, len, fifo_start, &payload, &size)) {
@@ -6538,7 +6609,10 @@ static bool vmsvga3d_handle_draw_indexed(struct vmsvga_state_s *s,
         context = vmsvga3d_context(s, body->cid);
 
         if (context != NULL) {
-            numDecls = vmsvga3d_build_vertex_decls(context, decls);
+            s->perf.d3d9_draw_calls++;
+            s->perf.d3d9_draw_ranges++;
+            numDecls = vmsvga3d_build_vertex_decls(context, decls, divisors,
+                                                   &divisor_count);
 
             memset(&range, 0, sizeof(range));
             range.primType = body->primitiveType;
@@ -6549,15 +6623,33 @@ static bool vmsvga3d_handle_draw_indexed(struct vmsvga_state_s *s,
             range.indexWidth = body->indexBufferStride;
             range.indexBias = body->baseVertexLocation;
 
-            if (vmsvga3d_state_draw_primitives(
+            if (!vmsvga3d_state_draw_primitives(
                     s, body->cid, numDecls, decls, 1, &range,
-                    context->num_vertex_divisors, context->vertex_divisors)) {
+                    divisor_count, divisor_count != 0 ? divisors : NULL)) {
+                static unsigned long drawi_state_fail;
+                if (++drawi_state_fail <= 50 || drawi_state_fail % 500 == 0) {
+                    fprintf(stderr,
+                            "VMVGA-DRAW-DROP n=%lu cid=%u cmd=DRAW_INDEXED "
+                            "stage=state decls=%u streams=%u divs=%u\n",
+                            drawi_state_fail, body->cid, numDecls,
+                            context->num_vertex_streams, divisor_count);
+                }
+            } else {
+                VMSVGA3DD3D9AccelResult dr;
+
                 vmsvga3d_screen_target_prepare_d3d9_draw_live(s, body->cid);
-                if (vmsvga3d_d3d9_runtime_draw_primitives(
-                        s, body->cid, numDecls, decls, 1, &range,
-                        context->num_vertex_divisors,
-                        context->vertex_divisors) ==
-                    VMSVGA3D_D3D9_ACCEL_COMPLETE) {
+                dr = vmsvga3d_d3d9_runtime_draw_primitives(
+                    s, body->cid, numDecls, decls, 1, &range,
+                    divisor_count, divisor_count != 0 ? divisors : NULL);
+                if (dr != VMSVGA3D_D3D9_ACCEL_COMPLETE) {
+                    static unsigned long drawi_run_fail;
+                    if (++drawi_run_fail <= 50 || drawi_run_fail % 500 == 0) {
+                        fprintf(stderr,
+                                "VMVGA-DRAW-DROP n=%lu cid=%u cmd=DRAW_INDEXED "
+                                "stage=d3d9 result=%d\n",
+                                drawi_run_fail, body->cid, (int)dr);
+                    }
+                } else {
                     vmsvga3d_screen_target_note_d3d9_draw_live(s, body->cid);
                     if (VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D)) {
                         vmsvga3d_trace_vgpu9_render_target_write(
@@ -6568,6 +6660,8 @@ static bool vmsvga3d_handle_draw_indexed(struct vmsvga_state_s *s,
         }
     }
 
+    s->perf.prof2d_draw++;
+    s->perf.prof2d_draw_us += (uint64_t)(g_get_monotonic_time() - t0);
     vmsvga3d_fifo_release_payload(s, payload);
     return true;
 }

@@ -1524,7 +1524,10 @@ bool vmsvga3d_d3d9_vertex_layout(
             uint32_t new_min;
             uint32_t new_max;
 
-            if (decls[end].array.surfaceId != sid) {
+            if (decls[end].array.surfaceId != sid ||
+                decls[end].array.stride != stride ||
+                (divisor_count != 0 &&
+                 divisors[end].value != divisors[current].value)) {
                 break;
             }
             offset = decls[end].array.offset;
