@@ -41,7 +41,15 @@
 #include "qemu/lockable.h"
 #include "qemu/seqlock.h"
 #include "qemu/main-loop.h"
+#include "qemu/host-utils.h"
+#include "hw/intc/kvm_irqcount.h"
 #include "trace.h"
+
+#define HPET_MAX_MISSED_TICKS     64u
+#define HPET_MAX_CONSEC_COALESCED 16u
+#define HPET_SLEW_MIN_PERIOD_NS   400000ULL     /* 0.4 ms */
+#define HPET_SLEW_MAX_PERIOD_NS   100000000ULL  /* 100 ms */
+#define HPET_SLEW_MIN_SPACING_NS  250000ULL     /* 0.25 ms */
 
 struct hpet_fw_config hpet_fw_cfg = {.count = UINT8_MAX};
 
@@ -53,6 +61,7 @@ struct HPETState;
 typedef struct HPETTimer {  /* timers */
     uint8_t tn;             /*timer number*/
     QEMUTimer *qemu_timer;
+    QEMUTimer *slew_timer;  /* periodic lost-tick catch-up timer */
     struct HPETState *state;
     /* Memory-mapped, software visible timer registers */
     uint64_t config;        /* configuration/cap */
@@ -65,6 +74,9 @@ typedef struct HPETTimer {  /* timers */
                              * mode. Next pop will be actual timer expiration.
                              */
     uint64_t last;          /* last value armed, to avoid timer storms */
+    uint32_t missed_ticks;  /* lost periodic ticks awaiting catch-up slew */
+    uint32_t consec_coalesced; /* consecutive coalesced/masked deliveries */
+    bool irq_ever_delivered;   /* true once APIC accepted an IRQ for timer */
 } HPETTimer;
 
 struct HPETState {
@@ -371,6 +383,93 @@ static void hpet_arm(HPETTimer *t, uint64_t tick)
     timer_mod(t->qemu_timer, ns);
 }
 
+static bool hpet_slew_enabled(void)
+{
+    static int cached = -1;
+    if (unlikely(cached < 0)) {
+        const char *env = getenv("QEMU_HPET_SLEW");
+        cached = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static bool hpet_can_slew(HPETTimer *t)
+{
+    uint64_t period_ns;
+
+    if (!hpet_slew_enabled()) {
+        return false;
+    }
+    if (!timer_is_periodic(t) || !timer_enabled(t) ||
+        (t->config & HPET_TN_TYPE_LEVEL) || t->period == 0) {
+        return false;
+    }
+    period_ns = ticks_to_ns(t->period);
+    return period_ns >= HPET_SLEW_MIN_PERIOD_NS &&
+           period_ns <= HPET_SLEW_MAX_PERIOD_NS;
+}
+
+static void hpet_slew_clear(HPETTimer *t)
+{
+    qatomic_set(&t->missed_ticks, 0);
+    qatomic_set(&t->consec_coalesced, 0);
+    if (t->slew_timer) {
+        timer_del(t->slew_timer);
+    }
+}
+
+static void hpet_slew_arm(HPETTimer *t, bool backoff)
+{
+    uint32_t missed = qatomic_read(&t->missed_ticks);
+    uint64_t period_ns, delay_ns;
+
+    if (missed == 0 || !hpet_can_slew(t) || !hpet_enabled(t->state)) {
+        if (t->slew_timer) {
+            timer_del(t->slew_timer);
+        }
+        return;
+    }
+
+    period_ns = ticks_to_ns(t->period);
+    if (backoff) {
+        delay_ns = period_ns;
+    } else {
+        uint32_t div = MIN(missed, 3u) + 1u;
+        delay_ns = MAX(period_ns / div, HPET_SLEW_MIN_SPACING_NS);
+    }
+    timer_mod(t->slew_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
+}
+
+static void hpet_slew_timer(void *opaque)
+{
+    HPETTimer *t = opaque;
+    uint32_t missed = qatomic_read(&t->missed_ticks);
+
+    if (missed == 0 || !hpet_can_slew(t) || !hpet_enabled(t->state)) {
+        qatomic_set(&t->missed_ticks, 0);
+        return;
+    }
+
+    kvm_reset_irq_delivered();
+    update_irq(t, 1);
+    if (kvm_get_irq_delivered() > 0) {
+        qatomic_set(&t->consec_coalesced, 0);
+        missed--;
+        qatomic_set(&t->missed_ticks, missed);
+        if (missed > 0) {
+            hpet_slew_arm(t, false);
+        }
+    } else {
+        uint32_t cc = qatomic_read(&t->consec_coalesced) + 1;
+        qatomic_set(&t->consec_coalesced, cc);
+        if (cc >= HPET_MAX_CONSEC_COALESCED) {
+            qatomic_set(&t->missed_ticks, 0);
+            return;
+        }
+        hpet_slew_arm(t, true);
+    }
+}
+
 /*
  * timer expiration callback
  */
@@ -379,11 +478,18 @@ static void hpet_timer(void *opaque)
     HPETTimer *t = opaque;
     uint64_t period = t->period;
     uint64_t cur_tick = hpet_get_ticks(t->state);
+    bool slew = hpet_can_slew(t);
 
     if (timer_is_periodic(t) && period != 0) {
         if (!hpet_time_after(t->cmp64, cur_tick)) {
             uint64_t skip = (uint64_t)(cur_tick - t->cmp64) / period + 1;
             t->cmp64 += skip * period;
+            if (slew && skip > 1 && qatomic_read(&t->irq_ever_delivered)) {
+                uint32_t cur_m = qatomic_read(&t->missed_ticks);
+                uint64_t next_m = (uint64_t)cur_m + (skip - 1);
+                qatomic_set(&t->missed_ticks,
+                            (uint32_t)MIN(next_m, HPET_MAX_MISSED_TICKS));
+            }
         }
         if (t->config & HPET_TN_32BIT) {
             t->cmp = (uint32_t)t->cmp64;
@@ -395,7 +501,32 @@ static void hpet_timer(void *opaque)
         t->wrap_flag = 0;
         hpet_arm(t, t->cmp64);
     }
-    update_irq(t, 1);
+
+    if (slew && hpet_enabled(t->state)) {
+        kvm_reset_irq_delivered();
+        update_irq(t, 1);
+        if (kvm_get_irq_delivered() > 0) {
+            qatomic_set(&t->irq_ever_delivered, true);
+            qatomic_set(&t->consec_coalesced, 0);
+        } else if (qatomic_read(&t->irq_ever_delivered)) {
+            uint32_t cc = qatomic_read(&t->consec_coalesced) + 1;
+            qatomic_set(&t->consec_coalesced, cc);
+            if (cc >= HPET_MAX_CONSEC_COALESCED) {
+                hpet_slew_clear(t);
+                return;
+            }
+            uint32_t cur_m = qatomic_read(&t->missed_ticks);
+            if (cur_m < HPET_MAX_MISSED_TICKS) {
+                qatomic_set(&t->missed_ticks, cur_m + 1);
+            }
+        }
+        if (qatomic_read(&t->missed_ticks) > 0 &&
+            t->slew_timer && !timer_pending(t->slew_timer)) {
+            hpet_slew_arm(t, false);
+        }
+    } else {
+        update_irq(t, 1);
+    }
 }
 
 static void hpet_set_timer(HPETTimer *t)
@@ -422,6 +553,7 @@ static void hpet_del_timer(HPETTimer *t)
 {
     HPETState *s = t->state;
     timer_del(t->qemu_timer);
+    hpet_slew_clear(t);
 
     if (s->isr & (1 << t->tn)) {
         /* For level-triggered interrupt, this leaves ISR set but lowers irq.  */
@@ -597,6 +729,10 @@ static void hpet_ram_write(void *opaque, hwaddr addr,
                 update_irq(timer, 0);
             }
             timer->config = new_val;
+            if (!timer_is_periodic(timer) || !timer_enabled(timer) ||
+                (timer->config & HPET_TN_TYPE_LEVEL)) {
+                hpet_slew_clear(timer);
+            }
             if (activating_bit(old_val, new_val, HPET_TN_ENABLE)
                 && (s->isr & (1 << timer_id))) {
                 update_irq(timer, 1);
@@ -634,7 +770,19 @@ static void hpet_ram_write(void *opaque, hwaddr addr,
              */
             if (timer_is_periodic(timer)
                 && (!(timer->config & HPET_TN_SETVAL) || !hpet_enabled(s))) {
+                uint64_t old_period = timer->period;
                 timer->period = deposit64(timer->period, shift, len, value);
+                if (!hpet_can_slew(timer)) {
+                    hpet_slew_clear(timer);
+                } else if (old_period != 0 && timer->period != 0 &&
+                           old_period != timer->period) {
+                    uint32_t m = qatomic_read(&timer->missed_ticks);
+                    if (m > 0) {
+                        uint64_t scaled = muldiv64(m, old_period, timer->period);
+                        qatomic_set(&timer->missed_ticks,
+                                    (uint32_t)MIN(scaled, HPET_MAX_MISSED_TICKS));
+                    }
+                }
             }
             timer->config &= ~HPET_TN_SETVAL;
             if (hpet_enabled(s)) {
@@ -685,6 +833,7 @@ static void hpet_reset(DeviceState *d)
         timer->config |=  (uint64_t)s->intcap << 32;
         timer->period = 0ULL;
         timer->wrap_flag = 0;
+        qatomic_set(&timer->irq_ever_delivered, false);
     }
 
     qemu_set_irq(s->pit_enabled, 1);
@@ -764,6 +913,7 @@ static void hpet_realize(DeviceState *dev, Error **errp)
     for (i = 0; i < HPET_MAX_TIMERS; i++) {
         timer = &s->timer[i];
         timer->qemu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, hpet_timer, timer);
+        timer->slew_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, hpet_slew_timer, timer);
         timer->tn = i;
         timer->state = s;
     }

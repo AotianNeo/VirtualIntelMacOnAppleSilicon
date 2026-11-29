@@ -38,6 +38,8 @@
 
 #ifdef CONFIG_PPOLL
 #include <poll.h>
+#elif defined(__APPLE__)
+#include <sys/select.h>
 #endif
 
 #ifdef CONFIG_PRCTL_PR_SET_TIMERSLACK
@@ -342,6 +344,77 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
         ts.tv_nsec = timeout % 1000000000LL;
         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
     }
+#elif defined(__APPLE__)
+    /*
+     * macOS lacks ppoll(), and qemu_timeout_ns_to_ms() rounds sub-ms timeouts
+     * up to 1 ms via DIV_ROUND_UP(). For high-resolution periodic guest timers
+     * (e.g. Windows timeBeginPeriod(1) 1 ms HPET ticks), rounding remaining
+     * sub-ms deadlines up to 1 ms causes cumulative phase drift (~1.25 ms per
+     * 1 ms tick) and periodic tick loss. Use pselect() with nanosecond
+     * precision for short timeouts (< 50 ms) when all watched fds fit in
+     * fd_set, then delegate ready fds to non-blocking g_poll(fds, nfds, 0) for
+     * exact POLL* revents semantics.
+     */
+    if (timeout > 0 && timeout < 50 * SCALE_MS) {
+        fd_set rfds, wfds, efds;
+        int maxfd = -1;
+        bool can_pselect = true;
+        guint i;
+
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+
+        for (i = 0; i < nfds; i++) {
+            int fd = fds[i].fd;
+            gushort ev = fds[i].events;
+
+            if (fd < 0) {
+                continue;
+            }
+            if (fd >= FD_SETSIZE ||
+                !(ev & (G_IO_IN | G_IO_OUT | G_IO_PRI))) {
+                can_pselect = false;
+                break;
+            }
+            if (ev & G_IO_IN) {
+                FD_SET(fd, &rfds);
+            }
+            if (ev & G_IO_OUT) {
+                FD_SET(fd, &wfds);
+            }
+            if (ev & G_IO_PRI) {
+                FD_SET(fd, &efds);
+            }
+            if (fd > maxfd) {
+                maxfd = fd;
+            }
+        }
+
+        if (can_pselect) {
+            struct timespec ts;
+            int ret;
+
+            ts.tv_sec = 0;
+            ts.tv_nsec = (long)timeout;
+            ret = pselect(maxfd + 1,
+                          maxfd >= 0 ? &rfds : NULL,
+                          maxfd >= 0 ? &wfds : NULL,
+                          maxfd >= 0 ? &efds : NULL,
+                          &ts, NULL);
+            if (ret == 0) {
+                for (i = 0; i < nfds; i++) {
+                    fds[i].revents = 0;
+                }
+                return 0;
+            }
+            if (ret > 0 || (ret < 0 && errno == EBADF)) {
+                return g_poll(fds, nfds, 0);
+            }
+            return ret;
+        }
+    }
+    return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
 #else
     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
 #endif
