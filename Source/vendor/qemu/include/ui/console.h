@@ -465,6 +465,18 @@ void vnc_cleanup(void);
 int udmabuf_fd(void);
 #endif
 
+/* Optional qemu-vdagent bridge (file drag-and-drop & dynamic monitor resize). */
+typedef struct QemuVDAgentOps {
+    int (*send_file)(const char *path);
+    int (*set_monitors_config)(uint32_t width, uint32_t height);
+    bool (*monitors_config_supported)(void);
+} QemuVDAgentOps;
+
+void qemu_vdagent_register_ops(const QemuVDAgentOps *ops);
+int qemu_vdagent_send_file(const char *path);
+int qemu_vdagent_set_monitors_config(uint32_t width, uint32_t height);
+bool qemu_vdagent_monitors_config_supported(void);
+
 /* util.c */
 bool qemu_console_fill_device_address(QemuConsole *con,
                                       char *device_address,

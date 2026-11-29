@@ -1546,3 +1546,34 @@ void qemu_display_help(void)
            "For a short list of the suboptions for each display, see the "
            "top-level -help output; more detail is in the documentation.\n");
 }
+
+static const QemuVDAgentOps *qemu_vdagent_ops;
+
+void qemu_vdagent_register_ops(const QemuVDAgentOps *ops)
+{
+    qemu_vdagent_ops = ops;
+}
+
+int qemu_vdagent_send_file(const char *path)
+{
+    if (!qemu_vdagent_ops || !qemu_vdagent_ops->send_file) {
+        return -ENOTSUP;
+    }
+    return qemu_vdagent_ops->send_file(path);
+}
+
+int qemu_vdagent_set_monitors_config(uint32_t width, uint32_t height)
+{
+    if (!qemu_vdagent_ops || !qemu_vdagent_ops->set_monitors_config) {
+        return -ENOTSUP;
+    }
+    return qemu_vdagent_ops->set_monitors_config(width, height);
+}
+
+bool qemu_vdagent_monitors_config_supported(void)
+{
+    if (!qemu_vdagent_ops || !qemu_vdagent_ops->monitors_config_supported) {
+        return false;
+    }
+    return qemu_vdagent_ops->monitors_config_supported();
+}

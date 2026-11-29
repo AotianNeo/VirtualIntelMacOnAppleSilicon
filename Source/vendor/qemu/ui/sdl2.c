@@ -26,6 +26,7 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "qemu/cutils.h"
+#include "qemu/timer.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "ui/sdl2.h"
@@ -37,6 +38,9 @@
 
 #ifdef CONFIG_X11
 #include <X11/Xlib.h>
+#endif
+#ifdef CONFIG_DARWIN
+#include <pthread.h>
 #endif
 
 static int sdl2_num_outputs;
@@ -57,6 +61,11 @@ static bool guest_cursor;
 static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
 static Notifier mouse_mode_notifier;
+#ifdef CONFIG_DARWIN
+static bool mouse_mode_change_pending;
+static bool cursor_define_pending;
+static QEMUCursor *pending_guest_cursor;
+#endif
 
 #define SDL2_REFRESH_INTERVAL_BUSY 10
 #define SDL2_MAX_IDLE_COUNT (2 * GUI_REFRESH_INTERVAL_DEFAULT \
@@ -68,6 +77,12 @@ static Notifier mouse_mode_notifier;
 #endif
 
 static void sdl_update_caption(struct sdl2_console *scon);
+#ifdef CONFIG_DARWIN
+static void sdl_mouse_warp(DisplayChangeListener *dcl,
+                           int x, int y, bool on);
+static void sdl_mouse_define(DisplayChangeListener *dcl,
+                             QEMUCursor *c);
+#endif
 
 static struct sdl2_console *get_scon_from_window(uint32_t window_id)
 {
@@ -136,6 +151,15 @@ void sdl2_window_create(struct sdl2_console *scon)
         scon->real_renderer = SDL_CreateRenderer(scon->real_window, -1, 0);
     }
 
+    if (scon->real_window) {
+        int ww = 0, wh = 0;
+        SDL_GetWindowSize(scon->real_window, &ww, &wh);
+        scon->programmatic_resize_w = ww;
+        scon->programmatic_resize_h = wh;
+        scon->programmatic_resize_until_ms =
+            qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 1000;
+    }
+
     sdl_update_caption(scon);
 }
 
@@ -159,13 +183,202 @@ void sdl2_window_destroy(struct sdl2_console *scon)
 
 void sdl2_window_resize(struct sdl2_console *scon)
 {
-    if (!scon->real_window) {
+    int target_w, target_h, ww = 0, wh = 0, disp;
+    uint32_t win_flags;
+    SDL_Rect usable;
+
+    if (!scon->real_window || !scon->surface) {
+        return;
+    }
+    /*
+     * Once the user manually resizes/maximizes/fullscreens the window, let
+     * the guest follow the host view instead of fighting back with window
+     * size changes (prevents HiDPI resize loops and jitter).
+     */
+    win_flags = SDL_GetWindowFlags(scon->real_window);
+    if (scon->user_resized || gui_fullscreen ||
+        (win_flags & (SDL_WINDOW_FULLSCREEN |
+                      SDL_WINDOW_FULLSCREEN_DESKTOP |
+                      SDL_WINDOW_MAXIMIZED))) {
         return;
     }
 
-    SDL_SetWindowSize(scon->real_window,
-                      surface_width(scon->surface),
-                      surface_height(scon->surface));
+    target_w = surface_width(scon->surface);
+    target_h = surface_height(scon->surface);
+    if (target_w <= 0 || target_h <= 0) {
+        return;
+    }
+
+    disp = SDL_GetWindowDisplayIndex(scon->real_window);
+    if (disp >= 0 && SDL_GetDisplayUsableBounds(disp, &usable) == 0 &&
+        usable.w > 0 && usable.h > 0) {
+        int btop = 0, bleft = 0, bbot = 0, bright = 0;
+        if (SDL_GetWindowBordersSize(scon->real_window,
+                                     &btop, &bleft, &bbot, &bright) == 0) {
+            if (usable.w > bleft + bright) {
+                usable.w -= bleft + bright;
+            }
+            if (usable.h > btop + bbot) {
+                usable.h -= btop + bbot;
+            }
+        }
+        if (target_w > usable.w || target_h > usable.h) {
+            double k = MIN((double)usable.w / target_w,
+                           (double)usable.h / target_h);
+            target_w = MAX(1, (int)(target_w * k));
+            target_h = MAX(1, (int)(target_h * k));
+        }
+    }
+
+    SDL_GetWindowSize(scon->real_window, &ww, &wh);
+    if (target_w == ww && target_h == wh) {
+        return;
+    }
+
+    scon->programmatic_resize_w = target_w;
+    scon->programmatic_resize_h = target_h;
+    scon->programmatic_resize_until_ms =
+        qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 500;
+    if (scon->resize_timer) {
+        timer_del(scon->resize_timer);
+    }
+    SDL_SetWindowSize(scon->real_window, target_w, target_h);
+    SDL_GetWindowSize(scon->real_window, &ww, &wh);
+    if (ww > 0 && wh > 0) {
+        scon->programmatic_resize_w = ww;
+        scon->programmatic_resize_h = wh;
+    }
+}
+
+static void sdl2_get_drawable_size(struct sdl2_console *scon,
+                                   int *out_w, int *out_h)
+{
+    int ww = 0, wh = 0, dw = 0, dh = 0;
+
+    if (!scon->real_window) {
+        *out_w = 0;
+        *out_h = 0;
+        return;
+    }
+    SDL_GetWindowSize(scon->real_window, &ww, &wh);
+    if (g_strcmp0(getenv("VMVGA_DYNAMIC_RES_LOGICAL"), "1") == 0) {
+        *out_w = ww;
+        *out_h = wh;
+        return;
+    }
+    if (scon->opengl) {
+        SDL_GL_GetDrawableSize(scon->real_window, &dw, &dh);
+    } else if (scon->real_renderer) {
+        SDL_GetRendererOutputSize(scon->real_renderer, &dw, &dh);
+    }
+    if (dw > 0 && dh > 0) {
+        *out_w = dw;
+        *out_h = dh;
+    } else {
+        *out_w = ww;
+        *out_h = wh;
+    }
+}
+
+static void sdl2_normalize_dynamic_res(uint32_t *w_io, uint32_t *h_io)
+{
+    uint32_t w = CLAMP(*w_io, 640u, 7680u);
+    uint32_t h = CLAMP(*h_io, 480u, 4320u);
+    const char *cap = getenv("VMVGA_DYNAMIC_RES_MAX");
+
+    if (cap && cap[0]) {
+        uint32_t max_w = 0, max_h = 0;
+        if (sscanf(cap, "%ux%u", &max_w, &max_h) == 2 &&
+            max_w >= 640 && max_h >= 480 && (w > max_w || h > max_h)) {
+            double k = MIN((double)max_w / w, (double)max_h / h);
+            w = (uint32_t)(w * k);
+            h = (uint32_t)(h * k);
+        }
+    }
+    *w_io = MAX(w, 640u) & ~7u;
+    *h_io = MAX(h, 480u);
+}
+
+static void sdl2_resize_timer_cb(void *opaque)
+{
+    struct sdl2_console *scon = opaque;
+    uint32_t w, h;
+    QemuUIInfo info;
+
+    if (!scon->real_window || !qemu_console_is_graphic(scon->dcl.con)) {
+        return;
+    }
+    if (scon->pending_resize_w == 0 || scon->pending_resize_h == 0) {
+        return;
+    }
+    if (SDL_GetWindowFlags(scon->real_window) & SDL_WINDOW_MINIMIZED) {
+        return;
+    }
+
+    w = scon->pending_resize_w;
+    h = scon->pending_resize_h;
+    sdl2_normalize_dynamic_res(&w, &h);
+
+    if (scon->surface &&
+        surface_width(scon->surface) == (int)w &&
+        surface_height(scon->surface) == (int)h &&
+        scon->last_sent_resize_w == w &&
+        scon->last_sent_resize_h == h) {
+        return;
+    }
+
+    scon->last_sent_resize_w = w;
+    scon->last_sent_resize_h = h;
+
+    memset(&info, 0, sizeof(info));
+    info.width = w;
+    info.height = h;
+    qemu_console_set_ui_info(scon->dcl.con, &info, false);
+    if (scon->idx == 0) {
+        qemu_vdagent_set_monitors_config(w, h);
+    }
+}
+
+static void sdl2_schedule_guest_resize(struct sdl2_console *scon,
+                                       int win_w, int win_h,
+                                       bool is_size_changed)
+{
+    int64_t now;
+    int dw = 0, dh = 0;
+
+    if (!scon->real_window || !qemu_console_is_graphic(scon->dcl.con)) {
+        return;
+    }
+    if (win_w <= 0 || win_h <= 0) {
+        return;
+    }
+    if (SDL_GetWindowFlags(scon->real_window) & SDL_WINDOW_MINIMIZED) {
+        return;
+    }
+    if (g_strcmp0(getenv("VMVGA_DYNAMIC_RES"), "0") == 0) {
+        return;
+    }
+
+    now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    if (scon->programmatic_resize_until_ms != 0 &&
+        now <= scon->programmatic_resize_until_ms) {
+        if ((win_w == scon->programmatic_resize_w &&
+             win_h == scon->programmatic_resize_h) ||
+            (is_size_changed && !scon->user_resized)) {
+            return;
+        }
+    }
+
+    scon->user_resized = true;
+    sdl2_get_drawable_size(scon, &dw, &dh);
+    if (dw <= 0 || dh <= 0) {
+        return;
+    }
+    scon->pending_resize_w = (uint32_t)dw;
+    scon->pending_resize_h = (uint32_t)dh;
+    if (scon->resize_timer) {
+        timer_mod(scon->resize_timer, now + 400);
+    }
 }
 
 static void sdl2_redraw(struct sdl2_console *scon)
@@ -184,6 +397,13 @@ static void sdl_update_caption(struct sdl2_console *scon)
     char win_title[1024];
     char icon_title[1024];
     const char *status = "";
+
+#ifdef CONFIG_DARWIN
+    if (!pthread_main_np()) {
+        scon->caption_pending = true;
+        return;
+    }
+#endif
 
     if (!runstate_is_running()) {
         status = " [Stopped]";
@@ -365,6 +585,17 @@ static void absolute_mouse_grab(struct sdl2_console *scon)
 
 static void sdl_mouse_mode_change(Notifier *notify, void *data)
 {
+#ifdef CONFIG_DARWIN
+    /*
+     * USB tablet / vdagent mouse activation notifies from a vCPU thread
+     * holding the BQL. Defer SDL/AppKit grab & window-title calls to the
+     * main thread in sdl2_poll_events() to avoid AppKit main-thread asserts.
+     */
+    if (!pthread_main_np()) {
+        qatomic_set(&mouse_mode_change_pending, true);
+        return;
+    }
+#endif
     if (qemu_input_is_absolute(sdl2_console[0].dcl.con)) {
         if (!absolute_enabled) {
             absolute_enabled = 1;
@@ -507,6 +738,7 @@ static void handle_keydown(SDL_Event *ev)
             }
             break;
         case SDL_SCANCODE_0:
+            scon->user_resized = false;
             sdl2_window_resize(scon);
             if (!scon->opengl) {
                 /* re-create scon->texture */
@@ -684,13 +916,13 @@ static void handle_windowevent(SDL_Event *ev)
 
     switch (ev->window.event) {
     case SDL_WINDOWEVENT_RESIZED:
-        {
-            QemuUIInfo info = {
-                .width = ev->window.data1,
-                .height = ev->window.data2,
-            };
-            qemu_console_set_ui_info(scon->dcl.con, &info, true);
-        }
+        sdl2_schedule_guest_resize(scon, ev->window.data1, ev->window.data2,
+                                   false);
+        sdl2_redraw(scon);
+        break;
+    case SDL_WINDOWEVENT_SIZE_CHANGED:
+        sdl2_schedule_guest_resize(scon, ev->window.data1, ev->window.data2,
+                                   true);
         sdl2_redraw(scon);
         break;
     case SDL_WINDOWEVENT_EXPOSED:
@@ -757,6 +989,30 @@ void sdl2_poll_events(struct sdl2_console *scon)
         sdl_update_caption(scon);
     }
 
+#ifdef CONFIG_DARWIN
+    if (qatomic_xchg(&mouse_mode_change_pending, false)) {
+        sdl_mouse_mode_change(&mouse_mode_notifier, NULL);
+    }
+    if (scon->caption_pending) {
+        scon->caption_pending = false;
+        sdl_update_caption(scon);
+    }
+    if (cursor_define_pending) {
+        QEMUCursor *c = pending_guest_cursor;
+        pending_guest_cursor = NULL;
+        cursor_define_pending = false;
+        sdl_mouse_define(&scon->dcl, c);
+        if (c) {
+            cursor_unref(c);
+        }
+    }
+    if (scon->mouse_warp_pending) {
+        scon->mouse_warp_pending = false;
+        sdl_mouse_warp(&scon->dcl, scon->pending_mouse_x,
+                       scon->pending_mouse_y, scon->pending_mouse_on);
+    }
+#endif
+
     while (SDL_PollEvent(ev)) {
         switch (ev->type) {
         case SDL_KEYDOWN:
@@ -799,6 +1055,19 @@ void sdl2_poll_events(struct sdl2_console *scon)
         case SDL_WINDOWEVENT:
             handle_windowevent(ev);
             break;
+        case SDL_DROPBEGIN:
+            idle = 0;
+            break;
+        case SDL_DROPFILE:
+            idle = 0;
+            if (ev->drop.file) {
+                qemu_vdagent_send_file(ev->drop.file);
+                SDL_free(ev->drop.file);
+            }
+            break;
+        case SDL_DROPCOMPLETE:
+            idle = 0;
+            break;
         default:
             break;
         }
@@ -828,6 +1097,16 @@ static void sdl_mouse_warp(DisplayChangeListener *dcl,
         return;
     }
 
+#ifdef CONFIG_DARWIN
+    if (!pthread_main_np()) {
+        scon->pending_mouse_on = on;
+        scon->pending_mouse_x = x;
+        scon->pending_mouse_y = y;
+        scon->mouse_warp_pending = true;
+        return;
+    }
+#endif
+
     if (on) {
         if (!guest_cursor) {
             sdl_show_cursor(scon);
@@ -851,6 +1130,20 @@ static void sdl_mouse_define(DisplayChangeListener *dcl,
                              QEMUCursor *c)
 {
     int hot_x, hot_y;
+
+#ifdef CONFIG_DARWIN
+    if (!pthread_main_np()) {
+        if (pending_guest_cursor) {
+            cursor_unref(pending_guest_cursor);
+            pending_guest_cursor = NULL;
+        }
+        if (c) {
+            pending_guest_cursor = cursor_ref(c);
+        }
+        cursor_define_pending = true;
+        return;
+    }
+#endif
 
     if (guest_sprite) {
         SDL_FreeCursor(guest_sprite);
@@ -901,6 +1194,8 @@ static void sdl_cleanup(void)
 
     for (i = 0; i < sdl2_num_outputs; i++) {
         qemu_console_unregister_listener(&sdl2_console[i].dcl);
+        timer_free(sdl2_console[i].resize_timer);
+        sdl2_console[i].resize_timer = NULL;
         qkbd_state_free(sdl2_console[i].kbd);
         sdl2_window_destroy(&sdl2_console[i]);
     }
@@ -910,6 +1205,14 @@ static void sdl_cleanup(void)
     g_clear_pointer(&guest_sprite, SDL_FreeCursor);
     g_clear_pointer(&guest_sprite_surface, SDL_FreeSurface);
     g_clear_pointer(&sdl_cursor_hidden, SDL_FreeCursor);
+#ifdef CONFIG_DARWIN
+    if (pending_guest_cursor) {
+        cursor_unref(pending_guest_cursor);
+        pending_guest_cursor = NULL;
+    }
+    cursor_define_pending = false;
+    qatomic_set(&mouse_mode_change_pending, false);
+#endif
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
 
@@ -1028,6 +1331,7 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
     SDL_SetHint(SDL_HINT_WINDOWS_NO_CLOSE_ON_ALT_F4, "1");
     sdl2_set_hint_x11_force_egl();
     SDL_EnableScreenSaver();
+    SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
     memset(&info, 0, sizeof(info));
     SDL_VERSION(&info.version);
 
@@ -1062,6 +1366,9 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
         }
         sdl2_console[i].idx = i;
         sdl2_console[i].opts = o;
+        sdl2_console[i].resize_timer =
+            timer_new_ms(QEMU_CLOCK_REALTIME, sdl2_resize_timer_cb,
+                         &sdl2_console[i]);
 #ifdef CONFIG_OPENGL
         sdl2_console[i].opengl = display_opengl;
         sdl2_console[i].dgc.ops = display_opengl ? &gl_ctx_ops : NULL;

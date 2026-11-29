@@ -52,6 +52,20 @@ struct sdl2_console {
     SDL_GLContext winctx;
     QKbdState *kbd;
     bool has_dmabuf;
+    QEMUTimer *resize_timer;
+    uint32_t pending_resize_w;
+    uint32_t pending_resize_h;
+    uint32_t last_sent_resize_w;
+    uint32_t last_sent_resize_h;
+    int programmatic_resize_w;
+    int programmatic_resize_h;
+    int64_t programmatic_resize_until_ms;
+    bool user_resized;
+    bool caption_pending;
+    bool mouse_warp_pending;
+    bool pending_mouse_on;
+    int pending_mouse_x;
+    int pending_mouse_y;
 #ifdef CONFIG_OPENGL
     QemuGLShader *gls;
     egl_fb guest_fb;
