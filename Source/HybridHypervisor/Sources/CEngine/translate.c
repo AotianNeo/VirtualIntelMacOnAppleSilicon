@@ -1347,15 +1347,15 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 E(0xB8000C00u | ((u32)-4 & 0x1ff) << 12 | 4 << 5 | S1);
             else
                 E(0xF8000C00u | ((u32)-8 & 0x1ff) << 12 | 4 << 5 | S1);
-            // Default: 1-way monomorphic inline PIC for all OP_CALLI (matches 776488fd zero-bloat fast path).
-            // Opt-in LC_HVDBT_POLY_PIC=1 enables capacity-gated 2-way PIC for register / base+disp calls.
+            // Default: 1-way monomorphic inline PIC strictly for RIP-relative IAT/fnptr calls (matches 776488fd);
+            // polymorphic call reg / call [reg+off] stay on compact 4-insn _stub_lookup_l1_fast unless LC_HVDBT_POLY_PIC=1.
             if (tr_opt_inline_pic && !cur_single && use_native_l1(tr_cpl, tr_compat) && pic_site_count < MAX_PIC_SITES) {
-                if (!tr_opt_poly_pic || (!in->rm_reg && in->riprel)) {
+                if (!in->rm_reg && in->riprel) {
                     if (pic_has_capacity(cur_part)) {
                         emit_pic_check(true, 1U);
                         break;
                     }
-                } else if (in->rm_reg || (!in->riprel && in->no_index)) {
+                } else if (tr_opt_poly_pic && (in->rm_reg || (!in->riprel && in->no_index))) {
                     u8 ways = pic_poly_ways(cur_part, true);
                     if (ways > 0) {
                         emit_pic_check(true, ways);
