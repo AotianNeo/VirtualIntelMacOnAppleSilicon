@@ -132,3 +132,13 @@ void vmport_runtime_cp_set_enabled(bool enabled)
 {
     (void)enabled;
 }
+
+void vmport_runtime_set_host_refresh_hz(uint32_t hz)
+{
+    (void)hz;
+}
+
+uint32_t vmport_runtime_get_host_refresh_hz(void)
+{
+    return 0;
+}

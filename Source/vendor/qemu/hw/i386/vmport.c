@@ -1637,8 +1637,13 @@ static void vmport_clipboard_request(QemuClipboardInfo *info,
  * GuestInfo & TCLO / RPCI Protocol Engine
  * ========================================================================= */
 
+static uint32_t vmport_host_refresh_hz;
+
 static const char *vmport_guestrpc_guestinfo_override(const char *key)
 {
+    static char host_hz_buf[16];
+    static char max_hz_buf[16];
+
     if (vmport_guestrpc_enable_vm3d_logging) {
         if (!strcmp(key, "guestinfo.svga.wddm.miniportLogging") ||
             !strcmp(key, "guestinfo.svga.wddm.usermodeLogging") ||
@@ -1657,20 +1662,48 @@ static const char *vmport_guestrpc_guestinfo_override(const char *key)
 
     /*
      * Host-side WDDM VSync pacing controls queried by vm3dmp.sys on boot via
-     * guestinfo.svga.wddm.*.
+     * guestinfo.svga.wddm.*:
      *
-     * By default vm3dmp.sys uses a coarse KeSetTimerEx DPC timer whose period
-     * drifts to ~43-52 Hz on Windows, causing DWM/browser 60 fps video drops.
-     * Defaulting vsyncThread="TRUE" switches vm3dmp.sys to its dedicated
-     * QPC-paced VSync thread (measured 59.998 Hz WaitForVBlank / 60.012 Hz
-     * DwmFlush with <1 ms jitter) with zero guest edits or CLI flags.
-     * Explicit env overrides: VMVGA_VSYNC_THREAD (e.g. FALSE), VMVGA_VSYNC_HZ,
-     * VMVGA_VSYNC_TOLERANCE.
+     * - vsyncDefaultHz: defaults to the host display's nominal refresh rate
+     *   detected by ui/cocoa.m (e.g. 120 Hz on ProMotion, 75 Hz / 60 Hz on
+     *   fixed-rate displays); explicit VMVGA_VSYNC_HZ always overrides.
+     * - vsyncMaxHz: explicit VMVGA_VSYNC_MAX_HZ override, or automatically
+     *   raised to match effective default Hz whenever > 120 Hz (driver built-in
+     *   default is 120 Hz).
+     * - vsyncThread: defaults to FALSE because vm3dmp.sys 9.17.11.4/.5's QPC
+     *   thread contains an inverted wait condition that busy-spins 1 full vCPU
+     *   (~100% host core) at idle. Still overridable via VMVGA_VSYNC_THREAD=TRUE.
+     * - vsyncToleranceFactor: defaults to 128 (128/128 = 1.000x) to eliminate
+     *   the driver's 122/128 (+4.9%) fast bias; overridable via
+     *   VMVGA_VSYNC_TOLERANCE.
      */
     if (!strcmp(key, "guestinfo.svga.wddm.vsyncDefaultHz")) {
         const char *v = g_getenv("VMVGA_VSYNC_HZ");
         if (v != NULL && v[0] != '\0') {
             return v;
+        }
+        uint32_t hz = qatomic_read(&vmport_host_refresh_hz);
+        if (hz >= 24 && hz <= 240) {
+            snprintf(host_hz_buf, sizeof(host_hz_buf), "%u", hz);
+            return host_hz_buf;
+        }
+    }
+    if (!strcmp(key, "guestinfo.svga.wddm.vsyncMaxHz")) {
+        const char *v = g_getenv("VMVGA_VSYNC_MAX_HZ");
+        if (v != NULL && v[0] != '\0') {
+            return v;
+        }
+        uint32_t eff_hz = qatomic_read(&vmport_host_refresh_hz);
+        const char *env_hz = g_getenv("VMVGA_VSYNC_HZ");
+        if (env_hz != NULL && env_hz[0] != '\0') {
+            unsigned long parsed = strtoul(env_hz, NULL, 10);
+            if (parsed >= 24 && parsed <= 240) {
+                eff_hz = (uint32_t)parsed;
+            }
+        }
+        if (eff_hz > 120 && eff_hz <= 240) {
+            snprintf(max_hz_buf, sizeof(max_hz_buf), "%u", eff_hz);
+            return max_hz_buf;
         }
     }
     if (!strcmp(key, "guestinfo.svga.wddm.vsyncThread")) {
@@ -1678,13 +1711,14 @@ static const char *vmport_guestrpc_guestinfo_override(const char *key)
         if (v != NULL && v[0] != '\0') {
             return v;
         }
-        return "TRUE";
+        return "FALSE";
     }
     if (!strcmp(key, "guestinfo.svga.wddm.vsyncToleranceFactor")) {
         const char *v = g_getenv("VMVGA_VSYNC_TOLERANCE");
         if (v != NULL && v[0] != '\0') {
             return v;
         }
+        return "128";
     }
 
     return NULL;
@@ -3190,6 +3224,18 @@ void vmport_runtime_cp_set_enabled(bool enabled)
             dnd_ch,
             enabled ? "Set_Option copypaste 1" : "Set_Option copypaste 0");
     }
+}
+
+void vmport_runtime_set_host_refresh_hz(uint32_t hz)
+{
+    if (hz >= 24 && hz <= 240) {
+        qatomic_set(&vmport_host_refresh_hz, hz);
+    }
+}
+
+uint32_t vmport_runtime_get_host_refresh_hz(void)
+{
+    return qatomic_read(&vmport_host_refresh_hz);
 }
 
 void qmp_x_vmport_hgfs_add(const char *name,

@@ -206,6 +206,69 @@ static bool cocoa_cursor_debug_enabled(void)
     return g_strcmp0(getenv("QEMU_COCOA_CURSOR_DEBUG"), "1") == 0;
 }
 
+static uint32_t cocoa_query_screen_refresh_hz(NSScreen *scr)
+{
+    double hz = 0.0;
+
+    if (!scr) {
+        scr = [NSScreen mainScreen];
+    }
+    if (!scr) {
+        return 0;
+    }
+
+    /* macOS 12+ maximumFramesPerSecond accurately reports ProMotion (120 Hz)
+     * as well as fixed-rate external monitors (60/75/144/240 Hz). */
+    if (@available(macOS 12.0, *)) {
+        NSInteger maxFps = [scr maximumFramesPerSecond];
+        if (maxFps >= 24 && maxFps <= 240) {
+            hz = (double)maxFps;
+        }
+    }
+
+    if (hz < 24.0) {
+        NSDictionary *desc = [scr deviceDescription];
+        CGDirectDisplayID display =
+            [[desc objectForKey:@"NSScreenNumber"] unsignedIntValue];
+        if (display != 0) {
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+            if (mode) {
+                double modeHz = CGDisplayModeGetRefreshRate(mode);
+                CGDisplayModeRelease(mode);
+                if (modeHz >= 24.0 && modeHz <= 240.0) {
+                    hz = modeHz;
+                }
+            }
+            if (hz < 24.0) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                CVDisplayLinkRef displayLink = NULL;
+                if (!CVDisplayLinkCreateWithCGDisplay(display, &displayLink) &&
+                    displayLink) {
+                    CVTime period =
+                        CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
+                    CVDisplayLinkRelease(displayLink);
+                    if (!(period.flags & kCVTimeIsIndefinite) &&
+                        period.timeValue > 0 && period.timeScale > 0) {
+                        double linkHz = (double)period.timeScale /
+                                        (double)period.timeValue;
+                        if (linkHz >= 24.0 && linkHz <= 240.0) {
+                            hz = linkHz;
+                        }
+                    }
+                }
+#pragma clang diagnostic pop
+            }
+        }
+    }
+
+    if (hz < 24.0) {
+        return 0;
+    }
+    uint32_t rounded = (uint32_t)llround(hz);
+    return CLAMP(rounded, 24u, 240u);
+}
+
 static uint64_t cocoa_cursor_hash(const QEMUCursor *c, uint32_t sx_q, uint32_t sy_q)
 {
     uint64_t h = 14695981039346656037ULL;
@@ -1154,10 +1217,20 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
         frameSize = isFullscreen ? [self screenSafeAreaSize] : [self frame].size;
 
-        if (!CVDisplayLinkCreateWithCGDisplay(display, &displayLink)) {
+        uint32_t screenHz = cocoa_query_screen_refresh_hz([[self window] screen]);
+        if (screenHz >= 24) {
+            vmport_runtime_set_host_refresh_hz(screenHz);
+            qemu_console_listener_set_refresh(&dcl, MAX(1u, 1000u / screenHz));
+            info.refresh_rate = (int64_t)screenHz * 1000;
+        } else if (!CVDisplayLinkCreateWithCGDisplay(display, &displayLink)) {
             CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
             CVDisplayLinkRelease(displayLink);
-            if (!(period.flags & kCVTimeIsIndefinite)) {
+            if (!(period.flags & kCVTimeIsIndefinite) &&
+                period.timeValue > 0 && period.timeScale > 0) {
+                uint32_t linkHz = CLAMP(
+                    (uint32_t)llround((double)period.timeScale / period.timeValue),
+                    24u, 240u);
+                vmport_runtime_set_host_refresh_hz(linkHz);
                 qemu_console_listener_set_refresh(&dcl,
                                                   1000 * period.timeValue / period.timeScale);
                 info.refresh_rate = (int64_t)1000 * period.timeScale / period.timeValue;
@@ -2522,6 +2595,15 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (void)windowDidChangeScreen:(NSNotification *)notification
 {
     NSWindow *win = [cocoaView window];
+    uint32_t screenHz = cocoa_query_screen_refresh_hz(win ? [win screen] : nil);
+    if (screenHz >= 24) {
+        vmport_runtime_set_host_refresh_hz(screenHz);
+        with_bql(^{
+            if (dcl.con) {
+                qemu_console_listener_set_refresh(&dcl, MAX(1u, 1000u / screenHz));
+            }
+        });
+    }
     if (win && (([win styleMask] & NSWindowStyleMaskFullScreen) ||
                 [cocoaView hasUserResized])) {
         [cocoaView scheduleDynamicResize];
@@ -4115,9 +4197,20 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
 
     qemu_console_register_listener(qemu_console_lookup_default(),
                                    &dcl, &dcl_ops);
-    /* Pump display services (pending D3D10 queries, cursor, IRQ drain) at
-     * ~62.5 Hz rather than the 30 ms / 33 Hz default to match 60 fps playback. */
-    qemu_console_listener_set_refresh(&dcl, 16);
+    /* Probe host display nominal refresh rate (e.g. 120 Hz ProMotion, 75 Hz,
+     * 60 Hz) before guest boot so vm3dmp.sys gets the exact host cadence via
+     * guestinfo.svga.wddm.vsyncDefaultHz and dcl pumps at matching interval. */
+    {
+        NSScreen *initScreen = ([cocoaView window] ? [[cocoaView window] screen] : nil)
+                               ?: [NSScreen mainScreen];
+        uint32_t hostHz = cocoa_query_screen_refresh_hz(initScreen);
+        if (hostHz >= 24) {
+            vmport_runtime_set_host_refresh_hz(hostHz);
+            qemu_console_listener_set_refresh(&dcl, MAX(1u, 1000u / hostHz));
+        } else {
+            qemu_console_listener_set_refresh(&dcl, 16);
+        }
+    }
     kbd = qkbd_state_init(dcl.con);
     qemu_add_mouse_mode_change_notifier(&mouse_mode_change_notifier);
     [cocoaView notifyMouseModeChange];
