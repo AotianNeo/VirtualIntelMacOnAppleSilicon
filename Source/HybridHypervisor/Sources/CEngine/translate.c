@@ -100,6 +100,7 @@ bool tr_precise_flags, tr_has_tzcnt, tr_hybrid, tr_no_bulk_rep;
 bool tr_fpcr_merges_scalar;
 bool tr_has_isa_dp, tr_has_isa_i8mm;
 bool tr_opt_hw_popcnt = true, tr_opt_inline_pic = true;
+static bool tr_opt_poly_pic = false;
 bool tr_opt_dead_ymm_zero = true, tr_opt_sdot_gemm = true;
 bool tr_opt_sha1 = true, tr_opt_mxcsr = true;
 static bool tr_no_isa_dp, tr_no_isa_i8mm;
@@ -1117,7 +1118,7 @@ static void emit_indirect_tail(bool monomorphic_hint, bool poly_vtable_hint) {
             emit_pic_check(false, 1U);
             return;
         }
-        if (poly_vtable_hint) {
+        if (tr_opt_poly_pic && poly_vtable_hint) {
             u8 ways = pic_poly_ways(cur_part, false);
             if (ways > 0) {
                 emit_pic_check(false, ways);
@@ -1346,10 +1347,10 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 E(0xB8000C00u | ((u32)-4 & 0x1ff) << 12 | 4 << 5 | S1);
             else
                 E(0xF8000C00u | ((u32)-8 & 0x1ff) << 12 | 4 << 5 | S1);
-            // RIP-relative IAT/fnptr calls get 1-way monomorphic PIC; register / base+disp vtable/JS/Clang calls
-            // get strictly capacity-gated 2..4-way polymorphic inline PIC (Way-0 identical to 1-way; cold ways out-of-line).
+            // Default: 1-way monomorphic inline PIC for all OP_CALLI (matches 776488fd zero-bloat fast path).
+            // Opt-in LC_HVDBT_POLY_PIC=1 enables capacity-gated 2-way PIC for register / base+disp calls.
             if (tr_opt_inline_pic && !cur_single && use_native_l1(tr_cpl, tr_compat) && pic_site_count < MAX_PIC_SITES) {
-                if (!in->rm_reg && in->riprel) {
+                if (!tr_opt_poly_pic || (!in->rm_reg && in->riprel)) {
                     if (pic_has_capacity(cur_part)) {
                         emit_pic_check(true, 1U);
                         break;
@@ -2287,6 +2288,7 @@ static u16 aot_build_flags(void) {
     u16 f = t2_ablation_flags();
     if (!tr_opt_sha1) f |= AOT_FLAG_NO_SHA1_OPT;
     if (!tr_opt_mxcsr) f |= AOT_FLAG_NO_MXCSR_OPT;
+    if (tr_opt_poly_pic) f |= AOT_FLAG_POLY_PIC;
     return f;
 }
 
@@ -5946,6 +5948,8 @@ void tr_init(const TrConfig *config) {
     tr_opt_hw_popcnt = !(no_hw_popcnt && !strcmp(no_hw_popcnt, "1"));
     const char *no_inline_pic = getenv("LC_HVDBT_NO_INLINE_PIC");
     tr_opt_inline_pic = !(no_inline_pic && !strcmp(no_inline_pic, "1"));
+    const char *poly_pic = getenv("LC_HVDBT_POLY_PIC");
+    tr_opt_poly_pic = (poly_pic && !strcmp(poly_pic, "1"));
     const char *no_dead_ymm_z = getenv("LC_HVDBT_NO_DEAD_YMM_ZERO");
     tr_opt_dead_ymm_zero = !(no_dead_ymm_z && !strcmp(no_dead_ymm_z, "1"));
     const char *no_sdot_gemm = getenv("LC_HVDBT_NO_SDOT_GEMM");

@@ -22,7 +22,7 @@ extern "C" {
 
 #define AOT_MAGIC_STR "HVDBTAOT"
 #define AOT_FORMAT_VERSION 2U
-#define AOT_EMITTER_EPOCH 7U
+#define AOT_EMITTER_EPOCH 8U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU
@@ -75,6 +75,7 @@ typedef struct {
 #define AOT_FLAG_T2_NO_COLD_EXIT (1U << 2)   // LC_HVDBT_T2_NO_COLD_EXIT=1
 #define AOT_FLAG_NO_SHA1_OPT     (1U << 3)   // LC_HVDBT_NO_SHA1_OPT=1
 #define AOT_FLAG_NO_MXCSR_OPT    (1U << 4)   // LC_HVDBT_NO_MXCSR_OPT=1
+#define AOT_FLAG_POLY_PIC        (1U << 5)   // LC_HVDBT_POLY_PIC=1
 
 // Record persistence priority (higher persisted first; Tier-2 never evicted by Tier-1).
 typedef enum {

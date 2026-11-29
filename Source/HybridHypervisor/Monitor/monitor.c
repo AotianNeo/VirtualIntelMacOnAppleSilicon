@@ -2563,13 +2563,10 @@ static void zap_table(u32 idx) {
 // A frame written many times with no walk through it in between has stopped being a page table (a freed one reused as data, say). Unshadow
 // it, or every store to it would trap for as long as the frame lives.
 #define PT_FLOOD_WRITES 64u
-#define PT_FLOOD_L1_ACTIVE 256u
 static inline u32 pt_flood_threshold(const ShadowDesc *d, bool nobody_home, bool is_wide_zero) {
+    (void)d;
+    (void)nobody_home;
     (void)is_wide_zero;
-    if (c->profile_mmu_observations || (c->keeper_inactive_guard && views[d->view].keeper))
-        return PT_FLOOD_WRITES;
-    if (d->level == 1 && !nobody_home)
-        return PT_FLOOD_L1_ACTIVE;
     return PT_FLOOD_WRITES;
 }
 static inline bool pt_flood_decision_ex(ShadowDesc *d, bool nobody_home, bool is_wide_zero) {
@@ -4020,9 +4017,8 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     ConcXInv xinv[MAX_CONC_XINV];
     u32 n_xinv = 0;
 
-    bool any_arch_diff = (kind == 5u);
+    bool any_arch_diff = false;
     if (kind == 5u) {
-        any_arch_diff = is_wide_zero;
         for (u32 s = 0; s < nslots && !any_arch_diff; s++)
             if (!pte_arch_same(w_old[s], w_next[s], 0))
                 any_arch_diff = true;
@@ -4478,12 +4474,12 @@ static void handle_data_abort(bool lower) {
     u64 gpa = w.gpa & ~0xfffULL;
     u8 pi = __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE);
     if (write && (pi & PI_CODE)) {
-        // P2 #12 zero-static-overhead JIT-on-JIT SMC fast paths (STRICTLY CPL=3 64-bit user-mode writers ONLY!
-        // Kernel CPL=0 page-loader / RtlZeroPage reclamation always takes the 1-trap unprotect path below so
-        // static EXE/DLL/GB7/7z pay literally ZERO overhead and zero extra mon_lock traps!).
+        // Opt-in JIT-on-JIT SMC fast paths (LC_HVDBT_HOT_SMC=1, STRICTLY CPL=3 64-bit user-mode writers ONLY).
+        // Default OFF so V8 W^X / bump-allocated JIT pages take the 1-trap unprotect + dead_slots reuse path
+        // without PI_HOT_SMC block fragmentation or private p1 code-cache exhaustion.
         u32 fr = (u32)(gpa >> 12);
         u64 writer_rip = rip_here(c->elr);
-        if (c->cpl == 3 && !c->compat && !(pi & PI_PT) && !in_rep_stub(c->elr) && is_ram(w.gpa)) {
+        if (c->opt_hot_smc && c->cpl == 3 && !c->compat && !(pi & PI_PT) && !in_rep_stub(c->elr) && is_ram(w.gpa)) {
             bool simple_store = false, wide_store = false, wb = false, all_zero = false;
             ArmAccess sa;
             u8 sbuf[32];

@@ -531,7 +531,8 @@ typedef struct {
     uint64_t pic_epoch;
     // Fine-grained shadow PT lock ablation switch (LC_HVDBT_GLOBAL_MON_LOCK=1 forces legacy global mon_lock). Append-only.
     uint32_t global_mon_lock;
-    uint32_t global_mon_lock_pad;
+    // Opt-in user-mode JIT Fast Path 1/2/3 & PI_HOT_SMC (LC_HVDBT_HOT_SMC=1; default 0 avoids Chrome V8 p1 churn).
+    uint32_t opt_hot_smc;
     // Tier-2 borrowed unused guest XMM save area (saved in Preheader, restored on exit or trap). Append-only.
     uint64_t t2_saved_xmm[T2_MAX_BORROW_XMM][2] __attribute__((aligned(16)));
 } EngineCtx;
