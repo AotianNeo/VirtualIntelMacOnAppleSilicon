@@ -31,7 +31,15 @@
 #include "hw/i386/apic_internal.h"
 #include "system/cpu-timers.h"
 #include "system/tcg.h"
+#include "accel/tcg/handoff.h"
+#include "hw/hyperv/hyperv-proto.h"
 #include "kvm/hyperv-proto.h"
+
+#define HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE    0x0002u
+#define HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST     0x0003u
+#define HVCALL_NOTIFY_LONG_SPIN_WAIT          0x0008u
+#define HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE_EX 0x0013u
+#define HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST_EX  0x0014u
 
 static inline bool tcg_hv_active(X86CPU *cpu)
 {
@@ -341,7 +349,19 @@ void helper_wrmsr(CPUX86State *env)
         if (!tcg_hv_active(env_archcpu(env))) {
             break;
         }
-        env->msr_hv_hypercall = env->msr_hv_guest_os_id ? val : (val & ~1ULL);
+        if (env->msr_hv_guest_os_id && (val & HV_HYPERCALL_ENABLE)) {
+            static const uint8_t vmcall_stub[4] = { 0x0f, 0x01, 0xc1, 0xc3 };
+            uint8_t page[4096];
+            memset(page, 0, sizeof(page));
+            memcpy(page, vmcall_stub, sizeof(vmcall_stub));
+            bql_lock();
+            address_space_write(&address_space_memory, val & ~0xFFFULL,
+                                MEMTXATTRS_UNSPECIFIED, page, sizeof(page));
+            bql_unlock();
+            env->msr_hv_hypercall = (val & ~0xFFFULL) | HV_HYPERCALL_ENABLE;
+        } else {
+            env->msr_hv_hypercall = val & ~(uint64_t)HV_HYPERCALL_ENABLE;
+        }
         break;
     case HV_X64_MSR_REFERENCE_TSC:
         if (!tcg_hv_active(env_archcpu(env))) {
@@ -659,5 +679,107 @@ G_NORETURN void helper_mwait(CPUX86State *env, int next_eip_addend)
         helper_pause(env);
     } else {
         helper_hlt(env);
+    }
+}
+
+void helper_hv_vmcall(CPUX86State *env)
+{
+    X86CPU *cpu = env_archcpu(env);
+    CPUState *cs = env_cpu(env);
+#ifdef TARGET_X86_64
+    bool long_mode = (env->hflags & HF_CS64_MASK) != 0;
+#endif
+    uint64_t in_ctrl, in_param;
+    uint32_t code, var_head, rep_count, rep_start;
+    bool fast;
+    uint64_t result;
+
+    if (!tcg_hv_active(cpu) || (env->hflags & HF_CPL_MASK) != 0) {
+        raise_exception_ra(env, EXCP06_ILLOP, GETPC());
+    }
+
+#ifdef TARGET_X86_64
+    if (long_mode) {
+        in_ctrl = env->regs[R_ECX];
+        in_param = env->regs[R_EDX];
+    } else
+#endif
+    {
+        in_ctrl = ((uint64_t)(uint32_t)env->regs[R_EDX] << 32) |
+                  (uint32_t)env->regs[R_EAX];
+        in_param = ((uint64_t)(uint32_t)env->regs[R_EBX] << 32) |
+                   (uint32_t)env->regs[R_ECX];
+    }
+
+    code = (uint32_t)(in_ctrl & 0xFFFFu);
+    fast = ((in_ctrl >> 16) & 1u) != 0;
+    var_head = (uint32_t)((in_ctrl >> 17) & 0x3FFu);
+    rep_count = (uint32_t)((in_ctrl >> 32) & 0xFFFu);
+    rep_start = (uint32_t)((in_ctrl >> 48) & 0xFFFu);
+
+    if (in_ctrl & 0xF000F000F8000000ULL) {
+        result = HV_STATUS_INVALID_HYPERCALL_INPUT;
+    } else {
+        switch (code) {
+        case HVCALL_NOTIFY_LONG_SPIN_WAIT:
+            if (rep_count != 0 || rep_start != 0 || var_head != 0) {
+                result = HV_STATUS_INVALID_HYPERCALL_INPUT;
+                break;
+            }
+            if (!fast && (in_param & 7ULL)) {
+                result = HV_STATUS_INVALID_ALIGNMENT;
+                break;
+            }
+            g_thread_yield();
+            result = HV_STATUS_SUCCESS;
+            break;
+        case HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE:
+        case HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE_EX:
+            if (rep_count != 0 || rep_start != 0 ||
+                (code == HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE && var_head != 0)) {
+                result = HV_STATUS_INVALID_HYPERCALL_INPUT;
+                break;
+            }
+            if (!fast && (in_param & 7ULL)) {
+                result = HV_STATUS_INVALID_ALIGNMENT;
+                break;
+            }
+            if (tcg_handoff && tcg_handoff->sync_tlb_flush) {
+                tcg_handoff->sync_tlb_flush(cs);
+            }
+            tlb_flush_all_cpus_synced(cs);
+            result = HV_STATUS_SUCCESS;
+            break;
+        case HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST:
+        case HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST_EX:
+            if (rep_count == 0 || rep_start >= rep_count ||
+                (code == HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST && var_head != 0)) {
+                result = HV_STATUS_INVALID_HYPERCALL_INPUT;
+                break;
+            }
+            if (!fast && (in_param & 7ULL)) {
+                result = HV_STATUS_INVALID_ALIGNMENT;
+                break;
+            }
+            if (tcg_handoff && tcg_handoff->sync_tlb_flush) {
+                tcg_handoff->sync_tlb_flush(cs);
+            }
+            tlb_flush_all_cpus_synced(cs);
+            result = ((uint64_t)rep_count << 32) | HV_STATUS_SUCCESS;
+            break;
+        default:
+            result = HV_STATUS_INVALID_HYPERCALL_CODE;
+            break;
+        }
+    }
+
+#ifdef TARGET_X86_64
+    if (long_mode) {
+        env->regs[R_EAX] = result;
+    } else
+#endif
+    {
+        env->regs[R_EAX] = (uint32_t)result;
+        env->regs[R_EDX] = (uint32_t)(result >> 32);
     }
 }

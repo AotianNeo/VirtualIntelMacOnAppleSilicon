@@ -946,6 +946,30 @@ static void hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
     }
 }
 
+static void hvdbt_sync_tlb_flush(CPUState *cs)
+{
+    if (cs->cpu_index >= HVDBT_MAX_CPUS) {
+        return;
+    }
+    EngineHandle *engine = __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE);
+    HvCpu *cpu = HV(cs);
+
+    if (engine) {
+        if (cpu->protect_all) {
+            hvdbt_note_write(hv.ram_base, hv.ram_bytes, false);
+        } else if (cpu->written.pending) {
+            for (unsigned i = 0; i < cpu->written.count; i++) {
+                uint64_t start = cpu->written.ranges[i].first;
+                uint64_t len = cpu->written.ranges[i].last - start + TARGET_PAGE_SIZE;
+                hvdbt_note_write(start, len, false);
+            }
+        }
+    }
+    if (cpu->fallback_quantum) {
+        cpu->fallback_left = 0;
+    }
+}
+
 /* Every TCG write to RAM must hit notdirty_write, or the engine won't hear of it. That is what a clean page does; it stays dirty once written. */
 static void hvdbt_protect_written(HvCpu *cpu)
 {
@@ -1066,12 +1090,16 @@ static bool hvdbt_create(CPUState *cs)
         error_report("hvdbt: RAM above 4 GB starts at 0x%" PRIx64 ": staying on TCG", x86ms->above_4g_mem_start);
         return false;
     }
+    const char *precise_env = getenv("LC_HVDBT_PRECISE_FLAGS");
+    const char *fast_env = getenv("LC_HVDBT_FAST_FLAGS");
+    bool precise_flags = (precise_env && precise_env[0] && strcmp(precise_env, "0") != 0) ||
+                         (fast_env && strcmp(fast_env, "0") == 0);
     EngineConfig config = {
         .ram_bytes = ms->ram_size,
         .ram_host = memory_region_get_ram_ptr(ms->ram),
         .ram_below_4g = x86ms->above_4g_mem_size ? x86ms->below_4g_mem_size : 0,
         .kernel_model = true,
-        .precise_flags = !getenv("LC_HVDBT_FAST_FLAGS"),
+        .precise_flags = precise_flags,
         .tso = !getenv("LC_HVDBT_NO_TSO"),
         .tzcnt_lzcnt = (env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_BMI1) && (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_ABM),
         .hybrid = true,
@@ -1741,6 +1769,7 @@ static const TcgHandoffOps hvdbt_ops = {
     .run = hvdbt_run,
     .kick = hvdbt_kick,
     .note_write = hvdbt_note_write,
+    .sync_tlb_flush = hvdbt_sync_tlb_flush,
 };
 
 static void __attribute__((constructor)) hvdbt_init(void)

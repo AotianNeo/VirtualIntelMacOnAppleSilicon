@@ -42,6 +42,9 @@ struct sdl2_console {
     int opengl;
     int updates;
     bool in_refresh;
+    bool surface_switch_pending;
+    bool window_resize_pending;
+    bool redraw_pending;
     int idle_counter;
     int ignore_hotkeys;
     bool gui_keysym;

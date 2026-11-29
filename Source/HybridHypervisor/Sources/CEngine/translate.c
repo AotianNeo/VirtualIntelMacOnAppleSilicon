@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include "tr_internal.h"
 
 _Thread_local u64 tr_ad_page = ~0ULL;
@@ -5433,13 +5434,51 @@ void tr_init(const TrConfig *config) {
     t2_init(&cfg, ctx_ptr, cc_base);
     tr_profile_init_mem(cfg.priv, cfg.ram, cfg.ram_size, cfg.ram_below_4g, ctx_ptr, NULL);
 
-    // Optional persistent AOT code cache (default OFF unless LC_HVDBT_AOT_CACHE=<path>).
+    // Persistent AOT code cache (default ON to ~/.cache/hvdbt/default.aot;
+    // override with LC_HVDBT_AOT_CACHE=<path>, disable with LC_HVDBT_NO_AOT_CACHE=1).
     if (aot_cache) {
         aot_close(aot_cache, true);
         aot_cache = NULL;
         tr_aot_active = false;
     }
-    const char *aot_path = getenv("LC_HVDBT_AOT_CACHE");
+    const char *no_aot_env = getenv("LC_HVDBT_NO_AOT_CACHE");
+    const char *aot_env = getenv("LC_HVDBT_AOT_CACHE");
+    bool aot_disabled = (no_aot_env && no_aot_env[0] && strcmp(no_aot_env, "0") != 0) ||
+                        (aot_env && (!strcmp(aot_env, "0") || !strcmp(aot_env, "off") || !strcmp(aot_env, "none")));
+    char default_aot_path[1024];
+    const char *aot_path = NULL;
+    if (!aot_disabled) {
+        if (aot_env && aot_env[0]) {
+            aot_path = aot_env;
+        } else {
+            const char *home = getenv("HOME");
+            if (home && home[0]) {
+                char dir_buf[1024];
+                int n1 = snprintf(dir_buf, sizeof(dir_buf), "%s/.cache", home);
+                if (n1 > 0 && (size_t)n1 < sizeof(dir_buf))
+                    (void)mkdir(dir_buf, 0755);
+                int n2 = snprintf(dir_buf, sizeof(dir_buf), "%s/.cache/hvdbt", home);
+                if (n2 > 0 && (size_t)n2 < sizeof(dir_buf))
+                    (void)mkdir(dir_buf, 0755);
+                int n3 = snprintf(default_aot_path, sizeof(default_aot_path),
+                                  "%s/.cache/hvdbt/default.aot", home);
+                if (n3 > 0 && (size_t)n3 < sizeof(default_aot_path))
+                    aot_path = default_aot_path;
+            } else {
+                const char *tmp = getenv("TMPDIR");
+                if (!tmp || !tmp[0])
+                    tmp = "/tmp";
+                char dir_buf[1024];
+                int n1 = snprintf(dir_buf, sizeof(dir_buf), "%s/hvdbt", tmp);
+                if (n1 > 0 && (size_t)n1 < sizeof(dir_buf))
+                    (void)mkdir(dir_buf, 0755);
+                int n2 = snprintf(default_aot_path, sizeof(default_aot_path),
+                                  "%s/hvdbt/default.aot", tmp);
+                if (n2 > 0 && (size_t)n2 < sizeof(default_aot_path))
+                    aot_path = default_aot_path;
+            }
+        }
+    }
     if (aot_path && aot_path[0]) {
         const char *max_mb_s = getenv("LC_HVDBT_AOT_MAX_MB");
         const char *stamp_s = getenv("LC_HVDBT_AOT_BUILD_STAMP");

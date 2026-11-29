@@ -28,6 +28,10 @@
 #include "ui/input.h"
 #include "ui/sdl2.h"
 
+#ifdef CONFIG_DARWIN
+#include <pthread.h>
+#endif
+
 /* Crisp text: at an integer scale (e.g. exactly 2x on a Retina panel) use
  * nearest so every guest pixel becomes a sharp block; at any other scale use
  * linear so no pixel rows/columns are dropped.  VMVGA_SCALE_FILTER=nearest|
@@ -83,9 +87,22 @@ void sdl2_2d_update(DisplayChangeListener *dcl,
     size_t surface_data_offset;
     assert(!scon->opengl);
 
-    if (!scon->texture || !surf || w <= 0 || h <= 0) {
+    if (scon->surface_switch_pending || !scon->texture || !surf ||
+        w <= 0 || h <= 0) {
         return;
     }
+
+#ifdef CONFIG_DARWIN
+    /*
+     * SDL renderer APIs on macOS (OpenGL/Metal/Cocoa) must only run on the
+     * main thread. If a vCPU thread triggers a 2D update while holding the BQL,
+     * defer a full redraw to sdl2_2d_refresh() on the main thread.
+     */
+    if (!pthread_main_np()) {
+        scon->redraw_pending = true;
+        return;
+    }
+#endif
 
     surface_data_offset = surface_bytes_per_pixel(surf) * x +
                           surface_stride(surf) * y;
@@ -100,33 +117,30 @@ void sdl2_2d_update(DisplayChangeListener *dcl,
     scon->updates++;
 }
 
-void sdl2_2d_switch(DisplayChangeListener *dcl,
-                    DisplaySurface *new_surface)
+static void sdl2_2d_apply_switch(struct sdl2_console *scon)
 {
-    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
-    DisplaySurface *old_surface = scon->surface;
+    DisplaySurface *new_surface = scon->surface;
+    bool resize = scon->window_resize_pending;
     int format = 0;
 
-    assert(!scon->opengl);
-
-    scon->surface = new_surface;
-    scon->updates = 0;
+    scon->surface_switch_pending = false;
+    scon->window_resize_pending = false;
+    scon->redraw_pending = false;
 
     if (scon->texture) {
         SDL_DestroyTexture(scon->texture);
         scon->texture = NULL;
     }
 
-    if (surface_is_placeholder(new_surface) && qemu_console_get_index(dcl->con)) {
+    if (surface_is_placeholder(new_surface) &&
+        qemu_console_get_index(scon->dcl.con)) {
         sdl2_window_destroy(scon);
         return;
     }
 
     if (!scon->real_window) {
         sdl2_window_create(scon);
-    } else if (old_surface &&
-               ((surface_width(old_surface)  != surface_width(new_surface)) ||
-                (surface_height(old_surface) != surface_height(new_surface)))) {
+    } else if (resize) {
         sdl2_window_resize(scon);
     }
 
@@ -170,6 +184,37 @@ void sdl2_2d_switch(DisplayChangeListener *dcl,
     sdl2_2d_redraw(scon);
 }
 
+void sdl2_2d_switch(DisplayChangeListener *dcl,
+                    DisplaySurface *new_surface)
+{
+    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
+    DisplaySurface *old_surface = scon->surface;
+
+    assert(!scon->opengl);
+
+    if (old_surface &&
+        (surface_width(old_surface) != surface_width(new_surface) ||
+         surface_height(old_surface) != surface_height(new_surface))) {
+        scon->window_resize_pending = true;
+    }
+    scon->surface = new_surface;
+    scon->updates = 0;
+
+#ifdef CONFIG_DARWIN
+    /*
+     * A vCPU can replace the surface while holding the BQL. Cocoa window
+     * operations can wait for the main thread, which also needs the BQL.
+     * Let the SDL refresh on the main thread apply the latest surface.
+     */
+    if (!pthread_main_np()) {
+        scon->surface_switch_pending = true;
+        return;
+    }
+#endif
+
+    sdl2_2d_apply_switch(scon);
+}
+
 void sdl2_2d_refresh(DisplayChangeListener *dcl)
 {
     struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
@@ -177,6 +222,12 @@ void sdl2_2d_refresh(DisplayChangeListener *dcl)
     assert(!scon->opengl);
     scon->in_refresh = true;
     qemu_console_hw_update(dcl->con);
+    if (scon->surface_switch_pending) {
+        sdl2_2d_apply_switch(scon);
+    } else if (scon->redraw_pending) {
+        scon->redraw_pending = false;
+        sdl2_2d_redraw(scon);
+    }
     scon->in_refresh = false;
     if (scon->updates) {
         sdl2_2d_present(scon);
