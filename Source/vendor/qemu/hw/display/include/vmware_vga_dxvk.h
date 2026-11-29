@@ -50,6 +50,12 @@ typedef enum vmsvga3d_dxvk_screen_readback_poll_result_e {
     VMSVGA3D_DXVK_SCREEN_READBACK_POLL_READY,
 } VMSVGA3DDxvkScreenReadbackPollResult;
 
+typedef enum vmsvga3d_dxvk_active_backend_e {
+    VMSVGA3D_DXVK_BACKEND_NONE = 0,
+    VMSVGA3D_DXVK_BACKEND_D3D9,
+    VMSVGA3D_DXVK_BACKEND_D3D11,
+} VMSVGA3DDxvkActiveBackend;
+
 typedef enum vmsvga3d_dxvk_view_kind_e {
     VMSVGA3D_DXVK_VIEW_SHADER_RESOURCE = 0,
     VMSVGA3D_DXVK_VIEW_RENDER_TARGET,
@@ -222,6 +228,20 @@ void vmsvga3d_dxvk_d3d11_surface_visit_views(
     void *opaque);
 bool vmsvga3d_dxvk_d3d11_surface_resident(
     const VMSVGA3DDxvkSurface *surface);
+bool vmsvga3d_dxvk_d3d9_surface_resident(
+    const VMSVGA3DDxvkSurface *surface);
+bool vmsvga3d_dxvk_cross_api_gpu_sync_enabled(void);
+VMSVGA3DDxvkActiveBackend vmsvga3d_dxvk_surface_authoritative_backend(
+    const VMSVGA3DDxvkSurface *surface, bool prefer_d3d11);
+bool vmsvga3d_dxvk_surface_needs_d3d11_to_d3d9_sync(
+    const VMSVGA3DDxvkSurface *surface);
+bool vmsvga3d_dxvk_surface_needs_d3d9_to_d3d11_sync(
+    const VMSVGA3DDxvkSurface *surface);
+bool vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface);
+bool vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface);
+void vmsvga3d_dxvk_surface_evict_d3d9_only(VMSVGA3DDxvkSurface *surface);
 uint32_t vmsvga3d_dxvk_d3d11_surface_native_format(
     const VMSVGA3DDxvkSurface *surface);
 bool vmsvga3d_dxvk_d3d11_copy_subresource_region(

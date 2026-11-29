@@ -116,6 +116,7 @@ struct vmsvga3d_dxvk_s {
     uint32_t d3d9_render_states[256];
     bool d3d9_render_state_valid[256];
     void *d3d9_bound_textures[24];
+    VMSVGA3DDxvkSurface *d3d9_bound_texture_surfaces[24];
     bool d3d9_bound_texture_valid[24];
     uint32_t d3d9_tss_values[8][34];
     bool d3d9_tss_valid[8][34];
@@ -138,6 +139,16 @@ struct vmsvga3d_dxvk_s {
     void *d3d9_vk_queue;
     void *d3d11_vk_interop_dev;
     void *d3d11_vk_queue;
+    /* Cross-API co-residency tracking (D3D9 <-> D3D11 shared surfaces). */
+    uint32_t co_resident_count;
+    VMSVGA3DDxvkSurface *d3d11_bound_rtv_surfaces[SVGA3D_MAX_RENDER_TARGETS];
+    VMSVGA3DDxvkSurface *d3d11_bound_dsv_surface;
+    VMSVGA3DDxvkSurface *d3d11_bound_om_uav_surfaces[SVGA3D_DX11_1_MAX_UAVIEWS];
+    VMSVGA3DDxvkSurface *d3d11_bound_cs_uav_surfaces[SVGA3D_DX11_1_MAX_UAVIEWS];
+    VMSVGA3DDxvkSurface *d3d11_bound_so_surfaces[SVGA3D_DX_MAX_SOTARGETS];
+    VMSVGA3DDxvkSurface *d3d11_bound_srv_surfaces[SVGA3D_NUM_SHADERTYPE]
+                                                 [SVGA3D_DX_MAX_SRVIEWS];
+    uint32_t d3d11_bound_srv_high_water[SVGA3D_NUM_SHADERTYPE];
     /* Native D3D11 state shadow cache. */
     void *d3d11_bound_blend_state;
     float d3d11_bound_blend_factor[4];
@@ -376,10 +387,17 @@ typedef struct vmsvga3d_dxvk_screen_readback_slot_s {
     VMSVGA3DD3D9Rect rects[VMSVGA3D_DXVK_SCREEN_READBACK_RECTS];
 } VMSVGA3DDxvkScreenReadbackSlot;
 
+typedef enum vmsvga3d_dxvk_gpu_auth_e {
+    VMSVGA3D_DXVK_AUTH_NONE = 0,
+    VMSVGA3D_DXVK_AUTH_D3D9,
+    VMSVGA3D_DXVK_AUTH_D3D11,
+    VMSVGA3D_DXVK_AUTH_BOTH,
+} VMSVGA3DDxvkGpuAuth;
+
 /*
  * Renderer-side lifetime object for one guest SVGA3D surface. D3D9 and D3D11
- * residency are deliberately independent; crossing generations without an
- * explicit synchronization path is rejected instead of discarding GPU data.
+ * resources may be co-resident on cross-API shared surfaces; gpu_auth tracks
+ * which resident GPU resource(s) hold authoritative pixels.
  */
 struct vmsvga3d_dxvk_surface_s {
     uint32_t sid;
@@ -423,6 +441,8 @@ struct vmsvga3d_dxvk_surface_s {
     uint32_t d3d11_present_rtv_subresource;
     uint32_t d3d11_present_rtv_format;
     bool d3d11_resident;
+    VMSVGA3DDxvkGpuAuth gpu_auth;
+    bool co_resident_counted;
 };
 
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
@@ -2425,6 +2445,8 @@ static void vmsvga3d_dxvk_d3d9_binding_cache_reset(
     memset(dxvk->d3d9_render_state_valid, 0,
            sizeof(dxvk->d3d9_render_state_valid));
     memset(dxvk->d3d9_bound_textures, 0, sizeof(dxvk->d3d9_bound_textures));
+    memset(dxvk->d3d9_bound_texture_surfaces, 0,
+           sizeof(dxvk->d3d9_bound_texture_surfaces));
     memset(dxvk->d3d9_bound_texture_valid, 0,
            sizeof(dxvk->d3d9_bound_texture_valid));
     memset(dxvk->d3d9_tss_valid, 0, sizeof(dxvk->d3d9_tss_valid));
@@ -2526,6 +2548,19 @@ static void vmsvga3d_dxvk_d3d11_binding_cache_reset(
     dxvk->d3d11_bound_index_format = 0;
     dxvk->d3d11_bound_index_offset = 0;
     dxvk->d3d11_bound_index_buffer_valid = false;
+    memset(dxvk->d3d11_bound_rtv_surfaces, 0,
+           sizeof(dxvk->d3d11_bound_rtv_surfaces));
+    dxvk->d3d11_bound_dsv_surface = NULL;
+    memset(dxvk->d3d11_bound_om_uav_surfaces, 0,
+           sizeof(dxvk->d3d11_bound_om_uav_surfaces));
+    memset(dxvk->d3d11_bound_cs_uav_surfaces, 0,
+           sizeof(dxvk->d3d11_bound_cs_uav_surfaces));
+    memset(dxvk->d3d11_bound_so_surfaces, 0,
+           sizeof(dxvk->d3d11_bound_so_surfaces));
+    memset(dxvk->d3d11_bound_srv_surfaces, 0,
+           sizeof(dxvk->d3d11_bound_srv_surfaces));
+    memset(dxvk->d3d11_bound_srv_high_water, 0,
+           sizeof(dxvk->d3d11_bound_srv_high_water));
 }
 
 static void vmsvga3d_dxvk_d3d9_legacy_present_reset(
@@ -3519,6 +3554,244 @@ bool vmsvga3d_dxvk_d3d11_surface_resident(
     return surface != NULL && surface->d3d11_resident;
 }
 
+bool vmsvga3d_dxvk_d3d9_surface_resident(
+    const VMSVGA3DDxvkSurface *surface)
+{
+    return surface != NULL && surface->d3d9_resident;
+}
+
+bool vmsvga3d_dxvk_cross_api_gpu_sync_enabled(void)
+{
+#if defined(__APPLE__)
+    return vmsvga_metal_cross_api_sync_enabled();
+#else
+    return false;
+#endif
+}
+
+VMSVGA3DDxvkActiveBackend vmsvga3d_dxvk_surface_authoritative_backend(
+    const VMSVGA3DDxvkSurface *surface, bool prefer_d3d11)
+{
+    if (surface == NULL) {
+        return VMSVGA3D_DXVK_BACKEND_NONE;
+    }
+    if (surface->d3d9_resident && surface->d3d11_resident) {
+        switch (surface->gpu_auth) {
+        case VMSVGA3D_DXVK_AUTH_D3D9:
+            return VMSVGA3D_DXVK_BACKEND_D3D9;
+        case VMSVGA3D_DXVK_AUTH_D3D11:
+            return VMSVGA3D_DXVK_BACKEND_D3D11;
+        case VMSVGA3D_DXVK_AUTH_BOTH:
+        default:
+            return prefer_d3d11 ? VMSVGA3D_DXVK_BACKEND_D3D11
+                                : VMSVGA3D_DXVK_BACKEND_D3D9;
+        }
+    }
+    if (surface->d3d11_resident) {
+        return VMSVGA3D_DXVK_BACKEND_D3D11;
+    }
+    if (surface->d3d9_resident) {
+        return VMSVGA3D_DXVK_BACKEND_D3D9;
+    }
+    return VMSVGA3D_DXVK_BACKEND_NONE;
+}
+
+bool vmsvga3d_dxvk_surface_needs_d3d11_to_d3d9_sync(
+    const VMSVGA3DDxvkSurface *surface)
+{
+    if (surface == NULL || !surface->d3d11_resident) {
+        return false;
+    }
+    if (!surface->d3d9_resident) {
+        return true;
+    }
+    return surface->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D11;
+}
+
+bool vmsvga3d_dxvk_surface_needs_d3d9_to_d3d11_sync(
+    const VMSVGA3DDxvkSurface *surface)
+{
+    if (surface == NULL || !surface->d3d9_resident) {
+        return false;
+    }
+    if (!surface->d3d11_resident) {
+        return true;
+    }
+    return surface->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9;
+}
+
+static void vmsvga3d_dxvk_surface_update_co_residency(
+    VMSVGA3DDxvkSurface *surface)
+{
+    bool both;
+
+    if (surface == NULL) {
+        return;
+    }
+    both = surface->d3d9_resident && surface->d3d11_resident;
+    if (both && !surface->co_resident_counted) {
+        surface->co_resident_counted = true;
+        if (surface->owner != NULL) {
+            surface->owner->co_resident_count++;
+        }
+    } else if (!both && surface->co_resident_counted) {
+        surface->co_resident_counted = false;
+        if (surface->owner != NULL && surface->owner->co_resident_count > 0) {
+            surface->owner->co_resident_count--;
+        }
+    }
+}
+
+static inline void vmsvga3d_dxvk_mark_d3d9_write(VMSVGA3DDxvkSurface *surface)
+{
+    if (surface != NULL && surface->d3d9_resident) {
+        surface->gpu_auth = VMSVGA3D_DXVK_AUTH_D3D9;
+    }
+}
+
+static inline void vmsvga3d_dxvk_mark_d3d11_write(VMSVGA3DDxvkSurface *surface)
+{
+    if (surface != NULL && surface->d3d11_resident) {
+        surface->gpu_auth = VMSVGA3D_DXVK_AUTH_D3D11;
+    }
+}
+
+static void vmsvga3d_dxvk_d3d9_sync_bound_before_draw(VMSVGA3DDxvk *dxvk)
+{
+    uint32_t i;
+
+    if (dxvk == NULL || dxvk->co_resident_count == 0) {
+        return;
+    }
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d9_bound_texture_surfaces); i++) {
+        VMSVGA3DDxvkSurface *surf = dxvk->d3d9_bound_texture_surfaces[i];
+
+        if (surf != NULL && surf->d3d9_resident && surf->d3d11_resident &&
+            surf->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D11) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(dxvk, surf);
+        }
+    }
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d9_bound_render_targets); i++) {
+        VMSVGA3DDxvkSurface *surf = dxvk->d3d9_bound_render_targets[i];
+
+        if (surf != NULL && surf->d3d9_resident && surf->d3d11_resident &&
+            surf->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D11) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(dxvk, surf);
+        }
+    }
+    if (dxvk->d3d9_bound_depth_stencil != NULL &&
+        dxvk->d3d9_bound_depth_stencil->d3d9_resident &&
+        dxvk->d3d9_bound_depth_stencil->d3d11_resident &&
+        dxvk->d3d9_bound_depth_stencil->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D11) {
+        (void)vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+            dxvk, dxvk->d3d9_bound_depth_stencil);
+    }
+}
+
+static void vmsvga3d_dxvk_d3d9_mark_bound_targets_dirty(VMSVGA3DDxvk *dxvk)
+{
+    uint32_t i;
+
+    if (dxvk == NULL) {
+        return;
+    }
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d9_bound_render_targets); i++) {
+        vmsvga3d_dxvk_mark_d3d9_write(dxvk->d3d9_bound_render_targets[i]);
+    }
+    vmsvga3d_dxvk_mark_d3d9_write(dxvk->d3d9_bound_depth_stencil);
+}
+
+static void vmsvga3d_dxvk_d3d11_sync_bound_before_draw(VMSVGA3DDxvk *dxvk,
+                                                       bool compute)
+{
+    uint32_t i;
+    uint32_t stage;
+
+    if (dxvk == NULL || dxvk->co_resident_count == 0) {
+        return;
+    }
+    if (compute) {
+        for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_cs_uav_surfaces); i++) {
+            VMSVGA3DDxvkSurface *surf = dxvk->d3d11_bound_cs_uav_surfaces[i];
+
+            if (surf != NULL && surf->d3d9_resident && surf->d3d11_resident &&
+                surf->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+                (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, surf);
+            }
+        }
+        for (i = 0; i < dxvk->d3d11_bound_srv_high_water[5]; i++) {
+            VMSVGA3DDxvkSurface *surf = dxvk->d3d11_bound_srv_surfaces[5][i];
+
+            if (surf != NULL && surf->d3d9_resident && surf->d3d11_resident &&
+                surf->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+                (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, surf);
+            }
+        }
+        return;
+    }
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_rtv_surfaces); i++) {
+        VMSVGA3DDxvkSurface *surf = dxvk->d3d11_bound_rtv_surfaces[i];
+
+        if (surf != NULL && surf->d3d9_resident && surf->d3d11_resident &&
+            surf->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, surf);
+        }
+    }
+    if (dxvk->d3d11_bound_dsv_surface != NULL &&
+        dxvk->d3d11_bound_dsv_surface->d3d9_resident &&
+        dxvk->d3d11_bound_dsv_surface->d3d11_resident &&
+        dxvk->d3d11_bound_dsv_surface->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+        (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(
+            dxvk, dxvk->d3d11_bound_dsv_surface);
+    }
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_om_uav_surfaces); i++) {
+        VMSVGA3DDxvkSurface *surf = dxvk->d3d11_bound_om_uav_surfaces[i];
+
+        if (surf != NULL && surf->d3d9_resident && surf->d3d11_resident &&
+            surf->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, surf);
+        }
+    }
+    for (stage = 0; stage < 5u; stage++) {
+        uint32_t limit = dxvk->d3d11_bound_srv_high_water[stage];
+
+        for (i = 0; i < limit; i++) {
+            VMSVGA3DDxvkSurface *surf = dxvk->d3d11_bound_srv_surfaces[stage][i];
+
+            if (surf != NULL && surf->d3d9_resident && surf->d3d11_resident &&
+                surf->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+                (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, surf);
+            }
+        }
+    }
+}
+
+static void vmsvga3d_dxvk_d3d11_mark_bound_targets_dirty(VMSVGA3DDxvk *dxvk,
+                                                         bool compute)
+{
+    uint32_t i;
+
+    if (dxvk == NULL) {
+        return;
+    }
+    if (compute) {
+        for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_cs_uav_surfaces); i++) {
+            vmsvga3d_dxvk_mark_d3d11_write(dxvk->d3d11_bound_cs_uav_surfaces[i]);
+        }
+        return;
+    }
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_rtv_surfaces); i++) {
+        vmsvga3d_dxvk_mark_d3d11_write(dxvk->d3d11_bound_rtv_surfaces[i]);
+    }
+    vmsvga3d_dxvk_mark_d3d11_write(dxvk->d3d11_bound_dsv_surface);
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_om_uav_surfaces); i++) {
+        vmsvga3d_dxvk_mark_d3d11_write(dxvk->d3d11_bound_om_uav_surfaces[i]);
+    }
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_so_surfaces); i++) {
+        vmsvga3d_dxvk_mark_d3d11_write(dxvk->d3d11_bound_so_surfaces[i]);
+    }
+}
+
 uint32_t vmsvga3d_dxvk_d3d11_surface_native_format(
     const VMSVGA3DDxvkSurface *surface)
 {
@@ -3619,12 +3892,57 @@ static void vmsvga3d_dxvk_d3d9_target_cache_invalidate_surface(
         dxvk->d3d9_bound_depth_stencil_valid = false;
     }
 
-    if (surface->d3d9_resource != NULL) {
-        for (i = 0; i < G_N_ELEMENTS(dxvk->d3d9_bound_textures); i++) {
-            if (dxvk->d3d9_bound_texture_valid[i] &&
-                dxvk->d3d9_bound_textures[i] == surface->d3d9_resource) {
-                dxvk->d3d9_bound_textures[i] = NULL;
-                dxvk->d3d9_bound_texture_valid[i] = false;
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d9_bound_textures); i++) {
+        if (dxvk->d3d9_bound_texture_surfaces[i] == surface ||
+            (surface->d3d9_resource != NULL &&
+             dxvk->d3d9_bound_texture_valid[i] &&
+             dxvk->d3d9_bound_textures[i] == surface->d3d9_resource)) {
+            dxvk->d3d9_bound_textures[i] = NULL;
+            dxvk->d3d9_bound_texture_surfaces[i] = NULL;
+            dxvk->d3d9_bound_texture_valid[i] = false;
+        }
+    }
+}
+
+static void vmsvga3d_dxvk_d3d11_binding_cache_invalidate_surface(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface)
+{
+    uint32_t i;
+    uint32_t stage;
+
+    if (dxvk == NULL || surface == NULL) {
+        return;
+    }
+
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_rtv_surfaces); i++) {
+        if (dxvk->d3d11_bound_rtv_surfaces[i] == surface) {
+            dxvk->d3d11_bound_rtv_surfaces[i] = NULL;
+        }
+    }
+    if (dxvk->d3d11_bound_dsv_surface == surface) {
+        dxvk->d3d11_bound_dsv_surface = NULL;
+    }
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_om_uav_surfaces); i++) {
+        if (dxvk->d3d11_bound_om_uav_surfaces[i] == surface) {
+            dxvk->d3d11_bound_om_uav_surfaces[i] = NULL;
+        }
+    }
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_cs_uav_surfaces); i++) {
+        if (dxvk->d3d11_bound_cs_uav_surfaces[i] == surface) {
+            dxvk->d3d11_bound_cs_uav_surfaces[i] = NULL;
+        }
+    }
+    for (i = 0; i < G_N_ELEMENTS(dxvk->d3d11_bound_so_surfaces); i++) {
+        if (dxvk->d3d11_bound_so_surfaces[i] == surface) {
+            dxvk->d3d11_bound_so_surfaces[i] = NULL;
+        }
+    }
+    for (stage = 0; stage < SVGA3D_NUM_SHADERTYPE; stage++) {
+        uint32_t limit = dxvk->d3d11_bound_srv_high_water[stage];
+
+        for (i = 0; i < limit; i++) {
+            if (dxvk->d3d11_bound_srv_surfaces[stage][i] == surface) {
+                dxvk->d3d11_bound_srv_surfaces[stage][i] = NULL;
             }
         }
     }
@@ -3745,6 +4063,9 @@ static void vmsvga3d_dxvk_surface_evict_d3d9(
     surface->d3d9_readback_height = 0;
     surface->d3d9_resident = false;
     surface->d3d9_has_bounce = false;
+    surface->gpu_auth = surface->d3d11_resident ? VMSVGA3D_DXVK_AUTH_D3D11
+                                                : VMSVGA3D_DXVK_AUTH_NONE;
+    vmsvga3d_dxvk_surface_update_co_residency(surface);
 }
 
 static void vmsvga3d_dxvk_surface_evict_d3d11(
@@ -3754,6 +4075,8 @@ static void vmsvga3d_dxvk_surface_evict_d3d11(
         return;
     }
 
+    vmsvga3d_dxvk_d3d11_binding_cache_invalidate_surface(
+        surface->owner, surface);
     vmsvga3d_dxvk_d3d11_view_surface_destroy(surface);
     vmsvga3d_dxvk_d3d11_present_views_destroy(surface);
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
@@ -3780,6 +4103,14 @@ static void vmsvga3d_dxvk_surface_evict_d3d11(
     surface->d3d11_readback_staging_height = 0;
     memset(&surface->d3d11_desc, 0, sizeof(surface->d3d11_desc));
     surface->d3d11_resident = false;
+    surface->gpu_auth = surface->d3d9_resident ? VMSVGA3D_DXVK_AUTH_D3D9
+                                               : VMSVGA3D_DXVK_AUTH_NONE;
+    vmsvga3d_dxvk_surface_update_co_residency(surface);
+}
+
+void vmsvga3d_dxvk_surface_evict_d3d9_only(VMSVGA3DDxvkSurface *surface)
+{
+    vmsvga3d_dxvk_surface_evict_d3d9(surface);
 }
 
 void vmsvga3d_dxvk_surface_evict(VMSVGA3DDxvkSurface *surface)
@@ -3791,9 +4122,18 @@ void vmsvga3d_dxvk_surface_evict(VMSVGA3DDxvkSurface *surface)
 void vmsvga3d_dxvk_surface_set_renderer(VMSVGA3DDxvkSurface *surface,
                                         VMSVGA3DDxvk *dxvk)
 {
-    if (surface != NULL) {
-        surface->owner = dxvk;
+    if (surface == NULL) {
+        return;
     }
+    if (surface->co_resident_counted && surface->owner != dxvk) {
+        if (surface->owner != NULL && surface->owner->co_resident_count > 0) {
+            surface->owner->co_resident_count--;
+        }
+        if (dxvk != NULL) {
+            dxvk->co_resident_count++;
+        }
+    }
+    surface->owner = dxvk;
 }
 
 void vmsvga3d_dxvk_surface_destroy(VMSVGA3DDxvkSurface *surface)
@@ -3824,7 +4164,8 @@ bool vmsvga3d_dxvk_d3d9_buffer_compatible(
     uint32_t length, uint32_t format)
 {
     if (surface == NULL || !surface->d3d9_resident ||
-        surface->d3d9_resource == NULL || surface->d3d11_resident ||
+        surface->d3d9_resource == NULL ||
+        vmsvga3d_dxvk_surface_needs_d3d11_to_d3d9_sync(surface) ||
         surface->d3d9_length != length) {
         return false;
     }
@@ -3982,7 +4323,7 @@ bool vmsvga3d_dxvk_surface_materialize(
     int32_t result = -1;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || surface == NULL || resource_plan == NULL ||
-        !resource_plan->primary.valid || surface->d3d11_resident) {
+        !resource_plan->primary.valid) {
         return false;
     }
 
@@ -4375,6 +4716,10 @@ bool vmsvga3d_dxvk_surface_materialize(
     surface->d3d9_length = primary_desc->length;
     surface->d3d9_levels = primary_desc->levels;
     surface->d3d9_resident = true;
+    if (!surface->d3d11_resident) {
+        surface->gpu_auth = VMSVGA3D_DXVK_AUTH_D3D9;
+    }
+    vmsvga3d_dxvk_surface_update_co_residency(surface);
 
     if (resource_plan->use == VMSVGA3D_D3D9_RESOURCE_USE_COLOR_TARGET &&
         primary_desc->multisample_type !=
@@ -4430,7 +4775,7 @@ bool vmsvga3d_dxvk_surface_generate_mipmaps(
 {
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     if (!vmsvga3d_dxvk_ready(dxvk) || surface == NULL ||
-        surface->owner != dxvk || surface->d3d11_resident ||
+        surface->owner != dxvk ||
         !surface->d3d9_resident || surface->d3d9_resource == NULL ||
         (surface->d3d9_resource_type != VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE &&
          surface->d3d9_resource_type != VMSVGA3D_D3D9_HOST_RESOURCE_CUBE_TEXTURE &&
@@ -4438,8 +4783,17 @@ bool vmsvga3d_dxvk_surface_generate_mipmaps(
         return false;
     }
 
-    return vmsvga3d_dxvk_d3d9_generate_mip_sublevels(
-        surface->d3d9_resource, filter);
+    if (surface->d3d11_resident &&
+        surface->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D11) {
+        (void)vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(dxvk, surface);
+    }
+
+    if (!vmsvga3d_dxvk_d3d9_generate_mip_sublevels(
+            surface->d3d9_resource, filter)) {
+        return false;
+    }
+    vmsvga3d_dxvk_mark_d3d9_write(surface);
+    return true;
 #else
     (void)dxvk;
     (void)surface;
@@ -4468,7 +4822,7 @@ bool vmsvga3d_dxvk_d3d11_surface_materialize(
     uint32_t i;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_device == NULL ||
-        surface == NULL || surface->d3d9_resident) {
+        surface == NULL) {
         return false;
     }
 
@@ -4603,6 +4957,10 @@ bool vmsvga3d_dxvk_d3d11_surface_materialize(
     surface->d3d11_resource = resource;
     surface->d3d11_desc = *resource_desc;
     surface->d3d11_resident = true;
+    if (!surface->d3d9_resident) {
+        surface->gpu_auth = VMSVGA3D_DXVK_AUTH_D3D11;
+    }
+    vmsvga3d_dxvk_surface_update_co_residency(surface);
 
     return true;
 #else
@@ -4740,16 +5098,16 @@ bool vmsvga3d_dxvk_d3d11_generate_mips(
 {
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkD3D11GenerateMips generate_mips = NULL;
-    void *view;
+    VMSVGA3DDxvkView *view_entry;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context == NULL) {
         return false;
     }
 
-    view = vmsvga3d_dxvk_d3d11_view_object(
-        dxvk, VMSVGA3D_DXVK_VIEW_SHADER_RESOURCE, cid, view_id);
+    view_entry = vmsvga3d_dxvk_d3d11_view_find(
+        dxvk, VMSVGA3D_DXVK_VIEW_SHADER_RESOURCE, cid, view_id, NULL);
 
-    if (view == NULL ||
+    if (view_entry == NULL || view_entry->view == NULL ||
         !vmsvga3d_dxvk_get_method(
             dxvk->d3d11_context,
             VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_GENERATE_MIPS,
@@ -4757,7 +5115,15 @@ bool vmsvga3d_dxvk_d3d11_generate_mips(
         return false;
     }
 
-    generate_mips(dxvk->d3d11_context, view);
+    if (dxvk->co_resident_count != 0 && view_entry->surface != NULL &&
+        view_entry->surface->d3d9_resident &&
+        view_entry->surface->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+        (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(
+            dxvk, view_entry->surface);
+    }
+
+    generate_mips(dxvk->d3d11_context, view_entry->view);
+    vmsvga3d_dxvk_mark_d3d11_write(view_entry->surface);
     return true;
 #else
     (void)dxvk;
@@ -4997,6 +5363,7 @@ bool vmsvga3d_dxvk_d3d11_set_shader_resources(
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkD3D11SetShaderResources set_views = NULL;
     void *views[SVGA3D_DX_MAX_SRVIEWS] = { NULL };
+    VMSVGA3DDxvkSurface *surfaces[SVGA3D_DX_MAX_SRVIEWS] = { NULL };
     uint32_t method;
     uint32_t i;
 
@@ -5033,8 +5400,11 @@ bool vmsvga3d_dxvk_d3d11_set_shader_resources(
 
     for (i = 0; i < view_count; i++) {
         if (view_ids[i] != SVGA3D_INVALID_ID) {
-            views[i] = vmsvga3d_dxvk_d3d11_view_object(
-                dxvk, VMSVGA3D_DXVK_VIEW_SHADER_RESOURCE, cid, view_ids[i]);
+            VMSVGA3DDxvkView *v = vmsvga3d_dxvk_d3d11_view_find(
+                dxvk, VMSVGA3D_DXVK_VIEW_SHADER_RESOURCE, cid, view_ids[i],
+                NULL);
+            views[i] = v != NULL ? v->view : NULL;
+            surfaces[i] = v != NULL ? v->surface : NULL;
             if (views[i] == NULL) {
                 /* The guest still names this SRV, but native realization may
                  * have failed after a cached view was retired.  Submit a NULL
@@ -5062,6 +5432,13 @@ bool vmsvga3d_dxvk_d3d11_set_shader_resources(
     }
 
     set_views(dxvk->d3d11_context, start_slot, view_count, views);
+    for (i = 0; i < view_count; i++) {
+        dxvk->d3d11_bound_srv_surfaces[stage_index][start_slot + i] =
+            surfaces[i];
+    }
+    if (start_slot + view_count > dxvk->d3d11_bound_srv_high_water[stage_index]) {
+        dxvk->d3d11_bound_srv_high_water[stage_index] = start_slot + view_count;
+    }
 
     return true;
 #else
@@ -5453,6 +5830,9 @@ bool vmsvga3d_dxvk_d3d11_set_stream_output_targets(
     /* VirtualBox always rebinds the complete four-target SO table. */
     set_targets(dxvk->d3d11_context, SVGA3D_DX_MAX_SOTARGETS,
                 buffers, offsets);
+    for (i = 0; i < SVGA3D_DX_MAX_SOTARGETS; i++) {
+        dxvk->d3d11_bound_so_surfaces[i] = surfaces[i];
+    }
 
     return true;
 #else
@@ -5898,7 +6278,9 @@ bool vmsvga3d_dxvk_d3d11_draw(
         return false;
     }
 
+    vmsvga3d_dxvk_d3d11_sync_bound_before_draw(dxvk, false);
     draw(dxvk->d3d11_context, vertex_count, start_vertex_location);
+    vmsvga3d_dxvk_d3d11_mark_bound_targets_dirty(dxvk, false);
     return true;
 #else
     (void)dxvk;
@@ -5923,8 +6305,10 @@ bool vmsvga3d_dxvk_d3d11_draw_indexed(
         return false;
     }
 
+    vmsvga3d_dxvk_d3d11_sync_bound_before_draw(dxvk, false);
     draw_indexed(dxvk->d3d11_context, index_count, start_index_location,
                  base_vertex_location);
+    vmsvga3d_dxvk_d3d11_mark_bound_targets_dirty(dxvk, false);
 
     return true;
 #else
@@ -5952,9 +6336,11 @@ bool vmsvga3d_dxvk_d3d11_draw_instanced(
         return false;
     }
 
+    vmsvga3d_dxvk_d3d11_sync_bound_before_draw(dxvk, false);
     draw_instanced(dxvk->d3d11_context, vertex_count_per_instance,
                    instance_count, start_vertex_location,
                    start_instance_location);
+    vmsvga3d_dxvk_d3d11_mark_bound_targets_dirty(dxvk, false);
 
     return true;
 #else
@@ -5983,9 +6369,11 @@ bool vmsvga3d_dxvk_d3d11_draw_indexed_instanced(
         return false;
     }
 
+    vmsvga3d_dxvk_d3d11_sync_bound_before_draw(dxvk, false);
     draw_indexed_instanced(dxvk->d3d11_context, index_count_per_instance,
                            instance_count, start_index_location,
                            base_vertex_location, start_instance_location);
+    vmsvga3d_dxvk_d3d11_mark_bound_targets_dirty(dxvk, false);
 
     return true;
 #else
@@ -6029,7 +6417,9 @@ bool vmsvga3d_dxvk_d3d11_draw_indexed_instanced_indirect(
         return false;
     }
 
+    vmsvga3d_dxvk_d3d11_sync_bound_before_draw(dxvk, false);
     draw_indirect(dxvk->d3d11_context, buffer, aligned_byte_offset);
+    vmsvga3d_dxvk_d3d11_mark_bound_targets_dirty(dxvk, false);
 
     return true;
 #else
@@ -6070,7 +6460,9 @@ bool vmsvga3d_dxvk_d3d11_draw_instanced_indirect(
         return false;
     }
 
+    vmsvga3d_dxvk_d3d11_sync_bound_before_draw(dxvk, false);
     draw_indirect(dxvk->d3d11_context, buffer, aligned_byte_offset);
+    vmsvga3d_dxvk_d3d11_mark_bound_targets_dirty(dxvk, false);
 
     return true;
 #else
@@ -6093,7 +6485,9 @@ bool vmsvga3d_dxvk_d3d11_draw_auto(VMSVGA3DDxvk *dxvk)
         return false;
     }
 
+    vmsvga3d_dxvk_d3d11_sync_bound_before_draw(dxvk, false);
     draw_auto(dxvk->d3d11_context);
+    vmsvga3d_dxvk_d3d11_mark_bound_targets_dirty(dxvk, false);
 
     return true;
 #else
@@ -6116,8 +6510,10 @@ bool vmsvga3d_dxvk_d3d11_dispatch(
         return false;
     }
 
+    vmsvga3d_dxvk_d3d11_sync_bound_before_draw(dxvk, true);
     dispatch(dxvk->d3d11_context, thread_group_count_x, thread_group_count_y,
              thread_group_count_z);
+    vmsvga3d_dxvk_d3d11_mark_bound_targets_dirty(dxvk, true);
 
     return true;
 #else
@@ -6159,7 +6555,9 @@ bool vmsvga3d_dxvk_d3d11_dispatch_indirect(
         return false;
     }
 
+    vmsvga3d_dxvk_d3d11_sync_bound_before_draw(dxvk, true);
     dispatch_indirect(dxvk->d3d11_context, buffer, aligned_byte_offset);
+    vmsvga3d_dxvk_d3d11_mark_bound_targets_dirty(dxvk, true);
     return true;
 #else
     (void)dxvk;
@@ -6761,6 +7159,7 @@ bool vmsvga3d_dxvk_d3d11_unbind_cs_unordered_access_views(
         if ((modified[slot / 64u] &
              (UINT64_C(1) << (slot % 64u))) != 0) {
             set_views(dxvk->d3d11_context, slot, 1, &null_view, NULL);
+            dxvk->d3d11_bound_cs_uav_surfaces[slot] = NULL;
         }
     }
 
@@ -6782,6 +7181,7 @@ bool vmsvga3d_dxvk_d3d11_set_cs_unordered_access_views(
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkD3D11CSSetUnorderedAccessViews set_views = NULL;
     void *views[SVGA3D_DX11_1_MAX_UAVIEWS] = { NULL };
+    VMSVGA3DDxvkSurface *surfaces[SVGA3D_DX11_1_MAX_UAVIEWS] = { NULL };
     uint32_t i;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context == NULL ||
@@ -6794,12 +7194,14 @@ bool vmsvga3d_dxvk_d3d11_set_cs_unordered_access_views(
 
     for (i = 0; i < view_count; i++) {
         if (view_ids[i] != SVGA3D_INVALID_ID) {
-            views[i] = vmsvga3d_dxvk_d3d11_view_object(
-                dxvk, VMSVGA3D_DXVK_VIEW_UNORDERED_ACCESS, cid,
-                view_ids[i]);
-            if (views[i] == NULL) {
+            VMSVGA3DDxvkView *v = vmsvga3d_dxvk_d3d11_view_find(
+                dxvk, VMSVGA3D_DXVK_VIEW_UNORDERED_ACCESS, cid, view_ids[i],
+                NULL);
+            if (v == NULL || v->view == NULL) {
                 return false;
             }
+            views[i] = v->view;
+            surfaces[i] = v->surface;
         }
     }
 
@@ -6816,6 +7218,9 @@ bool vmsvga3d_dxvk_d3d11_set_cs_unordered_access_views(
 
     set_views(dxvk->d3d11_context, start_slot, view_count, views,
               initial_counts);
+    for (i = 0; i < view_count; i++) {
+        dxvk->d3d11_bound_cs_uav_surfaces[start_slot + i] = surfaces[i];
+    }
 
     return true;
 #else
@@ -6838,8 +7243,11 @@ bool vmsvga3d_dxvk_d3d11_set_render_targets_and_uavs(
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkD3D11OMSetRenderTargetsAndUAVs set_targets = NULL;
     void *render_targets[SVGA3D_MAX_RENDER_TARGETS] = { NULL };
+    VMSVGA3DDxvkSurface *rtv_surfaces[SVGA3D_MAX_RENDER_TARGETS] = { NULL };
     void *unordered_access_views[SVGA3D_DX11_1_MAX_UAVIEWS] = { NULL };
+    VMSVGA3DDxvkSurface *uav_surfaces[SVGA3D_DX11_1_MAX_UAVIEWS] = { NULL };
     void *depth_stencil = NULL;
+    VMSVGA3DDxvkSurface *dsv_surface = NULL;
     uint32_t i;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context == NULL ||
@@ -6854,32 +7262,38 @@ bool vmsvga3d_dxvk_d3d11_set_render_targets_and_uavs(
 
     for (i = 0; i < render_target_count; i++) {
         if (render_target_ids[i] != SVGA3D_INVALID_ID) {
-            render_targets[i] = vmsvga3d_dxvk_d3d11_view_object(
+            VMSVGA3DDxvkView *v = vmsvga3d_dxvk_d3d11_view_find(
                 dxvk, VMSVGA3D_DXVK_VIEW_RENDER_TARGET, cid,
-                render_target_ids[i]);
-            if (render_targets[i] == NULL) {
+                render_target_ids[i], NULL);
+            if (v == NULL || v->view == NULL) {
                 return false;
             }
+            render_targets[i] = v->view;
+            rtv_surfaces[i] = v->surface;
         }
     }
 
     if (depth_stencil_view_id != SVGA3D_INVALID_ID) {
-        depth_stencil = vmsvga3d_dxvk_d3d11_view_object(
+        VMSVGA3DDxvkView *v = vmsvga3d_dxvk_d3d11_view_find(
             dxvk, VMSVGA3D_DXVK_VIEW_DEPTH_STENCIL, cid,
-            depth_stencil_view_id);
-        if (depth_stencil == NULL) {
+            depth_stencil_view_id, NULL);
+        if (v == NULL || v->view == NULL) {
             return false;
         }
+        depth_stencil = v->view;
+        dsv_surface = v->surface;
     }
 
     for (i = 0; i < uav_count; i++) {
         if (uav_ids[i] != SVGA3D_INVALID_ID) {
-            unordered_access_views[i] = vmsvga3d_dxvk_d3d11_view_object(
+            VMSVGA3DDxvkView *v = vmsvga3d_dxvk_d3d11_view_find(
                 dxvk, VMSVGA3D_DXVK_VIEW_UNORDERED_ACCESS, cid,
-                uav_ids[i]);
-            if (unordered_access_views[i] == NULL) {
+                uav_ids[i], NULL);
+            if (v == NULL || v->view == NULL) {
                 return false;
             }
+            unordered_access_views[i] = v->view;
+            uav_surfaces[i] = v->surface;
         }
     }
 
@@ -6893,6 +7307,17 @@ bool vmsvga3d_dxvk_d3d11_set_render_targets_and_uavs(
     set_targets(dxvk->d3d11_context, render_target_count, render_targets,
                 depth_stencil, uav_start_slot, uav_count,
                 unordered_access_views, initial_counts);
+    memset(dxvk->d3d11_bound_rtv_surfaces, 0,
+           sizeof(dxvk->d3d11_bound_rtv_surfaces));
+    for (i = 0; i < render_target_count; i++) {
+        dxvk->d3d11_bound_rtv_surfaces[i] = rtv_surfaces[i];
+    }
+    dxvk->d3d11_bound_dsv_surface = dsv_surface;
+    memset(dxvk->d3d11_bound_om_uav_surfaces, 0,
+           sizeof(dxvk->d3d11_bound_om_uav_surfaces));
+    for (i = 0; i < uav_count; i++) {
+        dxvk->d3d11_bound_om_uav_surfaces[uav_start_slot + i] = uav_surfaces[i];
+    }
 
     return true;
 #else
@@ -6917,7 +7342,9 @@ bool vmsvga3d_dxvk_d3d11_set_render_targets(
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkD3D11OMSetRenderTargets set_targets = NULL;
     void *render_targets[SVGA3D_MAX_RENDER_TARGETS] = { NULL };
+    VMSVGA3DDxvkSurface *rtv_surfaces[SVGA3D_MAX_RENDER_TARGETS] = { NULL };
     void *depth_stencil = NULL;
+    VMSVGA3DDxvkSurface *dsv_surface = NULL;
     uint32_t i;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context == NULL ||
@@ -6928,22 +7355,26 @@ bool vmsvga3d_dxvk_d3d11_set_render_targets(
 
     for (i = 0; i < render_target_count; i++) {
         if (render_target_ids[i] != SVGA3D_INVALID_ID) {
-            render_targets[i] = vmsvga3d_dxvk_d3d11_view_object(
+            VMSVGA3DDxvkView *v = vmsvga3d_dxvk_d3d11_view_find(
                 dxvk, VMSVGA3D_DXVK_VIEW_RENDER_TARGET, cid,
-                render_target_ids[i]);
-            if (render_targets[i] == NULL) {
+                render_target_ids[i], NULL);
+            if (v == NULL || v->view == NULL) {
                 return false;
             }
+            render_targets[i] = v->view;
+            rtv_surfaces[i] = v->surface;
         }
     }
 
     if (depth_stencil_view_id != SVGA3D_INVALID_ID) {
-        depth_stencil = vmsvga3d_dxvk_d3d11_view_object(
+        VMSVGA3DDxvkView *v = vmsvga3d_dxvk_d3d11_view_find(
             dxvk, VMSVGA3D_DXVK_VIEW_DEPTH_STENCIL, cid,
-            depth_stencil_view_id);
-        if (depth_stencil == NULL) {
+            depth_stencil_view_id, NULL);
+        if (v == NULL || v->view == NULL) {
             return false;
         }
+        depth_stencil = v->view;
+        dsv_surface = v->surface;
     }
 
     if (!vmsvga3d_dxvk_get_method(
@@ -6955,6 +7386,14 @@ bool vmsvga3d_dxvk_d3d11_set_render_targets(
 
     set_targets(dxvk->d3d11_context, render_target_count, render_targets,
                 depth_stencil);
+    memset(dxvk->d3d11_bound_rtv_surfaces, 0,
+           sizeof(dxvk->d3d11_bound_rtv_surfaces));
+    for (i = 0; i < render_target_count; i++) {
+        dxvk->d3d11_bound_rtv_surfaces[i] = rtv_surfaces[i];
+    }
+    dxvk->d3d11_bound_dsv_surface = dsv_surface;
+    memset(dxvk->d3d11_bound_om_uav_surfaces, 0,
+           sizeof(dxvk->d3d11_bound_om_uav_surfaces));
 
     (void)uav_start_slot;
     return true;
@@ -7889,7 +8328,18 @@ bool vmsvga3d_dxvk_d3d11_present_blt(
     memcpy(mapped.data, &constants, sizeof(constants));
     unmap(dxvk->d3d11_context, dxvk->d3d11_blit_constant_buffer, 0);
     mapped_valid = false;
+    if (dxvk->co_resident_count != 0) {
+        if (source->d3d9_resident &&
+            source->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, source);
+        }
+        if (destination != source && destination->d3d9_resident &&
+            destination->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, destination);
+        }
+    }
     draw(dxvk->d3d11_context, 4, 0);
+    vmsvga3d_dxvk_mark_d3d11_write(destination);
     success = true;
 
 out:
@@ -10597,10 +11047,22 @@ bool vmsvga3d_dxvk_d3d11_copy_subresource_region(
     native.bottom = box->bottom;
     native.back = box->back;
 
+    if (dxvk->co_resident_count != 0) {
+        if (source->d3d9_resident &&
+            source->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, source);
+        }
+        if (destination != source && destination->d3d9_resident &&
+            destination->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, destination);
+        }
+    }
+
     copy_region(dxvk->d3d11_context, destination->d3d11_resource,
                 destination_subresource, destination_x, destination_y,
                 destination_z, source->d3d11_resource, source_subresource,
                 &native);
+    vmsvga3d_dxvk_mark_d3d11_write(destination);
 
     return true;
 #else
@@ -10634,8 +11096,14 @@ bool vmsvga3d_dxvk_d3d11_copy_resource(
         return false;
     }
 
+    if (dxvk->co_resident_count != 0 && source->d3d9_resident &&
+        source->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+        (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, source);
+    }
+
     copy_resource(dxvk->d3d11_context, destination->d3d11_resource,
                   source->d3d11_resource);
+    vmsvga3d_dxvk_mark_d3d11_write(destination);
 
     return true;
 #else
@@ -10668,6 +11136,7 @@ bool vmsvga3d_dxvk_d3d11_resolve_subresource(
     resolve_subresource(dxvk->d3d11_context, destination->d3d11_resource,
                         destination_subresource, source->d3d11_resource,
                         source_subresource, format);
+    vmsvga3d_dxvk_mark_d3d11_write(destination);
 
     return true;
 #else
@@ -10692,8 +11161,7 @@ bool vmsvga3d_dxvk_d3d11_update_subresource(
     VMSVGA3DDxvkD3D11Box native;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || surface == NULL || source_box == NULL ||
-        data == NULL || row_pitch == 0 || depth_pitch == 0 ||
-        surface->d3d9_resident) {
+        data == NULL || row_pitch == 0 || depth_pitch == 0) {
         return false;
     }
 
@@ -10718,6 +11186,7 @@ bool vmsvga3d_dxvk_d3d11_update_subresource(
 
     update(dxvk->d3d11_context, surface->d3d11_resource, subresource, &native,
            data, row_pitch, depth_pitch);
+    vmsvga3d_dxvk_mark_d3d11_write(surface);
 
     return true;
 #else
@@ -10770,7 +11239,7 @@ bool vmsvga3d_dxvk_d3d11_readback_subresource_box(
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_device == NULL ||
         dxvk->d3d11_context == NULL || surface == NULL || data == NULL ||
         row_bytes == 0 || row_pitch < row_bytes || row_count == 0 ||
-        depth_pitch == 0 || depth_count == 0 || surface->d3d9_resident) {
+        depth_pitch == 0 || depth_count == 0) {
         return false;
     }
 
@@ -11150,8 +11619,7 @@ bool vmsvga3d_dxvk_d3d11_readback_subresource_boxes(
         source_boxes == NULL || box_count == 0 || data == NULL ||
         bytes_per_pixel == 0 || row_pitch == 0 || data_size == 0 ||
         (secondary_data != NULL &&
-         (secondary_row_pitch == 0 || secondary_data_size == 0)) ||
-        surface->d3d9_resident) {
+         (secondary_row_pitch == 0 || secondary_data_size == 0))) {
         return false;
     }
 
@@ -11519,17 +11987,17 @@ bool vmsvga3d_dxvk_d3d11_clear_unordered_access_view_uint(
 {
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkD3D11ClearUnorderedAccessViewUint clear_view = NULL;
-    void *view;
+    VMSVGA3DDxvkView *view_entry;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context == NULL ||
         values == NULL) {
         return false;
     }
 
-    view = vmsvga3d_dxvk_d3d11_view_object(
-        dxvk, VMSVGA3D_DXVK_VIEW_UNORDERED_ACCESS, cid, view_id);
+    view_entry = vmsvga3d_dxvk_d3d11_view_find(
+        dxvk, VMSVGA3D_DXVK_VIEW_UNORDERED_ACCESS, cid, view_id, NULL);
 
-    if (view == NULL ||
+    if (view_entry == NULL || view_entry->view == NULL ||
         !vmsvga3d_dxvk_get_method(
             dxvk->d3d11_context,
             VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_CLEAR_UAV_UINT,
@@ -11537,7 +12005,8 @@ bool vmsvga3d_dxvk_d3d11_clear_unordered_access_view_uint(
         return false;
     }
 
-    clear_view(dxvk->d3d11_context, view, values);
+    clear_view(dxvk->d3d11_context, view_entry->view, values);
+    vmsvga3d_dxvk_mark_d3d11_write(view_entry->surface);
 
     return true;
 #else
@@ -11555,17 +12024,17 @@ bool vmsvga3d_dxvk_d3d11_clear_unordered_access_view_float(
 {
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkD3D11ClearUnorderedAccessViewFloat clear_view = NULL;
-    void *view;
+    VMSVGA3DDxvkView *view_entry;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context == NULL ||
         values == NULL) {
         return false;
     }
 
-    view = vmsvga3d_dxvk_d3d11_view_object(
-        dxvk, VMSVGA3D_DXVK_VIEW_UNORDERED_ACCESS, cid, view_id);
+    view_entry = vmsvga3d_dxvk_d3d11_view_find(
+        dxvk, VMSVGA3D_DXVK_VIEW_UNORDERED_ACCESS, cid, view_id, NULL);
 
-    if (view == NULL ||
+    if (view_entry == NULL || view_entry->view == NULL ||
         !vmsvga3d_dxvk_get_method(
             dxvk->d3d11_context,
             VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_CLEAR_UAV_FLOAT,
@@ -11573,7 +12042,8 @@ bool vmsvga3d_dxvk_d3d11_clear_unordered_access_view_float(
         return false;
     }
 
-    clear_view(dxvk->d3d11_context, view, values);
+    clear_view(dxvk->d3d11_context, view_entry->view, values);
+    vmsvga3d_dxvk_mark_d3d11_write(view_entry->surface);
 
     return true;
 #else
@@ -11626,6 +12096,7 @@ bool vmsvga3d_dxvk_d3d11_copy_structure_count(
 
     copy_structure_count(dxvk->d3d11_context, destination_buffer,
                          destination_byte_offset, source_view);
+    vmsvga3d_dxvk_mark_d3d11_write(destination);
 
     return true;
 #else
@@ -11708,17 +12179,17 @@ bool vmsvga3d_dxvk_d3d11_clear_render_target_view(
 {
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkD3D11ClearRenderTargetView clear_view = NULL;
-    void *view;
+    VMSVGA3DDxvkView *view_entry;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context == NULL ||
         color == NULL) {
         return false;
     }
 
-    view = vmsvga3d_dxvk_d3d11_view_object(
-        dxvk, VMSVGA3D_DXVK_VIEW_RENDER_TARGET, cid, view_id);
+    view_entry = vmsvga3d_dxvk_d3d11_view_find(
+        dxvk, VMSVGA3D_DXVK_VIEW_RENDER_TARGET, cid, view_id, NULL);
 
-    if (view == NULL ||
+    if (view_entry == NULL || view_entry->view == NULL ||
         !vmsvga3d_dxvk_get_method(
             dxvk->d3d11_context,
             VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_CLEAR_RENDERTARGET_VIEW,
@@ -11726,7 +12197,8 @@ bool vmsvga3d_dxvk_d3d11_clear_render_target_view(
         return false;
     }
 
-    clear_view(dxvk->d3d11_context, view, color);
+    clear_view(dxvk->d3d11_context, view_entry->view, color);
+    vmsvga3d_dxvk_mark_d3d11_write(view_entry->surface);
 
     return true;
 #else
@@ -11846,16 +12318,16 @@ bool vmsvga3d_dxvk_d3d11_clear_depth_stencil_view(
 {
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkD3D11ClearDepthStencilView clear_view = NULL;
-    void *view;
+    VMSVGA3DDxvkView *view_entry;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context == NULL) {
         return false;
     }
 
-    view = vmsvga3d_dxvk_d3d11_view_object(
-        dxvk, VMSVGA3D_DXVK_VIEW_DEPTH_STENCIL, cid, view_id);
+    view_entry = vmsvga3d_dxvk_d3d11_view_find(
+        dxvk, VMSVGA3D_DXVK_VIEW_DEPTH_STENCIL, cid, view_id, NULL);
 
-    if (view == NULL ||
+    if (view_entry == NULL || view_entry->view == NULL ||
         !vmsvga3d_dxvk_get_method(
             dxvk->d3d11_context,
             VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_CLEAR_DEPTH_STENCIL_VIEW,
@@ -11863,7 +12335,9 @@ bool vmsvga3d_dxvk_d3d11_clear_depth_stencil_view(
         return false;
     }
 
-    clear_view(dxvk->d3d11_context, view, clear_flags, depth, stencil);
+    clear_view(dxvk->d3d11_context, view_entry->view, clear_flags, depth,
+               stencil);
+    vmsvga3d_dxvk_mark_d3d11_write(view_entry->surface);
 
     return true;
 #else
@@ -12105,7 +12579,11 @@ bool vmsvga3d_dxvk_surface_upload_level(
         }
         result = update_texture(dxvk->d3d9_device, surface->d3d9_bounce,
                                 surface->d3d9_resource);
-        return vmsvga3d_dxvk_succeeded(result);
+        if (vmsvga3d_dxvk_succeeded(result)) {
+            vmsvga3d_dxvk_mark_d3d9_write(surface);
+            return true;
+        }
+        return false;
     }
 
     if (surface->d3d9_resource_type ==
@@ -12153,7 +12631,11 @@ bool vmsvga3d_dxvk_surface_upload_level(
         }
         result = update_texture(dxvk->d3d9_device, surface->d3d9_bounce,
                                 surface->d3d9_resource);
-        return vmsvga3d_dxvk_succeeded(result);
+        if (vmsvga3d_dxvk_succeeded(result)) {
+            vmsvga3d_dxvk_mark_d3d9_write(surface);
+            return true;
+        }
+        return false;
     }
 
     if (depth == 1) {
@@ -12226,6 +12708,9 @@ bool vmsvga3d_dxvk_surface_upload_level(
     success = vmsvga3d_dxvk_succeeded(result);
 
 out:
+    if (success) {
+        vmsvga3d_dxvk_mark_d3d9_write(surface);
+    }
     if (destination_surface != NULL) {
         vmsvga3d_dxvk_release(destination_surface,
                               VMSVGA3D_DXVK_IDIRECT3DDEVICE9_RELEASE);
@@ -12348,6 +12833,9 @@ update_rects:
     success = true;
 
 out:
+    if (success) {
+        vmsvga3d_dxvk_mark_d3d9_write(surface);
+    }
     if (destination_surface != NULL) {
         vmsvga3d_dxvk_release(destination_surface,
                               VMSVGA3D_DXVK_IDIRECT3DDEVICE9_RELEASE);
@@ -13326,7 +13814,7 @@ vmsvga3d_dxvk_d3d9_screen_readback_submit(
         *sequence_out = 0;
     }
     if (!vmsvga3d_dxvk_ready(dxvk) || surface == NULL ||
-        !surface->d3d9_resident || surface->d3d11_resident ||
+        !surface->d3d9_resident ||
         surface->d3d9_resource == NULL || bytes_per_pixel == 0) {
         return VMSVGA3D_DXVK_SCREEN_READBACK_SUBMIT_FAILED;
     }
@@ -13762,7 +14250,7 @@ vmsvga3d_dxvk_d3d11_screen_readback_submit(
     }
     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_device == NULL ||
         dxvk->d3d11_context == NULL || surface == NULL ||
-        !surface->d3d11_resident || surface->d3d9_resident ||
+        !surface->d3d11_resident ||
         surface->d3d11_resource == NULL || !surface->d3d11_desc.valid ||
         bytes_per_pixel == 0) {
         return VMSVGA3D_DXVK_SCREEN_READBACK_SUBMIT_FAILED;
@@ -14154,7 +14642,11 @@ bool vmsvga3d_dxvk_surface_upload_buffer(
     memcpy(destination, data, size);
     result = unlock(surface->d3d9_resource);
 
-    return vmsvga3d_dxvk_succeeded(result);
+    if (vmsvga3d_dxvk_succeeded(result)) {
+        vmsvga3d_dxvk_mark_d3d9_write(surface);
+        return true;
+    }
+    return false;
 #else
     (void)dxvk;
     (void)surface;
@@ -14196,7 +14688,11 @@ bool vmsvga3d_dxvk_surface_upload_buffer_range(
     memcpy(destination, data, size);
     result = unlock(surface->d3d9_resource);
 
-    return vmsvga3d_dxvk_succeeded(result);
+    if (vmsvga3d_dxvk_succeeded(result)) {
+        vmsvga3d_dxvk_mark_d3d9_write(surface);
+        return true;
+    }
+    return false;
 #else
     (void)dxvk;
     (void)surface;
@@ -14694,6 +15190,189 @@ out:
 #endif
 }
 
+static bool vmsvga3d_dxvk_cross_api_sync_metal(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface, bool d3d11_to_d3d9)
+{
+#if defined(__APPLE__)
+    static const VMSVGA3DDxvkGuid iid_d3d9_vk_tex = {
+        0xd56344f5u, 0x8d35u, 0x46fdu,
+        { 0x80u, 0x6du, 0x94u, 0xc3u, 0x51u, 0xb4u, 0x72u, 0xc1u }
+    };
+    static const VMSVGA3DDxvkGuid iid_dxgi_vk_surf = {
+        0x5546cf8cu, 0x77e7u, 0x4341u,
+        { 0xb0u, 0x5du, 0x8du, 0x4du, 0x50u, 0x00u, 0xe7u, 0x7du }
+    };
+    VMSVGA3DDxvkQueryInterface qi = NULL;
+    VMSVGA3DVkInteropGetImageInfo get_info = NULL;
+    VMSVGA3DVkInteropTransition transition = NULL;
+    VMSVGA3DVkInteropVoidFn flush_cmds = NULL;
+    VMSVGA3DDxvkD3D11Flush ctx_flush = NULL;
+    void *vk_tex = NULL;
+    void *vk_surf = NULL;
+    uint64_t d3d9_vk_image = 0;
+    uint32_t d3d9_vk_layout = 0;
+    uint64_t d3d11_vk_image = 0;
+    uint32_t d3d11_vk_layout = 0;
+    uint32_t mip_levels;
+    uint32_t d3d11_target_layout;
+    uint32_t d3d9_target_layout;
+    VMSVGA3DVkSubresourceRange subres;
+    bool ok = false;
+
+    if (!vmsvga_metal_cross_api_sync_enabled() ||
+        !vmsvga3d_dxvk_ready(dxvk) || !dxvk->d3d11_ready ||
+        dxvk->d3d11_context == NULL || surface == NULL ||
+        !surface->d3d9_resident || !surface->d3d11_resident ||
+        surface->d3d9_resource == NULL || surface->d3d11_resource == NULL ||
+        !surface->d3d11_desc.valid ||
+        surface->d3d11_desc.resource_dimension !=
+            VMSVGA3D_DXVK_D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
+        surface->d3d11_desc.sample_count != 1 ||
+        surface->d3d11_desc.array_size != 1 ||
+        (surface->d3d9_resource_type != VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE &&
+         surface->d3d9_resource_type != VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE)) {
+        return false;
+    }
+
+    mip_levels = surface->d3d11_desc.mip_levels;
+    if (mip_levels == 0 ||
+        (surface->d3d9_resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE &&
+         mip_levels != 1) ||
+        (surface->d3d9_resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE &&
+         surface->d3d9_levels != 0 && surface->d3d9_levels != mip_levels)) {
+        return false;
+    }
+
+    if (!vmsvga3d_dxvk_d3d9_vk_interop_ensure(dxvk) ||
+        !vmsvga3d_dxvk_d3d11_vk_interop_ensure(dxvk) ||
+        dxvk->d3d9_vk_queue == NULL || dxvk->d3d11_vk_queue == NULL) {
+        return false;
+    }
+
+    if (!vmsvga3d_dxvk_get_method(surface->d3d9_resource,
+                                  VMSVGA3D_DXVK_IUNKNOWN_QUERY_INTERFACE,
+                                  &qi, sizeof(qi)) ||
+        !vmsvga3d_dxvk_succeeded(qi(surface->d3d9_resource, &iid_d3d9_vk_tex,
+                                    &vk_tex)) ||
+        vk_tex == NULL) {
+        goto out;
+    }
+    if (!vmsvga3d_dxvk_get_method(vk_tex, 3u, &get_info, sizeof(get_info)) ||
+        !vmsvga3d_dxvk_succeeded(get_info(vk_tex, &d3d9_vk_image,
+                                          &d3d9_vk_layout, NULL)) ||
+        d3d9_vk_image == 0) {
+        goto out;
+    }
+
+    qi = NULL;
+    get_info = NULL;
+    if (!vmsvga3d_dxvk_get_method(surface->d3d11_resource,
+                                  VMSVGA3D_DXVK_IUNKNOWN_QUERY_INTERFACE,
+                                  &qi, sizeof(qi)) ||
+        !vmsvga3d_dxvk_succeeded(qi(surface->d3d11_resource, &iid_dxgi_vk_surf,
+                                    &vk_surf)) ||
+        vk_surf == NULL) {
+        goto out;
+    }
+    if (!vmsvga3d_dxvk_get_method(vk_surf, 4u, &get_info, sizeof(get_info)) ||
+        !vmsvga3d_dxvk_succeeded(get_info(vk_surf, &d3d11_vk_image,
+                                          &d3d11_vk_layout, NULL)) ||
+        d3d11_vk_image == 0) {
+        goto out;
+    }
+
+    subres.aspect_mask = 1u; /* VK_IMAGE_ASPECT_COLOR_BIT */
+    subres.base_mip_level = 0u;
+    subres.level_count = mip_levels;
+    subres.base_array_layer = 0u;
+    subres.layer_count = 1u;
+
+    d3d11_target_layout = d3d11_to_d3d9 ? 6u : 7u;
+    d3d9_target_layout = d3d11_to_d3d9 ? 7u : 6u;
+
+    if (d3d11_vk_layout != 0 &&
+        vmsvga3d_dxvk_get_method(dxvk->d3d11_vk_interop_dev, 5u, &transition,
+                                 sizeof(transition))) {
+        transition(dxvk->d3d11_vk_interop_dev, vk_surf, &subres,
+                   d3d11_vk_layout, d3d11_target_layout);
+        transition(dxvk->d3d11_vk_interop_dev, vk_surf, &subres,
+                   d3d11_target_layout, d3d11_vk_layout);
+    }
+    if (vmsvga3d_dxvk_get_method(dxvk->d3d11_context,
+                                 VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_FLUSH,
+                                 &ctx_flush, sizeof(ctx_flush))) {
+        ctx_flush(dxvk->d3d11_context);
+    }
+    if (vmsvga3d_dxvk_get_method(dxvk->d3d11_vk_interop_dev, 6u, &flush_cmds,
+                                 sizeof(flush_cmds))) {
+        flush_cmds(dxvk->d3d11_vk_interop_dev);
+    }
+
+    transition = NULL;
+    flush_cmds = NULL;
+    if (d3d9_vk_layout != 0 &&
+        vmsvga3d_dxvk_get_method(dxvk->d3d9_vk_interop_dev, 5u, &transition,
+                                 sizeof(transition))) {
+        transition(dxvk->d3d9_vk_interop_dev, vk_tex, &subres,
+                   d3d9_vk_layout, d3d9_target_layout);
+        transition(dxvk->d3d9_vk_interop_dev, vk_tex, &subres,
+                   d3d9_target_layout, d3d9_vk_layout);
+    }
+    if (vmsvga3d_dxvk_get_method(dxvk->d3d9_vk_interop_dev, 6u, &flush_cmds,
+                                 sizeof(flush_cmds))) {
+        flush_cmds(dxvk->d3d9_vk_interop_dev);
+    }
+
+    if (d3d11_to_d3d9) {
+        ok = vmsvga_metal_gpu_copy_vk_images(
+            d3d11_vk_image, dxvk->d3d11_vk_queue,
+            vmsvga3d_dxvk_vk_lock_queue_cb, vmsvga3d_dxvk_vk_unlock_queue_cb,
+            dxvk->d3d11_vk_interop_dev,
+            d3d9_vk_image, dxvk->d3d9_vk_queue,
+            vmsvga3d_dxvk_vk_lock_queue_cb, vmsvga3d_dxvk_vk_unlock_queue_cb,
+            dxvk->d3d9_vk_interop_dev,
+            mip_levels, 1u);
+    } else {
+        ok = vmsvga_metal_gpu_copy_vk_images(
+            d3d9_vk_image, dxvk->d3d9_vk_queue,
+            vmsvga3d_dxvk_vk_lock_queue_cb, vmsvga3d_dxvk_vk_unlock_queue_cb,
+            dxvk->d3d9_vk_interop_dev,
+            d3d11_vk_image, dxvk->d3d11_vk_queue,
+            vmsvga3d_dxvk_vk_lock_queue_cb, vmsvga3d_dxvk_vk_unlock_queue_cb,
+            dxvk->d3d11_vk_interop_dev,
+            mip_levels, 1u);
+    }
+
+    if (ok) {
+        surface->gpu_auth = VMSVGA3D_DXVK_AUTH_BOTH;
+    }
+
+out:
+    if (vk_surf != NULL) {
+        vmsvga3d_dxvk_release(vk_surf, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+    }
+    if (vk_tex != NULL) {
+        vmsvga3d_dxvk_release(vk_tex, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+    }
+    return ok;
+#else
+    (void)dxvk; (void)surface; (void)d3d11_to_d3d9;
+    return false;
+#endif
+}
+
+bool vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface)
+{
+    return vmsvga3d_dxvk_cross_api_sync_metal(dxvk, surface, true);
+}
+
+bool vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface)
+{
+    return vmsvga3d_dxvk_cross_api_sync_metal(dxvk, surface, false);
+}
+
 bool vmsvga3d_dxvk_d3d9_legacy_present_copy(
     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source,
     uint32_t source_level, uint32_t width, uint32_t height, uint32_t format,
@@ -14870,10 +15549,25 @@ bool vmsvga3d_dxvk_surface_stretch_rect(
         goto out;
     }
 
+    if (dxvk->co_resident_count != 0) {
+        if (source->d3d11_resident &&
+            source->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D11) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(dxvk, source);
+        }
+        if (destination != source && destination_rect != NULL &&
+            destination->d3d11_resident &&
+            destination->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D11) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(dxvk, destination);
+        }
+    }
+
     result = stretch_rect(dxvk->d3d9_device, source_surface, source_rect,
                           destination_surface, destination_rect, filter);
 
     success = vmsvga3d_dxvk_succeeded(result);
+    if (success) {
+        vmsvga3d_dxvk_mark_d3d9_write(destination);
+    }
 
 out:
     if (destination_surface != NULL) {
@@ -15039,10 +15733,31 @@ bool vmsvga3d_dxvk_clear(
         goto restore;
     }
 
+    if (dxvk->co_resident_count != 0 && rect_count != 0) {
+        for (i = 0; i <= highest_target; i++) {
+            if (color_targets[i] != NULL &&
+                color_targets[i]->d3d11_resident &&
+                color_targets[i]->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D11) {
+                (void)vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+                    dxvk, color_targets[i]);
+            }
+        }
+    }
+
     result = clear(dxvk->d3d9_device, rect_count, rects, flags, color, depth,
                    stencil);
 
     success = vmsvga3d_dxvk_succeeded(result);
+    if (success) {
+        if ((flags & 1u /* D3DCLEAR_TARGET */) != 0) {
+            for (i = 0; i <= highest_target; i++) {
+                vmsvga3d_dxvk_mark_d3d9_write(color_targets[i]);
+            }
+        }
+        if ((flags & (2u | 4u) /* D3DCLEAR_ZBUFFER | STENCIL */) != 0) {
+            vmsvga3d_dxvk_mark_d3d9_write(depth_stencil);
+        }
+    }
 
 restore:
     if (state_mutated) {
@@ -15366,6 +16081,7 @@ bool vmsvga3d_dxvk_set_texture(VMSVGA3DDxvk *dxvk, uint32_t stage,
     if (vmsvga3d_dxvk_state_cache_enabled() && slot >= 0 &&
         dxvk->d3d9_bound_texture_valid[slot] &&
         dxvk->d3d9_bound_textures[slot] == texture) {
+        dxvk->d3d9_bound_texture_surfaces[slot] = surface;
         dxvk->state_cache_stats.tex_hit++;
         return true;
     }
@@ -15382,11 +16098,13 @@ bool vmsvga3d_dxvk_set_texture(VMSVGA3DDxvk *dxvk, uint32_t stage,
     if (vmsvga3d_dxvk_succeeded(result)) {
         if (slot >= 0) {
             dxvk->d3d9_bound_textures[slot] = texture;
+            dxvk->d3d9_bound_texture_surfaces[slot] = surface;
             dxvk->d3d9_bound_texture_valid[slot] = true;
         }
         return true;
     }
     if (slot >= 0) {
+        dxvk->d3d9_bound_texture_surfaces[slot] = NULL;
         dxvk->d3d9_bound_texture_valid[slot] = false;
     }
     return false;
@@ -16508,9 +17226,14 @@ bool vmsvga3d_dxvk_draw_primitive(VMSVGA3DDxvk *dxvk,
         return false;
     }
 
+    vmsvga3d_dxvk_d3d9_sync_bound_before_draw(dxvk);
     result = draw(dxvk->d3d9_device, primitive_type, start_vertex, primitive_count);
 
-    return vmsvga3d_dxvk_succeeded(result);
+    if (vmsvga3d_dxvk_succeeded(result)) {
+        vmsvga3d_dxvk_d3d9_mark_bound_targets_dirty(dxvk);
+        return true;
+    }
+    return false;
 #else
     (void)dxvk;
     (void)primitive_type;
@@ -16537,11 +17260,16 @@ bool vmsvga3d_dxvk_draw_indexed_primitive(
         return false;
     }
 
+    vmsvga3d_dxvk_d3d9_sync_bound_before_draw(dxvk);
     result = draw(dxvk->d3d9_device, primitive_type, base_vertex_index,
                   min_vertex_index, num_vertices, start_index,
                   primitive_count);
 
-    return vmsvga3d_dxvk_succeeded(result);
+    if (vmsvga3d_dxvk_succeeded(result)) {
+        vmsvga3d_dxvk_d3d9_mark_bound_targets_dirty(dxvk);
+        return true;
+    }
+    return false;
 #else
     (void)dxvk;
     (void)primitive_type;

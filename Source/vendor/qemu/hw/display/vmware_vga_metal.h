@@ -17,6 +17,24 @@ typedef void (*VMSVGAMetalNotifyFn)(void);
 /* Environment-controlled feature gates (cached on first call). */
 bool vmsvga_metal_zc_enabled(void);
 bool vmsvga_metal_tilediff_enabled(void);
+bool vmsvga_metal_cross_api_sync_enabled(void);
+
+/*
+ * Same-MTLDevice GPU-to-GPU texture copy across MoltenVK VkDevices (e.g. DXVK
+ * D3D11 <-> DXVK D3D9) using MTLEvent cross-queue synchronization and
+ * MTLBlitCommandEncoder, eliminating CPU shadow readback and surface eviction.
+ * Callers must flush both source and destination DXVK devices before calling.
+ */
+bool vmsvga_metal_gpu_copy_vk_images(uint64_t src_vk_image, void *src_vk_queue,
+                                     VMSVGAMetalQueueLockFn src_lock_queue,
+                                     VMSVGAMetalQueueLockFn src_unlock_queue,
+                                     void *src_lock_ctx,
+                                     uint64_t dst_vk_image, void *dst_vk_queue,
+                                     VMSVGAMetalQueueLockFn dst_lock_queue,
+                                     VMSVGAMetalQueueLockFn dst_unlock_queue,
+                                     void *dst_lock_ctx,
+                                     uint32_t mip_levels,
+                                     uint32_t array_layers);
 
 /*
  * True zero-copy IOSurface presentation (no child NSWindow).
@@ -99,6 +117,8 @@ typedef struct vmsvga_metal_stats_s {
     uint64_t td_tiles_dirty;
     uint64_t td_submit_us;
     uint64_t td_unpack_us;
+    uint64_t cross_api_copies;
+    uint64_t cross_api_copy_us;
 } VMSVGAMetalStats;
 
 void vmsvga_metal_get_stats(VMSVGAMetalStats *out);

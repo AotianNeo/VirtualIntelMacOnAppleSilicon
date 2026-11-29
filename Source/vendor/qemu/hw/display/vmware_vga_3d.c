@@ -5634,7 +5634,8 @@ static bool vmsvga3d_handle_generate_mipmaps(struct vmsvga_state_s *s,
         /* VirtualBox's D3D11 VGPU9 backend accepts GENERATE_MIPMAPS but does
          * nothing.  Do not mutate our CPU/D3D9 shadow once D3D11 owns it. */
         if (surface != NULL &&
-            vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
+            vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface) &&
+            !vmsvga3d_dxvk_d3d9_surface_resident(surface->dxvk_surface)) {
             vmsvga3d_fifo_release_payload(s, payload);
             return true;
         }
@@ -7381,7 +7382,8 @@ static bool vmsvga3d_clear_target_d3d11_resident(
     surface = s->svga3d->surfaces[target->sid];
 
     return surface != NULL &&
-           vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface);
+           vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface) &&
+           !vmsvga3d_dxvk_d3d9_surface_resident(surface->dxvk_surface);
 }
 
 static bool vmsvga3d_clear_hits_d3d11_resident_target(
@@ -8144,8 +8146,9 @@ static bool vmsvga3d_surface_copy_raw_family_box_live(
     destination_box.bottom = copy_box->y + copy_box->h;
     destination_box.back = copy_box->z + copy_box->d;
 
-    source_resident = vmsvga3d_dxvk_d3d11_surface_resident(
-        source->dxvk_surface);
+    source_resident =
+        vmsvga3d_dxvk_surface_authoritative_backend(
+            source->dxvk_surface, true) == VMSVGA3D_DXVK_BACKEND_D3D11;
     if (source_resident &&
         (source->surface_flags &
          (SVGA3D_SURFACE_1D | SVGA3D_SURFACE_VOLUME)) != 0) {
@@ -8364,9 +8367,36 @@ static bool vmsvga3d_handle_surface_copy(struct vmsvga_state_s *s,
     }
 
     if (valid && vmsvga3d_dxvk_ready(s->dxvk)) {
-        d3d11_copy =
-            vmsvga3d_dxvk_d3d11_surface_resident(src_surface->dxvk_surface) ||
+        bool src_d3d11 =
+            vmsvga3d_dxvk_d3d11_surface_resident(src_surface->dxvk_surface);
+        bool dst_d3d11 =
             vmsvga3d_dxvk_d3d11_surface_resident(dst_surface->dxvk_surface);
+        bool src_d3d9 =
+            vmsvga3d_dxvk_d3d9_surface_resident(src_surface->dxvk_surface);
+        bool dst_d3d9 =
+            vmsvga3d_dxvk_d3d9_surface_resident(dst_surface->dxvk_surface);
+
+        if ((src_d3d11 && src_d3d9 && dst_d3d9 && !dst_d3d11) ||
+            (dst_d3d11 && dst_d3d9 && src_d3d9 && !src_d3d11)) {
+            /* Keep D3D9-only destination/source on D3D9 without pulling it into
+             * D3D11: sync the co-resident peer D3D11 -> D3D9 in VRAM first. */
+            bool sync_ok = true;
+
+            if (src_d3d11 && vmsvga3d_dxvk_surface_needs_d3d11_to_d3d9_sync(
+                                 src_surface->dxvk_surface)) {
+                sync_ok = vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+                    s->dxvk, src_surface->dxvk_surface);
+            }
+            if (sync_ok && dst_d3d11 &&
+                vmsvga3d_dxvk_surface_needs_d3d11_to_d3d9_sync(
+                    dst_surface->dxvk_surface)) {
+                sync_ok = vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+                    s->dxvk, dst_surface->dxvk_surface);
+            }
+            d3d11_copy = !sync_ok;
+        } else {
+            d3d11_copy = src_d3d11 || dst_d3d11;
+        }
     }
 
     if (valid && !d3d11_copy &&
@@ -8893,9 +8923,34 @@ static bool vmsvga3d_handle_surface_stretchblt(struct vmsvga_state_s *s,
     }
 
     if (valid && vmsvga3d_dxvk_ready(s->dxvk)) {
-        d3d11_stretch =
-            vmsvga3d_dxvk_d3d11_surface_resident(src_surface->dxvk_surface) ||
+        bool src_d3d11 =
+            vmsvga3d_dxvk_d3d11_surface_resident(src_surface->dxvk_surface);
+        bool dst_d3d11 =
             vmsvga3d_dxvk_d3d11_surface_resident(dst_surface->dxvk_surface);
+        bool src_d3d9 =
+            vmsvga3d_dxvk_d3d9_surface_resident(src_surface->dxvk_surface);
+        bool dst_d3d9 =
+            vmsvga3d_dxvk_d3d9_surface_resident(dst_surface->dxvk_surface);
+
+        if ((src_d3d11 && src_d3d9 && dst_d3d9 && !dst_d3d11) ||
+            (dst_d3d11 && dst_d3d9 && src_d3d9 && !src_d3d11)) {
+            bool sync_ok = true;
+
+            if (src_d3d11 && vmsvga3d_dxvk_surface_needs_d3d11_to_d3d9_sync(
+                                 src_surface->dxvk_surface)) {
+                sync_ok = vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+                    s->dxvk, src_surface->dxvk_surface);
+            }
+            if (sync_ok && dst_d3d11 &&
+                vmsvga3d_dxvk_surface_needs_d3d11_to_d3d9_sync(
+                    dst_surface->dxvk_surface)) {
+                sync_ok = vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+                    s->dxvk, dst_surface->dxvk_surface);
+            }
+            d3d11_stretch = !sync_ok;
+        } else {
+            d3d11_stretch = src_d3d11 || dst_d3d11;
+        }
     }
 
     /* The VirtualBox D3D11 frontend materializes both texture resources when
@@ -10631,15 +10686,22 @@ static bool vmsvga3d_iosurface_zc_try(struct vmsvga_state_s *s,
         return false;
     }
 
-    if (vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) &&
-        info.resident &&
-        !vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
-        return vmsvga3d_dxvk_d3d9_metal_present(
-            s->dxvk, surface->dxvk_surface, 0, w, h, true, false, NULL);
-    }
-    if (vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
-        return vmsvga3d_dxvk_d3d11_metal_present(
-            s->dxvk, surface->dxvk_surface, 0, w, h, true, false, NULL);
+    {
+        VMSVGA3DDxvkActiveBackend auth =
+            vmsvga3d_dxvk_surface_authoritative_backend(
+                surface->dxvk_surface, true);
+
+        if (auth == VMSVGA3D_DXVK_BACKEND_D3D9 &&
+            vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) &&
+            info.resident) {
+            return vmsvga3d_dxvk_d3d9_metal_present(
+                s->dxvk, surface->dxvk_surface, 0, w, h, true, false, NULL);
+        }
+        if (auth == VMSVGA3D_DXVK_BACKEND_D3D11 &&
+            vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
+            return vmsvga3d_dxvk_d3d11_metal_present(
+                s->dxvk, surface->dxvk_surface, 0, w, h, true, false, NULL);
+        }
     }
     return false;
 #else
@@ -10682,10 +10744,16 @@ static bool vmsvga3d_metal_tilediff_try(struct vmsvga_state_s *s,
         return false;
     }
 
-    d3d11_ok = vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface);
-    d3d9_ok = !d3d11_ok &&
-              vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) &&
-              info.resident;
+    {
+        VMSVGA3DDxvkActiveBackend auth =
+            vmsvga3d_dxvk_surface_authoritative_backend(
+                surface->dxvk_surface, true);
+        d3d11_ok = auth == VMSVGA3D_DXVK_BACKEND_D3D11 &&
+                   vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface);
+        d3d9_ok = auth == VMSVGA3D_DXVK_BACKEND_D3D9 &&
+                  vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) &&
+                  info.resident;
+    }
     if (!d3d9_ok && !d3d11_ok) {
         return false;
     }
@@ -10755,7 +10823,8 @@ static bool vmsvga3d_zero_copy_try(struct vmsvga_state_s *s,
         surface->mips[0].size.width != w || surface->mips[0].size.height != h ||
         !vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) ||
         !info.resident ||
-        vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
+        vmsvga3d_dxvk_surface_authoritative_backend(
+            surface->dxvk_surface, false) != VMSVGA3D_DXVK_BACKEND_D3D9) {
         vmsvga_zero_copy_hide(s);
         return false;
     }
@@ -10887,7 +10956,8 @@ static bool vmsvga3d_async_blit_try(struct vmsvga_state_s *s,
         !vmsvga3d_screen_target_async_format_compatible(surface, desc) ||
         !vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) ||
         !info.resident ||
-        vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
+        vmsvga3d_dxvk_surface_authoritative_backend(
+            surface->dxvk_surface, false) != VMSVGA3D_DXVK_BACKEND_D3D9) {
         return false;
     }
 
@@ -11733,7 +11803,11 @@ static bool vmsvga3d_handle_intra_surface_copy(
         vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface);
 
     if (valid && d3d9_resident && d3d11_resident) {
-        valid = false;
+        VMSVGA3DDxvkActiveBackend auth =
+            vmsvga3d_dxvk_surface_authoritative_backend(
+                surface->dxvk_surface, true);
+        d3d9_resident = (auth == VMSVGA3D_DXVK_BACKEND_D3D9);
+        d3d11_resident = (auth == VMSVGA3D_DXVK_BACKEND_D3D11);
     }
     if (valid) {
         valid = vmsvga3d_surface_readback_to_shadow(
@@ -12152,11 +12226,11 @@ static bool vmsvga3d_surface_readback_to_shadow(
         vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface);
 
     if (d3d9_resident && d3d11_resident) {
-        VMVGA_TRACE_LOCAL(
-            VMVGA_TRACE_3D,
-            "COHERENCE op=readback sid=%u sub=%u backend=conflict result=REJECT",
-            surface->sid, subresource);
-        return false;
+        VMSVGA3DDxvkActiveBackend auth =
+            vmsvga3d_dxvk_surface_authoritative_backend(
+                surface->dxvk_surface, true);
+        d3d9_resident = (auth == VMSVGA3D_DXVK_BACKEND_D3D9);
+        d3d11_resident = (auth == VMSVGA3D_DXVK_BACKEND_D3D11);
     }
 
     if (d3d9_resident) {
@@ -16661,7 +16735,7 @@ static void vmsvga3d_screen_target_prepare_d3d9_draw_live(
 
     surface = state->surfaces[sid];
     if (surface != NULL && surface->dxvk_surface != NULL &&
-        vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
+        vmsvga3d_dxvk_surface_needs_d3d11_to_d3d9_sync(surface->dxvk_surface)) {
         /* A D3D11 -> D3D9 handoff imports content that this legacy damage
          * tracker did not observe.  Re-establish a full baseline first. */
         vmsvga3d_screen_target_write_tracking_reset_live(s, false);
@@ -17735,7 +17809,11 @@ static bool vmsvga3d_screen_target_async_drain_live(
     d3d11_resident =
         vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface);
     if (d3d9_resident && d3d11_resident) {
-        return false;
+        VMSVGA3DDxvkActiveBackend auth =
+            vmsvga3d_dxvk_surface_authoritative_backend(
+                surface->dxvk_surface, true);
+        d3d9_resident = (auth == VMSVGA3D_DXVK_BACKEND_D3D9);
+        d3d11_resident = (auth == VMSVGA3D_DXVK_BACKEND_D3D11);
     }
 
     for (;;) {
@@ -17872,7 +17950,11 @@ static bool vmsvga3d_screen_target_flush_live_mode(
                 VMSVGA3DDxvkScreenReadbackPollResult poll;
 
                 if (d3d9_resident && d3d11_resident) {
-                    return false;
+                    VMSVGA3DDxvkActiveBackend auth =
+                        vmsvga3d_dxvk_surface_authoritative_backend(
+                            surface->dxvk_surface, true);
+                    d3d9_resident = (auth == VMSVGA3D_DXVK_BACKEND_D3D9);
+                    d3d11_resident = (auth == VMSVGA3D_DXVK_BACKEND_D3D11);
                 }
                 poll = vmsvga3d_screen_target_async_poll_present_live(
                     s, surface, d3d9_resident, d3d11_resident, false, false,
@@ -17926,10 +18008,13 @@ static bool vmsvga3d_screen_target_flush_live_mode(
             bool direct_candidate = false;
 
             /* ScreenTarget binding is backend-neutral.  Synchronize from the
-             * renderer that actually owns the surface instead of assuming a
-             * vGPU10 ScreenTarget must be D3D11-resident. */
+             * authoritative renderer when co-resident instead of rejecting. */
             if (d3d9_resident && d3d11_resident) {
-                return false;
+                VMSVGA3DDxvkActiveBackend auth =
+                    vmsvga3d_dxvk_surface_authoritative_backend(
+                        surface->dxvk_surface, true);
+                d3d9_resident = (auth == VMSVGA3D_DXVK_BACKEND_D3D9);
+                d3d11_resident = (auth == VMSVGA3D_DXVK_BACKEND_D3D11);
             }
 
             if (s->screen_direct_active &&
@@ -18437,10 +18522,18 @@ static void vmsvga3d_screen_target_try_metal_from_rt(struct vmsvga_state_s *s)
         return;
     }
 
-    d3d11_resident = vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface);
-    d3d9_resident = !d3d11_resident &&
-                    vmsvga3d_d3d9_runtime_surface_info(s, surface, &d3d9_info) &&
-                    d3d9_info.resident;
+    {
+        VMSVGA3DDxvkActiveBackend auth =
+            vmsvga3d_dxvk_surface_authoritative_backend(
+                surface->dxvk_surface, true);
+        d3d11_resident = auth == VMSVGA3D_DXVK_BACKEND_D3D11 &&
+                         vmsvga3d_dxvk_d3d11_surface_resident(
+                             surface->dxvk_surface);
+        d3d9_resident = auth == VMSVGA3D_DXVK_BACKEND_D3D9 &&
+                        vmsvga3d_d3d9_runtime_surface_info(
+                            s, surface, &d3d9_info) &&
+                        d3d9_info.resident;
+    }
     if (!d3d11_resident && !d3d9_resident) {
         qatomic_set(&s->screen_target_needs_bql_flush, true);
         return;

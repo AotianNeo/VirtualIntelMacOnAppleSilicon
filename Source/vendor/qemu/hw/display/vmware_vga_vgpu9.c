@@ -2805,17 +2805,37 @@ static bool vmsvga3d_dxvk_handoff_d3d11_to_shadow(
         goto out;
     }
 
-    for (subresource = 0; subresource < surface->mip_count; subresource++) {
-        if (!vmsvga3d_d3d11_readback_shadow_image(
-                s, surface, &surface->mips[subresource], subresource)) {
-            VMVGA_TRACE_LOCAL(
-                VMVGA_TRACE_3D,
-                "COHERENCE op=handoff sid=%u from=d3d11 to=d3d9 sub=%u result=FAIL",
-                surface->sid, subresource);
-            goto out;
+    if (vmsvga3d_dxvk_surface_authoritative_backend(
+            surface->dxvk_surface, true) == VMSVGA3D_DXVK_BACKEND_D3D9) {
+        for (subresource = 0; subresource < surface->mip_count; subresource++) {
+            if (vmsvga3d_d3d9_runtime_readback_surface_image(
+                    s, surface, &surface->mips[subresource], subresource) !=
+                VMSVGA3D_D3D9_ACCEL_COMPLETE) {
+                goto out;
+            }
+        }
+    } else {
+        for (subresource = 0; subresource < surface->mip_count; subresource++) {
+            if (!vmsvga3d_d3d11_readback_shadow_image(
+                    s, surface, &surface->mips[subresource], subresource)) {
+                VMVGA_TRACE_LOCAL(
+                    VMVGA_TRACE_3D,
+                    "COHERENCE op=handoff sid=%u from=d3d11 to=d3d9 sub=%u result=FAIL",
+                    surface->sid, subresource);
+                goto out;
+            }
         }
     }
 
+    if (s->svga3d != NULL &&
+        s->svga3d->active_dx_context_id != SVGA3D_INVALID_ID &&
+        s->svga3d->active_dx_context_id < SVGA3D_MAX_CONTEXT_IDS) {
+        VMSVGA3DDXContext *dx_ctx =
+            vmsvga3d_dx_context(s, s->svga3d->active_dx_context_id);
+        if (dx_ctx != NULL) {
+            dx_ctx->renderer_dirty |= VMSVGA3D_DX_CTX_F_STATE_ALL;
+        }
+    }
     vmsvga3d_legacy_surface_evict(s, surface);
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
@@ -2897,6 +2917,81 @@ static bool vmsvga3d_preserve_before_recreate(
     return true;
 }
 
+static bool vmsvga3d_surface_cross_api_gpu_eligible(
+    const VMSVGA3DSurface *surface)
+{
+    const struct svga3d_surface_desc *desc;
+
+    if (surface == NULL || surface->dxvk_surface == NULL ||
+        surface->format == SVGA3D_BUFFER ||
+        surface->multisample_count > 1 ||
+        surface->array_elements != 1 ||
+        surface->mip_count == 0 || surface->mips == NULL ||
+        surface->mips[0].size.depth != 1 ||
+        (surface->surface_flags &
+         (SVGA3D_SURFACE_1D | SVGA3D_SURFACE_VOLUME |
+          SVGA3D_SURFACE_CUBEMAP)) != 0) {
+        return false;
+    }
+
+    desc = svga3dsurface_get_desc(surface->format);
+    if (desc == NULL ||
+        (desc->block_desc &
+         (SVGA3DBLOCKDESC_DEPTH | SVGA3DBLOCKDESC_STENCIL)) != 0) {
+        return false;
+    }
+
+    return true;
+}
+
+static bool vmsvga3d_dxvk_d3d9_plan_compatible(
+    VMSVGA3DD3D9ResourceUse use, const VMSVGA3DD3D9TransferSurface *before,
+    const VMSVGA3DD3D9ResourcePlan *plan)
+{
+    if (before == NULL || plan == NULL || !before->resident) {
+        return false;
+    }
+
+    switch (use) {
+    case VMSVGA3D_D3D9_RESOURCE_USE_TEXTURE:
+        switch (plan->primary.resource_type) {
+        case D3D9_RTYPE_TEXTURE:
+            return before->resource_type ==
+                   VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE;
+        case D3D9_RTYPE_CUBE_TEXTURE:
+            return before->resource_type ==
+                   VMSVGA3D_D3D9_HOST_RESOURCE_CUBE_TEXTURE;
+        case D3D9_RTYPE_VOLUME_TEXTURE:
+            return before->resource_type ==
+                   VMSVGA3D_D3D9_HOST_RESOURCE_VOLUME_TEXTURE;
+        default:
+            return false;
+        }
+    case VMSVGA3D_D3D9_RESOURCE_USE_COLOR_TARGET:
+        return (before->resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE ||
+                before->resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE) &&
+               (before->usage & D3D9_USAGE_RENDERTARGET) != 0;
+    case VMSVGA3D_D3D9_RESOURCE_USE_DEPTH_TARGET:
+        if (plan->primary.resource_type == D3D9_RTYPE_TEXTURE) {
+            return (before->resource_type ==
+                        VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE &&
+                    before->format == plan->primary.format &&
+                    (before->usage & D3D9_USAGE_DEPTHSTENCIL) != 0) ||
+                   (plan->has_surface_fallback &&
+                    plan->surface_fallback.valid &&
+                    before->resource_type ==
+                        VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE &&
+                    before->format == plan->surface_fallback.format &&
+                    (before->usage & D3D9_USAGE_DEPTHSTENCIL) != 0);
+        }
+        return before->resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE &&
+               before->format == plan->primary.format &&
+               (before->usage & D3D9_USAGE_DEPTHSTENCIL) != 0;
+    default:
+        return false;
+    }
+}
+
 static bool vmsvga3d_dxvk_materialize_surface(
     struct vmsvga_state_s *s, VMSVGA3DSurface *surface,
     VMSVGA3DD3D9ResourceUse use, bool upload_cpu)
@@ -2906,58 +3001,98 @@ static bool vmsvga3d_dxvk_materialize_surface(
     VMSVGA3DD3D9TransferSurface info;
     bool compatible = false;
 
-    if (s == NULL || surface == NULL || surface->dxvk_surface == NULL ||
-        !vmsvga3d_dxvk_handoff_d3d11_to_shadow(s, surface) ||
+    if (s == NULL || surface == NULL || surface->dxvk_surface == NULL) {
+        return false;
+    }
+
+    /*
+     * Cross-API GPU-to-GPU fast path (Win7 Aero D3D9Ex <-> D3D11 shared
+     * surfaces): keep D3D11 and D3D9 co-resident and synchronize in VRAM via
+     * same-MTLDevice Metal blit instead of per-frame CPU readback + eviction.
+     */
+    if (vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface) &&
+        vmsvga3d_dxvk_cross_api_gpu_sync_enabled() &&
+        vmsvga3d_surface_cross_api_gpu_eligible(surface) &&
+        vmsvga3d_d3d9_transfer_surface_info(s, surface, &before) &&
+        vmsvga3d_dxvk_resource_plan(s, surface, use, &plan)) {
+        bool need_sync = vmsvga3d_dxvk_surface_needs_d3d11_to_d3d9_sync(
+            surface->dxvk_surface);
+
+        compatible = vmsvga3d_dxvk_d3d9_plan_compatible(use, &before, &plan);
+        if (before.resident && compatible) {
+            if (!need_sync) {
+                s->perf.cross_api_d3d9_hit++;
+                return true;
+            }
+            if (s->svga3d != NULL &&
+                s->svga3d->active_screen_target_sid == surface->sid) {
+                if (!vmsvga3d_screen_target_quiesce_live(s)) {
+                    return false;
+                }
+            }
+            {
+                int64_t t0 = g_get_monotonic_time();
+
+                if (vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+                        s->dxvk, surface->dxvk_surface)) {
+                    s->perf.cross_api_gpu_d3d11_to_d3d9++;
+                    s->perf.cross_api_gpu_d3d11_to_d3d9_us +=
+                        g_get_monotonic_time() - t0;
+                    return true;
+                }
+            }
+        } else {
+            bool preserve_ok = true;
+
+            if (before.resident && !compatible) {
+                /* If D3D9 currently holds newer writes than D3D11, copy them
+                 * into D3D11 first so recreating D3D9 does not lose them. */
+                if (!need_sync &&
+                    vmsvga3d_dxvk_surface_needs_d3d9_to_d3d11_sync(
+                        surface->dxvk_surface)) {
+                    preserve_ok = vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(
+                        s->dxvk, surface->dxvk_surface);
+                }
+                if (preserve_ok) {
+                    vmsvga3d_legacy_surface_bindings_dirty(s, surface->sid);
+                }
+            }
+            if (preserve_ok &&
+                (s->svga3d == NULL ||
+                 s->svga3d->active_screen_target_sid != surface->sid ||
+                 vmsvga3d_screen_target_quiesce_live(s)) &&
+                vmsvga3d_dxvk_surface_materialize(s->dxvk,
+                                                  surface->dxvk_surface,
+                                                  &plan)) {
+                int64_t t0 = g_get_monotonic_time();
+
+                if (vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+                        s->dxvk, surface->dxvk_surface)) {
+                    s->perf.cross_api_gpu_d3d11_to_d3d9++;
+                    s->perf.cross_api_gpu_d3d11_to_d3d9_us +=
+                        g_get_monotonic_time() - t0;
+                    for (uint32_t level = 0; level < surface->mip_count;
+                         level++) {
+                        vmsvga3d_content_set(surface, level,
+                                             VMSVGA3D_CONTENT_D3D9,
+                                             "cross-api-gpu-sync");
+                    }
+                    return true;
+                }
+                /* Metal GPU copy unsupported for this surface; drop the newly
+                 * created D3D9 shell and fall back cleanly to CPU shadow. */
+                vmsvga3d_dxvk_surface_evict_d3d9_only(surface->dxvk_surface);
+            }
+        }
+    }
+
+    if (!vmsvga3d_dxvk_handoff_d3d11_to_shadow(s, surface) ||
         !vmsvga3d_d3d9_transfer_surface_info(s, surface, &before) ||
         !vmsvga3d_dxvk_resource_plan(s, surface, use, &plan)) {
         return false;
     }
 
-    switch (use) {
-    case VMSVGA3D_D3D9_RESOURCE_USE_TEXTURE:
-        switch (plan.primary.resource_type) {
-        case D3D9_RTYPE_TEXTURE:
-            compatible = before.resource_type ==
-                         VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE;
-            break;
-        case D3D9_RTYPE_CUBE_TEXTURE:
-            compatible = before.resource_type ==
-                         VMSVGA3D_D3D9_HOST_RESOURCE_CUBE_TEXTURE;
-            break;
-        case D3D9_RTYPE_VOLUME_TEXTURE:
-            compatible = before.resource_type ==
-                         VMSVGA3D_D3D9_HOST_RESOURCE_VOLUME_TEXTURE;
-            break;
-        default:
-            break;
-        }
-        break;
-    case VMSVGA3D_D3D9_RESOURCE_USE_COLOR_TARGET:
-        compatible =
-            (before.resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE ||
-             before.resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE) &&
-            (before.usage & D3D9_USAGE_RENDERTARGET) != 0;
-        break;
-    case VMSVGA3D_D3D9_RESOURCE_USE_DEPTH_TARGET:
-        if (plan.primary.resource_type == D3D9_RTYPE_TEXTURE) {
-            compatible =
-                (before.resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE &&
-                 before.format == plan.primary.format &&
-                 (before.usage & D3D9_USAGE_DEPTHSTENCIL) != 0) ||
-                (plan.has_surface_fallback && plan.surface_fallback.valid &&
-                 before.resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE &&
-                 before.format == plan.surface_fallback.format &&
-                 (before.usage & D3D9_USAGE_DEPTHSTENCIL) != 0);
-        } else {
-            compatible =
-                before.resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE &&
-                before.format == plan.primary.format &&
-                (before.usage & D3D9_USAGE_DEPTHSTENCIL) != 0;
-        }
-        break;
-    default:
-        break;
-    }
+    compatible = vmsvga3d_dxvk_d3d9_plan_compatible(use, &before, &plan);
 
     if (before.resident && !compatible) {
         vmsvga3d_legacy_surface_bindings_dirty(s, surface->sid);
@@ -5931,7 +6066,8 @@ VMSVGA3DD3D9AccelResult vmsvga3d_d3d9_runtime_generate_mipmaps(
         return VMSVGA3D_D3D9_ACCEL_UNAVAILABLE;
     }
 
-    if (vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
+    if (vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface) &&
+        !vmsvga3d_dxvk_d3d9_surface_resident(surface->dxvk_surface)) {
         return VMSVGA3D_D3D9_ACCEL_UNAVAILABLE;
     }
 

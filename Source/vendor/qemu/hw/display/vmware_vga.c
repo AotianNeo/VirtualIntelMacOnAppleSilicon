@@ -500,6 +500,12 @@ struct vmsvga_perf_counters_s {
     uint64_t handoff_d3d9_to_shadow_us;
     uint64_t handoff_d3d11_to_shadow;
     uint64_t handoff_d3d11_to_shadow_us;
+    uint64_t cross_api_gpu_d3d11_to_d3d9;
+    uint64_t cross_api_gpu_d3d11_to_d3d9_us;
+    uint64_t cross_api_gpu_d3d9_to_d3d11;
+    uint64_t cross_api_gpu_d3d9_to_d3d11_us;
+    uint64_t cross_api_d3d9_hit;
+    uint64_t cross_api_d3d11_skip;
     uint64_t quiesce_reason_surface_redefine;
     uint64_t quiesce_reason_surface_destroy;
     uint64_t quiesce_reason_target_define;

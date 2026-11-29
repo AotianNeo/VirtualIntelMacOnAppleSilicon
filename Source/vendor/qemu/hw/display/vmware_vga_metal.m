@@ -181,6 +181,69 @@ bool vmsvga_metal_tilediff_enabled(void)
     return enabled != 0;
 }
 
+bool vmsvga_metal_cross_api_sync_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *env = getenv("VMVGA_CROSS_API_GPU_SYNC");
+        /* Default ON on macOS; set VMVGA_CROSS_API_GPU_SYNC=0 to disable. */
+        enabled = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
+        if (enabled) {
+            fprintf(stderr, "VMVGA-CROSS-API-GPU-SYNC enabled (default-on)\n");
+        }
+    }
+    return enabled != 0;
+}
+
+static bool vmsvga_metal_cross_api_sync_wait(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *env = getenv("VMVGA_CROSS_API_SYNC_WAIT");
+        enabled = (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;
+    }
+    return enabled != 0;
+}
+
+static bool vmsvga_metal_is_depth_stencil_format(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatDepth16Unorm:
+    case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatStencil8:
+    case MTLPixelFormatDepth24Unorm_Stencil8:
+    case MTLPixelFormatDepth32Float_Stencil8:
+    case MTLPixelFormatX32_Stencil8:
+    case MTLPixelFormatX24_Stencil8:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool vmsvga_metal_formats_blit_compatible(MTLPixelFormat src,
+                                                 MTLPixelFormat dst)
+{
+    if (vmsvga_metal_is_depth_stencil_format(src) ||
+        vmsvga_metal_is_depth_stencil_format(dst)) {
+        return false;
+    }
+    if (src == dst) {
+        return true;
+    }
+    if ((src == MTLPixelFormatBGRA8Unorm &&
+         dst == MTLPixelFormatBGRA8Unorm_sRGB) ||
+        (src == MTLPixelFormatBGRA8Unorm_sRGB &&
+         dst == MTLPixelFormatBGRA8Unorm) ||
+        (src == MTLPixelFormatRGBA8Unorm &&
+         dst == MTLPixelFormatRGBA8Unorm_sRGB) ||
+        (src == MTLPixelFormatRGBA8Unorm_sRGB &&
+         dst == MTLPixelFormatRGBA8Unorm)) {
+        return true;
+    }
+    return false;
+}
+
 /* ---- Metal shaders (RB swizzle + 32x16 tile-diff) ----------------------- */
 
 static const char *const kVmsvgaMetalShaderSrc =
@@ -1651,4 +1714,259 @@ void vmsvga_metal_tilediff_reset(void)
         g_td_slots[i].ready = false;
     }
     pthread_mutex_unlock(&g_td_lock);
+}
+
+/* =========================================================================
+ * Part 3: Same-MTLDevice Cross-API GPU-to-GPU Texture Sync (D3D11 <-> D3D9)
+ * ========================================================================= */
+
+static pthread_mutex_t g_cross_api_lock = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLDevice> g_cross_api_dev = nil;
+static id<MTLEvent> g_cross_api_event = nil;
+static uint64_t g_cross_api_event_val = 0;
+
+static void vmsvga_metal_encode_texture_copies(id<MTLCommandBuffer> cb,
+                                               id<MTLTexture> src_tex,
+                                               id<MTLTexture> dst_tex,
+                                               uint32_t mip_levels,
+                                               uint32_t array_layers)
+{
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    uint32_t base_w = (uint32_t)src_tex.width;
+    uint32_t base_h = (uint32_t)src_tex.height;
+
+    for (uint32_t slice = 0; slice < array_layers; slice++) {
+        for (uint32_t mip = 0; mip < mip_levels; mip++) {
+            uint32_t mw = base_w >> mip;
+            uint32_t mh = base_h >> mip;
+            if (mw == 0) {
+                mw = 1;
+            }
+            if (mh == 0) {
+                mh = 1;
+            }
+            [blit copyFromTexture:src_tex
+                      sourceSlice:slice
+                      sourceLevel:mip
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(mw, mh, 1)
+                        toTexture:dst_tex
+                 destinationSlice:slice
+                 destinationLevel:mip
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+    }
+    [blit endEncoding];
+}
+
+bool vmsvga_metal_gpu_copy_vk_images(uint64_t src_vk_image, void *src_vk_queue,
+                                     VMSVGAMetalQueueLockFn src_lock_queue,
+                                     VMSVGAMetalQueueLockFn src_unlock_queue,
+                                     void *src_lock_ctx,
+                                     uint64_t dst_vk_image, void *dst_vk_queue,
+                                     VMSVGAMetalQueueLockFn dst_lock_queue,
+                                     VMSVGAMetalQueueLockFn dst_unlock_queue,
+                                     void *dst_lock_ctx,
+                                     uint32_t mip_levels,
+                                     uint32_t array_layers)
+{
+    static unsigned long skip_logs;
+
+    if (!vmsvga_metal_cross_api_sync_enabled() ||
+        src_vk_image == 0 || dst_vk_image == 0 ||
+        src_vk_queue == NULL || dst_vk_queue == NULL ||
+        mip_levels == 0 || array_layers == 0 ||
+        !vmsvga_metal_resolve_mvk() || g_vkGetMTLCommandQueueMVK == NULL) {
+        return false;
+    }
+
+    @autoreleasepool {
+        uint64_t t0 = vmsvga_metal_now_us();
+        void *raw_src_tex = NULL;
+        void *raw_dst_tex = NULL;
+        void *raw_src_queue = NULL;
+        void *raw_dst_queue = NULL;
+
+        g_vkGetMTLTextureMVK(src_vk_image, &raw_src_tex);
+        g_vkGetMTLTextureMVK(dst_vk_image, &raw_dst_tex);
+        g_vkGetMTLCommandQueueMVK(src_vk_queue, &raw_src_queue);
+        g_vkGetMTLCommandQueueMVK(dst_vk_queue, &raw_dst_queue);
+
+        if (raw_src_tex == NULL || raw_dst_tex == NULL ||
+            raw_src_queue == NULL || raw_dst_queue == NULL) {
+            return false;
+        }
+
+        id<MTLTexture> src_tex = (__bridge id<MTLTexture>)raw_src_tex;
+        id<MTLTexture> dst_tex = (__bridge id<MTLTexture>)raw_dst_tex;
+        id<MTLCommandQueue> src_queue =
+            (__bridge id<MTLCommandQueue>)raw_src_queue;
+        id<MTLCommandQueue> dst_queue =
+            (__bridge id<MTLCommandQueue>)raw_dst_queue;
+
+        if (src_tex.device == nil || src_tex.device != dst_tex.device ||
+            src_tex.textureType != dst_tex.textureType ||
+            (src_tex.textureType != MTLTextureType2D &&
+             src_tex.textureType != MTLTextureType2DArray) ||
+            src_tex.sampleCount != 1 || dst_tex.sampleCount != 1 ||
+            src_tex.width == 0 || src_tex.height == 0 ||
+            src_tex.width != dst_tex.width ||
+            src_tex.height != dst_tex.height ||
+            src_tex.depth != 1 || dst_tex.depth != 1 ||
+            src_tex.mipmapLevelCount < mip_levels ||
+            dst_tex.mipmapLevelCount < mip_levels ||
+            src_tex.arrayLength < array_layers ||
+            dst_tex.arrayLength < array_layers ||
+            !vmsvga_metal_formats_blit_compatible(src_tex.pixelFormat,
+                                                  dst_tex.pixelFormat)) {
+            if (++skip_logs <= 16) {
+                fprintf(stderr,
+                        "VMVGA-CROSS-API-SKIP n=%lu src=%lux%lu fmt=%lu "
+                        "type=%lu ms=%lu mips=%lu arr=%lu dst=%lux%lu fmt=%lu "
+                        "type=%lu ms=%lu mips=%lu arr=%lu req=%u/%u same-dev=%u\n",
+                        skip_logs,
+                        (unsigned long)src_tex.width,
+                        (unsigned long)src_tex.height,
+                        (unsigned long)src_tex.pixelFormat,
+                        (unsigned long)src_tex.textureType,
+                        (unsigned long)src_tex.sampleCount,
+                        (unsigned long)src_tex.mipmapLevelCount,
+                        (unsigned long)src_tex.arrayLength,
+                        (unsigned long)dst_tex.width,
+                        (unsigned long)dst_tex.height,
+                        (unsigned long)dst_tex.pixelFormat,
+                        (unsigned long)dst_tex.textureType,
+                        (unsigned long)dst_tex.sampleCount,
+                        (unsigned long)dst_tex.mipmapLevelCount,
+                        (unsigned long)dst_tex.arrayLength,
+                        mip_levels, array_layers,
+                        src_tex.device == dst_tex.device ? 1u : 0u);
+            }
+            return false;
+        }
+
+        if (src_queue == dst_queue) {
+            if (src_lock_queue != NULL) {
+                src_lock_queue(src_lock_ctx);
+            }
+            id<MTLCommandBuffer> cb = [src_queue commandBuffer];
+            if (cb == nil) {
+                if (src_unlock_queue != NULL) {
+                    src_unlock_queue(src_lock_ctx);
+                }
+                return false;
+            }
+            vmsvga_metal_encode_texture_copies(cb, src_tex, dst_tex,
+                                               mip_levels, array_layers);
+            [cb commit];
+            if (src_unlock_queue != NULL) {
+                src_unlock_queue(src_lock_ctx);
+            }
+            if (vmsvga_metal_cross_api_sync_wait()) {
+                [cb waitUntilCompleted];
+            }
+            g_stats.cross_api_copies++;
+            g_stats.cross_api_copy_us += vmsvga_metal_now_us() - t0;
+            return true;
+        }
+
+        id<MTLDevice> dev = src_tex.device;
+        id<MTLEvent> ev = nil;
+        uint64_t val_dst_ready = 0;
+        uint64_t val_blit_done = 0;
+
+        pthread_mutex_lock(&g_cross_api_lock);
+        if (g_cross_api_event == nil || g_cross_api_dev != dev) {
+            if (g_cross_api_event != nil) {
+                [g_cross_api_event release];
+                g_cross_api_event = nil;
+            }
+            if (g_cross_api_dev != nil) {
+                [g_cross_api_dev release];
+                g_cross_api_dev = nil;
+            }
+            g_cross_api_event = [dev newEvent];
+            if (g_cross_api_event != nil) {
+                g_cross_api_dev = [dev retain];
+                g_cross_api_event_val = 0;
+            }
+        }
+        if (g_cross_api_event != nil) {
+            ev = [g_cross_api_event retain];
+            val_dst_ready = ++g_cross_api_event_val;
+            val_blit_done = ++g_cross_api_event_val;
+        }
+        pthread_mutex_unlock(&g_cross_api_lock);
+
+        if (ev == nil) {
+            return false;
+        }
+
+        /*
+         * Acyclic 3-command-buffer cross-queue fence (zero CPU stall):
+         *   1. dst_queue signals val_dst_ready after all prior dst reads/writes.
+         *   2. src_queue waits on val_dst_ready, copies src_tex -> dst_tex
+         *      in-order after prior src writes and before future src writes,
+         *      then signals val_blit_done.
+         *   3. dst_queue waits on val_blit_done before any subsequent dst use.
+         * Never hold both queue locks simultaneously.
+         */
+        if (dst_lock_queue != NULL) {
+            dst_lock_queue(dst_lock_ctx);
+        }
+        id<MTLCommandBuffer> cb_pre = [dst_queue commandBuffer];
+        if (cb_pre == nil) {
+            if (dst_unlock_queue != NULL) {
+                dst_unlock_queue(dst_lock_ctx);
+            }
+            [ev release];
+            return false;
+        }
+        [cb_pre encodeSignalEvent:ev value:val_dst_ready];
+        [cb_pre commit];
+        if (dst_unlock_queue != NULL) {
+            dst_unlock_queue(dst_lock_ctx);
+        }
+
+        if (src_lock_queue != NULL) {
+            src_lock_queue(src_lock_ctx);
+        }
+        id<MTLCommandBuffer> cb_blit = [src_queue commandBuffer];
+        if (cb_blit == nil) {
+            if (src_unlock_queue != NULL) {
+                src_unlock_queue(src_lock_ctx);
+            }
+            [ev release];
+            return false;
+        }
+        [cb_blit encodeWaitForEvent:ev value:val_dst_ready];
+        vmsvga_metal_encode_texture_copies(cb_blit, src_tex, dst_tex,
+                                           mip_levels, array_layers);
+        [cb_blit encodeSignalEvent:ev value:val_blit_done];
+        [cb_blit commit];
+        if (src_unlock_queue != NULL) {
+            src_unlock_queue(src_lock_ctx);
+        }
+
+        if (dst_lock_queue != NULL) {
+            dst_lock_queue(dst_lock_ctx);
+        }
+        id<MTLCommandBuffer> cb_post = [dst_queue commandBuffer];
+        if (cb_post != nil) {
+            [cb_post encodeWaitForEvent:ev value:val_blit_done];
+            [cb_post commit];
+        }
+        if (dst_unlock_queue != NULL) {
+            dst_unlock_queue(dst_lock_ctx);
+        }
+
+        if (cb_post == nil || vmsvga_metal_cross_api_sync_wait()) {
+            [cb_blit waitUntilCompleted];
+        }
+
+        [ev release];
+        g_stats.cross_api_copies++;
+        g_stats.cross_api_copy_us += vmsvga_metal_now_us() - t0;
+        return true;
+    }
 }

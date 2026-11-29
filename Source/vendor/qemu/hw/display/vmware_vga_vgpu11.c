@@ -1333,6 +1333,10 @@ bool vmsvga3d_d3d11_uav_surface_live(
         return false;
     }
 
+    if (!vmsvga3d_d3d10_handoff_d3d9_to_shadow_live(s, surface)) {
+        return false;
+    }
+
     if (vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
         *surface_out = surface->dxvk_surface;
         *array_elements_out = surface->array_elements;
