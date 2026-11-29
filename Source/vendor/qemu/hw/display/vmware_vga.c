@@ -12593,17 +12593,36 @@ static VMStateDescription vmstate_vmvga = {
                            vmstate_vmvga_internal, struct vmsvga_state_s),
             VMSTATE_END_OF_LIST()}};
 
-/* VMVGA_DYNAMIC_RES=1: when the host window is resized, ask VMware Tools in
- * the guest (TCLO "Resolution_Set") to switch Windows to exactly that size,
- * like Parallels/VMware Fusion, instead of scaling the old mode.  The UI
- * layer already debounces while the user drags. */
+static bool vmsvga_vmport_get_screen_size(void *opaque, uint32_t *w,
+                                          uint32_t *h)
+{
+    struct vmsvga_state_s *s = opaque;
+    uint32_t width, height;
+
+    if (!s || !w || !h) {
+        return false;
+    }
+    width = s->disp_width != 0 ? s->disp_width : vmsvga_read_width(s);
+    height = s->disp_height != 0 ? s->disp_height : vmsvga_read_height(s);
+    if (width == 0 || height == 0) {
+        return false;
+    }
+    *w = width;
+    *h = height;
+    return true;
+}
+
+/* Dynamic guest resolution (default ON unless VMVGA_DYNAMIC_RES=0): when the
+ * host window is resized, ask VMware Tools in the guest (TCLO
+ * DisplayTopology_Set / Resolution_Set) to switch Windows to exactly that
+ * size, like Parallels/VMware Fusion, instead of scaling the old mode.  The
+ * UI layer already debounces while the user drags. */
 static void vmsvga_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
 {
     struct vmsvga_state_s *s = opaque;
     static uint32_t last_w, last_h;
     uint32_t cur_w = 0, cur_h = 0;
     uint32_t w, h;
-    char *command;
 
     if (head != 0 || info == NULL || info->width == 0 || info->height == 0) {
         return;
@@ -12639,10 +12658,8 @@ static void vmsvga_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
     }
     last_w = w;
     last_h = h;
-    command = g_strdup_printf("Resolution_Set %u %u", w, h);
     fprintf(stderr, "VMVGA-DYNAMIC-RES request %ux%u\n", w, h);
-    vmport_tclo_queue(command);
-    g_free(command);
+    vmport_tclo_request_resolution(w, h);
     {
         /* For qemu-res-agent.exe (no VMware Tools): "W H seq". */
         static uint32_t seq;
@@ -12704,7 +12721,7 @@ static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
     s->mob_cursor_cache = NULL;
     s->mob_cursor_source = NULL;
     memset(&s->mob_cursor_migration, 0, sizeof(s->mob_cursor_migration));
-    if (g_strcmp0(getenv("VMVGA_DYNAMIC_RES"), "1") == 0) {
+    if (g_strcmp0(getenv("VMVGA_DYNAMIC_RES"), "0") != 0) {
         vmsvga_ops.ui_info = vmsvga_ui_info;
     }
     s->vga.con = vmvga_graphic_console_create(dev, 0, &vmsvga_ops, s);
@@ -13015,6 +13032,8 @@ static void pci_vmsvga_realize(PCIDevice *dev, Error **errp)
         VMVGA_TRACE_LOCAL(VMVGA_TRACE_STATE,
                           "VMPORT-CAPS registration unavailable");
     }
+    vmport_register_screen_size_provider(vmsvga_vmport_get_screen_size,
+                                         &s->chip);
 
     /*
      * BAR1 is the SVGA framebuffer/GART aperture.  Keep the entire VRAM

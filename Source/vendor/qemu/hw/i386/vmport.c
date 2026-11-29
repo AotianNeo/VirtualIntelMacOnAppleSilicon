@@ -56,7 +56,11 @@
 #error "qemu-vmvga supports QEMU major versions 7, 9 and 11"
 #endif
 
+#include "qemu/bswap.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
+#include "ui/clipboard.h"
+#include "ui/input.h"
 #include "trace.h"
 #include "qom/object.h"
 
@@ -74,17 +78,72 @@
 #define VMPORT_CMD_GET_SVGA_CAPABILITIES 75
 #define VMPORT_COMMAND_COUNT (VMPORT_CMD_GET_SVGA_CAPABILITIES + 1)
 
-/* Low-bandwidth VMware GuestRPC protocol used by RPCI. */
+/* Low-bandwidth VMware GuestRPC protocol used by RPCI and TCLO. */
 #define VMPORT_GUESTRPC_CMD_MESSAGE    ((VMPortCommand)30)
 #define VMPORT_GUESTRPC_PROTOCOL       0x49435052 /* "RPCI" */
 /* Host -> guest command channel (VMware Tools RpcIn): the guest polls it by
  * sending its reply to the previous command and receiving the next one. */
 #define VMPORT_GUESTRPC_PROTOCOL_TCLO  0x4f4c4354 /* "TCLO" */
-#define VMPORT_TCLO_MAX_PENDING        16
+#define VMPORT_TCLO_MAX_PENDING        64
 #define VMPORT_GUESTRPC_COOKIE_FLAG    0x80000000
 #define VMPORT_GUESTRPC_MAX_CHANNELS   128
 #define VMPORT_GUESTRPC_MAX_MESSAGE    (64 * 1024)
 #define VMPORT_GUESTRPC_TIMEOUT_US     (80 * G_USEC_PER_SEC)
+
+/* GUI options bitmask (open-vm-tools tclodefs.h). */
+#define VMWARE_GUI_AUTO_GRAB              0x001u
+#define VMWARE_GUI_AUTO_UNGRAB            0x002u
+#define VMWARE_GUI_EXCHANGE_SELECTIONS    0x010u
+#define VMWARE_GUI_SYNC_TIME              0x400u
+#define VMWARE_GUI_DEFAULT_OPTIONS        (VMWARE_GUI_AUTO_GRAB |           \
+                                           VMWARE_GUI_AUTO_UNGRAB |         \
+                                           VMWARE_GUI_EXCHANGE_SELECTIONS | \
+                                           VMWARE_GUI_SYNC_TIME)
+
+/* Legacy V1 clipboard constants (open-vm-tools tclodefs.h). */
+#define VMPORT_V1_MAX_SEL_LEN          ((1u << 16) - 100u)
+#define VMPORT_V1_SEL_NOT_READY        ((uint32_t)-1)
+
+/* CopyPaste V4 protocol definitions (open-vm-tools dndCPMsgV4.h / dnd.h). */
+#define VMPORT_CP_CMD_PREFIX           "copypaste.transport "
+#define VMPORT_CP_CMD_PREFIX_LEN       20u
+#define VMPORT_CP_V4_HDR_SIZE          56u
+#define VMPORT_CP_V4_MAX_PACKET        ((1u << 16) - 100u)
+#define VMPORT_CP_V4_MAX_PAYLOAD       (VMPORT_CP_V4_MAX_PACKET - \
+                                        VMPORT_CP_V4_HDR_SIZE)
+#define VMPORT_CP_V4_MAX_BINARY        (1u << 22) /* 4 MiB */
+#define VMPORT_CP_POLL_MS              300
+#define VMPORT_CP_POLL_TIMEOUT_US      (5 * G_USEC_PER_SEC)
+
+/* DnDCPMsgV4 command IDs. */
+#define DNDCP_CMD_INVALID              0u
+#define DNDCP_CMD_PING                 1u
+#define DNDCP_CMD_PING_REPLY           2u
+#define DNDCP_CMD_REQUEST_NEXT         3u
+#define DNDCP_CMP_REPLY                4u
+
+#define CP_CMD_REQUEST_CLIPBOARD       2000u
+#define CP_CMD_REQUEST_FILES           2001u
+#define CP_CMD_RECV_CLIPBOARD          2002u
+#define CP_CMD_SEND_CLIPBOARD          2003u
+
+#define DND_CP_MSG_TYPE_CP             2u
+#define DND_CP_MSG_SRC_HOST            1u
+#define DND_CP_MSG_SRC_CONTROLLER      2u
+#define DND_CP_MSG_SRC_GUEST           3u
+#define DND_CP_MSG_STATUS_SUCCESS      0u
+
+/* DnD/CP capability bits (dndCPMsgV4.h). */
+#define DND_CP_CAP_VALID               (1u << 0)
+#define DND_CP_CAP_CP                  (1u << 2)
+#define DND_CP_CAP_PLAIN_TEXT_CP       (1u << 4)
+#define DND_CP_CAP_IMAGE_CP            (1u << 8)
+#define DND_CP_CAP_BIG_BUFFER          (1u << 15)
+
+/* Cross-platform clipboard formats (dnd.h). */
+#define CPFORMAT_TEXT                  1u
+#define CPFORMAT_IMG_PNG               6u
+#define CPFORMAT_SERIALIZE_MAX         7u /* formats 1..6, compat 10.x-13.x */
 
 static const bool vmport_guestrpc_enable_vm3d_logging = false;
 
@@ -102,6 +161,11 @@ typedef enum VMPortGuestRPCType {
 #define VMPORT_GUESTRPC_DORECV         0x0002
 #define VMPORT_GUESTRPC_CLOSED         0x0004
 
+typedef struct VMPortTcloMsg {
+    uint8_t *data;
+    size_t size;
+} VMPortTcloMsg;
+
 typedef struct VMPortGuestRPCChannelState {
     bool open;
     bool uses_cookie;
@@ -112,12 +176,20 @@ typedef struct VMPortGuestRPCChannelState {
     uint32_t reply_size;
     uint32_t reply_pos;
     bool tclo;
+    bool tclo_reset_sent;
+    bool tclo_identified;
+    bool tclo_last_was_topo;
+    bool tclo_last_was_res;
+    bool tclo_last_was_cp_poll;
+    int64_t tclo_identified_at;
+    char tclo_app[32];
 } VMPortGuestRPCChannelState;
 
 typedef struct VMPortGuestRPCChannel {
     VMPortGuestRPCChannelState state;
     uint8_t *request;
-    char *reply;
+    uint8_t *reply;
+    GQueue tclo_queue;
 } VMPortGuestRPCChannel;
 
 typedef struct VMPortGuestRPCRuntimeState {
@@ -159,37 +231,184 @@ struct VMPortState {
     VMPortSVGACapabilityFunc *svga_capability_func;
     void *svga_capability_opaque;
 
+    VMPortScreenSizeFunc *screen_size_func;
+    void *screen_size_opaque;
+
     uint32_t vmware_vmx_version;
     uint8_t vmware_vmx_type;
 
     uint32_t compat_flags;
+    uint32_t gui_options;
 
     VMPortGuestRPCChannel guestrpc[VMPORT_GUESTRPC_MAX_CHANNELS];
     VMPortGuestRPCRuntimeState guestrpc_runtime;
     GHashTable *guestinfo;
+
+    /* VMware Tools resolutionSet routing & capabilities */
+    char res_server_app[32];
+    bool guest_can_display_topology;
+    bool guest_can_resolution_set;
+    bool pending_res_active;
+    bool pending_res_fallback;
+    uint32_t pending_res_w;
+    uint32_t pending_res_h;
+    uint32_t last_sent_res_w;
+    uint32_t last_sent_res_h;
+
+    /* CopyPaste V4 + legacy V1 QEMU clipboard peer bridge */
+    QemuClipboardPeer cbpeer;
+    bool cbpeer_registered;
+    bool cp_v4_ready;
+    uint32_t cp_v4_caps;
+    uint32_t cp_session_id;
+    bool cp_poll_inflight;
+    int64_t cp_poll_sent_us;
+    QEMUTimer *cp_poll_timer;
+
+    /* Multi-packet CopyPaste V4 TX (Host -> Guest) */
+    uint8_t *cp_tx_buf;
+    uint32_t cp_tx_total;
+    uint32_t cp_tx_offset;
+    uint32_t cp_tx_session;
+    uint32_t cp_tx_cmd;
+
+    /* Multi-packet CopyPaste V4 RX (Guest -> Host) */
+    uint8_t *cp_rx_buf;
+    uint32_t cp_rx_total;
+    uint32_t cp_rx_offset;
+    uint32_t cp_rx_session;
+    uint32_t cp_rx_cmd;
+
+    /* Echo suppression hashes (FNV-1a 64-bit) */
+    uint64_t last_h2g_text_hash;
+    uint32_t last_h2g_text_len;
+    uint64_t last_h2g_png_hash;
+    uint32_t last_h2g_png_len;
+
+    /* Legacy V1 clipboard buffers */
+    uint8_t *v1_h2g_buf;
+    uint32_t v1_h2g_len;
+    uint32_t v1_h2g_pos;
+    bool v1_h2g_ready;
+    uint8_t *v1_g2h_buf;
+    uint32_t v1_g2h_len;
+    uint32_t v1_g2h_pos;
 };
 
 static VMPortState *port_state;
 
-/* Pending host -> guest TCLO commands (e.g. "Resolution_Set 1280 800").
- * Only touched with the BQL held (vCPU port I/O and UI callbacks). */
-static GQueue vmport_tclo_pending = G_QUEUE_INIT;
-static bool vmport_tclo_reset_sent;
-static char *vmport_tclo_resolution;   /* coalesced latest request */
+/* Legacy global TCLO queue for generic vmport_tclo_queue() calls made before
+ * a TCLO channel connects. Only touched with BQL held. */
+static GQueue vmport_tclo_global_pending = G_QUEUE_INIT;
+
+static bool vmport_guestrpc_debug_enabled(VMPortState *s);
+static void vmport_cp_v4_reset(VMPortState *s);
+static void vmport_cp_poll_cb(void *opaque);
+static bool vmport_cp_enabled(void);
+
+static uint64_t vmport_fnv1a_64(const uint8_t *data, size_t len)
+{
+    uint64_t h = 14695981039346656037ULL;
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void vmport_tclo_msg_free(VMPortTcloMsg *msg)
+{
+    if (!msg) {
+        return;
+    }
+    g_free(msg->data);
+    g_free(msg);
+}
+
+static void vmport_tclo_channel_enqueue_bytes(VMPortGuestRPCChannel *channel,
+                                              const uint8_t *data, size_t size)
+{
+    VMPortTcloMsg *msg;
+
+    if (!channel || !data || size == 0) {
+        return;
+    }
+    if (g_queue_get_length(&channel->tclo_queue) >= VMPORT_TCLO_MAX_PENDING) {
+        return;
+    }
+    msg = g_new(VMPortTcloMsg, 1);
+    msg->data = g_memdup2(data, size);
+    msg->size = size;
+    g_queue_push_tail(&channel->tclo_queue, msg);
+}
+
+static void vmport_tclo_channel_enqueue_str(VMPortGuestRPCChannel *channel,
+                                            const char *cmd)
+{
+    if (!cmd || cmd[0] == '\0') {
+        return;
+    }
+    vmport_tclo_channel_enqueue_bytes(channel, (const uint8_t *)cmd,
+                                      strlen(cmd));
+}
+
+static VMPortGuestRPCChannel *vmport_tclo_find_by_app(VMPortState *s,
+                                                      const char *app)
+{
+    VMPortGuestRPCChannel *best = NULL;
+    uint32_t i;
+
+    if (!s || !app || app[0] == '\0') {
+        return NULL;
+    }
+    for (i = 0; i < VMPORT_GUESTRPC_MAX_CHANNELS; i++) {
+        VMPortGuestRPCChannel *ch = &s->guestrpc[i];
+        if (ch->state.open && ch->state.tclo && ch->state.tclo_identified &&
+            strcmp(ch->state.tclo_app, app) == 0) {
+            if (!best || ch->state.tclo_identified_at >= best->state.tclo_identified_at) {
+                best = ch;
+            }
+        }
+    }
+    return best;
+}
+
+void vmport_tclo_request_resolution(uint32_t width, uint32_t height)
+{
+    if (port_state == NULL || width == 0 || height == 0) {
+        return;
+    }
+    port_state->pending_res_w = width;
+    port_state->pending_res_h = height;
+    port_state->pending_res_active = true;
+    port_state->pending_res_fallback = false;
+}
 
 void vmport_tclo_queue(const char *command)
 {
+    uint32_t w = 0, h = 0;
+
     if (command == NULL || command[0] == '\0') {
         return;
     }
-    if (g_str_has_prefix(command, "Resolution_Set ")) {
-        /* Only the newest size matters while the user is still dragging. */
-        g_free(vmport_tclo_resolution);
-        vmport_tclo_resolution = g_strdup(command);
+    if (sscanf(command, "Resolution_Set %u %u", &w, &h) == 2 &&
+        w > 0 && h > 0) {
+        vmport_tclo_request_resolution(w, h);
         return;
     }
-    if (g_queue_get_length(&vmport_tclo_pending) < VMPORT_TCLO_MAX_PENDING) {
-        g_queue_push_tail(&vmport_tclo_pending, g_strdup(command));
+    if (port_state != NULL) {
+        VMPortGuestRPCChannel *tb = vmport_tclo_find_by_app(port_state,
+                                                            "toolbox");
+        if (tb != NULL) {
+            vmport_tclo_channel_enqueue_str(tb, command);
+            return;
+        }
+    }
+    if (g_queue_get_length(&vmport_tclo_global_pending) <
+        VMPORT_TCLO_MAX_PENDING) {
+        g_queue_push_tail(&vmport_tclo_global_pending, g_strdup(command));
     }
 }
 
@@ -205,19 +424,6 @@ void vmport_guestinfo_set(const char *key, const char *value)
     }
     g_hash_table_replace(port_state->guestinfo, g_strdup(key), g_strdup(value));
 }
-
-static char *vmport_tclo_next(void)
-{
-    char *next = g_queue_pop_head(&vmport_tclo_pending);
-
-    if (next == NULL && vmport_tclo_resolution != NULL) {
-        next = vmport_tclo_resolution;
-        vmport_tclo_resolution = NULL;
-    }
-    return next;
-}
-
-static bool vmport_guestrpc_debug_enabled(VMPortState *s);
 
 void vmport_register(VMPortCommand command, VMPortReadFunc *func, void *opaque)
 {
@@ -240,6 +446,23 @@ bool vmport_register_svga_capability_provider(
     port_state->svga_capability_opaque = opaque;
     x86_vmvga_vmware_cpuid = (func != NULL);
     return true;
+}
+
+bool vmport_register_screen_size_provider(
+    VMPortScreenSizeFunc *func, void *opaque)
+{
+    if (port_state == NULL) {
+        return false;
+    }
+
+    port_state->screen_size_func = func;
+    port_state->screen_size_opaque = opaque;
+    return true;
+}
+
+static bool vmport_cp_enabled(void)
+{
+    return g_strcmp0(getenv("VMPORT_COPYPASTE"), "0") != 0;
 }
 
 static uint64_t vmport_ioport_read(void *opaque, hwaddr addr,
@@ -332,24 +555,61 @@ static uint32_t vmport_guestrpc_status(X86CPU *cpu, uint16_t status)
     return env->regs[R_EAX];
 }
 
-static void vmport_guestrpc_reset_channel(VMPortGuestRPCChannel *channel)
+static void vmport_guestrpc_reset_channel(VMPortState *s,
+                                          VMPortGuestRPCChannel *channel)
 {
+    bool was_dnd = channel->state.open && channel->state.tclo &&
+                   channel->state.tclo_identified &&
+                   strcmp(channel->state.tclo_app, "toolbox-dnd") == 0;
+    VMPortTcloMsg *msg;
+
+    while ((msg = g_queue_pop_head(&channel->tclo_queue)) != NULL) {
+        vmport_tclo_msg_free(msg);
+    }
     g_free(channel->request);
     g_free(channel->reply);
 
     memset(channel, 0, sizeof(*channel));
+
+    if (was_dnd && s && vmport_tclo_find_by_app(s, "toolbox-dnd") == NULL) {
+        vmport_cp_v4_reset(s);
+    }
 }
 
 static void vmport_guestrpc_reset_runtime(VMPortState *s)
 {
     uint32_t i;
+    char *gcmd;
 
     for (i = 0; i < VMPORT_GUESTRPC_MAX_CHANNELS; i++) {
-        vmport_guestrpc_reset_channel(&s->guestrpc[i]);
+        vmport_guestrpc_reset_channel(s, &s->guestrpc[i]);
+    }
+    while ((gcmd = g_queue_pop_head(&vmport_tclo_global_pending)) != NULL) {
+        g_free(gcmd);
     }
 
     memset(&s->guestrpc_runtime, 0, sizeof(s->guestrpc_runtime));
     s->guestrpc_runtime.next_cookie = 1;
+
+    s->res_server_app[0] = '\0';
+    s->guest_can_display_topology = false;
+    s->guest_can_resolution_set = false;
+    s->pending_res_active = false;
+    s->pending_res_fallback = false;
+    s->last_sent_res_w = 0;
+    s->last_sent_res_h = 0;
+    s->last_h2g_text_hash = 0;
+    s->last_h2g_text_len = 0;
+    s->last_h2g_png_hash = 0;
+    s->last_h2g_png_len = 0;
+    g_clear_pointer(&s->v1_h2g_buf, g_free);
+    s->v1_h2g_len = 0;
+    s->v1_h2g_pos = 0;
+    s->v1_h2g_ready = false;
+    g_clear_pointer(&s->v1_g2h_buf, g_free);
+    s->v1_g2h_len = 0;
+    s->v1_g2h_pos = 0;
+    vmport_cp_v4_reset(s);
 }
 
 static uint32_t vmport_guestrpc_next_cookie(VMPortState *s)
@@ -378,7 +638,7 @@ static void vmport_guestrpc_sweep_channels(VMPortState *s, int64_t now)
         if (channel->state.open &&
             now - channel->state.last_activity >=
             VMPORT_GUESTRPC_TIMEOUT_US) {
-            vmport_guestrpc_reset_channel(channel);
+            vmport_guestrpc_reset_channel(s, channel);
         }
     }
 }
@@ -412,6 +672,12 @@ static bool vmport_guestrpc_debug_enabled(VMPortState *s)
         return s->guestrpc_runtime.debug_enabled;
     }
 
+    if (g_strcmp0(getenv("VMPORT_DEBUG"), "1") == 0) {
+        s->guestrpc_runtime.debug_enabled = true;
+        s->guestrpc_runtime.debug_resolved = true;
+        return true;
+    }
+
     vmvga = object_resolve_path_type("", "vmware-svga", NULL);
     if (!vmvga) {
         return false;
@@ -432,8 +698,9 @@ static GString *vmport_guestrpc_format_line(const char *prefix,
 {
     GString *line = g_string_new(prefix);
     size_t i;
+    size_t limit = MIN(size, (size_t)200);
 
-    for (i = 0; i < size; i++) {
+    for (i = 0; i < limit; i++) {
         uint8_t c = message[i];
 
         switch (c) {
@@ -454,6 +721,9 @@ static GString *vmport_guestrpc_format_line(const char *prefix,
             }
             break;
         }
+    }
+    if (size > limit) {
+        g_string_append_printf(line, "...(%zuB)", size);
     }
 
     return line;
@@ -490,28 +760,677 @@ static void vmport_guestrpc_print_rpc(VMPortState *s,
 }
 
 static void vmport_guestrpc_print_reply(VMPortState *s,
-                                          const char *reply, size_t size)
+                                          const uint8_t *reply, size_t size)
 {
     if (!vmport_guestrpc_trace_rpc || !vmport_guestrpc_debug_enabled(s)) {
         return;
     }
 
     GString *line = vmport_guestrpc_format_line("vmport-rpc-reply: ",
-                                                 (const uint8_t *)reply, size);
+                                                 reply, size);
 
     fprintf(stderr, "%s\n", line->str);
     fflush(stderr);
     g_string_free(line, true);
 }
 
-static void vmport_guestrpc_set_reply(VMPortGuestRPCChannel *channel,
-                                       char *reply)
+static void vmport_guestrpc_set_reply_bytes(VMPortGuestRPCChannel *channel,
+                                            uint8_t *reply, size_t size)
 {
     g_free(channel->reply);
     channel->reply = reply;
-    channel->state.reply_size = strlen(reply);
+    channel->state.reply_size = (uint32_t)size;
     channel->state.reply_pos = 0;
 }
+
+static void vmport_guestrpc_set_reply(VMPortGuestRPCChannel *channel,
+                                       char *reply)
+{
+    size_t len = reply ? strlen(reply) : 0;
+
+    vmport_guestrpc_set_reply_bytes(channel, (uint8_t *)reply, len);
+}
+
+/* =========================================================================
+ * CopyPaste V4 + Legacy V1 <-> QemuClipboardPeer Bridge
+ * ========================================================================= */
+
+static void vmport_cp_v4_reset(VMPortState *s)
+{
+    s->cp_v4_ready = false;
+    s->cp_v4_caps = 0;
+    s->cp_poll_inflight = false;
+    s->cp_poll_sent_us = 0;
+    if (s->cp_poll_timer) {
+        timer_del(s->cp_poll_timer);
+    }
+    g_clear_pointer(&s->cp_tx_buf, g_free);
+    s->cp_tx_total = 0;
+    s->cp_tx_offset = 0;
+    s->cp_tx_session = 0;
+    s->cp_tx_cmd = 0;
+
+    g_clear_pointer(&s->cp_rx_buf, g_free);
+    s->cp_rx_total = 0;
+    s->cp_rx_offset = 0;
+    s->cp_rx_session = 0;
+    s->cp_rx_cmd = 0;
+}
+
+static void vmport_cp_v4_write_hdr(uint8_t *dst,
+                                   uint32_t cmd,
+                                   uint32_t session_id,
+                                   uint32_t status,
+                                   uint32_t p1, uint32_t p2,
+                                   uint32_t p3, uint32_t p4,
+                                   uint32_t binary_size,
+                                   uint32_t payload_offset,
+                                   uint32_t payload_size)
+{
+    stl_le_p(dst + 0,  cmd);
+    stl_le_p(dst + 4,  DND_CP_MSG_TYPE_CP);
+    stl_le_p(dst + 8,  DND_CP_MSG_SRC_CONTROLLER);
+    stl_le_p(dst + 12, session_id);
+    stl_le_p(dst + 16, status);
+    stl_le_p(dst + 20, p1);
+    stl_le_p(dst + 24, p2);
+    stl_le_p(dst + 28, p3);
+    stl_le_p(dst + 32, p4);
+    stl_le_p(dst + 36, 0);
+    stl_le_p(dst + 40, 0);
+    stl_le_p(dst + 44, binary_size);
+    stl_le_p(dst + 48, payload_offset);
+    stl_le_p(dst + 52, payload_size);
+}
+
+static bool vmport_cp_v4_enqueue_packet(VMPortState *s,
+                                        uint32_t cmd,
+                                        uint32_t session_id,
+                                        uint32_t status,
+                                        uint32_t p1, uint32_t p2,
+                                        uint32_t p3, uint32_t p4,
+                                        uint32_t binary_size,
+                                        uint32_t payload_offset,
+                                        const uint8_t *payload,
+                                        uint32_t payload_size)
+{
+    VMPortGuestRPCChannel *dnd_ch = vmport_tclo_find_by_app(s, "toolbox-dnd");
+    size_t total_len;
+    uint8_t *pkt;
+
+    if (!dnd_ch || payload_size > VMPORT_CP_V4_MAX_PAYLOAD) {
+        return false;
+    }
+
+    total_len = VMPORT_CP_CMD_PREFIX_LEN + VMPORT_CP_V4_HDR_SIZE + payload_size;
+    if (total_len > VMPORT_GUESTRPC_MAX_MESSAGE) {
+        return false;
+    }
+
+    pkt = g_malloc(total_len);
+    memcpy(pkt, VMPORT_CP_CMD_PREFIX, VMPORT_CP_CMD_PREFIX_LEN);
+    vmport_cp_v4_write_hdr(pkt + VMPORT_CP_CMD_PREFIX_LEN,
+                           cmd, session_id, status,
+                           p1, p2, p3, p4,
+                           binary_size, payload_offset, payload_size);
+    if (payload_size > 0 && payload != NULL) {
+        memcpy(pkt + VMPORT_CP_CMD_PREFIX_LEN + VMPORT_CP_V4_HDR_SIZE,
+               payload, payload_size);
+    }
+
+    vmport_tclo_channel_enqueue_bytes(dnd_ch, pkt, total_len);
+    g_free(pkt);
+    return true;
+}
+
+static bool vmport_cp_v4_send_next_chunk(VMPortState *s)
+{
+    uint32_t remain;
+    uint32_t chunk;
+    bool ok;
+
+    if (!s->cp_tx_buf || s->cp_tx_offset >= s->cp_tx_total) {
+        g_clear_pointer(&s->cp_tx_buf, g_free);
+        s->cp_tx_total = 0;
+        s->cp_tx_offset = 0;
+        return false;
+    }
+
+    remain = s->cp_tx_total - s->cp_tx_offset;
+    chunk = MIN(remain, VMPORT_CP_V4_MAX_PAYLOAD);
+
+    ok = vmport_cp_v4_enqueue_packet(s, s->cp_tx_cmd, s->cp_tx_session,
+                                     DND_CP_MSG_STATUS_SUCCESS,
+                                     4, 0, 0, 0,
+                                     s->cp_tx_total, s->cp_tx_offset,
+                                     s->cp_tx_buf + s->cp_tx_offset, chunk);
+    if (!ok) {
+        g_clear_pointer(&s->cp_tx_buf, g_free);
+        s->cp_tx_total = 0;
+        s->cp_tx_offset = 0;
+        return false;
+    }
+
+    s->cp_tx_offset += chunk;
+    if (s->cp_tx_offset >= s->cp_tx_total) {
+        g_clear_pointer(&s->cp_tx_buf, g_free);
+        s->cp_tx_total = 0;
+        s->cp_tx_offset = 0;
+    }
+    return true;
+}
+
+static uint8_t *vmport_cp_serialize_clip(const uint8_t *text_utf8,
+                                         uint32_t text_len,
+                                         const uint8_t *png_data,
+                                         uint32_t png_len,
+                                         uint32_t *out_len)
+{
+    GByteArray *arr = g_byte_array_new();
+    uint8_t tmp4[4];
+    uint8_t flag;
+    uint32_t fmt;
+
+    /* uint32 maxFmt (CPFORMAT_SERIALIZE_MAX = 7 -> formats 1..6) */
+    stl_le_p(tmp4, CPFORMAT_SERIALIZE_MAX);
+    g_byte_array_append(arr, tmp4, 4);
+
+    for (fmt = 1; fmt < CPFORMAT_SERIALIZE_MAX; fmt++) {
+        if (fmt == CPFORMAT_TEXT && text_utf8 != NULL && text_len > 0) {
+            /* CPFORMAT_TEXT must be NUL-terminated UTF-8. */
+            bool has_nul = (text_utf8[text_len - 1] == '\0');
+            uint32_t wire_len = has_nul ? text_len : (text_len + 1u);
+
+            flag = 1;
+            g_byte_array_append(arr, &flag, 1);
+            stl_le_p(tmp4, wire_len);
+            g_byte_array_append(arr, tmp4, 4);
+            g_byte_array_append(arr, text_utf8, text_len);
+            if (!has_nul) {
+                uint8_t nul = 0;
+                g_byte_array_append(arr, &nul, 1);
+            }
+        } else if (fmt == CPFORMAT_IMG_PNG && png_data != NULL && png_len > 0) {
+            flag = 1;
+            g_byte_array_append(arr, &flag, 1);
+            stl_le_p(tmp4, png_len);
+            g_byte_array_append(arr, tmp4, 4);
+            g_byte_array_append(arr, png_data, png_len);
+        } else {
+            flag = 0;
+            g_byte_array_append(arr, &flag, 1);
+            stl_le_p(tmp4, 0);
+            g_byte_array_append(arr, tmp4, 4);
+        }
+    }
+
+    /* Bool changed = TRUE (1 byte) */
+    flag = 1;
+    g_byte_array_append(arr, &flag, 1);
+
+    *out_len = arr->len;
+    return g_byte_array_free(arr, FALSE);
+}
+
+static uint8_t *vmport_normalize_crlf_to_lf(const uint8_t *src, size_t len,
+                                            uint32_t *out_len)
+{
+    uint8_t *dst = g_malloc(len + 1);
+    size_t i, j = 0;
+
+    for (i = 0; i < len; i++) {
+        if (src[i] == '\r' && i + 1 < len && src[i + 1] == '\n') {
+            continue;
+        }
+        dst[j++] = src[i];
+    }
+    dst[j] = '\0';
+    *out_len = (uint32_t)j;
+    return dst;
+}
+
+static void vmport_cp_publish_guest_clip(VMPortState *s,
+                                         const uint8_t *text_raw,
+                                         uint32_t text_raw_len,
+                                         const uint8_t *png_data,
+                                         uint32_t png_len)
+{
+    uint8_t *norm_text = NULL;
+    uint32_t norm_len = 0;
+    bool publish_text = false;
+    bool publish_png = false;
+
+    if (text_raw != NULL && text_raw_len > 0) {
+        size_t clean_len = text_raw_len;
+        while (clean_len > 0 && text_raw[clean_len - 1] == '\0') {
+            clean_len--;
+        }
+        if (clean_len > 0) {
+            norm_text = vmport_normalize_crlf_to_lf(text_raw, clean_len,
+                                                    &norm_len);
+            uint64_t h = vmport_fnv1a_64(norm_text, norm_len);
+            if (!(norm_len == s->last_h2g_text_len &&
+                  h == s->last_h2g_text_hash)) {
+                publish_text = true;
+            }
+        }
+    }
+
+    if (png_data != NULL && png_len >= 8 &&
+        memcmp(png_data, "\x89PNG\r\n\x1a\n", 8) == 0) {
+        uint64_t h = vmport_fnv1a_64(png_data, png_len);
+        if (!(png_len == s->last_h2g_png_len && h == s->last_h2g_png_hash)) {
+            publish_png = true;
+        }
+    }
+
+    if ((publish_text || publish_png) && s->cbpeer_registered) {
+        g_autoptr(QemuClipboardInfo) info =
+            qemu_clipboard_info_new(&s->cbpeer,
+                                    QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
+        if (publish_text) {
+            qemu_clipboard_set_data(&s->cbpeer, info,
+                                    QEMU_CLIPBOARD_TYPE_TEXT,
+                                    norm_len, norm_text, false);
+        }
+        if (publish_png) {
+            qemu_clipboard_set_data(&s->cbpeer, info,
+                                    QEMU_CLIPBOARD_TYPE_IMAGE_PNG,
+                                    png_len, png_data, false);
+        }
+        if (vmport_guestrpc_debug_enabled(s)) {
+            fprintf(stderr,
+                    "vmport-cp: guest->host clipboard published "
+                    "(text=%uB png=%uB)\n",
+                    publish_text ? norm_len : 0u,
+                    publish_png ? png_len : 0u);
+        }
+        qemu_clipboard_update(info);
+    }
+
+    g_free(norm_text);
+}
+
+static void vmport_cp_v4_unserialize_and_publish(VMPortState *s,
+                                                 const uint8_t *buf,
+                                                 uint32_t len)
+{
+    uint32_t max_fmt;
+    uint32_t fmt;
+    size_t pos = 0;
+    const uint8_t *text_ptr = NULL;
+    uint32_t text_len = 0;
+    const uint8_t *png_ptr = NULL;
+    uint32_t png_len = 0;
+    bool changed = true;
+
+    if (!buf || len < 4) {
+        return;
+    }
+
+    max_fmt = ldl_le_p(buf);
+    pos = 4;
+    if (max_fmt < 2 || max_fmt > 64) {
+        return;
+    }
+
+    for (fmt = 1; fmt < max_fmt; fmt++) {
+        uint8_t exists;
+        uint32_t sz;
+
+        if (pos + 5 > len) {
+            return;
+        }
+        exists = buf[pos];
+        sz = ldl_le_p(buf + pos + 1);
+        pos += 5;
+
+        if (exists && sz > 0) {
+            if (sz > len - pos) {
+                return;
+            }
+            if (fmt == CPFORMAT_TEXT) {
+                text_ptr = buf + pos;
+                text_len = sz;
+            } else if (fmt == CPFORMAT_IMG_PNG) {
+                png_ptr = buf + pos;
+                png_len = sz;
+            }
+            pos += sz;
+        }
+    }
+
+    if (pos + 1 == len) {
+        changed = (buf[pos] != 0);
+    }
+
+    if (!changed) {
+        return;
+    }
+
+    if (text_ptr != NULL || png_ptr != NULL) {
+        vmport_cp_publish_guest_clip(s, text_ptr, text_len, png_ptr, png_len);
+    }
+}
+
+static void vmport_cp_v4_dispatch(VMPortState *s,
+                                  uint32_t cmd,
+                                  uint32_t session_id,
+                                  uint32_t p1, uint32_t p2, uint32_t p3,
+                                  const uint8_t *binary,
+                                  uint32_t binary_size)
+{
+    (void)p1;
+    (void)p2;
+
+    if (vmport_guestrpc_debug_enabled(s) &&
+        !(cmd == CP_CMD_SEND_CLIPBOARD && binary_size <= 64)) {
+        fprintf(stderr,
+                "vmport-cp-v4: rx cmd=%u session=%u p3=0x%x binary=%uB\n",
+                cmd, session_id, p3, binary_size);
+    }
+
+    switch (cmd) {
+    case DNDCP_CMD_PING: {
+        uint32_t host_caps = DND_CP_CAP_VALID | DND_CP_CAP_CP |
+                             DND_CP_CAP_PLAIN_TEXT_CP | DND_CP_CAP_IMAGE_CP |
+                             DND_CP_CAP_BIG_BUFFER;
+        uint32_t resolved = (p3 & host_caps) | DND_CP_CAP_VALID;
+
+        s->cp_v4_ready = true;
+        s->cp_v4_caps = resolved;
+        s->cp_poll_inflight = false;
+
+        vmport_cp_v4_enqueue_packet(s, DNDCP_CMD_PING_REPLY, 0,
+                                    DND_CP_MSG_STATUS_SUCCESS,
+                                    4, 0, resolved, 0,
+                                    0, 0, NULL, 0);
+        if (s->cp_poll_timer) {
+            timer_mod(s->cp_poll_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                      VMPORT_CP_POLL_MS);
+        }
+        break;
+    }
+
+    case DNDCP_CMD_REQUEST_NEXT:
+        vmport_cp_v4_send_next_chunk(s);
+        break;
+
+    case CP_CMD_SEND_CLIPBOARD:
+        s->cp_poll_inflight = false;
+        if (binary != NULL && binary_size > 0) {
+            vmport_cp_v4_unserialize_and_publish(s, binary, binary_size);
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+static void vmport_cp_v4_handle_rx(VMPortState *s,
+                                   const uint8_t *packet,
+                                   size_t packet_size)
+{
+    uint32_t cmd, session_id, p1, p2, p3;
+    uint32_t binary_size, payload_offset, payload_size;
+
+    if (!vmport_cp_enabled() || packet_size < VMPORT_CP_V4_HDR_SIZE ||
+        packet_size > VMPORT_CP_V4_MAX_PACKET) {
+        return;
+    }
+
+    cmd            = ldl_le_p(packet + 0);
+    session_id     = ldl_le_p(packet + 12);
+    p1             = ldl_le_p(packet + 20);
+    p2             = ldl_le_p(packet + 24);
+    p3             = ldl_le_p(packet + 28);
+    binary_size    = ldl_le_p(packet + 44);
+    payload_offset = ldl_le_p(packet + 48);
+    payload_size   = ldl_le_p(packet + 52);
+
+    if (payload_size > VMPORT_CP_V4_MAX_PAYLOAD ||
+        VMPORT_CP_V4_HDR_SIZE + payload_size != packet_size ||
+        binary_size > VMPORT_CP_V4_MAX_BINARY ||
+        payload_offset > binary_size ||
+        payload_size > binary_size - payload_offset) {
+        return;
+    }
+
+    if (binary_size <= VMPORT_CP_V4_MAX_PAYLOAD) {
+        if (payload_offset != 0 || payload_size != binary_size) {
+            return;
+        }
+        vmport_cp_v4_dispatch(s, cmd, session_id, p1, p2, p3,
+                              binary_size ? (packet + VMPORT_CP_V4_HDR_SIZE) : NULL,
+                              binary_size);
+        return;
+    }
+
+    /* Multi-packet reassembly */
+    if (payload_offset == 0) {
+        g_clear_pointer(&s->cp_rx_buf, g_free);
+        s->cp_rx_buf = g_try_malloc(binary_size);
+        if (!s->cp_rx_buf) {
+            s->cp_rx_total = 0;
+            s->cp_rx_offset = 0;
+            return;
+        }
+        s->cp_rx_total = binary_size;
+        s->cp_rx_offset = 0;
+        s->cp_rx_session = session_id;
+        s->cp_rx_cmd = cmd;
+    } else if (!s->cp_rx_buf ||
+               s->cp_rx_session != session_id ||
+               s->cp_rx_total != binary_size ||
+               s->cp_rx_offset != payload_offset) {
+        g_clear_pointer(&s->cp_rx_buf, g_free);
+        s->cp_rx_total = 0;
+        s->cp_rx_offset = 0;
+        return;
+    }
+
+    memcpy(s->cp_rx_buf + s->cp_rx_offset,
+           packet + VMPORT_CP_V4_HDR_SIZE, payload_size);
+    s->cp_rx_offset += payload_size;
+
+    if (s->cp_rx_offset < s->cp_rx_total) {
+        vmport_cp_v4_enqueue_packet(s, DNDCP_CMD_REQUEST_NEXT,
+                                    s->cp_rx_session,
+                                    DND_CP_MSG_STATUS_SUCCESS,
+                                    s->cp_rx_cmd, s->cp_rx_total,
+                                    s->cp_rx_offset, 0,
+                                    0, 0, NULL, 0);
+        return;
+    }
+
+    vmport_cp_v4_dispatch(s, s->cp_rx_cmd, s->cp_rx_session, 0, 0, 0,
+                          s->cp_rx_buf, s->cp_rx_total);
+    g_clear_pointer(&s->cp_rx_buf, g_free);
+    s->cp_rx_total = 0;
+    s->cp_rx_offset = 0;
+}
+
+static void vmport_cp_v4_send_host_clip(VMPortState *s,
+                                        const uint8_t *text_utf8,
+                                        uint32_t text_len,
+                                        const uint8_t *png_data,
+                                        uint32_t png_len)
+{
+    uint8_t *serialized;
+    uint32_t serialized_len = 0;
+
+    if (text_utf8 != NULL && text_len > 0) {
+        uint32_t norm_len = 0;
+        uint8_t *norm = vmport_normalize_crlf_to_lf(text_utf8, text_len,
+                                                    &norm_len);
+        s->last_h2g_text_hash = vmport_fnv1a_64(norm, norm_len);
+        s->last_h2g_text_len = norm_len;
+        g_free(norm);
+
+        /* Also mirror into legacy V1 buffer for old guests. */
+        uint32_t v1_len = MIN(text_len, VMPORT_V1_MAX_SEL_LEN);
+        g_free(s->v1_h2g_buf);
+        s->v1_h2g_buf = g_memdup2(text_utf8, v1_len);
+        s->v1_h2g_len = v1_len;
+        s->v1_h2g_pos = 0;
+        s->v1_h2g_ready = true;
+    }
+
+    if (png_data != NULL && png_len > 0) {
+        s->last_h2g_png_hash = vmport_fnv1a_64(png_data, png_len);
+        s->last_h2g_png_len = png_len;
+    }
+
+    if (!s->cp_v4_ready || !vmport_cp_enabled()) {
+        return;
+    }
+
+    serialized = vmport_cp_serialize_clip(text_utf8, text_len,
+                                          png_data, png_len,
+                                          &serialized_len);
+    if (!serialized || serialized_len == 0 ||
+        serialized_len > VMPORT_CP_V4_MAX_BINARY) {
+        g_free(serialized);
+        return;
+    }
+
+    s->cp_session_id++;
+    if (s->cp_session_id == 0) {
+        s->cp_session_id = 1;
+    }
+
+    if (vmport_guestrpc_debug_enabled(s)) {
+        fprintf(stderr,
+                "vmport-cp: host->guest push session=%u text=%uB png=%uB "
+                "wire=%uB\n",
+                s->cp_session_id, text_len, png_len, serialized_len);
+    }
+
+    if (serialized_len <= VMPORT_CP_V4_MAX_PAYLOAD) {
+        vmport_cp_v4_enqueue_packet(s, CP_CMD_RECV_CLIPBOARD, s->cp_session_id,
+                                    DND_CP_MSG_STATUS_SUCCESS,
+                                    4, 0, 0, 0,
+                                    serialized_len, 0,
+                                    serialized, serialized_len);
+        g_free(serialized);
+    } else {
+        g_free(s->cp_tx_buf);
+        s->cp_tx_buf = serialized;
+        s->cp_tx_total = serialized_len;
+        s->cp_tx_offset = 0;
+        s->cp_tx_session = s->cp_session_id;
+        s->cp_tx_cmd = CP_CMD_RECV_CLIPBOARD;
+        vmport_cp_v4_send_next_chunk(s);
+    }
+}
+
+static void vmport_cp_poll_cb(void *opaque)
+{
+    VMPortState *s = opaque;
+    VMPortGuestRPCChannel *dnd_ch;
+    int64_t now;
+
+    if (!s->cp_v4_ready || !vmport_cp_enabled()) {
+        return;
+    }
+
+    dnd_ch = vmport_tclo_find_by_app(s, "toolbox-dnd");
+    if (!dnd_ch) {
+        vmport_cp_v4_reset(s);
+        return;
+    }
+
+    now = g_get_monotonic_time();
+    if (s->cp_poll_inflight &&
+        now - s->cp_poll_sent_us >= VMPORT_CP_POLL_TIMEOUT_US) {
+        s->cp_poll_inflight = false;
+    }
+
+    if (!s->cp_poll_inflight &&
+        s->cp_tx_buf == NULL &&
+        s->cp_rx_buf == NULL &&
+        g_queue_is_empty(&dnd_ch->tclo_queue)) {
+        s->cp_session_id++;
+        if (s->cp_session_id == 0) {
+            s->cp_session_id = 1;
+        }
+        if (vmport_cp_v4_enqueue_packet(s, CP_CMD_REQUEST_CLIPBOARD,
+                                        s->cp_session_id,
+                                        DND_CP_MSG_STATUS_SUCCESS,
+                                        4, 0, 0, 0,
+                                        0, 0, NULL, 0)) {
+            s->cp_poll_inflight = true;
+            s->cp_poll_sent_us = now;
+        }
+    }
+
+    timer_mod(s->cp_poll_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + VMPORT_CP_POLL_MS);
+}
+
+static void vmport_clipboard_notify(Notifier *notifier, void *data)
+{
+    VMPortState *s = container_of(notifier, VMPortState, cbpeer.notifier);
+    QemuClipboardNotify *notify = data;
+    QemuClipboardInfo *info;
+
+    if (notify->type != QEMU_CLIPBOARD_UPDATE_INFO) {
+        return;
+    }
+
+    info = notify->info;
+    if (!info || info->owner == &s->cbpeer ||
+        info->selection != QEMU_CLIPBOARD_SELECTION_CLIPBOARD) {
+        return;
+    }
+
+    /* Coexist peacefully with qemu-vdagent: never echo another guest agent. */
+    if (info->owner && g_strcmp0(info->owner->name, "vdagent") == 0) {
+        return;
+    }
+
+    if (!vmport_cp_enabled() || !s->cp_v4_ready) {
+        return;
+    }
+
+    if (info->types[QEMU_CLIPBOARD_TYPE_TEXT].available) {
+        QemuClipboardContent *t = &info->types[QEMU_CLIPBOARD_TYPE_TEXT];
+        if (t->data != NULL && t->size > 0) {
+            uint32_t max_txt = VMPORT_CP_V4_MAX_BINARY - 256u;
+            vmport_cp_v4_send_host_clip(s, t->data, MIN(t->size, max_txt),
+                                        NULL, 0);
+        } else if (!t->requested) {
+            qemu_clipboard_request(info, QEMU_CLIPBOARD_TYPE_TEXT);
+        }
+        return;
+    }
+
+    if ((s->cp_v4_caps & DND_CP_CAP_IMAGE_CP) &&
+        info->types[QEMU_CLIPBOARD_TYPE_IMAGE_PNG].available) {
+        QemuClipboardContent *p = &info->types[QEMU_CLIPBOARD_TYPE_IMAGE_PNG];
+        if (p->data != NULL && p->size > 0 &&
+            p->size <= VMPORT_CP_V4_MAX_BINARY - 256u) {
+            vmport_cp_v4_send_host_clip(s, NULL, 0, p->data, p->size);
+        } else if (!p->requested) {
+            qemu_clipboard_request(info, QEMU_CLIPBOARD_TYPE_IMAGE_PNG);
+        }
+    }
+}
+
+static void vmport_clipboard_request(QemuClipboardInfo *info,
+                                     QemuClipboardType type)
+{
+    /* Guest clipboard payloads are populated eagerly before
+     * qemu_clipboard_update(), so lazy requests need no extra round-trip. */
+    (void)info;
+    (void)type;
+}
+
+/* =========================================================================
+ * GuestInfo & TCLO / RPCI Protocol Engine
+ * ========================================================================= */
 
 static const char *vmport_guestrpc_guestinfo_override(const char *key)
 {
@@ -566,6 +1485,147 @@ static const char *vmport_guestrpc_guestinfo_override(const char *key)
     return NULL;
 }
 
+static bool vmport_tclo_channel_owns_res(VMPortState *s,
+                                         VMPortGuestRPCChannel *channel)
+{
+    if (s->res_server_app[0] != '\0') {
+        return channel->state.tclo_identified &&
+               strcmp(channel->state.tclo_app, s->res_server_app) == 0;
+    }
+    if (channel->state.tclo_identified) {
+        return strcmp(channel->state.tclo_app, "toolbox") == 0;
+    }
+    return true;
+}
+
+static void vmport_tclo_dequeue_reply(VMPortState *s,
+                                      VMPortGuestRPCChannel *channel)
+{
+    VMPortTcloMsg *msg;
+
+    if (!channel->state.tclo_reset_sent) {
+        channel->state.tclo_reset_sent = true;
+        vmport_guestrpc_set_reply(channel, g_strdup("reset"));
+        if (vmport_guestrpc_debug_enabled(s)) {
+            fprintf(stderr, "vmport-tclo: host sends \"reset\"\n");
+        }
+        return;
+    }
+
+    msg = g_queue_pop_head(&channel->tclo_queue);
+    if (msg != NULL) {
+        bool is_cp_poll = (msg->size == VMPORT_CP_CMD_PREFIX_LEN + VMPORT_CP_V4_HDR_SIZE &&
+                           memcmp(msg->data, VMPORT_CP_CMD_PREFIX,
+                                  VMPORT_CP_CMD_PREFIX_LEN) == 0 &&
+                           ldl_le_p(msg->data + VMPORT_CP_CMD_PREFIX_LEN) ==
+                               CP_CMD_REQUEST_CLIPBOARD);
+        channel->state.tclo_last_was_cp_poll = is_cp_poll;
+        vmport_guestrpc_set_reply_bytes(channel, msg->data, msg->size);
+        msg->data = NULL;
+        g_free(msg);
+        if (vmport_guestrpc_debug_enabled(s) && !is_cp_poll) {
+            GString *line = vmport_guestrpc_format_line(
+                "vmport-tclo: host sends: ", channel->reply,
+                channel->state.reply_size);
+            fprintf(stderr, "%s\n", line->str);
+            g_string_free(line, true);
+        }
+        return;
+    }
+
+    /* Drain legacy global queue onto "toolbox" (or unidentified) channel. */
+    if (!g_queue_is_empty(&vmport_tclo_global_pending) &&
+        (!channel->state.tclo_identified ||
+         strcmp(channel->state.tclo_app, "toolbox") == 0)) {
+        char *gcmd = g_queue_pop_head(&vmport_tclo_global_pending);
+        vmport_guestrpc_set_reply(channel, gcmd);
+        if (vmport_guestrpc_debug_enabled(s)) {
+            fprintf(stderr, "vmport-tclo[%s]: host sends \"%s\"\n",
+                    channel->state.tclo_app[0] ? channel->state.tclo_app : "?",
+                    gcmd);
+        }
+        return;
+    }
+
+    /* Coalesced dynamic resolution change for the resolution-server channel. */
+    if (s->pending_res_active && vmport_tclo_channel_owns_res(s, channel)) {
+        uint32_t cur_w = 0, cur_h = 0;
+        if (!s->pending_res_fallback && s->screen_size_func &&
+            s->screen_size_func(s->screen_size_opaque, &cur_w, &cur_h) &&
+            cur_w == s->pending_res_w && cur_h == s->pending_res_h) {
+            s->pending_res_active = false;
+            vmport_guestrpc_set_reply_bytes(channel, NULL, 0);
+            return;
+        }
+        char *cmd;
+        bool use_topo = s->guest_can_display_topology &&
+                        !s->pending_res_fallback &&
+                        g_strcmp0(getenv("VMPORT_RES_CMD"),
+                                  "Resolution_Set") != 0;
+
+        if (use_topo) {
+            cmd = g_strdup_printf("DisplayTopology_Set 1 , 0 0 %u %u",
+                                  s->pending_res_w, s->pending_res_h);
+        } else {
+            cmd = g_strdup_printf("Resolution_Set %u %u",
+                                  s->pending_res_w, s->pending_res_h);
+        }
+        s->last_sent_res_w = s->pending_res_w;
+        s->last_sent_res_h = s->pending_res_h;
+        s->pending_res_active = false;
+        s->pending_res_fallback = false;
+        channel->state.tclo_last_was_topo = use_topo;
+        channel->state.tclo_last_was_res = true;
+
+        vmport_guestrpc_set_reply(channel, cmd);
+        fprintf(stderr, "vmport-tclo[%s]: host sends \"%s\"\n",
+                channel->state.tclo_app[0] ? channel->state.tclo_app : "?",
+                cmd);
+        return;
+    }
+
+    vmport_guestrpc_set_reply_bytes(channel, NULL, 0);
+}
+
+static void vmport_tclo_on_guest_identified(VMPortState *s,
+                                            VMPortGuestRPCChannel *channel,
+                                            const char *app)
+{
+    g_strlcpy(channel->state.tclo_app, app, sizeof(channel->state.tclo_app));
+    channel->state.tclo_identified = true;
+    channel->state.tclo_identified_at = g_get_monotonic_time();
+
+    fprintf(stderr, "vmport-tclo: channel identified as \"%s\"\n",
+            channel->state.tclo_app);
+
+    /* If a newer desktop session opens toolbox-dnd, reset V4 state cleanly. */
+    if (strcmp(channel->state.tclo_app, "toolbox-dnd") == 0) {
+        vmport_cp_v4_reset(s);
+    }
+
+    /* Standard VMware Tools startup handshake:
+     * 1. Ask the channel to register all plugin capabilities.
+     * 2. Push initial Set_Option configuration for this service container. */
+    vmport_tclo_channel_enqueue_str(channel, "Capabilities_Register");
+
+    if (strcmp(channel->state.tclo_app, "toolbox") == 0) {
+        vmport_tclo_channel_enqueue_str(
+            channel, "Set_Option time.synchronize.tools.startup.backward 1");
+        vmport_tclo_channel_enqueue_str(
+            channel, "Set_Option time.synchronize.tools.startup 1");
+        vmport_tclo_channel_enqueue_str(
+            channel, "Set_Option time.synchronize.tools.slewCorrection 1");
+        vmport_tclo_channel_enqueue_str(channel, "Set_Option synctime 1");
+        vmport_tclo_channel_enqueue_str(channel, "Set_Option broadcastIP 1");
+    } else if (strcmp(channel->state.tclo_app, "toolbox-dnd") == 0) {
+        vmport_tclo_channel_enqueue_str(
+            channel,
+            vmport_cp_enabled() ? "Set_Option copypaste 1"
+                                : "Set_Option copypaste 0");
+        vmport_tclo_channel_enqueue_str(channel, "Set_Option enableDnD 0");
+    }
+}
+
 static void vmport_guestrpc_finish_request(VMPortState *s,
                                             VMPortGuestRPCChannel *channel)
 {
@@ -576,35 +1636,83 @@ static void vmport_guestrpc_finish_request(VMPortState *s,
     const char *value;
     const char *separator;
 
+    if (channel->state.tclo) {
+        /* Guest's message is its reply to the previous TCLO command (or ""). */
+        if (channel->state.request_size) {
+            request = g_strndup((const char *)channel->request,
+                                channel->state.request_size);
+        } else {
+            request = g_strdup("");
+        }
+
+        if (request[0] != '\0') {
+            if ((!channel->state.tclo_last_was_cp_poll &&
+                 vmport_guestrpc_debug_enabled(s)) ||
+                channel->state.tclo_last_was_res ||
+                g_str_has_prefix(request, "OK ATR ")) {
+                fprintf(stderr, "vmport-tclo[%s]: guest replied \"%.120s\"\n",
+                        channel->state.tclo_app[0] ? channel->state.tclo_app : "?",
+                        request);
+            }
+            channel->state.tclo_last_was_cp_poll = false;
+
+            if (g_str_has_prefix(request, "OK ATR ")) {
+                const char *app = request + 7;
+                char app_buf[32];
+                size_t len = 0;
+
+                while (app[len] != '\0' && app[len] != ' ' &&
+                       app[len] != '\r' && app[len] != '\n' &&
+                       len + 1 < sizeof(app_buf)) {
+                    app_buf[len] = app[len];
+                    len++;
+                }
+                app_buf[len] = '\0';
+                if (len > 0) {
+                    vmport_tclo_on_guest_identified(s, channel, app_buf);
+                }
+            } else if (channel->state.tclo_last_was_topo &&
+                       !g_str_has_prefix(request, "OK")) {
+                /* DisplayTopology_Set rejected by guest; retry Resolution_Set. */
+                if (!s->pending_res_active && s->last_sent_res_w > 0 &&
+                    s->last_sent_res_h > 0) {
+                    s->pending_res_w = s->last_sent_res_w;
+                    s->pending_res_h = s->last_sent_res_h;
+                    s->pending_res_active = true;
+                    s->pending_res_fallback = true;
+                }
+            }
+            channel->state.tclo_last_was_topo = false;
+            channel->state.tclo_last_was_res = false;
+        }
+
+        vmport_tclo_dequeue_reply(s, channel);
+        g_free(request);
+        return;
+    }
+
+    /* Binary CopyPaste V4 RPCI transport: handle before C-string conversion. */
+    if (channel->state.request_size > VMPORT_CP_CMD_PREFIX_LEN &&
+        memcmp(channel->request, VMPORT_CP_CMD_PREFIX,
+               VMPORT_CP_CMD_PREFIX_LEN) == 0) {
+        vmport_cp_v4_handle_rx(
+            s,
+            channel->request + VMPORT_CP_CMD_PREFIX_LEN,
+            channel->state.request_size - VMPORT_CP_CMD_PREFIX_LEN);
+        vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+        return;
+    }
+    if (channel->state.request_size >= 14 &&
+        memcmp(channel->request, "dnd.transport ", 14) == 0) {
+        vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+        return;
+    }
+
     if (channel->state.request_size) {
         request = g_strndup((const char *)channel->request,
                             channel->state.request_size);
     } else {
         request = g_strdup("");
-    }
-
-    if (channel->state.tclo) {
-        /* The guest's message is its answer to the previous command. */
-        char *next;
-
-        if (request[0] != '\0') {
-            fprintf(stderr, "vmport-tclo: guest replied \"%.120s\"\n", request);
-        }
-        if (!vmport_tclo_reset_sent) {
-            vmport_tclo_reset_sent = true;
-            next = g_strdup("reset");
-        } else {
-            next = vmport_tclo_next();
-        }
-        g_free(channel->reply);
-        channel->reply = next;
-        channel->state.reply_size = next ? strlen(next) : 0;
-        channel->state.reply_pos = 0;
-        if (next) {
-            fprintf(stderr, "vmport-tclo: host sends \"%s\"\n", next);
-        }
-        g_free(request);
-        return;
     }
 
     if (!g_str_has_prefix(request, "log ")) {
@@ -653,13 +1761,53 @@ static void vmport_guestrpc_finish_request(VMPortState *s,
         vmport_guestrpc_print_log(s, channel->request + 4,
                                   channel->state.request_size - 4);
         vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+    } else if (g_str_has_prefix(request, "vmx.capability.copypaste_version")) {
+        /* Must return numeric version >= 1; open-vm-tools asserts atoi(reply)>=1. */
+        vmport_guestrpc_set_reply(
+            channel,
+            g_strdup(vmport_cp_enabled() ? "1 4" : "1 1"));
+    } else if (g_str_has_prefix(request, "vmx.capability.dnd_version")) {
+        vmport_guestrpc_set_reply(channel, g_strdup("1 4"));
+    } else if (g_str_has_prefix(request, "vmx.capability.tools_is_upgradable")) {
+        vmport_guestrpc_set_reply(channel, g_strdup("1 0"));
+    } else if (g_str_has_prefix(request, "vmx.capability.unified_loop")) {
+        vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+    } else if (g_str_has_prefix(request, "dnd.is.active")) {
+        vmport_guestrpc_set_reply(channel, g_strdup("1 0"));
+    } else if (g_str_has_prefix(request, "tools.capability.resolution_server ")) {
+        char srv[32] = { 0 };
+        unsigned int val = 0;
+        if (sscanf(request + strlen("tools.capability.resolution_server "),
+                   "%31s %u", srv, &val) == 2) {
+            if (val != 0) {
+                g_strlcpy(s->res_server_app, srv, sizeof(s->res_server_app));
+                fprintf(stderr, "vmport-rpc: resolution_server=\"%s\"\n",
+                        s->res_server_app);
+            } else if (strcmp(s->res_server_app, srv) == 0) {
+                s->res_server_app[0] = '\0';
+            }
+        }
+        vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+    } else if (g_str_has_prefix(request,
+                                "tools.capability.display_topology_set ")) {
+        unsigned int val = 0;
+        if (sscanf(request + strlen("tools.capability.display_topology_set "),
+                   "%u", &val) == 1) {
+            s->guest_can_display_topology = (val >= 2);
+        }
+        vmport_guestrpc_set_reply(channel, g_strdup("1 "));
+    } else if (g_str_has_prefix(request, "tools.capability.resolution_set ")) {
+        unsigned int val = 0;
+        if (sscanf(request + strlen("tools.capability.resolution_set "),
+                   "%u", &val) == 1) {
+            s->guest_can_resolution_set = (val != 0);
+        }
+        vmport_guestrpc_set_reply(channel, g_strdup("1 "));
     } else if (g_str_has_prefix(request, "tools.") ||
                g_str_has_prefix(request, "SetGuestInfo") ||
+               g_str_has_prefix(request, "update.tools.health") ||
                g_str_has_prefix(request, "vmx.capability.")) {
-        /* VMware Tools registration/version/capability calls: accept. */
-        static unsigned long tools_calls;
-
-        if (++tools_calls <= 40) {
+        if (vmport_guestrpc_debug_enabled(s)) {
             fprintf(stderr, "vmport-rpc-tools: \"%.120s\"\n", request);
         }
         vmport_guestrpc_set_reply(channel, g_strdup("1 "));
@@ -711,15 +1859,19 @@ static uint32_t vmport_cmd_message(void *opaque, uint32_t addr)
         for (i = 0; i < VMPORT_GUESTRPC_MAX_CHANNELS; i++) {
             if (!s->guestrpc[i].state.open) {
                 channel = &s->guestrpc[i];
-                vmport_guestrpc_reset_channel(channel);
+                vmport_guestrpc_reset_channel(s, channel);
                 channel->state.open = true;
                 channel->state.tclo =
                     (value & ~VMPORT_GUESTRPC_COOKIE_FLAG) ==
                     VMPORT_GUESTRPC_PROTOCOL_TCLO;
                 if (channel->state.tclo) {
-                    /* A (re)started RpcIn loop begins with "reset". */
-                    vmport_tclo_reset_sent = false;
-                    fprintf(stderr, "vmport-tclo: channel opened\n");
+                    /* Each TCLO channel tracks its own reset/app state. */
+                    channel->state.tclo_reset_sent = false;
+                    channel->state.tclo_identified = false;
+                    if (vmport_guestrpc_debug_enabled(s)) {
+                        fprintf(stderr,
+                                "vmport-tclo: channel #%u opened\n", i + 1);
+                    }
                 }
                 channel->state.uses_cookie =
                     !!(value & VMPORT_GUESTRPC_COOKIE_FLAG);
@@ -794,6 +1946,9 @@ static uint32_t vmport_cmd_message(void *opaque, uint32_t addr)
         if (!channel) {
             return vmport_guestrpc_status(cpu, 0);
         }
+        if (channel->state.tclo && !channel->reply) {
+            vmport_tclo_dequeue_reply(s, channel);
+        }
         if (!channel->reply) {
             return vmport_guestrpc_status(cpu, VMPORT_GUESTRPC_SUCCESS);
         }
@@ -817,7 +1972,7 @@ static uint32_t vmport_cmd_message(void *opaque, uint32_t addr)
         count = MIN(remaining, 4u);
         value = 0;
         for (i = 0; i < count; i++) {
-            value |= (uint32_t)(uint8_t)channel->reply[channel->state.reply_pos++]
+            value |= (uint32_t)channel->reply[channel->state.reply_pos++]
                      << (i * 8);
         }
         env->regs[R_EBX] = value;
@@ -828,8 +1983,13 @@ static uint32_t vmport_cmd_message(void *opaque, uint32_t addr)
     case VMPORT_GUESTRPC_RECVSTATUS:
 
         channel = vmport_guestrpc_channel(s, id, cookie, now);
-        return vmport_guestrpc_status(cpu, channel ?
-                                      VMPORT_GUESTRPC_SUCCESS : 0);
+        if (!channel) {
+            return vmport_guestrpc_status(cpu, 0);
+        }
+        g_clear_pointer(&channel->reply, g_free);
+        channel->state.reply_size = 0;
+        channel->state.reply_pos = 0;
+        return vmport_guestrpc_status(cpu, VMPORT_GUESTRPC_SUCCESS);
 
     case VMPORT_GUESTRPC_CLOSE:
 
@@ -837,13 +1997,189 @@ static uint32_t vmport_cmd_message(void *opaque, uint32_t addr)
         if (!channel) {
             return vmport_guestrpc_status(cpu, 0);
         }
-        vmport_guestrpc_reset_channel(channel);
+        vmport_guestrpc_reset_channel(s, channel);
         return vmport_guestrpc_status(cpu, VMPORT_GUESTRPC_SUCCESS |
                                       VMPORT_GUESTRPC_CLOSED);
 
     default:
         return vmport_guestrpc_status(cpu, 0);
     }
+}
+
+/* =========================================================================
+ * Legacy V1 Clipboard Backdoor Commands (6-9)
+ * ========================================================================= */
+
+static uint32_t vmport_cmd_get_sel_length(void *opaque, uint32_t addr)
+{
+    VMPortState *s = opaque;
+
+    if (!vmport_cp_enabled() || !s->v1_h2g_ready || !s->v1_h2g_buf) {
+        return VMPORT_V1_SEL_NOT_READY;
+    }
+    s->v1_h2g_pos = 0;
+    s->v1_h2g_ready = false;
+    return s->v1_h2g_len;
+}
+
+static uint32_t vmport_cmd_get_next_piece(void *opaque, uint32_t addr)
+{
+    VMPortState *s = opaque;
+    uint32_t word = 0;
+    uint32_t i;
+
+    if (!s->v1_h2g_buf || s->v1_h2g_pos >= s->v1_h2g_len) {
+        return 0;
+    }
+    for (i = 0; i < 4 && s->v1_h2g_pos < s->v1_h2g_len; i++) {
+        word |= (uint32_t)s->v1_h2g_buf[s->v1_h2g_pos++] << (i * 8);
+    }
+    return word;
+}
+
+static uint32_t vmport_cmd_set_sel_length(void *opaque, uint32_t addr)
+{
+    VMPortState *s = opaque;
+    X86CPU *cpu = X86_CPU(current_cpu);
+    uint32_t len = (uint32_t)cpu->env.regs[R_EBX];
+
+    g_clear_pointer(&s->v1_g2h_buf, g_free);
+    s->v1_g2h_len = 0;
+    s->v1_g2h_pos = 0;
+
+    if (!vmport_cp_enabled() || len == 0 || len > VMPORT_V1_MAX_SEL_LEN) {
+        return 0;
+    }
+    s->v1_g2h_buf = g_try_malloc(len);
+    if (!s->v1_g2h_buf) {
+        return 0;
+    }
+    s->v1_g2h_len = len;
+    return 0;
+}
+
+static uint32_t vmport_cmd_set_next_piece(void *opaque, uint32_t addr)
+{
+    VMPortState *s = opaque;
+    X86CPU *cpu = X86_CPU(current_cpu);
+    uint32_t word = (uint32_t)cpu->env.regs[R_EBX];
+    uint32_t i;
+
+    if (!s->v1_g2h_buf || s->v1_g2h_pos >= s->v1_g2h_len) {
+        return 0;
+    }
+    for (i = 0; i < 4 && s->v1_g2h_pos < s->v1_g2h_len; i++) {
+        s->v1_g2h_buf[s->v1_g2h_pos++] = (uint8_t)(word >> (i * 8));
+    }
+    if (s->v1_g2h_pos >= s->v1_g2h_len) {
+        vmport_cp_publish_guest_clip(s, s->v1_g2h_buf, s->v1_g2h_len, NULL, 0);
+        g_clear_pointer(&s->v1_g2h_buf, g_free);
+        s->v1_g2h_len = 0;
+        s->v1_g2h_pos = 0;
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * GUI Options, Screen Size, Hardware Version, Time Sync Backdoor Commands
+ * ========================================================================= */
+
+static uint32_t vmport_cmd_get_gui_options(void *opaque, uint32_t addr)
+{
+    VMPortState *s = opaque;
+    uint32_t opts = s->gui_options;
+
+    if (!vmport_cp_enabled()) {
+        opts &= ~VMWARE_GUI_EXCHANGE_SELECTIONS;
+    }
+    return opts;
+}
+
+static uint32_t vmport_cmd_set_gui_options(void *opaque, uint32_t addr)
+{
+    VMPortState *s = opaque;
+    X86CPU *cpu = X86_CPU(current_cpu);
+
+    s->gui_options = (uint32_t)cpu->env.regs[R_EBX];
+    return 0;
+}
+
+static uint32_t vmport_cmd_get_screen_size(void *opaque, uint32_t addr)
+{
+    VMPortState *s = opaque;
+    uint32_t w = 0, h = 0;
+
+    if (s->screen_size_func &&
+        s->screen_size_func(s->screen_size_opaque, &w, &h)) {
+        return ((w & 0xffffu) << 16) | (h & 0xffffu);
+    }
+    return 0;
+}
+
+static uint32_t vmport_cmd_get_hw_version(void *opaque, uint32_t addr)
+{
+    return 14;
+}
+
+static uint32_t vmport_cmd_is_mouse_absolute(void *opaque, uint32_t addr)
+{
+    return qemu_input_is_absolute(NULL) ? 1u : 0u;
+}
+
+static uint32_t vmport_cmd_get_time(void *opaque, uint32_t addr)
+{
+    X86CPU *cpu = X86_CPU(current_cpu);
+    int64_t now_us = g_get_real_time();
+    uint64_t secs = now_us > 0 ? (uint64_t)(now_us / G_USEC_PER_SEC) : 0;
+    uint32_t usecs = now_us > 0 ? (uint32_t)(now_us % G_USEC_PER_SEC) : 0;
+    time_t t = (time_t)secs;
+    struct tm lt;
+    int32_t tz_west_min = 0;
+
+    if (localtime_r(&t, &lt) != NULL) {
+        tz_west_min = (int32_t)(-(lt.tm_gmtoff / 60));
+    }
+
+    cpu->env.regs[R_EBX] = usecs;
+    cpu->env.regs[R_ECX] = 1000000u; /* maxTimeLag = 1s */
+    cpu->env.regs[R_EDX] = (uint32_t)tz_west_min;
+    return (uint32_t)secs;
+}
+
+static uint32_t vmport_cmd_stop_catchup(void *opaque, uint32_t addr)
+{
+    return 0;
+}
+
+static uint32_t vmport_cmd_get_time_full(void *opaque, uint32_t addr)
+{
+    X86CPU *cpu = X86_CPU(current_cpu);
+    int64_t now_us = g_get_real_time();
+    uint64_t secs = now_us > 0 ? (uint64_t)(now_us / G_USEC_PER_SEC) : 0;
+    uint32_t usecs = now_us > 0 ? (uint32_t)(now_us % G_USEC_PER_SEC) : 0;
+
+    cpu->env.regs[R_EBX] = usecs;
+    cpu->env.regs[R_ECX] = 1000000u; /* maxTimeLag = 1s */
+    cpu->env.regs[R_EDX] = (uint32_t)(secs & 0xffffffffu);
+    cpu->env.regs[R_ESI] = (uint32_t)(secs >> 32);
+    /* Guest checks EAX == VMPORT_MAGIC for success. */
+    return VMPORT_MAGIC;
+}
+
+static uint32_t vmport_cmd_get_time_full_with_lag(void *opaque, uint32_t addr)
+{
+    X86CPU *cpu = X86_CPU(current_cpu);
+    int64_t now_us = g_get_real_time();
+    uint64_t secs = now_us > 0 ? (uint64_t)(now_us / G_USEC_PER_SEC) : 0;
+    uint32_t usecs = now_us > 0 ? (uint32_t)(now_us % G_USEC_PER_SEC) : 0;
+
+    cpu->env.regs[R_EBX] = usecs;
+    cpu->env.regs[R_ECX] = 1000000u; /* maxTimeLag = 1s */
+    cpu->env.regs[R_EDX] = (uint32_t)(secs & 0xffffffffu);
+    cpu->env.regs[R_ESI] = (uint32_t)(secs >> 32);
+    cpu->env.regs[R_EDI] = 0;        /* interruptLag = 0 */
+    /* Guest checks EAX == VMPORT_MAGIC for success. */
+    return VMPORT_MAGIC;
 }
 
 static uint32_t vmport_cmd_get_version(void *opaque, uint32_t addr)
@@ -966,12 +2302,35 @@ static void vmport_realizefn(DeviceState *dev, Error **errp)
     x86_vmport_user_io_allowed = true;
 
     port_state = s;
+    s->gui_options = VMWARE_GUI_DEFAULT_OPTIONS;
+    s->cp_poll_timer = timer_new_ms(QEMU_CLOCK_REALTIME, vmport_cp_poll_cb, s);
 
-    /* Register some generic port commands */
+    s->cbpeer.name = "vmport";
+    s->cbpeer.notifier.notify = vmport_clipboard_notify;
+    s->cbpeer.request = vmport_clipboard_request;
+    qemu_clipboard_peer_register(&s->cbpeer);
+    s->cbpeer_registered = true;
+
+    /* Register backdoor port commands */
     vmport_guestrpc_reset_runtime(s);
+    vmport_register(VMPORT_CMD_GETSELLENGTH, vmport_cmd_get_sel_length, s);
+    vmport_register(VMPORT_CMD_GETNEXTPIECE, vmport_cmd_get_next_piece, s);
+    vmport_register(VMPORT_CMD_SETSELLENGTH, vmport_cmd_set_sel_length, s);
+    vmport_register(VMPORT_CMD_SETNEXTPIECE, vmport_cmd_set_next_piece, s);
     vmport_register(VMPORT_CMD_GETVERSION, vmport_cmd_get_version, NULL);
+    vmport_register(VMPORT_CMD_GETGUIOPTIONS, vmport_cmd_get_gui_options, s);
+    vmport_register(VMPORT_CMD_SETGUIOPTIONS, vmport_cmd_set_gui_options, s);
+    vmport_register(VMPORT_CMD_GETSCREENSIZE, vmport_cmd_get_screen_size, s);
+    vmport_register(VMPORT_CMD_GETHWVERSION, vmport_cmd_get_hw_version, NULL);
     vmport_register(VMPORT_CMD_GETRAMSIZE, vmport_cmd_ram_size, NULL);
+    vmport_register(VMPORT_CMD_GETTIME, vmport_cmd_get_time, NULL);
+    vmport_register(VMPORT_CMD_STOPCATCHUP, vmport_cmd_stop_catchup, NULL);
     vmport_register(VMPORT_GUESTRPC_CMD_MESSAGE, vmport_cmd_message, s);
+    vmport_register(VMPORT_CMD_ISMOUSEABSOLUTE, vmport_cmd_is_mouse_absolute,
+                    NULL);
+    vmport_register(VMPORT_CMD_GETTIMEFULL, vmport_cmd_get_time_full, NULL);
+    vmport_register(VMPORT_CMD_GETTIMEFULL_WITH_LAG,
+                    vmport_cmd_get_time_full_with_lag, NULL);
     vmport_register((VMPortCommand)VMPORT_CMD_GET_SVGA_CAPABILITIES,
                     vmport_cmd_get_svga_capabilities, s);
     if (s->compat_flags & VMPORT_COMPAT_CMDS_V2) {

@@ -158,6 +158,11 @@ static bool cocoa_dynamic_res_enabled(void)
     return g_strcmp0(getenv("VMVGA_DYNAMIC_RES"), "0") != 0;
 }
 
+static bool cocoa_no_activate_enabled(void)
+{
+    return g_strcmp0(getenv("QEMU_COCOA_NO_ACTIVATE"), "1") == 0;
+}
+
 static int cocoa_scale_filter_mode(void)
 {
     static int forced = -1; /* -1 unread, 0 auto, 1 nearest, 2 linear */
@@ -1891,8 +1896,13 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
         [window setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
         [window setContentView:cocoaView];
-        [window makeKeyAndOrderFront:self];
-        [window center];
+        if (cocoa_no_activate_enabled()) {
+            [window center];
+            [window orderBack:self];
+        } else {
+            [window makeKeyAndOrderFront:self];
+            [window center];
+        }
         [window setDelegate: self];
 
         /* Used for displaying pause on the screen */
@@ -3159,12 +3169,20 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
 
     COCOA_DEBUG("qemu_cocoa: cocoa_display_init\n");
 
-    // Pull this console process up to being a fully-fledged graphical
-    // app with a menubar and Dock icon
-    ProcessSerialNumber psn = { 0, kCurrentProcess };
-    TransformProcessType(&psn, kProcessTransformToForegroundApplication);
+    if (!cocoa_no_activate_enabled()) {
+        // Pull this console process up to being a fully-fledged graphical
+        // app with a menubar and Dock icon
+        ProcessSerialNumber psn = { 0, kCurrentProcess };
+        TransformProcessType(&psn, kProcessTransformToForegroundApplication);
+    }
 
     [QemuApplication sharedApplication];
+    if (cocoa_no_activate_enabled()) {
+        /* Prohibited policy guarantees the process can never activate, steal
+         * focus, show in the Dock, or trigger a Space switch while still
+         * running the full AppKit event loop, pasteboard, and AX resize. */
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    }
 
     // Create an Application controller
     QemuCocoaAppController *controller = [[QemuCocoaAppController alloc]
