@@ -79,19 +79,31 @@ void emit_ldmxcsr_s0(void) {
     ldst(0, 4, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, mxcsr)});
     patch_cb(skip_fpcr, tr_cc);
 
-    logic_imm(1, 0, S1, S0, 1);
-    ubfx(0, S2, S0, 2, 4);
-    logic_sh(0, 1, 0, S1, S1, S2, 0, 1);
-    u32 *skip_de = tr_cc;
-    tbz(0, S0, 1, 0);
-    logic_imm(1, 1, S1, S1, 128);
-    patch_tb(skip_de, tr_cc);
-    E(0xD53B4420u | S2); // mrs x, fpsr
-    logic_reg(1, 2, 0, S2, S2, S1);
-    u32 *skip_fpsr = tr_cc;
-    cbz(0, 1, S2, 0);
-    E(0xD51B4420u | S1); // msr fpsr, x
-    patch_cb(skip_fpsr, tr_cc);
+    if (tr_opt_mxcsr) {
+        // Branchless MXCSR[5:0] -> ARM64 FPSR packing + unconditional MSR FPSR:
+        // on Apple Silicon MRS FPSR (~3.8ns) + conditional MSR FPSR (~5.9ns) is strictly
+        // slower than unconditional MSR FPSR (~2.65ns same / ~5.86ns changed).
+        logic_imm(0, 0, S1, S0, 1);          // bit 0: IE -> FPSR.IOC[0]
+        ubfx(0, S2, S0, 2, 4);               // bits 5:2: ZE,OE,UE,PE -> FPSR[4:1]
+        logic_sh(0, 1, 0, S1, S1, S2, 0, 1);
+        ubfx(0, S2, S0, 1, 1);               // bit 1: DE -> FPSR.IDC[7]
+        logic_sh(0, 1, 0, S1, S1, S2, 0, 7);
+        E(0xD51B4420u | S1);                 // msr fpsr, x
+    } else {
+        logic_imm(1, 0, S1, S0, 1);
+        ubfx(0, S2, S0, 2, 4);
+        logic_sh(0, 1, 0, S1, S1, S2, 0, 1);
+        u32 *skip_de = tr_cc;
+        tbz(0, S0, 1, 0);
+        logic_imm(1, 1, S1, S1, 128);
+        patch_tb(skip_de, tr_cc);
+        E(0xD53B4420u | S2); // mrs x, fpsr
+        logic_reg(1, 2, 0, S2, S2, S1);
+        u32 *skip_fpsr = tr_cc;
+        cbz(0, 1, S2, 0);
+        E(0xD51B4420u | S1); // msr fpsr, x
+        patch_cb(skip_fpsr, tr_cc);
+    }
     u32 *skip_svc = tr_cc;
     b_rel(0);
 
@@ -100,6 +112,19 @@ void emit_ldmxcsr_s0(void) {
     patch_tb(to_slow_ts, slow);
     patch_cb(to_slow_hi, slow);
     patch_cb(to_slow_mask, slow);
+    patch_b(skip_svc, tr_cc);
+}
+
+void emit_stmxcsr_ctrl_only_s0(void) {
+    ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
+    u32 *to_slow = tr_cc;
+    tbz(1, S1, 3, 0);
+    ldst(1, 4, S0, (Addr){.base = CTX, .imm = offsetof(EngineCtx, mxcsr)});
+    u32 *skip_svc = tr_cc;
+    b_rel(0);
+    u32 *slow = tr_cc;
+    svc(SVC_STMXCSR);
+    patch_tb(to_slow, slow);
     patch_b(skip_svc, tr_cc);
 }
 

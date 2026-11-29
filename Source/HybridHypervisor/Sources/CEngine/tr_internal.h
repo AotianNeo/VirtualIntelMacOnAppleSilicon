@@ -178,13 +178,18 @@ extern bool tr_fpcr_merges_scalar;
 extern bool tr_has_isa_dp, tr_has_isa_i8mm;
 extern bool tr_opt_hw_popcnt, tr_opt_inline_pic;
 extern bool tr_opt_dead_ymm_zero, tr_opt_sdot_gemm;
+extern bool tr_opt_sha1, tr_opt_mxcsr;
 extern _Thread_local u16 tr_dead_ymm_hi_mask;
+extern _Thread_local u16 tr_sha1_rev_mask;
 extern _Thread_local u64 tr_ad_page;
 extern _Thread_local u16 tr_zext8, tr_zext16;
 extern bool tr_opt_peep, tr_opt_ymm_cache;
 extern _Thread_local u16 tr_aes_mask;
 extern _Thread_local u8 tr_aes_key[16];
 void sse_aes_flush_all(void);
+void ext_sha1_reset(void);
+void ext_sha1_rev_flush_all(void);
+bool ext_sha1_commutes(const Insn *in);
 void ext_ymm_cache_reset(void);
 void ext_ymm_cache_reset_unpinned(void);
 void ext_ymm_cache_add_pool_vreg(u8 vreg);
@@ -227,10 +232,14 @@ void t2_register_loop(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm
                       u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
                       u16 min_off, u16 span_bytes, u32 key, u8 cpl, bool compat, u64 epoch);
 void t2_on_kill(u32 t1_idx);
-void t2_on_flush(bool everything, int evicted_p0_slot, u64 new_epoch0, u64 new_epoch1);
+void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new_epoch0, u64 new_epoch1);
 bool t2_enabled(void);
 bool t2_eager_mode(void);
 int t2_max_body_insns(void);
+bool t2_acyclic_enabled(void);
+bool t2_inline_enabled(void);
+bool t2_cold_exit_enabled(void);
+u16 t2_ablation_flags(void);
 void t2_eager_promote_now(u32 t1_idx);
 void tr_t2_set_snapshot(u64 base_va, const u8 *bytes, u32 len);
 void tr_t2_clear_snapshot(void);
@@ -376,6 +385,8 @@ void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 void emit_ldmxcsr_s0(void);
 // Leaves STMXCSR's result in S0. Same split as emit_ldmxcsr_s0.
 void emit_stmxcsr_s0(void);
+// Control-only STMXCSR (skips MRS FPSR when sticky bits [5:0] are provably dead & overwritten in-block).
+void emit_stmxcsr_ctrl_only_s0(void);
 void emit_x87(const Insn *in); // OP_X87
 // 1: translated into *in. 0: not this translator's instruction. -1: the fetched
 // bytes run off a page, so the caller must raise a fetch fault and try again.

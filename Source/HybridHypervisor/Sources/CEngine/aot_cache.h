@@ -22,7 +22,7 @@ extern "C" {
 
 #define AOT_MAGIC_STR "HVDBTAOT"
 #define AOT_FORMAT_VERSION 2U
-#define AOT_EMITTER_EPOCH 4U
+#define AOT_EMITTER_EPOCH 5U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU
@@ -68,6 +68,13 @@ typedef struct {
 #define AOT_MODE_NO_SDOT_GEMM    (1U << 29)  // LC_HVDBT_NO_SDOT_GEMM=1
 #define AOT_MODE_T2_MAX96        (1U << 30)  // LC_HVDBT_T2_MAX96=1
 #define AOT_MODE_T2_NO_WIDE_POOL (1U << 31)  // LC_HVDBT_T2_NO_WIDE_POOL=1
+
+// Extended ablation flags stored in AotKey.flags (16-bit).
+#define AOT_FLAG_T2_NO_ACYCLIC   (1U << 0)   // LC_HVDBT_T2_NO_ACYCLIC=1
+#define AOT_FLAG_T2_NO_INLINE    (1U << 1)   // LC_HVDBT_T2_NO_INLINE=1
+#define AOT_FLAG_T2_NO_COLD_EXIT (1U << 2)   // LC_HVDBT_T2_NO_COLD_EXIT=1
+#define AOT_FLAG_NO_SHA1_OPT     (1U << 3)   // LC_HVDBT_NO_SHA1_OPT=1
+#define AOT_FLAG_NO_MXCSR_OPT    (1U << 4)   // LC_HVDBT_NO_MXCSR_OPT=1
 
 // Record persistence priority (higher persisted first; Tier-2 never evicted by Tier-1).
 typedef enum {

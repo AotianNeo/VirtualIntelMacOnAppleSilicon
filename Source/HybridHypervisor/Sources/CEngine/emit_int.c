@@ -578,8 +578,10 @@ static void emit_alu(const Insn *in, int live) {
         return;
     }
 
-    // Narrow (8/16-bit) CMP fast path when N and V are dead and both operands are known zero-extended.
-    if (tr_opt_peep && narrow && alu == ALU_CMP && !(live & (F_N | F_V))) {
+    // Narrow (8/16-bit) CMP/TEST fast path when N and V are dead: avoids 6-word shift-left alu_flags & S5 clobber.
+    if (tr_opt_peep && narrow && !wb && !(live & (F_N | F_V))) {
+        if (!live)
+            return;
         u16 zmask = sz == 1 ? tr_zext8 : tr_zext16;
         bool dst_is_mem = !in->to_reg && mem;
         bool dst_zext = dst_is_mem || (dst_is_reg && (dst_high || ((zmask >> dst_gpr) & 1u)));
@@ -587,39 +589,84 @@ static void emit_alu(const Insn *in, int live) {
         int src_gpr = in->to_reg ? in->rm : in->reg;
         bool src_high = in->to_reg ? in->high_rm : in->high_reg;
         bool src_zext = use_imm || src_is_mem || src_high || ((zmask >> src_gpr) & 1u);
-        if (dst_zext && src_zext) {
+        u64 mask = sz == 1 ? 0xffULL : 0xffffULL;
+
+        if (alu == ALU_TEST) {
+            if (use_imm && !(live & (F_P | F_A))) {
+                u64 iv = (u64)in->imm & mask;
+                u32 enc;
+                if (iv && logimm(iv, 0, &enc)) {
+                    E(3u << 29 | 0x12000000u | enc | (u32)dst << 5 | XZR); // TST Wdst, #iv
+                    if (live & F_C)
+                        cfinv();
+                    return;
+                }
+            } else if (!use_imm && dst == src && !(live & (F_P | F_A))) {
+                u32 enc;
+                if (logimm(mask, 0, &enc)) {
+                    E(3u << 29 | 0x12000000u | enc | (u32)dst << 5 | XZR); // TST Wdst, #0xff / #0xffff
+                    if (live & F_C)
+                        cfinv();
+                    return;
+                }
+            }
+            if (!use_imm) {
+                int d_reg = dst, s_reg = src;
+                if (!dst_zext) {
+                    ubfx(0, S2, d_reg, 0, sz * 8);
+                    d_reg = S2;
+                }
+                if (!src_zext) {
+                    ubfx(0, S1, s_reg, 0, sz * 8);
+                    s_reg = S1;
+                }
+                int d_out = (live & (F_P | F_A)) ? R_PF : XZR;
+                logic_reg(0, 3, 0, d_out, d_reg, s_reg);
+                if (live & F_A)
+                    mov_reg(0, R_AF, d_out);
+                if (live & F_C)
+                    cfinv();
+                return;
+            }
+        } else if (alu == ALU_CMP) {
+            int d_reg = dst;
+            if (!dst_zext) {
+                ubfx(0, S2, d_reg, 0, sz * 8);
+                d_reg = S2;
+            }
             int d_out = (live & (F_P | F_A)) ? R_PF : XZR;
             if (use_imm) {
-                u32 iv = (u32)((u64)in->imm & (sz == 1 ? 0xffu : 0xffffu));
-                if (!live)
-                    return;
+                u32 iv = (u32)((u64)in->imm & mask);
                 if (iv < 4096) {
                     if (live & F_A) {
                         u32 enc;
                         if (logimm((u64)iv & 0x10, 1, &enc))
-                            E(0xD2000000u | enc | dst << 5 | R_AF);
+                            E(0xD2000000u | enc | d_reg << 5 | R_AF);
                         else
-                            mov_reg(1, R_AF, dst);
+                            mov_reg(1, R_AF, d_reg);
                     }
-                    add_imm(0, 1, 1, d_out, dst, iv);
+                    add_imm(0, 1, 1, d_out, d_reg, iv);
                     return;
                 }
                 movimm(S1, iv);
                 if (live & F_A)
-                    logic_reg(1, 2, 0, R_AF, dst, S1);
-                add_reg(0, 1, 1, d_out, dst, S1, 0);
+                    logic_reg(1, 2, 0, R_AF, d_reg, S1);
+                add_reg(0, 1, 1, d_out, d_reg, S1, 0);
                 return;
             }
-            if (!live)
-                return;
+            int s_reg = src;
+            if (!src_zext) {
+                ubfx(0, S1, s_reg, 0, sz * 8);
+                s_reg = S1;
+            }
             if (live & F_A)
-                logic_reg(1, 2, 0, R_AF, dst, src);
-            add_reg(0, 1, 1, d_out, dst, src, 0);
+                logic_reg(1, 2, 0, R_AF, d_reg, s_reg);
+            add_reg(0, 1, 1, d_out, d_reg, s_reg, 0);
             return;
         }
     }
 
-    // Narrow (8/16-bit) TEST/CMP immediate fast path when only Z (and optionally C) are live.
+    // Legacy non-peep narrow TEST/CMP immediate fast path when only Z (and optionally C) are live.
     if (narrow && !wb && use_imm && !(live & (F_N | F_V | F_P | F_A))) {
         u64 mask = sz == 1 ? 0xffULL : 0xffffULL;
         u64 iv = (u64)in->imm & mask;
@@ -2470,26 +2517,53 @@ void emit_int(const Insn *in, int live) {
             }
             if (!in->rm_reg)
                 ldst(1, sz, S0, addr_prepare(in, sz));
+            if (sz >= 4) {
+                int sf = sz == 8;
+                int src = in->rm_reg ? in->rm : S0;
+                if (!(live & (F_C | F_Z))) {
+                    if (in->op == OP_TZCNT) {
+                        rbit(sf, in->reg, src);
+                        clz(sf, in->reg, in->reg);
+                    } else {
+                        clz(sf, in->reg, src);
+                    }
+                    break;
+                }
+                if (in->op == OP_TZCNT) {
+                    rbit(sf, S2, src);
+                    clz(sf, S2, S2);
+                } else {
+                    clz(sf, S2, src);
+                }
+                if (live & F_C) {
+                    add_imm(sf, 1, 1, XZR, src, 1); // C=1 iff src!=0 (exact inverse of x86 CF=(src==0))
+                    if (live & F_Z) {
+                        clz(1, S3, S2);
+                        lsr_imm(1, S3, S3, 6);
+                        rmif(S3, 62, 4); // ZF: result == 0
+                    }
+                } else {
+                    add_imm(0, 1, 1, XZR, S2, 0); // only ZF live: 1-word compare against 0
+                }
+                mov_reg(sf, in->reg, S2);
+                break;
+            }
             uext(S1, in->rm_reg ? in->rm : S0, sz);
             if (in->op == OP_TZCNT) {
-                if (sz < 8) {
-                    movimm(S2, 1ULL << (sz * 8));
-                    logic_reg(1, 1, 0, S2, S1, S2);
-                    rbit(1, S2, S2);
-                } else
-                    rbit(1, S2, S1);
+                movimm(S2, 1ULL << (sz * 8));
+                logic_reg(1, 1, 0, S2, S1, S2);
+                rbit(1, S2, S2);
                 clz(1, S2, S2);
             } else {
                 clz(1, S2, S1);
-                if (sz < 8)
-                    add_imm(1, 1, 0, S2, S2, 64 - sz * 8);
+                add_imm(1, 1, 0, S2, S2, 64 - sz * 8);
             }
             if (live & (F_C | F_Z)) {
-                add_imm(1, 1, 1, XZR, S1, 1); // C holds exactly when the source is non-zero, and C is the inverse of CF
+                add_imm(1, 1, 1, XZR, S1, 1);
                 uext(S3, S2, sz);
                 clz(1, S3, S3);
                 lsr_imm(1, S3, S3, 6);
-                rmif(S3, 62, 4); // ZF: the result is zero
+                rmif(S3, 62, 4);
             }
             gpr_write(in->reg, sz, false, S2);
             break;
