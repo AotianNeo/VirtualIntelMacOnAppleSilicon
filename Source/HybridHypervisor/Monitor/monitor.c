@@ -19,6 +19,7 @@ register EngineCtx *c __asm__("x18");
 void mon_hvc(void);
 void mon_fp_save(void *);
 void mon_fp_restore(void *);
+void mon_fp_save_all(void *);
 void mon_ymm_save(void *);
 void mon_ymm_restore(void *);
 _Static_assert(YMM_PINNED == 8 && V_YMM_HI == 16, "update mon_ymm_save and mon_ymm_restore in Monitor/vectors.s");
@@ -3261,6 +3262,189 @@ static void pt_split_store(u64 ea, const ArmAccess *a, u64 val) {
     stop(STOP_UNSUPPORTED, here, 5, ea, c->esr); // code on one side, a device or a non-canonical address: TCG has the whole of it
 }
 
+static void pt_write_range(u64 gpa, const u8 *buf, u32 len) {
+    while (len > 0) {
+        u32 off = (u32)(gpa & 7ULL);
+        u32 chunk = 8u - off;
+        if (chunk > len)
+            chunk = len;
+        if (off == 0 && chunk == 8u) {
+            u64 val;
+            memcpy(&val, buf, 8);
+            u64 old = __atomic_exchange_n((u64 *)RAM(gpa), val, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE) & PI_PT) {
+                me->pt_old = old;
+                me->pt_old_valid = true;
+                bool same64 = c->pte_same64 && (old == val);
+                u64 exec_mask = c->hybrid ? (X_P | X_US | X_NX | X_ADDR) : (X_P | X_US | X_NX | X_A | X_ADDR);
+                bool exec_same64 = !same64 && ((old ^ val) & exec_mask) == 0 && (val & X_P) && !(val & X_NX);
+                pt_slot_changed_impl(gpa, same64, exec_same64);
+            }
+        } else {
+            memcpy(RAM(gpa), buf, chunk);
+            if (__atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE) & PI_PT)
+                pt_slot_changed(gpa & ~7ULL);
+        }
+        gpa += chunk;
+        buf += chunk;
+        len -= chunk;
+    }
+}
+
+// Emulates wide/SIMD ARM64 stores onto tracked PI_PT frames (GPR STP 8/16B, SIMD STR B/H/S/D/Q 1..16B,
+// SIMD STP S/D/Q 8/16/32B) under mon_lock(), avoiding SMP STOP_UNSUPPORTED(5) TCG fallbacks.
+static bool try_emulate_pt_wide_store(u64 far) {
+    u32 word = *(u32 *)c->elr;
+    u8 buf[32];
+    u32 total = 0;
+    u32 rn = (word >> 5) & 31u;
+    if (rn == 31u)
+        return false;
+    u64 ea = 0;
+    bool writeback = false;
+    i64 wb_delta = 0;
+
+    if ((word & 0x7E400000u) == 0x28000000u) {
+        // GPR STP / STNP (32-bit W = 8B, 64-bit X = 16B)
+        u32 sf = word >> 31;
+        u32 elem = sf ? 8u : 4u;
+        u32 mode = (word >> 23) & 3u;
+        i64 imm = (i64)((int32_t)(word << 10) >> 25) * (i64)elem;
+        ea = c->x[rn] + (mode == 1u ? 0 : (u64)imm);
+        if (mode == 1u || mode == 3u) {
+            writeback = true;
+            wb_delta = imm;
+        }
+        u32 rt1 = word & 31u, rt2 = (word >> 10) & 31u;
+        u64 v1 = rt1 == 31u ? 0 : c->x[rt1];
+        u64 v2 = rt2 == 31u ? 0 : c->x[rt2];
+        if (sf) {
+            memcpy(buf, &v1, 8);
+            memcpy(buf + 8, &v2, 8);
+            total = 16u;
+        } else {
+            u32 w1 = (u32)v1, w2 = (u32)v2;
+            memcpy(buf, &w1, 4);
+            memcpy(buf + 4, &w2, 4);
+            total = 8u;
+        }
+    } else if ((word & 0x3E400000u) == 0x2C000000u) {
+        // SIMD/FP STP / STNP (S = 8B, D = 16B, Q = 32B VSTP128)
+        u32 opc = word >> 30;
+        if (opc == 3u)
+            return false;
+        u32 elem = 4u << opc;
+        u32 mode = (word >> 23) & 3u;
+        i64 imm = (i64)((int32_t)(word << 10) >> 25) * (i64)elem;
+        ea = c->x[rn] + (mode == 1u ? 0 : (u64)imm);
+        if (mode == 1u || mode == 3u) {
+            writeback = true;
+            wb_delta = imm;
+        }
+        u32 rt1 = word & 31u, rt2 = (word >> 10) & 31u;
+        u64 vregs[32][2] __attribute__((aligned(16)));
+        mon_fp_save_all(vregs);
+        memcpy(buf, vregs[rt1], elem);
+        memcpy(buf + elem, vregs[rt2], elem);
+        total = elem * 2u;
+    } else if ((word & 0x3F000000u) == 0x3C000000u || (word & 0x3F000000u) == 0x3D000000u) {
+        // SIMD/FP STR / STUR (B=1B, H=2B, S=4B, D=8B, Q=16B)
+        u32 size = word >> 30;
+        u32 opc = (word >> 22) & 3u;
+        u32 scale;
+        if (opc == 0u)
+            scale = size;
+        else if (opc == 2u && size == 0u)
+            scale = 4u;
+        else
+            return false;
+        total = 1u << scale;
+        if (word & (1u << 24)) {
+            ea = c->x[rn] + ((u64)((word >> 10) & 0xfffu) << scale);
+        } else if (word & (1u << 21)) {
+            if (((word >> 10) & 3u) != 2u)
+                return false;
+            u32 rm = (word >> 16) & 31u;
+            u32 option = (word >> 13) & 7u;
+            u32 sbit = (word >> 12) & 1u;
+            u64 off = rm == 31u ? 0 : c->x[rm];
+            if (option == 2u)
+                off = (u32)off;
+            else if (option == 6u)
+                off = (u64)(i64)(int32_t)off;
+            else if (option != 3u)
+                return false;
+            ea = c->x[rn] + (off << (sbit ? scale : 0u));
+        } else {
+            u32 kind = (word >> 10) & 3u;
+            if (kind == 2u)
+                return false;
+            i64 imm9 = (i64)(int32_t)(word << 11) >> 23;
+            if (kind == 0u) {
+                ea = c->x[rn] + (u64)imm9;
+            } else {
+                writeback = true;
+                wb_delta = imm9;
+                ea = c->x[rn] + (kind == 3u ? (u64)imm9 : 0);
+            }
+        }
+        u32 rt = word & 31u;
+        u64 vregs[32][2] __attribute__((aligned(16)));
+        mon_fp_save_all(vregs);
+        memcpy(buf, vregs[rt], total);
+    } else {
+        return false;
+    }
+
+    if (total == 0 || !canonical(ea) || far < ea || far >= ea + total)
+        return false;
+
+    u32 access = 2u | (c->cpl == 3 ? 4u : 0u);
+    u32 first = 4096u - (u32)(ea & 0xfffULL);
+    bool split = total > first;
+    u64 second = (ea | 0xfffULL) + 1ULL;
+    if (split && !canonical(second))
+        return false;
+
+    Walk w1 = x86_walk(c->cr3, ea, access, true);
+    if (!w1.ok) {
+        if (w1.fault_err != ~0u) {
+            raise_pf(ea, w1.fault_err, rip_here(c->elr));
+            mon_unlock();
+            return true;
+        }
+        return false;
+    }
+    Walk w2 = {0};
+    if (split) {
+        w2 = x86_walk(c->cr3, second, access, true);
+        if (!w2.ok) {
+            if (w2.fault_err != ~0u) {
+                raise_pf(second, w2.fault_err, rip_here(c->elr));
+                mon_unlock();
+                return true;
+            }
+            return false;
+        }
+    }
+    if (!is_ram(w1.gpa) || (__atomic_load_n(&page_info[w1.gpa >> 12], __ATOMIC_ACQUIRE) & PI_CODE))
+        return false;
+    if (split && (!is_ram(w2.gpa) || (__atomic_load_n(&page_info[w2.gpa >> 12], __ATOMIC_ACQUIRE) & PI_CODE)))
+        return false;
+
+    if (split) {
+        pt_write_range(w1.gpa, buf, first);
+        pt_write_range(w2.gpa, buf + first, total - first);
+    } else {
+        pt_write_range(w1.gpa, buf, total);
+    }
+    if (writeback)
+        c->x[rn] += (u64)wb_delta;
+    c->elr += 4;
+    mon_unlock();
+    return true;
+}
+
 // ---- Virtual local APIC ----
 // The hot registers answer here without leaving the VM. Registers that need another CPU or a level-triggered EOI go to the host.
 static inline bool vapic_owns(u64 gpa) { return c->apic_enabled && !c->apic_x2apic && (gpa & ~0xfffULL) == c->apic_base; }
@@ -4134,6 +4318,9 @@ static void handle_data_abort(bool lower) {
         }
         if ((*(u32 *)c->elr & 0x3F200C00u) == 0x38000800u) // sttr is fxsave's probe, before it writes its image from EL0: on a tracked frame that is TCG's, as when the monitor wrote it
             stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr), c->hybrid ? FB_FX : 12, far, 0);
+        // Emulate wide GPR STP (8/16B), SIMD STR (1..16B), and SIMD STP (8/16/32B) onto tracked PI_PT frames.
+        if (try_emulate_pt_wide_store(far))
+            return;
         if (smp)
             stop(STOP_UNSUPPORTED, rip_here(c->elr), 5, far, esr); // shortcut: one step opens the page to every vCPU in this view; the monitor should emulate these atomics before a guest can reach it
         c->stat_pt_step++;

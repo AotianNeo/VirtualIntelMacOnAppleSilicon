@@ -175,6 +175,28 @@ _mon_fp_restore:
     ldp q14, q15, [x0, #224]
     ret
 
+// Save all 32 live guest NEON registers q0..q31 into a 512-byte buffer in x0.
+// Called lazily only when a SIMD STR/STP faults on a tracked PI_PT page in EL1.
+    .globl _mon_fp_save_all
+_mon_fp_save_all:
+    stp q0, q1, [x0, #0]
+    stp q2, q3, [x0, #32]
+    stp q4, q5, [x0, #64]
+    stp q6, q7, [x0, #96]
+    stp q8, q9, [x0, #128]
+    stp q10, q11, [x0, #160]
+    stp q12, q13, [x0, #192]
+    stp q14, q15, [x0, #224]
+    stp q16, q17, [x0, #256]
+    stp q18, q19, [x0, #288]
+    stp q20, q21, [x0, #320]
+    stp q22, q23, [x0, #352]
+    stp q24, q25, [x0, #384]
+    stp q26, q27, [x0, #416]
+    stp q28, q29, [x0, #448]
+    stp q30, q31, [x0, #480]
+    ret
+
 // The upper halves of ymm0-7, which live in v16-v23 (YMM_PINNED in engine_abi.h). x0: EngineCtx.ymm_hi
     .globl _mon_ymm_save
 _mon_ymm_save:
