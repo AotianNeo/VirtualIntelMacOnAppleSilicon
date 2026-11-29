@@ -829,6 +829,7 @@ struct vmsvga_state_s {
     bool render_cb_kick;
     bool render_needs_bql;
     bool render_needs_bql_inline;
+    bool cb_exec_active;
     bool render_bql_single_step;
     bool render_thread_busy;
     bool sdl_renderer_ready;
@@ -5605,7 +5606,7 @@ static void vmsvga_fifo_run(struct vmsvga_state_s *s, bool flush_damage,
                             uint32_t dx_context);
 static SVGACBStatus vmsvga_command_buffer_process(
     struct vmsvga_state_s *s, uint32_t dx_context, const void *commands,
-    uint32_t size, uint32_t *error_offset);
+    uint32_t size, uint32_t *error_offset, bool *bql_defer_out);
 static bool vmsvga_cmd_requires_bql(struct vmsvga_state_s *s, uint32_t cmd);
 static void vmsvga_render_splice_incoming_cbs(struct vmsvga_state_s *s);
 static void vmsvga_render_bql_bh(void *opaque);
@@ -6558,12 +6559,14 @@ static void vmsvga_fifo_run_body(struct vmsvga_state_s *s, bool flush_damage,
     struct vmsvga_cursor_definition_s cursor = {0};
     bool trace_flight = vmsvga_trace_flight_enabled();
     bool on_bql = bql_locked();
+    bool in_cb = s->cb_exec_active;
     bool bql_step_done = false;
 
     /* Keep register-command-buffer and legacy FIFO side effects ordered.
      * Private FIFO parsing for a queued command buffer sets
-     * cb_fifo_scratch_in_use, so it must not recursively drain its own queue. */
-    if (!s->cb_fifo_scratch_in_use && s->cb_queue_count != 0) {
+     * cb_exec_active / cb_fifo_scratch_in_use, so it must not recursively
+     * drain its own queue. */
+    if (!in_cb && !s->cb_fifo_scratch_in_use && s->cb_queue_count != 0) {
         vmsvga3d_command_buffer_drain(s, "fifo-order");
     }
 
@@ -6582,7 +6585,9 @@ static void vmsvga_fifo_run_body(struct vmsvga_state_s *s, bool flush_damage,
         if (on_bql) {
             cursor_update_from_fifo(s);
         }
-        qatomic_set(&s->sync, 0);
+        if (!in_cb) {
+            qatomic_set(&s->sync, 0);
+        }
         if (vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
             s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(0);
         }
@@ -6602,7 +6607,16 @@ static void vmsvga_fifo_run_body(struct vmsvga_state_s *s, bool flush_damage,
     }
 
     while ((len >= 1) && maxloop > 0) {
-        if (!on_bql && qatomic_read(&s->render_pause_req) != 0) {
+        /*
+         * Only yield mid-loop for render_pause_req on the legacy FIFO ring.
+         * Command Buffers run on a private snapshot inside
+         * vmsvga_command_buffer_process() and MUST run to completion (or
+         * explicit mid-CB BQL handoff); yielding here causes the next loop
+         * iteration to observe zero progress and report a spurious
+         * SVGA_CB_STATUS_COMMAND_ERROR (triggering guest vm3dmp 0x1B panic).
+         * Pause requests are already honored between Command Buffers.
+         */
+        if (!on_bql && !in_cb && qatomic_read(&s->render_pause_req) != 0) {
             break;
         }
 
@@ -6634,7 +6648,7 @@ static void vmsvga_fifo_run_body(struct vmsvga_state_s *s, bool flush_damage,
             len = 0;
             break;
         }
-        if (on_bql && s->render_bql_single_step && bql_step_done &&
+        if (on_bql && !in_cb && s->render_bql_single_step && bql_step_done &&
             !vmsvga_cmd_requires_bql(s, cmd)) {
             /* Hand remaining non-BQL 3D commands straight back to the
              * dedicated Render Thread instead of executing them on BQL. */
@@ -6642,7 +6656,7 @@ static void vmsvga_fifo_run_body(struct vmsvga_state_s *s, bool flush_damage,
             s->fifo[SVGA_FIFO_STOP] = cpu_to_le32(s->fifo_stop);
             break;
         }
-        if (on_bql && s->render_bql_single_step) {
+        if (on_bql && !in_cb && s->render_bql_single_step) {
             bql_step_done = true;
         }
 
@@ -8256,7 +8270,9 @@ static void vmsvga_fifo_run_body(struct vmsvga_state_s *s, bool flush_damage,
             s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(1);
         }
     } else {
-        qatomic_set(&s->sync, 0);
+        if (!in_cb) {
+            qatomic_set(&s->sync, 0);
+        }
         if (vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
             s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(0);
         }
@@ -8389,6 +8405,13 @@ static void *vmsvga_render_thread_fn(void *opaque)
                     struct vmsvga_command_buffer_work_s *bad =
                         vmsvga3d_command_buffer_pop(s);
                     assert(bad == head);
+                    fprintf(stderr,
+                            "VMVGA-CB-ERROR status=%u ctx=%u id=0x%" PRIx64
+                            " reason=mob-resolve mobid=%u offset=%u/%u on_bql=0\n",
+                            (unsigned)SVGA_CB_STATUS_CB_HEADER_ERROR,
+                            bad->context, bad->header.id,
+                            bad->header.ptr.mob.mobid,
+                            bad->header.offset, bad->header.length);
                     vmsvga3d_command_buffer_write_status(
                         s, bad->header_gpa, SVGA_CB_STATUS_CB_HEADER_ERROR,
                         bad->header.offset, bad->header.offset);
@@ -8406,9 +8429,13 @@ static void *vmsvga_render_thread_fn(void *opaque)
                 }
                 head = vmsvga3d_command_buffer_pop(s);
                 assert(head != NULL);
+                if (!vmsvga3d_command_buffer_execute_work(s, head)) {
+                    vmsvga3d_command_buffer_push_front(s, head);
+                    bounce_bql = true;
+                    break;
+                }
                 bytes += work_bytes;
                 buffers++;
-                vmsvga3d_command_buffer_execute_work(s, head);
                 s->perf.rt_cb_exec++;
             }
             s->cb_bh_running = false;
@@ -8533,7 +8560,7 @@ static void vmsvga_render_bql_bh(void *opaque)
  */
 static SVGACBStatus vmsvga_command_buffer_process(
     struct vmsvga_state_s *s, uint32_t dx_context, const void *commands,
-    uint32_t size, uint32_t *error_offset)
+    uint32_t size, uint32_t *error_offset, bool *bql_defer_out)
 {
     uint32_t *saved_fifo;
     uint32_t saved_fifo_size;
@@ -8541,7 +8568,7 @@ static SVGACBStatus vmsvga_command_buffer_process(
     uint32_t saved_fifo_max;
     uint32_t saved_fifo_next;
     uint32_t saved_fifo_stop;
-    uint32_t saved_sync;
+    bool saved_cb_exec_active;
     struct vmsvga_fifo_upload_s saved_fifo_upload;
     uint32_t fifo_min;
     uint32_t ring_bytes;
@@ -8554,6 +8581,9 @@ static SVGACBStatus vmsvga_command_buffer_process(
     bool temp_is_scratch = false;
     SVGACBStatus status = SVGA_CB_STATUS_COMMAND_ERROR;
 
+    if (bql_defer_out != NULL) {
+        *bql_defer_out = false;
+    }
     if (error_offset == NULL || s == NULL ||
         (size != 0 && commands == NULL) || (size & 3u) != 0) {
         return SVGA_CB_STATUS_COMMAND_ERROR;
@@ -8570,7 +8600,7 @@ static SVGACBStatus vmsvga_command_buffer_process(
     saved_fifo_max = s->fifo_max;
     saved_fifo_next = s->fifo_next;
     saved_fifo_stop = s->fifo_stop;
-    saved_sync = s->sync;
+    saved_cb_exec_active = s->cb_exec_active;
     saved_fifo_upload = s->fifo_upload;
 
     /* Keep the same FIFO register visibility as the configured guest FIFO. */
@@ -8637,6 +8667,7 @@ static SVGACBStatus vmsvga_command_buffer_process(
     s->fifo_max = fifo_max;
     s->fifo_next = fifo_next;
     s->fifo_stop = fifo_min;
+    s->cb_exec_active = true;
     memset(&s->fifo_upload, 0, sizeof(s->fifo_upload));
 
     if (!s->svga3d_capable && dx_context != SVGA3D_INVALID_ID) {
@@ -8653,12 +8684,29 @@ static SVGACBStatus vmsvga_command_buffer_process(
 
     for (;;) {
         previous_stop = s->fifo_stop;
+        s->render_needs_bql_inline = false;
         vmsvga_fifo_run(s, false, dx_context);
         consumed = s->fifo_stop >= fifo_min ? s->fifo_stop - fifo_min : 0;
 
         if (s->fifo_stop == fifo_next) {
             status = SVGA_CB_STATUS_COMPLETED;
             consumed = size;
+            break;
+        }
+
+        /*
+         * If a command mid-CB dynamically requires BQL while running on the
+         * Render Thread (e.g., state mutation flipped vmsvga_cmd_requires_bql
+         * or BLIT_SURFACE_TO_SCREEN fell back to CPU), hand the unexecuted
+         * remainder back to BQL cleanly instead of reporting COMMAND_ERROR.
+         */
+        if (!bql_locked() && s->render_needs_bql_inline) {
+            s->render_needs_bql_inline = false;
+            consumed = MIN(consumed, size);
+            status = SVGA_CB_STATUS_NONE;
+            if (bql_defer_out != NULL) {
+                *bql_defer_out = true;
+            }
             break;
         }
 
@@ -8677,7 +8725,7 @@ restore:
     s->fifo_max = saved_fifo_max;
     s->fifo_next = saved_fifo_next;
     s->fifo_stop = saved_fifo_stop;
-    s->sync = saved_sync;
+    s->cb_exec_active = saved_cb_exec_active;
     s->fifo_upload = saved_fifo_upload;
 
     /* FENCE is architecturally visible in the real FIFO register block even
@@ -11529,6 +11577,8 @@ static void vmsvga_reset(DeviceState *dev)
     }
     qatomic_set(&s->render_pending_irq, 0);
     qatomic_set(&s->render_needs_bql, false);
+    s->render_needs_bql_inline = false;
+    s->cb_exec_active = false;
     qatomic_set(&s->screen_target_needs_bql_flush, false);
     if (s->render_locks_inited) {
         qemu_mutex_lock(&s->render_wake_lock);
@@ -12747,6 +12797,7 @@ static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
     s->render_cb_kick = false;
     s->render_needs_bql = false;
     s->render_needs_bql_inline = false;
+    s->cb_exec_active = false;
     s->render_bql_single_step = false;
     s->render_thread_busy = false;
     s->sdl_renderer_ready = false;

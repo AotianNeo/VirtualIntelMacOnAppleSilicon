@@ -12366,6 +12366,23 @@ vmsvga3d_command_buffer_pop(struct vmsvga_state_s *s)
     return work;
 }
 
+static void vmsvga3d_command_buffer_push_front(
+    struct vmsvga_state_s *s, struct vmsvga_command_buffer_work_s *work)
+{
+    assert(s != NULL && work != NULL);
+    assert(work->context < SVGA_CB_CONTEXT_MAX);
+    work->next = s->cb_prepend_head;
+    s->cb_prepend_head = work;
+    if (s->cb_prepend_tail == NULL) {
+        s->cb_prepend_tail = work;
+    }
+    s->cb_queue_count++;
+    s->cb_queue_context_count[work->context]++;
+    if (s->render_thread_started) {
+        qatomic_inc(&s->cb_inflight_context_count[work->context]);
+    }
+}
+
 static void vmsvga_render_splice_incoming_cbs(struct vmsvga_state_s *s)
 {
     uint32_t ctx;
@@ -12735,7 +12752,7 @@ static uint32_t vmsvga3d_command_buffer_max_size(
     return SVGA_CB_MAX_SIZE;
 }
 
-static void vmsvga3d_command_buffer_execute_work(
+static bool vmsvga3d_command_buffer_execute_work(
     struct vmsvga_state_s *s, struct vmsvga_command_buffer_work_s *work)
 {
     SVGACBStatus status;
@@ -12743,6 +12760,7 @@ static void vmsvga3d_command_buffer_execute_work(
     uint32_t processed;
     uint32_t irq_flags = 0;
     uint32_t dx_context;
+    bool bql_defer = false;
 
     assert(s != NULL);
     assert(work != NULL);
@@ -12756,13 +12774,19 @@ static void vmsvga3d_command_buffer_execute_work(
     if (work->mob_pending && !vmsvga3d_cb_resolve_mob(s, work)) {
         status = SVGA_CB_STATUS_CB_HEADER_ERROR;
         irq_flags = SVGA_IRQFLAG_ERROR | SVGA_IRQFLAG_COMMAND_BUFFER;
+        fprintf(stderr,
+                "VMVGA-CB-ERROR status=%u ctx=%u id=0x%" PRIx64
+                " reason=mob-resolve mobid=%u offset=%u/%u on_bql=%d\n",
+                (unsigned)status, work->context, work->header.id,
+                work->header.ptr.mob.mobid, processed, work->header.length,
+                bql_locked() ? 1 : 0);
         vmsvga3d_command_buffer_write_status(
             s, work->header_gpa, status, processed, processed);
         vmsvga3d_command_buffer_raise_irq(s, irq_flags);
         s->cb_queue_executed++;
         s->perf.cb_executed++;
         vmsvga3d_command_buffer_work_free(work);
-        return;
+        return true;
     }
 
     VMVGA_TRACE_LOCAL(
@@ -12779,8 +12803,14 @@ static void vmsvga3d_command_buffer_execute_work(
     status = vmsvga_command_buffer_process(
         s, dx_context,
         work->commands != NULL ? work->commands + work->header.offset : NULL,
-        work->header.length - work->header.offset, &local_offset);
+        work->header.length - work->header.offset, &local_offset, &bql_defer);
     processed = work->header.offset + local_offset;
+
+    if (bql_defer) {
+        assert(!bql_locked());
+        work->header.offset = processed;
+        return false;
+    }
 
     /* VirtualBox services backend pending tasks from its refresh pump.  The
      * asynchronous command-buffer path can otherwise complete many guest
@@ -12802,6 +12832,18 @@ static void vmsvga3d_command_buffer_execute_work(
         irq_flags |= SVGA_IRQFLAG_COMMAND_BUFFER;
     }
     if (status == SVGA_CB_STATUS_COMMAND_ERROR) {
+        uint32_t bad_cmd = 0xffffffffu;
+        if (work->commands != NULL &&
+            processed + sizeof(uint32_t) <= work->header.length) {
+            memcpy(&bad_cmd, work->commands + processed, sizeof(bad_cmd));
+            bad_cmd = le32_to_cpu(bad_cmd);
+        }
+        fprintf(stderr,
+                "VMVGA-CB-ERROR status=%u ctx=%u id=0x%" PRIx64
+                " cmd=%u offset=%u/%u dxCtx=%u on_bql=%d\n",
+                (unsigned)status, work->context, work->header.id, bad_cmd,
+                processed, work->header.length, dx_context,
+                bql_locked() ? 1 : 0);
         irq_flags |= SVGA_IRQFLAG_ERROR;
     }
 
@@ -12822,6 +12864,7 @@ static void vmsvga3d_command_buffer_execute_work(
     s->cb_queue_executed++;
     s->perf.cb_executed++;
     vmsvga3d_command_buffer_work_free(work);
+    return true;
 }
 
 static void vmsvga3d_command_buffer_bh(void *opaque)
