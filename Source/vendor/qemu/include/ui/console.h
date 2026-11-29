@@ -487,4 +487,28 @@ bool qemu_console_fill_device_address(QemuConsole *con,
 typedef void (*QemuScreendumpSyncSurfaceFn)(DisplaySurface *surface);
 void qemu_screendump_set_sync_surface_cb(QemuScreendumpSyncSurfaceFn cb);
 
+/* Optional host Metal IOSurface zero-copy bridge (vmware_vga_metal <-> Cocoa). */
+typedef void (*QemuMetalZcNotifyFn)(void);
+
+typedef struct QemuMetalZcOps {
+    bool (*is_active)(void);
+    bool (*has_new_frame)(uint64_t last_presented_seq);
+    bool (*acquire_mtl_texture)(int expected_w, int expected_h,
+                                void **out_mtl_tex, uint32_t *out_w,
+                                uint32_t *out_h, uint64_t *out_seq);
+    void (*record_present)(uint64_t elapsed_us);
+    void (*set_notify_cb)(QemuMetalZcNotifyFn cb);
+} QemuMetalZcOps;
+
+void qemu_metal_zc_register_ops(const QemuMetalZcOps *ops);
+void qemu_metal_zc_set_frontend_ready(bool ready);
+bool qemu_metal_zc_frontend_ready(void);
+bool qemu_metal_zc_is_active(void);
+bool qemu_metal_zc_has_new_frame(uint64_t last_presented_seq);
+bool qemu_metal_zc_acquire_mtl_texture(int expected_w, int expected_h,
+                                       void **out_mtl_tex, uint32_t *out_w,
+                                       uint32_t *out_h, uint64_t *out_seq);
+void qemu_metal_zc_record_present(uint64_t elapsed_us);
+void qemu_metal_zc_set_notify_cb(QemuMetalZcNotifyFn cb);
+
 #endif

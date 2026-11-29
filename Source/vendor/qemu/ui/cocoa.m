@@ -28,6 +28,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
 #include <crt_externs.h>
+#include <mach/mach_time.h>
 
 #include "qemu/help-texts.h"
 #include "qemu-main.h"
@@ -50,6 +51,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include <Carbon/Carbon.h>
 #include "hw/core/cpu.h"
 
@@ -112,8 +114,83 @@ static bool allow_events;
 
 static NSInteger cbchangecount = -1;
 static QemuClipboardInfo *cbinfo;
-static QemuEvent cbevent;
+static QemuMutex cblock;
+static QemuCond cbcond;
 static QemuCocoaPasteboardTypeOwner *cbowner;
+static bool cocoa_cb_poll_pending;
+static uint64_t cocoa_cb_gen;
+static bool cocoa_iosurf_present_pending;
+static uint64_t cocoa_iosurf_last_seq_hint;
+
+static const char *const cocoa_metal_quad_msl =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct CocoaQuadOut {\n"
+    "    float4 pos [[position]];\n"
+    "    float2 uv;\n"
+    "};\n"
+    "vertex CocoaQuadOut cocoa_quad_vs(uint vid [[vertex_id]]) {\n"
+    "    float2 pos = float2((vid == 1) ? 3.0f : -1.0f,\n"
+    "                        (vid == 2) ? -3.0f : 1.0f);\n"
+    "    CocoaQuadOut o;\n"
+    "    o.pos = float4(pos, 0.0f, 1.0f);\n"
+    "    o.uv = float2(pos.x * 0.5f + 0.5f, 0.5f - pos.y * 0.5f);\n"
+    "    return o;\n"
+    "}\n"
+    "fragment float4 cocoa_quad_fs(CocoaQuadOut in [[stage_in]],\n"
+    "                              texture2d<float> tex [[texture(0)]],\n"
+    "                              sampler smp [[sampler(0)]]) {\n"
+    "    float4 c = tex.sample(smp, in.uv);\n"
+    "    return float4(c.rgb, 1.0f);\n"
+    "}\n";
+
+static uint64_t cocoa_now_us(void)
+{
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    return (mach_absolute_time() * tb.numer) / (tb.denom * 1000ULL);
+}
+
+static bool cocoa_dynamic_res_enabled(void)
+{
+    return g_strcmp0(getenv("VMVGA_DYNAMIC_RES"), "0") != 0;
+}
+
+static int cocoa_scale_filter_mode(void)
+{
+    static int forced = -1; /* -1 unread, 0 auto, 1 nearest, 2 linear */
+    if (forced < 0) {
+        const char *f = getenv("VMVGA_SCALE_FILTER");
+        forced = (f && !strcmp(f, "nearest")) ? 1 :
+                 (f && !strcmp(f, "linear")) ? 2 : 0;
+    }
+    return forced;
+}
+
+static void cocoa_normalize_dynamic_res(uint32_t *w_io, uint32_t *h_io)
+{
+    uint32_t w = CLAMP(*w_io, 640u, 7680u);
+    uint32_t h = CLAMP(*h_io, 480u, 4320u);
+    const char *cap = getenv("VMVGA_DYNAMIC_RES_MAX");
+
+    if (cap && cap[0]) {
+        uint32_t max_w = 0, max_h = 0;
+        if (sscanf(cap, "%ux%u", &max_w, &max_h) == 2 &&
+            max_w >= 640 && max_h >= 480 && (w > max_w || h > max_h)) {
+            double k = MIN((double)max_w / w, (double)max_h / h);
+            w = (uint32_t)(w * k);
+            h = (uint32_t)(h * k);
+        }
+    }
+    *w_io = MAX(w, 640u) & ~7u;
+    *h_io = MAX(h, 480u);
+}
+
+static void cocoa_clipboard_poll_main(void);
+static void cocoa_clipboard_schedule_poll(void);
+static void cocoa_iosurf_schedule_present(void);
 
 // Utility functions to run specified code block with the BQL held
 typedef void (^CodeBlock)(void);
@@ -179,7 +256,7 @@ static void handleAnyDeviceErrors(Error * err)
     QemuCocoaView
  ------------------------------------------------------
 */
-@interface QemuCocoaView : NSView
+@interface QemuCocoaView : NSView <NSDraggingDestination>
 {
     QEMUScreen screen;
     pixman_image_t *pixman_image;
@@ -197,7 +274,21 @@ static void handleAnyDeviceErrors(Error * err)
     CGColorSpaceRef colorspace;
     CALayer *cursorLayer;
     CAMetalLayer *metalLayer;
+    id<MTLDevice> metalDevice;
     id<MTLCommandQueue> metalQueue;
+    id<MTLRenderPipelineState> metalPipeline;
+    id<MTLSamplerState> metalSamplerNearest;
+    id<MTLSamplerState> metalSamplerLinear;
+    uint64_t iosurfPresentedSeq;
+    BOOL iosurfActive;
+    NSTimer *resizeDebounceTimer;
+    uint32_t pendingResizeW;
+    uint32_t pendingResizeH;
+    uint32_t lastSentResizeW;
+    uint32_t lastSentResizeH;
+    NSSize programmaticResizeSize;
+    int64_t programmaticResizeUntilMs;
+    BOOL userResized;
     QEMUCursor *cursor;
     int mouseX;
     int mouseY;
@@ -206,6 +297,9 @@ static void handleAnyDeviceErrors(Error * err)
 - (void) switchSurface:(pixman_image_t *)image;
 - (void) presentMetal:(id<MTLTexture>)texture done:(void (*)(void *))done
                opaque:(void *)opaque;
+- (void) presentIosurfaceForce:(BOOL)force;
+- (void) scheduleDynamicResize;
+- (void) resetWindowSize;
 - (void) grabMouse;
 - (void) ungrabMouse;
 - (void) setFullGrab:(id)sender;
@@ -261,6 +355,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         [self setClipsToBounds:YES];
 #endif
         [self setWantsLayer:YES];
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         cursorLayer = [[CALayer alloc] init];
         [cursorLayer setAnchorPoint:CGPointMake(0, 1)];
         [cursorLayer setAutoresizingMask:kCALayerMaxXMargin |
@@ -275,6 +370,12 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     COCOA_DEBUG("QemuCocoaView: dealloc\n");
 
+    if (resizeDebounceTimer) {
+        [resizeDebounceTimer invalidate];
+        [resizeDebounceTimer release];
+        resizeDebounceTimer = nil;
+    }
+
     if (pixman_image) {
         pixman_image_unref(pixman_image);
     }
@@ -285,7 +386,11 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
     CGColorSpaceRelease(colorspace);
     [cursorLayer release];
+    [metalSamplerLinear release];
+    [metalSamplerNearest release];
+    [metalPipeline release];
     [metalQueue release];
+    [metalDevice release];
     [metalLayer release];
     cursor_unref(cursor);
     [super dealloc];
@@ -500,51 +605,100 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (NSSize) screenSafeAreaSize
 {
     NSSize size = [[[self window] screen] frame].size;
-    NSEdgeInsets insets = [[[self window] screen] safeAreaInsets];
-    size.width -= insets.left + insets.right;
-    size.height -= insets.top + insets.bottom;
+    if (@available(macOS 12.0, *)) {
+        NSEdgeInsets insets = [[[self window] screen] safeAreaInsets];
+        size.width -= insets.left + insets.right;
+        size.height -= insets.top + insets.bottom;
+    }
     return size;
 }
 
 - (void) resizeWindow
 {
-    if (dcl.con && qemu_console_ui_info_supported(dcl.con) &&
-        ([[self window] styleMask] & NSWindowStyleMaskResizable)) {
-        /* A native-resize guest follows the view, rather than constraining it. */
-        [[self window] setResizeIncrements:NSMakeSize(1, 1)];
+    NSWindow *win = [self window];
+    if (!win || screen.width <= 0 || screen.height <= 0) {
         return;
     }
-    [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+    if (dcl.con && qemu_console_ui_info_supported(dcl.con) &&
+        ([win styleMask] & NSWindowStyleMaskResizable)) {
+        /* A native-resize guest follows the view, rather than constraining it. */
+        [win setResizeIncrements:NSMakeSize(1, 1)];
+        if (userResized || ([win styleMask] & NSWindowStyleMaskFullScreen) ||
+            [win isZoomed]) {
+            return;
+        }
+    } else if (userResized || ([win styleMask] & NSWindowStyleMaskFullScreen) ||
+               [win isZoomed]) {
+        return;
+    }
 
-    if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
-        CGFloat width = screen.width / [[self window] backingScaleFactor];
-        CGFloat height = screen.height / [[self window] backingScaleFactor];
+    CGFloat scale = [win backingScaleFactor] ?: 1.0;
+    CGFloat targetW = (CGFloat)screen.width / scale;
+    CGFloat targetH = (CGFloat)screen.height / scale;
 
-        [[self window] setContentSize:NSMakeSize(width, height)];
-        [[self window] center];
-    } else if ([[self window] styleMask] & NSWindowStyleMaskFullScreen) {
-        [[self window] setContentSize:[self fixAspectRatio:[self screenSafeAreaSize]]];
-        [[self window] center];
-    } else {
-        [[self window] setContentSize:[self fixAspectRatio:[self frame].size]];
+    NSScreen *scr = [win screen] ?: [NSScreen mainScreen];
+    if (scr) {
+        NSRect vis = [scr visibleFrame];
+        NSRect maxContent = [win contentRectForFrameRect:vis];
+        if (maxContent.size.width > 0 && maxContent.size.height > 0 &&
+            (targetW > maxContent.size.width || targetH > maxContent.size.height)) {
+            CGFloat k = MIN(maxContent.size.width / targetW,
+                            maxContent.size.height / targetH);
+            targetW = MAX(320.0, floor(targetW * k));
+            targetH = MAX(240.0, floor(targetH * k));
+        }
+    }
+
+    if (!([win styleMask] & NSWindowStyleMaskResizable)) {
+        [win setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+    }
+
+    NSSize cur = [self frame].size;
+    if (fabs(cur.width - targetW) < 1.0 && fabs(cur.height - targetH) < 1.0) {
+        return;
+    }
+
+    programmaticResizeSize = NSMakeSize(targetW, targetH);
+    programmaticResizeUntilMs = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 500;
+    if (resizeDebounceTimer) {
+        [resizeDebounceTimer invalidate];
+        [resizeDebounceTimer release];
+        resizeDebounceTimer = nil;
+    }
+    [win setContentSize:NSMakeSize(targetW, targetH)];
+    if (!([win styleMask] & NSWindowStyleMaskResizable)) {
+        [win center];
+    }
+}
+
+- (void) resetWindowSize
+{
+    userResized = NO;
+    [self resizeWindow];
+    [self updateBounds];
+    if (iosurfActive) {
+        [self presentIosurfaceForce:YES];
     }
 }
 
 - (void) updateBounds
 {
-    [self setBoundsSize:NSMakeSize(screen.width, screen.height)];
+    if (screen.width > 0 && screen.height > 0) {
+        [self setBoundsSize:NSMakeSize(screen.width, screen.height)];
+    }
 }
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
-- (void) updateUIInfoLocked
+- (void) updateUIInfoLockedWithWidth:(uint32_t)reqW height:(uint32_t)reqH
+                               delay:(bool)delay
 {
-    /* Must be called with the BQL, i.e. via updateUIInfo */
+    /* Must be called with the BQL, i.e. via updateUIInfo / fireDynamicResize */
     NSSize frameSize;
     QemuUIInfo info = { 0 };
 
-    if (!qemu_console_is_graphic(dcl.con)) {
+    if (!dcl.con || !qemu_console_is_graphic(dcl.con)) {
         return;
     }
 
@@ -568,8 +722,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
             }
         }
 
-        info.width_mm = frameSize.width / screenSize.width * screenPhysicalSize.width;
-        info.height_mm = frameSize.height / screenSize.height * screenPhysicalSize.height;
+        if (screenSize.width > 0 && screenSize.height > 0) {
+            info.width_mm = frameSize.width / screenSize.width * screenPhysicalSize.width;
+            info.height_mm = frameSize.height / screenSize.height * screenPhysicalSize.height;
+        }
     } else {
         frameSize = [self frame].size;
         info.width_mm = 0;
@@ -578,15 +734,31 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
     info.xoff = 0;
     info.yoff = 0;
-    info.width = frameSize.width * [[self window] backingScaleFactor];
-    info.height = frameSize.height * [[self window] backingScaleFactor];
+    if (reqW > 0 && reqH > 0) {
+        info.width = reqW;
+        info.height = reqH;
+    } else {
+        CGFloat scale = ([self window] &&
+                         g_strcmp0(getenv("VMVGA_DYNAMIC_RES_LOGICAL"), "1") != 0)
+                        ? ([[self window] backingScaleFactor] ?: 1.0)
+                        : 1.0;
+        info.width = (uint32_t)llround(frameSize.width * scale);
+        info.height = (uint32_t)llround(frameSize.height * scale);
+        cocoa_normalize_dynamic_res(&info.width, &info.height);
+    }
     if (getenv("PVG_TRACE_UI")) {
-        fprintf(stderr,"PVG UI points=%.0fx%.0f scale=%.1f pixels=%ux%u\n",
-                frameSize.width,frameSize.height,[[self window] backingScaleFactor],
-                info.width,info.height);
+        fprintf(stderr, "PVG UI points=%.0fx%.0f scale=%.1f pixels=%ux%u\n",
+                frameSize.width, frameSize.height,
+                [self window] ? [[self window] backingScaleFactor] : 1.0,
+                info.width, info.height);
     }
 
-    qemu_console_set_ui_info(dcl.con, &info, TRUE);
+    qemu_console_set_ui_info(dcl.con, &info, delay);
+}
+
+- (void) updateUIInfoLocked
+{
+    [self updateUIInfoLockedWithWidth:0 height:0 delay:true];
 }
 
 #pragma clang diagnostic pop
@@ -610,9 +782,102 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     });
 }
 
+- (void) fireDynamicResize:(NSTimer *)timer
+{
+    (void)timer;
+    if (resizeDebounceTimer) {
+        [resizeDebounceTimer invalidate];
+        [resizeDebounceTimer release];
+        resizeDebounceTimer = nil;
+    }
+    NSWindow *win = [self window];
+    if (!allow_events || !win || [win isMiniaturized] ||
+        !cocoa_dynamic_res_enabled()) {
+        return;
+    }
+    if (pendingResizeW == 0 || pendingResizeH == 0) {
+        return;
+    }
+
+    uint32_t w = pendingResizeW;
+    uint32_t h = pendingResizeH;
+    cocoa_normalize_dynamic_res(&w, &h);
+
+    if (screen.width == (int)w && screen.height == (int)h &&
+        lastSentResizeW == w && lastSentResizeH == h) {
+        return;
+    }
+    lastSentResizeW = w;
+    lastSentResizeH = h;
+
+    with_bql(^{
+        if (!dcl.con || !qemu_console_is_graphic(dcl.con)) {
+            return;
+        }
+        [self updateUIInfoLockedWithWidth:w height:h delay:false];
+        if (qemu_console_get_index(dcl.con) == 0) {
+            qemu_vdagent_set_monitors_config(w, h);
+        }
+    });
+}
+
+- (void) scheduleDynamicResize
+{
+    NSWindow *win = [self window];
+    if (!allow_events || !win || [win isMiniaturized] ||
+        !cocoa_dynamic_res_enabled()) {
+        return;
+    }
+
+    NSSize frameSize = ([win styleMask] & NSWindowStyleMaskFullScreen)
+                       ? [self screenSafeAreaSize]
+                       : [self frame].size;
+    if (frameSize.width <= 0 || frameSize.height <= 0) {
+        return;
+    }
+
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    if (programmaticResizeUntilMs != 0 && now <= programmaticResizeUntilMs) {
+        if ((fabs(frameSize.width - programmaticResizeSize.width) < 1.5 &&
+             fabs(frameSize.height - programmaticResizeSize.height) < 1.5) ||
+            !userResized) {
+            if (fabs(frameSize.width - programmaticResizeSize.width) < 1.5 &&
+                fabs(frameSize.height - programmaticResizeSize.height) < 1.5) {
+                programmaticResizeUntilMs = 0;
+            }
+            return;
+        }
+    }
+
+    userResized = YES;
+    NSSize pxSize = (g_strcmp0(getenv("VMVGA_DYNAMIC_RES_LOGICAL"), "1") == 0)
+                    ? frameSize
+                    : [self convertSizeToBacking:frameSize];
+    if (pxSize.width <= 0 || pxSize.height <= 0) {
+        return;
+    }
+    pendingResizeW = (uint32_t)llround(pxSize.width);
+    pendingResizeH = (uint32_t)llround(pxSize.height);
+
+    if (resizeDebounceTimer) {
+        [resizeDebounceTimer invalidate];
+        [resizeDebounceTimer release];
+        resizeDebounceTimer = nil;
+    }
+    resizeDebounceTimer = [[NSTimer scheduledTimerWithTimeInterval:0.4
+                                                            target:self
+                                                          selector:@selector(fireDynamicResize:)
+                                                          userInfo:nil
+                                                           repeats:NO] retain];
+}
+
 - (void) switchSurface:(pixman_image_t *)image
 {
-    [metalLayer setHidden:YES];
+    BOOL keepMetal = qemu_metal_zc_is_active();
+    if (!keepMetal) {
+        iosurfActive = NO;
+        [metalLayer setHidden:YES];
+    }
     COCOA_DEBUG("QemuCocoaView: switchSurface\n");
 
     int w = pixman_image_get_width(image);
@@ -634,42 +899,292 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
 
     pixman_image = image;
+    if (keepMetal) {
+        [self presentIosurfaceForce:YES];
+    }
+}
+
+- (BOOL) ensureMetalPipelineForDevice:(id<MTLDevice>)dev
+{
+    if (!dev) {
+        return NO;
+    }
+    if (metalLayer && metalDevice == dev && metalQueue && metalPipeline &&
+        metalSamplerNearest && metalSamplerLinear) {
+        return YES;
+    }
+
+    [metalSamplerLinear release];
+    metalSamplerLinear = nil;
+    [metalSamplerNearest release];
+    metalSamplerNearest = nil;
+    [metalPipeline release];
+    metalPipeline = nil;
+    [metalQueue release];
+    metalQueue = nil;
+    [metalDevice release];
+    metalDevice = [dev retain];
+
+    if (!metalLayer) {
+        metalLayer = [[CAMetalLayer alloc] init];
+        metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        metalLayer.framebufferOnly = YES;
+        metalLayer.maximumDrawableCount = 3;
+        metalLayer.presentsWithTransaction = NO;
+        metalLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        [[self layer] insertSublayer:metalLayer below:cursorLayer];
+    }
+    metalLayer.device = dev;
+
+    metalQueue = [dev newCommandQueue];
+    if (!metalQueue) {
+        return NO;
+    }
+
+    NSError *err = nil;
+    NSString *src = [NSString stringWithUTF8String:cocoa_metal_quad_msl];
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) {
+        warn_report("(cocoa) Metal quad shader compile failed: %s",
+                    err ? [[err localizedDescription] UTF8String] : "unknown");
+        return NO;
+    }
+    id<MTLFunction> vs = [lib newFunctionWithName:@"cocoa_quad_vs"];
+    id<MTLFunction> fs = [lib newFunctionWithName:@"cocoa_quad_fs"];
+    MTLRenderPipelineDescriptor *pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+    pdesc.vertexFunction = vs;
+    pdesc.fragmentFunction = fs;
+    pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    metalPipeline = [dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
+    [pdesc release];
+    [fs release];
+    [vs release];
+    [lib release];
+    if (!metalPipeline) {
+        warn_report("(cocoa) Metal render pipeline creation failed: %s",
+                    err ? [[err localizedDescription] UTF8String] : "unknown");
+        return NO;
+    }
+
+    MTLSamplerDescriptor *sdesc = [[MTLSamplerDescriptor alloc] init];
+    sdesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sdesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sdesc.minFilter = MTLSamplerMinMagFilterNearest;
+    sdesc.magFilter = MTLSamplerMinMagFilterNearest;
+    metalSamplerNearest = [dev newSamplerStateWithDescriptor:sdesc];
+    sdesc.minFilter = MTLSamplerMinMagFilterLinear;
+    sdesc.magFilter = MTLSamplerMinMagFilterLinear;
+    metalSamplerLinear = [dev newSamplerStateWithDescriptor:sdesc];
+    [sdesc release];
+
+    return metalSamplerNearest != nil && metalSamplerLinear != nil;
+}
+
+- (BOOL) wantNearestFilterForSrcW:(NSUInteger)sw srcH:(NSUInteger)sh
+                             dstW:(NSUInteger)dw dstH:(NSUInteger)dh
+{
+    int forced = cocoa_scale_filter_mode();
+    if (forced == 1) {
+        return YES;
+    }
+    if (forced == 2 || zoom_interpolation == kCGInterpolationLow) {
+        return NO;
+    }
+    if (sw > 0 && sh > 0 && dw > 0 && dh > 0) {
+        double kx = (double)dw / (double)sw;
+        double ky = (double)dh / (double)sh;
+        double k = MIN(kx, ky);
+        double r = (k >= 1.0) ? (k - (double)(int)(k + 0.5)) : 1.0;
+        if (r > -0.01 && r < 0.01) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL) drawMetalTexture:(id<MTLTexture>)texture done:(void (*)(void *))done
+                   opaque:(void *)opaque
+{
+    if (!texture || ![self ensureMetalPipelineForDevice:texture.device]) {
+        if (done) {
+            done(opaque);
+        }
+        return NO;
+    }
+
+    BOOL canSample = ((texture.usage & MTLTextureUsageShaderRead) != 0) ||
+                     (texture.usage == MTLTextureUsageUnknown);
+    NSSize viewFrame = [self frame].size;
+    NSSize backing = [self convertSizeToBacking:viewFrame];
+    NSUInteger dw = canSample ? MAX((NSUInteger)llround(backing.width), (NSUInteger)1)
+                              : texture.width;
+    NSUInteger dh = canSample ? MAX((NSUInteger)llround(backing.height), (NSUInteger)1)
+                              : texture.height;
+    CGFloat scale = ([self window] && [[self window] backingScaleFactor] > 0)
+                    ? [[self window] backingScaleFactor]
+                    : 1.0;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    metalLayer.frame = [self bounds];
+    metalLayer.contentsScale = scale;
+    metalLayer.framebufferOnly = canSample ? YES : NO;
+    metalLayer.drawableSize = CGSizeMake((CGFloat)dw, (CGFloat)dh);
+    metalLayer.hidden = NO;
+    [CATransaction commit];
+
+    id<CAMetalDrawable> drawable = [metalLayer nextDrawable];
+    if (!drawable) {
+        if (done) {
+            done(opaque);
+        }
+        return NO;
+    }
+
+    id<MTLCommandBuffer> command = [metalQueue commandBuffer];
+    if (!command) {
+        if (done) {
+            done(opaque);
+        }
+        return NO;
+    }
+
+    if (canSample) {
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = drawable.texture;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLRenderCommandEncoder> enc = [command renderCommandEncoderWithDescriptor:rpd];
+        BOOL nearest = [self wantNearestFilterForSrcW:texture.width
+                                                 srcH:texture.height
+                                                 dstW:drawable.texture.width
+                                                 dstH:drawable.texture.height];
+        [enc setRenderPipelineState:metalPipeline];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setFragmentTexture:texture atIndex:0];
+        [enc setFragmentSamplerState:(nearest ? metalSamplerNearest : metalSamplerLinear)
+                             atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+    } else {
+        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(texture.width, texture.height, 1)
+                    toTexture:drawable.texture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+    }
+
+    [command presentDrawable:drawable];
+    if (done) {
+        [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            (void)cb;
+            done(opaque);
+        }];
+    }
+    [command commit];
+    return YES;
 }
 
 - (void) presentMetal:(id<MTLTexture>)texture done:(void (*)(void *))done
                opaque:(void *)opaque
 {
-    if (!metalLayer) {
-        metalLayer = [[CAMetalLayer alloc] init];
-        metalLayer.device = texture.device;
-        metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        metalLayer.framebufferOnly = NO;
-        metalLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-        metalQueue = [texture.device newCommandQueue];
-        [[self layer] insertSublayer:metalLayer below:cursorLayer];
-    }
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    metalLayer.frame = [self bounds];
-    metalLayer.drawableSize = CGSizeMake(texture.width, texture.height);
-    metalLayer.hidden = NO;
-    [CATransaction commit];
-    id<CAMetalDrawable> drawable = [metalLayer nextDrawable];
-    if (!drawable || !metalQueue) {
-        done(opaque);
+    [self drawMetalTexture:texture done:done opaque:opaque];
+}
+
+- (void) presentIosurfaceForce:(BOOL)force
+{
+    qatomic_set(&cocoa_iosurf_present_pending, false);
+    if (cocoa_metal_active) {
         return;
     }
-    id<MTLCommandBuffer> command = [metalQueue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
-    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0
-             sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(texture.width, texture.height, 1)
-                toTexture:drawable.texture destinationSlice:0 destinationLevel:0
-        destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
-    [command presentDrawable:drawable];
-    [command addCompletedHandler:^(id<MTLCommandBuffer> cb) { done(opaque); }];
-    [command commit];
+
+    void *raw_tex = NULL;
+    uint32_t tw = 0, th = 0;
+    uint64_t seq = 0;
+    if (!qemu_metal_zc_acquire_mtl_texture(0, 0, &raw_tex, &tw, &th, &seq) ||
+        raw_tex == NULL) {
+        if (iosurfActive) {
+            iosurfActive = NO;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [metalLayer setHidden:YES];
+            [CATransaction commit];
+            [self setNeedsDisplay:YES];
+        }
+        return;
+    }
+
+    id<MTLTexture> tex = (id<MTLTexture>)raw_tex; /* retained by producer */
+    if (!force && iosurfActive && seq == iosurfPresentedSeq) {
+        [tex release];
+        return;
+    }
+
+    uint64_t t0_us = cocoa_now_us();
+    BOOL ok = [self drawMetalTexture:tex done:NULL opaque:NULL];
+    [tex release];
+
+    if (ok) {
+        iosurfActive = YES;
+        iosurfPresentedSeq = seq;
+        qatomic_set(&cocoa_iosurf_last_seq_hint, seq);
+        qemu_metal_zc_record_present(cocoa_now_us() - t0_us);
+    }
+}
+
+/* Native macOS Finder file drag-and-drop -> qemu-vdagent (VD_AGENT_FILE_XFER) */
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender
+{
+    NSPasteboard *pb = [sender draggingPasteboard];
+    if ([pb canReadObjectForClasses:@[[NSURL class]]
+                            options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]) {
+        return NSDragOperationCopy;
+    }
+    return NSDragOperationNone;
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender
+{
+    return [self draggingEntered:sender];
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender
+{
+    return [self draggingEntered:sender] == NSDragOperationCopy;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender
+{
+    NSPasteboard *pb = [sender draggingPasteboard];
+    NSArray<NSURL *> *urls =
+        [pb readObjectsForClasses:@[[NSURL class]]
+                          options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (!urls || [urls count] == 0) {
+        return NO;
+    }
+
+    __block BOOL queuedAny = NO;
+    with_bql(^{
+        for (NSURL *url in urls) {
+            if (![url isFileURL]) {
+                continue;
+            }
+            const char *path = [[url path] fileSystemRepresentation];
+            if (path && path[0]) {
+                int rc = qemu_vdagent_send_file(path);
+                if (rc == 0) {
+                    queuedAny = YES;
+                } else if (rc != -EISDIR) {
+                    COCOA_DEBUG("cocoa drop file failed path=%s rc=%d\n",
+                                path, rc);
+                }
+            }
+        }
+    });
+    return queuedAny;
 }
 
 - (void) setFullGrab:(id)sender
@@ -954,6 +1469,11 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                         case 'g':
                             [self ungrabMouse];
                             return true;
+
+                        // reset window size to guest resolution (matches SDL2 Ctrl+Alt+0)
+                        case '0':
+                            [self resetWindowSize];
+                            return true;
                     }
                 }
             }
@@ -1220,6 +1740,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (void)doToggleFullScreen:(id)sender;
 - (void)showQEMUDoc:(id)sender;
 - (void)zoomToFit:(id) sender;
+- (void)resetWindowSize:(id)sender;
 - (void)displayConsole:(id)sender;
 - (void)pauseQEMU:(id)sender;
 - (void)resumeQEMU:(id)sender;
@@ -1333,31 +1854,87 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     return [self verifyQuit];
 }
 
+/* Also handle Dock drop / kAEOpenDocuments AppleEvents -> qemu-vdagent */
+- (void)application:(NSApplication *)sender openFiles:(NSArray<NSString *> *)filenames
+{
+    if (!allow_events) {
+        [sender replyToOpenOrPrint:NSApplicationDelegateReplySuccess];
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    __block BOOL queuedAny = NO;
+    with_bql(^{
+        for (NSString *file in filenames) {
+            if (![file hasPrefix:@"/"] || ![fm fileExistsAtPath:file]) {
+                continue;
+            }
+            const char *path = [file fileSystemRepresentation];
+            if (path && path[0]) {
+                int rc = qemu_vdagent_send_file(path);
+                if (rc == 0) {
+                    queuedAny = YES;
+                } else if (rc != -EISDIR) {
+                    COCOA_DEBUG("cocoa openFiles failed path=%s rc=%d\n",
+                                path, rc);
+                }
+            }
+        }
+    });
+    [sender replyToOpenOrPrint:queuedAny ? NSApplicationDelegateReplySuccess
+                                         : NSApplicationDelegateReplyFailure];
+}
+
 - (void)windowDidChangeScreen:(NSNotification *)notification
 {
-    [cocoaView updateUIInfo];
+    [cocoaView scheduleDynamicResize];
+    [cocoaView presentIosurfaceForce:YES];
 }
 
 - (void)windowDidChangeBackingProperties:(NSNotification *)notification
 {
-    [cocoaView updateUIInfo];
+    [cocoaView scheduleDynamicResize];
+    [cocoaView presentIosurfaceForce:YES];
 }
 
 - (void)windowDidEnterFullScreen:(NSNotification *)notification
 {
     [cocoaView grabMouse];
+    [cocoaView updateBounds];
+    [cocoaView scheduleDynamicResize];
+    [cocoaView presentIosurfaceForce:YES];
 }
 
 - (void)windowDidExitFullScreen:(NSNotification *)notification
 {
     [cocoaView resizeWindow];
+    [cocoaView updateBounds];
     [cocoaView ungrabMouse];
+    [cocoaView scheduleDynamicResize];
+    [cocoaView presentIosurfaceForce:YES];
 }
 
 - (void)windowDidResize:(NSNotification *)notification
 {
     [cocoaView updateBounds];
-    [cocoaView updateUIInfo];
+    [cocoaView scheduleDynamicResize];
+    [cocoaView presentIosurfaceForce:YES];
+}
+
+- (void)windowDidEndLiveResize:(NSNotification *)notification
+{
+    [cocoaView updateBounds];
+    [cocoaView scheduleDynamicResize];
+    [cocoaView presentIosurfaceForce:YES];
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)notification
+{
+    cocoa_clipboard_poll_main();
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification
+{
+    cocoa_clipboard_poll_main();
 }
 
 /* Called when the user clicks on a window's close button */
@@ -1452,6 +2029,13 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     [[cocoaView window] setStyleMask:styleMask];
     [sender setState:styleMask & NSWindowStyleMaskResizable ? NSControlStateValueOn : NSControlStateValueOff];
     [cocoaView resizeWindow];
+    [cocoaView presentIosurfaceForce:YES];
+}
+
+- (void)resetWindowSize:(id)sender
+{
+    (void)sender;
+    [cocoaView resetWindowSize];
 }
 
 - (void)toggleZoomInterpolation:(id) sender
@@ -1463,6 +2047,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         zoom_interpolation = kCGInterpolationNone;
         [sender setState: NSControlStateValueOff];
     }
+    [cocoaView presentIosurfaceForce:YES];
 }
 
 /* Displays the console on the screen */
@@ -1729,6 +2314,7 @@ static void create_initial_menus(void)
     menuItem = [[[NSMenuItem alloc] initWithTitle:@"Zoom To Fit" action:@selector(zoomToFit:) keyEquivalent:@""] autorelease];
     [menuItem setState: [[cocoaView window] styleMask] & NSWindowStyleMaskResizable ? NSControlStateValueOn : NSControlStateValueOff];
     [menu addItem: menuItem];
+    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"Reset Window Size" action:@selector(resetWindowSize:) keyEquivalent:@"0"] autorelease]];
     menuItem = [[[NSMenuItem alloc] initWithTitle:@"Zoom Interpolation" action:@selector(toggleZoomInterpolation:) keyEquivalent:@""] autorelease];
     [menuItem setState: zoom_interpolation == kCGInterpolationLow ? NSControlStateValueOn : NSControlStateValueOff];
     [menu addItem: menuItem];
@@ -1878,6 +2464,195 @@ static Notifier mouse_mode_change_notifier = {
     .notify = cocoa_mouse_mode_change_notify
 };
 
+static bool cocoa_data_is_png(NSData *data)
+{
+    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    return data != nil && [data length] >= sizeof(sig) &&
+           memcmp([data bytes], sig, sizeof(sig)) == 0;
+}
+
+static bool cocoa_data_is_tiff(NSData *data)
+{
+    if (data == nil || [data length] < 4) {
+        return false;
+    }
+    const uint8_t *b = (const uint8_t *)[data bytes];
+    return (b[0] == 'I' && b[1] == 'I' && b[2] == 0x2a && b[3] == 0x00) ||
+           (b[0] == 'M' && b[1] == 'M' && b[2] == 0x00 && b[3] == 0x2a);
+}
+
+/* SPICE VD_AGENT_CLIPBOARD_IMAGE_BMP carries raw CF_DIB (without the 14-byte
+ * BITMAPFILEHEADER). Wrap into a standard BMP so NSBitmapImageRep decodes it. */
+static NSData *cocoa_dib_to_bmp_data(NSData *raw)
+{
+    if (raw == nil || [raw length] < 40) {
+        return nil;
+    }
+    const uint8_t *b = (const uint8_t *)[raw bytes];
+    if (b[0] == 'B' && b[1] == 'M') {
+        return [[raw retain] autorelease];
+    }
+
+    uint32_t bi_size = ldl_le_p(b);
+    if (bi_size < 40 || bi_size > [raw length]) {
+        return nil;
+    }
+    uint16_t bpp = lduw_le_p(b + 14);
+    uint32_t comp = ldl_le_p(b + 16);
+    uint32_t clr_used = ldl_le_p(b + 32);
+    uint32_t extra = 0;
+    if (clr_used > 0) {
+        extra = clr_used * 4u;
+    } else if (bpp <= 8 && bpp > 0) {
+        extra = (1u << bpp) * 4u;
+    } else if (comp == 3u /* BI_BITFIELDS */ && bi_size == 40u) {
+        extra = 12u;
+    }
+    uint32_t off_bits = 14u + bi_size + extra;
+    uint32_t file_size = 14u + (uint32_t)[raw length];
+    if (off_bits > file_size) {
+        off_bits = 14u + bi_size;
+    }
+
+    uint8_t hdr[14];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    stl_le_p(hdr + 2, file_size);
+    stl_le_p(hdr + 10, off_bits);
+
+    NSMutableData *out = [NSMutableData dataWithCapacity:file_size];
+    [out appendBytes:hdr length:sizeof(hdr)];
+    [out appendData:raw];
+    return out;
+}
+
+static NSData *cocoa_image_convert_to_png(NSData *src)
+{
+    if (src == nil || [src length] == 0) {
+        return nil;
+    }
+    if (cocoa_data_is_png(src)) {
+        return src;
+    }
+    NSData *decodable = src;
+    if (!cocoa_data_is_tiff(src)) {
+        NSData *bmp = cocoa_dib_to_bmp_data(src);
+        if (bmp != nil) {
+            decodable = bmp;
+        }
+    }
+    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:decodable];
+    if (!rep) {
+        return nil;
+    }
+    return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
+static NSData *cocoa_image_convert_to_tiff(NSData *src)
+{
+    if (src == nil || [src length] == 0) {
+        return nil;
+    }
+    if (cocoa_data_is_tiff(src)) {
+        return src;
+    }
+    NSData *decodable = src;
+    if (!cocoa_data_is_png(src)) {
+        NSData *bmp = cocoa_dib_to_bmp_data(src);
+        if (bmp != nil) {
+            decodable = bmp;
+        }
+    }
+    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:decodable];
+    if (!rep) {
+        return nil;
+    }
+    return [rep TIFFRepresentation];
+}
+
+/* Emit a universal Win32 CF_DIB (40-byte BITMAPINFOHEADER, 24-bit BI_RGB,
+ * bottom-up, 4-byte-aligned rows) rather than AppKit's BITMAPV5HEADER/top-down
+ * BMP so Win7/Win2022 vdagent-win, Paint, and PowerShell all accept it. */
+static NSData *cocoa_image_convert_to_dib(NSData *src)
+{
+    if (src == nil || [src length] == 0) {
+        return nil;
+    }
+    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:src];
+    if (!rep) {
+        return nil;
+    }
+    CGImageRef cg = [rep CGImage];
+    if (!cg) {
+        return nil;
+    }
+    size_t w = CGImageGetWidth(cg);
+    size_t h = CGImageGetHeight(cg);
+    if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+        return nil;
+    }
+
+    size_t src_bpr = w * 4;
+    uint8_t *bgra = (uint8_t *)g_try_malloc(src_bpr * h);
+    if (!bgra) {
+        return nil;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(
+        bgra, w, h, 8, src_bpr, cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        g_free(bgra);
+        return nil;
+    }
+    /* Composite onto opaque white so transparent PNGs paste cleanly in Win32 apps */
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h));
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
+    CGContextRelease(ctx);
+
+    size_t dst_stride = (w * 3 + 3u) & ~(size_t)3u;
+    size_t img_bytes = dst_stride * h;
+    size_t total = 40 + img_bytes;
+    if (total > 64 * 1024 * 1024) {
+        g_free(bgra);
+        return nil;
+    }
+
+    NSMutableData *out = [NSMutableData dataWithLength:total];
+    if (!out) {
+        g_free(bgra);
+        return nil;
+    }
+    uint8_t *dst = (uint8_t *)[out mutableBytes];
+    uint8_t *hdr = dst;
+    memset(hdr, 0, 40);
+    stl_le_p(hdr + 0, 40u);                 /* biSize = BITMAPINFOHEADER */
+    stl_le_p(hdr + 4, (uint32_t)w);         /* biWidth */
+    stl_le_p(hdr + 8, (uint32_t)h);         /* biHeight > 0 (bottom-up) */
+    stw_le_p(hdr + 12, 1u);                 /* biPlanes */
+    stw_le_p(hdr + 14, 24u);                /* biBitCount = 24-bit BGR */
+    stl_le_p(hdr + 16, 0u);                 /* biCompression = BI_RGB */
+    stl_le_p(hdr + 20, (uint32_t)img_bytes);/* biSizeImage */
+    stl_le_p(hdr + 24, 3780u);              /* biXPelsPerMeter (~96 DPI) */
+    stl_le_p(hdr + 28, 3780u);              /* biYPelsPerMeter (~96 DPI) */
+
+    uint8_t *pixels = dst + 40;
+    for (size_t y = 0; y < h; y++) {
+        const uint8_t *srow = bgra + (h - 1 - y) * src_bpr;
+        uint8_t *drow = pixels + y * dst_stride;
+        for (size_t x = 0; x < w; x++) {
+            drow[x * 3 + 0] = srow[x * 4 + 0]; /* B */
+            drow[x * 3 + 1] = srow[x * 4 + 1]; /* G */
+            drow[x * 3 + 2] = srow[x * 4 + 2]; /* R */
+        }
+    }
+    g_free(bgra);
+    return out;
+}
+
 @interface QemuCocoaPasteboardTypeOwner : NSObject<NSPasteboardTypeOwner>
 @end
 
@@ -1885,32 +2660,94 @@ static Notifier mouse_mode_change_notifier = {
 
 - (void)pasteboard:(NSPasteboard *)sender provideDataForType:(NSPasteboardType)type
 {
-    if (type != NSPasteboardTypeString) {
+    bool want_text = [type isEqualToString:NSPasteboardTypeString];
+    bool want_png = [type isEqualToString:NSPasteboardTypePNG];
+    bool want_tiff = [type isEqualToString:NSPasteboardTypeTIFF];
+    if (!want_text && !want_png && !want_tiff) {
         return;
     }
 
+    __block NSData *raw_data = nil;
+    __block QemuClipboardType chosen_type = QEMU_CLIPBOARD_TYPE_TEXT;
+
     with_bql(^{
+        if (!cbinfo) {
+            return;
+        }
         QemuClipboardInfo *info = qemu_clipboard_info_ref(cbinfo);
-        qemu_event_reset(&cbevent);
-        qemu_clipboard_request(info, QEMU_CLIPBOARD_TYPE_TEXT);
-
-        while (info == cbinfo &&
-               info->types[QEMU_CLIPBOARD_TYPE_TEXT].available &&
-               info->types[QEMU_CLIPBOARD_TYPE_TEXT].data == NULL) {
-            bql_unlock();
-            qemu_event_wait(&cbevent);
-            bql_lock();
+        bool have_src = false;
+        if (want_text) {
+            if (info->types[QEMU_CLIPBOARD_TYPE_TEXT].available) {
+                chosen_type = QEMU_CLIPBOARD_TYPE_TEXT;
+                have_src = true;
+            }
+        } else if (want_png) {
+            if (info->types[QEMU_CLIPBOARD_TYPE_IMAGE_PNG].available) {
+                chosen_type = QEMU_CLIPBOARD_TYPE_IMAGE_PNG;
+                have_src = true;
+            } else if (info->types[QEMU_CLIPBOARD_TYPE_IMAGE_TIFF].available) {
+                chosen_type = QEMU_CLIPBOARD_TYPE_IMAGE_TIFF;
+                have_src = true;
+            } else if (info->types[QEMU_CLIPBOARD_TYPE_IMAGE_BMP].available) {
+                chosen_type = QEMU_CLIPBOARD_TYPE_IMAGE_BMP;
+                have_src = true;
+            }
+        } else if (want_tiff) {
+            if (info->types[QEMU_CLIPBOARD_TYPE_IMAGE_TIFF].available) {
+                chosen_type = QEMU_CLIPBOARD_TYPE_IMAGE_TIFF;
+                have_src = true;
+            } else if (info->types[QEMU_CLIPBOARD_TYPE_IMAGE_PNG].available) {
+                chosen_type = QEMU_CLIPBOARD_TYPE_IMAGE_PNG;
+                have_src = true;
+            } else if (info->types[QEMU_CLIPBOARD_TYPE_IMAGE_BMP].available) {
+                chosen_type = QEMU_CLIPBOARD_TYPE_IMAGE_BMP;
+                have_src = true;
+            }
         }
 
-        if (info == cbinfo) {
-            NSData *data = [[NSData alloc] initWithBytes:info->types[QEMU_CLIPBOARD_TYPE_TEXT].data
-                                           length:info->types[QEMU_CLIPBOARD_TYPE_TEXT].size];
-            [sender setData:data forType:NSPasteboardTypeString];
-            [data release];
-        }
+        if (have_src) {
+            qemu_clipboard_request(info, chosen_type);
+            int64_t deadline = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 3000;
+            while (info == cbinfo &&
+                   info->types[chosen_type].available &&
+                   info->types[chosen_type].data == NULL) {
+                int64_t rem = deadline - qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+                if (rem <= 0) {
+                    break;
+                }
+                qemu_mutex_lock(&cblock);
+                bql_unlock();
+                qemu_cond_timedwait(&cbcond, &cblock, (int)MIN(rem, 500));
+                qemu_mutex_unlock(&cblock);
+                bql_lock();
+            }
 
+            if (info == cbinfo &&
+                info->types[chosen_type].data != NULL &&
+                info->types[chosen_type].size > 0) {
+                raw_data = [[NSData alloc] initWithBytes:info->types[chosen_type].data
+                                                  length:info->types[chosen_type].size];
+            }
+        }
         qemu_clipboard_info_unref(info);
     });
+
+    if (raw_data != nil) {
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSData *out = nil;
+        if (want_text) {
+            out = raw_data;
+        } else if (want_png) {
+            out = cocoa_image_convert_to_png(raw_data);
+        } else if (want_tiff) {
+            out = cocoa_image_convert_to_tiff(raw_data);
+        }
+        if (out != nil && [out length] > 0) {
+            [sender setData:out forType:type];
+        }
+        [pool release];
+        [raw_data release];
+    }
 }
 
 @end
@@ -1925,21 +2762,51 @@ static QemuClipboardPeer cbpeer = {
     .request = cocoa_clipboard_request
 };
 
+static void cocoa_clipboard_wake_waiters(void)
+{
+    qemu_mutex_lock(&cblock);
+    qemu_cond_broadcast(&cbcond);
+    qemu_mutex_unlock(&cblock);
+}
+
 static void cocoa_clipboard_update_info(QemuClipboardInfo *info)
 {
-    if (info->owner == &cbpeer || info->selection != QEMU_CLIPBOARD_SELECTION_CLIPBOARD) {
+    if (info->owner == &cbpeer ||
+        info->selection != QEMU_CLIPBOARD_SELECTION_CLIPBOARD) {
         return;
     }
 
     if (info != cbinfo) {
-        NSAutoreleasePool * pool = [[NSAutoreleasePool alloc] init];
+        bool has_text = info->types[QEMU_CLIPBOARD_TYPE_TEXT].available;
+        bool has_img = info->types[QEMU_CLIPBOARD_TYPE_IMAGE_PNG].available ||
+                       info->types[QEMU_CLIPBOARD_TYPE_IMAGE_TIFF].available ||
+                       info->types[QEMU_CLIPBOARD_TYPE_IMAGE_BMP].available;
         qemu_clipboard_info_unref(cbinfo);
         cbinfo = qemu_clipboard_info_ref(info);
-        cbchangecount = [[NSPasteboard generalPasteboard] declareTypes:@[NSPasteboardTypeString] owner:cbowner];
-        [pool release];
+        uint64_t expected_gen = qatomic_fetch_inc(&cocoa_cb_gen) + 1;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (qatomic_read(&cocoa_cb_gen) != expected_gen) {
+                return;
+            }
+            NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+            NSMutableArray<NSPasteboardType> *types = [NSMutableArray array];
+            if (has_text) {
+                [types addObject:NSPasteboardTypeString];
+            }
+            if (has_img) {
+                [types addObject:NSPasteboardTypePNG];
+                [types addObject:NSPasteboardTypeTIFF];
+            }
+            if ([types count] > 0 && cbowner != nil) {
+                cbchangecount = [[NSPasteboard generalPasteboard]
+                    declareTypes:types owner:cbowner];
+            }
+            [pool release];
+        });
     }
 
-    qemu_event_set(&cbevent);
+    cocoa_clipboard_wake_waiters();
 }
 
 static void cocoa_clipboard_notify(Notifier *notifier, void *data)
@@ -1959,21 +2826,132 @@ static void cocoa_clipboard_notify(Notifier *notifier, void *data)
 static void cocoa_clipboard_request(QemuClipboardInfo *info,
                                     QemuClipboardType type)
 {
-    NSAutoreleasePool *pool;
-    NSData *text;
+    qemu_clipboard_info_ref(info);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSData *payload = nil;
 
-    switch (type) {
-    case QEMU_CLIPBOARD_TYPE_TEXT:
-        pool = [[NSAutoreleasePool alloc] init];
-        text = [[NSPasteboard generalPasteboard] dataForType:NSPasteboardTypeString];
-        if (text) {
-            qemu_clipboard_set_data(&cbpeer, info, type,
-                                    [text length], [text bytes], true);
+        switch (type) {
+        case QEMU_CLIPBOARD_TYPE_TEXT:
+            payload = [pb dataForType:NSPasteboardTypeString];
+            break;
+        case QEMU_CLIPBOARD_TYPE_IMAGE_PNG: {
+            NSData *png = [pb dataForType:NSPasteboardTypePNG];
+            if (png && [png length] > 0) {
+                payload = png;
+            } else {
+                NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+                if (tiff && [tiff length] > 0) {
+                    payload = cocoa_image_convert_to_png(tiff);
+                }
+            }
+            break;
         }
+        case QEMU_CLIPBOARD_TYPE_IMAGE_TIFF: {
+            NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+            if (tiff && [tiff length] > 0) {
+                payload = tiff;
+            } else {
+                NSData *png = [pb dataForType:NSPasteboardTypePNG];
+                if (png && [png length] > 0) {
+                    payload = cocoa_image_convert_to_tiff(png);
+                }
+            }
+            break;
+        }
+        case QEMU_CLIPBOARD_TYPE_IMAGE_BMP: {
+            NSData *img = [pb dataForType:NSPasteboardTypePNG];
+            if (!img || [img length] == 0) {
+                img = [pb dataForType:NSPasteboardTypeTIFF];
+            }
+            if (img && [img length] > 0) {
+                payload = cocoa_image_convert_to_dib(img);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+
+        NSData *retained_payload = [payload retain];
         [pool release];
-        break;
-    default:
-        break;
+
+        with_bql(^{
+            if (retained_payload != nil && [retained_payload length] > 0) {
+                qemu_clipboard_set_data(&cbpeer, info, type,
+                                        (uint32_t)[retained_payload length],
+                                        [retained_payload bytes], true);
+            } else {
+                qemu_clipboard_set_data(&cbpeer, info, type, 0, NULL, true);
+            }
+            qemu_clipboard_info_unref(info);
+        });
+        [retained_payload release];
+    });
+}
+
+static void cocoa_clipboard_poll_main(void)
+{
+    qatomic_set(&cocoa_cb_poll_pending, false);
+    if (!allow_events) {
+        return;
+    }
+
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSInteger cc = [pb changeCount];
+    if (cc == cbchangecount) {
+        [pool release];
+        return;
+    }
+    cbchangecount = cc;
+    qatomic_inc(&cocoa_cb_gen);
+
+    bool has_text = [pb availableTypeFromArray:@[NSPasteboardTypeString]] != nil;
+    bool has_png = [pb availableTypeFromArray:@[NSPasteboardTypePNG]] != nil;
+    bool has_tiff = [pb availableTypeFromArray:@[NSPasteboardTypeTIFF]] != nil;
+    bool has_file_url = [pb availableTypeFromArray:@[NSPasteboardTypeFileURL]] != nil;
+    /* Avoid hijacking Finder file-copy icon TIFFs when a file URL was copied. */
+    bool has_image = has_png || (has_tiff && !has_file_url);
+    [pool release];
+
+    with_bql(^{
+        qemu_clipboard_info_unref(cbinfo);
+        cbinfo = qemu_clipboard_info_new(&cbpeer,
+                                         QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
+        if (has_text) {
+            cbinfo->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
+        }
+        if (has_image) {
+            cbinfo->types[QEMU_CLIPBOARD_TYPE_IMAGE_PNG].available = true;
+            cbinfo->types[QEMU_CLIPBOARD_TYPE_IMAGE_TIFF].available = true;
+            cbinfo->types[QEMU_CLIPBOARD_TYPE_IMAGE_BMP].available = true;
+        }
+        qemu_clipboard_update(cbinfo);
+        cocoa_clipboard_wake_waiters();
+    });
+}
+
+static void cocoa_clipboard_schedule_poll(void)
+{
+    if (!qatomic_xchg(&cocoa_cb_poll_pending, true)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            cocoa_clipboard_poll_main();
+        });
+    }
+}
+
+static void cocoa_iosurf_schedule_present(void)
+{
+    if (!qatomic_xchg(&cocoa_iosurf_present_pending, true)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (cocoaView != nil) {
+                [cocoaView presentIosurfaceForce:NO];
+            } else {
+                qatomic_set(&cocoa_iosurf_present_pending, false);
+            }
+        });
     }
 }
 
@@ -1992,7 +2970,7 @@ static int cocoa_main(void)
 static void cocoa_update(DisplayChangeListener *dcl,
                          int x, int y, int w, int h)
 {
-    if (cocoa_metal_active) {
+    if (cocoa_metal_active || qemu_metal_zc_is_active()) {
         return;
     }
     COCOA_DEBUG("qemu_cocoa: cocoa_update\n");
@@ -2024,25 +3002,17 @@ static void cocoa_switch(DisplayChangeListener *dcl,
 
 static void cocoa_refresh(DisplayChangeListener *dcl)
 {
-    NSAutoreleasePool * pool = [[NSAutoreleasePool alloc] init];
-
     COCOA_DEBUG("qemu_cocoa: cocoa_refresh\n");
     if (!cocoa_metal_active) {
         qemu_console_hw_update(dcl->con);
     }
 
-    if (cbchangecount != [[NSPasteboard generalPasteboard] changeCount]) {
-        qemu_clipboard_info_unref(cbinfo);
-        cbinfo = qemu_clipboard_info_new(&cbpeer, QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
-        if ([[NSPasteboard generalPasteboard] availableTypeFromArray:@[NSPasteboardTypeString]]) {
-            cbinfo->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
-        }
-        qemu_clipboard_update(cbinfo);
-        cbchangecount = [[NSPasteboard generalPasteboard] changeCount];
-        qemu_event_set(&cbevent);
+    if (!cocoa_metal_active &&
+        qemu_metal_zc_has_new_frame(qatomic_read(&cocoa_iosurf_last_seq_hint))) {
+        cocoa_iosurf_schedule_present();
     }
 
-    [pool release];
+    cocoa_clipboard_schedule_poll();
 }
 
 static void cocoa_metal_scanout(DisplayChangeListener *dcl, void *texture,
@@ -2109,7 +3079,7 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
     }
 
     if ((opts->u.cocoa.has_zoom_to_fit && opts->u.cocoa.zoom_to_fit) ||
-        g_strcmp0(getenv("VMVGA_DYNAMIC_RES"), "1") == 0) {
+        cocoa_dynamic_res_enabled()) {
         [cocoaView window].styleMask |= NSWindowStyleMaskResizable;
     }
 
@@ -2135,9 +3105,13 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
     [cocoaView notifyMouseModeChange];
     [cocoaView updateUIInfo];
 
-    qemu_event_init(&cbevent, false);
+    qemu_mutex_init(&cblock);
+    qemu_cond_init(&cbcond);
     cbowner = [[QemuCocoaPasteboardTypeOwner alloc] init];
     qemu_clipboard_peer_register(&cbpeer);
+
+    qemu_metal_zc_set_notify_cb(cocoa_iosurf_schedule_present);
+    qemu_metal_zc_set_frontend_ready(true);
 
     [pool release];
 
@@ -2154,12 +3128,17 @@ static void cocoa_display_cleanup(void)
         return;
     }
 
+    qemu_metal_zc_set_frontend_ready(false);
+    qemu_metal_zc_set_notify_cb(NULL);
+
     qemu_console_unregister_listener(&dcl);
     g_clear_pointer(&kbd, qkbd_state_free);
     qemu_remove_mouse_mode_change_notifier(&mouse_mode_change_notifier);
     qemu_clipboard_peer_unregister(&cbpeer);
     g_clear_pointer(&cbinfo, qemu_clipboard_info_unref);
-    qemu_event_destroy(&cbevent);
+    cocoa_clipboard_wake_waiters();
+    qemu_cond_destroy(&cbcond);
+    qemu_mutex_destroy(&cblock);
     [cbowner release];
     cbowner = nil;
 }

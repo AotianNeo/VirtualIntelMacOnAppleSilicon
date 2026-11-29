@@ -5631,6 +5631,9 @@ SDL_Renderer *sdl2_vmvga_primary_renderer(void);
 static inline bool vmsvga_render_sdl_ready(struct vmsvga_state_s *s)
 {
 #ifdef __APPLE__
+    if (qemu_metal_zc_frontend_ready()) {
+        return true;
+    }
     if (bql_locked()) {
         return sdl2_vmvga_primary_renderer() != NULL;
     }
@@ -11258,7 +11261,9 @@ static VMVGA_GFX_UPDATE_RET vmsvga_update_display(void *opaque)
         s->perf.prof2d_last_refresh_us = refresh_timer.start;
     }
 #ifdef __APPLE__
-    qatomic_set(&s->sdl_renderer_ready, sdl2_vmvga_primary_renderer() != NULL);
+    qatomic_set(&s->sdl_renderer_ready,
+                sdl2_vmvga_primary_renderer() != NULL ||
+                qemu_metal_zc_frontend_ready());
 #endif
     vmsvga_drain_pending_irq_bql(s);
     /* Metal tile-diff poll only locks its leaf mutex (never needs render_lock). */
@@ -12648,6 +12653,16 @@ static void vmsvga_screendump_sync_surface(DisplaySurface *surface)
 }
 #endif
 
+#ifdef __APPLE__
+static const QemuMetalZcOps vmsvga_metal_zc_ops = {
+    .is_active = vmsvga_metal_zc_is_active,
+    .has_new_frame = vmsvga_metal_zc_has_new_frame,
+    .acquire_mtl_texture = vmsvga_metal_zc_acquire_mtl_texture,
+    .record_present = vmsvga_metal_zc_record_present,
+    .set_notify_cb = vmsvga_metal_zc_set_notify_cb,
+};
+#endif
+
 static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
                         MemoryRegion *address_space, MemoryRegion *io)
 {
@@ -12656,6 +12671,7 @@ static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
     qemu_screendump_set_sync_surface_cb(vmsvga_screendump_sync_surface);
     sdl2_2d_set_iosurface_hooks(vmsvga_metal_zc_has_new_frame,
                                 vmsvga_metal_zc_present_sdl);
+    qemu_metal_zc_register_ops(&vmsvga_metal_zc_ops);
 #endif
 
     s->scratch_size = VMSVGA_SCRATCH_SIZE;

@@ -366,6 +366,7 @@ static int g_zc_ready_slot = -1;
 static uint64_t g_zc_generation = 1;
 static uint64_t g_zc_ready_seq;
 static bool g_zc_active;
+static VMSVGAMetalNotifyFn g_zc_notify_cb;
 
 /* Main-thread SDL OpenGL / Metal texture caches for zero-copy IOSurfaces. */
 typedef struct {
@@ -606,6 +607,7 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
 
         uint32_t slot_idx = chosen;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            VMSVGAMetalNotifyFn notify = NULL;
             (void)completed;
             pthread_mutex_lock(&g_zc_lock);
             g_zc_slots[slot_idx].in_flight = false;
@@ -614,8 +616,12 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
                 g_zc_ready_slot = (int)slot_idx;
                 g_zc_ready_seq++;
                 g_zc_active = true;
+                notify = g_zc_notify_cb;
             }
             pthread_mutex_unlock(&g_zc_lock);
+            if (notify != NULL) {
+                notify();
+            }
         }];
 
         [cb commit];
@@ -632,10 +638,64 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
 
 void vmsvga_metal_zc_deactivate(void)
 {
+    VMSVGAMetalNotifyFn notify = NULL;
     pthread_mutex_lock(&g_zc_lock);
+    bool was_active = g_zc_active;
     g_zc_generation++;
     g_zc_ready_slot = -1;
     g_zc_active = false;
+    if (was_active) {
+        notify = g_zc_notify_cb;
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+    if (notify != NULL) {
+        notify();
+    }
+}
+
+bool vmsvga_metal_zc_acquire_mtl_texture(int expected_w, int expected_h,
+                                         void **out_mtl_tex, uint32_t *out_w,
+                                         uint32_t *out_h, uint64_t *out_seq)
+{
+    if (out_mtl_tex == NULL) {
+        return false;
+    }
+    *out_mtl_tex = NULL;
+
+    bool ok = false;
+    pthread_mutex_lock(&g_zc_lock);
+    if (g_zc_active && g_zc_ready_slot >= 0) {
+        VMSVGAIoSlot *slot = &g_zc_slots[g_zc_ready_slot];
+        if (slot->mtl_tex != nil &&
+            (expected_w <= 0 || (int)slot->width == expected_w) &&
+            (expected_h <= 0 || (int)slot->height == expected_h)) {
+            *out_mtl_tex = (__bridge void *)[slot->mtl_tex retain];
+            if (out_w != NULL) {
+                *out_w = slot->width;
+            }
+            if (out_h != NULL) {
+                *out_h = slot->height;
+            }
+            if (out_seq != NULL) {
+                *out_seq = g_zc_ready_seq;
+            }
+            ok = true;
+        }
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+    return ok;
+}
+
+void vmsvga_metal_zc_record_present(uint64_t elapsed_us)
+{
+    g_stats.zc_presents++;
+    g_stats.zc_present_us += elapsed_us;
+}
+
+void vmsvga_metal_zc_set_notify_cb(VMSVGAMetalNotifyFn cb)
+{
+    pthread_mutex_lock(&g_zc_lock);
+    g_zc_notify_cb = cb;
     pthread_mutex_unlock(&g_zc_lock);
 }
 

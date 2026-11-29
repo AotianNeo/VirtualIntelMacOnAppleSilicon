@@ -1577,3 +1577,77 @@ bool qemu_vdagent_monitors_config_supported(void)
     }
     return qemu_vdagent_ops->monitors_config_supported();
 }
+
+static const QemuMetalZcOps *qemu_metal_zc_ops;
+static QemuMetalZcNotifyFn qemu_metal_zc_notify_cb;
+static bool qemu_metal_zc_frontend_is_ready;
+
+void qemu_metal_zc_register_ops(const QemuMetalZcOps *ops)
+{
+    QemuMetalZcNotifyFn cb;
+
+    qatomic_set(&qemu_metal_zc_ops, ops);
+    cb = qatomic_read(&qemu_metal_zc_notify_cb);
+    if (ops && ops->set_notify_cb && cb) {
+        ops->set_notify_cb(cb);
+    }
+}
+
+void qemu_metal_zc_set_frontend_ready(bool ready)
+{
+    qatomic_set(&qemu_metal_zc_frontend_is_ready, ready);
+}
+
+bool qemu_metal_zc_frontend_ready(void)
+{
+    return qatomic_read(&qemu_metal_zc_frontend_is_ready);
+}
+
+bool qemu_metal_zc_is_active(void)
+{
+    const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);
+    if (!ops || !ops->is_active) {
+        return false;
+    }
+    return ops->is_active();
+}
+
+bool qemu_metal_zc_has_new_frame(uint64_t last_presented_seq)
+{
+    const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);
+    if (!ops || !ops->has_new_frame) {
+        return false;
+    }
+    return ops->has_new_frame(last_presented_seq);
+}
+
+bool qemu_metal_zc_acquire_mtl_texture(int expected_w, int expected_h,
+                                       void **out_mtl_tex, uint32_t *out_w,
+                                       uint32_t *out_h, uint64_t *out_seq)
+{
+    const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);
+    if (!ops || !ops->acquire_mtl_texture) {
+        return false;
+    }
+    return ops->acquire_mtl_texture(expected_w, expected_h, out_mtl_tex,
+                                    out_w, out_h, out_seq);
+}
+
+void qemu_metal_zc_record_present(uint64_t elapsed_us)
+{
+    const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);
+    if (ops && ops->record_present) {
+        ops->record_present(elapsed_us);
+    }
+}
+
+void qemu_metal_zc_set_notify_cb(QemuMetalZcNotifyFn cb)
+{
+    const QemuMetalZcOps *ops;
+
+    qatomic_set(&qemu_metal_zc_notify_cb, cb);
+    ops = qatomic_read(&qemu_metal_zc_ops);
+    if (ops && ops->set_notify_cb) {
+        ops->set_notify_cb(cb);
+    }
+}
