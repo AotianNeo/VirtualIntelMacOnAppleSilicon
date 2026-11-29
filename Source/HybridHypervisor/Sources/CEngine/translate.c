@@ -489,13 +489,13 @@ static void map_insert(int view, u64 rip, u32 block) {
         }
     }
 }
-static void map_remove(int view, u64 rip) {
+static void map_remove_exact(int view, u64 rip, u32 block) {
     for (u32 h = map_hash(view, rip);; h = (h + 1) & (MAP_SIZE - 1)) {
         MapEntry *e = &block_map[h];
         if (!e->block)
             return;
-        if (e->block != ~0u && e->rip == rip && e->view == (u32)view) {
-            __atomic_store_n(&e->block, ~0u, __ATOMIC_RELAXED);
+        if (e->block == block && e->rip == rip && e->view == (u32)view) {
+            __atomic_store_n(&e->block, ~0u, __ATOMIC_RELEASE);
             return;
         }
     }
@@ -916,12 +916,17 @@ static inline bool frame_is_hot_smc(u64 frame) {
            (__atomic_load_n(&cfg.priv[OFF_PAGEINFO + (frame >> 12)], __ATOMIC_ACQUIRE) & PI_HOT_SMC) != 0;
 }
 
+static inline bool frame_allows_hot_smc(u64 frame, int cpl, bool compat) {
+    return cpl == 3 && !compat && frame_is_hot_smc(frame);
+}
+
 static bool frame_unprotected(u64 va, u64 *frame) {
     u64 gpa;
     if (ctx_ptr->vcpu_count < 2 || !fetch_walk(va, &gpa))
         return false;
     *frame = gpa & ~0xfffULL;
-    return !(__atomic_load_n(&cfg.priv[OFF_PAGEINFO + (gpa >> 12)], __ATOMIC_ACQUIRE) & (PI_CODE | PI_HOT_SMC));
+    u8 mask = (u8)(PI_CODE | ((tr_cpl == 3 && !tr_compat) ? PI_HOT_SMC : 0U));
+    return !(__atomic_load_n(&cfg.priv[OFF_PAGEINFO + (gpa >> 12)], __ATOMIC_ACQUIRE) & mask);
 }
 
 // ---- Liveness ----
@@ -1541,6 +1546,19 @@ static inline bool reuse_rejected(u32 reason) {
     return false;
 }
 
+static inline void smc_max_note_block(const HostBlock *hb, int f) {
+    if (!cfg.priv || hb->frame[f] == ~0ULL || hb->frame[f] >= cfg.ram_size)
+        return;
+    u32 fr = (u32)(hb->frame[f] >> 12);
+    u32 end = (f == 0 && hb->frame[1] == ~0ULL && hb->read_bytes > 0)
+                  ? ((u32)hb->read_off + (u32)hb->read_bytes)
+                  : 4096U;
+    u8 chunk = end >= 4080U ? 255U : (u8)((end + 15U) >> 4);
+    u8 *mc = &cfg.priv[OFF_SMC_MAX + fr];
+    if (chunk > __atomic_load_n(mc, __ATOMIC_RELAXED))
+        __atomic_store_n(mc, chunk, __ATOMIC_RELEASE);
+}
+
 static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     if (cfg.profile_invalidations)
         stats.reuse_attempts++;
@@ -1558,7 +1576,8 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     if (hb->compat != tr_compat) return reuse_rejected(TR_REUSE_COMPAT);
     if (!fetch_walk(rip, &gpa)) return reuse_rejected(TR_REUSE_FETCH);
     if ((gpa & ~0xfffULL) != hb->frame[0]) return reuse_rejected(TR_REUSE_FRAME);
-    if (frame_is_hot_smc(hb->frame[0])) return reuse_rejected(TR_REUSE_FRAME);
+    if (frame_is_hot_smc(hb->frame[0]) || (hb->frame[1] != ~0ULL && frame_is_hot_smc(hb->frame[1])))
+        return reuse_rejected(TR_REUSE_FRAME);
     if (hb->t2_has_loop && hb->t2_patch_word != hb->entry_word)
         return reuse_rejected(TR_REUSE_SMP_ENTRY);
     if (ctx_ptr->vcpu_count > 1 && hb->first_word != WORD_NOP) // only a nop can come back under a peer running it
@@ -1584,6 +1603,7 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
         *head = idx + 1;
         hb->on_frame = true;
     }
+    smc_max_note_block(hb, 0);
     if (!hb->on_page) {
         u32 *head = &page_head[page_slot(rip)];
         hb->next_on_page[0] = *head;
@@ -1611,15 +1631,7 @@ static void link_block(u32 idx) {
             u32 *head = &frame_head[fr];
             hb->next_on_frame[f] = *head;
             *head = idx + 1;
-            if (cfg.priv) {
-                u32 end = (f == 0 && hb->frame[1] == ~0ULL && hb->read_bytes > 0)
-                              ? ((u32)hb->read_off + (u32)hb->read_bytes)
-                              : 4096U;
-                u8 chunk = end >= 4080U ? 255U : (u8)((end + 15U) >> 4);
-                u8 *mc = &cfg.priv[OFF_SMC_MAX + fr];
-                if (chunk > __atomic_load_n(mc, __ATOMIC_RELAXED))
-                    __atomic_store_n(mc, chunk, __ATOMIC_RELEASE);
-            }
+            smc_max_note_block(hb, f);
         }
     }
     u32 *head = &page_head[page_slot(hb->rip)];
@@ -3508,6 +3520,8 @@ bool tr_translate_try_prepare_unlocked(int view, uint64_t cr3, int cpl, bool com
     u64 gpa0 = 0;
     ps->have_gpa0 = fetch_walk(rip, &gpa0);
     ps->frame0 = ps->have_gpa0 ? (gpa0 & ~0xfffULL) : ~0ULL;
+    if (ps->have_gpa0 && frame_allows_hot_smc(ps->frame0, cpl, compat))
+        return false; // resolve directly in 1 lock via tr_translate_fast -> do_translate (0 par retries)
     ps->frame1 = ~0ULL;
     ps->fgen0 = (ps->frame0 != ~0ULL)
                     ? __atomic_load_n(&tr_frame_inval_gen[(ps->frame0 >> 12) & (PAR_GEN_BUCKETS - 1U)], __ATOMIC_ACQUIRE)
@@ -3611,6 +3625,13 @@ bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t ri
     u64 gpa0 = 0;
     ps->have_gpa0 = fetch_walk(rip, &gpa0);
     ps->frame0 = ps->have_gpa0 ? (gpa0 & ~0xfffULL) : ~0ULL;
+    if (ps->have_gpa0 && frame_allows_hot_smc(ps->frame0, cpl, compat)) {
+        *out = do_translate(key, view, cr3, cpl, rip, single);
+        if ((key & KEY_DOMAIN) && cpl == 3 && !out->unprotected && !out->needs_flush)
+            stats.shared_blocks++;
+        out->key = key;
+        return true;
+    }
     ps->frame1 = ~0ULL;
     ps->fgen0 = (ps->frame0 != ~0ULL)
                     ? __atomic_load_n(&tr_frame_inval_gen[(ps->frame0 >> 12) & (PAR_GEN_BUCKETS - 1U)], __ATOMIC_ACQUIRE)
@@ -3657,7 +3678,7 @@ void tr_translate_prepare(void) {
     block_stats_reset(&ps->sdelta);
 
     // Hot-SMC anonymous JIT pages emit inline entry verification in do_translate and never touch AOT cache.
-    if (ps->have_gpa0 && frame_is_hot_smc(ps->frame0)) {
+    if (ps->have_gpa0 && frame_allows_hot_smc(ps->frame0, ps->cpl, ps->compat)) {
         ps->res_kind = PAR_RES_FALLBACK_LOCKED;
         ps->prep_ticks = mach_absolute_time() - prep_t0;
         return;
@@ -3759,6 +3780,9 @@ void tr_translate_prepare(void) {
         }
         if ((ps->key & KEY_USER_FRAME) == KEY_USER_FRAME && in->next > page + 4096 && count > 0)
             break;
+        if (count > 0 && in->next > page + 4096 && gpa1 != ~0ULL &&
+            frame_allows_hot_smc(gpa1 & ~0xfffULL, ps->cpl, ps->compat))
+            break;
         pc = in->next;
         count++;
         if (in->next > page + 4096 && count > 0) {
@@ -3770,6 +3794,12 @@ void tr_translate_prepare(void) {
             in->target >= ps->rip && in->target < in->rip)
             break;
     } while (count < MAX_INSNS && !insn_is_terminator(&list[count - 1]) && (pc & ~0xfffULL) == page);
+
+    if (ps->frame1 != ~0ULL && frame_allows_hot_smc(ps->frame1, ps->cpl, ps->compat)) {
+        ps->res_kind = PAR_RES_FALLBACK_LOCKED;
+        ps->prep_ticks = mach_absolute_time() - prep_t0;
+        return;
+    }
 
     tr_par_active = true;
     tr_par_block_start = ps->code;
@@ -3920,6 +3950,11 @@ int tr_translate_commit(TrResult *out) {
     }
     if (ps->frame1 != ~0ULL &&
         __atomic_load_n(&tr_frame_inval_gen[(ps->frame1 >> 12) & (PAR_GEN_BUCKETS - 1U)], __ATOMIC_ACQUIRE) != ps->fgen1) {
+        stats.par_retries++;
+        return 0;
+    }
+    if ((ps->frame0 != ~0ULL && frame_allows_hot_smc(ps->frame0, ps->cpl, ps->compat)) ||
+        (ps->frame1 != ~0ULL && frame_allows_hot_smc(ps->frame1, ps->cpl, ps->compat))) {
         stats.par_retries++;
         return 0;
     }
@@ -4300,7 +4335,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     u64 gpa0 = 0, gpa1 = ~0ULL;
     bool have_gpa0 = fetch_walk(rip, &gpa0);
     res.frames[0] = have_gpa0 ? (gpa0 & ~0xfffULL) : ~0ULL;
-    bool hot_smc = !single && have_gpa0 && frame_is_hot_smc(res.frames[0]);
+    bool hot_smc = !single && have_gpa0 && frame_allows_hot_smc(res.frames[0], cpl, tr_compat);
 
     // ---- Persistent AOT Cache Fast Path (single-page content hash lookup + ASLR relocation) ----
     u64 aot_page_hash = 0;
@@ -4471,7 +4506,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             compile_inputs_reject(TR_CI_UNSUPPORTED);
         if ((key & KEY_USER_FRAME) == KEY_USER_FRAME && in->next > page + 4096 && count > 0)
             break;
-        if (hot_smc && in->next > page + 4096 && count > 0)
+        if (count > 0 && in->next > page + 4096 &&
+            (hot_smc || (gpa1 != ~0ULL && frame_allows_hot_smc(gpa1 & ~0xfffULL, cpl, tr_compat))))
             break;
         pc = in->next;
         count++;
@@ -4495,6 +4531,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     } while (!single && count < MAX_INSNS && !insn_is_terminator(&list[count - 1]) && (pc & ~0xfffULL) == page);
 
     Insn *last = &list[count - 1];
+    bool hot_smc1 = !single && res.frames[1] != ~0ULL && frame_allows_hot_smc(res.frames[1], cpl, tr_compat);
+    bool any_hot_smc = hot_smc || hot_smc1;
     bool fallthrough_end = !(last->op == OP_JMP || last->op == OP_JMPI || last->op == OP_RET || last->op == OP_BAD ||
                              last->op == OP_UD || last->op == OP_IRET);
     block_insns = list;
@@ -4504,7 +4542,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     tr_ad_page = ~0ULL;
     tr_aes_mask = 0;
     u32 *start = tr_cc;
-    if (tr_aot_active && !single && !hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
+    if (tr_aot_active && !single && !any_hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
         tr_aot_block_start = start;
         aot_capture_begin(&tr_aot_cap);
     } else {
@@ -4513,7 +4551,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     u32 *tail = tr_cc;
     u32 *pcm_cursor_p = (cur_part == 0 && p0_ring_enabled) ? &p0_pcmap_used[alloc_slot] : &pc_map_used[cur_part];
     u32 map0 = *pcm_cursor_p;
-    if (native_dag && !single && !hot_smc && count > 0 && count < MAX_INSNS && res.frames[1] == ~0ULL) {
+    if (native_dag && !single && !any_hot_smc && count > 0 && count < MAX_INSNS && res.frames[1] == ~0ULL) {
         expand_forward_dag(list, &count, key, rip, page);
         insn_total = count;
         last = &list[count - 1];
@@ -4610,7 +4648,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     }
 
     int t2_head_i = -1;
-    if (!single && !hot_smc && (cpl == 3 || t2_eager_mode()) &&
+    if (!single && !any_hot_smc && (cpl == 3 || t2_eager_mode()) &&
         res.frames[1] == ~0ULL && res.frames[0] != ~0ULL && res.frames[0] < cfg.ram_size &&
         !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs) {
         t2_head_i = t2_find_clean_loop(list, count, tgt_idx, page);
@@ -4623,16 +4661,25 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     if (t2_head_i == 0)
         t2_patch_word = (u32)(start - cc_base);
     u32 *hot_smc_cbnz = NULL;
-    if (hot_smc) {
-        u32 span = count > 0 ? (u32)(list[count - 1].next - rip) : 0U;
-        if (res.frames[1] == ~0ULL && span > 0 && span <= 255U && ((rip & 0xfffULL) + span <= 4096ULL)) {
-            pc_map[*pcm_cursor_p].arm_word = 0;
-            pc_map[*pcm_cursor_p].rip_off = 0;
-            (*pcm_cursor_p)++;
-            hot_smc_cbnz = emit_hot_smc_check(rip, res.frames[0], span);
+    u32 *hot_smc_cbnz2 = NULL;
+    if (any_hot_smc && count > 0) {
+        // Never mutate `single` here: caller (Engine.swift) inserts into view hash whenever !caller_single,
+        // so hb->registered must stay consistent with caller's `single` to prevent stale WORD_DEAD hash entries.
+        u32 span = (u32)(list[count - 1].next - rip);
+        pc_map[*pcm_cursor_p].arm_word = 0;
+        pc_map[*pcm_cursor_p].rip_off = 0;
+        (*pcm_cursor_p)++;
+        if (res.frames[1] == ~0ULL) {
+            if (hot_smc && span > 0 && span <= 255U && ((rip & 0xfffULL) + span <= 4096ULL))
+                hot_smc_cbnz = emit_hot_smc_check(rip, res.frames[0], span);
         } else {
-            single = true;
-            cur_single = true;
+            // Single x86 instruction straddling a 4 KiB page boundary (span <= 15B): check each PI_HOT_SMC side.
+            u32 span0 = 4096U - (u32)(rip & 0xfffULL);
+            u32 span1 = span > span0 ? (span - span0) : 0U;
+            if (hot_smc && span0 > 0 && span0 <= 15U)
+                hot_smc_cbnz = emit_hot_smc_check(rip, res.frames[0], span0);
+            if (hot_smc1 && span1 > 0 && span1 <= 15U)
+                hot_smc_cbnz2 = emit_hot_smc_check(page + 4096ULL, res.frames[1], span1);
         }
     }
 
@@ -5254,8 +5301,11 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         fix(pic_sites[i].cbnz_site, 0, miss0);
         tr_aot_note_pic(pic_sites[i].add_site, meta_slot0, cold_add, (u8)(ways | (is_call ? 0x80U : 0U)));
     }
-    if (hot_smc_cbnz) {
-        fix(hot_smc_cbnz, 0, tr_cc);
+    if (hot_smc_cbnz || hot_smc_cbnz2) {
+        if (hot_smc_cbnz)
+            fix(hot_smc_cbnz, 0, tr_cc);
+        if (hot_smc_cbnz2)
+            fix(hot_smc_cbnz2, 0, tr_cc);
         svc(SVC_SMC_STALE);
         E((u32)rip);
         E((u32)(rip >> 32));
@@ -6610,7 +6660,7 @@ static void kill_block(u32 idx) {
         if (sample) {
             stats.invalidation_sampled_registered++;
             u64 began = mach_absolute_time();
-            map_remove((int)hb->view, hb->rip);
+            map_remove_exact((int)hb->view, hb->rip, idx + 1);
             stats.invalidation_map_unlink_ns += invalidation_ns(mach_absolute_time() - began);
             began = mach_absolute_time();
             if (hb->view & KEY_DOMAIN)
@@ -6619,7 +6669,7 @@ static void kill_block(u32 idx) {
                 hash_remove_profiled((int)hb->view, hb->rip);
             stats.invalidation_hash_fanout_ns += invalidation_ns(mach_absolute_time() - began);
         } else {
-            map_remove((int)hb->view, hb->rip);
+            map_remove_exact((int)hb->view, hb->rip, idx + 1);
             if (hb->view & KEY_DOMAIN)
                 invalidate_shared_hashes(idx, false);
             else
@@ -6680,18 +6730,31 @@ static void kill_block(u32 idx) {
 int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t arm_word) {
     if (len == 0xFFFFFFFFU) {
         // Single-block invalidation for SVC_SMC_STALE (arg0 = entry_rip, why = block key, arm_word = stale block's entry_word).
+        // Look up the exact trapping block by arm_word (block_at) rather than map_find so duplicate/shadowed live blocks
+        // at the same (key, rip) are always killed on first stale hit instead of looping SVC_SMC_STALE.
+        HostBlock *hb = (arm_word != ~0U) ? block_at(arm_word) : NULL;
+        if (hb && !hb->dead && hb->entry_word == arm_word && hb->rip == arg0 && hb->view == why) {
+            u32 idx = (u32)(hb - hblocks);
+            if (hb->frame[0] != ~0ULL && hb->frame[0] < cfg.ram_size)
+                __atomic_fetch_add(&tr_frame_inval_gen[(hb->frame[0] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
+            if (hb->frame[1] != ~0ULL && hb->frame[1] < cfg.ram_size)
+                __atomic_fetch_add(&tr_frame_inval_gen[(hb->frame[1] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
+            kill_block(idx);
+            stats.kill_calls[KILL_STORE]++;
+            stats.killed[KILL_STORE]++;
+            return 1;
+        }
         u32 hit = map_find((int)why, arg0);
-        if (hit && !hblocks[hit - 1].dead) {
-            HostBlock *hb = &hblocks[hit - 1];
-            // Only kill if block_map still points to the stale block (SMP peer may have already re-translated a fresh one).
-            if (arm_word == ~0U || hb->entry_word == arm_word) {
-                if (hb->frame[0] != ~0ULL && hb->frame[0] < cfg.ram_size)
-                    __atomic_fetch_add(&tr_frame_inval_gen[(hb->frame[0] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
-                kill_block(hit - 1);
-                stats.kill_calls[KILL_STORE]++;
-                stats.killed[KILL_STORE]++;
-                return 1;
-            }
+        if (hit && !hblocks[hit - 1].dead && (arm_word == ~0U || hblocks[hit - 1].entry_word == arm_word)) {
+            HostBlock *hm = &hblocks[hit - 1];
+            if (hm->frame[0] != ~0ULL && hm->frame[0] < cfg.ram_size)
+                __atomic_fetch_add(&tr_frame_inval_gen[(hm->frame[0] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
+            if (hm->frame[1] != ~0ULL && hm->frame[1] < cfg.ram_size)
+                __atomic_fetch_add(&tr_frame_inval_gen[(hm->frame[1] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
+            kill_block(hit - 1);
+            stats.kill_calls[KILL_STORE]++;
+            stats.killed[KILL_STORE]++;
+            return 1;
         }
         return 0;
     }

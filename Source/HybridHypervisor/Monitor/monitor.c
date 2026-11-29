@@ -2235,7 +2235,7 @@ again:;
     View *v = view_current();
     if (!single) {
         u64 hit = view_lookup(rip);
-        if (hit) {
+        if (hit && in_code_cache(hit, 4) && *(const u32 *)hit != (0xD4000001u | (SVC_DEAD << 5))) {
             if (site && kind)
                 link_here(site, kind, hit);
             return hit;
@@ -2324,7 +2324,14 @@ again:;
         if (!(fr & 1))
             continue;
         u64 gpa = fr & ~1ULL;
-        if (!(__atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE) & (PI_CODE | PI_HOT_SMC))) {
+        u8 cur_pi = __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE);
+        bool allow_hot = (c->cpl == 3 && !c->compat);
+        if (!allow_hot && (cur_pi & PI_HOT_SMC)) {
+            __atomic_fetch_and(&page_info[gpa >> 12], (u8)~PI_HOT_SMC, __ATOMIC_RELEASE);
+            smc_hits[gpa >> 12] = 0;
+            cur_pi &= (u8)~PI_HOT_SMC;
+        }
+        if (!(cur_pi & (PI_CODE | (allow_hot ? PI_HOT_SMC : 0u)))) {
             write_protect_frame(gpa); // then the mark: the translator reads a frame only once it sees that
             __atomic_fetch_or(&page_info[gpa >> 12], PI_CODE, __ATOMIC_RELEASE);
             newly_code = true;

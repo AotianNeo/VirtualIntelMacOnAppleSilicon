@@ -927,12 +927,14 @@ public final class Engine {
             c.pointee.req_r.1 = 0
             c.pointee.req_r.2 = result.frames.0 == ~0 ? 0 : result.frames.0 | 1
             c.pointee.req_r.3 = result.frames.1 == ~0 ? 0 : result.frames.1 | 1
-            if kind == SVC_LOOKUP_MISS {
-                // Only the source site went away on a flush. The new target can be looked up.
-                tr_hash_insert(view, rip, result.arm)
-            } else if !result.flushed && site != 0 {
-                if !cacheWasReset { tr_link(site, kind, result.arm, result.key) } // or the site is in the old cache
-                tr_hash_insert(view, rip, result.arm) // so the next site with this target links in the monitor
+            if !single {
+                if kind == SVC_LOOKUP_MISS {
+                    // Only the source site went away on a flush. The new target can be looked up.
+                    tr_hash_insert(view, rip, result.arm)
+                } else if !result.flushed && site != 0 {
+                    if !cacheWasReset { tr_link(site, kind, result.arm, result.key) } // or the site is in the old cache
+                    tr_hash_insert(view, rip, result.arm) // so the next site with this target links in the monitor
+                }
             }
             if needPost {
                 lockHeld = false
