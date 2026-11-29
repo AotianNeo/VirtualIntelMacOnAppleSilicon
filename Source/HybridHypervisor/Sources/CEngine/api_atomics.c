@@ -21,6 +21,17 @@ void engine_ctx_set_stop(void *ctx) { __atomic_store_n(&((EngineCtx *)ctx)->stop
 
 void engine_ctx_set_irq_line(void *ctx, bool level) { __atomic_store_n(&((EngineCtx *)ctx)->irq_line, level, __ATOMIC_RELEASE); }
 
+bool engine_ctx_has_fast_ipi(void *ctx) {
+    EngineCtx *c = ctx;
+    if (__atomic_load_n(&c->hybrid_fast_irr_prio, __ATOMIC_ACQUIRE) != 0)
+        return true;
+    for (int i = 0; i < 8; i++) {
+        if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE) != 0)
+            return true;
+    }
+    return false;
+}
+
 // Puts each frame of a written range that holds code or page tables on the monitor's list. True if there were any: the vCPU then needs a kick.
 bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint64_t gpa, uint64_t bytes) {
     EngineCtx *c = ctx;

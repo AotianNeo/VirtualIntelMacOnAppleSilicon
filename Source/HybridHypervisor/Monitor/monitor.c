@@ -3006,9 +3006,39 @@ static u32 apic_ppr(void) {
     return (tpr >> 4) >= (isr >> 4) ? tpr : (isr & 0xf0);
 }
 
+static inline bool apic_host_irr_any(void) {
+    for (int i = 0; i < 8; i++)
+        if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE))
+            return true;
+    return false;
+}
+
+static inline void hybrid_fast_irr_prio_raise(EngineCtx *tc, u32 prio) {
+    u32 cur = __atomic_load_n(&tc->hybrid_fast_irr_prio, __ATOMIC_RELAXED);
+    while (prio > cur) {
+        if (__atomic_compare_exchange_n(&tc->hybrid_fast_irr_prio, &cur, prio, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+            break;
+    }
+}
+
+static void hybrid_fast_irr_prio_recompute(void) {
+    u32 rem = apic_highest(c->apic_irr) & 0xf0u;
+    __atomic_store_n(&c->hybrid_fast_irr_prio, rem, __ATOMIC_SEQ_CST);
+    // Re-scan apic_host_irr after SEQ_CST store so a concurrent sender's post is never lost (Dekker pair).
+    for (int i = 7; i >= 0; i--) {
+        u32 bits = __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_SEQ_CST);
+        if (bits) {
+            u32 hi = ((u32)i * 32u + 31u - (u32)__builtin_clz(bits)) & 0xf0u;
+            if (hi > rem)
+                hybrid_fast_irr_prio_raise(c, hi);
+            break;
+        }
+    }
+}
+
 static void apic_merge_host(void) {
     for (int i = 0; i < 8; i++) {
-        if (c->apic_host_irr[i]) {
+        if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_RELAXED)) {
             u32 bits = __atomic_exchange_n(&c->apic_host_irr[i], 0, __ATOMIC_ACQ_REL);
             c->apic_irr[i] |= bits;
         }
@@ -3017,8 +3047,13 @@ static void apic_merge_host(void) {
 
 // The vector that may be delivered now, or 0.
 static u32 apic_ready_vector(void) {
-    if (!c->apic_enabled || !(c->apic_svr & 0x100))
-        return 0;
+    if (c->hybrid) {
+        if (!c->hybrid_apic_active)
+            return 0;
+    } else {
+        if (!c->apic_enabled || !(c->apic_svr & 0x100))
+            return 0;
+    }
     u32 v = apic_highest(c->apic_irr);
     if (!v || (v & 0xf0) <= (apic_ppr() & 0xf0))
         return 0;
@@ -3026,6 +3061,103 @@ static u32 apic_ready_vector(void) {
 }
 
 static inline void apic_set_irr(u32 vector) { c->apic_irr[vector / 32] |= 1u << (vector & 31); }
+
+// Hybrid lockless Fixed edge-triggered IPI fast path: posts directly into target EngineCtx.apic_host_irr
+// without acquiring QEMU BQL. HLT-polling targets wake in EL1 with 0 VM exits; running targets wake via
+// one lockless batched HC_IPI_KICK; off-engine TCG targets are drained cleanly via tcg_wake_mask.
+static bool hybrid_try_fast_icr(u32 hi, u32 lo) {
+    u32 mode = (lo >> 8) & 7u;
+    u32 trig = (lo >> 15) & 1u;
+    u32 vec = lo & 0xffu;
+    if (mode != 0 || trig != 0 || vec < 16u)
+        return false;
+    u32 ncpus = c0->vcpu_count;
+    if (ncpus == 0 || ncpus > MAX_VCPUS)
+        return false;
+    u32 my_cpu = cpu_index();
+    u32 shorthand = (lo >> 18) & 3u;
+    u32 dest_mode = (lo >> 11) & 1u;
+    u32 dest = hi >> 24;
+
+    // Require every vCPU to have initialized active xAPIC without VAPIC before bypassing QEMU apic.c.
+    for (u32 i = 0; i < ncpus; i++) {
+        EngineCtx *tc = (EngineCtx *)PRIV(OFF_CTX + (u64)i * CTX_SLOT);
+        if (!__atomic_load_n(&tc->hybrid_apic_active, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&tc->hybrid_apic_vapic, __ATOMIC_ACQUIRE) != 0)
+            return false;
+    }
+
+    u32 target_mask = 0;
+    if (shorthand == 1u) {
+        target_mask = 1u << my_cpu;
+    } else if (shorthand == 2u) {
+        target_mask = ncpus == 32u ? ~0u : ((1u << ncpus) - 1u);
+    } else if (shorthand == 3u) {
+        target_mask = (ncpus == 32u ? ~0u : ((1u << ncpus) - 1u)) & ~(1u << my_cpu);
+    } else if (dest_mode == 0u) {
+        if (dest == 0xffu) {
+            target_mask = ncpus == 32u ? ~0u : ((1u << ncpus) - 1u);
+        } else {
+            for (u32 i = 0; i < ncpus; i++) {
+                EngineCtx *tc = (EngineCtx *)PRIV(OFF_CTX + (u64)i * CTX_SLOT);
+                if (__atomic_load_n(&tc->hybrid_apic_id, __ATOMIC_RELAXED) == dest)
+                    target_mask |= 1u << i;
+            }
+        }
+    } else {
+        for (u32 i = 0; i < ncpus; i++) {
+            EngineCtx *tc = (EngineCtx *)PRIV(OFF_CTX + (u64)i * CTX_SLOT);
+            u32 dfr = __atomic_load_n(&tc->hybrid_apic_dfr, __ATOMIC_RELAXED);
+            u32 ldr = __atomic_load_n(&tc->hybrid_apic_ldr, __ATOMIC_RELAXED);
+            if (dfr == 0xfu) {
+                if (dest & ldr)
+                    target_mask |= 1u << i;
+            } else if (dfr == 0x0u) {
+                if (((dest & 0xf0u) == 0xf0u || (dest & 0xf0u) == (ldr & 0xf0u)) && (dest & ldr & 0x0fu))
+                    target_mask |= 1u << i;
+            } else {
+                return false;
+            }
+        }
+    }
+
+    u32 word = vec >> 5;
+    u32 bit = 1u << (vec & 31u);
+    u32 prio = vec & 0xf0u;
+    u32 kick_mask = 0;
+    u32 tcg_wake_mask = 0;
+
+    if (target_mask & (1u << my_cpu)) {
+        apic_set_irr(vec);
+        hybrid_fast_irr_prio_raise(c, prio);
+        c->stat_ipi_self++;
+        target_mask &= ~(1u << my_cpu);
+    }
+
+    while (target_mask) {
+        u32 i = (u32)__builtin_ctz(target_mask);
+        target_mask &= target_mask - 1u;
+        EngineCtx *tc = (EngineCtx *)PRIV(OFF_CTX + (u64)i * CTX_SLOT);
+        // Dekker pair with hvdbt_run exit (SEQ_CST hybrid_in_engine=0 -> drain) and SVC_HLT (SEQ_CST hybrid_hlt_polling=0 -> merge).
+        __atomic_fetch_or(&tc->apic_host_irr[word], bit, __ATOMIC_SEQ_CST);
+        hybrid_fast_irr_prio_raise(tc, prio);
+        if (!__atomic_load_n(&tc->hybrid_in_engine, __ATOMIC_SEQ_CST)) {
+            tcg_wake_mask |= 1u << i;
+        } else if (!__atomic_load_n(&tc->hybrid_hlt_polling, __ATOMIC_SEQ_CST)) {
+            kick_mask |= 1u << i;
+        }
+    }
+
+    if (kick_mask == 0 && tcg_wake_mask == 0) {
+        c->stat_fast_ipi_el1++;
+        return true;
+    }
+    c->stat_fast_ipi_kick++;
+    c->req_a[0] = kick_mask;
+    c->req_a[1] = tcg_wake_mask;
+    hostcall(HC_IPI_KICK);
+    return true;
+}
 
 static inline u64 apic_cnt(void) { return RSR(cntvct_el0); }
 // The APIC timer runs at 1 GHz before its divider, like the TSC here: 125/3 of the 24 MHz counter.
@@ -4314,8 +4446,10 @@ static void handle_data_abort(bool lower) {
                 c->apic_icr_hi = (u32)val;
             else {
                 c->apic_icr_lo = (u32)val & ~0x1000u; // delivery status always idle
-                c->req_a[0] = (u64)c->apic_icr_hi << 32 | (u32)val;
-                hostcall(HC_APIC_ICR);
+                if (!hybrid_try_fast_icr(c->apic_icr_hi, (u32)val)) {
+                    c->req_a[0] = (u64)c->apic_icr_hi << 32 | (u32)val;
+                    hostcall(HC_APIC_ICR);
+                }
             }
             c->stat_mmio_vm++;
         } else if (vapic_owns(w.gpa)) {
@@ -5056,8 +5190,13 @@ static void irq_deliver_now(u64 rip, u32 apic_vector) {
         vector = apic_vector;
         c->apic_irr[vector / 32] &= ~(1u << (vector & 31));
         c->apic_isr[vector / 32] |= 1u << (vector & 31);
-        if (c->apic_host_level[vector / 32] & (1u << (vector & 31)))
+        if (c->hybrid) {
+            c->apic_tmr[vector / 32] &= ~(1u << (vector & 31));
+            __atomic_store_n(&c->hybrid_eoi_pending, 1u, __ATOMIC_SEQ_CST);
+            hybrid_fast_irr_prio_recompute();
+        } else if (c->apic_host_level[vector / 32] & (1u << (vector & 31))) {
             c->apic_tmr[vector / 32] |= 1u << (vector & 31);
+        }
     } else {
         vector = c->irq_pending - 1;
         c->irq_pending = 0;
@@ -5185,8 +5324,11 @@ again:
         shadow_drop_all();
         mon_unlock();
     }
-    if (c->hybrid)
+    if (c->hybrid) {
         notes_drain();
+        if (apic_host_irr_any())
+            apic_merge_host();
+    }
     bool stop_now = c->stop_requested;
     u32 apic_vector = 0;
     bool if_open = c->rflags_sys & RF_IF;
@@ -5223,7 +5365,15 @@ again:
     // Do not dequeue an interrupt before a complete x86 boundary. In the
     // shadowed fallback case the pending vector must stay visible to TCG.
     bool can_acknowledge = !stop_now && if_open && found && exact && rip != c->irq_shadow_rip;
-    if (refresh_host_irq || (c->hybrid && can_acknowledge && !c->irq_pending && c->irq_line)) {
+    bool fast_beats_host = c->hybrid && apic_vector != 0 && !c->irq_pending &&
+        (!c->irq_line || (apic_vector & 0xf0u) >= __atomic_load_n(&c->apic_irr_prio, __ATOMIC_ACQUIRE));
+    if (fast_beats_host) {
+        if (refresh_host_irq) {
+            sync_host_irq(false); // drop HVF virtual IRQ line without BQL; fast-IPI delivers in EL1
+            refresh_host_irq = false;
+            stop_now = c->stop_requested;
+        }
+    } else if (refresh_host_irq || (c->hybrid && can_acknowledge && !c->irq_pending && c->irq_line)) {
         sync_host_irq(can_acknowledge);
         refresh_host_irq = false;
         stop_now = c->stop_requested;
@@ -5254,7 +5404,7 @@ again:
         if (rip != c->irq_shadow_rip) {
             if (!waiting || (!apic_vector && !c->irq_pending))
                 return;
-            irq_deliver_now(rip, apic_vector);
+            irq_deliver_now(rip, (c->hybrid && c->irq_pending) ? 0 : apic_vector);
             after_sync_progress = false;
             goto again;
         }
@@ -6069,8 +6219,10 @@ static bool hv_wrmsr(u32 m, u64 v) {
             c->apic_icr_hi = hi;
             c->apic_icr_lo = lo & ~0x1000u; // delivery status always idle
             if (c->hybrid) {
-                c->req_a[0] = ((u64)hi << 32) | lo;
-                hostcall(HC_APIC_ICR);
+                if (!hybrid_try_fast_icr(hi, lo)) {
+                    c->req_a[0] = ((u64)hi << 32) | lo;
+                    hostcall(HC_APIC_ICR);
+                }
             } else {
                 vapic_write(0x310, hi);
                 vapic_write(0x300, lo);
@@ -7326,9 +7478,23 @@ void mon_sync(void) {
                     // Waking through TCG and the host's condition variable costs tens of us, and threads that take turns across vCPUs do it each turn. So wait a
                     // little here first, as KVM's halt polling does: it costs an idle vCPU this long per hlt, and a stop still takes it straight to TCG.
                     if ((c->rflags_sys & RF_IF) && !c->irq_pending) {
-                        u64 until = RSR(cntvct_el0) + HLT_POLL_TICKS;
-                        while (!__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) && !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) && RSR(cntvct_el0) < until)
-                            __asm__ volatile("yield");
+                        apic_merge_host();
+                        if (!apic_ready_vector()) {
+                            __atomic_store_n(&c->hybrid_hlt_polling, 1u, __ATOMIC_SEQ_CST);
+                            u64 until = RSR(cntvct_el0) + HLT_POLL_TICKS;
+                            while (!apic_host_irr_any() &&
+                                   !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
+                                   !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) &&
+                                   RSR(cntvct_el0) < until)
+                                __asm__ volatile("yield");
+                            __atomic_store_n(&c->hybrid_hlt_polling, 0u, __ATOMIC_SEQ_CST);
+                            apic_merge_host();
+                        }
+                        if (apic_ready_vector()) {
+                            c->stat_hlt_polled++;
+                            c->elr = translate_here(next, 0, 0, false);
+                            break;
+                        }
                         if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
                             sync_host_irq(true); // HLT retires before accepting the wake interrupt
                             if (c->irq_pending)

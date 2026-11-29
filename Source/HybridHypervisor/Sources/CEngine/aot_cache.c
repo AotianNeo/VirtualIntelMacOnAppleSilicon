@@ -266,6 +266,7 @@ uint64_t aot_compute_abi_hash(uint64_t build_stamp) {
         (uint64_t)offsetof(EngineCtx, fp_top),
         (uint64_t)offsetof(EngineCtx, apic_tpr),
         (uint64_t)offsetof(EngineCtx, apic_irr_prio),
+        (uint64_t)offsetof(EngineCtx, hybrid_fast_irr_prio),
         (uint64_t)offsetof(EngineCtx, tsc_offset),
         (uint64_t)offsetof(EngineCtx, tsc_ns_offset),
         (uint64_t)offsetof(EngineCtx, tsc_num),

@@ -515,6 +515,13 @@ static void apic_set_irq(APICCommonState *s, int vector_num, int trigger_mode)
     apic_update_irq(s);
 }
 
+void apic_hvdbt_inject_edge_irq(APICCommonState *s, int vector_num)
+{
+    if (s && vector_num >= 16 && vector_num < 256) {
+        apic_set_irq(s, vector_num, 0);
+    }
+}
+
 static void apic_eoi(APICCommonState *s)
 {
     int isrv;

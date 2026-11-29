@@ -520,6 +520,10 @@ typedef struct vmsvga3d_surface_s {
         VMSVGA3D_SCREEN_TARGET_DAMAGE_RECTS];
     bool legacy_scanout_coverage_overflow;
     bool legacy_active;
+    /* Set to state->surface_write_epoch right after g_try_malloc0 allocation;
+     * allows WRITE_ZERO_SURFACE / HINT_ZERO_SURFACE to skip redundant page-
+     * faulting memset(0) when no surface-mutating command intervened. */
+    uint64_t fresh_zero_write_epoch;
     /* Diagnostic-only legacy presentation bookkeeping.  These fields are
      * touched only while the local debug trace gate is enabled. */
     uint64_t trace_vgpu9_write_count;
@@ -770,6 +774,7 @@ struct vmsvga3d_state_s {
     SVGAMobId gart_mobid;
     uint32_t gart_page_count;
     bool gart_enabled;
+    uint64_t surface_write_epoch;
     uint32_t active_legacy_context_id;
     uint32_t active_dx_context_id;
     uint32_t active_screen_target_sid;
@@ -938,22 +943,24 @@ static void vmsvga3d_surface_free(VMSVGA3DSurface *surface)
         return;
     }
 
-    have_d3d9_info = vmsvga3d_dxvk_surface_info(surface->dxvk_surface,
-                                                &d3d9_info);
-    fprintf(stderr,
-            "VMVGA-RESOURCE-LIFETIME destroy sid=%u format=%u "
-            "size=%ux%ux%u mips=%u bytes=%zu dxvk=%p bridge=%p "
-            "d3d9-info=%u resident=%u bounce=%u resource-type=%u\n",
-            surface->sid, surface->format,
-            surface->mip_count != 0 ? surface->mips[0].size.width : 0,
-            surface->mip_count != 0 ? surface->mips[0].size.height : 0,
-            surface->mip_count != 0 ? surface->mips[0].size.depth : 0,
-            surface->mip_count, surface->storage_bytes,
-            (void *)surface->dxvk_surface,
-            (void *)surface->present_d3d9_bridge,
-            have_d3d9_info, have_d3d9_info && d3d9_info.resident,
-            have_d3d9_info && d3d9_info.has_bounce,
-            have_d3d9_info ? d3d9_info.resource_type : 0);
+    if (VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D)) {
+        have_d3d9_info = vmsvga3d_dxvk_surface_info(surface->dxvk_surface,
+                                                   &d3d9_info);
+        fprintf(stderr,
+                "VMVGA-RESOURCE-LIFETIME destroy sid=%u format=%u "
+                "size=%ux%ux%u mips=%u bytes=%zu dxvk=%p bridge=%p "
+                "d3d9-info=%u resident=%u bounce=%u resource-type=%u\n",
+                surface->sid, surface->format,
+                surface->mip_count != 0 ? surface->mips[0].size.width : 0,
+                surface->mip_count != 0 ? surface->mips[0].size.height : 0,
+                surface->mip_count != 0 ? surface->mips[0].size.depth : 0,
+                surface->mip_count, surface->storage_bytes,
+                (void *)surface->dxvk_surface,
+                (void *)surface->present_d3d9_bridge,
+                have_d3d9_info, have_d3d9_info && d3d9_info.resident,
+                have_d3d9_info && d3d9_info.has_bounce,
+                have_d3d9_info ? d3d9_info.resource_type : 0);
+    }
 
     vmsvga3d_dxvk_surface_destroy(surface->present_d3d9_bridge);
     surface->present_d3d9_bridge = NULL;
@@ -2123,14 +2130,17 @@ static bool vmsvga3d_mob_read_cursor(struct vmsvga_state_s *s,
                                         NULL, data, size, false);
 }
 
-static bool vmsvga3d_mob_write(struct vmsvga_state_s *s, VMSVGA3DMob *mob,
-                               uint32_t offset, const void *data,
-                               uint32_t size)
+static bool vmsvga3d_mob_write_cursor(struct vmsvga_state_s *s,
+                                       VMSVGA3DMob *mob,
+                                       VMSVGA3DGBOCursor *cursor,
+                                       uint32_t offset, const void *data,
+                                       uint32_t size)
 {
     uint8_t *vram;
 
     if (mob == NULL ||
-        !vmsvga3d_gbo_write(s, &mob->gbo, offset, data, size)) {
+        !vmsvga3d_gbo_transfer_cursor(s, &mob->gbo, cursor, offset,
+                                      data, NULL, size, true)) {
         return false;
     }
     if (mob->gart_mapped_pages == 0 || size == 0) {
@@ -2180,6 +2190,13 @@ static bool vmsvga3d_mob_write(struct vmsvga_state_s *s, VMSVGA3DMob *mob,
         smp_wmb();
     }
     return true;
+}
+
+static bool vmsvga3d_mob_write(struct vmsvga_state_s *s, VMSVGA3DMob *mob,
+                               uint32_t offset, const void *data,
+                               uint32_t size)
+{
+    return vmsvga3d_mob_write_cursor(s, mob, NULL, offset, data, size);
 }
 
 static uint32_t vmsvga3d_gart_max_pages(const struct vmsvga_state_s *s)
@@ -4056,6 +4073,10 @@ static void vmsvga3d_surface_install(
     }
 
     vmsvga3d_surface_free(old_surface);
+    if (state->surface_write_epoch == 0) {
+        state->surface_write_epoch = 1;
+    }
+    surface->fresh_zero_write_epoch = state->surface_write_epoch;
     state->surfaces[sid] = surface;
     state->surface_bytes += surface->storage_bytes;
 
@@ -4257,6 +4278,10 @@ static void vmsvga2d_surface_commit(struct vmsvga_state_s *s,
 
     state->surface_bytes -= old_bytes;
     vmsvga3d_surface_free(old_surface);
+    if (state->surface_write_epoch == 0) {
+        state->surface_write_epoch = 1;
+    }
+    surface->fresh_zero_write_epoch = state->surface_write_epoch;
     state->surfaces[sid] = surface;
     state->surface_bytes += surface->storage_bytes;
 
@@ -15728,6 +15753,12 @@ static bool vmsvga3d_gb_zero_surface_live(struct vmsvga_state_s *s,
         d3d11_resident = false;
     }
 
+    bool skip_zero_memset =
+        surface->fresh_zero_write_epoch != 0 &&
+        surface->fresh_zero_write_epoch == s->svga3d->surface_write_epoch &&
+        !d3d9_resident && !d3d11_resident;
+    surface->fresh_zero_write_epoch = 0;
+
     for (subresource = 0; subresource < surface->mip_count; subresource++) {
         VMSVGA3DSurfaceImage *image = &surface->mips[subresource];
         SVGA3dBox box = {0};
@@ -15740,8 +15771,12 @@ static bool vmsvga3d_gb_zero_surface_live(struct vmsvga_state_s *s,
 
         /* WRITE_ZERO_SURFACE and HINT_ZERO_SURFACE both establish zero as the
          * current surface contents.  Keep the bound MOB untouched; a later
-         * explicit readback synchronizes guest backing in the normal GB path. */
-        memset(image->data, 0, image->data_size);
+         * explicit readback synchronizes guest backing in the normal GB path.
+         * When the surface was just allocated via g_try_malloc0 and no
+         * surface-mutating command intervened, avoid faulting all pages. */
+        if (!skip_zero_memset) {
+            memset(image->data, 0, image->data_size);
+        }
 
         if (d3d9_resident) {
             VMSVGA3DD3D9AccelResult result =
@@ -20740,6 +20775,21 @@ static bool vmsvga3d_fifo_command(struct vmsvga_state_s *s,
 
     if (!vmsvga3d_cmd_keeps_native_state(cmd)) {
         vmsvga3d_native_epoch++;
+    }
+    if (s != NULL && s->svga3d != NULL &&
+        cmd != SVGA_3D_CMD_DEFINE_GB_SURFACE &&
+        cmd != SVGA_3D_CMD_DEFINE_GB_SURFACE_V2 &&
+        cmd != SVGA_3D_CMD_DEFINE_GB_SURFACE_V3 &&
+        cmd != SVGA_3D_CMD_DEFINE_GB_SURFACE_V4 &&
+        cmd != SVGA_3D_CMD_DESTROY_GB_SURFACE &&
+        cmd != SVGA_3D_CMD_DEFINE_GB_MOB &&
+        cmd != SVGA_3D_CMD_DEFINE_GB_MOB64 &&
+        cmd != SVGA_3D_CMD_REDEFINE_GB_MOB64 &&
+        cmd != SVGA_3D_CMD_DESTROY_GB_MOB &&
+        cmd != SVGA_3D_CMD_BIND_GB_SURFACE &&
+        cmd != SVGA_3D_CMD_WRITE_ZERO_SURFACE &&
+        cmd != SVGA_3D_CMD_HINT_ZERO_SURFACE) {
+        s->svga3d->surface_write_epoch++;
     }
     if (info->handler != NULL) {
         int64_t t0 = g_get_monotonic_time();

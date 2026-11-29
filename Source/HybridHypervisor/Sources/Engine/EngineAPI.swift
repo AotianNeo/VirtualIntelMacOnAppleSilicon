@@ -35,6 +35,9 @@ final class CMachine: EngineMachine {
             fn(ops.opaque, buf.baseAddress!, port, UInt32(size), isWrite)
         }
     }
+    func apicFastIpiWake(_ tcgWakeMask: UInt32) {
+        ops.apic_fast_ipi_wake?(ops.opaque, tcgWakeMask)
+    }
     func syscall(_ state: UnsafeMutablePointer<EngineCtx>, engine: Engine) throws {
         throw EngineError.stop("syscall with no shim: the C API is the kernel model")
     }
@@ -208,6 +211,29 @@ public func engine_apic_eoi_ptrs(
     tmrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_tmr)!).assumingMemoryBound(to: UInt32.self)
     vapicOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_vapic)!).assumingMemoryBound(to: UInt32.self)
     eoiPendingOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_eoi_pending)!).assumingMemoryBound(to: UInt32.self)
+}
+
+@_cdecl("engine_apic_fast_ipi_ptrs")
+public func engine_apic_fast_ipi_ptrs(
+    _ h: OpaquePointer,
+    _ hostIrrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ irrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ fastIrrPrioOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ inEngineOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ apicActiveOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ apicIdOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ apicLdrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ apicDfrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>
+) {
+    let raw = UnsafeMutableRawPointer(handle(h).engine.ctx)
+    hostIrrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_host_irr)!).assumingMemoryBound(to: UInt32.self)
+    irrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_irr)!).assumingMemoryBound(to: UInt32.self)
+    fastIrrPrioOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_fast_irr_prio)!).assumingMemoryBound(to: UInt32.self)
+    inEngineOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_in_engine)!).assumingMemoryBound(to: UInt32.self)
+    apicActiveOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_active)!).assumingMemoryBound(to: UInt32.self)
+    apicIdOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_id)!).assumingMemoryBound(to: UInt32.self)
+    apicLdrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_ldr)!).assumingMemoryBound(to: UInt32.self)
+    apicDfrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_dfr)!).assumingMemoryBound(to: UInt32.self)
 }
 
 @_cdecl("engine_set_platform_msrs")

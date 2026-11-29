@@ -308,6 +308,7 @@ enum {
     HC_CODE_FETCH_RETRY, // a[0] ARM pc, a[1] x86 block entry or 0, a[2] this vCPU's retry count (only the first few are reported)
     HC_APIC_TPR, // a[0] new TPR (bits 7:4): hybrid mode fast-path for CR8/TPR writes without TCG fallback
     HC_VMPORT, // a[0] port (0x5658), a[1] size, a[2] is write; syncs RAX/RCX/RDX/RBX/RBP/RSI/RDI directly with QEMU vmport (r[1]=1 handled, r[0]=EAX)
+    HC_IPI_KICK, // a[0] bitmask of target vCPUs in engine needing batched hv_vcpus_exit (0 BQL); a[1] bitmask of targets off-engine needing TCG wake
 };
 
 // Stop reasons for HC_STOP.
@@ -535,6 +536,17 @@ typedef struct {
     uint32_t opt_hot_smc;
     // Tier-2 borrowed unused guest XMM save area (saved in Preheader, restored on exit or trap). Append-only.
     uint64_t t2_saved_xmm[T2_MAX_BORROW_XMM][2] __attribute__((aligned(16)));
+    // Hybrid lockless Fast-IPI state (Fixed edge-triggered IPIs bypass QEMU BQL). Append-only.
+    uint32_t hybrid_in_engine;       // 1 while inside engine_run(); cleared with SEQ_CST under BQL before draining IRR
+    uint32_t hybrid_hlt_polling;     // 1 while spinning inside EL1 SVC_HLT poll loop (0-VM-exit wake target)
+    uint32_t hybrid_apic_active;     // 1 when QEMU LAPIC is SW-enabled in xAPIC mode (no x2APIC)
+    uint32_t hybrid_apic_id;         // Mirrored QEMU apic->id (8-bit physical ID)
+    uint32_t hybrid_apic_ldr;        // Mirrored QEMU apic->log_dest (8-bit logical dest)
+    uint32_t hybrid_apic_dfr;        // Mirrored QEMU apic->dest_mode (0xf=flat, 0x0=cluster)
+    uint32_t hybrid_fast_irr_prio;   // Highest priority (vec & 0xf0) across fast-IPI apic_host_irr|apic_irr
+    uint32_t hybrid_fast_ipi_pad;
+    uint64_t stat_fast_ipi_el1;      // Fast IPIs delivered purely in EL1 with 0 VM exits
+    uint64_t stat_fast_ipi_kick;     // Fast IPIs delivered via lockless batched HC_IPI_KICK
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {

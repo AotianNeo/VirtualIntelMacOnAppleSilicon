@@ -5640,6 +5640,10 @@ static void emit_monitor_op(const Insn *in) {
             a.imm = __builtin_offsetof(EngineCtx, irq_line);
             ldst(1, 4, S1, a);
             logic_sh(0, 1, 0, S0, S0, S1, 0, 0);
+            movimm(S2, __builtin_offsetof(EngineCtx, hybrid_fast_irr_prio));
+            add_reg(1, 0, 0, S2, CTX, S2, 0);
+            E(0x88DFFC00u | (u32)S2 << 5 | (u32)S1); // ldar wS1, [xS2]
+            logic_sh(0, 1, 0, S0, S0, S1, 0, 0);
             u32 *quiet = tr_cc;
             cbz(0, 0, S0, 0);
             svc(SVC_STI);
@@ -5685,7 +5689,12 @@ static void emit_monitor_op(const Insn *in) {
                 movimm(S2, __builtin_offsetof(EngineCtx, apic_irr_prio));
                 add_reg(1, 0, 0, S2, CTX, S2, 0);
                 E(0x88DFFC00u | (u32)S2 << 5 | (u32)S0); // ldar wS0, [xS2]
-                add_reg(0, 1, 0, S3, S1, S0, 0); // sub wS3, new_tpr, irr_prio (bit 31 set iff new < irr)
+                add_reg(0, 1, 0, S3, S1, S0, 0); // sub wS3, new_tpr, qemu_irr_prio (bit 31 set iff new < qemu)
+                movimm(S2, __builtin_offsetof(EngineCtx, hybrid_fast_irr_prio));
+                add_reg(1, 0, 0, S2, CTX, S2, 0);
+                E(0x88DFFC00u | (u32)S2 << 5 | (u32)S0); // ldar wS0, [xS2]
+                add_reg(0, 1, 0, S0, S1, S0, 0); // sub wS0, new_tpr, fast_irr_prio (bit 31 set iff new < fast)
+                logic_sh(0, 1, 0, S3, S3, S0, 0, 0); // orr wS3, wS3, wS0 (preserves NZCV)
                 u32 *masked = tr_cc;
                 tbz(0, S3, 31, 0);
                 movimm(S0, 8);

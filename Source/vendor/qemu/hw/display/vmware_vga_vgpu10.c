@@ -13069,19 +13069,33 @@ static bool vmsvga3d_d3d10_readback_subresource_live(
     row_count = image->plane_size / image->pitch;
     depth_count = image->data_size / image->plane_size;
 
-    for (z = 0; z < depth_count; z++) {
-        for (y = 0; y < row_count; y++) {
-            uint64_t offset = (uint64_t)mob_layout.subresource_offset +
-                              (uint64_t)z * mob_layout.plane_size +
-                              (uint64_t)y * mob_layout.row_pitch;
-            const uint8_t *source = image->data +
-                                    (size_t)z * image->plane_size +
-                                    (size_t)y * image->pitch;
+    if (depth_count == 1 && mob_layout.row_pitch == image->pitch) {
+        uint64_t transfer_size = (uint64_t)row_count * image->pitch;
 
-            if (offset > UINT32_MAX ||
-                !vmsvga3d_mob_write(s, mob, (uint32_t)offset,
-                                    source, image->pitch)) {
-                return false;
+        if (transfer_size > UINT32_MAX ||
+            transfer_size > image->data_size ||
+            !vmsvga3d_mob_write(s, mob, mob_layout.subresource_offset,
+                                image->data, (uint32_t)transfer_size)) {
+            return false;
+        }
+    } else {
+        VMSVGA3DGBOCursor write_cursor = { 0 };
+
+        for (z = 0; z < depth_count; z++) {
+            for (y = 0; y < row_count; y++) {
+                uint64_t offset = (uint64_t)mob_layout.subresource_offset +
+                                  (uint64_t)z * mob_layout.plane_size +
+                                  (uint64_t)y * mob_layout.row_pitch;
+                const uint8_t *source = image->data +
+                                        (size_t)z * image->plane_size +
+                                        (size_t)y * image->pitch;
+
+                if (offset > UINT32_MAX ||
+                    !vmsvga3d_mob_write_cursor(s, mob, &write_cursor,
+                                               (uint32_t)offset, source,
+                                               image->pitch)) {
+                    return false;
+                }
             }
         }
     }

@@ -95,6 +95,7 @@ typedef struct {
 
 typedef struct {
     EngineHandle *engine;
+    CPUState *cs;
     bool in_engine;
     bool until_kernel; /* after a reset: firmware and boot loaders stay on TCG, as on a first boot */
     bool tcg_ran; /* normal TBs have been generated: engine writes may have made them stale, and nothing tells TCG */
@@ -116,6 +117,9 @@ typedef struct {
     bool dump_done;
     /* Per-vCPU shared pointers into EngineCtx for EL1 deferred edge-EOI sync. */
     uint32_t *eoi_isr, *eoi_tmr, *eoi_vapic, *eoi_pending;
+    /* Per-vCPU shared pointers into EngineCtx for lockless Fast-IPI delivery. */
+    uint32_t *fast_host_irr, *fast_irr, *fast_irr_prio, *fast_in_engine;
+    uint32_t *fast_apic_active, *fast_apic_id, *fast_apic_ldr, *fast_apic_dfr;
 } HvCpu;
 
 static HvCpu hv_cpus[HVDBT_MAX_CPUS];
@@ -123,7 +127,7 @@ static HvCpu hv_cpus[HVDBT_MAX_CPUS];
 
 static void hvdbt_dump_kernel(CPUState *cs, const char *path);
 
-/* Flush any EL1-deferred edge-triggered LAPIC EOIs into QEMU's APICCommonState->isr before QEMU reads/mutates APIC. */
+/* Flush any EL1-deferred edge-triggered LAPIC ISR changes (fast-IPI accept or fast-EOI clear) into QEMU's APIC. */
 static inline void hvdbt_sync_eoi_to_apic(CPUState *cs)
 {
     HvCpu *cpu = HV(cs);
@@ -133,7 +137,7 @@ static inline void hvdbt_sync_eoi_to_apic(CPUState *cs)
     APICCommonState *apic = X86_CPU(cs)->apic_state;
     if (apic) {
         for (int i = 0; i < 8; i++) {
-            apic->isr[i] &= cpu->eoi_isr[i];
+            apic->isr[i] = cpu->eoi_isr[i];
         }
     }
     qatomic_set(cpu->eoi_pending, 0);
@@ -152,6 +156,67 @@ static inline void hvdbt_mirror_apic_to_ctx(CPUState *cs)
     }
     qatomic_set(cpu->eoi_vapic, apic->vapic_paddr != 0 ? 1u : 0u);
     qatomic_set(cpu->eoi_pending, 0);
+    if (cpu->fast_apic_active) {
+        bool active = (apic->apicbase & MSR_IA32_APICBASE_ENABLE) &&
+                      !(apic->apicbase & MSR_IA32_APICBASE_EXTD) &&
+                      (apic->spurious_vec & APIC_SV_ENABLE);
+        qatomic_set(cpu->fast_apic_id, apic->id);
+        qatomic_set(cpu->fast_apic_ldr, apic->log_dest);
+        qatomic_set(cpu->fast_apic_dfr, apic->dest_mode);
+        __atomic_store_n(cpu->fast_apic_active, active ? 1u : 0u, __ATOMIC_RELEASE);
+    }
+}
+
+/* Recompute fast_irr_prio after draining apic_host_irr/apic_irr (Dekker-safe with concurrent EL1 senders). */
+static void hvdbt_fast_irr_prio_recompute_host(HvCpu *cpu)
+{
+    if (!cpu->fast_irr_prio || !cpu->fast_host_irr) {
+        return;
+    }
+    __atomic_store_n(cpu->fast_irr_prio, 0u, __ATOMIC_SEQ_CST);
+    for (int i = 7; i >= 0; i--) {
+        uint32_t bits = __atomic_load_n(&cpu->fast_host_irr[i], __ATOMIC_SEQ_CST);
+        if (bits) {
+            uint32_t prio = ((uint32_t)i * 32u + 31u - (uint32_t)clz32(bits)) & 0xf0u;
+            uint32_t cur = __atomic_load_n(cpu->fast_irr_prio, __ATOMIC_RELAXED);
+            while (prio > cur) {
+                if (__atomic_compare_exchange_n(cpu->fast_irr_prio, &cur, prio, true,
+                                                __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    break;
+                }
+            }
+            break;
+        }
+    }
+}
+
+/* Under BQL with target vCPU off-engine (in_engine == false): drain unconsumed fast-IPI IRR into QEMU APIC. */
+static void hvdbt_drain_fast_ipi_to_apic(CPUState *cs, bool include_local_irr)
+{
+    HvCpu *cpu = HV(cs);
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
+    if (!apic || !cpu->fast_host_irr || !cpu->fast_irr) {
+        return;
+    }
+    bool drained = false;
+    for (int i = 0; i < 8; i++) {
+        uint32_t bits = __atomic_exchange_n(&cpu->fast_host_irr[i], 0u, __ATOMIC_SEQ_CST);
+        if (include_local_irr) {
+            bits |= __atomic_exchange_n(&cpu->fast_irr[i], 0u, __ATOMIC_SEQ_CST);
+        }
+        while (bits) {
+            int b = ctz32(bits);
+            bits &= bits - 1u;
+            int vec = i * 32 + b;
+            if (vec >= 16) {
+                apic_hvdbt_inject_edge_irq(apic, vec);
+                drained = true;
+            }
+        }
+    }
+    if (drained || include_local_irr) {
+        hvdbt_fast_irr_prio_recompute_host(cpu);
+    }
 }
 
 static void hvdbt_hpet_invalidate(void)
@@ -651,6 +716,34 @@ static void hvdbt_apic_tpr(void *opaque, uint8_t tpr)
     bql_unlock();
 }
 
+static void hvdbt_apic_fast_ipi_wake(void *opaque, uint32_t tcg_wake_mask)
+{
+    (void)opaque;
+    if (!tcg_wake_mask) {
+        return;
+    }
+    bql_lock();
+    uint32_t m = tcg_wake_mask;
+    while (m) {
+        int idx = ctz32(m);
+        m &= m - 1u;
+        if (idx >= HVDBT_MAX_CPUS) {
+            break;
+        }
+        HvCpu *t = &hv_cpus[idx];
+        if (!t->cs || !t->engine) {
+            continue;
+        }
+        if (!qatomic_read(&t->in_engine)) {
+            hvdbt_drain_fast_ipi_to_apic(t->cs, false);
+        } else {
+            /* Target re-entered HVDBT before we took BQL; wake it in EL1 to merge apic_host_irr. */
+            engine_kick(t->engine);
+        }
+    }
+    bql_unlock();
+}
+
 /* VMware backdoor (0x5658) fast path: syncs [RAX, RCX, RDX, RBX, RBP, RSI, RDI] directly with QEMU vmport
  * without leaving HVDBT for a TCG fallback or TLB flush. Permits Ring-3 calls (vm3dum64.dll / guest agents)
  * whenever the QEMU vmport device is realized, matching aero-on-apple-silicon's helper_check_io() semantics. */
@@ -859,6 +952,7 @@ static void hvdbt_get_state(CPUState *cs)
     EngineX86State s;
 
     hvdbt_sync_eoi_to_apic(cs);
+    hvdbt_drain_fast_ipi_to_apic(cs, true);
     engine_get_state(HV(cs)->engine, &s);
     memcpy(env->regs, s.gpr, sizeof s.gpr);
     if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
@@ -1055,6 +1149,7 @@ static void hvdbt_set_ops(EngineMachineOps *ops, CPUState *cs)
         .apic_icr = hvdbt_apic_icr,
         .apic_tpr = hvdbt_apic_tpr,
         .vmport = hvdbt_vmport,
+        .apic_fast_ipi_wake = hvdbt_apic_fast_ipi_wake,
     };
 }
 
@@ -1109,6 +1204,21 @@ static void hvdbt_reset(void *opaque)
         memset(hv_cpus[i].fallback_hist, 0, sizeof(hv_cpus[i].fallback_hist));
         hv_cpus[i].fallback_hist_next = 0;
         hv_cpus[i].transition_guard = false;
+        if (hv_cpus[i].fast_in_engine) {
+            __atomic_store_n(hv_cpus[i].fast_in_engine, 0u, __ATOMIC_SEQ_CST);
+        }
+        if (hv_cpus[i].fast_apic_active) {
+            __atomic_store_n(hv_cpus[i].fast_apic_active, 0u, __ATOMIC_SEQ_CST);
+        }
+        if (hv_cpus[i].fast_irr_prio) {
+            __atomic_store_n(hv_cpus[i].fast_irr_prio, 0u, __ATOMIC_SEQ_CST);
+        }
+        if (hv_cpus[i].fast_host_irr) {
+            memset(hv_cpus[i].fast_host_irr, 0, 8 * sizeof(uint32_t));
+        }
+        if (hv_cpus[i].fast_irr) {
+            memset(hv_cpus[i].fast_irr, 0, 8 * sizeof(uint32_t));
+        }
     }
 }
 
@@ -1602,9 +1712,17 @@ static void hvdbt_run(CPUState *cs)
         qatomic_set(apic->hvdbt_irr_prio, irrv >= 0 ? (uint32_t)(irrv & 0xf0) : 0);
         qatomic_set(apic->hvdbt_tpr, apic->tpr & 0xf0);
     }
+    cpu->cs = cs;
     if (!cpu->eoi_isr) {
         engine_apic_eoi_ptrs(cpu->engine, &cpu->eoi_isr, &cpu->eoi_tmr,
                              &cpu->eoi_vapic, &cpu->eoi_pending);
+    }
+    if (!cpu->fast_host_irr) {
+        engine_apic_fast_ipi_ptrs(cpu->engine,
+                                  &cpu->fast_host_irr, &cpu->fast_irr,
+                                  &cpu->fast_irr_prio, &cpu->fast_in_engine,
+                                  &cpu->fast_apic_active, &cpu->fast_apic_id,
+                                  &cpu->fast_apic_ldr, &cpu->fast_apic_dfr);
     }
     if (cpu->tcg_ran) { /* the flush runs from the work queue, then the TB miss brings control back. It is exclusive: with several vCPUs, it stops the others at a boundary */
         cpu->tcg_ran = false;
@@ -1624,6 +1742,7 @@ static void hvdbt_run(CPUState *cs)
     cpu->transition_guard = false;
     hvdbt_put_state(cs);
     engine_set_irq_line(cpu->engine, cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL));
+    __atomic_store_n(cpu->fast_in_engine, 1u, __ATOMIC_SEQ_CST);
 
     /*
      * Between these, start_exclusive waits for this vCPU as for one running TBs: an atomic step or a TB flush elsewhere finds it stopped at a boundary. It kicks it, and the kick
@@ -1634,7 +1753,8 @@ static void hvdbt_run(CPUState *cs)
     result = engine_run(cpu->engine);
     cpu_exec_end(cs);
     bql_lock();
-    qatomic_set(&cpu->in_engine, false);
+    __atomic_store_n(cpu->fast_in_engine, 0u, __ATOMIC_SEQ_CST);
+    qatomic_set_mb(&cpu->in_engine, false);
     hvdbt_get_state(cs);
 
     switch (result) {

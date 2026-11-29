@@ -24,6 +24,8 @@ public protocol EngineMachine: AnyObject {
     func apicTPR(_ tpr: UInt8)
     /// Hybrid: VMware backdoor (0x5658) syncing [RAX,RCX,RDX,RBX,RBP,RSI,RDI] directly with QEMU vmport.
     func vmport(regs: inout [UInt64], port: UInt16, size: Int, isWrite: Bool) -> Bool
+    /// Hybrid: wake off-engine (TCG HLT) target vCPUs after EL1 posted lockless fast-IPI bits.
+    func apicFastIpiWake(_ tcgWakeMask: UInt32)
     /// True when an interrupt wants delivering; the engine then raises the guest's IRQ line on the vCPU thread.
     func hasInterruptWaiting() -> Bool
     /// End this run at a host-visible boundary, including a completed HLT.
@@ -37,6 +39,7 @@ extension EngineMachine {
     public var shouldStopRun: Bool { false }
     public func apicTPR(_ tpr: UInt8) {}
     public func vmport(regs: inout [UInt64], port: UInt16, size: Int, isWrite: Bool) -> Bool { false }
+    public func apicFastIpiWake(_ tcgWakeMask: UInt32) {}
 }
 
 public struct EngineOptions {
@@ -69,8 +72,30 @@ final class CodeCacheGate: @unchecked Sendable {
     var flushing = false
     var flushGeneration: UInt64 = 0
     var engines: [Engine] = []
+    /// Lock-free vCPU handle table indexed by cpuIndex (0..<kMaxVcpus), written once at vCPU setup before any IPI targets it.
+    let vcpuHandles = UnsafeMutablePointer<hv_vcpu_t>.allocate(capacity: Int(kMaxVcpus))
+    let vcpuRegistered = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(kMaxVcpus))
     var lastBackendPath = ""
     var lastBackendCheckTicks: UInt64 = 0
+
+    init() {
+        vcpuHandles.initialize(repeating: 0, count: Int(kMaxVcpus))
+        vcpuRegistered.initialize(repeating: 0, count: Int(kMaxVcpus))
+    }
+
+    deinit {
+        vcpuHandles.deallocate()
+        vcpuRegistered.deallocate()
+    }
+
+    func registerVCPU(_ index: UInt32, handle: hv_vcpu_t) {
+        let i = Int(index)
+        guard i < Int(kMaxVcpus) else { return }
+        condition.lock()
+        vcpuHandles[i] = handle
+        vcpuRegistered[i] = 1
+        condition.unlock()
+    }
 
     func enter() {
         condition.lock()
@@ -250,6 +275,7 @@ public final class Engine {
             startProfilerHostThread()
         }
         try setUpVCPU()
+        gate.registerVCPU(cpuIndex, handle: vcpu)
     }
 
     deinit {
@@ -273,6 +299,7 @@ public final class Engine {
         ctx = (priv + Int(kOffCtx + UInt64(index) * kCtxSlot)).bindMemory(to: EngineCtx.self, capacity: 1)
         profPending.initialize(to: 0)
         try setUpVCPU()
+        gate.registerVCPU(cpuIndex, handle: vcpu)
         // One clock: the TSC and the APIC timer read this counter on every vCPU.
         vtimerOffset = first.vtimerOffset
         try hvCheck("set vtimer offset") { hv_vcpu_set_vtimer_offset(vcpu, vtimerOffset) }
@@ -725,11 +752,12 @@ public final class Engine {
                     hv_vcpu_get_reg(vcpu, HV_REG_LR, &lrAtKick)
                 }
                 if options.hybrid {
+                    let hasFastIpi = engine_ctx_has_fast_ipi(ctx)
                     let line = machine?.hasInterruptWaiting() ?? false
                     engine_ctx_set_irq_line(ctx, line)
                     let ifOpen = (ctx.pointee.rflags_sys & 0x200) != 0
                     let fc = firstContext.pointee
-                    if (line && ifOpen) || ctx.pointee.stop_requested != 0 || ctx.pointee.direct_flush != 0 ||
+                    if ((line || hasFastIpi) && ifOpen) || ctx.pointee.stop_requested != 0 || ctx.pointee.direct_flush != 0 ||
                         (ctx.pointee.irq_pending != 0 && ifOpen) ||
                         fc.note_head != fc.note_tail || fc.note_overflow != 0 {
                         irqLine = true
@@ -1060,6 +1088,37 @@ public final class Engine {
                 c.pointee.req_r.1 = 1
             } else {
                 c.pointee.req_r.1 = 0
+            }
+        case Int(HC_IPI_KICK):
+            let kickMask = UInt32(truncatingIfNeeded: c.pointee.req_a.0)
+            let tcgWakeMask = UInt32(truncatingIfNeeded: c.pointee.req_a.1)
+            if kickMask != 0 {
+                // Single lockless batched hv_vcpus_exit across all running in-engine target vCPUs (ZERO BQL!).
+                var handles: (
+                    hv_vcpu_t, hv_vcpu_t, hv_vcpu_t, hv_vcpu_t,
+                    hv_vcpu_t, hv_vcpu_t, hv_vcpu_t, hv_vcpu_t,
+                    hv_vcpu_t, hv_vcpu_t, hv_vcpu_t, hv_vcpu_t,
+                    hv_vcpu_t, hv_vcpu_t, hv_vcpu_t, hv_vcpu_t
+                ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                withUnsafeMutableBytes(of: &handles) { raw in
+                    let buf = raw.bindMemory(to: hv_vcpu_t.self)
+                    var count = 0
+                    var m = kickMask
+                    while m != 0 {
+                        let idx = m.trailingZeroBitCount
+                        m &= m &- 1
+                        if idx < Int(kMaxVcpus) && gate.vcpuRegistered[idx] != 0 {
+                            buf[count] = gate.vcpuHandles[idx]
+                            count += 1
+                        }
+                    }
+                    if count > 0 {
+                        hv_vcpus_exit(buf.baseAddress!, UInt32(count))
+                    }
+                }
+            }
+            if tcgWakeMask != 0 {
+                machine?.apicFastIpiWake(tcgWakeMask)
             }
         case Int(HC_BOUNDARY):
             if !options.hybrid && severalVCPUs && machine?.shouldStopRun != true { // a cache reset keeps this vCPU in the monitor; an explicit machine stop does not

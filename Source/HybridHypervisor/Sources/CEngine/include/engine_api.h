@@ -38,6 +38,8 @@ typedef struct {
     // Hybrid: VMware backdoor (0x5658) fast-path syncing [RAX,RCX,RDX,RBX,RBP,RSI,RDI] directly with QEMU vmport.
     // Returns false if no vmport device is present so the monitor can fall back to TCG IOPB/#GP checks.
     bool (*vmport)(void *opaque, uint64_t regs[7], uint16_t port, unsigned size, bool is_write);
+    // Hybrid: wake off-engine (TCG HLT) targets whose fast-IPI IRR bits were posted locklessly by EL1.
+    void (*apic_fast_ipi_wake)(void *opaque, uint32_t tcg_wake_mask);
 } EngineMachineOps;
 
 typedef struct {
@@ -140,6 +142,12 @@ void engine_apic_shared_ptrs(EngineHandle *engine, uint32_t **tpr_out, uint32_t 
 // for EL1 deferred edge-EOI synced on host/QEMU APIC access.
 void engine_apic_eoi_ptrs(EngineHandle *engine, uint32_t **isr_out, uint32_t **tmr_out,
                           uint32_t **vapic_out, uint32_t **eoi_pending_out);
+// Hybrid: shared pointers for lockless Fixed edge-triggered Fast-IPI delivery and TCG handoff drain.
+void engine_apic_fast_ipi_ptrs(EngineHandle *engine,
+                               uint32_t **host_irr_out, uint32_t **irr_out,
+                               uint32_t **fast_irr_prio_out, uint32_t **in_engine_out,
+                               uint32_t **apic_active_out, uint32_t **apic_id_out,
+                               uint32_t **apic_ldr_out, uint32_t **apic_dfr_out);
 // Hybrid: publish constant/rarely-changing platform MSR values for EL1 RDMSR fast path.
 void engine_set_platform_msrs(EngineHandle *engine, uint64_t apic_base_msr, uint64_t core_thread_count);
 // Hybrid: shared pointers into VM-wide c0 HPET fast-read seqlock fields (read-only from EL1).
@@ -191,6 +199,7 @@ bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code
 void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
 void engine_ctx_set_stop(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
+bool engine_ctx_has_fast_ipi(void *ctx);
 void engine_spin_hint(void);
 bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint64_t gpa, uint64_t bytes);
 void *engine_test_shared_ram(uint64_t bytes);

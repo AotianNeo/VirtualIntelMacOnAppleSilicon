@@ -6467,14 +6467,14 @@ static bool vmsvga_cmd_requires_bql(struct vmsvga_state_s *s, uint32_t cmd)
     case SVGA_3D_CMD_DISABLE_GART:
     case SVGA_3D_CMD_MAP_MOB_INTO_GART:
     case SVGA_3D_CMD_UNMAP_GART_RANGE:
-        return true;
-
     case SVGA_3D_CMD_DEFINE_GB_MOB:
     case SVGA_3D_CMD_DEFINE_GB_MOB64:
     case SVGA_3D_CMD_REDEFINE_GB_MOB64:
     case SVGA_3D_CMD_DESTROY_GB_MOB:
-        return s->svga3d->gart_enabled || s->screen_direct_active ||
-               !s->svga3d_capable;
+        /* GART and MOB operations only touch render_lock-owned tables, BAR1
+         * VRAM pointer, and RCU-safe guest RAM reads/writes; they do not
+         * mutate QEMU MemoryRegions or DisplaySurfaces in 3D mode. */
+        return s->screen_direct_active || !s->svga3d_capable;
 
     case SVGA_3D_CMD_UPDATE_GB_MOB_MAPPING:
         return true;

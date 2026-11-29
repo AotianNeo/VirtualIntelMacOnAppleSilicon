@@ -513,6 +513,8 @@ static void handleAnyDeviceErrors(Error * err)
 - (void) presentMetal:(id<MTLTexture>)texture done:(void (*)(void *))done
                opaque:(void *)opaque;
 - (void) presentIosurfaceForce:(BOOL)force;
+- (BOOL) isIosurfaceActive;
+- (void) syncMetalLayerFrameForLiveResize;
 - (void) scheduleDynamicResize;
 - (void) scheduleDynamicResizeWithDelay:(NSTimeInterval)delay;
 - (void) resizeWindow;
@@ -577,6 +579,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         [self setClipsToBounds:YES];
 #endif
         [self setWantsLayer:YES];
+        [self setLayerContentsRedrawPolicy:NSViewLayerContentsRedrawOnSetNeedsDisplay];
+        [self setLayerContentsPlacement:NSViewLayerContentsPlacementScaleAxesIndependently];
         [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         cursorLayer = [[CALayer alloc] init];
         [cursorLayer setAnchorPoint:CGPointMake(0, 1)];
@@ -971,6 +975,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void) drawRect:(NSRect) rect
 {
+    if ((iosurfActive || cocoa_metal_active) && metalLayer && !metalLayer.hidden) {
+        return;
+    }
+
     COCOA_DEBUG("QemuCocoaView: drawRect\n");
 
     // get CoreGraphic context
@@ -1182,7 +1190,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     if (screen.width > 0 && screen.height > 0) {
         [self setBoundsSize:NSMakeSize(screen.width, screen.height)];
-        if ([self usesNativeHostCursor] && cursor != NULL) {
+        if ([self usesNativeHostCursor] && cursor != NULL &&
+            !([self window] && [[self window] inLiveResize])) {
             CGFloat sx = 1.0, sy = 1.0;
             [self getCursorScaleX:&sx scaleY:&sy];
             if (fabs(sx - guestCursorScaleX) > 0.02 ||
@@ -1483,7 +1492,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         metalLayer.framebufferOnly = YES;
         metalLayer.maximumDrawableCount = 3;
         metalLayer.presentsWithTransaction = NO;
-        metalLayer.displaySyncEnabled = YES;
+        metalLayer.displaySyncEnabled = NO;
         metalLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         [[self layer] insertSublayer:metalLayer below:cursorLayer];
         metalLayerConfigured = NO;
@@ -1581,7 +1590,11 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
     CGRect targetFrame = [self bounds];
     BOOL targetFbOnly = canSample ? YES : NO;
-    CGSize targetDrawableSize = CGSizeMake((CGFloat)dw, (CGFloat)dh);
+    BOOL inLiveResize = ([self window] && [[self window] inLiveResize]);
+    CGSize targetDrawableSize =
+        (inLiveResize && metalLayerConfigured && canSample)
+            ? metalLayerDrawableSize
+            : CGSizeMake((CGFloat)dw, (CGFloat)dh);
     if (!metalLayerConfigured ||
         !CGRectEqualToRect(metalLayerFrame, targetFrame) ||
         metalLayerScale != scale ||
@@ -1593,13 +1606,16 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         metalLayer.frame = targetFrame;
         metalLayer.contentsScale = scale;
         metalLayer.framebufferOnly = targetFbOnly;
-        metalLayer.drawableSize = targetDrawableSize;
+        if (!metalLayerConfigured ||
+            !CGSizeEqualToSize(metalLayerDrawableSize, targetDrawableSize)) {
+            metalLayer.drawableSize = targetDrawableSize;
+            metalLayerDrawableSize = targetDrawableSize;
+        }
         metalLayer.hidden = NO;
         [CATransaction commit];
         metalLayerFrame = targetFrame;
         metalLayerScale = scale;
         metalLayerFramebufferOnly = targetFbOnly;
-        metalLayerDrawableSize = targetDrawableSize;
         metalLayerConfigured = YES;
     }
 
@@ -1656,6 +1672,27 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
     [command commit];
     return YES;
+}
+
+- (BOOL) isIosurfaceActive
+{
+    return iosurfActive;
+}
+
+- (void) syncMetalLayerFrameForLiveResize
+{
+    if (!metalLayer || !iosurfActive) {
+        return;
+    }
+    CGRect targetFrame = [self bounds];
+    if (!CGRectEqualToRect(metalLayerFrame, targetFrame) || metalLayer.hidden) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        metalLayer.frame = targetFrame;
+        metalLayer.hidden = NO;
+        [CATransaction commit];
+        metalLayerFrame = targetFrame;
+    }
 }
 
 - (void) presentMetal:(id<MTLTexture>)texture done:(void (*)(void *))done
@@ -2646,16 +2683,28 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void)windowDidResize:(NSNotification *)notification
 {
+    NSWindow *win = [notification object];
     [cocoaView updateBounds];
     [cocoaView scheduleDynamicResize];
-    [cocoaView presentIosurfaceForce:YES];
+    if (win && [win inLiveResize] && [cocoaView isIosurfaceActive]) {
+        [cocoaView syncMetalLayerFrameForLiveResize];
+    } else {
+        [cocoaView presentIosurfaceForce:YES];
+    }
 }
 
 - (void)windowDidEndLiveResize:(NSNotification *)notification
 {
     [cocoaView updateBounds];
     [cocoaView scheduleDynamicResizeWithDelay:0.05];
-    [cocoaView presentIosurfaceForce:YES];
+    if ([cocoaView isIosurfaceActive]) {
+        [cocoaView presentIosurfaceForce:YES];
+    } else {
+        [cocoaView presentIosurfaceForce:YES];
+        if (![cocoaView isIosurfaceActive]) {
+            [cocoaView setNeedsDisplay:YES];
+        }
+    }
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification
