@@ -24,6 +24,7 @@
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-ldst.h"
+#include "accel/tcg/handoff.h"
 #include "tcg/helper-tcg.h"
 #include "../seg_helper.h"
 
@@ -80,6 +81,7 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
                                DESC_W_MASK | DESC_A_MASK);
         env->eip = (uint32_t)env->star;
     }
+    tcg_handoff_trip_fallback(env_cpu(env));
 }
 
 void handle_even_inj(CPUX86State *env, int intno, int is_int,

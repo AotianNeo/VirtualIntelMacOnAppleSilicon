@@ -34,8 +34,19 @@ typedef struct TcgHandoffOps {
     /* TCG executed a cross-vCPU TLB flush (e.g. Hyper-V PV flush hypercall):
      * re-notify pending dirty writes and conclude any fallback quantum. */
     void (*sync_tlb_flush)(CPUState *cpu);
+    /* TCG crossed a privilege/address-space boundary (syscall/sysenter/sysret/
+     * sysexit/int/iret/CR3 switch) during a fallback quantum: immediately zero
+     * remaining TCG quota and return to the engine on the next boundary. */
+    void (*trip_fallback)(CPUState *cpu);
 } TcgHandoffOps;
 
 extern const TcgHandoffOps *tcg_handoff;
+
+static inline void tcg_handoff_trip_fallback(CPUState *cpu)
+{
+    if (unlikely(tcg_handoff && tcg_handoff->trip_fallback)) {
+        tcg_handoff->trip_fallback(cpu);
+    }
+}
 
 #endif
