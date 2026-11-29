@@ -411,7 +411,7 @@ extern _Thread_local bool tr_par_active;
 extern _Thread_local u32 *tr_par_block_start;
 void tr_par_record_stub(u32 word_off, AotStubId id, bool is_bl);
 void tr_par_record_cc_branch(u32 word_off, AotCcBranchKind kind, u32 lit_off);
-void tr_par_record_pic(u32 add_off, u32 meta_slot_off);
+void tr_par_record_pic(u32 add_off, u32 meta_slot_off, u32 cold_add_off, u8 ways);
 
 // Persistent AOT cache relocation capture (inert when tr_aot_active == false).
 extern bool tr_aot_active;
@@ -458,17 +458,19 @@ static inline void tr_aot_note_cc_branch(u32 *site, AotCcBranchKind kind, u32 *l
     }
 }
 
-static inline void tr_aot_note_pic(u32 *add_site, u32 *meta_slot_site) {
+static inline void tr_aot_note_pic(u32 *add_site, u32 *meta_slot_site, u32 *cold_add_site, u8 ways) {
+    u32 cold_off = cold_add_site ? (u32)(cold_add_site - (tr_par_active ? tr_par_block_start : tr_aot_block_start)) : 0U;
     if (__builtin_expect(tr_par_active, 0))
-        tr_par_record_pic((u32)(add_site - tr_par_block_start), (u32)(meta_slot_site - tr_par_block_start));
+        tr_par_record_pic((u32)(add_site - tr_par_block_start), (u32)(meta_slot_site - tr_par_block_start), cold_off, ways);
     if (__builtin_expect(tr_aot_active && tr_aot_cap.active, 0)) {
         u32 meta_off = (u32)(meta_slot_site - tr_aot_block_start);
-        if (meta_off > 0xFFFFU) {
+        u32 aot_cold_off = cold_add_site ? (u32)(cold_add_site - tr_aot_block_start) : 0U;
+        if (meta_off > 0xFFFFU || aot_cold_off > 0xFFFFU) {
             aot_capture_mark_ineligible(&tr_aot_cap);
             return;
         }
-        aot_capture_add(&tr_aot_cap, (u32)(add_site - tr_aot_block_start),
-                        AOT_RELOC_PIC_SLOT, 0, (u16)meta_off);
+        aot_capture_add_ext(&tr_aot_cap, (u32)(add_site - tr_aot_block_start),
+                            AOT_RELOC_PIC_SLOT, ways, (u16)meta_off, (u16)aot_cold_off);
     }
 }
 #ifdef OFF_STUBS_HI

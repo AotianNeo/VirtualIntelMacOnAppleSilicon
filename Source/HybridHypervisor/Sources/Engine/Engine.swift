@@ -940,7 +940,7 @@ public final class Engine {
                 tr_translate_post()
             }
         case Int(HC_SMC):
-            _ = tr_invalidate_frame(c.pointee.req_a.0, UInt32(c.pointee.req_a.1))
+            _ = tr_invalidate_frame_ex(c.pointee.req_a.0, UInt32(c.pointee.req_a.1), UInt32(c.pointee.req_a.2), UInt32(c.pointee.req_a.3))
         case Int(HC_VIEW_INVALIDATE_VA):
             let start = mach_absolute_time()
             defer { invalidations &+= 1; invalidationTicks &+= mach_absolute_time() &- start }

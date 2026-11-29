@@ -79,6 +79,8 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm);
 
 // Invalidates every block translated from a guest frame, in all views. Returns the count. why: a KILL_ value.
 int tr_invalidate_frame(uint64_t gpa, uint32_t why);
+// Extended invalidation: len==0||len>=4096 full frame, 1..4095 exact byte range on frame, 0xFFFFFFFF single block (arg0=rip, why=key, arm_word=entry_word).
+int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t arm_word);
 // Invalidates the blocks of one view at one x86 page (its mapping changed). unmoved: the page still maps the same frame.
 // keeper: this view holds the marks of a shared domain. Other views forget the domain's blocks here but do not kill them.
 int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, bool keeper);

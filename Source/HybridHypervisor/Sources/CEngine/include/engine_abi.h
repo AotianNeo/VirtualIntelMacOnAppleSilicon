@@ -36,17 +36,17 @@
 #define MAX_VCPUS 16
 #define CTX_SLOT (64ULL << 10)
 #define OFF_MON_CPU (OFF_MON_DATA + (1ULL << 20)) // EL1 rw: per vCPU, CTX_SLOT apart too, the monitor's own state and stack
-#define OFF_PIC_TABLE (OFF_CTX + (1ULL << 20)) // 785 MB: EL0/EL1 rw, 1 MiB shared monomorphic PIC table
-#define PIC_TABLE_BYTES (1ULL << 20)
+#define OFF_PIC_TABLE (OFF_CTX + (1ULL << 20)) // 785 MB: EL0/EL1 rw, 2 MiB shared polymorphic inline PIC table
+#define PIC_TABLE_BYTES (2ULL << 20)
 #define PIC_ENTRY_BYTES 16ULL // { uint64_t rip; uint64_t epoch; } (epoch==0 is permanent miss sentinel)
-#define PIC_TABLE_ENTRIES (PIC_TABLE_BYTES / PIC_ENTRY_BYTES) // 65,536 16-byte entries
+#define PIC_TABLE_ENTRIES (PIC_TABLE_BYTES / PIC_ENTRY_BYTES) // 131,072 16-byte entries
 // Page 0 of OFF_PIC_TABLE (slots 0..255 = 4 KiB) stores PicEpochTable { seq, view_epoch[MAX_VIEWS] }.
 // Allocatable PIC slots start at PIC_FIRST_SLOT (256 = page 1).
 #define PIC_FIRST_SLOT 256U
-#define PIC_P0_SLOTS_PER_RING 14336U // Slot 0: [256..14335], Slots 1..3: 14,336 each (57,344 total Part 0)
-#define PIC_P1_BASE 57344U           // 8,192 slots [57344..65535] for Part 1 private cache
+#define PIC_P0_SLOTS_PER_RING 28672U // Slot 0: [256..28671], Slots 1..3: 28,672 each (114,688 total Part 0)
+#define PIC_P1_BASE 114688U          // 16,384 slots [114688..131071] for Part 1 private cache
 #define PIC_SLOT_NONE 0xFFFFFFFFU
-#define OFF_CTX_END (OFF_CTX + (2ULL << 20))
+#define OFF_CTX_END (OFF_CTX + (3ULL << 20))
 #define OFF_FEX_L1 (OFF_CTX + (4ULL << 20)) // 788 MB: EL0 rw, per vCPU 64 KB direct-mapped L1 lookup table (x18 + 4 MiB invariant)
 #define FEX_L1_ENTRIES 4096ULL
 #define FEX_L1_BYTES (FEX_L1_ENTRIES * 16ULL)
@@ -108,6 +108,8 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_META_T2 (953ULL << 20) // 1 MiB in unused 953..954 MiB (EL1 rw): 8192 T2TrapMeta (64B) per partition
 #define OFF_PCMAP_T2 (954ULL << 20) // 8 MiB in unused 952..1024 MiB (EL1 rw): 1M PcMaps per partition
 #define T2_PCMAP_ENTRIES (1U << 20)
+#define OFF_SMC_MAX (968ULL << 20)  // 16 MiB EL1 rw: per-frame max translated end offset in 16B chunks (0..255)
+#define OFF_SMC_HITS (984ULL << 20) // 16 MiB EL1 rw: per-frame saturating cross-page SMC counter (0..255)
 #define T2_SAMPLE_RING 64U
 #define T2_MAX_STK_SLOTS 2U
 #define T2_MAX_YMM_SLOTS 8U
@@ -152,7 +154,8 @@ static inline int engine_p0_slot_of_word(uint32_t word) {
 _Static_assert(CC_T2_OFF + CC_T2_SIZE + 2ULL * P0_SLOT_BYTES <= CC_SIZE, "P0 ring slots + CC_T2 exceed CC_SIZE");
 _Static_assert(OFF_BLOCKS_T2 + 2ULL * T2_BLOCKS_MAX * 32ULL <= OFF_META_T2, "OFF_BLOCKS_T2 runs past OFF_META_T2");
 _Static_assert(OFF_META_T2 + 2ULL * T2_BLOCKS_MAX * sizeof(T2TrapMeta) <= OFF_PCMAP_T2, "OFF_META_T2 runs past OFF_PCMAP_T2");
-_Static_assert(OFF_PCMAP_T2 + 2ULL * T2_PCMAP_ENTRIES * 4ULL <= OFF_HASH, "OFF_PCMAP_T2 runs past OFF_HASH");
+_Static_assert(OFF_PCMAP_T2 + 2ULL * T2_PCMAP_ENTRIES * 4ULL <= OFF_SMC_MAX, "OFF_PCMAP_T2 runs past OFF_SMC_MAX");
+_Static_assert(OFF_SMC_HITS + (16ULL << 20) <= OFF_HASH, "OFF_SMC_HITS runs past OFF_HASH");
 _Static_assert(OFF_CTX + MAX_VCPUS * CTX_SLOT <= OFF_PIC_TABLE, "vCPU contexts overlap OFF_PIC_TABLE");
 _Static_assert(OFF_PIC_TABLE + PIC_TABLE_BYTES <= OFF_CTX_END, "OFF_PIC_TABLE exceeds OFF_CTX_END");
 _Static_assert(OFF_FEX_L1 - OFF_CTX == (4ULL << 20), "OFF_FEX_L1 must remain exactly 4 MiB past OFF_CTX for vectors.s and L1 inline probes");
@@ -193,6 +196,7 @@ static inline uint64_t engine_off_rstacks(uint32_t cpu) { return OFF_RSTACKS + (
 #define PI_RAM 4 // RAM, as opposed to a device hole
 #define PI_DIRECT 8 // device memory mapped straight into the VM: shadows may point at it, and nothing else about RAM holds
 #define PI_NOTE 16 // pending DMA/TCG write notification in note_ring / overflow scan
+#define PI_HOT_SMC 32 // frame hit repeated cross-page SMC: stays writable (no PI_CODE), blocks verify guest bytes at entry
 
 // svc immediates from translated code and stubs. Translator requests come first, then x86 events and helpers.
 enum {
@@ -204,7 +208,8 @@ enum {
     SVC_STOP, // literal: u32 stop reason index
     SVC_SINGLE_DONE, // end of a one-off single-instruction block, literal target follows
     SVC_FEX_LINK, // FEX direct branch lazy linker: ELR points to 4 movz/movk words
-    SVC_PIC_FILL, // Monomorphic inline PIC one-time fill: x16 target, ELR points to 4 u32 meta words (off_br, off_gate, pic_slot, is_call)
+    SVC_PIC_FILL, // Polymorphic/monomorphic inline PIC one-time way fill: x16 target, ELR points to 4 u32 meta words (off_br, off_gate, pic_slot, is_call)
+    SVC_SMC_STALE, // PI_HOT_SMC entry byte/CRC mismatch: ELR points to u64 entry_rip; kills only this stale block and re-translates
     // x86 events
     SVC_SYSCALL = 16, // x16 next rip
     SVC_SYSRET,

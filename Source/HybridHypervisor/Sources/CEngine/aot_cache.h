@@ -22,7 +22,7 @@ extern "C" {
 
 #define AOT_MAGIC_STR "HVDBTAOT"
 #define AOT_FORMAT_VERSION 2U
-#define AOT_EMITTER_EPOCH 6U
+#define AOT_EMITTER_EPOCH 7U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU
@@ -251,8 +251,8 @@ static inline void aot_capture_mark_ineligible(AotCapture *cap) {
         cap->ineligible = true;
 }
 
-static inline void aot_capture_add(AotCapture *cap, uint32_t word_off, AotRelocType type,
-                                   uint8_t aux, uint16_t aux2) {
+static inline void aot_capture_add_ext(AotCapture *cap, uint32_t word_off, AotRelocType type,
+                                       uint8_t aux, uint16_t aux2, uint16_t pad) {
     if (!cap || !cap->active)
         return;
     if (word_off > 0xFFFFU || cap->count >= AOT_MAX_RELOCS_PER_BLOCK) {
@@ -264,7 +264,12 @@ static inline void aot_capture_add(AotCapture *cap, uint32_t word_off, AotRelocT
     r->type = (uint8_t)type;
     r->aux = aux;
     r->aux2 = aux2;
-    r->pad = 0;
+    r->pad = pad;
+}
+
+static inline void aot_capture_add(AotCapture *cap, uint32_t word_off, AotRelocType type,
+                                   uint8_t aux, uint16_t aux2) {
+    aot_capture_add_ext(cap, word_off, type, aux, aux2, 0);
 }
 
 uint32_t aot_emit_movimm_gva(uint32_t **cc_p, uint32_t *block_start, AotCapture *cap,

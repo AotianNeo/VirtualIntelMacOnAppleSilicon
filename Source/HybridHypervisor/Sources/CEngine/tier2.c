@@ -19,7 +19,7 @@
 #include <time.h>
 #include "tr_internal.h"
 
-#define T2_MAX_LOOPS_PER_BUCKET 32768U
+#define T2_MAX_LOOPS_PER_BUCKET 65536U
 #define T2_BUCKETS 5U // 0..3: p0 ring slots 0..3, 4: p1 private
 #define T2_MAX_BODY_INSNS 256
 #define T2_MAX_UNROLL_INSNS 256
@@ -32,7 +32,7 @@
 #define T2_MAX_BAIL 16
 #define T2_WINDOW_MS 2000ULL
 #define T2_OLD_WINDOW_MS 400ULL
-#define T2_POLL_US 15000U
+#define T2_POLL_US 4000U
 #define T2_OLD_POLL_US 15000U
 
 enum { T2_IDLE = 0, T2_COMPILING = 1, T2_PROMOTED = 2, T2_REJECTED = 3, T2_DEAD = 4 };
@@ -92,7 +92,7 @@ static T2LoopDesc *t2_buckets[T2_BUCKETS];
 static u32 t2_bucket_cnt[T2_BUCKETS];
 
 // Hash table mapping t1_idx -> (bucket << 24) | pos + 1 for O(1) kill & eager promotion.
-#define T2_T1_HASH_BITS 18
+#define T2_T1_HASH_BITS 19
 #define T2_T1_HASH_SIZE (1U << T2_T1_HASH_BITS)
 typedef struct {
     u32 t1_idx;
@@ -1347,7 +1347,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     if (clean_latch) {
         if (!t2_no_unroll4 && bcnt <= 10 && est_words * 4 <= 2048 && bcnt * 4 <= T2_MAX_UNROLL_INSNS)
             copies = 4;
-        else if (bcnt <= 64 && est_words * 2 <= 2400 && bcnt * 2 <= T2_MAX_UNROLL_INSNS)
+        else if (bcnt <= 80 && est_words * 2 <= 2400 && bcnt * 2 <= T2_MAX_UNROLL_INSNS)
             copies = 2;
     }
     bool dirty_ymm_boost = !has_memop && all_ymm_safe && ((ymm_wr_any & 0xFF00u) != 0);
@@ -1786,10 +1786,11 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             return false;
         }
     } else {
-        // For large non-unrolled loops (bcnt > 64, copies == 1), require substantive YMM/stack/LICM/inline wins
-        // (avoid promoting 100+ insn integer loops like GB7's calibration add-chain for a 1-insn flag save).
+        // For large non-unrolled loops (bcnt > 64, copies == 1), require >=2 saved flag writes or substantive
+        // YMM/stack/LICM/inline wins (promotes deflate/CRC32/LZMA loops while skipping GB7's 1-flag calibration chain).
         bool flag_elim_saved = false;
-        if (copies <= 1 && bcnt <= 64) {
+        if (copies <= 1 && bcnt <= 192) {
+            int flag_elim_cnt = 0;
             u8 t1_live = F_ARITH;
             for (int i = bcnt - 1; i >= 0; i--) {
                 if (b_kind[i] != T2_K_NORMAL) {
@@ -1803,8 +1804,11 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 if (body[i].writes != 0 &&
                     (op == OP_ALU || op == OP_INCDEC || op == OP_NEG || op == OP_SHIFT) &&
                     (live_after[i] & body[i].writes) != (t1_live & body[i].writes)) {
-                    flag_elim_saved = true;
-                    break;
+                    flag_elim_cnt++;
+                    if (bcnt <= 64 || flag_elim_cnt >= 2) {
+                        flag_elim_saved = true;
+                        break;
+                    }
                 }
                 t1_live = (u8)((t1_live & ~body[i].writes) | tr_insn_reads(&body[i]));
             }
@@ -2483,7 +2487,7 @@ static void *t2_worker_main(void *arg) {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     struct timespec ts = {0, (long)(t2_old_promo ? T2_OLD_POLL_US : T2_POLL_US) * 1000L};
     const u64 win_ms = t2_old_promo ? T2_OLD_WINDOW_MS : T2_WINDOW_MS;
-    const int batch_max = t2_old_promo ? 4 : 8;
+    const int batch_max = t2_old_promo ? 4 : 16;
 
     while (!__atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE)) {
         nanosleep(&ts, NULL);
@@ -2607,7 +2611,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
         atexit(t2_print_summary);
         t2_summary_registered = true;
     }
-    t2_hit_thresh = t2_old_promo ? 4U : 3U;
+    t2_hit_thresh = t2_old_promo ? 4U : 2U;
     if (thresh && thresh[0]) {
         int v = atoi(thresh);
         if (v >= 1 && v <= 1000)
