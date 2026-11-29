@@ -123,6 +123,22 @@ static uint64_t cocoa_cb_gen;
 static bool cocoa_iosurf_present_pending;
 static uint64_t cocoa_iosurf_last_seq_hint;
 
+typedef struct CocoaPendingMouse {
+    bool has_abs;
+    int abs_x;
+    int abs_y;
+    int abs_max_x;
+    int abs_max_y;
+    bool has_rel;
+    int rel_dx;
+    int rel_dy;
+} CocoaPendingMouse;
+
+static QemuMutex cocoa_mouse_lock;
+static QEMUBH *cocoa_mouse_bh;
+static CocoaPendingMouse cocoa_pending_mouse;
+static bool cocoa_mouse_bh_ready;
+
 static const char *const cocoa_metal_quad_msl =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -178,6 +194,107 @@ static bool cocoa_clipboard_sync_enabled(void)
 static bool cocoa_no_activate_enabled(void)
 {
     return g_strcmp0(getenv("QEMU_COCOA_NO_ACTIVATE"), "1") == 0;
+}
+
+static bool cocoa_native_cursor_enabled(void)
+{
+    return g_strcmp0(getenv("QEMU_COCOA_NATIVE_CURSOR"), "0") != 0;
+}
+
+static bool cocoa_cursor_debug_enabled(void)
+{
+    return g_strcmp0(getenv("QEMU_COCOA_CURSOR_DEBUG"), "1") == 0;
+}
+
+static uint64_t cocoa_cursor_hash(const QEMUCursor *c, uint32_t sx_q, uint32_t sy_q)
+{
+    uint64_t h = 14695981039346656037ULL;
+    uint32_t hdr[6] = {
+        (uint32_t)c->width, (uint32_t)c->height,
+        (uint32_t)c->hot_x, (uint32_t)c->hot_y,
+        sx_q, sy_q
+    };
+    const uint8_t *p = (const uint8_t *)hdr;
+    for (size_t i = 0; i < sizeof(hdr); i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    const uint8_t *px = (const uint8_t *)c->data;
+    size_t nbytes = (size_t)c->width * (size_t)c->height * 4u;
+    for (size_t i = 0; i < nbytes; i++) {
+        h ^= px[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static NSCursor *cocoa_transparent_cursor(void)
+{
+    static NSCursor *hidden_cursor;
+    if (!hidden_cursor) {
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL
+                          pixelsWide:1
+                          pixelsHigh:1
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSCalibratedRGBColorSpace
+                        bitmapFormat:0
+                         bytesPerRow:4
+                        bitsPerPixel:32];
+        if (rep) {
+            memset([rep bitmapData], 0, 4);
+            NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
+            [img addRepresentation:rep];
+            hidden_cursor = [[NSCursor alloc] initWithImage:img
+                                                    hotSpot:NSZeroPoint];
+            [img release];
+            [rep release];
+        }
+    }
+    return hidden_cursor ?: [NSCursor arrowCursor];
+}
+
+static void cocoa_mouse_clear_pending(void)
+{
+    if (!cocoa_mouse_bh_ready) {
+        return;
+    }
+    qemu_mutex_lock(&cocoa_mouse_lock);
+    cocoa_pending_mouse.has_abs = false;
+    cocoa_pending_mouse.has_rel = false;
+    cocoa_pending_mouse.rel_dx = 0;
+    cocoa_pending_mouse.rel_dy = 0;
+    qemu_mutex_unlock(&cocoa_mouse_lock);
+}
+
+static void cocoa_mouse_bh_cb(void *opaque)
+{
+    CocoaPendingMouse pm;
+
+    (void)opaque;
+    qemu_mutex_lock(&cocoa_mouse_lock);
+    pm = cocoa_pending_mouse;
+    cocoa_pending_mouse.has_abs = false;
+    cocoa_pending_mouse.has_rel = false;
+    cocoa_pending_mouse.rel_dx = 0;
+    cocoa_pending_mouse.rel_dy = 0;
+    qemu_mutex_unlock(&cocoa_mouse_lock);
+
+    if (!dcl.con || (!pm.has_abs && !pm.has_rel)) {
+        return;
+    }
+    if (pm.has_abs) {
+        qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, pm.abs_x, 0, pm.abs_max_x);
+        qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, pm.abs_y, 0, pm.abs_max_y);
+    }
+    if (pm.has_rel) {
+        qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, pm.rel_dx);
+        qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, pm.rel_dy);
+    }
+    qemu_input_event_sync();
 }
 
 static int cocoa_scale_filter_mode(void)
@@ -318,6 +435,13 @@ static void handleAnyDeviceErrors(Error * err)
     BOOL inProgrammaticResize;
     BOOL userResized;
     QEMUCursor *cursor;
+    NSCursor *guestNSCursor;
+    BOOL guestCursorTransparent;
+    uint64_t guestCursorHash;
+    CGFloat guestCursorScaleX;
+    CGFloat guestCursorScaleY;
+    BOOL hostCursorHidden;
+    NSUInteger lastSyncedModifiers;
     int mouseX;
     int mouseY;
     bool mouseOn;
@@ -333,6 +457,9 @@ static void handleAnyDeviceErrors(Error * err)
 - (BOOL) hasUserResized;
 - (void) grabMouse;
 - (void) ungrabMouse;
+- (BOOL) usesNativeHostCursor;
+- (BOOL) isPointerInsideView;
+- (void) applyNativeCursorState;
 - (void) setFullGrab:(id)sender;
 - (void) handleMonitorInput:(NSEvent *)event;
 - (bool) handleEvent:(NSEvent *)event;
@@ -369,6 +496,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         NSTrackingAreaOptions options = NSTrackingActiveInKeyWindow |
                                         NSTrackingMouseEnteredAndExited |
                                         NSTrackingMouseMoved |
+                                        NSTrackingCursorUpdate |
                                         NSTrackingInVisibleRect;
 
         NSTrackingArea *trackingArea =
@@ -392,6 +520,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         [cursorLayer setAutoresizingMask:kCALayerMaxXMargin |
                                          kCALayerMinYMargin];
         [[self layer] addSublayer:cursorLayer];
+        lastSyncedModifiers = ~(NSUInteger)0;
 
     }
     return self;
@@ -415,7 +544,13 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         CFRelease(eventsTap);
     }
 
+    if (hostCursorHidden) {
+        [NSCursor unhide];
+        hostCursorHidden = NO;
+    }
+    [guestNSCursor release];
     CGColorSpaceRelease(colorspace);
+    [cursorLayer setContents:nil];
     [cursorLayer release];
     [metalSamplerLinear release];
     [metalSamplerNearest release];
@@ -453,28 +588,240 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void) hideCursor
 {
-    if (!cursor_hide) {
+    if (!cursor_hide || hostCursorHidden) {
         return;
     }
     [NSCursor hide];
+    hostCursorHidden = YES;
 }
 
 - (void) unhideCursor
 {
-    if (!cursor_hide) {
+    if (!hostCursorHidden) {
         return;
     }
     [NSCursor unhide];
+    hostCursorHidden = NO;
+}
+
+- (BOOL) usesNativeHostCursor
+{
+    return cocoa_native_cursor_enabled() && isAbsoluteEnabled;
+}
+
+- (void) getCursorScaleX:(CGFloat *)sxOut scaleY:(CGFloat *)syOut
+{
+    NSSize framePts = [self frame].size;
+    CGFloat sx = (framePts.width > 0 && screen.width > 0)
+                 ? ((CGFloat)screen.width / framePts.width) : 1.0;
+    CGFloat sy = (framePts.height > 0 && screen.height > 0)
+                 ? ((CGFloat)screen.height / framePts.height) : 1.0;
+    *sxOut = CLAMP(sx, 0.5, 4.0);
+    *syOut = CLAMP(sy, 0.5, 4.0);
+}
+
+- (BOOL) isPointerInsideView
+{
+    NSWindow *win = [self window];
+    if (!win) {
+        return NO;
+    }
+    NSPoint winPt = [win mouseLocationOutsideOfEventStream];
+    NSPoint viewPt = [self convertPoint:winPt fromView:nil];
+    return NSPointInRect(viewPt, [self bounds]);
+}
+
+- (NSCursor *) activeNativeCursor
+{
+    if (![self usesNativeHostCursor]) {
+        return [NSCursor arrowCursor];
+    }
+    if (!mouseOn || guestCursorTransparent) {
+        return cocoa_transparent_cursor();
+    }
+    if (guestNSCursor != nil) {
+        return guestNSCursor;
+    }
+    return [NSCursor arrowCursor];
+}
+
+- (void) resetCursorRects
+{
+    [super resetCursorRects];
+    if ([self usesNativeHostCursor]) {
+        [self addCursorRect:[self bounds] cursor:[self activeNativeCursor]];
+    }
+}
+
+- (void) cursorUpdate:(NSEvent *)event
+{
+    if ([self usesNativeHostCursor]) {
+        [[self activeNativeCursor] set];
+    } else {
+        [super cursorUpdate:event];
+    }
+}
+
+- (void) applyNativeCursorState
+{
+    BOOL native = [self usesNativeHostCursor];
+
+    if (native) {
+        if (![cursorLayer isHidden] || [cursorLayer contents] != nil) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [cursorLayer setContents:nil];
+            [cursorLayer setHidden:YES];
+            [CATransaction commit];
+        }
+        [self unhideCursor];
+    } else {
+        BOOL wantHidden = !mouseOn;
+        if ([cursorLayer isHidden] != wantHidden) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [cursorLayer setHidden:wantHidden];
+            [CATransaction commit];
+        }
+    }
+
+    NSWindow *win = [self window];
+    if (win) {
+        [win invalidateCursorRectsForView:self];
+    }
+
+    if (native && !cocoa_no_activate_enabled() && [NSApp isActive] &&
+        win && [win isKeyWindow] && [self isPointerInsideView]) {
+        [[self activeNativeCursor] set];
+    }
+}
+
+- (void) rebuildNativeCursorIfNeeded:(BOOL)force
+{
+    if (!cursor || cursor->width <= 0 || cursor->height <= 0) {
+        [guestNSCursor release];
+        guestNSCursor = nil;
+        guestCursorTransparent = NO;
+        guestCursorHash = 0;
+        [self applyNativeCursorState];
+        return;
+    }
+
+    CGFloat scaleX = 1.0, scaleY = 1.0;
+    [self getCursorScaleX:&scaleX scaleY:&scaleY];
+    uint32_t sx_q = (uint32_t)llround(scaleX * 100.0);
+    uint32_t sy_q = (uint32_t)llround(scaleY * 100.0);
+    uint64_t h = cocoa_cursor_hash(cursor, sx_q, sy_q);
+
+    if (!force && h == guestCursorHash &&
+        (guestNSCursor != nil || guestCursorTransparent)) {
+        return;
+    }
+
+    int w = cursor->width;
+    int h_px = cursor->height;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL
+                      pixelsWide:w
+                      pixelsHigh:h_px
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSCalibratedRGBColorSpace
+                    bitmapFormat:0
+                     bytesPerRow:w * 4
+                    bitsPerPixel:32];
+    if (!rep) {
+        return;
+    }
+
+    uint8_t *dst = [rep bitmapData];
+    size_t count = (size_t)w * (size_t)h_px;
+    uint32_t nonZeroAlpha = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t px = cursor->data[i];
+        uint8_t a = (uint8_t)((px >> 24) & 0xffu);
+        uint8_t r = (uint8_t)((px >> 16) & 0xffu);
+        uint8_t g = (uint8_t)((px >> 8) & 0xffu);
+        uint8_t b = (uint8_t)(px & 0xffu);
+        if (a != 0) {
+            nonZeroAlpha++;
+        }
+        /* Premultiply straight ARGB -> RGBA for AppKit NSBitmapImageRep. */
+        dst[i * 4 + 0] = (uint8_t)(((unsigned)r * a + 127u) / 255u);
+        dst[i * 4 + 1] = (uint8_t)(((unsigned)g * a + 127u) / 255u);
+        dst[i * 4 + 2] = (uint8_t)(((unsigned)b * a + 127u) / 255u);
+        dst[i * 4 + 3] = a;
+    }
+
+    guestCursorHash = h;
+    guestCursorScaleX = scaleX;
+    guestCursorScaleY = scaleY;
+
+    if (nonZeroAlpha == 0) {
+        [guestNSCursor release];
+        guestNSCursor = nil;
+        guestCursorTransparent = YES;
+        [rep release];
+        if (cocoa_cursor_debug_enabled()) {
+            fprintf(stderr, "cocoa-cursor: define %dx%d transparent native=%d on=%d\n",
+                    w, h_px, [self usesNativeHostCursor] ? 1 : 0, mouseOn ? 1 : 0);
+        }
+        [self applyNativeCursorState];
+        return;
+    }
+
+    CGFloat ptW = fmax(1.0, (CGFloat)w / scaleX);
+    CGFloat ptH = fmax(1.0, (CGFloat)h_px / scaleY);
+    CGFloat hotX = CLAMP((CGFloat)cursor->hot_x / scaleX, 0.0, ptW);
+    CGFloat hotY = CLAMP((CGFloat)cursor->hot_y / scaleY, 0.0, ptH);
+
+    NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(ptW, ptH)];
+    [img addRepresentation:rep];
+    NSCursor *nc = [[NSCursor alloc] initWithImage:img
+                                           hotSpot:NSMakePoint(hotX, hotY)];
+    [img release];
+    [rep release];
+
+    [guestNSCursor release];
+    guestNSCursor = nc;
+    guestCursorTransparent = NO;
+
+    if (cocoa_cursor_debug_enabled()) {
+        fprintf(stderr,
+                "cocoa-cursor: define %dx%d hot=(%d,%d) scale=%.2fx%.2f "
+                "pt=%.1fx%.1f opaque=%u native=%d on=%d\n",
+                w, h_px, cursor->hot_x, cursor->hot_y,
+                (double)scaleX, (double)scaleY,
+                (double)ptW, (double)ptH, nonZeroAlpha,
+                [self usesNativeHostCursor] ? 1 : 0, mouseOn ? 1 : 0);
+    }
+
+    [self applyNativeCursorState];
 }
 
 - (void)setMouseX:(int)x y:(int)y on:(bool)on
 {
-    CGPoint position;
+    bool visChanged = (mouseOn != on);
 
     mouseX = x;
     mouseY = y;
     mouseOn = on;
 
+    if ([self usesNativeHostCursor]) {
+        /*
+         * Native 120 Hz macOS hardware NSCursor handles pointer position with
+         * 0 ms visual lag. Keep cursorLayer hidden and only refresh cursor
+         * rects when the guest toggles visibility (e.g. text input / video).
+         */
+        if (![cursorLayer isHidden] || visChanged) {
+            [self applyNativeCursorState];
+        }
+        return;
+    }
+
+    CGPoint position;
     position.x = mouseX;
     position.y = screen.height - mouseY;
 
@@ -485,32 +832,29 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     [CATransaction commit];
 }
 
-- (void)setCursor:(QEMUCursor *)given_cursor
+- (void) updateFallbackCursorLayer
 {
-    CGDataProviderRef provider;
-    CGImageRef image;
-    CGRect bounds = CGRectZero;
-
-    cursor_unref(cursor);
-    cursor = given_cursor;
-
     if (!cursor) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [cursorLayer setContents:nil];
+        [cursorLayer setHidden:YES];
+        [CATransaction commit];
         return;
     }
 
-    cursor_ref(cursor);
-
+    CGRect bounds = CGRectZero;
     bounds.size.width = cursor->width;
     bounds.size.height = cursor->height;
 
-    provider = CGDataProviderCreateWithData(
+    CGDataProviderRef provider = CGDataProviderCreateWithData(
         NULL,
         cursor->data,
         cursor->width * cursor->height * 4,
         NULL
     );
 
-    image = CGImageCreate(
+    CGImageRef image = CGImageCreate(
         cursor->width, //width
         cursor->height, //height
         8, //bitsPerComponent
@@ -529,8 +873,37 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     [CATransaction setDisableActions:YES];
     [cursorLayer setBounds:bounds];
     [cursorLayer setContents:(id)image];
+    [cursorLayer setHidden:!mouseOn];
     [CATransaction commit];
     CGImageRelease(image);
+}
+
+- (void)setCursor:(QEMUCursor *)given_cursor
+{
+    cursor_unref(cursor);
+    cursor = given_cursor;
+
+    if (!cursor) {
+        if (![self usesNativeHostCursor]) {
+            [self updateFallbackCursorLayer];
+        }
+        [self rebuildNativeCursorIfNeeded:YES];
+        return;
+    }
+
+    cursor_ref(cursor);
+
+    if (![self usesNativeHostCursor]) {
+        [self updateFallbackCursorLayer];
+    } else if (![cursorLayer isHidden] || [cursorLayer contents] != nil) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [cursorLayer setContents:nil];
+        [cursorLayer setHidden:YES];
+        [CATransaction commit];
+    }
+
+    [self rebuildNativeCursorIfNeeded:NO];
 }
 
 - (void) drawRect:(NSRect) rect
@@ -746,6 +1119,14 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     if (screen.width > 0 && screen.height > 0) {
         [self setBoundsSize:NSMakeSize(screen.width, screen.height)];
+        if ([self usesNativeHostCursor] && cursor != NULL) {
+            CGFloat sx = 1.0, sy = 1.0;
+            [self getCursorScaleX:&sx scaleY:&sy];
+            if (fabs(sx - guestCursorScaleX) > 0.02 ||
+                fabs(sy - guestCursorScaleY) > 0.02) {
+                [self rebuildNativeCursorIfNeeded:NO];
+            }
+        }
     }
 }
 
@@ -1410,9 +1791,37 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (bool) handleEvent:(NSEvent *)event
 {
-    return bool_with_bql(^{
-        return [self handleEventLocked:event];
-    });
+    NSEventType type = [event type];
+    NSUInteger mods = [event modifierFlags] &
+                      (NSEventModifierFlagCapsLock |
+                       NSEventModifierFlagShift |
+                       NSEventModifierFlagControl |
+                       NSEventModifierFlagOption |
+                       NSEventModifierFlagCommand);
+
+    switch (type) {
+    case NSEventTypeFlagsChanged:
+    case NSEventTypeKeyDown:
+    case NSEventTypeKeyUp:
+    case NSEventTypeScrollWheel:
+        lastSyncedModifiers = mods;
+        return bool_with_bql(^{
+            return [self handleEventLocked:event];
+        });
+    default:
+        /*
+         * Fast-path out of QemuApplication:sendEvent: without acquiring BQL on
+         * high-rate pointer motion (120-1000 Hz mouseMoved/mouseDragged), only
+         * entering handleEventLocked: if a modifier state changed out-of-band.
+         */
+        if (mods == lastSyncedModifiers) {
+            return false;
+        }
+        lastSyncedModifiers = mods;
+        return bool_with_bql(^{
+            return [self handleEventLocked:event];
+        });
+    }
 }
 
 - (bool) handleEventLocked:(NSEvent *)event
@@ -1651,30 +2060,41 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
 }
 
+- (bool) computeAbsMouseEvent:(NSEvent *)event
+                            x:(int *)ixOut y:(int *)iyOut
+                         maxX:(int *)maxXOut maxY:(int *)maxYOut
+{
+    NSRect bounds = [self bounds];
+    if (bounds.size.width <= 0 || bounds.size.height <= 0 ||
+        screen.width <= 0 || screen.height <= 0) {
+        return false;
+    }
+    /*
+     * Convert from window coordinates directly into view bounds so non-zero
+     * view origins (e.g. fullscreen letterboxing) and independent X/Y
+     * window-to-guest aspect ratios map pixel-accurately onto the guest screen.
+     * Origin for Cocoa view coordinates is bottom-left, not top-left.
+     */
+    NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
+    CGFloat gx = (p.x - bounds.origin.x) *
+                 ((CGFloat)screen.width / bounds.size.width);
+    CGFloat gy = (CGFloat)screen.height -
+                 (p.y - bounds.origin.y) *
+                 ((CGFloat)screen.height / bounds.size.height);
+    int max_x = MAX(screen.width - 1, 1);
+    int max_y = MAX(screen.height - 1, 1);
+    *ixOut = (int)llround(fmax(0.0, fmin(gx, (CGFloat)max_x)));
+    *iyOut = (int)llround(fmax(0.0, fmin(gy, (CGFloat)max_y)));
+    *maxXOut = max_x;
+    *maxYOut = max_y;
+    return true;
+}
+
 - (void) queueMousePositionLocked:(NSEvent *)event
 {
     if (isAbsoluteEnabled) {
-        NSRect bounds = [self bounds];
-        if (bounds.size.width > 0 && bounds.size.height > 0 &&
-            screen.width > 0 && screen.height > 0) {
-            /*
-             * Convert from window coordinates directly into view bounds so
-             * non-zero view origins (e.g. fullscreen letterboxing) and
-             * independent X/Y window-to-guest aspect ratios (resizable or
-             * OS-clamped windows) map pixel-accurately onto the guest screen.
-             * Origin for Cocoa view coordinates is bottom-left, not top-left.
-             */
-            NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
-            CGFloat gx = (p.x - bounds.origin.x) *
-                         ((CGFloat)screen.width / bounds.size.width);
-            CGFloat gy = (CGFloat)screen.height -
-                         (p.y - bounds.origin.y) *
-                         ((CGFloat)screen.height / bounds.size.height);
-            int max_x = MAX(screen.width - 1, 1);
-            int max_y = MAX(screen.height - 1, 1);
-            int ix = (int)llround(fmax(0.0, fmin(gx, (CGFloat)max_x)));
-            int iy = (int)llround(fmax(0.0, fmin(gy, (CGFloat)max_y)));
-
+        int ix = 0, iy = 0, max_x = 1, max_y = 1;
+        if ([self computeAbsMouseEvent:event x:&ix y:&iy maxX:&max_x maxY:&max_y]) {
             qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, ix, 0, max_x);
             qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, iy, 0, max_y);
         }
@@ -1691,6 +2111,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
 
     with_bql(^{
+        cocoa_mouse_clear_pending();
         [self queueMousePositionLocked:event];
         qemu_input_queue_btn(dcl.con, button, down);
         qemu_input_event_sync();
@@ -1703,6 +2124,41 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         return;
     }
 
+    /*
+     * Never block the AppKit main thread on BQL for high-rate pointer motion:
+     * coalesce the latest absolute coordinate (or accumulate relative deltas)
+     * under cocoa_mouse_lock and wake the QEMU I/O BH immediately.
+     */
+    if (cocoa_mouse_bh_ready) {
+        if (isAbsoluteEnabled) {
+            int ix = 0, iy = 0, max_x = 1, max_y = 1;
+            if (![self computeAbsMouseEvent:event x:&ix y:&iy
+                                       maxX:&max_x maxY:&max_y]) {
+                return;
+            }
+            qemu_mutex_lock(&cocoa_mouse_lock);
+            cocoa_pending_mouse.has_abs = true;
+            cocoa_pending_mouse.abs_x = ix;
+            cocoa_pending_mouse.abs_y = iy;
+            cocoa_pending_mouse.abs_max_x = max_x;
+            cocoa_pending_mouse.abs_max_y = max_y;
+            qemu_mutex_unlock(&cocoa_mouse_lock);
+        } else {
+            int dx = (int)llround([event deltaX]);
+            int dy = (int)llround([event deltaY]);
+            if (dx == 0 && dy == 0) {
+                return;
+            }
+            qemu_mutex_lock(&cocoa_mouse_lock);
+            cocoa_pending_mouse.has_rel = true;
+            cocoa_pending_mouse.rel_dx += dx;
+            cocoa_pending_mouse.rel_dy += dy;
+            qemu_mutex_unlock(&cocoa_mouse_lock);
+        }
+        qemu_bh_schedule(cocoa_mouse_bh);
+        return;
+    }
+
     with_bql(^{
         [self queueMousePositionLocked:event];
         qemu_input_event_sync();
@@ -1711,7 +2167,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void) mouseExited:(NSEvent *)event
 {
-    if (isAbsoluteEnabled && isMouseGrabbed) {
+    if (isAbsoluteEnabled && isMouseGrabbed &&
+        [NSEvent pressedMouseButtons] == 0) {
         [self ungrabMouse];
     }
 }
@@ -1720,11 +2177,20 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     if (isAbsoluteEnabled && !isMouseGrabbed) {
         [self grabMouse];
+    } else if ([self usesNativeHostCursor]) {
+        [self applyNativeCursorState];
     }
 }
 
 - (void) mouseMoved:(NSEvent *)event
 {
+    if (isAbsoluteEnabled && !isMouseGrabbed && !cocoa_no_activate_enabled() &&
+        [[self window] isKeyWindow]) {
+        NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
+        if (NSPointInRect(p, [self bounds])) {
+            [self grabMouse];
+        }
+    }
     [self handleMouseEvent:event];
 }
 
@@ -1765,21 +2231,46 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
 
     [self handleMouseEvent:event button:INPUT_BUTTON_LEFT down:false];
+    if (isAbsoluteEnabled && isMouseGrabbed &&
+        [NSEvent pressedMouseButtons] == 0 && ![self isPointerInsideView]) {
+        [self ungrabMouse];
+    }
 }
 
 - (void) rightMouseUp:(NSEvent *)event
 {
     [self handleMouseEvent:event button:INPUT_BUTTON_RIGHT down:false];
+    if (isAbsoluteEnabled && isMouseGrabbed &&
+        [NSEvent pressedMouseButtons] == 0 && ![self isPointerInsideView]) {
+        [self ungrabMouse];
+    }
 }
 
 - (void) otherMouseUp:(NSEvent *)event
 {
     [self handleMouseEvent:event button:INPUT_BUTTON_MIDDLE down:false];
+    if (isAbsoluteEnabled && isMouseGrabbed &&
+        [NSEvent pressedMouseButtons] == 0 && ![self isPointerInsideView]) {
+        [self ungrabMouse];
+    }
 }
 
 - (void) grabMouse
 {
     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
+
+    if ([self usesNativeHostCursor]) {
+        /*
+         * Seamless absolute mode: keep macOS hardware NSCursor visible (0 ms
+         * ProMotion latency) and let resetCursorRects / applyNativeCursorState
+         * display the guest's cursor bitmap while cursorLayer remains hidden.
+         */
+        [self unhideCursor];
+        CGAssociateMouseAndMouseCursorPosition(TRUE);
+        isMouseGrabbed = TRUE;
+        [self applyNativeCursorState];
+        return;
+    }
 
     if (qemu_name)
         [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
@@ -1794,12 +2285,15 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     COCOA_DEBUG("QemuCocoaView: ungrabMouse\n");
 
-    if (qemu_name)
-        [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s", qemu_name]];
-    else
-        [[self window] setTitle:@"QEMU"];
+    if (![self usesNativeHostCursor]) {
+        if (qemu_name)
+            [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s", qemu_name]];
+        else
+            [[self window] setTitle:@"QEMU"];
+    }
     [self unhideCursor];
     CGAssociateMouseAndMouseCursorPosition(TRUE);
+    cocoa_mouse_clear_pending();
     isMouseGrabbed = FALSE;
     [self raiseAllButtons];
 }
@@ -1815,12 +2309,26 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
     isAbsoluteEnabled = tIsAbsoluteEnabled;
 
-    if (isMouseGrabbed) {
-        if (isAbsoluteEnabled) {
-            [self ungrabMouse];
+    if (isAbsoluteEnabled) {
+        if (qemu_name) {
+            [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s", qemu_name]];
         } else {
-            CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
+            [[self window] setTitle:@"QEMU"];
         }
+        [self unhideCursor];
+        CGAssociateMouseAndMouseCursorPosition(TRUE);
+        [self rebuildNativeCursorIfNeeded:NO];
+        [self applyNativeCursorState];
+        if (!isMouseGrabbed && !cocoa_no_activate_enabled() &&
+            [[self window] isKeyWindow] && [self isPointerInsideView]) {
+            [self grabMouse];
+        }
+    } else {
+        if (isMouseGrabbed) {
+            [self ungrabMouse];
+        }
+        [self updateFallbackCursorLayer];
+        [self applyNativeCursorState];
     }
 }
 - (BOOL) isMouseGrabbed {return isMouseGrabbed;}
@@ -2020,6 +2528,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     } else {
         [cocoaView resizeWindow];
     }
+    [cocoaView updateBounds];
     [cocoaView presentIosurfaceForce:YES];
 }
 
@@ -2032,6 +2541,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     } else {
         [cocoaView resizeWindow];
     }
+    [cocoaView updateBounds];
     [cocoaView presentIosurfaceForce:YES];
 }
 
@@ -2069,6 +2579,11 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (void)windowDidBecomeKey:(NSNotification *)notification
 {
     cocoa_clipboard_poll_main();
+    [cocoaView applyNativeCursorState];
+    if ([cocoaView usesNativeHostCursor] && ![cocoaView isMouseGrabbed] &&
+        !cocoa_no_activate_enabled() && [cocoaView isPointerInsideView]) {
+        [cocoaView grabMouse];
+    }
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification
@@ -3517,9 +4032,15 @@ static void cocoa_mouse_set(DisplayChangeListener *dcl, int x, int y, bool on)
 
 static void cocoa_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
 {
+    (void)dcl;
+    if (cursor) {
+        cursor_ref(cursor);
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
-        BQL_LOCK_GUARD();
-        [cocoaView setCursor:qemu_console_get_cursor(dcl->con)];
+        [cocoaView setCursor:cursor];
+        if (cursor) {
+            cursor_unref(cursor);
+        }
     });
 }
 
@@ -3588,6 +4109,10 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
     add_console_menu_entries();
     addRemovableDevicesMenuItems();
 
+    qemu_mutex_init(&cocoa_mouse_lock);
+    cocoa_mouse_bh = qemu_bh_new(cocoa_mouse_bh_cb, NULL);
+    cocoa_mouse_bh_ready = true;
+
     qemu_console_register_listener(qemu_console_lookup_default(),
                                    &dcl, &dcl_ops);
     /* Pump display services (pending D3D10 queries, cursor, IRQ drain) at
@@ -3623,6 +4148,11 @@ static void cocoa_display_cleanup(void)
 
     qemu_metal_zc_set_frontend_ready(false);
     qemu_metal_zc_set_notify_cb(NULL);
+    cocoa_mouse_bh_ready = false;
+    if (cocoa_mouse_bh) {
+        qemu_bh_delete(cocoa_mouse_bh);
+        cocoa_mouse_bh = NULL;
+    }
 
     qemu_console_unregister_listener(&dcl);
     g_clear_pointer(&kbd, qkbd_state_free);
