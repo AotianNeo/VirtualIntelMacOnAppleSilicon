@@ -929,11 +929,21 @@ static bool ext_is_supported(const ZydisDecodedInstruction *zi, const ZydisDecod
         case ZYDIS_MNEMONIC_VGATHERQPS: case ZYDIS_MNEMONIC_VGATHERQPD:
         case ZYDIS_MNEMONIC_VPGATHERDD: case ZYDIS_MNEMONIC_VPGATHERDQ:
         case ZYDIS_MNEMONIC_VPGATHERQD: case ZYDIS_MNEMONIC_VPGATHERQQ:
+        case ZYDIS_MNEMONIC_PHMINPOSUW:
         case ZYDIS_MNEMONIC_VPHMINPOSUW:
         case ZYDIS_MNEMONIC_VMPSADBW:
         case ZYDIS_MNEMONIC_MPSADBW:
         case ZYDIS_MNEMONIC_VMASKMOVDQU:
         case ZYDIS_MNEMONIC_MASKMOVDQU:
+            if (zi->mnemonic == ZYDIS_MNEMONIC_MASKMOVDQU || zi->mnemonic == ZYDIS_MNEMONIC_VMASKMOVDQU) {
+                if (zi->address_width == 32)
+                    in->addr32 = true;
+                if (zi->attributes & ZYDIS_ATTRIB_HAS_SEGMENT_FS)
+                    in->seg = 1;
+                else if (zi->attributes & ZYDIS_ATTRIB_HAS_SEGMENT_GS)
+                    in->seg = 2;
+            }
+            return true;
         case ZYDIS_MNEMONIC_VPMOVMSKB: case ZYDIS_MNEMONIC_VMOVMSKPS: case ZYDIS_MNEMONIC_VMOVMSKPD:
         case ZYDIS_MNEMONIC_VPMOVSXBW: case ZYDIS_MNEMONIC_VPMOVSXBD: case ZYDIS_MNEMONIC_VPMOVSXBQ:
         case ZYDIS_MNEMONIC_VPMOVSXWD: case ZYDIS_MNEMONIC_VPMOVSXWQ: case ZYDIS_MNEMONIC_VPMOVSXDQ:
@@ -955,7 +965,18 @@ static bool ext_is_supported(const ZydisDecodedInstruction *zi, const ZydisDecod
         case ZYDIS_MNEMONIC_VUCOMISS: case ZYDIS_MNEMONIC_VUCOMISD:
         case ZYDIS_MNEMONIC_VCOMISS:  case ZYDIS_MNEMONIC_VCOMISD:
         case ZYDIS_MNEMONIC_VPCMPISTRI:
+        case ZYDIS_MNEMONIC_PCMPISTRM:
+        case ZYDIS_MNEMONIC_VPCMPISTRM:
+        case ZYDIS_MNEMONIC_PCMPESTRI:
+        case ZYDIS_MNEMONIC_VPCMPESTRI:
+        case ZYDIS_MNEMONIC_PCMPESTRM:
+        case ZYDIS_MNEMONIC_VPCMPESTRM:
             in->writes = F_ARITH;
+            if (zi->mnemonic == ZYDIS_MNEMONIC_PCMPESTRI || zi->mnemonic == ZYDIS_MNEMONIC_VPCMPESTRI ||
+                zi->mnemonic == ZYDIS_MNEMONIC_PCMPESTRM || zi->mnemonic == ZYDIS_MNEMONIC_VPCMPESTRM) {
+                bool w64 = (zi->attributes & ZYDIS_ATTRIB_HAS_VEX) ? (zi->raw.vex.W != 0) : (zi->raw.rex.W != 0);
+                in->sz = w64 ? 8 : 4;
+            }
             return true;
 
         default:
@@ -3149,6 +3170,9 @@ u16 ext_insn_touched_vecs(const Insn *in) {
     if (mnem == ZYDIS_MNEMONIC_VZEROUPPER || mnem == ZYDIS_MNEMONIC_VZEROALL)
         return 0xFFFFu;
     u16 m = 0;
+    if (mnem == ZYDIS_MNEMONIC_PCMPISTRM || mnem == ZYDIS_MNEMONIC_VPCMPISTRM ||
+        mnem == ZYDIS_MNEMONIC_PCMPESTRM || mnem == ZYDIS_MNEMONIC_VPCMPESTRM)
+        m |= 1u; // implicitly writes XMM0 (and zeros YMM0 hi for VEX)
     for (u8 i = 0; i < ex->op_cnt; i++) {
         if (ex->op_type[i] == EXT_OP_VEC)
             m |= (u16)(1u << ex->op_reg[i]);
@@ -3170,10 +3194,17 @@ void ext_insn_ymm_rw(const Insn *in, u16 *out_read_256, u16 *out_write_any) {
         *out_write_any = 0xFFFFu;
         return;
     }
+    bool is_pcmp_mask = (mnem == ZYDIS_MNEMONIC_PCMPISTRM || mnem == ZYDIS_MNEMONIC_VPCMPISTRM ||
+                         mnem == ZYDIS_MNEMONIC_PCMPESTRM || mnem == ZYDIS_MNEMONIC_VPCMPESTRM);
     bool op0_read_only = (mnem == ZYDIS_MNEMONIC_VPTEST || mnem == ZYDIS_MNEMONIC_VTESTPS ||
                           mnem == ZYDIS_MNEMONIC_VTESTPD || mnem == ZYDIS_MNEMONIC_VUCOMISS ||
                           mnem == ZYDIS_MNEMONIC_VUCOMISD || mnem == ZYDIS_MNEMONIC_VCOMISS ||
-                          mnem == ZYDIS_MNEMONIC_VCOMISD || mnem == ZYDIS_MNEMONIC_VPCMPISTRI);
+                          mnem == ZYDIS_MNEMONIC_VCOMISD || mnem == ZYDIS_MNEMONIC_VPCMPISTRI ||
+                          mnem == ZYDIS_MNEMONIC_PCMPESTRI || mnem == ZYDIS_MNEMONIC_VPCMPESTRI ||
+                          is_pcmp_mask || mnem == ZYDIS_MNEMONIC_MASKMOVDQU ||
+                          mnem == ZYDIS_MNEMONIC_VMASKMOVDQU);
+    if (is_pcmp_mask)
+        wr |= 1u; // implicitly writes XMM0/YMM0
     int fma_ord = 0, fma_kind = 0;
     bool fma_sc = false, fma_dbl = false;
     bool op0_is_rw = is_fma_mnemonic(mnem, &fma_ord, &fma_kind, &fma_sc, &fma_dbl);
@@ -3207,6 +3238,12 @@ bool ext_insn_s5_free(const Insn *in) {
         case ZYDIS_MNEMONIC_PDEP:
         case ZYDIS_MNEMONIC_PEXT:
         case ZYDIS_MNEMONIC_VPCMPISTRI:
+        case ZYDIS_MNEMONIC_PCMPISTRM:
+        case ZYDIS_MNEMONIC_VPCMPISTRM:
+        case ZYDIS_MNEMONIC_PCMPESTRI:
+        case ZYDIS_MNEMONIC_VPCMPESTRI:
+        case ZYDIS_MNEMONIC_PCMPESTRM:
+        case ZYDIS_MNEMONIC_VPCMPESTRM:
             return false;
         default:
             return true;
@@ -3225,8 +3262,15 @@ bool ext_insn_s4_free(const Insn *in) {
         case ZYDIS_MNEMONIC_PDEP:
         case ZYDIS_MNEMONIC_PEXT:
         case ZYDIS_MNEMONIC_VCVTPS2PH:
+        case ZYDIS_MNEMONIC_PHMINPOSUW:
         case ZYDIS_MNEMONIC_VPHMINPOSUW:
         case ZYDIS_MNEMONIC_VPCMPISTRI:
+        case ZYDIS_MNEMONIC_PCMPISTRM:
+        case ZYDIS_MNEMONIC_VPCMPISTRM:
+        case ZYDIS_MNEMONIC_PCMPESTRI:
+        case ZYDIS_MNEMONIC_VPCMPESTRI:
+        case ZYDIS_MNEMONIC_PCMPESTRM:
+        case ZYDIS_MNEMONIC_VPCMPESTRM:
         case ZYDIS_MNEMONIC_VGATHERDPS:
         case ZYDIS_MNEMONIC_VGATHERDPD:
         case ZYDIS_MNEMONIC_VGATHERQPS:
@@ -3253,7 +3297,7 @@ u16 ext_insn_written_gprs(const Insn *in) {
         return 0;
     const ExtDecoded *ex = &in->ext;
     ZydisMnemonic mnem = (ZydisMnemonic)ex->mnem;
-    if (mnem == ZYDIS_MNEMONIC_VPCMPISTRI)
+    if (mnem == ZYDIS_MNEMONIC_VPCMPISTRI || mnem == ZYDIS_MNEMONIC_PCMPESTRI || mnem == ZYDIS_MNEMONIC_VPCMPESTRI)
         return (u16)(1u << 1); // writes RCX/ECX
     if (mnem == ZYDIS_MNEMONIC_XGETBV)
         return (u16)((1u << 0) | (1u << 2));
@@ -3266,6 +3310,16 @@ u16 ext_insn_written_gprs(const Insn *in) {
     if (ex->op_cnt >= 1 && ex->op_type[0] == EXT_OP_GPR)
         return (u16)(1u << ex->op_reg[0]);
     return 0;
+}
+
+bool ext_insn_t2_forbidden(const Insn *in) {
+    if (in->op != OP_EXT)
+        return false;
+    ZydisMnemonic m = (ZydisMnemonic)in->ext.mnem;
+    return m == ZYDIS_MNEMONIC_MASKMOVDQU || m == ZYDIS_MNEMONIC_VMASKMOVDQU ||
+           m == ZYDIS_MNEMONIC_PCMPISTRM || m == ZYDIS_MNEMONIC_VPCMPISTRM ||
+           m == ZYDIS_MNEMONIC_PCMPESTRI || m == ZYDIS_MNEMONIC_VPCMPESTRI ||
+           m == ZYDIS_MNEMONIC_PCMPESTRM || m == ZYDIS_MNEMONIC_VPCMPESTRM;
 }
 
 static void ext_track_ones_mask(const Insn *in) {
@@ -5285,7 +5339,9 @@ void emit_ext(const Insn *in, int live) {
             return;
         }
 
+        case ZYDIS_MNEMONIC_PHMINPOSUW:
         case ZYDIS_MNEMONIC_VPHMINPOSUW: {
+            bool is_vex = mnem == ZYDIS_MNEMONIC_VPHMINPOSUW;
             int d = ex->op_reg[0];
             int src = ext_vec_src128(in, 1, V_MEM);
             mrs_nzcv(S4);
@@ -5309,7 +5365,8 @@ void emit_ext(const Insn *in, int live) {
             logic_reg(0, 1, 0, S0, S0, S1);
             VEORQ(d, d, d);
             ins_gpr(d, 0, S0, 4);
-            ymm_zero_hi(d);
+            if (is_vex)
+                ymm_zero_hi(d);
             msr_nzcv(S4);
             return;
         }
@@ -5549,6 +5606,44 @@ void emit_ext(const Insn *in, int live) {
             emit_pcmpistri_el0(d, s, imm, live);
             return;
         }
+        case ZYDIS_MNEMONIC_PCMPISTRM:
+        case ZYDIS_MNEMONIC_VPCMPISTRM:
+        case ZYDIS_MNEMONIC_PCMPESTRI:
+        case ZYDIS_MNEMONIC_VPCMPESTRI:
+        case ZYDIS_MNEMONIC_PCMPESTRM:
+        case ZYDIS_MNEMONIC_VPCMPESTRM: {
+            bool is_vex = (mnem == ZYDIS_MNEMONIC_VPCMPISTRM ||
+                           mnem == ZYDIS_MNEMONIC_VPCMPESTRI ||
+                           mnem == ZYDIS_MNEMONIC_VPCMPESTRM);
+            bool is_explicit = (mnem == ZYDIS_MNEMONIC_PCMPESTRI || mnem == ZYDIS_MNEMONIC_VPCMPESTRI ||
+                                mnem == ZYDIS_MNEMONIC_PCMPESTRM || mnem == ZYDIS_MNEMONIC_VPCMPESTRM);
+            bool is_mask = (mnem == ZYDIS_MNEMONIC_PCMPISTRM || mnem == ZYDIS_MNEMONIC_VPCMPISTRM ||
+                            mnem == ZYDIS_MNEMONIC_PCMPESTRM || mnem == ZYDIS_MNEMONIC_VPCMPESTRM);
+            int d = ex->op_reg[0];
+            int s = ext_vec_src128(in, 1, V_MEM);
+            u64 flags = (u64)(u8)in->imm | (is_explicit ? 0x100ULL : 0ULL) |
+                        (is_mask ? 0x200ULL : 0ULL) | ((is_explicit && in->sz == 8) ? 0x400ULL : 0ULL);
+            umov_d(S0, d, 0);
+            umov_d(S1, d, 1);
+            umov_d(S2, s, 0);
+            umov_d(S3, s, 1);
+            movimm(S4, flags);
+            svc(SVC_H_PCMPISTRI);
+            if (is_mask) {
+                fmov_to_d(0, S0);
+                ins_x(0, 1, S1);
+                if (is_vex)
+                    ymm_zero_hi(0);
+            } else {
+                mov_reg(0, 1, S0); // RCX = zero-extended 32-bit index
+            }
+            if (live) {
+                msr_nzcv(S2);
+                mov_reg(1, R_PF, S3);
+                mov_reg(1, R_AF, S4);
+            }
+            return;
+        }
 
         case ZYDIS_MNEMONIC_MPSADBW:
         case ZYDIS_MNEMONIC_VMPSADBW: {
@@ -5596,8 +5691,13 @@ void emit_ext(const Insn *in, int live) {
             int src = ex->op_reg[0];
             int mask = ex->op_reg[1];
             int base = 7; // RDI
-            if (tr_compat) {
+            if (tr_compat || in->addr32) {
                 mov_reg(0, S2, 7);
+                base = S2;
+            }
+            if (in->seg) {
+                int sreg = in->seg == 1 ? R_FS : R_GS;
+                add_reg(1, 0, 0, S2, base, sreg, 0);
                 base = S2;
             }
             for (int i = 0; i < 16; i++) {

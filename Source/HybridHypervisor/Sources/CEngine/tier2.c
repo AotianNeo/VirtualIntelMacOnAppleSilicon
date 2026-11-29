@@ -275,6 +275,8 @@ static bool t2_op_hard_forbidden(const Insn *in) {
             return true;
         case OP_XCHG:
             return in->memop; // xchg [mem], reg has an implicit LOCK prefix on x86
+        case OP_EXT:
+            return ext_insn_t2_forbidden(in);
         default:
             return false;
     }

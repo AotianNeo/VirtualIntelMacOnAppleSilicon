@@ -215,6 +215,7 @@ int ext_ymm_hi_dead_until(const Insn *list, int idx, int count, const bool *is_t
 bool ext_insn_s5_free(const Insn *in);
 bool ext_insn_s4_free(const Insn *in);
 u16 ext_insn_written_gprs(const Insn *in);
+bool ext_insn_t2_forbidden(const Insn *in);
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
 extern bool tr_page_rep;

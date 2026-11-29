@@ -245,14 +245,10 @@ static void fp_arith(const Insn *in, FpOp op) {
     }
 }
 
-// x86 cmpps predicates.
+// x86 cmpps predicates (hardware masks imm8 to 3 bits for legacy SSE).
 static void emit_cmp_pred(const Insn *in) {
     int kind = in->pfx == 0xF3 ? 2 : in->pfx == 0xF2 ? 3 : 4;
     int s = src_op(in, kind, true), d = in->reg, pred = (int)in->imm & 7;
-    if (in->imm & ~7LL) {
-        bad(in, "cmpps with an immediate above 7");
-        return;
-    }
     bool isd = kind == 3 || (kind == 4 && in->pfx == 0x66);
     u32 sz = isd ? 1u << 22 : 0;
     u32 eq = (kind == 4 ? 0x4E20E400u : 0x5E20E400u) | sz, ge = (kind == 4 ? 0x6E20E400u : 0x7E20E400u) | sz,

@@ -694,6 +694,10 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             SSE_FORM();
             in->has_imm = true;
             in->imm = *p++;
+        } else if (opc == 0xF7 && mand == 0x66) {
+            if (take_ext(rip, in, b, avail))
+                return;
+            SSE_FORM();
         } else if (opc >= 0xD0 && opc <= 0xFE) {
             SSE_FORM();
         } else if (opc == 0x34 || opc == 0x35) {
@@ -929,6 +933,11 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                     in->memop = false;
                 } else
                     set_bad(in, "xsave family");
+            } else if ((m >> 6) != 3 && mand == 0x66 && (s == 6 || s == 7)) {
+                // CLWB (66 0F AE /6) and CLFLUSHOPT (66 0F AE /7): cache-coherent no-op on Apple Silicon.
+                MODRM();
+                in->op = OP_CLFLUSH;
+                in->memop = false;
             } else
                 set_bad(in, "0F AE with a mandatory prefix");
         } else if (opc == 0xAF) {

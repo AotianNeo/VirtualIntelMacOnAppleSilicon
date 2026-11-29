@@ -1988,6 +1988,8 @@ static bool t2_loop_op_hard_forbidden(const Insn *in) {
             return true;
         case OP_XCHG:
             return in->memop;
+        case OP_EXT:
+            return ext_insn_t2_forbidden(in);
         default:
             return false;
     }

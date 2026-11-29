@@ -20,6 +20,7 @@ void mon_hvc(void);
 void mon_fp_save(void *);
 void mon_fp_restore(void *);
 void mon_t2_read_pool(void *);
+void mon_fp_save_all(void *);
 void mon_enter_guest(void);
 _Noreturn void mon_restart(void);
 
@@ -2739,6 +2740,184 @@ static void pt_split_store(u64 ea, const ArmAccess *a, u64 val) {
     stop(STOP_UNSUPPORTED, here, 5, ea, c->esr); // code on one side, a device or a non-canonical address: TCG has the whole of it
 }
 
+static void pt_write_range(u64 gpa, const u8 *buf, u32 len) {
+    while (len > 0) {
+        u32 off = (u32)(gpa & 7ULL);
+        u32 chunk = 8u - off;
+        if (chunk > len)
+            chunk = len;
+        if (off == 0 && chunk == 8u) {
+            u64 val;
+            memcpy(&val, buf, 8);
+            u64 old = __atomic_exchange_n((u64 *)RAM(gpa), val, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE) & PI_PT)
+                pt_slot_changed_impl(gpa, false, true, old, val);
+        } else {
+            memcpy(RAM(gpa), buf, chunk);
+            if (__atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE) & PI_PT)
+                pt_slot_changed(gpa & ~7ULL);
+        }
+        gpa += chunk;
+        buf += chunk;
+        len -= chunk;
+    }
+}
+
+// Emulates wide/SIMD ARM64 stores onto tracked PI_PT frames (GPR STP 8/16B, SIMD STR B/H/S/D/Q 1..16B,
+// SIMD STP S/D/Q 8/16/32B) under mon_lock(), avoiding SMP STOP_UNSUPPORTED(5) 65K-insn TCG fallbacks.
+static bool try_emulate_pt_wide_store(u64 far) {
+    LOCK_REQUIRED();
+    u32 word = *(u32 *)c->elr;
+    u8 buf[32];
+    u32 total = 0;
+    u32 rn = (word >> 5) & 31u;
+    if (rn == 31u)
+        return false;
+    u64 ea = 0;
+    bool writeback = false;
+    i64 wb_delta = 0;
+
+    if ((word & 0x7E400000u) == 0x28000000u) {
+        // GPR STP / STNP (32-bit W = 8B, 64-bit X = 16B)
+        u32 sf = word >> 31;
+        u32 elem = sf ? 8u : 4u;
+        u32 mode = (word >> 23) & 3u;
+        i64 imm = (i64)((int32_t)(word << 10) >> 25) * (i64)elem;
+        ea = c->x[rn] + (mode == 1u ? 0 : (u64)imm);
+        if (mode == 1u || mode == 3u) {
+            writeback = true;
+            wb_delta = imm;
+        }
+        u32 rt1 = word & 31u, rt2 = (word >> 10) & 31u;
+        u64 v1 = rt1 == 31u ? 0 : c->x[rt1];
+        u64 v2 = rt2 == 31u ? 0 : c->x[rt2];
+        if (sf) {
+            memcpy(buf, &v1, 8);
+            memcpy(buf + 8, &v2, 8);
+            total = 16u;
+        } else {
+            u32 w1 = (u32)v1, w2 = (u32)v2;
+            memcpy(buf, &w1, 4);
+            memcpy(buf + 4, &w2, 4);
+            total = 8u;
+        }
+    } else if ((word & 0x3E400000u) == 0x2C000000u) {
+        // SIMD/FP STP / STNP (S = 8B, D = 16B, Q = 32B VSTP128)
+        u32 opc = word >> 30;
+        if (opc == 3u)
+            return false;
+        u32 elem = 4u << opc;
+        u32 mode = (word >> 23) & 3u;
+        i64 imm = (i64)((int32_t)(word << 10) >> 25) * (i64)elem;
+        ea = c->x[rn] + (mode == 1u ? 0 : (u64)imm);
+        if (mode == 1u || mode == 3u) {
+            writeback = true;
+            wb_delta = imm;
+        }
+        u32 rt1 = word & 31u, rt2 = (word >> 10) & 31u;
+        u64 vregs[32][2] __attribute__((aligned(16)));
+        mon_fp_save_all(vregs);
+        memcpy(buf, vregs[rt1], elem);
+        memcpy(buf + elem, vregs[rt2], elem);
+        total = elem * 2u;
+    } else if ((word & 0x3F000000u) == 0x3C000000u || (word & 0x3F000000u) == 0x3D000000u) {
+        // SIMD/FP STR / STUR (B=1B, H=2B, S=4B, D=8B, Q=16B)
+        u32 size = word >> 30;
+        u32 opc = (word >> 22) & 3u;
+        u32 scale;
+        if (opc == 0u)
+            scale = size;
+        else if (opc == 2u && size == 0u)
+            scale = 4u;
+        else
+            return false;
+        total = 1u << scale;
+        if (word & (1u << 24)) {
+            ea = c->x[rn] + ((u64)((word >> 10) & 0xfffu) << scale);
+        } else if (word & (1u << 21)) {
+            if (((word >> 10) & 3u) != 2u)
+                return false;
+            u32 rm = (word >> 16) & 31u;
+            u32 option = (word >> 13) & 7u;
+            u32 sbit = (word >> 12) & 1u;
+            u64 off = rm == 31u ? 0 : c->x[rm];
+            if (option == 2u)
+                off = (u32)off;
+            else if (option == 6u)
+                off = (u64)(i64)(int32_t)off;
+            else if (option != 3u)
+                return false;
+            ea = c->x[rn] + (off << (sbit ? scale : 0u));
+        } else {
+            u32 kind = (word >> 10) & 3u;
+            if (kind == 2u)
+                return false;
+            i64 imm9 = (i64)(int32_t)(word << 11) >> 23;
+            if (kind == 0u) {
+                ea = c->x[rn] + (u64)imm9;
+            } else {
+                writeback = true;
+                wb_delta = imm9;
+                ea = c->x[rn] + (kind == 3u ? (u64)imm9 : 0);
+            }
+        }
+        u32 rt = word & 31u;
+        u64 vregs[32][2] __attribute__((aligned(16)));
+        mon_fp_save_all(vregs);
+        memcpy(buf, vregs[rt], total);
+    } else {
+        return false;
+    }
+
+    if (total == 0 || !canonical(ea) || far < ea || far >= ea + total)
+        return false;
+
+    u32 access = 2u | (c->cpl == 3 ? 4u : 0u);
+    u32 first = 4096u - (u32)(ea & 0xfffULL);
+    bool split = total > first;
+    u64 second = (ea | 0xfffULL) + 1ULL;
+    if (split && !canonical(second))
+        return false;
+
+    Walk w1 = x86_walk(c->cr3, ea, access, true);
+    if (!w1.ok) {
+        if (w1.fault_err != ~0u) {
+            raise_pf(ea, w1.fault_err, rip_here(c->elr));
+            mon_unlock();
+            return true;
+        }
+        return false;
+    }
+    Walk w2 = {0};
+    if (split) {
+        w2 = x86_walk(c->cr3, second, access, true);
+        if (!w2.ok) {
+            if (w2.fault_err != ~0u) {
+                raise_pf(second, w2.fault_err, rip_here(c->elr));
+                mon_unlock();
+                return true;
+            }
+            return false;
+        }
+    }
+    if (!is_ram(w1.gpa) || (__atomic_load_n(&page_info[w1.gpa >> 12], __ATOMIC_ACQUIRE) & PI_CODE))
+        return false;
+    if (split && (!is_ram(w2.gpa) || (__atomic_load_n(&page_info[w2.gpa >> 12], __ATOMIC_ACQUIRE) & PI_CODE)))
+        return false;
+
+    if (split) {
+        pt_write_range(w1.gpa, buf, first);
+        pt_write_range(w2.gpa, buf + first, total - first);
+    } else {
+        pt_write_range(w1.gpa, buf, total);
+    }
+    if (writeback)
+        c->x[rn] += (u64)wb_delta;
+    c->elr += 4;
+    mon_unlock();
+    return true;
+}
+
 // ---- Virtual local APIC ----
 // The hot registers answer here without leaving the VM. Registers that need another CPU or a level-triggered EOI go to the host.
 static inline bool vapic_owns(u64 gpa) { return c->apic_enabled && (gpa & ~0xfffULL) == c->apic_base; }
@@ -4309,6 +4488,9 @@ static void handle_data_abort(bool lower) {
             mon_unlock();
             return;
         }
+        // Emulate wide GPR STP (8/16B), SIMD STR (1..16B), and SIMD STP (8/16/32B) onto tracked PI_PT frames.
+        if (try_emulate_pt_wide_store(far))
+            return;
         // Other atomics and pairs: let the instruction itself run on a writable mapping for exactly one step, then resync.
         if (pt_step_slot) { // split across two tracked frames, and one step opens one: close it, or the first stays writable and its later writes go unseen
             shadow_write_finish();
@@ -6067,17 +6249,32 @@ static void helper_keep_flags(void) {
 // pcmpistri, for any imm8. Arguments as an element of a, of b, are bytes or words, signed or not; the strings end at their first zero.
 static void h_pcmpistri(void) {
     u64 a[2] = {c->x[R_S0], c->x[R_S1]}, b[2] = {c->x[R_S2], c->x[R_S3]};
-    u32 imm = (u32)c->x[R_S4], words = imm & 1, n = words ? 8 : 16, agg = (imm >> 2) & 3, la = n, lb = n, res = 0;
-    u32 bits = words ? 16 : 8, sign = imm & 2;
+    u32 raw = (u32)c->x[R_S4];
+    u32 imm = raw & 0xffu;
+    bool is_explicit = (raw & 0x100u) != 0;
+    bool is_mask = (raw & 0x200u) != 0;
+    bool len64 = (raw & 0x400u) != 0;
+    u32 words = imm & 1u, n = words ? 8u : 16u, agg = (imm >> 2) & 3u, la = n, lb = n, res = 0;
+    u32 bits = words ? 16u : 8u, sign = imm & 2u;
     int ea[16], eb[16];
     for (u32 i = n; i-- > 0;) {
         u32 x = (u32)(a[i * bits / 64] >> (i * bits % 64)) & ((1u << bits) - 1), y = (u32)(b[i * bits / 64] >> (i * bits % 64)) & ((1u << bits) - 1);
-        if (!x)
-            la = i;
-        if (!y)
-            lb = i;
+        if (!is_explicit) {
+            if (!x)
+                la = i;
+            if (!y)
+                lb = i;
+        }
         ea[i] = sign ? (int)(x << (32 - bits)) >> (32 - bits) : (int)x;
         eb[i] = sign ? (int)(y << (32 - bits)) >> (32 - bits) : (int)y;
+    }
+    if (is_explicit) {
+        i64 sa = len64 ? (i64)c->x[0] : (i64)(int32_t)c->x[0];
+        i64 sb = len64 ? (i64)c->x[2] : (i64)(int32_t)c->x[2];
+        u64 ua = sa < 0 ? (u64)(-(u64)sa) : (u64)sa;
+        u64 ub = sb < 0 ? (u64)(-(u64)sb) : (u64)sb;
+        la = ua > n ? n : (u32)ua;
+        lb = ub > n ? n : (u32)ub;
     }
     for (u32 j = 0; j < n; j++) {
         bool hit = false;
@@ -6103,7 +6300,28 @@ static void h_pcmpistri(void) {
         res ^= all;
     else if (polarity == 3)
         res ^= valid;
-    c->x[R_S0] = res ? ((imm & 0x40) ? 31 - (u32)__builtin_clz(res) : (u32)__builtin_ctz(res)) : n;
+    if (is_mask) {
+        if (imm & 0x40u) {
+            u64 lo = 0, hi = 0;
+            u64 full = words ? 0xffffULL : 0xffULL;
+            for (u32 j = 0; j < n; j++) {
+                if (res & (1u << j)) {
+                    u32 bitpos = j * bits;
+                    if (bitpos < 64u)
+                        lo |= full << bitpos;
+                    else
+                        hi |= full << (bitpos - 64u);
+                }
+            }
+            c->x[R_S0] = lo;
+            c->x[R_S1] = hi;
+        } else {
+            c->x[R_S0] = (u64)res;
+            c->x[R_S1] = 0;
+        }
+    } else {
+        c->x[R_S0] = res ? ((imm & 0x40) ? 31 - (u32)__builtin_clz(res) : (u32)__builtin_ctz(res)) : n;
+    }
     c->x[R_S2] = (lb < n ? NZCV_Z : 0) | (la < n ? NZCV_N : 0) | (res ? 0 : NZCV_C) | ((res & 1) ? NZCV_V : 0); // C holds CF inverted
     c->x[R_S3] = 1; // PF and AF clear
     c->x[R_S4] = 1;
