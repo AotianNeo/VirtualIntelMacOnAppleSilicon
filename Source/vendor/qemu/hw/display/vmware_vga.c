@@ -12599,11 +12599,12 @@ static VMStateDescription vmstate_vmvga = {
  * layer already debounces while the user drags. */
 static void vmsvga_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
 {
+    struct vmsvga_state_s *s = opaque;
     static uint32_t last_w, last_h;
+    uint32_t cur_w = 0, cur_h = 0;
     uint32_t w, h;
     char *command;
 
-    (void)opaque;
     if (head != 0 || info == NULL || info->width == 0 || info->height == 0) {
         return;
     }
@@ -12629,7 +12630,11 @@ static void vmsvga_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
     }
     w = MAX(w, 640u) & ~7u;
     h = MAX(h, 480u);
-    if (w == last_w && h == last_h) {
+    if (s != NULL) {
+        cur_w = vmsvga_read_width(s);
+        cur_h = vmsvga_read_height(s);
+    }
+    if (w == last_w && h == last_h && cur_w == w && cur_h == h) {
         return;
     }
     last_w = w;
@@ -13012,10 +13017,11 @@ static void pci_vmsvga_realize(PCIDevice *dev, Error **errp)
     }
 
     /*
-     * BAR1 is the SVGA framebuffer/GART aperture.  Keep the ordinary VRAM
-     * RAMBlock as the background mapping so legacy framebuffer accesses stay
-     * direct and migratable, while GART can overlay individual aperture pages
-     * with aliases to guest-backed MOB pages.
+     * BAR1 is the SVGA framebuffer/GART aperture.  Keep the entire VRAM
+     * RAMBlock permanently intact as a single direct-mapped region (no
+     * per-page subregions or IOMMU overlays), so HVDBT maps BAR1 directly
+     * into Stage-2 RAM at native memory bandwidth while GART coherently
+     * shadows mapped MOBs in VRAM.
      */
     memory_region_init(&s->bar1, OBJECT(dev), "vmsvga-bar1",
                        s->chip.vga.vram_size);

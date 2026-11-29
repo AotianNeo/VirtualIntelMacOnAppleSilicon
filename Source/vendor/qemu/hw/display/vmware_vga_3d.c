@@ -331,6 +331,10 @@ typedef struct vmsvga3d_gbo_cursor_s {
 typedef struct vmsvga3d_mob_s {
     SVGAMobId mobid;
     VMSVGA3DGBO gbo;
+    uint32_t gart_mapped_pages;
+    uint32_t gart_first_page;
+    bool gart_contiguous;
+    uint32_t *gart_ap_pages;
 } VMSVGA3DMob;
 
 typedef struct vmsvga3d_gb_query_s {
@@ -348,8 +352,6 @@ typedef struct vmsvga3d_gart_page_s {
     uint64_t gpa;
     SVGAMobId mobid;
     uint32_t mob_page;
-    MemoryRegion alias;
-    bool alias_active;
 } VMSVGA3DGARTPage;
 
 typedef struct vmsvga3d_dx_cotable_s {
@@ -1735,6 +1737,7 @@ static void vmsvga3d_mob_free(gpointer data)
         return;
     }
 
+    g_free(mob->gart_ap_pages);
     vmsvga3d_gbo_destroy(&mob->gbo);
     g_free(mob);
 }
@@ -1945,20 +1948,23 @@ static bool vmsvga3d_mob_define(struct vmsvga_state_s *s, SVGAMobId mobid,
     return true;
 }
 
+static void vmsvga3d_gart_detach_mob_live(struct vmsvga_state_s *s,
+                                         VMSVGA3DMob *mob, bool writeback);
+
 static bool vmsvga3d_mob_destroy(struct vmsvga_state_s *s,
                                  SVGAMobId mobid)
 {
     struct vmsvga3d_state_s *state = s != NULL ? s->svga3d : NULL;
     SVGAOTableMobEntry entry = { 0 };
+    VMSVGA3DMob *mob;
 
     if (state == NULL || state->mobs == NULL ||
         mobid == SVGA3D_INVALID_ID) {
         return false;
     }
 
+    mob = vmsvga3d_mob_get(s, mobid);
     if (!s->svga3d_capable) {
-        VMSVGA3DMob *mob = vmsvga3d_mob_get(s, mobid);
-
         if (mob != NULL &&
             !vmsvga2d_mob_mapping_invalidate_live(
                 s, mobid, mob, "2d-mob-destroy")) {
@@ -1976,17 +1982,129 @@ static bool vmsvga3d_mob_destroy(struct vmsvga_state_s *s,
             "GART backing-mob-destroy mobid=%u action=DISABLE",
             mobid);
         vmsvga3d_gart_disable_live(s);
+    } else if (mob != NULL && mob->gart_mapped_pages != 0) {
+        vmsvga3d_gart_detach_mob_live(s, mob, false);
     }
 
     vmsvga3d_gb_query_cancel_mob(s, mobid, "mob-destroy");
     return g_hash_table_remove(state->mobs, vmsvga3d_mob_key(mobid));
 }
 
+static uint8_t *vmsvga3d_gart_vram_ptr(struct vmsvga_state_s *s)
+{
+    if (s == NULL || s->vga.vram_ptr == NULL) {
+        return NULL;
+    }
+    return (uint8_t *)s->vga.vram_ptr;
+}
+
+static inline uint32_t vmsvga3d_mob_gart_ap_page(const VMSVGA3DMob *mob,
+                                                 uint32_t mob_page)
+{
+    if (mob == NULL || mob->gart_mapped_pages == 0 ||
+        mob_page >= mob->gbo.page_count) {
+        return UINT32_MAX;
+    }
+    if (mob->gart_contiguous) {
+        return mob->gart_first_page + mob_page;
+    }
+    if (mob->gart_ap_pages != NULL) {
+        return mob->gart_ap_pages[mob_page];
+    }
+    return UINT32_MAX;
+}
+
+static bool vmsvga3d_mob_gart_ensure_ap_map(VMSVGA3DMob *mob)
+{
+    uint32_t i;
+
+    if (mob == NULL || mob->gbo.page_count == 0) {
+        return false;
+    }
+    if (mob->gart_ap_pages != NULL) {
+        return true;
+    }
+    mob->gart_ap_pages = g_try_new(uint32_t, mob->gbo.page_count);
+    if (mob->gart_ap_pages == NULL) {
+        return false;
+    }
+    for (i = 0; i < mob->gbo.page_count; i++) {
+        mob->gart_ap_pages[i] = mob->gart_contiguous
+                                ? (mob->gart_first_page + i)
+                                : UINT32_MAX;
+    }
+    mob->gart_contiguous = false;
+    return true;
+}
+
+static bool vmsvga3d_mob_read_gart(struct vmsvga_state_s *s, VMSVGA3DMob *mob,
+                                   uint32_t offset, void *data, uint32_t size)
+{
+    uint8_t *vram = vmsvga3d_gart_vram_ptr(s);
+    uint8_t *dst = (uint8_t *)data;
+    uint32_t cur = offset;
+    uint32_t rem = size;
+
+    if (mob == NULL || offset > mob->gbo.size ||
+        size > mob->gbo.size - offset || (size != 0 && data == NULL)) {
+        return false;
+    }
+    if (size == 0) {
+        return true;
+    }
+    if (vram == NULL) {
+        return vmsvga3d_gbo_read(s, &mob->gbo, offset, data, size);
+    }
+
+    /* Ensure guest BAR1 writes before FIFO/CB submission are visible. */
+    smp_rmb();
+
+    if (mob->gart_contiguous) {
+        uint64_t ap_off =
+            ((uint64_t)mob->gart_first_page << VMSVGA3D_GBO_PAGE_SHIFT) +
+            offset;
+        if (ap_off <= s->vga.vram_size &&
+            size <= (uint64_t)s->vga.vram_size - ap_off) {
+            memcpy(dst, vram + ap_off, size);
+            return true;
+        }
+    }
+
+    while (rem > 0) {
+        uint32_t mp = cur >> VMSVGA3D_GBO_PAGE_SHIFT;
+        uint32_t page_off = cur & (VMSVGA3D_GBO_PAGE_SIZE - 1u);
+        uint32_t chunk = MIN(rem, VMSVGA3D_GBO_PAGE_SIZE - page_off);
+        uint32_t ap_page = vmsvga3d_mob_gart_ap_page(mob, mp);
+
+        if (ap_page != UINT32_MAX) {
+            uint64_t ap_off =
+                ((uint64_t)ap_page << VMSVGA3D_GBO_PAGE_SHIFT) + page_off;
+            if (ap_off <= s->vga.vram_size &&
+                chunk <= (uint64_t)s->vga.vram_size - ap_off) {
+                memcpy(dst, vram + ap_off, chunk);
+            } else {
+                return false;
+            }
+        } else if (!vmsvga3d_gbo_read(s, &mob->gbo, cur, dst, chunk)) {
+            return false;
+        }
+        dst += chunk;
+        cur += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
 static bool vmsvga3d_mob_read(struct vmsvga_state_s *s, VMSVGA3DMob *mob,
                               uint32_t offset, void *data, uint32_t size)
 {
-    return mob != NULL &&
-           vmsvga3d_gbo_read(s, &mob->gbo, offset, data, size);
+    if (mob == NULL) {
+        return false;
+    }
+    if (mob->gart_mapped_pages != 0) {
+        return vmsvga3d_mob_read_gart(s, mob, offset, data, size);
+    }
+    return vmsvga3d_gbo_read(s, &mob->gbo, offset, data, size);
 }
 
 static bool vmsvga3d_mob_read_cursor(struct vmsvga_state_s *s,
@@ -1995,8 +2113,13 @@ static bool vmsvga3d_mob_read_cursor(struct vmsvga_state_s *s,
                                      uint32_t offset, void *data,
                                      uint32_t size)
 {
-    return mob != NULL &&
-           vmsvga3d_gbo_transfer_cursor(s, &mob->gbo, cursor, offset,
+    if (mob == NULL) {
+        return false;
+    }
+    if (mob->gart_mapped_pages != 0) {
+        return vmsvga3d_mob_read_gart(s, mob, offset, data, size);
+    }
+    return vmsvga3d_gbo_transfer_cursor(s, &mob->gbo, cursor, offset,
                                         NULL, data, size, false);
 }
 
@@ -2004,8 +2127,59 @@ static bool vmsvga3d_mob_write(struct vmsvga_state_s *s, VMSVGA3DMob *mob,
                                uint32_t offset, const void *data,
                                uint32_t size)
 {
-    return mob != NULL &&
-           vmsvga3d_gbo_write(s, &mob->gbo, offset, data, size);
+    uint8_t *vram;
+
+    if (mob == NULL ||
+        !vmsvga3d_gbo_write(s, &mob->gbo, offset, data, size)) {
+        return false;
+    }
+    if (mob->gart_mapped_pages == 0 || size == 0) {
+        return true;
+    }
+
+    vram = vmsvga3d_gart_vram_ptr(s);
+    if (vram == NULL) {
+        return true;
+    }
+
+    if (mob->gart_contiguous) {
+        uint64_t ap_off =
+            ((uint64_t)mob->gart_first_page << VMSVGA3D_GBO_PAGE_SHIFT) +
+            offset;
+        if (ap_off <= s->vga.vram_size &&
+            size <= (uint64_t)s->vga.vram_size - ap_off) {
+            memcpy(vram + ap_off, data, size);
+            smp_wmb();
+            return true;
+        }
+    }
+
+    {
+        const uint8_t *src = (const uint8_t *)data;
+        uint32_t cur = offset;
+        uint32_t rem = size;
+
+        while (rem > 0) {
+            uint32_t mp = cur >> VMSVGA3D_GBO_PAGE_SHIFT;
+            uint32_t page_off = cur & (VMSVGA3D_GBO_PAGE_SIZE - 1u);
+            uint32_t chunk = MIN(rem, VMSVGA3D_GBO_PAGE_SIZE - page_off);
+            uint32_t ap_page = vmsvga3d_mob_gart_ap_page(mob, mp);
+
+            if (ap_page != UINT32_MAX) {
+                uint64_t ap_off =
+                    ((uint64_t)ap_page << VMSVGA3D_GBO_PAGE_SHIFT) + page_off;
+                if (ap_off <= s->vga.vram_size &&
+                    chunk <= (uint64_t)s->vga.vram_size - ap_off) {
+                    memcpy(vram + ap_off, src, chunk);
+                }
+            }
+            src += chunk;
+            cur += chunk;
+            rem -= chunk;
+        }
+        smp_wmb();
+    }
+    return true;
 }
 
 static uint32_t vmsvga3d_gart_max_pages(const struct vmsvga_state_s *s)
@@ -2020,77 +2194,187 @@ static uint32_t vmsvga3d_gart_max_pages(const struct vmsvga_state_s *s)
     return (uint32_t)MIN(pages, (uint64_t)UINT32_MAX);
 }
 
-static MemoryRegion *vmsvga3d_gart_bar1(struct vmsvga_state_s *s)
+static bool vmsvga3d_gart_validate_range(uint64_t gpa, uint64_t bytes)
 {
-    struct pci_vmsvga_state_s *pci_vmsvga;
-
-    if (s == NULL) {
-        return NULL;
-    }
-
-    pci_vmsvga = container_of(s, struct pci_vmsvga_state_s, chip);
-    return &pci_vmsvga->bar1;
-}
-
-static bool vmsvga3d_gart_resolve_page(uint64_t gpa,
-                                       MemoryRegionSection *section)
-{
-    if (section == NULL || address_space_memory.root == NULL) {
+    if (address_space_memory.root == NULL || bytes == 0 ||
+        (gpa & (VMSVGA3D_GBO_PAGE_SIZE - 1u)) != 0 ||
+        (bytes & (VMSVGA3D_GBO_PAGE_SIZE - 1u)) != 0) {
         return false;
     }
 
-    *section = memory_region_find(address_space_memory.root, gpa,
-                                  VMSVGA3D_GBO_PAGE_SIZE);
-    if (section->mr == NULL ||
-        int128_get64(section->size) < VMSVGA3D_GBO_PAGE_SIZE) {
-        if (section->mr != NULL) {
-            memory_region_unref(section->mr);
-            section->mr = NULL;
+    while (bytes > 0) {
+        MemoryRegionSection section =
+            memory_region_find(address_space_memory.root, gpa, bytes);
+        uint64_t sec_size;
+        uint64_t covered;
+
+        if (section.mr == NULL) {
+            return false;
         }
-        return false;
+        sec_size = int128_get64(section.size);
+        memory_region_unref(section.mr);
+        if (sec_size < VMSVGA3D_GBO_PAGE_SIZE) {
+            return false;
+        }
+        covered = MIN(bytes, sec_size) &
+                  ~(uint64_t)(VMSVGA3D_GBO_PAGE_SIZE - 1u);
+        if (covered == 0) {
+            return false;
+        }
+        gpa += covered;
+        bytes -= covered;
     }
 
     return true;
 }
 
-static void vmsvga3d_gart_page_remove_alias(struct vmsvga_state_s *s,
-                                             VMSVGA3DGARTPage *page)
+static void vmsvga3d_gart_flush_and_clear_range(struct vmsvga_state_s *s,
+                                                uint32_t first_page,
+                                                uint32_t num_pages,
+                                                bool writeback)
 {
-    MemoryRegion *bar1;
+    struct vmsvga3d_state_s *state = s != NULL ? s->svga3d : NULL;
+    uint8_t *vram = vmsvga3d_gart_vram_ptr(s);
+    uint32_t p;
+    uint32_t end;
 
-    if (page == NULL || !page->alias_active) {
+    if (state == NULL || state->gart_pages == NULL || num_pages == 0 ||
+        first_page >= state->gart_page_count) {
         return;
     }
 
-    bar1 = vmsvga3d_gart_bar1(s);
-    if (bar1 != NULL) {
-        memory_region_del_subregion(bar1, &page->alias);
+    end = first_page + MIN(num_pages, state->gart_page_count - first_page);
+    if (writeback && vram != NULL) {
+        smp_rmb();
     }
-    object_unparent(OBJECT(&page->alias));
-    page->alias_active = false;
+
+    p = first_page;
+    while (p < end) {
+        VMSVGA3DGARTPage *e = &state->gart_pages[p];
+        SVGAMobId mid;
+        uint32_t start_ap;
+        uint32_t start_mp;
+        uint32_t run;
+        uint32_t k;
+        VMSVGA3DMob *mob;
+
+        if (e->mobid == SVGA3D_INVALID_ID) {
+            p++;
+            continue;
+        }
+
+        mid = e->mobid;
+        start_ap = p;
+        start_mp = e->mob_page;
+        run = 1;
+        while (p + run < end &&
+               state->gart_pages[p + run].mobid == mid &&
+               state->gart_pages[p + run].mob_page == start_mp + run) {
+            run++;
+        }
+
+        mob = vmsvga3d_mob_get(s, mid);
+        if (mob != NULL) {
+            if (writeback && vram != NULL) {
+                uint64_t mob_off =
+                    (uint64_t)start_mp << VMSVGA3D_GBO_PAGE_SHIFT;
+                uint64_t ap_off =
+                    (uint64_t)start_ap << VMSVGA3D_GBO_PAGE_SHIFT;
+
+                if (mob_off < mob->gbo.size && ap_off < s->vga.vram_size) {
+                    uint64_t bytes =
+                        (uint64_t)run << VMSVGA3D_GBO_PAGE_SHIFT;
+                    bytes = MIN(bytes, (uint64_t)mob->gbo.size - mob_off);
+                    bytes = MIN(bytes, (uint64_t)s->vga.vram_size - ap_off);
+                    if (bytes > 0) {
+                        (void)vmsvga3d_gbo_write(s, &mob->gbo,
+                                                 (uint32_t)mob_off,
+                                                 vram + ap_off,
+                                                 (size_t)bytes);
+                    }
+                }
+            }
+
+            if (mob->gart_mapped_pages <= run) {
+                mob->gart_mapped_pages = 0;
+                mob->gart_first_page = 0;
+                mob->gart_contiguous = false;
+                g_free(mob->gart_ap_pages);
+                mob->gart_ap_pages = NULL;
+            } else {
+                if (mob->gart_contiguous) {
+                    (void)vmsvga3d_mob_gart_ensure_ap_map(mob);
+                }
+                if (mob->gart_ap_pages != NULL) {
+                    for (k = 0; k < run; k++) {
+                        uint32_t mp = start_mp + k;
+                        if (mp < mob->gbo.page_count &&
+                            mob->gart_ap_pages[mp] == start_ap + k) {
+                            mob->gart_ap_pages[mp] = UINT32_MAX;
+                        }
+                    }
+                }
+                mob->gart_mapped_pages -= run;
+            }
+        }
+
+        for (k = 0; k < run; k++) {
+            state->gart_pages[start_ap + k].gpa = 0;
+            state->gart_pages[start_ap + k].mobid = SVGA3D_INVALID_ID;
+            state->gart_pages[start_ap + k].mob_page = 0;
+        }
+        p += run;
+    }
 }
 
-static void vmsvga3d_gart_page_install_alias(
-    struct vmsvga_state_s *s, VMSVGA3DGARTPage *page,
-    uint32_t aperture_page, const MemoryRegionSection *section)
+static void vmsvga3d_gart_detach_mob_live(struct vmsvga_state_s *s,
+                                         VMSVGA3DMob *mob, bool writeback)
 {
-    struct pci_vmsvga_state_s *pci_vmsvga;
-    g_autofree char *name = NULL;
+    struct vmsvga3d_state_s *state = s != NULL ? s->svga3d : NULL;
+    uint32_t page;
 
-    if (s == NULL || page == NULL || section == NULL || section->mr == NULL) {
+    if (state == NULL || mob == NULL || mob->gart_mapped_pages == 0) {
         return;
     }
 
-    pci_vmsvga = container_of(s, struct pci_vmsvga_state_s, chip);
-    name = g_strdup_printf("vmsvga-gart-%u", aperture_page);
-    memory_region_init_alias(&page->alias, OBJECT(pci_vmsvga), name,
-                             section->mr, section->offset_within_region,
-                             VMSVGA3D_GBO_PAGE_SIZE);
-    memory_region_add_subregion_overlap(&pci_vmsvga->bar1,
-                                        (hwaddr)aperture_page *
-                                            VMSVGA3D_GBO_PAGE_SIZE,
-                                        &page->alias, 1);
-    page->alias_active = true;
+    if (state->gart_pages == NULL) {
+        mob->gart_mapped_pages = 0;
+        mob->gart_first_page = 0;
+        mob->gart_contiguous = false;
+        g_free(mob->gart_ap_pages);
+        mob->gart_ap_pages = NULL;
+        return;
+    }
+
+    if (mob->gart_contiguous &&
+        mob->gart_first_page < state->gart_page_count) {
+        uint32_t n = MIN(mob->gbo.page_count,
+                         state->gart_page_count - mob->gart_first_page);
+        vmsvga3d_gart_flush_and_clear_range(s, mob->gart_first_page, n,
+                                            writeback);
+        if (mob->gart_mapped_pages == 0) {
+            return;
+        }
+    }
+
+    for (page = 0; page < state->gart_page_count && mob->gart_mapped_pages != 0;
+         page++) {
+        if (state->gart_pages[page].mobid == mob->mobid) {
+            uint32_t run = 1;
+            while (page + run < state->gart_page_count &&
+                   state->gart_pages[page + run].mobid == mob->mobid) {
+                run++;
+            }
+            vmsvga3d_gart_flush_and_clear_range(s, page, run, writeback);
+            page += run - 1u;
+        }
+    }
+
+    mob->gart_mapped_pages = 0;
+    mob->gart_first_page = 0;
+    mob->gart_contiguous = false;
+    g_free(mob->gart_ap_pages);
+    mob->gart_ap_pages = NULL;
 }
 
 static void vmsvga3d_gart_clear_pages(struct vmsvga3d_state_s *state)
@@ -2105,25 +2389,19 @@ static void vmsvga3d_gart_clear_pages(struct vmsvga3d_state_s *state)
         state->gart_pages[page].gpa = 0;
         state->gart_pages[page].mobid = SVGA3D_INVALID_ID;
         state->gart_pages[page].mob_page = 0;
-        state->gart_pages[page].alias_active = false;
     }
 }
 
 static void vmsvga3d_gart_disable_live(struct vmsvga_state_s *s)
 {
     struct vmsvga3d_state_s *state = s != NULL ? s->svga3d : NULL;
-    uint32_t page;
 
     if (state == NULL) {
         return;
     }
 
-    if (state->gart_pages != NULL) {
-        memory_region_transaction_begin();
-        for (page = 0; page < state->gart_page_count; page++) {
-            vmsvga3d_gart_page_remove_alias(s, &state->gart_pages[page]);
-        }
-        memory_region_transaction_commit();
+    if (state->gart_pages != NULL && state->gart_page_count != 0) {
+        vmsvga3d_gart_flush_and_clear_range(s, 0, state->gart_page_count, true);
     }
 
     g_free(state->gart_pages);
@@ -2201,16 +2479,15 @@ static bool vmsvga3d_gart_map_mob_live(struct vmsvga_state_s *s,
                                        SVGAMobId mobid, uint32_t gart_offset)
 {
     struct vmsvga3d_state_s *state = s != NULL ? s->svga3d : NULL;
+    uint8_t *vram = vmsvga3d_gart_vram_ptr(s);
     VMSVGA3DMob *mob;
-    MemoryRegionSection *sections;
-    uint64_t *gpas;
     uint32_t first_page;
     uint32_t mob_page = 0;
     uint32_t run_index;
-    uint32_t page;
-    bool ok = false;
+    uint64_t map_bytes;
 
-    if (state == NULL || !state->gart_enabled || state->gart_pages == NULL ||
+    if (state == NULL || vram == NULL || !state->gart_enabled ||
+        state->gart_pages == NULL ||
         (gart_offset & (VMSVGA3D_GBO_PAGE_SIZE - 1u)) != 0) {
         return false;
     }
@@ -2234,26 +2511,52 @@ static bool vmsvga3d_gart_map_mob_live(struct vmsvga_state_s *s,
         return true;
     }
 
-    sections = g_try_new0(MemoryRegionSection, mob->gbo.page_count);
-    gpas = g_try_new(uint64_t, mob->gbo.page_count);
-    if (sections == NULL || gpas == NULL) {
-        g_free(sections);
-        g_free(gpas);
+    map_bytes = (uint64_t)mob->gbo.page_count << VMSVGA3D_GBO_PAGE_SHIFT;
+    if ((uint64_t)gart_offset > s->vga.vram_size ||
+        map_bytes > (uint64_t)s->vga.vram_size - gart_offset) {
+        return false;
+    }
+
+    for (run_index = 0; run_index < mob->gbo.run_count; run_index++) {
+        const VMSVGA3DGBORun *run = &mob->gbo.runs[run_index];
+        uint64_t run_bytes = (uint64_t)run->pages * VMSVGA3D_GBO_PAGE_SIZE;
+
+        if (run->pages > mob->gbo.page_count - mob_page ||
+            !vmsvga3d_gart_validate_range(run->gpa, run_bytes)) {
+            return false;
+        }
+        mob_page += run->pages;
+    }
+
+    if (mob_page != mob->gbo.page_count) {
         return false;
     }
 
     /*
-     * The VMware host owns the serialized 64-bit GART PTE format.  The guest
-     * command supplies only a MOB id and aperture offset, so keep the
-     * equivalent translation as host-side shadow state rather than inventing
-     * guest-visible PTE bits.  Snapshot GPAs at MAP time so DESTROY_GB_MOB
-     * followed by UNMAP_GART_RANGE, as used by the Win7 KMD, remains valid.
-     *
-     * Resolve the complete mapping before changing BAR1 so MAP is atomic from
-     * the guest's point of view.  Each alias points at the actual system-memory
-     * leaf for the MOB page, keeping CPU aperture accesses coherent with MOB
-     * reads/writes without a software shadow copy.
+     * Flush any existing GART mappings overlapping the destination aperture
+     * range (or any prior GART mapping of this same MOB) back to guest RAM
+     * before populating the VRAM-backed aperture window.  Keeping BAR1 as a
+     * single permanently direct-mapped VRAM region avoids both QEMU FlatView
+     * rebuilds (~980 ms) and HVDBT MMIO traps (~4.8M exits / 6-12 s per 4K
+     * surface write).
      */
+    vmsvga3d_gart_flush_and_clear_range(s, first_page, mob->gbo.page_count,
+                                        true);
+    if (mob->gart_mapped_pages != 0) {
+        vmsvga3d_gart_detach_mob_live(s, mob, true);
+    }
+
+    if (mob->gbo.size > 0 &&
+        !vmsvga3d_gbo_read(s, &mob->gbo, 0, vram + gart_offset,
+                           mob->gbo.size)) {
+        return false;
+    }
+    if (map_bytes > mob->gbo.size) {
+        memset(vram + gart_offset + mob->gbo.size, 0,
+               (size_t)(map_bytes - mob->gbo.size));
+    }
+
+    mob_page = 0;
     for (run_index = 0; run_index < mob->gbo.run_count; run_index++) {
         const VMSVGA3DGBORun *run = &mob->gbo.runs[run_index];
         uint32_t run_page;
@@ -2261,45 +2564,22 @@ static bool vmsvga3d_gart_map_mob_live(struct vmsvga_state_s *s,
         for (run_page = 0; run_page < run->pages; run_page++, mob_page++) {
             uint64_t gpa = run->gpa +
                            (uint64_t)run_page * VMSVGA3D_GBO_PAGE_SIZE;
+            uint32_t ap_page = first_page + mob_page;
+            VMSVGA3DGARTPage *entry = &state->gart_pages[ap_page];
 
-            if (mob_page >= mob->gbo.page_count ||
-                !vmsvga3d_gart_resolve_page(gpa, &sections[mob_page])) {
-                goto out;
-            }
-            gpas[mob_page] = gpa;
+            entry->gpa = gpa;
+            entry->mobid = mobid;
+            entry->mob_page = mob_page;
         }
     }
 
-    if (mob_page != mob->gbo.page_count) {
-        goto out;
-    }
+    mob->gart_mapped_pages = mob->gbo.page_count;
+    mob->gart_first_page = first_page;
+    mob->gart_contiguous = true;
+    g_free(mob->gart_ap_pages);
+    mob->gart_ap_pages = NULL;
 
-    memory_region_transaction_begin();
-    for (page = 0; page < mob->gbo.page_count; page++) {
-        VMSVGA3DGARTPage *entry = &state->gart_pages[first_page + page];
-
-        vmsvga3d_gart_page_remove_alias(s, entry);
-        vmsvga3d_gart_page_install_alias(s, entry, first_page + page,
-                                         &sections[page]);
-        entry->gpa = gpas[page];
-        entry->mobid = mobid;
-        entry->mob_page = page;
-    }
-    memory_region_transaction_commit();
-    ok = true;
-
-out:
-    for (page = 0; page < mob->gbo.page_count; page++) {
-        if (sections[page].mr != NULL) {
-            memory_region_unref(sections[page].mr);
-        }
-    }
-    g_free(sections);
-    g_free(gpas);
-
-    if (!ok) {
-        return false;
-    }
+    smp_wmb();
 
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
@@ -2313,9 +2593,9 @@ static bool vmsvga3d_gart_unmap_live(struct vmsvga_state_s *s,
 {
     struct vmsvga3d_state_s *state = s != NULL ? s->svga3d : NULL;
     uint32_t first_page;
-    uint32_t page;
 
-    if (state == NULL || !state->gart_enabled || state->gart_pages == NULL ||
+    if (state == NULL || !state->gart_enabled ||
+        state->gart_pages == NULL ||
         (gart_offset & (VMSVGA3D_GBO_PAGE_SIZE - 1u)) != 0) {
         return false;
     }
@@ -2326,16 +2606,7 @@ static bool vmsvga3d_gart_unmap_live(struct vmsvga_state_s *s,
         return false;
     }
 
-    memory_region_transaction_begin();
-    for (page = 0; page < num_pages; page++) {
-        VMSVGA3DGARTPage *entry = &state->gart_pages[first_page + page];
-
-        vmsvga3d_gart_page_remove_alias(s, entry);
-        entry->gpa = 0;
-        entry->mobid = SVGA3D_INVALID_ID;
-        entry->mob_page = 0;
-    }
-    memory_region_transaction_commit();
+    vmsvga3d_gart_flush_and_clear_range(s, first_page, num_pages, true);
 
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
@@ -2366,6 +2637,105 @@ static bool vmsvga3d_gbo_page_gpa(const VMSVGA3DGBO *gbo,
     return true;
 }
 
+static void vmsvga3d_gart_refresh_mob_swap(struct vmsvga_state_s *s,
+                                          VMSVGA3DMob *mob,
+                                          VMSVGA3DGBO *old_gbo,
+                                          uint32_t *out_refreshed,
+                                          uint32_t *out_invalidated)
+{
+    struct vmsvga3d_state_s *state = s != NULL ? s->svga3d : NULL;
+    uint8_t *vram = vmsvga3d_gart_vram_ptr(s);
+    uint32_t refreshed = 0;
+    uint32_t invalidated = 0;
+    uint32_t page;
+
+    if (out_refreshed != NULL) {
+        *out_refreshed = 0;
+    }
+    if (out_invalidated != NULL) {
+        *out_invalidated = 0;
+    }
+    if (state == NULL || mob == NULL || !state->gart_enabled ||
+        state->gart_pages == NULL || mob->gart_mapped_pages == 0) {
+        return;
+    }
+
+    if (vram != NULL) {
+        smp_rmb();
+    }
+
+    g_free(mob->gart_ap_pages);
+    mob->gart_ap_pages = NULL;
+    mob->gart_mapped_pages = 0;
+    mob->gart_first_page = 0;
+    mob->gart_contiguous = false;
+
+    for (page = 0; page < state->gart_page_count; page++) {
+        VMSVGA3DGARTPage *gart_page = &state->gart_pages[page];
+        uint64_t ap_off = (uint64_t)page << VMSVGA3D_GBO_PAGE_SHIFT;
+        uint64_t gpa;
+
+        if (gart_page->mobid != mob->mobid) {
+            continue;
+        }
+
+        /* Flush any dirty BAR1 writes back to old_gbo before switching. */
+        if (vram != NULL && old_gbo != NULL && ap_off < s->vga.vram_size) {
+            uint64_t old_off =
+                (uint64_t)gart_page->mob_page << VMSVGA3D_GBO_PAGE_SHIFT;
+            if (old_off < old_gbo->size) {
+                uint64_t chunk = MIN((uint64_t)VMSVGA3D_GBO_PAGE_SIZE,
+                                     (uint64_t)old_gbo->size - old_off);
+                chunk = MIN(chunk, (uint64_t)s->vga.vram_size - ap_off);
+                if (chunk > 0) {
+                    (void)vmsvga3d_gbo_write(s, old_gbo, (uint32_t)old_off,
+                                             vram + ap_off, (size_t)chunk);
+                }
+            }
+        }
+
+        if (vmsvga3d_gbo_page_gpa(&mob->gbo, gart_page->mob_page, &gpa) &&
+            vmsvga3d_gart_validate_range(gpa, VMSVGA3D_GBO_PAGE_SIZE) &&
+            vmsvga3d_mob_gart_ensure_ap_map(mob)) {
+            gart_page->gpa = gpa;
+            mob->gart_ap_pages[gart_page->mob_page] = page;
+            mob->gart_mapped_pages++;
+            if (vram != NULL && ap_off + VMSVGA3D_GBO_PAGE_SIZE <=
+                                    s->vga.vram_size) {
+                uint64_t new_off =
+                    (uint64_t)gart_page->mob_page << VMSVGA3D_GBO_PAGE_SHIFT;
+                uint64_t chunk = 0;
+                if (new_off < mob->gbo.size) {
+                    chunk = MIN((uint64_t)VMSVGA3D_GBO_PAGE_SIZE,
+                                (uint64_t)mob->gbo.size - new_off);
+                    (void)vmsvga3d_gbo_read(s, &mob->gbo, (uint32_t)new_off,
+                                            vram + ap_off, (size_t)chunk);
+                }
+                if (chunk < VMSVGA3D_GBO_PAGE_SIZE) {
+                    memset(vram + ap_off + chunk, 0,
+                           (size_t)(VMSVGA3D_GBO_PAGE_SIZE - chunk));
+                }
+            }
+            refreshed++;
+        } else {
+            gart_page->gpa = 0;
+            gart_page->mobid = SVGA3D_INVALID_ID;
+            gart_page->mob_page = 0;
+            invalidated++;
+        }
+    }
+
+    if (refreshed > 0) {
+        smp_wmb();
+    }
+    if (out_refreshed != NULL) {
+        *out_refreshed = refreshed;
+    }
+    if (out_invalidated != NULL) {
+        *out_invalidated = invalidated;
+    }
+}
+
 static bool vmsvga3d_mob_redefine(struct vmsvga_state_s *s,
                                   SVGAMobId mobid, SVGAMobFormat format,
                                   PPN64 base, uint32_t size)
@@ -2377,7 +2747,6 @@ static bool vmsvga3d_mob_redefine(struct vmsvga_state_s *s,
     VMSVGA3DMob *mob;
     uint32_t refreshed = 0;
     uint32_t invalidated = 0;
-    uint32_t page;
 
     if (state == NULL || mobid == SVGA3D_INVALID_ID) {
         return false;
@@ -2439,67 +2808,7 @@ static bool vmsvga3d_mob_redefine(struct vmsvga_state_s *s,
     old = mob->gbo;
     mob->gbo = replacement;
 
-    /*
-     * MAP_MOB_INTO_GART stores a snapshot of each translated MOB page in the
-     * host-side GART shadow.  A redefine changes that translation without a
-     * new MAP command, so refresh every shadow entry which still names this
-     * MOB.  Entries that referred to pages beyond a newly smaller MOB become
-     * unmapped instead of retaining stale guest physical addresses.
-     */
-    if (state->gart_enabled && state->gart_pages != NULL) {
-        MemoryRegionSection *sections =
-            g_new0(MemoryRegionSection, state->gart_page_count);
-        uint64_t *gpas = g_new0(uint64_t, state->gart_page_count);
-        bool *resolved = g_new0(bool, state->gart_page_count);
-
-        for (page = 0; page < state->gart_page_count; page++) {
-            VMSVGA3DGARTPage *gart_page = &state->gart_pages[page];
-            uint64_t gpa;
-
-            if (gart_page->mobid != mobid) {
-                continue;
-            }
-
-            if (vmsvga3d_gbo_page_gpa(&mob->gbo, gart_page->mob_page,
-                                       &gpa) &&
-                vmsvga3d_gart_resolve_page(gpa, &sections[page])) {
-                gpas[page] = gpa;
-                resolved[page] = true;
-            }
-        }
-
-        memory_region_transaction_begin();
-        for (page = 0; page < state->gart_page_count; page++) {
-            VMSVGA3DGARTPage *gart_page = &state->gart_pages[page];
-
-            if (gart_page->mobid != mobid) {
-                continue;
-            }
-
-            vmsvga3d_gart_page_remove_alias(s, gart_page);
-            if (resolved[page]) {
-                vmsvga3d_gart_page_install_alias(s, gart_page, page,
-                                                 &sections[page]);
-                gart_page->gpa = gpas[page];
-                refreshed++;
-            } else {
-                gart_page->gpa = 0;
-                gart_page->mobid = SVGA3D_INVALID_ID;
-                gart_page->mob_page = 0;
-                invalidated++;
-            }
-        }
-        memory_region_transaction_commit();
-
-        for (page = 0; page < state->gart_page_count; page++) {
-            if (sections[page].mr != NULL) {
-                memory_region_unref(sections[page].mr);
-            }
-        }
-        g_free(resolved);
-        g_free(gpas);
-        g_free(sections);
-    }
+    vmsvga3d_gart_refresh_mob_swap(s, mob, &old, &refreshed, &invalidated);
 
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
@@ -2525,7 +2834,6 @@ static bool vmsvga2d_mob_update_mapping_live(struct vmsvga_state_s *s,
     VMSVGA3DMob *mob;
     uint32_t refreshed = 0;
     uint32_t invalidated = 0;
-    uint32_t page;
 
     if (s == NULL || s->svga3d_capable || state == NULL ||
         mobid == SVGA3D_INVALID_ID) {
@@ -2568,65 +2876,7 @@ static bool vmsvga2d_mob_update_mapping_live(struct vmsvga_state_s *s,
     old = mob->gbo;
     mob->gbo = replacement;
 
-    /*
-     * MAP_MOB_INTO_GART stores resolved guest pages in the host-side GART
-     * shadow.  Updating a MOB page table changes those translations without a
-     * new MAP command, so refresh every GART entry which still names this MOB.
-     */
-    if (state->gart_enabled && state->gart_pages != NULL) {
-        MemoryRegionSection *sections =
-            g_new0(MemoryRegionSection, state->gart_page_count);
-        uint64_t *gpas = g_new0(uint64_t, state->gart_page_count);
-        bool *resolved = g_new0(bool, state->gart_page_count);
-
-        for (page = 0; page < state->gart_page_count; page++) {
-            VMSVGA3DGARTPage *gart_page = &state->gart_pages[page];
-            uint64_t gpa;
-
-            if (gart_page->mobid != mobid) {
-                continue;
-            }
-
-            if (vmsvga3d_gbo_page_gpa(&mob->gbo, gart_page->mob_page,
-                                       &gpa) &&
-                vmsvga3d_gart_resolve_page(gpa, &sections[page])) {
-                gpas[page] = gpa;
-                resolved[page] = true;
-            }
-        }
-
-        memory_region_transaction_begin();
-        for (page = 0; page < state->gart_page_count; page++) {
-            VMSVGA3DGARTPage *gart_page = &state->gart_pages[page];
-
-            if (gart_page->mobid != mobid) {
-                continue;
-            }
-
-            vmsvga3d_gart_page_remove_alias(s, gart_page);
-            if (resolved[page]) {
-                vmsvga3d_gart_page_install_alias(s, gart_page, page,
-                                                 &sections[page]);
-                gart_page->gpa = gpas[page];
-                refreshed++;
-            } else {
-                gart_page->gpa = 0;
-                gart_page->mobid = SVGA3D_INVALID_ID;
-                gart_page->mob_page = 0;
-                invalidated++;
-            }
-        }
-        memory_region_transaction_commit();
-
-        for (page = 0; page < state->gart_page_count; page++) {
-            if (sections[page].mr != NULL) {
-                memory_region_unref(sections[page].mr);
-            }
-        }
-        g_free(resolved);
-        g_free(gpas);
-        g_free(sections);
-    }
+    vmsvga3d_gart_refresh_mob_swap(s, mob, &old, &refreshed, &invalidated);
 
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,

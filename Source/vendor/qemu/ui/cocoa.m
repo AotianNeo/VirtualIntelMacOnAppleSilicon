@@ -293,6 +293,7 @@ static void handleAnyDeviceErrors(Error * err)
     uint32_t lastSentResizeH;
     NSSize programmaticResizeSize;
     int64_t programmaticResizeUntilMs;
+    BOOL inProgrammaticResize;
     BOOL userResized;
     QEMUCursor *cursor;
     int mouseX;
@@ -304,7 +305,10 @@ static void handleAnyDeviceErrors(Error * err)
                opaque:(void *)opaque;
 - (void) presentIosurfaceForce:(BOOL)force;
 - (void) scheduleDynamicResize;
+- (void) scheduleDynamicResizeWithDelay:(NSTimeInterval)delay;
+- (void) resizeWindow;
 - (void) resetWindowSize;
+- (BOOL) hasUserResized;
 - (void) grabMouse;
 - (void) ungrabMouse;
 - (void) setFullGrab:(id)sender;
@@ -642,8 +646,11 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     CGFloat targetH = (CGFloat)screen.height / scale;
 
     NSScreen *scr = [win screen] ?: [NSScreen mainScreen];
+    NSRect vis = NSZeroRect;
+    BOOL haveVis = NO;
     if (scr) {
-        NSRect vis = [scr visibleFrame];
+        vis = [scr visibleFrame];
+        haveVis = (vis.size.width > 0 && vis.size.height > 0);
         NSRect maxContent = [win contentRectForFrameRect:vis];
         if (maxContent.size.width > 0 && maxContent.size.height > 0 &&
             (targetW > maxContent.size.width || targetH > maxContent.size.height)) {
@@ -663,17 +670,44 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         return;
     }
 
-    programmaticResizeSize = NSMakeSize(targetW, targetH);
-    programmaticResizeUntilMs = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 500;
     if (resizeDebounceTimer) {
         [resizeDebounceTimer invalidate];
         [resizeDebounceTimer release];
         resizeDebounceTimer = nil;
     }
-    [win setContentSize:NSMakeSize(targetW, targetH)];
+    NSRect curFrame = [win frame];
+    NSRect newFrame = [win frameRectForContentRect:NSMakeRect(0, 0, targetW, targetH)];
+    newFrame.origin.x = curFrame.origin.x;
+    newFrame.origin.y = NSMaxY(curFrame) - newFrame.size.height;
+    if (haveVis) {
+        if (NSMaxX(newFrame) > NSMaxX(vis)) {
+            newFrame.origin.x = NSMaxX(vis) - newFrame.size.width;
+        }
+        if (newFrame.origin.x < vis.origin.x) {
+            newFrame.origin.x = vis.origin.x;
+        }
+        if (NSMaxY(newFrame) > NSMaxY(vis)) {
+            newFrame.origin.y = NSMaxY(vis) - newFrame.size.height;
+        }
+        if (newFrame.origin.y < vis.origin.y) {
+            newFrame.origin.y = vis.origin.y;
+        }
+    }
+    inProgrammaticResize = YES;
+    [win setFrame:newFrame display:YES];
+    inProgrammaticResize = NO;
+    /* Record the ACTUAL post-clamp content size macOS applied, not pre-clamp
+     * targetW/targetH, so follow-up windowDidResize callbacks are ignored. */
+    programmaticResizeSize = [self frame].size;
+    programmaticResizeUntilMs = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 1200;
     if (!([win styleMask] & NSWindowStyleMaskResizable)) {
         [win center];
     }
+}
+
+- (BOOL) hasUserResized
+{
+    return userResized;
 }
 
 - (void) resetWindowSize
@@ -758,6 +792,16 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                 info.width, info.height);
     }
 
+    /*
+     * Never push the initial startup/console-switch window dimensions into
+     * qemu_console_set_ui_info() before the user has actually resized the
+     * window: doing so queues a bogus Resolution_Set / guestinfo.qemu.resolution
+     * that overwrites the guest's persisted display mode on boot.
+     */
+    if (reqW == 0 && reqH == 0 && !userResized && cocoa_dynamic_res_enabled()) {
+        return;
+    }
+
     qemu_console_set_ui_info(dcl.con, &info, delay);
 }
 
@@ -828,9 +872,18 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void) scheduleDynamicResize
 {
+    [self scheduleDynamicResizeWithDelay:0.25];
+}
+
+- (void) scheduleDynamicResizeWithDelay:(NSTimeInterval)delay
+{
     NSWindow *win = [self window];
     if (!allow_events || !win || [win isMiniaturized] ||
         !cocoa_dynamic_res_enabled()) {
+        return;
+    }
+
+    if (inProgrammaticResize) {
         return;
     }
 
@@ -842,34 +895,46 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
 
     int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
-    if (programmaticResizeUntilMs != 0 && now <= programmaticResizeUntilMs) {
-        if ((fabs(frameSize.width - programmaticResizeSize.width) < 1.5 &&
-             fabs(frameSize.height - programmaticResizeSize.height) < 1.5) ||
+    if (programmaticResizeUntilMs != 0 && now <= programmaticResizeUntilMs &&
+        ![win inLiveResize]) {
+        if ((fabs(frameSize.width - programmaticResizeSize.width) < 2.0 &&
+             fabs(frameSize.height - programmaticResizeSize.height) < 2.0) ||
             !userResized) {
-            if (fabs(frameSize.width - programmaticResizeSize.width) < 1.5 &&
-                fabs(frameSize.height - programmaticResizeSize.height) < 1.5) {
-                programmaticResizeUntilMs = 0;
-            }
             return;
         }
     }
 
     userResized = YES;
-    NSSize pxSize = (g_strcmp0(getenv("VMVGA_DYNAMIC_RES_LOGICAL"), "1") == 0)
-                    ? frameSize
-                    : [self convertSizeToBacking:frameSize];
+    if (resizeDebounceTimer) {
+        [resizeDebounceTimer invalidate];
+        [resizeDebounceTimer release];
+        resizeDebounceTimer = nil;
+    }
+    /* While the user is actively dragging a window edge, scale the Metal quad
+     * smoothly without triggering mid-drag guest mode switches; fire promptly
+     * when windowDidEndLiveResize fires. */
+    if ([win inLiveResize]) {
+        return;
+    }
+    /*
+     * frameSize is already in window/superview points (NOT self.bounds coords,
+     * which updateBounds scales to screen.width x screen.height).  Multiply by
+     * backingScaleFactor directly instead of [self convertSizeToBacking:], which
+     * would multiply by frameSize/screenSize a second time.
+     */
+    CGFloat scale = (g_strcmp0(getenv("VMVGA_DYNAMIC_RES_LOGICAL"), "1") == 0)
+                    ? 1.0
+                    : ([win backingScaleFactor] > 0 ? [win backingScaleFactor]
+                                                    : 1.0);
+    NSSize pxSize = NSMakeSize(frameSize.width * scale,
+                               frameSize.height * scale);
     if (pxSize.width <= 0 || pxSize.height <= 0) {
         return;
     }
     pendingResizeW = (uint32_t)llround(pxSize.width);
     pendingResizeH = (uint32_t)llround(pxSize.height);
 
-    if (resizeDebounceTimer) {
-        [resizeDebounceTimer invalidate];
-        [resizeDebounceTimer release];
-        resizeDebounceTimer = nil;
-    }
-    resizeDebounceTimer = [[NSTimer scheduledTimerWithTimeInterval:0.4
+    resizeDebounceTimer = [[NSTimer scheduledTimerWithTimeInterval:delay
                                                             target:self
                                                           selector:@selector(fireDynamicResize:)
                                                           userInfo:nil
@@ -893,6 +958,12 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         COCOA_DEBUG("switchSurface: new size %d x %d\n", w, h);
         screen.width = w;
         screen.height = h;
+        if (lastSentResizeW != (uint32_t)w || lastSentResizeH != (uint32_t)h) {
+            /* Guest initiated a mode switch; clear lastSentResize so any
+             * subsequent user window resize always re-emits the target size. */
+            lastSentResizeW = 0;
+            lastSentResizeH = 0;
+        }
         [self resizeWindow];
         [self updateBounds];
         [self setMouseX:mouseX y:mouseY on:mouseOn];
@@ -1021,15 +1092,16 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
     BOOL canSample = ((texture.usage & MTLTextureUsageShaderRead) != 0) ||
                      (texture.usage == MTLTextureUsageUnknown);
+    CGFloat scale = ([self window] && [[self window] backingScaleFactor] > 0)
+                    ? [[self window] backingScaleFactor]
+                    : 1.0;
     NSSize viewFrame = [self frame].size;
-    NSSize backing = [self convertSizeToBacking:viewFrame];
+    NSSize backing = NSMakeSize(viewFrame.width * scale,
+                                viewFrame.height * scale);
     NSUInteger dw = canSample ? MAX((NSUInteger)llround(backing.width), (NSUInteger)1)
                               : texture.width;
     NSUInteger dh = canSample ? MAX((NSUInteger)llround(backing.height), (NSUInteger)1)
                               : texture.height;
-    CGFloat scale = ([self window] && [[self window] backingScaleFactor] > 0)
-                    ? [[self window] backingScaleFactor]
-                    : 1.0;
 
     CGRect targetFrame = [self bounds];
     BOOL targetFbOnly = canSample ? YES : NO;
@@ -1914,13 +1986,25 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void)windowDidChangeScreen:(NSNotification *)notification
 {
-    [cocoaView scheduleDynamicResize];
+    NSWindow *win = [cocoaView window];
+    if (win && (([win styleMask] & NSWindowStyleMaskFullScreen) ||
+                [cocoaView hasUserResized])) {
+        [cocoaView scheduleDynamicResize];
+    } else {
+        [cocoaView resizeWindow];
+    }
     [cocoaView presentIosurfaceForce:YES];
 }
 
 - (void)windowDidChangeBackingProperties:(NSNotification *)notification
 {
-    [cocoaView scheduleDynamicResize];
+    NSWindow *win = [cocoaView window];
+    if (win && (([win styleMask] & NSWindowStyleMaskFullScreen) ||
+                [cocoaView hasUserResized])) {
+        [cocoaView scheduleDynamicResize];
+    } else {
+        [cocoaView resizeWindow];
+    }
     [cocoaView presentIosurfaceForce:YES];
 }
 
@@ -1928,7 +2012,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     [cocoaView grabMouse];
     [cocoaView updateBounds];
-    [cocoaView scheduleDynamicResize];
+    [cocoaView scheduleDynamicResizeWithDelay:0.1];
     [cocoaView presentIosurfaceForce:YES];
 }
 
@@ -1937,7 +2021,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     [cocoaView resizeWindow];
     [cocoaView updateBounds];
     [cocoaView ungrabMouse];
-    [cocoaView scheduleDynamicResize];
+    [cocoaView scheduleDynamicResizeWithDelay:0.1];
     [cocoaView presentIosurfaceForce:YES];
 }
 
@@ -1951,7 +2035,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (void)windowDidEndLiveResize:(NSNotification *)notification
 {
     [cocoaView updateBounds];
-    [cocoaView scheduleDynamicResize];
+    [cocoaView scheduleDynamicResizeWithDelay:0.05];
     [cocoaView presentIosurfaceForce:YES];
 }
 
