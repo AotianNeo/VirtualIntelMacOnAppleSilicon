@@ -37,6 +37,7 @@
 #include "exec/target_page.h"
 #include "trace.h"
 #include "hw/i386/vmport-vmvga.h"
+#include "hw/i386/vmport_hgfs.h"
 #include "include/vmware_vga_compat.h"
 #include "include/vmware_vga_gmr.h"
 #include "include/includeCheck.h"
@@ -829,6 +830,12 @@ struct vmsvga_state_s {
     QEMUBH *render_irq_bh;
     QEMUBH *render_bql_bh;
     uint32_t render_pending_irq;
+    /* Host physical VBlank (CVDisplayLink / fallback timer) -> SVGA_IRQFLAG_HOST_VSYNC (0x100). */
+    QEMUTimer *host_vsync_fallback_timer;
+    int64_t host_vsync_next_ns;
+    uint32_t host_vsync_fallback_hz;
+    bool host_vsync_fallback_active;
+    uint64_t host_vsync_irqs;
     bool render_stop;
     uint32_t render_pause_req;
     bool render_fifo_kick;
@@ -5668,6 +5675,9 @@ static void vmsvga_drain_pending_irq_bql(struct vmsvga_state_s *s)
     pending &= ~s->irq_status;
     if (pending != 0) {
         s->irq_status |= pending;
+        if ((pending & SVGA_IRQFLAG_HOST_VSYNC) != 0) {
+            s->host_vsync_irqs++;
+        }
 #ifndef RAISE_IRQ_OFF
         {
             struct pci_vmsvga_state_s *pci_vmsvga =
@@ -5715,6 +5725,9 @@ static void vmsvga_raise_irq_flags(struct vmsvga_state_s *s, uint32_t flags,
         uint32_t status_before = s->irq_status;
 
         s->irq_status |= flags;
+        if ((flags & SVGA_IRQFLAG_HOST_VSYNC) != 0) {
+            s->host_vsync_irqs++;
+        }
         if (trace_flight) {
             fprintf(stderr,
                     "VMVGA-IRQ event=raise reason=%s "
@@ -5732,6 +5745,143 @@ static void vmsvga_raise_irq_flags(struct vmsvga_state_s *s, uint32_t flags,
         pci_set_irq(PCI_DEVICE(pci_vmsvga), 1);
     }
 #endif
+}
+
+static bool vmsvga_host_vsync_irq_enabled(void)
+{
+    return g_strcmp0(g_getenv("VMVGA_HOST_VSYNC_IRQ"), "0") != 0;
+}
+
+static bool vmsvga_host_vsync_explicit_hz(uint32_t *out_hz)
+{
+    const char *env = g_getenv("VMVGA_VSYNC_HZ");
+
+    if (env != NULL && env[0] != '\0') {
+        char *end = NULL;
+        unsigned long parsed = strtoul(env, &end, 10);
+        if (end != env && *end == '\0' && parsed >= 24 && parsed <= 240) {
+            if (out_hz != NULL) {
+                *out_hz = (uint32_t)parsed;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t vmsvga_host_vsync_effective_hz(void)
+{
+    uint32_t hz = 0;
+
+    if (vmsvga_host_vsync_explicit_hz(&hz)) {
+        return hz;
+    }
+    hz = vmport_runtime_get_host_refresh_hz();
+    if (hz >= 24 && hz <= 240) {
+        return hz;
+    }
+    return 60;
+}
+
+/* Invoked from the host CVDisplayLink real-time VBlank thread: strictly
+ * lock-free, never takes BQL, coalesces if a previous VSync bit is pending. */
+static void vmsvga_host_vsync_notify_cb(void *opaque)
+{
+    struct vmsvga_state_s *s = opaque;
+
+    if (s == NULL) {
+        return;
+    }
+    if ((qatomic_read(&s->irq_mask) & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
+        return;
+    }
+    if ((qatomic_read(&s->render_pending_irq) & SVGA_IRQFLAG_HOST_VSYNC) != 0) {
+        return;
+    }
+    qatomic_or(&s->render_pending_irq, SVGA_IRQFLAG_HOST_VSYNC);
+    if (s->render_irq_bh != NULL) {
+        qemu_bh_schedule(s->render_irq_bh);
+    }
+}
+
+static void vmsvga_host_vsync_fallback_cb(void *opaque)
+{
+    struct vmsvga_state_s *s = opaque;
+    uint32_t hz;
+    int64_t period_ns;
+    int64_t now_ns;
+
+    if (s == NULL || !s->host_vsync_fallback_active) {
+        return;
+    }
+    if (!vmsvga_host_vsync_irq_enabled() ||
+        (s->irq_mask & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
+        s->host_vsync_fallback_active = false;
+        return;
+    }
+    vmsvga_raise_irq_flags(s, SVGA_IRQFLAG_HOST_VSYNC, "host-vsync-timer");
+    hz = vmsvga_host_vsync_effective_hz();
+    period_ns = 1000000000LL / (int64_t)hz;
+    now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    s->host_vsync_next_ns += period_ns;
+    if (s->host_vsync_next_ns <= now_ns - period_ns) {
+        s->host_vsync_next_ns = now_ns + period_ns;
+    }
+    s->host_vsync_fallback_hz = hz;
+    timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
+}
+
+static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
+{
+    bool want;
+    uint32_t explicit_hz = 0;
+    bool has_explicit;
+    uint32_t display_hz;
+    bool use_display_link;
+
+    if (s == NULL) {
+        return;
+    }
+
+    want = vmsvga_host_vsync_irq_enabled() &&
+           (s->irq_mask & SVGA_IRQFLAG_HOST_VSYNC) != 0;
+    has_explicit = vmsvga_host_vsync_explicit_hz(&explicit_hz);
+    display_hz = vmport_runtime_get_host_refresh_hz();
+    use_display_link = want && qemu_host_vsync_has_source() &&
+                       (!has_explicit ||
+                        (display_hz >= 24 && explicit_hz == display_hz));
+
+    if (use_display_link) {
+        if (s->host_vsync_fallback_active) {
+            s->host_vsync_fallback_active = false;
+            if (s->host_vsync_fallback_timer != NULL) {
+                timer_del(s->host_vsync_fallback_timer);
+            }
+        }
+        qemu_host_vsync_set_armed(true);
+    } else if (want) {
+        uint32_t hz = vmsvga_host_vsync_effective_hz();
+        int64_t period_ns = 1000000000LL / (int64_t)hz;
+
+        qemu_host_vsync_set_armed(false);
+        if (s->host_vsync_fallback_timer != NULL &&
+            (!s->host_vsync_fallback_active ||
+             s->host_vsync_fallback_hz != hz)) {
+            s->host_vsync_fallback_hz = hz;
+            s->host_vsync_fallback_active = true;
+            s->host_vsync_next_ns =
+                qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + period_ns;
+            timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
+        }
+    } else {
+        qemu_host_vsync_set_armed(false);
+        if (s->host_vsync_fallback_active) {
+            s->host_vsync_fallback_active = false;
+            if (s->host_vsync_fallback_timer != NULL) {
+                timer_del(s->host_vsync_fallback_timer);
+            }
+        }
+    }
 }
 
 static void vmsvga_render_lock_quiesce(struct vmsvga_state_s *s)
@@ -11059,6 +11209,14 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
             old_line = !!(s->irq_status & old_mask);
         }
         qatomic_set(&s->irq_mask, value);
+        if ((value & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
+            /* Prevent a stale VBlank status bit from leaking into a later
+             * non-VSync ISR read or firing immediately on the next enable. */
+            smp_mb();
+            qatomic_and(&s->render_pending_irq, ~SVGA_IRQFLAG_HOST_VSYNC);
+            s->irq_status &= ~SVGA_IRQFLAG_HOST_VSYNC;
+        }
+        vmsvga_host_vsync_update_arm_bql(s);
         vmsvga_drain_pending_irq_bql(s);
         new_line = !!(s->irq_status & s->irq_mask);
         if (trace_flight) {
@@ -11713,8 +11871,11 @@ static void vmsvga_reset(DeviceState *dev)
     s->traces = 0;
     s->guest = 0;
     s->sync = 0;
-    s->irq_mask = 0;
+    qatomic_set(&s->irq_mask, 0);
     s->irq_status = 0;
+    smp_mb();
+    qatomic_and(&s->render_pending_irq, ~SVGA_IRQFLAG_HOST_VSYNC);
+    vmsvga_host_vsync_update_arm_bql(s);
     memset(s->cb_queue_context_count, 0, sizeof(s->cb_queue_context_count));
     memset(s->cb_inflight_context_count, 0, sizeof(s->cb_inflight_context_count));
     s->cb_queue_depth_max = 0;
@@ -12481,6 +12642,7 @@ static int vmsvga_post_load(void *opaque, int version_id)
     }
 
     vmsvga_update_dirty_log(s);
+    vmsvga_host_vsync_update_arm_bql(s);
 
 #ifndef RAISE_IRQ_OFF
     struct pci_vmsvga_state_s *pci_vmsvga =
@@ -12842,6 +13004,14 @@ static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
                                            &dev->mem_reentrancy_guard);
     s->render_bql_bh = qemu_bh_new_guarded(vmsvga_render_bql_bh, s,
                                            &dev->mem_reentrancy_guard);
+    s->host_vsync_fallback_timer = timer_new_ns(QEMU_CLOCK_REALTIME,
+                                                vmsvga_host_vsync_fallback_cb,
+                                                s);
+    s->host_vsync_next_ns = 0;
+    s->host_vsync_fallback_hz = 0;
+    s->host_vsync_fallback_active = false;
+    s->host_vsync_irqs = 0;
+    qemu_host_vsync_register_consumer(vmsvga_host_vsync_notify_cb, s);
     qemu_mutex_init(&s->render_lock);
     qemu_mutex_init(&s->render_wake_lock);
     qemu_cond_init(&s->render_cond);
@@ -13177,6 +13347,13 @@ static void pci_vmsvga_uninit(PCIDevice *dev)
         qemu_mutex_unlock(&s->chip.render_wake_lock);
         qemu_thread_join(&s->chip.render_thread);
         s->chip.render_thread_started = false;
+    }
+    qemu_host_vsync_set_armed(false);
+    qemu_host_vsync_register_consumer(NULL, NULL);
+    if (s->chip.host_vsync_fallback_timer != NULL) {
+        s->chip.host_vsync_fallback_active = false;
+        timer_free(s->chip.host_vsync_fallback_timer);
+        s->chip.host_vsync_fallback_timer = NULL;
     }
     if (s->chip.render_irq_bh != NULL) {
         qemu_bh_cancel(s->chip.render_irq_bh);

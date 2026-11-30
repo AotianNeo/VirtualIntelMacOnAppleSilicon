@@ -9318,6 +9318,8 @@ static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
 #ifdef __APPLE__
         static VMSVGAMetalStats m_last;
         VMSVGAMetalStats m_now;
+        static uint64_t vsync_last;
+        uint64_t vsync_now = qatomic_read(&s->host_vsync_irqs);
         vmsvga_metal_get_stats(&m_now);
         if (m_now.zc_submits != m_last.zc_submits ||
             m_now.td_submits != m_last.td_submits ||
@@ -9327,7 +9329,8 @@ static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
             sc_now.const_batches != sc_last.const_batches ||
             sc_now.dx11_hit != sc_last.dx11_hit ||
             p->rt_fifo_passes != l->rt_fifo_passes ||
-            p->rt_cb_exec != l->rt_cb_exec) {
+            p->rt_cb_exec != l->rt_cb_exec ||
+            vsync_now != vsync_last) {
             fprintf(stderr,
                     "VMVGA-PROFILE-PERF t-ms=%" PRIu64
                     " zc-sub=%" PRIu64 " zc-sub-us=%" PRIu64
@@ -9341,7 +9344,8 @@ static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
                     " sc-const=%" PRIu64 "/%" PRIu64 "(b=%" PRIu64 ")"
                     " sc-dx11=%" PRIu64 "/%" PRIu64
                     " rt-fifo=%" PRIu64 " rt-cb=%" PRIu64
-                    " rt-bql=%" PRIu64 " rt-us=%" PRIu64 "\n",
+                    " rt-bql=%" PRIu64 " rt-us=%" PRIu64
+                    " vsync-irq=%" PRIu64 "\n",
                     elapsed_ms,
                     m_now.zc_submits - m_last.zc_submits,
                     m_now.zc_submit_us - m_last.zc_submit_us,
@@ -9367,9 +9371,11 @@ static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
                     p->rt_fifo_passes - l->rt_fifo_passes,
                     p->rt_cb_exec - l->rt_cb_exec,
                     p->rt_bql_bounces - l->rt_bql_bounces,
-                    p->rt_us - l->rt_us);
+                    p->rt_us - l->rt_us,
+                    vsync_now - vsync_last);
         }
         m_last = m_now;
+        vsync_last = vsync_now;
 #endif
         sc_last = sc_now;
     }

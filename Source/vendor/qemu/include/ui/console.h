@@ -513,4 +513,15 @@ void qemu_metal_zc_release_mtl_texture(void *mtl_tex);
 void qemu_metal_zc_record_present(uint64_t elapsed_us);
 void qemu_metal_zc_set_notify_cb(QemuMetalZcNotifyFn cb);
 
+/* Optional host physical display VBlank (CVDisplayLink) -> guest VSync IRQ bridge. */
+typedef void (*QemuHostVsyncCb)(void *opaque);
+typedef void (*QemuHostVsyncArmFn)(bool armed);
+
+void qemu_host_vsync_register_consumer(QemuHostVsyncCb cb, void *opaque);
+void qemu_host_vsync_set_armed(bool armed);
+bool qemu_host_vsync_is_armed(void);
+void qemu_host_vsync_register_source(QemuHostVsyncArmFn arm_fn);
+bool qemu_host_vsync_has_source(void);
+void qemu_host_vsync_notify(void);
+
 #endif

@@ -1720,6 +1720,13 @@ static const char *vmport_guestrpc_guestinfo_override(const char *key)
         }
         return "128";
     }
+    if (!strcmp(key, "guestinfo.svga.wddm.hostVsyncIrq")) {
+        const char *v = g_getenv("VMVGA_HOST_VSYNC_IRQ");
+        if (v != NULL && v[0] != '\0') {
+            return v;
+        }
+        return "1";
+    }
 
     return NULL;
 }

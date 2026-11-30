@@ -35,6 +35,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/option.h"
+#include "qemu/thread.h"
 #include "chardev/char.h"
 #include "trace.h"
 #include "system/memory.h"
@@ -1658,4 +1659,59 @@ void qemu_metal_zc_set_notify_cb(QemuMetalZcNotifyFn cb)
     if (ops && ops->set_notify_cb) {
         ops->set_notify_cb(cb);
     }
+}
+
+static QemuSpin qemu_host_vsync_spin;
+static QemuHostVsyncCb qemu_host_vsync_cb;
+static void *qemu_host_vsync_opaque;
+static QemuHostVsyncArmFn qemu_host_vsync_arm_fn;
+static bool qemu_host_vsync_armed;
+
+void qemu_host_vsync_register_consumer(QemuHostVsyncCb cb, void *opaque)
+{
+    qemu_spin_lock(&qemu_host_vsync_spin);
+    qemu_host_vsync_cb = cb;
+    qemu_host_vsync_opaque = opaque;
+    qemu_spin_unlock(&qemu_host_vsync_spin);
+}
+
+void qemu_host_vsync_set_armed(bool armed)
+{
+    QemuHostVsyncArmFn arm_fn;
+
+    qatomic_set(&qemu_host_vsync_armed, armed);
+    arm_fn = qatomic_read(&qemu_host_vsync_arm_fn);
+    if (arm_fn != NULL) {
+        arm_fn(armed);
+    }
+}
+
+bool qemu_host_vsync_is_armed(void)
+{
+    return qatomic_read(&qemu_host_vsync_armed);
+}
+
+void qemu_host_vsync_register_source(QemuHostVsyncArmFn arm_fn)
+{
+    qatomic_set(&qemu_host_vsync_arm_fn, arm_fn);
+    if (arm_fn != NULL && qatomic_read(&qemu_host_vsync_armed)) {
+        arm_fn(true);
+    }
+}
+
+bool qemu_host_vsync_has_source(void)
+{
+    return qatomic_read(&qemu_host_vsync_arm_fn) != NULL;
+}
+
+void qemu_host_vsync_notify(void)
+{
+    if (!qatomic_read(&qemu_host_vsync_armed)) {
+        return;
+    }
+    qemu_spin_lock(&qemu_host_vsync_spin);
+    if (qemu_host_vsync_cb != NULL) {
+        qemu_host_vsync_cb(qemu_host_vsync_opaque);
+    }
+    qemu_spin_unlock(&qemu_host_vsync_spin);
 }

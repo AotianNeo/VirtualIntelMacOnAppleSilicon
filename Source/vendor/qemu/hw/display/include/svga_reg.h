@@ -117,6 +117,7 @@ typedef uint32 SVGAMobId;
 #define SVGA_IRQFLAG_FENCE_GOAL           0x4    /* SVGA_FIFO_FENCE_GOAL reached */
 #define SVGA_IRQFLAG_COMMAND_BUFFER       0x8    /* Command buffer completed */
 #define SVGA_IRQFLAG_ERROR                0x10   /* Error while processing commands */
+#define SVGA_IRQFLAG_HOST_VSYNC           0x100  /* Host physical VBlank interrupt (QEMU ext) */
 
 /*
  * Registers
