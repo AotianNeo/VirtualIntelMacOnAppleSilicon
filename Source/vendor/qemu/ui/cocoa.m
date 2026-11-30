@@ -289,8 +289,84 @@ static QemuMutex cocoa_vsync_lock;
 static bool cocoa_vsync_inited;
 static CVDisplayLinkRef cocoa_vsync_link;
 static CGDirectDisplayID cocoa_vsync_display_id;
+static NSScreen *cocoa_vsync_screen;
+static uint32_t cocoa_vsync_hz;
 static bool cocoa_vsync_started;
 static bool cocoa_vsync_wanted;
+static id cocoa_app_nap_activity;
+
+@interface QemuCocoaVsyncTarget : NSObject
+- (void)vsyncTick:(id)sender;
+@end
+
+@implementation QemuCocoaVsyncTarget
+- (void)vsyncTick:(id)sender
+{
+    (void)sender;
+    qemu_host_vsync_notify();
+}
+@end
+
+static NSThread *cocoa_vsync_thread;
+static CFRunLoopRef cocoa_vsync_runloop;
+static dispatch_semaphore_t cocoa_vsync_ready_sem;
+static dispatch_semaphore_t cocoa_vsync_exit_sem;
+static QemuCocoaVsyncTarget *cocoa_vsync_target;
+static CADisplayLink *cocoa_vsync_cadl API_AVAILABLE(macos(14.0));
+static bool cocoa_vsync_stop;
+
+static void cocoa_vsync_thread_entry(void)
+{
+    @autoreleasepool {
+        NSPort *keepalive = [NSPort port];
+        NSRunLoop *nsrl = [NSRunLoop currentRunLoop];
+        [nsrl addPort:keepalive forMode:NSDefaultRunLoopMode];
+        cocoa_vsync_runloop = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
+        dispatch_semaphore_signal(cocoa_vsync_ready_sem);
+
+        while (!qatomic_read(&cocoa_vsync_stop)) {
+            @autoreleasepool {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
+            }
+        }
+
+        if (@available(macOS 14.0, *)) {
+            if (cocoa_vsync_cadl != nil) {
+                [cocoa_vsync_cadl invalidate];
+                [cocoa_vsync_cadl release];
+                cocoa_vsync_cadl = nil;
+            }
+        }
+        [nsrl removePort:keepalive forMode:NSDefaultRunLoopMode];
+        dispatch_semaphore_signal(cocoa_vsync_exit_sem);
+    }
+}
+
+static bool cocoa_vsync_ensure_thread_locked(void)
+{
+    if (cocoa_vsync_thread != nil && cocoa_vsync_runloop != NULL) {
+        return true;
+    }
+    qatomic_set(&cocoa_vsync_stop, false);
+    if (!cocoa_vsync_ready_sem) {
+        cocoa_vsync_ready_sem = dispatch_semaphore_create(0);
+    }
+    if (!cocoa_vsync_exit_sem) {
+        cocoa_vsync_exit_sem = dispatch_semaphore_create(0);
+    }
+    if (!cocoa_vsync_target) {
+        cocoa_vsync_target = [[QemuCocoaVsyncTarget alloc] init];
+    }
+    NSThread *thr = [[NSThread alloc] initWithBlock:^{
+        cocoa_vsync_thread_entry();
+    }];
+    thr.name = @"qemu-cocoa-vsync";
+    thr.qualityOfService = NSQualityOfServiceUserInteractive;
+    cocoa_vsync_thread = thr;
+    [thr start];
+    dispatch_semaphore_wait(cocoa_vsync_ready_sem, DISPATCH_TIME_FOREVER);
+    return cocoa_vsync_runloop != NULL;
+}
 
 static CVReturn cocoa_vsync_callback(CVDisplayLinkRef displayLink,
                                      const CVTimeStamp *inNow,
@@ -309,14 +385,81 @@ static CVReturn cocoa_vsync_callback(CVDisplayLinkRef displayLink,
     return kCVReturnSuccess;
 }
 
-static void cocoa_vsync_rebuild_locked(CGDirectDisplayID display_id)
+static void cocoa_vsync_rebuild_locked(NSScreen *scr, CGDirectDisplayID display_id,
+                                       uint32_t hz)
 {
     if (display_id == 0) {
         display_id = CGMainDisplayID();
     }
+    bool same_display = (cocoa_vsync_display_id == display_id &&
+                         cocoa_vsync_hz == hz);
     cocoa_vsync_display_id = display_id;
+    cocoa_vsync_hz = hz;
+    if (scr != cocoa_vsync_screen) {
+        [cocoa_vsync_screen release];
+        cocoa_vsync_screen = [scr retain];
+    }
     if (!cocoa_vsync_wanted) {
         return;
+    }
+
+    if (@available(macOS 14.0, *)) {
+        if (cocoa_vsync_screen != nil &&
+            [cocoa_vsync_screen respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
+            if (same_display && qatomic_read(&cocoa_vsync_started) &&
+                cocoa_vsync_runloop != NULL) {
+                return;
+            }
+            if (cocoa_vsync_ensure_thread_locked()) {
+                NSScreen *capturedScr = [cocoa_vsync_screen retain];
+                uint32_t targetHz = hz;
+                QemuCocoaVsyncTarget *target = [cocoa_vsync_target retain];
+                CFRunLoopRef rl = cocoa_vsync_runloop;
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                __block bool ok = false;
+
+                CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
+                    if (cocoa_vsync_cadl != nil) {
+                        [cocoa_vsync_cadl invalidate];
+                        [cocoa_vsync_cadl release];
+                        cocoa_vsync_cadl = nil;
+                    }
+                    CADisplayLink *dl =
+                        [capturedScr displayLinkWithTarget:target
+                                                  selector:@selector(vsyncTick:)];
+                    if (dl != nil) {
+                        if (targetHz >= 24 && targetHz <= 240) {
+                            float f = (float)targetHz;
+                            dl.preferredFrameRateRange =
+                                CAFrameRateRangeMake(f, f, f);
+                        }
+                        [dl addToRunLoop:[NSRunLoop currentRunLoop]
+                                 forMode:NSRunLoopCommonModes];
+                        cocoa_vsync_cadl = [dl retain];
+                        ok = true;
+                    }
+                    [capturedScr release];
+                    [target release];
+                    dispatch_semaphore_signal(done);
+                });
+                CFRunLoopWakeUp(rl);
+                dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+                dispatch_release(done);
+
+                if (ok) {
+                    if (cocoa_vsync_link != NULL) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                        CVDisplayLinkStop(cocoa_vsync_link);
+                        CVDisplayLinkRelease(cocoa_vsync_link);
+#pragma clang diagnostic pop
+                        cocoa_vsync_link = NULL;
+                    }
+                    qatomic_set(&cocoa_vsync_started, true);
+                    return;
+                }
+            }
+        }
     }
 
 #pragma clang diagnostic push
@@ -355,9 +498,10 @@ static void cocoa_vsync_rebuild_locked(CGDirectDisplayID display_id)
 static void cocoa_vsync_arm(bool armed)
 {
     if (!armed || !qatomic_read(&cocoa_vsync_inited)) {
-        /* Once started, keep CVDisplayLink running so WDDM ControlInterrupt
-         * enable/disable toggles incur zero start/stop latency; when disarmed,
-         * qemu_host_vsync_notify() exits on a single atomic load. */
+        /* Once started, keep the host display link running so WDDM
+         * ControlInterrupt enable/disable toggles incur zero start/stop
+         * latency; when disarmed, qemu_host_vsync_notify() exits on a single
+         * atomic load. */
         return;
     }
     if (qatomic_read(&cocoa_vsync_started)) {
@@ -365,24 +509,35 @@ static void cocoa_vsync_arm(bool armed)
     }
     qemu_mutex_lock(&cocoa_vsync_lock);
     cocoa_vsync_wanted = true;
-    cocoa_vsync_rebuild_locked(cocoa_vsync_display_id);
+    cocoa_vsync_rebuild_locked(cocoa_vsync_screen, cocoa_vsync_display_id,
+                               cocoa_vsync_hz);
     qemu_mutex_unlock(&cocoa_vsync_lock);
 }
 
-static void cocoa_vsync_update_display(CGDirectDisplayID display_id)
+static void cocoa_vsync_update_display(NSScreen *scr)
 {
     if (!qatomic_read(&cocoa_vsync_inited)) {
         return;
     }
+    if (!scr) {
+        scr = [NSScreen mainScreen];
+    }
+    CGDirectDisplayID display_id = cocoa_screen_display_id(scr);
+    uint32_t hz = cocoa_query_screen_refresh_hz(scr);
     qemu_mutex_lock(&cocoa_vsync_lock);
-    cocoa_vsync_rebuild_locked(display_id);
+    cocoa_vsync_rebuild_locked(scr, display_id, hz);
     qemu_mutex_unlock(&cocoa_vsync_lock);
 }
 
-static void cocoa_vsync_init(CGDirectDisplayID init_display_id)
+static void cocoa_vsync_init(NSScreen *init_scr)
 {
+    if (!init_scr) {
+        init_scr = [NSScreen mainScreen];
+    }
     qemu_mutex_init(&cocoa_vsync_lock);
-    cocoa_vsync_display_id = init_display_id ? init_display_id : CGMainDisplayID();
+    cocoa_vsync_screen = [init_scr retain];
+    cocoa_vsync_display_id = cocoa_screen_display_id(init_scr);
+    cocoa_vsync_hz = cocoa_query_screen_refresh_hz(init_scr);
     cocoa_vsync_wanted = false;
     cocoa_vsync_link = NULL;
     qatomic_set(&cocoa_vsync_started, false);
@@ -399,6 +554,35 @@ static void cocoa_vsync_shutdown(void)
     qatomic_set(&cocoa_vsync_inited, false);
     qemu_mutex_lock(&cocoa_vsync_lock);
     cocoa_vsync_wanted = false;
+    if (cocoa_vsync_runloop != NULL) {
+        CFRunLoopRef rl = cocoa_vsync_runloop;
+        qatomic_set(&cocoa_vsync_stop, true);
+        CFRunLoopStop(rl);
+        CFRunLoopWakeUp(rl);
+        dispatch_semaphore_wait(cocoa_vsync_exit_sem, DISPATCH_TIME_FOREVER);
+        CFRelease(rl);
+        cocoa_vsync_runloop = NULL;
+    }
+    if (cocoa_vsync_thread != nil) {
+        [cocoa_vsync_thread release];
+        cocoa_vsync_thread = nil;
+    }
+    if (cocoa_vsync_target != nil) {
+        [cocoa_vsync_target release];
+        cocoa_vsync_target = nil;
+    }
+    if (cocoa_vsync_ready_sem) {
+        dispatch_release(cocoa_vsync_ready_sem);
+        cocoa_vsync_ready_sem = NULL;
+    }
+    if (cocoa_vsync_exit_sem) {
+        dispatch_release(cocoa_vsync_exit_sem);
+        cocoa_vsync_exit_sem = NULL;
+    }
+    if (cocoa_vsync_screen != nil) {
+        [cocoa_vsync_screen release];
+        cocoa_vsync_screen = nil;
+    }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if (cocoa_vsync_link != NULL) {
@@ -2785,7 +2969,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
             }
         });
     }
-    cocoa_vsync_update_display(cocoa_screen_display_id(scr));
+    cocoa_vsync_update_display(scr);
     if (win && (([win styleMask] & NSWindowStyleMaskFullScreen) ||
                 [cocoaView hasUserResized])) {
         [cocoaView scheduleDynamicResize];
@@ -4404,7 +4588,14 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
         } else {
             qemu_console_listener_set_refresh(&dcl, 16);
         }
-        cocoa_vsync_init(cocoa_screen_display_id(initScreen));
+        if (!cocoa_app_nap_activity) {
+            cocoa_app_nap_activity = [[[NSProcessInfo processInfo]
+                beginActivityWithOptions:(NSActivityUserInitiated |
+                                          NSActivityLatencyCritical)
+                                  reason:@"QEMU real-time VM display and VSync"]
+                retain];
+        }
+        cocoa_vsync_init(initScreen);
     }
     kbd = qkbd_state_init(dcl.con);
     qemu_add_mouse_mode_change_notifier(&mouse_mode_change_notifier);
@@ -4437,6 +4628,11 @@ static void cocoa_display_cleanup(void)
     qemu_metal_zc_set_frontend_ready(false);
     qemu_metal_zc_set_notify_cb(NULL);
     cocoa_vsync_shutdown();
+    if (cocoa_app_nap_activity) {
+        [[NSProcessInfo processInfo] endActivity:cocoa_app_nap_activity];
+        [cocoa_app_nap_activity release];
+        cocoa_app_nap_activity = nil;
+    }
     cocoa_mouse_bh_ready = false;
     if (cocoa_mouse_bh) {
         qemu_bh_delete(cocoa_mouse_bh);
