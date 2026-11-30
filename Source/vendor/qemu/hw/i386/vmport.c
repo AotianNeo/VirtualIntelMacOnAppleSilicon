@@ -1682,7 +1682,7 @@ static const char *vmport_guestrpc_guestinfo_override(const char *key)
         if (v != NULL && v[0] != '\0') {
             return v;
         }
-        uint32_t hz = qatomic_read(&vmport_host_refresh_hz);
+        uint32_t hz = vmport_runtime_get_effective_vsync_hz();
         if (hz >= 24 && hz <= 240) {
             snprintf(host_hz_buf, sizeof(host_hz_buf), "%u", hz);
             return host_hz_buf;
@@ -1693,7 +1693,7 @@ static const char *vmport_guestrpc_guestinfo_override(const char *key)
         if (v != NULL && v[0] != '\0') {
             return v;
         }
-        uint32_t eff_hz = qatomic_read(&vmport_host_refresh_hz);
+        uint32_t eff_hz = vmport_runtime_get_effective_vsync_hz();
         const char *env_hz = g_getenv("VMVGA_VSYNC_HZ");
         if (env_hz != NULL && env_hz[0] != '\0') {
             unsigned long parsed = strtoul(env_hz, NULL, 10);
@@ -3243,6 +3243,19 @@ void vmport_runtime_set_host_refresh_hz(uint32_t hz)
 uint32_t vmport_runtime_get_host_refresh_hz(void)
 {
     return qatomic_read(&vmport_host_refresh_hz);
+}
+
+uint32_t vmport_runtime_get_effective_vsync_hz(void)
+{
+    uint32_t hz = qatomic_read(&vmport_host_refresh_hz);
+
+    /* Non-60Hz-harmonic intermediate refresh rates (e.g. 75 Hz displays) cause
+     * 60 fps DWM/video compositing to drop into half-rate (~34-43 fps) beat
+     * stalls; keep 60 Hz and high-Hz >= 120 Hz untouched. */
+    if (hz > 60 && hz < 120 && (hz % 60) != 0) {
+        return 60;
+    }
+    return hz;
 }
 
 void qmp_x_vmport_hgfs_add(const char *name,

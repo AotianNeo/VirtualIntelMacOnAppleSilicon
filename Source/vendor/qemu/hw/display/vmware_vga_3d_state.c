@@ -209,6 +209,7 @@ static bool VMSVGA3D_DX_STATE_UNUSED vmsvga3d_state_dx_context_define(struct vms
     vmsvga3d_dx_context_free(state->dx_contexts[cid]);
 
     state->dx_contexts[cid] = context;
+    state->dx_context_active_mask[cid >> 6] |= (UINT64_C(1) << (cid & 63u));
     return true;
 }
 
@@ -225,6 +226,7 @@ static bool VMSVGA3D_DX_STATE_UNUSED vmsvga3d_state_dx_context_destroy(struct vm
     vmsvga3d_dx_context_free(state->dx_contexts[cid]);
 
     state->dx_contexts[cid] = NULL;
+    state->dx_context_active_mask[cid >> 6] &= ~(UINT64_C(1) << (cid & 63u));
     return true;
 }
 
@@ -258,6 +260,16 @@ static bool VMSVGA3D_DX_STATE_UNUSED vmsvga3d_state_dx_context_bind(
                 ? 0 : UINT64_MAX;
 
         memcpy(&context->shadow, valid_contents, sizeof(context->shadow));
+        for (uint32_t st = 0; st < SVGA3D_NUM_SHADERTYPE; st++) {
+            uint32_t max_cb = 0;
+            for (uint32_t cb_i = 0; cb_i < SVGA3D_DX_MAX_CONSTBUFFERS; cb_i++) {
+                if (context->shadow.shaderState[st].constantBuffers[cb_i].sid !=
+                    SVGA3D_INVALID_ID) {
+                    max_cb = cb_i + 1u;
+                }
+            }
+            context->constant_buffer_max_bound[st] = max_cb;
+        }
         context->pending_so_targets_valid = false;
         context->renderer_dirty |=
             VMSVGA3D_DX_CTX_F_STATE_SOTARGETS |

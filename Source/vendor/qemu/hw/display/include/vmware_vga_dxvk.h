@@ -228,6 +228,10 @@ void vmsvga3d_dxvk_d3d11_surface_visit_views(
     void *opaque);
 bool vmsvga3d_dxvk_d3d11_surface_resident(
     const VMSVGA3DDxvkSurface *surface);
+bool vmsvga3d_dxvk_d3d11_surface_gpu_dirty(
+    const VMSVGA3DDxvkSurface *surface);
+void vmsvga3d_dxvk_d3d11_surface_set_gpu_dirty(
+    VMSVGA3DDxvkSurface *surface, bool dirty);
 bool vmsvga3d_dxvk_d3d9_surface_resident(
     const VMSVGA3DDxvkSurface *surface);
 bool vmsvga3d_dxvk_cross_api_gpu_sync_enabled(void);
@@ -688,6 +692,7 @@ typedef struct vmsvga3d_dxvk_state_cache_stats_s {
     uint64_t const_hit, const_miss, const_batches;
     uint64_t vp_sc_hit, vp_sc_miss;
     uint64_t dx11_hit, dx11_miss;
+    uint64_t mp_qi_us, mp_flush_us, mp_zc_us;
 } VMSVGA3DDxvkStateCacheStats;
 void vmsvga3d_dxvk_get_state_cache_stats(const VMSVGA3DDxvk *dxvk,
                                          VMSVGA3DDxvkStateCacheStats *out);

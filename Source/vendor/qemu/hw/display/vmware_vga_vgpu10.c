@@ -9345,7 +9345,9 @@ static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
                     " sc-dx11=%" PRIu64 "/%" PRIu64
                     " rt-fifo=%" PRIu64 " rt-cb=%" PRIu64
                     " rt-bql=%" PRIu64 " rt-us=%" PRIu64
-                    " vsync-irq=%" PRIu64 "\n",
+                    " vsync-irq=%" PRIu64
+                    " mp=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                    " subres=%" PRIu64 "(%" PRIu64 "MB:mob=%" PRIu64 "/dxvk=%" PRIu64 "/cb=%" PRIu64 ")\n",
                     elapsed_ms,
                     m_now.zc_submits - m_last.zc_submits,
                     m_now.zc_submit_us - m_last.zc_submit_us,
@@ -9372,7 +9374,15 @@ static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
                     p->rt_cb_exec - l->rt_cb_exec,
                     p->rt_bql_bounces - l->rt_bql_bounces,
                     p->rt_us - l->rt_us,
-                    vsync_now - vsync_last);
+                    vsync_now - vsync_last,
+                    sc_now.mp_qi_us - sc_last.mp_qi_us,
+                    sc_now.mp_flush_us - sc_last.mp_flush_us,
+                    sc_now.mp_zc_us - sc_last.mp_zc_us,
+                    p->subres_calls - l->subres_calls,
+                    (p->subres_bytes - l->subres_bytes) >> 20,
+                    p->subres_mob_us - l->subres_mob_us,
+                    p->subres_dxvk_us - l->subres_dxvk_us,
+                    p->subres_cbref_us - l->subres_cbref_us);
         }
         m_last = m_now;
         vsync_last = vsync_now;
@@ -12112,12 +12122,13 @@ static void vmsvga3d_d3d10_bound_rtvs_changed_live(
         s, cid, context->shadow.renderState.depthStencilViewId, true);
 }
 
-static bool vmsvga3d_d3d10_constant_buffers_refresh_sid_live(
-    struct vmsvga_state_s *s, SVGA3dSurfaceId sid)
+static bool vmsvga3d_d3d10_constant_buffers_refresh_sid_range_live(
+    struct vmsvga_state_s *s, SVGA3dSurfaceId sid,
+    uint32_t dirty_start, uint32_t dirty_end)
 {
     VMSVGA3DSurface *surface;
     uint32_t stage_count;
-    uint32_t cid;
+    uint32_t word_idx;
     uint32_t stage;
     uint32_t slot;
 
@@ -12129,64 +12140,82 @@ static bool vmsvga3d_d3d10_constant_buffers_refresh_sid_live(
     if (surface == NULL || surface->format != SVGA3D_BUFFER ||
         (surface->surface_flags & SVGA3D_SURFACE_BIND_CONSTANT_BUFFER) == 0 ||
         surface->mips == NULL || surface->mip_count == 0 ||
-        surface->mips[0].data == NULL) {
+        surface->mips[0].data == NULL || dirty_start >= dirty_end) {
         return true;
     }
 
     stage_count = vmsvga3d_dx_shader_stage_count(s);
-    for (cid = 0; cid < SVGA3D_MAX_CONTEXT_IDS; cid++) {
-        VMSVGA3DDXContext *context = vmsvga3d_dx_context(s, cid);
+    for (word_idx = 0; word_idx < ARRAY_SIZE(s->svga3d->dx_context_active_mask);
+         word_idx++) {
+        uint64_t mask = s->svga3d->dx_context_active_mask[word_idx];
 
-        if (context == NULL) {
-            continue;
-        }
+        while (mask != 0) {
+            unsigned bit = ctz64(mask);
+            uint32_t cid = (word_idx << 6) | (uint32_t)bit;
+            VMSVGA3DDXContext *context = vmsvga3d_dx_context(s, cid);
 
-        for (stage = 0; stage < stage_count; stage++) {
-            for (slot = 0; slot < SVGA3D_DX_MAX_CONSTBUFFERS; slot++) {
-                const SVGA3dConstantBufferBinding *binding =
-                    &context->shadow.shaderState[stage].constantBuffers[slot];
-                uint32_t aligned_size;
-                uint32_t copy_size;
-                bool success;
+            mask &= mask - 1u;
+            if (context == NULL) {
+                continue;
+            }
 
-                if (binding->sid != sid) {
-                    continue;
-                }
+            for (stage = 0; stage < stage_count; stage++) {
+                uint32_t max_slot = MIN(context->constant_buffer_max_bound[stage],
+                                        (uint32_t)SVGA3D_DX_MAX_CONSTBUFFERS);
 
-                aligned_size = (binding->sizeInBytes + 255u) & ~255u;
-                if (aligned_size > 4096u * 16u) {
-                    aligned_size = 4096u * 16u;
-                }
-                if (aligned_size == 0) {
-                    continue;
-                }
+                for (slot = 0; slot < max_slot; slot++) {
+                    const SVGA3dConstantBufferBinding *binding =
+                        &context->shadow.shaderState[stage].constantBuffers[slot];
+                    uint32_t aligned_size;
+                    uint32_t copy_size;
+                    uint32_t bind_end;
+                    bool success;
 
-                copy_size = MIN(binding->sizeInBytes, aligned_size);
-                if (binding->offsetInBytes >= surface->mips[0].data_size ||
-                    copy_size >
-                        surface->mips[0].data_size - binding->offsetInBytes) {
+                    if (binding->sid != sid) {
+                        continue;
+                    }
+
+                    aligned_size = (binding->sizeInBytes + 255u) & ~255u;
+                    if (aligned_size > 4096u * 16u) {
+                        aligned_size = 4096u * 16u;
+                    }
+                    if (aligned_size == 0) {
+                        continue;
+                    }
+
+                    copy_size = MIN(binding->sizeInBytes, aligned_size);
+                    if (binding->offsetInBytes >= surface->mips[0].data_size ||
+                        copy_size >
+                            surface->mips[0].data_size - binding->offsetInBytes) {
+                        VMVGA_TRACE_LOCAL(
+                            VMVGA_TRACE_3D,
+                            "DX-CB-REFRESH cid=%u stage=%u slot=%u sid=%u "
+                            "offset=%u size=%u result=FAIL reason=range",
+                            cid, stage, slot, sid, binding->offsetInBytes,
+                            binding->sizeInBytes);
+                        return false;
+                    }
+
+                    bind_end = binding->offsetInBytes + copy_size;
+                    if (bind_end <= dirty_start ||
+                        binding->offsetInBytes >= dirty_end) {
+                        continue;
+                    }
+
+                    success = vmsvga3d_dxvk_d3d11_constant_buffer_update(
+                        s->dxvk, cid, stage, slot,
+                        surface->mips[0].data + binding->offsetInBytes,
+                        copy_size, aligned_size);
                     VMVGA_TRACE_LOCAL(
                         VMVGA_TRACE_3D,
                         "DX-CB-REFRESH cid=%u stage=%u slot=%u sid=%u "
-                        "offset=%u size=%u result=FAIL reason=range",
+                        "offset=%u size=%u backend=%u result=%s",
                         cid, stage, slot, sid, binding->offsetInBytes,
-                        binding->sizeInBytes);
-                    return false;
-                }
-
-                success = vmsvga3d_dxvk_d3d11_constant_buffer_update(
-                    s->dxvk, cid, stage, slot,
-                    surface->mips[0].data + binding->offsetInBytes,
-                    copy_size, aligned_size);
-                VMVGA_TRACE_LOCAL(
-                    VMVGA_TRACE_3D,
-                    "DX-CB-REFRESH cid=%u stage=%u slot=%u sid=%u "
-                    "offset=%u size=%u backend=%u result=%s",
-                    cid, stage, slot, sid, binding->offsetInBytes,
-                    binding->sizeInBytes, aligned_size,
-                    success ? "OK" : "FAIL");
-                if (!success) {
-                    return false;
+                        binding->sizeInBytes, aligned_size,
+                        success ? "OK" : "FAIL");
+                    if (!success) {
+                        return false;
+                    }
                 }
             }
         }
@@ -12195,8 +12224,17 @@ static bool vmsvga3d_d3d10_constant_buffers_refresh_sid_live(
     return true;
 }
 
-static bool vmsvga3d_d3d10_update_subresource_live(
-    struct vmsvga_state_s *s, const SVGA3dCmdDXUpdateSubResource *command)
+static bool vmsvga3d_d3d10_constant_buffers_refresh_sid_live(
+    struct vmsvga_state_s *s, SVGA3dSurfaceId sid)
+{
+    return vmsvga3d_d3d10_constant_buffers_refresh_sid_range_live(
+        s, sid, 0u, UINT32_MAX);
+}
+
+static bool vmsvga3d_d3d10_update_subresource_live_range(
+    struct vmsvga_state_s *s, const SVGA3dCmdDXUpdateSubResource *command,
+    bool require_mob, uint32_t dirty_start, uint32_t dirty_end,
+    uint32_t *mobid_out)
 {
     SVGAOTableSurfaceEntry entry;
     VMSVGA3DSurface *surface;
@@ -12210,6 +12248,7 @@ static bool vmsvga3d_d3d10_update_subresource_live(
     bool d3d9_resident;
     bool d3d11_resident;
     bool full_image_update;
+    uint32_t mobid = SVGA3D_INVALID_ID;
     uint64_t subresource_offset;
     uint64_t guest_box_offset;
     uint32_t guest_x_offset;
@@ -12217,6 +12256,12 @@ static bool vmsvga3d_d3d10_update_subresource_live(
     uint32_t guest_z;
     uint32_t z;
     uint32_t y;
+    uint64_t xfer_bytes = 0;
+    int64_t t_mob0, t_mob1, t_dxvk0 = 0, t_dxvk1 = 0, t_cb0, t_cb1;
+
+    if (mobid_out != NULL) {
+        *mobid_out = SVGA3D_INVALID_ID;
+    }
 
     if (s == NULL || command == NULL || s->svga3d == NULL ||
         command->sid >= SVGA3D_MAX_SURFACE_IDS ||
@@ -12225,9 +12270,13 @@ static bool vmsvga3d_d3d10_update_subresource_live(
         return false;
     }
 
-    mob = vmsvga3d_mob_get(s, le32_to_cpu(entry.mobid));
+    mobid = le32_to_cpu(entry.mobid);
+    if (mobid_out != NULL) {
+        *mobid_out = mobid;
+    }
+    mob = vmsvga3d_mob_get(s, mobid);
     if (mob == NULL) {
-        return true;
+        return !require_mob;
     }
 
     surface = s->svga3d->surfaces[command->sid];
@@ -12323,6 +12372,11 @@ static bool vmsvga3d_d3d10_update_subresource_live(
         return false;
     }
 
+    bool was_gpu_dirty = d3d11_resident &&
+                         vmsvga3d_dxvk_d3d11_surface_gpu_dirty(
+                             surface->dxvk_surface);
+
+    t_mob0 = g_get_monotonic_time();
     if (surface->format == SVGA3D_NV12 && !full_image_update &&
         layout.depth_count == 1) {
         /* Partial-box update on planar NV12: copy both the luma (Y) rows and
@@ -12332,35 +12386,65 @@ static bool vmsvga3d_d3d10_update_subresource_live(
         uint32_t uv_rows = layout.box.h / 2u;
         uint32_t x_off = layout.box.x;
         uint32_t row_w = layout.box.w;
-        VMSVGA3DGBOCursor read_cursor = { 0 };
 
-        for (y = 0; y < y_rows; y++) {
-            uint64_t row_idx = (uint64_t)layout.box.y + y;
-            uint64_t offset = (uint64_t)mob_layout.subresource_offset +
-                              row_idx * mob_layout.row_pitch + x_off;
-            uint64_t host_offset = row_idx * image->pitch + x_off;
+        if (x_off == 0 && row_w == image->pitch &&
+            mob_layout.row_pitch == image->pitch) {
+            uint64_t y_off = (uint64_t)layout.box.y * image->pitch;
+            uint64_t y_bytes = (uint64_t)y_rows * image->pitch;
+            uint64_t mob_y = (uint64_t)mob_layout.subresource_offset + y_off;
+            uint64_t uv_off =
+                ((uint64_t)image->size.height + uv_y0) * image->pitch;
+            uint64_t uv_bytes = (uint64_t)uv_rows * image->pitch;
+            uint64_t mob_uv = (uint64_t)mob_layout.subresource_offset + uv_off;
 
-            if (offset > UINT32_MAX || host_offset > image->data_size ||
-                row_w > image->data_size - host_offset ||
-                !vmsvga3d_mob_read_cursor(s, mob, &read_cursor,
-                                          (uint32_t)offset,
-                                          image->data + host_offset, row_w)) {
+            if (mob_y > UINT32_MAX || y_off > image->data_size ||
+                y_bytes > image->data_size - y_off ||
+                mob_uv > UINT32_MAX || uv_off > image->data_size ||
+                uv_bytes > image->data_size - uv_off ||
+                (y_bytes != 0 &&
+                 !vmsvga3d_mob_read(s, mob, (uint32_t)mob_y,
+                                    image->data + y_off, (uint32_t)y_bytes)) ||
+                (uv_bytes != 0 &&
+                 !vmsvga3d_mob_read(s, mob, (uint32_t)mob_uv,
+                                    image->data + uv_off,
+                                    (uint32_t)uv_bytes))) {
                 return false;
             }
-        }
-        for (y = 0; y < uv_rows; y++) {
-            uint64_t row_idx = (uint64_t)image->size.height + uv_y0 + y;
-            uint64_t offset = (uint64_t)mob_layout.subresource_offset +
-                              row_idx * mob_layout.row_pitch + x_off;
-            uint64_t host_offset = row_idx * image->pitch + x_off;
+            xfer_bytes = y_bytes + uv_bytes;
+        } else {
+            VMSVGA3DGBOCursor read_cursor = { 0 };
 
-            if (offset > UINT32_MAX || host_offset > image->data_size ||
-                row_w > image->data_size - host_offset ||
-                !vmsvga3d_mob_read_cursor(s, mob, &read_cursor,
-                                          (uint32_t)offset,
-                                          image->data + host_offset, row_w)) {
-                return false;
+            for (y = 0; y < y_rows; y++) {
+                uint64_t row_idx = (uint64_t)layout.box.y + y;
+                uint64_t offset = (uint64_t)mob_layout.subresource_offset +
+                                  row_idx * mob_layout.row_pitch + x_off;
+                uint64_t host_offset = row_idx * image->pitch + x_off;
+
+                if (offset > UINT32_MAX || host_offset > image->data_size ||
+                    row_w > image->data_size - host_offset ||
+                    !vmsvga3d_mob_read_cursor(s, mob, &read_cursor,
+                                              (uint32_t)offset,
+                                              image->data + host_offset,
+                                              row_w)) {
+                    return false;
+                }
             }
+            for (y = 0; y < uv_rows; y++) {
+                uint64_t row_idx = (uint64_t)image->size.height + uv_y0 + y;
+                uint64_t offset = (uint64_t)mob_layout.subresource_offset +
+                                  row_idx * mob_layout.row_pitch + x_off;
+                uint64_t host_offset = row_idx * image->pitch + x_off;
+
+                if (offset > UINT32_MAX || host_offset > image->data_size ||
+                    row_w > image->data_size - host_offset ||
+                    !vmsvga3d_mob_read_cursor(s, mob, &read_cursor,
+                                              (uint32_t)offset,
+                                              image->data + host_offset,
+                                              row_w)) {
+                    return false;
+                }
+            }
+            xfer_bytes = (uint64_t)(y_rows + uv_rows) * row_w;
         }
     } else if (layout.depth_count == 1 && layout.row_bytes == image->pitch &&
         mob_layout.row_pitch == image->pitch) {
@@ -12375,6 +12459,7 @@ static bool vmsvga3d_d3d10_update_subresource_live(
                                (uint32_t)transfer_size)) {
             return false;
         }
+        xfer_bytes = transfer_size;
     } else {
         VMSVGA3DGBOCursor read_cursor = { 0 };
 
@@ -12399,7 +12484,10 @@ static bool vmsvga3d_d3d10_update_subresource_live(
                 }
             }
         }
+        xfer_bytes = (uint64_t)layout.depth_count * layout.row_count *
+                     layout.row_bytes;
     }
+    t_mob1 = g_get_monotonic_time();
 
     native_box.left = layout.box.x;
     native_box.top = layout.box.y;
@@ -12429,26 +12517,36 @@ static bool vmsvga3d_d3d10_update_subresource_live(
                 layout.box.d);
             return false;
         }
-    } else if (d3d11_resident &&
-               !vmsvga3d_dxvk_d3d11_update_subresource(
-                   s->dxvk, surface->dxvk_surface, command->subResource,
-                   surface->format == SVGA3D_NV12 ? NULL : &native_box,
-                   surface->format == SVGA3D_NV12
-                       ? image->data
-                       : image->data + layout.box_offset,
-                   image->pitch, image->plane_size)) {
-        VMVGA_TRACE_LOCAL(
-            VMVGA_TRACE_3D,
-            "GB-UPDATE sid=%u sub=%u box=%u,%u,%u/%ux%ux%u "
-            "backend=d3d11 stage=upload result=FAIL",
-            command->sid, command->subResource, layout.box.x, layout.box.y,
-            layout.box.z, layout.box.w, layout.box.h, layout.box.d);
-        return false;
+    } else if (d3d11_resident) {
+        t_dxvk0 = g_get_monotonic_time();
+        bool up_ok = vmsvga3d_dxvk_d3d11_update_subresource(
+            s->dxvk, surface->dxvk_surface, command->subResource,
+            surface->format == SVGA3D_NV12 ? NULL : &native_box,
+            surface->format == SVGA3D_NV12
+                ? image->data
+                : image->data + layout.box_offset,
+            image->pitch, image->plane_size);
+        t_dxvk1 = g_get_monotonic_time();
+        if (!up_ok) {
+            VMVGA_TRACE_LOCAL(
+                VMVGA_TRACE_3D,
+                "GB-UPDATE sid=%u sub=%u box=%u,%u,%u/%ux%ux%u "
+                "backend=d3d11 stage=upload result=FAIL",
+                command->sid, command->subResource, layout.box.x,
+                layout.box.y, layout.box.z, layout.box.w, layout.box.h,
+                layout.box.d);
+            return false;
+        }
+        if (!was_gpu_dirty || (full_image_update && surface->mip_count == 1u)) {
+            vmsvga3d_dxvk_d3d11_surface_set_gpu_dirty(
+                surface->dxvk_surface, false);
+        }
     }
 
+    t_cb0 = g_get_monotonic_time();
     if (command->subResource == 0 &&
-        !vmsvga3d_d3d10_constant_buffers_refresh_sid_live(
-            s, command->sid)) {
+        !vmsvga3d_d3d10_constant_buffers_refresh_sid_range_live(
+            s, command->sid, dirty_start, dirty_end)) {
         VMVGA_TRACE_LOCAL(
             VMVGA_TRACE_3D,
             "GB-UPDATE sid=%u sub=%u stage=constant-buffer-refresh "
@@ -12456,6 +12554,13 @@ static bool vmsvga3d_d3d10_update_subresource_live(
             command->sid, command->subResource);
         return false;
     }
+    t_cb1 = g_get_monotonic_time();
+
+    s->perf.subres_calls++;
+    s->perf.subres_bytes += xfer_bytes;
+    s->perf.subres_mob_us += (uint64_t)(t_mob1 - t_mob0);
+    s->perf.subres_dxvk_us += (uint64_t)(t_dxvk1 - t_dxvk0);
+    s->perf.subres_cbref_us += (uint64_t)(t_cb1 - t_cb0);
 
     /* Only a successful complete guest write proves that all bytes consumed
      * by a later indirect draw match the native D3D11 buffer. */
@@ -12477,11 +12582,17 @@ static bool vmsvga3d_d3d10_update_subresource_live(
     return true;
 }
 
+static bool vmsvga3d_d3d10_update_subresource_live(
+    struct vmsvga_state_s *s, const SVGA3dCmdDXUpdateSubResource *command)
+{
+    return vmsvga3d_d3d10_update_subresource_live_range(
+        s, command, false, 0u, UINT32_MAX, NULL);
+}
+
 static bool vmsvga3d_d3d10_buffer_update_live(
     struct vmsvga_state_s *s, const SVGA3dCmdDXBufferUpdate *command)
 {
     SVGA3dCmdDXUpdateSubResource update = { 0 };
-    SVGAOTableSurfaceEntry entry;
     uint32_t mobid = SVGA3D_INVALID_ID;
     VMSVGA3DSurface *surface;
     bool result;
@@ -12521,19 +12632,14 @@ static bool vmsvga3d_d3d10_buffer_update_live(
     update.box.h = 1;
     update.box.d = 1;
 
-    if (vmsvga3d_otable_read(s, SVGA_OTABLE_SURFACE, command->sid,
-                              sizeof(entry), &entry, sizeof(entry))) {
-        mobid = le32_to_cpu(entry.mobid);
-    }
-    if (mobid == SVGA3D_INVALID_ID || vmsvga3d_mob_get(s, mobid) == NULL) {
+    result = vmsvga3d_d3d10_update_subresource_live_range(
+        s, &update, true, command->x, command->x + command->width, &mobid);
+    if (!result && mobid == SVGA3D_INVALID_ID) {
         VMVGA_TRACE_LOCAL(
             VMVGA_TRACE_3D,
             "DX-BUFFER-UPDATE sid=%u mobid=%u x=%u width=%u result=FAIL reason=missing-mob",
             command->sid, mobid, command->x, command->width);
-        return false;
     }
-
-    result = vmsvga3d_d3d10_update_subresource_live(s, &update);
     if (VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D)) {
         uint32_t words[8] = { 0 };
         uint32_t dump_bytes = 0;

@@ -2259,17 +2259,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         [blit endEncoding];
     }
 
-    uint64_t periodNs = qatomic_read(&cocoa_display_period_ns_atomic);
-    if (targetDisplaySync && periodNs > 0) {
-        if (@available(macOS 10.15.4, *)) {
-            [command presentDrawable:drawable
-                afterMinimumDuration:((double)periodNs * 0.60e-9)];
-        } else {
-            [command presentDrawable:drawable];
-        }
-    } else {
-        [command presentDrawable:drawable];
-    }
+    [command presentDrawable:drawable];
     if (done) {
         [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             (void)cb;

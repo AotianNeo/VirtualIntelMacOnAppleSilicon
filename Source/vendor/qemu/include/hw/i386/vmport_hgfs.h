@@ -96,5 +96,6 @@ bool vmport_runtime_cp_is_enabled(void);
 void vmport_runtime_cp_set_enabled(bool enabled);
 void vmport_runtime_set_host_refresh_hz(uint32_t hz);
 uint32_t vmport_runtime_get_host_refresh_hz(void);
+uint32_t vmport_runtime_get_effective_vsync_hz(void);
 
 #endif /* HW_I386_VMPORT_HGFS_H */

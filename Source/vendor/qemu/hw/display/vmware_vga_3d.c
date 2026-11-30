@@ -232,7 +232,7 @@ static uint64_t vmsvga3d_native_epoch = 1;
 /* VMVGA-PROFILE-CMD: host time per SVGA3D command id (relative to
  * SVGA_3D_CMD_LEGACY_BASE; last slot = everything else), top 6 printed with
  * the 1 s profile. */
-#define VMSVGA3D_CMD_PROF_SLOTS 256
+#define VMSVGA3D_CMD_PROF_SLOTS 272
 static uint64_t vmsvga3d_cmd_prof_us[VMSVGA3D_CMD_PROF_SLOTS];
 static uint64_t vmsvga3d_cmd_prof_n[VMSVGA3D_CMD_PROF_SLOTS];
 
@@ -243,7 +243,7 @@ static void vmsvga3d_cmd_prof_report(void)
     size_t n = 0;
 
     line[0] = 0;
-    for (k = 0; k < 6; k++) {
+    for (k = 0; k < 10; k++) {
         best = -1;
         for (i = 0; i < VMSVGA3D_CMD_PROF_SLOTS; i++) {
             if (vmsvga3d_cmd_prof_us[i] != 0 &&
@@ -812,6 +812,7 @@ struct vmsvga3d_state_s {
     uint64_t trace_vgpu9_last_present_3d_cmd;
     size_t surface_bytes;
     size_t shader_bytes;
+    uint64_t dx_context_active_mask[SVGA3D_MAX_CONTEXT_IDS / 64u];
 };
 
 static bool vmsvga3d_gb_shader_materialize(struct vmsvga_state_s *s,
@@ -11777,9 +11778,14 @@ static bool vmsvga3d_surface_dma_d3d11_upload_box(
     native_box.bottom = clipped.y + clipped.h;
     native_box.back = clipped.z + clipped.d;
 
-    return vmsvga3d_dxvk_d3d11_update_subresource(
+    bool was_dirty = vmsvga3d_dxvk_d3d11_surface_gpu_dirty(surface->dxvk_surface);
+    bool ok = vmsvga3d_dxvk_d3d11_update_subresource(
         s->dxvk, surface->dxvk_surface, subresource, &native_box,
         image->data + data_offset, image->pitch, image->plane_size);
+    if (ok && !was_dirty) {
+        vmsvga3d_dxvk_d3d11_surface_set_gpu_dirty(surface->dxvk_surface, false);
+    }
+    return ok;
 }
 
 static bool vmsvga3d_handle_intra_surface_copy(
@@ -11880,11 +11886,17 @@ static bool vmsvga3d_handle_intra_surface_copy(
                         clipped.h == 1 && clipped.d == 1 &&
                         clipped.x <= image->data_size &&
                         clipped.w <= image->data_size - clipped.x;
+                bool was_dirty = vmsvga3d_dxvk_d3d11_surface_gpu_dirty(
+                    surface->dxvk_surface);
                 upload_ok = valid &&
                     vmsvga3d_dxvk_d3d11_update_subresource(
                         s->dxvk, surface->dxvk_surface, subresource,
                         &native_box, image->data + clipped.x,
                         image->pitch, image->plane_size);
+                if (upload_ok && !was_dirty) {
+                    vmsvga3d_dxvk_d3d11_surface_set_gpu_dirty(
+                        surface->dxvk_surface, false);
+                }
             } else {
                 upload_ok = vmsvga3d_surface_dma_d3d11_upload_box(
                     s, surface, image, subresource, &clipped);
@@ -12268,13 +12280,22 @@ static bool vmsvga3d_surface_readback_to_shadow(
             g_get_monotonic_time() - readback_start_us;
         success = d3d9_result == VMSVGA3D_D3D9_ACCEL_COMPLETE;
     } else if (d3d11_resident) {
-        backend = "d3d11";
-        s->perf.shadow_readback_d3d11++;
-        readback_start_us = g_get_monotonic_time();
-        success = vmsvga3d_d3d11_readback_shadow_image(
-            s, surface, image, subresource);
-        s->perf.shadow_readback_d3d11_us +=
-            g_get_monotonic_time() - readback_start_us;
+        if (!vmsvga3d_dxvk_d3d11_surface_gpu_dirty(surface->dxvk_surface)) {
+            backend = "d3d11-coherent";
+            success = true;
+        } else {
+            backend = "d3d11";
+            s->perf.shadow_readback_d3d11++;
+            readback_start_us = g_get_monotonic_time();
+            success = vmsvga3d_d3d11_readback_shadow_image(
+                s, surface, image, subresource);
+            s->perf.shadow_readback_d3d11_us +=
+                g_get_monotonic_time() - readback_start_us;
+            if (success && surface->mip_count == 1u) {
+                vmsvga3d_dxvk_d3d11_surface_set_gpu_dirty(
+                    surface->dxvk_surface, false);
+            }
+        }
     } else {
         backend = "cpu";
         success = true;
@@ -13101,6 +13122,80 @@ static void vmsvga3d_command_buffer_discard(struct vmsvga_state_s *s,
         publish_preempted ? 1u : 0u, s->cb_queue_count);
 }
 
+static bool vmsvga3d_device_cb_needs_quiesce(struct vmsvga_state_s *s,
+                                             const void *commands,
+                                             uint32_t size)
+{
+    const uint8_t *bytes = commands;
+    uint32_t offset = 0;
+
+    if (size == 0) {
+        return false;
+    }
+    if (commands == NULL) {
+        return true;
+    }
+
+    while (offset < size) {
+        uint32_t cmd;
+
+        if (size - offset < sizeof(cmd)) {
+            return true;
+        }
+        memcpy(&cmd, bytes + offset, sizeof(cmd));
+        cmd = le32_to_cpu(cmd);
+        offset += sizeof(cmd);
+
+        switch (cmd) {
+        case SVGA_DC_CMD_NOP:
+            break;
+
+        case SVGA_DC_CMD_START_STOP_CONTEXT: {
+            SVGADCCmdStartStop command;
+
+            if (size - offset < sizeof(command)) {
+                return true;
+            }
+            memcpy(&command, bytes + offset, sizeof(command));
+            command.enable = le32_to_cpu(command.enable);
+            command.context =
+                (SVGACBContext)le32_to_cpu((uint32_t)command.context);
+            offset += sizeof(command);
+            if (command.context >= SVGA_CB_CONTEXT_MAX) {
+                return true;
+            }
+            if (command.enable == 0 &&
+                qatomic_read(&s->cb_inflight_context_count[command.context]) != 0) {
+                return true;
+            }
+            break;
+        }
+
+        case SVGA_DC_CMD_PREEMPT: {
+            SVGADCCmdPreempt command;
+
+            if (size - offset < sizeof(command)) {
+                return true;
+            }
+            memcpy(&command, bytes + offset, sizeof(command));
+            command.context =
+                (SVGACBContext)le32_to_cpu((uint32_t)command.context);
+            offset += sizeof(command);
+            if (command.context >= SVGA_CB_CONTEXT_MAX ||
+                qatomic_read(&s->cb_inflight_context_count[command.context]) != 0) {
+                return true;
+            }
+            break;
+        }
+
+        default:
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static void vmsvga3d_command_buffer_submit(struct vmsvga_state_s *s,
                                            uint32_t command_low,
                                            uint32_t command_high,
@@ -13300,15 +13395,19 @@ static void vmsvga3d_command_buffer_submit(struct vmsvga_state_s *s,
         return;
     }
 
-    if (context == SVGA_CB_CONTEXT_DEVICE && s->render_thread_started) {
+    bool dev_quiesced = false;
+
+    if (context == SVGA_CB_CONTEXT_DEVICE && s->render_thread_started &&
+        (header.flags & SVGA_CB_FLAG_MOB) != 0) {
         vmsvga_render_lock_quiesce(s);
         vmsvga_render_splice_incoming_cbs(s);
+        dev_quiesced = true;
     }
 
     if (header.length != 0) {
         commands = g_try_malloc(header.length);
         if (commands == NULL) {
-            if (context == SVGA_CB_CONTEXT_DEVICE && s->render_thread_started) {
+            if (dev_quiesced) {
                 vmsvga_render_unlock_resume(s);
             }
             s->perf.cb_enqueue_rejects++;
@@ -13322,7 +13421,7 @@ static void vmsvga3d_command_buffer_submit(struct vmsvga_state_s *s,
             if (mob == NULL ||
                 !vmsvga3d_mob_read(s, mob, header.ptr.mob.mobOffset,
                                     commands, header.length)) {
-                if (context == SVGA_CB_CONTEXT_DEVICE && s->render_thread_started) {
+                if (dev_quiesced) {
                     vmsvga_render_unlock_resume(s);
                 }
                 VMVGA_TRACE_LOCAL(
@@ -13345,7 +13444,7 @@ static void vmsvga3d_command_buffer_submit(struct vmsvga_state_s *s,
                 header.length);
         } else if (!vmsvga3d_guest_memory_read(s, header.ptr.pa, commands,
                                                header.length)) {
-            if (context == SVGA_CB_CONTEXT_DEVICE && s->render_thread_started) {
+            if (dev_quiesced) {
                 vmsvga_render_unlock_resume(s);
             }
             VMVGA_TRACE_LOCAL(
@@ -13369,10 +13468,18 @@ static void vmsvga3d_command_buffer_submit(struct vmsvga_state_s *s,
     if (context == SVGA_CB_CONTEXT_DEVICE) {
         uint32_t local_offset = 0;
 
+        if (!dev_quiesced && s->render_thread_started &&
+            vmsvga3d_device_cb_needs_quiesce(
+                s, commands != NULL ? commands + header.offset : NULL,
+                header.length - header.offset)) {
+            vmsvga_render_lock_quiesce(s);
+            vmsvga_render_splice_incoming_cbs(s);
+            dev_quiesced = true;
+        }
         status = vmsvga3d_device_command_buffer_process(
             s, commands != NULL ? commands + header.offset : NULL,
             header.length - header.offset, &local_offset);
-        if (s->render_thread_started) {
+        if (dev_quiesced) {
             vmsvga_render_unlock_resume(s);
         }
         processed = header.offset + local_offset;
@@ -15805,6 +15912,8 @@ static bool vmsvga3d_gb_zero_surface_live(struct vmsvga_state_s *s,
             native_box.bottom = image->size.height;
             native_box.back = image->size.depth;
 
+            bool was_dirty = vmsvga3d_dxvk_d3d11_surface_gpu_dirty(
+                surface->dxvk_surface);
             if (!vmsvga3d_dxvk_d3d11_update_subresource(
                     s->dxvk, surface->dxvk_surface, subresource, &native_box,
                     image->data, image->pitch, image->plane_size)) {
@@ -15814,6 +15923,9 @@ static bool vmsvga3d_gb_zero_surface_live(struct vmsvga_state_s *s,
                     VMVGA_TRACE_3D,
                     "COHERENCE op=zero sid=%u sub=%u backend=d3d11 action=evict",
                     sid, subresource);
+            } else if (!was_dirty || surface->mip_count == 1u) {
+                vmsvga3d_dxvk_d3d11_surface_set_gpu_dirty(
+                    surface->dxvk_surface, false);
             }
         } else if (d3d11_resident) {
             /* D3D11 UpdateSubresource cannot update multisampled resources. */
@@ -20810,7 +20922,15 @@ static bool vmsvga3d_fifo_command(struct vmsvga_state_s *s,
     }
 
     if (vmsvga3d_is_dx_command(cmd)) {
-        return vmsvga3d_fifo_dx_command(s, dx_context, cmd, len, fifo_start);
+        int64_t t0 = g_get_monotonic_time();
+        bool r = vmsvga3d_fifo_dx_command(s, dx_context, cmd, len, fifo_start);
+        uint32_t slot = cmd >= SVGA_3D_CMD_LEGACY_BASE &&
+                        cmd < SVGA_3D_CMD_LEGACY_BASE + VMSVGA3D_CMD_PROF_SLOTS ?
+                        cmd - SVGA_3D_CMD_LEGACY_BASE : VMSVGA3D_CMD_PROF_SLOTS - 1;
+
+        vmsvga3d_cmd_prof_us[slot] += (uint64_t)(g_get_monotonic_time() - t0);
+        vmsvga3d_cmd_prof_n[slot]++;
+        return r;
     }
 
     if (info->action == VMSVGA3D_COMMAND_STALL) {
