@@ -98,9 +98,11 @@ class DriverProfile:
     va_queue_dpc: int
     va_set_vsync_inner: int
     va_cancel_timer: int
+    va_validate_custom_mode: int
     # Architecture / driver struct details
     isr_status_reg: str  # "esi" (W22) or "edi" (W7)
     vsync_thread_offset: Optional[int]  # 0x1968 on W22, None on W7
+    vsync_default_hz_offset: int        # 0x1960 on W22, 0x1780 on W7
     irq_mask_offset: int
     mmio_flag_offset: int
     # Patch sites in .text
@@ -120,8 +122,10 @@ PROFILES: Tuple[DriverProfile, ...] = (
         va_queue_dpc=0x14001A420,
         va_set_vsync_inner=0x140012958,
         va_cancel_timer=0x140017300,
+        va_validate_custom_mode=0x140022540,
         isr_status_reg="esi",
         vsync_thread_offset=0x1968,
+        vsync_default_hz_offset=0x1960,
         irq_mask_offset=0x64,
         mmio_flag_offset=0x60,
         sites=(
@@ -163,6 +167,25 @@ PROFILES: Tuple[DriverProfile, ...] = (
                 hook_symbol="hook_isr_vsync",
                 pad_nops=3,
             ),
+            PatchSite(
+                name="escape_custom_mode_hz",
+                va=0x14002C00C,
+                expected=bytes.fromhex("e8 2f 65 ff ff"),
+                hook_symbol="hook_custom_mode_hz",
+            ),
+            PatchSite(
+                name="escape_custom_mode_hz_page",
+                va=0x140054B1F,
+                expected=bytes.fromhex("e8 1c da fc ff"),
+                hook_symbol="hook_custom_mode_hz",
+            ),
+            PatchSite(
+                name="normalize_topo_screen_hz",
+                va=0x140023A1E,
+                expected=bytes.fromhex("41 83 78 20 00 75 0b 41 8b 83 60 19 00 00 41 89 40 20"),
+                hook_symbol="hook_topo_screen_hz",
+                pad_nops=13,
+            ),
         ),
     ),
     DriverProfile(
@@ -177,8 +200,10 @@ PROFILES: Tuple[DriverProfile, ...] = (
         va_queue_dpc=0x14001987C,
         va_set_vsync_inner=0x1400116AC,
         va_cancel_timer=0x1400165B0,
+        va_validate_custom_mode=0x140021214,
         isr_status_reg="edi",
         vsync_thread_offset=None,
+        vsync_default_hz_offset=0x1780,
         irq_mask_offset=0x64,
         mmio_flag_offset=0x60,
         sites=(
@@ -225,6 +250,25 @@ PROFILES: Tuple[DriverProfile, ...] = (
                 expected=bytes.fromhex("8b 43 64 45 33 f6 23 f8"),
                 hook_symbol="hook_isr_vsync",
                 pad_nops=3,
+            ),
+            PatchSite(
+                name="escape_custom_mode_hz",
+                va=0x14002AF16,
+                expected=bytes.fromhex("e8 f9 62 ff ff"),
+                hook_symbol="hook_custom_mode_hz",
+            ),
+            PatchSite(
+                name="escape_custom_mode_hz_page",
+                va=0x14005291F,
+                expected=bytes.fromhex("e8 f0 e8 fc ff"),
+                hook_symbol="hook_custom_mode_hz",
+            ),
+            PatchSite(
+                name="normalize_topo_screen_hz",
+                va=0x14002273A,
+                expected=bytes.fromhex("41 83 78 20 00 75 0b 41 8b 83 80 17 00 00 41 89 40 20"),
+                hook_symbol="hook_topo_screen_hz",
+                pad_nops=13,
             ),
         ),
     ),
@@ -581,6 +625,81 @@ def build_hvsync_sections(
     a.call(profile.va_queue_dpc)
     a.add_rsp_imm8(0x28)
     a.label("isr_done")
+    a.ret()
+
+    # ------------------------------------------------------------------
+    # Hook 6: hook_custom_mode_hz (D3DKMTEscape cmd=6 auto-high-Hz upgrade)
+    # Replaces `call ValidateCustomMode(rcx=devExt, rdx=&entry)`.
+    # When vm3ddevapi64 / DisplayTopology_Set injects a custom resolution
+    # with hardcoded 60000 mHz (60 Hz), 64000 mHz (64 Hz), or 0 mHz while
+    # devExt->vsyncDefaultHz > 64 (e.g. 120 Hz), automatically upgrades
+    # entry->refreshMHz (+0x0c) to vsyncDefaultHz * 1000 BEFORE validation
+    # and storage into customModes[], so window resizing never drops back
+    # to 60/64 Hz!
+    # ------------------------------------------------------------------
+    a.align(16)
+    a.label("hook_custom_mode_hz")
+    # mov eax, dword ptr [rcx + vsync_default_hz_offset]
+    a.raw(b"\x8b\x81" + struct.pack("<i", profile.vsync_default_hz_offset))
+    # cmp eax, 64 ; jbe .cm_orig
+    a.raw(b"\x83\xf8\x40")
+    a._emit_rel8(b"\x76", "cm_orig")
+    # mov r8d, dword ptr [rdx + 0x0c]
+    a.raw(b"\x44\x8b\x42\x0c")
+    # test r8d, r8d ; jz .cm_upgrade
+    a.raw(b"\x45\x85\xc0")
+    a._emit_rel8(b"\x74", "cm_upgrade")
+    # cmp r8d, 60000 ; je .cm_upgrade
+    a.raw(b"\x41\x81\xf8" + struct.pack("<I", 60000))
+    a._emit_rel8(b"\x74", "cm_upgrade")
+    # cmp r8d, 64000 ; jne .cm_orig
+    a.raw(b"\x41\x81\xf8" + struct.pack("<I", 64000))
+    a._emit_rel8(b"\x75", "cm_orig")
+    a.label("cm_upgrade")
+    # imul eax, eax, 1000
+    a.raw(b"\x69\xc0" + struct.pack("<I", 1000))
+    # mov dword ptr [rdx + 0x0c], eax
+    a.raw(b"\x89\x42\x0c")
+    a.label("cm_orig")
+    a.jmp(profile.va_validate_custom_mode)
+
+    # ------------------------------------------------------------------
+    # Hook 7: hook_topo_screen_hz (NormalizeTopologyScreen TR path)
+    # Replaces the 18-byte `if (screen->refreshRate == 0) screen->refreshRate = devExt->vsyncDefaultHz`
+    # block (r11 = devExt, r8 = &screen).
+    # VMware Tools vm3ddevapi64 (modesetTR=TRUE / ChangeTopoTR) hardcodes
+    # screen->refreshRate = 60 (Win7) or 64 (Win8+), causing Win7 12.5.6
+    # SetDisplayConfig to fail on custom resolutions at 120 Hz and Win2022
+    # to drop from 120 Hz -> 60/64 Hz on window drag!
+    # Preserves ALL registers except eax (pure leaf).
+    # ------------------------------------------------------------------
+    a.align(16)
+    a.label("hook_topo_screen_hz")
+    # mov eax, dword ptr [r8 + 0x20]
+    a.raw(b"\x41\x8b\x40\x20")
+    # test eax, eax ; jz .ts_use_default
+    a.raw(b"\x85\xc0")
+    a._emit_rel8(b"\x74", "ts_use_default")
+    # cmp eax, 60 ; je .ts_check_high
+    a.raw(b"\x83\xf8\x3c")
+    a._emit_rel8(b"\x74", "ts_check_high")
+    # cmp eax, 64 ; jne .ts_done
+    a.raw(b"\x83\xf8\x40")
+    a._emit_rel8(b"\x75", "ts_done")
+    a.label("ts_check_high")
+    # mov eax, dword ptr [r11 + vsync_default_hz_offset]
+    a.raw(b"\x41\x8b\x83" + struct.pack("<i", profile.vsync_default_hz_offset))
+    # cmp eax, 64 ; jbe .ts_done
+    a.raw(b"\x83\xf8\x40")
+    a._emit_rel8(b"\x76", "ts_done")
+    # mov dword ptr [r8 + 0x20], eax ; ret
+    a.raw(b"\x41\x89\x40\x20\xc3")
+    a.label("ts_use_default")
+    # mov eax, dword ptr [r11 + vsync_default_hz_offset]
+    a.raw(b"\x41\x8b\x83" + struct.pack("<i", profile.vsync_default_hz_offset))
+    # mov dword ptr [r8 + 0x20], eax
+    a.raw(b"\x41\x89\x40\x20")
+    a.label("ts_done")
     a.ret()
 
     # Read-only config key string inside .hvsync
