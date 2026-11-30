@@ -428,6 +428,7 @@ struct vmsvga3d_dxvk_surface_s {
     void *d3d11_readback_staging_2d;
     uint32_t d3d11_readback_staging_width;
     uint32_t d3d11_readback_staging_height;
+    uint32_t d3d11_readback_staging_format;
     VMSVGA3DDxvkScreenReadbackSlot
         d3d11_screen_readback[VMSVGA3D_DXVK_SCREEN_READBACK_SLOTS];
     uint64_t d3d11_screen_readback_sequence;
@@ -4208,6 +4209,7 @@ static void vmsvga3d_dxvk_surface_evict_d3d11(
 #endif
     surface->d3d11_readback_staging_width = 0;
     surface->d3d11_readback_staging_height = 0;
+    surface->d3d11_readback_staging_format = 0;
     memset(&surface->d3d11_desc, 0, sizeof(surface->d3d11_desc));
     surface->d3d11_resident = false;
     surface->gpu_auth = surface->d3d9_resident ? VMSVGA3D_DXVK_AUTH_D3D9
@@ -11328,6 +11330,90 @@ bool vmsvga3d_dxvk_d3d11_readback_subresource(
         row_count, depth_pitch, depth_count);
 }
 
+#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+/*
+ * Retain and grow the largest matching Texture2D staging resource on @surface
+ * across boxed screen-sync and full-subresource readbacks so repeated
+ * readbacks avoid CreateTexture2D/Release churn.
+ */
+static bool vmsvga3d_dxvk_d3d11_ensure_readback_staging_2d(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface,
+    uint32_t width, uint32_t height, uint32_t format,
+    uint32_t trace_native_format, uint32_t trace_subresource, bool trace_full)
+{
+    VMSVGA3DDxvkD3D11CreateTexture2D create_texture2d = NULL;
+    VMSVGA3DDxvkD3D11Texture2DDesc staging_desc = {0};
+    void *new_staging = NULL;
+    int32_t result;
+
+    if (surface->d3d11_readback_staging_2d != NULL &&
+        surface->d3d11_readback_staging_width >= width &&
+        surface->d3d11_readback_staging_height >= height &&
+        surface->d3d11_readback_staging_format == format) {
+        return true;
+    }
+
+    if (!vmsvga3d_dxvk_get_method(
+            dxvk->d3d11_device, VMSVGA3D_DXVK_ID3D11DEVICE_CREATE_TEXTURE2D,
+            &create_texture2d, sizeof(create_texture2d))) {
+        return false;
+    }
+
+    staging_desc.width = width;
+    staging_desc.height = height;
+    if (surface->d3d11_readback_staging_format == format) {
+        staging_desc.width = MAX(width, surface->d3d11_readback_staging_width);
+        staging_desc.height = MAX(height, surface->d3d11_readback_staging_height);
+    }
+    staging_desc.mip_levels = 1;
+    staging_desc.array_size = 1;
+    staging_desc.format = format;
+    staging_desc.sample_desc.count = 1;
+    staging_desc.usage = VMSVGA3D_DXVK_D3D11_USAGE_STAGING;
+    staging_desc.cpu_access_flags = VMSVGA3D_DXVK_D3D11_CPU_ACCESS_READ;
+
+    if (trace_full) {
+        VMVGA_TRACE_LOCAL(
+            VMVGA_TRACE_3D,
+            "DX-READBACK-TEX2D stage=create sid=%u sub=%u native=%u "
+            "staging=%u size=%ux%u",
+            surface->sid, trace_subresource, trace_native_format,
+            staging_desc.format, staging_desc.width, staging_desc.height);
+    }
+    result = create_texture2d(dxvk->d3d11_device, &staging_desc, NULL,
+                              &new_staging);
+    if (!vmsvga3d_dxvk_succeeded(result) || new_staging == NULL) {
+        if (trace_full) {
+            VMVGA_TRACE_LOCAL(
+                VMVGA_TRACE_3D,
+                "DX-READBACK-TEX2D stage=create-result sid=%u sub=%u "
+                "result=FAIL hr=0x%08x",
+                surface->sid, trace_subresource, (uint32_t)result);
+        }
+        if (new_staging != NULL) {
+            vmsvga3d_dxvk_release(new_staging, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+        }
+        return false;
+    }
+    if (trace_full) {
+        VMVGA_TRACE_LOCAL(
+            VMVGA_TRACE_3D,
+            "DX-READBACK-TEX2D stage=create-result sid=%u sub=%u result=OK",
+            surface->sid, trace_subresource);
+    }
+
+    if (surface->d3d11_readback_staging_2d != NULL) {
+        vmsvga3d_dxvk_release(surface->d3d11_readback_staging_2d,
+                              VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+    }
+    surface->d3d11_readback_staging_2d = new_staging;
+    surface->d3d11_readback_staging_width = staging_desc.width;
+    surface->d3d11_readback_staging_height = staging_desc.height;
+    surface->d3d11_readback_staging_format = staging_desc.format;
+    return true;
+}
+#endif
+
 bool vmsvga3d_dxvk_d3d11_readback_subresource_box(
     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface, uint32_t subresource,
     const struct vmsvga3d_d3d10_box_s *source_box, void *data,
@@ -11337,7 +11423,6 @@ bool vmsvga3d_dxvk_d3d11_readback_subresource_box(
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkD3D11CreateBuffer create_buffer = NULL;
     VMSVGA3DDxvkD3D11CreateTexture1D create_texture1d = NULL;
-    VMSVGA3DDxvkD3D11CreateTexture2D create_texture2d = NULL;
     VMSVGA3DDxvkD3D11CreateTexture3D create_texture3d = NULL;
     VMSVGA3DDxvkD3D11CopySubresourceRegion copy_region = NULL;
     VMSVGA3DDxvkD3D11Map map = NULL;
@@ -11463,26 +11548,25 @@ bool vmsvga3d_dxvk_d3d11_readback_subresource_box(
           break;
       }
     case VMSVGA3D_DXVK_D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-          VMSVGA3DDxvkD3D11Texture2DDesc staging_desc = {0};
           VMSVGA3DDxvkD3D11Box native_box;
           const VMSVGA3DDxvkD3D11Box *copy_box = NULL;
           uint32_t source_width;
           uint32_t source_height;
+          uint32_t staging_width;
+          uint32_t staging_height;
+          uint32_t staging_format;
 
           max_subresources = (uint64_t)desc->mip_levels * desc->array_size;
           if (desc->mip_levels == 0 || desc->array_size == 0 ||
               desc->sample_count != 1 ||
-              subresource >= max_subresources ||
-              !vmsvga3d_dxvk_get_method(
-                  dxvk->d3d11_device, VMSVGA3D_DXVK_ID3D11DEVICE_CREATE_TEXTURE2D,
-                  &create_texture2d, sizeof(create_texture2d))) {
+              subresource >= max_subresources) {
               return false;
           }
           mip_level = subresource % desc->mip_levels;
           source_width = MAX(1u, desc->width >> mip_level);
           source_height = MAX(1u, desc->height >> mip_level);
-          staging_desc.width = source_width;
-          staging_desc.height = source_height;
+          staging_width = source_width;
+          staging_height = source_height;
 
           if (source_box != NULL) {
               if (source_box->front != 0 || source_box->back != 1 ||
@@ -11494,8 +11578,8 @@ bool vmsvga3d_dxvk_d3d11_readback_subresource_box(
                   return false;
               }
 
-              staging_desc.width = source_box->right - source_box->left;
-              staging_desc.height = source_box->bottom - source_box->top;
+              staging_width = source_box->right - source_box->left;
+              staging_height = source_box->bottom - source_box->top;
               native_box.left = source_box->left;
               native_box.top = source_box->top;
               native_box.front = 0;
@@ -11505,76 +11589,17 @@ bool vmsvga3d_dxvk_d3d11_readback_subresource_box(
               copy_box = &native_box;
           }
 
-          staging_desc.mip_levels = 1;
-          staging_desc.array_size = 1;
-          staging_desc.format = desc->readback_format != 0
-                                    ? desc->readback_format
-                                    : desc->format;
-          staging_desc.sample_desc.count = 1;
-          staging_desc.usage = VMSVGA3D_DXVK_D3D11_USAGE_STAGING;
-          staging_desc.cpu_access_flags = VMSVGA3D_DXVK_D3D11_CPU_ACCESS_READ;
-
-          /* Boxed readbacks are frequent on the screen path.  Retain the
-           * largest staging texture seen for this surface; full-subresource
-           * readbacks keep their existing transient allocation behavior. */
-          if (source_box != NULL) {
-              if (surface->d3d11_readback_staging_2d == NULL ||
-                  surface->d3d11_readback_staging_width < staging_desc.width ||
-                  surface->d3d11_readback_staging_height < staging_desc.height) {
-                  void *new_staging = NULL;
-
-                  staging_desc.width = MAX(
-                      staging_desc.width,
-                      surface->d3d11_readback_staging_width);
-                  staging_desc.height = MAX(
-                      staging_desc.height,
-                      surface->d3d11_readback_staging_height);
-                  result = create_texture2d(dxvk->d3d11_device, &staging_desc,
-                                            NULL, &new_staging);
-                  if (!vmsvga3d_dxvk_succeeded(result) ||
-                      new_staging == NULL) {
-                      if (new_staging != NULL) {
-                          vmsvga3d_dxvk_release(
-                              new_staging, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
-                      }
-                      return false;
-                  }
-
-                  if (surface->d3d11_readback_staging_2d != NULL) {
-                      vmsvga3d_dxvk_release(
-                          surface->d3d11_readback_staging_2d,
-                          VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
-                  }
-                  surface->d3d11_readback_staging_2d = new_staging;
-                  surface->d3d11_readback_staging_width = staging_desc.width;
-                  surface->d3d11_readback_staging_height = staging_desc.height;
-              }
-
-              staging = surface->d3d11_readback_staging_2d;
-              staging_transient = false;
-          } else {
-              VMVGA_TRACE_LOCAL(
-                  VMVGA_TRACE_3D,
-                  "DX-READBACK-TEX2D stage=create sid=%u sub=%u native=%u "
-                  "staging=%u size=%ux%u",
-                  surface->sid, subresource, desc->format,
-                  staging_desc.format, staging_desc.width, staging_desc.height);
-              result = create_texture2d(dxvk->d3d11_device, &staging_desc, NULL,
-                                        &staging);
-              if (!vmsvga3d_dxvk_succeeded(result) || staging == NULL) {
-                  VMVGA_TRACE_LOCAL(
-                      VMVGA_TRACE_3D,
-                      "DX-READBACK-TEX2D stage=create-result sid=%u sub=%u "
-                      "result=FAIL hr=0x%08x",
-                      surface->sid, subresource, (uint32_t)result);
-                  return false;
-              }
-              VMVGA_TRACE_LOCAL(
-                  VMVGA_TRACE_3D,
-                  "DX-READBACK-TEX2D stage=create-result sid=%u sub=%u "
-                  "result=OK",
-                  surface->sid, subresource);
+          staging_format = desc->readback_format != 0
+                               ? desc->readback_format
+                               : desc->format;
+          if (!vmsvga3d_dxvk_d3d11_ensure_readback_staging_2d(
+                  dxvk, surface, staging_width, staging_height, staging_format,
+                  desc->format, subresource, source_box == NULL)) {
+              return false;
           }
+
+          staging = surface->d3d11_readback_staging_2d;
+          staging_transient = false;
           if (source_box == NULL) {
               VMVGA_TRACE_LOCAL(
                   VMVGA_TRACE_3D,
@@ -11713,13 +11738,14 @@ bool vmsvga3d_dxvk_d3d11_readback_subresource_boxes(
     uint32_t secondary_data_size)
 {
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
-    VMSVGA3DDxvkD3D11CreateTexture2D create_texture2d = NULL;
     VMSVGA3DDxvkD3D11CopySubresourceRegion copy_region = NULL;
     VMSVGA3DDxvkD3D11Map map = NULL;
     VMSVGA3DDxvkD3D11Unmap unmap = NULL;
     VMSVGA3DDxvkD3D11MappedSubresource mapped = {0};
-    VMSVGA3DDxvkD3D11Texture2DDesc staging_desc = {0};
     const VMSVGA3DD3D10CreateDesc *desc;
+    uint32_t staging_width;
+    uint32_t staging_height;
+    uint32_t staging_format;
     uint64_t max_subresources;
     uint32_t mip_level;
     uint32_t source_width;
@@ -11747,10 +11773,6 @@ bool vmsvga3d_dxvk_d3d11_readback_subresource_boxes(
     }
 
     if (surface->d3d11_resource == NULL || !surface->d3d11_desc.valid ||
-        !vmsvga3d_dxvk_get_method(
-            dxvk->d3d11_device,
-            VMSVGA3D_DXVK_ID3D11DEVICE_CREATE_TEXTURE2D,
-            &create_texture2d, sizeof(create_texture2d)) ||
         !vmsvga3d_dxvk_get_method(
             dxvk->d3d11_context,
             VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_COPY_SUBRESOURCE_REGION,
@@ -11824,43 +11846,15 @@ bool vmsvga3d_dxvk_d3d11_readback_subresource_boxes(
         batch_bottom = MAX(batch_bottom, box->bottom);
     }
 
-    staging_desc.width = batch_right - batch_left;
-    staging_desc.height = batch_bottom - batch_top;
-    staging_desc.mip_levels = 1;
-    staging_desc.array_size = 1;
-    staging_desc.format = desc->readback_format != 0
-                                    ? desc->readback_format
-                                    : desc->format;
-    staging_desc.sample_desc.count = 1;
-    staging_desc.usage = VMSVGA3D_DXVK_D3D11_USAGE_STAGING;
-    staging_desc.cpu_access_flags = VMSVGA3D_DXVK_D3D11_CPU_ACCESS_READ;
-
-    if (surface->d3d11_readback_staging_2d == NULL ||
-        surface->d3d11_readback_staging_width < staging_desc.width ||
-        surface->d3d11_readback_staging_height < staging_desc.height) {
-        void *new_staging = NULL;
-
-        staging_desc.width = MAX(staging_desc.width,
-                                 surface->d3d11_readback_staging_width);
-        staging_desc.height = MAX(staging_desc.height,
-                                  surface->d3d11_readback_staging_height);
-        result = create_texture2d(dxvk->d3d11_device, &staging_desc, NULL,
-                                  &new_staging);
-        if (!vmsvga3d_dxvk_succeeded(result) || new_staging == NULL) {
-            if (new_staging != NULL) {
-                vmsvga3d_dxvk_release(new_staging,
-                                      VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
-            }
-            return false;
-        }
-
-        if (surface->d3d11_readback_staging_2d != NULL) {
-            vmsvga3d_dxvk_release(surface->d3d11_readback_staging_2d,
-                                  VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
-        }
-        surface->d3d11_readback_staging_2d = new_staging;
-        surface->d3d11_readback_staging_width = staging_desc.width;
-        surface->d3d11_readback_staging_height = staging_desc.height;
+    staging_width = batch_right - batch_left;
+    staging_height = batch_bottom - batch_top;
+    staging_format = desc->readback_format != 0
+                         ? desc->readback_format
+                         : desc->format;
+    if (!vmsvga3d_dxvk_d3d11_ensure_readback_staging_2d(
+            dxvk, surface, staging_width, staging_height, staging_format,
+            desc->format, subresource, false)) {
+        return false;
     }
 
     for (i = 0; i < box_count; i++) {

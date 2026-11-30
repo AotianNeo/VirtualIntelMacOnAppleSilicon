@@ -69,6 +69,9 @@ struct DisplayState {
     QEMUTimer *gui_timer;
     uint64_t last_update;
     uint64_t update_interval;
+    int64_t last_update_ns;
+    int64_t next_update_ns;
+    uint64_t update_interval_ns;
     bool refreshing;
     bool initialized;
 
@@ -100,8 +103,12 @@ void qemu_console_notify(QemuConsoleEventType type, QemuConsole *con)
 
 static void gui_update(void *opaque)
 {
-    uint64_t interval = GUI_REFRESH_INTERVAL_IDLE;
-    uint64_t dcl_interval;
+    uint64_t interval_ns = (uint64_t)GUI_REFRESH_INTERVAL_IDLE * 1000000ULL;
+    uint64_t dcl_interval_ns;
+    uint64_t interval_ms;
+    int64_t now_ns;
+    int64_t step_ns;
+    int64_t target_ns;
     DisplayState *ds = opaque;
     DisplayChangeListener *dcl;
 
@@ -110,18 +117,43 @@ static void gui_update(void *opaque)
     ds->refreshing = false;
 
     QLIST_FOREACH(dcl, &ds->listeners, next) {
-        dcl_interval = dcl->update_interval ?
-            dcl->update_interval : GUI_REFRESH_INTERVAL_DEFAULT;
-        if (interval > dcl_interval) {
-            interval = dcl_interval;
+        if (dcl->update_interval_ns) {
+            dcl_interval_ns = dcl->update_interval_ns;
+        } else {
+            dcl_interval_ns = (uint64_t)(dcl->update_interval ?
+                dcl->update_interval : GUI_REFRESH_INTERVAL_DEFAULT) * 1000000ULL;
+        }
+        if (interval_ns > dcl_interval_ns) {
+            interval_ns = dcl_interval_ns;
         }
     }
-    if (ds->update_interval != interval) {
-        ds->update_interval = interval;
-        trace_console_refresh(interval);
+    interval_ms = MAX(1ULL, (interval_ns + 500000ULL) / 1000000ULL);
+    if (ds->update_interval != interval_ms) {
+        ds->update_interval = interval_ms;
+        trace_console_refresh(interval_ms);
     }
-    ds->last_update = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
-    timer_mod(ds->gui_timer, ds->last_update + interval);
+    ds->update_interval_ns = interval_ns;
+
+    now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    ds->last_update_ns = now_ns;
+    ds->last_update = (uint64_t)now_ns / 1000000ULL;
+
+    /*
+     * Phase-lock the GUI timer to the host scanout period (e.g. 13.3335 ms
+     * at 75 Hz instead of truncated 13 ms + handler latency drift).
+     */
+    step_ns = (int64_t)interval_ns;
+    if (ds->next_update_ns <= 0 ||
+        (now_ns - ds->next_update_ns) > step_ns * 2) {
+        target_ns = now_ns + step_ns;
+    } else {
+        target_ns = ds->next_update_ns + step_ns;
+        if ((target_ns - now_ns) < (step_ns / 4)) {
+            target_ns = now_ns + step_ns;
+        }
+    }
+    ds->next_update_ns = target_ns;
+    timer_mod_ns(ds->gui_timer, target_ns);
 }
 
 static void gui_setup_refresh(DisplayState *ds)
@@ -136,12 +168,14 @@ static void gui_setup_refresh(DisplayState *ds)
     }
 
     if (need_timer && ds->gui_timer == NULL) {
-        ds->gui_timer = timer_new_ms(QEMU_CLOCK_REALTIME, gui_update, ds);
-        timer_mod(ds->gui_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+        ds->next_update_ns = 0;
+        ds->gui_timer = timer_new_ns(QEMU_CLOCK_REALTIME, gui_update, ds);
+        timer_mod_ns(ds->gui_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
     }
     if (!need_timer && ds->gui_timer != NULL) {
         timer_free(ds->gui_timer);
         ds->gui_timer = NULL;
+        ds->next_update_ns = 0;
     }
 }
 
@@ -652,15 +686,39 @@ void qemu_console_register_listener(QemuConsole *con,
     vt100_update_cursor();
 }
 
+static void console_listener_apply_refresh(DisplayChangeListener *dcl,
+                                           uint64_t interval_ms,
+                                           uint64_t interval_ns)
+{
+    DisplayState *ds = dcl->ds;
+    uint64_t cur_ns = ds->update_interval_ns ? ds->update_interval_ns :
+        ds->update_interval * 1000000ULL;
+
+    dcl->update_interval = interval_ms;
+    dcl->update_interval_ns = interval_ns;
+    if (!ds->refreshing && ds->gui_timer != NULL &&
+        interval_ns > 0 && cur_ns > interval_ns) {
+        int64_t base_ns = ds->last_update_ns > 0 ? ds->last_update_ns :
+            qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        ds->next_update_ns = base_ns + (int64_t)interval_ns;
+        timer_mod_ns(ds->gui_timer, ds->next_update_ns);
+    }
+}
+
 void qemu_console_listener_set_refresh(DisplayChangeListener *dcl,
                                        uint64_t interval)
 {
-    DisplayState *ds = dcl->ds;
+    console_listener_apply_refresh(dcl, interval,
+                                   interval ? interval * 1000000ULL : 0);
+}
 
-    dcl->update_interval = interval;
-    if (!ds->refreshing && ds->update_interval > interval) {
-        timer_mod(ds->gui_timer, ds->last_update + interval);
-    }
+void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl,
+                                          uint64_t interval_ns)
+{
+    uint64_t interval_ms = interval_ns ?
+        MAX(1ULL, (interval_ns + 500000ULL) / 1000000ULL) : 0;
+
+    console_listener_apply_refresh(dcl, interval_ms, interval_ns);
 }
 
 /*

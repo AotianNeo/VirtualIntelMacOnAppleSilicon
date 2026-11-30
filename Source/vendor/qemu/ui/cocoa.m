@@ -120,8 +120,30 @@ static QemuCond cbcond;
 static QemuCocoaPasteboardTypeOwner *cbowner;
 static bool cocoa_cb_poll_pending;
 static uint64_t cocoa_cb_gen;
-static bool cocoa_iosurf_present_pending;
 static uint64_t cocoa_iosurf_last_seq_hint;
+static QemuMutex cocoa_metal_lock;
+static QemuMutex cocoa_metal_wake_lock;
+static QemuCond cocoa_metal_cond;
+static bool cocoa_metal_present_requested;
+static bool cocoa_metal_force_requested;
+static bool cocoa_metal_stop;
+static bool cocoa_metal_presenter_inited;
+static NSThread *cocoa_metal_thread;
+static dispatch_semaphore_t cocoa_metal_exit_sem;
+static uint32_t cocoa_metal_layer_visible;
+static uint32_t cocoa_iosurf_active_flag;
+static uint64_t cocoa_display_period_ns_atomic = 16666667ULL;
+static uint32_t cocoa_display_id_atomic;
+
+static void cocoa_metal_ensure_locks(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        qemu_mutex_init(&cocoa_metal_lock);
+        qemu_mutex_init(&cocoa_metal_wake_lock);
+        qemu_cond_init(&cocoa_metal_cond);
+    });
+}
 
 typedef struct CocoaPendingMouse {
     bool has_abs;
@@ -161,13 +183,18 @@ static const char *const cocoa_metal_quad_msl =
     "    return float4(c.rgb, 1.0f);\n"
     "}\n";
 
-static uint64_t cocoa_now_us(void)
+static uint64_t cocoa_now_ns(void)
 {
     static mach_timebase_info_data_t tb;
     if (tb.denom == 0) {
         mach_timebase_info(&tb);
     }
-    return (mach_absolute_time() * tb.numer) / (tb.denom * 1000ULL);
+    return (uint64_t)(((__uint128_t)mach_absolute_time() * tb.numer) / tb.denom);
+}
+
+static uint64_t cocoa_now_us(void)
+{
+    return cocoa_now_ns() / 1000ULL;
 }
 
 static int cocoa_dynamic_res_override = -1;    /* -1 env default, 0 off, 1 on */
@@ -269,6 +296,78 @@ static uint32_t cocoa_query_screen_refresh_hz(NSScreen *scr)
     return CLAMP(rounded, 24u, 240u);
 }
 
+static uint64_t cocoa_query_screen_refresh_period_ns(NSScreen *scr,
+                                                     uint32_t *out_hz)
+{
+    uint32_t rounded_hz;
+    uint64_t period_ns = 0;
+
+    if (!scr) {
+        scr = [NSScreen mainScreen];
+    }
+    rounded_hz = cocoa_query_screen_refresh_hz(scr);
+    if (out_hz) {
+        *out_hz = rounded_hz;
+    }
+    if (!scr) {
+        return 16666667ULL;
+    }
+
+    NSDictionary *desc = [scr deviceDescription];
+    CGDirectDisplayID display =
+        [[desc objectForKey:@"NSScreenNumber"] unsignedIntValue];
+    if (display != 0) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        CVDisplayLinkRef displayLink = NULL;
+        if (!CVDisplayLinkCreateWithCGDisplay(display, &displayLink) &&
+            displayLink) {
+            CVTime period =
+                CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
+            CVDisplayLinkRelease(displayLink);
+            if (!(period.flags & kCVTimeIsIndefinite) &&
+                period.timeValue > 0 && period.timeScale > 0) {
+                double cv_hz = (double)period.timeScale /
+                               (double)period.timeValue;
+                if (cv_hz >= 24.0 && cv_hz <= 240.0 &&
+                    (rounded_hz == 0 ||
+                     fabs(cv_hz - (double)rounded_hz) < 1.0)) {
+                    period_ns = (uint64_t)(
+                        ((__uint128_t)(uint64_t)period.timeValue *
+                         1000000000ULL) /
+                        (uint64_t)period.timeScale);
+                    if (rounded_hz == 0 && out_hz) {
+                        *out_hz = CLAMP((uint32_t)llround(cv_hz), 24u, 240u);
+                    }
+                }
+            }
+        }
+#pragma clang diagnostic pop
+    }
+
+    if (period_ns == 0) {
+        if (@available(macOS 12.0, *)) {
+            NSTimeInterval minIv = [scr minimumRefreshInterval];
+            if (minIv > (1.0 / 250.0) && minIv < (1.0 / 20.0)) {
+                double min_hz = 1.0 / minIv;
+                if (rounded_hz == 0 ||
+                    fabs(min_hz - (double)rounded_hz) < 1.0) {
+                    period_ns = (uint64_t)llround(minIv * 1000000000.0);
+                    if (rounded_hz == 0 && out_hz) {
+                        *out_hz = CLAMP((uint32_t)llround(min_hz), 24u, 240u);
+                    }
+                }
+            }
+        }
+    }
+
+    if (period_ns == 0) {
+        uint32_t eff_hz = (out_hz && *out_hz >= 24) ? *out_hz : rounded_hz;
+        period_ns = eff_hz >= 24 ? (1000000000ULL / eff_hz) : 16666667ULL;
+    }
+    return period_ns;
+}
+
 static CGDirectDisplayID cocoa_screen_display_id(NSScreen *scr)
 {
     if (!scr) {
@@ -291,9 +390,33 @@ static CVDisplayLinkRef cocoa_vsync_link;
 static CGDirectDisplayID cocoa_vsync_display_id;
 static NSScreen *cocoa_vsync_screen;
 static uint32_t cocoa_vsync_hz;
+static uint64_t cocoa_vsync_period_ns;
+static uint64_t cocoa_vsync_period_ns_atomic;
+static uint64_t cocoa_vsync_last_tick_ns;
+static QemuSpin cocoa_vsync_tick_spin;
 static bool cocoa_vsync_started;
 static bool cocoa_vsync_wanted;
 static id cocoa_app_nap_activity;
+
+static void cocoa_vsync_filter_and_notify(void)
+{
+    uint64_t now_ns = cocoa_now_ns();
+    uint64_t period_ns = qatomic_read(&cocoa_vsync_period_ns_atomic);
+    /* Reject spurious half-period ticks (e.g. under ScreenCaptureKit/CA load)
+     * while preserving normal display-link cadence and 24-240 Hz VRR range. */
+    uint64_t min_gap_ns = period_ns ? (period_ns * 3ULL) / 4ULL : 0;
+
+    qemu_spin_lock(&cocoa_vsync_tick_spin);
+    if (cocoa_vsync_last_tick_ns != 0 && min_gap_ns > 0 &&
+        (now_ns - cocoa_vsync_last_tick_ns) < min_gap_ns) {
+        qemu_spin_unlock(&cocoa_vsync_tick_spin);
+        return;
+    }
+    cocoa_vsync_last_tick_ns = now_ns;
+    qemu_spin_unlock(&cocoa_vsync_tick_spin);
+
+    qemu_host_vsync_notify();
+}
 
 @interface QemuCocoaVsyncTarget : NSObject
 - (void)vsyncTick:(id)sender;
@@ -303,7 +426,7 @@ static id cocoa_app_nap_activity;
 - (void)vsyncTick:(id)sender
 {
     (void)sender;
-    qemu_host_vsync_notify();
+    cocoa_vsync_filter_and_notify();
 }
 @end
 
@@ -381,20 +504,32 @@ static CVReturn cocoa_vsync_callback(CVDisplayLinkRef displayLink,
     (void)flagsIn;
     (void)flagsOut;
     (void)ctx;
-    qemu_host_vsync_notify();
+    cocoa_vsync_filter_and_notify();
     return kCVReturnSuccess;
 }
 
 static void cocoa_vsync_rebuild_locked(NSScreen *scr, CGDirectDisplayID display_id,
-                                       uint32_t hz)
+                                       uint32_t hz, uint64_t period_ns)
 {
     if (display_id == 0) {
         display_id = CGMainDisplayID();
     }
     bool same_display = (cocoa_vsync_display_id == display_id &&
-                         cocoa_vsync_hz == hz);
+                         cocoa_vsync_hz == hz &&
+                         cocoa_vsync_period_ns == period_ns);
     cocoa_vsync_display_id = display_id;
     cocoa_vsync_hz = hz;
+    cocoa_vsync_period_ns = period_ns;
+    qatomic_set(&cocoa_display_id_atomic, (uint32_t)display_id);
+    qatomic_set(&cocoa_vsync_period_ns_atomic, period_ns);
+    if (period_ns > 0) {
+        qatomic_set(&cocoa_display_period_ns_atomic, period_ns);
+    }
+    if (!same_display) {
+        qemu_spin_lock(&cocoa_vsync_tick_spin);
+        cocoa_vsync_last_tick_ns = 0;
+        qemu_spin_unlock(&cocoa_vsync_tick_spin);
+    }
     if (scr != cocoa_vsync_screen) {
         [cocoa_vsync_screen release];
         cocoa_vsync_screen = [scr retain];
@@ -510,7 +645,7 @@ static void cocoa_vsync_arm(bool armed)
     qemu_mutex_lock(&cocoa_vsync_lock);
     cocoa_vsync_wanted = true;
     cocoa_vsync_rebuild_locked(cocoa_vsync_screen, cocoa_vsync_display_id,
-                               cocoa_vsync_hz);
+                               cocoa_vsync_hz, cocoa_vsync_period_ns);
     qemu_mutex_unlock(&cocoa_vsync_lock);
 }
 
@@ -523,9 +658,10 @@ static void cocoa_vsync_update_display(NSScreen *scr)
         scr = [NSScreen mainScreen];
     }
     CGDirectDisplayID display_id = cocoa_screen_display_id(scr);
-    uint32_t hz = cocoa_query_screen_refresh_hz(scr);
+    uint32_t hz = 0;
+    uint64_t period_ns = cocoa_query_screen_refresh_period_ns(scr, &hz);
     qemu_mutex_lock(&cocoa_vsync_lock);
-    cocoa_vsync_rebuild_locked(scr, display_id, hz);
+    cocoa_vsync_rebuild_locked(scr, display_id, hz, period_ns);
     qemu_mutex_unlock(&cocoa_vsync_lock);
 }
 
@@ -534,10 +670,20 @@ static void cocoa_vsync_init(NSScreen *init_scr)
     if (!init_scr) {
         init_scr = [NSScreen mainScreen];
     }
+    uint32_t hz = 0;
+    uint64_t period_ns = cocoa_query_screen_refresh_period_ns(init_scr, &hz);
     qemu_mutex_init(&cocoa_vsync_lock);
+    qemu_spin_init(&cocoa_vsync_tick_spin);
     cocoa_vsync_screen = [init_scr retain];
     cocoa_vsync_display_id = cocoa_screen_display_id(init_scr);
-    cocoa_vsync_hz = cocoa_query_screen_refresh_hz(init_scr);
+    cocoa_vsync_hz = hz;
+    cocoa_vsync_period_ns = period_ns;
+    qatomic_set(&cocoa_display_id_atomic, (uint32_t)cocoa_vsync_display_id);
+    qatomic_set(&cocoa_vsync_period_ns_atomic, period_ns);
+    if (period_ns > 0) {
+        qatomic_set(&cocoa_display_period_ns_atomic, period_ns);
+    }
+    cocoa_vsync_last_tick_ns = 0;
     cocoa_vsync_wanted = false;
     cocoa_vsync_link = NULL;
     qatomic_set(&cocoa_vsync_started, false);
@@ -719,6 +865,7 @@ static void cocoa_normalize_dynamic_res(uint32_t *w_io, uint32_t *h_io)
 
 static void cocoa_clipboard_poll_main(void);
 static void cocoa_clipboard_schedule_poll(void);
+static void cocoa_iosurf_schedule_present_force(bool force);
 static void cocoa_iosurf_schedule_present(void);
 
 // Utility functions to run specified code block with the BQL held
@@ -815,6 +962,12 @@ static void handleAnyDeviceErrors(Error * err)
     CGFloat metalLayerScale;
     BOOL metalLayerFramebufferOnly;
     CGSize metalLayerDrawableSize;
+    BOOL metalLayerDisplaySync;
+    BOOL metalGeoValid;
+    CGRect metalGeoBounds;
+    NSSize metalGeoFrameSize;
+    CGFloat metalGeoScale;
+    BOOL metalGeoInLiveResize;
     NSTimer *resizeDebounceTimer;
     uint32_t pendingResizeW;
     uint32_t pendingResizeH;
@@ -840,6 +993,9 @@ static void handleAnyDeviceErrors(Error * err)
 - (void) presentMetal:(id<MTLTexture>)texture done:(void (*)(void *))done
                opaque:(void *)opaque;
 - (void) presentIosurfaceForce:(BOOL)force;
+- (void) presentIosurfaceOnPresenterForce:(BOOL)force;
+- (void) syncMetalGeometrySnapshotOnMain;
+- (void) syncMetalVisibilityOnMain;
 - (BOOL) isIosurfaceActive;
 - (void) syncMetalLayerFrameForLiveResize;
 - (void) scheduleDynamicResize;
@@ -909,11 +1065,25 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         [self setLayerContentsRedrawPolicy:NSViewLayerContentsRedrawOnSetNeedsDisplay];
         [self setLayerContentsPlacement:NSViewLayerContentsPlacementScaleAxesIndependently];
         [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+        cocoa_metal_ensure_locks();
         cursorLayer = [[CALayer alloc] init];
         [cursorLayer setAnchorPoint:CGPointMake(0, 1)];
         [cursorLayer setAutoresizingMask:kCALayerMaxXMargin |
                                          kCALayerMinYMargin];
         [[self layer] addSublayer:cursorLayer];
+
+        metalLayer = [[CAMetalLayer alloc] init];
+        metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        metalLayer.framebufferOnly = YES;
+        metalLayer.maximumDrawableCount = 3;
+        metalLayer.presentsWithTransaction = NO;
+        metalLayer.displaySyncEnabled = YES;
+        metalLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        metalLayer.hidden = YES;
+        metalLayerDisplaySync = YES;
+        [[self layer] insertSublayer:metalLayer below:cursorLayer];
+        metalLayerConfigured = NO;
+        [self syncMetalGeometrySnapshotOnMain];
         lastSyncedModifiers = ~(NSUInteger)0;
 
     }
@@ -946,12 +1116,24 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     CGColorSpaceRelease(colorspace);
     [cursorLayer setContents:nil];
     [cursorLayer release];
+    cocoa_metal_ensure_locks();
+    qemu_mutex_lock(&cocoa_metal_lock);
     [metalSamplerLinear release];
+    metalSamplerLinear = nil;
     [metalSamplerNearest release];
+    metalSamplerNearest = nil;
     [metalPipeline release];
+    metalPipeline = nil;
     [metalQueue release];
+    metalQueue = nil;
     [metalDevice release];
+    metalDevice = nil;
     [metalLayer release];
+    metalLayer = nil;
+    iosurfActive = NO;
+    qatomic_set(&cocoa_iosurf_active_flag, 0);
+    qatomic_set(&cocoa_metal_layer_visible, 0);
+    qemu_mutex_unlock(&cocoa_metal_lock);
     cursor_unref(cursor);
     [super dealloc];
 }
@@ -1302,7 +1484,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void) drawRect:(NSRect) rect
 {
-    if ((iosurfActive || cocoa_metal_active) && metalLayer && !metalLayer.hidden) {
+    if ((qatomic_read(&cocoa_metal_layer_visible) ||
+         qatomic_read(&cocoa_metal_active)) &&
+        metalLayer && !metalLayer.hidden) {
         return;
     }
 
@@ -1517,6 +1701,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     if (screen.width > 0 && screen.height > 0) {
         [self setBoundsSize:NSMakeSize(screen.width, screen.height)];
+        [self syncMetalGeometrySnapshotOnMain];
         if ([self usesNativeHostCursor] && cursor != NULL &&
             !([self window] && [[self window] inLiveResize])) {
             CGFloat sx = 1.0, sy = 1.0;
@@ -1549,28 +1734,20 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         NSSize screenSize = [[[self window] screen] frame].size;
         CGSize screenPhysicalSize = CGDisplayScreenSize(display);
         bool isFullscreen = ([[self window] styleMask] & NSWindowStyleMaskFullScreen) != 0;
-        CVDisplayLinkRef displayLink;
-
         frameSize = isFullscreen ? [self screenSafeAreaSize] : [self frame].size;
 
-        uint32_t screenHz = cocoa_query_screen_refresh_hz([[self window] screen]);
+        uint32_t screenHz = 0;
+        uint64_t periodNs = cocoa_query_screen_refresh_period_ns(
+            [[self window] screen], &screenHz);
         if (screenHz >= 24) {
             vmport_runtime_set_host_refresh_hz(screenHz);
-            qemu_console_listener_set_refresh(&dcl, MAX(1u, 1000u / screenHz));
-            info.refresh_rate = (int64_t)screenHz * 1000;
-        } else if (!CVDisplayLinkCreateWithCGDisplay(display, &displayLink)) {
-            CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
-            CVDisplayLinkRelease(displayLink);
-            if (!(period.flags & kCVTimeIsIndefinite) &&
-                period.timeValue > 0 && period.timeScale > 0) {
-                uint32_t linkHz = CLAMP(
-                    (uint32_t)llround((double)period.timeScale / period.timeValue),
-                    24u, 240u);
-                vmport_runtime_set_host_refresh_hz(linkHz);
-                qemu_console_listener_set_refresh(&dcl,
-                                                  1000 * period.timeValue / period.timeScale);
-                info.refresh_rate = (int64_t)1000 * period.timeScale / period.timeValue;
-            }
+        }
+        if (periodNs > 0) {
+            qatomic_set(&cocoa_display_id_atomic, (uint32_t)display);
+            qatomic_set(&cocoa_display_period_ns_atomic, periodNs);
+            qemu_console_listener_set_refresh_ns(&dcl, periodNs);
+            info.refresh_rate = (uint32_t)(
+                (1000000000000ULL + (periodNs / 2)) / periodNs);
         }
 
         if (screenSize.width > 0 && screenSize.height > 0) {
@@ -1757,8 +1934,17 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     BOOL keepMetal = qemu_metal_zc_is_active();
     if (!keepMetal) {
+        qemu_mutex_lock(&cocoa_metal_lock);
         iosurfActive = NO;
-        [metalLayer setHidden:YES];
+        qatomic_set(&cocoa_iosurf_active_flag, 0);
+        qatomic_set(&cocoa_metal_layer_visible, 0);
+        if (metalLayer) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [metalLayer setHidden:YES];
+            [CATransaction commit];
+        }
+        qemu_mutex_unlock(&cocoa_metal_lock);
     }
     COCOA_DEBUG("QemuCocoaView: switchSurface\n");
 
@@ -1792,13 +1978,16 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
 }
 
-- (BOOL) ensureMetalPipelineForDevice:(id<MTLDevice>)dev
+- (BOOL) ensureMetalPipelineForDeviceLocked:(id<MTLDevice>)dev
 {
-    if (!dev) {
+    if (!dev || !metalLayer) {
         return NO;
     }
-    if (metalLayer && metalDevice == dev && metalQueue && metalPipeline &&
+    if (metalDevice == dev && metalQueue && metalPipeline &&
         metalSamplerNearest && metalSamplerLinear) {
+        if (metalLayer.device != dev) {
+            metalLayer.device = dev;
+        }
         return YES;
     }
 
@@ -1813,17 +2002,6 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     [metalDevice release];
     metalDevice = [dev retain];
 
-    if (!metalLayer) {
-        metalLayer = [[CAMetalLayer alloc] init];
-        metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        metalLayer.framebufferOnly = YES;
-        metalLayer.maximumDrawableCount = 3;
-        metalLayer.presentsWithTransaction = NO;
-        metalLayer.displaySyncEnabled = NO;
-        metalLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-        [[self layer] insertSublayer:metalLayer below:cursorLayer];
-        metalLayerConfigured = NO;
-    }
     metalLayer.device = dev;
 
     metalQueue = [dev newCommandQueue];
@@ -1892,70 +2070,161 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     return NO;
 }
 
+- (void) syncMetalGeometrySnapshotOnMain
+{
+    cocoa_metal_ensure_locks();
+    NSWindow *win = [self window];
+    CGRect bounds = [self bounds];
+    NSSize frameSize = [self frame].size;
+    CGFloat scale = (win && [win backingScaleFactor] > 0)
+                    ? [win backingScaleFactor]
+                    : 1.0;
+    BOOL inLiveResize = (win && [win inLiveResize]);
+
+    qemu_mutex_lock(&cocoa_metal_lock);
+    metalGeoBounds = bounds;
+    metalGeoFrameSize = frameSize;
+    metalGeoScale = scale;
+    metalGeoInLiveResize = inLiveResize;
+    metalGeoValid = YES;
+    if (metalLayer != nil) {
+        BOOL wantHidden = !iosurfActive && !qatomic_read(&cocoa_metal_active);
+        BOOL needGeo = !CGRectEqualToRect(metalLayerFrame, bounds) ||
+                       metalLayerScale != scale ||
+                       metalLayer.hidden != wantHidden ||
+                       metalLayerDisplaySync != !inLiveResize;
+        if (needGeo) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            metalLayer.frame = bounds;
+            metalLayer.contentsScale = scale;
+            metalLayer.displaySyncEnabled = !inLiveResize;
+            metalLayer.hidden = wantHidden;
+            [CATransaction commit];
+            metalLayerFrame = bounds;
+            metalLayerScale = scale;
+            metalLayerDisplaySync = !inLiveResize;
+        }
+    }
+    qemu_mutex_unlock(&cocoa_metal_lock);
+}
+
+- (void) syncMetalVisibilityOnMain
+{
+    [self syncMetalGeometrySnapshotOnMain];
+    qemu_mutex_lock(&cocoa_metal_lock);
+    BOOL active = iosurfActive || qatomic_read(&cocoa_metal_active);
+    qemu_mutex_unlock(&cocoa_metal_lock);
+    if (!active) {
+        [self setNeedsDisplay:YES];
+    }
+}
+
 - (BOOL) drawMetalTexture:(id<MTLTexture>)texture done:(void (*)(void *))done
                    opaque:(void *)opaque
 {
-    if (!texture || ![self ensureMetalPipelineForDevice:texture.device]) {
+    if (!texture) {
         if (done) {
             done(opaque);
         }
         return NO;
     }
 
+    if ([NSThread isMainThread]) {
+        [self syncMetalGeometrySnapshotOnMain];
+    }
+
     BOOL canSample = ((texture.usage & MTLTextureUsageShaderRead) != 0) ||
                      (texture.usage == MTLTextureUsageUnknown);
-    CGFloat scale = ([self window] && [[self window] backingScaleFactor] > 0)
-                    ? [[self window] backingScaleFactor]
-                    : 1.0;
-    NSSize viewFrame = [self frame].size;
+    BOOL targetFbOnly = canSample ? YES : NO;
+    BOOL inLiveResize = NO;
+    BOOL targetDisplaySync = YES;
+
+    qemu_mutex_lock(&cocoa_metal_lock);
+    if (![self ensureMetalPipelineForDeviceLocked:texture.device]) {
+        qemu_mutex_unlock(&cocoa_metal_lock);
+        if (done) {
+            done(opaque);
+        }
+        return NO;
+    }
+
+    BOOL geoValid = metalGeoValid;
+    NSSize viewFrame = geoValid ? metalGeoFrameSize
+                                : NSMakeSize(texture.width, texture.height);
+    CGFloat scale = (geoValid && metalGeoScale > 0) ? metalGeoScale : 1.0;
+    inLiveResize = geoValid ? metalGeoInLiveResize : NO;
+    targetDisplaySync = !inLiveResize;
+
     NSSize backing = NSMakeSize(viewFrame.width * scale,
                                 viewFrame.height * scale);
     NSUInteger dw = canSample ? MAX((NSUInteger)llround(backing.width), (NSUInteger)1)
                               : texture.width;
     NSUInteger dh = canSample ? MAX((NSUInteger)llround(backing.height), (NSUInteger)1)
                               : texture.height;
-
-    CGRect targetFrame = [self bounds];
-    BOOL targetFbOnly = canSample ? YES : NO;
-    BOOL inLiveResize = ([self window] && [[self window] inLiveResize]);
     CGSize targetDrawableSize =
         (inLiveResize && metalLayerConfigured && canSample)
             ? metalLayerDrawableSize
             : CGSizeMake((CGFloat)dw, (CGFloat)dh);
+
     if (!metalLayerConfigured ||
-        !CGRectEqualToRect(metalLayerFrame, targetFrame) ||
-        metalLayerScale != scale ||
         metalLayerFramebufferOnly != targetFbOnly ||
         !CGSizeEqualToSize(metalLayerDrawableSize, targetDrawableSize) ||
-        metalLayer.hidden) {
+        metalLayerDisplaySync != targetDisplaySync) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        metalLayer.frame = targetFrame;
-        metalLayer.contentsScale = scale;
         metalLayer.framebufferOnly = targetFbOnly;
+        metalLayer.displaySyncEnabled = targetDisplaySync;
         if (!metalLayerConfigured ||
             !CGSizeEqualToSize(metalLayerDrawableSize, targetDrawableSize)) {
             metalLayer.drawableSize = targetDrawableSize;
             metalLayerDrawableSize = targetDrawableSize;
         }
-        metalLayer.hidden = NO;
         [CATransaction commit];
-        metalLayerFrame = targetFrame;
-        metalLayerScale = scale;
         metalLayerFramebufferOnly = targetFbOnly;
+        metalLayerDisplaySync = targetDisplaySync;
         metalLayerConfigured = YES;
     }
 
-    id<CAMetalDrawable> drawable = [metalLayer nextDrawable];
+    CAMetalLayer *layer = [metalLayer retain];
+    id<MTLCommandQueue> queue = [metalQueue retain];
+    id<MTLRenderPipelineState> pipe = [metalPipeline retain];
+    id<MTLSamplerState> smpNearest = [metalSamplerNearest retain];
+    id<MTLSamplerState> smpLinear = [metalSamplerLinear retain];
+    qemu_mutex_unlock(&cocoa_metal_lock);
+
+    if (!geoValid) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (cocoaView != nil) {
+                [cocoaView syncMetalGeometrySnapshotOnMain];
+            }
+        });
+    }
+
+    uint32_t displayId = qatomic_read(&cocoa_display_id_atomic);
+    id<CAMetalDrawable> drawable =
+        (displayId != 0 && CGDisplayIsAsleep((CGDirectDisplayID)displayId))
+            ? nil
+            : [layer nextDrawable];
     if (!drawable) {
+        [smpLinear release];
+        [smpNearest release];
+        [pipe release];
+        [queue release];
+        [layer release];
         if (done) {
             done(opaque);
         }
         return NO;
     }
 
-    id<MTLCommandBuffer> command = [metalQueue commandBuffer];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
     if (!command) {
+        [smpLinear release];
+        [smpNearest release];
+        [pipe release];
+        [queue release];
+        [layer release];
         if (done) {
             done(opaque);
         }
@@ -1973,10 +2242,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                                                  srcH:texture.height
                                                  dstW:drawable.texture.width
                                                  dstH:drawable.texture.height];
-        [enc setRenderPipelineState:metalPipeline];
+        [enc setRenderPipelineState:pipe];
         [enc setCullMode:MTLCullModeNone];
         [enc setFragmentTexture:texture atIndex:0];
-        [enc setFragmentSamplerState:(nearest ? metalSamplerNearest : metalSamplerLinear)
+        [enc setFragmentSamplerState:(nearest ? smpNearest : smpLinear)
                              atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
@@ -1990,7 +2259,17 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         [blit endEncoding];
     }
 
-    [command presentDrawable:drawable];
+    uint64_t periodNs = qatomic_read(&cocoa_display_period_ns_atomic);
+    if (targetDisplaySync && periodNs > 0) {
+        if (@available(macOS 10.15.4, *)) {
+            [command presentDrawable:drawable
+                afterMinimumDuration:((double)periodNs * 0.60e-9)];
+        } else {
+            [command presentDrawable:drawable];
+        }
+    } else {
+        [command presentDrawable:drawable];
+    }
     if (done) {
         [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             (void)cb;
@@ -1998,28 +2277,51 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         }];
     }
     [command commit];
+    [smpLinear release];
+    [smpNearest release];
+    [pipe release];
+    [queue release];
+    [layer release];
     return YES;
 }
 
 - (BOOL) isIosurfaceActive
 {
-    return iosurfActive;
+    return qatomic_read(&cocoa_iosurf_active_flag) != 0;
 }
 
 - (void) syncMetalLayerFrameForLiveResize
 {
+    cocoa_metal_ensure_locks();
+    CGRect targetFrame = [self bounds];
+    NSSize frameSize = [self frame].size;
+    NSWindow *win = [self window];
+    CGFloat scale = (win && [win backingScaleFactor] > 0)
+                    ? [win backingScaleFactor]
+                    : 1.0;
+
+    qemu_mutex_lock(&cocoa_metal_lock);
+    metalGeoBounds = targetFrame;
+    metalGeoFrameSize = frameSize;
+    metalGeoScale = scale;
+    metalGeoInLiveResize = YES;
+    metalGeoValid = YES;
     if (!metalLayer || !iosurfActive) {
+        qemu_mutex_unlock(&cocoa_metal_lock);
         return;
     }
-    CGRect targetFrame = [self bounds];
-    if (!CGRectEqualToRect(metalLayerFrame, targetFrame) || metalLayer.hidden) {
+    if (!CGRectEqualToRect(metalLayerFrame, targetFrame) ||
+        metalLayer.hidden || metalLayerDisplaySync) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         metalLayer.frame = targetFrame;
+        metalLayer.displaySyncEnabled = NO;
         metalLayer.hidden = NO;
         [CATransaction commit];
         metalLayerFrame = targetFrame;
+        metalLayerDisplaySync = NO;
     }
+    qemu_mutex_unlock(&cocoa_metal_lock);
 }
 
 - (void) presentMetal:(id<MTLTexture>)texture done:(void (*)(void *))done
@@ -2028,10 +2330,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     [self drawMetalTexture:texture done:done opaque:opaque];
 }
 
-- (void) presentIosurfaceForce:(BOOL)force
+- (void) presentIosurfaceOnPresenterForce:(BOOL)force
 {
-    qatomic_set(&cocoa_iosurf_present_pending, false);
-    if (cocoa_metal_active) {
+    if (qatomic_read(&cocoa_metal_active)) {
         return;
     }
 
@@ -2040,19 +2341,32 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     uint64_t seq = 0;
     if (!qemu_metal_zc_acquire_mtl_texture(0, 0, &raw_tex, &tw, &th, &seq) ||
         raw_tex == NULL) {
+        bool notify_hide = false;
+        qemu_mutex_lock(&cocoa_metal_lock);
         if (iosurfActive && !qemu_metal_zc_is_active()) {
             iosurfActive = NO;
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            [metalLayer setHidden:YES];
-            [CATransaction commit];
-            [self setNeedsDisplay:YES];
+            qatomic_set(&cocoa_iosurf_active_flag, 0);
+            qatomic_set(&cocoa_metal_layer_visible, 0);
+            notify_hide = true;
+        }
+        qemu_mutex_unlock(&cocoa_metal_lock);
+        if (notify_hide) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (cocoaView != nil) {
+                    [cocoaView syncMetalVisibilityOnMain];
+                }
+            });
         }
         return;
     }
+    (void)tw;
+    (void)th;
 
     id<MTLTexture> tex = (id<MTLTexture>)raw_tex; /* retained & reader-pinned */
-    if (!force && iosurfActive && seq == iosurfPresentedSeq) {
+    qemu_mutex_lock(&cocoa_metal_lock);
+    bool same_seq = (!force && iosurfActive && seq == iosurfPresentedSeq);
+    qemu_mutex_unlock(&cocoa_metal_lock);
+    if (same_seq) {
         qemu_metal_zc_release_mtl_texture(raw_tex);
         return;
     }
@@ -2068,11 +2382,34 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                               opaque:raw_tex];
 
     if (ok) {
+        bool need_show = false;
+        qemu_mutex_lock(&cocoa_metal_lock);
         iosurfActive = YES;
         iosurfPresentedSeq = seq;
+        qatomic_set(&cocoa_iosurf_active_flag, 1);
+        if (!qatomic_read(&cocoa_metal_layer_visible)) {
+            qatomic_set(&cocoa_metal_layer_visible, 1);
+            need_show = true;
+        }
+        qemu_mutex_unlock(&cocoa_metal_lock);
         qatomic_set(&cocoa_iosurf_last_seq_hint, seq);
         qemu_metal_zc_record_present(cocoa_now_us() - t0_us);
+        if (need_show) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (cocoaView != nil) {
+                    [cocoaView syncMetalVisibilityOnMain];
+                }
+            });
+        }
     }
+}
+
+- (void) presentIosurfaceForce:(BOOL)force
+{
+    if ([NSThread isMainThread]) {
+        [self syncMetalGeometrySnapshotOnMain];
+    }
+    cocoa_iosurf_schedule_present_force(force ? true : false);
 }
 
 /* Native macOS Finder file drag-and-drop -> qemu-vdagent (VD_AGENT_FILE_XFER) */
@@ -2960,12 +3297,15 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     NSWindow *win = [cocoaView window];
     NSScreen *scr = win ? [win screen] : nil;
-    uint32_t screenHz = cocoa_query_screen_refresh_hz(scr);
+    uint32_t screenHz = 0;
+    uint64_t periodNs = cocoa_query_screen_refresh_period_ns(scr, &screenHz);
     if (screenHz >= 24) {
         vmport_runtime_set_host_refresh_hz(screenHz);
+    }
+    if (periodNs > 0) {
         with_bql(^{
             if (dcl.con) {
-                qemu_console_listener_set_refresh(&dcl, MAX(1u, 1000u / screenHz));
+                qemu_console_listener_set_refresh_ns(&dcl, periodNs);
             }
         });
     }
@@ -4399,17 +4739,94 @@ static void cocoa_clipboard_schedule_poll(void)
     }
 }
 
+static void cocoa_metal_presenter_thread_entry(void)
+{
+    while (true) {
+        qemu_mutex_lock(&cocoa_metal_wake_lock);
+        while (!cocoa_metal_stop && !cocoa_metal_present_requested) {
+            qemu_cond_wait(&cocoa_metal_cond, &cocoa_metal_wake_lock);
+        }
+        bool stop = cocoa_metal_stop;
+        bool force = cocoa_metal_force_requested;
+        cocoa_metal_present_requested = false;
+        cocoa_metal_force_requested = false;
+        qemu_mutex_unlock(&cocoa_metal_wake_lock);
+
+        if (stop) {
+            break;
+        }
+        @autoreleasepool {
+            if (cocoaView != nil) {
+                [cocoaView presentIosurfaceOnPresenterForce:(force ? YES : NO)];
+            }
+        }
+    }
+    if (cocoa_metal_exit_sem) {
+        dispatch_semaphore_signal(cocoa_metal_exit_sem);
+    }
+}
+
+static void cocoa_metal_presenter_init(void)
+{
+    cocoa_metal_ensure_locks();
+    if (qatomic_read(&cocoa_metal_presenter_inited)) {
+        return;
+    }
+    qemu_mutex_lock(&cocoa_metal_wake_lock);
+    cocoa_metal_stop = false;
+    cocoa_metal_present_requested = false;
+    cocoa_metal_force_requested = false;
+    qemu_mutex_unlock(&cocoa_metal_wake_lock);
+    if (!cocoa_metal_exit_sem) {
+        cocoa_metal_exit_sem = dispatch_semaphore_create(0);
+    }
+    NSThread *thr = [[NSThread alloc] initWithBlock:^{
+        cocoa_metal_presenter_thread_entry();
+    }];
+    thr.name = @"qemu-cocoa-metal";
+    thr.qualityOfService = NSQualityOfServiceUserInteractive;
+    cocoa_metal_thread = thr;
+    qatomic_set(&cocoa_metal_presenter_inited, true);
+    [thr start];
+}
+
+static void cocoa_metal_presenter_shutdown(void)
+{
+    if (!qatomic_xchg(&cocoa_metal_presenter_inited, false)) {
+        return;
+    }
+    qemu_mutex_lock(&cocoa_metal_wake_lock);
+    cocoa_metal_stop = true;
+    qemu_cond_signal(&cocoa_metal_cond);
+    qemu_mutex_unlock(&cocoa_metal_wake_lock);
+    if (cocoa_metal_exit_sem) {
+        dispatch_semaphore_wait(cocoa_metal_exit_sem, DISPATCH_TIME_FOREVER);
+        dispatch_release(cocoa_metal_exit_sem);
+        cocoa_metal_exit_sem = NULL;
+    }
+    if (cocoa_metal_thread != nil) {
+        [cocoa_metal_thread release];
+        cocoa_metal_thread = nil;
+    }
+}
+
+static void cocoa_iosurf_schedule_present_force(bool force)
+{
+    if (!qatomic_read(&cocoa_metal_presenter_inited)) {
+        return;
+    }
+    qemu_mutex_lock(&cocoa_metal_wake_lock);
+    cocoa_metal_present_requested = true;
+    if (force) {
+        cocoa_metal_force_requested = true;
+    }
+    qemu_cond_signal(&cocoa_metal_cond);
+    qemu_mutex_unlock(&cocoa_metal_wake_lock);
+}
+
 static void cocoa_iosurf_schedule_present(void)
 {
-    if (!qatomic_xchg(&cocoa_iosurf_present_pending, true)) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (cocoaView != nil) {
-                [cocoaView presentIosurfaceForce:NO];
-            } else {
-                qatomic_set(&cocoa_iosurf_present_pending, false);
-            }
-        });
-    }
+    cocoa_iosurf_schedule_present_force(false);
 }
 
 static int cocoa_main(void)
@@ -4427,7 +4844,7 @@ static int cocoa_main(void)
 static void cocoa_update(DisplayChangeListener *dcl,
                          int x, int y, int w, int h)
 {
-    if (cocoa_metal_active || qemu_metal_zc_is_active()) {
+    if (qatomic_read(&cocoa_metal_active) || qemu_metal_zc_is_active()) {
         return;
     }
     COCOA_DEBUG("qemu_cocoa: cocoa_update\n");
@@ -4441,7 +4858,7 @@ static void cocoa_update(DisplayChangeListener *dcl,
 static void cocoa_switch(DisplayChangeListener *dcl,
                          DisplaySurface *surface)
 {
-    cocoa_metal_active = false;
+    qatomic_set(&cocoa_metal_active, false);
     pixman_image_t *image = surface->image;
 
     COCOA_DEBUG("qemu_cocoa: cocoa_switch\n");
@@ -4460,11 +4877,11 @@ static void cocoa_switch(DisplayChangeListener *dcl,
 static void cocoa_refresh(DisplayChangeListener *dcl)
 {
     COCOA_DEBUG("qemu_cocoa: cocoa_refresh\n");
-    if (!cocoa_metal_active) {
+    if (!qatomic_read(&cocoa_metal_active)) {
         qemu_console_hw_update(dcl->con);
     }
 
-    if (!cocoa_metal_active &&
+    if (!qatomic_read(&cocoa_metal_active) &&
         qemu_metal_zc_has_new_frame(qatomic_read(&cocoa_iosurf_last_seq_hint))) {
         cocoa_iosurf_schedule_present();
     }
@@ -4475,7 +4892,7 @@ static void cocoa_refresh(DisplayChangeListener *dcl)
 static void cocoa_metal_scanout(DisplayChangeListener *dcl, void *texture,
                                 void (*done)(void *), void *opaque)
 {
-    cocoa_metal_active = true;
+    qatomic_set(&cocoa_metal_active, true);
     id<MTLTexture> retained = [(id<MTLTexture>)texture retain];
     dispatch_async(dispatch_get_main_queue(), ^{
         [cocoaView presentMetal:retained done:done opaque:opaque];
@@ -4581,13 +4998,16 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
     {
         NSScreen *initScreen = ([cocoaView window] ? [[cocoaView window] screen] : nil)
                                ?: [NSScreen mainScreen];
-        uint32_t hostHz = cocoa_query_screen_refresh_hz(initScreen);
+        uint32_t hostHz = 0;
+        uint64_t periodNs = cocoa_query_screen_refresh_period_ns(initScreen,
+                                                                 &hostHz);
         if (hostHz >= 24) {
             vmport_runtime_set_host_refresh_hz(hostHz);
-            qemu_console_listener_set_refresh(&dcl, MAX(1u, 1000u / hostHz));
-        } else {
-            qemu_console_listener_set_refresh(&dcl, 16);
         }
+        if (periodNs > 0) {
+            qatomic_set(&cocoa_display_period_ns_atomic, periodNs);
+        }
+        qemu_console_listener_set_refresh_ns(&dcl, periodNs);
         if (!cocoa_app_nap_activity) {
             cocoa_app_nap_activity = [[[NSProcessInfo processInfo]
                 beginActivityWithOptions:(NSActivityUserInitiated |
@@ -4600,6 +5020,7 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
     kbd = qkbd_state_init(dcl.con);
     qemu_add_mouse_mode_change_notifier(&mouse_mode_change_notifier);
     [cocoaView notifyMouseModeChange];
+    [cocoaView syncMetalGeometrySnapshotOnMain];
     [cocoaView updateUIInfo];
 
     qemu_mutex_init(&cblock);
@@ -4607,6 +5028,7 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
     cbowner = [[QemuCocoaPasteboardTypeOwner alloc] init];
     qemu_clipboard_peer_register(&cbpeer);
 
+    cocoa_metal_presenter_init();
     qemu_metal_zc_set_notify_cb(cocoa_iosurf_schedule_present);
     qemu_metal_zc_set_frontend_ready(true);
 
@@ -4627,6 +5049,7 @@ static void cocoa_display_cleanup(void)
 
     qemu_metal_zc_set_frontend_ready(false);
     qemu_metal_zc_set_notify_cb(NULL);
+    cocoa_metal_presenter_shutdown();
     cocoa_vsync_shutdown();
     if (cocoa_app_nap_activity) {
         [[NSProcessInfo processInfo] endActivity:cocoa_app_nap_activity];
