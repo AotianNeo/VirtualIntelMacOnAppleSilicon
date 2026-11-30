@@ -4790,7 +4790,9 @@ static inline uint8_t vmsvga_cursor_bit(const uint8_t *row, uint32_t x)
 
 static inline uint32_t vmsvga_qemu_rgb(uint8_t r, uint8_t g, uint8_t b)
 {
-    return ((uint32_t)b << 16) | ((uint32_t)g << 8) | r;
+    /* QEMUCursor->data[] uses 0xAARRGGBB (R in bits 23:16, G in 15:8, B in 7:0),
+     * matching ui/cocoa.m, ui/sdl2.c, ui/spice-display.c, and virtio-gpu.c. */
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
 }
 
 static inline uint32_t vmsvga_cursor_color(struct vmsvga_state_s *s,
