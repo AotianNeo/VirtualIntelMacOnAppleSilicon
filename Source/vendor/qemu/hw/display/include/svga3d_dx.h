@@ -2139,4 +2139,24 @@ struct SVGADXShaderIfaceMobFormat {
 #include "vmware_pack_end.h"
 SVGADXShaderIfaceMobFormat;
 
+typedef
+#include "vmware_pack_begin.h"
+struct SVGA3dCmdDXClearRenderTargetViewRegion {
+   SVGA3dRenderTargetViewId renderTargetViewId;
+   SVGA3dRGBAFloat rgba;
+   SVGA3dBox box;
+}
+#include "vmware_pack_end.h"
+SVGA3dCmdDXClearRenderTargetViewRegion; /* SVGA_3D_CMD_DX_CLEAR_RENDERTARGET_VIEW_REGION */
+
+typedef
+#include "vmware_pack_begin.h"
+struct SVGA3dCmdDXClearUAViewRegion {
+   SVGA3dUAViewId uaViewId;
+   SVGA3dRGBAFloat rgba;
+   SVGA3dBox box;
+}
+#include "vmware_pack_end.h"
+SVGA3dCmdDXClearUAViewRegion; /* SVGA_3D_CMD_DX_CLEAR_UA_VIEW_REGION */
+
 #endif

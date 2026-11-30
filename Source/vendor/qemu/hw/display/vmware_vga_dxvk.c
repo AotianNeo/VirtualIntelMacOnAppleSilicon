@@ -166,6 +166,9 @@ struct vmsvga3d_dxvk_s {
     void *d3d11_device1;
     void *d3d11_context;
     void *d3d11_context1;
+    void *d3d11_video_device;
+    void *d3d11_video_context;
+    bool d3d11_video_probed;
     VMSVGA3DDxvkQuery *d3d11_queries;
     VMSVGA3DDxvkState *d3d11_states;
     VMSVGA3DDxvkShader *d3d11_shaders;
@@ -763,6 +766,16 @@ struct vmsvga3d_dxvk_surface_s {
 #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_GS_SET_CONSTANT_BUFFERS1 122u
 #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_PS_SET_CONSTANT_BUFFERS1 123u
 #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_CS_SET_CONSTANT_BUFFERS1 124u
+#define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_CLEAR_VIEW 132u
+#define VMSVGA3D_DXVK_ID3D11VIDEODEVICE_CREATE_VIDEO_PROCESSOR 4u
+#define VMSVGA3D_DXVK_ID3D11VIDEODEVICE_CREATE_VP_INPUT_VIEW 8u
+#define VMSVGA3D_DXVK_ID3D11VIDEODEVICE_CREATE_VP_OUTPUT_VIEW 9u
+#define VMSVGA3D_DXVK_ID3D11VIDEODEVICE_CREATE_VP_ENUMERATOR 10u
+#define VMSVGA3D_DXVK_ID3D11VIDEOCONTEXT_VP_SET_OUTPUT_COLOR_SPACE 15u
+#define VMSVGA3D_DXVK_ID3D11VIDEOCONTEXT_VP_SET_STREAM_COLOR_SPACE 28u
+#define VMSVGA3D_DXVK_ID3D11VIDEOCONTEXT_VP_SET_STREAM_SOURCE_RECT 30u
+#define VMSVGA3D_DXVK_ID3D11VIDEOCONTEXT_VP_SET_STREAM_DEST_RECT 31u
+#define VMSVGA3D_DXVK_ID3D11VIDEOCONTEXT_VP_BLT 53u
 #define VMSVGA3D_DXVK_D3D11_USAGE_DEFAULT 0u
 #define VMSVGA3D_DXVK_D3D11_USAGE_IMMUTABLE 1u
 #define VMSVGA3D_DXVK_D3D11_USAGE_DYNAMIC 2u
@@ -1174,6 +1187,74 @@ typedef int32_t (*VMSVGA3DDxvkD3D11CheckFeatureSupport)(
     uint32_t feature_support_data_size);
 typedef void (*VMSVGA3DDxvkD3D11ClearRenderTargetView)(
     void *context, void *view, const float color[4]);
+typedef void (*VMSVGA3DDxvkD3D11ClearView)(
+    void *context1, void *view, const float color[4],
+    const VMSVGA3DD3D9Rect *rects, uint32_t rect_count);
+
+typedef struct vmsvga3d_dxvk_d3d11_vp_content_desc_s {
+    uint32_t input_frame_format;
+    uint32_t input_frame_rate_num;
+    uint32_t input_frame_rate_den;
+    uint32_t input_width;
+    uint32_t input_height;
+    uint32_t output_frame_rate_num;
+    uint32_t output_frame_rate_den;
+    uint32_t output_width;
+    uint32_t output_height;
+    uint32_t usage;
+} VMSVGA3DDxvkD3D11VPContentDesc;
+
+typedef struct vmsvga3d_dxvk_d3d11_vp_input_view_desc_s {
+    uint32_t fourcc;
+    uint32_t view_dimension;
+    uint32_t mip_slice;
+    uint32_t array_slice;
+} VMSVGA3DDxvkD3D11VPInputViewDesc;
+
+typedef struct vmsvga3d_dxvk_d3d11_vp_output_view_desc_s {
+    uint32_t view_dimension;
+    uint32_t mip_slice;
+    uint32_t first_array_slice;
+    uint32_t array_size;
+} VMSVGA3DDxvkD3D11VPOutputViewDesc;
+
+typedef struct vmsvga3d_dxvk_d3d11_vp_stream_s {
+    int32_t enable;
+    uint32_t output_index;
+    uint32_t input_frame_or_field;
+    uint32_t past_frames;
+    uint32_t future_frames;
+    uint32_t pad0;
+    void **past_surfaces;
+    void *input_surface;
+    void **future_surfaces;
+    void **past_surfaces_right;
+    void *input_surface_right;
+    void **future_surfaces_right;
+} VMSVGA3DDxvkD3D11VPStream;
+
+typedef int32_t (*VMSVGA3DDxvkD3D11CreateVPEnumerator)(
+    void *video_device, const VMSVGA3DDxvkD3D11VPContentDesc *desc,
+    void **enumerator);
+typedef int32_t (*VMSVGA3DDxvkD3D11CreateVP)(
+    void *video_device, void *enumerator, uint32_t rate_index, void **vp);
+typedef int32_t (*VMSVGA3DDxvkD3D11CreateVPInputView)(
+    void *video_device, void *resource, void *enumerator,
+    const VMSVGA3DDxvkD3D11VPInputViewDesc *desc, void **view);
+typedef int32_t (*VMSVGA3DDxvkD3D11CreateVPOutputView)(
+    void *video_device, void *resource, void *enumerator,
+    const VMSVGA3DDxvkD3D11VPOutputViewDesc *desc, void **view);
+typedef void (*VMSVGA3DDxvkD3D11VPSetOutputColorSpace)(
+    void *video_context, void *vp, const uint32_t *color_space);
+typedef void (*VMSVGA3DDxvkD3D11VPSetStreamColorSpace)(
+    void *video_context, void *vp, uint32_t stream_index,
+    const uint32_t *color_space);
+typedef void (*VMSVGA3DDxvkD3D11VPSetStreamRect)(
+    void *video_context, void *vp, uint32_t stream_index, int32_t enable,
+    const VMSVGA3DD3D9Rect *rect);
+typedef int32_t (*VMSVGA3DDxvkD3D11VPBlt)(
+    void *video_context, void *vp, void *output_view, uint32_t output_frame,
+    uint32_t stream_count, const VMSVGA3DDxvkD3D11VPStream *streams);
 typedef void (*VMSVGA3DDxvkD3D11ClearUnorderedAccessViewUint)(
     void *context, void *view, const uint32_t values[4]);
 typedef void (*VMSVGA3DDxvkD3D11ClearUnorderedAccessViewFloat)(
@@ -1732,6 +1813,19 @@ static bool vmsvga3d_dxvk_create_d3d11(VMSVGA3DDxvk *dxvk, Error **errp)
     return true;
 
 fail:
+    if (dxvk->d3d11_video_context != NULL) {
+        vmsvga3d_dxvk_release(dxvk->d3d11_video_context,
+                              VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+        dxvk->d3d11_video_context = NULL;
+    }
+
+    if (dxvk->d3d11_video_device != NULL) {
+        vmsvga3d_dxvk_release(dxvk->d3d11_video_device,
+                              VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+        dxvk->d3d11_video_device = NULL;
+    }
+    dxvk->d3d11_video_probed = false;
+
     if (dxvk->d3d11_context1 != NULL) {
         vmsvga3d_dxvk_release(dxvk->d3d11_context1,
                               VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
@@ -2815,6 +2909,19 @@ void vmsvga3d_dxvk_destroy(VMSVGA3DDxvk *dxvk)
             }
         }
     }
+
+    if (dxvk->d3d11_video_context != NULL) {
+        vmsvga3d_dxvk_release(dxvk->d3d11_video_context,
+                              VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+        dxvk->d3d11_video_context = NULL;
+    }
+
+    if (dxvk->d3d11_video_device != NULL) {
+        vmsvga3d_dxvk_release(dxvk->d3d11_video_device,
+                              VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+        dxvk->d3d11_video_device = NULL;
+    }
+    dxvk->d3d11_video_probed = false;
 
     if (dxvk->d3d11_context1 != NULL) {
         vmsvga3d_dxvk_release(dxvk->d3d11_context1,
@@ -11166,7 +11273,7 @@ bool vmsvga3d_dxvk_d3d11_update_subresource(
     const VMSVGA3DD3D10Box *source_box = box;
     VMSVGA3DDxvkD3D11Box native;
 
-    if (!vmsvga3d_dxvk_ready(dxvk) || surface == NULL || source_box == NULL ||
+    if (!vmsvga3d_dxvk_ready(dxvk) || surface == NULL ||
         data == NULL || row_pitch == 0 || depth_pitch == 0) {
         return false;
     }
@@ -11183,15 +11290,19 @@ bool vmsvga3d_dxvk_d3d11_update_subresource(
         return false;
     }
 
-    native.left = source_box->left;
-    native.top = source_box->top;
-    native.front = source_box->front;
-    native.right = source_box->right;
-    native.bottom = source_box->bottom;
-    native.back = source_box->back;
-
-    update(dxvk->d3d11_context, surface->d3d11_resource, subresource, &native,
-           data, row_pitch, depth_pitch);
+    if (source_box != NULL) {
+        native.left = source_box->left;
+        native.top = source_box->top;
+        native.front = source_box->front;
+        native.right = source_box->right;
+        native.bottom = source_box->bottom;
+        native.back = source_box->back;
+        update(dxvk->d3d11_context, surface->d3d11_resource, subresource,
+               &native, data, row_pitch, depth_pitch);
+    } else {
+        update(dxvk->d3d11_context, surface->d3d11_resource, subresource,
+               NULL, data, row_pitch, depth_pitch);
+    }
     vmsvga3d_dxvk_mark_d3d11_write(surface);
 
     return true;
@@ -12212,6 +12323,351 @@ bool vmsvga3d_dxvk_d3d11_clear_render_target_view(
     (void)cid;
     (void)view_id;
     (void)color;
+    return false;
+#endif
+}
+
+static bool vmsvga3d_dxvk_d3d11_clear_view_region_common(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkViewKind kind, uint32_t cid,
+    uint32_t view_id, const float color[4], int32_t left, int32_t top,
+    int32_t right, int32_t bottom)
+{
+#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+    VMSVGA3DDxvkD3D11ClearView clear_view = NULL;
+    VMSVGA3DDxvkView *view_entry;
+    VMSVGA3DD3D9Rect rect;
+
+    if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context1 == NULL ||
+        color == NULL) {
+        return false;
+    }
+
+    if (right <= left || bottom <= top) {
+        return true;
+    }
+
+    view_entry = vmsvga3d_dxvk_d3d11_view_find(dxvk, kind, cid, view_id, NULL);
+    if (view_entry == NULL || view_entry->view == NULL ||
+        !vmsvga3d_dxvk_get_method(
+            dxvk->d3d11_context1,
+            VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_CLEAR_VIEW,
+            &clear_view, sizeof(clear_view))) {
+        return false;
+    }
+
+    if (dxvk->co_resident_count != 0 && view_entry->surface != NULL &&
+        view_entry->surface->d3d9_resident &&
+        view_entry->surface->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+        (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk,
+                                                        view_entry->surface);
+    }
+
+    rect.left = left;
+    rect.top = top;
+    rect.right = right;
+    rect.bottom = bottom;
+    clear_view(dxvk->d3d11_context1, view_entry->view, color, &rect, 1u);
+    vmsvga3d_dxvk_mark_d3d11_write(view_entry->surface);
+    return true;
+#else
+    (void)dxvk;
+    (void)kind;
+    (void)cid;
+    (void)view_id;
+    (void)color;
+    (void)left;
+    (void)top;
+    (void)right;
+    (void)bottom;
+    return false;
+#endif
+}
+
+bool vmsvga3d_dxvk_d3d11_clear_render_target_view_region(
+    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t view_id,
+    const float color[4], int32_t left, int32_t top,
+    int32_t right, int32_t bottom)
+{
+    return vmsvga3d_dxvk_d3d11_clear_view_region_common(
+        dxvk, VMSVGA3D_DXVK_VIEW_RENDER_TARGET, cid, view_id, color,
+        left, top, right, bottom);
+}
+
+bool vmsvga3d_dxvk_d3d11_clear_unordered_access_view_region(
+    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t view_id,
+    const float color[4], int32_t left, int32_t top,
+    int32_t right, int32_t bottom)
+{
+    return vmsvga3d_dxvk_d3d11_clear_view_region_common(
+        dxvk, VMSVGA3D_DXVK_VIEW_UNORDERED_ACCESS, cid, view_id, color,
+        left, top, right, bottom);
+}
+
+#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+static bool vmsvga3d_dxvk_d3d11_video_acquire(VMSVGA3DDxvk *dxvk)
+{
+    static const VMSVGA3DDxvkGuid iid_d3d11_video_device = {
+        0x10ec4d5b, 0x975a, 0x4689,
+        { 0xb9, 0xe4, 0xd0, 0xaa, 0xc3, 0x0f, 0xe3, 0x33 }
+    };
+    static const VMSVGA3DDxvkGuid iid_d3d11_video_context = {
+        0x61f21c45, 0x3c0e, 0x4a74,
+        { 0x9c, 0xea, 0x67, 0x10, 0x0d, 0x9a, 0xd5, 0xe4 }
+    };
+    VMSVGA3DDxvkQueryInterface qi = NULL;
+    int32_t hr;
+
+    if (dxvk->d3d11_video_device != NULL && dxvk->d3d11_video_context != NULL) {
+        return true;
+    }
+    if (dxvk->d3d11_video_probed) {
+        return false;
+    }
+    dxvk->d3d11_video_probed = true;
+
+    if (dxvk->d3d11_device == NULL || dxvk->d3d11_context == NULL) {
+        return false;
+    }
+    if (!vmsvga3d_dxvk_get_method(dxvk->d3d11_device,
+                                  VMSVGA3D_DXVK_IUNKNOWN_QUERY_INTERFACE,
+                                  &qi, sizeof(qi))) {
+        return false;
+    }
+    hr = qi(dxvk->d3d11_device, &iid_d3d11_video_device,
+            &dxvk->d3d11_video_device);
+    if (!vmsvga3d_dxvk_succeeded(hr) || dxvk->d3d11_video_device == NULL) {
+        dxvk->d3d11_video_device = NULL;
+        return false;
+    }
+
+    qi = NULL;
+    if (!vmsvga3d_dxvk_get_method(dxvk->d3d11_context,
+                                  VMSVGA3D_DXVK_IUNKNOWN_QUERY_INTERFACE,
+                                  &qi, sizeof(qi))) {
+        return false;
+    }
+    hr = qi(dxvk->d3d11_context, &iid_d3d11_video_context,
+            &dxvk->d3d11_video_context);
+    if (!vmsvga3d_dxvk_succeeded(hr) || dxvk->d3d11_video_context == NULL) {
+        dxvk->d3d11_video_context = NULL;
+        return false;
+    }
+    return true;
+}
+#endif
+
+bool vmsvga3d_dxvk_d3d11_video_processor_blt(
+    VMSVGA3DDxvk *dxvk,
+    VMSVGA3DDxvkSurface *source, uint32_t src_mip_slice,
+    uint32_t src_array_slice, uint32_t src_width, uint32_t src_height,
+    bool src_is_yuv,
+    int32_t src_left, int32_t src_top, int32_t src_right, int32_t src_bottom,
+    VMSVGA3DDxvkSurface *destination, uint32_t dst_mip_slice,
+    uint32_t dst_first_array_slice, uint32_t dst_array_size,
+    uint32_t dst_width, uint32_t dst_height,
+    int32_t dst_left, int32_t dst_top, int32_t dst_right, int32_t dst_bottom,
+    uint32_t output_frame, uint32_t output_index, uint32_t input_frame_or_field)
+{
+#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+    VMSVGA3DDxvkD3D11CreateVPEnumerator create_enum = NULL;
+    VMSVGA3DDxvkD3D11CreateVP create_vp = NULL;
+    VMSVGA3DDxvkD3D11CreateVPInputView create_piv = NULL;
+    VMSVGA3DDxvkD3D11CreateVPOutputView create_pov = NULL;
+    VMSVGA3DDxvkD3D11VPSetOutputColorSpace set_out_cs = NULL;
+    VMSVGA3DDxvkD3D11VPSetStreamColorSpace set_stream_cs = NULL;
+    VMSVGA3DDxvkD3D11VPSetStreamRect set_stream_dst = NULL;
+    VMSVGA3DDxvkD3D11VPBlt vp_blt = NULL;
+    VMSVGA3DDxvkD3D11VPContentDesc content_desc = { 0 };
+    VMSVGA3DDxvkD3D11VPInputViewDesc piv_desc = { 0 };
+    VMSVGA3DDxvkD3D11VPOutputViewDesc pov_desc = { 0 };
+    VMSVGA3DDxvkD3D11VPStream stream = { 0 };
+    VMSVGA3DD3D9Rect dst_rect;
+    void *vp_enum = NULL;
+    void *vp = NULL;
+    void *piv = NULL;
+    void *pov = NULL;
+    int32_t hr;
+    bool success = false;
+
+    (void)src_left;
+    (void)src_top;
+    (void)src_right;
+    (void)src_bottom;
+
+    if (!vmsvga3d_dxvk_ready(dxvk) || source == NULL || destination == NULL ||
+        !source->d3d11_resident || !destination->d3d11_resident ||
+        source->d3d11_resource == NULL || destination->d3d11_resource == NULL ||
+        src_width == 0 || src_height == 0 ||
+        dst_width == 0 || dst_height == 0 ||
+        !vmsvga3d_dxvk_d3d11_video_acquire(dxvk)) {
+        return false;
+    }
+
+    if (!vmsvga3d_dxvk_get_method(
+            dxvk->d3d11_video_device,
+            VMSVGA3D_DXVK_ID3D11VIDEODEVICE_CREATE_VP_ENUMERATOR,
+            &create_enum, sizeof(create_enum)) ||
+        !vmsvga3d_dxvk_get_method(
+            dxvk->d3d11_video_device,
+            VMSVGA3D_DXVK_ID3D11VIDEODEVICE_CREATE_VIDEO_PROCESSOR,
+            &create_vp, sizeof(create_vp)) ||
+        !vmsvga3d_dxvk_get_method(
+            dxvk->d3d11_video_device,
+            VMSVGA3D_DXVK_ID3D11VIDEODEVICE_CREATE_VP_INPUT_VIEW,
+            &create_piv, sizeof(create_piv)) ||
+        !vmsvga3d_dxvk_get_method(
+            dxvk->d3d11_video_device,
+            VMSVGA3D_DXVK_ID3D11VIDEODEVICE_CREATE_VP_OUTPUT_VIEW,
+            &create_pov, sizeof(create_pov)) ||
+        !vmsvga3d_dxvk_get_method(
+            dxvk->d3d11_video_context,
+            VMSVGA3D_DXVK_ID3D11VIDEOCONTEXT_VP_SET_OUTPUT_COLOR_SPACE,
+            &set_out_cs, sizeof(set_out_cs)) ||
+        !vmsvga3d_dxvk_get_method(
+            dxvk->d3d11_video_context,
+            VMSVGA3D_DXVK_ID3D11VIDEOCONTEXT_VP_SET_STREAM_COLOR_SPACE,
+            &set_stream_cs, sizeof(set_stream_cs)) ||
+        !vmsvga3d_dxvk_get_method(
+            dxvk->d3d11_video_context,
+            VMSVGA3D_DXVK_ID3D11VIDEOCONTEXT_VP_SET_STREAM_DEST_RECT,
+            &set_stream_dst, sizeof(set_stream_dst)) ||
+        !vmsvga3d_dxvk_get_method(
+            dxvk->d3d11_video_context,
+            VMSVGA3D_DXVK_ID3D11VIDEOCONTEXT_VP_BLT,
+            &vp_blt, sizeof(vp_blt))) {
+        return false;
+    }
+
+    content_desc.input_frame_format = 0u; /* PROGRESSIVE */
+    content_desc.input_frame_rate_num = 60u;
+    content_desc.input_frame_rate_den = 1u;
+    content_desc.input_width = src_width;
+    content_desc.input_height = src_height;
+    content_desc.output_frame_rate_num = 60u;
+    content_desc.output_frame_rate_den = 1u;
+    content_desc.output_width = dst_width;
+    content_desc.output_height = dst_height;
+    content_desc.usage = 0u; /* PLAYBACK_NORMAL */
+
+    hr = create_enum(dxvk->d3d11_video_device, &content_desc, &vp_enum);
+    if (!vmsvga3d_dxvk_succeeded(hr) || vp_enum == NULL) {
+        goto out;
+    }
+
+    hr = create_vp(dxvk->d3d11_video_device, vp_enum, 0u, &vp);
+    if (!vmsvga3d_dxvk_succeeded(hr) || vp == NULL) {
+        goto out;
+    }
+
+    piv_desc.fourcc = 0u;
+    piv_desc.view_dimension = 1u; /* D3D11_VPIV_DIMENSION_TEXTURE2D */
+    piv_desc.mip_slice = src_mip_slice;
+    piv_desc.array_slice = src_array_slice;
+    hr = create_piv(dxvk->d3d11_video_device, source->d3d11_resource,
+                    vp_enum, &piv_desc, &piv);
+    if (!vmsvga3d_dxvk_succeeded(hr) || piv == NULL) {
+        goto out;
+    }
+
+    if (dst_array_size > 1u || dst_first_array_slice != 0u) {
+        pov_desc.view_dimension = 2u; /* TEXTURE2DARRAY */
+        pov_desc.mip_slice = dst_mip_slice;
+        pov_desc.first_array_slice = dst_first_array_slice;
+        pov_desc.array_size = dst_array_size != 0u ? dst_array_size : 1u;
+    } else {
+        pov_desc.view_dimension = 1u; /* TEXTURE2D */
+        pov_desc.mip_slice = dst_mip_slice;
+    }
+    hr = create_pov(dxvk->d3d11_video_device, destination->d3d11_resource,
+                    vp_enum, &pov_desc, &pov);
+    if (!vmsvga3d_dxvk_succeeded(hr) || pov == NULL) {
+        goto out;
+    }
+
+    if (src_is_yuv) {
+        /* BT.709 for HD/4K (>= 720p), BT.601 for SD, limited 16-235 range. */
+        uint32_t in_cs = (src_height >= 720u || src_width >= 1280u)
+                             ? ((1u << 2) | (1u << 4))
+                             : (1u << 4);
+        uint32_t out_cs = 0u; /* RGB full range 0-255 */
+        set_stream_cs(dxvk->d3d11_video_context, vp, 0u, &in_cs);
+        set_out_cs(dxvk->d3d11_video_context, vp, &out_cs);
+    }
+
+    if (dst_right > dst_left && dst_bottom > dst_top &&
+        (dst_left != 0 || dst_top != 0 ||
+         (uint32_t)dst_right != dst_width ||
+         (uint32_t)dst_bottom != dst_height)) {
+        dst_rect.left = dst_left;
+        dst_rect.top = dst_top;
+        dst_rect.right = dst_right;
+        dst_rect.bottom = dst_bottom;
+        set_stream_dst(dxvk->d3d11_video_context, vp, 0u, 1, &dst_rect);
+    }
+
+    if (dxvk->co_resident_count != 0) {
+        if (source->d3d9_resident &&
+            source->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, source);
+        }
+        if (destination != source && destination->d3d9_resident &&
+            destination->gpu_auth == VMSVGA3D_DXVK_AUTH_D3D9) {
+            (void)vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(dxvk, destination);
+        }
+    }
+
+    stream.enable = 1;
+    stream.output_index = output_index;
+    stream.input_frame_or_field = input_frame_or_field;
+    stream.input_surface = piv;
+    hr = vp_blt(dxvk->d3d11_video_context, vp, pov, output_frame, 1u, &stream);
+    if (!vmsvga3d_dxvk_succeeded(hr)) {
+        goto out;
+    }
+
+    vmsvga3d_dxvk_mark_d3d11_write(destination);
+    vmsvga3d_dxvk_d3d11_binding_cache_reset(dxvk);
+    success = true;
+
+out:
+    if (pov != NULL) {
+        vmsvga3d_dxvk_release(pov, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+    }
+    if (piv != NULL) {
+        vmsvga3d_dxvk_release(piv, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+    }
+    if (vp != NULL) {
+        vmsvga3d_dxvk_release(vp, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+    }
+    if (vp_enum != NULL) {
+        vmsvga3d_dxvk_release(vp_enum, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+    }
+    return success;
+#else
+    (void)dxvk;
+    (void)source;
+    (void)src_mip_slice;
+    (void)src_array_slice;
+    (void)src_width;
+    (void)src_height;
+    (void)src_is_yuv;
+    (void)src_left;
+    (void)src_top;
+    (void)src_right;
+    (void)src_bottom;
+    (void)destination;
+    (void)dst_mip_slice;
+    (void)dst_first_array_slice;
+    (void)dst_array_size;
+    (void)dst_width;
+    (void)dst_height;
+    (void)dst_left;
+    (void)dst_top;
+    (void)dst_right;
+    (void)dst_bottom;
+    (void)output_frame;
+    (void)output_index;
+    (void)input_frame_or_field;
     return false;
 #endif
 }

@@ -2045,6 +2045,50 @@ static bool vmsvga3d_d3d11_command(struct vmsvga_state_s *s,
                VMSVGA3D_D3D11_LEVEL_INVALID;
     }
 
+    case SVGA_3D_CMD_DX_CLEAR_UA_VIEW_REGION: {
+        SVGA3dCmdDXClearUAViewRegion command;
+        SVGACOTableDXUAViewEntry *entry;
+        VMSVGA3DDxvkSurface *surface;
+        uint32_t array_elements;
+        int32_t left, top, right, bottom;
+
+        if (size < sizeof(command)) {
+            return false;
+        }
+        memcpy(&command, payload, sizeof(command));
+
+        if (command.box.w == 0 || command.box.h == 0) {
+            return true;
+        }
+
+        if (command.uaViewId >=
+            context->cotables[SVGA_COTABLE_UAVIEW].capacity_entries) {
+            return false;
+        }
+
+        entry = vmsvga3d_dx_cotable_entry_ptr(
+            s, cid, SVGA_COTABLE_UAVIEW, command.uaViewId);
+        if (entry == NULL ||
+            !vmsvga3d_d3d11_uav_surface_live(
+                s, entry, &surface, &array_elements) ||
+            vmsvga3d_d3d11_uav_ensure_live(
+                s->dxvk, cid, command.uaViewId, surface, entry,
+                array_elements) == VMSVGA3D_D3D11_LEVEL_INVALID) {
+            return false;
+        }
+
+        left = (int32_t)MIN((uint64_t)command.box.x, (uint64_t)INT32_MAX);
+        top = (int32_t)MIN((uint64_t)command.box.y, (uint64_t)INT32_MAX);
+        right = (int32_t)MIN((uint64_t)command.box.x + command.box.w,
+                             (uint64_t)INT32_MAX);
+        bottom = (int32_t)MIN((uint64_t)command.box.y + command.box.h,
+                              (uint64_t)INT32_MAX);
+
+        return vmsvga3d_dxvk_d3d11_clear_unordered_access_view_region(
+            s->dxvk, cid, command.uaViewId, command.rgba.value,
+            left, top, right, bottom);
+    }
+
     case SVGA_3D_CMD_DX_COPY_STRUCTURE_COUNT: {
         SVGA3dCmdDXCopyStructureCount command;
         VMSVGA3DD3D11CopyStructureCountPlan plan;

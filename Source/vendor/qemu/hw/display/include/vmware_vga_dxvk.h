@@ -509,6 +509,25 @@ void vmsvga3d_dxvk_d3d11_query_context_destroy(
 bool vmsvga3d_dxvk_d3d11_clear_render_target_view(
     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t view_id,
     const float color[4]);
+bool vmsvga3d_dxvk_d3d11_clear_render_target_view_region(
+    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t view_id,
+    const float color[4], int32_t left, int32_t top,
+    int32_t right, int32_t bottom);
+bool vmsvga3d_dxvk_d3d11_clear_unordered_access_view_region(
+    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t view_id,
+    const float color[4], int32_t left, int32_t top,
+    int32_t right, int32_t bottom);
+bool vmsvga3d_dxvk_d3d11_video_processor_blt(
+    VMSVGA3DDxvk *dxvk,
+    VMSVGA3DDxvkSurface *source, uint32_t src_mip_slice,
+    uint32_t src_array_slice, uint32_t src_width, uint32_t src_height,
+    bool src_is_yuv,
+    int32_t src_left, int32_t src_top, int32_t src_right, int32_t src_bottom,
+    VMSVGA3DDxvkSurface *destination, uint32_t dst_mip_slice,
+    uint32_t dst_first_array_slice, uint32_t dst_array_size,
+    uint32_t dst_width, uint32_t dst_height,
+    int32_t dst_left, int32_t dst_top, int32_t dst_right, int32_t dst_bottom,
+    uint32_t output_frame, uint32_t output_index, uint32_t input_frame_or_field);
 bool vmsvga3d_dxvk_d3d11_clear_depth_stencil_view(
     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t view_id,
     uint32_t clear_flags, float depth, uint8_t stencil);

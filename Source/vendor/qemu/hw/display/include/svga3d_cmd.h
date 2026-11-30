@@ -322,9 +322,8 @@ typedef enum {
    SVGA_3D_CMD_DEFINE_GB_SURFACE_V4                       = 1267,
    SVGA_3D_CMD_DX_SET_CS_UA_VIEWS                         = 1268,
    SVGA_3D_CMD_DX_SET_MIN_LOD                             = 1269,
-
-
-
+   SVGA_3D_CMD_DX_CLEAR_RENDERTARGET_VIEW_REGION          = 1270,
+   SVGA_3D_CMD_DX_CLEAR_UA_VIEW_REGION                    = 1271,
    SVGA_3D_CMD_DX_DEFINE_DEPTHSTENCIL_VIEW_V2             = 1272,
    SVGA_3D_CMD_DX_DEFINE_STREAMOUTPUT_WITH_MOB            = 1273,
    SVGA_3D_CMD_DX_SET_SHADER_IFACE                        = 1274,
@@ -347,10 +346,7 @@ typedef enum {
    SVGA_3D_CMD_DX_PRED_STAGING_CONVERT_REGION             = 1289,
    SVGA_3D_CMD_DX_PRED_STAGING_CONVERT                    = 1290,
    SVGA_3D_CMD_DX_STAGING_BUFFER_COPY                     = 1291,
-
-
-
-
+   SVGA_3D_CMD_DX_VIDEO_PROCESSOR_BLT                     = 1295,
 
    SVGA_3D_CMD_MAX                                        = 1303,
    SVGA_3D_CMD_FUTURE_MAX                                 = 3000

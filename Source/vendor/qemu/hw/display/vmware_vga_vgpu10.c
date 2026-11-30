@@ -11561,7 +11561,21 @@ static bool vmsvga3d_d3d10_update_box_live(
 
     layout->box_offset = (uint32_t)offset;
     layout->row_bytes = (uint32_t)bytes;
-    layout->row_count = (layout->box.h + block_height - 1) / block_height;
+    if (svga3dsurface_is_planar_surface(desc) &&
+        layout->box.x == 0 && layout->box.y == 0 &&
+        layout->box.w == image->size.width &&
+        layout->box.h == image->size.height &&
+        image->pitch != 0 && image->plane_size != 0 &&
+        image->plane_size % image->pitch == 0) {
+        /* Planar YUV surfaces (e.g. SVGA3D_NV12) store full-height luma rows
+         * followed by subsampled chroma rows in one contiguous plane_size
+         * (1.5 * H rows for NV12).  Dividing height by block_height (2) would
+         * truncate the transfer to only the top half of the Y plane. */
+        layout->row_bytes = image->pitch;
+        layout->row_count = image->plane_size / image->pitch;
+    } else {
+        layout->row_count = (layout->box.h + block_height - 1) / block_height;
+    }
     layout->depth_count = (layout->box.d + block_depth - 1) / block_depth;
 
     return layout->row_count != 0 && layout->depth_count != 0;
@@ -12309,7 +12323,46 @@ static bool vmsvga3d_d3d10_update_subresource_live(
         return false;
     }
 
-    if (layout.depth_count == 1 && layout.row_bytes == image->pitch &&
+    if (surface->format == SVGA3D_NV12 && !full_image_update &&
+        layout.depth_count == 1) {
+        /* Partial-box update on planar NV12: copy both the luma (Y) rows and
+         * the half-height interleaved chroma (UV) rows starting at H*pitch. */
+        uint32_t y_rows = layout.box.h;
+        uint32_t uv_y0 = layout.box.y / 2u;
+        uint32_t uv_rows = layout.box.h / 2u;
+        uint32_t x_off = layout.box.x;
+        uint32_t row_w = layout.box.w;
+        VMSVGA3DGBOCursor read_cursor = { 0 };
+
+        for (y = 0; y < y_rows; y++) {
+            uint64_t row_idx = (uint64_t)layout.box.y + y;
+            uint64_t offset = (uint64_t)mob_layout.subresource_offset +
+                              row_idx * mob_layout.row_pitch + x_off;
+            uint64_t host_offset = row_idx * image->pitch + x_off;
+
+            if (offset > UINT32_MAX || host_offset > image->data_size ||
+                row_w > image->data_size - host_offset ||
+                !vmsvga3d_mob_read_cursor(s, mob, &read_cursor,
+                                          (uint32_t)offset,
+                                          image->data + host_offset, row_w)) {
+                return false;
+            }
+        }
+        for (y = 0; y < uv_rows; y++) {
+            uint64_t row_idx = (uint64_t)image->size.height + uv_y0 + y;
+            uint64_t offset = (uint64_t)mob_layout.subresource_offset +
+                              row_idx * mob_layout.row_pitch + x_off;
+            uint64_t host_offset = row_idx * image->pitch + x_off;
+
+            if (offset > UINT32_MAX || host_offset > image->data_size ||
+                row_w > image->data_size - host_offset ||
+                !vmsvga3d_mob_read_cursor(s, mob, &read_cursor,
+                                          (uint32_t)offset,
+                                          image->data + host_offset, row_w)) {
+                return false;
+            }
+        }
+    } else if (layout.depth_count == 1 && layout.row_bytes == image->pitch &&
         mob_layout.row_pitch == image->pitch) {
         uint64_t transfer_size =
             (uint64_t)layout.row_count * layout.row_bytes;
@@ -12379,8 +12432,11 @@ static bool vmsvga3d_d3d10_update_subresource_live(
     } else if (d3d11_resident &&
                !vmsvga3d_dxvk_d3d11_update_subresource(
                    s->dxvk, surface->dxvk_surface, command->subResource,
-                   &native_box, image->data + layout.box_offset, image->pitch,
-                   image->plane_size)) {
+                   surface->format == SVGA3D_NV12 ? NULL : &native_box,
+                   surface->format == SVGA3D_NV12
+                       ? image->data
+                       : image->data + layout.box_offset,
+                   image->pitch, image->plane_size)) {
         VMVGA_TRACE_LOCAL(
             VMVGA_TRACE_3D,
             "GB-UPDATE sid=%u sub=%u box=%u,%u,%u/%ux%ux%u "
@@ -14845,6 +14901,241 @@ static bool vmsvga3d_d3d10_clear_rtv_live(
     return true;
 }
 
+static bool vmsvga3d_d3d10_clear_rtv_region_live(
+    struct vmsvga_state_s *s, uint32_t cid,
+    const SVGA3dCmdDXClearRenderTargetViewRegion *command)
+{
+    VMSVGA3DDXContext *context;
+    VMSVGA3DD3D10ClearRTVPlan clear_plan;
+    VMSVGA3DD3D10Level level;
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+
+    if (s == NULL || command == NULL || s->svga3d == NULL ||
+        !vmsvga3d_dxvk_d3d11_ready(s->dxvk)) {
+        return false;
+    }
+
+    if (command->box.w == 0 || command->box.h == 0) {
+        return true;
+    }
+
+    context = vmsvga3d_dx_context(s, cid);
+    if (context == NULL) {
+        return false;
+    }
+
+    level = vmsvga3d_d3d10_clear_rtv_plan(
+        command->renderTargetViewId, &command->rgba,
+        context->cotables[SVGA_COTABLE_RTVIEW].capacity_entries, &clear_plan);
+    if (!vmsvga3d_dx_level_supported(s, level) ||
+        !vmsvga3d_d3d10_rtv_realize_live(s, cid, clear_plan.view_id)) {
+        return false;
+    }
+
+    left = (int32_t)MIN((uint64_t)command->box.x, (uint64_t)INT32_MAX);
+    top = (int32_t)MIN((uint64_t)command->box.y, (uint64_t)INT32_MAX);
+    right = (int32_t)MIN((uint64_t)command->box.x + command->box.w,
+                         (uint64_t)INT32_MAX);
+    bottom = (int32_t)MIN((uint64_t)command->box.y + command->box.h,
+                          (uint64_t)INT32_MAX);
+
+    if (!vmsvga3d_dxvk_d3d11_clear_render_target_view_region(
+            s->dxvk, cid, clear_plan.view_id, clear_plan.color,
+            left, top, right, bottom)) {
+        return false;
+    }
+
+    (void)vmsvga3d_d3d10_rtv_changed_live(s, cid, clear_plan.view_id);
+    return true;
+}
+
+static void vmsvga3d_d3d10_present_blt_clip_box(
+    const SVGA3dSize *size, SVGA3dBox *box);
+static void vmsvga3d_d3d10_present_blt_dirty_active_context(
+    struct vmsvga_state_s *s);
+
+static bool vmsvga3d_d3d10_video_processor_blt_live(
+    struct vmsvga_state_s *s, const void *payload, uint32_t size)
+{
+    const uint8_t *raw = payload;
+    uint32_t dst_sid;
+    uint32_t dst_mip_slice;
+    uint32_t dst_first_array_slice;
+    uint32_t dst_array_size;
+    uint32_t output_frame;
+    uint32_t stream_count;
+    uint32_t dst_subresource;
+    uint32_t i;
+    VMSVGA3DSurface *destination;
+    VMSVGA3DSurfaceImage *dst_image;
+    VMSVGA3DD3D10Format dst_format;
+
+    if (s == NULL || payload == NULL || s->svga3d == NULL ||
+        !vmsvga3d_dxvk_d3d11_ready(s->dxvk) ||
+        size < 0x50u || ((size - 0x50u) % 0x58u) != 0) {
+        return false;
+    }
+
+    stream_count = (size - 0x50u) / 0x58u;
+    if (stream_count == 0) {
+        return true;
+    }
+
+    dst_sid = ldl_le_p(raw + 0x00);
+    dst_mip_slice = ldl_le_p(raw + 0x08);
+    dst_first_array_slice = ldl_le_p(raw + 0x0c);
+    dst_array_size = ldl_le_p(raw + 0x10);
+    output_frame = ldl_le_p(raw + 0x14);
+
+    if (dst_sid >= SVGA3D_MAX_SURFACE_IDS) {
+        return false;
+    }
+
+    destination = s->svga3d->surfaces[dst_sid];
+    if (destination == NULL || destination->dxvk_surface == NULL ||
+        destination->mips == NULL) {
+        return false;
+    }
+
+    dst_subresource = dst_first_array_slice *
+                      (destination->array_elements != 0
+                           ? destination->mip_count / destination->array_elements
+                           : destination->mip_count) +
+                      dst_mip_slice;
+    if (dst_subresource >= destination->mip_count) {
+        dst_subresource = 0;
+    }
+    dst_image = &destination->mips[dst_subresource];
+    dst_format = vmsvga3d_d3d10_surface_format(destination->format);
+
+    if (!vmsvga3d_d3d10_copy_surface_materialize_live(
+            s, destination, VMSVGA3D_D3D10_CREATE_TEXTURE)) {
+        return false;
+    }
+
+    for (i = 0; i < stream_count; i++) {
+        const uint8_t *st = raw + 0x50u + (size_t)i * 0x58u;
+        uint32_t output_index = ldl_le_p(st + 0x00);
+        uint32_t input_frame_or_field = ldl_le_p(st + 0x04);
+        uint32_t src_sid = ldl_le_p(st + 0x08);
+        uint32_t src_mip_slice = ldl_le_p(st + 0x10);
+        uint32_t src_first_array_slice = ldl_le_p(st + 0x14);
+        int32_t src_rect[4];
+        int32_t dst_rect[4];
+        VMSVGA3DSurface *source;
+        VMSVGA3DSurfaceImage *src_image;
+        VMSVGA3DD3D10Format src_format;
+        uint32_t src_subresource;
+        bool src_is_yuv;
+        bool ok;
+
+        memcpy(src_rect, st + 0x1d, sizeof(src_rect));
+        memcpy(dst_rect, st + 0x2e, sizeof(dst_rect));
+
+        if (src_sid >= SVGA3D_MAX_SURFACE_IDS) {
+            return false;
+        }
+        source = s->svga3d->surfaces[src_sid];
+        if (source == NULL || source->dxvk_surface == NULL ||
+            source->mips == NULL) {
+            return false;
+        }
+
+        src_subresource = src_first_array_slice *
+                          (source->array_elements != 0
+                               ? source->mip_count / source->array_elements
+                               : source->mip_count) +
+                          src_mip_slice;
+        if (src_subresource >= source->mip_count) {
+            src_subresource = 0;
+        }
+        src_image = &source->mips[src_subresource];
+        src_format = vmsvga3d_d3d10_surface_format(source->format);
+        src_is_yuv = (source->format == SVGA3D_NV12 ||
+                      source->format == SVGA3D_YUY2 ||
+                      source->format == SVGA3D_UYVY ||
+                      source->format == SVGA3D_AYUV ||
+                      source->format == SVGA3D_YV12);
+
+        if (!vmsvga3d_d3d10_copy_surface_materialize_live(
+                s, source, VMSVGA3D_D3D10_CREATE_TEXTURE)) {
+            return false;
+        }
+
+        vmsvga3d_d3d10_present_blt_dirty_active_context(s);
+        ok = vmsvga3d_dxvk_d3d11_video_processor_blt(
+            s->dxvk,
+            source->dxvk_surface, src_mip_slice, src_first_array_slice,
+            src_image->size.width, src_image->size.height, src_is_yuv,
+            src_rect[0], src_rect[1], src_rect[2], src_rect[3],
+            destination->dxvk_surface, dst_mip_slice, dst_first_array_slice,
+            dst_array_size, dst_image->size.width, dst_image->size.height,
+            dst_rect[0], dst_rect[1], dst_rect[2], dst_rect[3],
+            output_frame, output_index, input_frame_or_field);
+
+        if (!ok && !src_is_yuv) {
+            SVGA3dBox sbox = {
+                .x = src_rect[0] > 0 ? (uint32_t)src_rect[0] : 0u,
+                .y = src_rect[1] > 0 ? (uint32_t)src_rect[1] : 0u,
+                .z = 0u,
+                .w = src_rect[2] > src_rect[0]
+                         ? (uint32_t)(src_rect[2] - src_rect[0])
+                         : src_image->size.width,
+                .h = src_rect[3] > src_rect[1]
+                         ? (uint32_t)(src_rect[3] - src_rect[1])
+                         : src_image->size.height,
+                .d = 1u,
+            };
+            SVGA3dBox dbox = {
+                .x = dst_rect[0] > 0 ? (uint32_t)dst_rect[0] : 0u,
+                .y = dst_rect[1] > 0 ? (uint32_t)dst_rect[1] : 0u,
+                .z = 0u,
+                .w = dst_rect[2] > dst_rect[0]
+                         ? (uint32_t)(dst_rect[2] - dst_rect[0])
+                         : dst_image->size.width,
+                .h = dst_rect[3] > dst_rect[1]
+                         ? (uint32_t)(dst_rect[3] - dst_rect[1])
+                         : dst_image->size.height,
+                .d = 1u,
+            };
+            vmsvga3d_d3d10_present_blt_clip_box(&src_image->size, &sbox);
+            vmsvga3d_d3d10_present_blt_clip_box(&dst_image->size, &dbox);
+            ok = vmsvga3d_dxvk_d3d11_present_blt(
+                s->dxvk, source->dxvk_surface, src_subresource,
+                src_format.dxgi_format, &sbox, &src_image->size,
+                vmsvga3d_d3d10_is_srgb_format(src_format.dxgi_format),
+                destination->dxvk_surface, dst_subresource,
+                dst_format.dxgi_format, &dbox, &dst_image->size);
+        }
+
+        if (!ok) {
+            return false;
+        }
+    }
+
+    {
+        SVGA3dBox dirty_box = {
+            .x = 0u,
+            .y = 0u,
+            .z = 0u,
+            .w = dst_image->size.width,
+            .h = dst_image->size.height,
+            .d = 1u,
+        };
+        if (dst_sid == s->svga3d->active_screen_target_sid) {
+            (void)vmsvga3d_surface_presented_live(s, dst_sid, dst_subresource,
+                                                  &dirty_box);
+        } else {
+            (void)vmsvga3d_surface_changed_live(s, dst_sid, dst_subresource,
+                                                &dirty_box);
+        }
+    }
+    return true;
+}
+
 static bool vmsvga3d_d3d10_clear_dsv_live(
     struct vmsvga_state_s *s, uint32_t cid,
     const SVGA3dCmdDXClearDepthStencilView *command)
@@ -16884,6 +17175,20 @@ static bool vmsvga3d_d3d10_command(struct vmsvga_state_s *s,
           memcpy(&command, payload, sizeof(command));
           return vmsvga3d_d3d10_clear_rtv_live(s, cid, &command);
       }
+
+    case SVGA_3D_CMD_DX_CLEAR_RENDERTARGET_VIEW_REGION: {
+          SVGA3dCmdDXClearRenderTargetViewRegion command;
+
+          if (size < sizeof(command)) {
+              return false;
+          }
+
+          memcpy(&command, payload, sizeof(command));
+          return vmsvga3d_d3d10_clear_rtv_region_live(s, cid, &command);
+      }
+
+    case SVGA_3D_CMD_DX_VIDEO_PROCESSOR_BLT:
+          return vmsvga3d_d3d10_video_processor_blt_live(s, payload, size);
 
     case SVGA_3D_CMD_DX_CLEAR_DEPTHSTENCIL_VIEW: {
           SVGA3dCmdDXClearDepthStencilView command;
