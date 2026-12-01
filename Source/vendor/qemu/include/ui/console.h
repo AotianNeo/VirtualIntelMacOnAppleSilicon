@@ -519,6 +519,8 @@ void qemu_metal_zc_set_notify_cb(QemuMetalZcNotifyFn cb);
 /* Optional host physical display VBlank (CVDisplayLink) -> guest VSync IRQ bridge. */
 typedef void (*QemuHostVsyncCb)(void *opaque);
 typedef void (*QemuHostVsyncArmFn)(bool armed);
+typedef void (*QemuHostVsyncRefreshCb)(void *opaque, uint32_t new_hz,
+                                       uint32_t old_hz, bool immediate);
 
 void qemu_host_vsync_register_consumer(QemuHostVsyncCb cb, void *opaque);
 void qemu_host_vsync_set_armed(bool armed);
@@ -526,5 +528,11 @@ bool qemu_host_vsync_is_armed(void);
 void qemu_host_vsync_register_source(QemuHostVsyncArmFn arm_fn);
 bool qemu_host_vsync_has_source(void);
 void qemu_host_vsync_notify(void);
+void qemu_host_vsync_set_source_hz(uint32_t hz);
+uint32_t qemu_host_vsync_get_source_hz(void);
+void qemu_host_vsync_register_refresh_consumer(QemuHostVsyncRefreshCb cb,
+                                               void *opaque);
+void qemu_host_vsync_notify_refresh_change(uint32_t new_hz, uint32_t old_hz,
+                                           bool immediate);
 
 #endif

@@ -844,6 +844,8 @@ struct vmsvga_state_s {
     bool host_vsync_fallback_active;
     bool host_vsync_watchdog_active;
     uint64_t host_vsync_irqs;
+    QEMUTimer *hz_sync_timer;
+    bool pending_hz_sync;
     bool render_stop;
     uint32_t render_pause_req;
     bool render_fifo_kick;
@@ -5786,11 +5788,25 @@ static uint32_t vmsvga_host_vsync_effective_hz(void)
     if (vmsvga_host_vsync_explicit_hz(&hz)) {
         return hz;
     }
-    hz = vmport_runtime_get_effective_vsync_hz();
+    hz = vmport_runtime_get_host_refresh_hz();
     if (hz >= 24 && hz <= 240) {
         return hz;
     }
     return 60;
+}
+
+static uint32_t vmsvga_host_vsync_current_hz(void)
+{
+    uint32_t hz = 0;
+
+    if (vmsvga_host_vsync_explicit_hz(&hz)) {
+        return hz;
+    }
+    hz = vmport_runtime_get_host_refresh_hz();
+    if (hz >= 24 && hz <= 240) {
+        return hz;
+    }
+    return 0;
 }
 
 /* Invoked from the host CVDisplayLink real-time VBlank thread: strictly
@@ -5868,8 +5884,8 @@ static void vmsvga_host_vsync_fallback_cb(void *opaque)
 static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
 {
     bool want;
-    uint32_t display_hz;
     uint32_t eff_hz;
+    uint32_t source_hz;
     bool use_display_link;
 
     if (s == NULL) {
@@ -5878,10 +5894,10 @@ static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
 
     want = vmsvga_host_vsync_irq_enabled() &&
            (s->irq_mask & SVGA_IRQFLAG_HOST_VSYNC) != 0;
-    display_hz = vmport_runtime_get_host_refresh_hz();
     eff_hz = vmsvga_host_vsync_effective_hz();
+    source_hz = qemu_host_vsync_get_source_hz();
     use_display_link = want && qemu_host_vsync_has_source() &&
-                       display_hz >= 24 && eff_hz == display_hz;
+                       source_hz >= 24 && eff_hz == source_hz;
 
     if (use_display_link) {
         uint32_t hz = vmsvga_host_vsync_effective_hz();
@@ -10868,6 +10884,11 @@ static uint32_t vmsvga_value_read(void *opaque, uint32_t address)
         VPRINT("SVGA_REG_CURSOR_MOBID register %u with the return of %u\n",
                s->index, ret);
         break;
+    case SVGA_REG_HOST_VSYNC_HZ:
+        ret = vmsvga_host_vsync_current_hz();
+        VPRINT("SVGA_REG_HOST_VSYNC_HZ register %u with the return of %u\n",
+               s->index, ret);
+        break;
     default:
         ret = 0;
         VPRINT("default register %u with the return of %u\n", s->index, ret);
@@ -12969,7 +12990,22 @@ static void vmsvga_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
         ((w == last_w && h == last_h) || (last_w == 0 && last_h == 0))) {
         last_w = w;
         last_h = h;
+        if (s != NULL && s->pending_hz_sync && s->enable &&
+            cur_w >= 640 && cur_h >= 480) {
+            s->pending_hz_sync = false;
+            if (s->hz_sync_timer != NULL) {
+                timer_del(s->hz_sync_timer);
+            }
+            fprintf(stderr, "VMVGA-DYNAMIC-HZ sync %ux%u (ui_info)\n", w, h);
+            vmport_tclo_request_hz_sync(w, h);
+        }
         return;
+    }
+    if (s != NULL && s->pending_hz_sync) {
+        s->pending_hz_sync = false;
+        if (s->hz_sync_timer != NULL) {
+            timer_del(s->hz_sync_timer);
+        }
     }
     last_w = w;
     last_h = h;
@@ -12981,6 +13017,62 @@ static void vmsvga_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
         char *value = g_strdup_printf("%u %u %u", w, h, ++seq);
         vmport_guestinfo_set("guestinfo.qemu.resolution", value);
         g_free(value);
+    }
+}
+
+static void vmsvga_hz_sync_timer_cb(void *opaque)
+{
+    struct vmsvga_state_s *s = opaque;
+    uint32_t cur_w, cur_h;
+
+    if (s == NULL || !s->pending_hz_sync) {
+        return;
+    }
+    s->pending_hz_sync = false;
+    if (!s->enable) {
+        return;
+    }
+    cur_w = vmsvga_read_width(s);
+    cur_h = vmsvga_read_height(s);
+    if (cur_w >= 640 && cur_h >= 480) {
+        fprintf(stderr, "VMVGA-DYNAMIC-HZ sync %ux%u (timer)\n",
+                cur_w, cur_h);
+        vmport_tclo_request_hz_sync(cur_w, cur_h);
+    }
+}
+
+static void vmsvga_host_vsync_refresh_change_cb(void *opaque,
+                                                uint32_t new_hz,
+                                                uint32_t old_hz,
+                                                bool immediate)
+{
+    struct vmsvga_state_s *s = opaque;
+    uint32_t cur_w, cur_h;
+
+    if (s == NULL) {
+        return;
+    }
+    vmsvga_host_vsync_update_arm_bql(s);
+    if (new_hz < 24 || new_hz == old_hz || !s->enable) {
+        return;
+    }
+    cur_w = vmsvga_read_width(s);
+    cur_h = vmsvga_read_height(s);
+    if (cur_w < 640 || cur_h < 480) {
+        return;
+    }
+    if (immediate) {
+        s->pending_hz_sync = false;
+        if (s->hz_sync_timer != NULL) {
+            timer_del(s->hz_sync_timer);
+        }
+        fprintf(stderr, "VMVGA-DYNAMIC-HZ sync %ux%u (%u->%u Hz, immediate)\n",
+                cur_w, cur_h, old_hz, new_hz);
+        vmport_tclo_request_hz_sync(cur_w, cur_h);
+    } else if (s->hz_sync_timer != NULL) {
+        s->pending_hz_sync = true;
+        timer_mod(s->hz_sync_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 350);
     }
 }
 
@@ -13059,7 +13151,12 @@ static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
     s->host_vsync_fallback_active = false;
     s->host_vsync_watchdog_active = false;
     s->host_vsync_irqs = 0;
+    s->hz_sync_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                    vmsvga_hz_sync_timer_cb, s);
+    s->pending_hz_sync = false;
     qemu_host_vsync_register_consumer(vmsvga_host_vsync_notify_cb, s);
+    qemu_host_vsync_register_refresh_consumer(
+        vmsvga_host_vsync_refresh_change_cb, s);
     qemu_mutex_init(&s->render_lock);
     qemu_mutex_init(&s->render_wake_lock);
     qemu_cond_init(&s->render_cond);
@@ -13398,6 +13495,12 @@ static void pci_vmsvga_uninit(PCIDevice *dev)
     }
     qemu_host_vsync_set_armed(false);
     qemu_host_vsync_register_consumer(NULL, NULL);
+    qemu_host_vsync_register_refresh_consumer(NULL, NULL);
+    if (s->chip.hz_sync_timer != NULL) {
+        s->chip.pending_hz_sync = false;
+        timer_free(s->chip.hz_sync_timer);
+        s->chip.hz_sync_timer = NULL;
+    }
     if (s->chip.host_vsync_fallback_timer != NULL) {
         s->chip.host_vsync_fallback_active = false;
         s->chip.host_vsync_watchdog_active = false;

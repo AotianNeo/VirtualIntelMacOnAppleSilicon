@@ -649,6 +649,8 @@ static void cocoa_vsync_arm(bool armed)
     qemu_mutex_unlock(&cocoa_vsync_lock);
 }
 
+static uint32_t cocoa_last_physical_hz;
+
 static void cocoa_vsync_update_display(NSScreen *scr)
 {
     if (!qatomic_read(&cocoa_vsync_inited)) {
@@ -660,6 +662,9 @@ static void cocoa_vsync_update_display(NSScreen *scr)
     CGDirectDisplayID display_id = cocoa_screen_display_id(scr);
     uint32_t hz = 0;
     uint64_t period_ns = cocoa_query_screen_refresh_period_ns(scr, &hz);
+    if (hz >= 24) {
+        qemu_host_vsync_set_source_hz(hz);
+    }
     qemu_mutex_lock(&cocoa_vsync_lock);
     cocoa_vsync_rebuild_locked(scr, display_id, hz, period_ns);
     qemu_mutex_unlock(&cocoa_vsync_lock);
@@ -688,6 +693,10 @@ static void cocoa_vsync_init(NSScreen *init_scr)
     cocoa_vsync_link = NULL;
     qatomic_set(&cocoa_vsync_started, false);
     qatomic_set(&cocoa_vsync_inited, true);
+    if (hz >= 24) {
+        qatomic_set(&cocoa_last_physical_hz, hz);
+        qemu_host_vsync_set_source_hz(hz);
+    }
     qemu_host_vsync_register_source(cocoa_vsync_arm);
 }
 
@@ -897,6 +906,38 @@ static bool bool_with_bql(BoolCodeBlock block)
         bql_unlock();
     }
     return val;
+}
+
+static void cocoa_apply_screen_refresh_on_main(NSScreen *scr)
+{
+    uint32_t screenHz = 0;
+    uint32_t oldHz = vmport_runtime_get_host_refresh_hz();
+    uint32_t oldSourceHz = qemu_host_vsync_get_source_hz();
+    uint64_t periodNs;
+
+    if (!scr) {
+        scr = [NSScreen mainScreen];
+    }
+    periodNs = cocoa_query_screen_refresh_period_ns(scr, &screenHz);
+    if (screenHz >= 24) {
+        qatomic_set(&cocoa_last_physical_hz, screenHz);
+        vmport_runtime_set_host_refresh_hz(screenHz);
+        qemu_host_vsync_set_source_hz(screenHz);
+    }
+    if (periodNs > 0) {
+        with_bql(^{
+            if (dcl.con) {
+                qemu_console_listener_set_refresh_ns(&dcl, periodNs);
+            }
+        });
+    }
+    cocoa_vsync_update_display(scr);
+    if (screenHz >= 24 && oldHz >= 24 &&
+        (screenHz != oldHz || screenHz != oldSourceHz)) {
+        with_bql(^{
+            qemu_host_vsync_notify_refresh_change(screenHz, oldHz, false);
+        });
+    }
 }
 
 static int cocoa_keycode_to_linux(int keycode)
@@ -1605,7 +1646,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (void) resizeWindow
 {
     NSWindow *win = [self window];
-    if (!win || screen.width <= 0 || screen.height <= 0) {
+    if (!win || screen.width <= 0 || screen.height <= 0 ||
+        vmport_tclo_is_hz_nudge_size(screen.width, screen.height)) {
         return;
     }
     if (dcl.con && qemu_console_ui_info_supported(dcl.con) &&
@@ -1758,8 +1800,22 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         uint32_t screenHz = 0;
         uint64_t periodNs = cocoa_query_screen_refresh_period_ns(
             [[self window] screen], &screenHz);
-        if (screenHz >= 24) {
+        uint32_t lastPhysHz = qatomic_read(&cocoa_last_physical_hz);
+        bool physHzChanged = (screenHz >= 24 && lastPhysHz >= 24 &&
+                              screenHz != lastPhysHz);
+        if (screenHz >= 24 && (lastPhysHz == 0 || physHzChanged)) {
+            uint32_t prevEffHz = vmport_runtime_get_host_refresh_hz();
+            uint32_t prevSourceHz = qemu_host_vsync_get_source_hz();
+            qatomic_set(&cocoa_last_physical_hz, screenHz);
             vmport_runtime_set_host_refresh_hz(screenHz);
+            qemu_host_vsync_set_source_hz(screenHz);
+            if (physHzChanged) {
+                cocoa_vsync_update_display([[self window] screen]);
+                if (screenHz != prevEffHz || screenHz != prevSourceHz) {
+                    qemu_host_vsync_notify_refresh_change(screenHz,
+                                                          prevEffHz, false);
+                }
+            }
         }
         if (periodNs > 0) {
             qatomic_set(&cocoa_display_id_atomic, (uint32_t)display);
@@ -3437,19 +3493,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     NSWindow *win = [cocoaView window];
     NSScreen *scr = win ? [win screen] : nil;
-    uint32_t screenHz = 0;
-    uint64_t periodNs = cocoa_query_screen_refresh_period_ns(scr, &screenHz);
-    if (screenHz >= 24) {
-        vmport_runtime_set_host_refresh_hz(screenHz);
-    }
-    if (periodNs > 0) {
-        with_bql(^{
-            if (dcl.con) {
-                qemu_console_listener_set_refresh_ns(&dcl, periodNs);
-            }
-        });
-    }
-    cocoa_vsync_update_display(scr);
+    cocoa_apply_screen_refresh_on_main(scr);
     if (win && (([win styleMask] & NSWindowStyleMaskFullScreen) ||
                 [cocoaView hasUserResized])) {
         [cocoaView scheduleDynamicResize];
@@ -3458,6 +3502,13 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
     [cocoaView updateBounds];
     [cocoaView presentIosurfaceForce:YES];
+}
+
+- (void)applicationDidChangeScreenParameters:(NSNotification *)notification
+{
+    NSWindow *win = [cocoaView window];
+    NSScreen *scr = win ? [win screen] : [NSScreen mainScreen];
+    cocoa_apply_screen_refresh_on_main(scr);
 }
 
 - (void)windowDidChangeBackingProperties:(NSNotification *)notification

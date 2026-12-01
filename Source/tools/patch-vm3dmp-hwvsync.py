@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 SVGA_REG_IRQMASK = 0x21
+SVGA_REG_HOST_VSYNC_HZ = 85
 SVGA_IRQFLAG_HOST_VSYNC = 0x100
 PATCH_MAGIC = 0x56534857  # "WHSV"
 CFG_KEY = b"svga.wddm.hostVsyncIrq\x00"
@@ -82,6 +83,7 @@ class PatchSite:
     expected: bytes
     hook_symbol: str
     pad_nops: int = 0
+    is_jmp: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,11 +96,20 @@ class DriverProfile:
     # Helper routine virtual addresses
     va_cfg_get_bool: int
     va_cfg_get_uint: int
+    va_svga_read_reg_locked: int
     va_svga_write_reg: int
     va_queue_dpc: int
     va_set_vsync_inner: int
     va_cancel_timer: int
     va_validate_custom_mode: int
+    va_fill_target_mode: int
+    va_rec_vidpn: int
+    va_enum_vidpn: int
+    va_rec_mon_modes: int
+    va_mode_table: int
+    va_mode_count: int
+    va_custom_modes: int
+    va_query_adapter_hz: Optional[int]
     # Architecture / driver struct details
     isr_status_reg: str  # "esi" (W22) or "edi" (W7)
     vsync_thread_offset: Optional[int]  # 0x1968 on W22, None on W7
@@ -118,11 +129,20 @@ PROFILES: Tuple[DriverProfile, ...] = (
         image_base=0x140000000,
         va_cfg_get_bool=0x140032A0C,
         va_cfg_get_uint=0x140032A68,
+        va_svga_read_reg_locked=0x140015F04,
         va_svga_write_reg=0x1400169E0,
         va_queue_dpc=0x14001A420,
         va_set_vsync_inner=0x140012958,
         va_cancel_timer=0x140017300,
         va_validate_custom_mode=0x140022540,
+        va_fill_target_mode=0x140021A70,
+        va_rec_vidpn=0x140054A50,
+        va_enum_vidpn=0x1400545A0,
+        va_rec_mon_modes=0x1400227A8,
+        va_mode_table=0x14004D7C0,
+        va_mode_count=0x14004D9D0,
+        va_custom_modes=0x140049D70,
+        va_query_adapter_hz=0x140017691,
         isr_status_reg="esi",
         vsync_thread_offset=0x1968,
         vsync_default_hz_offset=0x1960,
@@ -186,6 +206,42 @@ PROFILES: Tuple[DriverProfile, ...] = (
                 hook_symbol="hook_topo_screen_hz",
                 pad_nops=13,
             ),
+            PatchSite(
+                name="fill_target_mode_autofit_hz",
+                va=0x140021A70,
+                expected=bytes.fromhex("48 89 5c 24 08 55"),
+                hook_symbol="hook_fill_target_mode",
+                pad_nops=1,
+                is_jmp=True,
+            ),
+            PatchSite(
+                name="rec_vidpn_hz",
+                va=0x140054A50,
+                expected=bytes.fromhex("48 89 5c 24 18"),
+                hook_symbol="hook_rec_vidpn_hz",
+                is_jmp=True,
+            ),
+            PatchSite(
+                name="enum_vidpn_hz",
+                va=0x1400545A0,
+                expected=bytes.fromhex("48 89 5c 24 18"),
+                hook_symbol="hook_enum_vidpn_hz",
+                is_jmp=True,
+            ),
+            PatchSite(
+                name="rec_mon_modes_hz",
+                va=0x1400227A8,
+                expected=bytes.fromhex("48 89 5c 24 10"),
+                hook_symbol="hook_rec_mon_modes_hz",
+                is_jmp=True,
+            ),
+            PatchSite(
+                name="query_adapter_hz",
+                va=0x140017691,
+                expected=bytes.fromhex("8b 83 60 19 00 00 89 47 48"),
+                hook_symbol="hook_query_adapter_hz",
+                pad_nops=4,
+            ),
         ),
     ),
     DriverProfile(
@@ -196,11 +252,20 @@ PROFILES: Tuple[DriverProfile, ...] = (
         image_base=0x140000000,
         va_cfg_get_bool=0x140033544,
         va_cfg_get_uint=0x1400335A0,
+        va_svga_read_reg_locked=0x140014C50,
         va_svga_write_reg=0x140015BEC,
         va_queue_dpc=0x14001987C,
         va_set_vsync_inner=0x1400116AC,
         va_cancel_timer=0x1400165B0,
         va_validate_custom_mode=0x140021214,
+        va_fill_target_mode=0x14002079C,
+        va_rec_vidpn=0x140052850,
+        va_enum_vidpn=0x1400523A0,
+        va_rec_mon_modes=0x140021484,
+        va_mode_table=0x140049A20,
+        va_mode_count=0x140049C30,
+        va_custom_modes=0x140046D00,
+        va_query_adapter_hz=None,
         isr_status_reg="edi",
         vsync_thread_offset=None,
         vsync_default_hz_offset=0x1780,
@@ -269,6 +334,35 @@ PROFILES: Tuple[DriverProfile, ...] = (
                 expected=bytes.fromhex("41 83 78 20 00 75 0b 41 8b 83 80 17 00 00 41 89 40 20"),
                 hook_symbol="hook_topo_screen_hz",
                 pad_nops=13,
+            ),
+            PatchSite(
+                name="fill_target_mode_autofit_hz",
+                va=0x14002079C,
+                expected=bytes.fromhex("48 89 5c 24 08 55"),
+                hook_symbol="hook_fill_target_mode",
+                pad_nops=1,
+                is_jmp=True,
+            ),
+            PatchSite(
+                name="rec_vidpn_hz",
+                va=0x140052850,
+                expected=bytes.fromhex("48 89 5c 24 18"),
+                hook_symbol="hook_rec_vidpn_hz",
+                is_jmp=True,
+            ),
+            PatchSite(
+                name="enum_vidpn_hz",
+                va=0x1400523A0,
+                expected=bytes.fromhex("48 89 5c 24 18"),
+                hook_symbol="hook_enum_vidpn_hz",
+                is_jmp=True,
+            ),
+            PatchSite(
+                name="rec_mon_modes_hz",
+                va=0x140021484,
+                expected=bytes.fromhex("48 89 5c 24 10"),
+                hook_symbol="hook_rec_mon_modes_hz",
+                is_jmp=True,
             ),
         ),
     ),
@@ -451,6 +545,9 @@ class MiniAsm64:
     def jne_short(self, label: str) -> None:
         self._emit_rel8(b"\x75", label)
 
+    def jbe_short(self, label: str) -> None:
+        self._emit_rel8(b"\x76", label)
+
     def finalize(self) -> Tuple[bytes, Dict[str, int]]:
         out = bytearray(self.buf)
         for patch_off, kind, target, rip_off in self.fixups:
@@ -476,7 +573,7 @@ class MiniAsm64:
 
 
 def build_hvsync_sections(
-    profile: DriverProfile, code_va: int, data_va: int
+    profile: DriverProfile, code_va: int, data_va: int, autofit_hz: bool = True
 ) -> Tuple[bytes, bytes, Dict[str, int]]:
     """Assemble .hvsync (RX) and .hvsdat (RW) sections for a given profile."""
     va_supported = data_va + 0x00  # uint32_t g_hostVsyncSupported
@@ -628,22 +725,104 @@ def build_hvsync_sections(
     a.ret()
 
     # ------------------------------------------------------------------
-    # Hook 6: hook_custom_mode_hz (D3DKMTEscape cmd=6 auto-high-Hz upgrade)
+    # Helper: helper_sync_host_hz(rcx = devExt)
+    # Reads live host physical refresh rate from SVGA_REG_HOST_VSYNC_HZ
+    # (reg 85) via VMware's own IO-spinlock-safe SVGA_ReadReg_Locked,
+    # updates devExt->vsyncDefaultHz, raises devExt->vsyncMaxHz if lower,
+    # and updates g_modeTable[*] and active g_customModes[*] entries to
+    # liveHz * 1000 so runtime VidPn/DisplaySettings queries match the
+    # active host display on any boot Hz (60/75/120+).
+    # Preserves ALL caller registers except rax (returns eax = live Hz
+    # in [24..240], or 0 when skipped / unsupported).
+    # Guards: devExt != NULL, cr8 <= DISPATCH_LEVEL (2), iobase != 0.
+    # ------------------------------------------------------------------
+    a.align(16)
+    a.label("helper_sync_host_hz")
+    # push rbx, rcx, rdx, r8, r9, r10, r11 (7 * 8 = 56B -> rsp%16==0)
+    a.raw(b"\x53\x51\x52\x41\x50\x41\x51\x41\x52\x41\x53")
+    a.sub_rsp_imm8(0x20)
+    # test rcx, rcx ; je sync_zero
+    a.raw(b"\x48\x85\xc9")
+    a.je_short("sync_zero")
+    # mov rax, cr8 ; cmp eax, 2 ; ja sync_zero
+    a.raw(b"\x44\x0f\x20\xc0\x83\xf8\x02")
+    a._emit_rel8(b"\x77", "sync_zero")
+    # cmp qword ptr [rcx + 0x10], 0 ; je sync_zero
+    a.raw(b"\x48\x83\x79\x10\x00")
+    a.je_short("sync_zero")
+    a.mov_rbx_rcx()
+    a.mov_edx_imm32(SVGA_REG_HOST_VSYNC_HZ)
+    a.call(profile.va_svga_read_reg_locked)
+    # cmp eax, 24 ; jb sync_zero ; cmp eax, 240 ; ja sync_zero
+    a.raw(b"\x83\xf8\x18")
+    a._emit_rel8(b"\x72", "sync_zero")
+    a.raw(b"\x3d" + struct.pack("<I", 240))
+    a._emit_rel8(b"\x77", "sync_zero")
+    # devExt->vsyncDefaultHz = liveHz
+    a.raw(b"\x89\x83" + struct.pack("<i", profile.vsync_default_hz_offset))
+    # Raise devExt->vsyncMaxHz if lower than liveHz
+    a.raw(b"\x39\x83" + struct.pack("<i", profile.vsync_default_hz_offset + 4))
+    a._emit_rel8(b"\x73", "sync_tables")
+    a.raw(b"\x89\x83" + struct.pack("<i", profile.vsync_default_hz_offset + 4))
+    a._emit_rel8(b"\xeb", "sync_tables")
+    a.label("sync_zero")
+    a.raw(b"\x31\xc0")
+    a.label("sync_done")
+    a.add_rsp_imm8(0x20)
+    # pop r11, r10, r9, r8, rdx, rcx, rbx
+    a.raw(b"\x41\x5b\x41\x5a\x41\x59\x41\x58\x5a\x59\x5b")
+    a.ret()
+    a.label("sync_tables")
+    # Preserve eax = liveHz across table updates; r10d = liveHz * 1000
+    a.raw(b"\x44\x69\xd0" + struct.pack("<I", 1000))
+    # edx = g_modeCount; skip if 0 or > 44
+    a._emit_rel32(b"\x8b\x15", profile.va_mode_count)
+    a.raw(b"\x85\xd2")
+    a._emit_rel8(b"\x74", "sync_custom")
+    a.raw(b"\x83\xfa\x2c")
+    a._emit_rel8(b"\x77", "sync_custom")
+    a._emit_rel32(b"\x4c\x8d\x0d", profile.va_mode_table)
+    a.label("sync_mt_loop")
+    a.raw(b"\x45\x89\x51\x08")  # mov dword ptr [r9 + 8], r10d
+    a.raw(b"\x49\x83\xc1\x0c")  # add r9, 12
+    a.raw(b"\x83\xea\x01")      # sub edx, 1
+    a._emit_rel8(b"\x75", "sync_mt_loop")
+    a.label("sync_custom")
+    a.raw(b"\xba\x10\x00\x00\x00")  # mov edx, 16 (8 screens * 2 custom slots)
+    a._emit_rel32(b"\x4c\x8d\x0d", profile.va_custom_modes)
+    a.label("sync_cm_loop")
+    a.raw(b"\x41\x83\x39\x00")      # cmp dword ptr [r9], 0
+    a._emit_rel8(b"\x74", "sync_cm_next")
+    a.raw(b"\x41\x83\x79\x04\x00")  # cmp dword ptr [r9 + 4], 0
+    a._emit_rel8(b"\x74", "sync_cm_next")
+    a.raw(b"\x45\x89\x51\x08")      # mov dword ptr [r9 + 8], r10d
+    a.label("sync_cm_next")
+    a.raw(b"\x49\x83\xc1\x0c")      # add r9, 12
+    a.raw(b"\x83\xea\x01")          # sub edx, 1
+    a._emit_rel8(b"\x75", "sync_cm_loop")
+    a._emit_rel8(b"\xeb", "sync_done")
+
+    # ------------------------------------------------------------------
+    # Hook 6: hook_custom_mode_hz (D3DKMTEscape cmd=6 auto-Hz sync)
     # Replaces `call ValidateCustomMode(rcx=devExt, rdx=&entry)`.
-    # When vm3ddevapi64 / DisplayTopology_Set injects a custom resolution
-    # with hardcoded 60000 mHz (60 Hz), 64000 mHz (64 Hz), or 0 mHz while
-    # devExt->vsyncDefaultHz > 64 (e.g. 120 Hz), automatically upgrades
-    # entry->refreshMHz (+0x0c) to vsyncDefaultHz * 1000 BEFORE validation
-    # and storage into customModes[], so window resizing never drops back
-    # to 60/64 Hz!
+    # When SVGA_REG_HOST_VSYNC_HZ returns active liveHz (>= 24), applies
+    # liveHz * 1000 unconditionally so stale 60/75/120 cached requests in
+    # vm3ddevapi64 update cleanly; otherwise falls back to 0/60000/64000
+    # upgrade to devExt->vsyncDefaultHz * 1000.
     # ------------------------------------------------------------------
     a.align(16)
     a.label("hook_custom_mode_hz")
+    a.sub_rsp_imm8(0x28)
+    a.call("helper_sync_host_hz")
+    a.add_rsp_imm8(0x28)
+    a.raw(b"\x83\xf8\x18")
+    a._emit_rel8(b"\x73", "cm_upgrade")
+    # Legacy fallback when reg 85 is 0:
     # mov eax, dword ptr [rcx + vsync_default_hz_offset]
     a.raw(b"\x8b\x81" + struct.pack("<i", profile.vsync_default_hz_offset))
-    # cmp eax, 64 ; jbe .cm_orig
-    a.raw(b"\x83\xf8\x40")
-    a._emit_rel8(b"\x76", "cm_orig")
+    # cmp eax, 24 ; jb .cm_orig
+    a.raw(b"\x83\xf8\x18")
+    a._emit_rel8(b"\x72", "cm_orig")
     # mov r8d, dword ptr [rdx + 0x0c]
     a.raw(b"\x44\x8b\x42\x0c")
     # test r8d, r8d ; jz .cm_upgrade
@@ -667,40 +846,134 @@ def build_hvsync_sections(
     # Hook 7: hook_topo_screen_hz (NormalizeTopologyScreen TR path)
     # Replaces the 18-byte `if (screen->refreshRate == 0) screen->refreshRate = devExt->vsyncDefaultHz`
     # block (r11 = devExt, r8 = &screen).
-    # VMware Tools vm3ddevapi64 (modesetTR=TRUE / ChangeTopoTR) hardcodes
-    # screen->refreshRate = 60 (Win7) or 64 (Win8+), causing Win7 12.5.6
-    # SetDisplayConfig to fail on custom resolutions at 120 Hz and Win2022
-    # to drop from 120 Hz -> 60/64 Hz on window drag!
-    # Preserves ALL registers except eax (pure leaf).
+    # When liveHz is active (>= 24), sets screen->refreshRate = liveHz;
+    # otherwise falls back to replacing 0 / 60 / 64 with vsyncDefaultHz.
+    # Preserves ALL registers except eax.
     # ------------------------------------------------------------------
     a.align(16)
     a.label("hook_topo_screen_hz")
+    # push rcx ; sub rsp, 0x20 ; mov rcx, r11 ; call helper_sync_host_hz
+    a.raw(b"\x51\x48\x83\xec\x20\x4c\x89\xd9")
+    a.call("helper_sync_host_hz")
+    a.add_rsp_imm8(0x20)
+    a.raw(b"\x59")  # pop rcx
+    a.raw(b"\x83\xf8\x18")
+    a._emit_rel8(b"\x73", "ts_store")
+    # Fallback when reg 85 is 0:
     # mov eax, dword ptr [r8 + 0x20]
     a.raw(b"\x41\x8b\x40\x20")
     # test eax, eax ; jz .ts_use_default
     a.raw(b"\x85\xc0")
     a._emit_rel8(b"\x74", "ts_use_default")
-    # cmp eax, 60 ; je .ts_check_high
+    # cmp eax, 60 ; je .ts_use_default
     a.raw(b"\x83\xf8\x3c")
-    a._emit_rel8(b"\x74", "ts_check_high")
+    a._emit_rel8(b"\x74", "ts_use_default")
     # cmp eax, 64 ; jne .ts_done
     a.raw(b"\x83\xf8\x40")
     a._emit_rel8(b"\x75", "ts_done")
-    a.label("ts_check_high")
-    # mov eax, dword ptr [r11 + vsync_default_hz_offset]
-    a.raw(b"\x41\x8b\x83" + struct.pack("<i", profile.vsync_default_hz_offset))
-    # cmp eax, 64 ; jbe .ts_done
-    a.raw(b"\x83\xf8\x40")
-    a._emit_rel8(b"\x76", "ts_done")
-    # mov dword ptr [r8 + 0x20], eax ; ret
-    a.raw(b"\x41\x89\x40\x20\xc3")
     a.label("ts_use_default")
     # mov eax, dword ptr [r11 + vsync_default_hz_offset]
     a.raw(b"\x41\x8b\x83" + struct.pack("<i", profile.vsync_default_hz_offset))
+    # cmp eax, 24 ; jb .ts_done
+    a.raw(b"\x83\xf8\x18")
+    a._emit_rel8(b"\x72", "ts_done")
+    a.label("ts_store")
     # mov dword ptr [r8 + 0x20], eax
     a.raw(b"\x41\x89\x40\x20")
     a.label("ts_done")
     a.ret()
+
+    if autofit_hz:
+        # ------------------------------------------------------------------
+        # Hook 8: hook_fill_target_mode (de9160ea FillTargetMode Autofit high-Hz)
+        # Entry jump target from FillTargetMode prologue (replaces 6B:
+        #   mov [rsp+8], rbx; push rbp).
+        # When live host Hz reg 85 is active (eax in [24..240]), sets
+        # target mode refreshMHz = liveHz * 1000 so both 60Hz and 75Hz/120Hz
+        # boots track live host switches; when reg 85 == 0, preserves legacy
+        # 60000 -> devExt->vsyncDefaultHz * 1000 upgrade whenever > 60 Hz.
+        # ------------------------------------------------------------------
+        a.align(16)
+        a.label("hook_fill_target_mode")
+        a.sub_rsp_imm8(0x28)
+        a.call("helper_sync_host_hz")
+        a.add_rsp_imm8(0x28)
+        a.raw(b"\x83\xf8\x18")
+        a._emit_rel8(b"\x73", "ftm_apply")
+        # Fallback when reg 85 is 0:
+        # cmp dword ptr [rsp + 0x28], 60000 ; jne .ftm_orig
+        a.raw(b"\x81\x7c\x24\x28" + struct.pack("<I", 60000))
+        a.jne_short("ftm_orig")
+        # cmp dword ptr [rcx + vsync_default_hz_offset], 60 ; jbe .ftm_orig
+        a.raw(b"\x83\xb9" + struct.pack("<i", profile.vsync_default_hz_offset) + b"\x3c")
+        a.jbe_short("ftm_orig")
+        # mov eax, dword ptr [rcx + vsync_default_hz_offset]
+        a.raw(b"\x8b\x81" + struct.pack("<i", profile.vsync_default_hz_offset))
+        a.label("ftm_apply")
+        # imul eax, eax, 1000
+        a.raw(b"\x69\xc0" + struct.pack("<I", 1000))
+        # mov dword ptr [rsp + 0x28], eax
+        a.raw(b"\x89\x44\x24\x28")
+        a.label("ftm_orig")
+        a.raw(b"\x48\x89\x5c\x24\x08\x55")
+        a.jmp(profile.va_fill_target_mode + 6)
+
+    # ------------------------------------------------------------------
+    # Hook 9: hook_rec_vidpn_hz (DxgkDdiRecommendFunctionalVidPn prologue)
+    # Entry jump replacing 5B `mov qword ptr [rsp+0x18], rbx` (rcx=devExt).
+    # Refreshes devExt->vsyncDefaultHz, vsyncMaxHz, and mode tables from reg 85.
+    # ------------------------------------------------------------------
+    a.align(16)
+    a.label("hook_rec_vidpn_hz")
+    a.sub_rsp_imm8(0x28)
+    a.call("helper_sync_host_hz")
+    a.add_rsp_imm8(0x28)
+    a.raw(b"\x48\x89\x5c\x24\x18")
+    a.jmp(profile.va_rec_vidpn + 5)
+
+    # ------------------------------------------------------------------
+    # Hook 10: hook_enum_vidpn_hz (DxgkDdiEnumVidPnCofuncModality prologue)
+    # Entry jump replacing 5B `mov qword ptr [rsp+0x18], rbx` (rcx=devExt).
+    # Refreshes devExt->vsyncDefaultHz, vsyncMaxHz, and mode tables from reg 85.
+    # ------------------------------------------------------------------
+    a.align(16)
+    a.label("hook_enum_vidpn_hz")
+    a.sub_rsp_imm8(0x28)
+    a.call("helper_sync_host_hz")
+    a.add_rsp_imm8(0x28)
+    a.raw(b"\x48\x89\x5c\x24\x18")
+    a.jmp(profile.va_enum_vidpn + 5)
+
+    # ------------------------------------------------------------------
+    # Hook 12: hook_rec_mon_modes_hz (AddAllModesToMonitorSourceModeSet prologue)
+    # Called by DxgkDdiRecommendMonitorModes & DxgkDdiRecommendFunctionalVidPn.
+    # Entry jump replacing 5B `mov qword ptr [rsp+0x10], rbx` (rcx=devExt).
+    # Refreshes devExt->vsyncDefaultHz, vsyncMaxHz, g_modeTable, g_customModes.
+    # ------------------------------------------------------------------
+    a.align(16)
+    a.label("hook_rec_mon_modes_hz")
+    a.sub_rsp_imm8(0x28)
+    a.call("helper_sync_host_hz")
+    a.add_rsp_imm8(0x28)
+    a.raw(b"\x48\x89\x5c\x24\x10")
+    a.jmp(profile.va_rec_mon_modes + 5)
+
+    if profile.va_query_adapter_hz is not None:
+        # ------------------------------------------------------------------
+        # Hook 11: hook_query_adapter_hz (DxgkDdiQueryAdapterInfo live Hz)
+        # Replaces 9B `mov eax, [rbx+vsyncDefaultHz]; mov [rdi+0x48], eax`.
+        # Updates devExt->vsyncDefaultHz & vsyncMaxHz before filling outbuf.
+        # ------------------------------------------------------------------
+        a.align(16)
+        a.label("hook_query_adapter_hz")
+        a.raw(b"\x51\x48\x83\xec\x20")  # push rcx; sub rsp, 0x20
+        a.mov_rcx_rbx()
+        a.call("helper_sync_host_hz")
+        a.add_rsp_imm8(0x20)
+        a.raw(b"\x59")  # pop rcx
+        a.raw(b"\x8b\x83" + struct.pack("<i", profile.vsync_default_hz_offset))
+        a.raw(b"\x89\x47\x48")
+        a.ret()
 
     # Read-only config key string inside .hvsync
     a.align(16)
@@ -708,9 +981,9 @@ def build_hvsync_sections(
     a.raw(CFG_KEY)
 
     code_bytes, labels = a.finalize()
-    if len(code_bytes) > 0x200:
-        raise RuntimeError(f".hvsync code size {len(code_bytes):#x} exceeds 0x200")
-    code_sec = code_bytes.ljust(0x200, b"\x00")
+    if len(code_bytes) > 0x800:
+        raise RuntimeError(f".hvsync code size {len(code_bytes):#x} exceeds 0x800")
+    code_sec = code_bytes.ljust(0x800, b"\x00")
 
     # .hvsdat: [supported=0, wanted=0, irqCount=0, magic="WHSV"]
     data_sec = struct.pack("<IIII", 0, 0, 0, PATCH_MAGIC).ljust(0x200, b"\x00")
@@ -909,13 +1182,38 @@ def inspect_binary(path: Path) -> int:
     try:
         pe = PE64(raw)
         if pe.has_section(".hvsync") and pe.has_section(".hvsdat"):
+            hvsync = [s for s in pe.sections if s["name"] == ".hvsync"][0]
             hvsdat = [s for s in pe.sections if s["name"] == ".hvsdat"][0]
             magic = struct.unpack_from("<I", raw, int(hvsdat["raw"]) + 0x0C)[0]
             cs_ok = pe.checksum == compute_pe_checksum(raw, pe.checksum_off)
             sec_off, sec_sz = pe.get_security_dir()
+            hvs_start = pe.image_base + int(hvsync["rva"])
+            hvs_end = hvs_start + int(hvsync["vsize"])
+            ftm_status = "unknown"
+            live_hz_status = "unknown"
+            for p in PROFILES:
+                try:
+                    foff = pe.va_to_file_offset(p.va_fill_target_mode)
+                    if raw[foff] == 0xE9:
+                        rel = struct.unpack_from("<i", raw, foff + 1)[0]
+                        dst = p.va_fill_target_mode + 5 + rel
+                        if hvs_start <= dst < hvs_end:
+                            ftm_status = f"FillTargetMode HOOKED [{p.id}]"
+                            ev_off = pe.va_to_file_offset(p.va_enum_vidpn)
+                            live_hz_status = (
+                                "LiveHzSync=ON"
+                                if raw[ev_off] == 0xE9
+                                else "LiveHzSync=OFF"
+                            )
+                            break
+                    elif raw[foff : foff + 6] == bytes.fromhex("48 89 5c 24 08 55"):
+                        ftm_status = f"FillTargetMode stock [{p.id}]"
+                except ValueError:
+                    continue
             print(
                 f"Status  : ALREADY PATCHED (magic={magic:#x}, "
-                f"checksum_ok={cs_ok}, signed={sec_sz > 0})"
+                f"checksum_ok={cs_ok}, signed={sec_sz > 0}, "
+                f"{ftm_status}, {live_hz_status})"
             )
             return 0
     except Exception as exc:
@@ -929,7 +1227,9 @@ def inspect_binary(path: Path) -> int:
     return 1
 
 
-def patch_driver(input_path: Path, output_path: Path) -> Tuple[DriverProfile, Dict[str, int]]:
+def patch_driver(
+    input_path: Path, output_path: Path, autofit_hz: bool = True
+) -> Tuple[DriverProfile, Dict[str, int]]:
     raw = input_path.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()
 
@@ -956,8 +1256,13 @@ def patch_driver(input_path: Path, output_path: Path) -> Tuple[DriverProfile, Di
         )
 
     # Verify original bytes at every patch site BEFORE modifying anything
+    active_sites = [
+        site
+        for site in profile.sites
+        if autofit_hz or site.hook_symbol != "hook_fill_target_mode"
+    ]
     site_file_offsets: List[Tuple[PatchSite, int]] = []
-    for site in profile.sites:
+    for site in active_sites:
         foff = pe.va_to_file_offset(site.va)
         actual = bytes(pe.buf[foff : foff + len(site.expected)])
         if actual != site.expected:
@@ -979,11 +1284,13 @@ def patch_driver(input_path: Path, output_path: Path) -> Tuple[DriverProfile, Di
 
     # Reserve virtual addresses for .hvsync (RX) and .hvsdat (RW)
     code_rva = align_up(pe.size_of_image, pe.sec_align)
-    data_rva = code_rva + align_up(0x200, pe.sec_align)
+    data_rva = code_rva + align_up(0x800, pe.sec_align)
     code_va = pe.image_base + code_rva
     data_va = pe.image_base + data_rva
 
-    code_sec, data_sec, labels = build_hvsync_sections(profile, code_va, data_va)
+    code_sec, data_sec, labels = build_hvsync_sections(
+        profile, code_va, data_va, autofit_hz=autofit_hz
+    )
 
     actual_code_rva, code_raw = pe.append_section(
         ".hvsync", code_sec, len(code_sec), SEC_CHARS_RX_NP
@@ -993,11 +1300,12 @@ def patch_driver(input_path: Path, output_path: Path) -> Tuple[DriverProfile, Di
     )
     assert actual_code_rva == code_rva and actual_data_rva == data_rva
 
-    # Apply direct rel32 `call <hook>` + trailing NOPs at each verified site
+    # Apply direct rel32 `call <hook>` / `jmp <hook>` + trailing NOPs at each verified site
     for site, foff in site_file_offsets:
         hook_va = labels[site.hook_symbol]
         disp = hook_va - (site.va + 5)
-        patch = b"\xe8" + struct.pack("<i", disp) + (b"\x90" * site.pad_nops)
+        opcode = b"\xe9" if site.is_jmp else b"\xe8"
+        patch = opcode + struct.pack("<i", disp) + (b"\x90" * site.pad_nops)
         assert len(patch) == len(site.expected), f"Patch length mismatch for {site.name}"
         pe.buf[foff : foff + len(patch)] = patch
 
@@ -1018,7 +1326,15 @@ def patch_driver(input_path: Path, output_path: Path) -> Tuple[DriverProfile, Di
     print(f"     Output  : {output_path} ({len(out_bytes)} B, sha256={out_sha[:16]}...)")
     print(f"     .hvsync : VA={code_va:#x} RVA={code_rva:#x} Raw={code_raw:#x} Chars={SEC_CHARS_RX_NP:#x}")
     print(f"     .hvsdat : VA={data_va:#x} RVA={data_rva:#x} Raw={data_raw:#x} Chars={SEC_CHARS_RW_NP:#x}")
-    print(f"     Hooks   : " + ", ".join(f"{k}={v:#x}" for k, v in labels.items() if k.startswith("hook_")))
+    print(
+        f"     Hooks   : "
+        + ", ".join(
+            f"{k}={v:#x}"
+            for k, v in labels.items()
+            if k.startswith("hook_") or k.startswith("helper_")
+        )
+    )
+    print(f"     Autofit : {'HOOKED' if autofit_hz else 'disabled'} (FillTargetMode)")
     print(f"     CheckSum: {new_cs:#x} (verified)")
     return profile, labels
 
@@ -1132,6 +1448,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--sign-hash", choices=("sha256", "sha1"), default="sha256",
         help="Authenticode digest algorithm for --self-sign-dir (default: sha256; use sha1 for unpatched Win7 RTM)",
     )
+    ap.add_argument(
+        "--no-autofit-hz", action="store_true",
+        help="Disable FillTargetMode Autofit dynamic 60->high-Hz upgrade hook",
+    )
     args = ap.parse_args(argv)
 
     if not args.input.is_file():
@@ -1146,7 +1466,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         out_path = args.input.with_name(args.input.stem + ".hwvsync" + args.input.suffix)
 
     try:
-        patch_driver(args.input, out_path)
+        patch_driver(args.input, out_path, autofit_hz=not args.no_autofit_hz)
         if args.self_sign_dir is not None:
             self_sign_driver(out_path, args.self_sign_dir, hash_alg=args.sign_hash)
         else:

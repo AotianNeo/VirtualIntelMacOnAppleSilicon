@@ -35,6 +35,7 @@
 #include "hw/i386/vmport.h"
 #include "hw/i386/vmport-vmvga.h"
 #include "hw/i386/vmport_hgfs.h"
+#include "ui/console.h"
 #include "target/i386/cpu.h"
 
 #ifndef QEMU_VERSION_MAJOR
@@ -283,8 +284,14 @@ struct VMPortState {
     bool guest_can_resolution_set;
     bool pending_res_active;
     bool pending_res_fallback;
+    bool pending_res_restore;
     uint32_t pending_res_w;
     uint32_t pending_res_h;
+    uint32_t pending_res_restore_w;
+    uint32_t pending_res_restore_h;
+    uint32_t pending_res_nudge_w;
+    uint32_t pending_res_nudge_h;
+    int64_t pending_res_nudge_until_us;
     uint32_t last_sent_res_w;
     uint32_t last_sent_res_h;
     uint32_t pending_res_retry_w;
@@ -551,9 +558,64 @@ void vmport_tclo_request_resolution(uint32_t width, uint32_t height)
     port_state->pending_res_h = height;
     port_state->pending_res_active = true;
     port_state->pending_res_fallback = false;
+    port_state->pending_res_restore = false;
+    port_state->pending_res_nudge_w = 0;
+    port_state->pending_res_nudge_h = 0;
+    port_state->pending_res_nudge_until_us = 0;
     port_state->pending_res_retry_w = width;
     port_state->pending_res_retry_h = height;
     port_state->pending_res_retry_left = 2;
+}
+
+void vmport_tclo_request_hz_sync(uint32_t width, uint32_t height)
+{
+    uint32_t nudge_w;
+
+    if (port_state == NULL) {
+        return;
+    }
+    if (port_state->pending_res_restore &&
+        port_state->pending_res_restore_w >= 640 &&
+        port_state->pending_res_restore_h >= 480) {
+        width = port_state->pending_res_restore_w;
+        height = port_state->pending_res_restore_h;
+    }
+    if (width < 640 || height < 480) {
+        return;
+    }
+    /* VMwareResolutionSet.exe skips DisplayTopology_Set when (x,y,w,h) equals
+     * the current desktop rectangle. Briefly step +/-8 px and immediately restore
+     * on OK so Windows CCD/WDDM re-evaluates FillTargetMode at the new host Hz. */
+    nudge_w = width > 648 ? (width - 8) : (width + 8);
+    nudge_w &= ~7u;
+    if (nudge_w == width) {
+        nudge_w = width + 8;
+    }
+    port_state->pending_res_w = nudge_w;
+    port_state->pending_res_h = height;
+    port_state->pending_res_active = true;
+    port_state->pending_res_fallback = false;
+    port_state->pending_res_restore = true;
+    port_state->pending_res_restore_w = width;
+    port_state->pending_res_restore_h = height;
+    port_state->pending_res_nudge_w = nudge_w;
+    port_state->pending_res_nudge_h = height;
+    port_state->pending_res_nudge_until_us = g_get_monotonic_time() + 2000000LL;
+    port_state->pending_res_retry_w = width;
+    port_state->pending_res_retry_h = height;
+    port_state->pending_res_retry_left = 2;
+}
+
+bool vmport_tclo_is_hz_nudge_size(uint32_t width, uint32_t height)
+{
+    if (port_state == NULL || port_state->pending_res_nudge_w == 0) {
+        return false;
+    }
+    if (g_get_monotonic_time() > port_state->pending_res_nudge_until_us) {
+        return false;
+    }
+    return port_state->pending_res_nudge_w == width &&
+           port_state->pending_res_nudge_h == height;
 }
 
 void vmport_tclo_queue(const char *command)
@@ -805,6 +867,12 @@ static void vmport_guestrpc_reset_runtime(VMPortState *s)
     s->guest_can_resolution_set = false;
     s->pending_res_active = false;
     s->pending_res_fallback = false;
+    s->pending_res_restore = false;
+    s->pending_res_restore_w = 0;
+    s->pending_res_restore_h = 0;
+    s->pending_res_nudge_w = 0;
+    s->pending_res_nudge_h = 0;
+    s->pending_res_nudge_until_us = 0;
     s->last_sent_res_w = 0;
     s->last_sent_res_h = 0;
     s->pending_res_retry_w = 0;
@@ -2133,6 +2201,31 @@ static void vmport_guestrpc_finish_request(VMPortState *s,
             } else if (channel->state.tclo_last_was_res &&
                        g_str_has_prefix(request, "OK")) {
                 s->pending_res_retry_left = 0;
+                if (s->pending_res_restore && !s->pending_res_active &&
+                    s->pending_res_restore_w > 0 &&
+                    s->pending_res_restore_h > 0) {
+                    s->pending_res_w = s->pending_res_restore_w;
+                    s->pending_res_h = s->pending_res_restore_h;
+                    s->pending_res_active = true;
+                    s->pending_res_fallback = false;
+                    s->pending_res_restore = false;
+                }
+            } else if (channel->state.tclo_last_was_res &&
+                       !g_str_has_prefix(request, "OK")) {
+                uint32_t cur_w = 0, cur_h = 0;
+                if (s->pending_res_restore && !s->pending_res_active &&
+                    s->pending_res_restore_w > 0 &&
+                    s->pending_res_restore_h > 0 &&
+                    s->screen_size_func &&
+                    s->screen_size_func(s->screen_size_opaque, &cur_w, &cur_h) &&
+                    (cur_w != s->pending_res_restore_w ||
+                     cur_h != s->pending_res_restore_h)) {
+                    s->pending_res_w = s->pending_res_restore_w;
+                    s->pending_res_h = s->pending_res_restore_h;
+                    s->pending_res_active = true;
+                    s->pending_res_fallback = false;
+                }
+                s->pending_res_restore = false;
             }
             channel->state.tclo_last_was_topo = false;
             channel->state.tclo_last_was_res = false;
@@ -3276,15 +3369,22 @@ uint32_t vmport_runtime_get_host_refresh_hz(void)
 
 uint32_t vmport_runtime_get_effective_vsync_hz(void)
 {
-    uint32_t hz = qatomic_read(&vmport_host_refresh_hz);
+    /* Pass through the host display's detected nominal refresh rate verbatim
+     * (e.g. 60 Hz, 75 Hz, 120 Hz, 144 Hz); VMVGA_VSYNC_HZ overrides at callers. */
+    return qatomic_read(&vmport_host_refresh_hz);
+}
 
-    /* Non-60Hz-harmonic intermediate refresh rates (e.g. 75 Hz displays) cause
-     * 60 fps DWM/video compositing to drop into half-rate (~34-43 fps) beat
-     * stalls; keep 60 Hz and high-Hz >= 120 Hz untouched. */
-    if (hz > 60 && hz < 120 && (hz % 60) != 0) {
-        return 60;
+void qmp_x_vmport_set_host_refresh_hz(uint32_t hz, Error **errp)
+{
+    uint32_t old_hz;
+
+    if (hz < 24 || hz > 240) {
+        error_setg(errp, "Invalid refresh rate %u (expected 24..240 Hz)", hz);
+        return;
     }
-    return hz;
+    old_hz = qatomic_read(&vmport_host_refresh_hz);
+    qatomic_set(&vmport_host_refresh_hz, hz);
+    qemu_host_vsync_notify_refresh_change(hz, old_hz, true);
 }
 
 void qmp_x_vmport_hgfs_add(const char *name,

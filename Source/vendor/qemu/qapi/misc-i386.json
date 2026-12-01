@@ -771,3 +771,21 @@
 { 'command': 'x-vmport-hgfs-enable',
   'data': { 'enabled': 'bool' },
   'features': [ 'unstable' ] }
+
+##
+# @x-vmport-set-host-refresh-hz:
+#     Override or simulate a host display refresh rate change at
+#     runtime and notify the SVGA/vmport live display-Hz auto-adapt
+#     pipeline.
+#
+# @hz: Refresh rate in Hz (24..240).
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.0
+##
+{ 'command': 'x-vmport-set-host-refresh-hz',
+  'data': { 'hz': 'uint32' },
+  'features': [ 'unstable' ] }

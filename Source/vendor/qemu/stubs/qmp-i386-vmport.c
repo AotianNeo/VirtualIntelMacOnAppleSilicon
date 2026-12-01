@@ -142,3 +142,27 @@ uint32_t vmport_runtime_get_host_refresh_hz(void)
 {
     return 0;
 }
+
+uint32_t vmport_runtime_get_effective_vsync_hz(void)
+{
+    return 0;
+}
+
+void vmport_tclo_request_hz_sync(uint32_t width, uint32_t height)
+{
+    (void)width;
+    (void)height;
+}
+
+bool vmport_tclo_is_hz_nudge_size(uint32_t width, uint32_t height)
+{
+    (void)width;
+    (void)height;
+    return false;
+}
+
+void qmp_x_vmport_set_host_refresh_hz(uint32_t hz, Error **errp)
+{
+    (void)hz;
+    error_setg(errp, "VMPort is not available");
+}

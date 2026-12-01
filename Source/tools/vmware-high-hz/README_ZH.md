@@ -36,6 +36,7 @@
    - 基于 32 字节唯一机器码特征精准匹配 `vm3dmp.sys` `9.17.11.4`、`9.17.11.5` 及后续 `9.17.11.x`；
    - 修复 **`cmovbe` -> `cmova`** 与 **`jle` -> `jge`** 彻底根除忙等；
    - 追加严格 **W^X 非分页节** `.hvsync` (`0x68000020`, RX) + `.hvsdat` (`0xc8000040`, RW)，采用 **`EX_TIMER_HIGH_RESOLUTION`**（经 PE `GuardCFDispatch` 合法调用 `ExAllocateTimer` / `ExSetTimer`，100% 兼容 kCFG/ASLR）+ `2.5 ms` 精密微调尾部的混合等待方案——即使在 Windows 默认 `15.625 ms` 空闲时钟节拍下也能稳跑 **~120 Hz / ~144 Hz** 且 CPU 暴降（在无 `ExAllocateTimer` 的旧版系统上自动回退 `KeWaitForSingleObject`）；
+   - 在 `vm3dmp.sys` 的 `FillTargetMode` 入口注入轻量内核钩子，将 VMware 窗口自适应（Autofit Guest）动态生成的 `60000 mHz (60 Hz)` 分辨率直接在驱动源头提升至 `vsyncDefaultHz * 1000`（如 `120 Hz`），**无需后台监听进程、无需修改任何用户态 DLL**，拖动窗口即可直接自适应为高刷分辨率（可用 `--no-autofit-hz` 关闭）；
    - 默认解锁 `g_isWin8OrHigher` 系统版本门控（`je -> nop nop`，可用 `--no-unlock-win7` 关闭），支持在 Win7/8 运行 `9.17.11.x` 时启用 `vsyncThread`；
    - 自动剥离旧签名、重算并校验 Windows PE `CheckSum`，支持 `--check`、`--in-place`、`--restore` 及 `--self-sign-dir`（`openssl` + `osslsigncode` 一键自签）。
 3. **`set-mode`** *（在 Windows 客户机内运行）*：直接通过 `D3DKMTEscape(cmd=6)`（`refreshMHz = hz * 1000`、`bpp = 32`）向 `vm3dmp.sys` 注册并应用任意自定义 `宽×高@Hz` 模式。

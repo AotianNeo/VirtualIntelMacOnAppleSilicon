@@ -227,8 +227,9 @@ enum {
    SVGA_REG_IRQ_STATUS = 82,
    SVGA_REG_DIRTY_TRACKING = 83,
    SVGA_REG_FENCE_GOAL = 84,
+   SVGA_REG_HOST_VSYNC_HZ = 85,     /* Read-only current host display Hz */
 
-   SVGA_REG_TOP = 85,               /* Must be 1 more than the last register */
+   SVGA_REG_TOP = 86,               /* Must be 1 more than the last register */
 
    SVGA_PALETTE_BASE = 1024,        /* Base of SVGA color map */
    /* Next 768 (== 256*3) registers exist for colormap */

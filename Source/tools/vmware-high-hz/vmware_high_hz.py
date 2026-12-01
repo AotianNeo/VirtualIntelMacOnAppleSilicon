@@ -546,6 +546,44 @@ def find_all_occurrences(data: bytes, sub: bytes) -> List[int]:
     return offs
 
 
+def find_fill_target_mode(pe: PE64) -> Optional[Tuple[int, int, bool]]:
+    """
+    Locate FillTargetMode entry and adapter->vsyncDefaultHz offset in vm3dmp.sys.
+    Returns (entry_file_offset, vsync_default_hz_offset, already_patched) or None.
+    """
+    raw = bytes(pe.buf)
+    # Locate vsyncMaxHz offset via `imul eax, [rbx + off], 1000` right after `cmp r14d, 24000`
+    max_hz_sig = bytes.fromhex("41 81 fe c0 5d 00 00 72 0f 69 83")
+    m_off = raw.find(max_hz_sig)
+    if m_off < 0:
+        return None
+    vsync_max_off = struct.unpack_from("<I", raw, m_off + len(max_hz_sig))[0]
+    vsync_def_off = vsync_max_off - 4
+
+    # Verify vsync_def_off is actually multiplied by 1000 (`e8 03 00 00`) somewhere in .text
+    def_check = struct.pack("<I", vsync_def_off) + b"\xe8\x03\x00\x00"
+    if raw.find(def_check) < 0:
+        return None
+
+    # Locate FillTargetMode by unique prologue + 0x10624dd3 (/1000 magic)
+    pro_stock = bytes.fromhex("48 89 5c 24 08 55 56 57 48 83 ec 60")
+    pro_tail = bytes.fromhex("56 57 48 83 ec 60")
+    magic = bytes.fromhex("b8 d3 4d 62 10")
+
+    for off in find_all_occurrences(raw, pro_tail):
+        if off < 6:
+            continue
+        entry = off - 6
+        if raw.find(magic, entry, entry + 0x90) < 0:
+            continue
+        head = raw[entry : entry + 6]
+        if head == pro_stock[:6]:
+            return (entry, vsync_def_off, False)
+        if head[0] == 0xE9 and head[5] == 0x90:
+            return (entry, vsync_def_off, True)
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Subcommand 1: `vmx`
 # ---------------------------------------------------------------------------
@@ -787,6 +825,10 @@ def cmd_patch_driver(args: argparse.Namespace) -> int:
             if gate_info:
                 gva = pe.file_offset_to_va(gate_info[0])
                 print(f"Win7 gate  : {'UNLOCKED (nop nop)' if gate_info[1] else 'LOCKED (je +0x15)'} @ VA {gva:#x}")
+            ftm = find_fill_target_mode(pe)
+            if ftm:
+                fva = pe.file_offset_to_va(ftm[0])
+                print(f"Autofit Hz : {'PATCHED' if ftm[2] else 'STOCK (60Hz cap)'} @ VA {fva:#x} (vsyncDefaultHz=+{ftm[1]:#x})")
             return 0
         if known and not known["has_vsync_thread"]:
             print("vsyncThread: NOT PRESENT in WDDM 1.1 (9.17.6.5) — no busy-spin bug.")
@@ -872,6 +914,38 @@ def cmd_patch_driver(args: argparse.Namespace) -> int:
             f"(patched KeWait call @ VA {kewait_call_va:#x}, kCFG={'yes' if guard_cf else 'no'})"
         )
 
+    # 5. Upgrade Autofit dynamic 60000 mHz modes to vsyncDefaultHz * 1000 inside FillTargetMode
+    autofit_msg = "disabled (--no-autofit-hz)"
+    if not args.no_autofit_hz:
+        ftm = find_fill_target_mode(pe)
+        if ftm is not None and not ftm[2] and pe.has_section(".hvsync"):
+            ftm_off, def_off, _ = ftm
+            ftm_va = pe.file_offset_to_va(ftm_off)
+            assert ftm_va is not None
+            hv = [s for s in pe.sections if s["name"] == ".hvsync"][0]
+            hv_raw, hv_va = hv["raw"], pe.image_base + hv["rva"]
+            end_nz = hv["rsize"] - 1
+            while end_nz > 0 and pe.buf[hv_raw + end_nz] == 0:
+                end_nz -= 1
+            cur_in_sec = align_up(end_nz + 1, 16)
+            stub_va = hv_va + cur_in_sec
+            stub_raw = hv_raw + cur_in_sec
+            stub = bytearray()
+            stub += bytes.fromhex("81 7c 24 28 60 ea 00 00")                      # cmp dword ptr [rsp+0x28], 60000
+            stub += bytes.fromhex("75 17")                                        # jne +0x17
+            stub += b"\x83\xb9" + struct.pack("<I", def_off) + b"\x3c"            # cmp dword ptr [rcx+def_off], 60
+            stub += bytes.fromhex("76 0e")                                        # jbe +0x0e
+            stub += b"\x69\x81" + struct.pack("<I", def_off) + b"\xe8\x03\x00\x00"  # imul eax, [rcx+def_off], 1000
+            stub += bytes.fromhex("89 44 24 28")                                  # mov [rsp+0x28], eax
+            stub += bytes.fromhex("48 89 5c 24 08 55")                            # original 6 bytes
+            stub += b"\xe9" + struct.pack("<i", (ftm_va + 6) - (stub_va + len(stub) + 5))
+            if cur_in_sec + len(stub) <= hv["rsize"]:
+                pe.buf[stub_raw : stub_raw + len(stub)] = stub
+                pe.buf[ftm_off : ftm_off + 6] = b"\xe9" + struct.pack("<i", stub_va - (ftm_va + 5)) + b"\x90"
+                autofit_msg = f"FillTargetMode 60Hz->vsyncDefaultHz @ VA {stub_va:#x} (entry {ftm_va:#x})"
+        elif ftm is None:
+            autofit_msg = "FillTargetMode signature not found (skipped)"
+
     new_cs = pe.update_checksum()
     verify_cs = compute_pe_checksum(bytes(pe.buf), pe.checksum_off)
     if new_cs != verify_cs:
@@ -896,6 +970,7 @@ def cmd_patch_driver(args: argparse.Namespace) -> int:
     print(f"     Fix #1    : cmovbe -> cmova @ VA {sig_va + 9:#x} (file {sig_off + 9:#x})")
     print(f"     Fix #2    : jle    -> jge   @ VA {sig_va + 30:#x} (file {sig_off + 30:#x})")
     print(f"     High-Res  : {highres_msg}")
+    print(f"     Autofit Hz: {autofit_msg}")
     print(f"     Win7 gate : {gate_msg}")
     print(f"     Old sig   : {'stripped' if stripped else 'none'} | CheckSum={new_cs:#x} (verified)")
 
@@ -1157,6 +1232,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_drv.add_argument(
         "--no-unlock-win7", action="store_true",
         help="Do not NOP the Win7/8 OS version gate for svga.wddm.vsyncThread",
+    )
+    p_drv.add_argument(
+        "--no-autofit-hz", action="store_true",
+        help="Do not hook FillTargetMode to upgrade Autofit 60Hz dynamic modes to vsyncDefaultHz",
     )
     p_drv.add_argument(
         "--self-sign-dir", type=Path, default=None,

@@ -1724,6 +1724,9 @@ static QemuHostVsyncCb qemu_host_vsync_cb;
 static void *qemu_host_vsync_opaque;
 static QemuHostVsyncArmFn qemu_host_vsync_arm_fn;
 static bool qemu_host_vsync_armed;
+static uint32_t qemu_host_vsync_source_hz;
+static QemuHostVsyncRefreshCb qemu_host_vsync_refresh_cb;
+static void *qemu_host_vsync_refresh_opaque;
 
 void qemu_host_vsync_register_consumer(QemuHostVsyncCb cb, void *opaque)
 {
@@ -1772,4 +1775,38 @@ void qemu_host_vsync_notify(void)
         qemu_host_vsync_cb(qemu_host_vsync_opaque);
     }
     qemu_spin_unlock(&qemu_host_vsync_spin);
+}
+
+void qemu_host_vsync_set_source_hz(uint32_t hz)
+{
+    qatomic_set(&qemu_host_vsync_source_hz, hz);
+}
+
+uint32_t qemu_host_vsync_get_source_hz(void)
+{
+    return qatomic_read(&qemu_host_vsync_source_hz);
+}
+
+void qemu_host_vsync_register_refresh_consumer(QemuHostVsyncRefreshCb cb,
+                                               void *opaque)
+{
+    qemu_spin_lock(&qemu_host_vsync_spin);
+    qemu_host_vsync_refresh_cb = cb;
+    qemu_host_vsync_refresh_opaque = opaque;
+    qemu_spin_unlock(&qemu_host_vsync_spin);
+}
+
+void qemu_host_vsync_notify_refresh_change(uint32_t new_hz, uint32_t old_hz,
+                                           bool immediate)
+{
+    QemuHostVsyncRefreshCb cb;
+    void *opaque;
+
+    qemu_spin_lock(&qemu_host_vsync_spin);
+    cb = qemu_host_vsync_refresh_cb;
+    opaque = qemu_host_vsync_refresh_opaque;
+    qemu_spin_unlock(&qemu_host_vsync_spin);
+    if (cb != NULL) {
+        cb(opaque, new_hz, old_hz, immediate);
+    }
 }
