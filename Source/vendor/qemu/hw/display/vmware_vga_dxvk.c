@@ -69,9 +69,19 @@ struct vmsvga3d_dxvk_perf_s {
 };
 
 #define VMSVGA3D_DXVK_D3D9_VERTEX_DECL_CACHE_LIMIT 256u
-#define VMSVGA3D_DXVK_SHADER_VARIANT_LIMIT 16u
-#define VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT 64u
+#define VMSVGA3D_DXVK_SHADER_VARIANT_LIMIT 256u
+#define VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT 4096u
+#define VMSVGA3D_DXVK_SHADER_VARIANT_KEY_EMPTY UINT32_MAX
+#define VMSVGA3D_DXVK_SHADER_VARIANT_KEY_TOMBSTONE (UINT32_MAX - 1u)
+#define VMSVGA3D_DXVK_SHADER_MAP_TOMBSTONE \
+    ((VMSVGA3DDxvkShader *)(uintptr_t)1)
 #define VMSVGA3D_DXVK_SCREEN_READBACK_RECTS 32u
+
+typedef struct vmsvga3d_dxvk_shader_bucket_s {
+    uint32_t cid;
+    uint32_t shader_id;
+    VMSVGA3DDxvkShader *shader;
+} VMSVGA3DDxvkShaderBucket;
 
 typedef struct vmsvga3d_dxvk_d3d9_vertex_declaration_key_s {
     uint32_t element_count;
@@ -159,8 +169,20 @@ struct vmsvga3d_dxvk_s {
     bool d3d11_bound_ds_valid;
     void *d3d11_bound_rs_state;
     bool d3d11_bound_rs_valid;
+    void *d3d11_bound_shaders[SVGA3D_NUM_SHADERTYPE];
+    bool d3d11_bound_shader_valid[SVGA3D_NUM_SHADERTYPE];
+    void *d3d11_bound_input_layout;
+    bool d3d11_bound_input_layout_valid;
     uint32_t d3d11_bound_topology;
     bool d3d11_bound_topology_valid;
+    void *d3d11_bound_samplers[SVGA3D_NUM_SHADERTYPE][SVGA3D_DX_MAX_SAMPLERS];
+    bool d3d11_bound_sampler_valid[SVGA3D_NUM_SHADERTYPE][SVGA3D_DX_MAX_SAMPLERS];
+    SVGA3dViewport d3d11_bound_viewports[SVGA3D_DX_MAX_VIEWPORTS];
+    uint32_t d3d11_bound_viewport_count;
+    bool d3d11_bound_viewports_valid;
+    SVGASignedRect d3d11_bound_scissor_rects[SVGA3D_DX_MAX_SCISSORRECTS];
+    uint32_t d3d11_bound_scissor_rect_count;
+    bool d3d11_bound_scissor_rects_valid;
     VMSVGA3DDxvkStateCacheStats state_cache_stats;
     void *d3d11_device;
     void *d3d11_device1;
@@ -172,6 +194,10 @@ struct vmsvga3d_dxvk_s {
     VMSVGA3DDxvkQuery *d3d11_queries;
     VMSVGA3DDxvkState *d3d11_states;
     VMSVGA3DDxvkShader *d3d11_shaders;
+    VMSVGA3DDxvkShaderBucket *d3d11_shader_map;
+    uint32_t d3d11_shader_map_cap;
+    uint32_t d3d11_shader_map_count;
+    uint32_t d3d11_shader_map_tombstones;
     uint64_t d3d11_shader_definition_serial;
     VMSVGA3DDxvkStreamOutput *d3d11_stream_outputs;
     VMSVGA3DDxvkInputLayout *d3d11_input_layouts;
@@ -291,26 +317,31 @@ typedef struct vmsvga3d_dxvk_shader_linkage_state_s {
         patch_semantic[VMSVGA3D_D3D10_MAX_SHADER_SIGNATURES];
 } VMSVGA3DDxvkShaderLinkageState;
 
+typedef struct vmsvga3d_dxvk_shader_linkage_entry_s {
+    uint64_t hash;
+    VMSVGA3DDxvkShaderLinkageState state;
+} VMSVGA3DDxvkShaderLinkageEntry;
+
 typedef struct vmsvga3d_dxvk_shader_variant_key_s {
+    uint64_t key_hash;
+    uint32_t stream_output_id;
+    uint32_t linkage_index;
+    VMSVGA3DDxvkShaderVariant *variant;
     VMSVGA3DD3D10PipelineVariantKey key;
-    VMSVGA3DDxvkShaderLinkageState linkage;
 } VMSVGA3DDxvkShaderVariantKey;
 
 /* Native shader variants are keyed by the exact generated DXBC plus the
  * geometry-shader stream-output object used at Create*Shader time.  Linkage
  * inference may generate different DXBC for the same guest shader id, so keep
- * a few compiled variants instead of destroying the previous one whenever the
+ * compiled variants cached instead of destroying the previous one whenever the
  * selected pipeline changes.
  */
 struct vmsvga3d_dxvk_shader_variant_s {
     void *shader;
     uint8_t *bytecode;
     uint32_t bytecode_size;
+    uint64_t bytecode_hash;
     uint32_t stream_output_id;
-    VMSVGA3DDxvkShaderVariantKey *pipeline_keys;
-    uint32_t pipeline_key_capacity;
-    uint32_t pipeline_key_count;
-    uint32_t pipeline_key_next;
     uint64_t last_used;
     VMSVGA3DDxvkShaderVariant *next;
 };
@@ -335,13 +366,27 @@ struct vmsvga3d_dxvk_shader_s {
     uint32_t stream_output_proxy_id;
     VMSVGA3DDxvkShaderVariant *variants;
     VMSVGA3DDxvkShaderVariant *active_variant;
+    VMSVGA3DDxvkShaderLinkageEntry *linkage_pool;
+    uint32_t linkage_pool_count;
+    uint32_t linkage_pool_capacity;
+    VMSVGA3DDxvkShaderVariantKey *pipeline_keys;
+    uint32_t pipeline_key_capacity;
+    uint32_t pipeline_key_count;
+    uint32_t pipeline_key_next;
+    uint32_t *pipeline_key_buckets;
+    uint32_t pipeline_key_bucket_cap;
+    uint32_t pipeline_key_tombstones;
+    uint32_t active_linkage_index;
+    bool active_linkage_valid;
     uint64_t definition_serial;
     uint64_t variant_serial;
     uint32_t variant_count;
+    VMSVGA3DDxvkShader *prev;
     VMSVGA3DDxvkShader *next;
 };
 
-static void vmsvga3d_dxvk_d3d11_shader_free(VMSVGA3DDxvkShader *shader);
+static void vmsvga3d_dxvk_d3d11_shader_free(VMSVGA3DDxvk *dxvk,
+                                            VMSVGA3DDxvkShader *shader);
 
 /* Stream-output declarations use D3D11 semantic names/indices even though
  * the guest object names output registers.  Cache the resolved declaration
@@ -2620,7 +2665,22 @@ static void vmsvga3d_dxvk_d3d11_binding_cache_reset(
     dxvk->d3d11_bound_ds_valid = false;
     dxvk->d3d11_bound_rs_state = NULL;
     dxvk->d3d11_bound_rs_valid = false;
+    memset(dxvk->d3d11_bound_shaders, 0, sizeof(dxvk->d3d11_bound_shaders));
+    memset(dxvk->d3d11_bound_shader_valid, 0,
+           sizeof(dxvk->d3d11_bound_shader_valid));
+    dxvk->d3d11_bound_input_layout = NULL;
+    dxvk->d3d11_bound_input_layout_valid = false;
     dxvk->d3d11_bound_topology_valid = false;
+    memset(dxvk->d3d11_bound_samplers, 0, sizeof(dxvk->d3d11_bound_samplers));
+    memset(dxvk->d3d11_bound_sampler_valid, 0,
+           sizeof(dxvk->d3d11_bound_sampler_valid));
+    memset(dxvk->d3d11_bound_viewports, 0, sizeof(dxvk->d3d11_bound_viewports));
+    dxvk->d3d11_bound_viewport_count = 0;
+    dxvk->d3d11_bound_viewports_valid = false;
+    memset(dxvk->d3d11_bound_scissor_rects, 0,
+           sizeof(dxvk->d3d11_bound_scissor_rects));
+    dxvk->d3d11_bound_scissor_rect_count = 0;
+    dxvk->d3d11_bound_scissor_rects_valid = false;
 
     memset(dxvk->d3d11_bound_constant_buffers, 0,
            sizeof(dxvk->d3d11_bound_constant_buffers));
@@ -2754,8 +2814,13 @@ static void vmsvga3d_dxvk_guest_objects_purge(VMSVGA3DDxvk *dxvk)
         VMSVGA3DDxvkShader *shader = dxvk->d3d11_shaders;
 
         dxvk->d3d11_shaders = shader->next;
-        vmsvga3d_dxvk_d3d11_shader_free(shader);
+        vmsvga3d_dxvk_d3d11_shader_free(dxvk, shader);
     }
+    g_free(dxvk->d3d11_shader_map);
+    dxvk->d3d11_shader_map = NULL;
+    dxvk->d3d11_shader_map_cap = 0;
+    dxvk->d3d11_shader_map_count = 0;
+    dxvk->d3d11_shader_map_tombstones = 0;
 
     if (dxvk->d3d9_vertex_declarations != NULL) {
         g_hash_table_destroy(dxvk->d3d9_vertex_declarations);
@@ -6814,6 +6879,39 @@ void vmsvga3d_dxvk_d3d11_constant_buffer_context_destroy(
     }
 }
 
+#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+static inline void vmsvga3d_dxvk_d3d11_bound_state_invalidate(
+    VMSVGA3DDxvk *dxvk, const void *native_state)
+{
+    uint32_t stage;
+    uint32_t slot;
+
+    if (dxvk == NULL || native_state == NULL) {
+        return;
+    }
+    if (dxvk->d3d11_bound_blend_state == native_state) {
+        dxvk->d3d11_bound_blend_state = NULL;
+        dxvk->d3d11_bound_blend_valid = false;
+    }
+    if (dxvk->d3d11_bound_ds_state == native_state) {
+        dxvk->d3d11_bound_ds_state = NULL;
+        dxvk->d3d11_bound_ds_valid = false;
+    }
+    if (dxvk->d3d11_bound_rs_state == native_state) {
+        dxvk->d3d11_bound_rs_state = NULL;
+        dxvk->d3d11_bound_rs_valid = false;
+    }
+    for (stage = 0; stage < SVGA3D_NUM_SHADERTYPE; stage++) {
+        for (slot = 0; slot < SVGA3D_DX_MAX_SAMPLERS; slot++) {
+            if (dxvk->d3d11_bound_samplers[stage][slot] == native_state) {
+                dxvk->d3d11_bound_samplers[stage][slot] = NULL;
+                dxvk->d3d11_bound_sampler_valid[stage][slot] = false;
+            }
+        }
+    }
+}
+#endif
+
 static VMSVGA3DDxvkState *vmsvga3d_dxvk_d3d11_state_find(
     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkStateKind kind, uint32_t cid,
     uint32_t state_id, VMSVGA3DDxvkState ***link_out)
@@ -6855,6 +6953,7 @@ static bool vmsvga3d_dxvk_d3d11_state_store(
     if (state != NULL) {
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
         if (state->state != NULL) {
+            vmsvga3d_dxvk_d3d11_bound_state_invalidate(dxvk, state->state);
             vmsvga3d_dxvk_release(state->state, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
         }
 #endif
@@ -6897,18 +6996,7 @@ static bool vmsvga3d_dxvk_d3d11_state_destroy(
 
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     if (state->state != NULL) {
-        if (dxvk->d3d11_bound_blend_state == state->state) {
-            dxvk->d3d11_bound_blend_state = NULL;
-            dxvk->d3d11_bound_blend_valid = false;
-        }
-        if (dxvk->d3d11_bound_ds_state == state->state) {
-            dxvk->d3d11_bound_ds_state = NULL;
-            dxvk->d3d11_bound_ds_valid = false;
-        }
-        if (dxvk->d3d11_bound_rs_state == state->state) {
-            dxvk->d3d11_bound_rs_state = NULL;
-            dxvk->d3d11_bound_rs_valid = false;
-        }
+        vmsvga3d_dxvk_d3d11_bound_state_invalidate(dxvk, state->state);
         vmsvga3d_dxvk_release(state->state, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
     }
 #endif
@@ -7293,6 +7381,7 @@ void vmsvga3d_dxvk_d3d11_state_context_destroy(
         }
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
         if (state->state != NULL) {
+            vmsvga3d_dxvk_d3d11_bound_state_invalidate(dxvk, state->state);
             vmsvga3d_dxvk_release(state->state, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
         }
 #endif
@@ -7808,13 +7897,38 @@ bool vmsvga3d_dxvk_d3d11_set_samplers(
         }
     }
 
+    if (vmsvga3d_dxvk_state_cache_enabled() &&
+        stage_index < SVGA3D_NUM_SHADERTYPE) {
+        bool all_match = true;
+        for (i = 0; i < sampler_count; i++) {
+            uint32_t slot = start_slot + i;
+            if (!dxvk->d3d11_bound_sampler_valid[stage_index][slot] ||
+                dxvk->d3d11_bound_samplers[stage_index][slot] != states[i]) {
+                all_match = false;
+                break;
+            }
+        }
+        if (all_match) {
+            dxvk->state_cache_stats.dx11_hit++;
+            return true;
+        }
+    }
+
     if (!vmsvga3d_dxvk_get_method(
             dxvk->d3d11_context, method,
             &set_samplers, sizeof(set_samplers))) {
         return false;
     }
 
+    dxvk->state_cache_stats.dx11_miss++;
     set_samplers(dxvk->d3d11_context, start_slot, sampler_count, states);
+    if (stage_index < SVGA3D_NUM_SHADERTYPE) {
+        for (i = 0; i < sampler_count; i++) {
+            uint32_t slot = start_slot + i;
+            dxvk->d3d11_bound_samplers[stage_index][slot] = states[i];
+            dxvk->d3d11_bound_sampler_valid[stage_index][slot] = true;
+        }
+    }
 
     return true;
 #else
@@ -7877,8 +7991,25 @@ bool vmsvga3d_dxvk_d3d11_set_viewports(
         return false;
     }
 
+    if (vmsvga3d_dxvk_state_cache_enabled() &&
+        dxvk->d3d11_bound_viewports_valid &&
+        dxvk->d3d11_bound_viewport_count == viewport_count &&
+        (viewport_count == 0 ||
+         memcmp(dxvk->d3d11_bound_viewports, viewports,
+                viewport_count * sizeof(SVGA3dViewport)) == 0)) {
+        dxvk->state_cache_stats.dx11_hit++;
+        return true;
+    }
+
+    dxvk->state_cache_stats.dx11_miss++;
     set_viewports(dxvk->d3d11_context, viewport_count,
                   (const SVGA3dViewport *)viewports);
+    dxvk->d3d11_bound_viewport_count = viewport_count;
+    if (viewport_count != 0) {
+        memcpy(dxvk->d3d11_bound_viewports, viewports,
+               viewport_count * sizeof(SVGA3dViewport));
+    }
+    dxvk->d3d11_bound_viewports_valid = true;
 
     return true;
 #else
@@ -7905,8 +8036,25 @@ bool vmsvga3d_dxvk_d3d11_set_scissor_rects(
         return false;
     }
 
+    if (vmsvga3d_dxvk_state_cache_enabled() &&
+        dxvk->d3d11_bound_scissor_rects_valid &&
+        dxvk->d3d11_bound_scissor_rect_count == rect_count &&
+        (rect_count == 0 ||
+         memcmp(dxvk->d3d11_bound_scissor_rects, rects,
+                rect_count * sizeof(SVGASignedRect)) == 0)) {
+        dxvk->state_cache_stats.dx11_hit++;
+        return true;
+    }
+
+    dxvk->state_cache_stats.dx11_miss++;
     set_rects(dxvk->d3d11_context, rect_count,
               (const SVGASignedRect *)rects);
+    dxvk->d3d11_bound_scissor_rect_count = rect_count;
+    if (rect_count != 0) {
+        memcpy(dxvk->d3d11_bound_scissor_rects, rects,
+               rect_count * sizeof(SVGASignedRect));
+    }
+    dxvk->d3d11_bound_scissor_rects_valid = true;
 
     return true;
 #else
@@ -8561,23 +8709,242 @@ out:
     return success;
 }
 
-static VMSVGA3DDxvkShader *vmsvga3d_dxvk_d3d11_shader_find(
-    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t shader_id,
-    VMSVGA3DDxvkShader ***link_out)
+static uint64_t vmsvga3d_dxvk_hash_u64(uint64_t x)
 {
-    VMSVGA3DDxvkShader **link;
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    x ^= x >> 31;
+    return x;
+}
+
+static uint64_t vmsvga3d_dxvk_hash_bytes(uint64_t seed, const void *data,
+                                         size_t size)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = seed ^ UINT64_C(0xcbf29ce484222325);
+    size_t i = 0;
+
+    while (i + 8u <= size) {
+        uint64_t v;
+        memcpy(&v, p + i, sizeof(v));
+        h = vmsvga3d_dxvk_hash_u64(h ^ v);
+        i += 8u;
+    }
+    while (i < size) {
+        h ^= p[i++];
+        h *= UINT64_C(0x100000001b3);
+    }
+    return vmsvga3d_dxvk_hash_u64(h);
+}
+
+static inline uint32_t vmsvga3d_dxvk_next_pow2_u32(uint32_t v)
+{
+    uint32_t p = 1u;
+
+    while (p < v && p < (1u << 30)) {
+        p <<= 1u;
+    }
+    return p;
+}
+
+static bool vmsvga3d_dxvk_d3d11_shader_map_rehash(VMSVGA3DDxvk *dxvk,
+                                                  uint32_t new_cap)
+{
+    VMSVGA3DDxvkShaderBucket *buckets;
+    uint32_t mask;
+    VMSVGA3DDxvkShader *shader;
+
+    buckets = g_try_new0(VMSVGA3DDxvkShaderBucket, new_cap);
+    if (buckets == NULL) {
+        return false;
+    }
+
+    mask = new_cap - 1u;
+    dxvk->d3d11_shader_map_count = 0;
+    dxvk->d3d11_shader_map_tombstones = 0;
+    for (shader = dxvk->d3d11_shaders; shader != NULL; shader = shader->next) {
+        uint64_t key = ((uint64_t)shader->cid << 32) | shader->shader_id;
+        uint32_t idx = (uint32_t)vmsvga3d_dxvk_hash_u64(key) & mask;
+
+        while (buckets[idx].shader != NULL) {
+            idx = (idx + 1u) & mask;
+        }
+        buckets[idx].cid = shader->cid;
+        buckets[idx].shader_id = shader->shader_id;
+        buckets[idx].shader = shader;
+        dxvk->d3d11_shader_map_count++;
+    }
+
+    g_free(dxvk->d3d11_shader_map);
+    dxvk->d3d11_shader_map = buckets;
+    dxvk->d3d11_shader_map_cap = new_cap;
+    return true;
+}
+
+static bool vmsvga3d_dxvk_d3d11_shader_map_insert(VMSVGA3DDxvk *dxvk,
+                                                  VMSVGA3DDxvkShader *shader)
+{
+    uint32_t mask;
+    uint32_t idx;
+    uint32_t first_tombstone = UINT32_MAX;
+    uint64_t key;
+
+    if (dxvk->d3d11_shader_map_cap == 0) {
+        if (!vmsvga3d_dxvk_d3d11_shader_map_rehash(dxvk, 256u)) {
+            return false;
+        }
+    } else if ((dxvk->d3d11_shader_map_count +
+                dxvk->d3d11_shader_map_tombstones + 1u) * 10u >=
+               dxvk->d3d11_shader_map_cap * 7u) {
+        uint32_t new_cap = dxvk->d3d11_shader_map_count * 2u >=
+                           dxvk->d3d11_shader_map_cap
+                               ? dxvk->d3d11_shader_map_cap * 2u
+                               : dxvk->d3d11_shader_map_cap;
+        if (!vmsvga3d_dxvk_d3d11_shader_map_rehash(dxvk, new_cap)) {
+            return false;
+        }
+    }
+
+    mask = dxvk->d3d11_shader_map_cap - 1u;
+    key = ((uint64_t)shader->cid << 32) | shader->shader_id;
+    idx = (uint32_t)vmsvga3d_dxvk_hash_u64(key) & mask;
+
+    for (;;) {
+        VMSVGA3DDxvkShader *cur = dxvk->d3d11_shader_map[idx].shader;
+
+        if (cur == NULL) {
+            uint32_t dst = first_tombstone != UINT32_MAX ? first_tombstone : idx;
+            if (dst == first_tombstone) {
+                dxvk->d3d11_shader_map_tombstones--;
+            }
+            dxvk->d3d11_shader_map[dst].cid = shader->cid;
+            dxvk->d3d11_shader_map[dst].shader_id = shader->shader_id;
+            dxvk->d3d11_shader_map[dst].shader = shader;
+            dxvk->d3d11_shader_map_count++;
+            return true;
+        }
+        if (cur == VMSVGA3D_DXVK_SHADER_MAP_TOMBSTONE) {
+            if (first_tombstone == UINT32_MAX) {
+                first_tombstone = idx;
+            }
+        } else if (dxvk->d3d11_shader_map[idx].cid == shader->cid &&
+                   dxvk->d3d11_shader_map[idx].shader_id == shader->shader_id) {
+            dxvk->d3d11_shader_map[idx].shader = shader;
+            return true;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static void vmsvga3d_dxvk_d3d11_shader_map_remove(VMSVGA3DDxvk *dxvk,
+                                                  uint32_t cid,
+                                                  uint32_t shader_id)
+{
+    uint32_t mask;
+    uint32_t idx;
+    uint64_t key;
+
+    if (dxvk == NULL || dxvk->d3d11_shader_map == NULL ||
+        dxvk->d3d11_shader_map_cap == 0) {
+        return;
+    }
+
+    mask = dxvk->d3d11_shader_map_cap - 1u;
+    key = ((uint64_t)cid << 32) | shader_id;
+    idx = (uint32_t)vmsvga3d_dxvk_hash_u64(key) & mask;
+
+    for (;;) {
+        VMSVGA3DDxvkShader *cur = dxvk->d3d11_shader_map[idx].shader;
+
+        if (cur == NULL) {
+            return;
+        }
+        if (cur != VMSVGA3D_DXVK_SHADER_MAP_TOMBSTONE &&
+            dxvk->d3d11_shader_map[idx].cid == cid &&
+            dxvk->d3d11_shader_map[idx].shader_id == shader_id) {
+            dxvk->d3d11_shader_map[idx].shader =
+                VMSVGA3D_DXVK_SHADER_MAP_TOMBSTONE;
+            if (dxvk->d3d11_shader_map_count > 0) {
+                dxvk->d3d11_shader_map_count--;
+            }
+            dxvk->d3d11_shader_map_tombstones++;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static void vmsvga3d_dxvk_d3d11_shader_unlink(VMSVGA3DDxvk *dxvk,
+                                              VMSVGA3DDxvkShader *shader)
+{
+    if (dxvk == NULL || shader == NULL) {
+        return;
+    }
+    vmsvga3d_dxvk_d3d11_shader_map_remove(dxvk, shader->cid, shader->shader_id);
+    if (shader->prev != NULL) {
+        shader->prev->next = shader->next;
+    } else if (dxvk->d3d11_shaders == shader) {
+        dxvk->d3d11_shaders = shader->next;
+    }
+    if (shader->next != NULL) {
+        shader->next->prev = shader->prev;
+    }
+    shader->prev = NULL;
+    shader->next = NULL;
+}
+
+static inline void vmsvga3d_dxvk_d3d11_bound_shader_invalidate(
+    VMSVGA3DDxvk *dxvk, uint32_t shader_type, void *native_shader)
+{
+    uint32_t stage;
+
+    if (dxvk == NULL || native_shader == NULL ||
+        shader_type < SVGA3D_SHADERTYPE_MIN ||
+        shader_type >= SVGA3D_SHADERTYPE_MAX) {
+        return;
+    }
+    stage = shader_type - SVGA3D_SHADERTYPE_MIN;
+    if (stage < SVGA3D_NUM_SHADERTYPE &&
+        dxvk->d3d11_bound_shader_valid[stage] &&
+        dxvk->d3d11_bound_shaders[stage] == native_shader) {
+        dxvk->d3d11_bound_shaders[stage] = NULL;
+        dxvk->d3d11_bound_shader_valid[stage] = false;
+    }
+}
+
+static VMSVGA3DDxvkShader *vmsvga3d_dxvk_d3d11_shader_find(
+    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t shader_id)
+{
+    VMSVGA3DDxvkShader *shader;
 
     if (dxvk == NULL) {
         return NULL;
     }
 
-    for (link = &dxvk->d3d11_shaders; *link != NULL; link = &(*link)->next) {
-        VMSVGA3DDxvkShader *shader = *link;
+    if (dxvk->d3d11_shader_map != NULL && dxvk->d3d11_shader_map_cap != 0) {
+        uint32_t mask = dxvk->d3d11_shader_map_cap - 1u;
+        uint64_t key = ((uint64_t)cid << 32) | shader_id;
+        uint32_t idx = (uint32_t)vmsvga3d_dxvk_hash_u64(key) & mask;
 
-        if (shader->cid == cid && shader->shader_id == shader_id) {
-            if (link_out != NULL) {
-                *link_out = link;
+        for (;;) {
+            VMSVGA3DDxvkShader *cur = dxvk->d3d11_shader_map[idx].shader;
+
+            if (cur == NULL) {
+                return NULL;
             }
+            if (cur != VMSVGA3D_DXVK_SHADER_MAP_TOMBSTONE &&
+                dxvk->d3d11_shader_map[idx].cid == cid &&
+                dxvk->d3d11_shader_map[idx].shader_id == shader_id) {
+                return cur;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    for (shader = dxvk->d3d11_shaders; shader != NULL; shader = shader->next) {
+        if (shader->cid == cid && shader->shader_id == shader_id) {
             return shader;
         }
     }
@@ -8586,6 +8953,7 @@ static VMSVGA3DDxvkShader *vmsvga3d_dxvk_d3d11_shader_find(
 }
 
 static void vmsvga3d_dxvk_d3d11_shader_variant_free(
+    VMSVGA3DDxvk *dxvk, uint32_t shader_type,
     VMSVGA3DDxvkShaderVariant *variant)
 {
     if (variant == NULL) {
@@ -8594,11 +8962,15 @@ static void vmsvga3d_dxvk_d3d11_shader_variant_free(
 
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     if (variant->shader != NULL) {
+        vmsvga3d_dxvk_d3d11_bound_shader_invalidate(
+            dxvk, shader_type, variant->shader);
         vmsvga3d_dxvk_release(
             variant->shader, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
     }
+#else
+    (void)dxvk;
+    (void)shader_type;
 #endif
-    g_free(variant->pipeline_keys);
     g_free(variant->bytecode);
     g_free(variant);
 }
@@ -8692,6 +9064,7 @@ static void vmsvga3d_dxvk_d3d11_shader_variant_activate_key(
         shader->bytecode = NULL;
         shader->bytecode_size = 0;
         shader->stream_output_id = SVGA3D_INVALID_ID;
+        shader->active_linkage_valid = false;
         return;
     }
 
@@ -8701,8 +9074,20 @@ static void vmsvga3d_dxvk_d3d11_shader_variant_activate_key(
     shader->bytecode_size = variant->bytecode_size;
     shader->stream_output_id = variant->stream_output_id;
     if (key != NULL && shader->info_valid) {
-        vmsvga3d_dxvk_d3d11_shader_linkage_restore(
-            &shader->info, &key->linkage);
+        if (!shader->active_linkage_valid ||
+            shader->active_linkage_index != key->linkage_index) {
+            if (key->linkage_index < shader->linkage_pool_count) {
+                vmsvga3d_dxvk_d3d11_shader_linkage_restore(
+                    &shader->info,
+                    &shader->linkage_pool[key->linkage_index].state);
+                shader->active_linkage_index = key->linkage_index;
+                shader->active_linkage_valid = true;
+            } else {
+                shader->active_linkage_valid = false;
+            }
+        }
+    } else {
+        shader->active_linkage_valid = false;
     }
 }
 
@@ -8713,7 +9098,7 @@ static void vmsvga3d_dxvk_d3d11_shader_variant_activate(
 }
 
 static void vmsvga3d_dxvk_d3d11_shader_variants_clear(
-    VMSVGA3DDxvkShader *shader)
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkShader *shader)
 {
     VMSVGA3DDxvkShaderVariant *variant;
 
@@ -8725,10 +9110,27 @@ static void vmsvga3d_dxvk_d3d11_shader_variants_clear(
     while (shader->variants != NULL) {
         variant = shader->variants;
         shader->variants = variant->next;
-        vmsvga3d_dxvk_d3d11_shader_variant_free(variant);
+        vmsvga3d_dxvk_d3d11_shader_variant_free(
+            dxvk, shader->shader_type, variant);
     }
     shader->variant_count = 0;
     shader->variant_serial = 0;
+
+    g_free(shader->pipeline_keys);
+    shader->pipeline_keys = NULL;
+    shader->pipeline_key_capacity = 0;
+    shader->pipeline_key_count = 0;
+    shader->pipeline_key_next = 0;
+
+    g_free(shader->pipeline_key_buckets);
+    shader->pipeline_key_buckets = NULL;
+    shader->pipeline_key_bucket_cap = 0;
+    shader->pipeline_key_tombstones = 0;
+
+    g_free(shader->linkage_pool);
+    shader->linkage_pool = NULL;
+    shader->linkage_pool_count = 0;
+    shader->linkage_pool_capacity = 0;
 }
 
 static VMSVGA3DDxvkShaderVariant *
@@ -8737,20 +9139,84 @@ vmsvga3d_dxvk_d3d11_shader_variant_find(
     uint32_t stream_output_id)
 {
     VMSVGA3DDxvkShaderVariant *variant;
+    uint64_t hash;
 
     if (shader == NULL || bytecode == NULL || bytecode_size == 0) {
         return NULL;
     }
 
+    hash = vmsvga3d_dxvk_hash_bytes(UINT64_C(0x517cc1b727220a95),
+                                   bytecode, bytecode_size);
     for (variant = shader->variants; variant != NULL; variant = variant->next) {
         if (variant->stream_output_id == stream_output_id &&
             variant->bytecode_size == bytecode_size &&
+            variant->bytecode_hash == hash &&
             variant->bytecode != NULL &&
             memcmp(variant->bytecode, bytecode, bytecode_size) == 0) {
             return variant;
         }
     }
     return NULL;
+}
+
+static uint64_t vmsvga3d_dxvk_pipeline_variant_key_hash(
+    const VMSVGA3DD3D10PipelineVariantKey *key)
+{
+    uint32_t vs_cnt = MIN(key->vs_input_count,
+                          (uint32_t)VMSVGA3D_D3D10_PIPELINE_VARIANT_MAX_INPUTS);
+    uint32_t ps_cnt = MIN(key->ps_resource_count,
+                          (uint32_t)SVGA3D_DX_MAX_SRVIEWS);
+    uint64_t h;
+
+    h = vmsvga3d_dxvk_hash_bytes(UINT64_C(0x9e3779b97f4a7c15),
+                                key->shader_ids, sizeof(key->shader_ids));
+    h = vmsvga3d_dxvk_hash_bytes(h, key->shader_generations,
+                                sizeof(key->shader_generations));
+    h = vmsvga3d_dxvk_hash_bytes(h, key->ps_output_types,
+                                sizeof(key->ps_output_types));
+    h = vmsvga3d_dxvk_hash_u64(h ^ (((uint64_t)vs_cnt << 32) | ps_cnt));
+    if (vs_cnt != 0) {
+        h = vmsvga3d_dxvk_hash_bytes(h, key->vs_inputs,
+                                    vs_cnt * sizeof(key->vs_inputs[0]));
+    }
+    if (ps_cnt != 0) {
+        h = vmsvga3d_dxvk_hash_bytes(h, key->ps_resources,
+                                    ps_cnt * sizeof(key->ps_resources[0]));
+    }
+    return h;
+}
+
+static inline uint64_t vmsvga3d_dxvk_pipeline_variant_slot_hash(
+    uint64_t key_hash, uint32_t stream_output_id)
+{
+    return key_hash ^
+           ((uint64_t)stream_output_id * UINT64_C(0x9e3779b97f4a7c15));
+}
+
+static void vmsvga3d_dxvk_pipeline_variant_key_copy(
+    VMSVGA3DD3D10PipelineVariantKey *dst,
+    const VMSVGA3DD3D10PipelineVariantKey *src)
+{
+    uint32_t vs_cnt = MIN(src->vs_input_count,
+                          (uint32_t)VMSVGA3D_D3D10_PIPELINE_VARIANT_MAX_INPUTS);
+    uint32_t ps_cnt = MIN(src->ps_resource_count,
+                          (uint32_t)SVGA3D_DX_MAX_SRVIEWS);
+
+    memcpy(dst->shader_ids, src->shader_ids, sizeof(dst->shader_ids));
+    memcpy(dst->shader_generations, src->shader_generations,
+           sizeof(dst->shader_generations));
+    dst->vs_input_count = vs_cnt;
+    if (vs_cnt != 0) {
+        memcpy(dst->vs_inputs, src->vs_inputs,
+               vs_cnt * sizeof(dst->vs_inputs[0]));
+    }
+    dst->ps_resource_count = ps_cnt;
+    if (ps_cnt != 0) {
+        memcpy(dst->ps_resources, src->ps_resources,
+               ps_cnt * sizeof(dst->ps_resources[0]));
+    }
+    memcpy(dst->ps_output_types, src->ps_output_types,
+           sizeof(dst->ps_output_types));
 }
 
 static bool vmsvga3d_dxvk_pipeline_variant_key_equal(
@@ -8782,24 +9248,188 @@ static bool vmsvga3d_dxvk_pipeline_variant_key_equal(
     return true;
 }
 
-static const VMSVGA3DDxvkShaderVariantKey *
-vmsvga3d_dxvk_d3d11_shader_variant_key_find(
-    const VMSVGA3DDxvkShaderVariant *variant,
-    const VMSVGA3DD3D10PipelineVariantKey *key)
+static bool vmsvga3d_dxvk_d3d11_shader_linkage_intern(
+    VMSVGA3DDxvkShader *shader, const VMSVGA3DD3D10ShaderInfo *info,
+    uint32_t *index_out)
 {
+    VMSVGA3DDxvkShaderLinkageState tmp;
+    uint64_t hash;
     uint32_t i;
 
-    if (variant == NULL || key == NULL || variant->pipeline_keys == NULL) {
+    vmsvga3d_dxvk_d3d11_shader_linkage_capture(info, &tmp);
+    hash = vmsvga3d_dxvk_hash_bytes(UINT64_C(0xa0761d6478bd642f),
+                                   &tmp, sizeof(tmp));
+    for (i = 0; i < shader->linkage_pool_count; i++) {
+        if (shader->linkage_pool[i].hash == hash &&
+            memcmp(&shader->linkage_pool[i].state, &tmp, sizeof(tmp)) == 0) {
+            *index_out = i;
+            return true;
+        }
+    }
+
+    if (shader->linkage_pool_count >= shader->linkage_pool_capacity) {
+        uint32_t new_cap = shader->linkage_pool_capacity != 0
+                               ? shader->linkage_pool_capacity * 2u
+                               : 4u;
+        VMSVGA3DDxvkShaderLinkageEntry *grown = g_try_renew(
+            VMSVGA3DDxvkShaderLinkageEntry, shader->linkage_pool, new_cap);
+        if (grown == NULL) {
+            return false;
+        }
+        shader->linkage_pool = grown;
+        shader->linkage_pool_capacity = new_cap;
+    }
+
+    i = shader->linkage_pool_count++;
+    shader->linkage_pool[i].hash = hash;
+    shader->linkage_pool[i].state = tmp;
+    *index_out = i;
+    return true;
+}
+
+static bool vmsvga3d_dxvk_d3d11_shader_key_buckets_rehash(
+    VMSVGA3DDxvkShader *shader, uint32_t new_cap)
+{
+    uint32_t *buckets;
+    uint32_t mask;
+    uint32_t i;
+
+    buckets = g_try_new(uint32_t, new_cap);
+    if (buckets == NULL) {
+        return false;
+    }
+    for (i = 0; i < new_cap; i++) {
+        buckets[i] = VMSVGA3D_DXVK_SHADER_VARIANT_KEY_EMPTY;
+    }
+
+    mask = new_cap - 1u;
+    for (i = 0; i < shader->pipeline_key_count; i++) {
+        const VMSVGA3DDxvkShaderVariantKey *entry = &shader->pipeline_keys[i];
+        uint32_t idx;
+
+        if (entry->variant == NULL) {
+            continue;
+        }
+        idx = (uint32_t)vmsvga3d_dxvk_pipeline_variant_slot_hash(
+                  entry->key_hash, entry->stream_output_id) &
+              mask;
+        while (buckets[idx] != VMSVGA3D_DXVK_SHADER_VARIANT_KEY_EMPTY) {
+            idx = (idx + 1u) & mask;
+        }
+        buckets[idx] = i;
+    }
+
+    g_free(shader->pipeline_key_buckets);
+    shader->pipeline_key_buckets = buckets;
+    shader->pipeline_key_bucket_cap = new_cap;
+    shader->pipeline_key_tombstones = 0;
+    return true;
+}
+
+static void vmsvga3d_dxvk_d3d11_shader_key_buckets_remove_index(
+    VMSVGA3DDxvkShader *shader, uint32_t slot_index)
+{
+    const VMSVGA3DDxvkShaderVariantKey *entry;
+    uint32_t mask;
+    uint32_t idx;
+
+    if (shader->pipeline_key_buckets == NULL ||
+        shader->pipeline_key_bucket_cap == 0 ||
+        slot_index >= shader->pipeline_key_count) {
+        return;
+    }
+
+    entry = &shader->pipeline_keys[slot_index];
+    if (entry->variant == NULL) {
+        return;
+    }
+
+    mask = shader->pipeline_key_bucket_cap - 1u;
+    idx = (uint32_t)vmsvga3d_dxvk_pipeline_variant_slot_hash(
+              entry->key_hash, entry->stream_output_id) &
+          mask;
+    for (;;) {
+        uint32_t cur = shader->pipeline_key_buckets[idx];
+        if (cur == VMSVGA3D_DXVK_SHADER_VARIANT_KEY_EMPTY) {
+            return;
+        }
+        if (cur == slot_index) {
+            shader->pipeline_key_buckets[idx] =
+                VMSVGA3D_DXVK_SHADER_VARIANT_KEY_TOMBSTONE;
+            shader->pipeline_key_tombstones++;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static void vmsvga3d_dxvk_d3d11_shader_key_buckets_insert_index(
+    VMSVGA3DDxvkShader *shader, uint32_t slot_index)
+{
+    const VMSVGA3DDxvkShaderVariantKey *entry =
+        &shader->pipeline_keys[slot_index];
+    uint32_t mask = shader->pipeline_key_bucket_cap - 1u;
+    uint32_t idx = (uint32_t)vmsvga3d_dxvk_pipeline_variant_slot_hash(
+                       entry->key_hash, entry->stream_output_id) &
+                   mask;
+    uint32_t first_tombstone = VMSVGA3D_DXVK_SHADER_VARIANT_KEY_EMPTY;
+
+    for (;;) {
+        uint32_t cur = shader->pipeline_key_buckets[idx];
+        if (cur == VMSVGA3D_DXVK_SHADER_VARIANT_KEY_EMPTY) {
+            uint32_t dst = first_tombstone !=
+                               VMSVGA3D_DXVK_SHADER_VARIANT_KEY_EMPTY
+                               ? first_tombstone
+                               : idx;
+            if (dst == first_tombstone && shader->pipeline_key_tombstones > 0) {
+                shader->pipeline_key_tombstones--;
+            }
+            shader->pipeline_key_buckets[dst] = slot_index;
+            return;
+        }
+        if (cur == VMSVGA3D_DXVK_SHADER_VARIANT_KEY_TOMBSTONE &&
+            first_tombstone == VMSVGA3D_DXVK_SHADER_VARIANT_KEY_EMPTY) {
+            first_tombstone = idx;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static VMSVGA3DDxvkShaderVariantKey *
+vmsvga3d_dxvk_d3d11_shader_variant_key_find(
+    const VMSVGA3DDxvkShader *shader, uint64_t key_hash,
+    uint32_t stream_output_id, const VMSVGA3DD3D10PipelineVariantKey *key)
+{
+    uint32_t mask;
+    uint32_t idx;
+
+    if (shader == NULL || key == NULL || shader->pipeline_keys == NULL ||
+        shader->pipeline_key_buckets == NULL ||
+        shader->pipeline_key_bucket_cap == 0) {
         return NULL;
     }
 
-    for (i = 0; i < variant->pipeline_key_count; i++) {
-        if (vmsvga3d_dxvk_pipeline_variant_key_equal(
-                &variant->pipeline_keys[i].key, key)) {
-            return &variant->pipeline_keys[i];
+    mask = shader->pipeline_key_bucket_cap - 1u;
+    idx = (uint32_t)vmsvga3d_dxvk_pipeline_variant_slot_hash(
+              key_hash, stream_output_id) &
+          mask;
+    for (;;) {
+        uint32_t cur = shader->pipeline_key_buckets[idx];
+        if (cur == VMSVGA3D_DXVK_SHADER_VARIANT_KEY_EMPTY) {
+            return NULL;
         }
+        if (cur != VMSVGA3D_DXVK_SHADER_VARIANT_KEY_TOMBSTONE &&
+            cur < shader->pipeline_key_count) {
+            VMSVGA3DDxvkShaderVariantKey *entry = &shader->pipeline_keys[cur];
+            if (entry->variant != NULL &&
+                entry->key_hash == key_hash &&
+                entry->stream_output_id == stream_output_id &&
+                vmsvga3d_dxvk_pipeline_variant_key_equal(&entry->key, key)) {
+                return entry;
+            }
+        }
+        idx = (idx + 1u) & mask;
     }
-    return NULL;
 }
 
 static VMSVGA3DDxvkShaderVariantKey *
@@ -8807,86 +9437,138 @@ vmsvga3d_dxvk_d3d11_shader_variant_key_record(
     VMSVGA3DDxvkShader *shader, VMSVGA3DDxvkShaderVariant *variant,
     const VMSVGA3DD3D10PipelineVariantKey *key)
 {
-    const VMSVGA3DDxvkShaderVariantKey *existing;
+    VMSVGA3DDxvkShaderVariantKey *existing;
     VMSVGA3DDxvkShaderVariantKey *slot;
+    uint64_t key_hash;
+    uint32_t linkage_index;
     uint32_t index;
 
-    if (shader == NULL || variant == NULL || key == NULL || !shader->info_valid) {
+    if (shader == NULL || variant == NULL || key == NULL ||
+        !shader->info_valid) {
         return NULL;
     }
 
-    existing = vmsvga3d_dxvk_d3d11_shader_variant_key_find(variant, key);
-    if (existing != NULL) {
-        return (VMSVGA3DDxvkShaderVariantKey *)existing;
+    if (!vmsvga3d_dxvk_d3d11_shader_linkage_intern(
+            shader, &shader->info, &linkage_index)) {
+        return NULL;
     }
 
-    if (variant->pipeline_key_count < VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT) {
-        if (variant->pipeline_key_count >= variant->pipeline_key_capacity) {
-            uint32_t new_cap = variant->pipeline_key_capacity != 0
-                                   ? MIN(variant->pipeline_key_capacity * 2u,
+    key_hash = vmsvga3d_dxvk_pipeline_variant_key_hash(key);
+    existing = vmsvga3d_dxvk_d3d11_shader_variant_key_find(
+        shader, key_hash, variant->stream_output_id, key);
+    if (existing != NULL) {
+        existing->variant = variant;
+        existing->linkage_index = linkage_index;
+        shader->active_linkage_index = linkage_index;
+        shader->active_linkage_valid = true;
+        return existing;
+    }
+
+    if (shader->pipeline_key_count < VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT) {
+        if (shader->pipeline_key_count >= shader->pipeline_key_capacity) {
+            uint32_t new_cap = shader->pipeline_key_capacity != 0
+                                   ? MIN(shader->pipeline_key_capacity * 4u,
                                          VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT)
-                                   : 4u;
+                                   : 16u;
             VMSVGA3DDxvkShaderVariantKey *grown = g_try_renew(
-                VMSVGA3DDxvkShaderVariantKey, variant->pipeline_keys, new_cap);
+                VMSVGA3DDxvkShaderVariantKey, shader->pipeline_keys, new_cap);
             if (grown == NULL) {
-                if (variant->pipeline_key_count == 0) {
+                if (shader->pipeline_key_count == 0) {
                     return NULL;
                 }
-                index = variant->pipeline_key_next++ %
-                        variant->pipeline_key_count;
+                index = shader->pipeline_key_next++ %
+                        shader->pipeline_key_count;
+                vmsvga3d_dxvk_d3d11_shader_key_buckets_remove_index(
+                    shader, index);
             } else {
-                variant->pipeline_keys = grown;
-                variant->pipeline_key_capacity = new_cap;
-                index = variant->pipeline_key_count++;
+                shader->pipeline_keys = grown;
+                shader->pipeline_key_capacity = new_cap;
+                index = shader->pipeline_key_count++;
             }
         } else {
-            index = variant->pipeline_key_count++;
+            index = shader->pipeline_key_count++;
         }
     } else {
-        index = variant->pipeline_key_next++ %
+        index = shader->pipeline_key_next++ %
                 VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT;
+        vmsvga3d_dxvk_d3d11_shader_key_buckets_remove_index(shader, index);
     }
-    slot = &variant->pipeline_keys[index];
-    memset(slot, 0, sizeof(*slot));
-    slot->key = *key;
-    vmsvga3d_dxvk_d3d11_shader_linkage_capture(&shader->info, &slot->linkage);
+
+    shader->pipeline_keys[index].variant = NULL;
+
+    if (shader->pipeline_key_bucket_cap == 0) {
+        if (!vmsvga3d_dxvk_d3d11_shader_key_buckets_rehash(shader, 32u)) {
+            if (index == shader->pipeline_key_count - 1u) {
+                shader->pipeline_key_count--;
+            }
+            return NULL;
+        }
+    } else if ((shader->pipeline_key_count +
+                shader->pipeline_key_tombstones) * 10u >=
+               shader->pipeline_key_bucket_cap * 7u) {
+        uint32_t min_cap = vmsvga3d_dxvk_next_pow2_u32(
+            MAX(32u, shader->pipeline_key_count * 2u));
+        if (!vmsvga3d_dxvk_d3d11_shader_key_buckets_rehash(shader, min_cap)) {
+            if (index == shader->pipeline_key_count - 1u) {
+                shader->pipeline_key_count--;
+            }
+            return NULL;
+        }
+    }
+
+    slot = &shader->pipeline_keys[index];
+    slot->key_hash = key_hash;
+    slot->stream_output_id = variant->stream_output_id;
+    slot->linkage_index = linkage_index;
+    slot->variant = variant;
+    vmsvga3d_dxvk_pipeline_variant_key_copy(&slot->key, key);
+    vmsvga3d_dxvk_d3d11_shader_key_buckets_insert_index(shader, index);
+    shader->active_linkage_index = linkage_index;
+    shader->active_linkage_valid = true;
     return slot;
 }
 
-static VMSVGA3DDxvkShaderVariant *
-vmsvga3d_dxvk_d3d11_shader_variant_find_pipeline_key(
-    VMSVGA3DDxvkShader *shader,
-    const VMSVGA3DD3D10PipelineVariantKey *key, uint32_t stream_output_id,
-    const VMSVGA3DDxvkShaderVariantKey **matched_key)
+static void vmsvga3d_dxvk_d3d11_shader_unlink_variant_keys(
+    VMSVGA3DDxvkShader *shader, VMSVGA3DDxvkShaderVariant *variant)
 {
-    VMSVGA3DDxvkShaderVariant *variant;
+    uint32_t write_idx = 0;
+    uint32_t read_idx;
 
-    if (matched_key != NULL) {
-        *matched_key = NULL;
+    if (shader == NULL || variant == NULL || shader->pipeline_keys == NULL ||
+        shader->pipeline_key_count == 0) {
+        return;
     }
-    if (shader == NULL || key == NULL) {
-        return NULL;
-    }
 
-    for (variant = shader->variants; variant != NULL; variant = variant->next) {
-        const VMSVGA3DDxvkShaderVariantKey *candidate;
-
-        if (variant->stream_output_id != stream_output_id) {
+    for (read_idx = 0; read_idx < shader->pipeline_key_count; read_idx++) {
+        if (shader->pipeline_keys[read_idx].variant == variant) {
             continue;
         }
-        candidate = vmsvga3d_dxvk_d3d11_shader_variant_key_find(variant, key);
-        if (candidate != NULL) {
-            if (matched_key != NULL) {
-                *matched_key = candidate;
-            }
-            return variant;
+        if (write_idx != read_idx) {
+            shader->pipeline_keys[write_idx] = shader->pipeline_keys[read_idx];
         }
+        write_idx++;
     }
-    return NULL;
+
+    if (write_idx == shader->pipeline_key_count) {
+        return;
+    }
+
+    shader->pipeline_key_count = write_idx;
+    if (write_idx == 0) {
+        shader->pipeline_key_next = 0;
+        g_free(shader->pipeline_key_buckets);
+        shader->pipeline_key_buckets = NULL;
+        shader->pipeline_key_bucket_cap = 0;
+        shader->pipeline_key_tombstones = 0;
+    } else {
+        uint32_t new_cap = vmsvga3d_dxvk_next_pow2_u32(MAX(32u, write_idx * 2u));
+        shader->pipeline_key_next %= write_idx;
+        (void)vmsvga3d_dxvk_d3d11_shader_key_buckets_rehash(shader, new_cap);
+    }
 }
 
 static void vmsvga3d_dxvk_d3d11_shader_variant_trim(
-    VMSVGA3DDxvkShader *shader)
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkShader *shader)
 {
     while (shader != NULL &&
            shader->variant_count > VMSVGA3D_DXVK_SHADER_VARIANT_LIMIT) {
@@ -8914,6 +9596,7 @@ static void vmsvga3d_dxvk_d3d11_shader_variant_trim(
 
             *oldest_link = variant->next;
             shader->variant_count--;
+            vmsvga3d_dxvk_d3d11_shader_unlink_variant_keys(shader, variant);
             VMVGA_TRACE_LOCAL(
                 VMVGA_TRACE_3D,
                 "DX-SHADER-VARIANT cid=%u shid=%u type=%u action=evict "
@@ -8921,17 +9604,19 @@ static void vmsvga3d_dxvk_d3d11_shader_variant_trim(
                 shader->cid, shader->shader_id, shader->shader_type,
                 variant->stream_output_id, variant->bytecode_size,
                 shader->variant_count);
-            vmsvga3d_dxvk_d3d11_shader_variant_free(variant);
+            vmsvga3d_dxvk_d3d11_shader_variant_free(
+                dxvk, shader->shader_type, variant);
         }
     }
 }
 
 static bool vmsvga3d_dxvk_d3d11_shader_variant_add(
-    VMSVGA3DDxvkShader *shader, void *native_shader,
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkShader *shader, void *native_shader,
     const void *bytecode, uint32_t bytecode_size, uint32_t stream_output_id,
     const VMSVGA3DD3D10PipelineVariantKey *pipeline_key)
 {
     VMSVGA3DDxvkShaderVariant *variant;
+    VMSVGA3DDxvkShaderVariantKey *matched_key = NULL;
 
     if (shader == NULL || native_shader == NULL || bytecode == NULL ||
         bytecode_size == 0) {
@@ -8950,22 +9635,28 @@ static bool vmsvga3d_dxvk_d3d11_shader_variant_add(
 
     memcpy(variant->bytecode, bytecode, bytecode_size);
     variant->bytecode_size = bytecode_size;
+    variant->bytecode_hash = vmsvga3d_dxvk_hash_bytes(
+        UINT64_C(0x517cc1b727220a95), bytecode, bytecode_size);
     variant->stream_output_id = stream_output_id;
     variant->shader = native_shader;
     variant->next = shader->variants;
     shader->variants = variant;
     shader->variant_count++;
     if (pipeline_key != NULL) {
-        (void)vmsvga3d_dxvk_d3d11_shader_variant_key_record(
+        matched_key = vmsvga3d_dxvk_d3d11_shader_variant_key_record(
             shader, variant, pipeline_key);
     }
-    vmsvga3d_dxvk_d3d11_shader_variant_activate(shader, variant);
-    vmsvga3d_dxvk_d3d11_shader_variant_trim(shader);
+    vmsvga3d_dxvk_d3d11_shader_variant_activate_key(
+        shader, variant, matched_key);
+    vmsvga3d_dxvk_d3d11_shader_variant_trim(dxvk, shader);
     return true;
 }
 
+static void vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkShader *shader);
+
 static void vmsvga3d_dxvk_d3d11_shader_variants_remove_stream_output(
-    VMSVGA3DDxvkShader *shader, uint32_t stream_output_id)
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkShader *shader, uint32_t stream_output_id)
 {
     VMSVGA3DDxvkShaderVariant **link;
 
@@ -8988,12 +9679,14 @@ static void vmsvga3d_dxvk_d3d11_shader_variants_remove_stream_output(
         *link = variant->next;
         assert(shader->variant_count != 0);
         shader->variant_count--;
-        vmsvga3d_dxvk_d3d11_shader_variant_free(variant);
+        vmsvga3d_dxvk_d3d11_shader_unlink_variant_keys(shader, variant);
+        vmsvga3d_dxvk_d3d11_shader_variant_free(
+            dxvk, shader->shader_type, variant);
     }
 }
 
 static void vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(
-    VMSVGA3DDxvkShader *shader)
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkShader *shader)
 {
     if (shader == NULL) {
         return;
@@ -9001,22 +9694,27 @@ static void vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(
 
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     if (shader->stream_output_proxy != NULL) {
+        vmsvga3d_dxvk_d3d11_bound_shader_invalidate(
+            dxvk, SVGA3D_SHADERTYPE_GS, shader->stream_output_proxy);
         vmsvga3d_dxvk_release(
             shader->stream_output_proxy, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
         shader->stream_output_proxy = NULL;
     }
+#else
+    (void)dxvk;
 #endif
     shader->stream_output_proxy_id = SVGA3D_INVALID_ID;
 }
 
-static void vmsvga3d_dxvk_d3d11_shader_free(VMSVGA3DDxvkShader *shader)
+static void vmsvga3d_dxvk_d3d11_shader_free(VMSVGA3DDxvk *dxvk,
+                                            VMSVGA3DDxvkShader *shader)
 {
     if (shader == NULL) {
         return;
     }
 
-    vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(shader);
-    vmsvga3d_dxvk_d3d11_shader_variants_clear(shader);
+    vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(dxvk, shader);
+    vmsvga3d_dxvk_d3d11_shader_variants_clear(dxvk, shader);
 
     if (shader->info_valid) {
         vmsvga3d_d3d10_shader_release(&shader->info);
@@ -9033,7 +9731,7 @@ bool vmsvga3d_dxvk_d3d11_shader_object_define(
 
     if (dxvk == NULL || shader_type < SVGA3D_SHADERTYPE_MIN ||
         shader_type >= SVGA3D_SHADERTYPE_MAX ||
-        vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id, NULL) != NULL) {
+        vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id) != NULL) {
         return false;
     }
 
@@ -9051,8 +9749,20 @@ bool vmsvga3d_dxvk_d3d11_shader_object_define(
     }
     shader->stream_output_id = SVGA3D_INVALID_ID;
     shader->stream_output_proxy_id = SVGA3D_INVALID_ID;
+    shader->prev = NULL;
     shader->next = dxvk->d3d11_shaders;
+    if (dxvk->d3d11_shaders != NULL) {
+        dxvk->d3d11_shaders->prev = shader;
+    }
     dxvk->d3d11_shaders = shader;
+    if (!vmsvga3d_dxvk_d3d11_shader_map_insert(dxvk, shader)) {
+        dxvk->d3d11_shaders = shader->next;
+        if (dxvk->d3d11_shaders != NULL) {
+            dxvk->d3d11_shaders->prev = NULL;
+        }
+        g_free(shader);
+        return false;
+    }
 
     return true;
 }
@@ -9067,7 +9777,7 @@ bool vmsvga3d_dxvk_d3d11_shader_object_exists(
         return false;
     }
 
-    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id, NULL);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
     if (shader == NULL) {
         return false;
     }
@@ -9089,7 +9799,7 @@ bool vmsvga3d_dxvk_d3d11_shader_generation(
         return false;
     }
 
-    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id, NULL);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
     if (shader == NULL || shader->shader_type != shader_type ||
         shader->definition_serial == 0) {
         return false;
@@ -9109,7 +9819,7 @@ bool vmsvga3d_dxvk_d3d11_shader_bind_info(
         return false;
     }
 
-    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id, NULL);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
     if (shader == NULL) {
         return false;
     }
@@ -9121,8 +9831,8 @@ bool vmsvga3d_dxvk_d3d11_shader_bind_info(
      * to be discarded; neighbouring variants remain available under their old
      * generation keys and can be reused if equivalent DXBC is encountered.
      */
-    vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(shader);
-    vmsvga3d_dxvk_d3d11_shader_variants_clear(shader);
+    vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(dxvk, shader);
+    vmsvga3d_dxvk_d3d11_shader_variants_clear(dxvk, shader);
     if (shader->info_valid) {
         vmsvga3d_d3d10_shader_release(&shader->info);
     }
@@ -9149,8 +9859,7 @@ bool vmsvga3d_dxvk_d3d11_shader_info_for_realize(
     }
 
     *info = NULL;
-    shader = vmsvga3d_dxvk_d3d11_shader_find(
-        dxvk, cid, shader_id, NULL);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
 
     if (shader == NULL || shader->shader_type != shader_type ||
         !shader->info_valid) {
@@ -9181,7 +9890,7 @@ bool vmsvga3d_dxvk_d3d11_shader_info(
     }
 
     *info = NULL;
-    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id, NULL);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
     if (shader == NULL || shader->shader_type != shader_type ||
         !shader->info_valid) {
         return false;
@@ -9341,11 +10050,12 @@ bool vmsvga3d_dxvk_d3d11_stream_output_destroy(
                 continue;
             }
             if (shader->stream_output_proxy_id == stream_output_id) {
-                vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(shader);
+                vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(
+                    dxvk, shader);
             }
             if (shader->shader_type == SVGA3D_SHADERTYPE_GS) {
                 vmsvga3d_dxvk_d3d11_shader_variants_remove_stream_output(
-                    shader, stream_output_id);
+                    dxvk, shader, stream_output_id);
             }
         }
     }
@@ -9359,15 +10069,16 @@ bool vmsvga3d_dxvk_d3d11_pipeline_variant_activate(
 {
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
     VMSVGA3DDxvkShader *shaders[VMSVGA3D_D3D10_PIPELINE_GRAPHICS_STAGES] = { 0 };
-    VMSVGA3DDxvkShaderVariant *variants[VMSVGA3D_D3D10_PIPELINE_GRAPHICS_STAGES] = { 0 };
     const VMSVGA3DDxvkShaderVariantKey
         *matched[VMSVGA3D_D3D10_PIPELINE_GRAPHICS_STAGES] = { 0 };
+    uint64_t key_hash;
     uint32_t stage;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || key == NULL) {
         return false;
     }
 
+    key_hash = vmsvga3d_dxvk_pipeline_variant_key_hash(key);
     for (stage = 0; stage < VMSVGA3D_D3D10_PIPELINE_GRAPHICS_STAGES; stage++) {
         uint32_t shader_id = key->shader_ids[stage];
         uint32_t shader_type = stage + SVGA3D_SHADERTYPE_MIN;
@@ -9378,14 +10089,14 @@ bool vmsvga3d_dxvk_d3d11_pipeline_variant_activate(
             continue;
         }
         shaders[stage] = vmsvga3d_dxvk_d3d11_shader_find(
-            dxvk, cid, shader_id, NULL);
+            dxvk, cid, shader_id);
         if (shaders[stage] == NULL || !shaders[stage]->info_valid ||
             shaders[stage]->shader_type != shader_type) {
             return false;
         }
-        variants[stage] = vmsvga3d_dxvk_d3d11_shader_variant_find_pipeline_key(
-            shaders[stage], key, variant_soid, &matched[stage]);
-        if (variants[stage] == NULL || matched[stage] == NULL) {
+        matched[stage] = vmsvga3d_dxvk_d3d11_shader_variant_key_find(
+            shaders[stage], key_hash, variant_soid, key);
+        if (matched[stage] == NULL || matched[stage]->variant == NULL) {
             return false;
         }
     }
@@ -9393,7 +10104,7 @@ bool vmsvga3d_dxvk_d3d11_pipeline_variant_activate(
     for (stage = 0; stage < VMSVGA3D_D3D10_PIPELINE_GRAPHICS_STAGES; stage++) {
         if (shaders[stage] != NULL) {
             vmsvga3d_dxvk_d3d11_shader_variant_activate_key(
-                shaders[stage], variants[stage], matched[stage]);
+                shaders[stage], matched[stage]->variant, matched[stage]);
         }
     }
     return true;
@@ -9434,8 +10145,7 @@ bool vmsvga3d_dxvk_d3d11_shader_realize(
         return false;
     }
 
-    shader = vmsvga3d_dxvk_d3d11_shader_find(
-        dxvk, cid, shader_id, NULL);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
 
     if (shader == NULL || !shader->info_valid) {
         return false;
@@ -9452,6 +10162,10 @@ bool vmsvga3d_dxvk_d3d11_shader_realize(
     if (shader->active_variant != NULL &&
         shader->active_variant->stream_output_id == variant_stream_output_id) {
         dxvk->perf.shader_active_hits++;
+        if (pipeline_key != NULL) {
+            (void)vmsvga3d_dxvk_d3d11_shader_variant_key_record(
+                shader, shader->active_variant, pipeline_key);
+        }
         return true;
     }
 
@@ -9640,7 +10354,7 @@ bool vmsvga3d_dxvk_d3d11_shader_realize(
 
     variant_count_before = shader->variant_count;
     if (!vmsvga3d_dxvk_d3d11_shader_variant_add(
-            shader, native_shader, bytecode, bytecode_size,
+            dxvk, shader, native_shader, bytecode, bytecode_size,
             variant_stream_output_id, pipeline_key)) {
         vmsvga3d_dxvk_release(native_shader, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
         if (generated_dxbc) {
@@ -9686,8 +10400,7 @@ bool vmsvga3d_dxvk_d3d11_stream_output_proxy_set(
         return false;
     }
 
-    shader = vmsvga3d_dxvk_d3d11_shader_find(
-        dxvk, cid, source_shader_id, NULL);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, source_shader_id);
     if (shader == NULL || shader->shader_type != SVGA3D_SHADERTYPE_VS ||
         shader->bytecode == NULL || shader->bytecode_size == 0) {
         return false;
@@ -9695,7 +10408,7 @@ bool vmsvga3d_dxvk_d3d11_stream_output_proxy_set(
 
     if (shader->stream_output_proxy == NULL ||
         shader->stream_output_proxy_id != stream_output_id) {
-        vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(shader);
+        vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(dxvk, shader);
 
         if (!vmsvga3d_dxvk_get_method(
                 dxvk->d3d11_device,
@@ -9756,14 +10469,30 @@ bool vmsvga3d_dxvk_d3d11_stream_output_proxy_set(
         shader->stream_output_proxy_id = stream_output_id;
     }
 
-    if (!vmsvga3d_dxvk_get_method(
-            dxvk->d3d11_context,
-            VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_GS_SET_SHADER,
-            &set_shader, sizeof(set_shader))) {
-        return false;
-    }
+    {
+        uint32_t gs_stage =
+            (uint32_t)SVGA3D_SHADERTYPE_GS - (uint32_t)SVGA3D_SHADERTYPE_MIN;
+        if (vmsvga3d_dxvk_state_cache_enabled() &&
+            gs_stage < SVGA3D_NUM_SHADERTYPE &&
+            dxvk->d3d11_bound_shader_valid[gs_stage] &&
+            dxvk->d3d11_bound_shaders[gs_stage] == shader->stream_output_proxy) {
+            dxvk->state_cache_stats.dx11_hit++;
+            return true;
+        }
+        dxvk->state_cache_stats.dx11_miss++;
+        if (!vmsvga3d_dxvk_get_method(
+                dxvk->d3d11_context,
+                VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_GS_SET_SHADER,
+                &set_shader, sizeof(set_shader))) {
+            return false;
+        }
 
-    set_shader(dxvk->d3d11_context, shader->stream_output_proxy, NULL, 0);
+        set_shader(dxvk->d3d11_context, shader->stream_output_proxy, NULL, 0);
+        if (gs_stage < SVGA3D_NUM_SHADERTYPE) {
+            dxvk->d3d11_bound_shaders[gs_stage] = shader->stream_output_proxy;
+            dxvk->d3d11_bound_shader_valid[gs_stage] = true;
+        }
+    }
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
         "DX-SO-PROXY-BIND cid=%u source-shid=%u soid=%u native=1 result=OK",
@@ -9817,14 +10546,23 @@ bool vmsvga3d_dxvk_d3d11_shader_set(
         return false;
     }
 
+    uint32_t stage = shader_type - SVGA3D_SHADERTYPE_MIN;
+
     if (shader_id != SVGA3D_INVALID_ID) {
-        shader = vmsvga3d_dxvk_d3d11_shader_find(
-            dxvk, cid, shader_id, NULL);
+        shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
         if (shader == NULL || shader->shader_type != shader_type ||
             shader->shader == NULL) {
             return false;
         }
         native_shader = shader->shader;
+    }
+
+    if (vmsvga3d_dxvk_state_cache_enabled() &&
+        stage < SVGA3D_NUM_SHADERTYPE &&
+        dxvk->d3d11_bound_shader_valid[stage] &&
+        dxvk->d3d11_bound_shaders[stage] == native_shader) {
+        dxvk->state_cache_stats.dx11_hit++;
+        return true;
     }
 
     if (!vmsvga3d_dxvk_get_method(
@@ -9835,7 +10573,12 @@ bool vmsvga3d_dxvk_d3d11_shader_set(
     /* VirtualBox calls *SetShader for every stage on every dxSetupPipeline,
      * including NULL to explicitly unbind an inactive stage.
      */
+    dxvk->state_cache_stats.dx11_miss++;
     set_shader(dxvk->d3d11_context, native_shader, NULL, 0);
+    if (stage < SVGA3D_NUM_SHADERTYPE) {
+        dxvk->d3d11_bound_shaders[stage] = native_shader;
+        dxvk->d3d11_bound_shader_valid[stage] = true;
+    }
 
     return true;
 #else
@@ -9856,7 +10599,7 @@ bool vmsvga3d_dxvk_d3d11_shader_invalidate(
         return false;
     }
 
-    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id, NULL);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
     if (shader == NULL) {
         return true;
     }
@@ -9868,7 +10611,7 @@ bool vmsvga3d_dxvk_d3d11_shader_invalidate(
      * variant and keep it cached in case a later pipeline resolves to the same
      * finished DXBC.
      */
-    vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(shader);
+    vmsvga3d_dxvk_d3d11_shader_stream_output_proxy_release(dxvk, shader);
     vmsvga3d_dxvk_d3d11_shader_variant_activate(shader, NULL);
 
     return true;
@@ -9877,21 +10620,19 @@ bool vmsvga3d_dxvk_d3d11_shader_invalidate(
 bool vmsvga3d_dxvk_d3d11_shader_destroy(
     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t shader_id)
 {
-    VMSVGA3DDxvkShader **link = NULL;
     VMSVGA3DDxvkShader *shader;
 
     if (dxvk == NULL) {
         return false;
     }
 
-    shader = vmsvga3d_dxvk_d3d11_shader_find(
-        dxvk, cid, shader_id, &link);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
     if (shader == NULL) {
         return true;
     }
 
-    *link = shader->next;
-    vmsvga3d_dxvk_d3d11_shader_free(shader);
+    vmsvga3d_dxvk_d3d11_shader_unlink(dxvk, shader);
+    vmsvga3d_dxvk_d3d11_shader_free(dxvk, shader);
 
     return true;
 }
@@ -9906,8 +10647,7 @@ bool vmsvga3d_dxvk_d3d11_shader_bytecode(
         return false;
     }
 
-    shader = vmsvga3d_dxvk_d3d11_shader_find(
-        dxvk, cid, shader_id, NULL);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
     if (shader == NULL || shader->shader_type != shader_type ||
         shader->shader == NULL || shader->bytecode == NULL ||
         shader->bytecode_size == 0) {
@@ -9991,8 +10731,7 @@ bool vmsvga3d_dxvk_d3d11_input_layout_ensure(
 
     trace_3d = VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D);
 
-    shader = vmsvga3d_dxvk_d3d11_shader_find(
-        dxvk, cid, shader_id, NULL);
+    shader = vmsvga3d_dxvk_d3d11_shader_find(dxvk, cid, shader_id);
     if (shader == NULL || shader->shader_type != SVGA3D_SHADERTYPE_VS ||
         shader->bytecode == NULL || shader->bytecode_size == 0) {
         VMVGA_TRACE_LOCAL_CACHED(
@@ -10104,6 +10843,13 @@ bool vmsvga3d_dxvk_d3d11_set_input_layout(
         }
     }
 
+    if (vmsvga3d_dxvk_state_cache_enabled() &&
+        dxvk->d3d11_bound_input_layout_valid &&
+        dxvk->d3d11_bound_input_layout == native_layout) {
+        dxvk->state_cache_stats.dx11_hit++;
+        return true;
+    }
+
     if (!vmsvga3d_dxvk_get_method(
             dxvk->d3d11_context,
             VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_IA_SET_INPUT_LAYOUT,
@@ -10111,7 +10857,10 @@ bool vmsvga3d_dxvk_d3d11_set_input_layout(
         return false;
     }
 
+    dxvk->state_cache_stats.dx11_miss++;
     set_layout(dxvk->d3d11_context, native_layout);
+    dxvk->d3d11_bound_input_layout = native_layout;
+    dxvk->d3d11_bound_input_layout_valid = true;
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
         "DX-LAYOUT-BIND cid=%u layout=%u native=%u result=%s",
@@ -10146,6 +10895,11 @@ bool vmsvga3d_dxvk_d3d11_input_layout_destroy(
             continue;
         }
         *link = layout->next;
+        if (dxvk->d3d11_bound_input_layout_valid &&
+            layout->layout == dxvk->d3d11_bound_input_layout) {
+            dxvk->d3d11_bound_input_layout = NULL;
+            dxvk->d3d11_bound_input_layout_valid = false;
+        }
         vmsvga3d_dxvk_d3d11_input_layout_free(layout);
     }
 
@@ -10171,6 +10925,11 @@ void vmsvga3d_dxvk_d3d11_input_layout_context_invalidate(
             continue;
         }
         *link = layout->next;
+        if (dxvk->d3d11_bound_input_layout_valid &&
+            layout->layout == dxvk->d3d11_bound_input_layout) {
+            dxvk->d3d11_bound_input_layout = NULL;
+            dxvk->d3d11_bound_input_layout_valid = false;
+        }
         vmsvga3d_dxvk_d3d11_input_layout_free(layout);
     }
 }
@@ -10184,7 +10943,7 @@ void vmsvga3d_dxvk_d3d11_input_layout_context_destroy(
 void vmsvga3d_dxvk_d3d11_shader_context_destroy(
     VMSVGA3DDxvk *dxvk, uint32_t cid)
 {
-    VMSVGA3DDxvkShader **link;
+    VMSVGA3DDxvkShader *shader;
 
     if (dxvk == NULL) {
         return;
@@ -10204,17 +10963,15 @@ void vmsvga3d_dxvk_d3d11_shader_context_destroy(
         }
     }
 
-    link = &dxvk->d3d11_shaders;
+    shader = dxvk->d3d11_shaders;
+    while (shader != NULL) {
+        VMSVGA3DDxvkShader *next = shader->next;
 
-    while (*link != NULL) {
-        VMSVGA3DDxvkShader *shader = *link;
-
-        if (shader->cid != cid) {
-            link = &shader->next;
-            continue;
+        if (shader->cid == cid) {
+            vmsvga3d_dxvk_d3d11_shader_unlink(dxvk, shader);
+            vmsvga3d_dxvk_d3d11_shader_free(dxvk, shader);
         }
-        *link = shader->next;
-        vmsvga3d_dxvk_d3d11_shader_free(shader);
+        shader = next;
     }
 }
 
