@@ -232,6 +232,11 @@ bool vmsvga3d_dxvk_d3d11_surface_gpu_dirty(
     const VMSVGA3DDxvkSurface *surface);
 void vmsvga3d_dxvk_d3d11_surface_set_gpu_dirty(
     VMSVGA3DDxvkSurface *surface, bool dirty);
+bool vmsvga3d_dxvk_d3d11_surface_subresource_gpu_dirty(
+    const VMSVGA3DDxvkSurface *surface, uint32_t subresource);
+void vmsvga3d_dxvk_d3d11_surface_set_subresource_gpu_dirty(
+    VMSVGA3DDxvkSurface *surface, uint32_t subresource,
+    uint32_t total_subresources, bool dirty);
 bool vmsvga3d_dxvk_d3d9_surface_resident(
     const VMSVGA3DDxvkSurface *surface);
 bool vmsvga3d_dxvk_cross_api_gpu_sync_enabled(void);

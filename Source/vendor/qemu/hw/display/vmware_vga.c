@@ -100,7 +100,8 @@
 #define VMSVGA_DEFAULT_VRAM_SIZE 32
 #define VMSVGA_SURFACE_MEMORY_SIZE (512U * 1024U * 1024U)
 #define VMSVGA_MAX_PRIMARY_MEM_SIZE (256U * 1024U * 1024U)
-#define VMSVGA_GBOBJECT_MEM_SIZE_KB (1024U * 1024U)
+#define VMSVGA_SUGGESTED_GBOBJECT_MEM_SIZE_KB (1024U * 1024U)
+#define VMSVGA_GBOBJECT_MEM_SIZE_KB (2048U * 1024U)
 #define VMSVGA_GMR_MAX_IDS 8192U
 #define VMSVGA_GMR_MAX_DESCRIPTOR_LENGTH 0x100000U
 #define VMSVGA_GMR_MAX_PAGES 0x100000U
@@ -10537,9 +10538,9 @@ static uint32_t vmsvga_value_read(void *opaque, uint32_t address)
                s->index, ret);
         break;
     case SVGA_REG_SUGGESTED_GBOBJECT_MEM_SIZE_KB:
-        /* Legacy form of GBOBJECT_MEM_SIZE_KB.  The 1 GiB value safely fits
-         * the older 32-bit KB-to-byte conversion and must not track VRAM. */
-        ret = VMSVGA_GBOBJECT_MEM_SIZE_KB;
+        /* Legacy form of GBOBJECT_MEM_SIZE_KB.  Keep 1 GiB so older 32-bit
+         * KB-to-byte conversions cannot signed-overflow and never track VRAM. */
+        ret = VMSVGA_SUGGESTED_GBOBJECT_MEM_SIZE_KB;
         VPRINT("SVGA_REG_SUGGESTED_GBOBJECT_MEM_SIZE_KB register %u with the "
                "return of %u\n",
                s->index, ret);

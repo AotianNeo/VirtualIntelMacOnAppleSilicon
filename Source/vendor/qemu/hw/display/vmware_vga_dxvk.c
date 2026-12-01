@@ -446,6 +446,8 @@ struct vmsvga3d_dxvk_surface_s {
     uint32_t d3d11_present_rtv_format;
     bool d3d11_resident;
     bool d3d11_gpu_dirty;
+    uint64_t d3d11_gpu_dirty_mask;
+    bool d3d11_gpu_dirty_overflow;
     VMSVGA3DDxvkGpuAuth gpu_auth;
     bool co_resident_counted;
 };
@@ -3675,6 +3677,60 @@ void vmsvga3d_dxvk_d3d11_surface_set_gpu_dirty(
 {
     if (surface != NULL && surface->d3d11_resident) {
         surface->d3d11_gpu_dirty = dirty;
+        surface->d3d11_gpu_dirty_mask = dirty ? UINT64_MAX : 0u;
+        surface->d3d11_gpu_dirty_overflow = dirty;
+    }
+}
+
+bool vmsvga3d_dxvk_d3d11_surface_subresource_gpu_dirty(
+    const VMSVGA3DDxvkSurface *surface, uint32_t subresource)
+{
+    if (surface == NULL || !surface->d3d11_resident ||
+        !surface->d3d11_gpu_dirty) {
+        return false;
+    }
+    if (subresource < 64u) {
+        return (surface->d3d11_gpu_dirty_mask &
+                (UINT64_C(1) << subresource)) != 0;
+    }
+    return surface->d3d11_gpu_dirty_overflow;
+}
+
+void vmsvga3d_dxvk_d3d11_surface_set_subresource_gpu_dirty(
+    VMSVGA3DDxvkSurface *surface, uint32_t subresource,
+    uint32_t total_subresources, bool dirty)
+{
+    if (surface == NULL || !surface->d3d11_resident) {
+        return;
+    }
+    if (dirty) {
+        surface->d3d11_gpu_dirty = true;
+        if (subresource < 64u) {
+            surface->d3d11_gpu_dirty_mask |= (UINT64_C(1) << subresource);
+        } else {
+            surface->d3d11_gpu_dirty_overflow = true;
+        }
+        return;
+    }
+    if (subresource < 64u) {
+        surface->d3d11_gpu_dirty_mask &= ~(UINT64_C(1) << subresource);
+    } else if (total_subresources <= 65u) {
+        surface->d3d11_gpu_dirty_overflow = false;
+    }
+    if (total_subresources == 0u) {
+        total_subresources = 1u;
+    }
+    if (total_subresources <= 64u) {
+        uint64_t valid_mask = total_subresources == 64u
+                                  ? UINT64_MAX
+                                  : ((UINT64_C(1) << total_subresources) - 1u);
+        surface->d3d11_gpu_dirty_mask &= valid_mask;
+        surface->d3d11_gpu_dirty_overflow = false;
+        surface->d3d11_gpu_dirty = (surface->d3d11_gpu_dirty_mask != 0);
+    } else {
+        surface->d3d11_gpu_dirty =
+            (surface->d3d11_gpu_dirty_mask != 0) ||
+            surface->d3d11_gpu_dirty_overflow;
     }
 }
 
@@ -3778,6 +3834,22 @@ static inline void vmsvga3d_dxvk_mark_d3d11_write(VMSVGA3DDxvkSurface *surface)
     if (surface != NULL && surface->d3d11_resident) {
         surface->gpu_auth = VMSVGA3D_DXVK_AUTH_D3D11;
         surface->d3d11_gpu_dirty = true;
+        surface->d3d11_gpu_dirty_mask = UINT64_MAX;
+        surface->d3d11_gpu_dirty_overflow = true;
+    }
+}
+
+static inline void vmsvga3d_dxvk_mark_d3d11_subresource_write(
+    VMSVGA3DDxvkSurface *surface, uint32_t subresource)
+{
+    if (surface != NULL && surface->d3d11_resident) {
+        surface->gpu_auth = VMSVGA3D_DXVK_AUTH_D3D11;
+        surface->d3d11_gpu_dirty = true;
+        if (subresource < 64u) {
+            surface->d3d11_gpu_dirty_mask |= (UINT64_C(1) << subresource);
+        } else {
+            surface->d3d11_gpu_dirty_overflow = true;
+        }
     }
 }
 
@@ -4230,6 +4302,8 @@ static void vmsvga3d_dxvk_surface_evict_d3d11(
     memset(&surface->d3d11_desc, 0, sizeof(surface->d3d11_desc));
     surface->d3d11_resident = false;
     surface->d3d11_gpu_dirty = false;
+    surface->d3d11_gpu_dirty_mask = 0;
+    surface->d3d11_gpu_dirty_overflow = false;
     surface->gpu_auth = surface->d3d9_resident ? VMSVGA3D_DXVK_AUTH_D3D9
                                                : VMSVGA3D_DXVK_AUTH_NONE;
     vmsvga3d_dxvk_surface_update_co_residency(surface);
@@ -5085,6 +5159,8 @@ bool vmsvga3d_dxvk_d3d11_surface_materialize(
     surface->d3d11_desc = *resource_desc;
     surface->d3d11_resident = true;
     surface->d3d11_gpu_dirty = false;
+    surface->d3d11_gpu_dirty_mask = 0;
+    surface->d3d11_gpu_dirty_overflow = false;
     if (!surface->d3d9_resident) {
         surface->gpu_auth = VMSVGA3D_DXVK_AUTH_D3D11;
     }
@@ -11324,7 +11400,7 @@ bool vmsvga3d_dxvk_d3d11_update_subresource(
         update(dxvk->d3d11_context, surface->d3d11_resource, subresource,
                NULL, data, row_pitch, depth_pitch);
     }
-    vmsvga3d_dxvk_mark_d3d11_write(surface);
+    vmsvga3d_dxvk_mark_d3d11_subresource_write(surface, subresource);
 
     return true;
 #else
@@ -15828,7 +15904,7 @@ static bool vmsvga3d_dxvk_cross_api_sync_metal(
     if (ok) {
         surface->gpu_auth = VMSVGA3D_DXVK_AUTH_BOTH;
         if (!d3d11_to_d3d9) {
-            surface->d3d11_gpu_dirty = true;
+            vmsvga3d_dxvk_mark_d3d11_write(surface);
         }
     }
 

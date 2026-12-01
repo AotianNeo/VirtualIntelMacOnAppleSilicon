@@ -1077,10 +1077,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         metalLayer.framebufferOnly = YES;
         metalLayer.maximumDrawableCount = 3;
         metalLayer.presentsWithTransaction = NO;
-        metalLayer.displaySyncEnabled = YES;
+        metalLayer.displaySyncEnabled = NO;
         metalLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         metalLayer.hidden = YES;
-        metalLayerDisplaySync = YES;
+        metalLayerDisplaySync = NO;
         [[self layer] insertSublayer:metalLayer below:cursorLayer];
         metalLayerConfigured = NO;
         [self syncMetalGeometrySnapshotOnMain];
@@ -2092,18 +2092,18 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         BOOL needGeo = !CGRectEqualToRect(metalLayerFrame, bounds) ||
                        metalLayerScale != scale ||
                        metalLayer.hidden != wantHidden ||
-                       metalLayerDisplaySync != !inLiveResize;
+                       metalLayerDisplaySync;
         if (needGeo) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             metalLayer.frame = bounds;
             metalLayer.contentsScale = scale;
-            metalLayer.displaySyncEnabled = !inLiveResize;
+            metalLayer.displaySyncEnabled = NO;
             metalLayer.hidden = wantHidden;
             [CATransaction commit];
             metalLayerFrame = bounds;
             metalLayerScale = scale;
-            metalLayerDisplaySync = !inLiveResize;
+            metalLayerDisplaySync = NO;
         }
     }
     qemu_mutex_unlock(&cocoa_metal_lock);
@@ -2120,10 +2120,21 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
 }
 
-- (BOOL) drawMetalTexture:(id<MTLTexture>)texture done:(void (*)(void *))done
-                   opaque:(void *)opaque
+- (BOOL) drawMetalFrameForTexture:(id<MTLTexture>)initialTexture
+                      lateLatchZc:(BOOL)lateLatchZc
+                            force:(BOOL)force
+                           outSeq:(uint64_t *)outSeq
+                     outMissingZc:(BOOL *)outMissingZc
+                             done:(void (*)(void *))done
+                           opaque:(void *)opaque
 {
-    if (!texture) {
+    if (outSeq != NULL) {
+        *outSeq = 0;
+    }
+    if (outMissingZc != NULL) {
+        *outMissingZc = NO;
+    }
+    if (!lateLatchZc && !initialTexture) {
         if (done) {
             done(opaque);
         }
@@ -2134,34 +2145,43 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         [self syncMetalGeometrySnapshotOnMain];
     }
 
-    BOOL canSample = ((texture.usage & MTLTextureUsageShaderRead) != 0) ||
-                     (texture.usage == MTLTextureUsageUnknown);
+    BOOL canSample = YES;
+    if (!lateLatchZc) {
+        canSample = ((initialTexture.usage & MTLTextureUsageShaderRead) != 0) ||
+                    (initialTexture.usage == MTLTextureUsageUnknown);
+    }
     BOOL targetFbOnly = canSample ? YES : NO;
     BOOL inLiveResize = NO;
-    BOOL targetDisplaySync = YES;
+    const BOOL targetDisplaySync = NO;
 
     qemu_mutex_lock(&cocoa_metal_lock);
-    if (![self ensureMetalPipelineForDeviceLocked:texture.device]) {
+    id<MTLDevice> dev = lateLatchZc ? metalDevice : initialTexture.device;
+    uint64_t prevSeq = iosurfPresentedSeq;
+    BOOL wasActive = iosurfActive;
+    if (!dev || ![self ensureMetalPipelineForDeviceLocked:dev]) {
         qemu_mutex_unlock(&cocoa_metal_lock);
-        if (done) {
+        if (!lateLatchZc && done) {
             done(opaque);
         }
         return NO;
     }
 
     BOOL geoValid = metalGeoValid;
-    NSSize viewFrame = geoValid ? metalGeoFrameSize
-                                : NSMakeSize(texture.width, texture.height);
+    NSSize viewFrame =
+        geoValid
+            ? metalGeoFrameSize
+            : (initialTexture
+                   ? NSMakeSize(initialTexture.width, initialTexture.height)
+                   : NSMakeSize(1, 1));
     CGFloat scale = (geoValid && metalGeoScale > 0) ? metalGeoScale : 1.0;
     inLiveResize = geoValid ? metalGeoInLiveResize : NO;
-    targetDisplaySync = !inLiveResize;
 
     NSSize backing = NSMakeSize(viewFrame.width * scale,
                                 viewFrame.height * scale);
     NSUInteger dw = canSample ? MAX((NSUInteger)llround(backing.width), (NSUInteger)1)
-                              : texture.width;
+                              : (initialTexture ? initialTexture.width : 1);
     NSUInteger dh = canSample ? MAX((NSUInteger)llround(backing.height), (NSUInteger)1)
-                              : texture.height;
+                              : (initialTexture ? initialTexture.height : 1);
     CGSize targetDrawableSize =
         (inLiveResize && metalLayerConfigured && canSample)
             ? metalLayerDrawableSize
@@ -2212,10 +2232,58 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         [pipe release];
         [queue release];
         [layer release];
-        if (done) {
+        if (!lateLatchZc && done) {
             done(opaque);
         }
         return NO;
+    }
+
+    id<MTLTexture> texture = initialTexture;
+    uint64_t seq = 0;
+    if (lateLatchZc) {
+        void *raw_tex = NULL;
+        uint32_t tw = 0, th = 0;
+        if (!qemu_metal_zc_acquire_mtl_texture(0, 0, &raw_tex, &tw, &th,
+                                               &seq) ||
+            raw_tex == NULL) {
+            if (outMissingZc != NULL) {
+                *outMissingZc = YES;
+            }
+            [smpLinear release];
+            [smpNearest release];
+            [pipe release];
+            [queue release];
+            [layer release];
+            return NO;
+        }
+        (void)tw;
+        (void)th;
+        if (!force && wasActive && seq == prevSeq) {
+            qemu_metal_zc_release_mtl_texture(raw_tex);
+            [smpLinear release];
+            [smpNearest release];
+            [pipe release];
+            [queue release];
+            [layer release];
+            return NO;
+        }
+        texture = (id<MTLTexture>)raw_tex;
+        done = qemu_metal_zc_release_mtl_texture;
+        opaque = raw_tex;
+        canSample = ((texture.usage & MTLTextureUsageShaderRead) != 0) ||
+                    (texture.usage == MTLTextureUsageUnknown);
+        if (texture.device != queue.device ||
+            (!canSample &&
+             (drawable.texture.width < texture.width ||
+              drawable.texture.height < texture.height))) {
+            done(opaque);
+            [smpLinear release];
+            [smpNearest release];
+            [pipe release];
+            [queue release];
+            [layer release];
+            return NO;
+        }
     }
 
     id<MTLCommandBuffer> command = [queue commandBuffer];
@@ -2272,7 +2340,22 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     [pipe release];
     [queue release];
     [layer release];
+    if (outSeq != NULL) {
+        *outSeq = seq;
+    }
     return YES;
+}
+
+- (BOOL) drawMetalTexture:(id<MTLTexture>)texture done:(void (*)(void *))done
+                   opaque:(void *)opaque
+{
+    return [self drawMetalFrameForTexture:texture
+                              lateLatchZc:NO
+                                    force:YES
+                                   outSeq:NULL
+                             outMissingZc:NULL
+                                     done:done
+                                   opaque:opaque];
 }
 
 - (BOOL) isIosurfaceActive
@@ -2320,56 +2403,86 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     [self drawMetalTexture:texture done:done opaque:opaque];
 }
 
+- (void) hideMetalLayerIfInactive
+{
+    bool notify_hide = false;
+    qemu_mutex_lock(&cocoa_metal_lock);
+    if (iosurfActive && !qemu_metal_zc_is_active()) {
+        iosurfActive = NO;
+        qatomic_set(&cocoa_iosurf_active_flag, 0);
+        qatomic_set(&cocoa_metal_layer_visible, 0);
+        notify_hide = true;
+    }
+    qemu_mutex_unlock(&cocoa_metal_lock);
+    if (notify_hide) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (cocoaView != nil) {
+                [cocoaView syncMetalVisibilityOnMain];
+            }
+        });
+    }
+}
+
 - (void) presentIosurfaceOnPresenterForce:(BOOL)force
 {
     if (qatomic_read(&cocoa_metal_active)) {
         return;
     }
 
-    void *raw_tex = NULL;
-    uint32_t tw = 0, th = 0;
-    uint64_t seq = 0;
-    if (!qemu_metal_zc_acquire_mtl_texture(0, 0, &raw_tex, &tw, &th, &seq) ||
-        raw_tex == NULL) {
-        bool notify_hide = false;
-        qemu_mutex_lock(&cocoa_metal_lock);
-        if (iosurfActive && !qemu_metal_zc_is_active()) {
-            iosurfActive = NO;
-            qatomic_set(&cocoa_iosurf_active_flag, 0);
-            qatomic_set(&cocoa_metal_layer_visible, 0);
-            notify_hide = true;
-        }
-        qemu_mutex_unlock(&cocoa_metal_lock);
-        if (notify_hide) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (cocoaView != nil) {
-                    [cocoaView syncMetalVisibilityOnMain];
-                }
-            });
-        }
+    if (!qemu_metal_zc_is_active()) {
+        [self hideMetalLayerIfInactive];
         return;
     }
-    (void)tw;
-    (void)th;
 
-    id<MTLTexture> tex = (id<MTLTexture>)raw_tex; /* retained & reader-pinned */
     qemu_mutex_lock(&cocoa_metal_lock);
-    bool same_seq = (!force && iosurfActive && seq == iosurfPresentedSeq);
+    BOOL wasActive = iosurfActive;
+    uint64_t prevSeq = iosurfPresentedSeq;
+    BOOL canLateLatch = (metalDevice != nil && metalGeoValid);
     qemu_mutex_unlock(&cocoa_metal_lock);
-    if (same_seq) {
-        qemu_metal_zc_release_mtl_texture(raw_tex);
+
+    if (!force && wasActive && !qemu_metal_zc_has_new_frame(prevSeq)) {
         return;
     }
 
     uint64_t t0_us = cocoa_now_us();
-    /*
-     * Keep the IOSurface ring slot pinned until CAMetalLayer's GPU command
-     * buffer completes sampling it (drawMetalTexture invokes done(opaque)
-     * inside [command addCompletedHandler:] and on every early-error path).
-     */
-    BOOL ok = [self drawMetalTexture:tex
-                                done:qemu_metal_zc_release_mtl_texture
-                              opaque:raw_tex];
+    uint64_t seq = 0;
+    BOOL ok = NO;
+    if (canLateLatch) {
+        BOOL missingZc = NO;
+        ok = [self drawMetalFrameForTexture:nil
+                                lateLatchZc:YES
+                                      force:force
+                                     outSeq:&seq
+                               outMissingZc:&missingZc
+                                       done:NULL
+                                     opaque:NULL];
+        if (!ok && missingZc) {
+            [self hideMetalLayerIfInactive];
+        }
+    } else {
+        void *raw_tex = NULL;
+        uint32_t tw = 0, th = 0;
+        if (!qemu_metal_zc_acquire_mtl_texture(0, 0, &raw_tex, &tw, &th,
+                                               &seq) ||
+            raw_tex == NULL) {
+            [self hideMetalLayerIfInactive];
+            return;
+        }
+        (void)tw;
+        (void)th;
+        if (!force && wasActive && seq == prevSeq) {
+            qemu_metal_zc_release_mtl_texture(raw_tex);
+            return;
+        }
+        id<MTLTexture> tex = (id<MTLTexture>)raw_tex;
+        ok = [self drawMetalFrameForTexture:tex
+                                lateLatchZc:NO
+                                      force:force
+                                     outSeq:NULL
+                               outMissingZc:NULL
+                                       done:qemu_metal_zc_release_mtl_texture
+                                     opaque:raw_tex];
+    }
 
     if (ok) {
         bool need_show = false;
