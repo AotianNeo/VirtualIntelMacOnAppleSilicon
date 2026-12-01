@@ -1945,6 +1945,9 @@ static bool vmsvga3d_d3d11_command(struct vmsvga_state_s *s,
         /* VirtualBox overwrites the COTable entry and leaves native creation
          * lazy; redefining an already-created UAV does not destroy it here. */
         *entry = plan.entry;
+        if (s->svga3d != NULL) {
+            s->svga3d->resource_generation++;
+        }
         return vmsvga3d_d3d11_uav_define_live(
                    s->dxvk, cid, plan.view_id, entry) !=
                VMSVGA3D_D3D11_LEVEL_INVALID;
@@ -1976,6 +1979,9 @@ static bool vmsvga3d_d3d11_command(struct vmsvga_state_s *s,
 
         /* VirtualBox clears the guest entry before asking the backend to
          * release the lazily-created native view. */
+        if (s->svga3d != NULL) {
+            s->svga3d->resource_generation++;
+        }
         return vmsvga3d_d3d11_uav_destroy_live(
                    s->dxvk, cid, plan.view_id) !=
                VMSVGA3D_D3D11_LEVEL_INVALID;

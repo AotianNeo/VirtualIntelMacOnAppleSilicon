@@ -433,6 +433,7 @@ typedef struct vmsvga3d_dx_context_s {
     VMSVGA3DD3D10SOTargetsPlan pending_so_targets;
     bool pending_so_targets_valid;
     uint64_t renderer_dirty;
+    uint64_t last_views_ensured_gen;
     uint32_t vertex_buffer_max_bound;
     uint64_t vertex_buffer_modified;
     uint64_t vertex_buffer_size[SVGA3D_DX_MAX_VERTEXBUFFERS];
@@ -469,6 +470,18 @@ typedef struct vmsvga3d_surface_image_s {
     uint8_t *data;
     VMSVGA3DContentOwner content_owner;
 } VMSVGA3DSurfaceImage;
+
+static inline bool vmsvga3d_surface_image_ensure_data(
+    VMSVGA3DSurfaceImage *image)
+{
+    if (image == NULL || image->data_size == 0) {
+        return false;
+    }
+    if (image->data == NULL) {
+        image->data = g_try_malloc0(image->data_size);
+    }
+    return image->data != NULL;
+}
 
 typedef struct vmsvga3d_surface_s {
     uint32_t sid;
@@ -778,6 +791,7 @@ struct vmsvga3d_state_s {
     uint32_t gart_page_count;
     bool gart_enabled;
     uint64_t surface_write_epoch;
+    uint64_t resource_generation;
     uint32_t active_legacy_context_id;
     uint32_t active_dx_context_id;
     uint32_t active_screen_target_sid;
@@ -4055,14 +4069,14 @@ static bool vmsvga3d_surface_budget_overcommit(uint32_t sid, size_t bytes,
     return accept;
 }
 
-static void vmsvga3d_surface_install(
+static void vmsvga3d_surface_install_impl(
     struct vmsvga_state_s *s, uint32_t sid,
     SVGA3dSurfaceAllFlags surface_flags, SVGA3dSurfaceFormat format,
     const SVGA3dSurfaceFace face[SVGA3D_MAX_SURFACE_FACES],
     uint32_t multisample_count, SVGA3dMSPattern multisample_pattern,
     SVGA3dTextureFilter autogen_filter,
     uint32_t array_elements, const SVGA3dSize *mip_sizes,
-    uint32_t mip_count)
+    uint32_t mip_count, bool lazy_shadow)
 {
     struct vmsvga3d_state_s *state;
     VMSVGA3DSurface *old_surface;
@@ -4184,16 +4198,18 @@ static void vmsvga3d_surface_install(
         return;
     }
 
-    for (i = 0; i < mip_count; i++) {
-        surface->mips[i].data = g_try_malloc0(surface->mips[i].data_size);
-        if (surface->mips[i].data == NULL) {
-            VMVGA_TRACE_LOCAL(
-                VMVGA_TRACE_3D,
-                "SURFACE result=REJECT reason=ALLOC_IMAGE sid=%u format=%u "
-                "flags=0x%016" PRIx64 " mip=%u bytes=%u",
-                sid, format, surface_flags, i, surface->mips[i].data_size);
-            vmsvga3d_surface_free(surface);
-            return;
+    if (!lazy_shadow) {
+        for (i = 0; i < mip_count; i++) {
+            surface->mips[i].data = g_try_malloc0(surface->mips[i].data_size);
+            if (surface->mips[i].data == NULL) {
+                VMVGA_TRACE_LOCAL(
+                    VMVGA_TRACE_3D,
+                    "SURFACE result=REJECT reason=ALLOC_IMAGE sid=%u format=%u "
+                    "flags=0x%016" PRIx64 " mip=%u bytes=%u",
+                    sid, format, surface_flags, i, surface->mips[i].data_size);
+                vmsvga3d_surface_free(surface);
+                return;
+            }
         }
     }
 
@@ -4257,6 +4273,7 @@ static void vmsvga3d_surface_install(
     surface->fresh_zero_write_epoch = state->surface_write_epoch;
     state->surfaces[sid] = surface;
     state->surface_bytes += surface->storage_bytes;
+    state->resource_generation++;
 
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
@@ -4267,6 +4284,41 @@ static void vmsvga3d_surface_install(
         mip_count != 0 ? mip_sizes[0].height : 0,
         mip_count != 0 ? mip_sizes[0].depth : 0, multisample_count,
         surface->storage_bytes, state->surface_bytes, old_surface != NULL);
+}
+
+static void vmsvga3d_surface_install(
+    struct vmsvga_state_s *s, uint32_t sid,
+    SVGA3dSurfaceAllFlags surface_flags, SVGA3dSurfaceFormat format,
+    const SVGA3dSurfaceFace face[SVGA3D_MAX_SURFACE_FACES],
+    uint32_t multisample_count, SVGA3dMSPattern multisample_pattern,
+    SVGA3dTextureFilter autogen_filter,
+    uint32_t array_elements, const SVGA3dSize *mip_sizes,
+    uint32_t mip_count)
+{
+    vmsvga3d_surface_install_impl(
+        s, sid, surface_flags, format, face, multisample_count,
+        multisample_pattern, autogen_filter, array_elements, mip_sizes,
+        mip_count, false);
+}
+
+static void vmsvga3d_surface_install_gb(
+    struct vmsvga_state_s *s, uint32_t sid,
+    SVGA3dSurfaceAllFlags surface_flags, SVGA3dSurfaceFormat format,
+    const SVGA3dSurfaceFace face[SVGA3D_MAX_SURFACE_FACES],
+    uint32_t multisample_count, SVGA3dMSPattern multisample_pattern,
+    SVGA3dTextureFilter autogen_filter,
+    uint32_t array_elements, const SVGA3dSize *mip_sizes,
+    uint32_t mip_count)
+{
+    bool lazy_shadow =
+        s != NULL && s->svga3d_capable &&
+        s->vgpu_generation >= VMSVGA_VGPU_10 &&
+        (surface_flags & SVGA3D_SURFACE_SCREENTARGET) == 0;
+
+    vmsvga3d_surface_install_impl(
+        s, sid, surface_flags, format, face, multisample_count,
+        multisample_pattern, autogen_filter, array_elements, mip_sizes,
+        mip_count, lazy_shadow);
 }
 
 static VMSVGA3DSurface *vmsvga2d_surface_prepare(
@@ -4590,10 +4642,10 @@ static bool vmsvga3d_gb_surface_define_live(
         }
     }
 
-    vmsvga3d_surface_install(s, sid, surface_flags, format, face,
-                             multisample_count, multisample_pattern,
-                             autogen_filter, array_elements,
-                             mip_sizes, mip_count);
+    vmsvga3d_surface_install_gb(s, sid, surface_flags, format, face,
+                                multisample_count, multisample_pattern,
+                                autogen_filter, array_elements,
+                                mip_sizes, mip_count);
     if (sid < SVGA3D_MAX_SURFACE_IDS && s->svga3d->surfaces[sid] != NULL) {
         s->svga3d->surfaces[sid]->multisample_quality = multisample_quality;
         s->svga3d->surfaces[sid]->buffer_byte_stride =
@@ -4818,6 +4870,7 @@ static void vmsvga3d_surface_destroy_view_live(
      * on this backend surface.  Unrealized definitions survive SURFACE_DESTROY.
      */
     memset(binding->host + offset, 0, binding->entry_size);
+    s->svga3d->resource_generation++;
 }
 
 static bool vmsvga2d_surface_destroy_prepare_live(
@@ -4941,6 +4994,7 @@ static void vmsvga3d_surface_destroy_live(struct vmsvga_state_s *s,
 
     vmsvga3d_surface_free(surface);
     state->surfaces[sid] = NULL;
+    state->resource_generation++;
 }
 
 static bool vmsvga3d_handle_surface_define(struct vmsvga_state_s *s,
@@ -11739,6 +11793,9 @@ static bool vmsvga3d_surface_dma_box(struct vmsvga_state_s *s,
     if (guest_pitch == 0) {
         return false;
     }
+    if (execute && !vmsvga3d_surface_image_ensure_data(image)) {
+        return false;
+    }
 
     /* NV12 is stored as a full-resolution Y plane followed by a half-height
      * interleaved UV plane.  Its SVGA block descriptor represents each 2x2
@@ -12437,7 +12494,7 @@ static bool vmsvga3d_sync_buffer_shadow_if_stale(struct vmsvga_state_s *s,
 
     if (s == NULL || surface == NULL || !surface->d3d11_buffer_shadow_mob_stale ||
         surface->mips == NULL || surface->mip_count == 0 ||
-        surface->mips[0].data == NULL) {
+        !vmsvga3d_surface_image_ensure_data(&surface->mips[0])) {
         return true;
     }
 
@@ -12487,7 +12544,8 @@ static bool vmsvga3d_surface_readback_to_shadow(
 
     if (s == NULL || surface == NULL || image == NULL ||
         surface->mips == NULL || subresource >= surface->mip_count ||
-        &surface->mips[subresource] != image) {
+        &surface->mips[subresource] != image ||
+        !vmsvga3d_surface_image_ensure_data(image)) {
         return false;
     }
 
@@ -16006,6 +16064,7 @@ static bool vmsvga3d_gb_surface_invalidate_live(
      * destroys all cached views, irrespective of the requested image. */
     if (surface->format != SVGA3D_BUFFER) {
         vmsvga3d_dxvk_d3d11_surface_invalidate_views(surface->dxvk_surface);
+        s->svga3d->resource_generation++;
     }
 
     return true;
@@ -16052,9 +16111,16 @@ static bool vmsvga2d_gb_zero_surface_live(struct vmsvga_state_s *s,
         VMSVGA3DSurfaceImage *image = &surface->mips[subresource];
         SVGA3dBox box = {0};
 
-        if (image->data == NULL || image->pitch == 0 ||
-            image->plane_size == 0 || image->data_size == 0) {
+        if (image->pitch == 0 || image->plane_size == 0 ||
+            image->data_size == 0) {
             success = false;
+            continue;
+        }
+        if (image->data == NULL) {
+            box.w = image->size.width;
+            box.h = image->size.height;
+            box.d = image->size.depth;
+            (void)vmsvga3d_surface_changed_live(s, sid, subresource, &box);
             continue;
         }
 
@@ -16117,8 +16183,20 @@ static bool vmsvga3d_gb_zero_surface_live(struct vmsvga_state_s *s,
         VMSVGA3DSurfaceImage *image = &surface->mips[subresource];
         SVGA3dBox box = {0};
 
-        if (image->data == NULL || image->pitch == 0 ||
-            image->plane_size == 0 || image->data_size == 0) {
+        if (image->pitch == 0 || image->plane_size == 0 ||
+            image->data_size == 0) {
+            success = false;
+            continue;
+        }
+        if (!d3d9_resident && !d3d11_resident && image->data == NULL) {
+            /* Unallocated lazy shadow is already implicitly zero. */
+            box.w = image->size.width;
+            box.h = image->size.height;
+            box.d = image->size.depth;
+            (void)vmsvga3d_surface_changed_live(s, sid, subresource, &box);
+            continue;
+        }
+        if (!vmsvga3d_surface_image_ensure_data(image)) {
             success = false;
             continue;
         }

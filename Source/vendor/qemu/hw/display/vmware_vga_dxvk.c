@@ -69,8 +69,8 @@ struct vmsvga3d_dxvk_perf_s {
 };
 
 #define VMSVGA3D_DXVK_D3D9_VERTEX_DECL_CACHE_LIMIT 256u
-#define VMSVGA3D_DXVK_SHADER_VARIANT_LIMIT 4u
-#define VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT 4u
+#define VMSVGA3D_DXVK_SHADER_VARIANT_LIMIT 16u
+#define VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT 64u
 #define VMSVGA3D_DXVK_SCREEN_READBACK_RECTS 32u
 
 typedef struct vmsvga3d_dxvk_d3d9_vertex_declaration_key_s {
@@ -307,8 +307,8 @@ struct vmsvga3d_dxvk_shader_variant_s {
     uint8_t *bytecode;
     uint32_t bytecode_size;
     uint32_t stream_output_id;
-    VMSVGA3DDxvkShaderVariantKey
-        pipeline_keys[VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT];
+    VMSVGA3DDxvkShaderVariantKey *pipeline_keys;
+    uint32_t pipeline_key_capacity;
     uint32_t pipeline_key_count;
     uint32_t pipeline_key_next;
     uint64_t last_used;
@@ -8598,6 +8598,7 @@ static void vmsvga3d_dxvk_d3d11_shader_variant_free(
             variant->shader, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
     }
 #endif
+    g_free(variant->pipeline_keys);
     g_free(variant->bytecode);
     g_free(variant);
 }
@@ -8752,6 +8753,35 @@ vmsvga3d_dxvk_d3d11_shader_variant_find(
     return NULL;
 }
 
+static bool vmsvga3d_dxvk_pipeline_variant_key_equal(
+    const VMSVGA3DD3D10PipelineVariantKey *a,
+    const VMSVGA3DD3D10PipelineVariantKey *b)
+{
+    if (a->vs_input_count != b->vs_input_count ||
+        a->ps_resource_count != b->ps_resource_count ||
+        memcmp(a->shader_ids, b->shader_ids, sizeof(a->shader_ids)) != 0 ||
+        memcmp(a->ps_output_types, b->ps_output_types,
+               sizeof(a->ps_output_types)) != 0 ||
+        memcmp(a->shader_generations, b->shader_generations,
+               sizeof(a->shader_generations)) != 0) {
+        return false;
+    }
+    if (a->vs_input_count != 0 &&
+        memcmp(a->vs_inputs, b->vs_inputs,
+               MIN(a->vs_input_count,
+                   VMSVGA3D_D3D10_PIPELINE_VARIANT_MAX_INPUTS) *
+                   sizeof(a->vs_inputs[0])) != 0) {
+        return false;
+    }
+    if (a->ps_resource_count != 0 &&
+        memcmp(a->ps_resources, b->ps_resources,
+               MIN(a->ps_resource_count, SVGA3D_DX_MAX_SRVIEWS) *
+                   sizeof(a->ps_resources[0])) != 0) {
+        return false;
+    }
+    return true;
+}
+
 static const VMSVGA3DDxvkShaderVariantKey *
 vmsvga3d_dxvk_d3d11_shader_variant_key_find(
     const VMSVGA3DDxvkShaderVariant *variant,
@@ -8759,12 +8789,13 @@ vmsvga3d_dxvk_d3d11_shader_variant_key_find(
 {
     uint32_t i;
 
-    if (variant == NULL || key == NULL) {
+    if (variant == NULL || key == NULL || variant->pipeline_keys == NULL) {
         return NULL;
     }
 
     for (i = 0; i < variant->pipeline_key_count; i++) {
-        if (memcmp(&variant->pipeline_keys[i].key, key, sizeof(*key)) == 0) {
+        if (vmsvga3d_dxvk_pipeline_variant_key_equal(
+                &variant->pipeline_keys[i].key, key)) {
             return &variant->pipeline_keys[i];
         }
     }
@@ -8790,7 +8821,27 @@ vmsvga3d_dxvk_d3d11_shader_variant_key_record(
     }
 
     if (variant->pipeline_key_count < VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT) {
-        index = variant->pipeline_key_count++;
+        if (variant->pipeline_key_count >= variant->pipeline_key_capacity) {
+            uint32_t new_cap = variant->pipeline_key_capacity != 0
+                                   ? MIN(variant->pipeline_key_capacity * 2u,
+                                         VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT)
+                                   : 4u;
+            VMSVGA3DDxvkShaderVariantKey *grown = g_try_renew(
+                VMSVGA3DDxvkShaderVariantKey, variant->pipeline_keys, new_cap);
+            if (grown == NULL) {
+                if (variant->pipeline_key_count == 0) {
+                    return NULL;
+                }
+                index = variant->pipeline_key_next++ %
+                        variant->pipeline_key_count;
+            } else {
+                variant->pipeline_keys = grown;
+                variant->pipeline_key_capacity = new_cap;
+                index = variant->pipeline_key_count++;
+            }
+        } else {
+            index = variant->pipeline_key_count++;
+        }
     } else {
         index = variant->pipeline_key_next++ %
                 VMSVGA3D_DXVK_SHADER_VARIANT_KEY_LIMIT;

@@ -287,6 +287,9 @@ struct VMPortState {
     uint32_t pending_res_h;
     uint32_t last_sent_res_w;
     uint32_t last_sent_res_h;
+    uint32_t pending_res_retry_w;
+    uint32_t pending_res_retry_h;
+    uint8_t pending_res_retry_left;
 
     /* CopyPaste V4 + legacy V1 QEMU clipboard peer bridge */
     QemuClipboardPeer cbpeer;
@@ -548,6 +551,9 @@ void vmport_tclo_request_resolution(uint32_t width, uint32_t height)
     port_state->pending_res_h = height;
     port_state->pending_res_active = true;
     port_state->pending_res_fallback = false;
+    port_state->pending_res_retry_w = width;
+    port_state->pending_res_retry_h = height;
+    port_state->pending_res_retry_left = 2;
 }
 
 void vmport_tclo_queue(const char *command)
@@ -801,6 +807,9 @@ static void vmport_guestrpc_reset_runtime(VMPortState *s)
     s->pending_res_fallback = false;
     s->last_sent_res_w = 0;
     s->last_sent_res_h = 0;
+    s->pending_res_retry_w = 0;
+    s->pending_res_retry_h = 0;
+    s->pending_res_retry_left = 0;
     s->last_h2g_text_hash = 0;
     s->last_h2g_text_len = 0;
     s->last_h2g_png_hash = 0;
@@ -1804,6 +1813,7 @@ static void vmport_tclo_dequeue_reply(VMPortState *s,
             s->screen_size_func(s->screen_size_opaque, &cur_w, &cur_h) &&
             cur_w == s->pending_res_w && cur_h == s->pending_res_h) {
             s->pending_res_active = false;
+            s->pending_res_retry_left = 0;
             vmport_guestrpc_set_reply_bytes(channel, NULL, 0);
             return;
         }
@@ -1851,6 +1861,22 @@ static void vmport_tclo_on_guest_identified(VMPortState *s,
     /* If a newer desktop session opens toolbox-dnd, reset V4 state cleanly. */
     if (strcmp(channel->state.tclo_app, "toolbox-dnd") == 0) {
         vmport_cp_v4_reset(s);
+        if (!s->pending_res_active && s->pending_res_retry_left > 0 &&
+            s->pending_res_retry_w > 0 && s->pending_res_retry_h > 0) {
+            uint32_t cur_w = 0, cur_h = 0;
+            if (!s->screen_size_func ||
+                !s->screen_size_func(s->screen_size_opaque, &cur_w, &cur_h) ||
+                cur_w != s->pending_res_retry_w ||
+                cur_h != s->pending_res_retry_h) {
+                s->pending_res_w = s->pending_res_retry_w;
+                s->pending_res_h = s->pending_res_retry_h;
+                s->pending_res_active = true;
+                s->pending_res_fallback = false;
+                s->pending_res_retry_left--;
+            } else {
+                s->pending_res_retry_left = 0;
+            }
+        }
     }
 
     /* Standard VMware Tools startup handshake:
@@ -2104,6 +2130,9 @@ static void vmport_guestrpc_finish_request(VMPortState *s,
                     s->pending_res_active = true;
                     s->pending_res_fallback = true;
                 }
+            } else if (channel->state.tclo_last_was_res &&
+                       g_str_has_prefix(request, "OK")) {
+                s->pending_res_retry_left = 0;
             }
             channel->state.tclo_last_was_topo = false;
             channel->state.tclo_last_was_res = false;

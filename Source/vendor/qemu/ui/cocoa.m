@@ -977,6 +977,7 @@ static void handleAnyDeviceErrors(Error * err)
     int64_t programmaticResizeUntilMs;
     BOOL inProgrammaticResize;
     BOOL userResized;
+    BOOL userResizedBeforeFullScreen;
     QEMUCursor *cursor;
     NSCursor *guestNSCursor;
     BOOL guestCursorTransparent;
@@ -1003,6 +1004,8 @@ static void handleAnyDeviceErrors(Error * err)
 - (void) resizeWindow;
 - (void) resetWindowSize;
 - (BOOL) hasUserResized;
+- (void) captureUserResizedBeforeFullScreen;
+- (void) restoreUserResizedAfterFullScreen;
 - (void) grabMouse;
 - (void) ungrabMouse;
 - (BOOL) usesNativeHostCursor;
@@ -1644,6 +1647,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
     NSSize cur = [self frame].size;
     if (fabs(cur.width - targetW) < 1.0 && fabs(cur.height - targetH) < 1.0) {
+        if (!userResized) {
+            programmaticResizeSize = cur;
+        }
         return;
     }
 
@@ -1685,6 +1691,19 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (BOOL) hasUserResized
 {
     return userResized;
+}
+
+- (void) captureUserResizedBeforeFullScreen
+{
+    userResizedBeforeFullScreen = userResized;
+}
+
+- (void) restoreUserResizedAfterFullScreen
+{
+    if (!userResizedBeforeFullScreen) {
+        userResized = NO;
+    }
+    userResizedBeforeFullScreen = NO;
 }
 
 - (void) resetWindowSize
@@ -1842,7 +1861,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     cocoa_normalize_dynamic_res(&w, &h);
 
     if (screen.width == (int)w && screen.height == (int)h &&
-        lastSentResizeW == w && lastSentResizeH == h) {
+        ((lastSentResizeW == w && lastSentResizeH == h) ||
+         lastSentResizeW == 0)) {
+        lastSentResizeW = w;
+        lastSentResizeH = h;
         return;
     }
     lastSentResizeW = w;
@@ -1876,7 +1898,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         return;
     }
 
-    NSSize frameSize = ([win styleMask] & NSWindowStyleMaskFullScreen)
+    bool isFullscreen = ([win styleMask] & NSWindowStyleMaskFullScreen) != 0;
+    NSSize frameSize = isFullscreen
                        ? [self screenSafeAreaSize]
                        : [self frame].size;
     if (frameSize.width <= 0 || frameSize.height <= 0) {
@@ -1893,6 +1916,35 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         }
     }
 
+    /* Never treat a delayed AppKit layout/backing/screen notification at the
+     * host window's unchanged programmatic size (e.g. during 1024x768 BIOS/boot)
+     * as a manual user resize after the 1.2s timer expires. */
+    if (!isFullscreen && !userResized && ![win inLiveResize]) {
+        if (programmaticResizeSize.width > 0 &&
+            programmaticResizeSize.height > 0 &&
+            fabs(frameSize.width - programmaticResizeSize.width) < 2.0 &&
+            fabs(frameSize.height - programmaticResizeSize.height) < 2.0) {
+            return;
+        }
+    }
+
+    CGFloat scale = (g_strcmp0(getenv("VMVGA_DYNAMIC_RES_LOGICAL"), "1") == 0)
+                    ? 1.0
+                    : ([win backingScaleFactor] > 0 ? [win backingScaleFactor]
+                                                    : 1.0);
+    NSSize pxSize = NSMakeSize(frameSize.width * scale,
+                               frameSize.height * scale);
+    if (pxSize.width <= 0 || pxSize.height <= 0) {
+        return;
+    }
+    uint32_t normW = (uint32_t)llround(pxSize.width);
+    uint32_t normH = (uint32_t)llround(pxSize.height);
+    cocoa_normalize_dynamic_res(&normW, &normH);
+    if (!isFullscreen && !userResized && ![win inLiveResize] &&
+        screen.width == (int)normW && screen.height == (int)normH) {
+        return;
+    }
+
     userResized = YES;
     if (resizeDebounceTimer) {
         [resizeDebounceTimer invalidate];
@@ -1905,23 +1957,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     if ([win inLiveResize]) {
         return;
     }
-    /*
-     * frameSize is already in window/superview points (NOT self.bounds coords,
-     * which updateBounds scales to screen.width x screen.height).  Multiply by
-     * backingScaleFactor directly instead of [self convertSizeToBacking:], which
-     * would multiply by frameSize/screenSize a second time.
-     */
-    CGFloat scale = (g_strcmp0(getenv("VMVGA_DYNAMIC_RES_LOGICAL"), "1") == 0)
-                    ? 1.0
-                    : ([win backingScaleFactor] > 0 ? [win backingScaleFactor]
-                                                    : 1.0);
-    NSSize pxSize = NSMakeSize(frameSize.width * scale,
-                               frameSize.height * scale);
-    if (pxSize.width <= 0 || pxSize.height <= 0) {
-        return;
-    }
-    pendingResizeW = (uint32_t)llround(pxSize.width);
-    pendingResizeH = (uint32_t)llround(pxSize.height);
+    pendingResizeW = normW;
+    pendingResizeH = normH;
 
     resizeDebounceTimer = [[NSTimer scheduledTimerWithTimeInterval:delay
                                                             target:self
@@ -3438,6 +3475,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void)windowDidEnterFullScreen:(NSNotification *)notification
 {
+    [cocoaView captureUserResizedBeforeFullScreen];
     [cocoaView grabMouse];
     [cocoaView updateBounds];
     [cocoaView scheduleDynamicResizeWithDelay:0.1];
@@ -3446,10 +3484,13 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void)windowDidExitFullScreen:(NSNotification *)notification
 {
+    [cocoaView restoreUserResizedAfterFullScreen];
     [cocoaView resizeWindow];
     [cocoaView updateBounds];
     [cocoaView ungrabMouse];
-    [cocoaView scheduleDynamicResizeWithDelay:0.1];
+    if ([cocoaView hasUserResized]) {
+        [cocoaView scheduleDynamicResizeWithDelay:0.1];
+    }
     [cocoaView presentIosurfaceForce:YES];
 }
 

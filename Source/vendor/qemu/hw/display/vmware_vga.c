@@ -12965,7 +12965,10 @@ static void vmsvga_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
         cur_w = vmsvga_read_width(s);
         cur_h = vmsvga_read_height(s);
     }
-    if (w == last_w && h == last_h && cur_w == w && cur_h == h) {
+    if (cur_w == w && cur_h == h &&
+        ((w == last_w && h == last_h) || (last_w == 0 && last_h == 0))) {
+        last_w = w;
+        last_h = h;
         return;
     }
     last_w = w;
