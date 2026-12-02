@@ -1589,6 +1589,16 @@ static bool vmsvga3d_gbo_transfer_cursor(struct vmsvga_state_s *s,
             if (!write_guest && likely(run->cache.ptr != NULL) &&
                 likely(within < run->cache.len &&
                        chunk <= run->cache.len - within)) {
+                if (run_index + 4u < gbo->run_count) {
+                    const VMSVGA3DGBORun *pf = &gbo->runs[run_index + 4u];
+                    if (likely(pf->cache_valid && pf->cache.ptr != NULL)) {
+                        __builtin_prefetch(pf->cache.ptr, 0, 1);
+                        if (pf->cache.len > 2048u) {
+                            __builtin_prefetch(
+                                (const uint8_t *)pf->cache.ptr + 2048u, 0, 1);
+                        }
+                    }
+                }
                 memcpy(dst, (const uint8_t *)run->cache.ptr + within, chunk);
                 dst = (uint8_t *)dst + chunk;
                 ok = true;
@@ -2272,6 +2282,12 @@ static bool vmsvga3d_mob_read_2d_strided(struct vmsvga_state_s *s,
                 if (likely(run->cache_valid && run->cache.ptr != NULL &&
                            within < run->cache.len &&
                            chunk <= run->cache.len - within)) {
+                    if (run_index + 4u < gbo->run_count) {
+                        const VMSVGA3DGBORun *pf = &gbo->runs[run_index + 4u];
+                        if (likely(pf->cache_valid && pf->cache.ptr != NULL)) {
+                            __builtin_prefetch(pf->cache.ptr, 0, 1);
+                        }
+                    }
                     memcpy(dst, (const uint8_t *)run->cache.ptr + within,
                            chunk);
                 } else {

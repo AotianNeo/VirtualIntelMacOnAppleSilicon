@@ -26,7 +26,7 @@
 
 #include "vmware_vga_metal.h"
 
-#define VMSVGA_METAL_RING_SLOTS 6u
+#define VMSVGA_METAL_RING_SLOTS 8u
 #define VMSVGA_METAL_TILE_W 32u
 #define VMSVGA_METAL_TILE_H 16u
 #define VMSVGA_METAL_TILE_PIXELS (VMSVGA_METAL_TILE_W * VMSVGA_METAL_TILE_H)
@@ -615,7 +615,10 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
                 uint32_t cand = (g_zc_next_slot + attempt) % VMSVGA_METAL_RING_SLOTS;
                 if ((int)cand != g_zc_ready_slot &&
                     !g_zc_slots[cand].in_flight &&
-                    g_zc_slots[cand].reader_refs == 0) {
+                    g_zc_slots[cand].reader_refs == 0 &&
+                    (wait_round >= 4 ||
+                     g_zc_slots[cand].io_surface == NULL ||
+                     !IOSurfaceIsInUse(g_zc_slots[cand].io_surface))) {
                     chosen_i = (int)cand;
                     break;
                 }
@@ -647,7 +650,7 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
             }
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 5000000L;
+            ts.tv_nsec += 1000000L;
             if (ts.tv_nsec >= 1000000000L) {
                 ts.tv_sec += 1;
                 ts.tv_nsec -= 1000000000L;
@@ -758,10 +761,13 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
             }
         }];
 
-        [cb commit];
+        /* Enqueue while queue lock is held to preserve FIFO ordering with MVK,
+         * then commit outside lock_queue so MVK/DXVK never stalls on commit. */
+        [cb enqueue];
         if (unlock_queue != NULL) {
             unlock_queue(lock_ctx);
         }
+        [cb commit];
         [dst_tex release];
 
         g_stats.zc_submits++;
