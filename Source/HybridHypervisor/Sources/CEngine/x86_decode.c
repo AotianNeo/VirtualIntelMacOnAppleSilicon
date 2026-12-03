@@ -369,7 +369,8 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             }
         } else if (opc >= 0x90 && opc <= 0x97) {
             if (opc == 0x90 && !(rex & 1)) {
-                in->op = OP_NOP; // also pause with F3
+                in->op = OP_NOP;
+                in->sub = (in->rep == 0xF3) ? 1 : 0; // F3 90 = PAUSE -> emit ARM64 yield
                 in->rep = 0;
             } else {
                 in->op = OP_XCHG;
@@ -1375,6 +1376,7 @@ static bool fast_decode_scalar(u64 rip, Insn *in, const u8 *b, int avail) {
         case 0x94: case 0x95: case 0x96: case 0x97:
             if (opc == 0x90 && !(rex & 1)) {
                 in->op = OP_NOP;
+                in->sub = (in->rep == 0xF3) ? 1 : 0; // F3 90 = PAUSE -> emit ARM64 yield
                 in->rep = 0;
             } else {
                 in->op = OP_XCHG;

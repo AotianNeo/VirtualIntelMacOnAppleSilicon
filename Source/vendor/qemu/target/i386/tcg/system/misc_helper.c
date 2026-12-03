@@ -412,6 +412,24 @@ void helper_wrmsr(CPUX86State *env)
             }
         }
         break;
+    case HV_X64_MSR_SCONTROL ... HV_X64_MSR_EOM:
+    case HV_X64_MSR_SINT0 ... HV_X64_MSR_SINT15:
+    case HV_X64_MSR_STIMER0_CONFIG ... HV_X64_MSR_STIMER3_COUNT: {
+        bool locked = bql_locked();
+        bool ok;
+        if (!locked) {
+            bql_lock();
+        }
+        ok = x86_hv_synic_msr_write_bql(env_archcpu(env),
+                                        (uint32_t)env->regs[R_ECX], val);
+        if (!locked) {
+            bql_unlock();
+        }
+        if (!ok) {
+            goto error;
+        }
+        break;
+    }
     default:
         if ((uint32_t)env->regs[R_ECX] >= MSR_MC0_CTL
             && (uint32_t)env->regs[R_ECX] < MSR_MC0_CTL +
@@ -599,6 +617,9 @@ void helper_rdmsr(CPUX86State *env)
     case HV_X64_MSR_VP_INDEX:
         val = tcg_hv_active(x86_cpu) ? (uint64_t)env_cpu(env)->cpu_index : 0;
         break;
+    case HV_X64_MSR_VP_RUNTIME:
+        val = tcg_hv_active(x86_cpu) ? (uint64_t)cpu_get_ticks() / 100ULL : 0;
+        break;
     case HV_X64_MSR_TIME_REF_COUNT:
         val = tcg_hv_active(x86_cpu) ? (uint64_t)cpu_get_ticks() / 100ULL : 0;
         break;
@@ -624,6 +645,24 @@ void helper_rdmsr(CPUX86State *env)
     case HV_X64_MSR_APIC_ASSIST_PAGE:
         val = tcg_hv_active(x86_cpu) ? env->msr_hv_vapic : 0;
         break;
+    case HV_X64_MSR_SCONTROL ... HV_X64_MSR_EOM:
+    case HV_X64_MSR_SINT0 ... HV_X64_MSR_SINT15:
+    case HV_X64_MSR_STIMER0_CONFIG ... HV_X64_MSR_STIMER3_COUNT: {
+        bool locked = bql_locked();
+        bool ok;
+        if (!locked) {
+            bql_lock();
+        }
+        ok = x86_hv_synic_msr_read_bql(x86_cpu, (uint32_t)env->regs[R_ECX],
+                                       &val);
+        if (!locked) {
+            bql_unlock();
+        }
+        if (!ok) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
+        break;
+    }
     default:
         if ((uint32_t)env->regs[R_ECX] >= MSR_MC0_CTL
             && (uint32_t)env->regs[R_ECX] < MSR_MC0_CTL +

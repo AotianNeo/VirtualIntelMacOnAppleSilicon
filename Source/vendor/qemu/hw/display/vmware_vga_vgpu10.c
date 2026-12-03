@@ -9116,6 +9116,7 @@ static bool vmsvga3d_d3d10_pipeline_so_targets_live(
 
 static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
 {
+    static int profile_enabled = -1;
     struct vmsvga_perf_counters_s *p;
     struct vmsvga_perf_counters_s *l;
     struct vmsvga3d_dxvk_perf_s *d;
@@ -9123,6 +9124,14 @@ static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
     int64_t now_us;
     uint64_t elapsed_ms;
     uint64_t interval_ms;
+
+    if (G_UNLIKELY(profile_enabled < 0)) {
+        profile_enabled =
+            g_strcmp0(g_getenv("VMVGA_PROFILE"), "1") == 0 ? 1 : 0;
+    }
+    if (!profile_enabled) {
+        return;
+    }
 
     if (s == NULL || s->dxvk == NULL) {
         return;

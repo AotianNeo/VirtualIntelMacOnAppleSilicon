@@ -2355,8 +2355,8 @@ static bool vmsvga3d_dxvk_upload_image(VMSVGA3DDxvk *dxvk,
     uint32_t planes;
     uint32_t rows;
 
-    if (image == NULL || image->data == NULL || image->pitch == 0 ||
-        image->plane_size == 0 || image->data_size == 0 ||
+    if (image == NULL || !vmsvga3d_surface_image_ensure_data(image) ||
+        image->pitch == 0 || image->plane_size == 0 || image->data_size == 0 ||
         image->plane_size % image->pitch != 0 ||
         image->data_size % image->plane_size != 0) {
         return false;
@@ -2379,8 +2379,8 @@ static bool vmsvga3d_dxvk_readback_image(
 {
     uint32_t rows;
 
-    if (image == NULL || image->data == NULL || image->pitch == 0 ||
-        image->plane_size == 0 || image->size.depth != 1 ||
+    if (image == NULL || !vmsvga3d_surface_image_ensure_data(image) ||
+        image->pitch == 0 || image->plane_size == 0 || image->size.depth != 1 ||
         image->plane_size % image->pitch != 0) {
         return false;
     }
@@ -2406,8 +2406,8 @@ VMSVGA3DD3D9AccelResult vmsvga3d_d3d9_runtime_upload_surface_image(
     }
 
     if (surface->dxvk_surface == NULL || level >= surface->mip_count ||
-        image->data == NULL || offset > image->data_size ||
-        size > image->data_size - offset) {
+        !vmsvga3d_surface_image_ensure_data(image) ||
+        offset > image->data_size || size > image->data_size - offset) {
         return VMSVGA3D_D3D9_ACCEL_FAILED;
     }
 
@@ -2450,7 +2450,7 @@ VMSVGA3DD3D9AccelResult vmsvga3d_d3d9_runtime_readback_surface_image(
     }
 
     if (surface->dxvk_surface == NULL || level >= surface->mip_count ||
-        image->data == NULL) {
+        !vmsvga3d_surface_image_ensure_data(image)) {
         return VMSVGA3D_D3D9_ACCEL_FAILED;
     }
 
@@ -2490,7 +2490,8 @@ VMSVGA3DD3D9AccelResult vmsvga3d_d3d9_runtime_readback_surface_rects(
     }
 
     if (surface->dxvk_surface == NULL || surface->multisample_count > 1 ||
-        level >= surface->mip_count || image->data == NULL ||
+        level >= surface->mip_count ||
+        !vmsvga3d_surface_image_ensure_data(image) ||
         image->pitch == 0 || image->data_size == 0 || image->size.depth != 1 ||
         info.block_width != 1 || info.block_height != 1 ||
         info.block_depth != 1 || info.bytes_per_block != bytes_per_pixel) {
@@ -2539,8 +2540,11 @@ static bool vmsvga3d_surface_shadow_zero(const VMSVGA3DSurface *surface)
         const VMSVGA3DSurfaceImage *image = &surface->mips[level];
         uint32_t i;
 
-        if (image->data == NULL || image->data_size == 0) {
+        if (image->data_size == 0) {
             return false;
+        }
+        if (image->data == NULL) {
+            continue;
         }
         for (i = 0; i < image->data_size; i++) {
             if (image->data[i] != 0) {
@@ -2703,6 +2707,10 @@ static void vmsvga3d_dxvk_sync_surface_from_cpu(struct vmsvga_state_s *s,
         info.resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_CUBE_TEXTURE ||
         info.resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_VOLUME_TEXTURE) {
         for (level = 0; level < surface->mip_count; level++) {
+            if ((info.usage & D3D9_USAGE_RENDERTARGET) != 0 &&
+                surface->mips[level].data == NULL) {
+                continue;
+            }
             if (!vmsvga3d_dxvk_upload_image(s->dxvk, surface->dxvk_surface, level,
                                             &surface->mips[level])) {
                 vmsvga3d_legacy_surface_evict(s, surface);
@@ -2718,7 +2726,8 @@ static void vmsvga3d_dxvk_sync_surface_from_cpu(struct vmsvga_state_s *s,
      * frame.  VMVGA_BUFFER_EVICT=1 restores the old behaviour. */
     if ((info.resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_VERTEX_BUFFER ||
          info.resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_INDEX_BUFFER) &&
-        surface->mip_count == 1 && surface->mips[0].data != NULL &&
+        surface->mip_count == 1 &&
+        vmsvga3d_surface_image_ensure_data(&surface->mips[0]) &&
         g_strcmp0(getenv("VMVGA_BUFFER_EVICT"), "1") != 0 &&
         vmsvga3d_dxvk_surface_upload_buffer(
             s->dxvk, surface->dxvk_surface, surface->mips[0].data,
@@ -2728,10 +2737,15 @@ static void vmsvga3d_dxvk_sync_surface_from_cpu(struct vmsvga_state_s *s,
     }
 
     if (info.resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE &&
-        surface->mip_count == 1 &&
-        vmsvga3d_dxvk_upload_image(s->dxvk, surface->dxvk_surface, 0,
-                                   &surface->mips[0])) {
-        return;
+        surface->mip_count == 1) {
+        if ((info.usage & D3D9_USAGE_RENDERTARGET) != 0 &&
+            surface->mips[0].data == NULL) {
+            return;
+        }
+        if (vmsvga3d_dxvk_upload_image(s->dxvk, surface->dxvk_surface, 0,
+                                       &surface->mips[0])) {
+            return;
+        }
     }
 
     vmsvga3d_legacy_surface_evict(s, surface);
@@ -3193,7 +3207,7 @@ static bool vmsvga3d_dxvk_materialize_buffer(
 
     if (!vmsvga3d_dxvk_handoff_d3d11_to_shadow(s, surface) ||
         surface->mip_count != 1 || surface->mips == NULL ||
-        surface->mips[0].data == NULL ||
+        !vmsvga3d_surface_image_ensure_data(&surface->mips[0]) ||
         surface->mips[0].data_size < surface->storage_bytes ||
         !vmsvga3d_d3d9_transfer_surface_info(s, surface, &before)) {
         return false;
@@ -5821,6 +5835,11 @@ VMSVGA3DD3D9AccelResult vmsvga3d_d3d9_runtime_surface_copy(
                 plan->stretch_filter)) {
             return VMSVGA3D_D3D9_ACCEL_UNAVAILABLE;
         }
+    }
+
+    if ((destination_info.usage & D3D9_USAGE_RENDERTARGET) != 0 &&
+        destination_image->data == NULL) {
+        return VMSVGA3D_D3D9_ACCEL_COMPLETE;
     }
 
     for (i = 0; i < box_count; i++) {

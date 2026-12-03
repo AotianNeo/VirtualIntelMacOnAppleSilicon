@@ -28,7 +28,9 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
 #include <crt_externs.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/task_policy.h>
 
 #include "qemu/help-texts.h"
 #include "qemu-main.h"
@@ -173,8 +175,18 @@ typedef struct CocoaPendingMouse {
 
 static QemuMutex cocoa_mouse_lock;
 static QEMUBH *cocoa_mouse_bh;
+static QEMUBH *cocoa_activity_bh;
 static CocoaPendingMouse cocoa_pending_mouse;
 static bool cocoa_mouse_bh_ready;
+static uint64_t cocoa_last_activity_ns;
+static uint64_t cocoa_last_cb_poll_ns;
+static uint32_t cocoa_dcl_idle_throttled;
+static uint32_t cocoa_vsync_idle_throttled;
+static uint32_t cocoa_vsync_armed_atomic;
+static uint32_t cocoa_vsync_target_hz_atomic = 60;
+static uint32_t cocoa_vsync_cadl_cur_hz;
+
+static void cocoa_note_activity(void);
 
 static const char *const cocoa_metal_quad_msl =
     "#include <metal_stdlib>\n"
@@ -236,6 +248,20 @@ static bool cocoa_clipboard_sync_enabled(void)
 static bool cocoa_no_activate_enabled(void)
 {
     return g_strcmp0(getenv("QEMU_COCOA_NO_ACTIVATE"), "1") == 0;
+}
+
+/* Match Parallels TaskPolicy::SetForeground: switch Mach task category between
+ * TASK_FOREGROUND_APPLICATION when focused and TASK_DEFAULT_APPLICATION when
+ * unfocused so macOS XNU enables timer coalescing & energy-efficient placement
+ * automatically without PRIO_DARWIN_BG throttling. */
+static void cocoa_update_task_foreground_policy(bool foreground)
+{
+    task_category_policy_data_t cat = {
+        .role = foreground ? TASK_FOREGROUND_APPLICATION
+                           : TASK_DEFAULT_APPLICATION
+    };
+    (void)task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY,
+                          (task_policy_t)&cat, TASK_CATEGORY_POLICY_COUNT);
 }
 
 static bool cocoa_native_cursor_enabled(void)
@@ -379,6 +405,27 @@ static uint64_t cocoa_query_screen_refresh_period_ns(NSScreen *scr,
     if (period_ns == 0) {
         uint32_t eff_hz = (out_hz && *out_hz >= 24) ? *out_hz : rounded_hz;
         period_ns = eff_hz >= 24 ? (1000000000ULL / eff_hz) : 16666667ULL;
+    }
+
+    {
+        const char *vsync_env = getenv("VMVGA_VSYNC_HZ");
+        if (vsync_env && vsync_env[0] != '\0') {
+            char *end = NULL;
+            unsigned long explicit_hz = strtoul(vsync_env, &end, 10);
+            if (end != vsync_env && *end == '\0' &&
+                explicit_hz >= 24 && explicit_hz <= 240) {
+                uint32_t phys_hz =
+                    (out_hz && *out_hz >= 24) ? *out_hz : rounded_hz;
+                uint32_t capped_hz =
+                    (phys_hz >= 24 && explicit_hz > phys_hz)
+                        ? phys_hz
+                        : (uint32_t)explicit_hz;
+                if (out_hz) {
+                    *out_hz = capped_hz;
+                }
+                return 1000000000ULL / (uint64_t)capped_hz;
+            }
+        }
     }
     return period_ns;
 }
@@ -540,6 +587,27 @@ static void cocoa_vsync_filter_and_notify(void)
     if (@available(macOS 14.0, *)) {
         if (cocoa_vsync_cadl != nil && sender == cocoa_vsync_cadl) {
             CADisplayLink *dl = (CADisplayLink *)sender;
+            if (!qatomic_read(&cocoa_vsync_armed_atomic)) {
+                qatomic_set(&cocoa_vsync_idle_throttled, 1u);
+                dl.paused = YES;
+                return;
+            }
+            uint64_t now_ns = cocoa_now_ns();
+            uint64_t last_act = qatomic_read(&cocoa_last_activity_ns);
+            bool want_idle = !qatomic_read(&cocoa_window_visible_atomic) ||
+                             (last_act > 0 && now_ns > last_act &&
+                              (now_ns - last_act) > 1200000000ULL);
+            uint32_t thz = qatomic_read(&cocoa_vsync_target_hz_atomic);
+            if (thz < 24 || thz > 240) {
+                thz = 60;
+            }
+            uint32_t desired_hz = want_idle ? 24u : thz;
+            if (cocoa_vsync_cadl_cur_hz != desired_hz) {
+                float f = (float)desired_hz;
+                dl.preferredFrameRateRange = CAFrameRateRangeMake(f, f, f);
+                cocoa_vsync_cadl_cur_hz = desired_hz;
+            }
+            qatomic_set(&cocoa_vsync_idle_throttled, want_idle ? 1u : 0u);
             double ts = dl.timestamp;
             double tts = dl.targetTimestamp;
             if (ts > 0.0) {
@@ -607,7 +675,7 @@ static bool cocoa_vsync_ensure_thread_locked(void)
         cocoa_vsync_thread_entry();
     }];
     thr.name = @"qemu-cocoa-vsync";
-    thr.qualityOfService = NSQualityOfServiceUserInteractive;
+    thr.qualityOfService = NSQualityOfServiceUserInitiated;
     cocoa_vsync_thread = thr;
     [thr start];
     dispatch_semaphore_wait(cocoa_vsync_ready_sem, DISPATCH_TIME_FOREVER);
@@ -643,6 +711,9 @@ static void cocoa_vsync_rebuild_locked(NSScreen *scr, CGDirectDisplayID display_
     cocoa_vsync_display_id = display_id;
     cocoa_vsync_hz = hz;
     cocoa_vsync_period_ns = period_ns;
+    if (hz >= 24 && hz <= 240) {
+        qatomic_set(&cocoa_vsync_target_hz_atomic, hz);
+    }
     qatomic_set(&cocoa_display_id_atomic, (uint32_t)display_id);
     qatomic_set(&cocoa_vsync_period_ns_atomic, period_ns);
     if (period_ns > 0) {
@@ -690,7 +761,9 @@ static void cocoa_vsync_rebuild_locked(NSScreen *scr, CGDirectDisplayID display_
                             float f = (float)targetHz;
                             dl.preferredFrameRateRange =
                                 CAFrameRateRangeMake(f, f, f);
+                            cocoa_vsync_cadl_cur_hz = targetHz;
                         }
+                        dl.paused = !qatomic_read(&cocoa_vsync_armed_atomic);
                         [dl addToRunLoop:[NSRunLoop currentRunLoop]
                                  forMode:NSRunLoopCommonModes];
                         cocoa_vsync_cadl = [dl retain];
@@ -753,16 +826,54 @@ static void cocoa_vsync_rebuild_locked(NSScreen *scr, CGDirectDisplayID display_
 #pragma clang diagnostic pop
 }
 
+static void cocoa_vsync_wake_async(void)
+{
+    if (!qatomic_read(&cocoa_vsync_inited) ||
+        !qatomic_read(&cocoa_vsync_armed_atomic)) {
+        return;
+    }
+    if (qemu_mutex_trylock(&cocoa_vsync_lock) != 0) {
+        return;
+    }
+    if (qatomic_read(&cocoa_vsync_inited) && cocoa_vsync_runloop != NULL) {
+        CFRunLoopRef rl = cocoa_vsync_runloop;
+        CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
+            if (@available(macOS 14.0, *)) {
+                if (cocoa_vsync_cadl != nil &&
+                    qatomic_read(&cocoa_vsync_armed_atomic)) {
+                    uint32_t thz = qatomic_read(&cocoa_vsync_target_hz_atomic);
+                    if (thz < 24 || thz > 240) {
+                        thz = 60;
+                    }
+                    if (cocoa_vsync_cadl_cur_hz != thz) {
+                        float f = (float)thz;
+                        cocoa_vsync_cadl.preferredFrameRateRange =
+                            CAFrameRateRangeMake(f, f, f);
+                        cocoa_vsync_cadl_cur_hz = thz;
+                    }
+                    if (cocoa_vsync_cadl.paused) {
+                        cocoa_vsync_cadl.paused = NO;
+                    }
+                    qatomic_set(&cocoa_vsync_idle_throttled, 0u);
+                }
+            }
+        });
+        CFRunLoopWakeUp(rl);
+    }
+    qemu_mutex_unlock(&cocoa_vsync_lock);
+}
+
 static void cocoa_vsync_arm(bool armed)
 {
+    qatomic_set(&cocoa_vsync_armed_atomic, armed ? 1u : 0u);
     if (!armed || !qatomic_read(&cocoa_vsync_inited)) {
-        /* Once started, keep the host display link running so WDDM
-         * ControlInterrupt enable/disable toggles incur zero start/stop
-         * latency; when disarmed, qemu_host_vsync_notify() exits on a single
-         * atomic load. */
+        /* When disarmed, vsyncTick: pauses CADisplayLink on its next tick
+         * with zero lock contention; qemu_host_vsync_notify() also exits
+         * immediately on a single atomic load. */
         return;
     }
     if (qatomic_read(&cocoa_vsync_started)) {
+        cocoa_vsync_wake_async();
         return;
     }
     qemu_mutex_lock(&cocoa_vsync_lock);
@@ -806,6 +917,9 @@ static void cocoa_vsync_init(NSScreen *init_scr)
     cocoa_vsync_display_id = cocoa_screen_display_id(init_scr);
     cocoa_vsync_hz = hz;
     cocoa_vsync_period_ns = period_ns;
+    if (hz >= 24 && hz <= 240) {
+        qatomic_set(&cocoa_vsync_target_hz_atomic, hz);
+    }
     qatomic_set(&cocoa_display_id_atomic, (uint32_t)cocoa_vsync_display_id);
     qatomic_set(&cocoa_vsync_period_ns_atomic, period_ns);
     if (period_ns > 0) {
@@ -923,6 +1037,33 @@ static NSCursor *cocoa_transparent_cursor(void)
         }
     }
     return hidden_cursor ?: [NSCursor arrowCursor];
+}
+
+static void cocoa_activity_bh_cb(void *opaque)
+{
+    (void)opaque;
+    if (dcl.con) {
+        uint64_t active_ns = qatomic_read(&cocoa_display_period_ns_atomic);
+        if (active_ns == 0) {
+            active_ns = 16666667ULL;
+        }
+        qemu_console_listener_set_refresh_ns(&dcl, active_ns);
+        cocoa_refresh(&dcl);
+    }
+}
+
+static void cocoa_note_activity(void)
+{
+    uint64_t now = cocoa_now_ns();
+    qatomic_set(&cocoa_last_activity_ns, now);
+    if (qatomic_read(&cocoa_vsync_idle_throttled)) {
+        cocoa_vsync_wake_async();
+    }
+    if (qatomic_cmpxchg(&cocoa_dcl_idle_throttled, 1u, 0u) == 1u) {
+        if (cocoa_mouse_bh_ready && cocoa_activity_bh != NULL) {
+            qemu_bh_schedule(cocoa_activity_bh);
+        }
+    }
 }
 
 static void cocoa_mouse_clear_pending(void)
@@ -3250,6 +3391,7 @@ static void cocoa_metal_schedule_fallback_present(bool force, int src)
 {
     /* Return true if we handled the event, false if it should be given to OSX */
     COCOA_DEBUG("QemuCocoaView: handleEvent\n");
+    cocoa_note_activity();
     InputButton button;
     unsigned int keycode;
     NSUInteger modifiers = [event modifierFlags];
@@ -3545,6 +3687,7 @@ static void cocoa_metal_schedule_fallback_present(bool force, int src)
     if (!isMouseGrabbed) {
         return;
     }
+    cocoa_note_activity();
 
     /*
      * Never block the AppKit main thread on BQL for high-rate pointer motion:
@@ -3597,6 +3740,7 @@ static void cocoa_metal_schedule_fallback_present(bool force, int src)
 
 - (void) mouseEntered:(NSEvent *)event
 {
+    cocoa_note_activity();
     if (isAbsoluteEnabled && !isMouseGrabbed) {
         [self grabMouse];
     } else if ([self usesNativeHostCursor]) {
@@ -4056,6 +4200,7 @@ static void cocoa_metal_schedule_fallback_present(bool force, int src)
 
 - (void)windowDidBecomeKey:(NSNotification *)notification
 {
+    cocoa_update_task_foreground_policy(true);
     cocoa_clipboard_poll_main();
     [cocoaView applyNativeCursorState];
     if ([cocoaView usesNativeHostCursor] && ![cocoaView isMouseGrabbed] &&
@@ -4066,7 +4211,13 @@ static void cocoa_metal_schedule_fallback_present(bool force, int src)
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification
 {
+    cocoa_update_task_foreground_policy(true);
     cocoa_clipboard_poll_main();
+}
+
+- (void)applicationDidResignActive:(NSNotification *)notification
+{
+    cocoa_update_task_foreground_policy(false);
 }
 
 /* Called when the user clicks on a window's close button */
@@ -4099,6 +4250,7 @@ static void cocoa_metal_schedule_fallback_present(bool force, int src)
 - (void) windowDidResignKey: (NSNotification *)aNotification
 {
     COCOA_DEBUG("%s\n", __func__);
+    cocoa_update_task_foreground_policy(false);
     [cocoaView ungrabMouse];
     [cocoaView raiseAllKeys];
 }
@@ -5470,7 +5622,7 @@ static void cocoa_metal_presenter_init(void)
         cocoa_metal_presenter_thread_entry();
     }];
     thr.name = @"qemu-cocoa-metal";
-    thr.qualityOfService = NSQualityOfServiceUserInteractive;
+    thr.qualityOfService = NSQualityOfServiceUserInitiated;
     cocoa_metal_thread = thr;
     qatomic_set(&cocoa_metal_presenter_inited, true);
     [thr start];
@@ -5531,6 +5683,7 @@ static void cocoa_iosurf_schedule_present(void)
 static void cocoa_iosurf_on_zc_ready(void)
 {
     uint64_t now_ns = cocoa_now_ns();
+    cocoa_note_activity();
     cocoa_metal_ensure_locks();
     qemu_spin_lock(&cocoa_timing_spin);
     if (cocoa_zc_ready_ns > 0 && now_ns >= cocoa_zc_ready_ns) {
@@ -5560,6 +5713,7 @@ static void cocoa_update(DisplayChangeListener *dcl,
     if (qatomic_read(&cocoa_metal_active) || qemu_metal_zc_is_active()) {
         return;
     }
+    cocoa_note_activity();
     COCOA_DEBUG("qemu_cocoa: cocoa_update\n");
 
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -5589,6 +5743,7 @@ static void cocoa_switch(DisplayChangeListener *dcl,
 
 static void cocoa_refresh(DisplayChangeListener *dcl)
 {
+    uint64_t now_ns = cocoa_now_ns();
     COCOA_DEBUG("qemu_cocoa: cocoa_refresh\n");
     if (!qatomic_read(&cocoa_metal_active)) {
         qemu_console_hw_update(dcl->con);
@@ -5596,10 +5751,30 @@ static void cocoa_refresh(DisplayChangeListener *dcl)
 
     if (!qatomic_read(&cocoa_metal_active) &&
         qemu_metal_zc_has_new_frame(qatomic_read(&cocoa_iosurf_last_seq_hint))) {
+        qatomic_set(&cocoa_last_activity_ns, now_ns);
         cocoa_iosurf_schedule_present();
     }
 
-    cocoa_clipboard_schedule_poll();
+    {
+        uint64_t last_act = qatomic_read(&cocoa_last_activity_ns);
+        bool idle_now = !qatomic_read(&cocoa_window_visible_atomic) ||
+                        (last_act > 0 && now_ns > last_act &&
+                         (now_ns - last_act) > 1200000000ULL);
+        if (idle_now) {
+            if (qatomic_cmpxchg(&cocoa_dcl_idle_throttled, 0u, 1u) == 0u) {
+                qemu_console_listener_set_refresh_ns(dcl, 100000000ULL);
+            }
+        } else if (qatomic_cmpxchg(&cocoa_dcl_idle_throttled, 1u, 0u) == 1u) {
+            uint64_t active_ns = qatomic_read(&cocoa_display_period_ns_atomic);
+            qemu_console_listener_set_refresh_ns(
+                dcl, active_ns ? active_ns : 16666667ULL);
+        }
+    }
+
+    if (now_ns - cocoa_last_cb_poll_ns >= 500000000ULL) {
+        cocoa_last_cb_poll_ns = now_ns;
+        cocoa_clipboard_schedule_poll();
+    }
 }
 
 static void cocoa_metal_scanout(DisplayChangeListener *dcl, void *texture,
@@ -5699,8 +5874,10 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
     add_console_menu_entries();
     addRemovableDevicesMenuItems();
 
+    qatomic_set(&cocoa_last_activity_ns, cocoa_now_ns());
     qemu_mutex_init(&cocoa_mouse_lock);
     cocoa_mouse_bh = qemu_bh_new(cocoa_mouse_bh_cb, NULL);
+    cocoa_activity_bh = qemu_bh_new(cocoa_activity_bh_cb, NULL);
     cocoa_mouse_bh_ready = true;
 
     qemu_console_register_listener(qemu_console_lookup_default(),
@@ -5723,11 +5900,12 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
         qemu_console_listener_set_refresh_ns(&dcl, periodNs);
         if (!cocoa_app_nap_activity) {
             cocoa_app_nap_activity = [[[NSProcessInfo processInfo]
-                beginActivityWithOptions:(NSActivityUserInitiated |
-                                          NSActivityLatencyCritical)
-                                  reason:@"QEMU real-time VM display and VSync"]
+                beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                  reason:@"QEMU VM display and VSync"]
                 retain];
         }
+        cocoa_update_task_foreground_policy(!cocoa_no_activate_enabled() &&
+                                            [NSApp isActive]);
         cocoa_vsync_init(initScreen);
     }
     kbd = qkbd_state_init(dcl.con);
@@ -5770,6 +5948,10 @@ static void cocoa_display_cleanup(void)
         cocoa_app_nap_activity = nil;
     }
     cocoa_mouse_bh_ready = false;
+    if (cocoa_activity_bh) {
+        qemu_bh_delete(cocoa_activity_bh);
+        cocoa_activity_bh = NULL;
+    }
     if (cocoa_mouse_bh) {
         qemu_bh_delete(cocoa_mouse_bh);
         cocoa_mouse_bh = NULL;

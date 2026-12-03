@@ -2344,6 +2344,14 @@ typedef struct CPUArchState {
     DECLARE_BITMAP(avail_cpu_topo, CPU_TOPOLOGY_LEVEL__MAX);
 } CPUX86State;
 
+typedef struct X86HvStimer {
+    struct ArchCPU *cpu;
+    int index;
+    QEMUTimer *qtimer;
+    uint64_t next_exp_ns;
+    bool msg_pending;
+} X86HvStimer;
+
 /**
  * X86CPU:
  * @env: #CPUX86State
@@ -2539,7 +2547,15 @@ struct ArchCPU {
     int32_t hv_max_vps;
 
     bool xen_vapic;
+    X86HvStimer hv_stimers[HV_STIMER_COUNT];
 };
+
+#ifndef CONFIG_USER_ONLY
+void x86_hv_synic_reset(X86CPU *cpu);
+void x86_hv_synic_unrealize(X86CPU *cpu);
+bool x86_hv_synic_msr_read_bql(X86CPU *cpu, uint32_t msr, uint64_t *val_out);
+bool x86_hv_synic_msr_write_bql(X86CPU *cpu, uint32_t msr, uint64_t val);
+#endif
 
 typedef struct X86CPUModel X86CPUModel;
 

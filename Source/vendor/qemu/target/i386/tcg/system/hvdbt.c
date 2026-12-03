@@ -120,6 +120,11 @@ typedef struct {
     /* Per-vCPU shared pointers into EngineCtx for lockless Fast-IPI delivery. */
     uint32_t *fast_host_irr, *fast_irr, *fast_irr_prio, *fast_in_engine;
     uint32_t *fast_apic_active, *fast_apic_id, *fast_apic_ldr, *fast_apic_dfr;
+    /* Dynamic duty-cycle QoS governor state (vCPU thread local). */
+    int64_t qos_win_start_ns;
+    int64_t qos_busy_ns;
+    int64_t qos_hold_until_ns;
+    uint8_t qos_tier; /* 0=unset, 1=UTILITY (E-core), 2=USER_INITIATED (P-core), 3=USER_INTERACTIVE */
 } HvCpu;
 
 static HvCpu hv_cpus[HVDBT_MAX_CPUS];
@@ -565,32 +570,125 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
     bql_unlock();
 }
 
-/* The monitor keeps the syscall MSRs and sends the rest back as fallbacks, so these never run in hybrid mode. */
 static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
 {
+    CPUState *cs = opaque;
+    if (msr >= 0x40000080u && msr <= 0x400000B7u) {
+        bql_lock();
+        bool ok = x86_hv_synic_msr_read_bql(X86_CPU(cs), msr, value);
+        bql_unlock();
+        return ok;
+    }
     return false;
 }
 
-/* What helper_wrmsr does for the only MSR the monitor brings here. False: TCG takes the instruction, and its #GP if the CPU has no such timer. */
 static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
 {
-    /* Keep the product's current APIC/timer model. The fork's deadline-timer
-     * extension is separate from the CPU handoff and is not advertised here.
-     * TCG handles both the MSR and any architectural fault. */
+    CPUState *cs = opaque;
+    if (msr >= 0x40000080u && msr <= 0x400000B7u) {
+        bql_lock();
+        hvdbt_sync_eoi_to_apic(cs);
+        bool ok = x86_hv_synic_msr_write_bql(X86_CPU(cs), msr, value);
+        hvdbt_after_device(cs);
+        bql_unlock();
+        return ok;
+    }
     return false;
 }
 
 /* Alder Lake-S, family 6 model 0x97 stepping 2: CPUID.1 EAX = 0x00090672. */
 #define HVDBT_ALDER_VERSION 0x00090672u
 
-static void hvdbt_set_qos(CPUState *cs)
+static int hvdbt_qos_policy(void)
+{
+    static int mode = -1; /* 0=auto, 1=perf, 2=eco */
+    if (unlikely(mode < 0)) {
+        const char *s = getenv("LC_HVDBT_QOS");
+        if (s && strcmp(s, "perf") == 0) {
+            mode = 1;
+        } else if (s && strcmp(s, "eco") == 0) {
+            mode = 2;
+        } else {
+            mode = 0;
+        }
+    }
+    return mode;
+}
+
+static void hvdbt_apply_qos_tier(HvCpu *cpu, uint8_t tier)
 {
 #ifdef __APPLE__
-    (void)cs;
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (cpu->qos_tier == tier) {
+        return;
+    }
+    cpu->qos_tier = tier;
+    /* Match Parallels prl_vm_app: QOS_CLASS_DEFAULT (0x15) as baseline (steered by
+     * TASK_CATEGORY_POLICY foreground/unfocused state), QOS_CLASS_USER_INITIATED on
+     * active bursts, and QOS_CLASS_UTILITY only when LC_HVDBT_QOS=eco is requested. */
+    qos_class_t cls = QOS_CLASS_DEFAULT;
+    if (tier == 3) {
+        cls = QOS_CLASS_USER_INTERACTIVE;
+    } else if (tier == 2) {
+        cls = QOS_CLASS_USER_INITIATED;
+    } else if (tier == 4) {
+        cls = QOS_CLASS_UTILITY;
+    }
+    pthread_set_qos_class_self_np(cls, 0);
 #else
-    (void)cs;
+    (void)cpu;
+    (void)tier;
 #endif
+}
+
+static void hvdbt_set_qos(CPUState *cs)
+{
+    HvCpu *cpu = HV(cs);
+    int policy = hvdbt_qos_policy();
+    int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    cpu->qos_win_start_ns = now_ns;
+    cpu->qos_busy_ns = 0;
+    if (policy == 1) {
+        hvdbt_apply_qos_tier(cpu, 3);
+    } else if (policy == 2) {
+        hvdbt_apply_qos_tier(cpu, 4);
+    } else if (cs->cpu_index == 0) {
+        cpu->qos_hold_until_ns = now_ns + 2000000000LL;
+        hvdbt_apply_qos_tier(cpu, 2);
+    } else {
+        cpu->qos_hold_until_ns = 0;
+        hvdbt_apply_qos_tier(cpu, 1);
+    }
+}
+
+static inline void hvdbt_update_qos_after_run(HvCpu *cpu, int64_t t_enter, int64_t t_leave)
+{
+    if (hvdbt_qos_policy() != 0) {
+        return;
+    }
+    int64_t slice_ns = t_leave > t_enter ? (t_leave - t_enter) : 0;
+    cpu->qos_busy_ns += slice_ns;
+
+    /* Instant upshift on >= 8 ms continuous compute burst; 350 ms hysteresis prevents E/P oscillation
+     * without letting brief 2-5 ms guest background timer/WMI slices wake Super cores. */
+    if (slice_ns >= 8000000LL) {
+        cpu->qos_hold_until_ns = t_leave + 350000000LL;
+        if (cpu->qos_tier < 2) {
+            hvdbt_apply_qos_tier(cpu, 2);
+        }
+    }
+
+    int64_t win_ns = t_leave - cpu->qos_win_start_ns;
+    if (unlikely(win_ns >= 50000000LL)) {
+        uint64_t pct = (uint64_t)cpu->qos_busy_ns * 100ULL / (uint64_t)win_ns;
+        cpu->qos_win_start_ns = t_leave;
+        cpu->qos_busy_ns = 0;
+        if (pct >= 25) {
+            cpu->qos_hold_until_ns = t_leave + 350000000LL;
+            hvdbt_apply_qos_tier(cpu, 2);
+        } else if (pct <= 12 && t_leave >= cpu->qos_hold_until_ns) {
+            hvdbt_apply_qos_tier(cpu, 1);
+        }
+    }
 }
 
 static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t out[4])
@@ -1750,7 +1848,10 @@ static void hvdbt_run(CPUState *cs)
      */
     bql_unlock();
     cpu_exec_start(cs);
+    int64_t run_enter_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     result = engine_run(cpu->engine);
+    int64_t run_leave_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    hvdbt_update_qos_after_run(cpu, run_enter_ns, run_leave_ns);
     cpu_exec_end(cs);
     bql_lock();
     __atomic_store_n(cpu->fast_in_engine, 0u, __ATOMIC_SEQ_CST);

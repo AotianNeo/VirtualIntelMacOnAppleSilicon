@@ -79,6 +79,8 @@ typedef struct {
     u64 hv_hc_va_cached;
     u64 hv_hc_gpa_cached;
     u64 hvc_ticks_local;
+    u32 hlt_poll_cur;
+    u64 hlt_sleep_enter_cnt;
     // Fine-grained concurrent shadow PT state (per-vCPU; read_active isolated on its own cache line).
     u32 read_active __attribute__((aligned(64)));
     u32 read_depth;
@@ -5889,7 +5891,10 @@ static void do_mov_cr_write(void) {
 #define HV_SHARED_MAGIC 0x4856454E4C494748ULL // "HVENLIGH"
 #define HV_SHARED_VERSION 1u
 
+#define HV_FEAT_VP_RUNTIME (1u << 0)
 #define HV_FEAT_TIME_REF_COUNT (1u << 1)
+#define HV_FEAT_SYNIC (1u << 2)
+#define HV_FEAT_SYNTIMERS (1u << 3)
 #define HV_FEAT_APIC_ACCESS (1u << 4)
 #define HV_FEAT_HYPERCALL (1u << 5)
 #define HV_FEAT_VP_INDEX (1u << 6)
@@ -5899,6 +5904,7 @@ static void do_mov_cr_write(void) {
 #define HV_MSR_GUEST_OS_ID 0x40000000u
 #define HV_MSR_HYPERCALL 0x40000001u
 #define HV_MSR_VP_INDEX 0x40000002u
+#define HV_MSR_VP_RUNTIME 0x40000010u
 #define HV_MSR_TIME_REF_COUNT 0x40000020u
 #define HV_MSR_REFERENCE_TSC 0x40000021u
 #define HV_MSR_TSC_FREQUENCY 0x40000022u
@@ -5907,6 +5913,15 @@ static void do_mov_cr_write(void) {
 #define HV_MSR_ICR 0x40000071u
 #define HV_MSR_TPR 0x40000072u
 #define HV_MSR_APIC_ASSIST_PAGE 0x40000073u
+#define HV_MSR_SCONTROL 0x40000080u
+#define HV_MSR_SVERSION 0x40000081u
+#define HV_MSR_SIEFP 0x40000082u
+#define HV_MSR_SIMP 0x40000083u
+#define HV_MSR_EOM 0x40000084u
+#define HV_MSR_SINT0 0x40000090u
+#define HV_MSR_SINT15 0x4000009Fu
+#define HV_MSR_STIMER0_CONFIG 0x400000B0u
+#define HV_MSR_STIMER3_COUNT 0x400000B7u
 
 #define HV_STATUS_SUCCESS 0ULL
 #define HV_STATUS_INVALID_HYPERCALL_CODE 2ULL
@@ -6130,6 +6145,11 @@ static bool hv_rdmsr(u32 m, u64 *v) {
             hvc->stat_msr_vp_index++;
             *v = cpu_index();
             return true;
+        case HV_MSR_VP_RUNTIME:
+            if (!(feat & HV_FEAT_VP_RUNTIME))
+                return false;
+            *v = hv_vm_ns_now() / 100ULL;
+            return true;
         case HV_MSR_TIME_REF_COUNT:
             if (!(feat & HV_FEAT_TIME_REF_COUNT))
                 return false;
@@ -6171,6 +6191,23 @@ static bool hv_rdmsr(u32 m, u64 *v) {
             *v = hvc->apic_assist_msr;
             return true;
         default:
+            if (c->hybrid) {
+                if (((m >= HV_MSR_SCONTROL && m <= HV_MSR_EOM) ||
+                     (m >= HV_MSR_SINT0 && m <= HV_MSR_SINT15)) &&
+                    (feat & HV_FEAT_SYNIC)) {
+                    c->req_a[0] = m;
+                    hostcall(HC_RDMSR);
+                    *v = c->req_r[0];
+                    return !c->req_r[1];
+                }
+                if (m >= HV_MSR_STIMER0_CONFIG && m <= HV_MSR_STIMER3_COUNT &&
+                    (feat & HV_FEAT_SYNTIMERS)) {
+                    c->req_a[0] = m;
+                    hostcall(HC_RDMSR);
+                    *v = c->req_r[0];
+                    return !c->req_r[1];
+                }
+            }
             return false;
     }
 }
@@ -6245,6 +6282,24 @@ static bool hv_wrmsr(u32 m, u64 v) {
             hvc->stat_msr_apic_assist_w++;
             return hv_setup_apic_assist_page(v);
         default:
+            if (c->hybrid) {
+                if ((m == HV_MSR_SCONTROL || m == HV_MSR_SIEFP ||
+                     m == HV_MSR_SIMP || m == HV_MSR_EOM ||
+                     (m >= HV_MSR_SINT0 && m <= HV_MSR_SINT15)) &&
+                    (feat & HV_FEAT_SYNIC)) {
+                    c->req_a[0] = m;
+                    c->req_a[1] = v;
+                    hostcall(HC_WRMSR);
+                    return !c->req_r[1];
+                }
+                if (m >= HV_MSR_STIMER0_CONFIG && m <= HV_MSR_STIMER3_COUNT &&
+                    (feat & HV_FEAT_SYNTIMERS)) {
+                    c->req_a[0] = m;
+                    c->req_a[1] = v;
+                    hostcall(HC_WRMSR);
+                    return !c->req_r[1];
+                }
+            }
             return false; // Read-only or unadvertised Hyper-V MSR -> #GP(0)
     }
 }
@@ -7121,7 +7176,9 @@ static void rep_page_service(bool movs) {
 }
 // ---- End experimental page REP service ----
 
-#define HLT_POLL_TICKS 2400 // 100 us of the 24 MHz counter
+#define HLT_POLL_STEP_TICKS 360u  // 15 us initial step on rapid (<100 us) wakeups
+#define HLT_POLL_MAX_TICKS  1920u // 80 us max adaptive poll window
+#define HLT_FAST_WAKE_TICKS 2400u // < 100 us sleep+ISR grows poll; >= 100 us resets to 0 for zero idle burn
 static bool retry_unknown_code_fetch(void) {
     // See engine_code_fetch_can_retry: a stale fetch of translated code that
     // another vCPU has just written. Re-synchronize this executing alias and
@@ -7475,13 +7532,24 @@ void mon_sync(void) {
                 }
                 u64 next = next_rip_lit();
                 if (c->hybrid) {
-                    // Waking through TCG and the host's condition variable costs tens of us, and threads that take turns across vCPUs do it each turn. So wait a
-                    // little here first, as KVM's halt polling does: it costs an idle vCPU this long per hlt, and a stop still takes it straight to TCG.
+                    // Adaptive KVM-style halt polling: grow up to 80 us only during rapid (<100 us) IPI/IO ping-pong;
+                    // drop immediately to 0 ticks on genuine idle/timer/VSync sleeps (>=100 us) to save watts.
+                    u64 entry_cnt = RSR(cntvct_el0);
+                    if (me->hlt_sleep_enter_cnt != 0) {
+                        u64 wake_delta = entry_cnt - me->hlt_sleep_enter_cnt;
+                        me->hlt_sleep_enter_cnt = 0;
+                        if (wake_delta < HLT_FAST_WAKE_TICKS) {
+                            u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
+                            me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                        } else {
+                            me->hlt_poll_cur = 0;
+                        }
+                    }
                     if ((c->rflags_sys & RF_IF) && !c->irq_pending) {
                         apic_merge_host();
-                        if (!apic_ready_vector()) {
+                        if (!apic_ready_vector() && me->hlt_poll_cur > 0) {
                             __atomic_store_n(&c->hybrid_hlt_polling, 1u, __ATOMIC_SEQ_CST);
-                            u64 until = RSR(cntvct_el0) + HLT_POLL_TICKS;
+                            u64 until = entry_cnt + me->hlt_poll_cur;
                             while (!apic_host_irr_any() &&
                                    !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
                                    !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) &&
@@ -7492,19 +7560,25 @@ void mon_sync(void) {
                         }
                         if (apic_ready_vector()) {
                             c->stat_hlt_polled++;
+                            u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
+                            me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
                             c->elr = translate_here(next, 0, 0, false);
                             break;
                         }
                         if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
                             sync_host_irq(true); // HLT retires before accepting the wake interrupt
-                            if (c->irq_pending)
+                            if (c->irq_pending) {
                                 c->stat_hlt_polled++;
+                                u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
+                                me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                            }
                         }
                     }
                     if (c->irq_pending && (c->rflags_sys & RF_IF)) { // sti; hlt with a vector already in hand: the hlt is over before it starts
                         c->elr = translate_here(next, 0, 0, false);
                         break;
                     }
+                    me->hlt_sleep_enter_cnt = RSR(cntvct_el0);
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_HLT, 0, 0);
                 }
                 for (;;) {

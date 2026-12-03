@@ -5854,7 +5854,7 @@ static void vmsvga_host_vsync_fallback_cb(void *opaque)
     hz = vmsvga_host_vsync_effective_hz();
     period_ns = 1000000000LL / (int64_t)hz;
     now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    watchdog_ns = MAX(period_ns * 4, 50000000LL);
+    watchdog_ns = MAX(period_ns * 4, 100000000LL);
 
     if (s->host_vsync_watchdog_active) {
         int64_t last_dl_ns = qatomic_read(&s->host_vsync_last_dl_ns);
@@ -5902,7 +5902,7 @@ static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
     if (use_display_link) {
         uint32_t hz = vmsvga_host_vsync_effective_hz();
         int64_t period_ns = 1000000000LL / (int64_t)hz;
-        int64_t watchdog_ns = MAX(period_ns * 4, 50000000LL);
+        int64_t watchdog_ns = MAX(period_ns * 4, 100000000LL);
         int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
 
         s->host_vsync_fallback_active = false;

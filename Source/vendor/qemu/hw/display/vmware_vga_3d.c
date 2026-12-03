@@ -7478,6 +7478,15 @@ static bool vmsvga3d_clear_color_image(VMSVGA3DSurface *surface,
             continue;
         }
 
+        if (image->data == NULL) {
+            if (value == 0) {
+                continue;
+            }
+            if (!vmsvga3d_surface_image_ensure_data(image)) {
+                return false;
+            }
+        }
+
         for (y = 0; y < rect.h; y++) {
             uint8_t *row = image->data + (uint64_t)(rect.y + y) * image->pitch +
                            (uint64_t)rect.x * bytes;
@@ -7575,6 +7584,16 @@ static bool vmsvga3d_clear_depth_stencil_image(
 
         if (!execute) {
             continue;
+        }
+
+        if (image->data == NULL) {
+            if ((!clear_depth || depth_value == 0) &&
+                (!clear_stencil || stencil_value == 0)) {
+                continue;
+            }
+            if (!vmsvga3d_surface_image_ensure_data(image)) {
+                return false;
+            }
         }
 
         for (y = 0; y < rect.h; y++) {
@@ -8275,7 +8294,7 @@ static bool vmsvga3d_surface_copy_box(
         return false;
     }
 
-    same_image = src_image->data == dst_image->data;
+    same_image = src_image == dst_image;
     if (same_image) {
         if (blocks_y > UINT64_MAX / blocks_z ||
             blocks_y * blocks_z > UINT64_MAX / row_bytes) {
@@ -8295,6 +8314,13 @@ static bool vmsvga3d_surface_copy_box(
 
     if (!execute) {
         return true;
+    }
+
+    if (src_image->data == NULL && dst_image->data == NULL) {
+        return true;
+    }
+    if (!vmsvga3d_surface_image_ensure_data(dst_image)) {
+        return false;
     }
 
     if (same_image) {
@@ -8317,6 +8343,14 @@ static bool vmsvga3d_surface_copy_box(
                 memcpy(dst_image->data + offset, scratch + temporary_offset,
                        (size_t)row_bytes);
                 temporary_offset += (size_t)row_bytes;
+            }
+        }
+    } else if (src_image->data == NULL) {
+        for (z = 0; z < blocks_z; z++) {
+            for (y = 0; y < blocks_y; y++) {
+                uint64_t destination = dst_offset + z * dst_image->plane_size +
+                                       y * dst_image->pitch;
+                memset(dst_image->data + destination, 0, (size_t)row_bytes);
             }
         }
     } else {
@@ -9050,7 +9084,7 @@ static bool vmsvga3d_surface_stretchblt_point(
         return false;
     }
 
-    same_image = src_image->data == dst_image->data;
+    same_image = src_image == dst_image;
     if (same_image) {
         src_row_bytes = (uint64_t)src_clipped.w * bytes_per_pixel;
         if (src_row_bytes > SIZE_MAX ||
@@ -9075,6 +9109,13 @@ static bool vmsvga3d_surface_stretchblt_point(
 
     if (!execute) {
         return true;
+    }
+
+    if (src_image->data == NULL && dst_image->data == NULL) {
+        return true;
+    }
+    if (!vmsvga3d_surface_image_ensure_data(dst_image)) {
+        return false;
     }
 
     if (same_image) {
@@ -9130,6 +9171,9 @@ static bool vmsvga3d_surface_stretchblt_point(
                         return false;
                     }
                     source = scratch + scratch_offset;
+                } else if (src_image->data == NULL) {
+                    static const uint8_t zero_pixel[16] = { 0 };
+                    source = zero_pixel;
                 } else {
                     uint64_t src_offset =
                         (uint64_t)(src_clipped.z + src_z) * src_image->plane_size +
@@ -9700,6 +9744,9 @@ static bool vmsvga3d_present_rect_to_buffer_internal(
 
     if (!execute) {
         return true;
+    }
+    if (!vmsvga3d_surface_image_ensure_data(image)) {
+        return false;
     }
 
     if (dst_depth == 32 &&
@@ -10316,6 +10363,9 @@ static bool vmsvga3d_present_scaled_screen_rect(
 
     if (!execute) {
         return true;
+    }
+    if (!vmsvga3d_surface_image_ensure_data(image)) {
+        return false;
     }
 
     for (y = (uint32_t)local_top; y < (uint32_t)local_bottom; y++) {
@@ -11949,7 +11999,7 @@ static bool vmsvga3d_d3d11_readback_shadow_image(
     uint32_t depth_count;
 
     if (s == NULL || surface == NULL || image == NULL ||
-        surface->dxvk_surface == NULL || image->data == NULL ||
+        surface->dxvk_surface == NULL ||
         image->pitch == 0 || image->plane_size == 0 || image->data_size == 0 ||
         image->plane_size % image->pitch != 0 ||
         image->data_size % image->plane_size != 0) {
@@ -11958,6 +12008,9 @@ static bool vmsvga3d_d3d11_readback_shadow_image(
 
     if (!vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
         return true;
+    }
+    if (!vmsvga3d_surface_image_ensure_data(image)) {
+        return false;
     }
 
     row_count = image->plane_size / image->pitch;
