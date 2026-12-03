@@ -1591,6 +1591,23 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 if(!environment[@"VIRGL_LOG_LEVEL"])environment[@"VIRGL_LOG_LEVEL"]=@"info";
             }
             self.task.environment=environment;
+            // Diagnostics hook: extra QEMU arguments supplied by the operator,
+            // e.g. VIM_QEMU_EXTRA_ARGS=-s to expose a gdb stub (tcp::1234) for
+            // kernel-level debugging.  Off unless the variable is set, and
+            // only honoured for Windows guests because that is where the GPU
+            // work happens.
+            {
+                NSString *extraArguments=NSProcessInfo.processInfo.environment[@"VIM_QEMU_EXTRA_ARGS"];
+                if(extraArguments.length) {
+                    NSMutableArray *extra=[NSMutableArray array];
+                    for(NSString *piece in [extraArguments componentsSeparatedByString:@" "])
+                        if(piece.length)[extra addObject:piece];
+                    if(extra.count) {
+                        [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] extra QEMU arguments: %@\n",extra] dataUsingEncoding:NSUTF8StringEncoding]];
+                        self.task.arguments=[self.task.arguments arrayByAddingObjectsFromArray:extra];
+                    }
+                }
+            }
         } else {
         if(headlessOpenGL) {
         if(![NSFileManager.defaultManager isReadableFileAtPath:inprocessLibrary]) {

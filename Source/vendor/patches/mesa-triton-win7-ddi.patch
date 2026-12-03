@@ -21,11 +21,57 @@ index 3498267..491685b 100644
 +    OpenAdapter10
      OpenAdapter10_2
      OpenAdapter12
+diff --git a/src/virtio/neptune/triton/triton.c b/src/virtio/neptune/triton/triton.c
+index 2826778..c37c419 100644
+--- a/src/virtio/neptune/triton/triton.c
++++ b/src/virtio/neptune/triton/triton.c
+@@ -16,8 +16,22 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD fdwReason, LPVOID lpvReserved)
+ {
+     switch (fdwReason) {
+     case DLL_PROCESS_ATTACH:
+-        DisableThreadLibraryCalls(hInst);
+-        TR_LOG("DllMain DLL_PROCESS_ATTACH");
++        {
++            /* Name the host process up front.  Driver-side traces only carry a
++             * pid, and "which process keeps creating a D3D device and giving
++             * up" is the question every dwm/Aero investigation starts with.
++             * Reported from here because DllMain's own line is the one message
++             * that is already proven to reach COM1. */
++            char exe[MAX_PATH];
++            DWORD exeLen = GetModuleFileNameA(NULL, exe, sizeof(exe));
++            if (exeLen > 0 && exeLen < sizeof(exe))
++                exe[exeLen] = '\0';
++            else
++                lstrcpynA(exe, "?", sizeof(exe));
++            DisableThreadLibraryCalls(hInst);
++            TR_LOG("DllMain DLL_PROCESS_ATTACH exe=%s pid=%u", exe,
++                   (unsigned)GetCurrentProcessId());
++        }
+         break;
+     case DLL_PROCESS_DETACH:
+         TR_LOG("DllMain DLL_PROCESS_DETACH");
+diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
+index 8956126..1cd391d 100644
+--- a/src/virtio/neptune/triton/triton.h
++++ b/src/virtio/neptune/triton/triton.h
+@@ -315,6 +315,12 @@ typedef struct TRITON_RESOURCE {
+      * via SET_SCANOUT_BLOB. */
+     BOOL                   IsPresentable;
+ 
++    /* VidPn source the runtime asked this primary to scan out on (taken from
++     * pPrimaryDesc).  dxgkrnl validates it against the adapter's committed
++     * source count whenever Flags.Primary is set, so it must be the real one
++     * rather than a hard-coded 0. */
++    UINT                   PrimaryVidPnSourceId;
++
+     /* KM allocation backing this resource's virtio-gpu blob (shared
+      * textures and primaries; 0 otherwise).  Owned by the creator;
+      * consumers leave it 0 and release their opened allocation by
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
-index f012201..5b60aea 100644
+index f012201..8b88bea 100644
 --- a/src/virtio/neptune/triton/tritonDDI.c
 +++ b/src/virtio/neptune/triton/tritonDDI.c
-@@ -304,6 +304,179 @@ static void APIENTRY tritonStubVoid(D3D10DDI_HDEVICE hDevice)
+@@ -304,6 +304,186 @@ static void APIENTRY tritonStubVoid(D3D10DDI_HDEVICE hDevice)
  
  static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice);
  
@@ -93,6 +139,13 @@ index f012201..5b60aea 100644
 +
 +static void tritonFillD3D10_1DeviceFuncs(D3D10_1DDI_DEVICEFUNCS *p)
 +{
++    /* The runtime recycles the table between devices and makes no promise about
++     * its contents, and this function assigns one field at a time -- zeroing
++     * first keeps any slot that is deliberately left alone at NULL instead of
++     * inheriting a stale pointer (dwm crashed in d3d10_1core with
++     * STATUS_PRIVILEGED_INSTRUCTION right after CreateDevice, the signature of
++     * calling through such a slot). */
++    memset(p, 0, sizeof(*p));
 +    p->pfnDefaultConstantBufferUpdateSubresourceUP  = tritonResourceUpdateSubresourceUP;
 +    p->pfnVsSetConstantBuffers                      = tritonCs_VS_Set10;
 +    p->pfnPsSetShaderResources                      = tritonPsSetShaderResources;
@@ -205,7 +258,16 @@ index f012201..5b60aea 100644
  /* ---------- D3D11_0 device-funcs table ---------- */
  
  static void tritonFillD3D11DeviceFuncs(D3D11DDI_DEVICEFUNCS *p)
-@@ -768,8 +941,15 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+@@ -747,6 +927,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+ {
+     PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(hAdapter.pDrvPrivate);
+     PTRITON_DEVICE  p        = (PTRITON_DEVICE)(pArgs->hDrvDevice.pDrvPrivate);
++    TR_LOG("CreateDevice ENTER: adapter=%p dev=%p flags=0x%08x",
++           (void *)pAdapter, (void *)p, pArgs->Flags);
+     if (!pAdapter || !p) {
+         TR_LOG("CreateDevice: missing pDrvPrivate (adapter=%p, device=%p)",
+                (void *)pAdapter, (void *)p);
+@@ -768,8 +950,15 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
  
      /* Install the device-funcs table for the requested interface.
       * Higher-tier fillers chain-call the lower-tier ones. */
@@ -221,7 +283,7 @@ index f012201..5b60aea 100644
          tritonFillD3D11DeviceFuncs(pArgs->p11DeviceFuncs);
          break;
      case D3D11_1_DDI_INTERFACE_VERSION:
-@@ -817,15 +997,19 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+@@ -817,15 +1006,19 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
      const D3D11DDI_3DPIPELINELEVEL level =
          D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pArgs->Flags);
      D3D_FEATURE_LEVEL requested;
@@ -250,7 +312,31 @@ index f012201..5b60aea 100644
      }
  
      /* Statically-linked internal factory.  Returns the base
-@@ -974,7 +1158,10 @@ static UINT32 tritonSelectVersions(UINT64 *pVersions)
+@@ -921,6 +1114,13 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+ static SIZE_T APIENTRY tritonCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,
+                                                    const D3D10DDIARG_CALCPRIVATEDEVICESIZE *pArgs)
+ {
++    /* Unconditional log: this is the first DDI after OpenAdapter10_2, so it is
++     * the boundary between "the runtime accepted our funcs table" and "the
++     * runtime gave up on the adapter".  Logging it (and the size we return)
++     * separates a bad return value from "we were never called at all". */
++    TR_LOG("CalcPrivateDeviceSize: Interface=0x%08x Version=0x%08x -> %u",
++           pArgs ? pArgs->Interface : 0u, pArgs ? pArgs->Version : 0u,
++           (unsigned)sizeof(TRITON_DEVICE));
+     (void)hAdapter;
+     (void)pArgs;
+     return sizeof(TRITON_DEVICE);
+@@ -929,7 +1129,8 @@ static SIZE_T APIENTRY tritonCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,
+ static HRESULT APIENTRY tritonCloseAdapter(D3D10DDI_HADAPTER hAdapter)
+ {
+     PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(hAdapter.pDrvPrivate);
+-    TR_LOG("CloseAdapter");
++    TR_LOG("CloseAdapter: adapter=%p pid=%u", (void *)pAdapter,
++           (unsigned)GetCurrentProcessId());
+     if (pAdapter) {
+         if (pAdapter->pCapsCtx)
+             ID3D11DeviceContext_Release(pAdapter->pCapsCtx);
+@@ -974,7 +1175,10 @@ static UINT32 tritonSelectVersions(UINT64 *pVersions)
      tritonSharedBridgeAdapterProbe(&probe);
  
      UINT32 n = 0;
@@ -261,7 +347,7 @@ index f012201..5b60aea 100644
      pVersions[n++] = D3D11_1_DDI_SUPPORTED;
      if (!probe.viogpu || probe.no_wddm2_ddi)
          return n;
-@@ -995,7 +1182,7 @@ static HRESULT APIENTRY tritonGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
+@@ -995,13 +1199,19 @@ static HRESULT APIENTRY tritonGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
                                                     UINT64 *pSupportedDDIInterfaceVersions)
  {
      (void)hAdapter;
@@ -270,14 +356,91 @@ index f012201..5b60aea 100644
      const UINT32 kCount = tritonSelectVersions(versions);
  
      if (!puEntries)
-@@ -1301,4 +1488,24 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
-     return S_OK;
- }
+         return E_INVALIDARG;
  
+     if (!pSupportedDDIInterfaceVersions) {
++        /* Query pass.  Silently answering here used to be the reason a dwm
++         * that rejected our version ladder looked identical to a dwm that
++         * never asked -- log the count we advertise. */
++        TR_LOG("GetSupportedVersions: query -> %u entries [0]=0x%016llx [%u]=0x%016llx",
++               kCount, (unsigned long long)versions[0],
++               kCount - 1, (unsigned long long)versions[kCount - 1]);
+         *puEntries = kCount;
+         return S_OK;
+     }
+@@ -1057,7 +1267,7 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
+                                       const D3D10_2DDIARG_GETCAPS *pArgs)
+ {
+     PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)hAdapter.pDrvPrivate;
+-    TR_LOG_HOT("GetCaps: Type=%d", pArgs->Type);
++    TR_LOG("GetCaps: Type=%d DataSize=%u", pArgs->Type, pArgs->DataSize);
+     if (!pArgs->pData || !pArgs->DataSize) return S_OK;
+     ZeroMemory(pArgs->pData, pArgs->DataSize);
+ 
+@@ -1281,12 +1491,23 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
+ __declspec(dllexport)
+ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
+ {
+-    TR_LOG("OpenAdapter10_2: Interface=0x%08x Version=0x%08x",
+-           pOpenData->Interface, pOpenData->Version);
++    if (!pOpenData)
++        return E_INVALIDARG;
++
++    TR_LOG("OpenAdapter10_2: Interface=0x%08x Version=0x%08x funcs=%p cb=%p",
++           pOpenData->Interface, pOpenData->Version,
++           (void *)pOpenData->pAdapterFuncs_2,
++           (const void *)pOpenData->pAdapterCallbacks);
++
++    if (!pOpenData->pAdapterFuncs_2)
++        return E_INVALIDARG;
+ 
+     PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(
+         HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(TRITON_ADAPTER)));
+-    if (!pAdapter) return E_OUTOFMEMORY;
++    if (!pAdapter) {
++        TR_LOG("OpenAdapter10_2: adapter alloc failed");
++        return E_OUTOFMEMORY;
++    }
+ 
+     pAdapter->hRTAdapter  = pOpenData->hRTAdapter;
+ 
+@@ -1298,6 +1519,53 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
+     p->pfnCloseAdapter           = tritonCloseAdapter;
+     p->pfnGetSupportedVersions   = tritonGetSupportedVersions;
+     p->pfnGetCaps                = tritonGetCaps;
++
++    TR_LOG("OpenAdapter10_2: OK adapter=%p getver=%p dev=%p caps=%p",
++           (void *)pAdapter, (const void *)p->pfnGetSupportedVersions,
++           (const void *)p->pfnCreateDevice, (const void *)p->pfnGetCaps);
++    return S_OK;
++}
++
 +HRESULT APIENTRY OpenAdapter10(D3D10DDIARG_OPENADAPTER *pOpenData)
 +{
-+    if (!pOpenData || !pOpenData->pAdapterFuncs)
++    if (!pOpenData)
 +        return E_INVALIDARG;
++
++    TR_LOG("OpenAdapter10: Interface=0x%08x Version=0x%08x funcs=%p",
++           pOpenData->Interface, pOpenData->Version,
++           (void *)pOpenData->pAdapterFuncs);
++
++    if (!pOpenData->pAdapterFuncs)
++        return E_INVALIDARG;
++
++    /* pAdapterFuncs and pAdapterFuncs_2 are a union, but the two structs do not
++     * have the same length: D3D10DDI_ADAPTERFUNCS stops after CloseAdapter while
++     * D3D10_2DDI_ADAPTERFUNCS continues with pfnGetSupportedVersions and
++     * pfnGetCaps.  A runtime asking for the D3D10.1 DDI calls this same export
++     * with D3D10_1_DDI_INTERFACE_VERSION in Interface, so the buffer behind the
++     * union is really a five-slot table.  Filling only three slots left the
++     * last two holding whatever the runtime's allocation happened to contain,
++     * which gave it an adapter it could open but could not query: dwm then fell
++     * back to the D3D9 probe and abandoned composition without ever reporting an
++     * error.  Hand the whole buffer to OpenAdapter10_2 in that case. */
++    if (pOpenData->Interface >= D3D10_1_DDI_INTERFACE_VERSION) {
++        TR_LOG("OpenAdapter10: D3D10.1 interface -> five-slot table");
++        return OpenAdapter10_2(pOpenData);
++    }
 +
 +    D3D10_2DDI_ADAPTERFUNCS funcs2;
 +    memset(&funcs2, 0, sizeof(funcs2));
@@ -291,16 +454,16 @@ index f012201..5b60aea 100644
 +    pOpenData->pAdapterFuncs->pfnCalcPrivateDeviceSize = funcs2.pfnCalcPrivateDeviceSize;
 +    pOpenData->pAdapterFuncs->pfnCreateDevice          = funcs2.pfnCreateDevice;
 +    pOpenData->pAdapterFuncs->pfnCloseAdapter          = funcs2.pfnCloseAdapter;
-+    return S_OK;
-+}
-+
- #pragma GCC diagnostic pop
++    TR_LOG("OpenAdapter10: OK adapter=%p", (void *)copy.hAdapter.pDrvPrivate);
+     return S_OK;
+ }
+ 
 diff --git a/src/virtio/neptune/triton/tritonDDI9.c b/src/virtio/neptune/triton/tritonDDI9.c
 new file mode 100644
-index 0000000..35588c4
+index 0000000..b85caa1
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9.c
-@@ -0,0 +1,572 @@
+@@ -0,0 +1,968 @@
 +/*
 + * Minimal D3D9Ex WDDM UMD adapter front-end (OpenAdapter) for Windows 7.
 + *
@@ -320,23 +483,77 @@ index 0000000..35588c4
 +#include <d3d9types.h>
 +#include <d3dumddi.h>
 +#include <string.h>
++#include <stddef.h>
++#include <winternl.h>
++
++#include "triton_log.h"
++#include "virtio/virtio-gpu/wddm_hw.h"
++
++#ifndef D3DCAPS2_CANSHARERESOURCE
++#define D3DCAPS2_CANSHARERESOURCE 0x80000000L
++#endif
 +
 +#ifndef D3D_UMD_INTERFACE_VERSION_WIN7
-+#define D3D_UMD_INTERFACE_VERSION_WIN7 0x0003
++#define D3D_UMD_INTERFACE_VERSION_WIN7 0x2003
 +#endif
++
++#define TR9_LOG(fmt, ...) \
++    TR_LOG("[tr9:%u] " fmt, (unsigned)GetCurrentProcessId(), ##__VA_ARGS__)
 +
 +typedef struct TRITON_ADAPTER9 {
 +    HANDLE                  hRtAdapter;
 +    D3DDDI_ADAPTERCALLBACKS rtCallbacks;
 +    UINT                    Interface;
 +    UINT                    Version;
++    UINT                    nDevices;
 +} TRITON_ADAPTER9;
 +
 +typedef struct TRITON_DEVICE9 {
-+    TRITON_ADAPTER9       *pAdapter;
-+    HANDLE                 hRtDevice;
-+    D3DDDI_DEVICECALLBACKS rtCallbacks;
++    TRITON_ADAPTER9              *pAdapter;
++    HANDLE                        hRtDevice;
++    CONST D3DDDI_DEVICECALLBACKS *pRtCallbacks;
++    HANDLE                        hContext;
 +} TRITON_DEVICE9;
++
++typedef struct TRITON_RES9 {
++    HANDLE        hKmResource;
++    D3DKMT_HANDLE hKmAllocation;
++    UINT          width;
++    UINT          height;
++    UINT          pitch;
++    UINT          size;
++    BOOL          lockedKm;
++    BYTE         *pSysMem;
++    BYTE         *pExternalSysMem;
++} TRITON_RES9;
++
++static volatile LONG64 g_tr9_cookie_counter = 0;
++
++static UINT tr9_format_bpp(D3DDDIFORMAT fmt)
++{
++    switch (fmt) {
++    case D3DDDIFMT_A8:
++    case D3DDDIFMT_L8:
++    case D3DDDIFMT_P8:
++        return 1;
++    case D3DDDIFMT_R5G6B5:
++    case D3DDDIFMT_X1R5G5B5:
++    case D3DDDIFMT_A1R5G5B5:
++    case D3DDDIFMT_A4R4G4B4:
++    case D3DDDIFMT_A8L8:
++    case D3DDDIFMT_D16:
++    case D3DDDIFMT_R16F:
++        return 2;
++    case D3DDDIFMT_A16B16G16R16:
++    case D3DDDIFMT_A16B16G16R16F:
++    case D3DDDIFMT_G32R32F:
++        return 8;
++    case D3DDDIFMT_A32B32G32R32F:
++        return 16;
++    default:
++        return 4;
++    }
++}
 +
 +#define TR9_COLOR_OPS ( \
 +    FORMATOP_TEXTURE | \
@@ -382,13 +599,19 @@ index 0000000..35588c4
 +
 +static const FORMATOP g_tr9_formats[] = {
 +    { D3DDDIFMT_X8R8G8B8,       TR9_COLOR_OPS, 0, 0, 0 },
-+    { D3DDDIFMT_A8R8G8B8,       TR9_COLOR_OPS, 0, 0, 0 },
++    /* Do not put FORMATOP_3DACCELERATION on a format that is not also a
++     * display format: d3d9.dll's creation validator disables the driver
++     * outright ("reported a format with 3DDFORMAT_OP_3DACCELERATION without
++     * D3DFORMAT_OP_DISPLAYMODE"), which is what made GetDeviceCaps(HAL) and
++     * CreateDeviceEx fail with D3DERR_NOTAVAILABLE while every cap query
++     * still returned S_OK.  A8R8G8B8 may never carry it at all. */
++    { D3DDDIFMT_A8R8G8B8,       TR9_TEX_OPS | FORMATOP_MEMBEROFGROUP_ARGB | FORMATOP_SAME_FORMAT_UP_TO_ALPHA_RENDERTARGET, 0, 0, 0 },
 +    { D3DDDIFMT_R5G6B5,         TR9_COLOR_OPS, 0, 0, 0 },
 +    { D3DDDIFMT_A1R5G5B5,       TR9_TEX_OPS,   0, 0, 0 },
 +    { D3DDDIFMT_X1R5G5B5,       TR9_TEX_OPS,   0, 0, 0 },
 +    { D3DDDIFMT_A4R4G4B4,       TR9_TEX_OPS,   0, 0, 0 },
-+    { D3DDDIFMT_X8B8G8R8,       TR9_COLOR_OPS, 0, 0, 0 },
-+    { D3DDDIFMT_A8B8G8R8,       TR9_COLOR_OPS, 0, 0, 0 },
++    { D3DDDIFMT_X8B8G8R8,       TR9_TEX_OPS, 0, 0, 0 },
++    { D3DDDIFMT_A8B8G8R8,       TR9_TEX_OPS, 0, 0, 0 },
 +    { D3DDDIFMT_A2R10G10B10,    TR9_COLOR_OPS, 0, 0, 0 },
 +    { D3DDDIFMT_A2B10G10R10,    TR9_TEX_OPS,   0, 0, 0 },
 +    { D3DDDIFMT_A8,             TR9_TEX_OPS,   0, 0, 0 },
@@ -428,9 +651,16 @@ index 0000000..35588c4
 +    c->AdapterOrdinal = 0;
 +
 +    c->Caps = D3DCAPS_READ_SCANLINE;
++    /* 0x800 (Caps2 bit 11) is the last bit d3d9's HAL path reads that this
++     * set does not carry; the MinGW headers used for this module do not define
++     * a name for it.  It is cosmetic for the validator (d3d9-gate walked every
++     * post-GetCaps predicate and this cap set passes all of them), so it stays
++     * a literal rather than a claim. */
 +    c->Caps2 = D3DCAPS2_DYNAMICTEXTURES |
 +               D3DCAPS2_FULLSCREENGAMMA |
-+               D3DCAPS2_CANAUTOGENMIPMAP;
++               D3DCAPS2_CANAUTOGENMIPMAP |
++               D3DCAPS2_CANSHARERESOURCE |
++               0x00000800u; /* Caps2 bit 11, unnamed in these headers */
 +    c->Caps3 = D3DCAPS3_ALPHA_FULLSCREEN_FLIP_OR_DISCARD |
 +               D3DCAPS3_LINEAR_TO_SRGB_PRESENTATION |
 +               D3DCAPS3_COPY_TO_VIDMEM |
@@ -443,6 +673,7 @@ index 0000000..35588c4
 +                 D3DDEVCAPS_EXECUTEVIDEOMEMORY |
 +                 D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |
 +                 D3DDEVCAPS_TLVERTEXVIDEOMEMORY |
++                 D3DDEVCAPS_TEXTURESYSTEMMEMORY |
 +                 D3DDEVCAPS_TEXTUREVIDEOMEMORY |
 +                 D3DDEVCAPS_DRAWPRIMTLVERTEX |
 +                 D3DDEVCAPS_CANRENDERAFTERFLIP |
@@ -575,12 +806,12 @@ index 0000000..35588c4
 +    c->MaxActiveLights = 8;
 +    c->MaxUserClipPlanes = 6;
 +    c->MaxVertexBlendMatrices = 4;
-+    c->MaxVertexBlendMatrixIndex = 0;
++    c->MaxVertexBlendMatrixIndex = 255;
 +    c->MaxPointSize = 256.0f;
 +    c->MaxPrimitiveCount = 0x555555;
 +    c->MaxVertexIndex = 0xFFFFFF;
 +    c->MaxStreams = 16;
-+    c->MaxStreamStride = 255;
++    c->MaxStreamStride = 508;
 +
 +    c->VertexShaderVersion = D3DVS_VERSION(3, 0);
 +    c->MaxVertexShaderConst = 256;
@@ -624,9 +855,8 @@ index 0000000..35588c4
 +    c->MaxPixelShader30InstructionSlots = 512;
 +}
 +
-+static HRESULT APIENTRY triton9_GetCaps(HANDLE hAdapter, CONST D3DDDIARG_GETCAPS *pData)
++static HRESULT triton9_GetCapsInner(TRITON_ADAPTER9 *a, CONST D3DDDIARG_GETCAPS *pData)
 +{
-+    (void)hAdapter;
 +    if (!pData || !pData->pData)
 +        return E_INVALIDARG;
 +
@@ -688,6 +918,14 @@ index 0000000..35588c4
 +        memcpy(pData->pData, g_tr9_queries, sizeof(g_tr9_queries));
 +        return S_OK;
 +
++    case D3DDDICAPS_GETD3D8CAPS:
++        // D3DCAPS8 is a legacy struct whose layout diverges from D3DCAPS9 well
++        // before its end (D3DCAPS9 inserts MasterAdapterOrdinal, DeclTypes,
++        // NumSimultaneousRTs, VS20Caps, PS20Caps...), so there is no safe prefix
++        // to memcpy and no valid D3D8 answer to give from a D3D9-only UMD.
++        // Refusing is honest and keeps d3d8.dll from reading a garbage cap set.
++        return E_NOTIMPL;
++
 +    case D3DDDICAPS_GETD3D9CAPS:
 +        if (pData->DataSize < sizeof(D3DCAPS9))
 +            return E_INVALIDARG;
@@ -712,6 +950,17 @@ index 0000000..35588c4
 +    default:
 +        return E_NOTIMPL;
 +    }
++}
++
++static HRESULT APIENTRY triton9_GetCaps(HANDLE hAdapter, CONST D3DDDIARG_GETCAPS *pData)
++{
++    TRITON_ADAPTER9 *a = (TRITON_ADAPTER9 *)hAdapter;
++    HRESULT hr = triton9_GetCapsInner(a, pData);
++    TR9_LOG("GetCaps type=%u sz=%u -> 0x%08x",
++            pData ? (UINT)pData->Type : 0u,
++            pData ? pData->DataSize : 0u,
++            (unsigned)hr);
++    return hr;
 +}
 +
 +/* ---------- Minimal safe D3D9 device stubs ---------- */
@@ -749,19 +998,112 @@ index 0000000..35588c4
 +    return S_OK;
 +}
 +
++static HRESULT APIENTRY tr9_notimpl_2(HANDLE hDevice, CONST VOID *pArg)
++{
++    (void)hDevice;
++    (void)pArg;
++    return E_NOTIMPL;
++}
++
 +static HRESULT APIENTRY tr9_DestroyDevice(HANDLE hDevice)
 +{
-+    if (hDevice)
-+        HeapFree(GetProcessHeap(), 0, hDevice);
++    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
++    if (dev) {
++        TR9_LOG("DestroyDevice dev=%p", hDevice);
++        HeapFree(GetProcessHeap(), 0, dev);
++    }
 +    return S_OK;
 +}
 +
 +static HRESULT APIENTRY tr9_CreateResource(HANDLE hDevice, D3DDDIARG_CREATERESOURCE *pRes)
 +{
-+    (void)hDevice;
-+    if (!pRes)
++    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
++    if (!dev || !pRes)
 +        return E_INVALIDARG;
-+    pRes->hResource = (HANDLE)(ULONG_PTR)0x10001;
++    TR9_LOG("CreateResource fmt=%u pool=%u cnt=%u flags=0x%x",
++            (UINT)pRes->Format, (UINT)pRes->Pool, pRes->SurfCount, pRes->Flags.Value);
++
++    TRITON_RES9 *res = (TRITON_RES9 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*res));
++    if (!res)
++        return E_OUTOFMEMORY;
++
++    UINT w = 64, h = 64;
++    if (pRes->pSurfList && pRes->SurfCount > 0) {
++        if (pRes->pSurfList[0].Width > 0) w = pRes->pSurfList[0].Width;
++        if (pRes->pSurfList[0].Height > 0) h = pRes->pSurfList[0].Height;
++    }
++    UINT bpp = tr9_format_bpp(pRes->Format);
++    UINT pitch = (pRes->pSurfList && pRes->SurfCount > 0 && pRes->pSurfList[0].SysMemPitch > 0)
++                     ? pRes->pSurfList[0].SysMemPitch
++                     : ((w * bpp + 3u) & ~3u);
++    UINT size = pitch * h;
++    if (size < 4096) size = 4096;
++
++    res->width = w;
++    res->height = h;
++    res->pitch = pitch;
++    res->size = size;
++    if (pRes->pSurfList && pRes->SurfCount > 0 && pRes->pSurfList[0].pSysMem)
++        res->pExternalSysMem = (BYTE *)pRes->pSurfList[0].pSysMem;
++
++    if (dev->pRtCallbacks && dev->pRtCallbacks->pfnAllocateCb &&
++        pRes->Pool != D3DDDIPOOL_SYSTEMMEM && !res->pExternalSysMem) {
++        VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX ax;
++        memset(&ax, 0, sizeof(ax));
++        ax.Base.Type = VIOGPU_RESOURCE_TYPE_3D;
++        ax.Base.Size = (size + 4095u) & ~4095u;
++        ax.Base.Options3D.target = 2; /* PIPE_TEXTURE_2D */
++        ax.Base.Options3D.format = 1; /* B8G8R8A8_UNORM */
++        ax.Base.Options3D.bind = 0x1 | 0x2 | 0x4 | 0x10;
++        ax.Base.Options3D.width = w;
++        ax.Base.Options3D.height = h;
++        ax.Base.Options3D.depth = 1;
++        ax.Base.Options3D.array_size = 1;
++        ax.LookupCookie = (1ULL << 62) | (ULONGLONG)InterlockedIncrement64(&g_tr9_cookie_counter);
++
++        D3DDDI_ALLOCATIONINFO ai;
++        memset(&ai, 0, sizeof(ai));
++        ai.pPrivateDriverData = &ax;
++        ai.PrivateDriverDataSize = sizeof(ax);
++        if (pRes->Flags.Primary) {
++            ai.Flags.Primary = 1;
++            ai.VidPnSourceId = pRes->VidPnSourceId;
++        }
++
++        D3DDDICB_ALLOCATE cb;
++        memset(&cb, 0, sizeof(cb));
++        cb.hResource = pRes->hResource;
++        cb.NumAllocations = 1;
++        cb.pAllocationInfo = &ai;
++
++        HRESULT hr = dev->pRtCallbacks->pfnAllocateCb(dev->hRtDevice, &cb);
++        if (SUCCEEDED(hr) && ai.hAllocation) {
++            res->hKmAllocation = ai.hAllocation;
++            res->hKmResource = cb.hResource;
++        }
++    }
++
++    pRes->hResource = (HANDLE)res;
++    return S_OK;
++}
++
++static HRESULT APIENTRY tr9_DestroyResource(HANDLE hDevice, HANDLE hResource)
++{
++    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
++    TRITON_RES9 *res = (TRITON_RES9 *)hResource;
++    if (res) {
++        if (dev && res->hKmAllocation && dev->pRtCallbacks && dev->pRtCallbacks->pfnDeallocateCb) {
++            D3DDDICB_DEALLOCATE cb;
++            memset(&cb, 0, sizeof(cb));
++            cb.hResource = res->hKmResource;
++            cb.NumAllocations = 1;
++            cb.HandleList = &res->hKmAllocation;
++            dev->pRtCallbacks->pfnDeallocateCb(dev->hRtDevice, &cb);
++        }
++        if (res->pSysMem)
++            HeapFree(GetProcessHeap(), 0, res->pSysMem);
++        HeapFree(GetProcessHeap(), 0, res);
++    }
 +    return S_OK;
 +}
 +
@@ -770,7 +1112,16 @@ index 0000000..35588c4
 +    (void)hDevice;
 +    if (!pRes)
 +        return E_INVALIDARG;
-+    pRes->hResource = (HANDLE)(ULONG_PTR)0x10002;
++    TRITON_RES9 *res = (TRITON_RES9 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*res));
++    if (!res)
++        return E_OUTOFMEMORY;
++    res->width = 64;
++    res->height = 64;
++    res->pitch = 256;
++    res->size = 16384;
++    if (pRes->NumAllocations > 0 && pRes->pOpenAllocationInfo)
++        res->hKmAllocation = pRes->pOpenAllocationInfo[0].hAllocation;
++    pRes->hResource = (HANDLE)res;
 +    return S_OK;
 +}
 +
@@ -815,13 +1166,92 @@ index 0000000..35588c4
 +
 +static HRESULT APIENTRY tr9_Lock(HANDLE hDevice, D3DDDIARG_LOCK *pData)
 +{
++    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
++    if (!dev || !pData)
++        return E_INVALIDARG;
++    TRITON_RES9 *res = (TRITON_RES9 *)pData->hResource;
++    if (!res)
++        return E_INVALIDARG;
++
++    if (res->hKmAllocation && dev->pRtCallbacks && dev->pRtCallbacks->pfnLockCb) {
++        D3DDDICB_LOCK cb;
++        memset(&cb, 0, sizeof(cb));
++        cb.hAllocation = res->hKmAllocation;
++        cb.Flags.ReadOnly = pData->Flags.ReadOnly;
++        cb.Flags.WriteOnly = pData->Flags.WriteOnly;
++        cb.Flags.Discard = pData->Flags.Discard;
++        HRESULT hr = dev->pRtCallbacks->pfnLockCb(dev->hRtDevice, &cb);
++        if (SUCCEEDED(hr) && cb.pData) {
++            res->lockedKm = TRUE;
++            pData->pSurfData = cb.pData;
++            pData->Pitch = res->pitch;
++            pData->SlicePitch = res->size;
++            return S_OK;
++        }
++    }
++
++    if (res->pExternalSysMem) {
++        res->lockedKm = FALSE;
++        pData->pSurfData = res->pExternalSysMem;
++        pData->Pitch = res->pitch;
++        pData->SlicePitch = res->size;
++        return S_OK;
++    }
++
++    if (!res->pSysMem) {
++        res->pSysMem = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, res->size);
++        if (!res->pSysMem)
++            return E_OUTOFMEMORY;
++    }
++    res->lockedKm = FALSE;
++    pData->pSurfData = res->pSysMem;
++    pData->Pitch = res->pitch;
++    pData->SlicePitch = res->size;
++    return S_OK;
++}
++
++static HRESULT APIENTRY tr9_Unlock(HANDLE hDevice, CONST D3DDDIARG_UNLOCK *pData)
++{
++    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
++    if (!dev || !pData)
++        return S_OK;
++    TRITON_RES9 *res = (TRITON_RES9 *)pData->hResource;
++    if (res && res->lockedKm && res->hKmAllocation && dev->pRtCallbacks && dev->pRtCallbacks->pfnUnlockCb) {
++        D3DDDICB_UNLOCK cb;
++        memset(&cb, 0, sizeof(cb));
++        cb.NumAllocations = 1;
++        cb.phAllocations = &res->hKmAllocation;
++        dev->pRtCallbacks->pfnUnlockCb(dev->hRtDevice, &cb);
++        res->lockedKm = FALSE;
++    }
++    return S_OK;
++}
++
++static HRESULT APIENTRY tr9_Present(HANDLE hDevice, CONST D3DDDIARG_PRESENT *pData)
++{
++    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
++    if (!dev || !pData)
++        return S_OK;
++    TRITON_RES9 *src = (TRITON_RES9 *)pData->hSrcResource;
++    TRITON_RES9 *dst = (TRITON_RES9 *)pData->hDstResource;
++    if (dev->pRtCallbacks && dev->pRtCallbacks->pfnPresentCb && src && src->hKmAllocation) {
++        D3DDDICB_PRESENT cb;
++        memset(&cb, 0, sizeof(cb));
++        cb.hContext = NULL;
++        cb.hSrcAllocation = src->hKmAllocation;
++        cb.hDstAllocation = dst ? dst->hKmAllocation : 0;
++        dev->pRtCallbacks->pfnPresentCb(dev->hRtDevice, &cb);
++    }
++    return S_OK;
++}
++
++static HRESULT APIENTRY tr9_GetPitch(HANDLE hDevice, D3DDDIARG_GETPITCH *pData)
++{
 +    (void)hDevice;
 +    if (!pData)
 +        return E_INVALIDARG;
-+    static BYTE g_dummyLockBuf[4096];
-+    pData->pSurfData = g_dummyLockBuf;
-+    pData->Pitch = 64;
-+    pData->SlicePitch = 4096;
++    TRITON_RES9 *res = (TRITON_RES9 *)pData->hResource;
++    pData->Pitch = res ? res->pitch : 256;
 +    return S_OK;
 +}
 +
@@ -835,15 +1265,133 @@ index 0000000..35588c4
 +
 +static HRESULT APIENTRY triton9_CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE *pCreateData)
 +{
-+    (void)hAdapter;
-+    (void)pCreateData;
-+    /* Option 1 (caps-only probe): OpenAdapter + GetCaps report full WDDM/SM3.0
-+     * support cleanly; full D3D9Ex device creation requires a D3D9-on-D3D11 UMD. */
-+    return D3DERR_NOTAVAILABLE;
++    TR9_LOG("CreateDevice adapter=%p hDev=%p funcs=%p iface=%u ver=0x%x flags=0x%x",
++            hAdapter,
++            pCreateData ? (void *)pCreateData->hDevice : NULL,
++            pCreateData ? (void *)pCreateData->pDeviceFuncs : NULL,
++            pCreateData ? pCreateData->Interface : 0u,
++            pCreateData ? pCreateData->Version : 0u,
++            pCreateData ? pCreateData->Flags.Value : 0u);
++
++    if (!hAdapter || !pCreateData || !pCreateData->pDeviceFuncs)
++        return E_INVALIDARG;
++
++    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*dev));
++    if (!dev)
++        return E_OUTOFMEMORY;
++
++    dev->pAdapter = (TRITON_ADAPTER9 *)hAdapter;
++    dev->hRtDevice = pCreateData->hDevice;
++    dev->pRtCallbacks = pCreateData->pCallbacks;
++
++    D3DDDI_DEVICEFUNCS *f = pCreateData->pDeviceFuncs;
++    f->pfnSetRenderState = (PFND3DDDI_SETRENDERSTATE)tr9_stub_ok_2;
++    f->pfnUpdateWInfo = (PFND3DDDI_UPDATEWINFO)tr9_stub_ok_2;
++    f->pfnValidateDevice = (PFND3DDDI_VALIDATEDEVICE)tr9_stub_ok_2;
++    f->pfnSetTextureStageState = (PFND3DDDI_SETTEXTURESTAGESTATE)tr9_stub_ok_2;
++    f->pfnSetTexture = (PFND3DDDI_SETTEXTURE)tr9_stub_ok_3;
++    f->pfnSetPixelShader = (PFND3DDDI_SETPIXELSHADER)tr9_stub_ok_2;
++    f->pfnSetPixelShaderConst = (PFND3DDDI_SETPIXELSHADERCONST)tr9_stub_ok_3;
++    f->pfnSetStreamSourceUm = (PFND3DDDI_SETSTREAMSOURCEUM)tr9_stub_ok_3;
++    f->pfnSetIndices = (PFND3DDDI_SETINDICES)tr9_stub_ok_2;
++    f->pfnSetIndicesUm = (PFND3DDDI_SETINDICESUM)tr9_stub_ok_3;
++    f->pfnDrawPrimitive = (PFND3DDDI_DRAWPRIMITIVE)tr9_stub_ok_3;
++    f->pfnDrawIndexedPrimitive = (PFND3DDDI_DRAWINDEXEDPRIMITIVE)tr9_stub_ok_2;
++    f->pfnDrawRectPatch = (PFND3DDDI_DRAWRECTPATCH)tr9_stub_ok_4;
++    f->pfnDrawTriPatch = (PFND3DDDI_DRAWTRIPATCH)tr9_stub_ok_4;
++    f->pfnDrawPrimitive2 = (PFND3DDDI_DRAWPRIMITIVE2)tr9_stub_ok_2;
++    f->pfnDrawIndexedPrimitive2 = (PFND3DDDI_DRAWINDEXEDPRIMITIVE2)tr9_stub_ok_5;
++    f->pfnVolBlt = (PFND3DDDI_VOLBLT)tr9_stub_ok_2;
++    f->pfnBufBlt = (PFND3DDDI_BUFBLT)tr9_stub_ok_2;
++    f->pfnTexBlt = (PFND3DDDI_TEXBLT)tr9_stub_ok_2;
++    f->pfnStateSet = (PFND3DDDI_STATESET)tr9_stub_ok_2;
++    f->pfnSetPriority = (PFND3DDDI_SETPRIORITY)tr9_stub_ok_2;
++    f->pfnClear = (PFND3DDDI_CLEAR)tr9_stub_ok_4;
++    f->pfnUpdatePalette = (PFND3DDDI_UPDATEPALETTE)tr9_stub_ok_3;
++    f->pfnSetPalette = (PFND3DDDI_SETPALETTE)tr9_stub_ok_2;
++    f->pfnSetVertexShaderConst = (PFND3DDDI_SETVERTEXSHADERCONST)tr9_stub_ok_3;
++    f->pfnMultiplyTransform = (PFND3DDDI_MULTIPLYTRANSFORM)tr9_stub_ok_2;
++    f->pfnSetTransform = (PFND3DDDI_SETTRANSFORM)tr9_stub_ok_2;
++    f->pfnSetViewport = (PFND3DDDI_SETVIEWPORT)tr9_stub_ok_2;
++    f->pfnSetZRange = (PFND3DDDI_SETZRANGE)tr9_stub_ok_2;
++    f->pfnSetMaterial = (PFND3DDDI_SETMATERIAL)tr9_stub_ok_2;
++    f->pfnSetLight = (PFND3DDDI_SETLIGHT)tr9_stub_ok_3;
++    f->pfnCreateLight = (PFND3DDDI_CREATELIGHT)tr9_stub_ok_2;
++    f->pfnDestroyLight = (PFND3DDDI_DESTROYLIGHT)tr9_stub_ok_2;
++    f->pfnSetClipPlane = (PFND3DDDI_SETCLIPPLANE)tr9_stub_ok_2;
++    f->pfnGetInfo = tr9_GetInfo;
++    f->pfnLock = tr9_Lock;
++    f->pfnUnlock = tr9_Unlock;
++    f->pfnCreateResource = tr9_CreateResource;
++    f->pfnDestroyResource = tr9_DestroyResource;
++    f->pfnSetDisplayMode = (PFND3DDDI_SETDISPLAYMODE)tr9_stub_ok_2;
++    f->pfnPresent = tr9_Present;
++    f->pfnFlush = tr9_stub_ok_1;
++    f->pfnCreateVertexShaderFunc = tr9_CreateVertexShaderFunc;
++    f->pfnDeleteVertexShaderFunc = (PFND3DDDI_DELETEVERTEXSHADERFUNC)tr9_stub_ok_2;
++    f->pfnSetVertexShaderFunc = (PFND3DDDI_SETVERTEXSHADERFUNC)tr9_stub_ok_2;
++    f->pfnCreateVertexShaderDecl = tr9_CreateVertexShaderDecl;
++    f->pfnDeleteVertexShaderDecl = (PFND3DDDI_DELETEVERTEXSHADERDECL)tr9_stub_ok_2;
++    f->pfnSetVertexShaderDecl = (PFND3DDDI_SETVERTEXSHADERDECL)tr9_stub_ok_2;
++    f->pfnSetVertexShaderConstI = (PFND3DDDI_SETVERTEXSHADERCONSTI)tr9_stub_ok_3;
++    f->pfnSetVertexShaderConstB = (PFND3DDDI_SETVERTEXSHADERCONSTB)tr9_stub_ok_3;
++    f->pfnSetScissorRect = (PFND3DDDI_SETSCISSORRECT)tr9_stub_ok_2;
++    f->pfnSetStreamSource = (PFND3DDDI_SETSTREAMSOURCE)tr9_stub_ok_2;
++    f->pfnSetStreamSourceFreq = (PFND3DDDI_SETSTREAMSOURCEFREQ)tr9_stub_ok_2;
++    f->pfnSetConvolutionKernelMono = (PFND3DDDI_SETCONVOLUTIONKERNELMONO)tr9_stub_ok_2;
++    f->pfnComposeRects = (PFND3DDDI_COMPOSERECTS)tr9_stub_ok_2;
++    f->pfnBlt = (PFND3DDDI_BLT)tr9_stub_ok_2;
++    f->pfnColorFill = (PFND3DDDI_COLORFILL)tr9_stub_ok_2;
++    f->pfnDepthFill = (PFND3DDDI_DEPTHFILL)tr9_stub_ok_2;
++    f->pfnCreateQuery = tr9_CreateQuery;
++    f->pfnDestroyQuery = (PFND3DDDI_DESTROYQUERY)tr9_stub_ok_2;
++    f->pfnIssueQuery = (PFND3DDDI_ISSUEQUERY)tr9_stub_ok_2;
++    f->pfnGetQueryData = tr9_GetQueryData;
++    f->pfnSetRenderTarget = (PFND3DDDI_SETRENDERTARGET)tr9_stub_ok_2;
++    f->pfnSetDepthStencil = (PFND3DDDI_SETDEPTHSTENCIL)tr9_stub_ok_2;
++    f->pfnGenerateMipSubLevels = (PFND3DDDI_GENERATEMIPSUBLEVELS)tr9_stub_ok_2;
++    f->pfnSetPixelShaderConstI = (PFND3DDDI_SETPIXELSHADERCONSTI)tr9_stub_ok_3;
++    f->pfnSetPixelShaderConstB = (PFND3DDDI_SETPIXELSHADERCONSTB)tr9_stub_ok_3;
++    f->pfnCreatePixelShader = tr9_CreatePixelShader;
++    f->pfnDeletePixelShader = (PFND3DDDI_DELETEPIXELSHADER)tr9_stub_ok_2;
++    f->pfnCreateDecodeDevice = (PFND3DDDI_CREATEDECODEDEVICE)tr9_notimpl_2;
++    f->pfnDestroyDecodeDevice = (PFND3DDDI_DESTROYDECODEDEVICE)tr9_stub_ok_2;
++    f->pfnSetDecodeRenderTarget = (PFND3DDDI_SETDECODERENDERTARGET)tr9_notimpl_2;
++    f->pfnDecodeBeginFrame = (PFND3DDDI_DECODEBEGINFRAME)tr9_notimpl_2;
++    f->pfnDecodeEndFrame = (PFND3DDDI_DECODEENDFRAME)tr9_notimpl_2;
++    f->pfnDecodeExecute = (PFND3DDDI_DECODEEXECUTE)tr9_notimpl_2;
++    f->pfnDecodeExtensionExecute = (PFND3DDDI_DECODEEXTENSIONEXECUTE)tr9_notimpl_2;
++    f->pfnCreateVideoProcessDevice = (PFND3DDDI_CREATEVIDEOPROCESSDEVICE)tr9_notimpl_2;
++    f->pfnDestroyVideoProcessDevice = (PFND3DDDI_DESTROYVIDEOPROCESSDEVICE)tr9_stub_ok_2;
++    f->pfnVideoProcessBeginFrame = (PFND3DDDI_VIDEOPROCESSBEGINFRAME)tr9_notimpl_2;
++    f->pfnVideoProcessEndFrame = (PFND3DDDI_VIDEOPROCESSENDFRAME)tr9_notimpl_2;
++    f->pfnSetVideoProcessRenderTarget = (PFND3DDDI_SETVIDEOPROCESSRENDERTARGET)tr9_notimpl_2;
++    f->pfnVideoProcessBlt = (PFND3DDDI_VIDEOPROCESSBLT)tr9_notimpl_2;
++    f->pfnCreateExtensionDevice = (PFND3DDDI_CREATEEXTENSIONDEVICE)tr9_notimpl_2;
++    f->pfnDestroyExtensionDevice = (PFND3DDDI_DESTROYEXTENSIONDEVICE)tr9_stub_ok_2;
++    f->pfnExtensionExecute = (PFND3DDDI_EXTENSIONEXECUTE)tr9_notimpl_2;
++    f->pfnCreateOverlay = (PFND3DDDI_CREATEOVERLAY)tr9_notimpl_2;
++    f->pfnUpdateOverlay = (PFND3DDDI_UPDATEOVERLAY)tr9_notimpl_2;
++    f->pfnFlipOverlay = (PFND3DDDI_FLIPOVERLAY)tr9_notimpl_2;
++    f->pfnGetOverlayColorControls = (PFND3DDDI_GETOVERLAYCOLORCONTROLS)tr9_notimpl_2;
++    f->pfnSetOverlayColorControls = (PFND3DDDI_SETOVERLAYCOLORCONTROLS)tr9_notimpl_2;
++    f->pfnDestroyOverlay = (PFND3DDDI_DESTROYOVERLAY)tr9_stub_ok_2;
++    f->pfnDestroyDevice = tr9_DestroyDevice;
++    f->pfnQueryResourceResidency = (PFND3DDDI_QUERYRESOURCERESIDENCY)tr9_stub_ok_2;
++    f->pfnOpenResource = tr9_OpenResource;
++    f->pfnGetCaptureAllocationHandle = (PFND3DDDI_GETCAPTUREALLOCATIONHANDLE)tr9_notimpl_2;
++    f->pfnCaptureToSysMem = (PFND3DDDI_CAPTURETOSYSMEM)tr9_notimpl_2;
++    /* Leave pfnLockAsync / pfnUnlockAsync / pfnRename NULL (optional, same as VBox). */
++
++    pCreateData->hDevice = (HANDLE)dev;
++    dev->pAdapter->nDevices++;
++    return S_OK;
 +}
 +
 +static HRESULT APIENTRY triton9_CloseAdapter(HANDLE hAdapter)
 +{
++    TR9_LOG("CloseAdapter a=%p devices=%u",
++            hAdapter, hAdapter ? ((TRITON_ADAPTER9 *)hAdapter)->nDevices : 0u);
 +    if (hAdapter)
 +        HeapFree(GetProcessHeap(), 0, hAdapter);
 +    return S_OK;
@@ -853,6 +1401,13 @@ index 0000000..35588c4
 +{
 +    if (!pOpenData || !pOpenData->pAdapterFuncs)
 +        return E_INVALIDARG;
++
++    /* Refuse legacy DirectDraw (Interface < 8); accept Vista (8) and Win7 (9+)
++     * because Win7 d3d9 opens with Interface 8 first during LDDM probe. */
++    if (pOpenData->Interface < 8) {
++        TR9_LOG("OpenAdapter iface=%u refused", pOpenData->Interface);
++        return D3DERR_NOTAVAILABLE;
++    }
 +
 +    TRITON_ADAPTER9 *adapter = (TRITON_ADAPTER9 *)HeapAlloc(
 +        GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*adapter));
@@ -869,7 +1424,171 @@ index 0000000..35588c4
 +    pOpenData->pAdapterFuncs->pfnGetCaps = triton9_GetCaps;
 +    pOpenData->pAdapterFuncs->pfnCreateDevice = triton9_CreateDevice;
 +    pOpenData->pAdapterFuncs->pfnCloseAdapter = triton9_CloseAdapter;
-+    pOpenData->DriverVersion = D3D_UMD_INTERFACE_VERSION_WIN7;
++    pOpenData->DriverVersion = (pOpenData->Interface >= 9)
++                                   ? D3D_UMD_INTERFACE_VERSION_WIN7
++                                   : D3D_UMD_INTERFACE_VERSION_VISTA;
++    TR9_LOG("OpenAdapter iface=%u ver=0x%x -> drv=0x%x",
++            pOpenData->Interface, pOpenData->Version, pOpenData->DriverVersion);
 +
 +    return S_OK;
 +}
+diff --git a/src/virtio/neptune/triton/tritonKm.c b/src/virtio/neptune/triton/tritonKm.c
+index 4a359d5..1d9e847 100644
+--- a/src/virtio/neptune/triton/tritonKm.c
++++ b/src/virtio/neptune/triton/tritonKm.c
+@@ -14,7 +14,7 @@
+ /* The KMD pins the same sizes (viogpu_adapter.cpp); a drift on either side
+  * is an ABI break that would otherwise only show up as garbage escapes. */
+ _Static_assert(sizeof(VIOGPU_ADAPTERINFO) == 32, "VIOGPU_ADAPTERINFO");
+-_Static_assert(sizeof(VIOGPU_ESCAPE) == 108, "VIOGPU_ESCAPE");
++_Static_assert(sizeof(VIOGPU_ESCAPE) == 124, "VIOGPU_ESCAPE");
+ _Static_assert(sizeof(VIOGPU_RES_INFO_REQ) == 104, "VIOGPU_RES_INFO_REQ");
+ _Static_assert(sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE) == 204,
+                "VIOGPU_CREATE_ALLOCATION_EXCHANGE");
+diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
+index 6297e75..3597799 100644
+--- a/src/virtio/neptune/triton/tritonResource.c
++++ b/src/virtio/neptune/triton/tritonResource.c
+@@ -1,4 +1,4 @@
+-﻿/*
++/*
+  * Copyright 2026 Turing Software LLC
+  * SPDX-License-Identifier: MIT
+  *
+@@ -157,18 +157,25 @@ tritonRegisterSharedBlob(PTRITON_DEVICE pD, PTRITON_RESOURCE r,
+     ai.PrivateDriverDataSize = sizeof(ax);
+     if (primary) {
+         ai.Flags.Primary = 1;
+-        ai.VidPnSourceId = 0;
++        ai.VidPnSourceId = r->PrimaryVidPnSourceId;
+     }
+ 
+     D3DDDICB_ALLOCATE cb;
+     memset(&cb, 0, sizeof(cb));
+-    cb.hResource        = r->hRTResource.handle;
++    /* Primary allocations are created without an existing hResource handle;
++     * the runtime binds/creates the KM resource itself. */
++    cb.hResource        = primary ? NULL : r->hRTResource.handle;
+     cb.NumAllocations   = 1;
+     cb.pAllocationInfo2 = &ai;
+ 
++    TR_LOG_HOT("shared: allocate hRes=%p num=%u priv=%u flags=0x%08x primary=%d vidpn=%u %ux%u fmt=%u",
++               (void *)cb.hResource, cb.NumAllocations, ai.PrivateDriverDataSize,
++               ai.Flags.Value, (int)ai.Flags.Primary, ai.VidPnSourceId,
++               r->Width, r->Height, (unsigned)hostFmt);
+     HRESULT hr = pD->KTCallbacks.pfnAllocateCb(pD->hRTDevice.handle, &cb);
+     if (FAILED(hr) || !ai.hAllocation) {
+-        TR_LOG("shared: pfnAllocateCb failed hr=0x%08lx", hr);
++        TR_LOG("shared: pfnAllocateCb failed hr=0x%08lx (hAlloc=%p)",
++               hr, (void *)ai.hAllocation);
+         return FALSE;
+     }
+     r->hKMAllocation = ai.hAllocation;
+@@ -214,6 +221,8 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+      * as ordinary shared textures and that must never claim the scanout. */
+     r->IsPresentable    = !!(pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) &&
+                           pArgs->pPrimaryDesc != NULL;
++    r->PrimaryVidPnSourceId =
++        (pArgs->pPrimaryDesc != NULL) ? pArgs->pPrimaryDesc->VidPnSourceId : 0;
+     r->hKMAllocation    = 0;
+     r->hKMAllocResource = NULL;
+     r->IsShared         = FALSE;
+diff --git a/src/virtio/neptune/triton/triton_log.h b/src/virtio/neptune/triton/triton_log.h
+index b9a7ad0..20b05b1 100644
+--- a/src/virtio/neptune/triton/triton_log.h
++++ b/src/virtio/neptune/triton/triton_log.h
+@@ -15,14 +15,54 @@
+ 
+ #include <windows.h>
+ #include <stdio.h>
++#include <string.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
++/* Windows 7 has no debugger attached, so OutputDebugStringA goes nowhere and
++ * every TR_LOG line is lost.  The COM1 UART does reach the host: QEMU's
++ * "-serial file:" backend records each byte written to it, giving a usable
++ * trace for the D3D10.1/D3D11 DDI path -- which is the one dwmcore.dll uses, so
++ * it is invisible in the D3D9-only log otherwise.
++ *
++ * The handle is deliberately NOT cached: this is a header, so every translation
++ * unit would get its own static handle, and on Win7 only the first handle to own
++ * the port actually transmits -- the rest opened fine and dropped every write
++ * silently, which hid precisely the messages this exists to capture.  Opening
++ * per line costs one CreateFile and is bounded by the budget below. */
++static inline void triton_serial_line(const char *line)
++{
++    static LONG s_budget = 600;   /* per-translation-unit output cap */
++
++    if (InterlockedDecrement(&s_budget) < 0)
++        return;
++
++    HANDLE h = CreateFileA("\\\\.\\COM1", GENERIC_WRITE,
++                           FILE_SHARE_WRITE | FILE_SHARE_READ, NULL,
++                           OPEN_EXISTING, 0, NULL);
++    if (h == INVALID_HANDLE_VALUE)
++        return;
++
++    char buf[560];
++    DWORD len = 0;
++    for (const char *p = line; *p && len < sizeof(buf) - 3; p++)
++    {
++        if (*p == '\n')
++            buf[len++] = '\r';
++        buf[len++] = *p;
++    }
++
++    DWORD written = 0;
++    WriteFile(h, buf, len, &written, NULL);
++    CloseHandle(h);
++}
++
+ static inline void triton_log_raw(const char *line)
+ {
+     OutputDebugStringA(line);
++    triton_serial_line(line);
+ }
+ 
+ #define TR_LOG(fmt, ...) do {                                         \
+diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
+index e2da5c4..78e839e 100644
+--- a/src/virtio/virtio-gpu/wddm_hw.h
++++ b/src/virtio/virtio-gpu/wddm_hw.h
+@@ -154,6 +154,12 @@ typedef struct _VIOGPU_ADAPTERINFO
+ // wait for that frame.  No payload.
+ #define VIOGPU_PRESENT_GATE_HINT     0x402
+ 
++// UMD -> KMD trace relay for the Win7 D3D9 path.  D3DDDI_ADAPTERCALLBACKS has
++// no escape entry point, and its pfnQueryAdapterInfoCb cannot carry UMD private
++// data on Win7 (dxgkrnl re-issues it as a DRIVERCAPS query against a buffer of
++// its own), so diagnostics ride the device-level escape channel instead.
++#define VIOGPU_LOG                   0x403
++
+ #pragma pack(1)
+ typedef struct _VIOGPU_DISP_MODE
+ {
+@@ -310,6 +316,13 @@ typedef struct _VIOGPU_GATE_ARM_REQ
+ } VIOGPU_GATE_ARM_REQ;
+ #pragma pack()
+ 
++#pragma pack(1)
++typedef struct _VIOGPU_LOG_REQ
++{
++    char Text[120];
++} VIOGPU_LOG_REQ;
++#pragma pack()
++
+ #pragma pack(1)
+ typedef struct _VIOGPU_ESCAPE
+ {
+@@ -334,6 +347,8 @@ typedef struct _VIOGPU_ESCAPE
+         VIOGPU_PRESENT_FENCE_REQ PresentFence;
+ 
+         VIOGPU_GATE_ARM_REQ GateArm;
++
++        VIOGPU_LOG_REQ Log;
+     } DUMMYUNIONNAME;
+ } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
+ #pragma pack()

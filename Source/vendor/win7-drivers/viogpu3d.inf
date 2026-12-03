@@ -1,0 +1,114 @@
+;
+; viogpu3d.inf - Windows 7 x64 WDDM 1.1 VirtIO GPU 3D (Neptune/Triton/DXMT)
+;
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%RHEL%
+DriverVer=11/21/2026,8.17.1.58051
+CatalogFile=viogpu3d.cat
+
+[DestinationDirs]
+VioGpu3D_Files.Driver  = 12     ; System32\drivers
+VioGpu3D_Files.Umd64   = 11     ; System32
+VioGpu3D_Files.UmdWow  = 16425  ; SysWOW64
+
+[SourceDisksNames]
+1 = %DiskId1%,,,""
+
+[SourceDisksFiles]
+viogpu3d.sys = 1,,
+neptune_umd.dll = 1,,
+neptune_umd_x86.dll = 1,,
+vgpusrv.exe = 1,,
+viogpuap.exe = 1,,
+
+[Manufacturer]
+%RHEL%=RHEL,NTamd64
+
+[RHEL.NTamd64]
+%VioGpu3D.DeviceDesc% = VioGpu3D_Inst, PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01, PCI\VEN_1AF4&DEV_1050
+
+[VioGpu3D_Files.Driver]
+viogpu3d.sys,,,2
+
+[VioGpu3D_Files.Umd64]
+neptune_umd.dll,,,0
+vgpusrv.exe,,,0
+viogpuap.exe,,,0
+
+[VioGpu3D_Files.UmdWow]
+neptune_umd_x86.dll,,,0
+
+[VioGpu3D_Inst]
+FeatureScore=F9
+CopyFiles=VioGpu3D_Files.Driver, VioGpu3D_Files.Umd64, VioGpu3D_Files.UmdWow
+AddReg=VioGpu3D_DeviceSettings
+
+[VioGpu3D_Inst.Services]
+AddService = VioGpu3D,0x00000002,VioGpu3D_Service_Inst, VioGpu3D_EventLog_Inst
+AddService = vgpusrv,0x00000800,VioGpu3D_GpuSvc_Inst
+
+[VioGpu3D_Inst.HW]
+AddReg = VioGpu3D_PCI_MSIX
+
+[VioGpu3D_Service_Inst]
+ServiceType = %SERVICE_KERNEL_DRIVER%
+StartType = %SERVICE_DEMAND_START%
+ErrorControl = %SERVICE_ERROR_IGNORE%
+ServiceBinary = %12%\viogpu3d.sys
+
+[VioGpu3D_GpuSvc_Inst]
+DisplayName = %VioGpuSvc.DisplayName%
+ServiceType = %SERVICE_WIN32_OWN_PROCESS%
+StartType = %SERVICE_AUTO_START%
+ErrorControl = %SERVICE_ERROR_NORMAL%
+ServiceBinary = %11%\vgpusrv.exe
+
+[VioGpu3D_EventLog_Inst]
+AddReg = VioGpu3D_EventLog_Inst.AddReg
+
+[VioGpu3D_EventLog_Inst.AddReg]
+HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
+HKR,,TypesSupported,%REG_DWORD%,7
+
+[VioGpu3D_DeviceSettings]
+HKR,, HWCursor,                    %REG_DWORD%, 0
+HKR,, FlexResolution,              %REG_DWORD%, 1
+HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
+HKR,, InstalledDisplayDrivers,     %REG_MULTI_SZ%, neptune_umd,neptune_umd,neptune_umd,neptune_umd
+HKR,, UserModeDriverName,          %REG_MULTI_SZ%, neptune_umd.dll,neptune_umd.dll,neptune_umd.dll,neptune_umd.dll
+HKR,, UserModeDriverNameWow,       %REG_MULTI_SZ%, neptune_umd_x86.dll,neptune_umd_x86.dll,neptune_umd_x86.dll,neptune_umd_x86.dll
+HKR,, VgaCompatible,               %REG_DWORD%, 0
+; A WDDM display adapter has to describe its video memory; with these absent
+; d3d9 sees VideoMemory = 0.  MemorySize is in KiB, qwMemorySize is the same
+; number as a REG_BINARY QWORD (1 GiB here).
+HKR,, HardwareInformation.MemorySize,   %REG_DWORD%, 0x00100000
+HKR,, HardwareInformation.qwMemorySize, %REG_BINARY%, 00,00,00,40,00,00,00,00
+HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler",EnablePreemption,%REG_DWORD%,0
+HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",TdrDebugMode,%REG_DWORD%,1
+
+[VioGpu3D_PCI_MSIX]
+HKR, "Interrupt Management",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 0
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 4
+
+[Strings]
+DiskId1 = "Red Hat VirtIO GPU controller Installation Disk"
+VioGpu3D.DeviceDesc = "Red Hat VirtIO GPU 3D controller (Win7 WDDM 1.1)"
+VioGpuSvc.DisplayName = "VioGpu Resolution Service"
+RHEL = "Red Hat, Inc."
+
+SERVICE_KERNEL_DRIVER = 0x1
+SERVICE_WIN32_OWN_PROCESS = 0x10
+SERVICE_ERROR_IGNORE = 0x0
+SERVICE_ERROR_NORMAL = 0x1
+SERVICE_AUTO_START = 0x2
+SERVICE_DEMAND_START = 0x3
+
+REG_SZ        = 0x00000000
+REG_MULTI_SZ  = 0x00010000
+REG_EXPAND_SZ = 0x00020000
+REG_DWORD     = 0x00010001

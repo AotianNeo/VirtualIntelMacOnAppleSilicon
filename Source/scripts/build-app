@@ -247,7 +247,13 @@ with log.open('w') as stream:
 if result.returncode:
     print(f'Build failed. Details: {log}', file=sys.stderr)
     sys.exit(result.returncode)
-app = derived/'Build/Products'/args.configuration/'Virtual Intel Mac.app'
+# The Xcode product was renamed (PRODUCT_NAME = "Virtual Aero Glass") while the
+# scheme and target keep the historical "Virtual Intel Mac" name, so locate the
+# built bundle instead of hard-coding the old product name.
+products = sorted((derived/'Build/Products'/args.configuration).glob('*.app'))
+if len(products) != 1:
+    sys.exit(f'Build refused: expected one app product, found {[p.name for p in products]}')
+app = products[0]
 app_info = plistlib.loads((app/'Contents/Info.plist').read_bytes())
 if app_info.get('LSMinimumSystemVersion') != '11.0':
     sys.exit('Build refused: the app and runtime dependencies must target macOS 11.0.')

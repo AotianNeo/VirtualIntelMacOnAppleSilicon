@@ -84,11 +84,59 @@ index ccc9bed..3811a8e 100644
      cmd->context_init = context_init;
      memcpy(cmd->debug_name, device_name, cmd->nlen);
  
+diff --git a/shared/viogpum.h b/shared/viogpum.h
+index b859e3b..d65b1c1 100644
+--- a/shared/viogpum.h
++++ b/shared/viogpum.h
+@@ -154,6 +154,12 @@ typedef struct _VIOGPU_ADAPTERINFO
+ // wait for that frame.  No payload.
+ #define VIOGPU_PRESENT_GATE_HINT     0x402
+ 
++// UMD -> KMD trace relay for the Win7 D3D9 path.  D3DDDI_ADAPTERCALLBACKS has
++// no escape entry point, and its pfnQueryAdapterInfoCb cannot carry UMD private
++// data on Win7 (dxgkrnl re-issues it as a DRIVERCAPS query against a buffer of
++// its own), so diagnostics ride the device-level escape channel instead.
++#define VIOGPU_LOG                   0x403
++
+ #pragma pack(1)
+ typedef struct _VIOGPU_DISP_MODE
+ {
+@@ -310,6 +316,13 @@ typedef struct _VIOGPU_GATE_ARM_REQ
+ } VIOGPU_GATE_ARM_REQ;
+ #pragma pack()
+ 
++#pragma pack(1)
++typedef struct _VIOGPU_LOG_REQ
++{
++    char Text[120];
++} VIOGPU_LOG_REQ;
++#pragma pack()
++
+ #pragma pack(1)
+ typedef struct _VIOGPU_ESCAPE
+ {
+@@ -334,6 +347,8 @@ typedef struct _VIOGPU_ESCAPE
+         VIOGPU_PRESENT_FENCE_REQ PresentFence;
+ 
+         VIOGPU_GATE_ARM_REQ GateArm;
++
++        VIOGPU_LOG_REQ Log;
+     } DUMMYUNIONNAME;
+ } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
+ #pragma pack()
 diff --git a/viogpu3d/driver.cpp b/viogpu3d/driver.cpp
-index 6057bae..7d9acff 100644
+index 6057bae..67a0594 100644
 --- a/viogpu3d/driver.cpp
 +++ b/viogpu3d/driver.cpp
-@@ -98,7 +98,7 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
+@@ -37,6 +37,7 @@
+ #include "driver.tmh"
+ #endif
+ 
++
+ #pragma code_seg(push)
+ #pragma code_seg("INIT")
+ 
+@@ -98,7 +99,7 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
      // Build a NUL-terminated "<service>\Parameters" path for
      // RTL_REGISTRY_ABSOLUTE (pRegistryPath is counted, not terminated).
      SIZE_T cb = pRegistryPath->Length + sizeof(paramsSuffix);
@@ -97,7 +145,7 @@ index 6057bae..7d9acff 100644
      if (path == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s failed to allocate registry path\n", __FUNCTION__));
-@@ -133,6 +133,78 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
+@@ -133,6 +134,78 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
      }
  }
  
@@ -176,7 +224,7 @@ index 6057bae..7d9acff 100644
  extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
  {
      PAGED_CODE();
-@@ -151,7 +223,11 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -151,7 +224,11 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      // the desktop flips.  The D3D11 runtime's 2.3 UMD DDI (needed for BGRA8
      // typed UAV) is offered independently by the UMD's version ladder and
      // does not require the KMD side to move.
@@ -188,7 +236,7 @@ index 6057bae..7d9acff 100644
  
      InitialData.DxgkDdiAddDevice = VioGpu3DAddDevice;
      InitialData.DxgkDdiStartDevice = VioGpu3DStartDevice;
-@@ -179,8 +255,16 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -179,8 +256,16 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      InitialData.DxgkDdiGetStandardAllocationDriverData = VioGpu3DGetStandardAllocationDriverData;
      InitialData.DxgkDdiBuildPagingBuffer = VioGpu3DBuildPagingBuffer;
  
@@ -207,7 +255,7 @@ index 6057bae..7d9acff 100644
  
      InitialData.DxgkDdiCreateContext = VioGpu3DDdiCreateContext;
      InitialData.DxgkDdiDestroyContext = VioGpu3DDdiDestroyContext;
-@@ -201,10 +285,12 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -201,10 +286,12 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      InitialData.DxgkDdiSetVidPnSourceAddress = VioGpu3DSetVidPnSourceAddress;
      InitialData.DxgkDdiRecommendMonitorModes = VioGpu3DRecommendMonitorModes;
      InitialData.DxgkDdiQueryVidPnHWCapability = VioGpu3DQueryVidPnHWCapability;
@@ -220,7 +268,7 @@ index 6057bae..7d9acff 100644
  
      InitialData.DxgkDdiCreateDevice = VioGpu3DCreateDevice;
      InitialData.DxgkDdiDestroyDevice = VioGpu3DDestroyDevice;
-@@ -215,14 +301,17 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -215,14 +302,17 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      InitialData.DxgkDdiCollectDbgInfo = VioGpu3DDdiCollectDbgInfo;
      InitialData.DxgkDdiQueryCurrentFence = VioGpu3DDdiQueryCurrentFence;
  
@@ -238,7 +286,7 @@ index 6057bae..7d9acff 100644
      // WDDM2 (GpuMmu) DDIs.
      InitialData.DxgkDdiCreateProcess = VioGpu3DCreateProcess;
      InitialData.DxgkDdiDestroyProcess = VioGpu3DDestroyProcess;
-@@ -236,10 +325,14 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -236,10 +326,20 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      // DDI", then 549 StartAdapter_AddAdapterFailed, 0xC000000D).
      InitialData.DxgkDdiCalibrateGpuClock = VioGpu3DDdiCalibrateGpuClock;
      InitialData.DxgkDdiSetStablePowerState = VioGpu3DDdiSetStablePowerState;
@@ -248,12 +296,18 @@ index 6057bae..7d9acff 100644
  
      NTSTATUS Status = DxgkInitialize(pDriverObject, pRegistryPath, &InitialData);
 +#ifdef VIOGPU_WIN7
-+    VioGpuComLog("[viogpu3d] DriverEntry DxgkInitialize(ver=0x%x) -> 0x%x\n", InitialData.Version, Status);
++    VioGpuComLog("[viogpu3d] DriverEntry build=%d.%d.%d.%d DxgkInitialize(ver=0x%x) -> 0x%x\n",
++                 _NT_TARGET_MAJ,
++                 _RHEL_RELEASE_VERSION_,
++                 _BUILD_MAJOR_VERSION_,
++                 _BUILD_MINOR_VERSION_,
++                 InitialData.Version,
++                 Status);
 +#endif
  
      if (!NT_SUCCESS(Status))
      {
-@@ -550,7 +643,17 @@ VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOC
+@@ -550,7 +650,17 @@ VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOC
                   ("<---> %s VioGpu (%p) is being called when not active!\n", __FUNCTION__, pAdapter));
          return STATUS_UNSUCCESSFUL;
      }
@@ -272,7 +326,7 @@ index 6057bae..7d9acff 100644
  }
  
  NTSTATUS
-@@ -564,7 +667,9 @@ VioGpu3DDescribeAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_DESCRIBEA
+@@ -564,7 +674,9 @@ VioGpu3DDescribeAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_DESCRIBEA
      VioGpuAllocation *pAllocation = VioGpuAllocation::FromHandle(pDescribeAllocation->hAllocation);
      VIOGPU_ASSERT_CHK(pAllocation != NULL);
  
@@ -283,7 +337,7 @@ index 6057bae..7d9acff 100644
  }
  
  NTSTATUS
-@@ -578,7 +683,13 @@ VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKARG_OPENALLOCAT
+@@ -578,7 +690,13 @@ VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKARG_OPENALLOCAT
      VioGpuDevice *pDxContext = VioGpuDevice::FromHandle(hDevice);
      VIOGPU_ASSERT_CHK(pDxContext != NULL);
  
@@ -298,7 +352,7 @@ index 6057bae..7d9acff 100644
  }
  
  NTSTATUS
-@@ -608,6 +719,7 @@ VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_DESTROY
+@@ -608,6 +726,7 @@ VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_DESTROY
      PAGED_CODE();
      UNREFERENCED_PARAMETER(hAdapter);
      VIOGPU_ASSERT_CHK(pDestroyAllocation != NULL);
@@ -306,7 +360,7 @@ index 6057bae..7d9acff 100644
  
      for (ULONG i = 0; i < pDestroyAllocation->NumAllocations; i++)
      {
-@@ -642,7 +754,12 @@ VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
+@@ -642,7 +761,12 @@ VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
      UNREFERENCED_PARAMETER(hAdapter);
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
@@ -320,7 +374,7 @@ index 6057bae..7d9acff 100644
  }
  
  NTSTATUS
-@@ -655,6 +772,7 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -655,6 +779,7 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s operation=%d\n", __FUNCTION__, pBuildPagingBuffer->Operation));
@@ -328,7 +382,7 @@ index 6057bae..7d9acff 100644
  
      // Paging DMA buffers are recycled with their private-data area.  A cookie
      // left by a buffer that was built but never submitted still names a live
-@@ -782,17 +900,85 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -782,17 +907,85 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
              }
          case DXGK_OPERATION_TRANSFER:
              {
@@ -424,7 +478,7 @@ index 6057bae..7d9acff 100644
                  return STATUS_SUCCESS;
              }
          case DXGK_OPERATION_READ_PHYSICAL:
-@@ -999,20 +1185,14 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -999,20 +1192,14 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
      };
  }
  
@@ -448,7 +502,7 @@ index 6057bae..7d9acff 100644
      return STATUS_SUCCESS;
  }
  
-@@ -1021,13 +1201,8 @@ APIENTRY
+@@ -1021,13 +1208,8 @@ APIENTRY
  VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_RELEASESWIZZLINGRANGE *pReleaseSwizzlingRange)
  {
      PAGED_CODE();
@@ -464,7 +518,7 @@ index 6057bae..7d9acff 100644
      return STATUS_SUCCESS;
  }
  #endif
-@@ -1052,6 +1227,7 @@ VioGpu3DPatch(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PATCH *pPatch)
+@@ -1052,6 +1234,7 @@ VioGpu3DPatch(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PATCH *pPatch)
          // retired by the SubmitCommand that follows this call.
          return STATUS_SUCCESS;
      }
@@ -472,7 +526,7 @@ index 6057bae..7d9acff 100644
      return pAdapter->commander.Patch(pPatch);
  };
  
-@@ -1076,11 +1252,21 @@ VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMA
+@@ -1076,11 +1259,21 @@ VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMA
          // See VioGpu3DPatch: an error here is a guaranteed 0x119 bugcheck, so
          // the packet is dropped and its fence retired instead.
          pAdapter->CompleteFenceWithoutWork(pSubmitCommand->SubmissionFenceId,
@@ -495,24 +549,25 @@ index 6057bae..7d9acff 100644
  };
  #pragma code_seg(pop)
  
-@@ -1108,7 +1294,7 @@ VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *p
+@@ -1108,7 +1301,8 @@ VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *p
          return STATUS_NO_MEMORY;
      }
      pCreateDevice->hDevice = pDevice->ToHandle();
 -
-+    WIN7_TRACE("CreateDevice sys=%u -> 0x0", pCreateDevice->Flags.SystemDevice);
++    WIN7_TRACE("CreateDevice sys=%u pid=%u -> 0x0", pCreateDevice->Flags.SystemDevice,
++               HandleToUlong(PsGetCurrentProcessId()));
  
      return STATUS_SUCCESS;
  }
-@@ -1120,6 +1306,7 @@ VioGpu3DDestroyDevice(_In_ VOID *pDeviceContext)
+@@ -1120,6 +1314,7 @@ VioGpu3DDestroyDevice(_In_ VOID *pDeviceContext)
      PAGED_CODE();
      DbgPrint(TRACE_LEVEL_FATAL, ("---> %s 0x%p\n", __FUNCTION__, pDeviceContext));
  
-+    WIN7_TRACE("DestroyDevice %p", pDeviceContext);
++    WIN7_TRACE("DestroyDevice %p pid=%u", pDeviceContext, HandleToUlong(PsGetCurrentProcessId()));
      VioGpuDevice *pDxContext = VioGpuDevice::FromHandle(pDeviceContext);
  
      if (pDxContext)
-@@ -1162,19 +1349,15 @@ VioGpu3DDdiCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEX
+@@ -1162,19 +1357,19 @@ VioGpu3DDdiCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEX
      pCreateContext->ContextInfo.AllocationListSize = kernelContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : 1024;
      pCreateContext->ContextInfo.PatchLocationListSize = kernelContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : 1024;
  
@@ -533,11 +588,23 @@ index 6057bae..7d9acff 100644
      pCreateContext->ContextInfo.DmaBufferSegmentSet = 0x1;
 +#endif
  
-+    WIN7_TRACE("CreateContext sys=%u gdi=%u -> 0x0", pCreateContext->Flags.SystemContext, pCreateContext->Flags.GdiContext);
++    WIN7_TRACE("CreateContext sys=%u gdi=%u pid=%u node=%u -> 0x0",
++               pCreateContext->Flags.SystemContext,
++               pCreateContext->Flags.GdiContext,
++               HandleToUlong(PsGetCurrentProcessId()),
++               (unsigned)pCreateContext->NodeOrdinal);
      return STATUS_SUCCESS;
  };
  
-@@ -1210,7 +1393,7 @@ VioGpu3DCreateProcess(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEPROCESS
+@@ -1186,6 +1381,7 @@ VioGpu3DDdiDestroyContext(_In_ CONST HANDLE hContext)
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
+ 
++    WIN7_TRACE("DestroyContext %p pid=%u", hContext, HandleToUlong(PsGetCurrentProcessId()));
+     UNREFERENCED_PARAMETER(hContext);
+ 
+     return STATUS_SUCCESS;
+@@ -1210,7 +1406,7 @@ VioGpu3DCreateProcess(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEPROCESS
      // page table behind it -- nothing dereferences GPU VAs in the
      // rendering-bypass model.
      VIOGPU_WDDM2_PROCESS *pProcess = (VIOGPU_WDDM2_PROCESS *)
@@ -546,7 +613,7 @@ index 6057bae..7d9acff 100644
      if (pProcess == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s failed to allocate process struct\n", __FUNCTION__));
-@@ -1321,7 +1504,19 @@ VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT *pPresent)
+@@ -1321,7 +1517,19 @@ VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT *pPresent)
      VioGpuDevice *pDevice = VioGpuDevice::FromHandle(hContext);
      VIOGPU_ASSERT_CHK(pDevice != NULL);
  
@@ -567,7 +634,7 @@ index 6057bae..7d9acff 100644
  }
  
  NTSTATUS
-@@ -1334,6 +1529,7 @@ VioGpu3DRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER *pRender)
+@@ -1334,6 +1542,7 @@ VioGpu3DRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER *pRender)
      VioGpuDevice *pDevice = VioGpuDevice::FromHandle(hContext);
      VIOGPU_ASSERT_CHK(pDevice != NULL);
  
@@ -575,7 +642,7 @@ index 6057bae..7d9acff 100644
      return pDevice->Render(pRender);
  }
  
-@@ -1386,7 +1582,9 @@ VioGpu3DRecommendFunctionalVidPn(_In_ CONST HANDLE hAdapter,
+@@ -1386,7 +1595,9 @@ VioGpu3DRecommendFunctionalVidPn(_In_ CONST HANDLE hAdapter,
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -586,7 +653,7 @@ index 6057bae..7d9acff 100644
  }
  
  NTSTATUS
-@@ -1462,7 +1660,9 @@ VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
+@@ -1462,7 +1673,9 @@ VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -597,7 +664,7 @@ index 6057bae..7d9acff 100644
  }
  
  NTSTATUS
-@@ -1480,7 +1680,11 @@ VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *
+@@ -1480,7 +1693,11 @@ VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -610,7 +677,7 @@ index 6057bae..7d9acff 100644
  }
  
  NTSTATUS
-@@ -1532,6 +1736,7 @@ VioGpu3DDdiControlInterrupt(_In_ CONST HANDLE hAdapter,
+@@ -1532,6 +1749,7 @@ VioGpu3DDdiControlInterrupt(_In_ CONST HANDLE hAdapter,
      UNREFERENCED_PARAMETER(InterruptType);
      UNREFERENCED_PARAMETER(EnableInterrupt);
  
@@ -618,7 +685,7 @@ index 6057bae..7d9acff 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1542,12 +1747,36 @@ VioGpu3DDdiGetScanLine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_GETSCANLINE *
+@@ -1542,12 +1760,36 @@ VioGpu3DDdiGetScanLine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_GETSCANLINE *
      PAGED_CODE();
      UNREFERENCED_PARAMETER(hAdapter);
  
@@ -655,7 +722,7 @@ index 6057bae..7d9acff 100644
  }
  
  // END: Paged Code
-@@ -1593,7 +1822,14 @@ NTSTATUS VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
+@@ -1593,7 +1835,14 @@ NTSTATUS VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
  
      pAdapter->vidpn.SetVidPnSourceAddress(pSetVidPnSourceAddress);
@@ -671,7 +738,7 @@ index 6057bae..7d9acff 100644
      return STATUS_SUCCESS;
  }
  
-@@ -1668,6 +1904,7 @@ VioGpu3DDdiPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPT
+@@ -1668,6 +1917,7 @@ VioGpu3DDdiPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPT
                __FUNCTION__, pPreemptCommand->PreemptionFenceId,
                pPreemptCommand->NodeOrdinal, pPreemptCommand->EngineOrdinal));
  
@@ -679,7 +746,7 @@ index 6057bae..7d9acff 100644
      pAdapter->ReportDmaPreempted(pPreemptCommand->PreemptionFenceId,
                                   pPreemptCommand->NodeOrdinal,
                                   pPreemptCommand->EngineOrdinal);
-@@ -1747,7 +1984,7 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
+@@ -1747,7 +1997,7 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
      VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
      pCurrentFence->CurrentFence = InterlockedOr(&pAdapter->m_LastCompletedFenceId, 0);
@@ -688,7 +755,7 @@ index 6057bae..7d9acff 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1829,6 +2066,7 @@ NTSTATUS
+@@ -1829,6 +2079,7 @@ NTSTATUS
  APIENTRY
  VioGpu3DDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
  {
@@ -716,11 +783,40 @@ index 13f12a0..9d79852 100644
 +    </Link>
 +  </ItemDefinitionGroup>
  </Project>
+diff --git a/viogpu3d/viogpu3d.vcxproj b/viogpu3d/viogpu3d.vcxproj
+index 0f0ba41..bb156c5 100644
+--- a/viogpu3d/viogpu3d.vcxproj
++++ b/viogpu3d/viogpu3d.vcxproj
+@@ -328,13 +328,13 @@
+     </ClCompile>
+     <PostBuildEvent />
+   </ItemDefinitionGroup>
+-  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Win10 Release|x64 '">
++  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Win10 Release|x64'">
+     <Link>
+       <AdditionalDependencies>%(AdditionalDependencies);$(KernelBufferOverflowLib);$(DDK_LIB_PATH)ntoskrnl.lib;$(DDK_LIB_PATH)hal.lib;$(DDK_LIB_PATH)wmilib.lib;$(DDK_LIB_PATH)\displib.lib</AdditionalDependencies>
+       <AdditionalLibraryDirectories>..\VirtIO\objfre_win10_x86\amd64\</AdditionalLibraryDirectories>
+     </Link>
+   </ItemDefinitionGroup>
+-  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Win11 Release|x64 '">
++  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Win11 Release|x64'">
+     <Link>
+       <AdditionalDependencies>%(AdditionalDependencies);$(KernelBufferOverflowLib);$(DDK_LIB_PATH)ntoskrnl.lib;$(DDK_LIB_PATH)hal.lib;$(DDK_LIB_PATH)wmilib.lib;$(DDK_LIB_PATH)\displib.lib</AdditionalDependencies>
+       <AdditionalLibraryDirectories>..\VirtIO\objfre_win11_x86\amd64\</AdditionalLibraryDirectories>
 diff --git a/viogpu3d/viogpu_adapter.cpp b/viogpu3d/viogpu_adapter.cpp
-index 76bd030..787dc75 100644
+index 76bd030..aab38c3 100644
 --- a/viogpu3d/viogpu_adapter.cpp
 +++ b/viogpu3d/viogpu_adapter.cpp
-@@ -588,7 +588,9 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -41,7 +41,7 @@
+ // UMD<->KMD ABI (viogpum.h, mirrored in mesa's wddm_hw.h).  The sizes are the
+ // same for 32- and 64-bit user mode; a change here is a protocol break.
+ C_ASSERT(sizeof(VIOGPU_ADAPTERINFO) == 32);
+-C_ASSERT(sizeof(VIOGPU_ESCAPE) == 108);
++C_ASSERT(sizeof(VIOGPU_ESCAPE) == 124);
+ C_ASSERT(sizeof(VIOGPU_RES_INFO_REQ) == 104);
+ C_ASSERT(sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE) == 204);
+ C_ASSERT(sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX) == 212);
+@@ -588,7 +588,14 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
      VIOGPU_ASSERT(pDxgkInterface != NULL);
      VIOGPU_ASSERT(pNumberOfViews != NULL);
      VIOGPU_ASSERT(pNumberOfChildren != NULL);
@@ -728,10 +824,15 @@ index 76bd030..787dc75 100644
 +    RtlZeroMemory(&m_DxgkInterface, sizeof(m_DxgkInterface));
 +    RtlCopyMemory(&m_DxgkInterface, pDxgkInterface,
 +                  min((SIZE_T)pDxgkInterface->Size, sizeof(m_DxgkInterface)));
++
++#ifdef VIOGPU_WIN7
++    VioGpuComLog("[viogpu3d] StartDevice: DxgkInterface Size=0x%x Version=0x%x\n",
++                 (unsigned)pDxgkInterface->Size, (unsigned)pDxgkInterface->Version);
++#endif
  
      Status = m_DxgkInterface.DxgkCbGetDeviceInformation(m_DxgkInterface.DeviceHandle, &m_DeviceInfo);
      if (!NT_SUCCESS(Status))
-@@ -620,8 +622,15 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -620,8 +627,15 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
      if (!NT_SUCCESS(Status))
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("HWInit failed with status 0x%X\n", Status));
@@ -747,7 +848,7 @@ index 76bd030..787dc75 100644
  
      if (!AckFeature(VIRTIO_GPU_F_VIRGL))
      {
-@@ -672,6 +681,9 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -672,6 +686,9 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
  
      m_AdapterLuid = pDxgkStartInfo->AdapterLuid;
  
@@ -757,7 +858,7 @@ index 76bd030..787dc75 100644
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
      return STATUS_SUCCESS;
  }
-@@ -679,6 +691,9 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -679,6 +696,9 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
  NTSTATUS VioGpuAdapter::StopDevice(VOID)
  {
      PAGED_CODE();
@@ -767,7 +868,7 @@ index 76bd030..787dc75 100644
      commander.Stop();
  
      m_Flags.DriverStarted = FALSE;
-@@ -829,6 +844,9 @@ VioGpuAdapter::QueryChildRelations(_Out_writes_bytes_(ChildRelationsSize) DXGK_C
+@@ -829,6 +849,9 @@ VioGpuAdapter::QueryChildRelations(_Out_writes_bytes_(ChildRelationsSize) DXGK_C
      VIOGPU_ASSERT(pChildRelations != NULL);
  
      ULONG ChildRelationsCount = (ChildRelationsSize / sizeof(DXGK_CHILD_DESCRIPTOR)) - 1;
@@ -777,7 +878,7 @@ index 76bd030..787dc75 100644
      VIOGPU_ASSERT(ChildRelationsCount <= MAX_CHILDREN);
  
      for (UINT ChildIndex = 0; ChildIndex < ChildRelationsCount; ++ChildIndex)
-@@ -857,6 +875,9 @@ NTSTATUS VioGpuAdapter::QueryChildStatus(_Inout_ DXGK_CHILD_STATUS *pChildStatus
+@@ -857,6 +880,9 @@ NTSTATUS VioGpuAdapter::QueryChildStatus(_Inout_ DXGK_CHILD_STATUS *pChildStatus
      PAGED_CODE();
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
@@ -787,18 +888,21 @@ index 76bd030..787dc75 100644
  
      UNREFERENCED_PARAMETER(NonDestructiveOnly);
      VIOGPU_ASSERT(pChildStatus != NULL);
-@@ -956,6 +977,10 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
- 
+@@ -957,6 +983,13 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
      VIOGPU_ASSERT(pQueryAdapterInfo != NULL);
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
-+#ifdef VIOGPU_WIN7
-+    VioGpuComLog("[viogpu3d] QueryAdapterInfo Type=%d OutSize=%u\n",
-+                 (int)pQueryAdapterInfo->Type, (unsigned)pQueryAdapterInfo->OutputDataSize);
-+#endif
  
++#ifdef VIOGPU_WIN7
++    VioGpuComLog("[viogpu3d] QueryAdapterInfo Type=%d In=%u Out=%u\n",
++                 (int)pQueryAdapterInfo->Type,
++                 (unsigned)pQueryAdapterInfo->InputDataSize,
++                 (unsigned)pQueryAdapterInfo->OutputDataSize);
++#endif
++
      switch (pQueryAdapterInfo->Type)
      {
-@@ -980,10 +1005,13 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+         case DXGKQAITYPE_UMDRIVERPRIVATE:
+@@ -980,10 +1013,13 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                                           virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_RESOURCE_BLOB) &&
                                           virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_CONTEXT_INIT);
                  info->Flags.HasShmem = m_VioDev.shmem.available;
@@ -815,25 +919,64 @@ index 76bd030..787dc75 100644
                  info->Flags.Reserved = 0;
                  info->SupportedCapsetIDs = m_supportedCapsetIDs;
                  info->AdapterLuid = m_AdapterLuid;
-@@ -1013,6 +1041,17 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
-                           pDriverCaps->InterruptMessageNumber,
-                           pDriverCaps->WDDMVersion));
-                 RtlZeroMemory(pDriverCaps, pQueryAdapterInfo->OutputDataSize /*sizeof(DXGK_DRIVERCAPS)*/);
+@@ -996,9 +1032,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+                 // sizes the buffer for the version this driver REGISTERED, not
+                 // the version its headers were compiled against, so a sizeof()
+                 // check rejects a perfectly legal call, fails
+-                // DxgkDdiStartDevice, and leaves the device in code 43.  The
+-                // zero-fill and all field writes below stay inside
+-                // OutputDataSize.
++                // DxgkDdiStartDevice, and leaves the device in code 43.
+                 if (!pQueryAdapterInfo->OutputDataSize)
+                 {
+                     DbgPrint(TRACE_LEVEL_ERROR,
+@@ -1007,12 +1041,39 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+                     return STATUS_BUFFER_TOO_SMALL;
+                 }
+ 
+-                DXGK_DRIVERCAPS *pDriverCaps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
+-                DbgPrint(TRACE_LEVEL_ERROR,
+-                         ("InterruptMessageNumber = %d, WDDMVersion = %d\n",
+-                          pDriverCaps->InterruptMessageNumber,
+-                          pDriverCaps->WDDMVersion));
+-                RtlZeroMemory(pDriverCaps, pQueryAdapterInfo->OutputDataSize /*sizeof(DXGK_DRIVERCAPS)*/);
++                // Build into a local DXGK_DRIVERCAPS and copy out only what the
++                // caller's buffer can hold.
++                DXGK_DRIVERCAPS capsBuf;
++                RtlZeroMemory(&capsBuf, sizeof(capsBuf));
++                DXGK_DRIVERCAPS *pDriverCaps = &capsBuf;
 +#ifdef VIOGPU_WIN7
++                // DXGKDDI_WDDMv1 is the only WDDMVersion value Win7 dxgkrnl accepts
++                // (0, 0x1100, 0x1105, and 0x1200 all fail adapter start with Code 43).
 +                pDriverCaps->WDDMVersion = DXGKDDI_WDDMv1;
++                pDriverCaps->MaxPointerWidth = 256;
++                pDriverCaps->MaxPointerHeight = 256;
++                pDriverCaps->PointerCaps.Value = 3;
++                pDriverCaps->InterruptMessageNumber = 0;
++                pDriverCaps->NumberOfSwizzlingRanges = 0;
++                pDriverCaps->MaxOverlays = 0;
++                pDriverCaps->GammaRampCaps.Value = 0;
++                pDriverCaps->PresentationCaps.Value = 0;
++                pDriverCaps->PresentationCaps.NoScreenToScreenBlt = 1;
++                pDriverCaps->PresentationCaps.NoOverlapScreenBlt = 1;
++                pDriverCaps->PresentationCaps.AlignmentShift = 2;
++                pDriverCaps->PresentationCaps.MaxTextureWidthShift = 2;
++                pDriverCaps->PresentationCaps.MaxTextureHeightShift = 2;
 +                pDriverCaps->HighestAcceptableAddress.QuadPart = (ULONG64)-1;
 +                pDriverCaps->MaxAllocationListSlotId = 0x100;
 +                pDriverCaps->ApertureSegmentCommitLimit = (SIZE_T)256 * 1024 * 4096;
 +                pDriverCaps->FlipCaps.FlipOnVSyncMmIo = TRUE;
 +                pDriverCaps->MaxQueuedFlipOnVSync = 1;
++                // Single asymmetric node with MultiEngineAware=1 (required for
++                // D3D10/11 device creation) and non-preemptible queue.
 +                pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
-+                pDriverCaps->SchedulingCaps.PreemptionAware = 1;
++                pDriverCaps->SchedulingCaps.PreemptionAware = 0;
 +                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
 +#else
                  // 2.2 matches the registered interface version; no cap above
                  // the 2.0 set is claimed (no MPO/HwQueue/IoMmu), and dxgkrnl
                  // has no version-alone check above 2.0.  (2.3 was tried and
-@@ -1029,25 +1068,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1029,25 +1090,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  pDriverCaps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_NONE;
                  pDriverCaps->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_NONE;
  
@@ -859,7 +1002,7 @@ index 76bd030..787dc75 100644
                  pDriverCaps->MaxQueuedFlipOnVSync = 1;
  
                  pDriverCaps->MemoryManagementCaps.SectionBackedPrimary = TRUE;
-@@ -1059,10 +1080,8 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1059,10 +1102,8 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
  
                  pDriverCaps->SupportSmoothRotation = FALSE;
@@ -871,10 +1014,15 @@ index 76bd030..787dc75 100644
  
                  // Disable pointer on viogpu3d for now
                  // if (IsPointerEnabled()) {
-@@ -1093,6 +1112,54 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1091,6 +1132,57 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+                 // flip latch service the MMIO-flip flow.
+ 
                  DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s Driver caps return\n", __FUNCTION__));
-                 return STATUS_SUCCESS;
-             }
++                RtlCopyMemory(pQueryAdapterInfo->pOutputData,
++                              &capsBuf,
++                              min((SIZE_T)pQueryAdapterInfo->OutputDataSize, sizeof(capsBuf)));
++                return STATUS_SUCCESS;
++            }
 +        case DXGKQAITYPE_QUERYSEGMENT:
 +            {
 +                if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT))
@@ -921,12 +1069,10 @@ index 76bd030..787dc75 100644
 +                    }
 +                }
 +                DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s Requested WDDM 1.1 segments\n", __FUNCTION__));
-+                return STATUS_SUCCESS;
-+            }
+                 return STATUS_SUCCESS;
+             }
          case DXGKQAITYPE_QUERYSEGMENT3:
-             {
-                 if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT3))
-@@ -1335,6 +1402,9 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1335,6 +1427,9 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
          default:
              {
                  DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s unknown type %d\n", __FUNCTION__, pQueryAdapterInfo->Type));
@@ -936,7 +1082,29 @@ index 76bd030..787dc75 100644
                  return STATUS_NOT_SUPPORTED;
              }
      }
-@@ -2423,7 +2493,11 @@ void VioGpuAdapter::MFenceWrite(ULONGLONG phys, UINT64 value)
+@@ -1771,6 +1866,21 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
+             {
+                 return MarkThreadTokenPacketGate(PsGetCurrentThreadId()) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+             }
++        case VIOGPU_LOG:
++            {
++#ifdef VIOGPU_WIN7
++                char msg[sizeof(pVioGpuEscape->Log.Text) + 1];
++                ULONG n = pVioGpuEscape->DataLength;
++                if (n > sizeof(pVioGpuEscape->Log.Text))
++                    n = sizeof(pVioGpuEscape->Log.Text);
++                RtlCopyMemory(msg, pVioGpuEscape->Log.Text, n);
++                msg[n] = '\0';
++                VioGpuComLog("[tr9] %s\n", msg);
++#else
++                (void)VioGpuComLog;
++#endif
++                return STATUS_SUCCESS;
++            }
+         default:
+             DbgPrint(TRACE_LEVEL_ERROR, ("%s: invalid Escape type 0x%x\n", __FUNCTION__, pVioGpuEscape->Type));
+             status = STATUS_INVALID_PARAMETER;
+@@ -2423,7 +2533,11 @@ void VioGpuAdapter::MFenceWrite(ULONGLONG phys, UINT64 value)
      // too long to hold a spin lock across.
      PHYSICAL_ADDRESS pa;
      pa.QuadPart = (LONGLONG)physPage;
@@ -948,7 +1116,7 @@ index 76bd030..787dc75 100644
      if (mapped == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR,
-@@ -2489,7 +2563,11 @@ volatile UINT64 *VioGpuAdapter::MFenceMapPin(ULONGLONG phys)
+@@ -2489,7 +2603,11 @@ volatile UINT64 *VioGpuAdapter::MFenceMapPin(ULONGLONG phys)
      // Map outside the lock (PASSIVE): MmMapIoSpaceEx reserves system PTEs.
      PHYSICAL_ADDRESS pa;
      pa.QuadPart = (LONGLONG)physPage;
@@ -960,7 +1128,7 @@ index 76bd030..787dc75 100644
      if (mapped == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s: map failed phys=0x%llx\n", __FUNCTION__, phys));
-@@ -3753,7 +3831,7 @@ static VOID AllocMapReap(LIST_ENTRY *reap)
+@@ -3753,7 +3871,7 @@ static VOID AllocMapReap(LIST_ENTRY *reap)
  
  VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocation)
  {
@@ -969,7 +1137,7 @@ index 76bd030..787dc75 100644
      if (node == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s OOM for handle=%x\n", __FUNCTION__, handle));
-@@ -3812,7 +3890,7 @@ VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle)
+@@ -3812,7 +3930,7 @@ VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle)
  
  VOID VioGpuAdapter::CookieMapInsert(ULONGLONG cookie, VioGpuAllocation *allocation)
  {
@@ -978,7 +1146,7 @@ index 76bd030..787dc75 100644
      if (node == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s OOM for cookie=%llx\n", __FUNCTION__, cookie));
-@@ -3849,7 +3927,17 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
+@@ -3849,7 +3967,17 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
  
  ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
  {
@@ -996,7 +1164,7 @@ index 76bd030..787dc75 100644
      if (pages == 0)
      {
          pages = 1;
-@@ -3863,9 +3951,9 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3863,9 +3991,9 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
              KeReleaseSpinLock(&m_PendingCreateLock, irql);
              return (ULONGLONG)-1;
          }
@@ -1008,7 +1176,7 @@ index 76bd030..787dc75 100644
          if (m_ShmemBitmapBuffer == NULL)
          {
              KeReleaseSpinLock(&m_PendingCreateLock, irql);
-@@ -3878,15 +3966,6 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3878,15 +4006,6 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
          // the window keeps the two allocators apart.
          m_ShmemSearchBase = pageCount / 2;
      }
@@ -1024,7 +1192,7 @@ index 76bd030..787dc75 100644
      ULONG index = RtlFindClearBitsAndSet(&m_ShmemBitmap, pages, m_ShmemSearchBase);
      if (index == 0xFFFFFFFF)
      {
-@@ -3902,17 +3981,24 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3902,17 +4021,24 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
          DbgPrint(TRACE_LEVEL_ERROR, ("%s no space for %zu bytes\n", __FUNCTION__, size));
          return (ULONGLONG)-1;
      }
@@ -1067,7 +1235,7 @@ index f78bb35..e80313c 100644
      {
          return m_pPhysicalDevice;
 diff --git a/viogpu3d/viogpu_allocation.cpp b/viogpu3d/viogpu_allocation.cpp
-index 07a395e..01cbdd0 100644
+index 07a395e..16a2937 100644
 --- a/viogpu3d/viogpu_allocation.cpp
 +++ b/viogpu3d/viogpu_allocation.cpp
 @@ -545,6 +545,28 @@ BOOLEAN VioGpuAllocation::AttachBacking(MDL *pMDL, size_t pageCount, size_t page
@@ -1120,7 +1288,107 @@ index 07a395e..01cbdd0 100644
          pStandardAllocation->ResourcePrivateDriverDataSize = sizeof(VIOGPU_CREATE_RESOURCE_EXCHANGE);
          // EX carries the trailing lookup cookie written below.  The size is
          // UMD-facing ABI and must match the paired user-mode driver.
-@@ -1133,7 +1169,9 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1021,23 +1057,85 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+ 
+     DXGK_ALLOCATIONINFO *allocationInfo = pCreateAllocation->pAllocationInfo;
+ 
+-
+-    if (max(allocationInfo->PrivateDriverDataSize, pCreateAllocation->PrivateDriverDataSize) <
+-        sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE))
+-    {
+-        DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s private driver data is too small (%d and %d < %zu)\n",
+-                                     __FUNCTION__,
+-                                     allocationInfo->PrivateDriverDataSize,
+-                                     pCreateAllocation->PrivateDriverDataSize,
+-                                     sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE)));
+-        return STATUS_INVALID_PARAMETER;
++    VIOGPU_CREATE_ALLOCATION_EXCHANGE syntheticExchange;
++    VIOGPU_CREATE_ALLOCATION_EXCHANGE *resourceExchange = NULL;
++    // Set when the runtime created this allocation itself (no UMD exchange):
++    // that is the desktop primary, which must be reported as such.
++    bool isSynthetic = false;
++    UINT syntheticWidth = 0, syntheticHeight = 0;
++
++    // A real UMD exchange always arrives with a non-zero size from the caller.
++    // For a runtime-created allocation dxgkrnl still hands the KMD a scratch
++    // private-data buffer (204 bytes observed) pointing at uninitialised memory,
++    // so testing the allocation-info size alone made the driver parse garbage --
++    // it read a bogus SHARED exchange (type=3) and reported success for an
++    // allocation that was never described, which dxgkrnl then rejected as
++    // E_INVALIDARG while the UMD saw a NULL hAllocation.
++    if (pCreateAllocation->PrivateDriverDataSize > 0 &&
++        max(allocationInfo->PrivateDriverDataSize, pCreateAllocation->PrivateDriverDataSize) >=
++            sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE))
++    {
++        resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)allocationInfo->pPrivateDriverData;
++
++        if (pCreateAllocation->PrivateDriverDataSize > allocationInfo->PrivateDriverDataSize)
++        {
++            resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)pCreateAllocation->pPrivateDriverData;
++        }
+     }
++    else
++    {
++        // A runtime-created allocation carries no UMD exchange.  dxgkrnl creates
++        // the desktop primary this way: the geometry is the committed VidPn
++        // source mode, not UMD private data, so build the exchange here and back
++        // the allocation with a blob the scanout can bind.  Rejecting it (the
++        // old behaviour) surfaced to the UMD as E_INVALIDARG and stopped DWM
++        // from ever getting a primary.
++        CURRENT_MODE mode;
++        adapter->vidpn.GetCurrentMode(0, &mode);
+ 
+-    VIOGPU_CREATE_ALLOCATION_EXCHANGE *resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)allocationInfo->pPrivateDriverData;
++        UINT width = mode.SrcModeWidth ? mode.SrcModeWidth : mode.DispInfo.Width;
++        UINT height = mode.SrcModeHeight ? mode.SrcModeHeight : mode.DispInfo.Height;
+ 
+-    if (pCreateAllocation->PrivateDriverDataSize > allocationInfo->PrivateDriverDataSize)
+-    {
+-        resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)pCreateAllocation->pPrivateDriverData;
++        if (width == 0 || height == 0)
++        {
++            DbgPrint(TRACE_LEVEL_ERROR,
++                     ("<--- %s data-less allocation but no committed mode (w=%u h=%u)\n",
++                      __FUNCTION__, width, height));
++            return STATUS_INVALID_PARAMETER;
++        }
++
++        memset(&syntheticExchange, 0, sizeof(syntheticExchange));
++        syntheticExchange.Type = VIOGPU_RESOURCE_TYPE_BLOB;
++        syntheticExchange.Size = (ULONGLONG)width * height * 4;
++        syntheticExchange.OptionsBlob.blob_mem = VIOGPU_BLOB_MEM_HOST3D;
++        syntheticExchange.OptionsBlob.blob_flags = VIOGPU_BLOB_FLAG_USE_SHAREABLE;
++        resourceExchange = &syntheticExchange;
++        isSynthetic = true;
++        syntheticWidth = width;
++        syntheticHeight = height;
++
++        // Publish the exchange we synthesised in the private-data buffer dxgkrnl
++        // handed us: it round-trips that block to the UMD and to OpenAllocation,
++        // and leaves the size at 0 (i.e. "nothing described") otherwise.
++        if (allocationInfo->pPrivateDriverData != NULL &&
++            allocationInfo->PrivateDriverDataSize > 0)
++        {
++            UINT cb = allocationInfo->PrivateDriverDataSize;
++            if (cb > sizeof(syntheticExchange))
++            {
++                cb = sizeof(syntheticExchange);
++            }
++            RtlCopyMemory(allocationInfo->pPrivateDriverData, &syntheticExchange, cb);
++            allocationInfo->PrivateDriverDataSize = cb;
++        }
++
++        // dxgkrnl sizes the allocation from this field, so fill it (and the
++        // pitch) before the allocation object is built.
++        allocationInfo->Size = syntheticExchange.Size;
++
++        DbgPrint(TRACE_LEVEL_ERROR,
++                 ("<--- %s primary allocation without private data: blob %ux%u size=%Iu\n",
++                  __FUNCTION__, width, height, syntheticExchange.Size));
+     }
+ 
+     VioGpuAllocation *allocation = NULL;
+@@ -1133,7 +1231,9 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
      allocationInfo->Flags.Value = 0;
      allocationInfo->MaximumRenamingListLength = 0;
      allocationInfo->pAllocationUsageHint = NULL;
@@ -1130,7 +1398,7 @@ index 07a395e..01cbdd0 100644
  
      allocationInfo->PreferredSegment.Value = 0;
      // Every [out] field must be written: the type-specific blocks below only
-@@ -1149,36 +1187,52 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1149,36 +1249,52 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                                             allocationInfo->Size,
                                             resourceExchange->Options3D.width,
                                             resourceExchange->Options3D.height));
@@ -1197,7 +1465,38 @@ index 07a395e..01cbdd0 100644
              if (allocation->IsGuestBlob())
              {
                  //allocationInfo->EvictionSegmentSet = 0b01; // don't use apperture for eviction
-@@ -1239,7 +1293,11 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1210,6 +1326,30 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+                 allocationInfo->SupportedReadSegmentSet = 0b10;
+                 allocationInfo->SupportedWriteSegmentSet = 0b10;
+             }
++            if (isSynthetic)
++            {
++                // Runtime-created desktop primary: Win7 dxgkrnl accepts a plain
++                // CPU-visible segment-2 allocation (align=0, pitch=0, ev=0,
++                // rd/wr=0b10).  16 KB alignment, pitched size, segment 1, or
++                // PermanentSysMem cause dxgkrnl to reject it with E_INVALIDARG.
++                allocationInfo->Alignment = 0;
++                allocationInfo->PitchAlignedSize = 0;
++                allocationInfo->EvictionSegmentSet = 0;
++                allocationInfo->PreferredSegment.SegmentId0 = 2;
++                allocationInfo->PreferredSegment.Direction0 = 0;
++                allocationInfo->Flags.Value = 0;
++                allocationInfo->Flags.CpuVisible = TRUE;
++                allocationInfo->SupportedReadSegmentSet = 0b10;
++                allocationInfo->SupportedWriteSegmentSet = 0b10;
++#ifdef VIOGPU_WIN7
++                VioGpuComLog("[viogpu3d] SYN %ux%u size=%u seg=%u flags=0x%x\n",
++                             syntheticWidth,
++                             syntheticHeight,
++                             (unsigned)allocationInfo->Size,
++                             (unsigned)allocationInfo->PreferredSegment.SegmentId0,
++                             (unsigned)allocationInfo->Flags.Value);
++#endif
++            }
+             break;
+         case VIOGPU_RESOURCE_TYPE_IMPORT:
+             DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s import res_id=%d size=%lld\n",
+@@ -1239,7 +1379,11 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                                             resourceExchange->OptionsShared.width,
                                             resourceExchange->OptionsShared.height,
                                             resourceExchange->OptionsShared.primary));
@@ -1209,7 +1508,7 @@ index 07a395e..01cbdd0 100644
              allocationInfo->PreferredSegment.SegmentId0 = 1;
              allocationInfo->PreferredSegment.Direction0 = 0;
              allocationInfo->Flags.CpuVisible = TRUE;
-@@ -1509,8 +1567,8 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
+@@ -1509,8 +1653,8 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
                      KmdShmemMapping *node = NULL;
                      if (userVa != NULL)
                      {
@@ -1398,7 +1697,7 @@ index 28fe698..d1b71eb 100644
      {
          m_pAdapter->commander.Unstamp(cmd);
 diff --git a/viogpu3d/viogpu_vidpn.cpp b/viogpu3d/viogpu_vidpn.cpp
-index a234d8e..86c03fa 100644
+index a234d8e..783fd17 100644
 --- a/viogpu3d/viogpu_vidpn.cpp
 +++ b/viogpu3d/viogpu_vidpn.cpp
 @@ -110,11 +110,20 @@ VioGpuVidPN::~VioGpuVidPN()
@@ -1469,7 +1768,31 @@ index a234d8e..86c03fa 100644
  }
  
  void VioGpuVidPN::ReleasePostDisplayOwnership(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
-@@ -2863,7 +2891,11 @@ void VioGpuVidPN::FlipThread(void *ctx)
+@@ -311,6 +339,13 @@ NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitV
+     VIOGPU_ASSERT(pCommitVidPn != NULL);
+     VIOGPU_ASSERT(pCommitVidPn->AffectedVidPnSourceId < MAX_VIEWS);
+ 
++#ifdef VIOGPU_WIN7
++    VioGpuComLog("[viogpu3d] CommitVidPn src=%u pathOff=%u pathTrans=%u\n",
++                 pCommitVidPn->AffectedVidPnSourceId,
++                 (unsigned)pCommitVidPn->Flags.PathPoweredOff,
++                 (unsigned)pCommitVidPn->Flags.PathPowerTransition);
++#endif
++
+     NTSTATUS Status;
+     SIZE_T NumPaths = 0;
+     D3DKMDT_HVIDPNTOPOLOGY hVidPnTopology = 0;
+@@ -350,6 +385,9 @@ NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitV
+     }
+ 
+     Status = pVidPnTopologyInterface->pfnGetNumPaths(hVidPnTopology, &NumPaths);
++#ifdef VIOGPU_WIN7
++    VioGpuComLog("[viogpu3d] CommitVidPn paths=%u\n", (unsigned)NumPaths);
++#endif
+     if (!NT_SUCCESS(Status))
+     {
+         DbgPrint(TRACE_LEVEL_ERROR,
+@@ -2863,7 +2901,11 @@ void VioGpuVidPN::FlipThread(void *ctx)
          }
      }
  
@@ -1481,7 +1804,7 @@ index a234d8e..86c03fa 100644
  }
  
  // Arm the one-shot vsync timer for the next slot of the absolute schedule
-@@ -2881,19 +2913,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
+@@ -2881,19 +2923,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
      {
          m_nextVsyncDue = now + period;
      }
@@ -1519,10 +1842,26 @@ index a234d8e..86c03fa 100644
  void VioGpuVidPN::OnPresentTokenRetired()
  {
 diff --git a/viogpu3d/viogpu_vidpn.h b/viogpu3d/viogpu_vidpn.h
-index ec1103a..6be38a7 100644
+index ec1103a..77b1b76 100644
 --- a/viogpu3d/viogpu_vidpn.h
 +++ b/viogpu3d/viogpu_vidpn.h
-@@ -301,8 +301,15 @@ class VioGpuVidPN
+@@ -52,6 +52,15 @@ class VioGpuVidPN
+     UpdateActiveVidPnPresentPath(_In_ CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *CONST pUpdateActiveVidPnPresentPath);
+ 
+     NTSTATUS SetCurrentMode(ULONG Mode, CURRENT_MODE *pCurrentMode);
++    // Read back the committed mode: a runtime-created primary allocation has no
++    // UMD private data, so its geometry has to come from here.
++    VOID GetCurrentMode(UINT Idx, CURRENT_MODE *pMode) const
++    {
++        if (pMode != NULL)
++        {
++            *pMode = (Idx < MAX_VIEWS) ? m_CurrentModes[Idx] : m_CurrentModes[0];
++        }
++    }
+     ULONG GetModeCount(void)
+     {
+         return m_ModeCount;
+@@ -301,8 +310,15 @@ class VioGpuVidPN
      // a KTIMER period is whole milliseconds expiring on the default ~15.6
      // ms clock, which turns 120 Hz into 125 Hz with a tick's worth of
      // jitter on top.
