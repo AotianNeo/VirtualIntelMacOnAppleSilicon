@@ -279,6 +279,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL repairArchivePending;
 @property(nonatomic) BOOL preparing;
 @property VIMInstallationActivity *sleepActivity;
+@property id vmActivity;
 @property NSString *lastGuestMessage;
 @property NSTextField *status;
 @property NSString *runtimeDirectory;
@@ -1757,6 +1758,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }];
     });};
     if(![self.task launchAndReturnError:error]) { [self cleanUp];return NO; }
+    if(!self.vmActivity)
+        self.vmActivity=[NSProcessInfo.processInfo beginActivityWithOptions:(NSActivityUserInitiated|NSActivityLatencyCritical)
+                                                                     reason:@"Running virtual machine"];
     if(openGLInprocess) {
         rendererPID=[NSString stringWithFormat:@"%d",self.task.processIdentifier];
         if(!VIMPrepareOpenGLSurfaceEndpoint(self.displayConnection,self.task.processIdentifier,self.runtimeDirectory,error)) {
@@ -4377,6 +4381,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.clipboard stop];self.clipboard=nil;self.clipboardPending=NO;self.clipboardConfiguredBoot=nil;
     [self.powerBridge stop];self.powerBridge=nil;self.powerConfiguredBoot=nil;self.powerRetryAfter=nil;
     self.sleepActivity=nil;
+    if(self.vmActivity){[NSProcessInfo.processInfo endActivity:self.vmActivity];self.vmActivity=nil;}
     self.displaySelectedBoot=nil;self.displaySelectionRetryAfter=nil;self.displayPolicyRestartRequired=NO;
     self.hostAssemblyDisplayBootstrap=NO;
     [self.handoffTimer invalidate];self.handoffTimer=nil;
