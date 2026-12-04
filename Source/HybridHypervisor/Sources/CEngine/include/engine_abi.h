@@ -428,6 +428,13 @@ typedef struct {
     // Hybrid deferred edge-triggered LAPIC EOI fast path (per-vCPU).
     uint32_t hybrid_apic_vapic;  // 1 when QEMU APIC has vapic_paddr != 0 (disables deferred EOI)
     uint32_t hybrid_eoi_pending; // 1 when EL1 cleared edge-triggered apic_isr bits not yet synced to QEMU
+    // Stage-1 huge pages (2 MiB L2 Block + 64 KiB PTE_CONT). Append-only.
+    uint32_t hugepages_disabled; // bit 0: no 2M block, bit 1: no 64K cont, bit 2: no 4K-PTE 64K cont, bit 3: no zap_table batched tlbi
+    uint32_t hugepages_pad;
+    uint64_t stat_hp_2m_fills;
+    uint64_t stat_hp_2m_splits;
+    uint64_t stat_hp_64k_fills;
+    uint64_t stat_hp_64k_breaks;
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these two from x18 with fixed offsets.
