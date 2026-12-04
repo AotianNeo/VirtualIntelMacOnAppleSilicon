@@ -18,6 +18,9 @@
  */
 #include "qemu/osdep.h"
 #include <mach/mach_time.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/cutils.h"
@@ -85,6 +88,10 @@ typedef struct {
     bool protect_all;
     char refused[64]; /* why the vCPU is on TCG, while it is */
     bool dump_done;
+    uint8_t qos_tier;
+    int64_t qos_win_start_ns;
+    int64_t qos_busy_ns;
+    int64_t qos_hold_until_ns;
 } HvCpu;
 
 static HvCpu hv_cpus[HVDBT_MAX_CPUS];
@@ -393,6 +400,96 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
 {
     CPUState *cs = opaque;
     cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+}
+
+static int hvdbt_qos_policy(void)
+{
+    static int mode = -1; /* 0=auto, 1=perf, 2=eco */
+    if (unlikely(mode < 0)) {
+        const char *s = getenv("LC_HVDBT_QOS");
+        if (s && strcmp(s, "perf") == 0) {
+            mode = 1;
+        } else if (s && strcmp(s, "eco") == 0) {
+            mode = 2;
+        } else {
+            mode = 0;
+        }
+    }
+    return mode;
+}
+
+static void hvdbt_apply_qos_tier(HvCpu *cpu, uint8_t tier)
+{
+#ifdef __APPLE__
+    if (cpu->qos_tier == tier) {
+        return;
+    }
+    cpu->qos_tier = tier;
+    /* Adapted from AotianNeo/VirtualIntelMacOnAppleSilicon@f009d5e7:
+     * QOS_CLASS_DEFAULT baseline, QOS_CLASS_USER_INITIATED on bursts,
+     * QOS_CLASS_UTILITY when LC_HVDBT_QOS=eco is requested. */
+    qos_class_t cls = QOS_CLASS_DEFAULT;
+    if (tier == 3) {
+        cls = QOS_CLASS_USER_INTERACTIVE;
+    } else if (tier == 2) {
+        cls = QOS_CLASS_USER_INITIATED;
+    } else if (tier == 4) {
+        cls = QOS_CLASS_UTILITY;
+    }
+    pthread_set_qos_class_self_np(cls, 0);
+#else
+    (void)cpu;
+    (void)tier;
+#endif
+}
+
+static void hvdbt_set_qos(CPUState *cs)
+{
+    HvCpu *cpu = HV(cs);
+    int policy = hvdbt_qos_policy();
+    int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    cpu->qos_win_start_ns = now_ns;
+    cpu->qos_busy_ns = 0;
+    if (policy == 1) {
+        hvdbt_apply_qos_tier(cpu, 3);
+    } else if (policy == 2) {
+        hvdbt_apply_qos_tier(cpu, 4);
+    } else if (cs->cpu_index == 0) {
+        cpu->qos_hold_until_ns = now_ns + 2000000000LL;
+        hvdbt_apply_qos_tier(cpu, 2);
+    } else {
+        cpu->qos_hold_until_ns = 0;
+        hvdbt_apply_qos_tier(cpu, 1);
+    }
+}
+
+static inline void hvdbt_update_qos_after_run(HvCpu *cpu, int64_t t_enter, int64_t t_leave)
+{
+    if (hvdbt_qos_policy() != 0) {
+        return;
+    }
+    int64_t slice_ns = t_leave > t_enter ? (t_leave - t_enter) : 0;
+    cpu->qos_busy_ns += slice_ns;
+
+    if (slice_ns >= 8000000LL) {
+        cpu->qos_hold_until_ns = t_leave + 350000000LL;
+        if (cpu->qos_tier < 2) {
+            hvdbt_apply_qos_tier(cpu, 2);
+        }
+    }
+
+    int64_t win_ns = t_leave - cpu->qos_win_start_ns;
+    if (unlikely(win_ns >= 50000000LL)) {
+        uint64_t pct = (uint64_t)cpu->qos_busy_ns * 100ULL / (uint64_t)win_ns;
+        cpu->qos_win_start_ns = t_leave;
+        cpu->qos_busy_ns = 0;
+        if (pct >= 25) {
+            cpu->qos_hold_until_ns = t_leave + 350000000LL;
+            hvdbt_apply_qos_tier(cpu, 2);
+        } else if (pct <= 12 && t_leave >= cpu->qos_hold_until_ns) {
+            hvdbt_apply_qos_tier(cpu, 1);
+        }
+    }
 }
 
 /*
@@ -899,6 +996,7 @@ static bool hvdbt_create(CPUState *cs)
     hv.below_4g = x86ms->above_4g_mem_size ? x86ms->below_4g_mem_size : ms->ram_size;
     HV(cs)->protect_all = true;
     HV(cs)->engine = engine;
+    hvdbt_set_qos(cs);
     hv.engine = engine; /* hvdbt_mark_device reads it, and nothing else can until the release below */
 
     /* shortcut: the memory map as it stands at hand-off. A BAR or PAM change after this isn't seen; a low-RAM remap would need a MemoryListener. */
@@ -941,6 +1039,7 @@ static bool hvdbt_create_secondary(CPUState *cs)
         return false;
     }
     cpu->protect_all = true;
+    hvdbt_set_qos(cs);
     if (tally) {
         g_autofree char *path = g_strdup_printf("%s.cpu%d", tally, cs->cpu_index);
         engine_tally_start(cpu->engine, path);
@@ -1234,7 +1333,10 @@ static void hvdbt_run(CPUState *cs)
      */
     bql_unlock();
     cpu_exec_start(cs);
+    int64_t run_enter_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     result = engine_run(cpu->engine);
+    int64_t run_leave_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    hvdbt_update_qos_after_run(cpu, run_enter_ns, run_leave_ns);
     cpu_exec_end(cs);
     bql_lock();
     qatomic_set(&cpu->in_engine, false);

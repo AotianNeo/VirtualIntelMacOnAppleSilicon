@@ -60,6 +60,8 @@ typedef struct {
     u64 lock_from;
     u64 code_retry_pc;
     u32 code_retry_count;
+    u32 hlt_poll_cur;
+    u64 hlt_sleep_enter_cnt;
     u8 fx_area[512] __attribute__((aligned(16))); // the x87 save formats, one at a time
 } MonCpu;
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
@@ -3729,7 +3731,9 @@ static void rep_page_service(bool movs) {
 }
 // ---- End experimental page REP service ----
 
-#define HLT_POLL_TICKS 2400 // 100 us of the 24 MHz counter
+#define HLT_POLL_STEP_TICKS 360u  // 15 us initial step on rapid (<100 us) wakeups
+#define HLT_POLL_MAX_TICKS  1920u // 80 us max adaptive poll window
+#define HLT_FAST_WAKE_TICKS 2400u // < 100 us sleep+ISR grows poll; >= 100 us resets to 0 for zero idle burn
 static bool retry_unknown_code_fetch(void) {
     // See engine_code_fetch_can_retry: a stale fetch of translated code that
     // another vCPU has just written. Re-synchronize this executing alias and
@@ -3856,22 +3860,39 @@ void mon_sync(void) {
                 u64 next = next_rip_lit();
                 if (c->hybrid) {
 
-                    // Waking through TCG and the host's condition variable costs tens of us, and threads that take turns across vCPUs do it each turn. So wait a
-                    // little here first, as KVM's halt polling does: it costs an idle vCPU this long per hlt, and a stop still takes it straight to TCG.
+                    // Adaptive KVM-style halt polling: grow up to 80 us only during rapid (<100 us) IPI/IO ping-pong;
+                    // drop immediately to 0 ticks on genuine idle/timer/VSync sleeps (>=100 us) to save watts.
+                    u64 entry_cnt = RSR(cntvct_el0);
+                    if (me->hlt_sleep_enter_cnt != 0) {
+                        u64 wake_delta = entry_cnt - me->hlt_sleep_enter_cnt;
+                        me->hlt_sleep_enter_cnt = 0;
+                        if (wake_delta < HLT_FAST_WAKE_TICKS) {
+                            u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
+                            me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                        } else {
+                            me->hlt_poll_cur = 0;
+                        }
+                    }
                     if ((c->rflags_sys & RF_IF) && !c->irq_pending) {
-                        u64 until = RSR(cntvct_el0) + HLT_POLL_TICKS;
-                        while (!__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) && !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) && RSR(cntvct_el0) < until)
-                            __asm__ volatile("yield");
+                        if (me->hlt_poll_cur > 0) {
+                            u64 until = entry_cnt + me->hlt_poll_cur;
+                            while (!__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) && !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) && RSR(cntvct_el0) < until)
+                                __asm__ volatile("yield");
+                        }
                         if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
                             sync_host_irq(true); // HLT retires before accepting the wake interrupt
-                            if (c->irq_pending)
+                            if (c->irq_pending) {
                                 c->stat_hlt_polled++;
+                                u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
+                                me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                            }
                         }
                     }
                     if (c->irq_pending && (c->rflags_sys & RF_IF)) { // sti; hlt with a vector already in hand: the hlt is over before it starts
                         c->elr = translate_here(next, 0, 0, false);
                         break;
                     }
+                    me->hlt_sleep_enter_cnt = RSR(cntvct_el0);
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_HLT, 0, 0);
                 }
                 for (;;) {

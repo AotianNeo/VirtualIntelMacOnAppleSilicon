@@ -1664,6 +1664,8 @@ void emit_int(const Insn *in, int live) {
     int sz = in->sz;
     switch (in->op) {
         case OP_NOP:
+            if (in->sub == 1)
+                E(0xD503203Fu); // yield (for x86 F3 90 PAUSE)
             break;
         case OP_ALU:
             emit_alu(in, live);
