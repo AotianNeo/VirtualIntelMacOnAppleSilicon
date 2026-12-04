@@ -1701,6 +1701,40 @@ static int handle_aiocb_ioctl(void *opaque)
 }
 #endif /* linux */
 
+#ifdef __APPLE__
+static int qemu_macos_flush(int fd)
+{
+    static int use_fullfsync = -1;
+    int mode = qatomic_read(&use_fullfsync);
+
+    if (unlikely(mode < 0)) {
+        const char *env = getenv("QEMU_MACOS_FULLFSYNC");
+        mode = (env && env[0] && strcmp(env, "0") != 0) ? 1 : 0;
+        qatomic_set(&use_fullfsync, mode);
+    }
+
+    if (mode > 0) {
+#ifdef F_FULLFSYNC
+        int ret = fcntl(fd, F_FULLFSYNC);
+        if (ret == 0 || (errno != ENOTSUP && errno != EINVAL && errno != ENOTTY)) {
+            return ret;
+        }
+#endif
+        return qemu_fdatasync(fd);
+    }
+
+#ifdef F_BARRIERFSYNC
+    {
+        int ret = fcntl(fd, F_BARRIERFSYNC);
+        if (ret == 0 || (errno != ENOTSUP && errno != EINVAL && errno != ENOTTY)) {
+            return ret;
+        }
+    }
+#endif
+    return qemu_fdatasync(fd);
+}
+#endif
+
 static int handle_aiocb_flush(void *opaque)
 {
     RawPosixAIOData *aiocb = opaque;
@@ -1711,7 +1745,11 @@ static int handle_aiocb_flush(void *opaque)
         return -s->page_cache_inconsistent;
     }
 
+#ifdef __APPLE__
+    ret = qemu_macos_flush(aiocb->aio_fildes);
+#else
     ret = qemu_fdatasync(aiocb->aio_fildes);
+#endif
     if (ret == -1) {
         trace_file_flush_fdatasync_failed(errno);
 
