@@ -404,13 +404,15 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
 
 static int hvdbt_qos_policy(void)
 {
-    static int mode = -1; /* 0=auto, 1=perf, 2=eco */
+    static int mode = -1; /* 0=user_initiated (default), 1=perf, 2=eco, 3=adaptive */
     if (unlikely(mode < 0)) {
         const char *s = getenv("LC_HVDBT_QOS");
         if (s && strcmp(s, "perf") == 0) {
             mode = 1;
         } else if (s && strcmp(s, "eco") == 0) {
             mode = 2;
+        } else if (s && strcmp(s, "adaptive") == 0) {
+            mode = 3;
         } else {
             mode = 0;
         }
@@ -426,8 +428,9 @@ static void hvdbt_apply_qos_tier(HvCpu *cpu, uint8_t tier)
     }
     cpu->qos_tier = tier;
     /* Adapted from AotianNeo/VirtualIntelMacOnAppleSilicon@f009d5e7:
-     * QOS_CLASS_DEFAULT baseline, QOS_CLASS_USER_INITIATED on bursts,
-     * QOS_CLASS_UTILITY when LC_HVDBT_QOS=eco is requested. */
+     * default steady QOS_CLASS_USER_INITIATED avoids priority inversion
+     * against interactive Metal/display threads; perf/eco/adaptive opt-ins
+     * via LC_HVDBT_QOS. */
     qos_class_t cls = QOS_CLASS_DEFAULT;
     if (tier == 3) {
         cls = QOS_CLASS_USER_INTERACTIVE;
@@ -447,25 +450,30 @@ static void hvdbt_set_qos(CPUState *cs)
 {
     HvCpu *cpu = HV(cs);
     int policy = hvdbt_qos_policy();
-    int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    int64_t now_ns = (policy == 3) ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
     cpu->qos_win_start_ns = now_ns;
     cpu->qos_busy_ns = 0;
     if (policy == 1) {
         hvdbt_apply_qos_tier(cpu, 3);
     } else if (policy == 2) {
         hvdbt_apply_qos_tier(cpu, 4);
-    } else if (cs->cpu_index == 0) {
-        cpu->qos_hold_until_ns = now_ns + 2000000000LL;
-        hvdbt_apply_qos_tier(cpu, 2);
+    } else if (policy == 3) {
+        if (cs->cpu_index == 0) {
+            cpu->qos_hold_until_ns = now_ns + 2000000000LL;
+            hvdbt_apply_qos_tier(cpu, 2);
+        } else {
+            cpu->qos_hold_until_ns = 0;
+            hvdbt_apply_qos_tier(cpu, 1);
+        }
     } else {
         cpu->qos_hold_until_ns = 0;
-        hvdbt_apply_qos_tier(cpu, 1);
+        hvdbt_apply_qos_tier(cpu, 2);
     }
 }
 
 static inline void hvdbt_update_qos_after_run(HvCpu *cpu, int64_t t_enter, int64_t t_leave)
 {
-    if (hvdbt_qos_policy() != 0) {
+    if (hvdbt_qos_policy() != 3) {
         return;
     }
     int64_t slice_ns = t_leave > t_enter ? (t_leave - t_enter) : 0;
@@ -1333,10 +1341,12 @@ static void hvdbt_run(CPUState *cs)
      */
     bql_unlock();
     cpu_exec_start(cs);
-    int64_t run_enter_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    bool track_qos = (hvdbt_qos_policy() == 3);
+    int64_t run_enter_ns = track_qos ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
     result = engine_run(cpu->engine);
-    int64_t run_leave_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    hvdbt_update_qos_after_run(cpu, run_enter_ns, run_leave_ns);
+    if (unlikely(track_qos)) {
+        hvdbt_update_qos_after_run(cpu, run_enter_ns, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+    }
     cpu_exec_end(cs);
     bql_lock();
     qatomic_set(&cpu->in_engine, false);
