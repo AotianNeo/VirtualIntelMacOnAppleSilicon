@@ -26,6 +26,9 @@ typedef struct TcgHandoffOps {
     void (*kick)(CPUState *cpu);
     /* RAM was written from outside the engine: by TCG's softmmu, or by DMA. */
     void (*note_write)(uint64_t ram_addr, uint64_t len, bool by_tcg);
+    /* TCG executed a cross-vCPU TLB flush (e.g. Hyper-V PV flush hypercall):
+     * re-notify pending dirty writes and conclude any fallback quantum. */
+    void (*sync_tlb_flush)(CPUState *cpu);
 } TcgHandoffOps;
 
 extern const TcgHandoffOps *tcg_handoff;

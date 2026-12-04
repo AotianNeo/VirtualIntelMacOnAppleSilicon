@@ -92,6 +92,8 @@ typedef struct {
     int64_t qos_win_start_ns;
     int64_t qos_busy_ns;
     int64_t qos_hold_until_ns;
+    /* Per-vCPU shared pointers into EngineCtx for EL1 deferred edge-EOI sync. */
+    uint32_t *eoi_isr, *eoi_tmr, *eoi_vapic, *eoi_pending;
 } HvCpu;
 
 static HvCpu hv_cpus[HVDBT_MAX_CPUS];
@@ -102,6 +104,37 @@ static HvCpu hv_cpus[HVDBT_MAX_CPUS];
 static bool hvdbt_ap_tcg;
 
 static void hvdbt_dump_kernel(CPUState *cs, const char *path);
+
+/* Flush any EL1-deferred edge-triggered LAPIC EOIs into QEMU's APICCommonState->isr before QEMU reads/mutates APIC. */
+static inline void hvdbt_sync_eoi_to_apic(CPUState *cs)
+{
+    HvCpu *cpu = HV(cs);
+    if (likely(!cpu->eoi_pending || !qatomic_read(cpu->eoi_pending))) {
+        return;
+    }
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
+    if (apic) {
+        for (int i = 0; i < 8; i++) {
+            apic->isr[i] &= cpu->eoi_isr[i];
+        }
+    }
+    qatomic_set(cpu->eoi_pending, 0);
+}
+
+static inline void hvdbt_mirror_apic_to_ctx(CPUState *cs)
+{
+    HvCpu *cpu = HV(cs);
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
+    if (!apic || !cpu->eoi_isr) {
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        cpu->eoi_isr[i] = apic->isr[i];
+        cpu->eoi_tmr[i] = apic->tmr[i];
+    }
+    qatomic_set(cpu->eoi_vapic, apic->vapic_paddr != 0 ? 1u : 0u);
+    qatomic_set(cpu->eoi_pending, 0);
+}
 
 /* ---- Devices: the vCPU thread, BQL taken here, as TCG's slow path would. ---- */
 
@@ -246,6 +279,7 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
 {
     uint64_t v = 0;
     bql_lock();
+    hvdbt_sync_eoi_to_apic(opaque);
     hvdbt_sync_tpr(opaque, false);
     hvdbt_name_device(gpa);
     address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
@@ -294,14 +328,20 @@ static void hvdbt_sync_hpet(void)
 
 static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t value)
 {
+    CPUState *cs = opaque;
     bql_lock();
-    hvdbt_sync_tpr(opaque, false);
+    hvdbt_sync_eoi_to_apic(cs);
+    hvdbt_sync_tpr(cs, false);
     hvdbt_name_device(gpa);
     address_space_write(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &value, size);
     if ((gpa & ~0xfffULL) == 0xfed00000ULL) {
         hvdbt_sync_hpet();
     }
-    hvdbt_after_device(opaque);
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
+    if (apic && (gpa & ~0xfffULL) == (apic->apicbase & MSR_IA32_APICBASE_BASE)) {
+        hvdbt_mirror_apic_to_ctx(cs);
+    }
+    hvdbt_after_device(cs);
     bql_unlock();
 }
 
@@ -309,6 +349,7 @@ static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
 {
     uint32_t v = 0;
     bql_lock();
+    hvdbt_sync_eoi_to_apic(opaque);
     hvdbt_sync_tpr(opaque, false);
     address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, size);
     hvdbt_after_device(opaque);
@@ -375,6 +416,7 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
 {
     hvdbt_watch_power_ports(opaque, port, size, value);
     bql_lock();
+    hvdbt_sync_eoi_to_apic(opaque);
     hvdbt_sync_tpr(opaque, false);
     address_space_write(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &value, size);
     hvdbt_after_device(opaque);
@@ -545,6 +587,7 @@ static bool hvdbt_has_interrupt(void *opaque)
         return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
     }
     bql_lock();
+    hvdbt_sync_eoi_to_apic(cs);
     if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) { /* TCG delivers these, when the boundary stop gets back to its loop */
         /* Same-thread callback inside HC_IRQ: do not call hv_vcpus_exit(self) or return true here;
          * exit_check re-reads stop_requested right after HC_IRQ and steps cleanly to a boundary. */
@@ -572,6 +615,7 @@ static int hvdbt_acknowledge_interrupt(void *opaque)
         return -1;
     }
     bql_lock();
+    hvdbt_sync_eoi_to_apic(cs);
     hvdbt_sync_tpr(cs, true);
     if (!cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
         hvdbt_publish_irr_prio(cs);
@@ -580,6 +624,9 @@ static int hvdbt_acknowledge_interrupt(void *opaque)
     }
     cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
     vector = cpu_get_pic_interrupt(cpu_env(cs));
+    if (vector >= 0) {
+        hvdbt_mirror_apic_to_ctx(cs);
+    }
     hvdbt_publish_irr_prio(cs);
     bql_unlock();
     return vector;
@@ -593,6 +640,22 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
 
 static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
 {
+    CPUState *cs = opaque;
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
+    (void)vector;
+    if (!apic) {
+        return;
+    }
+    bql_lock();
+    hvdbt_sync_eoi_to_apic(cs);
+    hvdbt_sync_tpr(cs, false);
+    uint32_t zero = 0;
+    address_space_write(&address_space_memory,
+                        (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0xb0,
+                        MEMTXATTRS_UNSPECIFIED, &zero, 4);
+    hvdbt_mirror_apic_to_ctx(cs);
+    hvdbt_after_device(cs);
+    bql_unlock();
 }
 
 /* The write to the low word, with the high word from the monitor's copy: see hybrid_icr_hi. */
@@ -602,6 +665,7 @@ static void hvdbt_apic_icr(void *opaque, uint64_t icr)
     APICCommonState *apic = X86_CPU(cs)->apic_state;
 
     bql_lock();
+    hvdbt_sync_eoi_to_apic(cs);
     hvdbt_sync_tpr(cs, false);
     apic->icr[1] = icr >> 32;
     hvdbt_name_device(apic->apicbase & MSR_IA32_APICBASE_BASE);
@@ -742,6 +806,7 @@ static void hvdbt_put_state(CPUState *cs)
     s.fip = env->fpip;
     s.fdp = env->fpdp;
     engine_set_state(HV(cs)->engine, &s);
+    hvdbt_mirror_apic_to_ctx(cs);
     hvdbt_publish_irr_prio(cs);
     if (!hv.hpet_synced) {
         hv.hpet_synced = true;
@@ -777,6 +842,7 @@ static void hvdbt_get_state(CPUState *cs)
     CPUX86State *env = cpu_env(cs);
     EngineX86State s;
 
+    hvdbt_sync_eoi_to_apic(cs);
     engine_get_state(HV(cs)->engine, &s);
     memcpy(env->regs, s.gpr, sizeof s.gpr);
     if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
@@ -885,6 +951,30 @@ static void hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
     }
     if (len) {
         engine_note_write(engine, HIGH_RAM + off - hv.below_4g, len);
+    }
+}
+
+static void hvdbt_sync_tlb_flush(CPUState *cs)
+{
+    if (cs->cpu_index >= HVDBT_MAX_CPUS) {
+        return;
+    }
+    EngineHandle *engine = __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE);
+    HvCpu *cpu = HV(cs);
+
+    if (engine) {
+        if (cpu->protect_all) {
+            hvdbt_note_write(hv.ram_base, hv.ram_bytes, false);
+        } else if (cpu->written.pending) {
+            for (unsigned i = 0; i < cpu->written.count; i++) {
+                uint64_t start = cpu->written.ranges[i].first;
+                uint64_t len = cpu->written.ranges[i].last - start + TARGET_PAGE_SIZE;
+                hvdbt_note_write(start, len, false);
+            }
+        }
+    }
+    if (cpu->fallback_quantum) {
+        cpu->fallback_left = 0;
     }
 }
 
@@ -1315,6 +1405,10 @@ static void hvdbt_run(CPUState *cs)
         hv.dead = true;
         return;
     }
+    if (!cpu->eoi_isr) {
+        engine_apic_eoi_ptrs(cpu->engine, &cpu->eoi_isr, &cpu->eoi_tmr,
+                             &cpu->eoi_vapic, &cpu->eoi_pending);
+    }
     if (cpu->tcg_ran) { /* the flush runs from the work queue, then the TB miss brings control back. It is exclusive: with several vCPUs, it stops the others at a boundary */
         cpu->tcg_ran = false;
         queue_tb_flush(cs);
@@ -1648,6 +1742,7 @@ static const TcgHandoffOps hvdbt_ops = {
     .run = hvdbt_run,
     .kick = hvdbt_kick,
     .note_write = hvdbt_note_write,
+    .sync_tlb_flush = hvdbt_sync_tlb_flush,
 };
 
 static void __attribute__((constructor)) hvdbt_init(void)

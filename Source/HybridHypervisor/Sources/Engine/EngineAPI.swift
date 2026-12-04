@@ -194,6 +194,17 @@ public func engine_set_hpet(_ h: OpaquePointer, _ enabled: Bool, _ baseNs: UInt6
     engine_ctx_set_hpet(handle(h).engine.ctx, enabled, baseNs)
 }
 
+@_cdecl("engine_apic_eoi_ptrs")
+public func engine_apic_eoi_ptrs(
+    _ h: OpaquePointer,
+    _ isr: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?,
+    _ tmr: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?,
+    _ vapic: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?,
+    _ pending: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?
+) {
+    engine_ctx_apic_eoi_ptrs(handle(h).engine.ctx, isr, tmr, vapic, pending)
+}
+
 @_cdecl("engine_set_tsc")
 public func engine_set_tsc(_ h: OpaquePointer, _ nsOffset: UInt64, _ tscOffset: UInt64, _ num: UInt64, _ den: UInt64) {
     handle(h).engine.setTSC(nsOffset: nsOffset, tscOffset: tscOffset, num: num, den: den)

@@ -425,6 +425,9 @@ typedef struct {
     // Direct-mapped 64-bit PCI BAR ranges above ram_size (c0 only, e.g. virtio-gpu hostmem-background).
     uint64_t high_direct_base[4];
     uint64_t high_direct_end[4];
+    // Hybrid deferred edge-triggered LAPIC EOI fast path (per-vCPU).
+    uint32_t hybrid_apic_vapic;  // 1 when QEMU APIC has vapic_paddr != 0 (disables deferred EOI)
+    uint32_t hybrid_eoi_pending; // 1 when EL1 cleared edge-triggered apic_isr bits not yet synced to QEMU
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these two from x18 with fixed offsets.

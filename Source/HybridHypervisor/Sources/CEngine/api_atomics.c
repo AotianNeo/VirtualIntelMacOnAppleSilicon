@@ -34,6 +34,14 @@ void engine_ctx_set_hpet(void *ctx, bool enabled, uint64_t base_ns) {
     __atomic_store_n(&c->hpet_seq, seq + 2, __ATOMIC_RELEASE);
 }
 
+void engine_ctx_apic_eoi_ptrs(void *ctx, uint32_t **isr, uint32_t **tmr, uint32_t **vapic, uint32_t **pending) {
+    EngineCtx *c = ctx;
+    if (isr) *isr = c->apic_isr;
+    if (tmr) *tmr = c->apic_tmr;
+    if (vapic) *vapic = &c->hybrid_apic_vapic;
+    if (pending) *pending = &c->hybrid_eoi_pending;
+}
+
 // The host's side of the spill entry handshake. See engine_api.h and Engine.runLoop: a
 // publisher only changes OUT to REDIRECT, so an exchange here is the one place the host
 // observes that decision, before it can run any translated address.

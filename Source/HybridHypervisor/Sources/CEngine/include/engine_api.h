@@ -134,6 +134,7 @@ uint32_t engine_get_tpr(EngineHandle *engine);
 void engine_set_irr_prio(EngineHandle *engine, uint32_t prio);
 // Hybrid HPET main counter fast path: publish (enabled, base_ns) onto c0 under a seqlock.
 void engine_set_hpet(EngineHandle *engine, bool enabled, uint64_t base_ns);
+void engine_apic_eoi_ptrs(EngineHandle *engine, uint32_t **isr, uint32_t **tmr, uint32_t **vapic, uint32_t **pending);
 
 // While stopped. The guest's TSC in QEMU's terms: ns is the host's uptime clock plus ns_offset, TSC = ns + ns * num / den + tsc_offset.
 void engine_set_tsc(EngineHandle *engine, uint64_t ns_offset, uint64_t tsc_offset, uint64_t num, uint64_t den);
@@ -162,6 +163,7 @@ void engine_ctx_set_irq_line(void *ctx, bool level);
 uint32_t engine_ctx_get_tpr(void *ctx);
 void engine_ctx_set_irr_prio(void *ctx, uint32_t prio);
 void engine_ctx_set_hpet(void *ctx, bool enabled, uint64_t base_ns);
+void engine_ctx_apic_eoi_ptrs(void *ctx, uint32_t **isr, uint32_t **tmr, uint32_t **vapic, uint32_t **pending);
 // The host's side of the spill entry handshake. While a part 0 spill waits for acknowledgements
 // a publisher may pre-acknowledge a vCPU that is outside hv_vcpu_run and set spill_gate to
 // ENGINE_SPILL_REDIRECT. The entry returns that value once; the run loop must then resume at

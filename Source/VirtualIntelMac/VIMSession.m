@@ -1206,6 +1206,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
         // SeaBIOS + virtio-vga-gl (Neptune/DXMT) or std VGA via vim-display + Hybrid Hypervisor.
         // Windows client editions enforce a 2-socket limit; expose 1 socket x N cores.
+        if(appleSilicon&&!emulation&&![NSProcessInfo.processInfo.environment[@"VIM_NO_HYPERV"] isEqual:@"1"])
+            cpu=[cpu stringByAppendingString:@",hv_relaxed,hv_time,hv_vapic,hv_spinlocks=0x1fff,hv_tlbflush"];
         baseArguments=[NSMutableArray arrayWithArray:@[
             @"-name",VIMOptionPath(self.machine.name),
             @"-L",bios,
