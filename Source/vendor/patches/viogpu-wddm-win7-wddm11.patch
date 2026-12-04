@@ -85,7 +85,7 @@ index ccc9bed..3811a8e 100644
      memcpy(cmd->debug_name, device_name, cmd->nlen);
  
 diff --git a/shared/viogpum.h b/shared/viogpum.h
-index b859e3b..d65b1c1 100644
+index b859e3b..60ece00 100644
 --- a/shared/viogpum.h
 +++ b/shared/viogpum.h
 @@ -154,6 +154,12 @@ typedef struct _VIOGPU_ADAPTERINFO
@@ -124,8 +124,34 @@ index b859e3b..d65b1c1 100644
      } DUMMYUNIONNAME;
  } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
  #pragma pack()
+@@ -355,6 +370,15 @@ typedef struct _VIOGPU_RESOURCE_3D_OPTIONS
+ } VIOGPU_RESOURCE_3D_OPTIONS;
+ #pragma pack()
+ 
++// High-byte KMD-private flags riding in VIOGPU_RESOURCE_3D_OPTIONS.flags
++// (stripped before sending VIRTIO_GPU_CMD_RESOURCE_CREATE_3D to the host).
++#define VIOGPU_3D_FLAG_GDI_TYPE_SHIFT 24
++#define VIOGPU_3D_FLAG_GDI_TYPE_MASK  0x0F000000u
++#define VIOGPU_3D_FLAG_GDI_BPP_SHIFT  28
++#define VIOGPU_3D_FLAG_GDI_BPP_MASK   0x70000000u
++#define VIOGPU_3D_FLAG_SHARED_NONPRI  0x80000000u
++#define VIOGPU_3D_FLAG_KMD_PRIVATE    0xFF000000u
++
+ #define VIOGPU_BLOB_MEM_GUEST             0x0001
+ #define VIOGPU_BLOB_MEM_HOST3D            0x0002
+ #define VIOGPU_BLOB_MEM_HOST3D_GUEST      0x0003
+@@ -525,6 +549,9 @@ struct _VIOGPU_BLIT_PRESENT
+                                           // KMD for packet-gated flip presents
+                                           // (VIOGPU_PRESENT_GATE_HINT); never reaches
+                                           // virtio and never authored by the UMD
++#define VIOGPU_CMD_GDI_RENDERKM       0xB // KMD-internal WDDM 1.1 RenderKm GDI command
++                                          // executed in DxgkDdiPatch and rewritten to
++                                          // VIOGPU_CMD_TRANSFER_TO_HOST + NOP padding
+ 
+ // Per-submission DMA private data.  The KMD's build-phase DDIs and the D3D12
+ // DDI's SubmitCommandCb (virtual contexts) both carry the command `body` by
 diff --git a/viogpu3d/driver.cpp b/viogpu3d/driver.cpp
-index 6057bae..67a0594 100644
+index 6057bae..4eb2774 100644
 --- a/viogpu3d/driver.cpp
 +++ b/viogpu3d/driver.cpp
 @@ -37,6 +37,7 @@
@@ -236,7 +262,7 @@ index 6057bae..67a0594 100644
  
      InitialData.DxgkDdiAddDevice = VioGpu3DAddDevice;
      InitialData.DxgkDdiStartDevice = VioGpu3DStartDevice;
-@@ -179,8 +256,16 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -179,14 +256,25 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      InitialData.DxgkDdiGetStandardAllocationDriverData = VioGpu3DGetStandardAllocationDriverData;
      InitialData.DxgkDdiBuildPagingBuffer = VioGpu3DBuildPagingBuffer;
  
@@ -255,7 +281,16 @@ index 6057bae..67a0594 100644
  
      InitialData.DxgkDdiCreateContext = VioGpu3DDdiCreateContext;
      InitialData.DxgkDdiDestroyContext = VioGpu3DDdiDestroyContext;
-@@ -201,10 +286,12 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+ 
+     InitialData.DxgkDdiPresent = VioGpu3DPresent;
+     InitialData.DxgkDdiRender = VioGpu3DRender;
++#ifdef VIOGPU_WIN7
++    InitialData.DxgkDdiRenderKm = VioGpu3DRenderKm;
++#endif
+     InitialData.DxgkDdiPatch = VioGpu3DPatch;
+     InitialData.DxgkDdiSubmitCommand = VioGpu3DSubmitCommand;
+ 
+@@ -201,10 +289,12 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      InitialData.DxgkDdiSetVidPnSourceAddress = VioGpu3DSetVidPnSourceAddress;
      InitialData.DxgkDdiRecommendMonitorModes = VioGpu3DRecommendMonitorModes;
      InitialData.DxgkDdiQueryVidPnHWCapability = VioGpu3DQueryVidPnHWCapability;
@@ -268,7 +303,7 @@ index 6057bae..67a0594 100644
  
      InitialData.DxgkDdiCreateDevice = VioGpu3DCreateDevice;
      InitialData.DxgkDdiDestroyDevice = VioGpu3DDestroyDevice;
-@@ -215,14 +302,17 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -215,14 +305,17 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      InitialData.DxgkDdiCollectDbgInfo = VioGpu3DDdiCollectDbgInfo;
      InitialData.DxgkDdiQueryCurrentFence = VioGpu3DDdiQueryCurrentFence;
  
@@ -286,7 +321,7 @@ index 6057bae..67a0594 100644
      // WDDM2 (GpuMmu) DDIs.
      InitialData.DxgkDdiCreateProcess = VioGpu3DCreateProcess;
      InitialData.DxgkDdiDestroyProcess = VioGpu3DDestroyProcess;
-@@ -236,10 +326,20 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -236,10 +329,20 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      // DDI", then 549 StartAdapter_AddAdapterFailed, 0xC000000D).
      InitialData.DxgkDdiCalibrateGpuClock = VioGpu3DDdiCalibrateGpuClock;
      InitialData.DxgkDdiSetStablePowerState = VioGpu3DDdiSetStablePowerState;
@@ -307,7 +342,7 @@ index 6057bae..67a0594 100644
  
      if (!NT_SUCCESS(Status))
      {
-@@ -550,7 +650,17 @@ VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOC
+@@ -550,7 +653,17 @@ VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOC
                   ("<---> %s VioGpu (%p) is being called when not active!\n", __FUNCTION__, pAdapter));
          return STATUS_UNSUCCESSFUL;
      }
@@ -326,7 +361,7 @@ index 6057bae..67a0594 100644
  }
  
  NTSTATUS
-@@ -564,7 +674,9 @@ VioGpu3DDescribeAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_DESCRIBEA
+@@ -564,7 +677,9 @@ VioGpu3DDescribeAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_DESCRIBEA
      VioGpuAllocation *pAllocation = VioGpuAllocation::FromHandle(pDescribeAllocation->hAllocation);
      VIOGPU_ASSERT_CHK(pAllocation != NULL);
  
@@ -337,7 +372,7 @@ index 6057bae..67a0594 100644
  }
  
  NTSTATUS
-@@ -578,7 +690,13 @@ VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKARG_OPENALLOCAT
+@@ -578,7 +693,13 @@ VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKARG_OPENALLOCAT
      VioGpuDevice *pDxContext = VioGpuDevice::FromHandle(hDevice);
      VIOGPU_ASSERT_CHK(pDxContext != NULL);
  
@@ -352,7 +387,7 @@ index 6057bae..67a0594 100644
  }
  
  NTSTATUS
-@@ -608,6 +726,7 @@ VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_DESTROY
+@@ -608,6 +729,7 @@ VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_DESTROY
      PAGED_CODE();
      UNREFERENCED_PARAMETER(hAdapter);
      VIOGPU_ASSERT_CHK(pDestroyAllocation != NULL);
@@ -360,7 +395,7 @@ index 6057bae..67a0594 100644
  
      for (ULONG i = 0; i < pDestroyAllocation->NumAllocations; i++)
      {
-@@ -642,7 +761,12 @@ VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
+@@ -642,7 +764,12 @@ VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
      UNREFERENCED_PARAMETER(hAdapter);
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
@@ -374,7 +409,7 @@ index 6057bae..67a0594 100644
  }
  
  NTSTATUS
-@@ -655,6 +779,7 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -655,6 +782,7 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s operation=%d\n", __FUNCTION__, pBuildPagingBuffer->Operation));
@@ -382,7 +417,7 @@ index 6057bae..67a0594 100644
  
      // Paging DMA buffers are recycled with their private-data area.  A cookie
      // left by a buffer that was built but never submitted still names a live
-@@ -782,17 +907,85 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -782,17 +910,85 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
              }
          case DXGK_OPERATION_TRANSFER:
              {
@@ -478,7 +513,7 @@ index 6057bae..67a0594 100644
                  return STATUS_SUCCESS;
              }
          case DXGK_OPERATION_READ_PHYSICAL:
-@@ -999,20 +1192,14 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -999,20 +1195,14 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
      };
  }
  
@@ -502,7 +537,7 @@ index 6057bae..67a0594 100644
      return STATUS_SUCCESS;
  }
  
-@@ -1021,13 +1208,8 @@ APIENTRY
+@@ -1021,13 +1211,8 @@ APIENTRY
  VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_RELEASESWIZZLINGRANGE *pReleaseSwizzlingRange)
  {
      PAGED_CODE();
@@ -518,7 +553,7 @@ index 6057bae..67a0594 100644
      return STATUS_SUCCESS;
  }
  #endif
-@@ -1052,6 +1234,7 @@ VioGpu3DPatch(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PATCH *pPatch)
+@@ -1052,6 +1237,7 @@ VioGpu3DPatch(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PATCH *pPatch)
          // retired by the SubmitCommand that follows this call.
          return STATUS_SUCCESS;
      }
@@ -526,7 +561,7 @@ index 6057bae..67a0594 100644
      return pAdapter->commander.Patch(pPatch);
  };
  
-@@ -1076,11 +1259,21 @@ VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMA
+@@ -1076,11 +1262,21 @@ VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMA
          // See VioGpu3DPatch: an error here is a guaranteed 0x119 bugcheck, so
          // the packet is dropped and its fence retired instead.
          pAdapter->CompleteFenceWithoutWork(pSubmitCommand->SubmissionFenceId,
@@ -549,7 +584,7 @@ index 6057bae..67a0594 100644
  };
  #pragma code_seg(pop)
  
-@@ -1108,7 +1301,8 @@ VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *p
+@@ -1108,7 +1304,8 @@ VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *p
          return STATUS_NO_MEMORY;
      }
      pCreateDevice->hDevice = pDevice->ToHandle();
@@ -559,7 +594,7 @@ index 6057bae..67a0594 100644
  
      return STATUS_SUCCESS;
  }
-@@ -1120,6 +1314,7 @@ VioGpu3DDestroyDevice(_In_ VOID *pDeviceContext)
+@@ -1120,6 +1317,7 @@ VioGpu3DDestroyDevice(_In_ VOID *pDeviceContext)
      PAGED_CODE();
      DbgPrint(TRACE_LEVEL_FATAL, ("---> %s 0x%p\n", __FUNCTION__, pDeviceContext));
  
@@ -567,7 +602,7 @@ index 6057bae..67a0594 100644
      VioGpuDevice *pDxContext = VioGpuDevice::FromHandle(pDeviceContext);
  
      if (pDxContext)
-@@ -1162,19 +1357,19 @@ VioGpu3DDdiCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEX
+@@ -1162,19 +1360,19 @@ VioGpu3DDdiCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEX
      pCreateContext->ContextInfo.AllocationListSize = kernelContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : 1024;
      pCreateContext->ContextInfo.PatchLocationListSize = kernelContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : 1024;
  
@@ -596,7 +631,7 @@ index 6057bae..67a0594 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1186,6 +1381,7 @@ VioGpu3DDdiDestroyContext(_In_ CONST HANDLE hContext)
+@@ -1186,6 +1384,7 @@ VioGpu3DDdiDestroyContext(_In_ CONST HANDLE hContext)
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
  
@@ -604,7 +639,7 @@ index 6057bae..67a0594 100644
      UNREFERENCED_PARAMETER(hContext);
  
      return STATUS_SUCCESS;
-@@ -1210,7 +1406,7 @@ VioGpu3DCreateProcess(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEPROCESS
+@@ -1210,7 +1409,7 @@ VioGpu3DCreateProcess(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEPROCESS
      // page table behind it -- nothing dereferences GPU VAs in the
      // rendering-bypass model.
      VIOGPU_WDDM2_PROCESS *pProcess = (VIOGPU_WDDM2_PROCESS *)
@@ -613,7 +648,7 @@ index 6057bae..67a0594 100644
      if (pProcess == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s failed to allocate process struct\n", __FUNCTION__));
-@@ -1321,7 +1517,19 @@ VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT *pPresent)
+@@ -1321,7 +1520,19 @@ VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT *pPresent)
      VioGpuDevice *pDevice = VioGpuDevice::FromHandle(hContext);
      VIOGPU_ASSERT_CHK(pDevice != NULL);
  
@@ -634,7 +669,7 @@ index 6057bae..67a0594 100644
  }
  
  NTSTATUS
-@@ -1334,6 +1542,7 @@ VioGpu3DRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER *pRender)
+@@ -1334,9 +1545,25 @@ VioGpu3DRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER *pRender)
      VioGpuDevice *pDevice = VioGpuDevice::FromHandle(hContext);
      VIOGPU_ASSERT_CHK(pDevice != NULL);
  
@@ -642,7 +677,25 @@ index 6057bae..67a0594 100644
      return pDevice->Render(pRender);
  }
  
-@@ -1386,7 +1595,9 @@ VioGpu3DRecommendFunctionalVidPn(_In_ CONST HANDLE hAdapter,
++#ifdef VIOGPU_WIN7
++NTSTATUS
++APIENTRY
++VioGpu3DRenderKm(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER *pRenderKm)
++{
++    PAGED_CODE();
++    DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
++
++    VioGpuDevice *pDevice = VioGpuDevice::FromHandle(hContext);
++    VIOGPU_ASSERT_CHK(pDevice != NULL);
++
++    return pDevice->RenderKm(pRenderKm);
++}
++#endif
++
+ NTSTATUS
+ APIENTRY
+ VioGpu3DStopDeviceAndReleasePostDisplayOwnership(_In_ VOID *pDeviceContext,
+@@ -1386,7 +1613,9 @@ VioGpu3DRecommendFunctionalVidPn(_In_ CONST HANDLE hAdapter,
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -653,7 +706,7 @@ index 6057bae..67a0594 100644
  }
  
  NTSTATUS
-@@ -1462,7 +1673,9 @@ VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
+@@ -1462,7 +1691,9 @@ VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -664,7 +717,7 @@ index 6057bae..67a0594 100644
  }
  
  NTSTATUS
-@@ -1480,7 +1693,11 @@ VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *
+@@ -1480,7 +1711,11 @@ VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -677,7 +730,7 @@ index 6057bae..67a0594 100644
  }
  
  NTSTATUS
-@@ -1532,6 +1749,7 @@ VioGpu3DDdiControlInterrupt(_In_ CONST HANDLE hAdapter,
+@@ -1532,6 +1767,7 @@ VioGpu3DDdiControlInterrupt(_In_ CONST HANDLE hAdapter,
      UNREFERENCED_PARAMETER(InterruptType);
      UNREFERENCED_PARAMETER(EnableInterrupt);
  
@@ -685,7 +738,7 @@ index 6057bae..67a0594 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1542,12 +1760,36 @@ VioGpu3DDdiGetScanLine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_GETSCANLINE *
+@@ -1542,12 +1778,36 @@ VioGpu3DDdiGetScanLine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_GETSCANLINE *
      PAGED_CODE();
      UNREFERENCED_PARAMETER(hAdapter);
  
@@ -722,7 +775,7 @@ index 6057bae..67a0594 100644
  }
  
  // END: Paged Code
-@@ -1593,7 +1835,14 @@ NTSTATUS VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
+@@ -1593,7 +1853,14 @@ NTSTATUS VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
  
      pAdapter->vidpn.SetVidPnSourceAddress(pSetVidPnSourceAddress);
@@ -738,7 +791,7 @@ index 6057bae..67a0594 100644
      return STATUS_SUCCESS;
  }
  
-@@ -1668,6 +1917,7 @@ VioGpu3DDdiPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPT
+@@ -1668,6 +1935,7 @@ VioGpu3DDdiPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPT
                __FUNCTION__, pPreemptCommand->PreemptionFenceId,
                pPreemptCommand->NodeOrdinal, pPreemptCommand->EngineOrdinal));
  
@@ -746,7 +799,7 @@ index 6057bae..67a0594 100644
      pAdapter->ReportDmaPreempted(pPreemptCommand->PreemptionFenceId,
                                   pPreemptCommand->NodeOrdinal,
                                   pPreemptCommand->EngineOrdinal);
-@@ -1747,7 +1997,7 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
+@@ -1747,7 +2015,7 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
      VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
      pCurrentFence->CurrentFence = InterlockedOr(&pAdapter->m_LastCompletedFenceId, 0);
@@ -755,7 +808,7 @@ index 6057bae..67a0594 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1829,6 +2079,7 @@ NTSTATUS
+@@ -1829,6 +2097,7 @@ NTSTATUS
  APIENTRY
  VioGpu3DDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
  {
@@ -763,6 +816,23 @@ index 6057bae..67a0594 100644
      VioGpuAdapter *adapter = VioGpuAdapter::FromHandle(hAdapter);
  
      if (adapter)
+diff --git a/viogpu3d/driver.h b/viogpu3d/driver.h
+index d56e93b..8b09c0c 100644
+--- a/viogpu3d/driver.h
++++ b/viogpu3d/driver.h
+@@ -213,6 +213,12 @@ NTSTATUS
+ APIENTRY
+ VioGpu3DRender(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_RENDER *pRender);
+ 
++#ifdef VIOGPU_WIN7
++NTSTATUS
++APIENTRY
++VioGpu3DRenderKm(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER *pRenderKm);
++#endif
++
+ NTSTATUS
+ APIENTRY
+ VioGpu3DIsSupportedVidPn(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_ISSUPPORTEDVIDPN *pIsSupportedVidPn);
 diff --git a/viogpu3d/viogpu3d.props b/viogpu3d/viogpu3d.props
 index 13f12a0..9d79852 100644
 --- a/viogpu3d/viogpu3d.props
@@ -804,7 +874,7 @@ index 0f0ba41..bb156c5 100644
        <AdditionalDependencies>%(AdditionalDependencies);$(KernelBufferOverflowLib);$(DDK_LIB_PATH)ntoskrnl.lib;$(DDK_LIB_PATH)hal.lib;$(DDK_LIB_PATH)wmilib.lib;$(DDK_LIB_PATH)\displib.lib</AdditionalDependencies>
        <AdditionalLibraryDirectories>..\VirtIO\objfre_win11_x86\amd64\</AdditionalLibraryDirectories>
 diff --git a/viogpu3d/viogpu_adapter.cpp b/viogpu3d/viogpu_adapter.cpp
-index 76bd030..aab38c3 100644
+index 76bd030..bae920c 100644
 --- a/viogpu3d/viogpu_adapter.cpp
 +++ b/viogpu3d/viogpu_adapter.cpp
 @@ -41,7 +41,7 @@
@@ -930,7 +1000,7 @@ index 76bd030..aab38c3 100644
                  if (!pQueryAdapterInfo->OutputDataSize)
                  {
                      DbgPrint(TRACE_LEVEL_ERROR,
-@@ -1007,12 +1041,39 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1007,12 +1041,48 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                      return STATUS_BUFFER_TOO_SMALL;
                  }
  
@@ -959,6 +1029,15 @@ index 76bd030..aab38c3 100644
 +                pDriverCaps->PresentationCaps.Value = 0;
 +                pDriverCaps->PresentationCaps.NoScreenToScreenBlt = 1;
 +                pDriverCaps->PresentationCaps.NoOverlapScreenBlt = 1;
++                pDriverCaps->PresentationCaps.SupportKernelModeCommandBuffer = 1;
++                pDriverCaps->PresentationCaps.NoSameBitmapAlphaBlend = 1;
++                pDriverCaps->PresentationCaps.NoSameBitmapStretchBlt = 1;
++                pDriverCaps->PresentationCaps.NoSameBitmapTransparentBlt = 1;
++                pDriverCaps->PresentationCaps.NoSameBitmapOverlappedAlphaBlend = 1;
++                pDriverCaps->PresentationCaps.NoSameBitmapOverlappedStretchBlt = 1;
++                pDriverCaps->PresentationCaps.NoSameBitmapBitBlt = 1;
++                pDriverCaps->PresentationCaps.NoSameBitmapOverlappedBitBlt = 1;
++                pDriverCaps->PresentationCaps.NoTempSurfaceForClearTypeBlend = 1;
 +                pDriverCaps->PresentationCaps.AlignmentShift = 2;
 +                pDriverCaps->PresentationCaps.MaxTextureWidthShift = 2;
 +                pDriverCaps->PresentationCaps.MaxTextureHeightShift = 2;
@@ -976,7 +1055,7 @@ index 76bd030..aab38c3 100644
                  // 2.2 matches the registered interface version; no cap above
                  // the 2.0 set is claimed (no MPO/HwQueue/IoMmu), and dxgkrnl
                  // has no version-alone check above 2.0.  (2.3 was tried and
-@@ -1029,25 +1090,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1029,25 +1099,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  pDriverCaps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_NONE;
                  pDriverCaps->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_NONE;
  
@@ -1002,7 +1081,7 @@ index 76bd030..aab38c3 100644
                  pDriverCaps->MaxQueuedFlipOnVSync = 1;
  
                  pDriverCaps->MemoryManagementCaps.SectionBackedPrimary = TRUE;
-@@ -1059,10 +1102,8 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1059,10 +1111,8 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
  
                  pDriverCaps->SupportSmoothRotation = FALSE;
@@ -1014,7 +1093,7 @@ index 76bd030..aab38c3 100644
  
                  // Disable pointer on viogpu3d for now
                  // if (IsPointerEnabled()) {
-@@ -1091,6 +1132,57 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1091,6 +1141,57 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  // flip latch service the MMIO-flip flow.
  
                  DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s Driver caps return\n", __FUNCTION__));
@@ -1072,7 +1151,7 @@ index 76bd030..aab38c3 100644
                  return STATUS_SUCCESS;
              }
          case DXGKQAITYPE_QUERYSEGMENT3:
-@@ -1335,6 +1427,9 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1335,6 +1436,9 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
          default:
              {
                  DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s unknown type %d\n", __FUNCTION__, pQueryAdapterInfo->Type));
@@ -1082,7 +1161,7 @@ index 76bd030..aab38c3 100644
                  return STATUS_NOT_SUPPORTED;
              }
      }
-@@ -1771,6 +1866,21 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
+@@ -1771,6 +1875,21 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
              {
                  return MarkThreadTokenPacketGate(PsGetCurrentThreadId()) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
              }
@@ -1104,7 +1183,7 @@ index 76bd030..aab38c3 100644
          default:
              DbgPrint(TRACE_LEVEL_ERROR, ("%s: invalid Escape type 0x%x\n", __FUNCTION__, pVioGpuEscape->Type));
              status = STATUS_INVALID_PARAMETER;
-@@ -2423,7 +2533,11 @@ void VioGpuAdapter::MFenceWrite(ULONGLONG phys, UINT64 value)
+@@ -2423,7 +2542,11 @@ void VioGpuAdapter::MFenceWrite(ULONGLONG phys, UINT64 value)
      // too long to hold a spin lock across.
      PHYSICAL_ADDRESS pa;
      pa.QuadPart = (LONGLONG)physPage;
@@ -1116,7 +1195,7 @@ index 76bd030..aab38c3 100644
      if (mapped == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR,
-@@ -2489,7 +2603,11 @@ volatile UINT64 *VioGpuAdapter::MFenceMapPin(ULONGLONG phys)
+@@ -2489,7 +2612,11 @@ volatile UINT64 *VioGpuAdapter::MFenceMapPin(ULONGLONG phys)
      // Map outside the lock (PASSIVE): MmMapIoSpaceEx reserves system PTEs.
      PHYSICAL_ADDRESS pa;
      pa.QuadPart = (LONGLONG)physPage;
@@ -1128,7 +1207,28 @@ index 76bd030..aab38c3 100644
      if (mapped == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s: map failed phys=0x%llx\n", __FUNCTION__, phys));
-@@ -3753,7 +3871,7 @@ static VOID AllocMapReap(LIST_ENTRY *reap)
+@@ -3272,14 +3399,16 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
+         {
+             PGPU_VBUFFER vbuf = NULL;
+ 
+-            ctrlQueue.AskCapsetInfo(&vbuf, i);
+-            PGPU_RESP_CAPSET_INFO resp = (PGPU_RESP_CAPSET_INFO)vbuf->resp_buf;
+-
+-            if (!resp)
++            if (!ctrlQueue.AskCapsetInfo(&vbuf, i) || !vbuf || !vbuf->resp_buf)
+             {
++                if (vbuf)
++                {
++                    ctrlQueue.ReleaseBuffer(vbuf);
++                }
+                 DbgPrint(TRACE_LEVEL_FATAL, ("%s Failed to get info for capset %d", __FUNCTION__, i));
+                 continue;
+             }
++            PGPU_RESP_CAPSET_INFO resp = (PGPU_RESP_CAPSET_INFO)vbuf->resp_buf;
+ 
+             ULONG capset_id = resp->capset_id;
+             if (capset_id > 63 || capset_id <= 0)
+@@ -3753,7 +3882,7 @@ static VOID AllocMapReap(LIST_ENTRY *reap)
  
  VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocation)
  {
@@ -1137,7 +1237,7 @@ index 76bd030..aab38c3 100644
      if (node == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s OOM for handle=%x\n", __FUNCTION__, handle));
-@@ -3812,7 +3930,7 @@ VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle)
+@@ -3812,7 +3941,7 @@ VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle)
  
  VOID VioGpuAdapter::CookieMapInsert(ULONGLONG cookie, VioGpuAllocation *allocation)
  {
@@ -1146,7 +1246,7 @@ index 76bd030..aab38c3 100644
      if (node == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s OOM for cookie=%llx\n", __FUNCTION__, cookie));
-@@ -3849,7 +3967,17 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
+@@ -3849,7 +3978,17 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
  
  ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
  {
@@ -1164,7 +1264,7 @@ index 76bd030..aab38c3 100644
      if (pages == 0)
      {
          pages = 1;
-@@ -3863,9 +3991,9 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3863,9 +4002,9 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
              KeReleaseSpinLock(&m_PendingCreateLock, irql);
              return (ULONGLONG)-1;
          }
@@ -1176,7 +1276,7 @@ index 76bd030..aab38c3 100644
          if (m_ShmemBitmapBuffer == NULL)
          {
              KeReleaseSpinLock(&m_PendingCreateLock, irql);
-@@ -3878,15 +4006,6 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3878,15 +4017,6 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
          // the window keeps the two allocators apart.
          m_ShmemSearchBase = pageCount / 2;
      }
@@ -1192,7 +1292,7 @@ index 76bd030..aab38c3 100644
      ULONG index = RtlFindClearBitsAndSet(&m_ShmemBitmap, pages, m_ShmemSearchBase);
      if (index == 0xFFFFFFFF)
      {
-@@ -3902,17 +4021,24 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3902,17 +4032,24 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
          DbgPrint(TRACE_LEVEL_ERROR, ("%s no space for %zu bytes\n", __FUNCTION__, size));
          return (ULONGLONG)-1;
      }
@@ -1235,10 +1335,65 @@ index f78bb35..e80313c 100644
      {
          return m_pPhysicalDevice;
 diff --git a/viogpu3d/viogpu_allocation.cpp b/viogpu3d/viogpu_allocation.cpp
-index 07a395e..16a2937 100644
+index 07a395e..2eb9b16 100644
 --- a/viogpu3d/viogpu_allocation.cpp
 +++ b/viogpu3d/viogpu_allocation.cpp
-@@ -545,6 +545,28 @@ BOOLEAN VioGpuAllocation::AttachBacking(MDL *pMDL, size_t pageCount, size_t page
+@@ -77,18 +77,49 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_3D_OP
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s 3D\n", __FUNCTION__));
+ 
+     InitCommon(adapter);
+-    m_Id = m_adapter->resourceIdr.GetId();
+     m_IsImport = FALSE;
+     m_IsPrimary = FALSE;
+     m_IsShared = FALSE;
+-    memcpy(&m_3dOptions, options, sizeof(*options));
++
++    UCHAR gdiType = (UCHAR)((options->flags & VIOGPU_3D_FLAG_GDI_TYPE_MASK) >> VIOGPU_3D_FLAG_GDI_TYPE_SHIFT);
++    UCHAR gdiBpp = (UCHAR)((options->flags & VIOGPU_3D_FLAG_GDI_BPP_MASK) >> VIOGPU_3D_FLAG_GDI_BPP_SHIFT);
++    if (gdiBpp == 0)
++    {
++        gdiBpp = 4;
++    }
++    m_GdiSurfaceType = gdiType;
++    m_GdiBpp = gdiBpp;
++    m_GdiPitch = ((options->width * (ULONG)gdiBpp) + 3u) & ~3u;
++
++    VIOGPU_RESOURCE_3D_OPTIONS cleanOpts;
++    memcpy(&cleanOpts, options, sizeof(cleanOpts));
++    cleanOpts.flags &= ~VIOGPU_3D_FLAG_KMD_PRIVATE;
++    memcpy(&m_3dOptions, &cleanOpts, sizeof(cleanOpts));
+     m_Size = size;
+     m_IsBlob = FALSE;
+ 
+-    // m_adapter->ctrlQueue.CreateResource(m_Id, m_options.format, m_options.width, m_options.height);
+-    m_adapter->ctrlQueue.CreateResource3D(m_Id, options);
++    BOOLEAN needHost3d = TRUE;
++    if (gdiType != 0)
++    {
++        // Only 32bpp GDI redirection textures are opened by DWM and uploaded
++        // to the host GPU. Staging, lookup tables, existing-sysmem bitmaps,
++        // and non-32bpp alpha masks stay guest-only (m_Id == 0) for RenderKm.
++        needHost3d = ((gdiType == D3DKMDT_GDISURFACE_TEXTURE ||
++                       gdiType == D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE) &&
++                      gdiBpp == 4);
++    }
+ 
+-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s res_id=%d 3D\n", __FUNCTION__, m_Id));
++    if (needHost3d)
++    {
++        m_Id = m_adapter->resourceIdr.GetId();
++        m_adapter->ctrlQueue.CreateResource3D(m_Id, &cleanOpts);
++    }
++    else
++    {
++        m_Id = 0;
++    }
++
++    DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s res_id=%d 3D gdiType=%u\n", __FUNCTION__, m_Id, (UINT)gdiType));
+ }
+ 
+ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_IMPORT_OPTIONS *options, ULONGLONG size)
+@@ -545,6 +576,28 @@ BOOLEAN VioGpuAllocation::AttachBacking(MDL *pMDL, size_t pageCount, size_t page
      return TRUE;
  }
  
@@ -1267,7 +1422,63 @@ index 07a395e..16a2937 100644
  void VioGpuAllocation::DetachBacking()
  {
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s res_id=%d IsBlob=%d\n", __FUNCTION__, m_Id, m_IsBlob));
-@@ -893,6 +915,20 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
+@@ -886,6 +939,55 @@ void VioGpuAllocation::FlushToScreen(UINT scan_id)
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s res_id=%d\n", __FUNCTION__, m_Id));
+ }
+ 
++#ifdef VIOGPU_WIN7
++static UINT GdiFormatBytesPerPixel(D3DDDIFORMAT fmt)
++{
++    switch (fmt)
++    {
++        case D3DDDIFMT_A8:
++        case D3DDDIFMT_L8:
++        case D3DDDIFMT_P8:
++            return 1;
++        case D3DDDIFMT_R5G6B5:
++        case D3DDDIFMT_X1R5G5B5:
++        case D3DDDIFMT_A1R5G5B5:
++        case D3DDDIFMT_A4R4G4B4:
++            return 2;
++        case D3DDDIFMT_R8G8B8:
++            return 3;
++        default:
++            return 4;
++    }
++}
++
++static void GdiComputeSurfaceLayout(const D3DKMDT_GDISURFACEDATA *gdi,
++                                    UINT *pWidth,
++                                    UINT *pHeight,
++                                    UINT *pBpp,
++                                    UINT *pPitch)
++{
++    UINT w, h, bpp, pitch;
++    if (gdi->Type == D3DKMDT_GDISURFACE_LOOKUPTABLE)
++    {
++        w = (gdi->Width >= 512) ? gdi->Width : 512;
++        h = (gdi->Height >= 16) ? gdi->Height : 16;
++        bpp = 1;
++        pitch = (w + 3u) & ~3u;
++    }
++    else
++    {
++        w = gdi->Width ? gdi->Width : 1;
++        h = gdi->Height ? gdi->Height : 1;
++        bpp = GdiFormatBytesPerPixel(gdi->Format);
++        pitch = ((w * bpp) + 3u) & ~3u;
++    }
++    *pWidth = w;
++    *pHeight = h;
++    *pBpp = bpp;
++    *pPitch = pitch;
++}
++#endif
++
+ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pStandardAllocation)
+ {
+     PAGED_CODE();
+@@ -893,6 +995,27 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
  
      if (!pStandardAllocation->pResourcePrivateDriverData || !pStandardAllocation->pAllocationPrivateDriverData)
      {
@@ -1284,111 +1495,96 @@ index 07a395e..16a2937 100644
 +            pStandardAllocation->pCreateStagingSurfaceData->Pitch =
 +                pStandardAllocation->pCreateStagingSurfaceData->Width * 4;
 +        }
++        else if (pStandardAllocation->StandardAllocationType == D3DKMDT_STANDARDALLOCATION_GDISURFACE &&
++                 pStandardAllocation->pCreateGdiSurfaceData)
++        {
++            UINT w, h, bpp, pitch;
++            GdiComputeSurfaceLayout(pStandardAllocation->pCreateGdiSurfaceData, &w, &h, &bpp, &pitch);
++            pStandardAllocation->pCreateGdiSurfaceData->Pitch = pitch;
++        }
 +#endif
          pStandardAllocation->ResourcePrivateDriverDataSize = sizeof(VIOGPU_CREATE_RESOURCE_EXCHANGE);
          // EX carries the trailing lookup cookie written below.  The size is
          // UMD-facing ABI and must match the paired user-mode driver.
-@@ -1021,23 +1057,85 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -996,6 +1119,49 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
+                 return STATUS_SUCCESS;
+             }
+ 
++#ifdef VIOGPU_WIN7
++        case D3DKMDT_STANDARDALLOCATION_GDISURFACE:
++            {
++                D3DKMDT_GDISURFACEDATA *surfaceData = pStandardAllocation->pCreateGdiSurfaceData;
++                if (!surfaceData)
++                {
++                    return STATUS_INVALID_PARAMETER;
++                }
++                UINT w, h, bpp, pitch;
++                GdiComputeSurfaceLayout(surfaceData, &w, &h, &bpp, &pitch);
++
++                allocationExchange->Options3D.width = w;
++                allocationExchange->Options3D.height = h;
++                allocationExchange->Options3D.format = (bpp == 4) ? ColorFormat(surfaceData->Format)
++                                                                  : VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
++                ULONGLONG sz = (ULONGLONG)pitch * (ULONGLONG)h;
++                if (sz < PAGE_SIZE)
++                {
++                    sz = PAGE_SIZE;
++                }
++                allocationExchange->Size = (sz + (PAGE_SIZE - 1)) & ~((ULONGLONG)PAGE_SIZE - 1);
++                allocationExchange->Options3D.flags |=
++                    (((ULONG)surfaceData->Type & 0xFu) << VIOGPU_3D_FLAG_GDI_TYPE_SHIFT) |
++                    (((ULONG)bpp & 0x7u) << VIOGPU_3D_FLAG_GDI_BPP_SHIFT);
++                if (surfaceData->Type == D3DKMDT_GDISURFACE_TEXTURE ||
++                    surfaceData->Type == D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE)
++                {
++                    allocationExchange->Options3D.bind |= VIRGL_BIND_SHARED;
++                    allocationExchange->Options3D.flags |= VIRGL_RESOURCE_FLAG_MAP_COHERENT;
++                }
++                surfaceData->Pitch = pitch;
++
++                static LONG s_gdiStdLogs = 0;
++                if (InterlockedIncrement(&s_gdiStdLogs) <= 20)
++                {
++                    VioGpuComLog("[viogpu3d] GDISURFACE type=%u %ux%u fmt=%u bpp=%u pitch=%u sz=%llu\n",
++                                 (UINT)surfaceData->Type, w, h, (UINT)surfaceData->Format,
++                                 bpp, pitch, allocationExchange->Size);
++                }
++                return STATUS_SUCCESS;
++            }
++#endif
++
+         default:
+             {
+                 DbgPrint(TRACE_LEVEL_FATAL, ("<--- Unknown standard allocation type \n"));
+@@ -1021,7 +1187,6 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
  
      DXGK_ALLOCATIONINFO *allocationInfo = pCreateAllocation->pAllocationInfo;
  
 -
--    if (max(allocationInfo->PrivateDriverDataSize, pCreateAllocation->PrivateDriverDataSize) <
--        sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE))
--    {
--        DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s private driver data is too small (%d and %d < %zu)\n",
--                                     __FUNCTION__,
--                                     allocationInfo->PrivateDriverDataSize,
--                                     pCreateAllocation->PrivateDriverDataSize,
--                                     sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE)));
--        return STATUS_INVALID_PARAMETER;
-+    VIOGPU_CREATE_ALLOCATION_EXCHANGE syntheticExchange;
-+    VIOGPU_CREATE_ALLOCATION_EXCHANGE *resourceExchange = NULL;
-+    // Set when the runtime created this allocation itself (no UMD exchange):
-+    // that is the desktop primary, which must be reported as such.
-+    bool isSynthetic = false;
-+    UINT syntheticWidth = 0, syntheticHeight = 0;
-+
-+    // A real UMD exchange always arrives with a non-zero size from the caller.
-+    // For a runtime-created allocation dxgkrnl still hands the KMD a scratch
-+    // private-data buffer (204 bytes observed) pointing at uninitialised memory,
-+    // so testing the allocation-info size alone made the driver parse garbage --
-+    // it read a bogus SHARED exchange (type=3) and reported success for an
-+    // allocation that was never described, which dxgkrnl then rejected as
-+    // E_INVALIDARG while the UMD saw a NULL hAllocation.
-+    if (pCreateAllocation->PrivateDriverDataSize > 0 &&
-+        max(allocationInfo->PrivateDriverDataSize, pCreateAllocation->PrivateDriverDataSize) >=
-+            sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE))
-+    {
-+        resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)allocationInfo->pPrivateDriverData;
-+
-+        if (pCreateAllocation->PrivateDriverDataSize > allocationInfo->PrivateDriverDataSize)
-+        {
-+            resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)pCreateAllocation->pPrivateDriverData;
-+        }
+     if (max(allocationInfo->PrivateDriverDataSize, pCreateAllocation->PrivateDriverDataSize) <
+         sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE))
+     {
+@@ -1030,11 +1195,17 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+                                      allocationInfo->PrivateDriverDataSize,
+                                      pCreateAllocation->PrivateDriverDataSize,
+                                      sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE)));
++#ifdef VIOGPU_WIN7
++        VioGpuComLog("[viogpu3d] CreateAllocation REJECT priv small: allocPriv=%u resPriv=%u need=%u\n",
++                     allocationInfo->PrivateDriverDataSize,
++                     pCreateAllocation->PrivateDriverDataSize,
++                     (unsigned)sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE));
++#endif
+         return STATUS_INVALID_PARAMETER;
      }
-+    else
-+    {
-+        // A runtime-created allocation carries no UMD exchange.  dxgkrnl creates
-+        // the desktop primary this way: the geometry is the committed VidPn
-+        // source mode, not UMD private data, so build the exchange here and back
-+        // the allocation with a blob the scanout can bind.  Rejecting it (the
-+        // old behaviour) surfaced to the UMD as E_INVALIDARG and stopped DWM
-+        // from ever getting a primary.
-+        CURRENT_MODE mode;
-+        adapter->vidpn.GetCurrentMode(0, &mode);
  
 -    VIOGPU_CREATE_ALLOCATION_EXCHANGE *resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)allocationInfo->pPrivateDriverData;
-+        UINT width = mode.SrcModeWidth ? mode.SrcModeWidth : mode.DispInfo.Width;
-+        UINT height = mode.SrcModeHeight ? mode.SrcModeHeight : mode.DispInfo.Height;
- 
--    if (pCreateAllocation->PrivateDriverDataSize > allocationInfo->PrivateDriverDataSize)
--    {
--        resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)pCreateAllocation->pPrivateDriverData;
-+        if (width == 0 || height == 0)
-+        {
-+            DbgPrint(TRACE_LEVEL_ERROR,
-+                     ("<--- %s data-less allocation but no committed mode (w=%u h=%u)\n",
-+                      __FUNCTION__, width, height));
-+            return STATUS_INVALID_PARAMETER;
-+        }
-+
-+        memset(&syntheticExchange, 0, sizeof(syntheticExchange));
-+        syntheticExchange.Type = VIOGPU_RESOURCE_TYPE_BLOB;
-+        syntheticExchange.Size = (ULONGLONG)width * height * 4;
-+        syntheticExchange.OptionsBlob.blob_mem = VIOGPU_BLOB_MEM_HOST3D;
-+        syntheticExchange.OptionsBlob.blob_flags = VIOGPU_BLOB_FLAG_USE_SHAREABLE;
-+        resourceExchange = &syntheticExchange;
-+        isSynthetic = true;
-+        syntheticWidth = width;
-+        syntheticHeight = height;
-+
-+        // Publish the exchange we synthesised in the private-data buffer dxgkrnl
-+        // handed us: it round-trips that block to the UMD and to OpenAllocation,
-+        // and leaves the size at 0 (i.e. "nothing described") otherwise.
-+        if (allocationInfo->pPrivateDriverData != NULL &&
-+            allocationInfo->PrivateDriverDataSize > 0)
-+        {
-+            UINT cb = allocationInfo->PrivateDriverDataSize;
-+            if (cb > sizeof(syntheticExchange))
-+            {
-+                cb = sizeof(syntheticExchange);
-+            }
-+            RtlCopyMemory(allocationInfo->pPrivateDriverData, &syntheticExchange, cb);
-+            allocationInfo->PrivateDriverDataSize = cb;
-+        }
-+
-+        // dxgkrnl sizes the allocation from this field, so fill it (and the
-+        // pitch) before the allocation object is built.
-+        allocationInfo->Size = syntheticExchange.Size;
-+
-+        DbgPrint(TRACE_LEVEL_ERROR,
-+                 ("<--- %s primary allocation without private data: blob %ux%u size=%Iu\n",
-+                  __FUNCTION__, width, height, syntheticExchange.Size));
-     }
- 
-     VioGpuAllocation *allocation = NULL;
-@@ -1133,7 +1231,9 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+-
++    VIOGPU_CREATE_ALLOCATION_EXCHANGE *resourceExchange =
++        (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)allocationInfo->pPrivateDriverData;
+     if (pCreateAllocation->PrivateDriverDataSize > allocationInfo->PrivateDriverDataSize)
+     {
+         resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)pCreateAllocation->pPrivateDriverData;
+@@ -1133,7 +1304,9 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
      allocationInfo->Flags.Value = 0;
      allocationInfo->MaximumRenamingListLength = 0;
      allocationInfo->pAllocationUsageHint = NULL;
@@ -1398,30 +1594,73 @@ index 07a395e..16a2937 100644
  
      allocationInfo->PreferredSegment.Value = 0;
      // Every [out] field must be written: the type-specific blocks below only
-@@ -1149,36 +1249,52 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1149,36 +1322,95 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                                             allocationInfo->Size,
                                             resourceExchange->Options3D.width,
                                             resourceExchange->Options3D.height));
 +#ifdef VIOGPU_WIN7
-+            allocationInfo->EvictionSegmentSet = 0;
-+            if (adapter->HasShmem())
 +            {
-+                // WDDM 1.1 (Win7): Segment 1 is CpuVisible=FALSE aperture, which
-+                // fails D3DKMTLock on SHADOWSURFACE and cannot pin SHAREDPRIMARYSURFACE.
-+                // Place all standard 3D surfaces in CPU-visible memory Segment 2.
-+                allocationInfo->PreferredSegment.SegmentId0 = 2;
-+                allocationInfo->PreferredSegment.Direction0 = 0;
-+                allocationInfo->Flags.CpuVisible = TRUE;
-+                allocationInfo->SupportedReadSegmentSet = 0b10;
-+                allocationInfo->SupportedWriteSegmentSet = 0b10;
-+            }
-+            else
-+            {
-+                allocationInfo->PreferredSegment.SegmentId0 = 1;
-+                allocationInfo->PreferredSegment.Direction0 = 0;
-+                allocationInfo->Flags.CpuVisible = TRUE;
-+                allocationInfo->SupportedReadSegmentSet = 0b1;
-+                allocationInfo->SupportedWriteSegmentSet = 0b1;
++                const UCHAR gdiType = allocation->GetGdiSurfaceType();
++                const BOOLEAN isSharedNonPri =
++                    (resourceExchange->Options3D.flags & VIOGPU_3D_FLAG_SHARED_NONPRI) != 0;
++                allocationInfo->EvictionSegmentSet = 0;
++                if (gdiType == D3DKMDT_GDISURFACE_EXISTINGSYSMEM)
++                {
++                    // Existing system memory bitmap: map straight into Aperture Segment 1.
++                    allocationInfo->PreferredSegment.SegmentId0 = 1;
++                    allocationInfo->PreferredSegment.Direction0 = 0;
++                    allocationInfo->Flags.CpuVisible = FALSE;
++                    allocationInfo->Flags.ExistingSysMem = TRUE;
++                    allocationInfo->SupportedReadSegmentSet = 0b1;
++                    allocationInfo->SupportedWriteSegmentSet = 0b1;
++                }
++                else if (gdiType == D3DKMDT_GDISURFACE_TEXTURE || isSharedNonPri)
++                {
++                    // Shared non-primary 3D/GDI texture: Win7 dxgmms1.sys rejects
++                    // CpuVisible=TRUE on non-aperture Segment 2 for CreateShared.
++                    // Aperture Segment 1 backs it with locked system pages (m_pMDL)
++                    // attached to the host 3D resource via MapApertureSegment.
++                    allocationInfo->PreferredSegment.SegmentId0 = 1;
++                    allocationInfo->PreferredSegment.Direction0 = 0;
++                    allocationInfo->Flags.CpuVisible = FALSE;
++                    allocationInfo->SupportedReadSegmentSet = 0b1;
++                    allocationInfo->SupportedWriteSegmentSet = 0b1;
++                }
++                else if (gdiType == D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE ||
++                         gdiType == D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE ||
++                         gdiType == D3DKMDT_GDISURFACE_STAGING ||
++                         gdiType == D3DKMDT_GDISURFACE_LOOKUPTABLE)
++                {
++                    // WDDM 1.1 GDI staging / lookup / CPU-visible texture surfaces must
++                    // live in cache-coherent Aperture Segment 1 (real guest system RAM
++                    // backed by m_pMDL), NOT Segment 2 (PCI BAR 4 shmem is unmapped
++                    // unless backed by a host blob).
++                    allocationInfo->PreferredSegment.SegmentId0 = 1;
++                    allocationInfo->PreferredSegment.Direction0 = 0;
++                    allocationInfo->Flags.CpuVisible = TRUE;
++                    allocationInfo->Flags.Cached = TRUE;
++                    allocationInfo->SupportedReadSegmentSet = 0b1;
++                    allocationInfo->SupportedWriteSegmentSet = 0b1;
++                }
++                else if (adapter->HasShmem())
++                {
++                    // WDDM 1.1 (Win7): Segment 1 is CpuVisible=FALSE aperture, which
++                    // fails D3DKMTLock on SHADOWSURFACE and cannot pin SHAREDPRIMARYSURFACE.
++                    // Place standard CPU-visible 3D/GDI staging surfaces in Segment 2.
++                    allocationInfo->PreferredSegment.SegmentId0 = 2;
++                    allocationInfo->PreferredSegment.Direction0 = 0;
++                    allocationInfo->Flags.CpuVisible = TRUE;
++                    allocationInfo->SupportedReadSegmentSet = 0b10;
++                    allocationInfo->SupportedWriteSegmentSet = 0b10;
++                }
++                else
++                {
++                    allocationInfo->PreferredSegment.SegmentId0 = 1;
++                    allocationInfo->PreferredSegment.Direction0 = 0;
++                    allocationInfo->Flags.CpuVisible = TRUE;
++                    allocationInfo->SupportedReadSegmentSet = 0b1;
++                    allocationInfo->SupportedWriteSegmentSet = 0b1;
++                }
 +            }
 +#else
              allocationInfo->EvictionSegmentSet = 1; // don't use apperture for eviction
@@ -1465,50 +1704,67 @@ index 07a395e..16a2937 100644
              if (allocation->IsGuestBlob())
              {
                  //allocationInfo->EvictionSegmentSet = 0b01; // don't use apperture for eviction
-@@ -1210,6 +1326,30 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
-                 allocationInfo->SupportedReadSegmentSet = 0b10;
-                 allocationInfo->SupportedWriteSegmentSet = 0b10;
-             }
-+            if (isSynthetic)
-+            {
-+                // Runtime-created desktop primary: Win7 dxgkrnl accepts a plain
-+                // CPU-visible segment-2 allocation (align=0, pitch=0, ev=0,
-+                // rd/wr=0b10).  16 KB alignment, pitched size, segment 1, or
-+                // PermanentSysMem cause dxgkrnl to reject it with E_INVALIDARG.
-+                allocationInfo->Alignment = 0;
-+                allocationInfo->PitchAlignedSize = 0;
-+                allocationInfo->EvictionSegmentSet = 0;
-+                allocationInfo->PreferredSegment.SegmentId0 = 2;
-+                allocationInfo->PreferredSegment.Direction0 = 0;
-+                allocationInfo->Flags.Value = 0;
-+                allocationInfo->Flags.CpuVisible = TRUE;
-+                allocationInfo->SupportedReadSegmentSet = 0b10;
-+                allocationInfo->SupportedWriteSegmentSet = 0b10;
-+#ifdef VIOGPU_WIN7
-+                VioGpuComLog("[viogpu3d] SYN %ux%u size=%u seg=%u flags=0x%x\n",
-+                             syntheticWidth,
-+                             syntheticHeight,
-+                             (unsigned)allocationInfo->Size,
-+                             (unsigned)allocationInfo->PreferredSegment.SegmentId0,
-+                             (unsigned)allocationInfo->Flags.Value);
-+#endif
-+            }
-             break;
-         case VIOGPU_RESOURCE_TYPE_IMPORT:
-             DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s import res_id=%d size=%lld\n",
-@@ -1239,7 +1379,11 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1239,6 +1471,51 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                                             resourceExchange->OptionsShared.width,
                                             resourceExchange->OptionsShared.height,
                                             resourceExchange->OptionsShared.primary));
 +#ifdef VIOGPU_WIN7
 +            allocationInfo->EvictionSegmentSet = 0;
++            if (resourceExchange->OptionsShared.primary && adapter->HasShmem())
++            {
++                // WDDM 1.1 (Win7): Scanout primaries reside in CPU-visible Segment 2
++                // (non-CacheCoherent, so Flags.Cached stays FALSE) so they can be
++                // pinned and scanned out cleanly.
++                allocationInfo->PreferredSegment.SegmentId0 = 2;
++                allocationInfo->PreferredSegment.Direction0 = 0;
++                allocationInfo->Flags.CpuVisible = TRUE;
++                allocationInfo->SupportedReadSegmentSet = 0b10;
++                allocationInfo->SupportedWriteSegmentSet = 0b10;
++            }
++            else
++            {
++                // Win7 dxgmms1.sys (VIDMM_GLOBAL::CreateOneAllocation) rejects
++                // non-primary shared allocations (bit 29) if Flags.CpuVisible=TRUE
++                // and any read/write segment is non-aperture (STATUS_INVALID_PARAMETER /
++                // 0x80070057). Host-dmabuf non-primary shared surfaces and windowed
++                // backbuffers are never CPU-locked via D3DKMTLock, so place them in
++                // aperture Segment 1 with CpuVisible=FALSE (matches upstream WDDM 2.x
++                // segment placement and avoids wasting shmem BAR space).
++                allocationInfo->PreferredSegment.SegmentId0 = 1;
++                allocationInfo->PreferredSegment.Direction0 = 0;
++                allocationInfo->Flags.CpuVisible = FALSE;
++                allocationInfo->SupportedReadSegmentSet = 0b1;
++                allocationInfo->SupportedWriteSegmentSet = 0b1;
++            }
++            {
++                static LONG s_sharedLogCount = 0;
++                if (InterlockedIncrement(&s_sharedLogCount) <= 20)
++                {
++                    VioGpuComLog("[viogpu3d] SHARED res=%u blob=0x%llx %ux%u pri=%u seg=%u cpu=%u sz=%u fl=0x%x\n",
++                                 allocation->GetId(),
++                                 resourceExchange->OptionsShared.blob_id,
++                                 resourceExchange->OptionsShared.width,
++                                 resourceExchange->OptionsShared.height,
++                                 resourceExchange->OptionsShared.primary,
++                                 (unsigned)allocationInfo->PreferredSegment.SegmentId0,
++                                 (unsigned)allocationInfo->Flags.CpuVisible,
++                                 (unsigned)allocationInfo->Size,
++                                 pCreateAllocation->Flags.Value);
++                }
++            }
 +#else
              allocationInfo->EvictionSegmentSet = 1;
-+#endif
              allocationInfo->PreferredSegment.SegmentId0 = 1;
              allocationInfo->PreferredSegment.Direction0 = 0;
-             allocationInfo->Flags.CpuVisible = TRUE;
-@@ -1509,8 +1653,8 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
+@@ -1254,6 +1531,7 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+             }
+             allocationInfo->SupportedReadSegmentSet = 0b1;
+             allocationInfo->SupportedWriteSegmentSet = 0b1;
++#endif
+             if (resourceExchange->OptionsShared.primary)
+             {
+                 // Promote to the active scanout source as soon as the runtime
+@@ -1509,8 +1787,8 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
                      KmdShmemMapping *node = NULL;
                      if (userVa != NULL)
                      {
@@ -1519,11 +1775,35 @@ index 07a395e..16a2937 100644
                      }
                      if (node != NULL)
                      {
+@@ -1589,6 +1867,7 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
+     else
+     {
+         resInfo->IsBlob = FALSE;
++        resInfo->IsCreated = (m_Id != 0) ? TRUE : FALSE;
+     }
+ 
+     return STATUS_SUCCESS;
 diff --git a/viogpu3d/viogpu_allocation.h b/viogpu3d/viogpu_allocation.h
-index 1b3f266..b4747fd 100644
+index 1b3f266..7a7412f 100644
 --- a/viogpu3d/viogpu_allocation.h
 +++ b/viogpu3d/viogpu_allocation.h
-@@ -164,6 +164,9 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
+@@ -155,6 +155,15 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
+         return m_Size;
+     }
+ 
++    inline MDL *GetMdl() const { return m_pMDL; }
++    inline size_t GetPageOffset() const { return m_pageOffset; }
++    inline size_t GetPageCount() const { return m_pageCount; }
++    inline ULONG GetWidth() const { return m_IsBlob ? m_SharedWidth : m_3dOptions.width; }
++    inline ULONG GetHeight() const { return m_IsBlob ? m_SharedHeight : m_3dOptions.height; }
++    inline ULONG GetGdiPitch() const { return m_GdiPitch; }
++    inline UCHAR GetGdiBpp() const { return m_GdiBpp; }
++    inline UCHAR GetGdiSurfaceType() const { return m_GdiSurfaceType; }
++
+     // Translate a 2D resource coordinate to the attached guest backing
+     // layout used by VIRTIO_GPU_CMD_TRANSFER_{TO,FROM}_HOST_3D.  The box
+     // selects pixels in the host resource; offset independently selects the
+@@ -164,6 +173,9 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
      // FALSE => RESOURCE_ATTACH_BACKING was never issued, so the host side of
      // this resource has no pages behind it.
      BOOLEAN AttachBacking(MDL *pMdl, size_t pageCount, size_t pageOffset);
@@ -1533,8 +1813,18 @@ index 1b3f266..b4747fd 100644
      void DetachBacking();
  
      // WDDM2/GpuMmu: capture the allocation's system pages from level-0
+@@ -234,6 +246,9 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
+         } m_Blob;
+     };
+     ULONGLONG m_Size;
++    ULONG m_GdiPitch = 0;
++    UCHAR m_GdiBpp = 4;
++    UCHAR m_GdiSurfaceType = 0;
+ 
+     VioGpuAllocationLockGuard LockGuard() {
+         return VioGpuAllocationLockGuard{this};
 diff --git a/viogpu3d/viogpu_command.cpp b/viogpu3d/viogpu_command.cpp
-index 3a8798f..2b38262 100644
+index 3a8798f..1b57bae 100644
 --- a/viogpu3d/viogpu_command.cpp
 +++ b/viogpu3d/viogpu_command.cpp
 @@ -99,7 +99,13 @@ void VioGpuCommand::PrepareSubmit(const DXGKARG_SUBMITCOMMAND *pSubmitCommand)
@@ -1563,7 +1853,20 @@ index 3a8798f..2b38262 100644
  
      if (m_NullRendering)
      {
-@@ -753,7 +764,14 @@ void VioGpuCommand::NotifyCompletion()
+@@ -302,6 +313,12 @@ void VioGpuCommand::Run()
+ 
+         switch (cmdHdr->type)
+         {
++            case VIOGPU_CMD_GDI_RENDERKM:
++#ifdef VIOGPU_WIN7
++                ExecuteGdiRenderKmStream((PUCHAR)cmdHdr);
++#endif
++                break;
++
+             case VIOGPU_CMD_SUBMIT:
+                 {
+                     PBYTE submitCmd = new (NonPagedPoolNx) BYTE[cmdHdr->size];
+@@ -753,7 +770,14 @@ void VioGpuCommand::NotifyCompletion()
      // ReportDmaCompleted runs the watermark check/advance and the interrupt
      // raise atomically under the interrupt lock, which is what makes them
      // mutually exclusive with the preempt ack.
@@ -1579,7 +1882,763 @@ index 3a8798f..2b38262 100644
      {
          DbgPrint(TRACE_LEVEL_WARNING,
                   ("<---> %s SKIP fence_id=%d (duplicate/regressing or preempt-acked)\n",
-@@ -1051,6 +1069,16 @@ NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
+@@ -1035,6 +1059,755 @@ void VioGpuCommander::PreemptRelease(UINT dropThrough)
+ 
+ PAGED_CODE_SEG_BEGIN
+ 
++#ifdef VIOGPU_WIN7
++namespace {
++
++struct GdiMappedSurf
++{
++    PUCHAR Base;
++    ULONG Width;
++    ULONG Height;
++    ULONG Pitch;
++    UCHAR Bpp;
++    ULONGLONG ByteSize;
++    BOOLEAN IoMapped;
++    BOOLEAN HasOverridePitch;
++    VioGpuAllocation *Alloc;
++};
++
++static BOOLEAN MapGdiSurf(VioGpuAdapter *pAdapter,
++                          VioGpuAllocation **allocs,
++                          UINT allocCount,
++                          UINT allocIndex,
++                          UINT overridePitch,
++                          GdiMappedSurf *out)
++{
++    RtlZeroMemory(out, sizeof(*out));
++    if (!pAdapter || !allocs || allocIndex >= allocCount)
++    {
++        return FALSE;
++    }
++    VioGpuAllocation *alloc = allocs[allocIndex];
++    if (!alloc || alloc->GetSize() == 0)
++    {
++        return FALSE;
++    }
++
++    out->Alloc = alloc;
++    out->Width = alloc->GetWidth();
++    out->Height = alloc->GetHeight();
++    out->Bpp = alloc->GetGdiBpp();
++    if (out->Bpp == 0)
++    {
++        out->Bpp = 4;
++    }
++    out->HasOverridePitch = (overridePitch != 0) ? TRUE : FALSE;
++    out->Pitch = overridePitch ? overridePitch
++                               : (alloc->GetGdiPitch() ? alloc->GetGdiPitch()
++                                                       : (((out->Width * (ULONG)out->Bpp) + 3u) & ~3u));
++    out->ByteSize = alloc->GetSize();
++
++    MDL *mdl = alloc->GetMdl();
++    if (mdl)
++    {
++        PUCHAR va = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority);
++        if (!va)
++        {
++            return FALSE;
++        }
++        out->Base = va + alloc->GetPageOffset() * PAGE_SIZE;
++        out->IoMapped = FALSE;
++        return TRUE;
++    }
++    if (pAdapter->HasShmem() && alloc->m_SegmentAddress.QuadPart >= VioGpuAdapter::SHMEM_GPU_BASE_VA)
++    {
++        ULONGLONG segOff = (ULONGLONG)alloc->m_SegmentAddress.QuadPart - VioGpuAdapter::SHMEM_GPU_BASE_VA;
++        PHYSICAL_ADDRESS pa;
++        pa.QuadPart = pAdapter->GetShmemPA() + segOff;
++        out->Base = (PUCHAR)MmMapIoSpace(pa, (SIZE_T)out->ByteSize, MmNonCached);
++        if (!out->Base)
++        {
++            return FALSE;
++        }
++        out->IoMapped = TRUE;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static void UnmapGdiSurf(GdiMappedSurf *s)
++{
++    if (s && s->IoMapped && s->Base)
++    {
++        MmUnmapIoSpace(s->Base, (SIZE_T)s->ByteSize);
++        s->Base = NULL;
++        s->IoMapped = FALSE;
++    }
++}
++
++static __inline BOOLEAN ClipRectToSurf(const RECT &in, const RECT &bounds, LONG surfW, LONG surfH, RECT *out)
++{
++    LONG l = max(in.left, bounds.left);
++    LONG t = max(in.top, bounds.top);
++    LONG r = min(in.right, bounds.right);
++    LONG b = min(in.bottom, bounds.bottom);
++    if (l < 0) l = 0;
++    if (t < 0) t = 0;
++    if (r > surfW) r = surfW;
++    if (b > surfH) b = surfH;
++    if (l >= r || t >= b)
++    {
++        return FALSE;
++    }
++    out->left = l;
++    out->top = t;
++    out->right = r;
++    out->bottom = b;
++    return TRUE;
++}
++
++static __inline BOOLEAN RowInBounds(const GdiMappedSurf &s, LONG y, LONG xEnd)
++{
++    if (y < 0 || xEnd <= 0) return FALSE;
++    ULONGLONG endByte = (ULONGLONG)(ULONG)y * (ULONGLONG)s.Pitch + (ULONGLONG)(ULONG)xEnd * (ULONGLONG)s.Bpp;
++    return endByte <= s.ByteSize;
++}
++
++struct GdiDirtyEntry
++{
++    VioGpuAllocation *Alloc;
++    RECT Bounds;
++};
++
++static void MarkGdiDirty(GdiDirtyEntry *list, UINT *pCount, UINT maxEntries,
++                         VioGpuAllocation *alloc, const RECT &r)
++{
++    if (!alloc || alloc->GetId() == 0 || r.left >= r.right || r.top >= r.bottom)
++    {
++        return;
++    }
++    for (UINT i = 0; i < *pCount; i++)
++    {
++        if (list[i].Alloc == alloc)
++        {
++            if (r.left < list[i].Bounds.left) list[i].Bounds.left = r.left;
++            if (r.top < list[i].Bounds.top) list[i].Bounds.top = r.top;
++            if (r.right > list[i].Bounds.right) list[i].Bounds.right = r.right;
++            if (r.bottom > list[i].Bounds.bottom) list[i].Bounds.bottom = r.bottom;
++            return;
++        }
++    }
++    if (*pCount < maxEntries)
++    {
++        list[*pCount].Alloc = alloc;
++        list[*pCount].Bounds = r;
++        (*pCount)++;
++    }
++}
++
++static __inline UCHAR ClampU8(INT v)
++{
++    if (v < 0) return 0;
++    if (v > 255) return 255;
++    return (UCHAR)v;
++}
++
++} // namespace
++
++void VioGpuCommand::ExecuteGdiRenderKmStream(PUCHAR batchStart)
++{
++    PAGED_CODE();
++    if (!m_pAdapter || !m_allocations || m_allocationsLength == 0 || !batchStart || !m_pEnd)
++    {
++        return;
++    }
++
++    PUCHAR end = (PUCHAR)m_pEnd;
++    GdiDirtyEntry dirty[16];
++    UINT nDirty = 0;
++
++    PUCHAR cur = batchStart;
++    while (cur + sizeof(VIOGPU_COMMAND_HDR) <= end)
++    {
++        const VIOGPU_COMMAND_HDR *hdr = (const VIOGPU_COMMAND_HDR *)cur;
++        if (hdr->type != VIOGPU_CMD_GDI_RENDERKM)
++        {
++            break;
++        }
++        cur += sizeof(VIOGPU_COMMAND_HDR);
++        if (hdr->size > (SIZE_T)(end - cur))
++        {
++            cur = end;
++            break;
++        }
++        PUCHAR body = cur;
++        cur += hdr->size;
++
++        if (hdr->size < sizeof(VIOGPU_GDI_KM_PACKET))
++        {
++            continue;
++        }
++        const VIOGPU_GDI_KM_PACKET *pkt = (const VIOGPU_GDI_KM_PACKET *)body;
++        const UINT nRects = pkt->NumSubRects;
++        if (nRects == 0 || sizeof(VIOGPU_GDI_KM_PACKET) + (SIZE_T)nRects * sizeof(RECT) > hdr->size)
++        {
++            continue;
++        }
++        const RECT *subRects = (const RECT *)(pkt + 1);
++        const DXGK_RENDERKM_COMMAND &cmd = pkt->Cmd;
++
++        switch (cmd.OpCode)
++        {
++            case DXGK_GDIOP_COLORFILL:
++                {
++                    const DXGK_GDIARG_COLORFILL &cf = cmd.Command.ColorFill;
++                    GdiMappedSurf dst;
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, cf.DstAllocationIndex, 0, &dst))
++                    {
++                        break;
++                    }
++                    for (UINT ri = 0; ri < nRects; ri++)
++                    {
++                        RECT r;
++                        if (!ClipRectToSurf(subRects[ri], cf.DstRect, (LONG)dst.Width, (LONG)dst.Height, &r))
++                        {
++                            continue;
++                        }
++                        if (dst.Bpp == 4)
++                        {
++                            for (LONG y = r.top; y < r.bottom; y++)
++                            {
++                                if (!RowInBounds(dst, y, r.right)) break;
++                                ULONG *row = (ULONG *)(dst.Base + (ULONGLONG)y * dst.Pitch);
++                                switch (cf.Rop)
++                                {
++                                    case DXGK_GDIROPCF_PATCOPY:
++                                        for (LONG x = r.left; x < r.right; x++) row[x] = cf.Color;
++                                        break;
++                                    case DXGK_GDIROPCF_PATINVERT:
++                                        for (LONG x = r.left; x < r.right; x++) row[x] ^= cf.Color;
++                                        break;
++                                    case DXGK_GDIROPCF_PDXN:
++                                        for (LONG x = r.left; x < r.right; x++) row[x] = ~(row[x] ^ cf.Color);
++                                        break;
++                                    case DXGK_GDIROPCF_DSTINVERT:
++                                        for (LONG x = r.left; x < r.right; x++) row[x] = ~row[x];
++                                        break;
++                                    case DXGK_GDIROPCF_PATAND:
++                                        for (LONG x = r.left; x < r.right; x++) row[x] &= cf.Color;
++                                        break;
++                                    case DXGK_GDIROPCF_PATOR:
++                                        for (LONG x = r.left; x < r.right; x++) row[x] |= cf.Color;
++                                        break;
++                                    default:
++                                        for (LONG x = r.left; x < r.right; x++) row[x] = cf.Color;
++                                        break;
++                                }
++                            }
++                        }
++                        else if (dst.Bpp == 1)
++                        {
++                            UCHAR c8 = (UCHAR)(cf.Color & 0xFF);
++                            for (LONG y = r.top; y < r.bottom; y++)
++                            {
++                                if (!RowInBounds(dst, y, r.right)) break;
++                                RtlFillMemory(dst.Base + (ULONGLONG)y * dst.Pitch + r.left,
++                                              (SIZE_T)(r.right - r.left), c8);
++                            }
++                        }
++                        MarkGdiDirty(dirty, &nDirty, RTL_NUMBER_OF(dirty), dst.Alloc, r);
++                    }
++                    UnmapGdiSurf(&dst);
++                    break;
++                }
++
++            case DXGK_GDIOP_BITBLT:
++                {
++                    const DXGK_GDIARG_BITBLT &blt = cmd.Command.BitBlt;
++                    GdiMappedSurf src, dst;
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, blt.SrcAllocationIndex, blt.SrcPitch, &src))
++                    {
++                        break;
++                    }
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, blt.DstAllocationIndex, blt.DstPitch, &dst))
++                    {
++                        UnmapGdiSurf(&src);
++                        break;
++                    }
++                    const LONG dx = blt.SrcRect.left - blt.DstRect.left;
++                    const LONG dy = blt.SrcRect.top - blt.DstRect.top;
++                    const LONG dstClipW = dst.HasOverridePitch ? MAXLONG : (LONG)dst.Width;
++                    const LONG dstClipH = dst.HasOverridePitch ? MAXLONG : (LONG)dst.Height;
++                    for (UINT ri = 0; ri < nRects; ri++)
++                    {
++                        RECT r;
++                        if (!ClipRectToSurf(subRects[ri], blt.DstRect, dstClipW, dstClipH, &r))
++                        {
++                            continue;
++                        }
++                        if (r.left + dx < 0) r.left = -dx;
++                        if (r.top + dy < 0) r.top = -dy;
++                        if (!src.HasOverridePitch)
++                        {
++                            if (r.right + dx > (LONG)src.Width) r.right = (LONG)src.Width - dx;
++                            if (r.bottom + dy > (LONG)src.Height) r.bottom = (LONG)src.Height - dy;
++                        }
++                        if (r.left >= r.right || r.top >= r.bottom)
++                        {
++                            continue;
++                        }
++                        if (src.Bpp == 4 && dst.Bpp == 4)
++                        {
++                            for (LONG y = r.top; y < r.bottom; y++)
++                            {
++                                LONG sy = y + dy;
++                                if (!RowInBounds(dst, y, r.right) || !RowInBounds(src, sy, r.right + dx))
++                                {
++                                    break;
++                                }
++                                ULONG *dRow = (ULONG *)(dst.Base + (ULONGLONG)y * dst.Pitch);
++                                const ULONG *sRow = (const ULONG *)(src.Base + (ULONGLONG)sy * src.Pitch);
++                                if (blt.Rop == DXGK_GDIROP_SRCCOPY)
++                                {
++                                    RtlCopyMemory(dRow + r.left, sRow + (r.left + dx),
++                                                  (SIZE_T)(r.right - r.left) * 4);
++                                }
++                                else if (blt.Rop == DXGK_GDIROP_SRCINVERT)
++                                {
++                                    for (LONG x = r.left; x < r.right; x++) dRow[x] ^= sRow[x + dx];
++                                }
++                                else if (blt.Rop == DXGK_GDIROP_SRCAND)
++                                {
++                                    for (LONG x = r.left; x < r.right; x++) dRow[x] &= sRow[x + dx];
++                                }
++                                else if (blt.Rop == DXGK_GDIROP_SRCOR)
++                                {
++                                    for (LONG x = r.left; x < r.right; x++) dRow[x] |= sRow[x + dx];
++                                }
++                                else
++                                {
++                                    RtlCopyMemory(dRow + r.left, sRow + (r.left + dx),
++                                                  (SIZE_T)(r.right - r.left) * 4);
++                                }
++                            }
++                        }
++                        else if (src.Bpp == dst.Bpp)
++                        {
++                            for (LONG y = r.top; y < r.bottom; y++)
++                            {
++                                LONG sy = y + dy;
++                                if (!RowInBounds(dst, y, r.right) || !RowInBounds(src, sy, r.right + dx))
++                                {
++                                    break;
++                                }
++                                RtlCopyMemory(dst.Base + (ULONGLONG)y * dst.Pitch + (ULONGLONG)r.left * dst.Bpp,
++                                              src.Base + (ULONGLONG)sy * src.Pitch + (ULONGLONG)(r.left + dx) * src.Bpp,
++                                              (SIZE_T)(r.right - r.left) * dst.Bpp);
++                            }
++                        }
++                        MarkGdiDirty(dirty, &nDirty, RTL_NUMBER_OF(dirty), dst.Alloc, r);
++                    }
++                    UnmapGdiSurf(&dst);
++                    UnmapGdiSurf(&src);
++                    break;
++                }
++
++            case DXGK_GDIOP_ALPHABLEND:
++                {
++                    const DXGK_GDIARG_ALPHABLEND &ab = cmd.Command.AlphaBlend;
++                    GdiMappedSurf src, dst;
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, ab.SrcAllocationIndex, ab.SrcPitch, &src))
++                    {
++                        break;
++                    }
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, ab.DstAllocationIndex, 0, &dst))
++                    {
++                        UnmapGdiSurf(&src);
++                        break;
++                    }
++                    const LONG srcW = ab.SrcRect.right - ab.SrcRect.left;
++                    const LONG srcH = ab.SrcRect.bottom - ab.SrcRect.top;
++                    const LONG dstW = ab.DstRect.right - ab.DstRect.left;
++                    const LONG dstH = ab.DstRect.bottom - ab.DstRect.top;
++                    if (srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 && src.Bpp == 4 && dst.Bpp == 4)
++                    {
++                        const UINT sca = ab.SourceConstantAlpha;
++                        const BOOLEAN hasAlpha = ab.SourceHasAlpha;
++                        LONG srcXLimit = src.HasOverridePitch ? max(ab.SrcRect.left, ab.SrcRect.right) : (LONG)src.Width;
++                        if (srcXLimit <= 0) srcXLimit = 1;
++                        for (UINT ri = 0; ri < nRects; ri++)
++                        {
++                            RECT r;
++                            if (!ClipRectToSurf(subRects[ri], ab.DstRect, (LONG)dst.Width, (LONG)dst.Height, &r))
++                            {
++                                continue;
++                            }
++                            for (LONG y = r.top; y < r.bottom; y++)
++                            {
++                                LONG sy = ab.SrcRect.top + (LONG)(((LONGLONG)(y - ab.DstRect.top) * srcH) / dstH);
++                                if (sy < 0) sy = 0;
++                                if (!src.HasOverridePitch && sy >= (LONG)src.Height) sy = (LONG)src.Height - 1;
++                                if (!RowInBounds(dst, y, r.right) || !RowInBounds(src, sy, srcXLimit))
++                                {
++                                    continue;
++                                }
++                                ULONG *dRow = (ULONG *)(dst.Base + (ULONGLONG)y * dst.Pitch);
++                                const ULONG *sRow = (const ULONG *)(src.Base + (ULONGLONG)sy * src.Pitch);
++                                for (LONG x = r.left; x < r.right; x++)
++                                {
++                                    LONG sx = ab.SrcRect.left + (LONG)(((LONGLONG)(x - ab.DstRect.left) * srcW) / dstW);
++                                    if (sx < 0) sx = 0;
++                                    if (sx >= srcXLimit) sx = srcXLimit - 1;
++                                    ULONG sp = sRow[sx];
++                                    ULONG dp = dRow[x];
++                                    UINT sb = sp & 0xFF, sg = (sp >> 8) & 0xFF, sr = (sp >> 16) & 0xFF, sa = (sp >> 24) & 0xFF;
++                                    UINT db = dp & 0xFF, dg = (dp >> 8) & 0xFF, dr = (dp >> 16) & 0xFF, da = (dp >> 24) & 0xFF;
++                                    UINT ob, og, orr, oa;
++                                    if (hasAlpha)
++                                    {
++                                        UINT a = (sa * sca + 127u) / 255u;
++                                        UINT inv = 255u - a;
++                                        ob  = ClampU8((INT)((sb * sca + 127u) / 255u + (db * inv + 127u) / 255u));
++                                        og  = ClampU8((INT)((sg * sca + 127u) / 255u + (dg * inv + 127u) / 255u));
++                                        orr = ClampU8((INT)((sr * sca + 127u) / 255u + (dr * inv + 127u) / 255u));
++                                        oa  = ClampU8((INT)(a + (da * inv + 127u) / 255u));
++                                    }
++                                    else
++                                    {
++                                        UINT inv = 255u - sca;
++                                        ob  = (sb * sca + db * inv + 127u) / 255u;
++                                        og  = (sg * sca + dg * inv + 127u) / 255u;
++                                        orr = (sr * sca + dr * inv + 127u) / 255u;
++                                        oa  = da;
++                                    }
++                                    dRow[x] = ob | (og << 8) | (orr << 16) | (oa << 24);
++                                }
++                            }
++                            MarkGdiDirty(dirty, &nDirty, RTL_NUMBER_OF(dirty), dst.Alloc, r);
++                        }
++                    }
++                    UnmapGdiSurf(&dst);
++                    UnmapGdiSurf(&src);
++                    break;
++                }
++
++            case DXGK_GDIOP_STRETCHBLT:
++                {
++                    const DXGK_GDIARG_STRETCHBLT &sb = cmd.Command.StretchBlt;
++                    GdiMappedSurf src, dst;
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, sb.SrcAllocationIndex, sb.SrcPitch, &src))
++                    {
++                        break;
++                    }
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, sb.DstAllocationIndex, 0, &dst))
++                    {
++                        UnmapGdiSurf(&src);
++                        break;
++                    }
++                    const LONG srcW = sb.SrcRect.right - sb.SrcRect.left;
++                    const LONG srcH = sb.SrcRect.bottom - sb.SrcRect.top;
++                    const LONG dstW = sb.DstRect.right - sb.DstRect.left;
++                    const LONG dstH = sb.DstRect.bottom - sb.DstRect.top;
++                    if (srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 && src.Bpp == 4 && dst.Bpp == 4)
++                    {
++                        LONG srcXLimit = src.HasOverridePitch ? max(sb.SrcRect.left, sb.SrcRect.right) : (LONG)src.Width;
++                        if (srcXLimit <= 0) srcXLimit = 1;
++                        for (UINT ri = 0; ri < nRects; ri++)
++                        {
++                            RECT r;
++                            if (!ClipRectToSurf(subRects[ri], sb.DstRect, (LONG)dst.Width, (LONG)dst.Height, &r))
++                            {
++                                continue;
++                            }
++                            for (LONG y = r.top; y < r.bottom; y++)
++                            {
++                                LONG dyOff = sb.MirrorY ? (sb.DstRect.bottom - 1 - y) : (y - sb.DstRect.top);
++                                LONG sy = sb.SrcRect.top + (LONG)(((LONGLONG)dyOff * srcH) / dstH);
++                                if (sy < 0) sy = 0;
++                                if (!src.HasOverridePitch && sy >= (LONG)src.Height) sy = (LONG)src.Height - 1;
++                                if (!RowInBounds(dst, y, r.right) || !RowInBounds(src, sy, srcXLimit))
++                                {
++                                    continue;
++                                }
++                                ULONG *dRow = (ULONG *)(dst.Base + (ULONGLONG)y * dst.Pitch);
++                                const ULONG *sRow = (const ULONG *)(src.Base + (ULONGLONG)sy * src.Pitch);
++                                for (LONG x = r.left; x < r.right; x++)
++                                {
++                                    LONG dxOff = sb.MirrorX ? (sb.DstRect.right - 1 - x) : (x - sb.DstRect.left);
++                                    LONG sx = sb.SrcRect.left + (LONG)(((LONGLONG)dxOff * srcW) / dstW);
++                                    if (sx < 0) sx = 0;
++                                    if (sx >= srcXLimit) sx = srcXLimit - 1;
++                                    dRow[x] = sRow[sx];
++                                }
++                            }
++                            MarkGdiDirty(dirty, &nDirty, RTL_NUMBER_OF(dirty), dst.Alloc, r);
++                        }
++                    }
++                    UnmapGdiSurf(&dst);
++                    UnmapGdiSurf(&src);
++                    break;
++                }
++
++            case DXGK_GDIOP_TRANSPARENTBLT:
++                {
++                    const DXGK_GDIARG_TRANSPARENTBLT &tb = cmd.Command.TransparentBlt;
++                    GdiMappedSurf src, dst;
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, tb.SrcAllocationIndex, tb.SrcPitch, &src))
++                    {
++                        break;
++                    }
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, tb.DstAllocationIndex, 0, &dst))
++                    {
++                        UnmapGdiSurf(&src);
++                        break;
++                    }
++                    const LONG srcW = tb.SrcRect.right - tb.SrcRect.left;
++                    const LONG srcH = tb.SrcRect.bottom - tb.SrcRect.top;
++                    const LONG dstW = tb.DstRect.right - tb.DstRect.left;
++                    const LONG dstH = tb.DstRect.bottom - tb.DstRect.top;
++                    const ULONG keyMask = tb.Flags.HonorAlpha ? 0xFFFFFFFFu : 0x00FFFFFFu;
++                    const ULONG keyVal = tb.Color & keyMask;
++                    if (srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 && src.Bpp == 4 && dst.Bpp == 4)
++                    {
++                        LONG srcXLimit = src.HasOverridePitch ? max(tb.SrcRect.left, tb.SrcRect.right) : (LONG)src.Width;
++                        if (srcXLimit <= 0) srcXLimit = 1;
++                        for (UINT ri = 0; ri < nRects; ri++)
++                        {
++                            RECT r;
++                            if (!ClipRectToSurf(subRects[ri], tb.DstRect, (LONG)dst.Width, (LONG)dst.Height, &r))
++                            {
++                                continue;
++                            }
++                            for (LONG y = r.top; y < r.bottom; y++)
++                            {
++                                LONG sy = tb.SrcRect.top + (LONG)(((LONGLONG)(y - tb.DstRect.top) * srcH) / dstH);
++                                if (sy < 0) sy = 0;
++                                if (!src.HasOverridePitch && sy >= (LONG)src.Height) sy = (LONG)src.Height - 1;
++                                if (!RowInBounds(dst, y, r.right) || !RowInBounds(src, sy, srcXLimit))
++                                {
++                                    continue;
++                                }
++                                ULONG *dRow = (ULONG *)(dst.Base + (ULONGLONG)y * dst.Pitch);
++                                const ULONG *sRow = (const ULONG *)(src.Base + (ULONGLONG)sy * src.Pitch);
++                                for (LONG x = r.left; x < r.right; x++)
++                                {
++                                    LONG sx = tb.SrcRect.left + (LONG)(((LONGLONG)(x - tb.DstRect.left) * srcW) / dstW);
++                                    if (sx < 0) sx = 0;
++                                    if (sx >= srcXLimit) sx = srcXLimit - 1;
++                                    ULONG px = sRow[sx];
++                                    if ((px & keyMask) != keyVal)
++                                    {
++                                        dRow[x] = px;
++                                    }
++                                }
++                            }
++                            MarkGdiDirty(dirty, &nDirty, RTL_NUMBER_OF(dirty), dst.Alloc, r);
++                        }
++                    }
++                    UnmapGdiSurf(&dst);
++                    UnmapGdiSurf(&src);
++                    break;
++                }
++
++            case DXGK_GDIOP_CLEARTYPEBLEND:
++                {
++                    const DXGK_GDIARG_CLEARTYPEBLEND &ct = cmd.Command.ClearTypeBlend;
++                    GdiMappedSurf alpha, dst, gamma;
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, ct.AlphaSurfAllocationIndex, ct.AlphaSurfPitch, &alpha))
++                    {
++                        break;
++                    }
++                    if (!MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, ct.DstAllocationIndex, 0, &dst))
++                    {
++                        UnmapGdiSurf(&alpha);
++                        break;
++                    }
++                    BOOLEAN hasGamma = FALSE;
++                    BOOLEAN gammaMapped = FALSE;
++                    const UCHAR *fwd = NULL;
++                    const UCHAR *inv = NULL;
++                    if (ct.Gamma != D3DKM_INVALID_GAMMA_INDEX &&
++                        MapGdiSurf(m_pAdapter, m_allocations, m_allocationsLength, ct.GammaSurfAllocationIndex, 0, &gamma))
++                    {
++                        gammaMapped = TRUE;
++                        ULONGLONG rowOff = (ULONGLONG)ct.Gamma * (ULONGLONG)gamma.Pitch;
++                        if (rowOff + 512u <= gamma.ByteSize)
++                        {
++                            fwd = gamma.Base + rowOff;
++                            inv = fwd + 256;
++                            hasGamma = TRUE;
++                        }
++                    }
++
++                    if (dst.Bpp == 4 && alpha.Bpp == 4)
++                    {
++                        const ULONG fgLin = ct.Color;
++                        const ULONG fgRaw = ct.Color2;
++                        const INT fgR = (INT)((fgLin >> 16) & 0xFF);
++                        const INT fgG = (INT)((fgLin >> 8) & 0xFF);
++                        const INT fgB = (INT)(fgLin & 0xFF);
++                        const INT fg2R = (INT)((fgRaw >> 16) & 0xFF);
++                        const INT fg2G = (INT)((fgRaw >> 8) & 0xFF);
++                        const INT fg2B = (INT)(fgRaw & 0xFF);
++
++                        for (UINT ri = 0; ri < nRects; ri++)
++                        {
++                            RECT r;
++                            if (!ClipRectToSurf(subRects[ri], ct.DstRect, (LONG)dst.Width, (LONG)dst.Height, &r))
++                            {
++                                continue;
++                            }
++                            if (r.left + ct.DstToAlphaOffsetX < 0) r.left = -ct.DstToAlphaOffsetX;
++                            if (r.top + ct.DstToAlphaOffsetY < 0) r.top = -ct.DstToAlphaOffsetY;
++                            if (!alpha.HasOverridePitch)
++                            {
++                                if (r.right + ct.DstToAlphaOffsetX > (LONG)alpha.Width) r.right = (LONG)alpha.Width - ct.DstToAlphaOffsetX;
++                                if (r.bottom + ct.DstToAlphaOffsetY > (LONG)alpha.Height) r.bottom = (LONG)alpha.Height - ct.DstToAlphaOffsetY;
++                            }
++                            if (r.left >= r.right || r.top >= r.bottom)
++                            {
++                                continue;
++                            }
++                            for (LONG y = r.top; y < r.bottom; y++)
++                            {
++                                LONG ay = y + ct.DstToAlphaOffsetY;
++                                if (!RowInBounds(dst, y, r.right) || !RowInBounds(alpha, ay, r.right + ct.DstToAlphaOffsetX))
++                                {
++                                    break;
++                                }
++                                ULONG *dRow = (ULONG *)(dst.Base + (ULONGLONG)y * dst.Pitch);
++                                const ULONG *aRow = (const ULONG *)(alpha.Base + (ULONGLONG)ay * alpha.Pitch);
++                                for (LONG x = r.left; x < r.right; x++)
++                                {
++                                    ULONG ap = aRow[x + ct.DstToAlphaOffsetX];
++                                    if ((ap & 0x00FFFFFFu) == 0)
++                                    {
++                                        continue;
++                                    }
++                                    INT aR = (INT)((ap >> 16) & 0xFF);
++                                    INT aG = (INT)((ap >> 8) & 0xFF);
++                                    INT aB = (INT)(ap & 0xFF);
++                                    ULONG dp = dRow[x];
++                                    INT dR = (INT)((dp >> 16) & 0xFF);
++                                    INT dG = (INT)((dp >> 8) & 0xFF);
++                                    INT dB = (INT)(dp & 0xFF);
++                                    ULONG dA = dp & 0xFF000000u;
++
++                                    UCHAR oR, oG, oB;
++                                    if (hasGamma)
++                                    {
++                                        oR = (aR == 0) ? (UCHAR)dR : ((aR == 255) ? (UCHAR)fg2R : inv[ClampU8(fwd[dR] + ((fgR - (INT)fwd[dR]) * aR + 127) / 255)]);
++                                        oG = (aG == 0) ? (UCHAR)dG : ((aG == 255) ? (UCHAR)fg2G : inv[ClampU8(fwd[dG] + ((fgG - (INT)fwd[dG]) * aG + 127) / 255)]);
++                                        oB = (aB == 0) ? (UCHAR)dB : ((aB == 255) ? (UCHAR)fg2B : inv[ClampU8(fwd[dB] + ((fgB - (INT)fwd[dB]) * aB + 127) / 255)]);
++                                    }
++                                    else
++                                    {
++                                        oR = (UCHAR)(dR + ((fg2R - dR) * aR + 127) / 255);
++                                        oG = (UCHAR)(dG + ((fg2G - dG) * aG + 127) / 255);
++                                        oB = (UCHAR)(dB + ((fg2B - dB) * aB + 127) / 255);
++                                    }
++                                    dRow[x] = (ULONG)oB | ((ULONG)oG << 8) | ((ULONG)oR << 16) | dA;
++                                }
++                            }
++                            MarkGdiDirty(dirty, &nDirty, RTL_NUMBER_OF(dirty), dst.Alloc, r);
++                        }
++                    }
++                    if (gammaMapped)
++                    {
++                        UnmapGdiSurf(&gamma);
++                    }
++                    UnmapGdiSurf(&dst);
++                    UnmapGdiSurf(&alpha);
++                    break;
++                }
++
++            default:
++                break;
++        }
++    }
++
++    m_pCommand = (char *)cur;
++
++    // Emit VIOGPU_CMD_TRANSFER_TO_HOST for each modified host-backed GDI texture
++    // and replace the remaining command stream so Run() dispatches them via
++    // ctrlQueue.TransferHostCmd before completing the submission fence.
++    const SIZE_T xferBytes = sizeof(VIOGPU_COMMAND_HDR) + sizeof(VIOGPU_TRANSFER_CMD);
++    UCHAR xferBuf[16 * (sizeof(VIOGPU_COMMAND_HDR) + sizeof(VIOGPU_TRANSFER_CMD))];
++    SIZE_T xferPos = 0;
++    const UINT xferFlags = (m_pDevice && !m_pDevice->m_Virgl.IsEmpty()) ? VIOGPU_EXECBUF_VIRGL : 0;
++
++    for (UINT i = 0; i < nDirty; i++)
++    {
++        VioGpuAllocation *alloc = dirty[i].Alloc;
++        if (!alloc || alloc->GetId() == 0)
++        {
++            continue;
++        }
++        RECT b = dirty[i].Bounds;
++        if (b.left < 0) b.left = 0;
++        if (b.top < 0) b.top = 0;
++        if (b.right > (LONG)alloc->GetWidth()) b.right = (LONG)alloc->GetWidth();
++        if (b.bottom > (LONG)alloc->GetHeight()) b.bottom = (LONG)alloc->GetHeight();
++        if (b.left >= b.right || b.top >= b.bottom)
++        {
++            continue;
++        }
++        ULONG stride = 0;
++        ULONGLONG off = 0;
++        if (!alloc->GetTransferLayout(b.left, b.top, &stride, &off))
++        {
++            continue;
++        }
++        if (xferPos + xferBytes > sizeof(xferBuf))
++        {
++            break;
++        }
++        VIOGPU_COMMAND_HDR *xh = (VIOGPU_COMMAND_HDR *)(xferBuf + xferPos);
++        xh->type = VIOGPU_CMD_TRANSFER_TO_HOST;
++        xh->size = sizeof(VIOGPU_TRANSFER_CMD);
++        xh->flags = xferFlags;
++        xh->ring_idx = 0;
++        xferPos += sizeof(VIOGPU_COMMAND_HDR);
++
++        VIOGPU_TRANSFER_CMD *xc = (VIOGPU_TRANSFER_CMD *)(xferBuf + xferPos);
++        xc->res_id = alloc->GetId();
++        xc->box.x = b.left;
++        xc->box.y = b.top;
++        xc->box.z = 0;
++        xc->box.width = b.right - b.left;
++        xc->box.height = b.bottom - b.top;
++        xc->box.depth = 1;
++        xc->layer_stride = 0;
++        xc->stride = stride;
++        xc->level = 0;
++        xc->offset = off;
++        xferPos += sizeof(VIOGPU_TRANSFER_CMD);
++    }
++
++    if (xferPos > 0)
++    {
++        SIZE_T tailLen = (SIZE_T)(end - cur);
++        UCHAR *nextBuf = new (NonPagedPoolNx) UCHAR[xferPos + tailLen];
++        if (nextBuf)
++        {
++            RtlCopyMemory(nextBuf, xferBuf, xferPos);
++            if (tailLen > 0)
++            {
++                RtlCopyMemory(nextBuf + xferPos, cur, tailLen);
++            }
++            if (m_privBodyCopy)
++            {
++                delete[] m_privBodyCopy;
++            }
++            m_privBodyCopy = nextBuf;
++            m_privBodySize = xferPos + tailLen;
++            m_pCommand = (char *)nextBuf;
++            m_pEnd = m_pCommand + m_privBodySize;
++        }
++    }
++}
++#endif
++
+ NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
+ {
+     PAGED_CODE();
+@@ -1051,6 +1824,16 @@ NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
          if (allocation)
          {
              allocation->m_SegmentAddress = allocList->PhysicalAddress;
@@ -1596,7 +2655,7 @@ index 3a8798f..2b38262 100644
          }
          if (allocation && allocation->IsBlob())
          {
-@@ -1115,12 +1143,22 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
+@@ -1115,12 +1898,22 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
      // finds nothing and builds a fresh fence-only command.  Resurrecting a
      // command twice would double-insert it into the submit queue (0x139).
      VioGpuCommand *cmd = NULL;
@@ -1622,7 +2681,7 @@ index 3a8798f..2b38262 100644
          InterlockedCompareExchangePointer(&m_pAdapter->m_PagingStampPriv,
                                            NULL,
                                            pSubmitCommand->pDmaBufferPrivateData);
-@@ -1138,7 +1176,11 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
+@@ -1138,7 +1931,11 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
                    __FUNCTION__,
                    pSubmitCommand->SubmissionFenceId));
          m_pAdapter->CompleteFenceWithoutWork(pSubmitCommand->SubmissionFenceId,
@@ -1634,8 +2693,23 @@ index 3a8798f..2b38262 100644
                                               pSubmitCommand->EngineOrdinal);
          return STATUS_SUCCESS;
      }
+diff --git a/viogpu3d/viogpu_command.h b/viogpu3d/viogpu_command.h
+index 5064ea2..370f21f 100644
+--- a/viogpu3d/viogpu_command.h
++++ b/viogpu3d/viogpu_command.h
+@@ -177,6 +177,10 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
+     // exactly once -- when the last outstanding async submission completes.
+     LONG DropPending();
+ 
++#ifdef VIOGPU_WIN7
++    void ExecuteGdiRenderKmStream(PUCHAR batchStart);
++#endif
++
+     char *m_pDmaBuffer;
+     char *m_pCommand;
+     char *m_pEnd;
 diff --git a/viogpu3d/viogpu_device.cpp b/viogpu3d/viogpu_device.cpp
-index 28fe698..d1b71eb 100644
+index 28fe698..afd8e18 100644
 --- a/viogpu3d/viogpu_device.cpp
 +++ b/viogpu3d/viogpu_device.cpp
 @@ -115,6 +115,11 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
@@ -1696,6 +2770,330 @@ index 28fe698..d1b71eb 100644
      if (!NT_SUCCESS(attachStatus))
      {
          m_pAdapter->commander.Unstamp(cmd);
+@@ -675,6 +694,284 @@ NTSTATUS VioGpuDevice::Render(DXGKARG_RENDER *pRender)
+     return STATUS_SUCCESS;
+ };
+ 
++#ifdef VIOGPU_WIN7
++BOOLEAN VioGpuDevice::EnsureVirglAttached(VioGpuDeviceAllocation *devAlloc)
++{
++    PAGED_CODE();
++    if (!devAlloc)
++    {
++        return FALSE;
++    }
++    VioGpuAllocation *alloc = devAlloc->GetAllocation();
++    if (!alloc || alloc->GetId() == 0)
++    {
++        return FALSE;
++    }
++    if (m_Virgl.IsEmpty())
++    {
++        bool has_virgl  = !!(m_pAdapter->m_supportedCapsetIDs & (1llu << VIRTIO_GPU_CAPSET_VIRGL));
++        bool has_virgl2 = !!(m_pAdapter->m_supportedCapsetIDs & (1llu << VIRTIO_GPU_CAPSET_VIRGL2));
++        if (!has_virgl && !has_virgl2)
++        {
++            return FALSE;
++        }
++        VIOGPU_CTX_INIT_REQ virglCtx;
++        RtlZeroMemory(&virglCtx, sizeof(virglCtx));
++        virglCtx.CapsetID = has_virgl2 ? VIRTIO_GPU_CAPSET_VIRGL2 : VIRTIO_GPU_CAPSET_VIRGL;
++        virglCtx.NumRings = 64;
++        RtlCopyMemory(virglCtx.DebugName, "virgl-gdi-km", sizeof("virgl-gdi-km") - 1);
++        m_Virgl.Init(&virglCtx);
++    }
++    if (!devAlloc->m_AttachedToVirgl)
++    {
++        GetCtrlQueue()->CtxResource(true, m_Virgl.GetId(), alloc->GetId());
++        devAlloc->m_AttachedToVirgl = true;
++    }
++    return TRUE;
++}
++
++NTSTATUS VioGpuDevice::RenderKm(DXGKARG_RENDER *pRenderKm)
++{
++    PAGED_CODE();
++    DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s len=%u dma=%u allocs=%u\n",
++                                   __FUNCTION__,
++                                   pRenderKm ? pRenderKm->CommandLength : 0,
++                                   pRenderKm ? pRenderKm->DmaSize : 0,
++                                   pRenderKm ? pRenderKm->AllocationListSize : 0));
++
++    if (!pRenderKm)
++    {
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    if (!pRenderKm->pDmaBuffer)
++    {
++        return STATUS_SUCCESS;
++    }
++
++    // Require a fresh full VIOGPU_DMA_PRIVATE slot so dxgkrnl never packs two
++    // RenderKm calls onto the same private-data mirror/cookie.
++    if (pRenderKm->DmaBufferPrivateDataSize < sizeof(VIOGPU_DMA_PRIVATE))
++    {
++        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
++    }
++
++    VioGpuDmaPrivClaim(pRenderKm->pDmaBufferPrivateData, pRenderKm->DmaBufferPrivateDataSize);
++
++    char *pDmaBufStart = (char *)pRenderKm->pDmaBuffer;
++    unsigned char *dmaBuf = (unsigned char *)pRenderKm->pDmaBuffer;
++    unsigned char *endDmaBuf = dmaBuf + pRenderKm->DmaSize;
++    const unsigned char *cmdBase = (const unsigned char *)pRenderKm->pCommand;
++    UINT offset = pRenderKm->MultipassOffset;
++    NTSTATUS resultStatus = STATUS_SUCCESS;
++
++    if (cmdBase && pRenderKm->CommandLength > 0)
++    {
++        while (offset < pRenderKm->CommandLength)
++        {
++            if (pRenderKm->CommandLength - offset < sizeof(DXGK_RENDERKM_OPERATION) + sizeof(UINT))
++            {
++                break;
++            }
++            const DXGK_RENDERKM_COMMAND *kmCmd = (const DXGK_RENDERKM_COMMAND *)(cmdBase + offset);
++            UINT cmdSize = kmCmd->CommandSize;
++            if (cmdSize < sizeof(DXGK_RENDERKM_OPERATION) + sizeof(UINT) ||
++                cmdSize > pRenderKm->CommandLength - offset)
++            {
++                break;
++            }
++
++            UINT numSubRects = 0;
++            const RECT *pSubRects = NULL;
++            BOOLEAN emit = TRUE;
++            switch (kmCmd->OpCode)
++            {
++                case DXGK_GDIOP_BITBLT:
++                    numSubRects = kmCmd->Command.BitBlt.NumSubRects;
++                    pSubRects = kmCmd->Command.BitBlt.pSubRects;
++                    break;
++                case DXGK_GDIOP_COLORFILL:
++                    numSubRects = kmCmd->Command.ColorFill.NumSubRects;
++                    pSubRects = kmCmd->Command.ColorFill.pSubRects;
++                    break;
++                case DXGK_GDIOP_ALPHABLEND:
++                    numSubRects = kmCmd->Command.AlphaBlend.NumSubRects;
++                    pSubRects = kmCmd->Command.AlphaBlend.pSubRects;
++                    break;
++                case DXGK_GDIOP_STRETCHBLT:
++                    numSubRects = kmCmd->Command.StretchBlt.NumSubRects;
++                    pSubRects = kmCmd->Command.StretchBlt.pSubRects;
++                    break;
++                case DXGK_GDIOP_TRANSPARENTBLT:
++                    numSubRects = kmCmd->Command.TransparentBlt.NumSubRects;
++                    pSubRects = kmCmd->Command.TransparentBlt.pSubRects;
++                    break;
++                case DXGK_GDIOP_CLEARTYPEBLEND:
++                    numSubRects = kmCmd->Command.ClearTypeBlend.NumSubRects;
++                    pSubRects = kmCmd->Command.ClearTypeBlend.pSubRects;
++                    break;
++                case DXGK_GDIOP_ESCAPE:
++                default:
++                    emit = FALSE;
++                    break;
++            }
++
++            if (!emit || numSubRects == 0 || !pSubRects)
++            {
++                offset += cmdSize;
++                continue;
++            }
++
++            const SIZE_T minBody = sizeof(VIOGPU_TRANSFER_CMD) + sizeof(VIOGPU_COMMAND_HDR) + 16;
++            const SIZE_T headerOverhead = sizeof(VIOGPU_COMMAND_HDR) + sizeof(VIOGPU_GDI_KM_PACKET);
++            if (pRenderKm->DmaSize <= headerOverhead + sizeof(RECT))
++            {
++                return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
++            }
++            const UINT maxRectsPerChunk = (UINT)((pRenderKm->DmaSize - headerOverhead) / sizeof(RECT));
++
++            // Keep an entire command atomic when it fits in a fresh DMA buffer
++            // so non-idempotent ops (SRCINVERT/ALPHABLEND) are never split
++            // across a multipass boundary.
++            SIZE_T fullRawBody = sizeof(VIOGPU_GDI_KM_PACKET) + (SIZE_T)numSubRects * sizeof(RECT);
++            SIZE_T fullBody = (fullRawBody < minBody) ? minBody : fullRawBody;
++            fullBody = (fullBody + 7u) & ~(SIZE_T)7u;
++            SIZE_T fullTotal = sizeof(VIOGPU_COMMAND_HDR) + fullBody;
++            if (dmaBuf > (unsigned char *)pDmaBufStart && dmaBuf + fullTotal > endDmaBuf)
++            {
++                pRenderKm->MultipassOffset = offset;
++                resultStatus = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
++                break;
++            }
++
++            UINT rectIdx = 0;
++            BOOLEAN needMultipass = FALSE;
++            while (rectIdx < numSubRects)
++            {
++                UINT chunkRects = numSubRects - rectIdx;
++                if (chunkRects > maxRectsPerChunk)
++                {
++                    chunkRects = maxRectsPerChunk;
++                }
++                SIZE_T rawBody = sizeof(VIOGPU_GDI_KM_PACKET) + (SIZE_T)chunkRects * sizeof(RECT);
++                SIZE_T bodySize = (rawBody < minBody) ? minBody : rawBody;
++                bodySize = (bodySize + 7u) & ~(SIZE_T)7u;
++                SIZE_T totalBytes = sizeof(VIOGPU_COMMAND_HDR) + bodySize;
++
++                if (dmaBuf + totalBytes > endDmaBuf)
++                {
++                    if (dmaBuf == (unsigned char *)pDmaBufStart)
++                    {
++                        // Single chunk does not fit even in empty DMA buffer: shrink chunk
++                        SIZE_T avail = (SIZE_T)(endDmaBuf - dmaBuf);
++                        if (avail <= headerOverhead + sizeof(RECT))
++                        {
++                            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
++                        }
++                        chunkRects = (UINT)((avail - headerOverhead) / sizeof(RECT));
++                        rawBody = sizeof(VIOGPU_GDI_KM_PACKET) + (SIZE_T)chunkRects * sizeof(RECT);
++                        bodySize = (rawBody < minBody) ? minBody : rawBody;
++                        bodySize = (bodySize + 7u) & ~(SIZE_T)7u;
++                        totalBytes = sizeof(VIOGPU_COMMAND_HDR) + bodySize;
++                    }
++                    else
++                    {
++                        needMultipass = TRUE;
++                        break;
++                    }
++                }
++
++                VIOGPU_COMMAND_HDR *hdr = (VIOGPU_COMMAND_HDR *)dmaBuf;
++                hdr->type = VIOGPU_CMD_GDI_RENDERKM;
++                hdr->size = (UINT)bodySize;
++                hdr->flags = 0;
++                hdr->ring_idx = 0;
++
++                VIOGPU_GDI_KM_PACKET *pkt = (VIOGPU_GDI_KM_PACKET *)(dmaBuf + sizeof(VIOGPU_COMMAND_HDR));
++                RtlZeroMemory(&pkt->Cmd, sizeof(pkt->Cmd));
++                SIZE_T copyCmdBytes = (cmdSize < sizeof(pkt->Cmd)) ? cmdSize : sizeof(pkt->Cmd);
++                RtlCopyMemory(&pkt->Cmd, kmCmd, copyCmdBytes);
++                pkt->NumSubRects = chunkRects;
++
++                RECT *dstRects = (RECT *)(pkt + 1);
++                RtlCopyMemory(dstRects, pSubRects + rectIdx, (SIZE_T)chunkRects * sizeof(RECT));
++
++                dmaBuf += totalBytes;
++                rectIdx += chunkRects;
++            }
++
++            if (needMultipass)
++            {
++                pRenderKm->MultipassOffset = offset;
++                resultStatus = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
++                break;
++            }
++            offset += cmdSize;
++        }
++    }
++
++    pRenderKm->pDmaBuffer = dmaBuf;
++
++    // Emit patch-location references for every allocation in this batch.
++    // On WDDM 1.1, dxgmms1.sys only pages allocations into Aperture Segment 1
++    // (BuildPagingBuffer MAP_APERTURE_SEGMENT -> m_pMDL) when they are
++    // referenced by pPatchLocationListOut. Execution itself runs in
++    // VioGpuCommand::Run(), so subsequent batches where dxgkrnl skips
++    // DxgkDdiPatch (allocations already resident) still execute cleanly.
++    if (dmaBuf > (unsigned char *)pDmaBufStart && pRenderKm->pAllocationList)
++    {
++        UINT emitted = 0;
++        for (UINT i = 0; i < pRenderKm->AllocationListSize; i++)
++        {
++            VioGpuDeviceAllocation *devAlloc =
++                VioGpuDeviceAllocation::FromHandle(pRenderKm->pAllocationList[i].hDeviceSpecificAllocation);
++            if (!devAlloc)
++            {
++                continue;
++            }
++            if (pRenderKm->pPatchLocationListOut && emitted < pRenderKm->PatchLocationListOutSize)
++            {
++                D3DDDI_PATCHLOCATIONLIST *out = pRenderKm->pPatchLocationListOut;
++                RtlZeroMemory(out, sizeof(*out));
++                out->AllocationIndex = i;
++                out->SlotId = emitted;
++                out->PatchOffset = 0;
++                pRenderKm->pPatchLocationListOut++;
++                emitted++;
++            }
++            if (devAlloc->GetAllocation() && devAlloc->GetAllocation()->GetId() != 0)
++            {
++                EnsureVirglAttached(devAlloc);
++            }
++        }
++    }
++
++    if (dmaBuf > (unsigned char *)pDmaBufStart)
++    {
++        VioGpuCommand *cmd = new (NonPagedPoolNx) VioGpuCommand(m_pAdapter);
++        if (!cmd)
++        {
++            return STATUS_NO_MEMORY;
++        }
++        cmd->SetKmdAuthored();
++        m_pAdapter->commander.StampInto(cmd, this, pRenderKm->pDmaBufferPrivateData,
++                                        pRenderKm->DmaBufferPrivateDataSize);
++        cmd->SetDmaBuf(pDmaBufStart);
++        cmd->AttachAllocations(pRenderKm->pAllocationList, pRenderKm->AllocationListSize);
++        cmd->MirrorBody(pRenderKm->pDmaBufferPrivateData,
++                        pRenderKm->DmaBufferPrivateDataSize,
++                        pDmaBufStart,
++                        (SIZE_T)((char *)dmaBuf - pDmaBufStart));
++        // Consume the private-data slot so the next RenderKm call gets a fresh
++        // DMA buffer + allocation list + private-data mirror.
++        pRenderKm->pDmaBufferPrivateData =
++            (PUCHAR)pRenderKm->pDmaBufferPrivateData + sizeof(VIOGPU_DMA_PRIVATE);
++    }
++
++    return resultStatus;
++}
++#endif
++
+ NTSTATUS VioGpuDevice::OpenAllocation(_In_ CONST DXGKARG_OPENALLOCATION *pOpenAllocation)
+ {
+     PAGED_CODE();
+diff --git a/viogpu3d/viogpu_device.h b/viogpu3d/viogpu_device.h
+index 6660888..ac169d5 100644
+--- a/viogpu3d/viogpu_device.h
++++ b/viogpu3d/viogpu_device.h
+@@ -9,6 +9,15 @@ class VioGpuAllocation;
+ class VioGpuDeviceAllocation;
+ class CtrlQueue;
+ 
++#ifdef VIOGPU_WIN7
++typedef struct _VIOGPU_GDI_KM_PACKET
++{
++    DXGK_RENDERKM_COMMAND Cmd;
++    UINT NumSubRects;
++    // Followed inline by RECT SubRects[NumSubRects]
++} VIOGPU_GDI_KM_PACKET;
++#endif
++
+ // This class represents the actual VirtIO 3D ctx_id
+ class VioGpuContext
+ {
+@@ -60,6 +69,10 @@ class VioGpuDevice final : public HandleBase<"VIOGDEVI"_M, VioGpuDevice>
+     NTSTATUS GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDeviceAllocation *src, VioGpuDeviceAllocation *dst);
+     NTSTATUS Present(_Inout_ DXGKARG_PRESENT *pPresent);
+     NTSTATUS Render(DXGKARG_RENDER *pRender);
++#ifdef VIOGPU_WIN7
++    NTSTATUS RenderKm(DXGKARG_RENDER *pRenderKm);
++    BOOLEAN EnsureVirglAttached(VioGpuDeviceAllocation *devAlloc);
++#endif
+ 
+     CtrlQueue *GetCtrlQueue();
+ 
+@@ -74,6 +87,7 @@ class VioGpuDeviceAllocation final : public HandleBase<"VIOGDEAL"_M, VioGpuDevic
+ {
+   friend class VioGpuDevice;
+   friend class VioGpuAllocation;
++  friend class VioGpuCommander;
+   public:
+     VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAllocation *allocation);
+     VioGpuDeviceAllocation(const VioGpuDeviceAllocation &other) = delete;
 diff --git a/viogpu3d/viogpu_vidpn.cpp b/viogpu3d/viogpu_vidpn.cpp
 index a234d8e..783fd17 100644
 --- a/viogpu3d/viogpu_vidpn.cpp

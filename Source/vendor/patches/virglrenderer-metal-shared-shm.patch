@@ -1,0 +1,290 @@
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index 11e2187..a833863 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -589,9 +589,10 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource
+    uint64_t res_size = res->map_size;
+    bool close_res_fd = false;
+    if (res_fd_type == VIRGL_RESOURCE_FD_INVALID) {
+-      /* importable pipe resouce can only export as dma-buf */
++      /* importable pipe resource can export as dma-buf (GBM) or shm (Metal) */
+       res_fd_type = virgl_resource_export_fd(res, &res_fd);
+-      if (res_fd_type != VIRGL_RESOURCE_FD_DMABUF) {
++      if (res_fd_type != VIRGL_RESOURCE_FD_DMABUF &&
++          res_fd_type != VIRGL_RESOURCE_FD_SHM) {
+          /* close fd for unexpected fd type from succeeded export */
+          if (res_fd_type != VIRGL_RESOURCE_FD_INVALID)
+             close(res_fd);
+@@ -599,11 +600,23 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource
+          return;
+       }
+ 
+-      /* get the actual dma-buf size here because:
++      /* get the actual buffer size here because:
+        * - pipe resource created by vrend has a zero map_size
+        * - blob resource created by vrend can have non-zero fake map_size
++       * Note: on macOS shm_open() fds reject lseek(SEEK_END) with ESPIPE,
++       * so use fstat() for VIRGL_RESOURCE_FD_SHM.
+        */
+-      res_size = lseek(res_fd, 0, SEEK_END);
++      if (res_fd_type == VIRGL_RESOURCE_FD_SHM) {
++         struct stat st;
++         if (fstat(res_fd, &st) < 0 || st.st_size <= 0) {
++            proxy_log("failed to fstat exported shm fd for res %d", res_id);
++            close(res_fd);
++            return;
++         }
++         res_size = (uint64_t)st.st_size;
++      } else {
++         res_size = lseek(res_fd, 0, SEEK_END);
++      }
+ 
+       close_res_fd = true;
+    }
+diff --git a/src/vrend/vrend_metal.h b/src/vrend/vrend_metal.h
+index f56a05e..59999e0 100644
+--- a/src/vrend/vrend_metal.h
++++ b/src/vrend/vrend_metal.h
+@@ -9,6 +9,8 @@
+ 
+ #include "virglrenderer.h"
+ 
++#define VIRGL_METAL_SHM_ROW_ALIGN 256u
++
+ typedef void *MTLDevice_id;
+ typedef void *MTLTexture_id;
+ 
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 7ea111b..39318f8 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -74,6 +74,12 @@
+ #include "vrend_video.h"
+ #endif
+ 
++#ifdef ENABLE_METAL
++#include <sys/mman.h>
++#include "util/anon_file.h"
++#include "util/os_file.h"
++#endif
++
+ #ifdef WIN32
+ #include <dxgi1_2.h>
+ #endif
+@@ -7647,6 +7653,17 @@ static enum virgl_resource_fd_type vrend_pipe_resource_export_fd(UNUSED struct p
+    }
+ #endif
+ 
++#if defined(ENABLE_METAL)
++   {
++      struct vrend_resource *res = (struct vrend_resource *)pres;
++      if (res->metal_shm_size > 0 && res->metal_shm_fd >= 0) {
++         *fd = os_dupfd_cloexec(res->metal_shm_fd);
++         if (*fd >= 0)
++            return VIRGL_RESOURCE_FD_SHM;
++      }
++   }
++#endif
++
+    return VIRGL_RESOURCE_FD_INVALID;
+ }
+ 
+@@ -8761,17 +8778,61 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+ {
+ #if defined(ENABLE_METAL) && defined(HAVE_EPOXY_EGL_H)
+    MTLTexture_id tex = NULL;
++   int shm_fd = -1;
++   void *shm_ptr = MAP_FAILED;
++   size_t shm_size = 0;
++   uint32_t stride = 0;
+ 
+-   if (!vrend_state.native_share_texture)
+-      return;
++   const bool want_shared = (gr->base.bind & VIRGL_BIND_SHARED) != 0;
++   const bool want_scanout = vrend_state.native_share_texture &&
++                             (gr->base.bind & VIRGL_RES_BIND_SCANOUT) != 0;
+ 
+-   if ((gr->base.bind & VIRGL_RES_BIND_SCANOUT) == 0)
++   if (!want_shared && !want_scanout)
+       return;
+ 
+    if (gr->base.depth0 != 1 || gr->base.last_level != 0 || gr->base.nr_samples > 1)
+       return;
+ 
+-   if (!virgl_egl_metal_create_texture(egl, &gr->base, format, &tex))
++   /* Back 2D scanout/shared textures with shared memory laid out with
++    * row stride align(row_bytes, VIRGL_METAL_SHM_ROW_ALIGN) so cross-process
++    * contexts (Neptune / DWM) can attach and sample KMD standard allocations. */
++   const uint64_t min_row = util_format_get_stride(format, gr->base.width0);
++   if ((gr->base.target == PIPE_TEXTURE_2D || gr->base.target == PIPE_TEXTURE_RECT) &&
++       min_row > 0 && gr->base.height0 > 0) {
++      stride = align(min_row, VIRGL_METAL_SHM_ROW_ALIGN);
++      const uint64_t raw_size = (uint64_t)stride * gr->base.height0;
++      const size_t page_size = (size_t)getpagesize();
++      if (raw_size <= UINT32_MAX - page_size) {
++         shm_size = (size_t)((raw_size + page_size - 1) & ~(uint64_t)(page_size - 1));
++         shm_fd = os_create_anonymous_file((off_t)shm_size, "vrend-shm");
++         if (shm_fd >= 0) {
++            struct vrend_metal_texture_description desc = {
++               .width = gr->base.width0,
++               .height = gr->base.height0,
++               .stride = stride,
++               .offset = 0,
++               .bind = gr->base.bind,
++               .usage = gr->base.usage,
++               .format = format,
++            };
++            if (virgl_egl_metal_create_texture_from_shm(egl, shm_fd, shm_size, &desc, &tex)) {
++               shm_ptr = mmap(NULL, shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
++               if (shm_ptr == MAP_FAILED) {
++                  virgl_metal_release_texture(tex);
++                  tex = NULL;
++               }
++            }
++            if (!tex) {
++               close(shm_fd);
++               shm_fd = -1;
++               shm_size = 0;
++               stride = 0;
++            }
++         }
++      }
++   }
++
++   if (!tex && !virgl_egl_metal_create_texture(egl, &gr->base, format, &tex))
+       goto fail;
+ 
+    gr->egl_image = virgl_egl_metal_image_from_texture(egl, tex);
+@@ -8780,12 +8841,22 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+ 
+    gr->metal_texture = tex;
+    gr->metal_native = true;
++   if (shm_fd >= 0 && shm_ptr != MAP_FAILED && shm_size > 0) {
++      gr->metal_shm_fd = shm_fd;
++      gr->metal_shm_size = shm_size;
++      gr->metal_shm_stride = stride;
++      gr->metal_shm_ptr = shm_ptr;
++   }
+ 
+    gr->storage_bits |= VREND_STORAGE_NATIVE_TEXTURE;
+    gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
+    return;
+ 
+ fail:
++   if (shm_ptr != MAP_FAILED)
++      munmap(shm_ptr, shm_size);
++   if (shm_fd >= 0)
++      close(shm_fd);
+    if (tex)
+       virgl_metal_release_texture(tex);
+    gr->metal_texture = NULL;
+@@ -9169,6 +9240,12 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+ #ifdef ENABLE_METAL
+    if (res->metal_texture)
+       virgl_metal_release_texture(res->metal_texture);
++   if (res->metal_shm_size > 0) {
++      if (res->metal_shm_ptr)
++         munmap(res->metal_shm_ptr, res->metal_shm_size);
++      if (res->metal_shm_fd >= 0)
++         close(res->metal_shm_fd);
++   }
+ #endif
+    free(res);
+ }
+@@ -10242,6 +10319,47 @@ static void vrend_renderer_blit_int(struct vrend_context *ctx,
+                                     struct vrend_resource *dst_res,
+                                     const struct pipe_blit_info *info);
+ 
++#ifdef ENABLE_METAL
++static bool vrend_metal_shm_transfer(struct vrend_resource *res,
++                                     const struct iovec *iov, int num_iovs,
++                                     const struct vrend_transfer_info *info,
++                                     int transfer_mode)
++{
++   if (!res->metal_shm_ptr || !res->metal_shm_size || info->level != 0 ||
++       !info->box || info->box->z != 0 || info->box->depth != 1)
++      return false;
++
++   const uint32_t elsize = util_format_get_blocksize(res->base.format);
++   if (!elsize || util_format_is_compressed(res->base.format))
++      return false;
++
++   uint32_t src_stride = info->stride;
++   if (!src_stride)
++      src_stride = res->base.width0 * elsize;
++
++   const uint32_t row_bytes = (uint32_t)info->box->width * elsize;
++   const uint32_t height = (uint32_t)info->box->height;
++   uint64_t iov_off = info->offset;
++   char *dst_base = (char *)res->metal_shm_ptr;
++
++   for (uint32_t row = 0; row < height; row++) {
++      const uint32_t y = res->y_0_top
++         ? (res->base.height0 - 1 - (uint32_t)info->box->y - row)
++         : ((uint32_t)info->box->y + row);
++      const uint64_t shm_off = (uint64_t)y * res->metal_shm_stride +
++                               (uint64_t)info->box->x * elsize;
++      if (shm_off + row_bytes > res->metal_shm_size)
++         return false;
++      if (transfer_mode == VIRGL_TRANSFER_TO_HOST)
++         vrend_read_from_iovec(iov, num_iovs, iov_off, dst_base + shm_off, row_bytes);
++      else
++         vrend_write_to_iovec(iov, num_iovs, iov_off, dst_base + shm_off, row_bytes);
++      iov_off += src_stride;
++   }
++   return true;
++}
++#endif
++
+ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+                                             struct vrend_resource *res,
+                                             const struct vrend_transfer_info *info,
+@@ -10286,6 +10404,15 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+       return EINVAL;
+    }
+ 
++#ifdef ENABLE_METAL
++   if (res->metal_shm_ptr &&
++       (transfer_mode == VIRGL_TRANSFER_TO_HOST ||
++        !has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE)) &&
++       vrend_metal_shm_transfer(res, iov, num_iovs, info, transfer_mode)) {
++      return 0;
++   }
++#endif
++
+    switch (transfer_mode) {
+    case VIRGL_TRANSFER_TO_HOST:
+       return vrend_renderer_transfer_write_iov(ctx, res, iov, num_iovs, info);
+@@ -10369,6 +10496,14 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
+    }
+ #endif
+ 
++#ifdef ENABLE_METAL
++   if (res->metal_shm_ptr &&
++       vrend_metal_shm_transfer(res, info->iovec, info->iovec_cnt, info,
++                                VIRGL_TRANSFER_TO_HOST)) {
++      return 0;
++   }
++#endif
++
+    return vrend_renderer_transfer_write_iov(ctx, res, info->iovec, info->iovec_cnt, info);
+ 
+ }
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index 814eb7e..fa2bf90 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -117,6 +117,13 @@ struct vrend_resource {
+     * in the correct channel order, so the red/blue compensation swizzle that
+     * other imported (vulkan/dmabuf) EGL images need must be skipped for them. */
+    bool metal_native;
++   /* Shared-memory backing for scanout/shared 2D Metal textures so cross-process
++    * contexts (e.g. Neptune / DWM) can attach and sample KMD standard allocations.
++    * Guarded by metal_shm_size > 0 so zero-initialized resources never close fd 0. */
++   int metal_shm_fd;
++   size_t metal_shm_size;
++   uint32_t metal_shm_stride;
++   void *metal_shm_ptr;
+ #endif
+ 
+    uint64_t size;

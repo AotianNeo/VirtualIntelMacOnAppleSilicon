@@ -219,7 +219,7 @@ def send_input_batches(diag_dir: Path, events: list[dict], batch_delay: float = 
             time.sleep(batch_delay)
 
 
-def parse_key_combo(combo: str) -> list[dict]:
+def parse_key_combo_split(combo: str) -> tuple[list[dict], list[dict]]:
     parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
     if not parts:
         raise ValueError(f"Empty key combo: {combo!r}")
@@ -229,19 +229,24 @@ def parse_key_combo(combo: str) -> list[dict]:
             qcodes.append(MODIFIER_ALIASES[p])
         elif p in KEY_ALIASES:
             qcodes.append(KEY_ALIASES[p])
-        elif len(p) == 1 and (p.isalnum()):
+        elif len(p) == 1 and p.isalnum():
             qcodes.append(p)
         elif p.startswith("f") and p[1:].isdigit() and 1 <= int(p[1:]) <= 12:
             qcodes.append(p)
         else:
             qcodes.append(p)
-    events = [qkey_event(q, True) for q in qcodes]
-    events.extend(qkey_event(q, False) for q in reversed(qcodes))
-    return events
+    downs = [qkey_event(q, True) for q in qcodes]
+    ups = [qkey_event(q, False) for q in reversed(qcodes)]
+    return downs, ups
 
 
-def text_to_events(text: str) -> list[dict]:
-    events: list[dict] = []
+def parse_key_combo(combo: str) -> list[dict]:
+    downs, ups = parse_key_combo_split(combo)
+    return downs + ups
+
+
+def text_to_key_steps(text: str) -> list[tuple[list[dict], list[dict]]]:
+    steps: list[tuple[list[dict], list[dict]]] = []
     for ch in text:
         if "a" <= ch <= "z" or "0" <= ch <= "9":
             qcode, shifted = ch, False
@@ -252,11 +257,18 @@ def text_to_events(text: str) -> list[dict]:
         else:
             raise ValueError(f"Unsupported character for QMP typing: {ch!r}")
         if shifted:
-            events.append(qkey_event("shift", True))
-        events.append(qkey_event(qcode, True))
-        events.append(qkey_event(qcode, False))
-        if shifted:
-            events.append(qkey_event("shift", False))
+            steps.append(([qkey_event("shift", True), qkey_event(qcode, True)],
+                          [qkey_event(qcode, False), qkey_event("shift", False)]))
+        else:
+            steps.append(([qkey_event(qcode, True)], [qkey_event(qcode, False)]))
+    return steps
+
+
+def text_to_events(text: str) -> list[dict]:
+    events: list[dict] = []
+    for downs, ups in text_to_key_steps(text):
+        events.extend(downs)
+        events.extend(ups)
     return events
 
 
@@ -376,19 +388,25 @@ def cmd_click(args) -> int:
 
 def cmd_key(args) -> int:
     for combo in args.combos:
-        events = parse_key_combo(combo)
-        send_input_batches(args.diag_dir, events)
-        time.sleep(0.06)
+        downs, ups = parse_key_combo_split(combo)
+        # USB HID keyboards are polled by the guest; down and up must arrive
+        # in separate QMP batches so the guest observes the pressed state.
+        run_app_diag(args.diag_dir, "--input-json", json.dumps(downs))
+        time.sleep(0.05)
+        run_app_diag(args.diag_dir, "--input-json", json.dumps(ups))
+        time.sleep(0.05)
     print(json.dumps({"sent_keys": args.combos}, indent=2))
     return 0
 
 
 def cmd_type(args) -> int:
-    events = text_to_events(args.text)
+    steps = text_to_key_steps(args.text)
     if args.enter:
-        events.extend(parse_key_combo("ret"))
-    send_input_batches(args.diag_dir, events)
-    print(json.dumps({"typed_chars": len(args.text), "events": len(events), "enter": args.enter}, indent=2))
+        steps.append(parse_key_combo_split("ret"))
+    for downs, ups in steps:
+        run_app_diag(args.diag_dir, "--input-json", json.dumps(downs))
+        run_app_diag(args.diag_dir, "--input-json", json.dumps(ups))
+    print(json.dumps({"typed_chars": len(args.text), "steps": len(steps), "enter": args.enter}, indent=2))
     return 0
 
 
@@ -450,18 +468,28 @@ def cmd_install_pkg(args) -> int:
 
 
 def cmd_pull_file(args) -> int:
-    rname = args.name or os.path.basename(args.guest_path.replace("\\", "/"))
+    dst_path = None
+    if args.name and (os.sep in args.name or "/" in args.name):
+        dst_path = Path(args.name)
+        rname = dst_path.name
+    else:
+        rname = args.name or os.path.basename(args.guest_path.replace("\\", "/"))
     payload = f"{args.guest_path}|{rname}"
     res = submit_relay_job(args.relay_dir, "upload", payload, args.timeout, force=args.force)
     local_fp = args.share_dir / "up" / rname
+    out_fp = local_fp
+    if dst_path is not None and local_fp.is_file():
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(local_fp, dst_path)
+        out_fp = dst_path
     print(
         json.dumps(
             {
                 "exit_code": res.get("exit_code"),
                 "output": res.get("output", "").strip(),
-                "local_path": str(local_fp),
-                "exists": local_fp.is_file(),
-                "bytes": local_fp.stat().st_size if local_fp.is_file() else 0,
+                "local_path": str(out_fp),
+                "exists": out_fp.is_file(),
+                "bytes": out_fp.stat().st_size if out_fp.is_file() else 0,
             },
             indent=2,
         )

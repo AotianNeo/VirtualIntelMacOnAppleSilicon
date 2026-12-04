@@ -9,11 +9,25 @@ $repo = 'Z:\Projects\VirtualAeroGlassOnAppleSilicon'
 $src  = Join-Path $repo 'Source\Build\Win7-Drivers\viogpu3d'
 $pkg  = Join-Path $repo ("Source\Build\Win7-Drivers\pkg" + $Minor)
 $built = Join-Path $repo 'Source\Build\GPU-src\viogpu-wddm\viogpu3d\objfre_win10_amd64\amd64\viogpu3d.sys'
+$umd64 = 'C:\Dev\build\mesa-win7-x64\src\virtio\neptune\triton\neptune_umd.dll'
+$umd86 = 'C:\Dev\build\mesa-win7-x86\src\virtio\neptune\triton\neptune_umd.dll'
 New-Item -ItemType Directory -Force -Path $pkg | Out-Null
 Copy-Item -Force (Join-Path $src 'viogpu3d.inf') (Join-Path $pkg 'viogpu3d.inf')
 Copy-Item -Force $built (Join-Path $pkg 'viogpu3d.sys')
+if (Test-Path $umd64) {
+  Copy-Item -Force $umd64 (Join-Path $src 'neptune_umd.dll')
+}
+if (Test-Path $umd86) {
+  Copy-Item -Force $umd86 (Join-Path $src 'neptune_umd_x86.dll')
+}
 foreach ($f in @('neptune_umd.dll','neptune_umd_x86.dll','vgpusrv.exe','viogpuap.exe')) {
   Copy-Item -Force (Join-Path $src $f) (Join-Path $pkg $f)
+}
+foreach ($f in @('viogpu3d.sys','neptune_umd.dll','neptune_umd_x86.dll')) {
+  $p = Join-Path $pkg $f
+  $h = (Get-FileHash -Algorithm SHA256 $p).Hash.Substring(0,12)
+  $fi = Get-Item $p
+  Write-Output ("  {0,-20} {1,9} bytes  sha256={2}  mtime={3}" -f $f, $fi.Length, $h, $fi.LastWriteTime.ToString('s'))
 }
 $inf = Join-Path $pkg 'viogpu3d.inf'
 (Get-Content -LiteralPath $inf) | ForEach-Object { if ($_ -match '^DriverVer=') { 'DriverVer=' + $Date + ',' + $ver } else { $_ } } | Set-Content -LiteralPath $inf -Encoding ascii

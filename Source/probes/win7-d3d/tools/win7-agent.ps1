@@ -240,14 +240,16 @@ while ($true) {
     }
 
     $parts = $line.Split(' ')
-    if ($parts.Length -lt 4 -or $parts[0] -ne 'JOB2') {
+    if ($parts.Length -lt 3 -or $parts[0] -ne 'JOB2') {
         Start-Sleep -Milliseconds 250
         continue
     }
 
     $id = $parts[1]
     $kind = $parts[2]
-    $payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[3]))
+    $payload = if ($parts.Length -ge 4 -and $parts[3].Length -gt 0) {
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[3]))
+    } else { '' }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $res = @{ rc = 0; out = '' }
 
