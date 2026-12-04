@@ -434,6 +434,11 @@ static bool hvdbt_has_interrupt(void *opaque)
     if (hvdbt_bql_waits(cs)) { /* only a stop or an exclusive section waits on this vCPU: see hvdbt_bql_waits */
         return false;
     }
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
+    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | OTHER_INTERRUPTS) &&
+        (!apic || apic->tpr == (engine_get_tpr(HV(cs)->engine) & 0xffu))) {
+        return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+    }
     bql_lock();
     if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) { /* TCG delivers these, when the boundary stop gets back to its loop */
         /* Same-thread callback inside HC_IRQ: do not call hv_vcpus_exit(self) or return true here;
