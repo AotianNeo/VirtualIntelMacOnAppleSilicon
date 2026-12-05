@@ -80,6 +80,7 @@ typedef struct {
     bool until_kernel; /* after a reset: firmware and boot loaders stay on TCG, as on a first boot */
     bool tcg_ran; /* normal TBs have been generated: engine writes may have made them stale, and nothing tells TCG */
     bool tcg_only; /* part 0 cannot continue: this vCPU stays on TCG until a VM reset */
+    bool tlb_stale; /* engine ran since last TCG soft-TLB flush; flush lazily before TCG runs */
     bool fallback_quantum;
     unsigned fallback_left;
     bool transition_guard; /* temporary selector/interrupt state, checked at every TB */
@@ -94,6 +95,11 @@ typedef struct {
     int64_t qos_hold_until_ns;
     /* Per-vCPU shared pointers into EngineCtx for EL1 deferred edge-EOI sync. */
     uint32_t *eoi_isr, *eoi_tmr, *eoi_vapic, *eoi_pending;
+    /* Per-vCPU lockless HLT sleep state (avoids BQL + TCG fallback on every idle HLT). */
+    pthread_mutex_t hlt_lock;
+    pthread_cond_t hlt_cond;
+    bool hlt_init;
+    bool hlt_kicked;
 } HvCpu;
 
 static HvCpu hv_cpus[HVDBT_MAX_CPUS];
@@ -582,9 +588,14 @@ static bool hvdbt_has_interrupt(void *opaque)
         return false;
     }
     APICCommonState *apic = X86_CPU(cs)->apic_state;
-    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | OTHER_INTERRUPTS) &&
-        (!apic || apic->tpr == (engine_get_tpr(HV(cs)->engine) & 0xffu))) {
-        return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | OTHER_INTERRUPTS)) {
+        uint8_t cur_tpr = engine_get_tpr(HV(cs)->engine) & 0xffu;
+        if (!apic || apic->tpr == cur_tpr) {
+            return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+        }
+        if (cur_tpr > apic->tpr && !cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
+            return false;
+        }
     }
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
@@ -617,6 +628,12 @@ static int hvdbt_acknowledge_interrupt(void *opaque)
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
     hvdbt_sync_tpr(cs, true);
+    if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) {
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
+        if (X86_CPU(cs)->apic_state) {
+            apic_poll_irq(X86_CPU(cs)->apic_state);
+        }
+    }
     if (!cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
         hvdbt_publish_irr_prio(cs);
         bql_unlock();
@@ -632,10 +649,43 @@ static int hvdbt_acknowledge_interrupt(void *opaque)
     return vector;
 }
 
-/* hlt comes back as a fallback, and the APIC's EOI and ICR are MMIO to QEMU's model. */
+/* Sleep in-engine on HLT using a per-vCPU condvar (zero BQL contention, no TCG
+ * fallback or soft-TLB flush).  Releases cpu_exec while asleep so exclusive
+ * sections never wait for or kick an idle vCPU. */
 static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
 {
-    return false;
+    CPUState *cs = opaque;
+    HvCpu *cpu = HV(cs);
+    (void)deadline_ns;
+
+    if (!cpu->hlt_init || hvdbt_must_leave(cs)) {
+        return false;
+    }
+    if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | CPU_INTERRUPT_HARD | OTHER_INTERRUPTS)) {
+        return !cpu_test_interrupt(cs, OTHER_INTERRUPTS);
+    }
+
+    cpu_exec_end(cs);
+    pthread_mutex_lock(&cpu->hlt_lock);
+    while (!cpu->hlt_kicked && !hvdbt_must_leave(cs) &&
+           !cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | CPU_INTERRUPT_HARD | OTHER_INTERRUPTS)) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 50000000L; /* 50 ms safety ceiling */
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&cpu->hlt_cond, &cpu->hlt_lock, &ts);
+    }
+    cpu->hlt_kicked = false;
+    pthread_mutex_unlock(&cpu->hlt_lock);
+    cpu_exec_start(cs);
+
+    if (hvdbt_must_leave(cs) || cpu_test_interrupt(cs, OTHER_INTERRUPTS)) {
+        return false;
+    }
+    return true;
 }
 
 static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
@@ -922,8 +972,19 @@ static void hvdbt_get_state(CPUState *cs)
     env->fpds = s.fds;
     env->fpip = s.fip;
     env->fpdp = s.fdp;
-    /* shortcut: a whole TLB flush at every return to TCG, since guest tables changed unseen. Measure before narrowing it. */
-    tlb_flush(cs);
+    /* Defer the TCG soft-TLB / tb_jmp_cache flush until TCG actually executes:
+     * ENGINE_RUN_BOUNDARY exits that re-enter hvdbt_run without running TCG
+     * never touch TCG's soft TLB or jump cache. */
+    HV(cs)->tlb_stale = true;
+}
+
+static inline void hvdbt_flush_stale_tlb(CPUState *cs)
+{
+    HvCpu *cpu = HV(cs);
+    if (cpu->tlb_stale) {
+        cpu->tlb_stale = false;
+        tlb_flush(cs);
+    }
 }
 
 /* ---- The other direction: TCG and DMA writing what the engine translated or shadows ---- */
@@ -1053,6 +1114,7 @@ static void hvdbt_reset(void *opaque)
         hv_cpus[i].until_kernel = true;
         hv_cpus[i].protect_all = true;
         hv_cpus[i].tcg_only = false; /* a VM reset puts such a vCPU back on the engine */
+        hv_cpus[i].tlb_stale = false;
         hv_cpus[i].refused[0] = 0;
         hv_cpus[i].fallback_quantum = false;
         hv_cpus[i].fallback_left = 0;
@@ -1272,6 +1334,7 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
     }
     ok = !why[0];
     if (!ok) {
+        hvdbt_flush_stale_tlb(cs);
         /* i386 XNU's copyin/out and user-space selector changes can both
          * leave the engine's flat segment model. TCG must implement those
          * semantics, but it need not leave ordinary unguarded blocks behind.
@@ -1363,6 +1426,8 @@ static void hvdbt_prepare_step(CPUState *cs)
     CPUX86State *env = cpu_env(cs);
     unsigned instructions = 1;
 
+    hvdbt_flush_stale_tlb(cs);
+
     TranslateForDebugResult page;
     if ((env->hflags & HF_CS64_MASK) && !(env->hflags & HF_INHIBIT_IRQ_MASK) &&
         cpu_translate_for_debug(cs, env->eip & TARGET_PAGE_MASK, &page)) {
@@ -1408,6 +1473,12 @@ static void hvdbt_run(CPUState *cs)
     if (!cpu->eoi_isr) {
         engine_apic_eoi_ptrs(cpu->engine, &cpu->eoi_isr, &cpu->eoi_tmr,
                              &cpu->eoi_vapic, &cpu->eoi_pending);
+    }
+    if (!cpu->hlt_init) {
+        pthread_mutex_init(&cpu->hlt_lock, NULL);
+        pthread_cond_init(&cpu->hlt_cond, NULL);
+        cpu->hlt_kicked = false;
+        cpu->hlt_init = true;
     }
     if (cpu->tcg_ran) { /* the flush runs from the work queue, then the TB miss brings control back. It is exclusive: with several vCPUs, it stops the others at a boundary */
         cpu->tcg_ran = false;
@@ -1455,6 +1526,7 @@ static void hvdbt_run(CPUState *cs)
         break;
     case ENGINE_RUN_ERROR:
         hvdbt_get_state(cs);
+        hvdbt_flush_stale_tlb(cs);
         error_report("hvdbt: %s", engine_error_text(cpu->engine));
         hvdbt_finish(cs);
         break;
@@ -1471,6 +1543,7 @@ static void hvdbt_run(CPUState *cs)
          * it must start from this state, not the one left in CPUX86State before the engine ran.
          */
         hvdbt_get_state(cs);
+        hvdbt_flush_stale_tlb(cs);
         cpu->tcg_only = true;
         cpu->tcg_ran = true; /* a later re-entry after a reset flushes the TBs first */
         snprintf(cpu->refused, sizeof cpu->refused, "refused: part 0 full, TCG only");
@@ -1519,6 +1592,12 @@ static void hvdbt_kick(CPUState *cs)
     } else {
         engine_set_irq_line(cpu->engine, true);
         engine_kick(cpu->engine);
+    }
+    if (cpu->hlt_init) {
+        pthread_mutex_lock(&cpu->hlt_lock);
+        cpu->hlt_kicked = true;
+        pthread_cond_signal(&cpu->hlt_cond);
+        pthread_mutex_unlock(&cpu->hlt_lock);
     }
 }
 

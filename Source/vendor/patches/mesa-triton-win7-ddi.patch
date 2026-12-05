@@ -101,7 +101,7 @@ index 2826778..c37c419 100644
      case DLL_PROCESS_DETACH:
          TR_LOG("DllMain DLL_PROCESS_DETACH");
 diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
-index 8956126..1cd391d 100644
+index 8956126..85ef9d4 100644
 --- a/src/virtio/neptune/triton/triton.h
 +++ b/src/virtio/neptune/triton/triton.h
 @@ -315,6 +315,12 @@ typedef struct TRITON_RESOURCE {
@@ -117,11 +117,20 @@ index 8956126..1cd391d 100644
      /* KM allocation backing this resource's virtio-gpu blob (shared
       * textures and primaries; 0 otherwise).  Owned by the creator;
       * consumers leave it 0 and release their opened allocation by
+@@ -446,6 +452,8 @@ typedef enum TRITON_SHADER_KIND {
+ 
+ typedef struct TRITON_QUERY {
+     ID3D11Query       *pQuery;
++    BOOL               emulated;
++    D3D11_QUERY        queryType;
+ } TRITON_QUERY, *PTRITON_QUERY;
+ 
+ typedef struct TRITON_SHADER {
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
-index f012201..ebb6a9b 100644
+index f012201..92c249f 100644
 --- a/src/virtio/neptune/triton/tritonDDI.c
 +++ b/src/virtio/neptune/triton/tritonDDI.c
-@@ -69,6 +69,9 @@ void   APIENTRY tritonSetRenderTargets(D3D10DDI_HDEVICE,
+@@ -69,12 +69,17 @@ void   APIENTRY tritonSetRenderTargets(D3D10DDI_HDEVICE,
                                         const D3D11DDI_HUNORDEREDACCESSVIEW *,
                                         const UINT *,
                                         UINT, UINT, UINT, UINT);
@@ -131,7 +140,15 @@ index f012201..ebb6a9b 100644
  
  /* tritonState.c */
  SIZE_T APIENTRY tritonCalcPrivateBlendStateSize(D3D10DDI_HDEVICE, const D3D11_1_DDI_BLEND_DESC *);
-@@ -133,7 +136,11 @@ void   APIENTRY tritonCreateGeometryShader(D3D10DDI_HDEVICE, const UINT *, D3D10
+ void   APIENTRY tritonCreateBlendState(D3D10DDI_HDEVICE, const D3D11_1_DDI_BLEND_DESC *, D3D10DDI_HBLENDSTATE, D3D10DDI_HRTBLENDSTATE);
+ void   APIENTRY tritonDestroyBlendState(D3D10DDI_HDEVICE, D3D10DDI_HBLENDSTATE);
+ void   APIENTRY tritonSetBlendState(D3D10DDI_HDEVICE, D3D10DDI_HBLENDSTATE, const FLOAT[4], UINT);
++SIZE_T APIENTRY tritonCalcPrivateBlendStateSize_10_0(D3D10DDI_HDEVICE, const D3D10_DDI_BLEND_DESC *);
++void   APIENTRY tritonCreateBlendState_10_0(D3D10DDI_HDEVICE, const D3D10_DDI_BLEND_DESC *, D3D10DDI_HBLENDSTATE, D3D10DDI_HRTBLENDSTATE);
+ SIZE_T APIENTRY tritonCalcPrivateBlendStateSize_10(D3D10DDI_HDEVICE, const D3D10_1_DDI_BLEND_DESC *);
+ void   APIENTRY tritonCreateBlendState_10(D3D10DDI_HDEVICE, const D3D10_1_DDI_BLEND_DESC *, D3D10DDI_HBLENDSTATE, D3D10DDI_HRTBLENDSTATE);
+ 
+@@ -133,7 +138,11 @@ void   APIENTRY tritonCreateGeometryShader(D3D10DDI_HDEVICE, const UINT *, D3D10
  void   APIENTRY tritonCreateHullShader(D3D10DDI_HDEVICE, const UINT *, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, const VOID *);
  void   APIENTRY tritonCreateDomainShader(D3D10DDI_HDEVICE, const UINT *, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, const VOID *);
  void   APIENTRY tritonCreateComputeShader(D3D10DDI_HDEVICE, const UINT *, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER);
@@ -144,7 +161,7 @@ index f012201..ebb6a9b 100644
  void   APIENTRY tritonCreateGSWithSO_11(D3D10DDI_HDEVICE,
                                          const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, const VOID *);
  
-@@ -304,6 +311,222 @@ static void APIENTRY tritonStubVoid(D3D10DDI_HDEVICE hDevice)
+@@ -304,6 +313,358 @@ static void APIENTRY tritonStubVoid(D3D10DDI_HDEVICE hDevice)
  
  static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice);
  
@@ -168,6 +185,32 @@ index f012201..ebb6a9b 100644
 +    memset(&d11, 0, sizeof(d11));
 +    memcpy(&d11, pCreate, sizeof(*pCreate));
 +    tritonCreateResource(hDevice, &d11, hResource, hRTResource);
++}
++
++static SIZE_T APIENTRY tritonCalcPrivateSRVSize_10_0(D3D10DDI_HDEVICE hDevice,
++                                                     const D3D10DDIARG_CREATESHADERRESOURCEVIEW *pCreate)
++{
++    D3D11DDIARG_CREATESHADERRESOURCEVIEW d11;
++    memset(&d11, 0, sizeof(d11));
++    memcpy(&d11, pCreate, sizeof(*pCreate));
++    return tritonCalcPrivateSRVSize(hDevice, &d11);
++}
++
++static void APIENTRY tritonCreateSRV_10_0(D3D10DDI_HDEVICE hDevice,
++                                          const D3D10DDIARG_CREATESHADERRESOURCEVIEW *pCreate,
++                                          D3D10DDI_HSHADERRESOURCEVIEW hSRV,
++                                          D3D10DDI_HRTSHADERRESOURCEVIEW hRTSRV)
++{
++    D3D11DDIARG_CREATESHADERRESOURCEVIEW d11;
++    memset(&d11, 0, sizeof(d11));
++    memcpy(&d11, pCreate, sizeof(*pCreate));
++    tritonCreateSRV(hDevice, &d11, hSRV, hRTSRV);
++}
++
++static void APIENTRY tritonRelocateDeviceFuncs_10_0(D3D10DDI_HDEVICE hDevice,
++                                                    D3D10DDI_DEVICEFUNCS *pFuncs)
++{
++    (void)hDevice; (void)pFuncs;
 +}
 +
 +static SIZE_T APIENTRY tritonCalcPrivateSRVSize_10_1(D3D10DDI_HDEVICE hDevice,
@@ -244,6 +287,116 @@ index f012201..ebb6a9b 100644
 +static void APIENTRY tritonSetTextFilterSize(D3D10DDI_HDEVICE hDevice, UINT Width, UINT Height)
 +{
 +    (void)hDevice; (void)Width; (void)Height;
++}
++
++static void tritonFillD3D10_0DeviceFuncs(D3D10DDI_DEVICEFUNCS *p)
++{
++    memset(p, 0, sizeof(*p));
++    p->pfnDefaultConstantBufferUpdateSubresourceUP  = tritonResourceUpdateSubresourceUP;
++    p->pfnVsSetConstantBuffers                      = tritonCs_VS_Set10;
++    p->pfnPsSetShaderResources                      = tritonPsSetShaderResources;
++    p->pfnPsSetShader                               = tritonPsSetShader;
++    p->pfnPsSetSamplers                             = tritonPsSetSamplers;
++    p->pfnVsSetShader                               = tritonVsSetShader;
++    p->pfnDrawIndexed                               = tritonDrawIndexed;
++    p->pfnDraw                                      = tritonDraw;
++    p->pfnDynamicIABufferMapNoOverwrite             = tritonResourceMap;
++    p->pfnDynamicIABufferUnmap                      = tritonResourceUnmap;
++    p->pfnDynamicConstantBufferMapDiscard           = tritonResourceMap;
++    p->pfnDynamicIABufferMapDiscard                 = tritonResourceMap;
++    p->pfnDynamicConstantBufferUnmap                = tritonResourceUnmap;
++    p->pfnPsSetConstantBuffers                      = tritonCs_PS_Set10;
++    p->pfnIaSetInputLayout                          = tritonIaSetInputLayout;
++    p->pfnIaSetVertexBuffers                        = tritonIaSetVertexBuffers;
++    p->pfnIaSetIndexBuffer                          = tritonIaSetIndexBuffer;
++
++    p->pfnDrawIndexedInstanced                      = tritonDrawIndexedInstanced;
++    p->pfnDrawInstanced                             = tritonDrawInstanced;
++    p->pfnDynamicResourceMapDiscard                 = tritonResourceMap;
++    p->pfnDynamicResourceUnmap                      = tritonResourceUnmap;
++    p->pfnGsSetConstantBuffers                      = tritonCs_GS_Set10;
++    p->pfnGsSetShader                               = tritonGsSetShader;
++    p->pfnIaSetTopology                             = tritonIaSetTopology;
++    p->pfnStagingResourceMap                        = tritonResourceMap;
++    p->pfnStagingResourceUnmap                      = tritonResourceUnmap;
++    p->pfnVsSetShaderResources                      = tritonVsSetShaderResources;
++    p->pfnVsSetSamplers                             = tritonVsSetSamplers;
++    p->pfnGsSetShaderResources                      = tritonGsSetShaderResources;
++    p->pfnGsSetSamplers                             = tritonGsSetSamplers;
++    p->pfnSetRenderTargets                          = tritonSetRenderTargets_10;
++    p->pfnShaderResourceViewReadAfterWriteHazard    = tritonShaderResourceViewReadAfterWriteHazard;
++    p->pfnResourceReadAfterWriteHazard              = tritonResourceReadAfterWriteHazard;
++    p->pfnSetBlendState                             = tritonSetBlendState;
++    p->pfnSetDepthStencilState                      = tritonSetDepthStencilState;
++    p->pfnSetRasterizerState                        = tritonSetRasterizerState;
++    p->pfnQueryEnd                                  = tritonQueryEnd;
++    p->pfnQueryBegin                                = tritonQueryBegin;
++    p->pfnResourceCopyRegion                        = tritonResourceCopyRegion;
++    p->pfnResourceUpdateSubresourceUP               = tritonResourceUpdateSubresourceUP;
++    p->pfnSoSetTargets                              = tritonSoSetTargets;
++    p->pfnDrawAuto                                  = tritonDrawAuto;
++    p->pfnSetViewports                              = tritonSetViewports;
++    p->pfnSetScissorRects                           = tritonSetScissorRects;
++    p->pfnClearRenderTargetView                     = tritonClearRenderTargetView;
++    p->pfnClearDepthStencilView                     = tritonClearDepthStencilView;
++    p->pfnSetPredication                            = tritonSetPredication;
++    p->pfnQueryGetData                              = tritonQueryGetData;
++    p->pfnFlush                                     = tritonFlush;
++    p->pfnGenMips                                   = tritonGenerateMips;
++    p->pfnResourceCopy                              = tritonResourceCopy;
++    p->pfnResourceResolveSubresource                = tritonResourceResolveSubresource;
++
++    p->pfnResourceMap                               = tritonResourceMap;
++    p->pfnResourceUnmap                             = tritonResourceUnmap;
++    p->pfnResourceIsStagingBusy                     = tritonResourceIsStagingBusy;
++    p->pfnRelocateDeviceFuncs                       = tritonRelocateDeviceFuncs_10_0;
++    p->pfnCalcPrivateResourceSize                   = tritonCalcPrivateResourceSize_10;
++    p->pfnCalcPrivateOpenedResourceSize             = tritonCalcPrivateOpenedResourceSize;
++    p->pfnCreateResource                            = tritonCreateResource_10;
++    p->pfnOpenResource                              = tritonOpenResource;
++    p->pfnDestroyResource                           = tritonDestroyResource;
++    p->pfnCalcPrivateShaderResourceViewSize         = tritonCalcPrivateSRVSize_10_0;
++    p->pfnCreateShaderResourceView                  = tritonCreateSRV_10_0;
++    p->pfnDestroyShaderResourceView                 = tritonDestroySRV;
++    p->pfnCalcPrivateRenderTargetViewSize           = tritonCalcPrivateRenderTargetViewSize;
++    p->pfnCreateRenderTargetView                    = tritonCreateRenderTargetView;
++    p->pfnDestroyRenderTargetView                   = tritonDestroyRenderTargetView;
++    p->pfnCalcPrivateDepthStencilViewSize           = tritonCalcPrivateDSVSize_10;
++    p->pfnCreateDepthStencilView                    = tritonCreateDSV_10;
++    p->pfnDestroyDepthStencilView                   = tritonDestroyDSV;
++    p->pfnCalcPrivateElementLayoutSize              = tritonCalcPrivateElementLayoutSize;
++    p->pfnCreateElementLayout                       = tritonCreateElementLayout;
++    p->pfnDestroyElementLayout                      = tritonDestroyElementLayout;
++    p->pfnCalcPrivateBlendStateSize                 = tritonCalcPrivateBlendStateSize_10_0;
++    p->pfnCreateBlendState                          = tritonCreateBlendState_10_0;
++    p->pfnDestroyBlendState                         = tritonDestroyBlendState;
++    p->pfnCalcPrivateDepthStencilStateSize          = tritonCalcPrivateDepthStencilStateSize;
++    p->pfnCreateDepthStencilState                   = tritonCreateDepthStencilState;
++    p->pfnDestroyDepthStencilState                  = tritonDestroyDepthStencilState;
++    p->pfnCalcPrivateRasterizerStateSize            = tritonCalcPrivateRasterizerStateSize_10;
++    p->pfnCreateRasterizerState                     = tritonCreateRasterizerState_10;
++    p->pfnDestroyRasterizerState                    = tritonDestroyRasterizerState;
++    p->pfnCalcPrivateShaderSize                     = (PFND3D10DDI_CALCPRIVATESHADERSIZE)tritonCalcPrivateShaderSize;
++    p->pfnCreateVertexShader                        = (PFND3D10DDI_CREATEVERTEXSHADER)tritonCreateVertexShader;
++    p->pfnCreateGeometryShader                      = (PFND3D10DDI_CREATEGEOMETRYSHADER)tritonCreateGeometryShader;
++    p->pfnCreatePixelShader                         = (PFND3D10DDI_CREATEPIXELSHADER)tritonCreatePixelShader;
++    p->pfnCalcPrivateGeometryShaderWithStreamOutput = (PFND3D10DDI_CALCPRIVATEGEOMETRYSHADERWITHSTREAMOUTPUT)tritonCalcPrivateGSWithSOSize;
++    p->pfnCreateGeometryShaderWithStreamOutput      = tritonCreateGSWithSO_10;
++    p->pfnDestroyShader                             = tritonDestroyShader;
++    p->pfnCalcPrivateSamplerSize                    = tritonCalcPrivateSamplerSize;
++    p->pfnCreateSampler                             = tritonCreateSampler;
++    p->pfnDestroySampler                            = tritonDestroySampler;
++    p->pfnCalcPrivateQuerySize                      = tritonCalcPrivateQuerySize;
++    p->pfnCreateQuery                               = tritonCreateQuery;
++    p->pfnDestroyQuery                              = tritonDestroyQuery;
++
++    p->pfnCheckFormatSupport                        = tritonCheckFormatSupport;
++    p->pfnCheckMultisampleQualityLevels             = tritonCheckMultisampleQualityLevels;
++    p->pfnCheckCounterInfo                          = tritonCheckCounterInfo;
++    p->pfnCheckCounter                              = tritonCheckCounter;
++
++    p->pfnDestroyDevice                             = tritonDestroyDevice;
++    p->pfnSetTextFilterSize                         = tritonSetTextFilterSize;
 +}
 +
 +static void tritonFillD3D10_1DeviceFuncs(D3D10_1DDI_DEVICEFUNCS *p)
@@ -367,7 +520,7 @@ index f012201..ebb6a9b 100644
  /* ---------- D3D11_0 device-funcs table ---------- */
  
  static void tritonFillD3D11DeviceFuncs(D3D11DDI_DEVICEFUNCS *p)
-@@ -419,7 +642,7 @@ static void tritonFillD3D11DeviceFuncs(D3D11DDI_DEVICEFUNCS *p)
+@@ -419,7 +780,7 @@ static void tritonFillD3D11DeviceFuncs(D3D11DDI_DEVICEFUNCS *p)
      p->pfnCheckCounter                              = tritonCheckCounter;
  
      p->pfnDestroyDevice                             = tritonDestroyDevice;
@@ -376,7 +529,7 @@ index f012201..ebb6a9b 100644
  
      /* 10.1 entries */
      /* The runtime routes copies between a packed or block-compressed format
-@@ -747,6 +970,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+@@ -747,6 +1108,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
  {
      PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(hAdapter.pDrvPrivate);
      PTRITON_DEVICE  p        = (PTRITON_DEVICE)(pArgs->hDrvDevice.pDrvPrivate);
@@ -385,12 +538,18 @@ index f012201..ebb6a9b 100644
      if (!pAdapter || !p) {
          TR_LOG("CreateDevice: missing pDrvPrivate (adapter=%p, device=%p)",
                 (void *)pAdapter, (void *)p);
-@@ -768,8 +993,15 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+@@ -768,8 +1131,21 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
  
      /* Install the device-funcs table for the requested interface.
       * Higher-tier fillers chain-call the lower-tier ones. */
++    BOOL isD3D10_0 = FALSE;
 +    BOOL isD3D10_1 = FALSE;
      switch (pArgs->Interface) {
++    case D3D10_0_DDI_INTERFACE_VERSION:
++    case D3D10_0_7_DDI_INTERFACE_VERSION:
++        tritonFillD3D10_0DeviceFuncs(pArgs->pDeviceFuncs);
++        isD3D10_0 = TRUE;
++        break;
 +    case D3D10_1_DDI_INTERFACE_VERSION:
 +    case D3D10_1_7_DDI_INTERFACE_VERSION:
 +        tritonFillD3D10_1DeviceFuncs(pArgs->p10_1DeviceFuncs);
@@ -401,7 +560,7 @@ index f012201..ebb6a9b 100644
          tritonFillD3D11DeviceFuncs(pArgs->p11DeviceFuncs);
          break;
      case D3D11_1_DDI_INTERFACE_VERSION:
-@@ -799,7 +1031,38 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+@@ -799,7 +1175,38 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
      p->hRTDevice    = pArgs->hRTDevice;
      p->uIfVersion   = pArgs->Interface;
      p->pAdapter     = pAdapter;
@@ -441,7 +600,7 @@ index f012201..ebb6a9b 100644
      tritonKmInit(&p->Km, pAdapter->hRTAdapter.handle, pArgs->hRTDevice.handle,
                   &p->KTCallbacks);
      p->hRTCoreLayer   = pArgs->hRTCoreLayer;
-@@ -817,15 +1080,19 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+@@ -817,15 +1224,21 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
      const D3D11DDI_3DPIPELINELEVEL level =
          D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pArgs->Flags);
      D3D_FEATURE_LEVEL requested;
@@ -454,7 +613,9 @@ index f012201..ebb6a9b 100644
 -        TR_LOG("CreateDevice: pipeline level %d unsupported (Triton requires >= 10.0; Flags=0x%08x)",
 -               level, pArgs->Flags);
 -        return E_FAIL;
-+    if (isD3D10_1) {
++    if (isD3D10_0) {
++        requested = D3D_FEATURE_LEVEL_10_0;
++    } else if (isD3D10_1) {
 +        requested = D3D_FEATURE_LEVEL_10_1;
 +    } else {
 +        switch (level) {
@@ -470,7 +631,7 @@ index f012201..ebb6a9b 100644
      }
  
      /* Statically-linked internal factory.  Returns the base
-@@ -921,6 +1188,13 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+@@ -921,6 +1334,13 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
  static SIZE_T APIENTRY tritonCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,
                                                     const D3D10DDIARG_CALCPRIVATEDEVICESIZE *pArgs)
  {
@@ -484,7 +645,7 @@ index f012201..ebb6a9b 100644
      (void)hAdapter;
      (void)pArgs;
      return sizeof(TRITON_DEVICE);
-@@ -929,7 +1203,8 @@ static SIZE_T APIENTRY tritonCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,
+@@ -929,7 +1349,8 @@ static SIZE_T APIENTRY tritonCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,
  static HRESULT APIENTRY tritonCloseAdapter(D3D10DDI_HADAPTER hAdapter)
  {
      PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(hAdapter.pDrvPrivate);
@@ -494,10 +655,12 @@ index f012201..ebb6a9b 100644
      if (pAdapter) {
          if (pAdapter->pCapsCtx)
              ID3D11DeviceContext_Release(pAdapter->pCapsCtx);
-@@ -974,7 +1249,10 @@ static UINT32 tritonSelectVersions(UINT64 *pVersions)
+@@ -974,7 +1395,12 @@ static UINT32 tritonSelectVersions(UINT64 *pVersions)
      tritonSharedBridgeAdapterProbe(&probe);
  
      UINT32 n = 0;
++    pVersions[n++] = D3D10_0_DDI_SUPPORTED;
++    pVersions[n++] = D3D10_0_7_DDI_SUPPORTED;
 +    pVersions[n++] = D3D10_1_DDI_SUPPORTED;
 +    pVersions[n++] = D3D10_1_7_DDI_SUPPORTED;
      pVersions[n++] = D3D11_0_DDI_SUPPORTED;
@@ -505,12 +668,12 @@ index f012201..ebb6a9b 100644
      pVersions[n++] = D3D11_1_DDI_SUPPORTED;
      if (!probe.viogpu || probe.no_wddm2_ddi)
          return n;
-@@ -995,13 +1273,19 @@ static HRESULT APIENTRY tritonGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
+@@ -995,13 +1421,19 @@ static HRESULT APIENTRY tritonGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
                                                     UINT64 *pSupportedDDIInterfaceVersions)
  {
      (void)hAdapter;
 -    UINT64 versions[8];
-+    UINT64 versions[12];
++    UINT64 versions[16];
      const UINT32 kCount = tritonSelectVersions(versions);
  
      if (!puEntries)
@@ -526,7 +689,7 @@ index f012201..ebb6a9b 100644
          *puEntries = kCount;
          return S_OK;
      }
-@@ -1057,7 +1341,7 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
+@@ -1057,7 +1489,7 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
                                        const D3D10_2DDIARG_GETCAPS *pArgs)
  {
      PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)hAdapter.pDrvPrivate;
@@ -535,7 +698,7 @@ index f012201..ebb6a9b 100644
      if (!pArgs->pData || !pArgs->DataSize) return S_OK;
      ZeroMemory(pArgs->pData, pArgs->DataSize);
  
-@@ -1281,12 +1565,23 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
+@@ -1281,12 +1713,23 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
  __declspec(dllexport)
  HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
  {
@@ -562,7 +725,7 @@ index f012201..ebb6a9b 100644
  
      pAdapter->hRTAdapter  = pOpenData->hRTAdapter;
  
-@@ -1298,6 +1593,53 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
+@@ -1298,6 +1741,53 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
      p->pfnCloseAdapter           = tritonCloseAdapter;
      p->pfnGetSupportedVersions   = tritonGetSupportedVersions;
      p->pfnGetCaps                = tritonGetCaps;
@@ -618,10 +781,10 @@ index f012201..ebb6a9b 100644
  
 diff --git a/src/virtio/neptune/triton/tritonDDI9.c b/src/virtio/neptune/triton/tritonDDI9.c
 new file mode 100644
-index 0000000..41a8de7
+index 0000000..012af0b
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9.c
-@@ -0,0 +1,1268 @@
+@@ -0,0 +1,1408 @@
 +/*
 + * Minimal D3D9Ex WDDM UMD adapter front-end (OpenAdapter) for Windows 7.
 + *
@@ -879,6 +1042,9 @@ index 0000000..41a8de7
 +               D3DCAPS3_COPY_TO_VIDMEM |
 +               D3DCAPS3_COPY_TO_SYSTEMMEM;
 +    c->PresentationIntervals = D3DPRESENT_INTERVAL_ONE |
++                               D3DPRESENT_INTERVAL_TWO |
++                               D3DPRESENT_INTERVAL_THREE |
++                               D3DPRESENT_INTERVAL_FOUR |
 +                               D3DPRESENT_INTERVAL_IMMEDIATE;
 +    c->CursorCaps = D3DCURSORCAPS_COLOR | D3DCURSORCAPS_LOWRES;
 +
@@ -1287,6 +1453,88 @@ index 0000000..41a8de7
 +    return S_OK;
 +}
 +
++static BYTE *tr9_map_res(TRITON_DEVICE9 *dev, TRITON_RES9 *res, BOOL readOnly, BOOL *outLockedKm)
++{
++    *outLockedKm = FALSE;
++    if (!res)
++        return NULL;
++    if (res->hKmAllocation && dev->rtCallbacks.pfnLockCb) {
++        D3DDDICB_LOCK cb;
++        memset(&cb, 0, sizeof(cb));
++        cb.hAllocation = res->hKmAllocation;
++        cb.Flags.ReadOnly = readOnly ? 1 : 0;
++        cb.Flags.WriteOnly = readOnly ? 0 : 1;
++        HRESULT hr = dev->rtCallbacks.pfnLockCb(dev->hRtDevice, &cb);
++        if (SUCCEEDED(hr) && cb.pData) {
++            *outLockedKm = TRUE;
++            return (BYTE *)cb.pData;
++        }
++    }
++    if (res->pExternalSysMem)
++        return res->pExternalSysMem;
++    if (!res->pSysMem && !readOnly) {
++        res->pSysMem = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, res->size);
++    }
++    return res->pSysMem;
++}
++
++static void tr9_unmap_res(TRITON_DEVICE9 *dev, TRITON_RES9 *res, BOOL lockedKm)
++{
++    if (lockedKm && res && res->hKmAllocation && dev->rtCallbacks.pfnUnlockCb) {
++        D3DDDICB_UNLOCK cb;
++        memset(&cb, 0, sizeof(cb));
++        cb.NumAllocations = 1;
++        cb.phAllocations = &res->hKmAllocation;
++        dev->rtCallbacks.pfnUnlockCb(dev->hRtDevice, &cb);
++    }
++}
++
++static void tr9_copy_rect(BYTE *srcPtr, UINT srcPitch, UINT srcW, UINT srcH, RECT sr,
++                          BYTE *dstPtr, UINT dstPitch, UINT dstW, UINT dstH, RECT dr,
++                          UINT bpp)
++{
++    if (!srcPtr || !dstPtr || bpp == 0 || srcPitch == 0 || dstPitch == 0)
++        return;
++    if (sr.right <= sr.left) { sr.left = 0; sr.right = (LONG)srcW; }
++    if (sr.bottom <= sr.top) { sr.top = 0; sr.bottom = (LONG)srcH; }
++    if (dr.right <= dr.left) { dr.left = 0; dr.right = (LONG)dstW; }
++    if (dr.bottom <= dr.top) { dr.top = 0; dr.bottom = (LONG)dstH; }
++    if (sr.left < 0) sr.left = 0;
++    if (sr.top < 0) sr.top = 0;
++    if (sr.right > (LONG)srcW) sr.right = (LONG)srcW;
++    if (sr.bottom > (LONG)srcH) sr.bottom = (LONG)srcH;
++    if (dr.left < 0) dr.left = 0;
++    if (dr.top < 0) dr.top = 0;
++    if (dr.right > (LONG)dstW) dr.right = (LONG)dstW;
++    if (dr.bottom > (LONG)dstH) dr.bottom = (LONG)dstH;
++    LONG sw = sr.right - sr.left;
++    LONG sh = sr.bottom - sr.top;
++    LONG dw = dr.right - dr.left;
++    LONG dh = dr.bottom - dr.top;
++    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
++        return;
++    if (sw == dw && sh == dh) {
++        SIZE_T rowBytes = (SIZE_T)dw * bpp;
++        for (LONG y = 0; y < dh; ++y) {
++            memcpy(dstPtr + (SIZE_T)(dr.top + y) * dstPitch + (SIZE_T)dr.left * bpp,
++                   srcPtr + (SIZE_T)(sr.top + y) * srcPitch + (SIZE_T)sr.left * bpp,
++                   rowBytes);
++        }
++    } else if (bpp == 4) {
++        UINT32 stepX = (UINT32)(((ULONGLONG)sw << 16) / (ULONGLONG)dw);
++        for (LONG y = 0; y < dh; ++y) {
++            LONG sy = sr.top + (LONG)(((LONGLONG)y * sh) / dh);
++            const UINT32 *srow = (const UINT32 *)(srcPtr + (SIZE_T)sy * srcPitch) + sr.left;
++            UINT32 *drow = (UINT32 *)(dstPtr + (SIZE_T)(dr.top + y) * dstPitch) + dr.left;
++            UINT32 accX = 0;
++            for (LONG x = 0; x < dw; ++x) {
++                drow[x] = srow[accX >> 16];
++                accX += stepX;
++            }
++        }
++    }
++}
++
 +static HRESULT APIENTRY tr9_Blt(HANDLE hDevice, CONST D3DDDIARG_BLT *pData)
 +{
 +    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
@@ -1295,6 +1543,30 @@ index 0000000..41a8de7
 +                pData ? (void *)pData->hSrcResource : NULL,
 +                pData ? (void *)pData->hDstResource : NULL,
 +                pData ? pData->Flags.Value : 0u);
++    if (!dev || !pData)
++        return S_OK;
++    TRITON_RES9 *src = (TRITON_RES9 *)pData->hSrcResource;
++    TRITON_RES9 *dst = (TRITON_RES9 *)pData->hDstResource;
++    /* Only CPU-copy when source is already in fast system memory (e.g. WPF
++     * software surfaces); never read back from uncached KMD/BAR4 allocations. */
++    if (src && dst && !src->isBuffer && !dst->isBuffer && !src->hKmAllocation &&
++        tr9_format_bpp(src->format) == tr9_format_bpp(dst->format)) {
++        UINT blockBytes = 0;
++        if (!tr9_is_dxt_format(src->format, &blockBytes) &&
++            !tr9_is_dxt_format(dst->format, &blockBytes)) {
++            BYTE *sp = src->pExternalSysMem ? src->pExternalSysMem : src->pSysMem;
++            if (sp) {
++                BOOL dstKm = FALSE;
++                BYTE *dp = tr9_map_res(dev, dst, FALSE, &dstKm);
++                if (dp) {
++                    tr9_copy_rect(sp, src->pitch, src->width, src->height, pData->SrcRect,
++                                  dp, dst->pitch, dst->width, dst->height, pData->DstRect,
++                                  tr9_format_bpp(dst->format));
++                }
++                tr9_unmap_res(dev, dst, dstKm);
++            }
++        }
++    }
 +    return S_OK;
 +}
 +
@@ -1305,6 +1577,35 @@ index 0000000..41a8de7
 +        TR9_LOG("TexBlt src=%p dst=%p",
 +                pData ? (void *)pData->hSrcResource : NULL,
 +                pData ? (void *)pData->hDstResource : NULL);
++    if (!dev || !pData)
++        return S_OK;
++    TRITON_RES9 *src = (TRITON_RES9 *)pData->hSrcResource;
++    TRITON_RES9 *dst = (TRITON_RES9 *)pData->hDstResource;
++    if (src && dst && !src->isBuffer && !dst->isBuffer &&
++        tr9_format_bpp(src->format) == tr9_format_bpp(dst->format)) {
++        UINT blockBytes = 0;
++        if (!tr9_is_dxt_format(src->format, &blockBytes) &&
++            !tr9_is_dxt_format(dst->format, &blockBytes)) {
++            RECT sr = pData->SrcRect;
++            if (sr.right <= sr.left) { sr.left = 0; sr.right = (LONG)src->width; }
++            if (sr.bottom <= sr.top) { sr.top = 0; sr.bottom = (LONG)src->height; }
++            RECT dr;
++            dr.left   = pData->DstPoint.x;
++            dr.top    = pData->DstPoint.y;
++            dr.right  = dr.left + (sr.right - sr.left);
++            dr.bottom = dr.top + (sr.bottom - sr.top);
++            BOOL srcKm = FALSE, dstKm = FALSE;
++            BYTE *sp = tr9_map_res(dev, src, TRUE, &srcKm);
++            BYTE *dp = tr9_map_res(dev, dst, FALSE, &dstKm);
++            if (sp && dp) {
++                tr9_copy_rect(sp, src->pitch, src->width, src->height, sr,
++                              dp, dst->pitch, dst->width, dst->height, dr,
++                              tr9_format_bpp(dst->format));
++            }
++            tr9_unmap_res(dev, dst, dstKm);
++            tr9_unmap_res(dev, src, srcKm);
++        }
++    }
 +    return S_OK;
 +}
 +
@@ -1656,10 +1957,12 @@ index 0000000..41a8de7
 +    TRITON_RES9 *src = (TRITON_RES9 *)pData->hSrcResource;
 +    TRITON_RES9 *dst = (TRITON_RES9 *)pData->hDstResource;
 +    if (++dev->nPresent <= 3)
-+        TR9_LOG("Present src=%p(0x%x) dst=%p(0x%x) ctx=%p",
++        TR9_LOG("Present src=%p(0x%x) dst=%p(0x%x) ctx=%p flip=%u fl=0x%x",
 +                (void *)src, src ? src->hKmAllocation : 0u,
 +                (void *)dst, dst ? dst->hKmAllocation : 0u,
-+                (void *)dev->hContext);
++                (void *)dev->hContext,
++                (UINT)pData->FlipInterval,
++                (UINT)pData->Flags.Value);
 +    if (dev->rtCallbacks.pfnPresentCb && dev->hContext && src && src->hKmAllocation) {
 +        D3DDDICB_PRESENT cb;
 +        memset(&cb, 0, sizeof(cb));
@@ -2029,6 +2332,92 @@ index 4a359d5..1d9e847 100644
  _Static_assert(sizeof(VIOGPU_RES_INFO_REQ) == 104, "VIOGPU_RES_INFO_REQ");
  _Static_assert(sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE) == 204,
                 "VIOGPU_CREATE_ALLOCATION_EXCHANGE");
+diff --git a/src/virtio/neptune/triton/tritonQuery.c b/src/virtio/neptune/triton/tritonQuery.c
+index 03eb4d1..a9da46f 100644
+--- a/src/virtio/neptune/triton/tritonQuery.c
++++ b/src/virtio/neptune/triton/tritonQuery.c
+@@ -124,7 +124,13 @@ tritonQueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery,
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_QUERY  q  = (PTRITON_QUERY)(hQuery.pDrvPrivate);
+-    if (!pD || !q || !q->pQuery) return;
++    if (!pD || !q) return;
++    if (q->emulated) {
++        if (pData && DataSize)
++            memset(pData, 0, DataSize);
++        return;
++    }
++    if (!q->pQuery) return;
+     /* DDI's D3D10_DDI_GET_DATA_FLAG values match D3D11_ASYNC_GETDATA_DONOTFLUSH.
+      * GetData returns S_FALSE when the query result isn't ready. The DDI's
+      * QueryGetData is VOID, so we propagate that via pfnSetErrorCb so the
+@@ -143,6 +149,10 @@ tritonSetPredication(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hPred, BOOL Predi
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_QUERY  q  = hPred.pDrvPrivate ? (PTRITON_QUERY)(hPred.pDrvPrivate) : NULL;
+     if (!pD) return;
++    if (q && q->emulated) {
++        ID3D11DeviceContext1_SetPredication(pD->pCtx1, NULL, FALSE);
++        return;
++    }
+     ID3D11DeviceContext1_SetPredication(pD->pCtx1,
+         q ? (ID3D11Predicate *)q->pQuery : NULL, PredicateValue);
+ }
+@@ -795,15 +805,37 @@ TR_CALC_PRIVATE_SIZE(tritonCalcPrivateQuerySize_WDDM2_0, TRITON_QUERY,
+  * so ContextType reaches it.  There is no CreatePredicate1, so predicates
+  * (and every type on a host without Device3) take the 11.0 calls with
+  * ContextType dropped. */
++static bool tritonQueryAllowEmulatedFallback(D3D11_QUERY q)
++{
++    switch (q) {
++    case D3D11_QUERY_PIPELINE_STATISTICS:
++    case D3D11_QUERY_SO_STATISTICS:
++    case D3D11_QUERY_SO_STATISTICS_STREAM0:
++    case D3D11_QUERY_SO_STATISTICS_STREAM1:
++    case D3D11_QUERY_SO_STATISTICS_STREAM2:
++    case D3D11_QUERY_SO_STATISTICS_STREAM3:
++    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
++    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
++    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
++    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
++    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ static void
+ tritonCreateQueryCommon(PTRITON_DEVICE pD, PTRITON_QUERY q,
+                         const D3DWDDM2_0DDIARG_CREATEQUERY *a)
+ {
+     if (!pD || !q) return;
+     q->pQuery = NULL;
++    q->emulated = FALSE;
+ 
+     D3D11_QUERY_DESC1 d = {};
+     d.Query       = tritonQueryDdiToD3D11(a->Query);
++    q->queryType  = d.Query;
+     d.MiscFlags   = (a->MiscFlags & D3D10DDI_QUERY_MISCFLAG_PREDICATEHINT)
+                     ? D3D11_QUERY_MISC_PREDICATEHINT : 0;
+     d.ContextType = tritonContextFlagToEnum(a->ContextType);
+@@ -827,7 +859,16 @@ tritonCreateQueryCommon(PTRITON_DEVICE pD, PTRITON_QUERY q,
+         hr = ID3D11Device3_CreateQuery1(pD->pDev3, &d, &pQuery1);
+         q->pQuery = (ID3D11Query *)pQuery1;
+     }
+-    if (FAILED(hr)) { tritonQueryCreateFailed(pD, d.Query, hr); q->pQuery = NULL; }
++    if (FAILED(hr)) {
++        if (hr == E_NOTIMPL && tritonQueryAllowEmulatedFallback(d.Query)) {
++            TR_LOG("CreateQuery: type %d E_NOTIMPL -> emulated zero fallback", (int)d.Query);
++            q->pQuery = NULL;
++            q->emulated = TRUE;
++            return;
++        }
++        tritonQueryCreateFailed(pD, d.Query, hr);
++        q->pQuery = NULL;
++    }
+ }
+ 
+ void APIENTRY
 diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
 index 6297e75..3597799 100644
 --- a/src/virtio/neptune/triton/tritonResource.c
@@ -2136,6 +2525,50 @@ index a2852e6..e03303f 100644
  /* Binds the host object of a stream-output-only GS, made from the bound
   * source stage's bytecode (DS when tessellating, else VS) and remade when
   * that stage changed since the last bind. Nothing binds until a source
+diff --git a/src/virtio/neptune/triton/tritonState.c b/src/virtio/neptune/triton/tritonState.c
+index 4b20676..d2ac8d5 100644
+--- a/src/virtio/neptune/triton/tritonState.c
++++ b/src/virtio/neptune/triton/tritonState.c
+@@ -72,6 +72,39 @@ tritonDestroyBlendState(D3D10DDI_HDEVICE hDev, D3D10DDI_HBLENDSTATE hState)
+     if (s && s->pState) { ID3D11BlendState1_Release(s->pState); s->pState = NULL; }
+ }
+ 
++/* ---------- Blend (10.0 device table — D3D10.0 desc) ----------
++ * D3D10.0 uses D3D10_DDI_BLEND_DESC with shared blend ops/factors and
++ * per-RT BlendEnable[8] + RenderTargetWriteMask[8]. Upgrade to 11.1 and
++ * delegate. */
++
++TR_CALC_PRIVATE_SIZE(tritonCalcPrivateBlendStateSize_10_0, TRITON_BLENDSTATE,
++                     const D3D10_DDI_BLEND_DESC *pArgs)
++
++void APIENTRY
++tritonCreateBlendState_10_0(D3D10DDI_HDEVICE hDevice,
++                            const D3D10_DDI_BLEND_DESC *pArgs,
++                            D3D10DDI_HBLENDSTATE hState,
++                            D3D10DDI_HRTBLENDSTATE hRTState)
++{
++    D3D11_1_DDI_BLEND_DESC up = {};
++    up.AlphaToCoverageEnable  = pArgs->AlphaToCoverageEnable;
++    up.IndependentBlendEnable = TRUE;
++    for (UINT i = 0; i < D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
++        D3D11_1_DDI_RENDER_TARGET_BLEND_DESC *dst = &up.RenderTarget[i];
++        dst->BlendEnable           = pArgs->BlendEnable[i];
++        dst->LogicOpEnable         = FALSE;
++        dst->SrcBlend              = pArgs->SrcBlend;
++        dst->DestBlend             = pArgs->DestBlend;
++        dst->BlendOp               = pArgs->BlendOp;
++        dst->SrcBlendAlpha         = pArgs->SrcBlendAlpha;
++        dst->DestBlendAlpha        = pArgs->DestBlendAlpha;
++        dst->BlendOpAlpha          = pArgs->BlendOpAlpha;
++        dst->LogicOp               = D3D11_1_DDI_LOGIC_OP_CLEAR;
++        dst->RenderTargetWriteMask = pArgs->RenderTargetWriteMask[i];
++    }
++    tritonCreateBlendState(hDevice, &up, hState, hRTState);
++}
++
+ /* ---------- Blend (11.0 device table — D3D10.1 desc) ----------
+  * The D3D11DDI_DEVICEFUNCS table installs a PFND3D10_1DDI_CREATEBLENDSTATE
+  * slot, so the desc handed in here is D3D10_1_DDI_BLEND_DESC (per-RT
 diff --git a/src/virtio/neptune/triton/tritonView.c b/src/virtio/neptune/triton/tritonView.c
 index 7970564..1d54932 100644
 --- a/src/virtio/neptune/triton/tritonView.c

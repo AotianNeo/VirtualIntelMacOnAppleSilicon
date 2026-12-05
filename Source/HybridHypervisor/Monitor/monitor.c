@@ -4699,6 +4699,27 @@ void mon_sync(void) {
                         c->elr = translate_here(next, 0, 0, false);
                         break;
                     }
+                    // Sleep in-engine via HC_HLT instead of falling back to TCG on every idle HLT.
+                    // Falls back cleanly if IF=0, stop_requested, or hvdbt_wait requests a boundary.
+                    while ((c->rflags_sys & RF_IF) && !c->irq_pending &&
+                           !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
+                        c->req_a[0] = next;
+                        c->req_a[1] = 0;
+                        __atomic_store_n(&c->spill_parked, 1u, __ATOMIC_RELEASE);
+                        hostcall(HC_HLT);
+                        __atomic_store_n(&c->spill_parked, 0u, __ATOMIC_RELEASE);
+                        if (c->req_r[0] != ~0ULL) {
+                            c->irq_pending = (u32)c->req_r[0] + 1;
+                            break;
+                        }
+                        if (c->req_r[1]) {
+                            break;
+                        }
+                    }
+                    if (c->irq_pending && (c->rflags_sys & RF_IF)) {
+                        c->elr = translate_here(next, 0, 0, false);
+                        break;
+                    }
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_HLT, 0, 0);
                 }
                 for (;;) {

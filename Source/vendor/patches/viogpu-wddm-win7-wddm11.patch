@@ -3152,7 +3152,7 @@ index 6660888..ac169d5 100644
      VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAllocation *allocation);
      VioGpuDeviceAllocation(const VioGpuDeviceAllocation &other) = delete;
 diff --git a/viogpu3d/viogpu_vidpn.cpp b/viogpu3d/viogpu_vidpn.cpp
-index a234d8e..d48f35f 100644
+index a234d8e..b9ddd80 100644
 --- a/viogpu3d/viogpu_vidpn.cpp
 +++ b/viogpu3d/viogpu_vidpn.cpp
 @@ -102,19 +102,30 @@ VioGpuVidPN::~VioGpuVidPN()
@@ -3359,7 +3359,7 @@ index a234d8e..d48f35f 100644
              vidpn->ArmVsyncTimer(TRUE);
          }
  
-@@ -2863,9 +2970,81 @@ void VioGpuVidPN::FlipThread(void *ctx)
+@@ -2863,9 +2970,87 @@ void VioGpuVidPN::FlipThread(void *ctx)
          }
      }
  
@@ -3401,8 +3401,14 @@ index a234d8e..d48f35f 100644
 +        return;
 +    }
 +    // Win7's default 15.625 ms tick quantizes both 60 Hz and 120 Hz to 64.1 Hz.
-+    // Request 0.5 ms granularity above 64 Hz, and 1.0 ms at <= 64 Hz.
-+    ULONG desired = (period100ns < 156250LL) ? 5000UL : 10000UL;
++    // Requesting 0.5 ms (2000 Hz) pins the entire system clock to 2000 Hz and
++    // triggers 16k IPIs/s on 8 vCPUs, burning >200% host CPU and regressing
++    // WinSAT mfmedia (HD video decode) below the 5.9 cap.
++    // ArmVsyncTimer accumulates exact 100ns deadlines, so a 4 ms tick (250 Hz)
++    // for >64 Hz and 5 ms (200 Hz) for <=64 Hz preserves exact average VSync
++    // cadence with 8x fewer clock interrupts and lets multimedia apps select
++    // their own 1 ms resolution without being forced to 0.5 ms.
++    ULONG desired = (period100ns < 156250LL) ? 40000UL : 50000UL;
 +    if (m_timerResActive && m_requestedTimerRes100ns == desired)
 +    {
 +        return;
@@ -3441,7 +3447,7 @@ index a234d8e..d48f35f 100644
  // Arm the one-shot vsync timer for the next slot of the absolute schedule
  // (see m_nextVsyncDue).  restart: the schedule starts one period from now
  // (thread start, refresh-rate change).  Otherwise it advances one period
-@@ -2881,19 +3060,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
+@@ -2881,19 +3066,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
      {
          m_nextVsyncDue = now + period;
      }
