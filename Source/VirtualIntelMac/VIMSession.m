@@ -286,6 +286,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSButton *shutdownButton;
 @property NSTimer *resizeTimer;
 @property NSSize lastRequestedSize;
+@property uint32_t lastRequestedRefreshMHz;
+@property id screenParamsObserver;
 @property BOOL resizeArmed;
 @property BOOL hostAssemblyDisplayBootstrap;
 @property NSString *displaySizedBoot;
@@ -397,18 +399,22 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // before restoring the saved outer frame, or each new boot grows it again.
     if(created)[self installWindowControls:NO];
     [self.window setFrameAutosaveName:[@"Guest-" stringByAppendingString:(self.machine.configuration[@"Identifier"]?:self.machine.name)]];
-    self.window.minSize=NSMakeSize(640,440);self.window.acceptsMouseMovedEvents=YES;
+    CGFloat minChrome=MAX(0,NSHeight(self.window.frame)-NSHeight(self.window.contentView.frame));
+    self.window.minSize=self.machine.windowsGuest?NSMakeSize(800,600+minChrome):NSMakeSize(640,440);
+    self.window.acceptsMouseMovedEvents=YES;
     if(created) {
         BOOL restored=[self.window setFrameUsingName:self.window.frameAutosaveName];
         NSScreen *screen=self.window.screen?:NSScreen.mainScreen;
-        NSRect available=NSInsetRect(screen.visibleFrame,24,24);
+        NSRect available=NSInsetRect(screen.visibleFrame,self.machine.windowsGuest?20:24,self.machine.windowsGuest?20:24);
         CGFloat chrome=NSHeight(self.window.frame)-NSHeight(self.window.contentView.frame);
         NSSize content=self.window.contentView.bounds.size;
         if(!restored) {
             // Standard logical desktop sizes, fitted to usable space (not the
             // physical panel pixels). Leave host Dock/menu bar and room around
             // the window visible. Saved user sizes still take precedence.
-            NSSize chosen=VIMDefaultGuestContentSize(screen.visibleFrame.size,chrome);
+            NSSize chosen=self.machine.windowsGuest?
+                VIMDefaultWindowsContentSize(screen.visibleFrame.size,chrome):
+                VIMDefaultGuestContentSize(screen.visibleFrame.size,chrome);
             [self.window setContentSize:chosen];[self.window center];
         }
         else if(NSWidth(self.window.frame)>NSWidth(available)||NSHeight(self.window.frame)>NSHeight(available)) {
@@ -926,11 +932,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [self cleanUp];return NO;
         }
     }
-    self.displayMode=installerDisplay?@"scaled":VIMDisplayMode(self.machine.configuration);self.retinaEnabled=![self.displayMode isEqual:@"scaled"];
+    self.displayMode=(installerDisplay&&!windowsGuest)?@"scaled":VIMDisplayMode(self.machine.configuration);self.retinaEnabled=![self.displayMode isEqual:@"scaled"];
     [content layoutSubtreeIfNeeded];
     CGFloat initialScale=[self.displayMode isEqual:@"retina"]?2:(self.retinaEnabled?self.window.backingScaleFactor:1);
-    NSSize initialPixels=VIMRequestedGuestPixelSizeWithin(self.displayView.bounds.size,initialScale,
-        self.machine.preMetalGuest,[self.displayMode isEqual:@"retina"],NO,self.machine.guestDisplayMaxWidth);
+    NSSize initialPixels=windowsGuest?
+        VIMRequestedWindowsGuestPixelSize(self.displayView.bounds.size,initialScale):
+        VIMRequestedGuestPixelSizeWithin(self.displayView.bounds.size,initialScale,
+            self.machine.preMetalGuest,[self.displayMode isEqual:@"retina"],NO,self.machine.guestDisplayMaxWidth);
     // A fresh Big Sur WindowServer can compose correctly while the first
     // high-resolution PVG scanout remains black on Apple silicon. Starting
     // with a distinct boot mode makes the verified console selection a real
@@ -1234,7 +1242,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-monitor",@"none",
             @"-action",@"reboot=shutdown"]];
         if(windowsNeptuneGPU) {
-            [baseArguments addObjectsFromArray:@[@"-device",@"virtio-vga-gl,hostmem=2G,blob=true,neptune=true"]];
+            uint32_t initialRefreshMHz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
+            self.lastRequestedRefreshMHz=initialRefreshMHz;
+            self.displayView.asynchronousDrawableAcquisition=YES;
+            self.displayView.targetRefreshRateHz=(initialRefreshMHz+500)/1000;
+            [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,hostmem=2G,blob=true,neptune=true,xres=%lu,yres=%lu,refresh_rate=%u",
+                (unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
+            self.lastRequestedSize=initialPixels;
+            if(self.dynamicResolutionEnabled)
+                [self.displayConnection requestWidth:initialPixels.width height:initialPixels.height density:0];
             NSString *com1Log=[self.machine.URL.path stringByAppendingPathComponent:@"State/com1.log"];
             [baseArguments addObjectsFromArray:@[@"-serial",[NSString stringWithFormat:@"file:%@",VIMOptionPath(com1Log)]]];
         }
@@ -1584,7 +1600,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             environment[@"VIM_INPUT_BACKPRESSURE"]=@"1";
             environment[@"VIM_INSTALLER_DISPLAY_SOCKET"]=self.displayConnection.socketPath;
             environment[@"VIM_DISPLAY_EVENT_DRIVEN"]=@"1";
-            environment[@"VIM_DISPLAY_REFRESH_MS"]=@"16";
+            uint32_t refreshMHz=self.lastRequestedRefreshMHz?:VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
+            uint64_t refreshNs=1000000000000ULL/MAX(24000u,refreshMHz);
+            environment[@"VIM_DISPLAY_REFRESH_NS"]=[NSString stringWithFormat:@"%llu",(unsigned long long)refreshNs];
+            environment[@"VIM_DISPLAY_INITIAL_REFRESH_MHZ"]=[NSString stringWithFormat:@"%u",refreshMHz];
+            if(!self.screenParamsObserver) {
+                __weak VIMSession *weakSession=self;
+                self.screenParamsObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+                    [weakSession syncWindowsRefreshRate];
+                }];
+            }
             if(windowsNeptuneGPU) {
                 environment[@"VIM_DISPLAY_GL"]=@"1";
                 environment[@"NPT_BACKEND"]=@"dxmt";
@@ -1812,7 +1837,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(response==NSAlertSecondButtonReturn)[VIMSession chooseOpticalMediaForMachine:self.machine window:self.window];
         });
     }
-    self.resizeArmed=!installerDisplay||(openGLDirectDisplay&&!classicInstaller);
+    BOOL windowsDynamicDisplay=windowsGuest&&windowsNeptuneGPU;
+    self.resizeArmed=!installerDisplay||(openGLDirectDisplay&&!classicInstaller)||windowsDynamicDisplay;
     [self connectControlWithCompletion:^(NSError *failure){
         VIMSession *session=weakSelf;if(!session.task.running)return;
         session.status.stringValue=failure?failure.localizedDescription:VIMLocalized(@"session.running", @"Running");
@@ -2064,6 +2090,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self applyDisplayMode:command[@"Mode"] completion:^(NSDictionary *observed,NSError *error){
             finish(error?@{@"Error":error.localizedDescription}:@{@"Applied":@YES,@"Mode":self.displayMode,@"Observed":observed?:@{}});
         }];return;
+    }
+    if([command[@"Action"] isEqual:@"refresh-rate"]) {
+        NSString *rate=[command[@"Rate"] isKindOfClass:NSString.class]?command[@"Rate"]:nil;
+        if(rate.length) {
+            NSError *error=nil;
+            if(![self.machine saveSettings:@{@"DisplayRefreshRate":rate} error:&error]) {
+                finish(@{@"Error":error.localizedDescription});return;
+            }
+            [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
+        }
+        finish(@{@"Preference":self.displayRefreshRate,@"ActiveHz":@(self.activeRefreshRateHz),
+                 @"RequestedMHz":@(self.lastRequestedRefreshMHz)});return;
     }
     if([command[@"Action"] isEqual:@"network-details"]) {
         NSMutableDictionary *details=[[VIMSession networkDetailsForMachine:self.machine] mutableCopy];
@@ -3508,6 +3546,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         item.state=[self.displayScalingFilter isEqual:item.representedObject]?NSControlStateValueOn:NSControlStateValueOff;
         return YES;
     }
+    if(item.action==@selector(changeDisplayRefreshRate:)) {
+        item.state=[self.displayRefreshRate isEqual:item.representedObject]?NSControlStateValueOn:NSControlStateValueOff;
+        return self.machine.windowsGuest;
+    }
+    if(item.action==@selector(toggleDynamicResolution:)) {
+        item.state=self.dynamicResolutionEnabled?NSControlStateValueOn:NSControlStateValueOff;
+        return self.machine.windowsGuest;
+    }
+    if(item.action==@selector(resetToRecommendedWindowSize:)) {
+        return self.window!=nil&&!(self.window.styleMask&NSWindowStyleMaskFullScreen);
+    }
     if(item.action==@selector(showGuestDiagnostics:))return YES;
     BOOL idle=self.task.running&&!self.preparing&&!self.preparationRequested&&!self.guestPending&&!self.relaunchForGraphics;
     BOOL recorded=[NSFileManager.defaultManager fileExistsAtPath:[self.machine.URL URLByAppendingPathComponent:@"State/GuestInstallation.plist"].path];
@@ -3799,10 +3848,41 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }];
 }
 - (BOOL)supportsRetinaDisplay {return !self.machine.windowsGuest&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);}
+- (BOOL)windowsGuest {return self.machine.windowsGuest;}
+- (BOOL)dynamicResolutionEnabled {
+    NSNumber *v=self.machine.editableConfiguration[@"DynamicResolutionEnabled"];
+    return v?v.boolValue:YES;
+}
+- (NSString *)displayRefreshRate {
+    NSString *v=self.machine.editableConfiguration[@"DisplayRefreshRate"];
+    return [v isKindOfClass:NSString.class]?v:@"auto";
+}
+- (NSUInteger)activeRefreshRateHz {
+    uint32_t mhz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
+    return (mhz+500)/1000;
+}
+- (void)syncWindowsRefreshRate {
+    if(!self.machine.windowsGuest||!self.task.running)return;
+    uint32_t mhz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
+    self.displayView.targetRefreshRateHz=(mhz+500)/1000;
+    if(mhz==self.lastRequestedRefreshMHz)return;
+    self.lastRequestedRefreshMHz=mhz;
+    [self.displayConnection requestRefreshRateMHz:mhz];
+}
 - (NSString *)displayScalingFilter {return VIMDisplayScalingFilter(self.machine.editableConfiguration);}
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
     session.displayView.nearestNeighborScaling=[session.displayScalingFilter isEqual:@"nearest"];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+}
++ (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    [session syncWindowsRefreshRate];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+}
++ (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(session.dynamicResolutionEnabled){session.lastRequestedSize=NSZeroSize;[session scheduleResize];}
     [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
 }
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine {
@@ -3819,15 +3899,44 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(![self.machine saveSettings:@{@"DisplayScalingFilter":filter} error:&error]){VIMPresentError(error,self.window);return;}
     [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
 }
+- (void)changeDisplayRefreshRate:(NSMenuItem *)sender {
+    NSString *rate=sender.representedObject;
+    if(![@[@"auto",@"60",@"75",@"90",@"120",@"144"] containsObject:rate])return;
+    NSError *error=nil;
+    if(![self.machine saveSettings:@{@"DisplayRefreshRate":rate} error:&error]){VIMPresentError(error,self.window);return;}
+    [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
+}
+- (void)toggleDynamicResolution:(id)sender {
+    BOOL next=!self.dynamicResolutionEnabled;
+    NSError *error=nil;
+    if(![self.machine saveSettings:@{@"DynamicResolutionEnabled":@(next)} error:&error]){VIMPresentError(error,self.window);return;}
+    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+    if(next){self.lastRequestedSize=NSZeroSize;[self scheduleResize];}
+}
+- (void)resetToRecommendedWindowSize:(id)sender {
+    if(!self.window||(self.window.styleMask&NSWindowStyleMaskFullScreen))return;
+    NSScreen *screen=self.window.screen?:NSScreen.mainScreen;
+    CGFloat chrome=NSHeight(self.window.frame)-NSHeight(self.window.contentView.frame);
+    NSSize chosen=self.machine.windowsGuest?
+        VIMDefaultWindowsContentSize(screen.visibleFrame.size,chrome):
+        VIMDefaultGuestContentSize(screen.visibleFrame.size,chrome);
+    [self.window setContentSize:chosen];
+    [self.window center];
+    [self.window setFrame:[self.window constrainFrameRect:self.window.frame toScreen:screen] display:YES];
+    self.lastRequestedSize=NSZeroSize;
+    [self scheduleResize];
+}
 - (void)applyDisplayMode:(NSString *)mode completion:(void (^)(NSDictionary *,NSError *))completion {
     if(![@[@"space",@"retina",@"scaled"] containsObject:mode]){completion(nil,VIMSessionError(VIMLocalized(@"session.choose-more-space-retina-or-scaled", @"Choose More Space, Retina or Scaled.")));return;}
     if([mode isEqual:@"retina"]&&!self.supportsRetinaDisplay){completion(nil,VIMSessionError(VIMLocalized(@"session.this-version-of-mac-os-x-supports-more-space-and", @"This version of Mac OS X supports More Space and Scaled, but not Retina resolution.")));return;}
     NSError *error=nil;
     NSDictionary *settings=@{@"DisplayMode":mode,@"RetinaEnabled":@(![mode isEqual:@"scaled"])};
-    if(!self.task.running) {
+    if(!self.task.running||self.machine.windowsGuest) {
         if(![self.machine saveSettings:settings error:&error]){completion(nil,error);return;}
         self.displayMode=mode;self.retinaEnabled=![mode isEqual:@"scaled"];
-        [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];completion(nil,nil);return;
+        [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+        if(self.task.running&&self.machine.windowsGuest){self.lastRequestedSize=NSZeroSize;[self scheduleResize];}
+        completion(nil,nil);return;
     }
     if(!self.resizeArmed||self.preparing||self.guestPending||self.preparationRequested||self.clipboardPending||self.bootPolicyPending||self.displayModePending) {
         completion(nil,VIMSessionError(VIMLocalized(@"session.wait-until-macos-has-reached-the-desktop-and-setup-has", @"Wait until macOS has reached the desktop and setup has finished, then change the resolution again.")));return;
@@ -4393,6 +4502,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.displayView.inputHandler=nil;
     [self.displayConnection stop];[self.displayView discardFrameStorage];
     [self.control close];[self.log closeFile];self.log=nil;
+    if(self.screenParamsObserver){[NSNotificationCenter.defaultCenter removeObserver:self.screenParamsObserver];self.screenParamsObserver=nil;}
     if(self.runtimeDirectory) {
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"control"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"].fileSystemRepresentation);
@@ -4418,23 +4528,35 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
 }
 - (void)windowDidResignKey:(NSNotification *)notification { [self.displayView releasePressedKeys]; }
-- (void)windowDidResize:(NSNotification *)notification { [self scheduleResize]; }
+- (void)windowDidResize:(NSNotification *)notification {
+    if(self.machine.windowsGuest&&self.window.inLiveResize)return;
+    [self scheduleResize];
+}
 - (void)windowDidChangeBackingProperties:(NSNotification *)notification { [self scheduleResize]; }
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+    [self syncWindowsRefreshRate];
+    [self scheduleResize];
+}
 - (void)windowDidEndLiveResize:(NSNotification *)notification { [self scheduleResize]; }
 - (NSApplicationPresentationOptions)window:(NSWindow *)window willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)options {
     return options|NSApplicationPresentationAutoHideToolbar|NSApplicationPresentationAutoHideMenuBar;
 }
 - (void)scheduleResize {
     if(!self.resizeArmed||self.displayModePending||self.hostAssemblyDisplayBootstrap)return;
+    if(self.machine.windowsGuest&&!self.dynamicResolutionEnabled)return;
     [self.resizeTimer invalidate];
     __weak VIMSession *weakSelf=self;
-    self.resizeTimer=[NSTimer scheduledTimerWithTimeInterval:0.15 repeats:NO block:^(NSTimer *timer){
+    NSTimeInterval delay=self.machine.windowsGuest?0.20:0.15;
+    self.resizeTimer=[NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer){
         VIMSession *session=weakSelf;
         if(!session.task.running)return;
+        if(session.machine.windowsGuest&&!session.dynamicResolutionEnabled)return;
         BOOL retina=[session.displayMode isEqual:@"retina"];
         CGFloat factor=retina?2:(session.retinaEnabled?session.window.backingScaleFactor:1);
-        NSSize pixels=VIMRequestedGuestPixelSizeWithin(session.displayView.bounds.size,factor,
-            session.machine.preMetalGuest,retina,session.openGLLargeResizeReady,session.machine.guestDisplayMaxWidth);
+        NSSize pixels=session.machine.windowsGuest?
+            VIMRequestedWindowsGuestPixelSize(session.displayView.bounds.size,factor):
+            VIMRequestedGuestPixelSizeWithin(session.displayView.bounds.size,factor,
+                session.machine.preMetalGuest,retina,session.openGLLargeResizeReady,session.machine.guestDisplayMaxWidth);
         if(NSEqualSizes(pixels,session.lastRequestedSize))return;
         session.lastRequestedSize=pixels;
         [session.displayConnection requestWidth:pixels.width height:pixels.height

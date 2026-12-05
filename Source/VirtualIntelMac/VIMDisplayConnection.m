@@ -45,6 +45,7 @@ static NSError *VIMDisplayError(NSString *message) {
 @property(nonatomic) NSUInteger requestedWidth;
 @property(nonatomic) NSUInteger requestedHeight;
 @property(nonatomic) NSUInteger requestedDensity;
+@property(nonatomic) NSUInteger requestedRefreshMHz;
 @property(nonatomic) uint32_t powerEpoch;
 @property(nonatomic) dispatch_source_t surfaceListener;
 @property(nonatomic) dispatch_source_t surfaceProcessMonitor;
@@ -223,6 +224,7 @@ static NSError *VIMDisplayError(NSString *message) {
     });
     if (!installed) return installationError ?: VIMDisplayError(VIMLocalized(@"displayconnection.the-guest-display-was-closed", @"The guest display was closed."));
     dispatch_async(dispatch_get_main_queue(), ^{
+        if(self.requestedRefreshMHz)[self requestRefreshRateMHz:self.requestedRefreshMHz];
         if(self.requestedWidth)[self requestWidth:self.requestedWidth height:self.requestedHeight density:self.requestedDensity];
     });
     uint64_t sequence = 0;
@@ -291,6 +293,17 @@ static NSError *VIMDisplayError(NSString *message) {
         // The SVGA reader uses the otherwise unused mode-request stride for
         // logical density. PVG still receives zero and owns only pixel size.
         VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=6,.width=(uint32_t)width,.height=(uint32_t)height,.stride=(uint32_t)density};
+        [self sendMessage:message];
+    });
+}
+- (void)requestRefreshRateMHz:(NSUInteger)refreshMHz {
+    NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");
+    if(refreshMHz<24000||refreshMHz>240000||self.stopped)return;
+    self.requestedRefreshMHz=refreshMHz;
+    dispatch_async(self.writer, ^{
+        [self.lock lock];BOOL connected=self.peer>=0;[self.lock unlock];
+        if(!connected)return;
+        VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=10,.width=(uint32_t)refreshMHz};
         [self sendMessage:message];
     });
 }

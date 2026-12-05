@@ -44,6 +44,7 @@ typedef struct VIMDisplay {
     void *metal_handle;
     void (*metal_release)(void *);
     uint32_t metal_x, metal_y, metal_w, metal_h;
+    uint32_t req_width, req_height, req_scale, req_refresh_mhz;
 #ifdef CONFIG_OPENGL
     EGLDisplay egl_dpy;
     EGLConfig egl_cfg;
@@ -174,10 +175,41 @@ static void vim_read(void *opaque)
             if (m->sequence || m->stride > 2 || m->width > 8192 || m->height > 8192) {
                 vim_fail("invalid mode request");
             }
+            s->req_width = m->width;
+            s->req_height = m->height;
+            s->req_scale = m->stride;
             if (qemu_console_ui_info_supported(s->dcl.con)) {
                 QemuUIInfo info = {.width = m->width, .height = m->height,
-                                   .logical_scale = m->stride};
+                                   .logical_scale = m->stride,
+                                   .refresh_rate = s->req_refresh_mhz};
                 qemu_console_set_ui_info(s->dcl.con, &info, false);
+            }
+        } else if (m->operation == APPLE_GFX_APP_SET_REFRESH) {
+            if (m->sequence || m->height || m->stride ||
+                m->width < 24000 || m->width > 240000) {
+                vim_fail("invalid refresh rate request");
+            }
+            if (s->req_refresh_mhz != m->width) {
+                s->req_refresh_mhz = m->width;
+                uint64_t interval_ns = 1000000000000ULL / s->req_refresh_mhz;
+                qemu_console_listener_set_refresh_ns(&s->dcl, interval_ns);
+                if (qemu_console_ui_info_supported(s->dcl.con)) {
+                    uint32_t w = s->req_width;
+                    uint32_t h = s->req_height;
+                    if (!w || !h) {
+                        DisplaySurface *surface = qemu_console_surface(s->dcl.con);
+                        if (surface) {
+                            w = surface_width(surface);
+                            h = surface_height(surface);
+                        }
+                    }
+                    if (w && h) {
+                        QemuUIInfo info = {.width = w, .height = h,
+                                           .logical_scale = s->req_scale,
+                                           .refresh_rate = s->req_refresh_mhz};
+                        qemu_console_set_ui_info(s->dcl.con, &info, false);
+                    }
+                }
             }
         } else if (m->operation == APPLE_GFX_APP_GUEST_POWER ||
                    m->operation == APPLE_GFX_APP_DISPLAY_POWER) {
@@ -683,11 +715,25 @@ void vim_display_init(void)
     /* The opt-in PassthroughOpenGL research display needs a 60-Hz-capable delivery
      * cadence. Keep normal installer behavior unchanged. ACK backpressure
      * still owns the shared frame; a faster poll must never reuse it early. */
-    const char *refresh = getenv("VIM_DISPLAY_REFRESH_MS");
-    unsigned interval;
-    if (refresh && !qemu_strtoui(refresh, NULL, 10, &interval) &&
-        interval >= 5 && interval <= 1000) {
-        s->dcl.update_interval = interval;
+    const char *refresh_ns_env = getenv("VIM_DISPLAY_REFRESH_NS");
+    uint64_t interval_ns = 0;
+    if (refresh_ns_env && !qemu_strtou64(refresh_ns_env, NULL, 10, &interval_ns) &&
+        interval_ns >= 4000000ULL && interval_ns <= 50000000ULL) {
+        s->dcl.update_interval_ns = interval_ns;
+        s->dcl.update_interval = MAX(1ULL, (interval_ns + SCALE_MS / 2) / SCALE_MS);
+    } else {
+        const char *refresh = getenv("VIM_DISPLAY_REFRESH_MS");
+        unsigned interval;
+        if (refresh && !qemu_strtoui(refresh, NULL, 10, &interval) &&
+            interval >= 5 && interval <= 1000) {
+            s->dcl.update_interval = interval;
+        }
+    }
+    const char *init_refresh_mhz_env = getenv("VIM_DISPLAY_INITIAL_REFRESH_MHZ");
+    unsigned init_refresh_mhz = 0;
+    if (init_refresh_mhz_env && !qemu_strtoui(init_refresh_mhz_env, NULL, 10, &init_refresh_mhz) &&
+        init_refresh_mhz >= 24000 && init_refresh_mhz <= 240000) {
+        s->req_refresh_mhz = init_refresh_mhz;
     }
     s->dcl.con = qemu_console_lookup_default();
     if (!s->dcl.con) {

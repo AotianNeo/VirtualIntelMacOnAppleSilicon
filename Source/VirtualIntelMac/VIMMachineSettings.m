@@ -10,6 +10,7 @@
 #import "VIMNetworkDefaults.h"
 #import "VIMSMBService.h"
 #import "VIMHostAudio.h"
+#import "VIMWindowGeometry.h"
 #import "VIMAlerts.h"
 #import "VIMConfigurationTabs.h"
 #import "VIMDiskMaintenance.h"
@@ -468,6 +469,31 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         label.alignment=NSTextAlignmentRight;
         [label.widthAnchor constraintEqualToConstant:labelWidth].active=YES;
         NSMutableArray *rows=[@[@[samplingLabel,filter]] mutableCopy];
+        NSPopUpButton *refreshPopup=nil;
+        if(self.machine.windowsGuest) {
+            uint32_t detectedMHz=60000u;
+            VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&detectedMHz);
+            NSUInteger detectedHz=(detectedMHz+500)/1000;
+            refreshPopup=[NSPopUpButton new];
+            NSArray *rateKeys=@[@"auto",@"60",@"75",@"90",@"120",@"144"];
+            for(NSString *rk in rateKeys) {
+                NSString *title=[rk isEqual:@"auto"]?
+                    [NSString stringWithFormat:VIMLocalized(@"settings.refresh-rate.auto", @"Automatic (%lu Hz)"),(unsigned long)detectedHz]:
+                    [NSString stringWithFormat:@"%@ Hz",rk];
+                [refreshPopup addItemWithTitle:title];
+                refreshPopup.lastItem.representedObject=rk;
+            }
+            NSString *currentRate=[c[@"DisplayRefreshRate"] isKindOfClass:NSString.class]?c[@"DisplayRefreshRate"]:@"auto";
+            for(NSMenuItem *item in refreshPopup.itemArray)if([item.representedObject isEqual:currentRate])[refreshPopup selectItem:item];
+            refreshPopup.target=self;refreshPopup.action=@selector(refreshRateChanged:);
+            NSTextField *refreshLabel=[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")];
+            labelWidth=MAX(labelWidth,refreshLabel.intrinsicContentSize.width);
+            [rows addObject:@[refreshLabel,refreshPopup]];
+            NSButton *autoFit=[NSButton checkboxWithTitle:VIMLocalized(@"settings.auto-fit-window-resolution", @"Auto-fit resolution to window size") target:self action:@selector(dynamicResolutionChanged:)];
+            NSNumber *dynVal=c[@"DynamicResolutionEnabled"];
+            autoFit.state=(dynVal?dynVal.boolValue:YES)?NSControlStateValueOn:NSControlStateValueOff;
+            [rows addObject:@[NSGridCell.emptyContentView,autoFit]];
+        }
         NSPopUpButton *renderer=nil;
         if([self.machine.guest isEqual:@"mojave"]) {
             renderer=[NSPopUpButton new];
@@ -479,6 +505,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSGridView *sampling=[NSGridView gridViewWithViews:rows];
         // The grid must own both controls before their cross-view constraint.
         if(renderer)[renderer.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
+        if(refreshPopup)[refreshPopup.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
         sampling.columnSpacing=12;sampling.rowSpacing=16;
         [sampling columnAtIndex:0].width=labelWidth;
         [sampling columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
@@ -514,7 +541,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         return VIMColumn(@[grid,VIMText(explanation,NO)]);
     }
     if(self.hardwareIndex==2) {
-        NSPopUpButton *region=[NSPopUpButton new];[region addItemsWithTitles:@[VIMLocalized(@"vimmachinesettings.automatic-default", @"Automatic (Default)"),@"On",@"Off"]];
+        NSPopUpButton *region=[NSPopUpButton new];[region addItemsWithTitles:@[VIMLocalized(@"vimmachinesettings.automatic-default", @"Automatic (Default)"),VIMLocalized(@"common.on", @"On"),VIMLocalized(@"common.off", @"Off")]];
         region.identifier=@"MouseRegionAccommodation";region.target=self;region.action=@selector(inputPreferenceChanged:);
         NSUInteger regionIndex=[@[@"automatic",@"on",@"off"] indexOfObject:c[region.identifier]?:@"automatic"];
         [region selectItemAtIndex:regionIndex==NSNotFound?0:regionIndex];
@@ -1108,15 +1135,34 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([self commitSettings:@{@"DisplayScalingFilter":sender.indexOfSelectedItem==0?@"nearest":@"linear"}])
         [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
 }
+- (void)refreshRateChanged:(NSPopUpButton *)sender {
+    NSString *rate=sender.selectedItem.representedObject;
+    if(![rate isKindOfClass:NSString.class])return;
+    if([self commitSettings:@{@"DisplayRefreshRate":rate}])
+        [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
+}
+- (void)dynamicResolutionChanged:(NSButton *)sender {
+    if([self commitSettings:@{@"DynamicResolutionEnabled":@(sender.state==NSControlStateValueOn)}])
+        [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
+}
 - (void)restoreDefaults:(id)sender {
     if(self.hardwareIndex==3) {
         if(![self commitSettings:@{@"MACAddress":@"",@"BridgeInterface":@""}])return;
         [VIMSession changeNetworkMode:@"shared" connected:YES machine:self.machine window:self.window completion:^(NSError *error){if(error)VIMPresentError(error,self.window);[self render];}];return;
     }
     BOOL retina=VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":retina?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"}));
+    NSDictionary *displayDefaults=self.machine.windowsGuest?
+        @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"DisplayScalingFilter":@"nearest",@"DisplayRefreshRate":@"auto",@"DynamicResolutionEnabled":@YES}:
+        @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":retina?@"linear":@"nearest"};
+    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096}:(self.hardwareIndex==1?displayDefaults:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"}));
     if([self commitSettings:settings]) {
-        if(self.hardwareIndex==1)[VIMSession displayScalingPreferencesChangedForMachine:self.machine];
+        if(self.hardwareIndex==1) {
+            [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
+            if(self.machine.windowsGuest) {
+                [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
+                [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
+            }
+        }
         if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];
         [self render];
     }

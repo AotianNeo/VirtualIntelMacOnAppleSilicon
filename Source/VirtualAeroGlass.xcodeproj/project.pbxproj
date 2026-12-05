@@ -3,11 +3,11 @@
 	archiveVersion = 1;
 	classes = {
 	};
-	objectVersion = 77;
+	objectVersion = 110;
 	objects = {
 
 /* Begin PBXFileReference section */
-		048FCBA1307E95CF00AECB5D /* Virtual Intel Mac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Virtual Intel Mac.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		048FCBA1307E95CF00AECB5D /* Virtual Aero Glass.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Virtual Aero Glass.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -44,7 +44,7 @@
 		048FCBA2307E95CF00AECB5D /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				048FCBA1307E95CF00AECB5D /* Virtual Intel Mac.app */,
+				048FCBA1307E95CF00AECB5D /* Virtual Aero Glass.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -52,9 +52,9 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		048FCBA0307E95CF00AECB5D /* Virtual Intel Mac */ = {
+		048FCBA0307E95CF00AECB5D /* Virtual Aero Glass */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 048FCBB0307E95D000AECB5D /* Build configuration list for PBXNativeTarget "Virtual Intel Mac" */;
+			buildConfigurationList = 048FCBB0307E95D000AECB5D /* Build configuration list for PBXNativeTarget "Virtual Aero Glass" */;
 			buildPhases = (
 				048FCB9D307E95CF00AECB5D /* Sources */,
 				048FCB9E307E95CF00AECB5D /* Frameworks */,
@@ -65,9 +65,9 @@
 			fileSystemSynchronizedGroups = (
 				048FCBA3307E95CF00AECB5D /* VirtualIntelMac */,
 			);
-			name = "Virtual Intel Mac";
-			productName = "Virtual Intel Mac";
-			productReference = 048FCBA1307E95CF00AECB5D /* Virtual Intel Mac.app */;
+			name = "Virtual Aero Glass";
+			productName = "Virtual Aero Glass";
+			productReference = 048FCBA1307E95CF00AECB5D /* Virtual Aero Glass.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -84,7 +84,7 @@
 					};
 				};
 			};
-			buildConfigurationList = 048FCB9C307E95CF00AECB5D /* Build configuration list for PBXProject "Virtual Intel Mac" */;
+			buildConfigurationList = 048FCB9C307E95CF00AECB5D /* Build configuration list for PBXProject "VirtualAeroGlass" */;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -99,7 +99,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				048FCBA0307E95CF00AECB5D /* Virtual Intel Mac */,
+				048FCBA0307E95CF00AECB5D /* Virtual Aero Glass */,
 			);
 		};
 /* End PBXProject section */
@@ -121,10 +121,14 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
-		048FCBAE307E95D000AECB5D /* Debug configuration for PBXProject "Virtual Intel Mac" */ = {
+		048FCBAE307E95D000AECB5D /* Debug configuration for PBXProject "VirtualAeroGlass" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = (
+					arm64,
+					x86_64,
+				);
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
@@ -174,21 +178,27 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				ARCHS = "arm64 x86_64";
 				MACOSX_DEPLOYMENT_TARGET = 11.0;
-				__DIAGNOSE_INVALID_DEPLOYMENT_TARGET_AS_ERROR = NO;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lbsm",
+				);
 				SDKROOT = macosx;
-				OTHER_LDFLAGS = "$(inherited) -lbsm";
+				__DIAGNOSE_INVALID_DEPLOYMENT_TARGET_AS_ERROR = NO;
 			};
 			name = Debug;
 		};
-		048FCBAF307E95D000AECB5D /* Release configuration for PBXProject "Virtual Intel Mac" */ = {
+		048FCBAF307E95D000AECB5D /* Release configuration for PBXProject "VirtualAeroGlass" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = (
+					arm64,
+					x86_64,
+				);
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
@@ -232,32 +242,34 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				ARCHS = "arm64 x86_64";
-				ONLY_ACTIVE_ARCH = NO;
 				MACOSX_DEPLOYMENT_TARGET = 11.0;
-				__DIAGNOSE_INVALID_DEPLOYMENT_TARGET_AS_ERROR = NO;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lbsm",
+				);
 				SDKROOT = macosx;
-				OTHER_LDFLAGS = "$(inherited) -lbsm";
+				__DIAGNOSE_INVALID_DEPLOYMENT_TARGET_AS_ERROR = NO;
 			};
 			name = Release;
 		};
-		048FCBB1307E95D000AECB5D /* Debug configuration for PBXNativeTarget "Virtual Intel Mac" */ = {
+		048FCBB1307E95D000AECB5D /* Debug configuration for PBXNativeTarget "Virtual Aero Glass" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon$(VIM_ICON_SUFFIX_$(XCODE_VERSION_MAJOR))";
-				EXCLUDED_SOURCE_FILE_NAMES = "$(inherited) $(VIM_EXCLUDED_ICON_$(XCODE_VERSION_MAJOR))";
-				VIM_ICON_SUFFIX_2600 = 26;
-				VIM_EXCLUDED_ICON_2600 = AppIcon.icon;
-				VIM_EXCLUDED_ICON_2700 = AppIcon26.icon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 55;
 				ENABLE_APP_SANDBOX = NO;
+				EXCLUDED_SOURCE_FILE_NAMES = (
+					"$(inherited)",
+					"$(VIM_EXCLUDED_ICON_$(XCODE_VERSION_MAJOR))",
+				);
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "VirtualIntelMac-Info.plist";
+				INFOPLIST_FILE = "support/App-Info.plist";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				INFOPLIST_KEY_NSMainNibFile = MainMenu;
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Allow your Windows virtual machines to use this Mac’s microphone when a guest app records audio.";
@@ -268,30 +280,32 @@
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 2.2.1;
-				INFOPLIST_FILE = "support/App-Info.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = com.hongyus.virtualaeroglass;
 				PRODUCT_NAME = "Virtual Aero Glass";
 				REGISTER_APP_GROUPS = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				VIM_EXCLUDED_ICON_2600 = AppIcon.icon;
+				VIM_EXCLUDED_ICON_2700 = AppIcon26.icon;
+				VIM_ICON_SUFFIX_2600 = 26;
 			};
 			name = Debug;
 		};
-		048FCBB2307E95D000AECB5D /* Release configuration for PBXNativeTarget "Virtual Intel Mac" */ = {
+		048FCBB2307E95D000AECB5D /* Release configuration for PBXNativeTarget "Virtual Aero Glass" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon$(VIM_ICON_SUFFIX_$(XCODE_VERSION_MAJOR))";
-				EXCLUDED_SOURCE_FILE_NAMES = "$(inherited) $(VIM_EXCLUDED_ICON_$(XCODE_VERSION_MAJOR))";
-				VIM_ICON_SUFFIX_2600 = 26;
-				VIM_EXCLUDED_ICON_2600 = AppIcon.icon;
-				VIM_EXCLUDED_ICON_2700 = AppIcon26.icon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 55;
 				ENABLE_APP_SANDBOX = NO;
+				EXCLUDED_SOURCE_FILE_NAMES = (
+					"$(inherited)",
+					"$(VIM_EXCLUDED_ICON_$(XCODE_VERSION_MAJOR))",
+				);
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "VirtualIntelMac-Info.plist";
+				INFOPLIST_FILE = "support/App-Info.plist";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				INFOPLIST_KEY_NSMainNibFile = MainMenu;
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Allow your Windows virtual machines to use this Mac’s microphone when a guest app records audio.";
@@ -302,31 +316,33 @@
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 2.2.1;
-				INFOPLIST_FILE = "support/App-Info.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = com.hongyus.virtualaeroglass;
 				PRODUCT_NAME = "Virtual Aero Glass";
 				REGISTER_APP_GROUPS = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				VIM_EXCLUDED_ICON_2600 = AppIcon.icon;
+				VIM_EXCLUDED_ICON_2700 = AppIcon26.icon;
+				VIM_ICON_SUFFIX_2600 = 26;
 			};
 			name = Release;
 		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		048FCB9C307E95CF00AECB5D /* Build configuration list for PBXProject "Virtual Intel Mac" */ = {
+		048FCB9C307E95CF00AECB5D /* Build configuration list for PBXProject "VirtualAeroGlass" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				048FCBAE307E95D000AECB5D /* Debug configuration for PBXProject "Virtual Intel Mac" */,
-				048FCBAF307E95D000AECB5D /* Release configuration for PBXProject "Virtual Intel Mac" */,
+				048FCBAE307E95D000AECB5D /* Debug configuration for PBXProject "VirtualAeroGlass" */,
+				048FCBAF307E95D000AECB5D /* Release configuration for PBXProject "VirtualAeroGlass" */,
 			);
 			defaultConfigurationName = Release;
 		};
-		048FCBB0307E95D000AECB5D /* Build configuration list for PBXNativeTarget "Virtual Intel Mac" */ = {
+		048FCBB0307E95D000AECB5D /* Build configuration list for PBXNativeTarget "Virtual Aero Glass" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				048FCBB1307E95D000AECB5D /* Debug configuration for PBXNativeTarget "Virtual Intel Mac" */,
-				048FCBB2307E95D000AECB5D /* Release configuration for PBXNativeTarget "Virtual Intel Mac" */,
+				048FCBB1307E95D000AECB5D /* Debug configuration for PBXNativeTarget "Virtual Aero Glass" */,
+				048FCBB2307E95D000AECB5D /* Release configuration for PBXNativeTarget "Virtual Aero Glass" */,
 			);
 			defaultConfigurationName = Release;
 		};

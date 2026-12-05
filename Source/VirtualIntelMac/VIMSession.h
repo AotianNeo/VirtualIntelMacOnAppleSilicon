@@ -6,7 +6,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSString *displayMode;
 @property(nonatomic, readonly) BOOL supportsRetinaDisplay;
 @property(nonatomic, readonly) NSString *displayScalingFilter;
+@property(nonatomic, readonly) BOOL windowsGuest;
+@property(nonatomic, readonly) BOOL dynamicResolutionEnabled;
+@property(nonatomic, readonly) NSString *displayRefreshRate;
+@property(nonatomic, readonly) NSUInteger activeRefreshRateHz;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
 /// Opens/focuses the window without starting an emulator or acquiring the disk.
 + (void)showMachineWindow:(VIMMachine *)machine;
@@ -48,6 +54,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)resetMachine:(id)sender;
 - (IBAction)changeRetinaMode:(NSMenuItem *)sender;
 - (IBAction)changeDisplayScalingFilter:(NSMenuItem *)sender;
+- (IBAction)changeDisplayRefreshRate:(NSMenuItem *)sender;
+- (IBAction)toggleDynamicResolution:(id)sender;
+- (IBAction)resetToRecommendedWindowSize:(id)sender;
 - (IBAction)takeScreenshot:(id)sender;
 - (IBAction)showNetworkSettings:(id)sender;
 - (IBAction)showSoundSettings:(id)sender;

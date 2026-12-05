@@ -131,6 +131,7 @@ def main():
                {"Action": "display-fingerprint", "Enabled": sys.argv[3] == "on"} if sys.argv[2] == "--display-fingerprint" and len(sys.argv) == 4 and sys.argv[3] in ("on", "off") else
                {"Action": "fullscreen", "Enabled": sys.argv[3] == "on"} if sys.argv[2] == "--fullscreen" and len(sys.argv) == 4 and sys.argv[3] in ("on", "off") else
                {"Action": "display-mode", "Mode": sys.argv[3]} if sys.argv[2] == "--display-mode" and len(sys.argv) == 4 and sys.argv[3] in ("space", "retina", "scaled") else
+               {"Action": "refresh-rate", **({} if len(sys.argv) == 3 else {"Rate": sys.argv[3]})} if sys.argv[2] == "--refresh-rate" and len(sys.argv) in (3, 4) else
                {"Action": "insert-disc", "Path": sys.argv[3], "Slot": int(sys.argv[4]) if len(sys.argv) == 5 else 0} if sys.argv[2] == "--insert-disc" and len(sys.argv) in (4,5) else
                {"Action": "insert-disc", "Path": "", "Slot": int(sys.argv[3]) if len(sys.argv) == 4 else 0} if sys.argv[2] == "--eject-disc" else
                {"Action": "status-probe"} if sys.argv[2] == "--status" else

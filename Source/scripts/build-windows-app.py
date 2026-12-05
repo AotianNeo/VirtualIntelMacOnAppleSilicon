@@ -4,7 +4,7 @@
 Builds/reuses:
   1. Windows-optimized HybridHypervisor (libEngine.a)
   2. arm64 QEMU 11.1.50 (--disable-pvg, -Dhvdbt_engine, Hypervisor entitlement)
-  3. Virtual Intel Mac.xcodeproj (arm64)
+  3. VirtualAeroGlass.xcodeproj (arm64)
   4. Packages Runtime/bin/{qemu-system-x86_64,qemu-img} and Runtime/pc-bios
 """
 import argparse
@@ -89,8 +89,8 @@ def main():
     # 3. Xcode App
     run([
         "xcodebuild",
-        "-project", str(source / "VirtualIntelMac.xcodeproj"),
-        "-scheme", "Virtual Intel Mac",
+        "-project", str(source / "VirtualAeroGlass.xcodeproj"),
+        "-scheme", "Virtual Aero Glass",
         "-configuration", args.configuration,
         "-derivedDataPath", str(app_derived),
         "CODE_SIGNING_ALLOWED=NO",

@@ -101,6 +101,20 @@
             NSMenuItem *item=[self add:[value isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):VIMLocalized(@"ui.linear", @"Linear") action:@selector(changeDisplayScalingFilter:) key:@"" to:filter.submenu target:session];
             item.representedObject=value;item.state=[session.displayScalingFilter isEqual:value]?NSControlStateValueOn:NSControlStateValueOff;
         }
+        if(session.windowsGuest) {
+            NSMenuItem *refresh=[self.viewMenu addItemWithTitle:VIMLocalized(@"menu.refresh-rate", @"Refresh Rate") action:nil keyEquivalent:@""];refresh.submenu=[NSMenu new];
+            NSArray *rates=@[@"auto",@"60",@"75",@"90",@"120",@"144"];
+            for(NSString *value in rates) {
+                NSString *title=[value isEqual:@"auto"]?
+                    [NSString stringWithFormat:VIMLocalized(@"menu.refresh-rate.auto", @"Automatic (%lu Hz)"),(unsigned long)session.activeRefreshRateHz]:
+                    [NSString stringWithFormat:@"%@ Hz",value];
+                NSMenuItem *item=[self add:title action:@selector(changeDisplayRefreshRate:) key:@"" to:refresh.submenu target:session];
+                item.representedObject=value;item.state=[session.displayRefreshRate isEqual:value]?NSControlStateValueOn:NSControlStateValueOff;
+            }
+            NSMenuItem *dyn=[self add:VIMLocalized(@"menu.auto-fit-window-resolution", @"Auto-Fit Window Resolution") action:@selector(toggleDynamicResolution:) key:@"" to:self.viewMenu target:session];
+            dyn.state=session.dynamicResolutionEnabled?NSControlStateValueOn:NSControlStateValueOff;
+        }
+        [self add:VIMLocalized(@"menu.reset-recommended-size", @"Reset to Recommended Size") action:@selector(resetToRecommendedWindowSize:) key:@"" to:self.viewMenu target:session];
         [self.viewMenu addItem:NSMenuItem.separatorItem];[self add:VIMLocalized(@"menu.take-screenshot", @"Take Screenshot…") action:@selector(takeScreenshot:) key:@"" to:self.viewMenu target:session];
     } else {
         for(NSUInteger i=0;i<2;i++){NSMenuItem *item=[self add:i?VIMLocalized(@"menu.compact-view", @"Compact View"):VIMLocalized(@"menu.expanded-view", @"Expanded View") action:@selector(setDensity:) key:@"" to:self.viewMenu target:self];item.tag=i;item.state=self.library.compact==(i==1)?NSControlStateValueOn:NSControlStateValueOff;}

@@ -245,6 +245,8 @@ typedef struct DisplayChangeListenerOps {
 
 struct DisplayChangeListener {
     uint64_t update_interval;
+    /* Adapted from AotianNeo/VirtualIntelMacOnAppleSilicon@5657dbb6 */
+    uint64_t update_interval_ns;
     const DisplayChangeListenerOps *ops;
     DisplayState *ds;
     QemuConsole *con;
@@ -284,6 +286,8 @@ void qemu_console_register_listener(QemuConsole *con,
                                     const DisplayChangeListenerOps *ops);
 void qemu_console_listener_set_refresh(DisplayChangeListener *dcl,
                                        uint64_t interval);
+void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl,
+                                          uint64_t interval_ns);
 void qemu_console_unregister_listener(DisplayChangeListener *dcl);
 
 bool qemu_console_ui_info_supported(const QemuConsole *con);

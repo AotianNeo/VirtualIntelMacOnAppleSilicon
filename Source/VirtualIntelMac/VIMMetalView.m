@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
+#import <QuartzCore/CADisplayLink.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -70,13 +71,18 @@
 @property uint64_t lastFingerprint;
 @property CFTimeInterval lastFingerprintAt, lastDistinctAt;
 @property id<MTLTexture> lastPresentedTexture;
+@property id<MTLTexture> lastGuestTexture;
+@property id<MTLRenderPipelineState> nearestPipeline;
+@property CGSize guestPixelSize;
 @property(nonatomic, copy) NSString *diagnosticsDirectory;
 @property NSMutableSet *pressedKeys;
 @property NSTrackingArea *mouseTracking;
 @property NSCursor *guestCursor;
 @property NSCursor *hiddenCursor;
+@property(nonatomic) BOOL hostCursorHidden;
 @property NSUInteger cursorGlyphUpdates;
 @property NSUInteger cursorVisibilityUpdates;
+@property NSUInteger cursorReassertCount;
 @property NSData *cursorPixels;
 @property NSSize cursorSize;
 @property NSPoint cursorHotspot;
@@ -86,6 +92,13 @@
 @property(nonatomic) BOOL ownsResponderFocus;
 @property id keyMonitor;
 @property id focusObserver;
+@property id becomeKeyObserver;
+@property id appBecomeActiveObserver;
+@property id appResignActiveObserver;
+@property id menuBeginTrackingObserver;
+@property id menuEndTrackingObserver;
+@property(nonatomic,strong) CADisplayLink *promotionDisplayLink API_AVAILABLE(macos(14.0));
+@property CFTimeInterval lastFrameSubmittedAt;
 @property CFMachPortRef eventTap;
 @property CFRunLoopSourceRef eventTapSource;
 @property CGFloat wheelRemainderX;
@@ -132,7 +145,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 @synthesize guestDisplaySleeping=_guestDisplaySleeping;
 - (NSDictionary *)frameDiagnostics {
     NSAssert(NSThread.isMainThread,@"Frame geometry is main-thread owned");
-    NSMutableDictionary *result=[@{@"PixelWidth":@(self.lastPresentedTexture.width),@"PixelHeight":@(self.lastPresentedTexture.height),
+    id<MTLTexture> reportedTexture=self.lastGuestTexture?:self.lastPresentedTexture;
+    NSMutableDictionary *result=[@{@"PixelWidth":@(reportedTexture.width),@"PixelHeight":@(reportedTexture.height),
+        @"DrawableWidth":@(self.lastPresentedTexture.width),@"DrawableHeight":@(self.lastPresentedTexture.height),
         @"ViewWidth":@(self.bounds.size.width),@"ViewHeight":@(self.bounds.size.height),
         @"BackingScale":@(self.window.backingScaleFactor),@"Sleeping":@(self.displaySleeping),
         @"GuestDisplaySleeping":@(self.guestDisplaySleeping),@"DisplayPowerUpdates":@(self.displayPowerUpdates),
@@ -306,6 +321,32 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         self.diagnosticsDirectory=NSProcessInfo.processInfo.environment[@"VIM_FRAME_DIAGNOSTICS"];
         self.measurePresentation=[NSProcessInfo.processInfo.environment[@"VIM_DISPLAY_TIMING"] isEqualToString:@"1"];
         self.device = MTLCreateSystemDefaultDevice(); self.queue = [self.device newCommandQueue];
+        if(self.device) {
+            static NSString *const kNearestShader =
+                @"#include <metal_stdlib>\n"
+                 "using namespace metal;\n"
+                 "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+                 "vertex VOut vim_nearest_vs(uint vid [[vertex_id]]) {\n"
+                 "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+                 "    VOut o; o.pos = float4(p, 0.0, 1.0);\n"
+                 "    o.uv = float2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);\n"
+                 "    return o;\n"
+                 "}\n"
+                 "fragment float4 vim_nearest_fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
+                 "    constexpr sampler s(address::clamp_to_edge, filter::nearest);\n"
+                 "    float4 c = tex.sample(s, in.uv);\n"
+                 "    return float4(c.rgb, 1.0);\n"
+                 "}\n";
+            NSError *shaderErr=nil;
+            id<MTLLibrary> lib=[self.device newLibraryWithSource:kNearestShader options:nil error:&shaderErr];
+            if(lib) {
+                MTLRenderPipelineDescriptor *pdesc=[MTLRenderPipelineDescriptor new];
+                pdesc.vertexFunction=[lib newFunctionWithName:@"vim_nearest_vs"];
+                pdesc.fragmentFunction=[lib newFunctionWithName:@"vim_nearest_fs"];
+                pdesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+                self.nearestPipeline=[self.device newRenderPipelineStateWithDescriptor:pdesc error:&shaderErr];
+            }
+        }
         self.drawableAcquisitionQueue=dispatch_queue_create("com.mac.virtualintelmac.drawable-acquisition",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
         if([NSProcessInfo.processInfo.environment[@"VIM_DISPLAY_DISTINCT"] isEqualToString:@"1"])
@@ -325,16 +366,85 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *event){
             VIMMetalView *view=weakSelf;if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}return event;
         }];
-        self.focusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note){if(note.object==weakSelf.window)[weakSelf releaseInputCapture];}];
+        self.appBecomeActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
+        self.appResignActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
+        self.menuBeginTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf setHostCursorHidden:NO];}];
+        self.menuEndTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
     }
     return self;
 }
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if(self.focusObserver){[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];self.focusObserver=nil;}
+    if(self.becomeKeyObserver){[NSNotificationCenter.defaultCenter removeObserver:self.becomeKeyObserver];self.becomeKeyObserver=nil;}
+    if(!self.window)[self setHostCursorHidden:NO];
+    [self updatePromotionDisplayLink];
+    if(self.window) {
+        __weak VIMMetalView *weakSelf=self;
+        self.focusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];}];
+        self.becomeKeyObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
+    }
+    [self refreshNativeCursor];
+}
 - (void)dealloc {
+    [self setHostCursorHidden:NO];
     [self cancelPendingSurface];
+    if(@available(macOS 14.0,*)) {
+        if(_promotionDisplayLink){[_promotionDisplayLink invalidate];_promotionDisplayLink=nil;}
+    }
     if(self.keyMonitor)[NSEvent removeMonitor:self.keyMonitor];
     if(self.focusObserver)[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];
+    if(self.becomeKeyObserver)[NSNotificationCenter.defaultCenter removeObserver:self.becomeKeyObserver];
+    if(self.appBecomeActiveObserver)[NSNotificationCenter.defaultCenter removeObserver:self.appBecomeActiveObserver];
+    if(self.appResignActiveObserver)[NSNotificationCenter.defaultCenter removeObserver:self.appResignActiveObserver];
+    if(self.menuBeginTrackingObserver)[NSNotificationCenter.defaultCenter removeObserver:self.menuBeginTrackingObserver];
+    if(self.menuEndTrackingObserver)[NSNotificationCenter.defaultCenter removeObserver:self.menuEndTrackingObserver];
     if(_eventTapSource){CFRunLoopRemoveSource(CFRunLoopGetMain(),_eventTapSource,kCFRunLoopCommonModes);CFRelease(_eventTapSource);}
     if(_eventTap){CFMachPortInvalidate(_eventTap);CFRelease(_eventTap);}
+}
+// Adapted from AotianNeo/VirtualIntelMacOnAppleSilicon@27a8e1d0:
+// Keep ProMotion panel at target >60Hz while guest frames are actively arriving,
+// pausing automatically after 500ms of idle to save power.
+- (void)setTargetRefreshRateHz:(NSUInteger)targetRefreshRateHz {
+    if(_targetRefreshRateHz==targetRefreshRateHz)return;
+    _targetRefreshRateHz=targetRefreshRateHz;
+    [self updatePromotionDisplayLink];
+}
+- (void)updatePromotionDisplayLink {
+    if(@available(macOS 14.0,*)) {
+        if(self.promotionDisplayLink) {
+            [self.promotionDisplayLink invalidate];
+            self.promotionDisplayLink=nil;
+        }
+        NSUInteger target=self.targetRefreshRateHz;
+        if(!self.window||target<=60||self.displaySleeping)return;
+        NSInteger maxFPS=self.window.screen.maximumFramesPerSecond;
+        if(maxFPS<=60)return;
+        float clampedMax=(float)MIN((NSUInteger)maxFPS,MAX(target,(NSUInteger)60));
+        CADisplayLink *link=[self displayLinkWithTarget:self selector:@selector(promotionDisplayLinkTick:)];
+        link.preferredFrameRateRange=CAFrameRateRangeMake(60.0f,clampedMax,clampedMax);
+        link.paused=YES;
+        [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        self.promotionDisplayLink=link;
+    }
+}
+- (void)promotionDisplayLinkTick:(CADisplayLink *)link API_AVAILABLE(macos(14.0)) {
+    if(self.displaySleeping||!self.window.visible||self.window.miniaturized||
+       CACurrentMediaTime()-self.lastFrameSubmittedAt>0.5) {
+        link.paused=YES;
+    }
+}
+- (void)viewWillStartLiveResize {
+    [super viewWillStartLiveResize];
+    [self setHostCursorHidden:NO];
+    // Adapted from AotianNeo/VirtualIntelMacOnAppleSilicon@27a8e1d0:
+    // Disable displaySyncEnabled during live resize to prevent VSync stalls.
+    self.presentationLayer.displaySyncEnabled=NO;
+}
+- (void)viewDidEndLiveResize {
+    [super viewDidEndLiveResize];
+    self.presentationLayer.displaySyncEnabled=YES;
+    [self refreshNativeCursor];
 }
 - (void)captureInput {
     self.inputCaptured=YES;
@@ -395,7 +505,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     return resigned;
 }
 - (void)capturePNG:(void (^)(NSData *))completion {
-    id<MTLTexture> texture=self.lastPresentedTexture;
+    id<MTLTexture> texture=self.lastGuestTexture?:self.lastPresentedTexture;
     if(!texture||self.displaySleeping){completion(nil);return;}
     NSUInteger stride=(texture.width*4+255)&~255UL,length=stride*texture.height;
     id<MTLBuffer> buffer=[self.device newBufferWithLength:length options:MTLResourceStorageModeShared];
@@ -416,6 +526,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(self.displaySleeping) {
         self.displayEpoch++;
         self.lastPresentedTexture=nil;
+        self.lastGuestTexture=nil;
         self.presentationLayer.hidden=YES;
         [self cancelPendingSurface];
     }
@@ -424,22 +535,22 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 }
 - (void)setDisplaySleeping:(BOOL)value {
     if(_displaySleeping==value)return;
-    _displaySleeping=value;[self retireSleepingFrame];
+    _displaySleeping=value;[self retireSleepingFrame];[self refreshNativeCursor];
 }
 - (void)setGuestDisplaySleeping:(BOOL)value {
     if(_guestDisplaySleeping==value)return;
-    _guestDisplaySleeping=value;self.displayPowerUpdates++;[self retireSleepingFrame];
+    _guestDisplaySleeping=value;self.displayPowerUpdates++;[self retireSleepingFrame];[self refreshNativeCursor];
 }
 - (void)discardFrameStorage {
     NSAssert(NSThread.isMainThread,@"Presentation is main-thread owned");
     self.displaySleeping=YES;
-    self.displayEpoch++;self.lastPresentedTexture=nil;
+    self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;
     self.presentationLayer.hidden=YES;self.frameBuffer=nil;
     [self cancelPendingSurface];
 }
 - (void)invalidatePresentation {
     NSAssert(NSThread.isMainThread,@"Presentation is main-thread owned");
-    self.displayEpoch++;self.lastPresentedTexture=nil;self.presentationLayer.hidden=YES;
+    self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;self.presentationLayer.hidden=YES;
     [self cancelPendingSurface];
 }
 - (void)setSoftwareCursor:(BOOL)value {
@@ -465,8 +576,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 }
 - (void)updateGuestCursorScale {
     if(!self.cursorPixels)return;
-    CGFloat scale=self.presentationLayer.frame.size.width>0&&self.presentationLayer.drawableSize.width>0?
-        self.presentationLayer.drawableSize.width/self.presentationLayer.frame.size.width:1;
+    CGFloat pixelWidth=self.guestPixelSize.width>0?self.guestPixelSize.width:self.presentationLayer.drawableSize.width;
+    CGFloat scale=self.presentationLayer.frame.size.width>0&&pixelWidth>0?
+        pixelWidth/self.presentationLayer.frame.size.width:1;
     if(fabs(scale-self.cursorPixelsPerPoint)<.001)return;
     self.cursorPixelsPerPoint=scale;
     NSUInteger width=self.cursorSize.width,height=self.cursorSize.height;NSPoint hotspot=self.cursorHotspot;
@@ -482,46 +594,116 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     }
     CGColorSpaceRelease(color);CGDataProviderRelease(provider);
 }
+- (NSCursor *)ensureHiddenCursor {
+    if(!self.hiddenCursor) {
+        NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:1 pixelsHigh:1
+            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace
+            bitmapFormat:NSBitmapFormatAlphaFirst bytesPerRow:4 bitsPerPixel:32];
+        memset(rep.bitmapData,0,4);
+        NSImage *image=[[NSImage alloc] initWithSize:NSMakeSize(1,1)];
+        [image addRepresentation:rep];
+        self.hiddenCursor=[[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
+    }
+    return self.hiddenCursor;
+}
+- (BOOL)pointInsideGuestContent:(NSPoint)point {
+    CGRect frame=self.presentationLayer.frame;
+    return frame.size.width>0&&frame.size.height>0&&
+        NSPointInRect(point,self.bounds)&&CGRectContainsPoint(frame,point);
+}
+- (NSPoint)currentPointerLocationInView {
+    if(!self.window)return NSMakePoint(-1,-1);
+    return [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+}
+- (NSCursor *)effectiveCursorAtPoint:(NSPoint)point {
+    if(!self.window.isKeyWindow||!NSApp.isActive||self.hiddenOrHasHiddenAncestor||![self pointInsideGuestContent:point])
+        return NSCursor.arrowCursor;
+    // Software cursor guests draw the cursor into the framebuffer. Whenever
+    // mouseMoved: is driving the guest pointer inside the active guest content
+    // frame, hide the host cursor regardless of keyboard capture/responder state.
+    if(self.softwareCursor&&!self.displaySleeping)return [self ensureHiddenCursor];
+    if(self.inputCaptured&&!self.guestCursorVisible)return [self ensureHiddenCursor];
+    return self.guestCursor?:NSCursor.arrowCursor;
+}
 - (NSCursor *)effectiveCursor {
-    NSCursor *cursor=self.guestCursor?:NSCursor.arrowCursor;
-    // VGA already draws the guest cursor. Mouse events reach the focused
-    // guest before the first click captures keyboard shortcuts, so don't
-    // overlay a second host cursor while the installer view owns focus.
-    BOOL hideSoftware=self.softwareCursor&&self.window.isKeyWindow&&
-        (self.inputCaptured||self.ownsResponderFocus);
-    if(hideSoftware||(self.inputCaptured&&!self.guestCursorVisible)) {
-        if(!self.hiddenCursor)self.hiddenCursor=[[NSCursor alloc] initWithImage:[[NSImage alloc] initWithSize:NSMakeSize(1,1)] hotSpot:NSZeroPoint];
-        cursor=self.hiddenCursor;
-    }return cursor;
+    return [self effectiveCursorAtPoint:[self currentPointerLocationInView]];
 }
 - (BOOL)pointerInside {
-    return self.window&&NSMouseInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil],self.bounds,self.isFlipped);
+    return self.window&&NSMouseInRect([self currentPointerLocationInView],self.bounds,self.isFlipped);
+}
+- (void)setHostCursorHidden:(BOOL)hidden {
+    if(_hostCursorHidden==hidden)return;
+    _hostCursorHidden=hidden;
+    if(hidden)[NSCursor hide];
+    else [NSCursor unhide];
+}
+- (void)applyCursorAtPoint:(NSPoint)point countReassert:(BOOL)countReassert {
+    if(!self.window||self.hiddenOrHasHiddenAncestor||self.inLiveResize) {
+        [self setHostCursorHidden:NO];
+        return;
+    }
+    BOOL active=self.window.isKeyWindow&&NSApp.isActive;
+    if(!active||![self pointInsideGuestContent:point]) {
+        [self setHostCursorHidden:NO];
+        if(active&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
+            if(NSCursor.currentCursor!=NSCursor.arrowCursor)[NSCursor.arrowCursor set];
+        } else if(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor) {
+            [NSCursor.arrowCursor set];
+        }
+        return;
+    }
+    NSCursor *desired=[self effectiveCursorAtPoint:point];
+    BOOL shouldHide=(self.hiddenCursor!=nil&&desired==self.hiddenCursor);
+    if(shouldHide) {
+        if(!self.hostCursorHidden&&countReassert)self.cursorReassertCount++;
+        [self setHostCursorHidden:YES];
+        if(NSCursor.currentCursor!=desired)[desired set];
+    } else {
+        [self setHostCursorHidden:NO];
+        if(NSCursor.currentCursor!=desired) {
+            [desired set];
+            if(countReassert)self.cursorReassertCount++;
+        }
+    }
 }
 - (void)refreshNativeCursor {
-    [self.window invalidateCursorRectsForView:self];
-    // Rect invalidation alone can leave the previous (including blank) cursor
-    // installed while the pointer remains over this view. Apply state changes
-    // now, but never override a menu/toolbar cursor or a background window.
-    if(self.window.isKeyWindow&&!self.hiddenOrHasHiddenAncestor&&[self pointerInside])[[self effectiveCursor] set];
+    [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:NO];
 }
-- (void)cursorUpdate:(NSEvent *)event {[[self effectiveCursor] set];}
-- (void)resetCursorRects {
-    [self addCursorRect:self.bounds cursor:[self effectiveCursor]];
+- (void)mouseEntered:(NSEvent *)event {
+    NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
+    [self applyCursorAtPoint:p countReassert:NO];
+}
+- (void)mouseExited:(NSEvent *)event {
+    [self setHostCursorHidden:NO];
+    [NSCursor.arrowCursor set];
+}
+- (void)cursorUpdate:(NSEvent *)event {
+    NSPoint p=event.window==self.window?[self convertPoint:event.locationInWindow fromView:nil]:[self currentPointerLocationInView];
+    [self applyCursorAtPoint:p countReassert:NO];
 }
 - (NSDictionary *)cursorDiagnostics {
     NSUInteger visible=0;const uint8_t *pixels=self.cursorPixels.bytes;
     for(NSUInteger i=3;i<self.cursorPixels.length;i+=4)if(pixels[i])visible++;
+    NSPoint p=[self currentPointerLocationInView];
+    NSCursor *effective=[self effectiveCursorAtPoint:p];
+    BOOL effectiveHidden=(self.hiddenCursor!=nil&&effective==self.hiddenCursor);
     return @{@"GuestVisible":@(self.guestCursorVisible),@"SoftwareCursor":@(self.softwareCursor),@"InputCaptured":@(self.inputCaptured),
-        @"WindowKey":@(self.window.isKeyWindow),@"PointerInside":@([self pointerInside]),@"HasGlyph":@(self.guestCursor!=nil),
+        @"WindowKey":@(self.window.isKeyWindow),@"AppActive":@(NSApp.isActive),@"PointerInside":@([self pointerInside]),
+        @"PointerInsideGuestContent":@([self pointInsideGuestContent:p]),@"HasGlyph":@(self.guestCursor!=nil),
         @"GlyphUpdates":@(self.cursorGlyphUpdates),@"VisibilityUpdates":@(self.cursorVisibilityUpdates),
         @"NontransparentPixels":@(visible),@"GlyphWidth":@(self.cursorSize.width),@"GlyphHeight":@(self.cursorSize.height),
-        @"PixelsPerPoint":@(self.cursorPixelsPerPoint),@"EffectiveCursorHidden":@([self effectiveCursor]==self.hiddenCursor)};
+        @"PixelsPerPoint":@(self.cursorPixelsPerPoint),
+        @"EffectiveCursorHidden":@(effectiveHidden),
+        @"HostCursorHidden":@(self.hostCursorHidden),
+        @"CurrentCursorMatchesEffective":@(effectiveHidden?self.hostCursorHidden:(NSCursor.currentCursor==effective)),
+        @"CursorReassertCount":@(self.cursorReassertCount)};
 }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if(self.mouseTracking)[self removeTrackingArea:self.mouseTracking];
     self.mouseTracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect
-        options:NSTrackingMouseMoved|NSTrackingCursorUpdate|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:self userInfo:nil];
+        options:NSTrackingMouseEnteredAndExited|NSTrackingMouseMoved|NSTrackingCursorUpdate|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
+        owner:self userInfo:nil];
     [self addTrackingArea:self.mouseTracking];
 }
 - (void)emit:(NSArray *)events { if(self.inputHandler)self.inputHandler(events); }
@@ -641,7 +823,13 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     // AppKit can deliver mouseMoved to the first responder after the pointer
     // leaves its tracking area. Do not clamp those outside hovers into guest
     // edge motion. A captured drag still needs boundary motion and button-up.
-    if((!NSPointInRect(p,self.bounds)||!CGRectContainsPoint(frame,p))&&!(dragging&&self.inputCaptured))return;
+    BOOL insideGuest=NSPointInRect(p,self.bounds)&&CGRectContainsPoint(frame,p);
+    if(!insideGuest) {
+        if(!dragging)[self applyCursorAtPoint:p countReassert:NO];
+        if(!(dragging&&self.inputCaptured))return;
+    } else {
+        [self applyCursorAtPoint:p countReassert:YES];
+    }
     int x=(int)(MAX(0,MIN(1,(p.x-frame.origin.x)/frame.size.width))*32767);
     int y=(int)(MAX(0,MIN(1,1-(p.y-frame.origin.y)/frame.size.height))*32767);
     [self emit:@[@{@"type":@"abs",@"data":@{@"axis":@"x",@"value":@(x)}},
@@ -721,7 +909,8 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 }
 - (void)layout {
     [super layout];
-    CGSize pixels = self.presentationLayer.drawableSize;
+    CGSize pixels = self.guestPixelSize.width > 0 && self.guestPixelSize.height > 0 ?
+        self.guestPixelSize : self.presentationLayer.drawableSize;
     CGRect bounds = self.bounds, content = bounds;
     if (pixels.width > 0 && pixels.height > 0) {
         CGFloat scale = MIN(bounds.size.width / pixels.width, bounds.size.height / pixels.height);
@@ -733,6 +922,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         [CATransaction begin]; [CATransaction setDisableActions:YES];
         self.presentationLayer.frame = content;self.presentationLayoutUpdates++;
         [CATransaction commit];
+        [self refreshNativeCursor];
     }
     [self updateGuestCursorScale];
 }
@@ -805,9 +995,30 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         if(superseded)superseded(NO);
         return;
     }
-    CGSize drawableSize=CGSizeMake(width,height);
-    if(!CGSizeEqualToSize(self.presentationLayer.drawableSize,drawableSize))self.presentationLayer.drawableSize=drawableSize;
+    self.guestPixelSize=CGSizeMake(width,height);
     [self layout];
+    NSUInteger drawableW=width,drawableH=height;
+    // In fullscreen Direct-to-Display scanout, Apple Silicon's DCP hardware
+    // scaler ignores CALayer.magnificationFilter=kCAFilterNearest while frames
+    // are actively arriving, causing linear blur during motion that snaps back
+    // to nearest once idle. Render nearest-neighbor at native backing pixels so
+    // the drawable is 1:1 with the physical panel and stays crisp at 120Hz.
+    if(self.nearestNeighborScaling&&self.nearestPipeline) {
+        CGFloat backingScale=self.window.backingScaleFactor>0?self.window.backingScaleFactor:1.0;
+        NSUInteger backingW=(NSUInteger)llround(self.presentationLayer.frame.size.width*backingScale);
+        NSUInteger backingH=(NSUInteger)llround(self.presentationLayer.frame.size.height*backingScale);
+        if(backingW>=320&&backingH>=200&&backingW<=8192&&backingH<=8192&&(backingW>width||backingH>height)) {
+            drawableW=backingW;drawableH=backingH;
+        }
+    }
+    CGSize drawableSize=CGSizeMake(drawableW,drawableH);
+    if(!CGSizeEqualToSize(self.presentationLayer.drawableSize,drawableSize))self.presentationLayer.drawableSize=drawableSize;
+    if(@available(macOS 14.0,*)) {
+        if(self.promotionDisplayLink) {
+            self.lastFrameSubmittedAt=CACurrentMediaTime();
+            if(self.promotionDisplayLink.paused)self.promotionDisplayLink.paused=NO;
+        }
+    }
     CFTimeInterval submitted=self.measurePresentation?CACurrentMediaTime():0;
     NSUInteger epoch=self.displayEpoch;
     self.frameInFlight=YES; // Includes drawable acquisition; one job per view.
@@ -821,7 +1032,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             CFTimeInterval elapsed=measure?CACurrentMediaTime()-began:0;
             dispatch_async(dispatch_get_main_queue(),^{
                 if(measure){self.nextDrawableSeconds+=elapsed;self.nextDrawableMaxSeconds=MAX(self.nextDrawableMaxSeconds,elapsed);}
-                [self encodeWidth:width height:height stride:stride sourceTexture:sourceTexture drawable:drawable
+                [self encodeWidth:width height:height drawableWidth:drawableW drawableHeight:drawableH stride:stride sourceTexture:sourceTexture drawable:drawable
                     acquisitionEpoch:epoch submitted:submitted offered:offered completion:completion];
             });
             }
@@ -832,18 +1043,19 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             double elapsed=CACurrentMediaTime()-submitted;self.nextDrawableSeconds+=elapsed;
             self.nextDrawableMaxSeconds=MAX(self.nextDrawableMaxSeconds,elapsed);
         }
-        [self encodeWidth:width height:height stride:stride sourceTexture:sourceTexture drawable:drawable
+        [self encodeWidth:width height:height drawableWidth:drawableW drawableHeight:drawableH stride:stride sourceTexture:sourceTexture drawable:drawable
             acquisitionEpoch:epoch submitted:submitted offered:offered completion:completion];
     }
 }
-- (void)encodeWidth:(NSUInteger)width height:(NSUInteger)height stride:(NSUInteger)stride
+- (void)encodeWidth:(NSUInteger)width height:(NSUInteger)height
+    drawableWidth:(NSUInteger)drawableW drawableHeight:(NSUInteger)drawableH stride:(NSUInteger)stride
     sourceTexture:(id<MTLTexture>)sourceTexture drawable:(id<CAMetalDrawable>)drawable
     acquisitionEpoch:(NSUInteger)acquisitionEpoch submitted:(CFTimeInterval)submitted offered:(CFTimeInterval)offered
     completion:(void (^)(BOOL))completion {
     NSAssert(NSThread.isMainThread,@"Frame selection and encoding are main-thread owned");
     if(!drawable || acquisitionEpoch!=self.displayEpoch || self.displaySleeping ||
        !self.window.visible || self.window.miniaturized ||
-       drawable.texture.width!=width || drawable.texture.height!=height ||
+       drawable.texture.width!=drawableW || drawable.texture.height!=drawableH ||
        (self.pendingSurfaceCompletion && (self.pendingSurfaceWidth!=width || self.pendingSurfaceHeight!=height ||
                                          self.pendingSurfaceEpoch!=acquisitionEpoch))){
         self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return;
@@ -867,18 +1079,41 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     // querying texture after present; the completion handler needs this same
     // resource, not a new drawable or an additional copy.
     id<MTLTexture> presentedTexture=drawable.texture;
-    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
-    if (!blit) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
-    // Same GPU copy required by the command-line renderer; no CPU readback,
-    // new pixel allocation, network frame encoding or intermediate texture.
-    if(sourceTexture) {
-        [blit copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-            sourceSize:MTLSizeMake(width,height,1) toTexture:presentedTexture destinationSlice:0
-            destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-    } else [blit copyFromBuffer:self.frameBuffer sourceOffset:0 sourceBytesPerRow:stride
-        sourceBytesPerImage:stride * height sourceSize:MTLSizeMake(width, height, 1)
-        toTexture:presentedTexture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
+    id<MTLTexture> guestTexture=nil;
+    if(self.nearestNeighborScaling && self.nearestPipeline && (drawableW!=width || drawableH!=height)) {
+        if(sourceTexture) {
+            guestTexture=sourceTexture;
+        } else {
+            MTLTextureDescriptor *tdesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
+            tdesc.storageMode=MTLStorageModeShared;
+            tdesc.usage=MTLTextureUsageShaderRead;
+            guestTexture=[self.frameBuffer newTextureWithDescriptor:tdesc offset:0 bytesPerRow:stride];
+        }
+        if(!guestTexture) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        MTLRenderPassDescriptor *rpd=[MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture=presentedTexture;
+        rpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction=MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:rpd];
+        if(!enc) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        [enc setRenderPipelineState:self.nearestPipeline];
+        [enc setFragmentTexture:guestTexture atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+    } else {
+        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+        if (!blit) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        // Same GPU copy required by the command-line renderer; no CPU readback,
+        // new pixel allocation, network frame encoding or intermediate texture.
+        if(sourceTexture) {
+            [blit copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                sourceSize:MTLSizeMake(width,height,1) toTexture:presentedTexture destinationSlice:0
+                destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        } else [blit copyFromBuffer:self.frameBuffer sourceOffset:0 sourceBytesPerRow:stride
+            sourceBytesPerImage:stride * height sourceSize:MTLSizeMake(width, height, 1)
+            toTexture:presentedTexture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+    }
     NSUInteger epoch=self.displayEpoch;
     VIMPresentedFingerprint *fingerprint=nil;id<MTLBuffer> fingerprintOutput=nil;NSUInteger fingerprintWords=0;
     if(self.measureFingerprint) {
@@ -974,7 +1209,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
                 fingerprint.gpuReady=YES;[self resolveFingerprint:fingerprint];}
             self.frameInFlight = NO;
             BOOL current=finished.status==MTLCommandBufferStatusCompleted&&epoch==self.displayEpoch&&!self.displaySleeping;
-            if(current){self.lastPresentedTexture=presentedTexture;self.presentationLayer.hidden=NO;
+            if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;self.presentationLayer.hidden=NO;
                 self.completedFrames++;self.lastFrameCompletedAt=CACurrentMediaTime();}
             // Explicit developer diagnostic only. Snapshot our own shared frame
             // after successful GPU presentation, before returning its ownership.

@@ -37,6 +37,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Developer-controlled until qualified: wait for a swap drawable away from
 /// the input thread, selecting the newest immutable source before encoding.
 @property(nonatomic) BOOL asynchronousDrawableAcquisition;
+/// Target refresh rate in Hz (e.g. 60, 120) for ProMotion CADisplayLink pacing.
+@property(nonatomic) NSUInteger targetRefreshRateHz;
 /// Explicit developer-only measurement; GPU fingerprints, not full-image CPU
 /// readback. Off in normal launches. No guest or input connection is touched.
 - (void)setFingerprintMeasurementEnabled:(BOOL)enabled;

@@ -14,7 +14,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在创建虚拟Intel Mac"
+            "value" : "正在创建虚拟机"
           }
         }
       }
@@ -68,7 +68,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "切换虚拟机库不会移动现有虚拟Intel Mac。正在进行的设置会继续使用原位置。"
+            "value" : "切换虚拟机库不会移动现有虚拟机。正在进行的设置会继续使用原位置。"
           }
         }
       }
@@ -134,13 +134,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Check the Virtual Intel Mac releases page for a version compatible with this Mac."
+            "value" : "Check the Virtual Aero Glass releases page for a version compatible with this Mac."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请前往虚拟Intel Mac发布页面，查找兼容此Mac的版本。"
+            "value" : "请前往Virtual Aero Glass 发布页面，查找兼容此Mac的版本。"
           }
         }
       }
@@ -152,13 +152,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose a Virtual Intel Mac package (.vintelmac)."
+            "value" : "Choose a Virtual Aero Glass package (.vintelmac)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请选择虚拟Intel Mac包（.vintelmac）。"
+            "value" : "请选择Virtual Aero Glass 虚拟机包（.vintelmac）。"
           }
         }
       }
@@ -194,7 +194,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "创建虚拟Intel Mac时，下载文件会显示在这里。"
+            "value" : "创建虚拟机时，下载文件会显示在这里。"
           }
         }
       }
@@ -356,7 +356,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "保留准备完成的安装器应用和磁盘映像，以便用于其他虚拟Intel Mac。准备过程中的临时文件始终会被清理。如果关闭此选项，安装映像将在操作系统安装完成且图形加速验证通过后移除。"
+            "value" : "保留准备完成的安装器应用和磁盘映像，以便用于其他虚拟机。准备过程中的临时文件始终会被清理。如果关闭此选项，安装映像将在操作系统安装完成且图形加速验证通过后移除。"
           }
         }
       }
@@ -464,7 +464,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在运行：%@\n\n关闭前，请保存各虚拟Intel Mac中的工作。“强制停止”会立即停止虚拟Intel Mac，不会等待macOS完成关机。"
+            "value" : "正在运行：%@\n\n关闭前，请保存各虚拟机中的工作。“强制停止”会立即停止虚拟机，不会等待macOS完成关机。"
           }
         }
       }
@@ -572,7 +572,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "关闭虚拟Intel Mac并退出？"
+            "value" : "关闭虚拟机并退出？"
           }
         }
       }
@@ -608,7 +608,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "应用将保持打开，以便你查看虚拟Intel Mac的窗口。如果客户机工具不可用，请从虚拟Intel Mac的苹果菜单中选择“关机”。仅在虚拟Intel Mac无响应时使用“强制停止”。"
+            "value" : "应用将保持打开，以便你查看虚拟机的窗口。如果客户机工具不可用，请从虚拟机的苹果菜单中选择“关机”。仅在虚拟机无响应时使用“强制停止”。"
           }
         }
       }
@@ -620,13 +620,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Turn off Rosetta for Virtual Intel Mac"
+            "value" : "Turn off Rosetta for Virtual Aero Glass"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "关闭虚拟Intel Mac的Rosetta运行模式"
+            "value" : "关闭Virtual Aero Glass 的 Rosetta运行模式"
           }
         }
       }
@@ -656,13 +656,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac Library"
+            "value" : "Virtual Aero Glass Library"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac库"
+            "value" : "Virtual Aero Glass 虚拟机库"
           }
         }
       }
@@ -674,13 +674,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac needs to run natively on this Apple silicon Mac. Quit the app, select it in Finder, and choose File → Get Info. Turn off “Open using Rosetta”, then open the app again."
+            "value" : "Virtual Aero Glass needs to run natively on this Apple silicon Mac. Quit the app, select it in Finder, and choose File → Get Info. Turn off “Open using Rosetta”, then open the app again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac需要在此Apple芯片Mac上原生运行。请退出应用，在访达中选中它，然后选择“文件”→“显示简介”。关闭“使用Rosetta打开”，再重新打开应用。"
+            "value" : "Virtual Aero Glass 需要在此Apple芯片Mac上原生运行。请退出应用，在访达中选中它，然后选择“文件”→“显示简介”。关闭“使用Rosetta打开”，再重新打开应用。"
           }
         }
       }
@@ -692,13 +692,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac Project"
+            "value" : "Virtual Aero Glass Project"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac项目"
+            "value" : "Virtual Aero Glass 项目"
           }
         }
       }
@@ -710,13 +710,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac folder"
+            "value" : "Virtual Aero Glass folder"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac文件夹"
+            "value" : "Virtual Aero Glass 文件夹"
           }
         }
       }
@@ -728,13 +728,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac folder:"
+            "value" : "Virtual Aero Glass folder:"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac文件夹："
+            "value" : "Virtual Aero Glass 文件夹："
           }
         }
       }
@@ -752,7 +752,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请等待新磁盘创建完成后再退出。现有虚拟Intel Mac不受影响。"
+            "value" : "请等待新磁盘创建完成后再退出。现有虚拟机不受影响。"
           }
         }
       }
@@ -770,7 +770,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac仍在关机"
+            "value" : "虚拟机仍在关机"
           }
         }
       }
@@ -806,7 +806,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请重新输入虚拟Intel Mac的设置密码。此Mac上无法访问已保存的凭据。"
+            "value" : "请重新输入虚拟机的设置密码。此Mac上无法访问已保存的凭据。"
           }
         }
       }
@@ -842,7 +842,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法准备自动设置光盘。诊断文件已保存在此虚拟Intel Mac的State文件夹中。"
+            "value" : "无法准备自动设置光盘。诊断文件已保存在此虚拟机的State文件夹中。"
           }
         }
       }
@@ -932,7 +932,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已保存的自动设置目标与此虚拟Intel Mac不符。"
+            "value" : "已保存的自动设置目标与此虚拟机不符。"
           }
         }
       }
@@ -1526,7 +1526,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟机库中的另一台虚拟Intel Mac正在准备安装器。请等待完成后重试。"
+            "value" : "此虚拟机库中的另一台虚拟机正在准备安装器。请等待完成后重试。"
           }
         }
       }
@@ -1544,7 +1544,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "确定要取消创建此虚拟Intel Mac吗？"
+            "value" : "确定要取消创建此虚拟机吗？"
           }
         }
       }
@@ -1634,7 +1634,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "检查虚拟Intel Mac的账户"
+            "value" : "检查虚拟机的账户"
           }
         }
       }
@@ -1652,7 +1652,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在检查下载并准备虚拟Intel Mac…"
+            "value" : "正在检查下载并准备虚拟机…"
           }
         }
       }
@@ -1832,7 +1832,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "配置虚拟Intel Mac"
+            "value" : "配置虚拟机"
           }
         }
       }
@@ -1868,7 +1868,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法创建此虚拟Intel Mac。"
+            "value" : "无法创建此虚拟机。"
           }
         }
       }
@@ -1880,13 +1880,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Create Virtual Intel Mac"
+            "value" : "Create Virtual Machine"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "创建虚拟Intel Mac"
+            "value" : "创建虚拟机"
           }
         }
       }
@@ -1994,7 +1994,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "下载文件和已创建的虚拟Intel Mac均会保留。"
+            "value" : "下载文件和已创建的虚拟机均会保留。"
           }
         }
       }
@@ -2012,7 +2012,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "从Apple下载。安装器准备就绪后，虚拟Intel Mac将自动启动。"
+            "value" : "从Apple下载。安装器准备就绪后，虚拟机将自动启动。"
           }
         }
       }
@@ -2066,7 +2066,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请输入虚拟Intel Mac的名称"
+            "value" : "请输入虚拟机的名称"
           }
         }
       }
@@ -2084,7 +2084,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请输入虚拟Intel Mac的密码"
+            "value" : "请输入虚拟机的密码"
           }
         }
       }
@@ -2192,7 +2192,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "为此虚拟Intel Mac命名，以便在虚拟机库中找到它。"
+            "value" : "为此虚拟机命名，以便在虚拟机库中找到它。"
           }
         }
       }
@@ -2336,7 +2336,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "安装器已就绪。正在创建虚拟Intel Mac。"
+            "value" : "安装器已就绪。正在创建虚拟机。"
           }
         }
       }
@@ -2606,7 +2606,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在准备虚拟Intel Mac安装器"
+            "value" : "正在准备虚拟机安装器"
           }
         }
       }
@@ -2624,7 +2624,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在准备虚拟Intel Mac…"
+            "value" : "正在准备虚拟机…"
           }
         }
       }
@@ -2696,7 +2696,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启动后自动登录此虚拟Intel Mac。密码由客户机的标准自动登录服务保存。"
+            "value" : "启动后自动登录此虚拟机。密码由客户机的标准自动登录服务保存。"
           }
         }
       }
@@ -2876,7 +2876,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac"
+            "value" : "此虚拟机"
           }
         }
       }
@@ -3182,7 +3182,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法设置虚拟Intel Mac"
+            "value" : "无法设置虚拟机"
           }
         }
       }
@@ -3200,7 +3200,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac已准备好安装%@。"
+            "value" : "虚拟机已准备好安装%@。"
           }
         }
       }
@@ -3218,7 +3218,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac已保存到虚拟机库，但无法启动：%@"
+            "value" : "虚拟机已保存到虚拟机库，但无法启动：%@"
           }
         }
       }
@@ -3236,7 +3236,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在创建虚拟Intel Mac。请等待此步骤完成后再关闭窗口。"
+            "value" : "正在创建虚拟机。请等待此步骤完成后再关闭窗口。"
           }
         }
       }
@@ -3254,7 +3254,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac将自动完成安装和设置。"
+            "value" : "虚拟机将自动完成安装和设置。"
           }
         }
       }
@@ -3290,7 +3290,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "包含应用及虚拟Intel Mac配置摘要和近期日志。分享前请检查压缩包的内容。"
+            "value" : "包含应用及虚拟机配置摘要和近期日志。分享前请检查压缩包的内容。"
           }
         }
       }
@@ -3470,7 +3470,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "受密码保护的磁盘映像无法连接到虚拟Intel Mac。请选择未加密的映像。"
+            "value" : "受密码保护的磁盘映像无法连接到虚拟机。请选择未加密的映像。"
           }
         }
       }
@@ -3554,13 +3554,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This image uses a disk format or compression method that Virtual Intel Mac can’t read. Choose an ISO, CDR or Toast image, or a DMG that is uncompressed or uses zlib, bzip2 or LZFSE compression. No conversion was attempted, and your original image hasn’t been changed."
+            "value" : "This image uses a disk format or compression method that Virtual Aero Glass can’t read. Choose an ISO, CDR or Toast image, or a DMG that is uncompressed or uses zlib, bzip2 or LZFSE compression. No conversion was attempted, and your original image hasn’t been changed."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此映像使用了虚拟Intel Mac无法读取的磁盘格式或压缩方式。请选择ISO、CDR、Toast映像，或未压缩、使用zlib、bzip2或LZFSE压缩的DMG。"
+            "value" : "此映像使用了虚拟机无法读取的磁盘格式或压缩方式。请选择ISO、CDR、Toast映像，或未压缩、使用zlib、bzip2或LZFSE压缩的DMG。"
           }
         }
       }
@@ -3578,7 +3578,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的USB端口已被占用。请断开其他映像或USB设备，然后重试。"
+            "value" : "此虚拟机的USB端口已被占用。请断开其他映像或USB设备，然后重试。"
           }
         }
       }
@@ -3590,13 +3590,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac can’t read this image. Choose it again using Connect Image, and allow access if macOS asks."
+            "value" : "Virtual Aero Glass can’t read this image. Choose it again using Connect Image, and allow access if macOS asks."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac无法读取此映像。请使用“连接映像”重新选择，并在macOS询问时允许访问。"
+            "value" : "虚拟机无法读取此映像。请使用“连接映像”重新选择，并在macOS询问时允许访问。"
           }
         }
       }
@@ -3776,7 +3776,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "压缩此虚拟Intel Mac的磁盘？"
+            "value" : "压缩此虚拟机的磁盘？"
           }
         }
       }
@@ -3794,7 +3794,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在压缩虚拟Intel Mac磁盘"
+            "value" : "正在压缩虚拟机磁盘"
           }
         }
       }
@@ -3866,7 +3866,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "磁盘维护无法跟随链接，也无法操作此虚拟Intel Mac包之外的文件。"
+            "value" : "磁盘维护无法跟随链接，也无法操作此虚拟机包之外的文件。"
           }
         }
       }
@@ -4028,7 +4028,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "释放此虚拟Intel Mac未使用的磁盘空间？"
+            "value" : "释放此虚拟机未使用的磁盘空间？"
           }
         }
       }
@@ -4136,7 +4136,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在释放虚拟Intel Mac磁盘空间"
+            "value" : "正在释放虚拟机磁盘空间"
           }
         }
       }
@@ -4190,7 +4190,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请关闭此虚拟Intel Mac，并等待其他磁盘或会话操作完成后重试。"
+            "value" : "请关闭此虚拟机，并等待其他磁盘或会话操作完成后重试。"
           }
         }
       }
@@ -4208,7 +4208,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "维护磁盘前，请先关闭此虚拟Intel Mac。"
+            "value" : "维护磁盘前，请先关闭此虚拟机。"
           }
         }
       }
@@ -4226,7 +4226,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先关闭此虚拟Intel Mac，再使用这些工具。磁盘容量保持不变。已删除的文件仍可能占用映像内部的空间。"
+            "value" : "请先关闭此虚拟机，再使用这些工具。磁盘容量保持不变。已删除的文件仍可能占用映像内部的空间。"
           }
         }
       }
@@ -4460,7 +4460,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此磁盘上次未正常关闭。请启动虚拟Intel Mac并正常关机后重试。"
+            "value" : "此磁盘上次未正常关闭。请启动虚拟机并正常关机后重试。"
           }
         }
       }
@@ -4514,7 +4514,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的磁盘配置已更改。请关闭其设置后重试。"
+            "value" : "此虚拟机的磁盘配置已更改。请关闭其设置后重试。"
           }
         }
       }
@@ -4532,7 +4532,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "维护期间，此虚拟Intel Mac的磁盘配置发生变化。原磁盘已保留。"
+            "value" : "维护期间，此虚拟机的磁盘配置发生变化。原磁盘已保留。"
           }
         }
       }
@@ -4550,7 +4550,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的磁盘维护请求无效。"
+            "value" : "此虚拟机的磁盘维护请求无效。"
           }
         }
       }
@@ -4568,7 +4568,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的State文件夹不可用。"
+            "value" : "此虚拟机的State文件夹不可用。"
           }
         }
       }
@@ -4622,7 +4622,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请等待此虚拟Intel Mac的磁盘维护完成后再启动。"
+            "value" : "请等待此虚拟机的磁盘维护完成后再启动。"
           }
         }
       }
@@ -5234,7 +5234,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先登录虚拟Intel Mac的桌面，再打开其设置。"
+            "value" : "请先登录虚拟机的桌面，再打开其设置。"
           }
         }
       }
@@ -5252,7 +5252,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请启动虚拟Intel Mac、登录并等待设置完成后重试。你也可以在虚拟Intel Mac内打开“系统偏好设置”。"
+            "value" : "请启动虚拟机、登录并等待设置完成后重试。你也可以在虚拟机内打开“系统偏好设置”。"
           }
         }
       }
@@ -5270,7 +5270,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "终端无法在此虚拟Intel Mac中打开现代SSH客户端。请确认客户机支持已更新，登录桌面后重试。"
+            "value" : "终端无法在此虚拟机中打开现代SSH客户端。请确认客户机支持已更新，登录桌面后重试。"
           }
         }
       }
@@ -5288,7 +5288,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法在虚拟Intel Mac内打开连接。请登录桌面后重试。"
+            "value" : "无法在虚拟机内打开连接。请登录桌面后重试。"
           }
         }
       }
@@ -5558,7 +5558,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac未确认关机。它可能已在关机，未重复发送请求。"
+            "value" : "虚拟机未确认关机。它可能已在关机，未重复发送请求。"
           }
         }
       }
@@ -5576,7 +5576,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac的客户机工具未连接。"
+            "value" : "虚拟机的客户机工具未连接。"
           }
         }
       }
@@ -5594,7 +5594,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请等待此虚拟Intel Mac当前的操作完成后重试。"
+            "value" : "请等待此虚拟机当前的操作完成后重试。"
           }
         }
       }
@@ -5810,7 +5810,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac保存的启动策略记录属于其他系统。启动策略未被更改。"
+            "value" : "此虚拟机保存的启动策略记录属于其他系统。启动策略未被更改。"
           }
         }
       }
@@ -6224,7 +6224,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS仍在使用支持光盘。请解锁虚拟Intel Mac后重试设置。未安装任何系统文件。"
+            "value" : "macOS仍在使用支持光盘。请解锁虚拟机后重试设置。未安装任何系统文件。"
           }
         }
       }
@@ -6308,13 +6308,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Setup couldn’t finish. Check Session Details in the Virtual Intel Mac app before trying again."
+            "value" : "Setup couldn’t finish. Check Session Details in the Virtual Aero Glass app before trying again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "设置未能完成。重试前，请在虚拟Intel Mac应用中检查“会话详情”。"
+            "value" : "设置未能完成。重试前，请在Virtual Aero Glass 应用中检查“会话详情”。"
           }
         }
       }
@@ -6548,7 +6548,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法确认客户机的重启选择。请在准备就绪后手动重启此虚拟Intel Mac。"
+            "value" : "无法确认客户机的重启选择。请在准备就绪后手动重启此虚拟机。"
           }
         }
       }
@@ -6620,7 +6620,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "安装Rosetta以启动虚拟Intel Mac"
+            "value" : "安装Rosetta以启动虚拟机"
           }
         }
       }
@@ -6632,13 +6632,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Intel graphics helper could not be checked. Reinstall Virtual Intel Mac and try again."
+            "value" : "The Intel graphics helper could not be checked. Reinstall Virtual Aero Glass and try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法检查Intel图形辅助程序。请重新安装虚拟Intel Mac后重试。"
+            "value" : "无法检查Intel图形辅助程序。请重新安装 Virtual Aero Glass后重试。"
           }
         }
       }
@@ -6650,13 +6650,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Intel graphics helper could not finish its startup check. Reinstall Virtual Intel Mac or check for a macOS update."
+            "value" : "The Intel graphics helper could not finish its startup check. Reinstall Virtual Aero Glass or check for a macOS update."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Intel图形辅助程序未能完成启动检查。请重新安装虚拟Intel Mac，或检查macOS更新。"
+            "value" : "Intel图形辅助程序未能完成启动检查。请重新安装 Virtual Aero Glass，或检查macOS更新。"
           }
         }
       }
@@ -6668,13 +6668,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Intel graphics helper is missing. Reinstall Virtual Intel Mac before starting a virtual Mac."
+            "value" : "The Intel graphics helper is missing. Reinstall Virtual Aero Glass before starting a virtual Mac."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "缺少Intel图形辅助程序。请重新安装虚拟Intel Mac后再启动虚拟Intel Mac。"
+            "value" : "缺少Intel图形辅助程序。请重新安装 Virtual Aero Glass后再启动虚拟机。"
           }
         }
       }
@@ -6686,13 +6686,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac needs Rosetta for Intel graphics support on this Apple silicon Mac. Install Rosetta using Apple’s installer, then try starting your virtual Mac again."
+            "value" : "Virtual Aero Glass needs Rosetta for Intel graphics support on this Apple silicon Mac. Install Rosetta using Apple’s installer, then try starting your virtual Mac again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac需要Rosetta来为此Apple芯片Mac提供Intel图形支持。请使用Apple的安装器安装Rosetta，然后重新启动虚拟Intel Mac。"
+            "value" : "虚拟机需要Rosetta来为此Apple芯片Mac提供Intel图形支持。请使用Apple的安装器安装Rosetta，然后重新启动虚拟机。"
           }
         }
       }
@@ -6704,13 +6704,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac requires an update for macOS %@."
+            "value" : "Virtual Aero Glass requires an update for macOS %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac需要更新才能在macOS %@上运行。"
+            "value" : "虚拟机需要更新才能在macOS %@上运行。"
           }
         }
       }
@@ -6740,13 +6740,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow Removable Volumes for Virtual Intel Mac USB Helper in System Settings → Privacy & Security → Files and Folders, then try again."
+            "value" : "Allow Removable Volumes for Virtual Aero Glass USB Helper in System Settings → Privacy & Security → Files and Folders, then try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请在“系统设置”→“隐私与安全性”→“文件与文件夹”中，允许虚拟Intel Mac USB Helper访问可移除宗卷，然后重试。"
+            "value" : "请在“系统设置”→“隐私与安全性”→“文件与文件夹”中，允许虚拟机 USB Helper访问可移除宗卷，然后重试。"
           }
         }
       }
@@ -6848,13 +6848,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This device contains Virtual Intel Mac or its library and cannot be connected. Move those files to another drive first."
+            "value" : "This device contains Virtual Aero Glass or its library and cannot be connected. Move those files to another drive first."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此设备包含虚拟Intel Mac或其虚拟机库，无法连接。请先将这些文件移至其他驱动器。"
+            "value" : "此设备包含虚拟机或其虚拟机库，无法连接。请先将这些文件移至其他驱动器。"
           }
         }
       }
@@ -6866,13 +6866,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This device contains Virtual Intel Mac or its library and cannot be unmounted. Move the app and library to another drive first."
+            "value" : "This device contains Virtual Aero Glass or its library and cannot be unmounted. Move the app and library to another drive first."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此设备包含虚拟Intel Mac或其虚拟机库，无法卸载。请先将应用和虚拟机库移至其他驱动器。"
+            "value" : "此设备包含虚拟机或其虚拟机库，无法卸载。请先将应用和虚拟机库移至其他驱动器。"
           }
         }
       }
@@ -8132,7 +8132,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已准备的安装器不完整或已更改。请使用原安装器重新准备。虚拟Intel Mac和已下载的安装器未被更改。"
+            "value" : "已准备的安装器不完整或已更改。请使用原安装器重新准备。虚拟机和已下载的安装器未被更改。"
           }
         }
       }
@@ -8150,7 +8150,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法读取已准备安装器的磁盘头。请使用原安装器重新准备。虚拟Intel Mac和原安装器未被更改。"
+            "value" : "无法读取已准备安装器的磁盘头。请使用原安装器重新准备。虚拟机和原安装器未被更改。"
           }
         }
       }
@@ -8216,13 +8216,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Big Sur installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Intel Mac."
+            "value" : "This Big Sur installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Aero Glass."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此Big Sur安装器缺少Apple签名的安装包。请选择完整安装器应用，或使用虚拟Intel Mac重新下载。"
+            "value" : "此Big Sur安装器缺少Apple签名的安装包。请选择完整安装器应用，或使用虚拟机重新下载。"
           }
         }
       }
@@ -8288,13 +8288,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This image is %@ %@. Virtual Intel Mac installs %@ only from the %@ image.\n\nDownload the supported image, or choose %@ without an installer and Virtual Intel Mac downloads it for you."
+            "value" : "This image is %@ %@. Virtual Aero Glass installs %@ only from the %@ image.\n\nDownload the supported image, or choose %@ without an installer and Virtual Aero Glass downloads it for you."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此映像是%@ %@。虚拟Intel Mac仅支持通过%@的%@映像安装。\n\n请下载受支持的映像，或选择%@并跳过安装器选择，由虚拟Intel Mac自动下载。"
+            "value" : "此映像是%@ %@。虚拟机仅支持通过%@的%@映像安装。\n\n请下载受支持的映像，或选择%@并跳过安装器选择，由虚拟机自动下载。"
           }
         }
       }
@@ -8996,7 +8996,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请选择现有虚拟Intel Mac的包文件。磁盘将保留在原位置。"
+            "value" : "请选择现有虚拟机的包文件。磁盘将保留在原位置。"
           }
         }
       }
@@ -9086,7 +9086,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "创建你的第一台虚拟Intel Mac"
+            "value" : "创建你的第一台虚拟机"
           }
         }
       }
@@ -9176,7 +9176,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "定位虚拟Intel Mac…"
+            "value" : "定位虚拟机…"
           }
         }
       }
@@ -9194,7 +9194,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lu个虚拟Intel Mac包需要处理。请在访达中检查其文件。"
+            "value" : "%lu个虚拟机包需要处理。请在访达中检查其文件。"
           }
         }
       }
@@ -9212,7 +9212,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac不可用"
+            "value" : "虚拟机不可用"
           }
         }
       }
@@ -9266,7 +9266,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新建虚拟Intel Mac…"
+            "value" : "新建虚拟机…"
           }
         }
       }
@@ -9284,7 +9284,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新建虚拟Intel Mac"
+            "value" : "新建虚拟机"
           }
         }
       }
@@ -9302,7 +9302,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "没有匹配的虚拟Intel Mac"
+            "value" : "没有匹配的虚拟机"
           }
         }
       }
@@ -9320,7 +9320,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开现有虚拟Intel Mac…"
+            "value" : "打开现有虚拟机…"
           }
         }
       }
@@ -9374,7 +9374,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请重新连接其所在驱动器以查看虚拟Intel Mac。虚拟机库的位置已保存在“设置”中。"
+            "value" : "请重新连接其所在驱动器以查看虚拟机。虚拟机库的位置已保存在“设置”中。"
           }
         }
       }
@@ -9464,7 +9464,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重新命名虚拟Intel Mac"
+            "value" : "重新命名虚拟机"
           }
         }
       }
@@ -9500,7 +9500,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "搜索虚拟Intel Mac"
+            "value" : "搜索虚拟机"
           }
         }
       }
@@ -9548,13 +9548,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shut down the virtual Mac and close any other Virtual Intel Mac session using it, then try again."
+            "value" : "Shut down the virtual Mac and close any other Virtual Aero Glass session using it, then try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请关闭虚拟Intel Mac，并关闭正在使用它的其他虚拟Intel Mac会话，然后重试。"
+            "value" : "请关闭虚拟机，并关闭正在使用它的其他Virtual Aero Glass 会话，然后重试。"
           }
         }
       }
@@ -9608,7 +9608,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac将从虚拟机库移除。不会删除任何文件。"
+            "value" : "此虚拟机将从虚拟机库移除。不会删除任何文件。"
           }
         }
       }
@@ -9626,7 +9626,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "暂时无法删除此虚拟Intel Mac"
+            "value" : "暂时无法删除此虚拟机"
           }
         }
       }
@@ -9644,7 +9644,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac及其磁盘将移到废纸篓。你可以稍后从废纸篓恢复包文件。"
+            "value" : "此虚拟机及其磁盘将移到废纸篓。你可以稍后从废纸篓恢复包文件。"
           }
         }
       }
@@ -9716,7 +9716,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "不可用。请重新定位此虚拟Intel Mac的包文件。"
+            "value" : "不可用。请重新定位此虚拟机的包文件。"
           }
         }
       }
@@ -9746,13 +9746,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Macs"
+            "value" : "Virtual Machines"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac"
+            "value" : "虚拟机"
           }
         }
       }
@@ -9800,13 +9800,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Another copy of Virtual Intel Mac is organizing this library. Try again after it finishes."
+            "value" : "Another copy of Virtual Aero Glass is organizing this library. Try again after it finishes."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另一个虚拟Intel Mac实例正在整理此虚拟机库。请等待完成后重试。"
+            "value" : "另一个虚拟机实例正在整理此虚拟机库。请等待完成后重试。"
           }
         }
       }
@@ -9824,7 +9824,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请选择现有文件夹来存储虚拟Intel Mac。"
+            "value" : "请选择现有文件夹来存储虚拟机。"
           }
         }
       }
@@ -9896,7 +9896,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "所有虚拟Intel Mac关机后将整理虚拟机库。"
+            "value" : "所有虚拟机关机后将整理虚拟机库。"
           }
         }
       }
@@ -9914,7 +9914,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "当前虚拟Intel Mac创建完成后将整理虚拟机库。"
+            "value" : "当前虚拟机创建完成后将整理虚拟机库。"
           }
         }
       }
@@ -9932,7 +9932,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此文件夹将包含Machines、Downloads和Installers。使用外置驱动器可以节省此Mac的空间。其他虚拟机库中的虚拟Intel Mac会保留在原位置。"
+            "value" : "此文件夹将包含Machines、Downloads和Installers。使用外置驱动器可以节省此Mac的空间。其他虚拟机库中的虚拟机会保留在原位置。"
           }
         }
       }
@@ -9986,7 +9986,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请等待此虚拟Intel Mac的设置保存完成后重试。"
+            "value" : "请等待此虚拟机的设置保存完成后重试。"
           }
         }
       }
@@ -10268,13 +10268,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "New Virtual Intel Mac…"
+            "value" : "New Virtual Machine…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新建虚拟Intel Mac…"
+            "value" : "新建虚拟机…"
           }
         }
       }
@@ -10292,7 +10292,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未选择虚拟Intel Mac"
+            "value" : "未选择虚拟机"
           }
         }
       }
@@ -10304,13 +10304,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open Virtual Intel Mac…"
+            "value" : "Open Virtual Machine…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开虚拟Intel Mac…"
+            "value" : "打开虚拟机…"
           }
         }
       }
@@ -10598,7 +10598,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在登录虚拟Intel Mac…"
+            "value" : "正在登录虚拟机…"
           }
         }
       }
@@ -10688,7 +10688,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重启后macOS安装器未启动。已准备的安装已保留，请重启此虚拟Intel Mac以重试。"
+            "value" : "重启后macOS安装器未启动。已准备的安装已保留，请重启此虚拟机以重试。"
           }
         }
       }
@@ -10760,7 +10760,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的自动设置身份与已保存的安装目标不符。"
+            "value" : "此虚拟机的自动设置身份与已保存的安装目标不符。"
           }
         }
       }
@@ -10796,7 +10796,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请批准管理员访问权限以启用仅主机和桥接网络。虚拟Intel Mac不会以管理员身份运行。"
+            "value" : "请批准管理员访问权限以启用仅主机和桥接网络。虚拟机不会以管理员身份运行。"
           }
         }
       }
@@ -10832,7 +10832,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS未能完成此网络的创建。请尝试重新启动此虚拟Intel Mac。"
+            "value" : "macOS未能完成此网络的创建。请尝试重新启动此虚拟机。"
           }
         }
       }
@@ -10886,7 +10886,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "网络辅助程序不可用。请尝试重新启动此虚拟Intel Mac。"
+            "value" : "网络辅助程序不可用。请尝试重新启动此虚拟机。"
           }
         }
       }
@@ -10898,13 +10898,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This app is missing its networking helper. Open the complete Virtual Intel Mac app."
+            "value" : "This app is missing its networking helper. Open the complete Virtual Aero Glass app."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此应用缺少网络辅助程序。请打开完整的虚拟Intel Mac应用。"
+            "value" : "此应用缺少网络辅助程序。请打开完整的Virtual Aero Glass 应用。"
           }
         }
       }
@@ -11012,7 +11012,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "图形设置未能完成。请重启此虚拟Intel Mac后重试。"
+            "value" : "图形设置未能完成。请重启此虚拟机后重试。"
           }
         }
       }
@@ -11030,7 +11030,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "图形设置未完成。请重启此虚拟Intel Mac后重试。"
+            "value" : "图形设置未完成。请重启此虚拟机后重试。"
           }
         }
       }
@@ -11444,7 +11444,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac的设置状态不可用。客户机支持日志已保留以便诊断。"
+            "value" : "虚拟机的设置状态不可用。客户机支持日志已保留以便诊断。"
           }
         }
       }
@@ -11462,7 +11462,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac的声音设备尚未就绪。图形设置已保存，音频诊断状态已保留。"
+            "value" : "虚拟机的声音设备尚未就绪。图形设置已保存，音频诊断状态已保留。"
           }
         }
       }
@@ -11498,7 +11498,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac没有可继续的中断自动安装。现有系统未被更改。"
+            "value" : "此虚拟机没有可继续的中断自动安装。现有系统未被更改。"
           }
         }
       }
@@ -11516,7 +11516,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法安全识别此虚拟Intel Mac的启动会话。"
+            "value" : "无法安全识别此虚拟机的启动会话。"
           }
         }
       }
@@ -11534,7 +11534,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法安全识别此虚拟Intel Mac的控制会话。"
+            "value" : "无法安全识别此虚拟机的控制会话。"
           }
         }
       }
@@ -11642,7 +11642,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法发送虚拟Intel Mac命令。"
+            "value" : "无法发送虚拟机命令。"
           }
         }
       }
@@ -11804,7 +11804,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac尚未准备好接收命令。"
+            "value" : "虚拟机尚未准备好接收命令。"
           }
         }
       }
@@ -11822,7 +11822,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac拒绝了此命令。"
+            "value" : "虚拟机拒绝了此命令。"
           }
         }
       }
@@ -11840,7 +11840,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac控制连接不可用。"
+            "value" : "虚拟机控制连接不可用。"
           }
         }
       }
@@ -11858,7 +11858,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac发送了无效的控制握手信息。"
+            "value" : "虚拟机发送了无效的控制握手信息。"
           }
         }
       }
@@ -11894,7 +11894,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac中已有连接正在等待打开。"
+            "value" : "此虚拟机中已有连接正在等待打开。"
           }
         }
       }
@@ -12038,7 +12038,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自动关机失败。请关闭此虚拟Intel Mac后重新打开，以完成设置。"
+            "value" : "自动关机失败。请关闭此虚拟机后重新打开，以完成设置。"
           }
         }
       }
@@ -12110,7 +12110,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请关闭使用映像的应用，并在虚拟Intel Mac的访达中推出它，然后重试。如果仍无法推出，请先关闭虚拟Intel Mac再断开连接。强制断开已挂载的映像可能导致macOS一直等待已不可用的磁盘。"
+            "value" : "请关闭使用映像的应用，并在虚拟机的访达中推出它，然后重试。如果仍无法推出，请先关闭虚拟机再断开连接。强制断开已挂载的映像可能导致macOS一直等待已不可用的磁盘。"
           }
         }
       }
@@ -12128,7 +12128,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请关闭使用此设备的应用后重试，或强制卸载以连接到虚拟Intel Mac。强制卸载可能丢失设备上未保存的更改。"
+            "value" : "请关闭使用此设备的应用后重试，或强制卸载以连接到虚拟机。强制卸载可能丢失设备上未保存的更改。"
           }
         }
       }
@@ -12164,7 +12164,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "关闭此虚拟Intel Mac的窗口？"
+            "value" : "关闭此虚拟机的窗口？"
           }
         }
       }
@@ -12182,7 +12182,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "配置此虚拟Intel Mac"
+            "value" : "配置此虚拟机"
           }
         }
       }
@@ -12200,7 +12200,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将“%@”连接到此虚拟Intel Mac？"
+            "value" : "将“%@”连接到此虚拟机？"
           }
         }
       }
@@ -12218,7 +12218,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将USB设备连接到此虚拟Intel Mac"
+            "value" : "将USB设备连接到此虚拟机"
           }
         }
       }
@@ -12290,7 +12290,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "控制此虚拟Intel Mac"
+            "value" : "控制此虚拟机"
           }
         }
       }
@@ -12326,7 +12326,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法创建虚拟Intel Mac会话目录。"
+            "value" : "无法创建虚拟机会话目录。"
           }
         }
       }
@@ -12344,7 +12344,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法打开虚拟Intel Mac会话日志。"
+            "value" : "无法打开虚拟机会话日志。"
           }
         }
       }
@@ -12452,7 +12452,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请在虚拟Intel Mac中推出映像，然后选择“断开连接”，再连接其他映像。"
+            "value" : "请在虚拟机中推出映像，然后选择“断开连接”，再连接其他映像。"
           }
         }
       }
@@ -12470,7 +12470,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请输入在此虚拟Intel Mac中为“%@”设置的密码，以继续已保存的设置。现有账户不会被替换。此密码不会保存在宿主机上。"
+            "value" : "请输入在此虚拟机中为“%@”设置的密码，以继续已保存的设置。现有账户不会被替换。此密码不会保存在宿主机上。"
           }
         }
       }
@@ -12488,7 +12488,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请输入虚拟Intel Mac的密码"
+            "value" : "请输入虚拟机的密码"
           }
         }
       }
@@ -12578,7 +12578,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在完成设置并重启此虚拟Intel Mac…"
+            "value" : "正在完成设置并重启此虚拟机…"
           }
         }
       }
@@ -12650,7 +12650,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "强制停止此虚拟Intel Mac？"
+            "value" : "强制停止此虚拟机？"
           }
         }
       }
@@ -12758,7 +12758,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "图形支持已安装。重启前请保存此虚拟Intel Mac中的工作。你也可以先关机，稍后再打开。"
+            "value" : "图形支持已安装。重启前请保存此虚拟机中的工作。你也可以先关机，稍后再打开。"
           }
         }
       }
@@ -12776,7 +12776,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "图形支持已更新。请保存工作，然后重启此虚拟Intel Mac以使用更新。"
+            "value" : "图形支持已更新。请保存工作，然后重启此虚拟机以使用更新。"
           }
         }
       }
@@ -12812,7 +12812,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "图形支持已安装，正在重启此虚拟Intel Mac…"
+            "value" : "图形支持已安装，正在重启此虚拟机…"
           }
         }
       }
@@ -12830,7 +12830,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "图形支持已安装。请先保存工作，然后重启此虚拟Intel Mac以加载它。"
+            "value" : "图形支持已安装。请先保存工作，然后重启此虚拟机以加载它。"
           }
         }
       }
@@ -12848,7 +12848,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "图形支持已安装。请重启虚拟Intel Mac以启用。"
+            "value" : "图形支持已安装。请重启虚拟机以启用。"
           }
         }
       }
@@ -12884,7 +12884,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "图形已验证，安装器清理将在此虚拟Intel Mac关机时完成"
+            "value" : "图形已验证，安装器清理将在此虚拟机关机时完成"
           }
         }
       }
@@ -12902,7 +12902,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "客户机兼容性已恢复，正在重启此虚拟Intel Mac…"
+            "value" : "客户机兼容性已恢复，正在重启此虚拟机…"
           }
         }
       }
@@ -13082,7 +13082,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先关闭使用光盘的应用，在虚拟Intel Mac的访达中推出光盘，然后重试。映像未被更改。"
+            "value" : "请先关闭使用光盘的应用，在虚拟机的访达中推出光盘，然后重试。映像未被更改。"
           }
         }
       }
@@ -13226,7 +13226,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在安装图形支持，请勿关闭此虚拟Intel Mac…"
+            "value" : "正在安装图形支持，请勿关闭此虚拟机…"
           }
         }
       }
@@ -13298,7 +13298,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在虚拟Intel Mac中安装macOS"
+            "value" : "正在虚拟机中安装macOS"
           }
         }
       }
@@ -13352,7 +13352,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "必须先从此Mac卸载其磁盘。继续前，请保存此设备上的工作。随后这些磁盘将由虚拟Intel Mac使用。"
+            "value" : "必须先从此Mac卸载其磁盘。继续前，请保存此设备上的工作。随后这些磁盘将由虚拟机使用。"
           }
         }
       }
@@ -13388,7 +13388,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "你可以保持它在后台运行，或关闭macOS。关机前，请保存此虚拟Intel Mac中的工作。你可以从虚拟机库重新打开它。"
+            "value" : "你可以保持它在后台运行，或关闭macOS。关机前，请保存此虚拟机中的工作。你可以从虚拟机库重新打开它。"
           }
         }
       }
@@ -13424,7 +13424,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "\n正在恢复图形支持，请保持此虚拟Intel Mac运行。"
+            "value" : "\n正在恢复图形支持，请保持此虚拟机运行。"
           }
         }
       }
@@ -13442,7 +13442,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "安装图形驱动程序时，请保持虚拟Intel Mac运行。此过程可能需要长达30分钟。如需重启，会先询问你。"
+            "value" : "安装图形驱动程序时，请保持虚拟机运行。此过程可能需要长达30分钟。如需重启，会先询问你。"
           }
         }
       }
@@ -13478,7 +13478,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS无法自动启用远程登录。请在虚拟Intel Mac中打开“系统偏好设置”→“共享”，然后选中“远程登录”。"
+            "value" : "macOS无法自动启用远程登录。请在虚拟机中打开“系统偏好设置”→“共享”，然后选中“远程登录”。"
           }
         }
       }
@@ -13514,7 +13514,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS仍在关机。此虚拟Intel Mac将在准备就绪后重启。"
+            "value" : "macOS仍在关机。此虚拟机将在准备就绪后重启。"
           }
         }
       }
@@ -13598,13 +13598,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the Apple silicon version of Virtual Intel Mac. The Intel app cannot use hardware virtualization through Rosetta."
+            "value" : "Open the Apple silicon version of Virtual Aero Glass. The Intel app cannot use hardware virtualization through Rosetta."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请打开Apple芯片版本的虚拟Intel Mac。Intel版本无法通过Rosetta使用硬件虚拟化。"
+            "value" : "请打开Apple芯片版本的虚拟机。Intel版本无法通过Rosetta使用硬件虚拟化。"
           }
         }
       }
@@ -13616,13 +13616,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the complete Virtual Intel Mac app to connect disk images."
+            "value" : "Open the complete Virtual Aero Glass app to connect disk images."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请打开完整的虚拟Intel Mac应用以连接磁盘映像。"
+            "value" : "请打开完整的Virtual Aero Glass 应用以连接磁盘映像。"
           }
         }
       }
@@ -13694,7 +13694,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请勿操作“macOS实用工具”或安装器。macOS安装器正在后台运行，期间“macOS实用工具”窗口可能会保持显示。\n\n虚拟Intel Mac将自行重启数次。安装可能需要长达2小时。"
+            "value" : "请勿操作“macOS实用工具”或安装器。macOS安装器正在后台运行，期间“macOS实用工具”窗口可能会保持显示。\n\n虚拟机将自行重启数次。安装可能需要长达2小时。"
           }
         }
       }
@@ -13784,7 +13784,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "远程登录仍处于关闭状态。请在虚拟Intel Mac的“系统偏好设置”→“共享”中启用；macOS可能需要你在那里批准。"
+            "value" : "远程登录仍处于关闭状态。请在虚拟机的“系统偏好设置”→“共享”中启用；macOS可能需要你在那里批准。"
           }
         }
       }
@@ -13838,7 +13838,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重置此虚拟Intel Mac？"
+            "value" : "重置此虚拟机？"
           }
         }
       }
@@ -13892,7 +13892,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请在系统更新完成后重启此虚拟Intel Mac…"
+            "value" : "请在系统更新完成后重启此虚拟机…"
           }
         }
       }
@@ -13910,7 +13910,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请重启此虚拟Intel Mac一次，以完成Retina显示模式的启用。"
+            "value" : "请重启此虚拟机一次，以完成Retina显示模式的启用。"
           }
         }
       }
@@ -14090,7 +14090,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先保存工作。我们将检查上一次安装、保留恢复记录，并为此macOS构建准备新的图形支持。请保持此虚拟Intel Mac运行，直到修复完成，然后重启。不会重复未完成或结果不确定的安装。"
+            "value" : "请先保存工作。我们将检查上一次安装、保留恢复记录，并为此macOS构建准备新的图形支持。请保持此虚拟机运行，直到修复完成，然后重启。不会重复未完成或结果不确定的安装。"
           }
         }
       }
@@ -14102,13 +14102,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Save your work in this Mac first. Virtual Intel Mac will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again."
+            "value" : "Save your work in this Mac first. Virtual Aero Glass will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先保存此虚拟Intel Mac中的工作。虚拟Intel Mac将准备并安装图形支持。这可能需要几分钟。请保持此虚拟Intel Mac运行，直到设置完成，然后关机并重新打开。"
+            "value" : "请先保存此虚拟机中的工作。虚拟机将准备并安装图形支持。这可能需要几分钟。请保持此虚拟机运行，直到设置完成，然后关机并重新打开。"
           }
         }
       }
@@ -14210,13 +14210,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the Virtual Intel Mac app."
+            "value" : "Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the Virtual Aero Glass app."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法确认设置状态。请保持此虚拟Intel Mac运行，并在虚拟Intel Mac应用中查看“会话详情”。"
+            "value" : "无法确认设置状态。请保持此虚拟机运行，并在Virtual Aero Glass 应用中查看“会话详情”。"
           }
         }
       }
@@ -14306,7 +14306,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "尚未确认关机。请等待虚拟Intel Mac完成；如果无响应，可以使用“强制停止”。"
+            "value" : "尚未确认关机。请等待虚拟机完成；如果无响应，可以使用“强制停止”。"
           }
         }
       }
@@ -14324,7 +14324,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更改显示分辨率前，请先登录此虚拟Intel Mac。"
+            "value" : "更改显示分辨率前，请先登录此虚拟机。"
           }
         }
       }
@@ -14360,7 +14360,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请启动虚拟Intel Mac并登录桌面，然后重试。"
+            "value" : "请启动虚拟机并登录桌面，然后重试。"
           }
         }
       }
@@ -14378,7 +14378,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启动此虚拟Intel Mac"
+            "value" : "启动此虚拟机"
           }
         }
       }
@@ -14396,7 +14396,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启动此虚拟Intel Mac并等待设置完成后重试。你也可以在虚拟Intel Mac的“共享”偏好设置中启用“远程登录”。"
+            "value" : "启动此虚拟机并等待设置完成后重试。你也可以在虚拟机的“共享”偏好设置中启用“远程登录”。"
           }
         }
       }
@@ -14414,7 +14414,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请启动此虚拟Intel Mac、登录并等待设置完成后重试。你也可以在虚拟Intel Mac内打开“系统偏好设置”。"
+            "value" : "请启动此虚拟机、登录并等待设置完成后重试。你也可以在虚拟机内打开“系统偏好设置”。"
           }
         }
       }
@@ -14630,7 +14630,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "客户机版本与此虚拟Intel Mac的配置不符。"
+            "value" : "客户机版本与此虚拟机的配置不符。"
           }
         }
       }
@@ -14702,7 +14702,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法准备原生Retina显示策略。请重启此虚拟Intel Mac后重试。"
+            "value" : "无法准备原生Retina显示策略。请重启此虚拟机后重试。"
           }
         }
       }
@@ -14792,7 +14792,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法确认关机请求。此虚拟Intel Mac可能已在关机。如果仍保持运行，请在虚拟Intel Mac内选择“关机”，或使用“强制停止”。"
+            "value" : "无法确认关机请求。此虚拟机可能已在关机。如果仍保持运行，请在虚拟机内选择“关机”，或使用“强制停止”。"
           }
         }
       }
@@ -14828,7 +14828,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac无法重启以打开连接。"
+            "value" : "虚拟机无法重启以打开连接。"
           }
         }
       }
@@ -14846,7 +14846,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "连接打开前，虚拟Intel Mac已停止。请启动后重试。"
+            "value" : "连接打开前，虚拟机已停止。请启动后重试。"
           }
         }
       }
@@ -14882,7 +14882,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "尚无可保存的客户机画面。请唤醒此虚拟Intel Mac或等待桌面出现后重试。"
+            "value" : "尚无可保存的客户机画面。请唤醒此虚拟机或等待桌面出现后重试。"
           }
         }
       }
@@ -14912,13 +14912,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This device contains Virtual Intel Mac, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first."
+            "value" : "This device contains Virtual Aero Glass, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此设备包含虚拟Intel Mac、虚拟Intel Mac或虚拟机库，无法卸载。请先将这些文件移至其他驱动器。"
+            "value" : "此设备包含虚拟机、虚拟机或虚拟机库，无法卸载。请先将这些文件移至其他驱动器。"
           }
         }
       }
@@ -14954,7 +14954,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这会强制重启虚拟Intel Mac。未保存的工作将丢失，正在进行的安装也可能中断。"
+            "value" : "这会强制重启虚拟机。未保存的工作将丢失，正在进行的安装也可能中断。"
           }
         }
       }
@@ -14972,7 +14972,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac已在使用中，或无法打开其会话锁。请先关闭其他会话。"
+            "value" : "此虚拟机已在使用中，或无法打开其会话锁。请先关闭其他会话。"
           }
         }
       }
@@ -14990,7 +14990,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac已完成安装。启动后将自动检查和修复图形支持。"
+            "value" : "此虚拟机已完成安装。启动后将自动检查和修复图形支持。"
           }
         }
       }
@@ -15008,7 +15008,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac已关机。"
+            "value" : "此虚拟机已关机。"
           }
         }
       }
@@ -15026,7 +15026,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac多次重启，现已停止。请打开“会话详情”检查启动日志，然后尝试重新启动。"
+            "value" : "此虚拟机多次重启，现已停止。请打开“会话详情”检查启动日志，然后尝试重新启动。"
           }
         }
       }
@@ -15044,7 +15044,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的网络地址已更改。请重新打开“文件共享”或“远程登录”后重试。"
+            "value" : "此虚拟机的网络地址已更改。请重新打开“文件共享”或“远程登录”后重试。"
           }
         }
       }
@@ -15062,7 +15062,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac意外停止。你可以重新启动，或查看“会话详情”。"
+            "value" : "此虚拟机意外停止。你可以重新启动，或查看“会话详情”。"
           }
         }
       }
@@ -15242,7 +15242,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac密码"
+            "value" : "虚拟机密码"
           }
         }
       }
@@ -15386,7 +15386,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在等待此虚拟Intel Mac的桌面…"
+            "value" : "正在等待此虚拟机的桌面…"
           }
         }
       }
@@ -15404,7 +15404,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在等待此虚拟Intel Mac的启动磁盘…"
+            "value" : "正在等待此虚拟机的启动磁盘…"
           }
         }
       }
@@ -15422,7 +15422,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "\n\n虚拟Intel Mac可能会重启数次。图形支持将在设置后自动安装。请保持此虚拟Intel Mac运行，直到设置完成。安装可能需要长达2小时。"
+            "value" : "\n\n虚拟机可能会重启数次。图形支持将在设置后自动安装。请保持此虚拟机运行，直到设置完成。安装可能需要长达2小时。"
           }
         }
       }
@@ -15440,7 +15440,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "网络选择已保存，将在下次启动此虚拟Intel Mac时生效。在此之前，当前连接将保持启用。"
+            "value" : "网络选择已保存，将在下次启动此虚拟机时生效。在此之前，当前连接将保持启用。"
           }
         }
       }
@@ -15458,7 +15458,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "所选设置已保存，将在下次启动此虚拟Intel Mac时生效。"
+            "value" : "所选设置已保存，将在下次启动此虚拟机时生效。"
           }
         }
       }
@@ -15476,7 +15476,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac已启动，未连接%@。%@"
+            "value" : "虚拟机已启动，未连接%@。%@"
           }
         }
       }
@@ -15494,7 +15494,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac将自动安装操作系统并创建账户。你无需抹掉磁盘或选择“重新安装”。"
+            "value" : "虚拟机将自动安装操作系统并创建账户。你无需抹掉磁盘或选择“重新安装”。"
           }
         }
       }
@@ -15512,7 +15512,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac将重启，并在首次启动时自动登录。"
+            "value" : "虚拟机将重启，并在首次启动时自动登录。"
           }
         }
       }
@@ -15530,7 +15530,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac准备就绪后，将自动重启并登录。"
+            "value" : "虚拟机准备就绪后，将自动重启并登录。"
           }
         }
       }
@@ -15548,7 +15548,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac准备就绪后将自动重启。如果出现登录界面，请使用你设置的账户登录。"
+            "value" : "虚拟机准备就绪后将自动重启。如果出现登录界面，请使用你设置的账户登录。"
           }
         }
       }
@@ -15566,7 +15566,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac将重启以完成图形驱动程序安装。重新启动后请登录。此过程可能需要长达30分钟。"
+            "value" : "虚拟机将重启以完成图形驱动程序安装。重新启动后请登录。此过程可能需要长达30分钟。"
           }
         }
       }
@@ -15578,13 +15578,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "1. In the virtual Mac, open System Preferences → Sharing and turn on File Sharing. In Options, enable SMB for your account."
+            "value" : "1. In the virtual machine, open System Preferences → Sharing and turn on File Sharing. In Options, enable SMB for your account."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "1. 在虚拟Intel Mac中，打开“系统偏好设置”→“共享”，然后打开“文件共享”。在“选项”中，为你的账户启用SMB。"
+            "value" : "1. 在虚拟机中，打开“系统偏好设置”→“共享”，然后打开“文件共享”。在“选项”中，为你的账户启用SMB。"
           }
         }
       }
@@ -15596,13 +15596,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "1. In the virtual Mac, open System Preferences → Sharing and turn on Remote Login."
+            "value" : "1. In the virtual machine, open System Preferences → Sharing and turn on Remote Login."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "1. 在虚拟Intel Mac中，打开“系统偏好设置”→“共享”，然后打开“远程登录”。"
+            "value" : "1. 在虚拟机中，打开“系统偏好设置”→“共享”，然后打开“远程登录”。"
           }
         }
       }
@@ -15650,13 +15650,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2. In the virtual Mac’s Finder, choose Go → Connect to Server and enter:"
+            "value" : "2. In the virtual machine’s Finder, choose Go → Connect to Server and enter:"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2. 在虚拟Intel Mac的访达中，选择“前往”→“连接服务器”，然后输入："
+            "value" : "2. 在虚拟机的访达中，选择“前往”→“连接服务器”，然后输入："
           }
         }
       }
@@ -15668,13 +15668,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2. In the virtual Mac’s Terminal, run:"
+            "value" : "2. In the virtual machine’s Terminal, run:"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2. 在虚拟Intel Mac的终端中，运行："
+            "value" : "2. 在虚拟机的终端中，运行："
           }
         }
       }
@@ -15686,13 +15686,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2. On this Mac, connect using the virtual Mac’s account and password:"
+            "value" : "2. On this Mac, connect using the virtual machine’s account and password:"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2. 在此Mac上，使用虚拟Intel Mac的账户和密码连接："
+            "value" : "2. 在此Mac上，使用虚拟机的账户和密码连接："
           }
         }
       }
@@ -15776,13 +15776,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow connections to this virtual Mac’s shared files"
+            "value" : "Allow connections to this virtual machine’s shared files"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "允许连接此虚拟Intel Mac的共享文件"
+            "value" : "允许连接此虚拟机的共享文件"
           }
         }
       }
@@ -15812,13 +15812,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow SSH connections to this virtual Mac"
+            "value" : "Allow SSH connections to this virtual machine"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "允许通过SSH连接此虚拟Intel Mac"
+            "value" : "允许通过SSH连接此虚拟机"
           }
         }
       }
@@ -15830,13 +15830,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow Virtual Intel Mac to use this Mac’s microphone."
+            "value" : "Allow Virtual Aero Glass to use this Mac’s microphone."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "允许虚拟Intel Mac使用此Mac的麦克风。"
+            "value" : "允许Virtual Aero Glass 使用此 Mac 的麦克风。"
           }
         }
       }
@@ -15920,13 +15920,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Changes take effect the next time the virtual Mac starts."
+            "value" : "Changes take effect the next time the virtual machine starts."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更改将在下次启动虚拟Intel Mac时生效。"
+            "value" : "更改将在下次启动虚拟机时生效。"
           }
         }
       }
@@ -15944,7 +15944,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更改将在下次启动此虚拟Intel Mac时生效。"
+            "value" : "更改将在下次启动此虚拟机时生效。"
           }
         }
       }
@@ -15956,13 +15956,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Changes take effect the next time this virtual Mac starts."
+            "value" : "Changes take effect the next time this virtual machine starts."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更改将在下次启动此虚拟Intel Mac时生效。"
+            "value" : "更改将在下次启动此虚拟机时生效。"
           }
         }
       }
@@ -15998,7 +15998,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "点击此虚拟Intel Mac内部以使用其鼠标和Mac键盘。按下Command–Option可释放控制。"
+            "value" : "点击此虚拟机内部以使用其鼠标和Mac键盘。按下Command–Option可释放控制。"
           }
         }
       }
@@ -16010,13 +16010,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connect directly using the address above. Service access is controlled by Sharing and Firewall settings inside the virtual Mac; local port forwarding is not used."
+            "value" : "Connect directly using the address above. Service access is controlled by Sharing and Firewall settings inside the virtual machine; local port forwarding is not used."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请直接使用上方地址连接。服务访问权限由虚拟Intel Mac内的共享和防火墙设置控制，不使用本地端口转发。"
+            "value" : "请直接使用上方地址连接。服务访问权限由虚拟机内的共享和防火墙设置控制，不使用本地端口转发。"
           }
         }
       }
@@ -16064,13 +16064,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connect to the virtual Mac with SSH"
+            "value" : "Connect to the virtual machine with SSH"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "通过SSH连接虚拟Intel Mac"
+            "value" : "通过SSH连接虚拟机"
           }
         }
       }
@@ -16082,13 +16082,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connect to this Mac from the virtual Mac"
+            "value" : "Connect to this Mac from the virtual machine"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "从虚拟Intel Mac连接此Mac"
+            "value" : "从虚拟机连接此Mac"
           }
         }
       }
@@ -16100,13 +16100,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connects directly to your local network. Other devices can reach services you enable inside the virtual Mac."
+            "value" : "Connects directly to your local network. Other devices can reach services you enable inside the virtual machine."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "直接连接局域网。其他设备可以访问你在虚拟Intel Mac中启用的服务。"
+            "value" : "直接连接局域网。其他设备可以访问你在虚拟机中启用的服务。"
           }
         }
       }
@@ -16118,13 +16118,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connects to this Mac and other host-only virtual Macs, without access to the internet."
+            "value" : "Connects to this Mac and other host-only virtual machines, without access to the internet."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "连接此Mac和其他仅主机网络中的虚拟Intel Mac，无法访问互联网。"
+            "value" : "连接此Mac和其他仅主机网络中的虚拟机，无法访问互联网。"
           }
         }
       }
@@ -16232,7 +16232,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "磁盘容量在创建虚拟Intel Mac时设定。磁盘按需增长，最大不超过设定容量。"
+            "value" : "磁盘容量在创建虚拟机时设定。磁盘按需增长，最大不超过设定容量。"
           }
         }
       }
@@ -16496,13 +16496,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Inside the virtual Mac, also allow access in System Preferences → Security & Privacy → Privacy → Microphone."
+            "value" : "Inside the virtual machine, also allow access in System Preferences → Security & Privacy → Privacy → Microphone."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在虚拟Intel Mac中，还需在“系统偏好设置”→“安全性与隐私”→“隐私”→“麦克风”中允许访问。"
+            "value" : "在虚拟机中，还需在“系统偏好设置”→“安全性与隐私”→“隐私”→“麦克风”中允许访问。"
           }
         }
       }
@@ -16538,7 +16538,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "本地连接已关闭。请在“高级”中启用，然后重启此虚拟Intel Mac。"
+            "value" : "本地连接已关闭。请在“高级”中启用，然后重启此虚拟机。"
           }
         }
       }
@@ -16820,13 +16820,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open Sharing in Virtual Mac…"
+            "value" : "Open Sharing in Virtual Machine…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在虚拟Intel Mac中打开共享…"
+            "value" : "在虚拟机中打开共享…"
           }
         }
       }
@@ -16856,13 +16856,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the virtual Mac’s files on this Mac"
+            "value" : "Open the virtual machine’s files on this Mac"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在此Mac上打开虚拟Intel Mac的文件"
+            "value" : "在此Mac上打开虚拟机的文件"
           }
         }
       }
@@ -16880,7 +16880,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先打开此虚拟Intel Mac的配置，再截取其预览。"
+            "value" : "请先打开此虚拟机的配置，再截取其预览。"
           }
         }
       }
@@ -16892,13 +16892,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open this Mac’s files inside the virtual Mac"
+            "value" : "Open this Mac’s files inside the virtual machine"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在虚拟Intel Mac中打开此Mac的文件"
+            "value" : "在虚拟机中打开此Mac的文件"
           }
         }
       }
@@ -16982,13 +16982,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Remote Login is enabled in the virtual Mac. You previously turned off or changed its local connection port; restart the virtual Mac to apply that change, then use the command shown here."
+            "value" : "Remote Login is enabled in the virtual machine. You previously turned off or changed its local connection port; restart the virtual machine to apply that change, then use the command shown here."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已在虚拟Intel Mac中启用远程登录。你之前关闭或更改了其本地连接端口；请重启虚拟Intel Mac以应用更改，然后使用此处显示的命令。"
+            "value" : "已在虚拟机中启用远程登录。你之前关闭或更改了其本地连接端口；请重启虚拟机以应用更改，然后使用此处显示的命令。"
           }
         }
       }
@@ -17000,13 +17000,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Remote Login is enabled. Use the command shown here with your virtual Mac’s account and password—there’s no need to restart."
+            "value" : "Remote Login is enabled. Use the command shown here with your virtual machine’s account and password—there’s no need to restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "远程登录已启用。请使用此处显示的命令以及虚拟Intel Mac的账户和密码，无需重启。"
+            "value" : "远程登录已启用。请使用此处显示的命令以及虚拟机的账户和密码，无需重启。"
           }
         }
       }
@@ -17060,7 +17060,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "分辨率更改将在下次启动此虚拟Intel Mac时生效。缩放滤镜立即生效。"
+            "value" : "分辨率更改将在下次启动此虚拟机时生效。缩放滤镜立即生效。"
           }
         }
       }
@@ -17252,13 +17252,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Start the virtual Mac and connect its network to discover this Mac’s address."
+            "value" : "Start the virtual machine and connect its network to discover this Mac’s address."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启动虚拟Intel Mac并连接网络，以查找此Mac的地址。"
+            "value" : "启动虚拟机并连接网络，以查找此Mac的地址。"
           }
         }
       }
@@ -17270,13 +17270,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Start the virtual Mac and wait for its network address."
+            "value" : "Start the virtual machine and wait for its network address."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请启动虚拟Intel Mac并等待其网络地址。"
+            "value" : "请启动虚拟机并等待其网络地址。"
           }
         }
       }
@@ -17342,13 +17342,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual Mac shares this Mac’s internet connection."
+            "value" : "The virtual machine shares this Mac’s internet connection."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac共享此Mac的互联网连接。"
+            "value" : "虚拟机共享此Mac的互联网连接。"
           }
         }
       }
@@ -17468,13 +17468,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Use this Mac’s account and password, not the virtual Mac’s."
+            "value" : "Use this Mac’s account and password, not the virtual machine’s."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请使用此Mac的账户和密码，而非虚拟Intel Mac的。"
+            "value" : "请使用此Mac的账户和密码，而非虚拟机的。"
           }
         }
       }
@@ -17504,13 +17504,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Uses the built-in guest tools. Start the virtual Mac first."
+            "value" : "Uses the built-in guest tools. Start the virtual machine first."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用内置客户机工具。请先启动虚拟Intel Mac。"
+            "value" : "使用内置客户机工具。请先启动虚拟机。"
           }
         }
       }
@@ -17522,13 +17522,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Uses the built-in guest tools. Start the virtual Mac and sign in first."
+            "value" : "Uses the built-in guest tools. Start the virtual machine and sign in first."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用内置客户机工具。请先启动虚拟Intel Mac并登录。"
+            "value" : "使用内置客户机工具。请先启动虚拟机并登录。"
           }
         }
       }
@@ -17540,13 +17540,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Mac"
+            "value" : "Virtual Machinehine"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac"
+            "value" : "虚拟机"
           }
         }
       }
@@ -17558,13 +17558,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Mac’s Access…"
+            "value" : "Virtual Machine’s Access…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac的访问权限…"
+            "value" : "虚拟机的访问权限…"
           }
         }
       }
@@ -17594,13 +17594,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "You can allow Virtual Intel Mac to use this Mac’s microphone in Privacy settings."
+            "value" : "You can allow Virtual Aero Glass to use this Mac’s microphone in Privacy settings."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "你可以在隐私设置中，允许虚拟Intel Mac使用此Mac的麦克风。"
+            "value" : "你可以在隐私设置中，允许Virtual Aero Glass 使用此 Mac 的麦克风。"
           }
         }
       }
@@ -17636,7 +17636,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法发布文件共享的本地地址。请重启虚拟Intel Mac后重试。"
+            "value" : "无法发布文件共享的本地地址。请重启虚拟机后重试。"
           }
         }
       }
@@ -18428,7 +18428,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法检查另一台虚拟Intel Mac的配置。介质已保留。"
+            "value" : "无法检查另一台虚拟机的配置。介质已保留。"
           }
         }
       }
@@ -18446,7 +18446,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另一台虚拟Intel Mac仍在引用此安装器。"
+            "value" : "另一台虚拟机仍在引用此安装器。"
           }
         }
       }
@@ -18482,7 +18482,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自动设置仅适用于新的虚拟Intel Mac安装。"
+            "value" : "自动设置仅适用于新的虚拟机安装。"
           }
         }
       }
@@ -18572,7 +18572,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请检查虚拟Intel Mac的账户和设置凭据。"
+            "value" : "请检查虚拟机的账户和设置凭据。"
           }
         }
       }
@@ -18950,7 +18950,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "尚未获准清理此虚拟Intel Mac的安装器。"
+            "value" : "尚未获准清理此虚拟机的安装器。"
           }
         }
       }
@@ -19004,7 +19004,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac中的其他设备仍在使用安装介质。"
+            "value" : "此虚拟机中的其他设备仍在使用安装介质。"
           }
         }
       }
@@ -19328,7 +19328,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "没有可用的本地连接端口。请关闭未使用的虚拟Intel Mac或网络服务后重试。"
+            "value" : "没有可用的本地连接端口。请关闭未使用的虚拟机或网络服务后重试。"
           }
         }
       }
@@ -19354,8 +19354,18 @@
     "creation.ios-and-ipados" : {
       "extractionState" : "manual",
       "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "iOS and iPadOS" } },
-        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "iOS和iPadOS" } }
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS and iPadOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS和iPadOS"
+          }
+        }
       }
     },
     "creation.or" : {
@@ -19569,7 +19579,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请断开安装器并重启此虚拟Intel Mac后，再完成设置。"
+            "value" : "请断开安装器并重启此虚拟机后，再完成设置。"
           }
         }
       }
@@ -19641,7 +19651,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已保存的安装器清理记录与此虚拟Intel Mac不符。介质已保留。"
+            "value" : "已保存的安装器清理记录与此虚拟机不符。介质已保留。"
           }
         }
       }
@@ -19731,7 +19741,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "完成安装器清理前，请先关闭此虚拟Intel Mac。"
+            "value" : "完成安装器清理前，请先关闭此虚拟机。"
           }
         }
       }
@@ -19749,7 +19759,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "清理安装器文件前，请先关闭此虚拟Intel Mac。"
+            "value" : "清理安装器文件前，请先关闭此虚拟机。"
           }
         }
       }
@@ -19803,7 +19813,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更改初始设置前，请先停止此虚拟Intel Mac。"
+            "value" : "更改初始设置前，请先停止此虚拟机。"
           }
         }
       }
@@ -19947,7 +19957,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法保存macOS更新的图形设置记录。请确认虚拟机库驱动器已连接且可写，然后重启虚拟Intel Mac。"
+            "value" : "无法保存macOS更新的图形设置记录。请确认虚拟机库驱动器已连接且可写，然后重启虚拟机。"
           }
         }
       }
@@ -20019,7 +20029,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重启记录不再匹配此虚拟Intel Mac。"
+            "value" : "重启记录不再匹配此虚拟机。"
           }
         }
       }
@@ -20091,7 +20101,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的内存、处理器或网络设置无效。"
+            "value" : "此虚拟机的内存、处理器或网络设置无效。"
           }
         }
       }
@@ -20109,7 +20119,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac不可用。请重新连接其所在驱动器，或定位当前文件夹。"
+            "value" : "此虚拟机不可用。请重新连接其所在驱动器，或定位当前文件夹。"
           }
         }
       }
@@ -20127,7 +20137,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的配置已更改。未重新开始设置。"
+            "value" : "此虚拟机的配置已更改。未重新开始设置。"
           }
         }
       }
@@ -20145,7 +20155,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的配置无效，或不受此版本支持。"
+            "value" : "此虚拟机的配置无效，或不受此版本支持。"
           }
         }
       }
@@ -20163,7 +20173,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法打开此虚拟Intel Mac的配置锁。"
+            "value" : "无法打开此虚拟机的配置锁。"
           }
         }
       }
@@ -20181,7 +20191,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的配置锁不可用。"
+            "value" : "此虚拟机的配置锁不可用。"
           }
         }
       }
@@ -20199,7 +20209,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的初始账户设置已保存。更改前请先继续该设置。"
+            "value" : "此虚拟机的初始账户设置已保存。更改前请先继续该设置。"
           }
         }
       }
@@ -20217,7 +20227,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的设置正在保存。请重试。"
+            "value" : "此虚拟机的设置正在保存。请重试。"
           }
         }
       }
@@ -20235,7 +20245,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac的State文件夹缺失或不是普通文件夹。"
+            "value" : "此虚拟机的State文件夹缺失或不是普通文件夹。"
           }
         }
       }
@@ -20253,7 +20263,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac使用了不受支持的启动介质格式。"
+            "value" : "此虚拟机使用了不受支持的启动介质格式。"
           }
         }
       }
@@ -20535,13 +20545,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac %@ is available. You’re using %@."
+            "value" : "Virtual Aero Glass %@ is available. You’re using %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac %@已发布。你正在使用%@。"
+            "value" : "Virtual Aero Glass %@已发布。你正在使用%@。"
           }
         }
       }
@@ -20589,13 +20599,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "You’re using Virtual Intel Mac %@."
+            "value" : "You’re using Virtual Aero Glass %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "你正在使用虚拟Intel Mac %@。"
+            "value" : "你正在使用Virtual Aero Glass %@。"
           }
         }
       }
@@ -20667,7 +20677,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法安装USB辅助程序。请批准管理员访问权限以连接USB设备；虚拟Intel Mac本身无需管理员访问权限。"
+            "value" : "无法安装USB辅助程序。请批准管理员访问权限以连接USB设备；虚拟机本身无需管理员访问权限。"
           }
         }
       }
@@ -20697,13 +20707,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This development build does not include USB capture. Open the complete Virtual Intel Mac app."
+            "value" : "This development build does not include USB capture. Open the complete Virtual Aero Glass app."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此开发构建不包含USB捕获功能。请打开完整的虚拟Intel Mac应用。"
+            "value" : "此开发构建不包含USB捕获功能。请打开完整的Virtual Aero Glass 应用。"
           }
         }
       }
@@ -20757,7 +20767,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Intel Mac已停止。"
+            "value" : "此虚拟机已停止。"
           }
         }
       }
@@ -20873,13 +20883,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Intel graphics helper is missing. Reinstall Virtual Intel Mac and try again."
+            "value" : "The Intel graphics helper is missing. Reinstall Virtual Aero Glass and try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "缺少Intel图形辅助程序。请重新安装虚拟Intel Mac，然后重试。"
+            "value" : "缺少Intel图形辅助程序。请重新安装 Virtual Aero Glass，然后重试。"
           }
         }
       }
@@ -20907,13 +20917,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Rosetta installer is missing. Reinstall Virtual Intel Mac, then try again."
+            "value" : "The Rosetta installer is missing. Reinstall Virtual Aero Glass, then try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "缺少Rosetta安装程序。请重新安装虚拟Intel Mac，然后重试。"
+            "value" : "缺少Rosetta安装程序。请重新安装 Virtual Aero Glass，然后重试。"
           }
         }
       }
@@ -20947,7 +20957,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "安装Rosetta以启动此虚拟Mac"
+            "value" : "安装Rosetta以启动此虚拟机"
           }
         }
       }
@@ -20964,7 +20974,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟Mac需要Rosetta来提供图形加速。请安装Rosetta，然后重试。"
+            "value" : "此虚拟机需要Rosetta来提供图形加速。请安装Rosetta，然后重试。"
           }
         }
       }
@@ -20981,7 +20991,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "安装Rosetta以准备此虚拟Mac"
+            "value" : "安装Rosetta以准备此虚拟机"
           }
         }
       }
@@ -20998,7 +21008,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "准备此虚拟Mac需要使用Apple的Intel工具。请安装Rosetta，然后重试。"
+            "value" : "准备此虚拟机需要使用Apple的Intel工具。请安装Rosetta，然后重试。"
           }
         }
       }
@@ -21213,13 +21223,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the complete Virtual Intel Mac app to maintain its disks."
+            "value" : "Open the complete Virtual Aero Glass app to maintain its disks."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请打开完整的虚拟Intel Mac应用以维护磁盘。"
+            "value" : "请打开完整的Virtual Aero Glass 应用以维护磁盘。"
           }
         }
       }
@@ -21287,7 +21297,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法准备此虚拟Mac。原始安装程序已保留。"
+            "value" : "无法准备此虚拟机。原始安装程序已保留。"
           }
         }
       }
@@ -21321,7 +21331,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此选项将自动创建账户。关闭此选项以手动设置虚拟Mac。"
+            "value" : "此选项将自动创建账户。关闭此选项以手动设置虚拟机。"
           }
         }
       }
@@ -21440,7 +21450,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VirtualBuddy通过硬件加速运行Apple芯片版本的%@。Intel应用使用虚拟Mac内的Rosetta运行，不依赖此Mac上的Rosetta。"
+            "value" : "VirtualBuddy通过硬件加速运行Apple芯片版本的%@。Intel应用使用虚拟机内的Rosetta运行，不依赖此Mac上的Rosetta。"
           }
         }
       }
@@ -21451,13 +21461,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Continue with Virtual Intel Mac for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."
+            "value" : "Continue with Virtual Aero Glass for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "如需运行Intel专用应用、基于OpenGL的应用，或无法使用Rosetta的插件和内核扩展，请继续使用虚拟Intel Mac。"
+            "value" : "如需运行Intel专用应用、基于OpenGL的应用，或无法使用Rosetta的插件和内核扩展，请继续使用虚拟机。"
           }
         }
       }
@@ -21627,7 +21637,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "我们将从%2$@下载%1$@并准备虚拟磁盘。准备完成后，虚拟Mac将自动启动。"
+            "value" : "我们将从%2$@下载%1$@并准备虚拟磁盘。准备完成后，虚拟机将自动启动。"
           }
         }
       }
@@ -21661,7 +21671,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原始系统已成功安装，但无法应用额外的系统更新。你可以稍后在虚拟Mac中检查“软件更新”。"
+            "value" : "原始系统已成功安装，但无法应用额外的系统更新。你可以稍后在虚拟机中检查“软件更新”。"
           }
         }
       }
@@ -21791,13 +21801,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This %@ installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Intel Mac."
+            "value" : "This %@ installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Aero Glass."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此%@安装程序缺少Apple签名的安装软件包。请选择完整的安装程序应用，或使用虚拟Intel Mac重新下载。"
+            "value" : "此%@安装程序缺少Apple签名的安装软件包。请选择完整的安装程序应用，或使用虚拟机重新下载。"
           }
         }
       }
@@ -22069,7 +22079,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在完成虚拟Mac的准备…"
+            "value" : "正在完成虚拟机的准备…"
           }
         }
       }
@@ -22460,7 +22470,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法读取虚拟Mac的设置状态。请重新启动后重试。"
+            "value" : "无法读取虚拟机的设置状态。请重新启动后重试。"
           }
         }
       }
@@ -22539,13 +22549,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac Setup"
+            "value" : "Virtual Aero Glass Setup"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac设置"
+            "value" : "虚拟机设置"
           }
         }
       }
@@ -22579,7 +22589,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在准备你的虚拟Mac…"
+            "value" : "正在准备你的虚拟机…"
           }
         }
       }
@@ -22698,7 +22708,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "你的虚拟Mac将在%ld:%02ld后重新启动。请存储所有打开的工作。"
+            "value" : "你的虚拟机将在%ld:%02ld后重新启动。请存储所有打开的工作。"
           }
         }
       }
@@ -22760,13 +22770,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Try again, or use Restart in the Virtual Intel Mac app."
+            "value" : "Try again, or use Restart in the Virtual Aero Glass app."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请重试，或在虚拟Intel Mac应用中选择“重新启动”。"
+            "value" : "请重试，或在Virtual Aero Glass 应用中选择“重新启动”。"
           }
         }
       }
@@ -22800,7 +22810,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请保持此窗口和虚拟Mac打开，直到设置完成。中断安装可能导致macOS无法启动。"
+            "value" : "请保持此窗口和虚拟机打开，直到设置完成。中断安装可能导致macOS无法启动。"
           }
         }
       }
@@ -22885,7 +22895,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "安装Rosetta以创建此虚拟Mac"
+            "value" : "安装Rosetta以创建此虚拟机"
           }
         }
       }
@@ -22896,13 +22906,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "1. In the virtual Mac, open System Preferences → Sharing and turn on Windows Sharing for your account."
+            "value" : "1. In the virtual machine, open System Preferences → Sharing and turn on Windows Sharing for your account."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "1. 在虚拟Mac中，打开“系统偏好设置”→“共享”，然后为你的账户打开“Windows共享”。"
+            "value" : "1. 在虚拟机中，打开“系统偏好设置”→“共享”，然后为你的账户打开“Windows共享”。"
           }
         }
       }
@@ -22919,7 +22929,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "我们将使用你的安装程序准备虚拟磁盘。准备完成后，虚拟Mac将自动启动。"
+            "value" : "我们将使用你的安装程序准备虚拟磁盘。准备完成后，虚拟机将自动启动。"
           }
         }
       }
@@ -22987,7 +22997,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "可用空间不足，无法完成此虚拟Mac的准备。请检查资源库所在磁盘的可用空间及为此Mac选择的储存空间大小，然后重试。下载已保留。"
+            "value" : "可用空间不足，无法完成此虚拟机的准备。请检查资源库所在磁盘的可用空间及为此Mac选择的储存空间大小，然后重试。下载已保留。"
           }
         }
       }
@@ -23100,13 +23110,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Use this Virtual Intel Mac folder?"
+            "value" : "Use this Virtual Aero Glass folder?"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用此虚拟Mac文件夹？"
+            "value" : "使用此虚拟机文件夹？"
           }
         }
       }
@@ -23123,7 +23133,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "现有的虚拟Mac和安装程序将保留在当前文件夹中。你可以在“访达”中将它们移到新文件夹。"
+            "value" : "现有的虚拟机和安装程序将保留在当前文件夹中。你可以在“访达”中将它们移到新文件夹。"
           }
         }
       }
@@ -23236,13 +23246,166 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Intel Mac"
+            "value" : "Virtual Aero Glass"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟Intel Mac"
+            "value" : "虚拟机"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh Rate:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刷新率："
+          }
+        }
+      }
+    },
+    "settings.refresh-rate.auto" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatic (%lu Hz)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动（%lu Hz）"
+          }
+        }
+      }
+    },
+    "settings.auto-fit-window-resolution" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto-fit resolution to window size"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动适应窗口分辨率"
+          }
+        }
+      }
+    },
+    "menu.refresh-rate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh Rate"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刷新率"
+          }
+        }
+      }
+    },
+    "menu.refresh-rate.auto" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatic (%lu Hz)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动（%lu Hz）"
+          }
+        }
+      }
+    },
+    "menu.auto-fit-window-resolution" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto-Fit Window Resolution"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动适应窗口分辨率"
+          }
+        }
+      }
+    },
+    "menu.reset-recommended-size" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reset to Recommended Size"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "恢复推荐窗口大小"
+          }
+        }
+      }
+    },
+    "common.on" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "On"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开"
+          }
+        }
+      }
+    },
+    "common.off" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关"
           }
         }
       }
