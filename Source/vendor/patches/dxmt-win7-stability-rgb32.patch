@@ -1,0 +1,413 @@
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index 8ed8a4e..fd07d52 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -228,6 +228,14 @@ public:
+       }
+ 
+       view_format = format.PixelFormat;
++      if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
++        if (view_format == WMTPixelFormatRGBA32Float)
++          view_format = WMTPixelFormatR32Float;
++        else if (view_format == WMTPixelFormatRGBA32Sint)
++          view_format = WMTPixelFormatR32Sint;
++        else
++          view_format = WMTPixelFormatR32Uint;
++      }
+       offset = finalDesc.Buffer.FirstElement * format.BytesPerTexel;
+       size = finalDesc.Buffer.NumElements * format.BytesPerTexel;
+       viewElementOffset = finalDesc.Buffer.FirstElement;
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index 5c9ccf0..59744a3 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -272,7 +272,7 @@ public:
+     UINT bind_flag = 0, &depth_pitch = bind_flag;
+     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
+       BlitObject texture(device, pResource);
+-      if (texture.FormatDescription.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++      if (texture.FormatDescription.Flag & (MTL_DXGI_FORMAT_EMULATED_BC | MTL_DXGI_FORMAT_EMULATED_RGB32)) {
+         /* The ring buffer holds BC blocks; the pSrcData path decompresses at
+          * record time (the GPU-visible copy of a dynamic name is not CPU
+          * readable at encode time).  On a deferred context the app wrote
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 46326e1..0b074bb 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -80,6 +80,10 @@ public:
+         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
+       }
+ 
++  ~MTLD3D11ImmediateContext() override {
++    WaitUntilGPUIdle();
++  }
++
+   HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject) override {
+@@ -298,7 +302,7 @@ public:
+     };
+     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
+       BlitObject texture(device, pResource);
+-      if (texture.FormatDescription.Flag & MTL_DXGI_FORMAT_EMULATED_BC)
++      if (texture.FormatDescription.Flag & (MTL_DXGI_FORMAT_EMULATED_BC | MTL_DXGI_FORMAT_EMULATED_RGB32))
+         /* the ring buffer holds BC blocks; the pSrcData path decompresses at
+          * record time (the GPU-visible copy of a dynamic name is not CPU
+          * readable at encode time) */
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 5df605e..eab627c 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4471,6 +4471,39 @@ public:
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+     if (auto dst = GetTexture(cmd.pDst)) {
++      if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
++        uint32_t bytes_per_row = cmd.DstSize.width * 16;
++        uint32_t bytes_per_image = bytes_per_row * cmd.DstSize.height;
++        bool is_float = (cmd.DstFormat.PixelFormat == WMTPixelFormatRGBA32Float);
++        size_t src_row_pitch = (cmd.DstSize.height <= 1 && SrcRowPitch == 0) ? (size_t)cmd.DstSize.width * 12 : SrcRowPitch;
++        size_t src_depth_pitch = (cmd.DstSize.depth <= 1 && SrcDepthPitch == 0) ? src_row_pitch * cmd.DstSize.height : SrcDepthPitch;
++        auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_image * cmd.DstSize.depth, 16);
++        auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image]);
++        for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
++          ExpandRGB32ToRGBA32(
++              scratch.get(), ((const uint8_t *)pSrcData) + depthSlice * src_depth_pitch,
++              cmd.DstSize.width, cmd.DstSize.height, src_row_pitch, is_float
++          );
++          staging_buffer.updateContents(offset + depthSlice * bytes_per_image, scratch.get(), bytes_per_image);
++        }
++        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
++        EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd), bytes_per_row,
++                bytes_per_image](ArgumentEncodingContext &enc) {
++          auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
++          auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
++          cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
++          cmd_cptex.src = staging_buffer;
++          cmd_cptex.src_offset = offset;
++          cmd_cptex.bytes_per_row = bytes_per_row;
++          cmd_cptex.bytes_per_image = bytes_per_image;
++          cmd_cptex.size = cmd.DstSize;
++          cmd_cptex.dst = texture;
++          cmd_cptex.slice = cmd.Dst.ArraySlice;
++          cmd_cptex.level = cmd.Dst.MipLevel;
++          cmd_cptex.origin = cmd.DstOrigin;
++        });
++        return;
++      }
+       if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
+         /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
+          * Metal texture is uncompressed, so decompress on the way in */
+@@ -5055,12 +5088,12 @@ public:
+       return DrawCallStatus::Invalid;
+     }
+ 
+-    MTLCompiledTessellationMeshPipeline *pipeline;
++    MTLCompiledTessellationMeshPipeline *pipeline = nullptr;
+ 
+     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
+     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
+ 
+-    if (FAILED(device->CreateTessellationMeshPipeline(&pipelineDesc, &pipeline))) {
++    if (FAILED(device->CreateTessellationMeshPipeline(&pipelineDesc, &pipeline)) || !pipeline) {
+       return DrawCallStatus::Invalid;
+     }
+ 
+@@ -5110,11 +5143,13 @@ public:
+       return DrawCallStatus::Invalid;
+     }
+ 
+-    MTLCompiledGeometryPipeline *pipeline;
++    MTLCompiledGeometryPipeline *pipeline = nullptr;
+ 
+     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
+     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
+-    device->CreateGeometryPipeline(&pipelineDesc, &pipeline);
++    if (FAILED(device->CreateGeometryPipeline(&pipelineDesc, &pipeline)) || !pipeline) {
++      return DrawCallStatus::Invalid;
++    }
+     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+       auto render_encoder = enc.currentRenderEncoder();
+       render_encoder->use_geometry = 1;
+@@ -5170,12 +5205,14 @@ public:
+       return DrawCallStatus::Invalid;
+     }
+ 
+-    MTLCompiledGraphicsPipeline *pipeline;
++    MTLCompiledGraphicsPipeline *pipeline = nullptr;
+ 
+     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
+     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
+ 
+-    device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
++    if (FAILED(device->CreateGraphicsPipeline(&pipelineDesc, &pipeline)) || !pipeline) {
++      return DrawCallStatus::Invalid;
++    }
+     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+       pso->GetPipeline(&GraphicsPipeline); // may block
+@@ -5331,9 +5368,11 @@ public:
+       ERR("Shader not found?");
+       return false;
+     }
+-    MTLCompiledComputePipeline *pipeline;
++    MTLCompiledComputePipeline *pipeline = nullptr;
+     MTL_COMPUTE_PIPELINE_DESC desc{CS};
+-    device->CreateComputePipeline(&desc, &pipeline);
++    if (FAILED(device->CreateComputePipeline(&desc, &pipeline)) || !pipeline) {
++      return false;
++    }
+ 
+     EmitST([pso = std::move(pipeline),
+             tg_size = WMTSize{CS->reflection().ThreadgroupSize[0],
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index ec17d04..d890fd6 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -190,8 +190,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+   ShaderCache& scache_;
+ 
+-  task_scheduler<ThreadpoolWork *> scheduler_;
+-
+   MTLD3D11Device *device;
+   StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState> blend_states;
+ 
+@@ -217,6 +215,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
+   dxmt::mutex mutex_cs_;
+ 
++  // Declared last so worker threads are joined before cached shaders and pipelines are destroyed.
++  task_scheduler<ThreadpoolWork *> scheduler_;
++
+   CachedSM50Shader *CreateShader(const void *pBytecode,
+                                  uint32_t BytecodeLength) {
+     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 890204c..4c6ee6b 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -37,6 +37,28 @@ ReplaceRegionCompressed(
+   );
+ }
+ 
++static void
++ReplaceRegionRGB32(
++    WMT::Texture target, const MTL_DXGI_FORMAT_DESC &format, uint32_t width, uint32_t height, uint32_t depth,
++    uint32_t level, uint32_t slice, const void *data, uint32_t row_pitch, uint32_t slice_pitch
++) {
++  size_t bytes_per_row = (size_t)width * 16;
++  size_t bytes_per_image = bytes_per_row * height;
++  bool is_float = (format.PixelFormat == WMTPixelFormatRGBA32Float);
++  auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image * depth]);
++  for (uint32_t z = 0; z < depth; z++) {
++    ExpandRGB32ToRGBA32(
++        scratch.get() + z * bytes_per_image,
++        static_cast<const uint8_t *>(data) + (size_t)z * slice_pitch,
++        width, height, row_pitch, is_float
++    );
++  }
++  target.replaceRegion(
++      {0, 0, 0}, {width, height, depth}, level, slice, scratch.get(), bytes_per_row,
++      depth > 1 ? bytes_per_image : 0
++  );
++}
++
+ template <>
+ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
+                            const D3D11_TEXTURE3D_DESC1 &Desc,
+@@ -54,6 +76,11 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
+           target, format, width, height, depth, level, 0, subresources[level].pSysMem,
+           subresources[level].SysMemPitch, subresources[level].SysMemSlicePitch
+       );
++    } else if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
++      ReplaceRegionRGB32(
++          target, format, width, height, depth, level, 0, subresources[level].pSysMem,
++          subresources[level].SysMemPitch, subresources[level].SysMemSlicePitch
++      );
+     } else {
+       target.replaceRegion({0, 0, 0}, {width, height, depth}, level, 0,
+                            subresources[level].pSysMem,
+@@ -92,6 +119,13 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
+         );
+         continue;
+       }
++      if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
++        ReplaceRegionRGB32(
++            target, format, width, height, 1, level, slice, subresources[idx].pSysMem,
++            subresources[idx].SysMemPitch, 0
++        );
++        continue;
++      }
+       target.replaceRegion(
+           {0, 0, 0}, {width, height, 1}, level, slice,
+           subresources[idx].pSysMem,
+@@ -109,10 +143,19 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
+   /* BC formats are not legal on 1D textures, so no emulated-BC handling. */
+   if (subresources == nullptr)
+     return;
++  MTL_DXGI_FORMAT_DESC format;
++  MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Desc.Format, format);
+   uint32_t width = Desc.Width;
+   for (uint32_t level = 0; level < Desc.MipLevels; level++) {
+     for (uint32_t slice = 0; slice < Desc.ArraySize; slice++) {
+       auto idx = D3D11CalcSubresource(level, slice, Desc.MipLevels);
++      if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
++        ReplaceRegionRGB32(
++            target, format, width, 1, 1, level, slice, subresources[idx].pSysMem,
++            subresources[idx].SysMemPitch, 0
++        );
++        continue;
++      }
+       uint32_t bytes_per_row = 0, _, __;
+       GetLinearTextureLayout(pDevice, Desc, level, bytes_per_row, _, __, false);
+       target.replaceRegion(
+diff --git a/src/d3d11/d3d11_texture_linear.cpp b/src/d3d11/d3d11_texture_linear.cpp
+index e250d6e..01c1cd7 100644
+--- a/src/d3d11/d3d11_texture_linear.cpp
++++ b/src/d3d11/d3d11_texture_linear.cpp
+@@ -178,7 +178,7 @@ CreateDynamicLinearTexture2D(
+     return E_FAIL;
+   MTL_DXGI_FORMAT_DESC format;
+   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), pDesc->Format, format);
+-  if (format.Flag & MTL_DXGI_FORMAT_BC) {
++  if (format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_EMULATED_RGB32)) {
+     return E_FAIL;
+   }
+   if (format.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
+@@ -215,7 +215,7 @@ CreateDynamicLinearTexture1D(
+     return E_FAIL;
+   MTL_DXGI_FORMAT_DESC format;
+   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), pDesc->Format, format);
+-  if (format.Flag & MTL_DXGI_FORMAT_BC) {
++  if (format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_EMULATED_RGB32)) {
+     return E_FAIL;
+   }
+   if (format.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
+diff --git a/src/dxmt/dxmt_format.cpp b/src/dxmt/dxmt_format.cpp
+index 94fb6ee..052590f 100644
+--- a/src/dxmt/dxmt_format.cpp
++++ b/src/dxmt/dxmt_format.cpp
+@@ -493,27 +493,30 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
+     break;
+   }
+   case DXGI_FORMAT_R32G32B32_TYPELESS: {
+-    description.PixelFormat = WMTPixelFormatR32Uint;
++    description.PixelFormat = WMTPixelFormatRGBA32Uint;
+     description.BytesPerTexel = 12;
+-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
++    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_EMULATED_RGB32;
+     break;
+   }
+   case DXGI_FORMAT_R32G32B32_UINT: {
+-    description.PixelFormat = WMTPixelFormatR32Uint;
++    description.PixelFormat = WMTPixelFormatRGBA32Uint;
+     description.AttributeFormat = WMTAttributeFormatUInt3;
+     description.BytesPerTexel = 12;
++    description.Flag = MTL_DXGI_FORMAT_EMULATED_RGB32;
+     break;
+   }
+   case DXGI_FORMAT_R32G32B32_SINT: {
+-    description.PixelFormat = WMTPixelFormatR32Sint;
++    description.PixelFormat = WMTPixelFormatRGBA32Sint;
+     description.AttributeFormat = WMTAttributeFormatInt3;
+     description.BytesPerTexel = 12;
++    description.Flag = MTL_DXGI_FORMAT_EMULATED_RGB32;
+     break;
+   }
+   case DXGI_FORMAT_R32G32B32_FLOAT: {
+-    description.PixelFormat = WMTPixelFormatR32Float;
++    description.PixelFormat = WMTPixelFormatRGBA32Float;
+     description.AttributeFormat = WMTAttributeFormatFloat3;
+     description.BytesPerTexel = 12;
++    description.Flag = MTL_DXGI_FORMAT_EMULATED_RGB32;
+     break;
+   }
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS: {
+diff --git a/src/dxmt/dxmt_format.hpp b/src/dxmt/dxmt_format.hpp
+index e1ae628..b79d2d8 100644
+--- a/src/dxmt/dxmt_format.hpp
++++ b/src/dxmt/dxmt_format.hpp
+@@ -95,8 +95,33 @@ enum MTL_DXGI_FORMAT_FLAG {
+   /* device has no BC support: PixelFormat is the uncompressed stand-in,
+    * EmulatedBC the original BC format; uploads decompress on the CPU */
+   MTL_DXGI_FORMAT_EMULATED_BC = 1024,
++  /* Metal has no 96-bit RGB32 texture format: PixelFormat is RGBA32*,
++   * BytesPerTexel stays 12 for guest pitches, and texture uploads expand
++   * 3x32-bit texels to 4x32-bit (with A=1.0f for float or 1 for int). */
++  MTL_DXGI_FORMAT_EMULATED_RGB32 = 2048,
+ };
+ 
++static inline void
++ExpandRGB32ToRGBA32(
++    void *dst, const void *src, uint32_t width, uint32_t height, size_t src_row_pitch, bool is_float
++) {
++  uint32_t alpha_bits = is_float ? 0x3f800000u : 1u;
++  auto *out = static_cast<uint32_t *>(dst);
++  auto *in_base = static_cast<const uint8_t *>(src);
++  size_t row_step = src_row_pitch ? src_row_pitch : (size_t)width * 12;
++  for (uint32_t y = 0; y < height; y++) {
++    auto *in = reinterpret_cast<const uint32_t *>(in_base + (size_t)y * row_step);
++    for (uint32_t x = 0; x < width; x++) {
++      out[0] = in[0];
++      out[1] = in[1];
++      out[2] = in[2];
++      out[3] = alpha_bits;
++      in += 3;
++      out += 4;
++    }
++  }
++}
++
+ struct MTL_DXGI_FORMAT_DESC {
+   WMTPixelFormat PixelFormat;
+   WMTAttributeFormat AttributeFormat;
+diff --git a/src/dxmt/dxmt_resource_initializer.cpp b/src/dxmt/dxmt_resource_initializer.cpp
+index 22c256b..1860c5b 100644
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -295,6 +295,44 @@ ResourceInitializer::initWithData(
+   auto height_sub = std::max(1u, texture->height() >> level);
+   auto depth_sub = std::max(1u, texture->depth() >> level);
+ 
++  if (format_flags & MTL_DXGI_FORMAT_EMULATED_RGB32) {
++    bool is_1d_tex = (texture->textureType() == WMTTextureType1D) || (texture->textureType() == WMTTextureType1DArray);
++    bool is_3d_tex = texture->textureType() == WMTTextureType3D;
++    bool is_float = (texture->pixelFormat() == WMTPixelFormatRGBA32Float);
++    size_t bytes_per_row_needed = (size_t)width_sub * 16;
++    size_t bytes_per_image_needed = bytes_per_row_needed * height_sub;
++    size_t src_row_pitch = is_1d_tex ? (size_t)width_sub * 12 : row_pitch;
++    size_t src_depth_pitch = is_3d_tex ? depth_pitch : (src_row_pitch * height_sub);
++    size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
++    auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image_needed]);
++
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    do {
++      RETAIN(allocation);
++      ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
++      ALLOC_GPU(temp, total_bytes_needed);
++
++      for (auto depth = 0u; depth < depth_sub; depth++) {
++        ExpandRGB32ToRGBA32(
++            scratch.get(), ptr_add(data, depth * src_depth_pitch), width_sub, height_sub, src_row_pitch, is_float
++        );
++        temp.updateContents(temp_offset + depth * bytes_per_image_needed, scratch.get(), bytes_per_image_needed);
++      }
++
++      copy->type = WMTBlitCommandCopyFromBufferToTexture;
++      copy->src = temp;
++      copy->src_offset = temp_offset;
++      copy->bytes_per_row = bytes_per_row_needed;
++      copy->bytes_per_image = is_3d_tex ? bytes_per_image_needed : 0;
++      copy->size = {width_sub, height_sub, depth_sub};
++      copy->dst = allocation->texture();
++      copy->slice = slice;
++      copy->level = level;
++      copy->origin = {0, 0, 0};
++    } while (0);
++    return current_seq_id_;
++  }
++
+   auto block_size = 1u;
+ 
+   switch (texture->pixelFormat()) {
