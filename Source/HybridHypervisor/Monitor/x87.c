@@ -687,6 +687,91 @@ static u32 f_cmp(F a, F b, bool quiet_only) {
     return less != (bool)sa ? 1 : 0;
 }
 
+// Flush any lazy IEEE-double register shadows (fp_d[0..7], marked by x87_fast[7:0]) back to 80-bit mm[]/fp_exp[].
+// Unpack dirty EL0 IEEE-double shadows back to 80-bit mm[]/fp_exp[] slots losslessly.
+static void x87_flush_d(void) {
+    u32 mask = c->x87_fast & 0xFFu;
+    if (!mask)
+        return;
+    for (u32 i = 0; i < 8; i++) {
+        if (!(mask & (1u << i)))
+            continue;
+        u64 d = c->fp_d[i];
+        u32 sign = (u32)(d >> 63);
+        u32 exp = (u32)((d >> 52) & 0x7FFu);
+        u64 frac = d & 0xFFFFFFFFFFFFFULL;
+        if (!exp) {
+            if (!frac) {
+                c->mm[i] = 0;
+                c->fp_exp[i] = (u16)(sign << 15);
+            } else {
+                int s = __builtin_clzll(frac);
+                c->mm[i] = frac << s;
+                c->fp_exp[i] = (u16)((sign << 15) | (15372u - (u32)s));
+            }
+        } else if (exp == 0x7FFu) {
+            c->mm[i] = BIT63 | (frac << 11);
+            c->fp_exp[i] = (u16)((sign << 15) | EXPMAX);
+        } else {
+            c->mm[i] = BIT63 | (frac << 11);
+            c->fp_exp[i] = (u16)((sign << 15) | (exp + 15360u));
+        }
+    }
+    c->x87_fast &= ~0xFFu;
+}
+
+// Recompute pre-checked EL0 fast-path bits (x87_fast[14:8]) and losslessly warm clean double-representable slots.
+static void x87_fast_sync(void) {
+    u32 d_mask = c->x87_fast & 0xFFu;
+    if (c->hybrid) {
+        u32 tags = (c->fp_top >> 8) & 0xFFu;
+        for (u32 i = 0; i < 8; i++) {
+            if (!(tags & (1u << i)) || (d_mask & (1u << i)))
+                continue;
+            u64 m = c->mm[i];
+            u32 se = c->fp_exp[i];
+            u32 sign = (se >> 15) & 1u;
+            u32 exp = se & EXPMAX;
+            if (!exp && !m) {
+                c->fp_d[i] = (u64)sign << 63;
+                d_mask |= 1u << i;
+            } else if ((m & BIT63) && !(m & 0x7FFULL)) {
+                if (exp == EXPMAX) {
+                    c->fp_d[i] = ((u64)sign << 63) | (0x7FFULL << 52) | ((m >> 11) & 0xFFFFFFFFFFFFFULL);
+                    d_mask |= 1u << i;
+                } else if (exp >= 15361u && exp <= 17406u) {
+                    c->fp_d[i] = ((u64)sign << 63) | ((u64)(exp - 15360u) << 52) | ((m >> 11) & 0xFFFFFFFFFFFFFULL);
+                    d_mask |= 1u << i;
+                }
+            }
+        }
+    }
+    u32 flags = 0;
+    bool cr0_ok = (c->cr0 & 0xCu) == 0;
+    if (cr0_ok)
+        flags |= 1u << 11;
+    if (cr0_ok && (c->fcw & 0x3Fu) == 0x3Fu && !(c->fsw & FE_ES)) {
+        flags |= 1u << 8;
+        if (c->hybrid)
+            flags |= 1u << 14;
+        u64 fpcr = RSR(S3_3_C4_C4_0);
+        if (((fpcr >> 22) & 3u) == 0) {
+            bool s32_ok = (c->fcw & 0x0C00u) == 0;
+            bool f64_ok = (c->fcw & (c->hybrid ? 0x0E3Fu : 0x0F3Fu)) == 0x023Fu;
+            if (s32_ok)
+                flags |= 1u << 10;
+            if (f64_ok) {
+                flags |= 1u << 9;
+                if (s32_ok)
+                    flags |= 1u << 12;
+                if (c->hybrid)
+                    flags |= 1u << 13;
+            }
+        }
+    }
+    c->x87_fast = d_mask | flags;
+}
+
 // ---- The stack ----
 static inline F reg_get(u32 phys) { return (F){c->mm[phys], c->fp_exp[phys]}; }
 static inline void reg_set(u32 phys, F v) {
@@ -978,6 +1063,7 @@ static void bcd_store(F a, u64 *lo, u64 *hi) {
 
 // One operation. The literal after the svc gives the opcode and rip; EL0 has moved any memory operand.
 static void x87_op(void) {
+    x87_flush_d();
     u32 lit0 = *(u32 *)c->elr, op = lit0 & 0xFFFF;
     u64 rip = *(u64 *)(c->elr + 4);
     engine_profile_x87_helper(c,op);
@@ -1383,11 +1469,13 @@ static void x87_op(void) {
         c->fp_tags = (u8)st.tags;
         c->fsw = (u16)st.fsw;
     }
+    x87_fast_sync();
 }
 
 // fxsave and fxrstor, in 64-bit (REX.W, x22 set) or 32-bit format. Leaves bytes 416 up alone, as the CPU does: software
 // may keep its own there.
 static void do_fx(bool save) {
+    x87_flush_d();
     u8 *area = me->fx_area;
     u64 va = c->x[R_S0], here = rip_here(c->elr - 4);
     bool wide = c->x[R_S2];
@@ -1458,5 +1546,6 @@ static void do_fx(bool save) {
         c->fp_exp[p] = (u16)get16(r + 8);
     }
     mon_fp_restore(area + 160);
+    c->x87_fast &= ~0xFFu;
     mxcsr_apply(mx);
 }

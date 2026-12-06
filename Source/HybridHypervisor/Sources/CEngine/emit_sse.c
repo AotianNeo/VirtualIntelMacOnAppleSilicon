@@ -582,25 +582,32 @@ static void mmx_emms(void) {
     Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_tags)};
     ldst(0, 1, XZR, a);
 }
+static void emit_x87_flush_d_guard(void) {
+    ldst(1, 1, S4, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    u32 *clean = tr_cc;
+    cbz(0, 0, S4, 0);
+    svc(SVC_X87_FLUSH_D);
+    *clean |= (u32)(tr_cc - clean) << 5;
+}
 void emit_sse(const Insn *in, int live);
 static void emit_mmx(const Insn *in, int live) {
     enum { A = 28, B = 29 }; // the operations use v24-v27 and V_MEM
     int opc = in->opc, dm = in->reg & 7, sm = in->rm & 7, write = dm;
+    if (opc == 0xF7) {
+        bad(in, "maskmovq (MMX)");
+        return;
+    }
+    if (opc == 0x6C || opc == 0x6D || opc == 0xD6 || opc == 0xF0) {
+        svc(SVC_UD);
+        return;
+    }
+    emit_x87_flush_d_guard();
     Insn t = *in;
     t.pfx = 0x66;
     switch (opc) {
         case 0x77:
             mm_ldst(true, A, 0);
             mmx_emms();
-            return;
-        case 0xF7:
-            bad(in, "maskmovq (MMX)");
-            return;
-        case 0x6C:
-        case 0x6D:
-        case 0xD6:
-        case 0xF0:
-            svc(SVC_UD);
             return;
         case 0x6E:
             t.reg = A;
@@ -689,6 +696,7 @@ static void emit_mmx(const Insn *in, int live) {
 
 static void emit_mmx_ssse3(const Insn *in) {
     enum { A = 28, B = 29 };
+    emit_x87_flush_d_guard();
     int opc = in->opc, dm = in->reg & 7, sm = in->rm & 7;
     mm_ldst(true, A, dm);
     if (in->rm_reg)
@@ -742,13 +750,29 @@ void emit_sse(const Insn *in, int live) {
     }
     if (in->op == OP_LDMXCSR) {
         ldst(1, 4, S0, addr_prepare(in, 4));
-        svc(SVC_LDMXCSR);
+        if (tr_x87_stubs_mask & 0x10000u) {
+            bl_abs(STUB(PRIV_VA + OFF_STUBS + STUB_OFF_X87_LDMXCSR));
+            u32 *ok = tr_cc;
+            cbz(0, 0, S4, 0);
+            svc(SVC_LDMXCSR);
+            *ok |= (u32)(tr_cc - ok) << 5;
+        } else {
+            svc(SVC_LDMXCSR);
+        }
         return;
     }
     if (in->op == OP_STMXCSR) {
         Addr a = addr_prepare(in, 4);
         // The monitor returns the value in x16: compute the address first, so a fault here is precise.
-        svc(SVC_STMXCSR);
+        if (tr_x87_stubs_mask & 0x20000u) {
+            bl_abs(STUB(PRIV_VA + OFF_STUBS + STUB_OFF_X87_STMXCSR));
+            u32 *ok = tr_cc;
+            cbz(0, 0, S4, 0);
+            svc(SVC_STMXCSR);
+            *ok |= (u32)(tr_cc - ok) << 5;
+        } else {
+            svc(SVC_STMXCSR);
+        }
         ldst(0, 4, S0, a);
         return;
     }
@@ -1243,6 +1267,7 @@ void emit_sse(const Insn *in, int live) {
                 if (!in->rm_reg)
                     svc(SVC_UD);
                 else {
+                    emit_x87_flush_d_guard();
                     mm_ldst(true, d, in->rm & 7);
                     mmx_enter();
                 }
@@ -1250,6 +1275,7 @@ void emit_sse(const Insn *in, int live) {
                 if (!in->rm_reg)
                     svc(SVC_UD);
                 else {
+                    emit_x87_flush_d_guard();
                     mm_ldst(false, in->rm, d & 7);
                     mmx_enter();
                 }

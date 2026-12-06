@@ -94,6 +94,44 @@ _Static_assert(OFF_STUBS2 - OFF_STUBS == OFF_CC2 - OFF_CC, "the stub copies must
 #define STUB_OFF_REP_PAGE_STOS_HEAD 0x3C0ULL
 #define STUB_OFF_REP_PAGE_END 0x400ULL
 
+// Hybrid EL0 x87 fast-path stubs, laid out in Monitor/vectors.s after the REP stubs.
+#define STUB_OFF_X87_START      0x400ULL
+#define STUB_OFF_X87_LOAD_M32   0x400ULL
+#define STUB_OFF_X87_LOAD_M64   0x500ULL
+#define STUB_OFF_X87_STORE      0x600ULL
+#define STUB_OFF_X87_FADD_M32   0x800ULL
+#define STUB_OFF_X87_FMUL_M32   0x980ULL
+#define STUB_OFF_X87_FSUB_M32   0xB00ULL
+#define STUB_OFF_X87_FSUBR_M32  0xC80ULL
+#define STUB_OFF_X87_FDIV_M32   0xE00ULL
+#define STUB_OFF_X87_FDIVR_M32  0xF80ULL
+#define STUB_OFF_X87_FADD_M64   0x1100ULL
+#define STUB_OFF_X87_FMUL_M64   0x1280ULL
+#define STUB_OFF_X87_FSUB_M64   0x1400ULL
+#define STUB_OFF_X87_FSUBR_M64  0x1580ULL
+#define STUB_OFF_X87_FDIV_M64   0x1700ULL
+#define STUB_OFF_X87_FDIVR_M64  0x1880ULL
+#define STUB_OFF_X87_FADD_REG   0x1A00ULL
+#define STUB_OFF_X87_FMUL_REG   0x1C00ULL
+#define STUB_OFF_X87_FSUB_REG   0x1E00ULL
+#define STUB_OFF_X87_FSUBR_REG  0x2000ULL
+#define STUB_OFF_X87_FDIV_REG   0x2200ULL
+#define STUB_OFF_X87_FDIVR_REG  0x2400ULL
+#define STUB_OFF_X87_CMP_MEM    0x2600ULL
+#define STUB_OFF_X87_CMP_REG    0x2800ULL
+#define STUB_OFF_X87_REG_SIMPLE 0x2A00ULL
+#define STUB_OFF_X87_FSQRT      0x2E00ULL
+#define STUB_OFF_X87_FILD32     0x2F80ULL
+#define STUB_OFF_X87_FNSTSW     0x3000ULL
+#define STUB_OFF_X87_FIST32     0x3080ULL
+#define STUB_OFF_X87_FRNDINT    0x3300ULL
+#define STUB_OFF_X87_FLDCW      0x3580ULL
+#define STUB_OFF_X87_FNSTCW     0x3680ULL
+#define STUB_OFF_X87_FWAIT      0x3700ULL
+#define STUB_OFF_X87_LDMXCSR    0x3780ULL
+#define STUB_OFF_X87_STMXCSR    0x3900ULL
+#define STUB_OFF_X87_END        0x4000ULL
+
 #define RSTACK_BYTES (16ULL << 10)
 #define RSTACK_SLOT (32ULL << 10)
 static inline uint64_t engine_off_rstacks(uint32_t cpu) { return OFF_RSTACKS + (uint64_t)cpu * MAX_VIEWS * RSTACK_SLOT; }
@@ -170,6 +208,7 @@ enum {
     SVC_H_PCMPISTRI, // x16, x17 the first operand, x22, x23 the second, x24 imm8. x16 the index, x22 to x24 flags as data
     SVC_H_RMWFLAGS_UNUSED,
     SVC_REP_PAGE = 71, // internal only: exact page-REP stub head; x17=32/element bytes
+    SVC_X87_FLUSH_D = 72, // internal only: flush lazy EL0 fp_d[8] shadows to mm[]/fp_exp[]
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -261,7 +300,11 @@ typedef struct {
     uint64_t kernel_gs_base; // +288
     uint64_t rs_top; // +296: reset value for R_RS in the current view
     uint64_t rflags_sys; // +304: every RFLAGS bit except CF PF AF ZF SF OF DF. Bit 1 always set
-    uint64_t rsvd_el0[3];
+    // EL0 x87 fast-mode state: bits 0..7 = fp_d valid bitmask, bit 8 = masked_ok, bit 9 = f64_ok,
+    // bit 10 = store32_ok, bit 11 = cr0_ok. Append-safe within former rsvd_el0[0].
+    uint32_t x87_fast;   // +312
+    uint32_t rsvd_el0_hi; // +316
+    uint64_t rsvd_el0[2];
 
     // Host request block.
     uint64_t req_a[6]; // +344
@@ -435,6 +478,8 @@ typedef struct {
     uint64_t stat_hp_2m_splits;
     uint64_t stat_hp_64k_fills;
     uint64_t stat_hp_64k_breaks;
+    // Lazy IEEE-double x87 register shadows indexed by physical slot (bits 0..7 of x87_fast mark active slots).
+    uint64_t fp_d[8];
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these two from x18 with fixed offsets.
@@ -445,6 +490,26 @@ _Static_assert(__builtin_offsetof(EngineCtx, code_synced) == CTX_CODE_SYNCED_OFF
 // Monitor/vectors.s tests this flag before returning to EL0 and in the lookup stub; both use a fixed offset.
 #define CTX_SPILL_ACTIVE_OFFSET 30704
 _Static_assert(__builtin_offsetof(EngineCtx, spill_active) == CTX_SPILL_ACTIVE_OFFSET, "update CTX_SPILL_ACTIVE in Monitor/vectors.s");
+// Monitor/vectors.s EL0 x87 stubs read/write these from x18 with fixed offsets.
+#define CTX_X87_FAST_OFFSET 312
+#define CTX_CR0_OFFSET 416
+#define CTX_MM_OFFSET 4704
+#define CTX_FP_EXP_OFFSET 4768
+#define CTX_FP_TOP_OFFSET 4784
+#define CTX_FCW_OFFSET 4788
+#define CTX_MXCSR_OFFSET 544
+#define CTX_HYBRID_OFFSET 6416
+#define CTX_FP_D_OFFSET 30936
+_Static_assert(__builtin_offsetof(EngineCtx, x87_fast) == CTX_X87_FAST_OFFSET, "update CTX_X87_FAST in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, cr0) == CTX_CR0_OFFSET, "update CTX_CR0 in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, mm) == CTX_MM_OFFSET, "update CTX_MM in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, fp_exp) == CTX_FP_EXP_OFFSET, "update CTX_FP_EXP in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, fp_top) == CTX_FP_TOP_OFFSET, "update CTX_FP_TOP in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, fcw) == CTX_FCW_OFFSET, "update CTX_FCW in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, mxcsr) == CTX_MXCSR_OFFSET, "update CTX_MXCSR in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, hybrid) == CTX_HYBRID_OFFSET, "update CTX_HYBRID in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, fp_d) == CTX_FP_D_OFFSET, "update CTX_FP_D in Monitor/vectors.s");
+_Static_assert((CTX_FP_D_OFFSET % 8) == 0 && CTX_FP_D_OFFSET + 7 * 8 <= 32760, "fp_d must be reachable with 12-bit scaled offset");
 
 // Block table, one entry per translated block, ordered by arm_off because the code cache only grows.
 // Translation domain tag for per-PFN shared user blocks (Windows DLLs mapped by per-process page tables

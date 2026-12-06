@@ -184,6 +184,8 @@ bool insn_is_terminator(const Insn *in);
 // ---- emit state ----
 extern u32 *tr_cc; // write cursor
 extern bool tr_precise_flags, tr_has_tzcnt, tr_hybrid, tr_no_bulk_rep;
+extern u32 tr_x87_stubs_mask;
+extern bool tr_x87_turbo;
 extern bool tr_fpcr_merges_scalar;
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
@@ -316,7 +318,11 @@ void emit_stop(u64 rip, const char *why);
 void emit_int(const Insn *in, int live); // every non-control x86 op
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 void emit_x87(const Insn *in); // OP_X87
+int emit_x87_turbo_region(const Insn *list, int start_idx, int count);
+bool tr_can_add_pending(void);
+void tr_add_pending(u32 *site, u64 target, int kind, int form);
 
+static inline void bl_abs(u64 target) { bl_rel((int)((i64)(target - tr_cc_va(tr_cc)) / 4)); }
 // Stub entry points, relative to the stubs region. Filled in by the Swift loader from the monitor image's symbols.
 extern u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;
 extern int cur_part;

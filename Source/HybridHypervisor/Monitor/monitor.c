@@ -606,6 +606,10 @@ static inline bool in_rep_stub(u64 pc) {
     u64 s = stubs_of(pc);
     return pc >= s + STUB_OFF_REP_MOVS && pc < s + STUB_OFF_REP_PAGE_END;
 }
+static inline bool in_x87_stub(u64 pc) {
+    u64 s = stubs_of(pc);
+    return pc >= s + STUB_OFF_X87_START && pc < s + STUB_OFF_X87_END;
+}
 static bool rep_page_site(u64 pc, bool *movs) {
     u64 s = stubs_of(pc);
     if (pc == s + STUB_OFF_REP_PAGE_MOVS_HEAD) {
@@ -631,7 +635,7 @@ void mon_spill_pin(void) {
     u64 epoch = __atomic_load_n(&c0->spill_epoch, __ATOMIC_ACQUIRE);
     u64 gen = 0, view = ~0u;
     u64 pc = c->elr;
-    BlockEntry *b = in_rep_stub(pc) ? find_block_exec(c->x[R_LR] - 4) : find_block_exec(pc);
+    BlockEntry *b = (in_rep_stub(pc) || in_x87_stub(pc)) ? find_block_exec(c->x[R_LR] - 4) : find_block_exec(pc);
     if (b) {
         CodeSlot *s = (CodeSlot *)PRIV(OFF_CODE_DIR) + code_slot_index(b->arm_off);
         u64 meta = __atomic_load_n(&s->meta, __ATOMIC_ACQUIRE);
@@ -651,6 +655,12 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
         u64 s = stubs_of(pc), rip = rip_of_pc(c->x[R_LR] - 4, &e, found);
         *exact = pc == s + STUB_OFF_REP_MOVS_HEAD || pc == s + STUB_OFF_REP_STOS_HEAD ||
                  pc == s + STUB_OFF_REP_PAGE_MOVS_HEAD || pc == s + STUB_OFF_REP_PAGE_STOS_HEAD;
+        return rip;
+    }
+    if (in_x87_stub(pc)) { // inside an EL0 x87 stub called via bl from its block
+        bool e;
+        u64 rip = rip_of_pc(c->x[R_LR] - 4, &e, found);
+        *exact = false;
         return rip;
     }
     BlockEntry *b = find_block_exec(pc); // a vCPU may still be inside a spilled, not-yet-cleared block
@@ -683,6 +693,8 @@ static u64 rip_here(u64 pc) {
 // A stop this instruction can come back from, in hybrid mode. The state is precise at every rip passed to stop: nothing guest-visible changes
 // before an instruction's last access. Stops with no rip are about the engine's own limits, and stay final.
 static void irq_deliver_now(u64 rip, u32 apic_vector);
+static void x87_flush_d(void);
+static void x87_fast_sync(void);
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
     if (reason == STOP_MONITOR_FAULT)
         c->req_a[5] = engine_capture_code_fault(d, PRIV_VA + OFF_CC, PRIV_VA + OFF_CC2, CC_SIZE);
@@ -694,6 +706,7 @@ _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
         irq_deliver_now(rip, 0);
         mon_restart();
     }
+    x87_flush_d();
     c->req_a[0] = reason;
     c->req_a[1] = rip;
     c->req_a[2] = a;
@@ -2849,8 +2862,10 @@ static void mxcsr_apply(u32 v);
 
 // The host may have run instructions: anything the monitor derives from x86 state is stale.
 static void host_resync(void) {
+    c->x87_fast &= ~0xFFu;
     mxcsr_apply(c->resume_mxcsr);
     fp_trap_sync();
+    x87_fast_sync();
     if (c->compat) // TCG leaves the top halves as it found them
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];
@@ -2950,6 +2965,7 @@ again:
     if (found && exact) {
         if (stop_now && rip != c->irq_shadow_rip) { // the host wants the vCPU at an x86 boundary, with all state in place. Not inside sti's shadow, which resuming would lose: the next boundary will do
             c->stop_requested = 0;
+            x87_flush_d();
             c->req_a[0] = rip;
             c->req_r[0] = rip;
             hostcall(HC_BOUNDARY);
@@ -3367,6 +3383,7 @@ static void do_mov_cr_write(void) {
                 stop(STOP_UNSUPPORTED, here, 10, v, 0); // paging, protection or WP off
             c->cr0 = v;
             fp_trap_sync();
+            x87_fast_sync();
             break;
         case 2:
             c->cr2 = v;
@@ -4056,6 +4073,7 @@ static void mxcsr_apply(u32 v) {
         fpsr |= 128;
     WSR(S3_3_C4_C4_1, fpsr);
     c->mxcsr = v & 0xFFC0;
+    x87_fast_sync();
 }
 
 static u32 mxcsr_read(void) {
@@ -4678,8 +4696,9 @@ void mon_sync(void) {
                 x86_gp0();
                 break;
             case SVC_HLT: {
+                u64 hlt_rip = rip_here(c->elr - 4);
                 if (!c->model_kernel) {
-                    stop(STOP_GUEST_HALT, rip_here(c->elr - 4), c->x[0], 0, 0);
+                    stop(STOP_GUEST_HALT, hlt_rip, c->x[0], 0, 0);
                 }
                 u64 next = next_rip_lit();
                 if (c->hybrid) {
@@ -4720,7 +4739,7 @@ void mon_sync(void) {
                         c->elr = translate_here(next, 0, 0, false);
                         break;
                     }
-                    stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_HLT, 0, 0);
+                    stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
                 }
                 for (;;) {
                     apic_merge_host();
@@ -4832,6 +4851,7 @@ void mon_sync(void) {
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CLTS, 0, 0);
                 c->cr0 &= ~8ULL;
                 fp_trap_sync();
+                x87_fast_sync();
                 break;
             case SVC_LGDT:
                 c->gdtr_base = c->x[R_S0];
@@ -4951,6 +4971,9 @@ void mon_sync(void) {
             case SVC_H_DIV:
                 h_div();
                 break;
+            case SVC_X87_FLUSH_D:
+                x87_flush_d();
+                break;
             default:
                 stop(STOP_UNSUPPORTED, 0, 15, n, c->elr);
         }
@@ -4972,7 +4995,7 @@ void mon_sync(void) {
     // An invalidated block's entry trap relinks the same x86 instruction;
     // it has not executed even if the new ARM PC is an exact x86 boundary.
     // A retryable data abort or internal REP service can also make no progress.
-    exit_check(ec == 0x32 || (ec == 0x15 && !page_rep && n != SVC_DEAD), false);
+    exit_check(ec == 0x32 || (ec == 0x15 && !page_rep && n != SVC_DEAD && n != SVC_X87_FLUSH_D), false);
 }
 
 void mon_irq(void) {
@@ -5043,6 +5066,7 @@ void mon_init(void) {
     if (!c->hybrid && !c->fcw)
         c->fcw = 0x37F;
     fp_trap_sync();
+    x87_fast_sync();
     u64 entry = c->req_a[0];
     c->elr = translate_here(entry, 0, 0, false);
     exit_check(false, false);

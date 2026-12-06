@@ -220,8 +220,6 @@ static void sext64(int rd, int rn, int sz) {
         sbfx(1, rd, rn, 0, sz * 8);
 }
 
-static void bl_abs(u64 target) { bl_rel((int)((i64)(target - tr_cc_va(tr_cc)) / 4)); }
-
 // Atomics. op: 0 add, 1 clr, 2 eor, 3 set; 8 is swp.
 static void lse(int op, int sz, int rs, int rt, int rn) {
     u32 s = log2sz(sz);
@@ -722,6 +720,27 @@ static void emit_shift(const Insn *in, int live) {
         if (live & F_A)
             mov_reg(0, R_AF, S0); // h_shift reports undefined AF as zero: AF = R_AF ^ R_PF
         gpr_write(in->rm, sz, in->high_rm, S0);
+        return;
+    }
+    if (!mem && sz == 2 && kind == SH_SAR && in->by_cl) {
+        and_imm_w(S1, 1, 31);
+        u32 *zero = tr_cc;
+        cbz(0, 0, S1, 0);
+        sbfx(0, S0, d, 0, 16);
+        add_imm(0, 1, 0, S2, S1, 1); // cnt - 1 (0..30); bit 0 after asrv is exact x86 CF
+        var_shift(0, 2, S2, S0, S2);
+        asr_imm(0, S0, S2, 1);
+        logic_reg(0, 3, 0, XZR, S0, S0); // N=SF, Z=ZF, C=0, V=0
+        if (live & F_C) {
+            rmif(S2, 63, 2);
+            cfinv();
+        }
+        if (live & (F_P | F_A))
+            mov_reg(0, R_PF, S0);
+        if (live & F_A)
+            mov_reg(1, R_AF, R_PF);
+        gpr_write(in->rm, 2, false, S0);
+        *zero |= (u32)(tr_cc - zero) << 5;
         return;
     }
     if (!mem && sz == 2 && kind == SH_SHR && in->has_imm) {

@@ -485,6 +485,25 @@ public final class Tally: @unchecked Sendable {
                 o += "shift_helpers_bucket kind=\(kind) bytes=\(bytes) memory=\(memory) cl=\(cl) masked_zero=\(zero) count=\(shiftCounts[bucket])\n"
             }
         }
+        o += "\n== x87 helper census (this vCPU; entries, not retired instructions or time) ==\n"
+        o += String(format: "x87_helpers_enabled %u fcw=0x%04x fsw=0x%04x mxcsr=0x%08x\n", c.profile_x87_helpers, c.fcw, c.fsw, c.mxcsr)
+        if c.profile_x87_helpers != 0 {
+            let x87Counts = withUnsafeBytes(of: c.stat_x87_helpers) { Array($0.bindMemory(to: UInt64.self)) }
+            let x87SVC = withUnsafeBytes(of: c.stat_svc) { Array($0.bindMemory(to: UInt64.self)) }
+            o += "x87_helpers_svc61_entries \(x87SVC[Int(SVC_X87)]) unclassified \(c.stat_x87_helpers_unclassified)\n"
+            for bucket in x87Counts.indices.sorted(by: { x87Counts[$0] > x87Counts[$1] }).prefix(40) where x87Counts[bucket] > 0 {
+                let desc: String
+                if bucket == 576 {
+                    desc = "fwait"
+                } else if bucket < 64 {
+                    desc = String(format: "mem D%X /%d", 8 + (bucket >> 3), bucket & 7)
+                } else {
+                    let b = bucket - 64
+                    desc = String(format: "reg D%X %02X", 8 + (b >> 6), 0xC0 + (b & 63))
+                }
+                o += String(format: "  %12llu  bucket=%3d  ", x87Counts[bucket], bucket) + desc + "\n"
+            }
+        }
         o += "\n== invalidation membership prototype (global translator; flags/state are not interval deltas) ==\n"
         o += "invalidation_membership_enabled \(t.invalidation_membership_enabled)\n"
         o += "invalidation_membership_reliable \(t.invalidation_membership_reliable)\n"

@@ -406,6 +406,7 @@ extension Engine {
         c.pointee.fds = s.fds
         c.pointee.fip = s.fip
         c.pointee.fdp = s.fdp
+        c.pointee.x87_fast = 0
         c.pointee.req_r.0 = s.rip
         // A spill may find this vCPU out of the engine and redirect its next entry here.
         engine_ctx_spill_set_resume(c, s.rip)

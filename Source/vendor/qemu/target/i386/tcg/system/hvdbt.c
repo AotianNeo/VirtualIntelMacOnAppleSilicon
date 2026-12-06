@@ -123,6 +123,9 @@ static inline void hvdbt_sync_eoi_to_apic(CPUState *cs)
         for (int i = 0; i < 8; i++) {
             apic->isr[i] &= cpu->eoi_isr[i];
         }
+        qatomic_set(cpu->eoi_pending, 0);
+        apic_poll_irq(apic);
+        return;
     }
     qatomic_set(cpu->eoi_pending, 0);
 }
@@ -588,8 +591,10 @@ static bool hvdbt_has_interrupt(void *opaque)
         return false;
     }
     APICCommonState *apic = X86_CPU(cs)->apic_state;
-    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | OTHER_INTERRUPTS)) {
-        uint8_t cur_tpr = engine_get_tpr(HV(cs)->engine) & 0xffu;
+    HvCpu *cpu = HV(cs);
+    bool eoi_pending = cpu->eoi_pending && qatomic_read(cpu->eoi_pending);
+    if (!eoi_pending && !cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | OTHER_INTERRUPTS)) {
+        uint8_t cur_tpr = engine_get_tpr(cpu->engine) & 0xffu;
         if (!apic || apic->tpr == cur_tpr) {
             return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
         }
@@ -661,6 +666,27 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
     if (!cpu->hlt_init || hvdbt_must_leave(cs)) {
         return false;
     }
+
+    /* Flush any EL1-deferred EOIs or lazy TPR drops into QEMU's APIC before
+     * sleeping, otherwise QEMU's apic_update_irq() can see a stale ISR/TPR
+     * and permanently mask incoming IPIs while this vCPU sleeps in HLT. */
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
+    bool need_sync = (cpu->eoi_pending && qatomic_read(cpu->eoi_pending)) ||
+                     (apic && apic->tpr != (engine_get_tpr(cpu->engine) & 0xffu));
+    if (need_sync) {
+        if (hvdbt_bql_waits(cs)) {
+            return false;
+        }
+        bql_lock();
+        hvdbt_sync_eoi_to_apic(cs);
+        hvdbt_sync_tpr(cs, true);
+        if (apic) {
+            apic_poll_irq(apic);
+        }
+        hvdbt_publish_irr_prio(cs);
+        bql_unlock();
+    }
+
     if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | CPU_INTERRUPT_HARD | OTHER_INTERRUPTS)) {
         return !cpu_test_interrupt(cs, OTHER_INTERRUPTS);
     }
@@ -1128,6 +1154,9 @@ static bool hvdbt_create(CPUState *cs)
     X86MachineState *x86ms = X86_MACHINE(ms);
     CPUX86State *env = cpu_env(cs);
     const char *tally = getenv("LC_HVDBT_TALLY");
+    if (!tally) {
+        tally = getenv("VAG_HVDBT_TALLY");
+    }
 
     if (x86ms->above_4g_mem_size && x86ms->above_4g_mem_start != HIGH_RAM) {
         error_report("hvdbt: RAM above 4 GB starts at 0x%" PRIx64 ": staying on TCG", x86ms->above_4g_mem_start);
@@ -1189,6 +1218,9 @@ static bool hvdbt_create(CPUState *cs)
 static bool hvdbt_create_secondary(CPUState *cs)
 {
     const char *tally = getenv("LC_HVDBT_TALLY");
+    if (!tally) {
+        tally = getenv("VAG_HVDBT_TALLY");
+    }
     EngineMachineOps ops;
 
     hvdbt_set_ops(&ops, cs);

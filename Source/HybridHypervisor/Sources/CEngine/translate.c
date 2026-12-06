@@ -15,6 +15,8 @@
 
 u32 *tr_cc;
 bool tr_precise_flags, tr_has_tzcnt, tr_hybrid, tr_no_bulk_rep;
+u32 tr_x87_stubs_mask;
+bool tr_x87_turbo;
 bool tr_fpcr_merges_scalar;
 bool tr_profile_shift_helpers;
 bool tr_inline_shr8;
@@ -638,6 +640,9 @@ static void add_pending(u32 *site, u64 target, int kind, int form) {
     pend[pend_count].form = form;
     pend_count++;
 }
+
+bool tr_can_add_pending(void) { return pend_count < MAX_PENDING - 4; }
+void tr_add_pending(u32 *site, u64 target, int kind, int form) { add_pending(site, target, kind, form); }
 
 // Reserves a b.cond/cbz/b word to be resolved to a stub at the block end.
 static void stub_lit(u64 target) {
@@ -2562,16 +2567,32 @@ emit_again:
     map_at = map0;
     if (ctx_ptr->vcpu_count > 1) // a kill patches the entry word under peers running it: nop to svc is a change the architecture allows, an arbitrary word isn't
         E(0xD503201Fu);
+    u32 *last_arm = NULL;
+    int last_op = -1;
     for (int i = 0; i < count; i++) {
         const Insn *in = &list[i];
         insn_arm[i] = tr_cc;
-        if (i)
-            stats.op_words[list[i - 1].op & 127] += (u64)(tr_cc - insn_arm[i - 1]);
+        if (last_arm)
+            stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
+        last_arm = tr_cc;
+        last_op = in->op;
         stats.op_insns[in->op & 127]++;
         pc_map[map_at].arm_word = (u16)(tr_cc - start);
         pc_map[map_at].rip_off = (u16)(in->rip - rip);
         map_at++;
         stats.insns++;
+        if (tr_x87_turbo && !single && in->op == OP_X87) {
+            int n = emit_x87_turbo_region(list, i, count);
+            if (n > 0) {
+                for (int k = i + 1; k < i + n; k++) {
+                    insn_arm[k] = NULL;
+                    stats.op_insns[list[k].op & 127]++;
+                    stats.insns++;
+                }
+                i += n - 1;
+                continue;
+            }
+        }
         switch (in->op) {
             case OP_JCC:
             case OP_JRCXZ:
@@ -2657,7 +2678,8 @@ emit_again:
         }
     }
     u32 *tail = tr_cc;
-    stats.op_words[last->op & 127] += (u64)(tr_cc - insn_arm[count - 1]);
+    if (last_arm)
+        stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
     if (fallthrough_end) {
         svc(SVC_DIRECT);
         stub_lit(last->next);
@@ -2750,7 +2772,7 @@ emit_again:
         p0_code_bytes += (u64)(tr_cc - start) * 4;
     }
     be->map_off = map0;
-    be->map_count = (u32)count;
+    be->map_count = (u32)(map_at - map0);
     if (!cur_part && p0d < 0)
         code_dir_mark_linear((u32)(start - cc_base), (u32)(tr_cc - cc_base));
     if (cur_part) {
@@ -3120,6 +3142,17 @@ void tr_init(const TrConfig *config) {
     tr_precise_flags = cfg.precise_flags;
     tr_has_tzcnt = cfg.has_tzcnt_lzcnt;
     tr_hybrid = cfg.hybrid;
+    tr_x87_stubs_mask = cfg.hybrid ? 0x3FFFFu : 0u;
+    const char *x87_stubs_env = getenv("ENGINE_X87_STUBS");
+    if (x87_stubs_env && x87_stubs_env[0] == '1')
+        tr_x87_stubs_mask = 0x3FFFFu;
+    const char *x87_mask_env = getenv("VAG_X87_STUBS_MASK");
+    if (x87_mask_env && x87_mask_env[0])
+        tr_x87_stubs_mask = (u32)strtoul(x87_mask_env, NULL, 0);
+    tr_x87_turbo = cfg.hybrid;
+    const char *x87_turbo_env = getenv("VAG_X87_TURBO");
+    if (x87_turbo_env && x87_turbo_env[0])
+        tr_x87_turbo = x87_turbo_env[0] != '0';
     tr_no_bulk_rep = cfg.no_bulk_rep;
     tr_profile_shift_helpers = cfg.profile_shift_helpers;
     tr_inline_shr8 = cfg.inline_shr8;
