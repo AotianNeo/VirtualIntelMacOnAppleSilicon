@@ -1038,7 +1038,7 @@ static void emit_sse41(const Insn *in, int live) {
         case 0xDC:
         case 0xDD:
         case 0xDE:
-        case 0xDF: { // x86 xors round key last, ARM first: fuse deferred register round key into next AESE/AESD (2 insns/round)
+        case 0xDF: { // x86 xors the round key last, ARM first: AESE/AESD with a zero key, then the xor
             bool dec = opc >= 0xDE, last = opc & 1;
             if (in->rm_reg && s != d) {
                 sse_aes_flush_one(s);
@@ -1053,13 +1053,9 @@ static void emit_sse41(const Insn *in, int live) {
                     E(0x4F00E400u | V_S0); // movi v24.16b, #0
                     RR(dec ? 0x4E285800u : 0x4E284800u, d, V_S0);
                 }
-                if (!last) {
+                if (!last)
                     RR(dec ? 0x4E287800u : 0x4E286800u, d, d);
-                    tr_aes_key[d] = (u8)s;
-                    tr_aes_mask |= (u16)(1u << d);
-                } else {
-                    RRR(0x6E201C00u, d, d, s);
-                }
+                RRR(0x6E201C00u, d, d, s); // the round key now: xmm_d must be architectural at the next x86 boundary
                 return;
             }
             for (int r = 0; r < 16; r++)
