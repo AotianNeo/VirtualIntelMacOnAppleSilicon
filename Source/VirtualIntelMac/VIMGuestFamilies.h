@@ -68,6 +68,12 @@ NS_INLINE NSString *VIMNetworkDeviceModel(NSString *guest,NSDictionary *configur
 /// or a forced dyld subtype. Older guests retain their qualified CPU model.
 /// QEMU's noTSX alias defaults to stepping 1, which XNU rejects as pre-C0.
 NS_INLINE NSString *VIMEmulatedCPUModel(NSString *guest,BOOL appleSilicon) {
+    if([guest isEqual:@"win7"]) {
+        if(!appleSilicon)return @"host";
+        if([NSProcessInfo.processInfo.environment[@"VIM_WIN_NO_AVX"] isEqual:@"1"])
+            return @"max,-avx,-xsave";
+        return @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid";
+    }
     if(VIMIsWindowsGuest(guest))return appleSilicon?@"max,-avx,-xsave":@"host";
     BOOL cryptex=[@[@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
     NSString *model=cryptex?

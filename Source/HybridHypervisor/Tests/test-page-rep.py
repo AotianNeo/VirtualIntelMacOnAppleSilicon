@@ -55,7 +55,7 @@ TYPEDEFS
 static unsigned checks;
 static void check(int ok,const char *s,int line){checks++;if(!ok){fprintf(stderr,"FAIL page-REP fixture line=%d: %s\n",line,s);exit(1);}}
 #define CHECK(x) check((x),#x,__LINE__)
-static EngineCtx context,*c=&context;static MonCpu local,*me=&local;
+static EngineCtx context,*c=&context,*c0=&context;static MonCpu local,*me=&local;
 static _Alignas(4096) u8 ram[16*4096];static u8 page_info[16];
 #undef RAM_ALIAS_VA
 #define RAM_ALIAS_VA ((u64)(uintptr_t)ram)

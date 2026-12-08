@@ -94,9 +94,17 @@ On Apple silicon, the arm64e slice of ParavirtualizedGraphics uses a different w
 
 Additional QEMU optimizations are made to reduce [audio skips and crackling](Source/vendor/qemu/hw/audio/hda-codec.c), as well as improve [USB passthrough](Source/USBHelper/main.m) and [networking support](Source/NetworkHelper/main.m).
 
+## Version 2.3 Highlights (Windows 7 / Vista Fork Sync)
+
+Version 2.3 adopts key engine, storage, and UI upgrades from upstream `nfzerox/VirtualIntelMacOnAppleSilicon` 2.3 alongside Windows 7/Vista fork optimizations:
+
+- **HybridHypervisor 2.3 + Windows Optimizations**: Expanded code-cache capacity (750 MB total), up to 64 vCPUs and 512 GiB guest RAM limits, AVX / AVX2 / FMA3 / F16C / BMI1 / BMI2 / XSAVE / FSGSBASE / RDRAND ISA support (`Haswell-noTSX` for Windows 7; opt-out via `VIM_WIN_NO_AVX=1`), in-engine vAPIC + Hyper-V enlightenments, HPET seqlock, 64-bit PCI `high_direct`, Stage-1 2M + 64K `PTE_CONT`, and EL0 x87 fast paths.
+- **QCOW2 Online TRIM/UNMAP & Disk Caches**: Enabled `l2-cache-size=16M,refcount-cache-size=4M,discard=unmap,detect-zeroes=unmap` and `rotation_rate=1` for automatic host space reclamation.
+- **App Experience**: Added Performance HUD (`⌘⌥P` / toolbar speedometer), Offline Snapshots manager (`Actions → Snapshots…`), Full Screen Menu Bar toggle, Multiple Libraries support, and lifted UI CPU/RAM caps.
+
 ## Credits
 
-Virtual Intel Mac is made possible thanks to learnings from building [Virtual Mac on iPad](https://github.com/nfzerox/VirtualMacOniPad), further advances in agentic coding, and these excellent open source projects:
+Virtual Aero Glass / Virtual Intel Mac is made possible thanks to upstream [VirtualIntelMacOnAppleSilicon](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon) (2.3 release by [nfzerox](https://github.com/nfzerox), [Hybrid Hypervisor](Source/HybridHypervisor) by Sam Henri Gold, and contributors including `AotianNeo` and PR #66/#67/#71/#72 authors), learnings from [Virtual Mac on iPad](https://github.com/nfzerox/VirtualMacOniPad), further advances in agentic coding, and these excellent open source projects:
 
 - [QEMU](https://www.qemu.org) provides x86_64 emulation and the `apple-gfx-pci` device that connects Intel guests to Apple's paravirtualized graphics framework.
 - [Hybrid Hypervisor](Source/HybridHypervisor), invented by Sam Henri Gold (developer of Light Touch), delivers up to 8x faster CPU emulation on Apple silicon.

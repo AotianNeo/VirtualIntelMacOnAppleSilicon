@@ -102,18 +102,16 @@ static void load_normal(const Insn *in) {
     ldst(0, 8, S0, (Addr){.base=S5,.imm=offsetof(EngineCtx, mm)});
     add_reg(1, 0, 0, S5, CTX, S2, 1);
     ldst(0, 2, S4, (Addr){.base=S5,.imm=offsetof(EngineCtx, fp_exp)});
-    if (!tr_hybrid) {
-        movimm(S0, in->sub<<8 | in->opc);
-        ldst(0, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fop)});
-        movimm(S0, in->rip);
-        ldst(0, 8, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fip)});
-        ldst(1, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+2});
-        ldst(0, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcs)});
-        ldst(0, 8, AD, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fdp)});
-        int segment=in->seg==1 ? 4 : in->seg==2 ? 5 : 3;
-        ldst(1, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+segment*2});
-        ldst(0, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fds)});
-    }
+    movimm(S0, in->sub<<8 | in->opc);
+    ldst(0, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fop)});
+    movimm(S0, in->rip);
+    ldst(0, 8, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fip)});
+    ldst(1, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+2});
+    ldst(0, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcs)});
+    ldst(0, 8, AD, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fdp)});
+    int segment=in->seg==1 ? 4 : in->seg==2 ? 5 : 3;
+    ldst(1, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+segment*2});
+    ldst(0, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fds)});
     movimm(S0, (1u<<25)|7); // clear C1 and replace TOP; preserve every other flag
     logic_reg(0, 0, 1, S3, S3, S0);
     logic_reg(0, 1, 0, S3, S3, S2);
@@ -126,8 +124,6 @@ static void load_normal(const Insn *in) {
 }
 
 static void emit_x87_meta(const Insn *in, bool has_mem) {
-    if (tr_hybrid)
-        return;
     movimm(S0, in->sub << 8 | in->opc);
     ldst(0, 2, S0, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fop)});
     movimm(S0, in->rip);
@@ -934,22 +930,26 @@ void emit_x87(const Insn *in) {
                 gpr_write(0, 2, false, S0);
                 return;
             }
-            ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
-            movimm(S5, 0xC);
-            logic_reg(1, 0, 0, S1, S1, S5);
-            u32 *slow = tr_cc; cbz(1, 1, S1, 0);
-            ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
-            lsr_imm(0, S0, S3, 16);
-            ubfx(0, S1, S3, 0, 3);
-            bfi(0, S0, S1, 11, 3);
-            u32 *done = tr_cc; b_rel(0);
-            *slow |= (u32)(tr_cc - slow) << 5;
-            call_monitor(in);
-            *done |= (u32)(tr_cc - done);
+            if (tr_hybrid) {
+                ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
+                movimm(S5, 0xC);
+                logic_reg(1, 0, 0, S1, S1, S5);
+                u32 *slow = tr_cc; cbz(1, 1, S1, 0);
+                ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+                lsr_imm(0, S0, S3, 16);
+                ubfx(0, S1, S3, 0, 3);
+                bfi(0, S0, S1, 11, 3);
+                u32 *done = tr_cc; b_rel(0);
+                *slow |= (u32)(tr_cc - slow) << 5;
+                call_monitor(in);
+                *done |= (u32)(tr_cc - done);
+            } else {
+                call_monitor(in);
+            }
             gpr_write(0, 2, false, S0);
             return;
         }
-        if (in->sub == 1 && in->opc == 0xFA) { // fsqrt
+        if ((tr_hybrid || tr_x87_stubs_mask) && in->sub == 1 && in->opc == 0xFA) { // fsqrt
             emit_x87_fsqrt(in);
             return;
         }
@@ -957,11 +957,11 @@ void emit_x87(const Insn *in) {
             emit_x87_stub_call(in, STUB_OFF_X87_FRNDINT, false, 0);
             return;
         }
-        if (emit_x87_reg_simple(in))
+        if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_reg_simple(in))
             return;
-        if (emit_x87_compare(in, false, false))
+        if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_compare(in, false, false))
             return;
-        if (emit_x87_arith_f64(in, false, false))
+        if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_arith_f64(in, false, false))
             return;
         call_monitor(in);
         return;
@@ -1011,17 +1011,17 @@ void emit_x87(const Insn *in) {
         load_normal(in);
         return;
     }
-    if ((in->sub == 1 || in->sub == 5) && (reg == 2 || reg == 3)) {
+    if ((tr_hybrid || tr_x87_stubs_mask) && (in->sub == 1 || in->sub == 5) && (reg == 2 || reg == 3)) {
         emit_x87_store_normal(in, in->sub == 5, reg == 3);
         return;
     }
-    if ((in->sub == 0 || in->sub == 4) && emit_x87_compare(in, true, in->sub == 4)) {
+    if ((tr_hybrid || tr_x87_stubs_mask) && (in->sub == 0 || in->sub == 4) && emit_x87_compare(in, true, in->sub == 4)) {
         return;
     }
-    if ((in->sub == 0 || in->sub == 4) && emit_x87_arith_f64(in, true, in->sub == 4)) {
+    if ((tr_hybrid || tr_x87_stubs_mask) && (in->sub == 0 || in->sub == 4) && emit_x87_arith_f64(in, true, in->sub == 4)) {
         return;
     }
-    if (in->sub == 3 && reg == 0) { // fild m32 (DB /0)
+    if ((tr_hybrid || tr_x87_stubs_mask) && in->sub == 3 && reg == 0) { // fild m32 (DB /0)
         emit_x87_fild32(in);
         return;
     }

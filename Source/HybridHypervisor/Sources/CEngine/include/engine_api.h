@@ -32,6 +32,12 @@ typedef struct {
     void (*apic_eoi)(void *opaque, uint8_t vector);
     // An IPI the local APIC cannot finish alone: other CPUs, INIT, SIPI. Raw ICR value, high word in bits 63:32.
     void (*apic_icr)(void *opaque, uint64_t icr);
+    // Optional single-lock poll+ack for Hybrid HC_IRQ: returns vector or -1 and sets *still_waiting.
+    int (*poll_and_ack_interrupt)(void *opaque, bool can_ack, bool *still_waiting);
+    // Optional extended CPUID callback with guest pointer (EDX:EBX) and live MMU state (used for paravirt hypercalls).
+    void (*cpuid_ex)(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
+                     uint64_t cr3, uint64_t cr0, uint64_t cr4, uint64_t efer, uint32_t cpl,
+                     uint32_t out[4]);
 } EngineMachineOps;
 
 typedef struct {
@@ -54,8 +60,6 @@ typedef enum {
     ENGINE_RUN_HALTED, // hlt with nothing able to wake it
     ENGINE_RUN_ERROR, // a clear stop: engine_error_text says why
     ENGINE_RUN_FALLBACK, // hybrid only: run the instruction at state.rip elsewhere, engine_set_state, engine_run
-    ENGINE_RUN_TCG, // the engine cannot continue this vCPU: leave it on the host's TCG until the VM resets
-                    // (the translator's part 0 needs a stop-the-world reset that several running vCPUs cannot give it)
 } EngineRunResult;
 
 // CPU state in QEMU's terms, to fill CPUX86State at a boundary. Segment bases beyond fs and gs are always zero in long mode.
@@ -86,6 +90,8 @@ typedef struct {
     uint64_t hybrid_apic_page;
     uint32_t hybrid_icr_lo, hybrid_icr_hi;
     uint32_t irq_shadow; // the returned RIP is still protected by STI or MOV SS
+    uint64_t ymm_hi[16][2]; // upper 128 bits of YMM0..15
+    uint64_t xcr0;
 } EngineX86State;
 
 EngineHandle *engine_create(const EngineConfig *config, const EngineMachineOps *ops);
@@ -120,21 +126,21 @@ void engine_request_exit(EngineHandle *engine);
 
 // Any thread.
 void engine_request_boundary(EngineHandle *engine); // kick: engine_run returns ENGINE_RUN_BOUNDARY at the next x86 boundary
-// Same-thread host callback: mark stop_requested without calling hv_vcpus_exit (which would latch a self-cancel).
-void engine_set_stop(EngineHandle *engine);
 void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pending vectors
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
+bool engine_try_post_vector(EngineHandle *engine, uint8_t vector, bool level);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
 // monitor exit after a kick; a guest polling the written memory could see the old state for that long.
-void engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
+// Returns whether the engine tracks any page written: code it translated, or a page table it shadows.
+bool engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
 // Hybrid: an interrupt may be waiting. The monitor asks acknowledge_interrupt once IF allows.
 void engine_set_irq_line(EngineHandle *engine, bool level);
-// Hybrid lazy TPR sync: read the monitor's current TPR shadow, and publish QEMU APIC's highest pending IRR class.
 uint32_t engine_get_tpr(EngineHandle *engine);
 void engine_set_irr_prio(EngineHandle *engine, uint32_t prio);
 // Hybrid HPET main counter fast path: publish (enabled, base_ns) onto c0 under a seqlock.
 void engine_set_hpet(EngineHandle *engine, bool enabled, uint64_t base_ns);
 void engine_apic_eoi_ptrs(EngineHandle *engine, uint32_t **isr, uint32_t **tmr, uint32_t **vapic, uint32_t **pending);
+void engine_set_stop(EngineHandle *engine);
 
 // While stopped. The guest's TSC in QEMU's terms: ns is the host's uptime clock plus ns_offset, TSC = ns + ns * num / den + tsc_offset.
 void engine_set_tsc(EngineHandle *engine, uint64_t ns_offset, uint64_t tsc_offset, uint64_t num, uint64_t den);
@@ -156,28 +162,39 @@ uint64_t engine_progress(EngineHandle *engine);
 // Any thread, for a stall report: whether the vCPU is in hv_vcpu_run, the last host call, the monitor's interrupt state and its last-saved registers.
 void engine_debug_text(EngineHandle *engine, char *out, unsigned long size);
 
+// Hybrid in-VM Local APIC (xAPIC + x2APIC) state snapshot for lossless handoff with QEMU's APICCommonState.
+typedef struct {
+    uint64_t apic_base;
+    uint32_t enabled, x2apic;
+    uint32_t id, id_x2, tpr, ldr, dfr, svr;
+    uint32_t icr_lo, icr_hi, lvt_timer, tmict, tdcr;
+    uint32_t lvt[5];
+    uint32_t isr[8], tmr[8], irr[8];
+    uint64_t remaining_ns;
+} EngineApicState;
+
+void engine_apic_sync_from_host(EngineHandle *engine, const EngineApicState *state);
+void engine_apic_sync_to_host(EngineHandle *engine, EngineApicState *state);
+
 // Atomic helpers the Swift side needs, implemented in C.
 void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
+void engine_ctx_apic_sync_from_host(void *ctx, const EngineApicState *state, uint64_t guest_cnt);
+void engine_ctx_apic_sync_to_host(void *ctx, EngineApicState *state, uint64_t guest_cnt);
 void engine_ctx_set_stop(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
 uint32_t engine_ctx_get_tpr(void *ctx);
 void engine_ctx_set_irr_prio(void *ctx, uint32_t prio);
 void engine_ctx_set_hpet(void *ctx, bool enabled, uint64_t base_ns);
 void engine_ctx_apic_eoi_ptrs(void *ctx, uint32_t **isr, uint32_t **tmr, uint32_t **vapic, uint32_t **pending);
-// The host's side of the spill entry handshake. While a part 0 spill waits for acknowledgements
-// a publisher may pre-acknowledge a vCPU that is outside hv_vcpu_run and set spill_gate to
-// ENGINE_SPILL_REDIRECT. The entry returns that value once; the run loop must then resume at
-// mon_redirect_entry with the rip in spill_resume_rip instead of the translated address it
-// would otherwise use. The monitor writes spill_parked around its HLT host wait; the gate
-// states are ENGINE_SPILL_* in engine_abi.h.
-uint32_t engine_ctx_spill_enter(void *ctx); // atomic: spill_gate = IN, returns the old value
-void engine_ctx_spill_leave(void *ctx); // atomic: spill_gate = OUT
-void engine_ctx_spill_set_in_engine(void *ctx, bool in);
-void engine_ctx_spill_set_resume(void *ctx, uint64_t rip); // ~0: no entry rip recorded yet
-// A vCPU that left the engine on ENGINE_RUN_TCG: its next run enters mon_redirect_entry at rip.
-void engine_ctx_spill_set_redirect(void *ctx, uint64_t rip);
 void engine_spin_hint(void);
 bool engine_ctx_note_write(void *ctx, const unsigned char *page_info, uint64_t gpa, uint64_t bytes);
+// True if this vCPU has an interrupt due: QEMU's line, a posted APIC vector, or an expired APIC timer deadline.
+bool engine_ctx_irq_due(void *ctx, uint64_t guest_cnt);
+// True if the host posted a vector into apic_host_irr/apic_host_level.
+bool engine_ctx_has_host_kick(void *ctx);
+// Edge-latched kick flag so apicWake()/requestBoundary() arriving while outside hv_vcpu_run is never dropped and never loops during step_on().
+void engine_ctx_set_host_kick(void *ctx);
+bool engine_ctx_take_host_kick(void *ctx);
 void *engine_test_shared_ram(uint64_t bytes);
 
 #ifdef __cplusplus

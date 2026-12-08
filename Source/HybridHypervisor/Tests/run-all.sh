@@ -81,6 +81,9 @@ check_same x87-loads t_x87_loads
 check_same shr16 t_shr16
 "$engine" "$images/t_shr16" 1 || fail=1
 "$engine" "$images/t_sse_scalar_lanes" || fail=1
+"$engine" "$images/t_bmi" > /dev/null && echo "pass bmi1/bmi2" || { echo "FAIL bmi1/bmi2"; fail=1; }
+"$engine" "$images/t_vex" > /dev/null && echo "pass avx/avx2/fma3/f16c/sse4/mmx/gather" || { echo "FAIL avx/avx2/fma3/f16c/sse4/mmx/gather"; fail=1; }
+python3 "$here/audit-isa-completeness.py" --strict --skip-corpus > /dev/null && echo "pass ISA completeness audit (Haswell-noTSX/Penryn)" || { echo "FAIL ISA completeness audit"; fail=1; }
 check_same corpus-O0 t_corpus_O0
 check_same corpus-O1 t_corpus_O1
 check_same corpus-O2 t_corpus_O2
@@ -145,10 +148,11 @@ else
     fail=1
 fi
 "$engine" --kernel-capi "$images/kernel" > /dev/null 2>&1 && echo "pass kernel through the C API" || { echo "FAIL kernel through the C API"; fail=1; }
-"$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid" || { echo "FAIL hybrid"; fail=1; }
-ENGINE_HYBRID_SMP=1 ENGINE_ALARM=120 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid, a second vCPU joining" || { echo "FAIL hybrid, a second vCPU joining"; fail=1; }
-LC_HVDBT_NO_SHARE=1 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid, no sharing" || { echo "FAIL hybrid, no sharing"; fail=1; }
-LC_HVDBT_NO_REUSE=1 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid, no reuse" || { echo "FAIL hybrid, no reuse"; fail=1; }
+# test_x87 checks strict x87 FIP/FDP/exception flags traded off by the Win7 hybrid EL0 x87 stubs/turbo defaults.
+VAG_X87_STUBS_MASK=0 VAG_X87_TURBO=0 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid" || { echo "FAIL hybrid"; fail=1; }
+VAG_X87_STUBS_MASK=0 VAG_X87_TURBO=0 ENGINE_HYBRID_SMP=1 ENGINE_ALARM=120 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid, a second vCPU joining" || { echo "FAIL hybrid, a second vCPU joining"; fail=1; }
+VAG_X87_STUBS_MASK=0 VAG_X87_TURBO=0 LC_HVDBT_NO_SHARE=1 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid, no sharing" || { echo "FAIL hybrid, no sharing"; fail=1; }
+VAG_X87_STUBS_MASK=0 VAG_X87_TURBO=0 LC_HVDBT_NO_REUSE=1 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid, no reuse" || { echo "FAIL hybrid, no reuse"; fail=1; }
 
 # 32-bit code in compatibility mode, in its own kernel. The transcript's hash is TCG's: Tests/diff-compat.sh --update writes it, after comparing with QEMU itself.
 compat=$here/x86/compat

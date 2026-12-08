@@ -39,6 +39,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL asynchronousDrawableAcquisition;
 /// Target refresh rate in Hz (e.g. 60, 120) for ProMotion CADisplayLink pacing.
 @property(nonatomic) NSUInteger targetRefreshRateHz;
+/// Lightweight main-thread snapshot for the optional Performance HUD popover.
+- (NSDictionary *)livePerformanceSnapshot;
 /// Explicit developer-only measurement; GPU fingerprints, not full-image CPU
 /// readback. Off in normal launches. No guest or input connection is touched.
 - (void)setFingerprintMeasurementEnabled:(BOOL)enabled;

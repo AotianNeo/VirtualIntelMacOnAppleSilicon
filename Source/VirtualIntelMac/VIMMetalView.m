@@ -140,9 +140,47 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 @implementation VIMMetalView {
     VIMPresentationTiming _presentationTiming;
     uint64_t _distinctGaps[256];
+    CFTimeInterval _recentCompletionTimes[120];
+    NSUInteger _recentCompletionHead;
+    NSUInteger _recentCompletionCount;
 }
 @synthesize displaySleeping=_displaySleeping;
 @synthesize guestDisplaySleeping=_guestDisplaySleeping;
+- (NSDictionary *)livePerformanceSnapshot {
+    NSAssert(NSThread.isMainThread,@"Performance snapshot is main-thread owned");
+    CFTimeInterval now=CACurrentMediaTime();
+    NSUInteger count=_recentCompletionCount;
+    CFTimeInterval ordered[120];
+    NSUInteger start=(count==120)?_recentCompletionHead:0;
+    for(NSUInteger i=0;i<count;i++)ordered[i]=_recentCompletionTimes[(start+i)%120];
+    NSUInteger framesLastSec=0;
+    double gapsMs[120];NSUInteger gapCount=0;
+    for(NSUInteger i=0;i<count;i++) {
+        if(now-ordered[i]<=1.0)framesLastSec++;
+        if(i>0) {
+            double dt=(ordered[i]-ordered[i-1])*1000.0;
+            if(dt>0.1&&dt<1000.0)gapsMs[gapCount++]=dt;
+        }
+    }
+    double p50=0,p90=0;
+    if(gapCount>0) {
+        for(NSUInteger i=1;i<gapCount;i++){double v=gapsMs[i];NSInteger j=(NSInteger)i-1;while(j>=0&&gapsMs[j]>v){gapsMs[j+1]=gapsMs[j];j--;}gapsMs[j+1]=v;}
+        p50=gapsMs[gapCount/2];
+        p90=gapsMs[(NSUInteger)MIN(gapCount-1,(gapCount*9)/10)];
+    }
+    BOOL active=(count>0&&(now-ordered[count-1])<1.5);
+    id<MTLTexture> reportedTexture=self.lastGuestTexture?:self.lastPresentedTexture;
+    return @{@"FPS":@(active?framesLastSec:0),
+             @"P50Ms":@(active?p50:0),
+             @"P90Ms":@(active?p90:0),
+             @"PixelWidth":@(reportedTexture.width),
+             @"PixelHeight":@(reportedTexture.height),
+             @"BackingScale":@(self.window.backingScaleFactor?:1.0),
+             @"ColorSpace":@"sRGB",
+             @"EDREnabled":@(self.presentationLayer.wantsExtendedDynamicRangeContent),
+             @"CompletedFrames":@(self.completedFrames),
+             @"CoalescedFrames":@(self.coalescedBeforeEncoding)};
+}
 - (NSDictionary *)frameDiagnostics {
     NSAssert(NSThread.isMainThread,@"Frame geometry is main-thread owned");
     id<MTLTexture> reportedTexture=self.lastGuestTexture?:self.lastPresentedTexture;
@@ -1210,7 +1248,11 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             self.frameInFlight = NO;
             BOOL current=finished.status==MTLCommandBufferStatusCompleted&&epoch==self.displayEpoch&&!self.displaySleeping;
             if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;self.presentationLayer.hidden=NO;
-                self.completedFrames++;self.lastFrameCompletedAt=CACurrentMediaTime();}
+                CFTimeInterval now=CACurrentMediaTime();
+                self.completedFrames++;self.lastFrameCompletedAt=now;
+                self->_recentCompletionTimes[self->_recentCompletionHead]=now;
+                self->_recentCompletionHead=(self->_recentCompletionHead+1)%120;
+                if(self->_recentCompletionCount<120)self->_recentCompletionCount++;}
             // Explicit developer diagnostic only. Snapshot our own shared frame
             // after successful GPU presentation, before returning its ownership.
             // No capture or filesystem work occurs in normal app launches.

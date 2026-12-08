@@ -130,7 +130,8 @@ static NSError *VIMDisplayError(NSString *message) {
     NSAssert(NSThread.isMainThread, @"Main-thread lifecycle");
     if (!(self = [super init])) return nil;
     _peer = -1; _lock = [NSLock new]; _view = view; _failure = [failure copy];
-    _writer = dispatch_queue_create("com.mac.virtualintelmac.display.requests", DISPATCH_QUEUE_SERIAL);
+    _writer = dispatch_queue_create("com.mac.virtualintelmac.display.requests",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     // Short path avoids sockaddr_un's 104-byte limit even with long home paths.
     char directory[] = "/tmp/vim-display.XXXXXX";
     if (!mkdtemp(directory)) {

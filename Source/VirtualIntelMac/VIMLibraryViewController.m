@@ -4,6 +4,8 @@
 #import "VIMMachine.h"
 #import "VIMSession.h"
 #import "VIMMachineSettings.h"
+#import "VIMSnapshotWindow.h"
+#import "VIMFeatureFlags.h"
 #import "VIMNewMachineWindow.h"
 #import "VIMPlayButton.h"
 #import "VIMAlerts.h"
@@ -330,7 +332,8 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 - (void)newMac:(id)sender {[VIMNewMachineWindow showWithInstaller:nil guest:nil];}
 - (void)refresh:(id)sender {[self reloadLibrary];}
 - (void)showLibrary {self.wantsLibraryWindow=YES;self.libraryRequestedExplicitly=YES;[self reloadLibrary];}
-- (NSString *)catalogKey {return [@"VIMLibraryKnown-" stringByAppendingString:VIMLibraryLocation.currentURL.path];}
+- (NSString *)catalogKeyForLibrary:(NSURL *)library {return [@"VIMLibraryKnown-" stringByAppendingString:library.path];}
+- (NSString *)catalogKey {return [self catalogKeyForLibrary:VIMLibraryLocation.currentURL];}
 - (NSString *)orderKey {return [@"VIMLibraryOrder-" stringByAppendingString:VIMLibraryLocation.currentURL.path];}
 - (void)registerPackageURL:(NSURL *)URL {
     if(!URL.isFileURL||![URL.pathExtension.lowercaseString isEqual:@"vintelmac"])return;
@@ -395,17 +398,44 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 }
 - (void)reloadLibrary {
     if(!self.isViewLoaded)return;
-    NSUInteger generation=++self.scanGeneration;NSURL *library=VIMLibraryLocation.machinesURL;
-    NSString *catalogKey=self.catalogKey;
-    NSDictionary *known=[NSUserDefaults.standardUserDefaults dictionaryForKey:catalogKey]?:@{};
+    NSUInteger generation=++self.scanGeneration;
+    NSArray<NSURL *> *libraries=VIMLibraryLocation.allURLs;
+    NSMutableDictionary<NSString *,NSDictionary *> *allKnown=[NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *,NSString *> *pathToLibrary=[NSMutableDictionary dictionary];
+    for(NSURL *root in libraries) {
+        NSString *key=[self catalogKeyForLibrary:root];
+        NSDictionary *known=[NSUserDefaults.standardUserDefaults dictionaryForKey:key]?:@{};
+        for(NSString *path in known) {
+            allKnown[path]=known[path];
+            if(!pathToLibrary[path])pathToLibrary[path]=root.path;
+        }
+    }
     NSArray *registered=[NSUserDefaults.standardUserDefaults arrayForKey:@"VIMRegisteredPackages"]?:@[];
     NSArray *savedOrder=[NSUserDefaults.standardUserDefaults arrayForKey:self.orderKey]?:@[];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-        NSError *error=nil;NSArray *files=[NSFileManager.defaultManager contentsOfDirectoryAtURL:library includingPropertiesForKeys:nil
-            options:NSDirectoryEnumerationSkipsHiddenFiles error:&error];
-        NSMutableSet *paths=[NSMutableSet setWithArray:known.allKeys];[paths addObjectsFromArray:registered];
-        for(NSURL *URL in files)if([URL.pathExtension.lowercaseString isEqual:@"vintelmac"])[paths addObject:URL.URLByResolvingSymlinksInPath.path];
-        NSMutableArray *machines=[NSMutableArray array];NSMutableDictionary *updated=[NSMutableDictionary dictionary];NSUInteger unavailable=0;
+        NSMutableSet *paths=[NSMutableSet setWithArray:allKnown.allKeys];[paths addObjectsFromArray:registered];
+        NSUInteger offlineLibraries=0;NSError *primaryError=nil;
+        NSURL *primaryRoot=libraries.firstObject;
+        for(NSURL *root in libraries) {
+            NSURL *machinesDir=[VIMLibraryLocation machinesURLForLibrary:root];
+            NSError *scanError=nil;
+            NSArray *files=[NSFileManager.defaultManager contentsOfDirectoryAtURL:machinesDir includingPropertiesForKeys:nil
+                options:NSDirectoryEnumerationSkipsHiddenFiles error:&scanError];
+            if(scanError) {
+                offlineLibraries++;
+                if([root.path isEqual:primaryRoot.path])primaryError=scanError;
+            }
+            for(NSURL *URL in files)if([URL.pathExtension.lowercaseString isEqual:@"vintelmac"]) {
+                NSString *resolved=URL.URLByResolvingSymlinksInPath.path;
+                [paths addObject:resolved];
+                pathToLibrary[resolved]=root.path;
+            }
+        }
+        BOOL allOffline=libraries.count>0&&offlineLibraries==libraries.count;
+        NSMutableArray *machines=[NSMutableArray array];
+        NSMutableDictionary<NSString *,NSMutableDictionary *> *updatedByLibrary=[NSMutableDictionary dictionary];
+        for(NSURL *root in libraries)updatedByLibrary[root.path]=[NSMutableDictionary dictionary];
+        NSUInteger unavailable=0;
         NSMutableSet *identifiers=[NSMutableSet set];NSMutableArray *missing=[NSMutableArray array];
         for(NSString *path in paths) {
             NSURL *URL=[NSURL fileURLWithPath:path];NSError *failure=nil;VIMMachine *machine=[VIMMachine loadURL:URL error:&failure];
@@ -420,23 +450,28 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
                     [machine.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"].path])
                     [machine applyPendingChanges:nil];
                 [machines addObject:machine];NSString *identifier=machine.configuration[@"Identifier"]?:path;[identifiers addObject:identifier];
-                updated[machine.URL.path]=@{@"Name":machine.name,@"Guest":machine.guest,@"Identifier":identifier};
+                NSString *ownerRoot=pathToLibrary[path]?:primaryRoot.path;
+                if(!updatedByLibrary[ownerRoot])ownerRoot=primaryRoot.path;
+                updatedByLibrary[ownerRoot][machine.URL.path]=@{@"Name":machine.name,@"Guest":machine.guest,@"Identifier":identifier};
             } else {
                 // A new ExFAT publication may briefly reserve its name with
                 // an empty directory. Never hide a previously known Mac.
-                if(!known[path]&&![registered containsObject:path]) {
+                if(!allKnown[path]&&![registered containsObject:path]) {
                     NSArray *entries=[NSFileManager.defaultManager contentsOfDirectoryAtURL:URL
                         includingPropertiesForKeys:nil options:0 error:nil];
                     if(entries&&!entries.count)continue;
                 }
-                VIMUnavailableMac *row=[VIMUnavailableMac new];row.missingURL=URL;row.savedName=known[path][@"Name"]?:URL.lastPathComponent.stringByDeletingPathExtension;
-                row.savedGuest=known[path][@"Guest"]?:@"";row.reason=VIMLocalized(@"library.mac-unavailable", @"Mac Unavailable");[missing addObject:row];
+                VIMUnavailableMac *row=[VIMUnavailableMac new];row.missingURL=URL;row.savedName=allKnown[path][@"Name"]?:URL.lastPathComponent.stringByDeletingPathExtension;
+                row.savedGuest=allKnown[path][@"Guest"]?:@"";row.reason=VIMLocalized(@"library.mac-unavailable", @"Mac Unavailable");[missing addObject:row];
             }
         }
         for(VIMUnavailableMac *row in missing) {
-            NSDictionary *record=known[row.URL.path];
+            NSDictionary *record=allKnown[row.URL.path];
             if(record[@"Identifier"]&&[identifiers containsObject:record[@"Identifier"]])continue; // Renamed, not lost.
-            [machines addObject:row];unavailable++;updated[row.URL.path]=record?:@{@"Name":row.name,@"Guest":row.guest};
+            [machines addObject:row];unavailable++;
+            NSString *ownerRoot=pathToLibrary[row.URL.path]?:primaryRoot.path;
+            if(!updatedByLibrary[ownerRoot])ownerRoot=primaryRoot.path;
+            updatedByLibrary[ownerRoot][row.URL.path]=record?:@{@"Name":row.name,@"Guest":row.guest};
         }
         [machines sortUsingComparator:^NSComparisonResult(VIMMachine *a,VIMMachine *b){
             NSUInteger x=[savedOrder indexOfObject:a.URL.path],y=[savedOrder indexOfObject:b.URL.path];
@@ -445,14 +480,19 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         }];
         dispatch_async(dispatch_get_main_queue(),^{
             if(generation!=self.scanGeneration)return;
-            // Retain known rows while the external library is disconnected.
-            self.libraryLoaded=YES;self.machines=machines;[NSUserDefaults.standardUserDefaults setObject:updated forKey:catalogKey];[self applyFilter];
-            self.notice.stringValue=error?VIMLocalized(@"library.library-unavailable-connect-its-drive-or-choose-a-library-in", @"Library unavailable. Connect its drive, or choose a library in Settings."):
-                (unavailable?[NSString stringWithFormat:VIMLocalized(@"library.lu-mac-packages-need-attention-check-their-files-in-finder", @"%lu Mac packages need attention. Check their files in Finder."),(unsigned long)unavailable]:@"");
+            // Retain known rows while an external library is disconnected.
+            self.libraryLoaded=YES;self.machines=machines;
+            for(NSURL *root in libraries) {
+                [NSUserDefaults.standardUserDefaults setObject:updatedByLibrary[root.path]?:@{} forKey:[self catalogKeyForLibrary:root]];
+            }
+            [self applyFilter];
+            self.notice.stringValue=allOffline?VIMLocalized(@"library.library-unavailable-connect-its-drive-or-choose-a-library-in", @"Library unavailable. Connect its drive, or choose a library in Settings."):
+                (offlineLibraries>0?VIMLocalized(@"library.some-libraries-unavailable", @"Some library drives are disconnected. Their Macs will become available when reconnected."):
+                (unavailable?[NSString stringWithFormat:VIMLocalized(@"library.lu-mac-packages-need-attention-check-their-files-in-finder", @"%lu Mac packages need attention. Check their files in Finder."),(unsigned long)unavailable]:@""));
             NSDictionary *job=[NSUserDefaults.standardUserDefaults dictionaryForKey:@"VIMCreationJob"];
             self.pendingSetup.hidden=YES;
-            if(job&&!error)self.notice.stringValue=[NSString stringWithFormat:VIMLocalized(@"library.setup-in-progress", @"Setup in progress: %@"),job[@"Name"]?:VIMLocalized(@"library.new-mac-2", @"New Mac")];
-            if(error&&!self.machines.count) {
+            if(job&&!primaryError)self.notice.stringValue=[NSString stringWithFormat:VIMLocalized(@"library.setup-in-progress", @"Setup in progress: %@"),job[@"Name"]?:VIMLocalized(@"library.new-mac-2", @"New Mac")];
+            if(allOffline&&!self.machines.count) {
                 self.emptyTitle.stringValue=VIMLocalized(@"library.your-library-is-unavailable", @"Your library is unavailable");
                 self.emptyDetail.stringValue=VIMLocalized(@"library.reconnect-its-drive-to-see-your-macs-your-library-location", @"Reconnect its drive to see your Macs. Your library location is saved in Settings.");
             }
@@ -609,6 +649,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     }
     [menu addItemWithTitle:[VIMSession isRunningMachine:self.selected]?VIMLocalized(@"ui.show", @"Show"):VIMLocalized(@"library.start", @"Start") action:@selector(startMachine:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:VIMLocalized(@"library.open-window", @"Open Window") action:@selector(openMachineWindow:) keyEquivalent:@""].target=self;
+    if(VIMSnapshotsEnabled())[menu addItemWithTitle:VIMLocalized(@"menu.snapshots", @"Snapshots…") action:@selector(snapshotsMachine:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:VIMLocalized(@"library.configure", @"Configure…") action:@selector(machineSettings:) keyEquivalent:@""].target=self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:VIMLocalized(@"library.rename", @"Rename…") action:@selector(renameMachine:) keyEquivalent:@""].target=self;
@@ -626,6 +667,11 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     if(!self.selected)return;NSError *error=nil;
     if([self.selected isKindOfClass:VIMUnavailableMac.class]){[self locateUnavailable:(VIMUnavailableMac *)self.selected];return;}
     if(![VIMSession openMachine:self.selected error:&error])VIMPresentError(error,self.view.window);[self.table reloadData];
+}
+- (void)snapshotsMachine:(id)sender {
+    VIMMachine *machine=self.selected;
+    if(!machine||[machine isKindOfClass:VIMUnavailableMac.class])return;
+    [VIMSnapshotWindow showForMachine:machine];
 }
 - (void)machineSettings:(id)sender {
     if(self.selected&&![self.selected isKindOfClass:VIMUnavailableMac.class])[VIMMachineSettings showForMachine:self.selected window:self.view.window completion:^{[self reloadLibrary];}];

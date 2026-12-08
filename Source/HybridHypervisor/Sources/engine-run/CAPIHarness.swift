@@ -88,7 +88,9 @@ final class CAPIHarness {
                 return true
             },
             apic_eoi: { _, _ in CAPIHarness.current!.eois += 1 },
-            apic_icr: { _, _ in })
+            apic_icr: { _, _ in },
+            poll_and_ack_interrupt: nil,
+            cpuid_ex: nil)
         handle = engine_create(&config, &ops)
         let ram = engine_ram(handle)!
         let root = KernelGuest.buildBootTables(image: image, ram: ram, ramBytes: config.ram_bytes)
@@ -131,9 +133,6 @@ final class CAPIHarness {
             case ENGINE_RUN_ERROR:
                 FileHandle.standardError.write(Data("engine stop: \(String(cString: engine_error_text(handle)))\n".utf8))
                 return 2
-            case ENGINE_RUN_TCG:
-                FileHandle.standardError.write(Data("engine asked for TCG: part 0 cannot continue\n".utf8))
-                return 4
             default:
                 FileHandle.standardError.write(Data("guest halted for good\n".utf8))
                 return 3

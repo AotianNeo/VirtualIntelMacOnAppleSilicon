@@ -24,6 +24,9 @@
 #import "VIMGuestBootPolicy.h"
 #import "VIMGuestProgress.h"
 #import "VIMHostSupport.h"
+#import "VIMFeatureFlags.h"
+#import "VIMSnapshotWindow.h"
+#import <libproc.h>
 #import "VIMOpenGLRestartEvidence.h"
 #import "VIMMachineSettings.h"
 #import "VIMDiskMaintenance.h"
@@ -218,7 +221,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     copy.deviceKind=self.deviceKind;copy.delegate=self.delegate;return copy;
 }
 @end
-@interface VIMSession () <NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,NSToolbarDelegate>
+@interface VIMSession () <NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,NSToolbarDelegate,NSPopoverDelegate>
 @property VIMMachine *machine;
 @property NSTask *task;
 @property NSFileHandle *log;
@@ -303,6 +306,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSDate *powerRetryAfter;
 @property NSUInteger audioTraceEpoch;
 @property NSNumber *clipboardUID;
+@property NSPopover *performancePopover;
+@property NSTimer *performanceTimer;
+@property NSTextField *perfDisplayLabel;
+@property NSTextField *perfGPULabel;
+@property NSTextField *perfCPULabel;
+@property uint64_t perfLastCPUNanos;
+@property CFTimeInterval perfLastSampleTime;
+@property BOOL restoreToolbarAfterFullScreen;
 @property VIMSMBService *smbService;
 @property VIMNetworkClient *networkClient;
 @property BOOL networkStarting;
@@ -431,6 +442,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:running?@"GuestRunning":@"GuestStopped"];
     toolbar.delegate=self;toolbar.displayMode=NSToolbarDisplayModeIconOnly;toolbar.allowsUserCustomization=NO;
     self.window.toolbar=toolbar;VIMApplyToolbarAppearance(self.window);
+    if((self.window.styleMask&NSWindowStyleMaskFullScreen)&&[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]) {
+        self.restoreToolbarAfterFullScreen=YES;self.window.toolbar.visible=NO;
+    }
 }
 - (BOOL)deviceToolbarExpanded {
     NSString *key=[@"VIMExpandedToolbar-" stringByAppendingString:SessionKey(self.machine)];
@@ -462,10 +476,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         // SDL device selection is currently next-start only. Keep it in Sound
         // settings, not among controls that imply a live device change.
         NSArray *deviceItems=self.machine.windowsGuest?
-            @[@"GuestCPU",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestControls"]:
-            @[@"GuestApps",@"GuestCPU",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
-        for(NSString *child in deviceItems)
+            @[@"GuestCPU",@"GuestStats",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestControls"]:
+            @[@"GuestApps",@"GuestCPU",@"GuestStats",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
+        for(NSString *child in deviceItems) {
+            if([child isEqual:@"GuestStats"]&&!VIMPerformanceHUDEnabled())continue;
             [items addObject:[self toolbar:toolbar itemForItemIdentifier:child willBeInsertedIntoToolbar:NO]];
+        }
         group.subitems=items;
         if(@available(macOS 26.0,*))return group;
         group.view=[[VIMDeviceToolbarControl alloc] initWithItems:items];
@@ -484,7 +500,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];item.label=expanded?VIMLocalized(@"session.hide-devices", @"Hide Devices"):VIMLocalized(@"session.show-devices", @"Show Devices");item.toolTip=item.label;
         item.image=[NSImage imageWithSystemSymbolName:expanded?@"chevron.left":@"chevron.down" accessibilityDescription:item.label];item.target=self;item.action=@selector(toggleDeviceToolbar:);return item;
     }
-    NSDictionary *devices=@{@"GuestApps":@[VIMLocalized(@"menu.download-apps", @"Download Apps…"),@"appstore",@"downloadApps:"],@"GuestCPU":@[VIMLocalizedLabel(@"CPU & Memory"),@"cpu",@"showCPUSettings:"],@"GuestSharing":@[VIMLocalized(@"session.shared-folders", @"Shared Folders"),@"folder",@"showSharingSettings:"]};
+    NSDictionary *devices=@{@"GuestApps":@[VIMLocalized(@"menu.download-apps", @"Download Apps…"),@"appstore",@"downloadApps:"],@"GuestCPU":@[VIMLocalizedLabel(@"CPU & Memory"),@"cpu",@"showCPUSettings:"],@"GuestStats":@[VIMLocalized(@"session.performance", @"Performance"),@"speedometer",@"togglePerformanceHUD:"],@"GuestSharing":@[VIMLocalized(@"session.shared-folders", @"Shared Folders"),@"folder",@"showSharingSettings:"]};
     NSArray *device=devices[identifier];if(device){NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];item.label=device[0];item.toolTip=device[0];item.image=[identifier isEqual:@"GuestApps"]?VIMAppsSymbolImage():[NSImage imageWithSystemSymbolName:device[1] accessibilityDescription:device[0]];item.target=self;item.action=NSSelectorFromString(device[2]);return item;}
     if([identifier isEqual:@"GuestOptical"]) {
         NSMenuToolbarItem *item=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];item.label=@"CD/DVD";item.toolTip=@"CD/DVD";item.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];
@@ -1233,8 +1249,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-device",@"usb-tablet,id=tablet",
             @"-device",@"qemu-xhci,id=xhci",
             @"-device",@"ahci,id=ahci0",
-            @"-drive",[NSString stringWithFormat:@"id=system,if=none,format=qcow2,file=%@",path(@"Disk")],
-            @"-device",@"ide-hd,id=system-disk,bus=ahci0.0,drive=system,bootindex=2",
+            @"-drive",[NSString stringWithFormat:@"id=system,if=none,format=qcow2,l2-cache-size=16M,refcount-cache-size=4M,discard=unmap,detect-zeroes=unmap,file=%@",path(@"Disk")],
+            @"-device",@"ide-hd,id=system-disk,bus=ahci0.0,drive=system,bootindex=2,rotation_rate=1",
             @"-device",[NSString stringWithFormat:@"%@,id=ethernet,netdev=net0,mac=%@",
                 VIMNetworkDeviceModel(self.machine.guest,config),mac],
             @"-netdev",network,
@@ -1422,7 +1438,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         @"-device",[self.machine.guest isEqual:@"tiger"]?
             @"nvme,bus=pcie.0,addr=0x8,drive=opencore,bootindex=1,serial=VIMFirmwareEFI":
             @"ide-hd,bus=ide.0,drive=opencore,bootindex=1,rotation_rate=1",
-        @"-drive",[NSString stringWithFormat:@"id=macos,if=none,format=qcow2,file=%@",path(@"Disk")],
+        @"-drive",[NSString stringWithFormat:@"id=macos,if=none,format=qcow2,l2-cache-size=16M,refcount-cache-size=4M,discard=unmap,detect-zeroes=unmap,file=%@",path(@"Disk")],
         @"-device",systemDiskDevice,
         // On q35 the auto-assigned slot 5 shares INTx with EHCI (IRQ 21).
         // Apple's 8254X filter can consume the masked initial LSC while
@@ -1964,7 +1980,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Framebuffer/emulator reports need no guest agent. Explicit process-only
     // inspection can also coexist with a provisioning child on the existing
     // multiplexed owner; it never stages files or changes that transaction.
-    BOOL independent=[@[@"capture",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic"] containsObject:command[@"Action"]?:@""];
+    BOOL independent=[@[@"capture",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"performance-hud",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic"] containsObject:command[@"Action"]?:@""];
     if(!stale&&!independent&&(self.guestPending||self.preparing||self.bootPolicyPending||self.clipboardPending))return;
     NSString *consumed=[self.diagnosticDirectory stringByAppendingPathComponent:@"Running.json"];
     if(rename(request.fileSystemRepresentation,consumed.fileSystemRepresentation))return;
@@ -2198,6 +2214,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
             finish(@{@"Inserted":@(path.length>0),@"Images":images,@"MediaChangePending":@(self.mediaChangePending)});
         }];return;
+    }
+    if([command[@"Action"] isEqual:@"performance-hud"]) {
+        if(!VIMPerformanceHUDEnabled()){finish(@{@"Error":@"Performance HUD is turned off (VIMEnablePerformanceHUD)."});return;}
+        [self togglePerformanceHUD:nil];
+        finish(@{@"Shown":@(self.performancePopover.shown),
+                 @"Snapshot":[self.displayView livePerformanceSnapshot],
+                 @"DisplayText":self.perfDisplayLabel.stringValue?:@"",
+                 @"GPUText":self.perfGPULabel.stringValue?:@"",
+                 @"CPUText":self.perfCPULabel.stringValue?:@""});return;
     }
     if([command[@"Action"] isEqual:@"shutdown-vm"]) {
         if(self.preparing||self.preparationRequested){finish(@{@"Error":@"Wait for guest setup to finish before shutting down."});return;}
@@ -3557,6 +3582,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(item.action==@selector(resetToRecommendedWindowSize:)) {
         return self.window!=nil&&!(self.window.styleMask&NSWindowStyleMaskFullScreen);
     }
+    if(item.action==@selector(togglePerformanceHUD:))return VIMPerformanceHUDEnabled()&&self.task.running&&!self.preparing;
+    if(item.action==@selector(showSnapshots:))return VIMSnapshotsEnabled();
     if(item.action==@selector(showGuestDiagnostics:))return YES;
     BOOL idle=self.task.running&&!self.preparing&&!self.preparationRequested&&!self.guestPending&&!self.relaunchForGraphics;
     BOOL recorded=[NSFileManager.defaultManager fileExistsAtPath:[self.machine.URL URLByAppendingPathComponent:@"State/GuestInstallation.plist"].path];
@@ -4367,6 +4394,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }];
 }
 - (IBAction)configureMachine:(id)sender {[VIMMachineSettings showForMachine:self.machine window:self.window completion:nil];}
+- (IBAction)showSnapshots:(id)sender {if(VIMSnapshotsEnabled())[VIMSnapshotWindow showForMachine:self.machine];}
 - (IBAction)showInstallationGuide:(id)sender {
     NSAlert *alert=[NSAlert new];
     VIMSetInstallerAlertIcon(alert,self.machine.guest);
@@ -4498,6 +4526,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.handoffTimer invalidate];self.handoffTimer=nil;
     [self.guestTimer invalidate];self.guestTimer=nil;[self.guestAgent close];
     [self.statusTimer invalidate];self.statusTimer=nil;
+    [self.performanceTimer invalidate];self.performanceTimer=nil;
+    if(self.performancePopover.shown)[self.performancePopover close];
     [self.resizeTimer invalidate];self.resizeTimer=nil;
     self.displayView.inputHandler=nil;
     [self.displayConnection stop];[self.displayView discardFrameStorage];
@@ -4538,8 +4568,153 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self scheduleResize];
 }
 - (void)windowDidEndLiveResize:(NSNotification *)notification { [self scheduleResize]; }
++ (void)fullScreenMenuBarPreferenceChanged {
+    for(VIMSession *session in sessions.allValues)
+        [session applyFullScreenMenuBarPreference];
+}
+- (NSApplicationPresentationOptions)fullScreenPresentationOptionsFrom:(NSApplicationPresentationOptions)options {
+    NSApplicationPresentationOptions base=options|NSApplicationPresentationFullScreen;
+    if(!(base&(NSApplicationPresentationHideDock|NSApplicationPresentationAutoHideDock)))
+        base|=NSApplicationPresentationAutoHideDock;
+    if([NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]) {
+        return (base&~(NSApplicationPresentationAutoHideMenuBar|NSApplicationPresentationAutoHideToolbar))
+            |NSApplicationPresentationHideMenuBar;
+    }
+    return (base&~NSApplicationPresentationHideMenuBar)|NSApplicationPresentationAutoHideToolbar|NSApplicationPresentationAutoHideMenuBar;
+}
+- (void)applyFullScreenMenuBarPreference {
+    BOOL fullScreen=(self.window.styleMask&NSWindowStyleMaskFullScreen)!=0;
+    if(!fullScreen)return;
+    BOOL hideMenuBar=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"];
+    if(hideMenuBar) {
+        if(self.window.toolbar.visible){self.restoreToolbarAfterFullScreen=YES;self.window.toolbar.visible=NO;}
+    } else if(self.restoreToolbarAfterFullScreen) {
+        self.window.toolbar.visible=YES;self.restoreToolbarAfterFullScreen=NO;
+    }
+    if(self.window.isKeyWindow||self.window.isMainWindow) {
+        @try { NSApp.presentationOptions=[self fullScreenPresentationOptionsFrom:NSApp.presentationOptions]; }
+        @catch(NSException *ignored) {}
+    }
+}
+- (void)windowWillEnterFullScreen:(NSNotification *)notification {
+    if([NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]&&self.window.toolbar.visible) {
+        self.restoreToolbarAfterFullScreen=YES;self.window.toolbar.visible=NO;
+    }
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+    [self applyFullScreenMenuBarPreference];
+    dispatch_async(dispatch_get_main_queue(),^{ [self applyFullScreenMenuBarPreference]; });
+}
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    if(self.window.styleMask&NSWindowStyleMaskFullScreen)[self applyFullScreenMenuBarPreference];
+}
+- (void)windowDidExitFullScreen:(NSNotification *)notification {
+    if(self.restoreToolbarAfterFullScreen) {
+        self.window.toolbar.visible=YES;self.restoreToolbarAfterFullScreen=NO;
+    }
+}
 - (NSApplicationPresentationOptions)window:(NSWindow *)window willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)options {
-    return options|NSApplicationPresentationAutoHideToolbar|NSApplicationPresentationAutoHideMenuBar;
+    return [self fullScreenPresentationOptionsFrom:options];
+}
+- (IBAction)togglePerformanceHUD:(id)sender {
+    if(!VIMPerformanceHUDEnabled())return;
+    if(self.performancePopover.shown) {
+        [self.performancePopover close];
+        return;
+    }
+    if(!self.performancePopover) {
+        NSViewController *vc=[NSViewController new];
+        NSView *container=[[NSView alloc] initWithFrame:NSMakeRect(0,0,300,156)];
+        NSTextField *title=[NSTextField labelWithString:VIMLocalized(@"session.performance-monitor", @"Performance Monitor")];
+        title.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        NSTextField *disp=[NSTextField wrappingLabelWithString:@"—"];
+        disp.font=[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+        NSTextField *gpu=[NSTextField wrappingLabelWithString:@"—"];
+        gpu.font=[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+        NSTextField *cpu=[NSTextField wrappingLabelWithString:@"—"];
+        cpu.font=[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+        self.perfDisplayLabel=disp;self.perfGPULabel=gpu;self.perfCPULabel=cpu;
+        NSStackView *stack=[NSStackView stackViewWithViews:@[title,disp,gpu,cpu]];
+        stack.orientation=NSUserInterfaceLayoutOrientationVertical;
+        stack.alignment=NSLayoutAttributeLeading;
+        stack.spacing=8;
+        stack.edgeInsets=NSEdgeInsetsMake(12,14,12,14);
+        stack.translatesAutoresizingMaskIntoConstraints=NO;
+        [container addSubview:stack];
+        [NSLayoutConstraint activateConstraints:@[
+            [stack.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+            [stack.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+            [stack.topAnchor constraintEqualToAnchor:container.topAnchor],
+            [stack.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+            [stack.widthAnchor constraintEqualToConstant:300]]];
+        vc.view=container;
+        NSPopover *popover=[NSPopover new];
+        popover.contentViewController=vc;
+        popover.behavior=NSPopoverBehaviorSemitransient;
+        popover.animates=NO;
+        popover.delegate=self;
+        self.performancePopover=popover;
+    }
+    self.perfLastCPUNanos=0;self.perfLastSampleTime=0;
+    [self refreshPerformanceHUD];
+    [self.window orderFront:nil];
+    NSView *anchor=self.displayView;
+    NSRect rect=NSMakeRect(MAX(16,NSMaxX(anchor.bounds)-48),MAX(16,NSMaxY(anchor.bounds)-28),24,12);
+    if([sender isKindOfClass:NSView.class]){anchor=sender;rect=anchor.bounds;}
+    [self.performancePopover showRelativeToRect:rect ofView:anchor preferredEdge:NSRectEdgeMinY];
+    [self.performanceTimer invalidate];
+    __weak VIMSession *weakSelf=self;
+    self.performanceTimer=[NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer){
+        [weakSelf refreshPerformanceHUD];
+    }];
+}
+- (void)popoverDidClose:(NSNotification *)notification {
+    if(notification.object==self.performancePopover) {
+        [self.performanceTimer invalidate];
+        self.performanceTimer=nil;
+    }
+}
+- (void)refreshPerformanceHUD {
+    if(!self.perfDisplayLabel)return;
+    NSDictionary *snap=[self.displayView livePerformanceSnapshot];
+    NSUInteger fps=[snap[@"FPS"] unsignedIntegerValue];
+    double p50=[snap[@"P50Ms"] doubleValue],p90=[snap[@"P90Ms"] doubleValue];
+    NSUInteger pw=[snap[@"PixelWidth"] unsignedIntegerValue],ph=[snap[@"PixelHeight"] unsignedIntegerValue];
+    double scale=[snap[@"BackingScale"] doubleValue];
+    NSString *cs=snap[@"ColorSpace"]?:@"sRGB";
+    NSString *pacing=fps>0?[NSString stringWithFormat:@" (p50 %.1f ms · p90 %.1f ms)",p50,p90]:@" (idle)";
+    self.perfDisplayLabel.stringValue=[NSString stringWithFormat:@"Display: %lu FPS%@\n%lux%lu (%.0f×) · %@",
+        (unsigned long)fps,pacing,(unsigned long)pw,(unsigned long)ph,scale,cs];
+    if(self.machine.windowsGuest) {
+        NSString *gpuPref=NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"]?:self.machine.editableConfiguration[@"WindowsGPU"];
+        BOOL stdVga=[gpuPref isEqual:@"vga"];
+        NSString *gpuName=stdVga?@"Standard VGA":@"Neptune VirtIO-GPU (Metal / DXMT)";
+        NSString *api=stdVga?@"2D Framebuffer":@"D3D9Ex / D3D10.1 / Aero Glass";
+        self.perfGPULabel.stringValue=[NSString stringWithFormat:@"GPU: %@\n%@",gpuName,api];
+    } else {
+        NSString *gpuName=self.machine.preMetalGuest?@"OpenGL":@"Apple Metal PVG";
+        NSString *opencl=self.machine.preMetalGuest?@"OpenCL 1.2":([self.machine.guest isEqual:@"mojave"]?@"Metal + OpenCL 1.2":@"Metal");
+        self.perfGPULabel.stringValue=[NSString stringWithFormat:@"GPU: %@\n%@",gpuName,opencl];
+    }
+    NSUInteger vcpus=MAX(1,[self.machine.configuration[@"CPUCount"] unsignedIntegerValue]);
+    NSUInteger memMiB=[self.machine.configuration[@"MemoryMiB"] unsignedIntegerValue];
+    NSString *cpuText=[NSString stringWithFormat:@"CPU: %lu vCPU · %.1f GB RAM",(unsigned long)vcpus,memMiB/1024.0];
+    if(self.task.running&&self.task.processIdentifier>0) {
+        struct proc_taskinfo info;
+        if(proc_pidinfo(self.task.processIdentifier,PROC_PIDTASKINFO,0,&info,sizeof(info))==(int)sizeof(info)) {
+            uint64_t totalNanos=info.pti_total_user+info.pti_total_system;
+            CFTimeInterval now=CACurrentMediaTime();
+            double cpuPct=0;
+            if(self.perfLastSampleTime>0&&now>self.perfLastSampleTime&&totalNanos>=self.perfLastCPUNanos) {
+                cpuPct=((double)(totalNanos-self.perfLastCPUNanos)/1e9)/(now-self.perfLastSampleTime)*100.0;
+            }
+            self.perfLastCPUNanos=totalNanos;self.perfLastSampleTime=now;
+            double rssMB=(double)info.pti_resident_size/(1024.0*1024.0);
+            cpuText=[NSString stringWithFormat:@"CPU: %lu vCPU · Host %.0f%% · RSS %.0f MB / %.1f GB",
+                (unsigned long)vcpus,cpuPct,rssMB,memMiB/1024.0];
+        }
+    }
+    self.perfCPULabel.stringValue=cpuText;
 }
 - (void)scheduleResize {
     if(!self.resizeArmed||self.displayModePending||self.hostAssemblyDisplayBootstrap)return;

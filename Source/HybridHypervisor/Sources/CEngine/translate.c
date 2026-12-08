@@ -5,16 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <time.h>
 #include "tr_internal.h"
 
 #define MAX_INSNS 96
 #define MAX_PENDING (MAX_INSNS * 2)
-#define MAP_BITS 22
+#define MAP_BITS 23
 #define MAP_SIZE (1u << MAP_BITS)
 
 u32 *tr_cc;
-bool tr_precise_flags, tr_has_tzcnt, tr_hybrid, tr_no_bulk_rep;
+bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_hybrid, tr_no_bulk_rep;
 u32 tr_x87_stubs_mask;
 bool tr_x87_turbo;
 bool tr_fpcr_merges_scalar;
@@ -27,119 +26,82 @@ u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;
 
 static TrConfig cfg;
 static u32 *cc_base;
-static u64 cc_limit;
+static u64 cc_limit[2];
 static BlockEntry *block_table;
 static PcMap *pc_map;
 // The code cache has two parts, each with its share of the block table and pc maps. Shared domains go in the first: the kernel and system libraries, which every
-// process needs and which live long. Blocks of one view go in the second, and most die with their process. Links join blocks of one key, so none crosses between
-// the parts, and the second can reset alone without taking the first with it.
+// process needs and which live long. Blocks of one view go in the second, and most die with their process, unusable until a reset. Links join blocks of one key, so
+// none crosses between the parts, and the second can reset alone without taking the first with it.
+// Part 0 spans 500 MB (two 250 MB banks, each with its own midpoint stubs+islands at +124 MB and +374 MB); Part 1 spans 250 MB (stubs at +124 MB).
 #define PCMAP_ENTRIES (PCMAP_BYTES / sizeof(PcMap))
-// Part 1 is a pool of fixed 1 MiB chunks. Each chunk owns its code span, its block table slice (slot 0 is a
-// published header, so 4095 blocks) and its pc map slice. A view owns a list of chunks and writes only in
-// its own, so dropping the view returns its chunks to the pool for another view, without a global reset.
-#define P1_CHUNKS 118
-#define CHUNK_WORDS (1u << 18)
-#define CHUNK_BYTES (CHUNK_WORDS * 4u)
-#define BLOCKS_PER_CHUNK CC_CHUNK_BLOCKS
-#define MAPS_PER_CHUNK CC_CHUNK_MAPS
-#define P1_HEADROOM_WORDS (0x10000u / 4u) // a block may start only with 64 KiB of chunk left
-#define P1_BLOCK_TABLE_BASE ((OFF_BLOCKS2 - OFF_BLOCKS) / sizeof(BlockEntry))
-#define P1_MAP_BASE ((u32)((OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)))
-#define P1_CHUNK_CC(chunk) (cc_base + CC_PART2_WORD + (u32)(chunk) * CHUNK_WORDS)
-#define P1_CHUNK_BLOCKS(chunk) (block_table + P1_BLOCK_TABLE_BASE + (u32)(chunk) * BLOCKS_PER_CHUNK)
-#define P1_CHUNK_MAP_INDEX(chunk) (P1_MAP_BASE + (u32)(chunk) * MAPS_PER_CHUNK)
-#define P1_TAIL_WORDS 8u // most words tr_lookup_tail emits: movimm 4, preserve LR, bl, restore, br
-#define P1_CHUNK_FREE 0xFFFFu // chunk_view: no owner
-#define P1_CHUNK_NONE 0xFFFFu // chunk_next and view_first_chunk: no chunk
-_Static_assert(P1_CHUNKS == CC_CHUNKS && CHUNK_WORDS == CC_CHUNK_WORDS && BLOCKS_PER_CHUNK == CC_CHUNK_BLOCKS &&
-               MAPS_PER_CHUNK == CC_CHUNK_MAPS,
-               "the ABI's chunk geometry must match the translator's");
-_Static_assert((u64)P1_CHUNKS * BLOCKS_PER_CHUNK <= BLOCKS_MAX, "part 1's chunk tables must fit its block table");
-_Static_assert((u64)P1_CHUNKS * MAPS_PER_CHUNK <= PCMAP_ENTRIES, "part 1's chunk pc maps must fit its map region");
-static u32 pc_map_used; // part 0 only: part 1 counts per chunk
-static u32 *cc_cursor; // part 0 only
-static u32 chunk_cursor[P1_CHUNKS]; // words written in each part 1 chunk
-static u32 chunk_map_used[P1_CHUNKS]; // pc map entries written in each chunk's slice
-static u32 chunk_block_used[P1_CHUNKS]; // block table entries written after each chunk's header
-// Part 1 is a per-view arena: each view owns a list of chunks. A chunk starts free; tr_view_drop returns its
-// chunks to the pool, so user-code churn reclaims code and metadata without a global reset.
-static u16 chunk_view[P1_CHUNKS]; // the owning view, or P1_CHUNK_FREE
-static u16 chunk_next[P1_CHUNKS]; // the next chunk of the same view, or P1_CHUNK_NONE
-static u16 view_first_chunk[MAX_VIEWS]; // the first chunk of a view, or P1_CHUNK_NONE
-static u16 view_chunk_count[MAX_VIEWS]; // chunks linked to a view
-static u32 p1_chunk_count; // 118, or fewer when ENGINE_CC_BYTES shrinks the cache for tests
-static u16 p1_emergency = P1_CHUNK_NONE; // one free chunk held back for a spill's continuation chunk
-static u64 view_p1_bytes[MAX_VIEWS]; static u64 p0_code_bytes;
-static u32 view_p1_blocks[MAX_VIEWS];
-// Part 0 spill. P1 chunk i is congruent with part 0 words [i*CHUNK_WORDS, +CHUNK_WORDS). Part 0's own code and
-// its append-only table/map grow upward, so a spill reserves its whole code slot by moving the part 0 cursor past
-// it, and carves variable metadata slices from the top of the part 0 table and pc map. p0_table_limit and
-// p0_map_limit stop normal part 0 blocks short of the slices; part_full(0) consults both.
-static u32 p0_table_top, p0_table_limit; // low boundary of the spill table slices, then of normal part 0 tables
-static u32 p0_map_top, p0_map_limit;
-static u32 p0_spill_count; // live SLOT_SPILL slices, for freeing the reserved metadata region
-static u16 view_spill_first[MAX_VIEWS]; // chunks of a view copied to part 0, no longer written
-static u16 view_spill_count[MAX_VIEWS];
-static u16 view_gen[MAX_VIEWS]; // generation of the chunks a view is writing now; a spill makes a new one
-static u32 chunk_spill_words[P1_CHUNKS]; // the part 0 copy's length, kept after the part 1 chunk returns to the pool
-static u32 chunk_spill_table[P1_CHUNKS]; // its part 0 table slice size
-static u32 chunk_spill_maps[P1_CHUNKS]; // its part 0 pc map slice size
-static bool chunk_spill_retired[P1_CHUNKS]; // the part 1 chunk still holds a live spill's old code
-// Part 0 direct chunks: a view that has no part 1 chunk left, and no continuation to take, writes new blocks
-// into a free part 0 1 MiB slot with a metadata slice of its own. The slot stays below the append-only part 0
-// cursor, so ordinary part 0 appends (and a later spill's congruent slot) never land inside it. These are not
-// spill copies: the code is written there in the first place, with the part 0 stubs in reach.
-static u16 view_p0_direct[MAX_VIEWS]; // the view's current writable P0-direct slot, or P1_CHUNK_NONE
-static u32 p0d_cursor[CC_CHUNKS]; // words written in the slot's code arena
-static u32 p0d_map_used[CC_CHUNKS]; // pc map entries written in its slice
-static u32 p0d_block_used[CC_CHUNKS]; // block table entries written after its header
-static u32 p0d_table_base[CC_CHUNKS]; // its table slice's first BlockEntry index
-static u32 p0d_map_base[CC_CHUNKS]; // its pc map slice's first PcMap index
-// One spill is in flight at a time: the ack protocol has one epoch and one pin generation.
-// Published under the translator lock; the waits poll it without that lock.
-typedef struct {
-    bool active, poisoned;
-    int view;
-    u16 old_gen, new_gen;
-    u32 n;
-    u32 chunks[P1_CHUNKS];
-    EngineCtx *self;
-    u64 phase1, phase2;
-} P0SpillFlight;
-static P0SpillFlight p0_flight;
-static u64 p0_spill_epoch_serial;
+#define PCMAP_ENTRIES_1 (PCMAP_BYTES_1 / sizeof(PcMap))
+static u32 pc_map_used[2] = {0, (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)};
+static u32 *cc_cursor[2];
+static u32 *island_cursor[3]; // 0 = Part 0 bank A (OFF_STUBS), 1 = Part 0 bank B (OFF_STUBS_0B), 2 = Part 1 (OFF_STUBS2)
+static u32 shared_hash_used;
 int cur_part;
 static EngineCtx *ctx_ptr;
 static void code_published(void);
-static void clear_code(u32 *from, u32 *to);
-static void hash_empty(int view);
-static u32 hash_slots_used[MAX_VIEWS];
-static void p0_flight_cancel(void);
-static void spill_set_active(u32 active);
+
+static inline int cc_bank(const u32 *p) {
+    u32 w = (u32)(p - cc_base);
+    if (w >= CC_PART2_WORD)
+        return 2;
+    return w >= CC0_HALF_WORD ? 1 : 0;
+}
+
+static inline u64 bank_stubs_off(int bank) {
+    return bank == 0 ? OFF_STUBS : (bank == 1 ? OFF_STUBS_0B : OFF_STUBS2);
+}
+
+u64 tr_stub_delta(void) {
+    return bank_stubs_off(cc_bank(tr_cc)) - OFF_STUBS;
+}
+
+static inline void cc_skip_stubs(int part) {
+    if (part == 0) {
+        u32 *s0_lo = cc_base + (OFF_STUBS - OFF_CC) / 4;
+        u32 *s0_hi = s0_lo + STUBS_BYTES / 4;
+        if (cc_cursor[0] < s0_lo && (u8 *)s0_lo - (u8 *)cc_cursor[0] < 0x40000)
+            cc_cursor[0] = s0_hi;
+        u32 *s1_lo = cc_base + (OFF_STUBS_0B - OFF_CC) / 4;
+        u32 *s1_hi = s1_lo + STUBS_BYTES / 4;
+        if (cc_cursor[0] < s1_lo && (u8 *)s1_lo - (u8 *)cc_cursor[0] < 0x40000)
+            cc_cursor[0] = s1_hi;
+    } else {
+        u32 *s_lo = cc_base + (OFF_STUBS2 - OFF_CC) / 4;
+        u32 *s_hi = s_lo + STUBS_BYTES / 4;
+        if (cc_cursor[1] < s_lo && (u8 *)s_lo - (u8 *)cc_cursor[1] < 0x40000)
+            cc_cursor[1] = s_hi;
+    }
+}
 
 typedef struct {
     u64 rip;
     u32 view;
-    u32 entry_word; // arm_off: the part 0 copy after a spill, otherwise the only copy
-    u32 old_entry_word; // arm_off of the part 1 copy after a spill, ~0u when there is none
+    u32 entry_word; // arm_off
     u64 frame[2]; // ~0 when unused
     u32 next_on_frame[2]; // block index + 1
     u32 next_on_page[2]; // block index + 1: the x86 pages it was read from, for a change to their mappings
     u32 next_in_view; // block index + 1: blocks of one view, not of a shared kernel domain
     bool dead, registered;
     // For reuse. Only a block on one frame is ever reused, so the chains here are its first ones.
-    bool on_frame, on_page, on_view, compat;
+    bool on_frame, on_page, on_view, compat, avx;
     u8 cpl;
     u16 read_off, read_bytes; // what translating it read of its frame, a copy of which is at read_copy. 0 bytes: never reused
     u32 read_copy;
     u32 first_word; // its entry word, which a kill overwrites
+    u32 island_word[2]; // cached 3-word far-branch island offset from cc_base per bank (0 = bank A/Part 1, 1 = bank B), or 0
 } HostBlock;
 static HostBlock *hblocks;
+static u32 *hblock_entry_words; // compact mirror of hblocks[i].entry_word for cache-friendly binary search
+static HostBlock *last_tr_block; // last block returned by tr_translate under translatorLock
 static u32 hblock_count[2];
 // Only domain blocks (part 0) need this sidecar: 32 bytes * BLOCKS_MAX = 16 MiB, allocated only for the prototype.
 // Bits are a superset: replacement, forgetting and view reuse may leave stale bits, never omit a published target.
 static u64 (*shared_hash_views)[MAX_VIEWS / 64];
 #define BLOCK_BASE(part) ((part) ? BLOCKS_MAX : 0)
+#define BLOCK_TABLE_PART2 ((OFF_BLOCKS2 - OFF_BLOCKS) / sizeof(BlockEntry))
 #define KEY_PART(key) (((key) & KEY_DOMAIN) ? 0 : 1)
 static u32 *frame_head; // per GPA frame: block index + 1
 // Per guest 4 KiB frame: first CR3 PFN seen executing CPL=3 code from this frame, or FRAME_SHARED_BIT
@@ -220,7 +182,7 @@ static int view_high;
 static int shared_user_key(u64 cr3, int cpl, u64 rip) {
     bool compat = tr_compat && engine_shared_compat_address(rip);
     if ((cpl != 3 && !(compat && cpl == 0)) || !ctx_ptr->shared_dir_count ||
-        (!compat && (tr_compat || rip < SHARED_USER_BASE || rip >= SHARED_USER_END - 4096)))
+        (!compat && (tr_compat || !engine_shared_user_address(rip))))
         return 0;
     u64 table = cr3 & 0x000FFFFFFFFFF000ULL;
     if (!is_ram(table))
@@ -249,6 +211,18 @@ static int shared_user_key(u64 cr3, int cpl, u64 rip) {
     for (u32 i = 0; i < ctx_ptr->shared_dir_count; i++)
         if (ctx_ptr->shared_dirs[i] == directory)
             return compat ? (int)(0xC0000000u | i) : KEY_DOMAIN | (int)((directory >> 12) & 0x3FFFFFFF);
+    if (!compat && engine_shared_user_pt_address(rip) && is_ram(directory)) {
+        e = *(u64 *)(ram_at(directory) + ((rip >> 21) & 0x1ff) * 8);
+        if ((e & 1) && !(e & 0x80)) {
+            u64 page_table = e & 0x000FFFFFFFFFF000ULL;
+            if (is_ram(page_table)) {
+                u64 pt_dir = engine_shared_user_pt_domain(rip, page_table);
+                for (u32 i = 0; i < ctx_ptr->shared_dir_count; i++)
+                    if (ctx_ptr->shared_dirs[i] == pt_dir)
+                        return (int)(0xC0000000u | i);
+            }
+        }
+    }
     return 0;
 }
 
@@ -302,14 +276,30 @@ static int block_key(int view, u64 cr3, int cpl, u64 rip, bool single) {
 }
 
 // ---- Guest memory, host's read-only view ----
+static u64 walk_cr3;
+static int walk_cpl;
 #define X_P 1ULL
 #define X_US 4ULL
 #define X_PS 0x80ULL
 #define X_NX (1ULL << 63)
 #define X_ADDR 0x000FFFFFFFFFF000ULL
 
+// Per-translation 8-entry page cache for fetch_walk (reset at every do_translate entry).
+#define FETCH_CACHE_SLOTS 8u
+static u64 fetch_cache_va[FETCH_CACHE_SLOTS];
+static u64 fetch_cache_gpa[FETCH_CACHE_SLOTS];
+static u8 fetch_cache_valid;
+static u8 fetch_cache_next;
+
 // Instruction-fetch walk. Returns false for anything that would be a fetch fault. Permission intersection as the monitor does it.
 static bool fetch_walk(u64 va, u64 *gpa) {
+    u64 va_page = va & ~0xfffULL;
+    for (u32 i = 0; i < FETCH_CACHE_SLOTS; i++) {
+        if ((fetch_cache_valid & (1u << i)) && fetch_cache_va[i] == va_page) {
+            *gpa = fetch_cache_gpa[i] | (va & 0xfffULL);
+            return true;
+        }
+    }
     u64 table = walk_cr3 & X_ADDR;
     bool user = true, nx = false;
     for (int level = 3; level >= 0; level--) {
@@ -336,7 +326,13 @@ static bool fetch_walk(u64 va, u64 *gpa) {
 ok:
     if (nx || (walk_cpl == 3 && !user))
         return false;
-    return is_ram(*gpa);
+    if (!is_ram(*gpa))
+        return false;
+    u32 slot = fetch_cache_next++ & (FETCH_CACHE_SLOTS - 1u);
+    fetch_cache_va[slot] = va_page;
+    fetch_cache_gpa[slot] = *gpa & ~0xfffULL;
+    fetch_cache_valid |= (u8)(1u << slot);
+    return true;
 }
 
 static u64 fetch_lo, fetch_hi; // all a translation has read
@@ -505,15 +501,7 @@ static void compile_inputs_finish(void) {
     *old = *in;
     old->valid = true;
 }
-
 // ---- End inert analyzed-input recurrence census ----
-
-// A translation that declines for a controlled reset must not leave an open capture. Count the attempt as
-// unavailable, so the opt-in census still pairs every begin with exactly one finish.
-static void compile_inputs_abandon(void) {
-    compile_inputs_reject(TR_CI_UNAVAILABLE);
-    compile_inputs_finish();
-}
 
 int tr_fetch(u64 va, u8 *out, int n) {
     int got = 0;
@@ -640,7 +628,6 @@ static void add_pending(u32 *site, u64 target, int kind, int form) {
     pend[pend_count].form = form;
     pend_count++;
 }
-
 bool tr_can_add_pending(void) { return pend_count < MAX_PENDING - 4; }
 void tr_add_pending(u32 *site, u64 target, int kind, int form) { add_pending(site, target, kind, form); }
 
@@ -735,6 +722,8 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             break;
         }
         case OP_JMP: {
+            if (idx + 1 < insn_total && block_insns[idx + 1].rip == in->target)
+                break; // followed same-page forward jump: falls straight into the next emitted instruction
             u32 *back = internal_target(in->target, idx);
             if (back) {
                 b_rel((int)(back - tr_cc));
@@ -821,1420 +810,40 @@ static void fix(u32 *site, int form, u32 *to) {
         *site = (*site & 0xFC000000u) | ((u32)d & 0x3ffffff);
 }
 
-// The last chunk of the pool is cut where ENGINE_CC_BYTES ends, so a test's byte budget still shrinks the cache
-// instead of rounding up to a whole MiB.
-static u32 chunk_words(u32 chunk) {
-    u64 start = (u64)chunk * CHUNK_WORDS, end = start + CHUNK_WORDS, limit = (cc_limit + 3) / 4;
-    if (end > limit)
-        end = limit;
-    return end > start ? (u32)(end - start) : 0;
-}
-
-// Room for one more block in a part 1 chunk, including the 64 KiB the block may grow into.
-static bool chunk_has_room(u32 chunk) {
-    u32 words = chunk_words(chunk);
-    return words >= P1_HEADROOM_WORDS && chunk_cursor[chunk] <= words - P1_HEADROOM_WORDS &&
-           chunk_map_used[chunk] + MAX_INSNS <= MAPS_PER_CHUNK && chunk_block_used[chunk] < BLOCKS_PER_CHUNK - 1;
-}
-
-// The first chunk of this view that can still take a block. Views keep a list, so a view never writes into
-// another view's chunk.
-static int p1_owned_chunk_with_room(u32 view) {
-    if (view >= MAX_VIEWS)
-        return -1;
-    for (u32 chunk = view_first_chunk[view]; chunk != P1_CHUNK_NONE; chunk = chunk_next[chunk])
-        if (chunk_has_room(chunk))
-            return (int)chunk;
-    return -1;
-}
-
-// A free chunk the pool may hand out. When P0-direct holds the congruent part 0 slot, handing that part 1
-// chunk out would make it unspillable, so the slot reservation withholds the chunk too. (A live SLOT_SPILL is
-// not excluded: the chunk may be reused, it just cannot be spilled again while the older part 0 copy still
-// names it, which is the pre-existing rule.)
-static bool p1_chunk_available(u32 chunk) {
-    if (chunk >= p1_chunk_count || chunk_view[chunk] != P1_CHUNK_FREE || !chunk_has_room(chunk))
-        return false;
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    return SLOT_KIND(&dir[chunk]) != SLOT_P0DIRECT;
-}
-
-// A normally allocatable free chunk that can still take a block. The emergency chunk is not one: it is the
-// pool's reservation, handed out only by a spill that has nowhere else for the view to continue.
-static bool p1_has_free_chunk(void) {
-    for (u32 chunk = 0; chunk < p1_chunk_count; chunk++)
-        if (chunk != p1_emergency && p1_chunk_available(chunk))
-            return true;
-    return false;
-}
-
-// Publishes part 1's free chunk count and the 256-bit mask of chunk-holding views onto c0 so the monitor
-// can proactively evict LRU idle/dead views before the pool fills and forces a global reset.
-static void p1_publish_pressure(void) {
-    if (!ctx_ptr)
-        return;
-    u32 free_chunks = 0;
-    for (u32 chunk = 0; chunk < p1_chunk_count; chunk++) {
-        if (chunk != p1_emergency && p1_chunk_available(chunk))
-            free_chunks++;
-    }
-    u64 mask[4] = {0, 0, 0, 0};
-    for (u32 view = 0; view < MAX_VIEWS; view++) {
-        if (view_chunk_count[view])
-            mask[view >> 6] |= 1ULL << (view & 63);
-    }
-    for (u32 w = 0; w < 4; w++)
-        __atomic_store_n(&ctx_ptr->p1_chunk_views[w], mask[w], __ATOMIC_RELEASE);
-    __atomic_store_n(&ctx_ptr->p1_free_chunks, free_chunks, __ATOMIC_RELEASE);
-}
-
-// Links a pristine free chunk to the view, at the head of its list.
-static int p1_link_chunk(u32 view, u32 chunk, u16 gen) {
-    if (view >= MAX_VIEWS || !p1_chunk_available(chunk))
-        return -1;
-    chunk_view[chunk] = (u16)view;
-    chunk_next[chunk] = view_first_chunk[view];
-    view_first_chunk[view] = (u16)chunk;
-    view_chunk_count[view]++;
-    // The generation a vCPU pins while running this chunk. It changes only when a spill moves
-    // the view to a new generation, so an old chunk and its part 0 copy stay distinguishable.
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    CodeSlot *s = &dir[CC_CHUNKS + chunk];
-    s->addr = SLOT_ADDR(OFF_BLOCKS2 + (u64)chunk * CC_CHUNK_BLOCKS * sizeof(BlockEntry),
-                        OFF_PCMAP2 + (u64)chunk * CC_CHUNK_MAPS * sizeof(PcMap));
-    __atomic_store_n(&s->meta, SLOT_META(SLOT_P1, view, gen), __ATOMIC_RELEASE);
-    p1_publish_pressure();
-    return (int)chunk;
-}
-
-static int p1_take_free_chunk(u32 view) {
-    if (view >= MAX_VIEWS)
-        return -1;
-    for (u32 chunk = 0; chunk < p1_chunk_count; chunk++) {
-        if (chunk == p1_emergency || !p1_chunk_available(chunk))
-            continue;
-        if (p1_link_chunk(view, chunk, view_gen[view]) >= 0)
-            return (int)chunk;
-    }
-    return -1;
-}
-
-// The emergency chunk is the view's post-spill continuation, so it is linked under the generation the view's new
-// code will run in, not the generation being retired.
-static int p1_take_emergency_chunk(u32 view, u16 gen) {
-    if (p1_emergency == P1_CHUNK_NONE)
-        return -1;
-    u32 chunk = p1_emergency;
-    p1_emergency = P1_CHUNK_NONE;
-    return p1_link_chunk(view, chunk, gen);
-}
-
-// A view can reach the translator with nothing left to spill: every chunk it had was already retired by an
-// earlier spill (so it is no longer in the view's write list), or it never got one. There is no copy to make,
-// but the view still needs somewhere to continue. A normally free chunk comes first, the reserved emergency is
-// the fallback. Nothing is retired here, so the chunk joins the view at its current generation.
-static int p1_take_empty_view_continuation(u32 view) {
-    if (view >= MAX_VIEWS || view_first_chunk[view] != P1_CHUNK_NONE)
-        return -1;
-    int chunk = p1_take_free_chunk(view);
-    if (chunk < 0)
-        chunk = p1_take_emergency_chunk(view, view_gen[view]);
-    return chunk;
-}
-
-// A chunk already owned by this view comes first; only then does the view take a free one.
-static int p1_pick_chunk(u32 view) {
-    int owned = p1_owned_chunk_with_room(view);
-    return owned >= 0 ? owned : p1_take_free_chunk(view);
-}
-
-static bool p1_has_room_for_view(u32 view) {
-    return p1_owned_chunk_with_room(view) >= 0 || p1_has_free_chunk();
-}
-
-// Keep the highest free chunk out of normal allocation. A one-chunk pool has nothing to hold back: its only
-// chunk is the spill's own continuation once the old generation is reclaimed.
-static void p1_reserve_emergency(void) {
-    if (p1_emergency != P1_CHUNK_NONE || p1_chunk_count < 2)
-        return;
-    for (u32 chunk = p1_chunk_count; chunk-- > 0; ) {
-        if (p1_chunk_available(chunk)) {
-            p1_emergency = (u16)chunk;
-            return;
-        }
-    }
-}
-
-// After a spill, hold one of the returned chunks back as the next emergency. Do not take the view's last way to
-// continue: it must still own a chunk with room or have another free chunk to take.
-static void p1_refill_emergency(u32 view) {
-    if (p1_emergency != P1_CHUNK_NONE || p1_chunk_count < 2)
-        return;
-    u32 pick = P1_CHUNK_NONE, free_count = 0;
-    for (u32 chunk = 0; chunk < p1_chunk_count; chunk++) {
-        if (!p1_chunk_available(chunk))
-            continue;
-        pick = chunk;
-        free_count++;
-    }
-    if (pick == P1_CHUNK_NONE || (free_count < 2 && p1_owned_chunk_with_room(view) < 0))
-        return;
-    p1_emergency = (u16)pick;
-}
-
-// Picks the view's continuation before a spill commits. A normal free chunk is preferred and left for the
-// allocator to hand out. Otherwise the view gets the emergency chunk. With neither, the reclaim of the view's
-// own chunks happens before its translation resumes, so one of those chunks is the continuation.
-static bool p1_spill_prepare_continuation(u32 view, u16 gen) {
-    if (p1_has_free_chunk())
-        return true;
-    if (p1_emergency != P1_CHUNK_NONE)
-        return p1_take_emergency_chunk(view, gen) >= 0;
-    return true;
-}
-
-// Every chunk has its own cursor, map and block counters; the block table header is the monitor's publication
-// point and must be back to zero before a new owner writes there.
-static void p1_reset_allocator(void) {
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    for (u32 chunk = 0; chunk < P1_CHUNKS; chunk++) {
-        chunk_view[chunk] = P1_CHUNK_FREE;
-        chunk_next[chunk] = P1_CHUNK_NONE;
-        chunk_cursor[chunk] = 0;
-        chunk_map_used[chunk] = 0;
-        chunk_block_used[chunk] = 0;
-        chunk_spill_words[chunk] = 0;
-        chunk_spill_table[chunk] = 0;
-        chunk_spill_maps[chunk] = 0;
-        chunk_spill_retired[chunk] = false;
-        __atomic_store_n(&((BlockChunkHeader *)P1_CHUNK_BLOCKS(chunk))->used, 0, __ATOMIC_RELEASE);
-        // A spill retires its part 1 slot; the chunk is free again, so the slot names its own table and map once more.
-        CodeSlot *s = &dir[CC_CHUNKS + chunk];
-        s->addr = SLOT_ADDR(OFF_BLOCKS2 + (u64)chunk * CC_CHUNK_BLOCKS * sizeof(BlockEntry),
-                            OFF_PCMAP2 + (u64)chunk * CC_CHUNK_MAPS * sizeof(PcMap));
-        __atomic_store_n(&s->meta, SLOT_META(SLOT_P1, 0, 0), __ATOMIC_RELEASE);
-    }
-    for (u32 view = 0; view < MAX_VIEWS; view++) {
-        view_first_chunk[view] = P1_CHUNK_NONE;
-        view_chunk_count[view] = 0;
-        view_spill_first[view] = P1_CHUNK_NONE;
-        view_spill_count[view] = 0;
-        view_gen[view] = 1; // 0 is the ordinary part 0 / unknown generation
-    }
-    p1_emergency = P1_CHUNK_NONE;
-    p1_reserve_emergency();
-    if (ctx_ptr) {
-        u32 low = (cfg.p1_proactive_evict && p1_chunk_count >= 16) ? 16u : 0u;
-        __atomic_store_n(&ctx_ptr->p1_evict_low, low, __ATOMIC_RELEASE);
-    }
-    p1_publish_pressure();
-    p0_flight.active = false;
-    p0_flight.poisoned = false;
-    p0_flight.n = 0;
-    // Every caller releases part 0 spills and P0-direct chunks before this runs (tr_flush_parked does it in
-    // that order), so the reserved metadata region is whole again and ordinary part 0 appends may use it all.
-    p0_table_top = p0_table_limit = (u32)BLOCKS_MAX;
-    p0_map_top = p0_map_limit = (u32)PCMAP_ENTRIES;
-    p0_spill_count = 0;
-}
-
-// ---- Unified code-slot directory ----
-// Every code address selects a slot in this table, whichever part holds it. The
-// monitor uses the same table, so metadata need not be found by guessing the part
-// from the address. Part 1's slices always name their own chunk tables. Part 0's
-// slices start free and become linear once a block is committed there.
-static void code_dir_init(void) {
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    memset(dir, 0, CODE_SLOTS * sizeof *dir);
-    for (u32 chunk = 0; chunk < CC_CHUNKS; chunk++) {
-        CodeSlot *s = &dir[CC_CHUNKS + chunk];
-        s->addr = SLOT_ADDR(OFF_BLOCKS2 + (u64)chunk * CC_CHUNK_BLOCKS * sizeof(BlockEntry),
-                            OFF_PCMAP2 + (u64)chunk * CC_CHUNK_MAPS * sizeof(PcMap));
-        __atomic_store_n(&s->meta, SLOT_META(SLOT_P1, 0, 0), __ATOMIC_RELEASE);
-    }
-}
-
-// Part 0 is append-only: mark every 1 MiB slice its new code reaches. A block
-// may cross a slice boundary, and so may a lookup-tail append.
-static void code_dir_mark_linear(u32 from, u32 to) {
-    if (to <= from)
-        return;
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    u32 last = code_slot_index(to - 1);
-    for (u32 i = code_slot_index(from); i <= last; i++) {
-        CodeSlot *s = &dir[i];
-        s->addr = SLOT_ADDR(OFF_BLOCKS, OFF_PCMAP);
-        __atomic_store_n(&s->meta, SLOT_META(SLOT_LINEAR, 0, 0), __ATOMIC_RELEASE);
-    }
-}
-
-// ---- Part 0 spill: one view's part 1 chunks copied to their congruent part 0 slots ----
-// Part 1 chunk i starts at CC_PART2_WORD + i*CHUNK_WORDS; the congruent part 0 slot starts at i*CHUNK_WORDS, so a
-// copied entry's arm_off only loses CC_PART2_WORD. The copied PcMaps keep their arm_word (relative to the chunk),
-// and each BlockEntry's map_off is rebased onto the slice taken from the top of the part 0 pc map. The part 0 code
-// cursor is append-only, so a spill reserves its whole 1 MiB slot by moving the cursor to the slot end. A FREE
-// directory slot proves no part 0 block was committed inside it; code_dir_mark_linear would have made it LINEAR.
-//
-// Metadata is variable sized: table entries are chunk_block_used+1 (the header plus published blocks), map entries
-// are chunk_map_used. Slices come off p0_table_top/p0_map_top, and p0_table_limit/p0_map_limit keep ordinary part 0
-// blocks below them. A prototype does not rebuild slices around a hole: freeing a non-top slice leaves its space
-// reserved until every spill is gone or the cache resets.
-#define P0_SPILL_GEN 1u
-
-static bool p0_table_room(u32 entries) {
-    return p0_table_top >= entries && p0_table_top - entries >= hblock_count[0];
-}
-
-static u32 p0_table_take(u32 entries) {
-    p0_table_top -= entries;
-    p0_table_limit = p0_table_top;
-    return p0_table_top;
-}
-
-static void p0_table_give_back(u32 base, u32 entries) {
-    if (base == p0_table_top) { // the lowest slice: ordinary part 0 may grow up to it again
-        p0_table_top = base + entries;
-        p0_table_limit = p0_table_top;
-    }
-}
-
-static bool p0_map_room(u32 entries) {
-    // Leave the same instruction-boundary headroom a normal part 0 block reserves before it emits.
-    return p0_map_top >= entries && p0_map_top - entries >= pc_map_used + MAX_INSNS;
-}
-
-static u32 p0_map_take(u32 entries) {
-    p0_map_top -= entries;
-    p0_map_limit = p0_map_top;
-    return p0_map_top;
-}
-
-static void p0_map_give_back(u32 base, u32 entries) {
-    if (base == p0_map_top) {
-        p0_map_top = base + entries;
-        p0_map_limit = p0_map_top;
-    }
-}
-
-// bl reaches +/-128 MiB. Part 0's slot range is inside CC_SIZE and OFF_STUBS is at its start, so every slot in
-// range passes today; the check keeps a layout change from silently publishing unreachable code.
-static bool p0_in_stub_reach(u32 word) {
-    i64 code = (i64)(OFF_CC / 4) + (i64)word, stubs = (i64)(OFF_STUBS / 4);
-    return (code > stubs ? code - stubs : stubs - code) < (1 << 25);
-}
-
-static void p0_limits_restore(void) {
-    p0_table_top = p0_table_limit = (u32)BLOCKS_MAX;
-    p0_map_top = p0_map_limit = (u32)PCMAP_ENTRIES;
-    p0_spill_count = 0;
-}
-
-// ---- Part 0 direct chunks: a view with no part 1 room left writes in part 0 ----
-// A view that has no writable part 1 chunk and no continuation (nothing to copy, no free chunk, no emergency)
-// cannot spill. Instead it gets one free part 0 1 MiB slot and a metadata slice of its own, published as
-// SLOT_P0DIRECT with the view as owner. A free slot below the append-only part 0 cursor is preferred; otherwise
-// the next pristine slot is reserved whole by moving the cursor past it. Either way no ordinary append can enter
-// a live slot, so its blocks are ordinary part 0 code that is also a chunk: the same registration path as a
-// part 1 chunk, but with part 0 cursors, pc maps and stubs. `tr_lookup_tail` appends outside it in ordinary part 0.
-
-static u32 p0_direct_words(u32 slot) {
-    u64 start = (u64)slot * CHUNK_WORDS, end = start + CHUNK_WORDS, limit = (cc_limit + 3) / 4;
-    if (end > limit)
-        end = limit;
-    return end > start ? (u32)(end - start) : 0;
-}
-
-// Room for one more block in a P0-direct slot, including the 64 KiB the block may grow into.
-static bool p0_direct_has_room(u32 slot) {
-    u32 words = p0_direct_words(slot);
-    return words >= P1_HEADROOM_WORDS && p0d_cursor[slot] <= words - P1_HEADROOM_WORDS &&
-           p0d_map_used[slot] + MAX_INSNS <= MAPS_PER_CHUNK && p0d_block_used[slot] < BLOCKS_PER_CHUNK - 1 &&
-           hblock_count[1] < BLOCKS_MAX - 2; // P0-direct blocks use the private (part 1) HostBlock pool
-}
-
-static bool p0_direct_room(u32 view) {
-    if (!cfg.p0_spill || view >= MAX_VIEWS)
-        return false;
-    u16 slot = view_p0_direct[view];
-    if (slot == P1_CHUNK_NONE)
-        return false;
-    CodeSlot *s = (CodeSlot *)(cfg.priv + OFF_CODE_DIR) + slot;
-    return SLOT_KIND(s) == SLOT_P0DIRECT && SLOT_OWNER_META(s->meta) == view && p0_direct_has_room(slot);
-}
-
-// A P0-direct slot and the part 1 chunk with the same index are one congruent pair. This predicate names a
-// slot that reserves nothing: its chunk is free, not the emergency continuation, and not a retired spill copy.
-// p0_direct_find_slot tries these first; the reverse rule (p1_chunk_available withholds a chunk whose slot is
-// P0DIRECT) then keeps the pair in one piece. A live chunk's slot is the finder's last resort, reported when
-// taken: that view's next spill logs the busy slot and continues in direct chunks instead of resetting.
-static bool p0_direct_slot_free(u32 slot) {
-    if (slot >= CC_CHUNKS)
-        return false;
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    if (SLOT_KIND(&dir[slot]) != SLOT_FREE)
-        return false;
-    if (slot < p1_chunk_count && chunk_view[slot] != P1_CHUNK_FREE)
-        return false;
-    return slot != p1_emergency && !chunk_spill_retired[slot];
-}
-
-// A free 1 MiB slot below the append-only part 0 cursor first (a released direct slot or spill leaves exactly
-// that), and only then the next free slot at or above the cursor, which the allocation reserves as a whole. In
-// both cases the cursor ends at or beyond the slot's end, so no ordinary part 0 append can enter a live slot.
-//
-// The middle passes require a free congruent pair, which is the reservation that keeps live part 1 chunks
-// spillable. When every free part 0 slot is congruent to a live chunk (a full part 1 pool), the last two passes
-// take the least bad one anyway: the requesting view cannot be left without code space, and the displaced view's
-// next spill reports the busy slot and falls back to a P0-direct chunk of its own (tr_spill_start/tr_spill_for).
-static int p0_direct_find_slot(u32 view) {
-    u32 cursor = (u32)(cc_cursor - cc_base);
-    static u32 steals;
-    // Six passes, cheapest reservation first: a slot outside the part 1 pool reserves nothing; then a free
-    // congruent pair (the reservation that keeps a live chunk spillable); then any free slot. Each pair is
-    // tried below the part 0 cursor before above it. The out-of-pool slots matter when ENGINE_CC_BYTES makes
-    // the pool smaller than the code directory: taking the only chunk's slot would leave part 1 unusable.
-    for (u32 pass = 0; pass < 6; pass++) {
-        bool below = (pass & 1u) == 0, out = pass < 2, pair = pass < 4;
-        for (u32 slot = 0; slot < CC_CHUNKS; slot++) {
-            u32 words = p0_direct_words(slot), start = slot * CHUNK_WORDS, end = start + words;
-            if (!words || slot == p1_emergency || (below ? end > cursor : start < cursor) ||
-                (out && slot < p1_chunk_count) ||
-                SLOT_KIND(&((CodeSlot *)(cfg.priv + OFF_CODE_DIR))[slot]) != SLOT_FREE ||
-                (pair && !p0_direct_slot_free(slot)) ||
-                !p0_in_stub_reach(start) || !p0_in_stub_reach(end - 1))
-                continue;
-            // A direct slot costs the pool its congruent chunk for the slot's whole life. Never spend the last
-            // free usable chunk: with ENGINE_CC_BYTES=300000 the only part 0 slot is the only chunk's, and
-            // reserving it would leave part 1 with nowhere to write, turning every translation into a reset.
-            if (slot < p1_chunk_count && chunk_view[slot] == P1_CHUNK_FREE) {
-                bool last = true, owned_elsewhere = false;
-                for (u32 other = 0; other < p1_chunk_count; other++) {
-                    if (other == slot)
-                        continue;
-                    if (other != p1_emergency && p1_chunk_available(other))
-                        last = false;
-                    if (chunk_view[other] != P1_CHUNK_FREE)
-                        owned_elsewhere = true;
-                }
-                // Spending the only chunk, with no live chunk left to spill and return another, would make
-                // part 1 permanently empty. Every other case has a live chunk that can free a continuation.
-                if (last && !owned_elsewhere)
-                    continue;
-            }
-            if (!pair && slot < p1_chunk_count && chunk_view[slot] != P1_CHUNK_FREE && steals++ < 5)
-                fprintf(stderr,
-                        "p0-direct: view %u takes part 0 slot %u from live chunk %u (owner %u); "
-                        "that view's next spill will report a busy congruent slot and fall back to direct\n",
-                        view, slot, slot, chunk_view[slot]);
-            return (int)slot;
-        }
-    }
-    return -1;
-}
-
-// Links a free part 0 slot to the view. The metadata slices are taken from the same reserved top region as a
-// spill's, so p0_table_limit/p0_map_limit keep ordinary part 0 appends out of them. The directory generation is
-// 0: a P0-direct chunk is never retired by a spill, and the monitor's pin must never mistake it for an old
-// part 1 generation that is waiting for acknowledgement.
-static int p0_direct_alloc(u32 view) {
-    static u32 logged[3];
-    if (view >= MAX_VIEWS)
-        return -1;
-    if (view_p0_direct[view] != P1_CHUNK_NONE && p0_direct_room(view))
-        return (int)view_p0_direct[view];
-    // A P0-direct slot reserves a whole 1 MiB code span and a metadata slice even when only part of it is
-    // written. Cap the live slots at 3/5 of the byte budget: the rest is headroom for kernel/shared code and
-    // for spills, whose congruent slots and metadata must still fit. Never fewer than one slot, so a small
-    // diagnostic cache can still exercise the handoff.
-    u64 budget_words = (cc_limit + 3) / 4;
-    u64 cap_words = budget_words * P0_DIRECT_CAP_NUM / P0_DIRECT_CAP_DEN;
-    u64 cap_slots = cap_words / CHUNK_WORDS;
-    if (cap_slots < 1)
-        cap_slots = 1;
-    if (cap_slots > CC_CHUNKS)
-        cap_slots = CC_CHUNKS;
-    u64 live = stats.p0_direct_chunks >= stats.p0_direct_released
-                   ? stats.p0_direct_chunks - stats.p0_direct_released
-                   : 0;
-    if (live >= cap_slots) {
-        if (logged[1]++ < 5)
-            fprintf(stderr, "p0-direct: view %u declined: %llu live slots at the %llu-slot cap "
-                            "(%llu of %llu part 0 words)\n",
-                    view, (unsigned long long)live, (unsigned long long)cap_slots,
-                    (unsigned long long)cap_words, (unsigned long long)budget_words);
-        stats.p0_direct_declines++;
-        return -1;
-    }
-    if (!cfg.p0_spill || hblock_count[1] >= BLOCKS_MAX - 2 || !p0_table_room(CC_CHUNK_BLOCKS) ||
-        !p0_map_room(CC_CHUNK_MAPS)) {
-        stats.p0_direct_declines++;
-        return -1;
-    }
-    int found = p0_direct_find_slot(view);
-    if (found < 0) {
-        stats.p0_direct_declines++;
-        return -1;
-    }
-    u32 slot = (u32)found, words = p0_direct_words(slot), start = slot * CHUNK_WORDS, end = start + words;
-    // Do not advance the linear cc_cursor past a high-numbered slot: linear part 0 code skips over live
-    // P0-direct/spill slices via p0_linear_find() instead of leaving empty holes behind the cursor.
-    clear_code(cc_base + start, cc_base + end);
-    u32 table_base = p0_table_take(CC_CHUNK_BLOCKS), map_base = p0_map_take(CC_CHUNK_MAPS);
-    BlockEntry *t = block_table + table_base;
-    memset(t, 0, (size_t)CC_CHUNK_BLOCKS * sizeof *t);
-    memset(pc_map + map_base, 0, (size_t)CC_CHUNK_MAPS * sizeof *pc_map);
-    p0d_table_base[slot] = table_base;
-    p0d_map_base[slot] = map_base;
-    p0d_cursor[slot] = p0d_map_used[slot] = p0d_block_used[slot] = 0;
-    CodeSlot *s = (CodeSlot *)(cfg.priv + OFF_CODE_DIR) + slot;
-    s->addr = SLOT_ADDR(OFF_BLOCKS + (u64)table_base * sizeof(BlockEntry), OFF_PCMAP + (u64)map_base * sizeof(PcMap));
-    __atomic_store_n(&s->meta, SLOT_META(SLOT_P0DIRECT, view, 0), __ATOMIC_RELEASE);
-    view_p0_direct[view] = (u16)slot;
-    p0_spill_count++;
-    stats.p0_direct_chunks++;
-    if (logged[0]++ < 5)
-        fprintf(stderr, "p0-direct: view %u writes part 0 slot %u without a part 1 chunk\n", view, slot);
-    return (int)slot;
-}
-
-// Frees one P0-direct slot: its code, its metadata slices and the directory entry. Called when the view is
-// dropped (its blocks are already dead) and by the bulk release before a flush. The spill release paths never
-// touch it: they only own SLOT_SPILL.
-static void p0_direct_release(u32 view, u32 slot) {
-    CodeSlot *s = (CodeSlot *)(cfg.priv + OFF_CODE_DIR) + slot;
-    if (SLOT_KIND(s) != SLOT_P0DIRECT || SLOT_OWNER_META(s->meta) != view)
-        return;
-    u32 table_base = p0d_table_base[slot], map_base = p0d_map_base[slot];
-    clear_code(cc_base + (u64)slot * CHUNK_WORDS, cc_base + (u64)slot * CHUNK_WORDS + p0d_cursor[slot]);
-    memset(block_table + table_base, 0, (size_t)CC_CHUNK_BLOCKS * sizeof(BlockEntry));
-    memset(pc_map + map_base, 0, (size_t)CC_CHUNK_MAPS * sizeof(PcMap));
-    p0_table_give_back(table_base, CC_CHUNK_BLOCKS);
-    p0_map_give_back(map_base, CC_CHUNK_MAPS);
-    p0d_table_base[slot] = p0d_map_base[slot] = 0;
-    p0d_cursor[slot] = p0d_map_used[slot] = p0d_block_used[slot] = 0;
-    s->addr = 0;
-    __atomic_store_n(&s->meta, SLOT_META(SLOT_FREE, 0, 0), __ATOMIC_RELEASE);
-    if (view < MAX_VIEWS && view_p0_direct[view] == (u16)slot)
-        view_p0_direct[view] = P1_CHUNK_NONE;
-    stats.p0_direct_released++;
-    if (p0_spill_count)
-        p0_spill_count--;
-    if (!p0_spill_count)
-        p0_limits_restore();
-}
-
-static void p0_direct_release_view(u32 view) {
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    if (view < MAX_VIEWS)
-        view_p0_direct[view] = P1_CHUNK_NONE;
-    for (u32 slot = 0; slot < CC_CHUNKS; slot++)
-        if (SLOT_KIND(&dir[slot]) == SLOT_P0DIRECT && SLOT_OWNER_META(dir[slot].meta) == view)
-            p0_direct_release(view, slot);
-}
-
-// Every flush drops the private generation, and P0-direct blocks live in the private HostBlock pool: release
-// their slots before p1_reset_allocator recycles that pool. The blocks are unreachable already (the flush
-// emptied every map and hash with the vCPUs out of the cache).
-static void p0_direct_release_all(void) {
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    for (u32 slot = 0; slot < CC_CHUNKS; slot++)
-        if (SLOT_KIND(&dir[slot]) == SLOT_P0DIRECT)
-            p0_direct_release(SLOT_OWNER_META(dir[slot].meta), slot);
-    for (u32 view = 0; view < MAX_VIEWS; view++)
-        view_p0_direct[view] = P1_CHUNK_NONE;
-}
-
-// Full reset (or init): reset the region bookkeeping without per-slot frees. A private reset releases its
-// P0-direct slots through p0_direct_release_all, which frees their slices one by one; tr_flush_parked calls
-// this bulk form only when the whole directory is about to be reinitialized.
-static void p0_meta_reset(void) {
-    p0_limits_restore();
-    for (u32 view = 0; view < MAX_VIEWS; view++)
-        view_p0_direct[view] = P1_CHUNK_NONE;
-    memset(p0d_cursor, 0, sizeof p0d_cursor);
-    memset(p0d_map_used, 0, sizeof p0d_map_used);
-    memset(p0d_block_used, 0, sizeof p0d_block_used);
-    memset(p0d_table_base, 0, sizeof p0d_table_base);
-    memset(p0d_map_base, 0, sizeof p0d_map_base);
-}
-
-// Moves a chunk out of the view's write list, into the list the view must not write again.
-static void p1_move_chunk_to_spill(u32 view, u32 chunk) {
-    u16 *link = &view_first_chunk[view];
-    while (*link != P1_CHUNK_NONE && *link != (u16)chunk)
-        link = &chunk_next[*link];
-    if (*link == (u16)chunk) {
-        *link = chunk_next[chunk];
-        if (view_chunk_count[view])
-            view_chunk_count[view]--;
-    }
-    chunk_next[chunk] = view_spill_first[view];
-    view_spill_first[view] = (u16)chunk;
-    view_spill_count[view]++;
-    p1_publish_pressure();
-}
-
-// Everything about one chunk's spill that can be decided before any byte moves. --table/--map are the slice sizes.
-// why, when given, is the P0_FIT_* reason for a refusal (P0_FIT_OK on success).
-static bool p0_spill_fits(u32 view, u32 chunk, u32 *table, u32 *map, int *why) {
-#define P0_FIT_FAIL(reason) do { if (why) *why = (reason); return false; } while (0)
-    if (chunk >= p1_chunk_count || chunk_view[chunk] != (u16)view)
-        P0_FIT_FAIL(P0_FIT_CHUNK_OWNER);
-    u32 words = chunk_cursor[chunk], blocks = chunk_block_used[chunk], maps = chunk_map_used[chunk];
-    u32 start = chunk * CHUNK_WORDS, end = start + CHUNK_WORDS;
-    if (!words || !blocks || !maps || words > chunk_words(chunk))
-        P0_FIT_FAIL(P0_FIT_CHUNK_EMPTY);
-    if (blocks > BLOCKS_PER_CHUNK - 1 || maps > MAPS_PER_CHUNK)
-        P0_FIT_FAIL(P0_FIT_CHUNK_GEOMETRY);
-    if (end > (u32)CC_PART2_WORD)
-        P0_FIT_FAIL(P0_FIT_SLOT_PAST_PART0);
-    if ((u64)end * 4 > cc_limit)
-        P0_FIT_FAIL(P0_FIT_OVER_CC_LIMIT);
-    CodeSlot *slot = &((CodeSlot *)(cfg.priv + OFF_CODE_DIR))[chunk];
-    if (SLOT_KIND(slot) != SLOT_FREE)
-        P0_FIT_FAIL(P0_FIT_SLOT_BUSY);
-    if (!p0_in_stub_reach(start) || !p0_in_stub_reach(end - 1))
-        P0_FIT_FAIL(P0_FIT_STUB_REACH);
-    BlockEntry *src = P1_CHUNK_BLOCKS(chunk);
-    u32 chunk_base = (u32)CC_PART2_WORD + chunk * CHUNK_WORDS;
-    u32 old_map_base = P1_CHUNK_MAP_INDEX(chunk);
-    for (u32 i = 0; i < blocks; i++) { // this also keeps a malformed chunk from publishing a partial slice
-        if (src[1 + i].arm_off < chunk_base || src[1 + i].arm_off + src[1 + i].arm_words > chunk_base + CHUNK_WORDS ||
-            src[1 + i].map_off < old_map_base || src[1 + i].map_off - old_map_base + src[1 + i].map_count > maps)
-            P0_FIT_FAIL(P0_FIT_ENTRY_RANGE);
-    }
-    if (why)
-        *why = P0_FIT_OK;
-    *table = blocks + 1;
-    *map = maps;
-    return true;
-#undef P0_FIT_FAIL
-}
-
-// Copies one published part 1 chunk to its congruent part 0 slot. Nothing is published until the whole copy is
-// ready: the slice's used count, then the directory slot, then code_published. The old part 1 entry word is kept
-// in HostBlock.old_entry_word so kill and reuse can poison and revive both copies. old_gen is the generation of
-// the part 1 chunk being retired; new_gen is the generation of the part 0 copy and of the view's next chunks.
-static bool p0_spill_chunk(u32 view, u32 chunk, u16 old_gen, u16 new_gen) {
-    u32 table_entries, maps;
-    if (!p0_spill_fits(view, chunk, &table_entries, &maps, NULL) || !p0_table_room(table_entries) || !p0_map_room(maps))
-        return false;
-    u32 words = chunk_cursor[chunk], blocks = chunk_block_used[chunk];
-    u32 start = chunk * CHUNK_WORDS;
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    CodeSlot *slot = &dir[chunk];
-    // Do not jump cc_cursor to the end of a high-numbered congruent slot: linear part 0 appends skip over
-    // SLOT_SPILL slices via p0_linear_find() without stranding empty holes behind cc_cursor.
-    u32 table_base = p0_table_take(table_entries), map_base = p0_map_take(maps);
-    BlockEntry *dst = block_table + table_base;
-    BlockEntry *src = P1_CHUNK_BLOCKS(chunk);
-    u32 old_map_base = P1_CHUNK_MAP_INDEX(chunk);
-    memset(dst, 0, (size_t)table_entries * sizeof *dst);
-    for (u32 i = 0; i < blocks; i++) {
-        dst[1 + i] = src[1 + i];
-        dst[1 + i].arm_off -= (u32)CC_PART2_WORD;
-        dst[1 + i].map_off = map_base + (src[1 + i].map_off - old_map_base);
-    }
-    memcpy(pc_map + map_base, pc_map + old_map_base, (size_t)maps * sizeof *pc_map);
-    const u32 *srcc = P1_CHUNK_CC(chunk);
-    u32 *dstc = cc_base + start;
-    // Byte-for-byte: the part 0 stubs are congruent with the part 1 stubs (both regions are CC_PART2_WORD apart),
-    // so a relative branch keeps its immediate and still lands on its stub or on another chunk of the same view.
-    memcpy(dstc, srcc, (size_t)words * 4);
-    sys_icache_invalidate(dstc, (size_t)words * 4);
-    // Part 1 stays executable until both ack phases pass: a vCPU still inside the old copy, or a lookup that has
-    // not yet seen the view's cleared table, may still reach it. Only new entries and the HostBlock's canonical
-    // address move to part 0 now.
-    for (u32 i = 0; i < blocks; i++) {
-        HostBlock *hb = &hblocks[src[1 + i].hb_index];
-        hb->old_entry_word = src[1 + i].arm_off;
-        // A live entry may have been patched by a lookup tail. The copy holds the current word; a dead block's
-        // entry is WORD_DEAD, so first_word keeps the live word that reuse will restore to both copies.
-        if (!hb->dead)
-            hb->first_word = dstc[dst[1 + i].arm_off - start];
-        hb->entry_word = dst[1 + i].arm_off;
-    }
-    __atomic_store_n(&((BlockChunkHeader *)dst)->used, blocks, __ATOMIC_RELEASE);
+static u32 *get_or_alloc_island(int bank, HostBlock *to, u64 arm) {
+    int slot = bank == 1 ? 1 : 0;
+    if (to && to->island_word[slot])
+        return cc_base + to->island_word[slot];
+    u32 *isl_end = cc_base + (bank_stubs_off(bank) + STUBS_BYTES - OFF_CC) / 4;
+    if (island_cursor[bank] + 3 > isl_end)
+        return NULL;
+    u32 *isl = island_cursor[bank];
+    u64 isl_va = tr_cc_va(isl);
+    i64 page_delta = (i64)((arm & ~0xfffULL) - (isl_va & ~0xfffULL)) >> 12;
+    if (page_delta < -(1 << 20) || page_delta >= (1 << 20))
+        return NULL;
+    u32 imm = (u32)page_delta;
+    isl[0] = 0x90000000u | ((imm & 3u) << 29) | (((imm >> 2) & 0x7ffffu) << 5) | S0; // adrp x16, arm_page
+    isl[1] = (1u << 31) | (0x11u << 24) | ((u32)(arm & 0xfffu) << 10) | (S0 << 5) | S0; // add x16, x16, #off
+    isl[2] = 0xD61F0000u | (S0 << 5); // br x16
+    island_cursor[bank] = isl + 3;
+    sys_icache_invalidate(isl, 12);
     code_published();
-    slot->addr = SLOT_ADDR(OFF_BLOCKS + (u64)table_base * sizeof(BlockEntry), OFF_PCMAP + (u64)map_base * sizeof(PcMap));
-    __atomic_store_n(&slot->meta, SLOT_META(SLOT_SPILL, view, new_gen), __ATOMIC_RELEASE);
-    CodeSlot *p1 = &dir[CC_CHUNKS + chunk];
-    __atomic_store_n(&p1->meta, SLOT_META(SLOT_RETIRED, view, old_gen), __ATOMIC_RELEASE);
-    p1_move_chunk_to_spill(view, chunk);
-    // The part 0 slice outlives the part 1 chunk once the ack protocol lets the chunk be reused. Keep its
-    // geometry here; chunk_cursor/chunk_map_used then belong to whichever view writes that chunk next.
-    chunk_spill_words[chunk] = words;
-    chunk_spill_table[chunk] = table_entries;
-    chunk_spill_maps[chunk] = maps;
-    chunk_spill_retired[chunk] = true;
-    p0_spill_count++;
-    stats.spill_chunks++;
-    stats.spill_bytes += (u64)words * 4;
-    return true;
-}
-
-// The part 1 copy is about to become unreachable: a later kill or reuse must no longer poison it.
-static void p0_spill_forget_blocks(u32 chunk) {
-    BlockEntry *t = P1_CHUNK_BLOCKS(chunk);
-    u32 used = block_slice_used(t);
-    for (u32 i = 0; i < used; i++) {
-        u32 hb = t[1 + i].hb_index;
-        if (hb < BLOCKS_MAX * 2 && hblocks[hb].old_entry_word == t[1 + i].arm_off)
-            hblocks[hb].old_entry_word = ~0u;
-    }
-}
-
-// A retired part 1 chunk has served its purpose: once the host has acknowledged the poisoned
-// generation, no vCPU may enter its old code again. Clear it, unlink it from the view's spill
-// list, and return it to the free pool. The congruent part 0 copy and its metadata stay live.
-static void p0_spill_retired_clear(u32 view, u32 chunk) {
-    if (!chunk_spill_retired[chunk])
-        return;
-    p0_spill_forget_blocks(chunk);
-    clear_code(P1_CHUNK_CC(chunk), P1_CHUNK_CC(chunk) + chunk_cursor[chunk]);
-    u16 *link = &view_spill_first[view];
-    while (*link != P1_CHUNK_NONE && *link != (u16)chunk)
-        link = &chunk_next[*link];
-    if (*link == (u16)chunk) {
-        *link = chunk_next[chunk];
-        if (view_spill_count[view])
-            view_spill_count[view]--;
-    }
-    chunk_cursor[chunk] = 0;
-    chunk_map_used[chunk] = 0;
-    chunk_block_used[chunk] = 0;
-    __atomic_store_n(&((BlockChunkHeader *)P1_CHUNK_BLOCKS(chunk))->used, 0, __ATOMIC_RELEASE);
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    CodeSlot *p1 = &dir[CC_CHUNKS + chunk];
-    p1->addr = SLOT_ADDR(OFF_BLOCKS2 + (u64)chunk * CC_CHUNK_BLOCKS * sizeof(BlockEntry),
-                         OFF_PCMAP2 + (u64)chunk * CC_CHUNK_MAPS * sizeof(PcMap));
-    __atomic_store_n(&p1->meta, SLOT_META(SLOT_P1, 0, 0), __ATOMIC_RELEASE);
-    chunk_view[chunk] = P1_CHUNK_FREE;
-    chunk_next[chunk] = P1_CHUNK_NONE;
-    chunk_spill_retired[chunk] = false;
-    p1_publish_pressure();
-}
-
-// Frees one spill: its part 0 code and metadata slice, the directory slot, and a part 1 chunk that is still
-// retired. A chunk already reclaimed belongs to whichever view writes it now and is left alone. The view's
-// blocks are dead when this runs from tr_view_drop, and gone when it runs from the flush.
-static void p0_spill_release(u32 view, u32 chunk) {
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    CodeSlot *slot = &dir[chunk];
-    if (SLOT_KIND(slot) != SLOT_SPILL || SLOT_OWNER_META(slot->meta) != view)
-        return;
-    u32 table_off = SLOT_TABLE_OFF(slot), map_off = SLOT_MAP_OFF(slot);
-    BlockEntry *t = (BlockEntry *)(cfg.priv + table_off);
-    u32 entries = chunk_spill_table[chunk];
-    if (!entries)
-        entries = block_slice_used(t) + 1; // a slot published before its geometry was recorded
-    u32 table_base = (u32)((table_off - OFF_BLOCKS) / sizeof(BlockEntry));
-    u32 map_base = (u32)((map_off - OFF_PCMAP) / sizeof(PcMap));
-    u32 maps = chunk_spill_maps[chunk] <= MAPS_PER_CHUNK ? chunk_spill_maps[chunk] : MAPS_PER_CHUNK;
-    if (chunk_spill_retired[chunk] && chunk_view[chunk] == (u16)view)
-        p0_spill_retired_clear(view, chunk);
-    clear_code(cc_base + (u64)chunk * CHUNK_WORDS, cc_base + (u64)chunk * CHUNK_WORDS + chunk_spill_words[chunk]);
-    memset(t, 0, (size_t)entries * sizeof *t);
-    if (maps)
-        memset(pc_map + map_base, 0, (size_t)maps * sizeof *pc_map);
-    p0_table_give_back(table_base, entries);
-    p0_map_give_back(map_base, maps);
-    slot->addr = 0;
-    __atomic_store_n(&slot->meta, SLOT_META(SLOT_FREE, 0, 0), __ATOMIC_RELEASE);
-    chunk_spill_words[chunk] = 0;
-    chunk_spill_table[chunk] = 0;
-    chunk_spill_maps[chunk] = 0;
-    stats.spill_released++;
-    if (p0_spill_count)
-        p0_spill_count--;
-    if (!p0_spill_count)
-        p0_limits_restore();
-}
-
-// A private cache reset keeps part 0, so every part 1 spill in it must go too: its owners are about to be gone.
-static void p0_spill_release_all(void) {
-    p0_flight_cancel();
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    for (u32 chunk = 0; chunk < p1_chunk_count; chunk++) {
-        CodeSlot *slot = &dir[chunk];
-        if (SLOT_KIND(slot) == SLOT_SPILL)
-            p0_spill_release(SLOT_OWNER_META(slot->meta), chunk);
-    }
-}
-
-// All of the view's chunks, validated before any byte moves. All of them: direct links between blocks of one
-// view cross chunks, and moving only some would leave those branches pointing at the part 1 copies while their
-// origins moved to part 0. Every chunk moves by the same constant instead. The continuation chunk is decided by
-// p1_spill_prepare_continuation, and the aggregate metadata must fit.
-static bool p0_spill_collect(u32 view, u32 *chunks, u32 *n_out, u32 *table_total, u32 *map_total) {
-    // One line per refusal reason, at most five times each: this runs on every translation while the cache is
-    // full, and an unthrottled line would bury the OOBE log it exists to explain.
-    static u32 logged[P0_FIT_REASON_COUNT], room_logged, overflow_logged, list_logged;
-    static const char *const reasons[P0_FIT_REASON_COUNT] = {
-        "ok",
-        "chunk is not owned by the view",
-        "chunk has no published code, table or pc map",
-        "chunk counters are past its own slice",
-        "congruent part 0 slot is busy",
-        "slot ends past the part 0 code limit",
-        "slot ends past the code cache budget",
-        "slot is out of part 0 stub reach",
-        "published entry points outside its chunk",
-    };
-    u32 n = 0, tables = 0, maps_total = 0;
-    for (u32 chunk = view_first_chunk[view]; chunk != P1_CHUNK_NONE; chunk = chunk_next[chunk]) {
-        if (n >= P1_CHUNKS || chunk >= p1_chunk_count) {
-            if (list_logged++ < 5)
-                fprintf(stderr, "p0-spill: view %u collect failed: chunk list leaves the %u-chunk pool at chunk %u\n",
-                        view, p1_chunk_count, chunk);
-            stats.spill_failures++;
-            return false;
-        }
-        CodeSlot *slot = &((CodeSlot *)(cfg.priv + OFF_CODE_DIR))[chunk];
-        u32 table = 0, map = 0;
-        int why = P0_FIT_OK;
-        if (!p0_spill_fits(view, chunk, &table, &map, &why)) {
-            if (why > P0_FIT_OK && why < P0_FIT_REASON_COUNT && logged[why]++ < 5)
-                fprintf(stderr,
-                        "p0-spill: view %u collect: chunk %u refused: %s "
-                        "(slot %u kind %u owner %u; chunk cursor %u/%u blocks %u/%u maps %u/%u; "
-                        "part 0 cursor %u end %u budget words %llu)\n",
-                        view, chunk, reasons[why], chunk, SLOT_KIND(slot), SLOT_OWNER_META(slot->meta),
-                        chunk_cursor[chunk], chunk_words(chunk), chunk_block_used[chunk], BLOCKS_PER_CHUNK - 1,
-                        chunk_map_used[chunk], MAPS_PER_CHUNK, (u32)(cc_cursor - cc_base),
-                        chunk * CHUNK_WORDS + CHUNK_WORDS,
-                        (unsigned long long)(cc_limit / 4 + (cc_limit & 3 ? 1 : 0)));
-            stats.spill_failures++;
-            return false; // all or nothing: no chunk has moved yet
-        }
-        if (tables > (u32)BLOCKS_MAX - table || maps_total > (u32)PCMAP_ENTRIES - map) {
-            if (overflow_logged++ < 5)
-                fprintf(stderr,
-                        "p0-spill: view %u collect: chunk %u metadata overflows the table or pc map "
-                        "(have table %u map %u, chunk needs %u + %u)\n",
-                        view, chunk, tables, maps_total, table, map);
-            stats.spill_failures++;
-            return false;
-        }
-        tables += table;
-        maps_total += map;
-        chunks[n++] = chunk;
-    }
-    if (!n)
-        return false;
-    if (!p0_table_room(tables) || !p0_map_room(maps_total)) {
-        if (room_logged++ < 5)
-            fprintf(stderr,
-                    "p0-spill: view %u collect failed: %u chunks need table %u and map %u, "
-                    "room table %u (limit %u, normal %u) map %u (limit %u, normal %u+%u)\n",
-                    view, n, tables, maps_total, p0_table_top, p0_table_limit, hblock_count[0], p0_map_top,
-                    p0_map_limit, pc_map_used, MAX_INSNS);
-        stats.spill_failures++;
-        return false;
-    }
-    *n_out = n;
-    *table_total = tables;
-    *map_total = maps_total;
-    return true;
-}
-
-// The single-vCPU path: no other vCPU can still run the old copy, so the spill is reclaimed in the caller's
-// thread. Multiple vCPUs go through tr_spill_start, which waits for generations before doing the same.
-static bool tr_spill_for(int view) {
-    if (!cfg.p0_spill || view < 0 || view >= MAX_VIEWS || !ctx_ptr || ctx_ptr->vcpu_count != 1)
-        return false;
-    if (p1_owned_chunk_with_room((u32)view) >= 0)
-        return false; // this view can still write; a spill now would only copy for no reason
-    u32 chunks[P1_CHUNKS], n = 0, table_total = 0, map_total = 0;
-    if (!p0_spill_collect((u32)view, chunks, &n, &table_total, &map_total)) {
-        // Same empty-view handoff as tr_spill_start: with nothing to copy, a continuation chunk is the spill.
-        if (p1_take_empty_view_continuation((u32)view) >= 0)
-            return true;
-        // The generation cannot move: a congruent part 0 slot is busy, the metadata will not fit, or the pool is
-        // out of part 1 chunks. The view's new translations continue in a part 0 direct slot rather than taking
-        // the caller's global reset. With no such slot either, decline.
-        return p0_direct_alloc((u32)view) >= 0;
-    }
-    u16 old_gen = view_gen[view], new_gen = (u16)(old_gen + 1);
-    if (!new_gen)
-        new_gen = 2;
-    if (!p1_spill_prepare_continuation((u32)view, new_gen)) {
-        stats.spill_failures++;
-        return false;
-    }
-    // p0_spill_fits validated every slot and slice size above, and the aggregate room checks cover the whole
-    // view, so no chunk here can fail after the first has moved.
-    for (u32 i = 0; i < n; i++) {
-        if (!p0_spill_chunk((u32)view, chunks[i], old_gen, new_gen)) {
-            stats.spill_failures++;
-            return false;
-        }
-    }
-    view_gen[view] = new_gen;
-    // No other vCPU can be inside the old copy while this thread holds the translator lock. Clear the view's
-    // lookups and return the retired chunks at once; the part 0 copies stay canonical.
-    hash_empty(view);
-    hash_slots_used[view] = 0;
-    stats.hash_forgets++;
-    for (u32 i = 0; i < n; i++)
-        p0_spill_retired_clear((u32)view, chunks[i]);
-    ctx_ptr->tr_flushed = 1;
-    stats.spill_reclaimed += n;
-    p1_refill_emergency((u32)view);
-    return true;
-}
-
-// Frees a dropped view's chunks. Its blocks are already dead, so no published lookup can reach this code; it is
-// zeroed (UDF) before the chunk returns to the free list, exactly as a reset would.
-static void p1_release_view_chunks(u32 view) {
-    if (view >= MAX_VIEWS)
-        return;
-    // A view reused while one of its spills is waiting for acks: the caller is about to clear every chunk,
-    // so the waiter must not later reclaim or clear anything again.
-    if (__atomic_load_n(&p0_flight.active, __ATOMIC_ACQUIRE) && p0_flight.view == (int)view)
-        p0_flight_cancel();
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    // The part 0 copies first: clearing a chunk's part 1 code below does not touch them, but their directory slots
-    // and metadata slices belong to this view and must not outlive it. Scan the directory, not just the retired
-    // list: a chunk reclaimed by the ack protocol is already free and gone from that list, while its part 0 copy
-    // stays live until exactly this point.
-    for (u32 chunk = 0; chunk < p1_chunk_count; chunk++) {
-        CodeSlot *slot = &dir[chunk];
-        if (SLOT_KIND(slot) == SLOT_SPILL && SLOT_OWNER_META(slot->meta) == view)
-            p0_spill_release(view, chunk);
-    }
-    view_spill_first[view] = P1_CHUNK_NONE;
-    view_spill_count[view] = 0;
-    // A part 0 direct chunk is ordinary part 0 code the view writes in place, not a copy of a part 1 chunk.
-    // It has no chunk list of its own, so scan the directory (the slot may no longer be the current one).
-    p0_direct_release_view(view);
-    for (u32 chunk = view_first_chunk[view]; chunk != P1_CHUNK_NONE; ) {
-        u32 next = chunk_next[chunk];
-        clear_code(P1_CHUNK_CC(chunk), P1_CHUNK_CC(chunk) + chunk_cursor[chunk]);
-        chunk_cursor[chunk] = 0;
-        chunk_map_used[chunk] = 0;
-        chunk_block_used[chunk] = 0;
-        __atomic_store_n(&((BlockChunkHeader *)P1_CHUNK_BLOCKS(chunk))->used, 0, __ATOMIC_RELEASE);
-        CodeSlot *s = &dir[CC_CHUNKS + chunk];
-        s->addr = SLOT_ADDR(OFF_BLOCKS2 + (u64)chunk * CC_CHUNK_BLOCKS * sizeof(BlockEntry),
-                            OFF_PCMAP2 + (u64)chunk * CC_CHUNK_MAPS * sizeof(PcMap));
-        __atomic_store_n(&s->meta, SLOT_META(SLOT_P1, 0, 0), __ATOMIC_RELEASE);
-        chunk_view[chunk] = P1_CHUNK_FREE;
-        chunk_next[chunk] = P1_CHUNK_NONE;
-        chunk = next;
-    }
-    view_first_chunk[view] = P1_CHUNK_NONE;
-    view_chunk_count[view] = 0;
-    p1_reserve_emergency(); // the drop may have returned the chunk the emergency reservation was using
-    p1_publish_pressure();
-}
-
-// Finds the earliest monotonic word offset >= `from` in part 0 where `need` contiguous words fit inside
-// SLOT_FREE or SLOT_LINEAR slices (skipping any SLOT_SPILL / SLOT_P0DIRECT slices in between). Keeps
-// block_table[0..hblock_count[0]-1] strictly sorted by arm_off without letting a high spill slot jump cc_cursor.
-static bool p0_linear_find(u32 from, u32 need, u32 *out) {
-    u64 budget_words = cc_limit / 4;
-    if (need > budget_words)
-        return false;
-    CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-    u64 w = from;
-    while (w + need <= budget_words) {
-        u32 s0 = code_slot_index((u32)w);
-        u32 s1 = code_slot_index((u32)(w + need - 1));
-        bool ok = true;
-        for (u32 s = s0; s <= s1; s++) {
-            u32 k = SLOT_KIND(&dir[s]);
-            if (k != SLOT_FREE && k != SLOT_LINEAR) {
-                w = (u64)(s + 1) * CHUNK_WORDS;
-                ok = false;
-                break;
-            }
-        }
-        if (ok) {
-            if (out)
-                *out = (u32)w;
-            return true;
-        }
-    }
-    return false;
-}
-
-// Whether any chunk in the normal pool can still take a block. The reserved emergency chunk does not count:
-// only a spill may hand it out, so part 1 stays "full" until the spill path takes it.
-static bool p1_any_chunk_has_room(void) {
-    for (u32 chunk = 0; chunk < p1_chunk_count; chunk++)
-        if (chunk != p1_emergency && p1_chunk_available(chunk))
-            return true;
-    return false;
+    if (to)
+        to->island_word[slot] = (u32)(isl - cc_base);
+    return isl;
 }
 
 static bool part_full(int part) {
-    if (part)
-        return hblock_count[1] >= BLOCKS_MAX - 2 || !p1_any_chunk_has_room();
-    // Part 0's ordinary table and map stop below any slices reserved by a spill, and linear appends must
-    // still have a contiguous span across FREE/LINEAR slots (256 KiB normally; P1_HEADROOM_WORDS in tiny fixtures).
-    u32 need = cc_limit > 0x40000u ? (0x40000u / 4u) : P1_HEADROOM_WORDS;
-    return !p0_linear_find((u32)(cc_cursor - cc_base), need, NULL) ||
-           hblock_count[0] >= p0_table_limit ||
-           hblock_count[0] >= BLOCKS_MAX - 2 || pc_map_used + MAX_INSNS >= p0_map_limit;
+    u32 *start = cc_base + part * CC_PART2_WORD;
+    u32 first_map = part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
+    u32 max_blocks = (u32)(part ? BLOCKS_MAX_1 : BLOCKS_MAX);
+    u32 max_pcmap = (u32)(part ? PCMAP_ENTRIES_1 : PCMAP_ENTRIES);
+    return (u8 *)cc_cursor[part] - (u8 *)start > (long)(cc_limit[part] - 0x40000) || hblock_count[part] >= max_blocks - 2 ||
+           pc_map_used[part] + MAX_INSNS >= first_map + max_pcmap;
 }
-
-// The soft part 0 limit: the cache still has room, but not enough for another ordinary block, spill reservation
-// or P0-direct slot with the headroom the others need. A host reset here is controlled: every vCPU is out of the
-// cache, so a full reset can clear the cursor and the reserved metadata slices before anything runs out.
-static bool p0_soft_limit(void) {
-    // Only the experimental part 0 spill/P0-direct build changes part 0's consumption shape. Without it,
-    // the hard part_full test and the Engine's decline path keep the existing reset cadence.
-    if (!cfg.p0_spill)
-        return false;
-    u64 budget_words = (cc_limit + 3) / 4;
-    u64 cursor = (u64)(cc_cursor - cc_base);
-    if (cursor * P0_SOFT_DEN >= budget_words * P0_SOFT_NUM)
-        return true;
-    // Also count actual occupied part 0 slots (linear + spill + P0-direct), since spill/P0-direct no longer
-    // push cc_cursor past high-numbered slots.
-    u32 total_slots = (u32)((budget_words + CHUNK_WORDS - 1) / CHUNK_WORDS);
-    if (total_slots > CC_CHUNKS)
-        total_slots = CC_CHUNKS;
-    if (total_slots > 1) {
-        CodeSlot *dir = (CodeSlot *)(cfg.priv + OFF_CODE_DIR);
-        u32 used_slots = 0;
-        for (u32 s = 0; s < total_slots; s++) {
-            if (SLOT_KIND(&dir[s]) != SLOT_FREE)
-                used_slots++;
-        }
-        if ((u64)used_slots * P0_SOFT_DEN >= (u64)total_slots * P0_SOFT_NUM)
-            return true;
-    }
-    u64 table_free = p0_table_top > hblock_count[0] ? (u64)(p0_table_top - hblock_count[0]) : 0;
-    u64 map_used = (u64)pc_map_used + MAX_INSNS;
-    u64 map_free = p0_map_top > map_used ? (u64)(p0_map_top - map_used) : 0;
-    return table_free * P0_SOFT_META_DEN < (u64)BLOCKS_MAX * P0_SOFT_META_NUM ||
-           map_free * P0_SOFT_META_DEN < (u64)PCMAP_ENTRIES * P0_SOFT_META_NUM;
-}
-
-bool tr_needs_full_reset(void) { return part_full(0) || p0_soft_limit(); }
-
-// ---- Part 0 spill: generation pin/ack across vCPUs ----
-// Publishing a spill retires the view's part 1 chunks in place. Before their code can be cleared, every vCPU
-// must have entered the monitor since the publication and pinned a block outside the retired generation, so
-// none of them can still hold an entry into the old copy. The host waits between two epochs: E1 proves that no
-// vCPU is in the old generation, then the old entry words are poisoned and the view's lookup table is emptied;
-// E2 proves that every vCPU has passed that point before the old chunks are cleared and returned to the pool.
-// A wait that times out leaves the RETIRED chunks and the part 0 copy alone and lets the caller fall back to the
-// existing global reset. The waits never hold the translator lock.
-
-static EngineCtx *spill_ctx(u32 i) { return (EngineCtx *)(cfg.priv + OFF_CTX + (u64)i * CTX_SLOT); }
-
-static u32 spill_vcpus(void) {
-    u32 n = ctx_ptr ? ctx_ptr->vcpu_count : 1;
-    return n ? (n > MAX_VCPUS ? MAX_VCPUS : n) : 1;
-}
-
-// Every context gets a copy so a vCPU starting late sees the gate too; c0's copy is the one the monitor hook reads.
-static void spill_set_active(u32 active) {
-    for (u32 i = 0; i < MAX_VCPUS; i++)
-        __atomic_store_n(&spill_ctx(i)->spill_active, active, __ATOMIC_RELEASE);
-}
-
-static void p0_flight_cancel(void) {
-    __atomic_store_n(&p0_flight.active, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&p0_flight.poisoned, false, __ATOMIC_RELEASE);
-    p0_flight.n = 0;
-    spill_set_active(0);
-}
-
-static u64 spill_epoch_advance(void) {
-    u64 e = ++p0_spill_epoch_serial;
-    if (!e)
-        e = ++p0_spill_epoch_serial;
-    __atomic_store_n(&spill_ctx(0)->spill_epoch, e, __ATOMIC_RELEASE);
-    return e;
-}
-
-// The vCPU calling into the translator is out of the code cache: it records itself as already pinned to the
-// generation it will resume in, so a wait for "every vCPU" does not wait for a thread that is in the host.
-static void spill_ack_self(EngineCtx *self, u16 gen, u32 view, u64 epoch) {
-    if (!self)
-        self = spill_ctx(0);
-    __atomic_store_n(&self->spill_pin_gen, (u64)gen, __ATOMIC_RELAXED);
-    __atomic_store_n(&self->spill_pin_view, view, __ATOMIC_RELAXED);
-    __atomic_store_n(&self->spill_ack, epoch, __ATOMIC_RELEASE);
-}
-
-// A vCPU outside hv_vcpu_run cannot run the retired generation until the host enters it again, and the
-// host has arranged that entry to translate an x86 rip rather than resume a translated address. Two
-// parked states qualify:
-//   * out of the engine: the host run loop sees spill_gate == ENGINE_SPILL_REDIRECT before its next
-//     hv_vcpu_run and enters through mon_redirect_entry, which translates spill_resume_rip;
-//   * asleep in the monitor's HLT host wait: spill_parked says its wake path translates the rip after
-//     hlt before returning to guest code.
-// A vCPU inside hv_vcpu_run, or inside another host call that resumes its own monitor path, must
-// acknowledge from that path. Pretending it did would let reclaim clear the generation it may still
-// run, so it stays unacknowledged and the caller's timeout falls back to the global reset.
-static bool spill_preack(u32 i, u16 new_gen, u32 view, u64 epoch) {
-    EngineCtx *ctx = spill_ctx(i);
-    u32 gate = __atomic_load_n(&ctx->spill_gate, __ATOMIC_ACQUIRE);
-    if (gate == ENGINE_SPILL_IN)
-        return false;
-    if (gate == ENGINE_SPILL_OUT) {
-        if (__atomic_load_n(&ctx->spill_in_engine, __ATOMIC_ACQUIRE)) {
-            if (!__atomic_load_n(&ctx->spill_parked, __ATOMIC_ACQUIRE))
-                return false; // inside a host call that will resume its own monitor path
-        } else if (!__atomic_compare_exchange_n(&ctx->spill_gate, &gate, (u32)ENGINE_SPILL_REDIRECT, false,
-                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            return false; // it entered hv_vcpu_run between the load and the exchange
-        }
-    }
-    u64 was = __atomic_load_n(&ctx->spill_ack, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&ctx->spill_pin_gen, (u64)new_gen, __ATOMIC_RELAXED);
-    __atomic_store_n(&ctx->spill_pin_view, view, __ATOMIC_RELAXED);
-    __atomic_store_n(&ctx->spill_ack, epoch, __ATOMIC_RELEASE);
-    if (was < epoch)
-        stats.spill_preacked++; // count each vCPU once per phase, not once per wait poll
-    return true;
-}
-
-// The publisher's own vCPU is in a host call and is handled by spill_ack_self; this fills in the
-// parked ones. The pin records the new generation: the entry path this vCPU is guaranteed to take
-// translates into it. For a vCPU parked in another address space that value still only says "not
-// the retired generation", which is exactly what the wait checks.
-static void spill_preack_parked(u16 new_gen, u32 view, u64 epoch) {
-    u32 n = spill_vcpus();
-    for (u32 i = 0; i < n; i++)
-        spill_preack(i, new_gen, view, epoch);
-}
-
-// Pins and acknowledgements are stored pin-first, ack-release by the monitor; read ack-acquire here so the
-// pin values seen belong to at least that acknowledgement.
-static bool spill_all_acked(u64 epoch, u16 old_gen, u32 view) {
-    u32 n = spill_vcpus();
-    for (u32 i = 0; i < n; i++) {
-        EngineCtx *ctx = spill_ctx(i);
-        u64 ack = __atomic_load_n(&ctx->spill_ack, __ATOMIC_ACQUIRE);
-        if (ack < epoch)
-            return false;
-        u64 gen = __atomic_load_n(&ctx->spill_pin_gen, __ATOMIC_ACQUIRE);
-        u32 pin_view = __atomic_load_n(&ctx->spill_pin_view, __ATOMIC_ACQUIRE);
-        if (gen == (u64)old_gen && pin_view == view)
-            return false; // still in, or about to enter, the generation being reclaimed
-    }
-    return true;
-}
-
-static u64 spill_ms_ticks(u32 ms) {
-    mach_timebase_info_data_t tb;
-    if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer)
-        return (u64)ms * 1000000;
-    return (u64)ms * 1000000 * tb.denom / tb.numer;
-}
-
-bool tr_spill_acks_met(uint32_t phase) {
-    if (!__atomic_load_n(&p0_flight.active, __ATOMIC_ACQUIRE))
-        return false;
-    u64 epoch = phase == TR_SPILL_PHASE_POISON ? p0_flight.phase2 : p0_flight.phase1;
-    return spill_all_acked(epoch, p0_flight.old_gen, (u32)p0_flight.view);
-}
-
-int tr_spill_wait(uint32_t phase, uint32_t timeout_ms) {
-    if (!__atomic_load_n(&p0_flight.active, __ATOMIC_ACQUIRE))
-        return 0;
-    u64 epoch = phase == TR_SPILL_PHASE_POISON ? p0_flight.phase2 : p0_flight.phase1;
-    u64 deadline = mach_absolute_time() + spill_ms_ticks(timeout_ms);
-    for (;;) {
-        if (!__atomic_load_n(&p0_flight.active, __ATOMIC_ACQUIRE))
-            return 0;
-        // A vCPU that was inside hv_vcpu_run when the epoch was published can park in the HLT host
-        // wait before this wait ends. Look again on every poll: its wake path still translates first,
-        // so acknowledging it then is as safe as at publication, and the wait no longer depends on
-        // where the vCPU happened to be at the instant of publication.
-        spill_preack_parked(p0_flight.new_gen, (u32)p0_flight.view, epoch);
-        if (tr_spill_acks_met(phase))
-            return 1;
-        if (mach_absolute_time() >= deadline)
-            return 0;
-        struct timespec pause = {0, 100000}; // 100 us: the other vCPUs may be spinning on a lock this thread does not hold
-        nanosleep(&pause, 0);
-    }
-}
-
-// The whole retired generation that the flight copied. Caller holds the translator lock; the waits above do not.
-int tr_spill_start(int view, void *self_ctx) {
-    // One line per decline reason, at most five times each: once the cache is full this runs on every
-    // translation, and an unthrottled line would bury the rest of an OOBE log.
-    static u32 logged[15];
-    enum { LOG_GATE, LOG_RANGE, LOG_ACTIVE, LOG_P0_FULL, LOG_HBLOCK, LOG_VIEW_ROOM, LOG_NO_CHUNKS,
-           LOG_COLLECT, LOG_CONTINUATION, LOG_CHUNK, LOG_ACK, LOG_HANDOFF, LOG_DIRECT, LOG_NO_DIRECT,
-           LOG_DIRECT_FALLBACK };
-    bool gate = cfg.p0_spill;
-    bool flight = __atomic_load_n(&p0_flight.active, __ATOMIC_ACQUIRE);
-    if (!gate || view < 0 || view >= MAX_VIEWS || flight) {
-        if (!gate && logged[LOG_GATE]++ < 5)
-            fprintf(stderr, "p0-spill: view %d declined: gate off\n", view);
-        if ((view < 0 || view >= MAX_VIEWS) && logged[LOG_RANGE]++ < 5)
-            fprintf(stderr, "p0-spill: view %d declined: view out of range\n", view);
-        if (flight && logged[LOG_ACTIVE]++ < 5)
-            fprintf(stderr, "p0-spill: view %d declined: flight active\n", view);
-        return TR_SPILL_DECLINED;
-    }
-    // An empty view with neither a free part 1 chunk nor the emergency can still continue in part 0 even when
-    // ordinary part 0 appends are full: a free slot below the append cursor is room enough. This is a completed
-    // handoff with nothing to copy, so it returns DONE before any spill bookkeeping or part 0 append check.
-    bool direct_tried = false;
-    if (view_first_chunk[(u32)view] == P1_CHUNK_NONE && p1_owned_chunk_with_room((u32)view) < 0 &&
-        p1_emergency == P1_CHUNK_NONE && !p1_has_free_chunk()) {
-        direct_tried = true;
-        int direct = p0_direct_alloc((u32)view);
-        if (direct >= 0) {
-            if (logged[LOG_DIRECT]++ < 5)
-                fprintf(stderr, "p0-spill: view %d continued in part 0 slot %d without a part 1 chunk (nothing to copy)\n",
-                        view, direct);
-            return TR_SPILL_DONE;
-        }
-    }
-    bool p0_full = part_full(0);
-    bool hblock_full = hblock_count[1] >= BLOCKS_MAX - 2;
-    if (p0_full || hblock_full) {
-        if (p0_full && logged[LOG_P0_FULL]++ < 5)
-            fprintf(stderr, "p0-spill: view %d declined: part 0 full\n", view);
-        if (hblock_full && logged[LOG_HBLOCK]++ < 5)
-            fprintf(stderr, "p0-spill: view %d declined: hblock limit %u\n", view, hblock_count[1]);
-        return TR_SPILL_DECLINED;
-    }
-    int owned = p1_owned_chunk_with_room((u32)view);
-    if (owned >= 0) {
-        if (logged[LOG_VIEW_ROOM]++ < 5)
-            fprintf(stderr, "p0-spill: view %d declined: view still has room in chunk %d\n", view, owned);
-        return TR_SPILL_DECLINED; // this view can still write; a spill now would only copy for no reason
-    }
-    u32 chunks[P1_CHUNKS], n = 0, table_total = 0, map_total = 0;
-    if (!p0_spill_collect((u32)view, chunks, &n, &table_total, &map_total)) {
-        // Nothing to copy: the view's chunks were all retired by an earlier spill (or it never had one). Give
-        // it a continuation chunk and report a completed spill; no bytes move and no acknowledgement is needed.
-        // With neither a free normal chunk nor the emergency left, a non-empty view still falls back to a
-        // P0-direct chunk below; only when that has no room either does the caller take the reset.
-        int continuation = p1_take_empty_view_continuation((u32)view);
-        if (continuation >= 0) {
-            if (logged[LOG_HANDOFF]++ < 5)
-                fprintf(stderr, "p0-spill: view %d continued in chunk %d without a spill (nothing to copy)\n",
-                        view, continuation);
-            return TR_SPILL_DONE;
-        }
-        if (view_first_chunk[(u32)view] == P1_CHUNK_NONE) {
-            // The part 0 direct attempt above only runs when no continuation was available; this covers the
-            // same condition reached with ordinary part 0 room left, and declines only when the slot, metadata
-            // or block table has no room, which is the caller's cue to take the global reset.
-            if (!direct_tried) {
-                int direct = p0_direct_alloc((u32)view);
-                if (direct >= 0) {
-                    if (logged[LOG_DIRECT]++ < 5)
-                        fprintf(stderr, "p0-spill: view %d continued in part 0 slot %d without a part 1 chunk (nothing to copy)\n",
-                                view, direct);
-                    return TR_SPILL_DONE;
-                }
-            }
-            if (logged[LOG_NO_CHUNKS]++ < 5)
-                fprintf(stderr, "p0-spill: view %d declined: no chunks, no continuation, no part 0 direct room\n", view);
-        } else {
-            // The view still owns live part 1 chunks, but its generation cannot move (a congruent slot is busy,
-            // the metadata slices will not fit, or the code budget refuses it). Rather than reset the whole
-            // cache, let the view's new translations continue in a part 0 direct slot; the old chunks stay
-            // where they are and are reclaimed with the view. A direct slot takes a free congruent pair, so
-            // this never makes another view's spill worse.
-            int direct = p0_direct_alloc((u32)view);
-            if (direct >= 0) {
-                if (logged[LOG_DIRECT_FALLBACK]++ < 5)
-                    fprintf(stderr, "p0-spill: view %d collect failed (%u chunks), continued in part 0 slot %d\n",
-                            view, (unsigned)view_chunk_count[(u32)view], direct);
-                return TR_SPILL_DONE;
-            }
-            if (logged[LOG_COLLECT]++ < 5)
-                fprintf(stderr, "p0-spill: view %d declined: collect failed (%u chunks), no part 0 direct room\n",
-                        view, (unsigned)view_chunk_count[(u32)view]);
-        }
-        return TR_SPILL_DECLINED;
-    }
-    u16 old_gen = view_gen[view], new_gen = (u16)(old_gen + 1);
-    if (!new_gen)
-        new_gen = 2; // 0 means "no generation" to the monitor's pin
-    if (!p1_spill_prepare_continuation((u32)view, new_gen)) {
-        stats.spill_failures++;
-        if (logged[LOG_CONTINUATION]++ < 5)
-            fprintf(stderr, "p0-spill: view %d declined: no continuation chunk\n", view);
-        return TR_SPILL_DECLINED;
-    }
-    EngineCtx *self = self_ctx ? (EngineCtx *)self_ctx : spill_ctx(0);
-    p0_flight.view = view;
-    p0_flight.old_gen = old_gen;
-    p0_flight.new_gen = new_gen;
-    p0_flight.n = n;
-    p0_flight.self = self;
-    p0_flight.phase1 = p0_flight.phase2 = 0;
-    memcpy(p0_flight.chunks, chunks, (size_t)n * sizeof *chunks);
-    for (u32 i = 0; i < n; i++) {
-        if (!p0_spill_chunk((u32)view, chunks[i], old_gen, new_gen)) {
-            stats.spill_failures++;
-            p0_flight.n = 0;
-            if (logged[LOG_CHUNK]++ < 5)
-                fprintf(stderr, "p0-spill: view %d declined: chunk %u failed\n", view, chunks[i]);
-            return TR_SPILL_DECLINED;
-        }
-    }
-    view_gen[view] = new_gen;
-    __atomic_store_n(&p0_flight.poisoned, false, __ATOMIC_RELEASE);
-    if (spill_vcpus() == 1) {
-        // No other vCPU can run the old copy: publish and complete both phases immediately. This is the same
-        // immediate reclaim tr_spill_for performs for the single-vCPU path.
-        __atomic_store_n(&p0_flight.active, true, __ATOMIC_RELEASE);
-        spill_set_active(1);
-        p0_flight.phase1 = spill_epoch_advance();
-        if (!tr_spill_poison() || !tr_spill_reclaim()) {
-            tr_spill_abandon();
-            if (logged[LOG_ACK]++ < 5)
-                fprintf(stderr, "p0-spill: view %d declined: poison or reclaim failed\n", view);
-            return TR_SPILL_DECLINED;
-        }
-        return TR_SPILL_DONE;
-    }
-    p0_flight.phase1 = spill_epoch_advance();
-    __atomic_store_n(&p0_flight.active, true, __ATOMIC_RELEASE);
-    spill_set_active(1);
-    spill_ack_self(self, new_gen, (u32)view, p0_flight.phase1);
-    spill_preack_parked(new_gen, (u32)view, p0_flight.phase1);
-    return TR_SPILL_NEEDS_ACK;
-}
-
-// Phase 2, under the translator lock: poison every old entry word and empty the view's lookup table so no
-// indirect branch can still reach the retired copy. Then publish E2 and let the second wait prove every vCPU
-// has seen the poison (any stale lookup now traps into the monitor and is re-translated canonically).
-bool tr_spill_poison(void) {
-    if (!__atomic_load_n(&p0_flight.active, __ATOMIC_ACQUIRE))
-        return false;
-    if (__atomic_load_n(&p0_flight.poisoned, __ATOMIC_ACQUIRE))
-        return true;
-    u32 view = (u32)p0_flight.view;
-    for (u32 i = 0; i < p0_flight.n; i++) {
-        u32 chunk = p0_flight.chunks[i];
-        BlockEntry *t = P1_CHUNK_BLOCKS(chunk);
-        u32 used = block_slice_used(t);
-        for (u32 j = 0; j < used; j++) {
-            u32 *entry = cc_base + t[1 + j].arm_off;
-            *entry = 0xD4000001u | SVC_DEAD << 5; // WORD_DEAD
-        }
-        if (chunk_cursor[chunk])
-            sys_icache_invalidate(P1_CHUNK_CC(chunk), (size_t)chunk_cursor[chunk] * 4);
-    }
-    hash_empty((int)view);
-    hash_slots_used[view] = 0;
-    stats.hash_forgets++;
-    // Clear the old acknowledgements before publishing E2: a vCPU that reads the new epoch after this point
-    // keeps its ack, while one that still holds E1 cannot satisfy phase 2.
-    for (u32 i = 0; i < MAX_VCPUS; i++)
-        __atomic_store_n(&spill_ctx(i)->spill_ack, 0, __ATOMIC_RELEASE);
-    u64 e2 = spill_epoch_advance();
-    p0_flight.phase2 = e2;
-    spill_ack_self(p0_flight.self, p0_flight.new_gen, view, e2);
-    // A vCPU still parked in the same two states is acknowledged again for E2. Any vCPU that woke
-    // between the phases has left the HLT wait or entered the engine, so it is no longer included
-    // and must acknowledge the poison from its own monitor entry.
-    spill_preack_parked(p0_flight.new_gen, view, e2);
-    __atomic_store_n(&p0_flight.poisoned, true, __ATOMIC_RELEASE);
-    return true;
-}
-
-// Phase 3, under the translator lock: every vCPU has acknowledged E2 pinned outside the old generation.
-// Clear the old part 1 code and return its chunks; the part 0 copies remain the view's canonical code.
-bool tr_spill_reclaim(void) {
-    if (!__atomic_load_n(&p0_flight.active, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&p0_flight.poisoned, __ATOMIC_ACQUIRE))
-        return false;
-    u32 view = (u32)p0_flight.view, n = p0_flight.n;
-    for (u32 i = 0; i < n; i++)
-        p0_spill_retired_clear(view, p0_flight.chunks[i]);
-    // One returned chunk becomes the next emergency, so a later spill still has a continuation even when the
-    // ordinary pool fills again. The spilling view's own continuation was taken before the copy.
-    p1_refill_emergency(view);
-    // Every return stack may still name a part 1 entry that no longer exists: make each vCPU drop it on its
-    // next monitor exit. This is also what keeps a lookup-miss caller from returning into a cleared chunk.
-    for (u32 i = 0; i < MAX_VCPUS; i++)
-        spill_ctx(i)->tr_flushed = 1;
-    __atomic_store_n(&p0_flight.active, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&p0_flight.poisoned, false, __ATOMIC_RELEASE);
-    p0_flight.n = 0;
-    spill_set_active(0);
-    stats.spill_reclaimed += n;
-    return true;
-}
-
-// A wait timed out. Leave every RETIRED chunk and part 0 copy in place: they are still consistent, and the
-// caller now runs the existing global reset for this translation request.
-void tr_spill_abandon(void) {
-    if (__atomic_load_n(&p0_flight.active, __ATOMIC_ACQUIRE))
-        stats.spill_timeouts++;
-    __atomic_store_n(&p0_flight.active, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&p0_flight.poisoned, false, __ATOMIC_RELEASE);
-    p0_flight.n = 0;
-    spill_set_active(0);
-}
-
 
 bool tr_needs_flush(void) { return part_full(0) || part_full(1); }
-
-// The same question for one view. With the spill gate on, a view that has no room of its own first parks its
-// chunks in part 0 and continues in the reserved emergency chunk (or in its reclaimed own chunk), so another
-// view's spare chunk is not required.
-bool tr_needs_flush_view(int view) {
-    // The same first-five rule as the decline log: this runs on every translation while the cache is full.
-    static u32 logged[16];
-    // A P0-direct chunk reserved its code slot and metadata slices when it was handed to the view, so part 0
-    // being close to full for ordinary appends says nothing about the view's remaining room. This also keeps
-    // the tiny-cache multi-vCPU path usable: a view that just received a direct slot can fill it without a
-    // reset per translation. A kernel/shared translation for the same view is handled by do_translate's
-    // needs_reset decline (and a single-vCPU tr_flush_all), not by aborting.
-    if (view >= 0 && view < MAX_VIEWS && p0_direct_room((u32)view))
-        return false;
-    // Part 0 is close to its soft limit. Reset through the host now, while a full flush can still clear the
-    // cursor and the reserved metadata slices, rather than letting an ordinary append, a spill or a P0-direct
-    // reservation run into the hard limit. A view with no direct room is the one that needs ordinary part 0.
-    if (p0_soft_limit()) {
-        u32 why = 3u; // distinct from the part0/hblock reasons below
-        if (logged[why]++ < 5)
-            fprintf(stderr, "p0-spill: view %d needs flush: part0 past its soft watermark "
-                            "(cursor %u/%llu words, table %u map %u)\n",
-                    view, (u32)(cc_cursor - cc_base), (unsigned long long)((cc_limit + 3) / 4), p0_table_top, p0_map_top);
-        return true;
-    }
-    // Single-vCPU parity with the empty branch of tr_spill_start: an empty view with no part 1 chunk and no
-    // continuation can still take a free part 0 hole even when ordinary part 0 appends are full. (With several
-    // vCPUs the Engine calls tr_spill_start, which does this and returns TR_SPILL_DONE.) It needs no other vCPU
-    // to leave the cache, and the hole is already reserved, so it is checked before the hard-full test.
-    if (view >= 0 && view < MAX_VIEWS && cfg.p0_spill && ctx_ptr && ctx_ptr->vcpu_count == 1 &&
-        view_first_chunk[view] == P1_CHUNK_NONE && p1_owned_chunk_with_room((u32)view) < 0 &&
-        p1_emergency == P1_CHUNK_NONE && !p1_has_free_chunk() && p0_direct_alloc((u32)view) >= 0)
-        return false;
-    bool p0_full = part_full(0);
-    bool hblock_full = hblock_count[1] >= BLOCKS_MAX - 2;
-    if (p0_full || hblock_full) {
-        u32 why = p0_full ? 1u : 2u;
-        if (logged[why]++ < 5)
-            fprintf(stderr, "p0-spill: view %d needs flush: part0 %d hblock %d view_room %d free_chunk %d\n",
-                    view, (int)p0_full, (int)hblock_full, p1_owned_chunk_with_room((u32)view), p1_has_free_chunk());
-        return true;
-    }
-    int owned = p1_owned_chunk_with_room((u32)view);
-    if (owned >= 0)
-        return false;
-    if (cfg.p0_spill && tr_spill_for(view))
-        return false;
-    if (p1_has_room_for_view((u32)view))
-        return false;
-    bool free_chunk = p1_has_free_chunk();
-    u32 why = 4u | (free_chunk ? 8u : 0u);
-    if (logged[why]++ < 5)
-        fprintf(stderr, "p0-spill: view %d needs flush: part0 0 hblock 0 view_room %d free_chunk %d\n",
-                view, owned, (int)free_chunk);
-    return true;
-}
 
 static void flush_everything(void) {
     tr_flush_all();
@@ -2243,7 +852,7 @@ static void flush_everything(void) {
 // ---- Reusing dead blocks ----
 // Blocks often die with nothing wrong with them: a view reused, a mapping rewritten. A block is a function of its x86 address, the bytes translating it read,
 // its CPL and code size, and settings fixed for the run. So if those match it can come back, under the protection a new translation would read them under.
-#define DEAD_SLOTS (1u << 20)
+#define DEAD_SLOTS (1u << 21)
 #define READ_COPY_BYTES (512u << 20) // virtual: touched as used. Past it, blocks just aren't reusable until the next reset
 #define WORD_NOP 0xD503201Fu
 #define WORD_DEAD (0xD4000001u | SVC_DEAD << 5)
@@ -2252,17 +861,6 @@ static u8 *read_copies;
 static u32 read_copied[2] = {1, READ_COPY_BYTES / 2};
 
 static inline u32 dead_slot(u32 key, u64 rip) { return (u32)((rip * 0x9E3779B97F4A7C15ULL + key) >> 40) & (DEAD_SLOTS - 1); }
-
-// A dropped view's chunks go back to the pool, so its dead-block hints must not survive: entry_word would
-// point into code another view now owns. A collision that replaced the hint already left nothing to clear.
-static void forget_dead_hint(u32 idx) {
-    HostBlock *hb = &hblocks[idx];
-    if (!hb->read_bytes)
-        return;
-    u32 slot = dead_slot(hb->view, hb->rip);
-    if (dead_slots[slot] == idx + 1)
-        dead_slots[slot] = 0;
-}
 
 static void flush_dead_slots(bool everything) {
     if (!cfg.retain_shared_dead) {
@@ -2319,31 +917,37 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     if (hb->view != key) return reuse_rejected(TR_REUSE_KEY);
     if (!hb->read_bytes) return reuse_rejected(TR_REUSE_NO_READ_COPY);
     if (hb->cpl != cpl) return reuse_rejected(TR_REUSE_CPL);
-    if (hb->compat != tr_compat) return reuse_rejected(TR_REUSE_COMPAT);
+    if (hb->compat != tr_compat || hb->avx != tr_has_avx) return reuse_rejected(TR_REUSE_COMPAT);
     if (!fetch_walk(rip, &gpa)) return reuse_rejected(TR_REUSE_FETCH);
-    if ((gpa & ~0xfffULL) != hb->frame[0]) return reuse_rejected(TR_REUSE_FRAME);
+    u64 new_frame = gpa & ~0xfffULL;
+    if (new_frame != hb->frame[0] && (hb->frame[1] != ~0ULL || new_frame >= cfg.ram_size))
+        return reuse_rejected(TR_REUSE_FRAME);
     if (ctx_ptr->vcpu_count > 1 && hb->first_word != WORD_NOP) // only a nop can come back under a peer running it
         return reuse_rejected(TR_REUSE_SMP_ENTRY);
-    if (memcmp(ram_at(hb->frame[0] + hb->read_off), read_copies + hb->read_copy, hb->read_bytes))
+    if (memcmp(ram_at(new_frame + hb->read_off), read_copies + hb->read_copy, hb->read_bytes))
         return reuse_rejected(TR_REUSE_BYTES);
     u32 *entry = cc_base + hb->entry_word, dead = WORD_DEAD;
     if (!__atomic_compare_exchange_n(entry, &dead, hb->first_word, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return reuse_rejected(TR_REUSE_ENTRY_CAS); // something that ran into it has since been sent on to a newer block, for good
-    // Revive both copies of a spilled block. They hold the same first word, and leaving one poisoned would let a
-    // surviving direct branch into the part 1 copy trap where the map now leads to the part 0 copy.
-    if (hb->old_entry_word != ~0u && hb->old_entry_word != hb->entry_word) {
-        u32 *old = cc_base + hb->old_entry_word, old_dead = WORD_DEAD;
-        if (!__atomic_compare_exchange_n(old, &old_dead, hb->first_word, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            *entry = WORD_DEAD;
-            sys_icache_invalidate(entry, 4);
-            return reuse_rejected(TR_REUSE_ENTRY_CAS);
-        }
-        sys_icache_invalidate(old, 4);
-    }
     sys_icache_invalidate(entry, 4);
     code_published();
     hb->dead = false;
     u32 idx = it - 1;
+    if (new_frame != hb->frame[0]) {
+        if (hb->on_frame && hb->frame[0] < cfg.ram_size) {
+            u32 *flink = &frame_head[hb->frame[0] >> 12];
+            while (*flink) {
+                if (*flink == idx + 1) {
+                    *flink = hb->next_on_frame[0];
+                    hb->on_frame = false;
+                    break;
+                }
+                HostBlock *cur = &hblocks[*flink - 1];
+                flink = cur->frame[0] == hb->frame[0] ? &cur->next_on_frame[0] : &cur->next_on_frame[1];
+            }
+        }
+        hb->frame[0] = new_frame;
+    }
     if (!hb->on_frame) {
         u32 *head = &frame_head[hb->frame[0] >> 12];
         hb->next_on_frame[0] = *head;
@@ -2362,6 +966,7 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
         hb->on_view = true;
     }
     map_insert((int)key, rip, idx + 1);
+    last_tr_block = hb;
     res->arm = tr_cc_va(entry);
     res->frames[0] = hb->frame[0];
     stats.reused++;
@@ -2393,49 +998,37 @@ static void link_block(u32 idx) {
     hb->on_frame = hb->on_page = hb->on_view = true;
 }
 
+static bool tr_timing;
+void tr_set_timing(bool on) { tr_timing = on; }
+
 static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool single) {
-    u64 t0 = mach_absolute_time();
+    (void)view;
+    u64 t0 = tr_timing ? mach_absolute_time() : 0;
     TrResult res = {0};
     res.frames[0] = res.frames[1] = ~0ULL;
     static Insn list[MAX_INSNS];
     walk_cr3 = cr3;
     walk_cpl = cpl;
+    fetch_cache_valid = 0;
+    fetch_cache_next = 0;
     tr_cpl = cpl;
-    cur_part = KEY_PART(key);
-    int p0d = -1;
-    // Part 0 has its own byte budget; part 1 asks whether this view can still write somewhere, and falls back
-    // to the global reset only when it owns no chunk with room and the pool has no free chunk.
-    if (cur_part ? tr_needs_flush_view(view) : tr_needs_full_reset()) {
-        // Several vCPUs: this thread holds the translator lock but the others may be running in the cache, so
-        // tr_flush_all would have to abort. Return a host-visible decline instead; the Engine takes every vCPU
-        // out, flushes, and retries this translation. Nothing has been emitted or published at this point.
-        if (ctx_ptr && ctx_ptr->vcpu_count > 1) {
-            res.needs_reset = 1;
-            return res;
-        }
+    if (tr_needs_flush()) {
         flush_everything();
         res.flushed = true;
     }
-    // A view with no writable part 1 chunk may have been handed a P0-direct chunk by tr_needs_flush_view or
-    // tr_spill_start. It then emits in part 0 with the part 0 stubs, cursors and pc maps.
-    if (cur_part && p1_owned_chunk_with_room((u32)view) < 0 && p0_direct_room((u32)view)) {
-        p0d = view_p0_direct[(u32)view];
-        cur_part = 0;
-    }
-    if (!cur_part) // part 1 picks its chunk just before emitting, once the block's shape is known
-        tr_cc = p0d >= 0 ? cc_base + (u64)p0d * CHUNK_WORDS + p0d_cursor[p0d] : cc_cursor;
-
+    cur_part = KEY_PART(key);
+    cc_skip_stubs(cur_part);
+    tr_cc = cc_cursor[cur_part];
     int count = 0;
     u64 pc = rip, page = rip & ~0xfffULL, frame;
     if (!single) {
         if (frame_unprotected(rip, &frame)) {
             res.unprotected = frame + 1;
-            res.key = key;
             return res;
         }
         if (reuse_dead_block((u32)key, cpl, rip, &res)) {
-            res.key = key;
-            stats.translate_ns += mach_absolute_time() - t0;
+            if (tr_timing)
+                stats.translate_ns += mach_absolute_time() - t0;
             return res;
         }
     }
@@ -2446,6 +1039,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     fetch_walk(rip, &gpa0);
     res.frames[0] = gpa0 & ~0xfffULL;
     compile_inputs_begin(rip, cpl, tr_compat, (u32)key, res.frames[0], single);
+    int jmps_followed = 0;
     do {
         if ((pc & 0xfff) > 4096 - 15) {
             if (!fetch_walk((pc | 0xfff) + 1, &gpa1))
@@ -2474,6 +1068,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         // different neighbor page cannot execute stale bytes. Cut before a straddling trailing insn.
         if (IS_KEY_PFN_USER(key) && count > 0 && in->next > page + 4096)
             break;
+        if (!single && in->op == OP_JMP && in->target > in->rip &&
+            (in->target & ~0xfffULL) == page && jmps_followed < 2 && count + 2 < MAX_INSNS) {
+            pc = in->target;
+            count++;
+            jmps_followed++;
+            continue;
+        }
         pc = in->next;
         count++;
         if (in->next > page + 4096 && count > 0) {
@@ -2489,20 +1090,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     if (IS_KEY_PFN_USER(key) && res.frames[1] != ~0ULL) {
         key = view;
         cur_part = 1;
-        if (tr_needs_flush_view(view)) {
-            compile_inputs_abandon();
-            if (ctx_ptr && ctx_ptr->vcpu_count > 1) {
-                res.needs_reset = 1;
-                res.key = key;
-                return res;
-            }
-            flush_everything();
-            res.flushed = true;
-        }
-        if (p1_owned_chunk_with_room((u32)view) < 0 && p0_direct_room((u32)view)) {
-            p0d = view_p0_direct[(u32)view];
-            cur_part = 0;
-        }
+        cc_skip_stubs(1);
+        tr_cc = cc_cursor[1];
     }
 
     Insn *last = &list[count - 1];
@@ -2522,7 +1111,10 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             live |= flags_needed_at(in->target, page, 1, list, count);
         else if (in->op == OP_CALL || in->op == OP_CALLI)
             live = F_ARITH; // the callee and the landing pad are unknown
-        else if (in->op == OP_JMP || in->op == OP_JMPI || in->op == OP_RET)
+        else if (in->op == OP_JMP) {
+            if (!(i < count - 1 && list[i + 1].rip == in->target) && i != count - 1)
+                live = F_ARITH;
+        } else if (in->op == OP_JMPI || in->op == OP_RET)
             live = i == count - 1 ? live : F_ARITH;
         live_after[i] = (u8)(cfg.all_flags_live ? F_ARITH : live);
         live = (live & ~in->writes) | insn_reads(in);
@@ -2530,43 +1122,11 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
 
     block_insns = list;
     insn_total = count;
-    int chunk = -1;
-    u32 map0, map_at;
-    u32 *start;
-emit_again:
     pend_count = 0;
-    if (cur_part) {
-        chunk = p1_pick_chunk((u32)view);
-        if (chunk < 0) { // the view-aware flush above should have guaranteed one; a race with another view can still lose it
-            // Nothing of this block is published. Ask the host for a controlled reset instead of aborting with
-            // other vCPUs in the cache; the Engine retries after the flush.
-            compile_inputs_abandon();
-            fprintf(stderr, "translate: no room in part 1 after the flush; requesting a controlled reset\n");
-            res.needs_reset = 1;
-            return res;
-        }
-        start = P1_CHUNK_CC((u32)chunk) + chunk_cursor[chunk];
-        map0 = P1_CHUNK_MAP_INDEX((u32)chunk) + chunk_map_used[chunk];
-    } else if (p0d >= 0) {
-        start = cc_base + (u64)p0d * CHUNK_WORDS + p0d_cursor[p0d];
-        map0 = p0d_map_base[p0d] + p0d_map_used[p0d];
-    } else {
-        u32 next_w = (u32)(cc_cursor - cc_base);
-        u32 need = cc_limit > 0x40000u ? (0x40000u / 4u) : P1_HEADROOM_WORDS;
-        if (!p0_linear_find(next_w, need, &next_w)) {
-            compile_inputs_abandon();
-            res.needs_reset = 1;
-            res.key = key;
-            return res;
-        }
-        cc_cursor = cc_base + next_w;
-        start = cc_cursor;
-        map0 = pc_map_used;
-    }
-    tr_cc = start;
-    map_at = map0;
+    u32 *start = tr_cc;
     if (ctx_ptr->vcpu_count > 1) // a kill patches the entry word under peers running it: nop to svc is a change the architecture allows, an arbitrary word isn't
         E(0xD503201Fu);
+    u32 map0 = pc_map_used[cur_part];
     u32 *last_arm = NULL;
     int last_op = -1;
     for (int i = 0; i < count; i++) {
@@ -2577,9 +1137,9 @@ emit_again:
         last_arm = tr_cc;
         last_op = in->op;
         stats.op_insns[in->op & 127]++;
-        pc_map[map_at].arm_word = (u16)(tr_cc - start);
-        pc_map[map_at].rip_off = (u16)(in->rip - rip);
-        map_at++;
+        pc_map[pc_map_used[cur_part]].arm_word = (u16)(tr_cc - start);
+        pc_map[pc_map_used[cur_part]].rip_off = (u16)(in->rip - rip);
+        pc_map_used[cur_part]++;
         stats.insns++;
         if (tr_x87_turbo && !single && in->op == OP_X87) {
             int n = emit_x87_turbo_region(list, i, count);
@@ -2614,6 +1174,9 @@ emit_again:
             case OP_STMXCSR:
                 emit_sse(in, live_after[i]);
                 break;
+            case OP_VEX:
+                emit_vex(in, live_after[i]);
+                break;
             case OP_X87:
                 emit_x87(in);
                 break;
@@ -2630,26 +1193,92 @@ emit_again:
             case OP_WRMSR:
             case OP_CLI:
             case OP_STI:
+                emit_monitor_op(in);
+                break;
             case OP_MOV_CR:
-                if (i && in->reg == 3 && !in->to_reg && in->rm == 0 && !cfg.keep_kernel_tables && tr_cpl == 0) {
-                    // XNU's Meltdown fix, from 10.13.2: a process runs on tables holding little of the kernel, and every way in and out changes between them and the full ones,
-                    // through two fields of its per-CPU data. Those are the same to a process, which can't read the kernel's pages either way, so it stays on the full tables.
-                    // Going out, that is nothing to do. Coming in, the tables may be the other ones if TCG took it out, so look.
-                    const Insn *p = &list[i - 1];
-                    if (p->op == OP_MOV && p->seg == 2 && p->to_reg && p->reg == 0 && !p->rm_reg) {
-                        if (p->disp == 0x138)
-                            break;
-                        if (p->disp == 0x140) {
-                            Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr3)};
-                            ldst(1, 8, S0, a);
-                            logic_sh(1, 2, 0, S0, S0, 0, 0, 0); // eor with rax
-                            ubfx(1, S0, S0, 12, 40); // the tables, whatever the PCID
-                            u32 *same = tr_cc;
-                            cbz(0, 1, S0, 0);
-                            emit_monitor_op(in);
-                            *same |= ((u32)(tr_cc - same) & 0x7ffff) << 5;
-                            break;
+                if (!in->to_reg && tr_cpl == 0) {
+                    if (in->reg == 2) {
+                        Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr2)};
+                        ldst(0, 8, in->rm, a);
+                        break;
+                    }
+                    if (in->reg == 4) {
+                        // Fast-path CR4 writes (e.g. XNU's CR4.PGE toggle TLB flushes) when only supported CR4_OK bits are set.
+                        // Keep emit_monitor_op(in) last for consistent terminator layout.
+                        const u64 cr4_ok = (1ULL << 2) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 6) |
+                            (1ULL << 7) | (1ULL << 8) | (1ULL << 9) | (1ULL << 10) | (1ULL << 16) | (1ULL << 17) |
+                            (1ULL << 18) | (1ULL << 20);
+                        movimm(S0, ~cr4_ok);
+                        logic_reg(1, 0, 0, S1, in->rm, S0);
+                        u32 *slow = tr_cc;
+                        cbz(1, 1, S1, 0); // unsupported CR4 bit -> monitor stop/fallback
+                        Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)};
+                        ldst(0, 8, in->rm, a);
+                        u32 *done = tr_cc;
+                        b_rel(0);
+                        *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
+                        emit_monitor_op(in);
+                        *done |= (u32)(tr_cc - done) & 0x3ffffff;
+                        break;
+                    }
+                    if (in->reg == 0) {
+                        // XNU frequently rewrites CR0 with the identical value (e.g. setting CR0.TS when already set).
+                        Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr0)};
+                        ldst(1, 8, S0, a);
+                        logic_reg(1, 2, 0, S1, S0, in->rm);
+                        u32 *same = tr_cc;
+                        cbz(0, 1, S1, 0);
+                        emit_monitor_op(in);
+                        *same |= ((u32)(tr_cc - same) & 0x7ffff) << 5;
+                        break;
+                    }
+                    if (in->reg == 3) {
+                        // XNU's Meltdown/KPTI fix (macOS 10.13.2 through 26+): user mode runs on a shadow PML4 holding minimal
+                        // kernel mappings, switching via per-CPU gs:[CPU_UCR3] on kernel->user exit (immediately before swapgs)
+                        // and gs:[CPU_KERNEL_CR3] (or gs:[reg+off]) on user->kernel entry. Keeping the full kernel tables is
+                        // architecturally identical to CPL3 (which cannot access supervisor pages) and eliminates both CR3
+                        // switches and duplicate shadow views on every syscall/interrupt.
+                        if (i && !cfg.keep_kernel_tables) {
+                            const Insn *p = &list[i - 1];
+                            bool gs_load = (p->op == OP_MOV && p->seg == 2 && p->to_reg && p->reg == in->rm && !p->rm_reg);
+                            if (gs_load) {
+                                if (p->disp == 0x138)
+                                    break;
+                                bool followed_by_swapgs = false;
+                                if ((in->next & ~0xfffULL) == page && ((in->next + 15) & ~0xfffULL) == page) {
+                                    Insn n1;
+                                    x86_decode(in->next, &n1);
+                                    if (n1.op == OP_SWAPGS) {
+                                        followed_by_swapgs = true;
+                                    } else if ((n1.op == OP_POP || n1.op == OP_MOV) &&
+                                               (n1.next & ~0xfffULL) == page && ((n1.next + 15) & ~0xfffULL) == page) {
+                                        Insn n2;
+                                        x86_decode(n1.next, &n2);
+                                        if (n2.op == OP_SWAPGS)
+                                            followed_by_swapgs = true;
+                                    }
+                                }
+                                if (followed_by_swapgs)
+                                    break;
+                            }
                         }
+                        // Same-PML4 fast path: covers all user->kernel KPTI reloads on macOS 10.13-26 regardless of
+                        // cpu_data_t offset, plus mov rax,cr3; mov cr3,rax TLB flushes (our shadows stay coherent via WP).
+                        // Keep emit_monitor_op(in) last so next_rip_lit() still reads the fall-through stub immediately after.
+                        Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr3)};
+                        ldst(1, 8, S0, a);
+                        logic_reg(1, 2, 0, S1, S0, in->rm);
+                        ubfx(1, S1, S1, 12, 40); // compare PML4 frame bits 51:12
+                        u32 *slow = tr_cc;
+                        cbz(1, 1, S1, 0);        // cbnz -> different address space, take SVC_MOV_CR_WRITE
+                        ubfx(1, S0, in->rm, 0, 63); // clear CR3_NOFLUSH bit 63, preserve PCID bits 11:0
+                        ldst(0, 8, S0, a);
+                        u32 *done = tr_cc;
+                        b_rel(0);
+                        *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
+                        emit_monitor_op(in);
+                        *done |= (u32)(tr_cc - done) & 0x3ffffff;
+                        break;
                     }
                 }
                 emit_monitor_op(in);
@@ -2670,7 +1299,78 @@ emit_again:
             case OP_FAR:
             case OP_FXSAVE:
             case OP_FXRSTOR:
+            case OP_XSAVE:
+            case OP_XRSTOR:
                 emit_monitor_op(in);
+                break;
+            case OP_RDRAND: {
+                // Fast EL0 pop from c->rdrand_buf[--c->rdrand_left]; only trap to SVC_RDRAND on empty buffer (1 in 64).
+                movimm(S2, __builtin_offsetof(EngineCtx, rdrand_buf));
+                add_reg(1, 0, 0, S2, CTX, S2, 0);
+                Addr al = {.base = S2, .imm = (i64)(__builtin_offsetof(EngineCtx, rdrand_left) - __builtin_offsetof(EngineCtx, rdrand_buf))};
+                ldst(1, 4, S1, al);
+                u32 *refill = tr_cc;
+                cbz(0, 0, S1, 0);
+                add_imm(0, 1, 0, S1, S1, 1);
+                ldst(0, 4, S1, al);
+                Addr ab = {.base = S2, .index = S1, .reg_form = true, .shift = true};
+                ldst(1, 8, S0, ab);
+                u32 *done = tr_cc;
+                b_rel(0);
+                *refill |= ((u32)(tr_cc - refill) & 0x7ffff) << 5;
+                svc(SVC_RDRAND);
+                *done |= (u32)(tr_cc - done) & 0x3ffffff;
+                gpr_write(in->rm, in->sz, false, S0);
+                if (live_after[i]) {
+                    msr_nzcv(XZR); // N=0, Z=0, C=0 (x86 CF=1), V=0
+                    if (live_after[i] & (F_P | F_A)) {
+                        movimm(R_PF, 1);
+                        mov_reg(1, R_AF, R_PF);
+                    }
+                }
+                break;
+            }
+            case OP_FSGSBASE: {
+                // RDFSBASE/RDGSBASE/WRFSBASE/WRGSBASE: requires CR4.FSGSBASE (bit 16), else #UD.
+                // 64-bit WR*SBASE requires canonical address, else #GP(0). Never modifies RFLAGS.
+                Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)};
+                ldst(1, 8, S0, a);
+                tbz(1, S0, 16, 2); // tbnz x16, #16, +2
+                svc(SVC_UD);
+                int base_reg = (in->sub & 1) ? R_GS : R_FS;
+                if (in->sub < 2) {
+                    mov_reg(in->sz == 8 ? 1 : 0, in->rm, base_reg);
+                } else if (in->sz == 8) {
+                    lsl_imm(1, S0, in->rm, 16);
+                    asr_imm(1, S0, S0, 16);
+                    logic_reg(1, 2, 0, S0, S0, in->rm); // eor (flags untouched)
+                    cbz(0, 1, S0, 2);
+                    svc(SVC_GP0);
+                    mov_reg(1, base_reg, in->rm);
+                } else {
+                    mov_reg(0, base_reg, in->rm);
+                }
+                break;
+            }
+            case OP_XGETBV: {
+                // XGETBV: requires CR4.OSXSAVE (bit 18), else #UD; only ECX==0 (XCR0) is supported, else #GP(0).
+                Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)};
+                ldst(1, 8, S0, a);
+                tbz(1, S0, 18, 2); // tbnz x16, #18, +2
+                svc(SVC_UD);
+                cbz(0, 0, 1, 2);   // cbz w1 (ecx), +2
+                svc(SVC_GP0);
+                a.imm = __builtin_offsetof(EngineCtx, xcr0);
+                ldst(1, 8, S0, a);
+                mov_reg(0, 0, S0);       // eax = low 32 bits
+                lsr_imm(1, 2, S0, 32);   // edx = high 32 bits
+                break;
+            }
+            case OP_XSETBV:
+                if (tr_cpl != 0)
+                    svc(SVC_GP0);
+                else
+                    svc(SVC_XSETBV);
                 break;
             default:
                 emit_int(in, live_after[i]);
@@ -2681,38 +1381,80 @@ emit_again:
     if (last_arm)
         stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
     if (fallthrough_end) {
-        svc(SVC_DIRECT);
-        stub_lit(last->next);
+        u32 fhit = (!single && !insn_is_terminator(last)) ? map_find(key, last->next) : 0;
+        HostBlock *fhb = (fhit && !hblocks[fhit - 1].dead && hblocks[fhit - 1].view == (u32)key &&
+                          (!IS_KEY_PFN_USER(key) || (hblocks[fhit - 1].rip & ~0xfffULL) == page)) ? &hblocks[fhit - 1] : NULL;
+        u32 *fdst = fhb ? (cc_base + fhb->entry_word) : NULL;
+        i64 fd = fdst ? (fdst - tr_cc) : 0;
+        if (fdst && fd >= -(1 << 25) && fd < (1 << 25)) {
+            b_rel((int)fd);
+        } else if (fdst && (u32)(fdst - cc_base >= CC_PART2_WORD) == (u32)cur_part) {
+            u32 *isl = get_or_alloc_island(cc_bank(tr_cc), fhb, tr_cc_va(fdst));
+            i64 id = isl ? (isl - tr_cc) : 0;
+            if (isl && id >= -(1 << 25) && id < (1 << 25)) {
+                b_rel((int)id);
+            } else {
+                svc(SVC_DIRECT);
+                stub_lit(last->next);
+            }
+        } else {
+            svc(SVC_DIRECT);
+            stub_lit(last->next);
+        }
     }
     for (int i = 0; i < pend_count; i++) {
+        if (!single) {
+            u32 phit = map_find(key, pend[i].target);
+            if (phit && !hblocks[phit - 1].dead && hblocks[phit - 1].view == (u32)key &&
+                (!IS_KEY_PFN_USER(key) || (hblocks[phit - 1].rip & ~0xfffULL) == page)) {
+                HostBlock *phb = &hblocks[phit - 1];
+                u32 *pdst = cc_base + phb->entry_word;
+                i64 pd = pdst - pend[i].site;
+                if (pend[i].form == 1) {
+                    if (pd >= -(1 << 25) && pd < (1 << 25)) {
+                        fix(pend[i].site, 1, pdst);
+                        continue;
+                    }
+                    if ((u32)(pdst - cc_base >= CC_PART2_WORD) == (u32)cur_part) {
+                        u32 *isl = get_or_alloc_island(cc_bank(pend[i].site), phb, tr_cc_va(pdst));
+                        i64 id = isl ? (isl - pend[i].site) : 0;
+                        if (isl && id >= -(1 << 25) && id < (1 << 25)) {
+                            fix(pend[i].site, 1, isl);
+                            continue;
+                        }
+                    }
+                }
+                if (pend[i].form == 0) {
+                    if (pd >= -(1 << 18) && pd < (1 << 18)) {
+                        fix(pend[i].site, 0, pdst);
+                        continue;
+                    }
+                    i64 pt = pdst - tr_cc;
+                    if (pt >= -(1 << 25) && pt < (1 << 25)) {
+                        u32 *tramp = tr_cc;
+                        b_rel((int)pt);
+                        fix(pend[i].site, 0, tramp);
+                        continue;
+                    }
+                    if ((u32)(pdst - cc_base >= CC_PART2_WORD) == (u32)cur_part) {
+                        u32 *isl = get_or_alloc_island(cc_bank(tr_cc), phb, tr_cc_va(pdst));
+                        i64 id = isl ? (isl - tr_cc) : 0;
+                        if (isl && id >= -(1 << 25) && id < (1 << 25)) {
+                            u32 *tramp = tr_cc;
+                            b_rel((int)id);
+                            fix(pend[i].site, 0, tramp);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         u32 *stub = tr_cc;
         svc(pend[i].kind);
         stub_lit(pend[i].target);
         if (pend[i].kind == SVC_JCC)
             E((u32)(stub - pend[i].site));
         fix(pend[i].site, pend[i].form, stub);
-    }
-    if (cur_part && (u32)(tr_cc - P1_CHUNK_CC((u32)chunk)) > chunk_words((u32)chunk)) {
-        // The 64 KiB headroom and MAX_INSNS make this unreachable in practice. If a block ever did outgrow
-        // it, nothing of the block is published yet: retire the chunk and emit the block again in the next
-        // one, so no block ever spans a chunk boundary.
-        chunk_cursor[chunk] = chunk_words((u32)chunk);
-        goto emit_again;
-    }
-    if (p0d >= 0 && (u32)(tr_cc - (cc_base + (u64)p0d * CHUNK_WORDS)) > p0_direct_words((u32)p0d)) {
-        // The 64 KiB headroom and MAX_INSNS make this unreachable in practice. If a block ever did outgrow
-        // its slot, nothing of the block is published yet: fill the slot, take another one, and emit again.
-        p0d_cursor[p0d] = p0_direct_words((u32)p0d);
-        p0d = p0_direct_alloc((u32)view);
-        if (p0d < 0) {
-            // The cap (or a full part 0) refuses another slot. Nothing of this block is published: decline and
-            // let the host reset with every other vCPU out, then retry.
-            compile_inputs_abandon();
-            fprintf(stderr, "translate: P0-direct overflow with no slot left under the cap; requesting a controlled reset\n");
-            res.needs_reset = 1;
-            return res;
-        }
-        goto emit_again;
     }
     compile_inputs_finish();
     (void)tail;
@@ -2721,7 +1463,7 @@ emit_again:
     bool i386_user = tr_compat && cpl == 3;
     if (i386_user)
         stats.i386_blocks++;
-    if (res.frames[0] != ~0ULL && res.frames[0] < cfg.ram_size) {
+    if (tr_timing && res.frames[0] != ~0ULL && res.frames[0] < cfg.ram_size) {
         u32 it = frame_head[res.frames[0] >> 12];
         for (int look = 0; it && look < 32; look++) {
             HostBlock *other = &hblocks[it - 1];
@@ -2738,51 +1480,32 @@ emit_again:
         }
     }
 
-    // Registers the block. A P0-direct block is part 0 code but a private block: it uses the part 1
-    // HostBlock pool, whose count is reset exactly when the view's code is dropped, so the index-parallel
-    // part 0 block table used by LINEAR slices is never disturbed.
-    u32 idx = p0d >= 0 ? BLOCKS_MAX + hblock_count[1]++ : BLOCK_BASE(cur_part) + hblock_count[cur_part]++;
+    // Registers the block.
+    u32 idx = BLOCK_BASE(cur_part) + hblock_count[cur_part]++;
     HostBlock *hb = &hblocks[idx];
     memset(hb, 0, sizeof *hb);
     hb->rip = rip;
     hb->view = (u32)key; // one reading: the tables can change under this, and which part of the cache it's in goes by this
     hb->entry_word = (u32)(start - cc_base);
-    hb->old_entry_word = ~0u;
+    hblock_entry_words[idx] = hb->entry_word;
+    last_tr_block = hb;
     hb->frame[0] = res.frames[0];
     hb->frame[1] = res.frames[1];
     hb->cpl = (u8)cpl;
     hb->compat = tr_compat;
+    hb->avx = tr_has_avx;
     hb->first_word = *start;
     hb->on_frame = hb->on_page = hb->on_view = true;
     if (!single)
         remember_reads(hb, rip);
     link_block(idx);
-    BlockEntry *be = cur_part ? P1_CHUNK_BLOCKS((u32)chunk) + 1 + chunk_block_used[chunk]
-                     : p0d >= 0 ? block_table + p0d_table_base[p0d] + 1 + p0d_block_used[p0d]
-                                 : &block_table[idx];
+    BlockEntry *be = &block_table[cur_part ? BLOCK_TABLE_PART2 + (idx - BLOCK_BASE(1)) : idx];
     be->rip = rip;
     be->key = hb->view;
-    be->hb_index = idx;
     be->arm_off = (u32)(start - cc_base);
     be->arm_words = (u32)(tr_cc - start);
-    if (cur_part == 1 && (u32)view < MAX_VIEWS) {
-        view_p1_bytes[view] += (u64)(tr_cc - start) * 4;
-        view_p1_blocks[view]++;
-    } else if (cur_part == 0) {
-        p0_code_bytes += (u64)(tr_cc - start) * 4;
-    }
     be->map_off = map0;
-    be->map_count = (u32)(map_at - map0);
-    if (!cur_part && p0d < 0)
-        code_dir_mark_linear((u32)(start - cc_base), (u32)(tr_cc - cc_base));
-    if (cur_part) {
-        // The chunk header's used count is the monitor's publication point for this entry: store it last.
-        __atomic_store_n(&((BlockChunkHeader *)P1_CHUNK_BLOCKS((u32)chunk))->used, chunk_block_used[chunk] + 1, __ATOMIC_RELEASE);
-        chunk_block_used[chunk]++;
-    } else if (p0d >= 0) {
-        __atomic_store_n(&((BlockChunkHeader *)(block_table + p0d_table_base[p0d]))->used, p0d_block_used[p0d] + 1, __ATOMIC_RELEASE);
-        p0d_block_used[p0d]++;
-    }
+    be->map_count = pc_map_used[cur_part] - map0;
     if (!single) {
         map_insert((int)hb->view, rip, idx + 1);
         hb->registered = true;
@@ -2790,16 +1513,7 @@ emit_again:
     __sync_synchronize();
     ctx_ptr->block_count = hblock_count[0];
     ctx_ptr->block_count_private = hblock_count[1];
-    if (cur_part) {
-        chunk_cursor[chunk] = (u32)(tr_cc - P1_CHUNK_CC((u32)chunk));
-        chunk_map_used[chunk] = map_at - P1_CHUNK_MAP_INDEX((u32)chunk);
-    } else if (p0d >= 0) {
-        p0d_cursor[p0d] = (u32)(tr_cc - (cc_base + (u64)p0d * CHUNK_WORDS));
-        p0d_map_used[p0d] = map_at - p0d_map_base[p0d];
-    } else {
-        cc_cursor = tr_cc;
-        pc_map_used = map_at;
-    }
+    cc_cursor[cur_part] = tr_cc;
     sys_icache_invalidate(start, (u8 *)tr_cc - (u8 *)start);
     code_published();
     stats.blocks++;
@@ -2807,7 +1521,8 @@ emit_again:
     stats.exit_words += (u64)(tr_cc - tail);
     res.arm = tr_cc_va(start);
     res.key = key;
-    stats.translate_ns += mach_absolute_time() - t0;
+    if (tr_timing)
+        stats.translate_ns += mach_absolute_time() - t0;
     return res;
 }
 
@@ -2922,9 +1637,43 @@ static void emit_monitor_op(const Insn *in) {
         case OP_RDMSR:
             svc(SVC_RDMSR);
             break;
-        case OP_WRMSR:
+        case OP_WRMSR: {
+            // Fast EL0 path (at CPL 0) for FS_BASE/GS_BASE/KERNEL_GS_BASE (0xC0000100..0xC0000102).
+            // Preserves all x86 flags and is atomic with respect to interrupts.
+            movimm(S1, 0xC0000100ULL);
+            add_reg(0, 1, 0, S1, 1, S1, 0);
+            lsr_imm(0, S2, S1, 2);
+            u32 *not_fsgs1 = tr_cc;
+            cbz(1, 0, S2, 0);
+            add_imm(0, 1, 0, S2, S1, 3);
+            u32 *not_fsgs2 = tr_cc;
+            cbz(0, 0, S2, 0);
+            mov_reg(0, S0, 0);
+            bfi(1, S0, 2, 32, 32);
+            u32 *not_fs = tr_cc;
+            cbz(1, 0, S1, 0);
+            mov_reg(1, R_FS, S0);
+            u32 *done_fs = tr_cc;
+            b_rel(0);
+            *not_fs |= ((u32)(tr_cc - not_fs) & 0x7ffff) << 5;
+            u32 *is_kgs = tr_cc;
+            E(0x37000000u | (1u << 19) | S1); // tbnz wS1, #1
+            mov_reg(1, R_GS, S0);
+            u32 *done_gs = tr_cc;
+            b_rel(0);
+            *is_kgs |= ((u32)(tr_cc - is_kgs) & 0x3fff) << 5;
+            Addr ak = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, kernel_gs_base)};
+            ldst(0, 8, S0, ak);
+            u32 *done_kgs = tr_cc;
+            b_rel(0);
+            *not_fsgs1 |= ((u32)(tr_cc - not_fsgs1) & 0x7ffff) << 5;
+            *not_fsgs2 |= ((u32)(tr_cc - not_fsgs2) & 0x7ffff) << 5;
             svc(SVC_WRMSR);
+            *done_fs |= (u32)(tr_cc - done_fs) & 0x3ffffff;
+            *done_gs |= (u32)(tr_cc - done_gs) & 0x3ffffff;
+            *done_kgs |= (u32)(tr_cc - done_kgs) & 0x3ffffff;
             break;
+        }
         case OP_CLI: {
             if (tr_cpl != 0) { // IOPL is the monitor's to check
                 svc(SVC_CLI);
@@ -2957,6 +1706,9 @@ static void emit_monitor_op(const Insn *in) {
             a.imm = __builtin_offsetof(EngineCtx, irq_pending);
             ldst(1, 4, S0, a);
             a.imm = __builtin_offsetof(EngineCtx, irq_line);
+            ldst(1, 4, S1, a);
+            logic_sh(0, 1, 0, S0, S0, S1, 0, 0);
+            a.imm = __builtin_offsetof(EngineCtx, apic_irr_pending);
             ldst(1, 4, S1, a);
             logic_sh(0, 1, 0, S0, S0, S1, 0, 0);
             u32 *quiet = tr_cc;
@@ -2994,12 +1746,8 @@ static void emit_monitor_op(const Insn *in) {
         case OP_MOV_DR:
             emit_stop(in->rip, "debug registers");
             break;
-        case OP_INVLPG: {
-            Insn t = *in;
-            mov_reg(1, S0, addr_reg(&t));
-            svc(SVC_INVLPG);
-            break;
-        }
+        case OP_INVLPG:
+            break; // shadows stay coherent via write protection; INVLPG never faults at CPL 0
         case OP_INVPCID:
             svc(SVC_INVPCID);
             break;
@@ -3007,6 +1755,11 @@ static void emit_monitor_op(const Insn *in) {
             svc(SVC_WBINVD);
             break;
         case OP_CLTS:
+            if (!ctx_ptr->clts_on_host) {
+                Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr0)};
+                ldst(1, 8, S0, a);
+                tbz(0, S0, 3, 2); // if CR0.TS is already clear, skip SVC_CLTS
+            }
             svc(SVC_CLTS);
             break;
         case OP_LGDT: {
@@ -3066,11 +1819,34 @@ static void emit_monitor_op(const Insn *in) {
                 else
                     ldst(0, 2, S0, addr_prepare(in, 2));
             } else {
-                movimm(S0, in->sub);
                 if (in->rm_reg)
                     mov_reg(1, S1, in->rm);
                 else
                     ldst(1, 2, S1, addr_prepare(in, 2));
+                if (!tr_compat && (in->sub == 0 || in->sub == 3 || in->sub == 4 || in->sub == 5)) {
+                    // In 64-bit mode, reloading ES/DS/FS/GS with a null selector matching the current null selector
+                    // needs no descriptor read or seg_bad change (for FS/GS, Intel clears the hidden base to 0).
+                    ubfx(0, S2, S1, 0, 16);
+                    lsr_imm(0, S3, S2, 2);
+                    u32 *need_svc1 = tr_cc;
+                    cbz(1, 0, S3, 0); // cbnz -> non-null selector
+                    Addr cur = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_sel) + in->sub * 2};
+                    ldst(1, 2, S3, cur);
+                    logic_reg(0, 2, 0, S3, S3, S2);
+                    u32 *need_svc2 = tr_cc;
+                    cbz(1, 0, S3, 0); // cbnz -> selector changed
+                    if (in->sub == 4 || in->sub == 5)
+                        mov_reg(1, in->sub == 4 ? R_FS : R_GS, XZR);
+                    u32 *done = tr_cc;
+                    b_rel(0);
+                    *need_svc1 |= ((u32)(tr_cc - need_svc1) & 0x7ffff) << 5;
+                    *need_svc2 |= ((u32)(tr_cc - need_svc2) & 0x7ffff) << 5;
+                    movimm(S0, in->sub);
+                    svc(SVC_MOV_SEG_WRITE);
+                    *done |= (u32)(tr_cc - done) & 0x3ffffff;
+                    break;
+                }
+                movimm(S0, in->sub);
                 svc(SVC_MOV_SEG_WRITE);
             }
             break;
@@ -3097,29 +1873,34 @@ static void emit_monitor_op(const Insn *in) {
             mov_reg(1, R_GS, S0);
             break;
         case OP_FXSAVE:
-        case OP_FXRSTOR: {
+        case OP_FXRSTOR:
+        case OP_XSAVE:
+        case OP_XRSTOR: {
+            bool is_xsave = (in->op == OP_XSAVE || in->op == OP_XRSTOR);
+            bool is_save = (in->op == OP_FXSAVE || in->op == OP_XSAVE);
             // Probe both ends, so the monitor's access cannot fault for the guest's reasons. TS comes before any fault, hence the NEON word first.
             E(0x4F00E400u | V_MEM);
             int r = addr_reg(in);
             if (r != S0)
                 mov_reg(1, S0, r);
             movimm(S2, in->sz == 8);
-            ubfx(1, S1, S0, 0, 4);
+            ubfx(1, S1, S0, 0, is_xsave ? 6 : 4);
             cbz(0, 1, S1, 2);
             svc(SVC_GP0);
+            int end_off = is_xsave ? 568 : 504;
             Addr a = {.base = S0};
             ldst(1, 8, XZR, a);
-            a.imm = 504;
+            a.imm = end_off;
             ldst(1, 8, XZR, a);
-            if (in->op == OP_FXSAVE) {
+            if (is_save) {
                 a.imm = 0;
                 ldst(1, 8, S1, a);
                 ldst(0, 8, S1, a);
-                a.imm = 504;
+                a.imm = end_off;
                 ldst(1, 8, S1, a);
                 ldst(0, 8, S1, a);
             }
-            svc(in->op == OP_FXSAVE ? SVC_FXSAVE : SVC_FXRSTOR);
+            svc(in->op == OP_FXSAVE ? SVC_FXSAVE : in->op == OP_FXRSTOR ? SVC_FXRSTOR : in->op == OP_XSAVE ? SVC_XSAVE : SVC_XRSTOR);
             break;
         }
         default:
@@ -3134,7 +1915,12 @@ void tr_init(const TrConfig *config) {
     stats.invalidation_profile_enabled = cfg.profile_invalidations;
     cc_base = (u32 *)(cfg.priv + OFF_CC);
     tr_cc = cc_base;
-    cc_cursor = cc_base;
+    cc_cursor[0] = cc_base;
+    cc_cursor[1] = cc_base + CC_PART2_WORD;
+    island_cursor[0] = cc_base + (OFF_STUBS - OFF_CC + STUBS_RESERVED_BYTES) / 4;
+    island_cursor[1] = cc_base + (OFF_STUBS_0B - OFF_CC + STUBS_RESERVED_BYTES) / 4;
+    island_cursor[2] = cc_base + (OFF_STUBS2 - OFF_CC + STUBS_RESERVED_BYTES) / 4;
+    shared_hash_used = 0;
     block_table = (BlockEntry *)(cfg.priv + OFF_BLOCKS);
     pc_map = (PcMap *)(cfg.priv + OFF_PCMAP);
     ctx_ptr = (EngineCtx *)(cfg.priv + OFF_CTX);
@@ -3159,31 +1945,18 @@ void tr_init(const TrConfig *config) {
     tr_page_rep = cfg.page_rep;
     stats.inline_shr8_enabled = cfg.inline_shr8;
     stats.page_rep_enabled = cfg.page_rep;
-    stats.spill_enabled = cfg.p0_spill;
-    stats.spill_chunks = stats.spill_bytes = stats.spill_failures = stats.spill_released = 0;
-    stats.spill_reclaimed = stats.spill_timeouts = 0;
-    stats.p0_direct_chunks = stats.p0_direct_declines = stats.p0_direct_released = 0;
-    stats.spill_preacked = 0;
-    p0_spill_epoch_serial = 0;
     stats.retain_shared_dead_enabled = cfg.retain_shared_dead;
     stats.shared_dead_retained_hints = stats.shared_dead_cleared_hints = 0;
-    cc_limit = cfg.code_cache_bytes ? cfg.code_cache_bytes : CC_SIZE;
-    // Part 0 keeps its byte budget; part 1 spends the same budget in 1 MiB chunks, the last cut at the budget,
-    // so a test can shrink the pool while every chunk boundary stays fixed.
-    p1_chunk_count = (u32)((cc_limit + CHUNK_BYTES - 1) / CHUNK_BYTES);
-    if (p1_chunk_count < 1)
-        p1_chunk_count = 1;
-    if (p1_chunk_count > P1_CHUNKS)
-        p1_chunk_count = P1_CHUNKS;
-    p1_reset_allocator();
-    p0_meta_reset();
-    code_dir_init();
-    spill_set_active(0);
+    cc_limit[0] = cfg.code_cache_bytes ? cfg.code_cache_bytes : CC0_SIZE;
+    cc_limit[1] = cfg.code_cache_bytes ? cfg.code_cache_bytes : CC_SIZE;
     tr_stub_lookup = cfg.stub_lookup;
     tr_stub_ret_miss = cfg.stub_ret_miss;
     tr_stub_pushf = cfg.stub_pushf;
     tr_stub_sahf = cfg.stub_sahf;
-    hblocks = calloc(BLOCKS_MAX * 2, sizeof(HostBlock));
+    hblocks = calloc(BLOCKS_MAX + BLOCKS_MAX_1, sizeof(HostBlock));
+    free(hblock_entry_words);
+    hblock_entry_words = calloc(BLOCKS_MAX + BLOCKS_MAX_1, sizeof(u32));
+    last_tr_block = NULL;
     free(shared_hash_views);
     shared_hash_views = NULL;
     stats.invalidation_membership_enabled = cfg.invalidation_membership;
@@ -3206,8 +1979,42 @@ void tr_init(const TrConfig *config) {
     page_head = calloc(PAGE_HEADS, sizeof(u32));
 }
 
-TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single) {
+static inline u32 crc32c64(u64 v);
+static void shared_hash_insert(u32 key, u64 rip, u64 arm) {
+    if (!cfg.priv || !(key & KEY_DOMAIN) || !arm)
+        return;
+    SharedHashEntry *t = (SharedHashEntry *)(cfg.priv + OFF_SHARED_HASH);
+    u32 h = crc32c64(rip ^ ((u64)key << 40)) & (u32)(SHARED_HASH_ENTRIES - 1);
+    u32 tomb = ~0u;
+    for (u32 n = 0; n < SHARED_HASH_ENTRIES; n++, h = (h + 1) & (u32)(SHARED_HASH_ENTRIES - 1)) {
+        u64 erip = t[h].rip;
+        if (erip == rip && t[h].key == key) {
+            __atomic_store_n(&t[h].arm, arm, __ATOMIC_RELEASE);
+            return;
+        }
+        if (erip == 1 && tomb == ~0u)
+            tomb = h;
+        if (erip == 0) {
+            if (tomb != ~0u) {
+                h = tomb;
+            } else {
+                // Never rebuild in-place while EL0 readers probe concurrently: cap load factor at 75%
+                // until the next parked code-cache reset clears OFF_SHARED_HASH cleanly.
+                if (shared_hash_used >= (SHARED_HASH_ENTRIES * 3) / 4)
+                    return;
+                shared_hash_used++;
+            }
+            t[h].arm = arm;
+            t[h].key = key;
+            __atomic_store_n(&t[h].rip, rip, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single) {
     tr_compat = compat; // the asking vCPU's: ctx_ptr is the first vCPU's, whatever it is running
+    tr_has_avx = has_avx;
     tr_fpcr_merges_scalar = ctx_ptr->fpcr_merges_scalar != 0;
     if (view > view_high)
         view_high = view;
@@ -3225,34 +2032,38 @@ TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip
             if ((hit_key & KEY_DOMAIN) && cpl == 3)
                 stats.shared_found++;
             TrResult r = {0};
+            last_tr_block = &hblocks[hit - 1];
             r.arm = tr_cc_va(cc_base + hblocks[hit - 1].entry_word);
             r.frames[0] = hblocks[hit - 1].frame[0];
             r.frames[1] = hblocks[hit - 1].frame[1];
             r.key = hit_key;
+            if (hit_key & KEY_DOMAIN)
+                shared_hash_insert((u32)hit_key, rip, r.arm);
             return r;
         }
     }
     TrResult r = do_translate(key, view, cr3, cpl, rip, single);
-    if ((r.key & KEY_DOMAIN) && cpl == 3 && !r.unprotected && !r.needs_reset && !r.fetch_fault_va)
+    if ((r.key & KEY_DOMAIN) && cpl == 3 && !r.unprotected)
         stats.shared_blocks++;
+    if (!single && (r.key & KEY_DOMAIN) && !r.unprotected && !r.fetch_fault_va && r.arm)
+        shared_hash_insert((u32)r.key, rip, r.arm);
     return r;
 }
 
-// The block holding a code cache word. The directory names the metadata slice
-// for the word's 1 MiB: part 0's append-only table, a part 1 chunk, or a spill
-// copy. FREE and RETIRED slices hold no block.
+// The block holding a code cache word. Blocks only grow upward, so the table is sorted.
 static HostBlock *block_at(u32 word) {
-    CodeSlot *s = (CodeSlot *)(cfg.priv + OFF_CODE_DIR) + code_slot_index(word);
-    u32 kind = SLOT_KIND_META(__atomic_load_n(&s->meta, __ATOMIC_ACQUIRE));
-    if (kind != SLOT_LINEAR && kind != SLOT_P1 && kind != SLOT_SPILL && kind != SLOT_P0DIRECT)
-        return 0;
-    if (kind == SLOT_P1 && code_slot_index(word) - CC_CHUNKS >= p1_chunk_count)
-        return 0;
-    BlockEntry *t = (BlockEntry *)(cfg.priv + SLOT_TABLE_OFF(s));
-    u32 first = kind == SLOT_LINEAR ? 0 : 1;
-    u32 used = kind == SLOT_LINEAR ? hblock_count[0] : block_slice_used(t);
-    BlockEntry *b = block_in_slice(t, first, used, word);
-    return b ? &hblocks[b->hb_index] : 0;
+    if (last_tr_block && last_tr_block->entry_word == word)
+        return last_tr_block;
+    int part = word >= CC_PART2_WORD;
+    u32 first = BLOCK_BASE(part), lo = first, hi = first + hblock_count[part];
+    while (lo < hi) {
+        u32 mid = (lo + hi) / 2;
+        if (hblock_entry_words[mid] <= word)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo != first ? &hblocks[lo - 1] : 0;
 }
 
 // A cross-key transfer cannot bind permanently to one view's ARM target. Give
@@ -3263,41 +2074,35 @@ static HostBlock *block_at(u32 word) {
 void tr_lookup_tail(uint64_t site, uint64_t target) {
     u32 *s = cc_host(site), was = *s;
     bool call = (was & 0xFC000000u) == 0x94000000u;
-    bool jump = was == (0xD4000001u | SVC_DIRECT << 5) || was == (0xD4000001u | SVC_JCC << 5);
+    bool jump = was == (0xD4000001u | SVC_DIRECT << 5) || was == (0xD4000001u | SVC_JCC << 5) || was == (0xD4000001u | SVC_DEAD << 5);
     if (!call && !jump)
         return;
-    u32 word = (u32)(s - cc_base);
-    CodeSlot *slot = (CodeSlot *)(cfg.priv + OFF_CODE_DIR) + code_slot_index(word);
-    u32 kind = SLOT_KIND_META(__atomic_load_n(&slot->meta, __ATOMIC_ACQUIRE));
-    u32 chunk = 0, *tail;
-    if (kind == SLOT_P1) {
-        chunk = code_slot_index(word) - CC_CHUNKS;
-        if (chunk >= p1_chunk_count || chunk_cursor[chunk] + P1_TAIL_WORDS > chunk_words(chunk))
-            return; // the site's chunk is full: leave the stub alone rather than reset the cache
-        tail = tr_cc = P1_CHUNK_CC(chunk) + chunk_cursor[chunk];
-        cur_part = 1;
-    } else if (kind == SLOT_LINEAR || kind == SLOT_SPILL || kind == SLOT_P0DIRECT) {
-        // Part 0 code, whether it was emitted there, copied there, or written in place
-        // by a P0-direct chunk: a tail is ordinary part 0 append, skipping over non-linear slots.
-        u32 next_w = (u32)(cc_cursor - cc_base);
-        if (!p0_linear_find(next_w, P1_TAIL_WORDS, &next_w))
+    cur_part = (u32)(s - cc_base) >= CC_PART2_WORD; // in reach of its site
+    cc_skip_stubs(cur_part);
+    tr_cc = cc_cursor[cur_part];
+    u32 *tail = tr_cc;
+    i64 dt = tail - s;
+    if (dt < -(1 << 25) || dt >= (1 << 25)) {
+        // Tail cursor crossed out of +-128 MB reach of site: emit the 5-word lookup tail in the site's bank midpoint island region.
+        int bank = cc_bank(s);
+        u32 *isl_end = cc_base + (bank_stubs_off(bank) + STUBS_BYTES - OFF_CC) / 4;
+        if (island_cursor[bank] + 10 > isl_end)
             return;
-        cc_cursor = cc_base + next_w;
-        tail = tr_cc = cc_cursor;
-        cur_part = 0;
+        tr_cc = island_cursor[bank];
+        tail = tr_cc;
+        movimm(S0, target);
+        mov_reg(1, S4, LR);
+        bl_rel((int)((i64)(STUB(tr_stub_lookup) - tr_cc_va(tr_cc)) / 4));
+        mov_reg(1, LR, S4);
+        br(S2);
+        island_cursor[bank] = tr_cc;
     } else {
-        return; // FREE or RETIRED: no code may be appended here
-    }
-    movimm(S0, target);
-    mov_reg(1, S4, LR);
-    bl_rel((int)((i64)(STUB(tr_stub_lookup) - tr_cc_va(tr_cc)) / 4));
-    mov_reg(1, LR, S4);
-    br(S2);
-    if (cur_part) {
-        chunk_cursor[chunk] = (u32)(tr_cc - P1_CHUNK_CC(chunk));
-    } else {
-        cc_cursor = tr_cc;
-        code_dir_mark_linear((u32)(tail - cc_base), (u32)(tr_cc - cc_base));
+        movimm(S0, target);
+        mov_reg(1, S4, LR);
+        bl_rel((int)((i64)(STUB(tr_stub_lookup) - tr_cc_va(tr_cc)) / 4));
+        mov_reg(1, LR, S4);
+        br(S2);
+        cc_cursor[cur_part] = tr_cc;
     }
     sys_icache_invalidate(tail, (u8 *)tr_cc - (u8 *)tail);
     code_published();
@@ -3328,20 +2133,42 @@ void tr_link(uint64_t site, int kind, uint64_t arm, int key) {
     if (!same_domain || site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // a dead block's entry may have come back: that site runs on as it is
         return;
     i64 d = ((i64)arm - (i64)site) >> 2;
-    if (d < -(1 << 25) || d >= (1 << 25)) // the parts of the cache are out of reach of each other
+    if (d < -(1 << 25) || d >= (1 << 25)) {
+        // Cross-half/cross-bank link inside one code cache part: reuse or allocate a 3-word adrp+add+br island in the site's bank stubs region.
+        int part = (u32)(s - cc_base) >= CC_PART2_WORD;
+        int arm_part = (u32)(cc_host(arm) - cc_base) >= CC_PART2_WORD;
+        if (part != arm_part)
+            return;
+        HostBlock *to = block_at((u32)(cc_host(arm) - cc_base));
+        if (to && cc_base + to->entry_word != cc_host(arm))
+            to = NULL;
+        u32 *isl = get_or_alloc_island(cc_bank(s), to, arm);
+        if (!isl)
+            return;
+        i64 di = ((i64)tr_cc_va(isl) - (i64)site) >> 2;
+        if (di >= -(1 << 25) && di < (1 << 25)) {
+            if (__atomic_compare_exchange_n(s, &was, (kind == SVC_CALL ? 0x94000000u : 0x14000000u) | ((u32)di & 0x3ffffff), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                sys_icache_invalidate(s, 4);
+        }
         return;
+    }
     if (!__atomic_compare_exchange_n(s, &was, (kind == SVC_CALL ? 0x94000000u : 0x14000000u) | ((u32)d & 0x3ffffff), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return;
-    sys_icache_invalidate(s, 4);
     if (kind == SVC_JCC) { // the stub's fourth word locates the conditional branch: go straight to the block if it reaches
         u32 back = s[3];
         u32 *cond = s - back;
         i64 off = ((i64)arm - (i64)tr_cc_va(cond)) >> 2;
         if (off >= -(1 << 18) && off < (1 << 18)) {
             *cond = (*cond & ~(0x7ffffu << 5)) | ((u32)off & 0x7ffff) << 5;
+            size_t span = (size_t)((u8 *)(s + 1) - (u8 *)cond);
+            if (span <= 256) {
+                sys_icache_invalidate(cond, span);
+                return;
+            }
             sys_icache_invalidate(cond, 4);
         }
     }
+    sys_icache_invalidate(s, 4);
 }
 
 static u64 *hash_table(int view) { return (u64 *)(cfg.priv + OFF_HASH + (u64)view * HASH_BYTES); }
@@ -3353,7 +2180,7 @@ static inline u32 crc32c64(u64 v) {
 }
 
 // A lookup ends at an empty slot, in the stub and in the monitor, so a table must always have some. It is only a cache of the block map: when it fills, start again.
-// hash_slots_used is declared at the top: the spill poison path clears a view's table too.
+static u32 hash_slots_used[MAX_VIEWS];
 
 // Keys only: another vCPU may be reading a slot, and a key it has seen stays good with the address beside it, if only for a block that may be dead by now, which is safe to enter.
 static void hash_empty(int view) {
@@ -3421,8 +2248,7 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
             else
                 hash_slots_used[view]++;
             t[h * 2 + 1] = arm;
-            __sync_synchronize();
-            t[h * 2] = rip;
+            __atomic_store_n(&t[h * 2], rip, __ATOMIC_RELEASE);
             return;
         }
     }
@@ -3493,6 +2319,19 @@ static void hash_remove_entry(int view, u64 rip, u64 arm, bool sample) {
 
 static void invalidate_shared_hashes(u32 idx, bool sample) {
     HostBlock *hb = &hblocks[idx];
+    if (cfg.priv && (hb->view & KEY_DOMAIN)) {
+        SharedHashEntry *st = (SharedHashEntry *)(cfg.priv + OFF_SHARED_HASH);
+        u32 sh = crc32c64(hb->rip ^ ((u64)hb->view << 40)) & (u32)(SHARED_HASH_ENTRIES - 1);
+        for (u32 n = 0; n < SHARED_HASH_ENTRIES; n++, sh = (sh + 1) & (u32)(SHARED_HASH_ENTRIES - 1)) {
+            u64 erip = st[sh].rip;
+            if (!erip)
+                break;
+            if (erip == hb->rip && st[sh].key == hb->view) {
+                __atomic_store_n(&st[sh].rip, 1, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+    }
     if (cfg.invalidation_membership && stats.invalidation_membership_reliable && idx < BLOCKS_MAX) {
         for (u32 group = 0; group < MAX_VIEWS / 64; group++) {
             u64 bits = shared_hash_views[idx][group];
@@ -3550,12 +2389,6 @@ static void kill_block(u32 idx) {
     // and dead-block reuse can revive an entry. Conservative membership never makes lookup entries lazy.
     u32 *entry = cc_base + hb->entry_word;
     *entry = WORD_DEAD;
-    // A spilled block's part 1 copy is still executable, and a direct branch may still reach it: poison both.
-    if (hb->old_entry_word != ~0u && hb->old_entry_word != hb->entry_word) {
-        u32 *old = cc_base + hb->old_entry_word;
-        *old = WORD_DEAD;
-        sys_icache_invalidate(old, 4);
-    }
     if (sample) {
         u64 began = mach_absolute_time();
         sys_icache_invalidate(entry, 4);
@@ -3631,56 +2464,39 @@ int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, boo
     return n;
 }
 
+int tr_invalidate_view_va_batch(const uint64_t *vas, const uint64_t *metas, uint32_t count) {
+    int total = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t m = metas[i];
+        int view = (int)(m & 0xffffu);
+        uint32_t why = (uint32_t)((m >> 16) & 0xffu);
+        bool unmoved = ((m >> 24) & 1u) != 0;
+        bool keeper = ((m >> 25) & 1u) != 0;
+        total += tr_invalidate_view_va(view, vas[i], why, unmoved, keeper);
+    }
+    return total;
+}
+
 void tr_view_drop(int view) {
     stats.kill_calls[KILL_VIEW_DROP]++;
     for (u32 it = view_head[view]; it; it = hblocks[it - 1].next_in_view) {
-        HostBlock *hb = &hblocks[it - 1];
-        hb->on_view = false;
-        if (!hb->dead) {
+        hblocks[it - 1].on_view = false;
+        if (!hblocks[it - 1].dead) {
             kill_block(it - 1);
             stats.killed[KILL_VIEW_DROP]++;
         }
-        forget_dead_hint(it - 1);
     }
     view_head[view] = 0;
-    // Its blocks are dead and unregistered, so the code and metadata can be reused now. This is what makes
-    // process churn reclaim part 1 without a global reset.
-    p1_release_view_chunks((u32)view);
-    view_p1_bytes[view] = 0;
-    view_p1_blocks[view] = 0;
     memset(hash_table(view), 0, HASH_BYTES);
     hash_slots_used[view] = 0;
-    ctx_ptr->tr_flushed = 1;
 }
 
-void tr_dump_view_usage(void) {
-    u32 order[MAX_VIEWS];
-    u64 total = 0;
-    for (u32 i = 0; i < MAX_VIEWS; i++) { order[i] = i; total += view_p1_bytes[i]; }
-    for (u32 i = 1; i < MAX_VIEWS; i++) {
-        u32 v = order[i], j = i;
-        while (j && view_p1_bytes[order[j - 1]] < view_p1_bytes[v]) { order[j] = order[j - 1]; j--; }
-        order[j] = v;
-    }
-    fprintf(stderr, "view usage: p1 total %llu bytes, p0 %llu bytes, top:", (unsigned long long)total, (unsigned long long)p0_code_bytes);
-    u32 shown = 0;
-    for (u32 i = 0; i < MAX_VIEWS && shown < 12 && view_p1_bytes[order[i]]; i++, shown++)
-        fprintf(stderr, " %u:%llu/%u", order[i], (unsigned long long)view_p1_bytes[order[i]], view_p1_blocks[order[i]]);
-    if (shown < MAX_VIEWS && total) {
-        u64 rest = 0;
-        for (u32 i = shown; i < MAX_VIEWS; i++) rest += view_p1_bytes[order[i]];
-        if (rest) fprintf(stderr, " +%llu", (unsigned long long)rest);
-    }
-    fprintf(stderr, "\n");
-}
 void tr_flush_all(void) {
     if (ctx_ptr->vcpu_count > 1) { // other vCPUs are running in this cache: the host gets them out first, and calls tr_flush_parked
         fprintf(stderr, "engine stop: code cache reset with other vCPUs running\n");
         abort();
     }
-    // Part 0 past its soft watermark needs a full reset: a private reset keeps the cursor and the shared code,
-    // so the same watermark would fire again on the next translation. Decide here, while a full reset is cheap.
-    tr_flush_parked(tr_needs_full_reset());
+    tr_flush_parked(false);
 }
 
 // After new code is written and its cache maintenance done, before any lookup or
@@ -3688,23 +2504,65 @@ void tr_flush_all(void) {
 static void code_published(void) {
     static u64 generation;
     u64 g = ++generation;
-    for (u64 i = 0; i < MAX_VCPUS; i++)
+    u64 n = ctx_ptr->vcpu_count ? ctx_ptr->vcpu_count : 1;
+    if (n > MAX_VCPUS)
+        n = MAX_VCPUS;
+    for (u64 i = 0; i < n; i++)
         __atomic_store_n(&((EngineCtx *)(cfg.priv + OFF_CTX + i * CTX_SLOT))->code_gen, g, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_SEQ_CST); // before a hash key or an existing key's new value
 }
 
-static void clear_code(u32 *from, u32 *to) {
+static void clear_code_span(u32 *from, u32 *to) {
     if (to <= from)
         return;
     memset(from, 0, (size_t)((u8 *)to - (u8 *)from));
     sys_icache_invalidate(from, (size_t)((u8 *)to - (u8 *)from));
 }
 
+static void clear_code(u32 *from, u32 *to) {
+    int part = from >= cc_base + CC_PART2_WORD;
+    if (!part) {
+        u32 *s0_lo = cc_base + (OFF_STUBS - OFF_CC) / 4;
+        u32 *s0_hi = s0_lo + STUBS_BYTES / 4;
+        u32 *s1_lo = cc_base + (OFF_STUBS_0B - OFF_CC) / 4;
+        u32 *s1_hi = s1_lo + STUBS_BYTES / 4;
+        u32 *cur = from;
+        if (cur < s0_lo && to > s0_lo) {
+            clear_code_span(cur, s0_lo);
+            cur = s0_hi;
+        }
+        if (cur < s1_lo && to > s1_lo) {
+            clear_code_span(cur, s1_lo);
+            cur = s1_hi;
+        }
+        if (cur < to)
+            clear_code_span(cur, to);
+        u32 *isl0 = s0_lo + STUBS_RESERVED_BYTES / 4;
+        clear_code_span(isl0, island_cursor[0]);
+        island_cursor[0] = isl0;
+        u32 *isl1 = s1_lo + STUBS_RESERVED_BYTES / 4;
+        clear_code_span(isl1, island_cursor[1]);
+        island_cursor[1] = isl1;
+        if (cfg.priv) {
+            memset(cfg.priv + OFF_SHARED_HASH, 0, SHARED_HASH_BYTES);
+            shared_hash_used = 0;
+        }
+        return;
+    }
+    u32 *s_lo = cc_base + (OFF_STUBS2 - OFF_CC) / 4;
+    u32 *s_hi = s_lo + STUBS_BYTES / 4;
+    if (to > s_lo && from < s_hi) {
+        clear_code_span(from, s_lo);
+        clear_code_span(s_hi, to);
+    } else {
+        clear_code_span(from, to);
+    }
+    u32 *isl_base = s_lo + STUBS_RESERVED_BYTES / 4;
+    clear_code_span(isl_base, island_cursor[2]);
+    island_cursor[2] = isl_base;
+}
+
 void tr_flush_parked(bool everything) {
-    tr_dump_view_usage();
-    memset(view_p1_bytes, 0, sizeof view_p1_bytes);
-    memset(view_p1_blocks, 0, sizeof view_p1_blocks);
-    p0_code_bytes = 0;
     everything = everything || part_full(0);
     ctx_ptr->tr_flushed = 1;
     memset(frame_head, 0, (cfg.ram_size >> 12) * sizeof(u32));
@@ -3713,36 +2571,32 @@ void tr_flush_parked(bool everything) {
     memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
     flush_dead_slots(everything);
     for (int v = 0; v <= view_high; v++)
-        memset(hash_table(v), 0, HASH_BYTES);
+        if (hash_slots_used[v])
+            memset(hash_table(v), 0, HASH_BYTES);
     memset(hash_slots_used, 0, sizeof hash_slots_used);
     membership_clear_all(); // Both full and private-part flushes empty ALL view hashes before any block index is reused.
     // Return the reused span to zeros (UDF). A core may prefetch past the
     // cursor before the next translation lands there, and with old code left
     // in place that stale fetch would run silently. A zero traps, and the
     // monitor retries it once after synchronizing.
-    for (u32 chunk = 0; chunk < p1_chunk_count; chunk++)
-        clear_code(P1_CHUNK_CC(chunk), P1_CHUNK_CC(chunk) + chunk_cursor[chunk]);
-    // Part 1's blocks are gone; any part 0 slice that copies one must go too, even for a private reset that
-    // preserves ordinary part 0 code. P0-direct blocks are private too, so their slots go with the same reset.
-    // This runs after the part 1 clear because the spill release uses each chunk's cursor.
-    p0_direct_release_all();
-    p0_spill_release_all();
-    // Every chunk is free again, including any view still listed as its owner.
-    p1_reset_allocator();
+    clear_code(cc_base + CC_PART2_WORD, cc_cursor[1]);
     if (everything)
-        clear_code(cc_base, cc_cursor);
+        clear_code(cc_base, cc_cursor[0]);
+    cc_cursor[1] = cc_base + CC_PART2_WORD;
     hblock_count[1] = 0;
+    last_tr_block = NULL;
+    pc_map_used[1] = (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap);
     read_copied[1] = READ_COPY_BYTES / 2;
     ctx_ptr->block_count_private = 0;
     if (everything) {
         stats.cache_resets++;
-        cc_cursor = cc_base;
+        if (frame_first_cr3)
+            memset(frame_first_cr3, 0, frame_first_cr3_count * sizeof(u32));
+        cc_cursor[0] = cc_base;
         hblock_count[0] = 0;
-        pc_map_used = 0;
+        pc_map_used[0] = 0;
         read_copied[0] = 1;
         ctx_ptr->block_count = 0;
-        p0_meta_reset(); // no P0-direct slot survives a full reset; its metadata region is whole
-        code_dir_init(); // part 0's slices are free again; part 1 keeps its chunk slices
         return;
     }
     stats.cache_private_resets++;

@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)fullScreenMenuBarPreferenceChanged;
 /// Opens/focuses the window without starting an emulator or acquiring the disk.
 + (void)showMachineWindow:(VIMMachine *)machine;
 /// Read-only toolbar layout inspection, without booting or opening menus.
@@ -40,6 +41,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSArray<NSString *> *)runningMachineNames;
 + (void)requestShutdownAll;
 - (IBAction)configureMachine:(id)sender;
+- (IBAction)showSnapshots:(id)sender;
 - (IBAction)startAgain:(id)sender;
 - (IBAction)shutdown:(id)sender;
 - (IBAction)forceStop:(id)sender;
@@ -48,6 +50,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)finishGraphicsSetup:(id)sender;
 - (IBAction)checkGraphicsSetup:(id)sender;
 - (IBAction)showGuestDiagnostics:(id)sender;
+- (IBAction)togglePerformanceHUD:(id)sender;
 - (void)releaseGuestKeys;
 - (NSMenu *)deviceMenuForKind:(NSString *)kind;
 - (IBAction)sendMenuShortcut:(NSMenuItem *)sender;

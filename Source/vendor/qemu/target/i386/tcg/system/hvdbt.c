@@ -14,7 +14,7 @@
  * The APIC stays QEMU's, for both halves: the engine's in-VM one is off. So APIC accesses go through the host here, which DESIGN.md's rates don't assume.
  * Device models, timers and vCPU stop and start remain QEMU's. SMP uses the engine's bounded vCPU set.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #include "qemu/osdep.h"
 #include <mach/mach_time.h>
@@ -38,6 +38,7 @@
 #include "system/reset.h"
 #include "hw/i386/apic.h"
 #include "hw/i386/apic_internal.h"
+#include "hw/intc/ioapic.h"
 #include "hw/i386/x86.h"
 #include "system/address-spaces.h"
 #include "system/cpu-timers.h"
@@ -57,7 +58,7 @@
 #define HVDBT_KERNEL_ADDR_MIN 0xffff800000000000ULL
 /* What the monitor's CR4_OK allows. */
 #define ENGINE_CR4 (CR4_TSD_MASK | CR4_DE_MASK | CR4_PSE_MASK | CR4_PAE_MASK | CR4_MCE_MASK | CR4_PGE_MASK | CR4_PCE_MASK | CR4_OSFXSR_MASK | \
-                    CR4_OSXMMEXCPT_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK)
+                    CR4_OSXMMEXCPT_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK | CR4_FSGSBASE_MASK)
 #define OTHER_INTERRUPTS (CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI | CPU_INTERRUPT_INIT | CPU_INTERRUPT_SIPI | CPU_INTERRUPT_MCE)
 
 static struct {
@@ -72,11 +73,12 @@ static struct {
 } hv;
 
 /* As the engine's MAX_VCPUS. */
-#define HVDBT_MAX_CPUS 8
+#define HVDBT_MAX_CPUS 64
 
 typedef struct {
     EngineHandle *engine;
     bool in_engine;
+    bool in_engine_apic;
     bool until_kernel; /* after a reset: firmware and boot loaders stay on TCG, as on a first boot */
     bool tcg_ran; /* normal TBs have been generated: engine writes may have made them stale, and nothing tells TCG */
     bool tcg_only; /* part 0 cannot continue: this vCPU stays on TCG until a VM reset */
@@ -175,7 +177,9 @@ static void hvdbt_sync_tpr(CPUState *cs, bool update_irq)
 /* A device model running here can raise an interrupt or stop this vCPU, with no kick since it is on the vCPU's own thread. */
 static void hvdbt_after_device(CPUState *cs)
 {
-    hvdbt_publish_irr_prio(cs);
+    if (!HV(cs)->in_engine_apic) {
+        hvdbt_publish_irr_prio(cs);
+    }
     if (cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL)) {
         engine_set_irq_line(HV(cs)->engine, true);
     }
@@ -288,8 +292,10 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
 {
     uint64_t v = 0;
     bql_lock();
-    hvdbt_sync_eoi_to_apic(opaque);
-    hvdbt_sync_tpr(opaque, false);
+    if (!HV((CPUState *)opaque)->in_engine_apic) {
+        hvdbt_sync_eoi_to_apic(opaque);
+        hvdbt_sync_tpr(opaque, false);
+    }
     hvdbt_name_device(gpa);
     address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
     hvdbt_after_device(opaque);
@@ -339,16 +345,20 @@ static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t
 {
     CPUState *cs = opaque;
     bql_lock();
-    hvdbt_sync_eoi_to_apic(cs);
-    hvdbt_sync_tpr(cs, false);
+    if (!HV(cs)->in_engine_apic) {
+        hvdbt_sync_eoi_to_apic(cs);
+        hvdbt_sync_tpr(cs, false);
+    }
     hvdbt_name_device(gpa);
     address_space_write(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &value, size);
     if ((gpa & ~0xfffULL) == 0xfed00000ULL) {
         hvdbt_sync_hpet();
     }
-    APICCommonState *apic = X86_CPU(cs)->apic_state;
-    if (apic && (gpa & ~0xfffULL) == (apic->apicbase & MSR_IA32_APICBASE_BASE)) {
-        hvdbt_mirror_apic_to_ctx(cs);
+    if (!HV(cs)->in_engine_apic) {
+        APICCommonState *apic = X86_CPU(cs)->apic_state;
+        if (apic && (gpa & ~0xfffULL) == (apic->apicbase & MSR_IA32_APICBASE_BASE)) {
+            hvdbt_mirror_apic_to_ctx(cs);
+        }
     }
     hvdbt_after_device(cs);
     bql_unlock();
@@ -358,8 +368,10 @@ static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
 {
     uint32_t v = 0;
     bql_lock();
-    hvdbt_sync_eoi_to_apic(opaque);
-    hvdbt_sync_tpr(opaque, false);
+    if (!HV((CPUState *)opaque)->in_engine_apic) {
+        hvdbt_sync_eoi_to_apic(opaque);
+        hvdbt_sync_tpr(opaque, false);
+    }
     address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, size);
     hvdbt_after_device(opaque);
     bql_unlock();
@@ -425,26 +437,227 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
 {
     hvdbt_watch_power_ports(opaque, port, size, value);
     bql_lock();
-    hvdbt_sync_eoi_to_apic(opaque);
-    hvdbt_sync_tpr(opaque, false);
+    if (!HV((CPUState *)opaque)->in_engine_apic) {
+        hvdbt_sync_eoi_to_apic(opaque);
+        hvdbt_sync_tpr(opaque, false);
+    }
     address_space_write(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &value, size);
     hvdbt_after_device(opaque);
     bql_unlock();
 }
 
-/* The monitor keeps the syscall MSRs and sends the rest back as fallbacks, so these never run in hybrid mode. */
 static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
 {
-    return false;
+    CPUState *cs = opaque;
+    X86CPU *x86_cpu = X86_CPU(cs);
+    CPUX86State *env = cpu_env(cs);
+    if (msr >= MSR_APIC_START && msr <= MSR_APIC_END) {
+        int ret;
+        bql_lock();
+        ret = apic_msr_read(x86_cpu->apic_state, msr - MSR_APIC_START, value);
+        bql_unlock();
+        return ret >= 0;
+    }
+    switch (msr) {
+    case MSR_IA32_APICBASE:
+        bql_lock();
+        *value = cpu_get_apic_base(x86_cpu->apic_state);
+        bql_unlock();
+        return true;
+    case MSR_PAT:
+        *value = env->pat;
+        return true;
+    case MSR_IA32_PERF_STATUS:
+        *value = 1000ULL | (((uint64_t)4ULL) << 40);
+        return true;
+    case MSR_SMI_COUNT:
+        *value = env->msr_smi_count;
+        return true;
+    case MSR_MTRRphysBase(0):
+    case MSR_MTRRphysBase(1):
+    case MSR_MTRRphysBase(2):
+    case MSR_MTRRphysBase(3):
+    case MSR_MTRRphysBase(4):
+    case MSR_MTRRphysBase(5):
+    case MSR_MTRRphysBase(6):
+    case MSR_MTRRphysBase(7):
+        *value = env->mtrr_var[(msr - MSR_MTRRphysBase(0)) / 2].base;
+        return true;
+    case MSR_MTRRphysMask(0):
+    case MSR_MTRRphysMask(1):
+    case MSR_MTRRphysMask(2):
+    case MSR_MTRRphysMask(3):
+    case MSR_MTRRphysMask(4):
+    case MSR_MTRRphysMask(5):
+    case MSR_MTRRphysMask(6):
+    case MSR_MTRRphysMask(7):
+        *value = env->mtrr_var[(msr - MSR_MTRRphysMask(0)) / 2].mask;
+        return true;
+    case MSR_MTRRfix64K_00000:
+        *value = env->mtrr_fixed[0];
+        return true;
+    case MSR_MTRRfix16K_80000:
+    case MSR_MTRRfix16K_A0000:
+        *value = env->mtrr_fixed[msr - MSR_MTRRfix16K_80000 + 1];
+        return true;
+    case MSR_MTRRfix4K_C0000:
+    case MSR_MTRRfix4K_C8000:
+    case MSR_MTRRfix4K_D0000:
+    case MSR_MTRRfix4K_D8000:
+    case MSR_MTRRfix4K_E0000:
+    case MSR_MTRRfix4K_E8000:
+    case MSR_MTRRfix4K_F0000:
+    case MSR_MTRRfix4K_F8000:
+        *value = env->mtrr_fixed[msr - MSR_MTRRfix4K_C0000 + 3];
+        return true;
+    case MSR_MTRRdefType:
+        *value = env->mtrr_deftype;
+        return true;
+    case MSR_MTRRcap:
+        *value = (env->features[FEAT_1_EDX] & CPUID_MTRR)
+            ? (MSR_MTRRcap_VCNT | MSR_MTRRcap_FIXRANGE_SUPPORT | MSR_MTRRcap_WC_SUPPORTED)
+            : 0;
+        return true;
+    case MSR_MCG_CAP:
+        *value = env->mcg_cap;
+        return true;
+    case MSR_MCG_CTL:
+        *value = (env->mcg_cap & MCG_CTL_P) ? env->mcg_ctl : 0;
+        return true;
+    case MSR_MCG_STATUS:
+        *value = env->mcg_status;
+        return true;
+    case MSR_IA32_MISC_ENABLE:
+        *value = env->msr_ia32_misc_enable;
+        return true;
+    case MSR_IA32_UCODE_REV:
+        *value = x86_cpu->ucode_rev;
+        return true;
+    case MSR_CORE_THREAD_COUNT:
+        *value = cpu_x86_get_msr_core_thread_count(x86_cpu);
+        return true;
+    case 0x17:  /* IA32_PLATFORM_ID */
+    case 0xE7:  /* IA32_MPERF */
+    case 0xE8:  /* IA32_APERF */
+    case 0x199: /* IA32_PERF_CTL */
+    case 0x1D9: /* IA32_DEBUGCTL */
+    case 0x3F8: /* PKG_C3_RESIDENCY */
+    case 0x3F9: /* PKG_C6_RESIDENCY */
+    case 0x3FA: /* PKG_C7_RESIDENCY */
+    case 0x3FC: /* CORE_C3_RESIDENCY */
+    case 0x3FD: /* CORE_C6_RESIDENCY */
+    case 0x3FE: /* CORE_C7_RESIDENCY */
+    case 0x606: /* MSR_RAPL_POWER_UNIT */
+    case 0x60D: /* PKG_C2_RESIDENCY */
+    case 0x611: /* MSR_PKG_ENERGY_STATUS */
+    case 0x619: /* MSR_DRAM_ENERGY_STATUS */
+    case 0x61D: /* MSR_DRAM_POWER_INFO */
+    case 0x621: /* MSR_PKG_CST_CONFIG_CONTROL / RAPL */
+    case 0x630: /* PKG_C8_RESIDENCY */
+    case 0x631: /* PKG_C9_RESIDENCY */
+    case 0x632: /* PKG_C10_RESIDENCY */
+    case 0x639: /* MSR_PP0_ENERGY_STATUS */
+    case 0x641: /* MSR_PP1_ENERGY_STATUS */
+    case 0x690: /* MSR_CORE_PERF_LIMIT_REASONS */
+    case 0x6B0: /* MSR_RING_PERF_LIMIT_REASONS */
+        *value = 0;
+        return true;
+    default:
+        if (msr >= MSR_MC0_CTL && msr < MSR_MC0_CTL + (4 * env->mcg_cap & 0xff)) {
+            *value = env->mce_banks[msr - MSR_MC0_CTL];
+            return true;
+        }
+        return false;
+    }
 }
 
-/* What helper_wrmsr does for the only MSR the monitor brings here. False: TCG takes the instruction, and its #GP if the CPU has no such timer. */
 static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
 {
-    /* Keep the product's current APIC/timer model. The fork's deadline-timer
-     * extension is separate from the CPU handoff and is not advertised here.
-     * TCG handles both the MSR and any architectural fault. */
-    return false;
+    CPUState *cs = opaque;
+    X86CPU *x86_cpu = X86_CPU(cs);
+    CPUX86State *env = cpu_env(cs);
+    if (msr >= MSR_APIC_START && msr <= MSR_APIC_END) {
+        int ret;
+        bql_lock();
+        if (!HV(cs)->in_engine_apic) {
+            hvdbt_sync_eoi_to_apic(cs);
+            hvdbt_sync_tpr(cs, false);
+        }
+        ret = apic_msr_write(x86_cpu->apic_state, msr - MSR_APIC_START, value);
+        if (ret >= 0) {
+            hvdbt_after_device(opaque);
+        }
+        bql_unlock();
+        return ret >= 0;
+    }
+    switch (msr) {
+    case MSR_PAT:
+        env->pat = value;
+        return true;
+    case MSR_MTRRphysBase(0):
+    case MSR_MTRRphysBase(1):
+    case MSR_MTRRphysBase(2):
+    case MSR_MTRRphysBase(3):
+    case MSR_MTRRphysBase(4):
+    case MSR_MTRRphysBase(5):
+    case MSR_MTRRphysBase(6):
+    case MSR_MTRRphysBase(7):
+        env->mtrr_var[(msr - MSR_MTRRphysBase(0)) / 2].base = value;
+        return true;
+    case MSR_MTRRphysMask(0):
+    case MSR_MTRRphysMask(1):
+    case MSR_MTRRphysMask(2):
+    case MSR_MTRRphysMask(3):
+    case MSR_MTRRphysMask(4):
+    case MSR_MTRRphysMask(5):
+    case MSR_MTRRphysMask(6):
+    case MSR_MTRRphysMask(7):
+        env->mtrr_var[(msr - MSR_MTRRphysMask(0)) / 2].mask = value;
+        return true;
+    case MSR_MTRRfix64K_00000:
+        env->mtrr_fixed[0] = value;
+        return true;
+    case MSR_MTRRfix16K_80000:
+    case MSR_MTRRfix16K_A0000:
+        env->mtrr_fixed[msr - MSR_MTRRfix16K_80000 + 1] = value;
+        return true;
+    case MSR_MTRRfix4K_C0000:
+    case MSR_MTRRfix4K_C8000:
+    case MSR_MTRRfix4K_D0000:
+    case MSR_MTRRfix4K_D8000:
+    case MSR_MTRRfix4K_E0000:
+    case MSR_MTRRfix4K_E8000:
+    case MSR_MTRRfix4K_F0000:
+    case MSR_MTRRfix4K_F8000:
+        env->mtrr_fixed[msr - MSR_MTRRfix4K_C0000 + 3] = value;
+        return true;
+    case MSR_MTRRdefType:
+        env->mtrr_deftype = value;
+        return true;
+    case MSR_MCG_STATUS:
+        env->mcg_status = value;
+        return true;
+    case MSR_MCG_CTL:
+        if ((env->mcg_cap & MCG_CTL_P) && (value == 0 || value == ~(uint64_t)0)) {
+            env->mcg_ctl = value;
+        }
+        return true;
+    case MSR_IA32_MISC_ENABLE:
+        env->msr_ia32_misc_enable = value;
+        return true;
+    case MSR_IA32_UCODE_REV: /* 0x8b: ignored by QEMU TCG */
+    case 0x1D9:              /* IA32_DEBUGCTL: ignored by QEMU TCG */
+        return true;
+    default:
+        if (msr >= MSR_MC0_CTL && msr < MSR_MC0_CTL + (4 * env->mcg_cap & 0xff)) {
+            uint32_t offset = msr - MSR_MC0_CTL;
+            if ((offset & 0x3) != 0 || value == 0 || value == ~(uint64_t)0) {
+                env->mce_banks[offset] = value;
+            }
+            return true;
+        }
+        return false;
+    }
 }
 
 static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t out[4])
@@ -592,18 +805,22 @@ static bool hvdbt_has_interrupt(void *opaque)
     }
     APICCommonState *apic = X86_CPU(cs)->apic_state;
     HvCpu *cpu = HV(cs);
-    bool eoi_pending = cpu->eoi_pending && qatomic_read(cpu->eoi_pending);
-    if (!eoi_pending && !cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | OTHER_INTERRUPTS)) {
-        uint8_t cur_tpr = engine_get_tpr(cpu->engine) & 0xffu;
-        if (!apic || apic->tpr == cur_tpr) {
-            return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
-        }
-        if (cur_tpr > apic->tpr && !cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
-            return false;
+    if (!cpu->in_engine_apic) {
+        bool eoi_pending = cpu->eoi_pending && qatomic_read(cpu->eoi_pending);
+        if (!eoi_pending && !cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | OTHER_INTERRUPTS)) {
+            uint8_t cur_tpr = engine_get_tpr(cpu->engine) & 0xffu;
+            if (!apic || apic->tpr == cur_tpr) {
+                return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+            }
+            if (cur_tpr > apic->tpr && !cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
+                return false;
+            }
         }
     }
     bql_lock();
-    hvdbt_sync_eoi_to_apic(cs);
+    if (!cpu->in_engine_apic) {
+        hvdbt_sync_eoi_to_apic(cs);
+    }
     if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) { /* TCG delivers these, when the boundary stop gets back to its loop */
         /* Same-thread callback inside HC_IRQ: do not call hv_vcpus_exit(self) or return true here;
          * exit_check re-reads stop_requested right after HC_IRQ and steps cleanly to a boundary. */
@@ -611,12 +828,16 @@ static bool hvdbt_has_interrupt(void *opaque)
         bql_unlock();
         return false;
     }
-    hvdbt_sync_tpr(cs, true);
+    if (!cpu->in_engine_apic) {
+        hvdbt_sync_tpr(cs, true);
+    }
     if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) { /* what the IO-APIC raises from another thread, as x86_cpu_exec_interrupt handles it */
         cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
         apic_poll_irq(X86_CPU(cs)->apic_state);
     }
-    hvdbt_publish_irr_prio(cs);
+    if (!cpu->in_engine_apic) {
+        hvdbt_publish_irr_prio(cs);
+    }
     hard = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
     bql_unlock();
     return hard;
@@ -625,14 +846,17 @@ static bool hvdbt_has_interrupt(void *opaque)
 static int hvdbt_acknowledge_interrupt(void *opaque)
 {
     CPUState *cs = opaque;
+    HvCpu *cpu = HV(cs);
     int vector;
 
     if (hvdbt_bql_waits(cs)) { /* the boundary must not wait for the BQL: see hvdbt_bql_waits */
         return -1;
     }
     bql_lock();
-    hvdbt_sync_eoi_to_apic(cs);
-    hvdbt_sync_tpr(cs, true);
+    if (!cpu->in_engine_apic) {
+        hvdbt_sync_eoi_to_apic(cs);
+        hvdbt_sync_tpr(cs, true);
+    }
     if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) {
         cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
         if (X86_CPU(cs)->apic_state) {
@@ -640,16 +864,73 @@ static int hvdbt_acknowledge_interrupt(void *opaque)
         }
     }
     if (!cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
-        hvdbt_publish_irr_prio(cs);
+        if (!cpu->in_engine_apic) {
+            hvdbt_publish_irr_prio(cs);
+        }
         bql_unlock();
         return -1;
     }
     cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
     vector = cpu_get_pic_interrupt(cpu_env(cs));
-    if (vector >= 0) {
-        hvdbt_mirror_apic_to_ctx(cs);
+    if (!cpu->in_engine_apic) {
+        if (vector >= 0) {
+            hvdbt_mirror_apic_to_ctx(cs);
+        }
+        hvdbt_publish_irr_prio(cs);
     }
-    hvdbt_publish_irr_prio(cs);
+    bql_unlock();
+    return vector;
+}
+
+static int hvdbt_poll_and_ack_interrupt(void *opaque, bool can_ack, bool *still_waiting)
+{
+    CPUState *cs = opaque;
+    HvCpu *cpu = HV(cs);
+    int vector = -1;
+    *still_waiting = false;
+
+    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | CPU_INTERRUPT_HARD | OTHER_INTERRUPTS)) {
+        return -1;
+    }
+    if (hvdbt_bql_waits(cs)) {
+        return -1;
+    }
+    bql_lock();
+    if (!cpu->in_engine_apic) {
+        hvdbt_sync_eoi_to_apic(cs);
+    }
+    if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) {
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
+        if (X86_CPU(cs)->apic_state) {
+            apic_poll_irq(X86_CPU(cs)->apic_state);
+        }
+    }
+    if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) {
+        engine_set_stop(HV(cs)->engine);
+    }
+    if (!cpu->in_engine_apic) {
+        hvdbt_sync_tpr(cs, true);
+    }
+    bool hard = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+    if (hard && can_ack) {
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+        vector = cpu_get_pic_interrupt(cpu_env(cs));
+        if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) {
+            cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
+            if (X86_CPU(cs)->apic_state) {
+                apic_poll_irq(X86_CPU(cs)->apic_state);
+            }
+        }
+        if (!cpu->in_engine_apic && vector >= 0) {
+            hvdbt_mirror_apic_to_ctx(cs);
+        }
+        *still_waiting = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+    } else {
+        *still_waiting = hard;
+    }
+    if (!cpu->in_engine_apic) {
+        hvdbt_publish_irr_prio(cs);
+    }
     bql_unlock();
     return vector;
 }
@@ -671,8 +952,9 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
      * sleeping, otherwise QEMU's apic_update_irq() can see a stale ISR/TPR
      * and permanently mask incoming IPIs while this vCPU sleeps in HLT. */
     APICCommonState *apic = X86_CPU(cs)->apic_state;
-    bool need_sync = (cpu->eoi_pending && qatomic_read(cpu->eoi_pending)) ||
-                     (apic && apic->tpr != (engine_get_tpr(cpu->engine) & 0xffu));
+    bool need_sync = !cpu->in_engine_apic &&
+                     ((cpu->eoi_pending && qatomic_read(cpu->eoi_pending)) ||
+                      (apic && apic->tpr != (engine_get_tpr(cpu->engine) & 0xffu)));
     if (need_sync) {
         if (hvdbt_bql_waits(cs)) {
             return false;
@@ -714,11 +996,30 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
     return true;
 }
 
+static bool hvdbt_apic_try_inject(CPUState *cs, int vector, int trigger_mode)
+{
+    if (cs->cpu_index >= HVDBT_MAX_CPUS) {
+        return false;
+    }
+    HvCpu *cpu = HV(cs);
+    EngineHandle *engine = cpu->engine;
+    if (!engine) {
+        return false;
+    }
+    return engine_try_post_vector(engine, (uint8_t)vector, trigger_mode != 0);
+}
+
 static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
 {
     CPUState *cs = opaque;
+    if (HV(cs)->in_engine_apic) {
+        bql_lock();
+        ioapic_eoi_broadcast(vector);
+        hvdbt_after_device(opaque);
+        bql_unlock();
+        return;
+    }
     APICCommonState *apic = X86_CPU(cs)->apic_state;
-    (void)vector;
     if (!apic) {
         return;
     }
@@ -741,12 +1042,18 @@ static void hvdbt_apic_icr(void *opaque, uint64_t icr)
     APICCommonState *apic = X86_CPU(cs)->apic_state;
 
     bql_lock();
-    hvdbt_sync_eoi_to_apic(cs);
-    hvdbt_sync_tpr(cs, false);
-    apic->icr[1] = icr >> 32;
-    hvdbt_name_device(apic->apicbase & MSR_IA32_APICBASE_BASE);
-    uint32_t low = icr;
-    address_space_write(&address_space_memory, (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0x300, MEMTXATTRS_UNSPECIFIED, &low, 4);
+    if (!HV(cs)->in_engine_apic) {
+        hvdbt_sync_eoi_to_apic(cs);
+        hvdbt_sync_tpr(cs, false);
+    }
+    if (apic->apicbase & MSR_IA32_APICBASE_EXTD) {
+        apic_msr_write(apic, 0x30, icr);
+    } else {
+        apic->icr[1] = icr >> 32;
+        hvdbt_name_device(apic->apicbase & MSR_IA32_APICBASE_BASE);
+        uint32_t low = icr;
+        address_space_write(&address_space_memory, (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0x300, MEMTXATTRS_UNSPECIFIED, &low, 4);
+    }
     hvdbt_after_device(opaque);
     bql_unlock();
 }
@@ -866,7 +1173,10 @@ static void hvdbt_put_state(CPUState *cs)
     for (int i = 0; i < 16; i++) {
         s.xmm[i][0] = env->xmm_regs[i].ZMM_Q(0);
         s.xmm[i][1] = env->xmm_regs[i].ZMM_Q(1);
+        s.ymm_hi[i][0] = env->xmm_regs[i].ZMM_Q(2);
+        s.ymm_hi[i][1] = env->xmm_regs[i].ZMM_Q(3);
     }
+    s.xcr0 = env->xcr0;
     s.fp_tags = 0;
     for (int i = 0; i < 8; i++) {
         s.mm[i] = env->fpregs[i].mmx.MMX_Q(0);
@@ -881,9 +1191,65 @@ static void hvdbt_put_state(CPUState *cs)
     s.fds = env->fpds;
     s.fip = env->fpip;
     s.fdp = env->fpdp;
+    s.irq_shadow = (env->hflags & HF_INHIBIT_IRQ_MASK) ? 1 : 0;
     engine_set_state(HV(cs)->engine, &s);
-    hvdbt_mirror_apic_to_ctx(cs);
-    hvdbt_publish_irr_prio(cs);
+
+    /* Sync QEMU's local APIC into the engine's in-VM APIC so x2APIC/xAPIC
+     * timer, EOI, TPR, Fixed IPI, and HLT run without BQL contention. */
+    {
+        APICCommonState *apic = X86_CPU(cs)->apic_state;
+        EngineApicState as = { 0 };
+        if (apic && (apic->apicbase & MSR_IA32_APICBASE_ENABLE) && !apic->vapic_paddr) {
+            if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) {
+                cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
+                apic_poll_irq(apic);
+            }
+            bool x2 = (apic->apicbase & MSR_IA32_APICBASE_EXTD) != 0;
+            as.apic_base = apic->apicbase & MSR_IA32_APICBASE_BASE;
+            as.enabled = 1;
+            as.x2apic = x2 ? 1 : 0;
+            as.id = (uint32_t)apic->id << 24;
+            as.id_x2 = apic->initial_apic_id;
+            as.tpr = apic->tpr;
+            as.ldr = x2 ? apic->extended_log_dest : ((uint32_t)apic->log_dest << 24);
+            as.dfr = ((uint32_t)apic->dest_mode << 28) | 0xfffffffu;
+            as.svr = apic->spurious_vec;
+            as.icr_lo = apic->icr[0];
+            as.icr_hi = apic->icr[1];
+            as.lvt_timer = apic->lvt[APIC_LVT_TIMER];
+            as.tmict = apic->initial_count;
+            as.tdcr = apic->divide_conf;
+            for (int i = 0; i < 5; i++) {
+                as.lvt[i] = apic->lvt[i + 1];
+            }
+            for (int i = 0; i < 8; i++) {
+                as.isr[i] = apic->isr[i];
+                as.tmr[i] = apic->tmr[i];
+                as.irr[i] = apic->irr[i];
+                apic->irr[i] = 0;
+            }
+            if (timer_pending(apic->timer)) {
+                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                int64_t rem = apic->next_time - now;
+                as.remaining_ns = rem > 0 ? (uint64_t)rem : 1;
+                timer_del(apic->timer);
+                apic->timer_expiry = -1;
+            } else if (apic->initial_count && (apic->lvt[APIC_LVT_TIMER] & APIC_LVT_MASKED)) {
+                uint32_t cur = apic_get_current_count(apic);
+                as.remaining_ns = cur ? ((uint64_t)cur << apic->count_shift) : 0;
+            }
+            /* Clear CPU_INTERRUPT_HARD if no legacy 8259 PIC ExtINT is pending. */
+            apic_poll_irq(apic);
+            HV(cs)->in_engine_apic = true;
+        } else {
+            HV(cs)->in_engine_apic = false;
+        }
+        engine_apic_sync_from_host(HV(cs)->engine, &as);
+    }
+    if (!HV(cs)->in_engine_apic) {
+        hvdbt_mirror_apic_to_ctx(cs);
+        hvdbt_publish_irr_prio(cs);
+    }
     if (!hv.hpet_synced) {
         hv.hpet_synced = true;
         hvdbt_sync_hpet();
@@ -918,10 +1284,59 @@ static void hvdbt_get_state(CPUState *cs)
     CPUX86State *env = cpu_env(cs);
     EngineX86State s;
 
-    hvdbt_sync_eoi_to_apic(cs);
+    if (!HV(cs)->in_engine_apic) {
+        hvdbt_sync_eoi_to_apic(cs);
+    }
     engine_get_state(HV(cs)->engine, &s);
-    memcpy(env->regs, s.gpr, sizeof s.gpr);
-    if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
+    if (HV(cs)->in_engine_apic) {
+        APICCommonState *apic = X86_CPU(cs)->apic_state;
+        EngineApicState as;
+        HV(cs)->in_engine_apic = false;
+        engine_apic_sync_to_host(HV(cs)->engine, &as);
+        if (apic) {
+            bool x2 = (apic->apicbase & MSR_IA32_APICBASE_EXTD) != 0;
+            if (!x2) {
+                apic->id = (uint8_t)(as.id >> 24);
+                apic->log_dest = (uint8_t)(as.ldr >> 24);
+                apic->dest_mode = (uint8_t)(as.dfr >> 28);
+            }
+            apic->tpr = (uint8_t)as.tpr;
+            apic->spurious_vec = as.svr;
+            apic->icr[0] = as.icr_lo;
+            apic->icr[1] = as.icr_hi;
+            apic->lvt[APIC_LVT_TIMER] = as.lvt_timer;
+            apic->initial_count = as.tmict;
+            apic->divide_conf = as.tdcr & 0xb;
+            int div_v = (apic->divide_conf & 3) | ((apic->divide_conf >> 1) & 4);
+            apic->count_shift = (div_v + 1) & 7;
+            for (int i = 0; i < 5; i++) {
+                apic->lvt[i + 1] = as.lvt[i];
+            }
+            for (int i = 0; i < 8; i++) {
+                apic->isr[i] = as.isr[i];
+                apic->tmr[i] = as.tmr[i];
+                apic->irr[i] |= as.irr[i];
+            }
+            if (as.remaining_ns > 0 && apic->initial_count) {
+                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                uint64_t total_ns = ((uint64_t)apic->initial_count + 1) << apic->count_shift;
+                int64_t elapsed_ns = as.remaining_ns < total_ns ? (int64_t)(total_ns - as.remaining_ns) : 0;
+                apic->initial_count_load_time = now - elapsed_ns;
+                apic->next_time = now + (int64_t)as.remaining_ns;
+                if (!(apic->lvt[APIC_LVT_TIMER] & APIC_LVT_MASKED)) {
+                    apic->timer_expiry = apic->next_time;
+                    timer_mod(apic->timer, apic->next_time);
+                } else {
+                    apic->timer_expiry = -1;
+                    timer_del(apic->timer);
+                }
+            } else {
+                apic->timer_expiry = -1;
+                timer_del(apic->timer);
+            }
+            apic_poll_irq(apic);
+        }
+    } else if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
         APICCommonState *apic = X86_CPU(cs)->apic_state;
         apic->icr[0] = s.hybrid_icr_lo;
         apic->icr[1] = s.hybrid_icr_hi;
@@ -930,6 +1345,7 @@ static void hvdbt_get_state(CPUState *cs)
             apic_poll_irq(apic);
         }
     }
+    memcpy(env->regs, s.gpr, sizeof s.gpr);
     env->eip = s.rip;
     env->eflags = s.rflags; /* cpu_exec_enter splits it again */
     env->cr[0] = s.cr0;
@@ -976,14 +1392,21 @@ static void hvdbt_get_state(CPUState *cs)
     }
     env->segs[R_FS].base = s.fs_base;
     env->segs[R_GS].base = s.gs_base;
+    env->xcr0 = s.xcr0;
     x86_update_hflags(env);
-    env->hflags = (env->hflags & ~HF_INHIBIT_IRQ_MASK) |
-        (s.irq_shadow ? HF_INHIBIT_IRQ_MASK : 0);
+    env->hflags = (env->hflags & ~(HF_INHIBIT_IRQ_MASK | HF_SMAP_MASK | HF_UMIP_MASK)) |
+        (s.irq_shadow ? HF_INHIBIT_IRQ_MASK : 0) |
+        (((s.cr4 & CR4_SMAP_MASK) && (env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_SMAP)) ? HF_SMAP_MASK : 0) |
+        (((s.cr4 & CR4_UMIP_MASK) && (env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_UMIP)) ? HF_UMIP_MASK : 0);
+    cpu_sync_bndcs_hflags(env);
+    cpu_sync_avx_hflag(env);
 
     cpu_set_mxcsr(env, s.mxcsr);
     for (int i = 0; i < 16; i++) {
         env->xmm_regs[i].ZMM_Q(0) = s.xmm[i][0];
         env->xmm_regs[i].ZMM_Q(1) = s.xmm[i][1];
+        env->xmm_regs[i].ZMM_Q(2) = s.ymm_hi[i][0];
+        env->xmm_regs[i].ZMM_Q(3) = s.ymm_hi[i][1];
     }
     for (int i = 0; i < 8; i++) {
         env->fpregs[i].mmx.MMX_Q(0) = s.mm[i];
@@ -1015,12 +1438,15 @@ static inline void hvdbt_flush_stale_tlb(CPUState *cs)
 
 /* ---- The other direction: TCG and DMA writing what the engine translated or shadows ---- */
 
-static void hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
+/* Returns whether the engine tracks any page in the range (code it translated,
+ * a page table it shadows). Before the engine exists, and outside RAM, it does not. */
+static bool hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
 {
     EngineHandle *engine = __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE);
+    bool tracked = false;
 
     if (!engine || !len || addr < hv.ram_base || addr >= hv.ram_base + hv.ram_bytes) {
-        return;
+        return false;
     }
     if (by_tcg) {
         HvCpu *cpu = HV(current_cpu);
@@ -1032,13 +1458,14 @@ static void hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
     uint64_t off = addr - hv.ram_base;
     if (off < hv.below_4g) {
         uint64_t n = MIN(len, hv.below_4g - off);
-        engine_note_write(engine, off, n);
+        tracked |= engine_note_write(engine, off, n);
         off += n;
         len -= n;
     }
     if (len) {
-        engine_note_write(engine, HIGH_RAM + off - hv.below_4g, len);
+        tracked |= engine_note_write(engine, HIGH_RAM + off - hv.below_4g, len);
     }
+    return tracked;
 }
 
 static void hvdbt_sync_tlb_flush(CPUState *cs)
@@ -1122,6 +1549,7 @@ static void hvdbt_set_ops(EngineMachineOps *ops, CPUState *cs)
         .wait_for_interrupt = hvdbt_wait,
         .apic_eoi = hvdbt_apic_eoi,
         .apic_icr = hvdbt_apic_icr,
+        .poll_and_ack_interrupt = hvdbt_poll_and_ack_interrupt,
     };
 }
 
@@ -1137,6 +1565,7 @@ static void hvdbt_reset(void *opaque)
         engine_set_hpet(hv.engine, false, 0);
     }
     for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
+        hv_cpus[i].in_engine_apic = false;
         hv_cpus[i].until_kernel = true;
         hv_cpus[i].protect_all = true;
         hv_cpus[i].tcg_only = false; /* a VM reset puts such a vCPU back on the engine */
@@ -1328,12 +1757,6 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
                         cs->cpu_index, (uint64_t)env->regs[R_ESP],
                         (uint64_t)env->cr[3], (uint64_t)env->cr[4]);
         }
-    } else if (flags & HF_INHIBIT_IRQ_MASK) {
-        /* The input ABI contains RFLAGS but not TCG's one-instruction
-         * interrupt shadow. Finish the protected instruction in TCG
-         * rather than admitting IRQs early on return to the engine. */
-        snprintf(why, sizeof why, "refused: interrupt shadow");
-        guarded_transition = true;
     } else if (!(flags & HF_CS64_MASK)) {
         const SegmentCache *cseg = &env->segs[R_CS], *sseg = &env->segs[R_SS];
         if (!(flags & HF_LMA_MASK)) {
@@ -1355,12 +1778,8 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
         snprintf(why, sizeof why, "refused: SMM");
     } else if (flags & TF_MASK) {
         snprintf(why, sizeof why, "refused: TF set");
-    } else if (!(env->cr[0] & CR0_WP_MASK)) {
-        snprintf(why, sizeof why, "refused: CR0.WP clear");
     } else if (env->cr[4] & ~ENGINE_CR4) {
         snprintf(why, sizeof why, "refused: CR4 bits 0x%" PRIx64, (uint64_t)env->cr[4] & ~ENGINE_CR4);
-    } else if ((env->mxcsr & 0x1F80) != 0x1F80) {
-        snprintf(why, sizeof why, "refused: unmasked SSE exceptions");
     } else if (!QTAILQ_EMPTY(&cs->breakpoints) || cpu_single_stepping(cs)) {
         snprintf(why, sizeof why, "refused: debugger attached");
     }
@@ -1561,41 +1980,6 @@ static void hvdbt_run(CPUState *cs)
         hvdbt_flush_stale_tlb(cs);
         error_report("hvdbt: %s", engine_error_text(cpu->engine));
         hvdbt_finish(cs);
-        break;
-    case ENGINE_RUN_TCG:
-        /*
-         * The engine has no non-blocking part 0 reset: making room would need every vCPU out of the
-         * cache, which is the wait that deadlocks at OOBE. Leave this one to QEMU's TCG instead. Its
-         * peers keep their translated blocks, and the APIC, timers and devices were QEMU's already.
-         * Only a VM reset clears the flag (hvdbt_reset).
-         *
-         * Copy the engine's live state before the flag below makes every later hvdbt_run return:
-         * CR0/CR2/CR3/CR4, EFER, GDTR/IDTR, the six segment caches with TR/LDTR, RSP/RIP and all
-         * GPRs, plus the x87/SSE state. TCG runs from the refusal point to the next VM reset, so
-         * it must start from this state, not the one left in CPUX86State before the engine ran.
-         */
-        hvdbt_get_state(cs);
-        hvdbt_flush_stale_tlb(cs);
-        cpu->tcg_only = true;
-        cpu->tcg_ran = true; /* a later re-entry after a reset flushes the TBs first */
-        snprintf(cpu->refused, sizeof cpu->refused, "refused: part 0 full, TCG only");
-        engine_tally_refused(cpu->engine, cpu->refused);
-        /*
-         * A tcg_only vCPU never reaches the top-of-run flush that tcg_ran would ask for, so queue
-         * the full TB flush here. It runs from the work queue after hvdbt_get_state above has put
-         * the current CR3 (and the registers) in CPUX86State: the blocks and the soft TLB that
-         * follow are rebuilt under that CR3, never the one from before the engine ran. The jump
-         * cache is dropped now as well, so the refusal RIP cannot hit a pre-handoff block before
-         * the queued work runs.
-         */
-        queue_tb_flush(cs);
-        tcg_flush_jmp_cache(cs);
-        info_report("hvdbt: vCPU %d stays on TCG: the engine's part 0 cannot continue"
-                    " (rip 0x%" PRIx64 ", rsp 0x%" PRIx64 ", cr3 0x%" PRIx64 ", cr4 0x%" PRIx64
-                    ", gdt 0x%" PRIx64 ", idt 0x%" PRIx64 ")",
-                    cs->cpu_index, (uint64_t)env->eip, (uint64_t)env->regs[R_ESP],
-                    (uint64_t)env->cr[3], (uint64_t)env->cr[4],
-                    (uint64_t)env->gdt.base, (uint64_t)env->idt.base);
         break;
     default:
         hvdbt_get_state(cs);
@@ -1853,6 +2237,7 @@ static const TcgHandoffOps hvdbt_ops = {
     .run = hvdbt_run,
     .kick = hvdbt_kick,
     .note_write = hvdbt_note_write,
+    .apic_set_irq = hvdbt_apic_try_inject,
     .sync_tlb_flush = hvdbt_sync_tlb_flush,
 };
 

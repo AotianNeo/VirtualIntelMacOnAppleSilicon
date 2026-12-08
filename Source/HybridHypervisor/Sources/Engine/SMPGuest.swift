@@ -8,12 +8,6 @@ public final class SMPGuest: @unchecked Sendable {
     private let options: EngineOptions
     private let count: UInt32
     private let console = NSLock()
-    // ENGINE_TCG_FALLBACK_TEST=1: a part 0 fallback is the point of the run, not a failure. Stop the
-    // peers at their next boundaries and report it; no global reset, no code-cache flush.
-    private let fallbackTest = ProcessInfo.processInfo.environment["ENGINE_TCG_FALLBACK_TEST"] == "1"
-    private let fallbackLock = NSLock()
-    private var fallbackCount = 0
-    private var fallbackRIPs = [UInt32: UInt64]()
 
     public init(options: EngineOptions = EngineOptions(), count: UInt32) {
         var o = options
@@ -38,27 +32,11 @@ public final class SMPGuest: @unchecked Sendable {
         console.unlock()
     }
 
-    /// The engine gave this vCPU to the host's TCG because part 0 cannot continue. The test mode stops
-    /// the other vCPUs at their next boundaries and returns success once they have joined; a real host
-    /// (QEMU's hvdbt) would run this vCPU in TCG instead, leaving the others on the engine.
-    fileprivate func noteFallback(engine: Engine, rip: UInt64) {
-        fallbackLock.lock()
-        let first = fallbackCount == 0
-        fallbackCount += 1
-        fallbackRIPs[engine.cpuIndex] = rip
-        fallbackLock.unlock()
-        FileHandle.standardError.write(
-            Data("TCG_FALLBACK cpu \(engine.cpuIndex) rip 0x\(String(rip, radix: 16))\n".utf8))
-        if first {
-            for cpu in cpus where cpu.engine !== engine { cpu.stopAtBoundary() }
-        }
-    }
-
     fileprivate var tsoOn: Bool { options.useTSO }
     fileprivate var vcpuCount: UInt32 { count }
 
     public func run(image: MachOImage) throws -> Int32 {
-        guard (1...8).contains(count) else { throw EngineError.stop("SMP vCPU count must be 1...8") }
+        guard (1...UInt32(kMaxVcpus)).contains(count) else { throw EngineError.stop("SMP vCPU count must be 1...\(kMaxVcpus)") }
         guard let entry = image.entry else { throw EngineError.badImage("no entry") }
         let first = try Engine(options: options)
         first.prepareCount(count)
@@ -93,9 +71,7 @@ public final class SMPGuest: @unchecked Sendable {
                     box.engine = engine
                     created.signal()
                     go.wait()
-                    let outcome = try engine.run(entry: entry)
-                    box.outcome = outcome
-                    if case .tcg(let rip) = outcome { self.noteFallback(engine: engine, rip: rip) }
+                    box.outcome = try engine.run(entry: entry)
                 } catch {
                     FileHandle.standardError.write(Data("engine stop on vCPU \(i + 1): \(error)\n".utf8))
                     exit(2)
@@ -130,7 +106,6 @@ public final class SMPGuest: @unchecked Sendable {
         let firstOutcome: RunOutcome
         do {
             firstOutcome = try first.run(entry: entry)
-            if case .tcg(let rip) = firstOutcome { noteFallback(engine: first, rip: rip) }
         } catch {
             try? finishSecondaries()
             throw error
@@ -161,67 +136,6 @@ public final class SMPGuest: @unchecked Sendable {
                     + "leafSkips \(c.stat_pte_same64_leaf_skips) xmarkSkips \(c.stat_pte_same64_xmark_skips)\n"
                 FileHandle.standardError.write(Data((line + sameStore + cpu.engine.stats() + "\n").utf8))
             }
-        }
-        fallbackLock.lock()
-        let total = fallbackCount
-        let rips = fallbackRIPs.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
-        fallbackLock.unlock()
-        if total > 0 {
-            let list = rips.map { "cpu \($0.0) at 0x\(String($0.1, radix: 16))" }.joined(separator: ", ")
-            FileHandle.standardError.write(Data("TCG_FALLBACK total \(total) \(list)\n".utf8))
-        }
-        if fallbackTest {
-            if total == 0 {
-                FileHandle.standardError.write(Data("TCG_FALLBACK none: part 0 never reached its limit\n".utf8))
-                return 1
-            }
-            // The vCPU that went to TCG must have left the translator lock free. If it did not, a
-            // peer's next SMC/invalidate host call waits on that lock while QEMU's exclusive work
-            // waits for the peer to call cpu_exec_end: the frozen-screen deadlock.
-            var lockLeaks: [UInt32] = []
-            for (i, cpu) in cpus.enumerated() {
-                let result = i == 0 ? firstOutcome : boxes[i - 1].outcome
-                if case .some(.tcg) = result, !cpu.engine.translatorLockIsFree() {
-                    lockLeaks.append(cpu.engine.cpuIndex)
-                }
-            }
-            if !lockLeaks.isEmpty {
-                let list = lockLeaks.map(String.init).joined(separator: ", ")
-                FileHandle.standardError.write(
-                    Data("TCG_FALLBACK translator lock leaked by cpu \(list)\n".utf8))
-                return 11
-            }
-            FileHandle.standardError.write(Data("TCG_FALLBACK translator lock free\n".utf8))
-            // The peers must have stopped as ordinary engine boundaries, not as more fallbacks or errors:
-            // that is the "other vCPUs keep their translated blocks" half of the contract.
-            let fellBack = Set(rips.map { $0.0 })
-            var peerKinds: [String] = []
-            for (i, cpu) in cpus.enumerated() where !fellBack.contains(cpu.engine.cpuIndex) {
-                let result = i == 0 ? firstOutcome : boxes[i - 1].outcome
-                let kind: String
-                if let result {
-                    switch result {
-                    case .exited(let code): kind = "exited \(code)"
-                    case .halted: kind = "halted"
-                    case .boundary(let rip): kind = "boundary at 0x\(String(rip, radix: 16))"
-                    case .fallback: kind = "fallback"
-                    case .tcg: kind = "tcg"
-                    }
-                } else {
-                    kind = "no outcome"
-                }
-                peerKinds.append("cpu \(cpu.engine.cpuIndex) \(kind)")
-            }
-            if !peerKinds.isEmpty {
-                FileHandle.standardError.write(Data("TCG_FALLBACK peers \(peerKinds.joined(separator: ", "))\n".utf8))
-            }
-            return 0
-        }
-        if total > 0 {
-            // This harness has no TCG to continue the fallen vCPU on. Say so and fail, rather than
-            // leave the other vCPUs waiting on a barrier for a vCPU that will never come back.
-            FileHandle.standardError.write(Data("TCG_FALLBACK this harness cannot run a vCPU on TCG\n".utf8))
-            return 3
         }
         return first.exitCode ?? -1
     }
@@ -283,7 +197,7 @@ final class SMPCPU: EngineMachine, @unchecked Sendable {
     func waitForInterrupt(deadlineNanos: UInt64) -> Bool {
         // Signals pile up while this vCPU is awake. Anything posted before this drain shows in the host IRR, and anything after leaves a signal.
         while wake.wait(timeout: .now()) == .success {}
-        let posted = withUnsafeBytes(of: &engine.ctx.pointee.apic_host_irr) { $0.bindMemory(to: UInt32.self).contains { $0 != 0 } }
+        let posted = engine_ctx_has_host_kick(engine.ctx)
         if posted { return true }
         _ = wake.wait(timeout: .now() + .nanoseconds(Int(deadlineNanos != 0 ? min(deadlineNanos, 100_000_000) : 100_000_000)))
         return true

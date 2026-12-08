@@ -98,7 +98,6 @@ public final class FlatGuest: EngineMachine {
         case .exited(let code): return code
         case .halted(let rax): throw EngineError.stop("guest halted, rax \(rax)")
         case .boundary, .fallback: throw EngineError.stop("unexpected boundary stop")
-        case .tcg: throw EngineError.stop("part 0 full: this vCPU needs the host's TCG")
         }
     }
 

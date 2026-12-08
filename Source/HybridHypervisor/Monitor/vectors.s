@@ -7,21 +7,27 @@
 .set CTX_DF, 280
 .set CTX_RS_TOP, 296
 .set CTX_RFLAGS_SYS, 304
-.set CTX_X87_FAST, 312
-.set CTX_CODE_GEN, 30680 // engine_abi.h asserts both
+.set CTX_CODE_GEN, 30680 // engine_abi.h asserts all offsets
 .set CTX_CODE_SYNCED, 30688
-.set CTX_SPILL_ACTIVE, 30704 // engine_abi.h asserts this one too
-.set CTX_CR0, 416 // engine_abi.h asserts all
+.set CTX_SHARED_SLOT_ACTIVE, 31484
+.set CTX_SHARED_SLOT_KEY, 31488
+.set CTX_KERN_PML4_ACTIVE, 31616
+.set CTX_KERN_PML4_IDX, 31624
+.set CTX_X87_FAST, 312
+.set CTX_CR0, 416
 .set CTX_MM, 4704
 .set CTX_FP_EXP, 4768
 .set CTX_FP_TOP, 4784
 .set CTX_FCW, 4788
 .set CTX_MXCSR, 544
 .set CTX_HYBRID, 6416
-.set CTX_FP_D, 30936
+.set CTX_FP_D, 31656
+.set CTX_SHARED_PT_EPOCH, 49160
+.set CTX_SHARED_PT_CACHE, 49168
 .set SVC_LOOKUP_MISS, 4
 .set SVC_REP_PAGE, 71
-.set HASH_MASK, 0xFFFF
+.set HASH_MASK, 0x7FFF
+.set SHARED_HASH_MASK, 0x3FFFFF
 
 .macro SAVE_ALL
     stp x0, x1, [x18, #0]
@@ -107,15 +113,6 @@ Lserror:
 // The host starts every vCPU here, and every monitor path leaves here.
     .globl _mon_enter_guest
 _mon_enter_guest:
-    // A spill waits for every vCPU to acknowledge its epoch and to have pinned a block
-    // outside the generation being reclaimed. Record the block this vCPU is about to
-    // run before restoring any guest register: the C hook reads c->elr and the saved LR.
-    movz x17, #CTX_SPILL_ACTIVE
-    add x17, x18, x17
-    ldar w17, [x17]
-    cbz w17, 1f
-    bl _mon_spill_pin
-1:
     ldp x0, x1, [x18, #CTX_ELR]
     msr elr_el1, x0
     msr spsr_el1, x1
@@ -146,16 +143,6 @@ _mon_restart:
     mrs x0, tpidr_el1 // the host keeps this vCPU's stack top here
     mov sp, x0
     bl _mon_after_stop
-    b _mon_enter_guest
-
-// Host entry after a spill acknowledged this vCPU while it was outside hv_vcpu_run: start over
-// on an empty stack and translate the x86 rip the host recorded, instead of resuming the
-// translated address that the generation being reclaimed may own.
-    .globl _mon_redirect_entry
-_mon_redirect_entry:
-    mrs x0, tpidr_el1
-    mov sp, x0
-    bl _mon_spill_redirect
     b _mon_enter_guest
 
 // Host call: hvc #code. The host runs with the vCPU stopped here and resumes at the next instruction.
@@ -195,13 +182,6 @@ _stub_base:
 // x16: x86 target. Returns the translation in x22. Keeps NZCV. Clobbers x17, x20, x23.
     .globl _stub_lookup
 _stub_lookup:
-    // While a spill is in flight an indirect branch may hold a stale table entry, or one
-    // that points into the generation being reclaimed. Resolve it through the monitor
-    // instead, which knows the block's current generation and canonical address.
-    movz x17, #CTX_SPILL_ACTIVE
-    add x17, x18, x17
-    ldar w17, [x17]
-    cbnz w17, 2f
     crc32cx w17, wzr, x16
     and w17, w17, #HASH_MASK
 1:  add x23, x19, x17, lsl #4
@@ -228,8 +208,7 @@ _stub_lookup:
 3:  add w17, w17, #1
     and w17, w17, #HASH_MASK
     b 1b
-2:  svc #SVC_LOOKUP_MISS
-    // The monitor resumes at x30 with x22 set, so nothing follows.
+2:  b _stub_lookup_shared
     brk #0
 
     .org _stub_base + 0x80
@@ -369,6 +348,117 @@ _stub_rep_page_stos:
 1:  svc #SVC_REP_PAGE
     ret
     .org _stub_base + 0x400
+// Fast EL0 probe of OFF_SHARED_HASH (PRIV_VA + 2432 MB = 0xF00098000000) for shared 1 GB user directories and CPL0 kernel PML4s.
+// Preserves NZCV and x16; returns translation in x22; clobbers x17, x20, x23.
+    .globl _stub_lookup_shared
+_stub_lookup_shared:
+    tbnz x16, #63, Lshared_kern
+    // Check x16 in [SHARED_USER_BASE (0x7FF800000000), SHARED_USER_END (0x7FFFFF000000)).
+    movz x20, #0x7FF8, lsl #32
+    sub x20, x16, x20
+    lsr x23, x20, #30
+    lsr x17, x23, #5
+    cbnz x17, 9f
+    lsr x17, x20, #24
+    eor x17, x17, #0x7FF
+    cbz x17, 9f
+    movz x17, #CTX_SHARED_SLOT_ACTIVE
+    ldr w17, [x18, x17]
+    cbz w17, Lshared_user_pt
+    ubfx x17, x16, #12, #18
+    add w17, w17, #1
+    tbnz w17, #18, 9f
+    movz x17, #CTX_SHARED_SLOT_KEY
+    add x17, x18, x17
+    ldr w20, [x17, x23, lsl #2]
+    cbnz w20, Lshared_probe
+    // 1 GB slot miss: fall through to 2 MB L1 shared PT cache (classic macOS 10.6-10.12).
+    movz x20, #0x7FF8, lsl #32
+    sub x20, x16, x20
+Lshared_user_pt:
+    movz x17, #CTX_SHARED_PT_EPOCH
+    ldr w17, [x18, x17]
+    cbz w17, 9f
+    // Exclude last 4 KB of each 2 MB PT (matches engine_shared_user_pt_address).
+    ubfx x23, x16, #12, #9
+    add w23, w23, #1
+    tbnz w23, #9, 9f
+    // x20 = x16 - SHARED_USER_BASE -> x23 = slot_2mb (0..16351).
+    lsr x23, x20, #21
+    orr w17, w23, w17, lsl #14
+    and w23, w23, #255
+    movz x20, #CTX_SHARED_PT_CACHE
+    add x20, x18, x20
+    ldr x22, [x20, x23, lsl #3]
+    mov w20, w22
+    lsr x22, x22, #32
+    eor w22, w22, w17
+    cbnz w22, 9f
+    cbz w20, 9f
+    b Lshared_probe
+Lshared_kern:
+    movz x17, #CTX_KERN_PML4_ACTIVE
+    ldr w17, [x18, x17]
+    cbz w17, 9f
+    ubfx x23, x16, #39, #9
+    movz x17, #CTX_KERN_PML4_IDX
+    add x17, x18, x17
+    ldr w20, [x17, #0]
+    eor w20, w20, w23
+    cbz w20, 10f
+    ldr w20, [x17, #4]
+    eor w20, w20, w23
+    cbz w20, 11f
+    ldr w20, [x17, #8]
+    eor w20, w20, w23
+    cbz w20, 12f
+    ldr w20, [x17, #12]
+    eor w20, w20, w23
+    cbnz w20, 9f
+    ldr w20, [x17, #28]
+    b 13f
+10: ldr w20, [x17, #16]
+    b 13f
+11: ldr w20, [x17, #20]
+    b 13f
+12: ldr w20, [x17, #24]
+13: cbz w20, 9f
+Lshared_probe:
+    eor x17, x16, x20, lsl #40
+    crc32cx w17, wzr, x17
+    and w17, w17, #SHARED_HASH_MASK
+    movz x23, #0xF000, lsl #32
+    movk x23, #0x9800, lsl #16
+6:  add x22, x23, x17, lsl #5
+    ldr x22, [x22]
+    cbz x22, 9f
+    eor x22, x22, x16
+    cbnz x22, 7f
+    add x22, x23, x22
+    add x22, x22, x17, lsl #5
+    ldr w22, [x22, #16]
+    eor w22, w22, w20
+    cbnz w22, 7f
+    add x22, x23, x22
+    add x22, x22, x17, lsl #5
+    ldr x22, [x22, #8]
+    cbz x22, 9f
+    // Synchronize instruction fetch on H15/M3 cores via address dependency on x22.
+    eor x23, x22, x22
+    add x23, x18, x23
+    ldr x17, [x23, #CTX_CODE_GEN]
+    ldr x23, [x18, #CTX_CODE_SYNCED]
+    eor x23, x23, x17
+    cbnz x23, 8f
+    ret
+8:  str x17, [x18, #CTX_CODE_SYNCED]
+    isb
+    ret
+7:  add w17, w17, #1
+    and w17, w17, #SHARED_HASH_MASK
+    b 6b
+9:  svc #SVC_LOOKUP_MISS
+    brk #0
 
 // ---- Hybrid EL0 x87 stubs ----
 // Strict invariants:
@@ -459,7 +549,7 @@ L_um64_ok_\@:
 .endm
 
 // 1. FLD m32 (D9 /0): x16 = m32 bits, preserves x20 (AD) and x16 on slow exit.
-    .org _stub_base + 0x400
+    .org _stub_base + 0x1000
     .globl _stub_x87_load_m32
 _stub_x87_load_m32:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -497,7 +587,7 @@ _stub_x87_load_m32:
     ret
 
 // 2. FLD m64 (DD /0): x16 = m64 bits, preserves x20 (AD) and x16 on slow exit.
-    .org _stub_base + 0x500
+    .org _stub_base + 0x1100
     .globl _stub_x87_load_m64
 _stub_x87_load_m64:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -534,7 +624,7 @@ _stub_x87_load_m64:
 
 // 3. FST/FSTP m32/m64: w17 = (is64 ? 1 : 0) | (pop ? 2 : 0), preserves x20 (AD).
 // Returns w24 = 0 with x16 = store value and w23 = new fp_top (not yet written to CTX_FP_TOP or CTX_X87_FAST).
-    .org _stub_base + 0x600
+    .org _stub_base + 0x1200
     .globl _stub_x87_store
 _stub_x87_store:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -727,29 +817,29 @@ _stub_x87_store:
     ret
 .endm
 
-    .org _stub_base + 0x800
-    X87_ARITH_M32_STUB _stub_x87_fadd_m32,  fadd, 0
-    .org _stub_base + 0x980
-    X87_ARITH_M32_STUB _stub_x87_fmul_m32,  fmul, 0
-    .org _stub_base + 0xB00
-    X87_ARITH_M32_STUB _stub_x87_fsub_m32,  fsub, 0
-    .org _stub_base + 0xC80
-    X87_ARITH_M32_STUB _stub_x87_fsubr_m32, fsub, 1
-    .org _stub_base + 0xE00
-    X87_ARITH_M32_STUB _stub_x87_fdiv_m32,  fdiv, 0
-    .org _stub_base + 0xF80
-    X87_ARITH_M32_STUB _stub_x87_fdivr_m32, fdiv, 1
-    .org _stub_base + 0x1100
-    X87_ARITH_M64_STUB _stub_x87_fadd_m64,  fadd, 0
-    .org _stub_base + 0x1280
-    X87_ARITH_M64_STUB _stub_x87_fmul_m64,  fmul, 0
     .org _stub_base + 0x1400
-    X87_ARITH_M64_STUB _stub_x87_fsub_m64,  fsub, 0
+    X87_ARITH_M32_STUB _stub_x87_fadd_m32,  fadd, 0
     .org _stub_base + 0x1580
-    X87_ARITH_M64_STUB _stub_x87_fsubr_m64, fsub, 1
+    X87_ARITH_M32_STUB _stub_x87_fmul_m32,  fmul, 0
     .org _stub_base + 0x1700
-    X87_ARITH_M64_STUB _stub_x87_fdiv_m64,  fdiv, 0
+    X87_ARITH_M32_STUB _stub_x87_fsub_m32,  fsub, 0
     .org _stub_base + 0x1880
+    X87_ARITH_M32_STUB _stub_x87_fsubr_m32, fsub, 1
+    .org _stub_base + 0x1A00
+    X87_ARITH_M32_STUB _stub_x87_fdiv_m32,  fdiv, 0
+    .org _stub_base + 0x1B80
+    X87_ARITH_M32_STUB _stub_x87_fdivr_m32, fdiv, 1
+    .org _stub_base + 0x1D00
+    X87_ARITH_M64_STUB _stub_x87_fadd_m64,  fadd, 0
+    .org _stub_base + 0x1E80
+    X87_ARITH_M64_STUB _stub_x87_fmul_m64,  fmul, 0
+    .org _stub_base + 0x2000
+    X87_ARITH_M64_STUB _stub_x87_fsub_m64,  fsub, 0
+    .org _stub_base + 0x2180
+    X87_ARITH_M64_STUB _stub_x87_fsubr_m64, fsub, 1
+    .org _stub_base + 0x2300
+    X87_ARITH_M64_STUB _stub_x87_fdiv_m64,  fdiv, 0
+    .org _stub_base + 0x2480
     X87_ARITH_M64_STUB _stub_x87_fdivr_m64, fdiv, 1
 
 // 5. Dedicated FADD/FMUL/FSUB/FSUBR/FDIV/FDIVR reg stubs: w17 = rm | (dst_is_rm << 3) | (pop << 4).
@@ -835,22 +925,22 @@ _stub_x87_store:
     ret
 .endm
 
-    .org _stub_base + 0x1A00
+    .org _stub_base + 0x2600
     X87_ARITH_REG_STUB _stub_x87_fadd_reg,  fadd, 0
-    .org _stub_base + 0x1C00
+    .org _stub_base + 0x2800
     X87_ARITH_REG_STUB _stub_x87_fmul_reg,  fmul, 0
-    .org _stub_base + 0x1E00
+    .org _stub_base + 0x2A00
     X87_ARITH_REG_STUB _stub_x87_fsub_reg,  fsub, 0
-    .org _stub_base + 0x2000
+    .org _stub_base + 0x2C00
     X87_ARITH_REG_STUB _stub_x87_fsubr_reg, fsub, 1
-    .org _stub_base + 0x2200
+    .org _stub_base + 0x2E00
     X87_ARITH_REG_STUB _stub_x87_fdiv_reg,  fdiv, 0
-    .org _stub_base + 0x2400
+    .org _stub_base + 0x3000
     X87_ARITH_REG_STUB _stub_x87_fdivr_reg, fdiv, 1
 
 // 6. FCOM/FCOMP mem32/mem64: x16 = mem bits, w17 = pop_count | (mem64 << 2).
 // Preserves x20 (AD) and restores x16 on slow exit.
-    .org _stub_base + 0x2600
+    .org _stub_base + 0x3200
     .globl _stub_x87_cmp_mem
 _stub_x87_cmp_mem:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -909,7 +999,7 @@ _stub_x87_cmp_mem:
     ret
 
 // 7. FCOM/FCOMP/FUCOM/FUCOMP/FCOMPP reg: w17 = pop_count (0..2) | (rm << 2).
-    .org _stub_base + 0x2800
+    .org _stub_base + 0x3400
     .globl _stub_x87_cmp_reg
 _stub_x87_cmp_reg:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -978,7 +1068,7 @@ _stub_x87_cmp_reg:
     ret
 
 // 8. Register-simple ops: w17 = kind (0:fldz, 1:fld1, 2:fld st, 3:fxch, 4:fchs, 5:fabs, 6:fst st, 7:fstp st) | (rm << 3).
-    .org _stub_base + 0x2A00
+    .org _stub_base + 0x3600
     .globl _stub_x87_reg_simple
 _stub_x87_reg_simple:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1181,7 +1271,7 @@ _stub_x87_reg_simple:
     ret
 
 // 9. FSQRT (D9 FA)
-    .org _stub_base + 0x2E00
+    .org _stub_base + 0x3A00
     .globl _stub_x87_fsqrt
 _stub_x87_fsqrt:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1223,7 +1313,7 @@ _stub_x87_fsqrt:
     ret
 
 // 10. FILD m32 (DB /0): w16 = int32, preserves x20 (AD) and x16 on slow exit.
-    .org _stub_base + 0x2F80
+    .org _stub_base + 0x3B80
     .globl _stub_x87_fild32
 _stub_x87_fild32:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1251,7 +1341,7 @@ _stub_x87_fild32:
     ret
 
 // 11. FNSTSW AX (DF E0): returns w16 = FSW on w24 = 0.
-    .org _stub_base + 0x3000
+    .org _stub_base + 0x3C00
     .globl _stub_x87_fnstsw
 _stub_x87_fnstsw:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1267,7 +1357,7 @@ _stub_x87_fnstsw:
 
 // 12. FIST/FISTP/FISTTP m32int (DB /1,/2,/3): w17 = (pop ? 1 : 0) | (trunc ? 2 : 0), preserves x20 (AD).
 // Returns w24 = 0 with w16 = int32 result and w23 = new fp_top (not yet written to CTX_FP_TOP).
-    .org _stub_base + 0x3080
+    .org _stub_base + 0x3C80
     .globl _stub_x87_fist32
 _stub_x87_fist32:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1334,7 +1424,7 @@ _stub_x87_fist32:
     ret
 
 // 13. FRNDINT (D9 FC).
-    .org _stub_base + 0x3300
+    .org _stub_base + 0x3F00
     .globl _stub_x87_frndint
 _stub_x87_frndint:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1394,7 +1484,7 @@ _stub_x87_frndint:
     ret
 
 // 14. FLDCW m16 (D9 /5): w16 = new cw. Preserves x20 (AD) and x16 on slow exit.
-    .org _stub_base + 0x3580
+    .org _stub_base + 0x4180
     .globl _stub_x87_fldcw
 _stub_x87_fldcw:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1440,7 +1530,7 @@ _stub_x87_fldcw:
     ret
 
 // 15. FNSTCW m16 (D9 /7): returns w16 = FCW on w24 = 0, preserves x20 (AD).
-    .org _stub_base + 0x3680
+    .org _stub_base + 0x4280
     .globl _stub_x87_fnstcw
 _stub_x87_fnstcw:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1452,7 +1542,7 @@ _stub_x87_fnstcw:
     ret
 
 // 16. FWAIT (9B): checks (CR0 & 0xA) != 0xA and FSW.ES == 0.
-    .org _stub_base + 0x3700
+    .org _stub_base + 0x4300
     .globl _stub_x87_fwait
 _stub_x87_fwait:
     ldr x24, [x18, #CTX_CR0]
@@ -1468,7 +1558,7 @@ _stub_x87_fwait:
     ret
 
 // 17. LDMXCSR m32 (0F AE /2): w16 = mxcsr, preserves x20 (AD) and x16 on slow exit.
-    .org _stub_base + 0x3780
+    .org _stub_base + 0x4380
     .globl _stub_x87_ldmxcsr
 _stub_x87_ldmxcsr:
     ldr x24, [x18, #CTX_CR0]
@@ -1541,7 +1631,7 @@ _stub_x87_ldmxcsr:
     ret
 
 // 18. STMXCSR m32 (0F AE /3): returns w16 = mxcsr on w24 = 0, preserves x20 (AD).
-    .org _stub_base + 0x3900
+    .org _stub_base + 0x4500
     .globl _stub_x87_stmxcsr
 _stub_x87_stmxcsr:
     ldr x24, [x18, #CTX_CR0]
@@ -1558,4 +1648,4 @@ _stub_x87_stmxcsr:
     ret
 9:  mov w24, #1
     ret
-    .org _stub_base + 0x4000
+    .org _stub_base + 0x5000

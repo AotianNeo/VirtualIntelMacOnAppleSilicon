@@ -26,7 +26,7 @@ xcrun ld -arch arm64 -preload -e _mon_init -no_uuid -pagezero_size 0 \
     echo '};'
     echo 'const unsigned char *engine_monitor_macho_ptr(void) { return blob; }'
     echo 'long engine_monitor_macho_size(void) { return sizeof blob; }'
-    for sym in mon_init mon_vectors mon_enter_guest mon_redirect_entry; do
+    for sym in mon_init mon_vectors mon_enter_guest; do
         addr=$(nm "$out/monitor.macho" | awk -v s="_$sym" '$3 == s { print $1 }')
         echo "const unsigned long long engine_sym_$sym = 0x$addr;"
     done
