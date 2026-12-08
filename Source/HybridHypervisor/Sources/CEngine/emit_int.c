@@ -134,6 +134,26 @@ Addr addr_prepare(const Insn *in, int access) {
     Addr a = {0};
     int segr = in->seg == 1 ? R_FS : in->seg == 2 ? R_GS : -1;
     if (in->addr32 || in->riprel) {
+        if (tr_compat && tr_cpl == 3 && in->addr32 && !in->riprel && !in->addr16 && !tr_single_step) {
+            if (segr >= 0) {
+                if (in->no_base && in->no_index && in->disp >= 0 && !(in->disp & (access - 1)) && (in->disp >> log2sz(access)) < 4096) {
+                    a.base = segr;
+                    a.imm = in->disp;
+                    return a;
+                }
+                a.base = addr_reg(in);
+                return a;
+            }
+            if (!in->no_base && in->no_index &&
+                ((in->disp >= 0 && !(in->disp & (access - 1)) && (in->disp >> log2sz(access)) < 4096) ||
+                 (in->disp >= -256 && in->disp < 256))) {
+                a.base = in->base;
+                a.imm = in->disp;
+                return a;
+            }
+            // Indexed 32-bit forms [base + index*scale] fall through to addr_reg() because
+            // negative 32-bit indices (e.g. 0xFFFFFFFF = -1) wrap modulo 2^32.
+        }
         a.base = addr_reg(in);
         return a;
     }

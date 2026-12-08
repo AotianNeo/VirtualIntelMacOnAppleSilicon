@@ -15,6 +15,7 @@ extern void stub_x87_fpatan(void);
 extern void stub_x87_f2xm1(void);
 extern void stub_x87_fyl2x(void);
 extern void stub_x87_fyl2xp1(void);
+extern void stub_x87_fscale(void);
 
 // Use assembly symbols linked from vectors.s (_stub_x87_*) via asm aliases.
 __asm__(
@@ -26,6 +27,7 @@ __asm__(
     ".globl _stub_x87_f2xm1\n"
     ".globl _stub_x87_fyl2x\n"
     ".globl _stub_x87_fyl2xp1\n"
+    ".globl _stub_x87_fscale\n"
 );
 
 typedef struct {
@@ -177,6 +179,7 @@ extern void stub_x87_fpatan(void) __asm__("_stub_x87_fpatan");
 extern void stub_x87_f2xm1(void) __asm__("_stub_x87_f2xm1");
 extern void stub_x87_fyl2x(void) __asm__("_stub_x87_fyl2x");
 extern void stub_x87_fyl2xp1(void) __asm__("_stub_x87_fyl2xp1");
+extern void stub_x87_fscale(void) __asm__("_stub_x87_fscale");
 
 static void *lookup_fn(const char *op) {
     if (!strcmp(op, "fsin")) return (void *)stub_x87_fsin;
@@ -187,6 +190,7 @@ static void *lookup_fn(const char *op) {
     if (!strcmp(op, "f2xm1")) return (void *)stub_x87_f2xm1;
     if (!strcmp(op, "fyl2x")) return (void *)stub_x87_fyl2x;
     if (!strcmp(op, "fyl2xp1")) return (void *)stub_x87_fyl2xp1;
+    if (!strcmp(op, "fscale")) return (void *)stub_x87_fscale;
     return NULL;
 }
 
@@ -297,6 +301,24 @@ static int run_wrapper_tests(void) {
         (ctx.fp_tags & (1u << 7)) != 0 || !(ctx.fp_tags & (1u << 0)) ||
         (ctx.fsw & 0x0200u) != 0 || fabs(ga - atan2(vy, vx)) > 1e-15) {
         fprintf(stderr, "FAIL wrapper fpatan\n");
+        return 1;
+    }
+
+    // Test 5b: fscale does not pop; d24=ST0=slot 7, d25=ST1=slot 0 -> updates slot 7, clears C1
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.x87_fast = (1u << 13) | (1u << 7) | (1u << 0);
+    set_fp_word(&ctx, 7u, (uint8_t)((1u << 7) | (1u << 0)), 0x0200u);
+    double fs0 = 1.75, fs1 = -3.9;
+    memcpy(&ctx.fp_d[7], &fs0, 8);
+    memcpy(&ctx.fp_d[0], &fs1, 8);
+    a = (CallArgs){.fn = (void *)stub_x87_fscale, .ctx = &ctx, .w17 = 0, .nzcv_in = 0x50000000ULL};
+    call_stub_asm(&a);
+    double gfs;
+    memcpy(&gfs, &ctx.fp_d[7], 8);
+    if (a.w24_out != 0 || a.nzcv_out != 0x50000000ULL || ctx.fp_top != 7u ||
+        (ctx.fp_tags & ((1u << 7) | (1u << 0))) != ((1u << 7) | (1u << 0)) ||
+        (ctx.fsw & 0x0200u) != 0 || gfs != ldexp(1.75, -3)) {
+        fprintf(stderr, "FAIL wrapper fscale\n");
         return 1;
     }
 

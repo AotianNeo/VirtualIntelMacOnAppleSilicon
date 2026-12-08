@@ -257,6 +257,36 @@ def main():
         ):
             cases.append(("fyl2xp1", bx, by, 0xF0000000, False))
 
+        # fscale: ST0 * 2^trunc(ST1)
+        for vx, vy in (
+            (0.0, 10.5),
+            (-0.0, -10.5),
+            (1.5, 0.0),
+            (1.5, -0.0),
+            (1.25, 2.9),
+            (-1.25, -2.9),
+            (1.0, 100.0),
+            (1.0, -100.0),
+        ):
+            cases.append(("fscale", f_to_hex(vx), f_to_hex(vy), nzcvs[len(cases) & 1], True))
+        for _ in range(1500):
+            ex = rng.randint(-400, 400)
+            vx = math.ldexp(1.0 + rng.random(), ex) * (1 if rng.randint(0, 1) else -1)
+            n = rng.randint(-500, 500)
+            vy = (n + (rng.random() * 0.99 * (1 if n >= 0 else -1)))
+            cases.append(("fscale", f_to_hex(vx), f_to_hex(vy), nzcvs[len(cases) & 1], True))
+        for bx, by in (
+            (f_to_hex(math.ldexp(1.0, -1000)), f_to_hex(-100.0)), # underflow to +-0 / subnormal
+            (f_to_hex(math.ldexp(1.0, 1000)), f_to_hex(100.0)),   # overflow to Inf
+            (f_to_hex(1.0), f_to_hex(1024.0)),                    # |ST1| >= 1024
+            (f_to_hex(1.0), f_to_hex(-1024.0)),                   # |ST1| >= 1024
+            (0x0000000000000001, f_to_hex(2.0)),                  # ST0 subnormal
+            (f_to_hex(2.0), 0x0000000000000001),                  # ST1 subnormal
+            (0x7FF0000000000000, f_to_hex(1.0)),                  # ST0 +Inf
+            (f_to_hex(1.0), 0x7FF8000000000001),                  # ST1 QNaN
+        ):
+            cases.append(("fscale", bx, by, 0xF0000000, False))
+
         inp = "".join(f"{op} {d24:016x} {d25:016x} {nzcv:016x}\n" for op, d24, d25, nzcv, _ in cases)
         out = subprocess.run([str(exe)], input=inp, text=True, capture_output=True, check=True).stdout.splitlines()
         if len(out) != len(cases):
@@ -331,6 +361,14 @@ def main():
             elif op == "fyl2xp1":
                 w = fy * ((Decimal(1) + fx).ln() / LN2)
                 err = ulp_err(r24, w)
+            elif op == "fscale":
+                if fx == 0:
+                    assert r24 == d24, f"fscale signed zero mismatch: {r24:016x} vs {d24:016x}"
+                    err = 0.0
+                else:
+                    n = int(hex_to_f(d25))  # trunc toward zero
+                    w = fx * (Decimal(2) ** n)
+                    err = ulp_err(r24, w)
             else:
                 raise AssertionError(op)
 
@@ -340,7 +378,7 @@ def main():
                     f"ULP violation on {op} x={d24:016x} y={d25:016x}: err={err:.4f} got={r24:016x}"
                 )
 
-        for op in ("fsin", "fcos", "fsincos", "fptan", "fpatan", "f2xm1", "fyl2x", "fyl2xp1"):
+        for op in ("fsin", "fcos", "fsincos", "fptan", "fpatan", "f2xm1", "fyl2x", "fyl2xp1", "fscale"):
             print(
                 f"PASS {op:8s}: fast={fast_count.get(op, 0):5d} fallback={fallback_count.get(op, 0):2d} "
                 f"max_err={worst.get(op, 0.0):.4f} ULP"

@@ -1809,45 +1809,84 @@ static inline u64 get64(const u8 *p) { return (u64)get32(p) | (u64)get32(p + 4) 
 
 // xsave / xsaveopt / xrstor for x87 (bit 0), SSE (bit 1), and AVX YMM_Hi128 (bit 2).
 static void do_xsave(bool save) {
-    x87_flush_d();
     u8 *area = me->fx_area;
     u64 va = c->x[R_S0];
     bool wide = c->x[R_S2];
     if (c->cr0 & 0xC) {
+        if (c->x87_fast & 0xFFu)
+            x87_flush_d();
         c->stat_nm++;
         deliver(7, 0, false, rip_here(c->elr - 4), false);
         return;
     }
     if (!(c->cr4 & (1ULL << 18))) { // CR4.OSXSAVE required
+        if (c->x87_fast & 0xFFu)
+            x87_flush_d();
         deliver(6, 0, false, rip_here(c->elr - 4), false);
         return;
     }
-    if (c->hybrid && (!(c->cr4 & 0x200) || (c->efer & (1ULL << 14))))
+    if (c->hybrid && (!(c->cr4 & 0x200) || (c->efer & (1ULL << 14)))) {
+        if (c->x87_fast & 0xFFu)
+            x87_flush_d();
         stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_FX, 0, 0);
+    }
     u64 mask = (u64)(u32)c->x[2] << 32 | (u32)c->x[0];
     u64 rfbm = mask & c->xcr0;
-    if (rfbm & ~7ULL)
+    if (rfbm & ~7ULL) {
+        if (c->x87_fast & 0xFFu)
+            x87_flush_d();
         stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_FX, rfbm, 0);
+    }
+    if (save && (rfbm & 1ULL) && (c->x87_fast & 0xFFu))
+        x87_flush_d();
     u32 uflag = c->cpl == 3 ? 4 : 0;
-    // Fast single-page path: 832-byte XSAVE/XRSTOR buffer fits within one 4 KB page -> 1 walk instead of up to 10.
+    u32 cache_flags = uflag | ((c->cr0 & (1ULL << 16)) ? 8u : 0u);
+    // Fast single-page path with 1-entry VA->GPA cache: 832-byte XSAVE/XRSTOR buffer fits within 4 KB page.
     u8 *direct = 0;
     if ((va & 0xfff) + 832 <= 4096) {
-        Walk w = x86_walk(c->cr3, va, uflag | (save ? 2u : 0u), true);
-        if (w.ok && is_ram(w.gpa) && (!save || !c->hybrid || !(page_info[w.gpa >> 12] & (PI_CODE | PI_PT))))
-            direct = (u8 *)RAM(w.gpa);
+        u64 va_page = va & ~0xfffULL;
+        u64 pt_seq = __atomic_load_n(&pt_write_seq, __ATOMIC_ACQUIRE);
+        if (me->xsave_gpa_page && me->xsave_va_page == va_page && me->xsave_cr3 == c->cr3 &&
+            me->xsave_pt_seq == pt_seq && me->xsave_uflag == cache_flags && (!save || me->xsave_writable)) {
+            u64 gpa_page = me->xsave_gpa_page - 1;
+            if (is_ram(gpa_page) && !is_direct(gpa_page) &&
+                (!save || !c->hybrid || !(__atomic_load_n(&page_info[gpa_page >> 12], __ATOMIC_ACQUIRE) & (PI_CODE | PI_PT))))
+                direct = (u8 *)RAM(gpa_page + (va & 0xfff));
+        } else {
+            Walk w = x86_walk(c->cr3, va, uflag | (save ? 2u : 0u), true);
+            if (w.ok && is_ram(w.gpa) && !is_direct(w.gpa)) {
+                u64 gpa_page = w.gpa & ~0xfffULL;
+                if (w.all_tracked) {
+                    me->xsave_va_page = va_page;
+                    me->xsave_cr3 = c->cr3;
+                    me->xsave_pt_seq = pt_seq;
+                    me->xsave_uflag = cache_flags;
+                    me->xsave_writable = save ? 1u : ((w.write && w.dirty) ? 1u : 0u);
+                    me->xsave_gpa_page = gpa_page + 1;
+                }
+                if (!save || !c->hybrid || !(__atomic_load_n(&page_info[gpa_page >> 12], __ATOMIC_ACQUIRE) & (PI_CODE | PI_PT)))
+                    direct = (u8 *)RAM(w.gpa);
+            }
+        }
     }
     if (save) {
         u8 hdr[64];
         if (direct) {
             memcpy(hdr, direct + 512, 8);
-        } else if (!guest_read(va + 512, hdr, 8, uflag))
+        } else if (!guest_read(va + 512, hdr, 8, uflag)) {
+            if (c->x87_fast & 0xFFu)
+                x87_flush_d();
             stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 512, 0);
+        }
         u64 xstate_bv = (get64(hdr) & ~rfbm) | (rfbm & 7ULL);
         if (rfbm & 7ULL) {
             u8 *dst = direct ? direct : area;
             if ((rfbm & 3ULL) != 3ULL) {
-                if (!direct && !guest_read(va, area, 416, uflag))
+                if (!direct && !guest_read(va, area, 416, uflag)) {
+                    if (c->x87_fast & 0xFFu)
+                        x87_flush_d();
                     stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va, 0);
+                }
             }
             if (rfbm & 1ULL) {
                 put16(dst, c->fcw);
@@ -1881,8 +1920,11 @@ static void do_xsave(bool save) {
             }
             if (rfbm & 2ULL)
                 mon_fp_save(dst + 160);
-            if (!direct && !fp_area_write(va, area, 416))
+            if (!direct && !fp_area_write(va, area, 416)) {
+                if (c->x87_fast & 0xFFu)
+                    x87_flush_d();
                 stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va, 0);
+            }
         }
         if (direct) {
             memset(direct + 512, 0, 64);
@@ -1892,48 +1934,74 @@ static void do_xsave(bool save) {
         } else {
             memset(hdr, 0, 64);
             put64(hdr, xstate_bv);
-            if (!fp_area_write(va + 512, hdr, 64))
+            if (!fp_area_write(va + 512, hdr, 64)) {
+                if (c->x87_fast & 0xFFu)
+                    x87_flush_d();
                 stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 512, 0);
+            }
             if (rfbm & 4ULL) {
-                if (!fp_area_write(va + 576, c->ymm_hi, 256))
+                if (!fp_area_write(va + 576, c->ymm_hi, 256)) {
+                    if (c->x87_fast & 0xFFu)
+                        x87_flush_d();
                     stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 576, 0);
+                }
             }
         }
         return;
     }
     // XRSTOR
     u8 *src = direct ? direct : area;
-    if (!direct && !guest_read(va + 512, area + 512, 64, uflag))
+    if (!direct && !guest_read(va + 512, area + 512, 64, uflag)) {
+        if (c->x87_fast & 0xFFu)
+            x87_flush_d();
         stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 512, 0);
+    }
     u64 xstate_bv = get64(src + 512);
     u64 xcomp_bv = get64(src + 520);
-    if (xcomp_bv != 0 || (xstate_bv & ~c->xcr0) != 0)
+    if (xcomp_bv != 0 || (xstate_bv & ~c->xcr0) != 0) {
+        if (c->x87_fast & 0xFFu)
+            x87_flush_d();
         stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_FX, xstate_bv, 0);
+    }
     const u64 *rsv = (const u64 *)(src + 528);
     if ((rsv[0] | rsv[1] | rsv[2] | rsv[3] | rsv[4] | rsv[5]) != 0) {
         for (u32 i = 528; i < 576; i++)
-            if (src[i] != 0)
+            if (src[i] != 0) {
+                if (c->x87_fast & 0xFFu)
+                    x87_flush_d();
                 stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_FX, i, 0);
+            }
     }
     u64 to_restore = rfbm & xstate_bv;
     u64 to_init = rfbm & ~xstate_bv;
     u32 mx = 0x1F80;
     if ((to_restore & 3ULL) || (rfbm & 6ULL)) {
-        if (!direct && !guest_read(va, area, 416, uflag))
+        if (!direct && !guest_read(va, area, 416, uflag)) {
+            if (c->x87_fast & 0xFFu)
+                x87_flush_d();
             stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va, 0);
+        }
         if (rfbm & 6ULL) {
             mx = get32(src + 24);
             if (mx & 0xFFFF0000u) {
+                if (c->x87_fast & 0xFFu)
+                    x87_flush_d();
                 x86_gp0();
                 return;
             }
-            if (!c->hybrid && (mx & 0x1F80) != 0x1F80)
+            if (!c->hybrid && (mx & 0x1F80) != 0x1F80) {
+                if (c->x87_fast & 0xFFu)
+                    x87_flush_d();
                 stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 14, mx, 0);
+            }
         }
     }
     if (to_restore & 4ULL) {
-        if (!direct && !guest_read(va + 576, area + 576, 256, uflag))
+        if (!direct && !guest_read(va + 576, area + 576, 256, uflag)) {
+            if (c->x87_fast & 0xFFu)
+                x87_flush_d();
             stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 576, 0);
+        }
     }
     // Commit all state now that every guest read has succeeded.
     if (to_restore & 1ULL) {
@@ -1984,6 +2052,8 @@ static void do_xsave(bool save) {
     } else if (to_init & 4ULL) {
         memset(c->ymm_hi, 0, 256);
     }
-    c->x87_fast &= ~0xFFu;
-    x87_fast_sync();
+    if (rfbm & 1ULL) {
+        c->x87_fast &= ~0xFFu;
+        x87_fast_sync();
+    }
 }

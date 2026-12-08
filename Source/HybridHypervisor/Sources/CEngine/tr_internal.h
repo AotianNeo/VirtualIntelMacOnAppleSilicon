@@ -139,6 +139,8 @@ enum {
     OP_RDRAND,
     OP_XGETBV,
     OP_XSETBV,
+    OP_LSL,
+    OP_LAR,
 };
 
 typedef struct {
@@ -168,6 +170,7 @@ bool insn_is_terminator(const Insn *in);
 // ---- emit state ----
 extern u32 *tr_cc; // write cursor
 extern bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_hybrid, tr_no_bulk_rep;
+extern bool tr_single_step;
 extern u32 tr_x87_stubs_mask;
 extern u32 tr_x87_mode;
 extern bool tr_x87_turbo;
@@ -293,6 +296,7 @@ Addr addr_prepare(const Insn *in, int access);
 int addr_reg(const Insn *in);
 // opc: 0 store, 1 load, 2 signed load to 64, 3 signed load to 32. sz 1,2,4,8.
 void ldst(int opc, int sz, int rt, Addr a);
+void vldst(int kind, bool load, int rt, Addr a);
 static inline int log2sz(int sz) { return sz == 8 ? 3 : sz == 4 ? 2 : sz == 2 ? 1 : 0; }
 
 // Exact load/store of guest GPRs (handles ah..bh).
@@ -305,6 +309,7 @@ void emit_stop(u64 rip, const char *why);
 
 void emit_int(const Insn *in, int live); // every non-control x86 op
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
+int emit_aes_chain(const Insn *list, int start_idx, int count);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 void emit_x87(const Insn *in); // OP_X87
 int emit_x87_fldcw_fist_bracket(const Insn *list, int start_idx, int count);

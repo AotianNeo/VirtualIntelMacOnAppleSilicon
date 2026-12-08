@@ -23,6 +23,7 @@ bool tr_inline_shr8;
 bool tr_page_rep;
 int tr_cpl;
 bool tr_compat;
+bool tr_single_step;
 u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;
 
 static TrConfig cfg;
@@ -1015,6 +1016,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     fetch_cache_valid = 0;
     fetch_cache_next = 0;
     tr_cpl = cpl;
+    tr_single_step = single;
     if (tr_needs_flush()) {
         flush_everything();
         res.flushed = true;
@@ -1111,9 +1113,11 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     for (int i = count - 1; i >= 0; i--) {
         Insn *in = &list[i];
         if (in->op == OP_JCC || in->op == OP_JRCXZ)
-            live |= flags_needed_at(in->target, page, 1, list, count);
+            live |= flags_needed_at(in->target, page, 2, list, count);
         else if (in->op == OP_CALL || in->op == OP_CALLI)
-            live = F_ARITH; // the callee and the landing pad are unknown
+            live = (in->op == OP_CALL && (in->target & ~0xfffULL) == page)
+                ? flags_needed_at(in->target, page, 1, list, count)
+                : F_ARITH;
         else if (in->op == OP_JMP) {
             if (!(i < count - 1 && list[i + 1].rip == in->target) && i != count - 1)
                 live = F_ARITH;
@@ -1156,6 +1160,61 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 }
                 i += n - 1;
                 continue;
+            }
+        }
+        if (!single && in->op == OP_SSE) {
+            int n = emit_aes_chain(list, i, count);
+            if (n > 0) {
+                for (int k = i + 1; k < i + n; k++) {
+                    insn_arm[k] = NULL;
+                    stats.op_insns[list[k].op & 127]++;
+                    stats.insns++;
+                }
+                i += n - 1;
+                continue;
+            }
+        }
+        if (!single && in->op == OP_ALU && i + 1 < count) {
+            const Insn *next = &list[i + 1];
+            if (next->op == OP_JCC && (next->cc == 4 || next->cc == 5) && live_after[i + 1] == 0 &&
+                !in->memop && in->rm_reg && (in->sz == 4 || in->sz == 8) && !in->high_rm) {
+                bool targeted = false;
+                for (int b = 0; b < count; b++) {
+                    if ((list[b].op == OP_JCC || list[b].op == OP_JMP || list[b].op == OP_JRCXZ) &&
+                        list[b].target == next->rip) {
+                        targeted = true;
+                        break;
+                    }
+                }
+                if (!targeted) {
+                    int nz = (next->cc == 5) ? 1 : 0;
+                    int sf = (in->sz == 8) ? 1 : 0;
+                    bool fused = false;
+                    if ((in->sub == ALU_TEST && !in->has_imm && in->reg == in->rm && !in->high_reg) ||
+                        (in->sub == ALU_CMP && in->has_imm && in->imm == 0)) {
+                        u32 *back = internal_target(next->target, i + 1);
+                        if (!back)
+                            add_pending(tr_cc, next->target, SVC_JCC, 0);
+                        cbz(nz, sf, in->rm, back ? (int)(back - tr_cc) : 0);
+                        fused = true;
+                    } else if (in->sub == ALU_TEST && in->has_imm) {
+                        u64 mask = sf ? (u64)in->imm : (u32)in->imm;
+                        if (mask && (mask & (mask - 1)) == 0) {
+                            u32 *back = internal_target(next->target, i + 1);
+                            if (back && (back - tr_cc) >= -8192 && (back - tr_cc) < 8192) {
+                                tbz(nz, in->rm, __builtin_ctzll(mask), (int)(back - tr_cc));
+                                fused = true;
+                            }
+                        }
+                    }
+                    if (fused) {
+                        insn_arm[i + 1] = NULL;
+                        stats.op_insns[OP_JCC]++;
+                        stats.insns++;
+                        i++;
+                        continue;
+                    }
+                }
             }
         }
         switch (in->op) {
@@ -1285,6 +1344,45 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         *done |= (u32)(tr_cc - done) & 0x3ffffff;
                         break;
                     }
+                    if (in->reg == 8 && !tr_compat) {
+                        u32 *slow = NULL;
+                        if (tr_hybrid) {
+                            Addr ae = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, apic_enabled)};
+                            ldst(1, 4, S2, ae);
+                            slow = tr_cc;
+                            cbz(0, 0, S2, 0);
+                        }
+                        Addr at = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, apic_tpr)};
+                        ldst(1, 4, S0, at);
+                        ubfx(0, S1, in->rm, 0, 4);
+                        lsl_imm(0, S1, S1, 4);
+                        ldst(0, 4, S1, at);
+                        add_reg(0, 1, 0, S2, S1, S0, 0); // w22 = new_tpr - old_tpr (no flags!)
+                        u32 *done_hi = tr_cc;
+                        E(0x36000000u | 31u << 19 | S2); // tbz w22, #31 -> new_tpr >= old_tpr
+                        Addr rf = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, rflags_sys)};
+                        ldst(1, 8, S0, rf);
+                        u32 *done_if = tr_cc;
+                        E(0x36000000u | 9u << 19 | S0); // tbz w16, #9 -> IF == 0
+                        E(0xD5033BBFu);                 // dmb ish
+                        Addr p1 = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, irq_pending)};
+                        ldst(1, 4, S0, p1);
+                        Addr p2 = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, irq_line)};
+                        ldst(1, 4, S1, p2);
+                        logic_sh(0, 1, 0, S0, S0, S1, 0, 0);
+                        Addr p3 = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, apic_irr_pending)};
+                        ldst(1, 4, S1, p3);
+                        logic_sh(0, 1, 0, S0, S0, S1, 0, 0);
+                        u32 *done_quiet = tr_cc;
+                        cbz(0, 0, S0, 0);
+                        if (slow)
+                            *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
+                        emit_monitor_op(in);
+                        *done_hi |= ((u32)(tr_cc - done_hi) & 0x3fff) << 5;
+                        *done_if |= ((u32)(tr_cc - done_if) & 0x3fff) << 5;
+                        *done_quiet |= ((u32)(tr_cc - done_quiet) & 0x7ffff) << 5;
+                        break;
+                    }
                 }
                 emit_monitor_op(in);
                 break;
@@ -1302,6 +1400,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             case OP_SYSENTER:
             case OP_SYSEXIT:
             case OP_FAR:
+            case OP_LSL:
+            case OP_LAR:
             case OP_FXSAVE:
             case OP_FXRSTOR:
             case OP_XSAVE:
@@ -1636,9 +1736,34 @@ static void emit_monitor_op(const Insn *in) {
             lsr_imm(1, 2, S0, 32);
             break;
         }
-        case OP_RDTSCP:
-            svc(SVC_RDTSCP);
+        case OP_RDTSCP: {
+            Addr a = {.base = CTX};
+            E(0xD53BE040u | S0); // mrs x, cntvct_el0
+            a.imm = __builtin_offsetof(EngineCtx, tsc_counter_offset);
+            ldst(1, 8, S1, a);
+            add_reg(1, 0, 0, S0, S0, S1, 0);
+            movimm(S1, 125);
+            mul(1, S0, S0, S1);
+            movimm(S1, 3);
+            udiv(1, S0, S0, S1);
+            a.imm = __builtin_offsetof(EngineCtx, tsc_ns_offset);
+            ldst(1, 8, S1, a);
+            add_reg(1, 0, 0, S0, S0, S1, 0);
+            a.imm = __builtin_offsetof(EngineCtx, tsc_num);
+            ldst(1, 8, S1, a);
+            mul(1, S1, S0, S1);
+            a.imm = __builtin_offsetof(EngineCtx, tsc_den);
+            ldst(1, 8, S2, a);
+            udiv(1, S1, S1, S2);
+            add_reg(1, 0, 0, S0, S0, S1, 0);
+            a.imm = __builtin_offsetof(EngineCtx, tsc_offset);
+            ldst(1, 8, S1, a);
+            add_reg(1, 0, 0, S0, S0, S1, 0);
+            mov_reg(0, 0, S0);
+            lsr_imm(1, 2, S0, 32);
+            mov_reg(0, 1, XZR); // IA32_TSC_AUX = 0
             break;
+        }
         case OP_RDMSR:
             svc(SVC_RDMSR);
             break;
@@ -1738,6 +1863,27 @@ static void emit_monitor_op(const Insn *in) {
                 ldst(1, 8, in->rm, a);
                 break;
             }
+            if (in->to_reg && cr == 8 && tr_cpl == 0 && !tr_compat) {
+                u32 *slow = NULL;
+                if (tr_hybrid) {
+                    Addr ae = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, apic_enabled)};
+                    ldst(1, 4, S0, ae);
+                    slow = tr_cc;
+                    cbz(0, 0, S0, 0);
+                }
+                Addr at = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, apic_tpr)};
+                ldst(1, 4, S0, at);
+                lsr_imm(0, in->rm, S0, 4); // 32-bit lsr zero-extends to 64-bit in->rm
+                u32 *done = tr_cc;
+                b_rel(0);
+                if (slow)
+                    *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
+                movimm(S0, 8);
+                svc(SVC_MOV_CR_READ);
+                mov_reg(1, in->rm, S0);
+                *done |= (u32)(tr_cc - done) & 0x3ffffff;
+                break;
+            }
             movimm(S0, (u64)cr);
             if (in->to_reg) {
                 svc(SVC_MOV_CR_READ);
@@ -1828,27 +1974,81 @@ static void emit_monitor_op(const Insn *in) {
                     mov_reg(1, S1, in->rm);
                 else
                     ldst(1, 2, S1, addr_prepare(in, 2));
-                if (!tr_compat && (in->sub == 0 || in->sub == 3 || in->sub == 4 || in->sub == 5)) {
-                    // In 64-bit mode, reloading ES/DS/FS/GS with a null selector matching the current null selector
-                    // needs no descriptor read or seg_bad change (for FS/GS, Intel clears the hidden base to 0).
+                if (in->sub == 0 || in->sub == 3 || in->sub == 4 || in->sub == 5) {
+                    // Zero-WP EL0 MOV SEG fast path: unchanged null reloads (64-bit, any CPL) and unchanged
+                    // valid GDT reloads (CPL 0) verify the live GDT descriptor directly without write-protect traps.
                     ubfx(0, S2, S1, 0, 16);
-                    lsr_imm(0, S3, S2, 2);
-                    u32 *need_svc1 = tr_cc;
-                    cbz(1, 0, S3, 0); // cbnz -> non-null selector
                     Addr cur = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_sel) + in->sub * 2};
                     ldst(1, 2, S3, cur);
                     logic_reg(0, 2, 0, S3, S3, S2);
-                    u32 *need_svc2 = tr_cc;
-                    cbz(1, 0, S3, 0); // cbnz -> selector changed
-                    if (in->sub == 4 || in->sub == 5)
-                        mov_reg(1, in->sub == 4 ? R_FS : R_GS, XZR);
-                    u32 *done = tr_cc;
-                    b_rel(0);
-                    *need_svc1 |= ((u32)(tr_cc - need_svc1) & 0x7ffff) << 5;
-                    *need_svc2 |= ((u32)(tr_cc - need_svc2) & 0x7ffff) << 5;
+                    u32 *need_svc_diff = tr_cc;
+                    cbz(1, 0, S3, 0); // cbnz w23 -> selector changed
+                    u32 *fast_null = NULL;
+                    if (!tr_compat) {
+                        lsr_imm(0, S3, S2, 2);
+                        fast_null = tr_cc;
+                        cbz(0, 0, S3, 0); // cbz w23 -> unchanged 64-bit null reload
+                    }
+                    u32 *need_svc_ti = NULL, *need_svc_mask = NULL, *need_svc_lim = NULL, *need_svc_desc = NULL;
+                    u32 *done1 = NULL;
+                    if (tr_cpl == 0) {
+                        need_svc_ti = tr_cc;
+                        E(0x37000000u | 2u << 19 | S2); // tbnz w22, #2 -> LDT selector
+                        Addr fm = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, seg_fast_mask)};
+                        ldst(1, 4, S3, fm);
+                        need_svc_mask = tr_cc;
+                        E(0x36000000u | (u32)in->sub << 19 | S3); // tbz w23, #in->sub -> need_svc
+                        lsr_imm(1, S0, S2, 3);
+                        lsl_imm(1, S0, S0, 3);
+                        add_imm(1, 0, 0, S3, S0, 7);
+                        Addr gl = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, gdtr_limit)};
+                        ldst(1, 4, S5, gl);
+                        add_reg(1, 1, 0, S3, S5, S3, 0); // x23 = gdtr_limit - (idx + 7), no NZCV write
+                        need_svc_lim = tr_cc;
+                        tbz(1, S3, 63, 0); // tbnz x23, #63 -> idx + 7 > gdtr_limit
+                        Addr gb = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, gdtr_base)};
+                        ldst(1, 8, S3, gb);
+                        add_reg(1, 0, 0, S3, S3, S0, 0);
+                        Addr gd = {.base = S3};
+                        ldst(1, 8, S0, gd); // live 64-bit GDT descriptor
+                        Addr fd = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_fast_desc) + in->sub * 8};
+                        ldst(1, 8, S5, fd); // expected descriptor (uses S4 scratch internally; S0/S1/S3 intact)
+                        if (in->sub == 4) {
+                            movimm(S3, 0x00FFFF000000FFFFULL);
+                            logic_reg(1, 0, 0, S3, S0, S3);
+                            logic_reg(1, 2, 0, S3, S3, S5);
+                            need_svc_desc = tr_cc;
+                            cbz(1, 1, S3, 0); // cbnz x23 -> attributes/limit changed
+                            ubfx(1, R_FS, S0, 16, 24);
+                            ubfx(1, S3, S0, 56, 8);
+                            bfi(1, R_FS, S3, 24, 8);
+                        } else {
+                            logic_reg(1, 2, 0, S3, S0, S5);
+                            need_svc_desc = tr_cc;
+                            cbz(1, 1, S3, 0); // cbnz x23 -> descriptor changed
+                            if (in->sub == 5)
+                                mov_reg(1, R_GS, XZR);
+                        }
+                        done1 = tr_cc;
+                        b_rel(0);
+                    }
+                    u32 *done2 = NULL;
+                    if (fast_null) {
+                        *fast_null |= ((u32)(tr_cc - fast_null) & 0x7ffff) << 5;
+                        if (in->sub == 4 || in->sub == 5)
+                            mov_reg(1, in->sub == 4 ? R_FS : R_GS, XZR);
+                        done2 = tr_cc;
+                        b_rel(0);
+                    }
+                    *need_svc_diff |= ((u32)(tr_cc - need_svc_diff) & 0x7ffff) << 5;
+                    if (need_svc_ti) *need_svc_ti |= ((u32)(tr_cc - need_svc_ti) & 0x3fff) << 5;
+                    if (need_svc_mask) *need_svc_mask |= ((u32)(tr_cc - need_svc_mask) & 0x3fff) << 5;
+                    if (need_svc_lim) *need_svc_lim |= ((u32)(tr_cc - need_svc_lim) & 0x3fff) << 5;
+                    if (need_svc_desc) *need_svc_desc |= ((u32)(tr_cc - need_svc_desc) & 0x7ffff) << 5;
                     movimm(S0, in->sub);
                     svc(SVC_MOV_SEG_WRITE);
-                    *done |= (u32)(tr_cc - done) & 0x3ffffff;
+                    if (done1) *done1 |= (u32)(tr_cc - done1) & 0x3ffffff;
+                    if (done2) *done2 |= (u32)(tr_cc - done2) & 0x3ffffff;
                     break;
                 }
                 movimm(S0, in->sub);
@@ -1870,6 +2070,19 @@ static void emit_monitor_op(const Insn *in) {
                 mov_reg(1, S2, 0);
                 svc(SVC_OUT);
             }
+            break;
+        }
+        case OP_LSL:
+        case OP_LAR: {
+            if (in->rm_reg)
+                ubfx(0, S0, in->rm, 0, 16);
+            else
+                ldst(1, 2, S0, addr_prepare(in, 2));
+            svc(in->op == OP_LSL ? SVC_LSL : SVC_LAR);
+            u32 *skip = tr_cc;
+            cbz(0, 0, S1, 0);
+            gpr_write(in->reg, in->sz, false, S0);
+            *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
             break;
         }
         case OP_SWAPGS:

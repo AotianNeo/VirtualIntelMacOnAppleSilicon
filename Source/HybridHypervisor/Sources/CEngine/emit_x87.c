@@ -978,6 +978,7 @@ void emit_x87(const Insn *in) {
                 case 0xF3: off = STUB_OFF_X87_FPATAN; break;
                 case 0xF9: off = STUB_OFF_X87_FYL2XP1; break;
                 case 0xFB: off = STUB_OFF_X87_FSINCOS; break;
+                case 0xFD: off = STUB_OFF_X87_FSCALE; break;
                 case 0xFE: off = STUB_OFF_X87_FSIN; break;
                 case 0xFF: off = STUB_OFF_X87_FCOS; break;
                 default: break;
@@ -1359,6 +1360,7 @@ static TurboOp classify_turbo_x87(const Insn *in) {
             case 0xF0: top = 5; break; // f2xm1
             case 0xF1: top = 6; break; // fyl2x
             case 0xF9: top = 7; break; // fyl2xp1
+            case 0xFD: top = 8; break; // fscale
             default: break;
         }
         if (top >= 0) {
@@ -1856,6 +1858,8 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
                 } else if (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7) {
                     REQ_OCC(next_top + 1);
                     POP_ONE();
+                } else if (t.trans_op == 8) {
+                    REQ_OCC(next_top + 1);
                 }
                 need_hybrid_f64 = true;
                 trans_count++;
@@ -1991,6 +1995,7 @@ stop_scan:
     u32 dirty = 0;
     int emit_top = 0;
     bool c1_dirty = false, wrote_fsw_cc = false;
+    bool region_mutated = false;
 
     for (int i = 0; i < body_end; i++) {
         const Insn *in = &list[start_idx + i];
@@ -1999,30 +2004,31 @@ stop_scan:
             continue;
         if (t.kind == TK_INT) {
             emit_int(in, live_after[start_idx + i]);
+            region_mutated = true;
             continue;
         }
 
         switch (t.kind) {
             case TK_FLD_M32: {
-                int addr = addr_reg(in);
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 4);
                 emit_top = (emit_top - 1) & 7;
-                v_ldst_s(true, V_S0, addr);
+                vldst(2, true, V_S0, a);
                 v_fcvt_s_to_d(reg_of[emit_top], V_S0);
                 dirty |= 1u << emit_top;
                 c1_dirty = true;
                 break;
             }
             case TK_FLD_M64: {
-                int addr = addr_reg(in);
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 8);
                 emit_top = (emit_top - 1) & 7;
-                v_ldst_d(true, reg_of[emit_top], addr, 0);
+                vldst(3, true, reg_of[emit_top], a);
                 dirty |= 1u << emit_top;
                 c1_dirty = true;
                 break;
             }
             case TK_FILD_M32: {
-                int addr = addr_reg(in);
-                ldst(1, 4, S0, (Addr){.base = addr});
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 4);
+                ldst(1, 4, S0, a);
                 emit_top = (emit_top - 1) & 7;
                 v_scvtf_d_w(reg_of[emit_top], S0);
                 dirty |= 1u << emit_top;
@@ -2030,8 +2036,8 @@ stop_scan:
                 break;
             }
             case TK_FILD_M16: {
-                int addr = addr_reg(in);
-                ldst(1, 2, S0, (Addr){.base = addr});
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 2);
+                ldst(1, 2, S0, a);
                 sbfx(0, S0, S0, 0, 16);
                 emit_top = (emit_top - 1) & 7;
                 v_scvtf_d_w(reg_of[emit_top], S0);
@@ -2114,16 +2120,17 @@ stop_scan:
                 c1_dirty = true;
                 break;
             case TK_ARITH_MEM: {
-                int addr = addr_reg(in);
+                int ab = t.int_sz ? t.int_sz : (t.mem64 ? 8 : 4);
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, ab);
                 if (t.int_sz) {
-                    ldst(1, t.int_sz, S0, (Addr){.base = addr});
+                    ldst(1, t.int_sz, S0, a);
                     if (t.int_sz == 2)
                         sbfx(0, S0, S0, 0, 16);
                     v_scvtf_d_w(V_S1, S0);
                 } else if (t.mem64) {
-                    v_ldst_d(true, V_S1, addr, 0);
+                    vldst(3, true, V_S1, a);
                 } else {
-                    v_ldst_s(true, V_S0, addr);
+                    vldst(2, true, V_S0, a);
                     v_fcvt_s_to_d(V_S1, V_S0);
                 }
                 int dst_d = reg_of[emit_top];
@@ -2154,16 +2161,17 @@ stop_scan:
                 break;
             }
             case TK_CMP_MEM: {
-                int addr = addr_reg(in);
+                int ab = t.int_sz ? t.int_sz : (t.mem64 ? 8 : 4);
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, ab);
                 if (t.int_sz) {
-                    ldst(1, t.int_sz, S0, (Addr){.base = addr});
+                    ldst(1, t.int_sz, S0, a);
                     if (t.int_sz == 2)
                         sbfx(0, S0, S0, 0, 16);
                     v_scvtf_d_w(V_S1, S0);
                 } else if (t.mem64) {
-                    v_ldst_d(true, V_S1, addr, 0);
+                    vldst(3, true, V_S1, a);
                 } else {
-                    v_ldst_s(true, V_S0, addr);
+                    vldst(2, true, V_S0, a);
                     v_fcvt_s_to_d(V_S1, V_S0);
                 }
                 if (i == fused_cmp_idx) {
@@ -2231,20 +2239,22 @@ stop_scan:
                 break;
             }
             case TK_STORE_MEM: {
-                int addr = addr_reg(in);
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, t.mem64 ? 8 : 4);
                 int src_d = reg_of[emit_top];
                 if (t.mem64) {
-                    v_ldst_d(false, src_d, addr, 0);
+                    vldst(3, false, src_d, a);
                 } else {
                     v_fcvt_d_to_s(V_S0, src_d);
-                    v_ldst_s(false, V_S0, addr);
+                    vldst(2, false, V_S0, a);
                 }
+                region_mutated = true;
                 if (t.pop)
                     emit_top = (emit_top + 1) & 7;
                 c1_dirty = true;
                 break;
             }
             case TK_FNSTSW_AX: {
+                region_mutated = true;
                 if (c1_dirty) {
                     bfi(0, S3, XZR, 25, 1);
                     c1_dirty = false;
@@ -2258,6 +2268,7 @@ stop_scan:
                 break;
             }
             case TK_FCOMI: {
+                region_mutated = true;
                 int d0 = reg_of[emit_top];
                 int dk = reg_of[(emit_top + t.rm) & 7];
                 v_fcmp_d(d0, dk);
@@ -2270,7 +2281,7 @@ stop_scan:
                 break;
             }
             case TK_TRANS: {
-                static const u64 trans_stubs[8] = {
+                static const u64 trans_stubs[9] = {
                     STUB_OFF_X87_FSIN,
                     STUB_OFF_X87_FCOS,
                     STUB_OFF_X87_FSINCOS,
@@ -2279,15 +2290,16 @@ stop_scan:
                     STUB_OFF_X87_F2XM1,
                     STUB_OFF_X87_FYL2X,
                     STUB_OFF_X87_FYL2XP1,
+                    STUB_OFF_X87_FSCALE,
                 };
                 v_fmov_d(V_S0, reg_of[emit_top]);
-                if (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7)
+                if (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7 || t.trans_op == 8)
                     v_fmov_d(V_S1, reg_of[(emit_top + 1) & 7]);
                 movimm(S1, 0x80);
                 bl_abs(STUB(PRIV_VA + OFF_STUBS + trans_stubs[t.trans_op]));
                 slow_b[nslow++] = tr_cc;
                 cbz(1, 0, S4, 0);
-                if (t.trans_op == 0 || t.trans_op == 1 || t.trans_op == 5) {
+                if (t.trans_op == 0 || t.trans_op == 1 || t.trans_op == 5 || t.trans_op == 8) {
                     v_fmov_d(reg_of[emit_top], V_S0);
                     dirty |= 1u << emit_top;
                 } else if (t.trans_op == 2 || t.trans_op == 3) {

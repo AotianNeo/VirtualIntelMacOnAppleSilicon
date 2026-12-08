@@ -921,6 +921,11 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 } else
                     set_bad(in, "smsw, lmsw");
             }
+        } else if (opc == 0x02 || opc == 0x03) {
+            MODRM();
+            in->op = opc == 0x02 ? OP_LAR : OP_LSL;
+            w = sz;
+            in->writes = F_Z;
         } else if (opc == 0x06) {
             in->op = OP_CLTS;
         } else if (opc == 0x08 || opc == 0x09) {

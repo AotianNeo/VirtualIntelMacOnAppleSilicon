@@ -193,7 +193,8 @@ typedef struct {
 #define STUB_OFF_X87_F2XM1      0x6880ULL
 #define STUB_OFF_X87_FYL2X      0x6C80ULL
 #define STUB_OFF_X87_FYL2XP1    0x7200ULL
-#define STUB_OFF_X87_END        0x7700ULL
+#define STUB_OFF_X87_FSCALE     0x7700ULL
+#define STUB_OFF_X87_END        0x7a00ULL
 #define STUBS_RESERVED_BYTES    0x8000ULL
 
 #define RSTACK_BYTES (8ULL << 10)
@@ -277,6 +278,8 @@ enum {
     SVC_RDRAND = 74, // returns 64-bit random in x16
     SVC_XSETBV = 75, // ecx=x1, edx:eax=x2:x0 -> sets XCR0
     SVC_X87_FLUSH_D = 76, // internal only: flush lazy EL0 fp_d[8] shadows to mm[]/fp_exp[]
+    SVC_LSL = 77, // x16 selector -> x16 limit, x17 valid(ZF)
+    SVC_LAR = 78, // x16 selector -> x16 access rights, x17 valid(ZF)
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -371,7 +374,9 @@ typedef struct {
     // bit 15 = fast_all_d (X87_MODE_FAST && f64_ok && all occupied slots valid in fp_d[]).
     uint32_t x87_fast;   // +312
     uint32_t x87_mode;   // +316: X87_MODE_ACCURATE/BALANCED/FAST
-    uint64_t rsvd_el0[2];
+    uint32_t seg_fast_mask;    // +320: bit sr (0,3,4,5) valid for EL0 live-GDT unchanged-selector reload (CPL 0)
+    uint32_t seg_fast_pad;     // +324
+    uint64_t rsvd_el0_1;       // +328
 
     // Host request block.
     uint64_t req_a[6]; // +344
@@ -546,6 +551,12 @@ typedef struct {
     uint64_t stat_hp_2m_splits;
     uint64_t stat_hp_64k_fills;
     uint64_t stat_hp_64k_breaks;
+    // ACPI PM1a Timer fast path (port 0x608, 3579545 Hz, c0 only): seqlock-protected calibration against QEMU's acpi-tmr.
+    uint64_t pm_tmr_base_ns;
+    uint32_t pm_tmr_enabled;
+    uint32_t pm_tmr_seq;
+    // Cached expected GDT descriptors for zero-WP EL0 live-GDT MOV SEG fast path (for SEG_FS, non-base bits 0x00FFFF000000FFFF).
+    uint64_t seg_fast_desc[6];
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.
@@ -581,6 +592,8 @@ _Static_assert(__builtin_offsetof(EngineCtx, shared_pt_epoch) == CTX_SHARED_PT_E
 _Static_assert(__builtin_offsetof(EngineCtx, shared_pt_cache) == CTX_SHARED_PT_CACHE_OFFSET, "update CTX_SHARED_PT_CACHE in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, x87_fast) == CTX_X87_FAST_OFFSET, "update CTX_X87_FAST in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, x87_mode) == CTX_X87_MODE_OFFSET, "update CTX_X87_MODE in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, seg_fast_mask) == 320, "seg_fast_mask offset changed");
+_Static_assert(__builtin_offsetof(EngineCtx, req_a) == 336, "req_a offset changed");
 _Static_assert(__builtin_offsetof(EngineCtx, cr0) == CTX_CR0_OFFSET, "update CTX_CR0 in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, mm) == CTX_MM_OFFSET, "update CTX_MM in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, fp_exp) == CTX_FP_EXP_OFFSET, "update CTX_FP_EXP in Monitor/vectors.s");

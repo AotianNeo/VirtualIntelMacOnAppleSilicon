@@ -163,7 +163,7 @@ static struct {
 
 extern char isr0[], isr3[], isr6[], isr8[], isr13[], isr14[], isr32[], isr33[], isr128[], syscall_entry[];
 extern char user_blob[], user_blob_end[], u_syscalls[], u_touch[], u_touch_write[], u_spin[], u_cli[], u_ud2[], u_div0[], u_int3[], u_noncanon[],
-    u_kernel_read[], u_int80[], u_flags_at_fault[], u_sar16_at_fault[], u_sar16_fault_load[], u_shr16_at_fault[], u_shr16_fault_load[], u_cl_self_count_at_fault[], u_cl_self_count_fault_load[], u_rmw_fault[], u_store_loop[], u_return_value[], u_rep_copy[], u_store_cross[], u_load_cross[], u_table_limits[], u_idt_base[], u_gdt_base[];
+    u_kernel_read[], u_int80[], u_flags_at_fault[], u_sar16_at_fault[], u_sar16_fault_load[], u_shr16_at_fault[], u_shr16_fault_load[], u_cl_self_count_at_fault[], u_cl_self_count_fault_load[], u_rmw_fault[], u_store_loop[], u_return_value[], u_rep_copy[], u_store_cross[], u_load_cross[], u_table_limits[], u_idt_base[], u_gdt_base[], u_lsl_lar[];
 extern u64 enter_user(u64 rip, u64 rsp, u64 rflags);
 extern __attribute__((noreturn)) void return_from_user(void);
 
@@ -403,6 +403,29 @@ static void test_faults(void) {
     // Exec from a NX page.
     r = run_user((char *)user_blob + (UDATA - UCODE), 0, 0);
     CHECK(r == 0x10E && (last_err & 0x10), "nx status %x err %x", r, last_err);
+    // Ring-3 & Ring-0 LSL/LAR + RDTSCP checks.
+    r = run_user(u_lsl_lar, 0, 0);
+    CHECK(r == 0, "user lsl/lar mask %x", r);
+    {
+        u32 lim32 = 0, lar32 = 0;
+        u64 zf = 0, preserved = 0x123456789abcdef0ULL, orig = preserved;
+        u16 lim16 = 0x5555, lar16 = 0x5555;
+        __asm__ volatile("lsll %2, %0; pushfq; popq %1" : "=r"(lim32), "=r"(zf) : "r"((u32)0x08) : "cc");
+        CHECK((zf & 0x40) && lim32 == 0xffffffffu, "ring0 lsl cs zf %x lim %x", zf, lim32);
+        __asm__ volatile("larl %2, %0; pushfq; popq %1" : "=r"(lar32), "=r"(zf) : "r"((u32)0x08) : "cc");
+        CHECK((zf & 0x40) && (lar32 & 0x00ffff00u) == 0x00a09a00u, "ring0 lar cs zf %x lar %x", zf, lar32);
+        __asm__ volatile("lslw %2, %0; pushfq; popq %1" : "=r"(lim16), "=r"(zf) : "r"((u16)0x30) : "cc");
+        CHECK((zf & 0x40) && lim16 == (u16)(sizeof tss - 1), "ring0 lsl16 tss zf %x lim16 %x", zf, (u64)lim16);
+        __asm__ volatile("larw %2, %0; pushfq; popq %1" : "=r"(lar16), "=r"(zf) : "r"((u16)0x30) : "cc");
+        CHECK((zf & 0x40) && (lar16 & 0xff00u) == 0x8900u, "ring0 lar16 tss zf %x lar16 %x", zf, (u64)lar16);
+        __asm__ volatile("lslq %2, %0; pushfq; popq %1" : "+r"(preserved), "=r"(zf) : "r"((u64)0x00) : "cc");
+        CHECK(!(zf & 0x40) && preserved == orig, "null lsl mut zf %x val %x", zf, preserved);
+        u32 lo1 = 0, hi1 = 0, aux1 = 99, lo2 = 0, hi2 = 0, aux2 = 99;
+        __asm__ volatile("rdtscp" : "=a"(lo1), "=d"(hi1), "=c"(aux1));
+        __asm__ volatile("rdtscp" : "=a"(lo2), "=d"(hi2), "=c"(aux2));
+        u64 tsc1 = ((u64)hi1 << 32) | lo1, tsc2 = ((u64)hi2 << 32) | lo2;
+        CHECK(aux1 == 0 && aux2 == 0 && tsc2 >= tsc1, "rdtscp aux %x/%x tsc %x -> %x", aux1, aux2, tsc1, tsc2);
+    }
     kprintf("PASS faults\n");
 }
 
@@ -767,10 +790,49 @@ static void test_apic(u64 root) {
     __asm__ volatile("nop");
     CHECK(ticks == t0 + 1, "lowering TPR did not deliver");
     cli();
-    // CR8 is the same register.
+    // CR8 is the same register (EL0 fast path: raising, reading, NZCV preservation, and lowering to unmask pending IRQ).
     __asm__ volatile("mov %0, %%cr8" : : "r"(5ULL));
     CHECK(apic_rd(0x80) == 0x50, "cr8 to tpr %x", apic_rd(0x80));
-    __asm__ volatile("mov %0, %%cr8" : : "r"(0ULL));
+    u64 cr8_val = 99, cr8_fl = 0;
+    __asm__ volatile("pushq $0x8d7; popfq; mov %%cr8, %0; mov %2, %%cr8; pushfq; popq %1"
+                     : "=&r"(cr8_val), "=&r"(cr8_fl) : "r"(0ULL) : "cc");
+    CHECK(cr8_val == 5 && (cr8_fl & 0x8D5) == 0x8D5, "cr8 read/flags %x %x", cr8_val, cr8_fl);
+    __asm__ volatile("mov %0, %%cr8" : : "r"(4ULL));
+    t0 = ticks;
+    apic_wr(0x300, 1 << 18 | 0x22);
+    sti();
+    __asm__ volatile("nop; nop");
+    CHECK(ticks == t0, "CR8=4 did not mask vector 0x22");
+    __asm__ volatile("pushq $0x202; popfq; mov %1, %%cr8; nop; pushfq; popq %0"
+                     : "=r"(cr8_fl) : "r"(0ULL) : "cc");
+    CHECK(ticks == t0 + 1 && (cr8_fl & 0x8D5) == 0, "lowering CR8 did not deliver or clobbered flags: %d %x", ticks - t0, cr8_fl);
+    cli();
+
+    // MOV SEG EL0 unchanged-selector reload + PI_GDT write invalidation.
+    {
+        u64 saved_gdt4 = gdt[4];
+        u64 p1 = frame_alloc(), p2 = frame_alloc();
+        *(volatile u32 *)phys(p1) = 0xaaaa1111u;
+        *(volatile u32 *)phys(p2) = 0xbbbb2222u;
+        map4k(root, 0x21000000ULL, p1, P | W | U | NX);
+        map4k(root, 0x21001000ULL, p2, P | W | U | NX);
+        invlpg(0x21000000ULL);
+        invlpg(0x21001000ULL);
+        u64 b1 = 0x21000000ULL, b2 = 0x21001000ULL;
+        gdt[4] = ((b1 & 0xffffffULL) << 16) | ((b1 >> 24) << 56) | 0x0040F2000000FFFFULL;
+        u32 sel23 = 0x23, v1 = 0, v2 = 0;
+        u64 seg_fl = 0;
+        __asm__ volatile("mov %0, %%fs" : : "r"(sel23)); // populates PI_GDT + seg_fast_mask
+        __asm__ volatile("pushq $0x8d7; popfq; mov %2, %%fs; pushfq; popq %1; movl %%fs:0, %0"
+                         : "=&r"(v1), "=&r"(seg_fl) : "r"(sel23) : "cc");
+        CHECK(v1 == 0xaaaa1111u && (seg_fl & 0x8D5) == 0x8D5, "fs reload1 %x flags %x", (u64)v1, seg_fl);
+        // Write to GDT entry 4: must fault on PI_GDT, invalidate seg_fast_mask, and next mov %fs must observe b2.
+        gdt[4] = ((b2 & 0xffffffULL) << 16) | ((b2 >> 24) << 56) | 0x0040F2000000FFFFULL;
+        __asm__ volatile("mov %1, %%fs; movl %%fs:0, %0" : "=r"(v2) : "r"(sel23));
+        CHECK(v2 == 0xbbbb2222u, "fs after PI_GDT write %x", (u64)v2);
+        __asm__ volatile("mov %0, %%fs" : : "r"((u32)0));
+        gdt[4] = saved_gdt4;
+    }
 
     // The sti shadow: a pending interrupt waits one instruction after sti.
     t0 = ticks;

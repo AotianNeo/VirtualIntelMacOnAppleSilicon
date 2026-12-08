@@ -147,6 +147,8 @@ uint32_t engine_get_tpr(EngineHandle *engine);
 void engine_set_irr_prio(EngineHandle *engine, uint32_t prio);
 // Hybrid HPET main counter fast path: publish (enabled, base_ns) onto c0 under a seqlock.
 void engine_set_hpet(EngineHandle *engine, bool enabled, uint64_t base_ns);
+// Hybrid ACPI PM timer fast path (port 0x608): publish (enabled, base_ns) onto c0 under a seqlock.
+void engine_set_pm_tmr(EngineHandle *engine, bool enabled, uint64_t base_ns);
 void engine_apic_eoi_ptrs(EngineHandle *engine, uint32_t **isr, uint32_t **tmr, uint32_t **vapic, uint32_t **pending);
 void engine_set_stop(EngineHandle *engine);
 
@@ -193,6 +195,7 @@ void engine_ctx_set_irq_line(void *ctx, bool level);
 uint32_t engine_ctx_get_tpr(void *ctx);
 void engine_ctx_set_irr_prio(void *ctx, uint32_t prio);
 void engine_ctx_set_hpet(void *ctx, bool enabled, uint64_t base_ns);
+void engine_ctx_set_pm_tmr(void *ctx, bool enabled, uint64_t base_ns);
 void engine_ctx_apic_eoi_ptrs(void *ctx, uint32_t **isr, uint32_t **tmr, uint32_t **vapic, uint32_t **pending);
 void engine_spin_hint(void);
 bool engine_ctx_note_write(void *ctx, const unsigned char *page_info, uint64_t gpa, uint64_t bytes);

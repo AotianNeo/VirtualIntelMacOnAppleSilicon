@@ -36,7 +36,7 @@ enum {
     T_PF_READ, T_PF_WRITE, T_PF_PUSH, T_PF_CALL, T_PF_RET, T_PF_PUSHA, T_PF_POPA, T_PF_REP,
     T_GP_CLI, T_GP_CR, T_GP_KERNEL_DS, T_NP_DS, T_SS_NP, T_GP_RO_SS, T_GP_NULL_SS, T_GP_FAR, T_GP_GATE,
     T_UD, T_INT3, T_DE, T_UD_VEX,
-    T_FAR, T_SEGMENTS, T_SMC, T_TOUCH, T_REP_RESUME, T_SPIN, T64_ENTRY,
+    T_FAR, T_SEGMENTS, T_SMC, T_TOUCH, T_REP_RESUME, T_SPIN, T64_ENTRY, T_PF_WRAP,
     M_FUZZ = 100, M_I386 = 101,
 };
 
@@ -396,6 +396,8 @@ static void test_faults(void) {
     CHECK(last_cr2 == UNMAPPED, "cr2 %x", last_cr2);
     CHECK((last.rflags & 0x8D5) == (0x800 | 0x80 | 0x10 | 0x04), "flags before a load that faults: %x", last.rflags);
     CHECK(last.rsi == UNMAPPED, "esi %x", last.rsi);
+    expect("#PF wrap", T_PF_WRAP, 14, 4);
+    CHECK(last_cr2 == 0x2000ULL, "wrap cr2 %x", last_cr2);
     expect("#PF write", T_PF_WRITE, 14, 7);
     CHECK(last_cr2 == RO_PAGE && *(volatile u32 *)RO_PAGE == 0x77, "cr2 %x", last_cr2);
     expect("#PF push", T_PF_PUSH, 14, 6);

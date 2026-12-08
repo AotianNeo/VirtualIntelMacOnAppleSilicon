@@ -70,6 +70,8 @@ static struct {
     bool shutdown_dumped;
     bool hpet_synced;
     bool hpet_fast;
+    bool pm_tmr_synced;
+    bool pm_tmr_fast;
 } hv;
 
 /* As the engine's MAX_VCPUS. */
@@ -339,6 +341,36 @@ static void hvdbt_sync_hpet(void)
     uint64_t host_ns = (t0 + (t1 - t0) / 2) * 125 / 3;
     uint64_t base_ns = ticks * 10ULL - host_ns;
     engine_set_hpet(hv.engine, true, base_ns);
+}
+
+/* Calibrate the monitor's ACPI PM1a timer fast path (port 0x608, 3579545 Hz) against QEMU's acpi-tmr. */
+static void hvdbt_sync_pm_tmr(void)
+{
+    if (!hv.engine || !hv.pm_tmr_fast) {
+        if (hv.engine) {
+            engine_set_pm_tmr(hv.engine, false, 0);
+        }
+        return;
+    }
+    bool is_pm_tmr = false;
+    {
+        RCU_READ_LOCK_GUARD();
+        hwaddr offset, length = 4;
+        MemoryRegion *mr = address_space_translate(&address_space_io, 0x608ULL, &offset, &length, false,
+                                                   MEMTXATTRS_UNSPECIFIED);
+        const char *name = mr ? memory_region_name(mr) : NULL;
+        is_pm_tmr = name && !strcmp(name, "acpi-tmr");
+    }
+    if (!is_pm_tmr) {
+        engine_set_pm_tmr(hv.engine, false, 0);
+        return;
+    }
+    uint64_t t0 = mach_absolute_time();
+    int64_t virt_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t t1 = mach_absolute_time();
+    uint64_t host_ns = (t0 + (t1 - t0) / 2) * 125 / 3;
+    uint64_t base_ns = (uint64_t)virt_ns - host_ns;
+    engine_set_pm_tmr(hv.engine, true, base_ns);
 }
 
 static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t value)
@@ -1254,6 +1286,10 @@ static void hvdbt_put_state(CPUState *cs)
         hv.hpet_synced = true;
         hvdbt_sync_hpet();
     }
+    if (!hv.pm_tmr_synced) {
+        hv.pm_tmr_synced = true;
+        hvdbt_sync_pm_tmr();
+    }
 
     /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */
     uint32_t khz = env->user_tsc_khz;
@@ -1561,8 +1597,10 @@ static void hvdbt_reset(void *opaque)
 {
     engine_forget_all(hv.engine);
     hv.hpet_synced = false;
+    hv.pm_tmr_synced = false;
     if (hv.engine) {
         engine_set_hpet(hv.engine, false, 0);
+        engine_set_pm_tmr(hv.engine, false, 0);
     }
     for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
         hv_cpus[i].in_engine_apic = false;
@@ -2260,9 +2298,11 @@ static void __attribute__((constructor)) hvdbt_init(void)
     const char *on = getenv("LC_HVDBT");
     const char *ap_tcg = getenv("ENGINE_AP_TCG");
     const char *hpet_fast = getenv("ENGINE_HPET_FAST");
+    const char *pm_tmr_fast = getenv("ENGINE_PM_TMR_FAST");
 
     hvdbt_ap_tcg = ap_tcg && !strcmp(ap_tcg, "1");
     hv.hpet_fast = !hpet_fast || strcmp(hpet_fast, "0") != 0;
+    hv.pm_tmr_fast = !pm_tmr_fast || strcmp(pm_tmr_fast, "0") != 0;
     if (on && !strcmp(on, "1")) {
         tcg_handoff = &hvdbt_ops;
     }

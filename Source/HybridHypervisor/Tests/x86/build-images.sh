@@ -20,6 +20,8 @@ for prog in t_sanity t_smc t_callret t_rep t_x87 t_x87_loads t_x87_stage_a t_x87
     clang "${flags[@]}" -c "$here/$prog.c" -o "$out/$prog.o"
     link "$prog" "$out/$prog.o" "$out/flatlibc.o"
 done
+clang "${flags[@]}" -maes -c "$here/t_aesni.c" -o "$out/t_aesni.o"
+link t_aesni "$out/t_aesni.o" "$out/flatlibc.o"
 clang -target x86_64-apple-macos11 -O1 "$here/flatrun.c" -o "$out/flatrun"
 
 # The same algorithms at every optimisation level. flags already holds -O2; a later -O wins.

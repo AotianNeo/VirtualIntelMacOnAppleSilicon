@@ -2818,4 +2818,68 @@ L_fyl2xp1_core:
 9:  mov w24, #1
     ret
 
+// 31. FSCALE (D9 FD): d24 (ST0) = ST0 * 2^trunc(ST1 (d25)). Never modifies NZCV.
+// L_fscale_core uses ONLY x16, x20, x24, d24, d26 (never x29/x22/x23/d16..d23/d25) for Turbo safety.
     .org _stub_base + 0x7700
+    .globl _stub_x87_fscale
+_stub_x87_fscale:
+    tbnz w17, #7, L_fscale_core
+    X87_TRANS_WRAP_LOAD2 9f
+L_fscale_core:
+    fmov x16, d24
+    ubfx x20, x16, #52, #11
+    cbz x20, 1f
+    eor w24, w20, #2047
+    cbz w24, 9f
+    b 2f
+1:  lsl x20, x16, #1
+    cbnz x20, 9f                    // ST0 subnormal -> slow
+    fmov x16, d25
+    ubfx x20, x16, #52, #11
+    cbz x20, 10f
+    eor w24, w20, #2047
+    cbz w24, 9f                     // ST1 Inf/NaN -> slow
+    b 5f
+10: lsl x20, x16, #1
+    cbnz x20, 9f                    // ST1 subnormal -> slow
+    b 5f
+2:  fmov x16, d25
+    ubfx x24, x16, #52, #11
+    cbz x24, 20f
+    eor w20, w24, #2047
+    cbz w20, 9f                     // ST1 Inf/NaN -> slow
+    sub w20, w24, #1033
+    tbz w20, #31, 9f                // |ST1| >= 1024 -> slow
+    fcvtzs x24, d25                 // n = trunc(ST1) in [-1023..1023]
+    add x20, x24, #1022
+    tbnz x20, #63, 9f               // n < -1022 -> slow
+    lsr x16, x20, #11
+    cbnz x16, 9f                    // n > 1025 -> slow
+    add x24, x24, #1023
+    lsl x24, x24, #52
+    fmov d26, x24                   // d26 = 2.0^n
+    fmul d24, d24, d26
+    fmov x16, d24
+    ubfx x24, x16, #52, #11
+    cbz x24, 9f                     // subnormal or underflow to +-0.0 -> slow
+    eor w20, w24, #2047
+    cbz w20, 9f                     // Inf/NaN -> slow
+    b 5f
+20: lsl x20, x16, #1
+    cbnz x20, 9f                    // ST1 subnormal -> slow
+5:  tbnz w17, #7, 8f
+    add x29, x18, x22, lsl #3
+    str d24, [x29, #CTX_FP_D]
+    mov w16, #1
+    lsl w24, w16, w22
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w24
+    strb w29, [x18, #CTX_X87_FAST]
+    bic w23, w23, #(1 << 25)        // clear C1
+    str w23, [x18, #CTX_FP_TOP]
+8:  mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+    .org _stub_base + 0x7a00

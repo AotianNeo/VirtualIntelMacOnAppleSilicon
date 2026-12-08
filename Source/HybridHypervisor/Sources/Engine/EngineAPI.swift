@@ -217,6 +217,11 @@ public func engine_set_hpet(_ h: OpaquePointer, _ enabled: Bool, _ baseNs: UInt6
     engine_ctx_set_hpet(handle(h).engine.ctx, enabled, baseNs)
 }
 
+@_cdecl("engine_set_pm_tmr")
+public func engine_set_pm_tmr(_ h: OpaquePointer, _ enabled: Bool, _ baseNs: UInt64) {
+    engine_ctx_set_pm_tmr(handle(h).engine.ctx, enabled, baseNs)
+}
+
 @_cdecl("engine_apic_eoi_ptrs")
 public func engine_apic_eoi_ptrs(
     _ h: OpaquePointer,

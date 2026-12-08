@@ -239,6 +239,63 @@ _u_gdt_base:
     syscall
     ud2
 
+// Ring-3 LSL/LAR test: returns bitmask of failures in %rdi via exit syscall.
+.globl _u_lsl_lar
+_u_lsl_lar:
+    xorq %rdi, %rdi
+    // Valid user data 0x23 (DPL=3) and code 0x2b (DPL=3)
+    movl $0x23, %eax
+    lsll %eax, %ecx
+    jnz 1f
+    cmpl $0xffffffff, %ecx
+    jne 1f
+    larl %eax, %edx
+    jnz 1f
+    andl $0x00ffff00, %edx
+    cmpl $0x00c0f200, %edx
+    jne 1f
+    movl $0x2b, %eax
+    larl %eax, %edx
+    jnz 1f
+    andl $0x00ffff00, %edx
+    cmpl $0x00a0fa00, %edx
+    je 2f
+1:  orq $1, %rdi
+2:
+    // Null selector (0x00): ZF=0, dest must remain unchanged
+    movq $0x1122334455667788, %rcx
+    xorl %eax, %eax
+    lsll %eax, %ecx
+    jz 3f
+    movabsq $0x1122334455667788, %rax
+    cmpq %rax, %rcx
+    je 4f
+3:  orq $2, %rdi
+4:
+    // Kernel code selector (0x08, DPL=0) from CPL 3 -> ZF=0, dest unchanged
+    movq $0x9988776655443322, %rdx
+    movl $0x08, %eax
+    larl %eax, %edx
+    jz 5f
+    movabsq $0x9988776655443322, %rax
+    cmpq %rax, %rdx
+    je 6f
+5:  orq $4, %rdi
+6:
+    // Out-of-range selector (0x100) -> ZF=0, dest unchanged
+    movq $0xabcdef0123456789, %rcx
+    movl $0x100, %eax
+    lsll %eax, %ecx
+    jz 7f
+    movabsq $0xabcdef0123456789, %rax
+    cmpq %rax, %rcx
+    je 8f
+7:  orq $8, %rdi
+8:
+    movq $1, %rax
+    syscall
+    ud2
+
 _u_cli:
     cli
     jmp 8b

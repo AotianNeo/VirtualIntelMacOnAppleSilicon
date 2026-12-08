@@ -212,6 +212,14 @@ t_wrap:
     rep stosl
     EQ %edi, $8, 12
     EQ 4, $0x5a5a5a5a, 13
+    movl $0xDEADBEEF, 0x10
+    movl $0xFFFFFFF0, %ebx
+    EQ 0x20(%ebx), $0xDEADBEEF, 14
+    movl $8, %ecx
+    EQ (%ebx,%ecx,4), $0xDEADBEEF, 15
+    movl $0xAABB1122, 0xFFFFFFF0
+    movl $0x10, %ebx
+    EQ -0x20(%ebx), $0xAABB1122, 16
     jmp pass
 
 // ---- the kernel's ways in and out ----
@@ -282,6 +290,11 @@ t_pf_read:
     movl $UNMAPPED, %esi
     movl $1f, MAILBOX
 1:  movl (%esi), %ebx
+    EXIT $1
+t_pf_wrap:
+    movl $0xFFFFFFF0, %ebx
+    movl $1f, MAILBOX
+1:  movl 0x2010(%ebx), %eax
     EXIT $1
 t_pf_write:
     movl $0x77, %ebx
@@ -600,6 +613,7 @@ tests:
     .long t_ud, t_int3, t_de, t_ud_rex // 23..26
     .long t_far, t_segments, t_smc, t_touch, t_rep_resume, t_spin // 27..32
     .long t64_entry // 33: the 64-bit entry point, read by the kernel
+    .long t_pf_wrap // 34: 32-bit wrap-around fault CR2 check
 xlat_table: .byte 0x11, 0x22, 0x33, 0x44
 smc_site:
     movl $0, %eax

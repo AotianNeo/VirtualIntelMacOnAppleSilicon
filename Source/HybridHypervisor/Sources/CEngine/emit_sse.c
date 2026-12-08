@@ -4,7 +4,7 @@
 #include "tr_internal.h"
 
 // kind: 2 s, 3 d, 4 q
-static void vldst(int kind, bool load, int rt, Addr a) {
+void vldst(int kind, bool load, int rt, Addr a) {
     u32 size = kind == 4 ? 0 : (u32)kind;
     u32 opc = kind == 4 ? (load ? 3 : 2) : (load ? 1 : 0);
     int bytes = 1 << kind;
@@ -731,15 +731,242 @@ static void emit_sse41(const Insn *in, int live) {
         case 0xDF: { // the x86 forms xor the round key last, the ARM ones first: give ARM a zero key
             bool dec = opc >= 0xDE, last = opc & 1;
             E(0x6E201C00u | V_S0 << 16 | V_S0 << 5 | V_S0);
-            vmov(V_S1, d);
-            RR(dec ? 0x4E285800u : 0x4E284800u, V_S1, V_S0);
-            if (!last)
-                RR(dec ? 0x4E287800u : 0x4E286800u, V_S1, V_S1);
-            RRR(0x6E201C00u, d, V_S1, s);
+            if (d == s) {
+                vmov(V_S1, d);
+                RR(dec ? 0x4E285800u : 0x4E284800u, V_S1, V_S0);
+                if (!last)
+                    RR(dec ? 0x4E287800u : 0x4E286800u, V_S1, V_S1);
+                RRR(0x6E201C00u, d, V_S1, s);
+            } else {
+                RR(dec ? 0x4E285800u : 0x4E284800u, d, V_S0);
+                if (!last)
+                    RR(dec ? 0x4E287800u : 0x4E286800u, d, d);
+                RRR(0x6E201C00u, d, d, s);
+            }
             return;
         }
     }
     svc(SVC_UD);
+}
+
+static bool aes_is_sse_xor(const Insn *in) {
+    return in->op == OP_SSE && in->sub == 0 &&
+           ((in->opc == 0xEF && in->pfx == 0x66) || (in->opc == 0x57 && (in->pfx == 0 || in->pfx == 0x66)));
+}
+
+static bool aes_is_op(const Insn *in, bool *dec, bool *last) {
+    if (in->op != OP_SSE || in->sub != 3 || in->pfx != 0x66)
+        return false;
+    if (in->opc < 0xDC || in->opc > 0xDF)
+        return false;
+    *dec = in->opc >= 0xDE;
+    *last = (in->opc & 1) != 0;
+    return true;
+}
+
+static bool aes_simple_key_op(const Insn *in, int *mem_base) {
+    if (in->rm_reg)
+        return true;
+    if (in->addr16 || (!tr_compat && in->addr32) || in->no_base || !in->no_index || in->riprel || in->seg != 0)
+        return false;
+    if (in->disp & 15)
+        return false;
+    if (*mem_base < 0)
+        *mem_base = in->base;
+    else if (*mem_base != in->base)
+        return false;
+    return true;
+}
+
+static bool aes_has_branch_into(const Insn *list, int count, u64 lo_rip, u64 hi_rip) {
+    for (int i = 0; i < count; i++) {
+        const Insn *b = &list[i];
+        if (b->op == OP_JCC || b->op == OP_JMP || b->op == OP_JRCXZ) {
+            if (b->target >= lo_rip && b->target <= hi_rip)
+                return true;
+        }
+    }
+    return false;
+}
+
+static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k) {
+    if (start_idx + 2 * k > count)
+        return 0;
+    u8 dst[8];
+    u32 dst_mask = 0;
+    int mem_base = -1;
+    i64 min_disp = 0, max_disp = 0;
+    bool has_mem = false;
+    const Insn *chain[16][8];
+
+    for (int j = 0; j < k; j++) {
+        const Insn *in = &list[start_idx + j];
+        if (!aes_is_sse_xor(in) || !aes_simple_key_op(in, &mem_base))
+            return 0;
+        u32 bit = 1u << in->reg;
+        if (dst_mask & bit)
+            return 0;
+        dst_mask |= bit;
+        dst[j] = in->reg;
+        chain[0][j] = in;
+        if (!in->rm_reg) {
+            if (!has_mem) {
+                min_disp = max_disp = in->disp;
+                has_mem = true;
+            } else {
+                if (in->disp < min_disp) min_disp = in->disp;
+                if (in->disp > max_disp) max_disp = in->disp;
+            }
+        }
+    }
+    for (int j = 0; j < k; j++) {
+        if (chain[0][j]->rm_reg && (dst_mask & (1u << chain[0][j]->rm)))
+            return 0;
+    }
+
+    int rounds = 0;
+    bool chain_dec = false, final_last = false;
+    for (int r = 0; r < 15; r++) {
+        int base_idx = start_idx + (r + 1) * k;
+        if (base_idx + k > count)
+            break;
+        bool r_dec = false, r_last = false, ok = true;
+        int cand_mem_base = mem_base;
+        i64 cand_min = min_disp, cand_max = max_disp;
+        bool cand_has_mem = has_mem;
+        for (int j = 0; j < k; j++) {
+            const Insn *in = &list[base_idx + j];
+            bool d = false, l = false;
+            if (!aes_is_op(in, &d, &l) || in->reg != dst[j] || !aes_simple_key_op(in, &cand_mem_base)) {
+                ok = false;
+                break;
+            }
+            if (in->rm_reg && (dst_mask & (1u << in->rm))) {
+                ok = false;
+                break;
+            }
+            if (j == 0) {
+                if (r == 0)
+                    chain_dec = d;
+                else if (d != chain_dec) {
+                    ok = false;
+                    break;
+                }
+                r_dec = d;
+                r_last = l;
+            } else if (d != r_dec || l != r_last) {
+                ok = false;
+                break;
+            }
+            if (!in->rm_reg) {
+                if (!cand_has_mem) {
+                    cand_min = cand_max = in->disp;
+                    cand_has_mem = true;
+                } else {
+                    if (in->disp < cand_min) cand_min = in->disp;
+                    if (in->disp > cand_max) cand_max = in->disp;
+                }
+            }
+            chain[r + 1][j] = in;
+        }
+        if (!ok)
+            break;
+        if (cand_has_mem && (cand_max - cand_min) > 16384)
+            break;
+        mem_base = cand_mem_base;
+        min_disp = cand_min;
+        max_disp = cand_max;
+        has_mem = cand_has_mem;
+        rounds = r + 1;
+        final_last = r_last;
+        if (final_last)
+            break;
+    }
+    if (rounds == 0)
+        return 0;
+
+    int total = (rounds + 1) * k;
+    if (aes_has_branch_into(list, count, list[start_idx + 1].rip, list[start_idx + total - 1].rip))
+        return 0;
+
+    // Trigger #NM before touching alignment or guest registers when CR0.TS is set.
+    E(0x6E201C00u | V_S0 << 16 | V_S0 << 5 | V_S0);
+    if (has_mem) {
+        align16(mem_base);
+        vldst(4, true, V_S2, (Addr){.base = mem_base, .imm = min_disp});
+        i64 p = (min_disp & ~0xfffLL) + 4096;
+        while (p <= (max_disp & ~0xfffLL)) {
+            vldst(4, true, V_S2, (Addr){.base = mem_base, .imm = p});
+            p += 4096;
+        }
+        if (max_disp != min_disp)
+            vldst(4, true, V_S2, (Addr){.base = mem_base, .imm = max_disp});
+    }
+
+    for (int r = 0; r < rounds; r++) {
+        bool shared_mem = !chain[r][0]->rm_reg;
+        for (int j = 1; j < k && shared_mem; j++) {
+            if (chain[r][j]->rm_reg || chain[r][j]->disp != chain[r][0]->disp)
+                shared_mem = false;
+        }
+        if (shared_mem)
+            vldst(4, true, V_MEM, (Addr){.base = mem_base, .imm = chain[r][0]->disp});
+        for (int j = 0; j < k; j++) {
+            int kr;
+            if (chain[r][j]->rm_reg)
+                kr = chain[r][j]->rm;
+            else {
+                if (!shared_mem)
+                    vldst(4, true, V_MEM, (Addr){.base = mem_base, .imm = chain[r][j]->disp});
+                kr = V_MEM;
+            }
+            RR(chain_dec ? 0x4E285800u : 0x4E284800u, dst[j], kr);
+            if (!(r == rounds - 1 && final_last))
+                RR(chain_dec ? 0x4E287800u : 0x4E286800u, dst[j], dst[j]);
+        }
+    }
+    bool shared_final = !chain[rounds][0]->rm_reg;
+    for (int j = 1; j < k && shared_final; j++) {
+        if (chain[rounds][j]->rm_reg || chain[rounds][j]->disp != chain[rounds][0]->disp)
+            shared_final = false;
+    }
+    if (shared_final)
+        vldst(4, true, V_MEM, (Addr){.base = mem_base, .imm = chain[rounds][0]->disp});
+    for (int j = 0; j < k; j++) {
+        int kr;
+        if (chain[rounds][j]->rm_reg)
+            kr = chain[rounds][j]->rm;
+        else {
+            if (!shared_final)
+                vldst(4, true, V_MEM, (Addr){.base = mem_base, .imm = chain[rounds][j]->disp});
+            kr = V_MEM;
+        }
+        RRR(0x6E201C00u, dst[j], dst[j], kr);
+    }
+    return total;
+}
+
+int emit_aes_chain(const Insn *list, int start_idx, int count) {
+    if (!aes_is_sse_xor(&list[start_idx]))
+        return 0;
+    int max_k = 0;
+    u32 seen_dst = 0;
+    while (max_k < 8 && start_idx + max_k < count) {
+        const Insn *in = &list[start_idx + max_k];
+        if (!aes_is_sse_xor(in))
+            break;
+        u32 bit = 1u << in->reg;
+        if (seen_dst & bit)
+            break;
+        seen_dst |= bit;
+        max_k++;
+    }
+    if (max_k > 1) {
+        int n = try_aes_chain_k(list, start_idx, count, max_k);
+        if (n > 0)
+            return n;
+    }
+    return try_aes_chain_k(list, start_idx, count, 1);
 }
 
 // MMX: the operands in vectors whose upper halves are zero, the xmm form of the operation on those, and the low half written back. Every
