@@ -2,7 +2,7 @@
 // operation with one unmasked, or one pending, goes to TCG before it starts (see x87_op), since only TCG raises #MF. So
 // each response below is the SDM's masked one, and all state is in EngineCtx.
 #include "x87_helper_profile.h"
-#include "x87_trig.h"
+#include "x87_trans.h"
 typedef unsigned __int128 u128;
 typedef int32_t i32;
 
@@ -500,6 +500,12 @@ static F f_rndint(F a) {
     return f_make(f_sign(a), BIAS + 63 - n, v << n);
 }
 
+static inline int x87_trans_prec(void) {
+    // 32-bit Windows runs with FCW PC=53 (0x023f). In Balanced/Fast modes, rounding Monitor transcendentals
+    // to 53 bits lets x87_fast_sync() warm fp_d[slot] immediately so subsequent ops stay in EL0.
+    return (c->x87_mode >= X87_MODE_BALANCED && ((c->fcw >> 8) & 3u) <= 2u) ? 53 : 64;
+}
+
 static F f_scale(F a, F b) {
     if (f_unsupported(a) || f_unsupported(b))
         return f_invalid();
@@ -529,7 +535,7 @@ static F f_scale(F a, F b) {
     }
     u64 m;
     i32 e = f_unpack(a, &m);
-    return round_pack(f_sign(a), e + n, m, 0, 64);
+    return round_pack(f_sign(a), e + n, m, 0, x87_trans_prec());
 }
 
 // A float or double to ext, exact, an SNaN staying signalling for whoever uses it. A denormal reports #D.
@@ -717,14 +723,80 @@ static void x87_flush_d(void) {
             c->fp_exp[i] = (u16)((sign << 15) | (exp + 15360u));
         }
     }
-    c->x87_fast &= ~0xFFu;
+    c->x87_fast &= ~(0xFFu | (1u << 15));
 }
 
-// Recompute pre-checked EL0 fast-path bits (x87_fast[14:8]) and losslessly warm clean double-representable slots.
+// Pure 80-bit -> IEEE double conversion (never modifies xfl or FSW; skips MMX sentinel and unnormals).
+static bool f80_to_f64_bits(u64 m, u16 se, u64 *out) {
+    if (se == 0xFFFFu)
+        return false;
+    u32 sign = (u32)(se >> 15) & 1u;
+    u32 exp = (u32)(se & EXPMAX);
+    if (exp && !(m & BIT63))
+        return false;
+    if (!exp) {
+        *out = (u64)sign << 63;
+        return true;
+    }
+    if (exp == EXPMAX) {
+        u64 frac = (m >> 11) & 0xFFFFFFFFFFFFFULL;
+        if (m << 1) {
+            if (!frac)
+                frac = 1ULL << 51;
+            frac |= 1ULL << 51;
+        }
+        *out = ((u64)sign << 63) | (0x7FFULL << 52) | frac;
+        return true;
+    }
+    int32_t de = (int32_t)exp - 15360;
+    if (de >= 2047) {
+        *out = ((u64)sign << 63) | (0x7FFULL << 52);
+        return true;
+    }
+    if (de <= -53) {
+        *out = (u64)sign << 63;
+        return true;
+    }
+    if (de >= 1) {
+        u64 q = m >> 11;
+        u64 rem = m & 0x7FFULL;
+        if (rem > 0x400ULL || (rem == 0x400ULL && (q & 1ULL))) {
+            q++;
+            if (q == (1ULL << 53)) {
+                q >>= 1;
+                de++;
+                if (de >= 2047) {
+                    *out = ((u64)sign << 63) | (0x7FFULL << 52);
+                    return true;
+                }
+            }
+        }
+        *out = ((u64)sign << 63) | ((u64)de << 52) | (q & 0xFFFFFFFFFFFFFULL);
+        return true;
+    }
+    u32 sh = (u32)(12 - de);
+    u64 q;
+    if (sh >= 64) {
+        q = (m > (1ULL << 63)) ? 1ULL : 0ULL;
+    } else {
+        q = m >> sh;
+        u64 half = 1ULL << (sh - 1);
+        u64 rem = m & ((1ULL << sh) - 1ULL);
+        if (rem > half || (rem == half && (q & 1ULL)))
+            q++;
+    }
+    if (q >= (1ULL << 52))
+        *out = ((u64)sign << 63) | (1ULL << 52);
+    else
+        *out = ((u64)sign << 63) | q;
+    return true;
+}
+
+// Recompute pre-checked EL0 fast-path bits (x87_fast[15:8]) and warm clean/double slots according to X87Mode.
 static void x87_fast_sync(void) {
     u32 d_mask = c->x87_fast & 0xFFu;
-    if (c->hybrid) {
-        u32 tags = (c->fp_top >> 8) & 0xFFu;
+    u32 tags = c->fp_tags;
+    if (c->x87_mode == X87_MODE_BALANCED) {
         for (u32 i = 0; i < 8; i++) {
             if (!(tags & (1u << i)) || (d_mask & (1u << i)))
                 continue;
@@ -745,27 +817,40 @@ static void x87_fast_sync(void) {
                 }
             }
         }
+    } else if (c->x87_mode == X87_MODE_FAST) {
+        for (u32 i = 0; i < 8; i++) {
+            if (!(tags & (1u << i)) || (d_mask & (1u << i)))
+                continue;
+            u64 d = 0;
+            if (f80_to_f64_bits(c->mm[i], c->fp_exp[i], &d)) {
+                c->fp_d[i] = d;
+                d_mask |= 1u << i;
+            }
+        }
     }
+    bool relaxed = (c->x87_mode >= X87_MODE_BALANCED);
     u32 flags = 0;
     bool cr0_ok = (c->cr0 & 0xCu) == 0;
     if (cr0_ok)
         flags |= 1u << 11;
     if (cr0_ok && (c->fcw & 0x3Fu) == 0x3Fu && !(c->fsw & FE_ES)) {
         flags |= 1u << 8;
-        if (c->hybrid)
+        if (relaxed)
             flags |= 1u << 14;
         u64 fpcr = RSR(S3_3_C4_C4_0);
         if (((fpcr >> 22) & 3u) == 0) {
             bool s32_ok = (c->fcw & 0x0C00u) == 0;
-            bool f64_ok = (c->fcw & (c->hybrid ? 0x0E3Fu : 0x0F3Fu)) == 0x023Fu;
+            bool f64_ok = (c->fcw & (relaxed ? 0x0E3Fu : 0x0F3Fu)) == 0x023Fu;
             if (s32_ok)
                 flags |= 1u << 10;
             if (f64_ok) {
                 flags |= 1u << 9;
                 if (s32_ok)
                     flags |= 1u << 12;
-                if (c->hybrid)
+                if (relaxed)
                     flags |= 1u << 13;
+                if (c->x87_mode == X87_MODE_FAST && (tags & ~d_mask) == 0)
+                    flags |= 1u << 15;
             }
         }
     }
@@ -1312,6 +1397,118 @@ static bool x87_one(void) {
                     else if (adjust == 1 && (rc == 1 || rc == 3))
                         k.m--;
                     st_push(s, k);
+                } else if (m == 0xF0) { // f2xm1
+                    trig_u128 mag;
+                    int eo;
+                    if (e0 || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX)
+                        fp_cannot(rip, op, FB_X87, 20);
+                    if (f_iszero(a)) {
+                        st_set(s, 0, a);
+                    } else if (f_exp(a) == BIAS && a.m == BIT63) {
+                        st_set(s, 0, f_sign(a) ? f_make(1, BIAS - 1, BIT63) : f_make(0, BIAS, BIT63));
+                    } else if ((i32)f_exp(a) >= BIAS) {
+                        fp_cannot(rip, op, FB_X87, 20);
+                    } else {
+                        if (!x87_f2xm1_q127(a.m, (i32)f_exp(a) - BIAS, f_sign(a), &mag, &eo))
+                            fp_cannot(rip, op, FB_X87, 20);
+                        st_set(s, 0, norm_round(f_sign(a), BIAS + eo, mag, x87_trans_prec()));
+                    }
+                } else if (m == 0xF1 || m == 0xF9) { // fyl2x, fyl2xp1
+                    int tprec = x87_trans_prec();
+                    bool e1 = st_empty(s, 1);
+                    F y = st_get(s, 1);
+                    if (e0 || e1 || f_isdenorm(a) || f_isdenorm(y) || f_unsupported(a) || f_unsupported(y) ||
+                        f_exp(a) == EXPMAX || f_exp(y) == EXPMAX)
+                        fp_cannot(rip, op, FB_X87, 20);
+                    if (m == 0xF1) {
+                        if (f_sign(a) || f_iszero(a))
+                            fp_cannot(rip, op, FB_X87, 20);
+                        if (f_iszero(y)) {
+                            bool x_lt_1 = (i32)f_exp(a) < BIAS;
+                            st_set(s, 1, f_zero(f_sign(y) ^ (x_lt_1 ? 1u : 0u)));
+                            pop = true;
+                        } else if (a.m == BIT63) {
+                            i32 kx = (i32)f_exp(a) - BIAS;
+                            if (kx == 0) {
+                                st_set(s, 1, f_zero(f_sign(y)));
+                            } else {
+                                u32 abs_k = (u32)(kx < 0 ? -kx : kx);
+                                st_set(s, 1, norm_round(f_sign(y) ^ (kx < 0), (i32)f_exp(y) + 64, (u128)y.m * abs_k, tprec));
+                            }
+                            pop = true;
+                        } else {
+                            trig_u128 lm, prod;
+                            int le, madj = 0;
+                            bool ln;
+                            if (!x87_log2_q127(a.m, (i32)f_exp(a) - BIAS, &lm, &le, &ln))
+                                fp_cannot(rip, op, FB_X87, 20);
+                            prod = trans_mul_norm((trig_u128)y.m << 64, lm, &madj);
+                            i32 ep = ((i32)f_exp(y) - BIAS) + le + madj;
+                            st_set(s, 1, norm_round(f_sign(y) ^ ln, BIAS + ep, prod, tprec));
+                            pop = true;
+                        }
+                    } else {
+                        if (f_iszero(a) || f_iszero(y)) {
+                            if (!f_iszero(a)) {
+                                i32 ex = (i32)f_exp(a) - BIAS;
+                                if (ex > -2 || (ex == -2 && a.m > 0x95f619980c4336f7ULL))
+                                    fp_cannot(rip, op, FB_X87, 20);
+                            }
+                            st_set(s, 1, f_zero(f_sign(a) ^ f_sign(y)));
+                            pop = true;
+                        } else {
+                            trig_u128 lm, prod;
+                            int le, madj = 0;
+                            bool ln;
+                            if (!x87_log2p1_q127(a.m, (i32)f_exp(a) - BIAS, f_sign(a), &lm, &le, &ln))
+                                fp_cannot(rip, op, FB_X87, 20);
+                            prod = trans_mul_norm((trig_u128)y.m << 64, lm, &madj);
+                            i32 ep = ((i32)f_exp(y) - BIAS) + le + madj;
+                            st_set(s, 1, norm_round(f_sign(y) ^ ln, BIAS + ep, prod, tprec));
+                            pop = true;
+                        }
+                    }
+                } else if (m == 0xF2) { // fptan
+                    if (e0 || st_full(s) || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX)
+                        fp_cannot(rip, op, FB_X87, 20);
+                    if (f_iszero(a)) {
+                        st.fsw &= ~(u32)FC2;
+                        st_set(s, 0, a);
+                        st_push(s, f_make(0, BIAS, BIT63));
+                    } else {
+                        trig_u128 mag;
+                        int eo;
+                        bool neg;
+                        if (!x87_fptan_q127(a.m, (i32)f_exp(a) - BIAS, &mag, &eo, &neg))
+                            fp_cannot(rip, op, FB_X87, 20);
+                        if (f_sign(a))
+                            neg = !neg;
+                        st.fsw &= ~(u32)FC2;
+                        st_set(s, 0, norm_round(neg, BIAS + eo, mag, x87_trans_prec()));
+                        st_push(s, f_make(0, BIAS, BIT63));
+                    }
+                } else if (m == 0xF3) { // fpatan
+                    int tprec = x87_trans_prec();
+                    bool e1 = st_empty(s, 1);
+                    F y = st_get(s, 1);
+                    if (e0 || e1 || f_isdenorm(a) || f_isdenorm(y) || f_unsupported(a) || f_unsupported(y) ||
+                        f_exp(a) == EXPMAX || f_exp(y) == EXPMAX)
+                        fp_cannot(rip, op, FB_X87, 20);
+                    if (f_iszero(y)) {
+                        if (!f_sign(a))
+                            st_set(s, 1, y);
+                        else
+                            st_set(s, 1, norm_round(f_sign(y), BIAS + 1, TRANS_PI_Q126, tprec));
+                    } else if (f_iszero(a)) {
+                        st_set(s, 1, norm_round(f_sign(y), BIAS, TRANS_PIO2_Q126 << 1, tprec));
+                    } else {
+                        trig_u128 mag;
+                        int eo;
+                        if (!x87_fpatan_q126(y.m, (i32)f_exp(y) - BIAS, a.m, (i32)f_exp(a) - BIAS, f_sign(a), &mag, &eo))
+                            fp_cannot(rip, op, FB_X87, 20);
+                        st_set(s, 1, norm_round(f_sign(y), BIAS + eo, mag, tprec));
+                    }
+                    pop = true;
                 } else if (m == 0xF4) { // fxtract
                     if (e0) {
                         underflow();
@@ -1364,6 +1561,28 @@ static bool x87_one(void) {
                         st_set(s, 0, f_indef());
                     } else
                         st_set(s, 0, m == 0xFA ? f_sqrt(a) : f_rndint(a));
+                } else if (m == 0xFB) { // fsincos
+                    if (e0 || st_full(s) || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX)
+                        fp_cannot(rip, op, FB_X87, 20);
+                    if (f_iszero(a)) {
+                        st.fsw &= ~(u32)FC2;
+                        st_set(s, 0, a);
+                        st_push(s, f_make(0, BIAS, BIT63));
+                    } else {
+                        trig_u128 sm, cm;
+                        bool sn, cn;
+                        if (!x87_sincos_q127(a.m, (i32)f_exp(a) - BIAS, &sm, &sn, &cm, &cn))
+                            fp_cannot(rip, op, FB_X87, 20);
+                        int tprec = x87_trans_prec();
+                        if (f_sign(a))
+                            sn = !sn;
+                        F sres = norm_round(sn, BIAS, sm, tprec);
+                        xfl &= ~(u32)FC1;
+                        F cres = norm_round(cn, BIAS, cm, tprec);
+                        st.fsw &= ~(u32)FC2;
+                        st_set(s, 0, sres);
+                        st_push(s, cres);
+                    }
                 } else if (m == 0xFD) { // fscale
                     if (e0 || st_empty(s, 1)) {
                         underflow();
@@ -1373,15 +1592,21 @@ static bool x87_one(void) {
                 } else if (m == 0xFE || m == 0xFF) { // fsin, fcos
                     // Ordinary arguments only (see x87_trig.h); the rest, an empty ST0 among them, are TCG's as before.
                     // The result is rounded to 64 bits under RC: PC does not apply to transcendentals.
-                    trig_u128 mag;
-                    bool neg;
-                    if (e0 || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX || f_iszero(a) ||
-                        !x87_trig_q127(a.m, (i32)f_exp(a) - BIAS, m == 0xFF, &mag, &neg))
+                    if (e0 || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX)
                         fp_cannot(rip, op, FB_X87, 20);
-                    if (m == 0xFE && f_sign(a)) // sin is odd, cos even
-                        neg = !neg;
-                    st.fsw &= ~(u32)FC2; // in range
-                    st_set(s, 0, norm_round(neg, BIAS, mag, 64));
+                    if (f_iszero(a)) {
+                        st.fsw &= ~(u32)FC2;
+                        st_set(s, 0, m == 0xFF ? f_make(0, BIAS, BIT63) : a);
+                    } else {
+                        trig_u128 mag;
+                        bool neg;
+                        if (!x87_trig_q127(a.m, (i32)f_exp(a) - BIAS, m == 0xFF, &mag, &neg))
+                            fp_cannot(rip, op, FB_X87, 20);
+                        if (m == 0xFE && f_sign(a)) // sin is odd, cos even
+                            neg = !neg;
+                        st.fsw &= ~(u32)FC2; // in range
+                        st_set(s, 0, norm_round(neg, BIAS, mag, x87_trans_prec()));
+                    }
                 }
                 break;
             case 2:

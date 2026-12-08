@@ -64,6 +64,7 @@ public struct EngineOptions {
     public var ramBelow4G: UInt64 = 0
     /// Another CPU emulator owns the machine and takes single instructions back: see `ENGINE_RUN_FALLBACK`.
     public var hybrid = false
+    public var x87Mode: UInt32 = 0
     public init() {}
 }
 
@@ -130,6 +131,7 @@ public final class Engine {
     private let privIPA: UInt64
     private let useLargeIPA: Bool
     private let ips40: Bool
+    private let resolvedX87Mode: UInt32
     public var tally: Tally?
     // For stall reports, read from another thread. One word each, written around each exit.
     private nonisolated(unsafe) var inVCPURun = false
@@ -164,6 +166,21 @@ public final class Engine {
             }
         }
         self.options = options
+        let environment = ProcessInfo.processInfo.environment
+        let defaultMode: UInt32 = options.hybrid ? UInt32(X87_MODE_BALANCED) : UInt32(X87_MODE_ACCURATE)
+        var x87Mode: UInt32 = switch Int(options.x87Mode) {
+        case Int(ENGINE_X87_MODE_ACCURATE): UInt32(X87_MODE_ACCURATE)
+        case Int(ENGINE_X87_MODE_BALANCED): UInt32(X87_MODE_BALANCED)
+        case Int(ENGINE_X87_MODE_FAST): UInt32(X87_MODE_FAST)
+        default: defaultMode
+        }
+        switch environment["VAG_X87_MODE"] {
+        case "accurate": x87Mode = UInt32(X87_MODE_ACCURATE)
+        case "balanced": x87Mode = UInt32(X87_MODE_BALANCED)
+        case "fast": x87Mode = UInt32(X87_MODE_FAST)
+        default: break
+        }
+        self.resolvedX87Mode = x87Mode
         cpuIndex = 0
         translatorLock = try TranslationLock()
         gate = CodeCacheGate()
@@ -250,7 +267,7 @@ public final class Engine {
         config.ram_size = ramTop
         config.ram_below_4g = splitAbove4G ? below : 0
         config.hybrid = options.hybrid
-        let environment = ProcessInfo.processInfo.environment
+        config.x87_mode = resolvedX87Mode
         config.no_bulk_rep = options.hybrid && environment["LC_HVDBT_NO_BULK"] == "1"
         config.no_reuse = environment["LC_HVDBT_NO_REUSE"] == "1"
         config.profile_invalidations = environment["LC_HVDBT_PROFILE_INVALIDATION"] == "1"
@@ -287,6 +304,7 @@ public final class Engine {
     /// Another vCPU in `first`'s VM. Call on the thread that will run it. `prepareCount` must have been called before the first vCPU ran; this one may start later.
     public init(secondaryOf first: Engine, index: UInt32) throws {
         options = first.options
+        resolvedX87Mode = first.resolvedX87Mode
         cpuIndex = index
         translatorLock = first.translatorLock
         gate = first.gate
@@ -402,7 +420,7 @@ public final class Engine {
             default: attrs = apEL1RW | uxn | pxn
             }
             if allStubOffsets.contains(where: { off >= $0 && off < $0 + kStubsBytes }) {
-                attrs = apEL1RO | pxn
+                attrs = apRO | pxn
             }
             block2M(off).pointee = ipa(off) | block | attrs
             off += 2 << 20
@@ -480,6 +498,7 @@ public final class Engine {
         ctx.pointee.apic_id = cpuIndex << 24
         ctx.pointee.ram_size = ramTop
         ctx.pointee.hybrid = options.hybrid ? 1 : 0
+        ctx.pointee.x87_mode = resolvedX87Mode
         let environment = ProcessInfo.processInfo.environment
         ctx.pointee.profile_mmu_observations = latencyTracing || environment["LC_HVDBT_MMU_OBSERVATIONS"] == "1" ? 1 : 0
         ctx.pointee.keeper_inactive_guard = (options.hybrid ? (environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] != "0") : (environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] == "1")) ? 1 : 0

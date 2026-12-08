@@ -302,9 +302,12 @@ ISA_MATRIX = [
     ("X87", "faddp", 3, 0, 1),
     ("X87", "fsin", 3, 0, 1),
     ("X87", "fcos", 3, 0, 1),
+    ("X87", "fsincos", 3, 0, 1),
+    ("X87", "fptan", 3, 0, 1),
     ("X87", "fpatan", 3, 0, 1),
     ("X87", "f2xm1", 3, 0, 1),
     ("X87", "fyl2x", 3, 0, 1),
+    ("X87", "fyl2xp1", 3, 0, 1),
     ("X87", "fscale", 3, 0, 1),
     ("X87", "fstpl (%rdi)", 3, 0, 1),
 ]
@@ -496,8 +499,7 @@ def main():
                         print(f"    {cnt:6d}x  [{st:4s}] {mnem:14s} | {reason:40s} (e.g. {bname}: {hx})")
 
         if args.strict:
-            # Allowlist only the 3 80-bit x87 transcendentals intentionally delegated to TCG's floatx80
-            allowlist = {"fpatan", "f2xm1", "fyl2x"}
+            allowlist = set()
             unexpected = [f for f in fallbacks if f[1] not in allowlist]
             if unexpected:
                 print(f"\nSTRICT FAIL: {len(unexpected)} unexpected ISA fallbacks remain.")

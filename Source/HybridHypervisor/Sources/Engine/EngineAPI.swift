@@ -84,6 +84,7 @@ public func engine_create(_ config: UnsafePointer<EngineConfig>, _ ops: UnsafePo
     options.hostRAM = config.pointee.ram_host
     options.ramBelow4G = config.pointee.ram_below_4g
     options.hybrid = config.pointee.hybrid
+    options.x87Mode = config.pointee.x87_mode
     let engine: Engine
     do {
         engine = try Engine(options: options)

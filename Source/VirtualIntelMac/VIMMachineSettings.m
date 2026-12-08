@@ -409,9 +409,33 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         backend.enabled=YES;
         backend.toolTip=!appleSilicon?nil:VIMLocalized(@"vimmachinesettings.uses-emulation-for-unsupported-code-changes-apply-after-restart", @"Uses emulation for unsupported code. Changes apply after restart.");
         [backend.widthAnchor constraintEqualToConstant:MAX(170,backend.intrinsicContentSize.width)].active=YES;
-        NSGridView *grid=[NSGridView gridViewWithViews:@[
-            @[[NSTextField labelWithString:VIMLocalized(@"settings.processors", @"Processors:")],cpu],@[[NSTextField labelWithString:VIMLocalized(@"settings.memory", @"Memory:")],memoryColumn],
-            @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.cpu-backend", @"CPU Backend:")],backend]]];
+        NSMutableArray *rows=[@[
+            @[[NSTextField labelWithString:VIMLocalized(@"settings.processors", @"Processors:")],cpu],
+            @[[NSTextField labelWithString:VIMLocalized(@"settings.memory", @"Memory:")],memoryColumn],
+            @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.cpu-backend", @"CPU Backend:")],backend]] mutableCopy];
+        if(appleSilicon&&!VIMCPUUsesEmulation(c,appleSilicon)) {
+            NSString *mode=VIMX87Mode(c);
+            NSPopUpButton *x87Mode=[NSPopUpButton new];
+            x87Mode.autoenablesItems=NO;x87Mode.identifier=@"X87Mode";
+            x87Mode.accessibilityLabel=VIMLocalized(@"settings.cpu.x87-mode.label", @"x87 floating-point mode");
+            x87Mode.target=self;x87Mode.action=@selector(x87ModeChanged:);
+            [x87Mode addItemsWithTitles:@[
+                VIMLocalized(@"settings.cpu.x87-mode.accurate", @"Accurate (Strict 80-bit)"),
+                VIMLocalized(@"settings.cpu.x87-mode.balanced", @"Balanced (Standard)"),
+                VIMLocalized(@"settings.cpu.x87-mode.fast", @"High Performance (Fast x87)")]];
+            NSInteger modeIndex=[@[@"accurate",@"balanced",@"fast"] indexOfObject:mode];
+            [x87Mode selectItemAtIndex:modeIndex==NSNotFound?1:modeIndex];
+            x87Mode.toolTip=VIMLocalized(@"settings.cpu.x87-mode.tooltip", @"Selects x87 floating-point precision and optimization level for Hybrid Hypervisor. Changes apply after restart.");
+            [x87Mode.widthAnchor constraintEqualToConstant:MAX(170,x87Mode.intrinsicContentSize.width)].active=YES;
+            NSString *helpCopy=[mode isEqual:@"accurate"]?VIMLocalized(@"settings.cpu.x87-mode.help.accurate", @"Strict 80-bit x87 precision and exact fault boundaries."):
+                ([mode isEqual:@"fast"]?VIMLocalized(@"settings.cpu.x87-mode.help.fast", @"Global 64-bit double x87 and coalesced loops for maximum speed."):
+                VIMLocalized(@"settings.cpu.x87-mode.help.balanced", @"53-bit hybrid x87 with lossless optimizations and exact fault boundaries."));
+            NSTextField *x87Help=VIMText(helpCopy,NO);
+            [x87Help.widthAnchor constraintEqualToConstant:280].active=YES;
+            NSStackView *x87Column=VIMColumn(@[x87Mode,x87Help]);x87Column.spacing=4;
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.cpu.x87-mode.title", @"x87 Mode:")],x87Column]];
+        }
+        NSGridView *grid=[NSGridView gridViewWithViews:rows];
         grid.columnSpacing=12;grid.rowSpacing=22;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;[grid rowAtIndex:1].yPlacement=NSGridCellPlacementTop;
         NSMutableArray *views=[NSMutableArray arrayWithObject:grid];
         NSTextField *credit=nil;
@@ -1111,6 +1135,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     (void)sender;
 #endif
 }
+- (void)x87ModeChanged:(NSPopUpButton *)sender {
+#if defined(__arm64__)
+    NSArray *modes=@[@"accurate",@"balanced",@"fast"];
+    NSInteger index=sender.indexOfSelectedItem;
+    if(index<0||index>=(NSInteger)modes.count)return;
+    if([self commitSettings:@{@"X87Mode":modes[index]}])[self render];
+#else
+    (void)sender;
+#endif
+}
 - (void)inputPreferenceChanged:(NSPopUpButton *)sender {
     NSArray *values=[sender.identifier isEqual:@"MouseRegionAccommodation"]?@[@"automatic",@"on",@"off"]:@[@"control-option",@"command-option"];
     if([self commitSettings:@{sender.identifier:values[sender.indexOfSelectedItem]}])
@@ -1154,7 +1188,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSDictionary *displayDefaults=self.machine.windowsGuest?
         @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"DisplayScalingFilter":@"nearest",@"DisplayRefreshRate":@"auto",@"DynamicResolutionEnabled":@YES}:
         @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":retina?@"linear":@"nearest"};
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096}:(self.hardwareIndex==1?displayDefaults:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"}));
+    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096,@"X87Mode":@"balanced"}:(self.hardwareIndex==1?displayDefaults:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"}));
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1) {
             [VIMSession displayScalingPreferencesChangedForMachine:self.machine];

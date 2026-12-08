@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "VIMMachine.h"
+#import "VIMCPUBackend.h"
 #import "VIMInstallerAssembly.h"
 #import "VIMNetworkDefaults.h"
 #import "VIMAutomaticSetup.h"
@@ -262,6 +263,13 @@ int main(int argc,const char **argv) {@autoreleasepool {
     NSCAssert(!machine.configuration[@"SSHEnabled"]&&!machine.configuration[@"FileSharingEnabled"],@"Do not migrate ports in a live launch snapshot");
     NSCAssert([machine rename:@"Work Mac" error:&error]&&[machine.URL isEqual:original.URLByResolvingSymlinksInPath]&&[machine.pendingName isEqual:@"Work Mac"],@"Live package is not moved");
     NSCAssert(![machine saveSettings:@{@"CPUCount":@128} error:&error],@"Invalid pending values rejected");
+    NSCAssert([VIMX87Mode(machine.editableConfiguration) isEqual:@"balanced"],@"Missing X87Mode defaults to balanced");
+    for(NSString *mode in @[@"accurate",@"balanced",@"fast"]) {
+        NSCAssert([machine saveSettings:@{@"X87Mode":mode} error:&error],@"Valid X87Mode %@ accepted: %@",mode,error);
+        NSCAssert([VIMX87Mode(machine.editableConfiguration) isEqual:mode],@"Saved X87Mode %@ read back",mode);
+    }
+    NSCAssert(![machine saveSettings:@{@"X87Mode":@"turbo"} error:nil],@"Invalid X87Mode rejected");
+    NSCAssert([machine saveSettings:@{@"X87Mode":@"balanced"} error:&error],@"Reset X87Mode to balanced: %@",error);
     NSCAssert([fm fileExistsAtPath:[original URLByAppendingPathComponent:@"Disks/System.qcow2"].path],@"Live disk stays put");
     flock(fd,LOCK_UN);close(fd);
     NSCAssert([machine applyPendingChanges:&error],@"Stopped changes publish: %@",error);

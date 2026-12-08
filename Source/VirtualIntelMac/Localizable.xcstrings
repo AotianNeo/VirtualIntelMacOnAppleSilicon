@@ -23409,6 +23409,159 @@
           }
         }
       }
+    },
+    "settings.cpu.x87-mode.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x87 Mode:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x87模式："
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x87 floating-point mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x87浮点模式"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.accurate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accurate (Strict 80-bit)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "精确模式（严格80位）"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.balanced" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Balanced (Standard)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标准模式"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.fast" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "High Performance (Fast x87)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高性能模式（快速x87）"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selects x87 floating-point precision and optimization level for Hybrid Hypervisor. Changes apply after restart."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择融合式硬件加速虚拟化的x87浮点精度与优化级别。更改将在重新启动后生效。"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.help.accurate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Strict 80-bit x87 precision and exact fault boundaries."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "严格80位x87精度与精确异常边界。"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.help.balanced" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "53-bit hybrid x87 with lossless optimizations and exact fault boundaries."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "53位混合x87浮点配合无损优化与精确异常边界。"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.help.fast" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Global 64-bit double x87 and coalesced loops for maximum speed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "全局64位双精度x87与循环合并，以获得最高性能。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

@@ -14,6 +14,7 @@
 .set CTX_KERN_PML4_ACTIVE, 31616
 .set CTX_KERN_PML4_IDX, 31624
 .set CTX_X87_FAST, 312
+.set CTX_X87_MODE, 316
 .set CTX_CR0, 416
 .set CTX_MM, 4704
 .set CTX_FP_EXP, 4768
@@ -1355,15 +1356,16 @@ _stub_x87_fnstsw:
 9:  mov w24, #1
     ret
 
-// 12. FIST/FISTP/FISTTP m32int (DB /1,/2,/3): w17 = (pop ? 1 : 0) | (trunc ? 2 : 0), preserves x20 (AD).
-// Returns w24 = 0 with w16 = int32 result and w23 = new fp_top (not yet written to CTX_FP_TOP).
+// 12. FIST/FISTP/FISTTP m32/m16int (DB /1,/2,/3 and DF /1,/2,/3):
+// w17 = (pop ? 1 : 0) | (trunc ? 2 : 0) | (is16 ? 4 : 0), preserves x20 (AD).
+// Returns w24 = 0 with w16 = int result and w23 = new fp_top (not yet written to CTX_FP_TOP).
     .org _stub_base + 0x3C80
     .globl _stub_x87_fist32
 _stub_x87_fist32:
     ldr w29, [x18, #CTX_X87_FAST]
     tbz w29, #8, 9f
     ldr w23, [x18, #CTX_FP_TOP]
-    bfi x23, x17, #32, #2
+    bfi x23, x17, #32, #3
     ubfx w22, w23, #0, #3
     X87_CHECK_TAG w22, 0, w17, 9f
     lsr w24, w17, #8
@@ -1394,10 +1396,15 @@ _stub_x87_fist32:
     fcvtps x16, d24
     b 4f
 3:  fcvtzs x16, d24
-4:  sxtw x29, w16
+4:  tbnz x23, #34, 41f
+    sxtw x29, w16
     eor x29, x29, x16
     cbnz x29, 9f
-    scvtf d24, w16
+    b 42f
+41: sxth x29, w16
+    eor x29, x29, x16
+    cbnz x29, 9f
+42: scvtf d24, w16
     fcmeq d26, d24, d25
     fmov x24, d26
     fabs d26, d24
@@ -1505,7 +1512,7 @@ _stub_x87_fldcw:
     cbnz w29, 2f
     orr w22, w22, #(1 << 10)
 2:  mov w24, #0x0F3F
-    ldr w29, [x18, #CTX_HYBRID]
+    ldr w29, [x18, #CTX_X87_MODE]
     cbz w29, 3f
     bic w24, w24, #0x0100
 3:  and w24, w16, w24
@@ -1515,12 +1522,19 @@ _stub_x87_fldcw:
     orr w22, w22, #(1 << 9)
     tbz w22, #10, 1f
     orr w22, w22, #(1 << 12)
-1:  ldr w29, [x18, #CTX_HYBRID]
+1:  ldr w29, [x18, #CTX_X87_MODE]
     cbz w29, 4f
     tbz w22, #8, 4f
     orr w22, w22, #(1 << 14)
     tbz w22, #9, 4f
     orr w22, w22, #(1 << 13)
+    eor w29, w29, #2
+    cbnz w29, 4f
+    ldrb w29, [x18, #CTX_X87_FAST]
+    ubfx w24, w23, #8, #8
+    bic w24, w24, w29
+    cbnz w24, 4f
+    orr w22, w22, #(1 << 15)
 4:  ldrb w29, [x18, #CTX_X87_FAST]
     orr w29, w29, w22
     str w29, [x18, #CTX_X87_FAST]
@@ -1606,7 +1620,7 @@ _stub_x87_ldmxcsr:
     cbnz w29, 1f
     orr w22, w22, #(1 << 10)
 1:  mov w24, #0x0F3F
-    ldr w29, [x18, #CTX_HYBRID]
+    ldr w29, [x18, #CTX_X87_MODE]
     cbz w29, 3f
     bic w24, w24, #0x0100
 3:  and w24, w23, w24
@@ -1616,12 +1630,19 @@ _stub_x87_ldmxcsr:
     orr w22, w22, #(1 << 9)
     tbz w22, #10, 2f
     orr w22, w22, #(1 << 12)
-2:  ldr w29, [x18, #CTX_HYBRID]
+2:  ldr w29, [x18, #CTX_X87_MODE]
     cbz w29, 4f
     tbz w22, #8, 4f
     orr w22, w22, #(1 << 14)
     tbz w22, #9, 4f
     orr w22, w22, #(1 << 13)
+    eor w29, w29, #2
+    cbnz w29, 4f
+    ldrb w29, [x18, #CTX_X87_FAST]
+    ubfx w24, w17, #8, #8
+    bic w24, w24, w29
+    cbnz w24, 4f
+    orr w22, w22, #(1 << 15)
 4:  ldrb w29, [x18, #CTX_X87_FAST]
     orr w29, w29, w22
     str w29, [x18, #CTX_X87_FAST]
@@ -1648,4 +1669,1153 @@ _stub_x87_stmxcsr:
     ret
 9:  mov w24, #1
     ret
-    .org _stub_base + 0x5000
+
+// 19. FISTP/FISTTP m64 (DF /7, DD /1): w17 = (pop ? 1 : 0) | (trunc ? 2 : 0), preserves x20 (AD).
+// Returns w24 = 0 with x16 = int64 result and w23 = new fp_top (not yet written to CTX_FP_TOP).
+    .org _stub_base + 0x4600
+    .globl _stub_x87_fist64
+_stub_x87_fist64:
+    ldr w29, [x18, #CTX_X87_FAST]
+    tbz w29, #8, 9f
+    ldr w23, [x18, #CTX_FP_TOP]
+    bfi x23, x17, #32, #2
+    ubfx w22, w23, #0, #3
+    X87_CHECK_TAG w22, 0, w17, 9f
+    lsr w24, w17, #8
+    ldrb w29, [x18, #CTX_X87_FAST]
+    and w29, w29, w24
+    cbz w29, 0f
+    add x29, x18, x22, lsl #3
+    ldr x16, [x29, #CTX_FP_D]
+    ubfx x29, x16, #52, #11
+    sub w24, w29, #0x43E
+    tbz w24, #31, 9f
+    fmov d24, x16
+    b 10f
+0:  add x29, x18, x22, lsl #3
+    ldr x16, [x29, #CTX_MM]
+    add x29, x18, x22, lsl #1
+    ldrh w17, [x29, #CTX_FP_EXP]
+    X87_F80_TO_D d24, x16, w17, x17, 9f
+    fmov x16, d24
+    ubfx x29, x16, #52, #11
+    sub w24, w29, #0x43E
+    tbz w24, #31, 9f
+10: fmov d25, d24
+    tbnz x23, #33, 3f
+    ldrh w24, [x18, #CTX_FCW]
+    ubfx w24, w24, #10, #2
+    cbnz w24, 1f
+    fcvtns x16, d24
+    b 4f
+1:  eor w29, w24, #1
+    cbnz w29, 2f
+    fcvtms x16, d24
+    b 4f
+2:  eor w29, w24, #2
+    cbnz w29, 3f
+    fcvtps x16, d24
+    b 4f
+3:  fcvtzs x16, d24
+4:  bic x23, x23, #(1 << 25)
+    fmov x29, d25
+    ubfx x29, x29, #52, #11
+    sub w24, w29, #0x433
+    tbnz w24, #31, 45f
+    b 5f
+45: scvtf d24, x16
+    fcmeq d26, d24, d25
+    fmov x24, d26
+    fabs d26, d24
+    fabs d27, d25
+    fcmgt d26, d26, d27
+    fmov x29, d26
+    cbnz x24, 5f
+    orr x23, x23, #(1 << 21)
+    cbz x29, 5f
+    orr x23, x23, #(1 << 25)
+5:  tbz x23, #32, 6f
+    mov w17, #1
+    lsl w17, w17, w22
+    lsl w17, w17, #8
+    bic w23, w23, w17
+    add w22, w22, #1
+    and w22, w22, #7
+    bic w23, w23, #7
+    orr w23, w23, w22
+6:  mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+// 20. FCOMI/FUCOMI/FCOMIP/FUCOMIP (DB E8..F7, DF E8..F7): w17 = (pop ? 1 : 0) | (rm << 2).
+    .org _stub_base + 0x4780
+    .globl _stub_x87_fcomi
+_stub_x87_fcomi:
+    ldr w29, [x18, #CTX_X87_FAST]
+    tbz w29, #8, 9f
+    ldr w23, [x18, #CTX_FP_TOP]
+    bfi x23, x17, #32, #8
+    ubfx w22, w23, #0, #3
+    X87_CHECK_TAG w22, 0, w17, 9f
+    ubfx x20, x23, #34, #3
+    add w20, w22, w20
+    and w20, w20, #7
+    X87_CHECK_TAG w20, 0, w17, 9f
+    bfi x23, x20, #40, #3
+    ldrb w29, [x18, #CTX_X87_FAST]
+    lsr w29, w29, w22
+    tbz w29, #0, 0f
+    add x29, x18, x22, lsl #3
+    ldr d24, [x29, #CTX_FP_D]
+    b 1f
+0:  add x29, x18, x22, lsl #3
+    ldr x16, [x29, #CTX_MM]
+    add x29, x18, x22, lsl #1
+    ldrh w17, [x29, #CTX_FP_EXP]
+    X87_F80_TO_D d24, x16, w17, x17, 9f
+1:  ubfx x20, x23, #40, #3
+    ldrb w29, [x18, #CTX_X87_FAST]
+    lsr w29, w29, w20
+    tbz w29, #0, 2f
+    add x29, x18, x20, lsl #3
+    ldr d25, [x29, #CTX_FP_D]
+    b 3f
+2:  add x29, x18, x20, lsl #3
+    ldr x16, [x29, #CTX_MM]
+    add x29, x18, x20, lsl #1
+    ldrh w17, [x29, #CTX_FP_EXP]
+    X87_F80_TO_D d25, x16, w17, x17, 9f
+3:  fcmp d24, d25
+    b.vs 9f
+    cset x21, vc
+    .inst 0xD500405F
+    mov x25, x21
+    bic x23, x23, #(1 << 25)
+    tbz x23, #32, 4f
+    mov w17, #1
+    lsl w17, w17, w22
+    lsl w17, w17, #8
+    bic w23, w23, w17
+    add w22, w22, #1
+    and w22, w22, #7
+    bic w23, w23, #7
+    orr w23, w23, w22
+4:  str w23, [x18, #CTX_FP_TOP]
+    mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+// 21. FILD m16/m64 (DF /0, DF /5): w17 = is64 (0 or 1), x16 = operand. Preserves x20 (AD) and x16 on slow exit.
+    .org _stub_base + 0x4980
+    .globl _stub_x87_fild_ex
+_stub_x87_fild_ex:
+    ldr w29, [x18, #CTX_X87_FAST]
+    tbz w29, #8, 9f
+    ldr w23, [x18, #CTX_FP_TOP]
+    sub w22, w23, #1
+    and w22, w22, #7
+    X87_CHECK_TAG w22, 1, w24, 9f
+    cbnz w17, 1f
+    sxth w24, w16
+    scvtf d24, w24
+    b 2f
+1:  asr x29, x16, #52
+    add x29, x29, #1
+    lsr x29, x29, #1
+    cbnz x29, 9f
+    scvtf d24, x16
+2:  add x29, x18, x22, lsl #3
+    str d24, [x29, #CTX_FP_D]
+    mov w24, #1
+    lsl w24, w24, w22
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w24
+    strb w29, [x18, #CTX_X87_FAST]
+    lsl w24, w24, #8
+    movz w16, #0x0200, lsl #16
+    orr w16, w16, #7
+    bic w23, w23, w16
+    orr w23, w23, w22
+    orr w23, w23, w24
+    str w23, [x18, #CTX_FP_TOP]
+    mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+// 22. MISC x87 (w17[2:0]: 0=FFREE rm=w17[5:3], 1=FTST, 2..6=FLDL2T/L2E/PI/LG2/LN2).
+    .org _stub_base + 0x4AC0
+    .globl _stub_x87_misc
+_stub_x87_misc:
+    and w29, w17, #7
+    cbnz w29, 1f
+    // kind 0: FFREE ST(rm)
+    ldr w29, [x18, #CTX_X87_FAST]
+    tbz w29, #8, 9f
+    ldr w23, [x18, #CTX_FP_TOP]
+    ubfx w17, w17, #3, #3
+    add w22, w23, w17
+    and w22, w22, #7
+    mov w16, #1
+    lsl w16, w16, w22
+    lsl w16, w16, #8
+    bic w23, w23, w16
+    bic w23, w23, #(1 << 25)
+    str w23, [x18, #CTX_FP_TOP]
+    mov w24, #0
+    ret
+1:  sub w24, w29, #1
+    cbnz w24, 2f
+    // kind 1: FTST
+    ldr w29, [x18, #CTX_X87_FAST]
+    tbz w29, #8, 9f
+    ldr w23, [x18, #CTX_FP_TOP]
+    ubfx w22, w23, #0, #3
+    X87_CHECK_TAG w22, 0, w17, 9f
+    ldrb w29, [x18, #CTX_X87_FAST]
+    lsr w29, w29, w22
+    tbz w29, #0, 10f
+    add x29, x18, x22, lsl #3
+    ldr d24, [x29, #CTX_FP_D]
+    b 11f
+10: add x29, x18, x22, lsl #3
+    ldr x16, [x29, #CTX_MM]
+    add x29, x18, x22, lsl #1
+    ldrh w17, [x29, #CTX_FP_EXP]
+    X87_F80_TO_D d24, x16, w17, x17, 9f
+11: movz w16, #0x4700, lsl #16
+    bic w23, w23, w16
+    fmov d25, xzr
+    fcmeq d26, d24, d25
+    fmov x16, d26
+    cbz x16, 12f
+    orr w23, w23, #(1 << 30)
+    b 15f
+12: fcmgt d26, d25, d24
+    fmov x16, d26
+    cbz x16, 13f
+    orr w23, w23, #(1 << 24)
+    b 15f
+13: fcmgt d26, d24, d25
+    fmov x16, d26
+    cbnz x16, 15f
+    movz w16, #0x4500, lsl #16
+    orr w23, w23, w16
+15: str w23, [x18, #CTX_FP_TOP]
+    mov w24, #0
+    ret
+2:  // kind 2..6: FLDL2T, FLDL2E, FLDPI, FLDLG2, FLDLN2 (hybrid_f64_ok bit 13)
+    ldr w24, [x18, #CTX_X87_FAST]
+    tbz w24, #13, 9f
+    sub w24, w29, #2
+    ldr w23, [x18, #CTX_FP_TOP]
+    sub w22, w23, #1
+    and w22, w22, #7
+    X87_CHECK_TAG w22, 1, w17, 9f
+    adr x16, L_x87_cst_tbl
+    ldr x16, [x16, x24, lsl #3]
+    add x29, x18, x22, lsl #3
+    str x16, [x29, #CTX_FP_D]
+    lsr w16, w17, #8
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w16
+    strb w29, [x18, #CTX_X87_FAST]
+    movz w16, #0x0200, lsl #16
+    orr w16, w16, #7
+    bic w23, w23, w16
+    orr w23, w23, w22
+    orr w23, w23, w17
+    str w23, [x18, #CTX_FP_TOP]
+    mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+    .balign 8
+L_x87_cst_tbl:
+    .quad 0x400A934F0979A371 // log2(10)
+    .quad 0x3FF71547652B82FE // log2(e)
+    .quad 0x400921FB54442D18 // pi
+    .quad 0x3FD34413509F79FF // log10(2)
+    .quad 0x3FE62E42FEFA39EF // ln(2)
+
+// ---- Stage A3: EL0 double-precision FMA transcendental stubs (< 1.0 ULP) ----
+// Entry ABI:
+//   - w17 == 0x00: wrapper mode from emit_x87() via CTX (x18); reads/commits fp_d/fp_top/x87_fast.
+//   - w17 == 0x80: Turbo core mode from emit_x87_turbo_region(); input(s) in d24 (and d25),
+//     output(s) in d24 (and d25 for fsincos), w24 = 0 ok / 1 fallback.
+//     MUST preserve d16..d23, x22, x23, x29, NZCV, and execute no bl.
+    .org _stub_base + 0x4E00
+    .balign 8
+L_x87_trans_consts:
+    // #0..#24: trig reduction
+    .quad 0x3FE45F306DC9C883 // #0:   2 / pi
+    .quad 0x3FF921FB54400000 // #8:   pio2_0
+    .quad 0x3DD0B4611A600000 // #16:  pio2_1
+    .quad 0x3BA3198A2E037073 // #24:  pio2_2
+    // #32..#88: sin c3..c17
+    .quad 0xBFC5555555555555 // #32:  sin_c3
+    .quad 0x3F81111111111111 // #40:  sin_c5
+    .quad 0xBF2A01A01A01A01A // #48:  sin_c7
+    .quad 0x3EC71DE3A556C734 // #56:  sin_c9
+    .quad 0xBE5AE64567F544E4 // #64:  sin_c11
+    .quad 0x3DE6124613A86D09 // #72:  sin_c13
+    .quad 0xBD6AE7F3E733B81F // #80:  sin_c15
+    .quad 0x3CE952C77030AD4A // #88:  sin_c17
+    // #96..#144: cos c4..c16
+    .quad 0x3FA5555555555555 // #96:  cos_c4
+    .quad 0xBF56C16C16C16C17 // #104: cos_c6
+    .quad 0x3EFA01A01A01A01A // #112: cos_c8
+    .quad 0xBE927E4FB7789F5C // #120: cos_c10
+    .quad 0x3E21EED8EFF8D898 // #128: cos_c12
+    .quad 0xBDA93974A8C07C9D // #136: cos_c14
+    .quad 0x3D2AE7F3E733B81F // #144: cos_c16
+    // #152..#280: f2xm1 c1_hi, c1_lo, c2..c16
+    .quad 0x3FE62E42FEFA39EF // #152: ln2_hi
+    .quad 0x3C7ABC9E3B39803F // #160: ln2_lo
+    .quad 0x3FCEBFBDFF82C58F // #168: c2
+    .quad 0x3FAC6B08D704A0C0 // #176: c3
+    .quad 0x3F83B2AB6FBA4E77 // #184: c4
+    .quad 0x3F55D87FE78A6731 // #192: c5
+    .quad 0x3F2430912F86C787 // #200: c6
+    .quad 0x3EEFFCBFC588B0C7 // #208: c7
+    .quad 0x3EB62C0223A5C824 // #216: c8
+    .quad 0x3E7B5253D395E7C4 // #224: c9
+    .quad 0x3E3E4CF5158B8ECA // #232: c10
+    .quad 0x3DFE8CAC7351BB25 // #240: c11
+    .quad 0x3DBC3BD650FC2986 // #248: c12
+    .quad 0x3D7816193166D0F9 // #256: c13
+    .quad 0x3D3314964D5878A9 // #264: c14
+    .quad 0x3CEC36E843B04022 // #272: c15
+    .quad 0x3CA38E89AE79F8B4 // #280: c16
+    // #288..#368: log2 L0_hi, L0_lo, L1..L9
+    .quad 0x40071547652B82FE // #288: L0_hi = 2/ln2 hi
+    .quad 0x3C8777D0FFDA0D24 // #296: L0_lo = 2/ln2 lo
+    .quad 0x3FEEC709DC3A03FD // #304: L1
+    .quad 0x3FE2776C50EF9BFE // #312: L2
+    .quad 0x3FDA61762A7ADED9 // #320: L3
+    .quad 0x3FD484B13D7C02A9 // #328: L4
+    .quad 0x3FD0C9A84994022D // #336: L5
+    .quad 0x3FCC68F568D31760 // #344: L6
+    .quad 0x3FC89F3B1694CFFE // #352: L7
+    .quad 0x3FC5B9AC9B743F0D // #360: L8
+    .quad 0x3FC3703C1F4D0FFE // #368: L9
+    // #376..#536: atan sqrt(2)-1, c1..c12, bases
+    .quad 0x3FDA827999FCEF32 // #376: sqrt(2) - 1
+    .quad 0xBFD5555555555555 // #384: atan_c1
+    .quad 0x3FC9999999999953 // #392: atan_c2
+    .quad 0xBFC249249248D7EE // #400: atan_c3
+    .quad 0x3FBC71C71C304B68 // #408: atan_c4
+    .quad 0xBFB745D165DF3F95 // #416: atan_c5
+    .quad 0x3FB3B1392D9E785C // #424: atan_c6
+    .quad 0xBFB110E880A7A521 // #432: atan_c7
+    .quad 0x3FAE19A13B9FC6DF // #440: atan_c8
+    .quad 0xBFAAC7A938B69C93 // #448: atan_c9
+    .quad 0x3FA74DDD408BB4C1 // #456: atan_c10
+    .quad 0xBFA1B33B923AA954 // #464: atan_c11
+    .quad 0x3F90AD36A455CAFB // #472: atan_c12
+    .quad 0x3FE921FB54442D18 // #480: pio4_hi
+    .quad 0x3C81A62633145C07 // #488: pio4_lo
+    .quad 0x3FF921FB54442D18 // #496: pio2_hi
+    .quad 0x3C91A62633145C07 // #504: pio2_lo
+    .quad 0x4002D97C7F3321D2 // #512: pi3o4_hi
+    .quad 0x3C9A79394C9E8A0A // #520: pi3o4_lo
+    .quad 0x400921FB54442D18 // #528: pi_hi
+    .quad 0x3CA1A62633145C07 // #536: pi_lo
+
+// Helper macro: wrapper prologue for unary in-place op (ST(0) -> d24).
+// Preserves w17 == 0; sets w23 = CTX_FP_TOP, w22 = top. Clobbers x16, x20, x24, x29.
+.macro X87_TRANS_WRAP_LOAD1 slow
+    ldr w29, [x18, #CTX_X87_FAST]
+    tbz w29, #13, \slow
+    ldr w23, [x18, #CTX_FP_TOP]
+    ubfx w22, w23, #0, #3
+    X87_CHECK_TAG w22, 0, w24, \slow
+    ldrb w29, [x18, #CTX_X87_FAST]
+    lsr w29, w29, w22
+    tbz w29, #0, L_tw1_f80_\@
+    add x29, x18, x22, lsl #3
+    ldr d24, [x29, #CTX_FP_D]
+    b L_tw1_done_\@
+L_tw1_f80_\@:
+    add x29, x18, x22, lsl #3
+    ldr x16, [x29, #CTX_MM]
+    add x29, x18, x22, lsl #1
+    ldrh w20, [x29, #CTX_FP_EXP]
+    X87_F80_TO_D d24, x16, w20, x20, \slow
+L_tw1_done_\@:
+.endm
+
+// Helper macro: wrapper prologue for unary pushing op (ST(0) -> d24, checks new_top empty).
+.macro X87_TRANS_WRAP_LOAD1_PUSH slow
+    ldr w29, [x18, #CTX_X87_FAST]
+    tbz w29, #13, \slow
+    ldr w23, [x18, #CTX_FP_TOP]
+    ubfx w22, w23, #0, #3
+    X87_CHECK_TAG w22, 0, w24, \slow
+    sub w20, w22, #1
+    and w20, w20, #7
+    X87_CHECK_TAG w20, 1, w24, \slow
+    ldrb w29, [x18, #CTX_X87_FAST]
+    lsr w29, w29, w22
+    tbz w29, #0, L_twp_f80_\@
+    add x29, x18, x22, lsl #3
+    ldr d24, [x29, #CTX_FP_D]
+    b L_twp_done_\@
+L_twp_f80_\@:
+    add x29, x18, x22, lsl #3
+    ldr x16, [x29, #CTX_MM]
+    add x29, x18, x22, lsl #1
+    ldrh w20, [x29, #CTX_FP_EXP]
+    X87_F80_TO_D d24, x16, w20, x20, \slow
+L_twp_done_\@:
+.endm
+
+// Helper macro: wrapper prologue for binary popping op (ST(0) -> d24, ST(1) -> d25).
+.macro X87_TRANS_WRAP_LOAD2 slow
+    ldr w29, [x18, #CTX_X87_FAST]
+    tbz w29, #13, \slow
+    ldr w23, [x18, #CTX_FP_TOP]
+    ubfx w22, w23, #0, #3
+    X87_CHECK_TAG w22, 0, w24, \slow
+    ldrb w29, [x18, #CTX_X87_FAST]
+    lsr w29, w29, w22
+    tbz w29, #0, L_tw2_a_f80_\@
+    add x29, x18, x22, lsl #3
+    ldr d24, [x29, #CTX_FP_D]
+    b L_tw2_b_\@
+L_tw2_a_f80_\@:
+    add x29, x18, x22, lsl #3
+    ldr x16, [x29, #CTX_MM]
+    add x29, x18, x22, lsl #1
+    ldrh w20, [x29, #CTX_FP_EXP]
+    X87_F80_TO_D d24, x16, w20, x20, \slow
+L_tw2_b_\@:
+    add w20, w22, #1
+    and w20, w20, #7
+    X87_CHECK_TAG w20, 0, w24, \slow
+    ldrb w29, [x18, #CTX_X87_FAST]
+    lsr w29, w29, w20
+    tbz w29, #0, L_tw2_b_f80_\@
+    add x29, x18, x20, lsl #3
+    ldr d25, [x29, #CTX_FP_D]
+    b L_tw2_done_\@
+L_tw2_b_f80_\@:
+    add x29, x18, x20, lsl #3
+    ldr x16, [x29, #CTX_MM]
+    add x29, x18, x20, lsl #1
+    ldrh w20, [x29, #CTX_FP_EXP]
+    X87_F80_TO_D d25, x16, w20, x20, \slow
+L_tw2_done_\@:
+.endm
+
+// Helper macro: Cody-Waite reduction on d24 -> r (d24), r_lo (d25), k (x20), branches to slow if out-of-range.
+// Uses x16, x20, x24 and d24..d31. Assumes x != +/-0.0 has been handled prior if desired.
+.macro X87_TRIG_REDUCE zero_lbl, slow
+    fmov x16, d24
+    and x24, x16, #0x7FFFFFFFFFFFFFFF
+    cbz x24, \zero_lbl
+    ubfx x16, x24, #52, #11
+    cbz x16, \slow
+    mov w24, #0x413
+    sub w16, w16, w24
+    tbz w16, #31, \slow
+    adr x16, L_x87_trans_consts
+    ldr d25, [x16, #0]
+    fmul d26, d24, d25
+    fcvtas x20, d26
+    scvtf d26, x20
+    ldr d27, [x16, #8]
+    fmsub d27, d26, d27, d24        // d27 = t1 = x - k * pio2_0
+    ldr d28, [x16, #16]
+    fmul d29, d26, d28              // d29 = u1 = k * pio2_1
+    fsub d28, d27, d29              // d28 = t2 = t1 - u1
+    fsub d30, d28, d27              // TwoDiff: v = t2 - t1
+    fsub d31, d28, d30              // t2 - v
+    fsub d27, d27, d31              // t1 - (t2 - v)
+    fadd d29, d29, d30              // u1 + v
+    fsub d27, d27, d29              // d27 = e1
+    ldr d29, [x16, #24]
+    fmsub d30, d26, d29, d28        // d30 = t3 = t2 - k * pio2_2
+    fsub d31, d28, d30              // t2 - t3
+    fmsub d26, d26, d29, d31        // d26 = e2 = (t2 - t3) - k * pio2_2
+    fadd d27, d27, d26              // d27 = corr = e1 + e2
+    fadd d24, d30, d27              // d24 = r = t3 + corr
+    fsub d25, d30, d24              // t3 - r
+    fadd d25, d25, d27              // d25 = r_lo = (t3 - r) + corr
+    cbz x20, L_tr_ok_\@
+    fmov x24, d24
+    ubfx x24, x24, #52, #11
+    sub w24, w24, #0x3D7
+    tbnz w24, #31, \slow
+L_tr_ok_\@:
+.endm
+
+// Helper macro: evaluate sin(r, r_lo) from d24=r, d25=r_lo, d26=r2 (x16 = L_x87_trans_consts)
+// Preserves d24=r, d25=r_lo, d26=r2; outputs s_val in d27, s_rem in d28. Clobbers d29..d31.
+.macro X87_TRIG_SIN_VAL
+    ldr d27, [x16, #88]             // sin_c17
+    ldr d28, [x16, #80]
+    fmadd d27, d26, d27, d28        // c15
+    ldr d28, [x16, #72]
+    fmadd d27, d26, d27, d28        // c13
+    ldr d28, [x16, #64]
+    fmadd d27, d26, d27, d28        // c11
+    ldr d28, [x16, #56]
+    fmadd d27, d26, d27, d28        // c9
+    ldr d28, [x16, #48]
+    fmadd d27, d26, d27, d28        // c7
+    ldr d28, [x16, #40]
+    fmadd d27, d26, d27, d28        // d27 = ps = Horner(c17..c5)
+    fmul d28, d24, d26              // d28 = r3
+    fnmsub d29, d24, d26, d28       // d29 = r3_lo = r*r2 - r3
+    ldr d30, [x16, #32]             // sin_c3
+    fmul d31, d30, d28              // d31 = s_t = c3 * r3
+    fnmsub d28, d30, d28, d31       // s_t_lo = c3*r3 - s_t
+    fmadd d28, d30, d29, d28        // + c3 * r3_lo
+    fmul d29, d24, d26              // r3
+    fmul d29, d29, d26              // r5
+    fmadd d28, d29, d27, d28        // d28 = s_t_lo = fma(r5, ps, s_t_lo)
+    fadd d27, d25, d28              // r_lo + s_t_lo
+    fmov d28, #-0.5
+    fmul d28, d28, d26              // -0.5 * r2
+    fmadd d27, d28, d25, d27        // d27 = sr_tail
+    fadd d28, d24, d31              // d28 = s_hi = r + s_t
+    fsub d29, d24, d28
+    fadd d29, d29, d31
+    fadd d29, d29, d27              // d29 = s_lo_tot
+    fadd d27, d28, d29              // d27 = s_val
+    fsub d30, d27, d28              // d30 = s_v = s_val - s_hi
+    fsub d31, d27, d30              // s_val - s_v
+    fsub d28, d28, d31              // s_hi - (s_val - s_v)
+    fsub d29, d29, d30              // s_lo_tot - s_v
+    fadd d28, d28, d29              // d28 = s_rem
+.endm
+
+// Helper macro: evaluate cos(r, r_lo) from d24=r, d25=r_lo, d26=r2 (x16 = L_x87_trans_consts)
+// Preserves d27, d28 (s_val, s_rem); consumes d24..d26; outputs c_val in d29, c_rem in d30. Clobbers d24..d26, d31.
+.macro X87_TRIG_COS_VAL
+    fnmsub d29, d24, d24, d26       // r*r - r2
+    fadd d30, d24, d24              // 2*r
+    fmadd d29, d30, d25, d29        // d29 = r2_lo
+    fmul d25, d24, d25
+    fneg d25, d25                   // d25 = -r * r_lo
+    ldr d30, [x16, #144]            // cos_c16
+    ldr d31, [x16, #136]
+    fmadd d30, d26, d30, d31        // c14
+    ldr d31, [x16, #128]
+    fmadd d30, d26, d30, d31        // c12
+    ldr d31, [x16, #120]
+    fmadd d30, d26, d30, d31        // c10
+    ldr d31, [x16, #112]
+    fmadd d30, d26, d30, d31        // c8
+    ldr d31, [x16, #104]
+    fmadd d30, d26, d30, d31        // c6
+    ldr d31, [x16, #96]
+    fmadd d30, d26, d30, d31        // d30 = pc
+    fmul d24, d26, d26              // r4
+    fmadd d25, d24, d30, d25        // d25 = fma(r4, pc, -r*r_lo)
+    fmov d24, #-0.5
+    fmul d30, d24, d26              // d30 = h = -0.5 * r2
+    fmadd d25, d24, d29, d25        // d25 = h_lo + fma(...)
+    fmov d24, #1.0
+    fadd d26, d24, d30              // d26 = c_hi = 1.0 + h
+    fsub d24, d24, d26
+    fadd d24, d24, d30
+    fadd d25, d24, d25              // d25 = c_lo_tot
+    fadd d29, d26, d25              // d29 = c_val
+    fsub d30, d29, d26              // d30 = c_v
+    fsub d24, d29, d30              // c_val - c_v
+    fsub d26, d26, d24              // c_hi - (c_val - c_v)
+    fsub d25, d25, d30              // c_lo_tot - c_v
+    fadd d30, d26, d25              // d30 = c_rem
+.endm
+
+// 23. FSIN (D9 FE)
+    .org _stub_base + 0x5200
+    .globl _stub_x87_fsin
+_stub_x87_fsin:
+    tbnz w17, #7, L_fsin_core
+    X87_TRANS_WRAP_LOAD1 9f
+L_fsin_core:
+    X87_TRIG_REDUCE 5f, 9f
+    fmul d26, d24, d24
+    tbnz w20, #0, 1f
+    X87_TRIG_SIN_VAL
+    fmov d24, d27
+    b 2f
+1:  X87_TRIG_COS_VAL
+    fmov d24, d29
+2:  tbz w20, #1, 5f
+    fneg d24, d24
+5:  tbnz w17, #7, 8f
+    add x29, x18, x22, lsl #3
+    str d24, [x29, #CTX_FP_D]
+    mov w16, #1
+    lsl w16, w16, w22
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w16
+    strb w29, [x18, #CTX_X87_FAST]
+    bic w23, w23, #(3 << 25)
+    str w23, [x18, #CTX_FP_TOP]
+8:  mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+// 24. FCOS (D9 FF)
+    .org _stub_base + 0x5600
+    .globl _stub_x87_fcos
+_stub_x87_fcos:
+    tbnz w17, #7, L_fcos_core
+    X87_TRANS_WRAP_LOAD1 9f
+L_fcos_core:
+    X87_TRIG_REDUCE 0f, 9f
+    fmul d26, d24, d24
+    tbnz w20, #0, 1f
+    X87_TRIG_COS_VAL
+    fmov d24, d29
+    b 2f
+1:  X87_TRIG_SIN_VAL
+    fmov d24, d27
+    fneg d24, d24
+2:  tbz w20, #1, 5f
+    fneg d24, d24
+    b 5f
+0:  fmov d24, #1.0
+5:  tbnz w17, #7, 8f
+    add x29, x18, x22, lsl #3
+    str d24, [x29, #CTX_FP_D]
+    mov w16, #1
+    lsl w16, w16, w22
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w16
+    strb w29, [x18, #CTX_X87_FAST]
+    bic w23, w23, #(3 << 25)
+    str w23, [x18, #CTX_FP_TOP]
+8:  mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+// 25. FSINCOS (D9 FB): returns d24 = sin(x), d25 = cos(x).
+    .org _stub_base + 0x5A00
+    .globl _stub_x87_fsincos
+_stub_x87_fsincos:
+    tbnz w17, #7, L_fsincos_core
+    X87_TRANS_WRAP_LOAD1_PUSH 9f
+L_fsincos_core:
+    X87_TRIG_REDUCE 0f, 9f
+    fmul d26, d24, d24
+    X87_TRIG_SIN_VAL
+    X87_TRIG_COS_VAL
+    // d27 = s_val, d29 = c_val
+    tbnz w20, #0, 1f
+    fmov d24, d27
+    fmov d25, d29
+    b 2f
+1:  fmov d24, d29
+    fneg d25, d27
+2:  tbz w20, #1, 5f
+    fneg d24, d24
+    fneg d25, d25
+    b 5f
+0:  fmov d25, #1.0
+5:  tbnz w17, #7, 8f
+    sub w20, w22, #1
+    and w20, w20, #7
+    add x29, x18, x22, lsl #3
+    str d24, [x29, #CTX_FP_D]
+    add x29, x18, x20, lsl #3
+    str d25, [x29, #CTX_FP_D]
+    mov w16, #1
+    lsl w24, w16, w22
+    lsl w16, w16, w20
+    orr w16, w16, w24
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w16
+    strb w29, [x18, #CTX_X87_FAST]
+    lsl w16, w16, #8
+    orr w23, w23, w16
+    bic w23, w23, #7
+    bic w23, w23, #(3 << 25)
+    orr w23, w23, w20
+    str w23, [x18, #CTX_FP_TOP]
+8:  mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+// 26. FPTAN (D9 F2): returns d24 = tan(x); wrapper also pushes 1.0.
+    .org _stub_base + 0x5E00
+    .globl _stub_x87_fptan
+_stub_x87_fptan:
+    tbnz w17, #7, L_fptan_core
+    X87_TRANS_WRAP_LOAD1_PUSH 9f
+L_fptan_core:
+    X87_TRIG_REDUCE 5f, 9f
+    fmul d26, d24, d24
+    X87_TRIG_SIN_VAL
+    X87_TRIG_COS_VAL
+    // d27=s_val, d28=s_rem, d29=c_val, d30=c_rem
+    tbnz w20, #0, 1f
+    // q even: num = (s_val, s_rem), den = (c_val, c_rem)
+    fmov d24, d27
+    fmov d25, d28
+    b 2f
+1:  // q odd: num = (-c_val, -c_rem), den = (s_val, s_rem)
+    fneg d24, d29
+    fneg d25, d30
+    fmov d29, d27
+    fmov d30, d28
+2:  fmov x16, d29
+    and x16, x16, #0x7FFFFFFFFFFFFFFF
+    cbz x16, 9f
+    fdiv d26, d24, d29              // d26 = tq = num_hi / den_hi
+    fmsub d24, d26, d29, d24        // fma(-tq, den_hi, num_hi)
+    fmsub d24, d26, d30, d24        // fma(-tq, den_lo, rem)
+    fadd d24, d24, d25              // + num_lo
+    fdiv d24, d24, d29
+    fadd d24, d26, d24              // d24 = tan(x)
+    fmov x16, d24
+    ubfx x24, x16, #52, #11
+    cbz x24, 9f
+    eor w24, w24, #2047
+    cbz w24, 9f
+5:  tbnz w17, #7, 8f
+    sub w20, w22, #1
+    and w20, w20, #7
+    add x29, x18, x22, lsl #3
+    str d24, [x29, #CTX_FP_D]
+    movz x16, #0x3FF0, lsl #48
+    add x29, x18, x20, lsl #3
+    str x16, [x29, #CTX_FP_D]
+    mov w16, #1
+    lsl w24, w16, w22
+    lsl w16, w16, w20
+    orr w16, w16, w24
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w16
+    strb w29, [x18, #CTX_X87_FAST]
+    lsl w16, w16, #8
+    orr w23, w23, w16
+    bic w23, w23, #7
+    bic w23, w23, #(3 << 25)
+    orr w23, w23, w20
+    str w23, [x18, #CTX_FP_TOP]
+8:  mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+// 27. FPATAN (D9 F3): x = d24 (ST0), y = d25 (ST1) -> d24 = atan2(y, x).
+    .org _stub_base + 0x6300
+    .globl _stub_x87_fpatan
+_stub_x87_fpatan:
+    tbnz w17, #7, L_fpatan_core
+    X87_TRANS_WRAP_LOAD2 9f
+L_fpatan_core:
+    fmov x16, d24                   // xb
+    ubfx x24, x16, #52, #11
+    cbz x24, 9f
+    eor w24, w24, #2047
+    cbz w24, 9f
+    lsr x20, x16, #63               // x20[0] = xneg
+    fmov x16, d25                   // yb
+    ubfx x24, x16, #52, #11
+    cbz x24, 9f
+    eor w24, w24, #2047
+    cbz w24, 9f
+    lsr x24, x16, #63
+    orr x20, x20, x24, lsl #1       // x20[1] = yneg
+    fabs d24, d24                   // ax
+    fabs d25, d25                   // ay
+    fcmgt d26, d25, d24             // ay > ax?
+    fmov x16, d26
+    cbz x16, 1f
+    orr x20, x20, #4                // x20[2] = swapped
+    fmov d26, d24
+    fmov d24, d25
+    fmov d25, d26                   // d24 = hi, d25 = lo
+1:  adr x16, L_x87_trans_consts
+    ldr d26, [x16, #376]            // sqrt(2) - 1
+    fmul d26, d26, d24
+    fcmgt d27, d25, d26             // lo > thresh * hi?
+    fmov x24, d27
+    cbnz x24, 2f
+    // mid == 0
+    fdiv d26, d25, d24              // u = lo / hi
+    fmov x24, d26
+    ubfx x24, x24, #52, #11
+    cbz x24, 9f
+    fmsub d27, d26, d24, d25        // lo - u * hi
+    fdiv d27, d27, d24              // d27 = du
+    b 3f
+2:  // mid == 1
+    orr x20, x20, #8                // x20[3] = mid
+    fsub d26, d25, d24              // d26 = num = lo - hi
+    fadd d27, d24, d26
+    fsub d27, d25, d27              // d27 = num_lo = lo - (hi + num)
+    fadd d28, d24, d25              // d28 = den_hi = hi + lo
+    fsub d29, d28, d24
+    fsub d29, d25, d29              // d29 = den_lo = lo - (den_hi - hi)
+    fdiv d30, d26, d28              // d30 = u = num / den_hi
+    fmov x24, d30
+    and x24, x24, #0x7FFFFFFFFFFFFFFF
+    cbz x24, 21f
+    lsr x24, x24, #52
+    cbz x24, 9f                     // subnormal u -> slow
+21: fmsub d26, d30, d28, d26        // fma(-u, den_hi, num)
+    fmsub d26, d30, d29, d26        // fma(-u, den_lo, ...)
+    fadd d26, d26, d27              // + num_lo
+    fdiv d27, d26, d28              // d27 = du
+    fmov d26, d30                   // d26 = u
+3:  // polynomial on d26 = u, d27 = du
+    fmul d24, d26, d26              // d24 = u2
+    ldr d28, [x16, #472]            // atan_c12
+    ldr d29, [x16, #464]
+    fmadd d28, d24, d28, d29
+    ldr d29, [x16, #456]
+    fmadd d28, d24, d28, d29
+    ldr d29, [x16, #448]
+    fmadd d28, d24, d28, d29
+    ldr d29, [x16, #440]
+    fmadd d28, d24, d28, d29
+    ldr d29, [x16, #432]
+    fmadd d28, d24, d28, d29
+    ldr d29, [x16, #424]
+    fmadd d28, d24, d28, d29
+    ldr d29, [x16, #416]
+    fmadd d28, d24, d28, d29
+    ldr d29, [x16, #408]
+    fmadd d28, d24, d28, d29
+    ldr d29, [x16, #400]
+    fmadd d28, d24, d28, d29
+    ldr d29, [x16, #392]
+    fmadd d28, d24, d28, d29
+    ldr d29, [x16, #384]
+    fmadd d28, d24, d28, d29        // d28 = p
+    fmul d29, d26, d24              // d29 = u3
+    fmov d30, #1.0
+    fadd d30, d30, d24              // 1 + u2
+    fdiv d27, d27, d30              // du / (1 + u2)
+    fmadd d27, d29, d28, d27        // at_tail
+    fadd d24, d26, d27              // d24 = at_hi
+    fsub d25, d26, d24
+    fadd d25, d25, d27              // d25 = at_lo
+    mov w24, #0xD
+    and w24, w20, w24               // mid | swapped | xneg
+    cbz x24, 6f
+    tbnz x20, #3, 4f
+    // mid == 0
+    tbz x20, #2, 41f
+    ldr d26, [x16, #496]            // pio2_hi
+    ldr d27, [x16, #504]            // pio2_lo
+    tbnz x20, #0, 5f                // swapped && xneg -> pi/2 + at
+    b 43f                           // swapped && !xneg -> pi/2 - at
+41: ldr d26, [x16, #528]            // pi_hi
+    ldr d27, [x16, #536]            // pi_lo
+    b 43f                           // !swapped && xneg -> pi - at
+4:  // mid == 1
+    tbz x20, #0, 42f
+    ldr d26, [x16, #512]            // pi3o4_hi
+    ldr d27, [x16, #520]            // pi3o4_lo
+    tbnz x20, #2, 5f                // swapped && xneg -> 3pi/4 + at
+    b 43f                           // !swapped && xneg -> 3pi/4 - at
+42: ldr d26, [x16, #480]            // pio4_hi
+    ldr d27, [x16, #488]            // pio4_lo
+    tbz x20, #2, 5f                 // !swapped && !xneg -> pi/4 + at
+43: fneg d24, d24
+    fneg d25, d25
+5:  // TwoSum (d26, d27) + (d24, d25)
+    fadd d28, d26, d24              // shi = bhi + sat
+    fsub d29, d28, d26              // sv = shi - bhi
+    fsub d30, d28, d29              // shi - sv
+    fsub d30, d26, d30              // bhi - (shi - sv)
+    fsub d24, d24, d29              // sat - sv
+    fadd d30, d30, d24              // slo
+    fadd d30, d30, d27              // + blo
+    fadd d30, d30, d25              // + sat_lo
+    fadd d24, d28, d30              // res
+6:  tbz x20, #1, 7f
+    fneg d24, d24
+7:  fmov x16, d24
+    ubfx x24, x16, #52, #11
+    cbz x24, 9f
+    eor w24, w24, #2047
+    cbz w24, 9f
+    tbnz w17, #7, 8f
+    add w20, w22, #1
+    and w20, w20, #7
+    add x29, x18, x20, lsl #3
+    str d24, [x29, #CTX_FP_D]
+    mov w16, #1
+    lsl w24, w16, w20
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w24
+    strb w29, [x18, #CTX_X87_FAST]
+    lsl w16, w16, w22
+    lsl w16, w16, #8
+    bic w23, w23, w16
+    bic w23, w23, #7
+    bic w23, w23, #(1 << 25)
+    orr w23, w23, w20
+    str w23, [x18, #CTX_FP_TOP]
+8:  mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+// 28. F2XM1 (D9 F0): x = d24 -> d24 = 2^x - 1.
+    .org _stub_base + 0x6880
+    .globl _stub_x87_f2xm1
+_stub_x87_f2xm1:
+    tbnz w17, #7, L_f2xm1_core
+    X87_TRANS_WRAP_LOAD1 9f
+L_f2xm1_core:
+    fmov x16, d24
+    and x24, x16, #0x7FFFFFFFFFFFFFFF
+    cbz x24, 5f                     // +/-0.0 -> +/-0.0
+    mov x20, #0x3FF0000000000000
+    sub x20, x20, x24
+    tbnz x20, #63, 9f               // |x| > 1.0, Inf, NaN
+    cbnz x20, 1f
+    // |x| == 1.0: exact 1.0 (+1.0) or -0.5 (-1.0)
+    fmov d24, #1.0
+    tbz x16, #63, 5f
+    fmov d24, #-0.5
+    b 5f
+1:  ubfx x16, x24, #52, #11
+    mov w20, #0x07B
+    sub w16, w16, w20
+    tbnz w16, #31, 9f               // |x| < 2^-900 or subnormal
+    adr x16, L_x87_trans_consts
+    ldr d25, [x16, #280]            // c16
+    ldr d26, [x16, #272]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #264]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #256]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #248]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #240]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #232]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #224]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #216]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #208]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #200]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #192]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #184]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #176]
+    fmadd d25, d24, d25, d26
+    ldr d26, [x16, #168]
+    fmadd d25, d24, d25, d26        // p
+    ldr d27, [x16, #160]            // c1_lo
+    fmadd d25, d24, d25, d27        // rem = fma(x, p, c1_lo)
+    fmul d25, d24, d25              // x * rem
+    ldr d26, [x16, #152]            // c1_hi
+    fmadd d24, d24, d26, d25        // d24 = fma(x, c1_hi, x * rem)
+5:  tbnz w17, #7, 8f
+    add x29, x18, x22, lsl #3
+    str d24, [x29, #CTX_FP_D]
+    mov w16, #1
+    lsl w16, w16, w22
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w16
+    strb w29, [x18, #CTX_X87_FAST]
+    bic w23, w23, #(1 << 25)
+    str w23, [x18, #CTX_FP_TOP]
+8:  mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+// Shared helper macro: evaluate log2 poly (L9..L1, L0_hi, L0_lo) on d29=u, d30=du, preserving d25=y, d26=kd
+// Outputs t_hi in d28, t_lo in d31. Clobbers d24, d27.
+.macro X87_LOG2_POLY
+    fmul d24, d29, d29              // d24 = u2
+    adr x16, L_x87_trans_consts
+    ldr d27, [x16, #368]            // L9
+    ldr d28, [x16, #360]
+    fmadd d27, d24, d27, d28
+    ldr d28, [x16, #352]
+    fmadd d27, d24, d27, d28
+    ldr d28, [x16, #344]
+    fmadd d27, d24, d27, d28
+    ldr d28, [x16, #336]
+    fmadd d27, d24, d27, d28
+    ldr d28, [x16, #328]
+    fmadd d27, d24, d27, d28
+    ldr d28, [x16, #320]
+    fmadd d27, d24, d27, d28
+    ldr d28, [x16, #312]
+    fmadd d27, d24, d27, d28
+    ldr d28, [x16, #304]
+    fmadd d27, d24, d27, d28        // d27 = p
+    fmul d24, d24, d29              // d24 = u3
+    fmul d27, d24, d27              // d27 = u3 * p
+    ldr d24, [x16, #288]            // d24 = L0_hi
+    fmul d28, d29, d24              // d28 = t_hi = u * L0_hi
+    fnmsub d31, d29, d24, d28       // d31 = u * L0_hi - t_hi
+    fmadd d31, d30, d24, d31        // + du * L0_hi
+    ldr d24, [x16, #296]            // d24 = L0_lo
+    fmadd d31, d29, d24, d31        // + u * L0_lo
+    fadd d31, d31, d27              // d31 = t_lo = t_lo + u3 * p
+.endm
+
+// 29. FYL2X (D9 F1): x = d24 (ST0), y = d25 (ST1) -> d24 = y * log2(x).
+    .org _stub_base + 0x6C80
+    .globl _stub_x87_fyl2x
+_stub_x87_fyl2x:
+    tbnz w17, #7, L_fyl2x_core
+    X87_TRANS_WRAP_LOAD2 9f
+L_fyl2x_core:
+    fmov x16, d24                   // xb
+    tbnz x16, #63, 9f               // x <= -0.0 or negative NaN
+    ubfx x20, x16, #52, #11
+    cbz x20, 9f                     // +0.0 or subnormal
+    eor w24, w20, #2047
+    cbz w24, 9f                     // +Inf or NaN
+    fmov x24, d25                   // yb
+    ubfx x20, x24, #52, #11
+    cbz x20, 9f                     // y == +/-0.0 or subnormal
+    eor w20, w20, #2047
+    cbz w20, 9f                     // y Inf or NaN
+    mov x20, #0x3FF0000000000000
+    eor x20, x16, x20
+    cbnz x20, 1f
+    // x == 1.0: signed zero matching sign(y)
+    and x24, x24, #0x8000000000000000
+    fmov d24, x24
+    b 5f
+1:  ubfx x20, x16, #52, #11
+    sub w20, w20, #1023
+    and x16, x16, #0x000FFFFFFFFFFFFF
+    orr x16, x16, #0x3FF0000000000000
+    movz x24, #0x3FF6, lsl #48
+    movk x24, #0xA09E, lsl #32
+    movk x24, #0x667F, lsl #16
+    movk x24, #0x3BCD
+    sub x24, x16, x24
+    tbnz x24, #63, 2f
+    mov x24, #0x0010000000000000
+    sub x16, x16, x24
+    add w20, w20, #1
+2:  sxtw x20, w20
+    fmov d24, x16                   // m
+    scvtf d26, x20                  // kd
+    fmov d27, #1.0
+    fsub d24, d24, d27              // f = m - 1.0
+    fmov d27, #2.0
+    fadd d28, d27, d24              // den = 2.0 + f
+    fdiv d29, d24, d28              // d29 = u = f / den
+    fmsub d30, d29, d27, d24        // fma(-u, 2.0, f)
+    fmsub d30, d29, d24, d30        // fma(-u, f, r)
+    fdiv d30, d30, d28              // d30 = du = r / den
+    X87_LOG2_POLY                   // d28 = t_hi, d31 = t_lo
+    // TwoSum(kd=d26, t_hi=d28) + d31
+    fadd d24, d26, d28              // hi = kd + t_hi
+    fsub d27, d24, d26              // v = hi - kd
+    fsub d29, d24, d27              // hi - v
+    fsub d26, d26, d29              // kd - (hi - v)
+    fsub d28, d28, d27              // t_hi - v
+    fadd d26, d26, d28
+    fadd d26, d26, d31              // lo
+    fmul d26, d25, d26              // y * lo
+    fmadd d24, d25, d24, d26        // res = fma(y, hi, y * lo)
+    fmov x16, d24
+    ubfx x24, x16, #52, #11
+    cbz x24, 9f
+    eor w24, w24, #2047
+    cbz w24, 9f
+5:  tbnz w17, #7, 8f
+    add w20, w22, #1
+    and w20, w20, #7
+    add x29, x18, x20, lsl #3
+    str d24, [x29, #CTX_FP_D]
+    mov w16, #1
+    lsl w24, w16, w20
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w24
+    strb w29, [x18, #CTX_X87_FAST]
+    lsl w16, w16, w22
+    lsl w16, w16, #8
+    bic w23, w23, w16
+    bic w23, w23, #7
+    bic w23, w23, #(1 << 25)
+    orr w23, w23, w20
+    str w23, [x18, #CTX_FP_TOP]
+8:  mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+// 30. FYL2XP1 (D9 F9): x = d24 (ST0), y = d25 (ST1) -> d24 = y * log2(1 + x).
+    .org _stub_base + 0x7200
+    .globl _stub_x87_fyl2xp1
+_stub_x87_fyl2xp1:
+    tbnz w17, #7, L_fyl2xp1_core
+    X87_TRANS_WRAP_LOAD2 9f
+L_fyl2xp1_core:
+    fmov x16, d24                   // xb
+    and x20, x16, #0x7FFFFFFFFFFFFFFF
+    ubfx x24, x20, #52, #11
+    cbz x24, 9f                     // zero or subnormal
+    movz x24, #0x3FD2, lsl #48
+    movk x24, #0xBEC3, lsl #32
+    movk x24, #0x3301, lsl #16
+    movk x24, #0x8866
+    sub x24, x24, x20
+    tbnz x24, #63, 9f               // |x| > 1 - sqrt(2)/2 or Inf/NaN
+    fmov x16, d25                   // yb
+    ubfx x24, x16, #52, #11
+    cbz x24, 9f                     // y == +/-0.0 or subnormal
+    eor w24, w24, #2047
+    cbz w24, 9f
+    fmov d27, #2.0
+    fadd d28, d27, d24              // den = 2.0 + x
+    fdiv d29, d24, d28              // d29 = u = x / den
+    fmsub d30, d29, d27, d24        // fma(-u, 2.0, x)
+    fmsub d30, d29, d24, d30        // fma(-u, x, r)
+    fdiv d30, d30, d28              // d30 = du = r / den
+    X87_LOG2_POLY                   // d28 = hi, d31 = lo
+    fmul d26, d25, d31              // y * lo
+    fmadd d24, d25, d28, d26        // res = fma(y, hi, y * lo)
+    fmov x16, d24
+    ubfx x24, x16, #52, #11
+    cbz x24, 9f
+    eor w24, w24, #2047
+    cbz w24, 9f
+    tbnz w17, #7, 8f
+    add w20, w22, #1
+    and w20, w20, #7
+    add x29, x18, x20, lsl #3
+    str d24, [x29, #CTX_FP_D]
+    mov w16, #1
+    lsl w24, w16, w20
+    ldrb w29, [x18, #CTX_X87_FAST]
+    orr w29, w29, w24
+    strb w29, [x18, #CTX_X87_FAST]
+    lsl w16, w16, w22
+    lsl w16, w16, #8
+    bic w23, w23, w16
+    bic w23, w23, #7
+    bic w23, w23, #(1 << 25)
+    orr w23, w23, w20
+    str w23, [x18, #CTX_FP_TOP]
+8:  mov w24, #0
+    ret
+9:  mov w24, #1
+    ret
+
+    .org _stub_base + 0x7700

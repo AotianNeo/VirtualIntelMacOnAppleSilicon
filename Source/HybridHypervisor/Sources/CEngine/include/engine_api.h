@@ -40,6 +40,13 @@ typedef struct {
                      uint32_t out[4]);
 } EngineMachineOps;
 
+enum {
+    ENGINE_X87_MODE_DEFAULT  = 0, // hybrid ? balanced : accurate
+    ENGINE_X87_MODE_ACCURATE = 1, // strict 80-bit precision
+    ENGINE_X87_MODE_BALANCED = 2, // 53-bit hybrid + Stage A lossless optimizations
+    ENGINE_X87_MODE_FAST     = 3, // balanced + Stage B (B1 global double-only + B2 relaxed intra-block #PF)
+};
+
 typedef struct {
     uint64_t ram_bytes;
     void *ram_host; // RAM the host already mapped, or NULL for the engine to allocate
@@ -52,6 +59,7 @@ typedef struct {
     // Another CPU emulator owns the machine, and takes single instructions back on ENGINE_RUN_FALLBACK: hlt, rare x87, unknown opcodes, far control
     // flow, any MSR outside the syscall family, the APIC. In-VM APIC is off, interrupts come through has_interrupt_waiting and acknowledge_interrupt.
     bool hybrid;
+    uint32_t x87_mode; // ENGINE_X87_MODE_*
 } EngineConfig;
 
 typedef enum {

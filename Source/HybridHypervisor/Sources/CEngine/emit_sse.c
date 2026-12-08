@@ -759,10 +759,29 @@ static void mmx_enter(void) {
     Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_top)};
     movimm(S1, 0xFF00);
     ldst(0, 2, S1, a);
+    if (tr_x87_mode == X87_MODE_FAST) {
+        Addr f = {.base = CTX, .imm = CTX_X87_FAST_OFFSET};
+        ldst(1, 2, S1, f);
+        movimm(S4, 0x8000);
+        logic_reg(0, 0, 1, S1, S1, S4); // clear fast_all_d (bit 15) while MMX holds mm[]
+        ldst(0, 2, S1, f);
+    }
 }
 static void mmx_emms(void) {
     Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_tags)};
     ldst(0, 1, XZR, a);
+    if (tr_x87_mode == X87_MODE_FAST) {
+        Addr f = {.base = CTX, .imm = CTX_X87_FAST_OFFSET};
+        ldst(1, 2, S1, f);
+        movimm(S4, 0x80FF);
+        logic_reg(0, 0, 1, S1, S1, S4); // clear fp_d valid mask and fast_all_d
+        u32 *no_f64 = tr_cc;
+        tbz(0, S1, 9, 0);               // bit 9 = f64_ok
+        movimm(S4, 0x8000);
+        logic_reg(0, 1, 0, S1, S1, S4); // empty stack -> fast_all_d = 1
+        *no_f64 |= (u32)(tr_cc - no_f64) << 5;
+        ldst(0, 2, S1, f);
+    }
 }
 static void emit_x87_flush_d_guard(void) {
     ldst(1, 1, S4, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
@@ -779,7 +798,8 @@ static void emit_mmx(const Insn *in, int live) {
         svc(SVC_UD);
         return;
     }
-    emit_x87_flush_d_guard();
+    if (opc != 0x77 || tr_x87_mode != X87_MODE_FAST)
+        emit_x87_flush_d_guard();
     Insn t = *in;
     t.pfx = 0x66;
     switch (opc) {

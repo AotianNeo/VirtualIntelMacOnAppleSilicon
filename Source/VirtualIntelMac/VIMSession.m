@@ -1183,6 +1183,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
         cpuConfiguration[@"CPUBackend"]=value;
     }
+    NSUInteger x87ModeOption=[launchArguments indexOfObject:@"--x87-mode"];
+    if(x87ModeOption!=NSNotFound) {
+        NSString *value=x87ModeOption+1<launchArguments.count?launchArguments[x87ModeOption+1]:@"";
+        if(![@[@"accurate",@"balanced",@"fast"] containsObject:value]) {
+            if(error)*error=VIMSessionError(@"--x87-mode requires accurate, balanced, or fast.");
+            [self cleanUp];return NO;
+        }
+        cpuConfiguration[@"X87Mode"]=value;
+    }
     BOOL emulation=developmentTCG||VIMCPUUsesEmulation(cpuConfiguration,appleSilicon);
     NSUInteger configuredCPU=MAX((NSUInteger)1,[config[@"CPUCount"] unsignedIntegerValue]);
     NSUInteger configuredMemory=MAX((NSUInteger)1024,[config[@"MemoryMiB"] unsignedIntegerValue]);
@@ -1605,8 +1614,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                [key isEqual:@"VIM_HYBRID_WATCHDOG"])[environment removeObjectForKey:key];
         [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
         environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
+        if(appleSilicon&&!emulation) {
+            if(![environment[@"VAG_X87_MODE"] length])
+                environment[@"VAG_X87_MODE"]=VIMX87Mode(cpuConfiguration);
+        } else {
+            [environment removeObjectForKey:@"VAG_X87_MODE"];
+        }
         [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] CPU backend: %@\n",
             emulation?@"Emulation (TCG)":appleSilicon?@"Hybrid Hypervisor (TCG fallback)":@"Native Hypervisor"] dataUsingEncoding:NSUTF8StringEncoding]];
+        if(appleSilicon&&!emulation)
+            [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] x87 floating-point mode: %@\n",
+                environment[@"VAG_X87_MODE"]] dataUsingEncoding:NSUTF8StringEncoding]];
         if(windowsGuest) {
             for(NSString *key in environment.allKeys)
                 if([key hasPrefix:@"PVG_"])[environment removeObjectForKey:key];

@@ -85,6 +85,7 @@ static NSURL *NewPackageURL(NSURL *library, NSString *name) {
 }
 static BOOL SettingsValid(NSDictionary *c) {
     if(c[@"CPUBackend"]&&![@[@"hybrid",@"tcg"] containsObject:c[@"CPUBackend"]])return NO;
+    if(c[@"X87Mode"]&&![@[@"accurate",@"balanced",@"fast"] containsObject:c[@"X87Mode"]])return NO;
     if(c[@"MouseRegionAccommodation"]&&![@[@"automatic",@"on",@"off"] containsObject:c[@"MouseRegionAccommodation"]])return NO;
     if(c[@"InputReleaseShortcut"]&&![@[@"command-option",@"control-option"] containsObject:c[@"InputReleaseShortcut"]])return NO;
     if(c[@"NetworkMode"]&&![@[@"shared",@"host",@"bridged"] containsObject:c[@"NetworkMode"]])return NO;
@@ -121,7 +122,7 @@ static NSSet *BaseEditableSettingKeys(void) {
     static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"MouseRegionAccommodation",@"InputReleaseShortcut"]];return keys;
+    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut"]];return keys;
 }
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];

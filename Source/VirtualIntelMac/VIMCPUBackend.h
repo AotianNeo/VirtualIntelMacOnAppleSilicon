@@ -8,6 +8,11 @@ static inline BOOL VIMCPUUsesEmulation(NSDictionary *configuration,BOOL appleSil
     if(!appleSilicon)return NO; // Intel hosts use native HVF, even for an ARM-created Mac.
     return [VIMCPUBackend(configuration) isEqual:@"tcg"];
 }
+static inline NSString *VIMX87Mode(NSDictionary *configuration) {
+    NSString *mode=configuration[@"X87Mode"];
+    if([mode isEqual:@"accurate"]||[mode isEqual:@"balanced"]||[mode isEqual:@"fast"])return mode;
+    return @"balanced";
+}
 // 2.3 Hybrid Hypervisor supports MAX_VCPUS = 64 and 512 GiB GPA/RAM.
 static const NSUInteger VIMHybridMaximumVCPUs=64;
 static const NSUInteger VIMHybridMaximumMemoryMiB=512*1024;

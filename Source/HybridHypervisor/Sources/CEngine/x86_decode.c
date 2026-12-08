@@ -39,26 +39,15 @@ static const u8 *modrm16(Insn *in, int mod, int rm, const u8 *p) {
     return p;
 }
 
-// x87 forms that stay on TCG, by name for the tally; NULL for the ones the monitor does. The rest of trigonometry and the
-// logarithms, which TCG itself only approximates and nothing has shown to be hot, and the 287 leftovers and undocumented
-// aliases, where only TCG knows what the CPU model does. fsin and fcos are the monitor's: Tiger's WindowServer calls fsin
-// thousands of times a frame in its Lanczos window scaling (Dock magnification). The monitor still hands their unusual
-// arguments to TCG.
+// x87 forms that stay on TCG, by name for the tally; NULL for the ones the monitor does. All 8 x87 transcendentals
+// (fsin, fcos, fsincos, fptan, fpatan, fyl2x, fyl2xp1, f2xm1) run in the monitor for ordinary arguments, handing unusual
+// arguments (out of range, near-pole/multiple, specials) to TCG; 287 leftovers and undocumented aliases stay on TCG.
 static const char *x87_rare(int esc, u8 m) {
     if (m < 0xC0)
         return NULL;
     u8 r = m & 0xF8;
     switch (esc) {
         case 1:
-            switch (m) {
-                case 0xF0: return "x87: f2xm1";
-                case 0xF1: return "x87: fyl2x";
-                case 0xF2: return "x87: fptan";
-                case 0xF3: return "x87: fpatan";
-                case 0xF9: return "x87: fyl2xp1";
-                case 0xFB: return "x87: fsincos";
-                default: break;
-            }
             return r == 0xC0 || r == 0xC8 || m == 0xD0 || (m >= 0xE0 && m != 0xE2 && m != 0xE3 && m != 0xE6 && m != 0xE7 && m != 0xEF) ? NULL : "x87: reserved D9 form";
         case 2: return m < 0xE0 || m == 0xE9 ? NULL : "x87: reserved DA form";
         case 3: return m < 0xE0 || m == 0xE2 || m == 0xE3 || (m >= 0xE8 && m < 0xF8) ? NULL : "x87: reserved or 287 DB form";

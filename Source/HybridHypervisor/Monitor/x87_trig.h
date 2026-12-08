@@ -59,9 +59,11 @@ static inline trig_u128 trig_mul(trig_u128 a, trig_u128 b) {
     return top << 1 | bit127;
 }
 
-// x = m * 2^(e - 63), m with its top bit set, e unbiased. On success *mag (Q1.127, at most 1) and *neg are the
-// result for x > 0; the caller applies x's sign (odd for sin, even for cos).
-static bool x87_trig_q127(uint64_t m, int e, bool want_cos, trig_u128 *mag, bool *neg) {
+// Internal helper: computes sin and/or cos in Q1.127 for x = m * 2^(e - 63) > 0, 2^-32 <= x < 2^30.
+// mask bit 0 selects want_sin (or want_cos if !both), mask bit 1 computes both.
+static inline bool x87_trig_core_q127(uint64_t m, int e, bool want_sin, bool want_cos,
+                                      trig_u128 *sin_mag, bool *sin_neg,
+                                      trig_u128 *cos_mag, bool *cos_neg) {
     if (!(m >> 63) || e < -32 || e > 29)
         return false;
     // P = m * 2/pi * 2^192: 256 bits as four words p[0] (low) .. p[3].
@@ -101,29 +103,47 @@ static bool x87_trig_q127(uint64_t m, int e, bool want_cos, trig_u128 *mag, bool
     trig_u128 r = trig_mul(f >> 1, TRIG_PIO2); // Q0.128 >> 1 is Q1.127
     trig_u128 r2 = trig_mul(r, r);
     // x = k pi/2 + (rneg ? -r : r).
-    unsigned quad = (unsigned)(k & 3);
-    if (want_cos)
-        quad = (quad + 1) & 3; // cos x = sin(x + pi/2)
+    unsigned q_sin = (unsigned)(k & 3);
+    unsigned q_cos = (q_sin + 1) & 3;
+    bool need_sinr = (want_sin && !(q_sin & 1)) || (want_cos && !(q_cos & 1));
+    bool need_cosr = (want_sin && (q_sin & 1)) || (want_cos && (q_cos & 1));
     // sin r = r (1 - r2/3! + r2^2/5! ...) through 1/29!, cos r = 1 - r2/2! + ... through 1/30!: the first term left out
-    // is below 2^-120 for |r| <= pi/4. Every Horner step stays positive. Only the one this quadrant needs is computed.
+    // is below 2^-120 for |r| <= pi/4. Every Horner step stays positive.
     trig_u128 sinr = 0, cosr = 0;
-    if (!(quad & 1)) {
+    if (need_sinr) {
         trig_u128 h = trig_inv_fact[29];
         for (int n = 27; n >= 3; n -= 2)
             h = trig_inv_fact[n] - trig_mul(r2, h);
         sinr = trig_mul(r, ((trig_u128)1 << 127) - trig_mul(r2, h));
-    } else {
+    }
+    if (need_cosr) {
         trig_u128 h = trig_inv_fact[30];
         for (int n = 28; n >= 2; n -= 2)
             h = trig_inv_fact[n] - trig_mul(r2, h);
         cosr = ((trig_u128)1 << 127) - trig_mul(r2, h);
     }
-    switch (quad) {
-        case 0: *mag = sinr; *neg = rneg; break;
-        case 1: *mag = cosr; *neg = false; break;
-        case 2: *mag = sinr; *neg = !rneg; break;
-        default: *mag = cosr; *neg = true; break;
+    if (want_sin) {
+        *sin_mag = (q_sin & 1) ? cosr : sinr;
+        *sin_neg = q_sin == 0 ? rneg : q_sin == 1 ? false : q_sin == 2 ? !rneg : true;
+    }
+    if (want_cos) {
+        *cos_mag = (q_cos & 1) ? cosr : sinr;
+        *cos_neg = q_cos == 0 ? rneg : q_cos == 1 ? false : q_cos == 2 ? !rneg : true;
     }
     return true;
+}
+
+// x = m * 2^(e - 63), m with its top bit set, e unbiased. On success *mag (Q1.127, at most 1) and *neg are the
+// result for x > 0; the caller applies x's sign (odd for sin, even for cos).
+static inline bool x87_trig_q127(uint64_t m, int e, bool want_cos, trig_u128 *mag, bool *neg) {
+    if (want_cos)
+        return x87_trig_core_q127(m, e, false, true, 0, 0, mag, neg);
+    return x87_trig_core_q127(m, e, true, false, mag, neg, 0, 0);
+}
+
+// Simultaneous sin(x) and cos(x) for fsincos and fptan.
+static inline bool x87_sincos_q127(uint64_t m, int e, trig_u128 *sin_mag, bool *sin_neg,
+                            trig_u128 *cos_mag, bool *cos_neg) {
+    return x87_trig_core_q127(m, e, true, true, sin_mag, sin_neg, cos_mag, cos_neg);
 }
 #endif

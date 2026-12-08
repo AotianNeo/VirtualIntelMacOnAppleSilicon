@@ -169,6 +169,7 @@ bool insn_is_terminator(const Insn *in);
 extern u32 *tr_cc; // write cursor
 extern bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_hybrid, tr_no_bulk_rep;
 extern u32 tr_x87_stubs_mask;
+extern u32 tr_x87_mode;
 extern bool tr_x87_turbo;
 extern bool tr_fpcr_merges_scalar;
 extern bool tr_profile_shift_helpers;
@@ -306,7 +307,9 @@ void emit_int(const Insn *in, int live); // every non-control x86 op
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 void emit_x87(const Insn *in); // OP_X87
-int emit_x87_turbo_region(const Insn *list, int start_idx, int count);
+int emit_x87_fldcw_fist_bracket(const Insn *list, int start_idx, int count);
+int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx, int count);
+u32 *tr_internal_target(u64 target, int upto);
 bool tr_can_add_pending(void);
 void tr_add_pending(u32 *site, u64 target, int kind, int form);
 

@@ -15,6 +15,7 @@
 u32 *tr_cc;
 bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_hybrid, tr_no_bulk_rep;
 u32 tr_x87_stubs_mask;
+u32 tr_x87_mode = X87_MODE_ACCURATE;
 bool tr_x87_turbo;
 bool tr_fpcr_merges_scalar;
 bool tr_profile_shift_helpers;
@@ -656,6 +657,8 @@ static u32 *internal_target(u64 target, int upto) {
     return NULL;
 }
 
+u32 *tr_internal_target(u64 target, int upto) { return internal_target(target, upto); }
+
 static void emit_monitor_op(const Insn *in);
 
 static void emit_control(const Insn *in, int idx, int live_after) {
@@ -1142,7 +1145,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         pc_map_used[cur_part]++;
         stats.insns++;
         if (tr_x87_turbo && !single && in->op == OP_X87) {
-            int n = emit_x87_turbo_region(list, i, count);
+            int n = emit_x87_fldcw_fist_bracket(list, i, count);
+            if (n == 0)
+                n = emit_x87_turbo_region(list, live_after, i, count);
             if (n > 0) {
                 for (int k = i + 1; k < i + n; k++) {
                     insn_arm[k] = NULL;
@@ -1928,14 +1933,15 @@ void tr_init(const TrConfig *config) {
     tr_precise_flags = cfg.precise_flags;
     tr_has_tzcnt = cfg.has_tzcnt_lzcnt;
     tr_hybrid = cfg.hybrid;
-    tr_x87_stubs_mask = cfg.hybrid ? 0x3FFFFu : 0u;
+    tr_x87_mode = cfg.x87_mode;
+    tr_x87_stubs_mask = (tr_x87_mode >= X87_MODE_BALANCED) ? 0x7FFFFFu : 0u;
     const char *x87_stubs_env = getenv("ENGINE_X87_STUBS");
-    if (x87_stubs_env && x87_stubs_env[0] == '1')
-        tr_x87_stubs_mask = 0x3FFFFu;
+    if (x87_stubs_env && x87_stubs_env[0])
+        tr_x87_stubs_mask = (x87_stubs_env[0] != '0') ? 0x7FFFFFu : 0u;
     const char *x87_mask_env = getenv("VAG_X87_STUBS_MASK");
     if (x87_mask_env && x87_mask_env[0])
         tr_x87_stubs_mask = (u32)strtoul(x87_mask_env, NULL, 0);
-    tr_x87_turbo = cfg.hybrid;
+    tr_x87_turbo = (tr_x87_mode >= X87_MODE_BALANCED);
     const char *x87_turbo_env = getenv("VAG_X87_TURBO");
     if (x87_turbo_env && x87_turbo_env[0])
         tr_x87_turbo = x87_turbo_env[0] != '0';

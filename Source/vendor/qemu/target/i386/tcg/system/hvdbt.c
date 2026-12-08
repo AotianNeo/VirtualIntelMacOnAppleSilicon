@@ -1591,6 +1591,18 @@ static bool hvdbt_create(CPUState *cs)
         error_report("hvdbt: RAM above 4 GB starts at 0x%" PRIx64 ": staying on TCG", x86ms->above_4g_mem_start);
         return false;
     }
+    const char *x87_mode_env = getenv("VAG_X87_MODE");
+    uint32_t x87_mode = ENGINE_X87_MODE_BALANCED;
+    const char *x87_mode_name = "balanced";
+    if (x87_mode_env) {
+        if (strcmp(x87_mode_env, "accurate") == 0) {
+            x87_mode = ENGINE_X87_MODE_ACCURATE;
+            x87_mode_name = "accurate";
+        } else if (strcmp(x87_mode_env, "fast") == 0) {
+            x87_mode = ENGINE_X87_MODE_FAST;
+            x87_mode_name = "fast";
+        }
+    }
     EngineConfig config = {
         .ram_bytes = ms->ram_size,
         .ram_host = memory_region_get_ram_ptr(ms->ram),
@@ -1600,6 +1612,7 @@ static bool hvdbt_create(CPUState *cs)
         .tso = true,
         .tzcnt_lzcnt = (env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_BMI1) && (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_ABM),
         .hybrid = true,
+        .x87_mode = x87_mode,
     };
     EngineMachineOps ops;
     hvdbt_set_ops(&ops, cs);
@@ -1639,7 +1652,8 @@ static bool hvdbt_create(CPUState *cs)
         QemuThread watchdog;
         qemu_thread_create(&watchdog, "hvdbt-watchdog", hvdbt_watchdog, cs, QEMU_THREAD_DETACHED);
     }
-    info_report("hvdbt: the engine takes over at rip 0x%" PRIx64 ", cr3 0x%" PRIx64, (uint64_t)env->eip, (uint64_t)env->cr[3]);
+    info_report("hvdbt: the engine takes over at rip 0x%" PRIx64 ", cr3 0x%" PRIx64 ", x87=%s",
+                (uint64_t)env->eip, (uint64_t)env->cr[3], x87_mode_name);
     return true;
 }
 

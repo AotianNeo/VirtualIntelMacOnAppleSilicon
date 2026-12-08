@@ -428,7 +428,7 @@ static void emit_x87_store_normal(const Insn *in, bool is64, bool pop) {
     if (is64) {
         // S0 already holds exact IEEE double
         ldst(0, 8, S0, (Addr){.base = AD});
-    } else if (tr_hybrid) {
+    } else if (tr_x87_mode >= X87_MODE_BALANCED) {
         E(0x1E624000u | (u32)V_S0 << 5 | (u32)V_S0); // fcvt s24, d24
         E(0x1E260000u | (u32)V_S0 << 5 | (u32)S0); // fmov w0, s24
         ubfx(0, S4, S0, 23, 8);
@@ -534,7 +534,7 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
     logic_reg(1, 0, 0, S1, S1, S5);
     slow[nslow++] = tr_cc; cbz(1, 1, S1, 0);
     ldst(1, 2, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
-    movimm(S5, tr_hybrid ? 0x0E3F : 0x0F3F);
+    movimm(S5, tr_x87_mode >= X87_MODE_BALANCED ? 0x0E3F : 0x0F3F);
     logic_reg(0, 0, 0, S4, S1, S5);
     movimm(S5, 0x023F);
     logic_reg(0, 2, 0, S4, S4, S5);
@@ -607,7 +607,7 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
     }
 
     // Now V_S0 = a, V_S1 = b, S2 = dst physical slot (and if pop, AD = old top physical slot)
-    if (!tr_hybrid)
+    if (tr_x87_mode == X87_MODE_ACCURATE)
         E(0xD51B443Fu); // msr fpsr, xzr
     u32 rn = (op == 5 || op == 7) ? (u32)V_S1 : (u32)V_S0;
     u32 rm_v = (op == 5 || op == 7) ? (u32)V_S0 : (u32)V_S1;
@@ -619,7 +619,7 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
         E(0x1E603800u | rm_v << 16 | rn << 5 | (u32)V_S0); // fsub d24, rn, rm
     else
         E(0x1E601800u | rm_v << 16 | rn << 5 | (u32)V_S0); // fdiv d24, rn, rm
-    if (!tr_hybrid) {
+    if (tr_x87_mode == X87_MODE_ACCURATE) {
         E(0xD53B4420u | S5); // mrs x5, fpsr
         movimm(S4, 0x0F); // IOC | DZC | OFC | UFC
         logic_reg(0, 0, 0, S4, S5, S4);
@@ -829,7 +829,7 @@ static void emit_x87_fsqrt(const Insn *in) {
     logic_reg(1, 0, 0, S1, S1, S5);
     slow[nslow++] = tr_cc; cbz(1, 1, S1, 0);
     ldst(1, 2, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
-    movimm(S5, tr_hybrid ? 0x0E3F : 0x0F3F);
+    movimm(S5, tr_x87_mode >= X87_MODE_BALANCED ? 0x0E3F : 0x0F3F);
     logic_reg(0, 0, 0, S4, S1, S5);
     movimm(S5, 0x023F);
     logic_reg(0, 2, 0, S4, S4, S5);
@@ -850,10 +850,10 @@ static void emit_x87_fsqrt(const Insn *in) {
     slow[nslow++] = tr_cc; tbz(1, S1, 15, 0); // negative (incl. -0.0) -> slow
     emit_f80_to_d(V_S0, S0, S1, slow, &nslow);
 
-    if (!tr_hybrid)
+    if (tr_x87_mode == X87_MODE_ACCURATE)
         E(0xD51B443Fu); // msr fpsr, xzr
     E(0x1E61C000u | (u32)V_S0 << 5 | (u32)V_S0); // fsqrt d24, d24
-    if (!tr_hybrid) {
+    if (tr_x87_mode == X87_MODE_ACCURATE) {
         E(0xD53B4420u | S5); // mrs x5, fpsr
         movimm(S4, 0x0F);
         logic_reg(0, 0, 0, S4, S5, S4);
@@ -957,6 +957,40 @@ void emit_x87(const Insn *in) {
             emit_x87_stub_call(in, STUB_OFF_X87_FRNDINT, false, 0);
             return;
         }
+        if ((tr_x87_stubs_mask & 0x200000u) && in->sub == 5 && ((in->opc >> 3) & 7) == 0) { // ffree st(i)
+            emit_x87_stub_call(in, STUB_OFF_X87_MISC, true, (in->opc & 7u) << 3);
+            return;
+        }
+        if ((tr_x87_stubs_mask & 0x200000u) && in->sub == 1 && in->opc == 0xE4) { // ftst
+            emit_x87_stub_call(in, STUB_OFF_X87_MISC, true, 1u);
+            return;
+        }
+        if (tr_x87_mode >= X87_MODE_BALANCED && (tr_x87_stubs_mask & 0x200000u) && in->sub == 1 && in->opc >= 0xE9 && in->opc <= 0xED) { // fld* constants
+            emit_x87_stub_call(in, STUB_OFF_X87_MISC, true, (u32)(in->opc - 0xE9) + 2u);
+            return;
+        }
+        if (tr_x87_mode >= X87_MODE_BALANCED && (tr_x87_stubs_mask & 0x400000u) && in->sub == 1) {
+            u64 off = 0;
+            switch (in->opc) {
+                case 0xF0: off = STUB_OFF_X87_F2XM1; break;
+                case 0xF1: off = STUB_OFF_X87_FYL2X; break;
+                case 0xF2: off = STUB_OFF_X87_FPTAN; break;
+                case 0xF3: off = STUB_OFF_X87_FPATAN; break;
+                case 0xF9: off = STUB_OFF_X87_FYL2XP1; break;
+                case 0xFB: off = STUB_OFF_X87_FSINCOS; break;
+                case 0xFE: off = STUB_OFF_X87_FSIN; break;
+                case 0xFF: off = STUB_OFF_X87_FCOS; break;
+                default: break;
+            }
+            if (off) {
+                emit_x87_stub_call(in, off, true, 0);
+                return;
+            }
+        }
+        if ((tr_x87_stubs_mask & 0x80000u) && (in->sub == 3 || in->sub == 7) && (((in->opc >> 3) & 7) == 5 || ((in->opc >> 3) & 7) == 6)) { // fcomi/fucomi/fcomip/fucomip
+            emit_x87_stub_call(in, STUB_OFF_X87_FCOMI, true, (in->sub == 7 ? 1u : 0u) | ((in->opc & 7u) << 2));
+            return;
+        }
         if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_reg_simple(in))
             return;
         if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_compare(in, false, false))
@@ -1032,6 +1066,29 @@ void emit_x87(const Insn *in) {
         ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
         return;
     }
+    if (in->sub == 7 && (reg == 1 || reg == 2 || reg == 3) && (tr_x87_stubs_mask & 0x40000u)) { // fisttp/fist/fistp m16
+        u32 arg = 4u | (reg != 2 ? 1u : 0u) | (reg == 1 ? 2u : 0u);
+        emit_x87_stub_call(in, STUB_OFF_X87_FIST32, true, arg);
+        ldst(0, 2, S0, a);
+        ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+        return;
+    }
+    if (((in->sub == 7 && reg == 7) || (in->sub == 5 && reg == 1)) && (tr_x87_stubs_mask & 0x40000u)) { // fistp/fisttp m64
+        u32 arg = 1u | (in->sub == 5 ? 2u : 0u);
+        emit_x87_stub_call(in, STUB_OFF_X87_FIST64, true, arg);
+        ldst(0, 8, S0, a);
+        ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+        return;
+    }
+    if (in->sub == 7 && (reg == 0 || reg == 5) && (tr_x87_stubs_mask & 0x100000u)) { // fild m16/m64
+        emit_x87_stub_call(in, STUB_OFF_X87_FILD_EX, true, reg == 5 ? 1u : 0u);
+        return;
+    }
+    if (in->sub == 5 && reg == 7 && (tr_x87_stubs_mask & 0x400u)) { // fnstsw m16 (DD /7)
+        emit_x87_stub_call(in, STUB_OFF_X87_FNSTSW, false, 0);
+        ldst(0, 2, S0, a);
+        return;
+    }
     if (in->sub == 1 && reg == 5 && (tr_x87_stubs_mask & 0x2000u)) { // fldcw m16
         emit_x87_stub_call(in, STUB_OFF_X87_FLDCW, false, 0);
         return;
@@ -1089,17 +1146,21 @@ static inline void v_fcmp_d(int dn, int dm) { E(0x1E602000u | (u32)dm << 16 | (u
 enum {
     TK_NONE = 0,
     TK_NOP,
+    TK_INT,
     TK_FLD_M32,
     TK_FLD_M64,
     TK_FILD_M32,
+    TK_FILD_M16,
     TK_FLDZ,
     TK_FLD1,
+    TK_FLDCST,
     TK_FLD_ST,
     TK_FXCH,
     TK_FCHS,
     TK_FABS,
     TK_FSQRT,
     TK_FST_ST,
+    TK_FFREE,
     TK_ARITH_MEM,
     TK_ARITH_REG,
     TK_CMP_MEM,
@@ -1107,19 +1168,135 @@ enum {
     TK_STORE_MEM,
     TK_FNSTSW_AX,
     TK_FCOMI,
+    TK_TRANS,
 };
 
 typedef struct {
     u8 kind;
     u8 rm;
     u8 arith_op;
+    u8 int_sz;
+    u8 cst_idx;
+    u8 trans_op;
     bool mem64;
     bool dst_is_rm;
     bool pop;
     u8 pop_count;
-    bool ordered_cmp; // unused flag placeholder
     bool cmp_ftst;
+    bool cmp_ordered;
+    bool int_mem_load;
+    bool int_writes_flags;
 } TurboOp;
+
+static bool classify_turbo_int(const Insn *in, u8 live_after, TurboOp *out,
+                               u32 *in_mask_out, u8 *dst_gpr_out, bool *full_write_out) {
+    u32 in_mask = 0;
+    u8 dst_gpr = 0;
+    bool full_write = false;
+    bool mem_load = false;
+    bool writes_flags = false;
+
+    u32 mem_regs = 0;
+    if (!in->rm_reg && !in->riprel) {
+        if (!in->no_base)
+            mem_regs |= 1u << in->base;
+        if (!in->no_index)
+            mem_regs |= 1u << in->index;
+    }
+
+    switch (in->op) {
+        case OP_LEA:
+            in_mask = mem_regs;
+            dst_gpr = in->reg;
+            full_write = (in->sz >= 4);
+            break;
+        case OP_MOV:
+            if (!in->rm_reg && !in->to_reg)
+                return false; // memory store
+            if (in->has_imm) {
+                u8 rd = in->to_reg ? in->reg : in->rm;
+                bool hi = in->to_reg ? in->high_reg : in->high_rm;
+                dst_gpr = (in->sz == 1 && hi) ? (u8)(rd - 4) : rd;
+                full_write = (in->sz >= 4);
+            } else if (in->rm_reg) {
+                u8 src = in->to_reg ? in->rm : in->reg;
+                bool shi = in->to_reg ? in->high_rm : in->high_reg;
+                u8 rd = in->to_reg ? in->reg : in->rm;
+                bool dhi = in->to_reg ? in->high_reg : in->high_rm;
+                in_mask = 1u << ((in->sz == 1 && shi) ? (src - 4) : src);
+                dst_gpr = (in->sz == 1 && dhi) ? (u8)(rd - 4) : rd;
+                full_write = (in->sz >= 4);
+            } else {
+                in_mask = mem_regs;
+                mem_load = true;
+                dst_gpr = (in->sz == 1 && in->high_reg) ? (u8)(in->reg - 4) : in->reg;
+                full_write = (in->sz >= 4);
+            }
+            break;
+        case OP_MOVZX:
+        case OP_MOVSX:
+            dst_gpr = in->reg;
+            full_write = (in->sz >= 4);
+            if (in->rm_reg) {
+                u8 src = (in->srcsz == 1 && in->high_rm) ? (u8)(in->rm - 4) : in->rm;
+                in_mask = 1u << src;
+            } else {
+                in_mask = mem_regs;
+                mem_load = true;
+            }
+            break;
+        case OP_ALU:
+            if (in->lock || in->sz < 4 || (!in->rm_reg && !in->to_reg))
+                return false;
+            if (in->sub != ALU_ADD && in->sub != ALU_SUB && in->sub != ALU_AND &&
+                in->sub != ALU_OR && in->sub != ALU_XOR)
+                return false;
+            dst_gpr = in->to_reg ? in->reg : in->rm;
+            full_write = true;
+            writes_flags = (live_after != 0);
+            if (in->sub == ALU_XOR && in->rm_reg && in->reg == in->rm) {
+                in_mask = 0;
+            } else {
+                in_mask = 1u << dst_gpr;
+                if (!in->rm_reg) {
+                    in_mask |= mem_regs;
+                    mem_load = true;
+                } else if (!in->has_imm) {
+                    u8 src = in->to_reg ? in->rm : in->reg;
+                    in_mask |= 1u << src;
+                }
+            }
+            break;
+        case OP_INCDEC:
+            if (in->lock || !in->rm_reg || in->sz < 4 || live_after != 0)
+                return false;
+            dst_gpr = in->rm;
+            in_mask = 1u << dst_gpr;
+            full_write = true;
+            break;
+        case OP_SHIFT:
+            if (!in->rm_reg || in->sz < 4 || live_after != 0)
+                return false;
+            if (in->sub != SH_SHL && in->sub != SH_SAL && in->sub != SH_SHR && in->sub != SH_SAR)
+                return false;
+            dst_gpr = in->rm;
+            in_mask = 1u << dst_gpr;
+            if (in->by_cl)
+                in_mask |= 1u << 1; // rcx/cl
+            full_write = true;
+            break;
+        default:
+            return false;
+    }
+
+    out->kind = TK_INT;
+    out->int_mem_load = mem_load;
+    out->int_writes_flags = writes_flags;
+    *in_mask_out = in_mask;
+    *dst_gpr_out = dst_gpr;
+    *full_write_out = full_write;
+    return true;
+}
 
 static TurboOp classify_turbo_x87(const Insn *in) {
     TurboOp t = {0};
@@ -1134,16 +1311,20 @@ static TurboOp classify_turbo_x87(const Insn *in) {
         if (esc == 1 && reg == 0) { t.kind = TK_FLD_M32; return t; }
         if (esc == 5 && reg == 0) { t.kind = TK_FLD_M64; return t; }
         if (esc == 3 && reg == 0) { t.kind = TK_FILD_M32; return t; }
-        if ((esc == 0 || esc == 4) && reg != 2 && reg != 3) {
+        if (esc == 7 && reg == 0) { t.kind = TK_FILD_M16; return t; }
+        if ((esc == 0 || esc == 4 || esc == 2 || esc == 6) && reg != 2 && reg != 3) {
             t.kind = TK_ARITH_MEM;
             t.mem64 = (esc == 4);
+            t.int_sz = (esc == 2) ? 4 : (esc == 6) ? 2 : 0;
             t.arith_op = (u8)reg;
             return t;
         }
-        if ((esc == 0 || esc == 4) && (reg == 2 || reg == 3)) {
+        if ((esc == 0 || esc == 4 || esc == 2 || esc == 6) && (reg == 2 || reg == 3)) {
             t.kind = TK_CMP_MEM;
             t.mem64 = (esc == 4);
+            t.int_sz = (esc == 2) ? 4 : (esc == 6) ? 2 : 0;
             t.pop_count = (u8)(reg == 3 ? 1 : 0);
+            t.cmp_ordered = true;
             return t;
         }
         if ((esc == 1 || esc == 5) && (reg == 2 || reg == 3)) {
@@ -1159,10 +1340,35 @@ static TurboOp classify_turbo_x87(const Insn *in) {
     if (esc == 1 && reg == 1) { t.kind = TK_FXCH; t.rm = (u8)rm; return t; }
     if (esc == 1 && m == 0xE0) { t.kind = TK_FCHS; return t; }
     if (esc == 1 && m == 0xE1) { t.kind = TK_FABS; return t; }
-    if (esc == 1 && m == 0xE4) { t.kind = TK_CMP_REG; t.cmp_ftst = true; return t; }
+    if (esc == 1 && m == 0xE4) { t.kind = TK_CMP_REG; t.cmp_ftst = true; t.cmp_ordered = true; return t; }
     if (esc == 1 && m == 0xE8) { t.kind = TK_FLD1; return t; }
     if (esc == 1 && m == 0xEE) { t.kind = TK_FLDZ; return t; }
+    if (tr_x87_mode >= X87_MODE_BALANCED && esc == 1 && m >= 0xE9 && m <= 0xED) {
+        t.kind = TK_FLDCST;
+        t.cst_idx = (u8)(m - 0xE9);
+        return t;
+    }
+    if (tr_x87_mode >= X87_MODE_BALANCED && (tr_x87_stubs_mask & 0x400000u) && esc == 1) {
+        int top = -1;
+        switch (m) {
+            case 0xFE: top = 0; break; // fsin
+            case 0xFF: top = 1; break; // fcos
+            case 0xFB: top = 2; break; // fsincos
+            case 0xF2: top = 3; break; // fptan
+            case 0xF3: top = 4; break; // fpatan
+            case 0xF0: top = 5; break; // f2xm1
+            case 0xF1: top = 6; break; // fyl2x
+            case 0xF9: top = 7; break; // fyl2xp1
+            default: break;
+        }
+        if (top >= 0) {
+            t.kind = TK_TRANS;
+            t.trans_op = (u8)top;
+            return t;
+        }
+    }
     if (esc == 1 && m == 0xFA) { t.kind = TK_FSQRT; return t; }
+    if (esc == 5 && reg == 0) { t.kind = TK_FFREE; t.rm = (u8)rm; return t; }
     if (esc == 5 && (reg == 2 || reg == 3)) {
         t.kind = TK_FST_ST;
         t.rm = (u8)rm;
@@ -1173,6 +1379,7 @@ static TurboOp classify_turbo_x87(const Insn *in) {
         t.kind = TK_CMP_REG;
         t.rm = (u8)rm;
         t.pop_count = (u8)(reg == 3 ? 1 : 0);
+        t.cmp_ordered = true;
         return t;
     }
     if (esc == 5 && (reg == 4 || reg == 5)) {
@@ -1185,6 +1392,7 @@ static TurboOp classify_turbo_x87(const Insn *in) {
         t.kind = TK_CMP_REG;
         t.rm = 1;
         t.pop_count = 2;
+        t.cmp_ordered = true;
         return t;
     }
     if (esc == 2 && m == 0xE9) {
@@ -1216,7 +1424,12 @@ static TurboOp classify_turbo_x87(const Insn *in) {
 }
 
 static bool turbo_is_terminal(u8 kind) {
-    return kind == TK_STORE_MEM || kind == TK_FNSTSW_AX || kind == TK_FCOMI;
+    return kind == TK_FNSTSW_AX;
+}
+
+static bool turbo_touches_mem(u8 kind) {
+    return kind == TK_FLD_M32 || kind == TK_FLD_M64 || kind == TK_FILD_M32 || kind == TK_FILD_M16 ||
+           kind == TK_ARITH_MEM || kind == TK_CMP_MEM || kind == TK_STORE_MEM;
 }
 
 static void emit_slot_d_addr(int reg_phys, int k) {
@@ -1229,63 +1442,306 @@ static void emit_slot_d_addr(int reg_phys, int k) {
     }
 }
 
-static void emit_turbo_fcom_flags(int da, int db) {
-    // Clear C3 (bit 30), C2 (bit 26), C1 (bit 25), C0 (bit 24) in w23 without modifying NZCV.
-    movimm(S0, 0x47000000u);
-    logic_reg(0, 0, 1, S3, S3, S0);
+static void emit_turbo_fcom_flags(int da, int db, bool cmp_ordered) {
+    // Branchlessly set C3 (bit 30), C2 (bit 26), C1=0 (bit 25), C0 (bit 24) in w23 without touching NZCV or S5.
+    // Use only V_S0 (d24) as scratch so db (which may be V_S1 = d25 for TK_CMP_MEM/ftst) is preserved across all 3 compares.
     E(0x5E60E400u | (u32)db << 16 | (u32)da << 5 | (u32)V_S0); // fcmeq d24, da, db
-    E(0x9E660000u | (u32)V_S0 << 5 | (u32)S0); // fmov x16, d24
-    u32 *not_eq = tr_cc; cbz(0, 1, S0, 0);
-    movimm(S0, 1u << 30); // C3 = 1
-    logic_reg(0, 1, 0, S3, S3, S0);
-    u32 *cmp_done = tr_cc; b_rel(0);
-
-    *not_eq |= (u32)(tr_cc - not_eq) << 5;
+    E(0x9E660000u | (u32)V_S0 << 5 | (u32)S0);                 // fmov x16, d24 (eq)
     E(0x7EE0E400u | (u32)da << 16 | (u32)db << 5 | (u32)V_S0); // fcmgt d24, db, da (a < b)
-    E(0x9E660000u | (u32)V_S0 << 5 | (u32)S0);
-    u32 *not_lt = tr_cc; cbz(0, 1, S0, 0);
-    movimm(S0, 1u << 24); // C0 = 1
-    logic_reg(0, 1, 0, S3, S3, S0);
-    u32 *cmp_done2 = tr_cc; b_rel(0);
-
-    *not_lt |= (u32)(tr_cc - not_lt) << 5;
+    E(0x9E660000u | (u32)V_S0 << 5 | (u32)S1);                 // fmov x17, d24 (lt)
     E(0x7EE0E400u | (u32)db << 16 | (u32)da << 5 | (u32)V_S0); // fcmgt d24, da, db (a > b)
-    E(0x9E660000u | (u32)V_S0 << 5 | (u32)S0);
-    u32 *is_gt = tr_cc; cbz(1, 1, S0, 0);
-    movimm(S0, 0x45000000u); // Unordered: C3 | C2 | C0
-    logic_reg(0, 1, 0, S3, S3, S0);
-
-    *is_gt |= (u32)(tr_cc - is_gt) << 5;
-    *cmp_done |= (u32)(tr_cc - cmp_done);
-    *cmp_done2 |= (u32)(tr_cc - cmp_done2);
+    E(0x9E660000u | (u32)V_S0 << 5 | (u32)S4);                 // fmov x24, d24 (gt)
+    logic_reg(0, 1, 0, S1, S1, S4);                            // w17 = lt | gt
+    logic_reg(0, 1, 0, S0, S0, S4);                            // w16 = eq | gt
+    logic_reg(0, 1, 0, S4, S1, S0);                            // w24 = eq | lt | gt
+    logic_reg(0, 1, 1, S1, XZR, S1);                           // C3 = !(lt | gt) = eq | unord
+    logic_reg(0, 1, 1, S0, XZR, S0);                           // C0 = !(eq | gt) = lt | unord
+    logic_reg(0, 1, 1, S4, XZR, S4);                           // C2 = !(eq | lt | gt) = unord
+    bfi(0, S3, S1, 30, 1);
+    bfi(0, S3, S4, 26, 1);
+    bfi(0, S3, XZR, 25, 1);
+    bfi(0, S3, S0, 24, 1);
+    if (cmp_ordered) {
+        ubfx(0, S1, S4, 0, 1);
+        logic_sh(0, 1, 0, S3, S3, S1, 0, 16); // sticky FSW.IE on unordered (NaN)
+    }
 }
 
-int emit_x87_turbo_region(const Insn *list, int start_idx, int count) {
+// Compute 4-bit FP outcome mask (bit 0=GT, bit 1=LT, bit 2=EQ, bit 3=UN) and ARM64 fcmp cond.
+// Returns true iff the sequence is a valid non-degenerate fcom+fnstsw+(test ah|sahf)+jcc fusion.
+static bool match_x87_cmp_jcc_tail(const Insn *in_mid, const Insn *in_jcc,
+                                     bool *is_sahf_out, u8 *mask_out, int *arm_cc_out) {
+    if (in_jcc->op != OP_JCC)
+        return false;
+    bool is_sahf = false;
+    u8 mask = 0;
+    u8 cc = in_jcc->cc;
+    if (in_mid->op == OP_SAHF) {
+        if (cc != 2 && cc != 3 && cc != 4 && cc != 5 && cc != 6 && cc != 7 && cc != 10 && cc != 11)
+            return false;
+        is_sahf = true;
+    } else if (in_mid->op == OP_ALU && in_mid->sub == ALU_TEST && in_mid->rm_reg &&
+               in_mid->sz == 1 && in_mid->rm == 4 && in_mid->high_rm && in_mid->has_imm) {
+        mask = (u8)in_mid->imm;
+        if ((mask & ~0x47u) != 0 || (mask & 0x45u) == 0)
+            return false;
+        if (cc != 4 && cc != 5 && cc != 10 && cc != 11)
+            return false;
+    } else {
+        return false;
+    }
+
+    static const u8 fsw_outcomes[4] = {0x00u, 0x01u, 0x40u, 0x45u}; // GT, LT, EQ, UN
+    u8 fp_mask = 0;
+    for (int k = 0; k < 4; k++) {
+        u8 v = fsw_outcomes[k];
+        bool taken = false;
+        if (is_sahf) {
+            bool c0 = (v & 1u) != 0;
+            bool c2 = (v & 4u) != 0;
+            bool c3 = (v & 0x40u) != 0;
+            switch (cc) {
+                case 2: taken = c0; break;
+                case 3: taken = !c0; break;
+                case 4: taken = c3; break;
+                case 5: taken = !c3; break;
+                case 6: taken = c0 || c3; break;
+                case 7: taken = !c0 && !c3; break;
+                case 10: taken = c2; break;
+                case 11: taken = !c2; break;
+            }
+        } else {
+            u8 r = v & mask;
+            bool zf = (r == 0);
+            bool pf = (__builtin_popcount((unsigned)r) & 1) == 0;
+            switch (cc) {
+                case 4: taken = zf; break;
+                case 5: taken = !zf; break;
+                case 10: taken = pf; break;
+                case 11: taken = !pf; break;
+            }
+        }
+        if (taken)
+            fp_mask |= (u8)(1u << k);
+    }
+    if (fp_mask == 0 || fp_mask == 0xF)
+        return false;
+
+    static const signed char fp_to_arm[16] = {
+        -1, 12, 4, -2, 0, 10, 9, 7, 6, 8, 11, 1, -3, 5, 13, -1
+    };
+    int arm_cc = fp_to_arm[fp_mask];
+    if (arm_cc == -1)
+        return false;
+
+    *is_sahf_out = is_sahf;
+    *mask_out = mask;
+    *arm_cc_out = arm_cc;
+    return true;
+}
+
+// A5: Macro-fuse `fldcw [mem1]; fist/fistp [mem2]; fldcw [mem3]` when `mem1` sets RC=3 (truncate)
+// with all exceptions masked and `mem3` restores the unchanged `c->fcw` without overlapping `mem2`.
+int emit_x87_fldcw_fist_bracket(const Insn *list, int start_idx, int count) {
+    if (start_idx + 2 >= count || !tr_can_add_pending())
+        return 0;
+    const Insn *in1 = &list[start_idx];
+    const Insn *in2 = &list[start_idx + 1];
+    const Insn *in3 = &list[start_idx + 2];
+    if (in1->op != OP_X87 || in1->rm_reg || in1->sub != 1 || ((in1->opc >> 3) & 7) != 5)
+        return 0;
+    if (in3->op != OP_X87 || in3->rm_reg || in3->sub != 1 || ((in3->opc >> 3) & 7) != 5)
+        return 0;
+    if (in2->op != OP_X87 || in2->rm_reg)
+        return 0;
+    int reg2 = (in2->opc >> 3) & 7;
+    int store_sz = 0;
+    bool pop = false;
+    u32 max_exp = 0;
+    if (in2->sub == 3 && (reg2 == 2 || reg2 == 3)) {
+        store_sz = 4;
+        pop = (reg2 == 3);
+        max_exp = 0x41E;
+    } else if (in2->sub == 7 && (reg2 == 2 || reg2 == 3)) {
+        store_sz = 2;
+        pop = (reg2 == 3);
+        max_exp = 0x40E;
+    } else if (in2->sub == 7 && reg2 == 7) {
+        store_sz = 8;
+        pop = true;
+        max_exp = 0x43E;
+    } else {
+        return 0;
+    }
+
+    u32 *slow[10];
+    int nslow = 0;
+    // Guard CR0.EM/TS == 0, FSW.ES == 0, and current FCW all masked before touching any guest memory.
+    ldst(1, 4, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    slow[nslow++] = tr_cc;
+    tbz(0, S5, 8, 0);
+
+    // 1. Load cw1 and require all exceptions masked + RC == 3 (truncate).
+    int r1 = addr_reg(in1);
+    ldst(1, 2, S0, (Addr){.base = r1});
+    movimm(S4, 0x0C3F);
+    logic_reg(0, 0, 0, S0, S0, S4);
+    logic_reg(0, 2, 0, S0, S0, S4);
+    slow[nslow++] = tr_cc;
+    cbz(1, 0, S0, 0);
+
+    // 2. Check ST(0) non-empty and fp_d[top] valid, then check biased double exp < max_exp.
+    ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    ubfx(0, S2, S3, 0, 3);
+    emit_x87_check_tag(S2, false, slow, &nslow); // S1 = tag bit << 8
+    var_shift(0, 1, S0, S5, S2);
+    slow[nslow++] = tr_cc;
+    tbz(0, S0, 0, 0);
+    add_reg(1, 0, 0, S5, CTX, S2, 3);
+    ldst(1, 8, S0, (Addr){.base = S5, .imm = CTX_FP_D_OFFSET});
+    ubfx(1, S4, S0, 52, 11);
+    movimm(S5, max_exp);
+    add_reg(0, 1, 0, S4, S4, S5, 0);
+    slow[nslow++] = tr_cc;
+    tbz(0, S4, 31, 0);
+    E(0x9E670000u | (u32)S0 << 5 | (u32)V_S0); // fmov d24, x16
+
+    // 3. Load cw3 and verify cw3 == c->fcw. Keep addr3 in S1 (x17).
+    int r3 = addr_reg(in3);
+    if (r3 != S1)
+        mov_reg(1, S1, r3);
+    ldst(1, 2, S0, (Addr){.base = S1});
+    ldst(1, 2, S4, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
+    logic_reg(0, 2, 0, S0, S0, S4);
+    slow[nslow++] = tr_cc;
+    cbz(1, 0, S0, 0);
+
+    // 4. Compute addr2 into AD (x20) and verify [addr2, addr2 + store_sz) does not overlap [addr3, addr3 + 2).
+    int r2 = addr_reg(in2);
+    if (r2 != AD)
+        mov_reg(1, AD, r2);
+    add_reg(1, 1, 0, S4, S1, AD, 0);
+    add_imm(1, 0, 0, S4, S4, 1);
+    lsr_imm(1, S0, S4, 4);
+    u32 *no_ov = tr_cc;
+    cbz(1, 1, S0, 0);
+    add_imm(0, 1, 0, S4, S4, (u32)(store_sz + 1));
+    slow[nslow++] = tr_cc;
+    tbz(1, S4, 31, 0);
+    *no_ov |= (u32)(tr_cc - no_ov) << 5;
+
+    // 5. Convert with fcvtzs, compute PE (C1 is always 0 under RC=3), store mem2, then commit fp_top.
+    E(0x9E780000u | (u32)V_S0 << 5 | (u32)S0); // fcvtzs x16, d24
+    bfi(0, S3, XZR, 25, 1);                    // clear C1
+    E(0x9E620000u | (u32)S0 << 5 | (u32)V_S1); // scvtf d25, x16
+    E(0x5E60E400u | (u32)V_S0 << 16 | (u32)V_S1 << 5 | (u32)V_S2); // fcmeq d26, d25, d24
+    E(0x9E660000u | (u32)V_S2 << 5 | (u32)S4); // fmov x24, d26
+    u32 *exact = tr_cc;
+    cbz(1, 1, S4, 0);
+    movimm(S4, 1u << 21);
+    logic_reg(0, 1, 0, S3, S3, S4); // FE_PE
+    *exact |= (u32)(tr_cc - exact) << 5;
+
+    ldst(0, store_sz, S0, (Addr){.base = AD});
+    if (pop) {
+        movimm(S1, 1);
+        var_shift(0, 0, S1, S1, S2);
+        lsl_imm(0, S1, S1, 8);
+        logic_reg(0, 0, 1, S3, S3, S1);
+        add_imm(0, 0, 0, S2, S2, 1);
+        bfi(0, S3, S2, 0, 3);
+    }
+    ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+
+    u32 *done = tr_cc;
+    b_rel(0);
+    for (int i = 0; i < nslow; i++)
+        *slow[i] |= (u32)(tr_cc - slow[i]) << 5;
+    emit_x87(in1);
+    tr_add_pending(tr_cc, in1->next, SVC_DIRECT, 1);
+    b_rel(0);
+    *done |= (u32)(tr_cc - done);
+    return 3;
+}
+
+int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx, int count) {
     if (!tr_can_add_pending())
         return 0;
 
-    int max_end = start_idx + 32;
+    bool fast_mode = (tr_x87_mode == X87_MODE_FAST);
+    int limit = fast_mode ? 96 : 48;
+    int max_end = start_idx + limit;
     if (max_end > count)
         max_end = count;
+    int max_int_streak = fast_mode ? 8 : 6;
+    int max_int_total = fast_mode ? 24 : 12;
 
     int top_off = 0;
-    u32 sim_occ = 0, sim_emp = 0, need_occ = 0, need_emp = 0, read_entry = 0, written_occ = 0;
-    bool need_store32 = false;
+    u32 sim_occ = 0, sim_emp = 0, need_emp = 0, read_entry = 0, written_occ = 0;
+    bool need_store32 = false, need_hybrid_f64 = false, seen_mem_store = false, seen_mem_load = false, seen_flag_write = false;
+    bool seen_irreversible = false;
+    u32 gpr_live_in_read = 0, gpr_killed = 0, gpr_written = 0;
+    int int_streak = 0, int_total = 0, trans_count = 0;
     int x87_ops = 0;
     int last_x87_idx = -1;
 
-    TurboOp ops[32];
+    int last_cmp_idx = -1;
+    int fused_cmp_idx = -1, fused_jcc_idx = -1;
+    bool fused_is_sahf = false;
+    u8 fused_test_mask = 0;
+    int fused_arm_cc = -1;
+
+    TurboOp ops[96];
     for (int i = start_idx; i < max_end; i++) {
-        TurboOp t = classify_turbo_x87(&list[i]);
-        if (t.kind == TK_NONE)
-            break;
+        const Insn *in = &list[i];
+        TurboOp t = classify_turbo_x87(in);
+        if (t.kind == TK_NONE) {
+            u32 int_in = 0;
+            u8 int_dst = 0;
+            bool int_full = false;
+            if (int_streak >= max_int_streak || int_total >= max_int_total ||
+                !classify_turbo_int(in, live_after[i], &t, &int_in, &int_dst, &int_full))
+                break;
+            if ((seen_flag_write || seen_irreversible || (!fast_mode && seen_mem_store)) && t.int_mem_load)
+                break;
+            if (t.int_mem_load)
+                seen_mem_load = true;
+            gpr_live_in_read |= (int_in & ~gpr_killed);
+            bool irrev = (t.int_writes_flags && live_after[i] != 0) ||
+                         (gpr_live_in_read & (1u << int_dst)) != 0 ||
+                         (!((gpr_killed & (1u << int_dst)) != 0) &&
+                          ((int_in & (1u << int_dst)) != 0 || !int_full));
+            if (irrev) {
+                seen_irreversible = true;
+                if (t.int_writes_flags && live_after[i] != 0)
+                    seen_flag_write = true;
+            } else if (int_full) {
+                gpr_killed |= 1u << int_dst;
+            }
+            gpr_written |= 1u << int_dst;
+            last_cmp_idx = -1;
+            ops[i - start_idx] = t;
+            int_streak++;
+            int_total++;
+            continue;
+        }
         if (t.kind == TK_NOP) {
             ops[i - start_idx] = t;
             continue;
         }
+        if ((seen_flag_write || seen_irreversible) && turbo_touches_mem(t.kind))
+            break;
+        if (!fast_mode && seen_mem_store && turbo_touches_mem(t.kind)) {
+            if (seen_mem_load || t.kind != TK_STORE_MEM)
+                break;
+        }
+        if (t.kind == TK_TRANS) {
+            if (seen_mem_store || seen_irreversible || seen_flag_write || gpr_written != 0 || trans_count >= 8)
+                break;
+        }
 
         u32 next_occ = sim_occ, next_emp = sim_emp;
-        u32 next_need_occ = need_occ, next_need_emp = need_emp;
+        u32 next_need_emp = need_emp;
         u32 next_read = read_entry, next_written = written_occ;
         int next_top = top_off;
         bool next_s32 = need_store32;
@@ -1294,7 +1750,6 @@ int emit_x87_turbo_region(const Insn *list, int start_idx, int count) {
             int _s = (slot_expr) & 7; \
             if (next_emp & (1u << _s)) goto stop_scan; \
             if (!(next_occ & (1u << _s))) { \
-                next_need_occ |= 1u << _s; \
                 next_read |= 1u << _s; \
                 next_occ |= 1u << _s; \
             } \
@@ -1321,9 +1776,14 @@ int emit_x87_turbo_region(const Insn *list, int start_idx, int count) {
             case TK_FLD_M32:
             case TK_FLD_M64:
             case TK_FILD_M32:
+            case TK_FILD_M16:
             case TK_FLDZ:
             case TK_FLD1:
                 PUSH_ONE();
+                break;
+            case TK_FLDCST:
+                PUSH_ONE();
+                need_hybrid_f64 = true;
                 break;
             case TK_FLD_ST:
                 REQ_OCC(next_top + t.rm);
@@ -1350,6 +1810,12 @@ int emit_x87_turbo_region(const Insn *list, int start_idx, int count) {
                 if (t.pop)
                     POP_ONE();
                 break;
+            case TK_FFREE: {
+                int _sk = (next_top + t.rm) & 7;
+                next_occ &= ~(1u << _sk);
+                next_emp |= 1u << _sk;
+                break;
+            }
             case TK_ARITH_REG:
                 REQ_OCC(next_top);
                 REQ_OCC(next_top + t.rm);
@@ -1383,6 +1849,17 @@ int emit_x87_turbo_region(const Insn *list, int start_idx, int count) {
                 if (t.pop)
                     POP_ONE();
                 break;
+            case TK_TRANS:
+                REQ_OCC(next_top);
+                if (t.trans_op == 2 || t.trans_op == 3) {
+                    PUSH_ONE();
+                } else if (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7) {
+                    REQ_OCC(next_top + 1);
+                    POP_ONE();
+                }
+                need_hybrid_f64 = true;
+                trans_count++;
+                break;
         }
         #undef REQ_OCC
         #undef PUSH_ONE
@@ -1391,15 +1868,52 @@ int emit_x87_turbo_region(const Insn *list, int start_idx, int count) {
         top_off = next_top;
         sim_occ = next_occ;
         sim_emp = next_emp;
-        need_occ = next_need_occ;
         need_emp = next_need_emp;
         read_entry = next_read;
         written_occ = next_written;
         need_store32 = next_s32;
+        if (!in->rm_reg && !in->riprel) {
+            u32 mem_regs = 0;
+            if (!in->no_base)
+                mem_regs |= 1u << in->base;
+            if (!in->no_index)
+                mem_regs |= 1u << in->index;
+            gpr_live_in_read |= (mem_regs & ~gpr_killed);
+        }
         ops[i - start_idx] = t;
+        int_streak = 0;
         x87_ops++;
         last_x87_idx = i;
+        if (t.kind == TK_FLD_M32 || t.kind == TK_FLD_M64 || t.kind == TK_FILD_M32 ||
+            t.kind == TK_FILD_M16 || t.kind == TK_ARITH_MEM || t.kind == TK_CMP_MEM)
+            seen_mem_load = true;
+        if (t.kind == TK_STORE_MEM)
+            seen_mem_store = true;
+        if (t.kind == TK_FCOMI)
+            seen_flag_write = true;
 
+        if (t.kind == TK_CMP_MEM || t.kind == TK_CMP_REG) {
+            last_cmp_idx = i - start_idx;
+        } else if (turbo_touches_mem(t.kind) || t.kind == TK_FCOMI || t.kind == TK_TRANS) {
+            last_cmp_idx = -1;
+        }
+
+        if (t.kind == TK_FNSTSW_AX) {
+            if (last_cmp_idx >= 0 && i + 2 < count) {
+                bool sahf_flag = false;
+                u8 test_m = 0;
+                int acc = -1;
+                if (match_x87_cmp_jcc_tail(&list[i + 1], &list[i + 2], &sahf_flag, &test_m, &acc)) {
+                    fused_cmp_idx = last_cmp_idx;
+                    fused_jcc_idx = (i - start_idx) + 2;
+                    fused_is_sahf = sahf_flag;
+                    fused_test_mask = test_m;
+                    fused_arm_cc = acc;
+                    last_x87_idx = i + 2;
+                }
+            }
+            break;
+        }
         if (turbo_is_terminal(t.kind))
             break;
     }
@@ -1409,50 +1923,66 @@ stop_scan:
         return 0;
 
     int consumed = last_x87_idx - start_idx + 1;
+    int body_end = fused_jcc_idx >= 0 ? (fused_jcc_idx - 1) : consumed;
 
     // 1. Entry guard (never modifies NZCV; leaves x22=entry_top, w23=fp_top, w29=x87_fast).
-    u32 *slow_b[8];
+    u32 *slow_b[32];
     int nslow = 0;
     ldst(1, 4, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
-    slow_b[nslow++] = tr_cc;
-    tbz(0, S5, need_store32 ? 12 : 9, 0);
+    if (fast_mode) {
+        slow_b[nslow++] = tr_cc;
+        tbz(0, S5, 15, 0);
+    } else {
+        slow_b[nslow++] = tr_cc;
+        tbz(0, S5, need_store32 ? 12 : 9, 0);
+        if (need_hybrid_f64 && !need_store32) {
+            slow_b[nslow++] = tr_cc;
+            tbz(0, S5, 13, 0);
+        }
+    }
     ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     ubfx(0, S2, S3, 0, 3); // entry_top (0..7)
-    if (need_emp || need_occ) {
-        ubfx(0, S0, S3, 8, 8);
-        logic_sh(0, 1, 0, S0, S0, S0, 0, 8); // w16 |= w16 << 8
-        var_shift(0, 1, S0, S0, S2);        // lsr w16, w16, w22 -> bit k is entry occupied(k)
-        if (need_emp) {
-            movimm(S1, need_emp);
-            logic_reg(0, 0, 0, S1, S0, S1);
-            slow_b[nslow++] = tr_cc;
-            cbz(1, 0, S1, 0);
-        }
-        if (need_occ) {
-            movimm(S1, need_occ);
-            logic_reg(0, 0, 1, S1, S1, S0);
-            slow_b[nslow++] = tr_cc;
-            cbz(1, 0, S1, 0);
-        }
-    }
-    if (read_entry) {
-        movimm(S1, 0xFF);
-        logic_reg(0, 0, 0, S1, S5, S1);
-        logic_sh(0, 1, 0, S1, S1, S1, 0, 8);
-        var_shift(0, 1, S1, S1, S2); // bit k is fp_d valid for entry slot k
-        movimm(S4, read_entry);
-        logic_reg(0, 0, 1, S4, S4, S1);
-        slow_b[nslow++] = tr_cc;
-        cbz(1, 0, S4, 0);
-    }
 
-    // 2. Load entry slots into d16..d23.
-    for (int k = 0; k < 8; k++) {
-        if (!(read_entry & (1u << k)))
-            continue;
-        emit_slot_d_addr(S1, k);
-        v_ldst_d(true, 16 + k, S1, CTX_FP_D_OFFSET);
+    // 2. Load entry slots into d16..d23, specialized for TOP == 0.
+    bool need_top_pro = (read_entry != 0 || need_emp != 0);
+    u32 *top_nz_pro = NULL;
+    if (need_top_pro) {
+        top_nz_pro = tr_cc;
+        cbz(1, 0, S2, 0); // cbnz w22, L_top_nz_prologue
+        ubfx(0, S0, S3, 8, 8);
+        if (read_entry) {
+            int chk_reg = S0;
+            if (!fast_mode) {
+                logic_reg(0, 0, 0, S1, S0, S5);
+                chk_reg = S1;
+            }
+            if ((read_entry & (read_entry - 1)) == 0) {
+                slow_b[nslow++] = tr_cc;
+                tbz(0, chk_reg, __builtin_ctz(read_entry), 0);
+            } else {
+                movimm(S4, read_entry);
+                logic_reg(0, 0, 1, S4, S4, chk_reg);
+                slow_b[nslow++] = tr_cc;
+                cbz(1, 0, S4, 0);
+            }
+        }
+        if (need_emp) {
+            if ((need_emp & (need_emp - 1)) == 0) {
+                slow_b[nslow++] = tr_cc;
+                tbz(1, S0, __builtin_ctz(need_emp), 0);
+            } else {
+                movimm(S1, need_emp);
+                logic_reg(0, 0, 0, S1, S0, S1);
+                slow_b[nslow++] = tr_cc;
+                cbz(1, 0, S1, 0);
+            }
+        }
+        for (int k = 0; k < 8; k++) {
+            if (read_entry & (1u << k))
+                v_ldst_d(true, 16 + k, CTX, CTX_FP_D_OFFSET + (u32)(k * 8));
+        }
     }
+    u32 *body_start = tr_cc;
 
     // 3. Emit region body using virtual x87 register file d16..d23.
     u8 reg_of[8];
@@ -1460,13 +1990,17 @@ stop_scan:
         reg_of[k] = (u8)(16 + k);
     u32 dirty = 0;
     int emit_top = 0;
-    bool c1_dirty = false;
+    bool c1_dirty = false, wrote_fsw_cc = false;
 
-    for (int i = 0; i < consumed; i++) {
+    for (int i = 0; i < body_end; i++) {
         const Insn *in = &list[start_idx + i];
         TurboOp t = ops[i];
         if (t.kind == TK_NOP)
             continue;
+        if (t.kind == TK_INT) {
+            emit_int(in, live_after[start_idx + i]);
+            continue;
+        }
 
         switch (t.kind) {
             case TK_FLD_M32: {
@@ -1495,6 +2029,16 @@ stop_scan:
                 c1_dirty = true;
                 break;
             }
+            case TK_FILD_M16: {
+                int addr = addr_reg(in);
+                ldst(1, 2, S0, (Addr){.base = addr});
+                sbfx(0, S0, S0, 0, 16);
+                emit_top = (emit_top - 1) & 7;
+                v_scvtf_d_w(reg_of[emit_top], S0);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            }
             case TK_FLDZ:
                 emit_top = (emit_top - 1) & 7;
                 E(0x4F00E400u | reg_of[emit_top]); // movi v<dst>.16b, #0
@@ -1507,6 +2051,21 @@ stop_scan:
                 dirty |= 1u << emit_top;
                 c1_dirty = true;
                 break;
+            case TK_FLDCST: {
+                static const u64 cst_bits[5] = {
+                    0x400A934F0979A371ULL, // log2(10)
+                    0x3FF71547652B82FEULL, // log2(e)
+                    0x400921FB54442D18ULL, // pi
+                    0x3FD34413509F79FFULL, // log10(2)
+                    0x3FE62E42FEFA39EFULL, // ln(2)
+                };
+                movimm(S0, cst_bits[t.cst_idx]);
+                emit_top = (emit_top - 1) & 7;
+                E(0x9E670000u | (u32)S0 << 5 | (u32)reg_of[emit_top]); // fmov d<dst>, x16
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            }
             case TK_FLD_ST: {
                 int src_s = (emit_top + t.rm) & 7;
                 int dst_s = (emit_top - 1) & 7;
@@ -1551,9 +2110,17 @@ stop_scan:
                     emit_top = (emit_top + 1) & 7;
                 c1_dirty = true;
                 break;
+            case TK_FFREE:
+                c1_dirty = true;
+                break;
             case TK_ARITH_MEM: {
                 int addr = addr_reg(in);
-                if (t.mem64) {
+                if (t.int_sz) {
+                    ldst(1, t.int_sz, S0, (Addr){.base = addr});
+                    if (t.int_sz == 2)
+                        sbfx(0, S0, S0, 0, 16);
+                    v_scvtf_d_w(V_S1, S0);
+                } else if (t.mem64) {
                     v_ldst_d(true, V_S1, addr, 0);
                 } else {
                     v_ldst_s(true, V_S0, addr);
@@ -1588,16 +2155,43 @@ stop_scan:
             }
             case TK_CMP_MEM: {
                 int addr = addr_reg(in);
-                if (t.mem64) {
+                if (t.int_sz) {
+                    ldst(1, t.int_sz, S0, (Addr){.base = addr});
+                    if (t.int_sz == 2)
+                        sbfx(0, S0, S0, 0, 16);
+                    v_scvtf_d_w(V_S1, S0);
+                } else if (t.mem64) {
                     v_ldst_d(true, V_S1, addr, 0);
                 } else {
                     v_ldst_s(true, V_S0, addr);
                     v_fcvt_s_to_d(V_S1, V_S0);
                 }
-                emit_turbo_fcom_flags(reg_of[emit_top], V_S1);
+                if (i == fused_cmp_idx) {
+                    if (fused_is_sahf && (live_after[start_idx + fused_jcc_idx] & F_V))
+                        mrs_nzcv(S4);
+                    v_fcmp_d(reg_of[emit_top], V_S1);
+                    movimm(S0, 0x40);
+                    csel(0, S0, S0, XZR, 0);
+                    movimm(S1, 0x01);
+                    csel(0, S0, S1, S0, 4);
+                    movimm(S1, 0x45);
+                    csel(0, S0, S1, S0, 6);
+                    movimm(S1, 0x47000000u);
+                    logic_reg(0, 0, 1, S3, S3, S1);
+                    logic_sh(0, 1, 0, S3, S3, S0, 0, 24);
+                    if (t.cmp_ordered) {
+                        ubfx(0, S1, S0, 2, 1);
+                        logic_sh(0, 1, 0, S3, S3, S1, 0, 16);
+                    }
+                    if (!fused_is_sahf && live_after[start_idx + fused_jcc_idx] != 0)
+                        mov_reg(0, S4, S0);
+                } else {
+                    emit_turbo_fcom_flags(reg_of[emit_top], V_S1, t.cmp_ordered);
+                }
                 if (t.pop_count)
                     emit_top = (emit_top + t.pop_count) & 7;
                 c1_dirty = false;
+                wrote_fsw_cc = true;
                 break;
             }
             case TK_CMP_REG: {
@@ -1608,10 +2202,32 @@ stop_scan:
                 } else {
                     db = reg_of[(emit_top + t.rm) & 7];
                 }
-                emit_turbo_fcom_flags(reg_of[emit_top], db);
+                if (i == fused_cmp_idx) {
+                    if (fused_is_sahf && (live_after[start_idx + fused_jcc_idx] & F_V))
+                        mrs_nzcv(S4);
+                    v_fcmp_d(reg_of[emit_top], db);
+                    movimm(S0, 0x40);
+                    csel(0, S0, S0, XZR, 0);
+                    movimm(S1, 0x01);
+                    csel(0, S0, S1, S0, 4);
+                    movimm(S1, 0x45);
+                    csel(0, S0, S1, S0, 6);
+                    movimm(S1, 0x47000000u);
+                    logic_reg(0, 0, 1, S3, S3, S1);
+                    logic_sh(0, 1, 0, S3, S3, S0, 0, 24);
+                    if (t.cmp_ordered) {
+                        ubfx(0, S1, S0, 2, 1);
+                        logic_sh(0, 1, 0, S3, S3, S1, 0, 16);
+                    }
+                    if (!fused_is_sahf && live_after[start_idx + fused_jcc_idx] != 0)
+                        mov_reg(0, S4, S0);
+                } else {
+                    emit_turbo_fcom_flags(reg_of[emit_top], db, t.cmp_ordered);
+                }
                 if (t.pop_count)
                     emit_top = (emit_top + t.pop_count) & 7;
                 c1_dirty = false;
+                wrote_fsw_cc = true;
                 break;
             }
             case TK_STORE_MEM: {
@@ -1630,9 +2246,9 @@ stop_scan:
             }
             case TK_FNSTSW_AX: {
                 if (c1_dirty) {
-                    movimm(S0, 1u << 25);
-                    logic_reg(0, 0, 1, S3, S3, S0);
+                    bfi(0, S3, XZR, 25, 1);
                     c1_dirty = false;
+                    wrote_fsw_cc = true;
                 }
                 add_imm(0, 0, 0, S1, S2, (u32)emit_top);
                 ubfx(0, S1, S1, 0, 3);
@@ -1653,55 +2269,273 @@ stop_scan:
                 c1_dirty = true;
                 break;
             }
+            case TK_TRANS: {
+                static const u64 trans_stubs[8] = {
+                    STUB_OFF_X87_FSIN,
+                    STUB_OFF_X87_FCOS,
+                    STUB_OFF_X87_FSINCOS,
+                    STUB_OFF_X87_FPTAN,
+                    STUB_OFF_X87_FPATAN,
+                    STUB_OFF_X87_F2XM1,
+                    STUB_OFF_X87_FYL2X,
+                    STUB_OFF_X87_FYL2XP1,
+                };
+                v_fmov_d(V_S0, reg_of[emit_top]);
+                if (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7)
+                    v_fmov_d(V_S1, reg_of[(emit_top + 1) & 7]);
+                movimm(S1, 0x80);
+                bl_abs(STUB(PRIV_VA + OFF_STUBS + trans_stubs[t.trans_op]));
+                slow_b[nslow++] = tr_cc;
+                cbz(1, 0, S4, 0);
+                if (t.trans_op == 0 || t.trans_op == 1 || t.trans_op == 5) {
+                    v_fmov_d(reg_of[emit_top], V_S0);
+                    dirty |= 1u << emit_top;
+                } else if (t.trans_op == 2 || t.trans_op == 3) {
+                    v_fmov_d(reg_of[emit_top], V_S0);
+                    dirty |= 1u << emit_top;
+                    emit_top = (emit_top - 1) & 7;
+                    if (t.trans_op == 2)
+                        v_fmov_d(reg_of[emit_top], V_S1);
+                    else
+                        E(0x1E6E1000u | reg_of[emit_top]); // fmov d<dst>, #1.0
+                    dirty |= 1u << emit_top;
+                } else {
+                    emit_top = (emit_top + 1) & 7;
+                    v_fmov_d(reg_of[emit_top], V_S0);
+                    dirty |= 1u << emit_top;
+                }
+                c1_dirty = true;
+                if (t.trans_op <= 3) {
+                    bfi(0, S3, XZR, 26, 1); // clear C2
+                    wrote_fsw_cc = true;
+                }
+                break;
+            }
         }
     }
 
-    // 4. Commit live dirty fp_d[], x87_fast[7:0], and fp_top AFTER all possible faulting accesses.
+    // 4. Commit live dirty fp_d[], x87_fast[7:0], and fp_top AFTER all possible faulting accesses, specialized for TOP == 0.
     u32 live_out_dirty = sim_occ & dirty;
-    for (int k = 0; k < 8; k++) {
-        if (!(live_out_dirty & (1u << k)))
-            continue;
-        emit_slot_d_addr(S1, k);
-        v_ldst_d(false, reg_of[k], S1, CTX_FP_D_OFFSET);
-    }
-    if (live_out_dirty) {
-        movimm(S0, live_out_dirty | (live_out_dirty << 8));
-        var_shift(0, 0, S0, S0, S2);
-        ubfx(0, S0, S0, 8, 8);
-        ldst(1, 1, S1, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
-        logic_reg(0, 1, 0, S1, S1, S0);
-        ldst(0, 1, S1, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
-    }
-
-    u32 occ_set = (sim_occ & ~need_occ) | (written_occ & sim_occ);
+    u32 new_fp_d = live_out_dirty & ~read_entry;
+    u32 occ_set = (sim_occ & ~read_entry) | (written_occ & sim_occ);
     u32 occ_clr = sim_emp & ~need_emp;
-    if (occ_clr) {
-        movimm(S0, occ_clr | (occ_clr << 8));
-        var_shift(0, 0, S0, S0, S2);
-        ubfx(0, S0, S0, 8, 8);
-        logic_sh(0, 0, 1, S3, S3, S0, 0, 8); // bic w23, w23, w16, lsl #8
+    bool need_fp_top_write = (occ_clr || occ_set || top_off != 0 || c1_dirty || wrote_fsw_cc);
+    bool need_top_epi = (live_out_dirty || new_fp_d || occ_clr || occ_set || top_off != 0);
+    u32 *top_nz_epi = NULL;
+    if (need_top_epi) {
+        top_nz_epi = tr_cc;
+        cbz(1, 0, S2, 0); // cbnz w22, L_top_nz_epilogue
+        for (int k = 0; k < 8; k++) {
+            if (live_out_dirty & (1u << k))
+                v_ldst_d(false, reg_of[k], CTX, CTX_FP_D_OFFSET + (u32)(k * 8));
+        }
+        if (new_fp_d) {
+            u32 enc;
+            if (logimm(new_fp_d, 0, &enc)) {
+                E(0x32000000u | enc | (u32)S5 << 5 | (u32)S1);
+            } else {
+                movimm(S0, new_fp_d);
+                logic_reg(0, 1, 0, S1, S5, S0);
+            }
+            ldst(0, 1, S1, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+        }
+        if (occ_clr) {
+            u32 enc;
+            u32 clr_val = occ_clr << 8;
+            if (logimm((u64)(~clr_val), 0, &enc)) {
+                E(0x12000000u | enc | (u32)S3 << 5 | (u32)S3);
+            } else {
+                movimm(S0, clr_val);
+                logic_reg(0, 0, 1, S3, S3, S0);
+            }
+        }
+        if (occ_set) {
+            u32 enc;
+            u32 set_val = occ_set << 8;
+            if (logimm(set_val, 0, &enc)) {
+                E(0x32000000u | enc | (u32)S3 << 5 | (u32)S3);
+            } else {
+                movimm(S0, set_val);
+                logic_reg(0, 1, 0, S3, S3, S0);
+            }
+        }
+        if (top_off != 0)
+            add_imm(0, 0, 0, S3, S3, (u32)(top_off & 7));
+        if (c1_dirty)
+            bfi(0, S3, XZR, 25, 1);
+        if (need_fp_top_write)
+            ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    } else if (need_fp_top_write) {
+        if (c1_dirty)
+            bfi(0, S3, XZR, 25, 1);
+        ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     }
-    if (occ_set) {
-        movimm(S0, occ_set | (occ_set << 8));
-        var_shift(0, 0, S0, S0, S2);
-        ubfx(0, S0, S0, 8, 8);
-        logic_sh(0, 1, 0, S3, S3, S0, 0, 8); // orr w23, w23, w16, lsl #8
-    }
-    if (top_off != 0) {
-        add_imm(0, 0, 0, S0, S2, (u32)top_off);
-        ubfx(0, S0, S0, 0, 3);
-        movimm(S1, (1u << 25) | 7u);
-        logic_reg(0, 0, 1, S3, S3, S1);
-        logic_reg(0, 1, 0, S3, S3, S0);
-    } else if (c1_dirty) {
-        movimm(S0, 1u << 25);
-        logic_reg(0, 0, 1, S3, S3, S0);
-    }
-    ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    u32 *epi_done = tr_cc;
 
-    // 5. Slow-path tail for cold 80-bit values, #NM, non-default FCW, or stack underflow/overflow.
+    // 4b. A1 fused compare-and-branch exit. (Use S2 for predicate since _stub_sahf clobbers AD/S0/S1.)
+    if (fused_jcc_idx >= 0) {
+        const Insn *in_jcc = &list[start_idx + fused_jcc_idx];
+        u8 jcc_live = live_after[start_idx + fused_jcc_idx];
+        u32 *back = tr_internal_target(in_jcc->target, start_idx);
+        if (jcc_live == 0) {
+            if (fused_arm_cc >= 0) {
+                if (back) {
+                    b_cond(fused_arm_cc, (int)(back - tr_cc));
+                } else {
+                    tr_add_pending(tr_cc, in_jcc->target, SVC_JCC, 0);
+                    b_cond(fused_arm_cc, 0);
+                }
+            } else {
+                cset(S2, 0);
+                csinc(0, S2, S2, XZR, 7);
+                int branch_nz = (fused_arm_cc == -3) ? 1 : 0;
+                if (back) {
+                    cbz(branch_nz, 0, S2, (int)(back - tr_cc));
+                } else {
+                    tr_add_pending(tr_cc, in_jcc->target, SVC_JCC, 0);
+                    cbz(branch_nz, 0, S2, 0);
+                }
+            }
+        } else {
+            int branch_nz = 1;
+            if (fused_arm_cc >= 0) {
+                cset(S2, fused_arm_cc);
+            } else {
+                cset(S2, 0);
+                csinc(0, S2, S2, XZR, 7);
+                branch_nz = (fused_arm_cc == -3) ? 1 : 0;
+            }
+            if (!fused_is_sahf) {
+                movimm(S0, fused_test_mask);
+                logic_reg(0, 3, 0, S1, S4, S0);
+                cfinv();
+                if (jcc_live & F_P)
+                    mov_reg(0, R_PF, S1);
+                if (jcc_live & F_A)
+                    mov_reg(0, R_AF, S1);
+            } else {
+                if (jcc_live & F_V)
+                    msr_nzcv(S4);
+                ubfx(1, S0, 0, 8, 8);
+                bl_abs(STUB(tr_stub_sahf));
+            }
+            if (back) {
+                cbz(branch_nz, 0, S2, (int)(back - tr_cc));
+            } else {
+                tr_add_pending(tr_cc, in_jcc->target, SVC_JCC, 0);
+                cbz(branch_nz, 0, S2, 0);
+            }
+        }
+    }
+
+    // 5. Cold TOP != 0 helpers and slow-path tail.
     u32 *done = tr_cc;
     b_rel(0);
+
+    if (need_top_pro) {
+        *top_nz_pro |= (u32)(tr_cc - top_nz_pro) << 5;
+        ubfx(0, S0, S3, 8, 8); // tags[7:0], upper bits zeroed
+        if (fast_mode) {
+            logic_sh(0, 1, 0, S0, S0, S0, 0, 8);
+            var_shift(0, 1, S0, S0, S2); // bit k is occ(k)
+            if (read_entry) {
+                if ((read_entry & (read_entry - 1)) == 0) {
+                    slow_b[nslow++] = tr_cc;
+                    tbz(0, S0, __builtin_ctz(read_entry), 0);
+                } else {
+                    movimm(S4, read_entry);
+                    logic_reg(0, 0, 1, S4, S4, S0);
+                    slow_b[nslow++] = tr_cc;
+                    cbz(1, 0, S4, 0);
+                }
+            }
+            if (need_emp) {
+                if ((need_emp & (need_emp - 1)) == 0) {
+                    slow_b[nslow++] = tr_cc;
+                    tbz(1, S0, __builtin_ctz(need_emp), 0);
+                } else {
+                    movimm(S1, need_emp);
+                    logic_reg(0, 0, 0, S1, S0, S1);
+                    slow_b[nslow++] = tr_cc;
+                    cbz(1, 0, S1, 0);
+                }
+            }
+        } else {
+            if (read_entry) {
+                logic_reg(0, 0, 0, S1, S0, S5); // occ & fp_d_valid
+                logic_sh(0, 1, 0, S1, S1, S1, 0, 8);
+                var_shift(0, 1, S1, S1, S2); // bit k is occ(k) && fp_d_valid(k)
+                if ((read_entry & (read_entry - 1)) == 0) {
+                    slow_b[nslow++] = tr_cc;
+                    tbz(0, S1, __builtin_ctz(read_entry), 0);
+                } else {
+                    movimm(S4, read_entry);
+                    logic_reg(0, 0, 1, S4, S4, S1);
+                    slow_b[nslow++] = tr_cc;
+                    cbz(1, 0, S4, 0);
+                }
+            }
+            if (need_emp) {
+                logic_sh(0, 1, 0, S0, S0, S0, 0, 8);
+                var_shift(0, 1, S0, S0, S2); // bit k is occ(k)
+                if ((need_emp & (need_emp - 1)) == 0) {
+                    slow_b[nslow++] = tr_cc;
+                    tbz(1, S0, __builtin_ctz(need_emp), 0);
+                } else {
+                    movimm(S1, need_emp);
+                    logic_reg(0, 0, 0, S1, S0, S1);
+                    slow_b[nslow++] = tr_cc;
+                    cbz(1, 0, S1, 0);
+                }
+            }
+        }
+        for (int k = 0; k < 8; k++) {
+            if (!(read_entry & (1u << k)))
+                continue;
+            emit_slot_d_addr(S1, k);
+            v_ldst_d(true, 16 + k, S1, CTX_FP_D_OFFSET);
+        }
+        b_rel((int)(body_start - tr_cc));
+    }
+
+    if (need_top_epi) {
+        *top_nz_epi |= (u32)(tr_cc - top_nz_epi) << 5;
+        for (int k = 0; k < 8; k++) {
+            if (!(live_out_dirty & (1u << k)))
+                continue;
+            emit_slot_d_addr(S1, k);
+            v_ldst_d(false, reg_of[k], S1, CTX_FP_D_OFFSET);
+        }
+        if (new_fp_d) {
+            movimm(S0, new_fp_d | (new_fp_d << 8));
+            var_shift(0, 0, S0, S0, S2);
+            ubfx(0, S0, S0, 8, 8);
+            logic_reg(0, 1, 0, S1, S5, S0);
+            ldst(0, 1, S1, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+        }
+        if (occ_clr) {
+            movimm(S0, occ_clr | (occ_clr << 8));
+            var_shift(0, 0, S0, S0, S2);
+            ubfx(0, S0, S0, 8, 8);
+            logic_sh(0, 0, 1, S3, S3, S0, 0, 8);
+        }
+        if (occ_set) {
+            movimm(S0, occ_set | (occ_set << 8));
+            var_shift(0, 0, S0, S0, S2);
+            ubfx(0, S0, S0, 8, 8);
+            logic_sh(0, 1, 0, S3, S3, S0, 0, 8);
+        }
+        if (top_off != 0) {
+            add_imm(0, 0, 0, S0, S2, (u32)top_off);
+            bfi(0, S3, S0, 0, 3);
+        }
+        if (c1_dirty)
+            bfi(0, S3, XZR, 25, 1);
+        if (need_fp_top_write)
+            ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+        b_rel((int)(epi_done - tr_cc));
+    }
+
     for (int i = 0; i < nslow; i++)
         *slow_b[i] |= (u32)(tr_cc - slow_b[i]) << 5;
     emit_x87(&list[start_idx]);

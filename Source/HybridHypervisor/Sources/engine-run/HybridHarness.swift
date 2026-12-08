@@ -220,7 +220,7 @@ final class HybridHarness {
         ram = engine_test_shared_ram(total)
         var config = EngineConfig(
             ram_bytes: total, ram_host: ram, kernel_model: true, precise_flags: true, tso: true, tzcnt_lzcnt: false,
-            ram_below_4g: below, hybrid: true)
+            ram_below_4g: below, hybrid: true, x87_mode: 0)
         var ops = EngineMachineOps(
             opaque: nil,
             mmio_read: { _, gpa, _ in gpa &* 3 },

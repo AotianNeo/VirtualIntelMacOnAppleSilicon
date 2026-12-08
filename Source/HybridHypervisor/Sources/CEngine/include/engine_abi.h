@@ -180,8 +180,21 @@ typedef struct {
 #define STUB_OFF_X87_FWAIT      0x4300ULL
 #define STUB_OFF_X87_LDMXCSR    0x4380ULL
 #define STUB_OFF_X87_STMXCSR    0x4500ULL
-#define STUB_OFF_X87_END        0x5000ULL
-#define STUBS_RESERVED_BYTES    0x5000ULL
+#define STUB_OFF_X87_FIST64     0x4600ULL
+#define STUB_OFF_X87_FCOMI      0x4780ULL
+#define STUB_OFF_X87_FILD_EX    0x4980ULL
+#define STUB_OFF_X87_MISC       0x4AC0ULL
+#define STUB_OFF_X87_TRANS_CONSTS 0x4E00ULL
+#define STUB_OFF_X87_FSIN       0x5200ULL
+#define STUB_OFF_X87_FCOS       0x5600ULL
+#define STUB_OFF_X87_FSINCOS    0x5A00ULL
+#define STUB_OFF_X87_FPTAN      0x5E00ULL
+#define STUB_OFF_X87_FPATAN     0x6300ULL
+#define STUB_OFF_X87_F2XM1      0x6880ULL
+#define STUB_OFF_X87_FYL2X      0x6C80ULL
+#define STUB_OFF_X87_FYL2XP1    0x7200ULL
+#define STUB_OFF_X87_END        0x7700ULL
+#define STUBS_RESERVED_BYTES    0x8000ULL
 
 #define RSTACK_BYTES (8ULL << 10)
 #define RSTACK_SLOT (16ULL << 10)
@@ -354,9 +367,10 @@ typedef struct {
     uint64_t rs_top; // +296: reset value for R_RS in the current view
     uint64_t rflags_sys; // +304: every RFLAGS bit except CF PF AF ZF SF OF DF. Bit 1 always set
     // EL0 x87 fast-mode state: bits 0..7 = fp_d valid bitmask, bit 8 = masked_ok, bit 9 = f64_ok,
-    // bit 10 = store32_ok, bit 11 = cr0_ok. Append-safe within former rsvd_el0[0].
+    // bit 10 = store32_ok, bit 11 = cr0_ok, bit 12 = both, bit 13 = hybrid_f64, bit 14 = hybrid_load,
+    // bit 15 = fast_all_d (X87_MODE_FAST && f64_ok && all occupied slots valid in fp_d[]).
     uint32_t x87_fast;   // +312
-    uint32_t rsvd_el0_hi; // +316
+    uint32_t x87_mode;   // +316: X87_MODE_ACCURATE/BALANCED/FAST
     uint64_t rsvd_el0[2];
 
     // Host request block.
@@ -546,6 +560,7 @@ _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing p
 #define CTX_SHARED_PT_EPOCH_OFFSET 49160
 #define CTX_SHARED_PT_CACHE_OFFSET 49168
 #define CTX_X87_FAST_OFFSET 312
+#define CTX_X87_MODE_OFFSET 316
 #define CTX_CR0_OFFSET 416
 #define CTX_MM_OFFSET 4704
 #define CTX_FP_EXP_OFFSET 4768
@@ -565,6 +580,7 @@ _Static_assert((CTX_FP_D_OFFSET % 8) == 0 && CTX_FP_D_OFFSET + 7 * 8 <= 32760, "
 _Static_assert(__builtin_offsetof(EngineCtx, shared_pt_epoch) == CTX_SHARED_PT_EPOCH_OFFSET, "update CTX_SHARED_PT_EPOCH in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, shared_pt_cache) == CTX_SHARED_PT_CACHE_OFFSET, "update CTX_SHARED_PT_CACHE in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, x87_fast) == CTX_X87_FAST_OFFSET, "update CTX_X87_FAST in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, x87_mode) == CTX_X87_MODE_OFFSET, "update CTX_X87_MODE in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, cr0) == CTX_CR0_OFFSET, "update CTX_CR0 in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, mm) == CTX_MM_OFFSET, "update CTX_MM in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, fp_exp) == CTX_FP_EXP_OFFSET, "update CTX_FP_EXP in Monitor/vectors.s");
@@ -580,6 +596,12 @@ _Static_assert(__builtin_offsetof(EngineCtx, hybrid) == CTX_HYBRID_OFFSET, "upda
 #define KEY_PFN_USER 0x60000000u
 #define KEY_PFN_COMPAT 0x01000000u
 #define IS_KEY_PFN_USER(k) (((uint32_t)(k) & 0xE0000000u) == KEY_PFN_USER)
+
+enum {
+    X87_MODE_ACCURATE = 0,
+    X87_MODE_BALANCED = 1,
+    X87_MODE_FAST     = 2,
+};
 
 // Block table, one entry per translated block, ordered by arm_off because the code cache only grows.
 typedef struct {
