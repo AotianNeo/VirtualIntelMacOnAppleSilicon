@@ -1170,9 +1170,16 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     u32 map0 = pc_map_used[cur_part];
     u32 *last_arm = NULL;
     int last_op = -1;
+    tr_alignment_forget();
     for (int i = 0; i < count; i++) {
         const Insn *in = &list[i];
         insn_arm[i] = tr_cc;
+        // Alignments checked earlier hold on the way down the block only: a branch back to here comes with other register values.
+        bool joined = !tr_alignment_keeps(in);
+        for (int j = i; j < count && !joined; j++)
+            joined = list[j].target == in->rip;
+        if (joined)
+            tr_alignment_forget();
         if (last_arm)
             stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
         last_arm = tr_cc;
@@ -1199,6 +1206,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         if (!single && in->op == OP_SSE) {
             int n = emit_aes_chain(list, i, count);
             if (n > 0) {
+                tr_alignment_forget();
                 for (int k = i + 1; k < i + n; k++) {
                     insn_arm[k] = NULL;
                     stats.op_insns[list[k].op & 127]++;
