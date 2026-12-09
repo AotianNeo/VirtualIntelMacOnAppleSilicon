@@ -1609,8 +1609,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSMutableDictionary *environment=[NSProcessInfo.processInfo.environment mutableCopy];
         // The VM preference, not a leftover research-shell variable, owns the
         // backend. Keep optional experimental modes and diagnostic polling off.
+        // Diagnostic launches (--guest-diagnostics) keep the tally and tight/cache A/B switches.
+        BOOL allowDiag=[NSProcessInfo.processInfo.arguments containsObject:@"--guest-diagnostics"];
+        NSSet *diagnosticKeys=[NSSet setWithArray:@[@"LC_HVDBT_TALLY",@"LC_HVDBT_TIGHT",@"LC_HVDBT_CC_MB"]];
         for(NSString *key in environment.allKeys)
-            if([key hasPrefix:@"LC_HVDBT"]||[key hasPrefix:@"ENGINE_"]||
+            if(([key hasPrefix:@"LC_HVDBT"]&&!(allowDiag&&[diagnosticKeys containsObject:key]))||[key hasPrefix:@"ENGINE_"]||
                [key isEqual:@"VIM_HYBRID_WATCHDOG"])[environment removeObjectForKey:key];
         [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
         environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";

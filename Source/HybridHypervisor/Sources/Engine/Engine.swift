@@ -269,7 +269,16 @@ public final class Engine {
         config.hybrid = options.hybrid
         config.x87_mode = resolvedX87Mode
         config.no_bulk_rep = options.hybrid && environment["LC_HVDBT_NO_BULK"] == "1"
-        config.no_reuse = environment["LC_HVDBT_NO_REUSE"] == "1"
+        // A host with little RAM beside the guest's (an 8 GB Mac running a 4 GB guest) can't hold the engine's
+        // caches too: they push guest RAM into the host's compressor and swap, and a busy guest then spends its
+        // time waiting on decompressions. Keep no copies of dead blocks' code bytes and shrink the code cache.
+        let tight: Bool
+        if let forced = environment["LC_HVDBT_TIGHT"] {
+            tight = forced == "1"
+        } else {
+            tight = ProcessInfo.processInfo.physicalMemory < options.ramBytes * 2 + (4 << 30)
+        }
+        config.no_reuse = environment["LC_HVDBT_NO_REUSE"].map { $0 == "1" } ?? tight
         config.profile_invalidations = environment["LC_HVDBT_PROFILE_INVALIDATION"] == "1"
         // Track which views actually contain a shared block's lookup. The
         // translator retains its full scan if allocation/tracking is uncertain.
@@ -290,6 +299,11 @@ public final class Engine {
         config.precise_flags = options.preciseFlags
         config.has_tzcnt_lzcnt = options.tzcntLzcnt
         config.code_cache_bytes = options.codeCacheBytes
+        if let mb = environment["LC_HVDBT_CC_MB"].flatMap({ UInt64($0) }) {
+            config.code_cache_bytes = mb << 20
+        } else if tight && options.codeCacheBytes == 0 {
+            config.code_cache_bytes = 160 << 20
+        }
         let stubs = kPrivVA + kOffStubs
         config.stub_lookup = stubs
         config.stub_ret_miss = stubs + 0x80
