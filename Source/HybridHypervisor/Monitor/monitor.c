@@ -353,6 +353,7 @@ typedef struct {
     u32 kern_pml4_idx[4];
     u32 kern_pml4_key[4]; // active CPL0 kernel PML4 domain keys for EL0 _stub_lookup_shared
     u32 shared_slot_gen, kern_pml4_gen, rs_gen, shared_pt_epoch;
+    u64 asid_id; // 8-bit-ASID hosts: generation | ASID, 0 before the first switch in (asid_switch)
 } View;
 static View views[MAX_VIEWS];
 static u32 view_count;
@@ -484,7 +485,24 @@ static inline void tlbi_va_64k(u32 asid, u64 base_va) {
     __asm__ volatile("dsb ish\n isb" : : : "memory");
 }
 static inline void tlbi_all(void) { __asm__ volatile("dsb ishst\n tlbi vmalle1is\n dsb ish\n isb"); }
-static inline u32 view_asid(u32 v) { return v + 1; }
+// ASIDs. With 16-bit ASIDs (M4) view idx has ASID idx + 1 for good. A host whose ID_AA64MMFR0_EL1.ASIDBits is 0 (M1..M3)
+// keeps only ASID[7:0]: fixed per-slot ASIDs would make views 256 apart share TLB entries across x86 address spaces, and
+// capping the views at 255 thrashes them on a guest with hundreds of processes (Sequoia). So there a view takes an ASID
+// when it is switched in, tagged with a generation; when the 255 run out the generation moves on, the ASID each vCPU is
+// running keeps its view, and one broadcast flush clears every other. Linux's arm64 allocator, with mon_lock as its lock.
+#define ASID8_MASK 0xFFULL
+#define ASID_GEN_ONE 0x100ULL
+static bool asid8;
+static u64 asid_gen = ASID_GEN_ONE; // written under mon_lock, read without it
+static u64 asid_active[MAX_VCPUS]; // per vCPU, the ASID its TTBR0 holds; zeroed by a rollover
+static u64 asid_reserved[MAX_VCPUS]; // per vCPU, the ASID it was running at the last rollover
+static u64 asid_map[4]; // ASIDs given out this generation; ASID 0 is never one
+static u32 asid_next = 1;
+// The ASID a TLBI for view v should name. Stale-generation ASIDs are harmless here: a view that lost its ASID at a rollover
+// had its entries flushed then and makes none until it is switched in again, and naming another view's ASID only costs a refill.
+static inline u32 view_asid(u32 v) {
+    return asid8 ? (u32)(__atomic_load_n(&views[v].asid_id, __ATOMIC_RELAXED) & ASID8_MASK) : v + 1;
+}
 
 // ---- x86 page walk ----
 typedef struct {
@@ -1465,10 +1483,90 @@ static inline u64 cr3_key(u64 cr3) { return cr3 & X_ADDR; }
 
 static View *view_current(void) { return &views[c->view]; }
 
+static u32 asid_find(void) {
+    for (u32 n = 0; n < 255; n++) {
+        u32 a = (asid_next + n - 1) % 255 + 1;
+        if (!(asid_map[a >> 6] >> (a & 63) & 1))
+            return a;
+    }
+    return 0;
+}
+static void asid_rollover(void) {
+    for (u32 i = 0; i < 4; i++)
+        asid_map[i] = 0;
+    u32 n = smp ? c0->vcpu_count : 1;
+    for (u32 i = 0; i < n; i++) {
+        u64 a = __atomic_exchange_n(&asid_active[i], 0, __ATOMIC_RELAXED);
+        if (!a) // it has not switched since the last rollover: still running what it ran then
+            a = asid_reserved[i];
+        if (a)
+            asid_map[(a & ASID8_MASK) >> 6] |= 1ULL << (a & 63);
+        asid_reserved[i] = a;
+    }
+    tlbi_all();
+}
+static u64 asid_new(View *v) {
+    LOCK_REQUIRED();
+    u64 asid = v->asid_id, gen = asid_gen;
+    if (asid) {
+        u64 fresh = gen | (asid & ASID8_MASK);
+        bool reserved = false;
+        u32 n = smp ? c0->vcpu_count : 1;
+        for (u32 i = 0; i < n; i++)
+            if (asid_reserved[i] == asid) { // a vCPU was running it at the rollover: it stays this view's
+                asid_reserved[i] = fresh;
+                reserved = true;
+            }
+        if (reserved)
+            return fresh;
+        u32 a = (u32)(asid & ASID8_MASK);
+        if (!(asid_map[a >> 6] >> (a & 63) & 1)) { // nobody took it this generation, and the rollover flushed it
+            asid_map[a >> 6] |= 1ULL << (a & 63);
+            return fresh;
+        }
+    }
+    u32 a = asid_find();
+    if (!a) {
+        gen += ASID_GEN_ONE;
+        __atomic_store_n(&asid_gen, gen, __ATOMIC_RELAXED);
+        asid_rollover();
+        a = asid_find();
+        if (!a) // more vCPUs than ASIDs
+            stop(STOP_UNSUPPORTED, 0, 18, 0, 0);
+    }
+    asid_map[a >> 6] |= 1ULL << (a & 63);
+    asid_next = a + 1;
+    return gen | a;
+}
+// v's ASID for this vCPU's TTBR0, current in this generation. Without mon_lock when v already has one.
+static u32 asid_switch(View *v) {
+    if (!asid8)
+        return (u32)(v - views) + 1;
+    u32 cpu = cpu_index();
+    u64 a = __atomic_load_n(&v->asid_id, __ATOMIC_ACQUIRE);
+    u64 old = __atomic_load_n(&asid_active[cpu], __ATOMIC_RELAXED);
+    // The exchange in asid_rollover and this compare-exchange are on the same word: either the rollover sees a and keeps it,
+    // or this fails and takes the lock.
+    if (old && a && !((a ^ __atomic_load_n(&asid_gen, __ATOMIC_RELAXED)) >> 8) &&
+        __atomic_compare_exchange_n(&asid_active[cpu], &old, a, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return (u32)(a & ASID8_MASK);
+    mon_lock();
+    a = v->asid_id;
+    if (!a || ((a ^ asid_gen) >> 8)) {
+        a = asid_new(v);
+        __atomic_store_n(&v->asid_id, a, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&asid_active[cpu], a, __ATOMIC_RELAXED);
+    mon_unlock();
+    return (u32)(a & ASID8_MASK);
+}
+static inline u64 view_ttbr0(View *v, u32 asid) { return (v->ttbr0 & ~(0xFFFFULL << 48)) | (u64)asid << 48; }
+
 static void view_activate(View *v, bool need_isb) {
     View *old = view_current();
     if (old == v)
         return;
+    u32 asid = asid_switch(v); // first: it may take mon_lock, whose release can run deferred work
     u32 vi = (u32)(v - views);
     if (((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff] != hole_entry_priv) // caught here, a stomped root is a stop with a name and not an abort at EL1
         stop(STOP_UNSUPPORTED, 0, 17, vi, ((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff]);
@@ -1516,7 +1614,7 @@ static void view_activate(View *v, bool need_isb) {
     } else if (c->kern_pml4_active != 0) {
         c->kern_pml4_active = 0;
     }
-    WSR(ttbr0_el1, v->ttbr0);
+    WSR(ttbr0_el1, view_ttbr0(v, asid));
     WSR(ttbr1_el1, v->ttbr1);
     if (need_isb)
         __asm__ volatile("isb" : : : "memory");
@@ -7492,6 +7590,8 @@ void mon_init(void) {
     hole_entry_ram = desc_hole[1];
     if (desc_hole[2])
         priv_ipa = desc_hole[2];
+    if (!((RSR(id_aa64mmfr0_el1) >> 4) & 0xf)) // ASIDBits 0: 8-bit ASIDs (M1..M3)
+        asid8 = true;
     View *v = view_find(cr3_key(c->cr3), view_mode());
     c->view = (u32)(v - views);
     if (!me->rs_saved[c->view]) // built by another vCPU
@@ -7500,7 +7600,7 @@ void mon_init(void) {
     c->rs_top = view_rs_top(c->view);
     c->x[R_HASH] = v->hash_va;
     c->x[R_CTX] = (u64)c;
-    WSR(ttbr0_el1, v->ttbr0);
+    WSR(ttbr0_el1, view_ttbr0(v, asid_switch(v)));
     WSR(ttbr1_el1, v->ttbr1);
     __asm__ volatile("isb");
     mxcsr_apply(c->hybrid ? c->resume_mxcsr : 0x1F80);
