@@ -5733,6 +5733,7 @@ static void do_mov_cr_write(void) {
 #define MSR_FS 0xC0000100u
 #define MSR_GS 0xC0000101u
 #define MSR_KGS 0xC0000102u
+#define MSR_TSC_AUX 0xC0000103u
 #define MSR_TSC 0x10u
 #define MSR_APIC_BASE 0x1Bu
 #define MSR_TSC_DEADLINE 0x6E0u
@@ -6246,7 +6247,7 @@ static bool try_hv_vmcall(u64 rip) {
 
 // The MSRs that live here in hybrid mode. Everything else, including the APIC's and the TSC's, is QEMU's.
 static bool msr_is_monitors(u32 m) {
-    return m == MSR_EFER || m == MSR_STAR || m == MSR_LSTAR || m == MSR_CSTAR || m == MSR_SFMASK || m == MSR_FS || m == MSR_GS || m == MSR_KGS || m == MSR_SYSENTER_CS || m == MSR_SYSENTER_ESP || m == MSR_SYSENTER_EIP;
+    return m == MSR_EFER || m == MSR_STAR || m == MSR_LSTAR || m == MSR_CSTAR || m == MSR_SFMASK || m == MSR_FS || m == MSR_GS || m == MSR_KGS || m == MSR_TSC_AUX || m == MSR_SYSENTER_CS || m == MSR_SYSENTER_ESP || m == MSR_SYSENTER_EIP;
 }
 
 static bool msr_is_hv_range(u32 m) {
@@ -6280,6 +6281,9 @@ static bool rdmsr(u32 m, u64 *v) {
             return true;
         case MSR_KGS:
             *v = c->kernel_gs_base;
+            return true;
+        case MSR_TSC_AUX:
+            *v = c->tsc_aux;
             return true;
         case MSR_SYSENTER_CS:
             *v = c->sysenter_cs;
@@ -6333,6 +6337,9 @@ static bool wrmsr(u32 m, u64 v) {
             return true;
         case MSR_KGS:
             c->kernel_gs_base = v;
+            return true;
+        case MSR_TSC_AUX:
+            c->tsc_aux = v;
             return true;
         case MSR_SYSENTER_CS:
             c->sysenter_cs = v;
@@ -7260,7 +7267,7 @@ void mon_sync(void) {
                 c->x[0] = (u32)t;
                 c->x[2] = t >> 32;
                 if (n == SVC_RDTSCP)
-                    c->x[1] = 0;
+                    c->x[1] = (u32)c->tsc_aux;
                 break;
             }
             case SVC_RDMSR: {

@@ -1742,7 +1742,8 @@ static void emit_monitor_op(const Insn *in) {
         case OP_CPUID:
             svc(SVC_CPUID);
             break;
-        case OP_RDTSC: {
+        case OP_RDTSC:
+        case OP_RDTSCP: {
             // tsc_now(), in place. CNTKCTL lets EL0 read the virtual counter, and nothing else runs ARM at EL0.
             Addr a = {.base = CTX};
             E(0xD53BE040u | S0); // mrs x, cntvct_el0
@@ -1768,34 +1769,10 @@ static void emit_monitor_op(const Insn *in) {
             add_reg(1, 0, 0, S0, S0, S1, 0);
             mov_reg(0, 0, S0);
             lsr_imm(1, 2, S0, 32);
-            break;
-        }
-        case OP_RDTSCP: {
-            Addr a = {.base = CTX};
-            E(0xD53BE040u | S0); // mrs x, cntvct_el0
-            a.imm = __builtin_offsetof(EngineCtx, tsc_counter_offset);
-            ldst(1, 8, S1, a);
-            add_reg(1, 0, 0, S0, S0, S1, 0);
-            movimm(S1, 125);
-            mul(1, S0, S0, S1);
-            movimm(S1, 3);
-            udiv(1, S0, S0, S1);
-            a.imm = __builtin_offsetof(EngineCtx, tsc_ns_offset);
-            ldst(1, 8, S1, a);
-            add_reg(1, 0, 0, S0, S0, S1, 0);
-            a.imm = __builtin_offsetof(EngineCtx, tsc_num);
-            ldst(1, 8, S1, a);
-            mul(1, S1, S0, S1);
-            a.imm = __builtin_offsetof(EngineCtx, tsc_den);
-            ldst(1, 8, S2, a);
-            udiv(1, S1, S1, S2);
-            add_reg(1, 0, 0, S0, S0, S1, 0);
-            a.imm = __builtin_offsetof(EngineCtx, tsc_offset);
-            ldst(1, 8, S1, a);
-            add_reg(1, 0, 0, S0, S0, S1, 0);
-            mov_reg(0, 0, S0);
-            lsr_imm(1, 2, S0, 32);
-            mov_reg(0, 1, XZR); // IA32_TSC_AUX = 0
+            if (in->op == OP_RDTSCP) {
+                a.imm = __builtin_offsetof(EngineCtx, tsc_aux);
+                ldst(1, 4, 1, a); // low 32 bits of IA32_TSC_AUX into ECX (zero-extending RCX)
+            }
             break;
         }
         case OP_RDMSR:
