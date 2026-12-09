@@ -85,10 +85,18 @@ index ccc9bed..3811a8e 100644
      memcpy(cmd->debug_name, device_name, cmd->nlen);
  
 diff --git a/shared/viogpum.h b/shared/viogpum.h
-index b859e3b..60ece00 100644
+index b859e3b..bc81f5d 100644
 --- a/shared/viogpum.h
 +++ b/shared/viogpum.h
-@@ -154,6 +154,12 @@ typedef struct _VIOGPU_ADAPTERINFO
+@@ -114,6 +114,7 @@ typedef struct _VIOGPU_ADAPTERINFO
+ #define VIOGPU_GET_CUSTOM_RESOLUTION 0x001
+ #define VIOGPU_GET_CAPS              0x002
+ #define VIOGPU_GET_PCI_INFO          0x003
++#define VIOGPU_GET_ACTIVE_REFRESH    0x004
+ 
+ #define VIOGPU_RES_INFO              0x100
+ #define VIOGPU_RES_BUSY              0x101
+@@ -154,6 +155,12 @@ typedef struct _VIOGPU_ADAPTERINFO
  // wait for that frame.  No payload.
  #define VIOGPU_PRESENT_GATE_HINT     0x402
  
@@ -101,7 +109,22 @@ index b859e3b..60ece00 100644
  #pragma pack(1)
  typedef struct _VIOGPU_DISP_MODE
  {
-@@ -310,6 +316,13 @@ typedef struct _VIOGPU_GATE_ARM_REQ
+@@ -162,6 +169,14 @@ typedef struct _VIOGPU_DISP_MODE
+ } VIOGPU_DISP_MODE, *PVIOGPU_DISP_MODE;
+ #pragma pack()
+ 
++#pragma pack(1)
++typedef struct _VIOGPU_REFRESH_RATE
++{
++    ULONG Numerator;
++    ULONG Denominator;
++} VIOGPU_REFRESH_RATE, *PVIOGPU_REFRESH_RATE;
++#pragma pack()
++
+ #pragma pack(1)
+ typedef struct _VIOGPU_PARAM_REQ
+ {
+@@ -310,6 +325,13 @@ typedef struct _VIOGPU_GATE_ARM_REQ
  } VIOGPU_GATE_ARM_REQ;
  #pragma pack()
  
@@ -115,7 +138,15 @@ index b859e3b..60ece00 100644
  #pragma pack(1)
  typedef struct _VIOGPU_ESCAPE
  {
-@@ -334,6 +347,8 @@ typedef struct _VIOGPU_ESCAPE
+@@ -318,6 +340,7 @@ typedef struct _VIOGPU_ESCAPE
+     union {
+         ULONG Id;
+         VIOGPU_DISP_MODE Resolution;
++        VIOGPU_REFRESH_RATE RefreshRate;
+         VIOGPU_PARAM_REQ Parameter;
+         VIOGPU_CAPSET_REQ Capset;
+         VIOGPU_PCI_INFO_REQ PciInfo;
+@@ -334,6 +357,8 @@ typedef struct _VIOGPU_ESCAPE
          VIOGPU_PRESENT_FENCE_REQ PresentFence;
  
          VIOGPU_GATE_ARM_REQ GateArm;
@@ -124,7 +155,7 @@ index b859e3b..60ece00 100644
      } DUMMYUNIONNAME;
  } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
  #pragma pack()
-@@ -355,6 +370,15 @@ typedef struct _VIOGPU_RESOURCE_3D_OPTIONS
+@@ -355,6 +380,15 @@ typedef struct _VIOGPU_RESOURCE_3D_OPTIONS
  } VIOGPU_RESOURCE_3D_OPTIONS;
  #pragma pack()
  
@@ -140,7 +171,7 @@ index b859e3b..60ece00 100644
  #define VIOGPU_BLOB_MEM_GUEST             0x0001
  #define VIOGPU_BLOB_MEM_HOST3D            0x0002
  #define VIOGPU_BLOB_MEM_HOST3D_GUEST      0x0003
-@@ -525,6 +549,9 @@ struct _VIOGPU_BLIT_PRESENT
+@@ -525,6 +559,9 @@ struct _VIOGPU_BLIT_PRESENT
                                            // KMD for packet-gated flip presents
                                            // (VIOGPU_PRESENT_GATE_HINT); never reaches
                                            // virtio and never authored by the UMD
@@ -897,7 +928,7 @@ index 0f0ba41..bb156c5 100644
        <AdditionalDependencies>%(AdditionalDependencies);$(KernelBufferOverflowLib);$(DDK_LIB_PATH)ntoskrnl.lib;$(DDK_LIB_PATH)hal.lib;$(DDK_LIB_PATH)wmilib.lib;$(DDK_LIB_PATH)\displib.lib</AdditionalDependencies>
        <AdditionalLibraryDirectories>..\VirtIO\objfre_win11_x86\amd64\</AdditionalLibraryDirectories>
 diff --git a/viogpu3d/viogpu_adapter.cpp b/viogpu3d/viogpu_adapter.cpp
-index 76bd030..41ae30c 100644
+index 76bd030..3a0f799 100644
 --- a/viogpu3d/viogpu_adapter.cpp
 +++ b/viogpu3d/viogpu_adapter.cpp
 @@ -41,7 +41,7 @@
@@ -981,7 +1012,18 @@ index 76bd030..41ae30c 100644
  
      UNREFERENCED_PARAMETER(NonDestructiveOnly);
      VIOGPU_ASSERT(pChildStatus != NULL);
-@@ -957,6 +983,13 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -866,7 +892,9 @@ NTSTATUS VioGpuAdapter::QueryChildStatus(_Inout_ DXGK_CHILD_STATUS *pChildStatus
+     {
+         case StatusConnection:
+             {
+-                pChildStatus->HotPlug.Connected = IsDriverActive();
++                BOOLEAN connected = IsDriverActive();
++                pChildStatus->HotPlug.Connected = connected;
++                m_scanoutConnected[pChildStatus->ChildUid] = connected ? TRUE : FALSE;
+                 return STATUS_SUCCESS;
+             }
+ 
+@@ -957,6 +985,13 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
      VIOGPU_ASSERT(pQueryAdapterInfo != NULL);
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
  
@@ -995,7 +1037,7 @@ index 76bd030..41ae30c 100644
      switch (pQueryAdapterInfo->Type)
      {
          case DXGKQAITYPE_UMDRIVERPRIVATE:
-@@ -980,10 +1013,13 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -980,10 +1015,13 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                                           virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_RESOURCE_BLOB) &&
                                           virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_CONTEXT_INIT);
                  info->Flags.HasShmem = m_VioDev.shmem.available;
@@ -1012,7 +1054,7 @@ index 76bd030..41ae30c 100644
                  info->Flags.Reserved = 0;
                  info->SupportedCapsetIDs = m_supportedCapsetIDs;
                  info->AdapterLuid = m_AdapterLuid;
-@@ -996,9 +1032,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -996,9 +1034,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  // sizes the buffer for the version this driver REGISTERED, not
                  // the version its headers were compiled against, so a sizeof()
                  // check rejects a perfectly legal call, fails
@@ -1023,7 +1065,7 @@ index 76bd030..41ae30c 100644
                  if (!pQueryAdapterInfo->OutputDataSize)
                  {
                      DbgPrint(TRACE_LEVEL_ERROR,
-@@ -1007,12 +1041,48 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1007,12 +1043,48 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                      return STATUS_BUFFER_TOO_SMALL;
                  }
  
@@ -1078,7 +1120,7 @@ index 76bd030..41ae30c 100644
                  // 2.2 matches the registered interface version; no cap above
                  // the 2.0 set is claimed (no MPO/HwQueue/IoMmu), and dxgkrnl
                  // has no version-alone check above 2.0.  (2.3 was tried and
-@@ -1029,25 +1099,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1029,25 +1101,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  pDriverCaps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_NONE;
                  pDriverCaps->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_NONE;
  
@@ -1104,7 +1146,7 @@ index 76bd030..41ae30c 100644
                  pDriverCaps->MaxQueuedFlipOnVSync = 1;
  
                  pDriverCaps->MemoryManagementCaps.SectionBackedPrimary = TRUE;
-@@ -1059,10 +1111,8 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1059,10 +1113,8 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
  
                  pDriverCaps->SupportSmoothRotation = FALSE;
@@ -1116,7 +1158,7 @@ index 76bd030..41ae30c 100644
  
                  // Disable pointer on viogpu3d for now
                  // if (IsPointerEnabled()) {
-@@ -1091,6 +1141,57 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1091,6 +1143,57 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  // flip latch service the MMIO-flip flow.
  
                  DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s Driver caps return\n", __FUNCTION__));
@@ -1174,7 +1216,7 @@ index 76bd030..41ae30c 100644
                  return STATUS_SUCCESS;
              }
          case DXGKQAITYPE_QUERYSEGMENT3:
-@@ -1335,6 +1436,9 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1335,6 +1438,9 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
          default:
              {
                  DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s unknown type %d\n", __FUNCTION__, pQueryAdapterInfo->Type));
@@ -1184,7 +1226,31 @@ index 76bd030..41ae30c 100644
                  return STATUS_NOT_SUPPORTED;
              }
      }
-@@ -1771,6 +1875,21 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
+@@ -1401,6 +1507,23 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
+                 vidpn.EscapeCustomResoulution(&pVioGpuEscape->Resolution);
+                 break;
+             }
++        case VIOGPU_GET_ACTIVE_REFRESH:
++            {
++                size = sizeof(VIOGPU_REFRESH_RATE);
++                if (pVioGpuEscape->DataLength < size)
++                {
++                    DbgPrint(TRACE_LEVEL_ERROR,
++                             ("%s buffer too small %d, should be at least %d\n",
++                              __FUNCTION__,
++                              pVioGpuEscape->DataLength,
++                              size));
++                    return STATUS_INVALID_BUFFER_SIZE;
++                }
++                D3DDDI_RATIONAL rate = vidpn.GetActiveRefreshRate();
++                pVioGpuEscape->RefreshRate.Numerator = rate.Numerator;
++                pVioGpuEscape->RefreshRate.Denominator = rate.Denominator;
++                break;
++            }
+         case VIOGPU_GET_CAPS:
+             {
+                 size = sizeof(VIOGPU_CAPSET_REQ);
+@@ -1771,6 +1894,21 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
              {
                  return MarkThreadTokenPacketGate(PsGetCurrentThreadId()) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
              }
@@ -1206,7 +1272,7 @@ index 76bd030..41ae30c 100644
          default:
              DbgPrint(TRACE_LEVEL_ERROR, ("%s: invalid Escape type 0x%x\n", __FUNCTION__, pVioGpuEscape->Type));
              status = STATUS_INVALID_PARAMETER;
-@@ -2423,7 +2542,11 @@ void VioGpuAdapter::MFenceWrite(ULONGLONG phys, UINT64 value)
+@@ -2423,7 +2561,11 @@ void VioGpuAdapter::MFenceWrite(ULONGLONG phys, UINT64 value)
      // too long to hold a spin lock across.
      PHYSICAL_ADDRESS pa;
      pa.QuadPart = (LONGLONG)physPage;
@@ -1218,7 +1284,7 @@ index 76bd030..41ae30c 100644
      if (mapped == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR,
-@@ -2489,7 +2612,11 @@ volatile UINT64 *VioGpuAdapter::MFenceMapPin(ULONGLONG phys)
+@@ -2489,7 +2631,11 @@ volatile UINT64 *VioGpuAdapter::MFenceMapPin(ULONGLONG phys)
      // Map outside the lock (PASSIVE): MmMapIoSpaceEx reserves system PTEs.
      PHYSICAL_ADDRESS pa;
      pa.QuadPart = (LONGLONG)physPage;
@@ -1230,7 +1296,7 @@ index 76bd030..41ae30c 100644
      if (mapped == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s: map failed phys=0x%llx\n", __FUNCTION__, phys));
-@@ -3272,14 +3399,16 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
+@@ -3272,14 +3418,16 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
          {
              PGPU_VBUFFER vbuf = NULL;
  
@@ -1251,7 +1317,25 @@ index 76bd030..41ae30c 100644
  
              ULONG capset_id = resp->capset_id;
              if (capset_id > 63 || capset_id <= 0)
-@@ -3631,11 +3760,33 @@ void VioGpuAdapter::ConfigChanged(void)
+@@ -3504,7 +3652,7 @@ BOOLEAN FindUpdateRect(_In_ ULONG NumMoves,
+     return updated;
+ }
+ 
+-NTSTATUS VioGpuAdapter::UpdateChildStatus(BOOLEAN connect)
++NTSTATUS VioGpuAdapter::UpdateChildStatus(BOOLEAN connect, BOOLEAN force)
+ {
+     PAGED_CODE();
+     NTSTATUS Status(STATUS_SUCCESS);
+@@ -3514,7 +3662,7 @@ NTSTATUS VioGpuAdapter::UpdateChildStatus(BOOLEAN connect)
+     // Dedupe against the cached state: DXGK only needs to see actual
+     // transitions, and the cache also gates the hotplug-disconnect
+     // direction.
+-    if (!!m_scanoutConnected[0] == !!connect)
++    if (!force && !!m_scanoutConnected[0] == !!connect)
+     {
+         return STATUS_SUCCESS;
+     }
+@@ -3631,11 +3779,33 @@ void VioGpuAdapter::ConfigChanged(void)
      virtio_get_config(&m_VioDev, FIELD_OFFSET(GPU_CONFIG, events_read), &events_read, sizeof(events_read));
      if (events_read & VIRTIO_GPU_EVENT_DISPLAY)
      {
@@ -1276,16 +1360,42 @@ index 76bd030..41ae30c 100644
 +            // WDDM 1.1 binds active VidPn VSyncFreq to monitor arrival modes.
 +            // Disconnect briefly so dxgkrnl processes removal before re-arrival
 +            // and commits the new refresh rate in both DWM and Win32 display settings.
-+            UpdateChildStatus(FALSE);
++            UpdateChildStatus(FALSE, TRUE);
 +            LARGE_INTEGER delay;
-+            delay.QuadPart = -500000LL; // 50 ms
++            delay.QuadPart = -1500000LL; // 150 ms
 +            KeDelayExecutionThread(KernelMode, FALSE, &delay);
 +        }
 +
          // Probe per-scanout enable state and emit child-status
          // transitions in both directions. With MAX_CHILDREN==1 this
          // only walks scanout 0, but the pattern survives a future
-@@ -3753,7 +3904,7 @@ static VOID AllocMapReap(LIST_ENTRY *reap)
+@@ -3647,7 +3817,7 @@ void VioGpuAdapter::ConfigChanged(void)
+             {
+                 ULONG xres = 0, yres = 0;
+                 BOOLEAN connected = ctrlQueue.GetDisplayInfo(vbuf, i, &xres, &yres);
+-                UpdateChildStatus(connected);
++                UpdateChildStatus(connected, refreshChanged);
+             }
+             ctrlQueue.ReleaseBuffer(vbuf);
+         }
+@@ -3655,7 +3825,15 @@ void VioGpuAdapter::ConfigChanged(void)
+         {
+             // Fall back to the previous always-connect behaviour if
+             // the host did not give us info.
+-            UpdateChildStatus(TRUE);
++            UpdateChildStatus(TRUE, refreshChanged);
++        }
++
++        if (refreshChanged)
++        {
++            LARGE_INTEGER delay;
++            delay.QuadPart = -1500000LL; // 150 ms
++            KeDelayExecutionThread(KernelMode, FALSE, &delay);
++            vidpn.AddCustomMonitorMode(0);
+         }
+     }
+ }
+@@ -3753,7 +3931,7 @@ static VOID AllocMapReap(LIST_ENTRY *reap)
  
  VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocation)
  {
@@ -1294,7 +1404,7 @@ index 76bd030..41ae30c 100644
      if (node == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s OOM for handle=%x\n", __FUNCTION__, handle));
-@@ -3812,7 +3963,7 @@ VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle)
+@@ -3812,7 +3990,7 @@ VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle)
  
  VOID VioGpuAdapter::CookieMapInsert(ULONGLONG cookie, VioGpuAllocation *allocation)
  {
@@ -1303,7 +1413,7 @@ index 76bd030..41ae30c 100644
      if (node == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s OOM for cookie=%llx\n", __FUNCTION__, cookie));
-@@ -3849,7 +4000,17 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
+@@ -3849,7 +4027,17 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
  
  ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
  {
@@ -1321,7 +1431,7 @@ index 76bd030..41ae30c 100644
      if (pages == 0)
      {
          pages = 1;
-@@ -3863,9 +4024,9 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3863,9 +4051,9 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
              KeReleaseSpinLock(&m_PendingCreateLock, irql);
              return (ULONGLONG)-1;
          }
@@ -1333,7 +1443,7 @@ index 76bd030..41ae30c 100644
          if (m_ShmemBitmapBuffer == NULL)
          {
              KeReleaseSpinLock(&m_PendingCreateLock, irql);
-@@ -3878,15 +4039,6 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3878,15 +4066,6 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
          // the window keeps the two allocators apart.
          m_ShmemSearchBase = pageCount / 2;
      }
@@ -1349,7 +1459,7 @@ index 76bd030..41ae30c 100644
      ULONG index = RtlFindClearBitsAndSet(&m_ShmemBitmap, pages, m_ShmemSearchBase);
      if (index == 0xFFFFFFFF)
      {
-@@ -3902,17 +4054,24 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3902,17 +4081,24 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
          DbgPrint(TRACE_LEVEL_ERROR, ("%s no space for %zu bytes\n", __FUNCTION__, size));
          return (ULONGLONG)-1;
      }
@@ -1377,7 +1487,7 @@ index 76bd030..41ae30c 100644
      KeAcquireSpinLock(&m_PendingCreateLock, &irql);
      if (m_ShmemBitmapBuffer != NULL && index + pages <= m_ShmemPageCount)
 diff --git a/viogpu3d/viogpu_adapter.h b/viogpu3d/viogpu_adapter.h
-index f78bb35..e80313c 100644
+index f78bb35..201a42f 100644
 --- a/viogpu3d/viogpu_adapter.h
 +++ b/viogpu3d/viogpu_adapter.h
 @@ -217,6 +217,10 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
@@ -1391,6 +1501,15 @@ index f78bb35..e80313c 100644
      DEVICE_OBJECT *GetPhysicalDevice(void)
      {
          return m_pPhysicalDevice;
+@@ -864,7 +868,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     VOID NotifyResolutionEvent(VOID);
+     VOID CloseResolutionEvent(VOID);
+ 
+-    NTSTATUS UpdateChildStatus(BOOLEAN connect);
++    NTSTATUS UpdateChildStatus(BOOLEAN connect, BOOLEAN force = FALSE);
+ 
+     NTSTATUS SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo,
+                            DEVICE_POWER_STATE DevicePowerState,
 diff --git a/viogpu3d/viogpu_allocation.cpp b/viogpu3d/viogpu_allocation.cpp
 index 07a395e..2eb9b16 100644
 --- a/viogpu3d/viogpu_allocation.cpp
@@ -2766,7 +2885,7 @@ index 5064ea2..370f21f 100644
      char *m_pCommand;
      char *m_pEnd;
 diff --git a/viogpu3d/viogpu_device.cpp b/viogpu3d/viogpu_device.cpp
-index 28fe698..afd8e18 100644
+index 28fe698..73c2a06 100644
 --- a/viogpu3d/viogpu_device.cpp
 +++ b/viogpu3d/viogpu_device.cpp
 @@ -115,6 +115,11 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
@@ -2781,7 +2900,74 @@ index 28fe698..afd8e18 100644
      // Calculate rect covering all SubRectx
      RECT coverRect = pPresent->pDstSubRects[0];
      for (UINT i = 1; i < pPresent->SubRectCnt; i++)
-@@ -360,7 +365,11 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
+@@ -270,29 +275,58 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
+             cmd_hdr->flags |= VIOGPU_EXECBUF_VIRGL;
+         }
+ 
++        ULONG srcW = src->GetWidth();
++        ULONG srcH = src->GetHeight();
++        ULONG dstW = dst->GetWidth();
++        ULONG dstH = dst->GetHeight();
++        UINT emitCnt = 0;
++
+         for (UINT i = 0; i < rectCnt; i++)
+         {
++            RECT rect = pPresent->pDstSubRects[i];
++            LONG dstL = rect.left < 0 ? 0 : rect.left;
++            LONG dstT = rect.top < 0 ? 0 : rect.top;
++            LONG dstR = (dstW > 0 && rect.right > (LONG)dstW) ? (LONG)dstW : rect.right;
++            LONG dstB = (dstH > 0 && rect.bottom > (LONG)dstH) ? (LONG)dstH : rect.bottom;
++            LONG srcX = dstL + dx;
++            LONG srcY = dstT + dy;
++            if (srcX < 0) { dstL -= srcX; srcX = 0; }
++            if (srcY < 0) { dstT -= srcY; srcY = 0; }
++            LONG w = dstR - dstL;
++            LONG h = dstB - dstT;
++            if (srcW > 0 && srcX + w > (LONG)srcW) w = (LONG)srcW - srcX;
++            if (srcH > 0 && srcY + h > (LONG)srcH) h = (LONG)srcH - srcY;
++            if (w <= 0 || h <= 0)
++                continue;
++
+             UINT *cmdBody = (UINT *)dmaBuf;
+             dmaBuf += sizeOfOneRect;
+-
+-            RECT rect = pPresent->pDstSubRects[i];
++            emitCnt++;
+ 
+             cmdBody[0] = VIRGL_CMD0(VIRGL_CCMD_RESOURCE_COPY_REGION, 0, VIRGL_CMD_RESOURCE_COPY_REGION_SIZE);
+             cmdBody[1] = dst->GetId();
+             cmdBody[2] = 0;
+-            cmdBody[3] = rect.left;
+-            cmdBody[4] = rect.top;
++            cmdBody[3] = (UINT)dstL;
++            cmdBody[4] = (UINT)dstT;
+             cmdBody[5] = 0;
+ 
+             cmdBody[6] = src->GetId();
+             cmdBody[7] = 0;
+-            cmdBody[8] = rect.left + dx;
+-            cmdBody[9] = rect.top + dy;
++            cmdBody[8] = (UINT)srcX;
++            cmdBody[9] = (UINT)srcY;
+             cmdBody[10] = 0;
+-            cmdBody[11] = rect.right - rect.left;
+-            cmdBody[12] = rect.bottom - rect.top;
++            cmdBody[11] = (UINT)w;
++            cmdBody[12] = (UINT)h;
+             cmdBody[13] = 1;
+         }
++        if (emitCnt > 0)
++        {
++            cmd_hdr->size = emitCnt * sizeOfOneRect;
++        }
++        else
++        {
++            dmaBuf = (UCHAR *)cmd_hdr;
++        }
+     }
+ 
+     if (dst->IsCoherent())
+@@ -360,7 +394,11 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
          VioGpuAllocation *srcAlloc = NULL;
          ULONGLONG flipToken = 0;
          BOOLEAN packetGate = FALSE;
@@ -2793,7 +2979,7 @@ index 28fe698..afd8e18 100644
          if (dxgk_src->hDeviceSpecificAllocation)
          {
              VioGpuDeviceAllocation *srcDev =
-@@ -461,13 +470,18 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
+@@ -461,13 +499,18 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
  
      cmd->SetDmaBuf((char *)pPresent->pDmaBuffer);
  
@@ -2813,7 +2999,7 @@ index 28fe698..afd8e18 100644
  
      if (dxgk_src->hDeviceSpecificAllocation != NULL)
      {
-@@ -504,8 +518,13 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
+@@ -504,8 +547,13 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
      // DXGK_PRESENT_SOURCE_INDEX (1) / DXGK_PRESENT_DESTINATION_INDEX (2);
      // there is no separate length field, so the count is
      // DXGK_PRESENT_MAX_INDEX + 1.
@@ -2827,7 +3013,7 @@ index 28fe698..afd8e18 100644
      if (!NT_SUCCESS(attachStatus))
      {
          m_pAdapter->commander.Unstamp(cmd);
-@@ -675,6 +694,284 @@ NTSTATUS VioGpuDevice::Render(DXGKARG_RENDER *pRender)
+@@ -675,6 +723,284 @@ NTSTATUS VioGpuDevice::Render(DXGKARG_RENDER *pRender)
      return STATUS_SUCCESS;
  };
  
@@ -3152,7 +3338,7 @@ index 6660888..ac169d5 100644
      VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAllocation *allocation);
      VioGpuDeviceAllocation(const VioGpuDeviceAllocation &other) = delete;
 diff --git a/viogpu3d/viogpu_vidpn.cpp b/viogpu3d/viogpu_vidpn.cpp
-index a234d8e..b9ddd80 100644
+index a234d8e..02f148d 100644
 --- a/viogpu3d/viogpu_vidpn.cpp
 +++ b/viogpu3d/viogpu_vidpn.cpp
 @@ -102,19 +102,30 @@ VioGpuVidPN::~VioGpuVidPN()
@@ -3268,7 +3454,22 @@ index a234d8e..b9ddd80 100644
      if (!NT_SUCCESS(Status))
      {
          DbgPrint(TRACE_LEVEL_ERROR,
-@@ -2007,6 +2050,26 @@ int VioGpuVidPN::ProcessEdid(void)
+@@ -1440,6 +1483,14 @@ NTSTATUS VioGpuVidPN::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMO
+         }
+     }
+ 
++#ifdef VIOGPU_WIN7
++    D3DDDI_RATIONAL r = GetActiveRefreshRate();
++    VioGpuComLog("[viogpu3d] RecommendMonitorModes count=%u rate=%u/%u status=0x%x\n",
++                 (unsigned)GetModeCount(),
++                 r.Numerator,
++                 r.Denominator,
++                 (unsigned)Status);
++#endif
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+     return Status;
+ }
+@@ -2007,6 +2058,26 @@ int VioGpuVidPN::ProcessEdid(void)
      return AddEdidModes();
  }
  
@@ -3295,7 +3496,7 @@ index a234d8e..b9ddd80 100644
  // The host encodes the window's mode as the first detailed timing
  // descriptor, or -- when the pixel clock exceeds that descriptor's 655.35
  // MHz field, which any large window on a 120 Hz HiDPI display does -- as a
-@@ -2520,11 +2583,52 @@ void VioGpuVidPN::AddCustomMonitorMode(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID Targe
+@@ -2520,11 +2591,52 @@ void VioGpuVidPN::AddCustomMonitorMode(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID Targe
      }
  
      PVIDEO_MODE_INFORMATION pModeInfo = &m_ModeInfo[m_CustomModeIndex];
@@ -3349,7 +3550,7 @@ index a234d8e..b9ddd80 100644
          pMonitorSourceMode->Origin = D3DKMDT_MCO_DRIVER;
          pMonitorSourceMode->Preference = D3DKMDT_MP_NOTPREFERRED;
          pMonitorSourceMode->ColorBasis = D3DKMDT_CB_SRGB;
-@@ -2829,6 +2933,9 @@ void VioGpuVidPN::FlipThread(void *ctx)
+@@ -2829,6 +2941,9 @@ void VioGpuVidPN::FlipThread(void *ctx)
          if (period100ns != vidpn->m_vsyncTimerPeriod100ns)
          {
              vidpn->m_vsyncTimerPeriod100ns = period100ns;
@@ -3359,7 +3560,7 @@ index a234d8e..b9ddd80 100644
              vidpn->ArmVsyncTimer(TRUE);
          }
  
-@@ -2863,9 +2970,87 @@ void VioGpuVidPN::FlipThread(void *ctx)
+@@ -2863,9 +2978,87 @@ void VioGpuVidPN::FlipThread(void *ctx)
          }
      }
  
@@ -3447,7 +3648,7 @@ index a234d8e..b9ddd80 100644
  // Arm the one-shot vsync timer for the next slot of the absolute schedule
  // (see m_nextVsyncDue).  restart: the schedule starts one period from now
  // (thread start, refresh-rate change).  Otherwise it advances one period
-@@ -2881,19 +3066,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
+@@ -2881,19 +3074,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
      {
          m_nextVsyncDue = now + period;
      }
@@ -3533,20 +3734,282 @@ index ec1103a..4dc259d 100644
      // Vsync period in effect (100ns units), so the flip thread restarts
      // the schedule only when a mode change alters the refresh rate.
 diff --git a/viogpuap/GpuAdapter.cpp b/viogpuap/GpuAdapter.cpp
-index bc542f1..7e377df 100644
+index bc542f1..0fb963a 100644
 --- a/viogpuap/GpuAdapter.cpp
 +++ b/viogpuap/GpuAdapter.cpp
-@@ -268,16 +268,10 @@ void GpuAdapter::Run()
+@@ -232,71 +232,299 @@ bool GpuAdapter::GetCustomResolution(PVIOGPU_DISP_MODE pmode)
+     return false;
+ }
  
-     if (m_hThread != NULL && m_hStopEvent != NULL && m_hResolutionEvent != NULL)
+-bool GpuAdapter::SetResolution(PVIOGPU_DISP_MODE mode)
++static UINT RoundedHz(ULONG num, ULONG den)
++{
++    if (den == 0 || num == 0)
++    {
++        return 0;
++    }
++    return (UINT)((ULONGLONG)(num + den / 2) / den);
++}
++
++#pragma pack(push, 1)
++struct VIOGPU_DWM_UNSIGNED_RATIO
++{
++    UINT32 Numerator;
++    UINT32 Denominator;
++};
++struct VIOGPU_DWM_TIMING_INFO
++{
++    UINT32 cbSize;
++    VIOGPU_DWM_UNSIGNED_RATIO rateRefresh;
++    UINT64 qpcRefreshPeriod;
++    VIOGPU_DWM_UNSIGNED_RATIO rateCompose;
++    BYTE reserved[264];
++};
++#pragma pack(pop)
++static_assert(sizeof(VIOGPU_DWM_TIMING_INFO) == 292, "DWM_TIMING_INFO must be 292 bytes");
++
++static void SyncDwmRefreshRate(UINT wantHz)
++{
++    if (wantHz == 0)
++    {
++        return;
++    }
++    typedef HRESULT(WINAPI * PFN_DwmIsCompositionEnabled)(BOOL *);
++    typedef HRESULT(WINAPI * PFN_DwmGetCompositionTimingInfo)(HWND, VIOGPU_DWM_TIMING_INFO *);
++    typedef HRESULT(WINAPI * PFN_DwmEnableComposition)(UINT);
++
++    HMODULE hDwm = ::LoadLibraryW(L"dwmapi.dll");
++    if (!hDwm)
++    {
++        return;
++    }
++    auto pIsEnabled = (PFN_DwmIsCompositionEnabled)::GetProcAddress(hDwm, "DwmIsCompositionEnabled");
++    auto pGetTiming = (PFN_DwmGetCompositionTimingInfo)::GetProcAddress(hDwm, "DwmGetCompositionTimingInfo");
++    auto pEnable = (PFN_DwmEnableComposition)::GetProcAddress(hDwm, "DwmEnableComposition");
++    if (pIsEnabled && pGetTiming && pEnable)
++    {
++        BOOL enabled = FALSE;
++        if (SUCCEEDED(pIsEnabled(&enabled)) && enabled)
++        {
++            VIOGPU_DWM_TIMING_INFO ti;
++            ZeroMemory(&ti, sizeof(ti));
++            ti.cbSize = sizeof(ti);
++            if (SUCCEEDED(pGetTiming(NULL, &ti)))
++            {
++                UINT dwmHz = RoundedHz(ti.rateRefresh.Numerator, ti.rateRefresh.Denominator);
++                if (dwmHz > 0 && dwmHz != wantHz)
++                {
++                    PrintMessage(L"SyncDwmRefreshRate: DWM rateRefresh %uHz != %uHz, cycling composition\n",
++                                 dwmHz,
++                                 wantHz);
++                    if (SUCCEEDED(pEnable(0))) // DWM_EC_DISABLECOMPOSITION
++                    {
++                        ::Sleep(300);
++                        pEnable(1); // DWM_EC_ENABLECOMPOSITION
++                    }
++                }
++            }
++        }
++    }
++    ::FreeLibrary(hDwm);
++}
++
++bool GpuAdapter::GetActiveRefreshRate(ULONG *pNum, ULONG *pDen)
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+-    if (m_pDisplayPathInfo == NULL || m_pDisplayModeInfo == NULL || m_Index >= GetNumbersOfPathArrayElements())
++    if (m_hAdapter && pNum && pDen)
+     {
+-        PrintMessage(L"%ws no display config for m_Index %d\n", __FUNCTIONW__, m_Index);
+-        return false;
++        VIOGPU_ESCAPE data{0};
++        data.DataLength = sizeof(VIOGPU_REFRESH_RATE);
++        data.Type = VIOGPU_GET_ACTIVE_REFRESH;
++
++        D3DKMT_ESCAPE escape = {0};
++        escape.hAdapter = m_hAdapter;
++        escape.pPrivateDriverData = &data;
++        escape.PrivateDriverDataSize = sizeof(data);
++
++        NTSTATUS status = D3DKMTEscape(&escape);
++        if (NT_SUCCESS(status) && data.RefreshRate.Numerator > 0 && data.RefreshRate.Denominator > 0)
++        {
++            *pNum = data.RefreshRate.Numerator;
++            *pDen = data.RefreshRate.Denominator;
++            PrintMessage(L"%ws (%u/%u)\n", __FUNCTIONW__, *pNum, *pDen);
++            return true;
++        }
++        PrintMessage(L"D3DKMTEscape(VIOGPU_GET_ACTIVE_REFRESH) status = 0x%0X\n", status);
+     }
++    return false;
++}
++
++bool GpuAdapter::GetCurrentRefreshRate(ULONG *pNum, ULONG *pDen)
++{
++    PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+-    // An inactive path carries DISPLAYCONFIG_PATH_MODE_IDX_INVALID, which would
+-    // index the mode info array out of bounds.
+-    UINT ix = m_pDisplayPathInfo[m_Index].sourceInfo.modeInfoIdx;
+-    if (ix >= GetNumbersOfModeInfoArrayElements())
++    if (!pNum || !pDen)
+     {
+-        PrintMessage(L"%ws m_Index %d has no mode info (idx %d)\n", __FUNCTIONW__, m_Index, ix);
+         return false;
+     }
+ 
+-    PrintMessage(L"%ws m_Index %d %d (%dx%d)\n", __FUNCTIONW__, m_Index, ix, mode->XResolution, mode->YResolution);
+-    m_pDisplayModeInfo[ix].sourceMode.width = mode->XResolution;
+-    m_pDisplayModeInfo[ix].sourceMode.height = mode->YResolution;
+-    SetDisplayConfig(m_PathArrayElements,
+-                     m_pDisplayPathInfo,
+-                     m_ModeInfoArrayElements,
+-                     m_pDisplayModeInfo,
+-                     SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+-    return true;
++    if (m_pDisplayPathInfo && m_Index < GetNumbersOfPathArrayElements())
++    {
++        const DISPLAYCONFIG_RATIONAL &rate = m_pDisplayPathInfo[m_Index].targetInfo.refreshRate;
++        if (rate.Numerator > 0 && rate.Denominator > 0)
++        {
++            *pNum = rate.Numerator;
++            *pDen = rate.Denominator;
++            return true;
++        }
++    }
++
++    DEVMODEW dm = {0};
++    dm.dmSize = sizeof(dm);
++    LPCWSTR devName = m_DeviceName.empty() ? NULL : m_DeviceName.c_str();
++    if (::EnumDisplaySettingsW(devName, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 0)
++    {
++        *pNum = dm.dmDisplayFrequency;
++        *pDen = 1;
++        return true;
++    }
++    return false;
+ }
+ 
+-void GpuAdapter::Run()
++bool GpuAdapter::SetResolution(PVIOGPU_DISP_MODE mode, ULONG wantNum, ULONG wantDen)
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+-    if (m_hThread != NULL && m_hStopEvent != NULL && m_hResolutionEvent != NULL)
++    if (!mode)
      {
 -        const HANDLE handles[] = {m_hStopEvent, m_hResolutionEvent};
 -        while (1)
--        {
++        return false;
++    }
++
++    UINT wantHz = RoundedHz(wantNum, wantDen);
++    LPCWSTR devName = m_DeviceName.empty() ? NULL : m_DeviceName.c_str();
++
++    for (int attempt = 0; attempt < 8; ++attempt)
++    {
++        if (attempt > 0)
+         {
 -            if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0)
--            {
++            ::Sleep(200);
++            UpdateDisplayConfig();
++        }
++
++        if (m_pDisplayPathInfo == NULL || m_pDisplayModeInfo == NULL || m_Index >= GetNumbersOfPathArrayElements())
++        {
++            PrintMessage(L"%ws no display config for m_Index %d\n", __FUNCTIONW__, m_Index);
++            continue;
++        }
++
++        // An inactive path carries DISPLAYCONFIG_PATH_MODE_IDX_INVALID, which would
++        // index the mode info array out of bounds.
++        UINT ix = m_pDisplayPathInfo[m_Index].sourceInfo.modeInfoIdx;
++        if (ix >= GetNumbersOfModeInfoArrayElements())
++        {
++            PrintMessage(L"%ws m_Index %d has no mode info (idx %d)\n", __FUNCTIONW__, m_Index, ix);
++            continue;
++        }
++
++        PrintMessage(L"%ws attempt %d m_Index %d %d (%dx%d @ %uHz)\n",
++                     __FUNCTIONW__,
++                     attempt,
++                     m_Index,
++                     ix,
++                     mode->XResolution,
++                     mode->YResolution,
++                     wantHz);
++        m_pDisplayModeInfo[ix].sourceMode.width = mode->XResolution;
++        m_pDisplayModeInfo[ix].sourceMode.height = mode->YResolution;
++        if (wantNum > 0 && wantDen > 0)
++        {
++            m_pDisplayPathInfo[m_Index].targetInfo.refreshRate.Numerator = wantNum;
++            m_pDisplayPathInfo[m_Index].targetInfo.refreshRate.Denominator = wantDen;
++            m_pDisplayPathInfo[m_Index].targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
++        }
++
++        LONG sdc = SetDisplayConfig(m_PathArrayElements,
++                                    m_pDisplayPathInfo,
++                                    m_ModeInfoArrayElements,
++                                    m_pDisplayModeInfo,
++                                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
++                                        SDC_SAVE_TO_DATABASE);
++
++        DEVMODEW curDm = {0};
++        curDm.dmSize = sizeof(curDm);
++        if (::EnumDisplaySettingsW(devName, ENUM_CURRENT_SETTINGS, &curDm) &&
++            curDm.dmPelsWidth == mode->XResolution && curDm.dmPelsHeight == mode->YResolution &&
++            (wantHz == 0 || curDm.dmDisplayFrequency == wantHz))
++        {
++            return true;
++        }
++
++        if (wantHz > 0)
++        {
++            DEVMODEW cand = {0};
++            cand.dmSize = sizeof(cand);
++            for (DWORD mi = 0; ::EnumDisplaySettingsW(devName, mi, &cand); ++mi)
+             {
 -                break;
--            }
++                if (cand.dmPelsWidth == mode->XResolution && cand.dmPelsHeight == mode->YResolution &&
++                    cand.dmBitsPerPel == 32 && cand.dmDisplayFrequency == wantHz)
++                {
++                    cand.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
++                    LONG cds = ::ChangeDisplaySettingsExW(devName,
++                                                          &cand,
++                                                          NULL,
++                                                          CDS_UPDATEREGISTRY | CDS_GLOBAL,
++                                                          NULL);
++                    if (cds == DISP_CHANGE_SUCCESSFUL)
++                    {
++                        return true;
++                    }
++                    PrintMessage(L"%ws ChangeDisplaySettingsExW(%dx%d@%u) -> %ld (sdc=%ld)\n",
++                                 __FUNCTIONW__,
++                                 mode->XResolution,
++                                 mode->YResolution,
++                                 wantHz,
++                                 cds,
++                                 sdc);
++                }
++                ZeroMemory(&cand, sizeof(cand));
++                cand.dmSize = sizeof(cand);
+             }
++        }
++        else if (sdc == ERROR_SUCCESS)
++        {
++            return true;
++        }
++    }
++    return false;
++}
++
++void GpuAdapter::Run()
++{
++    PrintMessage(L"%ws\n", __FUNCTIONW__);
++
++    if (m_hThread != NULL && m_hStopEvent != NULL && m_hResolutionEvent != NULL)
++    {
 +        auto applyIfNeeded = [this]() {
              VIOGPU_DISP_MODE custom = {0};
              UpdateDisplayConfig();
@@ -3554,11 +4017,39 @@ index bc542f1..7e377df 100644
 +            if (GetCustomResolution(&custom) && custom.XResolution >= 640 && custom.YResolution >= 480)
              {
                  VIOGPU_DISP_MODE current = {0};
++                ULONG wantNum = 0, wantDen = 0;
++                bool hasWantRefresh = GetActiveRefreshRate(&wantNum, &wantDen);
++                ULONG curNum = 0, curDen = 0;
++                bool hasCurRefresh = hasWantRefresh && GetCurrentRefreshRate(&curNum, &curDen);
++                UINT wantHz = hasWantRefresh ? RoundedHz(wantNum, wantDen) : 0;
++                UINT curHz = hasCurRefresh ? RoundedHz(curNum, curDen) : wantHz;
++
                  // The resolution event fires for every host display event, not only
-@@ -297,6 +291,19 @@ void GpuAdapter::Run()
-                     SetResolution(&custom);
+                 // for actual mode changes.  SetDisplayConfig with SDC_APPLY forces a
+                 // modeset (screen blank + DWM swapchain rebuild) even when the
+                 // supplied mode equals the current one, so skip no-op applies.
+                 if (GetCurrentResolution(&current) && current.XResolution == custom.XResolution &&
+-                    current.YResolution == custom.YResolution)
++                    current.YResolution == custom.YResolution && (!hasWantRefresh || curHz == wantHz))
+                 {
+-                    PrintMessage(L"%ws resolution unchanged (%dx%d), skipping apply\n",
++                    PrintMessage(L"%ws mode unchanged (%dx%d @ %uHz), skipping apply\n",
+                                  __FUNCTIONW__,
+                                  custom.XResolution,
+-                                 custom.YResolution);
++                                 custom.YResolution,
++                                 wantHz);
                  }
-             }
+                 else
+                 {
+-                    SetResolution(&custom);
++                    SetResolution(&custom, wantNum, wantDen);
+                 }
++                if (hasWantRefresh && wantHz > 0)
++                {
++                    SyncDwmRefreshRate(wantHz);
++                }
++            }
 +        };
 +
 +        // Sync once on startup in case a host resize arrived while locked or before logon.
@@ -3570,11 +4061,26 @@ index bc542f1..7e377df 100644
 +            if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0)
 +            {
 +                break;
-+            }
+             }
 +            applyIfNeeded();
          }
      }
  }
+diff --git a/viogpuap/GpuAdapter.h b/viogpuap/GpuAdapter.h
+index 4b1db54..2c00997 100644
+--- a/viogpuap/GpuAdapter.h
++++ b/viogpuap/GpuAdapter.h
+@@ -77,7 +77,9 @@ class GpuAdapter
+     bool GetCurrentResolution(PVIOGPU_DISP_MODE mode);
+     DISPLAYCONFIG_MODE_INFO *GetDisplayConfig(UINT index);
+     bool GetCustomResolution(PVIOGPU_DISP_MODE mode);
+-    bool SetResolution(PVIOGPU_DISP_MODE mode);
++    bool GetActiveRefreshRate(ULONG *pNum, ULONG *pDen);
++    bool GetCurrentRefreshRate(ULONG *pNum, ULONG *pDen);
++    bool SetResolution(PVIOGPU_DISP_MODE mode, ULONG wantNum = 0, ULONG wantDen = 0);
+     void UpdateDisplayConfig(void);
+     void ClearDisplayConfig(void);
+ 
 diff --git a/viogpuap/viogpuap.vcxproj b/viogpuap/viogpuap.vcxproj
 index 8c7e70b..6a7949c 100755
 --- a/viogpuap/viogpuap.vcxproj

@@ -734,7 +734,7 @@ public final class Engine {
                     var fired = false
                     if deadline != 0 && now >= deadline {
                         if !masked {
-                            engine_ctx_post_vector(ctx, UInt8(truncatingIfNeeded: lvt), false)
+                            _ = engine_ctx_post_vector(ctx, UInt8(truncatingIfNeeded: lvt), false)
                             fired = true
                         }
                         ctx.pointee.stat_apic_timer &+= 1
@@ -1077,7 +1077,7 @@ public final class Engine {
                 // Fast path: single-target Fixed IPI (99% of remote IPIs) — zero heap allocation, single uncontended lock.
                 let idx = rawMask.trailingZeroBitCount
                 if idx < gate.byIndex.count, let target = gate.byIndex[idx] {
-                    c.pointee.req_r.0 = target.tryPostVector(vec, level: false) ? 0 : 1
+                    c.pointee.req_r.0 = target.tryPostVector(vec, level: false).handled ? 0 : 1
                 } else {
                     c.pointee.req_r.0 = 1
                 }
@@ -1107,7 +1107,7 @@ public final class Engine {
                     let idx = postMask.trailingZeroBitCount
                     postMask &= postMask &- 1
                     if let target = gate.byIndex[idx] {
-                        engine_ctx_post_vector(target.ctx, vec, false)
+                        _ = engine_ctx_post_vector(target.ctx, vec, false)
                     }
                 }
             }
@@ -1388,21 +1388,21 @@ public final class Engine {
 
     /// Any thread: a vector for the virtual APIC's IRR, as an IO-APIC or MSI would deliver.
     public func postVector(_ vector: UInt8, level: Bool) {
-        engine_ctx_post_vector(ctx, vector, level)
+        _ = engine_ctx_post_vector(ctx, vector, level)
         apicWake()
     }
 
     /// Any thread (hybrid): deliver a vector directly into the in-VM APIC if this vCPU currently owns it.
-    public func tryPostVector(_ vector: UInt8, level: Bool) -> Bool {
+    public func tryPostVector(_ vector: UInt8, level: Bool) -> (handled: Bool, delivered: Bool) {
         apicLock.lock()
         guard apicActive else {
             apicLock.unlock()
-            return false
+            return (false, false)
         }
-        engine_ctx_post_vector(ctx, vector, level)
+        let delivered = engine_ctx_post_vector(ctx, vector, level)
         apicLock.unlock()
         apicWake()
-        return true
+        return (true, delivered)
     }
 
     /// While stopped: sync QEMU's APICCommonState into the engine's in-VM APIC and arm CNTV.

@@ -7,14 +7,16 @@
 
 void engine_spin_hint(void) { __asm__ volatile("yield"); }
 
-void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level) {
+bool engine_ctx_post_vector(void *ctx, uint8_t vector, bool level) {
     EngineCtx *c = ctx;
+    uint32_t idx = vector / 32;
     uint32_t bit = 1u << (vector & 31);
-    if (level)
-        __atomic_fetch_or(&c->apic_host_level[vector / 32], bit, __ATOMIC_RELEASE);
-    else
-        __atomic_fetch_or(&c->apic_host_irr[vector / 32], bit, __ATOMIC_RELEASE);
+    uint32_t prev_host = level
+        ? __atomic_fetch_or(&c->apic_host_level[idx], bit, __ATOMIC_ACQ_REL)
+        : __atomic_fetch_or(&c->apic_host_irr[idx], bit, __ATOMIC_ACQ_REL);
+    uint32_t prev_irr = __atomic_load_n(&c->apic_irr[idx], __ATOMIC_ACQUIRE);
     __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_RELEASE);
+    return ((prev_host | prev_irr) & bit) == 0;
 }
 
 void engine_ctx_apic_sync_from_host(void *ctx, const EngineApicState *s, uint64_t guest_cnt) {

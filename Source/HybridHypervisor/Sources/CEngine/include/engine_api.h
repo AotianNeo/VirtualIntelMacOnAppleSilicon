@@ -136,7 +136,7 @@ void engine_request_exit(EngineHandle *engine);
 void engine_request_boundary(EngineHandle *engine); // kick: engine_run returns ENGINE_RUN_BOUNDARY at the next x86 boundary
 void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pending vectors
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
-bool engine_try_post_vector(EngineHandle *engine, uint8_t vector, bool level);
+bool engine_try_post_vector(EngineHandle *engine, uint8_t vector, bool level, bool *delivered_out);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
 // monitor exit after a kick; a guest polling the written memory could see the old state for that long.
 // Returns whether the engine tracks any page written: code it translated, or a page table it shadows.
@@ -187,7 +187,7 @@ void engine_apic_sync_from_host(EngineHandle *engine, const EngineApicState *sta
 void engine_apic_sync_to_host(EngineHandle *engine, EngineApicState *state);
 
 // Atomic helpers the Swift side needs, implemented in C.
-void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
+bool engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
 void engine_ctx_apic_sync_from_host(void *ctx, const EngineApicState *state, uint64_t guest_cnt);
 void engine_ctx_apic_sync_to_host(void *ctx, EngineApicState *state, uint64_t guest_cnt);
 void engine_ctx_set_stop(void *ctx);

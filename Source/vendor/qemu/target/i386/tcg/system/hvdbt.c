@@ -39,6 +39,7 @@
 #include "hw/i386/apic.h"
 #include "hw/i386/apic_internal.h"
 #include "hw/intc/ioapic.h"
+#include "hw/intc/kvm_irqcount.h"
 #include "hw/i386/x86.h"
 #include "system/address-spaces.h"
 #include "system/cpu-timers.h"
@@ -1038,7 +1039,12 @@ static bool hvdbt_apic_try_inject(CPUState *cs, int vector, int trigger_mode)
     if (!engine) {
         return false;
     }
-    return engine_try_post_vector(engine, (uint8_t)vector, trigger_mode != 0);
+    bool delivered = false;
+    if (!engine_try_post_vector(engine, (uint8_t)vector, trigger_mode != 0, &delivered)) {
+        return false;
+    }
+    kvm_report_irq_delivered(delivered ? 1 : 0);
+    return true;
 }
 
 static void hvdbt_apic_eoi(void *opaque, uint8_t vector)

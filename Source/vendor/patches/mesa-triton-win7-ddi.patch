@@ -834,10 +834,10 @@ index f012201..92c249f 100644
  
 diff --git a/src/virtio/neptune/triton/tritonDDI9.c b/src/virtio/neptune/triton/tritonDDI9.c
 new file mode 100644
-index 0000000..15af98a
+index 0000000..1cd07dc
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9.c
-@@ -0,0 +1,2950 @@
+@@ -0,0 +1,2955 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -2143,7 +2143,8 @@ index 0000000..15af98a
 +    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
 +    if (!dev || !pData || !dev->pCtx1) return S_OK;
 +    if (++dev->nClear <= 3)
-+        TR9_LOG("Clear flags=0x%x color=0x%08x nRect=%u", pData->Flags, pData->FillColor, NumRect);
++        TR_LOG_HOT("[tr9:%u] Clear flags=0x%x color=0x%08x nRect=%u",
++                   (unsigned)GetCurrentProcessId(), pData->Flags, pData->FillColor, NumRect);
 +
 +    FLOAT rgba[4];
 +    tr9_color_to_float4(pData->FillColor, rgba);
@@ -2308,8 +2309,9 @@ index 0000000..15af98a
 +    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
 +    if (!dev || !pData) return S_OK;
 +    if (++dev->nBlt <= 3)
-+        TR9_LOG("Blt src=%p dst=%p flags=0x%x",
-+                (void *)pData->hSrcResource, (void *)pData->hDstResource, pData->Flags.Value);
++        TR_LOG_HOT("[tr9:%u] Blt src=%p dst=%p flags=0x%x",
++                   (unsigned)GetCurrentProcessId(),
++                   (void *)pData->hSrcResource, (void *)pData->hDstResource, pData->Flags.Value);
 +
 +    TRITON_RES9 *src = (TRITON_RES9 *)pData->hSrcResource;
 +    TRITON_RES9 *dst = (TRITON_RES9 *)pData->hDstResource;
@@ -2394,8 +2396,9 @@ index 0000000..15af98a
 +    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
 +    if (!dev || !pData) return S_OK;
 +    if (++dev->nTexBlt <= 3)
-+        TR9_LOG("TexBlt src=%p dst=%p face=%u",
-+                (void *)pData->hSrcResource, (void *)pData->hDstResource, pData->CubeMapFace);
++        TR_LOG_HOT("[tr9:%u] TexBlt src=%p dst=%p face=%u",
++                   (unsigned)GetCurrentProcessId(),
++                   (void *)pData->hSrcResource, (void *)pData->hDstResource, pData->CubeMapFace);
 +
 +    TRITON_RES9 *src = (TRITON_RES9 *)pData->hSrcResource;
 +    TRITON_RES9 *dst = (TRITON_RES9 *)pData->hDstResource;
@@ -3052,8 +3055,9 @@ index 0000000..15af98a
 +    TRITON_RES9 *res = (TRITON_RES9 *)pData->hResource;
 +    if (!res) return E_INVALIDARG;
 +    if (++dev->nLock <= 3)
-+        TR9_LOG("Lock res=%p %ux%u buf=%d dyn=%d sys=%d fl=0x%x",
-+                (void *)res, res->width, res->height, res->isBuffer, res->isDynamic, res->isSysMem, pData->Flags.Value);
++        TR_LOG_HOT("[tr9:%u] Lock res=%p %ux%u buf=%d dyn=%d sys=%d fl=0x%x",
++                   (unsigned)GetCurrentProcessId(),
++                   (void *)res, res->width, res->height, res->isBuffer, res->isDynamic, res->isSysMem, pData->Flags.Value);
 +
 +    UINT subIdx = (!res->isBuffer && pData->SubResourceIndex < res->subresCount) ? pData->SubResourceIndex : 0u;
 +    TR9_SUBRES_INFO *sub = &res->pSubres[subIdx];
@@ -3259,10 +3263,11 @@ index 0000000..15af98a
 +    TRITON_RES9 *dst = (TRITON_RES9 *)pData->hDstResource;
 +    D3DKMT_HANDLE dstAlloc = dst ? (dst->hKmAllocation ? dst->hKmAllocation : dst->hOpenKmAllocation) : 0;
 +    if (++dev->nPresent <= 3)
-+        TR9_LOG("Present src=%p(0x%x %ux%u) dst=%p(0x%x res=%p %ux%u) ctx=%p flip=%u fl=0x%x",
-+                (void *)src, src ? src->hKmAllocation : 0u, src ? src->width : 0u, src ? src->height : 0u,
-+                (void *)dst, dstAlloc, dst ? (void *)dst->pResource : NULL, dst ? dst->width : 0u, dst ? dst->height : 0u,
-+                (void *)dev->hContext, (UINT)pData->FlipInterval, (UINT)pData->Flags.Value);
++        TR_LOG_HOT("[tr9:%u] Present src=%p(0x%x %ux%u) dst=%p(0x%x res=%p %ux%u) ctx=%p flip=%u fl=0x%x",
++                   (unsigned)GetCurrentProcessId(),
++                   (void *)src, src ? src->hKmAllocation : 0u, src ? src->width : 0u, src ? src->height : 0u,
++                   (void *)dst, dstAlloc, dst ? (void *)dst->pResource : NULL, dst ? dst->width : 0u, dst ? dst->height : 0u,
++                   (void *)dev->hContext, (UINT)pData->FlipInterval, (UINT)pData->Flags.Value);
 +
 +    if (src && src->pPresentCompanion && src->pResource && dev->pCtx1) {
 +        if (src->sampleCount > 1) {
@@ -12726,10 +12731,10 @@ index 7970564..1d54932 100644
  
  TR_CALC_PRIVATE_SIZE(tritonCalcPrivateSRVSize, TRITON_SRVIEW,
 diff --git a/src/virtio/neptune/triton/triton_log.h b/src/virtio/neptune/triton/triton_log.h
-index b9a7ad0..20b05b1 100644
+index b9a7ad0..fe525a1 100644
 --- a/src/virtio/neptune/triton/triton_log.h
 +++ b/src/virtio/neptune/triton/triton_log.h
-@@ -15,14 +15,54 @@
+@@ -15,14 +15,70 @@
  
  #include <windows.h>
  #include <stdio.h>
@@ -12762,6 +12767,22 @@ index b9a7ad0..20b05b1 100644
 +                           OPEN_EXISTING, 0, NULL);
 +    if (h == INVALID_HANDLE_VALUE)
 +        return;
++
++    static LONG s_baudInit = 0;
++    if (InterlockedCompareExchange(&s_baudInit, 1, 0) == 0)
++    {
++        DCB dcb;
++        memset(&dcb, 0, sizeof(dcb));
++        dcb.DCBlength = sizeof(dcb);
++        if (GetCommState(h, &dcb))
++        {
++            dcb.BaudRate = CBR_115200;
++            dcb.ByteSize = 8;
++            dcb.Parity = NOPARITY;
++            dcb.StopBits = ONESTOPBIT;
++            SetCommState(h, &dcb);
++        }
++    }
 +
 +    char buf[560];
 +    DWORD len = 0;
