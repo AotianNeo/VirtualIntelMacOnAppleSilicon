@@ -317,6 +317,7 @@ bool tr_alignment_keeps(const Insn *in);
 int emit_aes_chain(const Insn *list, int start_idx, int count);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 void emit_x87(const Insn *in); // OP_X87
+u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: fxsave and fxrstor at EL0, the monitor call the caller emits next as the slow path
 int emit_x87_fldcw_fist_bracket(const Insn *list, int start_idx, int count);
 int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx, int count);
 u32 *tr_internal_target(u64 target, int upto);
