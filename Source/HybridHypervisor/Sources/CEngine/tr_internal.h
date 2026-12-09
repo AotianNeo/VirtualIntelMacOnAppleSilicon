@@ -25,7 +25,7 @@ typedef int64_t i64;
 #define LR R_LR
 #define CTX R_CTX
 #define XZR 31
-#define V_S0 24 // SIMD scratch, v24-v31 are free
+#define V_S0 24 // SIMD scratch: v24-v31 (v24-v25 scratch + d26-d31 x87 Turbo pool). v16-v23 are the upper halves of ymm0-7, see engine_abi.h
 #define V_S1 25
 #define V_S2 26
 #define V_MEM 30 // memory operand of the current SSE instruction
