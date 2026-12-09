@@ -21,6 +21,7 @@ bool tr_fpcr_merges_scalar;
 bool tr_profile_shift_helpers;
 bool tr_inline_shr8;
 bool tr_page_rep;
+bool tr_recip_tables;
 int tr_cpl;
 bool tr_compat;
 bool tr_single_step;
@@ -2178,6 +2179,7 @@ void tr_init(const TrConfig *config) {
     tr_profile_shift_helpers = cfg.profile_shift_helpers;
     tr_inline_shr8 = cfg.inline_shr8;
     tr_page_rep = cfg.page_rep;
+    tr_recip_tables = cfg.recip_tables;
     stats.inline_shr8_enabled = cfg.inline_shr8;
     stats.page_rep_enabled = cfg.page_rep;
     stats.retain_shared_dead_enabled = cfg.retain_shared_dead;
