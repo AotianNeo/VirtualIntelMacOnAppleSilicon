@@ -699,6 +699,22 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
     cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
 }
 
+static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
+                           uint64_t cr3, uint64_t cr0, uint64_t cr4, uint64_t efer,
+                           uint64_t xcr0, uint32_t cpl, uint32_t out[4])
+{
+    CPUState *cs = opaque;
+    CPUX86State *env = cpu_env(cs);
+    (void)args_va;
+    (void)cr3;
+    (void)cr0;
+    (void)efer;
+    (void)cpl;
+    env->cr[4] = cr4;
+    env->xcr0 = xcr0;
+    cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+}
+
 static int hvdbt_qos_policy(void)
 {
     static int mode = -1; /* 0=user_initiated (default), 1=perf, 2=eco, 3=adaptive */
@@ -1588,6 +1604,7 @@ static void hvdbt_set_ops(EngineMachineOps *ops, CPUState *cs)
         .read_msr = hvdbt_read_msr,
         .write_msr = hvdbt_write_msr,
         .cpuid = hvdbt_cpuid,
+        .cpuid_ex = hvdbt_cpuid_ex,
         .acknowledge_interrupt = hvdbt_acknowledge_interrupt,
         .has_interrupt_waiting = hvdbt_has_interrupt,
         .wait_for_interrupt = hvdbt_wait,

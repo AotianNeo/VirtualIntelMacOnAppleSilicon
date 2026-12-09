@@ -116,8 +116,8 @@ typedef struct {
 
 typedef struct {
     u32 leaf, subleaf, eax, ebx, ecx, edx;
-    u64 xcr0;
-    u8 cr4_osxsave, valid;
+    u64 stamp, xcr0;
+    u8 cr4_osxsave;
 } CpuidCacheEntry;
 
 typedef struct {
@@ -171,6 +171,7 @@ typedef struct {
     bool last_tr_single;
     bool hw_bp_ok, hw_bp_active;
     CpuidCacheEntry cpuid_cache[16];
+    u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0;
     u8 fx_area[832] __attribute__((aligned(16))); // fxsave/xsave save formats, one at a time
 } MonCpu;
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
@@ -283,6 +284,8 @@ static u64 pt_write_seq;
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d);
 
 static inline void hostcall(u64 code) {
+    if (code != HC_CPUID)
+        me->cpuid_stamp++;
     register u64 x0 __asm__("x0") = code;
     __asm__ volatile("hvc #1" : : "r"(x0) : "memory");
 }
@@ -7230,11 +7233,22 @@ void mon_sync(void) {
                 break;
             }
             case SVC_CPUID: {
+                // The host answers from state of its own for this vCPU, which only a call into it can change, and hostcall drops what is kept
+                // here at every call but this one. So a leaf asked again with no call between has the answer the host would give. Leaves
+                // 4xxxxxxx are calls with effects, VIMV among them: never kept, and they drop the rest.
                 u32 leaf = (u32)c->x[0], subleaf = (u32)c->x[1];
+                if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0) {
+                    me->cpuid_stamp++;
+                    me->cpuid_cr4 = c->cr4;
+                    me->cpuid_xcr0 = c->xcr0;
+                }
                 u8 osx = (u8)((c->cr4 >> 18) & 1);
                 u32 slot = (leaf ^ (leaf >> 4) ^ (subleaf * 31u)) & 15u;
                 CpuidCacheEntry *ce = &me->cpuid_cache[slot];
-                if (leaf != 0x40000560u && ce->valid && ce->leaf == leaf && ce->subleaf == subleaf &&
+                bool keep = leaf >> 28 != 4;
+                if (!keep)
+                    me->cpuid_stamp++;
+                if (keep && ce->stamp == me->cpuid_stamp + 1 && ce->leaf == leaf && ce->subleaf == subleaf &&
                     ce->cr4_osxsave == osx && ce->xcr0 == c->xcr0) {
                     c->x[0] = ce->eax;
                     c->x[3] = ce->ebx;
@@ -7250,7 +7264,8 @@ void mon_sync(void) {
                 c->x[3] = c->req_r[1];
                 c->x[1] = c->req_r[2];
                 c->x[2] = c->req_r[3];
-                if (leaf != 0x40000560u) {
+                ce->stamp = keep ? me->cpuid_stamp + 1 : 0;
+                if (keep) {
                     ce->leaf = leaf;
                     ce->subleaf = subleaf;
                     ce->eax = (u32)c->req_r[0];
@@ -7259,7 +7274,6 @@ void mon_sync(void) {
                     ce->edx = (u32)c->req_r[3];
                     ce->xcr0 = c->xcr0;
                     ce->cr4_osxsave = osx;
-                    ce->valid = 1;
                 }
                 break;
             }
@@ -7509,7 +7523,7 @@ void mon_sync(void) {
                     x86_ud();
                     break;
                 }
-                if ((u32)c->x[1] != 0 || !(val & 1ULL) || (val & ~7ULL) || ((val & 4ULL) && !(val & 2ULL))) {
+                if (c->cpl != 0 || (u32)c->x[1] != 0 || !(val & 1ULL) || (val & ~7ULL) || ((val & 4ULL) && !(val & 2ULL))) {
                     x86_gp0();
                     break;
                 }
