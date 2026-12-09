@@ -101,10 +101,18 @@ index 2826778..c37c419 100644
      case DLL_PROCESS_DETACH:
          TR_LOG("DllMain DLL_PROCESS_DETACH");
 diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
-index 8956126..85ef9d4 100644
+index 8956126..f327426 100644
 --- a/src/virtio/neptune/triton/triton.h
 +++ b/src/virtio/neptune/triton/triton.h
-@@ -315,6 +315,12 @@ typedef struct TRITON_RESOURCE {
+@@ -87,6 +87,7 @@ typedef struct TRITON_DEVICE {
+      * of either stage rebinds it. Weak refs, cleared from the destroy path. */
+     struct TRITON_SHADER           *pCurrentGS;
+     struct TRITON_SHADER           *pCurrentDS;
++    BOOL                            soOnlyGsDirty;
+ 
+     /* The reconciled VS currently bound on the context, or NULL when the app's
+      * own VS is bound.  A reconciled VS belongs to one layout; if a resolve
+@@ -315,6 +316,12 @@ typedef struct TRITON_RESOURCE {
       * via SET_SCANOUT_BLOB. */
      BOOL                   IsPresentable;
  
@@ -117,7 +125,7 @@ index 8956126..85ef9d4 100644
      /* KM allocation backing this resource's virtio-gpu blob (shared
       * textures and primaries; 0 otherwise).  Owned by the creator;
       * consumers leave it 0 and release their opened allocation by
-@@ -446,6 +452,8 @@ typedef enum TRITON_SHADER_KIND {
+@@ -446,8 +453,19 @@ typedef enum TRITON_SHADER_KIND {
  
  typedef struct TRITON_QUERY {
      ID3D11Query       *pQuery;
@@ -125,7 +133,49 @@ index 8956126..85ef9d4 100644
 +    D3D11_QUERY        queryType;
  } TRITON_QUERY, *PTRITON_QUERY;
  
++#define TRITON_SO_CACHE_SIZE 16
++
++typedef struct TRITON_SO_ENTRY {
++    UINT64                 SourceCookie; /* 0 = empty */
++    ID3D11GeometryShader  *pGS;
++    BOOL                   Failed;
++    UINT64                 LastUse;
++} TRITON_SO_ENTRY;
++
  typedef struct TRITON_SHADER {
+     TRITON_SHADER_KIND     kind;
+     void                  *pBytecode;   /* heap copy; freed on destroy */
+@@ -464,16 +482,16 @@ typedef struct TRITON_SHADER {
+     } u;
+     /* Stream-output-only GS (created without bytecode): no GS runs, the
+      * bound VS/DS output is streamed. The DDI declaration is kept as given;
+-     * the host object is made from the source stage's bytecode once both are
+-     * bound and remade when the source changes (SoSourceCookie). */
++     * host objects are built lazily at Draw time per source stage's bytecode
++     * and cached in aSo[] by SourceCookie. */
+     BOOL                   fSoOnly;
+     D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *pSoDecl;
+     UINT                   cSoDecl;
+     UINT                   SoStrides[D3D11_SO_BUFFER_SLOT_COUNT];
+     UINT                   cSoStrides;
+     UINT                   SoRasterizedStream;
+-    ID3D11GeometryShader  *pSoOnlyGS;
+-    UINT64                 SoSourceCookie;
++    TRITON_SO_ENTRY        aSo[TRITON_SO_CACHE_SIZE];
++    UINT64                 SoClock;
+     /* A PS that reads vCoverage keeps its bytecode for the copies bound under
+      * target-independent rasterization, one per ForcedSampleCount N in slot
+      * log2(N) - 1 (N = 2, 4, 8, 16).  TirTried marks the slots attempted; a
+@@ -496,6 +514,9 @@ void tritonApplyBlendState(PTRITON_DEVICE pD);
+  * target-independent rasterization for it (tritonShader.c). */
+ void tritonUpdateTirPixelShader(PTRITON_DEVICE pD);
+ 
++/* Resolve and bind a lazy stream-output-only GS before a draw (tritonShader.c). */
++void tritonEnsureSoOnlyGS(PTRITON_DEVICE pD);
++
+ /* Fill r's present companion, if any (tritonResource.c). */
+ void tritonResourceSyncPresentCompanion(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
+ 
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
 index f012201..92c249f 100644
 --- a/src/virtio/neptune/triton/tritonDDI.c
@@ -2194,7 +2244,7 @@ index 0000000..012af0b
 +    return S_OK;
 +}
 diff --git a/src/virtio/neptune/triton/tritonDxgi.c b/src/virtio/neptune/triton/tritonDxgi.c
-index 43541ff..0f92432 100644
+index 43541ff..0f1bfe8 100644
 --- a/src/virtio/neptune/triton/tritonDxgi.c
 +++ b/src/virtio/neptune/triton/tritonDxgi.c
 @@ -573,7 +573,10 @@ tritonPresentSubmitCb(PTRITON_DEVICE pD, DXGIDDICB_PRESENT *cb)
@@ -2236,7 +2286,31 @@ index 43541ff..0f92432 100644
  }
  
  static HRESULT APIENTRY
-@@ -783,6 +797,7 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+@@ -744,7 +758,6 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+       ID3D11Resource *tmpRes    = r0->pResource;
+       ID3D11Resource *tmpComp   = r0->pPresentCompanion;
+       D3DKMT_HANDLE   tmpAlloc  = r0->hKMAllocation;
+-      HANDLE          tmpAllocR = r0->hKMAllocResource;
+       BOOL            tmpShared = r0->IsShared;
+       D3DKMT_HANDLE   tmpImpA   = r0->hImportAlloc;
+       D3DKMT_HANDLE   tmpImpR   = r0->hImportResKmt;
+@@ -754,7 +767,6 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+          a->pResource     = b->pResource;
+          a->pPresentCompanion = b->pPresentCompanion;
+          a->hKMAllocation = b->hKMAllocation;
+-         a->hKMAllocResource = b->hKMAllocResource;
+          a->IsShared      = b->IsShared;
+          a->hImportAlloc  = b->hImportAlloc;
+          a->hImportResKmt = b->hImportResKmt;
+@@ -765,7 +777,6 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+          last->pResource     = tmpRes;
+          last->pPresentCompanion = tmpComp;
+          last->hKMAllocation = tmpAlloc;
+-         last->hKMAllocResource = tmpAllocR;
+          last->IsShared      = tmpShared;
+          last->hImportAlloc  = tmpImpA;
+          last->hImportResKmt = tmpImpR;
+@@ -783,6 +794,7 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
      * required to reapply currently bound views" — MSDN). */
     {
        const D3D11DDI_CORELAYER_DEVICECALLBACKS *cb = pD->pUMCallbacks;
@@ -2244,7 +2318,7 @@ index 43541ff..0f92432 100644
        if (cb) {
           if (cb->pfnStateVsSrvCb)
              cb->pfnStateVsSrvCb(pD->hRTCoreLayer, 0,
-@@ -793,20 +808,22 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+@@ -793,20 +805,22 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
           if (cb->pfnStatePsSrvCb)
              cb->pfnStatePsSrvCb(pD->hRTCoreLayer, 0,
                                  D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
@@ -2281,7 +2355,7 @@ index 43541ff..0f92432 100644
           if (cb->pfnStateOmRenderTargetsCb)
              cb->pfnStateOmRenderTargetsCb(pD->hRTCoreLayer);
        }
-@@ -1074,6 +1091,7 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -1074,6 +1088,7 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
     /* Have the runtime replay the app's bindings for everything touched. */
     {
        const D3D11DDI_CORELAYER_DEVICECALLBACKS *cb = pD->pUMCallbacks;
@@ -2289,7 +2363,7 @@ index 43541ff..0f92432 100644
        if (cb) {
           if (cb->pfnStateOmRenderTargetsCb)
              cb->pfnStateOmRenderTargetsCb(pD->hRTCoreLayer);
-@@ -1095,10 +1113,12 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -1095,10 +1110,12 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
              cb->pfnStatePsShaderCb(pD->hRTCoreLayer);
           if (cb->pfnStateGsShaderCb)
              cb->pfnStateGsShaderCb(pD->hRTCoreLayer);
@@ -2306,7 +2380,7 @@ index 43541ff..0f92432 100644
           if (cb->pfnStatePsSrvCb)
              cb->pfnStatePsSrvCb(pD->hRTCoreLayer, 0, 1);
           if (cb->pfnStatePsSamplerCb)
-@@ -1529,9 +1549,10 @@ tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
+@@ -1529,9 +1546,10 @@ tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
     } else if (IS_DXGI1_2_BASE_FUNCTIONS(pArgs->Interface, pArgs->Version)) {
        triton_fill_1_2(pArgs->DXGIBaseDDI.pDXGIDDIBaseFunctions3);
        TR_LOG("InstallDXGIFuncs: tier DXGI1_2");
@@ -2467,10 +2541,80 @@ index 6297e75..3597799 100644
      r->hKMAllocResource = NULL;
      r->IsShared         = FALSE;
 diff --git a/src/virtio/neptune/triton/tritonShader.c b/src/virtio/neptune/triton/tritonShader.c
-index a2852e6..e03303f 100644
+index a2852e6..b1979b1 100644
 --- a/src/virtio/neptune/triton/tritonShader.c
 +++ b/src/virtio/neptune/triton/tritonShader.c
-@@ -453,7 +453,7 @@ static const TritonDxbcSig *tritonDxbcFindSig(const TritonDxbcSig *p, UINT cnt,
+@@ -131,7 +131,8 @@ static void tritonCreateShaderCommon(D3D10DDI_HDEVICE hDevice, TRITON_SHADER_KIN
+     s->fSoOnly        = FALSE;
+     s->pSoDecl        = NULL;
+     s->cSoDecl        = 0;
+-    s->pSoOnlyGS      = NULL;
++    memset(s->aSo, 0, sizeof(s->aSo));
++    s->SoClock        = 0;
+     s->fReadsCoverage = FALSE;
+     memset(s->apTirPS, 0, sizeof(s->apTirPS));
+     s->TirTried       = 0;
+@@ -229,14 +230,23 @@ tritonDestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_SHADER s = (PTRITON_SHADER)(hShader.pDrvPrivate);
+     if (!s) return;
+-    if (pD && pD->pCurrentVS == s) pD->pCurrentVS = NULL;
+-    if (pD && pD->pCurrentGS == s) pD->pCurrentGS = NULL;
+-    if (pD && pD->pCurrentDS == s) pD->pCurrentDS = NULL;
++    if (pD && pD->pCurrentVS == s) {
++        pD->pCurrentVS = NULL;
++        if (pD->pCurrentGS && pD->pCurrentGS->fSoOnly) pD->soOnlyGsDirty = TRUE;
++    }
++    if (pD && pD->pCurrentGS == s) { pD->pCurrentGS = NULL; pD->soOnlyGsDirty = FALSE; }
++    if (pD && pD->pCurrentDS == s) {
++        pD->pCurrentDS = NULL;
++        if (pD->pCurrentGS && pD->pCurrentGS->fSoOnly) pD->soOnlyGsDirty = TRUE;
++    }
+     if (pD && pD->pCurrentPS == s) { pD->pCurrentPS = NULL; pD->pSentPS = NULL; }
+     for (UINT i = 0; i < 4; ++i)
+         if (s->apTirPS[i]) { ID3D11PixelShader_Release(s->apTirPS[i]); s->apTirPS[i] = NULL; }
+     if (s->u.pDeviceChild) { ID3D11DeviceChild_Release(s->u.pDeviceChild); s->u.pDeviceChild = NULL; }
+-    if (s->pSoOnlyGS)      { ID3D11GeometryShader_Release(s->pSoOnlyGS);  s->pSoOnlyGS = NULL; }
++    for (UINT i = 0; i < TRITON_SO_CACHE_SIZE; ++i) {
++        if (s->aSo[i].pGS) { ID3D11GeometryShader_Release(s->aSo[i].pGS); s->aSo[i].pGS = NULL; }
++        s->aSo[i].SourceCookie = 0;
++    }
+     if (s->pSoDecl)        { HeapFree(GetProcessHeap(), 0, s->pSoDecl);    s->pSoDecl = NULL; }
+     if (s->pBytecode)      { HeapFree(GetProcessHeap(), 0, s->pBytecode);  s->pBytecode = NULL; }
+     s->cbBytecode = 0;
+@@ -257,7 +267,8 @@ tritonVsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+     if (!tritonResolveInputLayout(pD))
+         ID3D11DeviceContext1_VSSetShader(pD->pCtx1,
+             (s && s->u.pVS) ? s->u.pVS : NULL, NULL, 0);
+-    tritonBindSoOnlyGS(pD);
++    if (pD->pCurrentGS && pD->pCurrentGS->fSoOnly)
++        pD->soOnlyGsDirty = TRUE;
+ }
+ 
+ /* Target-independent rasterization: a ForcedSampleCount N > 1 with render
+@@ -353,9 +364,10 @@ tritonGsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+     if (!pD) return;
+     pD->pCurrentGS = s;
+     if (s && s->fSoOnly) {
+-        tritonBindSoOnlyGS(pD);
++        pD->soOnlyGsDirty = TRUE;
+         return;
+     }
++    pD->soOnlyGsDirty = FALSE;
+     ID3D11DeviceContext1_GSSetShader(pD->pCtx1,
+         (s && s->u.pGS) ? s->u.pGS : NULL, NULL, 0);
+ }
+@@ -379,7 +391,8 @@ tritonDsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+     pD->pCurrentDS = s;
+     ID3D11DeviceContext1_DSSetShader(pD->pCtx1,
+         (s && s->u.pDS) ? s->u.pDS : NULL, NULL, 0);
+-    tritonBindSoOnlyGS(pD);
++    if (pD->pCurrentGS && pD->pCurrentGS->fSoOnly)
++        pD->soOnlyGsDirty = TRUE;
+ }
+ 
+ void APIENTRY
+@@ -453,7 +466,7 @@ static const TritonDxbcSig *tritonDxbcFindSig(const TritonDxbcSig *p, UINT cnt,
   *     Stream, BufferStridesInBytes[NumStrides], RasterizedStream. */
  
  TR_CALC_PRIVATE_SIZE(tritonCalcPrivateGSWithSOSize, TRITON_SHADER,
@@ -2479,10 +2623,52 @@ index a2852e6..e03303f 100644
  
  /* Fills the API SO declaration for a DDI one against the output signature
   * of the bytecode that will feed it. The DDI gives Stream + RegisterIndex +
-@@ -640,6 +640,45 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
+@@ -508,10 +521,22 @@ static BOOL tritonFillSoDecl(const void *pBytecode, SIZE_T cbBytecode,
+         }
+ 
+         if (!sig) {
+-            TR_LOG("CreateGSWithSO: SO entry %u (stream %u reg %u mask 0x%x) has "
+-                   "no output-signature match",
+-                   i, src->Stream, src->RegisterIndex, src->RegisterMask);
+-            complete = FALSE;
++            if (src->RegisterIndex != 0xFFFFFFFFu && m != 0) {
++                static LONG s_gapLogged = 0;
++                if (InterlockedIncrement(&s_gapLogged) <= 8) {
++                    TR_LOG("CreateGSWithSO: SO entry %u (stream %u reg %u mask 0x%x) "
++                           "unmatched -> hole",
++                           i, src->Stream, src->RegisterIndex, src->RegisterMask);
++                }
++            }
++            D3D11_SO_DECLARATION_ENTRY *dst = &dstEntries[i];
++            dst->Stream         = src->Stream;
++            dst->SemanticName   = NULL;
++            dst->SemanticIndex  = 0;
++            dst->StartComponent = 0;
++            dst->ComponentCount = count;
++            dst->OutputSlot     = (BYTE)src->OutputSlot;
++            continue;
+         }
+ 
+         D3D11_SO_DECLARATION_ENTRY *dst = &dstEntries[i];
+@@ -543,7 +568,8 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
+     s->fSoOnly        = FALSE;
+     s->pSoDecl        = NULL;
+     s->cSoDecl        = 0;
+-    s->pSoOnlyGS      = NULL;
++    memset(s->aSo, 0, sizeof(s->aSo));
++    s->SoClock        = 0;
+     s->fReadsCoverage = FALSE;
+     memset(s->apTirPS, 0, sizeof(s->apTirPS));
+     s->TirTried       = 0;
+@@ -640,12 +666,53 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
      tritonShaderDropUnusedBytecode(s);
  }
  
+-/* Binds the host object of a stream-output-only GS, made from the bound
+- * source stage's bytecode (DS when tessellating, else VS) and remade when
+- * that stage changed since the last bind. Nothing binds until a source
+- * exists. */
+-static void tritonBindSoOnlyGS(PTRITON_DEVICE pD)
 +void APIENTRY
 +tritonCreateGSWithSO_10(D3D10DDI_HDEVICE hDevice,
 +                        const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *pArgs,
@@ -2518,15 +2704,91 @@ index a2852e6..e03303f 100644
 +    a11.NumEntries           = pArgs->NumEntries;
 +    a11.BufferStridesInBytes = stride ? &stride : NULL;
 +    a11.NumStrides           = stride ? 1u : 0u;
-+    a11.RasterizedStream     = 0;
++    a11.RasterizedStream     = pArgs->pShaderCode ? 0u : D3D11_SO_NO_RASTERIZED_STREAM;
 +    tritonCreateGSWithSO_11(hDevice, &a11, hShader, hRTShader, pSigs);
 +}
 +
- /* Binds the host object of a stream-output-only GS, made from the bound
-  * source stage's bytecode (DS when tessellating, else VS) and remade when
-  * that stage changed since the last bind. Nothing binds until a source
++/* Lazily resolves and binds a stream-output-only GS at Draw time from the
++ * currently bound source stage's bytecode (DS when tessellating, else VS),
++ * caching compiled host objects per source shader cookie in s->aSo[]. */
++void tritonEnsureSoOnlyGS(PTRITON_DEVICE pD)
+ {
++    if (!pD || !pD->soOnlyGsDirty)
++        return;
++    pD->soOnlyGsDirty = FALSE;
+     PTRITON_SHADER gs = pD->pCurrentGS;
+     if (!gs || !gs->fSoOnly)
+         return;
+@@ -654,29 +721,47 @@ static void tritonBindSoOnlyGS(PTRITON_DEVICE pD)
+         ID3D11DeviceContext1_GSSetShader(pD->pCtx1, NULL, NULL, 0);
+         return;
+     }
+-    if (!gs->pSoOnlyGS || gs->SoSourceCookie != src->cookie) {
+-        if (gs->pSoOnlyGS) {
+-            ID3D11GeometryShader_Release(gs->pSoOnlyGS);
+-            gs->pSoOnlyGS = NULL;
++    TRITON_SO_ENTRY *ent = NULL;
++    for (UINT i = 0; i < TRITON_SO_CACHE_SIZE; ++i) {
++        if (gs->aSo[i].SourceCookie == src->cookie) {
++            ent = &gs->aSo[i];
++            ent->LastUse = ++gs->SoClock;
++            ID3D11DeviceContext1_GSSetShader(pD->pCtx1, ent->pGS, NULL, 0);
++            return;
+         }
+-        D3D11_SO_DECLARATION_ENTRY soEntries[D3D11_SO_STREAM_COUNT *
+-                                             D3D11_SO_OUTPUT_COMPONENT_COUNT];
+-        TritonDxbcSig dxsigs[128];
+-        HRESULT hr = E_INVALIDARG;
+-        if (tritonFillSoDecl(src->pBytecode, src->cbBytecode, gs->pSoDecl,
+-                             gs->cSoDecl, soEntries, dxsigs))
+-            hr = ID3D11Device1_CreateGeometryShaderWithStreamOutput(
+-                pD->pDev1, src->pBytecode, src->cbBytecode,
+-                soEntries, gs->cSoDecl, gs->SoStrides, gs->cSoStrides,
+-                gs->SoRasterizedStream, NULL, &gs->pSoOnlyGS);
+-        if (FAILED(hr)) {
+-            TR_LOG("SO-only GS: D3D11 create from %s bytecode failed 0x%08lx",
+-                   pD->pCurrentDS ? "DS" : "VS", hr);
+-            gs->pSoOnlyGS = NULL;
++    }
++    ent = &gs->aSo[0];
++    for (UINT i = 0; i < TRITON_SO_CACHE_SIZE; ++i) {
++        if (gs->aSo[i].SourceCookie == 0) {
++            ent = &gs->aSo[i];
++            break;
+         }
+-        gs->SoSourceCookie = src->cookie;
++        if (gs->aSo[i].LastUse < ent->LastUse)
++            ent = &gs->aSo[i];
++    }
++    if (ent->pGS) {
++        ID3D11GeometryShader_Release(ent->pGS);
++        ent->pGS = NULL;
+     }
+-    ID3D11DeviceContext1_GSSetShader(pD->pCtx1, gs->pSoOnlyGS, NULL, 0);
++    D3D11_SO_DECLARATION_ENTRY soEntries[D3D11_SO_STREAM_COUNT *
++                                         D3D11_SO_OUTPUT_COMPONENT_COUNT];
++    TritonDxbcSig dxsigs[128];
++    HRESULT hr = E_INVALIDARG;
++    if (tritonFillSoDecl(src->pBytecode, src->cbBytecode, gs->pSoDecl,
++                         gs->cSoDecl, soEntries, dxsigs))
++        hr = ID3D11Device1_CreateGeometryShaderWithStreamOutput(
++            pD->pDev1, src->pBytecode, src->cbBytecode,
++            soEntries, gs->cSoDecl, gs->SoStrides, gs->cSoStrides,
++            gs->SoRasterizedStream, NULL, &ent->pGS);
++    if (FAILED(hr)) {
++        TR_LOG("SO-only GS: D3D11 create from %s bytecode failed 0x%08lx",
++               pD->pCurrentDS ? "DS" : "VS", hr);
++        ent->pGS = NULL;
++    }
++    ent->SourceCookie = src->cookie;
++    ent->Failed       = FAILED(hr);
++    ent->LastUse      = ++gs->SoClock;
++    ID3D11DeviceContext1_GSSetShader(pD->pCtx1, ent->pGS, NULL, 0);
+ }
+ 
+ /* ---------- Lazy CreateInputLayout ----------
 diff --git a/src/virtio/neptune/triton/tritonState.c b/src/virtio/neptune/triton/tritonState.c
-index 4b20676..d2ac8d5 100644
+index 4b20676..b410998 100644
 --- a/src/virtio/neptune/triton/tritonState.c
 +++ b/src/virtio/neptune/triton/tritonState.c
 @@ -72,6 +72,39 @@ tritonDestroyBlendState(D3D10DDI_HDEVICE hDev, D3D10DDI_HBLENDSTATE hState)
@@ -2569,6 +2831,63 @@ index 4b20676..d2ac8d5 100644
  /* ---------- Blend (11.0 device table — D3D10.1 desc) ----------
   * The D3D11DDI_DEVICEFUNCS table installs a PFND3D10_1DDI_CREATEBLENDSTATE
   * slot, so the desc handed in here is D3D10_1_DDI_BLEND_DESC (per-RT
+@@ -571,6 +604,7 @@ tritonDraw(D3D10DDI_HDEVICE hDevice, UINT VertexCount, UINT StartVertexLocation)
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    tritonEnsureSoOnlyGS(pD);
+     ID3D11DeviceContext1_Draw(pD->pCtx1, VertexCount, StartVertexLocation);
+ }
+ 
+@@ -580,6 +614,7 @@ tritonDrawIndexed(D3D10DDI_HDEVICE hDevice, UINT IndexCount,
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    tritonEnsureSoOnlyGS(pD);
+     ID3D11DeviceContext1_DrawIndexed(pD->pCtx1, IndexCount, StartIndexLocation, BaseVertexLocation);
+ }
+ 
+@@ -590,6 +625,7 @@ tritonDrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    tritonEnsureSoOnlyGS(pD);
+     ID3D11DeviceContext1_DrawInstanced(pD->pCtx1, VertexCountPerInstance, InstanceCount,
+                                        StartVertexLocation, StartInstanceLocation);
+ }
+@@ -601,6 +637,7 @@ tritonDrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance,
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    tritonEnsureSoOnlyGS(pD);
+     ID3D11DeviceContext1_DrawIndexedInstanced(pD->pCtx1, IndexCountPerInstance, InstanceCount,
+                                               StartIndexLocation, BaseVertexLocation,
+                                               StartInstanceLocation);
+@@ -611,6 +648,8 @@ tritonDrawAuto(D3D10DDI_HDEVICE hDevice)
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
++    TR_STUB("DrawAuto");
++    tritonEnsureSoOnlyGS(pD);
+     ID3D11DeviceContext1_DrawAuto(pD->pCtx1);
+ }
+ 
+@@ -621,6 +660,7 @@ tritonDrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
+     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
+     if (!pD || !r || !r->pResource) return;
++    tritonEnsureSoOnlyGS(pD);
+     ID3D11DeviceContext1_DrawInstancedIndirect(
+         pD->pCtx1, (ID3D11Buffer *)r->pResource, Offset);
+ }
+@@ -632,6 +672,7 @@ tritonDrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
+     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
+     if (!pD || !r || !r->pResource) return;
++    tritonEnsureSoOnlyGS(pD);
+     ID3D11DeviceContext1_DrawIndexedInstancedIndirect(
+         pD->pCtx1, (ID3D11Buffer *)r->pResource, Offset);
+ }
 diff --git a/src/virtio/neptune/triton/tritonView.c b/src/virtio/neptune/triton/tritonView.c
 index 7970564..1d54932 100644
 --- a/src/virtio/neptune/triton/tritonView.c
