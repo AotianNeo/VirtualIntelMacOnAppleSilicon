@@ -87,6 +87,7 @@ python3 "$here/test-shuffle-imm.py" > /dev/null && echo "pass every pshufd, pshu
 python3 "$here/test-align-checks.py" > /dev/null && echo "pass alignment faults with repeated checks left out" || { echo "FAIL alignment faults"; fail=1; }
 python3 "$here/recip-tables.py" > /dev/null && echo "pass the rcpps and rsqrtps model is Rosetta for all 2^32 inputs" || { echo "FAIL rcpps and rsqrtps model against Rosetta"; fail=1; }
 python3 "$here/test-recip.py" > /dev/null && echo "pass rcpps and rsqrtps against the model, by instruction and by table" || { echo "FAIL rcpps and rsqrtps"; fail=1; }
+python3 "$here/test-rcl-popf.py" > /dev/null && echo "pass rcl and rcr at every count, popfq with every flag" || { echo "FAIL rcl, rcr or popfq"; fail=1; }
 python3 "$here/test-vex-forms.py" > /dev/null && echo "pass every VEX form, registers of both halves and every aliasing" || { echo "FAIL VEX forms"; fail=1; }
 python3 "$here/audit-isa-completeness.py" --strict --skip-corpus > /dev/null && echo "pass ISA completeness audit (Haswell-noTSX/Penryn)" || { echo "FAIL ISA completeness audit"; fail=1; }
 check_same corpus-O0 t_corpus_O0
