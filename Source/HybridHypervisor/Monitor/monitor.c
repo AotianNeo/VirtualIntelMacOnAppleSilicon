@@ -1598,7 +1598,7 @@ static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u
         if (!(*e & 1)) {
             int child = level - 1;
             // The child mirrors the guest table this entry points at. Below a large page there is none: it is a fracture.
-            u64 gt = level > w->leaf_level ? (*w->chain[level] & X_ADDR) : ~0ULL;
+            u64 gt = level > w->leaf_level ? (w->read[level] & X_ADDR) : ~0ULL; // what the walk read: the live entry may be gone already
             u64 mask = ~((1ULL << (12 + 9 * (child + 1))) - 1);
             u64 base = va & mask;
             u32 idx = pool_alloc(vi, (u32)child, gt, base);
@@ -2025,16 +2025,16 @@ static int shared_row(const Walk *w, const View *v, u64 rip) {
         w->leaf_level > (compat ? 0 : 1))
         return -1;
     if (compat) {
-        u64 directory = engine_shared_compat_domain(rip, *w->chain[1] & X_ADDR);
+        u64 directory = engine_shared_compat_domain(rip, w->read[1] & X_ADDR);
         if (c->cpl == 0)
             directory |= SHARED_COMPAT_KERNEL;
         return shared_row_lookup_or_add(directory, v, rip);
     }
-    int row = shared_row_lookup_or_add(*w->chain[2] & X_ADDR, v, rip);
+    int row = shared_row_lookup_or_add(w->read[2] & X_ADDR, v, rip);
     if (row >= 0)
         return row;
     if (w->leaf_level == 0 && engine_shared_user_pt_address(rip))
-        return shared_row_lookup_or_add(engine_shared_user_pt_domain(rip, *w->chain[1] & X_ADDR), v, rip);
+        return shared_row_lookup_or_add(engine_shared_user_pt_domain(rip, w->read[1] & X_ADDR), v, rip);
     return -1;
 }
 
@@ -2049,15 +2049,15 @@ static inline void mark_x_slot(u64 *slot) {
 
 static inline u64 shared_domain_of_walk(const Walk *own, u64 va, u64 directory) {
     bool compat = (directory & SHARED_COMPAT_TAG) != 0;
-    bool user_pt = (directory & SHARED_USER_PT_TAG) != 0;
+    bool user_pt = engine_shared_is_user_pt_domain(directory);
     bool is_l1 = compat || user_pt;
     if (!own->ok || own->leaf_level > (is_l1 ? 0 : 1))
-        return 0;
+        return ~0ULL; // matches no domain: a failed walk must never pass for one, or shadow_slot follows its missing entries
     if (compat)
-        return engine_shared_compat_domain(va, *own->chain[1] & X_ADDR) | (directory & SHARED_COMPAT_KERNEL);
+        return engine_shared_compat_domain(va, own->read[1] & X_ADDR) | (directory & SHARED_COMPAT_KERNEL);
     if (user_pt)
-        return engine_shared_user_pt_domain(va, *own->chain[1] & X_ADDR);
-    return *own->chain[2] & X_ADDR;
+        return engine_shared_user_pt_domain(va, own->read[1] & X_ADDR);
+    return own->read[2] & X_ADDR;
 }
 
 // Puts the code mark for a shared page on the keeper, choosing a new one if this one has stopped mapping the directory. Its zap then killed what it marked.
@@ -2254,14 +2254,14 @@ again:;
             take_pre_lock = true;
         } else if (kern64_shared) {
             if (!c->tr_flushed) {
-                u32 dk = 0x40000000u | (u32)((*w.chain[3] >> 12) & 0x3FFFFFFFu);
+                u32 dk = 0x40000000u | (u32)((w.read[3] >> 12) & 0x3FFFFFFFu);
                 u64 arm = shared_hash_lookup(dk, rip);
                 if (arm && *(u32 *)arm != 0 && *(u32 *)arm != (0xD4000001u | SVC_DEAD << 5))
                     take_pre_lock = true;
             }
         } else if (user64_shared) {
-            u64 directory = *w.chain[2] & X_ADDR;
-            u64 pt_dir = (w.leaf_level == 0 && engine_shared_user_pt_address(rip)) ? engine_shared_user_pt_domain(rip, *w.chain[1] & X_ADDR) : 0;
+            u64 directory = w.read[2] & X_ADDR;
+            u64 pt_dir = (w.leaf_level == 0 && engine_shared_user_pt_address(rip)) ? engine_shared_user_pt_domain(rip, w.read[1] & X_ADDR) : 0;
             u32 nd = __atomic_load_n(&c0->shared_dir_count, __ATOMIC_ACQUIRE);
             u32 reg_dk = 0;
             for (u32 d = 0; d < nd; d++) {
@@ -2295,7 +2295,7 @@ again:;
             bool is_kern_shared = false;
             bool is_l2_user = false;
             if (c->share_user && c->cpl == 0 && (rip >> 47)) {
-                domain_key = 0x40000000u | (u32)((*w.chain[3] >> 12) & 0x3FFFFFFFu);
+                domain_key = 0x40000000u | (u32)((w.read[3] >> 12) & 0x3FFFFFFFu);
                 is_kern_shared = true;
             } else if (shared >= 0) {
                 u64 sdir = shared_seen[shared].directory;
@@ -2327,7 +2327,7 @@ again:;
                         } else if (is_l2_user) {
                             view_shared_slot_set(v, (u32)((rip - SHARED_USER_BASE) >> 30), domain_key);
                             el0_cached = true;
-                        } else if (shared >= 0 && (shared_seen[shared].directory & SHARED_USER_PT_TAG)) {
+                        } else if (shared >= 0 && engine_shared_is_user_pt_domain(shared_seen[shared].directory)) {
                             view_shared_pt_set(v, rip, domain_key);
                             el0_cached = true;
                         }
@@ -2487,7 +2487,7 @@ again:;
         if (is_l2_user) {
             view_shared_slot_set(v, (u32)((rip - SHARED_USER_BASE) >> 30),
                 0x40000000u | (u32)((sdir >> 12) & 0x3FFFFFFFu));
-        } else if (sdir & SHARED_USER_PT_TAG) {
+        } else if (engine_shared_is_user_pt_domain(sdir)) {
             for (u32 d = 0; d < c0->shared_dir_count; d++) {
                 if (c0->shared_dirs[d] == sdir) {
                     view_shared_pt_set(v, rip, 0xC0000000u | d);
@@ -2499,7 +2499,7 @@ again:;
         // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
         shadow_slot(v, rip, &w, 2, 0);
         v->sees_shared = 1;
-        View *keeper = domain_keeper(*w.chain[3] & X_ADDR, v);
+        View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
         mark_x_slot(shadow_slot(keeper, rip, &w, 0, 0));
         if (c->req_r[3]) {
             u64 next = (rip & ~0xfffULL) + 4096;
@@ -2508,11 +2508,11 @@ again:;
                 mark_x_slot(shadow_slot(keeper, next, &w2, 0, 0));
         }
         view_kern_pml4_set(v, (u32)((rip >> 39) & 0x1ff),
-            0x40000000u | (u32)((*w.chain[3] >> 12) & 0x3FFFFFFFu));
+            0x40000000u | (u32)((w.read[3] >> 12) & 0x3FFFFFFFu));
     } else {
         mark_x_slot(shadow_slot(v, rip, &w, 0, 0));
         if (c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
-            View *keeper = domain_keeper(*w.chain[3] & X_ADDR, v);
+            View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
             if (keeper != v)
                 mark_x_slot(shadow_slot(keeper, rip, &w, 0, 0));
         }

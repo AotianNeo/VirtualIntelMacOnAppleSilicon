@@ -69,6 +69,11 @@ static inline bool engine_shared_user_address(uint64_t rip) {
 static inline bool engine_shared_user_pt_address(uint64_t rip) {
     return rip >= SHARED_USER_BASE && rip < SHARED_USER_END && (rip & ((1ULL << 21) - 1)) < (1ULL << 21) - 4096;
 }
+// A 32-bit (compat) domain carries rip bits 21..31 in bits 51..61, so one for code at or above 2 GB (Lion's
+// and Snow Leopard's 32-bit system libraries) also has bit 61 set: test the 64-bit 2 MB PT kind with this, never the bit alone.
+static inline bool engine_shared_is_user_pt_domain(uint64_t domain) {
+    return (domain & (SHARED_COMPAT_TAG | SHARED_USER_PT_TAG)) == SHARED_USER_PT_TAG;
+}
 static inline uint64_t engine_shared_user_pt_domain(uint64_t rip, uint64_t table) {
     return SHARED_USER_PT_TAG | (((rip - SHARED_USER_BASE) >> 21) << 44) | table;
 }
