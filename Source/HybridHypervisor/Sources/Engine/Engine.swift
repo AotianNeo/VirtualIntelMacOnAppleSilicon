@@ -503,6 +503,7 @@ public final class Engine {
         ctx.pointee.hybrid = options.hybrid ? 1 : 0
         ctx.pointee.x87_mode = resolvedX87Mode
         let environment = ProcessInfo.processInfo.environment
+        ctx.pointee.profile_el1 = (tally != nil || (gate.engines.first?.tally != nil) || environment["LC_HVDBT_TALLY"] != nil || environment["VAG_HVDBT_TALLY"] != nil) ? 1 : 0
         ctx.pointee.profile_mmu_observations = latencyTracing || environment["LC_HVDBT_MMU_OBSERVATIONS"] == "1" ? 1 : 0
         ctx.pointee.keeper_inactive_guard = (options.hybrid ? (environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] != "0") : (environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] == "1")) ? 1 : 0
         ctx.pointee.profile_shift_helpers = environment["LC_HVDBT_PROFILE_SHIFT_HELPERS"] == "1" ? 1 : 0

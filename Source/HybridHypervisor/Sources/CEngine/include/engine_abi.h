@@ -571,6 +571,12 @@ typedef struct {
     uint64_t seg_fast_desc[6];
     uint64_t tsc_aux;
     uint64_t x87_turbo_tmp[6];
+    // EL1 monitor timing profile, sampled only when profile_el1 != 0 (LC_HVDBT_TALLY / VAG_HVDBT_TALLY):
+    // counter ticks in mon_sync by SVC number, by data-abort kind (0 PT store, 1 shadow fill, 2 device, 3 other),
+    // mon_irq ticks, and shadow fills by VA region (0 user private, 1 shared, 2 kernel, 3 user <4GB).
+    uint32_t profile_el1, pad_profile_el1;
+    uint64_t prof_svc_ticks[128], prof_abort_ticks[4], prof_abort_n[4], prof_irq_ticks, prof_irq_n;
+    uint64_t prof_fill_kind[4];
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.

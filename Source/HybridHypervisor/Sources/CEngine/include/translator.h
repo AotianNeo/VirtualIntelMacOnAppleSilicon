@@ -84,7 +84,7 @@ typedef struct {
     uint64_t blocks, insns, words;
     uint64_t invalidated;
     uint64_t translate_ns;
-    uint64_t killed[KILL_KINDS], killed_unmoved[KILL_KINDS], kill_calls[KILL_KINDS];
+    uint64_t killed[KILL_KINDS], killed_unmoved[KILL_KINDS], kill_calls[KILL_KINDS], killed_kernel[KILL_KINDS];
     uint64_t map_rebuilds;
     // Cold blocks at a rip and frame some earlier block already covers, live in another view or dead with the frame unchanged:
     // what translations keyed by frame would have saved. Looks at only the first few blocks on the frame, so these are lower bounds.

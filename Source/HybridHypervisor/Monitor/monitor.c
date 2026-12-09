@@ -4100,6 +4100,8 @@ static void handle_data_abort(bool lower) {
                     if (!is_2m && !is_cont)
                         shadow_prefill_neighbors(installed2, &w, write);
                     c->stat_fills++;
+                    if (__builtin_expect(c->profile_el1 != 0, 0))
+                        c->prof_fill_kind[(far >> 47) ? 2 : engine_shared_user_address(far) ? 1 : far < (1ULL << 32) ? 3 : 0]++;
                 }
                 mon_unlock();
                 if (perm)
@@ -4114,8 +4116,11 @@ static void handle_data_abort(bool lower) {
                     u32 asid = view_asid(c->view);
                     if (perm)
                         c->stat_dirty++;
-                    else
+                    else {
                         c->stat_fills++;
+                        if (__builtin_expect(c->profile_el1 != 0, 0))
+                            c->prof_fill_kind[(far >> 47) ? 2 : engine_shared_user_address(far) ? 1 : far < (1ULL << 32) ? 3 : 0]++;
+                    }
                     mon_unlock();
                     if (perm)
                         tlbi_va_local(asid, far & ~0x1fffffULL);
@@ -4186,6 +4191,8 @@ static void handle_data_abort(bool lower) {
         if (!installed_is_2m && !installed_is_cont)
             shadow_prefill_neighbors(installed, &w, write);
         c->stat_fills++;
+        if (__builtin_expect(c->profile_el1 != 0, 0))
+            c->prof_fill_kind[(far >> 47) ? 2 : engine_shared_user_address(far) ? 1 : far < (1ULL << 32) ? 3 : 0]++;
     }
     mon_unlock();
     // Both paths are permission upgrades / new fills: run the local MMU barrier
@@ -7008,6 +7015,14 @@ static bool retry_unknown_code_fetch(void) {
 void mon_sync(void) {
     u32 ec = (u32)(c->esr >> 26);
     u32 n = (u32)c->esr & 0xffff;
+    bool prof = c->profile_el1 != 0;
+    u64 prof_t0 = 0, prof_pt = 0, prof_fill = 0, prof_dev = 0;
+    if (__builtin_expect(prof, 0)) {
+        prof_t0 = RSR(cntvct_el0);
+        prof_pt = c->stat_pt_writes;
+        prof_fill = c->stat_fills;
+        prof_dev = c->stat_mmio + c->stat_mmio_vm;
+    }
     if (ec == 0 && retry_unknown_code_fetch())
         return;
     me->code_retry_pc = 0; // anything else between two faults at one PC means the first retry got past it
@@ -7581,6 +7596,16 @@ void mon_sync(void) {
     // it has not executed even if the new ARM PC is an exact x86 boundary.
     // A retryable data abort or internal REP service can also make no progress.
     exit_check(ec == 0x30 || ec == 0x32 || (ec == 0x15 && !page_rep && n != SVC_DEAD && n != SVC_X87_FLUSH_D), false);
+    if (__builtin_expect(prof, 0)) {
+        u64 prof_dt = RSR(cntvct_el0) - prof_t0; // paths that leave through mon_restart go uncounted
+        if (ec == 0x15) {
+            c->prof_svc_ticks[n & 127] += prof_dt;
+        } else if (ec == 0x24) {
+            u32 k = c->stat_pt_writes != prof_pt ? 0 : c->stat_fills != prof_fill ? 1 : c->stat_mmio + c->stat_mmio_vm != prof_dev ? 2 : 3;
+            c->prof_abort_ticks[k] += prof_dt;
+            c->prof_abort_n[k]++;
+        }
+    }
 }
 
 void mon_irq(void) {
@@ -7592,8 +7617,14 @@ void mon_irq(void) {
     apic_timer_check();
     if (!c->hybrid)
         sync_host_irq(true);
+    bool prof = c->profile_el1 != 0;
+    u64 prof_t0 = __builtin_expect(prof, 0) ? RSR(cntvct_el0) : 0;
     apic_merge_host();
     exit_check(false, c->hybrid);
+    if (__builtin_expect(prof, 0)) {
+        c->prof_irq_ticks += RSR(cntvct_el0) - prof_t0;
+        c->prof_irq_n++;
+    }
 }
 
 void mon_fiq(void) { stop(STOP_MONITOR_FAULT, 0, 0, 0, c->elr); }

@@ -2759,6 +2759,8 @@ int tr_invalidate_frame(uint64_t gpa, uint32_t why) {
         u32 next = hb->frame[0] == frame ? hb->next_on_frame[0] : hb->next_on_frame[1];
         hb->on_frame = false;
         if (!hb->dead) {
+            if (hb->rip >> 47)
+                stats.killed_kernel[why]++;
             kill_block(it - 1);
             n++;
         }
@@ -2792,6 +2794,8 @@ int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, boo
         if (here && (IS_KEY_PFN_USER(hb->view) || ((hb->view & KEY_DOMAIN) && !keeper))) { // only this view's sight of it changed: the block stands for the others
             hash_remove(view, hb->rip);
         } else if (here && ((int)hb->view == view || (hb->view & KEY_DOMAIN))) {
+            if (hb->rip >> 47)
+                stats.killed_kernel[why]++;
             kill_block(*link - 1);
             n++;
             hb->on_page = false;
@@ -2825,6 +2829,8 @@ void tr_view_drop(int view) {
     for (u32 it = view_head[view]; it; it = hblocks[it - 1].next_in_view) {
         hblocks[it - 1].on_view = false;
         if (!hblocks[it - 1].dead) {
+            if (hblocks[it - 1].rip >> 47)
+                stats.killed_kernel[KILL_VIEW_DROP]++;
             kill_block(it - 1);
             stats.killed[KILL_VIEW_DROP]++;
         }

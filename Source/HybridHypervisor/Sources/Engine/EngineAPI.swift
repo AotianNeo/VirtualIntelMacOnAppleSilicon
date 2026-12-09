@@ -257,8 +257,10 @@ public func engine_set_tsc(_ h: OpaquePointer, _ nsOffset: UInt64, _ tscOffset: 
 
 @_cdecl("engine_tally_start")
 public func engine_tally_start(_ h: OpaquePointer, _ path: UnsafePointer<CChar>) {
-    let tally = Tally(engine: handle(h).engine, path: String(cString: path))
-    handle(h).engine.tally = tally
+    let eng = handle(h).engine
+    let tally = Tally(engine: eng, path: String(cString: path))
+    eng.tally = tally
+    for cpu in eng.gate.engines { cpu.ctx.pointee.profile_el1 = 1 }
     tr_set_timing(true)
     tally.startWriting()
 }
