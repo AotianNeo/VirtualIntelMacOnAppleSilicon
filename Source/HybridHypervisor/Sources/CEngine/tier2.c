@@ -1846,7 +1846,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     }
     tr_ad_page = ~0ULL;
     tr_zext8 = tr_zext16 = 0;
-    tr_aes_mask = 0;
     ext_ymm_cache_reset();
     ext_sha1_reset();
 
@@ -1910,8 +1909,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                          u_fall[i - 1] == i;
         if (u_is_target[i]) {
             if (prev_fell) {
-                if (tr_aes_mask)
-                    sse_aes_flush_all();
                 if (tr_sha1_rev_mask)
                     ext_sha1_rev_flush_all();
                 if (ext_ymm_cache_has_dirty())
@@ -1940,8 +1937,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
         if (licm_ad_page == ~0ULL && kind == T2_K_NORMAL && !tr_ad_page_safe_op(in->op))
             tr_ad_page = ~0ULL;
-        if ((kind != T2_K_NORMAL || in->op != OP_SSE) && tr_aes_mask)
-            sse_aes_flush_all();
         if (kind != T2_K_NORMAL || !ext_sha1_commutes(in))
             ext_sha1_rev_flush_all();
 
@@ -2006,7 +2001,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     int t = u_tgt[i + 1];
                     bool dirty_now = ext_ymm_cache_has_dirty();
                     if (t == -2) {
-                        if (tr_aes_mask) sse_aes_flush_all();
                         if (dirty_now) ext_ymm_cache_flush_dirty();
                         cbz(nx->cc == 5, cbz_sf, cbz_reg, (int)(loop_hdr_arm - tr_cc));
                     } else if (t >= 0) {
@@ -2032,7 +2026,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     int t = u_tgt[i + 1];
                     bool dirty_now = ext_ymm_cache_has_dirty();
                     if (t == -2) {
-                        if (tr_aes_mask) sse_aes_flush_all();
                         if (dirty_now) ext_ymm_cache_flush_dirty();
                         i64 bd = loop_hdr_arm - tr_cc;
                         if (bd >= -(1 << 13) && bd < (1 << 13)) {
@@ -2059,7 +2052,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 int t = u_tgt[i + 1];
                 bool dirty_now = ext_ymm_cache_has_dirty();
                 if (t == -2) {
-                    if (tr_aes_mask) sse_aes_flush_all();
                     if (dirty_now) ext_ymm_cache_flush_dirty();
                     i64 bd = loop_hdr_arm - tr_cc;
                     if (bd >= -(1 << 13) && bd < (1 << 13)) {
@@ -2126,7 +2118,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
 
         if (!fused) {
             if (kind == T2_K_COLD_EXIT) {
-                if (tr_aes_mask) sse_aes_flush_all();
                 if (tr_sha1_rev_mask) ext_sha1_rev_flush_all();
                 if (ext_ymm_cache_has_dirty()) ext_ymm_cache_flush_dirty();
                 t2_add_pend(pend, &pend_cnt, tr_cc, in->rip, 1, has_t2_dirty);
@@ -2152,7 +2143,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 int t = u_tgt[i];
                 bool dirty_now = ext_ymm_cache_has_dirty();
                 if (t == -2) {
-                    if (tr_aes_mask) sse_aes_flush_all();
                     if (dirty_now) ext_ymm_cache_flush_dirty();
                 } else if (t >= 0 && dirty_now) {
                     ext_ymm_cache_flush_dirty();
@@ -2186,7 +2176,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 int t = u_tgt[i];
                 bool dirty_now = ext_ymm_cache_has_dirty();
                 if (t == -2) {
-                    if (tr_aes_mask) sse_aes_flush_all();
                     if (dirty_now) ext_ymm_cache_flush_dirty();
                 } else if (t >= 0 && dirty_now) {
                     ext_ymm_cache_flush_dirty();
@@ -2229,7 +2218,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 tr_update_zext(in);
             } else if (in->op == OP_JMP) {
                 int t = u_tgt[i];
-                if (tr_aes_mask) sse_aes_flush_all();
                 if (ext_ymm_cache_has_dirty()) ext_ymm_cache_flush_dirty();
                 if (t == -2) {
                     b_rel((int)(loop_hdr_arm - tr_cc));
@@ -2277,7 +2265,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         // Disconnected fallthrough (non-adjacent sub-block inside region or early inline return).
         int f = u_fall[i];
         if (!t2_ir_uncond_term(&ulist[i], u_kind[i]) && f != i + 1 && i + 1 < ucnt) {
-            if (tr_aes_mask) sse_aes_flush_all();
             ext_sha1_rev_flush_all();
             if (ext_ymm_cache_has_dirty()) ext_ymm_cache_flush_dirty();
             if (f == -2) {
@@ -2300,8 +2287,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         return false;
     }
 
-    if (tr_aes_mask)
-        sse_aes_flush_all();
     ext_sha1_rev_flush_all();
     if (ext_ymm_cache_has_dirty())
         ext_ymm_cache_flush_dirty();

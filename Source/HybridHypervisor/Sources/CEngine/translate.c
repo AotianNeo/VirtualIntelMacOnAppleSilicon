@@ -16,15 +16,12 @@ static bool native_dag = true, native_l1 = true;
 static bool p0_ring_enabled = false;
 static bool par_translate_enabled = true;
 static int no_uframe_share = 0;
-_Thread_local u16 tr_aes_mask = 0;
-_Thread_local u8 tr_aes_key[16];
 
 typedef struct {
     void (*x86_decode)(u64 rip, Insn *in);
     bool (*insn_is_terminator)(const Insn *in);
     void (*emit_int)(const Insn *in, int live);
     void (*emit_sse)(const Insn *in, int live);
-    void (*sse_aes_flush_all)(void);
     void (*emit_x87)(const Insn *in);
     void (*emit_ext)(const Insn *in, int live);
     void (*movimm)(int rd, u64 v);
@@ -36,7 +33,6 @@ static TrBackend tr_be = {
     .insn_is_terminator = insn_is_terminator,
     .emit_int = emit_int,
     .emit_sse = emit_sse,
-    .sse_aes_flush_all = sse_aes_flush_all,
     .emit_x87 = emit_x87,
     .emit_ext = emit_ext,
     .movimm = movimm,
@@ -56,14 +52,13 @@ bool tr_reload_backend(const char *dylib_path) {
         .insn_is_terminator = dlsym(h, "insn_is_terminator"),
         .emit_int = dlsym(h, "emit_int"),
         .emit_sse = dlsym(h, "emit_sse"),
-        .sse_aes_flush_all = dlsym(h, "sse_aes_flush_all"),
         .emit_x87 = dlsym(h, "emit_x87"),
         .emit_ext = dlsym(h, "emit_ext"),
         .movimm = dlsym(h, "movimm"),
         .emit_parity = dlsym(h, "emit_parity"),
     };
     if (!next.x86_decode || !next.insn_is_terminator || !next.emit_int || !next.emit_sse ||
-        !next.sse_aes_flush_all || !next.emit_x87 || !next.emit_ext || !next.movimm || !next.emit_parity) {
+        !next.emit_x87 || !next.emit_ext || !next.movimm || !next.emit_parity) {
         fprintf(stderr, "hvdbt: tr_reload_backend(%s) missing required backend symbols\n", dylib_path);
         dlclose(h);
         return false;
@@ -77,7 +72,6 @@ bool tr_reload_backend(const char *dylib_path) {
 #define insn_is_terminator tr_be.insn_is_terminator
 #define emit_int tr_be.emit_int
 #define emit_sse tr_be.emit_sse
-#define sse_aes_flush_all tr_be.sse_aes_flush_all
 #define emit_x87 tr_be.emit_x87
 #define emit_ext tr_be.emit_ext
 #define movimm tr_be.movimm
@@ -2655,7 +2649,6 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
     pend_count = 0;
     fwd_count = 0;
     tr_ad_page = ~0ULL;
-    tr_aes_mask = 0;
     if (tr_aot_active && !single && frame1 == ~0ULL && !cfg.profile_compile_inputs) {
         tr_aot_block_start = start;
         aot_capture_begin(&tr_aot_cap);
@@ -2785,8 +2778,6 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
         bool prev_fell_through = i > 0 && !is_uncond_term_op(list[i - 1].op) && list[i - 1].next == in->rip;
         if (is_target[i]) {
             if (prev_fell_through) {
-                if (tr_aes_mask)
-                    sse_aes_flush_all();
                 if (tr_sha1_rev_mask)
                     ext_sha1_rev_flush_all();
                 if (ext_ymm_cache_has_dirty())
@@ -2809,8 +2800,6 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
             (tr_opt_peep && !ad_page_safe_op(in->op))) {
             tr_ad_page = ~0ULL;
         }
-        if (in->op != OP_SSE && tr_aes_mask)
-            sse_aes_flush_all();
         if (!ext_sha1_commutes(in))
             ext_sha1_rev_flush_all();
         if (i == 0 && t2_head_i == 0) {
@@ -3239,8 +3228,6 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
         // Non-adjacent fallthrough inside Forward-DAG: emit exit/branch before next disconnected sub-block.
         const Insn *end_in = &list[i];
         if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip) {
-            if (tr_aes_mask)
-                sse_aes_flush_all();
             if (tr_sha1_rev_mask)
                 ext_sha1_rev_flush_all();
             else
@@ -3270,8 +3257,6 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
             }
         }
     }
-    if (tr_aes_mask)
-        sse_aes_flush_all();
     ext_sha1_rev_flush_all();
     if (ext_ymm_cache_has_dirty())
         ext_ymm_cache_flush_dirty();
@@ -4548,7 +4533,6 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     pend_count = 0;
     fwd_count = 0;
     tr_ad_page = ~0ULL;
-    tr_aes_mask = 0;
     u32 *start = tr_cc;
     if (tr_aot_active && !single && !any_hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
         tr_aot_block_start = start;
@@ -4697,8 +4681,6 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         bool prev_fell_through = i > 0 && !is_uncond_term_op(list[i - 1].op) && list[i - 1].next == in->rip;
         if (is_target[i]) {
             if (prev_fell_through) {
-                if (tr_aes_mask)
-                    sse_aes_flush_all();
                 if (tr_sha1_rev_mask)
                     ext_sha1_rev_flush_all();
                 if (ext_ymm_cache_has_dirty())
@@ -4721,8 +4703,6 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             (tr_opt_peep && !ad_page_safe_op(in->op))) {
             tr_ad_page = ~0ULL;
         }
-        if (in->op != OP_SSE && tr_aes_mask)
-            sse_aes_flush_all();
         if (!ext_sha1_commutes(in))
             ext_sha1_rev_flush_all();
         // Loop header OSR anchor: for head==0, backedges jump to start[0] (WORD_NOP);
@@ -5164,8 +5144,6 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         // Non-adjacent fallthrough inside Forward-DAG: emit exit/branch before next disconnected sub-block.
         const Insn *end_in = &list[i];
         if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip) {
-            if (tr_aes_mask)
-                sse_aes_flush_all();
             if (tr_sha1_rev_mask)
                 ext_sha1_rev_flush_all();
             else
@@ -5195,8 +5173,6 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
         }
     }
-    if (tr_aes_mask)
-        sse_aes_flush_all();
     ext_sha1_rev_flush_all();
     if (ext_ymm_cache_has_dirty())
         ext_ymm_cache_flush_dirty();

@@ -4,21 +4,6 @@
 #include "engine_api.h"
 #include "tr_internal.h"
 
-static inline void sse_aes_flush_one(int r) {
-    if (tr_aes_mask & (1u << r)) {
-        E(0x6E201C00u | (u32)tr_aes_key[r] << 16 | (u32)r << 5 | (u32)r); // eor vr.16b, vr.16b, vk.16b
-        tr_aes_mask &= (u16)~(1u << r);
-    }
-}
-
-void sse_aes_flush_all(void) {
-    u16 m = tr_aes_mask;
-    tr_aes_mask = 0;
-    for (int r = 0; m; r++, m >>= 1)
-        if (m & 1)
-            E(0x6E201C00u | (u32)tr_aes_key[r] << 16 | (u32)r << 5 | (u32)r);
-}
-
 static void logic_imm(int sf, int opc, int rd, int rn, u64 imm) {
     u32 enc = 0;
     logimm(imm, sf, &enc);
@@ -1040,40 +1025,11 @@ static void emit_sse41(const Insn *in, int live) {
         case 0xDE:
         case 0xDF: { // x86 xors the round key last, ARM first: AESE/AESD with a zero key, then the xor
             bool dec = opc >= 0xDE, last = opc & 1;
-            if (in->rm_reg && s != d) {
-                sse_aes_flush_one(s);
-                for (int r = 0; r < 16; r++)
-                    if (r != d && (tr_aes_mask & (1u << r)) && tr_aes_key[r] == d)
-                        sse_aes_flush_one(r);
-                if (tr_aes_mask & (1u << d)) {
-                    int kprev = tr_aes_key[d];
-                    tr_aes_mask &= (u16)~(1u << d);
-                    RR(dec ? 0x4E285800u : 0x4E284800u, d, kprev);
-                } else {
-                    E(0x4F00E400u | V_S0); // movi v24.16b, #0
-                    RR(dec ? 0x4E285800u : 0x4E284800u, d, V_S0);
-                }
-                if (!last)
-                    RR(dec ? 0x4E287800u : 0x4E286800u, d, d);
-                RRR(0x6E201C00u, d, d, s); // the round key now: xmm_d must be architectural at the next x86 boundary
-                return;
-            }
-            for (int r = 0; r < 16; r++)
-                if (r != d && (tr_aes_mask & (1u << r)) && tr_aes_key[r] == d)
-                    sse_aes_flush_one(r);
             int tmp = (s == d) ? V_S1 : d;
-            if (s == d)
-                sse_aes_flush_one(d);
             if (tmp != d)
                 vmov(tmp, d);
-            if (tr_aes_mask & (1u << d)) {
-                int kprev = tr_aes_key[d];
-                tr_aes_mask &= (u16)~(1u << d);
-                RR(dec ? 0x4E285800u : 0x4E284800u, tmp, kprev);
-            } else {
-                E(0x4F00E400u | V_S0); // movi v24.16b, #0
-                RR(dec ? 0x4E285800u : 0x4E284800u, tmp, V_S0);
-            }
+            E(0x4F00E400u | V_S0); // movi v24.16b, #0
+            RR(dec ? 0x4E285800u : 0x4E284800u, tmp, V_S0);
             if (!last)
                 RR(dec ? 0x4E287800u : 0x4E286800u, tmp, tmp);
             RRR(0x6E201C00u, d, tmp, s);
@@ -1214,21 +1170,6 @@ static void emit_mmx(const Insn *in, int live) {
 
 void emit_sse(const Insn *in, int live) {
     int opc = in->opc, pfx = in->pfx, d = in->reg;
-    if (tr_aes_mask) {
-        bool is_aes_round = (in->op == OP_SSE && in->sub == 3 && opc >= 0xDC && opc <= 0xDF);
-        if (!is_aes_round) {
-            bool is_xmm_load = (!tr_precise_flags && in->op == OP_SSE && in->sub == 0 && !in->rm_reg &&
-                                (opc == 0x6F || opc == 0x28 || opc == 0x10));
-            if (is_xmm_load) {
-                sse_aes_flush_one(d);
-                for (int r = 0; r < 16; r++)
-                    if ((tr_aes_mask & (1u << r)) && tr_aes_key[r] == d)
-                        sse_aes_flush_one(r);
-            } else {
-                sse_aes_flush_all();
-            }
-        }
-    }
     if (in->op == OP_SSE && in->sub >= 3) {
         emit_sse41(in, live);
         return;
@@ -2039,8 +1980,6 @@ bool sse_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
         }
     }
 
-    if (tr_aes_mask)
-        sse_aes_flush_all();
     int s = src_op(in0, 4, true); // loads mem into V_MEM first (exact #PF at in0->rip)
     ext_emit_madd_dot_lane128(dst_reg, tmp, s, ones_reg, accum, false);
     *out_consumed = consumed;
