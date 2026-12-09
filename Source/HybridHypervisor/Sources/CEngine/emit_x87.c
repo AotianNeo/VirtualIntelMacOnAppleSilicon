@@ -528,17 +528,31 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
         else
             E(0x1E270000u | (u32)S0 << 5 | (u32)V_S2); // fmov s26, w0 (backup for slow path)
     }
-    // Guard: CR0.EM/TS == 0, FCW RC==RN & all 6 masks & PC==53b (or 64b in hybrid VM mode), FPCR RN, FSW.ES == 0
+    // Guard: CR0.EM/TS == 0, FCW RC in {0,3} & all 6 masks & PC in {0,2,3} (or RC==0 & PC==2 in accurate), FPCR RN, FSW.ES == 0
     ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
     movimm(S5, 0xC);
     logic_reg(1, 0, 0, S1, S1, S5);
     slow[nslow++] = tr_cc; cbz(1, 1, S1, 0);
     ldst(1, 2, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
-    movimm(S5, tr_x87_mode >= X87_MODE_BALANCED ? 0x0E3F : 0x0F3F);
-    logic_reg(0, 0, 0, S4, S1, S5);
-    movimm(S5, 0x023F);
-    logic_reg(0, 2, 0, S4, S4, S5);
-    slow[nslow++] = tr_cc; cbz(1, 0, S4, 0);
+    if (tr_x87_mode >= X87_MODE_BALANCED) {
+        movimm(S5, 0x003F);
+        logic_reg(0, 0, 0, S4, S1, S5);
+        logic_reg(0, 2, 0, S4, S4, S5);
+        slow[nslow++] = tr_cc; cbz(1, 0, S4, 0); // unmasked exceptions -> slow
+        lsr_imm(0, S4, S1, 1);
+        logic_reg(0, 2, 0, S4, S1, S4);
+        slow[nslow++] = tr_cc; tbz(1, S4, 10, 0); // RC in {1, 2} -> slow
+        ubfx(0, S4, S1, 8, 2);
+        movimm(S5, 1);
+        logic_reg(0, 2, 0, S4, S4, S5);
+        slow[nslow++] = tr_cc; cbz(0, 0, S4, 0); // PC == 1 (reserved) -> slow
+    } else {
+        movimm(S5, 0x0F3F);
+        logic_reg(0, 0, 0, S4, S1, S5);
+        movimm(S5, 0x023F);
+        logic_reg(0, 2, 0, S4, S4, S5);
+        slow[nslow++] = tr_cc; cbz(1, 0, S4, 0);
+    }
     E(0xD53B4400u | S4); // mrs x4, fpcr
     movimm(S5, 3ULL << 22); // RMode == RN
     logic_reg(1, 0, 0, S4, S4, S5);
@@ -686,7 +700,7 @@ static bool emit_x87_compare(const Insn *in, bool is_mem, bool mem64) {
             pop_count = (reg == 3) ? 1 : 0;
         else if (esc == 5 && (reg == 4 || reg == 5))
             pop_count = (reg == 5) ? 1 : 0;
-        else if (esc == 6 && m == 0xD9) {
+        else if ((esc == 6 && m == 0xD9) || (esc == 2 && m == 0xE9)) {
             pop_count = 2;
             rm = 1;
         } else
@@ -829,11 +843,25 @@ static void emit_x87_fsqrt(const Insn *in) {
     logic_reg(1, 0, 0, S1, S1, S5);
     slow[nslow++] = tr_cc; cbz(1, 1, S1, 0);
     ldst(1, 2, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
-    movimm(S5, tr_x87_mode >= X87_MODE_BALANCED ? 0x0E3F : 0x0F3F);
-    logic_reg(0, 0, 0, S4, S1, S5);
-    movimm(S5, 0x023F);
-    logic_reg(0, 2, 0, S4, S4, S5);
-    slow[nslow++] = tr_cc; cbz(1, 0, S4, 0);
+    if (tr_x87_mode >= X87_MODE_BALANCED) {
+        movimm(S5, 0x003F);
+        logic_reg(0, 0, 0, S4, S1, S5);
+        logic_reg(0, 2, 0, S4, S4, S5);
+        slow[nslow++] = tr_cc; cbz(1, 0, S4, 0); // unmasked exceptions -> slow
+        lsr_imm(0, S4, S1, 1);
+        logic_reg(0, 2, 0, S4, S1, S4);
+        slow[nslow++] = tr_cc; tbz(1, S4, 10, 0); // RC in {1, 2} -> slow
+        ubfx(0, S4, S1, 8, 2);
+        movimm(S5, 1);
+        logic_reg(0, 2, 0, S4, S4, S5);
+        slow[nslow++] = tr_cc; cbz(0, 0, S4, 0); // PC == 1 (reserved) -> slow
+    } else {
+        movimm(S5, 0x0F3F);
+        logic_reg(0, 0, 0, S4, S1, S5);
+        movimm(S5, 0x023F);
+        logic_reg(0, 2, 0, S4, S4, S5);
+        slow[nslow++] = tr_cc; cbz(1, 0, S4, 0);
+    }
     E(0xD53B4400u | S4); // mrs x4, fpcr
     movimm(S5, 3ULL << 22);
     logic_reg(1, 0, 0, S4, S4, S5);
@@ -914,6 +942,98 @@ static void emit_x87_fild32(const Insn *in) {
     *done |= (u32)(tr_cc - done);
 }
 
+// Fast EL0 path for FCMOVcc (DA/DB C0..DF): conditional move from ST(i) to ST(0).
+// Never modifies ARM64 NZCV or lazy R_PF. Requires both ST(0) and ST(i) non-empty via x87_fast[8].
+static bool emit_x87_fcmov(const Insn *in) {
+    u32 esc = in->sub, m = in->opc, reg = (m >> 3) & 7, rm = m & 7;
+    if ((esc != 2 && esc != 3) || reg > 3)
+        return false;
+
+    u32 *slow[4];
+    int nslow = 0;
+    ldst(1, 4, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    slow[nslow++] = tr_cc;
+    tbz(0, S5, 8, 0);
+    ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    ubfx(0, S2, S3, 0, 3); // top
+    add_imm(0, 0, 0, S4, S3, rm);
+    ubfx(0, S4, S4, 0, 3); // src
+    ubfx(0, S0, S3, 8, 8);
+    var_shift(0, 1, S1, S0, S2);
+    slow[nslow++] = tr_cc;
+    tbz(0, S1, 0, 0); // ST(0) empty -> slow
+    if (rm != 0) {
+        var_shift(0, 1, S1, S0, S4);
+        slow[nslow++] = tr_cc;
+        tbz(0, S1, 0, 0); // ST(i) empty -> slow
+
+        u32 *skip_move;
+        if (reg < 3) {
+            static const u8 arm_cc[2][3] = {
+                {3, 0, 9}, // DA: B(LO), E(EQ), BE(LS)
+                {2, 1, 8}, // DB: NB(HS), NE(NE), NBE(HI)
+            };
+            skip_move = tr_cc;
+            b_cond(arm_cc[esc == 3][reg] ^ 1, 0);
+        } else {
+            logic_sh(0, 2, 0, S0, R_PF, R_PF, 1, 4);
+            ubfx(0, S0, S0, 0, 4);
+            movimm(S1, 0x9669);
+            var_shift(0, 1, S1, S1, S0);
+            skip_move = tr_cc;
+            tbz(esc == 3 ? 1 : 0, S1, 0, 0);
+        }
+
+        // Move taken: copy fp_d[src]->fp_d[top] if src fp_d valid, else mm/fp_exp[src]->[top].
+        var_shift(0, 1, S0, S5, S4);
+        u32 *use_80 = tr_cc;
+        tbz(0, S0, 0, 0);
+
+        add_reg(1, 0, 0, S1, CTX, S4, 3);
+        ldst(1, 8, S0, (Addr){.base = S1, .imm = CTX_FP_D_OFFSET});
+        add_reg(1, 0, 0, S1, CTX, S2, 3);
+        ldst(0, 8, S0, (Addr){.base = S1, .imm = CTX_FP_D_OFFSET});
+        movimm(S1, 1);
+        var_shift(0, 0, S1, S1, S2);
+        logic_reg(0, 1, 0, S5, S5, S1);
+        ldst(0, 1, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+        u32 *copy_done = tr_cc;
+        b_rel(0);
+
+        *use_80 |= (u32)(tr_cc - use_80) << 5;
+        add_reg(1, 0, 0, S1, CTX, S4, 3);
+        ldst(1, 8, S0, (Addr){.base = S1, .imm = offsetof(EngineCtx, mm)});
+        add_reg(1, 0, 0, S1, CTX, S2, 3);
+        ldst(0, 8, S0, (Addr){.base = S1, .imm = offsetof(EngineCtx, mm)});
+        add_reg(1, 0, 0, S1, CTX, S4, 1);
+        ldst(1, 2, S0, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_exp)});
+        add_reg(1, 0, 0, S1, CTX, S2, 1);
+        ldst(0, 2, S0, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_exp)});
+        movimm(S1, 1);
+        var_shift(0, 0, S1, S1, S2);
+        movimm(S0, 1u << 15);
+        logic_reg(0, 1, 0, S1, S1, S0);
+        logic_reg(0, 0, 1, S5, S5, S1);
+        ldst(0, 4, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+
+        *copy_done |= (u32)(tr_cc - copy_done);
+        *skip_move |= (u32)(tr_cc - skip_move) << 5;
+    }
+
+    if (tr_x87_mode == X87_MODE_ACCURATE)
+        emit_x87_meta(in, false);
+    bfi(0, S3, XZR, 25, 1); // clear C1
+    ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+
+    u32 *done = tr_cc;
+    b_rel(0);
+    for (int i = 0; i < nslow; i++)
+        *slow[i] |= (u32)(tr_cc - slow[i]) << 5;
+    call_monitor(in);
+    *done |= (u32)(tr_cc - done);
+    return true;
+}
+
 void emit_x87(const Insn *in) {
     if (in->rm_reg) {
         if (in->sub == 8) { // fwait
@@ -992,6 +1112,8 @@ void emit_x87(const Insn *in) {
             emit_x87_stub_call(in, STUB_OFF_X87_FCOMI, true, (in->sub == 7 ? 1u : 0u) | ((in->opc & 7u) << 2));
             return;
         }
+        if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_fcmov(in))
+            return;
         if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_reg_simple(in))
             return;
         if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_compare(in, false, false))
@@ -1169,6 +1291,7 @@ enum {
     TK_STORE_MEM,
     TK_FNSTSW_AX,
     TK_FCOMI,
+    TK_FCMOV,
     TK_TRANS,
 };
 
@@ -1179,6 +1302,7 @@ typedef struct {
     u8 int_sz;
     u8 cst_idx;
     u8 trans_op;
+    u8 fcmov_cond;
     bool mem64;
     bool dst_is_rm;
     bool pop;
@@ -1420,6 +1544,16 @@ static TurboOp classify_turbo_x87(const Insn *in) {
         t.kind = TK_FCOMI;
         t.rm = (u8)rm;
         t.pop = (esc == 7);
+        return t;
+    }
+    if ((esc == 2 || esc == 3) && reg <= 3) {
+        static const u8 fcmov_map[2][4] = {
+            {3, 0, 9, 0x10}, // DA: B(LO), E(EQ), BE(LS), U(PF==1)
+            {2, 1, 8, 0x11}, // DB: NB(HS), NE(NE), NBE(HI), NU(PF==0)
+        };
+        t.kind = TK_FCMOV;
+        t.rm = (u8)rm;
+        t.fcmov_cond = fcmov_map[esc == 3][reg];
         return t;
     }
     return t;
@@ -1741,6 +1875,8 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
             if (seen_mem_store || seen_irreversible || seen_flag_write || gpr_written != 0 || trans_count >= 8)
                 break;
         }
+        if (t.kind == TK_FCMOV && trans_count > 0 && !seen_flag_write)
+            break;
 
         u32 next_occ = sim_occ, next_emp = sim_emp;
         u32 next_need_emp = need_emp;
@@ -1851,6 +1987,10 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
                 if (t.pop)
                     POP_ONE();
                 break;
+            case TK_FCMOV:
+                REQ_OCC(next_top);
+                REQ_OCC(next_top + t.rm);
+                break;
             case TK_TRANS:
                 REQ_OCC(next_top);
                 if (t.trans_op == 2 || t.trans_op == 3) {
@@ -1898,7 +2038,7 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
 
         if (t.kind == TK_CMP_MEM || t.kind == TK_CMP_REG) {
             last_cmp_idx = i - start_idx;
-        } else if (turbo_touches_mem(t.kind) || t.kind == TK_FCOMI || t.kind == TK_TRANS) {
+        } else if (turbo_touches_mem(t.kind) || t.kind == TK_FCOMI || t.kind == TK_FCMOV || t.kind == TK_TRANS) {
             last_cmp_idx = -1;
         }
 
@@ -2277,6 +2417,27 @@ stop_scan:
                 mov_reg(1, R_AF, R_PF);
                 if (t.pop)
                     emit_top = (emit_top + 1) & 7;
+                c1_dirty = true;
+                break;
+            }
+            case TK_FCMOV: {
+                if (t.rm > 0) {
+                    int d0 = reg_of[emit_top];
+                    int dk = reg_of[(emit_top + t.rm) & 7];
+                    if (t.fcmov_cond < 16) {
+                        E(0x1E600C00u | (u32)d0 << 16 | (u32)t.fcmov_cond << 12 | (u32)dk << 5 | (u32)d0);
+                    } else {
+                        logic_sh(0, 2, 0, S0, R_PF, R_PF, 1, 4);
+                        ubfx(0, S0, S0, 0, 4);
+                        movimm(S1, 0x9669);
+                        var_shift(0, 1, S1, S1, S0);
+                        u32 *skip = tr_cc;
+                        tbz(t.fcmov_cond & 1, S1, 0, 0);
+                        v_fmov_d(d0, dk);
+                        *skip |= (u32)(tr_cc - skip) << 5;
+                    }
+                    dirty |= 1u << emit_top;
+                }
                 c1_dirty = true;
                 break;
             }

@@ -834,10 +834,10 @@ index f012201..92c249f 100644
  
 diff --git a/src/virtio/neptune/triton/tritonDDI9.c b/src/virtio/neptune/triton/tritonDDI9.c
 new file mode 100644
-index 0000000..99bbc1a
+index 0000000..15af98a
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9.c
-@@ -0,0 +1,2861 @@
+@@ -0,0 +1,2950 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -1794,6 +1794,9 @@ index 0000000..99bbc1a
 +    dev->vsCbRingBound = FALSE;
 +    dev->psCbRingBound = FALSE;
 +    dev->dirtyVbMask = 0xFFFFu;
++    dev->dirtyPsSrvMask = 0xFFFFu;
++    dev->dirtyPsSampMask = 0xFFFFu;
++    dev->pLastBoundIB = NULL;
 +    memset(dev->pLastPsSrv, 0, sizeof(dev->pLastPsSrv));
 +    memset(dev->pLastPsSamp, 0, sizeof(dev->pLastPsSamp));
 +    dev->dirty = TR9_DIRTY_ALL;
@@ -1923,7 +1926,7 @@ index 0000000..99bbc1a
 +    if (res->isBuffer) {
 +        UINT copyBytes = sub->d3d9Size;
 +        if (copyBytes > res->size) copyBytes = res->size;
-+        if (res->isDynamic) {
++        if (res->isD3D11Dynamic) {
 +            D3D11_MAPPED_SUBRESOURCE ms;
 +            if (res->bufUploadedOnce && sub->dirtyNoOverwrite &&
 +                sub->dirtyRangeSize > 0 &&
@@ -1937,6 +1940,9 @@ index 0000000..99bbc1a
 +                ID3D11DeviceContext1_Unmap(dev->pCtx1, res->pResource, 0);
 +                res->bufUploadedOnce = TRUE;
 +            }
++        } else if (sub->dirtyRangeValid && sub->dirtyHi > sub->dirtyLo && sub->dirtyHi <= copyBytes) {
++            D3D11_BOX box = { sub->dirtyLo, 0, 0, sub->dirtyHi, 1, 1 };
++            ID3D11DeviceContext1_UpdateSubresource(dev->pCtx1, res->pResource, 0, &box, src + sub->dirtyLo, 0, 0);
 +        } else {
 +            ID3D11DeviceContext1_UpdateSubresource(dev->pCtx1, res->pResource, 0, NULL, src, 0, 0);
 +        }
@@ -1945,6 +1951,9 @@ index 0000000..99bbc1a
 +        sub->dirtyNoOverwrite = FALSE;
 +        sub->dirtyRangeOff = 0;
 +        sub->dirtyRangeSize = 0;
++        sub->dirtyRangeValid = FALSE;
++        sub->dirtyLo = 0;
++        sub->dirtyHi = 0;
 +        return;
 +    }
 +
@@ -2695,20 +2704,23 @@ index 0000000..99bbc1a
 +
 +    /* Create GPU D3D11 resource */
 +    if (res->isBuffer) {
++        res->isD3D11Dynamic = (res->isDynamic && !res->pExternalSysMem);
 +        D3D11_BUFFER_DESC bd;
 +        memset(&bd, 0, sizeof(bd));
 +        bd.ByteWidth = res->size;
 +        bd.BindFlags = pRes->Flags.IndexBuffer ? D3D11_BIND_INDEX_BUFFER : D3D11_BIND_VERTEX_BUFFER;
-+        bd.Usage = res->isDynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
-+        bd.CPUAccessFlags = res->isDynamic ? D3D11_CPU_ACCESS_WRITE : 0;
++        bd.Usage = res->isD3D11Dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
++        bd.CPUAccessFlags = res->isD3D11Dynamic ? D3D11_CPU_ACCESS_WRITE : 0;
 +        ID3D11Buffer *buf = NULL;
 +        HRESULT hr = ID3D11Device1_CreateBuffer(dev->pDev1, &bd, NULL, &buf);
 +        if (FAILED(hr) || !buf) {
 +            TR9_LOG("CreateBuffer failed hr=0x%08x sz=%u", (unsigned)hr, res->width);
 +        } else {
 +            res->pResource = (ID3D11Resource *)buf;
-+            if (res->pExternalSysMem)
++            if (res->pExternalSysMem) {
 +                res->pSubres[0].dirty = TRUE;
++                res->pSubres[0].dirtyRangeValid = FALSE;
++            }
 +        }
 +        if (pRes->Flags.IndexBuffer && !res->pExternalSysMem) {
 +            res->pSysMem = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, res->size);
@@ -2843,12 +2855,32 @@ index 0000000..99bbc1a
 +            if (dev->rt[i] == res) { dev->rt[i] = NULL; dev->dirty |= TR9_DIRTY_RT; }
 +        if (dev->ds == res) { dev->ds = NULL; dev->dirty |= TR9_DIRTY_RT | TR9_DIRTY_DS; }
 +        for (UINT i = 0; i < TR9_MAX_PS_TEXTURES; ++i)
-+            if (dev->psTex[i] == res) { dev->psTex[i] = NULL; dev->dirty |= TR9_DIRTY_SRV; }
++            if (dev->psTex[i] == res) {
++                dev->psTex[i] = NULL;
++                dev->dirty |= TR9_DIRTY_SRV;
++                dev->dirtyPsSrvMask |= (UINT16)(1u << i);
++                if (res->fmtInfo.isDepth) {
++                    dev->dirty |= TR9_DIRTY_PS | TR9_DIRTY_SAMPLER;
++                    dev->dirtyPsSampMask |= (UINT16)(1u << i);
++                } else if (!dev->pPS || dev->pPS->verMajor < 2) {
++                    dev->dirty |= TR9_DIRTY_PS;
++                }
++            }
 +        for (UINT i = 0; i < TR9_MAX_VS_TEXTURES; ++i)
 +            if (dev->vsTex[i] == res) { dev->vsTex[i] = NULL; dev->dirty |= TR9_DIRTY_SRV; }
 +        for (UINT i = 0; i < TR9_MAX_STREAMS; ++i)
-+            if (dev->streams[i].pVB == res) { dev->streams[i].pVB = NULL; dev->dirty |= TR9_DIRTY_VB; dev->dirtyVbMask |= (UINT16)(1u << i); }
-+        if (dev->pIB == res) { dev->pIB = NULL; dev->dirty |= TR9_DIRTY_IB; }
++            if (dev->streams[i].pVB == res) {
++                dev->streams[i].pVB = NULL;
++                dev->activeStreamMask &= (UINT16)~(1u << i);
++                dev->dirty |= TR9_DIRTY_VB;
++                dev->dirtyVbMask |= (UINT16)(1u << i);
++            }
++        if (dev->pIB == res) {
++            if (dev->pLastBoundIB == (ID3D11Buffer *)res->pResource)
++                dev->pLastBoundIB = NULL;
++            dev->pIB = NULL;
++            dev->dirty |= TR9_DIRTY_IB;
++        }
 +        tr9_state_on_destroy_resource(dev, res);
 +    }
 +
@@ -3049,9 +3081,8 @@ index 0000000..99bbc1a
 +    }
 +
 +    /* Fast path: dynamic D3D11 buffer */
-+    if (res->isBuffer && res->isDynamic && res->pResource &&
-+        !pData->Flags.NotifyOnly && !res->pExternalSysMem && !sub->pExternalSysMem &&
-+        !pData->Flags.ReadOnly) {
++    if (res->isBuffer && res->isD3D11Dynamic && res->pResource &&
++        !pData->Flags.NotifyOnly && !pData->Flags.ReadOnly) {
 +        D3D11_MAP mt = (pData->Flags.Discard || !res->bufUploadedOnce)
 +                           ? D3D11_MAP_WRITE_DISCARD
 +                           : D3D11_MAP_WRITE_NO_OVERWRITE;
@@ -3077,25 +3108,42 @@ index 0000000..99bbc1a
 +        res->lockedSubres = subIdx;
 +        res->lockedReadOnly = !!pData->Flags.ReadOnly;
 +        if (!res->lockedReadOnly && res->pResource) {
-+            sub->dirty = TRUE;
 +            if (res->isBuffer) {
++                UINT lo = 0, hi = res->size;
++                if (pData->Flags.RangeValid && pData->Range.Size > 0) {
++                    lo = pData->Range.Offset;
++                    if (lo > res->size) lo = res->size;
++                    hi = lo + pData->Range.Size;
++                    if (hi < lo || hi > res->size) hi = res->size;
++                }
++                if (!sub->dirty) {
++                    sub->dirty = TRUE;
++                    sub->dirtyRangeValid = TRUE;
++                    sub->dirtyLo = lo;
++                    sub->dirtyHi = hi;
++                } else if (sub->dirtyRangeValid) {
++                    if (lo < sub->dirtyLo) sub->dirtyLo = lo;
++                    if (hi > sub->dirtyHi) sub->dirtyHi = hi;
++                }
 +                if (pData->Flags.NoOverwrite && pData->Flags.RangeValid && pData->Range.Size > 0) {
 +                    if (!sub->dirtyNoOverwrite) {
 +                        sub->dirtyNoOverwrite = TRUE;
 +                        sub->dirtyRangeOff = pData->Range.Offset;
 +                        sub->dirtyRangeSize = pData->Range.Size;
 +                    } else {
-+                        /* Multiple NoOverwrite locks before Unlock/draw: fall back to full upload if non-contiguous */
 +                        sub->dirtyNoOverwrite = FALSE;
 +                    }
 +                } else {
 +                    sub->dirtyNoOverwrite = FALSE;
 +                }
-+            } else if (pData->Flags.AreaValid && !res->fmtInfo.isDxt && !res->isVolume) {
-+                sub->hasDirtyRect = TRUE;
-+                sub->dirtyRect = pData->Area;
 +            } else {
-+                sub->hasDirtyRect = FALSE;
++                sub->dirty = TRUE;
++                if (pData->Flags.AreaValid && !res->fmtInfo.isDxt && !res->isVolume) {
++                    sub->hasDirtyRect = TRUE;
++                    sub->dirtyRect = pData->Area;
++                } else {
++                    sub->hasDirtyRect = FALSE;
++                }
 +            }
 +        }
 +        pData->pSurfData = extPtr + byteOff;
@@ -3134,8 +3182,23 @@ index 0000000..99bbc1a
 +    res->lockedSubres = subIdx;
 +    res->lockedReadOnly = !!pData->Flags.ReadOnly;
 +    if (!res->lockedReadOnly && res->pResource) {
-+        sub->dirty = TRUE;
 +        if (res->isBuffer) {
++            UINT lo = 0, hi = res->size;
++            if (pData->Flags.RangeValid && pData->Range.Size > 0) {
++                lo = pData->Range.Offset;
++                if (lo > res->size) lo = res->size;
++                hi = lo + pData->Range.Size;
++                if (hi < lo || hi > res->size) hi = res->size;
++            }
++            if (!sub->dirty) {
++                sub->dirty = TRUE;
++                sub->dirtyRangeValid = TRUE;
++                sub->dirtyLo = lo;
++                sub->dirtyHi = hi;
++            } else if (sub->dirtyRangeValid) {
++                if (lo < sub->dirtyLo) sub->dirtyLo = lo;
++                if (hi > sub->dirtyHi) sub->dirtyHi = hi;
++            }
 +            if (pData->Flags.NoOverwrite && pData->Flags.RangeValid && pData->Range.Size > 0) {
 +                if (!sub->dirtyNoOverwrite) {
 +                    sub->dirtyNoOverwrite = TRUE;
@@ -3147,11 +3210,14 @@ index 0000000..99bbc1a
 +            } else {
 +                sub->dirtyNoOverwrite = FALSE;
 +            }
-+        } else if (pData->Flags.AreaValid && !res->fmtInfo.isDxt && !res->isVolume) {
-+            sub->hasDirtyRect = TRUE;
-+            sub->dirtyRect = pData->Area;
 +        } else {
-+            sub->hasDirtyRect = FALSE;
++            sub->dirty = TRUE;
++            if (pData->Flags.AreaValid && !res->fmtInfo.isDxt && !res->isVolume) {
++                sub->hasDirtyRect = TRUE;
++                sub->dirtyRect = pData->Area;
++            } else {
++                sub->hasDirtyRect = FALSE;
++            }
 +        }
 +    }
 +
@@ -3175,7 +3241,7 @@ index 0000000..99bbc1a
 +        return S_OK;
 +    }
 +
-+    if (!res->lockedReadOnly && res->pResource) {
++    if (!res->lockedReadOnly && res->pResource && !res->isBuffer) {
 +        UINT subIdx = res->lockedSubres < res->subresCount ? res->lockedSubres : 0u;
 +        if (res->pSubres[subIdx].dirty)
 +            tr9_upload_subresource(dev, res, subIdx);
@@ -3218,7 +3284,8 @@ index 0000000..99bbc1a
 +        isPrimary = TRUE;
 +    }
 +
-+    tr9_flush_and_gate(dev, TRUE, !isPrimary);
++    (void)isPrimary;
++    tr9_flush_and_gate(dev, TRUE, FALSE);
 +
 +    if (dev->rtCallbacks.pfnPresentCb && dev->hContext && srcAlloc) {
 +        D3DDDICB_PRESENT cb;
@@ -3460,6 +3527,7 @@ index 0000000..99bbc1a
 +    if (dev->cbVSFloat) ID3D11Buffer_Release(dev->cbVSFloat);
 +    if (dev->pRingCBPS) ID3D11Buffer_Release(dev->pRingCBPS);
 +    if (dev->pRingCBVS) ID3D11Buffer_Release(dev->pRingCBVS);
++    if (dev->pStaticFanIB) ID3D11Buffer_Release(dev->pStaticFanIB);
 +    if (dev->pRingIB) ID3D11Buffer_Release(dev->pRingIB);
 +    if (dev->pRingVB) ID3D11Buffer_Release(dev->pRingVB);
 +
@@ -3576,6 +3644,27 @@ index 0000000..99bbc1a
 +        bd.ByteWidth = 20 * 16;                 ID3D11Device1_CreateBuffer(dev->pDev1, &bd, NULL, &dev->cbPSIntBool);
 +        bd.ByteWidth = 12 * 16;                 ID3D11Device1_CreateBuffer(dev->pDev1, &bd, NULL, &dev->cbPSMisc);
 +        bd.ByteWidth = 128 * 16;                ID3D11Device1_CreateBuffer(dev->pDev1, &bd, NULL, &dev->cbFFVS);
++
++        {
++            UINT16 *fanData = (UINT16 *)HeapAlloc(GetProcessHeap(), 0, (size_t)TR9_STATIC_FAN_MAX_PRIMS * 3u * sizeof(UINT16));
++            if (fanData) {
++                for (UINT i = 0; i < TR9_STATIC_FAN_MAX_PRIMS; ++i) {
++                    fanData[i * 3u + 0u] = 0u;
++                    fanData[i * 3u + 1u] = (UINT16)(i + 1u);
++                    fanData[i * 3u + 2u] = (UINT16)(i + 2u);
++                }
++                D3D11_BUFFER_DESC fbd;
++                memset(&fbd, 0, sizeof(fbd));
++                fbd.ByteWidth = TR9_STATIC_FAN_MAX_PRIMS * 3u * sizeof(UINT16);
++                fbd.Usage = D3D11_USAGE_IMMUTABLE;
++                fbd.BindFlags = D3D11_BIND_INDEX_BUFFER;
++                D3D11_SUBRESOURCE_DATA fsd;
++                memset(&fsd, 0, sizeof(fsd));
++                fsd.pSysMem = fanData;
++                ID3D11Device1_CreateBuffer(dev->pDev1, &fbd, &fsd, &dev->pStaticFanIB);
++                HeapFree(GetProcessHeap(), 0, fanData);
++            }
++        }
 +    }
 +
 +    tr9_ensure_helpers(dev);
@@ -3701,10 +3790,10 @@ index 0000000..99bbc1a
 +}
 diff --git a/src/virtio/neptune/triton/tritonDDI9.h b/src/virtio/neptune/triton/tritonDDI9.h
 new file mode 100644
-index 0000000..07e522a
+index 0000000..248adb6
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9.h
-@@ -0,0 +1,707 @@
+@@ -0,0 +1,758 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -3790,8 +3879,9 @@ index 0000000..07e522a
 +#define TR9_MAX_SUBRESOURCES   128
 +
 +#define TR9_RING_VB_SIZE       (4u * 1024u * 1024u)
-+#define TR9_RING_IB_SIZE       (1u * 1024u * 1024u)
-+#define TR9_RING_CB_SIZE       (2u * 1024u * 1024u)
++#define TR9_RING_IB_SIZE       (2u * 1024u * 1024u)
++#define TR9_RING_CB_SIZE       (4u * 1024u * 1024u)
++#define TR9_STATIC_FAN_MAX_PRIMS 4096u
 +
 +#define TR9_PRESENT_MAX_AHEAD  3
 +#define TR9_PRESENT_DEADLINE_MS 1000
@@ -3875,6 +3965,9 @@ index 0000000..07e522a
 +    BOOL  dirtyNoOverwrite;
 +    UINT  dirtyRangeOff;
 +    UINT  dirtyRangeSize;
++    BOOL  dirtyRangeValid;
++    UINT  dirtyLo;
++    UINT  dirtyHi;
 +} TR9_SUBRES_INFO;
 +
 +typedef struct TRITON_RES9 {
@@ -3899,6 +3992,7 @@ index 0000000..07e522a
 +    UINT                 size;
 +    BOOL                 isBuffer;
 +    BOOL                 isDynamic;
++    BOOL                 isD3D11Dynamic;
 +    BOOL                 isSysMem;
 +    BOOL                 isVolume;
 +    BOOL                 isCube;
@@ -3933,6 +4027,15 @@ index 0000000..07e522a
 +    D3DDDIVERTEXELEMENT    elems[TR9_MAX_DECL_ELEMS];
 +    BOOL                   hasPosT;
 +    UINT64                 hash;
++    UINT                   streamMask;
++    UINT                   usageMask;
++    UCHAR                  elemCompType[TR9_MAX_DECL_ELEMS];
++    BOOL                   hasNonFloatComp;
++    BOOL                   hasU8;
++    BOOL                   hasShort;
++    BOOL                   hasDec3;
++    BOOL                   hasF16;
++    BOOL                   isMultiStream;
 +} TR9_VDECL;
 +
 +/* D3D9 shader variant keys */
@@ -3983,6 +4086,7 @@ index 0000000..07e522a
 +    BOOL           readsVPos;
 +    BOOL           readsVFace;
 +    BOOL           usesConstRel;
++    BOOL           usesConstIB;
 +    BOOL           usesPred;
 +    UINT16         psInLinkMask;
 +    UINT           inMask;
@@ -4210,20 +4314,26 @@ index 0000000..07e522a
 +    ID3D11Buffer           *pRingVB;
 +    UINT                    ringVBOffset;
 +    BOOL                    ringVBPrimed;
++    BYTE                   *ringVBExtPtr;
 +    ID3D11Buffer           *pRingIB;
 +    UINT                    ringIBOffset;
 +    BOOL                    ringIBPrimed;
++    BYTE                   *ringIBExtPtr;
++    BOOL                    ringIBMapped;
++    ID3D11Buffer           *pStaticFanIB;
 +
 +    /* Ring dynamic CBs for per-draw float constants (slot 0 via *SetConstantBuffers1) */
 +    ID3D11Buffer           *pRingCBVS;
 +    UINT                    ringCBVSOffset;
 +    BOOL                    ringCBVSPrimed;
++    BYTE                   *ringCBVSExtPtr;
 +    BOOL                    lastVsCbIsFF;
 +    UINT                    lastVsCbFirstConst;
 +    UINT                    lastVsCbNumConsts;
 +    ID3D11Buffer           *pRingCBPS;
 +    UINT                    ringCBPSOffset;
 +    BOOL                    ringCBPSPrimed;
++    BYTE                   *ringCBPSExtPtr;
 +    UINT                    lastPsCbFirstConst;
 +    UINT                    lastPsCbNumConsts;
 +    BOOL                    vsCbRingBound;
@@ -4324,8 +4434,38 @@ index 0000000..07e522a
 +    UINT32                  lastShadowMask;
 +    D3D11_PRIMITIVE_TOPOLOGY lastTopology;
 +    UINT16                  dirtyVbMask;
++    UINT16                  activeStreamMask;
++    UINT16                  dirtyPsSrvMask;
++    UINT16                  dirtyPsSampMask;
 +    ID3D11ShaderResourceView *pLastPsSrv[TR9_MAX_PS_TEXTURES];
 +    ID3D11SamplerState     *pLastPsSamp[TR9_MAX_PS_TEXTURES];
++
++    /* Resolved shader & constant caches across draws */
++    BOOL                    curVSValid;
++    BOOL                    curPSValid;
++    BOOL                    curUseProgVS;
++    ID3D11VertexShader     *curResolvedVS;
++    const void             *curVsDxbc;
++    SIZE_T                  curVsCbDxbc;
++    UINT64                  curVsSigHash;
++    UINT                    curVsMaxConstF;
++    ID3D11PixelShader      *curResolvedPS;
++    UINT                    curPsMaxConstF;
++    UINT32                  curShadowMask;
++    UCHAR                   curFfNumStages;
++    TR9_FF_VS_KEY           curFfVk;
++    TR9_FF_PS_KEY           curFfPk;
++    UINT                    vsConstFDirtyLo;
++    UINT                    vsConstFDirtyHi;
++    UINT                    psConstFDirtyLo;
++    UINT                    psConstFDirtyHi;
++    FLOAT                   lastCbVSMisc[8 * 4];
++    BOOL                    lastCbVSMiscValid;
++    FLOAT                   lastCbPSMisc[12 * 4];
++    BOOL                    lastCbPSMiscValid;
++    ID3D11Buffer           *pLastBoundIB;
++    DXGI_FORMAT             lastBoundIBFmt;
++    UINT                    lastBoundIBOff;
 +
 +    /* Telemetry counters */
 +    UINT                    nDraw;
@@ -5508,10 +5648,10 @@ index 0000000..5d1869c
 +}
 diff --git a/src/virtio/neptune/triton/tritonDDI9_shader.c b/src/virtio/neptune/triton/tritonDDI9_shader.c
 new file mode 100644
-index 0000000..94a144e
+index 0000000..5b48143
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9_shader.c
-@@ -0,0 +1,2736 @@
+@@ -0,0 +1,2738 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -5886,6 +6026,8 @@ index 0000000..94a144e
 +                    first = FALSE;
 +                    if (s.regType == D3DSPR_CONST && s.hasRel)
 +                        sh->usesConstRel = TRUE;
++                    if (s.regType == D3DSPR_CONSTINT || s.regType == D3DSPR_CONSTBOOL)
++                        sh->usesConstIB = TRUE;
 +                    if (sh->isPS && s.regType == D3DSPR_SAMPLER && s.reg < 16)
 +                        sh->usesTexMask |= (1u << s.reg);
 +                    if (sh->isPS && s.regType == D3DSPR_INPUT && s.reg < 32) {
@@ -8678,10 +8820,10 @@ index 0000000..47e62a5
 +#endif /* TRITON_DDI9_SM4_H_INCLUDED */
 diff --git a/src/virtio/neptune/triton/tritonDDI9_state.c b/src/virtio/neptune/triton/tritonDDI9_state.c
 new file mode 100644
-index 0000000..65498d5
+index 0000000..78a08b6
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9_state.c
-@@ -0,0 +1,2870 @@
+@@ -0,0 +1,3180 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -8692,6 +8834,13 @@ index 0000000..65498d5
 +
 +#include "tritonDDI9.h"
 +#include "tritonDDI9_sm4.h"
++#include <stdint.h>
++
++#define NPT_EXTERNAL_COOKIE_NONE 0xffffffffu
++struct npt_d3d11_buffer;
++struct npt_d3d11_buffer *npt_d3d11_buffer_cast(void *resource);
++uint32_t npt_d3d11_buffer_external_current(const struct npt_d3d11_buffer *b);
++void *npt_d3d11_buffer_external_slot_ptr(const struct npt_d3d11_buffer *b, uint32_t cookie);
 +
 +static void tr9_set_identity(D3DMATRIX *m)
 +{
@@ -8807,6 +8956,12 @@ index 0000000..65498d5
 +    dev->zRange.MinZ = 0.0f;
 +    dev->zRange.MaxZ = 1.0f;
 +    dev->dirtyVbMask = 0xFFFFu;
++    dev->dirtyPsSrvMask = 0xFFFFu;
++    dev->dirtyPsSampMask = 0xFFFFu;
++    dev->vsConstFDirtyLo = 0;
++    dev->vsConstFDirtyHi = TR9_MAX_VS_CONST_F;
++    dev->psConstFDirtyLo = 0;
++    dev->psConstFDirtyHi = TR9_MAX_PS_CONST_F;
 +    memset(dev->pLastPsSrv, 0, sizeof(dev->pLastPsSrv));
 +    memset(dev->pLastPsSamp, 0, sizeof(dev->pLastPsSamp));
 +    dev->dirty = TR9_DIRTY_ALL;
@@ -9003,10 +9158,13 @@ index 0000000..65498d5
 +            BOOL depthChanged = ((oldTex && oldTex->fmtInfo.isDepth) != (res && res->fmtInfo.isDepth));
 +            dev->psTex[stage] = res;
 +            dev->dirty |= TR9_DIRTY_SRV;
-+            if (depthChanged)
++            dev->dirtyPsSrvMask |= (UINT16)(1u << stage);
++            if (depthChanged) {
 +                dev->dirty |= TR9_DIRTY_SAMPLER | TR9_DIRTY_PS;
-+            else if (!dev->pPS || dev->pPS->verMajor < 2)
++                dev->dirtyPsSampMask |= (UINT16)(1u << stage);
++            } else if (!dev->pPS || dev->pPS->verMajor < 2) {
 +                dev->dirty |= TR9_DIRTY_PS;
++            }
 +        }
 +    } else if (stage >= 257 && stage <= 260) {
 +        UINT vsIdx = stage - 257;
@@ -9200,7 +9358,15 @@ index 0000000..65498d5
 +                UINT *dst = tr9_sampler_field_ptr(&dev->samplers[i], f);
 +                if (src && dst && *dst != *src) {
 +                    *dst = *src;
-+                    if (f == 10) dev->dirty |= TR9_DIRTY_SRV;
++                    if (i < TR9_MAX_PS_TEXTURES) {
++                        if (f == 10) {
++                            dev->dirty |= TR9_DIRTY_SRV;
++                            dev->dirtyPsSrvMask |= (UINT16)(1u << i);
++                        }
++                        dev->dirtyPsSampMask |= (UINT16)(1u << i);
++                    } else if (f == 10) {
++                        dev->dirty |= TR9_DIRTY_SRV;
++                    }
 +                    dev->dirty |= TR9_DIRTY_SAMPLER;
 +                }
 +            }
@@ -9216,45 +9382,67 @@ index 0000000..65498d5
 +        dev->dirty |= TR9_DIRTY_VS | TR9_DIRTY_IL | TR9_DIRTY_CB_BIND | TR9_DIRTY_FF_CB;
 +    }
 +    if (sb->hasPS && dev->pPS != sb->pPS) {
-+        dev->pPS = sb->pPS;
++        TRITON_SHADER9 *oldPS = dev->pPS;
++        TRITON_SHADER9 *newPS = sb->pPS;
++        UINT16 oldLink = oldPS ? oldPS->psInLinkMask : 0;
++        UINT16 newLink = newPS ? newPS->psInLinkMask : 0;
++        UINT oldTexM = oldPS ? oldPS->usesTexMask : 0xFFFFu;
++        UINT newTexM = newPS ? newPS->usesTexMask : 0xFFFFu;
++        dev->pPS = newPS;
++        dev->curPSValid = FALSE;
 +        dev->dirty |= TR9_DIRTY_PS | TR9_DIRTY_CB_BIND;
++        if (oldLink != newLink || !dev->pPS)
++            dev->dirty |= TR9_DIRTY_VS;
++        if (oldTexM != newTexM || (oldPS == NULL) != (newPS == NULL)) {
++            dev->dirty |= TR9_DIRTY_SRV | TR9_DIRTY_SAMPLER;
++            dev->dirtyPsSrvMask |= (UINT16)(newTexM & 0xFFFFu);
++            dev->dirtyPsSampMask |= (UINT16)(newTexM & 0xFFFFu);
++        }
 +    }
 +    if (sb->hasVDecl && dev->pVDecl != sb->pVDecl) {
 +        dev->pVDecl = sb->pVDecl;
 +        dev->dirty |= TR9_DIRTY_IL | TR9_DIRTY_VS | TR9_DIRTY_PS | TR9_DIRTY_CB_BIND | TR9_DIRTY_FF_CB;
 +    }
-+    if (sb->hasIB) {
++    if (sb->hasIB && (dev->pIB != sb->pIB || dev->pUmIB != NULL || dev->ibStride != sb->ibStride)) {
 +        dev->pIB = sb->pIB;
 +        dev->pUmIB = NULL;
 +        dev->ibStride = sb->ibStride;
 +        dev->dirty |= TR9_DIRTY_IB;
 +    }
-+    if (sb->hasViewport) {
++    if (sb->hasViewport && memcmp(&dev->viewport, &sb->viewport, sizeof(dev->viewport)) != 0) {
 +        dev->viewport = sb->viewport;
 +        dev->dirty |= TR9_DIRTY_VP | TR9_DIRTY_VS_CB_MISC | TR9_DIRTY_FF_CB;
 +    }
-+    if (sb->hasZRange) {
++    if (sb->hasZRange && (dev->zRange.MinZ != sb->zRange.MinZ || dev->zRange.MaxZ != sb->zRange.MaxZ)) {
 +        dev->zRange = sb->zRange;
 +        dev->dirty |= TR9_DIRTY_VP;
 +    }
-+    if (sb->hasScissor) {
++    if (sb->hasScissor && memcmp(&dev->scissorRect, &sb->scissorRect, sizeof(dev->scissorRect)) != 0) {
 +        dev->scissorRect = sb->scissorRect;
 +        dev->dirty |= TR9_DIRTY_SCISSOR;
 +    }
-+    if (sb->hasMaterial) {
++    if (sb->hasMaterial && memcmp(&dev->material, &sb->material, sizeof(dev->material)) != 0) {
 +        dev->material = sb->material;
 +        dev->dirty |= TR9_DIRTY_FF_CB;
 +    }
 +    for (UINT r = 0; r < TR9_MAX_VS_CONST_F; ++r) {
 +        if (tr9_bit_test32(sb->vsConstFMask, r)) {
-+            memcpy(dev->vsConstF[r], sb->vsConstF[r], 16);
-+            dev->dirty |= TR9_DIRTY_VS_CB_F;
++            if (memcmp(dev->vsConstF[r], sb->vsConstF[r], 16) != 0) {
++                memcpy(dev->vsConstF[r], sb->vsConstF[r], 16);
++                if (r < dev->vsConstFDirtyLo) dev->vsConstFDirtyLo = r;
++                if (r + 1u > dev->vsConstFDirtyHi) dev->vsConstFDirtyHi = r + 1u;
++                dev->dirty |= TR9_DIRTY_VS_CB_F;
++            }
 +        }
 +    }
 +    for (UINT r = 0; r < TR9_MAX_PS_CONST_F; ++r) {
 +        if (tr9_bit_test32(sb->psConstFMask, r)) {
-+            memcpy(dev->psConstF[r], sb->psConstF[r], 16);
-+            dev->dirty |= TR9_DIRTY_PS_CB_F;
++            if (memcmp(dev->psConstF[r], sb->psConstF[r], 16) != 0) {
++                memcpy(dev->psConstF[r], sb->psConstF[r], 16);
++                if (r < dev->psConstFDirtyLo) dev->psConstFDirtyLo = r;
++                if (r + 1u > dev->psConstFDirtyHi) dev->psConstFDirtyHi = r + 1u;
++                dev->dirty |= TR9_DIRTY_PS_CB_F;
++            }
 +        }
 +    }
 +    for (UINT r = 0; r < TR9_MAX_CONST_I; ++r) {
@@ -9282,6 +9470,8 @@ index 0000000..65498d5
 +            dev->streams[i].stride = sb->streams[i].stride;
 +            dev->streams[i].pUmData = NULL;
 +            dev->streams[i].umStride = 0;
++            if (sb->streams[i].pVB) dev->activeStreamMask |= (UINT16)(1u << i);
++            else dev->activeStreamMask &= (UINT16)~(1u << i);
 +            dev->dirty |= TR9_DIRTY_VB;
 +            dev->dirtyVbMask |= (UINT16)(1u << i);
 +        }
@@ -9351,7 +9541,15 @@ index 0000000..65498d5
 +            UINT *dst = tr9_sampler_field_ptr(&dev->samplers[slot], field);
 +            if (dst && *dst != pData->Value) {
 +                *dst = pData->Value;
-+                if (field == 10) dev->dirty |= TR9_DIRTY_SRV;
++                if (slot < TR9_MAX_PS_TEXTURES) {
++                    if (field == 10) {
++                        dev->dirty |= TR9_DIRTY_SRV;
++                        dev->dirtyPsSrvMask |= (UINT16)(1u << slot);
++                    }
++                    dev->dirtyPsSampMask |= (UINT16)(1u << slot);
++                } else if (field == 10) {
++                    dev->dirty |= TR9_DIRTY_SRV;
++                }
 +                dev->dirty |= TR9_DIRTY_SAMPLER;
 +            }
 +        }
@@ -9398,6 +9596,8 @@ index 0000000..65498d5
 +        dev->pRecSB->hasViewport = TRUE;
 +        return S_OK;
 +    }
++    if (memcmp(&dev->viewport, pData, sizeof(*pData)) == 0)
++        return S_OK;
 +    dev->viewport = *pData;
 +    dev->dirty |= TR9_DIRTY_VP | TR9_DIRTY_VS_CB_MISC | TR9_DIRTY_FF_CB;
 +    return S_OK;
@@ -9412,6 +9612,8 @@ index 0000000..65498d5
 +        dev->pRecSB->hasZRange = TRUE;
 +        return S_OK;
 +    }
++    if (dev->zRange.MinZ == pData->MinZ && dev->zRange.MaxZ == pData->MaxZ)
++        return S_OK;
 +    dev->zRange = *pData;
 +    dev->dirty |= TR9_DIRTY_VP;
 +    return S_OK;
@@ -9426,6 +9628,8 @@ index 0000000..65498d5
 +        dev->pRecSB->hasScissor = TRUE;
 +        return S_OK;
 +    }
++    if (memcmp(&dev->scissorRect, pRect, sizeof(*pRect)) == 0)
++        return S_OK;
 +    dev->scissorRect = *pRect;
 +    dev->dirty |= TR9_DIRTY_SCISSOR;
 +    return S_OK;
@@ -9435,7 +9639,11 @@ index 0000000..65498d5
 +{
 +    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
 +    if (!dev || !pData || pData->RenderTargetIndex >= TR9_MAX_RTS) return S_OK;
-+    dev->rt[pData->RenderTargetIndex] = (TRITON_RES9 *)pData->hRenderTarget;
++    TRITON_RES9 *rt = (TRITON_RES9 *)pData->hRenderTarget;
++    if (dev->rt[pData->RenderTargetIndex] == rt &&
++        dev->rtSubres[pData->RenderTargetIndex] == pData->SubResourceIndex)
++        return S_OK;
++    dev->rt[pData->RenderTargetIndex] = rt;
 +    dev->rtSubres[pData->RenderTargetIndex] = pData->SubResourceIndex;
 +    dev->dirty |= TR9_DIRTY_RT | TR9_DIRTY_BLEND;
 +    return S_OK;
@@ -9445,7 +9653,10 @@ index 0000000..65498d5
 +{
 +    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
 +    if (!dev || !pData) return S_OK;
-+    dev->ds = (TRITON_RES9 *)pData->hZBuffer;
++    TRITON_RES9 *ds = (TRITON_RES9 *)pData->hZBuffer;
++    if (dev->ds == ds && dev->dsSubres == 0)
++        return S_OK;
++    dev->ds = ds;
 +    dev->dsSubres = 0;
 +    dev->dirty |= TR9_DIRTY_RT | TR9_DIRTY_DS;
 +    return S_OK;
@@ -9472,6 +9683,8 @@ index 0000000..65498d5
 +    sb->stride   = pData->Stride;
 +    sb->pUmData  = NULL;
 +    sb->umStride = 0;
++    if (vb) dev->activeStreamMask |= (UINT16)(1u << pData->Stream);
++    else dev->activeStreamMask &= (UINT16)~(1u << pData->Stream);
 +    dev->dirty |= TR9_DIRTY_VB;
 +    dev->dirtyVbMask |= (UINT16)(1u << pData->Stream);
 +    return S_OK;
@@ -9503,6 +9716,7 @@ index 0000000..65498d5
 +    sb->stride   = pData->Stride;
 +    sb->pUmData  = (const BYTE *)pUMBuffer;
 +    sb->umStride = pData->Stride;
++    dev->activeStreamMask &= (UINT16)~(1u << pData->Stream);
 +    dev->dirty |= TR9_DIRTY_VB;
 +    dev->dirtyVbMask |= (UINT16)(1u << pData->Stream);
 +    return S_OK;
@@ -9518,7 +9732,10 @@ index 0000000..65498d5
 +        dev->pRecSB->hasIB = TRUE;
 +        return S_OK;
 +    }
-+    dev->pIB = (TRITON_RES9 *)pData->hIndexBuffer;
++    TRITON_RES9 *ib = (TRITON_RES9 *)pData->hIndexBuffer;
++    if (dev->pIB == ib && dev->pUmIB == NULL && dev->ibStride == pData->Stride)
++        return S_OK;
++    dev->pIB = ib;
 +    dev->pUmIB = NULL;
 +    dev->ibStride = pData->Stride;
 +    dev->dirty |= TR9_DIRTY_IB;
@@ -9536,6 +9753,8 @@ index 0000000..65498d5
 +    return S_OK;
 +}
 +
++static DXGI_FORMAT tr9_decl_type_to_dxgi(UCHAR type, UCHAR *outCompType);
++
 +static HRESULT APIENTRY tr9_CreateVertexShaderDecl(HANDLE hDevice,
 +    D3DDDIARG_CREATEVERTEXSHADERDECL *pData, CONST D3DDDIVERTEXELEMENT *pElems)
 +{
@@ -9549,10 +9768,27 @@ index 0000000..65498d5
 +    for (UINT i = 0; i < cnt && pElems; ++i) {
 +        if (pElems[i].Stream == 0xFF || pElems[i].Type == D3DDECLTYPE_UNUSED)
 +            break;
-+        vd->elems[actual++] = pElems[i];
-+        if (pElems[i].Usage == D3DDECLUSAGE_POSITIONT)
++        D3DDDIVERTEXELEMENT el = pElems[i];
++        vd->elems[actual] = el;
++        if (el.Usage == D3DDECLUSAGE_POSITIONT)
 +            vd->hasPosT = TRUE;
++        if (el.Stream < TR9_MAX_STREAMS)
++            vd->streamMask |= (1u << el.Stream);
++        if (el.Usage < 16)
++            vd->usageMask |= (1u << el.Usage);
++        UCHAR ct = 0;
++        tr9_decl_type_to_dxgi(el.Type, &ct);
++        vd->elemCompType[actual] = ct;
++        if (ct != 0) vd->hasNonFloatComp = TRUE;
++        if (el.Type == D3DDECLTYPE_UBYTE4 || el.Type == D3DDECLTYPE_UBYTE4N) vd->hasU8 = TRUE;
++        else if (el.Type == D3DDECLTYPE_SHORT2 || el.Type == D3DDECLTYPE_SHORT4 ||
++                 el.Type == D3DDECLTYPE_SHORT2N || el.Type == D3DDECLTYPE_SHORT4N ||
++                 el.Type == D3DDECLTYPE_USHORT2N || el.Type == D3DDECLTYPE_USHORT4N) vd->hasShort = TRUE;
++        else if (el.Type == D3DDECLTYPE_UDEC3 || el.Type == D3DDECLTYPE_DEC3N) vd->hasDec3 = TRUE;
++        else if (el.Type == D3DDECLTYPE_FLOAT16_2 || el.Type == D3DDECLTYPE_FLOAT16_4) vd->hasF16 = TRUE;
++        actual++;
 +    }
++    vd->isMultiStream = !!(vd->streamMask & (vd->streamMask - 1u));
 +    vd->numElems = actual;
 +    vd->hash = tr9_fnv1a(vd->elems, actual * sizeof(D3DDDIVERTEXELEMENT));
 +    pData->ShaderHandle = (HANDLE)vd;
@@ -9563,8 +9799,11 @@ index 0000000..65498d5
 +{
 +    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
 +    if (dev) {
-+        if (dev->pVDecl == (TR9_VDECL *)hDecl)
++        if (dev->pVDecl == (TR9_VDECL *)hDecl) {
 +            dev->pVDecl = NULL;
++            dev->curVSValid = FALSE;
++            dev->dirty |= TR9_DIRTY_IL | TR9_DIRTY_VS | TR9_DIRTY_PS;
++        }
 +        for (TR9_STATE_BLOCK *sb = dev->pStateBlocks; sb; sb = sb->pNext)
 +            if (sb->pVDecl == (TR9_VDECL *)hDecl) sb->pVDecl = NULL;
 +    }
@@ -9607,8 +9846,11 @@ index 0000000..65498d5
 +{
 +    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
 +    if (dev) {
-+        if (dev->pVS == (TRITON_SHADER9 *)hShader)
++        if (dev->pVS == (TRITON_SHADER9 *)hShader) {
 +            dev->pVS = NULL;
++            dev->curVSValid = FALSE;
++            dev->dirty |= TR9_DIRTY_VS;
++        }
 +        for (TR9_STATE_BLOCK *sb = dev->pStateBlocks; sb; sb = sb->pNext)
 +            if (sb->pVS == (TRITON_SHADER9 *)hShader) sb->pVS = NULL;
 +    }
@@ -9654,8 +9896,11 @@ index 0000000..65498d5
 +{
 +    TRITON_DEVICE9 *dev = (TRITON_DEVICE9 *)hDevice;
 +    if (dev) {
-+        if (dev->pPS == (TRITON_SHADER9 *)hShader)
++        if (dev->pPS == (TRITON_SHADER9 *)hShader) {
 +            dev->pPS = NULL;
++            dev->curPSValid = FALSE;
++            dev->dirty |= TR9_DIRTY_PS | TR9_DIRTY_VS;
++        }
 +        for (TR9_STATE_BLOCK *sb = dev->pStateBlocks; sb; sb = sb->pNext)
 +            if (sb->pPS == (TRITON_SHADER9 *)hShader) sb->pPS = NULL;
 +    }
@@ -9676,8 +9921,22 @@ index 0000000..65498d5
 +        return S_OK;
 +    }
 +    if (dev->pPS != (TRITON_SHADER9 *)hShader) {
-+        dev->pPS = (TRITON_SHADER9 *)hShader;
++        TRITON_SHADER9 *oldPS = dev->pPS;
++        TRITON_SHADER9 *newPS = (TRITON_SHADER9 *)hShader;
++        UINT16 oldLink = oldPS ? oldPS->psInLinkMask : 0;
++        UINT16 newLink = newPS ? newPS->psInLinkMask : 0;
++        UINT oldTexM = oldPS ? oldPS->usesTexMask : 0xFFFFu;
++        UINT newTexM = newPS ? newPS->usesTexMask : 0xFFFFu;
++        dev->pPS = newPS;
++        dev->curPSValid = FALSE;
 +        dev->dirty |= TR9_DIRTY_PS | TR9_DIRTY_CB_BIND;
++        if (oldLink != newLink || !dev->pPS)
++            dev->dirty |= TR9_DIRTY_VS;
++        if (oldTexM != newTexM || (oldPS == NULL) != (newPS == NULL)) {
++            dev->dirty |= TR9_DIRTY_SRV | TR9_DIRTY_SAMPLER;
++            dev->dirtyPsSrvMask |= (UINT16)(newTexM & 0xFFFFu);
++            dev->dirtyPsSampMask |= (UINT16)(newTexM & 0xFFFFu);
++        }
 +    }
 +    return S_OK;
 +}
@@ -9699,6 +9958,8 @@ index 0000000..65498d5
 +    if (memcmp(&dev->vsConstF[start][0], pRegs, (size_t)cnt * 16) == 0)
 +        return S_OK;
 +    memcpy(&dev->vsConstF[start][0], pRegs, (size_t)cnt * 16);
++    if (start < dev->vsConstFDirtyLo) dev->vsConstFDirtyLo = start;
++    if (start + cnt > dev->vsConstFDirtyHi) dev->vsConstFDirtyHi = start + cnt;
 +    dev->dirty |= TR9_DIRTY_VS_CB_F;
 +    return S_OK;
 +}
@@ -9768,6 +10029,8 @@ index 0000000..65498d5
 +    if (memcmp(&dev->psConstF[start][0], pRegs, (size_t)cnt * 16) == 0)
 +        return S_OK;
 +    memcpy(&dev->psConstF[start][0], pRegs, (size_t)cnt * 16);
++    if (start < dev->psConstFDirtyLo) dev->psConstFDirtyLo = start;
++    if (start + cnt > dev->psConstFDirtyHi) dev->psConstFDirtyHi = start + cnt;
 +    dev->dirty |= TR9_DIRTY_PS_CB_F;
 +    return S_OK;
 +}
@@ -9831,6 +10094,8 @@ index 0000000..65498d5
 +            tr9_bit_set32(dev->pRecSB->transformMask, idx);
 +            return S_OK;
 +        }
++        if (memcmp(&dev->transforms[idx], &pData->Matrix, sizeof(D3DMATRIX)) == 0)
++            return S_OK;
 +        dev->transforms[idx] = pData->Matrix;
 +        dev->dirty |= TR9_DIRTY_FF_CB;
 +    }
@@ -10446,50 +10711,114 @@ index 0000000..65498d5
 +
 +/* ---------- Dynamic Ring Buffer Helpers ---------- */
 +
++static BYTE *tr9_ring_get_ext_ptr(ID3D11Buffer *pBuf)
++{
++    struct npt_d3d11_buffer *b = npt_d3d11_buffer_cast(pBuf);
++    if (!b) return NULL;
++    uint32_t cookie = npt_d3d11_buffer_external_current(b);
++    if (cookie == NPT_EXTERNAL_COOKIE_NONE) return NULL;
++    return (BYTE *)npt_d3d11_buffer_external_slot_ptr(b, cookie);
++}
++
++static void tr9_ring_prime(TRITON_DEVICE9 *dev, ID3D11Buffer *pBuf)
++{
++    /* Prime Neptune host-shared external shmem on first use:
++     * Map(DISCARD) + Map(NO_OVERWRITE) claims external shmem so the real DISCARD
++     * renames onto a host-shared slot for zero-IPC NO_OVERWRITE writes. */
++    D3D11_MAPPED_SUBRESOURCE ms;
++    if (SUCCEEDED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)pBuf, 0,
++                                           D3D11_MAP_WRITE_DISCARD, 0, &ms)))
++        ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)pBuf, 0);
++    if (SUCCEEDED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)pBuf, 0,
++                                           D3D11_MAP_WRITE_NO_OVERWRITE, 0, &ms)))
++        ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)pBuf, 0);
++}
++
 +static BOOL tr9_ring_alloc_vb(TRITON_DEVICE9 *dev, const void *data, UINT bytes, UINT *outOffset)
 +{
 +    if (!dev->pRingVB || bytes == 0 || bytes > TR9_RING_VB_SIZE) return FALSE;
-+    D3D11_MAP mapType = D3D11_MAP_WRITE_NO_OVERWRITE;
 +    UINT aligned = (bytes + 15u) & ~15u;
-+    if (!dev->ringVBPrimed || dev->ringVBOffset + aligned > TR9_RING_VB_SIZE) {
-+        dev->ringVBOffset = 0;
++    if (!dev->ringVBPrimed) {
++        tr9_ring_prime(dev, dev->pRingVB);
 +        dev->ringVBPrimed = TRUE;
-+        mapType = D3D11_MAP_WRITE_DISCARD;
++        dev->ringVBOffset = TR9_RING_VB_SIZE;
 +    }
 +    dev->nRingVbAlloc++;
++    if (dev->ringVBOffset + aligned <= TR9_RING_VB_SIZE) {
++        if (dev->ringVBExtPtr) {
++            memcpy(dev->ringVBExtPtr + dev->ringVBOffset, data, bytes);
++        } else {
++            D3D11_MAPPED_SUBRESOURCE ms;
++            if (FAILED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)dev->pRingVB, 0,
++                                                D3D11_MAP_WRITE_NO_OVERWRITE, 0, &ms)))
++                return FALSE;
++            memcpy((BYTE *)ms.pData + dev->ringVBOffset, data, bytes);
++            ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)dev->pRingVB, 0);
++        }
++        *outOffset = dev->ringVBOffset;
++        dev->ringVBOffset += aligned;
++        return TRUE;
++    }
++    dev->ringVBOffset = 0;
++    dev->ringVBExtPtr = NULL;
 +    D3D11_MAPPED_SUBRESOURCE ms;
-+    if (FAILED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)dev->pRingVB, 0, mapType, 0, &ms)))
++    if (FAILED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)dev->pRingVB, 0,
++                                        D3D11_MAP_WRITE_DISCARD, 0, &ms)))
 +        return FALSE;
-+    memcpy((BYTE *)ms.pData + dev->ringVBOffset, data, bytes);
++    memcpy(ms.pData, data, bytes);
 +    ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)dev->pRingVB, 0);
-+    *outOffset = dev->ringVBOffset;
-+    dev->ringVBOffset += aligned;
++    dev->ringVBExtPtr = tr9_ring_get_ext_ptr(dev->pRingVB);
++    *outOffset = 0;
++    dev->ringVBOffset = aligned;
 +    return TRUE;
 +}
 +
 +static BOOL tr9_ring_alloc_ib(TRITON_DEVICE9 *dev, UINT bytes, void **ppMapped, UINT *outOffset)
 +{
 +    if (!dev->pRingIB || bytes == 0 || bytes > TR9_RING_IB_SIZE) return FALSE;
-+    D3D11_MAP mapType = D3D11_MAP_WRITE_NO_OVERWRITE;
 +    UINT aligned = (bytes + 15u) & ~15u;
-+    if (!dev->ringIBPrimed || dev->ringIBOffset + aligned > TR9_RING_IB_SIZE) {
-+        dev->ringIBOffset = 0;
++    if (!dev->ringIBPrimed) {
++        tr9_ring_prime(dev, dev->pRingIB);
 +        dev->ringIBPrimed = TRUE;
-+        mapType = D3D11_MAP_WRITE_DISCARD;
++        dev->ringIBOffset = TR9_RING_IB_SIZE;
 +    }
 +    dev->nRingIbAlloc++;
++    if (dev->ringIBOffset + aligned <= TR9_RING_IB_SIZE) {
++        if (dev->ringIBExtPtr) {
++            *ppMapped = dev->ringIBExtPtr + dev->ringIBOffset;
++            dev->ringIBMapped = FALSE;
++        } else {
++            D3D11_MAPPED_SUBRESOURCE ms;
++            if (FAILED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)dev->pRingIB, 0,
++                                                D3D11_MAP_WRITE_NO_OVERWRITE, 0, &ms)))
++                return FALSE;
++            *ppMapped = (BYTE *)ms.pData + dev->ringIBOffset;
++            dev->ringIBMapped = TRUE;
++        }
++        *outOffset = dev->ringIBOffset;
++        dev->ringIBOffset += aligned;
++        return TRUE;
++    }
++    dev->ringIBOffset = 0;
++    dev->ringIBExtPtr = NULL;
 +    D3D11_MAPPED_SUBRESOURCE ms;
-+    if (FAILED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)dev->pRingIB, 0, mapType, 0, &ms)))
++    if (FAILED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)dev->pRingIB, 0,
++                                        D3D11_MAP_WRITE_DISCARD, 0, &ms)))
 +        return FALSE;
-+    *ppMapped = (BYTE *)ms.pData + dev->ringIBOffset;
-+    *outOffset = dev->ringIBOffset;
-+    dev->ringIBOffset += aligned;
++    *ppMapped = ms.pData;
++    dev->ringIBMapped = TRUE;
++    *outOffset = 0;
++    dev->ringIBOffset = aligned;
 +    return TRUE;
 +}
 +
 +static void tr9_ring_unmap_ib(TRITON_DEVICE9 *dev)
 +{
-+    ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)dev->pRingIB, 0);
++    if (dev->ringIBMapped) {
++        ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)dev->pRingIB, 0);
++        dev->ringIBMapped = FALSE;
++        dev->ringIBExtPtr = tr9_ring_get_ext_ptr(dev->pRingIB);
++    }
 +}
 +
 +static void tr9_upload_cb(TRITON_DEVICE9 *dev, ID3D11Buffer *buf, const void *data, UINT bytes)
@@ -10499,8 +10828,18 @@ index 0000000..65498d5
 +    ID3D11DeviceContext1_UpdateSubresource(dev->pCtx1, (ID3D11Resource *)buf, 0, NULL, data, 0, 0);
 +}
 +
++static void tr9_bind_ib(TRITON_DEVICE9 *dev, ID3D11Buffer *pIB, DXGI_FORMAT fmt, UINT off)
++{
++    if (dev->pLastBoundIB != pIB || dev->lastBoundIBFmt != fmt || dev->lastBoundIBOff != off) {
++        ID3D11DeviceContext1_IASetIndexBuffer(dev->pCtx1, pIB, fmt, off);
++        dev->pLastBoundIB = pIB;
++        dev->lastBoundIBFmt = fmt;
++        dev->lastBoundIBOff = off;
++    }
++}
++
 +static BOOL tr9_ring_cb_upload(TRITON_DEVICE9 *dev, ID3D11Buffer *pRing,
-+                               UINT *pOffset, BOOL *pPrimed,
++                               UINT *pOffset, BOOL *pPrimed, BYTE **ppExtPtr,
 +                               const void *data, UINT numConsts,
 +                               UINT *pFirstConstOut, UINT *pWrapCount)
 +{
@@ -10509,36 +10848,40 @@ index 0000000..65498d5
 +    UINT bytes = alignedConsts * 16u;
 +    if (bytes > TR9_RING_CB_SIZE) return FALSE;
 +
-+    /* Prime Neptune host-shared external shmem on first use:
-+     * Map(DISCARD) + Map(NO_OVERWRITE) claims external shmem; the real DISCARD below
-+     * renames onto a host-shared slot so all subsequent NO_OVERWRITE writes are zero-IPC. */
 +    if (!*pPrimed) {
-+        D3D11_MAPPED_SUBRESOURCE ms;
-+        if (SUCCEEDED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)pRing, 0,
-+                                               D3D11_MAP_WRITE_DISCARD, 0, &ms)))
-+            ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)pRing, 0);
-+        if (SUCCEEDED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)pRing, 0,
-+                                               D3D11_MAP_WRITE_NO_OVERWRITE, 0, &ms)))
-+            ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)pRing, 0);
++        tr9_ring_prime(dev, pRing);
 +        *pPrimed = TRUE;
-+        *pOffset = TR9_RING_CB_SIZE; /* force DISCARD on first real write */
++        *pOffset = TR9_RING_CB_SIZE;
 +    }
 +
-+    D3D11_MAP mapType = D3D11_MAP_WRITE_NO_OVERWRITE;
-+    if (*pOffset + bytes > TR9_RING_CB_SIZE) {
-+        *pOffset = 0;
-+        mapType = D3D11_MAP_WRITE_DISCARD;
-+        if (pWrapCount) (*pWrapCount)++;
++    if (*pOffset + bytes <= TR9_RING_CB_SIZE) {
++        if (*ppExtPtr) {
++            memcpy(*ppExtPtr + *pOffset, data, (size_t)numConsts * 16u);
++        } else {
++            D3D11_MAPPED_SUBRESOURCE ms;
++            if (FAILED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)pRing, 0,
++                                                D3D11_MAP_WRITE_NO_OVERWRITE, 0, &ms)))
++                return FALSE;
++            memcpy((BYTE *)ms.pData + *pOffset, data, (size_t)numConsts * 16u);
++            ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)pRing, 0);
++        }
++        *pFirstConstOut = (*pOffset) >> 4;
++        *pOffset += bytes;
++        return TRUE;
 +    }
 +
++    *pOffset = 0;
++    *ppExtPtr = NULL;
++    if (pWrapCount) (*pWrapCount)++;
 +    D3D11_MAPPED_SUBRESOURCE ms;
-+    if (FAILED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)pRing, 0, mapType, 0, &ms)))
++    if (FAILED(ID3D11DeviceContext1_Map(dev->pCtx1, (ID3D11Resource *)pRing, 0,
++                                        D3D11_MAP_WRITE_DISCARD, 0, &ms)))
 +        return FALSE;
-+    memcpy((BYTE *)ms.pData + *pOffset, data, (size_t)numConsts * 16u);
++    memcpy(ms.pData, data, (size_t)numConsts * 16u);
 +    ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)pRing, 0);
-+
-+    *pFirstConstOut = (*pOffset) >> 4;
-+    *pOffset += bytes;
++    *ppExtPtr = tr9_ring_get_ext_ptr(pRing);
++    *pFirstConstOut = 0;
++    *pOffset = bytes;
 +    return TRUE;
 +}
 +
@@ -10649,6 +10992,7 @@ index 0000000..65498d5
 +static BOOL tr9_prepare_draw(TRITON_DEVICE9 *dev)
 +{
 +    if (!dev->pDev1 || !dev->pCtx1) return FALSE;
++    UINT32 deferredDirty = 0;
 +
 +    if (dev->dirty & TR9_DIRTY_RT) {
 +        /* Unbind SRVs before OMSetRenderTargets to avoid simultaneous RT/DS+SRV hazard */
@@ -10664,6 +11008,7 @@ index 0000000..65498d5
 +        tr9_bind_rendertargets(dev);
 +        memset(dev->pLastPsSrv, 0, sizeof(dev->pLastPsSrv));
 +        dev->dirty |= TR9_DIRTY_SRV;
++        dev->dirtyPsSrvMask = 0xFFFFu;
 +    }
 +
 +    if (dev->dirty & TR9_DIRTY_VP) {
@@ -10716,110 +11061,137 @@ index 0000000..65498d5
 +
 +    /* D3D9 bypasses programmable VS whenever VertexDecl contains POSITIONT (XYZRHW) */
 +    BOOL useProgVS = (dev->pVS != NULL) && !(dev->pVDecl && dev->pVDecl->hasPosT);
-+
-+    /* Resolve VS & PS (programmable vs fixed-function) */
-+    TR9_FF_VS_KEY ffVk;
-+    TR9_FF_PS_KEY ffPk;
 +    BOOL needFF = (!useProgVS || !dev->pPS);
-+    if (needFF)
-+        tr9_build_ff_keys(dev, &ffVk, &ffPk);
++    BOOL resolveVS = !dev->curVSValid || (dev->dirty & TR9_DIRTY_VS) || (dev->curUseProgVS != useProgVS);
++    BOOL resolvePS = !dev->curPSValid || (dev->dirty & TR9_DIRTY_PS);
 +
-+    UINT16 psInMask = 0;
-+    if (dev->pPS)
-+        psInMask = dev->pPS->psInLinkMask;
-+    if (dev->rs[D3DRS_FOGENABLE] && (dev->rs[D3DRS_FOGTABLEMODE] || dev->rs[D3DRS_FOGVERTEXMODE]))
-+        psInMask |= (1u << TR9_LINK_FOG_PSIZE);
++    if (needFF && (resolveVS || resolvePS || (dev->dirty & TR9_DIRTY_FF_CB))) {
++        tr9_build_ff_keys(dev, &dev->curFfVk, &dev->curFfPk);
++        dev->curFfNumStages = dev->curFfPk.numStages;
++    }
 +
-+    const void *vsDxbc = NULL;
-+    SIZE_T vsCbDxbc = 0;
-+    UINT64 vsSigHash = 0;
-+    ID3D11VertexShader *pBoundVS = NULL;
-+    UINT vsMaxConstF = 0;
++    const void *vsDxbc = dev->curVsDxbc;
++    SIZE_T vsCbDxbc = dev->curVsCbDxbc;
++    UINT64 vsSigHash = dev->curVsSigHash;
++    ID3D11VertexShader *pBoundVS = dev->curResolvedVS;
++    UINT vsMaxConstF = dev->curVsMaxConstF;
 +
-+    if (useProgVS) {
-+        TR9_VS_KEY vk;
-+        memset(&vk, 0, sizeof(vk));
-+        vk.clipPlaneMask = dev->rs[D3DRS_CLIPPLANEENABLE] & 0x3Fu;
-+        vk.halfPixelOffset = TRUE;
-+        vk.hasPosT = (dev->pVDecl && dev->pVDecl->hasPosT);
-+        vk.psInMask = psInMask;
-+        if (dev->pVDecl) {
-+            for (UINT i = 0; i < dev->pVDecl->numElems; ++i) {
-+                const D3DDDIVERTEXELEMENT *e = &dev->pVDecl->elems[i];
-+                UCHAR ct = 0;
-+                tr9_decl_type_to_dxgi(e->Type, &ct);
-+                if (ct != 0) {
-+                    if (dev->pVS->verMajor < 2 && dev->pVS->inMask == 0) {
-+                        if (i < 16)
-+                            vk.inputCompType[i] = ct;
-+                    } else {
-+                        for (UINT r = 0; r < 16; ++r) {
-+                            if ((dev->pVS->inMask & (1u << r)) &&
-+                                dev->pVS->inUsage[r] == e->Usage &&
-+                                dev->pVS->inUsageIdx[r] == e->UsageIndex) {
-+                                vk.inputCompType[r] = ct;
++    if (resolveVS) {
++        UINT16 psInMask = 0;
++        if (dev->pPS)
++            psInMask = dev->pPS->psInLinkMask;
++        if (dev->rs[D3DRS_FOGENABLE] && (dev->rs[D3DRS_FOGTABLEMODE] || dev->rs[D3DRS_FOGVERTEXMODE]))
++            psInMask |= (1u << TR9_LINK_FOG_PSIZE);
++
++        pBoundVS = NULL;
++        vsDxbc = NULL;
++        vsCbDxbc = 0;
++        vsSigHash = 0;
++        vsMaxConstF = 0;
++
++        if (useProgVS) {
++            TR9_VS_KEY vk;
++            memset(&vk, 0, sizeof(vk));
++            vk.clipPlaneMask = dev->rs[D3DRS_CLIPPLANEENABLE] & 0x3Fu;
++            vk.halfPixelOffset = TRUE;
++            vk.hasPosT = (dev->pVDecl && dev->pVDecl->hasPosT);
++            vk.psInMask = psInMask;
++            if (dev->pVDecl && dev->pVDecl->hasNonFloatComp) {
++                for (UINT i = 0; i < dev->pVDecl->numElems; ++i) {
++                    UCHAR ct = dev->pVDecl->elemCompType[i];
++                    if (ct != 0) {
++                        const D3DDDIVERTEXELEMENT *e = &dev->pVDecl->elems[i];
++                        if (dev->pVS->verMajor < 2 && dev->pVS->inMask == 0) {
++                            if (i < 16)
++                                vk.inputCompType[i] = ct;
++                        } else {
++                            for (UINT r = 0; r < 16; ++r) {
++                                if ((dev->pVS->inMask & (1u << r)) &&
++                                    dev->pVS->inUsage[r] == e->Usage &&
++                                    dev->pVS->inUsageIdx[r] == e->UsageIndex) {
++                                    vk.inputCompType[r] = ct;
++                                }
 +                            }
 +                        }
 +                    }
 +                }
 +            }
-+        }
-+        TR9_VS_VARIANT *vv = tr9_shader_get_vs(dev, dev->pVS, &vk);
-+        if (vv) {
-+            pBoundVS = vv->pVS;
-+            vsDxbc   = vv->pDxbc;
-+            vsCbDxbc = vv->cbDxbc;
-+            vsSigHash = vv->inSigHash;
-+            vsMaxConstF = vv->maxConstF;
-+        }
-+    } else {
-+        ffVk.psInMask = psInMask;
-+        TR9_FF_VS_ENTRY *fv = tr9_ff_get_vs(dev, &ffVk);
-+        if (fv) {
-+            pBoundVS = fv->pVS;
-+            vsDxbc   = fv->pDxbc;
-+            vsCbDxbc = fv->cbDxbc;
-+            vsSigHash = fv->inSigHash;
-+        }
-+    }
-+
-+    ID3D11PixelShader *pBoundPS = NULL;
-+    UINT32 shadowMask = 0;
-+    UINT psMaxConstF = 0;
-+    if (dev->pPS) {
-+        TR9_PS_KEY pk;
-+        memset(&pk, 0, sizeof(pk));
-+        pk.alphaFunc = dev->rs[D3DRS_ALPHATESTENABLE] ? (UCHAR)dev->rs[D3DRS_ALPHAFUNC] : (UCHAR)D3DCMP_ALWAYS;
-+        BOOL psUsesColor = !!(dev->pPS->psInLinkMask & ((1u << TR9_LINK_COLOR0) | (1u << TR9_LINK_COLOR1)));
-+        pk.shadeMode = (psUsesColor && dev->rs[D3DRS_SHADEMODE] == D3DSHADE_FLAT) ? 1u : 0u;
-+        pk.fogMode = (dev->rs[D3DRS_FOGENABLE] && (dev->rs[D3DRS_FOGTABLEMODE] || dev->rs[D3DRS_FOGVERTEXMODE])) ? 1u : 0u;
-+        for (UINT s = 0; s < 16; ++s) {
-+            if (!(dev->pPS->usesTexMask & (1u << s)))
-+                continue;
-+            TRITON_RES9 *tex = dev->psTex[s];
-+            if (tex) {
-+                if (tex->fmtInfo.isDepth)
-+                    pk.shadowMask |= (1u << s);
-+                if (dev->pPS->verMajor < 2) {
-+                    pk.boundTexMask |= (1u << s);
-+                    UINT dim = tex->isCube ? 1u : (tex->isVolume ? 2u : 0u);
-+                    pk.texDimMask |= (dim << (s * 2));
-+                }
++            TR9_VS_VARIANT *vv = tr9_shader_get_vs(dev, dev->pVS, &vk);
++            if (vv) {
++                pBoundVS = vv->pVS;
++                vsDxbc   = vv->pDxbc;
++                vsCbDxbc = vv->cbDxbc;
++                vsSigHash = vv->inSigHash;
++                vsMaxConstF = vv->maxConstF;
++            }
++        } else {
++            dev->curFfVk.psInMask = psInMask;
++            TR9_FF_VS_ENTRY *fv = tr9_ff_get_vs(dev, &dev->curFfVk);
++            if (fv) {
++                pBoundVS = fv->pVS;
++                vsDxbc   = fv->pDxbc;
++                vsCbDxbc = fv->cbDxbc;
++                vsSigHash = fv->inSigHash;
 +            }
 +        }
-+        shadowMask = pk.shadowMask;
-+        TR9_PS_VARIANT *pv = tr9_shader_get_ps(dev, dev->pPS, &pk);
-+        if (pv) {
-+            pBoundPS = pv->pPS;
-+            psMaxConstF = pv->maxConstF;
++        dev->curUseProgVS   = useProgVS;
++        dev->curResolvedVS  = pBoundVS;
++        dev->curVsDxbc      = vsDxbc;
++        dev->curVsCbDxbc    = vsCbDxbc;
++        dev->curVsSigHash   = vsSigHash;
++        dev->curVsMaxConstF = vsMaxConstF;
++        dev->curVSValid     = (pBoundVS != NULL);
++    }
++
++    ID3D11PixelShader *pBoundPS = dev->curResolvedPS;
++    UINT32 shadowMask = dev->curShadowMask;
++    UINT psMaxConstF = dev->curPsMaxConstF;
++
++    if (resolvePS) {
++        pBoundPS = NULL;
++        shadowMask = 0;
++        psMaxConstF = 0;
++        if (dev->pPS) {
++            TR9_PS_KEY pk;
++            memset(&pk, 0, sizeof(pk));
++            pk.alphaFunc = dev->rs[D3DRS_ALPHATESTENABLE] ? (UCHAR)dev->rs[D3DRS_ALPHAFUNC] : (UCHAR)D3DCMP_ALWAYS;
++            BOOL psUsesColor = !!(dev->pPS->psInLinkMask & ((1u << TR9_LINK_COLOR0) | (1u << TR9_LINK_COLOR1)));
++            pk.shadeMode = (psUsesColor && dev->rs[D3DRS_SHADEMODE] == D3DSHADE_FLAT) ? 1u : 0u;
++            pk.fogMode = (dev->rs[D3DRS_FOGENABLE] && (dev->rs[D3DRS_FOGTABLEMODE] || dev->rs[D3DRS_FOGVERTEXMODE])) ? 1u : 0u;
++            for (UINT s = 0; s < 16; ++s) {
++                if (!(dev->pPS->usesTexMask & (1u << s)))
++                    continue;
++                TRITON_RES9 *tex = dev->psTex[s];
++                if (tex) {
++                    if (tex->fmtInfo.isDepth)
++                        pk.shadowMask |= (1u << s);
++                    if (dev->pPS->verMajor < 2) {
++                        pk.boundTexMask |= (1u << s);
++                        UINT dim = tex->isCube ? 1u : (tex->isVolume ? 2u : 0u);
++                        pk.texDimMask |= (dim << (s * 2));
++                    }
++                }
++            }
++            shadowMask = pk.shadowMask;
++            TR9_PS_VARIANT *pv = tr9_shader_get_ps(dev, dev->pPS, &pk);
++            if (pv) {
++                pBoundPS = pv->pPS;
++                psMaxConstF = pv->maxConstF;
++            }
++        } else {
++            TR9_FF_PS_ENTRY *fp = tr9_ff_get_ps(dev, &dev->curFfPk);
++            if (fp) pBoundPS = fp->pPS;
 +        }
-+    } else {
-+        TR9_FF_PS_ENTRY *fp = tr9_ff_get_ps(dev, &ffPk);
-+        if (fp) pBoundPS = fp->pPS;
++        dev->curResolvedPS  = pBoundPS;
++        dev->curPsMaxConstF = psMaxConstF;
++        dev->curShadowMask  = shadowMask;
++        dev->curPSValid     = (pBoundPS != NULL);
 +    }
 +
 +    if (shadowMask != dev->lastShadowMask) {
++        UINT32 changed = shadowMask ^ dev->lastShadowMask;
 +        dev->dirty |= TR9_DIRTY_SAMPLER;
++        dev->dirtyPsSampMask |= (UINT16)(changed & 0xFFFFu);
 +        dev->lastShadowMask = shadowMask;
 +    }
 +
@@ -10843,32 +11215,21 @@ index 0000000..65498d5
 +    if (!dev->rt[0]) dev->nNullRtDraws++;
 +    if (dev->rt[1] || dev->rt[2] || dev->rt[3]) dev->nMrtDraws++;
 +
-+    UINT vdStreamMask = 0, vdUsageMask = 0;
-+    BOOL vdHasU8 = FALSE, vdHasShort = FALSE, vdHasDec3 = FALSE, vdHasF16 = FALSE;
++    UINT vdStreamMask = dev->pVDecl ? dev->pVDecl->streamMask : 0u;
++    UINT vdUsageMask  = dev->pVDecl ? dev->pVDecl->usageMask : 0u;
 +    if (dev->pVDecl) {
-+        for (UINT i = 0; i < dev->pVDecl->numElems; ++i) {
-+            const D3DDDIVERTEXELEMENT *e = &dev->pVDecl->elems[i];
-+            if (e->Stream < TR9_MAX_STREAMS) vdStreamMask |= (1u << e->Stream);
-+            if (e->Usage < 16) vdUsageMask |= (1u << e->Usage);
-+            if (e->Type == D3DDECLTYPE_UBYTE4 || e->Type == D3DDECLTYPE_UBYTE4N) vdHasU8 = TRUE;
-+            else if (e->Type == D3DDECLTYPE_SHORT2 || e->Type == D3DDECLTYPE_SHORT4 ||
-+                     e->Type == D3DDECLTYPE_SHORT2N || e->Type == D3DDECLTYPE_SHORT4N ||
-+                     e->Type == D3DDECLTYPE_USHORT2N || e->Type == D3DDECLTYPE_USHORT4N) vdHasShort = TRUE;
-+            else if (e->Type == D3DDECLTYPE_UDEC3 || e->Type == D3DDECLTYPE_DEC3N) vdHasDec3 = TRUE;
-+            else if (e->Type == D3DDECLTYPE_FLOAT16_2 || e->Type == D3DDECLTYPE_FLOAT16_4) vdHasF16 = TRUE;
-+        }
-+        if (vdHasU8) dev->nUbyte4Draws++;
-+        if (vdHasShort) dev->nShortDraws++;
-+        if (vdHasDec3) dev->nDec3Draws++;
-+        if (vdHasF16) dev->nFloat16Draws++;
-+        if (vdStreamMask & (vdStreamMask - 1u)) dev->nMultiStreamDraws++;
++        if (dev->pVDecl->hasU8) dev->nUbyte4Draws++;
++        if (dev->pVDecl->hasShort) dev->nShortDraws++;
++        if (dev->pVDecl->hasDec3) dev->nDec3Draws++;
++        if (dev->pVDecl->hasF16) dev->nFloat16Draws++;
++        if (dev->pVDecl->isMultiStream) dev->nMultiStreamDraws++;
 +    }
 +
 +    if (dev->nDraw <= 3) {
 +        TR9_LOG("prepare_draw #%u pVS=%p pPS=%p posT=%d stg=%u rt0=%p(%ux%u) vp=(%u,%u,%u,%u) sciss=%u tex0=%p",
 +                dev->nDraw, (void *)dev->pVS, (void *)dev->pPS,
 +                dev->pVDecl ? dev->pVDecl->hasPosT : 0,
-+                needFF ? (UINT)ffPk.numStages : 0u,
++                needFF ? (UINT)dev->curFfNumStages : 0u,
 +                (void *)dev->rt[0],
 +                dev->rt[0] ? dev->rt[0]->width : 0u,
 +                dev->rt[0] ? dev->rt[0]->height : 0u,
@@ -10926,14 +11287,16 @@ index 0000000..65498d5
 +        UINT need = vsMaxConstF ? ((vsMaxConstF + 15u) & ~15u) : 0u;
 +        if (need > TR9_MAX_VS_CONST_F) need = TR9_MAX_VS_CONST_F;
 +        if (dev->pRingCBVS) {
-+            BOOL needUpload = (dev->dirty & TR9_DIRTY_VS_CB_F) || dev->lastVsCbIsFF ||
++            BOOL dirtyInRange = (dev->dirty & TR9_DIRTY_VS_CB_F) && (dev->vsConstFDirtyLo < need);
++            BOOL needUpload = dirtyInRange || dev->lastVsCbIsFF ||
 +                              dev->lastVsCbNumConsts < need || !dev->ringCBVSPrimed;
 +            BOOL needBind   = needUpload || !dev->vsCbRingBound;
 +            if (need > 0 && needBind) {
 +                if (needUpload) {
 +                    UINT firstConst = 0;
 +                    if (tr9_ring_cb_upload(dev, dev->pRingCBVS, &dev->ringCBVSOffset,
-+                                           &dev->ringCBVSPrimed, dev->vsConstF, need,
++                                           &dev->ringCBVSPrimed, &dev->ringCBVSExtPtr,
++                                           dev->vsConstF, need,
 +                                           &firstConst, &dev->nRingCbVsWrap)) {
 +                        dev->lastVsCbIsFF = FALSE;
 +                        dev->lastVsCbFirstConst = firstConst;
@@ -10957,13 +11320,30 @@ index 0000000..65498d5
 +            if (dev->dirty & TR9_DIRTY_CB_BIND)
 +                ID3D11DeviceContext1_VSSetConstantBuffers(dev->pCtx1, 0, 1, &dev->cbVSFloat);
 +        }
++        if (dev->dirty & TR9_DIRTY_VS_CB_F) {
++            if (need == 0) {
++                if (dev->vsConstFDirtyLo < dev->vsConstFDirtyHi)
++                    deferredDirty |= TR9_DIRTY_VS_CB_F;
++            } else if (dev->pRingCBVS && dev->vsConstFDirtyHi > need) {
++                if (dev->vsConstFDirtyLo < need)
++                    dev->vsConstFDirtyLo = need;
++                deferredDirty |= TR9_DIRTY_VS_CB_F;
++            } else {
++                dev->vsConstFDirtyLo = TR9_MAX_VS_CONST_F;
++                dev->vsConstFDirtyHi = 0;
++            }
++        }
 +        if (dev->dirty & TR9_DIRTY_VS_CB_IB) {
-+            UINT ibBuf[20 * 4];
-+            memcpy(ibBuf, dev->vsConstI, 16 * 16);
-+            for (UINT b = 0; b < 16; ++b)
-+                ibBuf[16 * 4 + b] = (dev->vsConstB & (1u << b)) ? 0xFFFFFFFFu : 0u;
-+            dev->nCbVsUpload++;
-+            tr9_upload_cb(dev, dev->cbVSIntBool, ibBuf, sizeof(ibBuf));
++            if (dev->pVS->usesConstIB) {
++                UINT ibBuf[20 * 4];
++                memcpy(ibBuf, dev->vsConstI, 16 * 16);
++                for (UINT b = 0; b < 16; ++b)
++                    ibBuf[16 * 4 + b] = (dev->vsConstB & (1u << b)) ? 0xFFFFFFFFu : 0u;
++                dev->nCbVsUpload++;
++                tr9_upload_cb(dev, dev->cbVSIntBool, ibBuf, sizeof(ibBuf));
++            } else {
++                deferredDirty |= TR9_DIRTY_VS_CB_IB;
++            }
 +        }
 +        if (dev->dirty & TR9_DIRTY_VS_CB_MISC) {
 +            FLOAT misc[8 * 4];
@@ -10974,14 +11354,24 @@ index 0000000..65498d5
 +            misc[1] = -1.0f / vpH;
 +            for (UINT cp = 0; cp < 6; ++cp)
 +                memcpy(&misc[(1 + cp) * 4], dev->clipPlanes[cp], 16);
-+            dev->nCbVsUpload++;
-+            tr9_upload_cb(dev, dev->cbVSMisc, misc, sizeof(misc));
++            if (!dev->lastCbVSMiscValid || memcmp(misc, dev->lastCbVSMisc, sizeof(misc)) != 0) {
++                memcpy(dev->lastCbVSMisc, misc, sizeof(misc));
++                dev->lastCbVSMiscValid = TRUE;
++                dev->nCbVsUpload++;
++                tr9_upload_cb(dev, dev->cbVSMisc, misc, sizeof(misc));
++            }
 +        }
 +        if (dev->dirty & TR9_DIRTY_CB_BIND) {
 +            ID3D11Buffer *cbs12[2] = { dev->cbVSIntBool, dev->cbVSMisc };
 +            ID3D11DeviceContext1_VSSetConstantBuffers(dev->pCtx1, 1, 2, cbs12);
 +        }
 +    } else {
++        if (dev->dirty & TR9_DIRTY_VS_CB_F)
++            deferredDirty |= TR9_DIRTY_VS_CB_F;
++        if (dev->dirty & TR9_DIRTY_VS_CB_IB)
++            deferredDirty |= TR9_DIRTY_VS_CB_IB;
++        if (dev->dirty & TR9_DIRTY_CB_BIND)
++            deferredDirty |= TR9_DIRTY_CB_BIND;
 +        BOOL needUpload = (dev->dirty & (TR9_DIRTY_FF_CB | TR9_DIRTY_VS | TR9_DIRTY_VP)) ||
 +                          !dev->lastVsCbIsFF || !dev->ringCBVSPrimed;
 +        BOOL needBind   = needUpload || !dev->vsCbRingBound;
@@ -10990,9 +11380,10 @@ index 0000000..65498d5
 +                if (needUpload) {
 +                    FLOAT ffBuf[128 * 4];
 +                    UINT firstConst = 0, cnt128 = 128u;
-+                    tr9_ff_fill_vs_constants(dev, &ffVk, ffBuf, 128);
++                    tr9_ff_fill_vs_constants(dev, &dev->curFfVk, ffBuf, 128);
 +                    if (tr9_ring_cb_upload(dev, dev->pRingCBVS, &dev->ringCBVSOffset,
-+                                           &dev->ringCBVSPrimed, ffBuf, cnt128,
++                                           &dev->ringCBVSPrimed, &dev->ringCBVSExtPtr,
++                                           ffBuf, cnt128,
 +                                           &firstConst, &dev->nRingCbVsWrap)) {
 +                        dev->lastVsCbIsFF = TRUE;
 +                        dev->lastVsCbFirstConst = firstConst;
@@ -11009,7 +11400,7 @@ index 0000000..65498d5
 +                }
 +            } else {
 +                FLOAT ffBuf[128 * 4];
-+                tr9_ff_fill_vs_constants(dev, &ffVk, ffBuf, 128);
++                tr9_ff_fill_vs_constants(dev, &dev->curFfVk, ffBuf, 128);
 +                dev->nCbVsUpload++;
 +                tr9_upload_cb(dev, dev->cbFFVS, ffBuf, sizeof(ffBuf));
 +                ID3D11DeviceContext1_VSSetConstantBuffers(dev->pCtx1, 0, 1, &dev->cbFFVS);
@@ -11021,14 +11412,16 @@ index 0000000..65498d5
 +        UINT need = psMaxConstF ? ((psMaxConstF + 15u) & ~15u) : 0u;
 +        if (need > TR9_MAX_PS_CONST_F) need = TR9_MAX_PS_CONST_F;
 +        if (dev->pRingCBPS) {
-+            BOOL needUpload = (dev->dirty & TR9_DIRTY_PS_CB_F) ||
++            BOOL dirtyInRange = (dev->dirty & TR9_DIRTY_PS_CB_F) && (dev->psConstFDirtyLo < need);
++            BOOL needUpload = dirtyInRange ||
 +                              dev->lastPsCbNumConsts < need || !dev->ringCBPSPrimed;
 +            BOOL needBind   = needUpload || !dev->psCbRingBound;
 +            if (need > 0 && needBind) {
 +                if (needUpload) {
 +                    UINT firstConst = 0;
 +                    if (tr9_ring_cb_upload(dev, dev->pRingCBPS, &dev->ringCBPSOffset,
-+                                           &dev->ringCBPSPrimed, dev->psConstF, need,
++                                           &dev->ringCBPSPrimed, &dev->ringCBPSExtPtr,
++                                           dev->psConstF, need,
 +                                           &firstConst, &dev->nRingCbPsWrap)) {
 +                        dev->lastPsCbFirstConst = firstConst;
 +                        dev->lastPsCbNumConsts = need;
@@ -11051,14 +11444,36 @@ index 0000000..65498d5
 +            if (dev->dirty & (TR9_DIRTY_CB_BIND | TR9_DIRTY_PS))
 +                ID3D11DeviceContext1_PSSetConstantBuffers(dev->pCtx1, 0, 1, &dev->cbPSFloat);
 +        }
-+        if (dev->dirty & TR9_DIRTY_PS_CB_IB) {
-+            UINT ibBuf[20 * 4];
-+            memcpy(ibBuf, dev->psConstI, 16 * 16);
-+            for (UINT b = 0; b < 16; ++b)
-+                ibBuf[16 * 4 + b] = (dev->psConstB & (1u << b)) ? 0xFFFFFFFFu : 0u;
-+            dev->nCbPsUpload++;
-+            tr9_upload_cb(dev, dev->cbPSIntBool, ibBuf, sizeof(ibBuf));
++        if (dev->dirty & TR9_DIRTY_PS_CB_F) {
++            if (need == 0) {
++                if (dev->psConstFDirtyLo < dev->psConstFDirtyHi)
++                    deferredDirty |= TR9_DIRTY_PS_CB_F;
++            } else if (dev->pRingCBPS && dev->psConstFDirtyHi > need) {
++                if (dev->psConstFDirtyLo < need)
++                    dev->psConstFDirtyLo = need;
++                deferredDirty |= TR9_DIRTY_PS_CB_F;
++            } else {
++                dev->psConstFDirtyLo = TR9_MAX_PS_CONST_F;
++                dev->psConstFDirtyHi = 0;
++            }
 +        }
++        if (dev->dirty & TR9_DIRTY_PS_CB_IB) {
++            if (dev->pPS->usesConstIB) {
++                UINT ibBuf[20 * 4];
++                memcpy(ibBuf, dev->psConstI, 16 * 16);
++                for (UINT b = 0; b < 16; ++b)
++                    ibBuf[16 * 4 + b] = (dev->psConstB & (1u << b)) ? 0xFFFFFFFFu : 0u;
++                dev->nCbPsUpload++;
++                tr9_upload_cb(dev, dev->cbPSIntBool, ibBuf, sizeof(ibBuf));
++            } else {
++                deferredDirty |= TR9_DIRTY_PS_CB_IB;
++            }
++        }
++    } else {
++        if (dev->dirty & TR9_DIRTY_PS_CB_F)
++            deferredDirty |= TR9_DIRTY_PS_CB_F;
++        if (dev->dirty & TR9_DIRTY_PS_CB_IB)
++            deferredDirty |= TR9_DIRTY_PS_CB_IB;
 +    }
 +    if (dev->dirty & (TR9_DIRTY_PS_CB_MISC | TR9_DIRTY_FF_CB)) {
 +        FLOAT psMisc[12 * 4];
@@ -11071,28 +11486,47 @@ index 0000000..65498d5
 +        tr9_color_to_float4(dev->rs[D3DRS_TEXTUREFACTOR], &psMisc[8]);
 +        for (UINT s = 0; s < 8; ++s)
 +            tr9_color_to_float4(dev->tss[s][D3DDDITSS_CONSTANT], &psMisc[(3 + s) * 4]);
-+        dev->nCbPsUpload++;
-+        tr9_upload_cb(dev, dev->cbPSMisc, psMisc, sizeof(psMisc));
++        if (!dev->lastCbPSMiscValid || memcmp(psMisc, dev->lastCbPSMisc, sizeof(psMisc)) != 0) {
++            memcpy(dev->lastCbPSMisc, psMisc, sizeof(psMisc));
++            dev->lastCbPSMiscValid = TRUE;
++            dev->nCbPsUpload++;
++            tr9_upload_cb(dev, dev->cbPSMisc, psMisc, sizeof(psMisc));
++        }
 +    }
 +    if (dev->dirty & (TR9_DIRTY_CB_BIND | TR9_DIRTY_PS)) {
 +        ID3D11Buffer *cbs12[2] = { dev->cbPSIntBool, dev->cbPSMisc };
 +        ID3D11DeviceContext1_PSSetConstantBuffers(dev->pCtx1, 1, 2, cbs12);
 +    }
 +
-+    /* Bind Samplers & SRVs (tight dirty sub-range only) */
++    /* Bind Samplers & SRVs (active & dirty slots only, contiguous sub-range) */
++    UINT16 activeTexMask = dev->pPS
++        ? (UINT16)(dev->pPS->usesTexMask & 0xFFFFu)
++        : (UINT16)((dev->curFfNumStages >= 8u) ? 0xFFu : ((1u << dev->curFfNumStages) - 1u));
++
 +    if (dev->dirty & TR9_DIRTY_SAMPLER) {
-+        ID3D11SamplerState *samps[TR9_MAX_PS_TEXTURES];
-+        UINT lo = TR9_MAX_PS_TEXTURES, hi = 0;
-+        for (UINT s = 0; s < TR9_MAX_PS_TEXTURES; ++s) {
-+            samps[s] = tr9_get_sampler(dev, s, !!(shadowMask & (1u << s)));
-+            if (samps[s] != dev->pLastPsSamp[s]) {
-+                if (s < lo) lo = s;
-+                if (s > hi) hi = s;
-+                dev->pLastPsSamp[s] = samps[s];
++        UINT16 todoMask = activeTexMask & dev->dirtyPsSampMask;
++        if (todoMask) {
++            ID3D11SamplerState *samps[TR9_MAX_PS_TEXTURES];
++            UINT lo = TR9_MAX_PS_TEXTURES, hi = 0;
++            for (UINT s = 0; s < TR9_MAX_PS_TEXTURES; ++s) {
++                if (todoMask & (1u << s)) {
++                    ID3D11SamplerState *ss = tr9_get_sampler(dev, s, !!(shadowMask & (1u << s)));
++                    if (ss != dev->pLastPsSamp[s]) {
++                        if (s < lo) lo = s;
++                        if (s > hi) hi = s;
++                        dev->pLastPsSamp[s] = ss;
++                    }
++                    samps[s] = ss;
++                } else {
++                    samps[s] = dev->pLastPsSamp[s];
++                }
 +            }
++            if (lo <= hi)
++                ID3D11DeviceContext1_PSSetSamplers(dev->pCtx1, lo, hi - lo + 1u, &samps[lo]);
++            dev->dirtyPsSampMask &= (UINT16)~todoMask;
 +        }
-+        if (lo <= hi)
-+            ID3D11DeviceContext1_PSSetSamplers(dev->pCtx1, lo, hi - lo + 1u, &samps[lo]);
++        if (dev->dirtyPsSampMask)
++            deferredDirty |= TR9_DIRTY_SAMPLER;
 +        if (useProgVS && (dev->pVS->usesTexMask & 0xFu)) {
 +            ID3D11SamplerState *vsSamps[TR9_MAX_VS_TEXTURES];
 +            for (UINT s = 0; s < TR9_MAX_VS_TEXTURES; ++s)
@@ -11102,37 +11536,46 @@ index 0000000..65498d5
 +    }
 +
 +    if (dev->dirty & TR9_DIRTY_SRV) {
-+        ID3D11ShaderResourceView *srvs[TR9_MAX_PS_TEXTURES];
-+        UINT lo = TR9_MAX_PS_TEXTURES, hi = 0;
-+        for (UINT s = 0; s < TR9_MAX_PS_TEXTURES; ++s) {
-+            TRITON_RES9 *tex = dev->psTex[s];
-+            BOOL conflict = FALSE;
-+            if (tex) {
-+                for (UINT r = 0; r < TR9_MAX_RTS; ++r)
-+                    if (dev->rt[r] == tex) conflict = TRUE;
-+                if (dev->ds == tex) conflict = TRUE;
++        UINT16 todoMask = activeTexMask & dev->dirtyPsSrvMask;
++        if (todoMask) {
++            ID3D11ShaderResourceView *srvs[TR9_MAX_PS_TEXTURES];
++            UINT lo = TR9_MAX_PS_TEXTURES, hi = 0;
++            for (UINT s = 0; s < TR9_MAX_PS_TEXTURES; ++s) {
++                if (todoMask & (1u << s)) {
++                    TRITON_RES9 *tex = dev->psTex[s];
++                    BOOL conflict = FALSE;
++                    if (tex) {
++                        for (UINT r = 0; r < TR9_MAX_RTS; ++r)
++                            if (dev->rt[r] == tex) conflict = TRUE;
++                        if (dev->ds == tex) conflict = TRUE;
++                    }
++                    ID3D11ShaderResourceView *srv = (tex && !conflict)
++                        ? tr9_res_get_srv(dev, tex, dev->samplers[s].srgbTexture != 0)
++                        : NULL;
++                    if (!srv) {
++                        if (dev->pPS && dev->pPS->texTypes[s] == 1 && dev->pDummyCubeSRV)
++                            srv = dev->pDummyCubeSRV;
++                        else if (dev->pPS && dev->pPS->texTypes[s] == 2 && dev->pDummy3DSRV)
++                            srv = dev->pDummy3DSRV;
++                        else
++                            srv = dev->pPS ? dev->pDummyBlackSRV : dev->pDummyWhiteSRV;
++                    }
++                    if (srv != dev->pLastPsSrv[s]) {
++                        if (s < lo) lo = s;
++                        if (s > hi) hi = s;
++                        dev->pLastPsSrv[s] = srv;
++                    }
++                    srvs[s] = srv;
++                } else {
++                    srvs[s] = dev->pLastPsSrv[s];
++                }
 +            }
-+            if (tex && !conflict) {
-+                srvs[s] = tr9_res_get_srv(dev, tex, dev->samplers[s].srgbTexture != 0);
-+            } else {
-+                srvs[s] = NULL;
-+            }
-+            if (!srvs[s]) {
-+                if (dev->pPS && dev->pPS->texTypes[s] == 1 && dev->pDummyCubeSRV)
-+                    srvs[s] = dev->pDummyCubeSRV;
-+                else if (dev->pPS && dev->pPS->texTypes[s] == 2 && dev->pDummy3DSRV)
-+                    srvs[s] = dev->pDummy3DSRV;
-+                else
-+                    srvs[s] = dev->pPS ? dev->pDummyBlackSRV : dev->pDummyWhiteSRV;
-+            }
-+            if (srvs[s] != dev->pLastPsSrv[s]) {
-+                if (s < lo) lo = s;
-+                if (s > hi) hi = s;
-+                dev->pLastPsSrv[s] = srvs[s];
-+            }
++            if (lo <= hi)
++                ID3D11DeviceContext1_PSSetShaderResources(dev->pCtx1, lo, hi - lo + 1u, &srvs[lo]);
++            dev->dirtyPsSrvMask &= (UINT16)~todoMask;
 +        }
-+        if (lo <= hi)
-+            ID3D11DeviceContext1_PSSetShaderResources(dev->pCtx1, lo, hi - lo + 1u, &srvs[lo]);
++        if (dev->dirtyPsSrvMask)
++            deferredDirty |= TR9_DIRTY_SRV;
 +        if (useProgVS && (dev->pVS->usesTexMask & 0xFu)) {
 +            ID3D11ShaderResourceView *vsSrvs[TR9_MAX_VS_TEXTURES];
 +            for (UINT s = 0; s < TR9_MAX_VS_TEXTURES; ++s) {
@@ -11153,8 +11596,9 @@ index 0000000..65498d5
 +        }
 +    }
 +
-+    /* Flush any dirty VB/IB even if bindings haven't changed (NotifyOnly / Unlock-less updates) */
++    /* Flush any dirty VB/IB even if bindings haven't changed (NotifyOnly / deferred Unlock) */
 +    for (UINT s = 0; s < TR9_MAX_STREAMS; ++s) {
++        if (!(dev->activeStreamMask & (1u << s))) continue;
 +        TRITON_RES9 *vb = dev->streams[s].pVB;
 +        if (vb && vb->pResource && vb->pSubres && vb->pSubres[0].dirty)
 +            tr9_res_upload_dirty(dev, vb, 0);
@@ -11178,7 +11622,6 @@ index 0000000..65498d5
 +            for (UINT s = lo; s <= hi; ++s) {
 +                TRITON_RES9 *vb = dev->streams[s].pVB;
 +                if (vb && vb->pResource) {
-+                    tr9_res_upload_dirty(dev, vb, 0);
 +                    vbs[s] = (ID3D11Buffer *)vb->pResource;
 +                    strides[s] = dev->streams[s].stride;
 +                    offsets[s] = dev->streams[s].offset;
@@ -11195,12 +11638,11 @@ index 0000000..65498d5
 +
 +    /* Bind Index Buffer */
 +    if ((dev->dirty & TR9_DIRTY_IB) && dev->pIB && dev->pIB->pResource) {
-+        tr9_res_upload_dirty(dev, dev->pIB, 0);
 +        DXGI_FORMAT ibFmt = (dev->ibStride == 4) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
-+        ID3D11DeviceContext1_IASetIndexBuffer(dev->pCtx1, (ID3D11Buffer *)dev->pIB->pResource, ibFmt, 0);
++        tr9_bind_ib(dev, (ID3D11Buffer *)dev->pIB->pResource, ibFmt, 0);
 +    }
 +
-+    dev->dirty = 0;
++    dev->dirty = deferredDirty;
 +    return TRUE;
 +}
 +
@@ -11270,19 +11712,25 @@ index 0000000..65498d5
 +    UINT vStart = useUm ? 0u : pData->VStart;
 +    if (pData->PrimitiveType == D3DPT_TRIANGLEFAN) {
 +        UINT nIdx = pData->PrimitiveCount * 3u;
-+        void *pMapped = NULL;
-+        UINT ibOff = 0;
-+        if (!tr9_ring_alloc_ib(dev, nIdx * 4u, &pMapped, &ibOff)) return S_OK;
-+        UINT32 *dst = (UINT32 *)pMapped;
-+        for (UINT i = 0; i < pData->PrimitiveCount; ++i) {
-+            dst[i * 3 + 0] = vStart;
-+            dst[i * 3 + 1] = vStart + i + 1u;
-+            dst[i * 3 + 2] = vStart + i + 2u;
++        if (dev->pStaticFanIB && pData->PrimitiveCount <= TR9_STATIC_FAN_MAX_PRIMS) {
++            tr9_bind_ib(dev, dev->pStaticFanIB, DXGI_FORMAT_R16_UINT, 0);
++            dev->dirty |= TR9_DIRTY_IB;
++            ID3D11DeviceContext1_DrawIndexed(dev->pCtx1, nIdx, 0, (INT)vStart);
++        } else {
++            void *pMapped = NULL;
++            UINT ibOff = 0;
++            if (!tr9_ring_alloc_ib(dev, nIdx * 4u, &pMapped, &ibOff)) return S_OK;
++            UINT32 *dst = (UINT32 *)pMapped;
++            for (UINT i = 0; i < pData->PrimitiveCount; ++i) {
++                dst[i * 3 + 0] = vStart;
++                dst[i * 3 + 1] = vStart + i + 1u;
++                dst[i * 3 + 2] = vStart + i + 2u;
++            }
++            tr9_ring_unmap_ib(dev);
++            tr9_bind_ib(dev, dev->pRingIB, DXGI_FORMAT_R32_UINT, ibOff);
++            dev->dirty |= TR9_DIRTY_IB;
++            ID3D11DeviceContext1_DrawIndexed(dev->pCtx1, nIdx, 0, 0);
 +        }
-+        tr9_ring_unmap_ib(dev);
-+        ID3D11DeviceContext1_IASetIndexBuffer(dev->pCtx1, dev->pRingIB, DXGI_FORMAT_R32_UINT, ibOff);
-+        dev->dirty |= TR9_DIRTY_IB;
-+        ID3D11DeviceContext1_DrawIndexed(dev->pCtx1, nIdx, 0, 0);
 +    } else {
 +        ID3D11DeviceContext1_Draw(dev->pCtx1, vCnt, vStart);
 +    }
@@ -11351,7 +11799,7 @@ index 0000000..65498d5
 +            }
 +        }
 +        tr9_ring_unmap_ib(dev);
-+        ID3D11DeviceContext1_IASetIndexBuffer(dev->pCtx1, dev->pRingIB, DXGI_FORMAT_R32_UINT, ibOff);
++        tr9_bind_ib(dev, dev->pRingIB, DXGI_FORMAT_R32_UINT, ibOff);
 +        dev->dirty |= TR9_DIRTY_IB;
 +        if (instCount > 0)
 +            ID3D11DeviceContext1_DrawIndexedInstanced(dev->pCtx1, nIdx, instCount, 0, baseVert, 0);
@@ -11365,9 +11813,8 @@ index 0000000..65498d5
 +        if (!tr9_ring_alloc_ib(dev, iCnt * iStride, &pMapped, &ibOff)) return S_OK;
 +        memcpy(pMapped, (const BYTE *)dev->pUmIB + (size_t)pData->StartIndex * iStride, iCnt * iStride);
 +        tr9_ring_unmap_ib(dev);
-+        ID3D11DeviceContext1_IASetIndexBuffer(
-+            dev->pCtx1, dev->pRingIB,
-+            (iStride == 4) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, ibOff);
++        tr9_bind_ib(dev, dev->pRingIB,
++                    (iStride == 4) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, ibOff);
 +        dev->dirty |= TR9_DIRTY_IB;
 +        if (instCount > 0)
 +            ID3D11DeviceContext1_DrawIndexedInstanced(dev->pCtx1, iCnt, instCount, 0, baseVert, 0);
@@ -11408,19 +11855,25 @@ index 0000000..65498d5
 +
 +    if (pData->PrimitiveType == D3DPT_TRIANGLEFAN) {
 +        UINT nIdx = pData->PrimitiveCount * 3u;
-+        void *pMapped = NULL;
-+        UINT ibOff = 0;
-+        if (!tr9_ring_alloc_ib(dev, nIdx * 4u, &pMapped, &ibOff)) return S_OK;
-+        UINT32 *dst = (UINT32 *)pMapped;
-+        for (UINT i = 0; i < pData->PrimitiveCount; ++i) {
-+            dst[i * 3 + 0] = 0;
-+            dst[i * 3 + 1] = i + 1u;
-+            dst[i * 3 + 2] = i + 2u;
++        if (dev->pStaticFanIB && pData->PrimitiveCount <= TR9_STATIC_FAN_MAX_PRIMS) {
++            tr9_bind_ib(dev, dev->pStaticFanIB, DXGI_FORMAT_R16_UINT, 0);
++            dev->dirty |= TR9_DIRTY_IB;
++            ID3D11DeviceContext1_DrawIndexed(dev->pCtx1, nIdx, 0, 0);
++        } else {
++            void *pMapped = NULL;
++            UINT ibOff = 0;
++            if (!tr9_ring_alloc_ib(dev, nIdx * 4u, &pMapped, &ibOff)) return S_OK;
++            UINT32 *dst = (UINT32 *)pMapped;
++            for (UINT i = 0; i < pData->PrimitiveCount; ++i) {
++                dst[i * 3 + 0] = 0;
++                dst[i * 3 + 1] = i + 1u;
++                dst[i * 3 + 2] = i + 2u;
++            }
++            tr9_ring_unmap_ib(dev);
++            tr9_bind_ib(dev, dev->pRingIB, DXGI_FORMAT_R32_UINT, ibOff);
++            dev->dirty |= TR9_DIRTY_IB;
++            ID3D11DeviceContext1_DrawIndexed(dev->pCtx1, nIdx, 0, 0);
 +        }
-+        tr9_ring_unmap_ib(dev);
-+        ID3D11DeviceContext1_IASetIndexBuffer(dev->pCtx1, dev->pRingIB, DXGI_FORMAT_R32_UINT, ibOff);
-+        dev->dirty |= TR9_DIRTY_IB;
-+        ID3D11DeviceContext1_DrawIndexed(dev->pCtx1, nIdx, 0, 0);
 +    } else {
 +        ID3D11DeviceContext1_Draw(dev->pCtx1, vCnt, 0);
 +    }
@@ -11482,7 +11935,7 @@ index 0000000..65498d5
 +            }
 +        }
 +        tr9_ring_unmap_ib(dev);
-+        ID3D11DeviceContext1_IASetIndexBuffer(dev->pCtx1, dev->pRingIB, DXGI_FORMAT_R32_UINT, ibOff);
++        tr9_bind_ib(dev, dev->pRingIB, DXGI_FORMAT_R32_UINT, ibOff);
 +        dev->dirty |= TR9_DIRTY_IB;
 +        ID3D11DeviceContext1_DrawIndexed(dev->pCtx1, nIdx, 0, 0);
 +    } else {
@@ -11492,9 +11945,8 @@ index 0000000..65498d5
 +        if (!tr9_ring_alloc_ib(dev, iCnt * iStride, &pMapped, &ibOff)) return S_OK;
 +        memcpy(pMapped, ibBase, iCnt * iStride);
 +        tr9_ring_unmap_ib(dev);
-+        ID3D11DeviceContext1_IASetIndexBuffer(
-+            dev->pCtx1, dev->pRingIB,
-+            (iStride == 4) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, ibOff);
++        tr9_bind_ib(dev, dev->pRingIB,
++                    (iStride == 4) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, ibOff);
 +        dev->dirty |= TR9_DIRTY_IB;
 +        ID3D11DeviceContext1_DrawIndexed(dev->pCtx1, iCnt, 0, -(INT)pData->MinIndex);
 +    }

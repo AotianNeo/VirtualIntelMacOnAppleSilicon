@@ -977,8 +977,12 @@ _stub_x87_cmp_mem:
     b 4f
 3:  fcmgt d27, d25, d24
     fmov x24, d27
-    cbz w24, 4f
-    orr x23, x23, #(1 << 24)
+    cbnz w24, 30f
+    fcmgt d27, d24, d25
+    fmov x24, d27
+    cbz w24, 8f
+    b 4f
+30: orr x23, x23, #(1 << 24)
 4:  tbz x23, #32, 5f
     mov w17, #1
     lsl w17, w17, w22
@@ -1045,8 +1049,12 @@ _stub_x87_cmp_reg:
     b 2f
 1:  fcmgt d26, d25, d24
     fmov x24, d26
-    cbz w24, 2f
-    orr x23, x23, #(1 << 24)
+    cbnz w24, 15f
+    fcmgt d26, d24, d25
+    fmov x24, d26
+    cbz w24, 9f
+    b 2f
+15: orr x23, x23, #(1 << 24)
 2:  ubfx x24, x23, #32, #2
     cbz w24, 4f
     mov w17, #1
@@ -1508,19 +1516,22 @@ _stub_x87_fldcw:
     mrs x24, fpcr
     ubfx x24, x24, #22, #2
     cbnz x24, 1f
-    and w29, w16, #0x0C00
-    cbnz w29, 2f
-    orr w22, w22, #(1 << 10)
-2:  mov w24, #0x0F3F
     ldr w29, [x18, #CTX_X87_MODE]
     cbz w29, 3f
-    bic w24, w24, #0x0100
-3:  and w24, w16, w24
-    mov w29, #0x023F
-    eor w24, w24, w29
+    eor w24, w16, w16, lsr #1
+    tbnz w24, #10, 1f
+    orr w22, w22, #(1 << 10)
+    ubfx w24, w16, #8, #2
+    eor w24, w24, #1
+    cbz w24, 1f
+    b 2f
+3:  and w29, w16, #0x0C00
+    cbnz w29, 1f
+    orr w22, w22, #(1 << 10)
+    ubfx w24, w16, #8, #2
+    eor w24, w24, #2
     cbnz w24, 1f
-    orr w22, w22, #(1 << 9)
-    tbz w22, #10, 1f
+2:  orr w22, w22, #(1 << 9)
     orr w22, w22, #(1 << 12)
 1:  ldr w29, [x18, #CTX_X87_MODE]
     cbz w29, 4f
@@ -1616,19 +1627,22 @@ _stub_x87_ldmxcsr:
     orr w22, w22, #(1 << 8)
     ubfx w24, w16, #13, #2
     cbnz w24, 2f
-    and w29, w23, #0x0C00
-    cbnz w29, 1f
-    orr w22, w22, #(1 << 10)
-1:  mov w24, #0x0F3F
     ldr w29, [x18, #CTX_X87_MODE]
     cbz w29, 3f
-    bic w24, w24, #0x0100
-3:  and w24, w23, w24
-    mov w29, #0x023F
-    eor w24, w24, w29
+    eor w24, w23, w23, lsr #1
+    tbnz w24, #10, 2f
+    orr w22, w22, #(1 << 10)
+    ubfx w24, w23, #8, #2
+    eor w24, w24, #1
+    cbz w24, 2f
+    b 1f
+3:  and w29, w23, #0x0C00
+    cbnz w29, 2f
+    orr w22, w22, #(1 << 10)
+    ubfx w24, w23, #8, #2
+    eor w24, w24, #2
     cbnz w24, 2f
-    orr w22, w22, #(1 << 9)
-    tbz w22, #10, 2f
+1:  orr w22, w22, #(1 << 9)
     orr w22, w22, #(1 << 12)
 2:  ldr w29, [x18, #CTX_X87_MODE]
     cbz w29, 4f

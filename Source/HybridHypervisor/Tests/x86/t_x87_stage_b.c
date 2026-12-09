@@ -21,6 +21,11 @@ static void mix(uint64_t v) {
     hash ^= hash >> 29;
 }
 
+static void mix_h(uint64_t *h, uint64_t v) {
+    *h = (*h ^ v) * 0x100000001b3ULL;
+    *h ^= *h >> 29;
+}
+
 static uint64_t d_bits(double d) {
     uint64_t u;
     memcpy(&u, &d, 8);
@@ -359,10 +364,198 @@ __attribute__((noinline)) static void run_coalesced_trans(const double *args, do
         : "memory");
 }
 
+static int verify_pc0_d3d9(void) {
+    static const uint16_t cws[6] = {0x007Fu, 0x003Fu, 0x017Fu, 0x0F3Fu, 0x077Fu, 0x007Fu};
+    uint64_t tmp_hash = 0xcbf29ce484222325ULL;
+    for (int ci = 0; ci < 6; ci++) {
+        uint16_t cw = cws[ci];
+        uint16_t trunc_cw = (uint16_t)((cw & ~0x0C00u) | 0x0C00u);
+        uint32_t mx1 = 0x1F80u, mx2 = 0x9FC0u;
+        double out_d[4] = {0};
+        int32_t i32 = 0;
+        int64_t i64 = 0;
+        uint64_t branch_bits = 0;
+        static const double args[4] = {1.5, 2.25, 0.5, 9.0};
+        for (int iter = 0; iter < 500; iter++) {
+            double a = args[0] + (iter & 7) * 0.125;
+            double b = args[1] + (iter & 3) * 0.25;
+            double c = args[2];
+            double r9 = args[3] + (iter & 3);
+            __asm__ volatile(
+                "fninit\n\t"
+                "fldcw %[cw]\n\t"
+                "ldmxcsr %[mx2]\n\t"
+                "fldl %[a]\n\t"
+                "faddl %[b]\n\t"
+                "fmull %[c]\n\t"
+                "fsubl %[b]\n\t"
+                "fdivl %[a]\n\t"
+                "fstpl %[o0]\n\t"
+                "fldl %[r9]\n\t"
+                "fsqrt\n\t"
+                "fstpl %[o1]\n\t"
+                "fldl %[o0]\n\t"
+                "fcompl %[o1]\n\t"
+                "fnstsw %%ax\n\t"
+                "testb $0x45, %%ah\n\t"
+                "je 1f\n\t"
+                "movq $1, %[br]\n\t"
+                "jmp 2f\n\t"
+                "1:\n\t"
+                "movq $2, %[br]\n\t"
+                "2:\n\t"
+                "fldl %[a]\n\t"
+                "fldl %[b]\n\t"
+                "fcomip %%st(1), %%st(0)\n\t"
+                "fstp %%st(0)\n\t"
+                "jbe 3f\n\t"
+                "orq $4, %[br]\n\t"
+                "3:\n\t"
+                "fldl %[b]\n\t"
+                "fldcw %[tcw]\n\t"
+                "fistpl %[i32]\n\t"
+                "fldcw %[cw]\n\t"
+                "fldl %[a]\n\t"
+                "fmull %[r9]\n\t"
+                "fldcw %[tcw]\n\t"
+                "fistpq %[i64]\n\t"
+                "fldcw %[cw]\n\t"
+                "ldmxcsr %[mx1]\n\t"
+                "fldl %[o1]\n\t"
+                "faddl %[o0]\n\t"
+                "fstpl %[o2]\n\t"
+                : [o0] "=m"(out_d[0]), [o1] "=m"(out_d[1]), [o2] "=m"(out_d[2]),
+                  [i32] "=m"(i32), [i64] "=m"(i64), [br] "+r"(branch_bits)
+                : [cw] "m"(cw), [tcw] "m"(trunc_cw), [mx1] "m"(mx1), [mx2] "m"(mx2),
+                  [a] "m"(a), [b] "m"(b), [c] "m"(c), [r9] "m"(r9)
+                : "rax", "cc", "memory");
+            tmp_hash = (tmp_hash ^ d_bits(out_d[0])) * 0x100000001b3ULL; tmp_hash ^= tmp_hash >> 29;
+            tmp_hash = (tmp_hash ^ d_bits(out_d[1])) * 0x100000001b3ULL; tmp_hash ^= tmp_hash >> 29;
+            tmp_hash = (tmp_hash ^ d_bits(out_d[2])) * 0x100000001b3ULL; tmp_hash ^= tmp_hash >> 29;
+            tmp_hash = (tmp_hash ^ (uint64_t)(uint32_t)i32) * 0x100000001b3ULL; tmp_hash ^= tmp_hash >> 29;
+            tmp_hash = (tmp_hash ^ (uint64_t)i64) * 0x100000001b3ULL; tmp_hash ^= tmp_hash >> 29;
+            tmp_hash = (tmp_hash ^ branch_bits) * 0x100000001b3ULL; tmp_hash ^= tmp_hash >> 29;
+        }
+    }
+    printf("PASS x87 pc0 hash=%016llx\n", tmp_hash);
+    return 0;
+}
+
+static int verify_fcmov(void) {
+    static const double pairs[4][2] = {
+        {1.0, 2.0},   // a < b
+        {2.5, 2.5},   // a == b
+        {3.5, -1.0},  // a > b
+        {0.0, 0.0},   // overridden with NaN for unordered
+    };
+    static const uint8_t pi80[10] = {0x35, 0xc2, 0x68, 0x21, 0xa2, 0xda, 0x0f, 0xc9, 0x00, 0x40};
+    uint64_t nan_bits = 0x7FF8000000000123ULL;
+    double nan_v = 0;
+    memcpy(&nan_v, &nan_bits, 8);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    uint16_t cw = 0x027Fu;
+
+    for (int p = 0; p < 4; p++) {
+        double a = (p == 3) ? nan_v : pairs[p][0];
+        double b = pairs[p][1];
+        double out[12] = {0};
+        uint64_t fl = 0;
+        // Turbo path: fcomi + all 8 fcmovcc variants + rm==0 + RFLAGS preservation check
+        __asm__ volatile(
+            "fninit\n\tfldcw %[cw]\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\tfcomi %%st(1), %%st(0)\n\t"
+            "pushfq\n\tpopq %[fl]\n\t"
+            "fstp %%st(0)\n\tfstp %%st(0)\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\tfcomi %%st(1), %%st(0)\n\tfcmovb %%st(1), %%st(0)\n\tfstpl %[o0]\n\tfstp %%st(0)\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\tfcomi %%st(1), %%st(0)\n\tfcmovnb %%st(1), %%st(0)\n\tfstpl %[o1]\n\tfstp %%st(0)\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\tfcomi %%st(1), %%st(0)\n\tfcmove %%st(1), %%st(0)\n\tfstpl %[o2]\n\tfstp %%st(0)\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\tfcomi %%st(1), %%st(0)\n\tfcmovne %%st(1), %%st(0)\n\tfstpl %[o3]\n\tfstp %%st(0)\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\tfcomi %%st(1), %%st(0)\n\tfcmovbe %%st(1), %%st(0)\n\tfstpl %[o4]\n\tfstp %%st(0)\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\tfcomi %%st(1), %%st(0)\n\tfcmovnbe %%st(1), %%st(0)\n\tfstpl %[o5]\n\tfstp %%st(0)\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\tfcomi %%st(1), %%st(0)\n\tfcmovu %%st(1), %%st(0)\n\tfstpl %[o6]\n\tfstp %%st(0)\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\tfcomi %%st(1), %%st(0)\n\tfcmovnu %%st(1), %%st(0)\n\tfstpl %[o7]\n\tfstp %%st(0)\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\tfcomi %%st(1), %%st(0)\n\tfcmovb %%st(0), %%st(0)\n\tfcmovnb %%st(0), %%st(0)\n\tfstpl %[o8]\n\tfstp %%st(0)\n\t"
+            : [fl] "=&r"(fl), [o0] "=m"(out[0]), [o1] "=m"(out[1]), [o2] "=m"(out[2]), [o3] "=m"(out[3]),
+              [o4] "=m"(out[4]), [o5] "=m"(out[5]), [o6] "=m"(out[6]), [o7] "=m"(out[7]), [o8] "=m"(out[8])
+            : [cw] "m"(cw), [a] "m"(a), [b] "m"(b)
+            : "cc", "memory");
+        mix_h(&h, fl & 0x8D5ULL);
+        for (int k = 0; k < 9; k++)
+            mix_h(&h, d_bits(out[k]));
+
+        // Standalone path (non-Turbo brackets clc/stc around single fcmov* and 80-bit source)
+        uint64_t fl_after = 0;
+        uint8_t out80[10] = {0};
+        for (int take = 0; take < 2; take++) {
+            double s0 = 11.25, s1 = -7.5;
+            __asm__ volatile(
+                "fninit\n\tfldcw %[cw]\n\t"
+                "fldl %[s1]\n\tfldl %[s0]\n\t"
+                "movq %[flg], %%rax\n\tpushq %%rax\n\tpopfq\n\t"
+                "fcmovb %%st(1), %%st(0)\n\t"
+                "pushfq\n\tpopq %[fa]\n\t"
+                "fstpl %[o9]\n\tfstp %%st(0)\n\t"
+                "fldl %[s1]\n\tfldl %[s0]\n\t"
+                "movq %[flg], %%rax\n\tpushq %%rax\n\tpopfq\n\t"
+                "fcmovu %%st(1), %%st(0)\n\t"
+                "fstpl %[o10]\n\tfstp %%st(0)\n\t"
+                "fldl %[s1]\n\tfldl %[s0]\n\t"
+                "movq %[flg], %%rax\n\tpushq %%rax\n\tpopfq\n\t"
+                "fcmovnu %%st(1), %%st(0)\n\t"
+                "fstpl %[o11]\n\tfstp %%st(0)\n\t"
+                "fldt (%[pi])\n\tfldl %[s0]\n\t"
+                "movq %[flg], %%rax\n\tpushq %%rax\n\tpopfq\n\t"
+                "fcmovbe %%st(1), %%st(0)\n\t"
+                "fstpt (%[o80])\n\tfstp %%st(0)\n\t"
+                : [fa] "=&r"(fl_after), [o9] "=m"(out[9]), [o10] "=m"(out[10]), [o11] "=m"(out[11])
+                : [cw] "m"(cw), [s0] "m"(s0), [s1] "m"(s1), [flg] "r"((uint64_t)(take ? 0x0045ULL : 0x0002ULL)),
+                  [pi] "r"(pi80), [o80] "r"(out80)
+                : "rax", "cc", "memory");
+            mix_h(&h, fl_after & 0x8D5ULL);
+            mix_h(&h, d_bits(out[9]));
+            mix_h(&h, d_bits(out[10]));
+            mix_h(&h, d_bits(out[11]));
+            if (p != 3) {
+                uint64_t lo = 0; uint16_t ex = 0;
+                memcpy(&lo, out80, 8); memcpy(&ex, out80 + 8, 2);
+                mix_h(&h, lo); mix_h(&h, ex);
+            }
+        }
+
+        // FUCOMPP (DA E9) standalone and in Turbo
+        uint16_t sw1 = 0, sw2 = 0;
+        __asm__ volatile(
+            "fninit\n\tfldcw %[cw]\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\t"
+            "clc\n\tfucompp\n\tclc\n\t"
+            "fnstsw %[sw1]\n\t"
+            "fldl %[b]\n\tfldl %[a]\n\t"
+            "fucompp\n\tfnstsw %[sw2]\n\t"
+            : [sw1] "=m"(sw1), [sw2] "=m"(sw2)
+            : [cw] "m"(cw), [a] "m"(a), [b] "m"(b)
+            : "cc", "memory");
+        mix_h(&h, sw1);
+        mix_h(&h, sw2);
+    }
+
+    // Stack underflow (#IS) on empty stack
+    uint16_t sw_uf = 0;
+    __asm__ volatile(
+        "fninit\n\tfcmovb %%st(1), %%st(0)\n\tfnstsw %[sw]\n\tfninit\n\t"
+        : [sw] "=m"(sw_uf) : : "cc", "memory");
+    mix_h(&h, sw_uf);
+    printf("PASS x87 fcmov hash=%016llx\n", h);
+    return 0;
+}
+
 int flat_main(unsigned long a0, unsigned long a1) {
     (void)a1;
     if (a0 == 3)
         return verify_mmx_fxsave();
+    if (a0 == 4)
+        return verify_pc0_d3d9();
+    if (a0 == 5)
+        return verify_fcmov();
     test_b2();
     test_b1();
     if (a0 == 1) {

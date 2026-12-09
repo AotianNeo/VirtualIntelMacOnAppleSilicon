@@ -839,8 +839,13 @@ static void x87_fast_sync(void) {
             flags |= 1u << 14;
         u64 fpcr = RSR(S3_3_C4_C4_0);
         if (((fpcr >> 22) & 3u) == 0) {
-            bool s32_ok = (c->fcw & 0x0C00u) == 0;
-            bool f64_ok = (c->fcw & (relaxed ? 0x0E3Fu : 0x0F3Fu)) == 0x023Fu;
+            bool rc_ok = relaxed
+                ? ((((c->fcw >> 10) ^ (c->fcw >> 11)) & 1u) == 0u) // RN (0) or RZ/chop (3)
+                : ((c->fcw & 0x0C00u) == 0u);                      // RN (0) only
+            bool s32_ok = rc_ok;
+            bool f64_ok = rc_ok && (relaxed
+                ? (((c->fcw >> 8) & 3u) != 1u)                     // PC in {0, 2, 3}
+                : (((c->fcw >> 8) & 3u) == 2u));                   // PC == 2 only
             if (s32_ok)
                 flags |= 1u << 10;
             if (f64_ok) {
