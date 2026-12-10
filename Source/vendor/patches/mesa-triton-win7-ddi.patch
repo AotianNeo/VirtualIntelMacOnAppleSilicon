@@ -75,34 +75,20 @@ index 3498267..491685b 100644
      OpenAdapter10_2
      OpenAdapter12
 diff --git a/src/virtio/neptune/triton/triton.c b/src/virtio/neptune/triton/triton.c
-index 2826778..c37c419 100644
+index 2826778..cc929a3 100644
 --- a/src/virtio/neptune/triton/triton.c
 +++ b/src/virtio/neptune/triton/triton.c
-@@ -16,8 +16,22 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD fdwReason, LPVOID lpvReserved)
- {
+@@ -17,10 +17,8 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD fdwReason, LPVOID lpvReserved)
      switch (fdwReason) {
      case DLL_PROCESS_ATTACH:
--        DisableThreadLibraryCalls(hInst);
+         DisableThreadLibraryCalls(hInst);
 -        TR_LOG("DllMain DLL_PROCESS_ATTACH");
-+        {
-+            /* Name the host process up front.  Driver-side traces only carry a
-+             * pid, and "which process keeps creating a D3D device and giving
-+             * up" is the question every dwm/Aero investigation starts with.
-+             * Reported from here because DllMain's own line is the one message
-+             * that is already proven to reach COM1. */
-+            char exe[MAX_PATH];
-+            DWORD exeLen = GetModuleFileNameA(NULL, exe, sizeof(exe));
-+            if (exeLen > 0 && exeLen < sizeof(exe))
-+                exe[exeLen] = '\0';
-+            else
-+                lstrcpynA(exe, "?", sizeof(exe));
-+            DisableThreadLibraryCalls(hInst);
-+            TR_LOG("DllMain DLL_PROCESS_ATTACH exe=%s pid=%u", exe,
-+                   (unsigned)GetCurrentProcessId());
-+        }
          break;
      case DLL_PROCESS_DETACH:
-         TR_LOG("DllMain DLL_PROCESS_DETACH");
+-        TR_LOG("DllMain DLL_PROCESS_DETACH");
+         /* FreeLibrary (lpvReserved NULL): the per-thread storage keys
+          * carry destructors in this image; free them before it goes.
+          * Process termination keeps the image mapped until the end. */
 diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
 index 8956126..0774537 100644
 --- a/src/virtio/neptune/triton/triton.h
@@ -189,7 +175,7 @@ index 8956126..0774537 100644
  void tritonResourceSyncPresentCompanion(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
  
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
-index f012201..92c249f 100644
+index f012201..ae2c2cc 100644
 --- a/src/virtio/neptune/triton/tritonDDI.c
 +++ b/src/virtio/neptune/triton/tritonDDI.c
 @@ -69,12 +69,17 @@ void   APIENTRY tritonSetRenderTargets(D3D10DDI_HDEVICE,
@@ -591,16 +577,32 @@ index f012201..92c249f 100644
  
      /* 10.1 entries */
      /* The runtime routes copies between a packed or block-compressed format
+@@ -737,7 +1098,7 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
+     /* The runtime owns the TRITON_DEVICE memory (allocated via
+      * pfnCalcPrivateDeviceSize); just clear the back-pointer. */
+     p->pAdapter = NULL;
+-    TR_LOG("DestroyDevice");
++    TR_LOG_HOT("DestroyDevice");
+ }
+ 
+ /* ---------- pfnCreateDevice ---------- */
 @@ -747,6 +1108,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
  {
      PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(hAdapter.pDrvPrivate);
      PTRITON_DEVICE  p        = (PTRITON_DEVICE)(pArgs->hDrvDevice.pDrvPrivate);
-+    TR_LOG("CreateDevice ENTER: adapter=%p dev=%p flags=0x%08x",
-+           (void *)pAdapter, (void *)p, pArgs->Flags);
++    TR_LOG_HOT("CreateDevice ENTER: adapter=%p dev=%p flags=0x%08x",
++               (void *)pAdapter, (void *)p, pArgs->Flags);
      if (!pAdapter || !p) {
          TR_LOG("CreateDevice: missing pDrvPrivate (adapter=%p, device=%p)",
                 (void *)pAdapter, (void *)p);
-@@ -768,8 +1131,21 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+@@ -763,13 +1126,26 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+      * nothing reads a pre-existing value out of. */
+     memset(p, 0, sizeof(*p));
+ 
+-    TR_LOG("CreateDevice: Interface=0x%08x Version=0x%08x Flags=0x%08x",
+-           pArgs->Interface, pArgs->Version, pArgs->Flags);
++    TR_LOG_HOT("CreateDevice: Interface=0x%08x Version=0x%08x Flags=0x%08x",
++               pArgs->Interface, pArgs->Version, pArgs->Flags);
  
      /* Install the device-funcs table for the requested interface.
       * Higher-tier fillers chain-call the lower-tier ones. */
@@ -693,7 +695,47 @@ index f012201..92c249f 100644
      }
  
      /* Statically-linked internal factory.  Returns the base
-@@ -921,6 +1334,13 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+@@ -846,8 +1259,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+             raw_ctx = (ID3D11DeviceContext *)InterlockedExchangePointer(
+                 (PVOID volatile *)&pAdapter->pCapsCtx, NULL);
+             hostLevel = pAdapter->CapsFeatureLevel;
+-            TR_LOG("CreateDevice: adopting the caps-snapshot device (%p, host fl 0x%x)",
+-                   (void *)raw_dev, (unsigned)pAdapter->CapsFeatureLevel);
++            TR_LOG_HOT("CreateDevice: adopting the caps-snapshot device (%p, host fl 0x%x)",
++                       (void *)raw_dev, (unsigned)pAdapter->CapsFeatureLevel);
+         }
+     }
+     if (!raw_dev)
+@@ -877,8 +1290,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+         ID3D11Device1_Release(p->pDev1); p->pDev1 = NULL;
+         return FAILED(hr) ? hr : E_NOINTERFACE;
+     }
+-    TR_LOG("CreateDevice: got Neptune device, requested level 0x%x, host level 0x%x",
+-           (unsigned)requested, (unsigned)hostLevel);
++    TR_LOG_HOT("CreateDevice: got Neptune device, requested level 0x%x, host level 0x%x",
++               (unsigned)requested, (unsigned)hostLevel);
+ 
+     /* QI for the 11.3 interfaces the WDDM 2.0 handlers forward to. NULL
+      * is non-fatal: those handlers fall back to the 11.1 forms. */
+@@ -888,8 +1301,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+     if (FAILED(ID3D11DeviceContext1_QueryInterface(p->pCtx1, &IID_ID3D11DeviceContext3,
+                                                    (void **)&p->pCtx3)))
+         p->pCtx3 = NULL;
+-    TR_LOG("CreateDevice: Neptune interface tier: Device3=%s Context3=%s",
+-           p->pDev3 ? "yes" : "no", p->pCtx3 ? "yes" : "no");
++    TR_LOG_HOT("CreateDevice: Neptune interface tier: Device3=%s Context3=%s",
++               p->pDev3 ? "yes" : "no", p->pCtx3 ? "yes" : "no");
+ 
+     /* Wire DXGI runtime callbacks once the D3D11 device is up; this also
+      * records pfnPresentCb from the DXGI base callbacks. */
+@@ -915,12 +1328,20 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+      * lazy creation on the first present. */
+     if (p->KTCallbacks.pfnCreateContextVirtualCb)
+         tritonPresentEnsureKernelContext(p);
++    tritonSharedBridgePinDwmDevice();
+     return S_OK;
+ }
+ 
  static SIZE_T APIENTRY tritonCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,
                                                     const D3D10DDIARG_CALCPRIVATEDEVICESIZE *pArgs)
  {
@@ -701,23 +743,30 @@ index f012201..92c249f 100644
 +     * the boundary between "the runtime accepted our funcs table" and "the
 +     * runtime gave up on the adapter".  Logging it (and the size we return)
 +     * separates a bad return value from "we were never called at all". */
-+    TR_LOG("CalcPrivateDeviceSize: Interface=0x%08x Version=0x%08x -> %u",
-+           pArgs ? pArgs->Interface : 0u, pArgs ? pArgs->Version : 0u,
-+           (unsigned)sizeof(TRITON_DEVICE));
++    TR_LOG_HOT("CalcPrivateDeviceSize: Interface=0x%08x Version=0x%08x -> %u",
++               pArgs ? pArgs->Interface : 0u, pArgs ? pArgs->Version : 0u,
++               (unsigned)sizeof(TRITON_DEVICE));
      (void)hAdapter;
      (void)pArgs;
      return sizeof(TRITON_DEVICE);
-@@ -929,7 +1349,8 @@ static SIZE_T APIENTRY tritonCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,
+@@ -929,14 +1350,13 @@ static SIZE_T APIENTRY tritonCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,
  static HRESULT APIENTRY tritonCloseAdapter(D3D10DDI_HADAPTER hAdapter)
  {
      PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(hAdapter.pDrvPrivate);
 -    TR_LOG("CloseAdapter");
-+    TR_LOG("CloseAdapter: adapter=%p pid=%u", (void *)pAdapter,
-+           (unsigned)GetCurrentProcessId());
++    TR_LOG_HOT("CloseAdapter: adapter=%p pid=%u", (void *)pAdapter,
++               (unsigned)GetCurrentProcessId());
      if (pAdapter) {
          if (pAdapter->pCapsCtx)
              ID3D11DeviceContext_Release(pAdapter->pCapsCtx);
-@@ -974,7 +1395,12 @@ static UINT32 tritonSelectVersions(UINT64 *pVersions)
+         if (pAdapter->pCapsDev)
+             ID3D11Device_Release(pAdapter->pCapsDev);
+-        if (pAdapter->pHostCaps11)
+-            HeapFree(GetProcessHeap(), 0, pAdapter->pHostCaps11);
+         HeapFree(GetProcessHeap(), 0, pAdapter);
+     }
+     return S_OK;
+@@ -974,7 +1394,12 @@ static UINT32 tritonSelectVersions(UINT64 *pVersions)
      tritonSharedBridgeAdapterProbe(&probe);
  
      UINT32 n = 0;
@@ -730,7 +779,7 @@ index f012201..92c249f 100644
      pVersions[n++] = D3D11_1_DDI_SUPPORTED;
      if (!probe.viogpu || probe.no_wddm2_ddi)
          return n;
-@@ -995,13 +1421,19 @@ static HRESULT APIENTRY tritonGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
+@@ -995,13 +1420,19 @@ static HRESULT APIENTRY tritonGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
                                                     UINT64 *pSupportedDDIInterfaceVersions)
  {
      (void)hAdapter;
@@ -745,22 +794,78 @@ index f012201..92c249f 100644
 +        /* Query pass.  Silently answering here used to be the reason a dwm
 +         * that rejected our version ladder looked identical to a dwm that
 +         * never asked -- log the count we advertise. */
-+        TR_LOG("GetSupportedVersions: query -> %u entries [0]=0x%016llx [%u]=0x%016llx",
-+               kCount, (unsigned long long)versions[0],
-+               kCount - 1, (unsigned long long)versions[kCount - 1]);
++        TR_LOG_HOT("GetSupportedVersions: query -> %u entries [0]=0x%016llx [%u]=0x%016llx",
++                   kCount, (unsigned long long)versions[0],
++                   kCount - 1, (unsigned long long)versions[kCount - 1]);
          *puEntries = kCount;
          return S_OK;
      }
-@@ -1057,7 +1489,7 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
+@@ -1010,39 +1441,39 @@ static HRESULT APIENTRY tritonGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
+     for (UINT32 i = 0; i < toCopy; ++i)
+         pSupportedDDIInterfaceVersions[i] = versions[i];
+     *puEntries = toCopy;
+-    TR_LOG("GetSupportedVersions: %u entries (ceiling 0x%08x)",
+-           toCopy, (UINT32)(versions[kCount - 1] >> 32));
++    TR_LOG_HOT("GetSupportedVersions: %u entries (ceiling 0x%08x)",
++               toCopy, (UINT32)(versions[kCount - 1] >> 32));
+     return S_OK;
+ }
+ 
+ /* ---------- adapter-scope host caps ---------- */
+ 
++static INIT_ONCE g_HostCaps11Once = INIT_ONCE_STATIC_INIT;
++static struct triton_host_caps11 g_HostCaps11;
++
+ static BOOL CALLBACK tritonHostCapsInit(PINIT_ONCE once, PVOID param, PVOID *ctx)
+ {
+     (void)once; (void)ctx;
+     PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)param;
+-    struct triton_host_caps11 *s = (struct triton_host_caps11 *)HeapAlloc(
+-        GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
+-    if (!s)
+-        return TRUE;
+     ID3D11Device *dev = NULL;
+     ID3D11DeviceContext *devCtx = NULL;
+-    tritonHostCaps11Snapshot(s, &dev, &devCtx);
+-    pAdapter->pCapsDev = dev;
+-    pAdapter->pCapsCtx = devCtx;
+-    pAdapter->CapsFeatureLevel = s->featureLevel;
+-    pAdapter->pHostCaps11 = s;
++    tritonHostCaps11Snapshot(&g_HostCaps11, &dev, &devCtx);
++    if (pAdapter) {
++        pAdapter->pCapsDev = dev;
++        pAdapter->pCapsCtx = devCtx;
++        pAdapter->CapsFeatureLevel = g_HostCaps11.featureLevel;
++    } else {
++        if (devCtx) ID3D11DeviceContext_Release(devCtx);
++        if (dev) ID3D11Device_Release(dev);
++    }
+     return TRUE;
+ }
+ 
+ static const struct triton_host_caps11 *tritonHostCaps(PTRITON_ADAPTER pAdapter)
+ {
+-    static const struct triton_host_caps11 kNone;
+-    if (!pAdapter)
+-        return &kNone;
+-    InitOnceExecuteOnce(&pAdapter->HostCapsOnce, tritonHostCapsInit,
++    InitOnceExecuteOnce(&g_HostCaps11Once, tritonHostCapsInit,
+                         pAdapter, NULL);
+-    return pAdapter->pHostCaps11 ? pAdapter->pHostCaps11 : &kNone;
++    return &g_HostCaps11;
+ }
+ 
+ #define HC11(bit) ((hc->have & TRITON_HC11_##bit) != 0)
+@@ -1057,7 +1488,7 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
                                        const D3D10_2DDIARG_GETCAPS *pArgs)
  {
      PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)hAdapter.pDrvPrivate;
 -    TR_LOG_HOT("GetCaps: Type=%d", pArgs->Type);
-+    TR_LOG("GetCaps: Type=%d DataSize=%u", pArgs->Type, pArgs->DataSize);
++    TR_LOG_HOT("GetCaps: Type=%d DataSize=%u", pArgs->Type, pArgs->DataSize);
      if (!pArgs->pData || !pArgs->DataSize) return S_OK;
      ZeroMemory(pArgs->pData, pArgs->DataSize);
  
-@@ -1281,12 +1713,23 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
+@@ -1281,12 +1712,23 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
  __declspec(dllexport)
  HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
  {
@@ -769,10 +874,10 @@ index f012201..92c249f 100644
 +    if (!pOpenData)
 +        return E_INVALIDARG;
 +
-+    TR_LOG("OpenAdapter10_2: Interface=0x%08x Version=0x%08x funcs=%p cb=%p",
-+           pOpenData->Interface, pOpenData->Version,
-+           (void *)pOpenData->pAdapterFuncs_2,
-+           (const void *)pOpenData->pAdapterCallbacks);
++    TR_LOG_HOT("OpenAdapter10_2: Interface=0x%08x Version=0x%08x funcs=%p cb=%p",
++               pOpenData->Interface, pOpenData->Version,
++               (void *)pOpenData->pAdapterFuncs_2,
++               (const void *)pOpenData->pAdapterCallbacks);
 +
 +    if (!pOpenData->pAdapterFuncs_2)
 +        return E_INVALIDARG;
@@ -787,14 +892,14 @@ index f012201..92c249f 100644
  
      pAdapter->hRTAdapter  = pOpenData->hRTAdapter;
  
-@@ -1298,6 +1741,53 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
+@@ -1298,6 +1740,53 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
      p->pfnCloseAdapter           = tritonCloseAdapter;
      p->pfnGetSupportedVersions   = tritonGetSupportedVersions;
      p->pfnGetCaps                = tritonGetCaps;
 +
-+    TR_LOG("OpenAdapter10_2: OK adapter=%p getver=%p dev=%p caps=%p",
-+           (void *)pAdapter, (const void *)p->pfnGetSupportedVersions,
-+           (const void *)p->pfnCreateDevice, (const void *)p->pfnGetCaps);
++    TR_LOG_HOT("OpenAdapter10_2: OK adapter=%p getver=%p dev=%p caps=%p",
++               (void *)pAdapter, (const void *)p->pfnGetSupportedVersions,
++               (const void *)p->pfnCreateDevice, (const void *)p->pfnGetCaps);
 +    return S_OK;
 +}
 +
@@ -803,9 +908,9 @@ index f012201..92c249f 100644
 +    if (!pOpenData)
 +        return E_INVALIDARG;
 +
-+    TR_LOG("OpenAdapter10: Interface=0x%08x Version=0x%08x funcs=%p",
-+           pOpenData->Interface, pOpenData->Version,
-+           (void *)pOpenData->pAdapterFuncs);
++    TR_LOG_HOT("OpenAdapter10: Interface=0x%08x Version=0x%08x funcs=%p",
++               pOpenData->Interface, pOpenData->Version,
++               (void *)pOpenData->pAdapterFuncs);
 +
 +    if (!pOpenData->pAdapterFuncs)
 +        return E_INVALIDARG;
@@ -821,7 +926,7 @@ index f012201..92c249f 100644
 +     * back to the D3D9 probe and abandoned composition without ever reporting an
 +     * error.  Hand the whole buffer to OpenAdapter10_2 in that case. */
 +    if (pOpenData->Interface >= D3D10_1_DDI_INTERFACE_VERSION) {
-+        TR_LOG("OpenAdapter10: D3D10.1 interface -> five-slot table");
++        TR_LOG_HOT("OpenAdapter10: D3D10.1 interface -> five-slot table");
 +        return OpenAdapter10_2(pOpenData);
 +    }
 +
@@ -837,7 +942,7 @@ index f012201..92c249f 100644
 +    pOpenData->pAdapterFuncs->pfnCalcPrivateDeviceSize = funcs2.pfnCalcPrivateDeviceSize;
 +    pOpenData->pAdapterFuncs->pfnCreateDevice          = funcs2.pfnCreateDevice;
 +    pOpenData->pAdapterFuncs->pfnCloseAdapter          = funcs2.pfnCloseAdapter;
-+    TR_LOG("OpenAdapter10: OK adapter=%p", (void *)copy.hAdapter.pDrvPrivate);
++    TR_LOG_HOT("OpenAdapter10: OK adapter=%p", (void *)copy.hAdapter.pDrvPrivate);
      return S_OK;
  }
  
@@ -12789,9 +12894,31 @@ index 0000000..78f8ba3
 +    f->pfnDeletePixelShader      = tr9_DeletePixelShader;
 +}
 diff --git a/src/virtio/neptune/triton/tritonDxgi.c b/src/virtio/neptune/triton/tritonDxgi.c
-index 43541ff..67fe840 100644
+index 43541ff..d06cf9e 100644
 --- a/src/virtio/neptune/triton/tritonDxgi.c
 +++ b/src/virtio/neptune/triton/tritonDxgi.c
+@@ -61,7 +61,7 @@ tritonPresentEnsureFenceLocked(PTRITON_DEVICE pD)
+    pD->presentFenceValue    = 0;
+    pD->presentFenceDisabled = FALSE;
+    pD->presentFenceReady    = TRUE;
+-   TR_LOG("present-fence: armed (async GPU-gated flips)");
++   TR_LOG_HOT("present-fence: armed (async GPU-gated flips)");
+    return TRUE;
+ }
+ 
+@@ -305,9 +305,9 @@ tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
+                maxAhead = TRITON_PRESENT_MAX_AHEAD;
+             if ((UINT)maxAhead != pD->lastPaceDepthLogged) {
+                pD->lastPaceDepthLogged = (UINT)maxAhead;
+-               TR_LOG("present pacing: depth %u (flip chain %u, cap %u)",
+-                      (UINT)maxAhead, pD->lastFlipChainLength,
+-                      TRITON_PRESENT_MAX_AHEAD);
++               TR_LOG_HOT("present pacing: depth %u (flip chain %u, cap %u)",
++                          (UINT)maxAhead, pD->lastFlipChainLength,
++                          TRITON_PRESENT_MAX_AHEAD);
+             }
+             if (v > maxAhead && done < v - maxAhead)
+                paceTarget = v - maxAhead;
 @@ -573,7 +573,10 @@ tritonPresentSubmitCb(PTRITON_DEVICE pD, DXGIDDICB_PRESENT *cb)
  static void
  tritonPresentAmortize(PTRITON_DEVICE pD)
@@ -12860,15 +12987,26 @@ index 43541ff..67fe840 100644
  }
  
  static HRESULT APIENTRY
-@@ -744,6 +762,7 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+@@ -726,8 +744,8 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+    {
+       PTRITON_RESOURCE r0 = (PTRITON_RESOURCE)(uintptr_t)pArgs->pResources[0];
+       if (r0->IsPresentable && pD->lastFlipChainLength != n) {
+-         TR_LOG("RotateResourceIdentities: presentable flip chain length %u (%ux%u)",
+-                n, r0->Width, r0->Height);
++         TR_LOG_HOT("RotateResourceIdentities: presentable flip chain length %u (%ux%u)",
++                    n, r0->Width, r0->Height);
+          pD->lastFlipChainLength = n;
+       }
+    }
+@@ -744,31 +762,31 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
        ID3D11Resource *tmpRes    = r0->pResource;
        ID3D11Resource *tmpComp   = r0->pPresentCompanion;
        D3DKMT_HANDLE   tmpAlloc  = r0->hKMAllocation;
+-      HANDLE          tmpAllocR = r0->hKMAllocResource;
 +      D3DKMT_HANDLE   tmpOpenA  = r0->hOpenKMAllocation;
-       HANDLE          tmpAllocR = r0->hKMAllocResource;
        BOOL            tmpShared = r0->IsShared;
        D3DKMT_HANDLE   tmpImpA   = r0->hImportAlloc;
-@@ -751,24 +770,26 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+       D3DKMT_HANDLE   tmpImpR   = r0->hImportResKmt;
        for (i = 0; i + 1 < n; ++i) {
           PTRITON_RESOURCE a = (PTRITON_RESOURCE)(uintptr_t)pArgs->pResources[i];
           PTRITON_RESOURCE b = (PTRITON_RESOURCE)(uintptr_t)pArgs->pResources[i + 1];
@@ -12882,7 +13020,6 @@ index 43541ff..67fe840 100644
 -         a->hImportResKmt = b->hImportResKmt;
 +         a->hKMAllocation     = b->hKMAllocation;
 +         a->hOpenKMAllocation = b->hOpenKMAllocation;
-+         a->hKMAllocResource  = b->hKMAllocResource;
 +         a->IsShared          = b->IsShared;
 +         a->hImportAlloc      = b->hImportAlloc;
 +         a->hImportResKmt     = b->hImportResKmt;
@@ -12900,14 +13037,13 @@ index 43541ff..67fe840 100644
 -         last->hImportResKmt = tmpImpR;
 +         last->hKMAllocation     = tmpAlloc;
 +         last->hOpenKMAllocation = tmpOpenA;
-+         last->hKMAllocResource  = tmpAllocR;
 +         last->IsShared          = tmpShared;
 +         last->hImportAlloc      = tmpImpA;
 +         last->hImportResKmt     = tmpImpR;
        }
     }
  
-@@ -783,6 +804,7 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+@@ -783,6 +801,7 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
      * required to reapply currently bound views" — MSDN). */
     {
        const D3D11DDI_CORELAYER_DEVICECALLBACKS *cb = pD->pUMCallbacks;
@@ -12915,7 +13051,7 @@ index 43541ff..67fe840 100644
        if (cb) {
           if (cb->pfnStateVsSrvCb)
              cb->pfnStateVsSrvCb(pD->hRTCoreLayer, 0,
-@@ -793,20 +815,22 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+@@ -793,20 +812,22 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
           if (cb->pfnStatePsSrvCb)
              cb->pfnStatePsSrvCb(pD->hRTCoreLayer, 0,
                                  D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
@@ -12952,7 +13088,7 @@ index 43541ff..67fe840 100644
           if (cb->pfnStateOmRenderTargetsCb)
              cb->pfnStateOmRenderTargetsCb(pD->hRTCoreLayer);
        }
-@@ -1074,6 +1098,7 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -1074,6 +1095,7 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
     /* Have the runtime replay the app's bindings for everything touched. */
     {
        const D3D11DDI_CORELAYER_DEVICECALLBACKS *cb = pD->pUMCallbacks;
@@ -12960,7 +13096,7 @@ index 43541ff..67fe840 100644
        if (cb) {
           if (cb->pfnStateOmRenderTargetsCb)
              cb->pfnStateOmRenderTargetsCb(pD->hRTCoreLayer);
-@@ -1095,10 +1120,12 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -1095,10 +1117,12 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
              cb->pfnStatePsShaderCb(pD->hRTCoreLayer);
           if (cb->pfnStateGsShaderCb)
              cb->pfnStateGsShaderCb(pD->hRTCoreLayer);
@@ -12977,7 +13113,7 @@ index 43541ff..67fe840 100644
           if (cb->pfnStatePsSrvCb)
              cb->pfnStatePsSrvCb(pD->hRTCoreLayer, 0, 1);
           if (cb->pfnStatePsSamplerCb)
-@@ -1320,12 +1347,14 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1320,12 +1344,14 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
     InterlockedIncrement(&pD->presentInFlight);   /* see tritonDxgiPresent */
     if (!pD->hKMContext)
        tritonPresentEnsureKernelContext(pD);
@@ -12994,7 +13130,7 @@ index 43541ff..67fe840 100644
        InterlockedDecrement(&pD->presentInFlight);
        return S_OK;
     }
-@@ -1342,11 +1371,19 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1342,11 +1368,19 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
  
     DXGIDDICB_PRESENT cb;
     memset(&cb, 0, sizeof(cb));
@@ -13016,19 +13152,119 @@ index 43541ff..67fe840 100644
     tritonPresentAmortize(pD);
     InterlockedDecrement(&pD->presentInFlight);
     return hr;
-@@ -1529,9 +1566,10 @@ tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
+@@ -1514,25 +1548,26 @@ tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
+     * where the runtime actually supplies a 1.5 or 1.6.1 struct). */
+    if (IS_DXGI1_6_1_BASE_FUNCTIONS(pArgs->Interface, pArgs->Version)) {
+       triton_fill_1_6_1(pArgs->DXGIBaseDDI.pDXGIDDIBaseFunctions6_1);
+-      TR_LOG("InstallDXGIFuncs: tier DXGI1_6_1");
++      TR_LOG_HOT("InstallDXGIFuncs: tier DXGI1_6_1");
+    } else if (IS_DXGI1_5_BASE_FUNCTIONS(pArgs->Interface, pArgs->Version)) {
+       /* Also covers IS_DXGI1_6 (WDDM 2.2 build < 5), which reuses the
+        * 1.5 struct via pDXGIDDIBaseFunctions6. */
+       triton_fill_1_5(pArgs->DXGIBaseDDI.pDXGIDDIBaseFunctions6);
+-      TR_LOG("InstallDXGIFuncs: tier DXGI1_5");
++      TR_LOG_HOT("InstallDXGIFuncs: tier DXGI1_5");
+    } else if (IS_DXGI1_4_BASE_FUNCTIONS(pArgs->Interface, pArgs->Version)) {
+       triton_fill_1_4(pArgs->DXGIBaseDDI.pDXGIDDIBaseFunctions5);
+-      TR_LOG("InstallDXGIFuncs: tier DXGI1_4");
++      TR_LOG_HOT("InstallDXGIFuncs: tier DXGI1_4");
+    } else if (IS_DXGI1_3_BASE_FUNCTIONS(pArgs->Interface, pArgs->Version)) {
+       triton_fill_1_3(pArgs->DXGIBaseDDI.pDXGIDDIBaseFunctions4);
+-      TR_LOG("InstallDXGIFuncs: tier DXGI1_3");
++      TR_LOG_HOT("InstallDXGIFuncs: tier DXGI1_3");
     } else if (IS_DXGI1_2_BASE_FUNCTIONS(pArgs->Interface, pArgs->Version)) {
        triton_fill_1_2(pArgs->DXGIBaseDDI.pDXGIDDIBaseFunctions3);
-       TR_LOG("InstallDXGIFuncs: tier DXGI1_2");
+-      TR_LOG("InstallDXGIFuncs: tier DXGI1_2");
++      TR_LOG_HOT("InstallDXGIFuncs: tier DXGI1_2");
 +   } else if (IS_DXGI1_1_BASE_FUNCTIONS(pArgs->Interface, pArgs->Version)) {
 +      triton_fill_1_1(pArgs->DXGIBaseDDI.pDXGIDDIBaseFunctions2);
-+      TR_LOG("InstallDXGIFuncs: tier DXGI1_1");
++      TR_LOG_HOT("InstallDXGIFuncs: tier DXGI1_1");
     } else {
 -      /* DXGI 1.0/1.1 callers get the base table; the 1.1-only
 -       * pfnResolveSharedResource is a no-op, so nothing is lost. */
        triton_fill_base(pArgs->DXGIBaseDDI.pDXGIDDIBaseFunctions);
-       TR_LOG("InstallDXGIFuncs: tier DXGI1_0");
+-      TR_LOG("InstallDXGIFuncs: tier DXGI1_0");
++      TR_LOG_HOT("InstallDXGIFuncs: tier DXGI1_0");
     }
+ }
+diff --git a/src/virtio/neptune/triton/tritonHostCaps.c b/src/virtio/neptune/triton/tritonHostCaps.c
+index 9c00971..ea9aa26 100644
+--- a/src/virtio/neptune/triton/tritonHostCaps.c
++++ b/src/virtio/neptune/triton/tritonHostCaps.c
+@@ -134,9 +134,11 @@ tritonHostCaps12Snapshot(struct triton_host_caps12 *s, ID3D12Device **ppDev)
+ 
+     s->probed = TRUE;
+     *ppDev = dev;
+-    TR_LOG("caps[d3d12]: snapshot have=0x%04x (%u queries) device %.1f ms, "
+-           "queries %.1f ms", s->have, asked, createMs,
+-           hc_elapsed_ms(&t0) - createMs);
++    (void)createMs;
++    (void)asked;
++    TR_LOG_HOT("caps[d3d12]: snapshot have=0x%04x (%u queries) device %.1f ms, "
++               "queries %.1f ms", s->have, asked, createMs,
++               hc_elapsed_ms(&t0) - createMs);
+     return TRUE;
+ }
+ 
+@@ -199,9 +201,11 @@ tritonHostCaps11Snapshot(struct triton_host_caps11 *s, ID3D11Device **ppDev,
+     s->probed = TRUE;
+     *ppDev = dev;
+     *ppCtx = ctx;
+-    TR_LOG("caps[d3d11]: snapshot have=0x%04x (%u queries) fl=0x%x device "
+-           "%.1f ms, queries %.1f ms", s->have, asked, (unsigned)fl,
+-           createMs, hc_elapsed_ms(&t0) - createMs);
++    (void)createMs;
++    (void)asked;
++    TR_LOG_HOT("caps[d3d11]: snapshot have=0x%04x (%u queries) fl=0x%x device "
++               "%.1f ms, queries %.1f ms", s->have, asked, (unsigned)fl,
++               createMs, hc_elapsed_ms(&t0) - createMs);
+     return TRUE;
+ }
+ 
+@@ -221,22 +225,22 @@ tritonHostCapsNote(const char *api, const char *name, BOOL hostKnown,
+ 
+     switch (policy) {
+     case TRITON_CAP_POLICY_HOST:
+-        TR_LOG("caps[%s] %s host=%s -> %llu [host]", api, name, host,
+-               (unsigned long long)reported);
++        TR_LOG_HOT("caps[%s] %s host=%s -> %llu [host]", api, name, host,
++                   (unsigned long long)reported);
+         break;
+     case TRITON_CAP_POLICY_FIXED:
+-        TR_LOG("caps[%s] %s host=%s -> %llu [fixed: %s]", api, name, host,
+-               (unsigned long long)reported, reason ? reason : "");
++        TR_LOG_HOT("caps[%s] %s host=%s -> %llu [fixed: %s]", api, name, host,
++                   (unsigned long long)reported, reason ? reason : "");
+         break;
+     case TRITON_CAP_POLICY_TODO:
+         if (hostKnown && hostValue > reported)
+-            TR_LOG("caps[%s] %s host=%s -> %llu [TODO host ahead: %s]", api,
+-                   name, host, (unsigned long long)reported,
+-                   reason ? reason : "");
++            TR_LOG_HOT("caps[%s] %s host=%s -> %llu [TODO host ahead: %s]", api,
++                       name, host, (unsigned long long)reported,
++                       reason ? reason : "");
+         else
+-            TR_LOG("caps[%s] %s host=%s -> %llu [todo, host not ahead: %s]",
+-                   api, name, host, (unsigned long long)reported,
+-                   reason ? reason : "");
++            TR_LOG_HOT("caps[%s] %s host=%s -> %llu [todo, host not ahead: %s]",
++                       api, name, host, (unsigned long long)reported,
++                       reason ? reason : "");
+         break;
+     }
+ }
+@@ -248,7 +252,7 @@ tritonHostCapsNoteUnreachable(const char *api, const char *name,
+ {
+     if (!hostKnown || !hostValue)
+         return;
+-    TR_LOG("caps[%s] %s host=%llu -> (no field at this DDI revision) "
+-           "[TODO unreachable: %s]", api, name,
+-           (unsigned long long)hostValue, reason ? reason : "");
++    TR_LOG_HOT("caps[%s] %s host=%llu -> (no field at this DDI revision) "
++               "[TODO unreachable: %s]", api, name,
++               (unsigned long long)hostValue, reason ? reason : "");
+ }
 diff --git a/src/virtio/neptune/triton/tritonKm.c b/src/virtio/neptune/triton/tritonKm.c
 index 4a359d5..1d9e847 100644
 --- a/src/virtio/neptune/triton/tritonKm.c
@@ -13042,6 +13278,30 @@ index 4a359d5..1d9e847 100644
  _Static_assert(sizeof(VIOGPU_RES_INFO_REQ) == 104, "VIOGPU_RES_INFO_REQ");
  _Static_assert(sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE) == 204,
                 "VIOGPU_CREATE_ALLOCATION_EXCHANGE");
+diff --git a/src/virtio/neptune/triton/tritonPresent.c b/src/virtio/neptune/triton/tritonPresent.c
+index cbd19f5..3a5a48d 100644
+--- a/src/virtio/neptune/triton/tritonPresent.c
++++ b/src/virtio/neptune/triton/tritonPresent.c
+@@ -40,7 +40,7 @@ tritonPresentEnsureKernelContext(PTRITON_DEVICE pD)
+                                                         &vctx);
+          if (SUCCEEDED(hr)) {
+             pD->hKMContext = vctx.hContext;
+-            TR_LOG("present: kernel context created (virtual)");
++            TR_LOG_HOT("present: kernel context created (virtual)");
+          }
+       }
+       if (!pD->hKMContext) {
+@@ -50,8 +50,8 @@ tritonPresentEnsureKernelContext(PTRITON_DEVICE pD)
+                                                           &ctx);
+          if (SUCCEEDED(lhr)) {
+             pD->hKMContext = ctx.hContext;
+-            TR_LOG("present: kernel context created (LEGACY; virtual hr=0x%08lx)",
+-                   (unsigned long)hr);
++            TR_LOG_HOT("present: kernel context created (LEGACY; virtual hr=0x%08lx)",
++                       (unsigned long)hr);
+          } else
+             TR_LOG("present: CreateContext failed (virtual 0x%08lx, "
+                    "legacy 0x%08lx)", (unsigned long)hr, (unsigned long)lhr);
 diff --git a/src/virtio/neptune/triton/tritonQuery.c b/src/virtio/neptune/triton/tritonQuery.c
 index 03eb4d1..a9da46f 100644
 --- a/src/virtio/neptune/triton/tritonQuery.c
@@ -13439,6 +13699,84 @@ index a2852e6..b1979b1 100644
  }
  
  /* ---------- Lazy CreateInputLayout ----------
+diff --git a/src/virtio/neptune/triton/tritonSharedBridge.c b/src/virtio/neptune/triton/tritonSharedBridge.c
+index 03a9cfb..b79fe27 100644
+--- a/src/virtio/neptune/triton/tritonSharedBridge.c
++++ b/src/virtio/neptune/triton/tritonSharedBridge.c
+@@ -55,6 +55,57 @@ tritonSharedBridgeAdapterProbe(struct triton_adapter_probe *out)
+    out->wddm2_0_only = NPT_DEBUG(WDDM2_0_ONLY);
+ }
+ 
++static int g_DwmPinAnchor = 0;
++static INIT_ONCE g_DwmWarmOnce = INIT_ONCE_STATIC_INIT;
++
++static bool
++tritonWideAsciiEqNoCase(const WCHAR *a, const WCHAR *b)
++{
++   while (*a && *b) {
++      WCHAR ca = (*a >= L'A' && *a <= L'Z') ? (*a + (L'a' - L'A')) : *a;
++      WCHAR cb = (*b >= L'A' && *b <= L'Z') ? (*b + (L'a' - L'A')) : *b;
++      if (ca != cb)
++         return false;
++      a++;
++      b++;
++   }
++   return *a == 0 && *b == 0;
++}
++
++static BOOL CALLBACK
++tritonDwmWarmInitCb(PINIT_ONCE once, PVOID param, PVOID *ctx)
++{
++   (void)once;
++   (void)param;
++   (void)ctx;
++
++   WCHAR path[MAX_PATH];
++   DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
++   if (len == 0 || len >= MAX_PATH)
++      return TRUE;
++
++   const WCHAR *base = path;
++   for (const WCHAR *p = path; *p; p++) {
++      if (*p == L'\\' || *p == L'/')
++         base = p + 1;
++   }
++   if (!tritonWideAsciiEqNoCase(base, L"dwm.exe"))
++      return TRUE;
++
++   HMODULE hSelf = NULL;
++   GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                      GET_MODULE_HANDLE_EX_FLAG_PIN,
++                      (LPCWSTR)&g_DwmPinAnchor, &hSelf);
++   npt_device_acquire();
++   return TRUE;
++}
++
++void
++tritonSharedBridgePinDwmDevice(void)
++{
++   InitOnceExecuteOnce(&g_DwmWarmOnce, tritonDwmWarmInitCb, NULL, NULL);
++}
++
+ bool
+ tritonSharedBridgeExportBlob(void *pResourceWrapper,
+                              struct triton_shared_texture_desc *opts)
+diff --git a/src/virtio/neptune/triton/tritonSharedBridge.h b/src/virtio/neptune/triton/tritonSharedBridge.h
+index 3332973..92fa5e4 100644
+--- a/src/virtio/neptune/triton/tritonSharedBridge.h
++++ b/src/virtio/neptune/triton/tritonSharedBridge.h
+@@ -53,6 +53,11 @@ struct triton_adapter_probe {
+ 
+ void tritonSharedBridgeAdapterProbe(struct triton_adapter_probe *out);
+ 
++/* Keep dwm.exe's UMD module pinned and hold one Neptune transport device
++ * reference for its process lifetime so mode switches reuse the live
++ * virgl_render_server worker instead of cold-starting it repeatedly. */
++void tritonSharedBridgePinDwmDevice(void);
++
+ /* Wire-neutral texture description; Triton converts to/from the WDDM
+  * private-data struct (VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS). */
+ struct triton_shared_texture_desc {
 diff --git a/src/virtio/neptune/triton/tritonState.c b/src/virtio/neptune/triton/tritonState.c
 index 4b20676..b410998 100644
 --- a/src/virtio/neptune/triton/tritonState.c
