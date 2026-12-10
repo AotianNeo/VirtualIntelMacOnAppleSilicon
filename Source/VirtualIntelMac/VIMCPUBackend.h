@@ -66,7 +66,8 @@ static inline BOOL VIMApplyTCGReferenceEnvironment(NSMutableDictionary *environm
 // Keep qualified engine optimizations enabled while keeping diagnostic/profiling
 // modes and opt-in experiments disabled in ordinary launches.
 static inline NSDictionary<NSString *,NSString *> *VIMHybridBaselineEnvironment(void) {
-    return @{@"LC_HVDBT_KEEP_KPTI":@"0",@"LC_HVDBT_INLINE_SHR8":@"1",
+    return @{@"LC_HVDBT_FAST_FLAGS":@"1",
+        @"LC_HVDBT_KEEP_KPTI":@"0",@"LC_HVDBT_INLINE_SHR8":@"1",
         @"LC_HVDBT_PTE_SAME64":@"1",@"LC_HVDBT_RETAIN_SHARED_DEAD":@"1",
         @"LC_HVDBT_KEEPER_INACTIVE_GUARD":@"1",
         @"LC_HVDBT_PAGE_REP":@"0",@"LC_HVDBT_PROFILE_SHIFT_HELPERS":@"0",
