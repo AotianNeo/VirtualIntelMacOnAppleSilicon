@@ -433,6 +433,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         self.miniaturizeObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidMiniaturizeNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
         self.deminiaturizeObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidDeminiaturizeNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
     }
+    [self updateWindowVisibility];
     [self refreshNativeCursor];
 }
 - (BOOL)isWindowVisiblyPresented {
