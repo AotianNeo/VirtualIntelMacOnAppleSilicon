@@ -1328,7 +1328,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if([self.machine.guest isEqual:@"vista"])
                 [baseArguments addObjectsFromArray:@[@"-device",@"usb-audio,audiodev=audio0,multi=off"]];
             else
-                [baseArguments addObjectsFromArray:@[@"-device",@"intel-hda,id=hda",@"-device",@"hda-duplex,bus=hda.0,audiodev=audio0"]];
+                [baseArguments addObjectsFromArray:@[@"-device",@"intel-hda,id=hda",@"-device",[audioInput isEqual:@"disabled"]?@"hda-output,bus=hda.0,audiodev=audio0":@"hda-duplex,bus=hda.0,audiodev=audio0"]];
         }
         if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])[baseArguments addObject:@"-S"];
         NSString *optical=config[@"OpticalMedia"];

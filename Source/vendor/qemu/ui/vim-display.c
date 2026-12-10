@@ -19,6 +19,9 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/mman.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 extern bool vim_metal_texture_copy_bgra(void *mtl_texture,
                                         uint32_t x, uint32_t y,
@@ -52,6 +55,8 @@ typedef struct VIMDisplay {
     EGLContext egl_ctx;
     GLuint gl_tex_id;
     GLuint gl_fbo;
+    uint8_t *gl_readback_buf;
+    size_t gl_readback_cap;
     bool gl_y_0_top;
     uint32_t gl_x, gl_y, gl_w, gl_h;
 #endif
@@ -242,6 +247,44 @@ static void vim_switch(DisplayChangeListener *dcl, DisplaySurface *surface)
     vim_kick(s);
 }
 
+#ifdef CONFIG_OPENGL
+static void vim_copy_rgba_to_bgra(uint8_t *dst_base, unsigned dst_stride,
+                                  const uint8_t *src_base, size_t src_stride,
+                                  unsigned w, unsigned h, bool y_0_top)
+{
+#if defined(__aarch64__)
+    static const uint8_t kPerm[16] = {
+        2, 1, 0, 3,  6, 5, 4, 7,
+        10, 9, 8, 11, 14, 13, 12, 15
+    };
+    static const uint8_t kAlpha[16] = {
+        0, 0, 0, 0xFF, 0, 0, 0, 0xFF,
+        0, 0, 0, 0xFF, 0, 0, 0, 0xFF
+    };
+    uint8x16_t perm = vld1q_u8(kPerm);
+    uint8x16_t alpha_ff = vld1q_u8(kAlpha);
+#endif
+    for (unsigned y = 0; y < h; y++) {
+        unsigned src_y = y_0_top ? (h - 1 - y) : y;
+        const uint8_t *src = src_base + src_y * src_stride;
+        uint8_t *dst = dst_base + (size_t)y * dst_stride;
+        unsigned x = 0;
+#if defined(__aarch64__)
+        for (; x + 4 <= w; x += 4, src += 16, dst += 16) {
+            uint8x16_t v = vld1q_u8(src);
+            vst1q_u8(dst, vorrq_u8(vqtbl1q_u8(v, perm), alpha_ff));
+        }
+#endif
+        for (; x < w; x++, src += 4, dst += 4) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 0xFF;
+        }
+    }
+}
+#endif
+
 static void vim_refresh_work_inner(DisplayChangeListener *dcl)
 {
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
@@ -336,32 +379,27 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
         }
         if (fbo_status == GL_FRAMEBUFFER_COMPLETE) {
             size_t tight_row = (size_t)w * 4;
-            uint8_t *tmp = (uint8_t *)g_malloc(tight_row * h);
+            size_t need = tight_row * h;
+            if (s->gl_readback_cap < need) {
+                s->gl_readback_buf = (uint8_t *)g_realloc(s->gl_readback_buf, need);
+                s->gl_readback_cap = need;
+            }
+            uint8_t *tmp = s->gl_readback_buf;
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             glReadPixels((GLint)s->gl_x, (GLint)s->gl_y, (GLsizei)w, (GLsizei)h,
                          GL_RGBA, GL_UNSIGNED_BYTE, tmp);
             static int logged_gl_px = 0;
             if (logged_gl_px < 3) {
                 unsigned nz = 0;
-                for (size_t i = 0; i < tight_row * h; i += 4) {
+                for (size_t i = 0; i < need; i += 4) {
                     if (tmp[i] | tmp[i + 1] | tmp[i + 2]) nz++;
                 }
                 fprintf(stderr, "vim-display: gl frame #%d tex=%u %ux%u nonzero_px=%u\n",
                         logged_gl_px, s->gl_tex_id, w, h, nz);
                 logged_gl_px++;
             }
-            for (unsigned y = 0; y < h; y++) {
-                unsigned src_y = s->gl_y_0_top ? (h - 1 - y) : y;
-                const uint8_t *src = tmp + src_y * tight_row;
-                uint8_t *dst = s->frame + (size_t)y * stride;
-                for (unsigned x = 0; x < w; x++) {
-                    dst[x * 4 + 0] = src[x * 4 + 2];
-                    dst[x * 4 + 1] = src[x * 4 + 1];
-                    dst[x * 4 + 2] = src[x * 4 + 0];
-                    dst[x * 4 + 3] = 0xFF;
-                }
-            }
-            g_free(tmp);
+            vim_copy_rgba_to_bgra(s->frame, stride, tmp, tight_row,
+                                  w, h, s->gl_y_0_top);
             glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
             if (switched) {
                 eglMakeCurrent(s->egl_dpy, prev_draw, prev_read, prev_ctx);
