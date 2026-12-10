@@ -564,6 +564,8 @@ typedef struct {
     // Cached expected GDT descriptors for zero-WP EL0 live-GDT MOV SEG fast path (for SEG_FS, non-base bits 0x00FFFF000000FFFF).
     uint64_t seg_fast_desc[6];
     uint64_t tsc_aux;
+    // Earliest EL1-owned Hyper-V direct-mode STIMER0..3 deadline in cntvct_el0 ticks (0 = none armed).
+    uint64_t hv_stimer_deadline_cnt;
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.
