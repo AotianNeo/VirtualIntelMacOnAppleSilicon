@@ -1,6 +1,7 @@
 #import "VIMLocalization.h"
 #import "VIMGuestFamilies.h"
 #import "VIMMachine.h"
+#import "VIMCPUBackend.h"
 #import "VIMToolPropertyList.h"
 #import "VIMImageSlots.h"
 #import "VIMNetworkDefaults.h"
@@ -116,10 +117,20 @@ static BOOL SettingsValid(NSDictionary *c) {
     if(c[@"DisplayRefreshRate"]&&![@[@"auto",@"60",@"75",@"90",@"120",@"144"] containsObject:c[@"DisplayRefreshRate"]])return NO;
     for(NSString *key in @[@"AudioOutputDevice",@"AudioInputDevice"])
         if(c[key]&&(![c[key] isKindOfClass:NSString.class]||[c[key] length]>1024))return NO;
+    if(c[@"SharedFolders"]) {
+        if(![c[@"SharedFolders"] isKindOfClass:NSArray.class])return NO;
+        for(id item in (NSArray *)c[@"SharedFolders"]) {
+            if(![item isKindOfClass:NSDictionary.class])return NO;
+            id name=item[@"Name"],path=item[@"Path"],ro=item[@"ReadOnly"];
+            if(![name isKindOfClass:NSString.class]||![name length]||[name length]>255)return NO;
+            if(![path isKindOfClass:NSString.class]||![path isAbsolutePath]||[path length]>4096)return NO;
+            if(ro&&![ro isKindOfClass:NSNumber.class])return NO;
+        }
+    }
     return YES;
 }
 static NSSet *BaseEditableSettingKeys(void) {
-    static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled"]];});return keys;
+    static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled",@"SharedFolders"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
     NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut"]];return keys;
@@ -1111,8 +1122,13 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
                [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
     }
     if(!ok) { [fm removeItemAtURL:stage error:nil]; return nil; }
-    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:4,(NSUInteger)8));
-    NSUInteger clampedMemory=MAX((NSUInteger)1024,MIN(memoryMiB?:4096,(NSUInteger)(30*1024)));
+#if defined(__arm64__)
+    BOOL appleSilicon=YES;
+#else
+    BOOL appleSilicon=NO;
+#endif
+    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:4,VIMMaximumProcessorCount(nil,appleSilicon)));
+    NSUInteger clampedMemory=MAX((NSUInteger)1024,MIN(memoryMiB?:4096,VIMMaximumMemoryMiB(nil,appleSilicon)));
     NSMutableDictionary *base=[@{
         @"FormatVersion":@1,
         @"Identifier":identifier,

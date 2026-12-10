@@ -889,7 +889,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (void)rightMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)scrollWheel:(NSEvent *)e {
-    if(e.phase==NSEventPhaseCancelled){self.wheelRemainderX=0;self.wheelRemainderY=0;return;}
+    if(e.phase==NSEventPhaseCancelled||e.momentumPhase==NSEventPhaseCancelled){self.wheelRemainderX=0;self.wheelRemainderY=0;return;}
     // Precise scrollingDelta values are points, not wheel detents. AppKit's
     // legacy delta representation supplies its device-normalized wheel scale
     // without assuming a fixed points-per-line setting. Conserve fractions:
@@ -898,9 +898,11 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     CGFloat y=e.hasPreciseScrollingDeltas?e.deltaY:e.scrollingDeltaY;
     if(!isfinite(x)||!isfinite(y))return;
     if(e.phase==NSEventPhaseBegan){self.wheelRemainderX=0;self.wheelRemainderY=0;}
-    // Send physical direction exactly once; macOS in the guest applies its
-    // own natural-scrolling preference. Include both axes for diagonal motion.
-    CGFloat direction=e.isDirectionInvertedFromDevice?-1:1;
+    // Lion (10.7)+ applies its own Natural Scrolling preference to USB wheel
+    // events, so un-invert host Natural Scrolling once for Lion+ guests.
+    // Windows and Tiger/Leopard/Snow Leopard have no guest-side Natural
+    // Scrolling, so preserve the host's already-directed scroll delta directly.
+    CGFloat direction=(self.guestHasNaturalScrolling&&e.isDirectionInvertedFromDevice)?-1:1;
     CGFloat totals[2]={self.wheelRemainderX+x*direction,self.wheelRemainderY+y*direction};
     NSMutableArray *events=[NSMutableArray array];
     for(NSUInteger axis=0;axis<2;axis++) {
@@ -919,6 +921,51 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     }
     self.wheelRemainderX=totals[0];self.wheelRemainderY=totals[1];
     if(events.count)[self emit:events];
+}
+- (NSArray<NSURL *> *)draggedFileURLsFrom:(id<NSDraggingInfo>)sender {
+    NSArray *urls=[sender.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+        options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    return urls.count?urls:nil;
+}
+- (CGPoint)normalizedGuestPointForWindowPoint:(NSPoint)winPt {
+    NSPoint p=[self convertPoint:winPt fromView:nil];
+    CGRect frame=self.presentationLayer.frame;
+    if(frame.size.width<=0||frame.size.height<=0)return CGPointMake(0.5,0.5);
+    double u=MAX(0.0,MIN(1.0,(p.x-frame.origin.x)/frame.size.width));
+    double v=MAX(0.0,MIN(1.0,1.0-(p.y-frame.origin.y)/frame.size.height));
+    return CGPointMake(u,v);
+}
+- (void)emitPointerForNormalizedPoint:(CGPoint)pt {
+    int x=(int)(MAX(0.0,MIN(1.0,pt.x))*32767.0);
+    int y=(int)(MAX(0.0,MIN(1.0,pt.y))*32767.0);
+    [self emit:@[@{@"type":@"abs",@"data":@{@"axis":@"x",@"value":@(x)}},
+                 @{@"type":@"abs",@"data":@{@"axis":@"y",@"value":@(y)}}]];
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if(!self.fileDropHandler||![self draggedFileURLsFrom:sender].count)return NSDragOperationNone;
+    self.layer.borderWidth=3.0;
+    self.layer.borderColor=NSColor.controlAccentColor.CGColor;
+    [self emitPointerForNormalizedPoint:[self normalizedGuestPointForWindowPoint:sender.draggingLocation]];
+    return NSDragOperationCopy;
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    if(!self.fileDropHandler||![self draggedFileURLsFrom:sender].count)return NSDragOperationNone;
+    [self emitPointerForNormalizedPoint:[self normalizedGuestPointForWindowPoint:sender.draggingLocation]];
+    return NSDragOperationCopy;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    self.layer.borderWidth=0.0;
+    self.layer.borderColor=NULL;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    self.layer.borderWidth=0.0;
+    self.layer.borderColor=NULL;
+    NSArray<NSURL *> *urls=[self draggedFileURLsFrom:sender];
+    if(!self.fileDropHandler||!urls.count)return NO;
+    CGPoint pt=[self normalizedGuestPointForWindowPoint:sender.draggingLocation];
+    self.fileDropHandler(urls,pt);
+    return YES;
 }
 - (BOOL)installFrameDescriptor:(int)fd length:(NSUInteger)length error:(NSError **)error {
     NSAssert(NSThread.isMainThread, @"Metal view state is main-thread owned");

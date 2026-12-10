@@ -1,49 +1,31 @@
-# Virtual Intel Mac on Apple silicon
+# Virtual Aero Glass on Apple silicon
 
-![Screenshot of Virtual Intel Mac](Source/screenshots/Virtual_Intel_Mac.png)
+Run **Windows 7** (and experimental **Windows Vista**) with genuine **WDDM 1.1 Aero Glass** and **D3D9Ex / D3D10.1 / D3D11** hardware acceleration via DXMT & Metal on Apple silicon — alongside full Intel macOS guest support inherited from [VirtualIntelMacOnAppleSilicon](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon).
 
-For the first time ever, run every Intel version of macOS between Mac OS X Tiger 10.4 and macOS Big Sur 11 on Apple silicon with graphics acceleration, so you can run older 32-bit and 64-bit Intel apps like iWork ’09, iLife ’11, Aperture, Final Cut Pro 7, and Front Row, or PowerPC apps like AppleWorks, and re-experience iconic Aqua desktop effects like the translucent menu bar, reflective blurred Dock, and water ripple animation in Dashboard. This marks an exciting new chapter in the preservation of the history of Mac.
-<p align="center">
-  <a href="https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/releases/download/2.2.1/VirtualIntelMac.2.2.1.zip"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Intel Mac"></a>
-</p>
+Virtual Aero Glass pairs [Hybrid Hypervisor](Source/HybridHypervisor) 2.3 (x86_64 dynamic binary translation on Hypervisor.framework with AVX/AVX2/FMA3/BMI & Hyper-V enlightenments) with a custom `viogpu3d` WDDM 1.1 kernel/user-mode driver stack (`neptune_umd`) backed by `virglrenderer`, DXMT, and Metal. Windows 7 achieves full **Aero Glass** desktop compositing, ProMotion high-refresh-rate output (`Auto / 60 / 75 / 90 / 120 / 144 Hz`), and a **7.9** graphics score in Windows Experience Index (`winsat formal`).
 
-Virtual Intel Mac seamlessly integrates many technical breakthroughs into an intuitive Mac app. It uses Hybrid Hypervisor for fast Intel emulation on Apple silicon, supports Metal and OpenGL acceleration, 32-bit and 64-bit Intel apps, PowerPC apps, Retina resolution, live resizing, automatic setup, USB and audio passthrough, shared and bridged networking, file sharing, remote login, clipboard sync, and more.
-
-Virtual Intel Mac is a community project and is not affiliated with UTM, VirtualBuddy, Parallels Desktop, or Apple. Contributions are welcome!
+Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBuddy, Parallels Desktop, Microsoft, or Apple. Contributions are welcome!
 
 ## Frequently Asked Questions
 
-### Which versions of macOS guests can I run?
+### Which guest operating systems are supported?
 
-You can run Mac OS X Tiger 10.4, Mac OS X Leopard 10.5, Mac OS X Snow Leopard 10.6, Mac OS X Lion 10.7, OS X Mountain Lion 10.8, OS X Mavericks 10.9, OS X Yosemite 10.10, OS X El Capitan 10.11, macOS Sierra 10.12, macOS High Sierra 10.13, macOS Mojave 10.14, macOS Catalina 10.15, and macOS Big Sur 11 guests.
-
-OpenGL acceleration is available in Mac OS X Tiger 10.4 up to macOS Big Sur 11 guests. Metal acceleration is available in macOS Mojave 10.14, macOS Catalina 10.15, and macOS Big Sur 11 guests. Contributions to expand app and game compatibility are welcome!
-
-To avoid potential account lockouts, signing into iCloud or an Apple Account is not supported. You can download apps from the web.
+- **Windows**: Windows 7 SP1 x64 with full WDDM 1.1 Aero Glass, `D3D9Ex`, `D3D10.0`/`10.1`, and `D3D11` GPU acceleration; Windows Vista (experimental).
+- **Intel macOS**: Mac OS X Tiger 10.4 through macOS Big Sur 11 (inherited from upstream Virtual Intel Mac, with OpenGL and Mojave–Big Sur Metal acceleration).
 
 ### Which versions of macOS do I need as the host?
 
-Virtual Intel Mac works on macOS 27 Golden Gate, macOS Tahoe 26, and macOS Sequoia 15 hosts.
+Virtual Aero Glass works on macOS Sequoia 15, macOS Tahoe 26, and macOS 27 Golden Gate on Apple silicon (with Universal support inherited from upstream).
 
-While the headline feature is to run Intel versions of macOS on Apple silicon with graphics acceleration, Virtual Intel Mac is actually a Universal app, meaning it works on both Apple silicon hosts and Intel hosts.
+### What kind of performance does Virtual Aero Glass offer?
 
-### What kind of performance does Virtual Intel Mac offer?
-
-On Apple silicon hosts, Virtual Intel Mac supports Hybrid Hypervisor for CPU workloads and hardware-accelerated graphics for GPU workloads. With the M4 chip, Virtual Intel Mac delivers roughly the same class of CPU performance as MacBook Pro (13-inch, Mid 2020) and GPU performance as MacBook Pro (16-inch, 2019) with Radeon Pro 5500M.
-
-On Intel hosts, Virtual Intel Mac runs with near-native CPU and GPU performance.
-
-### How long does it take to install macOS?
-
-Installing macOS generally takes about a few minutes after download.
+On Apple silicon hosts, Virtual Aero Glass uses Hybrid Hypervisor for CPU workloads (with `Accurate / Balanced / Fast` x87 modes, AVX/AVX2, and Hyper-V enlightenments) and Metal-backed DXMT/ANGLE for Windows D3D9–D3D11 workloads. See the Windows 7 3DMark, PCMark, and WEI 7.9 benchmarks below.
 
 ### What if I encounter crashes, bugs, or other issues?
 
-First, [update to the latest version of Virtual Intel Mac](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/releases), and temporarily uninstall tweaks such as [Ammonia](https://github.com/CoreBedtime/ammonia) which may generally cause compatibility issues with virtualization software.
+First, check the [Virtual Aero Glass Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases) page for updates, and temporarily uninstall third-party system tweaks such as [Ammonia](https://github.com/CoreBedtime/ammonia) that may interfere with virtualization software.
 
-If the issue remains, point [Codex](https://chatgpt.com/codex) or [Claude Code](https://claude.com/product/claude-code) at this repository, then ask it to diagnose live and fix the issue. Because many issues can be specific to the overall setup, or apps and games you'd like to run, this is usually the easiest way to fix issues. If you find a solution, please [open a pull request](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/pulls). Contributions are welcome!
-
-If you don't have access to frontier coding agents, [open a GitHub issue](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/issues?q=is%3Aissue) when you encounter a crash, bug, or other problem. Include clear reproduction steps, a screenshot or screen recording, and a diagnostics file from Virtual Intel Mac's in-app Settings > Export Diagnostics.
+If the issue remains, [open a GitHub issue](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/issues?q=is%3Aissue) or submit a pull request. Include clear reproduction steps, a screenshot or screen recording, and diagnostics exported from Settings > Export Diagnostics (or the VM's `State/session.log` / `State/com1.log`).
 
 ## Screenshots
 

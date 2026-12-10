@@ -2,7 +2,17 @@
 #import "VIMUpdateChecker.h"
 #import "VIMAlerts.h"
 
-static NSString * const VIMReleasePage = @"https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/releases";
+static NSString * const VIMDefaultUpdateRepository = @"HongyuS/VirtualAeroGlassOnAppleSilicon";
+static NSString *VIMUpdateRepository(void) {
+    NSString *configured = [NSBundle.mainBundle objectForInfoDictionaryKey:@"VIMUpdateRepository"];
+    return [configured isKindOfClass:NSString.class] && [configured length] ? configured : VIMDefaultUpdateRepository;
+}
+static NSURL *VIMUpdateReleasePageURL(void) {
+    return [NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases", VIMUpdateRepository()]];
+}
+static NSURL *VIMUpdateLatestAPIURL(void) {
+    return [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", VIMUpdateRepository()]];
+}
 @interface VIMUpdateChecker ()
 @property(nonatomic, readwrite, getter=isChecking) BOOL checking;
 @property(nonatomic) BOOL manualRequested;
@@ -32,7 +42,7 @@ static NSString * const VIMReleasePage = @"https://github.com/nfzerox/VirtualInt
     NSAlert *alert = [NSAlert new]; alert.messageText = title; alert.informativeText = detail;
     if (release) [alert addButtonWithTitle:VIMLocalized(@"updatechecker.view-release", @"View Releases")]; [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
     VIMPresentAlert(alert,nil,^(NSModalResponse response){
-        if(response==NSAlertFirstButtonReturn&&release)[NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:VIMReleasePage]];
+        if(response==NSAlertFirstButtonReturn&&release)[NSWorkspace.sharedWorkspace openURL:VIMUpdateReleasePageURL()];
     });
 }
 - (void)checkManually:(BOOL)manual {
@@ -47,12 +57,11 @@ static NSString * const VIMReleasePage = @"https://github.com/nfzerox/VirtualInt
     self.checking = YES; self.manualRequested = manual;
     [self publishResult:VIMLocalized(@"updatechecker.checking-for-updates", @"Checking for updates…")];
     [defaults setObject:NSDate.date forKey:@"VIMLastUpdateAttempt"];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:
-        @"https://api.github.com/repos/nfzerox/VirtualIntelMacOnAppleSilicon/releases/latest"]
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:VIMUpdateLatestAPIURL()
         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
     [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
     [request setValue:@"2026-03-10" forHTTPHeaderField:@"X-GitHub-Api-Version"];
-    [request setValue:@"VirtualIntelMac-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"VirtualAeroGlass-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
     [[[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:
         ^(NSData *data, NSURLResponse *response, NSError *error) {
         NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ?
@@ -86,11 +95,11 @@ static NSString * const VIMReleasePage = @"https://github.com/nfzerox/VirtualInt
                 if (!interactive && [[defaults stringForKey:@"VIMAnnouncedRelease"] isEqual:version]) return;
                 [defaults setObject:version forKey:@"VIMAnnouncedRelease"];
                 [self showTitle:VIMLocalized(@"updatechecker.a-new-version-is-available", @"A New Version Is Available") detail:[NSString stringWithFormat:
-                    VIMLocalized(@"updatechecker.virtual-intel-mac-is-available-you-re-using", @"Virtual Intel Mac %@ is available. You’re using %@."), version, current] release:YES];
+                    VIMLocalized(@"updatechecker.virtual-intel-mac-is-available-you-re-using", @"Virtual Aero Glass %@ is available. You’re using %@."), version, current] release:YES];
             } else {
                 [self publishResult:[NSString stringWithFormat:VIMLocalized(@"updatechecker.you-re-up-to-date", @"You’re up to date (%@)."),current]];
                 if(interactive)[self showTitle:VIMLocalized(@"updatechecker.you-re-up-to-date-2", @"You’re Up to Date") detail:[NSString stringWithFormat:
-                    VIMLocalized(@"updatechecker.you-re-using-virtual-intel-mac-no-newer-stable-release", @"You’re using Virtual Intel Mac %@."), current] release:YES];
+                    VIMLocalized(@"updatechecker.you-re-using-virtual-intel-mac-no-newer-stable-release", @"You’re using Virtual Aero Glass %@."), current] release:YES];
             }
         });
     }] resume];

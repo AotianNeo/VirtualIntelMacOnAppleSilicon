@@ -34,6 +34,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)setNetworkConnected:(BOOL)connected machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (void)enableGuestRemoteLogin:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (void)clipboardPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)sharedFoldersChangedForMachine:(VIMMachine *)machine;
 + (void)openGuestPreferences:(NSString *)pane machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (void)openHostConnection:(NSURL *)URL inMachine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (NSString *)statusForMachine:(VIMMachine *)machine;
@@ -70,6 +71,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)sendForceQuitKey:(id)sender;
 - (IBAction)toggleDeviceToolbar:(id)sender;
 - (IBAction)downloadApps:(id)sender;
+- (IBAction)installGuestTools:(id)sender;
 - (IBAction)chooseOpticalMedia:(id)sender;
 - (IBAction)ejectOpticalMedia:(id)sender;
 + (void)chooseOpticalMediaForMachine:(VIMMachine *)machine window:(NSWindow *)window;

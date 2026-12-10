@@ -6,7 +6,8 @@
 // use independent USB Bulk-Only devices, created only when used. Three extra
 // drives fit on either existing controller without a slow USB1 hub or a new
 // controller. El Capitan introduced the native USBHost xHCI driver used here;
-// keep older guests on the proven EHCI path.
+// keep older macOS and Windows guests (which ship in-box UHCI/EHCI, not xHCI)
+// on the EHCI usb.0 bus.
 static const NSUInteger VIMImageSlotCount=4;
 static inline BOOL VIMImageUsesUSB3(NSString *guest) {
     return [@[@"elcapitan",@"sierra",@"highsierra"] containsObject:guest]||VIMIsModernGuest(guest);

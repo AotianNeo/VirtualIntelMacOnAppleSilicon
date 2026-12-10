@@ -472,10 +472,9 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         BOOL appleSilicon=NO;
 #endif
         NSUInteger hostGiB=NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024*1024);
-        NSUInteger maxNewMemoryGiB=MAX((NSUInteger)1,MIN(VIMMaximumMemoryMiB(nil,appleSilicon)/1024,MIN((NSUInteger)64,hostGiB>1?hostGiB-1:1)));
+        NSUInteger maxNewMemoryGiB=MAX((NSUInteger)1,MIN(VIMMaximumMemoryMiB(nil,appleSilicon)/1024,hostGiB>1?hostGiB-1:1));
         self.memorySlider=[NSSlider sliderWithValue:MIN(4,(double)maxNewMemoryGiB) minValue:1 maxValue:maxNewMemoryGiB target:self action:@selector(memoryChanged:)];
-        self.memorySlider.numberOfTickMarks=(NSInteger)self.memorySlider.maxValue;
-        self.memorySlider.allowsTickMarkValuesOnly=YES;
+        if(maxNewMemoryGiB<=64){self.memorySlider.numberOfTickMarks=(NSInteger)self.memorySlider.maxValue;self.memorySlider.allowsTickMarkValuesOnly=YES;}
         [self.memorySlider.widthAnchor constraintEqualToConstant:140].active=YES;self.memorySlider.accessibilityLabel=VIMLocalized(@"creation.memory-in-gigabytes", @"Memory in gigabytes");
         self.memoryField.target=self;self.memoryField.action=@selector(memoryFieldChanged:);
         self.cpuSlider=[NSSlider sliderWithValue:self.cpuField.doubleValue minValue:1 maxValue:VIMMaximumProcessorCount(nil,appleSilicon) target:self action:@selector(cpuChanged:)];
@@ -1122,7 +1121,8 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
 - (void)systemChanged:(id)sender {
     NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
     BOOL classic=[VIMAutomaticSetup supportsGuest:guest];
-    self.advancedButton.hidden=NO;self.configurationStack.spacing=16;self.hardwareForm.rowSpacing=10;
+    self.advancedButton.hidden=VIMIsWindowsGuest(guest);self.configurationStack.spacing=16;self.hardwareForm.rowSpacing=10;
+    self.systemTitle.stringValue=VIMIsWindowsGuest(guest)?[NSString stringWithFormat:@"Configure %@",VIMSystemTitleForGuest(guest)]:VIMLocalized(@"creation.configure-your-mac", @"Configure Your Mac");
     self.configurationCenterY.constant=classic?-35:-25;[self automaticSetupChanged:nil];
     for(NSLayoutConstraint *constraint in self.configurationIcon.constraints)
         if(constraint.firstAttribute==NSLayoutAttributeHeight&&constraint.secondItem==nil)constraint.constant=classic?40:64;
@@ -1215,10 +1215,22 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     return [scanner scanInteger:&value]&&scanner.isAtEnd&&value>=minimum&&value<=maximum;
 }
 - (void)createWindowsMachineWithGuest:(NSString *)guest installerISO:(NSURL *)installerISO {
+    if(![self.window makeFirstResponder:nil])return;
     NSString *name=[self.nameField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *recipient=name.length?name:@"this virtual machine";
+    NSInteger maxCores=self.cpuSlider.maxValue,maxMemory=self.memorySlider.maxValue;
+    if(![self wholeNumber:self.cpuField minimum:1 maximum:maxCores]) {
+        [self presentCreationTitle:VIMLocalized(@"creation.enter-a-valid-number-of-cores", @"Enter a valid number of cores") detail:[NSString stringWithFormat:@"You can assign between 1 and %ld cores to %@.",(long)maxCores,recipient]];return;
+    }
+    if(![self wholeNumber:self.memoryField minimum:1 maximum:maxMemory]) {
+        [self presentCreationTitle:VIMLocalized(@"creation.enter-a-valid-amount-of-memory", @"Enter a valid amount of memory") detail:[NSString stringWithFormat:@"You can assign between 1 and %ld GB of memory to %@. Leave memory available for macOS and graphics processing.",(long)maxMemory,recipient]];return;
+    }
+    if((uint64_t)self.memoryField.integerValue*1024*1024*1024>=NSProcessInfo.processInfo.physicalMemory) {
+        [self presentCreationTitle:@"Your virtual machine couldn’t be set up" detail:@"Leave memory available for this Mac. Allocating all of your host’s memory can make both systems unresponsive. Choose a smaller amount."];return;
+    }
     NSScanner *scanner=[NSScanner scannerWithString:self.diskField.stringValue];long long size=0;
     if(!name.length||![scanner scanLongLong:&size]||!scanner.isAtEnd||size<20||size>2048) {
-        [self presentCreationError:@"Enter a valid name and a disk size from 20 to 2048 GB."];return;
+        [self presentCreationTitle:@"Your virtual machine couldn’t be set up" detail:@"Enter a valid name and a disk size from 20 to 2048 GB."];return;
     }
     NSURL *runtime=[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Runtime"];
     NSURL *image=[runtime URLByAppendingPathComponent:@"bin/qemu-img"];
@@ -1229,10 +1241,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         image=[NSFileManager.defaultManager isExecutableFileAtPath:armImage.path]?armImage:[source URLByAppendingPathComponent:@"Build/qemu/build-arm64-pvg/qemu-img"];
     }
     if(![NSFileManager.defaultManager isExecutableFileAtPath:image.path]) {
-        [self presentCreationError:[NSString stringWithFormat:@"Missing qemu-img runtime tool: %@",image.path]];return;
+        [self presentCreationTitle:@"Your virtual machine couldn’t be set up" detail:[NSString stringWithFormat:@"Missing qemu-img runtime tool: %@",image.path]];return;
     }
-    NSUInteger cores=(NSUInteger)MAX(1,MIN(8,self.cpuField.integerValue?:4));
-    NSUInteger memoryMiB=(NSUInteger)MAX(1024,(self.memoryField.integerValue?:4)*1024);
+    NSUInteger cores=(NSUInteger)self.cpuField.integerValue;
+    NSUInteger memoryMiB=(NSUInteger)self.memoryField.integerValue*1024;
     NSURL *library=VIMLibraryLocation.currentURL;
     self.creating=YES;self.createButton.enabled=self.chooseButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=NO;
     self.status.stringValue=@"Creating virtual disk…";
@@ -1244,11 +1256,11 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self.creating=NO;self.createButton.enabled=self.chooseButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=YES;
             [self.progress stopAnimation:nil];
-            if(!machine){[self presentCreationError:error.localizedDescription?:@"Could not create this Windows virtual machine."];return;}
+            if(!machine){[self presentCreationTitle:@"Your virtual machine couldn’t be set up" detail:error.localizedDescription?:@"Could not create this Windows virtual machine."];return;}
             [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
             NSError *launchError=nil;
             if([VIMSession openMachine:machine error:&launchError])[self close];
-            else [self presentCreationError:[NSString stringWithFormat:@"The virtual machine was created but could not start: %@",launchError.localizedDescription]];
+            else [self presentCreationTitle:@"Your virtual machine couldn’t be set up" detail:[NSString stringWithFormat:@"The virtual machine was created but could not start: %@",launchError.localizedDescription]];
         });
     });
 }

@@ -101,10 +101,10 @@ void VIMCheckRosettaForHostInstaller(void (^completion)(BOOL,NSError *)) {
 }
 void VIMPresentHostUpdateRequiredAlert(NSString *notice,NSWindow *window) {
     NSAlert *alert=[NSAlert new];alert.messageText=notice;
-    alert.informativeText=VIMLocalized(@"app.check-the-virtual-intel-mac-releases-page-for-a-version", @"Check the Virtual Intel Mac releases page for a version compatible with this Mac.");
+    alert.informativeText=VIMLocalized(@"app.check-the-virtual-intel-mac-releases-page-for-a-version", @"Check the Virtual Aero Glass releases page for a version compatible with this Mac.");
     [alert addButtonWithTitle:VIMLocalized(@"app.check-for-updates", @"Check for Updates")];[alert addButtonWithTitle:VIMLocalized(@"app.not-now", @"Not Now")];
     VIMPresentAlert(alert,window,^(NSModalResponse response){
-        if(response==NSAlertFirstButtonReturn)[NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/releases"]];
+        if(response==NSAlertFirstButtonReturn)[NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases"]];
     });
 }
 static void PresentRosettaRequiredAlert(NSWindow *window,NSString *title,NSString *detail) {

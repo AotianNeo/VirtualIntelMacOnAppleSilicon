@@ -286,11 +286,11 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     });
 }
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
-    return self.machine.windowsGuest?@[@"General",@"Hardware",NSToolbarFlexibleSpaceItemIdentifier]:@[@"General",@"Hardware",@"Sharing",NSToolbarFlexibleSpaceItemIdentifier];
+    return @[@"General",@"Hardware",@"Sharing",NSToolbarFlexibleSpaceItemIdentifier];
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {return [self toolbarDefaultItemIdentifiers:toolbar];}
 - (NSArray *)toolbarSelectableItemIdentifiers:(NSToolbar *)toolbar {
-    return self.machine.windowsGuest?@[@"General",@"Hardware"]:@[@"General",@"Hardware",@"Sharing"];
+    return @[@"General",@"Hardware",@"Sharing"];
 }
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSString *)identifier willBeInsertedIntoToolbar:(BOOL)insert {
     NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];item.label=VIMLocalizedLabel(identifier);
@@ -793,7 +793,44 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(!shared)[views addObject:VIMText(VIMLocalized(@"settings.connect-directly-using-the-address-above-service-access-is-controlled", @"Connect directly using the address above. Service access is controlled by Sharing and Firewall settings inside the virtual Mac; local port forwarding is not used."),NO)];
     return VIMColumn(views);
 }
+- (NSView *)windowsFileSharingPane {
+    NSArray<NSDictionary *> *sharedFolders=[self.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?self.machine.editableConfiguration[@"SharedFolders"]:@[];
+    NSMutableArray *views=[NSMutableArray new];
+    [views addObject:VIMText(VIMLocalized(@"settings.zero-config-shared-folders", @"Shared Folders"),YES)];
+    [views addObject:VIMText(VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."),NO)];
+    for(NSUInteger idx=0;idx<sharedFolders.count;idx++) {
+        NSDictionary *entry=sharedFolders[idx];
+        NSString *name=entry[@"Name"]?:VIMLocalized(@"settings.folder", @"Folder");
+        NSString *path=entry[@"Path"]?:@"";
+        BOOL ro=[entry[@"ReadOnly"] boolValue];
+        NSTextField *nameLabel=VIMText([NSString stringWithFormat:@"%@ (%@)",name,path.stringByAbbreviatingWithTildeInPath],NO);
+        nameLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;nameLabel.maximumNumberOfLines=1;nameLabel.toolTip=path;
+        NSButton *roCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.read-only", @"Read-Only") target:self action:@selector(toggleSharedFolderReadOnly:)];
+        roCheck.state=ro?NSControlStateValueOn:NSControlStateValueOff;roCheck.tag=(NSInteger)idx;
+        NSButton *removeBtn=[self button:VIMLocalized(@"ui.remove", @"Remove") action:@selector(removeSharedFolder:)];
+        removeBtn.tag=(NSInteger)idx;
+        NSStackView *row=[NSStackView stackViewWithViews:@[nameLabel,roCheck,removeBtn]];
+        row.spacing=8;row.alignment=NSLayoutAttributeCenterY;
+        [views addObject:row];
+    }
+    NSButton *addBtn=[self button:VIMLocalized(@"settings.add-shared-folder", @"Add Shared Folder…") action:@selector(addSharedFolder:)];
+    [views addObject:addBtn];
+    return VIMColumn(views);
+}
 - (NSView *)sharing {
+    if(self.machine.windowsGuest) {
+        if(self.hardwareIndex==1) {
+            NSView *pane=[NSView new];NSButton *enabled=[self toggle:@"ClipboardEnabled" title:VIMLocalized(@"settings.share-clipboard-text-and-images-with-this-mac", @"Share clipboard (text and images) with this Mac")];
+            enabled.translatesAutoresizingMaskIntoConstraints=NO;[pane addSubview:enabled];
+            [NSLayoutConstraint activateConstraints:@[[enabled.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor constant:24],
+                [enabled.centerYAnchor constraintEqualToAnchor:pane.centerYAnchor],
+                [enabled.trailingAnchor constraintLessThanOrEqualToAnchor:pane.trailingAnchor constant:-20]]];
+            NSTabView *tabs=[NSTabView new];tabs.tabViewType=NSTopTabsBezelBorder;
+            NSTabViewItem *item=[[NSTabViewItem alloc] initWithIdentifier:@"guest"];
+            item.label=VIMLocalized(@"settings.windows-guest", @"Windows");item.view=pane;[tabs addTabViewItem:item];return VIMStyledConfigurationTabs(tabs);
+        }
+        return VIMSharingScrollPane([self windowsFileSharingPane]);
+    }
     if(self.hardwareIndex==2) {
         NSView *pane=[NSView new];NSButton *enabled=[self toggle:@"ClipboardEnabled" title:VIMLocalized(@"settings.share-copied-text-with-this-mac", @"Share copied text with this Mac")];
         enabled.translatesAutoresizingMaskIntoConstraints=NO;[pane addSubview:enabled];
@@ -1045,7 +1082,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // intrinsic menu width and shrinks on the next AppKit layout pass.
     [content layoutSubtreeIfNeeded];
 }
-- (NSArray *)categories {return [self.section isEqual:@"Hardware"]?@[@"CPU & Memory",@"Graphics",@"Mouse & Keyboard",@"Network",@"Sound",@"Hard Disk",@"CD/DVD"]:@[@"File Sharing",@"Remote Login",@"Clipboard"];}
+- (NSArray *)categories {return [self.section isEqual:@"Hardware"]?@[@"CPU & Memory",@"Graphics",@"Mouse & Keyboard",@"Network",@"Sound",@"Hard Disk",@"CD/DVD"]:(self.machine.windowsGuest?@[@"File Sharing",@"Clipboard"]:@[@"File Sharing",@"Remote Login",@"Clipboard"]);}
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {return [(VIMConfigurationSidebar *)tableView categories].count;}
 - (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
     NSArray *categories=[(VIMConfigurationSidebar *)tableView categories];
@@ -1242,6 +1279,49 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)openSharing:(id)sender {[NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preferences.sharing"]];}
 - (void)microphone:(id)sender {
     [VIMMachineSettings requestMicrophoneAccessFromWindow:self.window];
+}
+- (void)addSharedFolder:(id)sender {
+    NSOpenPanel *panel=[NSOpenPanel openPanel];
+    panel.canChooseFiles=NO;panel.canChooseDirectories=YES;panel.allowsMultipleSelection=NO;
+    panel.prompt=VIMLocalized(@"settings.share-folder-prompt", @"Share Folder");
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
+        if(response!=NSModalResponseOK||!panel.URL.path.length)return;
+        NSString *path=panel.URL.path;
+        NSString *baseName=panel.URL.lastPathComponent.length?panel.URL.lastPathComponent:@"Shared";
+        NSMutableArray *existing=[([self.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?self.machine.editableConfiguration[@"SharedFolders"]:@[]) mutableCopy];
+        for(NSDictionary *entry in existing)if([entry[@"Path"] isEqualToString:path])return;
+        NSString *name=baseName;NSUInteger suffix=2;
+        while(YES) {
+            BOOL collision=NO;
+            for(NSDictionary *entry in existing)if([entry[@"Name"] isEqualToString:name]){collision=YES;break;}
+            if(!collision)break;
+            name=[NSString stringWithFormat:@"%@ %lu",baseName,(unsigned long)suffix++];
+        }
+        [existing addObject:@{@"Name":name,@"Path":path,@"ReadOnly":@NO}];
+        if([self commitSettings:@{@"SharedFolders":[existing copy]}]) {
+            [VIMSession sharedFoldersChangedForMachine:self.machine];
+            [self render];
+        }
+    }];
+}
+- (void)toggleSharedFolderReadOnly:(NSButton *)sender {
+    NSMutableArray *existing=[([self.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?self.machine.editableConfiguration[@"SharedFolders"]:@[]) mutableCopy];
+    if(sender.tag<0||sender.tag>=(NSInteger)existing.count)return;
+    NSMutableDictionary *entry=[existing[(NSUInteger)sender.tag] mutableCopy];
+    entry[@"ReadOnly"]=@(sender.state==NSControlStateValueOn);
+    existing[(NSUInteger)sender.tag]=[entry copy];
+    if([self commitSettings:@{@"SharedFolders":[existing copy]}]) {
+        [VIMSession sharedFoldersChangedForMachine:self.machine];
+    }
+}
+- (void)removeSharedFolder:(NSButton *)sender {
+    NSMutableArray *existing=[([self.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?self.machine.editableConfiguration[@"SharedFolders"]:@[]) mutableCopy];
+    if(sender.tag<0||sender.tag>=(NSInteger)existing.count)return;
+    [existing removeObjectAtIndex:(NSUInteger)sender.tag];
+    if([self commitSettings:@{@"SharedFolders":[existing copy]}]) {
+        [VIMSession sharedFoldersChangedForMachine:self.machine];
+        [self render];
+    }
 }
 @end
 

@@ -185,7 +185,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     self.scroll=scroll;scroll.hasVerticalScroller=YES;scroll.autohidesScrollers=YES;scroll.borderType=NSNoBorder;
     scroll.contentInsets=NSEdgeInsetsMake(0,0,0,0);scroll.automaticallyAdjustsContentInsets=NO;
     self.table=[VIMLibraryTable new];self.table.headerView=nil;self.table.style=NSTableViewStylePlain;
-    self.table.accessibilityLabel=VIMLocalized(@"library.virtual-macs", @"Virtual Macs");
+    self.table.accessibilityLabel=VIMLocalized(@"library.virtual-macs", @"Virtual Machines");
     [self.table registerForDraggedTypes:@[VIMLibraryDragType,NSPasteboardTypeFileURL]];
     [self.table setDraggingSourceOperationMask:NSDragOperationMove forLocal:YES];
     self.table.rowHeight=self.compact?63:126;self.table.intercellSpacing=NSZeroSize;
@@ -203,15 +203,15 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     [self.view addSubview:self.notice];
     self.pendingSetup=[NSButton buttonWithTitle:VIMLocalized(@"library.show-setup", @"Show Setup") target:self action:@selector(newMac:)];
     self.pendingSetup.translatesAutoresizingMaskIntoConstraints=NO;self.pendingSetup.hidden=YES;[self.view addSubview:self.pendingSetup];
-    self.emptyTitle=[NSTextField labelWithString:VIMLocalized(@"library.create-your-first-mac", @"Create your first Mac")];
+    self.emptyTitle=[NSTextField labelWithString:VIMLocalized(@"library.create-your-first-mac", @"Create your first virtual machine")];
     self.emptyTitle.font=[NSFont systemFontOfSize:22 weight:NSFontWeightSemibold];
-    self.emptyDetail=[NSTextField wrappingLabelWithString:VIMLocalized(@"library.run-macos-mojave-catalina-or-big-sur-in-its-own", @"Run macOS Mojave, Catalina, or Big Sur in its own window.")];
+    self.emptyDetail=[NSTextField wrappingLabelWithString:VIMLocalized(@"library.run-macos-mojave-catalina-or-big-sur-in-its-own", @"Run Windows 7, Windows Vista, or Intel macOS in its own window.")];
     self.emptyDetail.alignment=NSTextAlignmentCenter;self.emptyDetail.textColor=NSColor.secondaryLabelColor;
     NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"desktopcomputer" accessibilityDescription:nil]];
     [icon.heightAnchor constraintEqualToConstant:48].active=YES;
     self.emptyState=[NSStackView stackViewWithViews:@[icon,self.emptyTitle,self.emptyDetail,
-        [NSButton buttonWithTitle:VIMLocalized(@"library.new-mac", @"New Mac…") target:self action:@selector(newMac:)],
-        [NSButton buttonWithTitle:VIMLocalized(@"library.open-existing-mac", @"Open Existing Mac…") target:self action:@selector(openExistingMac:)]]];
+        [NSButton buttonWithTitle:VIMLocalized(@"library.new-mac", @"New Virtual Machine…") target:self action:@selector(newMac:)],
+        [NSButton buttonWithTitle:VIMLocalized(@"library.open-existing-mac", @"Open Existing Virtual Machine…") target:self action:@selector(openExistingMac:)]]];
     self.emptyState.orientation=NSUserInterfaceLayoutOrientationVertical;
     self.emptyState.alignment=NSLayoutAttributeCenterX;self.emptyState.spacing=16;
     self.emptyState.translatesAutoresizingMaskIntoConstraints=NO;[self.view addSubview:self.emptyState];
@@ -253,8 +253,8 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSString *)identifier willBeInsertedIntoToolbar:(BOOL)insert {
     NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
     if([identifier isEqual:@"new"]) {
-        item.label=VIMLocalized(@"library.new-mac-2", @"New Mac");item.toolTip=VIMLocalized(@"library.new-mac-2", @"New Mac");
-        item.image=[NSImage imageWithSystemSymbolName:@"plus" accessibilityDescription:VIMLocalized(@"library.new-mac-2", @"New Mac")];
+        item.label=VIMLocalized(@"library.new-mac-2", @"New Virtual Machine");item.toolTip=VIMLocalized(@"library.new-mac-2", @"New Virtual Machine");
+        item.image=[NSImage imageWithSystemSymbolName:@"plus" accessibilityDescription:VIMLocalized(@"library.new-mac-2", @"New Virtual Machine")];
         item.target=self;item.action=@selector(newMac:);
         if(@available(macOS 26.0,*)){}else item.view=VIMToolbarButton(item.image,item.label,item.target,item.action);
     } else if([identifier isEqual:@"density"]) {
@@ -491,7 +491,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
                 (unavailable?[NSString stringWithFormat:VIMLocalized(@"library.lu-mac-packages-need-attention-check-their-files-in-finder", @"%lu Mac packages need attention. Check their files in Finder."),(unsigned long)unavailable]:@""));
             NSDictionary *job=[NSUserDefaults.standardUserDefaults dictionaryForKey:@"VIMCreationJob"];
             self.pendingSetup.hidden=YES;
-            if(job&&!primaryError)self.notice.stringValue=[NSString stringWithFormat:VIMLocalized(@"library.setup-in-progress", @"Setup in progress: %@"),job[@"Name"]?:VIMLocalized(@"library.new-mac-2", @"New Mac")];
+            if(job&&!primaryError)self.notice.stringValue=[NSString stringWithFormat:VIMLocalized(@"library.setup-in-progress", @"Setup in progress: %@"),job[@"Name"]?:VIMLocalized(@"library.new-mac-2", @"New Virtual Machine")];
             if(allOffline&&!self.machines.count) {
                 self.emptyTitle.stringValue=VIMLocalized(@"library.your-library-is-unavailable", @"Your library is unavailable");
                 self.emptyDetail.stringValue=VIMLocalized(@"library.reconnect-its-drive-to-see-your-macs-your-library-location", @"Reconnect its drive to see your Macs. Your library location is saved in Settings.");
@@ -531,8 +531,8 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     NSUInteger index=[self.visibleMachines indexOfObjectPassingTest:^BOOL(VIMMachine *machine,NSUInteger idx,BOOL *stop){return [machine.URL isEqual:selection];}];
     if(index!=NSNotFound)[self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:index] byExtendingSelection:NO];
     self.emptyState.hidden=self.visibleMachines.count!=0;
-    self.emptyTitle.stringValue=query.length?VIMLocalized(@"library.no-matching-macs", @"No matching Macs"):VIMLocalized(@"library.create-your-first-mac", @"Create your first Mac");
-    self.emptyDetail.stringValue=query.length?VIMLocalized(@"library.try-a-different-name", @"Try a different name."):VIMLocalized(@"library.run-macos-mojave-catalina-or-big-sur-in-its-own", @"Run macOS Mojave, Catalina, or Big Sur in its own window.");
+    self.emptyTitle.stringValue=query.length?VIMLocalized(@"library.no-matching-macs", @"No matching Macs"):VIMLocalized(@"library.create-your-first-mac", @"Create your first virtual machine");
+    self.emptyDetail.stringValue=query.length?VIMLocalized(@"library.try-a-different-name", @"Try a different name."):VIMLocalized(@"library.run-macos-mojave-catalina-or-big-sur-in-its-own", @"Run Windows 7, Windows Vista, or Intel macOS in its own window.");
     self.emptyState.hidden=YES;[self sizeLibraryWindow];
     [self.view layoutSubtreeIfNeeded];
     CGFloat maxTop=MAX(0,self.visibleMachines.count*self.table.rowHeight-NSHeight(self.scroll.contentView.bounds));

@@ -178,9 +178,21 @@
         if(@available(macOS 27.0,*))item.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif
     }
-    [actions addItem:NSMenuItem.separatorItem];
-    NSMenuItem *apps=[self add:VIMLocalized(@"menu.download-apps", @"Download Apps…") action:@selector(downloadApps:) key:@"" to:actions target:session];
-    apps.image=VIMAppsSymbolImage();apps.enabled=session!=nil;
+    if(session&&!session.windowsGuest) {
+        [actions addItem:NSMenuItem.separatorItem];
+        NSMenuItem *apps=[self add:VIMLocalized(@"menu.download-apps", @"Download Apps…") action:@selector(downloadApps:) key:@"" to:actions target:session];
+        apps.image=VIMAppsSymbolImage();apps.enabled=YES;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+        if(@available(macOS 27.0,*))apps.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
+#endif
+    } else if(session&&session.windowsGuest) {
+        [actions addItem:NSMenuItem.separatorItem];
+        NSMenuItem *tools=[self add:VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…") action:@selector(installGuestTools:) key:@"" to:actions target:session];
+        tools.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];tools.enabled=YES;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+        if(@available(macOS 27.0,*))tools.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
+#endif
+    }
     [actions addItem:NSMenuItem.separatorItem];
     NSMenuItem *snapshots=nil;
     if(VIMSnapshotsEnabled()) {
@@ -189,17 +201,19 @@
     }
     NSMenuItem *configure=[self add:VIMLocalized(@"library.configure", @"Configure…") action:@selector(configureMachine:) key:@"" to:actions target:session];configure.image=[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];configure.enabled=session!=nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
-    if(@available(macOS 27.0,*)){configure.preferredImageVisibility=NSMenuItemImageVisibilityVisible;snapshots.preferredImageVisibility=NSMenuItemImageVisibilityVisible;apps.preferredImageVisibility=NSMenuItemImageVisibilityVisible;}
+    if(@available(macOS 27.0,*)){configure.preferredImageVisibility=NSMenuItemImageVisibilityVisible;snapshots.preferredImageVisibility=NSMenuItemImageVisibilityVisible;}
 #endif
     for(NSString *name in @[@"Network",@"Sound Output",@"Microphone",@"CD/DVD",@"USB",@"Sharing",@"Keyboard"]) {
+        if([name isEqual:@"Sharing"]&&!session)continue;
         NSMenuItem *item=[devices addItemWithTitle:VIMLocalizedLabel(name) action:nil keyEquivalent:@""];
         if(!session) {
             item.enabled=NO;item.submenu=[NSMenu new];item.submenu.autoenablesItems=NO;
-            NSMenuItem *placeholder=[item.submenu addItemWithTitle:VIMLocalized(@"menu.no-virtual-mac-selected", @"No Virtual Mac Selected") action:nil keyEquivalent:@""];placeholder.enabled=NO;
+            NSMenuItem *placeholder=[item.submenu addItemWithTitle:VIMLocalized(@"menu.no-virtual-mac-selected", @"No Virtual Machine Selected") action:nil keyEquivalent:@""];placeholder.enabled=NO;
             continue;
         }
         if(![name isEqual:@"Sharing"]){item.submenu=[session deviceMenuForKind:name];continue;}
-        item.submenu=[NSMenu new];[self add:VIMLocalized(@"menu.file-sharing", @"File Sharing…") action:@selector(showSharingSettings:) key:@"" to:item.submenu target:session];[self add:VIMLocalized(@"menu.remote-login", @"Remote Login…") action:@selector(showSSHSettings:) key:@"" to:item.submenu target:session];
+        item.submenu=[NSMenu new];[self add:VIMLocalized(@"menu.file-sharing", @"File Sharing…") action:@selector(showSharingSettings:) key:@"" to:item.submenu target:session];
+        if(!session.windowsGuest)[self add:VIMLocalized(@"menu.remote-login", @"Remote Login…") action:@selector(showSSHSettings:) key:@"" to:item.submenu target:session];
     }
 }
 - (void)menuNeedsUpdate:(NSMenu *)menu {

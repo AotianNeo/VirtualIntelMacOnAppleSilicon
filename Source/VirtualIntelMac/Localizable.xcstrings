@@ -140,7 +140,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请前往Virtual Aero Glass 发布页面，查找兼容此Mac的版本。"
+            "value" : "请前往Virtual Aero Glass发布页面，查找兼容此Mac的版本。"
           }
         }
       }
@@ -357,6 +357,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "保留准备完成的安装器应用和磁盘映像，以便用于其他虚拟机。准备过程中的临时文件始终会被清理。如果关闭此选项，安装映像将在操作系统安装完成且图形加速验证通过后移除。"
+          }
+        }
+      }
+    },
+    "app.name" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟机"
           }
         }
       }
@@ -771,6 +788,57 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "虚拟机仍在关机"
+          }
+        }
+      }
+    },
+    "appdelegate.developers" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Developers: %@, %@, %@, %@, %@, and %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开发者：%@、%@、%@、%@、%@和%@"
+          }
+        }
+      }
+    },
+    "appdelegate.gpu-acceleration-and-app-ui-by-nfzerox-hybrid-hypervisor" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU Acceleration and App UI by nfzerox\nHybrid Hypervisor by Sam Henri Gold\n%@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU加速和应用界面由nfzerox开发\n融合式硬件加速虚拟化由Sam Henri Gold开发\n%@"
+          }
+        }
+      }
+    },
+    "appdelegate.use-slower-guest-side-installation-for-troubleshooting" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use slower guest-side installation for troubleshooting"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用较慢的客户机安装方式进行故障排查"
           }
         }
       }
@@ -1423,6 +1491,23 @@
         }
       }
     },
+    "common.off" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关"
+          }
+        }
+      }
+    },
     "common.ok" : {
       "comment" : "AppDelegate.m: OK",
       "extractionState" : "manual",
@@ -1437,6 +1522,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "好"
+          }
+        }
+      }
+    },
+    "common.on" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "On"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开"
           }
         }
       }
@@ -2359,6 +2461,23 @@
         }
       }
     },
+    "creation.ios-and-ipados" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS and iPadOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS和iPadOS"
+          }
+        }
+      }
+    },
     "creation.label.memory" : {
       "comment" : "Label in the new virtual Mac configuration form.",
       "extractionState" : "manual",
@@ -2553,6 +2672,24 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "打开网站"
+          }
+        }
+      }
+    },
+    "creation.or" : {
+      "comment" : "Connects two linked application names in the alternatives popover.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : " or "
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "或"
           }
         }
       }
@@ -3367,6 +3504,24 @@
         }
       }
     },
+    "discimage.close-other-apps-using-this-image" : {
+      "comment" : "VIMDiscImage.m: Close other apps using this image. If the image is mounted on this Mac, eject it, then try again.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Close other apps using this image. If the image is mounted on this Mac, eject it, then try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请关闭正在使用此映像的其他应用。如果映像已挂载到此Mac，请先推出映像，然后重试。"
+          }
+        }
+      }
+    },
     "discimage.couldn-t-be-connected" : {
       "comment" : "VIMDiscImage.m: “%@” couldn’t be connected",
       "extractionState" : "manual",
@@ -3399,24 +3554,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "“%@”是%@。请选择ISO、CDR、Toast或未加密的DMG映像。原文件未被更改。"
-          }
-        }
-      }
-    },
-    "discimage.close-other-apps-using-this-image" : {
-      "comment" : "VIMDiscImage.m: Close other apps using this image. If the image is mounted on this Mac, eject it, then try again.",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Close other apps using this image. If the image is mounted on this Mac, eject it, then try again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请关闭正在使用此映像的其他应用。如果映像已挂载到此Mac，请先推出映像，然后重试。"
           }
         }
       }
@@ -6589,6 +6726,346 @@
         }
       }
     },
+    "guestsetup.close" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Close"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
+          }
+        }
+      }
+    },
+    "guestsetup.couldn-t-send-your-choice" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn’t Send Your Choice"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法发送你的选择"
+          }
+        }
+      }
+    },
+    "guestsetup.finishing-installation" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finishing installation…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在完成安装…"
+          }
+        }
+      }
+    },
+    "guestsetup.finishing-setup" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finishing Setup"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在完成设置"
+          }
+        }
+      }
+    },
+    "guestsetup.installing-graphics-and-guest-support" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing graphics and guest support…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装图形和客户机支持…"
+          }
+        }
+      }
+    },
+    "guestsetup.keep-this-window-and-your-virtual-mac-open-until" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep this window and your virtual Mac open until setup finishes. Interrupting installation could leave macOS unable to start."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请保持此窗口和虚拟机打开，直到设置完成。中断安装可能导致macOS无法启动。"
+          }
+        }
+      }
+    },
+    "guestsetup.postpone" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Postpone"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推迟"
+          }
+        }
+      }
+    },
+    "guestsetup.preparing-your-virtual-mac" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing your virtual Mac…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备你的虚拟机…"
+          }
+        }
+      }
+    },
+    "guestsetup.restart-to-finish-setup" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart to Finish Setup"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新启动以完成设置"
+          }
+        }
+      }
+    },
+    "guestsetup.restoring-the-original-system-files-keep-this-mac-running" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restoring the original system files. Keep this Mac running…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在恢复原始系统文件。请保持此Mac运行…"
+          }
+        }
+      }
+    },
+    "guestsetup.setup-is-ready" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Setup Is Ready"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置已就绪"
+          }
+        }
+      }
+    },
+    "guestsetup.setup-is-still-in-progress" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Setup Is Still in Progress"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置仍在进行中"
+          }
+        }
+      }
+    },
+    "guestsetup.setup-may-take-up-to-30-minutes-keep-this" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Setup may take up to 30 minutes. Keep this Mac running."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置可能需要长达30分钟。请保持此Mac运行。"
+          }
+        }
+      }
+    },
+    "guestsetup.setup-needs-attention" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Setup Needs Attention"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置需要处理"
+          }
+        }
+      }
+    },
+    "guestsetup.try-again-or-use-restart-in-the-virtual-intel" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Try again, or use Restart in the Virtual Aero Glass app."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请重试，或在Virtual Aero Glass 应用中选择“重新启动”。"
+          }
+        }
+      }
+    },
+    "guestsetup.updating-macos-boot-caches-this-may-take-several-minutes" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Updating macOS boot caches. This may take several minutes…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在更新macOS启动缓存。这可能需要几分钟…"
+          }
+        }
+      }
+    },
+    "guestsetup.virtual-intel-mac-setup" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass Setup"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟机设置"
+          }
+        }
+      }
+    },
+    "guestsetup.waiting-for-setup-status" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting for setup status…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在等待设置状态…"
+          }
+        }
+      }
+    },
+    "guestsetup.you-can-close-this-window" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You can close this window."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你可以关闭此窗口。"
+          }
+        }
+      }
+    },
+    "guestsetup.your-virtual-mac-will-restart-in-ld-02ld-save" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your virtual Mac will restart in %ld:%02ld. Save any open work."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的虚拟机将在%ld:%02ld后重新启动。请存储所有打开的工作。"
+          }
+        }
+      }
+    },
     "hostsupport.install-rosetta" : {
       "comment" : "VIMHostSupport.m: Install Rosetta…",
       "extractionState" : "manual",
@@ -9074,13 +9551,13 @@
       }
     },
     "library.create-your-first-mac" : {
-      "comment" : "VIMLibraryViewController.m: Create your first Mac",
+      "comment" : "VIMLibraryViewController.m: Create your first virtual machine",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Create your first Mac"
+            "value" : "Create your first virtual machine"
           }
         },
         "zh-Hans" : {
@@ -9254,13 +9731,13 @@
       }
     },
     "library.new-mac" : {
-      "comment" : "VIMLibraryViewController.m: New Mac…",
+      "comment" : "VIMLibraryViewController.m: New Virtual Machine…",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "New Mac…"
+            "value" : "New Virtual Machine…"
           }
         },
         "zh-Hans" : {
@@ -9272,13 +9749,13 @@
       }
     },
     "library.new-mac-2" : {
-      "comment" : "VIMLibraryViewController.m: New Mac",
+      "comment" : "VIMLibraryViewController.m: New Virtual Machine",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "New Mac"
+            "value" : "New Virtual Machine"
           }
         },
         "zh-Hans" : {
@@ -9308,13 +9785,13 @@
       }
     },
     "library.open-existing-mac" : {
-      "comment" : "VIMLibraryViewController.m: Open Existing Mac…",
+      "comment" : "VIMLibraryViewController.m: Open Existing Virtual Machine…",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open Existing Mac…"
+            "value" : "Open Existing Virtual Machine…"
           }
         },
         "zh-Hans" : {
@@ -9470,19 +9947,19 @@
       }
     },
     "library.run-macos-mojave-catalina-or-big-sur-in-its-own" : {
-      "comment" : "VIMLibraryViewController.m: Run macOS Mojave, Catalina, or Big Sur in its own window.",
+      "comment" : "VIMLibraryViewController.m: Run Windows 7, Windows Vista, or Intel macOS in its own window.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Run macOS Mojave, Catalina, or Big Sur in its own window."
+            "value" : "Run Windows 7, Windows Vista, or Intel macOS in its own window."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在独立窗口中运行macOS Mojave、Catalina或Big Sur。"
+            "value" : "在独立窗口中运行Windows 7、Windows Vista或Intel macOS。"
           }
         }
       }
@@ -10027,6 +10504,23 @@
         }
       }
     },
+    "menu.auto-fit-window-resolution" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto-Fit Window Resolution"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动适应窗口分辨率"
+          }
+        }
+      }
+    },
     "menu.close-window" : {
       "comment" : "VIMMenuController.m: Close Window",
       "extractionState" : "manual",
@@ -10243,6 +10737,23 @@
         }
       }
     },
+    "menu.install-guest-tools" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install Guest Tools…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装客户机工具…"
+          }
+        }
+      }
+    },
     "menu.library" : {
       "comment" : "VIMMenuController.m: Library",
       "extractionState" : "manual",
@@ -10280,13 +10791,13 @@
       }
     },
     "menu.no-virtual-mac-selected" : {
-      "comment" : "VIMMenuController.m: No Virtual Mac Selected",
+      "comment" : "VIMMenuController.m: No Virtual Machine Selected",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No Virtual Mac Selected"
+            "value" : "No Virtual Machine Selected"
           }
         },
         "zh-Hans" : {
@@ -10333,6 +10844,40 @@
         }
       }
     },
+    "menu.refresh-rate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh Rate"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刷新率"
+          }
+        }
+      }
+    },
+    "menu.refresh-rate.auto" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatic (%lu Hz)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动（%lu Hz）"
+          }
+        }
+      }
+    },
     "menu.remote-login" : {
       "comment" : "VIMMenuController.m: Remote Login…",
       "extractionState" : "manual",
@@ -10365,6 +10910,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "重置…"
+          }
+        }
+      }
+    },
+    "menu.reset-recommended-size" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reset to Recommended Size"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "恢复推荐窗口大小"
           }
         }
       }
@@ -10437,6 +10999,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "关机"
+          }
+        }
+      }
+    },
+    "menu.snapshots" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Snapshots…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快照…"
           }
         }
       }
@@ -11917,6 +12496,23 @@
         }
       }
     },
+    "session.all-cd-slots-in-use" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "All four CD/DVD image slots are in use. Disconnect an image first."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有四个 CD/DVD 光盘槽位均已占用，请先断开一个映像。"
+          }
+        }
+      }
+    },
     "session.an-image-couldn-t-be-found" : {
       "comment" : "VIMSession.m: An image couldn’t be found",
       "extractionState" : "manual",
@@ -13051,6 +13647,57 @@
         }
       }
     },
+    "session.guest-tools-cd-inserted" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Guest Tools CD Inserted"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已插入客户机工具光盘"
+          }
+        }
+      }
+    },
+    "session.guest-tools-cd-inserted-info" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run InstallTools.bat as Administrator to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在 Windows 资源管理器中打开 Virtual Aero Glass Tools 光驱，并以管理员身份运行 InstallTools.bat，以安装 WDDM 显卡驱动、证书及宿客协同功能（剪贴板、共享文件夹、IP 上报）。"
+          }
+        }
+      }
+    },
+    "session.guest-tools-iso-missing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VirtualAeroGlassTools.iso was not found in the application runtime."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在应用运行时目录中未找到 VirtualAeroGlassTools.iso。"
+          }
+        }
+      }
+    },
     "session.hide-devices" : {
       "comment" : "VIMSession.m: Hide Devices",
       "extractionState" : "manual",
@@ -13101,6 +13748,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在“%@实用工具”中，选择“重新安装%@”，然后选择Macintosh HD作为目标磁盘。请勿选择Base System，它包含安装器。"
+          }
+        }
+      }
+    },
+    "session.install-guest-tools-to-drop-files" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install and start Virtual Aero Glass Guest Tools in Windows to drag and drop files."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先在 Windows 中安装并启动 Virtual Aero Glass 客户机工具，然后再拖放文件。"
           }
         }
       }
@@ -13677,6 +14341,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已暂停：客户机看门狗超时"
+          }
+        }
+      }
+    },
+    "session.performance" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Performance"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "性能"
           }
         }
       }
@@ -15733,6 +16414,23 @@
         }
       }
     },
+    "settings.add-shared-folder" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add Shared Folder…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加共享文件夹…"
+          }
+        }
+      }
+    },
     "settings.advanced" : {
       "comment" : "VIMMachineSettings.m: Advanced…",
       "extractionState" : "manual",
@@ -15837,6 +16535,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "允许Virtual Aero Glass 使用此 Mac 的麦克风。"
+          }
+        }
+      }
+    },
+    "settings.auto-fit-window-resolution" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto-fit resolution to window size"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动适应窗口分辨率"
           }
         }
       }
@@ -16165,6 +16880,227 @@
         }
       }
     },
+    "settings.cpu.backend.hvf" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hypervisor"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "硬件加速虚拟化"
+          }
+        }
+      }
+    },
+    "settings.cpu.backend.hybrid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hybrid Hypervisor"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "融合式硬件加速虚拟化"
+          }
+        }
+      }
+    },
+    "settings.cpu.backend.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPU backend"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPU后端"
+          }
+        }
+      }
+    },
+    "settings.cpu.backend.tcg" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TCG Emulation"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "软件TCG模拟器"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.accurate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accurate (Strict 80-bit)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "精确模式（严格80位）"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.balanced" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Balanced (Standard)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标准模式"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.fast" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "High Performance (Fast x87)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高性能模式（快速x87）"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.help.accurate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Strict 80-bit x87 precision and exact fault boundaries."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "严格80位x87精度与精确异常边界。"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.help.balanced" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "53-bit hybrid x87 with lossless optimizations and exact fault boundaries."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "53位混合x87浮点配合无损优化与精确异常边界。"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.help.fast" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Global 64-bit double x87 and coalesced loops for maximum speed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "全局64位双精度x87与循环合并，以获得最高性能。"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x87 floating-point mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x87浮点模式"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x87 Mode:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x87模式："
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selects x87 floating-point precision and optimization level for Hybrid Hypervisor. Changes apply after restart."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择融合式硬件加速虚拟化的x87浮点精度与优化级别。更改将在重新启动后生效。"
+          }
+        }
+      }
+    },
     "settings.description" : {
       "comment" : "VIMMachineSettings.m: Description:",
       "extractionState" : "manual",
@@ -16359,6 +17295,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "文件共享 — 高级"
+          }
+        }
+      }
+    },
+    "settings.folder" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Folder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件夹"
           }
         }
       }
@@ -16903,6 +17856,23 @@
         }
       }
     },
+    "settings.opengl.passthrough" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Passthrough OpenGL"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "透传OpenGL"
+          }
+        }
+      }
+    },
     "settings.opening" : {
       "comment" : "VIMMachineSettings.m: Opening…",
       "extractionState" : "manual",
@@ -16935,6 +17905,57 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "处理器："
+          }
+        }
+      }
+    },
+    "settings.read-only" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read-Only"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只读"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh Rate:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刷新率："
+          }
+        }
+      }
+    },
+    "settings.refresh-rate.auto" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatic (%lu Hz)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动（%lu Hz）"
           }
         }
       }
@@ -17155,6 +18176,23 @@
         }
       }
     },
+    "settings.share-clipboard-text-and-images-with-this-mac" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share clipboard (text and images) with this Mac"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "与此 Mac 共享剪贴板（文本与图像）"
+          }
+        }
+      }
+    },
     "settings.share-copied-text-with-this-mac" : {
       "comment" : "VIMMachineSettings.m: Share copied text with this Mac",
       "extractionState" : "manual",
@@ -17169,6 +18207,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "与此Mac共享拷贝的文本"
+          }
+        }
+      }
+    },
+    "settings.share-folder-prompt" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share Folder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共享文件夹"
           }
         }
       }
@@ -17587,6 +18642,40 @@
         }
       }
     },
+    "settings.windows-guest" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows"
+          }
+        }
+      }
+    },
+    "settings.windows-shared-folders-description" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装客户机工具后，添加到此处的文件夹会自动挂载为 Windows 中的 Z: 盘。你也可以直接将文件或文件夹拖放到虚拟机窗口中，将其拷贝到 Windows 桌面。"
+          }
+        }
+      }
+    },
     "settings.you-can-allow-virtual-intel-mac-to-use-this-mac" : {
       "comment" : "VIMMachineSettings.m: You can allow Virtual Intel Mac to use this Mac’s microphone in Privacy settings.",
       "extractionState" : "manual",
@@ -17619,6 +18708,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "所选接口已保存，将在下次启动时生效。"
+          }
+        }
+      }
+    },
+    "settings.zero-config-shared-folders" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shared Folders"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共享文件夹"
           }
         }
       }
@@ -17714,19 +18820,19 @@
       }
     },
     "sort.release" : {
-      "comment" : "Library arrangement: chronological macOS release",
+      "comment" : "Library arrangement: operating system release",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS Release"
+            "value" : "Operating System"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS版本"
+            "value" : "操作系统"
           }
         }
       }
@@ -19351,41 +20457,6 @@
         }
       }
     },
-    "creation.ios-and-ipados" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iOS and iPadOS"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iOS和iPadOS"
-          }
-        }
-      }
-    },
-    "creation.or" : {
-      "comment" : "Connects two linked application names in the alternatives popover.",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : " or "
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "或"
-          }
-        }
-      }
-    },
     "ui.or" : {
       "comment" : "Application display text: , or ",
       "extractionState" : "manual",
@@ -20826,70 +21897,19 @@
         }
       }
     },
-    "appdelegate.use-slower-guest-side-installation-for-troubleshooting" : {
+    "vimguestpreparation.preparation-requires-a-matching-installed-mojave-or-later-system" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Use slower guest-side installation for troubleshooting"
+            "value" : "Preparation requires a matching installed Mojave or later system with verified volume identity. Initial setup also requires a usable desktop."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用较慢的客户机安装方式进行故障排查"
-          }
-        }
-      }
-    },
-    "appdelegate.developers" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Developers: %@, %@, %@, %@, %@, and %@"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "开发者：%@、%@、%@、%@、%@和%@"
-          }
-        }
-      }
-    },
-    "appdelegate.gpu-acceleration-and-app-ui-by-nfzerox-hybrid-hypervisor" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "GPU Acceleration and App UI by nfzerox\nHybrid Hypervisor by Sam Henri Gold\n%@"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "GPU加速和应用界面由nfzerox开发\n融合式硬件加速虚拟化由Sam Henri Gold开发\n%@"
-          }
-        }
-      }
-    },
-    "vimhostsupport.the-intel-graphics-helper-is-missing-reinstall-virtual-intel" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The Intel graphics helper is missing. Reinstall Virtual Aero Glass and try again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "缺少Intel图形辅助程序。请重新安装 Virtual Aero Glass，然后重试。"
+            "value" : "准备操作需要已确认宗卷身份且与目标匹配的Mojave或更高版本系统。初始设置还需要可用的桌面。"
           }
         }
       }
@@ -20911,70 +21931,19 @@
         }
       }
     },
-    "vimhostsupport.the-rosetta-installer-is-missing-reinstall-virtual-intel-mac" : {
+    "vimhostsupport.install-rosetta-to-create-this-virtual-mac" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Rosetta installer is missing. Reinstall Virtual Aero Glass, then try again."
+            "value" : "Install Rosetta to create this virtual Mac"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "缺少Rosetta安装程序。请重新安装 Virtual Aero Glass，然后重试。"
-          }
-        }
-      }
-    },
-    "vimhostsupport.rosetta-s-installer-couldn-t-open-try-again-or" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Rosetta’s installer couldn’t open. Try again, or open an Intel app to install Rosetta."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法打开Rosetta安装程序。请重试，或打开一个Intel应用以安装Rosetta。"
-          }
-        }
-      }
-    },
-    "vimhostsupport.install-rosetta-to-start-this-virtual-mac" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Install Rosetta to start this virtual Mac"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "安装Rosetta以启动此虚拟机"
-          }
-        }
-      }
-    },
-    "vimhostsupport.this-virtual-mac-needs-rosetta-for-graphics-acceleration-install" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This virtual Mac needs Rosetta for graphics acceleration. Install Rosetta, then try again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此虚拟机需要Rosetta来提供图形加速。请安装Rosetta，然后重试。"
+            "value" : "安装Rosetta以创建此虚拟机"
           }
         }
       }
@@ -20996,6 +21965,23 @@
         }
       }
     },
+    "vimhostsupport.install-rosetta-to-start-this-virtual-mac" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install Rosetta to start this virtual Mac"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装Rosetta以启动此虚拟机"
+          }
+        }
+      }
+    },
     "vimhostsupport.preparing-this-virtual-mac-uses-an-intel-tool-from" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -21009,6 +21995,567 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "准备此虚拟机需要使用Apple的Intel工具。请安装Rosetta，然后重试。"
+          }
+        }
+      }
+    },
+    "vimhostsupport.rosetta-s-installer-couldn-t-open-try-again-or" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rosetta’s installer couldn’t open. Try again, or open an Intel app to install Rosetta."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法打开Rosetta安装程序。请重试，或打开一个Intel应用以安装Rosetta。"
+          }
+        }
+      }
+    },
+    "vimhostsupport.the-intel-graphics-helper-is-missing-reinstall-virtual-intel" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The Intel graphics helper is missing. Reinstall Virtual Aero Glass and try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缺少Intel图形辅助程序。请重新安装 Virtual Aero Glass，然后重试。"
+          }
+        }
+      }
+    },
+    "vimhostsupport.the-rosetta-installer-is-missing-reinstall-virtual-intel-mac" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The Rosetta installer is missing. Reinstall Virtual Aero Glass, then try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缺少Rosetta安装程序。请重新安装 Virtual Aero Glass，然后重试。"
+          }
+        }
+      }
+    },
+    "vimhostsupport.this-virtual-mac-needs-rosetta-for-graphics-acceleration-install" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This virtual Mac needs Rosetta for graphics acceleration. Install Rosetta, then try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此虚拟机需要Rosetta来提供图形加速。请安装Rosetta，然后重试。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.a-required-boot-file-is-missing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A required %@ boot file is missing."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缺少必需的%@启动文件。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.choose-an-assembled-installer-and-a-new-media-job" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose an assembled %@ installer and a new media job directory."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请选择已组装的%@安装程序和新的介质任务文件夹。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.could-not-create-the-host-installer-s-log" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not create the host installer’s log."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法创建主机安装程序的日志。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.finishing-your-virtual-mac" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finishing your virtual Mac…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在完成虚拟机的准备…"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.installation-is-still-finishing-in-the-background-try-again" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installation is still finishing in the background. Try again when it has finished."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装仍在后台完成中。请等待完成后重试。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.installation-preparation-was-cancelled" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installation preparation was cancelled."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装准备已取消。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.installation-preparation-was-cancelled-the-original-installer-was-kept" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installation preparation was cancelled. The original installer was kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装准备已取消。原始安装程序已保留。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.reading-installer-boot-files" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reading %@ installer boot files…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在读取%@安装程序的启动文件…"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.reconstructing-the-recovery-system" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reconstructing the %@ recovery system…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在重建%@恢复系统…"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-completed-installation-could-not-be-recovered-its-files" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The completed installation could not be recovered. Its files were kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法恢复已完成的安装。相关文件已保留。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-host-installer-or-its-setup-password-is-unavailable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The host installer or its setup password is unavailable."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "主机安装程序或其设置密码不可用。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-host-installer-s-log-is-already-in-use" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The host installer’s log is already in use."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "主机安装程序的日志已在使用中。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-installation-package-is-not-identified-as-signed-apple" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The %@ installation package is not identified as signed Apple Software. Choose a complete installer or download it again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法确认%@安装软件包具有Apple Software签名。请选择完整的安装程序或重新下载。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-installer-s-boot-files-or-version-information-are" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The %@ installer’s boot files or version information are missing."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@安装程序缺少启动文件或版本信息。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-original-installer-was-kept-try-again-to-restart" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The original installer was kept. Try again to restart preparation."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原始安装程序已保留。请重试以重新开始准备。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-previous-installation-attempt-could-not-be-checked" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The previous installation attempt could not be checked."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法检查上一次安装尝试。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-previous-installation-s-disk-couldn-t-be-closed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The previous installation’s disk couldn’t be closed. Its files were kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法关闭上一次安装的磁盘。相关文件已保留。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-previous-installation-s-disk-couldn-t-be-identified" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The previous installation’s disk couldn’t be identified. Its files were kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法识别上一次安装的磁盘。相关文件已保留。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-previous-installation-s-disk-is-in-use-by" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The previous installation’s disk is in use by another user. Close it and try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "另一位用户正在使用上一次安装的磁盘。请关闭后重试。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-previous-installation-s-disk-is-still-in-use" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The previous installation’s disk is still in use. Close it and try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上一次安装的磁盘仍在使用中。请关闭后重试。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.the-previous-installation-s-disks-are-still-in-use" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The previous installation’s disks are still in use. Its files were kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上一次安装的磁盘仍在使用中。相关文件已保留。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.there-isn-t-enough-free-space-to-finish-preparing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "There isn’t enough free space to finish preparing this virtual Mac. Check the free space on your library drive and the storage size you chose for this Mac, then try again. Your download was kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可用空间不足，无法完成此虚拟机的准备。请检查资源库所在磁盘的可用空间及为此Mac选择的储存空间大小，然后重试。下载已保留。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.this-installer-is-missing-apple-s-signed-installation-package" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This %@ installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Aero Glass."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此%@安装程序缺少Apple签名的安装软件包。请选择完整的安装程序应用，或使用虚拟机重新下载。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.this-mac-couldn-t-check-the-previous-installation-s" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This Mac couldn’t check the previous installation’s disks. Try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此Mac无法检查上一次安装的磁盘。请重试。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.this-mac-couldn-t-check-the-previous-installation-s-2" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This Mac couldn’t check the previous installation’s mounted disks. Its files were kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此Mac无法检查上一次安装已挂载的磁盘。相关文件已保留。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.this-mac-couldn-t-finish-building-the-startup-files" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This Mac couldn’t finish building the startup files. Your download was kept. Choose Try Again to retry."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此Mac无法完成启动文件的构建。下载已保留。请选择“再试一次”以重试。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.this-mac-couldn-t-finish-preparing-the-apfs-volumes" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This Mac couldn’t finish preparing the APFS volumes. Your download was kept. Choose Try Again to retry."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此Mac无法完成APFS宗卷的准备。下载已保留。请选择“再试一次”以重试。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.this-mac-couldn-t-finish-preparing-the-installed-system" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This Mac couldn’t finish preparing the installed system. Your download was kept. Choose Try Again to retry."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此Mac无法完成已安装系统的准备。下载已保留。请选择“再试一次”以重试。"
+          }
+        }
+      }
+    },
+    "viminstallerassembly.this-macos-version-doesn-t-use-an-installassistant-package" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This macOS version doesn’t use an InstallAssistant package."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此macOS版本不使用InstallAssistant软件包。"
           }
         }
       }
@@ -21047,1192 +22594,53 @@
         }
       }
     },
-    "vimmachinesettings.uses-emulation-for-unsupported-code-changes-apply-after-restart" : {
+    "vimlibrarylocation.existing-virtual-macs-and-installers-will-stay-in-their" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Uses emulation for unsupported code. Changes apply after restart."
+            "value" : "Existing virtual Macs and installers will stay in their current folder. You can move them to the new folder in Finder."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "不支持的代码将通过模拟运行。更改将在重新启动后生效。"
+            "value" : "现有的虚拟机和安装程序将保留在当前文件夹中。你可以在“访达”中将它们移到新文件夹。"
           }
         }
       }
     },
-    "vimmachinesettings.cpu-backend" : {
+    "vimlibrarylocation.use-folder" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "CPU Backend:"
+            "value" : "Use Folder"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "CPU后端："
+            "value" : "使用文件夹"
           }
         }
       }
     },
-    "vimmachinesettings.hybrid-hypervisor-is-invented-by-sam-henri-gold-the" : {
+    "vimlibrarylocation.use-this-virtual-macs-folder" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hybrid Hypervisor is developed by Sam Henri Gold."
+            "value" : "Use this Virtual Aero Glass folder?"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "融合式硬件加速虚拟化由Sam Henri Gold开发。"
-          }
-        }
-      }
-    },
-    "vimmachinesettings.apple-64-bit-only" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Apple (64-bit only)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Apple（仅限64位）"
-          }
-        }
-      }
-    },
-    "vimmachinesettings.changes-apply-after-restart-the-scaling-filter-applies-immediately" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Changes apply after restart. The scaling filter applies immediately."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "更改将在重新启动后生效。缩放滤镜会立即生效。"
-          }
-        }
-      }
-    },
-    "vimmachinesettings.open-system-settings" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Open System Settings"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "打开“系统设置”"
-          }
-        }
-      }
-    },
-    "vimmachinesettings.automatic-default" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Automatic (Default)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "自动（默认）"
-          }
-        }
-      }
-    },
-    "vimmachinesettings.mouse-region-accommodation" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mouse Region Accommodation:"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "鼠标区域适配："
-          }
-        }
-      }
-    },
-    "vimmachinesettings.release-mouse-keyboard" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Release Mouse & Keyboard:"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "释放鼠标和键盘："
-          }
-        }
-      }
-    },
-    "vimmachinesettings.connect-iso-cdr-toast-or-unencrypted-dmg-images" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Connect ISO, CDR, Toast or unencrypted DMG images."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "连接ISO、CDR、Toast或未加密的DMG映像。"
-          }
-        }
-      }
-    },
-    "vimmachinesettings.open-the-complete-virtual-intel-mac-app-to-maintain" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Open the complete Virtual Aero Glass app to maintain its disks."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请打开完整的Virtual Aero Glass 应用以维护磁盘。"
-          }
-        }
-      }
-    },
-    "vimmachinesettings.the-original-disk-is-kept-until-the-operation-finishes" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The original disk is kept until the operation finishes."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在操作完成之前，原始磁盘将被保留。"
-          }
-        }
-      }
-    },
-    "vimmachinesettings.window-settings" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Window Settings"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "窗口设置"
-          }
-        }
-      }
-    },
-    "vimmenucontroller.compact-toolbar" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Compact Toolbar"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "紧凑工具栏"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.could-not-prepare-this-virtual-mac-your-original-installer" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Could not prepare this virtual Mac. Your original installer was kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法准备此虚拟机。原始安装程序已保留。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.show-setup-log" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Show Setup Log"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "显示设置日志"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.create-your-account-automatically-turn-this-off-to-complete" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Create your account automatically. Turn this off to complete Setup Assistant yourself."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此选项将自动创建账户。关闭此选项以手动设置虚拟机。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.install-the-latest-security-updates" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Install the latest security updates"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "安装最新的安全更新"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.looking-for-other-versions-of-macos-ios-or-ipados" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Looking for other versions of macOS, iOS, or iPadOS?"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "想要运行其它版本的macOS、iOS或iPadOS？"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.powerpc-versions-of-mac-os-x" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "PowerPC versions of Mac OS X"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "PowerPC版本的Mac OS X"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.apple-silicon-versions-of-macos" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Apple silicon versions of macOS"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Apple芯片版本的macOS"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.macos-on-iphone-or-ipad" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "macOS on iPhone or iPad"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在iPhone或iPad上运行macOS"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.run-macos-faster-with-virtualbuddy" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Run macOS %@ faster with VirtualBuddy"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "使用VirtualBuddy更快地运行macOS %@"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.virtualbuddy-runs-the-apple-silicon-version-of-with-hardware" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VirtualBuddy runs the Apple silicon version of %@ with hardware acceleration. Intel apps use Rosetta inside the virtual Mac, independently of this Mac’s Rosetta installation."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VirtualBuddy通过硬件加速运行Apple芯片版本的%@。Intel应用使用虚拟机内的Rosetta运行，不依赖此Mac上的Rosetta。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.continue-with-virtual-intel-mac-for-intel-specific-apps" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Continue with Virtual Aero Glass for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "如需运行Intel专用应用、基于OpenGL的应用，或无法使用Rosetta的插件和内核扩展，请继续使用虚拟机。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.virtualize-macos-12-and-later-on-apple-silicon" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Virtualize macOS 12 and later on Apple silicon"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在Apple芯片上虚拟化macOS 12及更高版本"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.choose-a-different-version-of-macos" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose a different version of macOS ⁠"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "选择其他版本的macOS ⁠"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.continue-anyway" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Continue Anyway"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "仍要继续"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.the-saved-creation-job-is-invalid" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The saved creation job is invalid."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "存储的创建任务无效。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.checking-apple-s-software-update-catalog" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Checking Apple’s software update catalog."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在检查Apple的软件更新目录。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.apple-s-software-update-catalog-is-unavailable-try-again" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Apple’s software update catalog is unavailable. Try again later."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Apple的软件更新目录不可用。请稍后再试。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.checking-for-system-updates" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Checking for system updates…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在检查系统更新…"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.the-original-installer-will-still-be-used-if-optional" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The original installer will still be used if optional updates are unavailable."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "如果可选更新不可用，将仍然使用原始安装程序。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.additional-system-updates-could-not-be-downloaded-the-original" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Additional system updates could not be downloaded. The original system was kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法下载额外的系统更新。原始系统已保留。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.we-ll-download-from-and-prepare-your-virtual-disk" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "We’ll download %@ from %@ and prepare your virtual disk. Your virtual Mac will start when it’s ready."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "我们将从%2$@下载%1$@并准备虚拟磁盘。准备完成后，虚拟机将自动启动。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.your-mac-is-ready-without-the-optional-updates" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Your Mac is ready without the optional updates"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "你的Mac已准备就绪，但尚未安装可选更新"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.the-original-system-was-installed-successfully-but-additional-system" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The original system was installed successfully, but additional system updates could not be applied. You can check Software Update inside your virtual Mac later."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "原始系统已成功安装，但无法应用额外的系统更新。你可以稍后在虚拟机中检查“软件更新”。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.try-starting-it-from-the-library" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Try starting it from the library."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请尝试从资源库启动。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.this-build-does-not-have-the-required-host-installer" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This build does not have the required host installer. Your original installer was kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此构建版本缺少所需的主机安装程序。原始安装程序已保留。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.preparing-the-installed-system" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Preparing the installed system…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在准备已安装的系统…"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.setting-up-and-graphics-support-before-first-boot" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Setting up %@ and graphics support before first boot."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在首次启动前设置%@和图形支持。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.the-host-installer-did-not-leave-a-complete-prepared" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The host installer did not leave a complete prepared disk."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "主机安装程序未能生成完整的虚拟磁盘。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.your-download-is-saved-resume-to-start-preparation-again" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Your download is saved. Resume to start preparation again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "下载已保存。继续即可重新开始准备。"
-          }
-        }
-      }
-    },
-    "vimguestpreparation.preparation-requires-a-matching-installed-mojave-or-later-system" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Preparation requires a matching installed Mojave or later system with verified volume identity. Initial setup also requires a usable desktop."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "准备操作需要已确认宗卷身份且与目标匹配的Mojave或更高版本系统。初始设置还需要可用的桌面。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.this-installer-is-missing-apple-s-signed-installation-package" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This %@ installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Aero Glass."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此%@安装程序缺少Apple签名的安装软件包。请选择完整的安装程序应用，或使用虚拟机重新下载。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-previous-installation-attempt-could-not-be-checked" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The previous installation attempt could not be checked."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法检查上一次安装尝试。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.installation-is-still-finishing-in-the-background-try-again" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Installation is still finishing in the background. Try again when it has finished."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "安装仍在后台完成中。请等待完成后重试。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-completed-installation-could-not-be-recovered-its-files" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The completed installation could not be recovered. Its files were kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法恢复已完成的安装。相关文件已保留。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.this-mac-couldn-t-check-the-previous-installation-s" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This Mac couldn’t check the previous installation’s disks. Try again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此Mac无法检查上一次安装的磁盘。请重试。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-previous-installation-s-disks-are-still-in-use" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The previous installation’s disks are still in use. Its files were kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "上一次安装的磁盘仍在使用中。相关文件已保留。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-previous-installation-s-disk-is-in-use-by" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The previous installation’s disk is in use by another user. Close it and try again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "另一位用户正在使用上一次安装的磁盘。请关闭后重试。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-previous-installation-s-disk-couldn-t-be-identified" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The previous installation’s disk couldn’t be identified. Its files were kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法识别上一次安装的磁盘。相关文件已保留。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-previous-installation-s-disk-couldn-t-be-closed" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The previous installation’s disk couldn’t be closed. Its files were kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法关闭上一次安装的磁盘。相关文件已保留。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.this-mac-couldn-t-check-the-previous-installation-s-2" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This Mac couldn’t check the previous installation’s mounted disks. Its files were kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此Mac无法检查上一次安装已挂载的磁盘。相关文件已保留。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-previous-installation-s-disk-is-still-in-use" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The previous installation’s disk is still in use. Close it and try again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "上一次安装的磁盘仍在使用中。请关闭后重试。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.installation-preparation-was-cancelled" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Installation preparation was cancelled."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "安装准备已取消。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-host-installer-or-its-setup-password-is-unavailable" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The host installer or its setup password is unavailable."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "主机安装程序或其设置密码不可用。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.could-not-create-the-host-installer-s-log" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Could not create the host installer’s log."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法创建主机安装程序的日志。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-host-installer-s-log-is-already-in-use" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The host installer’s log is already in use."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "主机安装程序的日志已在使用中。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.installation-preparation-was-cancelled-the-original-installer-was-kept" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Installation preparation was cancelled. The original installer was kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "安装准备已取消。原始安装程序已保留。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.finishing-your-virtual-mac" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Finishing your virtual Mac…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在完成虚拟机的准备…"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.this-mac-couldn-t-finish-preparing-the-installed-system" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This Mac couldn’t finish preparing the installed system. Your download was kept. Choose Try Again to retry."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此Mac无法完成已安装系统的准备。下载已保留。请选择“再试一次”以重试。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-original-installer-was-kept-try-again-to-restart" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The original installer was kept. Try again to restart preparation."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "原始安装程序已保留。请重试以重新开始准备。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.this-macos-version-doesn-t-use-an-installassistant-package" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This macOS version doesn’t use an InstallAssistant package."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此macOS版本不使用InstallAssistant软件包。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.choose-an-assembled-installer-and-a-new-media-job" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose an assembled %@ installer and a new media job directory."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请选择已组装的%@安装程序和新的介质任务文件夹。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-installation-package-is-not-identified-as-signed-apple" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The %@ installation package is not identified as signed Apple Software. Choose a complete installer or download it again."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法确认%@安装软件包具有Apple Software签名。请选择完整的安装程序或重新下载。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.reading-installer-boot-files" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Reading %@ installer boot files…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在读取%@安装程序的启动文件…"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.the-installer-s-boot-files-or-version-information-are" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The %@ installer’s boot files or version information are missing."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@安装程序缺少启动文件或版本信息。"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.reconstructing-the-recovery-system" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Reconstructing the %@ recovery system…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在重建%@恢复系统…"
-          }
-        }
-      }
-    },
-    "viminstallerassembly.a-required-boot-file-is-missing" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A required %@ boot file is missing."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "缺少必需的%@启动文件。"
+            "value" : "使用此虚拟机文件夹？"
           }
         }
       }
@@ -22254,138 +22662,19 @@
         }
       }
     },
-    "vimmachine.the-prepared-mac-could-not-be-saved-in-the" : {
+    "vimmachine.local-connection-ports-could-not-be-reserved-for-this" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The prepared Mac could not be saved in the library."
+            "value" : "Local connection ports could not be reserved for this Mac."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法将准备好的Mac存储到资源库。"
-          }
-        }
-      }
-    },
-    "vimmachine.the-opengl-renderer-selection-is-available-for-mojave-only" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The OpenGL renderer selection is available for Mojave only."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "仅Mojave支持选择OpenGL渲染器。"
-          }
-        }
-      }
-    },
-    "vimmachine.the-saved-installation-job-or-hardware-settings-are-invalid" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The saved installation job or hardware settings are invalid."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "存储的安装任务或硬件设置无效。"
-          }
-        }
-      }
-    },
-    "vimmachine.the-previous-installation-could-not-be-checked-its-files" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The previous installation could not be checked. Its files were kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法检查上一次安装。相关文件已保留。"
-          }
-        }
-      }
-    },
-    "vimmachine.the-saved-installation-folder-is-unavailable" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The saved installation folder is unavailable."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "存储的安装文件夹不可用。"
-          }
-        }
-      }
-    },
-    "vimmachine.the-prepared-mac-s-name-guest-version-or-hardware" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The prepared Mac’s name, guest version, or hardware settings are invalid."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "准备好的Mac名称、客户机版本或硬件设置无效。"
-          }
-        }
-      }
-    },
-    "vimmachine.the-prepared-mac-isn-t-in-this-library-s" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The prepared Mac isn’t in this library’s private installation folder."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "准备好的Mac不在此资源库的专用安装文件夹中。"
-          }
-        }
-      }
-    },
-    "vimmachine.this-mac-is-already-being-saved-wait-for-it" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This Mac is already being saved. Wait for it to finish."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此Mac已在存储中。请等待完成。"
+            "value" : "无法为此Mac预留本地连接端口。"
           }
         }
       }
@@ -22403,6 +22692,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "找不到完整且准备好的Mac。请尝试重新准备。"
+          }
+        }
+      }
+    },
+    "vimmachine.the-opengl-renderer-selection-is-available-for-mojave-only" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The OpenGL renderer selection is available for Mojave only."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅Mojave支持选择OpenGL渲染器。"
           }
         }
       }
@@ -22441,461 +22747,121 @@
         }
       }
     },
-    "vimmachine.local-connection-ports-could-not-be-reserved-for-this" : {
+    "vimmachine.the-prepared-mac-could-not-be-saved-in-the" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Local connection ports could not be reserved for this Mac."
+            "value" : "The prepared Mac could not be saved in the library."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法为此Mac预留本地连接端口。"
+            "value" : "无法将准备好的Mac存储到资源库。"
           }
         }
       }
     },
-    "vimopenglsetup.the-virtual-mac-s-setup-status-couldn-t-be" : {
+    "vimmachine.the-prepared-mac-isn-t-in-this-library-s" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual Mac’s setup status couldn’t be read. Restart it, then try again."
+            "value" : "The prepared Mac isn’t in this library’s private installation folder."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法读取虚拟机的设置状态。请重新启动后重试。"
+            "value" : "准备好的Mac不在此资源库的专用安装文件夹中。"
           }
         }
       }
     },
-    "vimsession.repair-supports-macos-mojave-and-later" : {
+    "vimmachine.the-prepared-mac-s-name-guest-version-or-hardware" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Repair supports macOS Mojave and later."
+            "value" : "The prepared Mac’s name, guest version, or hardware settings are invalid."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "修复支持macOS Mojave及更高版本。"
+            "value" : "准备好的Mac名称、客户机版本或硬件设置无效。"
           }
         }
       }
     },
-    "vimsession.the-passthroughopengl-command-executor-is-missing" : {
+    "vimmachine.the-previous-installation-could-not-be-checked-its-files" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The PassthroughOpenGL command executor is missing."
+            "value" : "The previous installation could not be checked. Its files were kept."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "缺少透传OpenGL命令执行器。"
+            "value" : "无法检查上一次安装。相关文件已保留。"
           }
         }
       }
     },
-    "vimsession.starting-native-graphics-for-setup-assistant" : {
+    "vimmachine.the-saved-installation-folder-is-unavailable" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Starting native %@ graphics for Setup Assistant…"
+            "value" : "The saved installation folder is unavailable."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在为“设置助理”启动原生%@图形支持…"
+            "value" : "存储的安装文件夹不可用。"
           }
         }
       }
     },
-    "vimsession.choose-an-iso-cdr-toast-or-unencrypted-dmg-image" : {
+    "vimmachine.the-saved-installation-job-or-hardware-settings-are-invalid" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose an ISO, CDR, Toast, or unencrypted DMG image."
+            "value" : "The saved installation job or hardware settings are invalid."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请选择ISO、CDR、Toast或未加密的DMG映像。"
+            "value" : "存储的安装任务或硬件设置无效。"
           }
         }
       }
     },
-    "guestsetup.virtual-intel-mac-setup" : {
+    "vimmachine.this-mac-is-already-being-saved-wait-for-it" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass Setup"
+            "value" : "This Mac is already being saved. Wait for it to finish."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟机设置"
-          }
-        }
-      }
-    },
-    "guestsetup.finishing-setup" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Finishing Setup"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在完成设置"
-          }
-        }
-      }
-    },
-    "guestsetup.preparing-your-virtual-mac" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Preparing your virtual Mac…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在准备你的虚拟机…"
-          }
-        }
-      }
-    },
-    "guestsetup.setup-may-take-up-to-30-minutes-keep-this" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Setup may take up to 30 minutes. Keep this Mac running."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "设置可能需要长达30分钟。请保持此Mac运行。"
-          }
-        }
-      }
-    },
-    "guestsetup.postpone" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Postpone"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "推迟"
-          }
-        }
-      }
-    },
-    "guestsetup.restart-to-finish-setup" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Restart to Finish Setup"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "重新启动以完成设置"
-          }
-        }
-      }
-    },
-    "guestsetup.setup-needs-attention" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Setup Needs Attention"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "设置需要处理"
-          }
-        }
-      }
-    },
-    "guestsetup.setup-is-ready" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Setup Is Ready"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "设置已就绪"
-          }
-        }
-      }
-    },
-    "guestsetup.close" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Close"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "关闭"
-          }
-        }
-      }
-    },
-    "guestsetup.your-virtual-mac-will-restart-in-ld-02ld-save" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Your virtual Mac will restart in %ld:%02ld. Save any open work."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "你的虚拟机将在%ld:%02ld后重新启动。请存储所有打开的工作。"
-          }
-        }
-      }
-    },
-    "guestsetup.you-can-close-this-window" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "You can close this window."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "你可以关闭此窗口。"
-          }
-        }
-      }
-    },
-    "guestsetup.waiting-for-setup-status" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Waiting for setup status…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在等待设置状态…"
-          }
-        }
-      }
-    },
-    "guestsetup.couldn-t-send-your-choice" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Couldn’t Send Your Choice"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "无法发送你的选择"
-          }
-        }
-      }
-    },
-    "guestsetup.try-again-or-use-restart-in-the-virtual-intel" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Try again, or use Restart in the Virtual Aero Glass app."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请重试，或在Virtual Aero Glass 应用中选择“重新启动”。"
-          }
-        }
-      }
-    },
-    "guestsetup.setup-is-still-in-progress" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Setup Is Still in Progress"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "设置仍在进行中"
-          }
-        }
-      }
-    },
-    "guestsetup.keep-this-window-and-your-virtual-mac-open-until" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keep this window and your virtual Mac open until setup finishes. Interrupting installation could leave macOS unable to start."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请保持此窗口和虚拟机打开，直到设置完成。中断安装可能导致macOS无法启动。"
-          }
-        }
-      }
-    },
-    "guestsetup.installing-graphics-and-guest-support" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Installing graphics and guest support…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在安装图形和客户机支持…"
-          }
-        }
-      }
-    },
-    "guestsetup.updating-macos-boot-caches-this-may-take-several-minutes" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Updating macOS boot caches. This may take several minutes…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在更新macOS启动缓存。这可能需要几分钟…"
-          }
-        }
-      }
-    },
-    "guestsetup.finishing-installation" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Finishing installation…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在完成安装…"
-          }
-        }
-      }
-    },
-    "guestsetup.restoring-the-original-system-files-keep-this-mac-running" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Restoring the original system files. Keep this Mac running…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在恢复原始系统文件。请保持此Mac运行…"
-          }
-        }
-      }
-    },
-    "vimhostsupport.install-rosetta-to-create-this-virtual-mac" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Install Rosetta to create this virtual Mac"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "安装Rosetta以创建此虚拟机"
+            "value" : "此Mac已在存储中。请等待完成。"
           }
         }
       }
@@ -22917,53 +22883,240 @@
         }
       }
     },
-    "vimnewmachinewindow.we-ll-use-your-installer-to-prepare-the-virtual" : {
+    "vimmachinesettings.apple-64-bit-only" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "We’ll use your installer to prepare the virtual disk. Your virtual Mac will start when it’s ready."
+            "value" : "Apple (64-bit only)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "我们将使用你的安装程序准备虚拟磁盘。准备完成后，虚拟机将自动启动。"
+            "value" : "Apple（仅限64位）"
           }
         }
       }
     },
-    "vimnewmachinewindow.setting-up-your-account-and-graphics-support-before-first" : {
+    "vimmachinesettings.automatic-default" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Setting up %@, your account, and graphics support before first boot."
+            "value" : "Automatic (Default)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在首次启动前设置%@、你的账户和图形支持。"
+            "value" : "自动（默认）"
           }
         }
       }
     },
-    "vimnewmachinewindow.less-than-a-minute-remaining" : {
+    "vimmachinesettings.changes-apply-after-restart-the-scaling-filter-applies-immediately" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Less than a minute remaining"
+            "value" : "Changes apply after restart. The scaling filter applies immediately."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "剩余时间不足一分钟"
+            "value" : "更改将在重新启动后生效。缩放滤镜会立即生效。"
+          }
+        }
+      }
+    },
+    "vimmachinesettings.connect-iso-cdr-toast-or-unencrypted-dmg-images" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect ISO, CDR, Toast or unencrypted DMG images."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接ISO、CDR、Toast或未加密的DMG映像。"
+          }
+        }
+      }
+    },
+    "vimmachinesettings.cpu-backend" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPU Backend:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPU后端："
+          }
+        }
+      }
+    },
+    "vimmachinesettings.hybrid-hypervisor-is-invented-by-sam-henri-gold-the" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hybrid Hypervisor is developed by Sam Henri Gold."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "融合式硬件加速虚拟化由Sam Henri Gold开发。"
+          }
+        }
+      }
+    },
+    "vimmachinesettings.mouse-region-accommodation" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mouse Region Accommodation:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "鼠标区域适配："
+          }
+        }
+      }
+    },
+    "vimmachinesettings.open-system-settings" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open System Settings"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开“系统设置”"
+          }
+        }
+      }
+    },
+    "vimmachinesettings.open-the-complete-virtual-intel-mac-app-to-maintain" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open the complete Virtual Aero Glass app to maintain its disks."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请打开完整的Virtual Aero Glass 应用以维护磁盘。"
+          }
+        }
+      }
+    },
+    "vimmachinesettings.release-mouse-keyboard" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Release Mouse & Keyboard:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "释放鼠标和键盘："
+          }
+        }
+      }
+    },
+    "vimmachinesettings.the-original-disk-is-kept-until-the-operation-finishes" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The original disk is kept until the operation finishes."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在操作完成之前，原始磁盘将被保留。"
+          }
+        }
+      }
+    },
+    "vimmachinesettings.uses-emulation-for-unsupported-code-changes-apply-after-restart" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uses emulation for unsupported code. Changes apply after restart."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不支持的代码将通过模拟运行。更改将在重新启动后生效。"
+          }
+        }
+      }
+    },
+    "vimmachinesettings.window-settings" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Window Settings"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "窗口设置"
+          }
+        }
+      }
+    },
+    "vimmenucontroller.compact-toolbar" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compact Toolbar"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "紧凑工具栏"
           }
         }
       }
@@ -22985,87 +23138,53 @@
         }
       }
     },
-    "viminstallerassembly.there-isn-t-enough-free-space-to-finish-preparing" : {
+    "vimnewmachinewindow.additional-system-updates-could-not-be-downloaded-the-original" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "There isn’t enough free space to finish preparing this virtual Mac. Check the free space on your library drive and the storage size you chose for this Mac, then try again. Your download was kept."
+            "value" : "Additional system updates could not be downloaded. The original system was kept."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "可用空间不足，无法完成此虚拟机的准备。请检查资源库所在磁盘的可用空间及为此Mac选择的储存空间大小，然后重试。下载已保留。"
+            "value" : "无法下载额外的系统更新。原始系统已保留。"
           }
         }
       }
     },
-    "viminstallerassembly.this-mac-couldn-t-finish-preparing-the-apfs-volumes" : {
+    "vimnewmachinewindow.apple-s-software-update-catalog-is-unavailable-try-again" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac couldn’t finish preparing the APFS volumes. Your download was kept. Choose Try Again to retry."
+            "value" : "Apple’s software update catalog is unavailable. Try again later."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此Mac无法完成APFS宗卷的准备。下载已保留。请选择“再试一次”以重试。"
+            "value" : "Apple的软件更新目录不可用。请稍后再试。"
           }
         }
       }
     },
-    "viminstallerassembly.this-mac-couldn-t-finish-building-the-startup-files" : {
+    "vimnewmachinewindow.apple-silicon-versions-of-macos" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac couldn’t finish building the startup files. Your download was kept. Choose Try Again to retry."
+            "value" : "Apple silicon versions of macOS"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此Mac无法完成启动文件的构建。下载已保留。请选择“再试一次”以重试。"
-          }
-        }
-      }
-    },
-    "vimsession.the-original-system-files-were-restored" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The original system files were restored."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "原始系统文件已恢复。"
-          }
-        }
-      }
-    },
-    "vimnewmachinewindow.get" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Get"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "获取"
+            "value" : "Apple芯片版本的macOS"
           }
         }
       }
@@ -23087,6 +23206,125 @@
         }
       }
     },
+    "vimnewmachinewindow.checking-apple-s-software-update-catalog" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking Apple’s software update catalog."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在检查Apple的软件更新目录。"
+          }
+        }
+      }
+    },
+    "vimnewmachinewindow.checking-for-system-updates" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking for system updates…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在检查系统更新…"
+          }
+        }
+      }
+    },
+    "vimnewmachinewindow.choose-a-different-version-of-macos" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a different version of macOS ⁠"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择其他版本的macOS ⁠"
+          }
+        }
+      }
+    },
+    "vimnewmachinewindow.continue-anyway" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continue Anyway"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仍要继续"
+          }
+        }
+      }
+    },
+    "vimnewmachinewindow.continue-with-virtual-intel-mac-for-intel-specific-apps" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continue with Virtual Aero Glass for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "如需运行Intel专用应用、基于OpenGL的应用，或无法使用Rosetta的插件和内核扩展，请继续使用虚拟机。"
+          }
+        }
+      }
+    },
+    "vimnewmachinewindow.could-not-prepare-this-virtual-mac-your-original-installer" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not prepare this virtual Mac. Your original installer was kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法准备此虚拟机。原始安装程序已保留。"
+          }
+        }
+      }
+    },
+    "vimnewmachinewindow.create-your-account-automatically-turn-this-off-to-complete" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Create your account automatically. Turn this off to complete Setup Assistant yourself."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此选项将自动创建账户。关闭此选项以手动设置虚拟机。"
+          }
+        }
+      }
+    },
     "vimnewmachinewindow.creating" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -23104,461 +23342,495 @@
         }
       }
     },
-    "vimlibrarylocation.use-this-virtual-macs-folder" : {
+    "vimnewmachinewindow.get" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Use this Virtual Aero Glass folder?"
+            "value" : "Get"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用此虚拟机文件夹？"
+            "value" : "获取"
           }
         }
       }
     },
-    "vimlibrarylocation.existing-virtual-macs-and-installers-will-stay-in-their" : {
+    "vimnewmachinewindow.install-the-latest-security-updates" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Existing virtual Macs and installers will stay in their current folder. You can move them to the new folder in Finder."
+            "value" : "Install the latest security updates"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "现有的虚拟机和安装程序将保留在当前文件夹中。你可以在“访达”中将它们移到新文件夹。"
+            "value" : "安装最新的安全更新"
           }
         }
       }
     },
-    "vimlibrarylocation.use-folder" : {
+    "vimnewmachinewindow.less-than-a-minute-remaining" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Use Folder"
+            "value" : "Less than a minute remaining"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用文件夹"
+            "value" : "剩余时间不足一分钟"
           }
         }
       }
     },
-    "settings.cpu.backend.label" : {
+    "vimnewmachinewindow.looking-for-other-versions-of-macos-ios-or-ipados" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "CPU backend"
+            "value" : "Looking for other versions of macOS, iOS, or iPadOS?"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "CPU后端"
+            "value" : "想要运行其它版本的macOS、iOS或iPadOS？"
           }
         }
       }
     },
-    "settings.cpu.backend.hybrid" : {
+    "vimnewmachinewindow.macos-on-iphone-or-ipad" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hybrid Hypervisor"
+            "value" : "macOS on iPhone or iPad"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "融合式硬件加速虚拟化"
+            "value" : "在iPhone或iPad上运行macOS"
           }
         }
       }
     },
-    "settings.cpu.backend.tcg" : {
+    "vimnewmachinewindow.powerpc-versions-of-mac-os-x" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "TCG Emulation"
+            "value" : "PowerPC versions of Mac OS X"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "软件TCG模拟器"
+            "value" : "PowerPC版本的Mac OS X"
           }
         }
       }
     },
-    "settings.opengl.passthrough" : {
+    "vimnewmachinewindow.preparing-the-installed-system" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Passthrough OpenGL"
+            "value" : "Preparing the installed system…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "透传OpenGL"
+            "value" : "正在准备已安装的系统…"
           }
         }
       }
     },
-    "settings.cpu.backend.hvf" : {
+    "vimnewmachinewindow.run-macos-faster-with-virtualbuddy" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hypervisor"
+            "value" : "Run macOS %@ faster with VirtualBuddy"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "硬件加速虚拟化"
+            "value" : "使用VirtualBuddy更快地运行macOS %@"
           }
         }
       }
     },
-    "app.name" : {
+    "vimnewmachinewindow.setting-up-and-graphics-support-before-first-boot" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass"
+            "value" : "Setting up %@ and graphics support before first boot."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟机"
+            "value" : "正在首次启动前设置%@和图形支持。"
           }
         }
       }
     },
-    "settings.refresh-rate" : {
+    "vimnewmachinewindow.setting-up-your-account-and-graphics-support-before-first" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Refresh Rate:"
+            "value" : "Setting up %@, your account, and graphics support before first boot."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "刷新率："
+            "value" : "正在首次启动前设置%@、你的账户和图形支持。"
           }
         }
       }
     },
-    "settings.refresh-rate.auto" : {
+    "vimnewmachinewindow.show-setup-log" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Automatic (%lu Hz)"
+            "value" : "Show Setup Log"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自动（%lu Hz）"
+            "value" : "显示设置日志"
           }
         }
       }
     },
-    "settings.auto-fit-window-resolution" : {
+    "vimnewmachinewindow.the-host-installer-did-not-leave-a-complete-prepared" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Auto-fit resolution to window size"
+            "value" : "The host installer did not leave a complete prepared disk."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自动适应窗口分辨率"
+            "value" : "主机安装程序未能生成完整的虚拟磁盘。"
           }
         }
       }
     },
-    "menu.refresh-rate" : {
+    "vimnewmachinewindow.the-original-installer-will-still-be-used-if-optional" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Refresh Rate"
+            "value" : "The original installer will still be used if optional updates are unavailable."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "刷新率"
+            "value" : "如果可选更新不可用，将仍然使用原始安装程序。"
           }
         }
       }
     },
-    "menu.refresh-rate.auto" : {
+    "vimnewmachinewindow.the-original-system-was-installed-successfully-but-additional-system" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Automatic (%lu Hz)"
+            "value" : "The original system was installed successfully, but additional system updates could not be applied. You can check Software Update inside your virtual Mac later."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自动（%lu Hz）"
+            "value" : "原始系统已成功安装，但无法应用额外的系统更新。你可以稍后在虚拟机中检查“软件更新”。"
           }
         }
       }
     },
-    "menu.auto-fit-window-resolution" : {
+    "vimnewmachinewindow.the-saved-creation-job-is-invalid" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Auto-Fit Window Resolution"
+            "value" : "The saved creation job is invalid."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自动适应窗口分辨率"
+            "value" : "存储的创建任务无效。"
           }
         }
       }
     },
-    "menu.reset-recommended-size" : {
+    "vimnewmachinewindow.this-build-does-not-have-the-required-host-installer" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reset to Recommended Size"
+            "value" : "This build does not have the required host installer. Your original installer was kept."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "恢复推荐窗口大小"
+            "value" : "此构建版本缺少所需的主机安装程序。原始安装程序已保留。"
           }
         }
       }
     },
-    "common.on" : {
+    "vimnewmachinewindow.try-starting-it-from-the-library" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "On"
+            "value" : "Try starting it from the library."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "开"
+            "value" : "请尝试从资源库启动。"
           }
         }
       }
     },
-    "common.off" : {
+    "vimnewmachinewindow.virtualbuddy-runs-the-apple-silicon-version-of-with-hardware" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Off"
+            "value" : "VirtualBuddy runs the Apple silicon version of %@ with hardware acceleration. Intel apps use Rosetta inside the virtual Mac, independently of this Mac’s Rosetta installation."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "关"
+            "value" : "VirtualBuddy通过硬件加速运行Apple芯片版本的%@。Intel应用使用虚拟机内的Rosetta运行，不依赖此Mac上的Rosetta。"
           }
         }
       }
     },
-    "settings.cpu.x87-mode.title" : {
+    "vimnewmachinewindow.virtualize-macos-12-and-later-on-apple-silicon" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "x87 Mode:"
+            "value" : "Virtualize macOS 12 and later on Apple silicon"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "x87模式："
+            "value" : "在Apple芯片上虚拟化macOS 12及更高版本"
           }
         }
       }
     },
-    "settings.cpu.x87-mode.label" : {
+    "vimnewmachinewindow.we-ll-download-from-and-prepare-your-virtual-disk" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "x87 floating-point mode"
+            "value" : "We’ll download %@ from %@ and prepare your virtual disk. Your virtual Mac will start when it’s ready."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "x87浮点模式"
+            "value" : "我们将从%2$@下载%1$@并准备虚拟磁盘。准备完成后，虚拟机将自动启动。"
           }
         }
       }
     },
-    "settings.cpu.x87-mode.accurate" : {
+    "vimnewmachinewindow.we-ll-use-your-installer-to-prepare-the-virtual" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Accurate (Strict 80-bit)"
+            "value" : "We’ll use your installer to prepare the virtual disk. Your virtual Mac will start when it’s ready."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "精确模式（严格80位）"
+            "value" : "我们将使用你的安装程序准备虚拟磁盘。准备完成后，虚拟机将自动启动。"
           }
         }
       }
     },
-    "settings.cpu.x87-mode.balanced" : {
+    "vimnewmachinewindow.your-download-is-saved-resume-to-start-preparation-again" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Balanced (Standard)"
+            "value" : "Your download is saved. Resume to start preparation again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "标准模式"
+            "value" : "下载已保存。继续即可重新开始准备。"
           }
         }
       }
     },
-    "settings.cpu.x87-mode.fast" : {
+    "vimnewmachinewindow.your-mac-is-ready-without-the-optional-updates" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "High Performance (Fast x87)"
+            "value" : "Your Mac is ready without the optional updates"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "高性能模式（快速x87）"
+            "value" : "你的Mac已准备就绪，但尚未安装可选更新"
           }
         }
       }
     },
-    "settings.cpu.x87-mode.tooltip" : {
+    "vimopenglsetup.the-virtual-mac-s-setup-status-couldn-t-be" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Selects x87 floating-point precision and optimization level for Hybrid Hypervisor. Changes apply after restart."
+            "value" : "The virtual Mac’s setup status couldn’t be read. Restart it, then try again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择融合式硬件加速虚拟化的x87浮点精度与优化级别。更改将在重新启动后生效。"
+            "value" : "无法读取虚拟机的设置状态。请重新启动后重试。"
           }
         }
       }
     },
-    "settings.cpu.x87-mode.help.accurate" : {
+    "vimsession.choose-an-iso-cdr-toast-or-unencrypted-dmg-image" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Strict 80-bit x87 precision and exact fault boundaries."
+            "value" : "Choose an ISO, CDR, Toast, or unencrypted DMG image."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "严格80位x87精度与精确异常边界。"
+            "value" : "请选择ISO、CDR、Toast或未加密的DMG映像。"
           }
         }
       }
     },
-    "settings.cpu.x87-mode.help.balanced" : {
+    "vimsession.repair-supports-macos-mojave-and-later" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "53-bit hybrid x87 with lossless optimizations and exact fault boundaries."
+            "value" : "Repair supports macOS Mojave and later."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "53位混合x87浮点配合无损优化与精确异常边界。"
+            "value" : "修复支持macOS Mojave及更高版本。"
           }
         }
       }
     },
-    "settings.cpu.x87-mode.help.fast" : {
+    "vimsession.starting-native-graphics-for-setup-assistant" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Global 64-bit double x87 and coalesced loops for maximum speed."
+            "value" : "Starting native %@ graphics for Setup Assistant…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "全局64位双精度x87与循环合并，以获得最高性能。"
+            "value" : "正在为“设置助理”启动原生%@图形支持…"
+          }
+        }
+      }
+    },
+    "vimsession.the-original-system-files-were-restored" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The original system files were restored."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原始系统文件已恢复。"
+          }
+        }
+      }
+    },
+    "vimsession.the-passthroughopengl-command-executor-is-missing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The PassthroughOpenGL command executor is missing."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缺少透传OpenGL命令执行器。"
           }
         }
       }

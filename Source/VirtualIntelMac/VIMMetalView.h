@@ -16,6 +16,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL releaseWithControlOption;
 /// The boot's virtual ISO identity uses Apple's USB-to-ADB position swap.
 @property(nonatomic) BOOL appleISOKeyboard;
+/// Lion (10.7) and newer default to Natural Scrolling inside the guest OS;
+/// Tiger/Leopard/Snow Leopard and Windows do not apply Natural Scrolling in the guest.
+@property(nonatomic) BOOL guestHasNaturalScrolling;
+/// Invoked when the user drops host files onto the VM display.
+@property(nonatomic, copy, nullable) void (^fileDropHandler)(NSArray<NSURL *> *urls, CGPoint normalizedPoint);
 - (void)releaseInputCapture;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
 - (void)releasePressedKeys;

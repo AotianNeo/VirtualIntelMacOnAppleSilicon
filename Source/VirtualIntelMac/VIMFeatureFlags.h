@@ -16,8 +16,8 @@
 
 VIM_FEATURE_FLAG_DEFAULT_OFF(VIMSuspendResumeEnabled, @"VIMEnableSuspendResume")
 VIM_FEATURE_FLAG_DEFAULT_ON(VIMSnapshotsEnabled, @"VIMEnableSnapshots")
-VIM_FEATURE_FLAG_DEFAULT_OFF(VIMSharedFoldersEnabled, @"VIMEnableSharedFolders")
-VIM_FEATURE_FLAG_DEFAULT_OFF(VIMDragAndDropEnabled, @"VIMEnableDragAndDrop")
+VIM_FEATURE_FLAG_DEFAULT_ON(VIMSharedFoldersEnabled, @"VIMEnableSharedFolders")
+VIM_FEATURE_FLAG_DEFAULT_ON(VIMDragAndDropEnabled, @"VIMEnableDragAndDrop")
 VIM_FEATURE_FLAG_DEFAULT_ON(VIMPerformanceHUDEnabled, @"VIMEnablePerformanceHUD")
 VIM_FEATURE_FLAG_DEFAULT_OFF(VIMMultipleDisplaysEnabled, @"VIMEnableMultipleDisplays")
 VIM_FEATURE_FLAG_DEFAULT_ON(VIMMultipleLibrariesEnabled, @"VIMEnableMultipleLibraries")
