@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include "tr_internal.h"
 
 #define MAX_INSNS 96
@@ -13,7 +14,7 @@
 #define MAP_SIZE (1u << MAP_BITS)
 
 u32 *tr_cc;
-bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_hybrid, tr_no_bulk_rep;
+bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_hybrid, tr_no_bulk_rep;
 u32 tr_x87_stubs_mask;
 u32 tr_x87_mode = X87_MODE_ACCURATE;
 bool tr_x87_turbo;
@@ -1555,7 +1556,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             case OP_XRSTOR:
                 emit_monitor_op(in);
                 break;
-            case OP_RDRAND: {
+            case OP_RDRAND:
+            case OP_RDSEED: {
                 // Fast EL0 pop from c->rdrand_buf[--c->rdrand_left]; only trap to SVC_RDRAND on empty buffer (1 in 64).
                 movimm(S2, __builtin_offsetof(EngineCtx, rdrand_buf));
                 add_reg(1, 0, 0, S2, CTX, S2, 0);
@@ -2268,6 +2270,18 @@ void tr_init(const TrConfig *config) {
     compile_inputs_init();
     tr_precise_flags = cfg.precise_flags;
     tr_has_tzcnt = cfg.has_tzcnt_lzcnt;
+    tr_has_i8mm = false;
+    {
+        const char *no_i8mm = getenv("LC_HVDBT_NO_I8MM");
+        if (!no_i8mm)
+            no_i8mm = getenv("ENGINE_NO_I8MM");
+        if (!no_i8mm || strcmp(no_i8mm, "1") != 0) {
+            int i8mm = 0;
+            size_t len = sizeof(i8mm);
+            if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &i8mm, &len, NULL, 0) == 0 && i8mm != 0)
+                tr_has_i8mm = true;
+        }
+    }
     tr_hybrid = cfg.hybrid;
     tr_x87_mode = cfg.x87_mode;
     tr_x87_stubs_mask = (tr_x87_mode >= X87_MODE_BALANCED) ? 0x7FFFFFu : 0u;

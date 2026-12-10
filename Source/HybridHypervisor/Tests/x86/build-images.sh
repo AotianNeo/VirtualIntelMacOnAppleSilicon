@@ -35,6 +35,8 @@ clang "${flags[@]}" -mbmi -mbmi2 -O2 -c "$here/t_bmi.c" -o "$out/t_bmi.o"
 link t_bmi "$out/t_bmi.o" "$out/flatlibc.o"
 clang "${flags[@]}" -march=haswell -O2 -c "$here/t_vex.c" -o "$out/t_vex.o"
 link t_vex "$out/t_vex.o" "$out/flatlibc.o"
+clang "${flags[@]}" -march=haswell -madx -msha -mrdseed -O2 -c "$here/t_adx_shani.c" -o "$out/t_adx_shani.o"
+link t_adx_shani "$out/t_adx_shani.o" "$out/flatlibc.o"
 
 # QEMU's test-i386 in 64-bit mode.
 qemu_tests=${VIM_QEMU_SOURCE:?set VIM_QEMU_SOURCE to the vendored QEMU source}/tests/tcg/i386

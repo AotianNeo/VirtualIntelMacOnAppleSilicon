@@ -2770,6 +2770,55 @@ void emit_int(const Insn *in, int live) {
         case OP_BMI:
             emit_bmi(in, live);
             break;
+        case OP_ADX: {
+            bool is_adox = in->sub != 0;
+            int sf = sz == 8, dst = in->reg, src = in->rm_reg ? in->rm : S0;
+            if (!in->rm_reg)
+                ldst(1, sz, S0, addr_prepare(in, sz));
+            int flag_bit = is_adox ? F_V : F_C;
+            mrs_nzcv(S3);
+            if (!is_adox) {
+                logic_reg(1, 1, 1, S2, XZR, S3); // ~NZCV: x86 CF is stored inverted in NZCV.C (bit 29)
+                ubfx(1, S2, S2, 29, 1);
+            } else {
+                ubfx(1, S2, S3, 28, 1);
+            }
+            if (!sf) {
+                mov_reg(0, S1, dst);
+                mov_reg(0, S0, src);
+                add_reg(1, 0, 0, S1, S1, S0, 0);
+                add_reg(1, 0, 0, S1, S1, S2, 0);
+                lsr_imm(1, S2, S1, 32);
+                mov_reg(0, dst, S1);
+                if (live & flag_bit) {
+                    if (!is_adox) {
+                        logic_reg(1, 1, 1, S2, XZR, S2);
+                        bfi(1, S3, S2, 29, 1);
+                    } else {
+                        bfi(1, S3, S2, 28, 1);
+                    }
+                    msr_nzcv(S3);
+                }
+            } else {
+                add_reg(1, 0, 1, S1, dst, src, 0);
+                cset(S4, 2); // ARM CS: carry out of dst + src
+                add_reg(1, 0, 1, dst, S1, S2, 0);
+                cset(S2, 2); // ARM CS: carry out of (dst + src) + carry_in
+                logic_reg(1, 1, 0, S2, S4, S2);
+                if (live & F_NZCV) {
+                    if (live & flag_bit) {
+                        if (!is_adox) {
+                            logic_reg(1, 1, 1, S2, XZR, S2);
+                            bfi(1, S3, S2, 29, 1);
+                        } else {
+                            bfi(1, S3, S2, 28, 1);
+                        }
+                    }
+                    msr_nzcv(S3);
+                }
+            }
+            break;
+        }
         case OP_FENCE:
             dmb(in->sub == 0 ? 0xB : in->sub == 1 ? 0xA : 0x9);
             break;

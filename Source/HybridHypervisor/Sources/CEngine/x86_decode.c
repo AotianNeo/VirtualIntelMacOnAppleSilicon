@@ -62,7 +62,7 @@ static const char *x87_rare(int esc, u8 m) {
 static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
     const u8 *p = b;
     int rex = 0, sz = 4;
-    bool has_rex = false, p66 = false;
+    bool has_rex = false, p66 = false, has_f2 = false, has_f3 = false;
     u8 last_mand = 0;
     in->addr32 = tr_compat;
     for (;; p++) {
@@ -89,6 +89,10 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
         else if (c == 0xF2 || c == 0xF3) {
             in->rep = c;
             last_mand = c;
+            if (c == 0xF2)
+                has_f2 = true;
+            else
+                has_f3 = true;
         } else
             break;
     }
@@ -975,6 +979,29 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 MODRM();
                 in->op = OP_MOVBE;
                 in->to_reg = false;
+            } else if (opc == 0x38 && p[0] == 0xF6 && !in->lock &&
+                       ((p66 && !has_f2 && !has_f3) || (has_f3 && !has_f2 && !p66))) {
+                // ADX: 66 0F 38 F6 = adcx (CF only), F3 0F 38 F6 = adox (OF only); 32/64-bit only.
+                bool is_adox = has_f3;
+                p++;
+                MODRM();
+                in->op = OP_ADX;
+                in->sub = is_adox ? 1 : 0;
+                in->rep = 0;
+                w = (rex & 8) ? 8 : 4;
+                in->reads = is_adox ? F_V : F_C;
+                in->writes = is_adox ? F_V : F_C;
+            } else if (mand == 0 && !in->lock &&
+                       ((opc == 0x38 && p[0] >= 0xC8 && p[0] <= 0xCD) || (opc == 0x3A && p[0] == 0xCC))) {
+                // SHA-NI (NP 0F 38 C8..CD: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2; NP 0F 3A CC ib: sha1rnds4).
+                bool imm = opc == 0x3A;
+                opc = *p++;
+                SSE_FORM();
+                in->sub = imm ? 7 : 6;
+                if (imm) {
+                    in->has_imm = true;
+                    in->imm = *p++;
+                }
             } else if ((mand == 0x66 || mand == 0) && ((opc == 0x38 && (p[0] <= 0x0B || (p[0] >= 0x1C && p[0] <= 0x1E))) || (opc == 0x3A && p[0] == 0x0F))) {
                 // SSSE3. macOS compilers assume it for x86_64, so real binaries contain it.
                 bool imm = opc == 0x3A;
@@ -1150,6 +1177,9 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 in->writes = F_Z;
             } else if ((in->reg & 7) == 6 && in->rm_reg && (!mand || mand == 0x66) && !tr_compat && tr_has_tzcnt) {
                 in->op = OP_RDRAND;
+                in->writes = F_ARITH;
+            } else if ((in->reg & 7) == 7 && in->rm_reg && !has_f2 && !has_f3 && !in->lock) {
+                in->op = OP_RDSEED;
                 in->writes = F_ARITH;
             } else
                 set_bad(in, "0F C7 group entry");
