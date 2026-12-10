@@ -1650,6 +1650,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 environment[@"ANGLE_DEFAULT_PLATFORM"]=@"metal";
                 environment[@"DYLD_FALLBACK_LIBRARY_PATH"]=neptuneLibPath;
                 environment[@"RENDER_SERVER_EXEC_PATH"]=neptuneRenderServer;
+                if(![environment[@"DXMT_SHADER_CACHE_PATH"] length]) {
+                    NSString *cacheDir=[self.machine.URL.path stringByAppendingPathComponent:@"State/dxmt-shader-cache"];
+                    [NSFileManager.defaultManager createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+                    environment[@"DXMT_SHADER_CACHE_PATH"]=cacheDir;
+                }
                 if(!environment[@"VIRGL_LOG_LEVEL"])environment[@"VIRGL_LOG_LEVEL"]=@"info";
             }
             self.task.environment=environment;

@@ -1,15 +1,85 @@
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index cc1be7b..0172fdf 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -5,7 +5,7 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 32
++#define AIRCONV_VERSION 34
+ 
+ #ifdef __cplusplus
+ #include <string>
+@@ -298,6 +298,7 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
+   void *next;
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+   bool strip_topology;
++  bool rasterization_disabled;
+ };
+ 
+ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
 diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
-index 7c9d49f..b4fdf84 100644
+index 7c9d49f..910919a 100644
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -580,34 +580,55 @@ llvm::Error convert_dxbc_vertex_shader(
+@@ -559,9 +559,36 @@ llvm::Error convert_dxbc_vertex_shader(
+       });
+     }
+   }
++  bool is_indexed_so = vertex_so && ia_layout && ia_layout->index_buffer_format != SM50_INDEX_BUFFER_FORMAT_NONE;
++  uint32_t so_draw_argument_idx = ~0u;
++  uint32_t so_index_buffer_idx = ~0u;
+   if (vertex_so) {
+     auto bv = func_signature.DefineInput(air::InputBaseVertex{});
+     auto vid = func_signature.DefineInput(air::InputVertexID{});
++    if (is_indexed_so) {
++      so_draw_argument_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++        .buffer_size = {},
++        .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
++        .array_size = 0,
++        .memory_access = air::MemoryAccess::read,
++        .address_space = air::AddressSpace::constant,
++        .type = air::MSLWhateverStruct{"draw_indexed_arguments", types._dxmt_draw_indexed_arguments},
++        .arg_name = "draw_arguments",
++        .raster_order_group = {}
++      });
++      so_index_buffer_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++        .buffer_size = {},
++        .location_index = SM50_BINDING_INDEX_INDEX_BUFFER,
++        .array_size = 0,
++        .memory_access = air::MemoryAccess::read,
++        .address_space = air::AddressSpace::device,
++        .type = ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_UINT16
++                    ? air::MSLRepresentableType(air::MSLUshort{})
++                    : air::MSLRepresentableType(air::MSLUint{}),
++        .arg_name = "index_buffer",
++        .raster_order_group = {}
++      });
++    }
+     auto so_table = func_signature.DefineInput(air::ArgumentBindingBuffer{
+       .buffer_size = {},
+       .location_index = SM50_BINDING_INDEX_STREAM_OUTPUT0,
+@@ -580,34 +607,66 @@ llvm::Error convert_dxbc_vertex_shader(
        auto so_entries = builder.CreateBitCast(
            ctx.function->getArg(so_table), so_entries_type->getPointerTo((uint32_t)air::AddressSpace::constant)
        );
 -      auto slot0_entry =
 -          builder.CreateLoad(so_entries_type, builder.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, 0));
 -      auto slot0 = builder.CreateExtractValue(slot0_entry, {0});
-       auto adjusted_vertex_id = builder.CreateSub(vertex_id, base_vertex);
+-      auto adjusted_vertex_id = builder.CreateSub(vertex_id, base_vertex);
++      llvm::Value *adjusted_vertex_id = nullptr;
++      if (is_indexed_so) {
++        auto draw_args = builder.CreateLoad(
++          ctx.types._dxmt_draw_indexed_arguments, ctx.function->getArg(so_draw_argument_idx)
++        );
++        auto index_count = builder.CreateExtractValue(draw_args, 0);
++        adjusted_vertex_id = builder.CreateAdd(
++          builder.CreateMul(ctx.resource.instance_id, index_count), vertex_id
++        );
++      } else {
++        adjusted_vertex_id = builder.CreateSub(vertex_id, base_vertex);
++      }
        auto output_regs = builder.CreateBitOrPointerCast(
          ctx.resource.output.ptr_int4, llvm::PointerType::get(ctx.types._int, 0)
        );
@@ -81,6 +151,349 @@ index 7c9d49f..b4fdf84 100644
        }
        return nullptr;
      });
+@@ -661,13 +720,31 @@ llvm::Error convert_dxbc_vertex_shader(
+ 
+   setup_metal_version(module, metal_version);
+ 
+-  resource_map.vertex_id_with_base = function->getArg(vertex_idx);
+-  resource_map.base_vertex_id = function->getArg(base_vertex_idx);
+   resource_map.instance_id_with_base = function->getArg(instance_idx);
+   resource_map.base_instance_id = function->getArg(base_instance_idx);
+-  resource_map.vertex_id = builder.CreateSub(
+-    resource_map.vertex_id_with_base, resource_map.base_vertex_id
+-  );
++  if (is_indexed_so) {
++    auto draw_idx = function->getArg(vertex_idx);
++    auto draw_arguments = builder.CreateLoad(
++      types._dxmt_draw_indexed_arguments, function->getArg(so_draw_argument_idx)
++    );
++    auto start_index = builder.CreateExtractValue(draw_arguments, 2);
++    auto base_vertex = builder.CreateExtractValue(draw_arguments, 3);
++    auto index_buffer = function->getArg(so_index_buffer_idx);
++    auto index_buffer_element_type = index_buffer->getType()->getNonOpaquePointerElementType();
++    auto raw_index = builder.CreateLoad(
++      index_buffer_element_type,
++      builder.CreateGEP(index_buffer_element_type, index_buffer, {builder.CreateAdd(start_index, draw_idx)})
++    );
++    resource_map.vertex_id = builder.CreateZExt(raw_index, types._int);
++    resource_map.base_vertex_id = base_vertex;
++    resource_map.vertex_id_with_base = builder.CreateAdd(resource_map.vertex_id, resource_map.base_vertex_id);
++  } else {
++    resource_map.vertex_id_with_base = function->getArg(vertex_idx);
++    resource_map.base_vertex_id = function->getArg(base_vertex_idx);
++    resource_map.vertex_id = builder.CreateSub(
++      resource_map.vertex_id_with_base, resource_map.base_vertex_id
++    );
++  }
+   resource_map.instance_id = builder.CreateSub(
+     resource_map.instance_id_with_base, resource_map.base_instance_id
+   );
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index 467bbc2..67064ec 100644
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -105,12 +105,18 @@ convert_dxbc_geometry_shader(
+   auto shader_info = &(pShaderInternal->shader_info);
+ 
+   bool is_strip = false;
++  bool rasterization_disabled = false;
+ 
+   uint32_t max_output_register = pShaderInternal->max_output_register;
+   SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
+   if (args_get_data<SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA>(pArgs, &pso_data)) {
+     is_strip = pso_data->strip_topology;
++    rasterization_disabled = pso_data->rasterization_disabled;
+   }
++  SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA *gs_so = nullptr;
++  args_get_data<SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT, SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA>(
++      pArgs, &gs_so
++  );
+   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
+   SM50_SHADER_FLAG shader_flags = {};
+   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
+@@ -161,6 +167,19 @@ convert_dxbc_geometry_shader(
+   // it's intended to declare a bit more max primitive count
+   auto mesh_idx = func_signature.DefineInput(air::InputMesh{(uint32_t)max_vertex_out, (uint32_t)max_vertex_out, topology});
+   uint32_t tg_in_grid_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
++  uint32_t so_table = ~0u;
++  if (gs_so) {
++    so_table = func_signature.DefineInput(air::ArgumentBindingBuffer{
++      .buffer_size = {},
++      .location_index = SM50_BINDING_INDEX_STREAM_OUTPUT0,
++      .array_size = 0,
++      .memory_access = air::MemoryAccess::read,
++      .address_space = air::AddressSpace::constant,
++      .type = air::MSLUint{},
++      .arg_name = "stream_outputs",
++      .raster_order_group = {}
++    });
++  }
+ 
+   if (pShaderInternal->clip_distance_scalars.size() > 0) {
+     func_signature.DefineMeshVertexOutput(
+@@ -200,6 +219,77 @@ convert_dxbc_geometry_shader(
+   auto primitive_count = builder.CreateAlloca(types._int, nullptr, "primitive_count");
+   builder.CreateStore(zero_const, primitive_count);
+ 
++  auto *so_vertex_ty = llvm::ArrayType::get(types._int4, std::max(1u, max_output_register));
++  llvm::AllocaInst *so_emit_count = nullptr;
++  llvm::AllocaInst *so_prev0 = nullptr;
++  llvm::AllocaInst *so_prev1 = nullptr;
++  if (gs_so) {
++    so_emit_count = builder.CreateAlloca(types._int, nullptr, "so_emit_count");
++    builder.CreateStore(zero_const, so_emit_count);
++    if (topology == air::MeshOutputTopology::Line || topology == air::MeshOutputTopology::Triangle) {
++      so_prev0 = builder.CreateAlloca(so_vertex_ty, nullptr, "so_prev0");
++    }
++    if (topology == air::MeshOutputTopology::Triangle) {
++      so_prev1 = builder.CreateAlloca(so_vertex_ty, nullptr, "so_prev1");
++    }
++  }
++  llvm::Value *invocation_id = nullptr;
++
++  auto copy_regs = [&](llvm::Value *dst_ptr, llvm::Value *src_ptr) {
++    for (unsigned r = 0; r < max_output_register; r++) {
++      auto *s = builder.CreateConstGEP2_32(so_vertex_ty, src_ptr, 0, r);
++      auto *d = builder.CreateConstGEP2_32(so_vertex_ty, dst_ptr, 0, r);
++      builder.CreateStore(builder.CreateLoad(types._int4, s), d);
++    }
++  };
++
++  auto emit_so_vertex = [&](llvm::Value *so_vertex_idx, llvm::Value *src_ptr_int4) {
++    auto so_entries_type = types._dxmt_stream_output_buffer_entry;
++    auto so_entries = builder.CreateBitCast(
++        function->getArg(so_table), so_entries_type->getPointerTo((uint32_t)air::AddressSpace::constant));
++    auto output_regs = builder.CreateBitOrPointerCast(
++        src_ptr_int4, llvm::PointerType::get(types._int, 0));
++    for (unsigned slot = 0; slot < 4; slot++) {
++      if (gs_so->strides[slot] == 0)
++        continue;
++      bool has_elem = false;
++      for (unsigned i = 0; i < gs_so->num_elements; i++) {
++        if (gs_so->elements[i].reg_id != 0xffffffff && gs_so->elements[i].output_slot == slot) {
++          has_elem = true;
++          break;
++        }
++      }
++      if (!has_elem)
++        continue;
++      auto slot_entry = builder.CreateLoad(
++          so_entries_type, builder.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, slot));
++      auto slot_ptr = builder.CreateExtractValue(slot_entry, {0});
++      auto *null_ptr = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(slot_ptr->getType()));
++      auto *is_bound = builder.CreateICmpNE(slot_ptr, null_ptr);
++      auto *write_bb = llvm::BasicBlock::Create(context, "gs_so_write_" + std::to_string(slot), function);
++      auto *done_bb = llvm::BasicBlock::Create(context, "gs_so_done_" + std::to_string(slot), function);
++      builder.CreateCondBr(is_bound, write_bb, done_bb);
++      builder.SetInsertPoint(write_bb);
++      for (unsigned i = 0; i < gs_so->num_elements; i++) {
++        auto &element = gs_so->elements[i];
++        if (element.reg_id == 0xffffffff || element.output_slot != slot)
++          continue;
++        if (element.reg_id >= max_output_register)
++          continue;
++        auto *ptr = builder.CreateConstGEP1_32(
++            types._int, output_regs, (unsigned)(element.reg_id * 4 + element.component));
++        auto *target_offset = builder.CreateAdd(
++            builder.CreateMul(so_vertex_idx, builder.getInt32(gs_so->strides[slot])),
++            builder.getInt32(element.offset));
++        auto *target_ptr = builder.CreateGEP(
++            types._int, slot_ptr, {builder.CreateLShr(target_offset, 2)});
++        builder.CreateStore(builder.CreateLoad(types._int, ptr), target_ptr, true);
++      }
++      builder.CreateBr(done_bb);
++      builder.SetInsertPoint(done_bb);
++    }
++  };
++
+   auto mesh_ptr = function->getArg(mesh_idx);
+ 
+   resource_map.mesh = mesh_ptr;
+@@ -229,24 +319,60 @@ convert_dxbc_geometry_shader(
+           builder.CreateICmpEQ(zero_const, builder.CreateAnd(current_write_vertex, one_const)), types._int
+       );
+ 
+-      MeshOutputContext gs_out_ctx{current_vertex_with_offset, current_primitive_idx};
+-      for (auto &h : gs_output_handlers) {
+-        co_yield h(gs_out_ctx);
++      if (gs_so) {
++        auto *so_tri_bb = llvm::BasicBlock::Create(context, "gs_so_tri", function);
++        auto *so_tri_done_bb = llvm::BasicBlock::Create(context, "gs_so_tri_done", function);
++        auto *has_tri = builder.CreateICmpUGE(current_write_vertex, two_const);
++        builder.CreateCondBr(has_tri, so_tri_bb, so_tri_done_bb);
++        builder.SetInsertPoint(so_tri_bb);
++        auto *cur_emit_cnt = builder.CreateLoad(types._int, so_emit_count);
++        uint32_t max_so_verts = max_vertex_out > 2 ? (uint32_t)(3 * (max_vertex_out - 2)) : 0u;
++        auto *base_idx = builder.CreateAdd(
++            builder.CreateMul(invocation_id, builder.getInt32(max_so_verts)),
++            cur_emit_cnt);
++        auto *odd_vtx = builder.CreateICmpNE(builder.CreateAnd(current_write_vertex, one_const), zero_const);
++        auto *even_bb = llvm::BasicBlock::Create(context, "gs_so_tri_even", function);
++        auto *odd_bb = llvm::BasicBlock::Create(context, "gs_so_tri_odd", function);
++        auto *tri_merge_bb = llvm::BasicBlock::Create(context, "gs_so_tri_merge", function);
++        builder.CreateCondBr(odd_vtx, odd_bb, even_bb);
++        builder.SetInsertPoint(even_bb);
++        emit_so_vertex(base_idx, so_prev0);
++        emit_so_vertex(builder.CreateAdd(base_idx, one_const), so_prev1);
++        emit_so_vertex(builder.CreateAdd(base_idx, two_const), resource_map.output.ptr_int4);
++        builder.CreateBr(tri_merge_bb);
++        builder.SetInsertPoint(odd_bb);
++        emit_so_vertex(base_idx, so_prev0);
++        emit_so_vertex(builder.CreateAdd(base_idx, one_const), resource_map.output.ptr_int4);
++        emit_so_vertex(builder.CreateAdd(base_idx, two_const), so_prev1);
++        builder.CreateBr(tri_merge_bb);
++        builder.SetInsertPoint(tri_merge_bb);
++        builder.CreateStore(builder.CreateAdd(cur_emit_cnt, builder.getInt32(3)), so_emit_count);
++        builder.CreateBr(so_tri_done_bb);
++        builder.SetInsertPoint(so_tri_done_bb);
++        copy_regs(so_prev0, so_prev1);
++        copy_regs(so_prev1, resource_map.output.ptr_int4);
+       }
+-      emit_clip_distances(current_vertex_with_offset);
+ 
+-      auto triple_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(3));
+-      air.CreateSetMeshIndex(
+-          builder.CreateAdd(triple_primitive_idx, zero_const), current_vertex_with_offset
+-      );
+-      air.CreateSetMeshIndex(
+-          builder.CreateAdd(triple_primitive_idx, one_const),
+-          builder.CreateSub(builder.CreateAdd(current_vertex_with_offset, two_const), even_winding)
+-      );
+-      air.CreateSetMeshIndex(
+-          builder.CreateAdd(triple_primitive_idx, two_const),
+-          builder.CreateAdd(builder.CreateAdd(current_vertex_with_offset, one_const), even_winding)
+-      );
++      if (!(gs_so && rasterization_disabled)) {
++        MeshOutputContext gs_out_ctx{current_vertex_with_offset, current_primitive_idx};
++        for (auto &h : gs_output_handlers) {
++          co_yield h(gs_out_ctx);
++        }
++        emit_clip_distances(current_vertex_with_offset);
++
++        auto triple_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(3));
++        air.CreateSetMeshIndex(
++            builder.CreateAdd(triple_primitive_idx, zero_const), current_vertex_with_offset
++        );
++        air.CreateSetMeshIndex(
++            builder.CreateAdd(triple_primitive_idx, one_const),
++            builder.CreateSub(builder.CreateAdd(current_vertex_with_offset, two_const), even_winding)
++        );
++        air.CreateSetMeshIndex(
++            builder.CreateAdd(triple_primitive_idx, two_const),
++            builder.CreateAdd(builder.CreateAdd(current_vertex_with_offset, one_const), even_winding)
++        );
++      }
+ 
+       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
+ 
+@@ -280,20 +406,41 @@ convert_dxbc_geometry_shader(
+       auto current_primitive_count = builder.CreateLoad(types._int, primitive_count);
+       auto current_primitive_idx = builder.CreateAdd(current_primitive_count, current_write_vertex);
+ 
+-      MeshOutputContext gs_out_ctx{current_vertex_with_offset, current_primitive_idx};
+-      for (auto &h : gs_output_handlers) {
+-        co_yield h(gs_out_ctx);
++      if (gs_so) {
++        auto *so_line_bb = llvm::BasicBlock::Create(context, "gs_so_line", function);
++        auto *so_line_done_bb = llvm::BasicBlock::Create(context, "gs_so_line_done", function);
++        auto *has_line = builder.CreateICmpUGE(current_write_vertex, one_const);
++        builder.CreateCondBr(has_line, so_line_bb, so_line_done_bb);
++        builder.SetInsertPoint(so_line_bb);
++        auto *cur_emit_cnt = builder.CreateLoad(types._int, so_emit_count);
++        uint32_t max_so_verts = max_vertex_out > 1 ? (uint32_t)(2 * (max_vertex_out - 1)) : 0u;
++        auto *base_idx = builder.CreateAdd(
++            builder.CreateMul(invocation_id, builder.getInt32(max_so_verts)),
++            cur_emit_cnt);
++        emit_so_vertex(base_idx, so_prev0);
++        emit_so_vertex(builder.CreateAdd(base_idx, one_const), resource_map.output.ptr_int4);
++        builder.CreateStore(builder.CreateAdd(cur_emit_cnt, two_const), so_emit_count);
++        builder.CreateBr(so_line_done_bb);
++        builder.SetInsertPoint(so_line_done_bb);
++        copy_regs(so_prev0, resource_map.output.ptr_int4);
+       }
+-      emit_clip_distances(current_vertex_with_offset);
+ 
+-      auto double_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(2));
+-      air.CreateSetMeshIndex(
+-          builder.CreateAdd(double_primitive_idx, zero_const), current_vertex_with_offset
+-      );
+-      air.CreateSetMeshIndex(
+-          builder.CreateAdd(double_primitive_idx, one_const),
+-          builder.CreateAdd(current_vertex_with_offset, one_const)
+-      );
++      if (!(gs_so && rasterization_disabled)) {
++        MeshOutputContext gs_out_ctx{current_vertex_with_offset, current_primitive_idx};
++        for (auto &h : gs_output_handlers) {
++          co_yield h(gs_out_ctx);
++        }
++        emit_clip_distances(current_vertex_with_offset);
++
++        auto double_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(2));
++        air.CreateSetMeshIndex(
++            builder.CreateAdd(double_primitive_idx, zero_const), current_vertex_with_offset
++        );
++        air.CreateSetMeshIndex(
++            builder.CreateAdd(double_primitive_idx, one_const),
++            builder.CreateAdd(current_vertex_with_offset, one_const)
++        );
++      }
+ 
+       co_return {};
+     };
+@@ -320,12 +467,21 @@ convert_dxbc_geometry_shader(
+       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
+       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
+ 
+-      MeshOutputContext gs_out_ctx{current_write_vertex, current_write_vertex};
+-      for (auto &h : gs_output_handlers) {
+-        co_yield h(gs_out_ctx);
++      if (gs_so) {
++        auto *so_idx = builder.CreateAdd(
++            builder.CreateMul(invocation_id, builder.getInt32((uint32_t)max_vertex_out)),
++            current_write_vertex);
++        emit_so_vertex(so_idx, resource_map.output.ptr_int4);
++      }
++
++      if (!(gs_so && rasterization_disabled)) {
++        MeshOutputContext gs_out_ctx{current_write_vertex, current_write_vertex};
++        for (auto &h : gs_output_handlers) {
++          co_yield h(gs_out_ctx);
++        }
++        emit_clip_distances(current_write_vertex);
++        air.CreateSetMeshIndex(current_write_vertex, current_write_vertex);
+       }
+-      emit_clip_distances(current_write_vertex);
+-      air.CreateSetMeshIndex(current_write_vertex, current_write_vertex);
+       co_return {};
+     };
+     resource_map.call_cut = []() -> IREffect {
+@@ -341,6 +497,13 @@ convert_dxbc_geometry_shader(
+       builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
+ 
+   resource_map.patch_id = builder.CreateAdd(builder.CreateMul(warp_id, builder.getInt32(warp_primitive_count)), primitive_id_in_warp);
++  invocation_id = resource_map.patch_id;
++  if (pShaderInternal->gs_instance_count > 1) {
++    invocation_id = builder.CreateAdd(
++        builder.CreateMul(resource_map.patch_id, builder.getInt32(pShaderInternal->gs_instance_count)),
++        resource_map.gs_instance_id
++    );
++  }
+ 
+   auto input_per_vertex_type = llvm::ArrayType::get(types._int4, pVertexStage->max_output_register);
+   auto input_per_vertex_type_float = llvm::ArrayType::get(types._float4, pVertexStage->max_output_register);
+@@ -510,7 +673,11 @@ convert_dxbc_geometry_shader(
+   if (auto err = resource_map.call_cut().build(ctx).takeError()) {
+     return err;
+   }
+-  air.CreateSetMeshPrimitiveCount(builder.CreateLoad(types._int, primitive_count));
++  if (gs_so && rasterization_disabled) {
++    air.CreateSetMeshPrimitiveCount(zero_const);
++  } else {
++    air.CreateSetMeshPrimitiveCount(builder.CreateLoad(types._int, primitive_count));
++  }
+ 
+   builder.CreateRetVoid();
+   module.getOrInsertNamedMetadata("air.mesh")->addOperand(function_metadata);
 diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
 index 8ed8a4e..fd07d52 100644
 --- a/src/d3d11/d3d11_buffer.cpp
@@ -138,10 +551,108 @@ index 46326e1..0b074bb 100644
           * record time (the GPU-visible copy of a dynamic name is not CPU
           * readable at encode time) */
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index 5df605e..165c242 100644
+index 5df605e..0ac08ae 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1832,6 +1832,11 @@ public:
+@@ -1343,6 +1343,48 @@ public:
+     if (status == DrawCallStatus::Tessellation) {
+       return TessellationDrawIndexed(ControlPointCount, IndexCount, StartIndexLocation, BaseVertexLocation, 1, 0);
+     };
++    if (auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
++      bool ds_enabled =
++          (state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state)
++              ->IsEnabled();
++      bool rast_enabled = (state_.ShaderStages[PipelineStage::Pixel].Shader || ds_enabled) &&
++                          (so_layout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
++      WMTPrimitiveType DrawPrim = rast_enabled ? Primitive : WMTPrimitiveTypePoint;
++      auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
++      auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
++      EmitOP([DrawPrim, IndexBufferOffset, IndexCount, StartIndexLocation, BaseVertexLocation,
++              draw_arguments_offset](ArgumentEncodingContext &enc) {
++        DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument =
++            enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
++        draw_argument->IndexCount = IndexCount;
++        draw_argument->InstanceCount = 1;
++        draw_argument->StartIndex = StartIndexLocation;
++        draw_argument->BaseVertex = BaseVertexLocation;
++        draw_argument->StartInstance = 0;
++
++        enc.bumpVisibilityResultOffset();
++        auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
++        enc.resolveRenderPassBarrier();
++        enc.currentRenderEncoder()->use_emulated_so = 1;
++        auto &ib_cmd = enc.encodeRenderCommand<wmtcmd_render_setbuffer>();
++        ib_cmd.type = WMTRenderCommandSetVertexBuffer;
++        ib_cmd.buffer = index_buffer;
++        ib_cmd.offset = IndexBufferOffset + index_sub_offset;
++        ib_cmd.index = SM50_BINDING_INDEX_INDEX_BUFFER;
++        auto &da_cmd = enc.encodeRenderCommand<wmtcmd_render_setbufferoffset>();
++        da_cmd.type = WMTRenderCommandSetVertexBufferOffset;
++        da_cmd.offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
++        da_cmd.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
++        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
++        cmd.type = WMTRenderCommandDraw;
++        cmd.primitive_type = DrawPrim;
++        cmd.vertex_start = 0;
++        cmd.vertex_count = IndexCount;
++        cmd.base_instance = 0;
++        cmd.instance_count = 1;
++      });
++      return;
++    }
+     auto IndexType =
+         state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
+     auto IndexBufferOffset =
+@@ -1430,6 +1472,48 @@ public:
+           StartInstanceLocation
+       );
+     }
++    if (auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
++      bool ds_enabled =
++          (state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state)
++              ->IsEnabled();
++      bool rast_enabled = (state_.ShaderStages[PipelineStage::Pixel].Shader || ds_enabled) &&
++                          (so_layout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
++      WMTPrimitiveType DrawPrim = rast_enabled ? Primitive : WMTPrimitiveTypePoint;
++      auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
++      auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
++      EmitOP([DrawPrim, IndexBufferOffset, IndexCountPerInstance, InstanceCount, StartIndexLocation,
++              BaseVertexLocation, StartInstanceLocation, draw_arguments_offset](ArgumentEncodingContext &enc) {
++        DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument =
++            enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
++        draw_argument->IndexCount = IndexCountPerInstance;
++        draw_argument->InstanceCount = InstanceCount;
++        draw_argument->StartIndex = StartIndexLocation;
++        draw_argument->BaseVertex = BaseVertexLocation;
++        draw_argument->StartInstance = StartInstanceLocation;
++
++        enc.bumpVisibilityResultOffset();
++        auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
++        enc.resolveRenderPassBarrier();
++        enc.currentRenderEncoder()->use_emulated_so = 1;
++        auto &ib_cmd = enc.encodeRenderCommand<wmtcmd_render_setbuffer>();
++        ib_cmd.type = WMTRenderCommandSetVertexBuffer;
++        ib_cmd.buffer = index_buffer;
++        ib_cmd.offset = IndexBufferOffset + index_sub_offset;
++        ib_cmd.index = SM50_BINDING_INDEX_INDEX_BUFFER;
++        auto &da_cmd = enc.encodeRenderCommand<wmtcmd_render_setbufferoffset>();
++        da_cmd.type = WMTRenderCommandSetVertexBufferOffset;
++        da_cmd.offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
++        da_cmd.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
++        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
++        cmd.type = WMTRenderCommandDraw;
++        cmd.primitive_type = DrawPrim;
++        cmd.vertex_start = 0;
++        cmd.vertex_count = IndexCountPerInstance;
++        cmd.base_instance = StartInstanceLocation;
++        cmd.instance_count = InstanceCount;
++      });
++      return;
++    }
+     auto IndexType =
+         state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
+     auto IndexBufferOffset =
+@@ -1832,6 +1916,11 @@ public:
    DrawAuto() override {
      std::lock_guard<mutex_t> lock(mutex);
  
@@ -153,7 +664,24 @@ index 5df605e..165c242 100644
      EmitST([](ArgumentEncodingContext &enc) { enc.setCompatibilityFlag(FeatureCompatibility::UnsupportedDrawAuto); });
    }
  
-@@ -2262,13 +2267,25 @@ public:
+@@ -1981,7 +2070,15 @@ public:
+       state_.InputAssembler.IndexBuffer = nullptr;
+       EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
+     }
+-    state_.InputAssembler.IndexBufferFormat = Format;
++    if (state_.InputAssembler.IndexBufferFormat != Format) {
++      state_.InputAssembler.IndexBufferFormat = Format;
++      if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady ||
++          cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
++          (cmdbuf_state == CommandBufferState::RenderPipelineReady &&
++           com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()))) {
++        InvalidateRenderPipeline();
++      }
++    }
+     state_.InputAssembler.IndexBufferOffset = Offset;
+   }
+   void
+@@ -2262,13 +2359,25 @@ public:
      if (!ValidateMultiSOTargets(NumBuffers, ppSOTargets))
        return;
  
@@ -180,7 +708,7 @@ index 5df605e..165c242 100644
            if (offset != entry.Offset) {
              state_.StreamOutput.Targets.set_dirty(slot);
              entry.Offset = offset;
-@@ -2279,7 +2296,7 @@ public:
+@@ -2279,7 +2388,7 @@ public:
            continue;
          }
          entry.Buffer = pBuffer;
@@ -189,7 +717,7 @@ index 5df605e..165c242 100644
          SOResolveSRVHazard(pBuffer);
          ResolveIAHazard(pBuffer);
          /**
-@@ -3410,6 +3427,10 @@ public:
+@@ -3410,6 +3519,10 @@ public:
          if constexpr (stage == PipelineStage::Vertex) {
            state_.InputAssembler.VertexBuffers.set_dirty();
          }
@@ -200,7 +728,7 @@ index 5df605e..165c242 100644
          if constexpr (stage == PipelineStage::Compute) {
            state_.ComputeStageUAV.UAVs.set_dirty();
          } else {
-@@ -4471,6 +4492,39 @@ public:
+@@ -4471,6 +4584,39 @@ public:
      std::lock_guard<mutex_t> lock(mutex);
  
      if (auto dst = GetTexture(cmd.pDst)) {
@@ -240,7 +768,7 @@ index 5df605e..165c242 100644
        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
          /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
           * Metal texture is uncompressed, so decompress on the way in */
-@@ -4828,22 +4882,28 @@ public:
+@@ -4828,22 +4974,28 @@ public:
          dsv_info.PixelFormat = state_.OutputMerger.DSV->pixelFormat();
          dsv_info.ReadOnlyFlags =  state_.OutputMerger.DSV->readonlyFlags();
        } else if (effective_render_target == 0) {
@@ -282,7 +810,17 @@ index 5df605e..165c242 100644
        }
  
        auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
-@@ -5014,7 +5074,7 @@ public:
+@@ -5002,6 +5154,9 @@ public:
+       Desc.PixelShader = nullptr; // Even rasterization is disabled, Metal still checks if VS-PS signatures match.
+     Desc.SampleMask = state_.OutputMerger.SampleMask;
+     Desc.GSPassthrough = GS ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
++    if (Desc.GeometryShader != nullptr && Desc.SOLayout != nullptr) {
++      Desc.GSPassthrough = ~0u;
++    }
+     if (unlikely(Desc.GSPassthrough == ~0u && Desc.GeometryShader != nullptr)) {
+       Desc.GSStripTopology = is_strip_topology(state_.InputAssembler.Topology);
+     } else {
+@@ -5014,13 +5169,19 @@ public:
      } else {
        Desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
      }
@@ -291,7 +829,20 @@ index 5df605e..165c242 100644
    }
  
    template <bool IndexedDraw>
-@@ -5055,12 +5115,12 @@ public:
+   DrawCallStatus
+   FinalizeTessellationRenderPipeline() {
+-    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
++    SM50_INDEX_BUFFER_FORMAT expected_ib_fmt = IndexedDraw
++        ? (state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT
++               ? SM50_INDEX_BUFFER_FORMAT_UINT32
++               : SM50_INDEX_BUFFER_FORMAT_UINT16)
++        : SM50_INDEX_BUFFER_FORMAT_NONE;
++    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady &&
++        active_pipeline_index_format_ == expected_ib_fmt)
+       return DrawCallStatus::Tessellation;
+     auto HS = GetManagedShader<PipelineStage::Hull>();
+     if (!HS) {
+@@ -5055,12 +5216,12 @@ public:
        return DrawCallStatus::Invalid;
      }
  
@@ -306,7 +857,28 @@ index 5df605e..165c242 100644
        return DrawCallStatus::Invalid;
      }
  
-@@ -5110,11 +5170,13 @@ public:
+@@ -5083,6 +5244,7 @@ public:
+     });
+ 
+     cmdbuf_state = CommandBufferState::TessellationRenderPipelineReady;
++    active_pipeline_index_format_ = pipelineDesc.IndexBufferFormat;
+ 
+     if (previous_render_pipeline_state != CommandBufferState::TessellationRenderPipelineReady) {
+       state_.InputAssembler.VertexBuffers.set_dirty();
+@@ -5104,17 +5266,25 @@ public:
+   template <bool IndexedDraw>
+   DrawCallStatus
+   FinalizeGeometryRenderPipeline() {
+-    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
++    SM50_INDEX_BUFFER_FORMAT expected_ib_fmt = IndexedDraw
++        ? (state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT
++               ? SM50_INDEX_BUFFER_FORMAT_UINT32
++               : SM50_INDEX_BUFFER_FORMAT_UINT16)
++        : SM50_INDEX_BUFFER_FORMAT_NONE;
++    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady &&
++        active_pipeline_index_format_ == expected_ib_fmt)
+       return DrawCallStatus::Geometry;
+     if (!SwitchToRenderEncoder()) {
        return DrawCallStatus::Invalid;
      }
  
@@ -322,7 +894,46 @@ index 5df605e..165c242 100644
      EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
        auto render_encoder = enc.currentRenderEncoder();
        render_encoder->use_geometry = 1;
-@@ -5170,12 +5232,14 @@ public:
+@@ -5132,6 +5302,7 @@ public:
+     });
+ 
+     cmdbuf_state = CommandBufferState::GeometryRenderPipelineReady;
++    active_pipeline_index_format_ = pipelineDesc.IndexBufferFormat;
+ 
+     if (previous_render_pipeline_state != CommandBufferState::GeometryRenderPipelineReady) {
+       state_.InputAssembler.VertexBuffers.set_dirty();
+@@ -5141,6 +5312,8 @@ public:
+       state_.ShaderStages[PipelineStage::Geometry].ConstantBuffers.set_dirty();
+       state_.ShaderStages[PipelineStage::Geometry].SRVs.set_dirty();
+       state_.ShaderStages[PipelineStage::Geometry].Samplers.set_dirty();
++      if (state_.StreamOutput.Targets.any_bound())
++        state_.StreamOutput.Targets.set_dirty();
+       previous_render_pipeline_state = CommandBufferState::GeometryRenderPipelineReady;
+     }
+ 
+@@ -5157,11 +5330,19 @@ public:
+     if (state_.ShaderStages[PipelineStage::Hull].Shader) {
+       return FinalizeTessellationRenderPipeline<IndexedDraw>();
+     }
+-    if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
++    SM50_INDEX_BUFFER_FORMAT expected_ib_fmt = IndexedDraw
++        ? (state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT
++               ? SM50_INDEX_BUFFER_FORMAT_UINT32
++               : SM50_INDEX_BUFFER_FORMAT_UINT16)
++        : SM50_INDEX_BUFFER_FORMAT_NONE;
++    if (cmdbuf_state == CommandBufferState::RenderPipelineReady &&
++        (!com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()) ||
++         active_pipeline_index_format_ == expected_ib_fmt))
+       return DrawCallStatus::Ordinary;
+     auto GS = GetManagedShader<PipelineStage::Geometry>();
+     if (GS) {
+-      if (GS->reflection().GeometryShader.GSPassThrough == ~0u) {
++      if (GS->reflection().GeometryShader.GSPassThrough == ~0u ||
++          com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
+         return FinalizeGeometryRenderPipeline<IndexedDraw>();
+       }
+     }
+@@ -5170,12 +5351,14 @@ public:
        return DrawCallStatus::Invalid;
      }
  
@@ -339,7 +950,14 @@ index 5df605e..165c242 100644
      EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
        MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
        pso->GetPipeline(&GraphicsPipeline); // may block
-@@ -5197,6 +5261,8 @@ public:
+@@ -5191,12 +5374,15 @@ public:
+     });
+ 
+     cmdbuf_state = CommandBufferState::RenderPipelineReady;
++    active_pipeline_index_format_ = pipelineDesc.IndexBufferFormat;
+ 
+     if (previous_render_pipeline_state != CommandBufferState::RenderPipelineReady) {
+       state_.InputAssembler.VertexBuffers.set_dirty();
        state_.ShaderStages[PipelineStage::Vertex].ConstantBuffers.set_dirty();
        state_.ShaderStages[PipelineStage::Vertex].SRVs.set_dirty();
        state_.ShaderStages[PipelineStage::Vertex].Samplers.set_dirty();
@@ -348,7 +966,7 @@ index 5df605e..165c242 100644
        previous_render_pipeline_state = CommandBufferState::RenderPipelineReady;
      }
  
-@@ -5331,9 +5397,11 @@ public:
+@@ -5331,9 +5517,11 @@ public:
        ERR("Shader not found?");
        return false;
      }
@@ -362,7 +980,7 @@ index 5df605e..165c242 100644
  
      EmitST([pso = std::move(pipeline),
              tg_size = WMTSize{CS->reflection().ThreadgroupSize[0],
-@@ -5370,15 +5438,25 @@ public:
+@@ -5370,15 +5558,29 @@ public:
        return;
      if (!state_.StreamOutput.Targets.any_dirty())
        return;
@@ -387,17 +1005,36 @@ index 5df605e..165c242 100644
        EmitST([=](ArgumentEncodingContext &enc) { enc.encodeStreamOutputBuffers<PipelineKind::Tessellation>(offset); });
 -    else if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
 +    } else if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady) {
++      if (!com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
++        state_.StreamOutput.Targets.clear_dirty();
++        return;
++      }
 +      auto offset = PreAllocateArgumentBuffer(16 /* size of two pointer */ * kStreamOutputSlots, 32);
        EmitST([=](ArgumentEncodingContext &enc) { enc.encodeStreamOutputBuffers<PipelineKind::Geometry>(offset); });
 +    }
  
      state_.StreamOutput.Targets.clear_dirty();
    }
+@@ -5478,6 +5680,7 @@ protected:
+   MTLD3D11Device *device;
+   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
+   CommandBufferState previous_render_pipeline_state = CommandBufferState::Idle;
++  SM50_INDEX_BUFFER_FORMAT active_pipeline_index_format_ = SM50_INDEX_BUFFER_FORMAT_NONE;
+   ContextInternalState &ctx_state;
+   ContextInternalState::device_mutex_t &mutex;
+ 
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 689da15..c6a8f74 100644
+index 689da15..bf9df3e 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -22,6 +22,7 @@
+@@ -16,12 +16,14 @@
+ #include "d3d11_state_object.hpp"
+ #include "dxgi_interfaces.h"
+ #include "../d3d10/d3d10_device.hpp"
++#include "../d3d10/d3d10_shader.hpp"
+ #include "dxmt_command_queue.hpp"
+ #include "dxmt_device.hpp"
+ #include "dxmt_format.hpp"
  #include "ftl.hpp"
  #include "d3d11_resource.hpp"
  #include "dxgi_object.hpp"
@@ -405,7 +1042,70 @@ index 689da15..c6a8f74 100644
  #include <memory>
  #include "d3d11_4.h"
  #include "util_win32_compat.h"
-@@ -261,6 +262,30 @@ public:
+@@ -41,6 +43,62 @@ const GUID kGpaUUID = {0xccffef16,
+                        0x468f,
+                        {0xbc, 0xe3, 0xcd, 0x95, 0x33, 0x69, 0xa3, 0x9a}};
+ 
++class MTLD3D11GeometryShaderWithSO final
++    : public MTLD3D11DeviceChild<IMTLD3D11StreamOutputLayout, IMTLD3D11Shader> {
++  Com<ID3D11GeometryShader> base_gs_;
++  ManagedShader managed_shader_;
++  Com<IMTLD3D11StreamOutputLayout> so_layout_;
++  MTLD3D10GeometryShader d3d10_;
++
++public:
++  MTLD3D11GeometryShaderWithSO(MTLD3D11Device *device,
++                               Com<ID3D11GeometryShader> &&base_gs,
++                               ManagedShader managed_shader,
++                               Com<IMTLD3D11StreamOutputLayout> &&so_layout)
++      : MTLD3D11DeviceChild<IMTLD3D11StreamOutputLayout, IMTLD3D11Shader>(device),
++        base_gs_(std::move(base_gs)),
++        managed_shader_(managed_shader),
++        so_layout_(std::move(so_layout)),
++        d3d10_(this) {}
++
++  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) final {
++    if (ppvObject == nullptr)
++      return E_POINTER;
++    *ppvObject = nullptr;
++    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
++        riid == __uuidof(ID3D11GeometryShader) ||
++        riid == __uuidof(IMTLD3D11StreamOutputLayout)) {
++      *ppvObject = ref_and_cast<IMTLD3D11StreamOutputLayout>(this);
++      return S_OK;
++    }
++    if (riid == __uuidof(IMTLD3D11Shader)) {
++      *ppvObject = ref_and_cast<IMTLD3D11Shader>(this);
++      return S_OK;
++    }
++    if (riid == __uuidof(ID3D10DeviceChild) ||
++        riid == __uuidof(ID3D10GeometryShader)) {
++      *ppvObject = ref_and_cast<MTLD3D10GeometryShader>(&d3d10_);
++      return S_OK;
++    }
++    if (logQueryInterfaceError(__uuidof(ID3D11GeometryShader), riid)) {
++      WARN("D3D11GeometryShaderWithSO: Unknown interface query ", str::format(riid));
++    }
++    return E_NOINTERFACE;
++  }
++
++  ManagedShader GetManagedShader() override { return managed_shader_; }
++
++  uint32_t STDMETHODCALLTYPE GetStreamOutputElements(
++      MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC **ppElements,
++      uint32_t Strides[4]) override {
++    return so_layout_->GetStreamOutputElements(ppElements, Strides);
++  }
++
++  Sha1Digest &Digest() override { return so_layout_->Digest(); }
++
++  UINT RasterizedStream() override { return so_layout_->RasterizedStream(); }
++};
++
+ class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
+ friend class MTLD3D11DXGIDevice;
+ public:
+@@ -261,6 +319,30 @@ public:
                                                ppGeometryShader);
    }
  
@@ -436,7 +1136,7 @@ index 689da15..c6a8f74 100644
    HRESULT STDMETHODCALLTYPE CreateGeometryShaderWithStreamOutput(
        const void *pShaderBytecode, SIZE_T BytecodeLength,
        const D3D11_SO_DECLARATION_ENTRY *pSODeclaration, UINT NumEntries,
-@@ -271,22 +296,38 @@ public:
+@@ -271,22 +353,64 @@ public:
      if (pClassLinkage != nullptr)
        WARN("Class linkage not supported");
  
@@ -474,6 +1174,32 @@ index 689da15..c6a8f74 100644
          return so_layout->QueryInterface(IID_PPV_ARGS(ppGeometryShader));
 +      ERR("CreateGeometryShaderWithStreamOutput: VS stream output layout failed hr=", hr);
 +      return hr;
++    }
++    if (NumEntries > 0 && shaderType == 2u) {
++      Com<ID3D11GeometryShader> base_gs;
++      HRESULT hr = pipeline_cache_->AddGeometryShader(pShaderBytecode, BytecodeLength, &base_gs);
++      if (FAILED(hr)) {
++        ERR("CreateGeometryShaderWithStreamOutput: GS shader compilation failed hr=", hr);
++        return hr;
++      }
++      Com<IMTLD3D11StreamOutputLayout> so_layout;
++      hr = pipeline_cache_->AddStreamOutputLayout(
++          pShaderBytecode, NumEntries, pSODeclaration, NumStrides,
++          pBufferStrides, RasterizedStream, &so_layout);
++      if (FAILED(hr)) {
++        ERR("CreateGeometryShaderWithStreamOutput: GS stream output layout failed hr=", hr);
++        return hr;
++      }
++      ManagedShader managed_shader = nullptr;
++      if (auto shader_iface = com_cast<IMTLD3D11Shader>(base_gs.ptr()))
++        managed_shader = shader_iface->GetManagedShader();
++      if (!managed_shader)
++        return E_FAIL;
++      if (!ppGeometryShader)
++        return S_FALSE;
++      *ppGeometryShader = ref(new MTLD3D11GeometryShaderWithSO(
++          this, std::move(base_gs), managed_shader, std::move(so_layout)));
++      return S_OK;
 +    }
 +    static std::atomic<uint32_t> s_so_unsupported_log{0};
 +    if (s_so_unsupported_log.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -534,6 +1260,49 @@ index 8c03b2b..22cd566 100644
        pStreamOut[element_count++] = {.Register = reg_id,
                                       .Component = component,
                                       .OutputSlot = entry.OutputSlot,
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index ef1d783..ff372a8 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -15,7 +15,8 @@ public:
+                               MTL_GRAPHICS_PIPELINE_DESC *pDesc)
+       : num_rtvs(pDesc->NumColorAttachments),
+         depth_stencil_format(pDesc->DepthStencilFormat),
+-        topology_class(pDesc->TopologyClass), device_(pDevice),
++        topology_class((pDesc->SOLayout && !pDesc->RasterizationEnabled) ? WMTPrimitiveTopologyClassPoint : pDesc->TopologyClass),
++        device_(pDevice),
+         pBlendState(pDesc->BlendState),
+         RasterizationEnabled(pDesc->RasterizationEnabled),
+         SampleCount(pDesc->SampleCount) {
+@@ -32,7 +33,7 @@ public:
+     if (pDesc->SOLayout) {
+       VertexShader =
+           pDesc->VertexShader->get_shader(ShaderVariantVertexStreamOutput{
+-              pDesc->InputLayout, (uint64_t)pDesc->SOLayout});
++              pDesc->InputLayout, (uint64_t)pDesc->SOLayout, pDesc->IndexBufferFormat});
+     } else {
+       VertexShader = pDesc->VertexShader->get_shader(ShaderVariantVertex{
+           pDesc->InputLayout, pDesc->GSPassthrough, !pDesc->RasterizationEnabled});
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 73f3e63..6cb5c3e 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -56,6 +56,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
+     state.add((size_t)v.DomainShader);
+     state.add((size_t)v.GeometryShader);
+     state.add((size_t)v.InputLayout);
++    state.add((size_t)v.SOLayout);
+     /* don't add blend */
+     // state.add((size_t)v.BlendState);
+     state.add((size_t)v.DepthStencilFormat);
+@@ -126,6 +127,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
+            (x.DomainShader == y.DomainShader) && 
+            (x.GeometryShader == y.GeometryShader) &&
+            (x.InputLayout == y.InputLayout) &&
++           (x.SOLayout == y.SOLayout) &&
+            (x.DepthStencilFormat == y.DepthStencilFormat) &&
+            (x.TopologyClass == y.TopologyClass) &&
+            (x.RasterizationEnabled == y.RasterizationEnabled) &&
 diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
 index ec17d04..66ab90d 100644
 --- a/src/d3d11/d3d11_pipeline_cache.cpp
@@ -588,6 +1357,135 @@ index ec17d04..66ab90d 100644
      }
      MTL_STREAM_OUTPUT_DESC desc;
      memcpy(desc.Strides, strides.data(), sizeof(strides));
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index 43ef039..d3b896f 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -54,7 +54,8 @@ public:
+             pDesc->InputLayout, pDesc->GeometryShader,
+             pDesc->IndexBufferFormat, pDesc->GSStripTopology});
+     GeometryShader = pDesc->GeometryShader->get_shader(
+-      ShaderVariantGeometry{pDesc->VertexShader, pDesc->GSStripTopology});
++      ShaderVariantGeometry{pDesc->VertexShader, pDesc->GSStripTopology,
++                            (uint64_t)pDesc->SOLayout, !pDesc->RasterizationEnabled});
+    
+     if (pDesc->PixelShader) {
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 631c2c8..4bf5ffe 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -319,6 +319,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   Sha1HashState h;
+   h.update(getGlobalShaderFlag());
+   h.update(((IMTLD3D11StreamOutputLayout *)variant.stream_output_layout_handle)->Digest());
++  h.update(variant.index_buffer_format);
+   if (variant.input_layout_handle)
+     h.update(variant.input_layout_handle->sha1());
+   auto variant_digest = h.final();
+@@ -335,16 +336,23 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+                 (MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC **)&data_so.elements,
+                 data_so.strides);
+ 
+-    if (variant.input_layout_handle) {
++    if (variant.input_layout_handle || variant.index_buffer_format != SM50_INDEX_BUFFER_FORMAT_NONE) {
+       data_so.next = &data_vertex_pulling;
+       data_vertex_pulling.type = SM50_SHADER_IA_INPUT_LAYOUT;
+       data_vertex_pulling.next = common;
+-      data_vertex_pulling.slot_mask =
+-          variant.input_layout_handle->input_slot_mask();
+-      data_vertex_pulling.num_elements =
+-          variant.input_layout_handle->input_layout_element(
+-              (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_vertex_pulling
+-                  .elements);
++      data_vertex_pulling.index_buffer_format = variant.index_buffer_format;
++      if (variant.input_layout_handle) {
++        data_vertex_pulling.slot_mask =
++            variant.input_layout_handle->input_slot_mask();
++        data_vertex_pulling.num_elements =
++            variant.input_layout_handle->input_layout_element(
++                (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_vertex_pulling
++                    .elements);
++      } else {
++        data_vertex_pulling.slot_mask = 0;
++        data_vertex_pulling.num_elements = 0;
++        data_vertex_pulling.elements = nullptr;
++      }
+     }
+ 
+     sm50_bitcode_t compile_result = nullptr;
+@@ -395,6 +403,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
+     geometry.next = &ia_layout;
+     geometry.strip_topology = variant.strip_topology;
++    geometry.rasterization_disabled = false;
+ 
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+@@ -420,13 +429,30 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(getGlobalShaderFlag());
+   h.update(variant.vertex_shader_handle->sha1());
+   h.update(variant.strip_topology);
++  h.update(variant.rasterization_disabled);
++  if (variant.stream_output_layout_handle)
++    h.update(((IMTLD3D11StreamOutputLayout *)variant.stream_output_layout_handle)->Digest());
+   auto variant_digest = h.final();
+   std::string func_name = "gs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
++    SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA data_so{};
+     SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry;
+     geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
+-    geometry.next = common;
+     geometry.strip_topology = variant.strip_topology;
++    geometry.rasterization_disabled = variant.rasterization_disabled;
++    if (variant.stream_output_layout_handle) {
++      data_so.type = SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT;
++      data_so.next = common;
++      data_so.num_output_slots = 4;
++      data_so.num_elements =
++          ((IMTLD3D11StreamOutputLayout *)variant.stream_output_layout_handle)
++              ->GetStreamOutputElements(
++                  (MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC **)&data_so.elements,
++                  data_so.strides);
++      geometry.next = &data_so;
++    } else {
++      geometry.next = common;
++    }
+ 
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+diff --git a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+index 40e6353..40d2d95 100644
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -162,9 +162,13 @@ struct ShaderVariantGeometry {
+   using this_type = ShaderVariantGeometry;
+   ManagedShader vertex_shader_handle;
+   bool strip_topology;
++  uint64_t stream_output_layout_handle = 0;
++  bool rasterization_disabled = false;
+   bool operator==(const this_type &rhs) const {
+     return vertex_shader_handle == rhs.vertex_shader_handle &&
+-           strip_topology == rhs.strip_topology;
++           strip_topology == rhs.strip_topology &&
++           stream_output_layout_handle == rhs.stream_output_layout_handle &&
++           rasterization_disabled == rhs.rasterization_disabled;
+   }
+ };
+ 
+@@ -177,9 +181,11 @@ struct ShaderVariantVertexStreamOutput {
+   using this_type = ShaderVariantVertexStreamOutput;
+   ManagedInputLayout input_layout_handle;
+   uint64_t stream_output_layout_handle;
++  SM50_INDEX_BUFFER_FORMAT index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
+   bool operator==(const this_type &rhs) const {
+     return input_layout_handle == rhs.input_layout_handle &&
+-           stream_output_layout_handle == rhs.stream_output_layout_handle;
++           stream_output_layout_handle == rhs.stream_output_layout_handle &&
++           index_buffer_format == rhs.index_buffer_format;
+   }
+ };
+ 
 diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
 index 890204c..4c6ee6b 100644
 --- a/src/d3d11/d3d11_texture.cpp
@@ -690,7 +1588,7 @@ index e250d6e..01c1cd7 100644
    }
    if (format.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
 diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
-index 265a157..4147136 100644
+index 265a157..7088648 100644
 --- a/src/dxmt/dxmt_context.cpp
 +++ b/src/dxmt/dxmt_context.cpp
 @@ -24,6 +24,7 @@
@@ -701,7 +1599,7 @@ index 265a157..4147136 100644
  #include <cstdint>
  #include <cfloat>
  
-@@ -155,12 +156,16 @@ ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Ordinary>(uint6
+@@ -155,12 +156,36 @@ ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Ordinary>(uint6
  template <>
  void
  ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Tessellation>(uint64_t offset) {
@@ -714,12 +1612,53 @@ index 265a157..4147136 100644
  void
  ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Geometry>(uint64_t offset) {
 -  ERR("unimplemented stream output from geometry pipeline");
-+  static std::atomic<uint32_t> s_so_geom_err{0};
-+  if (s_so_geom_err.fetch_add(1, std::memory_order_relaxed) < 8)
-+    ERR("unimplemented stream output from geometry pipeline");
++  SO_BUFFER_ENTRY *entries = getMappedArgumentBuffer<SO_BUFFER_ENTRY>(offset);
++
++  for (unsigned slot = 0; slot < kStreamOutputSlots; slot++) {
++    auto &state = so_[slot];
++    auto &buffer = state.buffer;
++    if (!buffer.ptr()) {
++      entries[slot].buffer_handle = 0;
++      entries[slot].counter_handle = 0;
++      continue;
++    }
++    auto [buffer_alloc, buffer_offset] = access<PipelineStage::Geometry>(buffer, state.offset, 0, ResourceAccess::Write);
++    entries[slot].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
++    entries[slot].counter_handle = 0;
++    makeResident<PipelineStage::Geometry, PipelineKind::Geometry>(buffer.ptr(), false, true);
++  };
++  {
++    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
++    cmd.offset = getFinalArgumentBufferOffset(offset);
++    cmd.index = SM50_BINDING_INDEX_STREAM_OUTPUT0;
++    cmd.type = WMTRenderCommandSetMeshBufferOffset;
++  }
++
++  currentRenderEncoder()->use_emulated_so = 1;
  }
  
  template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Vertex, PipelineKind::Ordinary>(
+@@ -981,8 +1006,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_VERTEX_BUFFER);
+       encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+       encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+-      if (data->use_emulated_so)
++      if (data->use_emulated_so) {
+         encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_STREAM_OUTPUT0);
++        encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
++      }
+       encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+       encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+       if (data->use_geometry || data->use_tessellation) {
+@@ -996,6 +1023,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+         encoder.setMeshBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+         encoder.setMeshBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
++        if (data->use_emulated_so)
++          encoder.setMeshBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_STREAM_OUTPUT0);
+       }
+       if (data->gs_arg_marshal_tasks.size()) {
+         auto task_count = data->gs_arg_marshal_tasks.size();
 diff --git a/src/dxmt/dxmt_format.cpp b/src/dxmt/dxmt_format.cpp
 index 94fb6ee..052590f 100644
 --- a/src/dxmt/dxmt_format.cpp
@@ -847,3 +1786,36 @@ index 22c256b..1860c5b 100644
    auto block_size = 1u;
  
    switch (texture->pixelFormat()) {
+diff --git a/src/util/com/com_guid.hpp b/src/util/com/com_guid.hpp
+index 867ac49..c7b6601 100644
+--- a/src/util/com/com_guid.hpp
++++ b/src/util/com/com_guid.hpp
+@@ -99,7 +99,7 @@ template <size_t N> constexpr GUID make_guid(const char (&str)[N]) {
+   constexpr GUID iid = dxmt::guid::make_guid(guid_str);
+ 
+ # define DXMT_DECLARE_UUIDOF_HELPER(type, guid_str) \
+-  extern "C++" { template <> constexpr GUID __uuidof_helper<type>() { return dxmt::guid::make_guid(guid_str); } } \
++  extern "C++" { template <> constexpr GUID __uuidof_helper<type>() { constexpr GUID g = dxmt::guid::make_guid(guid_str); return g; } } \
+   extern "C++" { template <> constexpr GUID __uuidof_helper<type*>() { return __uuidof_helper<type>(); } } \
+   extern "C++" { template <> constexpr GUID __uuidof_helper<const type*>() { return __uuidof_helper<type>(); } } \
+   extern "C++" { template <> constexpr GUID __uuidof_helper<type&>() { return __uuidof_helper<type>(); } } \
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index 44cbda1..50222f1 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -62,6 +62,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+       sqlite3_close(_db);
+       return nil;
+     }
++    sqlite3_busy_timeout(_db, 1000);
+ 
+     NSString *sqlGet = [NSString stringWithFormat:@"SELECT value FROM %@ WHERE key = ?;", tableName];
+     if (sqlite3_prepare_v2(_db, sqlGet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
+@@ -131,6 +132,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+       close(fd);
+       return nil;
+     }
++    sqlite3_busy_timeout(_db, 1000);
+ 
+     sqlite3_exec(_db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
+     sqlite3_exec(_db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
