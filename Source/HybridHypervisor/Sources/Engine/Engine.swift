@@ -103,7 +103,7 @@ public final class Engine {
     public let options: EngineOptions
     public let cpuIndex: UInt32
     private let translatorLock: TranslationLock
-    private let gate: CodeCacheGate
+    let gate: CodeCacheGate
     public let ram: UnsafeMutableRawPointer
     let priv: UnsafeMutableRawPointer
     public let ctx: UnsafeMutablePointer<EngineCtx>
