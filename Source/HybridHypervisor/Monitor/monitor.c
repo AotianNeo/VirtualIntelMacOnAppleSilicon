@@ -21,6 +21,7 @@ void mon_fp_save(void *);
 void mon_fp_restore(void *);
 void mon_t2_read_pool(void *);
 void mon_fp_save_all(void *);
+void mon_ymm_zero(void);
 void mon_enter_guest(void);
 _Noreturn void mon_restart(void);
 
@@ -78,6 +79,7 @@ typedef struct {
     u64 code_retry_pc;
     u32 code_retry_count;
     u64 fex_l1_gen;
+    u64 wrap_single_arm;
     u64 mon_hold_accum[6];
     u64 mon_wait_accum;
     u32 mon_stat_ticks;
@@ -1550,18 +1552,26 @@ static bool t2_sync_on_trap(void) {
             }
         }
         mon_fp_restore(fp);
+        if (c->mon_fp_mode & MON_FP_RES_X87)
+            c->mon_fp_mode |= MON_FP_RELOAD_X87;
     }
     if (tm->stk_cnt && tm->stk_dirty_mask && tm->stk_base < 16U) {
         u32 access = c->cpl == 3 ? 4U : 0U;
+        bool compat_meta = (tm->flags & T2_META_FLAG_COMPAT32) != 0U;
+        u32 max_slots = compat_meta ? T2_MAX_STK_SLOTS_32 : T2_MAX_STK_SLOTS;
         u64 base_va = c->x[tm->stk_base];
-        for (u32 k = 0; k < tm->stk_cnt && k < T2_MAX_STK_SLOTS; k++) {
+        for (u32 k = 0; k < tm->stk_cnt && k < max_slots; k++) {
             if (!(tm->stk_dirty_mask & (1U << k)))
                 continue;
             u32 phys = tm->stk_phys[k];
             u32 sz = tm->stk_sz[k];
             if (phys < 31U && (sz == 4U || sz == 8U)) {
                 u64 val = c->x[phys];
-                guest_write(base_va + (u64)tm->stk_disp[k], &val, sz, access);
+                i64 disp = compat_meta ? (i64)tm->stk_disp.d32[k] : tm->stk_disp.d64[k];
+                u64 ea = base_va + (u64)disp;
+                if (compat_meta)
+                    ea = (u32)ea;
+                guest_write(ea, &val, sz, access);
             }
         }
     }
@@ -1887,7 +1897,32 @@ static View *domain_keeper(u64 pml4e_target, View *requester) {
 }
 
 static inline u32 view_mode(void) {
-    return c->cpl | (c->compat ? 4u : 0u) | (is_legacy32() ? 8u : 0u) | (is_pae32() ? 16u : 0u);
+    u32 m = c->cpl | (c->compat ? 4u : 0u) | (is_legacy32() ? 8u : 0u) | (is_pae32() ? 16u : 0u);
+    if ((c->cr4 & (1ULL << 18)) && (c->xcr0 & 4ULL))
+        m |= 32u;
+    return m;
+}
+
+static inline bool mon_ymm_hi_nonzero(void) {
+    for (int i = 0; i < 16; i++)
+        if (c->ymm_hi[i][0] | c->ymm_hi[i][1])
+            return true;
+    return false;
+}
+
+static inline u32 mon_compute_fp_mode(void) {
+    u32 m = 0;
+    bool avx_cap = (c->cr4 & (1ULL << 18)) && (c->xcr0 & 4ULL);
+    if (avx_cap && c->avx_active)
+        m |= MON_FP_AVX_YMM;
+    if (c->compat && is_legacy32())
+        m |= MON_FP_RES_X87;
+    return m;
+}
+
+static inline void mon_sync_fp_mode(void) {
+    u32 reload = c->mon_fp_mode & MON_FP_RELOAD_X87;
+    c->mon_fp_mode = mon_compute_fp_mode() | reload;
 }
 // The table alone: shadows are always in step, so a PCID separates nothing here, and XNU gives one address space a PCID per CPU, which would be a view per CPU.
 // In 32-bit PAE, CR3 is 32-byte aligned and multiple XP processes can share one 4 KiB page for their 32-byte PDPTs.
@@ -2086,8 +2121,13 @@ static void mark_x_slot(View *v, u64 va, const Walk *w) {
     *slot |= PTE_X_MARK;
 }
 
+static inline bool walk_upper_write(const Walk *w) {
+    u64 mask = (w->walk_mode == 0) ? (w->read[3] & w->read[2] & w->read[1]) : w->read[1];
+    return ((mask & X_RW) != 0) || (c->cpl != 3 && !(c->cr0 & (1ULL << 16)));
+}
+
 static bool try_install_cont_64k(const Walk *w, u64 va, u64 *slot, u64 gpa, bool want_write) {
-    if (w->walk_mode != 0)
+    if (w->walk_mode == 2)
         return false;
     u64 *grp = (u64 *)((u64)slot & ~127ULL);
     for (u32 k = 0; k < 16; k++)
@@ -2108,8 +2148,7 @@ static bool try_install_cont_64k(const Walk *w, u64 va, u64 *slot, u64 gpa, bool
             return false;
         u64 *guest_l0 = (u64 *)((u64)w->leaf & ~0xfffULL);
         u32 grp_idx = (u32)(((va >> 12) & 0x1ffu) & ~15u);
-        bool upper_write = ((w->read[3] & w->read[2] & w->read[1] & X_RW) != 0) ||
-                           (c->cpl != 3 && !(c->cr0 & (1ULL << 16)));
+        bool upper_write = walk_upper_write(w);
         bool all_rw = upper_write;
         bool all_ro = true;
         for (u32 k = 0; k < 16; k++) {
@@ -2209,7 +2248,7 @@ static u64 *shadow_install(View *v, u64 va, const Walk *w, bool want_write) {
         old = *slot;
     }
     u8 pi = gpa < PRIV_IPA ? page_info[gpa >> 12] : 0;
-    if (!old && !is_legacy32() && !(c->hugepages_disabled & 2u) && !(pi & PI_DIRECT) && !(smp && me->tracked_new) &&
+    if (!old && !is_nonpae32() && !(c->hugepages_disabled & 2u) && !(pi & PI_DIRECT) && !(smp && me->tracked_new) &&
         try_install_cont_64k(w, va, slot, gpa, want_write))
         return slot;
     u64 pte = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK);
@@ -2586,7 +2625,7 @@ again:;
             continue;
         u64 gpa = fr & ~1ULL;
         u8 cur_pi = __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE);
-        bool allow_hot = (c->cpl == 3 && !c->compat);
+        bool allow_hot = (c->cpl == 3 && (!c->compat || is_legacy32()));
         if (!allow_hot && (cur_pi & PI_HOT_SMC)) {
             __atomic_fetch_and(&page_info[gpa >> 12], (u8)~PI_HOT_SMC, __ATOMIC_RELEASE);
             smc_hits[gpa >> 12] = 0;
@@ -2848,6 +2887,12 @@ static inline bool pt_flood_decision(ShadowDesc *d, bool nobody_home) {
 #define X_ARCH_UPPER (X_P | X_RW | X_US | X_PS | X_NX | X_ADDR)
 #define X_ARCH_LEAF  (X_P | X_RW | X_US | X_D  | X_NX | X_ADDR)
 #define X_ARCH_ALL   (X_P | X_RW | X_US | X_D  | X_PS | X_NX | X_ADDR)
+static inline bool shadow_desc_nobody_home(const ShadowDesc *d) {
+    bool v_leg32 = (views[d->view].cpl & 8u) != 0;
+    bool is_user_va = v_leg32 ? (d->va_base < 0x80000000ULL) : ((d->va_base >> 47) == 0);
+    return d->view != c->view && is_user_va && !view_pinned(d->view);
+}
+
 static inline bool pte_arch_same(u64 old, u64 next, u32 level) {
     if (!(old & X_P))
         return false;
@@ -2868,7 +2913,6 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
         u64 *t = pool_page(it - 1);
         next = d->next_mirror;
         u32 vmode = views[d->view].cpl;
-        bool v_leg32 = (vmode & 8u) != 0;
         bool v_pae32 = (vmode & 24u) == 24u;
         bool v_nonpae32 = (vmode & 24u) == 8u;
         if (v_nonpae32) {
@@ -2882,8 +2926,7 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
         if (!v_nonpae32 && !(v_pae32 && d->level == 3) && has_old_next && pte_arch_same(old_val, next_val, d->level))
             continue;
         // A user table of an address space no vCPU is in: it is being torn down or its frame reused, and every store would trap. It refills if that address space ever runs.
-        bool is_user_va = v_leg32 ? (d->va_base < 0x80000000ULL) : ((d->va_base >> 47) == 0);
-        bool nobody_home = d->view != c->view && is_user_va && !view_pinned(d->view);
+        bool nobody_home = shadow_desc_nobody_home(d);
         bool skip_flood = !v_nonpae32 && populate_present && !nobody_home;
         if (!skip_flood && pt_flood_decision(d, nobody_home)) {
             u64 *parent = d->parent;
@@ -3797,7 +3840,7 @@ static void shadow_prefetch_l0(const Walk *w, u64 far, u64 *installed, u8 pi) {
     u64 *shadow_l0 = (u64 *)((u64)installed & ~0xfffULL);
     u32 idx = (u32)((far >> 12) & 0x1ffu);
     u32 win_start = idx & ~31u, win_end = win_start + 32u;
-    if (w->walk_mode == 0 && !(c->hugepages_disabled & 2u)) {
+    if (w->walk_mode != 2 && !(c->hugepages_disabled & 2u)) {
         // Also try coalescing the sibling 64 KiB half of this 128 KiB window into PTE_CONT before 4 KiB prefetch.
         u32 other = (idx & ~15u) ^ 16u;
         if (!shadow_l0[other]) {
@@ -3846,9 +3889,7 @@ static void shadow_prefetch_l0(const Walk *w, u64 far, u64 *installed, u8 pi) {
             return;
         }
         u64 *guest_l0 = (u64 *)((u64)w->leaf & ~0xfffULL);
-        bool upper_write = w->walk_mode == 1
-            ? (((w->read[1] & X_RW) != 0) || (c->cpl != 3 && !(c->cr0 & (1ULL << 16))))
-            : (((w->read[3] & w->read[2] & w->read[1] & X_RW) != 0) || (c->cpl != 3 && !(c->cr0 & (1ULL << 16))));
+        bool upper_write = walk_upper_write(w);
         for (u32 j = win_start; j < win_end; j++) {
             if (j == idx || shadow_l0[j])
                 continue;
@@ -3924,6 +3965,10 @@ static inline void shadow_init_l0_concurrent(u32 idx, u32 vi, u64 gt, u64 va_bas
 static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in, u32 access, bool write, bool perm) {
     Walk lw = *w_in;
     Walk *wp = &lw;
+    if (wp->walk_mode == 2)
+        return false;
+    if (wp->walk_mode != 0)
+        far = (u32)far;
     u32 vi = (u32)(v - views);
     mon_read_lock();
     u64 gt_root = v->cr3 & X_ADDR;
@@ -4234,7 +4279,7 @@ static void l0_deferred_cleanup(u32 idx, bool has_rw) {
 static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32 access) {
     Walk lw = *w_in;
     Walk *wp = &lw;
-    if (!is_ram(wp->gpa))
+    if (!is_ram(wp->gpa) || wp->walk_mode == 2)
         return false;
     u32 word = *(u32 *)c->elr;
     ArmAccess a;
@@ -4243,22 +4288,37 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     u64 w_ea = 0;
     bool w_wb = false, w_all_zero = false;
     i64 w_wb_delta = 0;
-    u32 kind = 0; // 1=plain64, 2=cas64, 3=swp64, 4=lse64, 5=wide8/16/32 (L0 only)
-    if (!(wp->gpa & 7ULL) && arm_decode(word, &a) && !a.load && a.bytes == 8 && !arm_splits(arm_address(word, &a), &a)) {
+    u32 kind = 0; // 1=plain, 2=cas, 3=swp, 4=lse, 5=wide8/16/32 (L0 only)
+    u32 op_bytes = 8u;
+    if (arm_decode(word, &a) && !a.load && (a.bytes == 8u || a.bytes == 4u) &&
+        !(wp->gpa & (u64)(a.bytes - 1u)) && !arm_splits(arm_address(word, &a), &a)) {
         kind = 1u;
-    } else if (!(wp->gpa & 7ULL) && (word & 0xFFE0FC00u) == 0xC8E0FC00u) {
-        kind = 2u;
-    } else if (!(wp->gpa & 7ULL) && (word & 0xFFE0FC00u) == 0xF8E08000u) {
-        kind = 3u;
-    } else if (!(wp->gpa & 7ULL) && (word & 0xFF20CC00u) == 0xF8200000u && !(far & 7ULL)) {
-        kind = 4u;
+        op_bytes = a.bytes;
+    } else if ((word & 0xBFE0FC00u) == 0x88E0FC00u) {
+        u32 bytes = (word & 0x40000000u) ? 8u : 4u;
+        if (!(wp->gpa & (u64)(bytes - 1u))) {
+            kind = 2u;
+            op_bytes = bytes;
+        }
+    } else if ((word & 0xBFE0FC00u) == 0xB8E08000u) {
+        u32 bytes = (word & 0x40000000u) ? 8u : 4u;
+        if (!(wp->gpa & (u64)(bytes - 1u))) {
+            kind = 3u;
+            op_bytes = bytes;
+        }
+    } else if ((word & 0xBF20CC00u) == 0xB8200000u) {
+        u32 bytes = (word & 0x40000000u) ? 8u : 4u;
+        if (!(wp->gpa & (u64)(bytes - 1u)) && !(far & (u64)(bytes - 1u))) {
+            kind = 4u;
+            op_bytes = bytes;
+        }
     } else if (decode_pt_wide_store(word, far, w_buf, &w_total, &w_ea, &w_rn, &w_wb, &w_wb_delta, &w_all_zero) &&
                (w_total == 8u || w_total == 16u || w_total == 32u) &&
                !(w_ea & 7ULL) && ((w_ea & 0xfffULL) + w_total <= 4096u)) {
         kind = 5u;
-    } else {
-        return false;
     }
+    if (!kind)
+        return false;
 
     mon_read_lock();
     if (!walk_still_valid(wp)) {
@@ -4269,7 +4329,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
             mon_read_unlock();
             return true; // retry guest access
         }
-        if (!is_ram(wp->gpa) || (kind != 5u && (wp->gpa & 7ULL))) {
+        if (!is_ram(wp->gpa) || (kind != 5u && (wp->gpa & (u64)(op_bytes - 1u)))) {
             mon_read_unlock();
             return false;
         }
@@ -4280,7 +4340,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
         mon_read_unlock();
         return false;
     }
-    u64 base_gpa = kind == 5u ? ((wp->gpa & ~0xfffULL) | (w_ea & 0xfffULL)) : wp->gpa;
+    u64 base_gpa = kind == 5u ? ((wp->gpa & ~0xfffULL) | (w_ea & 0xfffULL)) : (wp->gpa & ~7ULL);
     u32 slot_i = (u32)((base_gpa & 0xfffULL) >> 3);
     u32 nslots = kind == 5u ? (w_total >> 3) : 1u;
     bool is_wide_zero = (kind == 5u) && (w_total >= 16u) && w_all_zero;
@@ -4327,7 +4387,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     memset(pt_bmask, 0, sizeof(pt_bmask));
     u32 nm = 0;
     u32 lvl = desc[it - 1u].level;
-    if (lvl > 1u || (kind == 5u && lvl != 0u)) {
+    if (lvl > 1u || ((kind == 5u || op_bytes == 4u) && lvl != 0u)) {
         mirror_locks_release_all();
         mon_read_unlock();
         return false;
@@ -4339,14 +4399,14 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
             return false;
         }
         ShadowDesc *d = &desc[it - 1u];
-        if (d->level != lvl) {
+        if (d->level != lvl || (views[d->view].cpl & 24u) == 8u) {
             mirror_locks_release_all();
             mon_read_unlock();
             return false;
         }
         u32 pb;
         if (lvl == 1u) {
-            bool nobody_home = d->view != c->view && (d->va_base >> 47) == 0 && !view_pinned(d->view);
+            bool nobody_home = shadow_desc_nobody_home(d);
             u32 l1_lim = pt_flood_threshold(d, nobody_home, false);
             if (nobody_home || d->writes >= l1_lim) {
                 mirror_locks_release_all();
@@ -4374,7 +4434,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
         for (u32 k = 0; k < nm; k++) {
             ShadowDesc *d = &desc[m_idx[k]];
             u64 *t = pool_page(m_idx[k]);
-            bool nobody_home = d->view != c->view && (d->va_base >> 47) == 0 && !view_pinned(d->view);
+            bool nobody_home = shadow_desc_nobody_home(d);
             m_flags[k] = nobody_home ? 1u : 0u;
             m_child_idx[k] = ~0u;
             u32 l0_lim = pt_flood_threshold(d, nobody_home, is_wide_zero);
@@ -4479,12 +4539,42 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
         }
     }
 
-    // Execute the atomic 64-bit guest RAM update while holding mirror_locks + all mirrors' pt_locks.
+    // Execute the atomic 64-bit or 32-bit guest RAM update while holding mirror_locks + all mirrors' pt_locks.
     u64 old_val = 0, next_val = 0;
     u64 w_old[4], w_next[4];
     bool run_zap = false;
     u32 rs = (word >> 16) & 31u, rt = word & 31u;
-    if (kind == 1u) {
+    if (op_bytes == 4u) {
+        u32 *slot4 = (u32 *)RAM(wp->gpa);
+        if (kind == 1u) {
+            u32 val32 = (u32)(a.rt == 31 ? 0 : c->x[a.rt]);
+            old_val = __atomic_exchange_n(slot4, val32, __ATOMIC_SEQ_CST);
+            next_val = val32;
+            run_zap = true;
+        } else if (kind == 2u) {
+            u32 rs_v = (u32)(rs == 31 ? 0 : c->x[rs]), rt_v = (u32)(rt == 31 ? 0 : c->x[rt]);
+            u32 expected = rs_v;
+            bool changed = __atomic_compare_exchange_n(slot4, &expected, rt_v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            old_val = expected;
+            next_val = changed ? rt_v : old_val;
+            run_zap = next_val != old_val;
+        } else if (kind == 3u) {
+            u32 rs_v = (u32)(rs == 31 ? 0 : c->x[rs]);
+            old_val = __atomic_exchange_n(slot4, rs_v, __ATOMIC_SEQ_CST);
+            next_val = rs_v;
+            run_zap = next_val != old_val;
+        } else {
+            u32 op = (word >> 12) & 3u;
+            u32 v = (u32)(rs == 31 ? 0 : c->x[rs]);
+            u32 old32 = op == 0 ? __atomic_fetch_add(slot4, v, __ATOMIC_SEQ_CST) :
+                        op == 1 ? __atomic_fetch_and(slot4, ~v, __ATOMIC_SEQ_CST) :
+                        op == 2 ? __atomic_fetch_xor(slot4, v, __ATOMIC_SEQ_CST) :
+                                  __atomic_fetch_or(slot4, v, __ATOMIC_SEQ_CST);
+            old_val = old32;
+            next_val = op == 0 ? (u32)(old32 + v) : op == 1 ? (u32)(old32 & ~v) : op == 2 ? (u32)(old32 ^ v) : (u32)(old32 | v);
+            run_zap = next_val != old_val;
+        }
+    } else if (kind == 1u) {
         u64 val = a.rt == 31 ? 0 : c->x[a.rt];
         old_val = __atomic_exchange_n(slot8, val, __ATOMIC_SEQ_CST);
         next_val = val;
@@ -4535,7 +4625,9 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     u32 n_xinv = 0;
 
     bool any_arch_diff = false;
-    if (kind == 5u) {
+    if (op_bytes == 4u) {
+        any_arch_diff = true;
+    } else if (kind == 5u) {
         for (u32 s = 0; s < nslots && !any_arch_diff; s++)
             if (!pte_arch_same(w_old[s], w_next[s], 0))
                 any_arch_diff = true;
@@ -4544,7 +4636,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     }
 
     if (run_zap && any_arch_diff) {
-        bool populate_present = (kind != 5u) && !(old_val & X_P) && (next_val & X_P) &&
+        bool populate_present = (kind != 5u && op_bytes == 8u) && !(old_val & X_P) && (next_val & X_P) &&
                                 ((next_val & X_ADDR) >= 0x1000ULL) && ((next_val & X_ADDR) < c->ram_size);
         if (lvl == 0u) {
             bool unlinked_any = false;
@@ -4754,6 +4846,23 @@ static void handle_data_abort(bool lower) {
         *(u64 *)c->rs_top = ~0ULL;
         return;
     }
+    if (c->compat && (is_legacy32() || c->cpl == 3) && far >= (1ULL << 32) && !in_rep_stub(c->elr)) {
+        // Stage-1 leaves >= 4 GiB unmapped in legacy32/compat so folded ARM64 addressing can omit 32-bit masking;
+        // any wrap lands here once and retries the instruction single-step with addr_reg 32-bit truncation.
+        u64 here = rip_here(c->elr);
+        BlockEntry *cur_b = find_block(c->elr);
+        u64 cur_start = cur_b ? (PRIV_VA + OFF_CC + (u64)cur_b->arm_off * 4ULL) : 0ULL;
+        u64 cur_end = cur_b ? (cur_start + (u64)cur_b->arm_words * 4ULL) : 0ULL;
+        if (!me->wrap_single_arm || !cur_b || c->elr < cur_start || c->elr >= cur_end || cur_start != me->wrap_single_arm) {
+            event_delivered = false;
+            code_cache_reset = false;
+            u64 single_arm = translate_here(here, 0, 0, true);
+            me->wrap_single_arm = (!event_delivered && !code_cache_reset) ? single_arm : 0ULL;
+            c->elr = single_arm;
+            return;
+        }
+        me->wrap_single_arm = 0ULL;
+    }
     if (!canonical(far)) {
         if (!c->model_kernel)
             shim_fault(13, 0, rip_here(c->elr), far);
@@ -4868,7 +4977,7 @@ static void handle_data_abort(bool lower) {
     // Lock-free fast path for aligned 64-bit guest page-table updates that do not invalidate any shadow mapping:
     // (A) Arch-bit-preserving updates on present PTEs (e.g. Windows clearing X_A or updating software bits)
     // (B) Populating a brand-new present RAM PTE into a previously non-present slot, verified via mon_lock_word + per-frame mirror seqlock.
-    if (smp && !is_legacy32() && write && is_ram(w.gpa) && !(w.gpa & 7ULL) && !c->profile_mmu_observations && !c->pte_same64 && !in_rep_stub(c->elr)) {
+    if (smp && !is_nonpae32() && write && is_ram(w.gpa) && !(w.gpa & 7ULL) && !c->profile_mmu_observations && !c->pte_same64 && !in_rep_stub(c->elr)) {
         u32 fr_fast = (u32)(w.gpa >> 12);
         u8 pi_fast = __atomic_load_n(&page_info[fr_fast], __ATOMIC_ACQUIRE);
         if ((pi_fast & PI_PT) && !(pi_fast & (PI_CODE | PI_NOTE))) {
@@ -4965,8 +5074,8 @@ static void handle_data_abort(bool lower) {
         }
     }
     bool perm = (dfsc & 0x3c) == 0x0c;
-    // Fine-grained concurrent shadow PT paths (disabled when LC_HVDBT_GLOBAL_MON_LOCK=1 or in legacy 32-bit paging).
-    if (smp && !c->global_mon_lock && !is_legacy32()) {
+    // Fine-grained concurrent shadow PT paths (disabled when LC_HVDBT_GLOBAL_MON_LOCK=1 or in non-PAE 32-bit paging).
+    if (smp && !c->global_mon_lock && !is_nonpae32()) {
         u64 gpa_peek = w.gpa & ~0xfffULL;
         u8 pi_peek = gpa_peek < PRIV_IPA ? __atomic_load_n(&page_info[gpa_peek >> 12], __ATOMIC_ACQUIRE) : 0;
         if (!(write && (pi_peek & (PI_CODE | PI_PT)))) {
@@ -4998,7 +5107,7 @@ static void handle_data_abort(bool lower) {
         // without PI_HOT_SMC block fragmentation or private p1 code-cache exhaustion.
         u32 fr = (u32)(gpa >> 12);
         u64 writer_rip = rip_here(c->elr);
-        if (c->opt_hot_smc && c->cpl == 3 && !c->compat && !(pi & PI_PT) && !in_rep_stub(c->elr) && is_ram(w.gpa)) {
+        if (c->opt_hot_smc && c->cpl == 3 && (!c->compat || is_legacy32()) && !(pi & PI_PT) && !in_rep_stub(c->elr) && is_ram(w.gpa)) {
             bool simple_store = false, wide_store = false, wb = false, all_zero = false;
             ArmAccess sa;
             u8 sbuf[32];
@@ -5372,8 +5481,12 @@ static void set_mode(u32 cpl, bool compat) {
             c->x[i] = (u32)c->x[i];
     if (c->cpl == cpl && c->compat == compat)
         return;
+    bool enter_res_x87 = !c->compat && compat && is_legacy32();
     c->cpl = cpl;
     c->compat = compat;
+    mon_sync_fp_mode();
+    if (enter_res_x87)
+        c->mon_fp_mode |= MON_FP_RELOAD_X87;
     view_switch(cr3_key(c->cr3), view_mode());
 }
 
@@ -5452,6 +5565,17 @@ static void fex_unspill_state(void) {
     c->x[28] = saved[3];
     c->x[29] = saved[4];
     c->x[30] = saved[5];
+    if ((c->cr4 & (1ULL << 18)) && (c->xcr0 & 4ULL)) {
+        if (mon_ymm_hi_nonzero()) {
+            c->avx_active = 1;
+        } else {
+            c->avx_active = 0;
+            mon_ymm_zero();
+        }
+    } else {
+        c->avx_active = 0;
+    }
+    mon_sync_fp_mode();
 }
 
 static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int) {
@@ -5791,6 +5915,19 @@ static void host_resync(void) {
     if (c->compat) // TCG leaves the top halves as it found them
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];
+    if ((c->cr4 & (1ULL << 18)) && (c->xcr0 & 4ULL) && mon_ymm_hi_nonzero()) {
+        c->avx_active = 1;
+    } else {
+        c->avx_active = 0;
+        if (c->compat || !(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL)) {
+            // Keep v16..v23 untouched in legacy32 (AVX off) unless zeroing 64-bit idle AVX.
+        } else {
+            mon_ymm_zero();
+        }
+    }
+    mon_sync_fp_mode();
+    if (c->mon_fp_mode & MON_FP_RES_X87)
+        c->mon_fp_mode |= MON_FP_RELOAD_X87;
     view_switch(cr3_key(c->cr3), view_mode());
     c->irq_shadow_rip = ~0ULL;
     me->shadow_stepping = false;
@@ -6576,6 +6713,7 @@ static void do_mov_cr_write(void) {
                 c->cr0 = v;
             }
             fp_trap_sync();
+            mon_sync_fp_mode();
             break;
         case 2:
             c->cr2 = leg32 ? (u32)v : v;
@@ -6600,10 +6738,18 @@ static void do_mov_cr_write(void) {
                 stop(STOP_UNSUPPORTED, here, 11, v, 0);
             u64 changed = c->cr4 ^ v;
             c->cr4 = v;
-            if (changed & ((1ULL << 5) | (1ULL << 4) | (1ULL << 20))) {
-                mon_lock();
-                shadow_drop_all();
-                mon_unlock();
+            if (changed & ((1ULL << 5) | (1ULL << 4) | (1ULL << 20) | (1ULL << 18))) {
+                if (changed & ((1ULL << 5) | (1ULL << 4) | (1ULL << 20))) {
+                    mon_lock();
+                    shadow_drop_all();
+                    mon_unlock();
+                }
+                if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL)) {
+                    c->avx_active = 0;
+                    if (!is_legacy32())
+                        mon_ymm_zero();
+                }
+                mon_sync_fp_mode();
                 view_switch(cr3_key(c->cr3), view_mode());
                 u64 next = next_rip_lit();
                 if (c->hybrid && dr_state_needs_tcg(c->dr))
@@ -8294,6 +8440,8 @@ void mon_sync(void) {
         stop(STOP_MONITOR_FAULT, 0, SVC_REP_PAGE, c->elr, 0);
     if (!page_rep && me->smc_held)
         __atomic_store_n(&me->smc_held, 0, __ATOMIC_RELEASE);
+    if (ec != 0x24 && me->wrap_single_arm)
+        me->wrap_single_arm = 0ULL;
     if (ec == 0x24) {
         u64 fills_before = c->stat_fills;
         u64 dabt_pc = c->elr;
@@ -8377,7 +8525,7 @@ void mon_sync(void) {
                                 ep_before >= 2ULL && ep_before == ep_after && ep_after == vcpu_ep) {
                                 BlockEntry *from = find_block(br_va);
                                 BlockEntry *to = find_block(arm);
-                                bool cpl3_user = ((c->cpl & 3) == 3) && !c->compat;
+                                bool cpl3_user = ((c->cpl & 3) == 3) && (!c->compat || is_legacy32());
                                 bool same_domain = false;
                                 if (from && to && from->key == to->key) {
                                     same_domain = ((from->key & 0xE0000000u) != 0x60000000u) ||
@@ -9098,10 +9246,57 @@ void mon_sync(void) {
                 break;
             case SVC_FXRSTOR:
                 do_fx(false);
+                if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL))
+                    c->avx_active = 0;
+                if (!c->avx_active && !is_legacy32())
+                    mon_ymm_zero();
+                mon_sync_fp_mode();
+                view_switch(cr3_key(c->cr3), view_mode());
                 break;
             case SVC_X87:
                 x87_op();
                 break;
+            case SVC_AVX_MODE: {
+                u64 op = c->x[R_S0];
+                if (op == 3) {
+                    if (c->cr0 & 0xC) {
+                        c->stat_nm++;
+                        deliver(7, 0, false, rip_here(c->elr - 4), false);
+                        break;
+                    }
+                    x87_flush_fast_cache();
+                    break;
+                }
+                if (op == 1) {
+                    if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL)) {
+                        x86_ud();
+                        break;
+                    }
+                    memset(c->ymm_hi, 0, 256);
+                    mon_ymm_zero();
+                    c->avx_active = 1;
+                    mon_sync_fp_mode();
+                    view_switch(cr3_key(c->cr3), view_mode());
+                    c->elr = translate_here(rip_here(c->elr - 4), 0, 0, false);
+                    break;
+                }
+                if (op == 2) {
+                    if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL))
+                        c->avx_active = 0;
+                    if (!c->avx_active && !is_legacy32())
+                        mon_ymm_zero();
+                    mon_sync_fp_mode();
+                    view_switch(cr3_key(c->cr3), view_mode());
+                    break;
+                }
+                memset(c->ymm_hi, 0, 256);
+                if (!is_legacy32())
+                    mon_ymm_zero();
+                c->avx_active = 0;
+                mon_sync_fp_mode();
+                view_switch(cr3_key(c->cr3), view_mode());
+                break;
+            }
             case SVC_H_SHIFT:
                 h_shift();
                 break;
@@ -9235,6 +9430,16 @@ void mon_init(void) {
     }
     if (!c->hybrid && !c->fcw)
         c->fcw = 0x37F;
+    if ((c->cr4 & (1ULL << 18)) && (c->xcr0 & 4ULL) && mon_ymm_hi_nonzero()) {
+        c->avx_active = 1;
+    } else {
+        c->avx_active = 0;
+        if (!is_legacy32())
+            mon_ymm_zero();
+    }
+    mon_sync_fp_mode();
+    if (c->mon_fp_mode & MON_FP_RES_X87)
+        c->mon_fp_mode |= MON_FP_RELOAD_X87;
     fp_trap_sync();
     c->elr = translate_here(entry, 0, 0, false);
     exit_check(false, false);

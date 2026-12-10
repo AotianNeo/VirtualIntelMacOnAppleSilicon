@@ -1358,8 +1358,12 @@ static void bcd_store(F a, u64 *lo, u64 *hi) {
     *hi = 0xFFFF;
 }
 
+extern void mon_x87_spill(void *);
+
 // One operation. The literal after the svc gives the opcode and rip; EL0 has moved any memory operand.
 static void x87_flush_fast_cache(void) {
+    if (c->mon_fp_mode & MON_FP_RES_X87)
+        mon_x87_spill(c->fp_d);
     u64 mask = c->fp_d_valid & 0xffu;
     if (!mask)
         return;
@@ -1943,13 +1947,17 @@ static void do_fx(bool save) {
         if (!(xstate_bv & 2))
             memset(area + 160, 0, 256);
         mon_fp_restore(area + 160);
+        if (c->mon_fp_mode & MON_FP_RES_X87)
+            c->mon_fp_mode |= MON_FP_RELOAD_X87;
     }
     if (is_xsave && (rfbm & 4)) {
         if (xstate_bv & 4) {
             if (!guest_read(va + 576, (u8 *)c->ymm_hi, 256, c->cpl == 3 ? 4 : 0))
                 stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
+            c->avx_active = 1;
         } else {
             memset(c->ymm_hi, 0, 256);
+            c->avx_active = 0;
         }
     }
     if (rfbm & 2)

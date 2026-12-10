@@ -261,7 +261,8 @@ final class HybridHarness {
             has_interrupt_waiting: { _ in HybridHarness.current!.pendingVector },
             wait_for_interrupt: { _, _ in false },
             apic_eoi: { _, _ in },
-            apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) }, apic_tpr: nil, vmport: nil)
+            apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) }, apic_tpr: nil, vmport: nil,
+            apic_fast_ipi_wake: nil)
         guard let created = engine_create(&config, &ops) else { return 3 }
         machineOps = ops
         if ProcessInfo.processInfo.environment["ENGINE_HYBRID_SMP"] == "1" { engine_prepare_count(created, 2) }

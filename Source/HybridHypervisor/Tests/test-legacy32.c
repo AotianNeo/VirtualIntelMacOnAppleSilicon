@@ -27,6 +27,7 @@ extern char **environ;
 #define GPA_STATE       0x00015000ULL
 #define GPA_PT_BASE     0x00020000ULL
 #define GPA_TEB         0x00030000ULL
+#define GPA_TEB2        0x00031000ULL
 #define GPA_USTACK      0x00040000ULL
 #define GPA_ALIAS_A     0x00050000ULL
 #define GPA_ALIAS_B     0x00051000ULL
@@ -34,6 +35,10 @@ extern char **environ;
 #define GPA_REMAP_B     0x00061000ULL
 #define GPA_RO          0x00070000ULL
 #define GPA_NX          0x00080000ULL
+#define GPA_USHARE_A    0x00090000ULL
+#define GPA_USHARE_B    0x00091000ULL
+#define GPA_WRAP_HIGH   0x00092000ULL
+#define GPA_WRAP_LOW    0x00093000ULL
 #define GPA_USER_CODE   0x00100000ULL
 #define GPA_KERN_CODE   0x00110000ULL
 #define GPA_LARGE       0x00400000ULL
@@ -160,6 +165,15 @@ static int run_legacy32(bool pae, const char *kbin, const char *ubin) {
     write_u32(ram, GPA_KPCR + 0x18, 0x11223344u);
     write_u32(ram, GPA_KPCR + 0x124, 0xCAFEBABEu);
     write_u32(ram, GPA_TEB + 0x18, 0x55667788u);
+    write_u32(ram, GPA_TEB2 + 0x18, 0x88776655u);
+
+    /* Phase 1 shared user RO frames (VA 0x00200000): mov eax, [esp+4]; add eax, 0x11110000/0x22220000; ret $4 */
+    const uint8_t fn_ushare_a[] = { 0x8B, 0x44, 0x24, 0x04, 0x05, 0x00, 0x00, 0x11, 0x11, 0xC2, 0x04, 0x00 };
+    const uint8_t fn_ushare_b[] = { 0x8B, 0x44, 0x24, 0x04, 0x05, 0x00, 0x00, 0x22, 0x22, 0xC2, 0x04, 0x00 };
+    memcpy(ram + GPA_USHARE_A, fn_ushare_a, sizeof fn_ushare_a);
+    memcpy(ram + GPA_USHARE_B, fn_ushare_b, sizeof fn_ushare_b);
+    write_u32(ram, GPA_WRAP_HIGH + 0xFFCu, 0xCAFE0042u); /* VA 0xFFFFFFFC */
+    write_u32(ram, GPA_WRAP_LOW  + 0x004u, 0xCAFE0004u); /* VA 0x00000004 */
 
     /* Alias, Remap, RO, NX, Large-page payloads */
     write_u32(ram, GPA_ALIAS_A, 0xAAAA1111u);
@@ -206,24 +220,39 @@ static int run_legacy32(bool pae, const char *kbin, const char *ubin) {
     uint32_t cr3 = (uint32_t)GPA_PT_BASE;
     uint32_t pte_va = 0;
     uint32_t alt_cr3 = 0;
+    uint32_t ushare_cr3 = 0;
+    uint32_t ushare_pte_va = 0;
 
     if (!pae) {
         /* Non-PAE 2-level paging (4-byte PDE / PTE) */
-        uint64_t pd_gpa  = GPA_PT_BASE + 0x0000;
-        uint64_t upt_gpa = GPA_PT_BASE + 0x1000;
-        uint64_t kpt_gpa = GPA_PT_BASE + 0x2000;
+        uint64_t pd_gpa      = GPA_PT_BASE + 0x0000;
+        uint64_t upt_gpa     = GPA_PT_BASE + 0x1000;
+        uint64_t kpt_gpa     = GPA_PT_BASE + 0x2000;
+        uint64_t upt_hi_gpa  = GPA_PT_BASE + 0x3000;
+        uint64_t pd2_gpa     = GPA_PT_BASE + 0x4000;
+        uint64_t upt2_gpa    = GPA_PT_BASE + 0x5000;
 
         write_u32(ram, pd_gpa + 0 * 4, (uint32_t)(upt_gpa | 7u));           /* 0x00000000..0x003FFFFF */
         write_u32(ram, pd_gpa + 512 * 4, (uint32_t)(kpt_gpa | 3u));         /* 0x80000000..0x803FFFFF */
         write_u32(ram, pd_gpa + 513 * 4, (uint32_t)(GPA_LARGE | 0x83u));    /* 0x80400000..0x807FFFFF 4 MiB PSE */
+        write_u32(ram, pd_gpa + 1023 * 4, (uint32_t)(upt_hi_gpa | 7u));     /* 0xFFC00000..0xFFFFFFFF */
 
         /* User PT mappings */
+        write_u32(ram, upt_gpa + (0x000u) * 4, (uint32_t)(GPA_WRAP_LOW | 7u));
         write_u32(ram, upt_gpa + (0x030u) * 4, (uint32_t)(GPA_TEB | 7u));
+        write_u32(ram, upt_gpa + (0x031u) * 4, (uint32_t)(GPA_TEB2 | 7u));
         write_u32(ram, upt_gpa + (0x040u) * 4, (uint32_t)(GPA_USTACK | 7u));
         write_u32(ram, upt_gpa + (0x050u) * 4, (uint32_t)(GPA_ALIAS_A | 7u));
         write_u32(ram, upt_gpa + (0x060u) * 4, (uint32_t)(GPA_REMAP_A | 7u));
         for (uint32_t p = 0; p < 16; p++)
             write_u32(ram, upt_gpa + (0x100u + p) * 4, (uint32_t)((GPA_USER_CODE + p * 0x1000ULL) | 7u));
+        write_u32(ram, upt_gpa + (0x200u) * 4, (uint32_t)(GPA_USHARE_A | 5u)); /* Read-only shared user code */
+        write_u32(ram, upt_hi_gpa + (1023u) * 4, (uint32_t)(GPA_WRAP_HIGH | 7u));
+
+        /* Second Non-PAE CR3 sharing VA 0x00200000 initially on GPA_USHARE_A (RO) */
+        memcpy(ram + pd2_gpa, ram + pd_gpa, 4096);
+        memcpy(ram + upt2_gpa, ram + upt_gpa, 4096);
+        write_u32(ram, pd2_gpa + 0 * 4, (uint32_t)(upt2_gpa | 7u));
 
         /* Kernel PT mappings (VA 0x80000000 + page*0x1000) */
         for (uint32_t p = 0x10; p < 0x30; p++)
@@ -233,41 +262,67 @@ static int run_legacy32(bool pae, const char *kbin, const char *ubin) {
             write_u32(ram, kpt_gpa + (0x100u + p) * 4, (uint32_t)((GPA_KERN_CODE + p * 0x1000ULL) | 3u));
 
         pte_va = 0x80021000u + 0x60u * 4u;
+        ushare_cr3 = (uint32_t)pd2_gpa;
+        ushare_pte_va = 0x80025000u + 0x200u * 4u;
     } else {
-        /* PAE 3-level paging (8-byte PDPTE / PDE / PTE) + TWO 32B PDPTs in GPA_PT_BASE! */
+        /* PAE 3-level paging (8-byte PDPTE / PDE / PTE) + THREE 32B PDPTs in GPA_PT_BASE! */
         uint64_t pdpt0 = GPA_PT_BASE + 0x0000;
         uint64_t pdpt1 = GPA_PT_BASE + 0x0020; /* SAME 4 KiB page! */
+        uint64_t pdpt2 = GPA_PT_BASE + 0x0040; /* SAME 4 KiB page! */
         uint64_t upd0  = GPA_PT_BASE + 0x1000;
         uint64_t upd1  = GPA_PT_BASE + 0x2000;
         uint64_t kpd   = GPA_PT_BASE + 0x3000;
         uint64_t upt0  = GPA_PT_BASE + 0x4000;
         uint64_t upt1  = GPA_PT_BASE + 0x5000;
         uint64_t kpt   = GPA_PT_BASE + 0x6000;
+        uint64_t ush0  = GPA_PT_BASE + 0x7000; /* VA 0x00200000..0x003FFFFF in upd0 */
+        uint64_t upd2  = GPA_PT_BASE + 0x8000;
+        uint64_t ush2  = GPA_PT_BASE + 0x9000; /* VA 0x00200000..0x003FFFFF in upd2 */
+        uint64_t kpd_h = GPA_PT_BASE + 0xA000; /* VA 0xC0000000..0xFFFFFFFF */
+        uint64_t kpt_h = GPA_PT_BASE + 0xB000; /* VA 0xFFE00000..0xFFFFFFFF */
 
         /* PDPT #0 (CR3 = 0x20000) */
-        write_u64(ram, pdpt0 + 0 * 8, upd0 | 1ULL);
-        write_u64(ram, pdpt0 + 2 * 8, kpd  | 1ULL);
+        write_u64(ram, pdpt0 + 0 * 8, upd0  | 1ULL);
+        write_u64(ram, pdpt0 + 2 * 8, kpd   | 1ULL);
+        write_u64(ram, pdpt0 + 3 * 8, kpd_h | 1ULL);
 
         /* PDPT #1 (CR3 = 0x20020, in same 4 KiB page!) */
-        write_u64(ram, pdpt1 + 0 * 8, upd1 | 1ULL);
-        write_u64(ram, pdpt1 + 2 * 8, kpd  | 1ULL);
+        write_u64(ram, pdpt1 + 0 * 8, upd1  | 1ULL);
+        write_u64(ram, pdpt1 + 2 * 8, kpd   | 1ULL);
+        write_u64(ram, pdpt1 + 3 * 8, kpd_h | 1ULL);
+
+        /* PDPT #2 (CR3 = 0x20040, shares upt0 + GPA_USHARE_A RO initially) */
+        write_u64(ram, pdpt2 + 0 * 8, upd2  | 1ULL);
+        write_u64(ram, pdpt2 + 2 * 8, kpd   | 1ULL);
+        write_u64(ram, pdpt2 + 3 * 8, kpd_h | 1ULL);
 
         /* User PDs */
         write_u64(ram, upd0 + 0 * 8, upt0 | 7ULL);
+        write_u64(ram, upd0 + 1 * 8, ush0 | 7ULL);
         write_u64(ram, upd1 + 0 * 8, upt1 | 7ULL);
+        write_u64(ram, upd1 + 1 * 8, ush0 | 7ULL);
+        write_u64(ram, upd2 + 0 * 8, upt0 | 7ULL);
+        write_u64(ram, upd2 + 1 * 8, ush2 | 7ULL);
 
-        /* Kernel PD (VA 0x80000000..0xBFFFFFFF) */
+        /* Kernel PD (VA 0x80000000..0xBFFFFFFF) + high PD (0xFFE00000..0xFFFFFFFF) */
         write_u64(ram, kpd + 0 * 8, kpt | 3ULL);
         write_u64(ram, kpd + 2 * 8, GPA_LARGE | 0x83ULL); /* VA 0x80400000..0x805FFFFF 2 MiB PS */
+        write_u64(ram, kpd_h + 511 * 8, kpt_h | 7ULL);
 
         /* User PT #0 */
+        write_u64(ram, upt0 + 0x00u * 8, GPA_WRAP_LOW | 7ULL);
         write_u64(ram, upt0 + 0x30u * 8, GPA_TEB | 7ULL);
+        write_u64(ram, upt0 + 0x31u * 8, GPA_TEB2 | 7ULL);
         write_u64(ram, upt0 + 0x40u * 8, GPA_USTACK | 7ULL);
         write_u64(ram, upt0 + 0x50u * 8, GPA_ALIAS_A | 7ULL);
         write_u64(ram, upt0 + 0x60u * 8, GPA_REMAP_A | 7ULL);
         write_u64(ram, upt0 + 0x80u * 8, GPA_NX | 7ULL | (1ULL << 63)); /* NX bit 63 set! */
         for (uint32_t p = 0; p < 16; p++)
             write_u64(ram, upt0 + (0x100u + p) * 8, (GPA_USER_CODE + p * 0x1000ULL) | 7ULL);
+
+        write_u64(ram, ush0 + 0 * 8, GPA_USHARE_A | 5ULL); /* Read-only shared user code at 0x00200000 */
+        write_u64(ram, ush2 + 0 * 8, GPA_USHARE_A | 5ULL);
+        write_u64(ram, kpt_h + 511 * 8, GPA_WRAP_HIGH | 7ULL);
 
         /* User PT #1: identical except ALIAS_VA -> GPA_ALIAS_B */
         memcpy(ram + upt1, ram + upt0, 4096);
@@ -282,6 +337,8 @@ static int run_legacy32(bool pae, const char *kbin, const char *ubin) {
 
         pte_va = 0x80024000u + 0x60u * 8u;
         alt_cr3 = (uint32_t)pdpt1;
+        ushare_cr3 = (uint32_t)pdpt2;
+        ushare_pte_va = 0x80029000u;
     }
 
     /* Populate guest shared state page at GPA_STATE (VA 0x80015000) */
@@ -289,6 +346,8 @@ static int run_legacy32(bool pae, const char *kbin, const char *ubin) {
     write_u32(ram, GPA_STATE + 0x20, pte_va);
     write_u32(ram, GPA_STATE + 0x24, alt_cr3);
     write_u32(ram, GPA_STATE + 0x28, cr3);
+    write_u32(ram, GPA_STATE + 0x70, ushare_cr3);
+    write_u32(ram, GPA_STATE + 0x74, ushare_pte_va);
 
     /* Initial CPU state: 32-bit Legacy Protected Mode (EFER.LMA == 0, compat == 1) */
     EngineX86State st;
@@ -339,7 +398,7 @@ static int run_legacy32(bool pae, const char *kbin, const char *ubin) {
 
     uint32_t checks = read_u32(ram, GPA_STATE + 0x1C);
     uint32_t fail_code = read_u32(ram, GPA_STATE + 0x40);
-    if (!h.exited || h.exit_val != 0x7FFFu || checks != 0x7FFFu || fail_code != 0) {
+    if (!h.exited || h.exit_val != 0x1FFFFu || checks != 0x1FFFFu || fail_code != 0) {
         fprintf(stderr, "FAIL [%s]: exit_val=0x%x checks=0x%x fail_code=0x%x (int80=%u int2e=%u sys=%u pf=%u cr2=0x%x err=0x%x db=%u ud=%u gp=%u fp_tmp=0x%08x_%08x)\n",
                 pae ? "PAE32" : "NONPAE32", h.exit_val, checks, fail_code,
                 read_u32(ram, GPA_STATE + 0x04), read_u32(ram, GPA_STATE + 0x08),

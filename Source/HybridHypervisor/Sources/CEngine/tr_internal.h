@@ -176,7 +176,7 @@ bool insn_is_terminator(const Insn *in);
 extern _Thread_local u32 *tr_cc; // write cursor
 extern bool tr_precise_flags, tr_has_tzcnt, tr_hybrid, tr_no_bulk_rep;
 extern bool tr_fpcr_merges_scalar;
-extern bool tr_has_isa_dp, tr_has_isa_i8mm;
+extern bool tr_has_isa_dp, tr_has_isa_i8mm, tr_has_isa_cssc;
 extern bool tr_opt_hw_popcnt, tr_opt_inline_pic;
 extern bool tr_opt_dead_ymm_zero, tr_opt_sdot_gemm;
 extern bool tr_opt_sha1, tr_opt_mxcsr;
@@ -220,6 +220,7 @@ extern bool tr_page_rep;
 extern _Thread_local int tr_cpl;
 extern _Thread_local bool tr_compat; // the block being built is 32-bit user code
 extern _Thread_local bool tr_t2_mode; // true on Tier-2 background optimizer thread
+extern _Thread_local bool tr_single_step; // true while compiling a single-step fallback block
 static inline void E(u32 v) { *tr_cc++ = v; }
 
 // Global to the block being built.
@@ -251,6 +252,7 @@ u8 tr_insn_reads(const Insn *in);
 void tr_update_zext(const Insn *in);
 bool tr_ad_page_safe_op(u8 op);
 bool tr_is_monitor_or_stop_op(u8 op);
+bool tr_try_emit_pair64(const Insn *in, const Insn *nx, int live_next);
 
 // ---- AArch64 encoders, integer ----
 static inline void add_imm(int sf, int sub, int s, int rd, int rn, u32 imm) {
@@ -349,6 +351,8 @@ static inline void udiv(int sf, int rd, int rn, int rm) { E(0x1AC00800u | (u32)s
 static inline void sdiv(int sf, int rd, int rn, int rm) { E(0x1AC00C00u | (u32)sf << 31 | rm << 16 | rn << 5 | rd); }
 static inline void rbit(int sf, int rd, int rn) { E(0x5AC00000u | (u32)sf << 31 | rn << 5 | rd); }
 static inline void clz(int sf, int rd, int rn) { E(0x5AC01000u | (u32)sf << 31 | rn << 5 | rd); }
+static inline void ctz(int sf, int rd, int rn) { E(0x5AC01800u | (u32)sf << 31 | (u32)rn << 5 | (u32)rd); }
+static inline void cnt(int sf, int rd, int rn) { E(0x5AC01C00u | (u32)sf << 31 | (u32)rn << 5 | (u32)rd); }
 static inline void rev16w(int rd, int rn) { E(0x5AC00400u | rn << 5 | rd); }
 static inline void rev32(int sf, int rd, int rn) { E(sf ? 0xDAC00800u | rn << 5 | rd : 0x5AC00800u | rn << 5 | rd); }
 static inline void rev64(int rd, int rn) { E(0xDAC00C00u | rn << 5 | rd); }
@@ -378,6 +382,7 @@ void emit_parity(int rd); // rd = 1 if PF set, from R_PF. Clobbers S4 and S5 unl
 void emit_stop(u64 rip, const char *why);
 
 void emit_int(const Insn *in, int live); // every non-control x86 op
+void emit_mov_seg_el0(const Insn *in); // EL0 CPL=0 fast path for OP_MOV_SEG
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 // S0 holds the guest MXCSR. Masked values (the Geekbench case) write FPCR/FPSR
 // here; a reserved bit or an unmasked exception still takes the monitor SVC.
@@ -387,6 +392,12 @@ void emit_stmxcsr_s0(void);
 // Control-only STMXCSR (skips MRS FPSR when sticky bits [5:0] are provably dead & overwritten in-block).
 void emit_stmxcsr_ctrl_only_s0(void);
 void emit_x87(const Insn *in); // OP_X87
+typedef void (*X87PcMapFn)(void *ctx, u64 rip);
+void x87_set_resident_mode(bool resident);
+void ext_set_avx_mode(bool avx_cap, bool avx_active);
+int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_target,
+                      const u8 *live_after, u16 *zext8, u16 *zext16,
+                      X87PcMapFn pcm_cb, void *pcm_ctx);
 // 1: translated into *in. 0: not this translator's instruction. -1: the fetched
 // bytes run off a page, so the caller must raise a fetch fault and try again.
 int x86_decode_ext(u64 rip, Insn *in, const u8 *b, int avail);

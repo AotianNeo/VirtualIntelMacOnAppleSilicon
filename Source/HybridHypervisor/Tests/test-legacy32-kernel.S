@@ -26,10 +26,14 @@
 .set STATE_GP_HITS,      0x8001504C
 .set STATE_GP_ERR,       0x80015050
 .set STATE_FP_TMP,       0x80015058
+.set STATE_USHARE_CR3,   0x80015070
+.set STATE_USHARE_PTE,   0x80015074
 .set STATE_FNSAVE_BUF,   0x80015080
+.set STATE_P1_SCRATCH,   0x80015200
 
 .set IDT_BASE,           0x80011000
 .set GDT_BASE,           0x80010000
+.set USHARE_VA,          0x00200000
 .set KSTACK_TOP,         0x80018000
 .set USTACK_TOP,         0x00040F00
 .set USER_ENTRY,         0x00100000
@@ -536,6 +540,137 @@ enter_ring3:
     jnp fail_c14
     orl $0x4000, STATE_CHECKS
 
+    /* === Check 15 (0x8000): Phase 1+1B CPL=0 addressing/wrap/LEA/POPFD/MOV_SEG/STI === */
+    /* 1. [base+disp], [base+index*4] negative index, [base+index] wrap, [disp32] tr_ad_page */
+    mov $STATE_P1_SCRATCH, %edi
+    movl $0x11223344, (%edi)
+    movl $0xAABBCCDD, 4(%edi)
+    movl $0x55667788, 276(%edi)
+    mov $(STATE_P1_SCRATCH + 16), %ebx
+    cmpl $0x11223344, -16(%ebx)
+    jne fail_c15
+    cmpl $0x55667788, 260(%ebx)
+    jne fail_c15
+    mov $-4, %esi
+    cmpl $0x11223344, (%ebx,%esi,4)
+    jne fail_c15
+    mov $-0x100, %ecx
+    mov $(STATE_P1_SCRATCH + 0x100), %eax
+    cmpl $0x11223344, (%ecx,%eax)
+    jne fail_c15
+    cmpl $0x11223344, (%eax,%ecx)
+    jne fail_c15
+    mov $STATE_P1_SCRATCH, %ecx
+    mov $0x40000001, %edx
+    cmpl $0xAABBCCDD, (%ecx,%edx,4)
+    jne fail_c15
+    /* Consecutive [disp32] across same page then different page then back */
+    movl $0x13572468, STATE_P1_SCRATCH + 8
+    cmpl $0x13572468, STATE_P1_SCRATCH + 8
+    jne fail_c15
+    cmpl $0x11223344, STATE_P1_SCRATCH
+    jne fail_c15
+    cmpl $0x10203040, %fs:0x18       /* ignore fs value; force page reload after RO check */
+    mov RO_VA, %eax
+    cmp $0x55AA66BB, %eax
+    jne fail_c15
+    cmpl $0xAABBCCDD, STATE_P1_SCRATCH + 4
+    jne fail_c15
+    /* 2. 32-bit emit_lea */
+    mov $0x12345678, %ecx
+    mov $-2, %eax
+    lea 0x100(%ecx,%eax,4), %edx
+    cmp $0x12345770, %edx
+    jne fail_c15
+    lea 0x10000000(,%eax,2), %edx
+    cmp $0x0FFFFFFC, %edx
+    jne fail_c15
+    /* 3. 4 GiB wrap fallback ([ebx-4] at ebx=0 -> 0xFFFFFFFC; [ebx+8] at ebx=0xFFFFFFFC -> 4) */
+    xor %ebx, %ebx
+    mov -4(%ebx), %eax
+    cmp $0xCAFE0042, %eax
+    jne fail_c15
+    mov $0xFFFFFFFC, %ebx
+    mov 8(%ebx), %eax
+    cmp $0xCAFE0004, %eax
+    jne fail_c15
+    /* 4. EL0 POPFD (CPL=0 arithmetic flags + DF + IF) and STI */
+    pushl $0xCD7                /* OF|DF|SF|ZF|AF|PF|CF|bit1 = 0x800|0x400|0x80|0x40|0x10|0x04|0x01|0x02 */
+    popfl
+    jnc fail_c15
+    jnz fail_c15
+    jns fail_c15
+    jnp fail_c15
+    jno fail_c15
+    pushfl
+    pop %eax
+    and $0xED7, %eax            /* OF|DF|IF|SF|ZF|AF|PF|CF = 0xCD7, IF=0 */
+    cmp $0xCD7, %eax
+    jne fail_c15
+    lea STATE_P1_SCRATCH + 8, %esi
+    lodsl
+    cmp $(STATE_P1_SCRATCH + 4), %esi /* DF=1 decrements ESI by 4 */
+    jne fail_c15
+    pushl $0x246                /* IF=1, ZF=1, PF=1, DF=0 */
+    popfl
+    jc fail_c15
+    jnz fail_c15
+    js fail_c15
+    jnp fail_c15
+    jo fail_c15
+    lea STATE_P1_SCRATCH, %esi
+    lodsl
+    cmp $(STATE_P1_SCRATCH + 4), %esi /* DF=0 increments ESI by 4 */
+    jne fail_c15
+    cli
+    sti                         /* OP_STI fast path with IF=0 -> IF=1 */
+    pushfl
+    pop %eax
+    test $0x200, %eax
+    jz fail_c15
+    cli
+    /* 5. EL0 MOV/POP DS/ES/FS + live GDT reload + NZCV preservation */
+    mov $5, %eax
+    cmp $5, %eax                /* ZF=1 */
+    stc                         /* CF=1 */
+    mov $0x23, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    jnz fail_c15
+    jnc fail_c15
+    pushl $0x10
+    pop %ds
+    pushl $0x10
+    pop %es
+    jnz fail_c15
+    jnc fail_c15
+    mov $0x3B, %ax
+    mov %ax, %fs
+    cmpl $0x55667788, %fs:0x18
+    jne fail_c15
+    push %fs
+    mov $0x30, %ax
+    mov %ax, %fs
+    cmpl $0xCAFEBABE, %fs:0x124
+    jne fail_c15
+    /* Dynamically retarget GDT[7] base 0x00030000 -> 0x00031000 and reload via POP FS */
+    movw $0x1000, GDT_BASE + 0x38 + 2
+    mov $5, %eax
+    cmp $5, %eax                /* ZF=1 */
+    stc                         /* CF=1 */
+    pop %fs                     /* restores 0x3B using live mutated GDT[7]! */
+    jnz fail_c15
+    jnc fail_c15
+    cmpl $0x88776655, %fs:0x18
+    jne fail_c15
+    /* Restore GDT[7] base to 0x00030000 */
+    movw $0x0000, GDT_BASE + 0x38 + 2
+    mov $0x3B, %ax
+    mov %ax, %fs
+    cmpl $0x55667788, %fs:0x18
+    jne fail_c15
+    orl $0x8000, STATE_CHECKS
+
     /* === Checks 9, 10, 11 (0xE00): Ring-0 -> Ring-3 IRETD, INT 2E, SYSENTER/SYSEXIT, FS DPL null, Ring-3 MOV DR #GP(0) === */
     mov $0x23, %ax
     mov %ax, %ds
@@ -603,6 +738,12 @@ int2e_handler:
     je int2e_cmd1
     cmp $2, %eax
     je int2e_cmd2
+    cmp $3, %eax
+    je int2e_cmd3
+    cmp $4, %eax
+    je int2e_cmd4
+    cmp $5, %eax
+    je int2e_cmd5
     cmp $0xDEAD0001, %eax
     je int2e_done
     mov $0xE001, %eax
@@ -626,6 +767,35 @@ int2e_cmd2:
     mov $0x2E005678, %eax
     iretl
 
+int2e_cmd3:
+    /* Switch to second CR3 view sharing RO code page USHARE_VA */
+    mov STATE_USHARE_CR3, %eax
+    mov %eax, %cr3
+    mov $0x2E000003, %eax
+    iretl
+
+int2e_cmd4:
+    /* Remap USHARE_VA ONLY in STATE_USHARE_CR3 view from GPA_USHARE_A -> GPA_USHARE_B */
+    mov STATE_USHARE_PTE, %edi
+    cmpl $0, STATE_MODE
+    jne int2e_cmd4_pae
+    movl $(0x00091000 | 5), (%edi)
+    jmp int2e_cmd4_inv
+int2e_cmd4_pae:
+    movl $(0x00091000 | 5), (%edi)
+    movl $0, 4(%edi)
+int2e_cmd4_inv:
+    invlpg USHARE_VA
+    mov $0x2E000004, %eax
+    iretl
+
+int2e_cmd5:
+    /* Switch back to primary CR3 view (must retain untouched GPA_USHARE_A) */
+    mov STATE_ORIG_CR3, %eax
+    mov %eax, %cr3
+    mov $0x2E000005, %eax
+    iretl
+
 int2e_done:
     cmp $0x1337BEEF, %ebx
     jne fail_user
@@ -637,7 +807,7 @@ int2e_done:
     jne fail_user
     cmpl $0, STATE_GP_ERR
     jne fail_user
-    orl $0xE00, STATE_CHECKS
+    orl $0x10E00, STATE_CHECKS
     mov STATE_CHECKS, %eax
     mov $0xF4, %dx
     out %eax, %dx
@@ -673,10 +843,11 @@ fail_c7:    mov $0xF007, %eax; jmp fail_out
 fail_c8:    mov $0xF008, %eax; jmp fail_out
 fail_int2e: mov $0xF009, %eax; jmp fail_out
 fail_sys:   mov $0xF00A, %eax; jmp fail_out
-fail_user:  mov $0xF00B, %eax; jmp fail_out
+fail_user:  mov %ecx, STATE_PF_CR2; mov %edx, STATE_PF_ERR; mov $0xF00B, %eax; jmp fail_out
 fail_c12:   mov $0xF00C, %eax; jmp fail_out
 fail_c13:   mov $0xF00D, %eax; jmp fail_out
 fail_c14:   mov $0xF00E, %eax; jmp fail_out
+fail_c15:   mov $0xF00F, %eax; jmp fail_out
 
 fail_out:
     mov %eax, STATE_FAIL_CODE

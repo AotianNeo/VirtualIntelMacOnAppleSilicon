@@ -1039,9 +1039,41 @@ static void emit_sse41(const Insn *in, int live) {
     svc(SVC_UD);
 }
 
+extern _Thread_local bool tr_x87_resident;
+extern _Thread_local bool tr_avx_active;
+
+static _Thread_local bool sse_mmx_reset_wired = false;
+static _Thread_local bool sse_mmx_entered = false;
+static _Thread_local bool sse_mmx_res_mode = false;
+static _Thread_local u8 sse_mmx_exp_written = 0;
+static _Thread_local u8 sse_mmx_reg_valid = 0;
+static _Thread_local u64 sse_mmx_next_rip = 0;
+static _Thread_local const u32 *sse_mmx_next_cc = NULL;
+
+static inline void sse_mmx_seq_break(void) {
+    sse_mmx_entered = false;
+    sse_mmx_exp_written = 0;
+    sse_mmx_reg_valid = 0;
+    sse_mmx_next_rip = 0;
+    sse_mmx_next_cc = NULL;
+}
+
+void sse_mmx_cache_reset(void) {
+    sse_mmx_reset_wired = true;
+    sse_mmx_seq_break();
+}
+
 // MMX: the operands in vectors whose upper halves are zero, the xmm form of the operation on those, and the low half written back. Every
 // path touches NEON first, so CR0.TS gives #NM as it does for SSE. Like TCG this raises no #MF for a pending x87 exception.
 static void mm_ldst(bool load, int v, int mm) {
+    if (load && tr_x87_resident) {
+        // Flush resident x87 double cache only if slot `mm` is currently live in d(8+mm).
+        u32 *no_flush = tr_cc;
+        tbz(0, 9, mm, 0);
+        movimm(S0, 3);
+        svc(SVC_AVX_MODE);
+        *no_flush |= ((u32)(tr_cc - no_flush) & 0x3fffu) << 5;
+    }
     Addr a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, mm) + mm * 8};
     vldst(3, load, v, a);
     if (load)
@@ -1057,40 +1089,319 @@ static void mmx_enter(void) {
     Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_top)};
     movimm(S1, 0xFF00);
     ldst(0, 2, S1, a);
+    if (tr_x87_resident) {
+        bfi(0, 8, S1, 0, 16);
+        logic_imm(0, 0, 9, 9, 0xFFFFFF00ULL);
+    }
 }
 static void mmx_emms(void) {
     ldst(0, 8, XZR, (Addr){.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_d_valid)});
     Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_tags)};
     ldst(0, 1, XZR, a);
+    if (tr_x87_resident) {
+        logic_imm(0, 0, 9, 9, 0xFFFFFF00ULL);
+        logic_imm(0, 0, 8, 8, 0xFFFF00FFULL);
+    }
 }
-void emit_sse(const Insn *in, int live);
+
+// Resident 32-bit helpers: Monitor/vectors.s syncs w8/w9 <-> ctx on every trap/exit, so hot MMX loops avoid ctx->fp_top/fp_d_valid writes
+// and collapse x87 flush + tag checks into one guard.
+static void mmx_res_ensure_flushed(void) {
+    logic_imm(0, 0, S1, 9, 0xFF);
+    u32 *no_flush = tr_cc;
+    cbz(0, 0, S1, 0);
+    movimm(S0, 3);
+    svc(SVC_AVX_MODE);
+    patch_cb(no_flush, tr_cc);
+}
+
+static void mmx_res_ensure_entered_post(void) {
+    ubfx(0, S0, 8, 0, 16);
+    logic_imm(0, 2, S0, S0, 0xFF00);
+    u32 *skip_w8 = tr_cc;
+    cbz(0, 0, S0, 0);
+    movimm(S1, 0xFF00);
+    bfi(0, 8, S1, 0, 16);
+    patch_cb(skip_w8, tr_cc);
+}
+
+static void mmx_res_prepare_reg_only(void) {
+    ubfx(0, S0, 8, 0, 16);
+    logic_imm(0, 2, S0, S0, 0xFF00);
+    logic_imm(0, 0, S1, 9, 0xFF);
+    logic_reg(0, 1, 0, S0, S0, S1);
+    u32 *fast = tr_cc;
+    cbz(0, 0, S0, 0);
+    E(0x4F00E400u | 28); // trigger #NM before mutating w8/w9
+    u32 *no_svc = tr_cc;
+    cbz(0, 0, S1, 0);
+    movimm(S0, 3);
+    svc(SVC_AVX_MODE);
+    patch_cb(no_svc, tr_cc);
+    movimm(S1, 0xFF00);
+    bfi(0, 8, S1, 0, 16);
+    patch_cb(fast, tr_cc);
+}
+
+static void mmx_res_load_v(int v, int mm, bool allow_vcache, bool need_zero_hi) {
+    if (allow_vcache && (sse_mmx_reg_valid & (1u << mm))) {
+        int cached = 16 + mm;
+        if (v != cached || need_zero_hi)
+            E(0x1E604000u | (u32)cached << 5 | (u32)v); // fmov d_v, d_cached (zeroes [127:64])
+        return;
+    }
+    Addr a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, mm) + mm * 8};
+    vldst(3, true, v, a);
+    if (allow_vcache && v == 16 + mm)
+        sse_mmx_reg_valid |= (u8)(1u << mm);
+}
+
+static void mmx_res_store_v(int v, int mm, bool allow_vcache, bool track_exp) {
+    Addr a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, mm) + mm * 8};
+    vldst(3, false, v, a);
+    if (allow_vcache) {
+        int cached = 16 + mm;
+        if (v != cached)
+            E(0x1E604000u | (u32)v << 5 | (u32)cached);
+        sse_mmx_reg_valid |= (u8)(1u << mm);
+    }
+    if (!track_exp || !(sse_mmx_exp_written & (1u << mm))) {
+        Addr e = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, fp_exp) + mm * 2};
+        movimm(S1, 0xFFFF);
+        ldst(0, 2, S1, e);
+        if (track_exp)
+            sse_mmx_exp_written |= (u8)(1u << mm);
+    }
+}
+
+static void emit_sse_core(const Insn *in, int live);
 static void emit_mmx(const Insn *in, int live) {
     enum { A = 28, B = 29 }; // the operations use v24-v27 and V_MEM
     int opc = in->opc, dm = in->reg & 7, sm = in->rm & 7, write = dm;
     Insn t = *in;
     t.pfx = 0x66;
-    switch (opc) {
-        case 0x77:
+
+    if (opc == 0x77) {
+        if (tr_x87_resident) {
+            E(0x4F00E400u | A);
+            logic_imm(0, 0, 9, 9, 0xFFFFFF00ULL);
+            logic_imm(0, 0, 8, 8, 0xFFFF00FFULL);
+        } else {
             mm_ldst(true, A, 0);
             mmx_emms();
-            return;
-        case 0xF7:
-            bad(in, "maskmovq (MMX)");
-            return;
-        case 0x6C:
-        case 0x6D:
-        case 0xD6:
-        case 0xF0:
+        }
+        sse_mmx_seq_break();
+        return;
+    }
+    if (opc == 0xF7) {
+        bad(in, "maskmovq (MMX)");
+        sse_mmx_seq_break();
+        return;
+    }
+    if (opc == 0x6C || opc == 0x6D || opc == 0xD6 || opc == 0xF0 ||
+        ((opc == 0xC5 || opc == 0xD7) && !in->rm_reg) ||
+        (opc == 0xE7 && in->rm_reg)) {
+        svc(SVC_UD);
+        sse_mmx_seq_break();
+        return;
+    }
+    if (opc == 0x71 || opc == 0x72 || opc == 0x73) {
+        int sub = in->reg & 7;
+        int kind = sub == 6 ? 0 : sub == 2 ? 1 : sub == 4 && opc != 0x73 ? 2 : -1;
+        if (kind < 0) {
             svc(SVC_UD);
+            sse_mmx_seq_break();
             return;
+        }
+    }
+
+    if (tr_x87_resident) {
+        bool seq_ok = sse_mmx_reset_wired && sse_mmx_entered && sse_mmx_res_mode &&
+                      (tr_cc == sse_mmx_next_cc) && (in->rip == sse_mmx_next_rip);
+        if (!seq_ok) {
+            sse_mmx_entered = false;
+            sse_mmx_exp_written = 0;
+            sse_mmx_reg_valid = 0;
+        }
+        bool allow_vcache = sse_mmx_reset_wired && !tr_avx_active;
+        bool track_exp = sse_mmx_reset_wired;
+        bool entered_here = sse_mmx_entered;
+        bool wrote_mm = true;
+
+        if (!entered_here) {
+            if (in->rm_reg) {
+                mmx_res_prepare_reg_only();
+                entered_here = true;
+            } else {
+                mmx_res_ensure_flushed();
+            }
+        }
+
+        switch (opc) {
+            case 0x6E: {
+                int dst_v = allow_vcache ? 16 + dm : A;
+                t.reg = (u8)dst_v;
+                emit_sse_core(&t, live);
+                mmx_res_store_v(dst_v, dm, allow_vcache, track_exp);
+                if (!entered_here)
+                    mmx_res_ensure_entered_post();
+                break;
+            }
+            case 0x7E: {
+                int src_v = allow_vcache ? 16 + dm : A;
+                mmx_res_load_v(src_v, dm, allow_vcache, false);
+                t.reg = (u8)src_v;
+                emit_sse_core(&t, live);
+                if (!entered_here)
+                    mmx_res_ensure_entered_post();
+                wrote_mm = false;
+                break;
+            }
+            case 0x6F: {
+                int dst_v = allow_vcache ? 16 + dm : A;
+                if (in->rm_reg) {
+                    int src_v = allow_vcache ? 16 + sm : A;
+                    mmx_res_load_v(src_v, sm, allow_vcache, false);
+                    mmx_res_store_v(src_v, dm, allow_vcache, track_exp);
+                } else {
+                    vldst(3, true, dst_v, addr_prepare(in, 8));
+                    mmx_res_store_v(dst_v, dm, allow_vcache, track_exp);
+                    if (!entered_here)
+                        mmx_res_ensure_entered_post();
+                }
+                break;
+            }
+            case 0xE7:
+            case 0x7F: {
+                if (in->rm_reg) {
+                    int src_v = allow_vcache ? 16 + dm : A;
+                    mmx_res_load_v(src_v, dm, allow_vcache, false);
+                    mmx_res_store_v(src_v, sm, allow_vcache, track_exp);
+                } else {
+                    Addr a = addr_prepare(in, 8);
+                    int src_v = allow_vcache ? 16 + dm : A;
+                    mmx_res_load_v(src_v, dm, allow_vcache, false);
+                    vldst(3, false, src_v, a);
+                    if (!entered_here)
+                        mmx_res_ensure_entered_post();
+                    wrote_mm = false;
+                }
+                break;
+            }
+            case 0x71:
+            case 0x72:
+            case 0x73: {
+                int dst_v = allow_vcache ? 16 + sm : A;
+                mmx_res_load_v(dst_v, sm, allow_vcache, false);
+                t.rm = (u8)dst_v;
+                emit_sse_core(&t, live);
+                mmx_res_store_v(dst_v, sm, allow_vcache, track_exp);
+                break;
+            }
+            case 0xC4: {
+                int dst_v = allow_vcache ? 16 + dm : A;
+                mmx_res_load_v(dst_v, dm, allow_vcache, false);
+                t.reg = (u8)dst_v;
+                t.imm &= 3;
+                emit_sse_core(&t, live);
+                mmx_res_store_v(dst_v, dm, allow_vcache, track_exp);
+                if (!entered_here)
+                    mmx_res_ensure_entered_post();
+                break;
+            }
+            case 0xC5: {
+                int src_v = allow_vcache ? 16 + sm : B;
+                mmx_res_load_v(src_v, sm, allow_vcache, false);
+                t.rm = (u8)src_v;
+                t.imm &= 3;
+                emit_sse_core(&t, live);
+                wrote_mm = false;
+                break;
+            }
+            case 0xD7: {
+                mmx_res_load_v(B, sm, allow_vcache, true);
+                t.rm = B;
+                emit_sse_core(&t, live);
+                wrote_mm = false;
+                break;
+            }
+            default: {
+                bool is_punpckh = (opc >= 0x68 && opc <= 0x6A);
+                bool is_pack = (opc == 0x63 || opc == 0x67 || opc == 0x6B);
+                bool is_var_shift = (opc == 0xD1 || opc == 0xD2 || opc == 0xD3 ||
+                                     opc == 0xE1 || opc == 0xE2 ||
+                                     opc == 0xF1 || opc == 0xF2 || opc == 0xF3);
+                if (is_punpckh || is_pack) {
+                    int b_reg = B;
+                    if (in->rm_reg) {
+                        mmx_res_load_v(B, sm, allow_vcache, false);
+                    } else {
+                        vldst(3, true, B, addr_prepare(in, 8));
+                    }
+                    mmx_res_load_v(A, dm, allow_vcache, false);
+                    t.reg = A;
+                    t.rm = (u8)b_reg;
+                    t.rm_reg = true;
+                    if (is_punpckh) {
+                        E(0x7F600400u | A << 5 | A);
+                        E(0x7F600400u | b_reg << 5 | b_reg);
+                        t.opc = opc - 8;
+                    } else {
+                        ins_elem(A, 1, b_reg, 0, 8);
+                    }
+                    emit_sse_core(&t, live);
+                    mmx_res_store_v(A, write, allow_vcache, track_exp);
+                } else {
+                    int b_reg;
+                    if (in->rm_reg) {
+                        if (is_var_shift) {
+                            mmx_res_load_v(B, sm, allow_vcache, true);
+                            b_reg = B;
+                        } else if (allow_vcache) {
+                            b_reg = 16 + sm;
+                            mmx_res_load_v(b_reg, sm, true, false);
+                        } else {
+                            mmx_res_load_v(B, sm, false, false);
+                            b_reg = B;
+                        }
+                    } else {
+                        vldst(3, true, B, addr_prepare(in, 8));
+                        b_reg = B;
+                    }
+                    int a_reg = allow_vcache ? 16 + dm : A;
+                    mmx_res_load_v(a_reg, dm, allow_vcache, false);
+                    t.reg = (u8)a_reg;
+                    t.rm = (u8)b_reg;
+                    t.rm_reg = true;
+                    if (opc == 0x70)
+                        t.pfx = 0xF2;
+                    emit_sse_core(&t, live);
+                    mmx_res_store_v(a_reg, write, allow_vcache, track_exp);
+                }
+                if (!entered_here)
+                    mmx_res_ensure_entered_post();
+                break;
+            }
+        }
+        (void)wrote_mm;
+        if (sse_mmx_reset_wired) {
+            sse_mmx_entered = true;
+            sse_mmx_res_mode = true;
+            sse_mmx_next_rip = in->next;
+            sse_mmx_next_cc = tr_cc;
+        }
+        return;
+    }
+
+    switch (opc) {
         case 0x6E:
             t.reg = A;
-            emit_sse(&t, live);
+            emit_sse_core(&t, live);
             break;
         case 0x7E:
             mm_ldst(true, A, dm);
             t.reg = A;
-            emit_sse(&t, live);
+            emit_sse_core(&t, live);
             mmx_enter();
             return;
         case 0x6F:
@@ -1101,10 +1412,6 @@ static void emit_mmx(const Insn *in, int live) {
             break;
         case 0xE7:
         case 0x7F:
-            if (opc == 0xE7 && in->rm_reg) {
-                svc(SVC_UD);
-                return;
-            }
             mm_ldst(true, A, dm);
             if (in->rm_reg) {
                 mm_ldst(false, A, sm);
@@ -1116,31 +1423,23 @@ static void emit_mmx(const Insn *in, int live) {
         case 0x71:
         case 0x72:
         case 0x73:
-            if (opc == 0x73 && ((in->reg & 7) == 3 || (in->reg & 7) == 7)) { // psrldq and pslldq have no MMX form
-                svc(SVC_UD);
-                return;
-            }
             mm_ldst(true, A, sm);
             t.rm = A;
-            emit_sse(&t, live);
+            emit_sse_core(&t, live);
             write = sm;
             break;
         case 0xC4:
             mm_ldst(true, A, dm);
             t.reg = A;
             t.imm &= 3;
-            emit_sse(&t, live);
+            emit_sse_core(&t, live);
             break;
         case 0xC5:
         case 0xD7:
-            if (!in->rm_reg) {
-                svc(SVC_UD);
-                return;
-            }
             mm_ldst(true, B, sm);
             t.rm = B;
             t.imm &= 3;
-            emit_sse(&t, live); // the destination is a general register
+            emit_sse_core(&t, live); // the destination is a general register
             mmx_enter();
             return;
         default: { // two operands, the second register or memory
@@ -1161,7 +1460,7 @@ static void emit_mmx(const Insn *in, int live) {
             } else if (opc == 0x63 || opc == 0x67 || opc == 0x6B) { // the xmm form packs each register apart: pack them as one
                 ins_elem(A, 1, B, 0, 8);
             }
-            emit_sse(&t, live);
+            emit_sse_core(&t, live);
         }
     }
     mm_ldst(false, A, write);
@@ -1169,6 +1468,19 @@ static void emit_mmx(const Insn *in, int live) {
 }
 
 void emit_sse(const Insn *in, int live) {
+    bool intop = in->op == OP_SSE && in->sub == 0 &&
+                 ((in->opc >= 0x60 && in->opc <= 0x76) || (in->opc >= 0xD1 && in->opc <= 0xFE && in->opc != 0xE6));
+    bool is_mmx = in->op == OP_SSE && in->sub == 0 && in->pfx == 0 &&
+                  (intop || in->opc == 0x77 || in->opc == 0x7E || in->opc == 0x7F || in->opc == 0xC4 || in->opc == 0xC5);
+    if (is_mmx) {
+        emit_mmx(in, live);
+        return;
+    }
+    sse_mmx_seq_break();
+    emit_sse_core(in, live);
+}
+
+static void emit_sse_core(const Insn *in, int live) {
     int opc = in->opc, pfx = in->pfx, d = in->reg;
     if (in->op == OP_SSE && in->sub >= 3) {
         emit_sse41(in, live);

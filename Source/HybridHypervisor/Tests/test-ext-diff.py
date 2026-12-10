@@ -1473,6 +1473,64 @@ BASELINE_TESTS = [
         vmovups ymm11, [rel scratch_buf + 448]
         add rsp, 32
     """),
+    ("cssc_popcnt_16_32_64_zero_mem_flags", """
+        xor eax, eax
+        mov dword [rel scratch_buf], 0x80000001
+        mov qword [rel scratch_buf + 8], 0
+        popcnt r8, rbx                  ; 64-bit nonzero (0x8000000000000001 -> 2)
+        pushfq
+        pop r9
+        popcnt r10d, eax                ; 32-bit zero -> 0, ZF=1, others=0
+        pushfq
+        pop r11
+        mov r12, 0xdeadbeef0000ffff
+        popcnt r12w, [rel scratch_buf]  ; 16-bit mem preserves high 48 bits of r12!
+        pushfq
+        pop r13
+        mov r14, 0x123456789abcdef0
+        popcnt r14, [rel scratch_buf + 8] ; 64-bit [mem]==0 -> ZF=1
+    """),
+    ("cssc_tzcnt_bsf_16_32_64_live_and_dead_flags", """
+        ; Dead flags tzcnt (takes !(live & (F_C|F_Z)) path)
+        mov rcx, 0x0000000000800000
+        tzcnt r8, rcx                   ; 64-bit dead flags -> 23
+        xor eax, eax
+        tzcnt r9d, eax                  ; 32-bit zero dead flags -> 32
+        ; Live flags tzcnt (16/32/64-bit nonzero & zero)
+        mov rdx, 0x8000000000000000
+        tzcnt r10, rdx                  ; 64-bit bit63 -> 63, CF=0, ZF=0
+        pushfq
+        pop r11
+        and r11, 0x41
+        xor edx, edx
+        tzcnt r12d, edx                 ; 32-bit zero -> 32, CF=1, ZF=0
+        pushfq
+        pop r13
+        and r13, 0x41
+        mov r14, 0xdeadbeef00001111
+        tzcnt r14w, dx                  ; 16-bit zero preserves high 48 bits!
+        pushfq
+        pop r15
+        and r15, 0x41
+        ; BSF 16/32/64-bit nonzero & zero (zero preserves dst!)
+        mov dword [rel scratch_buf], 0x00000100
+        bsf rax, [rel scratch_buf]      ; 64-bit mem -> 8, ZF=0
+        pushfq
+        pop rcx
+        and rcx, 0x40
+        mov rbx, 0x1122334455667788
+        xor esi, esi
+        bsf rbx, rsi                    ; 64-bit zero leaves rbx unchanged
+        pushfq
+        pop rdi
+        and rdi, 0x40
+        mov r10d, 0x00010000
+        mov r14, 0x1122334455667788
+        bsf r14d, r10d                  ; 32-bit nonzero writes 16 and zeroes top 32 bits
+        mov rbp, 0xaaaabbbbccccdddd
+        bsf bp, si                      ; 16-bit zero leaves bp untouched!
+        popcnt rsi, r10                 ; defined flags at exit (ZF=0, rest=0)
+    """),
 ]
 
 

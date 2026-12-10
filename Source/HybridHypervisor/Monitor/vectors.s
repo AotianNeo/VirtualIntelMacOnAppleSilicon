@@ -7,9 +7,21 @@
 .set CTX_DF, 280
 .set CTX_RS_TOP, 296
 .set CTX_RFLAGS_SYS, 304
-.set CTX_CODE_GEN, 30680 // engine_abi.h asserts both
+.set CTX_CR0, 416
+.set CTX_CR4, 440
+.set CTX_FP_TOP_WORD, 4784
+.set CTX_FCW, 4788
+.set CTX_MON_FP_MODE, 4836
+.set CTX_CODE_GEN, 30680 // engine_abi.h asserts all
 .set CTX_CODE_SYNCED, 30688
-.set CTX_YMM_HI, 30784 // ymm0-7 high halves live in v16-v23; spill them before C code
+.set CTX_FP_D_VALID, 30696
+.set CTX_FP_D, 30704
+.set CTX_XCR0, 30768
+.set CTX_AVX_ACTIVE, 30776
+.set CTX_YMM_HI, 30784 // ymm0-7 high halves live in v16-v23 when MON_FP_AVX_YMM is set
+.set MON_FP_AVX_YMM_BIT, 0
+.set MON_FP_RES_X87_BIT, 1
+.set MON_FP_RELOAD_X87_BIT, 3
 .set SVC_LOOKUP_MISS, 4
 .set SVC_REP_PAGE, 71
 .set HASH_MASK, 0xFFFF
@@ -37,13 +49,23 @@
     mrs x0, esr_el1
     mrs x1, far_el1
     stp x0, x1, [x18, #CTX_ESR]
-    // ymm0-7 highs are resident in v16-v23. Spill before the C monitor uses those regs.
-    movz x0, #CTX_YMM_HI
-    add x0, x18, x0
-    stp q16, q17, [x0, #0]
-    stp q18, q19, [x0, #32]
-    stp q20, q21, [x0, #64]
-    stp q22, q23, [x0, #96]
+    // Spill ymm0-7 highs only when AVX is live (L1 OSXSAVE+XCR0.AVX && L2 avx_active).
+    ldr w0, [x18, #CTX_MON_FP_MODE]
+    tbz w0, #MON_FP_AVX_YMM_BIT, 1f
+    movz x1, #CTX_YMM_HI
+    add x1, x18, x1
+    stp q16, q17, [x1, #0]
+    stp q18, q19, [x1, #32]
+    stp q20, q21, [x1, #64]
+    stp q22, q23, [x1, #96]
+1:
+    tbz w0, #MON_FP_RES_X87_BIT, 2f
+    // Sync integer x87 shadow regs w8={fsw,fp_tags,fp_top} and w9[7:0]=fp_d_valid.
+    // d8..d15 stay live in EL1 across -mgeneral-regs-only C monitor unless spilled via _mon_x87_spill.
+    str w8, [x18, #CTX_FP_TOP_WORD]
+    and w1, w9, #0xff
+    str x1, [x18, #CTX_FP_D_VALID]
+2:
 .endm
 
 .macro ENT target
@@ -105,17 +127,29 @@ Lserror:
 // The host starts every vCPU here, and every monitor path leaves here.
     .globl _mon_enter_guest
 _mon_enter_guest:
-    // Reload ymm0-7 highs. FXRSTOR and a TCG handoff may have rewritten ymm_hi.
-    movz x0, #CTX_YMM_HI
-    add x0, x18, x0
-    ldp q16, q17, [x0, #0]
-    ldp q18, q19, [x0, #32]
-    ldp q20, q21, [x0, #64]
-    ldp q22, q23, [x0, #96]
+    // Reload ymm0-7 highs only when AVX is live, and d8..d15 only when EL1 modified/overwrote them.
+    ldr w0, [x18, #CTX_MON_FP_MODE]
+    tbz w0, #MON_FP_AVX_YMM_BIT, 1f
+    movz x1, #CTX_YMM_HI
+    add x1, x18, x1
+    ldp q16, q17, [x1, #0]
+    ldp q18, q19, [x1, #32]
+    ldp q20, q21, [x1, #64]
+    ldp q22, q23, [x1, #96]
+1:
+    tbz w0, #MON_FP_RELOAD_X87_BIT, 2f
+    bic w1, w0, #(1 << MON_FP_RELOAD_X87_BIT)
+    str w1, [x18, #CTX_MON_FP_MODE]
+    movz x1, #CTX_FP_D
+    add x1, x18, x1
+    ldp d8, d9, [x1, #0]
+    ldp d10, d11, [x1, #16]
+    ldp d12, d13, [x1, #32]
+    ldp d14, d15, [x1, #48]
+2:
     ldp x0, x1, [x18, #CTX_ELR]
     msr elr_el1, x0
     msr spsr_el1, x1
-    ldp x0, x1, [x18, #0]
     ldp x2, x3, [x18, #16]
     ldp x4, x5, [x18, #32]
     ldp x6, x7, [x18, #48]
@@ -131,6 +165,25 @@ _mon_enter_guest:
     ldp x26, x27, [x18, #208]
     ldp x28, x29, [x18, #224]
     ldr x30, [x18, #240]
+    ldr w0, [x18, #CTX_MON_FP_MODE]
+    tbz w0, #MON_FP_RES_X87_BIT, 3f
+    ldr w8, [x18, #CTX_FP_TOP_WORD]
+    ldr x1, [x18, #CTX_FP_D_VALID]
+    ldrh w9, [x18, #CTX_FCW]
+    lsl w9, w9, #16
+    and w1, w1, #0xff
+    orr w9, w9, w1
+    ldr w1, [x18, #CTX_CR0]
+    tst w1, #0xc
+    cset w1, eq
+    bfi w9, w1, #8, #1
+    movz w1, #0x0c3f
+    and w1, w1, w9, lsr #16
+    cmp w1, #0x3f
+    cset w1, eq
+    bfi w9, w1, #9, #1
+3:
+    ldp x0, x1, [x18, #0]
     // ERET alone does not discard instructions an H15 core fetched before
     // another vCPU's write: relinks, lookups and stale-fetch retries return here.
     isb
@@ -171,6 +224,34 @@ _mon_fp_restore:
     ldp q10, q11, [x0, #160]
     ldp q12, q13, [x0, #192]
     ldp q14, q15, [x0, #224]
+    ret
+
+    .globl _mon_x87_spill // x0: EngineCtx.fp_d (64 bytes)
+_mon_x87_spill:
+    stp d8, d9, [x0, #0]
+    stp d10, d11, [x0, #16]
+    stp d12, d13, [x0, #32]
+    stp d14, d15, [x0, #48]
+    ret
+
+    .globl _mon_x87_reload // x0: EngineCtx.fp_d (64 bytes)
+_mon_x87_reload:
+    ldp d8, d9, [x0, #0]
+    ldp d10, d11, [x0, #16]
+    ldp d12, d13, [x0, #32]
+    ldp d14, d15, [x0, #48]
+    ret
+
+    .globl _mon_ymm_zero
+_mon_ymm_zero:
+    movi v16.2d, #0
+    movi v17.2d, #0
+    movi v18.2d, #0
+    movi v19.2d, #0
+    movi v20.2d, #0
+    movi v21.2d, #0
+    movi v22.2d, #0
+    movi v23.2d, #0
     ret
 
 // Tier-2 resident YMM8..15 pool reader ({q24, q25, q26, q29, q30, q31} -> 96B buffer in x0).
@@ -531,6 +612,7 @@ Lfex_exit_native:
     ldp q18, q19, [x28, #0xe0]
     ldp q20, q21, [x28, #0x100]
     ldp q22, q23, [x28, #0x120]
+    bl Lfex_fex_avx_check
     mov w20, #30912
     add x20, x18, x20
     ldp q24, q25, [x28, #0x140]
@@ -679,3 +761,47 @@ _stub_ret_miss_l1:
     ldr x26, [x18, #CTX_RS_TOP]
     bl _stub_lookup_l1_fast
     br x22
+
+// Out-of-line FEX exit AVX high-half coherency sync (preserves x28, x18; clobbers x20, x21, x22).
+Lfex_fex_avx_check:
+    ldr w20, [x18, #CTX_MON_FP_MODE]
+    tbnz w20, #MON_FP_AVX_YMM_BIT, 7f
+    ldp x20, x21, [x28, #0xc0]
+    orr x20, x20, x21
+    ldp x21, x22, [x28, #0xd0]
+    orr x20, x20, x21
+    orr x20, x20, x22
+    ldp x21, x22, [x28, #0xe0]
+    orr x20, x20, x21
+    orr x20, x20, x22
+    ldp x21, x22, [x28, #0xf0]
+    orr x20, x20, x21
+    orr x20, x20, x22
+    ldp x21, x22, [x28, #0x100]
+    orr x20, x20, x21
+    orr x20, x20, x22
+    ldp x21, x22, [x28, #0x110]
+    orr x20, x20, x21
+    orr x20, x20, x22
+    ldp x21, x22, [x28, #0x120]
+    orr x20, x20, x21
+    orr x20, x20, x22
+    ldp x21, x22, [x28, #0x130]
+    orr x20, x20, x21
+    orr x20, x20, x22
+    cbz x20, 7f
+    ldr x20, [x18, #CTX_CR4]
+    tbz x20, #18, 7f
+    movz x20, #CTX_XCR0
+    add x20, x18, x20
+    ldr x20, [x20]
+    tbz x20, #2, 7f
+    mov w21, #1
+    movz x20, #CTX_AVX_ACTIVE
+    add x20, x18, x20
+    str w21, [x20]
+    ldr w20, [x18, #CTX_MON_FP_MODE]
+    orr w20, w20, #1
+    str w20, [x18, #CTX_MON_FP_MODE]
+7:
+    ret

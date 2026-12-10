@@ -227,6 +227,13 @@ uint64_t aot_compute_abi_hash(uint64_t build_stamp) {
         (uint64_t)sizeof(T2TrapMeta),
         (uint64_t)OFF_META_T2,
         (uint64_t)T2_MAX_STK_SLOTS,
+        (uint64_t)T2_MAX_STK_SLOTS_32,
+        (uint64_t)offsetof(T2TrapMeta, stk_disp),
+        (uint64_t)offsetof(T2TrapMeta, stk_phys),
+        (uint64_t)AOT_FLAG_LEGACY32,
+        (uint64_t)AOT_FLAG_T2_NO_PAIR64,
+        (uint64_t)AOT_FLAG_NO_X87_OPT,
+        (uint64_t)AOT_FLAG_HOST_CSSC,
         (uint64_t)T2_MAX_YMM_SLOTS,
         (uint64_t)T2_MAX_BORROW_XMM,
         (uint64_t)offsetof(EngineCtx, t2_saved_xmm),
@@ -981,6 +988,8 @@ bool aot_materialize(AotCache *c,
 
     bool compat = (view->key.mode_bits & AOT_MODE_COMPAT) != 0;
     uint64_t delta = new_rip - view->orig_rip;
+    if ((view->key.flags & AOT_FLAG_LEGACY32) != 0U && delta != 0ULL)
+        return false;
 
     memcpy(dst_code, view->code, (size_t)view->code_words * sizeof(uint32_t));
     if (view->pcm_count && dst_pcm && view->pcm)

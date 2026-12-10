@@ -22,7 +22,7 @@ extern "C" {
 
 #define AOT_MAGIC_STR "HVDBTAOT"
 #define AOT_FORMAT_VERSION 2U
-#define AOT_EMITTER_EPOCH 10U
+#define AOT_EMITTER_EPOCH 12U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU
@@ -33,7 +33,7 @@ typedef struct {
     uint64_t abi_hash;     // translator_abi_hash from aot_compute_abi_hash()
     uint32_t mode_bits;    // AOT_MODE_* bitmask (cpl, compat, is_t2, smp, flags, opts)
     uint16_t page_offset;  // entry_rip & 0xFFF (0..4095)
-    uint16_t flags;        // reserved (must be 0)
+    uint16_t flags;        // AOT_FLAG_* bitmask (mode ablations + legacy32)
 } AotKey;
 
 // Mode bit layout for AotKey.mode_bits.
@@ -76,6 +76,10 @@ typedef struct {
 #define AOT_FLAG_NO_SHA1_OPT     (1U << 3)   // LC_HVDBT_NO_SHA1_OPT=1
 #define AOT_FLAG_NO_MXCSR_OPT    (1U << 4)   // LC_HVDBT_NO_MXCSR_OPT=1
 #define AOT_FLAG_POLY_PIC        (1U << 5)   // LC_HVDBT_POLY_PIC=1
+#define AOT_FLAG_LEGACY32        (1U << 6)   // TR_WALK_LEGACY32 (32-bit protected mode without LMA)
+#define AOT_FLAG_T2_NO_PAIR64    (1U << 7)   // LC_HVDBT_T2_NO_PAIR64=1
+#define AOT_FLAG_NO_X87_OPT      (1U << 8)   // LC_HVDBT_NO_X87_RES=1 || LC_HVDBT_NO_X87_FOLD=1
+#define AOT_FLAG_HOST_CSSC       (1U << 9)   // tr_has_isa_cssc (FEAT_CSSC: scalar CNT/CTZ)
 
 // Record persistence priority (higher persisted first; Tier-2 never evicted by Tier-1).
 typedef enum {

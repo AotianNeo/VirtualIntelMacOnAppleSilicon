@@ -19,10 +19,12 @@
 #include <time.h>
 #include "tr_internal.h"
 
+extern void sse_mmx_cache_reset(void);
+
 #define T2_MAX_LOOPS_PER_BUCKET 65536U
 #define T2_BUCKETS 5U // 0..3: p0 ring slots 0..3, 4: p1 private
 #define T2_MAX_BODY_INSNS 256
-#define T2_MAX_UNROLL_INSNS 256
+#define T2_MAX_UNROLL_INSNS 384
 #define T2_MAX_INLINE_INSNS 24
 #define T2_MAX_INLINE_CALLS 2
 #define T2_MAX_CODE_WORDS 12288
@@ -115,6 +117,7 @@ static bool t2_no_wide_pool;
 static bool t2_no_acyclic;
 static bool t2_no_inline;
 static bool t2_no_cold_exit;
+static bool t2_no_pair64;
 static u32 t2_hit_thresh = 3;
 static pthread_t t2_thread;
 static bool t2_thread_started;
@@ -138,6 +141,7 @@ static u64 t2_stat_licm_ad_loops;
 static u64 t2_stat_acyclic;
 static u64 t2_stat_inlined_calls;
 static u64 t2_stat_cold_exits;
+static u64 t2_stat_pair64_fused;
 
 static inline u64 t2_now_ms(void) {
     u64 t = mach_absolute_time();
@@ -244,6 +248,8 @@ int t2_max_body_insns(void) { return t2_max96 ? 96 : T2_MAX_BODY_INSNS; }
 bool t2_acyclic_enabled(void) { return t2_is_enabled && !t2_no_acyclic; }
 bool t2_inline_enabled(void) { return t2_is_enabled && !t2_no_inline; }
 bool t2_cold_exit_enabled(void) { return t2_is_enabled && !t2_no_cold_exit; }
+static inline bool t2_pair64_enabled(void) { return t2_is_enabled && !t2_no_pair64; }
+static inline bool t2_addr32_bad(const Insn *in) { return in->addr32 && !tr_compat; }
 u32 t2_ablation_bits(void) {
     u32 b = 0;
     if (t2_no_mem_ymm) b |= AOT_MODE_T2_NO_MEM_YMM;
@@ -258,6 +264,7 @@ u16 t2_ablation_flags(void) {
     if (t2_no_acyclic) f |= AOT_FLAG_T2_NO_ACYCLIC;
     if (t2_no_inline) f |= AOT_FLAG_T2_NO_INLINE;
     if (t2_no_cold_exit) f |= AOT_FLAG_T2_NO_COLD_EXIT;
+    if (t2_no_pair64) f |= AOT_FLAG_T2_NO_PAIR64;
     return f;
 }
 
@@ -468,7 +475,7 @@ static bool t2_insn_uses_s4(const Insn *in, int live, bool is_promoted) {
         return true;
     if (in->memop && !is_promoted && in->op != OP_EXT) {
         int sz = in->sz ? in->sz : 8;
-        bool imm_ok = !in->riprel && !in->no_base && in->no_index && !in->seg && !in->addr32 && !in->addr16 &&
+        bool imm_ok = !in->riprel && !in->no_base && in->no_index && !in->seg && !t2_addr32_bad(in) && !in->addr16 &&
                       ((in->disp >= 0 && !(in->disp & (sz - 1)) && (in->disp / sz) < 4096) ||
                        (in->disp >= -256 && in->disp < 256));
         if (!imm_ok)
@@ -481,7 +488,7 @@ static bool t2_stk_op_supported(const Insn *in, bool *out_reads, bool *out_write
     *out_reads = false;
     *out_writes = false;
     if (!in->memop || in->rm_reg || in->riprel || in->no_base || !in->no_index ||
-        in->seg || in->addr32 || in->addr16 || in->vsib || in->lock ||
+        in->seg || t2_addr32_bad(in) || in->addr16 || in->vsib || in->lock ||
         in->high_reg || in->high_rm)
         return false;
     if (in->disp < -1024 || in->disp > 1024)
@@ -494,7 +501,7 @@ static bool t2_stk_op_supported(const Insn *in, bool *out_reads, bool *out_write
             *out_writes = !in->to_reg;
             return true;
         case OP_ALU:
-            if ((in->sz != 4 && in->sz != 8) || in->sub == ALU_ADC || in->sub == ALU_SBB)
+            if ((in->sz != 4 && in->sz != 8) || ((in->sub == ALU_ADC || in->sub == ALU_SBB) && in->sz < 4))
                 return false;
             *out_reads = true;
             *out_writes = !in->to_reg && in->sub != ALU_CMP && in->sub != ALU_TEST;
@@ -543,25 +550,26 @@ static int t2_mem_access_bytes(const Insn *in) {
 
 static bool t2_gpr_bounded_stride(const Insn *body, int bcnt, u8 r, i64 *out_max_abs) {
     i64 max_abs = 0;
+    int ptr_sz = tr_compat ? 4 : 8;
     for (int i = 0; i < bcnt; i++) {
         const Insn *in = &body[i];
         if (!(t2_insn_written_gprs(in) & (1u << r)))
             continue;
         if (in->op == OP_ALU && in->rm_reg && in->rm == r && !in->to_reg && in->has_imm &&
-            in->sz == 8 && (in->sub == ALU_ADD || in->sub == ALU_SUB)) {
+            in->sz == ptr_sz && (in->sub == ALU_ADD || in->sub == ALU_SUB)) {
             i64 d = in->imm;
             if (d < -2048 || d > 2048)
                 return false;
             max_abs += d < 0 ? -d : d;
-        } else if (in->op == OP_INCDEC && in->rm_reg && in->rm == r && in->sz == 8) {
+        } else if (in->op == OP_INCDEC && in->rm_reg && in->rm == r && in->sz == ptr_sz) {
             max_abs += 1;
-        } else if (in->op == OP_LEA && in->reg == r && in->sz == 8 && !in->riprel &&
-                   !in->no_base && in->no_index && in->base == r && !in->seg && !in->addr32 && !in->addr16) {
+        } else if (in->op == OP_LEA && in->reg == r && in->sz == ptr_sz && !in->riprel &&
+                   !in->no_base && in->no_index && in->base == r && !in->seg && !t2_addr32_bad(in) && !in->addr16) {
             i64 d = in->disp;
             if (d < -2048 || d > 2048)
                 return false;
             max_abs += d < 0 ? -d : d;
-        } else if (in->op == OP_JRCXZ && in->sub >= 2 && r == 1 && !in->addr32 && !in->addr16) {
+        } else if (in->op == OP_JRCXZ && in->sub >= 2 && r == 1 && !t2_addr32_bad(in) && !in->addr16) {
             max_abs += 1;
         } else {
             return false;
@@ -584,7 +592,7 @@ static void t2_emit_stk_ldst(bool load, int sz, int rt, int base, i64 disp) {
     } else {
         bool neg = disp < 0;
         u32 mag = (u32)(neg ? -disp : disp);
-        add_imm(1, neg ? 1 : 0, 0, S0, base, mag);
+        add_imm(!tr_compat, neg ? 1 : 0, 0, S0, base, mag);
         E(s << 30 | 0x39000000u | opc << 22 | (u32)S0 << 5 | (u32)rt);
     }
 }
@@ -606,22 +614,23 @@ typedef struct {
 // Zero-flag ±8 KiB alias guard: branches via CBZ S0 to bail stub if |(ea0) - stk_base| < 8192.
 // Covers disp_store in [-1024,1024] + disp_slot in [-1024,1024] + stride*copies <= 2048 + 32B width = 4128 < 8192.
 static u32 *t2_emit_alias_guard(T2GuardExpr g, u8 stk_base) {
+    int sf = !tr_compat;
     if (g.idx == 0xFF) {
-        add_reg(1, 1, 0, S0, g.base, stk_base, 0);        // sub x16, rb, stk_base
+        add_reg(sf, 1, 0, S0, g.base, stk_base, 0);        // sub x16/w16, rb, stk_base
     } else {
-        add_reg(1, 0, 0, S0, g.base, g.idx, g.scale);     // add x16, rb, idx, lsl #scale
-        add_reg(1, 1, 0, S0, S0, stk_base, 0);            // sub x16, x16, stk_base
+        add_reg(sf, 0, 0, S0, g.base, g.idx, g.scale);     // add x16/w16, rb, idx, lsl #scale
+        add_reg(sf, 1, 0, S0, S0, stk_base, 0);            // sub x16/w16, x16/w16, stk_base
     }
-    add_imm_lsl12(1, 0, 0, S0, S0, 2);                    // add x16, x16, #0x2000 (+8192)
-    lsr_imm(1, S0, S0, 14);                               // lsr x16, x16, #14 (0 iff diff in [-8192, +8192))
+    add_imm_lsl12(sf, 0, 0, S0, S0, 2);                    // add x16/w16, x16/w16, #0x2000 (+8192)
+    lsr_imm(sf, S0, S0, 14);                               // lsr x16/w16, x16/w16, #14 (0 iff diff in [-8192, +8192))
     u32 *site = tr_cc;
-    cbz(0, 1, S0, 0);                                     // cbz x16, bail_stub
+    cbz(0, sf, S0, 0);                                     // cbz x16/w16, bail_stub
     return site;
 }
 
 static int t2_match_stk_slot(const Insn *in, u8 stk_base, const T2StkSlot *slots, int cnt) {
     if (cnt <= 0 || !in->memop || in->rm_reg || in->riprel || in->no_base || !in->no_index ||
-        in->seg || in->addr32 || in->addr16 || in->base != stk_base)
+        in->seg || t2_addr32_bad(in) || in->addr16 || in->base != stk_base)
         return -1;
     bool rd = false, wr = false;
     if (!t2_stk_op_supported(in, &rd, &wr))
@@ -633,6 +642,21 @@ static int t2_match_stk_slot(const Insn *in, u8 stk_base, const T2StkSlot *slots
     }
     return -1;
 }
+
+static inline Insn t2_subst_stk(const Insn *in, u8 stk_base, const T2StkSlot *slots, int cnt, int *out_sk) {
+    int sk = t2_match_stk_slot(in, stk_base, slots, cnt);
+    if (out_sk)
+        *out_sk = sk;
+    if (sk < 0)
+        return *in;
+    Insn tmp = *in;
+    tmp.rm_reg = true;
+    tmp.memop = false;
+    tmp.rm = slots[sk].phys;
+    return tmp;
+}
+
+// 32-bit 64-bit integer-pair fusion delegates to shared tr_try_emit_pair64() in translate.c.
 
 static int t2_find_rip(const Insn *list, int count, u64 rip) {
     int lo = 0, hi = count;
@@ -685,7 +709,7 @@ static inline bool t2_overlaps(const Insn *list, int cnt, u64 s, u64 e) {
 // strictly within [max(head_rip, win_lo), win_hi) so PcMap (rip - head_rip) and [RSP] return address are 100% exact.
 static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, u64 win_lo, u64 win_hi,
                                  Insn *out, int max_out) {
-    if (!t2_inline_enabled() || tr_compat || tr_precise_flags || max_out <= 0)
+    if (!t2_inline_enabled() || tr_precise_flags || max_out <= 0)
         return 0;
     u64 page = head_rip & ~0xfffULL;
     if (callee_rip < head_rip || callee_rip < win_lo || callee_rip >= win_hi || (callee_rip & ~0xfffULL) != page)
@@ -723,7 +747,7 @@ static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, u64 win_lo, u64 w
                 in->op == OP_LDMXCSR || in->op == OP_STMXCSR)
                 return 0;
             if (in->op == OP_RET) {
-                if (in->imm != 0)
+                if (in->imm != 0 && (!tr_compat || in->imm < 0 || in->imm > 512 || (in->imm & 3) != 0))
                     return 0;
             } else {
                 if (t2_insn_stores_mem(in) || (t2_insn_written_gprs(in) & (1u << 4)))
@@ -824,7 +848,7 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
             bool stop_bb = false;
             if (t2_is_call_or_ret_op(in->op)) {
                 bool inlineable = false;
-                if (in->op == OP_CALL && t2_inline_enabled() && !tr_compat &&
+                if (in->op == OP_CALL && t2_inline_enabled() &&
                     in->target > d->head_rip && in->target >= win_lo && in->target < win_hi &&
                     (in->target & ~0xfffULL) == page) {
                     Insn probe[T2_MAX_INLINE_INSNS];
@@ -906,7 +930,7 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
         return count;
     }
     // Acyclic hot superblock / diamond CFG mode (no backedges allowed).
-    if (!t2_acyclic_enabled() || tr_compat || count < 6)
+    if (!t2_acyclic_enabled() || count < 6)
         return 0;
     for (int i = 0; i < count; i++) {
         u8 op = body[i].op;
@@ -983,6 +1007,8 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     int b_fall[T2_MAX_BODY_INSNS];
     u64 b_ext_tgt[T2_MAX_BODY_INSNS];
     u64 b_ext_fall[T2_MAX_BODY_INSNS];
+    bool b_in_callee[T2_MAX_BODY_INSNS];
+    memset(b_in_callee, 0, sizeof b_in_callee);
 
     Insn callees[T2_MAX_INLINE_CALLS][T2_MAX_INLINE_INSNS];
     int callee_len[T2_MAX_INLINE_CALLS];
@@ -1001,7 +1027,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             return false;
         }
         bcnt++;
-        if (raw[ci].op == OP_CALL && t2_inline_enabled() && !tr_compat &&
+        if (raw[ci].op == OP_CALL && t2_inline_enabled() &&
             inlined_calls < T2_MAX_INLINE_CALLS && raw[ci].target > d->head_rip &&
             raw[ci].target >= win_lo && raw[ci].target < win_hi &&
             (raw[ci].target & ~0xfffULL) == page) {
@@ -1043,6 +1069,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             for (int k = 0; k < clen; k++) {
                 int cpos = pos + 1 + k;
                 body[cpos] = cal[k];
+                b_in_callee[cpos] = true;
                 b_tgt[cpos] = -3;
                 b_fall[cpos] = -3;
                 b_ext_tgt[cpos] = 0;
@@ -1337,7 +1364,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
     }
 
-    // Decide unroll factor: 4x for ultra-tight loops (<=10 insns), 2x up to 64 insns, 1x up to 96 insns (1x for acyclic).
+    // Decide unroll factor: 4x for ultra-tight loops (<=10 insns), 2x up to 144 insns (within est_words*2<=2400), 1x up to 256 insns.
     const Insn *latch = &body[bcnt - 1];
     bool clean_latch = !is_acyclic && (backedge_cnt == 1) && (b_kind[bcnt - 1] == T2_K_NORMAL) &&
                        (b_tgt[bcnt - 1] == -2) &&
@@ -1347,7 +1374,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     if (clean_latch) {
         if (!t2_no_unroll4 && bcnt <= 10 && est_words * 4 <= 2048 && bcnt * 4 <= T2_MAX_UNROLL_INSNS)
             copies = 4;
-        else if (bcnt <= 80 && est_words * 2 <= 2400 && bcnt * 2 <= T2_MAX_UNROLL_INSNS)
+        else if (bcnt <= 144 && est_words * 2 <= 2400 && bcnt * 2 <= T2_MAX_UNROLL_INSNS)
             copies = 2;
     }
     bool dirty_ymm_boost = !has_memop && all_ymm_safe && ((ymm_wr_any & 0xFF00u) != 0);
@@ -1362,11 +1389,13 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     bool u_is_target[T2_MAX_UNROLL_INSNS];
     bool u_iter0_jrcxz_inv[T2_MAX_UNROLL_INSNS];
     bool u_skip_nop[T2_MAX_UNROLL_INSNS];
+    bool u_in_callee[T2_MAX_UNROLL_INSNS];
 
     int ucnt = bcnt * copies;
     memset(u_is_target, 0, (size_t)ucnt * sizeof(bool));
     memset(u_iter0_jrcxz_inv, 0, (size_t)ucnt * sizeof(bool));
     memset(u_skip_nop, 0, (size_t)ucnt * sizeof(bool));
+    memset(u_in_callee, 0, (size_t)ucnt * sizeof(bool));
 
     for (int c = 0; c < copies; c++) {
         int base = c * bcnt;
@@ -1374,6 +1403,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             int idx = base + j;
             ulist[idx] = body[j];
             u_kind[idx] = b_kind[j];
+            u_in_callee[idx] = b_in_callee[j];
             Insn *in = &ulist[idx];
             u_tgt[idx] = -3;
             u_fall[idx] = -3;
@@ -1484,17 +1514,17 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         memset(live_before, F_ARITH, (size_t)ucnt);
     }
 
-    // ---- Pass 3B: Guarded Stack-Slot Register Promotion ([rsp+disp]/[rbp+disp] -> {S5/x29, S4/x24}) ----
-    T2StkSlot stk_slots[T2_MAX_STK_SLOTS];
+    // ---- Pass 3B: Guarded Stack-Slot Register Promotion ([rsp+disp]/[rbp+disp] -> 64b {S5, S4}, 32b {x10..x13}) ----
+    T2StkSlot stk_slots[4];
     int stk_cnt = 0;
     u8 stk_base = 0;
     u8 stk_dirty_mask = 0;
-    T2GuardExpr pre_guards[3];
+    T2GuardExpr pre_guards[4];
     int pre_guard_cnt = 0;
-    T2GuardExpr iter_guards[2];
+    T2GuardExpr iter_guards[4];
     int iter_guard_cnt = 0;
 
-    if (!is_acyclic && !t2_no_stk_promo && !tr_compat && !tr_precise_flags && inlined_calls == 0) {
+    if (!is_acyclic && !t2_no_stk_promo && !tr_precise_flags) {
         bool stk_loop_ok = true;
         u16 gpr_written = 0;
         for (int i = 0; i < bcnt; i++) {
@@ -1507,11 +1537,13 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             }
             gpr_written |= t2_insn_written_gprs(in);
         }
-        // Check S5 (x29) availability across the entire unrolled body using exact live_after[].
+        // In 32-bit tr_compat mode, x10..x13 (R10..R13) are permanently free; 64-bit checks S5 (x29) availability.
         bool s5_free = stk_loop_ok;
-        for (int i = 0; s5_free && i < ucnt; i++) {
-            if (!u_skip_nop[i] && u_kind[i] == T2_K_NORMAL && t2_insn_uses_s5(&ulist[i], live_after[i]))
-                s5_free = false;
+        if (!tr_compat) {
+            for (int i = 0; s5_free && i < ucnt; i++) {
+                if (!u_skip_nop[i] && u_kind[i] == T2_K_NORMAL && t2_insn_uses_s5(&ulist[i], live_after[i]))
+                    s5_free = false;
+            }
         }
         if (stk_loop_ok && s5_free) {
             // Post-dominance: body[i] executes unconditionally on every entry iff no prior branch exits or skips past i.
@@ -1550,6 +1582,8 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 // Reject base if any instruction performs indexed addressing through cand_base.
                 bool indexed_base = false;
                 for (int i = 0; i < bcnt; i++) {
+                    if (b_kind[i] != T2_K_NORMAL)
+                        continue;
                     const Insn *in = &body[i];
                     if (in->memop && !in->riprel && !in->no_index &&
                         ((!in->no_base && in->base == cand_base) || in->index == cand_base)) {
@@ -1572,9 +1606,14 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 for (int i = 0; i < bcnt; i++) {
                     if (b_kind[i] != T2_K_NORMAL)
                         continue;
+                    if (b_in_callee[i] && cand_base == 4)
+                        continue;
                     const Insn *in = &body[i];
                     if (!in->memop || in->rm_reg || in->riprel || in->no_base || !in->no_index ||
-                        in->seg || in->addr32 || in->addr16 || in->base != cand_base)
+                        in->seg || t2_addr32_bad(in) || in->addr16 || in->base != cand_base)
+                        continue;
+                    // When leaf calls are inlined, T2_K_INLINE_CALL writes [esp - ptr_sz]; keep caller slots at disp >= 0.
+                    if (inlined_calls > 0 && cand_base == 4 && in->disp < 0)
                         continue;
                     bool rd = false, wr = false;
                     if (!t2_stk_op_supported(in, &rd, &wr))
@@ -1600,18 +1639,20 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 if (ncand == 0)
                     continue;
 
-                // Disqualify any candidate overlapping a different-size/different-disp/unsupported access on cand_base.
+                // Disqualify any candidate overlapping a different-size/different-disp/unsupported access on cand_base (incl. shifted callee ESP).
+                i64 call_stk_adj = tr_compat ? 4 : 8;
                 for (int i = 0; i < bcnt; i++) {
                     if (b_kind[i] != T2_K_NORMAL)
                         continue;
                     const Insn *in = &body[i];
                     if (!in->memop || in->rm_reg || in->riprel || in->no_base || !in->no_index ||
-                        in->seg || in->addr32 || in->addr16 || in->base != cand_base)
+                        in->seg || t2_addr32_bad(in) || in->addr16 || in->base != cand_base)
                         continue;
                     bool rd = false, wr = false;
-                    bool supp = t2_stk_op_supported(in, &rd, &wr);
+                    bool supp = !(b_in_callee[i] && cand_base == 4) && t2_stk_op_supported(in, &rd, &wr);
                     int msz = supp ? (in->op == OP_MOVSX ? in->srcsz : in->sz) : t2_mem_access_bytes(in);
-                    i64 lo = in->disp, hi = in->disp + msz;
+                    i64 eff_d = (b_in_callee[i] && cand_base == 4) ? (in->disp - call_stk_adj) : in->disp;
+                    i64 lo = eff_d, hi = eff_d + msz;
                     for (int k = 0; k < ncand; k++) {
                         i64 clo = cands[k].disp, chi = cands[k].disp + cands[k].sz;
                         if (lo < chi && hi > clo) {
@@ -1621,10 +1662,13 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     }
                 }
 
-                // Zero speculative #PF filter + benefit filter; pick up to 2 hottest non-overlapping slots.
-                T2StkSlot picked[T2_MAX_STK_SLOTS];
+                // Zero speculative #PF filter + benefit filter; pick up to 4 slots (32-bit x10..x13) or 2 (64-bit).
+                int max_stk = tr_compat ? (int)T2_MAX_STK_SLOTS_32 : (int)T2_MAX_STK_SLOTS;
+                if (max_stk > 4)
+                    max_stk = 4;
+                T2StkSlot picked[4];
                 int npick = 0;
-                for (int pick_i = 0; pick_i < (int)T2_MAX_STK_SLOTS; pick_i++) {
+                for (int pick_i = 0; pick_i < max_stk; pick_i++) {
                     int best = -1, best_score = 0;
                     for (int k = 0; k < ncand; k++) {
                         if (cands[k].bad)
@@ -1661,14 +1705,14 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     picked[npick].sz = cands[best].sz;
                     picked[npick].writes = cands[best].writes > 0;
                     picked[npick].accesses = cands[best].reads + cands[best].writes;
-                    picked[npick].phys = (npick == 0) ? S5 : S4;
+                    picked[npick].phys = tr_compat ? (u8)(10 + npick) : ((npick == 0) ? S5 : S4);
                     npick++;
                 }
                 if (npick == 0)
                     continue;
 
-                // If 2 slots were picked, verify S4 (x24) is actually free across all non-promoted instructions.
-                if (npick > 1) {
+                // In 64-bit mode, if 2 slots were picked, verify S4 (x24) is free across non-promoted instructions.
+                if (!tr_compat && npick > 1) {
                     bool s4_free = true;
                     for (int i = 0; s4_free && i < ucnt; i++) {
                         if (u_skip_nop[i] || u_kind[i] != T2_K_NORMAL)
@@ -1681,22 +1725,42 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                         npick = 1;
                 }
 
-                // Sound alias analysis for ALL non-promoted stores in body[0..bcnt-1].
-                T2GuardExpr pg[3], ig[2];
+                // Sound alias analysis for ALL non-promoted stores (plus non-promoted loads if any slot is dirty).
+                bool has_dirty_stk = false;
+                for (int p = 0; p < npick; p++) {
+                    if (picked[p].writes)
+                        has_dirty_stk = true;
+                }
+                T2GuardExpr pg[4], ig[4];
                 int pg_cnt = 0, ig_cnt = 0;
                 bool alias_ok = true;
                 for (int i = 0; i < bcnt && alias_ok; i++) {
                     if (b_kind[i] != T2_K_NORMAL)
                         continue;
                     const Insn *in = &body[i];
-                    if (!t2_insn_stores_mem(in))
+                    if (!in->memop || in->op == OP_PREFETCH || in->op == OP_CLFLUSH)
                         continue;
-                    if (t2_match_stk_slot(in, cand_base, picked, npick) >= 0)
+                    if (!has_dirty_stk && !t2_insn_stores_mem(in))
                         continue;
-                    if (!in->riprel && !in->no_base && in->no_index && !in->seg && !in->addr32 && !in->addr16) {
+                    if (!(b_in_callee[i] && cand_base == 4) && t2_match_stk_slot(in, cand_base, picked, npick) >= 0)
+                        continue;
+                    i64 chk_disp = (b_in_callee[i] && !in->no_base && in->base == 4)
+                                       ? (in->disp - call_stk_adj)
+                                       : in->disp;
+                    // In 32-bit compat mode, static global [disp32], [idx*s+disp32], and PE image [reg+disp32]
+                    // tables never reside on thread stack frames, so do not kill stack-slot promotion over them.
+                    if (tr_compat && !in->riprel && !in->seg && !t2_addr32_bad(in) && !in->addr16) {
+                        u32 d32 = (u32)chk_disp;
+                        if (in->no_base && d32 >= 0x10000U && (in->no_index || in->index != cand_base))
+                            continue;
+                        if (!in->no_base && in->base != cand_base && (in->no_index || in->index != cand_base) &&
+                            d32 >= 0x00400000U && d32 < 0xFFF00000U)
+                            continue;
+                    }
+                    if (!in->riprel && !in->no_base && in->no_index && !in->seg && !t2_addr32_bad(in) && !in->addr16) {
                         if (in->base == cand_base)
                             continue; // already verified non-overlapping with picked[] above
-                        if (in->disp < -1024 || in->disp > 1024) {
+                        if (chk_disp < -1024 || chk_disp > 1024) {
                             alias_ok = false;
                             break;
                         }
@@ -1706,7 +1770,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             for (int g = 0; g < pg_cnt; g++)
                                 if (pg[g].base == rb && pg[g].idx == 0xFF) dup = true;
                             if (!dup) {
-                                if (pg_cnt >= 3) { alias_ok = false; break; }
+                                if (pg_cnt >= 4) { alias_ok = false; break; }
                                 pg[pg_cnt++] = (T2GuardExpr){rb, 0xFF, 0};
                             }
                         } else {
@@ -1719,12 +1783,12 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             for (int g = 0; g < ig_cnt; g++)
                                 if (ig[g].base == rb && ig[g].idx == 0xFF) dup = true;
                             if (!dup) {
-                                if (ig_cnt >= 2) { alias_ok = false; break; }
+                                if (ig_cnt >= 4) { alias_ok = false; break; }
                                 ig[ig_cnt++] = (T2GuardExpr){rb, 0xFF, 0};
                             }
                         }
                     } else if (!in->riprel && !in->no_base && !in->no_index && !in->seg &&
-                               !in->addr32 && !in->addr16 && in->disp >= -1024 && in->disp <= 1024 &&
+                               !t2_addr32_bad(in) && !in->addr16 && chk_disp >= -1024 && chk_disp <= 1024 &&
                                in->base != cand_base && in->index != cand_base &&
                                !(gpr_written & (1u << in->base))) {
                         u8 rb = in->base, idx = in->index, sc = in->scale;
@@ -1733,7 +1797,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             for (int g = 0; g < pg_cnt; g++)
                                 if (pg[g].base == rb && pg[g].idx == idx && pg[g].scale == sc) dup = true;
                             if (!dup) {
-                                if (pg_cnt >= 3) { alias_ok = false; break; }
+                                if (pg_cnt >= 4) { alias_ok = false; break; }
                                 pg[pg_cnt++] = (T2GuardExpr){rb, idx, sc};
                             }
                         } else {
@@ -1747,7 +1811,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             for (int g = 0; g < ig_cnt; g++)
                                 if (ig[g].base == rb && ig[g].idx == idx && ig[g].scale == sc) dup = true;
                             if (!dup) {
-                                if (ig_cnt >= 2) { alias_ok = false; break; }
+                                if (ig_cnt >= 4) { alias_ok = false; break; }
                                 ig[ig_cnt++] = (T2GuardExpr){rb, idx, sc};
                             }
                         }
@@ -1789,7 +1853,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         // For large non-unrolled loops (bcnt > 64, copies == 1), require >=2 saved flag writes or substantive
         // YMM/stack/LICM/inline wins (promotes deflate/CRC32/LZMA loops while skipping GB7's 1-flag calibration chain).
         bool flag_elim_saved = false;
-        if (copies <= 1 && bcnt <= 192) {
+        if (copies <= 1 && bcnt <= T2_MAX_BODY_INSNS) {
             int flag_elim_cnt = 0;
             u8 t1_live = F_ARITH;
             for (int i = bcnt - 1; i >= 0; i--) {
@@ -1847,6 +1911,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     tr_ad_page = ~0ULL;
     tr_zext8 = tr_zext16 = 0;
     ext_ymm_cache_reset();
+    sse_mmx_cache_reset();
     ext_sha1_reset();
 
     // Entry PcMap at offset 0 (head_rip).
@@ -1919,6 +1984,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             tr_zext8 = tr_zext16 = 0;
             pcmap_suppress_until = -1;
             ext_ymm_cache_reset_unpinned();
+            sse_mmx_cache_reset();
             ext_sha1_reset();
         }
         // Non-resident dynamic YMM slots still flush cleanly before memop/target/dirty_limit/inline-call;
@@ -1952,7 +2018,10 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             }
         }
 
-        // Peephole fusions across adjacent non-target instructions (same core fusions as Tier-1).
+        // Peephole fusions across adjacent non-target instructions (with promoted stack slots pre-substituted).
+        int sk_in = -1;
+        bool can_subst = (kind == T2_K_NORMAL) && !(u_in_callee[i] && stk_base == 4);
+        Insn eff = can_subst ? t2_subst_stk(in, stk_base, stk_slots, stk_cnt, &sk_in) : *in;
         bool fused = false;
         if (kind == T2_K_NORMAL && tr_opt_peep && in->op == OP_EXT) {
             int sxt_consumed = 0, sxt_dead_until = -1;
@@ -1971,6 +2040,9 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                              (u_fall[i] == i + 1) && (in->next == ulist[i + 1].rip);
         if (tr_opt_peep && next_same_seq) {
             const Insn *nx = &ulist[i + 1];
+            int sk_nx = -1;
+            bool can_subst_nx = !(u_in_callee[i + 1] && stk_base == 4);
+            Insn nx_eff = can_subst_nx ? t2_subst_stk(nx, stk_base, stk_slots, stk_cnt, &sk_nx) : *nx;
             int madd_consumed = 0;
             if (in->op == OP_EXT && nx->op == OP_EXT &&
                 ext_try_emit_madd_dot(ulist, i, ucnt, u_is_target, &madd_consumed)) {
@@ -1986,16 +2058,16 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 tr_zext8 = tr_zext16 = 0;
                 i += madd_consumed - 1;
                 fused = true;
-            } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
+            } else if (eff.op == OP_ALU && nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
                 int cbz_reg = -1, cbz_sf = 0;
-                if (in->sub == ALU_TEST && !in->has_imm && in->rm_reg && !in->high_reg && !in->high_rm && in->reg == in->rm) {
-                    if (in->sz == 4 || in->sz == 8) { cbz_reg = in->rm; cbz_sf = in->sz == 8; }
-                    else if (in->sz == 1 && (tr_zext8 & (1u << in->rm))) { cbz_reg = in->rm; cbz_sf = 0; }
-                    else if (in->sz == 2 && (tr_zext16 & (1u << in->rm))) { cbz_reg = in->rm; cbz_sf = 0; }
-                } else if (in->sub == ALU_CMP && in->has_imm && in->imm == 0 && in->rm_reg && !in->high_rm) {
-                    if (in->sz == 4 || in->sz == 8) { cbz_reg = in->rm; cbz_sf = in->sz == 8; }
-                    else if (in->sz == 1 && (tr_zext8 & (1u << in->rm))) { cbz_reg = in->rm; cbz_sf = 0; }
-                    else if (in->sz == 2 && (tr_zext16 & (1u << in->rm))) { cbz_reg = in->rm; cbz_sf = 0; }
+                if (eff.sub == ALU_TEST && !eff.has_imm && eff.rm_reg && !eff.high_reg && !eff.high_rm && eff.reg == eff.rm) {
+                    if (eff.sz == 4 || eff.sz == 8) { cbz_reg = eff.rm; cbz_sf = eff.sz == 8; }
+                    else if (sk_in < 0 && eff.sz == 1 && (tr_zext8 & (1u << eff.rm))) { cbz_reg = eff.rm; cbz_sf = 0; }
+                    else if (sk_in < 0 && eff.sz == 2 && (tr_zext16 & (1u << eff.rm))) { cbz_reg = eff.rm; cbz_sf = 0; }
+                } else if (eff.sub == ALU_CMP && eff.has_imm && eff.imm == 0 && eff.rm_reg && !eff.high_rm) {
+                    if (eff.sz == 4 || eff.sz == 8) { cbz_reg = eff.rm; cbz_sf = eff.sz == 8; }
+                    else if (sk_in < 0 && eff.sz == 1 && (tr_zext8 & (1u << eff.rm))) { cbz_reg = eff.rm; cbz_sf = 0; }
+                    else if (sk_in < 0 && eff.sz == 2 && (tr_zext16 & (1u << eff.rm))) { cbz_reg = eff.rm; cbz_sf = 0; }
                 }
                 if (cbz_reg >= 0) {
                     int t = u_tgt[i + 1];
@@ -2017,10 +2089,38 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     fused = true;
                 }
             }
+            // 1b) TEST r, r + JS/JNS or CMP r, 0 + JL/JGE -> TBZ/TBNZ #(bits-1) (sign-bit fusion)
+            if (!fused && eff.op == OP_ALU && eff.rm_reg && !eff.high_rm && (eff.sz == 4 || eff.sz == 8) &&
+                nx->op == OP_JCC && live_after[i + 1] == 0 &&
+                (((nx->cc == 8 || nx->cc == 9) && eff.sub == ALU_TEST && !eff.has_imm && !eff.high_reg && eff.reg == eff.rm) ||
+                 ((nx->cc == 12 || nx->cc == 13) && eff.sub == ALU_CMP && eff.has_imm && eff.imm == 0))) {
+                int bit = (eff.sz == 8) ? 63 : 31;
+                int nz = (nx->cc == 8 || nx->cc == 12) ? 1 : 0;
+                int t = u_tgt[i + 1];
+                bool dirty_now = ext_ymm_cache_has_dirty();
+                if (t == -2) {
+                    if (dirty_now) ext_ymm_cache_flush_dirty();
+                    i64 bd = loop_hdr_arm - tr_cc;
+                    if (bd >= -(1 << 13) && bd < (1 << 13)) {
+                        tbz(nz, eff.rm, bit, (int)bd);
+                        insn_arm[i + 1] = insn_arm[i];
+                        i++;
+                        fused = true;
+                    }
+                } else if (t >= 0 && (t - (i + 1)) <= 128) {
+                    if (dirty_now) ext_ymm_cache_flush_dirty();
+                    if (fwd_cnt < T2_MAX_FWD)
+                        fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 2};
+                    tbz(nz, eff.rm, bit, 0);
+                    insn_arm[i + 1] = insn_arm[i];
+                    i++;
+                    fused = true;
+                }
+            }
             // 2) TEST r, pow2 + JZ/JNZ -> TBZ/TBNZ
-            if (!fused && in->op == OP_ALU && in->sub == ALU_TEST && in->has_imm && in->rm_reg && !in->high_rm &&
+            if (!fused && eff.op == OP_ALU && eff.sub == ALU_TEST && eff.has_imm && eff.rm_reg && !eff.high_rm &&
                 nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
-                u64 mask = in->sz == 8 ? (u64)in->imm : in->sz == 4 ? (u32)in->imm : in->sz == 2 ? (u16)in->imm : (u8)in->imm;
+                u64 mask = eff.sz == 8 ? (u64)eff.imm : eff.sz == 4 ? (u32)eff.imm : eff.sz == 2 ? (u16)eff.imm : (u8)eff.imm;
                 if (mask && (mask & (mask - 1)) == 0) {
                     int bit = __builtin_ctzll(mask);
                     int t = u_tgt[i + 1];
@@ -2029,7 +2129,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                         if (dirty_now) ext_ymm_cache_flush_dirty();
                         i64 bd = loop_hdr_arm - tr_cc;
                         if (bd >= -(1 << 13) && bd < (1 << 13)) {
-                            tbz(nx->cc == 5, in->rm, bit, (int)bd);
+                            tbz(nx->cc == 5, eff.rm, bit, (int)bd);
                             insn_arm[i + 1] = insn_arm[i];
                             i++;
                             fused = true;
@@ -2038,7 +2138,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                         if (dirty_now) ext_ymm_cache_flush_dirty();
                         if (fwd_cnt < T2_MAX_FWD)
                             fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 2};
-                        tbz(nx->cc == 5, in->rm, bit, 0);
+                        tbz(nx->cc == 5, eff.rm, bit, 0);
                         insn_arm[i + 1] = insn_arm[i];
                         i++;
                         fused = true;
@@ -2082,15 +2182,14 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 fused = true;
             }
             // 5) Adjacent MOV [base+d], r1; MOV [base+d±sz], r2 -> LDP/STP (skip if either is a promoted stack slot!)
-            if (!fused && in->op == OP_MOV && nx->op == OP_MOV && !tr_compat && !tr_precise_flags &&
+            if (!fused && in->op == OP_MOV && nx->op == OP_MOV && !tr_precise_flags &&
                 !in->has_imm && !nx->has_imm && !in->rm_reg && !nx->rm_reg &&
                 in->to_reg == nx->to_reg && in->sz == nx->sz && (in->sz == 4 || in->sz == 8) &&
                 !in->seg && !nx->seg && !in->riprel && !nx->riprel &&
-                !in->addr32 && !nx->addr32 && !in->addr16 && !nx->addr16 &&
+                !t2_addr32_bad(in) && !t2_addr32_bad(nx) && !in->addr16 && !nx->addr16 &&
                 !in->no_base && !nx->no_base && in->no_index && nx->no_index &&
                 in->base == nx->base && (tr_cpl == 3 || in->base == 4 || in->base == 5) &&
-                t2_match_stk_slot(in, stk_base, stk_slots, stk_cnt) < 0 &&
-                t2_match_stk_slot(nx, stk_base, stk_slots, stk_cnt) < 0) {
+                sk_in < 0 && sk_nx < 0) {
                 int sz = in->sz;
                 i64 d1 = in->disp, d2 = nx->disp;
                 bool fwd_pair = (d2 == d1 + sz);
@@ -2098,7 +2197,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 i64 lo_disp = fwd_pair ? d1 : d2;
                 int r_lo = fwd_pair ? in->reg : nx->reg;
                 int r_hi = fwd_pair ? nx->reg : in->reg;
-                bool safe_load = !in->to_reg || (in->reg != in->base && in->reg != nx->reg);
+                bool safe_load = !in->to_reg || (in->reg != in->base && nx->reg != in->base && in->reg != nx->reg);
                 if ((fwd_pair || rev_pair) && safe_load && (lo_disp & (sz - 1)) == 0 &&
                     lo_disp >= -64 * sz && lo_disp <= 63 * sz) {
                     u32 imm7 = (u32)(lo_disp / sz) & 0x7fu;
@@ -2114,6 +2213,15 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     fused = true;
                 }
             }
+            // 6) 32-bit 64-bit integer-pair fusion (ADD+ADC, SUB+SBB, SHLD+SHL, SHRD+SHR/SAR)
+            if (!fused && t2_pair64_enabled() && tr_try_emit_pair64(&eff, &nx_eff, live_after[i + 1])) {
+                tr_update_zext(&eff);
+                tr_update_zext(&nx_eff);
+                insn_arm[i + 1] = insn_arm[i];
+                i++;
+                fused = true;
+                __atomic_add_fetch(&t2_stat_pair64_fused, 1, __ATOMIC_RELAXED);
+            }
         }
 
         if (!fused) {
@@ -2123,14 +2231,18 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 t2_add_pend(pend, &pend_cnt, tr_cc, in->rip, 1, has_t2_dirty);
                 b_rel(0);
             } else if (kind == T2_K_INLINE_CALL) {
-                // Push exact x86 return address onto guest stack [RSP, #-8]! (AOT-relocatable; exact on #PF/IRQ inside callee).
-                tr_emit_movimm_gva(S0, in->next, false);
-                E(0xF81F8C80u | (u32)S0); // str x16, [x4, #-8]!
+                // Push exact x86 return address onto guest stack (4B in tr_compat, 8B in 64-bit).
+                tr_emit_movimm_gva(S0, in->next, tr_compat);
+                if (tr_compat)
+                    E(0xB8000C00u | ((u32)-4 & 0x1ffu) << 12 | 4u << 5 | (u32)S0); // str w16, [x4, #-4]!
+                else
+                    E(0xF81F8C80u | (u32)S0); // str x16, [x4, #-8]!
                 tr_zext8 &= (u16)~(1u << 4);
                 tr_zext16 &= (u16)~(1u << 4);
             } else if (kind == T2_K_INLINE_RET) {
-                // Pop return address pushed by T2_K_INLINE_CALL and continue directly to call_in->next.
-                add_imm(1, 0, 0, 4, 4, 8);
+                // Pop return address (plus any __stdcall ret imm16) and continue directly to call_in->next.
+                u32 pop_bytes = (u32)(tr_compat ? 4 : 8) + (u32)in->imm;
+                add_imm(!tr_compat, 0, 0, 4, 4, pop_bytes);
                 tr_zext8 &= (u16)~(1u << 4);
                 tr_zext16 &= (u16)~(1u << 4);
             } else if (u_iter0_jrcxz_inv[i]) {
@@ -2248,16 +2360,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 tr_dead_ymm_hi_mask = 0;
                 tr_update_zext(in);
             } else {
-                int sk = t2_match_stk_slot(in, stk_base, stk_slots, stk_cnt);
-                if (sk >= 0) {
-                    Insn tmp = *in;
-                    tmp.rm_reg = true;
-                    tmp.memop = false;
-                    tmp.rm = stk_slots[sk].phys;
-                    emit_int(&tmp, live_after[i]);
-                } else {
-                    emit_int(in, live_after[i]);
-                }
+                emit_int(&eff, live_after[i]);
                 tr_update_zext(in);
             }
         }
@@ -2282,6 +2385,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
 
     if (overflow) {
         ext_ymm_cache_reset();
+        sse_mmx_cache_reset();
         ext_sha1_reset();
         tr_t2_mode = false;
         return false;
@@ -2381,16 +2485,20 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         for (int sk = 0; sk < stk_cnt; sk++) {
             tmeta.stk_sz[sk] = stk_slots[sk].sz;
             tmeta.stk_phys[sk] = stk_slots[sk].phys;
-            tmeta.stk_disp[sk] = stk_slots[sk].disp;
+            if (tr_compat)
+                tmeta.stk_disp.d32[sk] = (int32_t)stk_slots[sk].disp;
+            else
+                tmeta.stk_disp.d64[sk] = stk_slots[sk].disp;
         }
         tmeta.borrow_cnt = (u8)borrow_cnt;
         for (int j = 0; j < borrow_cnt; j++)
             tmeta.borrow_vreg[j] = borrow_vregs[j];
-        tmeta.flags = T2_META_FLAG_ACTIVE;
+        tmeta.flags = (u8)(T2_META_FLAG_ACTIVE | (tr_compat ? T2_META_FLAG_COMPAT32 : 0U));
     }
 
     u32 code_words = (u32)(tr_cc - local_buf);
     ext_ymm_cache_reset();
+    sse_mmx_cache_reset();
     ext_sha1_reset();
     tr_t2_mode = false;
 
@@ -2587,12 +2695,14 @@ static void t2_print_summary(void) {
     u64 acy = __atomic_load_n(&t2_stat_acyclic, __ATOMIC_RELAXED);
     u64 inl = __atomic_load_n(&t2_stat_inlined_calls, __ATOMIC_RELAXED);
     u64 cld = __atomic_load_n(&t2_stat_cold_exits, __ATOMIC_RELAXED);
-    fprintf(stderr, "[hvdbt-t2-summary] reg=%llu samples=%llu compiled=%llu promoted=%llu unroll2=%llu unroll4=%llu res_ymm=%llu wide_ymm=%llu large=%llu ro_ymm=%llu stk_promo=%llu licm_ad=%llu acyclic=%llu inline=%llu cold_exit=%llu\n",
+    u64 p64 = __atomic_load_n(&t2_stat_pair64_fused, __ATOMIC_RELAXED);
+    fprintf(stderr, "[hvdbt-t2-summary] reg=%llu samples=%llu compiled=%llu promoted=%llu unroll2=%llu unroll4=%llu res_ymm=%llu wide_ymm=%llu large=%llu ro_ymm=%llu stk_promo=%llu licm_ad=%llu acyclic=%llu inline=%llu cold_exit=%llu pair64=%llu\n",
             (unsigned long long)reg, (unsigned long long)smp, (unsigned long long)cmp,
             (unsigned long long)pro, (unsigned long long)unr, (unsigned long long)un4,
             (unsigned long long)res, (unsigned long long)wid, (unsigned long long)lrg,
             (unsigned long long)ro, (unsigned long long)stk, (unsigned long long)ad,
-            (unsigned long long)acy, (unsigned long long)inl, (unsigned long long)cld);
+            (unsigned long long)acy, (unsigned long long)inl, (unsigned long long)cld,
+            (unsigned long long)p64);
 }
 
 void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
@@ -2611,6 +2721,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     const char *no_acy = getenv("LC_HVDBT_T2_NO_ACYCLIC");
     const char *no_inl = getenv("LC_HVDBT_T2_NO_INLINE");
     const char *no_cld = getenv("LC_HVDBT_T2_NO_COLD_EXIT");
+    const char *no_p64 = getenv("LC_HVDBT_T2_NO_PAIR64");
 
     t2_is_enabled = !(no_t2 && !strcmp(no_t2, "1")) && !cfg->precise_flags && !cfg->all_flags_live && !cfg->profile_compile_inputs;
     t2_is_eager = (eager && !strcmp(eager, "1"));
@@ -2624,6 +2735,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_no_acyclic = (no_acy && !strcmp(no_acy, "1"));
     t2_no_inline = (no_inl && !strcmp(no_inl, "1"));
     t2_no_cold_exit = (no_cld && !strcmp(no_cld, "1"));
+    t2_no_pair64 = (no_p64 && !strcmp(no_p64, "1"));
     if ((t2_log_enabled || (stats_e && !strcmp(stats_e, "1"))) && !t2_summary_registered) {
         atexit(t2_print_summary);
         t2_summary_registered = true;
@@ -2653,7 +2765,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_stat_unrolled = t2_stat_unrolled4 = t2_stat_ro_ymm_loops = t2_stat_res_ymm_loops = 0;
     t2_stat_wide_ymm_loops = t2_stat_large_loops = 0;
     t2_stat_stk_promo_loops = t2_stat_licm_ad_loops = 0;
-    t2_stat_acyclic = t2_stat_inlined_calls = t2_stat_cold_exits = 0;
+    t2_stat_acyclic = t2_stat_inlined_calls = t2_stat_cold_exits = t2_stat_pair64_fused = 0;
     pthread_mutex_unlock(&t2_meta_lock);
 
     if (t2_is_enabled && !t2_is_eager && !t2_thread_started) {

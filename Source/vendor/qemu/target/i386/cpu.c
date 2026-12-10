@@ -53,6 +53,9 @@
 #endif
 #include "system/qtest.h"
 #include "tcg/tcg-cpu.h"
+#ifndef CONFIG_USER_ONLY
+#include "accel/tcg/handoff.h"
+#endif
 
 #include "disas/capstone.h"
 #include "cpu-internal.h"
@@ -8256,6 +8259,11 @@ uint64_t x86_cpu_get_supported_feature_word(X86CPU *cpu, FeatureWord w)
         }
     } else if (tcg_enabled() || qtest_enabled()) {
         r = wi->tcg_features;
+#ifndef CONFIG_USER_ONLY
+        if (w == FEAT_7_1_EAX && tcg_handoff) {
+            r |= CPUID_7_1_EAX_AVX_VNNI;
+        }
+#endif
     } else {
         return ~0;
     }
