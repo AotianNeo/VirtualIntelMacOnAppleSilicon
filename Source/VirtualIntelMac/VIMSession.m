@@ -905,6 +905,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     // Keep the lock file in place: unlinking it would allow two processes to
     // lock different inodes for the same package. Do not follow a planted link.
+    [NSFileManager.defaultManager createDirectoryAtURL:[self.machine.URL URLByAppendingPathComponent:@"State"] withIntermediateDirectories:YES attributes:nil error:nil];
     NSURL *lockURL=[self.machine.URL URLByAppendingPathComponent:@"State/Session.lock"];
     self.machineLock=open(lockURL.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
     struct stat lockInfo;
@@ -1303,12 +1304,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSString *diskFormat=[config[@"DiskFormat"] isEqual:@"raw"]?@"raw":@"qcow2";
         if(!config[@"DiskFormat"]&&[[config[@"Disk"] pathExtension].lowercaseString isEqual:@"raw"])diskFormat=@"raw";
         NSString *diskBus=config[@"DiskBus"];
-        BOOL useIDE=isWinXP||[diskBus isEqual:@"ide"];
+        BOOL useIDE=[diskBus isEqual:@"ide"]||(isWinXP&&!diskBus.length);
         BOOL useAHCI=!useIDE&&[diskBus isEqual:@"ahci"];
         BOOL useVirtioBlk=!useIDE&&!useAHCI&&(isWin2022||[diskBus isEqual:@"virtio"]||[diskBus isEqual:@"virtio-blk"]||!diskBus.length);
         NSString *gpuPref=NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"]?:config[@"WindowsGPU"];
         BOOL stdVGA=[gpuPref isEqual:@"vga"];
-        NSString *winMemory=isWinXP?[NSString stringWithFormat:@"%lu",(unsigned long)MAX((NSUInteger)512,MIN((NSUInteger)memory.integerValue,(NSUInteger)3072))]:memory;
+        NSString *winMemory=isWinXP?[NSString stringWithFormat:@"%lu",(unsigned long)MAX((NSUInteger)512,MIN((NSUInteger)memory.integerValue,VIMXPMaximumMemoryMiB))]:memory;
         uint32_t initialRefreshMHz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
         self.lastRequestedRefreshMHz=initialRefreshMHz;
         self.displayView.asynchronousDrawableAcquisition=YES;
@@ -1320,7 +1321,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         baseArguments=[NSMutableArray arrayWithArray:@[
             @"-name",VIMOptionPath(self.machine.name),
             @"-L",bios,
-            @"-machine",(uefiWindows?@"q35,hpet=off,vmport=on":(isWinXP?@"pc,hpet=off,vmport=on":@"pc,hpet=on,vmport=on")),
+            @"-machine",(uefiWindows?@"q35,hpet=off,vmport=on":(isWinXP?@"pc,hpet=off,vmport=on,max-ram-below-4g=3G":@"pc,hpet=on,vmport=on")),
             @"-accel",(appleSilicon||emulation)?@"tcg,tb-size=2048,thread=multi":@"hvf",
             @"-cpu",cpu,
             @"-smp",[NSString stringWithFormat:@"%lu,sockets=1,cores=%lu,threads=1",(unsigned long)effectiveCPU,(unsigned long)effectiveCPU],

@@ -59,6 +59,11 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(nullable NSURL *)installerISO
     library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error;
++ (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(nullable NSString *)diskBus
+    installerISO:(nullable NSURL *)installerISO library:(NSURL *)library qemuImage:(NSURL *)qemuImage
+    error:(NSError **)error;
++ (NSData *)alignedXPMBRForDiskGiB:(NSUInteger)diskGiB;
 /// Creates an independent formatted disk and references shared installer media.
 + (nullable instancetype)createGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram

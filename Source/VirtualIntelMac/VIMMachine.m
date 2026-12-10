@@ -1113,11 +1113,83 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         !PublishPreparedPackage(stage,destination,error)) return nil;
     return [self loadURL:destination error:error];
 }
+static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskGiB, NSURL *diskURL, NSError **error) {
+    NSData *mbr = [VIMMachine alignedXPMBRForDiskGiB:diskGiB];
+    NSURL *seed = [stage URLByAppendingPathComponent:@"Disks/AlignedSeed.raw"];
+    int fd = open(seed.fileSystemRepresentation, O_CREAT | O_RDWR | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return Fail(error, @"Could not create staging disk image.");
+    uint64_t virtualBytes = (uint64_t)diskGiB << 30;
+    ssize_t wrote = pwrite(fd, mbr.bytes, mbr.length, 0);
+    int truncErr = (wrote == (ssize_t)mbr.length && ftruncate(fd, (off_t)virtualBytes) == 0) ? 0 : errno;
+    close(fd);
+    if (wrote != (ssize_t)mbr.length || truncErr != 0) {
+        unlink(seed.fileSystemRepresentation);
+        return Fail(error, @"Could not initialize aligned Windows XP partition table.");
+    }
+    BOOL ok = Run(qemuImage, @[@"convert", @"-f", @"raw", @"-O", @"qcow2", seed.path, diskURL.path],
+                  [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"], error);
+    unlink(seed.fileSystemRepresentation);
+    return ok;
+}
++ (NSData *)alignedXPMBRForDiskGiB:(NSUInteger)diskGiB {
+    // 16-bit x86 EDD LBA MBR chainloader (relocates 0x7C00->0x0600, boots active 0x80 partition via INT 13h AH=42h).
+    static const uint8_t kMBRBoot[98] = {
+        0xfa, 0x31, 0xc0, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c, 0xfb, 0xbe, 0x00, 0x7c,
+        0xbf, 0x00, 0x06, 0xb9, 0x00, 0x01, 0xfc, 0xf3, 0xa5, 0xea, 0x1e, 0x06, 0x00, 0x00, 0xbe, 0xbe,
+        0x07, 0xb9, 0x04, 0x00, 0x80, 0x3c, 0x80, 0x74, 0x0a, 0x83, 0xc6, 0x10, 0xe2, 0xf6, 0xcd, 0x18,
+        0xf4, 0xeb, 0xfd, 0x6a, 0x00, 0x6a, 0x00, 0xff, 0x74, 0x0a, 0xff, 0x74, 0x08, 0x6a, 0x00, 0x68,
+        0x00, 0x7c, 0x6a, 0x01, 0x6a, 0x10, 0xb4, 0x42, 0x89, 0xf3, 0x89, 0xe6, 0xcd, 0x13, 0x72, 0xde,
+        0x83, 0xc4, 0x10, 0x89, 0xde, 0x81, 0x3e, 0xfe, 0x7d, 0x55, 0xaa, 0x75, 0xd1, 0xea, 0x00, 0x7c,
+        0x00, 0x00
+    };
+    uint8_t mbr[512] = {0};
+    memcpy(mbr, kMBRBoot, sizeof(kMBRBoot));
+    uint32_t diskSig = arc4random();
+    if (!diskSig) diskSig = 0x56494D01u;
+    uint32_t sigLE = OSSwapHostToLittleInt32(diskSig);
+    memcpy(mbr + 440, &sigLE, 4);
+    uint64_t totalSectors = ((uint64_t)diskGiB << 30) / 512ULL;
+    const uint32_t startLBA = 2048u;
+    uint64_t partSectors64 = totalSectors > startLBA ? (totalSectors - startLBA) : 0;
+    uint32_t partSectors = (uint32_t)MIN(partSectors64, (uint64_t)UINT32_MAX);
+    uint64_t endLBA = (uint64_t)startLBA + partSectors - 1ULL;
+    mbr[446] = 0x80;
+    mbr[447] = 32;
+    mbr[448] = 33;
+    mbr[449] = 0;
+    mbr[450] = 0x07;
+    if (endLBA >= 1024ULL * 255ULL * 63ULL) {
+        mbr[451] = 0xFE; mbr[452] = 0xFF; mbr[453] = 0xFF;
+    } else {
+        uint32_t cyl = (uint32_t)(endLBA / (255u * 63u));
+        uint32_t rem = (uint32_t)(endLBA % (255u * 63u));
+        mbr[451] = (uint8_t)(rem / 63u);
+        mbr[452] = (uint8_t)(((rem % 63u) + 1u) | ((cyl >> 2) & 0xC0u));
+        mbr[453] = (uint8_t)(cyl & 0xFFu);
+    }
+    uint32_t startLE = OSSwapHostToLittleInt32(startLBA);
+    uint32_t lenLE = OSSwapHostToLittleInt32(partSectors);
+    memcpy(mbr + 454, &startLE, 4);
+    memcpy(mbr + 458, &lenLE, 4);
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    return [NSData dataWithBytes:mbr length:sizeof(mbr)];
+}
 + (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(NSURL *)installerISO
     library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error {
+    return [self createWindowsGuest:guest name:name diskGiB:diskGiB cores:cores memoryMiB:memoryMiB
+        diskBus:nil installerISO:installerISO library:library qemuImage:qemuImage error:error];
+}
++ (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(NSString *)diskBus
+    installerISO:(NSURL *)installerISO library:(NSURL *)library qemuImage:(NSURL *)qemuImage
+    error:(NSError **)error {
     if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {
         Fail(error,@"Choose a supported Windows version, a valid name, and a disk size from 20 to 2048 GB.");return nil;
+    }
+    if(diskBus&&![@[@"ide",@"ahci",@"virtio",@"virtio-blk"] containsObject:diskBus]) {
+        Fail(error,@"Unsupported Windows disk controller.");return nil;
     }
     NSFileManager *fm=NSFileManager.defaultManager;
     library=[VIMLibraryLocation machinesURLForLibrary:library];
@@ -1140,9 +1212,14 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     for(NSString *folder in @[@"Disks",@"State",@"Logs"])
         if(!(ok=[fm createDirectoryAtURL:[stage URLByAppendingPathComponent:folder] withIntermediateDirectories:NO attributes:nil error:error]))break;
     NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
+    BOOL isXP=VIMIsXPWindowsGuest(guest);
     if(ok) {
-        ok=Run(qemuImage,@[@"create",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
-               [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
+        if(isXP) {
+            ok=CreateAlignedXPDisk(stage,qemuImage,diskGiB,disk,error);
+        } else {
+            ok=Run(qemuImage,@[@"create",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
+                   [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
+        }
     }
     if(!ok){[fm removeItemAtURL:stage error:nil];return nil;}
 #if defined(__arm64__)
@@ -1151,10 +1228,10 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     BOOL appleSilicon=NO;
 #endif
     BOOL uefi=VIMIsUEFIWindowsGuest(guest);
-    BOOL isXP=VIMIsXPWindowsGuest(guest);
-    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?2:4),VIMMaximumProcessorCount(nil,appleSilicon)));
+    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?6:4),VIMMaximumProcessorCount(nil,appleSilicon)));
+    NSString *resolvedBus=diskBus.length?diskBus:(isXP?@"ide":@"ahci");
     NSUInteger maxWinMem=VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon);
-    NSUInteger clampedMemory=MAX((NSUInteger)(isXP?512:1024),MIN(memoryMiB?:(isXP?2048:4096),maxWinMem));
+    NSUInteger clampedMemory=MAX((NSUInteger)(isXP?512:1024),MIN(memoryMiB?:(isXP?3072:4096),maxWinMem));
     NSMutableArray<NSDictionary *> *defaultShares=[NSMutableArray array];
     NSString *downloadsPath=[NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
     BOOL downloadsIsDir=NO;
@@ -1169,7 +1246,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         @"MemoryMiB":@(clampedMemory),
         @"Disk":@"Disks/System.qcow2",
         @"DiskFormat":@"qcow2",
-        @"DiskBus":isXP?@"ide":@"ahci",
+        @"DiskBus":resolvedBus,
         @"DiskGiB":@(diskGiB),
         @"FirmwareSource":uefi?@"ovmf":@"seabios",
         @"NetworkAdapter":isXP?@"rtl8139":(uefi?@"e1000e":@"e1000"),

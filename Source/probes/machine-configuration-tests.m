@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 #import "VIMMachine.h"
+#import "VIMCPUBackend.h"
+#import "VIMGuestFamilies.h"
 #import "VIMInstallerAssembly.h"
 #import "VIMNetworkDefaults.h"
 #import "VIMAutomaticSetup.h"
@@ -351,6 +353,42 @@ int main(int argc,const char **argv) {@autoreleasepool {
     NSCAssert([fm fileExistsAtPath:download.path],@"Active transfer cannot be retired");
     close(downloadLock);[VIMInstallerAssembly retireCompletedDownloads:@{@"assistant":download,@"user":cachedMedia}];
     NSCAssert(![fm fileExistsAtPath:download.path]&&[fm fileExistsAtPath:cachedMedia.path],@"Retire completed payload only, never caller-owned media");
+    [fm removeItemAtURL:[download.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"Download.lock"] error:nil];
     if(previousKeep)[NSUserDefaults.standardUserDefaults setObject:previousKeep forKey:@"VIMKeepInstallers"];else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMKeepInstallers"];
-    [fm removeItemAtURL:root error:nil];puts("PASS: live staging, safe deferred rename, filename-only identity, legacy/collision migration, installer matching");
+    // Verify 1 MiB / LBA 2048 aligned MBR layout for newly created Windows XP disks.
+    NSData *xpMBR=[VIMMachine alignedXPMBRForDiskGiB:32];
+    NSCAssert(xpMBR.length==512,@"XP MBR is 512 bytes");
+    const uint8_t *mb=xpMBR.bytes;
+    uint32_t xpStartLBA=0,xpSectors=0,xpSig=0;
+    memcpy(&xpSig,mb+440,4);
+    memcpy(&xpStartLBA,mb+454,4);
+    memcpy(&xpSectors,mb+458,4);
+    NSCAssert(mb[510]==0x55&&mb[511]==0xAA&&OSSwapLittleToHostInt32(xpSig)!=0,@"XP MBR signature present");
+    NSCAssert(mb[446]==0x80&&mb[450]==0x07&&mb[447]==32&&mb[448]==33&&mb[449]==0,@"Active 0x07 NTFS partition at LBA 2048");
+    NSCAssert(OSSwapLittleToHostInt32(xpStartLBA)==2048u&&OSSwapLittleToHostInt32(xpSectors)==32u*2097152u-2048u,@"XP MBR exact LBA 2048 start and sector count");
+    NSCAssert(((uint64_t)OSSwapLittleToHostInt32(xpStartLBA)*512ULL)%4096ULL==0&&((uint64_t)OSSwapLittleToHostInt32(xpStartLBA)*512ULL)%65536ULL==0,@"4K and 64K aligned");
+    NSURL *qemuImg=[NSURL fileURLWithPath:@"/Applications/Virtual Intel Mac.app/Contents/Resources/Runtime/bin/qemu-img"];
+    if([fm isExecutableFileAtPath:qemuImg.path]) {
+        NSError *xpErr=nil;
+        VIMMachine *xpVM=[VIMMachine createWindowsGuest:@"winxp" name:@"XP-Aligned-Test" diskGiB:32 cores:6 memoryMiB:0 diskBus:nil installerISO:nil library:root qemuImage:qemuImg error:&xpErr];
+        NSCAssert(xpVM&&!xpErr,@"Aligned XP VM created: %@",xpErr);
+        NSCAssert([xpVM.configuration[@"CPUCount"] isEqual:@6]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@3072]&&[xpVM.configuration[@"DiskBus"] isEqual:@"ide"],@"XP defaults 6 cores + 3072 MiB + ide");
+        NSCAssert([xpVM saveSettings:@{@"MemoryMiB":@16384} error:&xpErr]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@16384],@"XP accepts up to 16384 MiB: %@",xpErr);
+        NSUInteger expectedMax=MIN((NSUInteger)16384,(NSUInteger)(NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL)));
+        NSCAssert(VIMMaximumMemoryMiB(@{@"Guest":@"winxp"},YES)==expectedMax,@"XP max memory tracks 16384 MiB cap");
+        NSString *xpCPU=VIMEmulatedCPUModel(@"winxp",YES);
+        NSCAssert([xpCPU containsString:@"Westmere"]&&[xpCPU containsString:@"level=0xd"]&&[xpCPU containsString:@"12th Gen Intel(R) Core(TM) i9-12900K"]&&[xpCPU containsString:@"+avx-vnni"]&&[xpCPU containsString:@"-x2apic"]&&[xpCPU containsString:@"hv_relaxed"]&&[xpCPU containsString:@"hv_tlbflush"]&&![xpCPU containsString:@"hv_synic"],@"XP CPU matches dual-boot i9-12900K allowlist: %@",xpCPU);
+        NSCAssert([VIMEmulatedCPUModel(@"win7",YES) containsString:@"+avx-vnni"]&&[VIMEmulatedCPUModel(@"win11",YES) containsString:@"+avx-vnni"],@"Win7/Win11 include +avx-vnni");
+        NSURL *diskQcow=[xpVM.URL URLByAppendingPathComponent:@"Disks/System.qcow2"];
+        NSURL *rawCheck=[root URLByAppendingPathComponent:@"xp-check.raw"];
+        NSTask *conv=[NSTask new];conv.executableURL=qemuImg;conv.arguments=@[@"dd",@"-f",@"qcow2",@"-O",@"raw",@"bs=512",@"count=1",[NSString stringWithFormat:@"if=%@",diskQcow.path],[NSString stringWithFormat:@"of=%@",rawCheck.path]];
+        [conv launchAndReturnError:nil];[conv waitUntilExit];
+        NSCAssert(conv.terminationStatus==0,@"qemu-img dd aligned XP disk");
+        NSFileHandle *rfh=[NSFileHandle fileHandleForReadingFromURL:rawCheck error:nil];
+        NSData *lba0=[rfh readDataOfLength:512];[rfh closeFile];
+        const uint8_t *rb=lba0.bytes;
+        uint32_t rStart=0,rLen=0;memcpy(&rStart,rb+454,4);memcpy(&rLen,rb+458,4);
+        NSCAssert(lba0.length==512&&rb[446]==0x80&&rb[450]==0x07&&rb[510]==0x55&&rb[511]==0xAA&&OSSwapLittleToHostInt32(rStart)==2048u&&OSSwapLittleToHostInt32(rLen)==32u*2097152u-2048u,@"qcow2 virtual LBA 0 holds aligned MBR");
+    }
+    [fm removeItemAtURL:root error:nil];puts("PASS: live staging, safe deferred rename, filename-only identity, legacy/collision migration, installer matching, XP LBA 2048 aligned MBR");
 }return 0;}

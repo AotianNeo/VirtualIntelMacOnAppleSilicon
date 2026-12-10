@@ -362,6 +362,8 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property BOOL creating;
 @property NSTextField *cpuField;
 @property NSTextField *memoryField;
+@property NSPopUpButton *diskBusPopup;
+@property NSTextField *xpMemoryNote;
 @property NSView *choices;
 @property NSView *configuration;
 @property NSMutableDictionary *job;
@@ -578,9 +580,17 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         self.cpuSlider=[NSSlider sliderWithValue:self.cpuField.doubleValue minValue:1 maxValue:VIMMaximumProcessorCount(nil,appleSilicon) target:self action:@selector(cpuChanged:)];
         [self.cpuSlider.widthAnchor constraintEqualToConstant:140].active=YES;
         self.cpuSlider.accessibilityLabel=VIMLocalized(@"creation.number-of-processors", @"Number of processors");self.cpuField.target=self;self.cpuField.action=@selector(cpuFieldChanged:);
-        NSStackView *memory=[NSStackView stackViewWithViews:@[self.memorySlider,self.memoryField,[NSTextField labelWithString:@"GB"]]];memory.spacing=8;memory.alignment=NSLayoutAttributeCenterY;
+        self.xpMemoryNote=AssistantText(@"Above 3 GB requires a PAE-patched Windows XP kernel to recognize >3 GB RAM.",11,NSFontWeightRegular);
+        self.xpMemoryNote.textColor=NSColor.secondaryLabelColor;
+        self.xpMemoryNote.hidden=YES;
+        NSStackView *memory=[NSStackView stackViewWithViews:@[self.memorySlider,self.memoryField,[NSTextField labelWithString:@"GB"],self.xpMemoryNote]];memory.spacing=8;memory.alignment=NSLayoutAttributeCenterY;
         NSStackView *cpu=[NSStackView stackViewWithViews:@[self.cpuSlider,self.cpuField,[NSTextField labelWithString:VIMLocalized(@"ui.cores", @"cores")]]];cpu.spacing=8;cpu.alignment=NSLayoutAttributeCenterY;
-        NSStackView *disk=[NSStackView stackViewWithViews:@[self.diskField,[NSTextField labelWithString:@"GB"]]];disk.spacing=8;disk.alignment=NSLayoutAttributeCenterY;
+        self.diskBusPopup=[NSPopUpButton new];
+        [self.diskBusPopup addItemWithTitle:@"PIIX3 IDE (Compatible)"];self.diskBusPopup.lastItem.representedObject=@"ide";
+        [self.diskBusPopup addItemWithTitle:@"SATA AHCI (ICH9)"];self.diskBusPopup.lastItem.representedObject=@"ahci";
+        self.diskBusPopup.hidden=!VIMIsXPWindowsGuest(defaultGuest);
+        self.diskBusPopup.toolTip=@"PIIX3 IDE works with all retail Windows XP discs. Choose SATA AHCI (ICH9) only if your XP ISO includes AHCI drivers (e.g. Integral Edition).";
+        NSStackView *disk=[NSStackView stackViewWithViews:@[self.diskField,[NSTextField labelWithString:@"GB"],self.diskBusPopup]];disk.spacing=8;disk.alignment=NSLayoutAttributeCenterY;
         self.automaticSection=[self automaticSetupSection];
         NSGridView *form=[NSGridView gridViewWithViews:@[
             @[[self configurationLabel:@"Name" symbol:@"desktopcomputer"],self.nameField],
@@ -1262,12 +1272,15 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     self.memorySlider.numberOfTickMarks=maxNewMemoryGiB<=64?(NSInteger)maxNewMemoryGiB:0;
     self.memorySlider.allowsTickMarkValuesOnly=maxNewMemoryGiB<=64;
     self.nameField.stringValue=isWindows?VIMSystemTitleForGuest(guest):CreationNames()[index];
-    self.cpuField.doubleValue=MIN(isXP?2:4,self.cpuSlider.maxValue);
+    self.cpuField.doubleValue=MIN(isXP?6:4,self.cpuSlider.maxValue);
     self.cpuSlider.doubleValue=self.cpuField.doubleValue;
-    double recommendedMem=isXP?2:((VIMIsUEFIWindowsGuest(guest)&&hostGiB>=16)?8:4);
+    double recommendedMem=isXP?3:((VIMIsUEFIWindowsGuest(guest)&&hostGiB>=16)?8:4);
     self.memoryField.doubleValue=MIN(recommendedMem,self.memorySlider.maxValue);
     self.memorySlider.doubleValue=self.memoryField.doubleValue;
     self.diskCustomized=NO;self.diskField.integerValue=isXP?32:(isWindows?64:DefaultDiskGiB(VIMLibraryLocation.currentURL));
+    self.diskBusPopup.hidden=!isXP;
+    self.xpMemoryNote.hidden=!isXP||self.memoryField.integerValue<=3;
+    [self.diskBusPopup selectItemAtIndex:0];
     self.downloadSecurityUpdates.state=self.installer?NSControlStateValueOff:NSControlStateValueOn;
     for(NSSwitch *control in @[self.automaticSwitch,self.automaticSharing,self.automaticRemoteLogin,self.automaticLogin])
         control.state=NSControlStateValueOn;
@@ -1302,12 +1315,16 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     }
     self.advancedButton.hidden=NO;
     if(isWindows) {
+        self.diskBusPopup.hidden=!VIMIsXPWindowsGuest(guest);
+        self.xpMemoryNote.hidden=!VIMIsXPWindowsGuest(guest)||self.memoryField.integerValue<=3;
         self.advancedButton.title=self.installer?@"Change ISO…":@"Choose Windows ISO…";
         self.advancedButton.action=@selector(chooseISOForConfiguration:);
         self.systemTitle.stringValue=[NSString stringWithFormat:@"Configure %@",VIMSystemTitleForGuest(guest)];
         self.mediaLabel.hidden=NO;
         self.mediaLabel.stringValue=self.installer?[NSString stringWithFormat:@"Installer ISO: %@",self.installer.lastPathComponent]:@"Installer ISO: Not selected yet (you will be prompted on Create).";
     } else {
+        self.diskBusPopup.hidden=YES;
+        self.xpMemoryNote.hidden=YES;
         self.advancedButton.title=VIMLocalized(@"settings.advanced", @"Advanced…");
         self.advancedButton.action=@selector(showAutomaticOptions:);
         self.systemTitle.stringValue=VIMLocalized(@"creation.configure-your-mac", @"Configure Your Mac");
@@ -1336,8 +1353,16 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         [self systemChanged:nil];
     }];
 }
-- (void)memoryChanged:(NSSlider *)sender {self.memoryField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.memoryField.integerValue;}
-- (void)memoryFieldChanged:(id)sender {self.memorySlider.doubleValue=self.memoryField.doubleValue;}
+- (void)memoryChanged:(NSSlider *)sender {
+    self.memoryField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.memoryField.integerValue;
+    NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
+    self.xpMemoryNote.hidden=!VIMIsXPWindowsGuest(guest)||self.memoryField.integerValue<=3;
+}
+- (void)memoryFieldChanged:(id)sender {
+    self.memorySlider.doubleValue=self.memoryField.doubleValue;
+    NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
+    self.xpMemoryNote.hidden=!VIMIsXPWindowsGuest(guest)||self.memoryField.integerValue<=3;
+}
 - (void)cpuChanged:(NSSlider *)sender {self.cpuField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.cpuField.integerValue;}
 - (void)cpuFieldChanged:(id)sender {self.cpuSlider.doubleValue=self.cpuField.doubleValue;}
 - (void)choose:(id)sender {
@@ -1457,16 +1482,17 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     }
     NSUInteger cores=(NSUInteger)self.cpuField.integerValue;
     NSUInteger memoryMiB=(NSUInteger)self.memoryField.integerValue*1024;
+    NSString *diskBus=VIMIsXPWindowsGuest(guest)?(self.diskBusPopup.selectedItem.representedObject?:@"ide"):nil;
     NSURL *library=VIMLibraryLocation.currentURL;
-    self.creating=YES;self.createButton.enabled=self.chooseButton.enabled=self.advancedButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=NO;
+    self.creating=YES;self.createButton.enabled=self.chooseButton.enabled=self.advancedButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=self.diskBusPopup.enabled=NO;
     self.status.stringValue=@"Creating virtual disk…";
     [self.progress startAnimation:nil];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         NSError *error=nil;
         VIMMachine *machine=[VIMMachine createWindowsGuest:guest name:name diskGiB:(NSUInteger)size
-            cores:cores memoryMiB:memoryMiB installerISO:installerISO library:library qemuImage:image error:&error];
+            cores:cores memoryMiB:memoryMiB diskBus:diskBus installerISO:installerISO library:library qemuImage:image error:&error];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.creating=NO;self.createButton.enabled=self.chooseButton.enabled=self.advancedButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=YES;
+            self.creating=NO;self.createButton.enabled=self.chooseButton.enabled=self.advancedButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=self.diskBusPopup.enabled=YES;
             [self.progress stopAnimation:nil];
             if(!machine){[self presentCreationTitle:@"Your virtual machine couldn’t be set up" detail:error.localizedDescription?:@"Could not create this Windows virtual machine."];return;}
             [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];

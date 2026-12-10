@@ -13,11 +13,11 @@ static inline NSString *VIMX87Mode(NSDictionary *configuration) {
     if([mode isEqual:@"accurate"]||[mode isEqual:@"balanced"]||[mode isEqual:@"fast"])return mode;
     return @"balanced";
 }
-// 2.2.1 Hybrid Hypervisor enforces MAX_VCPUS = 8 and GPA ramTop <= 32 GiB
+// 2.2.1 Hybrid Hypervisor enforces MAX_VCPUS = 16 and GPA ramTop <= 32 GiB
 // (with Q35 placing 2 GiB below 4 GiB, ramBytes <= 30 GiB = 30720 MiB).
-static const NSUInteger VIMHybridMaximumVCPUs=8;
+static const NSUInteger VIMHybridMaximumVCPUs=16;
 static const NSUInteger VIMHybridMaximumMemoryMiB=30*1024;
-static const NSUInteger VIMXPMaximumMemoryMiB=3072;
+static const NSUInteger VIMXPMaximumMemoryMiB=16384;
 static inline NSUInteger VIMMaximumProcessorCount(NSDictionary *configuration,BOOL appleSilicon) {
     NSUInteger host=MAX((NSUInteger)1,NSProcessInfo.processInfo.processorCount);
     NSUInteger cap=(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))?VIMHybridMaximumVCPUs:64;

@@ -384,7 +384,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSUInteger maxCores=VIMMaximumProcessorCount(c,appleSilicon);
         NSUInteger maxMemoryMiB=VIMMaximumMemoryMiB(c,appleSilicon);
         BOOL isXP=VIMIsXPWindowsGuest(c[@"Guest"]);
-        NSUInteger recCores=MIN((NSUInteger)(isXP?2:4),maxCores);
+        NSUInteger recCores=MIN((NSUInteger)(isXP?6:4),maxCores);
         NSPopUpButton *cpu=[NSPopUpButton new];cpu.identifier=@"CPUCount";cpu.target=self;cpu.action=@selector(processorsChanged:);
         for(NSUInteger i=1;i<=maxCores;i++)[cpu addItemWithTitle:[NSString stringWithFormat:@"%lu%@",(unsigned long)i,i==recCores?VIMLocalized(@"ui.recommended", @" (Recommended)"):@""]];
         [cpu selectItemAtIndex:MIN((NSInteger)maxCores-1,MAX(0,[c[@"CPUCount"] integerValue]-1))];[cpu.widthAnchor constraintEqualToConstant:170].active=YES;self.fields[@"CPUCount"]=cpu;
@@ -397,7 +397,15 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [self.memorySlider.widthAnchor constraintEqualToConstant:280].active=YES;
         NSTextField *low=VIMText(@"1 GB",NO),*mid=VIMText([NSString stringWithFormat:@"%.0f GB",round((maxGiB+1)/2)],NO),*high=VIMText([NSString stringWithFormat:@"%.0f GB",maxGiB],NO);mid.alignment=NSTextAlignmentCenter;high.alignment=NSTextAlignmentRight;
         NSStackView *ticks=[NSStackView stackViewWithViews:@[low,mid,high]];ticks.distribution=NSStackViewDistributionFillEqually;[ticks.widthAnchor constraintEqualToConstant:280].active=YES;
-        NSStackView *memoryColumn=VIMColumn(@[memoryRow,self.memorySlider,ticks]);memoryColumn.spacing=10;
+        NSMutableArray *colViews=[NSMutableArray arrayWithObjects:memoryRow,self.memorySlider,ticks,nil];
+        if(isXP) {
+            NSTextField *xpMemNote=VIMText(@"Memory above 3 GB requires a PAE-patched Windows XP kernel to recognize more than 3 GB.",NO);
+            xpMemNote.textColor=NSColor.secondaryLabelColor;
+            xpMemNote.font=[NSFont systemFontOfSize:11];
+            [xpMemNote.widthAnchor constraintEqualToConstant:280].active=YES;
+            [colViews addObject:xpMemNote];
+        }
+        NSStackView *memoryColumn=VIMColumn(colViews);memoryColumn.spacing=10;
         NSPopUpButton *backend=[NSPopUpButton new];
         backend.autoenablesItems=NO;backend.identifier=@"CPUBackend";backend.accessibilityLabel=VIMLocalized(@"settings.cpu.backend.label", @"CPU backend");
         backend.target=self;backend.action=@selector(cpuBackendChanged:);
@@ -591,14 +599,30 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     reclaim.toolTip=VIMLocalized(@"diskmaintenance.rebuild-the-disk-image-to-recover-unused-storage", @"Rebuild the disk image to recover unused storage.");
     compress.toolTip=VIMLocalized(@"diskmaintenance.reclaim-unused-storage-and-compress-existing-data", @"Reclaim unused storage and compress existing data.");
     NSStackView *tools=[NSStackView stackViewWithViews:@[reclaim,compress]];tools.spacing=8;
-    NSGridView *grid=[NSGridView gridViewWithViews:@[
+    BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
+    NSMutableArray *rows=[NSMutableArray arrayWithObjects:
         @[[NSTextField labelWithString:VIMLocalized(@"settings.source", @"Source:")],source],
-        @[NSGridCell.emptyContentView,[self button:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(reveal:)]],
+        @[NSGridCell.emptyContentView,[self button:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(reveal:)]], nil];
+    if(isXP) {
+        NSPopUpButton *bus=[NSPopUpButton new];
+        [bus addItemWithTitle:@"PIIX3 IDE (Compatible — Recommended)"];bus.lastItem.representedObject=@"ide";
+        [bus addItemWithTitle:@"SATA AHCI (ICH9 — High Performance)"];bus.lastItem.representedObject=@"ahci";
+        NSString *curBus=self.machine.editableConfiguration[@"DiskBus"]?:@"ide";
+        [bus selectItemAtIndex:[curBus isEqual:@"ahci"]?1:0];
+        bus.target=self;bus.action=@selector(diskBusChanged:);
+        bus.enabled=!running;
+        bus.toolTip=@"PIIX3 IDE works with all retail Windows XP discs. Use SATA AHCI (ICH9) only if your XP guest includes ICH7–ICH10 AHCI drivers (e.g. Integral Edition).";
+        [bus.widthAnchor constraintEqualToConstant:250].active=YES;
+        [rows addObject:@[[NSTextField labelWithString:@"Controller:"],bus]];
+    }
+    [rows addObjectsFromArray:@[
         @[[NSTextField labelWithString:VIMLocalized(@"diskmaintenance.capacity", @"Capacity:")],[NSTextField labelWithString:capacity?[NSString stringWithFormat:@"%g GB",capacity/(double)(1ULL<<30)]:VIMLocalized(@"settings.not-recorded", @"Not recorded")]],
         @[[NSTextField labelWithString:VIMLocalized(@"diskmaintenance.space-on-this-mac", @"Space on this Mac:")],[NSTextField labelWithString:size]],
         @[[NSTextField labelWithString:VIMLocalized(@"diskmaintenance.maintenance", @"Maintenance:")],tools]]];
+    NSGridView *grid=[NSGridView gridViewWithViews:rows];
     grid.columnSpacing=12;grid.rowSpacing=16;
     [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
+    if(isXP)return VIMColumn(@[grid,VIMText(@"IDE is compatible with all retail XP discs. Use AHCI (ICH9) only when ICH7–ICH10 AHCI drivers are installed in XP (e.g. Integral Edition). Changes apply on next start.",NO)]);
     return VIMColumn(@[grid]);
 }
 - (void)maintainDisk:(NSButton *)sender {
@@ -1229,6 +1253,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(self.completion)self.completion();return YES;
 }
 - (void)processorsChanged:(NSPopUpButton *)sender {[self commitSettings:@{@"CPUCount":@(sender.indexOfSelectedItem+1)}];}
+- (void)diskBusChanged:(NSPopUpButton *)sender {
+    NSString *bus=sender.selectedItem.representedObject;
+    if([bus isKindOfClass:NSString.class]&&[self commitSettings:@{@"DiskBus":bus}])[self render];
+}
 - (void)cpuBackendChanged:(NSPopUpButton *)sender {
 #if defined(__arm64__)
     NSString *backend=sender.indexOfSelectedItem==0?@"hybrid":@"tcg";
@@ -1279,8 +1307,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
     BOOL retina=!isXP&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
-    NSUInteger defaultCores=MIN((NSUInteger)(isXP?2:4),NSProcessInfo.processInfo.processorCount);
-    NSNumber *defaultMemory=isXP?@2048:@4096;
+    NSUInteger defaultCores=MIN((NSUInteger)(isXP?6:4),NSProcessInfo.processInfo.processorCount);
+    NSNumber *defaultMemory=isXP?@3072:@4096;
     NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"}));
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1)[VIMSession displayScalingPreferencesChangedForMachine:self.machine];
