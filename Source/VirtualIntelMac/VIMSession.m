@@ -283,6 +283,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property(nonatomic) BOOL preparing;
 @property VIMInstallationActivity *sleepActivity;
 @property id vmActivity;
+@property NSLock *vmActivityLock;
 @property NSString *lastGuestMessage;
 @property NSTextField *status;
 @property NSString *runtimeDirectory;
@@ -376,6 +377,31 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         (setup&&!self.completionGuestReport)||self.machine.hasPendingHostAssemblyVerification||self.machine.hasPendingGuestUpdate);
     if(active&&!self.sleepActivity)self.sleepActivity=[VIMInstallationActivity beginWithReason:VIMLocalized(@"session.installing-macos-in-a-virtual-mac", @"Installing macOS in a virtual Mac")];
     else if(!active)self.sleepActivity=nil;
+    [self updateVMActivity];
+}
+- (void)updateVMActivity {
+    BOOL halted=[@[@"paused",@"suspended",@"shutdown",@"io-error",@"guest-panicked",@"internal-error",@"watchdog"] containsObject:self.lastRunState?:@""];
+    NSWindow *win=self.window;
+    BOOL windowVisible=win&&win.visible&&!win.miniaturized&&
+        ((win.occlusionState&NSWindowOcclusionStateVisible)!=0);
+    BOOL focused=win&&(win.isKeyWindow||win.isMainWindow);
+    // Scope the host UI activity assertion to visible/focused/installing sessions
+    // without NSActivityLatencyCritical so macOS App Nap and timer coalescing
+    // engage when hidden, minimized, occluded, paused, or stopped. QEMU elevates
+    // TASK_FOREGROUND_APPLICATION independently during guest compute bursts.
+    BOOL active=self.task.running&&!halted&&(windowVisible||focused||self.sleepActivity!=nil);
+    NSLock *lock=self.vmActivityLock;
+    if(!lock){lock=[NSLock new];self.vmActivityLock=lock;}
+    [lock lock];
+    if(active&&!self.vmActivity) {
+        self.vmActivity=[NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                                                     reason:@"Running virtual machine"];
+    } else if(!active&&self.vmActivity) {
+        id token=self.vmActivity;
+        self.vmActivity=nil;
+        [NSProcessInfo.processInfo endActivity:token];
+    }
+    [lock unlock];
 }
 - (void)setPreparing:(BOOL)value {_preparing=value;[self updateInstallationActivity];}
 - (void)setPreparationRequested:(BOOL)value {_preparationRequested=value;[self updateInstallationActivity];}
@@ -384,6 +410,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (instancetype)initWithWindow:(NSWindow *)window {
     if((self=[super initWithWindow:window])) {
         _machineLock=-1;
+        _vmActivityLock=[NSLock new];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshUSBToolbar:) name:@"VIMHostUSBChanged" object:nil];
         VIMStartHostUSBNotifications();
     }
@@ -396,7 +423,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     VIMSession *session=sessions[key];
     if(!session){session=[[self alloc] initWithWindow:nil];session.machine=machine;sessions[key]=session;[session showStoppedScreen];}
     else if(!session.task.running){session.machine=machine;[session showStoppedScreen];}
-    [session showWindow:nil];[session.window makeKeyAndOrderFront:nil];
+    [session showWindow:nil];[session.window makeKeyAndOrderFront:nil];[session updateVMActivity];
 }
 - (void)ensureWindow {
     [self refreshAudioChoices];
@@ -622,7 +649,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!sessions)sessions=[NSMutableDictionary dictionary];
     NSString *key=SessionKey(machine);
     VIMSession *existing=sessions[key];
-    if(existing.task.running||existing.networkStarting) { [existing showWindow:nil];[existing.window makeKeyAndOrderFront:nil];return YES; }
+    if(existing.task.running||existing.networkStarting) { [existing showWindow:nil];[existing.window makeKeyAndOrderFront:nil];[existing updateVMActivity];return YES; }
     NSError *cleanupError=nil;
     [machine retryInstallerCleanup:&cleanupError];
     // Cleanup may have retired routing even when deletion failed. Reload before
@@ -986,10 +1013,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                !session.shutdownRequested&&!session.closeAfterShutdown&&
                ![NSProcessInfo.processInfo.arguments containsObject:@"--trace-boot-exceptions"])session.relaunchForGuestReboot=YES;
             session.displayView.displaySleeping=YES;session.statePanel.hidden=YES;
-            if([kind isEqual:@"SUSPEND"]){session.lastRunState=@"suspended";session.status.stringValue=VIMLocalized(@"session.sleeping", @"Sleeping");}
+            if([kind isEqual:@"SUSPEND"]){session.lastRunState=@"suspended";session.status.stringValue=VIMLocalized(@"session.sleeping", @"Sleeping");[session updateInstallationActivity];}
         } else if([kind isEqual:@"WAKEUP"]) {
             session.lastRunState=@"running";session.displayView.displaySleeping=NO;
-            session.statePanel.hidden=YES;session.status.stringValue=VIMLocalized(@"session.running", @"Running");
+            session.statePanel.hidden=YES;session.status.stringValue=VIMLocalized(@"session.running", @"Running");[session updateInstallationActivity];
         } else if([kind isEqual:@"DEVICE_TRAY_MOVED"]&&[event[@"data"][@"tray-open"] isEqual:@YES]&&!session.mediaChangePending) {
             NSString *identifier=event[@"data"][@"id"]?:event[@"data"][@"device"];
             NSMutableDictionary *removed=[NSMutableDictionary new];
@@ -1240,7 +1267,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         // SeaBIOS + virtio-vga-gl (Neptune/DXMT) or std VGA via vim-display + Hybrid Hypervisor.
         // Windows client editions enforce a 2-socket limit; expose 1 socket x N cores.
         if(appleSilicon&&!emulation&&![NSProcessInfo.processInfo.environment[@"VIM_NO_HYPERV"] isEqual:@"1"])
-            cpu=[cpu stringByAppendingString:@",hv_relaxed,hv_time,hv_vapic,hv_spinlocks=0x1fff,hv_tlbflush"];
+            cpu=[cpu stringByAppendingString:@",hv_relaxed,hv_time,hv_vapic,hv_spinlocks=0x1fff,hv_tlbflush,hv_frequencies"];
         baseArguments=[NSMutableArray arrayWithArray:@[
             @"-name",VIMOptionPath(self.machine.name),
             @"-L",bios,
@@ -1824,9 +1851,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }];
     });};
     if(![self.task launchAndReturnError:error]) { [self cleanUp];return NO; }
-    if(!self.vmActivity)
-        self.vmActivity=[NSProcessInfo.processInfo beginActivityWithOptions:(NSActivityUserInitiated|NSActivityLatencyCritical)
-                                                                     reason:@"Running virtual machine"];
+    [self updateVMActivity];
     if(openGLInprocess) {
         rendererPID=[NSString stringWithFormat:@"%d",self.task.processIdentifier];
         if(!VIMPrepareOpenGLSurfaceEndpoint(self.displayConnection,self.task.processIdentifier,self.runtimeDirectory,error)) {
@@ -1860,6 +1885,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     [self updateInstallationActivity];
     [self showWindow:nil];[self.window makeKeyAndOrderFront:nil];
+    [self updateVMActivity];
     if(unavailableImages.count) {
         NSDictionary *settings=VIMImageClearedSelections(self.machine.editableConfiguration,unavailableImages);
         NSError *failure=nil;
@@ -4450,7 +4476,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     alert.informativeText=VIMLocalized(@"session.keep-it-running-in-the-background-or-shut-down-macos", @"Keep it running in the background, or shut down macOS. Save your work inside this Mac before shutting down. You can return to it from the library.");
     [alert addButtonWithTitle:VIMLocalized(@"session.keep-running", @"Keep Running")];[alert addButtonWithTitle:VIMLocalized(@"menu.shut-down", @"Shut Down")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result){
-        if(result==NSAlertFirstButtonReturn)[self.window orderOut:nil];
+        if(result==NSAlertFirstButtonReturn){[self.window orderOut:nil];[self updateVMActivity];}
         else if(result==NSAlertSecondButtonReturn){self.closeAfterShutdown=YES;[self shutdown:self];}
     }];return NO;
 }
@@ -4543,7 +4569,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.clipboard stop];self.clipboard=nil;self.clipboardPending=NO;self.clipboardConfiguredBoot=nil;
     [self.powerBridge stop];self.powerBridge=nil;self.powerConfiguredBoot=nil;self.powerRetryAfter=nil;
     self.sleepActivity=nil;
-    if(self.vmActivity){[NSProcessInfo.processInfo endActivity:self.vmActivity];self.vmActivity=nil;}
+    [self.vmActivityLock lock];
+    if(self.vmActivity){id token=self.vmActivity;self.vmActivity=nil;[NSProcessInfo.processInfo endActivity:token];}
+    [self.vmActivityLock unlock];
     self.displaySelectedBoot=nil;self.displaySelectionRetryAfter=nil;self.displayPolicyRestartRequired=NO;
     self.hostAssemblyDisplayBootstrap=NO;
     [self.handoffTimer invalidate];self.handoffTimer=nil;
@@ -4580,7 +4608,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         self.window.title=self.machine.name;
     }
 }
-- (void)windowDidResignKey:(NSNotification *)notification { [self.displayView releasePressedKeys]; }
+- (void)windowDidResignKey:(NSNotification *)notification { [self.displayView releasePressedKeys];[self updateVMActivity]; }
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self updateVMActivity]; }
+- (void)windowDidMiniaturize:(NSNotification *)notification { [self updateVMActivity]; }
+- (void)windowDidDeminiaturize:(NSNotification *)notification { [self updateVMActivity]; }
 - (void)windowDidResize:(NSNotification *)notification {
     if(self.machine.windowsGuest&&self.window.inLiveResize)return;
     [self scheduleResize];
@@ -4630,6 +4661,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     if(self.window.styleMask&NSWindowStyleMaskFullScreen)[self applyFullScreenMenuBarPreference];
+    [self updateVMActivity];
 }
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     if(self.restoreToolbarAfterFullScreen) {

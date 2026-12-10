@@ -32,10 +32,14 @@ public protocol EngineMachine: AnyObject {
     var shouldStopRun: Bool { get }
     /// User-mode shim only: an x86 `syscall` with no kernel model. Registers are in `state`.
     func syscall(_ state: UnsafeMutablePointer<EngineCtx>, engine: Engine) throws
+    /// Optional QoS/activity sample hook (hybrid in-VM APIC HLT enter/exit, vtimer, translation).
+    /// Returns max sleep cap in nanoseconds (0 = no cap) when `hltEnter` is true.
+    func qosSample(hltEnter: Bool, hltExit: Bool) -> UInt64
 }
 
 extension EngineMachine {
     public var shouldStopRun: Bool { false }
+    public func qosSample(hltEnter: Bool, hltExit: Bool) -> UInt64 { 0 }
     public func cpuidEx(leaf: UInt32, subleaf: UInt32, argsVA: UInt64,
                         cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, xcr0: UInt64, cpl: UInt32)
         -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) {
@@ -763,6 +767,7 @@ public final class Engine {
                     hv_vcpu_set_vtimer_mask(vcpu, false)
                     vtimerMasked = false
                     if fired { irqLine = true }
+                    _ = machine?.qosSample(hltEnter: false, hltExit: false)
                     continue
                 }
                 // The APIC timer's compare fired. The monitor rearms it during the IRQ it now takes, then HC_IRQ unmasks.
@@ -868,6 +873,9 @@ public final class Engine {
                 if !cacheWasReset { tr_link(site, kind, result.arm, result.key) } // or the site is in the old cache
                 tr_hash_insert(view, rip, result.arm) // so the next site with this target links in the monitor
             }
+            if options.hybrid {
+                _ = machine?.qosSample(hltEnter: false, hltExit: false)
+            }
         case Int(HC_SMC):
             _ = tr_invalidate_frame(c.pointee.req_a.0, UInt32(c.pointee.req_a.1))
         case Int(HC_VIEW_INVALIDATE_VA):
@@ -956,17 +964,31 @@ public final class Engine {
             if options.hybrid && c.pointee.apic_enabled != 0 {
                 // In-engine HLT sleep with zero BQL, zero TCG fallback, and microsecond wakeup on MSI, IPI, timer, or boundary stop.
                 let deadlineCnt = c.pointee.req_a.1
+                var qosCapNanos = machine?.qosSample(hltEnter: true, hltExit: false) ?? 0
                 let asleep = severalVCPUs
                 if asleep { gate.leave() }
                 hltCond.lock()
                 while !hltWoken && c.pointee.stop_requested == 0 {
                     let now = mach_absolute_time() &- vtimerOffset
                     if engine_ctx_irq_due(c, now) { break }
+                    var waitNanos: UInt64 = 0
+                    var hasDeadline = false
                     if deadlineCnt != 0 {
                         if now >= deadlineCnt { break }
                         let deltaTicks = min(deadlineCnt &- now, 24_000_000 * 60)
-                        let waitSec = Double(deltaTicks * 125 / 3) / 1e9
-                        if !hltCond.wait(until: Date(timeIntervalSinceNow: waitSec)) { break }
+                        waitNanos = deltaTicks * 125 / 3
+                        hasDeadline = true
+                    }
+                    if qosCapNanos != 0 && (!hasDeadline || qosCapNanos < waitNanos) {
+                        let timedOut = !hltCond.wait(until: Date(timeIntervalSinceNow: Double(qosCapNanos) / 1e9))
+                        if timedOut {
+                            hltCond.unlock()
+                            qosCapNanos = machine?.qosSample(hltEnter: true, hltExit: false) ?? 0
+                            hltCond.lock()
+                            continue
+                        }
+                    } else if hasDeadline {
+                        if !hltCond.wait(until: Date(timeIntervalSinceNow: Double(waitNanos) / 1e9)) { break }
                     } else {
                         hltCond.wait()
                     }
@@ -974,6 +996,7 @@ public final class Engine {
                 hltWoken = false
                 hltCond.unlock()
                 if asleep { gate.enter() }
+                _ = machine?.qosSample(hltEnter: false, hltExit: true)
                 c.pointee.req_r.0 = ~0
                 c.pointee.req_r.1 = 0
                 return nil
