@@ -1298,7 +1298,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(windowsGuest) {
         BOOL isWin2022=[self.machine.guest isEqual:@"win2022"];
         BOOL isWin7=[self.machine.guest isEqual:@"win7"];
-        BOOL uefiWindows=isWin2022||[config[@"FirmwareSource"] isEqual:@"ovmf"]||[config[@"FirmwareSource"] isEqual:@"uefi"];
+        BOOL uefiWindows=VIMIsUEFIWindowsGuest(self.machine.guest)||[config[@"FirmwareSource"] isEqual:@"ovmf"]||[config[@"FirmwareSource"] isEqual:@"uefi"];
         NSString *diskFormat=[config[@"DiskFormat"] isEqual:@"raw"]?@"raw":@"qcow2";
         if(!config[@"DiskFormat"]&&[[config[@"Disk"] pathExtension].lowercaseString isEqual:@"raw"])diskFormat=@"raw";
         NSString *diskBus=config[@"DiskBus"];
@@ -1333,7 +1333,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [baseArguments addObjectsFromArray:@[
                 @"-device",@"vmware-svga,vgpu=11,vgamem_mb=256"]];
         }
-        if(isWin7) {
+        if(windowsGuest) {
             [baseArguments addObjectsFromArray:@[
                 @"-smbios",@"type=1,manufacturer=VMware,product=VMware Virtual Platform"]];
         }
@@ -1774,7 +1774,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             environment[@"DXVK_NO_COLOR_STORE_DISCARD"]=@"1";
             environment[@"DXVK_ASYNC_PIPELINES"]=@"1";
             if(!environment[@"DXVK_ASYNC_WAIT_MS"])
-                environment[@"DXVK_ASYNC_WAIT_MS"]=[self.machine.guest isEqual:@"win2022"]?@"150":@"500";
+                environment[@"DXVK_ASYNC_WAIT_MS"]=VIMIsUEFIWindowsGuest(self.machine.guest)?@"150":@"500";
             if(!environment[@"DXVK_CONFIG"])environment[@"DXVK_CONFIG"]=@"dxvk.numCompilerThreads = 3";
         }
         environment[@"VMVGA_SHADER_CACHE"]=@"1";

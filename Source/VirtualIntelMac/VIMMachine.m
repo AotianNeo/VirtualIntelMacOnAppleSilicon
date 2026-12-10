@@ -1,5 +1,6 @@
 #import "VIMLocalization.h"
 #import "VIMGuestFamilies.h"
+#import "VIMCPUBackend.h"
 #import "VIMMachine.h"
 #import "VIMToolPropertyList.h"
 #import "VIMImageSlots.h"
@@ -128,6 +129,7 @@ static BOOL SettingsValid(NSDictionary *c) {
     if(c[@"DisplayRefreshRate"]&&![@[@"auto",@"60",@"75",@"90",@"120",@"144"] containsObject:c[@"DisplayRefreshRate"]])return NO;
     if(c[@"DiskFormat"]&&![@[@"raw",@"qcow2"] containsObject:c[@"DiskFormat"]])return NO;
     if(c[@"DiskBus"]&&![@[@"virtio",@"virtio-blk",@"ahci",@"ide"] containsObject:c[@"DiskBus"]])return NO;
+    if(c[@"NetworkAdapter"]&&![@[@"e1000",@"e1000e",@"virtio-net-pci",@"rtl8139"] containsObject:c[@"NetworkAdapter"]])return NO;
     if(c[@"WindowsGPU"]&&![@[@"vmware-svga",@"svga",@"qxl",@"vga"] containsObject:c[@"WindowsGPU"]])return NO;
     if(c[@"FirmwareSource"]&&![@[@"application",@"package",@"seabios",@"ovmf",@"uefi"] containsObject:c[@"FirmwareSource"]])return NO;
     if(c[@"UEFIFirmware"]&&(![c[@"UEFIFirmware"] isKindOfClass:NSString.class]||([c[@"UEFIFirmware"] length]&&[c[@"UEFIFirmware"] length]>1024)))return NO;
@@ -139,7 +141,7 @@ static NSSet *BaseEditableSettingKeys(void) {
     static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus"]];return keys;
+    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus"]];return keys;
 }
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
@@ -1108,6 +1110,92 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     if (!Save(c, [stage URLByAppendingPathComponent:@"Machine.plist"], error) ||
         !Save(@{@"Phase":@"complete", @"Source":disk.path}, [stage URLByAppendingPathComponent:@"State/Import.plist"], error) ||
         !PublishPreparedPackage(stage,destination,error)) return nil;
+    return [self loadURL:destination error:error];
+}
++ (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(NSURL *)installerISO
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error {
+    if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {
+        Fail(error,@"Choose a supported Windows version, a valid name, and a disk size from 20 to 2048 GB.");return nil;
+    }
+    NSFileManager *fm=NSFileManager.defaultManager;
+    library=[VIMLibraryLocation machinesURLForLibrary:library];
+    if(![fm createDirectoryAtURL:library withIntermediateDirectories:YES attributes:nil error:error])return nil;
+    NSNumber *regular=nil;
+    if(!qemuImage.isFileURL||![qemuImage.URLByResolvingSymlinksInPath getResourceValue:&regular forKey:NSURLIsRegularFileKey error:error]||!regular.boolValue) {
+        Fail(error,@"The qemu-img disk tool is missing from the application runtime.");return nil;
+    }
+    if(installerISO) {
+        NSNumber *isoRegular=nil;
+        if(!installerISO.isFileURL||![installerISO.URLByResolvingSymlinksInPath getResourceValue:&isoRegular forKey:NSURLIsRegularFileKey error:error]||!isoRegular.boolValue) {
+            Fail(error,@"The selected Windows ISO image could not be found.");return nil;
+        }
+    }
+    NSString *identifier=NSUUID.UUID.UUIDString;
+    NSURL *stage=[library URLByAppendingPathComponent:[NSString stringWithFormat:@".%@.creating",identifier]];
+    NSURL *destination=NewPackageURL(library,name);
+    if(![fm createDirectoryAtURL:stage withIntermediateDirectories:NO attributes:nil error:error])return nil;
+    BOOL ok=YES;
+    for(NSString *folder in @[@"Disks",@"State",@"Logs"])
+        if(!(ok=[fm createDirectoryAtURL:[stage URLByAppendingPathComponent:folder] withIntermediateDirectories:NO attributes:nil error:error]))break;
+    NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
+    if(ok) {
+        ok=Run(qemuImage,@[@"create",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
+               [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
+    }
+    if(!ok){[fm removeItemAtURL:stage error:nil];return nil;}
+#if defined(__arm64__)
+    BOOL appleSilicon=YES;
+#else
+    BOOL appleSilicon=NO;
+#endif
+    BOOL uefi=VIMIsUEFIWindowsGuest(guest);
+    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:4,VIMMaximumProcessorCount(nil,appleSilicon)));
+    NSUInteger clampedMemory=MAX((NSUInteger)1024,MIN(memoryMiB?:4096,VIMMaximumMemoryMiB(nil,appleSilicon)));
+    NSMutableArray<NSDictionary *> *defaultShares=[NSMutableArray array];
+    NSString *downloadsPath=[NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+    BOOL downloadsIsDir=NO;
+    if([fm fileExistsAtPath:downloadsPath isDirectory:&downloadsIsDir]&&downloadsIsDir) {
+        [defaultShares addObject:@{@"Name":@"Downloads",@"Path":downloadsPath,@"ReadOnly":@YES}];
+    }
+    NSMutableDictionary *base=[@{
+        @"FormatVersion":@1,
+        @"Identifier":identifier,
+        @"Guest":guest,
+        @"CPUCount":@(clampedCores),
+        @"MemoryMiB":@(clampedMemory),
+        @"Disk":@"Disks/System.qcow2",
+        @"DiskFormat":@"qcow2",
+        @"DiskBus":@"ahci",
+        @"DiskGiB":@(diskGiB),
+        @"FirmwareSource":uefi?@"ovmf":@"seabios",
+        @"NetworkAdapter":uefi?@"e1000e":@"e1000",
+        @"WindowsGPU":@"vmware-svga",
+        @"InstallState":@"installed",
+        @"DisplayMode":@"retina",
+        @"RetinaEnabled":@YES,
+        @"DynamicResolutionEnabled":@YES,
+        @"DisplayRefreshRate":@"auto",
+        @"AudioEnabled":@YES,
+        @"NetworkConnected":@YES,
+        @"SharedFoldersEnabled":@YES,
+        @"ClipboardSyncEnabled":@YES,
+        @"AutoFitEnabled":@YES,
+        @"SharedFolders":defaultShares,
+    } mutableCopy];
+    if(installerISO.path.length)base[@"OpticalMedia"]=installerISO.URLByResolvingSymlinksInPath.path;
+    NSMutableDictionary *configuration=[VIMNetworkConfigurationWithDefaults(base,library,destination) mutableCopy];
+    if(!configuration) {
+        [fm removeItemAtURL:stage error:nil];
+        Fail(error,@"No local connection ports are available. Close unused virtual machines or network services, then try again.");
+        return nil;
+    }
+    if(!Save(configuration,[stage URLByAppendingPathComponent:@"Machine.plist"],error)) {
+        [fm removeItemAtURL:stage error:nil];return nil;
+    }
+    if(!PublishPreparedPackage(stage,destination,error)) {
+        [fm removeItemAtURL:stage error:nil];return nil;
+    }
     return [self loadURL:destination error:error];
 }
 + (instancetype)createGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB

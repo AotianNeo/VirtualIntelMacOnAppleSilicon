@@ -5,7 +5,7 @@ NS_INLINE BOOL VIMGuestUsesOpenGLDesktop(NSString *guest) {
     return [@[@"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",@"elcapitan",@"sierra",@"highsierra"] containsObject:guest?:@""];
 }
 NS_INLINE NSString *VIMOperatingSystemName(NSString *guest) {
-    if([@[@"win2022",@"win7",@"vista"] containsObject:guest?:@""])return @"Windows";
+    if([@[@"win2022",@"win11",@"win10",@"win7",@"vista"] containsObject:guest?:@""])return @"Windows";
     if([@[@"tiger",@"leopard",@"snowleopard",@"lion"] containsObject:guest?:@""])return @"Mac OS X";
     if([@[@"mountainlion",@"mavericks",@"yosemite",@"elcapitan"] containsObject:guest?:@""])return @"OS X";
     return @"macOS";
