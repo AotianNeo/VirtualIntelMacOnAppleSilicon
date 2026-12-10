@@ -10916,14 +10916,7 @@ static bool vmsvga3d_legacy_scanout_ready(
     return false;
 }
 
-/* VMVGA_ZERO_COPY=1: full-screen, unscaled DWM blits are presented straight
- * to the DXVK window (GPU StretchRect + Present), shown as a click-through
- * overlay over QEMU's window.  No GPU->CPU readback, no CPU copy.  Anything
- * else falls back to the readback path and hides the overlay. */
-void *sdl2_vmvga_primary_window(void);
-#ifndef __APPLE__
-SDL_Renderer *sdl2_vmvga_primary_renderer(void);
-#endif
+/* Headless Metal/IOSurface zero-copy presenter (no AppKit/SDL overlay window). */
 
 static bool vmsvga3d_blit_full_enabled(void)
 {
@@ -11171,68 +11164,13 @@ static bool vmsvga3d_metal_tilediff_try(struct vmsvga_state_s *s,
     return false;
 #endif
 }
-static void vmsvga_zero_copy_hide(struct vmsvga_state_s *s)
-{
-    if (vmsvga_zero_copy_visible && s != NULL && s->dxvk != NULL) {
-        void *window = vmsvga3d_dxvk_zero_copy_window(s->dxvk);
-
-        if (window != NULL) {
-            vmsvga_overlay_hide(window);
-        }
-    }
-    vmsvga_zero_copy_visible = false;
-}
 static bool vmsvga3d_zero_copy_try(struct vmsvga_state_s *s,
                                    VMSVGA3DSurface *surface,
                                    const SVGA3dCmdBlitSurfaceToScreen *body,
                                    uint32_t clip_count)
 {
-    static int enabled = -1;
-    VMSVGA3DD3D9TransferSurface info;
-    VMSVGA3DD3D9Rect rect;
-    uint32_t w = s->screen_width;
-    uint32_t h = s->screen_height;
-    void *window;
-
-    if (enabled < 0) {
-        enabled = g_strcmp0(getenv("VMVGA_ZERO_COPY"), "1") == 0;
-        if (enabled) {
-            fprintf(stderr, "VMVGA-ZERO-COPY enabled\n");
-        }
-    }
-    (void)clip_count;
-    if (!enabled || surface == NULL || surface->dxvk_surface == NULL ||
-        surface->mip_count == 0 || w == 0 || h == 0 ||
-        body->srcRect.left != 0 || body->srcRect.top != 0 ||
-        body->srcRect.right != (int32_t)w || body->srcRect.bottom != (int32_t)h ||
-        body->destRect.left != 0 || body->destRect.top != 0 ||
-        body->destRect.right != (int32_t)w || body->destRect.bottom != (int32_t)h ||
-        surface->mips[0].size.width != w || surface->mips[0].size.height != h ||
-        !vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) ||
-        !info.resident ||
-        vmsvga3d_dxvk_surface_authoritative_backend(
-            surface->dxvk_surface, false) != VMSVGA3D_DXVK_BACKEND_D3D9) {
-        vmsvga_zero_copy_hide(s);
-        return false;
-    }
-    rect.left = 0;
-    rect.top = 0;
-    rect.right = (int32_t)w;
-    rect.bottom = (int32_t)h;
-    if (!vmsvga3d_dxvk_d3d9_zero_copy_present(s->dxvk, surface->dxvk_surface,
-                                              0, &rect)) {
-        vmsvga_zero_copy_hide(s);
-        return false;
-    }
-    window = vmsvga3d_dxvk_zero_copy_window(s->dxvk);
-    vmsvga_overlay_set_source_size((int)w, (int)h);
-    if (window != NULL) {
-        /* Re-fit every frame: follows window moves/resizes and keeps the
-         * Metal drawable at the window's pixel size (cheap, main queue). */
-        vmsvga_overlay_show(window, sdl2_vmvga_primary_window());
-        vmsvga_zero_copy_visible = true;
-    }
-    return true;
+    (void)s; (void)surface; (void)body; (void)clip_count;
+    return false;
 }
 
 /* VMVGA_ASYNC_BLIT=1: full-screen, unscaled legacy BLIT_SURFACE_TO_SCREEN

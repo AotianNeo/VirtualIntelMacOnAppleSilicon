@@ -23,6 +23,7 @@
 #include "qemu/cutils.h"
 #include "trace.h"
 #include "ui/console.h"
+#include "ui/vim-host-bridge.h"
 #include "ui/dbus-display.h"
 #include "ui/qemu-spice.h"
 #ifdef CONFIG_PNG
@@ -319,13 +320,6 @@ static bool ppm_save(int fd, pixman_image_t *image, Error **errp)
     return true;
 }
 
-static QemuScreendumpSyncSurfaceFn qemu_screendump_sync_surface_cb;
-
-void qemu_screendump_set_sync_surface_cb(QemuScreendumpSyncSurfaceFn cb)
-{
-    qemu_screendump_sync_surface_cb = cb;
-}
-
 /* Safety: coroutine-only, concurrent-coroutine safe, main thread only */
 void coroutine_fn
 qmp_screendump(const char *filename, const char *device,
@@ -369,9 +363,7 @@ qmp_screendump(const char *filename, const char *device,
         object_unref(con);
         return;
     }
-    if (qemu_screendump_sync_surface_cb) {
-        qemu_screendump_sync_surface_cb(surface);
-    }
+    qemu_screendump_sync_surface(surface);
     image = pixman_image_ref(surface->image);
     object_unref(con);
 

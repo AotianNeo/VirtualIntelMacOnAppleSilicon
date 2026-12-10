@@ -34,16 +34,10 @@ extern const VMStateDescription vmstate_cbinfo;
  * enum QemuClipboardType
  *
  * @QEMU_CLIPBOARD_TYPE_TEXT: text/plain; charset=utf-8
- * @QEMU_CLIPBOARD_TYPE_IMAGE_PNG: image/png
- * @QEMU_CLIPBOARD_TYPE_IMAGE_TIFF: image/tiff
- * @QEMU_CLIPBOARD_TYPE_IMAGE_BMP: image/bmp (SPICE CF_DIB payload)
  * @QEMU_CLIPBOARD_TYPE__COUNT: type count.
  */
 enum QemuClipboardType {
     QEMU_CLIPBOARD_TYPE_TEXT,
-    QEMU_CLIPBOARD_TYPE_IMAGE_PNG,
-    QEMU_CLIPBOARD_TYPE_IMAGE_TIFF,
-    QEMU_CLIPBOARD_TYPE_IMAGE_BMP,
     QEMU_CLIPBOARD_TYPE__COUNT,
 };
 

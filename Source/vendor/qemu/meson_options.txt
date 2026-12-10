@@ -83,6 +83,10 @@ option('hvf', type: 'feature', value: 'auto',
        description: 'HVF acceleration support')
 option('hvdbt_engine', type: 'string', value: '',
        description: 'ARM hybrid x86 engine package with a built release library')
+option('vmport_ext', type: 'feature', value: 'auto',
+       description: 'External AppKit VMPort RPC/Tools bridge')
+option('vmsvga3d', type: 'feature', value: 'auto',
+       description: 'Enhanced VMware SVGA3D GPU device (MoltenVK/DXVK)')
 option('nitro', type: 'feature', value: 'auto',
        description: 'Nitro acceleration support')
 option('nvmm', type: 'feature', value: 'auto',

@@ -32,7 +32,6 @@ struct sdl2_console {
     DisplaySurface *surface;
     DisplayOptions *opts;
     SDL_Texture *texture;
-    int texture_scale_mode;     /* 0 unset, else SDL_ScaleMode + 1 */
     SDL_Window *real_window;
     SDL_Renderer *real_renderer;
     int idx;
@@ -41,31 +40,12 @@ struct sdl2_console {
     int hidden;
     int opengl;
     int updates;
-    bool in_refresh;
-    bool surface_switch_pending;
-    bool window_resize_pending;
-    bool redraw_pending;
-    uint64_t iosurf_presented_seq;
     int idle_counter;
     int ignore_hotkeys;
     bool gui_keysym;
     SDL_GLContext winctx;
     QKbdState *kbd;
     bool has_dmabuf;
-    QEMUTimer *resize_timer;
-    uint32_t pending_resize_w;
-    uint32_t pending_resize_h;
-    uint32_t last_sent_resize_w;
-    uint32_t last_sent_resize_h;
-    int programmatic_resize_w;
-    int programmatic_resize_h;
-    int64_t programmatic_resize_until_ms;
-    bool user_resized;
-    bool caption_pending;
-    bool mouse_warp_pending;
-    bool pending_mouse_on;
-    int pending_mouse_x;
-    int pending_mouse_y;
 #ifdef CONFIG_OPENGL
     QemuGLShader *gls;
     egl_fb guest_fb;
@@ -86,13 +66,6 @@ void sdl2_release_modifiers(struct sdl2_console *scon);
 
 void sdl2_2d_update(DisplayChangeListener *dcl,
                     int x, int y, int w, int h);
-typedef bool (*Sdl2IosurfaceHasNewFn)(uint64_t presented_seq);
-typedef bool (*Sdl2IosurfacePresentFn)(void *renderer,
-                                       int surface_w, int surface_h,
-                                       int scale_filter_mode,
-                                       uint64_t *presented_seq);
-void sdl2_2d_set_iosurface_hooks(Sdl2IosurfaceHasNewFn has_new_fn,
-                                 Sdl2IosurfacePresentFn present_fn);
 void sdl2_2d_switch(DisplayChangeListener *dcl,
                     DisplaySurface *new_surface);
 void sdl2_2d_refresh(DisplayChangeListener *dcl);
@@ -130,10 +103,5 @@ void sdl2_gl_release_dmabuf(DisplayChangeListener *dcl,
                             QemuDmaBuf *dmabuf);
 bool sdl2_gl_has_dmabuf(DisplayChangeListener *dcl);
 void sdl2_gl_console_init(struct sdl2_console *scon);
-
-/* sdl2-clipboard.c */
-void sdl2_clipboard_init(void);
-void sdl2_clipboard_handle_update(void);
-void sdl2_clipboard_poll(bool force);
 
 #endif /* SDL2_H */

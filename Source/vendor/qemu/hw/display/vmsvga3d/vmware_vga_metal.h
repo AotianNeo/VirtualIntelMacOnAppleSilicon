@@ -1,6 +1,7 @@
 #ifndef HW_DISPLAY_VMWARE_VGA_METAL_H
 #define HW_DISPLAY_VMWARE_VGA_METAL_H
 
+#include <mach/port.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -37,9 +38,9 @@ bool vmsvga_metal_gpu_copy_vk_images(uint64_t src_vk_image, void *src_vk_queue,
                                      uint32_t array_layers);
 
 /*
- * True zero-copy IOSurface presentation (no child NSWindow).
+ * True zero-copy IOSurface presentation (headless 4-slot IOSurface ring).
  * Submits an async GPU blit from MoltenVK's MTLTexture (for vk_image) onto
- * MoltenVK's own MTLCommandQueue into a triple-buffered IOSurfaceRef pool.
+ * MoltenVK's own MTLCommandQueue into a 4-slot IOSurfaceRef pool.
  */
 bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
                                      uint32_t width, uint32_t height,
@@ -51,19 +52,7 @@ bool vmsvga_metal_zc_is_active(void);
 bool vmsvga_metal_zc_has_new_frame(uint64_t last_presented_seq);
 
 /*
- * Present the latest completed IOSurfaceRef directly inside QEMU's single
- * SDL2 window renderer (supports both SDL_RENDER_DRIVER=opengl via
- * CGLTexImageIOSurface2D and SDL_RENDER_DRIVER=metal via SDL3
- * CVPixelBufferCreateWithIOSurface).
- * force_filter: 0=auto (nearest on integer scale, linear otherwise),
- *               1=nearest, 2=linear.
- * Returns true if the frame was presented via IOSurface zero-copy.
- */
-bool vmsvga_metal_zc_present_sdl(void *sdl_renderer, int surf_w, int surf_h,
-                                 int force_filter, uint64_t *presented_seq);
-
-/*
- * Native Metal frontend (ui/cocoa.m CAMetalLayer) zero-copy acquisition API.
+ * In-process Metal texture acquisition API.
  * On success, *out_mtl_tex receives a retained, reader-pinned id<MTLTexture>
  * backed by the latest completed IOSurfaceRef.  Caller must release it via
  * vmsvga_metal_zc_release_mtl_texture() once GPU sampling has completed.
@@ -73,6 +62,18 @@ bool vmsvga_metal_zc_acquire_mtl_texture(int expected_w, int expected_h,
                                          void **out_mtl_tex, uint32_t *out_w,
                                          uint32_t *out_h, uint64_t *out_seq);
 void vmsvga_metal_zc_release_mtl_texture(void *mtl_tex);
+
+/*
+ * Out-of-process AppKit IOSurface slot acquisition + one-time Mach port export
+ * (used by ui/vim-display.c -> APPLE_GFX_APP_IOSURFACE_SLOT).
+ */
+bool vmsvga_metal_zc_acquire_slot(int *out_slot, uint32_t *out_w, uint32_t *out_h,
+                                  uint32_t *out_gen, uint64_t *out_seq);
+void vmsvga_metal_zc_release_slot(int slot, uint32_t gen);
+mach_port_t vmsvga_metal_zc_export_slot_mach_port(int slot, uint32_t *out_w,
+                                                  uint32_t *out_h,
+                                                  uint32_t *out_gen);
+
 void vmsvga_metal_zc_record_present(uint64_t elapsed_us);
 void vmsvga_metal_zc_set_notify_cb(VMSVGAMetalNotifyFn cb);
 

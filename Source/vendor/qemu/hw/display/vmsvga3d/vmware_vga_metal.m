@@ -5,8 +5,8 @@
  * Compiled with Objective-C Manual Retain-Release (MRC) to match QEMU's build.
  */
 
-#define GL_SILENCE_DEPRECATION 1
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -16,13 +16,10 @@
 #include <string.h>
 #include <time.h>
 
-#import <Cocoa/Cocoa.h>
+#import <Foundation/Foundation.h>
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
-#import <OpenGL/OpenGL.h>
-#import <OpenGL/gl.h>
-#include <SDL.h>
 
 #include "vmware_vga_metal.h"
 
@@ -454,20 +451,6 @@ static uint64_t g_zc_ready_seq;
 static bool g_zc_active;
 static VMSVGAMetalNotifyFn g_zc_notify_cb;
 
-/* Main-thread SDL OpenGL / Metal texture caches for zero-copy IOSurfaces. */
-typedef struct {
-    IOSurfaceID surface_id;
-    uint32_t width;
-    uint32_t height;
-    GLuint gl_tex;
-    CGLContextObj cgl_ctx;
-    SDL_Texture *metal_sdl_tex;
-    SDL_Renderer *metal_sdl_ren;
-} VMSVGASdlIoCacheEntry;
-
-static VMSVGASdlIoCacheEntry g_sdl_io_cache[VMSVGA_METAL_RING_SLOTS];
-static uint32_t g_sdl_io_cache_cursor;
-
 static void vmsvga_zc_release_slot_locked(VMSVGAIoSlot *slot)
 {
     if (slot->pending_cb != nil) {
@@ -507,7 +490,9 @@ static bool vmsvga_zc_ensure_pool_locked(id<MTLDevice> dev, uint32_t width,
         return true;
     }
 
-    g_zc_generation++;
+    if (((uint32_t)++g_zc_generation) == 0u) {
+        g_zc_generation++;
+    }
     g_zc_ready_slot = -1;
     g_zc_ready_submit_seq = 0;
     g_zc_next_slot = 0;
@@ -932,7 +917,9 @@ void vmsvga_metal_zc_deactivate(void)
     VMSVGAMetalNotifyFn notify = NULL;
     pthread_mutex_lock(&g_zc_lock);
     bool was_active = g_zc_active;
-    g_zc_generation++;
+    if (((uint32_t)++g_zc_generation) == 0u) {
+        g_zc_generation++;
+    }
     g_zc_ready_slot = -1;
     g_zc_ready_submit_seq = 0;
     g_zc_active = false;
@@ -1037,312 +1024,80 @@ bool vmsvga_metal_zc_has_new_frame(uint64_t last_presented_seq)
     return has_new;
 }
 
-static bool vmsvga_metal_zc_want_nearest(SDL_Renderer *ren, int sw, int sh,
-                                         int force_filter)
+bool vmsvga_metal_zc_acquire_slot(int *out_slot, uint32_t *out_w,
+                                  uint32_t *out_h, uint32_t *out_gen,
+                                  uint64_t *out_seq)
 {
-    int ow = 0, oh = 0;
-    if (force_filter == 1) {
-        return true;
-    }
-    if (force_filter == 2) {
-        return false;
-    }
-    if (sw > 0 && sh > 0 && SDL_GetRendererOutputSize(ren, &ow, &oh) == 0) {
-        double kx = (double)ow / (double)sw;
-        double ky = (double)oh / (double)sh;
-        double k = kx < ky ? kx : ky;
-        double r = k >= 1.0 ? k - (double)(int)(k + 0.5) : 1.0;
-        if (r > -0.01 && r < 0.01) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool vmsvga_metal_zc_present_opengl(SDL_Renderer *ren,
-                                           IOSurfaceRef surf,
-                                           IOSurfaceID surf_id,
-                                           uint32_t w, uint32_t h,
-                                           bool nearest)
-{
-    SDL_RenderClear(ren);
-    SDL_RenderFlush(ren);
-
-    CGLContextObj cgl = CGLGetCurrentContext();
-    if (cgl == NULL) {
-        return false;
-    }
-
-    VMSVGASdlIoCacheEntry *entry = NULL;
-    for (uint32_t i = 0; i < VMSVGA_METAL_RING_SLOTS; i++) {
-        if (g_sdl_io_cache[i].surface_id == surf_id &&
-            g_sdl_io_cache[i].width == w &&
-            g_sdl_io_cache[i].height == h &&
-            g_sdl_io_cache[i].cgl_ctx == cgl &&
-            g_sdl_io_cache[i].gl_tex != 0) {
-            entry = &g_sdl_io_cache[i];
-            break;
-        }
-    }
-    if (entry == NULL) {
-        entry = &g_sdl_io_cache[g_sdl_io_cache_cursor % VMSVGA_METAL_RING_SLOTS];
-        g_sdl_io_cache_cursor++;
-        if (entry->gl_tex != 0 && entry->cgl_ctx == cgl) {
-            glDeleteTextures(1, &entry->gl_tex);
-        }
-        entry->gl_tex = 0;
-        if (entry->metal_sdl_tex != NULL) {
-            SDL_DestroyTexture(entry->metal_sdl_tex);
-            entry->metal_sdl_tex = NULL;
-            entry->metal_sdl_ren = NULL;
-        }
-        glGenTextures(1, &entry->gl_tex);
-        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, entry->gl_tex);
-        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_S,
-                        GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_T,
-                        GL_CLAMP_TO_EDGE);
-        CGLError err = CGLTexImageIOSurface2D(
-            cgl, GL_TEXTURE_RECTANGLE_ARB, GL_RGBA, (GLsizei)w, (GLsizei)h,
-            GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, surf, 0);
-        if (err != kCGLNoError) {
-            glDeleteTextures(1, &entry->gl_tex);
-            entry->gl_tex = 0;
-            entry->surface_id = 0;
-            return false;
-        }
-        entry->surface_id = surf_id;
-        entry->width = w;
-        entry->height = h;
-        entry->cgl_ctx = cgl;
-    }
-
-    int out_w = 0, out_h = 0;
-    SDL_Rect vp = { 0, 0, 0, 0 };
-    float sx = 1.0f, sy = 1.0f;
-    if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) != 0 ||
-        out_w <= 0 || out_h <= 0) {
-        return false;
-    }
-    SDL_RenderGetViewport(ren, &vp);
-    SDL_RenderGetScale(ren, &sx, &sy);
-    int vx = (int)(vp.x * sx + 0.5f);
-    int vy = (int)(vp.y * sy + 0.5f);
-    int vw = (int)(vp.w * sx + 0.5f);
-    int vh = (int)(vp.h * sy + 0.5f);
-    if (vw <= 0 || vh <= 0) {
-        vx = 0;
-        vy = 0;
-        vw = out_w;
-        vh = out_h;
-    }
-
-    GLint filt = nearest ? GL_NEAREST : GL_LINEAR;
-
-    glPushAttrib(GL_ENABLE_BIT | GL_TEXTURE_BIT | GL_VIEWPORT_BIT |
-                 GL_COLOR_BUFFER_BIT | GL_TRANSFORM_BIT);
-    glMatrixMode(GL_PROJECTION);
-    glPushMatrix();
-    glLoadIdentity();
-    glOrtho(0.0, 1.0, 1.0, 0.0, -1.0, 1.0);
-    glMatrixMode(GL_MODELVIEW);
-    glPushMatrix();
-    glLoadIdentity();
-    glViewport(vx, out_h - (vy + vh), vw, vh);
-    glDisable(GL_BLEND);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_TEXTURE_2D);
-    glEnable(GL_TEXTURE_RECTANGLE_ARB);
-    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, entry->gl_tex);
-    glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, filt);
-    glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, filt);
-    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-    glBegin(GL_QUADS);
-    glTexCoord2f(0.0f, 0.0f);         glVertex2f(0.0f, 0.0f);
-    glTexCoord2f((float)w, 0.0f);     glVertex2f(1.0f, 0.0f);
-    glTexCoord2f((float)w, (float)h); glVertex2f(1.0f, 1.0f);
-    glTexCoord2f(0.0f, (float)h);     glVertex2f(0.0f, 1.0f);
-    glEnd();
-    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, 0);
-    glPopMatrix();
-    glMatrixMode(GL_PROJECTION);
-    glPopMatrix();
-    glMatrixMode(GL_MODELVIEW);
-    glPopAttrib();
-
-    SDL_RenderPresent(ren);
-    return true;
-}
-
-static bool vmsvga_metal_zc_present_metal_sdl(SDL_Renderer *ren,
-                                              IOSurfaceRef surf,
-                                              IOSurfaceID surf_id,
-                                              uint32_t w, uint32_t h,
-                                              bool nearest)
-{
-    typedef uint32_t SDL3PropsID;
-    static void *sdl3;
-    static SDL3PropsID (*pCreateProps)(void);
-    static void (*pDestroyProps)(SDL3PropsID);
-    static bool (*pSetPtr)(SDL3PropsID, const char *, void *);
-    static bool (*pSetNum)(SDL3PropsID, const char *, int64_t);
-    static SDL_Texture *(*pCreateTexProps)(SDL_Renderer *, SDL3PropsID);
-    static SDL3PropsID (*pGetRenProps)(SDL_Renderer *);
-    static bool probed;
-
-    if (!probed) {
-        probed = true;
-        sdl3 = dlopen("/opt/homebrew/opt/sdl3/lib/libSDL3.dylib",
-                      RTLD_NOW | RTLD_NOLOAD);
-        if (!sdl3) {
-            sdl3 = dlopen("/opt/homebrew/lib/libSDL3.0.dylib",
-                          RTLD_NOW | RTLD_NOLOAD);
-        }
-        if (!sdl3) {
-            sdl3 = dlopen("libSDL3.0.dylib", RTLD_NOW | RTLD_NOLOAD);
-        }
-        if (sdl3) {
-            pCreateProps =
-                (SDL3PropsID (*)(void))dlsym(sdl3, "SDL_CreateProperties");
-            pDestroyProps = (void (*)(SDL3PropsID))dlsym(
-                sdl3, "SDL_DestroyProperties");
-            pSetPtr = (bool (*)(SDL3PropsID, const char *, void *))dlsym(
-                sdl3, "SDL_SetPointerProperty");
-            pSetNum = (bool (*)(SDL3PropsID, const char *, int64_t))dlsym(
-                sdl3, "SDL_SetNumberProperty");
-            pCreateTexProps = (SDL_Texture *(*)(SDL_Renderer *, SDL3PropsID))
-                dlsym(sdl3, "SDL_CreateTextureWithProperties");
-            pGetRenProps = (SDL3PropsID (*)(SDL_Renderer *))dlsym(
-                sdl3, "SDL_GetRendererProperties");
-        }
-    }
-
-    if (!pCreateProps || !pDestroyProps || !pSetPtr || !pSetNum ||
-        !pCreateTexProps || !pGetRenProps || pGetRenProps(ren) == 0) {
-        return false;
-    }
-
-    VMSVGASdlIoCacheEntry *entry = NULL;
-    for (uint32_t i = 0; i < VMSVGA_METAL_RING_SLOTS; i++) {
-        if (g_sdl_io_cache[i].surface_id == surf_id &&
-            g_sdl_io_cache[i].width == w &&
-            g_sdl_io_cache[i].height == h &&
-            g_sdl_io_cache[i].metal_sdl_ren == ren &&
-            g_sdl_io_cache[i].metal_sdl_tex != NULL) {
-            entry = &g_sdl_io_cache[i];
-            break;
-        }
-    }
-    if (entry == NULL) {
-        CVPixelBufferRef pb = NULL;
-        if (CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surf, NULL,
-                                             &pb) != kCVReturnSuccess ||
-            pb == NULL) {
-            return false;
-        }
-        SDL3PropsID props = pCreateProps();
-        pSetNum(props, "SDL.texture.create.width", (int64_t)w);
-        pSetNum(props, "SDL.texture.create.height", (int64_t)h);
-        pSetNum(props, "SDL.texture.create.format", SDL_PIXELFORMAT_ARGB8888);
-        pSetPtr(props, "SDL.texture.create.metal.pixelbuffer", pb);
-        SDL_Texture *tex = pCreateTexProps(ren, props);
-        pDestroyProps(props);
-        CVPixelBufferRelease(pb);
-        if (tex == NULL) {
-            return false;
-        }
-        entry = &g_sdl_io_cache[g_sdl_io_cache_cursor % VMSVGA_METAL_RING_SLOTS];
-        g_sdl_io_cache_cursor++;
-        if (entry->metal_sdl_tex != NULL) {
-            SDL_DestroyTexture(entry->metal_sdl_tex);
-        }
-        entry->metal_sdl_tex = tex;
-        entry->metal_sdl_ren = ren;
-        entry->surface_id = surf_id;
-        entry->width = w;
-        entry->height = h;
-        entry->gl_tex = 0;
-        entry->cgl_ctx = NULL;
-    }
-
-    SDL_SetTextureScaleMode(entry->metal_sdl_tex,
-                            nearest ? SDL_ScaleModeNearest
-                                    : SDL_ScaleModeLinear);
-    SDL_RenderClear(ren);
-    if (SDL_RenderCopy(ren, entry->metal_sdl_tex, NULL, NULL) != 0) {
-        return false;
-    }
-    SDL_RenderPresent(ren);
-    return true;
-}
-
-bool vmsvga_metal_zc_present_sdl(void *sdl_renderer, int surf_w, int surf_h,
-                                 int force_filter, uint64_t *presented_seq)
-{
-    SDL_Renderer *ren = (SDL_Renderer *)sdl_renderer;
-    if (ren == NULL || surf_w <= 0 || surf_h <= 0) {
-        return false;
-    }
-
-    IOSurfaceRef surf = NULL;
-    IOSurfaceID surf_id = 0;
-    uint32_t w = 0, h = 0;
-    uint64_t seq = 0;
+    bool ok = false;
 
     pthread_mutex_lock(&g_zc_lock);
     if (g_zc_active && g_zc_ready_slot >= 0) {
         VMSVGAIoSlot *slot = &g_zc_slots[g_zc_ready_slot];
-        if (slot->io_surface != NULL &&
-            (int)slot->width == surf_w && (int)slot->height == surf_h) {
+        if (slot->io_surface != NULL && slot->width > 0 && slot->height > 0) {
             slot->reader_refs++;
-            surf = (IOSurfaceRef)CFRetain(slot->io_surface);
-            surf_id = slot->surface_id;
-            w = slot->width;
-            h = slot->height;
-            seq = g_zc_ready_seq;
+            if (out_slot != NULL) {
+                *out_slot = g_zc_ready_slot;
+            }
+            if (out_w != NULL) {
+                *out_w = slot->width;
+            }
+            if (out_h != NULL) {
+                *out_h = slot->height;
+            }
+            if (out_gen != NULL) {
+                *out_gen = (uint32_t)slot->generation;
+            }
+            if (out_seq != NULL) {
+                *out_seq = g_zc_ready_seq;
+            }
+            ok = true;
         }
     }
     pthread_mutex_unlock(&g_zc_lock);
-
-    if (surf == NULL) {
-        return false;
-    }
-
-    uint64_t t0 = vmsvga_metal_now_us();
-    SDL_RendererInfo info;
-    memset(&info, 0, sizeof(info));
-    bool ok = false;
-    if (SDL_GetRendererInfo(ren, &info) == 0 && info.name != NULL) {
-        bool nearest =
-            vmsvga_metal_zc_want_nearest(ren, surf_w, surf_h, force_filter);
-        if (strcmp(info.name, "opengl") == 0) {
-            ok = vmsvga_metal_zc_present_opengl(ren, surf, surf_id, w, h,
-                                                nearest);
-        } else if (strcmp(info.name, "metal") == 0) {
-            ok = vmsvga_metal_zc_present_metal_sdl(ren, surf, surf_id, w, h,
-                                                   nearest);
-        }
-    }
-    CFRelease(surf);
-    pthread_mutex_lock(&g_zc_lock);
-    for (uint32_t i = 0; i < VMSVGA_METAL_RING_SLOTS; i++) {
-        if (g_zc_slots[i].surface_id == surf_id &&
-            g_zc_slots[i].reader_refs > 0) {
-            g_zc_slots[i].reader_refs--;
-            pthread_cond_broadcast(&g_zc_cond);
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_zc_lock);
-
-    if (ok) {
-        if (presented_seq != NULL) {
-            *presented_seq = seq;
-        }
-        g_stats.zc_presents++;
-        g_stats.zc_present_us += vmsvga_metal_now_us() - t0;
-    }
     return ok;
+}
+
+void vmsvga_metal_zc_release_slot(int slot, uint32_t gen)
+{
+    if (slot < 0 || slot >= (int)VMSVGA_METAL_RING_SLOTS) {
+        return;
+    }
+    pthread_mutex_lock(&g_zc_lock);
+    VMSVGAIoSlot *sl = &g_zc_slots[slot];
+    if ((uint32_t)sl->generation == gen && sl->reader_refs > 0) {
+        sl->reader_refs--;
+        pthread_cond_broadcast(&g_zc_cond);
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+}
+
+mach_port_t vmsvga_metal_zc_export_slot_mach_port(int slot, uint32_t *out_w,
+                                                  uint32_t *out_h,
+                                                  uint32_t *out_gen)
+{
+    mach_port_t port = MACH_PORT_NULL;
+
+    if (slot < 0 || slot >= (int)VMSVGA_METAL_RING_SLOTS) {
+        return MACH_PORT_NULL;
+    }
+    pthread_mutex_lock(&g_zc_lock);
+    VMSVGAIoSlot *sl = &g_zc_slots[slot];
+    if (sl->io_surface != NULL && sl->width > 0 && sl->height > 0) {
+        port = IOSurfaceCreateMachPort(sl->io_surface);
+        if (port != MACH_PORT_NULL) {
+            if (out_w != NULL) {
+                *out_w = sl->width;
+            }
+            if (out_h != NULL) {
+                *out_h = sl->height;
+            }
+            if (out_gen != NULL) {
+                *out_gen = (uint32_t)sl->generation;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+    return port;
 }
 
 bool vmsvga_metal_zc_copy_to_cpu(void *dst_data, uint32_t dst_w,

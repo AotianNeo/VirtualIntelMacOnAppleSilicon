@@ -285,8 +285,7 @@ void qemu_console_register_listener(QemuConsole *con,
                                     const DisplayChangeListenerOps *ops);
 void qemu_console_listener_set_refresh(DisplayChangeListener *dcl,
                                        uint64_t interval);
-void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl,
-                                          uint64_t interval_ns);
+void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl, uint64_t ns);
 void qemu_console_unregister_listener(DisplayChangeListener *dcl);
 
 bool qemu_console_ui_info_supported(const QemuConsole *con);
@@ -468,95 +467,10 @@ void vnc_cleanup(void);
 int udmabuf_fd(void);
 #endif
 
-/* Optional qemu-vdagent bridge (file drag-and-drop & dynamic monitor resize). */
-typedef struct QemuVDAgentOps {
-    int (*send_file)(const char *path);
-    int (*set_monitors_config)(uint32_t width, uint32_t height);
-    bool (*monitors_config_supported)(void);
-} QemuVDAgentOps;
-
-void qemu_vdagent_register_ops(const QemuVDAgentOps *ops);
-int qemu_vdagent_send_file(const char *path);
-int qemu_vdagent_set_monitors_config(uint32_t width, uint32_t height);
-bool qemu_vdagent_monitors_config_supported(void);
-
 /* util.c */
 bool qemu_console_fill_device_address(QemuConsole *con,
                                       char *device_address,
                                       size_t size,
                                       Error **errp);
-
-/* Optional host GPU zero-copy surface sync callback for QMP screendump. */
-typedef void (*QemuScreendumpSyncSurfaceFn)(DisplaySurface *surface);
-void qemu_screendump_set_sync_surface_cb(QemuScreendumpSyncSurfaceFn cb);
-
-/* Optional host Metal IOSurface zero-copy bridge (vmware_vga_metal <-> Cocoa). */
-typedef void (*QemuMetalZcNotifyFn)(void);
-
-typedef struct QemuMetalZcOps {
-    bool (*is_active)(void);
-    bool (*has_new_frame)(uint64_t last_presented_seq);
-    bool (*acquire_mtl_texture)(int expected_w, int expected_h,
-                                void **out_mtl_tex, uint32_t *out_w,
-                                uint32_t *out_h, uint64_t *out_seq);
-    void (*release_mtl_texture)(void *mtl_tex);
-    void (*record_present)(uint64_t elapsed_us);
-    void (*set_notify_cb)(QemuMetalZcNotifyFn cb);
-} QemuMetalZcOps;
-
-void qemu_metal_zc_register_ops(const QemuMetalZcOps *ops);
-void qemu_metal_zc_set_frontend_ready(bool ready);
-bool qemu_metal_zc_frontend_ready(void);
-bool qemu_metal_zc_is_active(void);
-bool qemu_metal_zc_has_new_frame(uint64_t last_presented_seq);
-bool qemu_metal_zc_acquire_mtl_texture(int expected_w, int expected_h,
-                                       void **out_mtl_tex, uint32_t *out_w,
-                                       uint32_t *out_h, uint64_t *out_seq);
-void qemu_metal_zc_release_mtl_texture(void *mtl_tex);
-void qemu_metal_zc_record_present(uint64_t elapsed_us);
-void qemu_metal_zc_set_notify_cb(QemuMetalZcNotifyFn cb);
-
-/* Optional host physical display VBlank (CVDisplayLink) -> guest VSync IRQ bridge. */
-typedef void (*QemuHostVsyncCb)(void *opaque);
-typedef void (*QemuHostVsyncArmFn)(bool armed);
-typedef void (*QemuHostVsyncRefreshCb)(void *opaque, uint32_t new_hz,
-                                       uint32_t old_hz, bool immediate);
-
-void qemu_host_vsync_register_consumer(QemuHostVsyncCb cb, void *opaque);
-void qemu_host_vsync_set_armed(bool armed);
-bool qemu_host_vsync_is_armed(void);
-void qemu_host_vsync_register_source(QemuHostVsyncArmFn arm_fn);
-bool qemu_host_vsync_has_source(void);
-void qemu_host_vsync_notify(void);
-void qemu_host_vsync_set_source_hz(uint32_t hz);
-uint32_t qemu_host_vsync_get_source_hz(void);
-void qemu_host_vsync_register_refresh_consumer(QemuHostVsyncRefreshCb cb,
-                                               void *opaque);
-void qemu_host_vsync_notify_refresh_change(uint32_t new_hz, uint32_t old_hz,
-                                           bool immediate);
-
-/* Host window focus & Metal zero-copy visibility state (Cocoa <-> devices). */
-typedef void (*QemuHostFocusCb)(void *opaque, bool focused);
-typedef void (*QemuHostVisibilityCb)(void *opaque, bool visible, bool focused);
-typedef void (*QemuHostVsyncInputCb)(void *opaque);
-
-void qemu_host_focus_set(bool focused);
-bool qemu_host_focus_is_active(void);
-void qemu_host_focus_register_cb(QemuHostFocusCb cb, void *opaque);
-
-void qemu_metal_zc_set_visible(bool visible);
-bool qemu_metal_zc_is_visible(void);
-
-void qemu_host_visibility_register_consumer(QemuHostVisibilityCb cb,
-                                            void *opaque);
-void qemu_host_vsync_register_input_consumer(QemuHostVsyncInputCb cb,
-                                             void *opaque);
-void qemu_host_vsync_note_input(void);
-
-/* Guest compute activity signal (HVDBT vCPU threads <-> Cocoa power policy). */
-typedef void (*QemuGuestComputeCb)(bool active, void *opaque);
-void qemu_guest_compute_register_cb(QemuGuestComputeCb cb, void *opaque);
-void qemu_guest_compute_set_active(bool active);
-bool qemu_guest_compute_is_active(void);
 
 #endif

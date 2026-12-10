@@ -3,10 +3,7 @@
 #include "chardev/char.h"
 #include "qemu/buffer.h"
 #include "qemu/error-report.h"
-#include "qemu/main-loop.h"
 #include "qemu/option.h"
-#include "qemu/queue.h"
-#include "qemu/timer.h"
 #include "qemu/units.h"
 #include "qom/compat-properties.h"
 #include "hw/core/qdev.h"
@@ -24,25 +21,8 @@
 #include "spice/vd_agent.h"
 
 #define VDAGENT_BUFFER_LIMIT (1 * MiB)
-#define VDAGENT_CLIPBOARD_BUFFER_LIMIT (32 * MiB)
-#define VDAGENT_MAX_RECV_MSG_SIZE (64 * MiB)
-#define VDAGENT_FILE_XFER_CHUNK_SIZE (32 * KiB)
-#define VDAGENT_FILE_XFER_HIGHWATER  (256 * KiB)
-#define VDAGENT_FILE_XFER_BURST      4
 #define VDAGENT_MOUSE_DEFAULT true
 #define VDAGENT_CLIPBOARD_DEFAULT false
-
-typedef struct VDAgentFileXferTask {
-    uint32_t id;
-    int fd;
-    char *basename;
-    uint64_t total_size;
-    uint64_t sent_bytes;
-    bool start_sent;
-    bool can_send;
-    bool eof_sent;
-    QTAILQ_ENTRY(VDAgentFileXferTask) next;
-} VDAgentFileXferTask;
 
 struct VDAgentChardev {
     Chardev parent;
@@ -78,31 +58,8 @@ struct VDAgentChardev {
     QemuClipboardPeer cbpeer;
     uint32_t last_serial[QEMU_CLIPBOARD_SELECTION__COUNT];
     uint32_t cbpending[QEMU_CLIPBOARD_SELECTION__COUNT];
-
-    /* file transfer (host -> guest drag-and-drop) */
-    uint32_t xfer_next_id;
-    QTAILQ_HEAD(, VDAgentFileXferTask) xfer_tasks;
-    QEMUBH *xfer_bh;
-
-    /* monitors config (dynamic guest resolution) */
-    uint32_t last_mon_w;
-    uint32_t last_mon_h;
-    uint32_t pending_mon_req_w;
-    uint32_t pending_mon_req_h;
-    uint32_t last_sent_mon_w;
-    uint32_t last_sent_mon_h;
-    uint32_t mon_before_w;
-    uint32_t mon_before_h;
-    uint32_t mon_tried_mask;
-    uint8_t mon_fallback_attempts;
-    QEMUTimer *mon_verify_timer;
-
-    QLIST_ENTRY(VDAgentChardev) list_next;
 };
 typedef struct VDAgentChardev VDAgentChardev;
-
-static QLIST_HEAD(, VDAgentChardev) vdagent_list =
-    QLIST_HEAD_INITIALIZER(vdagent_list);
 
 #define TYPE_CHARDEV_QEMU_VDAGENT "chardev-qemu-vdagent"
 
@@ -191,7 +148,7 @@ static void vdagent_send_buf(VDAgentChardev *vd)
     }
 }
 
-static bool vdagent_send_msg(VDAgentChardev *vd, VDAgentMessage *msg)
+static void vdagent_send_msg(VDAgentChardev *vd, VDAgentMessage *msg)
 {
     uint8_t *msgbuf = (void *)msg;
     uint32_t msgsize = sizeof(VDAgentMessage) + msg->size;
@@ -202,13 +159,9 @@ static bool vdagent_send_msg(VDAgentChardev *vd, VDAgentMessage *msg)
 
     msg->protocol = VD_AGENT_PROTOCOL;
 
-    uint32_t limit = (msg->type == VD_AGENT_CLIPBOARD)
-                         ? VDAGENT_CLIPBOARD_BUFFER_LIMIT
-                         : VDAGENT_BUFFER_LIMIT;
-
-    if (vd->outbuf->len + msgsize > limit) {
+    if (vd->outbuf->len + msgsize > VDAGENT_BUFFER_LIMIT) {
         error_report("buffer full, dropping message");
-        return false;
+        return;
     }
 
     while (msgoff < msgsize) {
@@ -222,7 +175,6 @@ static bool vdagent_send_msg(VDAgentChardev *vd, VDAgentMessage *msg)
         msgoff += chunk.size;
     }
     vdagent_send_buf(vd);
-    return true;
 }
 
 static void vdagent_send_caps(VDAgentChardev *vd, bool request)
@@ -235,15 +187,12 @@ static void vdagent_send_caps(VDAgentChardev *vd, bool request)
     msg->type = VD_AGENT_ANNOUNCE_CAPABILITIES;
     msg->size = sizeof(VDAgentAnnounceCapabilities) + sizeof(uint32_t);
     if (vd->mouse) {
-        caps->caps[0] |= (1u << VD_AGENT_CAP_MOUSE_STATE);
+        caps->caps[0] |= (1 << VD_AGENT_CAP_MOUSE_STATE);
     }
-    caps->caps[0] |= (1u << VD_AGENT_CAP_MONITORS_CONFIG);
-    caps->caps[0] |= (1u << VD_AGENT_CAP_MONITORS_CONFIG_POSITION);
-    caps->caps[0] |= (1u << VD_AGENT_CAP_REPLY);
     if (vd->clipboard) {
-        caps->caps[0] |= (1u << VD_AGENT_CAP_CLIPBOARD_BY_DEMAND);
-        caps->caps[0] |= (1u << VD_AGENT_CAP_CLIPBOARD_SELECTION);
-        caps->caps[0] |= (1u << VD_AGENT_CAP_CLIPBOARD_GRAB_SERIAL);
+        caps->caps[0] |= (1 << VD_AGENT_CAP_CLIPBOARD_BY_DEMAND);
+        caps->caps[0] |= (1 << VD_AGENT_CAP_CLIPBOARD_SELECTION);
+        caps->caps[0] |= (1 << VD_AGENT_CAP_CLIPBOARD_GRAB_SERIAL);
     }
 
     caps->request = request;
@@ -366,34 +315,8 @@ static uint32_t type_qemu_to_vdagent(enum QemuClipboardType type)
     switch (type) {
     case QEMU_CLIPBOARD_TYPE_TEXT:
         return VD_AGENT_CLIPBOARD_UTF8_TEXT;
-    case QEMU_CLIPBOARD_TYPE_IMAGE_PNG:
-        return VD_AGENT_CLIPBOARD_IMAGE_PNG;
-    case QEMU_CLIPBOARD_TYPE_IMAGE_TIFF:
-        return VD_AGENT_CLIPBOARD_IMAGE_TIFF;
-    case QEMU_CLIPBOARD_TYPE_IMAGE_BMP:
-        return VD_AGENT_CLIPBOARD_IMAGE_BMP;
     default:
         return VD_AGENT_CLIPBOARD_NONE;
-    }
-}
-
-static bool type_vdagent_to_qemu(uint32_t vd_type, QemuClipboardType *out)
-{
-    switch (vd_type) {
-    case VD_AGENT_CLIPBOARD_UTF8_TEXT:
-        *out = QEMU_CLIPBOARD_TYPE_TEXT;
-        return true;
-    case VD_AGENT_CLIPBOARD_IMAGE_PNG:
-        *out = QEMU_CLIPBOARD_TYPE_IMAGE_PNG;
-        return true;
-    case VD_AGENT_CLIPBOARD_IMAGE_TIFF:
-        *out = QEMU_CLIPBOARD_TYPE_IMAGE_TIFF;
-        return true;
-    case VD_AGENT_CLIPBOARD_IMAGE_BMP:
-        *out = QEMU_CLIPBOARD_TYPE_IMAGE_BMP;
-        return true;
-    default:
-        return false;
     }
 }
 
@@ -481,10 +404,8 @@ static void vdagent_send_clipboard_data(VDAgentChardev *vd,
     data++;
     msg->size += sizeof(uint32_t);
 
-    if (info->types[type].size > 0 && info->types[type].data != NULL) {
-        memcpy(data, info->types[type].data, info->types[type].size);
-        msg->size += info->types[type].size;
-    }
+    memcpy(data, info->types[type].data, info->types[type].size);
+    msg->size += info->types[type].size;
 
     msg->type = VD_AGENT_CLIPBOARD;
     vdagent_send_msg(vd, msg);
@@ -618,11 +539,13 @@ static void vdagent_clipboard_recv_grab(VDAgentChardev *vd, uint8_t s, uint32_t 
         return;
     }
     while (size >= sizeof(uint32_t)) {
-        uint32_t vd_type = *(uint32_t *)data;
-        QemuClipboardType qtype;
-        trace_vdagent_cb_grab_type(GET_NAME(type_name, vd_type));
-        if (type_vdagent_to_qemu(vd_type, &qtype)) {
-            info->types[qtype].available = true;
+        trace_vdagent_cb_grab_type(GET_NAME(type_name, *(uint32_t *)data));
+        switch (*(uint32_t *)data) {
+        case VD_AGENT_CLIPBOARD_UTF8_TEXT:
+            info->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
+            break;
+        default:
+            break;
         }
         data += sizeof(uint32_t);
         size -= sizeof(uint32_t);
@@ -638,7 +561,11 @@ static void vdagent_clipboard_recv_request(VDAgentChardev *vd, uint8_t s, uint32
     if (size < sizeof(uint32_t)) {
         return;
     }
-    if (!type_vdagent_to_qemu(*(uint32_t *)data, &type)) {
+    switch (*(uint32_t *)data) {
+    case VD_AGENT_CLIPBOARD_UTF8_TEXT:
+        type = QEMU_CLIPBOARD_TYPE_TEXT;
+        break;
+    default:
         return;
     }
 
@@ -658,24 +585,15 @@ static void vdagent_clipboard_recv_request(VDAgentChardev *vd, uint8_t s, uint32
 static void vdagent_clipboard_recv_data(VDAgentChardev *vd, uint8_t s, uint32_t size, void *data)
 {
     QemuClipboardType type;
-    uint32_t raw_type;
 
     if (size < sizeof(uint32_t)) {
         return;
     }
-    raw_type = *(uint32_t *)data;
-    if (raw_type == VD_AGENT_CLIPBOARD_NONE) {
-        if (qemu_clipboard_peer_owns(&vd->cbpeer, s)) {
-            QemuClipboardInfo *info = qemu_clipboard_info(s);
-            for (int t = 0; info && t < QEMU_CLIPBOARD_TYPE__COUNT; t++) {
-                if (info->types[t].requested && !info->types[t].data) {
-                    qemu_clipboard_set_data(&vd->cbpeer, info, t, 0, NULL, true);
-                }
-            }
-        }
-        return;
-    }
-    if (!type_vdagent_to_qemu(raw_type, &type)) {
+    switch (*(uint32_t *)data) {
+    case VD_AGENT_CLIPBOARD_UTF8_TEXT:
+        type = QEMU_CLIPBOARD_TYPE_TEXT;
+        break;
+    default:
         return;
     }
     data += 4;
@@ -723,666 +641,6 @@ static void vdagent_chr_recv_clipboard(VDAgentChardev *vd, VDAgentMessage *msg)
         g_assert_not_reached();
     }
 }
-
-/* ------------------------------------------------------------------ */
-/* file transfer (host -> guest drag-and-drop)                        */
-
-static const char *xfer_status_name(uint32_t status)
-{
-    switch (status) {
-    case VD_AGENT_FILE_XFER_STATUS_CAN_SEND_DATA:
-        return "can-send-data";
-    case VD_AGENT_FILE_XFER_STATUS_CANCELLED:
-        return "cancelled";
-    case VD_AGENT_FILE_XFER_STATUS_ERROR:
-        return "error";
-    case VD_AGENT_FILE_XFER_STATUS_SUCCESS:
-        return "success";
-    case VD_AGENT_FILE_XFER_STATUS_NOT_ENOUGH_SPACE:
-        return "not-enough-space";
-    case VD_AGENT_FILE_XFER_STATUS_SESSION_LOCKED:
-        return "session-locked";
-    case VD_AGENT_FILE_XFER_STATUS_VDAGENT_NOT_CONNECTED:
-        return "vdagent-not-connected";
-    case VD_AGENT_FILE_XFER_STATUS_DISABLED:
-        return "disabled";
-    default:
-        return "unknown";
-    }
-}
-
-static char *vdagent_sanitize_filename(const char *path)
-{
-    g_autofree char *raw_base = g_path_get_basename(path);
-    g_autofree char *norm = NULL;
-    char *out;
-
-    if (!raw_base || !raw_base[0] ||
-        strcmp(raw_base, ".") == 0 || strcmp(raw_base, "..") == 0 ||
-        strcmp(raw_base, "/") == 0) {
-        return NULL;
-    }
-
-    if (g_utf8_validate(raw_base, -1, NULL)) {
-        /* macOS APFS/HFS+ paths may be NFD; normalize to NFC for Windows. */
-        norm = g_utf8_normalize(raw_base, -1, G_NORMALIZE_NFC);
-    }
-
-    out = g_strdup(norm ? norm : raw_base);
-    for (char *p = out; *p; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c < 0x20 || c == '\\' || c == '/' || c == ':' ||
-            c == '*' || c == '?' || c == '"' || c == '<' ||
-            c == '>' || c == '|') {
-            *p = '_';
-        }
-    }
-    return out;
-}
-
-static VDAgentFileXferTask *vdagent_xfer_find(VDAgentChardev *vd, uint32_t id)
-{
-    VDAgentFileXferTask *task;
-
-    QTAILQ_FOREACH(task, &vd->xfer_tasks, next) {
-        if (task->id == id) {
-            return task;
-        }
-    }
-    return NULL;
-}
-
-static void vdagent_xfer_task_free(VDAgentChardev *vd,
-                                   VDAgentFileXferTask *task)
-{
-    QTAILQ_REMOVE(&vd->xfer_tasks, task, next);
-    if (task->fd >= 0) {
-        close(task->fd);
-        task->fd = -1;
-    }
-    g_free(task->basename);
-    g_free(task);
-}
-
-static void vdagent_xfer_cancel_all(VDAgentChardev *vd)
-{
-    VDAgentFileXferTask *task, *tmp;
-
-    if (vd->xfer_bh) {
-        qemu_bh_cancel(vd->xfer_bh);
-    }
-    QTAILQ_FOREACH_SAFE(task, &vd->xfer_tasks, next, tmp) {
-        vdagent_xfer_task_free(vd, task);
-    }
-}
-
-static void vdagent_xfer_send_status(VDAgentChardev *vd, uint32_t id,
-                                     uint32_t result)
-{
-    g_autofree VDAgentMessage *msg =
-        g_malloc0(sizeof(VDAgentMessage) + sizeof(VDAgentFileXferStatusMessage));
-    VDAgentFileXferStatusMessage st = {
-        .id = id,
-        .result = result,
-    };
-
-    msg->type = VD_AGENT_FILE_XFER_STATUS;
-    msg->size = sizeof(st);
-    memcpy(msg->data, &st, sizeof(st));
-    (void)vdagent_send_msg(vd, msg);
-}
-
-static bool vdagent_xfer_send_start(VDAgentChardev *vd,
-                                    VDAgentFileXferTask *task)
-{
-    g_autofree char *meta = g_strdup_printf(
-        "[vdagent-file-xfer]\nname=%s\nsize=%" PRIu64 "\n",
-        task->basename, task->total_size);
-    size_t meta_len = strlen(meta) + 1; /* include NUL for vdagent-win */
-    size_t payload = sizeof(VDAgentFileXferStartMessage) + meta_len;
-    g_autofree VDAgentMessage *msg = g_malloc0(sizeof(VDAgentMessage) + payload);
-    VDAgentFileXferStartMessage hdr = {
-        .id = task->id,
-    };
-
-    if (vd->outbuf->len + sizeof(VDAgentMessage) + payload >
-        VDAGENT_BUFFER_LIMIT) {
-        return false;
-    }
-
-    msg->type = VD_AGENT_FILE_XFER_START;
-    msg->size = (uint32_t)payload;
-    memcpy(msg->data, &hdr, sizeof(hdr));
-    memcpy(msg->data + sizeof(hdr), meta, meta_len);
-
-    if (!vdagent_send_msg(vd, msg)) {
-        return false;
-    }
-    task->start_sent = true;
-    return true;
-}
-
-static void vdagent_xfer_pump(VDAgentChardev *vd)
-{
-    VDAgentFileXferTask *task, *tmp;
-    int chunks_sent = 0;
-    bool more_work = false;
-
-    if (!vd->connected) {
-        return;
-    }
-
-    /* 1. Flush any pending FILE_XFER_START control messages first. */
-    QTAILQ_FOREACH(task, &vd->xfer_tasks, next) {
-        if (!task->start_sent) {
-            if (vd->outbuf->len >= VDAGENT_FILE_XFER_HIGHWATER) {
-                return;
-            }
-            if (!vdagent_xfer_send_start(vd, task)) {
-                return;
-            }
-        }
-    }
-
-    /* 2. Stream data chunks with bounded burst and outbuf backpressure. */
-    QTAILQ_FOREACH_SAFE(task, &vd->xfer_tasks, next, tmp) {
-        if (!task->start_sent || !task->can_send || task->eof_sent) {
-            continue;
-        }
-        while (chunks_sent < VDAGENT_FILE_XFER_BURST &&
-               vd->outbuf->len < VDAGENT_FILE_XFER_HIGHWATER) {
-            if (task->total_size == 0) {
-                g_autofree VDAgentMessage *msg =
-                    g_malloc0(sizeof(VDAgentMessage) +
-                              sizeof(VDAgentFileXferDataMessage));
-                VDAgentFileXferDataMessage hdr = {
-                    .id = task->id,
-                    .size = 0,
-                };
-                msg->type = VD_AGENT_FILE_XFER_DATA;
-                msg->size = sizeof(hdr);
-                memcpy(msg->data, &hdr, sizeof(hdr));
-                if (!vdagent_send_msg(vd, msg)) {
-                    return;
-                }
-                task->eof_sent = true;
-                chunks_sent++;
-                break;
-            }
-
-            uint64_t rem = task->total_size - task->sent_bytes;
-            if (rem == 0) {
-                task->eof_sent = true;
-                break;
-            }
-
-            size_t want = (size_t)MIN(rem, (uint64_t)VDAGENT_FILE_XFER_CHUNK_SIZE);
-            size_t payload = sizeof(VDAgentFileXferDataMessage) + want;
-            g_autofree VDAgentMessage *msg =
-                g_malloc(sizeof(VDAgentMessage) + payload);
-            ssize_t n;
-
-            do {
-                n = pread(task->fd,
-                          msg->data + sizeof(VDAgentFileXferDataMessage),
-                          want, (off_t)task->sent_bytes);
-            } while (n < 0 && errno == EINTR);
-
-            if (n < 0) {
-                warn_report("vdagent: read failed for '%s': %s",
-                            task->basename, strerror(errno));
-                vdagent_xfer_send_status(vd, task->id,
-                                         VD_AGENT_FILE_XFER_STATUS_ERROR);
-                vdagent_xfer_task_free(vd, task);
-                task = NULL;
-                break;
-            }
-            if (n == 0) {
-                warn_report("vdagent: unexpected EOF for '%s' "
-                            "(sent %" PRIu64 "/%" PRIu64 ")",
-                            task->basename, task->sent_bytes,
-                            task->total_size);
-                vdagent_xfer_send_status(vd, task->id,
-                                         VD_AGENT_FILE_XFER_STATUS_CANCELLED);
-                vdagent_xfer_task_free(vd, task);
-                task = NULL;
-                break;
-            }
-
-            memset(msg, 0, sizeof(VDAgentMessage));
-            msg->type = VD_AGENT_FILE_XFER_DATA;
-            msg->size = (uint32_t)(sizeof(VDAgentFileXferDataMessage) +
-                                   (size_t)n);
-            {
-                VDAgentFileXferDataMessage hdr = {
-                    .id = task->id,
-                    .size = (uint64_t)n,
-                };
-                memcpy(msg->data, &hdr, sizeof(hdr));
-            }
-            if (!vdagent_send_msg(vd, msg)) {
-                return;
-            }
-            task->sent_bytes += (uint64_t)n;
-            chunks_sent++;
-            if (task->sent_bytes >= task->total_size) {
-                task->eof_sent = true;
-                break;
-            }
-        }
-        if (task && task->can_send && !task->eof_sent) {
-            more_work = true;
-        }
-        if (chunks_sent >= VDAGENT_FILE_XFER_BURST ||
-            vd->outbuf->len >= VDAGENT_FILE_XFER_HIGHWATER) {
-            break;
-        }
-    }
-
-    if (more_work && vd->outbuf->len < VDAGENT_FILE_XFER_HIGHWATER &&
-        vd->xfer_bh) {
-        qemu_bh_schedule(vd->xfer_bh);
-    }
-}
-
-static void vdagent_xfer_bh(void *opaque)
-{
-    VDAgentChardev *vd = opaque;
-
-    vdagent_xfer_pump(vd);
-}
-
-static void vdagent_chr_recv_file_xfer_status(VDAgentChardev *vd,
-                                              VDAgentMessage *msg)
-{
-    VDAgentFileXferStatusMessage st;
-    VDAgentFileXferTask *task;
-
-    if (msg->size < sizeof(st)) {
-        return;
-    }
-    memcpy(&st, msg->data, sizeof(st));
-
-    task = vdagent_xfer_find(vd, st.id);
-    if (!task) {
-        return;
-    }
-
-    switch (st.result) {
-    case VD_AGENT_FILE_XFER_STATUS_CAN_SEND_DATA:
-        task->can_send = true;
-        vdagent_xfer_pump(vd);
-        break;
-    case VD_AGENT_FILE_XFER_STATUS_SUCCESS:
-        info_report("vdagent: transferred '%s' (%" PRIu64 " bytes) to guest",
-                    task->basename, task->total_size);
-        vdagent_xfer_task_free(vd, task);
-        vdagent_xfer_pump(vd);
-        break;
-    case VD_AGENT_FILE_XFER_STATUS_NOT_ENOUGH_SPACE:
-        if (msg->size >= sizeof(st) + sizeof(VDAgentFileXferStatusNotEnoughSpace)) {
-            VDAgentFileXferStatusNotEnoughSpace nes;
-            memcpy(&nes, msg->data + sizeof(st), sizeof(nes));
-            warn_report("vdagent: file transfer '%s' failed: not enough space "
-                        "(need %" PRIu64 ", free %" PRIu64 ")",
-                        task->basename, task->total_size,
-                        (uint64_t)nes.disk_free_space);
-        } else {
-            warn_report("vdagent: file transfer '%s' failed: not enough space",
-                        task->basename);
-        }
-        vdagent_xfer_task_free(vd, task);
-        vdagent_xfer_pump(vd);
-        break;
-    default:
-        warn_report("vdagent: file transfer '%s' ended with status %s (%u)",
-                    task->basename, xfer_status_name(st.result), st.result);
-        vdagent_xfer_task_free(vd, task);
-        vdagent_xfer_pump(vd);
-        break;
-    }
-}
-
-static VDAgentChardev *vdagent_find_connected(void)
-{
-    VDAgentChardev *vd;
-
-    QLIST_FOREACH(vd, &vdagent_list, list_next) {
-        if (vd->connected) {
-            return vd;
-        }
-    }
-    return NULL;
-}
-
-static int vdagent_send_file_impl(const char *path)
-{
-    VDAgentChardev *vd;
-    struct stat st;
-    int fd;
-    char *basename;
-    VDAgentFileXferTask *task;
-    uint32_t id;
-
-    if (!path || !path[0]) {
-        return -EINVAL;
-    }
-
-    vd = vdagent_find_connected();
-    if (!vd) {
-        warn_report("vdagent: guest agent not connected; cannot send '%s'",
-                    path);
-        return -ENOTCONN;
-    }
-    if (vd->caps & (1u << VD_AGENT_CAP_FILE_XFER_DISABLED)) {
-        warn_report("vdagent: file transfer disabled by guest agent");
-        return -EPERM;
-    }
-
-    fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        int err = errno;
-        warn_report("vdagent: cannot open '%s': %s", path, strerror(err));
-        return -err;
-    }
-    if (fstat(fd, &st) < 0) {
-        int err = errno;
-        close(fd);
-        warn_report("vdagent: fstat failed for '%s': %s", path, strerror(err));
-        return -err;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        close(fd);
-        warn_report("vdagent: skipping non-regular file '%s'", path);
-        return S_ISDIR(st.st_mode) ? -EISDIR : -EINVAL;
-    }
-
-    basename = vdagent_sanitize_filename(path);
-    if (!basename) {
-        close(fd);
-        warn_report("vdagent: invalid filename '%s'", path);
-        return -EINVAL;
-    }
-
-    id = ++vd->xfer_next_id;
-    if (id == 0) {
-        id = ++vd->xfer_next_id;
-    }
-
-    task = g_new0(VDAgentFileXferTask, 1);
-    task->id = id;
-    task->fd = fd;
-    task->basename = basename;
-    task->total_size = (uint64_t)st.st_size;
-    QTAILQ_INSERT_TAIL(&vd->xfer_tasks, task, next);
-
-    vdagent_xfer_pump(vd);
-    return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* monitors config (dynamic guest display resolution)                 */
-
-static bool have_monitors_config(VDAgentChardev *vd)
-{
-    return vd && vd->connected &&
-           (vd->caps & (1u << VD_AGENT_CAP_MONITORS_CONFIG));
-}
-
-static bool vdagent_monitors_config_supported_impl(void)
-{
-    return have_monitors_config(vdagent_find_connected());
-}
-
-/*
- * Standard modes enumerated by non-QXL Windows display drivers (such as
- * VMware SVGA vm3dmp.sys). When vdagent-win rejects an arbitrary window size
- * via VD_AGENT_REPLY(VD_AGENT_ERROR) because custom_display_escape only works
- * on QXL, we fall back to the closest standard mode so dynamic window resize
- * still works seamlessly with zero extra guest software.
- */
-static const struct {
-    uint32_t w;
-    uint32_t h;
-} vdagent_std_modes[] = {
-    {  640,  480 },
-    {  800,  600 },
-    { 1024,  768 },
-    { 1152,  864 },
-    { 1280,  768 },
-    { 1280,  800 },
-    { 1280, 1024 },
-    { 1366,  768 },
-    { 1440,  900 },
-    { 1600,  900 },
-    { 1600, 1200 },
-    { 1680, 1050 },
-    { 1920, 1080 },
-    { 1920, 1200 },
-    { 2560, 1440 },
-    { 2560, 1600 },
-    { 3840, 2160 },
-};
-
-static bool vdagent_is_std_mode(uint32_t w, uint32_t h)
-{
-    for (size_t i = 0; i < ARRAY_SIZE(vdagent_std_modes); i++) {
-        if (vdagent_std_modes[i].w == w && vdagent_std_modes[i].h == h) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static int vdagent_send_monitors_config_raw(VDAgentChardev *vd,
-                                            uint32_t width, uint32_t height)
-{
-    size_t payload = sizeof(VDAgentMonitorsConfig) + sizeof(VDAgentMonConfig);
-    g_autofree VDAgentMessage *msg = NULL;
-    VDAgentMonitorsConfig cfg;
-    VDAgentMonConfig mon;
-
-    if (!have_monitors_config(vd)) {
-        return -ENOTSUP;
-    }
-    if (width == 0 || height == 0) {
-        return -EINVAL;
-    }
-
-    msg = g_malloc0(sizeof(VDAgentMessage) + payload);
-    msg->type = VD_AGENT_MONITORS_CONFIG;
-    msg->size = (uint32_t)payload;
-
-    cfg.num_of_monitors = 1;
-    cfg.flags = (vd->caps & (1u << VD_AGENT_CAP_MONITORS_CONFIG_POSITION))
-                ? VD_AGENT_CONFIG_MONITORS_FLAG_USE_POS : 0;
-
-    mon.height = height;
-    mon.width  = width;
-    mon.depth  = 32;
-    mon.x      = 0;
-    mon.y      = 0;
-
-    memcpy(msg->data, &cfg, sizeof(cfg));
-    memcpy(msg->data + sizeof(cfg), &mon, sizeof(mon));
-
-    if (!vdagent_send_msg(vd, msg)) {
-        return -EAGAIN;
-    }
-    vd->last_sent_mon_w = width;
-    vd->last_sent_mon_h = height;
-    return 0;
-}
-
-static int vdagent_pick_fallback_mode(VDAgentChardev *vd,
-                                      uint32_t req_w, uint32_t req_h)
-{
-    int best = -1;
-    double best_err = 1e9;
-    double req_aspect = (double)req_w / (double)req_h;
-
-    for (size_t i = 0; i < ARRAY_SIZE(vdagent_std_modes); i++) {
-        uint32_t mw = vdagent_std_modes[i].w;
-        uint32_t mh = vdagent_std_modes[i].h;
-        double rw, rh, aspect, err;
-
-        if (vd->mon_tried_mask & (1u << i)) {
-            continue;
-        }
-        if (mw == req_w && mh == req_h) {
-            continue;
-        }
-        rw = (double)mw / (double)req_w;
-        rh = (double)mh / (double)req_h;
-        aspect = (double)mw / (double)mh;
-        err = (rw > 1.0 ? rw - 1.0 : 1.0 - rw) +
-              (rh > 1.0 ? rh - 1.0 : 1.0 - rh) +
-              0.5 * (aspect > req_aspect ? aspect - req_aspect
-                                         : req_aspect - aspect);
-        if (err < best_err) {
-            best_err = err;
-            best = (int)i;
-        }
-    }
-    return best;
-}
-
-static void vdagent_try_fallback_mode(VDAgentChardev *vd, bool check_surface)
-{
-    QemuConsole *con = qemu_console_lookup_by_index(0);
-    uint32_t cur_w = con ? (uint32_t)qemu_console_get_width(con, 0) : 0;
-    uint32_t cur_h = con ? (uint32_t)qemu_console_get_height(con, 0) : 0;
-
-    if (!vd->connected || vd->pending_mon_req_w == 0 ||
-        vd->pending_mon_req_h == 0) {
-        return;
-    }
-
-    if (check_surface && cur_w > 0 && cur_h > 0) {
-        /* Guest switched (either exact match or via VMware Tools). */
-        if ((cur_w == vd->last_sent_mon_w && cur_h == vd->last_sent_mon_h) ||
-            (vd->mon_before_w > 0 &&
-             (cur_w != vd->mon_before_w || cur_h != vd->mon_before_h))) {
-            vd->mon_fallback_attempts = 0;
-            vd->pending_mon_req_w = 0;
-            vd->pending_mon_req_h = 0;
-            return;
-        }
-    }
-
-    if (vd->mon_fallback_attempts < 2) {
-        int idx = vdagent_pick_fallback_mode(vd, vd->pending_mon_req_w,
-                                             vd->pending_mon_req_h);
-        if (idx >= 0) {
-            uint32_t mw = vdagent_std_modes[idx].w;
-            uint32_t mh = vdagent_std_modes[idx].h;
-            vd->mon_tried_mask |= (1u << idx);
-            vd->mon_fallback_attempts++;
-            if (cur_w == mw && cur_h == mh) {
-                /* Already displaying the closest standard mode. */
-                vd->mon_fallback_attempts = 0;
-                vd->pending_mon_req_w = 0;
-                vd->pending_mon_req_h = 0;
-                return;
-            }
-            if (vdagent_send_monitors_config_raw(vd, mw, mh) == 0) {
-                return;
-            }
-        }
-    }
-
-    vd->last_mon_w = 0;
-    vd->last_mon_h = 0;
-    vd->pending_mon_req_w = 0;
-    vd->pending_mon_req_h = 0;
-}
-
-static void vdagent_mon_verify_cb(void *opaque)
-{
-    VDAgentChardev *vd = opaque;
-
-    vdagent_try_fallback_mode(vd, true);
-}
-
-static int vdagent_set_monitors_config_impl(uint32_t width, uint32_t height)
-{
-    VDAgentChardev *vd = vdagent_find_connected();
-    QemuConsole *con;
-    int ret;
-
-    if (!have_monitors_config(vd)) {
-        return -ENOTSUP;
-    }
-    if (width == 0 || height == 0) {
-        return -EINVAL;
-    }
-    if (vd->last_mon_w == width && vd->last_mon_h == height) {
-        return 0;
-    }
-
-    if (vd->mon_verify_timer) {
-        timer_del(vd->mon_verify_timer);
-    }
-    con = qemu_console_lookup_by_index(0);
-    vd->mon_before_w = con ? (uint32_t)qemu_console_get_width(con, 0) : 0;
-    vd->mon_before_h = con ? (uint32_t)qemu_console_get_height(con, 0) : 0;
-    vd->pending_mon_req_w = width;
-    vd->pending_mon_req_h = height;
-    vd->mon_tried_mask = 0;
-    vd->mon_fallback_attempts = 0;
-
-    ret = vdagent_send_monitors_config_raw(vd, width, height);
-    if (ret == 0) {
-        vd->last_mon_w = width;
-        vd->last_mon_h = height;
-    }
-    return ret;
-}
-
-static void vdagent_chr_recv_reply(VDAgentChardev *vd, VDAgentMessage *msg)
-{
-    VDAgentReply reply;
-
-    if (msg->size < sizeof(reply)) {
-        return;
-    }
-    memcpy(&reply, msg->data, sizeof(reply));
-    if (reply.type != VD_AGENT_MONITORS_CONFIG) {
-        return;
-    }
-    if (reply.error != VD_AGENT_SUCCESS) {
-        if (vd->mon_verify_timer) {
-            timer_del(vd->mon_verify_timer);
-        }
-        vdagent_try_fallback_mode(vd, false);
-        return;
-    }
-
-    /*
-     * vdagent-win replies VD_AGENT_SUCCESS immediately even when set_displays()
-     * fails with "No suitable mode found" on non-QXL adapters (e.g. vm3dmp.sys),
-     * while an accepted WDDM mode switch completes asynchronously (~1-2s).
-     * For non-standard requested sizes, verify after 500ms and snap once to the
-     * closest standard mode; for standard modes (or after sending a fallback),
-     * wait 2500ms so we never clobber an in-flight WDDM mode switch.
-     */
-    if (vd->mon_verify_timer && vd->pending_mon_req_w > 0 &&
-        vd->pending_mon_req_h > 0) {
-        int64_t delay_ms = 500;
-        if (vd->mon_fallback_attempts > 0 ||
-            vdagent_is_std_mode(vd->last_sent_mon_w, vd->last_sent_mon_h)) {
-            delay_ms = 2500;
-        }
-        timer_mod(vd->mon_verify_timer,
-                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + delay_ms);
-    }
-}
-
-static const QemuVDAgentOps vdagent_ui_ops = {
-    .send_file = vdagent_send_file_impl,
-    .set_monitors_config = vdagent_set_monitors_config_impl,
-    .monitors_config_supported = vdagent_monitors_config_supported_impl,
-};
 
 /* ------------------------------------------------------------------ */
 /* chardev backend                                                    */
@@ -1487,12 +745,6 @@ static void vdagent_chr_recv_msg(VDAgentChardev *vd, VDAgentMessage *msg)
             vdagent_chr_recv_clipboard(vd, msg);
         }
         break;
-    case VD_AGENT_FILE_XFER_STATUS:
-        vdagent_chr_recv_file_xfer_status(vd, msg);
-        break;
-    case VD_AGENT_REPLY:
-        vdagent_chr_recv_reply(vd, msg);
-        break;
     default:
         break;
     }
@@ -1522,10 +774,6 @@ static void vdagent_chr_recv_chunk(VDAgentChardev *vd)
     }
 
     if (!vd->xsize) {
-        if (msg->size > VDAGENT_MAX_RECV_MSG_SIZE - sizeof(*msg)) {
-            error_report("%s: message too large: %u", __func__, msg->size);
-            return;
-        }
         vd->xsize = msg->size + sizeof(*msg);
         vd->xbuf = g_malloc0(vd->xsize);
     }
@@ -1604,10 +852,6 @@ static void vdagent_chr_accept_input(Chardev *chr)
     VDAgentChardev *vd = QEMU_VDAGENT_CHARDEV(chr);
 
     vdagent_send_buf(vd);
-    if (vd->connected && !QTAILQ_EMPTY(&vd->xfer_tasks) &&
-        vd->outbuf->len < VDAGENT_FILE_XFER_HIGHWATER && vd->xfer_bh) {
-        qemu_bh_schedule(vd->xfer_bh);
-    }
 }
 
 static void vdagent_disconnect(VDAgentChardev *vd)
@@ -1615,20 +859,6 @@ static void vdagent_disconnect(VDAgentChardev *vd)
     trace_vdagent_disconnect();
 
     vd->connected = false;
-    vdagent_xfer_cancel_all(vd);
-    if (vd->mon_verify_timer) {
-        timer_del(vd->mon_verify_timer);
-    }
-    vd->last_mon_w = 0;
-    vd->last_mon_h = 0;
-    vd->pending_mon_req_w = 0;
-    vd->pending_mon_req_h = 0;
-    vd->last_sent_mon_w = 0;
-    vd->last_sent_mon_h = 0;
-    vd->mon_before_w = 0;
-    vd->mon_before_h = 0;
-    vd->mon_tried_mask = 0;
-    vd->mon_fallback_attempts = 0;
     g_byte_array_set_size(vd->outbuf, 0);
     vdagent_reset_bufs(vd);
     vd->caps = 0;
@@ -1846,11 +1076,6 @@ static void vdagent_chr_instance_init(Object *obj)
     VDAgentChardev *vd = QEMU_VDAGENT_CHARDEV(obj);
 
     vd->outbuf = g_byte_array_new();
-    QTAILQ_INIT(&vd->xfer_tasks);
-    vd->xfer_bh = qemu_bh_new(vdagent_xfer_bh, vd);
-    vd->mon_verify_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
-                                        vdagent_mon_verify_cb, vd);
-    QLIST_INSERT_HEAD(&vdagent_list, vd, list_next);
     vmstate_register_any(NULL, &vmstate_vdagent, vd);
 }
 
@@ -1874,10 +1099,7 @@ static void vdagent_chr_fini(Object *obj)
     if (vd->migration_blocked) {
         migrate_del_blocker(&vd->migration_blocker);
     }
-    QLIST_REMOVE(vd, list_next);
     vdagent_disconnect(vd);
-    g_clear_pointer(&vd->mon_verify_timer, timer_free);
-    g_clear_pointer(&vd->xfer_bh, qemu_bh_delete);
     if (vd->mouse_hs) {
         qemu_input_handler_unregister(vd->mouse_hs);
     }
@@ -1897,7 +1119,6 @@ static const TypeInfo vdagent_chr_type_info = {
 static void register_types(void)
 {
     type_register_static(&vdagent_chr_type_info);
-    qemu_vdagent_register_ops(&vdagent_ui_ops);
 }
 
 type_init(register_types);

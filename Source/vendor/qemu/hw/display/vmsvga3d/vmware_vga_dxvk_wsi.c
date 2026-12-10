@@ -1,6 +1,3 @@
-#include "vmware_vga_overlay.h"
-/* Guest resolution of the zero-copy swapchain (0 = not active). */
-static uint32_t vmsvga3d_zc_report_w, vmsvga3d_zc_report_h;
 /*
 
  QEMU VMware Super Video Graphics Array 2 [SVGA-II]
@@ -33,8 +30,8 @@ static uint32_t vmsvga3d_zc_report_w, vmsvga3d_zc_report_h;
 #include "include/vmware_vga_dxvk_wsi.h"
 
 #ifdef __APPLE__
-#include <SDL.h>
-#include <SDL_vulkan.h>
+#include "vmware_vga_overlay.h"
+static uint32_t vmsvga3d_zc_report_w, vmsvga3d_zc_report_h;
 #endif
 
 struct vmsvga3d_dxvk_wsi_s {
@@ -42,13 +39,10 @@ struct vmsvga3d_dxvk_wsi_s {
     uint32_t width;
     uint32_t height;
 #ifdef __APPLE__
-    /* MoltenVK does not implement VK_EXT_headless_surface. By default we back
-     * DXVK's VkSurfaceKHR with a standalone headless CAMetalLayer via
-     * VK_EXT_metal_surface (zero AppKit/SDL dependency, safe under -display
-     * cocoa, -display sdl, and -display none). When VMVGA_ZERO_COPY=1 is set,
-     * a hidden SDL Vulkan window is created for the overlay path instead. */
+    /* MoltenVK does not implement VK_EXT_headless_surface. Back DXVK's
+     * VkSurfaceKHR with a standalone headless CAMetalLayer via
+     * VK_EXT_metal_surface (zero AppKit/NSWindow/SDL dependency). */
     void *metal_layer;
-    SDL_Window *sdl_window;
 #endif
 };
 
@@ -382,9 +376,6 @@ static unsigned int vmsvga3d_dxvk_wsi_users;
 static uint32_t vmsvga3d_dxvk_display_width = VMSVGA3D_DXVK_DEFAULT_WIDTH;
 static uint32_t vmsvga3d_dxvk_display_height = VMSVGA3D_DXVK_DEFAULT_HEIGHT;
 static const char *vmsvga3d_dxvk_wsi_error = "";
-#ifdef __APPLE__
-static SDL_Window *vmsvga3d_dxvk_sdl_vulkan_window;
-#endif
 
 static bool vmsvga3d_dxvk_wsi_valid_window(const VMSVGA3DDxvkWsi *window)
 {
@@ -589,12 +580,6 @@ static int vmsvga3d_dxvk_sdl_vulkan_load_library(const char *path)
 #ifdef __APPLE__
     void *get_proc_addr;
 
-    if (vmsvga3d_dxvk_sdl_vulkan_window != NULL) {
-        /* Zero-copy SDL window mode already preloaded Vulkan via SDL. */
-        (void)path;
-        return 0;
-    }
-
     vmsvga3d_macos_ensure_vk_icd();
     g_mutex_lock(&vmsvga3d_dxvk_wsi_lock);
     if (vmsvga3d_dxvk_wsi_vulkan == NULL) {
@@ -669,24 +654,13 @@ static int vmsvga3d_dxvk_sdl_vulkan_get_instance_extensions(
     void *window, unsigned int *count, const char **names)
 {
 #ifdef __APPLE__
-    VMSVGA3DDxvkWsi *wsi = window;
-    SDL_Window *sdl_window = vmsvga3d_dxvk_wsi_valid_window(wsi)
-        ? wsi->sdl_window : vmsvga3d_dxvk_sdl_vulkan_window;
-
-    if (sdl_window != NULL) {
-        if (!SDL_Vulkan_GetInstanceExtensions(sdl_window, count, names)) {
-            vmsvga3d_dxvk_wsi_set_error(SDL_GetError());
-            return 0;
-        }
-        return 1;
-    }
-
     static const char *extensions[] = {
         VMSVGA3D_DXVK_VK_KHR_SURFACE,
         VMSVGA3D_DXVK_VK_EXT_METAL_SURFACE,
     };
     const unsigned int extension_count = G_N_ELEMENTS(extensions);
 
+    (void)window;
     if (count == NULL) {
         vmsvga3d_dxvk_wsi_set_error("Vulkan extension count is NULL");
         return 0;
@@ -746,15 +720,6 @@ static int vmsvga3d_dxvk_sdl_vulkan_create_surface(
         surface == NULL) {
         vmsvga3d_dxvk_wsi_set_error("invalid Metal/SDL Vulkan surface request");
         return 0;
-    }
-
-    if (wsi->sdl_window != NULL) {
-        if (!SDL_Vulkan_CreateSurface(wsi->sdl_window, (VkInstance)instance,
-                                      (VkSurfaceKHR *)surface)) {
-            vmsvga3d_dxvk_wsi_set_error(SDL_GetError());
-            return 0;
-        }
-        return 1;
     }
 
     if (wsi->metal_layer == NULL) {
@@ -1222,41 +1187,12 @@ VMSVGA3DDxvkWsi *vmsvga3d_dxvk_wsi_create(uint32_t width, uint32_t height,
 
 #ifdef __APPLE__
     vmsvga3d_macos_ensure_vk_icd();
-    if (g_strcmp0(getenv("VMVGA_ZERO_COPY"), "1") == 0) {
-        g_autofree char *loader_path = vmsvga3d_macos_vulkan_loader_path();
-        if ((SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) == 0 &&
-            SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
-            error_setg(errp, "failed to initialize SDL video for DXVK: %s",
-                       SDL_GetError());
-            g_free(wsi);
-            return NULL;
-        }
-        if (SDL_Vulkan_LoadLibrary(loader_path) != 0 &&
-            SDL_Vulkan_LoadLibrary("/opt/homebrew/lib/libvulkan.1.dylib") != 0) {
-            error_setg(errp, "failed to load Vulkan for DXVK SDL surface: %s",
-                       SDL_GetError());
-            g_free(wsi);
-            return NULL;
-        }
-        wsi->sdl_window = SDL_CreateWindow("vmvga-dxvk-surface",
-            SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-            (int)wsi->width, (int)wsi->height,
-            SDL_WINDOW_HIDDEN | SDL_WINDOW_VULKAN);
-        if (wsi->sdl_window == NULL) {
-            error_setg(errp, "failed to create DXVK SDL Vulkan surface window: %s",
-                       SDL_GetError());
-            g_free(wsi);
-            return NULL;
-        }
-        vmsvga3d_dxvk_sdl_vulkan_window = wsi->sdl_window;
-    } else {
-        wsi->metal_layer = vmsvga_metal_layer_create((int)wsi->width,
-                                                     (int)wsi->height);
-        if (wsi->metal_layer == NULL) {
-            error_setg(errp, "failed to create headless CAMetalLayer for DXVK");
-            g_free(wsi);
-            return NULL;
-        }
+    wsi->metal_layer = vmsvga_metal_layer_create((int)wsi->width,
+                                                 (int)wsi->height);
+    if (wsi->metal_layer == NULL) {
+        error_setg(errp, "failed to create headless CAMetalLayer for DXVK");
+        g_free(wsi);
+        return NULL;
     }
 #endif
 
@@ -1283,13 +1219,6 @@ void vmsvga3d_dxvk_wsi_destroy(VMSVGA3DDxvkWsi *wsi)
     if (wsi->metal_layer != NULL) {
         vmsvga_metal_layer_destroy(wsi->metal_layer);
         wsi->metal_layer = NULL;
-    }
-    if (wsi->sdl_window != NULL) {
-        if (vmsvga3d_dxvk_sdl_vulkan_window == wsi->sdl_window) {
-            vmsvga3d_dxvk_sdl_vulkan_window = NULL;
-        }
-        SDL_DestroyWindow(wsi->sdl_window);
-        wsi->sdl_window = NULL;
     }
 #endif
 

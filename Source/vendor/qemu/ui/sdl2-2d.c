@@ -28,83 +28,6 @@
 #include "ui/input.h"
 #include "ui/sdl2.h"
 
-#ifdef CONFIG_DARWIN
-#include <pthread.h>
-#endif
-
-static Sdl2IosurfaceHasNewFn sdl2_iosurf_has_new;
-static Sdl2IosurfacePresentFn sdl2_iosurf_present;
-
-void sdl2_2d_set_iosurface_hooks(Sdl2IosurfaceHasNewFn has_new_fn,
-                                 Sdl2IosurfacePresentFn present_fn)
-{
-    sdl2_iosurf_has_new = has_new_fn;
-    sdl2_iosurf_present = present_fn;
-}
-
-static int sdl2_2d_scale_filter_mode(void)
-{
-    static int forced = -1; /* -1 unread, 0 auto, 1 nearest, 2 linear */
-    if (forced < 0) {
-        const char *f = getenv("VMVGA_SCALE_FILTER");
-        forced = f && !strcmp(f, "nearest") ? 1 :
-                 f && !strcmp(f, "linear") ? 2 : 0;
-    }
-    return forced;
-}
-
-/* Crisp text: at an integer scale (e.g. exactly 2x on a Retina panel) use
- * nearest so every guest pixel becomes a sharp block; at any other scale use
- * linear so no pixel rows/columns are dropped.  VMVGA_SCALE_FILTER=nearest|
- * linear forces one. */
-static void sdl2_2d_pick_scale_mode(struct sdl2_console *scon)
-{
-    int forced = sdl2_2d_scale_filter_mode();
-    int ow = 0, oh = 0, sw, sh;
-    SDL_ScaleMode mode = SDL_ScaleModeLinear;
-
-    sw = surface_width(scon->surface);
-    sh = surface_height(scon->surface);
-    if (forced == 1) {
-        mode = SDL_ScaleModeNearest;
-    } else if (forced == 0 && sw > 0 && sh > 0 &&
-               SDL_GetRendererOutputSize(scon->real_renderer, &ow, &oh) == 0) {
-        double k = MIN((double)ow / sw, (double)oh / sh);
-        double r = k >= 1.0 ? k - (int)(k + 0.5) : 1.0;
-        if (r > -0.01 && r < 0.01) {
-            mode = SDL_ScaleModeNearest;
-        }
-    }
-    if (scon->texture_scale_mode != (int)mode + 1) {
-        SDL_SetTextureScaleMode(scon->texture, mode);
-        scon->texture_scale_mode = (int)mode + 1;
-    }
-}
-
-static void sdl2_2d_present(struct sdl2_console *scon)
-{
-    scon->updates = 0;
-    if (!scon->real_renderer || !scon->surface) {
-        return;
-    }
-    if (scon->idx == 0 && sdl2_iosurf_present != NULL &&
-        sdl2_iosurf_present(scon->real_renderer,
-                            surface_width(scon->surface),
-                            surface_height(scon->surface),
-                            sdl2_2d_scale_filter_mode(),
-                            &scon->iosurf_presented_seq)) {
-        return;
-    }
-    if (!scon->texture) {
-        return;
-    }
-
-    sdl2_2d_pick_scale_mode(scon);
-    SDL_RenderClear(scon->real_renderer);
-    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
-    SDL_RenderPresent(scon->real_renderer);
-}
-
 void sdl2_2d_update(DisplayChangeListener *dcl,
                     int x, int y, int w, int h)
 {
@@ -114,22 +37,9 @@ void sdl2_2d_update(DisplayChangeListener *dcl,
     size_t surface_data_offset;
     assert(!scon->opengl);
 
-    if (scon->surface_switch_pending || !scon->texture || !surf ||
-        w <= 0 || h <= 0) {
+    if (!scon->texture) {
         return;
     }
-
-#ifdef CONFIG_DARWIN
-    /*
-     * SDL renderer APIs on macOS (OpenGL/Metal/Cocoa) must only run on the
-     * main thread. If a vCPU thread triggers a 2D update while holding the BQL,
-     * defer a full redraw to sdl2_2d_refresh() on the main thread.
-     */
-    if (!pthread_main_np()) {
-        scon->redraw_pending = true;
-        return;
-    }
-#endif
 
     surface_data_offset = surface_bytes_per_pixel(surf) * x +
                           surface_stride(surf) * y;
@@ -141,33 +51,37 @@ void sdl2_2d_update(DisplayChangeListener *dcl,
     SDL_UpdateTexture(scon->texture, &rect,
                       surface_data(surf) + surface_data_offset,
                       surface_stride(surf));
-    scon->updates++;
+    SDL_RenderClear(scon->real_renderer);
+    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
+    SDL_RenderPresent(scon->real_renderer);
 }
 
-static void sdl2_2d_apply_switch(struct sdl2_console *scon)
+void sdl2_2d_switch(DisplayChangeListener *dcl,
+                    DisplaySurface *new_surface)
 {
-    DisplaySurface *new_surface = scon->surface;
-    bool resize = scon->window_resize_pending;
+    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
+    DisplaySurface *old_surface = scon->surface;
     int format = 0;
 
-    scon->surface_switch_pending = false;
-    scon->window_resize_pending = false;
-    scon->redraw_pending = false;
+    assert(!scon->opengl);
+
+    scon->surface = new_surface;
 
     if (scon->texture) {
         SDL_DestroyTexture(scon->texture);
         scon->texture = NULL;
     }
 
-    if (surface_is_placeholder(new_surface) &&
-        qemu_console_get_index(scon->dcl.con)) {
+    if (surface_is_placeholder(new_surface) && qemu_console_get_index(dcl->con)) {
         sdl2_window_destroy(scon);
         return;
     }
 
     if (!scon->real_window) {
         sdl2_window_create(scon);
-    } else if (resize) {
+    } else if (old_surface &&
+               ((surface_width(old_surface)  != surface_width(new_surface)) ||
+                (surface_height(old_surface) != surface_height(new_surface)))) {
         sdl2_window_resize(scon);
     }
 
@@ -203,7 +117,6 @@ static void sdl2_2d_apply_switch(struct sdl2_console *scon)
     default:
         g_assert_not_reached();
     }
-    scon->texture_scale_mode = 0;
     scon->texture = SDL_CreateTexture(scon->real_renderer, format,
                                       SDL_TEXTUREACCESS_STREAMING,
                                       surface_width(new_surface),
@@ -211,58 +124,12 @@ static void sdl2_2d_apply_switch(struct sdl2_console *scon)
     sdl2_2d_redraw(scon);
 }
 
-void sdl2_2d_switch(DisplayChangeListener *dcl,
-                    DisplaySurface *new_surface)
-{
-    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
-    DisplaySurface *old_surface = scon->surface;
-
-    assert(!scon->opengl);
-
-    if (old_surface &&
-        (surface_width(old_surface) != surface_width(new_surface) ||
-         surface_height(old_surface) != surface_height(new_surface))) {
-        scon->window_resize_pending = true;
-    }
-    scon->surface = new_surface;
-    scon->updates = 0;
-
-#ifdef CONFIG_DARWIN
-    /*
-     * A vCPU can replace the surface while holding the BQL. Cocoa window
-     * operations can wait for the main thread, which also needs the BQL.
-     * Let the SDL refresh on the main thread apply the latest surface.
-     */
-    if (!pthread_main_np()) {
-        scon->surface_switch_pending = true;
-        return;
-    }
-#endif
-
-    sdl2_2d_apply_switch(scon);
-}
-
 void sdl2_2d_refresh(DisplayChangeListener *dcl)
 {
     struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
 
     assert(!scon->opengl);
-    scon->in_refresh = true;
     qemu_console_hw_update(dcl->con);
-    if (scon->surface_switch_pending) {
-        sdl2_2d_apply_switch(scon);
-    } else if (scon->redraw_pending) {
-        scon->redraw_pending = false;
-        sdl2_2d_redraw(scon);
-    }
-    scon->in_refresh = false;
-    if (scon->idx == 0 && sdl2_iosurf_has_new != NULL &&
-        sdl2_iosurf_has_new(scon->iosurf_presented_seq)) {
-        scon->updates++;
-    }
-    if (scon->updates) {
-        sdl2_2d_present(scon);
-    }
     sdl2_poll_events(scon);
 }
 
@@ -276,9 +143,6 @@ void sdl2_2d_redraw(struct sdl2_console *scon)
     sdl2_2d_update(&scon->dcl, 0, 0,
                    surface_width(scon->surface),
                    surface_height(scon->surface));
-    if (!scon->in_refresh && scon->updates) {
-        sdl2_2d_present(scon);
-    }
 }
 
 bool sdl2_2d_check_format(DisplayChangeListener *dcl,

@@ -16275,12 +16275,8 @@ out:
 
 void *vmsvga3d_dxvk_zero_copy_window(VMSVGA3DDxvk *dxvk)
 {
-#if defined(__APPLE__)
-    return dxvk != NULL && dxvk->wsi != NULL ? dxvk->wsi->sdl_window : NULL;
-#else
     (void)dxvk;
     return NULL;
-#endif
 }
 
 #if defined(__APPLE__)

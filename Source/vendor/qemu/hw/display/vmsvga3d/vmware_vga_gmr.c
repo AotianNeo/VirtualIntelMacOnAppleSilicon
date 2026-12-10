@@ -1,8 +1,3 @@
-#include "vmware_vga_overlay.h"
-/* Zero-copy overlay visibility; hide helper defined in vmware_vga_3d.c. */
-static bool vmsvga_zero_copy_visible;
-static void vmsvga_zero_copy_hide(struct vmsvga_state_s *s);
-
 /*
 
  QEMU VMware Super Video Graphics Array 2 [SVGA-II]
@@ -2819,8 +2814,6 @@ static bool vmsvga_screen_blit_gmrfb_to_screen(
     bool full_present;
     bool preserved_handoff_present;
     bool trace_flight;
-    /* A 2D screen update: the zero-copy overlay would hide it. */
-    vmsvga_zero_copy_hide(s);
 
     if (!s->screen_defined || src_origin == NULL || dest_rect == NULL) {
         VMSVGA_SCREEN_REJECT(
