@@ -5,6 +5,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSDictionary *configuration;
 @property(nonatomic, readonly) NSString *name;
 @property(nonatomic, readonly) NSString *guest;
+/// Windows Vista / Windows 7 / Windows Server 2022 guest.
+@property(nonatomic, readonly) BOOL windowsGuest;
 /// PassthroughOpenGL family; independent of developer instrumentation flags.
 @property(nonatomic, readonly) BOOL preMetalGuest;
 @property(nonatomic, readonly) BOOL passthroughOpenGLEnabled;

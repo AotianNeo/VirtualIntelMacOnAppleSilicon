@@ -275,6 +275,18 @@
             userInfo:@{NSLocalizedDescriptionKey:@"--configure-vm/--show-vm/--open-vm/--prepare-vm/--install-vm requires a Mac package path."}],nil);
         openIndex++;
     }
+    if(![arguments containsObject:@"--open-vm"]&&![arguments containsObject:@"--show-vm"]&&
+       ![arguments containsObject:@"--configure-vm"]&&![arguments containsObject:@"--install-vm"]&&
+       ![arguments containsObject:@"--prepare-vm"]&&![arguments containsObject:@"--repair-vm"]) {
+        NSString *autoOpen=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMAutoOpenMachine"]?:NSBundle.mainBundle.infoDictionary[@"VIMAutoOpenMachine"];
+        if([autoOpen isKindOfClass:NSString.class]&&autoOpen.length) {
+            NSURL *url=autoOpen.isAbsolutePath?[NSURL fileURLWithPath:autoOpen]:[VIMLibraryLocation.machinesURL URLByAppendingPathComponent:autoOpen];
+            NSError *autoErr=nil;
+            VIMMachine *m=[VIMMachine loadURL:url error:&autoErr];
+            if(m)[VIMSession openMachine:m error:&autoErr];
+            if(autoErr)VIMPresentError(autoErr,nil);
+        }
+    }
     int translated=0;size_t translatedSize=sizeof(translated);
     if(sysctlbyname("sysctl.proc_translated",&translated,&translatedSize,NULL,0)==0&&translated) {
         NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.turn-off-rosetta-for-virtual-intel-mac", @"Turn off Rosetta for Virtual Intel Mac");

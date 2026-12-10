@@ -8,6 +8,11 @@ static inline BOOL VIMCPUUsesEmulation(NSDictionary *configuration,BOOL appleSil
     if(!appleSilicon)return NO; // Intel hosts use native HVF, even for an ARM-created Mac.
     return [VIMCPUBackend(configuration) isEqual:@"tcg"];
 }
+static inline NSString *VIMX87Mode(NSDictionary *configuration) {
+    NSString *mode=configuration[@"X87Mode"];
+    if([mode isEqual:@"accurate"]||[mode isEqual:@"balanced"]||[mode isEqual:@"fast"])return mode;
+    return @"balanced";
+}
 // 2.2.1 Hybrid Hypervisor enforces MAX_VCPUS = 8 and GPA ramTop <= 32 GiB
 // (with Q35 placing 2 GiB below 4 GiB, ramBytes <= 30 GiB = 30720 MiB).
 static const NSUInteger VIMHybridMaximumVCPUs=8;
@@ -68,4 +73,8 @@ static inline NSDictionary<NSString *,NSString *> *VIMHybridBaselineEnvironment(
         @"LC_HVDBT_PAGE_REP":@"0",@"LC_HVDBT_PROFILE_SHIFT_HELPERS":@"0",
         @"LC_HVDBT_PROFILE_INVALIDATION":@"0",@"LC_HVDBT_PROFILE_COMPILE_INPUTS":@"0",
         @"LC_HVDBT_MMU_OBSERVATIONS":@"0",@"ENGINE_TRACE":@"0"};
+}
+
+static inline NSDictionary<NSString *,NSString *> *VIMWindowsHybridEnvironment(void) {
+    return @{@"LC_HVDBT_FAST_FLAGS":@"1",@"LC_HVDBT_FEX":@"0",@"ENGINE_TRACE":@"0"};
 }

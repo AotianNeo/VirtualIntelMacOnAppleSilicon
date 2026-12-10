@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 @class VIMMachine;
+@class VIMVMwareToolsController;
 NS_ASSUME_NONNULL_BEGIN
 @interface VIMSession : NSWindowController <NSMenuItemValidation>
 @property(nonatomic, readonly) BOOL retinaEnabled;
@@ -7,6 +8,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL supportsRetinaDisplay;
 @property(nonatomic, readonly) NSString *displayScalingFilter;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)vmwareToolsPreferencesChangedForMachine:(VIMMachine *)machine;
++ (nullable VIMVMwareToolsController *)runningVMwareToolsForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
 /// Opens/focuses the window without starting an emulator or acquiring the disk.
 + (void)showMachineWindow:(VIMMachine *)machine;

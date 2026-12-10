@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""Reproducibly build HybridHypervisor, minimal QEMU, and Release Virtual Intel Mac.app.
+
+Bundles qemu-system-x86_64, qemu-img, transitive non-system dylibs, OVMF_CODE.fd,
+x86 pc-bios firmware, and aero-runtime (DXVK / MoltenVK) inside
+Contents/Resources/Runtime/, strips development rpaths, and codesigns with
+com.apple.security.hypervisor.
+"""
+import argparse
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def ensure_python_312():
+    if sys.version_info >= (3, 12):
+        return
+    candidates = [os.environ.get('VIM_BUILD_PYTHON', ''), '/opt/homebrew/bin/python3', '/usr/local/bin/python3', shutil.which('python3') or '']
+    candidates += [shutil.which('python3.' + str(m)) or '' for m in (15, 14, 13, 12)]
+    candidates += [
+        f'{prefix}/opt/python@3.{m}/bin/python3.{m}'
+        for prefix in ('/opt/homebrew', '/usr/local')
+        for m in (15, 14, 13, 12)
+    ]
+    for candidate in candidates:
+        if not candidate or not Path(candidate).is_file():
+            continue
+        ok = subprocess.run(
+            [candidate, '-c', 'import sys; sys.exit(sys.version_info < (3, 12))'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if ok:
+            os.execv(candidate, [candidate, *sys.argv])
+
+
+def run(cmd, *, cwd=None, env=None, capture=False):
+    text_cmd = [str(c) for c in cmd]
+    if capture:
+        return subprocess.check_output(text_cmd, cwd=cwd, env=env, text=True).strip()
+    print('+', ' '.join(text_cmd), flush=True)
+    subprocess.run(text_cmd, cwd=cwd, env=env, check=True)
+    return ''
+
+
+def macho_dependencies(path):
+    out = run(['/usr/bin/otool', '-L', str(path)], capture=True)
+    deps = []
+    for line in out.splitlines()[1:]:
+        line = line.strip()
+        if not line or line.startswith('/'):
+            dep = line.split(' (compatibility', 1)[0]
+        else:
+            dep = line.split(' (compatibility', 1)[0]
+        if dep and dep not in deps:
+            deps.append(dep)
+    return deps
+
+
+def macho_id(path):
+    out = run(['/usr/bin/otool', '-D', str(path)], capture=True)
+    lines = [ln.strip() for ln in out.splitlines()[1:] if ln.strip()]
+    return lines[0] if lines else None
+
+
+def macho_rpaths(path):
+    lines = run(['/usr/bin/otool', '-l', str(path)], capture=True).splitlines()
+    found = []
+    for i, line in enumerate(lines):
+        if line.strip() == 'cmd LC_RPATH' and i + 2 < len(lines):
+            part = lines[i + 2].strip()
+            if part.startswith('path '):
+                rp = part.split('path ', 1)[1].split(' (offset', 1)[0]
+                if rp not in found:
+                    found.append(rp)
+    return found
+
+
+def is_dev_rpath(rp):
+    return rp.startswith(('/opt/homebrew', '/usr/local', '/Users/', '/private/')) or 'Cellar' in rp or 'Build/' in rp
+
+
+def strip_dev_rpaths(binary):
+    for rp in macho_rpaths(binary):
+        if is_dev_rpath(rp):
+            run(['/usr/bin/install_name_tool', '-delete_rpath', rp, str(binary)])
+
+
+def copy_with_closure_and_relocate(bin_dir, lib_dir, binary_sources, strip_rpaths=True):
+    """Copy executables into bin_dir, bundle non-system dylibs into lib_dir, and rewrite paths."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    lib_dir.mkdir(parents=True, exist_ok=True)
+
+    copied_libs = {}  # resolved source Path -> dest Path
+    queue = []
+    binaries = []
+
+    for src in binary_sources:
+        src = src.resolve()
+        dest = bin_dir / src.name
+        shutil.copyfile(src, dest)
+        dest.chmod(0o755)
+        queue.append((src, dest, False))
+        binaries.append(dest)
+
+    while queue:
+        orig, dest, is_dylib = queue.pop(0)
+        orig_id = macho_id(orig) if is_dylib else None
+        orig_rpaths = macho_rpaths(orig)
+        deps = macho_dependencies(orig)
+
+        if is_dylib and orig_id:
+            run(['/usr/bin/install_name_tool', '-id', f'@loader_path/{dest.name}', str(dest)])
+
+        for dep in deps:
+            if is_dylib and orig_id and dep == orig_id:
+                continue
+            if dep.startswith(('/System/Library/', '/usr/lib/')):
+                continue
+
+            resolved = None
+            if dep.startswith('@loader_path/'):
+                cand = (orig.parent / dep[len('@loader_path/'):]).resolve()
+                if cand.is_file():
+                    resolved = cand
+            elif dep.startswith('@rpath/'):
+                rel = dep[len('@rpath/'):]
+                for rp in orig_rpaths:
+                    base = rp.replace('@loader_path', str(orig.parent)).replace('@executable_path', str(orig.parent))
+                    cand = (Path(base) / rel).resolve()
+                    if cand.is_file():
+                        resolved = cand
+                        break
+            else:
+                cand = Path(dep)
+                if cand.is_file():
+                    resolved = cand.resolve()
+
+            if not resolved or not resolved.is_file():
+                raise RuntimeError(f'Unresolved non-system dylib dependency {dep!r} in {orig}')
+
+            target = lib_dir / resolved.name
+            if resolved.name in copied_libs:
+                if copied_libs[resolved.name] != resolved:
+                    # Prefer identical symlink/hard-resolved name; if distinct path with same basename, warn unless identical bytes.
+                    if copied_libs[resolved.name].read_bytes() != resolved.read_bytes():
+                        raise RuntimeError(f'Conflicting dylibs named {resolved.name}: {copied_libs[resolved.name]} vs {resolved}')
+            else:
+                copied_libs[resolved.name] = resolved
+                shutil.copyfile(resolved, target)
+                target.chmod(0o755)
+                queue.append((resolved, target, True))
+                binaries.append(target)
+
+            rel_ref = '@loader_path/' + os.path.relpath(target, dest.parent)
+            if dep != rel_ref:
+                run(['/usr/bin/install_name_tool', '-change', dep, rel_ref, str(dest)])
+
+    for binary in binaries:
+        if strip_rpaths:
+            strip_dev_rpaths(binary)
+        # Verify zero external dev references or rpaths remain.
+        for attr in ('com.apple.FinderInfo', 'com.apple.ResourceFork'):
+            if subprocess.run(['/usr/bin/xattr', '-p', attr, str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                run(['/usr/bin/xattr', '-d', attr, str(binary)])
+        for dep in macho_dependencies(binary):
+            if not dep.startswith(('/System/Library/', '/usr/lib/', '@loader_path/')):
+                raise RuntimeError(f'Non-relocated dependency {dep!r} remains in {binary}')
+        for rp in macho_rpaths(binary):
+            if is_dev_rpath(rp):
+                raise RuntimeError(f'Development LC_RPATH {rp!r} remains in {binary}')
+
+    return binaries
+
+
+def bundle_pc_bios(qemu_src, dest_bios):
+    src_bios = qemu_src / 'pc-bios'
+    if not src_bios.is_dir():
+        raise RuntimeError(f'Missing QEMU pc-bios directory: {src_bios}')
+    dest_bios.mkdir(parents=True, exist_ok=True)
+    patterns = ('*.rom', 'bios*.bin', 'vgabios*.bin', 'kvmvapic.bin',
+                'linuxboot*.bin', 'multiboot*.bin', 'pvh.bin', 'README')
+    copied = 0
+    for pattern in patterns:
+        for item in sorted(src_bios.glob(pattern)):
+            if item.is_file():
+                shutil.copyfile(item, dest_bios / item.name)
+                copied += 1
+    if (src_bios / 'keymaps').is_dir():
+        shutil.copytree(src_bios / 'keymaps', dest_bios / 'keymaps', dirs_exist_ok=True)
+    if (src_bios / 'descriptors').is_dir():
+        shutil.copytree(src_bios / 'descriptors', dest_bios / 'descriptors', dirs_exist_ok=True)
+    for req in ('bios-256k.bin', 'vgabios-stdvga.bin', 'efi-virtio.rom', 'efi-e1000.rom'):
+        if not (dest_bios / req).is_file():
+            raise RuntimeError(f'Required pc-bios asset missing: {dest_bios / req}')
+    print(f'Bundled {copied} pc-bios assets into {dest_bios}', flush=True)
+
+
+def bundle_aero_runtime(aero_src, dest_aero):
+    if not aero_src.is_dir():
+        raise RuntimeError(f'aero-runtime directory not found: {aero_src}')
+    src_lib = aero_src / 'lib'
+    src_icd = aero_src / 'share/vulkan/icd.d/MoltenVK_icd.json'
+    if not (src_lib / 'libMoltenVK.dylib').is_file() or not src_icd.is_file():
+        raise RuntimeError(f'Invalid aero-runtime directory (missing libMoltenVK.dylib or MoltenVK_icd.json): {aero_src}')
+
+    dest_lib = dest_aero / 'lib'
+    dest_icd_dir = dest_aero / 'share/vulkan/icd.d'
+    dest_lib.mkdir(parents=True, exist_ok=True)
+    dest_icd_dir.mkdir(parents=True, exist_ok=True)
+
+    relocated_libs = []
+    for entry in sorted(src_lib.iterdir()):
+        if entry.is_symlink():
+            target_name = os.readlink(entry)
+            link_path = dest_lib / entry.name
+            if link_path.exists() or link_path.is_symlink():
+                link_path.unlink()
+            os.symlink(os.path.basename(target_name), link_path)
+        elif entry.is_file() and entry.suffix == '.dylib':
+            dest_file = dest_lib / entry.name
+            shutil.copyfile(entry, dest_file)
+            dest_file.chmod(0o755)
+            # Rewrite absolute Homebrew LC_ID_DYLIB (e.g. libMoltenVK.dylib / libvulkan.1.dylib)
+            # to a self-contained @loader_path id and strip any dev rpaths.
+            cur_id = macho_id(dest_file)
+            if cur_id and not cur_id.startswith('@rpath/'):
+                run(['/usr/bin/install_name_tool', '-id', f'@loader_path/{dest_file.name}', str(dest_file)])
+            strip_dev_rpaths(dest_file)
+            for attr in ('com.apple.FinderInfo', 'com.apple.ResourceFork'):
+                if subprocess.run(['/usr/bin/xattr', '-p', attr, str(dest_file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    run(['/usr/bin/xattr', '-d', attr, str(dest_file)])
+            relocated_libs.append(dest_file)
+
+    for required in ('libMoltenVK.dylib', 'libdxvk_d3d11.0.dylib', 'libdxvk_dxgi.0.dylib'):
+        if not (dest_lib / required).is_file():
+            raise RuntimeError(f'Missing required aero-runtime dylib: {dest_lib / required}')
+
+    # Ensure MoltenVK_icd.json resolves libMoltenVK.dylib relative to itself.
+    icd_text = src_icd.read_text()
+    icd_dest = dest_icd_dir / 'MoltenVK_icd.json'
+    icd_dest.write_text(re.sub(
+        r'"library_path"\s*:\s*"[^"]*"',
+        '"library_path": "../../../lib/libMoltenVK.dylib"',
+        icd_text,
+    ))
+    return relocated_libs
+
+
+def build_hybrid_engine(source, engine_output, skip=False):
+    package = engine_output / 'Package'
+    lib_engine = package / '.build/release/libEngine.a'
+    if skip and lib_engine.is_file():
+        print(f'Reusing HybridEngine at {package}', flush=True)
+        return package
+    run(['/bin/zsh', str(source / 'scripts/build-hybrid-engine'), str(engine_output)])
+    if not lib_engine.is_file():
+        raise RuntimeError(f'HybridEngine build succeeded without producing {lib_engine}')
+    return package
+
+
+def configure_and_build_qemu(qemu_src, qemu_build, engine_package, jobs, *, reconfigure=False, skip=False):
+    q_bin = qemu_build / 'qemu-system-x86_64'
+    q_img = qemu_build / 'qemu-img'
+    if skip and q_bin.is_file() and q_img.is_file():
+        print(f'Reusing QEMU binaries at {qemu_build}', flush=True)
+        return q_bin, q_img
+
+    qemu_build.mkdir(parents=True, exist_ok=True)
+    need_configure = reconfigure or not (qemu_build / 'build.ninja').is_file()
+    if not need_configure and (qemu_build / 'config.status').is_file():
+        cfg = (qemu_build / 'config.status').read_text(errors='ignore')
+        expected_tokens = [
+            '--disable-cocoa',
+            '--disable-sdl',
+            '--enable-slirp',
+            '--enable-tools',
+            '-Dvmsvga3d=enabled',
+            '-Dvmport_ext=enabled',
+            f'-Dhvdbt_engine={engine_package}',
+        ]
+        if any(tok not in cfg for tok in expected_tokens):
+            need_configure = True
+
+    env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET='11.0')
+    env['PATH'] = str(Path(sys.executable).parent) + os.pathsep + env.get('PATH', '')
+
+    if need_configure:
+        # Remove partial meson-private state when reconfiguring flags cleanly.
+        for stale in ('meson-private', 'config-host.h', 'build.ninja'):
+            p = qemu_build / stale
+            if p.is_dir():
+                shutil.rmtree(p)
+            elif p.is_file():
+                p.unlink()
+        cmd = [
+            str(qemu_src / 'configure'),
+            '--target-list=x86_64-softmmu',
+            '--enable-tcg',
+            '--disable-hvf',
+            '--disable-cocoa',
+            '--disable-sdl',
+            '--enable-pixman',
+            '--enable-slirp',
+            '--enable-tools',
+            '--disable-pvg',
+            '--disable-docs',
+            '--disable-guest-agent',
+            '--disable-werror',
+            '--disable-rust',
+            '--disable-plugins',
+            '--extra-cflags=-mmacosx-version-min=11.0',
+            '--extra-objcflags=-mmacosx-version-min=11.0',
+            '--extra-ldflags=-mmacosx-version-min=11.0',
+            '-Dvmsvga3d=enabled',
+            '-Dvmport_ext=enabled',
+            f'-Dhvdbt_engine={engine_package}',
+            '--python=' + sys.executable,
+        ]
+        run(cmd, cwd=qemu_build, env=env)
+
+    run(['ninja', '-C', str(qemu_build), '-j', str(jobs), 'qemu-system-x86_64', 'qemu-img'], env=env)
+
+    forbidden = ('AppKit.framework', 'Cocoa.framework', 'OpenGL.framework',
+                 'ApplicationServices.framework', 'CoreGraphics.framework', 'libSDL2')
+    linked = '\n'.join(macho_dependencies(q_bin))
+    for bad in forbidden:
+        if bad in linked:
+            raise RuntimeError(f'minimal qemu-system-x86_64 unexpectedly links {bad}')
+    return q_bin, q_img
+
+
+def build_release_app(source, derived_data, *, skip=False):
+    app = derived_data / 'Build/Products/Release/Virtual Intel Mac.app'
+    if skip and (app / 'Contents/MacOS/Virtual Intel Mac').is_file():
+        print(f'Reusing Release AppKit build at {app}', flush=True)
+        return app
+    cmd = [
+        'xcodebuild',
+        '-project', str(source / 'VirtualIntelMac.xcodeproj'),
+        '-scheme', 'Virtual Intel Mac',
+        '-configuration', 'Release',
+        '-arch', 'arm64',
+        'ONLY_ACTIVE_ARCH=YES',
+        '-derivedDataPath', str(derived_data),
+        'CODE_SIGNING_ALLOWED=NO',
+        'MACOSX_DEPLOYMENT_TARGET=11.0',
+        '__DIAGNOSE_INVALID_DEPLOYMENT_TARGET_AS_ERROR=NO',
+        'build',
+    ]
+    run(cmd, cwd=source)
+    if not (app / 'Contents/MacOS/Virtual Intel Mac').is_file():
+        raise RuntimeError(f'Expected built app missing: {app}')
+    return app
+
+
+def find_entitlements(source, qemu_src, explicit):
+    candidates = [
+        explicit,
+        qemu_src / 'accel/hvf/entitlements.plist',
+        source / 'HybridHypervisor/Engine.entitlements',
+    ]
+    for cand in candidates:
+        if cand and cand.is_file():
+            return cand.resolve()
+    raise RuntimeError('No entitlements.plist containing com.apple.security.hypervisor found')
+
+
+def find_ovmf(source, explicit):
+    candidates = [
+        explicit,
+        source / 'prebuilt/firmware/OVMF_CODE.fd',
+        Path('/Users/admin/.gemini/antigravity/scratch/win11-pe-test/OVMF_CODE.fd'),
+    ]
+    for cand in candidates:
+        if cand and cand.is_file():
+            return cand.resolve()
+    raise RuntimeError('OVMF_CODE.fd not found; supply --ovmf PATH')
+
+
+def stage_and_sign_bundle(
+    *,
+    built_app,
+    output_app,
+    qemu_src,
+    q_bin,
+    q_img,
+    ovmf_code,
+    aero_src,
+    entitlements,
+    identity,
+    auto_open_vm=None,
+):
+    output_app.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='vim-win-appkit-', dir=str(output_app.parent)) as tmp_dir:
+        staged = Path(tmp_dir) / output_app.name
+        shutil.copytree(built_app, staged, symlinks=True)
+
+        runtime = staged / 'Contents/Resources/Runtime'
+        if runtime.exists():
+            shutil.rmtree(runtime)
+        runtime.mkdir(parents=True)
+
+        # 1. Copy & relocate QEMU + transitive dylibs, stripping dev rpaths.
+        relocated = copy_with_closure_and_relocate(
+            runtime / 'bin',
+            runtime / 'lib',
+            [q_bin, q_img],
+            strip_rpaths=True,
+        )
+
+        # 2. Bundle x86 pc-bios & UEFI OVMF_CODE.fd.
+        bundle_pc_bios(qemu_src, runtime / 'pc-bios')
+        fw_dir = runtime / 'Firmware'
+        fw_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ovmf_code, fw_dir / 'OVMF_CODE.fd')
+
+        # 3. Bundle aero-runtime (DXVK / MoltenVK / ICD JSON).
+        aero_dylibs = bundle_aero_runtime(aero_src, runtime / 'aero-runtime')
+
+        # 4. Inject VIMAutoOpenMachine if requested.
+        if auto_open_vm:
+            info_path = staged / 'Contents/Info.plist'
+            orig = info_path.read_bytes()
+            info = plistlib.loads(orig)
+            info['VIMAutoOpenMachine'] = auto_open_vm
+            fmt = plistlib.FMT_BINARY if orig.startswith(b'bplist') else plistlib.FMT_XML
+            info_path.write_bytes(plistlib.dumps(info, sort_keys=False, fmt=fmt))
+
+        # 5. Bottom-up codesigning with Hypervisor entitlement on qemu-system-x86_64 and app bundle.
+        for item in sorted(relocated + aero_dylibs):
+            if item.parent == runtime / 'bin':
+                continue
+            run(['/usr/bin/codesign', '--force', '--sign', identity, str(item)])
+
+        run(['/usr/bin/codesign', '--force', '--sign', identity, str(runtime / 'bin/qemu-img')])
+        run([
+            '/usr/bin/codesign', '--force', '--sign', identity,
+            '--entitlements', str(entitlements),
+            str(runtime / 'bin/qemu-system-x86_64'),
+        ])
+        strip_dev_rpaths(staged / 'Contents/MacOS/Virtual Intel Mac')
+        run(['/usr/bin/codesign', '--force', '--sign', identity, str(staged)])
+        run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(staged)])
+
+        if output_app.exists() or output_app.is_symlink():
+            shutil.rmtree(output_app)
+        staged.replace(output_app)
+
+
+def main():
+    ensure_python_312()
+    source = Path(__file__).resolve().parents[1]
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--qemu', type=Path, default=source / 'vendor/qemu')
+    parser.add_argument('--aero-runtime', type=Path, default=Path('/Users/admin/.gemini/antigravity/scratch/aero-runtime'))
+    parser.add_argument('--ovmf', type=Path, default=None)
+    parser.add_argument('--entitlements', type=Path, default=None)
+    parser.add_argument('--build-root', type=Path, default=source / 'Build')
+    parser.add_argument('--engine-output', type=Path, default=None)
+    parser.add_argument('--qemu-build', type=Path, default=None)
+    parser.add_argument('--derived-data', type=Path, default=None)
+    parser.add_argument('--output', type=Path, default=source / 'Build/WinAppKit/Virtual Intel Mac.app')
+    parser.add_argument('--jobs', type=int, default=min(os.cpu_count() or 8, 8))
+    parser.add_argument('--codesign-identity', default=os.environ.get('VIM_CODESIGN_IDENTITY', '-'))
+    parser.add_argument('--auto-open-vm', default=None, help='Optional VIMAutoOpenMachine name or .vim path embedded in Info.plist')
+    parser.add_argument('--reconfigure', action='store_true')
+    parser.add_argument('--skip-hvdbt', action='store_true')
+    parser.add_argument('--skip-qemu', action='store_true')
+    parser.add_argument('--skip-xcode', action='store_true')
+    args = parser.parse_args()
+
+    build_root = args.build_root.resolve()
+    engine_output = (args.engine_output or (build_root / 'HybridEngine')).resolve()
+    qemu_build = (args.qemu_build or (build_root / 'qemu-win-appkit')).resolve()
+    derived_data = (args.derived_data or (build_root / 'DerivedDataAppKit')).resolve()
+    output_app = args.output.resolve()
+    qemu_src = args.qemu.resolve()
+    aero_src = args.aero_runtime.resolve()
+
+    if output_app.suffix != '.app':
+        parser.error('--output must end in .app')
+
+    entitlements = find_entitlements(source, qemu_src, args.entitlements)
+    ovmf_code = find_ovmf(source, args.ovmf)
+
+    engine_package = build_hybrid_engine(source, engine_output, skip=args.skip_hvdbt)
+    q_bin, q_img = configure_and_build_qemu(
+        qemu_src, qemu_build, engine_package, args.jobs,
+        reconfigure=args.reconfigure, skip=args.skip_qemu,
+    )
+    built_app = build_release_app(source, derived_data, skip=args.skip_xcode)
+    stage_and_sign_bundle(
+        built_app=built_app,
+        output_app=output_app,
+        qemu_src=qemu_src,
+        q_bin=q_bin,
+        q_img=q_img,
+        ovmf_code=ovmf_code,
+        aero_src=aero_src,
+        entitlements=entitlements,
+        identity=args.codesign_identity,
+        auto_open_vm=args.auto_open_vm,
+    )
+    print(f'Built and signed Windows AppKit bundle: {output_app}', flush=True)
+
+
+if __name__ == '__main__':
+    main()

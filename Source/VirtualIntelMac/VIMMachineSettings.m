@@ -165,16 +165,17 @@ static NSScrollView *VIMSharingScrollPane(NSView *pane) {
     // Keep padding in the document so the last line and its bottom margin can
     // scroll fully into view. The scroll view itself fills the native tab pane.
     NSLayoutConstraint *fit=[document.heightAnchor constraintEqualToAnchor:pane.heightAnchor constant:40];fit.priority=750;
+    NSLayoutConstraint *paneTrail=[pane.trailingAnchor constraintEqualToAnchor:document.trailingAnchor constant:-20];paneTrail.priority=750;
     [NSLayoutConstraint activateConstraints:@[[document.leadingAnchor constraintEqualToAnchor:scroll.contentView.leadingAnchor],
         [document.topAnchor constraintEqualToAnchor:scroll.contentView.topAnchor],
         [document.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
         [document.heightAnchor constraintGreaterThanOrEqualToAnchor:scroll.contentView.heightAnchor],fit,
-        [pane.leadingAnchor constraintEqualToAnchor:document.leadingAnchor constant:20],
-        [pane.trailingAnchor constraintEqualToAnchor:document.trailingAnchor constant:-20],
+        [pane.leadingAnchor constraintEqualToAnchor:document.leadingAnchor constant:20],paneTrail,
         [pane.topAnchor constraintEqualToAnchor:document.topAnchor constant:20],
         [pane.bottomAnchor constraintLessThanOrEqualToAnchor:document.bottomAnchor constant:-20]]];
-    for(NSView *view in pane.subviews)if([view isKindOfClass:NSTextField.class]&&![(NSTextField *)view isEditable])
-        [view.widthAnchor constraintEqualToAnchor:pane.widthAnchor].active=YES;
+    for(NSView *view in pane.subviews)if([view isKindOfClass:NSTextField.class]&&![(NSTextField *)view isEditable]) {
+        NSLayoutConstraint *w=[view.widthAnchor constraintEqualToAnchor:pane.widthAnchor];w.priority=750;w.active=YES;
+    }
     return scroll;
 }
 static void VIMAlignFormBaselines(NSView *view) {
@@ -306,7 +307,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (NSButton *)toggle:(NSString *)key title:(NSString *)title {
     NSButton *button=[NSButton checkboxWithTitle:title target:self action:@selector(saveToggle:)];
     button.identifier=key;id value=self.machine.editableConfiguration[key];
-    button.state=value?[value boolValue]:([@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled"] containsObject:key]?NSControlStateValueOn:NSControlStateValueOff);
+    if(!value&&[key isEqual:@"ClipboardSyncEnabled"])value=self.machine.editableConfiguration[@"ClipboardEnabled"];
+    if(!value&&[key isEqual:@"AutoFitEnabled"])value=self.machine.editableConfiguration[@"DynamicResolutionEnabled"];
+    button.state=value?[value boolValue]:([@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled"] containsObject:key]?NSControlStateValueOn:NSControlStateValueOff);
     self.fields[key]=button;return button;
 }
 - (NSButton *)button:(NSString *)title action:(SEL)action {
@@ -424,6 +427,30 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         return column;
     }
     if(self.hardwareIndex==1) {
+        if(self.machine.windowsGuest) {
+            NSPopUpButton *filter=[NSPopUpButton new];
+            [filter addItemsWithTitles:@[VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"),VIMLocalized(@"ui.linear", @"Linear")]];
+            [filter selectItemAtIndex:[VIMDisplayScalingFilter(c) isEqual:@"nearest"]?0:1];
+            filter.target=self;filter.action=@selector(scalingFilterChanged:);
+            NSPopUpButton *refresh=[NSPopUpButton new];
+            NSArray *rates=@[@"auto",@"60",@"75",@"90",@"120",@"144"];
+            NSArray *rateTitles=@[@"Automatic (Host ProMotion)",@"60 Hz",@"75 Hz",@"90 Hz",@"120 Hz",@"144 Hz"];
+            [refresh addItemsWithTitles:rateTitles];
+            NSString *curRate=c[@"DisplayRefreshRate"]?:@"auto";
+            NSUInteger rateIdx=[rates indexOfObject:curRate];
+            [refresh selectItemAtIndex:rateIdx!=NSNotFound?rateIdx:0];
+            refresh.target=self;refresh.action=@selector(windowsRefreshRateChanged:);
+            NSButton *autofit=[self toggle:@"AutoFitEnabled" title:VIMLocalized(@"settings.auto-fit-guest-resolution", @"Automatically resize Windows desktop to match window")];
+            NSGridView *grid=[NSGridView gridViewWithViews:@[
+                @[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter],
+                @[[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")],refresh]]];
+            grid.columnSpacing=12;grid.rowSpacing=16;
+            [filter.widthAnchor constraintEqualToConstant:220].active=YES;
+            [refresh.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
+            [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
+            [grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
+            return VIMColumn(@[grid,autofit,VIMText(VIMLocalized(@"settings.windows-svga3d-resolution-and-scaling", @"Scaling filter and Auto-Fit apply immediately via VMware Tools."),NO)]);
+        }
         NSMutableArray *views=[NSMutableArray new];
         NSArray *modes=@[@"space",@"retina",@"scaled"],*titles=@[VIMLocalized(@"settings.more-space", @"More Space"),VIMLocalized(@"settings.best-for-retina-display", @"Best for Retina display"),VIMLocalized(@"ui.scaled", @"Scaled")];
         NSArray *descriptions=@[VIMLocalized(@"settings.graphics-at-full-retina-resolution-text-and-interface-are-small", @"Graphics at full Retina resolution. Text and interface are small."),@"",VIMLocalized(@"settings.graphics-scaled-to-full-size", @"Graphics scaled to full size.")];
@@ -738,9 +765,62 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(!shared)[views addObject:VIMText(VIMLocalized(@"settings.connect-directly-using-the-address-above-service-access-is-controlled", @"Connect directly using the address above. Service access is controlled by Sharing and Firewall settings inside the virtual Mac; local port forwarding is not used."),NO)];
     return VIMColumn(views);
 }
+- (NSView *)windowsSharedFoldersPane {
+    NSDictionary *c=self.machine.editableConfiguration;
+    NSButton *enabled=[self toggle:@"SharedFoldersEnabled" title:VIMLocalized(@"settings.enable-vmware-shared-folders", @"Enable Shared Folders (\\\\vmware-host\\Shared Folders)")];
+    NSButton *addBtn=[self button:VIMLocalized(@"settings.add-folder", @"Add Folder…") action:@selector(addWindowsSharedFolder:)];
+    NSStackView *headerRow=[NSStackView stackViewWithViews:@[VIMText(VIMLocalized(@"settings.shared-folders", @"Shared Folders"),YES),addBtn]];
+    headerRow.distribution=NSStackViewDistributionFill;
+    headerRow.spacing=12;
+    NSMutableArray<NSView *> *rows=[NSMutableArray arrayWithObjects:enabled,headerRow,nil];
+    NSArray<NSDictionary *> *folders=c[@"SharedFolders"]?:@[];
+    if(!folders.count) {
+        [rows addObject:VIMText(VIMLocalized(@"settings.no-shared-folders-configured", @"No shared folders added. Add a folder to access it in Windows at \\\\vmware-host\\Shared Folders."),NO)];
+    } else {
+        for(NSDictionary *entry in folders) {
+            NSString *name=entry[@"Name"]?:@"";
+            NSString *path=entry[@"Path"]?:@"";
+            BOOL ro=[entry[@"ReadOnly"] boolValue];
+            NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil]];
+            [icon.widthAnchor constraintEqualToConstant:18].active=YES;
+            [icon.heightAnchor constraintEqualToConstant:18].active=YES;
+            NSTextField *titleLabel=[NSTextField labelWithString:name];
+            titleLabel.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+            NSTextField *pathLabel=[NSTextField labelWithString:path];
+            pathLabel.font=[NSFont systemFontOfSize:11];
+            pathLabel.textColor=NSColor.secondaryLabelColor;
+            pathLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;
+            pathLabel.toolTip=path;
+            [pathLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+            NSStackView *textCol=VIMColumn(@[titleLabel,pathLabel]);
+            textCol.spacing=2;
+            NSButton *roBox=[NSButton checkboxWithTitle:VIMLocalized(@"settings.read-only", @"Read-Only") target:self action:@selector(toggleWindowsSharedFolderReadOnly:)];
+            roBox.identifier=name;roBox.state=ro?NSControlStateValueOn:NSControlStateValueOff;
+            NSButton *revealBtn=[self button:VIMLocalized(@"settings.show", @"Show") action:@selector(revealWindowsSharedFolder:)];
+            revealBtn.identifier=path;revealBtn.controlSize=NSControlSizeSmall;
+            NSButton *removeBtn=[self button:VIMLocalized(@"settings.remove", @"Remove") action:@selector(removeWindowsSharedFolder:)];
+            removeBtn.identifier=name;removeBtn.controlSize=NSControlSizeSmall;
+            NSStackView *row=[NSStackView stackViewWithViews:@[icon,textCol,roBox,revealBtn,removeBtn]];
+            row.spacing=8;row.alignment=NSLayoutAttributeCenterY;
+            NSBox *card=[NSBox new];card.boxType=NSBoxCustom;card.borderWidth=.5;card.borderColor=NSColor.separatorColor;card.cornerRadius=6;
+            card.contentViewMargins=NSMakeSize(10,8);card.contentView=row;
+            [rows addObject:card];
+        }
+    }
+    NSStackView *col=VIMColumn(rows);
+    for(NSView *v in rows) {
+        if([v isKindOfClass:NSBox.class]||v==headerRow) {
+            NSLayoutConstraint *w=[v.widthAnchor constraintEqualToAnchor:col.widthAnchor];
+            w.priority=750;
+            w.active=YES;
+        }
+    }
+    return col;
+}
 - (NSView *)sharing {
     if(self.hardwareIndex==2) {
-        NSView *pane=[NSView new];NSButton *enabled=[self toggle:@"ClipboardEnabled" title:VIMLocalized(@"settings.share-copied-text-with-this-mac", @"Share copied text with this Mac")];
+        NSString *clipKey=self.machine.windowsGuest?@"ClipboardSyncEnabled":@"ClipboardEnabled";
+        NSView *pane=[NSView new];NSButton *enabled=[self toggle:clipKey title:VIMLocalized(@"settings.share-copied-text-with-this-mac", @"Share copied text with this Mac")];
         enabled.translatesAutoresizingMaskIntoConstraints=NO;[pane addSubview:enabled];
         [NSLayoutConstraint activateConstraints:@[[enabled.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor constant:24],
             [enabled.centerYAnchor constraintEqualToAnchor:pane.centerYAnchor],
@@ -748,6 +828,15 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSTabView *tabs=[NSTabView new];tabs.tabViewType=NSTopTabsBezelBorder;
         NSTabViewItem *item=[[NSTabViewItem alloc] initWithIdentifier:@"guest"];
         item.label=VIMLocalized(@"settings.virtual-mac", @"Virtual Mac");item.view=pane;[tabs addTabViewItem:item];return VIMStyledConfigurationTabs(tabs);
+    }
+    if(self.machine.windowsGuest&&self.hardwareIndex==0) {
+        NSTabView *tabs=[NSTabView new];tabs.identifier=@"SharingDirections";tabs.tabViewType=NSTopTabsBezelBorder;
+        NSTabViewItem *item=[[NSTabViewItem alloc] initWithIdentifier:@"hgfs"];
+        item.label=VIMLocalized(@"settings.vmware-shared-folders", @"Shared Folders");
+        NSView *pane=[self windowsSharedFoldersPane];
+        item.view=VIMSharingScrollPane(pane);
+        [tabs addTabViewItem:item];
+        return VIMStyledConfigurationTabs(tabs);
     }
     NSTabView *tabs=[NSTabView new];tabs.identifier=@"SharingDirections";tabs.tabViewType=NSTopTabsBezelBorder;
     tabs.accessibilityLabel=VIMLocalized(@"settings.which-mac-to-connect-to", @"Which Mac to connect to");
@@ -1050,13 +1139,87 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     else {self.feedback.stringValue=@"";if(self.completion)self.completion();if(port)dispatch_async(dispatch_get_main_queue(),^{[self render];});}
 }
 - (void)saveToggle:(NSButton *)sender {
-    BOOL prior=self.machine.editableConfiguration[sender.identifier]?[self.machine.editableConfiguration[sender.identifier] boolValue]:[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled"] containsObject:sender.identifier];
-    NSMutableDictionary *settings=[NSMutableDictionary dictionaryWithObject:@(sender.state==NSControlStateValueOn) forKey:sender.identifier];
+    BOOL defaultOn=[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled"] containsObject:sender.identifier];
+    BOOL prior=self.machine.editableConfiguration[sender.identifier]?[self.machine.editableConfiguration[sender.identifier] boolValue]:defaultOn;
+    BOOL val=(sender.state==NSControlStateValueOn);
+    NSMutableDictionary *settings=[NSMutableDictionary dictionaryWithObject:@(val) forKey:sender.identifier];
+    if([sender.identifier isEqual:@"ClipboardSyncEnabled"]||[sender.identifier isEqual:@"ClipboardEnabled"]) {
+        settings[@"ClipboardSyncEnabled"]=@(val);
+        settings[@"ClipboardEnabled"]=@(val);
+    }
+    if([sender.identifier isEqual:@"AutoFitEnabled"]||[sender.identifier isEqual:@"DynamicResolutionEnabled"]) {
+        settings[@"AutoFitEnabled"]=@(val);
+        settings[@"DynamicResolutionEnabled"]=@(val);
+    }
     NSDictionary *ports=VIMSuggestedForwardPorts(self.machine.URL.URLByDeletingLastPathComponent,self.machine.URL);
     for(NSString *key in @[@"SSHPort",@"FileSharingPort"])if(!self.machine.editableConfiguration[key])settings[key]=ports[key];
     NSError *error=nil;if(![self.machine saveSettings:settings error:&error]){sender.state=prior;self.feedback.stringValue=error.localizedDescription;return;}
-    if([sender.identifier isEqual:@"ClipboardEnabled"])[VIMSession clipboardPreferencesChangedForMachine:self.machine];
+    if([sender.identifier isEqual:@"ClipboardEnabled"]||[sender.identifier isEqual:@"ClipboardSyncEnabled"]) {
+        [VIMSession clipboardPreferencesChangedForMachine:self.machine];
+        [VIMSession vmwareToolsPreferencesChangedForMachine:self.machine];
+    }
+    if([sender.identifier isEqual:@"SharedFoldersEnabled"])
+        [VIMSession vmwareToolsPreferencesChangedForMachine:self.machine];
+    if([sender.identifier isEqual:@"AutoFitEnabled"]||[sender.identifier isEqual:@"DynamicResolutionEnabled"])
+        [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
     if(self.completion)self.completion();[self render];
+}
+- (void)windowsRefreshRateChanged:(NSPopUpButton *)sender {
+    NSArray *rates=@[@"auto",@"60",@"75",@"90",@"120",@"144"];
+    NSInteger idx=sender.indexOfSelectedItem;
+    if(idx<0||idx>=(NSInteger)rates.count)return;
+    if([self commitSettings:@{@"DisplayRefreshRate":rates[idx]}])
+        [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
+}
+- (void)addWindowsSharedFolder:(id)sender {
+    NSOpenPanel *panel=[NSOpenPanel openPanel];
+    panel.canChooseDirectories=YES;panel.canChooseFiles=NO;panel.allowsMultipleSelection=NO;
+    panel.prompt=VIMLocalized(@"settings.add-folder", @"Add Folder");
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
+        if(response!=NSModalResponseOK||!panel.URL)return;
+        NSString *baseName=panel.URL.lastPathComponent.length?panel.URL.lastPathComponent:@"SharedFolder";
+        baseName=[[baseName componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:\0"]] componentsJoinedByString:@"-"];
+        if(!baseName.length||[baseName isEqual:@"."]||[baseName isEqual:@".."])baseName=@"SharedFolder";
+        NSMutableArray *list=[self.machine.editableConfiguration[@"SharedFolders"] mutableCopy]?:[NSMutableArray array];
+        NSMutableSet *used=[NSMutableSet set];
+        for(NSDictionary *d in list)if(d[@"Name"])[used addObject:d[@"Name"]];
+        NSString *name=baseName;
+        for(NSUInteger idx=2;[used containsObject:name];idx++)
+            name=[NSString stringWithFormat:@"%@-%lu",baseName,(unsigned long)idx];
+        [list addObject:@{@"Name":name,@"Path":panel.URL.path,@"ReadOnly":@NO}];
+        if([self commitSettings:@{@"SharedFolders":list,@"SharedFoldersEnabled":@YES}]) {
+            [VIMSession vmwareToolsPreferencesChangedForMachine:self.machine];
+            [self render];
+        }
+    }];
+}
+- (void)toggleWindowsSharedFolderReadOnly:(NSButton *)sender {
+    NSString *name=sender.identifier;
+    if(!name.length)return;
+    NSMutableArray *list=[self.machine.editableConfiguration[@"SharedFolders"] mutableCopy]?:[NSMutableArray array];
+    BOOL ro=(sender.state==NSControlStateValueOn);
+    for(NSUInteger i=0;i<list.count;i++)if([list[i][@"Name"] isEqual:name]) {
+        NSMutableDictionary *d=[list[i] mutableCopy];d[@"ReadOnly"]=@(ro);list[i]=d;
+    }
+    if([self commitSettings:@{@"SharedFolders":list}]) {
+        [VIMSession vmwareToolsPreferencesChangedForMachine:self.machine];
+        [self render];
+    }
+}
+- (void)revealWindowsSharedFolder:(NSButton *)sender {
+    NSString *path=sender.identifier;
+    if(path.length)[NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
+}
+- (void)removeWindowsSharedFolder:(NSButton *)sender {
+    NSString *name=sender.identifier;
+    if(!name.length)return;
+    NSMutableArray *list=[NSMutableArray array];
+    for(NSDictionary *d in self.machine.editableConfiguration[@"SharedFolders"]?:@[])
+        if(![d[@"Name"] isEqual:name])[list addObject:d];
+    if([self commitSettings:@{@"SharedFolders":list}]) {
+        [VIMSession vmwareToolsPreferencesChangedForMachine:self.machine];
+        [self render];
+    }
 }
 - (BOOL)commitSettings:(NSDictionary *)settings {
     NSError *error=nil;if(![self.machine saveSettings:settings error:&error]){VIMPresentError(error,self.window);return NO;}

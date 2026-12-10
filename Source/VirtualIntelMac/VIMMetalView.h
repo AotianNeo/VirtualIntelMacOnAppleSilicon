@@ -1,9 +1,20 @@
 #import <Cocoa/Cocoa.h>
 #import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
 NS_ASSUME_NONNULL_BEGIN
-/// Shared PVG frame consumer. Caller retains frame ownership until completion.
+/// Shared PVG / IOSurface frame consumer. Caller retains frame ownership until completion.
 @interface VIMMetalView : NSView
+@property(nonatomic, readonly, nullable) id<MTLDevice> device;
 @property(nonatomic, copy, nullable) void (^inputHandler)(NSArray<NSDictionary *> *events);
+@property(nonatomic, copy, nullable) void (^windowVisibilityChanged)(BOOL visible, BOOL focused, uint32_t hostHz, BOOL inputPulse);
+@property(nonatomic, copy, nullable) void (^vsyncTickHandler)(uint64_t timestampNs, uint32_t hostHz);
+@property(nonatomic, copy, nullable) void (^mouseFocusChanged)(BOOL entered);
+@property(nonatomic, copy, nullable) void (^clipboardPasteRequested)(void);
+- (void)updateWindowVisibility;
+- (BOOL)isWindowVisiblyPresented;
+- (void)noteGuestInputPulse;
+- (void)setVsyncArmed:(BOOL)armed targetHz:(uint32_t)targetHz;
+- (uint32_t)currentHostRefreshHz;
 /// Explicit diagnostic only; the session reports the normal QMP input reply.
 @property(nonatomic, copy, nullable) void (^diagnosticInputObserver)(CFTimeInterval queued, NSError * _Nullable error);
 @property(nonatomic) BOOL displaySleeping;
@@ -37,6 +48,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Developer-controlled until qualified: wait for a swap drawable away from
 /// the input thread, selecting the newest immutable source before encoding.
 @property(nonatomic) BOOL asynchronousDrawableAcquisition;
+/// Target refresh rate (0 = automatic host display rate). When >60 on a
+/// ProMotion panel, boosts frame rate during active frame bursts.
+@property(nonatomic) NSUInteger targetRefreshRateHz;
+/// Lightweight recent FPS/frame-time snapshot for interactive UI displays.
+- (NSDictionary *)livePerformanceSnapshot;
 /// Explicit developer-only measurement; GPU fingerprints, not full-image CPU
 /// readback. Off in normal launches. No guest or input connection is touched.
 - (void)setFingerprintMeasurementEnabled:(BOOL)enabled;
@@ -53,6 +69,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// not mutate/recycle the surface until completion. Retains storage through
 /// Metal use; completion is a resource-release signal, not scanout evidence.
 - (void)presentSurface:(IOSurfaceRef)surface width:(NSUInteger)width height:(NSUInteger)height
+    completion:(void (^)(BOOL presented))completion;
+/// Zero-copy cached IOSurface-backed texture presenter (slot transport).
+- (void)presentTexture:(id<MTLTexture>)texture width:(NSUInteger)width height:(NSUInteger)height
     completion:(void (^)(BOOL presented))completion;
 @end
 NS_ASSUME_NONNULL_END
