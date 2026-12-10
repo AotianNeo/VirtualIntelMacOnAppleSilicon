@@ -37,7 +37,7 @@ def emit(path):
     control=(ENGINE/'Sources/Engine/Engine.swift').read_text();translator=(ENGINE/'Sources/CEngine/translate.c').read_text()
     if 'config.page_rep = environment["LC_HVDBT_PAGE_REP"] == "1"' not in control:raise ValueError('explicit default-OFF config missing')
     if 'cfg.page_rep' not in translator:raise ValueError('emitter mode missing')
-    prefix=PREFIX.replace('HEADER',json.dumps(str(header))).replace('TYPEDEFS',typedef(source,'MonCpu')+'\n'+typedef(source,'Walk'))
+    prefix=PREFIX.replace('HEADER',json.dumps(str(header))).replace('TYPEDEFS',typedef(source,'JumpCacheEntry')+'\n'+typedef(source,'CpuidCacheEntry')+'\n'+typedef(source,'MonCpu')+'\n'+typedef(source,'Walk'))
     data=prefix+bodies+'\n'+dispatch+CHECKS;path.write_text(data)
     receipt=dict(schema=1,result='ACTUAL_C_FIXTURE_EMITTED_NOT_YET_RUN',monitor_sha256=hashlib.sha256(source.encode()).hexdigest(),header_sha256=hashlib.sha256(header.read_bytes()).hexdigest(),generated_c_sha256=hashlib.sha256(data.encode()).hexdigest(),actual_functions=names,actual_dispatch_prologue_and_REP_case=True,guest_or_generated_code_executed=False,limits=['x86_walk, faults, locks, backing RAM and integer acquire/release leaves are stubs; no real MMU, SMP race, ARM barrier or executable code runs.','Actual service/copy/tracked/site functions execute on synthetic Walk metadata; current-permission errors are scripted walk returns.','Dispatch slice runs the actual REP and dead-block cases and supplies their actual progress classification to a stub exit_check.','Ordinary external data writes are modeled as allowed races, never claimed excluded by mon_lock.'])
     path.with_suffix('.json').write_text(json.dumps(receipt,indent=2)+'\n');print(json.dumps(receipt,sort_keys=True))

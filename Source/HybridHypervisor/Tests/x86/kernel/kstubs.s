@@ -289,9 +289,9 @@ _u_lsl_lar:
     jz 7f
     movabsq $0xabcdef0123456789, %rax
     cmpq %rax, %rcx
-    je 8f
+    je 9f
 7:  orq $8, %rdi
-8:
+9:
     movq $1, %rax
     syscall
     ud2

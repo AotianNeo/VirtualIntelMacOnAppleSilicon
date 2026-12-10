@@ -340,7 +340,7 @@ final class HybridHarness {
                 engine_tally_write(handle)
                 let tally = (try? String(contentsOfFile: tallyPath, encoding: .utf8)) ?? ""
                 for reason in [
-                    "unknown opcode", "x87: f2xm1", "hlt", "far return", "mov cr8", "rdmsr 0x1b", "wrmsr 0x277",
+                    "unknown opcode", "x87 with an exception unmasked or pending", "hlt", "far return", "mov cr8", "rdmsr 0x1b", "wrmsr 0x277",
                     "mmio form", "verr", "BCD adjust"
                 ]
                 where !tally.contains(reason) {
