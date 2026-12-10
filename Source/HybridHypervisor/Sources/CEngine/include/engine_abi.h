@@ -564,6 +564,7 @@ typedef struct {
     // Cached expected GDT descriptors for zero-WP EL0 live-GDT MOV SEG fast path (for SEG_FS, non-base bits 0x00FFFF000000FFFF).
     uint64_t seg_fast_desc[6];
     uint64_t tsc_aux;
+    uint64_t x87_turbo_tmp[6];
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.

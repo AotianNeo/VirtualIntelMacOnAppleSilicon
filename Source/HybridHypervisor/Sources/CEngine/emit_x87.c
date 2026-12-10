@@ -1800,6 +1800,24 @@ int emit_x87_fldcw_fist_bracket(const Insn *list, int start_idx, int count) {
     return 3;
 }
 
+// Turbo x87 allocates up to 6 live stack slots dynamically across ARM64 d26..d31 (never touching d16..d23,
+// which hold resident ymm0..7 upper halves, or d24/d25 = V_S0/V_S1 scratch).
+#define TURBO_V_BASE 26
+#define TURBO_MAX_LIVE 6
+
+static inline u8 turbo_alloc_reg(u32 *free_regs) {
+    int bit = __builtin_ctz(*free_regs);
+    *free_regs &= ~(1u << bit);
+    return (u8)(TURBO_V_BASE + bit);
+}
+
+static inline void turbo_free_slot(u8 reg_of[8], u32 *free_regs, int s) {
+    if (reg_of[s] != 0xFF) {
+        *free_regs |= 1u << (reg_of[s] - TURBO_V_BASE);
+        reg_of[s] = 0xFF;
+    }
+}
+
 int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx, int count) {
     if (!tr_can_add_pending())
         return 0;
@@ -1890,6 +1908,7 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
             if (!(next_occ & (1u << _s))) { \
                 next_read |= 1u << _s; \
                 next_occ |= 1u << _s; \
+                if (__builtin_popcount(next_occ) > TURBO_MAX_LIVE) goto stop_scan; \
             } \
         } while (0)
 
@@ -1900,6 +1919,7 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
                 next_need_emp |= 1u << _s; \
             next_top = _s; \
             next_occ |= 1u << _s; \
+            if (__builtin_popcount(next_occ) > TURBO_MAX_LIVE) goto stop_scan; \
             next_emp &= ~(1u << _s); \
         } while (0)
 
@@ -1942,6 +1962,7 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
                 if (t.rm > 0) {
                     int _sk = (next_top + t.rm) & 7;
                     next_occ |= 1u << _sk;
+                    if (__builtin_popcount(next_occ) > TURBO_MAX_LIVE) goto stop_scan;
                     next_emp &= ~(1u << _sk);
                     next_written |= 1u << _sk;
                 }
@@ -2087,7 +2108,19 @@ stop_scan:
     ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     ubfx(0, S2, S3, 0, 3); // entry_top (0..7)
 
-    // 2. Load entry slots into d16..d23, specialized for TOP == 0.
+    // 2. Allocate entry slots in d26..d31 and load entry values, specialized for TOP == 0.
+    u8 reg_of[8], init_reg_of[8];
+    for (int k = 0; k < 8; k++) {
+        reg_of[k] = 0xFF;
+        init_reg_of[k] = 0xFF;
+    }
+    u32 free_regs = (1u << TURBO_MAX_LIVE) - 1u;
+    for (int k = 0; k < 8; k++) {
+        if (read_entry & (1u << k)) {
+            reg_of[k] = turbo_alloc_reg(&free_regs);
+            init_reg_of[k] = reg_of[k];
+        }
+    }
     bool need_top_pro = (read_entry != 0 || need_emp != 0);
     u32 *top_nz_pro = NULL;
     if (need_top_pro) {
@@ -2123,15 +2156,12 @@ stop_scan:
         }
         for (int k = 0; k < 8; k++) {
             if (read_entry & (1u << k))
-                v_ldst_d(true, 16 + k, CTX, CTX_FP_D_OFFSET + (u32)(k * 8));
+                v_ldst_d(true, init_reg_of[k], CTX, CTX_FP_D_OFFSET + (u32)(k * 8));
         }
     }
     u32 *body_start = tr_cc;
 
-    // 3. Emit region body using virtual x87 register file d16..d23.
-    u8 reg_of[8];
-    for (int k = 0; k < 8; k++)
-        reg_of[k] = (u8)(16 + k);
+    // 3. Emit region body using dynamic virtual x87 register file in d26..d31.
     u32 dirty = 0;
     int emit_top = 0;
     bool c1_dirty = false, wrote_fsw_cc = false;
@@ -2152,6 +2182,8 @@ stop_scan:
             case TK_FLD_M32: {
                 Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 4);
                 emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
                 vldst(2, true, V_S0, a);
                 v_fcvt_s_to_d(reg_of[emit_top], V_S0);
                 dirty |= 1u << emit_top;
@@ -2161,6 +2193,8 @@ stop_scan:
             case TK_FLD_M64: {
                 Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 8);
                 emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
                 vldst(3, true, reg_of[emit_top], a);
                 dirty |= 1u << emit_top;
                 c1_dirty = true;
@@ -2170,6 +2204,8 @@ stop_scan:
                 Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 4);
                 ldst(1, 4, S0, a);
                 emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
                 v_scvtf_d_w(reg_of[emit_top], S0);
                 dirty |= 1u << emit_top;
                 c1_dirty = true;
@@ -2180,6 +2216,8 @@ stop_scan:
                 ldst(1, 2, S0, a);
                 sbfx(0, S0, S0, 0, 16);
                 emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
                 v_scvtf_d_w(reg_of[emit_top], S0);
                 dirty |= 1u << emit_top;
                 c1_dirty = true;
@@ -2187,12 +2225,16 @@ stop_scan:
             }
             case TK_FLDZ:
                 emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
                 E(0x4F00E400u | reg_of[emit_top]); // movi v<dst>.16b, #0
                 dirty |= 1u << emit_top;
                 c1_dirty = true;
                 break;
             case TK_FLD1:
                 emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
                 E(0x1E6E1000u | reg_of[emit_top]); // fmov d<dst>, #1.0
                 dirty |= 1u << emit_top;
                 c1_dirty = true;
@@ -2207,15 +2249,19 @@ stop_scan:
                 };
                 movimm(S0, cst_bits[t.cst_idx]);
                 emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
                 E(0x9E670000u | (u32)S0 << 5 | (u32)reg_of[emit_top]); // fmov d<dst>, x16
                 dirty |= 1u << emit_top;
                 c1_dirty = true;
                 break;
             }
             case TK_FLD_ST: {
-                int src_s = (emit_top + t.rm) & 7;
+                int src_r = reg_of[(emit_top + t.rm) & 7];
                 int dst_s = (emit_top - 1) & 7;
-                v_fmov_d(reg_of[dst_s], reg_of[src_s]);
+                if (reg_of[dst_s] == 0xFF)
+                    reg_of[dst_s] = turbo_alloc_reg(&free_regs);
+                v_fmov_d(reg_of[dst_s], src_r);
                 emit_top = dst_s;
                 dirty |= 1u << dst_s;
                 c1_dirty = true;
@@ -2249,14 +2295,19 @@ stop_scan:
             case TK_FST_ST:
                 if (t.rm > 0) {
                     int sk = (emit_top + t.rm) & 7;
+                    if (reg_of[sk] == 0xFF)
+                        reg_of[sk] = turbo_alloc_reg(&free_regs);
                     v_fmov_d(reg_of[sk], reg_of[emit_top]);
                     dirty |= 1u << sk;
                 }
-                if (t.pop)
+                if (t.pop) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
                     emit_top = (emit_top + 1) & 7;
+                }
                 c1_dirty = true;
                 break;
             case TK_FFREE:
+                turbo_free_slot(reg_of, &free_regs, (emit_top + t.rm) & 7);
                 c1_dirty = true;
                 break;
             case TK_ARITH_MEM: {
@@ -2295,8 +2346,10 @@ stop_scan:
                           (t.arith_op == 4 || t.arith_op == 5) ? 0x1E603800u : 0x1E601800u;
                 E(enc | (u32)rm_v << 16 | (u32)rn << 5 | (u32)d_a);
                 dirty |= 1u << dst_s;
-                if (t.pop)
+                if (t.pop) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
                     emit_top = (emit_top + 1) & 7;
+                }
                 c1_dirty = true;
                 break;
             }
@@ -2336,8 +2389,10 @@ stop_scan:
                 } else {
                     emit_turbo_fcom_flags(reg_of[emit_top], V_S1, t.cmp_ordered);
                 }
-                if (t.pop_count)
-                    emit_top = (emit_top + t.pop_count) & 7;
+                for (int p = 0; p < t.pop_count; p++) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
+                    emit_top = (emit_top + 1) & 7;
+                }
                 c1_dirty = false;
                 wrote_fsw_cc = true;
                 break;
@@ -2372,8 +2427,10 @@ stop_scan:
                 } else {
                     emit_turbo_fcom_flags(reg_of[emit_top], db, t.cmp_ordered);
                 }
-                if (t.pop_count)
-                    emit_top = (emit_top + t.pop_count) & 7;
+                for (int p = 0; p < t.pop_count; p++) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
+                    emit_top = (emit_top + 1) & 7;
+                }
                 c1_dirty = false;
                 wrote_fsw_cc = true;
                 break;
@@ -2388,8 +2445,10 @@ stop_scan:
                     vldst(2, false, V_S0, a);
                 }
                 region_mutated = true;
-                if (t.pop)
+                if (t.pop) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
                     emit_top = (emit_top + 1) & 7;
+                }
                 c1_dirty = true;
                 break;
             }
@@ -2415,8 +2474,10 @@ stop_scan:
                 cset(R_PF, 7);
                 axflag();
                 mov_reg(1, R_AF, R_PF);
-                if (t.pop)
+                if (t.pop) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
                     emit_top = (emit_top + 1) & 7;
+                }
                 c1_dirty = true;
                 break;
             }
@@ -2454,12 +2515,40 @@ stop_scan:
                     STUB_OFF_X87_FSCALE,
                 };
                 v_fmov_d(V_S0, reg_of[emit_top]);
-                if (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7 || t.trans_op == 8)
+                bool two_args = (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7 || t.trans_op == 8);
+                bool pops_st0 = (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7);
+                if (two_args)
                     v_fmov_d(V_S1, reg_of[(emit_top + 1) & 7]);
+                u32 save_mask = 0;
+                for (int s = 0; s < 8; s++) {
+                    if (reg_of[s] == 0xFF || s == emit_top)
+                        continue;
+                    if (pops_st0 && s == ((emit_top + 1) & 7))
+                        continue;
+                    save_mask |= 1u << (reg_of[s] - TURBO_V_BASE);
+                }
+                if (t.trans_op == 8)
+                    save_mask &= 1u; // L_fscale_core only clobbers d24, d26
+                if (save_mask) {
+                    movimm(S0, __builtin_offsetof(EngineCtx, x87_turbo_tmp));
+                    add_reg(1, 0, 0, S0, CTX, S0, 0);
+                    for (int b = 0; b < TURBO_MAX_LIVE; b++) {
+                        if (save_mask & (1u << b))
+                            v_ldst_d(false, TURBO_V_BASE + b, S0, (u32)(b * 8));
+                    }
+                }
                 movimm(S1, 0x80);
                 bl_abs(STUB(PRIV_VA + OFF_STUBS + trans_stubs[t.trans_op]));
                 slow_b[nslow++] = tr_cc;
                 cbz(1, 0, S4, 0);
+                if (save_mask) {
+                    movimm(S0, __builtin_offsetof(EngineCtx, x87_turbo_tmp));
+                    add_reg(1, 0, 0, S0, CTX, S0, 0);
+                    for (int b = 0; b < TURBO_MAX_LIVE; b++) {
+                        if (save_mask & (1u << b))
+                            v_ldst_d(true, TURBO_V_BASE + b, S0, (u32)(b * 8));
+                    }
+                }
                 if (t.trans_op == 0 || t.trans_op == 1 || t.trans_op == 5 || t.trans_op == 8) {
                     v_fmov_d(reg_of[emit_top], V_S0);
                     dirty |= 1u << emit_top;
@@ -2467,12 +2556,15 @@ stop_scan:
                     v_fmov_d(reg_of[emit_top], V_S0);
                     dirty |= 1u << emit_top;
                     emit_top = (emit_top - 1) & 7;
+                    if (reg_of[emit_top] == 0xFF)
+                        reg_of[emit_top] = turbo_alloc_reg(&free_regs);
                     if (t.trans_op == 2)
                         v_fmov_d(reg_of[emit_top], V_S1);
                     else
                         E(0x1E6E1000u | reg_of[emit_top]); // fmov d<dst>, #1.0
                     dirty |= 1u << emit_top;
                 } else {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
                     emit_top = (emit_top + 1) & 7;
                     v_fmov_d(reg_of[emit_top], V_S0);
                     dirty |= 1u << emit_top;
@@ -2666,7 +2758,7 @@ stop_scan:
             if (!(read_entry & (1u << k)))
                 continue;
             emit_slot_d_addr(S1, k);
-            v_ldst_d(true, 16 + k, S1, CTX_FP_D_OFFSET);
+            v_ldst_d(true, init_reg_of[k], S1, CTX_FP_D_OFFSET);
         }
         b_rel((int)(body_start - tr_cc));
     }

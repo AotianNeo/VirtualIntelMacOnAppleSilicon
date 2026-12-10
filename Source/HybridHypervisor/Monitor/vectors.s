@@ -1959,7 +1959,7 @@ L_x87_cst_tbl:
 //   - w17 == 0x00: wrapper mode from emit_x87() via CTX (x18); reads/commits fp_d/fp_top/x87_fast.
 //   - w17 == 0x80: Turbo core mode from emit_x87_turbo_region(); input(s) in d24 (and d25),
 //     output(s) in d24 (and d25 for fsincos), w24 = 0 ok / 1 fallback.
-//     MUST preserve d16..d23, x22, x23, x29, NZCV, and execute no bl.
+//     MUST preserve d16..d23 (resident ymm0-7 upper halves), x22, x23, x29, NZCV, and execute no bl.
     .org _stub_base + 0x4E00
     .balign 8
 L_x87_trans_consts:
@@ -2833,7 +2833,7 @@ L_fyl2xp1_core:
     ret
 
 // 31. FSCALE (D9 FD): d24 (ST0) = ST0 * 2^trunc(ST1 (d25)). Never modifies NZCV.
-// L_fscale_core uses ONLY x16, x20, x24, d24, d26 (never x29/x22/x23/d16..d23/d25) for Turbo safety.
+// L_fscale_core uses ONLY x16, x20, x24, d24, d26 (never x29/x22/x23/d16..d23/d25; caller saves d26 if live in Turbo).
     .org _stub_base + 0x7700
     .globl _stub_x87_fscale
 _stub_x87_fscale:
