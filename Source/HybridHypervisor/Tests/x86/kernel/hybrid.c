@@ -2195,8 +2195,8 @@ static void test_x87_memory(u64 root) {
 }
 
 void kmain(void) {
-    __asm__ volatile("mov $0x10, %%ax\n mov %%ax, %%ds\n mov %%ax, %%es\n mov %%ax, %%ss\n" : : : "ax");
     tables();
+    __asm__ volatile("mov $0x10, %%ax\n mov %%ax, %%ds\n mov %%ax, %%es\n mov %%ax, %%ss\n" : : : "ax");
     u64 root = read_cr3();
     test_ram_map(root);
     test_fallback_state();

@@ -81,6 +81,7 @@ check_same x87-loads t_x87_loads
 check_same shr16 t_shr16
 "$engine" "$images/t_shr16" 1 || fail=1
 "$engine" "$images/t_sse_scalar_lanes" || fail=1
+"$engine" "$images/t_aesni" > /dev/null && echo "pass aes-ni (FIPS-197)" || { echo "FAIL aes-ni"; fail=1; }
 "$engine" "$images/t_bmi" > /dev/null && echo "pass bmi1/bmi2" || { echo "FAIL bmi1/bmi2"; fail=1; }
 "$engine" "$images/t_fx" > /dev/null && echo "pass fxsave and fxrstor round trips, both formats" || { echo "FAIL fxsave and fxrstor"; fail=1; }
 "$engine" "$images/t_vex" > /dev/null && echo "pass avx/avx2/fma3/f16c/sse4/mmx/gather" || { echo "FAIL avx/avx2/fma3/f16c/sse4/mmx/gather"; fail=1; }

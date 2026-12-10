@@ -124,6 +124,26 @@ BODY = """
     pmovmskb %xmm4,%eax
     movmskps %xmm6,%edx
     aesenc %xmm5,%xmm14
+    pxor 0x600(%r15),%xmm12
+    aesenc 0x610(%r15),%xmm12
+    aesenc 0x620(%r15),%xmm12
+    aesenc 0x630(%r15),%xmm12
+    aesenclast 0x640(%r15),%xmm12
+    pxor 0x600(%r15),%xmm14
+    aesenc 0x610(%r15),%xmm14
+    aesenc 0x620(%r15),%xmm14
+    aesenc 0x630(%r15),%xmm14
+    aesenc 0x640(%r15),%xmm14
+    aesenc 0x650(%r15),%xmm14
+    aesenc 0x660(%r15),%xmm14
+    aesenc 0x670(%r15),%xmm14
+    aesenc 0x680(%r15),%xmm14
+    aesenc 0x690(%r15),%xmm14
+    aesenc 0x6a0(%r15),%xmm14
+    aesenc 0x6b0(%r15),%xmm14
+    aesenc 0x6c0(%r15),%xmm14
+    aesenc 0x6d0(%r15),%xmm14
+    aesenclast 0x6e0(%r15),%xmm14
     pclmulqdq $0x11,%xmm5,%xmm15
     stmxcsr 0x210(%r15)
     ldmxcsr 0x210(%r15)
@@ -153,7 +173,7 @@ def generate():
     s += ["    vzeroupper", "    popq %r15", "    popq %rbx", "    ret"]
     c = r"""#include "flatlibc.h"
 void ys_run(void);
-unsigned char ys_buf[8192] __attribute__((aligned(64)));
+unsigned char ys_buf[8192] __attribute__((aligned(4096)));
 int flat_main(unsigned long a0, unsigned long a1) {
     for (int i = 0; i < 8192; i++) ys_buf[i] = (unsigned char)(i * 29 + 7);
     for (int i = 0; i < 16; i++) ((float *)ys_buf)[i] = 1.0f + i * 0.375f;

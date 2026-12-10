@@ -5956,8 +5956,8 @@ static bool try_compat_copy_window(u32 init_sr, u16 init_sel, u64 init_d, u32 ol
     return true;
 }
 
-// mov to a segment register, or pop. In 64-bit mode es, ds and ss do nothing but be noted; fs and gs take their base. In compatibility mode these are the
-// checks of a real load, since nothing else will make them.
+// mov to a segment register, or pop. Validates descriptors in both compatibility and 64-bit kernel mode
+// per Intel SDM / QEMU seg_helper.c; fs and gs update their hidden base from the GDT/LDT (0 on null).
 static void do_mov_seg(void) {
     u32 sr = (u32)c->x[R_S0] & 7, pop = (u32)(c->x[R_S0] >> 8) & 15, sel = (u32)c->x[R_S1] & 0xffff;
     u64 d = 0;
@@ -5966,27 +5966,35 @@ static void do_mov_seg(void) {
         x86_ud();
         return;
     }
+    bool validate = c->compat || c->model_kernel;
     bool got = !null && desc_read(sel, &d);
-    if (!null && !got && (c->compat || sr >= SEG_FS)) {
+    if (!null && !got && (validate || sr >= SEG_FS)) {
         raise_gp(sel & ~3u, rip_here(c->elr - 4));
         return;
     }
-    if (c->compat) {
+    if (validate) {
         u32 rpl = sel & 3, dpl = desc_dpl(d), err = sel & ~3u;
         if (sr == SEG_SS) {
-            if (null || rpl != c->cpl || dpl != c->cpl || !(d & DESC_S) || (d & DESC_CODE) || !(d & DESC_RW)) {
-                raise_gp(err, rip_here(c->elr - 4));
-                return;
+            if (null) {
+                if (c->compat || c->cpl == 3 || rpl != c->cpl) {
+                    raise_gp(0, rip_here(c->elr - 4));
+                    return;
+                }
+            } else {
+                if (rpl != c->cpl || dpl != c->cpl || !(d & DESC_S) || (d & DESC_CODE) || !(d & DESC_RW)) {
+                    raise_gp(err, rip_here(c->elr - 4));
+                    return;
+                }
+                if (!(d & DESC_P)) {
+                    deliver(12, err, true, rip_here(c->elr - 4), false);
+                    return;
+                }
+                if (c->compat && (!desc_flat(d) || !(d & DESC_D) || (d & DESC_CONFORMING)))
+                    stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 13, sel, d);
             }
-            if (!(d & DESC_P)) {
-                deliver(12, err, true, rip_here(c->elr - 4), false);
-                return;
-            }
-            if (!desc_flat(d) || !(d & DESC_D) || (d & DESC_CONFORMING))
-                stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 13, sel, d);
         } else if (!null) {
             bool code = d & DESC_CODE, conforming = code && (d & DESC_CONFORMING);
-            if (!(d & DESC_S) || (code && !(d & DESC_RW)) || (!conforming && (dpl<c->cpl||dpl<rpl))) {
+            if (!(d & DESC_S) || (code && !(d & DESC_RW)) || (!conforming && (dpl < c->cpl || dpl < rpl))) {
                 raise_gp(err, rip_here(c->elr - 4));
                 return;
             }
@@ -5997,8 +6005,8 @@ static void do_mov_seg(void) {
         }
         if (sr != SEG_SS) {
             u32 old_seg_bad = c->seg_bad;
-            seg_note(sr, d, (u16)sel);
-            if (engine_compat_segments_bad(c->seg_bad,c->cpl)&(1u<<sr)) {
+            seg_note(sr, null ? 0 : d, (u16)sel);
+            if (c->compat && (engine_compat_segments_bad(c->seg_bad, c->cpl) & (1u << sr))) {
                 if (c->cpl == 0 && !pop && !null && (sr == SEG_DS || sr == SEG_ES) &&
                     try_compat_copy_window(sr, (u16)sel, d, old_seg_bad))
                     return;

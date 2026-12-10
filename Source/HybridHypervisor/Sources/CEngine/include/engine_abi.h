@@ -579,6 +579,9 @@ typedef struct {
     uint64_t prof_fill_kind[4];
     // Earliest EL1-owned Hyper-V direct-mode STIMER0..3 deadline in cntvct_el0 ticks (0 = none armed).
     uint64_t hv_stimer_deadline_cnt;
+    // Per-vCPU spill slots for fused AES-NI chains with >8 distinct memory round keys
+    // so preloading all keys before mutating dst[] stays strictly in v24..v31 without touching v16..v23 (V_YMM_HI).
+    uint64_t aes_key_scratch[9][2] __attribute__((aligned(16)));
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.

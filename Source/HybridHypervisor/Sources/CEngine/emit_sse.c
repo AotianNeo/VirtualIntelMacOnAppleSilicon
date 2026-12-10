@@ -1,5 +1,6 @@
 // SSE and SSE2 to NEON. Where supported, FPCR.AH selects alternate FP behavior for min/max and NaNs.
 // MXCSR status lives in FPSR. Unmasked FP exceptions cannot be trapped on this hardware, so the monitor stops on them.
+#include <stddef.h>
 #include "engine_api.h"
 #include "recip.h"
 #include "tr_internal.h"
@@ -968,7 +969,19 @@ static bool aes_has_branch_into(const Insn *list, int count, u64 lo_rip, u64 hi_
     return false;
 }
 
-static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k) {
+static int aes_find_or_add_disp(i64 *uniq_disp, int *n_mem, i64 disp) {
+    for (int i = 0; i < *n_mem; i++) {
+        if (uniq_disp[i] == disp)
+            return i;
+    }
+    if (*n_mem >= 16)
+        return -1;
+    int slot = (*n_mem)++;
+    uniq_disp[slot] = disp;
+    return slot;
+}
+
+static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k, u32 **done_branch) {
     if (start_idx + 2 * k > count)
         return 0;
     u8 dst[8];
@@ -976,11 +989,20 @@ static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k) {
     int mem_base = -1;
     i64 min_disp = 0, max_disp = 0;
     bool has_mem = false;
+    // Only allow memory operands in the chain when round 0 lane 0 itself accesses
+    // memory; otherwise a fault on a later round would report RIP at the reg-key
+    // pxor before pxor updated dst[0].
+    bool allow_mem = !list[start_idx].rm_reg;
+    i64 uniq_disp[16];
+    int n_mem = 0;
+    int mem_slot[16][8];
     const Insn *chain[16][8];
 
     for (int j = 0; j < k; j++) {
         const Insn *in = &list[start_idx + j];
         if (!aes_is_sse_xor(in) || !aes_simple_key_op(in, &mem_base))
+            return 0;
+        if (!allow_mem && !in->rm_reg)
             return 0;
         u32 bit = 1u << in->reg;
         if (dst_mask & bit)
@@ -989,6 +1011,10 @@ static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k) {
         dst[j] = in->reg;
         chain[0][j] = in;
         if (!in->rm_reg) {
+            int slot = aes_find_or_add_disp(uniq_disp, &n_mem, in->disp);
+            if (slot < 0)
+                return 0;
+            mem_slot[0][j] = slot;
             if (!has_mem) {
                 min_disp = max_disp = in->disp;
                 has_mem = true;
@@ -996,6 +1022,8 @@ static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k) {
                 if (in->disp < min_disp) min_disp = in->disp;
                 if (in->disp > max_disp) max_disp = in->disp;
             }
+            if (max_disp - min_disp > 4080)
+                return 0;
         }
     }
     for (int j = 0; j < k; j++) {
@@ -1013,10 +1041,18 @@ static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k) {
         int cand_mem_base = mem_base;
         i64 cand_min = min_disp, cand_max = max_disp;
         bool cand_has_mem = has_mem;
+        i64 cand_uniq[16];
+        int cand_n_mem = n_mem;
+        for (int m = 0; m < n_mem; m++)
+            cand_uniq[m] = uniq_disp[m];
         for (int j = 0; j < k; j++) {
             const Insn *in = &list[base_idx + j];
             bool d = false, l = false;
             if (!aes_is_op(in, &d, &l) || in->reg != dst[j] || !aes_simple_key_op(in, &cand_mem_base)) {
+                ok = false;
+                break;
+            }
+            if (!allow_mem && !in->rm_reg) {
                 ok = false;
                 break;
             }
@@ -1038,6 +1074,12 @@ static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k) {
                 break;
             }
             if (!in->rm_reg) {
+                int slot = aes_find_or_add_disp(cand_uniq, &cand_n_mem, in->disp);
+                if (slot < 0) {
+                    ok = false;
+                    break;
+                }
+                mem_slot[r + 1][j] = slot;
                 if (!cand_has_mem) {
                     cand_min = cand_max = in->disp;
                     cand_has_mem = true;
@@ -1050,12 +1092,15 @@ static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k) {
         }
         if (!ok)
             break;
-        if (cand_has_mem && (cand_max - cand_min) > 16384)
+        if (cand_has_mem && (cand_max - cand_min) > 4080)
             break;
         mem_base = cand_mem_base;
         min_disp = cand_min;
         max_disp = cand_max;
         has_mem = cand_has_mem;
+        n_mem = cand_n_mem;
+        for (int m = 0; m < n_mem; m++)
+            uniq_disp[m] = cand_uniq[m];
         rounds = r + 1;
         final_last = r_last;
         if (final_last)
@@ -1068,64 +1113,125 @@ static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k) {
     if (aes_has_branch_into(list, count, list[start_idx + 1].rip, list[start_idx + total - 1].rip))
         return 0;
 
+    _Static_assert(V_S0 >= V_YMM_HI + YMM_PINNED && V_S0 + 7 <= 31,
+                   "AES chain scratch pool must stay above pinned YMM upper halves");
+
     // Trigger #NM before touching alignment or guest registers when CR0.TS is set.
-    E(0x6E201C00u | V_S0 << 16 | V_S0 << 5 | V_S0);
+    E(0x6E201C00u | (u32)V_S0 << 16 | (u32)V_S0 << 5 | (u32)V_S0);
+    u32 *slow_br = NULL;
+    // Free NEON scratch pool is v24..v31 (8 regs, keeping v16..v23 / V_YMM_HI untouched).
+    // Chains with <= 8 distinct memory round keys stay entirely in v24..v31; longer chains
+    // (e.g. AES-128/256 with 11/15 keys) keep slots 0..6 in v24..v30 and spill slots 7..15
+    // into per-vCPU EngineCtx.aes_key_scratch while still preloading every guest key before
+    // mutating any dst[j].
+    int reg_cap = (n_mem <= 8) ? n_mem : 7;
     if (has_mem) {
-        align16(mem_base);
-        vldst(4, true, V_S2, (Addr){.base = mem_base, .imm = min_disp});
-        i64 p = (min_disp & ~0xfffLL) + 4096;
-        while (p <= (max_disp & ~0xfffLL)) {
-            vldst(4, true, V_S2, (Addr){.base = mem_base, .imm = p});
-            p += 4096;
+        // Run the fused path only when all referenced key addresses lie on the
+        // same 4 KiB page (and within 32-bit range in compat mode) as chain[0][0].
+        // Cross-page key schedules fall through to per-instruction emission so
+        // every fault reports exact RIP, CR2, and intermediate XMM state.
+        bool need_guard = (min_disp != max_disp) || (tr_compat && min_disp != 0);
+        if (need_guard) {
+            int a_reg = mem_base;
+            if (min_disp != 0) {
+                if (min_disp > 0 && min_disp < 4096) {
+                    add_imm(1, 0, 0, S0, mem_base, (u32)min_disp);
+                } else if (min_disp < 0 && -min_disp < 4096) {
+                    add_imm(1, 1, 0, S0, mem_base, (u32)(-min_disp));
+                } else {
+                    movimm(S4, (u64)min_disp);
+                    add_reg(1, 0, 0, S0, mem_base, S4, 0);
+                }
+                a_reg = S0;
+            }
+            if (min_disp != max_disp) {
+                add_imm(1, 0, 0, S1, a_reg, (u32)(max_disp - min_disp));
+                logic_reg(1, 2, 0, S1, a_reg, S1);
+                lsr_imm(1, S1, S1, 12);
+                if (tr_compat)
+                    logic_sh(1, 1, 0, S1, S1, a_reg, 1, 32);
+            } else {
+                lsr_imm(1, S1, a_reg, 32);
+            }
+            slow_br = tr_cc;
+            cbz(1, 1, S1, 0);
         }
-        if (max_disp != min_disp)
-            vldst(4, true, V_S2, (Addr){.base = mem_base, .imm = max_disp});
+        // Safe because chain[0][0] itself is a 16-byte aligned [mem_base + disp0] operand.
+        align16(mem_base);
+        // Preload every distinct referenced round key before mutating any dst[j],
+        // loading chain[0][0]'s address (uniq_disp[0]) first:
+        //   - Unmapped page faults immediately at chain[0][0] with exact RIP & CR2.
+        //   - Never touches unreferenced intermediate pages.
+        //   - Concurrent SMP unmap between loads leaves dst[0..k-1] untouched so
+        //     restarting at chain[0][0] after #PF cannot corrupt partial rounds.
+        for (int m = 0; m < reg_cap; m++)
+            vldst(4, true, V_S0 + m, (Addr){.base = mem_base, .imm = uniq_disp[m]});
+        for (int m = reg_cap; m < n_mem; m++) {
+            vldst(4, true, V_S0 + 7, (Addr){.base = mem_base, .imm = uniq_disp[m]});
+            vldst(4, false, V_S0 + 7, (Addr){
+                .base = CTX,
+                .imm = (i64)__builtin_offsetof(EngineCtx, aes_key_scratch) + (m - 7) * 16
+            });
+        }
     }
 
+    int loaded_spill = -1;
     for (int r = 0; r < rounds; r++) {
-        bool shared_mem = !chain[r][0]->rm_reg;
-        for (int j = 1; j < k && shared_mem; j++) {
-            if (chain[r][j]->rm_reg || chain[r][j]->disp != chain[r][0]->disp)
-                shared_mem = false;
-        }
-        if (shared_mem)
-            vldst(4, true, V_MEM, (Addr){.base = mem_base, .imm = chain[r][0]->disp});
         for (int j = 0; j < k; j++) {
             int kr;
-            if (chain[r][j]->rm_reg)
+            if (chain[r][j]->rm_reg) {
                 kr = chain[r][j]->rm;
-            else {
-                if (!shared_mem)
-                    vldst(4, true, V_MEM, (Addr){.base = mem_base, .imm = chain[r][j]->disp});
-                kr = V_MEM;
+            } else {
+                int slot = mem_slot[r][j];
+                if (slot < reg_cap) {
+                    kr = V_S0 + slot;
+                } else {
+                    if (loaded_spill != slot) {
+                        vldst(4, true, V_S0 + 7, (Addr){
+                            .base = CTX,
+                            .imm = (i64)__builtin_offsetof(EngineCtx, aes_key_scratch) + (slot - 7) * 16
+                        });
+                        loaded_spill = slot;
+                    }
+                    kr = V_S0 + 7;
+                }
             }
             RR(chain_dec ? 0x4E285800u : 0x4E284800u, dst[j], kr);
             if (!(r == rounds - 1 && final_last))
                 RR(chain_dec ? 0x4E287800u : 0x4E286800u, dst[j], dst[j]);
         }
     }
-    bool shared_final = !chain[rounds][0]->rm_reg;
-    for (int j = 1; j < k && shared_final; j++) {
-        if (chain[rounds][j]->rm_reg || chain[rounds][j]->disp != chain[rounds][0]->disp)
-            shared_final = false;
-    }
-    if (shared_final)
-        vldst(4, true, V_MEM, (Addr){.base = mem_base, .imm = chain[rounds][0]->disp});
     for (int j = 0; j < k; j++) {
         int kr;
-        if (chain[rounds][j]->rm_reg)
+        if (chain[rounds][j]->rm_reg) {
             kr = chain[rounds][j]->rm;
-        else {
-            if (!shared_final)
-                vldst(4, true, V_MEM, (Addr){.base = mem_base, .imm = chain[rounds][j]->disp});
-            kr = V_MEM;
+        } else {
+            int slot = mem_slot[rounds][j];
+            if (slot < reg_cap) {
+                kr = V_S0 + slot;
+            } else {
+                if (loaded_spill != slot) {
+                    vldst(4, true, V_S0 + 7, (Addr){
+                        .base = CTX,
+                        .imm = (i64)__builtin_offsetof(EngineCtx, aes_key_scratch) + (slot - 7) * 16
+                    });
+                    loaded_spill = slot;
+                }
+                kr = V_S0 + 7;
+            }
         }
         RRR(0x6E201C00u, dst[j], dst[j], kr);
+    }
+    if (slow_br) {
+        *done_branch = tr_cc;
+        b_rel(0);
+        *slow_br |= ((u32)(tr_cc - slow_br) & 0x7ffffu) << 5;
     }
     return total;
 }
 
-int emit_aes_chain(const Insn *list, int start_idx, int count) {
+int emit_aes_chain(const Insn *list, int start_idx, int count, u32 **done_branch) {
+    *done_branch = NULL;
     if (!aes_is_sse_xor(&list[start_idx]))
         return 0;
     int max_k = 0;
@@ -1141,11 +1247,11 @@ int emit_aes_chain(const Insn *list, int start_idx, int count) {
         max_k++;
     }
     if (max_k > 1) {
-        int n = try_aes_chain_k(list, start_idx, count, max_k);
+        int n = try_aes_chain_k(list, start_idx, count, max_k, done_branch);
         if (n > 0)
             return n;
     }
-    return try_aes_chain_k(list, start_idx, count, 1);
+    return try_aes_chain_k(list, start_idx, count, 1, done_branch);
 }
 
 // MMX: the operands in vectors whose upper halves are zero, the xmm form of the operation on those, and the low half written back. Every

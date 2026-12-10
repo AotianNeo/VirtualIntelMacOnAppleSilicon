@@ -316,7 +316,7 @@ void emit_int(const Insn *in, int live); // every non-control x86 op
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 void tr_alignment_forget(void); // emit_sse.c: the 16-byte alignments a block has checked
 bool tr_alignment_keeps(const Insn *in);
-int emit_aes_chain(const Insn *list, int start_idx, int count);
+int emit_aes_chain(const Insn *list, int start_idx, int count, u32 **done_branch);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 void emit_x87(const Insn *in); // OP_X87
 u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: fxsave and fxrstor at EL0, the monitor call the caller emits next as the slow path

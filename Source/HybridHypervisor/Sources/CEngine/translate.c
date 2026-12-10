@@ -1267,6 +1267,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         if (i == run_end) {
             *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
             run_done = NULL;
+            tr_alignment_forget();
         }
         insn_arm[i] = tr_cc;
         // Alignments checked earlier hold on the way down the block only: a branch back to here comes with other register values.
@@ -1309,17 +1310,23 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 continue;
             }
         }
-        if (!single && in->op == OP_SSE) {
-            int n = emit_aes_chain(list, i, count);
+        if (!run_done && !single && in->op == OP_SSE) {
+            u32 *aes_done = NULL;
+            int n = emit_aes_chain(list, i, count, &aes_done);
             if (n > 0) {
-                tr_alignment_forget();
-                for (int k = i + 1; k < i + n; k++) {
-                    insn_arm[k] = NULL;
-                    stats.op_insns[list[k].op & 127]++;
-                    stats.insns++;
+                if (aes_done) {
+                    run_done = aes_done;
+                    run_end = i + n;
+                } else {
+                    tr_alignment_forget();
+                    for (int k = i + 1; k < i + n; k++) {
+                        insn_arm[k] = NULL;
+                        stats.op_insns[list[k].op & 127]++;
+                        stats.insns++;
+                    }
+                    i += n - 1;
+                    continue;
                 }
-                i += n - 1;
-                continue;
             }
         }
         if (!single && in->op == OP_ALU && i + 1 < count) {
