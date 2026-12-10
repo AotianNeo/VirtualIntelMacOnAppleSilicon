@@ -28,6 +28,8 @@
 #include "qemu/timer.h"
 #include "hw/timer/i8254.h"
 #include "hw/timer/i8254_internal.h"
+#include "hw/isa/i8259_internal.h"
+#include "hw/intc/ioapic_internal.h"
 #include "qom/object.h"
 #include "trace.h"
 
@@ -37,6 +39,81 @@
 #define RW_STATE_MSB 2
 #define RW_STATE_WORD0 3
 #define RW_STATE_WORD1 4
+
+/*
+ * After 64 consecutive periodic PIT ch0 transitions (~1.75 s at 18.2 Hz) where
+ * IRQ0 is edge-triggered and masked in both 8259 PIC and IOAPIC, back off the
+ * host timer to a 1 Hz coalesced check so hpet=off guests do not incur 36.4 Hz
+ * main-loop wakeups for masked IRQs. Any PIT write or unmask resumes exact
+ * transition timing immediately.
+ */
+#define PIT_MASKED_STREAK_THRESHOLD 64u
+#define PIT_MASKED_POLL_NS          (1000 * SCALE_MS)
+
+static PITChannelState *pit_ch0_owner;
+static uint32_t pit_ch0_masked_streak;
+static bool pit_ch0_backed_off;
+static IOAPICCommonState *pit_cached_ioapic;
+
+static bool pit_masked_suppress_enabled(void)
+{
+    static int cached = -1;
+
+    if (unlikely(cached < 0)) {
+        const char *env = getenv("QEMU_PIT_MASKED_SUPPRESS");
+        cached = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static bool pit_ch0_irq_is_masked(void)
+{
+    uint64_t e0, e2;
+
+    if (!pit_masked_suppress_enabled()) {
+        return false;
+    }
+    if (!isa_pic) {
+        return false;
+    }
+    /*
+     * 8259 master IRQ0 must be edge-triggered, masked, and already have its
+     * IRR bit 0 latched from a prior rising edge so OCW3 IRR reads match.
+     */
+    if ((isa_pic->ltim || (isa_pic->elcr & 1)) ||
+        !(isa_pic->imr & 1) ||
+        !(isa_pic->irr & 1)) {
+        return false;
+    }
+    if (!pit_cached_ioapic) {
+        Object *obj = object_resolve_path_type("", TYPE_IOAPIC, NULL);
+        if (obj) {
+            pit_cached_ioapic = IOAPIC_COMMON(obj);
+        }
+    }
+    if (!pit_cached_ioapic) {
+        return false;
+    }
+    /* ISA IRQ0 maps to IOAPIC pin 2; guard pin 0 too against ExtINT routing. */
+    e2 = pit_cached_ioapic->ioredtbl[2];
+    e0 = pit_cached_ioapic->ioredtbl[0];
+    if (!(e2 & IOAPIC_LVT_MASKED) ||
+        ((e2 >> IOAPIC_LVT_TRIGGER_MODE_SHIFT) & 1) != IOAPIC_TRIGGER_EDGE) {
+        return false;
+    }
+    if (!(e0 & IOAPIC_LVT_MASKED)) {
+        return false;
+    }
+    return true;
+}
+
+static void pit_ch0_reset_masked_backoff(PITChannelState *s)
+{
+    if (s->irq_timer && s == pit_ch0_owner) {
+        pit_ch0_masked_streak = 0;
+        pit_ch0_backed_off = false;
+    }
+}
 
 typedef struct PITClass PITClass;
 DECLARE_CLASS_CHECKERS(PITClass, PIT,
@@ -89,6 +166,7 @@ static void pit_set_channel_gate(PITCommonState *s, PITChannelState *sc,
     case 5:
         if (sc->gate < val) {
             /* restart counting on rising edge */
+            pit_ch0_reset_masked_backoff(sc);
             sc->count_load_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             pit_irq_timer_update(sc, sc->count_load_time);
         }
@@ -97,6 +175,7 @@ static void pit_set_channel_gate(PITCommonState *s, PITChannelState *sc,
     case 3:
         if (sc->gate < val) {
             /* restart counting on rising edge */
+            pit_ch0_reset_masked_backoff(sc);
             sc->count_load_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             pit_irq_timer_update(sc, sc->count_load_time);
         }
@@ -110,6 +189,7 @@ static inline void pit_load_count(PITChannelState *s, int val)
 {
     if (val == 0)
         val = 0x10000;
+    pit_ch0_reset_masked_backoff(s);
     s->count_load_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->count = val;
     pit_irq_timer_update(s, s->count_load_time);
@@ -169,6 +249,9 @@ static void pit_ioport_write(void *opaque, hwaddr addr,
 
                 s->mode = (val >> 1) & 7;
                 s->bcd = val & 1;
+                if (channel == 0) {
+                    pit_ch0_reset_masked_backoff(s);
+                }
                 /* XXX: update irq timer ? */
             }
         }
@@ -273,6 +356,25 @@ static void pit_irq_timer_update(PITChannelState *s, int64_t current_time)
            irq_level,
            (double)(expire_time - current_time) / NANOSECONDS_PER_SECOND);
 #endif
+    if (expire_time != -1 && (s->mode == 2 || s->mode == 3) &&
+        s == pit_ch0_owner && pit_ch0_irq_is_masked()) {
+        if (pit_ch0_masked_streak < PIT_MASKED_STREAK_THRESHOLD) {
+            pit_ch0_masked_streak++;
+        }
+        if (pit_ch0_masked_streak >= PIT_MASKED_STREAK_THRESHOLD &&
+            irq_level == 0) {
+            int64_t now = MAX(current_time,
+                              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            pit_ch0_backed_off = true;
+            s->next_transition_time = now + PIT_MASKED_POLL_NS;
+            timer_mod(s->irq_timer, s->next_transition_time);
+            return;
+        }
+    } else if (s == pit_ch0_owner) {
+        pit_ch0_masked_streak = 0;
+        pit_ch0_backed_off = false;
+    }
+
     s->next_transition_time = expire_time;
     if (expire_time != -1)
         timer_mod(s->irq_timer, expire_time);
@@ -283,6 +385,20 @@ static void pit_irq_timer_update(PITChannelState *s, int64_t current_time)
 static void pit_irq_timer(void *opaque)
 {
     PITChannelState *s = opaque;
+
+    if (s == pit_ch0_owner && pit_ch0_backed_off) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        if (!s->irq_disabled && (s->mode == 2 || s->mode == 3) &&
+            pit_ch0_irq_is_masked()) {
+            s->next_transition_time = now + PIT_MASKED_POLL_NS;
+            timer_mod(s->irq_timer, s->next_transition_time);
+            return;
+        }
+        pit_ch0_backed_off = false;
+        pit_ch0_masked_streak = 0;
+        pit_irq_timer_update(s, now);
+        return;
+    }
 
     pit_irq_timer_update(s, s->next_transition_time);
 }
@@ -295,6 +411,7 @@ static void pit_reset(DeviceState *dev)
     pit_reset_common(pit);
 
     s = &pit->channels[0];
+    pit_ch0_reset_masked_backoff(s);
     if (!s->irq_disabled) {
         timer_mod(s->irq_timer, s->next_transition_time);
     }
@@ -307,6 +424,7 @@ static void pit_irq_control(void *opaque, int n, int enable)
     PITCommonState *pit = opaque;
     PITChannelState *s = &pit->channels[0];
 
+    pit_ch0_reset_masked_backoff(s);
     if (enable) {
         s->irq_disabled = 0;
         pit_irq_timer_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
@@ -330,6 +448,7 @@ static void pit_post_load(PITCommonState *s)
 {
     PITChannelState *sc = &s->channels[0];
 
+    pit_ch0_reset_masked_backoff(sc);
     if (sc->next_transition_time != -1 && !sc->irq_disabled) {
         timer_mod(sc->irq_timer, sc->next_transition_time);
     } else {
@@ -346,6 +465,10 @@ static void pit_realizefn(DeviceState *dev, Error **errp)
     s = &pit->channels[0];
     /* the timer 0 is connected to an IRQ */
     s->irq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pit_irq_timer, s);
+    pit_ch0_owner = s;
+    pit_ch0_masked_streak = 0;
+    pit_ch0_backed_off = false;
+    pit_cached_ioapic = NULL;
     qdev_init_gpio_out(dev, &s->irq, 1);
 
     memory_region_init_io(&pit->ioports, OBJECT(pit), &pit_ioport_ops,
