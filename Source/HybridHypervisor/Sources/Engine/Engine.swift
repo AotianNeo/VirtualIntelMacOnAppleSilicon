@@ -873,9 +873,6 @@ public final class Engine {
                 if !cacheWasReset { tr_link(site, kind, result.arm, result.key) } // or the site is in the old cache
                 tr_hash_insert(view, rip, result.arm) // so the next site with this target links in the monitor
             }
-            if options.hybrid {
-                _ = machine?.qosSample(hltEnter: false, hltExit: false)
-            }
         case Int(HC_SMC):
             _ = tr_invalidate_frame(c.pointee.req_a.0, UInt32(c.pointee.req_a.1))
         case Int(HC_VIEW_INVALIDATE_VA):

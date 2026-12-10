@@ -741,18 +741,17 @@ static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64
 
 static int hvdbt_qos_policy(void)
 {
-    static int mode = -1; /* 0=adaptive (default), 1=perf, 2=eco, 3=off (steady user_initiated) */
+    static int mode = -1; /* 0=adaptive (opt-in), 1=perf, 2=eco, 3=off (default: steady user_initiated) */
     if (unlikely(mode < 0)) {
         const char *s = getenv("LC_HVDBT_QOS");
         if (s && strcmp(s, "perf") == 0) {
             mode = 1;
         } else if (s && strcmp(s, "eco") == 0) {
             mode = 2;
-        } else if (s && (strcmp(s, "off") == 0 || strcmp(s, "0") == 0 ||
-                         strcmp(s, "steady") == 0 || strcmp(s, "user_initiated") == 0)) {
-            mode = 3;
-        } else {
+        } else if (s && strcmp(s, "adaptive") == 0) {
             mode = 0;
+        } else {
+            mode = 3;
         }
     }
     return mode;
@@ -852,10 +851,11 @@ static void hvdbt_qos_maybe_release_compute(uint64_t wall_now)
     }
 }
 
-/* 3-tier E-core-by-default QoS (never QOS_CLASS_BACKGROUND to avoid Darwin BG throttling):
+/* Steady QOS_CLASS_USER_INITIATED (tier 3) by default; opt-in 3-tier adaptive QoS
+ * via LC_HVDBT_QOS=adaptive (never QOS_CLASS_BACKGROUND to avoid Darwin BG throttling):
  *   tier 1: QOS_CLASS_UTILITY          (0x11, E-core placement for idle / <=12% duty)
  *   tier 2: QOS_CLASS_DEFAULT          (0x15, medium load 13%..24% duty)
- *   tier 3: QOS_CLASS_USER_INITIATED   (0x19, P/Super-core burst >=4 ms dense CPU or >=25% duty)
+ *   tier 3: QOS_CLASS_USER_INITIATED   (0x19, default steady / P-core >=0.5 ms burst or >=25% duty)
  *   tier 4: QOS_CLASS_USER_INTERACTIVE (0x21, explicit LC_HVDBT_QOS=perf only) */
 static void hvdbt_apply_qos_tier(HvCpu *cpu, uint8_t tier, uint64_t wall_now)
 {
@@ -904,29 +904,16 @@ static void hvdbt_set_qos(CPUState *cs)
     } else if (policy == 3) {
         cpu->qos_hold_until_ns = 0;
         hvdbt_apply_qos_tier(cpu, 3, wall_now);
-    } else if (cs->cpu_index == 0) {
+    } else {
         cpu->qos_hold_until_ns = wall_now + 2000000000ULL;
         hvdbt_apply_qos_tier(cpu, 3, wall_now);
-    } else {
-        cpu->qos_hold_until_ns = 0;
-        hvdbt_apply_qos_tier(cpu, 1, wall_now);
     }
 }
 
 static uint64_t hvdbt_qos_sleep_cap_ns(HvCpu *cpu, uint64_t wall_now)
 {
+    (void)cpu;
     uint64_t cap = 0;
-    if (cpu->qos_tier > 1) {
-        uint64_t wait_hold = cpu->qos_hold_until_ns > wall_now
-            ? (cpu->qos_hold_until_ns - wall_now) : 0ULL;
-        uint64_t win_end = cpu->qos_win_start_ns + 50000000ULL;
-        uint64_t wait_win = win_end > wall_now ? (win_end - wall_now) : 0ULL;
-        cap = MAX(wait_hold, wait_win);
-        if (cap < 50000000ULL) {
-            cap = 50000000ULL;
-        }
-        cap += 2000000ULL;
-    }
     if (__atomic_load_n(&hv.qos_compute_active, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&hv.qos_busy_mask, __ATOMIC_ACQUIRE) == 0) {
         uint64_t since = __atomic_load_n(&hv.qos_idle_since_ns, __ATOMIC_ACQUIRE);
@@ -968,34 +955,26 @@ static uint64_t hvdbt_qos_sample(HvCpu *cpu, bool from_hlt_enter, bool from_hlt_
     cpu->qos_last_cpu_ns = cpu_now;
     cpu->qos_win_cpu_ns += cpu_dt;
 
-    if (from_hlt_exit) {
-        cpu->qos_burst_cpu_ns = 0;
-        cpu->qos_burst_start_ns = wall_now;
-    } else {
-        if (cpu->qos_burst_cpu_ns == 0) {
-            cpu->qos_burst_start_ns = wall_now > cpu_dt ? (wall_now - cpu_dt) : wall_now;
-        }
-        cpu->qos_burst_cpu_ns += cpu_dt;
-        uint64_t burst_wall = wall_now > cpu->qos_burst_start_ns ? (wall_now - cpu->qos_burst_start_ns) : 0ULL;
-        /* Discard sparse idle accumulation (< 50% CPU density across > 12 ms wall time). */
-        if (burst_wall > 12000000ULL && cpu->qos_burst_cpu_ns * 2ULL < burst_wall) {
-            cpu->qos_burst_cpu_ns = cpu_dt;
-            cpu->qos_burst_start_ns = wall_now > cpu_dt ? (wall_now - cpu_dt) : wall_now;
-            burst_wall = cpu_dt;
-        }
-        /* Instant promotion to P/Super cores on >= 4 ms dense continuous thread CPU burst. */
-        if (cpu->qos_burst_cpu_ns >= 4000000ULL &&
-            (burst_wall <= 8000000ULL || cpu->qos_burst_cpu_ns * 2ULL >= burst_wall)) {
-            cpu->qos_hold_until_ns = wall_now + 300000000ULL;
-            if (cpu->qos_tier < 3) {
-                hvdbt_apply_qos_tier(cpu, 3, wall_now);
-            }
-        }
-        if (from_hlt_enter) {
-            cpu->qos_burst_cpu_ns = 0;
-            cpu->qos_burst_start_ns = wall_now;
+    if (cpu->qos_burst_cpu_ns == 0) {
+        cpu->qos_burst_start_ns = wall_now > cpu_dt ? (wall_now - cpu_dt) : wall_now;
+    }
+    cpu->qos_burst_cpu_ns += cpu_dt;
+    uint64_t burst_wall = wall_now > cpu->qos_burst_start_ns ? (wall_now - cpu->qos_burst_start_ns) : 0ULL;
+    /* Discard sparse idle accumulation (< 50% CPU density across > 12 ms wall time). */
+    if (burst_wall > 12000000ULL && cpu->qos_burst_cpu_ns * 2ULL < burst_wall) {
+        cpu->qos_burst_cpu_ns = cpu_dt;
+        cpu->qos_burst_start_ns = wall_now > cpu_dt ? (wall_now - cpu_dt) : wall_now;
+        burst_wall = cpu_dt;
+    }
+    /* Instant promotion to P/Super cores on >= 0.5 ms dense thread CPU burst. */
+    if (cpu->qos_burst_cpu_ns >= 500000ULL &&
+        (burst_wall <= 1000000ULL || cpu->qos_burst_cpu_ns * 2ULL >= burst_wall)) {
+        cpu->qos_hold_until_ns = wall_now + 300000000ULL;
+        if (cpu->qos_tier < 3) {
+            hvdbt_apply_qos_tier(cpu, 3, wall_now);
         }
     }
+    (void)from_hlt_exit;
 
     uint64_t win_ns = wall_now > cpu->qos_win_start_ns ? (wall_now - cpu->qos_win_start_ns) : 0ULL;
     if (win_ns >= 50000000ULL) {

@@ -1886,6 +1886,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self updateInstallationActivity];
     [self showWindow:nil];[self.window makeKeyAndOrderFront:nil];
     [self updateVMActivity];
+    dispatch_async(dispatch_get_main_queue(),^{ [weakSelf updateVMActivity]; });
     if(unavailableImages.count) {
         NSDictionary *settings=VIMImageClearedSelections(self.machine.editableConfiguration,unavailableImages);
         NSError *failure=nil;
@@ -4663,6 +4664,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(self.window.styleMask&NSWindowStyleMaskFullScreen)[self applyFullScreenMenuBarPreference];
     [self updateVMActivity];
 }
+- (void)windowDidBecomeMain:(NSNotification *)notification { [self updateVMActivity]; }
+- (void)windowDidResignMain:(NSNotification *)notification { [self updateVMActivity]; }
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     if(self.restoreToolbarAfterFullScreen) {
         self.window.toolbar.visible=YES;self.restoreToolbarAfterFullScreen=NO;
