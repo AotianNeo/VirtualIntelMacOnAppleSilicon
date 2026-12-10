@@ -1846,6 +1846,10 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
     int fused_arm_cc = -1;
 
     TurboOp ops[96];
+    u8 hist_peak[96];
+    u8 hist_freed[96];
+    int hist_n = 0;
+    u32 ever_freed = 0;
     for (int i = start_idx; i < max_end; i++) {
         const Insn *in = &list[i];
         TurboOp t = classify_turbo_x87(in);
@@ -1901,6 +1905,8 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
         u32 next_read = read_entry, next_written = written_occ;
         int next_top = top_off;
         bool next_s32 = need_store32;
+        u32 next_peak = next_occ;
+        u32 step_freed = 0;
 
         #define REQ_OCC(slot_expr) do { \
             int _s = (slot_expr) & 7; \
@@ -1908,7 +1914,7 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
             if (!(next_occ & (1u << _s))) { \
                 next_read |= 1u << _s; \
                 next_occ |= 1u << _s; \
-                if (__builtin_popcount(next_occ) > TURBO_MAX_LIVE) goto stop_scan; \
+                next_peak |= next_occ; \
             } \
         } while (0)
 
@@ -1919,12 +1925,13 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
                 next_need_emp |= 1u << _s; \
             next_top = _s; \
             next_occ |= 1u << _s; \
-            if (__builtin_popcount(next_occ) > TURBO_MAX_LIVE) goto stop_scan; \
+            next_peak |= next_occ; \
             next_emp &= ~(1u << _s); \
         } while (0)
 
         #define POP_ONE() do { \
             int _s = next_top & 7; \
+            step_freed |= 1u << _s; \
             next_occ &= ~(1u << _s); \
             next_emp |= 1u << _s; \
             next_top = (next_top + 1) & 7; \
@@ -1962,7 +1969,7 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
                 if (t.rm > 0) {
                     int _sk = (next_top + t.rm) & 7;
                     next_occ |= 1u << _sk;
-                    if (__builtin_popcount(next_occ) > TURBO_MAX_LIVE) goto stop_scan;
+                    next_peak |= next_occ;
                     next_emp &= ~(1u << _sk);
                     next_written |= 1u << _sk;
                 }
@@ -1971,6 +1978,7 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
                 break;
             case TK_FFREE: {
                 int _sk = (next_top + t.rm) & 7;
+                step_freed |= 1u << _sk;
                 next_occ &= ~(1u << _sk);
                 next_emp |= 1u << _sk;
                 break;
@@ -2029,6 +2037,22 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
         #undef REQ_OCC
         #undef PUSH_ONE
         #undef POP_ONE
+
+        // read_entry slots are pre-allocated in d26..d31 at region entry; verify the budget fits
+        // both this step and every earlier step in the region before committing it.
+        if (__builtin_popcount(next_peak | (next_read & ~ever_freed)) > TURBO_MAX_LIVE)
+            goto stop_scan;
+        if (next_read != read_entry) {
+            for (int j = 0; j < hist_n; j++) {
+                if (__builtin_popcount((u32)hist_peak[j] | (next_read & ~(u32)hist_freed[j])) > TURBO_MAX_LIVE)
+                    goto stop_scan;
+            }
+        }
+
+        hist_peak[hist_n] = (u8)next_peak;
+        hist_freed[hist_n] = (u8)ever_freed;
+        hist_n++;
+        ever_freed |= step_freed;
 
         top_off = next_top;
         sim_occ = next_occ;
@@ -2089,6 +2113,88 @@ stop_scan:
 
     int consumed = last_x87_idx - start_idx + 1;
     int body_end = fused_jcc_idx >= 0 ? (fused_jcc_idx - 1) : consumed;
+
+    // Dry-run the exact alloc/free sequence across d26..d31 so FXCH or aliasing can never exhaust free_regs.
+    {
+        u8 sim_reg[8];
+        for (int k = 0; k < 8; k++)
+            sim_reg[k] = 0xFF;
+        u32 sim_free = (1u << TURBO_MAX_LIVE) - 1u;
+        int sim_top = 0;
+        for (int k = 0; k < 8; k++) {
+            if (read_entry & (1u << k)) {
+                if (!sim_free)
+                    return 0;
+                sim_reg[k] = turbo_alloc_reg(&sim_free);
+            }
+        }
+        for (int idx = 0; idx < body_end; idx++) {
+            TurboOp t = ops[idx];
+            switch (t.kind) {
+                case TK_FLD_M32: case TK_FLD_M64: case TK_FILD_M32: case TK_FILD_M16:
+                case TK_FLDZ: case TK_FLD1: case TK_FLDCST: case TK_FLD_ST:
+                    sim_top = (sim_top - 1) & 7;
+                    if (sim_reg[sim_top] == 0xFF) {
+                        if (!sim_free) return 0;
+                        sim_reg[sim_top] = turbo_alloc_reg(&sim_free);
+                    }
+                    break;
+                case TK_FXCH:
+                    if (t.rm > 0) {
+                        int sk = (sim_top + t.rm) & 7;
+                        u8 tmp = sim_reg[sim_top];
+                        sim_reg[sim_top] = sim_reg[sk];
+                        sim_reg[sk] = tmp;
+                    }
+                    break;
+                case TK_FST_ST:
+                    if (t.rm > 0) {
+                        int sk = (sim_top + t.rm) & 7;
+                        if (sim_reg[sk] == 0xFF) {
+                            if (!sim_free) return 0;
+                            sim_reg[sk] = turbo_alloc_reg(&sim_free);
+                        }
+                    }
+                    if (t.pop) {
+                        turbo_free_slot(sim_reg, &sim_free, sim_top);
+                        sim_top = (sim_top + 1) & 7;
+                    }
+                    break;
+                case TK_FFREE:
+                    turbo_free_slot(sim_reg, &sim_free, (sim_top + t.rm) & 7);
+                    break;
+                case TK_ARITH_REG:
+                case TK_STORE_MEM:
+                case TK_FCOMI:
+                    if (t.pop) {
+                        turbo_free_slot(sim_reg, &sim_free, sim_top);
+                        sim_top = (sim_top + 1) & 7;
+                    }
+                    break;
+                case TK_CMP_MEM:
+                case TK_CMP_REG:
+                    for (int p = 0; p < t.pop_count; p++) {
+                        turbo_free_slot(sim_reg, &sim_free, sim_top);
+                        sim_top = (sim_top + 1) & 7;
+                    }
+                    break;
+                case TK_TRANS:
+                    if (t.trans_op == 2 || t.trans_op == 3) {
+                        sim_top = (sim_top - 1) & 7;
+                        if (sim_reg[sim_top] == 0xFF) {
+                            if (!sim_free) return 0;
+                            sim_reg[sim_top] = turbo_alloc_reg(&sim_free);
+                        }
+                    } else if (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7) {
+                        turbo_free_slot(sim_reg, &sim_free, sim_top);
+                        sim_top = (sim_top + 1) & 7;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
 
     // 1. Entry guard (never modifies NZCV; leaves x22=entry_top, w23=fp_top, w29=x87_fast).
     u32 *slow_b[32];
