@@ -1,5 +1,9 @@
 # VirtualIntelMacOnAppleSilicon — Windows x86-64 Edition
 
+> [!NOTE]
+> **Looking for a better-maintained fork?**
+> Please use [**HongyuS/VirtualAeroGlassOnAppleSilicon**](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon) instead. It is more actively maintained, packaged as a standalone native macOS app, and uses a cleaner open-source graphics pipeline (`VirtIO-GPU` + `WDDM 1.1` + `DXMT` directly to Apple Metal) alongside newer `HybridHypervisor` updates.
+
 > **This fork is specifically optimized for running x86-64 Windows (`Windows 10`, `Windows 11`, `Windows Server 2022`, and `WinPE`) on Apple Silicon via pure-software full-system binary translation (HVDBT, zero external FEX dependencies).**
 >
 > Derived from [`nfzerox/VirtualIntelMacOnAppleSilicon`](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon) (MIT License), pairing Apple `Hypervisor.framework` with an in-tree pure-C / ARM64 NEON dynamic binary translator and freestanding EL1 monitor.
