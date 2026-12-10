@@ -157,6 +157,38 @@ static void align16(int r) {
     svc(SVC_GP0);
 }
 
+static _Thread_local struct {
+    u8 base, index, scale, seg, form, low, bits;
+} aligned_seen[4];
+static _Thread_local int aligned_count;
+
+void tr_alignment_forget(void) { aligned_count = 0; }
+
+bool tr_alignment_keeps(const Insn *in) {
+    if (in->op == OP_EXT)
+        return ext_insn_keeps_gprs(in);
+    if (in->op != OP_SSE || in->sub)
+        return false;
+    int o = in->opc;
+    return (o >= 0x10 && o <= 0x17) || o == 0x28 || o == 0x29 || o == 0x2B ||
+           (o >= 0x51 && o <= 0x7D) || o == 0x7F || o == 0xC2 || o == 0xC6 || (o >= 0xD0 && o != 0xD7);
+}
+
+static bool aligned_already(const Insn *in, int bits) {
+    u8 form = (u8)(in->no_base | (in->no_index << 1) | (in->addr32 << 2) | (in->addr16 << 3));
+    u8 low = (u8)(in->disp & 31);
+    for (int i = 0; i < aligned_count && i < 4; i++) {
+        if (aligned_seen[i].base == in->base && aligned_seen[i].index == in->index &&
+            aligned_seen[i].scale == in->scale && aligned_seen[i].seg == in->seg &&
+            aligned_seen[i].form == form && aligned_seen[i].bits >= bits &&
+            !((aligned_seen[i].low ^ low) & ((1 << bits) - 1))) {
+            return true;
+        }
+    }
+    aligned_seen[aligned_count++ & 3] = (typeof(aligned_seen[0])){in->base, in->index, in->scale, in->seg, form, low, (u8)bits};
+    return false;
+}
+
 static Addr mem16(const Insn *in, bool check) {
     if (!check || !tr_precise_flags)
         return addr_prepare(in, 16);
@@ -164,7 +196,7 @@ static Addr mem16(const Insn *in, bool check) {
     // RIP-relative addresses without FS/GS have known low bits. Address-size
     // truncation preserves them, so an aligned constant cannot take #GP here.
     bool aligned_constant = in->riprel && !in->seg && !((in->next + (u64)in->disp) & 15);
-    if (!aligned_constant)
+    if (!aligned_constant && (in->riprel || !aligned_already(in, 4)))
         align16(r);
     Addr a = {.base = r};
     return a;
@@ -432,6 +464,47 @@ static void emit_lanes32(int d, int src1, int src2, int imm) {
 
 static void lanes32(const Insn *in, int src1, int src2) {
     emit_lanes32(in->reg, src1, src2, (int)in->imm);
+}
+
+static void shuffle16(int rd, int s, int imm, bool high) {
+    int idx[4] = {imm & 3, (imm >> 2) & 3, (imm >> 4) & 3, (imm >> 6) & 3};
+    int base = high ? 4 : 0;
+    if (imm == 0xE4) {
+        vmov(rd, s);
+        return;
+    }
+    u32 op = imm == 0x1B   ? 0x0E600800u // rev64.4h
+             : imm == 0xB1 ? 0x2E600800u // rev32.4h
+             : imm == 0x50 ? 0x0E403800u // zip1.4h
+             : imm == 0xFA ? 0x0E407800u // zip2.4h
+             : imm == 0x88 ? 0x0E401800u // uzp1.4h
+             : imm == 0xDD ? 0x0E405800u // uzp2.4h
+             : imm == 0xA0 ? 0x0E402800u // trn1.4h
+             : imm == 0xF5 ? 0x0E406800u // trn2.4h
+                           : 0;
+    int rot = imm == 0x39 ? 2 : imm == 0x4E ? 4 : imm == 0x93 ? 6 : 0;
+    if (idx[0] == idx[1] && idx[1] == idx[2] && idx[2] == idx[3]) {
+        E(0x0E020400u | (u32)(base + idx[0]) << 18 | (u32)s << 5 | V_S0); // dup.4h
+    } else if (op || rot) {
+        int x = s;
+        if (high) {
+            E(0x6E004000u | (u32)s << 16 | (u32)s << 5 | V_S1); // ext #8 -> high half low
+            x = V_S1;
+        }
+        if (rot)
+            E(0x2E000000u | (u32)x << 16 | (u32)rot << 11 | (u32)x << 5 | V_S0); // ext.8b
+        else if (imm == 0x1B || imm == 0xB1)
+            RR(op, V_S0, x);
+        else
+            RRR(op, V_S0, x, x);
+    } else {
+        E(0x0E020400u | (u32)(base + idx[0]) << 18 | (u32)s << 5 | V_S0);
+        for (int k = 1; k < 4; k++)
+            if (idx[k] != idx[0])
+                ins_elem(V_S0, k, s, base + idx[k], 2);
+    }
+    vmov(rd, s);
+    ins_elem(rd, high, V_S0, 0, 8);
 }
 
 // pmovmskb: 6-insn zero-constant NEON USHR+USRA bit-pack, single UMOV, no NZCV.
@@ -1631,12 +1704,16 @@ static void emit_sse_core(const Insn *in, int live) {
                 if (opc == 0x2C) {
                     RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), d, s);
                 } else {
+                    if (tr_fpcr_merges_scalar)
+                        E(0x6F00E400u | V_S0); // movi v24, #0 breaks FPCR.NEP dependency chain
                     RR((isd ? 0x1E67C000u : 0x1E27C000u), V_S0, s); // frinti
                     RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), d, V_S0);
                 }
                 break;
             }
             u32 frint = (opc == 0x2C ? (x ? 0x1E294000u : 0x1E284000u) : (x ? 0x1E29C000u : 0x1E28C000u)) | (isd ? 1u << 22 : 0);
+            if (tr_fpcr_merges_scalar)
+                E(0x6F00E400u | V_S0);
             RR(frint, V_S0, s);
             RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), d, V_S0);
             break;
@@ -1904,37 +1981,11 @@ static void emit_sse_core(const Insn *in, int live) {
                 bad(in, "pshufw (MMX)");
                 break;
             }
-            int s = src_op(in, 4, true), imm = (int)in->imm;
-            if (pfx == 0x66) {
+            int s = src_op(in, 4, true), imm = (int)in->imm & 0xff;
+            if (pfx == 0x66)
                 emit_lanes32(d, s, s, imm);
-                break;
-            } else {
-                bool hi = pfx == 0xF3;
-                int im = imm & 0xff;
-                if (im == 0xE4) {
-                    vmov(d, s);
-                    break;
-                }
-                if (im == 0x00 || im == 0x55 || im == 0xAA || im == 0xFF) {
-                    int k = (hi ? 4 : 0) + (im & 3);
-                    E(0x4E020400u | (u32)k << 18 | (u32)s << 5 | V_S0); // dup v24.8h, vs.h[k]
-                    ins_elem(V_S0, hi ? 0 : 1, s, hi ? 0 : 1, 8);
-                    vmov(d, V_S0);
-                    break;
-                }
-                if (im == 0x1B || im == 0xB1 || im == 0x4E) {
-                    u32 rev = im == 0x1B ? 0x4E600800u : im == 0xB1 ? 0x6E600800u : 0x4EA00800u;
-                    RR(rev, V_S0, s); // rev64.8h / rev32.8h / rev64.4s
-                    ins_elem(V_S0, hi ? 0 : 1, s, hi ? 0 : 1, 8);
-                    vmov(d, V_S0);
-                    break;
-                }
-                int base = hi ? 4 : 0;
-                ins_elem(V_S0, hi ? 0 : 1, s, hi ? 0 : 1, 8);
-                for (int i = 0; i < 4; i++)
-                    ins_elem(V_S0, base + i, s, base + ((im >> (2 * i)) & 3), 2);
-            }
-            vmov(d, V_S0);
+            else
+                shuffle16(d, s, imm, pfx == 0xF3);
             break;
         }
         case 0x71:

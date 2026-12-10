@@ -3101,6 +3101,102 @@ static bool emit_peep_stack_and_mem_pair(const Insn *in, const Insn *nx) {
     return false;
 }
 
+// ---- Runs of pushes or of pops ----
+// Each push and pop moves rsp with write-back, so a prologue or epilogue is one long chain through x4. A run instead goes through
+// offsets from rsp as it was, then moves rsp once. It stays exact by taking that path only when the run lies in one page, checked
+// when it runs, and by touching first the slot the first instruction touches: if that faults nothing has changed, which is the first
+// instruction's own state, and if it doesn't the rest of the page can't fault. Its words come before the run's ordinary code, which
+// is the path otherwise, so the PC map puts them all on the first instruction, and the ordinary code keeps every instruction's boundary.
+enum { RUN_MAX = 16 };
+
+static bool run_push(const Insn *in) {
+    return in->op == OP_PUSH && in->rm_reg && !in->sub && !in->has_imm && in->sz == 8 && in->rm != 4 && !in->seg;
+}
+static bool run_pop(const Insn *in) {
+    return in->op == OP_POP && in->rm_reg && !in->sub && in->sz == 8 && in->rm != 4 && !in->seg;
+}
+static bool run_rsp_copy(const Insn *in) { // mov %rsp, r64
+    return in->op == OP_MOV && in->rm_reg && !in->has_imm && in->sz == 8 &&
+           (in->to_reg ? in->rm : in->reg) == 4 && (in->to_reg ? in->reg : in->rm) != 4;
+}
+
+// How many instructions from here make a run: two or more pushes, with copies of rsp among them, or two or more pops.
+static int stack_run_len(const Insn *list, int idx, int count, const bool *is_target, int t2_head_i) {
+    int n = count - idx;
+    if (tr_compat || n < 2)
+        return 0;
+    if (run_pop(&list[idx])) {
+        int k = 1;
+        while (k < n && k < RUN_MAX && !is_target[idx + k] && idx + k != t2_head_i &&
+               list[idx + k].rip == list[idx + k - 1].next && run_pop(&list[idx + k]))
+            k++;
+        return k >= 2 ? k : 0;
+    }
+    if (!run_push(&list[idx]))
+        return 0;
+    u32 written = 0; // registers a copy of rsp has set: a later push of one reads the new value, so the run stops before it
+    int k = 0, pushes = 0, last_push = 0;
+    for (; k < n && k < RUN_MAX; k++) {
+        if (k > 0 && (is_target[idx + k] || idx + k == t2_head_i || list[idx + k].rip != list[idx + k - 1].next))
+            break;
+        if (run_push(&list[idx + k])) {
+            if ((written >> list[idx + k].rm) & 1u)
+                break;
+            pushes++;
+            last_push = k + 1;
+        } else if (run_rsp_copy(&list[idx + k])) {
+            written |= 1u << (list[idx + k].to_reg ? list[idx + k].reg : list[idx + k].rm);
+        } else {
+            break;
+        }
+    }
+    return pushes >= 2 ? last_push : 0; // a trailing copy stays out: it can go with the next instruction as usual
+}
+
+// The fast path for a run of len instructions, then a branch to the ordinary code. Returns the branch to patch with the run's end.
+static u32 *emit_stack_run(const Insn *list, int len) {
+    bool pop = list[0].op == OP_POP;
+    int total = 0;
+    for (int k = 0; k < len; k++)
+        total += run_rsp_copy(&list[k]) ? 0 : 8;
+    // Same page: the lowest and highest bytes the run touches.
+    if (pop) {
+        add_imm(1, 0, 0, S0, 4, (u32)total - 1);
+        logic_reg(1, 2, 0, S0, S0, 4);
+    } else {
+        add_imm(1, 1, 0, S0, 4, (u32)total);
+        add_imm(1, 1, 0, S1, 4, 1);
+        logic_reg(1, 2, 0, S0, S0, S1);
+    }
+    lsr_imm(1, S0, S0, 12);
+    u32 *other_page = tr_cc;
+    cbz(1, 1, S0, 0);
+    int off = 0;
+    for (int k = 0; k < len; k++) { // in order: x86's stores go out in this order, and the first is the slot the first instruction touches
+        if (run_rsp_copy(&list[k]))
+            continue;
+        if (pop) {
+            ldst(1, 8, list[k].rm, (Addr){.base = 4, .imm = off});
+            off += 8;
+        } else {
+            off += 8;
+            ldst(0, 8, list[k].rm, (Addr){.base = 4, .imm = -off});
+        }
+    }
+    off = 0;
+    for (int k = 0; k < len; k++) { // registers last, so a store the monitor restarts from the first instruction reads them as they were
+        if (run_rsp_copy(&list[k]))
+            add_imm(1, 1, 0, list[k].to_reg ? list[k].reg : list[k].rm, 4, (u32)off);
+        else
+            off += 8;
+    }
+    add_imm(1, pop ? 0 : 1, 0, 4, 4, (u32)total);
+    u32 *done = tr_cc;
+    b_rel(0);
+    *other_page |= ((u32)(tr_cc - other_page) & 0x7ffffu) << 5;
+    return done;
+}
+
 typedef struct {
     int count;
     int t2_head_i;
@@ -3253,10 +3349,17 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
 
     u32 pcm_n = 0;
     int pcmap_suppress_until = -1;
+    tr_alignment_forget();
+    u32 *run_done = NULL;
+    int run_end = -1;
     for (int i = 0; i < count; i++) {
         if (code_cap && (u32)(tr_cc - start) + 1024U >= code_cap) {
             out->overflow = true;
             return;
+        }
+        if (i == run_end) {
+            *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
+            run_done = NULL;
         }
         const Insn *in = &list[i];
         bool prev_fell_through = i > 0 && !is_uncond_term_op(list[i - 1].op) && list[i - 1].next == in->rip;
@@ -3287,6 +3390,8 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
         }
         if (!ext_sha1_commutes(in))
             ext_sha1_rev_flush_all();
+        if (is_target[i] || !tr_alignment_keeps(in))
+            tr_alignment_forget();
         if (i == 0 && t2_head_i == 0) {
             insn_arm[0] = start;
         } else {
@@ -3307,6 +3412,13 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
         if (i > 0 && i == t2_head_i) {
             t2_patch_off = (u32)(tr_cc - start);
             E(WORD_NOP);
+        }
+        if (!run_done && !single && !ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until) {
+            int len = stack_run_len(list, i, count, is_target, t2_head_i);
+            if (len) {
+                run_done = emit_stack_run(in, len);
+                run_end = i + len;
+            }
         }
 
         // P1-A multi-instruction peephole fusions (adjacent non-target pairs).
@@ -3497,8 +3609,9 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                     i++;
                     fused = true;
                 }
-            } else if (emit_peep_stack_and_mem_pair(in, nx) ||
-                       tr_try_emit_pair64(in, nx, live_after[i + 1])) {
+            } else if ((!run_done || i + 1 != run_end) &&
+                       (emit_peep_stack_and_mem_pair(in, nx) ||
+                        tr_try_emit_pair64(in, nx, live_after[i + 1]))) {
                 if (in->op == OP_ALU || in->op == OP_SHD) {
                     update_zext(in);
                     update_zext(nx);
@@ -3702,6 +3815,8 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
             }
         }
     }
+    if (run_done)
+        *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
     ext_sha1_rev_flush_all();
     if (ext_ymm_cache_has_dirty())
         ext_ymm_cache_flush_dirty();
@@ -5133,7 +5248,14 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     }
 
     int pcmap_suppress_until = -1;
+    tr_alignment_forget();
+    u32 *run_done = NULL;
+    int run_end = -1;
     for (int i = 0; i < count; i++) {
+        if (i == run_end) {
+            *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
+            run_done = NULL;
+        }
         const Insn *in = &list[i];
         bool prev_fell_through = i > 0 && !is_uncond_term_op(list[i - 1].op) && list[i - 1].next == in->rip;
         if (is_target[i]) {
@@ -5163,6 +5285,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         }
         if (!ext_sha1_commutes(in))
             ext_sha1_rev_flush_all();
+        if (is_target[i] || !tr_alignment_keeps(in))
+            tr_alignment_forget();
         // Loop header OSR anchor: for head==0, backedges jump to start[0] (WORD_NOP);
         // for head>0, emit WORD_NOP right at insn_arm[head] (canonical flushed state).
         if (i == 0 && t2_head_i == 0) {
@@ -5183,6 +5307,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             E(WORD_NOP);
         }
         stats.insns++;
+        if (!run_done && !single && !ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until) {
+            int len = stack_run_len(list, i, count, is_target, t2_head_i);
+            if (len) {
+                run_done = emit_stack_run(in, len);
+                run_end = i + len;
+            }
+        }
 
         // P1-A multi-instruction peephole fusions (adjacent non-target pairs).
         bool fused = false;
@@ -5380,8 +5511,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     i++;
                     fused = true;
                 }
-            } else if (emit_peep_stack_and_mem_pair(in, nx) ||
-                       tr_try_emit_pair64(in, nx, live_after[i + 1])) {
+            } else if ((!run_done || i + 1 != run_end) &&
+                       (emit_peep_stack_and_mem_pair(in, nx) ||
+                        tr_try_emit_pair64(in, nx, live_after[i + 1]))) {
                 if (in->op == OP_ALU || in->op == OP_SHD) {
                     update_zext(in);
                     update_zext(nx);
@@ -5590,6 +5722,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
         }
     }
+    if (run_done)
+        *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
     ext_sha1_rev_flush_all();
     if (ext_ymm_cache_has_dirty())
         ext_ymm_cache_flush_dirty();
@@ -5966,7 +6100,8 @@ static void emit_monitor_op(const Insn *in) {
             *to_done |= (u32)(tr_cc - to_done) & 0x3ffffffu;
             break;
         }
-        case OP_RDTSC: {
+        case OP_RDTSC:
+        case OP_RDTSCP: {
             // tsc_now(), in place. CNTKCTL lets EL0 read the virtual counter, and nothing else runs ARM at EL0.
             Addr a = {.base = CTX};
             E(0xD53BE040u | S0); // mrs x, cntvct_el0
@@ -5992,11 +6127,10 @@ static void emit_monitor_op(const Insn *in) {
             add_reg(1, 0, 0, S0, S0, S1, 0);
             mov_reg(0, 0, S0);
             lsr_imm(1, 2, S0, 32);
+            if (in->op == OP_RDTSCP)
+                mov_reg(0, 1, XZR); // IA32_TSC_AUX reads as zero here, matching SVC_RDTSCP
             break;
         }
-        case OP_RDTSCP:
-            svc(SVC_RDTSCP);
-            break;
         case OP_RDMSR:
             svc(SVC_RDMSR);
             break;
@@ -6238,13 +6372,13 @@ static void emit_monitor_op(const Insn *in) {
                 *no_ymm_r |= ((u32)(tr_cc - no_ymm_r) & 0x3fff) << 5;
             }
             if (in->op == OP_FXSAVE) {
-                a.imm = 0;
-                ldst(1, 8, S1, a);
-                ldst(0, 8, S1, a);
-                a.imm = 504;
-                ldst(1, 8, S1, a);
-                ldst(0, 8, S1, a);
                 if (in->sub) {
+                    a.imm = 0;
+                    ldst(1, 8, S1, a);
+                    ldst(0, 8, S1, a);
+                    a.imm = 504;
+                    ldst(1, 8, S1, a);
+                    ldst(0, 8, S1, a);
                     a.imm = 568;
                     ldst(1, 8, S1, a);
                     ldst(0, 8, S1, a);
@@ -6254,9 +6388,22 @@ static void emit_monitor_op(const Insn *in) {
                     ldst(1, 8, S1, a);
                     ldst(0, 8, S1, a);
                     *no_ymm_w |= ((u32)(tr_cc - no_ymm_w) & 0x3fff) << 5;
+                } else {
+                    // fxsave writes its image from here (see emit_fx_inline), where monitor's own write
+                    // went to TCG on a PI_PT frame. sttr tells handle_data_abort whose write probe this is.
+                    a.imm = 0;
+                    ldst(1, 8, S1, a);
+                    E(0xF8000800u | (u32)S0 << 5 | (u32)S1);
+                    a.imm = 504;
+                    ldst(1, 8, S1, a);
+                    add_imm(1, 0, 0, AD, S0, 504);
+                    E(0xF8000800u | (u32)AD << 5 | (u32)S1);
                 }
             }
+            u32 *fast = in->sub ? NULL : emit_fx_inline(in->op == OP_FXSAVE, in->sz == 8);
             svc(in->op == OP_FXSAVE ? SVC_FXSAVE : SVC_FXRSTOR);
+            if (fast)
+                *fast |= (u32)(tr_cc - fast) & 0x3ffffffu;
             break;
         }
         default:

@@ -2983,6 +2983,8 @@ static void emit_fma128(int d, int op1, int op2, int op3, int order, int kind, b
             if (!sub_even)
                 VEXTQ_8(T1, T1, T1, 8); // [0, 0x80000000_00000000]
         }
+        RRR(0x4E20E400u | (is_double ? 1u << 22 : 0u), T0, acc, acc); // fcmeq: only negate numbers, leave NaN sign bit unchanged
+        VANDQ(T1, T1, T0);
         VEORQ(T0, acc, T1);
         if (is_double) VFMLAQD(T0, mulA, mulB); else VFMLAQS(T0, mulA, mulB);
         vmov128(d, T0);
@@ -3355,6 +3357,31 @@ bool ext_insn_s5_free(const Insn *in) {
     switch (mnem) {
         case ZYDIS_MNEMONIC_PDEP:
         case ZYDIS_MNEMONIC_PEXT:
+        case ZYDIS_MNEMONIC_VPCMPISTRI:
+        case ZYDIS_MNEMONIC_PCMPISTRM:
+        case ZYDIS_MNEMONIC_VPCMPISTRM:
+        case ZYDIS_MNEMONIC_PCMPESTRI:
+        case ZYDIS_MNEMONIC_VPCMPESTRI:
+        case ZYDIS_MNEMONIC_PCMPESTRM:
+        case ZYDIS_MNEMONIC_VPCMPESTRM:
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool ext_insn_keeps_gprs(const Insn *in) {
+    if (in->op != OP_EXT)
+        return false;
+    const ExtDecoded *ex = &in->ext;
+    ZydisMnemonic mnem = (ZydisMnemonic)ex->mnem;
+    if (ex->op_cnt == 0 || ex->op_type[0] == EXT_OP_GPR)
+        return false;
+    switch (mnem) {
+        case ZYDIS_MNEMONIC_VZEROUPPER:
+        case ZYDIS_MNEMONIC_VZEROALL:
+        case ZYDIS_MNEMONIC_XGETBV:
+        case ZYDIS_MNEMONIC_XSETBV:
         case ZYDIS_MNEMONIC_VPCMPISTRI:
         case ZYDIS_MNEMONIC_PCMPISTRM:
         case ZYDIS_MNEMONIC_VPCMPISTRM:

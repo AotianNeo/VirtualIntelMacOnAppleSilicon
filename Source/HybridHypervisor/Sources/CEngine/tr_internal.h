@@ -384,6 +384,9 @@ void emit_stop(u64 rip, const char *why);
 void emit_int(const Insn *in, int live); // every non-control x86 op
 void emit_mov_seg_el0(const Insn *in); // EL0 CPL=0 fast path for OP_MOV_SEG
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
+void tr_alignment_forget(void); // emit_sse.c: drop block-local 16-byte alignment tracking
+bool tr_alignment_keeps(const Insn *in);
+bool ext_insn_keeps_gprs(const Insn *in);
 // S0 holds the guest MXCSR. Masked values (the Geekbench case) write FPCR/FPSR
 // here; a reserved bit or an unmasked exception still takes the monitor SVC.
 void emit_ldmxcsr_s0(void);
@@ -392,6 +395,8 @@ void emit_stmxcsr_s0(void);
 // Control-only STMXCSR (skips MRS FPSR when sticky bits [5:0] are provably dead & overwritten in-block).
 void emit_stmxcsr_ctrl_only_s0(void);
 void emit_x87(const Insn *in); // OP_X87
+bool tr_fx_inline_available(void);
+u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: EL0 fxsave/fxrstor, returns branch over monitor svc
 typedef void (*X87PcMapFn)(void *ctx, u64 rip);
 void x87_set_resident_mode(bool resident);
 void ext_set_avx_mode(bool avx_cap, bool avx_active);

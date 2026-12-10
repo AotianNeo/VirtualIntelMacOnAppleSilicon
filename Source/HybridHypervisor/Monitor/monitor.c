@@ -115,6 +115,12 @@ typedef struct {
     u32 rmap_slab_cnt;
     u32 rmap_slab[RMAP_SLAB_CAP];
     u8 fx_area[512] __attribute__((aligned(16))); // the x87 save formats, one at a time
+    // Per-vCPU 8-slot CPUID cache, invalidated on any non-HC_CPUID hostcall or CR4/XCR0 change.
+    struct {
+        u64 stamp;
+        u32 leaf, sub, r[4];
+    } cpuid_seen[8];
+    u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0;
 } MonCpu;
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx outgrew its slot");
@@ -518,6 +524,8 @@ static u32 rs_epoch_shared __attribute__((aligned(64)));
 // ---- Host calls ----
 
 static inline void hostcall(u64 code) {
+    if (code != HC_CPUID)
+        me->cpuid_stamp++;
     register u64 x0 __asm__("x0") = code;
     u64 h0 = c->profile_el1_ticks ? RSR(cntvct_el0) : 0;
     __asm__ volatile("hvc #1" : : "r"(x0) : "memory");
@@ -4874,6 +4882,10 @@ static void handle_data_abort(bool lower) {
     Walk w = x86_walk(c->cr3, far, access, true);
     mmu_walk_end(false, walk_sample);
     if (!w.ok) {
+        if (in_rep_stub(c->elr)) { // fault inside chunk stub -> rewind LR to plain element loop for exact #PF state
+            c->elr = c->x[R_LR];
+            return;
+        }
         raise_pf(far, w.fault_err, rip_here(c->elr));
         return;
     }
@@ -5362,6 +5374,8 @@ static void handle_data_abort(bool lower) {
         // Emulate wide GPR STP (8/16B), SIMD STR (1..16B), and SIMD STP (8/16/32B) onto tracked PI_PT frames.
         if (try_emulate_pt_wide_store(far))
             return;
+        if ((*(u32 *)c->elr & 0x3F200C00u) == 0x38000800u) // sttr is fxsave's write probe on EL0 path -> fallback to TCG on tracked frame
+            stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr), c->hybrid ? FB_FX : 12, far, 0);
         // Other atomics and pairs: let the instruction itself run on a writable mapping for exactly one step, then resync.
         if (pt_step_slot) { // split across two tracked frames, and one step opens one: close it, or the first stays writable and its later writes go unseen
             shadow_write_finish();
@@ -8929,22 +8943,39 @@ void mon_sync(void) {
             case SVC_CPUID: {
                 u32 leaf = (u32)c->x[0];
                 u32 subleaf = (u32)c->x[1];
-                c->req_a[0] = leaf;
-                c->req_a[1] = subleaf;
-                hostcall(HC_CPUID);
-                if (leaf == 0 && !c->cpuid0_cached) {
-                    c->cpuid0_eax_ebx = ((u64)(u32)c->req_r[1] << 32) | (u32)c->req_r[0];
-                    c->cpuid0_ecx_edx = ((u64)(u32)c->req_r[3] << 32) | (u32)c->req_r[2];
-                    c->cpuid0_cached = 1;
+                if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0) {
+                    me->cpuid_stamp++;
+                    me->cpuid_cr4 = c->cr4;
+                    me->cpuid_xcr0 = c->xcr0;
                 }
-                if (leaf == 1 && (c->cr4 & (1ULL << 18)) && (c->req_r[2] & (1ULL << 26)))
-                    c->req_r[2] |= (1ULL << 27); // CPUID.01H:ECX.OSXSAVE reflects live Monitor CR4.OSXSAVE
-                if (leaf == 0xD && subleaf == 0 && (c->xcr0 & 4) && c->req_r[1] < c->req_r[2])
-                    c->req_r[1] = c->req_r[2];   // CPUID.0DH.0:EBX reflects live Monitor XCR0 (AVX enabled -> 832 bytes)
-                c->x[0] = c->req_r[0];
-                c->x[3] = c->req_r[1];
-                c->x[1] = c->req_r[2];
-                c->x[2] = c->req_r[3];
+                __typeof__(me->cpuid_seen[0]) *seen = &me->cpuid_seen[(leaf ^ (leaf >> 29) ^ subleaf) & 7];
+                bool keep = (leaf >> 28) != 4;
+                if (!keep)
+                    me->cpuid_stamp++;
+                if (!keep || seen->stamp != me->cpuid_stamp + 1 || seen->leaf != leaf || seen->sub != subleaf) {
+                    c->req_a[0] = leaf;
+                    c->req_a[1] = subleaf;
+                    c->req_a[2] = ((u64)(u32)c->x[2] << 32) | (u32)c->x[3];
+                    hostcall(HC_CPUID);
+                    if (leaf == 0 && !c->cpuid0_cached) {
+                        c->cpuid0_eax_ebx = ((u64)(u32)c->req_r[1] << 32) | (u32)c->req_r[0];
+                        c->cpuid0_ecx_edx = ((u64)(u32)c->req_r[3] << 32) | (u32)c->req_r[2];
+                        c->cpuid0_cached = 1;
+                    }
+                    if (leaf == 1 && (c->cr4 & (1ULL << 18)) && (c->req_r[2] & (1ULL << 26)))
+                        c->req_r[2] |= (1ULL << 27); // CPUID.01H:ECX.OSXSAVE reflects live Monitor CR4.OSXSAVE
+                    if (leaf == 0xD && subleaf == 0 && (c->xcr0 & 4) && c->req_r[1] < c->req_r[2])
+                        c->req_r[1] = c->req_r[2];   // CPUID.0DH.0:EBX reflects live Monitor XCR0 (AVX enabled -> 832 bytes)
+                    seen->stamp = keep ? me->cpuid_stamp + 1 : 0;
+                    seen->leaf = leaf;
+                    seen->sub = subleaf;
+                    for (int i = 0; i < 4; i++)
+                        seen->r[i] = (u32)c->req_r[i];
+                }
+                c->x[0] = seen->r[0];
+                c->x[3] = seen->r[1];
+                c->x[1] = seen->r[2];
+                c->x[2] = seen->r[3];
                 break;
             }
             case SVC_RDTSC:

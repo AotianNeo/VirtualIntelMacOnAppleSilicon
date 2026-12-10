@@ -268,7 +268,7 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             set_bad(in, "BCD adjust or salc");
         } else if (tr_compat && (opc == 0x62 || opc == 0xCE)) {
             set_bad(in, "bound or into");
-        } else if (tr_compat && (opc == 0xC4 || opc == 0xC5) && (*p >> 6) != 3) {
+        } else if (tr_compat && (opc == 0xC4 || opc == 0xC5) && (p - b) < avail && (*p >> 6) != 3) {
             set_bad(in, "les or lds");
         } else if (opc < 0x40 && (opc & 7) < 6) {
             int form = opc & 7;
