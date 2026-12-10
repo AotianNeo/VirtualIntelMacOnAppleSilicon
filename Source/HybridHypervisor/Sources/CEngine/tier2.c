@@ -2470,17 +2470,49 @@ static T2LoopDesc *t2_find_by_word_locked(u32 word) {
 static void *t2_worker_main(void *arg) {
     (void)arg;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-    struct timespec ts = {0, (long)(t2_old_promo ? T2_OLD_POLL_US : T2_POLL_US) * 1000L};
+    const u32 base_us = t2_old_promo ? T2_OLD_POLL_US : T2_POLL_US;
+    const u32 max_us = 1000000U;
+    u32 poll_us = base_us;
     const u64 win_ms = t2_old_promo ? T2_OLD_WINDOW_MS : T2_WINDOW_MS;
     const int batch_max = t2_old_promo ? 4 : 8;
 
     while (!__atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE)) {
+        struct timespec ts = {
+            (time_t)(poll_us / 1000000U),
+            (long)((poll_us % 1000000U) * 1000U)
+        };
         nanosleep(&ts, NULL);
-        if (!t2_ctx || !t2_is_enabled)
+        if (!t2_ctx || !t2_is_enabled) {
+            poll_us = poll_us < 120000U ? poll_us * 2U : (poll_us < 250000U ? 250000U : (poll_us < 500000U ? 500000U : max_us));
             continue;
+        }
         u32 vc = __atomic_load_n(&t2_ctx->vcpu_count, __ATOMIC_RELAXED);
         if (vc == 0) vc = 1;
         if (vc > MAX_VCPUS) vc = MAX_VCPUS;
+
+        // Lockless pre-scan: avoid taking t2_meta_lock and exponentially back off (15->30->60->120->250->500->1000ms)
+        // when 0 PC samples arrived across all vCPUs; reset instantaneously to 15ms on any sample.
+        bool any_samples = false;
+        for (u32 vi = 0; vi < vc; vi++) {
+            const EngineCtx *vc_ctx = (const EngineCtx *)((const u8 *)t2_ctx + (u64)vi * CTX_SLOT);
+            if (__atomic_load_n(&vc_ctx->t2_sample_head, __ATOMIC_ACQUIRE) !=
+                __atomic_load_n(&t2_sample_tail[vi], __ATOMIC_RELAXED)) {
+                any_samples = true;
+                break;
+            }
+        }
+        if (!any_samples) {
+            if (poll_us < 120000U)
+                poll_us *= 2U;
+            else if (poll_us < 250000U)
+                poll_us = 250000U;
+            else if (poll_us < 500000U)
+                poll_us = 500000U;
+            else
+                poll_us = max_us;
+            continue;
+        }
+        poll_us = base_us;
 
         u64 now = t2_now_ms();
         T2LoopDesc batch[16];
@@ -2522,7 +2554,7 @@ static void *t2_worker_main(void *arg) {
                     batch[batch_n++] = *ld;
                 }
             }
-            t2_sample_tail[vi] = tail;
+            __atomic_store_n(&t2_sample_tail[vi], tail, __ATOMIC_RELAXED);
         }
         pthread_mutex_unlock(&t2_meta_lock);
 

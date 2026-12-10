@@ -1810,3 +1810,145 @@ void qemu_host_vsync_notify_refresh_change(uint32_t new_hz, uint32_t old_hz,
         cb(opaque, new_hz, old_hz, immediate);
     }
 }
+
+static bool qemu_host_focus_active = true;
+static bool qemu_metal_zc_visible = true;
+static QemuHostFocusCb qemu_host_focus_cb;
+static void *qemu_host_focus_opaque;
+static QemuHostVisibilityCb qemu_host_visibility_cb;
+static void *qemu_host_visibility_opaque;
+static QemuHostVsyncInputCb qemu_host_vsync_input_cb;
+static void *qemu_host_vsync_input_opaque;
+
+void qemu_host_focus_set(bool focused)
+{
+    bool prev = qatomic_xchg(&qemu_host_focus_active, focused);
+
+    if (prev != focused) {
+        QemuHostFocusCb focus_cb;
+        void *focus_opaque;
+        QemuHostVisibilityCb vis_cb;
+        void *vis_opaque;
+        bool visible = qatomic_read(&qemu_metal_zc_visible);
+
+        qemu_spin_lock(&qemu_host_vsync_spin);
+        focus_cb = qemu_host_focus_cb;
+        focus_opaque = qemu_host_focus_opaque;
+        vis_cb = qemu_host_visibility_cb;
+        vis_opaque = qemu_host_visibility_opaque;
+        qemu_spin_unlock(&qemu_host_vsync_spin);
+
+        if (focus_cb != NULL) {
+            focus_cb(focus_opaque, focused);
+        }
+        if (vis_cb != NULL) {
+            vis_cb(vis_opaque, visible, focused);
+        }
+    }
+}
+
+bool qemu_host_focus_is_active(void)
+{
+    return qatomic_read(&qemu_host_focus_active);
+}
+
+void qemu_host_focus_register_cb(QemuHostFocusCb cb, void *opaque)
+{
+    qemu_spin_lock(&qemu_host_vsync_spin);
+    qemu_host_focus_cb = cb;
+    qemu_host_focus_opaque = opaque;
+    qemu_spin_unlock(&qemu_host_vsync_spin);
+}
+
+void qemu_metal_zc_set_visible(bool visible)
+{
+    bool prev = qatomic_xchg(&qemu_metal_zc_visible, visible);
+
+    if (prev != visible) {
+        QemuHostVisibilityCb vis_cb;
+        void *vis_opaque;
+        bool focused = qatomic_read(&qemu_host_focus_active);
+
+        qemu_spin_lock(&qemu_host_vsync_spin);
+        vis_cb = qemu_host_visibility_cb;
+        vis_opaque = qemu_host_visibility_opaque;
+        qemu_spin_unlock(&qemu_host_vsync_spin);
+
+        if (vis_cb != NULL) {
+            vis_cb(vis_opaque, visible, focused);
+        }
+    }
+}
+
+bool qemu_metal_zc_is_visible(void)
+{
+    return qatomic_read(&qemu_metal_zc_visible);
+}
+
+void qemu_host_visibility_register_consumer(QemuHostVisibilityCb cb,
+                                            void *opaque)
+{
+    qemu_spin_lock(&qemu_host_vsync_spin);
+    qemu_host_visibility_cb = cb;
+    qemu_host_visibility_opaque = opaque;
+    qemu_spin_unlock(&qemu_host_vsync_spin);
+}
+
+void qemu_host_vsync_register_input_consumer(QemuHostVsyncInputCb cb,
+                                             void *opaque)
+{
+    qemu_spin_lock(&qemu_host_vsync_spin);
+    qemu_host_vsync_input_cb = cb;
+    qemu_host_vsync_input_opaque = opaque;
+    qemu_spin_unlock(&qemu_host_vsync_spin);
+}
+
+void qemu_host_vsync_note_input(void)
+{
+    QemuHostVsyncInputCb cb;
+    void *opaque;
+
+    qemu_spin_lock(&qemu_host_vsync_spin);
+    cb = qemu_host_vsync_input_cb;
+    opaque = qemu_host_vsync_input_opaque;
+    qemu_spin_unlock(&qemu_host_vsync_spin);
+    if (cb != NULL) {
+        cb(opaque);
+    }
+}
+
+static bool qemu_guest_compute_active;
+static QemuGuestComputeCb qemu_guest_compute_cb;
+static void *qemu_guest_compute_opaque;
+
+void qemu_guest_compute_register_cb(QemuGuestComputeCb cb, void *opaque)
+{
+    qemu_spin_lock(&qemu_host_vsync_spin);
+    qemu_guest_compute_cb = cb;
+    qemu_guest_compute_opaque = opaque;
+    qemu_spin_unlock(&qemu_host_vsync_spin);
+}
+
+void qemu_guest_compute_set_active(bool active)
+{
+    bool prev = qatomic_xchg(&qemu_guest_compute_active, active);
+
+    if (prev != active) {
+        QemuGuestComputeCb cb;
+        void *opaque;
+
+        qemu_spin_lock(&qemu_host_vsync_spin);
+        cb = qemu_guest_compute_cb;
+        opaque = qemu_guest_compute_opaque;
+        qemu_spin_unlock(&qemu_host_vsync_spin);
+
+        if (cb != NULL) {
+            cb(active, opaque);
+        }
+    }
+}
+
+bool qemu_guest_compute_is_active(void)
+{
+    return qatomic_read(&qemu_guest_compute_active);
+}

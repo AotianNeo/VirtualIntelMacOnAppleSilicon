@@ -135,9 +135,36 @@ static uint32_t timer_enabled(HPETTimer *t)
     return t->config & HPET_TN_ENABLE;
 }
 
+/*
+ * A disabled edge-triggered HPET timer generates neither an interrupt nor an
+ * ISR status bit, so it does not need a host QEMUTimer firing on every period.
+ * Only its comparator register (cmp/cmp64) advances in periodic mode, which we
+ * catch up lazily on HPET_TN_CMP reads, re-enables, halts, and migration.
+ */
+static bool hpet_timer_needs_host_timer(HPETTimer *t)
+{
+    return timer_enabled(t) || (t->config & HPET_TN_TYPE_LEVEL);
+}
+
 static uint32_t hpet_time_after(uint64_t a, uint64_t b)
 {
     return ((int64_t)(b - a) < 0);
+}
+
+static void hpet_sync_periodic_cmp(HPETTimer *t, uint64_t cur_tick)
+{
+    if (!timer_is_periodic(t) || t->period == 0) {
+        return;
+    }
+    if (!hpet_time_after(t->cmp64, cur_tick)) {
+        uint64_t skip = (uint64_t)(cur_tick - t->cmp64) / t->period + 1;
+        t->cmp64 += skip * t->period;
+        if (t->config & HPET_TN_32BIT) {
+            t->cmp = (uint32_t)t->cmp64;
+        } else {
+            t->cmp = t->cmp64;
+        }
+    }
 }
 
 static uint64_t ticks_to_ns(uint64_t value)
@@ -262,7 +289,14 @@ static int hpet_pre_save(void *opaque)
 
     /* save current counter value */
     if (hpet_enabled(s)) {
+        int i;
+
         s->hpet_counter = hpet_get_ticks(s);
+        for (i = 0; i < s->num_timers; i++) {
+            if (!hpet_timer_needs_host_timer(&s->timer[i])) {
+                hpet_sync_periodic_cmp(&s->timer[i], s->hpet_counter);
+            }
+        }
     }
 
     /*
@@ -290,6 +324,9 @@ static int hpet_post_load(void *opaque, int version_id)
         HPETTimer *t = &s->timer[i];
         t->cmp64 = hpet_calculate_cmp64(t, s->hpet_counter, t->cmp);
         t->last = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - NANOSECONDS_PER_SECOND;
+        if (!hpet_timer_needs_host_timer(t)) {
+            timer_del(t->qemu_timer);
+        }
     }
 
     return 0;
@@ -480,6 +517,14 @@ static void hpet_timer(void *opaque)
     uint64_t cur_tick = hpet_get_ticks(t->state);
     bool slew = hpet_can_slew(t);
 
+    if (!hpet_enabled(t->state) || !hpet_timer_needs_host_timer(t)) {
+        /*
+         * Disabled edge-triggered timer (e.g. raced with HPET_TN_CFG disable):
+         * do not re-arm qemu_timer; comparator advances lazily on read/enable.
+         */
+        return;
+    }
+
     if (timer_is_periodic(t) && period != 0) {
         if (!hpet_time_after(t->cmp64, cur_tick)) {
             uint64_t skip = (uint64_t)(cur_tick - t->cmp64) / period + 1;
@@ -535,6 +580,10 @@ static void hpet_set_timer(HPETTimer *t)
 
     t->wrap_flag = 0;
     t->cmp64 = hpet_calculate_cmp64(t, cur_tick, t->cmp);
+    if (!hpet_timer_needs_host_timer(t)) {
+        timer_del(t->qemu_timer);
+        return;
+    }
     if (t->config & HPET_TN_32BIT) {
 
         /* hpet spec says in one-shot 32-bit mode, generate an interrupt when
@@ -617,6 +666,9 @@ static uint64_t hpet_ram_read(void *opaque, hwaddr addr,
         case HPET_TN_CFG: // including interrupt capabilities
             return timer->config >> shift;
         case HPET_TN_CMP: // comparator register
+            if (hpet_enabled(s) && !hpet_timer_needs_host_timer(timer)) {
+                hpet_sync_periodic_cmp(timer, hpet_get_ticks(s));
+            }
             return timer->cmp >> shift;
         case HPET_TN_ROUTE:
             return timer->fsb >> shift;
@@ -666,6 +718,9 @@ static void hpet_ram_write(void *opaque, hwaddr addr,
                 /* Halt main counter and disable interrupt generation. */
                 s->hpet_counter = hpet_get_ticks(s);
                 for (i = 0; i < s->num_timers; i++) {
+                    if (!hpet_timer_needs_host_timer(&s->timer[i])) {
+                        hpet_sync_periodic_cmp(&s->timer[i], s->hpet_counter);
+                    }
                     hpet_del_timer(&s->timer[i]);
                 }
             }
@@ -719,6 +774,9 @@ static void hpet_ram_write(void *opaque, hwaddr addr,
         case HPET_TN_CFG:
             trace_hpet_ram_write_tn_cfg(addr & 4);
             old_val = timer->config;
+            if (hpet_enabled(s) && !hpet_timer_needs_host_timer(timer)) {
+                hpet_sync_periodic_cmp(timer, hpet_get_ticks(s));
+            }
             new_val = deposit64(old_val, shift, len, value);
             new_val = hpet_fixup_reg(new_val, old_val, HPET_TN_CFG_WRITE_MASK);
             if (deactivating_bit(old_val, new_val, HPET_TN_TYPE_LEVEL)) {
@@ -741,7 +799,14 @@ static void hpet_ram_write(void *opaque, hwaddr addr,
                 timer->cmp = (uint32_t)timer->cmp;
                 timer->period = (uint32_t)timer->period;
             }
-            if (hpet_enabled(s) && !(timer->config & HPET_TN_SETVAL)) {
+            if (!hpet_timer_needs_host_timer(timer)) {
+                timer_del(timer->qemu_timer);
+                if (hpet_enabled(s) && !(timer->config & HPET_TN_SETVAL)) {
+                    timer->wrap_flag = 0;
+                    timer->cmp64 = hpet_calculate_cmp64(timer, hpet_get_ticks(s),
+                                                        timer->cmp);
+                }
+            } else if (hpet_enabled(s) && !(timer->config & HPET_TN_SETVAL)) {
                 hpet_set_timer(timer);
             }
             break;
@@ -756,6 +821,10 @@ static void hpet_ram_write(void *opaque, hwaddr addr,
                 value = (uint32_t) value;
             }
             trace_hpet_ram_write_tn_cmp(addr & 4);
+            if (hpet_enabled(s) && !hpet_timer_needs_host_timer(timer) &&
+                timer_is_periodic(timer) && !(timer->config & HPET_TN_SETVAL)) {
+                hpet_sync_periodic_cmp(timer, hpet_get_ticks(s));
+            }
             if (!timer_is_periodic(timer)
                 || (timer->config & HPET_TN_SETVAL)) {
                 timer->cmp = deposit64(timer->cmp, shift, len, value);

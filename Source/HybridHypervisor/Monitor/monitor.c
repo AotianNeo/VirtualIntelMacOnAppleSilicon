@@ -52,6 +52,15 @@ void *memcpy(void *d, const void *s, unsigned long n) {
 // x18 picks the vCPU. EngineCtx is reachable from EL0, so what the monitor keeps for itself sits at a fixed distance from it, in EL1 memory, with the stack at the
 // slot's top. The defines keep the old names: this state was statics, and a static in this file is now shared by every vCPU, so it must either move here or be locked.
 typedef struct {
+    u64 config;
+    u64 count;
+    u64 exp_ns;
+    u64 deadline_cnt;
+    bool fast_owned;
+    bool checked_host_cfg;
+} HvFastStimer;
+
+typedef struct {
     bool mon_resync, walk_any_tables, evicting, event_delivered, code_cache_reset, t2_synced;
     u32 zap_why, deliver_depth;
     u64 pt_step_slot, *pt_step_pte, pt_step_va;
@@ -81,6 +90,11 @@ typedef struct {
     u64 hvc_ticks_local;
     u32 hlt_poll_cur;
     u64 hlt_sleep_enter_cnt;
+    u64 hlt_sleep_ticks;
+    u64 vp_runtime_last;
+    HvFastStimer stimer[4];
+    u32 hv_stimer_reset_gen;
+    bool stimer_vtimer_armed;
     // Fine-grained concurrent shadow PT state (per-vCPU; read_active isolated on its own cache line).
     u32 read_active __attribute__((aligned(64)));
     u32 read_depth;
@@ -3140,10 +3154,15 @@ static bool hybrid_try_fast_icr(u32 hi, u32 lo) {
         u32 i = (u32)__builtin_ctz(target_mask);
         target_mask &= target_mask - 1u;
         EngineCtx *tc = (EngineCtx *)PRIV(OFF_CTX + (u64)i * CTX_SLOT);
-        // Dekker pair with hvdbt_run exit (SEQ_CST hybrid_in_engine=0 -> drain) and SVC_HLT (SEQ_CST hybrid_hlt_polling=0 -> merge).
+        // Dekker pair with:
+        //   - hvdbt_run exit (SEQ_CST hybrid_in_engine=0 -> drain)
+        //   - hvdbt_wait sleep (SEQ_CST hybrid_in_engine=2 -> check apic_host_irr under hlt_lock)
+        //   - SVC_HLT poll (SEQ_CST hybrid_hlt_polling=0 -> merge)
         __atomic_fetch_or(&tc->apic_host_irr[word], bit, __ATOMIC_SEQ_CST);
         hybrid_fast_irr_prio_raise(tc, prio);
-        if (!__atomic_load_n(&tc->hybrid_in_engine, __ATOMIC_SEQ_CST)) {
+        u32 target_state = __atomic_load_n(&tc->hybrid_in_engine, __ATOMIC_SEQ_CST);
+        if (target_state != 1u) {
+            // 0 = off-engine (TCG drain under BQL), 2 = sleeping in HC_HLT (lockless per-vCPU hlt_cond wake).
             tcg_wake_mask |= 1u << i;
         } else if (!__atomic_load_n(&tc->hybrid_hlt_polling, __ATOMIC_SEQ_CST)) {
             kick_mask |= 1u << i;
@@ -5263,6 +5282,7 @@ static void notes_drain(void) {
 
 static void fp_trap_sync(void);
 static void mxcsr_apply(u32 v);
+static void hv_stimer_check(void);
 
 // The host may have run instructions: anything the monitor derives from x86 state is stale.
 static void host_resync(void) {
@@ -5281,6 +5301,7 @@ static void host_resync(void) {
         code_cache_reset = true;
         reset_all_return_stacks();
     }
+    hv_stimer_check();
     c->elr = translate_here(entry, 0, 0, false);
 }
 
@@ -5900,6 +5921,14 @@ static void do_mov_cr_write(void) {
 #define HV_FEAT_VP_INDEX (1u << 6)
 #define HV_FEAT_REFERENCE_TSC (1u << 9)
 #define HV_FEAT_ACCESS_FREQ_MSRS (1u << 11)
+#define HV_FEAT_STIMER_DIRECT_EDX (1u << 19)
+
+#define HV_STIMER_CFG_ENABLE (1ULL << 0)
+#define HV_STIMER_CFG_PERIODIC (1ULL << 1)
+#define HV_STIMER_CFG_LAZY (1ULL << 2)
+#define HV_STIMER_CFG_AUTOENABLE (1ULL << 3)
+#define HV_STIMER_CFG_DIRECT_MODE (1ULL << 12)
+#define HV_STIMER_CFG_VALID_MASK 0x000FFFFFULL
 
 #define HV_MSR_GUEST_OS_ID 0x40000000u
 #define HV_MSR_HYPERCALL 0x40000001u
@@ -5921,6 +5950,7 @@ static void do_mov_cr_write(void) {
 #define HV_MSR_SINT0 0x40000090u
 #define HV_MSR_SINT15 0x4000009Fu
 #define HV_MSR_STIMER0_CONFIG 0x400000B0u
+#define HV_MSR_STIMER0_COUNT 0x400000B1u
 #define HV_MSR_STIMER3_COUNT 0x400000B7u
 
 #define HV_STATUS_SUCCESS 0ULL
@@ -5972,7 +6002,7 @@ typedef struct {
     u64 hypercall_msr;
     u64 ref_tsc_msr;
     u32 tsc_seq;
-    u32 pad_hdr;
+    u32 fast_stimer_ctl; // bit 0: EL1 direct-mode STIMER enabled; bits 31:1: VM reset generation
     HvCpuShared cpu[MAX_VCPUS];
 } HvSharedBlock;
 
@@ -6005,6 +6035,208 @@ static inline u64 tsc_now(void) {
 static inline u64 hv_tsc_freq_hz(void) {
     u64 den = c->tsc_den ? c->tsc_den : 1;
     return 1000000000ULL + (1000000000ULL * c->tsc_num) / den;
+}
+
+// ---- EL1 direct-mode Hyper-V STIMER0..3 (ZERO BQL, ZERO qemu_main wakeup) ----
+// Note: hybrid_apic_vapic reflects legacy 32-bit KVM-VAPIC OptionROM (apic->vapic_paddr != 0),
+// NOT Hyper-V hv_vapic (HV_FEAT_APIC_ACCESS, which runs coherently alongside EL1 FAST_STIMER
+// via NO_EOI_REQUIRED=0 + HV_MSR_EOI/TPR/ICR fast paths). OptionROM VAPIC requires apic_sync_vapic().
+static inline bool hv_fast_stimer_ready(void) {
+    return c->hybrid && hv_active() &&
+           (__atomic_load_n(&hv_blk->fast_stimer_ctl, __ATOMIC_ACQUIRE) & 1u) != 0 &&
+           (hv_blk->feat_eax & HV_FEAT_SYNTIMERS) != 0 &&
+           (hv_blk->feat_edx & HV_FEAT_STIMER_DIRECT_EDX) != 0 &&
+           __atomic_load_n(&c->hybrid_apic_active, __ATOMIC_ACQUIRE) != 0 &&
+           __atomic_load_n(&c->hybrid_apic_vapic, __ATOMIC_ACQUIRE) == 0;
+}
+
+static inline void hv_stimer_sync_reset(void) {
+    if (!c->hybrid || !hv_active())
+        return;
+    u32 gen = __atomic_load_n(&hv_blk->fast_stimer_ctl, __ATOMIC_ACQUIRE) >> 1;
+    if (__builtin_expect(gen != me->hv_stimer_reset_gen, 0)) {
+        me->hv_stimer_reset_gen = gen;
+        for (int i = 0; i < 4; i++) {
+            me->stimer[i].config = 0;
+            me->stimer[i].count = 0;
+            me->stimer[i].exp_ns = 0;
+            me->stimer[i].deadline_cnt = 0;
+            me->stimer[i].fast_owned = false;
+            me->stimer[i].checked_host_cfg = false;
+        }
+        if (me->stimer_vtimer_armed) {
+            WSR(cntv_ctl_el0, 2);
+            me->stimer_vtimer_armed = false;
+        }
+    }
+}
+
+static inline u64 hv_ns_to_deadline_cnt(u64 exp_ns, u64 now_ns, u64 now_cnt) {
+    if (exp_ns <= now_ns)
+        return now_cnt ? now_cnt : 1ULL;
+    u64 delta_ns = exp_ns - now_ns;
+    // Cap per-arm hardware timer delta to 1 hour (prevents overflow on UINT64_MAX park values);
+    // hv_stimer_check() re-checks exp_ns against hv_vm_ns_now() and never fires early.
+    if (delta_ns > 3600ULL * 1000000000ULL)
+        delta_ns = 3600ULL * 1000000000ULL;
+    // Ceiling conversion + 1 tick guarantees hv_vm_ns_now() >= exp_ns upon wakeup (no premature retry loop).
+    u64 delta_ticks = (delta_ns * 3ULL + 124ULL) / 125ULL + 1ULL;
+    u64 dl = now_cnt + delta_ticks;
+    return dl ? dl : 1ULL;
+}
+
+static inline u64 hv_stimer_earliest_deadline(void) {
+    u64 best = 0;
+    for (int i = 0; i < 4; i++) {
+        u64 d = me->stimer[i].deadline_cnt;
+        if (d != 0 && (best == 0 || d < best))
+            best = d;
+    }
+    return best;
+}
+
+static void hv_stimer_rearm_vtimer(void) {
+    u64 best = hv_stimer_earliest_deadline();
+    if (best != 0) {
+        WSR(cntv_cval_el0, best);
+        WSR(cntv_ctl_el0, 1);
+        me->stimer_vtimer_armed = true;
+    } else if (me->stimer_vtimer_armed) {
+        WSR(cntv_ctl_el0, 2);
+        me->stimer_vtimer_armed = false;
+    }
+}
+
+static void hv_stimer_deliver_local(HvFastStimer *st, u64 now_ns, u64 now_cnt) {
+    u64 cfg = st->config;
+    if (!(cfg & HV_STIMER_CFG_ENABLE))
+        return;
+    if (cfg & HV_STIMER_CFG_PERIODIC) {
+        u64 period_ticks = st->count > 500ULL ? st->count : 500ULL;
+        __uint128_t p128 = (__uint128_t)period_ticks * 100ULL;
+        u64 max_p = 0x7FFFFFFFFFFFFFFFULL / 4ULL;
+        u64 period_ns = p128 > max_p ? max_p : (u64)p128;
+        u64 next_ns = st->exp_ns + period_ns;
+        if (next_ns <= now_ns) {
+            u64 behind = now_ns - st->exp_ns;
+            u64 skips = (behind / period_ns) + 1ULL;
+            next_ns = st->exp_ns + skips * period_ns;
+        }
+        u64 cap = 0x7FFFFFFFFFFFFFFFULL - 1000ULL;
+        if (next_ns > cap)
+            next_ns = cap;
+        st->exp_ns = next_ns;
+        st->deadline_cnt = hv_ns_to_deadline_cnt(next_ns, now_ns, now_cnt);
+    } else {
+        st->config &= ~HV_STIMER_CFG_ENABLE;
+        st->exp_ns = 0;
+        st->deadline_cnt = 0;
+    }
+    u32 vec = (u32)((cfg >> 4) & 0xFFu);
+    if (vec >= 16u) {
+        apic_set_irr(vec);
+        hybrid_fast_irr_prio_raise(c, vec & 0xf0u);
+    }
+}
+
+static void hv_stimer_arm_local(HvFastStimer *st) {
+    u64 cfg = st->config;
+    u64 count = st->count;
+    if (!(cfg & HV_STIMER_CFG_ENABLE) || count == 0) {
+        st->exp_ns = 0;
+        st->deadline_cnt = 0;
+        hv_stimer_rearm_vtimer();
+        return;
+    }
+    u64 now_cnt = RSR(cntvct_el0);
+    u64 now_ns = (now_cnt + c->tsc_counter_offset) * 125ULL / 3ULL + c->tsc_ns_offset;
+    u64 cap = 0x7FFFFFFFFFFFFFFFULL - 1000ULL;
+    if (cfg & HV_STIMER_CFG_PERIODIC) {
+        u64 period_ticks = count > 500ULL ? count : 500ULL;
+        __uint128_t p128 = (__uint128_t)period_ticks * 100ULL;
+        u64 max_p = 0x7FFFFFFFFFFFFFFFULL / 4ULL;
+        u64 period_ns = p128 > max_p ? max_p : (u64)p128;
+        u64 exp_ns = now_ns + period_ns;
+        if (exp_ns > cap)
+            exp_ns = cap;
+        st->exp_ns = exp_ns;
+        st->deadline_cnt = hv_ns_to_deadline_cnt(exp_ns, now_ns, now_cnt);
+    } else {
+        __uint128_t t128 = (__uint128_t)count * 100ULL;
+        u64 exp_ns = t128 > cap ? cap : (u64)t128;
+        if (exp_ns <= now_ns) {
+            hv_stimer_deliver_local(st, now_ns, now_cnt);
+        } else {
+            st->exp_ns = exp_ns;
+            st->deadline_cnt = hv_ns_to_deadline_cnt(exp_ns, now_ns, now_cnt);
+        }
+    }
+    hv_stimer_rearm_vtimer();
+}
+
+static void hv_stimer_check(void) {
+    if (!c->hybrid || !hv_active())
+        return;
+    hv_stimer_sync_reset();
+    bool any_active = false;
+    for (int i = 0; i < 4; i++) {
+        if (me->stimer[i].fast_owned && me->stimer[i].exp_ns != 0) {
+            any_active = true;
+            break;
+        }
+    }
+    if (!any_active) {
+        if (me->stimer_vtimer_armed) {
+            WSR(cntv_ctl_el0, 2);
+            me->stimer_vtimer_armed = false;
+        }
+        return;
+    }
+    u64 now_cnt = RSR(cntvct_el0);
+    u64 now_ns = (now_cnt + c->tsc_counter_offset) * 125ULL / 3ULL + c->tsc_ns_offset;
+    for (int i = 0; i < 4; i++) {
+        HvFastStimer *st = &me->stimer[i];
+        if (!st->fast_owned || st->exp_ns == 0)
+            continue;
+        if (now_ns >= st->exp_ns) {
+            hv_stimer_deliver_local(st, now_ns, now_cnt);
+        } else {
+            st->deadline_cnt = hv_ns_to_deadline_cnt(st->exp_ns, now_ns, now_cnt);
+        }
+    }
+    hv_stimer_rearm_vtimer();
+}
+
+static void hv_stimer_flush_one_to_host(int idx) {
+    HvFastStimer *st = &me->stimer[idx];
+    if (!st->fast_owned)
+        return;
+    u64 cfg = st->config;
+    u64 cnt = st->count;
+    st->fast_owned = false;
+    st->checked_host_cfg = false;
+    st->exp_ns = 0;
+    st->deadline_cnt = 0;
+    hv_stimer_rearm_vtimer();
+    c->req_a[0] = HV_MSR_STIMER0_CONFIG + (u32)idx * 2u;
+    c->req_a[1] = cfg & ~(HV_STIMER_CFG_ENABLE | HV_STIMER_CFG_AUTOENABLE);
+    hostcall(HC_WRMSR);
+    c->req_a[0] = HV_MSR_STIMER0_COUNT + (u32)idx * 2u;
+    c->req_a[1] = cnt;
+    hostcall(HC_WRMSR);
+    c->req_a[0] = HV_MSR_STIMER0_CONFIG + (u32)idx * 2u;
+    c->req_a[1] = cfg;
+    hostcall(HC_WRMSR);
+}
+
+static void hv_stimer_flush_to_host(void) {
+    if (!c->hybrid || !hv_active())
+        return;
+    hv_stimer_sync_reset();
+    for (int i = 0; i < 4; i++) {
+        if (me->stimer[i].fast_owned)
+            hv_stimer_flush_one_to_host(i);
+    }
 }
 
 static void hv_prepare_guest_page_write(u64 gpa) {
@@ -6145,11 +6377,19 @@ static bool hv_rdmsr(u32 m, u64 *v) {
             hvc->stat_msr_vp_index++;
             *v = cpu_index();
             return true;
-        case HV_MSR_VP_RUNTIME:
+        case HV_MSR_VP_RUNTIME: {
             if (!(feat & HV_FEAT_VP_RUNTIME))
                 return false;
-            *v = hv_vm_ns_now() / 100ULL;
+            u64 now_ns = hv_vm_ns_now();
+            u64 sleep_ns = (me->hlt_sleep_ticks * 125ULL) / 3ULL;
+            u64 active_100ns = now_ns > sleep_ns ? ((now_ns - sleep_ns) / 100ULL) : 0ULL;
+            if (active_100ns < me->vp_runtime_last)
+                active_100ns = me->vp_runtime_last;
+            else
+                me->vp_runtime_last = active_100ns;
+            *v = active_100ns;
             return true;
+        }
         case HV_MSR_TIME_REF_COUNT:
             if (!(feat & HV_FEAT_TIME_REF_COUNT))
                 return false;
@@ -6202,6 +6442,14 @@ static bool hv_rdmsr(u32 m, u64 *v) {
                 }
                 if (m >= HV_MSR_STIMER0_CONFIG && m <= HV_MSR_STIMER3_COUNT &&
                     (feat & HV_FEAT_SYNTIMERS)) {
+                    hv_stimer_sync_reset();
+                    int idx = (int)((m - HV_MSR_STIMER0_CONFIG) / 2u);
+                    bool is_count = ((m - HV_MSR_STIMER0_CONFIG) & 1u) != 0;
+                    if (me->stimer[idx].fast_owned) {
+                        hv_stimer_check();
+                        *v = is_count ? me->stimer[idx].count : me->stimer[idx].config;
+                        return true;
+                    }
                     c->req_a[0] = m;
                     hostcall(HC_RDMSR);
                     *v = c->req_r[0];
@@ -6294,6 +6542,87 @@ static bool hv_wrmsr(u32 m, u64 v) {
                 }
                 if (m >= HV_MSR_STIMER0_CONFIG && m <= HV_MSR_STIMER3_COUNT &&
                     (feat & HV_FEAT_SYNTIMERS)) {
+                    hv_stimer_sync_reset();
+                    int idx = (int)((m - HV_MSR_STIMER0_CONFIG) / 2u);
+                    bool is_count = ((m - HV_MSR_STIMER0_CONFIG) & 1u) != 0;
+                    HvFastStimer *st = &me->stimer[idx];
+                    if (!is_count) {
+                        st->checked_host_cfg = false;
+                        if ((v & HV_STIMER_CFG_DIRECT_MODE) && hv_fast_stimer_ready()) {
+                            if (!st->fast_owned) {
+                                // One-time handoff from QEMU: read any pre-written COUNT and disarm QEMU QEMUTimer.
+                                c->req_a[0] = HV_MSR_STIMER0_COUNT + (u32)idx * 2u;
+                                hostcall(HC_RDMSR);
+                                st->count = c->req_r[1] ? 0ULL : c->req_r[0];
+                                c->req_a[0] = m;
+                                c->req_a[1] = 0;
+                                hostcall(HC_WRMSR);
+                                st->fast_owned = true;
+                            }
+                            st->config = v & HV_STIMER_CFG_VALID_MASK;
+                            if (st->config & HV_STIMER_CFG_ENABLE) {
+                                hv_stimer_arm_local(st);
+                            } else {
+                                st->exp_ns = 0;
+                                st->deadline_cnt = 0;
+                                hv_stimer_rearm_vtimer();
+                            }
+                            return true;
+                        }
+                        if (st->fast_owned) {
+                            if (v == 0) {
+                                st->config = 0;
+                                st->exp_ns = 0;
+                                st->deadline_cnt = 0;
+                                hv_stimer_rearm_vtimer();
+                                return true;
+                            }
+                            // Switching to non-direct (SynIC message) mode: hand back to QEMU cleanly.
+                            u64 saved_cnt = st->count;
+                            st->fast_owned = false;
+                            st->exp_ns = 0;
+                            st->deadline_cnt = 0;
+                            hv_stimer_rearm_vtimer();
+                            c->req_a[0] = HV_MSR_STIMER0_COUNT + (u32)idx * 2u;
+                            c->req_a[1] = saved_cnt;
+                            hostcall(HC_WRMSR);
+                        }
+                    } else {
+                        if (!st->fast_owned && !st->checked_host_cfg && hv_fast_stimer_ready()) {
+                            // Reclaim direct-mode STIMER initialized in TCG/early boot or after an FB_HLT flush.
+                            u32 cfg_msr = HV_MSR_STIMER0_CONFIG + (u32)idx * 2u;
+                            c->req_a[0] = cfg_msr;
+                            hostcall(HC_RDMSR);
+                            st->checked_host_cfg = true;
+                            if (!c->req_r[1] && (c->req_r[0] & HV_STIMER_CFG_DIRECT_MODE)) {
+                                u64 hcfg = c->req_r[0] & HV_STIMER_CFG_VALID_MASK;
+                                c->req_a[0] = cfg_msr;
+                                c->req_a[1] = 0;
+                                hostcall(HC_WRMSR);
+                                st->config = hcfg;
+                                st->fast_owned = true;
+                            }
+                        }
+                        if (st->fast_owned) {
+                            if (!hv_fast_stimer_ready()) {
+                                hv_stimer_flush_one_to_host(idx);
+                            } else {
+                                st->count = v;
+                                if (v == 0) {
+                                    st->config &= ~HV_STIMER_CFG_ENABLE;
+                                    st->exp_ns = 0;
+                                    st->deadline_cnt = 0;
+                                    hv_stimer_rearm_vtimer();
+                                } else {
+                                    if (st->config & HV_STIMER_CFG_AUTOENABLE)
+                                        st->config |= HV_STIMER_CFG_ENABLE;
+                                    if (st->config & HV_STIMER_CFG_ENABLE)
+                                        hv_stimer_arm_local(st);
+                                }
+                                return true;
+                            }
+                        }
+                    }
                     c->req_a[0] = m;
                     c->req_a[1] = v;
                     hostcall(HC_WRMSR);
@@ -7530,12 +7859,14 @@ void mon_sync(void) {
                 if (!c->model_kernel) {
                     stop(STOP_GUEST_HALT, rip_here(c->elr - 4), c->x[0], 0, 0);
                 }
+                u64 hlt_rip = rip_here(c->elr - 4);
                 u64 next = next_rip_lit();
                 if (c->hybrid) {
                     // Adaptive KVM-style halt polling: grow up to 80 us only during rapid (<100 us) IPI/IO ping-pong;
                     // drop immediately to 0 ticks on genuine idle/timer/VSync sleeps (>=100 us) to save watts.
                     u64 entry_cnt = RSR(cntvct_el0);
                     if (me->hlt_sleep_enter_cnt != 0) {
+                        // Previous HLT took the FB_HLT fallback path.
                         u64 wake_delta = entry_cnt - me->hlt_sleep_enter_cnt;
                         me->hlt_sleep_enter_cnt = 0;
                         if (wake_delta < HLT_FAST_WAKE_TICKS) {
@@ -7545,41 +7876,144 @@ void mon_sync(void) {
                             me->hlt_poll_cur = 0;
                         }
                     }
-                    if ((c->rflags_sys & RF_IF) && !c->irq_pending) {
+                    // Fall back to TCG FB_HLT when IF=0 (e.g. cli;hlt waiting on NMI/INIT/SIPI/shutdown)
+                    // or while single-stepping.
+                    if (!(c->rflags_sys & RF_IF) || (c->rflags_sys & RF_TF) || c->stepping || me->shadow_stepping) {
+                        hv_stimer_flush_to_host();
+                        me->hlt_sleep_enter_cnt = RSR(cntvct_el0);
+                        stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
+                    }
+                    hv_stimer_check();
+                    if (!c->irq_pending) {
                         apic_merge_host();
-                        if (!apic_ready_vector() && me->hlt_poll_cur > 0) {
+                        bool did_poll = false;
+                        if (!apic_ready_vector() &&
+                            !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
+                            !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) &&
+                            me->hlt_poll_cur > 0) {
+                            did_poll = true;
                             __atomic_store_n(&c->hybrid_hlt_polling, 1u, __ATOMIC_SEQ_CST);
                             u64 until = entry_cnt + me->hlt_poll_cur;
+                            u64 st_dl = hv_stimer_earliest_deadline();
+                            if (st_dl != 0 && st_dl < until)
+                                until = st_dl;
                             while (!apic_host_irr_any() &&
                                    !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
                                    !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) &&
                                    RSR(cntvct_el0) < until)
                                 __asm__ volatile("yield");
                             __atomic_store_n(&c->hybrid_hlt_polling, 0u, __ATOMIC_SEQ_CST);
+                            hv_stimer_check();
                             apic_merge_host();
                         }
                         if (apic_ready_vector()) {
-                            c->stat_hlt_polled++;
-                            u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
-                            me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                            if (did_poll) {
+                                c->stat_hlt_polled++;
+                                u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
+                                me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                            }
                             c->elr = translate_here(next, 0, 0, false);
                             break;
                         }
                         if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
                             sync_host_irq(true); // HLT retires before accepting the wake interrupt
-                            if (c->irq_pending) {
+                            if (c->irq_pending && did_poll) {
                                 c->stat_hlt_polled++;
                                 u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
                                 me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
                             }
                         }
                     }
-                    if (c->irq_pending && (c->rflags_sys & RF_IF)) { // sti; hlt with a vector already in hand: the hlt is over before it starts
+                    if (c->irq_pending) { // sti; hlt with a vector already in hand: the hlt is over before it starts
                         c->elr = translate_here(next, 0, 0, false);
                         break;
                     }
-                    me->hlt_sleep_enter_cnt = RSR(cntvct_el0);
-                    stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_HLT, 0, 0);
+                    // Flush lazy T2/FEX/x87 state once before HC_HLT so any boundary return exposes exact state.
+                    t2_sync_on_trap();
+                    if (c->x[R_FS] == (u64)c + 32768ULL)
+                        fex_unspill_state();
+                    x87_flush_fast_cache();
+                    bool hlt_boundary = false;
+                    for (;;) {
+                        hv_stimer_check();
+                        apic_merge_host();
+                        if (apic_ready_vector() || c->irq_pending)
+                            break;
+                        if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
+                            sync_host_irq(true);
+                            if (c->irq_pending)
+                                break;
+                        }
+                        if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
+                            c->stop_requested = 0;
+                            c->req_a[0] = hlt_rip;
+                            c->req_r[0] = hlt_rip;
+                            hostcall(HC_BOUNDARY);
+                            c->fp_d_valid = 0;
+                            host_resync();
+                            hlt_boundary = true;
+                            break;
+                        }
+                        u64 st_dl = hv_stimer_earliest_deadline();
+                        // Mask hardware vtimer while sleeping in HC_HLT: hvdbt_wait(deadline_ns) owns the sleep wakeup,
+                        // preventing a redundant HV_EXIT_REASON_VTIMER_ACTIVATED right after waking at deadline.
+                        if (me->stimer_vtimer_armed)
+                            WSR(cntv_ctl_el0, 2);
+                        c->req_a[0] = next;
+                        c->req_a[1] = st_dl;   // EL1 direct-mode STIMER deadline in cntvct_el0 ticks (0 = no deadline)
+                        c->req_a[2] = hlt_rip; // boundary RIP if HC_HLT yields to QEMU without retiring HLT
+                        c->halted = 1;
+                        u64 sleep_start = RSR(cntvct_el0);
+                        hostcall(HC_HLT);
+                        c->halted = 0;
+                        if (c->req_r[1] == 2ULL) {
+                            // Engine.swift returned .boundary(rip: hlt_rip) and QEMU re-entered via setState(req_r[0]).
+                            c->fp_d_valid = 0;
+                            host_resync();
+                            hlt_boundary = true;
+                            break;
+                        }
+                        if (c->req_r[1] == 1ULL) {
+                            // Host declined HC_HLT (e.g. LC_HVDBT_HC_HLT=0 or HybridHarness): fall back cleanly to FB_HLT.
+                            hv_stimer_flush_to_host();
+                            me->hlt_sleep_enter_cnt = RSR(cntvct_el0);
+                            stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
+                        }
+                        u64 sleep_ticks = RSR(cntvct_el0) - sleep_start;
+                        me->hlt_sleep_ticks += sleep_ticks;
+                        if (c->req_r[0] != ~0ULL)
+                            c->irq_pending = (u32)c->req_r[0] + 1;
+                        hv_stimer_check();
+                        // If OS timedwait woke <= 50 us early before an imminent STIMER deadline and no other IRQ arrived,
+                        // finish the final microseconds in EL1 without a second HC_HLT roundtrip.
+                        if (!apic_ready_vector() && !c->irq_pending &&
+                            !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
+                            !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
+                            u64 rem_dl = hv_stimer_earliest_deadline();
+                            u64 now_c = RSR(cntvct_el0);
+                            if (rem_dl != 0 && rem_dl > now_c && (rem_dl - now_c) <= 1200ULL) {
+                                while (RSR(cntvct_el0) < rem_dl &&
+                                       !apic_host_irr_any() &&
+                                       !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
+                                       !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+                                    __asm__ volatile("yield");
+                                hv_stimer_check();
+                            }
+                        }
+                        apic_merge_host();
+                        bool woke_irq = apic_ready_vector() != 0 || c->irq_pending != 0;
+                        if (sleep_ticks >= HLT_FAST_WAKE_TICKS) {
+                            me->hlt_poll_cur = 0;
+                        } else if (woke_irq) {
+                            u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
+                            me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                        }
+                        if (woke_irq)
+                            break;
+                    }
+                    if (!hlt_boundary)
+                        c->elr = translate_here(next, 0, 0, false);
+                    break;
                 }
                 for (;;) {
                     apic_merge_host();
@@ -7947,6 +8381,7 @@ void mon_irq(void) {
     // The timer rearms first, because the host unmasks the virtual timer in this call and an expired compare would fire again.
     // Always exit via HC_IRQ in hybrid mode so Hypervisor.framework drops the level-asserted virtual IRQ line before ERET.
     apic_timer_check();
+    hv_stimer_check();
     if (!c->hybrid)
         sync_host_irq(true);
     apic_merge_host();

@@ -10985,17 +10985,33 @@ static void vmsvga3d_metal_tilediff_poll(struct vmsvga_state_s *s, bool wait)
 #endif
 }
 
+#ifdef __APPLE__
+static bool vmsvga3d_dxvk_d3d9_metal_present_rects(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source, uint32_t source_level,
+    uint32_t width, uint32_t height, const VMSVGAMetalRect *dirty_rects,
+    uint32_t dirty_rect_count, bool use_iosurface, bool force_full,
+    int *tilediff_rc);
+static bool vmsvga3d_dxvk_d3d11_metal_present_rects(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source, uint32_t subresource,
+    uint32_t width, uint32_t height, const VMSVGAMetalRect *dirty_rects,
+    uint32_t dirty_rect_count, bool use_iosurface, bool force_full,
+    int *tilediff_rc);
+#endif
+
 static bool vmsvga3d_iosurface_zc_try(struct vmsvga_state_s *s,
                                       VMSVGA3DSurface *surface,
                                       const SVGA3dCmdBlitSurfaceToScreen *body,
+                                      const SVGASignedRect *clips,
                                       uint32_t clip_count)
 {
 #ifdef __APPLE__
     VMSVGA3DD3D9TransferSurface info;
     uint32_t w = s->screen_width;
     uint32_t h = s->screen_height;
+    VMSVGAMetalRect clip_bbox;
+    const VMSVGAMetalRect *dirty_ptr = NULL;
+    uint32_t dirty_count = 0;
 
-    (void)clip_count;
     if (!vmsvga_metal_zc_enabled() || !vmsvga_render_sdl_ready(s) ||
         s->screen_direct_active || s->screen_handoff_active ||
         s->screen_frontend_deferred || surface == NULL ||
@@ -11009,26 +11025,74 @@ static bool vmsvga3d_iosurface_zc_try(struct vmsvga_state_s *s,
         return false;
     }
 
+    if (clips != NULL && clip_count != 0 && !vmsvga3d_blit_full_enabled()) {
+        uint32_t min_x = w, min_y = h, max_x = 0, max_y = 0;
+        for (uint32_t i = 0; i < clip_count; i++) {
+            int32_t x1 = clips[i].left;
+            int32_t y1 = clips[i].top;
+            int32_t x2 = clips[i].right;
+            int32_t y2 = clips[i].bottom;
+            if (x1 < 0) { x1 = 0; }
+            if (y1 < 0) { y1 = 0; }
+            if (x2 > (int32_t)w) { x2 = (int32_t)w; }
+            if (y2 > (int32_t)h) { y2 = (int32_t)h; }
+            if (x2 > x1 && y2 > y1) {
+                if ((uint32_t)x1 < min_x) { min_x = (uint32_t)x1; }
+                if ((uint32_t)y1 < min_y) { min_y = (uint32_t)y1; }
+                if ((uint32_t)x2 > max_x) { max_x = (uint32_t)x2; }
+                if ((uint32_t)y2 > max_y) { max_y = (uint32_t)y2; }
+            }
+        }
+        if (max_x > min_x && max_y > min_y) {
+            clip_bbox.x = min_x;
+            clip_bbox.y = min_y;
+            clip_bbox.w = max_x - min_x;
+            clip_bbox.h = max_y - min_y;
+            dirty_ptr = &clip_bbox;
+            dirty_count = 1u;
+        }
+    }
+
     {
         VMSVGA3DDxvkActiveBackend auth =
             vmsvga3d_dxvk_surface_authoritative_backend(
                 surface->dxvk_surface, true);
+        bool d3d9_res = (auth == VMSVGA3D_DXVK_BACKEND_D3D9) &&
+                        vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) &&
+                        info.resident;
+        bool d3d11_res = (auth == VMSVGA3D_DXVK_BACKEND_D3D11) &&
+                         vmsvga3d_dxvk_d3d11_surface_resident(
+                             surface->dxvk_surface);
 
-        if (auth == VMSVGA3D_DXVK_BACKEND_D3D9 &&
-            vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) &&
-            info.resident) {
-            return vmsvga3d_dxvk_d3d9_metal_present(
-                s->dxvk, surface->dxvk_surface, 0, w, h, true, false, NULL);
+        if (!d3d9_res && !d3d11_res) {
+            return false;
         }
-        if (auth == VMSVGA3D_DXVK_BACKEND_D3D11 &&
-            vmsvga3d_dxvk_d3d11_surface_resident(surface->dxvk_surface)) {
-            return vmsvga3d_dxvk_d3d11_metal_present(
-                s->dxvk, surface->dxvk_surface, 0, w, h, true, false, NULL);
+
+        /* When occluded/minimized (and ZC is already active), skip the Metal
+         * GPU blit completely and latch dirty state so revealing the window
+         * submits one fresh full frame immediately. */
+        if (!qemu_metal_zc_is_visible() && !s->zc_force_submit_once &&
+            vmsvga_metal_zc_is_active()) {
+            qatomic_set(&s->zc_occluded_blit_sid, surface->sid);
+            qatomic_set(&s->zc_occluded_dirty, true);
+            vmsvga_host_vsync_note_gpu_wake(s, true);
+            return true;
         }
+
+        bool ok = d3d9_res
+            ? vmsvga3d_dxvk_d3d9_metal_present_rects(
+                  s->dxvk, surface->dxvk_surface, 0, w, h,
+                  dirty_ptr, dirty_count, true, false, NULL)
+            : vmsvga3d_dxvk_d3d11_metal_present_rects(
+                  s->dxvk, surface->dxvk_surface, 0, w, h,
+                  dirty_ptr, dirty_count, true, false, NULL);
+        if (ok) {
+            vmsvga_host_vsync_note_gpu_wake(s, true);
+        }
+        return ok;
     }
-    return false;
 #else
-    (void)s; (void)surface; (void)body; (void)clip_count;
+    (void)s; (void)surface; (void)body; (void)clips; (void)clip_count;
     return false;
 #endif
 }
@@ -11449,7 +11513,7 @@ static bool vmsvga3d_handle_blit_surface_to_screen_body(
             valid = false;
         }
         if (valid && !scaling &&
-            vmsvga3d_iosurface_zc_try(s, surface, body, clip_count)) {
+            vmsvga3d_iosurface_zc_try(s, surface, body, clips, clip_count)) {
             vmsvga3d_legacy_present_snapshot_invalidate_live(s);
             vmsvga_screen_record_surface_to_screen(s);
             copy_count = 1;
@@ -13052,6 +13116,7 @@ static bool vmsvga3d_command_buffer_enqueue(
     s->cb_queue_submitted++;
     s->perf.cb_submitted++;
     s->cb_queue_bytes += header->length - header->offset;
+    vmsvga_host_vsync_note_gpu_wake(s, false);
 
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
@@ -18644,21 +18709,55 @@ static bool vmsvga3d_screen_target_flush_live_mode(
                     bool zc_ok = false;
                     if (vmsvga_metal_zc_enabled() &&
                         vmsvga_render_sdl_ready(s)) {
+                        if (!qemu_metal_zc_is_visible() &&
+                            !s->zc_force_submit_once &&
+                            vmsvga_metal_zc_is_active()) {
+                            qatomic_set(&s->zc_occluded_dirty, true);
+                            state->screen_target_full_present_pending = true;
+                            vmsvga_host_vsync_note_gpu_wake(s, true);
+                            if (preserve_async_failure) {
+                                vmsvga3d_screen_target_write_tracking_reset_live(
+                                    s, full_refresh || narrowed_by_write_damage);
+                                state->screen_target_dirty_sid = SVGA3D_INVALID_ID;
+                                state->screen_target_dirty_count = 0;
+                                memset(state->screen_target_dirty_rects, 0,
+                                       sizeof(state->screen_target_dirty_rects));
+                            }
+                            return true;
+                        }
+                        VMSVGAMetalRect metal_rects[VMSVGA3D_SCREEN_TARGET_DAMAGE_RECTS];
+                        const VMSVGAMetalRect *dirty_ptr = NULL;
+                        uint32_t dirty_count = 0;
+                        if (!full_refresh &&
+                            !state->screen_target_full_present_pending &&
+                            rect_count > 0 &&
+                            rect_count <= VMSVGA3D_SCREEN_TARGET_DAMAGE_RECTS) {
+                            for (i = 0; i < rect_count; i++) {
+                                metal_rects[i].x = rects[i].x;
+                                metal_rects[i].y = rects[i].y;
+                                metal_rects[i].w = rects[i].w;
+                                metal_rects[i].h = rects[i].h;
+                            }
+                            dirty_ptr = metal_rects;
+                            dirty_count = rect_count;
+                        }
                         zc_ok = d3d11_resident
-                            ? vmsvga3d_dxvk_d3d11_metal_present(
+                            ? vmsvga3d_dxvk_d3d11_metal_present_rects(
                                   s->dxvk, surface->dxvk_surface, 0,
-                                  s->screen_width, s->screen_height, true,
-                                  false, NULL)
-                            : vmsvga3d_dxvk_d3d9_metal_present(
+                                  s->screen_width, s->screen_height,
+                                  dirty_ptr, dirty_count, true, false, NULL)
+                            : vmsvga3d_dxvk_d3d9_metal_present_rects(
                                   s->dxvk, surface->dxvk_surface, 0,
-                                  s->screen_width, s->screen_height, true,
-                                  false, NULL);
+                                  s->screen_width, s->screen_height,
+                                  dirty_ptr, dirty_count, true, false, NULL);
                     }
                     if (zc_ok) {
+                        vmsvga_host_vsync_note_gpu_wake(s, true);
                         vmsvga3d_screen_target_write_tracking_reset_live(
                             s, full_refresh || narrowed_by_write_damage);
                         state->screen_target_dirty_sid = SVGA3D_INVALID_ID;
                         state->screen_target_dirty_count = 0;
+                        state->screen_target_full_present_pending = false;
                         memset(state->screen_target_dirty_rects, 0,
                                sizeof(state->screen_target_dirty_rects));
                         return true;
@@ -19065,7 +19164,7 @@ static void vmsvga3d_screen_target_try_metal_from_rt(struct vmsvga_state_s *s)
         surface->mips[0].size.height != s->screen_height ||
         !vmsvga3d_present_format(surface, &desc) ||
         !vmsvga3d_screen_target_async_format_compatible(surface, desc)) {
-        qatomic_set(&s->screen_target_needs_bql_flush, true);
+        vmsvga_schedule_screen_target_bql_flush(s);
         return;
     }
 
@@ -19082,19 +19181,46 @@ static void vmsvga3d_screen_target_try_metal_from_rt(struct vmsvga_state_s *s)
                         d3d9_info.resident;
     }
     if (!d3d11_resident && !d3d9_resident) {
-        qatomic_set(&s->screen_target_needs_bql_flush, true);
+        vmsvga_schedule_screen_target_bql_flush(s);
         return;
     }
 
     if (vmsvga_metal_zc_enabled() && vmsvga_render_sdl_ready(s)) {
+        if (!qemu_metal_zc_is_visible() && !s->zc_force_submit_once &&
+            vmsvga_metal_zc_is_active()) {
+            state->screen_target_full_present_pending = true;
+            qatomic_set(&s->zc_occluded_dirty, true);
+            qatomic_set(&s->screen_target_needs_bql_flush, false);
+            vmsvga_host_vsync_note_gpu_wake(s, true);
+            return;
+        }
+        VMSVGAMetalRect metal_rects[VMSVGA3D_SCREEN_TARGET_DAMAGE_RECTS];
+        const VMSVGAMetalRect *dirty_ptr = NULL;
+        uint32_t dirty_count = 0;
+        if (!state->screen_target_full_present_pending &&
+            state->screen_target_dirty_count > 0 &&
+            state->screen_target_dirty_count <=
+                VMSVGA3D_SCREEN_TARGET_DAMAGE_RECTS) {
+            for (uint32_t i = 0; i < state->screen_target_dirty_count; i++) {
+                metal_rects[i].x = state->screen_target_dirty_rects[i].x;
+                metal_rects[i].y = state->screen_target_dirty_rects[i].y;
+                metal_rects[i].w = state->screen_target_dirty_rects[i].w;
+                metal_rects[i].h = state->screen_target_dirty_rects[i].h;
+            }
+            dirty_ptr = metal_rects;
+            dirty_count = state->screen_target_dirty_count;
+        }
         bool zc_ok = d3d11_resident
-            ? vmsvga3d_dxvk_d3d11_metal_present(
+            ? vmsvga3d_dxvk_d3d11_metal_present_rects(
                   s->dxvk, surface->dxvk_surface, 0,
-                  s->screen_width, s->screen_height, true, false, NULL)
-            : vmsvga3d_dxvk_d3d9_metal_present(
+                  s->screen_width, s->screen_height,
+                  dirty_ptr, dirty_count, true, false, NULL)
+            : vmsvga3d_dxvk_d3d9_metal_present_rects(
                   s->dxvk, surface->dxvk_surface, 0,
-                  s->screen_width, s->screen_height, true, false, NULL);
+                  s->screen_width, s->screen_height,
+                  dirty_ptr, dirty_count, true, false, NULL);
         if (zc_ok) {
+            vmsvga_host_vsync_note_gpu_wake(s, true);
             vmsvga3d_screen_target_write_tracking_reset_live(s, true);
             state->screen_target_dirty_sid = SVGA3D_INVALID_ID;
             state->screen_target_dirty_count = 0;
@@ -19118,6 +19244,7 @@ static void vmsvga3d_screen_target_try_metal_from_rt(struct vmsvga_state_s *s)
                 s->screen_width, s->screen_height, false, false, &td_rc);
         }
         if (td_rc == 1) {
+            vmsvga_host_vsync_note_gpu_wake(s, true);
             vmsvga3d_screen_target_write_tracking_reset_live(s, true);
             state->screen_target_dirty_sid = SVGA3D_INVALID_ID;
             state->screen_target_dirty_count = 0;
@@ -19129,11 +19256,11 @@ static void vmsvga3d_screen_target_try_metal_from_rt(struct vmsvga_state_s *s)
         }
     }
 
-    qatomic_set(&s->screen_target_needs_bql_flush, true);
+    vmsvga_schedule_screen_target_bql_flush(s);
 #else
     if (s != NULL && s->svga3d != NULL &&
         s->svga3d->screen_target_dirty_sid != SVGA3D_INVALID_ID) {
-        qatomic_set(&s->screen_target_needs_bql_flush, true);
+        vmsvga_schedule_screen_target_bql_flush(s);
     }
 #endif
 }
@@ -19225,6 +19352,21 @@ static bool vmsvga3d_screen_target_quiesce_live(struct vmsvga_state_s *s)
                 state->screen_target_dirty_sid,
                 state->screen_target_dirty_count);
     }
+
+#ifdef __APPLE__
+    if (!qemu_metal_zc_is_visible() && !s->zc_force_submit_once &&
+        vmsvga_metal_zc_enabled() && vmsvga_render_sdl_ready(s) &&
+        vmsvga_metal_zc_is_active() && (d3d9_resident || d3d11_resident)) {
+        state->screen_target_dirty_sid = SVGA3D_INVALID_ID;
+        state->screen_target_dirty_count = 0;
+        state->screen_target_full_present_pending = true;
+        memset(state->screen_target_dirty_rects, 0,
+               sizeof(state->screen_target_dirty_rects));
+        qatomic_set(&s->zc_occluded_dirty, true);
+        result = true;
+        goto out;
+    }
+#endif
 
     result = vmsvga3d_screen_target_flush_live_mode(s, false, false);
 

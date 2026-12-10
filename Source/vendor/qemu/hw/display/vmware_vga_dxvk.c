@@ -192,6 +192,7 @@ struct vmsvga3d_dxvk_s {
     void *d3d11_video_context;
     bool d3d11_video_probed;
     VMSVGA3DDxvkQuery *d3d11_queries;
+    uint32_t d3d11_pending_query_count;
     VMSVGA3DDxvkState *d3d11_states;
     VMSVGA3DDxvkShader *d3d11_shaders;
     VMSVGA3DDxvkShaderBucket *d3d11_shader_map;
@@ -2761,6 +2762,7 @@ static void vmsvga3d_dxvk_guest_objects_purge(VMSVGA3DDxvk *dxvk)
         vmsvga3d_dxvk_d3d11_query_completion_reset(query);
         g_free(query);
     }
+    dxvk->d3d11_pending_query_count = 0;
 
     while (dxvk->d3d11_states != NULL) {
         VMSVGA3DDxvkState *state = dxvk->d3d11_states;
@@ -11593,6 +11595,22 @@ static void vmsvga3d_dxvk_d3d11_query_completion_store_failure(
 }
 #endif
 
+static inline void vmsvga3d_dxvk_d3d11_query_set_pending(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkQuery *query, bool pending)
+{
+    if (query == NULL || query->pending == pending) {
+        return;
+    }
+    query->pending = pending;
+    if (dxvk != NULL) {
+        if (pending) {
+            dxvk->d3d11_pending_query_count++;
+        } else if (dxvk->d3d11_pending_query_count > 0) {
+            dxvk->d3d11_pending_query_count--;
+        }
+    }
+}
+
 bool vmsvga3d_dxvk_d3d11_query_exists(
     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t query_id)
 {
@@ -11630,6 +11648,7 @@ bool vmsvga3d_dxvk_d3d11_query_destroy(
 
     *link = query->next;
 
+    vmsvga3d_dxvk_d3d11_query_set_pending(dxvk, query, false);
     vmsvga3d_dxvk_d3d11_query_completion_reset(query);
     g_free(query);
     return true;
@@ -11659,6 +11678,7 @@ void vmsvga3d_dxvk_d3d11_query_context_destroy(
         }
 #endif
         *link = query->next;
+        vmsvga3d_dxvk_d3d11_query_set_pending(dxvk, query, false);
         vmsvga3d_dxvk_d3d11_query_completion_reset(query);
         g_free(query);
     }
@@ -11822,8 +11842,9 @@ bool vmsvga3d_dxvk_d3d11_query_end(
 
     /* VBox keeps backend-pending membership separate from the guest COTable
      * state.  Predicate-hint queries deliberately never enter that list. */
-    query->pending =
-        (query->misc_flags & VMSVGA3D_D3D10_QUERY_MISC_PREDICATEHINT) == 0;
+    vmsvga3d_dxvk_d3d11_query_set_pending(
+        dxvk, query,
+        (query->misc_flags & VMSVGA3D_D3D10_QUERY_MISC_PREDICATEHINT) == 0);
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
         "DX-QUERY-NATIVE-END cid=%u query=%u d3d=%u issue=1 pending=%u "
@@ -11880,7 +11901,7 @@ bool vmsvga3d_dxvk_d3d11_query_get_data(
         bool cache_ok = vmsvga3d_dxvk_d3d11_query_completion_store(
             query, data, data_size);
 
-        query->pending = false;
+        vmsvga3d_dxvk_d3d11_query_set_pending(dxvk, query, false);
         *ready = true;
         VMVGA_TRACE_LOCAL(
             VMVGA_TRACE_3D,
@@ -11899,7 +11920,7 @@ bool vmsvga3d_dxvk_d3d11_query_get_data(
         return true;
     }
 
-    query->pending = false;
+    vmsvga3d_dxvk_d3d11_query_set_pending(dxvk, query, false);
     vmsvga3d_dxvk_d3d11_query_completion_store_failure(query);
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
@@ -11975,18 +11996,7 @@ bool vmsvga3d_dxvk_d3d11_query_pending(
 static bool vmsvga3d_dxvk_d3d11_any_query_pending(VMSVGA3DDxvk *dxvk)
 {
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
-    VMSVGA3DDxvkQuery *query;
-
-    if (dxvk == NULL) {
-        return false;
-    }
-
-    for (query = dxvk->d3d11_queries; query != NULL; query = query->next) {
-        if (query->query != NULL && query->pending) {
-            return true;
-        }
-    }
-    return false;
+    return dxvk != NULL && dxvk->d3d11_pending_query_count != 0;
 #else
     (void)dxvk;
     return false;
@@ -16379,9 +16389,18 @@ static bool vmsvga3d_dxvk_d3d11_vk_interop_ensure(VMSVGA3DDxvk *dxvk)
 }
 #endif
 
-bool vmsvga3d_dxvk_d3d9_metal_present(
+#if defined(__APPLE__)
+extern bool vmsvga_metal_zc_submit_vk_image_rects(
+    uint64_t vk_image, void *vk_queue, uint32_t width, uint32_t height,
+    const VMSVGAMetalRect *dirty_rects, uint32_t dirty_rect_count,
+    VMSVGAMetalQueueLockFn lock_queue, VMSVGAMetalQueueLockFn unlock_queue,
+    void *lock_ctx);
+#endif
+
+static bool vmsvga3d_dxvk_d3d9_metal_present_rects(
     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source, uint32_t source_level,
-    uint32_t width, uint32_t height, bool use_iosurface, bool force_full,
+    uint32_t width, uint32_t height, const VMSVGAMetalRect *dirty_rects,
+    uint32_t dirty_rect_count, bool use_iosurface, bool force_full,
     int *tilediff_rc)
 {
 #if defined(__APPLE__)
@@ -16431,8 +16450,10 @@ bool vmsvga3d_dxvk_d3d9_metal_present(
         flush_cmds(dxvk->d3d9_vk_interop_dev);
     }
     if (use_iosurface) {
-        ok = vmsvga_metal_zc_submit_vk_image(
+        ok = vmsvga_metal_zc_submit_vk_image_rects(
             vk_image, dxvk->d3d9_vk_queue, width, height,
+            force_full ? NULL : dirty_rects,
+            force_full ? 0u : dirty_rect_count,
             vmsvga3d_dxvk_vk_lock_queue_cb, vmsvga3d_dxvk_vk_unlock_queue_cb,
             dxvk->d3d9_vk_interop_dev);
     } else {
@@ -16452,7 +16473,8 @@ out:
     return ok;
 #else
     (void)dxvk; (void)source; (void)source_level;
-    (void)width; (void)height; (void)use_iosurface; (void)force_full;
+    (void)width; (void)height; (void)dirty_rects; (void)dirty_rect_count;
+    (void)use_iosurface; (void)force_full;
     if (tilediff_rc != NULL) {
         *tilediff_rc = -1;
     }
@@ -16460,9 +16482,20 @@ out:
 #endif
 }
 
-bool vmsvga3d_dxvk_d3d11_metal_present(
-    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source, uint32_t subresource,
+bool vmsvga3d_dxvk_d3d9_metal_present(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source, uint32_t source_level,
     uint32_t width, uint32_t height, bool use_iosurface, bool force_full,
+    int *tilediff_rc)
+{
+    return vmsvga3d_dxvk_d3d9_metal_present_rects(
+        dxvk, source, source_level, width, height, NULL, 0u,
+        use_iosurface, force_full, tilediff_rc);
+}
+
+static bool vmsvga3d_dxvk_d3d11_metal_present_rects(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source, uint32_t subresource,
+    uint32_t width, uint32_t height, const VMSVGAMetalRect *dirty_rects,
+    uint32_t dirty_rect_count, bool use_iosurface, bool force_full,
     int *tilediff_rc)
 {
 #if defined(__APPLE__)
@@ -16512,19 +16545,23 @@ bool vmsvga3d_dxvk_d3d11_metal_present(
         transition(dxvk->d3d11_vk_interop_dev, vk_surf, &subres, 6u, vk_layout);
     }
     int64_t t_mp1 = g_get_monotonic_time();
-    if (vmsvga3d_dxvk_get_method(dxvk->d3d11_context,
-                                 VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_FLUSH,
-                                 &ctx_flush, sizeof(ctx_flush))) {
-        ctx_flush(dxvk->d3d11_context);
-    }
+    /* FlushRenderingCommands() calls m_context->Flush() before syncing the CS
+     * thread; only fall back to ctx_flush if interop FlushRenderingCommands is
+     * unavailable. */
     if (vmsvga3d_dxvk_get_method(dxvk->d3d11_vk_interop_dev, 6u, &flush_cmds,
                                  sizeof(flush_cmds))) {
         flush_cmds(dxvk->d3d11_vk_interop_dev);
+    } else if (vmsvga3d_dxvk_get_method(dxvk->d3d11_context,
+                                        VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_FLUSH,
+                                        &ctx_flush, sizeof(ctx_flush))) {
+        ctx_flush(dxvk->d3d11_context);
     }
     int64_t t_mp2 = g_get_monotonic_time();
     if (use_iosurface) {
-        ok = vmsvga_metal_zc_submit_vk_image(
+        ok = vmsvga_metal_zc_submit_vk_image_rects(
             vk_image, dxvk->d3d11_vk_queue, width, height,
+            force_full ? NULL : dirty_rects,
+            force_full ? 0u : dirty_rect_count,
             vmsvga3d_dxvk_vk_lock_queue_cb, vmsvga3d_dxvk_vk_unlock_queue_cb,
             dxvk->d3d11_vk_interop_dev);
         int64_t t_mp3 = g_get_monotonic_time();
@@ -16548,12 +16585,23 @@ out:
     return ok;
 #else
     (void)dxvk; (void)source; (void)subresource;
-    (void)width; (void)height; (void)use_iosurface; (void)force_full;
+    (void)width; (void)height; (void)dirty_rects; (void)dirty_rect_count;
+    (void)use_iosurface; (void)force_full;
     if (tilediff_rc != NULL) {
         *tilediff_rc = -1;
     }
     return false;
 #endif
+}
+
+bool vmsvga3d_dxvk_d3d11_metal_present(
+    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source, uint32_t subresource,
+    uint32_t width, uint32_t height, bool use_iosurface, bool force_full,
+    int *tilediff_rc)
+{
+    return vmsvga3d_dxvk_d3d11_metal_present_rects(
+        dxvk, source, subresource, width, height, NULL, 0u,
+        use_iosurface, force_full, tilediff_rc);
 }
 
 static bool vmsvga3d_dxvk_cross_api_sync_metal(
@@ -16664,14 +16712,13 @@ static bool vmsvga3d_dxvk_cross_api_sync_metal(
         transition(dxvk->d3d11_vk_interop_dev, vk_surf, &subres,
                    d3d11_target_layout, d3d11_vk_layout);
     }
-    if (vmsvga3d_dxvk_get_method(dxvk->d3d11_context,
-                                 VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_FLUSH,
-                                 &ctx_flush, sizeof(ctx_flush))) {
-        ctx_flush(dxvk->d3d11_context);
-    }
     if (vmsvga3d_dxvk_get_method(dxvk->d3d11_vk_interop_dev, 6u, &flush_cmds,
                                  sizeof(flush_cmds))) {
         flush_cmds(dxvk->d3d11_vk_interop_dev);
+    } else if (vmsvga3d_dxvk_get_method(dxvk->d3d11_context,
+                                        VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_FLUSH,
+                                        &ctx_flush, sizeof(ctx_flush))) {
+        ctx_flush(dxvk->d3d11_context);
     }
 
     transition = NULL;

@@ -29,6 +29,7 @@
 #include "qapi/qapi-commands-machine.h"
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
+#include "system/cpu-timers.h"
 #include "system/memory.h"
 #include "system/address-spaces.h"
 #include "system/physmem.h"
@@ -380,7 +381,13 @@ static void x86_hv_stimer_disarm(X86CPU *cpu, int idx)
     }
 }
 
-static bool x86_hv_stimer_try_post_sint_bql(X86CPU *cpu, int idx, uint64_t now_ns)
+static inline uint64_t x86_hv_ref_now_ns(void)
+{
+    int64_t t = cpu_get_ticks();
+    return t > 0 ? (uint64_t)t : 0ULL;
+}
+
+static bool x86_hv_stimer_try_post_sint_bql(X86CPU *cpu, int idx, uint64_t hv_now_ns)
 {
     CPUX86State *env = &cpu->env;
     uint64_t cfg = env->msr_hv_stimer_config[idx];
@@ -421,7 +428,7 @@ static bool x86_hv_stimer_try_post_sint_bql(X86CPU *cpu, int idx, uint64_t now_n
     msg.hdr.payload_size = 24;
     msg.timer_index = (uint32_t)idx;
     msg.expiration_time = env->msr_hv_stimer_count[idx];
-    msg.delivery_time = now_ns / 100ULL;
+    msg.delivery_time = hv_now_ns / 100ULL;
     address_space_write(&address_space_memory, slot_gpa,
                         MEMTXATTRS_UNSPECIFIED, &msg, sizeof(msg));
     if (vec >= 16 && cpu->apic_state) {
@@ -469,7 +476,7 @@ static void x86_hv_stimer_deliver_bql(X86CPU *cpu, int idx, uint64_t now_ns)
             apic_hvdbt_inject_edge_irq(cpu->apic_state, vec);
         }
     } else {
-        if (!x86_hv_stimer_try_post_sint_bql(cpu, idx, now_ns)) {
+        if (!x86_hv_stimer_try_post_sint_bql(cpu, idx, x86_hv_ref_now_ns())) {
             st->msg_pending = true;
         }
     }
@@ -481,8 +488,26 @@ static void x86_hv_stimer_cb(void *opaque)
     if (!st || !st->cpu) {
         return;
     }
-    uint64_t now_ns = (uint64_t)MAX(0LL, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
-    x86_hv_stimer_deliver_bql(st->cpu, st->index, now_ns);
+    X86CPU *cpu = st->cpu;
+    int idx = st->index;
+    uint64_t vclk_now_ns = (uint64_t)MAX(0LL, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    uint64_t cfg = cpu->env.msr_hv_stimer_config[idx];
+    if ((cfg & HV_STIMER_CFG_ENABLE) && !(cfg & HV_STIMER_CFG_PERIODIC)) {
+        /* Guard against slight NTP slew between CLOCK_MONOTONIC (QEMU_CLOCK_VIRTUAL)
+         * and CLOCK_UPTIME_RAW (cpu_get_ticks / HV_MSR_TIME_REF_COUNT): never deliver
+         * a one-shot STIMER before its absolute deadline in the Hyper-V reference clock. */
+        uint64_t hv_now_ns = x86_hv_ref_now_ns();
+        if (st->next_exp_ns > hv_now_ns) {
+            uint64_t delta_ns = st->next_exp_ns - hv_now_ns;
+            uint64_t fire_ns = (delta_ns > (uint64_t)(INT64_MAX - 1000LL) - vclk_now_ns)
+                               ? (uint64_t)(INT64_MAX - 1000LL)
+                               : (vclk_now_ns + delta_ns);
+            timer_mod_ns(x86_hv_stimer_ensure_timer(cpu, idx),
+                         (int64_t)(fire_ns + 100ULL));
+            return;
+        }
+    }
+    x86_hv_stimer_deliver_bql(cpu, idx, vclk_now_ns);
 }
 
 static void x86_hv_stimer_arm_bql(X86CPU *cpu, int idx)
@@ -497,13 +522,13 @@ static void x86_hv_stimer_arm_bql(X86CPU *cpu, int idx)
         return;
     }
 
-    uint64_t now_ns = (uint64_t)MAX(0LL, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    uint64_t vclk_now_ns = (uint64_t)MAX(0LL, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     if (cfg & HV_STIMER_CFG_PERIODIC) {
         uint64_t period_ticks = MAX(count, 500ULL);
         __uint128_t p128 = (__uint128_t)period_ticks * 100ULL;
         uint64_t period_ns = p128 > (uint64_t)(INT64_MAX / 4)
                              ? (uint64_t)(INT64_MAX / 4) : (uint64_t)p128;
-        uint64_t exp_ns = now_ns + period_ns;
+        uint64_t exp_ns = vclk_now_ns + period_ns;
         if (exp_ns > (uint64_t)(INT64_MAX - 1000LL)) {
             exp_ns = (uint64_t)(INT64_MAX - 1000LL);
         }
@@ -511,15 +536,24 @@ static void x86_hv_stimer_arm_bql(X86CPU *cpu, int idx)
         timer_mod_ns(x86_hv_stimer_ensure_timer(cpu, idx),
                      (int64_t)(exp_ns + 100ULL));
     } else {
+        /* One-shot STIMER count is absolute in Hyper-V partition reference time (100ns units
+         * backed by cpu_get_ticks() / CLOCK_UPTIME_RAW). Compute the relative delta in that
+         * clock domain before arming QEMU_CLOCK_VIRTUAL so macOS sleep/NTP drift never causes
+         * exp_ns <= now_ns immediate-expiry storms. */
+        uint64_t hv_now_ns = x86_hv_ref_now_ns();
         __uint128_t t128 = (__uint128_t)count * 100ULL;
         uint64_t exp_ns = t128 > (uint64_t)(INT64_MAX - 1000LL)
                           ? (uint64_t)(INT64_MAX - 1000LL) : (uint64_t)t128;
-        if (exp_ns <= now_ns) {
-            x86_hv_stimer_deliver_bql(cpu, idx, now_ns);
+        if (exp_ns <= hv_now_ns) {
+            x86_hv_stimer_deliver_bql(cpu, idx, vclk_now_ns);
         } else {
+            uint64_t delta_ns = exp_ns - hv_now_ns;
+            uint64_t fire_ns = (delta_ns > (uint64_t)(INT64_MAX - 1000LL) - vclk_now_ns)
+                               ? (uint64_t)(INT64_MAX - 1000LL)
+                               : (vclk_now_ns + delta_ns);
             st->next_exp_ns = exp_ns;
             timer_mod_ns(x86_hv_stimer_ensure_timer(cpu, idx),
-                         (int64_t)(exp_ns + 100ULL));
+                         (int64_t)(fire_ns + 100ULL));
         }
     }
 }
@@ -666,11 +700,10 @@ bool x86_hv_synic_msr_write_bql(X86CPU *cpu, uint32_t msr, uint64_t val)
         if (!has_synic || val != 0) {
             return false;
         }
-        uint64_t now_ns =
-            (uint64_t)MAX(0LL, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        uint64_t hv_now_ns = x86_hv_ref_now_ns();
         for (int i = 0; i < HV_STIMER_COUNT; i++) {
             if (cpu->hv_stimers[i].msg_pending) {
-                if (x86_hv_stimer_try_post_sint_bql(cpu, i, now_ns)) {
+                if (x86_hv_stimer_try_post_sint_bql(cpu, i, hv_now_ns)) {
                     cpu->hv_stimers[i].msg_pending = false;
                 }
             }

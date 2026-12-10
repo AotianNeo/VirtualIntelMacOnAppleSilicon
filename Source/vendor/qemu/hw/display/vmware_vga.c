@@ -838,12 +838,24 @@ struct vmsvga_state_s {
     uint32_t render_pending_irq;
     /* Host physical VBlank (CVDisplayLink / fallback timer) -> SVGA_IRQFLAG_HOST_VSYNC (0x100). */
     QEMUTimer *host_vsync_fallback_timer;
+    QEMUBH *host_vsync_state_bh;
     int64_t host_vsync_next_ns;
     int64_t host_vsync_last_dl_ns;
+    int64_t host_vsync_last_irq_ns;
+    int64_t host_vsync_last_frame_ns;
+    int64_t host_vsync_last_input_ns;
+    int64_t host_vsync_active_until_ns;
+    int64_t host_vsync_last_nonframe_oneshot_ns;
     uint32_t host_vsync_fallback_hz;
+    uint32_t host_vsync_mode;
     bool host_vsync_fallback_active;
     bool host_vsync_watchdog_active;
+    bool host_vsync_oneshot_pending;
+    bool host_vsync_oneshot_req;
     uint64_t host_vsync_irqs;
+    bool zc_occluded_dirty;
+    bool zc_force_submit_once;
+    uint32_t zc_occluded_blit_sid;
     QEMUTimer *hz_sync_timer;
     bool pending_hz_sync;
     bool render_stop;
@@ -2015,6 +2027,9 @@ static inline bool vmsvga_cursor_bypass3_fetch(struct vmsvga_state_s *s,
     return true;
 }
 
+static void vmsvga_host_vsync_note_gpu_wake(struct vmsvga_state_s *s,
+                                            bool is_frame);
+
 static void cursor_update_from_fifo(struct vmsvga_state_s *s)
 {
     uint32_t bypass3_generation = 0;
@@ -2029,6 +2044,7 @@ static void cursor_update_from_fifo(struct vmsvga_state_s *s)
         /* Acknowledge only after the sampled cursor state has been consumed. */
         s->fifo[SVGA_FIFO_CURSOR_LAST_UPDATED] =
             cpu_to_le32(bypass3_generation);
+        vmsvga_host_vsync_note_gpu_wake(s, false);
     }
 }
 
@@ -5809,20 +5825,196 @@ static uint32_t vmsvga_host_vsync_current_hz(void)
     return 0;
 }
 
-/* Invoked from the host CVDisplayLink real-time VBlank thread: strictly
- * lock-free, never takes BQL, coalesces if a previous VSync bit is pending. */
-static void vmsvga_host_vsync_notify_cb(void *opaque)
+enum {
+    VMSVGA_VSYNC_MODE_OFF = 0,
+    VMSVGA_VSYNC_MODE_ACTIVE = 1,
+    VMSVGA_VSYNC_MODE_IDLE = 2,
+};
+
+#define VMSVGA_VSYNC_INPUT_HOLD_NS            350000000LL
+#define VMSVGA_VSYNC_FRAME_CADENCE_NS         300000000LL
+#define VMSVGA_VSYNC_ACTIVE_HOLD_NS           350000000LL
+#define VMSVGA_VSYNC_WATCHDOG_NS              500000000LL
+#define VMSVGA_VSYNC_IDLE_FOCUSED_NS          1000000000LL
+#define VMSVGA_VSYNC_IDLE_UNFOCUSED_NS        2000000000LL
+#define VMSVGA_VSYNC_NONFRAME_COOLDOWN_NS     50000000LL
+
+static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s);
+static void vmsvga_host_vsync_state_bh_cb(void *opaque);
+
+static bool vmsvga_host_vsync_inject_now(struct vmsvga_state_s *s,
+                                         int64_t now_ns, int64_t period_ns,
+                                         const char *reason)
+{
+    int64_t last_irq;
+
+    if (s == NULL || !vmsvga_host_vsync_irq_enabled() ||
+        (qatomic_read(&s->irq_mask) & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
+        return false;
+    }
+    last_irq = qatomic_read(&s->host_vsync_last_irq_ns);
+    if (last_irq > 0 && now_ns > last_irq && (now_ns - last_irq) < period_ns) {
+        return false;
+    }
+    qatomic_set(&s->host_vsync_last_irq_ns, now_ns);
+    if (bql_locked()) {
+        vmsvga_raise_irq_flags(s, SVGA_IRQFLAG_HOST_VSYNC, reason);
+    } else if ((qatomic_read(&s->render_pending_irq) &
+                SVGA_IRQFLAG_HOST_VSYNC) == 0) {
+        qatomic_or(&s->render_pending_irq, SVGA_IRQFLAG_HOST_VSYNC);
+        if (s->render_irq_bh != NULL) {
+            qemu_bh_schedule(s->render_irq_bh);
+        }
+    }
+    return true;
+}
+
+static void vmsvga_host_vsync_input_cb(void *opaque)
 {
     struct vmsvga_state_s *s = opaque;
+    int64_t now_ns;
 
     if (s == NULL) {
         return;
     }
-    qatomic_set(&s->host_vsync_last_dl_ns,
-                qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
-    if ((qatomic_read(&s->irq_mask) & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
+    now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    qatomic_set(&s->host_vsync_last_input_ns, now_ns);
+
+    if (!vmsvga_host_vsync_irq_enabled() ||
+        (qatomic_read(&s->irq_mask) & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
         return;
     }
+    if (!qemu_metal_zc_is_visible()) {
+        return;
+    }
+    qatomic_set(&s->host_vsync_active_until_ns,
+                now_ns + VMSVGA_VSYNC_INPUT_HOLD_NS);
+    if (qatomic_read(&s->host_vsync_mode) != VMSVGA_VSYNC_MODE_ACTIVE) {
+        uint32_t hz = vmsvga_host_vsync_effective_hz();
+        int64_t period_ns = 1000000000LL / (int64_t)hz;
+        (void)vmsvga_host_vsync_inject_now(s, now_ns, period_ns,
+                                           "host-vsync-input");
+        if (s->host_vsync_state_bh != NULL) {
+            qemu_bh_schedule(s->host_vsync_state_bh);
+        }
+    }
+}
+
+static void vmsvga_host_visibility_cb(void *opaque, bool visible, bool focused)
+{
+    struct vmsvga_state_s *s = opaque;
+    (void)visible;
+    (void)focused;
+
+    if (s != NULL && s->host_vsync_state_bh != NULL) {
+        qemu_bh_schedule(s->host_vsync_state_bh);
+    }
+}
+
+static void vmsvga_host_vsync_note_gpu_wake(struct vmsvga_state_s *s,
+                                            bool is_frame)
+{
+    int64_t now_ns;
+    uint32_t hz;
+    int64_t period_ns;
+    bool visible;
+    bool promote = false;
+
+    if (s == NULL || !vmsvga_host_vsync_irq_enabled() ||
+        (qatomic_read(&s->irq_mask) & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
+        return;
+    }
+    now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    hz = vmsvga_host_vsync_effective_hz();
+    period_ns = 1000000000LL / (int64_t)hz;
+    visible = qemu_metal_zc_is_visible();
+
+    if (is_frame) {
+        int64_t prev_frame = qatomic_xchg(&s->host_vsync_last_frame_ns, now_ns);
+        if (visible && prev_frame > 0 && now_ns >= prev_frame &&
+            (now_ns - prev_frame) <= VMSVGA_VSYNC_FRAME_CADENCE_NS) {
+            promote = true;
+            qatomic_set(&s->host_vsync_active_until_ns,
+                        now_ns + VMSVGA_VSYNC_ACTIVE_HOLD_NS);
+        }
+    }
+
+    if (qatomic_read(&s->host_vsync_mode) == VMSVGA_VSYNC_MODE_ACTIVE) {
+        return;
+    }
+
+    if (promote) {
+        (void)vmsvga_host_vsync_inject_now(s, now_ns, period_ns,
+                                           "host-vsync-promote");
+        if (s->host_vsync_state_bh != NULL) {
+            qemu_bh_schedule(s->host_vsync_state_bh);
+        }
+        return;
+    }
+
+    /* Lone frame (e.g. 530 ms blinking cursor) or FIFO/CB/cursor wake while
+     * VSync is idle: immediately inject 1 VSync if >=1 period elapsed and arm
+     * a single one-shot software pulse 1 period later without unpausing
+     * CADisplayLink. */
+    (void)vmsvga_host_vsync_inject_now(s, now_ns, period_ns,
+                                       is_frame ? "host-vsync-lone-frame"
+                                                : "host-vsync-gpu-wake");
+    if (is_frame) {
+        qatomic_set(&s->host_vsync_oneshot_req, true);
+        if (s->host_vsync_state_bh != NULL) {
+            qemu_bh_schedule(s->host_vsync_state_bh);
+        }
+    } else if (!qatomic_read(&s->host_vsync_oneshot_pending)) {
+        int64_t last_nf = qatomic_read(&s->host_vsync_last_nonframe_oneshot_ns);
+        if (last_nf == 0 || now_ns < last_nf ||
+            (now_ns - last_nf) >= VMSVGA_VSYNC_NONFRAME_COOLDOWN_NS) {
+            qatomic_set(&s->host_vsync_last_nonframe_oneshot_ns, now_ns);
+            qatomic_set(&s->host_vsync_oneshot_req, true);
+            if (s->host_vsync_state_bh != NULL) {
+                qemu_bh_schedule(s->host_vsync_state_bh);
+            }
+        }
+    }
+}
+
+static void vmsvga_schedule_screen_target_bql_flush(struct vmsvga_state_s *s)
+{
+    if (s != NULL) {
+        qatomic_set(&s->screen_target_needs_bql_flush, true);
+        if (s->render_bql_bh != NULL) {
+            qemu_bh_schedule(s->render_bql_bh);
+        }
+    }
+}
+
+/* Invoked from the host CADisplayLink/CVDisplayLink VBlank thread: strictly
+ * lock-free, never takes BQL, coalesces if a previous VSync bit is pending. */
+static void vmsvga_host_vsync_notify_cb(void *opaque)
+{
+    struct vmsvga_state_s *s = opaque;
+    int64_t now_ns;
+    int64_t active_until;
+
+    if (s == NULL) {
+        return;
+    }
+    now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    qatomic_set(&s->host_vsync_last_dl_ns, now_ns);
+    if ((qatomic_read(&s->irq_mask) & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
+        if (qatomic_read(&s->host_vsync_mode) != VMSVGA_VSYNC_MODE_OFF &&
+            s->host_vsync_state_bh != NULL) {
+            qemu_bh_schedule(s->host_vsync_state_bh);
+        }
+        return;
+    }
+    active_until = qatomic_read(&s->host_vsync_active_until_ns);
+    if (!qemu_metal_zc_is_visible() || active_until <= 0 ||
+        now_ns >= active_until) {
+        if (s->host_vsync_state_bh != NULL) {
+            qemu_bh_schedule(s->host_vsync_state_bh);
+        }
+    }
+    qatomic_set(&s->host_vsync_last_irq_ns, now_ns);
     if ((qatomic_read(&s->render_pending_irq) & SVGA_IRQFLAG_HOST_VSYNC) != 0) {
         return;
     }
@@ -5836,49 +6028,76 @@ static void vmsvga_host_vsync_fallback_cb(void *opaque)
 {
     struct vmsvga_state_s *s = opaque;
     uint32_t hz;
+    uint32_t mode;
     int64_t period_ns;
     int64_t now_ns;
-    int64_t watchdog_ns;
 
-    if (s == NULL ||
-        (!s->host_vsync_fallback_active && !s->host_vsync_watchdog_active)) {
+    if (s == NULL) {
         return;
     }
     if (!vmsvga_host_vsync_irq_enabled() ||
         (s->irq_mask & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
-        s->host_vsync_fallback_active = false;
-        s->host_vsync_watchdog_active = false;
+        vmsvga_host_vsync_update_arm_bql(s);
         return;
     }
 
     hz = vmsvga_host_vsync_effective_hz();
     period_ns = 1000000000LL / (int64_t)hz;
     now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    watchdog_ns = MAX(period_ns * 4, 100000000LL);
+    mode = qatomic_read(&s->host_vsync_mode);
 
-    if (s->host_vsync_watchdog_active) {
-        int64_t last_dl_ns = qatomic_read(&s->host_vsync_last_dl_ns);
-
-        if (last_dl_ns > 0 && (now_ns - last_dl_ns) < watchdog_ns) {
-            s->host_vsync_next_ns = last_dl_ns + watchdog_ns;
-            if (s->host_vsync_next_ns <= now_ns) {
-                s->host_vsync_next_ns = now_ns + watchdog_ns;
-            }
-            s->host_vsync_fallback_hz = hz;
-            timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
+    if (mode == VMSVGA_VSYNC_MODE_ACTIVE) {
+        int64_t active_until = qatomic_read(&s->host_vsync_active_until_ns);
+        if (!qemu_metal_zc_is_visible() || active_until <= 0 ||
+            now_ns >= active_until) {
+            vmsvga_host_vsync_update_arm_bql(s);
             return;
         }
+        if (s->host_vsync_watchdog_active) {
+            int64_t watchdog_ns = MAX(period_ns * 4, VMSVGA_VSYNC_WATCHDOG_NS);
+            int64_t last_dl_ns = qatomic_read(&s->host_vsync_last_dl_ns);
+
+            if (last_dl_ns > 0 && (now_ns - last_dl_ns) < watchdog_ns) {
+                s->host_vsync_next_ns = last_dl_ns + watchdog_ns;
+                if (s->host_vsync_next_ns <= now_ns) {
+                    s->host_vsync_next_ns = now_ns + watchdog_ns;
+                }
+                s->host_vsync_fallback_hz = hz;
+                timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
+                return;
+            }
+        }
+        qatomic_set(&s->host_vsync_last_irq_ns, now_ns);
+        vmsvga_raise_irq_flags(s, SVGA_IRQFLAG_HOST_VSYNC,
+                               s->host_vsync_watchdog_active ?
+                               "host-vsync-watchdog" : "host-vsync-timer");
+        s->host_vsync_next_ns += period_ns;
+        if (s->host_vsync_next_ns <= now_ns - period_ns) {
+            s->host_vsync_next_ns = now_ns + period_ns;
+        }
+        s->host_vsync_fallback_hz = hz;
+        timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
+        return;
     }
 
-    vmsvga_raise_irq_flags(s, SVGA_IRQFLAG_HOST_VSYNC,
-                           s->host_vsync_watchdog_active ?
-                           "host-vsync-watchdog" : "host-vsync-timer");
-    s->host_vsync_next_ns += period_ns;
-    if (s->host_vsync_next_ns <= now_ns - period_ns) {
-        s->host_vsync_next_ns = now_ns + period_ns;
+    if (mode == VMSVGA_VSYNC_MODE_IDLE) {
+        bool was_oneshot = qatomic_xchg(&s->host_vsync_oneshot_pending, false);
+        bool visible = qemu_metal_zc_is_visible();
+        bool focused = qemu_host_focus_is_active();
+        int64_t idle_ns = (visible && focused) ? VMSVGA_VSYNC_IDLE_FOCUSED_NS
+                                               : VMSVGA_VSYNC_IDLE_UNFOCUSED_NS;
+
+        qatomic_set(&s->host_vsync_last_irq_ns, now_ns);
+        vmsvga_raise_irq_flags(s, SVGA_IRQFLAG_HOST_VSYNC,
+                               was_oneshot ? "host-vsync-oneshot"
+                                           : "host-vsync-idle-safety");
+        s->host_vsync_fallback_hz = hz;
+        s->host_vsync_next_ns = now_ns + idle_ns;
+        timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
+        return;
     }
-    s->host_vsync_fallback_hz = hz;
-    timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
+
+    vmsvga_host_vsync_update_arm_bql(s);
 }
 
 static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
@@ -5886,7 +6105,14 @@ static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
     bool want;
     uint32_t eff_hz;
     uint32_t source_hz;
+    uint32_t prev_mode;
     bool use_display_link;
+    bool visible;
+    bool focused;
+    bool want_active;
+    int64_t now_ns;
+    int64_t period_ns;
+    int64_t active_until;
 
     if (s == NULL) {
         return;
@@ -5894,50 +6120,96 @@ static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
 
     want = vmsvga_host_vsync_irq_enabled() &&
            (s->irq_mask & SVGA_IRQFLAG_HOST_VSYNC) != 0;
-    eff_hz = vmsvga_host_vsync_effective_hz();
-    source_hz = qemu_host_vsync_get_source_hz();
-    use_display_link = want && qemu_host_vsync_has_source() &&
-                       source_hz >= 24 && eff_hz == source_hz;
-
-    if (use_display_link) {
-        uint32_t hz = vmsvga_host_vsync_effective_hz();
-        int64_t period_ns = 1000000000LL / (int64_t)hz;
-        int64_t watchdog_ns = MAX(period_ns * 4, 100000000LL);
-        int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-
-        s->host_vsync_fallback_active = false;
-        qemu_host_vsync_set_armed(true);
-        if (s->host_vsync_fallback_timer != NULL &&
-            (!s->host_vsync_watchdog_active ||
-             s->host_vsync_fallback_hz != hz)) {
-            qatomic_set(&s->host_vsync_last_dl_ns, now_ns);
-            s->host_vsync_fallback_hz = hz;
-            s->host_vsync_watchdog_active = true;
-            s->host_vsync_next_ns = now_ns + watchdog_ns;
-            timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
-        }
-    } else if (want) {
-        uint32_t hz = vmsvga_host_vsync_effective_hz();
-        int64_t period_ns = 1000000000LL / (int64_t)hz;
-
-        s->host_vsync_watchdog_active = false;
-        qemu_host_vsync_set_armed(false);
-        if (s->host_vsync_fallback_timer != NULL &&
-            (!s->host_vsync_fallback_active ||
-             s->host_vsync_fallback_hz != hz)) {
-            s->host_vsync_fallback_hz = hz;
-            s->host_vsync_fallback_active = true;
-            s->host_vsync_next_ns =
-                qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + period_ns;
-            timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
-        }
-    } else {
+    if (!want) {
+        qatomic_set(&s->host_vsync_mode, VMSVGA_VSYNC_MODE_OFF);
+        qatomic_set(&s->host_vsync_oneshot_pending, false);
+        qatomic_set(&s->host_vsync_oneshot_req, false);
         qemu_host_vsync_set_armed(false);
         if (s->host_vsync_fallback_active || s->host_vsync_watchdog_active) {
             s->host_vsync_fallback_active = false;
             s->host_vsync_watchdog_active = false;
             if (s->host_vsync_fallback_timer != NULL) {
                 timer_del(s->host_vsync_fallback_timer);
+            }
+        }
+        return;
+    }
+
+    eff_hz = vmsvga_host_vsync_effective_hz();
+    source_hz = qemu_host_vsync_get_source_hz();
+    use_display_link = qemu_host_vsync_has_source() &&
+                       source_hz >= 24 && eff_hz == source_hz;
+    visible = qemu_metal_zc_is_visible();
+    focused = qemu_host_focus_is_active();
+    now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    period_ns = 1000000000LL / (int64_t)eff_hz;
+    active_until = qatomic_read(&s->host_vsync_active_until_ns);
+    want_active = visible && active_until > 0 && now_ns < active_until;
+    prev_mode = qatomic_read(&s->host_vsync_mode);
+
+    if (want_active) {
+        qatomic_set(&s->host_vsync_mode, VMSVGA_VSYNC_MODE_ACTIVE);
+        qatomic_set(&s->host_vsync_oneshot_pending, false);
+        qatomic_set(&s->host_vsync_oneshot_req, false);
+        if (use_display_link) {
+            int64_t watchdog_ns = MAX(period_ns * 4, VMSVGA_VSYNC_WATCHDOG_NS);
+            s->host_vsync_fallback_active = false;
+            qemu_host_vsync_set_armed(true);
+            if (s->host_vsync_fallback_timer != NULL &&
+                (prev_mode != VMSVGA_VSYNC_MODE_ACTIVE ||
+                 !s->host_vsync_watchdog_active ||
+                 s->host_vsync_fallback_hz != eff_hz)) {
+                qatomic_set(&s->host_vsync_last_dl_ns, now_ns);
+                s->host_vsync_fallback_hz = eff_hz;
+                s->host_vsync_watchdog_active = true;
+                s->host_vsync_next_ns = now_ns + watchdog_ns;
+                timer_mod_ns(s->host_vsync_fallback_timer,
+                             s->host_vsync_next_ns);
+            }
+        } else {
+            s->host_vsync_watchdog_active = false;
+            qemu_host_vsync_set_armed(false);
+            if (s->host_vsync_fallback_timer != NULL &&
+                (prev_mode != VMSVGA_VSYNC_MODE_ACTIVE ||
+                 !s->host_vsync_fallback_active ||
+                 s->host_vsync_fallback_hz != eff_hz)) {
+                s->host_vsync_fallback_hz = eff_hz;
+                s->host_vsync_fallback_active = true;
+                s->host_vsync_next_ns = now_ns + period_ns;
+                timer_mod_ns(s->host_vsync_fallback_timer,
+                             s->host_vsync_next_ns);
+            }
+        }
+        return;
+    }
+
+    /* Idle or occluded: pause CADisplayLink (0 Hz), disable the active
+     * watchdog so it never fights the paused DisplayLink, and run only either
+     * a single 1-period follow-up one-shot pulse or the slow 1 Hz / 0.5 Hz
+     * DWM safety timer while SVGA_IRQFLAG_HOST_VSYNC remains unmasked. */
+    qatomic_set(&s->host_vsync_mode, VMSVGA_VSYNC_MODE_IDLE);
+    s->host_vsync_watchdog_active = false;
+    qemu_host_vsync_set_armed(false);
+
+    if (s->host_vsync_fallback_timer != NULL) {
+        bool oneshot_req = qatomic_xchg(&s->host_vsync_oneshot_req, false);
+        s->host_vsync_fallback_active = true;
+        s->host_vsync_fallback_hz = eff_hz;
+        if (oneshot_req) {
+            qatomic_set(&s->host_vsync_oneshot_pending, true);
+            s->host_vsync_next_ns = now_ns + period_ns;
+            timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
+        } else if (!qatomic_read(&s->host_vsync_oneshot_pending)) {
+            int64_t idle_ns = (visible && focused)
+                                  ? VMSVGA_VSYNC_IDLE_FOCUSED_NS
+                                  : VMSVGA_VSYNC_IDLE_UNFOCUSED_NS;
+            int64_t target_ns = now_ns + idle_ns;
+            if (prev_mode != VMSVGA_VSYNC_MODE_IDLE ||
+                s->host_vsync_next_ns <= now_ns ||
+                s->host_vsync_next_ns > target_ns + 50000000LL) {
+                s->host_vsync_next_ns = target_ns;
+                timer_mod_ns(s->host_vsync_fallback_timer,
+                             s->host_vsync_next_ns);
             }
         }
     }
@@ -8776,7 +9048,18 @@ static void vmsvga_render_service_bql_step(struct vmsvga_state_s *s)
 
 static void vmsvga_render_bql_bh(void *opaque)
 {
-    vmsvga_render_service_bql_step(opaque);
+    struct vmsvga_state_s *s = opaque;
+
+    vmsvga_render_service_bql_step(s);
+    if (s != NULL && s->render_thread_started &&
+        qatomic_read(&s->screen_target_needs_bql_flush)) {
+        vmsvga_render_lock_quiesce(s);
+        if (s->enable && s->config && !s->hidden && s->active_valid) {
+            (void)vmsvga3d_screen_target_flush_live(s);
+        }
+        qatomic_set(&s->screen_target_needs_bql_flush, false);
+        vmsvga_render_unlock_resume(s);
+    }
 }
 
 /*
@@ -11195,6 +11478,9 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
               vmsvga_fifo_set_busy(s, false);
           }
       }
+      if (sync_scheduled) {
+          vmsvga_host_vsync_note_gpu_wake(s, false);
+      }
       if (vmsvga_trace_flight_enabled()) {
           fprintf(stderr,
                   "VMVGA-SYNC result sync-after=%u scheduled=%u "
@@ -11268,8 +11554,8 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
         bool trace_flight = vmsvga_trace_flight_enabled();
 
         vmsvga_drain_pending_irq_bql(s);
+        old_mask = s->irq_mask;
         if (trace_flight) {
-            old_mask = s->irq_mask;
             old_line = !!(s->irq_status & old_mask);
         }
         qatomic_set(&s->irq_mask, value);
@@ -11279,6 +11565,12 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
             smp_mb();
             qatomic_and(&s->render_pending_irq, ~SVGA_IRQFLAG_HOST_VSYNC);
             s->irq_status &= ~SVGA_IRQFLAG_HOST_VSYNC;
+        } else if ((old_mask & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
+            /* Do not blindly wake CADisplayLink at 120 Hz for 350 ms on every
+             * WDDM 1.2+ idle 0->1 unmask toggle; arm a single 1-period one-shot
+             * pulse instead, promoting to CADisplayLink only on real host
+             * input or >=2 guest frames within 300 ms. */
+            qatomic_set(&s->host_vsync_oneshot_req, true);
         }
         vmsvga_host_vsync_update_arm_bql(s);
         vmsvga_drain_pending_irq_bql(s);
@@ -11621,8 +11913,9 @@ static VMVGA_GFX_UPDATE_RET vmsvga_update_display(void *opaque)
             vmsvga_render_kick_fifo(s);
         }
         cursor_update_from_fifo(s);
-        /* Try non-blocking lock for periodic query polls, perf reporting, and
-         * async-blit / CPU ScreenTarget flush without stalling the UI loop. */
+        /* Single non-blocking render_lock acquisition for periodic query polls,
+         * perf reporting, and async-blit / ScreenTarget flush without stalling
+         * the UI loop. */
         if (qemu_mutex_trylock(&s->render_lock) == 0) {
             rt_locked = true;
             vmsvga3d_native_epoch++;
@@ -11633,6 +11926,13 @@ static VMVGA_GFX_UPDATE_RET vmsvga_update_display(void *opaque)
             vmsvga3d_d3d9_process_pending_gb_queries(s, "DISPLAY");
             vmsvga3d_d3d10_process_pending_queries(s, "DISPLAY");
             vmsvga3d_perf_profile_report(s);
+            if (s->enable && s->config && !s->hidden && s->active_valid &&
+                !qatomic_read(&s->screen_target_needs_bql_flush) &&
+                s->svga3d != NULL &&
+                (s->svga3d->screen_target_dirty_sid != SVGA3D_INVALID_ID ||
+                 s->svga3d->screen_target_retired_pending)) {
+                (void)vmsvga3d_screen_target_flush_live(s);
+            }
             qemu_mutex_unlock(&s->render_lock);
             rt_locked = false;
         }
@@ -11744,13 +12044,6 @@ static VMVGA_GFX_UPDATE_RET vmsvga_update_display(void *opaque)
             (void)vmsvga3d_screen_target_flush_live(s);
             qatomic_set(&s->screen_target_needs_bql_flush, false);
             vmsvga_render_unlock_resume(s);
-        } else if (qemu_mutex_trylock(&s->render_lock) == 0) {
-            if (s->svga3d != NULL &&
-                (s->svga3d->screen_target_dirty_sid != SVGA3D_INVALID_ID ||
-                 s->svga3d->screen_target_retired_pending)) {
-                (void)vmsvga3d_screen_target_flush_live(s);
-            }
-            qemu_mutex_unlock(&s->render_lock);
         }
     } else {
         (void)vmsvga3d_screen_target_flush_live(s);
@@ -11801,6 +12094,11 @@ static VMVGA_GFX_UPDATE_RET vmsvga_update_display(void *opaque)
      */
     vmsvga_update_dirty_log(s);
     scan_dirty = vmsvga_effective_traces(s);
+#ifdef __APPLE__
+    if (scan_dirty && vmsvga_metal_zc_is_active() && !s->traces) {
+        scan_dirty = false;
+    }
+#endif
 
     if (scan_dirty) {
         struct vmsvga_damage_rect_s explicit_damage[VMSVGA_DAMAGE_RECTS];
@@ -11854,11 +12152,23 @@ static void vmsvga_reset(DeviceState *dev)
     if (s->render_bql_bh != NULL) {
         qemu_bh_cancel(s->render_bql_bh);
     }
+    if (s->host_vsync_state_bh != NULL) {
+        qemu_bh_cancel(s->host_vsync_state_bh);
+    }
     qatomic_set(&s->render_pending_irq, 0);
     qatomic_set(&s->render_needs_bql, false);
     s->render_needs_bql_inline = false;
     s->cb_exec_active = false;
     qatomic_set(&s->screen_target_needs_bql_flush, false);
+    qatomic_set(&s->zc_occluded_dirty, false);
+    qatomic_set(&s->zc_occluded_blit_sid, SVGA3D_INVALID_ID);
+    qatomic_set(&s->host_vsync_last_irq_ns, 0);
+    qatomic_set(&s->host_vsync_last_frame_ns, 0);
+    qatomic_set(&s->host_vsync_last_input_ns, 0);
+    qatomic_set(&s->host_vsync_active_until_ns, 0);
+    qatomic_set(&s->host_vsync_last_nonframe_oneshot_ns, 0);
+    qatomic_set(&s->host_vsync_oneshot_pending, false);
+    qatomic_set(&s->host_vsync_oneshot_req, false);
     if (s->render_locks_inited) {
         qemu_mutex_lock(&s->render_wake_lock);
         s->render_fifo_kick = false;
@@ -13082,6 +13392,73 @@ static GraphicHwOps vmsvga_ops = {
       .text_update = vmsvga_text_update,
 };
 
+static struct vmsvga_state_s *vmsvga_primary_state;
+
+#ifdef __APPLE__
+static void vmsvga_flush_occluded_zc_bql(struct vmsvga_state_s *s,
+                                         bool force_submit)
+{
+    uint32_t blit_sid;
+
+    if (s == NULL || s->svga3d == NULL || !s->enable || !s->config ||
+        !s->active_valid || s->hidden || !vmsvga_metal_zc_enabled() ||
+        !vmsvga_render_sdl_ready(s)) {
+        return;
+    }
+
+    vmsvga_render_lock_quiesce(s);
+    s->zc_force_submit_once = force_submit;
+    if (s->svga3d->screen_target_dirty_sid != SVGA3D_INVALID_ID) {
+        s->svga3d->screen_target_full_present_pending = true;
+        vmsvga3d_screen_target_try_metal_from_rt(s);
+    }
+    blit_sid = qatomic_xchg(&s->zc_occluded_blit_sid, SVGA3D_INVALID_ID);
+    if (blit_sid != SVGA3D_INVALID_ID && blit_sid < SVGA3D_MAX_SURFACE_IDS) {
+        VMSVGA3DSurface *surface = s->svga3d->surfaces[blit_sid];
+        if (surface != NULL && surface->dxvk_surface != NULL &&
+            surface->mip_count != 0 &&
+            surface->mips[0].size.width == s->screen_width &&
+            surface->mips[0].size.height == s->screen_height &&
+            s->screen_width > 0 && s->screen_height > 0) {
+            VMSVGA3DD3D9TransferSurface info;
+            VMSVGA3DDxvkActiveBackend auth =
+                vmsvga3d_dxvk_surface_authoritative_backend(
+                    surface->dxvk_surface, true);
+            if (auth == VMSVGA3D_DXVK_BACKEND_D3D9 &&
+                vmsvga3d_d3d9_runtime_surface_info(s, surface, &info) &&
+                info.resident) {
+                (void)vmsvga3d_dxvk_d3d9_metal_present(
+                    s->dxvk, surface->dxvk_surface, 0,
+                    s->screen_width, s->screen_height, true, false, NULL);
+            } else if (auth == VMSVGA3D_DXVK_BACKEND_D3D11 &&
+                       vmsvga3d_dxvk_d3d11_surface_resident(
+                           surface->dxvk_surface)) {
+                (void)vmsvga3d_dxvk_d3d11_metal_present(
+                    s->dxvk, surface->dxvk_surface, 0,
+                    s->screen_width, s->screen_height, true, false, NULL);
+            }
+        }
+    }
+    s->zc_force_submit_once = false;
+    vmsvga_render_unlock_resume(s);
+}
+#endif
+
+static void vmsvga_host_vsync_state_bh_cb(void *opaque)
+{
+    struct vmsvga_state_s *s = opaque;
+    if (s == NULL) {
+        return;
+    }
+    vmsvga_host_vsync_update_arm_bql(s);
+#ifdef __APPLE__
+    if (qemu_metal_zc_is_visible() &&
+        qatomic_xchg(&s->zc_occluded_dirty, false)) {
+        vmsvga_flush_occluded_zc_bql(s, false);
+    }
+#endif
+}
+
 #ifdef __APPLE__
 static void vmsvga_screendump_sync_surface(DisplaySurface *surface)
 {
@@ -13090,6 +13467,10 @@ static void vmsvga_screendump_sync_surface(DisplaySurface *surface)
     }
     if (surface_bytes_per_pixel(surface) != 4) {
         return;
+    }
+    if (vmsvga_primary_state != NULL &&
+        qatomic_xchg(&vmsvga_primary_state->zc_occluded_dirty, false)) {
+        vmsvga_flush_occluded_zc_bql(vmsvga_primary_state, true);
     }
     (void)vmsvga_metal_zc_copy_to_cpu(
         surface_data(surface),
@@ -13142,21 +13523,37 @@ static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
                                            &dev->mem_reentrancy_guard);
     s->render_bql_bh = qemu_bh_new_guarded(vmsvga_render_bql_bh, s,
                                            &dev->mem_reentrancy_guard);
+    s->host_vsync_state_bh = qemu_bh_new_guarded(vmsvga_host_vsync_state_bh_cb,
+                                                 s, &dev->mem_reentrancy_guard);
     s->host_vsync_fallback_timer = timer_new_ns(QEMU_CLOCK_REALTIME,
                                                 vmsvga_host_vsync_fallback_cb,
                                                 s);
     s->host_vsync_next_ns = 0;
     s->host_vsync_last_dl_ns = 0;
+    s->host_vsync_last_irq_ns = 0;
+    s->host_vsync_last_frame_ns = 0;
+    s->host_vsync_last_input_ns = 0;
+    s->host_vsync_active_until_ns = 0;
+    s->host_vsync_last_nonframe_oneshot_ns = 0;
     s->host_vsync_fallback_hz = 0;
+    s->host_vsync_mode = VMSVGA_VSYNC_MODE_OFF;
     s->host_vsync_fallback_active = false;
     s->host_vsync_watchdog_active = false;
+    s->host_vsync_oneshot_pending = false;
+    s->host_vsync_oneshot_req = false;
     s->host_vsync_irqs = 0;
+    s->zc_occluded_dirty = false;
+    s->zc_force_submit_once = false;
+    s->zc_occluded_blit_sid = SVGA3D_INVALID_ID;
+    vmsvga_primary_state = s;
     s->hz_sync_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
                                     vmsvga_hz_sync_timer_cb, s);
     s->pending_hz_sync = false;
     qemu_host_vsync_register_consumer(vmsvga_host_vsync_notify_cb, s);
     qemu_host_vsync_register_refresh_consumer(
         vmsvga_host_vsync_refresh_change_cb, s);
+    qemu_host_vsync_register_input_consumer(vmsvga_host_vsync_input_cb, s);
+    qemu_host_visibility_register_consumer(vmsvga_host_visibility_cb, s);
     qemu_mutex_init(&s->render_lock);
     qemu_mutex_init(&s->render_wake_lock);
     qemu_cond_init(&s->render_cond);
@@ -13496,6 +13893,16 @@ static void pci_vmsvga_uninit(PCIDevice *dev)
     qemu_host_vsync_set_armed(false);
     qemu_host_vsync_register_consumer(NULL, NULL);
     qemu_host_vsync_register_refresh_consumer(NULL, NULL);
+    qemu_host_vsync_register_input_consumer(NULL, NULL);
+    qemu_host_visibility_register_consumer(NULL, NULL);
+    if (vmsvga_primary_state == &s->chip) {
+        vmsvga_primary_state = NULL;
+    }
+    if (s->chip.host_vsync_state_bh != NULL) {
+        qemu_bh_cancel(s->chip.host_vsync_state_bh);
+        qemu_bh_delete(s->chip.host_vsync_state_bh);
+        s->chip.host_vsync_state_bh = NULL;
+    }
     if (s->chip.hz_sync_timer != NULL) {
         s->chip.pending_hz_sync = false;
         timer_free(s->chip.hz_sync_timer);

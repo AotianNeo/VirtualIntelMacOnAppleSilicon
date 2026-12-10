@@ -535,4 +535,28 @@ void qemu_host_vsync_register_refresh_consumer(QemuHostVsyncRefreshCb cb,
 void qemu_host_vsync_notify_refresh_change(uint32_t new_hz, uint32_t old_hz,
                                            bool immediate);
 
+/* Host window focus & Metal zero-copy visibility state (Cocoa <-> devices). */
+typedef void (*QemuHostFocusCb)(void *opaque, bool focused);
+typedef void (*QemuHostVisibilityCb)(void *opaque, bool visible, bool focused);
+typedef void (*QemuHostVsyncInputCb)(void *opaque);
+
+void qemu_host_focus_set(bool focused);
+bool qemu_host_focus_is_active(void);
+void qemu_host_focus_register_cb(QemuHostFocusCb cb, void *opaque);
+
+void qemu_metal_zc_set_visible(bool visible);
+bool qemu_metal_zc_is_visible(void);
+
+void qemu_host_visibility_register_consumer(QemuHostVisibilityCb cb,
+                                            void *opaque);
+void qemu_host_vsync_register_input_consumer(QemuHostVsyncInputCb cb,
+                                             void *opaque);
+void qemu_host_vsync_note_input(void);
+
+/* Guest compute activity signal (HVDBT vCPU threads <-> Cocoa power policy). */
+typedef void (*QemuGuestComputeCb)(bool active, void *opaque);
+void qemu_guest_compute_register_cb(QemuGuestComputeCb cb, void *opaque);
+void qemu_guest_compute_set_active(bool active);
+bool qemu_guest_compute_is_active(void);
+
 #endif

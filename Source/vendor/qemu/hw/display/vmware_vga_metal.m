@@ -26,7 +26,7 @@
 
 #include "vmware_vga_metal.h"
 
-#define VMSVGA_METAL_RING_SLOTS 8u
+#define VMSVGA_METAL_RING_SLOTS 4u
 #define VMSVGA_METAL_TILE_W 32u
 #define VMSVGA_METAL_TILE_H 16u
 #define VMSVGA_METAL_TILE_PIXELS (VMSVGA_METAL_TILE_W * VMSVGA_METAL_TILE_H)
@@ -166,6 +166,16 @@ bool vmsvga_metal_zc_enabled(void)
         if (enabled) {
             fprintf(stderr, "VMVGA-IOSURFACE-ZC enabled (default-on)\n");
         }
+    }
+    return enabled != 0;
+}
+
+static bool vmsvga_metal_partial_blit_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *env = getenv("VMVGA_IOSURFACE_PARTIAL");
+        enabled = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
     }
     return enabled != 0;
 }
@@ -421,6 +431,13 @@ typedef struct {
     uint64_t submit_seq;
     uint32_t reader_refs;
     bool in_flight;
+    bool initialized;
+    bool dirty_full;
+    bool has_dirty;
+    uint32_t dirty_x1;
+    uint32_t dirty_y1;
+    uint32_t dirty_x2;
+    uint32_t dirty_y2;
 } VMSVGAIoSlot;
 
 static pthread_mutex_t g_zc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -471,6 +488,13 @@ static void vmsvga_zc_release_slot_locked(VMSVGAIoSlot *slot)
     slot->submit_seq = 0;
     slot->reader_refs = 0;
     slot->in_flight = false;
+    slot->initialized = false;
+    slot->dirty_full = true;
+    slot->has_dirty = false;
+    slot->dirty_x1 = 0;
+    slot->dirty_y1 = 0;
+    slot->dirty_x2 = 0;
+    slot->dirty_y2 = 0;
 }
 
 static bool vmsvga_zc_ensure_pool_locked(id<MTLDevice> dev, uint32_t width,
@@ -537,6 +561,13 @@ static bool vmsvga_zc_ensure_pool_locked(id<MTLDevice> dev, uint32_t width,
         g_zc_slots[i].submit_seq = 0;
         g_zc_slots[i].reader_refs = 0;
         g_zc_slots[i].in_flight = false;
+        g_zc_slots[i].initialized = false;
+        g_zc_slots[i].dirty_full = true;
+        g_zc_slots[i].has_dirty = false;
+        g_zc_slots[i].dirty_x1 = 0;
+        g_zc_slots[i].dirty_y1 = 0;
+        g_zc_slots[i].dirty_x2 = 0;
+        g_zc_slots[i].dirty_y2 = 0;
     }
 
     g_zc_width = width;
@@ -551,15 +582,56 @@ fail:
     return false;
 }
 
-bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
-                                     uint32_t width, uint32_t height,
-                                     VMSVGAMetalQueueLockFn lock_queue,
-                                     VMSVGAMetalQueueLockFn unlock_queue,
-                                     void *lock_ctx)
+bool vmsvga_metal_zc_submit_vk_image_rects(
+    uint64_t vk_image, void *vk_queue, uint32_t width, uint32_t height,
+    const VMSVGAMetalRect *dirty_rects, uint32_t dirty_rect_count,
+    VMSVGAMetalQueueLockFn lock_queue, VMSVGAMetalQueueLockFn unlock_queue,
+    void *lock_ctx);
+
+bool vmsvga_metal_zc_submit_vk_image_rects(
+    uint64_t vk_image, void *vk_queue, uint32_t width, uint32_t height,
+    const VMSVGAMetalRect *dirty_rects, uint32_t dirty_rect_count,
+    VMSVGAMetalQueueLockFn lock_queue, VMSVGAMetalQueueLockFn unlock_queue,
+    void *lock_ctx)
 {
     if (!vmsvga_metal_zc_enabled() || vk_image == 0 || width == 0 ||
         height == 0 || !vmsvga_metal_resolve_mvk()) {
         return false;
+    }
+
+    /* Precompute clamped incoming dirty bounding box (or full-frame fallback). */
+    bool in_full = true;
+    uint32_t in_x1 = 0, in_y1 = 0, in_x2 = width, in_y2 = height;
+    if (vmsvga_metal_partial_blit_enabled() &&
+        dirty_rects != NULL && dirty_rect_count > 0) {
+        uint32_t min_x = width, min_y = height, max_x = 0, max_y = 0;
+        for (uint32_t i = 0; i < dirty_rect_count; i++) {
+            uint32_t rx = dirty_rects[i].x;
+            uint32_t ry = dirty_rects[i].y;
+            uint32_t rw = dirty_rects[i].w;
+            uint32_t rh = dirty_rects[i].h;
+            if (rw == 0 || rh == 0 || rx >= width || ry >= height) {
+                continue;
+            }
+            uint32_t rx2 = (rw > width - rx) ? width : (rx + rw);
+            uint32_t ry2 = (rh > height - ry) ? height : (ry + rh);
+            if (rx < min_x) { min_x = rx; }
+            if (ry < min_y) { min_y = ry; }
+            if (rx2 > max_x) { max_x = rx2; }
+            if (ry2 > max_y) { max_y = ry2; }
+        }
+        if (max_x > min_x && max_y > min_y) {
+            uint64_t box_area = (uint64_t)(max_x - min_x) *
+                                (uint64_t)(max_y - min_y);
+            uint64_t full_area = (uint64_t)width * (uint64_t)height;
+            if (box_area * 2ULL < full_area) {
+                in_full = false;
+                in_x1 = min_x;
+                in_y1 = min_y;
+                in_x2 = max_x;
+                in_y2 = max_y;
+            }
+        }
     }
 
     @autoreleasepool {
@@ -602,6 +674,29 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
         if (!vmsvga_zc_ensure_pool_locked(dev, width, height)) {
             pthread_mutex_unlock(&g_zc_lock);
             return false;
+        }
+
+        /* Accumulate this frame's dirty bbox into every ring slot before
+         * selecting chosen, so even if a slot waits or this frame is skipped,
+         * every slot tracks all regions changed since its own last update. */
+        for (uint32_t i = 0; i < VMSVGA_METAL_RING_SLOTS; i++) {
+            VMSVGAIoSlot *sl = &g_zc_slots[i];
+            if (in_full || needs_rb_swap || !sl->initialized) {
+                sl->dirty_full = true;
+            } else if (!sl->dirty_full) {
+                if (!sl->has_dirty) {
+                    sl->dirty_x1 = in_x1;
+                    sl->dirty_y1 = in_y1;
+                    sl->dirty_x2 = in_x2;
+                    sl->dirty_y2 = in_y2;
+                    sl->has_dirty = true;
+                } else {
+                    if (in_x1 < sl->dirty_x1) { sl->dirty_x1 = in_x1; }
+                    if (in_y1 < sl->dirty_y1) { sl->dirty_y1 = in_y1; }
+                    if (in_x2 > sl->dirty_x2) { sl->dirty_x2 = in_x2; }
+                    if (in_y2 > sl->dirty_y2) { sl->dirty_y2 = in_y2; }
+                }
+            }
         }
 
         /*
@@ -672,6 +767,43 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
         uint64_t gen = g_zc_generation;
         uint64_t my_submit_seq = ++g_zc_submit_seq;
         id<MTLTexture> dst_tex = [g_zc_slots[chosen].mtl_tex retain];
+
+        uint32_t blit_x = 0, blit_y = 0, blit_w = width, blit_h = height;
+        bool was_full_blit = true;
+        if (!needs_rb_swap &&
+            g_zc_slots[chosen].initialized &&
+            !g_zc_slots[chosen].dirty_full &&
+            g_zc_slots[chosen].has_dirty) {
+            uint32_t bx1 = g_zc_slots[chosen].dirty_x1;
+            uint32_t by1 = g_zc_slots[chosen].dirty_y1;
+            uint32_t bx2 = g_zc_slots[chosen].dirty_x2;
+            uint32_t by2 = g_zc_slots[chosen].dirty_y2;
+            if (bx1 > width) { bx1 = width; }
+            if (by1 > height) { by1 = height; }
+            if (bx2 > width) { bx2 = width; }
+            if (by2 > height) { by2 = height; }
+            if (bx2 > bx1 && by2 > by1) {
+                uint32_t bw = bx2 - bx1;
+                uint32_t bh = by2 - by1;
+                if ((uint64_t)bw * (uint64_t)bh * 2ULL <
+                    (uint64_t)width * (uint64_t)height) {
+                    blit_x = bx1;
+                    blit_y = by1;
+                    blit_w = bw;
+                    blit_h = bh;
+                    was_full_blit = false;
+                }
+            }
+        }
+        /* Clear chosen's dirty region synchronously under g_zc_lock so any
+         * newer frame submitted while this CB is in flight accumulates into
+         * chosen cleanly without being wiped by our completion handler. */
+        g_zc_slots[chosen].dirty_full = false;
+        g_zc_slots[chosen].has_dirty = false;
+        g_zc_slots[chosen].dirty_x1 = 0;
+        g_zc_slots[chosen].dirty_y1 = 0;
+        g_zc_slots[chosen].dirty_x2 = 0;
+        g_zc_slots[chosen].dirty_y2 = 0;
         g_zc_slots[chosen].in_flight = true;
         g_zc_slots[chosen].generation = gen;
         g_zc_slots[chosen].submit_seq = my_submit_seq;
@@ -689,6 +821,7 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
             pthread_mutex_lock(&g_zc_lock);
             if (g_zc_slots[chosen].generation == gen &&
                 g_zc_slots[chosen].submit_seq == my_submit_seq) {
+                g_zc_slots[chosen].dirty_full = true;
                 g_zc_slots[chosen].in_flight = false;
                 pthread_cond_broadcast(&g_zc_cond);
             }
@@ -701,12 +834,12 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
             [blit copyFromTexture:src_tex
                       sourceSlice:0
                       sourceLevel:0
-                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(width, height, 1)
+                     sourceOrigin:MTLOriginMake(blit_x, blit_y, 0)
+                       sourceSize:MTLSizeMake(blit_w, blit_h, 1)
                         toTexture:dst_tex
                  destinationSlice:0
                  destinationLevel:0
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
+                destinationOrigin:MTLOriginMake(blit_x, blit_y, 0)];
             [blit endEncoding];
         } else {
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -735,6 +868,7 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
 
         uint32_t slot_idx = chosen;
         uint64_t my_gen = gen;
+        bool completed_full = was_full_blit;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
             VMSVGAMetalNotifyFn notify = NULL;
             bool ok_status =
@@ -745,13 +879,19 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
                 g_zc_slots[slot_idx].in_flight = false;
                 if (ok_status &&
                     my_gen == g_zc_generation &&
-                    g_zc_slots[slot_idx].io_surface != NULL &&
-                    my_submit_seq > g_zc_ready_submit_seq) {
-                    g_zc_ready_slot = (int)slot_idx;
-                    g_zc_ready_submit_seq = my_submit_seq;
-                    g_zc_ready_seq++;
-                    g_zc_active = true;
-                    notify = g_zc_notify_cb;
+                    g_zc_slots[slot_idx].io_surface != NULL) {
+                    if (completed_full) {
+                        g_zc_slots[slot_idx].initialized = true;
+                    }
+                    if (my_submit_seq > g_zc_ready_submit_seq) {
+                        g_zc_ready_slot = (int)slot_idx;
+                        g_zc_ready_submit_seq = my_submit_seq;
+                        g_zc_ready_seq++;
+                        g_zc_active = true;
+                        notify = g_zc_notify_cb;
+                    }
+                } else if (!ok_status) {
+                    g_zc_slots[slot_idx].dirty_full = true;
                 }
                 pthread_cond_broadcast(&g_zc_cond);
             }
@@ -776,6 +916,17 @@ bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
     }
 }
 
+bool vmsvga_metal_zc_submit_vk_image(uint64_t vk_image, void *vk_queue,
+                                     uint32_t width, uint32_t height,
+                                     VMSVGAMetalQueueLockFn lock_queue,
+                                     VMSVGAMetalQueueLockFn unlock_queue,
+                                     void *lock_ctx)
+{
+    return vmsvga_metal_zc_submit_vk_image_rects(
+        vk_image, vk_queue, width, height, NULL, 0u,
+        lock_queue, unlock_queue, lock_ctx);
+}
+
 void vmsvga_metal_zc_deactivate(void)
 {
     VMSVGAMetalNotifyFn notify = NULL;
@@ -785,6 +936,11 @@ void vmsvga_metal_zc_deactivate(void)
     g_zc_ready_slot = -1;
     g_zc_ready_submit_seq = 0;
     g_zc_active = false;
+    for (uint32_t i = 0; i < VMSVGA_METAL_RING_SLOTS; i++) {
+        g_zc_slots[i].initialized = false;
+        g_zc_slots[i].dirty_full = true;
+        g_zc_slots[i].has_dirty = false;
+    }
     pthread_cond_broadcast(&g_zc_cond);
     if (was_active) {
         notify = g_zc_notify_cb;
@@ -1202,7 +1358,25 @@ bool vmsvga_metal_zc_copy_to_cpu(void *dst_data, uint32_t dst_w,
     uint32_t w = 0, h = 0;
 
     pthread_mutex_lock(&g_zc_lock);
-    if (g_zc_active && g_zc_ready_slot >= 0) {
+    if (g_zc_width == dst_w && g_zc_height == dst_h &&
+        g_zc_submit_seq > g_zc_ready_submit_seq) {
+        /* If a newer blit is in flight right as screendump runs (e.g. an
+         * occluded reveal flush), wait for it so the dump has the freshest
+         * frame. */
+        uint64_t best_seq = 0;
+        for (uint32_t i = 0; i < VMSVGA_METAL_RING_SLOTS; i++) {
+            if (g_zc_slots[i].in_flight && g_zc_slots[i].pending_cb != nil &&
+                g_zc_slots[i].generation == g_zc_generation &&
+                g_zc_slots[i].submit_seq > best_seq) {
+                best_seq = g_zc_slots[i].submit_seq;
+                if (wait_cb != nil) {
+                    [wait_cb release];
+                }
+                wait_cb = [g_zc_slots[i].pending_cb retain];
+            }
+        }
+    }
+    if (wait_cb == nil && g_zc_active && g_zc_ready_slot >= 0) {
         VMSVGAIoSlot *slot = &g_zc_slots[g_zc_ready_slot];
         if (slot->io_surface != NULL && slot->width == dst_w &&
             slot->height == dst_h) {
@@ -1211,15 +1385,6 @@ bool vmsvga_metal_zc_copy_to_cpu(void *dst_data, uint32_t dst_w,
             surf_id = slot->surface_id;
             w = slot->width;
             h = slot->height;
-        }
-    } else if (g_zc_width == dst_w && g_zc_height == dst_h) {
-        /* If a blit is in flight right as screendump runs, wait for it. */
-        for (uint32_t i = 0; i < VMSVGA_METAL_RING_SLOTS; i++) {
-            if (g_zc_slots[i].in_flight && g_zc_slots[i].pending_cb != nil &&
-                g_zc_slots[i].generation == g_zc_generation) {
-                wait_cb = [g_zc_slots[i].pending_cb retain];
-                break;
-            }
         }
     }
     pthread_mutex_unlock(&g_zc_lock);

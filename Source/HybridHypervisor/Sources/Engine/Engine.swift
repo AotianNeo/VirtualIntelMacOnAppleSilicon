@@ -157,6 +157,7 @@ public final class Engine {
     private nonisolated(unsafe) var portCount: UInt64 = 0
     private var r3ExcLogged: Int = 0
     private var localBackendCheckTicks: UInt64 = 0
+    private static let hotReloadEnabled = ProcessInfo.processInfo.environment["LC_HVDBT_HOT_RELOAD"] == "1"
     // Explicit component-research diagnostic. Disabled in normal launches;
     // the host already times exits, so only a slow enabled event writes RAM.
     let latencyTracing = ProcessInfo.processInfo.environment["VIM_HYBRID_LATENCY_TRACE"] == "1"
@@ -385,6 +386,7 @@ public final class Engine {
     }
 
     private func checkHotReloadBackend() {
+        guard Self.hotReloadEnabled else { return }
         let now = mach_absolute_time()
         guard now &- localBackendCheckTicks >= 6_000_000 else { return } // ~0.25s at 24MHz, lock-free
         localBackendCheckTicks = now
@@ -584,11 +586,14 @@ public final class Engine {
         if iface.eax == 0x3123_7648 { // "Hv#1"
             let feat = machine.cpuid(leaf: 0x4000_0003, subleaf: 0)
             let enl = machine.cpuid(leaf: 0x4000_0004, subleaf: 0)
+            let env = ProcessInfo.processInfo.environment
+            let fastStimer = options.hybrid && env["LC_HVDBT_FAST_STIMER"] != "0" && env["LC_HVDBT_HC_HLT"] != "0"
             base.storeBytes(of: Self.hvSharedVersion, toByteOffset: 0x08, as: UInt32.self)
             base.storeBytes(of: feat.eax, toByteOffset: 0x10, as: UInt32.self)
             base.storeBytes(of: feat.edx, toByteOffset: 0x14, as: UInt32.self)
             base.storeBytes(of: enl.eax, toByteOffset: 0x18, as: UInt32.self)
             base.storeBytes(of: enl.ebx, toByteOffset: 0x1C, as: UInt32.self)
+            base.storeBytes(of: UInt32(fastStimer ? 1 : 0), toByteOffset: 0x3C, as: UInt32.self)
             base.storeBytes(of: UInt32(1), toByteOffset: 0x0C, as: UInt32.self)
             base.storeBytes(of: Self.hvSharedMagic, toByteOffset: 0x00, as: UInt64.self)
         } else {
@@ -605,6 +610,9 @@ public final class Engine {
         base.storeBytes(of: UInt64(0), toByteOffset: 0x28, as: UInt64.self) // hypercall_msr
         base.storeBytes(of: UInt64(0), toByteOffset: 0x30, as: UInt64.self) // ref_tsc_msr
         base.storeBytes(of: UInt32(0), toByteOffset: 0x38, as: UInt32.self) // tsc_seq
+        let prevCtl = base.load(fromByteOffset: 0x3C, as: UInt32.self)
+        let nextCtl = (((prevCtl >> 1) &+ 1) << 1) | (prevCtl & 1)
+        base.storeBytes(of: nextCtl, toByteOffset: 0x3C, as: UInt32.self) // bump reset_gen, preserve fast_stimer enable
         for cpu in 0..<Int(MAX_VCPUS) {
             base.storeBytes(of: UInt64(0), toByteOffset: Self.hvCpuBaseOffset + cpu * Self.hvCpuStride, as: UInt64.self)
         }
@@ -767,10 +775,14 @@ public final class Engine {
                 irqLine = true
                 continue
             case HV_EXIT_REASON_VTIMER_ACTIVATED:
-                // The APIC timer's compare fired. The monitor rearms it during the IRQ it now takes, then HC_IRQ unmasks.
+                // The APIC or Hyper-V direct STIMER compare fired. The monitor rearms it during the IRQ it now takes, then HC_IRQ unmasks.
                 hv_vcpu_set_vtimer_mask(vcpu, true)
                 vtimerMasked = true
                 vtimerExits += 1
+                if options.hybrid {
+                    // Lockless QoS sample (0 BQL when no QEMU POLL/OTHER_INTERRUPTS) so busy 1T/8T vCPUs promote on STIMER ticks.
+                    _ = machine?.hasInterruptWaiting()
+                }
                 irqLine = true
                 continue
             default:
@@ -1039,6 +1051,57 @@ public final class Engine {
             c.pointee.req_r = (UInt64(v.0), UInt64(v.1), UInt64(v.2), UInt64(v.3))
         case Int(HC_HLT):
             guard let machine else { throw EngineError.stop("hlt with no machine attached") }
+            if options.hybrid {
+                var deadlineNanos: UInt64 = 0
+                if c.pointee.req_a.1 != 0 {
+                    let now = mach_absolute_time() &- vtimerOffset
+                    deadlineNanos = c.pointee.req_a.1 > now ? (c.pointee.req_a.1 - now) * 125 / 3 : 1
+                }
+                let asleep = severalVCPUs
+                if asleep { gate.leave() }
+                let wake = machine.waitForInterrupt(deadlineNanos: deadlineNanos)
+                if asleep { gate.enter() }
+                // Monitor exit_check runs immediately after SVC_HLT; clear stale virtual IRQ latch.
+                irqLine = false
+                if vtimerMasked {
+                    vtimerMasked = false
+                    hv_vcpu_set_vtimer_mask(vcpu, false)
+                }
+                if !wake {
+                    c.pointee.req_r.0 = ~0
+                    c.pointee.req_r.1 = 1
+                    return nil
+                }
+                if machine.shouldStopRun || c.pointee.stop_requested != 0 {
+                    c.pointee.stop_requested = 0
+                    boundaryRIP = c.pointee.req_a.2
+                    c.pointee.req_r.1 = 2
+                    tally?.boundary(rip: boundaryRIP, cpl: c.pointee.cpl, cr3: c.pointee.cr3)
+                    return .boundary(rip: boundaryRIP)
+                }
+                c.pointee.req_r.0 = ~0
+                c.pointee.req_r.1 = 0
+                if c.pointee.irq_line != 0 && !engine_ctx_has_fast_ipi(c) {
+                    engine_ctx_set_irq_line(c, false)
+                    let line = machine.hasInterruptWaiting()
+                    if line { engine_ctx_set_irq_line(c, true) }
+                    if machine.shouldStopRun || c.pointee.stop_requested != 0 {
+                        c.pointee.stop_requested = 0
+                        boundaryRIP = c.pointee.req_a.2
+                        c.pointee.req_r.1 = 2
+                        tally?.boundary(rip: boundaryRIP, cpl: c.pointee.cpl, cr3: c.pointee.cr3)
+                        return .boundary(rip: boundaryRIP)
+                    }
+                    if line && c.pointee.irq_pending == 0 && (c.pointee.rflags_sys & 0x200) != 0 {
+                        if let vector = machine.acknowledgeInterrupt() {
+                            c.pointee.req_r.0 = UInt64(vector)
+                        }
+                        engine_ctx_set_irq_line(c, false)
+                        if machine.hasInterruptWaiting() { engine_ctx_set_irq_line(c, true) }
+                    }
+                }
+                return nil
+            }
             // The APIC deadline arrives in guest counter ticks. It stays in the virtual counter's terms, which track the host's.
             var deadlineNanos: UInt64 = 0
             if c.pointee.req_a.1 != 0 {

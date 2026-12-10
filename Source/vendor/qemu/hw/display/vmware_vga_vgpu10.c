@@ -16808,7 +16808,8 @@ static void vmsvga3d_d3d10_process_pending_queries(
 {
     uint32_t cid;
 
-    if (s == NULL || s->svga3d == NULL || !vmsvga3d_dxvk_d3d11_ready(s->dxvk)) {
+    if (s == NULL || s->svga3d == NULL || !vmsvga3d_dxvk_d3d11_ready(s->dxvk) ||
+        !vmsvga3d_dxvk_d3d11_any_query_pending(s->dxvk)) {
         return;
     }
 

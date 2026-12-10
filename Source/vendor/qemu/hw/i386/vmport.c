@@ -60,6 +60,7 @@
 
 #include "qemu/bswap.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "ui/clipboard.h"
 #include "ui/input.h"
@@ -125,7 +126,7 @@
 #define VMPORT_CP_V4_MAX_PAYLOAD       (VMPORT_CP_V4_MAX_PACKET - \
                                         VMPORT_CP_V4_HDR_SIZE)
 #define VMPORT_CP_V4_MAX_BINARY        (1u << 22) /* 4 MiB */
-#define VMPORT_CP_POLL_MS              300
+#define VMPORT_CP_POLL_MS              1000
 #define VMPORT_CP_POLL_TIMEOUT_US      (5 * G_USEC_PER_SEC)
 
 /* DnDCPMsgV4 command IDs. */
@@ -307,6 +308,8 @@ struct VMPortState {
     bool cp_poll_inflight;
     int64_t cp_poll_sent_us;
     QEMUTimer *cp_poll_timer;
+    QEMUBH *cp_focus_bh;
+    bool cp_focus_last;
 
     /* Multi-packet CopyPaste V4 TX (Host -> Guest) */
     uint8_t *cp_tx_buf;
@@ -1420,15 +1423,20 @@ static void vmport_cp_v4_dispatch(VMPortState *s,
         s->cp_v4_ready = true;
         s->cp_v4_caps = resolved;
         s->cp_poll_inflight = false;
+        s->cp_focus_last = qemu_host_focus_is_active();
 
         vmport_cp_v4_enqueue_packet(s, DNDCP_CMD_PING_REPLY, 0,
                                     DND_CP_MSG_STATUS_SUCCESS,
                                     4, 0, resolved, 0,
                                     0, 0, NULL, 0);
         if (s->cp_poll_timer) {
-            timer_mod(s->cp_poll_timer,
-                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
-                      VMPORT_CP_POLL_MS);
+            if (s->cp_focus_last) {
+                timer_mod(s->cp_poll_timer,
+                          qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                          VMPORT_CP_POLL_MS);
+            } else {
+                timer_del(s->cp_poll_timer);
+            }
         }
         break;
     }
@@ -1606,20 +1614,15 @@ static void vmport_cp_v4_send_host_clip(VMPortState *s,
     }
 }
 
-static void vmport_cp_poll_cb(void *opaque)
+static bool vmport_cp_request_clipboard_once(VMPortState *s)
 {
-    VMPortState *s = opaque;
     VMPortGuestRPCChannel *dnd_ch;
     int64_t now;
-
-    if (!s->cp_v4_ready || !vmport_cp_enabled()) {
-        return;
-    }
 
     dnd_ch = vmport_tclo_find_by_app(s, "toolbox-dnd");
     if (!dnd_ch) {
         vmport_cp_v4_reset(s);
-        return;
+        return false;
     }
 
     now = g_get_monotonic_time();
@@ -1648,8 +1651,79 @@ static void vmport_cp_poll_cb(void *opaque)
         }
     }
 
+    return true;
+}
+
+static void vmport_cp_poll_cb(void *opaque)
+{
+    VMPortState *s = opaque;
+
+    if (!s->cp_v4_ready || !vmport_cp_enabled()) {
+        return;
+    }
+
+    if (!qemu_host_focus_is_active()) {
+        if (s->cp_poll_timer) {
+            timer_del(s->cp_poll_timer);
+        }
+        if (s->cp_focus_last) {
+            s->cp_focus_last = false;
+            vmport_cp_request_clipboard_once(s);
+        }
+        return;
+    }
+
+    s->cp_focus_last = true;
+    if (!vmport_cp_request_clipboard_once(s)) {
+        return;
+    }
+
     timer_mod(s->cp_poll_timer,
               qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + VMPORT_CP_POLL_MS);
+}
+
+/* Called on BQL main loop when host window focus changes. */
+static void vmport_cp_focus_bh_cb(void *opaque)
+{
+    VMPortState *s = opaque;
+    bool focused = qemu_host_focus_is_active();
+
+    if (!s->cp_v4_ready || !vmport_cp_enabled()) {
+        s->cp_focus_last = focused;
+        return;
+    }
+
+    if (focused) {
+        /* Focus returned: immediately sync guest clipboard and resume 1 Hz poll. */
+        s->cp_focus_last = true;
+        if (s->cp_poll_timer) {
+            vmport_cp_poll_cb(s);
+        }
+    } else {
+        /*
+         * Focus lost: stop periodic polling (0 Hz while unfocused), and do one
+         * final guest clipboard pull so anything copied right before switching
+         * out is synced to the host clipboard.
+         */
+        if (s->cp_poll_timer) {
+            timer_del(s->cp_poll_timer);
+        }
+        if (s->cp_focus_last) {
+            s->cp_focus_last = false;
+            vmport_cp_request_clipboard_once(s);
+        }
+    }
+}
+
+/* May be called from AppKit main thread without BQL. */
+static void vmport_cp_focus_cb(void *opaque, bool focused)
+{
+    VMPortState *s = opaque;
+
+    (void)focused;
+    if (s && s->cp_focus_bh) {
+        qemu_bh_schedule(s->cp_focus_bh);
+    }
 }
 
 static void vmport_clipboard_notify(Notifier *notifier, void *data)
@@ -2908,6 +2982,9 @@ static void vmport_realizefn(DeviceState *dev, Error **errp)
     port_state = s;
     s->gui_options = VMWARE_GUI_DEFAULT_OPTIONS;
     s->cp_poll_timer = timer_new_ms(QEMU_CLOCK_REALTIME, vmport_cp_poll_cb, s);
+    s->cp_focus_bh = qemu_bh_new(vmport_cp_focus_bh_cb, s);
+    s->cp_focus_last = qemu_host_focus_is_active();
+    qemu_host_focus_register_cb(vmport_cp_focus_cb, s);
     s->tclo_rpcs = g_hash_table_new_full(g_int64_hash, g_int64_equal,
                                          g_free, vmport_tclo_rpc_free);
     s->tclo_next_rpc_id = 0;
@@ -3345,6 +3422,11 @@ void vmport_runtime_cp_set_enabled(bool enabled)
         s->v1_h2g_len = 0;
         s->v1_h2g_pos = 0;
         s->v1_h2g_ready = false;
+    } else if (s->cp_v4_ready && s->cp_poll_timer &&
+               qemu_host_focus_is_active()) {
+        s->cp_focus_last = true;
+        timer_mod(s->cp_poll_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + VMPORT_CP_POLL_MS);
     }
 
     VMPortGuestRPCChannel *dnd_ch = vmport_tclo_find_by_app(s, "toolbox-dnd");
