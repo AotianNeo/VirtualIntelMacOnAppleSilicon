@@ -568,6 +568,8 @@ public final class Engine {
         ctx.pointee.cr4 = 0x620
         ctx.pointee.efer = 0xD01
         ctx.pointee.xcr0 = 1
+        ctx.pointee.dr.6 = 0xFFFF_0FF0
+        ctx.pointee.dr.7 = 0x400
     }
 
     // ---- Hyper-V Enlightenments shared block at OFF_MON_DATA + 0x81000 ----
@@ -859,6 +861,12 @@ public final class Engine {
             let cpl = Int32(c.pointee.cpl)
             let compat = c.pointee.compat != 0
             let single = c.pointee.req_a.4 != 0
+            var walkMode: UInt32 = 0
+            if (c.pointee.efer & (1 << 10)) == 0 { walkMode |= UInt32(TR_WALK_LEGACY32) }
+            if (c.pointee.cr4 & (1 << 5)) != 0 { walkMode |= UInt32(TR_WALK_PAE) }
+            if (c.pointee.cr4 & (1 << 4)) != 0 { walkMode |= UInt32(TR_WALK_PSE) }
+            if (c.pointee.efer & (1 << 11)) != 0 { walkMode |= UInt32(TR_WALK_NXE) }
+            tr_set_walk_mode(walkMode)
             let coldBefore = tally != nil ? tr_stats().blocks : 0
             var result = TrResult()
             var needPost = false
@@ -950,7 +958,7 @@ public final class Engine {
                     break
                 }
             }
-            if let tally, c.pointee.cpl == 3, tr_stats().blocks != coldBefore { tally.coldUserBlock(rip: rip, cr3: cr3) }
+            if let tally, c.pointee.cpl == 3, (c.pointee.efer & (1 << 10)) != 0, tr_stats().blocks != coldBefore { tally.coldUserBlock(rip: rip, cr3: cr3) }
             if result.fetch_fault_va != 0 {
                 c.pointee.req_r.1 = result.fetch_fault_va + 1
                 if needPost { lockHeld = false; translatorLock.unlock(); tr_translate_post() }
@@ -1261,7 +1269,7 @@ public final class Engine {
                 3: "split locked access", 4: "mmio form: pair, atomic or SIMD to a device", 5: "split store on a page table",
                 7: "16 or 32-bit iret", 8: "entering compatibility mode with a segment only TCG runs", 9: "TF set",
                 10: "CR0 write: paging, protection or WP off", 11: "CR4 write: unsupported bit", 13: "segment load only TCG runs in compatibility mode",
-                14: "unmasked SSE exceptions", 15: "split access across a device page", 18: "far transfer through a gate, to 16-bit code or with a 16-bit operand", 19: "stack or frame outside RAM", 16: "x87 with an exception unmasked or pending", 17: "x87 area on a device",
+                14: "unmasked SSE exceptions", 15: "split access across a device page", 18: "far transfer through a gate, to 16-bit code or with a 16-bit operand", 19: "stack or frame outside RAM", 16: "x87 with an exception unmasked or pending", 17: "x87 area on a device", 20: "32-bit task or 16-bit IDT gate",
             ]
             return names[a.2] ?? "unsupported case \(a.2)"
         default:
@@ -1276,6 +1284,7 @@ public final class Engine {
             case Int(FB_FETCH_NOT_RAM): return "fetch from a page outside RAM"
             case Int(FB_CLTS): return "clts, on TCG by request"
             case Int(FB_VMPORT): return "vmport: its model uses the CPU's registers"
+            case Int(FB_DR): return "debug registers: active breakpoint or watchpoint"
             default: return "fallback \(a.2)"
             }
         }
@@ -1430,21 +1439,60 @@ public final class Engine {
 
     /// Software walk with no permission checks.
     public func translate(_ va: UInt64, cr3: UInt64? = nil) -> UInt64? {
-        var table = (cr3 ?? ctx.pointee.cr3) & 0x000F_FFFF_FFFF_F000
-        var level = 3
-        while level >= 0 {
-            let index = (va >> UInt64(12 + 9 * level)) & 0x1FF
-            guard let at = host(table + index * 8) else { return nil }
-            let entry = at.load(as: UInt64.self)
-            if entry & 1 == 0 { return nil }
-            if level == 0 || (level < 3 && entry & 0x80 != 0) {
-                let size = UInt64(1) << UInt64(12 + 9 * level)
-                return (entry & 0x000F_FFFF_FFFF_F000 & ~(size - 1)) | (va & (size - 1))
+        let curCR3 = cr3 ?? ctx.pointee.cr3
+        let legacy32 = (ctx.pointee.efer & (1 << 10)) == 0
+        if !legacy32 {
+            var table = curCR3 & 0x000F_FFFF_FFFF_F000
+            var level = 3
+            while level >= 0 {
+                let index = (va >> UInt64(12 + 9 * level)) & 0x1FF
+                guard let at = host(table + index * 8) else { return nil }
+                let entry = at.load(as: UInt64.self)
+                if entry & 1 == 0 { return nil }
+                if level == 0 || (level < 3 && entry & 0x80 != 0) {
+                    let size = UInt64(1) << UInt64(12 + 9 * level)
+                    return (entry & 0x000F_FFFF_FFFF_F000 & ~(size - 1)) | (va & (size - 1))
+                }
+                table = entry & 0x000F_FFFF_FFFF_F000
+                level -= 1
             }
-            table = entry & 0x000F_FFFF_FFFF_F000
-            level -= 1
+            return nil
         }
-        return nil
+        let va32 = va & 0xFFFF_FFFF
+        if (ctx.pointee.cr4 & (1 << 5)) != 0 {
+            let pdptIndex = (va32 >> 30) & 3
+            guard let pdptAt = host((curCR3 & 0xFFFF_FFE0) + pdptIndex * 8) else { return nil }
+            let pdpte = pdptAt.load(as: UInt64.self)
+            if pdpte & 1 == 0 { return nil }
+            var table = pdpte & 0x000F_FFFF_FFFF_F000
+            var level = 1
+            while level >= 0 {
+                let index = (va32 >> UInt64(12 + 9 * level)) & 0x1FF
+                guard let at = host(table + index * 8) else { return nil }
+                let entry = at.load(as: UInt64.self)
+                if entry & 1 == 0 { return nil }
+                if level == 0 || (level == 1 && entry & 0x80 != 0) {
+                    let size = UInt64(1) << UInt64(12 + 9 * level)
+                    return (entry & 0x000F_FFFF_FFFF_F000 & ~(size - 1)) | (va32 & (size - 1))
+                }
+                table = entry & 0x000F_FFFF_FFFF_F000
+                level -= 1
+            }
+            return nil
+        }
+        let pdeIndex = (va32 >> 22) & 0x3FF
+        guard let pdeAt = host((curCR3 & 0xFFFF_F000) + pdeIndex * 4) else { return nil }
+        let pde = pdeAt.load(as: UInt32.self)
+        if pde & 1 == 0 { return nil }
+        if (ctx.pointee.cr4 & (1 << 4)) != 0 && (pde & 0x80) != 0 {
+            let base = UInt64(pde & 0xFFC0_0000) | (UInt64((pde >> 13) & 0xFF) << 32)
+            return base | (va32 & 0x3F_FFFF)
+        }
+        let pteIndex = (va32 >> 12) & 0x3FF
+        guard let pteAt = host(UInt64(pde & 0xFFFF_F000) + pteIndex * 4) else { return nil }
+        let pte = pteAt.load(as: UInt32.self)
+        if pte & 1 == 0 { return nil }
+        return UInt64(pte & 0xFFFF_F000) | (va32 & 0xFFF)
     }
 
     /// Reads guest virtual memory, for shims.
@@ -1523,7 +1571,7 @@ public final class Engine {
         let tsc = ns &+ ns &* c.tsc_num / c.tsc_den &+ c.tsc_offset
         var o = "in hv_vcpu_run: \(inVCPURun), last host call \(lastHostCall), exits \(exitCount), progress \(progress())\n"
         o += "at the last kick: pc \(hex(pcAtKick)) lr \(hex(lrAtKick))\n"
-        o += "monitor: elr \(hex(c.elr)) esr \(hex(c.esr)) far \(hex(c.far)) spsr \(hex(c.spsr)) cpl \(c.cpl) view \(c.view) cr0 \(hex(c.cr0)) cr3 \(hex(c.cr3)) cr4 \(hex(c.cr4))\n"
+        o += "monitor: elr \(hex(c.elr)) esr \(hex(c.esr)) far \(hex(c.far)) spsr \(hex(c.spsr)) cpl \(c.cpl) compat \(c.compat) view \(c.view) cr0 \(hex(c.cr0)) cr3 \(hex(c.cr3)) cr4 \(hex(c.cr4)) efer \(hex(c.efer))\n"
         o += "interrupts: rflags_sys \(hex(c.rflags_sys)) irq_line \(c.irq_line) irq_pending \(c.irq_pending) stop_requested \(c.stop_requested) stepping \(c.stepping) steps \(c.stat_steps) irqs \(c.stat_irq)\n"
         o += "engine TSC by its formula: \(hex(tsc))\n"
         // When the vCPU will not stop, this says what it last entered the monitor from. The monitor's own loops do not move elr.

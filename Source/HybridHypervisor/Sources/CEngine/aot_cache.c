@@ -292,6 +292,9 @@ uint64_t aot_compute_abi_hash(uint64_t build_stamp) {
         (uint64_t)SVC_H_DIV,
         (uint64_t)SVC_H_PCMPISTRI,
         (uint64_t)SVC_LSL,
+        (uint64_t)SVC_MOV_DR_READ,
+        (uint64_t)SVC_MOV_DR_WRITE,
+        (uint64_t)offsetof(EngineCtx, dr),
     };
     return aot_xxh64(sig, sizeof(sig), AOT_XXH_ABI_SEED);
 }

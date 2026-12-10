@@ -67,12 +67,6 @@ static const char *x87_rare(int esc, u8 m) {
     u8 r = m & 0xF8;
     switch (esc) {
         case 1:
-            switch (m) {
-                case 0xF1: return "x87: fyl2x";
-                case 0xF3: return "x87: fpatan";
-                case 0xF9: return "x87: fyl2xp1";
-                default: break;
-            }
             return r == 0xC0 || r == 0xC8 || m == 0xD0 || (m >= 0xE0 && m != 0xE2 && m != 0xE3 && m != 0xE6 && m != 0xE7 && m != 0xEF) ? NULL : "x87: reserved D9 form";
         case 2: return m < 0xE0 || m == 0xE9 ? NULL : "x87: reserved DA form";
         case 3: return m < 0xE0 || m == 0xE2 || m == 0xE3 || (m >= 0xE8 && m < 0xF8) ? NULL : "x87: reserved or 287 DB form";
@@ -266,7 +260,11 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             p += 2;
         } else if (tr_compat && opc == 0x63) {
             set_bad(in, "arpl");
-        } else if (tr_compat && (opc == 0x27 || opc == 0x2F || opc == 0x37 || opc == 0x3F || opc == 0xD4 || opc == 0xD5 || opc == 0xD6)) {
+        } else if (tr_compat && opc == 0xD5) {
+            in->op = OP_AAD;
+            in->writes = F_ARITH;
+            IMM(1);
+        } else if (tr_compat && (opc == 0x27 || opc == 0x2F || opc == 0x37 || opc == 0x3F || opc == 0xD4 || opc == 0xD6)) {
             set_bad(in, "BCD adjust or salc");
         } else if (tr_compat && (opc == 0x62 || opc == 0xCE)) {
             set_bad(in, "bound or into");
@@ -792,8 +790,9 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             u8 m = *p++;
             in->op = OP_MOV_DR;
             in->to_reg = opc == 0x21;
+            in->rm_reg = true;
             in->rm = (m & 7) | ((rex & 1) << 3);
-            in->reg = ((m >> 3) & 7);
+            in->reg = ((m >> 3) & 7) | ((rex & 4) << 1);
         } else if (opc == 0x30) {
             in->op = OP_WRMSR;
         } else if (opc == 0x31) {
@@ -1884,7 +1883,6 @@ static bool x86_insn_natively_supported(const Insn *in, bool compat) {
     switch (in->op) {
         case OP_BAD:
         case OP_UD:
-        case OP_MOV_DR:
         case OP_HLT:
             return false;
         case OP_STRING:

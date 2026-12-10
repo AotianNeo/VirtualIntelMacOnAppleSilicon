@@ -270,7 +270,7 @@ static bool t2_op_hard_forbidden(const Insn *in) {
         case OP_POPF: case OP_PUSHF: case OP_LAHF: case OP_SAHF:
         case OP_X87: case OP_STRING:
         case OP_ENTER: case OP_LEAVE: case OP_FAR:
-        case OP_PUSHA: case OP_XLAT:
+        case OP_PUSHA: case OP_XLAT: case OP_AAD:
         case OP_CMPXCHG: case OP_XADD:
             return true;
         case OP_XCHG:

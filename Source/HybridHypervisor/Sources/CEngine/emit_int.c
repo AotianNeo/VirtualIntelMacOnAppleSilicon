@@ -2347,7 +2347,7 @@ static void emit_pop(const Insn *in) {
                 ldst(1, sz, 4, a);
             else {
                 ldst(1, 2, S0, a);
-                add_imm(1, 0, 0, 4, 4, 2);
+                add_imm(!tr_compat, 0, 0, 4, 4, 2);
                 bfi(1, 4, S0, 0, 16);
             }
             return;
@@ -2360,7 +2360,7 @@ static void emit_pop(const Insn *in) {
             Addr a = {.base = 4};
             ldst(1, 2, S0, a);
             bfi(1, in->rm, S0, 0, 16);
-            add_imm(1, 0, 0, 4, 4, 2);
+            add_imm(!tr_compat, 0, 0, 4, 4, 2);
         }
         return;
     }
@@ -2368,7 +2368,7 @@ static void emit_pop(const Insn *in) {
     Addr s = {.base = 4};
     ldst(1, sz, S2, s);
     Insn t = *in;
-    add_imm(1, 0, 0, S3, 4, sz);
+    add_imm(!tr_compat, 0, 0, S3, 4, sz);
     if (!t.no_base && t.base == 4)
         t.base = S3;
     if (!t.no_index && t.index == 4)
@@ -2376,7 +2376,7 @@ static void emit_pop(const Insn *in) {
     int addr = addr_reg(&t);
     Addr d = {.base = addr};
     ldst(0, sz, S2, d);
-    add_imm(1, 0, 0, 4, 4, sz);
+    add_imm(!tr_compat, 0, 0, 4, 4, sz);
 }
 
 void emit_int(const Insn *in, int live) {
@@ -2448,7 +2448,7 @@ void emit_int(const Insn *in, int live) {
         case OP_POPF: {
             Addr a = {.base = 4};
             ldst(1, sz, S0, a);
-            add_imm(1, 0, 0, S1, 4, sz);
+            add_imm(!tr_compat, 0, 0, S1, 4, sz);
             movimm(S2, (u64)sz);
             svc(SVC_POPF);
             break;
@@ -2457,17 +2457,17 @@ void emit_int(const Insn *in, int live) {
             // All stores go below rsp through a scratch pointer; registers change only after the last one.
             int level = in->sub, size = (int)in->imm;
             Addr a = {.base = S0};
-            add_imm(1, 1, 0, S0, 4, sz);
+            add_imm(!tr_compat, 1, 0, S0, 4, sz);
             ldst(0, sz, 5, a);
             mov_reg(1, S3, S0);
             for (int i = 1; i < level; i++) {
                 Addr prev = {.base = 5, .imm = -(i64)i * sz};
                 ldst(1, sz, S1, prev);
-                add_imm(1, 1, 0, S0, S0, sz);
+                add_imm(!tr_compat, 1, 0, S0, S0, sz);
                 ldst(0, sz, S1, a);
             }
             if (level) {
-                add_imm(1, 1, 0, S0, S0, sz);
+                add_imm(!tr_compat, 1, 0, S0, S0, sz);
                 ldst(0, sz, S3, a);
             }
             movimm(S2, (u64)size);
@@ -2680,6 +2680,15 @@ void emit_int(const Insn *in, int live) {
             } else
                 E(0x38606800u | S0 << 16 | 3 << 5 | S0); // ldrb w16, [x3, x16]
             bfi(1, 0, S0, 0, 8);
+            break;
+        case OP_AAD:
+            ubfx(0, S0, 0, 8, 8);
+            movimm(S1, (u64)(u8)in->imm);
+            ubfx(0, S2, 0, 0, 8);
+            E(0x1B000000u | (u32)S1 << 16 | (u32)S2 << 10 | (u32)S0 << 5 | (u32)S0); // madd wS0, wS0, wS1, wS2
+            ubfx(0, S0, S0, 0, 8);
+            bfi(1, 0, S0, 0, 16);
+            alu_flags(ALU_OR, 1, live, S0, S0, S0);
             break;
         case OP_CRC32: {
             int width = in->srcsz ? in->srcsz : sz, src = S0;

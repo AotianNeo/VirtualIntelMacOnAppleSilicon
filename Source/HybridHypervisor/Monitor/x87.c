@@ -531,6 +531,388 @@ static F f_scale(F a, F b) {
     return round_pack(f_sign(a), e + n, m, 0, 64);
 }
 
+// 128-bit normalized internal float (bit 127 set when nonzero) for freestanding 80-bit transcendentals.
+// Avoids u128 division (no compiler-rt __udivti3) and ignores FCW.PC per Intel SDM.
+typedef struct {
+    u128 m;
+    i32 exp;
+    u32 sign;
+} EF;
+
+static inline u128 ef_u128(u64 hi, u64 lo) { return ((u128)hi << 64) | lo; }
+static inline EF ef_zero(u32 sign) { return (EF){0, 0, sign}; }
+static inline EF ef_one(u32 sign) { return (EF){(u128)1 << 127, 0, sign}; }
+static inline EF ef_pi(u32 sign) { return (EF){ef_u128(0xC90FDAA22168C234ULL, 0xC4C6628B80DC1CD1ULL), 1, sign}; }
+static inline EF ef_log2e(void) { return (EF){ef_u128(0xB8AA3B295C17F0BBULL, 0xBE87FED0691D3E89ULL), 0, 0}; }
+
+static EF ef_norm(u32 sign, i32 exp, u128 m) {
+    if (!m)
+        return ef_zero(sign);
+    u64 hi = (u64)(m >> 64);
+    int s = hi ? __builtin_clzll(hi) : 64 + __builtin_clzll((u64)m);
+    return (EF){m << s, exp - s, sign};
+}
+
+static EF ef_from_f(F a) {
+    if (f_iszero(a))
+        return ef_zero(f_sign(a));
+    u64 sig;
+    i32 e = f_unpack(a, &sig);
+    return (EF){(u128)sig << 64, e - BIAS, f_sign(a)};
+}
+
+static EF ef_from_i64(i64 v) {
+    if (!v)
+        return ef_zero(0);
+    u32 sign = v < 0;
+    u64 mag = sign ? (u64)0 - (u64)v : (u64)v;
+    int s = __builtin_clzll(mag);
+    return (EF){(u128)(mag << s) << 64, 63 - s, sign};
+}
+
+static F ef_to_f(EF a, bool force_inexact) {
+    if (!a.m)
+        return f_zero(a.sign);
+    u64 hi = (u64)(a.m >> 64);
+    u64 lo = (u64)a.m;
+    if (force_inexact)
+        lo |= 1ULL;
+    return round_pack(a.sign, a.exp + BIAS, hi, lo, 64);
+}
+
+static EF ef_add(EF a, EF b) {
+    if (!a.m)
+        return b;
+    if (!b.m)
+        return a;
+    if (a.exp < b.exp || (a.exp == b.exp && a.m < b.m)) {
+        EF t = a;
+        a = b;
+        b = t;
+    }
+    i32 d = a.exp - b.exp;
+    if (d >= 128)
+        return a;
+    u128 bm = b.m >> d;
+    if (a.sign == b.sign) {
+        u128 sum = a.m + bm;
+        if (sum < a.m) {
+            sum = (sum >> 1) | ((u128)1 << 127);
+            return (EF){sum, a.exp + 1, a.sign};
+        }
+        return (EF){sum, a.exp, a.sign};
+    }
+    return ef_norm(a.sign, a.exp, a.m - bm);
+}
+
+static EF ef_mul(EF a, EF b) {
+    if (!a.m || !b.m)
+        return ef_zero(a.sign ^ b.sign);
+    u64 a1 = (u64)(a.m >> 64), a0 = (u64)a.m;
+    u64 b1 = (u64)(b.m >> 64), b0 = (u64)b.m;
+    u128 p11 = (u128)a1 * b1;
+    u128 p10 = (u128)a1 * b0;
+    u128 p01 = (u128)a0 * b1;
+    u128 p00 = (u128)a0 * b0;
+    u128 mid = (u128)(u64)p10 + (u64)p01 + (p00 >> 64);
+    u128 hi = p11 + (p10 >> 64) + (p01 >> 64) + (mid >> 64);
+    if (hi >> 127)
+        return (EF){hi, a.exp + b.exp + 1, a.sign ^ b.sign};
+    return (EF){(hi << 1) | ((mid >> 63) & 1), a.exp + b.exp, a.sign ^ b.sign};
+}
+
+static EF ef_div_u32(EF a, u32 d) {
+    if (!a.m || d <= 1)
+        return a;
+    u64 rem = 0;
+    u32 w[5] = {(u32)(a.m >> 96), (u32)(a.m >> 64), (u32)(a.m >> 32), (u32)a.m, 0};
+    u32 q[5];
+    for (int i = 0; i < 5; i++) {
+        rem = (rem << 32) | w[i];
+        q[i] = (u32)(rem / d);
+        rem %= d;
+    }
+    if (q[0]) {
+        int s = __builtin_clz(q[0]);
+        u128 m = ((u128)q[0] << (96 + s)) | ((u128)q[1] << (64 + s)) | ((u128)q[2] << (32 + s)) | ((u128)q[3] << s) |
+                 (u128)(q[4] >> (32 - s));
+        return (EF){m, a.exp - s, a.sign};
+    }
+    u128 m = ((u128)q[1] << 96) | ((u128)q[2] << 64) | ((u128)q[3] << 32) | q[4];
+    return ef_norm(a.sign, a.exp - 32, m);
+}
+
+static EF ef_div(EF a, EF b) {
+    if (!a.m)
+        return ef_zero(a.sign ^ b.sign);
+    u64 top32 = (u64)(b.m >> 96);
+    u64 r0_q = (1ULL << 62) / top32;
+    EF r = ef_norm(0, 0, (u128)r0_q << 96);
+    EF bm = {b.m, 0, 0};
+    EF two = {(u128)1 << 127, 1, 0};
+    for (int i = 0; i < 3; i++) {
+        EF prod = ef_mul(bm, r);
+        prod.sign = 1;
+        r = ef_mul(r, ef_add(two, prod));
+    }
+    r.exp -= b.exp;
+    r.sign = b.sign;
+    return ef_mul(a, r);
+}
+
+static EF ef_sqrt(EF a) {
+    if (!a.m)
+        return a;
+    i32 e = a.exp;
+    u128 n = (u128)(u64)(a.m >> 64) << 1;
+    if (e & 1) {
+        n <<= 1;
+        e--;
+    }
+    u128 rem = 0, root = 0;
+    for (int i = 0; i < 64; i++) {
+        int shift = 64 - 2 * i;
+        u32 two = shift >= 0 ? (u32)(n >> shift) & 3 : 0;
+        rem = (rem << 2) | two;
+        u128 trial = (root << 2) | 1;
+        root <<= 1;
+        if (rem >= trial) {
+            rem -= trial;
+            root |= 1;
+        }
+    }
+    EF x = ef_norm(0, e / 2, (u128)(u64)root << 64);
+    x = ef_add(x, ef_div(a, x));
+    x.exp -= 1;
+    return x;
+}
+
+// 2 * atanh(u) * log2(e) for |u| <= 1/3
+static EF ef_log2_from_u(EF u) {
+    if (!u.m)
+        return ef_zero(u.sign);
+    EF u2 = ef_mul(u, u);
+    EF sum = u, p = u;
+    for (u32 k = 3; k <= 63; k += 2) {
+        p = ef_mul(p, u2);
+        if (!p.m || sum.exp - p.exp > 120)
+            break;
+        sum = ef_add(sum, ef_div_u32(p, k));
+    }
+    sum.exp += 1;
+    return ef_mul(sum, ef_log2e());
+}
+
+static F f_yl2x(F y, F x) {
+    if (f_unsupported(x) || f_unsupported(y))
+        return f_invalid();
+    if (f_isnan(x) || f_isnan(y))
+        return pick_nan(x, y);
+    note_denormal(x);
+    note_denormal(y);
+    if (f_iszero(x)) {
+        if (f_iszero(y))
+            return f_invalid();
+        if (!f_isinf(y))
+            xfl |= FE_Z;
+        return f_inf(f_sign(y) ^ 1);
+    }
+    if (f_sign(x))
+        return f_invalid();
+    if (f_isinf(x)) {
+        if (f_iszero(y))
+            return f_invalid();
+        return f_inf(f_sign(y));
+    }
+    if (f_exp(x) == BIAS && x.m == BIT63) {
+        if (f_isinf(y))
+            return f_invalid();
+        return f_zero(f_sign(y));
+    }
+    u32 log_sign = f_exp(x) < BIAS ? 1u : 0u;
+    if (f_iszero(y))
+        return f_zero(f_sign(y) ^ log_sign);
+    if (f_isinf(y))
+        return f_inf(f_sign(y) ^ log_sign);
+    u64 sig;
+    i32 e = f_unpack(x, &sig) - BIAS;
+    if (sig == BIT63) {
+        u64 my;
+        i32 ey = f_unpack(y, &my);
+        u32 esign = e < 0 ? 1u : 0u;
+        u64 emag = esign ? (u64)0 - (u64)(i64)e : (u64)(i64)e;
+        int ns = __builtin_clzll(emag);
+        return norm_round(f_sign(y) ^ esign, ey + (63 - ns) + 1, (u128)my * (emag << ns), 64);
+    }
+    EF m;
+    if (sig >= 0xB504F333F9DE6484ULL) {
+        e++;
+        m = (EF){(u128)sig << 64, -1, 0};
+    } else {
+        m = (EF){(u128)sig << 64, 0, 0};
+    }
+    EF u = ef_div(ef_add(m, ef_one(1)), ef_add(m, ef_one(0)));
+    EF log2m = ef_log2_from_u(u);
+    EF log2x = e ? ef_add(ef_from_i64(e), log2m) : log2m;
+    return ef_to_f(ef_mul(ef_from_f(y), log2x), true);
+}
+
+static F f_yl2xp1(F y, F x) {
+    if (f_unsupported(x) || f_unsupported(y))
+        return f_invalid();
+    if (f_isnan(x) || f_isnan(y))
+        return pick_nan(x, y);
+    note_denormal(x);
+    note_denormal(y);
+    if (f_iszero(x)) {
+        if (f_isinf(y))
+            return f_invalid();
+        return f_zero(f_sign(x) ^ f_sign(y));
+    }
+    if (f_isinf(x)) {
+        if (f_sign(x) || f_iszero(y))
+            return f_invalid();
+        return f_inf(f_sign(y));
+    }
+    if (f_sign(x)) {
+        if (f_exp(x) > BIAS || (f_exp(x) == BIAS && x.m > BIT63))
+            return f_invalid();
+        if (f_exp(x) == BIAS && x.m == BIT63) {
+            if (f_iszero(y))
+                return f_invalid();
+            if (!f_isinf(y))
+                xfl |= FE_Z;
+            return f_inf(f_sign(y) ^ 1);
+        }
+    }
+    if (f_iszero(y))
+        return f_zero(f_sign(y) ^ f_sign(x));
+    if (f_isinf(y))
+        return f_inf(f_sign(y) ^ f_sign(x));
+    EF ex = ef_from_f(x);
+    EF log2v;
+    bool exact_pow2 = false;
+    if (ex.exp < -1 || (ex.exp == -1 && ex.m == ((u128)1 << 127))) {
+        EF two = {(u128)1 << 127, 1, 0};
+        log2v = ef_log2_from_u(ef_div(ex, ef_add(two, ex)));
+    } else {
+        EF v = ef_add(ef_one(0), ex);
+        i32 e = v.exp;
+        u64 top = (u64)(v.m >> 64);
+        EF m;
+        if (top >= 0xB504F333F9DE6484ULL) {
+            e++;
+            m = (EF){v.m, -1, 0};
+        } else {
+            m = (EF){v.m, 0, 0};
+        }
+        EF u = ef_div(ef_add(m, ef_one(1)), ef_add(m, ef_one(0)));
+        EF log2m = ef_log2_from_u(u);
+        exact_pow2 = (log2m.m == 0);
+        log2v = e ? ef_add(ef_from_i64(e), log2m) : log2m;
+    }
+    return ef_to_f(ef_mul(ef_from_f(y), log2v), !exact_pow2);
+}
+
+static F f_patan(F y, F x) {
+    if (f_unsupported(x) || f_unsupported(y))
+        return f_invalid();
+    if (f_isnan(x) || f_isnan(y))
+        return pick_nan(x, y);
+    note_denormal(x);
+    note_denormal(y);
+    u32 sy = f_sign(y), sx = f_sign(x);
+    if (f_iszero(y)) {
+        if (!sx)
+            return f_zero(sy);
+        return ef_to_f(ef_pi(sy), true);
+    }
+    if (f_iszero(x)) {
+        EF p = ef_pi(sy);
+        p.exp -= 1;
+        return ef_to_f(p, true);
+    }
+    if (f_isinf(y)) {
+        EF p = ef_pi(sy);
+        if (f_isinf(x)) {
+            if (!sx) {
+                p.exp -= 2;
+                return ef_to_f(p, true);
+            }
+            EF q = p;
+            q.exp -= 2;
+            q.sign ^= 1;
+            return ef_to_f(ef_add(p, q), true);
+        }
+        p.exp -= 1;
+        return ef_to_f(p, true);
+    }
+    if (f_isinf(x)) {
+        if (!sx)
+            return f_zero(sy);
+        return ef_to_f(ef_pi(sy), true);
+    }
+    EF ax = ef_from_f(x), ay = ef_from_f(y);
+    ax.sign = 0;
+    ay.sign = 0;
+    bool swap = false;
+    EF t;
+    if (ay.exp > ax.exp || (ay.exp == ax.exp && ay.m > ax.m)) {
+        swap = true;
+        t = ef_div(ax, ay);
+    } else if (ay.exp == ax.exp && ay.m == ax.m) {
+        EF theta = ef_pi(0);
+        theta.exp -= 2;
+        if (sx) {
+            theta.sign = 1;
+            theta = ef_add(ef_pi(0), theta);
+        }
+        theta.sign = sy;
+        return ef_to_f(theta, true);
+    } else {
+        t = ef_div(ay, ax);
+    }
+    EF theta;
+    if (t.exp < -35) {
+        theta = t;
+        if (theta.m > ((u128)1 << 127))
+            theta.m--;
+        else {
+            theta.m = ~(u128)0;
+            theta.exp--;
+        }
+    } else {
+        EF one = ef_one(0);
+        for (int r = 0; r < 2; r++) {
+            EF sq = ef_sqrt(ef_add(one, ef_mul(t, t)));
+            t = ef_div(t, ef_add(one, sq));
+        }
+        EF t2 = ef_mul(t, t);
+        EF sum = t, p = t;
+        for (u32 k = 3; k <= 55; k += 2) {
+            p = ef_mul(p, t2);
+            p.sign ^= 1;
+            if (!p.m || sum.exp - p.exp > 120)
+                break;
+            sum = ef_add(sum, ef_div_u32(p, k));
+        }
+        sum.exp += 2;
+        theta = sum;
+    }
+    if (swap) {
+        EF p2 = ef_pi(0);
+        p2.exp -= 1;
+        theta.sign = 1;
+        theta = ef_add(p2, theta);
+    }
+    if (sx) {
+        theta.sign = 1;
+        theta = ef_add(ef_pi(0), theta);
+    }
+    theta.sign = sy;
+    return ef_to_f(theta, true);
+}
+
 // A float or double to ext, exact, an SNaN staying signalling for whoever uses it. A denormal reports #D.
 static F from_fp(u64 v, int fraction, int exp_bits) {
     u32 sign = v >> (fraction + exp_bits) & 1;
@@ -1242,6 +1624,16 @@ static void x87_op(void) {
                     st_push(s, k);
                 } else if (m == 0xF0 || m == 0xF2 || m == 0xFB || m == 0xFE || m == 0xFF) { // f2xm1/fptan/fsincos/fsin/fcos slow-path
                     fp_cannot(rip, op, FB_X87, 16);
+                } else if (m == 0xF1 || m == 0xF3 || m == 0xF9) { // fyl2x, fpatan, fyl2xp1
+                    if (e0 || st_empty(s, 1)) {
+                        underflow();
+                        st_set(s, 1, f_indef());
+                    } else {
+                        F y = st_get(s, 1);
+                        F r = m == 0xF1 ? f_yl2x(y, a) : m == 0xF3 ? f_patan(y, a) : f_yl2xp1(y, a);
+                        st_set(s, 1, r);
+                    }
+                    pop = true;
                 } else if (m == 0xF4) { // fxtract
                     if (e0) {
                         underflow();

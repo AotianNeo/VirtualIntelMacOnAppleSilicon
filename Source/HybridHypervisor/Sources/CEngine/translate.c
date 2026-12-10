@@ -502,7 +502,15 @@ static bool is_ram(u64 gpa) { return gpa < cfg.ram_size && (cfg.priv[OFF_PAGEINF
 static int view_high;
 // A rip under a page directory that several address spaces share maps the same bytes in all of them, so one translation serves them all. The last page stays out,
 // as a block starting there could run into the next directory.
+static _Thread_local u32 walk_paging_flags;
+
+void tr_set_walk_mode(uint32_t flags) {
+    walk_paging_flags = flags;
+}
+
 static int shared_user_key(u64 cr3, int cpl, u64 rip) {
+    if (walk_paging_flags & TR_WALK_LEGACY32)
+        return 0;
     bool compat = tr_compat && engine_shared_compat_address(rip);
     if ((cpl != 3 && !(compat && cpl == 0)) || !ctx_ptr->shared_dir_count ||
         (!compat && (tr_compat || rip < SHARED_USER_BASE || rip >= SHARED_USER_END - 4096)))
@@ -539,7 +547,7 @@ static int shared_user_key(u64 cr3, int cpl, u64 rip) {
 }
 
 static int shared_user_frame_key(u64 cr3, int cpl, u64 rip) {
-    if (no_uframe_share || cpl != 3 || tr_compat || (rip >> 47) || (rip & 0xfffULL) >= 4096 - 16)
+    if ((walk_paging_flags & TR_WALK_LEGACY32) || no_uframe_share || cpl != 3 || tr_compat || (rip >> 47) || (rip & 0xfffULL) >= 4096 - 16)
         return 0;
     u64 table = cr3 & 0x000FFFFFFFFFF000ULL;
     if (!is_ram(table))
@@ -586,6 +594,8 @@ static int shared_user_frame_key(u64 cr3, int cpl, u64 rip) {
 }
 
 static int block_key(int view, u64 cr3, int cpl, u64 rip) {
+    if (walk_paging_flags & TR_WALK_LEGACY32)
+        return view;
     if (cpl == 0 && (rip >> 47)) {
         u64 table = cr3 & 0x000FFFFFFFFFF000ULL;
         if (is_ram(table)) {
@@ -611,31 +621,101 @@ static _Thread_local int walk_cpl;
 
 // Instruction-fetch walk. Returns false for anything that would be a fetch fault. Permission intersection as the monitor does it.
 static bool fetch_walk(u64 va, u64 *gpa) {
-    u64 table = walk_cr3 & X_ADDR;
-    bool user = true, nx = false;
-    for (int level = 3; level >= 0; level--) {
-        if (!is_ram(table))
-            return false;
-        u64 e = *(u64 *)(ram_at(table) + ((va >> (12 + 9 * level)) & 0x1ff) * 8);
-        if (!(e & X_P))
-            return false;
-        user = user && (e & X_US);
-        nx = nx || (e & X_NX);
-        if (level && level < 3 && (e & X_PS)) {
-            u64 size = 1ULL << (12 + 9 * level);
-            u64 base = e & X_ADDR & ~(size - 1);
-            *gpa = base | (va & (size - 1));
-            goto ok;
+    if (!(walk_paging_flags & TR_WALK_LEGACY32)) {
+        u64 table = walk_cr3 & X_ADDR;
+        bool user = true, nx = false;
+        for (int level = 3; level >= 0; level--) {
+            if (!is_ram(table))
+                return false;
+            u64 e = *(u64 *)(ram_at(table) + ((va >> (12 + 9 * level)) & 0x1ff) * 8);
+            if (!(e & X_P))
+                return false;
+            user = user && (e & X_US);
+            nx = nx || (e & X_NX);
+            if (level && level < 3 && (e & X_PS)) {
+                u64 size = 1ULL << (12 + 9 * level);
+                u64 base = e & X_ADDR & ~(size - 1);
+                *gpa = base | (va & (size - 1));
+                goto ok;
+            }
+            if (!level) {
+                *gpa = (e & X_ADDR) | (va & 0xfff);
+                goto ok;
+            }
+            table = e & X_ADDR;
         }
-        if (!level) {
-            *gpa = (e & X_ADDR) | (va & 0xfff);
-            goto ok;
-        }
-        table = e & X_ADDR;
+        return false;
+    ok:
+        if (nx || (walk_cpl == 3 && !user))
+            return false;
+        return is_ram(*gpa);
     }
-    return false;
-ok:
-    if (nx || (walk_cpl == 3 && !user))
+
+    // 32-bit Legacy Protected Mode (EFER.LMA == 0).
+    va = (u32)va;
+    if (walk_paging_flags & TR_WALK_PAE) {
+        // 3-level PAE paging: 4 x 8B PDPTE at (CR3 & 0xffffffe0) with X_P check only, then 512 x 8B PD and PT.
+        u64 pdpt_gpa = (walk_cr3 & 0xffffffe0ULL) + ((va >> 30) & 3ULL) * 8ULL;
+        if (!is_ram(pdpt_gpa))
+            return false;
+        u64 pdpte = *(u64 *)ram_at(pdpt_gpa);
+        if (!(pdpte & X_P))
+            return false;
+        u64 table = pdpte & X_ADDR;
+        bool user = true, nx = false;
+        bool nxe = (walk_paging_flags & TR_WALK_NXE) != 0;
+        for (int level = 1; level >= 0; level--) {
+            if (!is_ram(table))
+                return false;
+            u64 e = *(u64 *)(ram_at(table) + ((va >> (12 + 9 * level)) & 0x1ffULL) * 8ULL);
+            if (!(e & X_P))
+                return false;
+            user = user && (e & X_US);
+            if (nxe && (e & X_NX))
+                nx = true;
+            if (level == 1 && (e & X_PS)) {
+                u64 size = 1ULL << 21;
+                u64 base = e & X_ADDR & ~(size - 1);
+                *gpa = base | (va & (size - 1));
+                goto ok_pae;
+            }
+            if (level == 0) {
+                *gpa = (e & X_ADDR) | (va & 0xfffULL);
+                goto ok_pae;
+            }
+            table = e & X_ADDR;
+        }
+        return false;
+    ok_pae:
+        if (nx || (walk_cpl == 3 && !user))
+            return false;
+        return is_ram(*gpa);
+    }
+
+    // 2-level Non-PAE paging: 1024 x 4B PDE at (CR3 & 0xfffff000), optional 4 MiB PSE/PSE-36, 1024 x 4B PTE; no NX.
+    u64 pd_gpa = walk_cr3 & 0xfffff000ULL;
+    if (!is_ram(pd_gpa))
+        return false;
+    u32 pde = *(u32 *)(ram_at(pd_gpa) + ((va >> 22) & 0x3ffULL) * 4ULL);
+    if (!(pde & (u32)X_P))
+        return false;
+    bool user = (pde & (u32)X_US) != 0;
+    if ((walk_paging_flags & TR_WALK_PSE) && (pde & (u32)X_PS)) {
+        u64 base = (u64)(pde & 0xffc00000u) | (((u64)(pde >> 13) & 0xffu) << 32);
+        *gpa = base | (va & 0x3fffffULL);
+        if (walk_cpl == 3 && !user)
+            return false;
+        return is_ram(*gpa);
+    }
+    u64 pt_gpa = (u64)(pde & 0xfffff000u);
+    if (!is_ram(pt_gpa))
+        return false;
+    u32 pte = *(u32 *)(ram_at(pt_gpa) + ((va >> 12) & 0x3ffULL) * 4ULL);
+    if (!(pte & (u32)X_P))
+        return false;
+    user = user && ((pte & (u32)X_US) != 0);
+    *gpa = (u64)(pte & 0xfffff000u) | (va & 0xfffULL);
+    if (walk_cpl == 3 && !user)
         return false;
     return is_ram(*gpa);
 }
@@ -645,6 +725,7 @@ static _Thread_local bool fetch_cache_valid;
 static _Thread_local u64 fetch_cache_va_page, fetch_cache_gpa_page, fetch_cache_cr3;
 static _Thread_local const u8 *fetch_cache_host_page;
 static _Thread_local int fetch_cache_cpl;
+static _Thread_local u32 fetch_cache_paging_flags;
 
 // ---- Inert analyzed-input recurrence census ----
 // One entry per direct-mapped identity, full population: this is not a sampled cache with an inflated retention budget.
@@ -836,6 +917,8 @@ int tr_fetch(u64 va, u8 *out, int n) {
         memcpy(out, t2_snap_ptr + (va - t2_snap_base), (size_t)got);
         return got;
     }
+    if (walk_paging_flags & TR_WALK_LEGACY32)
+        va = (u32)va;
     int got = 0;
     if (cfg.profile_compile_inputs)
         compile_inputs_request(va, n);
@@ -845,10 +928,13 @@ int tr_fetch(u64 va, u8 *out, int n) {
         fetch_hi = va + (u64)n;
     while (got < n) {
         u64 cur = va + (u64)got;
+        if (walk_paging_flags & TR_WALK_LEGACY32)
+            cur = (u32)cur;
         u64 cur_pg = cur & ~0xfffULL;
         u64 gpa;
         if (fetch_cache_valid && cur_pg == fetch_cache_va_page &&
-            walk_cr3 == fetch_cache_cr3 && walk_cpl == fetch_cache_cpl) {
+            walk_cr3 == fetch_cache_cr3 && walk_cpl == fetch_cache_cpl &&
+            walk_paging_flags == fetch_cache_paging_flags) {
             gpa = fetch_cache_gpa_page | (cur & 0xfffULL);
         } else {
             if (!fetch_walk(cur, &gpa)) {
@@ -860,6 +946,7 @@ int tr_fetch(u64 va, u8 *out, int n) {
             fetch_cache_host_page = ram_at(fetch_cache_gpa_page);
             fetch_cache_cr3 = walk_cr3;
             fetch_cache_cpl = walk_cpl;
+            fetch_cache_paging_flags = walk_paging_flags;
             fetch_cache_valid = true;
         }
         int chunk = 4096 - (int)(cur & 0xfff);
@@ -876,12 +963,15 @@ int tr_fetch(u64 va, u8 *out, int n) {
 const u8 *tr_fetch_fast(u64 va, int *avail) {
     if (__builtin_expect(tr_t2_mode || cfg.profile_compile_inputs, 0))
         return NULL;
+    if (walk_paging_flags & TR_WALK_LEGACY32)
+        va = (u32)va;
     u64 off = va & 0xfffULL;
     if (__builtin_expect(off > 4096ULL - 32ULL, 0))
         return NULL;
     u64 cur_pg = va & ~0xfffULL;
     if (__builtin_expect(!(fetch_cache_valid && cur_pg == fetch_cache_va_page &&
-                           walk_cr3 == fetch_cache_cr3 && walk_cpl == fetch_cache_cpl), 0)) {
+                           walk_cr3 == fetch_cache_cr3 && walk_cpl == fetch_cache_cpl &&
+                           walk_paging_flags == fetch_cache_paging_flags), 0)) {
         u64 gpa;
         if (!fetch_walk(va, &gpa))
             return NULL;
@@ -890,6 +980,7 @@ const u8 *tr_fetch_fast(u64 va, int *avail) {
         fetch_cache_host_page = ram_at(fetch_cache_gpa_page);
         fetch_cache_cr3 = walk_cr3;
         fetch_cache_cpl = walk_cpl;
+        fetch_cache_paging_flags = walk_paging_flags;
         fetch_cache_valid = true;
     }
     if (va < fetch_lo)
@@ -1981,7 +2072,7 @@ static void update_zext(const Insn *in) {
             tr_zext16 &= (u16)~clr;
             return;
         }
-        case OP_CBW: case OP_XLAT: case OP_LAHF:
+        case OP_CBW: case OP_XLAT: case OP_LAHF: case OP_AAD:
             tr_zext8 &= (u16)~1u;
             tr_zext16 &= (u16)~1u;
             return;
@@ -2094,7 +2185,7 @@ static bool t2_loop_op_hard_forbidden(const Insn *in) {
         case OP_POPF: case OP_PUSHF: case OP_LAHF: case OP_SAHF:
         case OP_X87: case OP_STRING:
         case OP_ENTER: case OP_LEAVE: case OP_FAR:
-        case OP_PUSHA: case OP_XLAT:
+        case OP_PUSHA: case OP_XLAT: case OP_AAD:
         case OP_CMPXCHG: case OP_XADD:
             return true;
         case OP_XCHG:
@@ -2523,6 +2614,7 @@ typedef struct {
     int view, key, cpl;
     u64 cr3, rip, page;
     bool compat;
+    u32 walk_flags;
     u64 prep_ticks;
     u64 fgen_flush;
     u64 pt_gen;
@@ -2649,7 +2741,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
     pend_count = 0;
     fwd_count = 0;
     tr_ad_page = ~0ULL;
-    if (tr_aot_active && !single && frame1 == ~0ULL && !cfg.profile_compile_inputs) {
+    if (tr_aot_active && !(walk_paging_flags & TR_WALK_LEGACY32) && !single && frame1 == ~0ULL && !cfg.profile_compile_inputs) {
         tr_aot_block_start = start;
         aot_capture_begin(&tr_aot_cap);
     } else {
@@ -3169,7 +3261,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                 case OP_CLI:
                 case OP_STI:
                 case OP_MOV_CR:
-                    if (i && in->reg == 3 && !in->to_reg && in->rm == 0 && !cfg.keep_kernel_tables && tr_cpl == 0) {
+                    if (i && in->reg == 3 && !in->to_reg && in->rm == 0 && !cfg.keep_kernel_tables && tr_cpl == 0 && !tr_compat) {
                         const Insn *p = &list[i - 1];
                         if (p->op == OP_MOV && p->seg == 2 && p->to_reg && p->reg == 0 && !p->rm_reg) {
                             if (p->disp == 0x138) {
@@ -3500,6 +3592,7 @@ bool tr_translate_try_prepare_unlocked(int view, uint64_t cr3, int cpl, bool com
     ps->rip = rip;
     ps->page = rip & ~0xfffULL;
     ps->compat = compat;
+    ps->walk_flags = walk_paging_flags;
     ps->fgen_flush = __atomic_load_n(&tr_flush_gen, __ATOMIC_ACQUIRE);
     ps->pt_gen = __atomic_load_n(&tr_pt_inval_gen, __ATOMIC_ACQUIRE);
     u64 gpa0 = 0;
@@ -3605,6 +3698,7 @@ bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t ri
     ps->rip = rip;
     ps->page = rip & ~0xfffULL;
     ps->compat = compat;
+    ps->walk_flags = walk_paging_flags;
     ps->fgen_flush = __atomic_load_n(&tr_flush_gen, __ATOMIC_ACQUIRE);
     ps->pt_gen = __atomic_load_n(&tr_pt_inval_gen, __ATOMIC_ACQUIRE);
     u64 gpa0 = 0;
@@ -3638,6 +3732,7 @@ void tr_translate_prepare(void) {
     tr_cpl = ps->cpl;
     walk_cr3 = ps->cr3;
     walk_cpl = ps->cpl;
+    walk_paging_flags = ps->walk_flags;
     cur_part = KEY_PART(ps->key);
     fetch_cache_valid = false;
     fetch_lo = ~0ULL;
@@ -3670,7 +3765,7 @@ void tr_translate_prepare(void) {
     }
 
     // ---- Lock-Free Persistent AOT Fast Path (mmap disk + lock-free stage table + seqlock frame hash) ----
-    if (tr_aot_active && aot_cache && ps->have_gpa0 && ps->frame0 < cfg.ram_size) {
+    if (tr_aot_active && aot_cache && !(ps->walk_flags & TR_WALK_LEGACY32) && ps->have_gpa0 && ps->frame0 < cfg.ram_size) {
         ps->aot_page_hash = aot_hash_frame_cached(aot_cache, ps->frame0, ram_at(ps->frame0));
         ps->aot_have_page_hash = true;
         AotKey akey = {
@@ -3793,7 +3888,7 @@ void tr_translate_prepare(void) {
                     list, count, ps->code, PAR_CODE_CAP, ps->pcm, PAR_PCM_CAP,
                     &ps->sdelta, &ceo);
     u32 emitted_words = (u32)(tr_cc - ps->code);
-    bool aot_ok = tr_aot_active && tr_aot_cap.active && !tr_aot_cap.ineligible &&
+    bool aot_ok = tr_aot_active && !(ps->walk_flags & TR_WALK_LEGACY32) && tr_aot_cap.active && !tr_aot_cap.ineligible &&
                   ps->frame1 == ~0ULL && ps->frame0 < cfg.ram_size &&
                   ps->aot_have_page_hash && fetch_lo >= page && fetch_hi <= page + 4096;
     if (aot_ok)
@@ -3844,6 +3939,7 @@ int tr_translate_commit(TrResult *out) {
     tr_cpl = ps->cpl;
     walk_cr3 = ps->cr3;
     walk_cpl = ps->cpl;
+    walk_paging_flags = ps->walk_flags;
     fetch_cache_valid = false;
     if (ps->view > view_high)
         view_high = ps->view;
@@ -4143,7 +4239,7 @@ void tr_translate_post(void) {
 
     if (!ps->post_is_aot_hit) {
         // Cold block: record clean unlinked template in AOT cache outside translatorLock.
-        if (ps->aot_record_eligible && tr_aot_active && aot_cache) {
+        if (ps->aot_record_eligible && tr_aot_active && aot_cache && !(ps->walk_flags & TR_WALK_LEGACY32)) {
             AotBlockView rec;
             memset(&rec, 0, sizeof rec);
             rec.key.page_hash = ps->aot_page_hash;
@@ -4325,7 +4421,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     // ---- Persistent AOT Cache Fast Path (single-page content hash lookup + ASLR relocation) ----
     u64 aot_page_hash = 0;
     bool aot_have_page_hash = false;
-    if (tr_aot_active && aot_cache && !single && !hot_smc && have_gpa0 && res.frames[0] < cfg.ram_size && !cfg.profile_compile_inputs) {
+    if (tr_aot_active && aot_cache && !(walk_paging_flags & TR_WALK_LEGACY32) && !single && !hot_smc && have_gpa0 && res.frames[0] < cfg.ram_size && !cfg.profile_compile_inputs) {
         aot_page_hash = aot_hash_frame_cached(aot_cache, res.frames[0], ram_at(res.frames[0]));
         aot_have_page_hash = true;
         AotKey akey = {
@@ -4534,7 +4630,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     fwd_count = 0;
     tr_ad_page = ~0ULL;
     u32 *start = tr_cc;
-    if (tr_aot_active && !single && !any_hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
+    if (tr_aot_active && !(walk_paging_flags & TR_WALK_LEGACY32) && !single && !any_hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
         tr_aot_block_start = start;
         aot_capture_begin(&tr_aot_cap);
     } else {
@@ -5082,7 +5178,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 case OP_CLI:
                 case OP_STI:
                 case OP_MOV_CR:
-                    if (i && in->reg == 3 && !in->to_reg && in->rm == 0 && !cfg.keep_kernel_tables && tr_cpl == 0) {
+                    if (i && in->reg == 3 && !in->to_reg && in->rm == 0 && !cfg.keep_kernel_tables && tr_cpl == 0 && !tr_compat) {
                         // XNU's Meltdown fix, from 10.13.2: a process runs on tables holding little of the kernel, and every way in and out changes between them and the full ones,
                         // through two fields of its per-CPU data. Those are the same to a process, which can't read the kernel's pages either way, so it stays on the full tables.
                         // Going out, that is nothing to do. Coming in, the tables may be the other ones if TCG took it out, so look.
@@ -5367,7 +5463,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             aot_t2_span_bytes = (u16)(t2_snap_hi - t2_snap_lo);
         }
     }
-    if (tr_aot_active && aot_cache && tr_aot_cap.active) {
+    if (tr_aot_active && aot_cache && tr_aot_cap.active && !(walk_paging_flags & TR_WALK_LEGACY32)) {
         if (!tr_aot_cap.ineligible && !single && res.frames[1] == ~0ULL && res.frames[0] < cfg.ram_size &&
             aot_have_page_hash && fetch_lo >= page && fetch_hi <= page + 4096) {
             AotBlockView rec;
@@ -5449,6 +5545,10 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
 
 // Privileged and rare instructions run in the monitor. Views are per CPL, so CPL-3 code simply takes #GP where it must.
 static void emit_monitor_op(const Insn *in) {
+    if ((in->op == OP_SWAPGS && tr_compat) || (in->op == OP_MOV_DR && (in->reg >= 8 || in->lock))) {
+        svc(SVC_UD);
+        return;
+    }
     bool cpl0_only = false;
     switch (in->op) {
         case OP_HLT:
@@ -5645,7 +5745,7 @@ static void emit_monitor_op(const Insn *in) {
                         : cr == 2 ? __builtin_offsetof(EngineCtx, cr2)
                         : cr == 3 ? __builtin_offsetof(EngineCtx, cr3)
                                   : __builtin_offsetof(EngineCtx, cr4);
-                ldst(1, 8, in->rm, a);
+                ldst(1, tr_compat ? 4 : 8, in->rm, a);
                 break;
             }
             if (cr == 8 && tr_hybrid) {
@@ -5674,7 +5774,7 @@ static void emit_monitor_op(const Insn *in) {
                 u32 *masked = tr_cc;
                 tbz(0, S3, 31, 0);
                 movimm(S0, 8);
-                mov_reg(1, S1, in->rm);
+                mov_reg(!tr_compat, S1, in->rm);
                 svc(SVC_MOV_CR_WRITE);
                 *same |= ((u32)(tr_cc - same) & 0x7ffffu) << 5;
                 *raised |= ((u32)(tr_cc - raised) & 0x3fffu) << 5;
@@ -5682,13 +5782,21 @@ static void emit_monitor_op(const Insn *in) {
                 break;
             }
             movimm(S0, (u64)cr);
-            mov_reg(1, S1, in->rm);
+            mov_reg(!tr_compat, S1, in->rm);
             svc(SVC_MOV_CR_WRITE);
             break;
         }
-        case OP_MOV_DR:
-            emit_stop(in->rip, "debug registers");
+        case OP_MOV_DR: {
+            movimm(S0, (u64)in->reg);
+            if (in->to_reg) {
+                svc(SVC_MOV_DR_READ);
+                mov_reg(!tr_compat, in->rm, S0);
+            } else {
+                mov_reg(!tr_compat, S1, in->rm);
+                svc(SVC_MOV_DR_WRITE);
+            }
             break;
+        }
         case OP_INVLPG:
         case OP_WBINVD:
             // CPL != 0 already trapped #GP(0) above; shadow tables stay coherent via PT write-protection.

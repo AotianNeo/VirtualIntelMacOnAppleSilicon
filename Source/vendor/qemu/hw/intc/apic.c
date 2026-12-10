@@ -379,8 +379,8 @@ static int apic_set_base(APICCommonState *s, uint64_t val)
 
 static inline void apic_hvdbt_sync_tpr(APICCommonState *s)
 {
-    if (s->hvdbt_tpr) {
-        s->tpr = qatomic_read(s->hvdbt_tpr) & 0xf0;
+    if (s->hvdbt_tpr && !s->vapic_paddr) {
+        s->tpr = qatomic_read(s->hvdbt_tpr) & 0xff;
     }
 }
 
@@ -819,6 +819,7 @@ static int apic_register_read(APICCommonState *s, int index, uint64_t *value)
         val = s->version | ((APIC_LVT_NB - 1) << 16);
         break;
     case 0x08:
+        apic_hvdbt_sync_tpr(s);
         apic_sync_vapic(s, SYNC_FROM_VAPIC);
         if (apic_report_tpr_access) {
             cpu_report_tpr_access(&s->cpu->env, TPR_ACCESS_READ);
@@ -978,7 +979,10 @@ static int apic_register_write(APICCommonState *s, int index, uint64_t val)
         if (apic_report_tpr_access) {
             cpu_report_tpr_access(&s->cpu->env, TPR_ACCESS_WRITE);
         }
-        s->tpr = val;
+        s->tpr = val & 0xff;
+        if (s->hvdbt_tpr) {
+            qatomic_set(s->hvdbt_tpr, s->tpr);
+        }
         apic_sync_vapic(s, SYNC_TO_VAPIC);
         apic_update_irq(s);
         break;

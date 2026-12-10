@@ -269,6 +269,8 @@ enum {
     SVC_H_RMWFLAGS_UNUSED,
     SVC_REP_PAGE = 71, // internal only: exact page-REP stub head; x17=32/element bytes
     SVC_LSL = 72, // x16 selector, returns 32-bit limit in x16 and updates ZF in SPSR
+    SVC_MOV_DR_READ = 73, // x16 dr number (0..7), result in x16
+    SVC_MOV_DR_WRITE = 74, // x16 dr number (0..7), x17 value
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -335,6 +337,7 @@ enum {
     FB_CLTS, // only with LC_HVDBT_CLTS_TCG=1, to compare
     FB_VMPORT, // the VMware backdoor port: its device model reads and writes the CPU's registers, which only TCG's CPU can show it
     FB_X87, // an x87 operation with an exception unmasked or pending, a[3] its opcode: only TCG raises #MF
+    FB_DR, // debug register write or mapping activating a watchpoint or mapped execution breakpoint
 };
 
 // What the kernel model just did, for a person reading the tally: delivery, iret, syscall, sysret, CR3 writes, oldest overwritten. Hybrid only.
@@ -547,6 +550,8 @@ typedef struct {
     uint32_t hybrid_fast_ipi_pad;
     uint64_t stat_fast_ipi_el1;      // Fast IPIs delivered purely in EL1 with 0 VM exits
     uint64_t stat_fast_ipi_kick;     // Fast IPIs delivered via lockless batched HC_IPI_KICK
+    // Architectural debug registers DR0..DR7. Append-only to preserve all earlier assembly/emitter offsets.
+    uint64_t dr[8];
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
