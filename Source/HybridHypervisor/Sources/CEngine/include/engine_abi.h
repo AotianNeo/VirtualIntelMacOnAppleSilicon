@@ -537,6 +537,30 @@ typedef struct {
     // Entry value: ((uint64_t)((epoch << 14) | slot_2mb) << 32) | domain_key.
     uint32_t shared_pt_epoch, shared_pt_pad;
     uint64_t shared_pt_cache[256];
+    // Windows fork extensions (appended after upstream 2.3 fields).
+    uint32_t apic_irr_prio; // hybrid: highest pending QEMU APIC IRR priority class (vector & 0xf0), or 0 when empty
+    // HPET main counter fast path (c0 only): seqlock-protected calibration against QEMU's HPET
+    // (0xfed000f0/0xf4, 10 ns/tick). ticks = ((cntvct_el0 + tsc_counter_offset) * 125 / 3 + hpet_base_ns) / 10.
+    uint64_t hpet_base_ns;
+    uint32_t hpet_enabled;
+    uint32_t hpet_seq;
+    // Direct-mapped 64-bit PCI BAR ranges above ram_size (c0 only, e.g. virtio-gpu hostmem-background).
+    uint64_t high_direct_base[4];
+    uint64_t high_direct_end[4];
+    // Hybrid deferred edge-triggered LAPIC EOI fast path (per-vCPU).
+    uint32_t hybrid_apic_vapic;  // 1 when QEMU APIC has vapic_paddr != 0 (disables deferred EOI)
+    uint32_t hybrid_eoi_pending; // 1 when EL1 cleared edge-triggered apic_isr bits not yet synced to QEMU
+    // Stage-1 huge pages (2 MiB L2 Block + 64 KiB PTE_CONT).
+    uint32_t hugepages_disabled; // bit 0: no 2M block, bit 1: no 64K cont, bit 2: no 4K-PTE 64K cont, bit 3: no zap_table batched tlbi
+    uint32_t hugepages_pad;
+    uint64_t stat_hp_2m_fills;
+    uint64_t stat_hp_2m_splits;
+    uint64_t stat_hp_64k_fills;
+    uint64_t stat_hp_64k_breaks;
+    // ACPI PM1a Timer fast path (port 0x608, 3579545 Hz, c0 only): seqlock-protected calibration against QEMU's acpi-tmr.
+    uint64_t pm_tmr_base_ns;
+    uint32_t pm_tmr_enabled;
+    uint32_t pm_tmr_seq;
     // Cached expected GDT descriptors for zero-WP EL0 live-GDT MOV SEG fast path (for SEG_FS, non-base bits 0x00FFFF000000FFFF).
     uint64_t seg_fast_desc[6];
     uint64_t tsc_aux;
