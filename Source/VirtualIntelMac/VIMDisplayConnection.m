@@ -46,6 +46,8 @@ static NSError *VIMDisplayError(NSString *message) {
 @property(nonatomic) NSUInteger requestedHeight;
 @property(nonatomic) NSUInteger requestedDensity;
 @property(nonatomic) NSUInteger requestedRefreshMHz;
+@property(nonatomic) BOOL hasRequestedWindowVisible;
+@property(nonatomic) BOOL requestedWindowVisible;
 @property(nonatomic) uint32_t powerEpoch;
 @property(nonatomic) dispatch_source_t surfaceListener;
 @property(nonatomic) dispatch_source_t surfaceProcessMonitor;
@@ -130,6 +132,7 @@ static NSError *VIMDisplayError(NSString *message) {
     NSAssert(NSThread.isMainThread, @"Main-thread lifecycle");
     if (!(self = [super init])) return nil;
     _peer = -1; _lock = [NSLock new]; _view = view; _failure = [failure copy];
+    _requestedWindowVisible = YES;
     _writer = dispatch_queue_create("com.mac.virtualintelmac.display.requests",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     // Short path avoids sockaddr_un's 104-byte limit even with long home paths.
@@ -227,6 +230,7 @@ static NSError *VIMDisplayError(NSString *message) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if(self.requestedRefreshMHz)[self requestRefreshRateMHz:self.requestedRefreshMHz];
         if(self.requestedWidth)[self requestWidth:self.requestedWidth height:self.requestedHeight density:self.requestedDensity];
+        if(self.hasRequestedWindowVisible&&!self.requestedWindowVisible)[self sendWindowVisible:NO];
     });
     uint64_t sequence = 0;
     VIMDisplayMessage frame;
@@ -315,6 +319,25 @@ static NSError *VIMDisplayError(NSString *message) {
         VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=9,.width=sleeping};
         [self sendMessage:message];
     });
+}
+- (void)sendWindowVisible:(BOOL)visible {
+    dispatch_async(self.writer, ^{
+        [self.lock lock];BOOL connected=self.peer>=0;[self.lock unlock];
+        if(!connected)return;
+        VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=11,.width=visible?1u:0u};
+        [self sendMessage:message];
+    });
+}
+- (void)requestWindowVisible:(BOOL)visible {
+    NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");
+    if(self.stopped)return;
+    if(self.hasRequestedWindowVisible&&self.requestedWindowVisible==visible)return;
+    if(!self.hasRequestedWindowVisible&&visible) {
+        self.hasRequestedWindowVisible=YES;self.requestedWindowVisible=YES;
+        return;
+    }
+    self.hasRequestedWindowVisible=YES;self.requestedWindowVisible=visible;
+    [self sendWindowVisible:visible];
 }
 - (void)stop {
     NSAssert(NSThread.isMainThread, @"Main-thread lifecycle");

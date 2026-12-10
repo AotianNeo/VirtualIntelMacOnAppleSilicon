@@ -26,6 +26,10 @@ extern bool vim_metal_texture_copy_bgra(void *mtl_texture,
                                         void *dst, uint32_t dst_stride);
 
 #define VIM_FRAME_SIZE (8192u * 8192u * 4u)
+#define VIM_IDLE_HOLD_NS         (500ULL * SCALE_MS)
+#define VIM_IDLE_EVENT_NS        (1000ULL * SCALE_MS)
+#define VIM_IDLE_POLL_NS         (100ULL * SCALE_MS)
+#define VIM_OCCLUDED_INTERVAL_NS ((uint64_t)GUI_REFRESH_INTERVAL_IDLE * SCALE_MS)
 typedef struct VIMDisplay {
     DisplayChangeListener dcl;
     DisplayGLCtx glctx;
@@ -33,6 +37,8 @@ typedef struct VIMDisplay {
     int socket;
     bool dirty, busy;
     bool event_driven, refreshing;
+    bool window_occluded, idle_throttle;
+    uint64_t active_interval_ns, last_activity_ns;
     QEMUBH *event_bh;
     uint64_t sequence;
     AppleGFXAppMessage input;
@@ -64,10 +70,69 @@ typedef struct VIMDisplay {
 } VIMDisplay;
 static VIMDisplay *g_vim_display;
 static void vim_read(void *opaque);
+static bool vim_has_push_scanout(const VIMDisplay *s)
+{
+    if (s->metal_handle) {
+        return true;
+    }
+#ifdef CONFIG_OPENGL
+    if (s->gl_tex_id) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+static uint64_t vim_target_refresh_ns(const VIMDisplay *s, uint64_t now_ns)
+{
+    if (s->window_occluded) {
+        return VIM_OCCLUDED_INTERVAL_NS;
+    }
+    uint64_t active = s->active_interval_ns ? s->active_interval_ns :
+                      (uint64_t)GUI_REFRESH_INTERVAL_DEFAULT * SCALE_MS;
+    if (!s->idle_throttle) {
+        return active;
+    }
+    if (s->dirty || s->busy || s->cursor_dirty || s->visibility_dirty ||
+        now_ns < s->last_activity_ns ||
+        (now_ns - s->last_activity_ns) < VIM_IDLE_HOLD_NS) {
+        return active;
+    }
+    /* Push-driven Metal/GL scanouts (virtio-gpu-gl/Neptune) deliver every
+     * frame via event callbacks, where gfx_update is a no-op; throttle the
+     * fallback gui_timer to 1 Hz while idle. Polling-based VGA/software
+     * consoles still rely on gfx_update for dirty-VRAM scans, so back off
+     * conservatively to 10 Hz when idle. */
+    uint64_t idle_ns = (s->event_driven && vim_has_push_scanout(s)) ?
+                       VIM_IDLE_EVENT_NS : VIM_IDLE_POLL_NS;
+    return MAX(active, idle_ns);
+}
+
+static void vim_apply_refresh_interval(VIMDisplay *s, uint64_t target_ns)
+{
+    if (s->dcl.update_interval_ns == target_ns) {
+        return;
+    }
+    qemu_console_listener_set_refresh_ns(&s->dcl, target_ns);
+}
+
+static void vim_note_activity(VIMDisplay *s)
+{
+    s->last_activity_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    if (!s->window_occluded) {
+        uint64_t active = s->active_interval_ns ? s->active_interval_ns :
+                          (uint64_t)GUI_REFRESH_INTERVAL_DEFAULT * SCALE_MS;
+        vim_apply_refresh_interval(s, active);
+    }
+}
+
 static void vim_kick(VIMDisplay *s)
 {
     /* Coalesce notifications; an owned shared frame is never overwritten.
      * ACK or completion of a partial metadata write wakes pending work. */
+    if (s->window_occluded) {
+        return;
+    }
     if (s->event_driven && !s->refreshing && !s->output &&
         (s->cursor_dirty || s->visibility_dirty || (s->dirty && !s->busy))) {
         qemu_bh_schedule(s->event_bh);
@@ -117,6 +182,7 @@ static void vim_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
     }
     s->cursor = cursor_ref(cursor);
     s->cursor_dirty = true;
+    vim_note_activity(s);
     vim_kick(s);
 }
 static void vim_mouse_set(DisplayChangeListener *dcl, int x, int y, bool on)
@@ -124,6 +190,7 @@ static void vim_mouse_set(DisplayChangeListener *dcl, int x, int y, bool on)
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
     s->cursor_visible = on;
     s->visibility_dirty = true;
+    vim_note_activity(s);
     vim_kick(s);
 }
 
@@ -191,8 +258,9 @@ static void vim_read(void *opaque)
             }
             if (s->req_refresh_mhz != m->width) {
                 s->req_refresh_mhz = m->width;
-                uint64_t interval_ns = 1000000000000ULL / s->req_refresh_mhz;
-                qemu_console_listener_set_refresh_ns(&s->dcl, interval_ns);
+                s->active_interval_ns = 1000000000000ULL / s->req_refresh_mhz;
+                vim_apply_refresh_interval(s, vim_target_refresh_ns(s,
+                    qemu_clock_get_ns(QEMU_CLOCK_REALTIME)));
                 if (qemu_console_ui_info_supported(s->dcl.con)) {
                     uint32_t w = s->req_width;
                     uint32_t h = s->req_height;
@@ -209,6 +277,21 @@ static void vim_read(void *opaque)
                                            .refresh_rate = s->req_refresh_mhz};
                         qemu_console_set_ui_info(s->dcl.con, &info, false);
                     }
+                }
+            }
+        } else if (m->operation == APPLE_GFX_APP_WINDOW_VISIBILITY) {
+            if (m->sequence || m->width > 1 || m->height || m->stride) {
+                vim_fail("invalid window visibility request");
+            }
+            bool occluded = (m->width == 0);
+            if (s->window_occluded != occluded) {
+                s->window_occluded = occluded;
+                if (occluded) {
+                    vim_apply_refresh_interval(s, VIM_OCCLUDED_INTERVAL_NS);
+                } else {
+                    s->dirty = true;
+                    vim_note_activity(s);
+                    vim_kick(s);
                 }
             }
         } else if (m->operation == APPLE_GFX_APP_GUEST_POWER ||
@@ -228,6 +311,7 @@ static void vim_update(DisplayChangeListener *dcl, int x, int y, int w, int h)
 {
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
     s->dirty = true;
+    vim_note_activity(s);
     vim_kick(s);
     if (s->timing && w > 0 && h > 0) {
         s->updates++;
@@ -239,12 +323,16 @@ static void vim_switch(DisplayChangeListener *dcl, DisplaySurface *surface)
 {
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
     s->dirty = true;
+    vim_note_activity(s);
     vim_kick(s);
 }
 
 static void vim_refresh_work_inner(DisplayChangeListener *dcl)
 {
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
+    if (s->window_occluded) {
+        return;
+    }
     qemu_console_hw_update(dcl->con);
     /* Latest cursor shape/state coalesce while the app is backpressured.
      * Complete any partial message before another header; never block TCG. */
@@ -282,6 +370,7 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
     if (s->metal_handle) {
         unsigned w = s->metal_w, h = s->metal_h;
         if (w < 320 || h < 200 || w > 8192 || h > 8192) {
+            s->dirty = false;
             return;
         }
         unsigned stride = (w * 4 + 255) & ~255u;
@@ -309,6 +398,7 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
     if (s->gl_tex_id && s->egl_dpy != EGL_NO_DISPLAY && s->egl_ctx != EGL_NO_CONTEXT) {
         unsigned w = s->gl_w, h = s->gl_h;
         if (w < 320 || h < 200 || w > 8192 || h > 8192) {
+            s->dirty = false;
             return;
         }
         unsigned stride = (w * 4 + 255) & ~255u;
@@ -384,10 +474,12 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
     if (!surface || surface_is_placeholder(surface)) {
         /* QEMU's text placeholder is not guest output. Keep AppKit black until
          * firmware/guest video is initialized; never flash that ASCII message. */
+        s->dirty = false;
         return;
     }
     unsigned w = surface_width(surface), h = surface_height(surface);
     if (w < 320 || h < 200 || w > 8192 || h > 8192) {
+        s->dirty = false;
         return;
     }
     unsigned stride = (w * 4 + 255) & ~255u;
@@ -424,6 +516,8 @@ static void vim_refresh_work(DisplayChangeListener *dcl)
     s->refreshing = true;
     vim_refresh_work_inner(dcl);
     s->refreshing = false;
+    vim_apply_refresh_interval(s, vim_target_refresh_ns(s,
+        qemu_clock_get_ns(QEMU_CLOCK_REALTIME)));
 }
 
 static void vim_refresh(DisplayChangeListener *dcl)
@@ -512,6 +606,7 @@ bool vim_display_set_metal_scanout(QemuConsole *con,
     s->metal_w = w;
     s->metal_h = h;
     s->dirty = true;
+    vim_note_activity(s);
     vim_kick(s);
     return true;
 }
@@ -524,6 +619,7 @@ static void vim_gl_scanout_disable(DisplayChangeListener *dcl)
     s->gl_tex_id = 0;
 #endif
     s->dirty = true;
+    vim_note_activity(s);
     vim_kick(s);
 }
 
@@ -563,6 +659,7 @@ static void vim_gl_scanout_texture(DisplayChangeListener *dcl,
     (void)h;
 #endif
     s->dirty = true;
+    vim_note_activity(s);
     vim_kick(s);
 }
 
@@ -575,6 +672,7 @@ static void vim_gl_update(DisplayChangeListener *dcl,
     (void)w;
     (void)h;
     s->dirty = true;
+    vim_note_activity(s);
     vim_kick(s);
 }
 
@@ -671,6 +769,8 @@ void vim_display_init(void)
     VIMDisplay *s = g_new0(VIMDisplay, 1);
     s->timing = g_strcmp0(getenv("VIM_DISPLAY_TIMING"), "1") == 0;
     s->event_driven = g_strcmp0(getenv("VIM_DISPLAY_EVENT_DRIVEN"), "1") == 0;
+    s->idle_throttle = g_strcmp0(getenv("VIM_DISPLAY_IDLE_THROTTLE"), "0") != 0;
+    s->last_activity_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     if (s->event_driven) {
         s->event_bh = qemu_bh_new(vim_event_refresh, s);
     }
@@ -719,6 +819,7 @@ void vim_display_init(void)
     uint64_t interval_ns = 0;
     if (refresh_ns_env && !qemu_strtou64(refresh_ns_env, NULL, 10, &interval_ns) &&
         interval_ns >= 4000000ULL && interval_ns <= 50000000ULL) {
+        s->active_interval_ns = interval_ns;
         s->dcl.update_interval_ns = interval_ns;
         s->dcl.update_interval = MAX(1ULL, (interval_ns + SCALE_MS / 2) / SCALE_MS);
     } else {
@@ -726,7 +827,11 @@ void vim_display_init(void)
         unsigned interval;
         if (refresh && !qemu_strtoui(refresh, NULL, 10, &interval) &&
             interval >= 5 && interval <= 1000) {
+            s->active_interval_ns = (uint64_t)interval * SCALE_MS;
             s->dcl.update_interval = interval;
+            s->dcl.update_interval_ns = s->active_interval_ns;
+        } else {
+            s->active_interval_ns = (uint64_t)GUI_REFRESH_INTERVAL_DEFAULT * SCALE_MS;
         }
     }
     const char *init_refresh_mhz_env = getenv("VIM_DISPLAY_INITIAL_REFRESH_MHZ");

@@ -4,6 +4,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Shared PVG frame consumer. Caller retains frame ownership until completion.
 @interface VIMMetalView : NSView
 @property(nonatomic, copy, nullable) void (^inputHandler)(NSArray<NSDictionary *> *events);
+/// Invoked on the main thread when window occlusion/miniaturization/visibility changes.
+@property(nonatomic, copy, nullable) void (^windowVisibilityChanged)(BOOL visible);
+- (void)updateWindowVisibility;
 /// Explicit diagnostic only; the session reports the normal QMP input reply.
 @property(nonatomic, copy, nullable) void (^diagnosticInputObserver)(CFTimeInterval queued, NSError * _Nullable error);
 @property(nonatomic) BOOL displaySleeping;

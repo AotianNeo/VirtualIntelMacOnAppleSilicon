@@ -482,6 +482,9 @@ static int helper_main(int argc, char **argv)
                             display.modeList = @[new_mode];
                             [new_mode release];
                         });
+                    } else if (message.operation == APPLE_GFX_APP_WINDOW_VISIBILITY &&
+                               !message.sequence && message.width <= 1 && !message.height) {
+                        /* Software/virgl occlusion hint; PVG handles presentation pacing itself. */
                     } else { _exit(48); }
                 }
                 _exit(50);
