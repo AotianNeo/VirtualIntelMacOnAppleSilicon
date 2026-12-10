@@ -1483,17 +1483,30 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
                 [self sendStateSyncOnQueue];
             }
         } else if (ch.lastWasRes && ![replyStr hasPrefix:@"OK"]) {
-            CGSize cur = self.guestScreenSize;
-            if (_pendingResRestore && !_pendingResActive &&
-                _pendingResRestoreW > 0 && _pendingResRestoreH > 0 &&
-                ((uint32_t)cur.width != _pendingResRestoreW ||
-                 (uint32_t)cur.height != _pendingResRestoreH)) {
-                _pendingResW = _pendingResRestoreW;
-                _pendingResH = _pendingResRestoreH;
+            if (!_resServerApp.length &&
+                [ch.app isEqualToString:@"toolbox"] &&
+                _lastSentResW > 0 && _lastSentResH > 0 &&
+                [self findTCLOChannelForAppOnQueue:@"toolbox-dnd"]) {
+                /* Legacy Windows XP VMware Tools runs resolutionSet inside
+                 * vmusr (toolbox-dnd) and may not advertise resolution_server. */
+                _resServerApp = @"toolbox-dnd";
+                _pendingResW = _lastSentResW;
+                _pendingResH = _lastSentResH;
                 _pendingResActive = YES;
-                _pendingResFallback = NO;
+                _pendingResFallback = YES;
+            } else {
+                CGSize cur = self.guestScreenSize;
+                if (_pendingResRestore && !_pendingResActive &&
+                    _pendingResRestoreW > 0 && _pendingResRestoreH > 0 &&
+                    ((uint32_t)cur.width != _pendingResRestoreW ||
+                     (uint32_t)cur.height != _pendingResRestoreH)) {
+                    _pendingResW = _pendingResRestoreW;
+                    _pendingResH = _pendingResRestoreH;
+                    _pendingResActive = YES;
+                    _pendingResFallback = NO;
+                }
+                _pendingResRestore = NO;
             }
-            _pendingResRestore = NO;
         }
         ch.lastWasTopo = NO;
         ch.lastWasRes = NO;

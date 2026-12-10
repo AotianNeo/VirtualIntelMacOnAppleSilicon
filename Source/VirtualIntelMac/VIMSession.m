@@ -1296,16 +1296,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSMutableArray *baseArguments=nil;
     NSString *windowsQGACleanupSocket=nil;
     if(windowsGuest) {
+        BOOL isWinXP=VIMIsXPWindowsGuest(self.machine.guest);
         BOOL isWin2022=[self.machine.guest isEqual:@"win2022"];
         BOOL isWin7=[self.machine.guest isEqual:@"win7"];
         BOOL uefiWindows=VIMIsUEFIWindowsGuest(self.machine.guest)||[config[@"FirmwareSource"] isEqual:@"ovmf"]||[config[@"FirmwareSource"] isEqual:@"uefi"];
         NSString *diskFormat=[config[@"DiskFormat"] isEqual:@"raw"]?@"raw":@"qcow2";
         if(!config[@"DiskFormat"]&&[[config[@"Disk"] pathExtension].lowercaseString isEqual:@"raw"])diskFormat=@"raw";
         NSString *diskBus=config[@"DiskBus"];
-        BOOL useAHCI=[diskBus isEqual:@"ahci"];
-        BOOL useVirtioBlk=!useAHCI&&(isWin2022||[diskBus isEqual:@"virtio"]||[diskBus isEqual:@"virtio-blk"]||!diskBus.length);
+        BOOL useIDE=isWinXP||[diskBus isEqual:@"ide"];
+        BOOL useAHCI=!useIDE&&[diskBus isEqual:@"ahci"];
+        BOOL useVirtioBlk=!useIDE&&!useAHCI&&(isWin2022||[diskBus isEqual:@"virtio"]||[diskBus isEqual:@"virtio-blk"]||!diskBus.length);
         NSString *gpuPref=NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"]?:config[@"WindowsGPU"];
         BOOL stdVGA=[gpuPref isEqual:@"vga"];
+        NSString *winMemory=isWinXP?[NSString stringWithFormat:@"%lu",(unsigned long)MAX((NSUInteger)512,MIN((NSUInteger)memory.integerValue,(NSUInteger)3072))]:memory;
         uint32_t initialRefreshMHz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
         self.lastRequestedRefreshMHz=initialRefreshMHz;
         self.displayView.asynchronousDrawableAcquisition=YES;
@@ -1317,21 +1320,29 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         baseArguments=[NSMutableArray arrayWithArray:@[
             @"-name",VIMOptionPath(self.machine.name),
             @"-L",bios,
-            @"-machine",uefiWindows?@"q35,hpet=off,vmport=on":@"pc,hpet=on,vmport=on",
+            @"-machine",(uefiWindows?@"q35,hpet=off,vmport=on":(isWinXP?@"pc,hpet=off,vmport=on":@"pc,hpet=on,vmport=on")),
             @"-accel",(appleSilicon||emulation)?@"tcg,tb-size=2048,thread=multi":@"hvf",
             @"-cpu",cpu,
             @"-smp",[NSString stringWithFormat:@"%lu,sockets=1,cores=%lu,threads=1",(unsigned long)effectiveCPU,(unsigned long)effectiveCPU],
-            @"-m",memory,
+            @"-m",winMemory,
             @"-rtc",@"base=localtime",
             @"-nodefaults",
             @"-vga",stdVGA?@"std":@"none",
-            @"-display",@"none",
-            @"-device",@"qemu-xhci,id=xhci",
-            @"-device",@"usb-kbd,id=keyboard,bus=xhci.0",
-            @"-device",@"usb-tablet,id=tablet,bus=xhci.0"]];
+            @"-display",@"none"]];
+        if(isWinXP) {
+            [baseArguments addObjectsFromArray:@[
+                @"-global",@"apic-common.vapic=off",
+                @"-device",@"piix3-usb-uhci,id=uhci",
+                @"-device",@"usb-tablet,id=tablet,bus=uhci.0"]];
+        } else {
+            [baseArguments addObjectsFromArray:@[
+                @"-device",@"qemu-xhci,id=xhci",
+                @"-device",@"usb-kbd,id=keyboard,bus=xhci.0",
+                @"-device",@"usb-tablet,id=tablet,bus=xhci.0"]];
+        }
         if(!stdVGA) {
             [baseArguments addObjectsFromArray:@[
-                @"-device",@"vmware-svga,vgpu=11,vgamem_mb=256"]];
+                @"-device",isWinXP?@"vmware-svga,vgpu=9,vgamem_mb=64":@"vmware-svga,vgpu=11,vgamem_mb=256"]];
         }
         if(windowsGuest) {
             [baseArguments addObjectsFromArray:@[
@@ -1356,7 +1367,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [baseArguments addObjectsFromArray:@[
                 @"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,readonly=on,file=%@",VIMOptionPath(foundOVMF)]]];
         }
-        if(useVirtioBlk) {
+        if(useIDE) {
+            NSString *driveOpt=[diskFormat isEqual:@"raw"]?
+                [NSString stringWithFormat:@"id=system,if=none,format=raw,cache=writeback,file=%@",path(@"Disk")]:
+                [NSString stringWithFormat:@"id=system,if=none,format=qcow2,l2-cache-size=16M,refcount-cache-size=4M,discard=unmap,detect-zeroes=unmap,file=%@",path(@"Disk")];
+            [baseArguments addObjectsFromArray:@[
+                @"-drive",driveOpt,
+                @"-device",@"ide-hd,id=system-disk,bus=ide.0,unit=0,drive=system,bootindex=0"]];
+        } else if(useVirtioBlk) {
             NSString *driveOpt=[diskFormat isEqual:@"raw"]?
                 [NSString stringWithFormat:@"id=system,if=none,format=raw,cache=writeback,file=%@",path(@"Disk")]:
                 [NSString stringWithFormat:@"id=system,if=none,format=qcow2,l2-cache-size=16M,refcount-cache-size=4M,discard=unmap,detect-zeroes=unmap,file=%@",path(@"Disk")];
@@ -1374,16 +1392,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 @"-drive",driveOpt,
                 @"-device",@"ide-hd,id=system-disk,bus=ahci0.0,drive=system,bootindex=0,rotation_rate=1"]];
         }
-        NSString *qgaPath=isWin2022?@"/tmp/qga-win2022-appkit.sock":(isWin7?@"/tmp/qga-win7-appkit.sock":[self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"]);
-        struct stat qgaStat;
-        if(lstat(qgaPath.fileSystemRepresentation,&qgaStat)==0&&qgaStat.st_uid==getuid()&&S_ISSOCK(qgaStat.st_mode))
-            unlink(qgaPath.fileSystemRepresentation);
-        windowsQGACleanupSocket=qgaPath;
+        if(!isWinXP) {
+            NSString *qgaPath=isWin2022?@"/tmp/qga-win2022-appkit.sock":(isWin7?@"/tmp/qga-win7-appkit.sock":[self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"]);
+            struct stat qgaStat;
+            if(lstat(qgaPath.fileSystemRepresentation,&qgaStat)==0&&qgaStat.st_uid==getuid()&&S_ISSOCK(qgaStat.st_mode))
+                unlink(qgaPath.fileSystemRepresentation);
+            windowsQGACleanupSocket=qgaPath;
+            [baseArguments addObjectsFromArray:@[
+                @"-device",@"virtio-rng-pci",
+                @"-device",@"virtio-serial-pci,id=guestserial",
+                @"-chardev",[NSString stringWithFormat:@"socket,id=qga0,path=%@,server=on,wait=off",VIMOptionPath(qgaPath)],
+                @"-device",@"virtserialport,bus=guestserial.0,chardev=qga0,name=org.qemu.guest_agent.0"]];
+        }
         [baseArguments addObjectsFromArray:@[
-            @"-device",@"virtio-rng-pci",
-            @"-device",@"virtio-serial-pci,id=guestserial",
-            @"-chardev",[NSString stringWithFormat:@"socket,id=qga0,path=%@,server=on,wait=off",VIMOptionPath(qgaPath)],
-            @"-device",@"virtserialport,bus=guestserial.0,chardev=qga0,name=org.qemu.guest_agent.0",
             @"-device",[NSString stringWithFormat:@"%@,id=ethernet,netdev=net0,mac=%@",
                 VIMNetworkDeviceModel(self.machine.guest,config),mac],
             @"-netdev",network,
@@ -1394,11 +1415,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(!config[@"AudioEnabled"]||[config[@"AudioEnabled"] boolValue]) {
             [baseArguments addObjectsFromArray:@[
                 @"-audiodev",@"coreaudio,id=audio0,out.buffer-length=46440,out.buffer-count=8"]];
-            NSString *hdaAudio=@"hda-output,bus=hda.0,audiodev=audio0";
-            if(uefiWindows)
-                [baseArguments addObjectsFromArray:@[@"-device",@"ich9-intel-hda,id=hda,msi=on",@"-device",hdaAudio]];
-            else
-                [baseArguments addObjectsFromArray:@[@"-device",@"intel-hda,id=hda,msi=auto",@"-device",hdaAudio]];
+            if(isWinXP) {
+                [baseArguments addObjectsFromArray:@[@"-device",@"AC97,id=sound0,audiodev=audio0"]];
+            } else {
+                NSString *hdaAudio=@"hda-output,bus=hda.0,audiodev=audio0";
+                if(uefiWindows)
+                    [baseArguments addObjectsFromArray:@[@"-device",@"ich9-intel-hda,id=hda,msi=on",@"-device",hdaAudio]];
+                else
+                    [baseArguments addObjectsFromArray:@[@"-device",@"intel-hda,id=hda,msi=auto",@"-device",hdaAudio]];
+            }
         }
         if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])[baseArguments addObject:@"-S"];
         NSString *optical=config[@"OpticalMedia"];
@@ -3752,6 +3777,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
         }];
 }
+static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
+    NSArray<NSString *> *candidates=@[
+        [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/GuestTools/VMware-Tools-XP-winPreVista.iso"],
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads/VMware-Tools-XP-winPreVista.iso"]
+    ];
+    NSFileManager *fm=NSFileManager.defaultManager;
+    for(NSString *cand in candidates) {
+        BOOL isDir=NO;
+        if(cand.length&&[fm fileExistsAtPath:cand isDirectory:&isDir]&&!isDir)
+            return cand.stringByResolvingSymlinksInPath;
+    }
+    return nil;
+}
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if(item.action==@selector(startAgain:)){item.state=self.task.running?NSControlStateValueOn:NSControlStateValueOff;return !self.task.running;}
     if(item.action==@selector(resetMachine:))return self.task.running&&!self.forceResetRequested;
@@ -3762,6 +3800,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(item.action==@selector(toggleUSBDevice:))return self.task.running&&self.shutdownButton.enabled;
     if(item.action==@selector(copyGuestIPAddress:))return self.task.running&&self.networkLinkConnected&&[self.guestIPAddresses containsObject:item.representedObject];
     if(item.action==@selector(ejectOpticalMedia:))return !self.mediaChangePending&&[self.class imageRecordForMachine:self.machine slot:[item.representedObject unsignedIntegerValue]]!=nil;
+    if(item.action==@selector(insertXPWindowsVMwareToolsISO:))return !self.mediaChangePending&&VIMWindowsXPVMwareToolsISOPath()!=nil;
     if(item.action==@selector(sendMenuShortcut:))return self.task.running&&!self.preparing;
     if(item.action==@selector(changeRetinaMode:)) {
         item.state=[self.displayMode isEqual:@[@"space",@"retina",@"scaled"][item.tag]]?NSControlStateValueOn:NSControlStateValueOff;
@@ -3834,6 +3873,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 NSMenuItem *item=[self addDeviceItem:[NSString stringWithFormat:VIMLocalized(@"ui.disconnect.named", @"Disconnect “%@”"),path.lastPathComponent] action:@selector(ejectOpticalMedia:) toMenu:menu];
                 item.representedObject=slot;item.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];
             }
+        }
+        if(VIMIsXPWindowsGuest(self.machine.guest)) {
+            NSString *toolsISO=VIMWindowsXPVMwareToolsISOPath();
+            NSString *currentSlot0=[VIMSession connectedOpticalMediaForMachine:self.machine];
+            BOOL toolsInserted=toolsISO.length&&currentSlot0.length&&
+                [currentSlot0.stringByResolvingSymlinksInPath isEqual:toolsISO.stringByResolvingSymlinksInPath];
+            [menu addItem:NSMenuItem.separatorItem];
+            NSMenuItem *toolsItem=[self addDeviceItem:@"Insert Windows XP VMware Tools ISO" action:@selector(insertXPWindowsVMwareToolsISO:) toMenu:menu];
+            toolsItem.image=[NSImage imageWithSystemSymbolName:@"wrench.and.screwdriver" accessibilityDescription:nil];
+            toolsItem.state=toolsInserted?NSControlStateValueOn:NSControlStateValueOff;
         }
         if(images.count<VIMImageSlotCount){[menu addItem:NSMenuItem.separatorItem];[self addDeviceItem:VIMLocalized(@"settings.connect-image", @"Connect Image…") action:@selector(chooseOpticalMedia:) toMenu:menu];}
         [menu addItem:NSMenuItem.separatorItem];[self addDeviceItem:VIMLocalized(@"library.configure", @"Configure…") action:@selector(showOpticalSettings:) toMenu:menu];return;
@@ -4702,6 +4751,31 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (void)chooseOpticalMedia:(id)sender {[VIMSession chooseOpticalMediaForMachine:self.machine window:self.window];}
 - (void)ejectOpticalMedia:(NSMenuItem *)sender {[VIMSession ejectImageForMachine:self.machine slot:[sender.representedObject unsignedIntegerValue] window:self.window];}
+- (void)insertXPWindowsVMwareToolsISO:(id)sender {
+    NSString *toolsISO=VIMWindowsXPVMwareToolsISOPath();
+    if(!toolsISO.length) {
+        VIMPresentError(VIMSessionError(@"Windows XP VMware Tools ISO (VMware-Tools-XP-winPreVista.iso) was not found in the application runtime or ~/Downloads."),self.window);
+        return;
+    }
+    NSString *current=[VIMSession connectedOpticalMediaForMachine:self.machine];
+    if(current.length&&[current.stringByResolvingSymlinksInPath isEqual:toolsISO])return;
+    __weak VIMSession *weakSelf=self;
+    void (^attachTools)(void)=^{
+        VIMSession *session=weakSelf;if(!session)return;
+        [VIMSession insertOpticalMedia:toolsISO machine:session.machine completion:^(NSError *error){
+            if(error)VIMPresentError(error,session.window);
+        }];
+    };
+    if(current.length) {
+        [VIMSession insertOpticalMedia:@"" machine:self.machine completion:^(NSError *ejectError){
+            VIMSession *session=weakSelf;if(!session)return;
+            if(ejectError){VIMPresentError(ejectError,session.window);return;}
+            attachTools();
+        }];
+    } else {
+        attachTools();
+    }
+}
 - (void)showSoundSettings:(id)sender {[VIMMachineSettings showForMachine:self.machine section:@"Hardware" category:@"Sound" window:self.window];}
 - (void)showMicrophoneSettings:(id)sender {[VIMMachineSettings requestMicrophoneAccessFromWindow:self.window];}
 - (void)showSharingSettings:(id)sender {[VIMMachineSettings showForMachine:self.machine section:@"Sharing" category:@"File Sharing" window:self.window];}

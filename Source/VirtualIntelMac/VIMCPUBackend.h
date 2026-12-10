@@ -17,6 +17,7 @@ static inline NSString *VIMX87Mode(NSDictionary *configuration) {
 // (with Q35 placing 2 GiB below 4 GiB, ramBytes <= 30 GiB = 30720 MiB).
 static const NSUInteger VIMHybridMaximumVCPUs=8;
 static const NSUInteger VIMHybridMaximumMemoryMiB=30*1024;
+static const NSUInteger VIMXPMaximumMemoryMiB=3072;
 static inline NSUInteger VIMMaximumProcessorCount(NSDictionary *configuration,BOOL appleSilicon) {
     NSUInteger host=MAX((NSUInteger)1,NSProcessInfo.processInfo.processorCount);
     NSUInteger cap=(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))?VIMHybridMaximumVCPUs:64;
@@ -24,9 +25,10 @@ static inline NSUInteger VIMMaximumProcessorCount(NSDictionary *configuration,BO
 }
 static inline NSUInteger VIMMaximumMemoryMiB(NSDictionary *configuration,BOOL appleSilicon) {
     NSUInteger hostMiB=(NSUInteger)MAX(1024ULL,NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL));
-    if(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))
-        return MIN(VIMHybridMaximumMemoryMiB,hostMiB);
-    return MIN((NSUInteger)(1024ULL*1024ULL),hostMiB);
+    NSUInteger cap=(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))?
+        MIN(VIMHybridMaximumMemoryMiB,hostMiB):MIN((NSUInteger)(1024ULL*1024ULL),hostMiB);
+    if([configuration[@"Guest"] isEqual:@"winxp"])return MIN(VIMXPMaximumMemoryMiB,cap);
+    return cap;
 }
 
 // Runtime-only regression comparisons stay in the normally signed app, with

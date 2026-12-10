@@ -383,6 +383,18 @@ def find_ovmf(source, explicit):
     raise RuntimeError('OVMF_CODE.fd not found; supply --ovmf PATH')
 
 
+def find_xp_vmware_tools_iso(explicit):
+    candidates = [
+        explicit,
+        Path(os.environ['VIM_XP_VMWARE_TOOLS_ISO']) if os.environ.get('VIM_XP_VMWARE_TOOLS_ISO') else None,
+        Path.home() / 'Downloads/VMware-Tools-XP-winPreVista.iso',
+    ]
+    for cand in candidates:
+        if cand and cand.is_file():
+            return cand.resolve()
+    return None
+
+
 def stage_and_sign_bundle(
     *,
     built_app,
@@ -395,6 +407,7 @@ def stage_and_sign_bundle(
     entitlements,
     identity,
     auto_open_vm=None,
+    xp_tools_iso=None,
 ):
     output_app.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='vim-win-appkit-', dir=str(output_app.parent)) as tmp_dir:
@@ -422,6 +435,13 @@ def stage_and_sign_bundle(
 
         # 3. Bundle aero-runtime (DXVK / MoltenVK / ICD JSON).
         aero_dylibs = bundle_aero_runtime(aero_src, runtime / 'aero-runtime')
+
+        # 3b. Optionally bundle Windows XP VMware Tools ISO if present on build host.
+        if xp_tools_iso and xp_tools_iso.is_file():
+            guest_tools_dir = runtime / 'GuestTools'
+            guest_tools_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(xp_tools_iso, guest_tools_dir / 'VMware-Tools-XP-winPreVista.iso')
+            print(f'Bundled Windows XP VMware Tools ISO: {xp_tools_iso}', flush=True)
 
         # 4. Inject VIMAutoOpenMachine if requested.
         if auto_open_vm:
@@ -461,6 +481,7 @@ def main():
     parser.add_argument('--qemu', type=Path, default=source / 'vendor/qemu')
     parser.add_argument('--aero-runtime', type=Path, default=Path('/Users/admin/.gemini/antigravity/scratch/aero-runtime'))
     parser.add_argument('--ovmf', type=Path, default=None)
+    parser.add_argument('--xp-vmware-tools-iso', type=Path, default=None)
     parser.add_argument('--entitlements', type=Path, default=None)
     parser.add_argument('--build-root', type=Path, default=source / 'Build')
     parser.add_argument('--engine-output', type=Path, default=None)
@@ -489,6 +510,7 @@ def main():
 
     entitlements = find_entitlements(source, qemu_src, args.entitlements)
     ovmf_code = find_ovmf(source, args.ovmf)
+    xp_tools_iso = find_xp_vmware_tools_iso(args.xp_vmware_tools_iso)
 
     engine_package = build_hybrid_engine(source, engine_output, skip=args.skip_hvdbt)
     q_bin, q_img = configure_and_build_qemu(
@@ -507,6 +529,7 @@ def main():
         entitlements=entitlements,
         identity=args.codesign_identity,
         auto_open_vm=args.auto_open_vm,
+        xp_tools_iso=xp_tools_iso,
     )
     print(f'Built and signed Windows AppKit bundle: {output_app}', flush=True)
 

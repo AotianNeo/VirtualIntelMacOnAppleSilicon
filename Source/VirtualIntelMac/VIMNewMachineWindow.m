@@ -168,6 +168,9 @@ static void AddAssistantView(NSView *parent,NSView *view) {
     view.translatesAutoresizingMaskIntoConstraints=NO;[parent addSubview:view];
 }
 static NSArray<NSColor *> *VIMWindowsPaletteForGuest(NSString *guest) {
+    if([guest isEqual:@"winxp"])
+        return @[[NSColor colorWithSRGBRed:0.15 green:0.54 blue:0.92 alpha:1],
+                 [NSColor colorWithSRGBRed:0.20 green:0.56 blue:0.24 alpha:1]];
     if([guest isEqual:@"win7"])
         return @[[NSColor colorWithSRGBRed:0.08 green:0.56 blue:0.89 alpha:1],
                  [NSColor colorWithSRGBRed:0.04 green:0.28 blue:0.62 alpha:1]];
@@ -232,7 +235,7 @@ static NSImage *VIMGuestWallpaperImage(NSString *guest) {
     if(!VIMIsWindowsGuest(guest))return nil;
     NSArray<NSColor *> *colors=VIMWindowsPaletteForGuest(guest);
     NSString *title=VIMSystemTitleForGuest(guest)?:@"Windows";
-    NSString *subtitle=VIMIsUEFIWindowsGuest(guest)?@"UEFI (OVMF) · VMware SVGA3D · VMware Tools":@"BIOS (SeaBIOS) · Aero Glass · VMware Tools";
+    NSString *subtitle=VIMIsUEFIWindowsGuest(guest)?@"UEFI (OVMF) · VMware SVGA3D · VMware Tools":(VIMIsXPWindowsGuest(guest)?@"BIOS (SeaBIOS) · PIIX3 IDE · VMware Tools":@"BIOS (SeaBIOS) · Aero Glass · VMware Tools");
     return [NSImage imageWithSize:NSMakeSize(520,380) flipped:NO drawingHandler:^BOOL(NSRect rect){
         NSGradient *bg=[[NSGradient alloc] initWithStartingColor:colors[0] endingColor:colors[1]];
         [bg drawInRect:rect angle:-55];
@@ -1013,8 +1016,8 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     link(@"Windows 10 Disk Image (ISO)",@"https://www.microsoft.com/software-download/windows10ISO");
     link(@"Windows Server 2022 Evaluation ISO",@"https://www.microsoft.com/en-us/evalcenter/download-windows-server-2022");
     plain(@"\n");
-    heading(@"Windows 7 & Windows Vista");
-    plain(@"Microsoft no longer hosts direct Windows 7/Vista ISO downloads. Select your local retail or MSDN x64 ISO using “Choose Windows ISO…”.");
+    heading(@"Windows XP, Vista & Windows 7");
+    plain(@"Microsoft no longer hosts direct Windows XP/Vista/7 ISO downloads. Select your local retail or MSDN x86/x64 ISO using “Choose Windows ISO…”.");
     CGFloat width=390;
     VIMRecommendationParagraph *body=[[VIMRecommendationParagraph alloc] initWithFrame:NSMakeRect(18,16,width,220)];
     body.editable=NO;body.selectable=NO;body.drawsBackground=NO;body.textContainerInset=NSZeroSize;body.textContainer.lineFragmentPadding=0;
@@ -1247,14 +1250,24 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     self.createButton.title=resuming?VIMLocalized(@"creation.resume-setup", @"Resume Setup"):VIMLocalized(@"ui.create", @"Create");
     if(resuming)return;
     BOOL isWindows=VIMIsWindowsGuest(guest);
-    self.nameField.stringValue=isWindows?VIMSystemTitleForGuest(guest):CreationNames()[index];
-    self.cpuField.doubleValue=MIN(4,self.cpuSlider.maxValue);
-    self.cpuSlider.doubleValue=self.cpuField.doubleValue;
+    BOOL isXP=VIMIsXPWindowsGuest(guest);
+#if defined(__arm64__)
+    BOOL appleSilicon=YES;
+#else
+    BOOL appleSilicon=NO;
+#endif
     NSUInteger hostGiB=NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024*1024);
-    double recommendedMem=(VIMIsUEFIWindowsGuest(guest)&&hostGiB>=16)?8:4;
+    NSUInteger maxNewMemoryGiB=MAX((NSUInteger)1,MIN(VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon)/1024,hostGiB>1?hostGiB-1:1));
+    self.memorySlider.maxValue=maxNewMemoryGiB;
+    self.memorySlider.numberOfTickMarks=maxNewMemoryGiB<=64?(NSInteger)maxNewMemoryGiB:0;
+    self.memorySlider.allowsTickMarkValuesOnly=maxNewMemoryGiB<=64;
+    self.nameField.stringValue=isWindows?VIMSystemTitleForGuest(guest):CreationNames()[index];
+    self.cpuField.doubleValue=MIN(isXP?2:4,self.cpuSlider.maxValue);
+    self.cpuSlider.doubleValue=self.cpuField.doubleValue;
+    double recommendedMem=isXP?2:((VIMIsUEFIWindowsGuest(guest)&&hostGiB>=16)?8:4);
     self.memoryField.doubleValue=MIN(recommendedMem,self.memorySlider.maxValue);
     self.memorySlider.doubleValue=self.memoryField.doubleValue;
-    self.diskCustomized=NO;self.diskField.integerValue=isWindows?64:DefaultDiskGiB(VIMLibraryLocation.currentURL);
+    self.diskCustomized=NO;self.diskField.integerValue=isXP?32:(isWindows?64:DefaultDiskGiB(VIMLibraryLocation.currentURL));
     self.downloadSecurityUpdates.state=self.installer?NSControlStateValueOff:NSControlStateValueOn;
     for(NSSwitch *control in @[self.automaticSwitch,self.automaticSharing,self.automaticRemoteLogin,self.automaticLogin])
         control.state=NSControlStateValueOn;
@@ -1273,6 +1286,20 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
     BOOL isWindows=VIMIsWindowsGuest(guest);
     BOOL classic=[VIMAutomaticSetup supportsGuest:guest];
+#if defined(__arm64__)
+    BOOL appleSilicon=YES;
+#else
+    BOOL appleSilicon=NO;
+#endif
+    NSUInteger hostGiB=NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024*1024);
+    NSUInteger maxNewMemoryGiB=MAX((NSUInteger)1,MIN(VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon)/1024,hostGiB>1?hostGiB-1:1));
+    self.memorySlider.maxValue=maxNewMemoryGiB;
+    self.memorySlider.numberOfTickMarks=maxNewMemoryGiB<=64?(NSInteger)maxNewMemoryGiB:0;
+    self.memorySlider.allowsTickMarkValuesOnly=maxNewMemoryGiB<=64;
+    if(self.memoryField.integerValue>(NSInteger)maxNewMemoryGiB) {
+        self.memoryField.integerValue=(NSInteger)maxNewMemoryGiB;
+        self.memorySlider.doubleValue=(double)maxNewMemoryGiB;
+    }
     self.advancedButton.hidden=NO;
     if(isWindows) {
         self.advancedButton.title=self.installer?@"Change ISO…":@"Choose Windows ISO…";
@@ -1292,7 +1319,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         if(constraint.firstAttribute==NSLayoutAttributeHeight&&constraint.secondItem==nil)constraint.constant=classic?40:(isWindows?52:64);
     self.configurationArtwork.wallpaper=VIMGuestWallpaperImage(guest);
     self.configurationIcon.image=VIMGuestIconImage(guest);self.configurationArtwork.needsDisplay=YES;
-    if(!self.nameField.stringValue.length||[CreationNames() containsObject:self.nameField.stringValue]||[@[@"Windows 7",@"Windows 10",@"Windows 11",@"Windows Server 2022",@"Windows Vista",@"macOS Mojave",@"macOS Catalina",@"macOS Big Sur"] containsObject:self.nameField.stringValue])
+    if(!self.nameField.stringValue.length||[CreationNames() containsObject:self.nameField.stringValue]||[@[@"Windows XP",@"Windows 7",@"Windows 10",@"Windows 11",@"Windows Server 2022",@"Windows Vista",@"macOS Mojave",@"macOS Catalina",@"macOS Big Sur"] containsObject:self.nameField.stringValue])
         self.nameField.stringValue=isWindows?VIMSystemTitleForGuest(guest):CreationNames()[self.system.indexOfSelectedItem];
 }
 - (void)chooseISOForConfiguration:(id)sender {

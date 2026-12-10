@@ -383,11 +383,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 #endif
         NSUInteger maxCores=VIMMaximumProcessorCount(c,appleSilicon);
         NSUInteger maxMemoryMiB=VIMMaximumMemoryMiB(c,appleSilicon);
+        BOOL isXP=VIMIsXPWindowsGuest(c[@"Guest"]);
+        NSUInteger recCores=MIN((NSUInteger)(isXP?2:4),maxCores);
         NSPopUpButton *cpu=[NSPopUpButton new];cpu.identifier=@"CPUCount";cpu.target=self;cpu.action=@selector(processorsChanged:);
-        for(NSUInteger i=1;i<=maxCores;i++)[cpu addItemWithTitle:[NSString stringWithFormat:@"%lu%@",(unsigned long)i,i==MIN((NSUInteger)4,maxCores)?VIMLocalized(@"ui.recommended", @" (Recommended)"):@""]];
+        for(NSUInteger i=1;i<=maxCores;i++)[cpu addItemWithTitle:[NSString stringWithFormat:@"%lu%@",(unsigned long)i,i==recCores?VIMLocalized(@"ui.recommended", @" (Recommended)"):@""]];
         [cpu selectItemAtIndex:MIN((NSInteger)maxCores-1,MAX(0,[c[@"CPUCount"] integerValue]-1))];[cpu.widthAnchor constraintEqualToConstant:170].active=YES;self.fields[@"CPUCount"]=cpu;
         NSTextField *memory=[self field:@"MemoryMiB" value:[c[@"MemoryMiB"] stringValue]];self.memoryValue=memory;
-        NSStepper *stepper=[NSStepper new];stepper.minValue=1024;stepper.maxValue=maxMemoryMiB;stepper.increment=1024;stepper.doubleValue=MIN(memory.doubleValue,(double)maxMemoryMiB);stepper.target=self;stepper.action=@selector(memoryStepped:);
+        NSStepper *stepper=[NSStepper new];stepper.minValue=isXP?512:1024;stepper.maxValue=maxMemoryMiB;stepper.increment=isXP?512:1024;stepper.doubleValue=MIN(memory.doubleValue,(double)maxMemoryMiB);stepper.target=self;stepper.action=@selector(memoryStepped:);
         NSStackView *memoryRow=[NSStackView stackViewWithViews:@[memory,[NSTextField labelWithString:@"MB"],stepper]];memoryRow.spacing=4;
         double maxGiB=MAX(1,maxMemoryMiB/1024);
         self.memorySlider=[NSSlider sliderWithValue:MIN(memory.doubleValue/1024,maxGiB) minValue:1 maxValue:maxGiB target:self action:@selector(memorySlid:)];
@@ -1130,7 +1132,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 #endif
     NSUInteger maxCores=VIMMaximumProcessorCount(self.machine.editableConfiguration,appleSilicon);
     NSUInteger maxMemoryMiB=VIMMaximumMemoryMiB(self.machine.editableConfiguration,appleSilicon);
-    if(![scanner scanLongLong:&value]||!scanner.isAtEnd||value<(port||megabytes?1024:1)||value>(port?65535:(megabytes?(long long)maxMemoryMiB:([key isEqual:@"CPUCount"]?(long long)maxCores:1024)))) {
+    long long minMemoryMiB=VIMIsXPWindowsGuest(self.machine.guest)?512:1024;
+    if(![scanner scanLongLong:&value]||!scanner.isAtEnd||value<(port?1024:(megabytes?minMemoryMiB:1))||value>(port?65535:(megabytes?(long long)maxMemoryMiB:([key isEqual:@"CPUCount"]?(long long)maxCores:1024)))) {
         self.feedback.stringValue=port?VIMLocalized(@"settings.enter-a-local-port-from-1024-65535", @"Enter a local port from 1024–65535."):[NSString stringWithFormat:VIMLocalized(@"settings.use-up-to-lu-processors-or-llu-mb-of-memory", @"Use up to %lu processors or %llu MB of memory."),(unsigned long)maxCores,(unsigned long long)maxMemoryMiB];self.invalidField=YES;return;
     }
     if([key isEqual:@"MemoryGiB"]){key=@"MemoryMiB";value*=1024;}
@@ -1232,8 +1235,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSMutableDictionary *update=[NSMutableDictionary dictionaryWithObject:backend forKey:@"CPUBackend"];
     if([backend isEqual:@"hybrid"]) {
         NSDictionary *c=self.machine.editableConfiguration;
-        NSUInteger maxCores=VIMMaximumProcessorCount(update,YES);
-        NSUInteger maxMemoryMiB=VIMMaximumMemoryMiB(update,YES);
+        NSMutableDictionary *merged=[c mutableCopy]?:[NSMutableDictionary dictionary];
+        merged[@"CPUBackend"]=backend;
+        NSUInteger maxCores=VIMMaximumProcessorCount(merged,YES);
+        NSUInteger maxMemoryMiB=VIMMaximumMemoryMiB(merged,YES);
         if([c[@"CPUCount"] unsignedIntegerValue]>maxCores)update[@"CPUCount"]=@(maxCores);
         if([c[@"MemoryMiB"] unsignedIntegerValue]>maxMemoryMiB)update[@"MemoryMiB"]=@(maxMemoryMiB);
     }
@@ -1272,8 +1277,11 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         if(![self commitSettings:@{@"MACAddress":@"",@"BridgeInterface":@""}])return;
         [VIMSession changeNetworkMode:@"shared" connected:YES machine:self.machine window:self.window completion:^(NSError *error){if(error)VIMPresentError(error,self.window);[self render];}];return;
     }
-    BOOL retina=VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":retina?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"}));
+    BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
+    BOOL retina=!isXP&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
+    NSUInteger defaultCores=MIN((NSUInteger)(isXP?2:4),NSProcessInfo.processInfo.processorCount);
+    NSNumber *defaultMemory=isXP?@2048:@4096;
+    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"}));
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1)[VIMSession displayScalingPreferencesChangedForMachine:self.machine];
         if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];

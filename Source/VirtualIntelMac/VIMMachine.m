@@ -94,7 +94,8 @@ static BOOL SettingsValid(NSDictionary *c) {
     for(NSString *key in @[@"CPUCount",@"MemoryMiB",@"SSHPort",@"FileSharingPort"])
         if(c[key] && (![c[key] isKindOfClass:NSNumber.class] || [c[key] doubleValue] != [c[key] integerValue]))return NO;
     NSInteger cpu=[c[@"CPUCount"] integerValue], memory=[c[@"MemoryMiB"] integerValue];
-    if(cpu<1||cpu>64||memory<1024||memory>1048576)return NO;
+    NSInteger minMemory=VIMIsXPWindowsGuest(c[@"Guest"])?512:1024;
+    if(cpu<1||cpu>64||memory<minMemory||memory>1048576)return NO;
     for(NSString *key in @[@"SSHEnabled",@"FileSharingEnabled",@"AudioEnabled",@"RetinaEnabled",@"NetworkConnected",@"ClipboardEnabled",@"PassthroughOpenGLEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"DiskExternal"])
         if(c[key] && (![c[key] isKindOfClass:NSNumber.class] || ([c[key] doubleValue]!=0 && [c[key] doubleValue]!=1)))return NO;
     for(NSString *key in @[@"SSHPort",@"FileSharingPort"])
@@ -330,7 +331,7 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
         (c[@"Name"]&&!NameValid(c[@"Name"])) ||
         !Supported(c[@"Guest"]) || ![c[@"CPUCount"] isKindOfClass:NSNumber.class] ||
         [c[@"CPUCount"] integerValue] < 1 || [c[@"CPUCount"] integerValue] > 64 ||
-        ![c[@"MemoryMiB"] isKindOfClass:NSNumber.class] || [c[@"MemoryMiB"] integerValue] < 1024 ||
+        ![c[@"MemoryMiB"] isKindOfClass:NSNumber.class] || [c[@"MemoryMiB"] integerValue] < (VIMIsXPWindowsGuest(c[@"Guest"]) ? 512 : 1024) ||
         ![c[@"Identifier"] isKindOfClass:NSString.class] ||
         ![[NSUUID alloc] initWithUUIDString:c[@"Identifier"]]) {
         Fail(error, VIMLocalized(@"ui.this-mac-s-configuration-is-invalid-or-not-supported-by-this-version", @"This Mac’s configuration is invalid or not supported by this version.")); return nil;
@@ -1150,8 +1151,10 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     BOOL appleSilicon=NO;
 #endif
     BOOL uefi=VIMIsUEFIWindowsGuest(guest);
-    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:4,VIMMaximumProcessorCount(nil,appleSilicon)));
-    NSUInteger clampedMemory=MAX((NSUInteger)1024,MIN(memoryMiB?:4096,VIMMaximumMemoryMiB(nil,appleSilicon)));
+    BOOL isXP=VIMIsXPWindowsGuest(guest);
+    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?2:4),VIMMaximumProcessorCount(nil,appleSilicon)));
+    NSUInteger maxWinMem=VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon);
+    NSUInteger clampedMemory=MAX((NSUInteger)(isXP?512:1024),MIN(memoryMiB?:(isXP?2048:4096),maxWinMem));
     NSMutableArray<NSDictionary *> *defaultShares=[NSMutableArray array];
     NSString *downloadsPath=[NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
     BOOL downloadsIsDir=NO;
@@ -1166,14 +1169,14 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         @"MemoryMiB":@(clampedMemory),
         @"Disk":@"Disks/System.qcow2",
         @"DiskFormat":@"qcow2",
-        @"DiskBus":@"ahci",
+        @"DiskBus":isXP?@"ide":@"ahci",
         @"DiskGiB":@(diskGiB),
         @"FirmwareSource":uefi?@"ovmf":@"seabios",
-        @"NetworkAdapter":uefi?@"e1000e":@"e1000",
+        @"NetworkAdapter":isXP?@"rtl8139":(uefi?@"e1000e":@"e1000"),
         @"WindowsGPU":@"vmware-svga",
         @"InstallState":@"installed",
-        @"DisplayMode":@"retina",
-        @"RetinaEnabled":@YES,
+        @"DisplayMode":isXP?@"scaled":@"retina",
+        @"RetinaEnabled":@(!isXP),
         @"DynamicResolutionEnabled":@YES,
         @"DisplayRefreshRate":@"auto",
         @"AudioEnabled":@YES,

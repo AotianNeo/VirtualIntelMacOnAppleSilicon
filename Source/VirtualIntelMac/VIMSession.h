@@ -65,6 +65,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)downloadApps:(id)sender;
 - (IBAction)chooseOpticalMedia:(id)sender;
 - (IBAction)ejectOpticalMedia:(id)sender;
+- (IBAction)insertXPWindowsVMwareToolsISO:(id)sender;
 + (void)chooseOpticalMediaForMachine:(VIMMachine *)machine window:(NSWindow *)window;
 + (void)ejectOpticalMediaForMachine:(VIMMachine *)machine window:(NSWindow *)window;
 + (NSString *)connectedOpticalMediaForMachine:(VIMMachine *)machine;
