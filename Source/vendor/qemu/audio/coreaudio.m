@@ -24,6 +24,7 @@
 
 #include "qemu/osdep.h"
 #include <CoreAudio/CoreAudio.h>
+#include <math.h>
 #include <pthread.h>            /* pthread_X */
 
 #include "qemu/main-loop.h"
@@ -32,6 +33,14 @@
 #include "qemu/audio.h"
 #include "qom/object.h"
 #include "audio_int.h"
+
+/*
+ * Threshold (~-76.5 dBFS, ~5 LSB at 16-bit PCM) clears Windows Audio Engine
+ * (WASAPI/AudioDG) 16-bit +/-1..2 LSB TPDF dither (~3.05e-5..6.1e-5) while
+ * waking instantaneously on any real audio signal.
+ */
+#define COREAUDIO_SILENCE_EPSILON       1.5e-4f
+#define COREAUDIO_SILENCE_SUSPEND_MS    500u
 
 #define TYPE_AUDIO_COREAUDIO "audio-coreaudio"
 OBJECT_DECLARE_SIMPLE_TYPE(AudioCoreaudio, AUDIO_COREAUDIO)
@@ -49,7 +58,38 @@ typedef struct coreaudioVoiceOut {
     UInt32 device_frame_size;
     AudioDeviceIOProcID ioprocid;
     bool enabled;
+    QEMUBH *suspend_bh;
+    uint64_t silent_frames;
+    bool suspend_requested;
+    bool coreaudio_suspended;
+    RateCtl suspend_rate;
 } CoreaudioVoiceOut;
+
+static void update_out_device_playback_state(CoreaudioVoiceOut *core);
+
+static bool coreaudio_silence_suspend_enabled(void)
+{
+    static int cached = -1;
+
+    if (unlikely(cached < 0)) {
+        const char *env = getenv("QEMU_AUDIO_SILENCE_SUSPEND");
+        cached = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static bool coreaudio_pcm_f32_is_audible(const void *buf, size_t bytes)
+{
+    const float *samples = (const float *)buf;
+    size_t count = bytes / sizeof(float);
+
+    for (size_t i = 0; i < count; i++) {
+        if (fabsf(samples[i]) > COREAUDIO_SILENCE_EPSILON) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static const AudioObjectPropertyAddress voice_out_addr = {
     kAudioHardwarePropertyDefaultOutputDevice,
@@ -271,30 +311,133 @@ static int coreaudio_voice_out_buf_unlock(CoreaudioVoiceOut *core,
     return 0;
 }
 
-#define COREAUDIO_WRAPPER_FUNC(name, ret_type, args_decl, args)       \
-    static ret_type glue(coreaudio_, name)args_decl                   \
-    {                                                                 \
-        CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;            \
-        ret_type ret;                                                 \
-                                                                      \
-        if (coreaudio_voice_out_buf_lock(core, "coreaudio_" #name)) { \
-            return 0;                                                 \
-        }                                                             \
-                                                                      \
-        ret = glue(audio_generic_, name)args;                         \
-                                                                      \
-        coreaudio_voice_out_buf_unlock(core, "coreaudio_" #name);     \
-        return ret;                                                   \
+static size_t coreaudio_buffer_get_free(HWVoiceOut *hw)
+{
+    CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
+    size_t ret;
+
+    if (coreaudio_voice_out_buf_lock(core, "coreaudio_buffer_get_free")) {
+        return 0;
     }
-COREAUDIO_WRAPPER_FUNC(buffer_get_free, size_t, (HWVoiceOut *hw), (hw))
-COREAUDIO_WRAPPER_FUNC(get_buffer_out, void *, (HWVoiceOut *hw, size_t *size),
-                       (hw, size))
-COREAUDIO_WRAPPER_FUNC(put_buffer_out, size_t,
-                       (HWVoiceOut *hw, void *buf, size_t size),
-                       (hw, buf, size))
-COREAUDIO_WRAPPER_FUNC(write, size_t, (HWVoiceOut *hw, void *buf, size_t size),
-                       (hw, buf, size))
-#undef COREAUDIO_WRAPPER_FUNC
+
+    /*
+     * While CoreAudio is silence-suspended, out_device_ioproc is stopped; pace
+     * virtual consumption of queued silent bytes at the hardware sample rate so
+     * HDA never overruns and future audible PCM continues flowing into
+     * coreaudio_put_buffer_out() to wake playback instantaneously.
+     */
+    if (core->coreaudio_suspended && hw->pending_emul > 0) {
+        size_t drain = audio_rate_get_bytes(&core->suspend_rate, &hw->info,
+                                            hw->pending_emul);
+        hw->pending_emul -= drain;
+    }
+
+    ret = audio_generic_buffer_get_free(hw);
+
+    coreaudio_voice_out_buf_unlock(core, "coreaudio_buffer_get_free");
+    return ret;
+}
+
+static void *coreaudio_get_buffer_out(HWVoiceOut *hw, size_t *size)
+{
+    CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
+    void *ret;
+
+    if (coreaudio_voice_out_buf_lock(core, "coreaudio_get_buffer_out")) {
+        return 0;
+    }
+
+    ret = audio_generic_get_buffer_out(hw, size);
+
+    coreaudio_voice_out_buf_unlock(core, "coreaudio_get_buffer_out");
+    return ret;
+}
+
+static size_t coreaudio_put_buffer_out(HWVoiceOut *hw, void *buf, size_t size)
+{
+    CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
+    size_t ret;
+    bool need_resume = false;
+
+    if (coreaudio_voice_out_buf_lock(core, "coreaudio_put_buffer_out")) {
+        return 0;
+    }
+
+    ret = audio_generic_put_buffer_out(hw, buf, size);
+
+    if ((core->coreaudio_suspended || core->suspend_requested) &&
+        ret > 0 && coreaudio_pcm_f32_is_audible(buf, ret)) {
+        core->silent_frames = 0;
+        core->suspend_requested = false;
+        if (core->coreaudio_suspended) {
+            core->coreaudio_suspended = false;
+            /* Drop any buffered leading silence so audible playback starts with zero delay. */
+            hw->pending_emul = ret;
+            need_resume = true;
+        }
+    }
+
+    coreaudio_voice_out_buf_unlock(core, "coreaudio_put_buffer_out");
+
+    /* Never invoke CoreAudio HAL APIs while holding buf_mutex (HALB_Mutex lock order). */
+    if (need_resume && core->enabled && core->device_id != kAudioDeviceUnknown) {
+        update_out_device_playback_state(core);
+    }
+
+    return ret;
+}
+
+static size_t coreaudio_write(HWVoiceOut *hw, void *buf, size_t size)
+{
+    /*
+     * audio_generic_write() routes through buffer_get_free / get_buffer_out /
+     * put_buffer_out, each of which manages buf_mutex and wakes suspended
+     * playback on audible PCM.
+     */
+    return audio_generic_write(hw, buf, size);
+}
+
+/*
+ * Main-loop BH scheduled by out_device_ioproc after 500 ms of pure silence /
+ * underrun. Calling AudioDeviceStop() here (never inside out_device_ioproc and
+ * never while holding buf_mutex) avoids HALB_Mutex deadlock and lets coreaudiod
+ * and the Apple Silicon audio DSP/amp rails power down completely.
+ */
+static void coreaudio_suspend_bh_cb(void *opaque)
+{
+    CoreaudioVoiceOut *core = opaque;
+    bool should_suspend;
+
+    if (coreaudio_voice_out_buf_lock(core, "coreaudio_suspend_bh_cb")) {
+        return;
+    }
+
+    should_suspend = core->suspend_requested && core->enabled &&
+                     !core->coreaudio_suspended &&
+                     core->device_id != kAudioDeviceUnknown &&
+                     core->ioprocid != NULL;
+    if (should_suspend) {
+        core->suspend_requested = false;
+        core->coreaudio_suspended = true;
+    }
+
+    coreaudio_voice_out_buf_unlock(core, "coreaudio_suspend_bh_cb");
+
+    if (!should_suspend) {
+        return;
+    }
+
+    update_out_device_playback_state(core);
+
+    if (!coreaudio_voice_out_buf_lock(core, "coreaudio_suspend_bh_cb(post)")) {
+        if (core->coreaudio_suspended) {
+            core->hw.pending_emul = 0;
+            core->hw.pos_emul = 0;
+            audio_rate_start(&core->suspend_rate);
+        }
+        coreaudio_voice_out_buf_unlock(core, "coreaudio_suspend_bh_cb(post)");
+    }
+}
 
 /*
  * callback to feed audiooutput buffer. called without BQL.
@@ -311,9 +454,11 @@ static OSStatus out_device_ioproc(
 {
     UInt32 frame_size, pending_frames;
     void *out = outOutputData->mBuffers[0].mData;
+    size_t out_cap = outOutputData->mBuffers[0].mDataByteSize;
     HWVoiceOut *hw = hwptr;
     CoreaudioVoiceOut *core = hwptr;
     size_t len;
+    bool audible = false;
 
     if (coreaudio_voice_out_buf_lock(core, "out_device_ioproc")) {
         inInputTime = 0;
@@ -325,30 +470,62 @@ static OSStatus out_device_ioproc(
         return 0;
     }
 
-    frame_size = core->device_frame_size;
-    pending_frames = hw->pending_emul / hw->info.bytes_per_frame;
-
-    /* if there are not enough samples, set signal and return */
-    if (pending_frames < frame_size) {
-        inInputTime = 0;
-        coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(empty)");
+    if (core->coreaudio_suspended) {
+        if (out && out_cap) {
+            memset(out, 0, out_cap);
+        }
+        coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(suspended)");
         return 0;
     }
 
+    frame_size = core->device_frame_size;
     len = frame_size * hw->info.bytes_per_frame;
-    while (len) {
-        size_t write_len, start;
+    pending_frames = hw->pending_emul / hw->info.bytes_per_frame;
 
-        start = audio_ring_posb(hw->pos_emul, hw->pending_emul, hw->size_emul);
-        assert(start < hw->size_emul);
+    /* if there are not enough samples, zero-fill cleanly and count as silence */
+    if (pending_frames < frame_size) {
+        size_t zero_len = MIN(len, out_cap);
+        if (out && zero_len) {
+            memset(out, 0, zero_len);
+        }
+        inInputTime = 0;
+        audible = false;
+    } else {
+        uint8_t *out_start = out;
+        uint8_t *out_cur = out;
+        size_t rem = len;
 
-        write_len = MIN(MIN(hw->pending_emul, len),
-                        hw->size_emul - start);
+        while (rem) {
+            size_t write_len, start;
 
-        memcpy(out, hw->buf_emul + start, write_len);
-        hw->pending_emul -= write_len;
-        len -= write_len;
-        out += write_len;
+            start = audio_ring_posb(hw->pos_emul, hw->pending_emul, hw->size_emul);
+            assert(start < hw->size_emul);
+
+            write_len = MIN(MIN(hw->pending_emul, rem),
+                            hw->size_emul - start);
+
+            memcpy(out_cur, (uint8_t *)hw->buf_emul + start, write_len);
+            hw->pending_emul -= write_len;
+            rem -= write_len;
+            out_cur += write_len;
+        }
+        audible = coreaudio_pcm_f32_is_audible(out_start, len);
+    }
+
+    if (audible) {
+        core->silent_frames = 0;
+        core->suspend_requested = false;
+    } else if (coreaudio_silence_suspend_enabled() &&
+               core->enabled && !core->coreaudio_suspended) {
+        uint64_t threshold_frames = hw->info.freq > 0 ?
+            ((uint64_t)hw->info.freq * COREAUDIO_SILENCE_SUSPEND_MS / 1000u) :
+            24000u;
+        core->silent_frames += frame_size;
+        if (core->silent_frames >= threshold_frames &&
+            !core->suspend_requested && core->suspend_bh) {
+            core->suspend_requested = true;
+            qemu_bh_schedule(core->suspend_bh);
+        }
     }
 
     coreaudio_voice_out_buf_unlock(core, "out_device_ioproc");
@@ -473,6 +650,11 @@ static OSStatus init_out_device(CoreaudioVoiceOut *core)
     core->hw.samples = core->buffer_count * core->device_frame_size;
     audio_generic_initialize_buffer_out(&core->hw);
     core->ioprocid = ioprocid;
+    core->silent_frames = 0;
+    core->suspend_requested = false;
+    if (core->coreaudio_suspended) {
+        audio_rate_start(&core->suspend_rate);
+    }
 
     return 0;
 }
@@ -522,7 +704,7 @@ static void update_out_device_playback_state(CoreaudioVoiceOut *core)
         return;
     }
 
-    if (core->enabled) {
+    if (core->enabled && !core->coreaudio_suspended) {
         /* start playback */
         if (!isrunning) {
             status = AudioDeviceStart(core->device_id, core->ioprocid);
@@ -583,6 +765,12 @@ static int coreaudio_init_out(HWVoiceOut *hw, struct audsettings *as)
         return -1;
     }
 
+    core->suspend_bh = qemu_bh_new(coreaudio_suspend_bh_cb, core);
+    core->silent_frames = 0;
+    core->suspend_requested = false;
+    core->coreaudio_suspended = false;
+    audio_rate_start(&core->suspend_rate);
+
     obt_as = *as;
     as = &obt_as;
     as->fmt = AUDIO_FORMAT_F32;
@@ -600,6 +788,8 @@ static int coreaudio_init_out(HWVoiceOut *hw, struct audsettings *as)
     if (status != kAudioHardwareNoError) {
         coreaudio_playback_logerr(status,
                                   "Could not listen to voice property change");
+        qemu_bh_delete(core->suspend_bh);
+        core->suspend_bh = NULL;
         return -1;
     }
 
@@ -612,7 +802,8 @@ static int coreaudio_init_out(HWVoiceOut *hw, struct audsettings *as)
             coreaudio_playback_logerr(status,
                                       "Could not remove voice property change listener");
         }
-
+        qemu_bh_delete(core->suspend_bh);
+        core->suspend_bh = NULL;
         return -1;
     }
 
@@ -635,6 +826,11 @@ static void coreaudio_fini_out (HWVoiceOut *hw)
 
     fini_out_device(core);
 
+    if (core->suspend_bh) {
+        qemu_bh_delete(core->suspend_bh);
+        core->suspend_bh = NULL;
+    }
+
     /* destroy mutex */
     err = pthread_mutex_destroy(&core->buf_mutex);
     if (err) {
@@ -646,6 +842,12 @@ static void coreaudio_enable_out(HWVoiceOut *hw, bool enable)
 {
     CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
 
+    if (!coreaudio_voice_out_buf_lock(core, "coreaudio_enable_out")) {
+        core->silent_frames = 0;
+        core->suspend_requested = false;
+        core->coreaudio_suspended = false;
+        coreaudio_voice_out_buf_unlock(core, "coreaudio_enable_out");
+    }
     core->enabled = enable;
     update_out_device_playback_state(core);
 }
