@@ -734,10 +734,27 @@ static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
     }
 }
 
+static inline void hvdbt_apply_cpuid_overrides(uint32_t leaf, uint32_t out[4])
+{
+    if (leaf == 0) {
+        if (out[0] < 0x15) {
+            out[0] = 0x15;
+        }
+    } else if (leaf == 0x15 && (out[0] == 0 || out[1] == 0)) {
+        /* TSC Hz = crystal * EBX / EAX. QEMU's guest TSC here is 1 GHz. */
+        out[0] = 1;
+        out[1] = 1;
+        out[2] = 1000000000u;
+    } else if (leaf == 0x80000007) {
+        out[3] |= (1u << 8); /* Invariant TSC: Apple Silicon cntvct_el0 is constant-rate */
+    }
+}
+
 static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t out[4])
 {
     CPUState *cs = opaque;
     cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    hvdbt_apply_cpuid_overrides(leaf, out);
 }
 
 static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
@@ -754,6 +771,7 @@ static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64
     env->cr[4] = cr4;
     env->xcr0 = xcr0;
     cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    hvdbt_apply_cpuid_overrides(leaf, out);
 }
 
 static int hvdbt_qos_policy(void)
@@ -1966,12 +1984,21 @@ static bool hvdbt_create(CPUState *cs)
             x87_mode_name = "fast";
         }
     }
+    const char *fast_flags_env = getenv("LC_HVDBT_FAST_FLAGS");
+    const char *precise_flags_env = getenv("LC_HVDBT_PRECISE_FLAGS");
+    bool precise_flags = true;
+    if (fast_flags_env && fast_flags_env[0]) {
+        precise_flags = (strcmp(fast_flags_env, "0") == 0);
+    }
+    if (precise_flags_env && precise_flags_env[0]) {
+        precise_flags = (strcmp(precise_flags_env, "0") != 0);
+    }
     EngineConfig config = {
         .ram_bytes = ms->ram_size,
         .ram_host = memory_region_get_ram_ptr(ms->ram),
         .ram_below_4g = x86ms->above_4g_mem_size ? x86ms->below_4g_mem_size : 0,
         .kernel_model = true,
-        .precise_flags = true,
+        .precise_flags = precise_flags,
         .tso = true,
         .tzcnt_lzcnt = (env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_BMI1) && (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_ABM),
         .hybrid = true,
