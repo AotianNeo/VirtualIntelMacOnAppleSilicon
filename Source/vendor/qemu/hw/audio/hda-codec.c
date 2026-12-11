@@ -131,7 +131,14 @@ static void hda_codec_parse_fmt(uint32_t format, struct audsettings *as)
 #define   PARAM nomixemu
 #include  "hda-codec-common.h"
 
-#define HDA_TIMER_TICKS (SCALE_MS)
+/*
+ * 4 ms (250 Hz) active DMA pacing and 8 ms (125 Hz) after 500 ms of silent
+ * PCM: cuts main-loop wakeups 4x-8x while keeping exact wanted_wpos byte
+ * progression (4 ms @ 48 kHz stereo S16 = 768 B, 8 ms = 1536 B << 32 KB FIFO).
+ */
+#define HDA_TIMER_TICKS        (4 * SCALE_MS)
+#define HDA_TIMER_TICKS_SILENT (8 * SCALE_MS)
+#define HDA_SILENT_HOLD_NS     (500 * SCALE_MS)
 #define B_SIZE sizeof(st->buf)
 #define B_MASK (sizeof(st->buf) - 1)
 
@@ -174,6 +181,7 @@ struct HDAAudioStream {
     QEMUTimer *buft;
     int64_t buft_start;
     int64_t sync_adjust_time;
+    int64_t silent_since;
 };
 
 struct HDAAudioState {
@@ -313,6 +321,33 @@ static void hda_audio_input_cb(void *opaque, int avail)
     hda_timer_sync_adjust(st, -((wpos - rpos) - (B_SIZE >> 1)));
 }
 
+static bool hda_buf_is_silent(const uint8_t *buf, uint32_t len)
+{
+    uint32_t i = 0;
+
+    while (i < len && (((uintptr_t)(buf + i)) & 7)) {
+        if (buf[i] != 0) {
+            return false;
+        }
+        i++;
+    }
+    while (i + 8 <= len) {
+        uint64_t v;
+        memcpy(&v, buf + i, sizeof(v));
+        if (v != 0) {
+            return false;
+        }
+        i += 8;
+    }
+    while (i < len) {
+        if (buf[i] != 0) {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
+
 static void hda_audio_output_timer(void *opaque)
 {
     HDAAudioStream *st = opaque;
@@ -323,6 +358,7 @@ static void hda_audio_output_timer(void *opaque)
     int64_t wpos = st->wpos;
     int64_t rpos = st->rpos;
     int64_t wanted_wpos;
+    bool any_audible = false;
 
     if (uptime <= 0) {
         /* wanted_wpos <= 0 */
@@ -347,15 +383,29 @@ static void hda_audio_output_timer(void *opaque)
         if (!rc) {
             break;
         }
+        if (!any_audible && !hda_buf_is_silent(st->buf + start, chunk)) {
+            any_audible = true;
+        }
         wpos += chunk;
         to_transfer -= chunk;
         st->wpos += chunk;
     }
 
+    if (any_audible) {
+        st->silent_since = -1;
+    } else if (st->silent_since < 0) {
+        st->silent_since = now;
+    }
+
 out_timer:
 
     if (st->running) {
-        timer_mod_anticipate_ns(st->buft, now + HDA_TIMER_TICKS);
+        int64_t ticks = HDA_TIMER_TICKS;
+        if (st->silent_since >= 0 &&
+            now - st->silent_since >= HDA_SILENT_HOLD_NS) {
+            ticks = HDA_TIMER_TICKS_SILENT;
+        }
+        timer_mod_anticipate_ns(st->buft, now + ticks);
     }
 }
 
@@ -384,6 +434,7 @@ static void hda_audio_output_cb(void *opaque, int avail)
         st->primed = false;
         st->buft_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         st->sync_adjust_time = st->buft_start;
+        st->silent_since = -1;
         trace_hda_audio_overrun(st->node->name);
         return;
     }
@@ -421,6 +472,7 @@ static void hda_audio_set_running(HDAAudioStream *st, bool running)
         st->primed = false;
         st->buft_start = now;
         st->sync_adjust_time = now;
+        st->silent_since = -1;
         if (!st->output) {
             /* Start with the existing half-FIFO safety margin, but do not
              * delay the hardware clock while waiting for live host audio.
@@ -705,6 +757,7 @@ static void hda_audio_init(HDACodecDevice *hda,
             st = a->st + node->stindex;
             st->state = a;
             st->node = node;
+            st->silent_since = -1;
             if (type == AC_WID_AUD_OUT) {
                 /* unmute output by default */
                 st->gain_left = QEMU_HDA_AMP_STEPS;

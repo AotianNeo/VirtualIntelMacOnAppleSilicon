@@ -348,14 +348,15 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
     /*
      * macOS lacks ppoll(), and qemu_timeout_ns_to_ms() rounds sub-ms timeouts
      * up to 1 ms via DIV_ROUND_UP(). For high-resolution periodic guest timers
-     * (e.g. Windows timeBeginPeriod(1) 1 ms HPET ticks), rounding remaining
-     * sub-ms deadlines up to 1 ms causes cumulative phase drift (~1.25 ms per
-     * 1 ms tick) and periodic tick loss. Use pselect() with nanosecond
-     * precision for short timeouts (< 50 ms) when all watched fds fit in
-     * fd_set, then delegate ready fds to non-blocking g_poll(fds, nfds, 0) for
-     * exact POLL* revents semantics.
+     * (e.g. Windows timeBeginPeriod(1) 1 ms HPET ticks or 120-240 Hz VBlank),
+     * rounding remaining sub-ms deadlines up to 1 ms causes cumulative phase
+     * drift (~1.25 ms per 1 ms tick) and periodic tick loss. Use pselect() with
+     * nanosecond precision only for short timeouts (< 5 ms) when all watched
+     * fds fit in fd_set, then delegate ready fds to non-blocking
+     * g_poll(fds, nfds, 0) for exact POLL* revents semantics. Timeouts >= 5 ms
+     * go through g_poll() so macOS timer coalescing stays active at idle.
      */
-    if (timeout > 0 && timeout < 50 * SCALE_MS) {
+    if (timeout > 0 && timeout < 5 * SCALE_MS) {
         fd_set rfds, wfds, efds;
         int maxfd = -1;
         bool can_pselect = true;
