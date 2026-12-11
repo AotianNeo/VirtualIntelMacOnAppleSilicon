@@ -588,6 +588,51 @@ static void virgl_cmd_resource_flush(VirtIOGPU *g,
     }
 }
 
+#if defined(HAVE_VIRGL_RENDERER_NATIVE_SCANOUT) && defined(__APPLE__)
+static void virgl_release_metal_scanout_cb(void *handle)
+{
+    virgl_renderer_release_handle_for_scanout(VIRGL_NATIVE_HANDLE_METAL_TEXTURE,
+                                              handle);
+}
+
+static bool virgl_scanout_native_metal(VirtIOGPU *g,
+                                       uint32_t scanout_id,
+                                       uint32_t resource_id,
+                                       uint32_t width, uint32_t height,
+                                       uint32_t virgl_format,
+                                       uint32_t padding,
+                                       uint32_t stride, uint32_t offset,
+                                       const struct virtio_gpu_rect *r)
+{
+    struct virtio_gpu_scanout *scanout = &g->parent_obj.scanout[scanout_id];
+    enum virgl_renderer_native_handle_type type;
+    virgl_renderer_native_handle handle = NULL;
+
+    type = virgl_renderer_create_handle_for_scanout(resource_id,
+                                                    width,
+                                                    height,
+                                                    virgl_format,
+                                                    padding,
+                                                    stride,
+                                                    offset,
+                                                    &handle);
+    if (type == VIRGL_NATIVE_HANDLE_METAL_TEXTURE && handle) {
+        if (vim_display_set_metal_scanout(scanout->con, handle,
+                                          virgl_release_metal_scanout_cb,
+                                          r->x, r->y, r->width, r->height)) {
+            g->parent_obj.enable = 1;
+            qemu_console_resize(scanout->con, r->width, r->height);
+            scanout->resource_id = resource_id;
+            return true;
+        }
+    }
+    if (type != VIRGL_NATIVE_HANDLE_NONE && handle) {
+        virgl_renderer_release_handle_for_scanout(type, handle);
+    }
+    return false;
+}
+#endif
+
 static void virgl_cmd_set_scanout(VirtIOGPU *g,
                                   struct virtio_gpu_ctrl_command *cmd)
 {
@@ -641,6 +686,16 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
     }
 
     virtio_gpu_release_scanout_dmabuf(g, ss.scanout_id);
+
+#if defined(HAVE_VIRGL_RENDERER_NATIVE_SCANOUT) && defined(__APPLE__)
+    if (virgl_scanout_native_metal(g, ss.scanout_id, ss.resource_id,
+                                   info.width, info.height,
+                                   info.virgl_format, 0, info.stride, 0,
+                                   &ss.r)) {
+        virgl_renderer_force_ctx_0();
+        return;
+    }
+#endif
 
     qemu_console_resize(g->parent_obj.scanout[ss.scanout_id].con,
                         ss.r.width, ss.r.height);
@@ -1020,46 +1075,6 @@ static void virgl_cmd_resource_unmap_blob(VirtIOGPU *g,
     }
 }
 
-#if defined(HAVE_VIRGL_RENDERER_NATIVE_SCANOUT) && defined(__APPLE__)
-static void virgl_release_metal_scanout_cb(void *handle)
-{
-    virgl_renderer_release_handle_for_scanout(VIRGL_NATIVE_HANDLE_METAL_TEXTURE,
-                                              handle);
-}
-
-static bool virgl_scanout_native_blob_metal(VirtIOGPU *g,
-                                            struct virtio_gpu_set_scanout_blob *ss)
-{
-    struct virtio_gpu_scanout *scanout = &g->parent_obj.scanout[ss->scanout_id];
-    enum virgl_renderer_native_handle_type type;
-    virgl_renderer_native_handle handle = NULL;
-
-    type = virgl_renderer_create_handle_for_scanout(ss->resource_id,
-                                                    ss->width,
-                                                    ss->height,
-                                                    ss->format,
-                                                    ss->padding,
-                                                    ss->strides[0],
-                                                    ss->offsets[0],
-                                                    &handle);
-    if (type == VIRGL_NATIVE_HANDLE_METAL_TEXTURE && handle) {
-        if (vim_display_set_metal_scanout(scanout->con, handle,
-                                          virgl_release_metal_scanout_cb,
-                                          ss->r.x, ss->r.y,
-                                          ss->r.width, ss->r.height)) {
-            g->parent_obj.enable = 1;
-            qemu_console_resize(scanout->con, ss->r.width, ss->r.height);
-            scanout->resource_id = ss->resource_id;
-            return true;
-        }
-    }
-    if (type != VIRGL_NATIVE_HANDLE_NONE && handle) {
-        virgl_renderer_release_handle_for_scanout(type, handle);
-    }
-    return false;
-}
-#endif
-
 static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
                                        struct virtio_gpu_ctrl_command *cmd)
 {
@@ -1094,7 +1109,9 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
     }
 
 #if defined(HAVE_VIRGL_RENDERER_NATIVE_SCANOUT) && defined(__APPLE__)
-    if (virgl_scanout_native_blob_metal(g, &ss)) {
+    if (virgl_scanout_native_metal(g, ss.scanout_id, ss.resource_id,
+                                   ss.width, ss.height, ss.format, ss.padding,
+                                   ss.strides[0], ss.offsets[0], &ss.r)) {
         return;
     }
 #endif
