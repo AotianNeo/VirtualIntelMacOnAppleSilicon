@@ -181,6 +181,24 @@
         }
       }
     },
+    "app.dock-click-shows-library" : {
+      "comment" : "AppDelegate.m: Click the Dock icon to show Library",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Click the Dock icon to show Library"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "点按程序坞图标时显示资源库"
+          }
+        }
+      }
+    },
     "app.downloads-will-appear-here-when-you-create-a-mac" : {
       "comment" : "AppDelegate.m: Downloads will appear here when you create a Mac.",
       "extractionState" : "manual",
