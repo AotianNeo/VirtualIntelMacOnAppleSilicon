@@ -21,6 +21,7 @@
 #include "system/hw_accel.h"
 #include "system/qtest.h"
 #include "target/i386/cpu.h"
+#include "target/i386/host_freq.h"
 #include "ui/input.h"
 #include "ui/vim-host-bridge.h"
 #include "qemu/bswap.h"
@@ -883,7 +884,10 @@ static uint32_t vmport_cmd_message(void *opaque, uint32_t addr)
 static uint32_t vmport_cmd_get_mhz(void *opaque, uint32_t addr)
 {
     X86CPU *cpu = X86_CPU(current_cpu);
-    return cpu->env.tsc_khz ? (uint32_t)(cpu->env.tsc_khz / 1000u) : 1000u;
+    uint32_t khz = cpu->env.tsc_khz
+        ? (uint32_t)cpu->env.tsc_khz
+        : x86_host_freq_tsc_khz(cpu->env.user_tsc_khz);
+    return khz / 1000u;
 }
 
 static uint32_t vmport_cmd_get_sel_length(void *opaque, uint32_t addr)
@@ -1019,9 +1023,12 @@ static uint32_t vmport_cmd_ram_size(void *opaque, uint32_t addr)
 static uint32_t vmport_cmd_get_hz(void *opaque, uint32_t addr)
 {
     X86CPU *cpu = X86_CPU(current_cpu);
+    uint32_t khz = cpu->env.tsc_khz
+        ? (uint32_t)cpu->env.tsc_khz
+        : x86_host_freq_tsc_khz(cpu->env.user_tsc_khz);
 
-    if (cpu->env.tsc_khz && cpu->env.apic_bus_freq) {
-        uint64_t tsc_freq = (uint64_t)cpu->env.tsc_khz * 1000;
+    if (khz && cpu->env.apic_bus_freq) {
+        uint64_t tsc_freq = (uint64_t)khz * 1000ULL;
         cpu->env.regs[R_ECX] = cpu->env.apic_bus_freq;
         cpu->env.regs[R_EBX] = (uint32_t)(tsc_freq >> 32);
         cpu->env.regs[R_EAX] = (uint32_t)tsc_freq;

@@ -19,6 +19,10 @@ uint32_t x86_host_freq_max_mhz(void);
 uint32_t x86_host_freq_min_mhz(void);
 uint32_t x86_host_freq_live_mhz(int vcpu_index);
 void x86_host_freq_get_cpuid16(uint32_t *base_mhz, uint32_t *max_mhz);
+uint32_t x86_host_freq_tsc_khz(int64_t user_tsc_khz);
+void x86_host_freq_get_cpuid15(int64_t user_tsc_khz, uint32_t *eax,
+                               uint32_t *ebx, uint32_t *ecx, uint32_t *edx);
+uint64_t x86_host_freq_read_platform_info(void);
 
 uint64_t x86_host_freq_read_mperf(int vcpu_index);
 uint64_t x86_host_freq_read_aperf(int vcpu_index);

@@ -28,6 +28,7 @@
 
 #include "hw/i386/x86.h"
 #include "target/i386/cpu.h"
+#include "target/i386/host_freq.h"
 #include "hw/intc/i8259.h"
 #include "hw/core/irq.h"
 #include "system/kvm.h"
@@ -48,12 +49,15 @@ uint64_t cpu_get_tsc(CPUX86State *env)
      * The wide intermediate also handles the full tsc-frequency property
      * range, rather than truncating its kHz value to muldiv64's uint32 factor.
      */
-    if (env->user_tsc_khz > 0 && !icount_enabled()) {
+    if (!icount_enabled()) {
+        uint32_t khz = x86_host_freq_tsc_khz(env->user_tsc_khz);
         /* Virtual Intel Mac's common 1.2 GHz rate: floor(ticks * 6 / 5). */
-        if (env->user_tsc_khz == 1200000) {
+        if (khz == 1200000) {
             return ticks + ticks / 5;
         }
-        return (uint64_t)((__uint128_t)ticks * env->user_tsc_khz / 1000000);
+        if (khz != 1000000) {
+            return (uint64_t)((__uint128_t)ticks * khz / 1000000);
+        }
     }
 #endif
     return ticks;

@@ -38,6 +38,7 @@
 #include "system/qtest.h"
 #include "qemu/log.h"
 #include "trace.h"
+#include "target/i386/host_freq.h"
 #include "qom/object.h"
 
 #define VMPORT_MAGIC   0x564D5868
@@ -194,9 +195,12 @@ static uint32_t vmport_cmd_ram_size(void *opaque, uint32_t addr)
 static uint32_t vmport_cmd_get_hz(void *opaque, uint32_t addr)
 {
     X86CPU *cpu = X86_CPU(current_cpu);
+    uint32_t khz = cpu->env.tsc_khz
+        ? (uint32_t)cpu->env.tsc_khz
+        : x86_host_freq_tsc_khz(cpu->env.user_tsc_khz);
 
-    if (cpu->env.tsc_khz && cpu->env.apic_bus_freq) {
-        uint64_t tsc_freq = (uint64_t)cpu->env.tsc_khz * 1000;
+    if (khz && cpu->env.apic_bus_freq) {
+        uint64_t tsc_freq = (uint64_t)khz * 1000ULL;
 
         cpu->env.regs[R_ECX] = cpu->env.apic_bus_freq;
         cpu->env.regs[R_EBX] = (uint32_t)(tsc_freq >> 32);

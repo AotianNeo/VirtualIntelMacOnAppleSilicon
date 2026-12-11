@@ -1009,3 +1009,74 @@ void x86_host_freq_write_aperf(int vcpu_index, uint64_t val)
 bool x86_host_freq_is_degraded(void) { return true; }
 
 #endif
+
+static uint32_t hf_gcd_u32(uint32_t a, uint32_t b)
+{
+    while (b != 0) {
+        uint32_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a ? a : 1u;
+}
+
+uint32_t x86_host_freq_tsc_khz(int64_t user_tsc_khz)
+{
+    if (user_tsc_khz > 0) {
+        return (uint32_t)user_tsc_khz;
+    }
+    uint32_t max_mhz = x86_host_freq_max_mhz();
+    if (max_mhz >= 1000u && max_mhz <= 10000u) {
+        return max_mhz * 1000u;
+    }
+    return 1000000u;
+}
+
+void x86_host_freq_get_cpuid15(int64_t user_tsc_khz, uint32_t *eax,
+                               uint32_t *ebx, uint32_t *ecx, uint32_t *edx)
+{
+    if (user_tsc_khz > 0) {
+        uint64_t hz = (uint64_t)user_tsc_khz * 1000ULL;
+        if (hz <= UINT32_MAX) {
+            *eax = 1u;
+            *ebx = 1u;
+            *ecx = (uint32_t)hz;
+            *edx = 0u;
+        } else {
+            *eax = 1u;
+            *ebx = (uint32_t)user_tsc_khz;
+            *ecx = 1000u;
+            *edx = 0u;
+        }
+        return;
+    }
+
+    uint32_t max_mhz = x86_host_freq_max_mhz();
+    if (max_mhz >= 1000u && max_mhz <= 10000u) {
+        /* 24 MHz crystal matches Intel Alder Lake & Apple Silicon cntfrq_el0
+         * and avoids uint32 ECX overflow above 4.29 GHz. */
+        uint32_t g = hf_gcd_u32(max_mhz, 24u);
+        *eax = 24u / g;
+        *ebx = max_mhz / g;
+        *ecx = 24000000u;
+        *edx = 0u;
+        return;
+    }
+
+    *eax = 1u;
+    *ebx = 1u;
+    *ecx = 1000000000u;
+    *edx = 0u;
+}
+
+uint64_t x86_host_freq_read_platform_info(void)
+{
+    uint32_t max_mhz = x86_host_freq_max_mhz();
+    if (max_mhz == 0) {
+        return 0;
+    }
+    uint32_t min_mhz = x86_host_freq_min_mhz();
+    uint32_t max_ratio = ((max_mhz + 50u) / 100u) & 0xffu;
+    uint32_t min_ratio = min_mhz ? (((min_mhz + 50u) / 100u) & 0xffu) : max_ratio;
+    return ((uint64_t)max_ratio << 8) | ((uint64_t)min_ratio << 40);
+}

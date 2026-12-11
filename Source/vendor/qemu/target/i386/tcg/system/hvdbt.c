@@ -606,6 +606,9 @@ static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
     case MSR_IA32_APERF:
         *value = x86_host_freq_read_aperf(cs->cpu_index);
         return true;
+    case 0xce: /* MSR_PLATFORM_INFO */
+        *value = (env->user_tsc_khz == 0) ? x86_host_freq_read_platform_info() : 0;
+        return true;
     case MSR_IA32_PERF_STATUS:
         if (env->user_tsc_khz == 0 && x86_host_freq_max_mhz() > 0) {
             *value = x86_host_freq_read_perf_status(cs->cpu_index);
@@ -950,13 +953,8 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
             out[3] &= ~(1u << 15); /* Symmetric multi-core: never advertise Hybrid */
         } else if (leaf == 0x15 &&
                    (env->cpuid_level < 0x15 || out[0] == 0 || out[1] == 0)) {
-            /* TSC Hz = crystal * EBX / EAX. QEMU's guest TSC is constant (1 GHz default, or user_tsc_khz). */
-            out[0] = 1;
-            out[1] = 1;
-            out[2] = custom_tsc
-                ? (uint32_t)((uint64_t)env->user_tsc_khz * 1000ULL)
-                : 1000000000u;
-            out[3] = 0;
+            x86_host_freq_get_cpuid15(env->user_tsc_khz,
+                                      &out[0], &out[1], &out[2], &out[3]);
         } else if (leaf == 0x16 && !custom_tsc) {
             uint32_t base_mhz = 0;
             uint32_t max_mhz = 0;
@@ -977,10 +975,8 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
         } else if (leaf == 6 && x86_host_freq_max_mhz() > 0) {
             out[2] |= CPUID_6_ECX_APERF_MPERF;
         } else if (leaf == 0x15) {
-            out[0] = 1;
-            out[1] = 1;
-            out[2] = 1000000000u;
-            out[3] = 0;
+            x86_host_freq_get_cpuid15(env->user_tsc_khz,
+                                      &out[0], &out[1], &out[2], &out[3]);
         } else if (leaf == 0x16) {
             uint32_t base_mhz = 0;
             uint32_t max_mhz = 0;
@@ -1514,7 +1510,7 @@ static void hvdbt_put_state(CPUState *cs)
     }
 
     /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */
-    uint32_t khz = env->user_tsc_khz;
+    uint32_t khz = x86_host_freq_tsc_khz(env->user_tsc_khz);
     uint64_t num = khz > 1000000 ? khz - 1000000 : 0, den = 1000000, g = den;
     for (uint64_t r = num; r; ) { /* gcd: keeps ns * num in range, and 1.2 GHz is exactly floor(ns / 5), as cpu_get_tsc has it */
         uint64_t next = g % r;

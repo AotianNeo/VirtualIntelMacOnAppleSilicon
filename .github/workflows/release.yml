@@ -205,7 +205,7 @@ jobs:
             --output "${{ runner.temp }}/out/Virtual Intel Mac.app" \
             --jobs "$(sysctl -n hw.ncpu)" \
             --allow-missing-aero-runtime \
-            "${EXTRA_ARGS[@]}"
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
       - name: Run unit tests & verify self-contained bundle
         run: |

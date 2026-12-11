@@ -497,6 +497,9 @@ void helper_rdmsr(CPUX86State *env)
     case MSR_IA32_APERF:
         val = x86_host_freq_read_aperf(env_cpu(env)->cpu_index);
         break;
+    case 0xce: /* MSR_PLATFORM_INFO */
+        val = (env->user_tsc_khz == 0) ? x86_host_freq_read_platform_info() : 0;
+        break;
     case MSR_IA32_PERF_STATUS:
         if (env->user_tsc_khz == 0 && x86_host_freq_max_mhz() > 0) {
             val = x86_host_freq_read_perf_status(env_cpu(env)->cpu_index);
@@ -644,7 +647,9 @@ void helper_rdmsr(CPUX86State *env)
         val = tcg_hv_active(x86_cpu) ? env->msr_hv_tsc : 0;
         break;
     case HV_X64_MSR_TSC_FREQUENCY:
-        val = tcg_hv_active(x86_cpu) ? (env->user_tsc_khz ? (uint64_t)env->user_tsc_khz * 1000ULL : 1000000000ULL) : 0;
+        val = tcg_hv_active(x86_cpu)
+            ? (uint64_t)x86_host_freq_tsc_khz(env->user_tsc_khz) * 1000ULL
+            : 0;
         break;
     case HV_X64_MSR_APIC_FREQUENCY:
         val = tcg_hv_active(x86_cpu) ? 1000000000ULL : 0;

@@ -659,6 +659,7 @@ struct vmsvga_state_s {
     uint32_t active_cursor_on;
     bool active_cursor_position_valid;
     bool frontend_cursor_active;
+    QEMUCursor *frontend_cursor_published;
     uint32_t fence;
     uint32_t fence_goal;
     uint32_t fc;
@@ -1905,9 +1906,11 @@ static inline bool vmsvga_cursor_frontend_visible(struct vmsvga_state_s *s)
 static inline void vmsvga_cursor_revoke_frontend(struct vmsvga_state_s *s)
 {
     if (!s->frontend_cursor_active) {
+        s->frontend_cursor_published = NULL;
         return;
     }
     s->frontend_cursor_active = false;
+    s->frontend_cursor_published = NULL;
     vmvga_console_clear_cursor(s->vga.con);
 }
 
@@ -4668,6 +4671,9 @@ static inline void vmsvga_cursor_cache_remove(struct vmsvga_state_s *s,
                                                uint32_t id)
 {
     if (id < VMSVGA_MAX_CURSORS && s->cursor_cache[id] != NULL) {
+        if (s->frontend_cursor_published == s->cursor_cache[id]) {
+            s->frontend_cursor_published = NULL;
+        }
         vmvga_cursor_unref(s->cursor_cache[id]);
         s->cursor_cache[id] = NULL;
     }
@@ -4706,6 +4712,9 @@ static inline void vmsvga_cursor_source_clear(struct vmsvga_state_s *s)
 static inline void vmsvga_cursor_mob_clear(struct vmsvga_state_s *s)
 {
     if (s->mob_cursor_cache != NULL) {
+        if (s->frontend_cursor_published == s->mob_cursor_cache) {
+            s->frontend_cursor_published = NULL;
+        }
         vmvga_cursor_unref(s->mob_cursor_cache);
         s->mob_cursor_cache = NULL;
     }
@@ -4736,8 +4745,11 @@ static inline void vmsvga_cursor_select(struct vmsvga_state_s *s,
 
     qc = vmsvga_cursor_cache_get(s, id);
     if (qc != NULL) {
-        s->frontend_cursor_active = true;
-        vmvga_console_set_cursor(s->vga.con, qc);
+        if (!s->frontend_cursor_active || s->frontend_cursor_published != qc) {
+            s->frontend_cursor_active = true;
+            s->frontend_cursor_published = qc;
+            vmvga_console_set_cursor(s->vga.con, qc);
+        }
     }
 }
 
@@ -4752,8 +4764,11 @@ static inline QEMUCursor *vmsvga_cursor_select_current(struct vmsvga_state_s *s)
     qc = s->mob_cursor_active ? s->mob_cursor_cache
                               : vmsvga_cursor_cache_get(s, s->active_cursor);
     if (qc != NULL) {
-        s->frontend_cursor_active = true;
-        vmvga_console_set_cursor(s->vga.con, qc);
+        if (!s->frontend_cursor_active || s->frontend_cursor_published != qc) {
+            s->frontend_cursor_active = true;
+            s->frontend_cursor_published = qc;
+            vmvga_console_set_cursor(s->vga.con, qc);
+        }
     }
     return qc;
 }
@@ -5256,7 +5271,16 @@ static inline void vmsvga_cursor_define(struct vmsvga_state_s *s,
 
     if (!vmsvga_cursor_source_set(s, c, false)) {
         VPRINT("vmsvga_cursor_define failed to cache/render cursor %u\n", c->id);
+        return;
     }
+    /* Cursor Bypass 3 guests (XP vmx_fb.dll, Linux vmwgfx) define cursor id=1
+     * without writing legacy SVGA_REG_CURSOR_ID or SVGA_CMD_DISPLAY_CURSOR.
+     * Select the newly defined cursor immediately so frontend publication tracks it. */
+    s->mob_cursor_active = false;
+    s->cursor_id_pending = false;
+    s->active_cursor = c->id;
+    s->cursor_dirty = true;
+    vmsvga_cursor_apply(s);
 }
 
 static inline void
@@ -5268,7 +5292,13 @@ vmsvga_rgba_cursor_define(struct vmsvga_state_s *s,
     if (!vmsvga_cursor_source_set(s, c, true)) {
         VPRINT("vmsvga_rgba_cursor_define failed to cache/render cursor %u\n",
                c->id);
+        return;
     }
+    s->mob_cursor_active = false;
+    s->cursor_id_pending = false;
+    s->active_cursor = c->id;
+    s->cursor_dirty = true;
+    vmsvga_cursor_apply(s);
 }
 
 static inline int vmsvga_fifo_length(struct vmsvga_state_s *s)
@@ -7988,19 +8018,29 @@ static void vmsvga_fifo_run_body(struct vmsvga_state_s *s, bool flush_damage,
               cursor.height = vmsvga_fifo_read(s);
               cursor.and_mask_bpp = vmsvga_fifo_read(s);
               cursor.xor_mask_bpp = vmsvga_fifo_read(s);
-              if (cursor.width < 1 || cursor.height < 1 ||
-                  cursor.width > VMSVGA_CURSOR_MAX_DIMENSION ||
-                  cursor.height > VMSVGA_CURSOR_MAX_DIMENSION ||
-                  cursor.hot_x >= cursor.width || cursor.hot_y >= cursor.height ||
-                  (cursor.and_mask_bpp != 1 &&
-                   cursor.and_mask_bpp != vmsvga_active_depth(s)) ||
-                  (cursor.xor_mask_bpp != 1 &&
-                   cursor.xor_mask_bpp != vmsvga_active_depth(s))) {
-                  s->fifo_stop = fifo_start;
-                  s->fifo[SVGA_FIFO_STOP] = cpu_to_le32(s->fifo_stop);
-                  len = 0;
-                  VPRINT("invalid SVGA_CMD_DEFINE_CURSOR command %u\n", cmd);
-                  break;
+              {
+                  uint32_t active_depth = vmsvga_active_depth(s);
+                  bool and_ok = cursor.and_mask_bpp == 1 ||
+                                cursor.and_mask_bpp == active_depth ||
+                                ((cursor.and_mask_bpp == 24 ||
+                                  cursor.and_mask_bpp == 32) &&
+                                 (active_depth == 24 || active_depth == 32));
+                  bool xor_ok = cursor.xor_mask_bpp == 1 ||
+                                cursor.xor_mask_bpp == active_depth ||
+                                ((cursor.xor_mask_bpp == 24 ||
+                                  cursor.xor_mask_bpp == 32) &&
+                                 (active_depth == 24 || active_depth == 32));
+                  if (cursor.width < 1 || cursor.height < 1 ||
+                      cursor.width > VMSVGA_CURSOR_MAX_DIMENSION ||
+                      cursor.height > VMSVGA_CURSOR_MAX_DIMENSION ||
+                      cursor.hot_x >= cursor.width ||
+                      cursor.hot_y >= cursor.height || !and_ok || !xor_ok) {
+                      s->fifo_stop = fifo_start;
+                      s->fifo[SVGA_FIFO_STOP] = cpu_to_le32(s->fifo_stop);
+                      len = 0;
+                      VPRINT("invalid SVGA_CMD_DEFINE_CURSOR command %u\n", cmd);
+                      break;
+                  }
               }
               and_words = SVGA_PIXMAP_SIZE(cursor.width, cursor.height,
                                            cursor.and_mask_bpp);

@@ -9156,6 +9156,9 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
     case 0x15:
         /* Time Stamp Counter and Nominal Core Crystal Clock Leaf */
         if (tcg_enabled() && !kvm_enabled() && !hvf_enabled()) {
+#ifndef CONFIG_USER_ONLY
+            x86_host_freq_get_cpuid15(env->user_tsc_khz, eax, ebx, ecx, edx);
+#else
             uint32_t crystal_hz = env->user_tsc_khz > 0
                 ? (uint32_t)((uint64_t)env->user_tsc_khz * 1000ULL)
                 : 1000000000u;
@@ -9163,6 +9166,7 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             *ebx = 1;
             *ecx = crystal_hz;
             *edx = 0;
+#endif
         } else {
             *eax = 0;
             *ebx = 0;
