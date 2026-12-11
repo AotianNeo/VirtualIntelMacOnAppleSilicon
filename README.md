@@ -36,7 +36,7 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 
 ### Which versions of macOS do I need as the host?
 
-Virtual Aero Glass works on macOS Sequoia 15, macOS Tahoe 26, and macOS 27 Golden Gate on Apple silicon (with Universal support inherited from upstream).
+Virtual Aero Glass requires macOS 27 Golden Gate on Apple silicon.
 
 ### What kind of performance does Virtual Aero Glass offer?
 

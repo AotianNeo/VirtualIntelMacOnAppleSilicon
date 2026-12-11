@@ -65,7 +65,7 @@ Output artifacts:
 ## 3. Step 2 — Build the macOS Host Runtime & App (Apple Silicon)
 
 ### Prerequisites (macOS on Apple Silicon)
-- **macOS 26 / 27** with **Xcode 27** (command line tools & macOS SDK)
+- **macOS 27** with **Xcode 27** (command line tools & macOS SDK)
 - **Homebrew** packages:
   ```bash
   brew install meson ninja pkg-config llvm@15 pixman glib libslirp sdl2 libusb python@3.13
