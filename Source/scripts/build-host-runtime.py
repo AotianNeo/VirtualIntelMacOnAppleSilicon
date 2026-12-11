@@ -157,6 +157,24 @@ def build_angle(webkit_dir: Path, gpu_build: Path) -> Path:
     return angle_dir / 'include'
 
 
+def ensure_pyyaml_env(src_dir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    check = subprocess.run(['python3', '-c', 'import yaml'], env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if check.returncode == 0:
+        return env
+    venv_dir = src_dir / 'pyvenv'
+    venv_py = venv_dir / 'bin/python3'
+    if not venv_py.exists():
+        run([sys.executable, '-m', 'venv', str(venv_dir)])
+    venv_check = subprocess.run([str(venv_py), '-c', 'import yaml'],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if venv_check.returncode != 0:
+        run([str(venv_dir / 'bin/pip'), 'install', 'pyyaml'])
+    env['PATH'] = f'{venv_dir / "bin"}:{env.get("PATH", "")}'
+    return env
+
+
 def meson_build_install(src_dir: Path, build_dir: Path, options: list[str], env: dict[str, str] | None = None) -> None:
     if build_dir.exists():
         shutil.rmtree(build_dir)
@@ -300,6 +318,7 @@ def main() -> int:
                 f'-Dpkg_config_path={pkg_cfg}',
                 f'-Dprefix={gpu_build}',
             ],
+            env=ensure_pyyaml_env(src_dir),
         )
 
     hybrid_pkg = hybrid_build / 'Package'
