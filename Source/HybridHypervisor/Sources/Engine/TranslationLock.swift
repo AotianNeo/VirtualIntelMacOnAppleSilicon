@@ -113,6 +113,11 @@ final class TranslationLock: @unchecked Sendable {
     /// still waking immediately on `unlock()`.
     func lockUnless(timeoutNanos: Int = 100_000, shouldGiveUp: () -> Bool) -> Bool {
         if tryAcquireBit() { return true }
+        let deadline = mach_absolute_time() &+ Self.spinTicks
+        repeat {
+            if shouldGiveUp() { return false }
+            if tryAcquireBit() { return true }
+        } while mach_absolute_time() < deadline
         pthread_mutex_lock(mutex)
         OSAtomicAdd32Barrier(2, state)
         while !tryAcquireBit() {
