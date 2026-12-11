@@ -108,3 +108,4 @@ Virtual Aero Glass / Virtual Intel Mac is made possible thanks to upstream [Virt
 - [XZ Utils](https://tukaani.org/xz/) provides compression for the bundled guest payloads.
 - [VMsvga2](https://sourceforge.net/projects/vmsvga2/) by Zenith432 provides the framebuffer and surface-driver foundation for PassthroughOpenGL.
 - [gfxCardStatus](https://github.com/codykrieger/gfxCardStatus) informs the physical-reference-only Intel GPU selection probe, not the shipped VM runtime.
+- [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (Apache License 2.0, Windows icons by [lammersbjorn](https://github.com/lammersbjorn)) provides the bundled Windows OS icons (Microsoft and Windows trademarks remain the property of Microsoft Corporation).

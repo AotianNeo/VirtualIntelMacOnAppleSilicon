@@ -12,6 +12,7 @@
 #import "VIMGuestAgent.h"
 #import "VIMCPUBackend.h"
 #import "VIMGuestProductImage.h"
+#import "VIMGuestArtwork.h"
 #import "VIMGuestPreparation.h"
 #import "VIMDiagnosticSession.h"
 #import "VIMMojaveOpenGLSelection.h"
@@ -42,6 +43,7 @@
 #import "VIMWindowGeometry.h"
 #import "../compat/VIMForceTermination.h"
 #import "../compat/VIMTigerSoftwareUpdatePolicy.h"
+#import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/QuartzCore.h>
 #import <AVFoundation/AVFoundation.h>
@@ -153,16 +155,19 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
 @interface VIMStoppedMacView : NSView
 @property NSImageView *wallpaper;
 @property NSString *guest;
+@property NSURL *machineURL;
 @property VIMPlayButton *playButton;
 @property NSImageView *mark;
 @property NSTextField *nameField;
-- (instancetype)initWithGuest:(NSString *)guest name:(NSString *)name target:(id)target action:(SEL)action;
+- (instancetype)initWithMachine:(VIMMachine *)machine target:(id)target action:(SEL)action;
 @end
 @implementation VIMStoppedMacView
-- (instancetype)initWithGuest:(NSString *)guest name:(NSString *)name target:(id)target action:(SEL)action {
+- (instancetype)initWithMachine:(VIMMachine *)machine target:(id)target action:(SEL)action {
     if((self=[super initWithFrame:NSZeroRect])) {
-        self.guest=guest;self.wantsLayer=YES;self.layer.masksToBounds=YES;
-        NSImage *image=[NSImage imageNamed:[guest stringByAppendingString:@"Wallpaper"]]?:[NSImage imageNamed:@"tigerWallpaper"];
+        NSString *guest=machine.guest;
+        NSString *name=machine.name;
+        self.guest=guest;self.machineURL=machine.URL;self.wantsLayer=YES;self.layer.masksToBounds=YES;
+        NSImage *image=VIMLibraryThumbnailForMachine(machine);
         self.wallpaper=[NSImageView imageViewWithImage:image];
         self.wallpaper.imageScaling=NSImageScaleProportionallyUpOrDown;
         // This presentation is frame-laid-out, not a sizing contract for the
@@ -180,7 +185,9 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
         self.playButton.toolTip=VIMLocalized(@"session.start-this-mac", @"Start this Mac");self.playButton.accessibilityLabel=[NSString stringWithFormat:VIMLocalized(@"ui.start", @"Start %@"),name];self.playButton.keyEquivalent=@"\r";
         [self addSubview:self.playButton];
         NSImage *product=VIMGuestProductImage(guest);
-        if(!product&&![@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest])
+        if(!product&&VIMIsAnyWindowsGuestIdentifier(guest))
+            product=VIMGuestIconImage(guest);
+        else if(!product&&![@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest])
             product=[NSImage imageNamed:[guest stringByAppendingString:@"Roundel"]];
         self.mark=[NSImageView imageViewWithImage:product?:NSApp.applicationIconImage];
         self.mark.imageScaling=NSImageScaleProportionallyUpOrDown;[self addSubview:self.mark];
@@ -210,7 +217,9 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
 }
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
-    self.wallpaper.image=[NSImage imageNamed:[self.guest stringByAppendingString:@"Wallpaper"]];
+    NSURL *thumbURL=VIMMachineThumbnailURL(self.machineURL);
+    NSImage *thumb=thumbURL?[[NSImage alloc] initWithContentsOfURL:thumbURL]:nil;
+    self.wallpaper.image=(thumb&&thumb.size.width>0&&thumb.size.height>0)?thumb:VIMGuestWallpaperImage(self.guest);
     self.needsLayout=YES;
 }
 @end
@@ -372,6 +381,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)ensureUSBClient;
 @property BOOL usbOperationPending;
 @property BOOL closeAfterShutdown;
+@property NSTimeInterval lastThumbnailCaptureUptime;
+@property NSTimer *thumbnailTimer;
+@property BOOL thumbnailCaptureInFlight;
 @property int machineLock;
 @property NSStackView *statePanel;
 @property NSTextField *stateLabel;
@@ -588,7 +600,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)showStoppedScreen {
     [self ensureWindow];[self installWindowControls:NO];self.window.subtitle=@"";
     self.displayMode=VIMDisplayMode(self.machine.editableConfiguration);self.retinaEnabled=![self.displayMode isEqual:@"scaled"];
-    VIMStoppedMacView *content=[[VIMStoppedMacView alloc] initWithGuest:self.machine.guest name:self.machine.name target:self action:@selector(startAgain:)];
+    VIMStoppedMacView *content=[[VIMStoppedMacView alloc] initWithMachine:self.machine target:self action:@selector(startAgain:)];
     self.window.contentView=content;
     self.window.minSize=NSMakeSize(440,320);self.window.maxSize=NSMakeSize(100000,100000);
     [self.window makeFirstResponder:content.playButton];
@@ -1953,6 +1965,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self showWindow:nil];[self.window makeKeyAndOrderFront:nil];
     [self.displayView updateWindowVisibility];
     [self updateVMActivity];
+    if(windowsGuest) {
+        [self.thumbnailTimer invalidate];
+        self.thumbnailTimer=[NSTimer scheduledTimerWithTimeInterval:60.0 repeats:YES block:^(NSTimer *timer){
+            VIMSession *s=weakSelf;
+            if(s&&s.window.visible&&!s.displayView.displaySleeping)[s captureLibraryThumbnailForced:NO];
+        }];
+    }
     dispatch_async(dispatch_get_main_queue(),^{ [weakSelf.displayView updateWindowVisibility];[weakSelf updateVMActivity]; });
     if(unavailableImages.count) {
         NSDictionary *settings=VIMImageClearedSelections(self.machine.editableConfiguration,unavailableImages);
@@ -4847,7 +4866,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     alert.informativeText=self.machine.windowsGuest?[NSString stringWithFormat:@"Keep it running in the background, or shut down %@. Save your work inside %@ before shutting down. You can return to it from the library.",VIMOperatingSystemName(self.machine.guest),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.keep-it-running-in-the-background-or-shut-down-macos", @"Keep it running in the background, or shut down macOS. Save your work inside this Mac before shutting down. You can return to it from the library.");
     [alert addButtonWithTitle:VIMLocalized(@"session.keep-running", @"Keep Running")];[alert addButtonWithTitle:VIMLocalized(@"menu.shut-down", @"Shut Down")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result){
-        if(result==NSAlertFirstButtonReturn){[self.window orderOut:nil];[self.displayView updateWindowVisibility];[self updateVMActivity];}
+        if(result==NSAlertFirstButtonReturn){[self captureLibraryThumbnailForced:YES];[self.window orderOut:nil];[self.displayView updateWindowVisibility];[self updateVMActivity];}
         else if(result==NSAlertSecondButtonReturn){self.closeAfterShutdown=YES;[self shutdown:self];}
     }];return NO;
 }
@@ -4880,8 +4899,67 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
     }];
 }
+- (void)captureLibraryThumbnailForced:(BOOL)forced {
+    if(!self.machine.windowsGuest||!self.task.running||self.displayView.displaySleeping||!self.machine.URL||self.thumbnailCaptureInFlight)return;
+    NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+    if(!forced&&self.lastThumbnailCaptureUptime>0&&(now-self.lastThumbnailCaptureUptime)<30.0)return;
+    self.lastThumbnailCaptureUptime=now;
+    self.thumbnailCaptureInFlight=YES;
+    NSURL *thumbURL=VIMMachineThumbnailURL(self.machine.URL);
+    __weak typeof(self) weakSelf=self;
+    [self.displayView capturePNG:^(NSData *png){
+        if(!png.length){typeof(self) s=weakSelf;if(s)s.thumbnailCaptureInFlight=NO;return;}
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{@autoreleasepool{
+            BOOL saved=NO;
+            CGImageSourceRef src=CGImageSourceCreateWithData((__bridge CFDataRef)png,NULL);
+            if(src) {
+                CGImageRef full=CGImageSourceCreateImageAtIndex(src,0,NULL);
+                if(full) {
+                    uint8_t sample[16*10*4]={0};
+                    CGColorSpaceRef cs=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                    CGContextRef ctx=CGBitmapContextCreate(sample,16,10,8,16*4,cs,(CGBitmapInfo)kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+                    if(ctx) {
+                        CGContextSetInterpolationQuality(ctx,kCGInterpolationMedium);
+                        CGContextDrawImage(ctx,CGRectMake(0,0,16,10),full);
+                        double lum=0;
+                        for(size_t i=0;i<16*10;i++){uint8_t *p=sample+i*4;lum+=0.299*p[0]+0.587*p[1]+0.114*p[2];}
+                        lum/=160.0;
+                        if(lum>=4.0) {
+                            CGImageRef thumb=CGImageSourceCreateThumbnailAtIndex(src,0,(__bridge CFDictionaryRef)@{
+                                (id)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
+                                (id)kCGImageSourceCreateThumbnailWithTransform:@YES,
+                                (id)kCGImageSourceThumbnailMaxPixelSize:@640});
+                            if(thumb) {
+                                NSMutableData *jpeg=[NSMutableData data];
+                                CGImageDestinationRef dest=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpeg,CFSTR("public.jpeg"),1,NULL);
+                                if(dest) {
+                                    CGImageDestinationAddImage(dest,thumb,(__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality:@0.82});
+                                    if(CGImageDestinationFinalize(dest)) {
+                                        [NSFileManager.defaultManager createDirectoryAtURL:thumbURL.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+                                        saved=[jpeg writeToURL:thumbURL atomically:YES];
+                                    }
+                                    CFRelease(dest);
+                                }
+                                CGImageRelease(thumb);
+                            }
+                        }
+                        CGContextRelease(ctx);
+                    }
+                    if(cs)CGColorSpaceRelease(cs);
+                    CGImageRelease(full);
+                }
+                CFRelease(src);
+            }
+            dispatch_async(dispatch_get_main_queue(),^{
+                typeof(self) s=weakSelf;if(s)s.thumbnailCaptureInFlight=NO;
+                if(saved)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMMachineThumbnailUpdated" object:thumbURL];
+            });
+        }});
+    }];
+}
 - (void)shutdown:(id)sender {
     if(!self.task.running||self.shutdownRequested||self.preparing)return;
+    [self captureLibraryThumbnailForced:YES];
     self.relaunchForGraphics=NO;
     self.forceResetRequested=NO;self.shutdownRequested=YES;self.shutdownButton.enabled=NO;[self.displayView releasePressedKeys];
     self.guestStatus.stringValue=self.machine.windowsGuest?[NSString stringWithFormat:@"Asking %@ to shut down…",VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.asking-macos-to-shut-down", @"Asking macOS to shut down…");
@@ -4941,6 +5019,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!self.task.running)return;
     void (^stop)(void)=^{
         if(!self.task.running)return;
+        [self captureLibraryThumbnailForced:YES];
         self.forceResetRequested=NO;self.relaunchForGraphics=NO;self.relaunchForGuestReboot=NO;self.shutdownRequested=YES;VIMForceTerminateTask(self.task);
     };
     if(VIMSkipsDevelopmentPowerConfirmation()){stop();return;}
@@ -4978,6 +5057,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.guestTimer invalidate];self.guestTimer=nil;[self.guestAgent close];
     [self.statusTimer invalidate];self.statusTimer=nil;
     [self.performanceTimer invalidate];self.performanceTimer=nil;
+    [self.thumbnailTimer invalidate];self.thumbnailTimer=nil;
     if(self.performancePopover.shown)[self.performancePopover close];
     [self.resizeTimer invalidate];self.resizeTimer=nil;
     self.displayView.inputHandler=nil;
@@ -5067,7 +5147,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self updateVMActivity];
 }
 - (void)windowDidBecomeMain:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
-- (void)windowDidResignMain:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
+- (void)windowDidResignMain:(NSNotification *)notification { [self captureLibraryThumbnailForced:NO];[self.displayView updateWindowVisibility];[self updateVMActivity]; }
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     if(self.restoreToolbarAfterFullScreen) {
         self.window.toolbar.visible=YES;self.restoreToolbarAfterFullScreen=NO;

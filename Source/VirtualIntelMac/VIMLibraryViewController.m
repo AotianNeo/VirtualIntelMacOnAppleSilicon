@@ -11,6 +11,7 @@
 #import "VIMAlerts.h"
 #import "VIMToolbarAppearance.h"
 #import "VIMGuestFamilies.h"
+#import "VIMGuestArtwork.h"
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <fcntl.h>
@@ -231,6 +232,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     self.machines=@[];self.visibleMachines=@[];
     for(NSString *name in @[@"VIMLibraryChanged",@"VIMMachineRelocated",NSApplicationDidBecomeActiveNotification])
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refresh:) name:name object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(thumbnailUpdated:) name:@"VIMMachineThumbnailUpdated" object:nil];
     [self reloadLibrary];
 }
 - (void)viewDidAppear {
@@ -331,6 +333,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 - (void)controlTextDidChange:(NSNotification *)notification {[self applyFilter];}
 - (void)newMac:(id)sender {[VIMNewMachineWindow showWithInstaller:nil guest:nil];}
 - (void)refresh:(id)sender {[self reloadLibrary];}
+- (void)thumbnailUpdated:(NSNotification *)notification {[self.table reloadData];}
 - (void)showLibrary {self.wantsLibraryWindow=YES;self.libraryRequestedExplicitly=YES;[self reloadLibrary];}
 - (NSString *)catalogKeyForLibrary:(NSURL *)library {return [@"VIMLibraryKnown-" stringByAppendingString:library.path];}
 - (NSString *)catalogKey {return [self catalogKeyForLibrary:VIMLibraryLocation.currentURL];}
@@ -571,7 +574,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     // AppKit has aspect-fit but no aspect-fill enum: size the image view to
     // cover the pane and let the container crop, without custom image drawing.
     NSView *thumbnail=[NSView new];thumbnail.wantsLayer=YES;thumbnail.layer.masksToBounds=YES;
-    NSImage *wallpaper=[NSImage imageNamed:[machine.guest stringByAppendingString:@"Wallpaper"]]?:[NSImage imageNamed:@"tigerWallpaper"];
+    NSImage *wallpaper=VIMLibraryThumbnailForMachine(machine);
     // A disconnected/previously registered package may have no saved OS type.
     // imageViewWithImage: asserts on nil; the recovery row must remain usable
     // even when its artwork (or the package itself) is unavailable.

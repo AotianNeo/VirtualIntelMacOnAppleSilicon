@@ -1,6 +1,7 @@
 #import "VIMLocalization.h"
 #import "VIMGuestFamilies.h"
 #import "VIMMachine.h"
+#import "VIMLocalization.h"
 #import "VIMCPUBackend.h"
 #import "VIMToolPropertyList.h"
 #import "VIMImageSlots.h"
@@ -1094,19 +1095,19 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(NSURL *)installerISO
     library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error {
     if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {
-        Fail(error,@"Choose Windows 7 or Windows Vista, a valid name, and a disk size from 20 to 2048 GB.");return nil;
+        Fail(error,VIMLocalized(@"creation.windows-invalid-parameters", @"Choose Windows 7 or Windows Vista, a valid name, and a disk size from 20 to 2048 GB."));return nil;
     }
     NSFileManager *fm=NSFileManager.defaultManager;
     library=[VIMLibraryLocation machinesURLForLibrary:library];
     if(![fm createDirectoryAtURL:library withIntermediateDirectories:YES attributes:nil error:error])return nil;
     NSNumber *regular=nil;
     if(!qemuImage.isFileURL||![qemuImage.URLByResolvingSymlinksInPath getResourceValue:&regular forKey:NSURLIsRegularFileKey error:error]||!regular.boolValue) {
-        Fail(error,@"The qemu-img disk tool is missing from the application runtime.");return nil;
+        Fail(error,VIMLocalized(@"creation.missing-qemu-img-runtime", @"The qemu-img disk tool is missing from the application runtime."));return nil;
     }
     if(installerISO) {
         NSNumber *isoRegular=nil;
         if(!installerISO.isFileURL||![installerISO.URLByResolvingSymlinksInPath getResourceValue:&isoRegular forKey:NSURLIsRegularFileKey error:error]||!isoRegular.boolValue) {
-            Fail(error,@"The selected Windows ISO image could not be found.");return nil;
+            Fail(error,VIMLocalized(@"creation.windows-iso-not-found", @"The selected Windows ISO image could not be found."));return nil;
         }
     }
     NSString *identifier=NSUUID.UUID.UUIDString;
@@ -1151,7 +1152,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     NSMutableDictionary *configuration=[VIMNetworkConfigurationWithDefaults(base,library,destination) mutableCopy];
     if(!configuration) {
         [fm removeItemAtURL:stage error:nil];
-        Fail(error,@"No local connection ports are available. Close unused virtual machines or network services, then try again.");
+        Fail(error,VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual Macs or network services, then try again."));
         return nil;
     }
     if(!Save(configuration,[stage URLByAppendingPathComponent:@"Machine.plist"],error)) {

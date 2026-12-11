@@ -9,7 +9,7 @@ NS_INLINE BOOL VIMIsWindowsGuest(NSString *guest) {
 /// Every guest the app can create, oldest first. One source of truth for the
 /// creation grid, the installer catalog and per-family policy below.
 NS_INLINE NSArray<NSString *> *VIMSupportedGuests(void) {
-    return @[@"win7",@"vista",
+    return @[@"vista",@"win7",
              @"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",
              @"elcapitan",@"sierra",@"highsierra",@"mojave",@"catalina",@"bigsur",
              @"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"];
@@ -32,10 +32,10 @@ NS_INLINE BOOL VIMIsPostBigSurGuest(NSString *guest) {
     return [@[@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
 }
 
-// Creation wizard targets Windows 7 and Windows Vista by default.
+// Creation wizard targets Windows Vista and Windows 7 (oldest first).
 NS_INLINE NSArray<NSString *> *VIMCreationGuestChoices(BOOL experimental) {
     (void)experimental;
-    return @[@"win7",@"vista"];
+    return @[@"vista",@"win7"];
 }
 
 // Budget populated System/Data bytes, their sparse QCOW2 export and working

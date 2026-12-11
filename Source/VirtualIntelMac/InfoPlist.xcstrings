@@ -1,89 +1,89 @@
 {
-  "sourceLanguage" : "en",
-  "strings" : {
-    "CFBundleName" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Virtual Aero Glass"
+  "sourceLanguage": "en",
+  "strings": {
+    "CFBundleName": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Virtual Aero Glass"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Virtual Aero Glass"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Virtual Aero Glass"
           }
         }
       }
     },
-    "NSHumanReadableCopyright" : {
-      "comment" : "Copyright (human-readable)",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : ""
+    "NSHumanReadableCopyright": {
+      "comment": "Copyright (human-readable)",
+      "extractionState": "extracted_with_value",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "new",
+            "value": ""
           }
         }
       },
-      "shouldTranslate" : false
+      "shouldTranslate": false
     },
-    "NSMicrophoneUsageDescription" : {
-      "comment" : "System permission prompt.",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Allow your Windows virtual machines to use this Mac’s microphone when a guest app records audio."
+    "NSMicrophoneUsageDescription": {
+      "comment": "System permission prompt.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow your Windows virtual machines to use this Mac’s microphone when a guest app records audio."
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "允许 Windows 虚拟机在客户机应用录音时使用此 Mac 的麦克风。"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许Windows虚拟机在客户机应用录音时使用此Mac的麦克风。"
           }
         }
       }
     },
-    "NSRemovableVolumesUsageDescription" : {
-      "comment" : "System permission prompt.",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Allow a USB drive you choose to be connected to your Windows virtual machine instead of this Mac."
+    "NSRemovableVolumesUsageDescription": {
+      "comment": "System permission prompt.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow a USB drive you choose to be connected to your Windows virtual machine instead of this Mac."
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "允许将你选择的 USB 驱动器连接到 Windows 虚拟机使用。"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许将你选择的USB驱动器连接到Windows虚拟机使用。"
           }
         }
       }
     },
-    "CFBundleDisplayName" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Virtual Aero Glass"
+    "CFBundleDisplayName": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Virtual Aero Glass"
           }
         },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Virtual Aero Glass"
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Virtual Aero Glass"
           }
         }
       }
     }
   },
-  "version" : "1.0"
+  "version": "1.0"
 }
