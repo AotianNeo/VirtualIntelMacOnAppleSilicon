@@ -1,4 +1,4 @@
-name: Release Windows Edition (Apple Silicon)
+name: Release Windows Edition (Apple Silicon via Linux Cross-Build)
 
 on:
   push:
@@ -30,154 +30,78 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MACOSX_DEPLOYMENT_TARGET: '11.0'
-  HOMEBREW_NO_AUTO_UPDATE: '1'
-  HOMEBREW_NO_INSTALL_CLEANUP: '1'
   DXVK_COMMIT: '40e01640396d03f9fddeb697f5ee00ae893ecb75'
   DXBC_SPIRV_COMMIT: 'bf14419e5fa7eacb817b7b632f03cb61d61bbad7'
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build-and-release:
-    name: Build & Package Apple Silicon AppKit Bundle
-    runs-on: macos-latest
-    timeout-minutes: 90
+    name: Cross-Build & Package Apple Silicon AppKit Bundle (Ubuntu 26.04 ARM64)
+    runs-on: ubuntu-26.04-arm
+    container:
+      image: swift:6.4.3-resolute
+    timeout-minutes: 60
 
     steps:
-      - name: Verify Apple Silicon runner environment
-        run: |
-          set -euo pipefail
-          arch="$(uname -m)"
-          echo "Architecture: $arch"
-          if [ "$arch" != "arm64" ]; then
-            echo "::error::Expected arm64 Apple Silicon runner, got $arch"
-            exit 1
-          fi
-          xcodebuild -version
-          swift --version
-          echo "Logical CPUs: $(sysctl -n hw.ncpu)"
-          echo "kern.hv_support: $(sysctl -n kern.hv_support 2>/dev/null || echo unknown)"
-
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
-      - name: Install Homebrew build dependencies
+      - name: Install Linux cross-build toolchain & rcodesign
         run: |
           set -euo pipefail
-          brew install \
-            python@3.12 \
-            meson \
-            ninja \
-            pkgconf \
-            glib \
-            pixman \
-            libslirp \
-            dtc \
-            nasm \
-            gnutls \
-            jpeg-turbo \
-            libpng \
-            zstd \
-            libssh \
-            libusb \
-            gettext \
-            molten-vk \
-            vulkan-loader \
-            vulkan-headers \
-            glslang \
-            sdl2-compat
-          BREW_PY="$(brew --prefix python@3.12)/libexec/bin/python3"
-          if [ -x "$BREW_PY" ]; then
-            echo "VIM_BUILD_PYTHON=$BREW_PY" >> "$GITHUB_ENV"
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential clang lld llvm cmake meson ninja-build pkg-config \
+            python3 python3-pip python3-venv python3-pil librsvg2-bin \
+            nasm git curl jq zstd xz-utils \
+            zip unzip file patch cpio xorriso glslang-tools nodejs \
+            libxml2-dev libssl-dev zlib1g-dev ca-certificates
+          if ! command -v rcodesign >/dev/null 2>&1; then
+            RC_URL=$(curl -fsSL https://api.github.com/repos/indygreg/apple-platform-rs/releases \
+              | jq -r '[.[] | select(.tag_name | startswith("apple-codesign/"))][0].assets[] | select(.name | test("aarch64-unknown-linux-musl\\.tar\\.gz$")) | .browser_download_url')
+            curl -fsSL "$RC_URL" | tar -xz -C /tmp
+            mv /tmp/apple-codesign-*/rcodesign /usr/local/bin/rcodesign
+            chmod +x /usr/local/bin/rcodesign
+            rm -rf /tmp/apple-codesign-*
           fi
-          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          uname -a
+          swift --version
+          clang --version | head -n 1
+          ld64.lld --version
+          llvm-install-name-tool --version | head -n 1
+          rcodesign --version
 
-      - name: Restore cached aero-runtime (MoltenVK + DXVK + WSI shim)
-        id: cache-aero
+      - name: Restore cached Apple SDK, Homebrew arm64 bottles, and aero-runtime
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/aero-runtime
-          key: aero-runtime-arm64-${{ env.DXVK_COMMIT }}-${{ github.event.inputs.aero_runtime_repo || 'default' }}
+          path: |
+            ${{ runner.temp }}/cross-cache
+            ${{ runner.temp }}/aero-runtime
+          key: linux-cross-arm64-v1-${{ env.DXVK_COMMIT }}-${{ github.event.inputs.aero_runtime_repo || 'default' }}
+          restore-keys: |
+            linux-cross-arm64-v1-
 
-      - name: Stage or build aero-runtime cleanly (optional fallback)
-        env:
-          AERO_REPO: ${{ github.event.inputs.aero_runtime_repo || 'https://github.com/The-Sequence/aero-on-apple-silicon.git' }}
+      - name: Fetch official Apple MacOSX.sdk (~58 MiB CDN pkg, no Apple ID required)
         run: |
           set -euo pipefail
-          AERO_DIR="${{ runner.temp }}/aero-runtime"
-          mkdir -p "$AERO_DIR/lib" "$AERO_DIR/share/vulkan/icd.d"
-          BREW_PREFIX="$(brew --prefix)"
+          python3 Source/scripts/cross-linux/fetch-apple-sdk.py \
+            --out "${{ runner.temp }}/apple-sdk" \
+            --cache "${{ runner.temp }}/cross-cache/apple-pkg" \
+            --write-path-file "${{ runner.temp }}/apple-sdk-path.txt"
+          SDK_PATH="$(cat "${{ runner.temp }}/apple-sdk-path.txt")"
+          echo "APPLE_MACOS_SDK=$SDK_PATH" >> "$GITHUB_ENV"
+          echo "Using Apple CDN SDK: $SDK_PATH"
 
-          # Always stage MoltenVK & Vulkan Loader from Homebrew when available.
-          if [ -f "$BREW_PREFIX/opt/molten-vk/lib/libMoltenVK.dylib" ]; then
-            cp -f "$BREW_PREFIX/opt/molten-vk/lib/libMoltenVK.dylib" "$AERO_DIR/lib/"
-            chmod u+w "$AERO_DIR/lib/libMoltenVK.dylib"
-            install_name_tool -id @rpath/libMoltenVK.dylib "$AERO_DIR/lib/libMoltenVK.dylib"
-          fi
-          if [ -f "$BREW_PREFIX/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json" ]; then
-            cp -f "$BREW_PREFIX/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json" "$AERO_DIR/share/vulkan/icd.d/"
-          elif [ -f "$BREW_PREFIX/opt/molten-vk/share/vulkan/icd.d/MoltenVK_icd.json" ]; then
-            cp -f "$BREW_PREFIX/opt/molten-vk/share/vulkan/icd.d/MoltenVK_icd.json" "$AERO_DIR/share/vulkan/icd.d/"
-          fi
-          if ls "$BREW_PREFIX/opt/vulkan-loader/lib"/libvulkan*.dylib >/dev/null 2>&1; then
-            cp -af "$BREW_PREFIX/opt/vulkan-loader/lib"/libvulkan*.dylib "$AERO_DIR/lib/"
-            if [ -f "$AERO_DIR/lib/libvulkan.1.dylib" ] && [ ! -L "$AERO_DIR/lib/libvulkan.1.dylib" ]; then
-              chmod u+w "$AERO_DIR/lib/libvulkan.1.dylib"
-              install_name_tool -id @rpath/libvulkan.1.dylib "$AERO_DIR/lib/libvulkan.1.dylib"
-            fi
-          fi
-
-          export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-
-          # Build DXVK + WSI shim if not already cached and AERO_REPO is reachable.
-          if [ ! -f "$AERO_DIR/lib/libdxvk_d3d11.0.dylib" ] && [ -n "$AERO_REPO" ]; then
-            WORK="${{ runner.temp }}/aero-build"
-            rm -rf "$WORK"
-            mkdir -p "$WORK"
-            if git clone --depth 1 "$AERO_REPO" "$WORK/aero"; then
-              if [ -f "$WORK/aero/src/wsishim/vmsvga3d_wsi_shim.c" ]; then
-                clang -O2 -dynamiclib \
-                  -o "$AERO_DIR/lib/libvmsvga3d_wsi.dylib" \
-                  -install_name @rpath/libvmsvga3d_wsi.dylib \
-                  "$WORK/aero/src/wsishim/vmsvga3d_wsi_shim.c"
-              fi
-              if git clone --recursive https://github.com/doitsujin/dxvk.git "$WORK/dxvk"; then
-                (
-                  cd "$WORK/dxvk"
-                  git checkout "$DXVK_COMMIT"
-                  git submodule update --init --recursive
-                  if [ -d subprojects/dxbc-spirv ]; then
-                    (cd subprojects/dxbc-spirv && git checkout "$DXBC_SPIRV_COMMIT")
-                  fi
-                  for p in dxvk-macos.patch dxvk-async-pipelines.patch; do
-                    [ -f "$WORK/aero/patches/$p" ] && patch -p1 < "$WORK/aero/patches/$p"
-                  done
-                  [ -f "$WORK/aero/patches/dxbc-spirv-dref.patch" ] && \
-                    (cd subprojects/dxbc-spirv && patch -p1 < "$WORK/aero/patches/dxbc-spirv-dref.patch")
-                  [ -f "$WORK/aero/patches/libdisplay-info-macos.patch" ] && \
-                    ((cd subprojects/libdisplay-info && patch -p1 < "$WORK/aero/patches/libdisplay-info-macos.patch") || true)
-                  meson setup build-native \
-                    --buildtype release \
-                    -Dnative_sdl2=enabled \
-                    -Dnative_glfw=disabled \
-                    -Dc_args="-I$BREW_PREFIX/include" \
-                    -Dcpp_args="-I$BREW_PREFIX/include"
-                  ninja -C build-native -j"$(sysctl -n hw.ncpu)"
-                  cp -f build-native/src/d3d9/libdxvk_d3d9.0.dylib "$AERO_DIR/lib/" || true
-                  cp -f build-native/src/d3d11/libdxvk_d3d11.0.dylib \
-                        build-native/src/dxgi/libdxvk_dxgi.0.dylib "$AERO_DIR/lib/" || true
-                  install_name_tool -add_rpath @loader_path "$AERO_DIR/lib/libdxvk_d3d11.0.dylib" 2>/dev/null || true
-                  install_name_tool -add_rpath @loader_path "$AERO_DIR/lib/libdxvk_dxgi.0.dylib" 2>/dev/null || true
-                ) || echo "::warning::DXVK build failed; continuing with --allow-missing-aero-runtime"
-              else
-                echo "::warning::Could not clone doitsujin/dxvk; continuing with --allow-missing-aero-runtime"
-              fi
-            else
-              echo "::warning::aero-runtime repo unreachable ($AERO_REPO); continuing with --allow-missing-aero-runtime"
-            fi
-          fi
-          ls -la "$AERO_DIR/lib"
+      - name: Fetch Homebrew arm64 bottle sysroot from ghcr.io
+        run: |
+          set -euo pipefail
+          python3 Source/scripts/cross-linux/fetch-brew-sysroot.py \
+            --out "${{ runner.temp }}/brew-sysroot" \
+            --cache "${{ runner.temp }}/cross-cache/brew-bottles"
 
       - name: Stage optional XP VMware Tools ISO if provided
         env:
@@ -192,97 +116,33 @@ jobs:
             echo "Proprietary XP VMware Tools ISO URL not set; bundling open-source runtime only."
           fi
 
-      - name: Build HybridEngine, qemu-win-appkit, and Release Virtual Intel Mac.app
+      - name: Cross-build HybridEngine, aero-runtime, QEMU, AppKit & package .zip/.dmg
         run: |
           set -euo pipefail
-          PY="${VIM_BUILD_PYTHON:-python3}"
           EXTRA_ARGS=()
           if [ -n "${VIM_XP_VMWARE_TOOLS_ISO:-}" ] && [ -f "${VIM_XP_VMWARE_TOOLS_ISO}" ]; then
             EXTRA_ARGS+=(--xp-vmware-tools-iso "${VIM_XP_VMWARE_TOOLS_ISO}")
           fi
-          "$PY" Source/scripts/build-win-appkit.py \
+          python3 Source/scripts/cross-linux/build-release-linux.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --sdk "$APPLE_MACOS_SDK" \
+            --brew-sysroot "${{ runner.temp }}/brew-sysroot" \
             --aero-runtime "${{ runner.temp }}/aero-runtime" \
-            --output "${{ runner.temp }}/out/Virtual Intel Mac.app" \
-            --jobs "$(sysctl -n hw.ncpu)" \
-            --allow-missing-aero-runtime \
+            --aero-repo "${{ github.event.inputs.aero_runtime_repo || 'https://github.com/The-Sequence/aero-on-apple-silicon.git' }}" \
+            --work "${{ runner.temp }}/cross-work" \
+            --output-app "${{ runner.temp }}/out/Virtual Intel Mac.app" \
+            --dist "${{ runner.temp }}/dist" \
+            --jobs "$(nproc)" \
             ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
-      - name: Run unit tests & verify self-contained bundle
+      - name: Run pure-Linux L1/L2/L3 verification suite
         run: |
           set -euo pipefail
-          APP="${{ runner.temp }}/out/Virtual Intel Mac.app"
-          RT="$APP/Contents/Resources/Runtime"
-
-          echo "=== 1. AppKit machine configuration unit tests ==="
-          ./Source/scripts/test-machine-configuration
-
-          echo "=== 2. Verify codesign, entitlements, and zero dev dylib paths ==="
-          codesign --verify --deep --strict --verbose=2 "$APP"
-          codesign -d --entitlements :- "$RT/bin/qemu-system-x86_64" | grep -q "com.apple.security.hypervisor"
-          for bin in "$RT/bin/qemu-system-x86_64" "$RT/bin/qemu-img" "$RT"/lib/*.dylib "$RT"/aero-runtime/lib/*.dylib; do
-            [ -e "$bin" ] || continue
-            if otool -L "$bin" | grep -E '/opt/homebrew|/usr/local|/Users/'; then
-              echo "::error::Non-relocated dylib reference in $bin"
-              exit 1
-            fi
-          done
-          test -f "$RT/Firmware/OVMF_CODE.fd"
-          test -f "$RT/pc-bios/bios-256k.bin"
-
-          echo "=== 3. HVDBT engine unit check (when nested Hypervisor is available) ==="
-          if [ "$(sysctl -n kern.hv_support 2>/dev/null || echo 0)" = "1" ]; then
-            if ./Source/HybridHypervisor/Tests/test-legacy32.py; then
-              echo "test-legacy32.py PASSED"
-            else
-              echo "::warning::test-legacy32.py exited non-zero (nested HVF may be restricted inside CI VM)"
-            fi
-          else
-            echo "Skipping HVDBT runtime test: kern.hv_support != 1 in CI VM"
-          fi
-
-      - name: Package .zip, .dmg, and SHA256SUMS
-        run: |
-          set -euo pipefail
-          APP="${{ runner.temp }}/out/Virtual Intel Mac.app"
-          DIST="${{ runner.temp }}/dist"
-          STAGE="${{ runner.temp }}/stage"
-          rm -rf "$DIST" "$STAGE"
-          mkdir -p "$DIST" "$STAGE/Virtual Intel Mac"
-
-          /usr/bin/ditto --noextattr --noacl "$APP" "$STAGE/Virtual Intel Mac/Virtual Intel Mac.app"
-          cp -f README.md LICENSE "$STAGE/Virtual Intel Mac/"
-          if [ -f "Source/support/How to Open Virtual Intel Mac.webloc" ]; then
-            cp -f "Source/support/How to Open Virtual Intel Mac.webloc" "$STAGE/Virtual Intel Mac/"
-          fi
-          codesign --verify --deep --strict "$STAGE/Virtual Intel Mac/Virtual Intel Mac.app"
-
-          ZIP_PATH="$DIST/VirtualIntelMac-WindowsEdition-arm64.zip"
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$STAGE/Virtual Intel Mac" "$ZIP_PATH"
-          /usr/bin/unzip -tq "$ZIP_PATH"
-
-          DMG_STAGE="${{ runner.temp }}/dmg-stage"
-          rm -rf "$DMG_STAGE"
-          mkdir -p "$DMG_STAGE"
-          /usr/bin/ditto --noextattr --noacl "$APP" "$DMG_STAGE/Virtual Intel Mac.app"
-          ln -s /Applications "$DMG_STAGE/Applications"
-          cp -f README.md LICENSE "$DMG_STAGE/"
-          if [ -f "Source/support/How to Open Virtual Intel Mac.webloc" ]; then
-            cp -f "Source/support/How to Open Virtual Intel Mac.webloc" "$DMG_STAGE/"
-          fi
-          DMG_PATH="$DIST/VirtualIntelMac-WindowsEdition-arm64.dmg"
-          hdiutil create \
-            -volname "Virtual Intel Mac" \
-            -srcfolder "$DMG_STAGE" \
-            -ov \
-            -format UDZO \
-            "$DMG_PATH"
-
-          (
-            cd "$DIST"
-            shasum -a 256 *.zip *.dmg > SHA256SUMS
-            shasum -a 256 -c SHA256SUMS
-            cat SHA256SUMS
-          )
+          python3 Source/scripts/cross-linux/verify-linux.py \
+            --app "${{ runner.temp }}/out/Virtual Intel Mac.app" \
+            --dist "${{ runner.temp }}/dist" \
+            --repo "$GITHUB_WORKSPACE" \
+            --work "${{ runner.temp }}/cross-work"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -294,7 +154,7 @@ jobs:
             ${{ runner.temp }}/dist/SHA256SUMS
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == true
+        if: ${{ !env.ACT && (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == true) }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.ref_name }}
