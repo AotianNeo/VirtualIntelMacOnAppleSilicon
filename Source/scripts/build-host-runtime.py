@@ -84,6 +84,13 @@ def ensure_repo(name: str, spec: dict, src_dir: Path, repo_root: Path, skip_fetc
                 else:
                     run(['git', 'fetch', 'origin', commit], cwd=dest)
             run(['git', 'checkout', '--detach', commit], cwd=dest)
+            if not sparse_paths and (dest / '.gitmodules').is_file():
+                sub_res = subprocess.run(
+                    ['git', 'submodule', 'update', '--init', '--recursive', '--depth', '1'],
+                    cwd=str(dest),
+                )
+                if sub_res.returncode != 0:
+                    run(['git', 'submodule', 'update', '--init', '--recursive'], cwd=dest)
         else:
             head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=str(dest), text=True).strip()
             if head != commit:

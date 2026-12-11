@@ -112,7 +112,7 @@ jobs:
 
       - name: Install Homebrew dependencies
         run: |
-          brew install meson ninja pkg-config llvm@15 pixman glib libslirp sdl2 libusb
+          brew install meson ninja pkg-config llvm@15 zstd pixman glib libslirp sdl2 libusb
 
       - name: Cache host GPU runtime (ANGLE, libepoxy, DXMT, virglrenderer)
         uses: actions/cache@v6

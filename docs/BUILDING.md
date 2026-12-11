@@ -68,7 +68,7 @@ Output artifacts:
 - **macOS 27** with **Xcode 27** (command line tools & macOS SDK)
 - **Homebrew** packages:
   ```bash
-  brew install meson ninja pkg-config llvm@15 pixman glib libslirp sdl2 libusb python@3.13
+  brew install meson ninja pkg-config llvm@15 zstd pixman glib libslirp sdl2 libusb python@3.13
   ```
 
 ### 3.1 Build Host GPU Runtime, HybridHypervisor & QEMU
