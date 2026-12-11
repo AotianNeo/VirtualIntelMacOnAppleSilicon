@@ -79,8 +79,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ${{ runner.temp }}/cross-cache
-            ${{ runner.temp }}/aero-runtime
+            .cross-build/cross-cache
+            .cross-build/aero-runtime
           key: linux-cross-arm64-v1-${{ env.DXVK_COMMIT }}-${{ github.event.inputs.aero_runtime_repo || 'default' }}
           restore-keys: |
             linux-cross-arm64-v1-
@@ -89,10 +89,10 @@ jobs:
         run: |
           set -euo pipefail
           python3 Source/scripts/cross-linux/fetch-apple-sdk.py \
-            --out "${{ runner.temp }}/apple-sdk" \
-            --cache "${{ runner.temp }}/cross-cache/apple-pkg" \
-            --write-path-file "${{ runner.temp }}/apple-sdk-path.txt"
-          SDK_PATH="$(cat "${{ runner.temp }}/apple-sdk-path.txt")"
+            --out "$GITHUB_WORKSPACE/.cross-build/apple-sdk" \
+            --cache "$GITHUB_WORKSPACE/.cross-build/cross-cache/apple-pkg" \
+            --write-path-file "$GITHUB_WORKSPACE/.cross-build/apple-sdk-path.txt"
+          SDK_PATH="$(cat "$GITHUB_WORKSPACE/.cross-build/apple-sdk-path.txt")"
           echo "APPLE_MACOS_SDK=$SDK_PATH" >> "$GITHUB_ENV"
           echo "Using Apple CDN SDK: $SDK_PATH"
 
@@ -100,8 +100,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 Source/scripts/cross-linux/fetch-brew-sysroot.py \
-            --out "${{ runner.temp }}/brew-sysroot" \
-            --cache "${{ runner.temp }}/cross-cache/brew-bottles"
+            --out "$GITHUB_WORKSPACE/.cross-build/brew-sysroot" \
+            --cache "$GITHUB_WORKSPACE/.cross-build/cross-cache/brew-bottles"
 
       - name: Stage optional XP VMware Tools ISO if provided
         env:
@@ -109,9 +109,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$VIM_XP_VMWARE_TOOLS_ISO_URL" ]; then
-            mkdir -p "${{ runner.temp }}/guest-tools"
-            curl -fL "$VIM_XP_VMWARE_TOOLS_ISO_URL" -o "${{ runner.temp }}/guest-tools/VMware-Tools-XP-winPreVista.iso"
-            echo "VIM_XP_VMWARE_TOOLS_ISO=${{ runner.temp }}/guest-tools/VMware-Tools-XP-winPreVista.iso" >> "$GITHUB_ENV"
+            mkdir -p "$GITHUB_WORKSPACE/.cross-build/guest-tools"
+            curl -fL "$VIM_XP_VMWARE_TOOLS_ISO_URL" -o "$GITHUB_WORKSPACE/.cross-build/guest-tools/VMware-Tools-XP-winPreVista.iso"
+            echo "VIM_XP_VMWARE_TOOLS_ISO=$GITHUB_WORKSPACE/.cross-build/guest-tools/VMware-Tools-XP-winPreVista.iso" >> "$GITHUB_ENV"
           else
             echo "Proprietary XP VMware Tools ISO URL not set; bundling open-source runtime only."
           fi
@@ -126,12 +126,12 @@ jobs:
           python3 Source/scripts/cross-linux/build-release-linux.py \
             --repo "$GITHUB_WORKSPACE" \
             --sdk "$APPLE_MACOS_SDK" \
-            --brew-sysroot "${{ runner.temp }}/brew-sysroot" \
-            --aero-runtime "${{ runner.temp }}/aero-runtime" \
+            --brew-sysroot "$GITHUB_WORKSPACE/.cross-build/brew-sysroot" \
+            --aero-runtime "$GITHUB_WORKSPACE/.cross-build/aero-runtime" \
             --aero-repo "${{ github.event.inputs.aero_runtime_repo || 'https://github.com/The-Sequence/aero-on-apple-silicon.git' }}" \
-            --work "${{ runner.temp }}/cross-work" \
-            --output-app "${{ runner.temp }}/out/Virtual Intel Mac.app" \
-            --dist "${{ runner.temp }}/dist" \
+            --work "$GITHUB_WORKSPACE/.cross-build/cross-work" \
+            --output-app "$GITHUB_WORKSPACE/.cross-build/out/Virtual Intel Mac.app" \
+            --dist "$GITHUB_WORKSPACE/.cross-build/dist" \
             --jobs "$(nproc)" \
             ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
@@ -139,19 +139,19 @@ jobs:
         run: |
           set -euo pipefail
           python3 Source/scripts/cross-linux/verify-linux.py \
-            --app "${{ runner.temp }}/out/Virtual Intel Mac.app" \
-            --dist "${{ runner.temp }}/dist" \
+            --app "$GITHUB_WORKSPACE/.cross-build/out/Virtual Intel Mac.app" \
+            --dist "$GITHUB_WORKSPACE/.cross-build/dist" \
             --repo "$GITHUB_WORKSPACE" \
-            --work "${{ runner.temp }}/cross-work"
+            --work "$GITHUB_WORKSPACE/.cross-build/cross-work"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: VirtualIntelMac-WindowsEdition-arm64
           path: |
-            ${{ runner.temp }}/dist/VirtualIntelMac-WindowsEdition-arm64.zip
-            ${{ runner.temp }}/dist/VirtualIntelMac-WindowsEdition-arm64.dmg
-            ${{ runner.temp }}/dist/SHA256SUMS
+            .cross-build/dist/VirtualIntelMac-WindowsEdition-arm64.zip
+            .cross-build/dist/VirtualIntelMac-WindowsEdition-arm64.dmg
+            .cross-build/dist/SHA256SUMS
 
       - name: Create GitHub Release
         if: ${{ !env.ACT && (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == true) }}
@@ -161,6 +161,6 @@ jobs:
           name: Virtual Intel Mac ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.ref_name }} (Apple Silicon)
           generate_release_notes: true
           files: |
-            ${{ runner.temp }}/dist/VirtualIntelMac-WindowsEdition-arm64.zip
-            ${{ runner.temp }}/dist/VirtualIntelMac-WindowsEdition-arm64.dmg
-            ${{ runner.temp }}/dist/SHA256SUMS
+            .cross-build/dist/VirtualIntelMac-WindowsEdition-arm64.zip
+            .cross-build/dist/VirtualIntelMac-WindowsEdition-arm64.dmg
+            .cross-build/dist/SHA256SUMS
