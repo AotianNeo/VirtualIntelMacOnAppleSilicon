@@ -43,6 +43,8 @@ bool tr_alignment_keeps(const Insn *in) {
     int o = in->opc;
     if (in->op == OP_VEX && in->vex_map != 1) // of the 0F38 and 0F3A maps only the extracts and the string compares write one
         return in->vex_map == 2 || !((o >= 0x14 && o <= 0x17) || (o >= 0x60 && o <= 0x63));
+    if (in->op == OP_SSE && (in->sub == 6 || in->sub == 7))
+        return true; // SHA-NI never writes GPRs or segment bases
     if (in->op != OP_VEX && (in->op != OP_SSE || in->sub))
         return false;
     return (o >= 0x10 && o <= 0x17) || o == 0x28 || o == 0x29 || o == 0x2B || (o >= 0x51 && o <= 0x7D) || o == 0x7F || o == 0xC2 || o == 0xC6 ||
@@ -433,6 +435,23 @@ static void emit_ssse3(const Insn *in) {
                 RRR(0x6E208400u | sz << 22, d, V_S0, V_S1); // sub
             return;
         case 0x04: // pmaddubsw: unsigned bytes of d by signed bytes of s, pairs added with saturation
+            if (tr_has_i8mm) {
+                // ARMv8.6 FEAT_I8MM USDOT fast path (Apple M2-M5; uses only V_S0..V_S2 and v27):
+                // Split d's 16-bit byte-pairs into even/odd halves within each 32-bit lane so
+                // unmodified s feeds both USDOTs directly, then saturate in parallel and zip1.
+                // Both movi #0 zero-idioms execute at rename (8 NEON uops vs 9 in the M1 path).
+                E(0x4F07C7E0u | V_S2);            // movi   V_S2.4s, #0xff, msl #8 (0x0000FFFF x4)
+                RRR(0x4E201C00u, V_S0, d, V_S2);  // and    V_S0.16b, d.16b, V_S2.16b (even pairs)
+                RRR(0x4E601C00u, V_S1, d, V_S2);  // bic    V_S1.16b, d.16b, V_S2.16b (odd pairs)
+                E(0x4F00E400u | 27);              // movi   v27.16b, #0
+                RRR(0x4E809C00u, 27, V_S0, s);    // usdot  v27.4s,  V_S0.16b, s.16b
+                E(0x4F00E400u | V_S2);            // movi   V_S2.16b, #0
+                RRR(0x4E809C00u, V_S2, V_S1, s);  // usdot  V_S2.4s, V_S1.16b, s.16b
+                RR(0x0E614800u, 27, 27);          // sqxtn  v27.4h,  v27.4s
+                RR(0x0E614800u, V_S2, V_S2);      // sqxtn  V_S2.4h, V_S2.4s
+                RRR(0x4E403800u, d, 27, V_S2);    // zip1   d.8h,    v27.8h, V_S2.8h
+                return;
+            }
             RR(0x2F08A400u, V_S0, d); // ushll
             RR(0x6F08A400u, V_S1, d); // ushll2
             RR(0x0F08A400u, V_S2, s); // sshll
@@ -1417,8 +1436,78 @@ static void emit_recip(int d, int s, bool rsqrt, bool scalar) {
         vmov(d, BODY);
 }
 
+// SHA-NI (NP 0F 38 C8..CD and NP 0F 3A CC) -> native ARMv8 FEAT_SHA1 / FEAT_SHA256 crypto instructions.
+// All 7 forms require 16-byte aligned memory operands (enforced by src_op(in, 4, true) before mutating dst).
+static inline void sha_rev128_32(int vd, int vn) {
+    RR(0x4EA00800u, vd, vn);                                            // rev64 vd.4s, vn.4s
+    E(0x6E000000u | (u32)vd << 16 | 8u << 11 | (u32)vd << 5 | (u32)vd); // ext   vd.16b, vd.16b, vd.16b, #8
+}
+
+static void emit_sha_ni(const Insn *in) {
+    int vd = in->reg, vs = src_op(in, 4, true);
+    if (in->sub == 7) {
+        // sha1rnds4 xmm1, xmm2/m128, imm8 (0F 3A CC): x86 lane3..0 = A..D, ARM lane0..3 = A..D.
+        static const u32 sha1_k[4] = {0x5A827999u, 0x6ED9EBA1u, 0x8F1BBCDCu, 0xCA62C1D6u};
+        int func = (int)((u64)in->imm & 3u);
+        sha_rev128_32(V_S0, vd);
+        sha_rev128_32(V_S1, vs);
+        movimm(S0, sha1_k[func]);
+        RR(0x4E040C00u, V_S2, S0);          // dup   V_S2.4s, w16
+        RRR(0x4EA08400u, V_S1, V_S1, V_S2); // add   V_S1.4s, V_S1.4s, V_S2.4s
+        RRR(0x6E201C00u, V_S2, V_S2, V_S2); // eor   V_S2.16b, V_S2.16b, V_S2.16b (Sn = 0)
+        u32 sha_op = func == 0 ? 0x5E000000u : func == 2 ? 0x5E002000u : 0x5E001000u; // sha1c / sha1m / sha1p
+        RRR(sha_op, V_S0, V_S2, V_S1);
+        sha_rev128_32(vd, V_S0);
+        return;
+    }
+    switch (in->opc) {
+        case 0xC8: // sha1nexte: lane3 = ROL32(dst[127:96], 30) + src[127:96]; lanes 2..0 = src[95:0]
+            RR(0x4E1C0400u, V_S0, vd);                                                  // dup   V_S0.4s, vd.s[3]
+            RR(0x5E280800u, V_S0, V_S0);                                                // sha1h s_V_S0, s_V_S0 (zeroes upper 96b)
+            E(0x6E000000u | (u32)V_S0 << 16 | 4u << 11 | (u32)V_S0 << 5 | (u32)V_S0);   // ext   V_S0.16b, V_S0.16b, V_S0.16b, #4
+            RRR(0x4EA08400u, vd, vs, V_S0);                                             // add   vd.4s, vs.4s, V_S0.4s
+            return;
+        case 0xC9: // sha1msg1: dst ^= [dst[63:0], src[127:64]]
+            E(0x6E000000u | (u32)vd << 16 | 8u << 11 | (u32)vs << 5 | (u32)V_S0);       // ext   V_S0.16b, vs.16b, vd.16b, #8
+            RRR(0x6E201C00u, vd, vd, V_S0);                                             // eor   vd.16b, vd.16b, V_S0.16b
+            return;
+        case 0xCA: // sha1msg2: ARM sha1su1 in reversed 32-bit lane order
+            sha_rev128_32(V_S0, vd);
+            sha_rev128_32(V_S1, vs);
+            RR(0x5E281800u, V_S0, V_S1);                                                // sha1su1 V_S0.4s, V_S1.4s
+            sha_rev128_32(vd, V_S0);
+            return;
+        case 0xCB: // sha256rnds2 xmm1, xmm2/m128, <xmm0>: 2 rounds using implicit xmm0[63:0]
+            RR(0x4EA00800u, V_S0, vs);                                                  // rev64 V_S0.4s, vs.4s  ([E,F,A,B])
+            RR(0x4EA00800u, V_S1, vd);                                                  // rev64 V_S1.4s, vd.4s  ([G,H,C,D])
+            RRR(0x4EC07800u, V_S2, V_S0, V_S1);                                         // zip2  V_S2.2d, V_S0.2d, V_S1.2d ([A,B,C,D])
+            RRR(0x4EC03800u, V_S0, V_S0, V_S1);                                         // zip1  V_S0.2d, V_S0.2d, V_S1.2d ([E,F,G,H])
+            vmov(V_S1, V_S2);                                                           // save [A,B,C,D]
+            RRR(0x5E004000u, V_S2, V_S0, 0);                                            // sha256h  q_V_S2, q_V_S0, v0.4s
+            RRR(0x5E005000u, V_S0, V_S1, 0);                                            // sha256h2 q_V_S0, q_V_S1, v0.4s
+            RRR(0x4EC07800u, vd, V_S0, V_S2);                                           // zip2  vd.2d, V_S0.2d, V_S2.2d ([E2,F2,A2,B2])
+            RR(0x4EA00800u, vd, vd);                                                    // rev64 vd.4s, vd.4s  ([F2,E2,B2,A2])
+            return;
+        case 0xCC: // sha256msg1: exact 1:1 match with ARM sha256su0
+            RR(0x5E282800u, vd, vs);                                                    // sha256su0 vd.4s, vs.4s
+            return;
+        case 0xCD: // sha256msg2: ARM sha256su1 with zeroed w[t-7] input and vs[127:64] in high 64b
+            RRR(0x6E201C00u, V_S0, V_S0, V_S0);                                         // eor   V_S0.16b, V_S0.16b, V_S0.16b
+            RRR(0x4EC07800u, V_S1, V_S0, vs);                                           // zip2  V_S1.2d, V_S0.2d, vs.2d
+            RRR(0x5E006000u, vd, V_S0, V_S1);                                           // sha256su1 vd.4s, V_S0.4s, V_S1.4s
+            return;
+        default:
+            svc(SVC_UD);
+            return;
+    }
+}
+
 void emit_sse(const Insn *in, int live) {
     int opc = in->opc, pfx = in->pfx, d = in->reg;
+    if (in->op == OP_SSE && in->sub >= 6) {
+        emit_sha_ni(in);
+        return;
+    }
     if (in->op == OP_SSE && in->sub >= 3) {
         emit_sse41(in, live);
         return;

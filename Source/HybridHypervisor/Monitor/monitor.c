@@ -6267,6 +6267,49 @@ static bool msr_is_hv_range(u32 m) {
     return hv_active() && m >= 0x40000000u && m <= 0x400001FFu;
 }
 
+// Read-only thermal, RAPL, C-state residency, and perf-limit MSRs that return 0 in QEMU TCG.
+// Handled directly in EL1 (with CPL==0 enforced) to avoid HC_RDMSR exits from monitoring tools.
+static bool msr_is_zero_read(u32 m) {
+    switch (m) {
+        case 0x17u:  // IA32_PLATFORM_ID
+        case 0xE7u:  // IA32_MPERF
+        case 0xE8u:  // IA32_APERF
+        case 0x199u: // IA32_PERF_CTL
+        case 0x19Cu: // IA32_THERM_STATUS
+        case 0x1A2u: // MSR_TEMPERATURE_TARGET
+        case 0x1B1u: // IA32_PACKAGE_THERM_STATUS
+        case 0x1B2u: // IA32_PACKAGE_THERM_INTERRUPT
+        case 0x1D9u: // IA32_DEBUGCTL
+        case 0x3F8u: // PKG_C3_RESIDENCY
+        case 0x3F9u: // PKG_C6_RESIDENCY
+        case 0x3FAu: // PKG_C7_RESIDENCY
+        case 0x3FCu: // CORE_C3_RESIDENCY
+        case 0x3FDu: // CORE_C6_RESIDENCY
+        case 0x3FEu: // CORE_C7_RESIDENCY
+        case 0x606u: // MSR_RAPL_POWER_UNIT
+        case 0x60Du: // PKG_C2_RESIDENCY
+        case 0x610u: // MSR_PKG_POWER_LIMIT
+        case 0x611u: // MSR_PKG_ENERGY_STATUS
+        case 0x614u: // MSR_PKG_POWER_INFO
+        case 0x615u: // MSR_PKG_PERF_STATUS
+        case 0x619u: // MSR_DRAM_ENERGY_STATUS
+        case 0x61Du: // MSR_DRAM_POWER_INFO
+        case 0x621u: // MSR_PKG_CST_CONFIG_CONTROL
+        case 0x630u: // PKG_C8_RESIDENCY
+        case 0x631u: // PKG_C9_RESIDENCY
+        case 0x632u: // PKG_C10_RESIDENCY
+        case 0x638u: // MSR_PP0_POWER_LIMIT
+        case 0x639u: // MSR_PP0_ENERGY_STATUS
+        case 0x641u: // MSR_PP1_ENERGY_STATUS
+        case 0x690u: // MSR_CORE_PERF_LIMIT_REASONS
+        case 0x6B0u: // MSR_RING_PERF_LIMIT_REASONS
+        case 0x770u: // IA32_PM_ENABLE
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool rdmsr(u32 m, u64 *v) {
     if (msr_is_hv_range(m))
         return hv_rdmsr(m, v);
@@ -7305,8 +7348,17 @@ void mon_sync(void) {
                 break;
             }
             case SVC_RDMSR: {
+                if (c->cpl != 0) {
+                    x86_gp0();
+                    break;
+                }
                 u64 v;
                 u32 msr = (u32)c->x[1];
+                if (c->hybrid && msr_is_zero_read(msr)) {
+                    c->x[0] = 0;
+                    c->x[2] = 0;
+                    break;
+                }
                 if (c->hybrid && !msr_is_monitors(msr) && !msr_is_hv_range(msr)) {
                     if (msr >= 0x800 && msr <= 0x83F && c->apic_enabled && c->apic_x2apic) {
                         if (vapic_read_reg((msr - 0x800) << 4, &v, true)) {

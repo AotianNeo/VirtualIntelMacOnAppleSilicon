@@ -79,6 +79,13 @@ ISA_MATRIX = [
     ("EXT_INT", "rdrandq %rax", 3, 0, 1),
     ("EXT_INT", "rdrandl %eax", 3, 0, 1),
     ("EXT_INT", "rdrandw %ax", 3, 0, 1),
+    ("EXT_INT", "rdseedq %rax", 3, 0, 1),
+    ("EXT_INT", "rdseedl %eax", 3, 0, 1),
+    ("EXT_INT", "rdseedw %ax", 3, 0, 1),
+    ("ADX", "adcxq (%rdi), %rax", 3, 0, 1),
+    ("ADX", "adcxl %ebx, %eax", 3, 0, 1),
+    ("ADX", "adoxq (%rdi), %rax", 3, 0, 1),
+    ("ADX", "adoxl %ebx, %eax", 3, 0, 1),
     ("FSGSBASE", "rdfsbaseq %rax", 3, 0, 1),
     ("FSGSBASE", "rdfsbasel %eax", 3, 0, 1),
     ("FSGSBASE", "rdgsbaseq %rax", 3, 0, 1),
@@ -215,6 +222,14 @@ ISA_MATRIX = [
     ("CRYPTO", "vaesdeclast %xmm2, %xmm1, %xmm0", 3, 0, 1),
     ("CRYPTO", "vaeskeygenassist $1, %xmm1, %xmm0", 3, 0, 1),
     ("CRYPTO", "vpclmulqdq $0x11, %xmm2, %xmm1, %xmm0", 3, 0, 1),
+    ("SHA_NI", "sha1rnds4 $0, %xmm1, %xmm0", 3, 0, 1),
+    ("SHA_NI", "sha1rnds4 $3, (%rdi), %xmm0", 3, 0, 1),
+    ("SHA_NI", "sha1nexte %xmm1, %xmm0", 3, 0, 1),
+    ("SHA_NI", "sha1msg1 %xmm1, %xmm0", 3, 0, 1),
+    ("SHA_NI", "sha1msg2 %xmm1, %xmm0", 3, 0, 1),
+    ("SHA_NI", "sha256rnds2 %xmm0, %xmm1, %xmm2", 3, 0, 1),
+    ("SHA_NI", "sha256msg1 %xmm1, %xmm0", 3, 0, 1),
+    ("SHA_NI", "sha256msg2 %xmm1, %xmm0", 3, 0, 1),
     # ---- AVX / AVX2 / FMA3 / F16C ----
     ("AVX", "vzeroupper", 3, 0, 1),
     ("AVX", "vzeroall", 3, 0, 1),
@@ -251,6 +266,7 @@ ISA_MATRIX = [
     ("AVX", "vblendvpd %ymm3, %ymm2, %ymm1, %ymm0", 3, 0, 1),
     ("AVX", "vpblendvb %ymm3, %ymm2, %ymm1, %ymm0", 3, 0, 1),
     ("AVX2", "vpaddd %ymm2, %ymm1, %ymm0", 3, 0, 1),
+    ("AVX2", "vpmaddubsw %ymm2, %ymm1, %ymm0", 3, 0, 1),
     ("AVX2", "vpshufb %ymm2, %ymm1, %ymm0", 3, 0, 1),
     ("AVX2", "vpermq $0x1b, %ymm1, %ymm0", 3, 0, 1),
     ("AVX2", "vpermpd $0x1b, %ymm1, %ymm0", 3, 0, 1),
@@ -346,7 +362,7 @@ def assemble_matrix(tmp_dir: Path):
     obj_path = tmp_dir / "isa_matrix.o"
     asm_path.write_text("\n".join(asm_lines) + "\n")
     subprocess.run(
-        ["clang", "-target", "x86_64-apple-macos11", "-march=haswell", "-c", str(asm_path), "-o", str(obj_path)],
+        ["clang", "-target", "x86_64-apple-macos11", "-march=haswell", "-madx", "-msha", "-mrdseed", "-c", str(asm_path), "-o", str(obj_path)],
         check=True,
     )
     out = subprocess.check_output(["objdump", "-d", "--no-show-raw-insn", str(obj_path)], text=True)

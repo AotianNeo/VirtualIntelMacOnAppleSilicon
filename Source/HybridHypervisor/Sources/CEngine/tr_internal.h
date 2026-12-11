@@ -137,6 +137,8 @@ enum {
     OP_XSAVE, // xsave / xsaveopt
     OP_XRSTOR,
     OP_RDRAND,
+    OP_RDSEED,
+    OP_ADX, // sub: 0 adcx, 1 adox
     OP_XGETBV,
     OP_XSETBV,
     OP_LSL,
@@ -169,7 +171,7 @@ bool insn_is_terminator(const Insn *in);
 
 // ---- emit state ----
 extern u32 *tr_cc; // write cursor
-extern bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_hybrid, tr_no_bulk_rep;
+extern bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_hybrid, tr_no_bulk_rep;
 extern bool tr_single_step;
 extern u32 tr_x87_stubs_mask;
 extern u32 tr_x87_mode;
