@@ -681,6 +681,13 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     self.cursorPixels=pixels;self.cursorSize=NSMakeSize(width,height);self.cursorHotspot=hotspot;
     self.cursorPixelsPerPoint=0;[self updateGuestCursorScale];
 }
+- (void)clearGuestCursor {
+    BOOL hadState=self.guestCursor!=nil||self.cursorPixels!=nil||!self.guestCursorVisible;
+    self.guestCursor=nil;self.cursorPixels=nil;self.cursorSize=NSZeroSize;
+    self.cursorHotspot=NSZeroPoint;self.cursorPixelsPerPoint=0;
+    self.guestCursorVisible=YES;
+    if(hadState)[self refreshNativeCursor];
+}
 - (void)updateGuestCursorScale {
     if(!self.cursorPixels)return;
     CGFloat pixelWidth=self.guestPixelSize.width>0?self.guestPixelSize.width:self.presentationLayer.drawableSize.width;

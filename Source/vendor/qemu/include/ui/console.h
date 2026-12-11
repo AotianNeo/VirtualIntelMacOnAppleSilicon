@@ -237,6 +237,8 @@ typedef struct DisplayChangeListenerOps {
     /* optional */
     void (*dpy_gl_release_dmabuf)(DisplayChangeListener *dcl,
                                   QemuDmaBuf *dmabuf);
+    /* optional */
+    void (*dpy_cursor_clear)(DisplayChangeListener *dcl);
     /* required if GL */
     void (*dpy_gl_update)(DisplayChangeListener *dcl,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h);
@@ -306,6 +308,7 @@ void qemu_console_text_update(QemuConsole *con, int x, int y, int w, int h);
 void qemu_console_text_resize(QemuConsole *con, int w, int h);
 void qemu_console_set_mouse(QemuConsole *con, int x, int y, bool on);
 void qemu_console_set_cursor(QemuConsole *con, QEMUCursor *cursor);
+void qemu_console_clear_cursor(QemuConsole *con);
 bool qemu_console_check_format(QemuConsole *con,
                                pixman_format_code_t format);
 

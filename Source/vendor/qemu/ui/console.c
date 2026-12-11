@@ -638,10 +638,13 @@ void qemu_console_set_display_gl_ctx(QemuConsole *con, DisplayGLCtx *gl)
 static void
 dcl_set_graphic_cursor(DisplayChangeListener *dcl, QemuGraphicConsole *con)
 {
-    if (con && con->cursor && dcl->ops->dpy_cursor_define) {
+    if (!con || !con->cursor) {
+        return;
+    }
+    if (dcl->ops->dpy_cursor_define) {
         dcl->ops->dpy_cursor_define(dcl, con->cursor);
     }
-    if (con && dcl->ops->dpy_mouse_set) {
+    if (dcl->ops->dpy_mouse_set) {
         dcl->ops->dpy_mouse_set(dcl, con->cursor_x, con->cursor_y, con->cursor_on);
     }
 }
@@ -980,6 +983,10 @@ void qemu_console_set_cursor(QemuConsole *c, QEMUCursor *cursor)
     DisplayState *s = c->ds;
     DisplayChangeListener *dcl;
 
+    if (!cursor) {
+        qemu_console_clear_cursor(c);
+        return;
+    }
     cursor_unref(con->cursor);
     con->cursor = cursor_ref(cursor);
     QLIST_FOREACH(dcl, &s->listeners, next) {
@@ -988,6 +995,27 @@ void qemu_console_set_cursor(QemuConsole *c, QEMUCursor *cursor)
         }
         if (dcl->ops->dpy_cursor_define) {
             dcl->ops->dpy_cursor_define(dcl, cursor);
+        }
+    }
+}
+
+void qemu_console_clear_cursor(QemuConsole *c)
+{
+    QemuGraphicConsole *con = QEMU_GRAPHIC_CONSOLE(c);
+    DisplayState *s = c->ds;
+    DisplayChangeListener *dcl;
+
+    cursor_unref(con->cursor);
+    con->cursor = NULL;
+    con->cursor_on = false;
+    QLIST_FOREACH(dcl, &s->listeners, next) {
+        if (c != dcl->con) {
+            continue;
+        }
+        if (dcl->ops->dpy_cursor_clear) {
+            dcl->ops->dpy_cursor_clear(dcl);
+        } else if (dcl->ops->dpy_mouse_set) {
+            dcl->ops->dpy_mouse_set(dcl, con->cursor_x, con->cursor_y, false);
         }
     }
 }
