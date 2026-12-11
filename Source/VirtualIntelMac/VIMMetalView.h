@@ -38,6 +38,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)invalidatePresentation;
 - (void)setGuestCursorVisible:(BOOL)visible;
 - (void)setGuestCursorPixels:(NSData *)pixels width:(NSUInteger)width height:(NSUInteger)height hotspot:(NSPoint)hotspot;
+- (void)clearGuestCursor;
 /// Read-only development snapshot; no guest calls or screen capture.
 - (NSDictionary *)cursorDiagnostics;
 /// Geometry only; no GPU readback, pixel copies or guest calls.

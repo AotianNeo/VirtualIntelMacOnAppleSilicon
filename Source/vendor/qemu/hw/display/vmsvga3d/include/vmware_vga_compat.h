@@ -99,6 +99,15 @@ static inline void vmvga_console_set_cursor(QemuConsole *con,
 #endif
 }
 
+static inline void vmvga_console_clear_cursor(QemuConsole *con)
+{
+#if QEMU_VERSION_MAJOR == 11 && QEMU_VERSION_MINOR >= 1
+      qemu_console_clear_cursor(con);
+#else
+      dpy_mouse_set(con, 0, 0, false);
+#endif
+}
+
 static inline void vmvga_console_set_surface(QemuConsole *con,
                                              DisplaySurface *surface)
 {

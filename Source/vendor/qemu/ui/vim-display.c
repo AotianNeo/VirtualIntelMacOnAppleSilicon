@@ -36,7 +36,7 @@ typedef struct VIMDisplay {
     AppleGFXAppMessage input;
     size_t input_used;
     QEMUCursor *cursor;
-    bool cursor_dirty, visibility_dirty, cursor_visible;
+    bool cursor_owned, cursor_dirty, visibility_dirty, cursor_visible;
     uint8_t *output;
     size_t output_size, output_sent;
 
@@ -240,20 +240,28 @@ static bool vim_flush_cursor(VIMDisplay *s)
     if (s->output) {
         return false;
     }
-    if (s->cursor_dirty && s->cursor) {
-        QEMUCursor *c = s->cursor;
-        if (c->width > 0 && c->width <= 256 &&
-            c->height > 0 && c->height <= 256) {
-            uint32_t hx = (uint32_t)MIN(MAX(c->hot_x, 0), (int)c->width - 1);
-            uint32_t hy = (uint32_t)MIN(MAX(c->hot_y, 0), (int)c->height - 1);
-            AppleGFXAppMessage cursor = {
+    if (s->cursor_dirty) {
+        if (s->cursor) {
+            QEMUCursor *c = s->cursor;
+            if (c->width > 0 && c->width <= 256 &&
+                c->height > 0 && c->height <= 256) {
+                uint32_t hx = (uint32_t)MIN(MAX(c->hot_x, 0), (int)c->width - 1);
+                uint32_t hy = (uint32_t)MIN(MAX(c->hot_y, 0), (int)c->height - 1);
+                AppleGFXAppMessage cursor = {
+                    .magic = APPLE_GFX_APP_MAGIC,
+                    .operation = APPLE_GFX_APP_CURSOR_GLYPH,
+                    .width = c->width,
+                    .height = c->height,
+                    .stride = hx | (hy << 16),
+                };
+                vim_send(s, &cursor, c->data, (size_t)c->width * c->height * 4);
+            }
+        } else {
+            AppleGFXAppMessage clear = {
                 .magic = APPLE_GFX_APP_MAGIC,
                 .operation = APPLE_GFX_APP_CURSOR_GLYPH,
-                .width = c->width,
-                .height = c->height,
-                .stride = hx | (hy << 16),
             };
-            vim_send(s, &cursor, c->data, (size_t)c->width * c->height * 4);
+            vim_send(s, &clear, NULL, 0);
         }
         s->cursor_dirty = false;
         if (s->output) {
@@ -261,12 +269,14 @@ static bool vim_flush_cursor(VIMDisplay *s)
         }
     }
     if (s->visibility_dirty) {
-        AppleGFXAppMessage state = {
-            .magic = APPLE_GFX_APP_MAGIC,
-            .operation = APPLE_GFX_APP_CURSOR_STATE,
-            .width = s->cursor_visible,
-        };
-        vim_send(s, &state, NULL, 0);
+        if (s->cursor_owned) {
+            AppleGFXAppMessage state = {
+                .magic = APPLE_GFX_APP_MAGIC,
+                .operation = APPLE_GFX_APP_CURSOR_STATE,
+                .width = s->cursor_visible,
+            };
+            vim_send(s, &state, NULL, 0);
+        }
         s->visibility_dirty = false;
         if (s->output) {
             return false;
@@ -466,13 +476,34 @@ static void vim_bridge_bh(void *opaque)
     (void)vim_try_send_zc_frame(s);
 }
 
-static void vim_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
+static void vim_cursor_clear(DisplayChangeListener *dcl)
 {
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
     if (s->cursor) {
         cursor_unref(s->cursor);
+        s->cursor = NULL;
     }
-    s->cursor = cursor ? cursor_ref(cursor) : NULL;
+    if (s->cursor_owned) {
+        s->cursor_owned = false;
+        s->cursor_visible = false;
+        s->visibility_dirty = false;
+        s->cursor_dirty = true;
+        vim_kick(s);
+    }
+}
+
+static void vim_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
+{
+    VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
+    if (!cursor) {
+        vim_cursor_clear(dcl);
+        return;
+    }
+    if (s->cursor) {
+        cursor_unref(s->cursor);
+    }
+    s->cursor = cursor_ref(cursor);
+    s->cursor_owned = true;
     s->cursor_dirty = true;
     vim_kick(s);
 }
@@ -482,6 +513,9 @@ static void vim_mouse_set(DisplayChangeListener *dcl, int x, int y, bool on)
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
     (void)x;
     (void)y;
+    if (!s->cursor_owned) {
+        return;
+    }
     s->cursor_visible = on;
     s->visibility_dirty = true;
     vim_kick(s);
@@ -780,6 +814,7 @@ static const DisplayChangeListenerOps vim_ops = {
     .dpy_gfx_switch = vim_switch,
     .dpy_refresh = vim_refresh,
     .dpy_cursor_define = vim_cursor_define,
+    .dpy_cursor_clear = vim_cursor_clear,
     .dpy_mouse_set = vim_mouse_set,
     .dpy_gfx_check_format = qemu_pixman_check_format,
 };

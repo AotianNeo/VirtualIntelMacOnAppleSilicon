@@ -27,8 +27,10 @@ enum { APPLE_GFX_APP_HELLO = 1, APPLE_GFX_APP_FRAME = 2,
  * reserved=0 and is accepted only before the first power transition. */
 /* SET_MODE: width/height are requested backing pixels; remaining fields zero. */
 /* CURSOR_STATE: width is visibility (0/1), all other fields zero.
- * CURSOR_GLYPH: width/height <=256, stride packs hotspot x(low16)/y(high16),
- * followed by width*height BGRA bytes. Neither cursor event expects an ACK. */
+ * CURSOR_GLYPH: width=0, height=0, stride=0 releases hardware cursor ownership
+ * (0 payload bytes); otherwise width/height <=256, stride packs hotspot
+ * x(low16)/y(high16), followed by width*height BGRA bytes. Neither cursor
+ * event expects an ACK. */
 /* WINDOW_VISIBILITY (App->QEMU): width=visible(0/1), height=focused(0/1),
  * stride=host_hz(0 or 24..240), reserved=input_pulse(0/1), sequence=0. */
 /* IOSURFACE_SLOT (QEMU->App): width=w, height=h, stride=slot_idx(0..3),

@@ -658,6 +658,7 @@ struct vmsvga_state_s {
     uint32_t active_cursor_y;
     uint32_t active_cursor_on;
     bool active_cursor_position_valid;
+    bool frontend_cursor_active;
     uint32_t fence;
     uint32_t fence_goal;
     uint32_t fc;
@@ -1901,13 +1902,23 @@ static inline bool vmsvga_cursor_frontend_visible(struct vmsvga_state_s *s)
            s->active_cursor_position_valid;
 }
 
+static inline void vmsvga_cursor_revoke_frontend(struct vmsvga_state_s *s)
+{
+    if (!s->frontend_cursor_active) {
+        return;
+    }
+    s->frontend_cursor_active = false;
+    vmvga_console_clear_cursor(s->vga.con);
+}
+
 static inline void vmsvga_cursor_hide_frontend(struct vmsvga_state_s *s)
 {
-    QEMUCursor *qc = cursor_builtin_hidden();
-
-    if (qc != NULL) {
-        vmvga_console_set_cursor(s->vga.con, qc);
-        vmvga_cursor_unref(qc);
+    if (!s->frontend_cursor_active) {
+        return;
+    }
+    if (!s->enable || !s->config) {
+        vmsvga_cursor_revoke_frontend(s);
+        return;
     }
     vmvga_console_mouse_set(s->vga.con, s->active_cursor_x,
                             s->active_cursor_y, SVGA_CURSOR_ON_HIDE);
@@ -1919,13 +1930,6 @@ static inline void vmsvga_cursor_apply(struct vmsvga_state_s *s)
         return;
     }
 
-    /*
-     * The SVGA cursor belongs to the SVGA display path. Some frontends retain
-     * and replay the last cursor definition independently of mouse visibility,
-     * so publish a transparent cursor whenever there is no displayable SVGA
-     * cursor. This also prevents a stale hardware cursor from surviving a
-     * switch back to the VGA fallback surface.
-     */
     if (!vmsvga_cursor_frontend_visible(s)) {
         vmsvga_cursor_hide_frontend(s);
         s->cursor_dirty = false;
@@ -1934,14 +1938,16 @@ static inline void vmsvga_cursor_apply(struct vmsvga_state_s *s)
 
     {
         QEMUCursor *qc = vmsvga_cursor_select_current(s);
-        int mouse_x = (int)s->active_cursor_x - (qc != NULL ? qc->hot_x : 0);
-        int mouse_y = (int)s->active_cursor_y - (qc != NULL ? qc->hot_y : 0);
-        /* VMware SVGA CURSOR_X/Y stores the cursor hotspot coordinate (WDDM
-         * vm3dmp adds hotX/hotY to SetPointerPosition's top-left X/Y), whereas
-         * QEMU's dpy_mouse_set contract (cocoa cursorLayer, spice, virtio-gpu)
-         * expects the cursor image top-left. */
-        vmvga_console_mouse_set(s->vga.con, mouse_x, mouse_y,
-                                SVGA_CURSOR_ON_SHOW);
+        if (s->frontend_cursor_active) {
+            int mouse_x = (int)s->active_cursor_x - (qc != NULL ? qc->hot_x : 0);
+            int mouse_y = (int)s->active_cursor_y - (qc != NULL ? qc->hot_y : 0);
+            /* VMware SVGA CURSOR_X/Y stores the cursor hotspot coordinate (WDDM
+             * vm3dmp adds hotX/hotY to SetPointerPosition's top-left X/Y), whereas
+             * QEMU's dpy_mouse_set contract (cocoa cursorLayer, spice, virtio-gpu)
+             * expects the cursor image top-left. */
+            vmvga_console_mouse_set(s->vga.con, mouse_x, mouse_y,
+                                    SVGA_CURSOR_ON_SHOW);
+        }
     }
     s->cursor_dirty = false;
 }
@@ -4730,6 +4736,7 @@ static inline void vmsvga_cursor_select(struct vmsvga_state_s *s,
 
     qc = vmsvga_cursor_cache_get(s, id);
     if (qc != NULL) {
+        s->frontend_cursor_active = true;
         vmvga_console_set_cursor(s->vga.con, qc);
     }
 }
@@ -4745,6 +4752,7 @@ static inline QEMUCursor *vmsvga_cursor_select_current(struct vmsvga_state_s *s)
     qc = s->mob_cursor_active ? s->mob_cursor_cache
                               : vmsvga_cursor_cache_get(s, s->active_cursor);
     if (qc != NULL) {
+        s->frontend_cursor_active = true;
         vmvga_console_set_cursor(s->vga.con, qc);
     }
     return qc;
@@ -11291,11 +11299,11 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
               vmsvga3d_command_buffer_drain(s, "svga-disable");
               vmsvga_trace_vga_state(s, "svga-disable-before");
               /*
-               * The SVGA cursor belongs to this display mode. Hide it before
-               * falling back to VGA even if its last position was never made
-               * valid, otherwise the frontend can retain a stale cursor.
+               * The SVGA cursor belongs to this display mode. Revoke any
+               * published hardware cursor before falling back to VGA so the
+               * frontend returns cleanly to UNOWNED state.
                */
-              vmsvga_cursor_hide_frontend(s);
+              vmsvga_cursor_revoke_frontend(s);
               /* VGA needs dirty logging before selecting its isolated framebuffer. */
               vmsvga_set_dirty_log(s, true);
               if (s->fifo_bh != NULL) {
@@ -12179,10 +12187,11 @@ static void vmsvga_reset(DeviceState *dev)
     vmsvga_trace_flight_reset(s);
 
     /*
-     * Reset invalidates all SVGA cursor state. Hide any cursor already
-     * presented by the frontend before clearing its last coordinates.
+     * Reset invalidates all SVGA cursor state. Revoke any cursor previously
+     * published to the frontend (no-op on cold boot before any hardware
+     * cursor was ever defined).
      */
-    vmsvga_cursor_hide_frontend(s);
+    vmsvga_cursor_revoke_frontend(s);
 
     if (s->screen_direct_active) {
         (void)vmsvga_screen_direct_detach(s, "device-reset");

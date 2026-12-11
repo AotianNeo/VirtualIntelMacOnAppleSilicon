@@ -413,6 +413,11 @@ static NSError *VIMDisplayError(NSString *message) {
             continue;
         }
         if(frame.magic==VIMDisplayMagic && frame.operation==APPLE_GFX_APP_CURSOR_GLYPH && !frame.sequence && !frame.reserved &&
+            !frame.width && !frame.height && !frame.stride) {
+            dispatch_async(dispatch_get_main_queue(), ^{ if(!self.stopped)[self.view clearGuestCursor]; });
+            continue;
+        }
+        if(frame.magic==VIMDisplayMagic && frame.operation==APPLE_GFX_APP_CURSOR_GLYPH && !frame.sequence && !frame.reserved &&
             frame.width && frame.width<=256 && frame.height && frame.height<=256 &&
             (frame.stride&0xffff)<frame.width && (frame.stride>>16)<frame.height) {
             NSMutableData *pixels=[NSMutableData dataWithLength:frame.width*frame.height*4];
