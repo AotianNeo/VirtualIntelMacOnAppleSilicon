@@ -10,7 +10,10 @@ enum { APPLE_GFX_APP_HELLO = 1, APPLE_GFX_APP_FRAME = 2,
        APPLE_GFX_APP_ACK = 3, APPLE_GFX_APP_CURSOR_STATE = 4,
        APPLE_GFX_APP_CURSOR_GLYPH = 5, APPLE_GFX_APP_SET_MODE = 6,
        APPLE_GFX_APP_DISPLAY_POWER = 7, APPLE_GFX_APP_POWER_FRAME = 8,
-       APPLE_GFX_APP_GUEST_POWER = 9, APPLE_GFX_APP_SET_REFRESH = 10 };
+       APPLE_GFX_APP_GUEST_POWER = 9, APPLE_GFX_APP_SET_REFRESH = 10,
+       APPLE_GFX_APP_WINDOW_VISIBILITY = 11 };
+/* WINDOW_VISIBILITY: width is visible (0=occluded/minimized, 1=visible);
+ * remaining fields zero. No ACK. */
 /* SET_REFRESH: width is refresh rate in millihertz (24000..240000);
  * remaining fields zero. */
 /* GUEST_POWER: width=asleep (0/1), remaining fields zero. Producer serializes

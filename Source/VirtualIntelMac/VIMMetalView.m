@@ -97,6 +97,11 @@
 @property id appResignActiveObserver;
 @property id menuBeginTrackingObserver;
 @property id menuEndTrackingObserver;
+@property id occlusionObserver;
+@property id miniaturizeObserver;
+@property id deminiaturizeObserver;
+@property BOOL hasReportedWindowVisibility;
+@property BOOL lastReportedWindowVisibility;
 @property(nonatomic,strong) CADisplayLink *promotionDisplayLink API_AVAILABLE(macos(14.0));
 @property CFTimeInterval lastFrameSubmittedAt;
 @property CFMachPortRef eventTap;
@@ -415,14 +420,41 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [super viewDidMoveToWindow];
     if(self.focusObserver){[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];self.focusObserver=nil;}
     if(self.becomeKeyObserver){[NSNotificationCenter.defaultCenter removeObserver:self.becomeKeyObserver];self.becomeKeyObserver=nil;}
+    if(self.occlusionObserver){[NSNotificationCenter.defaultCenter removeObserver:self.occlusionObserver];self.occlusionObserver=nil;}
+    if(self.miniaturizeObserver){[NSNotificationCenter.defaultCenter removeObserver:self.miniaturizeObserver];self.miniaturizeObserver=nil;}
+    if(self.deminiaturizeObserver){[NSNotificationCenter.defaultCenter removeObserver:self.deminiaturizeObserver];self.deminiaturizeObserver=nil;}
     if(!self.window)[self setHostCursorHidden:NO];
     [self updatePromotionDisplayLink];
     if(self.window) {
         __weak VIMMetalView *weakSelf=self;
         self.focusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];}];
         self.becomeKeyObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
+        self.occlusionObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
+        self.miniaturizeObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidMiniaturizeNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
+        self.deminiaturizeObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidDeminiaturizeNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
     }
+    [self updateWindowVisibility];
     [self refreshNativeCursor];
+}
+- (BOOL)isWindowVisiblyPresented {
+    NSWindow *window=self.window;
+    return window!=nil && window.visible && !window.miniaturized &&
+        (window.occlusionState & NSWindowOcclusionStateVisible)!=0;
+}
+- (void)updateWindowVisibility {
+    NSAssert(NSThread.isMainThread,@"Window visibility is main-thread owned");
+    BOOL visible=[self isWindowVisiblyPresented];
+    if(!visible) {
+        if(@available(macOS 14.0,*)) {
+            if(self.promotionDisplayLink && !self.promotionDisplayLink.paused)
+                self.promotionDisplayLink.paused=YES;
+        }
+        [self cancelPendingSurface];
+    }
+    if(self.hasReportedWindowVisibility && self.lastReportedWindowVisibility==visible)return;
+    self.hasReportedWindowVisibility=YES;
+    self.lastReportedWindowVisibility=visible;
+    if(self.windowVisibilityChanged)self.windowVisibilityChanged(visible);
 }
 - (void)dealloc {
     [self setHostCursorHidden:NO];
@@ -433,6 +465,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(self.keyMonitor)[NSEvent removeMonitor:self.keyMonitor];
     if(self.focusObserver)[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];
     if(self.becomeKeyObserver)[NSNotificationCenter.defaultCenter removeObserver:self.becomeKeyObserver];
+    if(self.occlusionObserver)[NSNotificationCenter.defaultCenter removeObserver:self.occlusionObserver];
+    if(self.miniaturizeObserver)[NSNotificationCenter.defaultCenter removeObserver:self.miniaturizeObserver];
+    if(self.deminiaturizeObserver)[NSNotificationCenter.defaultCenter removeObserver:self.deminiaturizeObserver];
     if(self.appBecomeActiveObserver)[NSNotificationCenter.defaultCenter removeObserver:self.appBecomeActiveObserver];
     if(self.appResignActiveObserver)[NSNotificationCenter.defaultCenter removeObserver:self.appResignActiveObserver];
     if(self.menuBeginTrackingObserver)[NSNotificationCenter.defaultCenter removeObserver:self.menuBeginTrackingObserver];
@@ -467,7 +502,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     }
 }
 - (void)promotionDisplayLinkTick:(CADisplayLink *)link API_AVAILABLE(macos(14.0)) {
-    if(self.displaySleeping||!self.window.visible||self.window.miniaturized||
+    if(self.displaySleeping||![self isWindowVisiblyPresented]||
        CACurrentMediaTime()-self.lastFrameSubmittedAt>0.5) {
         link.paused=YES;
     }
@@ -1067,7 +1102,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if (self.displaySleeping || width < 320 || height < 200 ||
         width > 8192 || height > 8192 || (!sourceTexture && (!self.frameBuffer || stride < width * 4 || stride % 256 ||
         stride > self.frameBuffer.length / height))) { completion(NO); return; }
-    if (!self.window || !self.window.visible || self.window.miniaturized) { completion(NO); return; }
+    if (![self isWindowVisiblyPresented]) { completion(NO); return; }
     if(self.frameInFlight) {
         // CPU shared storage has one writer and its own ACK backpressure;
         // never retain it as a mutable queued image. GPU versions are
@@ -1139,7 +1174,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     completion:(void (^)(BOOL))completion {
     NSAssert(NSThread.isMainThread,@"Frame selection and encoding are main-thread owned");
     if(!drawable || acquisitionEpoch!=self.displayEpoch || self.displaySleeping ||
-       !self.window.visible || self.window.miniaturized ||
+       ![self isWindowVisiblyPresented] ||
        drawable.texture.width!=drawableW || drawable.texture.height!=drawableH ||
        (self.pendingSurfaceCompletion && (self.pendingSurfaceWidth!=width || self.pendingSurfaceHeight!=height ||
                                          self.pendingSurfaceEpoch!=acquisitionEpoch))){

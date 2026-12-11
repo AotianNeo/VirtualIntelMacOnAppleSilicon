@@ -163,6 +163,9 @@ static AppleGFXApp *app_connect(AppleGFXState *s)
                 bql_lock();
                 apple_gfx_ui_info(s, 0, &info);
                 bql_unlock();
+            } else if (m.operation == APPLE_GFX_APP_WINDOW_VISIBILITY &&
+                       !m.sequence && m.width <= 1 && !m.height && !m.stride) {
+                /* Software/virgl occlusion hint; PVG handles presentation pacing itself. */
             } else {
                 app_fail();
             }

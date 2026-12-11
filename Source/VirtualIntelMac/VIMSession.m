@@ -648,7 +648,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!sessions)sessions=[NSMutableDictionary dictionary];
     NSString *key=SessionKey(machine);
     VIMSession *existing=sessions[key];
-    if(existing.task.running||existing.networkStarting) { [existing showWindow:nil];[existing.window makeKeyAndOrderFront:nil];return YES; }
+    if(existing.task.running||existing.networkStarting) { [existing showWindow:nil];[existing.window makeKeyAndOrderFront:nil];[existing.displayView updateWindowVisibility];return YES; }
     NSError *cleanupError=nil;
     [machine retryInstallerCleanup:&cleanupError];
     // Cleanup may have retired routing even when deletion failed. Reload before
@@ -956,6 +956,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMSession *session=weakSelf;if(session.task.running)session.status.stringValue=failure.localizedDescription;
     } error:error];
     if(!self.displayConnection) { [self cleanUp];return NO; }
+    self.displayView.windowVisibilityChanged=^(BOOL visible) {
+        VIMSession *session=weakSelf;
+        if(session&&session.task.running)[session.displayConnection requestWindowVisible:visible];
+    };
     // External renderer: authenticate its exact PID before launch.
     // In-process OpenGL instead authenticates the spawned QEMU below,
     // while the guest remains paused. No arbitrary first-peer authentication.
@@ -1922,6 +1926,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     [self updateInstallationActivity];
     [self showWindow:nil];[self.window makeKeyAndOrderFront:nil];
+    [self.displayView updateWindowVisibility];
+    dispatch_async(dispatch_get_main_queue(),^{ [weakSelf.displayView updateWindowVisibility]; });
     if(unavailableImages.count) {
         NSDictionary *settings=VIMImageClearedSelections(self.machine.editableConfiguration,unavailableImages);
         NSError *failure=nil;
@@ -4815,7 +4821,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     alert.informativeText=self.machine.windowsGuest?[NSString stringWithFormat:@"Keep it running in the background, or shut down %@. Save your work inside %@ before shutting down. You can return to it from the library.",VIMOperatingSystemName(self.machine.guest),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.keep-it-running-in-the-background-or-shut-down-macos", @"Keep it running in the background, or shut down macOS. Save your work inside this Mac before shutting down. You can return to it from the library.");
     [alert addButtonWithTitle:VIMLocalized(@"session.keep-running", @"Keep Running")];[alert addButtonWithTitle:VIMLocalized(@"menu.shut-down", @"Shut Down")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result){
-        if(result==NSAlertFirstButtonReturn)[self.window orderOut:nil];
+        if(result==NSAlertFirstButtonReturn){[self.window orderOut:nil];[self.displayView updateWindowVisibility];}
         else if(result==NSAlertSecondButtonReturn){self.closeAfterShutdown=YES;[self shutdown:self];}
     }];return NO;
 }
@@ -4947,6 +4953,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(self.performancePopover.shown)[self.performancePopover close];
     [self.resizeTimer invalidate];self.resizeTimer=nil;
     self.displayView.inputHandler=nil;
+    self.displayView.windowVisibilityChanged=nil;
     [self.displayConnection stop];[self.displayView discardFrameStorage];
     [self.control close];[self.log closeFile];self.log=nil;
     if(self.screenParamsObserver){[NSNotificationCenter.defaultCenter removeObserver:self.screenParamsObserver];self.screenParamsObserver=nil;}
@@ -4977,6 +4984,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
 }
 - (void)windowDidResignKey:(NSNotification *)notification { [self.displayView releasePressedKeys]; }
+- (void)windowDidMiniaturize:(NSNotification *)notification { [self.displayView updateWindowVisibility]; }
+- (void)windowDidDeminiaturize:(NSNotification *)notification { [self.displayView updateWindowVisibility]; }
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self.displayView updateWindowVisibility]; }
 - (void)windowDidResize:(NSNotification *)notification {
     if(self.machine.windowsGuest&&self.window.inLiveResize)return;
     [self scheduleResize];
@@ -5027,6 +5037,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     if(self.window.styleMask&NSWindowStyleMaskFullScreen)[self applyFullScreenMenuBarPreference];
 }
+- (void)windowDidBecomeMain:(NSNotification *)notification { [self.displayView updateWindowVisibility]; }
+- (void)windowDidResignMain:(NSNotification *)notification { [self.displayView updateWindowVisibility]; }
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     if(self.restoreToolbarAfterFullScreen) {
         self.window.toolbar.visible=YES;self.restoreToolbarAfterFullScreen=NO;

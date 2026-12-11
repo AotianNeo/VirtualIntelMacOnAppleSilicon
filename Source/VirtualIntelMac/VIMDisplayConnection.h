@@ -14,5 +14,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)requestWidth:(NSUInteger)width height:(NSUInteger)height density:(NSUInteger)density;
 - (void)requestRefreshRateMHz:(NSUInteger)refreshMHz;
 - (void)requestDisplaySleeping:(BOOL)sleeping;
+- (void)requestWindowVisible:(BOOL)visible;
 @end
 NS_ASSUME_NONNULL_END
