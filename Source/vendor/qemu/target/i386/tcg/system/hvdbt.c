@@ -77,6 +77,14 @@ static struct {
     int hpet_cal_lock;
     bool hpet_was_enabled;
     int64_t hpet_last_off;
+    /* Shared pointers into VM-wide EngineCtx c0 for EL1 ACPI PM Timer fast read (typically port 0x608). */
+    uint32_t *pmtmr_seq, *pmtmr_port;
+    int64_t *pmtmr_offset_ns;
+    uint64_t *pmtmr_expire_ns, *pmtmr_floor_tick;
+    int pmtmr_cal_lock;
+    bool pmtmr_was_enabled;
+    uint16_t pmtmr_last_port;
+    int64_t pmtmr_last_off;
     bool vmport_present; /* true when QEMU's VMware backdoor device ("vmport") is realized */
     /* Atomic busy-vCPU bitmask bridging guest compute bursts to host power policy. */
     uint32_t qos_busy_mask;
@@ -310,12 +318,93 @@ static void hvdbt_hpet_maybe_calibrate(void)
 #endif
 }
 
+#define HVDBT_PM_TIMER_FREQ 3579545ULL
+
+static void hvdbt_pmtmr_invalidate(void)
+{
+    if (!__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    while (__atomic_test_and_set(&hv.pmtmr_cal_lock, __ATOMIC_ACQUIRE)) {
+    }
+    uint32_t seq = *hv.pmtmr_seq;
+    __atomic_store_n(hv.pmtmr_seq, seq + 1, __ATOMIC_RELEASE);
+    smp_wmb();
+    __atomic_store_n(hv.pmtmr_port, 0, __ATOMIC_RELAXED);
+    *hv.pmtmr_floor_tick = 0;
+    hv.pmtmr_was_enabled = false;
+    hv.pmtmr_last_port = 0;
+    smp_wmb();
+    __atomic_store_n(hv.pmtmr_seq, seq + 2, __ATOMIC_RELEASE);
+    __atomic_clear(&hv.pmtmr_cal_lock, __ATOMIC_RELEASE);
+}
+
+static bool hvdbt_port_is_acpi_tmr(uint16_t port)
+{
+    RCU_READ_LOCK_GUARD();
+    hwaddr off = 0, len = 4;
+    MemoryRegion *mr = address_space_translate(&address_space_io, port, &off, &len, false,
+                                               MEMTXATTRS_UNSPECIFIED);
+    const char *name = mr ? memory_region_name(mr) : NULL;
+    return name && off == 0 && len >= 4 && strcmp(name, "acpi-tmr") == 0;
+}
+
+static void hvdbt_pmtmr_maybe_calibrate(uint16_t port)
+{
+#ifdef __APPLE__
+    if (!__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE) || !runstate_is_running() ||
+        getenv("LC_HVDBT_NO_FAST_PMTMR")) {
+        return;
+    }
+    if (__atomic_test_and_set(&hv.pmtmr_cal_lock, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint64_t now_check = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (__atomic_load_n(hv.pmtmr_port, __ATOMIC_RELAXED) == (uint32_t)port &&
+        now_check < *hv.pmtmr_expire_ns) {
+        __atomic_clear(&hv.pmtmr_cal_lock, __ATOMIC_RELEASE);
+        return;
+    }
+    if (runstate_is_running() && hvdbt_port_is_acpi_tmr(port)) {
+        uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        int64_t vns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t t_mid = t1 + ((t2 - t1) >> 1);
+        int64_t new_off = vns - (int64_t)t_mid;
+        uint64_t floor_tick = vns > 0 ? muldiv64((uint64_t)vns, HVDBT_PM_TIMER_FREQ, NANOSECONDS_PER_SECOND) : 0ULL;
+        if (hv.pmtmr_was_enabled && hv.pmtmr_last_port == port) {
+            int64_t prev_ns = (int64_t)t2 + hv.pmtmr_last_off;
+            uint64_t prev_tick = prev_ns > 0
+                                     ? muldiv64((uint64_t)prev_ns, HVDBT_PM_TIMER_FREQ, NANOSECONDS_PER_SECOND)
+                                     : 0ULL;
+            if (prev_tick > floor_tick) {
+                floor_tick = prev_tick;
+            }
+        }
+        uint32_t seq = *hv.pmtmr_seq;
+        __atomic_store_n(hv.pmtmr_seq, seq + 1, __ATOMIC_RELEASE);
+        smp_wmb();
+        *hv.pmtmr_offset_ns = new_off;
+        *hv.pmtmr_expire_ns = t2 + 1000000000ULL;
+        *hv.pmtmr_floor_tick = floor_tick;
+        __atomic_store_n(hv.pmtmr_port, (uint32_t)port, __ATOMIC_RELAXED);
+        hv.pmtmr_was_enabled = true;
+        hv.pmtmr_last_port = port;
+        hv.pmtmr_last_off = new_off;
+        smp_wmb();
+        __atomic_store_n(hv.pmtmr_seq, seq + 2, __ATOMIC_RELEASE);
+    }
+    __atomic_clear(&hv.pmtmr_cal_lock, __ATOMIC_RELEASE);
+#endif
+}
+
 static void hvdbt_vm_state_change(void *opaque, bool running, RunState state)
 {
     (void)opaque;
     (void)state;
     if (!running) {
         hvdbt_hpet_invalidate();
+        hvdbt_pmtmr_invalidate();
     }
 }
 
@@ -493,8 +582,12 @@ static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t
 {
     CPUState *cs = opaque;
     bool hpet_global = gpa >= 0xfed00000ULL && gpa < 0xfed00100ULL;
+    bool pcie_cfg = gpa >= 0xb0000000ULL && gpa < 0xc0000000ULL;
     if (hpet_global) {
         hvdbt_hpet_invalidate();
+    }
+    if (pcie_cfg) {
+        hvdbt_pmtmr_invalidate();
     }
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
@@ -509,12 +602,22 @@ static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t
     if (hpet_global) {
         hvdbt_hpet_invalidate();
     }
+    if (pcie_cfg) {
+        hvdbt_pmtmr_invalidate();
+    }
     hvdbt_qos_sample_throttled(HV(cs));
 }
 
 static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
 {
     uint32_t v = 0;
+    /* ACPI PM Timer ("acpi-tmr", typically 0x608 on Q35 or 0xb008 on PIIX4) is lockless_io: skip BQL and calibrate EL1 fast read. */
+    if (size == 4 && (port == 0x608 || port == 0xb008 || (hv.pmtmr_last_port && port == hv.pmtmr_last_port)) &&
+        hvdbt_port_is_acpi_tmr(port)) {
+        address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, 4);
+        hvdbt_pmtmr_maybe_calibrate(port);
+        return v;
+    }
     bql_lock();
     hvdbt_sync_eoi_to_apic(opaque);
     address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, size);
@@ -582,6 +685,10 @@ static void hvdbt_watch_power_ports(CPUState *cs, uint16_t port, unsigned size, 
 static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_t value)
 {
     CPUState *cs = opaque;
+    bool pci_cfg = (port >= 0xcf8 && port <= 0xcff);
+    if (pci_cfg) {
+        hvdbt_pmtmr_invalidate();
+    }
     hvdbt_watch_power_ports(cs, port, size, value);
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
@@ -592,6 +699,9 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
     }
     hvdbt_after_device(cs);
     bql_unlock();
+    if (pci_cfg) {
+        hvdbt_pmtmr_invalidate();
+    }
     hvdbt_qos_sample_throttled(HV(cs));
 }
 
@@ -1802,6 +1912,7 @@ static bool hvdbt_vga_bar_ready(void)
 static void hvdbt_reset(void *opaque)
 {
     hvdbt_hpet_invalidate();
+    hvdbt_pmtmr_invalidate();
     engine_forget_all(hv.engine);
     hv.vga_bar_ready = false;
     __atomic_store_n(&hv.qos_busy_mask, 0u, __ATOMIC_SEQ_CST);
@@ -1910,6 +2021,12 @@ static bool hvdbt_create(CPUState *cs)
         engine_hpet_fast_ptrs(engine, &seq, &hv.hpet_enabled, &hv.hpet_offset_ns,
                               &hv.hpet_expire_ns, &hv.hpet_floor_tick);
         __atomic_store_n(&hv.hpet_seq, seq, __ATOMIC_RELEASE);
+    }
+    {
+        uint32_t *seq = NULL;
+        engine_pmtmr_fast_ptrs(engine, &seq, &hv.pmtmr_port, &hv.pmtmr_offset_ns,
+                               &hv.pmtmr_expire_ns, &hv.pmtmr_floor_tick);
+        __atomic_store_n(&hv.pmtmr_seq, seq, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&hv.engine, engine, __ATOMIC_RELEASE);
     if (!getenv("LC_HVDBT_NO_DIRECT")) {

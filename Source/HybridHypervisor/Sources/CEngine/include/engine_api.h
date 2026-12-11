@@ -154,6 +154,9 @@ void engine_set_platform_msrs(EngineHandle *engine, uint64_t apic_base_msr, uint
 // Hybrid: shared pointers into VM-wide c0 HPET fast-read seqlock fields (read-only from EL1).
 void engine_hpet_fast_ptrs(EngineHandle *engine, uint32_t **seq_out, uint32_t **enabled_out,
                            int64_t **offset_ns_out, uint64_t **expire_ns_out, uint64_t **floor_tick_out);
+// Hybrid: shared pointers into VM-wide c0 ACPI PM Timer fast-read seqlock fields (read-only from EL1).
+void engine_pmtmr_fast_ptrs(EngineHandle *engine, uint32_t **seq_out, uint32_t **port_out,
+                            int64_t **offset_ns_out, uint64_t **expire_ns_out, uint64_t **floor_tick_out);
 
 // While stopped. The guest's TSC in QEMU's terms: ns is the host's uptime clock plus ns_offset, TSC = ns + ns * num / den + tsc_offset.
 void engine_set_tsc(EngineHandle *engine, uint64_t ns_offset, uint64_t tsc_offset, uint64_t num, uint64_t den);

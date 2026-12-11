@@ -121,13 +121,17 @@ typedef struct {
         u32 leaf, sub, r[4];
     } cpuid_seen[8];
     u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0;
-    // Per-vCPU SYSENTER/SYSEXIT translation & site micro-caches, invalidated by ring_tx_epoch / rs_epoch / SVC_DEAD.
+    // Per-vCPU SYSENTER/SYSEXIT & 64-bit SYSCALL/SYSRET translation micro-caches, invalidated by ring_tx_epoch / rs_epoch / SVC_DEAD.
     u64 ring_tx_epoch;
     u64 sysenter_site_elr, sysenter_site_rip, sysenter_site_tx_epoch;
     u64 sysenter_eip, sysenter_arm, sysenter_tx_epoch;
     u32 sysenter_view, sysenter_pad;
     u64 sysexit_rip, sysexit_arm, sysexit_tx_epoch;
     u32 sysexit_view, sysexit_pad;
+    struct {
+        u64 rip, arm, tx_epoch;
+        u32 view, pad;
+    } syscall_cache[4], sysret_cache[8];
 } MonCpu;
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx outgrew its slot");
@@ -1481,6 +1485,15 @@ static u64 rip_here(u64 pc) {
 
 // Reconstruct architectural ymm8..15 and dirty promoted stack slots when leaving a Tier-2 loop body on trap/fault/IRQ/SMC/stop.
 // Zero cost on Tier-1 code and retryable shadow-PT fills (returns immediately unless c->elr is inside a T2 loop body).
+static inline bool in_t2_code_region(u64 pc) {
+    u64 cc = PRIV_VA + OFF_CC;
+    if (pc < cc || pc >= PRIV_VA + OFF_CC2 + CC_SIZE)
+        return false;
+    u32 word = (u32)((pc - cc) >> 2);
+    return (word >= CC_T2_WORD0 && word < CC_T2_WORD0 + CC_T2_WORDS) ||
+           (word >= CC_T2_WORD1 && word < CC_T2_WORD1 + CC_T2_WORDS);
+}
+
 static bool t2_sync_on_trap(void) {
     if (me->t2_synced)
         return false;
@@ -1516,12 +1529,15 @@ static bool t2_sync_on_trap(void) {
     if (!(tm->flags & T2_META_FLAG_ACTIVE))
         return false;
     u32 rel = word - b->arm_off;
-    if (rel < tm->body_start_word || rel >= tm->body_end_word)
+    bool in_pre_restore = (tm->pre_restore_word < tm->body_start_word &&
+                           rel >= tm->pre_restore_word && rel < tm->body_start_word);
+    bool in_body = (rel >= tm->body_start_word && rel < tm->body_end_word);
+    if (!in_body && !in_pre_restore)
         return false;
     me->t2_synced = true;
     u64 fp[16][2] __attribute__((aligned(16)));
     bool fp_loaded = false;
-    if (tm->ymm_wr_mask) {
+    if (in_body && tm->ymm_wr_mask) {
         u64 pool[6][2] __attribute__((aligned(16)));
         mon_t2_read_pool(pool);
         for (u32 s = 0; s < T2_MAX_YMM_SLOTS; s++) {
@@ -1571,7 +1587,8 @@ static bool t2_sync_on_trap(void) {
         if (c->mon_fp_mode & MON_FP_RES_X87)
             c->mon_fp_mode |= MON_FP_RELOAD_X87;
     }
-    if (tm->stk_cnt && tm->stk_dirty_mask && tm->stk_base < 16U) {
+    if (in_body && tm->stk_cnt && tm->stk_dirty_mask && tm->stk_base < 16U) {
+        // Flush dirty promoted stack slots FIRST (while c->x[phys] still holds live slot values).
         u32 access = c->cpl == 3 ? 4U : 0U;
         bool compat_meta = (tm->flags & T2_META_FLAG_COMPAT32) != 0U;
         u32 max_slots = compat_meta ? T2_MAX_STK_SLOTS_32 : T2_MAX_STK_SLOTS;
@@ -1580,15 +1597,23 @@ static bool t2_sync_on_trap(void) {
             if (!(tm->stk_dirty_mask & (1U << k)))
                 continue;
             u32 phys = tm->stk_phys[k];
-            u32 sz = tm->stk_sz[k];
-            if (phys < 31U && (sz == 4U || sz == 8U)) {
+            u32 sz = (tm->stk_sz_mask & (1U << k)) ? 8U : 4U;
+            if (phys < 31U) {
                 u64 val = c->x[phys];
-                i64 disp = compat_meta ? (i64)tm->stk_disp.d32[k] : tm->stk_disp.d64[k];
+                i64 disp = compat_meta ? (i64)tm->stk_disp.d16[k] : tm->stk_disp.d64[k];
                 u64 ea = base_va + (u64)disp;
                 if (compat_meta)
                     ea = (u32)ea;
                 guest_write(ea, &val, sz, access);
             }
+        }
+    }
+    if ((tm->flags & T2_META_FLAG_BORROW_GPR) && tm->stk_cnt) {
+        // Restore ALL borrowed architectural GPRs (R8..R15) AFTER dirty stack flush (including read-only slots & preheader traps).
+        for (u32 k = 0; k < tm->stk_cnt && k < T2_MAX_BORROW_GPR; k++) {
+            u32 phys = tm->stk_phys[k];
+            if (phys >= 8U && phys < 16U)
+                c->x[phys] = c->t2_saved_gpr[k];
         }
     }
     return true;
@@ -5231,18 +5256,21 @@ static void handle_data_abort(bool lower) {
                 c->req_a[2] = 4096u;
                 c->req_a[3] = ~0u;
                 c->stat_smc++;
-                t2_sync_on_trap();
+                bool from_t2 = t2_sync_on_trap();
                 hostcall(HC_SMC);
                 fex_unspill_state();
                 reset_all_return_stacks();
                 shadow_install(v, far, &w, true);
                 tlbi_va(view_asid(c->view), far);
                 mon_unlock();
+                if (from_t2)
+                    c->elr = translate_here(writer_rip, 0, 0, false);
                 return; // retry store natively on now-writable PI_HOT_SMC page (0 future SMC traps)
             }
 
             // Fast Path 3: Cross-page exact byte-range SMC (keep PI_CODE & untouched blocks on page alive!).
-            if (cross_page_writer && known_range && slen > 0u && slen < 4096u) {
+            // Skip when inside a Tier-2 block so t2_sync_on_trap() never leaves restored borrowed regs inside a live T2 body.
+            if (cross_page_writer && known_range && slen > 0u && slen < 4096u && !in_t2_code_region(c->elr)) {
                 if (smc_hits[fr] < 255u)
                     smc_hits[fr]++;
                 if (slen == 8u && !(base_gpa & 7ULL)) {
@@ -6213,8 +6241,29 @@ static void do_syscall(void) {
     u16 cs = (u16)((c->star >> 32) & 0xfffc);
     c->seg_sel[1] = cs;
     c->seg_sel[2] = (u16)(cs + 8);
-    set_mode(0, false);
-    c->elr = translate_here(c->lstar, 0, 0, false);
+    set_mode_ring_fast(0, false);
+    u64 lstar = c->lstar;
+    u32 sc_slot = c->view & 3u;
+    if (__builtin_expect(!c->tr_flushed && !(c->hybrid && (c->dr[7] & 0xffULL)) &&
+            me->syscall_cache[sc_slot].arm && me->syscall_cache[sc_slot].view == c->view &&
+            me->syscall_cache[sc_slot].rip == lstar &&
+            me->syscall_cache[sc_slot].tx_epoch == me->ring_tx_epoch &&
+            __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch &&
+            *(const u32 *)me->syscall_cache[sc_slot].arm != (0xD4000001u | (SVC_DEAD << 5)), 1)) {
+        c->elr = me->syscall_cache[sc_slot].arm;
+        return;
+    }
+    event_delivered = false;
+    code_cache_reset = false;
+    u64 arm = translate_here(lstar, 0, 0, false);
+    if (!event_delivered && !code_cache_reset && !c->tr_flushed &&
+        in_code_cache(arm, 4) && *(const u32 *)arm != (0xD4000001u | (SVC_DEAD << 5))) {
+        me->syscall_cache[sc_slot].view = c->view;
+        me->syscall_cache[sc_slot].rip = lstar;
+        me->syscall_cache[sc_slot].arm = arm;
+        me->syscall_cache[sc_slot].tx_epoch = me->ring_tx_epoch;
+    }
+    c->elr = arm;
 }
 
 // The 32-bit fast path XNU's libsystem and Windows XP take. The hidden parts of CS and SS come from the instruction, not a table: hvdbt.c forces CS's size bits to match.
@@ -6327,14 +6376,35 @@ static void do_sysret(void) {
         return;
     }
     note_event('R', rip, c->x[0], 0);
-    note_wait_returned(rip, c->x[11]);
+    if (__builtin_expect(note_wait_cr3 && note_wait_cr3 == c->cr3, 0))
+        note_wait_returned(rip, c->x[11]);
     u64 fl = (c->x[11] & 0x3C7FD7ULL) | RFLAGS_FIXED;
     rflags_set(fl);
     u16 base = (u16)((c->star >> 48) & 0xffff);
     c->seg_sel[1] = (u16)((op64 ? base + 16 : base) | 3);
     c->seg_sel[2] = (u16)((base + 8) | 3);
-    set_mode(3, !op64);
-    c->elr = translate_here(rip, 0, 0, false);
+    set_mode_ring_fast(3, !op64);
+    u32 sr_slot = (u32)((rip ^ (rip >> 4)) & 7u);
+    if (__builtin_expect(!c->tr_flushed && !(c->hybrid && (c->dr[7] & 0xffULL)) &&
+            me->sysret_cache[sr_slot].arm && me->sysret_cache[sr_slot].view == c->view &&
+            me->sysret_cache[sr_slot].rip == rip &&
+            me->sysret_cache[sr_slot].tx_epoch == me->ring_tx_epoch &&
+            __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch &&
+            *(const u32 *)me->sysret_cache[sr_slot].arm != (0xD4000001u | (SVC_DEAD << 5)), 1)) {
+        c->elr = me->sysret_cache[sr_slot].arm;
+        return;
+    }
+    event_delivered = false;
+    code_cache_reset = false;
+    u64 arm = translate_here(rip, 0, 0, false);
+    if (!event_delivered && !code_cache_reset && !c->tr_flushed &&
+        in_code_cache(arm, 4) && *(const u32 *)arm != (0xD4000001u | (SVC_DEAD << 5))) {
+        me->sysret_cache[sr_slot].view = c->view;
+        me->sysret_cache[sr_slot].rip = rip;
+        me->sysret_cache[sr_slot].arm = arm;
+        me->sysret_cache[sr_slot].tx_epoch = me->ring_tx_epoch;
+    }
+    c->elr = arm;
 }
 
 static void raise_range_fault(u64 va, u32 n, u32 access, u64 here);
@@ -9388,6 +9458,39 @@ void mon_sync(void) {
                 if (c->cpl > iopl) {
                     x86_gp0();
                     break;
+                }
+                // Hybrid ACPI PM Timer EL1 fast read (typically port 0x608, 4-byte IN):
+                // read-only c0 seqlock calibrated against QEMU_CLOCK_VIRTUAL every 1s with monotonic floor,
+                // zero VM exit and zero BQL. Pure 64-bit split arithmetic matches muldiv64(vns, 3579545, 1e9) bit-for-bit.
+                if (c->hybrid && n == SVC_IN && c->x[R_S1] == 4ULL) {
+                    u32 pm_port = __atomic_load_n(&c0->pmtmr_fast_port, __ATOMIC_RELAXED);
+                    if (pm_port != 0u && port == (u16)pm_port) {
+                        u32 s1 = __atomic_load_n(&c0->pmtmr_fast_seq, __ATOMIC_ACQUIRE);
+                        if (!(s1 & 1u) && __atomic_load_n(&c0->pmtmr_fast_port, __ATOMIC_RELAXED) == (u32)port) {
+                            i64 off_ns = c0->pmtmr_fast_offset_ns;
+                            u64 expire_ns = c0->pmtmr_fast_expire_ns;
+                            u64 floor_tick = c0->pmtmr_fast_floor_tick;
+                            __asm__ volatile("dmb ishld" : : : "memory");
+                            u32 s2 = __atomic_load_n(&c0->pmtmr_fast_seq, __ATOMIC_RELAXED);
+                            if (s1 == s2) {
+                                u64 raw_ns = (RSR(cntvct_el0) + c->tsc_counter_offset) * 125ULL / 3ULL;
+                                if (raw_ns < expire_ns) {
+                                    i64 vns = (i64)raw_ns + off_ns;
+                                    u64 tick = 0ULL;
+                                    if (vns > 0) {
+                                        u64 uv = (u64)vns;
+                                        u64 sec = uv / 1000000000ULL;
+                                        u64 rem = uv - sec * 1000000000ULL;
+                                        tick = sec * 3579545ULL + (rem * 3579545ULL) / 1000000000ULL;
+                                    }
+                                    if (tick < floor_tick)
+                                        tick = floor_tick;
+                                    c->x[R_S0] = (u32)(tick & 0xffffffu);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 c->req_a[0] = c->x[R_S0];
                 c->req_a[1] = c->x[R_S1];

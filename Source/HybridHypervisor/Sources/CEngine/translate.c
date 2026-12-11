@@ -678,6 +678,10 @@ void tr_set_walk_mode(uint32_t flags) {
     walk_paging_flags = flags;
 }
 
+bool tr_walk_is_legacy32(void) {
+    return (walk_paging_flags & TR_WALK_LEGACY32) != 0;
+}
+
 static int shared_user_key(u64 cr3, int cpl, u64 rip) {
     if (walk_paging_flags & TR_WALK_LEGACY32)
         return 0;
@@ -3441,11 +3445,12 @@ bool tr_try_emit_pair64(const Insn *in, const Insn *nx, int live_next) {
                 }
                 return true;
             }
-            ubfx(0, 15, 1, 0, 5);
-            logic_sh(1, 1, 0, 14, r_lo, r_hi, 0, 32);
-            var_shift(1, is_shld ? 0 : (nx->sub == SH_SAR ? 2 : 1), 14, 14, 15);
-            mov_reg(0, r_lo, 14);
-            lsr_imm(1, r_hi, 14, 32);
+            // Never use ARM64 x14/x15 here: in 64-bit long-mode compat (WOW64), x14/x15 hold architectural R14/R15.
+            ubfx(0, S1, 1, 0, 5);
+            logic_sh(1, 1, 0, S0, r_lo, r_hi, 0, 32);
+            var_shift(1, is_shld ? 0 : (nx->sub == SH_SAR ? 2 : 1), S0, S0, S1);
+            mov_reg(0, r_lo, S0);
+            lsr_imm(1, r_hi, S0, 32);
             return true;
         }
     }
@@ -3506,11 +3511,12 @@ bool tr_try_emit_pair64(const Insn *in, const Insn *nx, int live_next) {
         in->disp >= -256 && (in->disp < 256 || (!(in->disp & 7) && (in->disp >> 3) < 4096))) {
         int dst_lo = in->reg;
         int dst_hi = nx->reg;
-        ldst(1, 8, 15, (Addr){.base = in->base, .imm = in->disp});
-        logic_sh(1, 1, 0, 14, dst_lo, dst_hi, 0, 32);
-        add_reg(1, is_sub ? 1 : 0, 0, 14, 14, 15, 0);
-        mov_reg(0, dst_lo, 14);
-        lsr_imm(1, dst_hi, 14, 32);
+        // Never use ARM64 x14/x15 here: in 64-bit long-mode compat (WOW64), x14/x15 hold architectural R14/R15.
+        ldst(1, 8, S1, (Addr){.base = in->base, .imm = in->disp});
+        logic_sh(1, 1, 0, S0, dst_lo, dst_hi, 0, 32);
+        add_reg(1, is_sub ? 1 : 0, 0, S0, S0, S1, 0);
+        mov_reg(0, dst_lo, S0);
+        lsr_imm(1, dst_hi, S0, 32);
         return true;
     }
 
@@ -4743,6 +4749,10 @@ bool tr_translate_try_prepare_unlocked(int view, uint64_t cr3, int cpl, bool com
     ps->res_kind = PAR_RES_NONE;
     ps->need_post = false;
     ps->par_overflow = false;
+    ps->t2_frame1_prev = false;
+    ps->t2_cal_va = 0ULL;
+    ps->t2_cal_len = 0;
+    ps->t2_cal_frame = ~0ULL;
 
     tr_translate_prepare();
     return true;
@@ -4899,6 +4909,10 @@ void tr_translate_prepare(void) {
     ps->aot_t2_span_bytes = 0;
     ps->t2_head_rip = 0;
     ps->par_overflow = false;
+    ps->t2_frame1_prev = false;
+    ps->t2_cal_va = 0ULL;
+    ps->t2_cal_len = 0;
+    ps->t2_cal_frame = ~0ULL;
     block_stats_reset(&ps->sdelta);
 
     // Hot-SMC anonymous JIT pages emit inline entry verification in do_translate and never touch AOT cache.

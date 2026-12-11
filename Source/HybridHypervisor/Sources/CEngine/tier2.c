@@ -20,6 +20,7 @@
 #include "tr_internal.h"
 
 extern void sse_mmx_cache_reset(void);
+extern bool tr_walk_is_legacy32(void);
 void tr_t2_set_snapshot_cal(u64 cal_va, const u8 *cal_bytes, u32 cal_len);
 void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
                          u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
@@ -75,6 +76,7 @@ typedef struct {
     u16 span_bytes;
     u8 cpl;
     bool compat;
+    bool legacy32;
     bool x87_resident;
     u8 state;
     u8 attempts;
@@ -467,11 +469,13 @@ static bool t2_insn_stores_mem(const Insn *in) {
 }
 
 static bool t2_insn_uses_s5(const Insn *in, int live) {
-    if (in->op == OP_SHIFT || in->op == OP_SHD || in->op == OP_CMPXCHG || in->op == OP_CMPXCHG8B)
+    if (in->op == OP_SHIFT || in->op == OP_SHD || in->op == OP_CMPXCHG || in->op == OP_CMPXCHG8B ||
+        in->op == OP_STRING || in->op == OP_X87 || in->op == OP_FXSAVE || in->op == OP_FXRSTOR)
         return true;
     if ((in->op == OP_JCC || in->op == OP_CMOV || in->op == OP_SETCC) && (in->cc == 10 || in->cc == 11))
         return true; // emit_parity() clobbers S5
-    if ((in->op == OP_ALU || in->op == OP_INCDEC || in->op == OP_NEG) && live != 0 && in->sz < 4)
+    if ((in->op == OP_ALU || in->op == OP_INCDEC || in->op == OP_NEG || in->op == OP_XADD || in->op == OP_AAD) &&
+        live != 0 && in->sz < 4)
         return true; // narrow alu_flags() clobbers S5
     if (in->op == OP_SSE)
         return true; // conservative (covers PCMPISTRI)
@@ -483,7 +487,8 @@ static bool t2_insn_uses_s5(const Insn *in, int live) {
 static bool t2_insn_uses_s4(const Insn *in, int live, bool is_promoted) {
     if (in->op == OP_SHIFT || in->op == OP_SHD || in->op == OP_MUL || in->op == OP_IMUL ||
         in->op == OP_DIV || in->op == OP_BT || in->op == OP_STRING || in->op == OP_CMPXCHG ||
-        in->op == OP_CMPXCHG8B || in->op == OP_SSE || in->op == OP_X87)
+        in->op == OP_CMPXCHG8B || in->op == OP_SSE || in->op == OP_X87 ||
+        in->op == OP_FXSAVE || in->op == OP_FXRSTOR)
         return true;
     if (in->op == OP_ALU && (in->sub == ALU_ADC || in->sub == ALU_SBB))
         return true;
@@ -606,6 +611,18 @@ static bool t2_gpr_bounded_stride(const Insn *body, int bcnt, u8 r, i64 *out_max
     }
     *out_max_abs = max_abs;
     return true;
+}
+
+// Emit 64-bit save/restore of a borrowed WOW64 architectural GPR (R8..R15) in EngineCtx.t2_saved_gpr[k].
+// Single ARM64 unsigned-offset STR/LDR [CTX, #off]: zero scratch regs, zero flags modified, never faults.
+static void t2_emit_borrow_gpr_save(int k, u8 phys) {
+    u32 off = (u32)(offsetof(EngineCtx, t2_saved_gpr) + (size_t)k * 8U);
+    E(0xF9000000u | ((off >> 3) << 10) | ((u32)CTX << 5) | (u32)phys);
+}
+
+static void t2_emit_borrow_gpr_restore(int k, u8 phys) {
+    u32 off = (u32)(offsetof(EngineCtx, t2_saved_gpr) + (size_t)k * 8U);
+    E(0xF9400000u | ((off >> 3) << 10) | ((u32)CTX << 5) | (u32)phys);
 }
 
 // Emit 32/64-bit load/store for promoted stack slot using only S0 (never clobbers S4, S5, AD, or NZCV).
@@ -1096,6 +1113,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     tr_t2_mode = true;
     tr_cpl = (int)d->cpl;
     tr_compat = d->compat;
+    tr_set_walk_mode(d->legacy32 ? TR_WALK_LEGACY32 : 0);
     x87_set_resident_mode(d->x87_resident);
     cur_part = (int)d->part;
     tr_t2_set_snapshot(win_lo, snap, d->span_bytes);
@@ -1675,11 +1693,14 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         memset(live_before, F_ARITH, (size_t)ucnt);
     }
 
-    // ---- Pass 3B: Guarded Stack-Slot Register Promotion ([rsp+disp]/[rbp+disp] -> 64b {S5, S4}, 32b {x10..x13}) ----
-    T2StkSlot stk_slots[4];
+    // ---- Pass 3B: Guarded Stack-Slot Register Promotion ----
+    // 64-bit: {S5, S4} (2 slots); legacy32: {x10..x15} (6 zero-save slots; x8/x9 reserved for resident x87);
+    // WOW64 long-mode compat: {x10..x15, x8, x9} (up to 8 borrowed slots saved in EngineCtx.t2_saved_gpr[] + T2TrapMeta).
+    T2StkSlot stk_slots[T2_MAX_STK_SLOTS_32];
     int stk_cnt = 0;
     u8 stk_base = 0;
     u8 stk_dirty_mask = 0;
+    bool wow64_borrow_gpr = false;
     T2GuardExpr pre_guards[4];
     int pre_guard_cnt = 0;
     T2GuardExpr iter_guards[4];
@@ -1698,9 +1719,10 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             }
             gpr_written |= t2_insn_written_gprs(in);
         }
-        // In 32-bit tr_compat mode, x10..x13 (R10..R13) are permanently free; 64-bit checks S5 (x29) availability.
+        bool compat_gpr = tr_compat;
+        bool compat_borrow = tr_compat && !d->legacy32;
         bool s5_free = stk_loop_ok;
-        if (!tr_compat) {
+        if (!compat_gpr) {
             for (int i = 0; s5_free && i < ucnt; i++) {
                 if (!u_skip_nop[i] && u_kind[i] == T2_K_NORMAL && t2_insn_uses_s5(&ulist[i], live_after[i]))
                     s5_free = false;
@@ -1836,11 +1858,13 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     }
                 }
 
-                // Zero speculative #PF filter + benefit filter; pick up to 4 slots (32-bit x10..x13) or 2 (64-bit).
-                int max_stk = tr_compat ? (int)T2_MAX_STK_SLOTS_32 : (int)T2_MAX_STK_SLOTS;
-                if (max_stk > 4)
-                    max_stk = 4;
-                T2StkSlot picked[4];
+                // Zero speculative #PF filter + benefit filter; pick up to 8 slots (WOW64 borrowed x10..x15,x8,x9),
+                // 6 slots (legacy32 free x10..x15), or 2 slots (64-bit {S5,S4}).
+                static const u8 compat_phys[T2_MAX_STK_SLOTS_32] = {10, 11, 12, 13, 14, 15, 8, 9};
+                int max_stk = compat_borrow ? (int)T2_MAX_STK_SLOTS_32 : (compat_gpr ? 6 : (int)T2_MAX_STK_SLOTS);
+                if (max_stk > (int)T2_MAX_STK_SLOTS_32)
+                    max_stk = (int)T2_MAX_STK_SLOTS_32;
+                T2StkSlot picked[T2_MAX_STK_SLOTS_32];
                 int npick = 0;
                 for (int pick_i = 0; pick_i < max_stk; pick_i++) {
                     int best = -1, best_score = 0;
@@ -1879,14 +1903,14 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     picked[npick].sz = cands[best].sz;
                     picked[npick].writes = cands[best].writes > 0;
                     picked[npick].accesses = cands[best].reads + cands[best].writes;
-                    picked[npick].phys = tr_compat ? (u8)(10 + npick) : ((npick == 0) ? S5 : S4);
+                    picked[npick].phys = compat_gpr ? compat_phys[npick] : ((npick == 0) ? S5 : S4);
                     npick++;
                 }
                 if (npick == 0)
                     continue;
 
-                // In 64-bit mode, if 2 slots were picked, verify S4 (x24) is free across non-promoted instructions.
-                if (!tr_compat && npick > 1) {
+                // When promoting into {S5, S4}, verify S4 (x24) is free across non-promoted instructions if 2 slots were picked.
+                if (!compat_gpr && npick > 1) {
                     bool s4_free = true;
                     for (int i = 0; s4_free && i < ucnt; i++) {
                         if (u_skip_nop[i] || u_kind[i] != T2_K_NORMAL)
@@ -2000,6 +2024,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
 
                 stk_base = cand_base;
                 stk_cnt = npick;
+                wow64_borrow_gpr = compat_borrow;
                 for (int k = 0; k < npick; k++) {
                     stk_slots[k] = picked[k];
                     if (picked[k].writes)
@@ -2061,7 +2086,8 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
     }
 
-    bool has_t2_dirty = (res_ymm_wr_mask != 0) || (stk_dirty_mask != 0) || (borrow_cnt > 0);
+    bool has_t2_dirty = (res_ymm_wr_mask != 0) || (stk_dirty_mask != 0) || (borrow_cnt > 0) ||
+                        (wow64_borrow_gpr && stk_cnt > 0);
 
     // ---- Pass 4: Emit Preheader + Optimized Loop Body into Thread-Local Buffer ----
     u32 local_buf[T2_MAX_CODE_WORDS];
@@ -2114,9 +2140,15 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     // 1. Preheader-only alias guards (before modifying any resident YMM/borrowed XMM/stack state -> zero-flush direct B to T1_body!).
     for (int g = 0; g < pre_guard_cnt; g++)
         pre_bail_sites[pre_bail_cnt++] = t2_emit_alias_guard(pre_guards[g], stk_base);
-    // 2. Save borrowed unused guest XMM regs, expand YMM8..15 pool, and pin resident/RO slots.
+    // 2. Save borrowed unused guest XMM regs and borrowed WOW64 architectural GPRs (PRIV_VA only: cannot fault).
     for (int j = 0; j < borrow_cnt; j++)
         ext_emit_t2_borrow_save(j, borrow_vregs[j]);
+    if (wow64_borrow_gpr) {
+        for (int k = 0; k < stk_cnt; k++)
+            t2_emit_borrow_gpr_save(k, stk_slots[k].phys);
+    }
+    u32 pre_restore_word = (u32)(tr_cc - local_buf);
+    // 2b. Expand YMM8..15 pool and pin resident/RO slots (PRIV_VA only: cannot fault).
     for (int j = 0; j < extra_cnt; j++)
         ext_ymm_cache_add_pool_vreg(extra_vregs[j]);
     for (int k = 0; k < res_ymm_cnt; k++)
@@ -2125,7 +2157,9 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         ext_ymm_cache_pin_ro(ro_pin_regs[k]);
     for (int k = 0; k < rw_preload_cnt; k++)
         ext_ymm_cache_preload_clean(rw_preload_regs[k]);
-    // 3. Load promoted stack slots into {S5/x29, S4/x24} + write-probe dirty RW slots before body_start_word.
+    // 3. Load promoted stack slots + write-probe dirty RW slots before body_start_word.
+    //    Any #PF here falls in [pre_restore_word, body_start_word), so t2_sync_on_trap() restores borrowed XMM/GPRs
+    //    without flushing unwritten dirty slots.
     for (int k = 0; k < stk_cnt; k++) {
         t2_emit_stk_ldst(true, stk_slots[k].sz, stk_slots[k].phys, stk_base, stk_slots[k].disp);
         if (stk_slots[k].writes)
@@ -2710,14 +2744,18 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             for (int sk = 0; sk < stk_cnt; sk++)
                 if (stk_slots[sk].writes)
                     t2_emit_stk_ldst(false, stk_slots[sk].sz, stk_slots[sk].phys, stk_base, stk_slots[sk].disp);
+            if (wow64_borrow_gpr) {
+                for (int sk = 0; sk < stk_cnt; sk++)
+                    t2_emit_borrow_gpr_restore(sk, stk_slots[sk].phys);
+            }
             svc(SVC_DIRECT);
             t2_stub_lit(u_ext_fall[ucnt - 1]);
         }
     }
 
-    // Emit side-exit stubs (with exact dirty YMM8..15 + borrowed XMM restore + dirty promoted stack-slot flush trampolines).
+    // Emit side-exit stubs (with exact dirty YMM8..15 + borrowed XMM restore + dirty stack flush + borrowed GPR restore).
     for (int k = 0; k < pend_cnt; k++) {
-        if ((u32)(tr_cc - local_buf) >= T2_MAX_CODE_WORDS - 32) {
+        if ((u32)(tr_cc - local_buf) >= T2_MAX_CODE_WORDS - 48) {
             overflow = true;
             break;
         }
@@ -2732,6 +2770,10 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             for (int sk = 0; sk < stk_cnt; sk++)
                 if (stk_slots[sk].writes)
                     t2_emit_stk_ldst(false, stk_slots[sk].sz, stk_slots[sk].phys, stk_base, stk_slots[sk].disp);
+            if (wow64_borrow_gpr) {
+                for (int sk = 0; sk < stk_cnt; sk++)
+                    t2_emit_borrow_gpr_restore(sk, stk_slots[sk].phys);
+            }
             svc(SVC_DIRECT);
             t2_stub_lit(pend[k].target);
             t2_fix(pend[k].site, pend[k].form, stub);
@@ -2745,50 +2787,67 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     }
 
     // Emit alias-guard Tier-1 fallback trampolines (patched by tr_t2_publish to direct B (t1_patch + 1)).
-    if (pre_bail_cnt > 0 && (u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - 8 && bail_cnt < T2_MAX_BAIL) {
-        u32 *stub = tr_cc;
-        for (int g = 0; g < pre_bail_cnt; g++)
-            t2_fix(pre_bail_sites[g], 0, stub);
-        bail_sites[bail_cnt++] = (u32)(tr_cc - local_buf);
-        b_rel(0);
+    if (pre_bail_cnt > 0) {
+        if ((u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - 8 && bail_cnt < T2_MAX_BAIL) {
+            u32 *stub = tr_cc;
+            for (int g = 0; g < pre_bail_cnt; g++)
+                t2_fix(pre_bail_sites[g], 0, stub);
+            bail_sites[bail_cnt++] = (u32)(tr_cc - local_buf);
+            b_rel(0);
+        } else {
+            overflow = true;
+        }
     }
-    if (body_bail_cnt > 0 && (u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - 24 && bail_cnt < T2_MAX_BAIL) {
-        u32 *stub = tr_cc;
-        for (int g = 0; g < body_bail_cnt; g++)
-            t2_fix(body_bail_sites[g], 0, stub);
-        if (res_ymm_wr_mask)
-            ext_ymm_emit_resident_flush(res_ymm_wr_mask);
-        for (int j = 0; j < borrow_cnt; j++)
-            ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
-        for (int sk = 0; sk < stk_cnt; sk++)
-            if (stk_slots[sk].writes)
-                t2_emit_stk_ldst(false, stk_slots[sk].sz, stk_slots[sk].phys, stk_base, stk_slots[sk].disp);
-        bail_sites[bail_cnt++] = (u32)(tr_cc - local_buf);
-        b_rel(0);
+    if (body_bail_cnt > 0) {
+        if ((u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - 48 && bail_cnt < T2_MAX_BAIL) {
+            u32 *stub = tr_cc;
+            for (int g = 0; g < body_bail_cnt; g++)
+                t2_fix(body_bail_sites[g], 0, stub);
+            if (res_ymm_wr_mask)
+                ext_ymm_emit_resident_flush(res_ymm_wr_mask);
+            for (int j = 0; j < borrow_cnt; j++)
+                ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
+            for (int sk = 0; sk < stk_cnt; sk++)
+                if (stk_slots[sk].writes)
+                    t2_emit_stk_ldst(false, stk_slots[sk].sz, stk_slots[sk].phys, stk_base, stk_slots[sk].disp);
+            if (wow64_borrow_gpr) {
+                for (int sk = 0; sk < stk_cnt; sk++)
+                    t2_emit_borrow_gpr_restore(sk, stk_slots[sk].phys);
+            }
+            bail_sites[bail_cnt++] = (u32)(tr_cc - local_buf);
+            b_rel(0);
+        } else {
+            overflow = true;
+        }
     }
 
     T2TrapMeta tmeta;
     memset(&tmeta, 0, sizeof tmeta);
     if (has_t2_dirty) {
-        tmeta.body_start_word = body_start_word;
-        tmeta.body_end_word = body_end_word;
+        tmeta.body_start_word = (u16)body_start_word;
+        tmeta.body_end_word = (u16)body_end_word;
+        tmeta.pre_restore_word = (u16)((borrow_cnt > 0 || (wow64_borrow_gpr && stk_cnt > 0)) ? pre_restore_word : body_start_word);
         ext_ymm_cache_get_resident_map(tmeta.ymm_reg, tmeta.ymm_vreg);
         tmeta.ymm_wr_mask = res_ymm_wr_mask;
         tmeta.stk_cnt = (u8)stk_cnt;
         tmeta.stk_base = stk_base;
         tmeta.stk_dirty_mask = stk_dirty_mask;
+        tmeta.stk_sz_mask = 0;
         for (int sk = 0; sk < stk_cnt; sk++) {
-            tmeta.stk_sz[sk] = stk_slots[sk].sz;
+            if (stk_slots[sk].sz == 8)
+                tmeta.stk_sz_mask |= (u8)(1U << sk);
             tmeta.stk_phys[sk] = stk_slots[sk].phys;
             if (tr_compat)
-                tmeta.stk_disp.d32[sk] = (int32_t)stk_slots[sk].disp;
+                tmeta.stk_disp.d16[sk] = (int16_t)stk_slots[sk].disp;
             else
                 tmeta.stk_disp.d64[sk] = stk_slots[sk].disp;
         }
         tmeta.borrow_cnt = (u8)borrow_cnt;
         for (int j = 0; j < borrow_cnt; j++)
             tmeta.borrow_vreg[j] = borrow_vregs[j];
-        tmeta.flags = (u8)(T2_META_FLAG_ACTIVE | (tr_compat ? T2_META_FLAG_COMPAT32 : 0U));
+        tmeta.flags = (u8)(T2_META_FLAG_ACTIVE |
+                           (tr_compat ? T2_META_FLAG_COMPAT32 : 0U) |
+                           ((wow64_borrow_gpr && stk_cnt > 0) ? T2_META_FLAG_BORROW_GPR : 0U));
     }
 
     u32 code_words = (u32)(tr_cc - local_buf);
@@ -3133,6 +3192,7 @@ void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             ld->span_bytes = span_bytes;
             ld->cpl = cpl;
             ld->compat = compat;
+            ld->legacy32 = tr_walk_is_legacy32();
             ld->x87_resident = tr_x87_resident;
             ld->state = T2_IDLE;
             t2_bucket_cnt[b] = cnt + 1U;

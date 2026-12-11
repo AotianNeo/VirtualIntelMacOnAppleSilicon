@@ -260,6 +260,23 @@ public func engine_hpet_fast_ptrs(
     floorTickOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hpet_fast_floor_tick)!).assumingMemoryBound(to: UInt64.self)
 }
 
+@_cdecl("engine_pmtmr_fast_ptrs")
+public func engine_pmtmr_fast_ptrs(
+    _ h: OpaquePointer,
+    _ seqOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ portOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ offsetNsOut: UnsafeMutablePointer<UnsafeMutablePointer<Int64>?>,
+    _ expireNsOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt64>?>,
+    _ floorTickOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt64>?>
+) {
+    let raw = UnsafeMutableRawPointer(handle(h).engine.firstContext)
+    seqOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.pmtmr_fast_seq)!).assumingMemoryBound(to: UInt32.self)
+    portOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.pmtmr_fast_port)!).assumingMemoryBound(to: UInt32.self)
+    offsetNsOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.pmtmr_fast_offset_ns)!).assumingMemoryBound(to: Int64.self)
+    expireNsOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.pmtmr_fast_expire_ns)!).assumingMemoryBound(to: UInt64.self)
+    floorTickOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.pmtmr_fast_floor_tick)!).assumingMemoryBound(to: UInt64.self)
+}
+
 @_cdecl("engine_set_tsc")
 public func engine_set_tsc(_ h: OpaquePointer, _ nsOffset: UInt64, _ tscOffset: UInt64, _ num: UInt64, _ den: UInt64) {
     handle(h).engine.setTSC(nsOffset: nsOffset, tscOffset: tscOffset, num: num, den: den)

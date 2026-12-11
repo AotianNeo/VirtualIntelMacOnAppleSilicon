@@ -112,34 +112,41 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_SMC_HITS (984ULL << 20) // 16 MiB EL1 rw: per-frame saturating cross-page SMC counter (0..255)
 #define T2_SAMPLE_RING 64U
 #define T2_MAX_STK_SLOTS 2U
-#define T2_MAX_STK_SLOTS_32 4U
+#define T2_MAX_STK_SLOTS_32 8U
 #define T2_MAX_YMM_SLOTS 8U
 #define T2_MAX_BORROW_XMM 2U
+#define T2_MAX_BORROW_GPR 8U
 #define T2_META_FLAG_ACTIVE 1U
 #define T2_META_FLAG_COMPAT32 2U
+#define T2_META_FLAG_BORROW_GPR 4U
 
 // Per-Tier-2-block trap reconstruction metadata (EL1 rw at OFF_META_T2).
 // When EL0 traps inside [body_start_word, body_end_word), Monitor/monitor.c uses this table to flush
 // live resident ymm8..15 highs (up to 8 slots across {q24,q25,q29,q31,q26,q30} + borrowed unused XMMs),
-// restore any borrowed unused guest XMM registers from EngineCtx.t2_saved_xmm, and write back dirty
-// promoted stack slots (64-bit: x29/S5, x24/S4; 32-bit compat: x10..x13) to guest RAM before trap/IRQ/stop.
+// restore any borrowed unused guest XMM registers from EngineCtx.t2_saved_xmm, write back dirty
+// promoted stack slots (64-bit: x29/S5, x24/S4; legacy32: x10..x15; WOW64: x10..x15, x8, x9) to guest RAM,
+// and THEN restore borrowed WOW64 architectural GPRs (R8..R15) from EngineCtx.t2_saved_gpr.
+// If EL0 traps during Preheader stack-slot loads in [pre_restore_word, body_start_word), dirty flushes are
+// skipped and only borrowed XMM/GPR registers are restored before trap delivery.
 typedef struct {
-    uint32_t body_start_word;                 // relative to block arm_off
-    uint32_t body_end_word;                   // relative to block arm_off (before epilogue/exit stubs)
+    uint16_t body_start_word;                 // relative to block arm_off
+    uint16_t body_end_word;                   // relative to block arm_off (before epilogue/exit stubs)
+    uint16_t pre_restore_word;                // relative to block arm_off (after borrowed saves, before RAM loads)
+    uint8_t stk_sz_mask;                      // bit k (0..7): 1 = 8-byte slot, 0 = 4-byte slot
+    uint8_t pad0;
     uint8_t ymm_reg[T2_MAX_YMM_SLOTS];        // pool slot s in 0..7: x86 ymm 8..15, or 0 if unused
     uint8_t ymm_vreg[T2_MAX_YMM_SLOTS];       // ARM64 vreg (0..31) backing pool slot s
     uint8_t ymm_wr_mask;                      // bit s (0..7): slot s may be written in loop body (dirty)
-    uint8_t stk_cnt;                          // 0..2 (64-bit) or 0..4 (32-bit compat) promoted stack slots
+    uint8_t stk_cnt;                          // 0..2 (64-bit), 0..6 (legacy32), or 0..8 (WOW64 compat) promoted stack slots
     uint8_t stk_base;                         // x86 base GPR index (4=RSP, 5=RBP)
-    uint8_t stk_dirty_mask;                   // bits 0..3: slot k is written in loop body (needs trap writeback)
-    uint8_t flags;                            // T2_META_FLAG_ACTIVE | optional T2_META_FLAG_COMPAT32
+    uint8_t stk_dirty_mask;                   // bits 0..7: slot k is written in loop body (needs trap writeback)
+    uint8_t flags;                            // T2_META_FLAG_ACTIVE | T2_META_FLAG_COMPAT32 | T2_META_FLAG_BORROW_GPR
     uint8_t borrow_cnt;                       // 0..2 borrowed unused guest XMM regs saved in EngineCtx.t2_saved_xmm
     uint8_t borrow_vreg[T2_MAX_BORROW_XMM];   // guest XMM index (0..15) saved in t2_saved_xmm[j]
-    uint8_t stk_sz[T2_MAX_STK_SLOTS_32];      // 4 or 8 bytes per slot
-    uint8_t stk_phys[T2_MAX_STK_SLOTS_32];    // ARM64 GPR index (64-bit: 29/24; 32-bit: 10..13)
+    uint8_t stk_phys[T2_MAX_STK_SLOTS_32];    // ARM64 GPR index (64-bit: 29/24; legacy32: 10..15; WOW64: 10..15, 8, 9)
     union {
         int64_t d64[T2_MAX_STK_SLOTS];        // signed 64-bit displacement from stk_base
-        int32_t d32[T2_MAX_STK_SLOTS_32];     // signed 32-bit displacement (T2_META_FLAG_COMPAT32)
+        int16_t d16[T2_MAX_STK_SLOTS_32];     // signed 16-bit displacement (T2_META_FLAG_COMPAT32; [-1024, +1024])
     } stk_disp;
     uint64_t rsvd;
 } T2TrapMeta;
@@ -557,6 +564,14 @@ typedef struct {
     uint64_t stat_fast_ipi_kick;     // Fast IPIs delivered via lockless batched HC_IPI_KICK
     // Architectural debug registers DR0..DR7. Append-only to preserve all earlier assembly/emitter offsets.
     uint64_t dr[8];
+    // Tier-2 borrowed architectural GPR save area for WOW64 long-mode compat (saved in Preheader, restored on exit/trap). Append-only.
+    uint64_t t2_saved_gpr[T2_MAX_BORROW_GPR];
+    // VM-wide ACPI PM Timer fast-read calibration in c0 (seqlock: even = stable, odd = updating; port == 0 disables). Append-only.
+    uint32_t pmtmr_fast_seq;
+    uint32_t pmtmr_fast_port;
+    int64_t pmtmr_fast_offset_ns;
+    uint64_t pmtmr_fast_expire_ns;
+    uint64_t pmtmr_fast_floor_tick;
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
@@ -574,6 +589,9 @@ _Static_assert((__builtin_offsetof(EngineCtx, pic_epoch) & 7ULL) == 0 &&
 _Static_assert((__builtin_offsetof(EngineCtx, t2_saved_xmm) & 15ULL) == 0 &&
                __builtin_offsetof(EngineCtx, t2_saved_xmm) < 32768ULL,
                "EngineCtx.t2_saved_xmm must be 16B-aligned and fit unsigned 128-bit LDR/STR immediate");
+_Static_assert((__builtin_offsetof(EngineCtx, t2_saved_gpr) & 7ULL) == 0 &&
+               __builtin_offsetof(EngineCtx, t2_saved_gpr) + T2_MAX_BORROW_GPR * 8ULL <= 32768ULL,
+               "EngineCtx.t2_saved_gpr must be 8B-aligned and fit unsigned 64-bit LDR/STR immediate");
 _Static_assert(sizeof(EngineCtx) <= 32768, "EngineCtx must stay below the +32 KB per-vCPU scratch region");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 #define MON_FP_AVX_YMM    (1U << 0) // (cr4 & OSXSAVE) && (xcr0 & 4) && avx_active -> v16..v23 hold ymm0..7_hi

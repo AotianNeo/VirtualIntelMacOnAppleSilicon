@@ -223,6 +223,24 @@ static void emit_st_phys_nonempty(int rd, int i, SlowList *sl) {
     add_cbz(sl, 0, 0, S5); // empty -> slow
 }
 
+// Helper: exact IEEE-754 round-to-nearest-even narrowing from 80-bit extended (reg_m = 64-bit significand,
+// reg_e = biased_exp - 15361 in [0, 2044], reg_es = raw fp_exp word with sign in bit 15) into f64 bits in reg_m.
+// Preserves NZCV (no flag-setting ops). Bails to slow path for unnormals (bit 63 == 0) or exp >= 17406 (carry overflow).
+static void emit_f80_to_f64_rne(int reg_m, int reg_e, int reg_es, SlowList *sl) {
+    add_tbz(sl, 0, reg_m, 63);            // unnormal (integer bit == 0) -> slow
+    ubfx(1, S2, reg_m, 0, 11);            // S2 = rem = m & 0x7FF
+    lsr_imm(1, reg_m, reg_m, 11);         // reg_m = q = m >> 11 (bit 52 == 1, bit 0 == LSB)
+    add_imm(1, 0, 0, S2, S2, 0x3FF);      // S2 = rem + 0x3FF
+    lsl_imm(1, reg_e, reg_e, 52);         // reg_e = (e64 - 1) << 52
+    add_reg(1, 0, 0, reg_e, reg_e, reg_m, 0); // reg_e = ((e64 - 1) << 52) + q
+    ubfx(1, reg_m, reg_m, 0, 1);          // reg_m = lsb
+    add_reg(1, 0, 0, S2, S2, reg_m, 0);   // S2 = rem + 0x3FF + lsb
+    lsr_imm(1, S2, S2, 11);               // S2 = RNE carry in {0, 1}
+    add_reg(1, 0, 0, reg_m, reg_e, S2, 0); // reg_m = rounded exponent + mantissa (handles mantissa carry into exp!)
+    ubfx(1, S2, reg_es, 15, 1);           // S2 = sign
+    bfi(1, reg_m, S2, 63, 1);             // reg_m = sign | f64
+}
+
 // Load physical slot `phys` into `dreg`.
 // Resident fast path: checks w9 bit `phys`, reads d(8+phys) via res_dyn_xfer with 0 memory reads.
 // Cold path: inline f80 -> f64 conversion from (mm, fp_exp), populates d(8+phys)/fp_d[phys] & valid bit.
@@ -251,14 +269,10 @@ static void emit_load_cached_d(int phys, int dreg, SlowList *sl) {
         add_reg(0, 1, 0, S1, S1, S2, 0);
         lsr_imm(0, S2, S1, 11);
         add_cbz(sl, 1, 0, S2);
-        add_imm(0, 0, 0, S2, S1, 2);
+        add_imm(0, 0, 0, S2, S1, 3);
         add_tbz(sl, 1, S2, 11);
 
-        add_imm(0, 0, 0, S1, S1, 1);
-        ubfx(1, S4, S4, 11, 52);
-        bfi(1, S4, S1, 52, 11);
-        ubfx(1, S2, S5, 15, 1);
-        bfi(1, S4, S2, 63, 1);
+        emit_f80_to_f64_rne(S4, S1, S5, sl);
         u32 *cache_it = tr_cc;
         b_rel(0);
 
@@ -303,14 +317,10 @@ static void emit_load_cached_d(int phys, int dreg, SlowList *sl) {
     add_reg(0, 1, 0, S1, S1, S2, 0);
     lsr_imm(0, S2, S1, 11);
     add_cbz(sl, 1, 0, S2);
-    add_imm(0, 0, 0, S2, S1, 2);
+    add_imm(0, 0, 0, S2, S1, 3);
     add_tbz(sl, 1, S2, 11);
 
-    add_imm(0, 0, 0, S1, S1, 1);
-    ubfx(1, S4, S4, 11, 52);
-    bfi(1, S4, S1, 52, 11);
-    ubfx(1, S2, S5, 15, 1);
-    bfi(1, S4, S2, 63, 1);
+    emit_f80_to_f64_rne(S4, S1, S5, sl);
     u32 *cache_it = tr_cc;
     b_rel(0);
 
@@ -495,14 +505,10 @@ static void load_m80_fast(const Insn *in) {
     add_reg(0, 1, 0, S4, S4, S2, 0);
     lsr_imm(0, S2, S4, 11);
     add_cbz(&sl, 1, 0, S2);
-    add_imm(0, 0, 0, S2, S4, 2);
+    add_imm(0, 0, 0, S2, S4, 3);
     add_tbz(&sl, 1, S2, 11);
 
-    add_imm(0, 0, 0, S4, S4, 1);
-    ubfx(1, S0, S0, 11, 52);
-    bfi(1, S0, S4, 52, 11);
-    ubfx(1, S2, S1, 15, 1);
-    bfi(1, S0, S2, 63, 1);
+    emit_f80_to_f64_rne(S0, S4, S1, &sl);
     u32 *have_d = tr_cc;
     b_rel(0);
 
@@ -944,10 +950,11 @@ static void fild_m64_fast(const Insn *in) {
     add_reg(1, 1, 0, S5, S5, S4, 0);
     clz(1, S4, S5);
     var_shift(1, 0, S5, S5, S4);
-    movimm(S3, 16446); // avoid clobbering AD if not needed; Wait: use S3 safely here!
-    add_reg(0, 1, 0, S4, S3, S4, 0);
-    ubfx(1, S3, S0, 63, 1);
-    bfi(0, S4, S3, 15, 1);
+    // Never clobber S3 here: when !tr_x87_resident, sw_reg() IS S3. After the SlowList checks above, AD is free.
+    movimm(AD, 16446);
+    add_reg(0, 1, 0, S4, AD, S4, 0);
+    ubfx(1, AD, S0, 63, 1);
+    bfi(0, S4, AD, 15, 1);
     u32 *do_store = tr_cc;
     b_rel(0);
 
@@ -956,10 +963,10 @@ static void fild_m64_fast(const Insn *in) {
     movimm(S4, 0);
 
     patch_b(do_store);
-    add_reg(1, 0, 0, S3, CTX, S2, 3);
-    ldst(0, 8, S5, (Addr){.base = S3, .imm = offsetof(EngineCtx, mm)});
-    add_reg(1, 0, 0, S3, CTX, S2, 1);
-    ldst(0, 2, S4, (Addr){.base = S3, .imm = offsetof(EngineCtx, fp_exp)});
+    add_reg(1, 0, 0, AD, CTX, S2, 3);
+    ldst(0, 8, S5, (Addr){.base = AD, .imm = offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, AD, CTX, S2, 1);
+    ldst(0, 2, S4, (Addr){.base = AD, .imm = offsetof(EngineCtx, fp_exp)});
     emit_clear_cached_bit(S2);
     movimm(S0, (1u << 25) | 7);
     logic_reg(0, 0, 1, sr, sr, S0);
@@ -1239,9 +1246,9 @@ static bool try_fast_reg(const Insn *in) {
         SlowList sl = {.n = 0};
         emit_x87_guard(&sl);
         emit_st_phys_nonempty(S0, 0, &sl);
-        emit_st_phys_nonempty(S3, 1, &sl);
+        emit_st_phys_nonempty(AD, 1, &sl); // Never use S3 here: when !tr_x87_resident, sw_reg() IS S3.
         emit_load_cached_d(S0, V_S0, &sl);
-        emit_load_cached_d(S3, V_S1, &sl);
+        emit_load_cached_d(AD, V_S1, &sl);
         fdiv_d(V_S2, V_S0, V_S1);
         fmov_x_d(S1, V_S2);
         ubfx(1, S2, S1, 52, 11);

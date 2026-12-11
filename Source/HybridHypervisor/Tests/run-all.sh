@@ -152,6 +152,9 @@ else
     fail=1
 fi
 ENGINE_TZCNT=1 "$engine" --kernel-capi "$images/compat" >/dev/null 2>&1 && echo "pass compat through the C API" || { echo "FAIL compat through the C API"; fail=1; }
+python3 "$here/test-t2-compat.py" && echo "pass legacy32 compat Tier-2" || { echo "FAIL legacy32 compat Tier-2"; fail=1; }
+python3 "$here/test-wow64-compat-r8-r15.py" && echo "pass wow64 compat R8-R15 preservation" || { echo "FAIL wow64 compat R8-R15 preservation"; fail=1; }
+python3 "$here/test-wow64-t2-borrow-gpr.py" && echo "pass wow64 Tier-2 borrowed GPR & x87 RNE" || { echo "FAIL wow64 Tier-2 borrowed GPR & x87 RNE"; fail=1; }
 for vcpus in 2 4 8; do
     ENGINE_ALARM=60 "$engine" --smp $vcpus "$images/smp" > /dev/null && echo "pass $vcpus vCPUs" || { echo "FAIL $vcpus vCPUs"; fail=1; }
     ENGINE_SHARE=1 ENGINE_ALARM=60 "$engine" --smp $vcpus "$images/smp" > /dev/null && echo "pass $vcpus vCPUs, keeper rule" || { echo "FAIL $vcpus vCPUs, keeper rule"; fail=1; }
