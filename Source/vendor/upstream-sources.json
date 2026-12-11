@@ -1,0 +1,43 @@
+{
+  "webkit_angle": {
+    "url": "https://github.com/utmapp/WebKit.git",
+    "commit": "6a7f464047e2f6f2b65fe315aaad5d1ff3229cb7",
+    "branch": "main",
+    "sparse_paths": [
+      "Configurations",
+      "Source/ThirdParty/ANGLE",
+      "Tools/ccache"
+    ],
+    "patch": null
+  },
+  "libepoxy": {
+    "url": "https://github.com/utmapp/libepoxy.git",
+    "commit": "15d904dcb1d5a8d626ffe11e8f3339499d6f7b09",
+    "branch": "macos-venus",
+    "patch": null
+  },
+  "dxmt": {
+    "url": "https://github.com/utmapp/dxmt.git",
+    "commit": "1fe2e752c98207518a99c9322482f63ebb9f0232",
+    "branch": "main",
+    "patch": "Source/vendor/patches/dxmt-win7-stability-rgb32.patch"
+  },
+  "virglrenderer": {
+    "url": "https://github.com/utmapp/virglrenderer.git",
+    "commit": "dd0652b13e589c4c124ea79123a3adcd85173f4f",
+    "branch": "macos-next",
+    "patch": "Source/vendor/patches/virglrenderer-metal-shared-shm.patch"
+  },
+  "viogpu_wddm": {
+    "url": "https://github.com/utmapp/viogpu-wddm.git",
+    "commit": "d25bb08c4a9cfb034f4db9ea9e2982a8be02e86b",
+    "branch": "neptune",
+    "patch": "Source/vendor/patches/viogpu-wddm-win7-wddm11.patch"
+  },
+  "mesa": {
+    "url": "https://github.com/utmapp/mesa.git",
+    "commit": "68b837cda82b83e4778f60dc40b471b0545ea9c3",
+    "branch": "neptune",
+    "patch": "Source/vendor/patches/mesa-triton-win7-ddi.patch"
+  }
+}

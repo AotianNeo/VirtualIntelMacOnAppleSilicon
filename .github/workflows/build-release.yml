@@ -1,0 +1,270 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      driver_minor:
+        description: 'Optional Windows driver minor version (defaults to 58200 + run_number)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Create or update a GitHub Release with the built artifacts'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release tag name (required when publish_release is true on manual dispatch)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  win7-drivers:
+    name: Build Windows 7 Drivers & Agent
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install Python build tools (Meson, Ninja, Mako, PyYAML)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install meson ninja mako pyyaml
+
+      - name: Ensure Windows Driver Kit (WDK) is installed
+        shell: pwsh
+        run: |
+          $kitsRoot = 'C:\Program Files (x86)\Windows Kits\10'
+          $hasInf2Cat = Get-ChildItem (Join-Path $kitsRoot 'bin') -Filter Inf2Cat.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $hasUmdDdi = Get-ChildItem (Join-Path $kitsRoot 'Include') -Filter d3d10umddi.h -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $hasInf2Cat -or -not $hasUmdDdi) {
+            Write-Host 'WDK not found on runner; downloading official Windows WDK installer...'
+            $wdkInstaller = Join-Path $env:RUNNER_TEMP 'wdksetup.exe'
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/?linkid=2286137' -OutFile $wdkInstaller
+            $proc = Start-Process -FilePath $wdkInstaller -ArgumentList '/quiet', '/norestart' -Wait -PassThru
+            if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+              throw "WDK installer failed with exit code $($proc.ExitCode)"
+            }
+          }
+          $hasInf2Cat = Get-ChildItem (Join-Path $kitsRoot 'bin') -Filter Inf2Cat.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $hasUmdDdi = Get-ChildItem (Join-Path $kitsRoot 'Include') -Filter d3d10umddi.h -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $hasInf2Cat -or -not $hasUmdDdi) {
+            throw 'WDK installation verification failed (Inf2Cat.exe or d3d10umddi.h missing).'
+          }
+          Write-Host "WDK ready: Inf2Cat=$($hasInf2Cat.FullName), Header=$($hasUmdDdi.FullName)"
+
+      - name: Build and sign Windows 7 driver package & vag-agent.exe
+        shell: pwsh
+        env:
+          INPUT_DRIVER_MINOR: ${{ github.event.inputs.driver_minor }}
+          WIN7_TEST_CERT_PFX_B64: ${{ secrets.WIN7_TEST_CERT_PFX_B64 }}
+          WIN7_TEST_CERT_PASSWORD: ${{ secrets.WIN7_TEST_CERT_PASSWORD }}
+        run: |
+          $minor = if ($env:INPUT_DRIVER_MINOR) { [int]$env:INPUT_DRIVER_MINOR } else { 58200 + [int]$env:GITHUB_RUN_NUMBER }
+          $pfxPath = ''
+          if ($env:WIN7_TEST_CERT_PFX_B64) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP 'win7-test.pfx'
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN7_TEST_CERT_PFX_B64.Trim()))
+          }
+          $params = @{
+            Minor     = $minor
+            WorkDir   = (Join-Path $env:RUNNER_TEMP 'win7-work')
+            OutDir    = (Join-Path $env:GITHUB_WORKSPACE 'out-win7')
+            BuildProbe = $true
+          }
+          if ($pfxPath) {
+            $params['PfxPath'] = $pfxPath
+            $params['PfxPassword'] = $env:WIN7_TEST_CERT_PASSWORD
+          }
+          & "$env:GITHUB_WORKSPACE\Source\scripts\build-win7-drivers.ps1" @params
+
+      - name: Clean up temporary Windows signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'win7-test.pfx'
+          if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+
+      - name: Upload Windows 7 driver package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: win7-driver-pkg
+          path: out-win7
+          retention-days: 14
+
+  macos-app-and-iso:
+    name: Build macOS App & Guest Tools ISO
+    runs-on: xcode-27
+    needs: win7-drivers
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew install meson ninja pkg-config llvm@15 pixman glib libslirp sdl2 libusb
+
+      - name: Cache host GPU runtime (ANGLE, libepoxy, DXMT, virglrenderer)
+        uses: actions/cache@v6
+        with:
+          path: |
+            Source/Build/GPU-arm64
+            Source/Build/GPU-src/WebKit/Source/ThirdParty/ANGLE/include
+          key: xcode-27-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
+
+      - name: Build host runtime (GPU stack, HybridHypervisor, QEMU)
+        run: |
+          python3 Source/scripts/build-host-runtime.py --skip-gpu-if-present
+
+      - name: Download Windows 7 driver package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: win7-driver-pkg
+          path: out-win7
+
+      - name: Build VirtualAeroGlassTools.iso
+        run: |
+          mkdir -p release-out
+          PKG_DIR="$(find out-win7 -maxdepth 1 -type d -name 'pkg*' | sort | tail -n 1)"
+          if [ -z "$PKG_DIR" ]; then
+            echo "Missing pkgNNNNN directory under out-win7" >&2
+            exit 1
+          fi
+          python3 Source/scripts/build-win7-guest-tools-iso.py \
+            --drivers "$PKG_DIR" \
+            --agent out-win7/agent/vag-agent.exe \
+            --output release-out/VirtualAeroGlassTools.iso
+
+      - name: Configure macOS signing identity (optional)
+        env:
+          MACOS_SIGNING_CERT_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_B64 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          if [ -n "$MACOS_SIGNING_CERT_P12_B64" ] && [ -n "$MACOS_SIGNING_IDENTITY" ]; then
+            KC_PATH="$RUNNER_TEMP/vag-signing.keychain-db"
+            KC_PASS="$(uuidgen)"
+            P12_PATH="$RUNNER_TEMP/vag-devid.p12"
+            echo "$MACOS_SIGNING_CERT_P12_B64" | base64 --decode > "$P12_PATH"
+            security create-keychain -p "$KC_PASS" "$KC_PATH"
+            security set-keychain-settings -lut 21600 "$KC_PATH"
+            security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+            security import "$P12_PATH" -P "$MACOS_SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC_PATH"
+            security list-keychains -d user -s "$KC_PATH" login.keychain-db
+            security default-keychain -s "$KC_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH"
+            rm -f "$P12_PATH"
+            echo "SIGNING_IDENTITY=$MACOS_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+            echo "KEYCHAIN_PATH=$KC_PATH" >> "$GITHUB_ENV"
+          else
+            echo "No macOS Developer ID secrets configured; using ad-hoc signing (-)."
+            echo "SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build and package Virtual Aero Glass.app
+        run: |
+          python3 Source/scripts/build-app \
+            --fresh-release \
+            --output release-out \
+            --guest-tools-iso release-out/VirtualAeroGlassTools.iso \
+            --signing-identity "$SIGNING_IDENTITY"
+
+      - name: Notarize and staple Virtual Aero Glass.app (optional)
+        env:
+          APPLE_NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          if [ "$SIGNING_IDENTITY" != "-" ] && [ -n "$APPLE_NOTARY_KEY_P8_B64" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER_ID" ]; then
+            P8_PATH="$RUNNER_TEMP/AuthKey.p8"
+            echo "$APPLE_NOTARY_KEY_P8_B64" | base64 --decode > "$P8_PATH"
+            xcrun notarytool submit release-out/VirtualAeroGlass.zip \
+              --key "$P8_PATH" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --issuer "$APPLE_NOTARY_ISSUER_ID" \
+              --wait
+            rm -f "$P8_PATH"
+            xcrun stapler staple "release-out/Virtual Aero Glass.app"
+            xcrun stapler validate "release-out/Virtual Aero Glass.app"
+            spctl --assess --type execute --verbose "release-out/Virtual Aero Glass.app"
+
+            STAGE="$(mktemp -d "$RUNNER_TEMP/vag-stapled.XXXXXX")"
+            mkdir -p "$STAGE/Virtual Aero Glass"
+            /usr/bin/ditto --noextattr --noacl "release-out/Virtual Aero Glass.app" "$STAGE/Virtual Aero Glass/Virtual Aero Glass.app"
+            rm -f release-out/VirtualAeroGlass.zip
+            /usr/bin/ditto -c -k --sequesterRsrc "$STAGE/Virtual Aero Glass" release-out/VirtualAeroGlass.zip
+            /usr/bin/unzip -tq release-out/VirtualAeroGlass.zip
+            rm -rf "$STAGE"
+          else
+            echo "Skipping Apple Notarization (requires Developer ID signing + Notary API key secrets)."
+          fi
+
+      - name: Write combined SHA256SUMS
+        run: |
+          (
+            cd release-out
+            shasum -a 256 VirtualAeroGlass.zip VirtualAeroGlassTools.iso > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Clean up temporary macOS keychain and secrets
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/vag-devid.p12" "$RUNNER_TEMP/AuthKey.p8"
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vag-release-bundle
+          path: |
+            release-out/VirtualAeroGlass.zip
+            release-out/VirtualAeroGlassTools.iso
+            release-out/SHA256SUMS
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: macos-app-and-iso
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: vag-release-bundle
+          path: dist
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ github.event.inputs.release_tag }}" ]; then
+            echo "tag=${{ github.event.inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_tag input is required when publish_release=true on manual workflow_dispatch." >&2
+            exit 1
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/VirtualAeroGlass.zip
+            dist/VirtualAeroGlassTools.iso
+            dist/SHA256SUMS

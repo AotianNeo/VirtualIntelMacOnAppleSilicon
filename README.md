@@ -6,6 +6,27 @@ Virtual Aero Glass pairs [Hybrid Hypervisor](Source/HybridHypervisor) 2.3 (x86_6
 
 Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBuddy, Parallels Desktop, Microsoft, or Apple. Contributions are welcome!
 
+## Quick Start (Windows 7 Aero Glass)
+
+1. **Download or build** `VirtualAeroGlass.zip` (and optionally `VirtualAeroGlassTools.iso`) from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases), or see [docs/BUILDING.md](docs/BUILDING.md) to compile from source.
+   - *Note*: If the release was built with ad-hoc signing (no Apple Developer ID), clear macOS quarantine once after extracting:
+     ```bash
+     xattr -cr "/Applications/Virtual Aero Glass.app"
+     ```
+2. **Create a Windows 7 SP1 x64 VM** in Virtual Aero Glass and install Windows 7.
+3. **Install Guest Tools & WDDM 1.1 Drivers**:
+   - Mount `VirtualAeroGlassTools.iso` inside the VM (bundled in `Virtual Aero Glass.app/Contents/Resources/Runtime/VirtualAeroGlassTools.iso`, or attached as a separate Release asset).
+   - Open the mounted CD drive in Windows 7 and run **`InstallTools.bat` as Administrator** (or run `InstallTools.bat /quiet /norestart` from an elevated Command Prompt).
+   - `InstallTools.bat` automatically installs the driver test-signing certificate, enables `bcdedit /set testsigning on`, installs the `viogpu3d` WDDM 1.1 driver (`viogpu3d.sys` + `neptune_umd.dll` + `neptune_umd_x86.dll`), configures WebClient shared folders, and installs `vag-agent.exe`.
+4. **Reboot Windows 7** and run `winsat formal` (or click *Rate this computer* in System Properties) if Aero Glass is not yet active; Aero Glass compositing activates natively with zero registry hacks.
+
+## Documentation
+
+- [**Building from Source**](docs/BUILDING.md) — Pinned upstream repos (`ANGLE`, `libepoxy`, `DXMT`, `virglrenderer`, `viogpu-wddm`, `mesa`), canonical patches, and end-to-end Windows + macOS build instructions.
+- [**Windows 7 Aero Glass Architecture**](docs/ARCHITECTURE-WIN7-AERO.md) — WDDM 1.1 (`1105`) / `DxgkDdiRenderKm` invariants, primary allocation contract, host SHM Metal scanout, and ProMotion VSync pipeline.
+- [**Benchmarks & Optimizations**](docs/BENCHMARKS.md) — Verified WEI 7.9, 3DMark 06/Vantage/11, PCMark 7/Vantage results and HybridHypervisor / DXMT / D3D9-on-D3D11 highlights.
+- [**CI Builds, Test-Signing & Apple Notarization**](docs/CI-SIGNING.md) — Automated GitHub Actions workflow, persistent Windows test-signing `.pfx` setup, and macOS Developer ID + Notarization secrets guide.
+
 ## Frequently Asked Questions
 
 ### Which guest operating systems are supported?
@@ -54,8 +75,6 @@ Because the ParavirtualizedGraphics stack was first introduced in macOS Big Sur,
 Big Sur's compiler plugin is built against LLVM 31001, whose C++ layouts differ from the LLVM 3902 in Mojave and Catalina. To bridge them, [`PVGCompilerPluginBridge`](Source/compat/PVGCompilerPluginBridge/PVGCompilerPluginBridge.c) has the guest's LLVM serialize each shader as bitcode and Big Sur's LLVM parse it back, so both compilers run side by side in one process. The [Metal compatibility layer](Source/compat/PVGMetalCompat/PVGMetalCompat.m) adapts command encoding and library loading, with [completion-layout recognition](Source/compat/PVGMetalCompat/PVGCompletionSite.h) and a [shader cache](Source/compat/PVGMetalCompat/PVGShaderCache.h) for the older guest stack.
 
 OpenGL acceleration on Catalina comes from Big Sur's Metal-based OpenGL renderer, with [`PVGOpenGLMetal`](Source/compat/PVGOpenGLProbe/PVGOpenGLMetal.m) filling in the Metal and IOSurface APIs it expects and a [small registration driver](Source/compat/PVGOpenGLProbe/PVGOpenGLProbe.cpp) connecting it to the virtual accelerator. Its built-in shaders are [downgraded](Source/scripts/opengl-downgrade-builtins) to Mojave's AIR 2.1, while [pixel-buffer lifetime compatibility](Source/compat/PVGOpenGLProbe/PVGCGLPBufferCompat.m) handles older CGL clients.
-
-On Apple silicon, the arm64e slice of ParavirtualizedGraphics uses a different wire protocol compared to the x86_64 slice; therefore, the Intel slice is run through an [x86_64 helper](Source/vendor/qemu/hw/display/apple-gfx-helper.m) under Rosetta 2 while [sharing guest memory](Source/vendor/qemu/hw/display/apple-gfx.m) with arm64 QEMU. Since Metal rejects buffers spanning fragmented 4 KB guest pages on a 16 KB page host, the helper [shadows them with GPU scatter and gather blits](Source/vendor/qemu/hw/display/apple-gfx-legacy-shadow.m). An update to Virtual Intel Mac is planned for macOS 28 and later so it continues to work after the removal of Rosetta 2.
 
 Additional QEMU optimizations are made to reduce [audio skips and crackling](Source/vendor/qemu/hw/audio/hda-codec.c), as well as improve [USB passthrough](Source/USBHelper/main.m) and [networking support](Source/NetworkHelper/main.m).
 

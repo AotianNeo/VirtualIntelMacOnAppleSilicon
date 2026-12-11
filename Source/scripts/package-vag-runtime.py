@@ -297,8 +297,23 @@ def main() -> int:
             subprocess.run(sign_flags + [str(dylib)], check=True)
     subprocess.run(sign_flags + [str(rt_libexec / 'virgl_render_server')], check=True)
     subprocess.run(sign_flags + [str(rt_bin / 'qemu-img')], check=True)
-    entitlements = qemu_src / 'accel/hvf/entitlements.plist'
-    subprocess.run(sign_flags + ['--entitlements', str(entitlements), str(rt_bin / 'qemu-system-x86_64')], check=True)
+    qemu_entitlements = source / 'support/QEMU.entitlements'
+    if not qemu_entitlements.is_file():
+        qemu_entitlements = qemu_src / 'accel/hvf/entitlements.plist'
+    subprocess.run(sign_flags + ['--entitlements', str(qemu_entitlements), str(rt_bin / 'qemu-system-x86_64')], check=True)
+
+    helpers_dir = out_app / 'Contents/Helpers'
+    if helpers_dir.is_dir():
+        for entry in sorted(helpers_dir.iterdir()):
+            if entry.suffix == '.app' and entry.is_dir():
+                macos_dir = entry / 'Contents/MacOS'
+                if macos_dir.is_dir():
+                    for helper_bin in sorted(macos_dir.iterdir()):
+                        if helper_bin.is_file() and not helper_bin.is_symlink():
+                            subprocess.run(sign_flags + [str(helper_bin)], check=True)
+                subprocess.run(sign_flags + [str(entry)], check=True)
+            elif entry.is_file() and not entry.is_symlink():
+                subprocess.run(sign_flags + [str(entry)], check=True)
 
     app_entitlements = source / 'support/App.entitlements'
     app_sign = list(sign_flags)
