@@ -89,10 +89,10 @@ jobs:
         run: |
           set -euo pipefail
           python3 Source/scripts/cross-linux/fetch-apple-sdk.py \
-            --out "$GITHUB_WORKSPACE/.cross-build/apple-sdk" \
+            --out "/tmp/cb/apple-sdk" \
             --cache "$GITHUB_WORKSPACE/.cross-build/cross-cache/apple-pkg" \
-            --write-path-file "$GITHUB_WORKSPACE/.cross-build/apple-sdk-path.txt"
-          SDK_PATH="$(cat "$GITHUB_WORKSPACE/.cross-build/apple-sdk-path.txt")"
+            --write-path-file "/tmp/cb/apple-sdk-path.txt"
+          SDK_PATH="$(cat /tmp/cb/apple-sdk-path.txt)"
           echo "APPLE_MACOS_SDK=$SDK_PATH" >> "$GITHUB_ENV"
           echo "Using Apple CDN SDK: $SDK_PATH"
 
@@ -100,7 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 Source/scripts/cross-linux/fetch-brew-sysroot.py \
-            --out "$GITHUB_WORKSPACE/.cross-build/brew-sysroot" \
+            --out "/tmp/cb/brew" \
             --cache "$GITHUB_WORKSPACE/.cross-build/cross-cache/brew-bottles"
 
       - name: Stage optional XP VMware Tools ISO if provided
@@ -109,9 +109,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$VIM_XP_VMWARE_TOOLS_ISO_URL" ]; then
-            mkdir -p "$GITHUB_WORKSPACE/.cross-build/guest-tools"
-            curl -fL "$VIM_XP_VMWARE_TOOLS_ISO_URL" -o "$GITHUB_WORKSPACE/.cross-build/guest-tools/VMware-Tools-XP-winPreVista.iso"
-            echo "VIM_XP_VMWARE_TOOLS_ISO=$GITHUB_WORKSPACE/.cross-build/guest-tools/VMware-Tools-XP-winPreVista.iso" >> "$GITHUB_ENV"
+            mkdir -p "/tmp/cb/guest-tools"
+            curl -fL "$VIM_XP_VMWARE_TOOLS_ISO_URL" -o "/tmp/cb/guest-tools/VMware-Tools-XP-winPreVista.iso"
+            echo "VIM_XP_VMWARE_TOOLS_ISO=/tmp/cb/guest-tools/VMware-Tools-XP-winPreVista.iso" >> "$GITHUB_ENV"
           else
             echo "Proprietary XP VMware Tools ISO URL not set; bundling open-source runtime only."
           fi
@@ -126,11 +126,11 @@ jobs:
           python3 Source/scripts/cross-linux/build-release-linux.py \
             --repo "$GITHUB_WORKSPACE" \
             --sdk "$APPLE_MACOS_SDK" \
-            --brew-sysroot "$GITHUB_WORKSPACE/.cross-build/brew-sysroot" \
+            --brew-sysroot "/tmp/cb/brew" \
             --aero-runtime "$GITHUB_WORKSPACE/.cross-build/aero-runtime" \
             --aero-repo "${{ github.event.inputs.aero_runtime_repo || 'https://github.com/The-Sequence/aero-on-apple-silicon.git' }}" \
-            --work "$GITHUB_WORKSPACE/.cross-build/cross-work" \
-            --output-app "$GITHUB_WORKSPACE/.cross-build/out/Virtual Intel Mac.app" \
+            --work "/tmp/cb/work" \
+            --output-app "/tmp/cb/out/Virtual Intel Mac.app" \
             --dist "$GITHUB_WORKSPACE/.cross-build/dist" \
             --jobs "$(nproc)" \
             ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
@@ -139,10 +139,10 @@ jobs:
         run: |
           set -euo pipefail
           python3 Source/scripts/cross-linux/verify-linux.py \
-            --app "$GITHUB_WORKSPACE/.cross-build/out/Virtual Intel Mac.app" \
+            --app "/tmp/cb/out/Virtual Intel Mac.app" \
             --dist "$GITHUB_WORKSPACE/.cross-build/dist" \
             --repo "$GITHUB_WORKSPACE" \
-            --work "$GITHUB_WORKSPACE/.cross-build/cross-work"
+            --work "/tmp/cb/work"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
