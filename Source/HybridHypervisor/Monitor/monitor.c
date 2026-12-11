@@ -121,6 +121,13 @@ typedef struct {
         u32 leaf, sub, r[4];
     } cpuid_seen[8];
     u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0;
+    // Per-vCPU SYSENTER/SYSEXIT translation & site micro-caches, invalidated by ring_tx_epoch / rs_epoch / SVC_DEAD.
+    u64 ring_tx_epoch;
+    u64 sysenter_site_elr, sysenter_site_rip, sysenter_site_tx_epoch;
+    u64 sysenter_eip, sysenter_arm, sysenter_tx_epoch;
+    u32 sysenter_view, sysenter_pad;
+    u64 sysexit_rip, sysexit_arm, sysexit_tx_epoch;
+    u32 sysexit_view, sysexit_pad;
 } MonCpu;
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx outgrew its slot");
@@ -594,8 +601,9 @@ typedef struct {
     u64 ttbr0, ttbr1;
     u64 hash_va;
     u64 last_used;
-    u32 keeper, pad;
+    u32 keeper, ring_peer; // ring_peer: 1-based View index for same-CR3 opposite-ring peer (0 = unset)
 } View;
+static u64 leg32_zero_root1[512] __attribute__((aligned(4096))); // shared read-only empty TTBR1 root for legacy32 views
 static View views[MAX_VIEWS] __attribute__((aligned(64)));
 static u32 view_count __attribute__((aligned(64)));
 static u8 view_pin_cnt[MAX_VIEWS] __attribute__((aligned(64)));
@@ -1697,6 +1705,15 @@ static inline void pic_bump_view_epoch_el1(u32 vi) {
 static inline void pic_sync_vcpu_epoch(u32 vi) {
     if (vi >= MAX_VIEWS)
         return;
+    if (!smp) {
+        u64 ep = pic_epochs->view_epoch[vi];
+        if (__builtin_expect(ep < 2ULL, 0)) {
+            ep = pic_alloc_epoch_el1();
+            pic_epochs->view_epoch[vi] = ep;
+        }
+        c->pic_epoch = ep;
+        return;
+    }
     for (;;) {
         u64 ep = __atomic_load_n(&pic_epochs->view_epoch[vi], __ATOMIC_SEQ_CST);
         if (ep < 2ULL) {
@@ -1722,6 +1739,7 @@ static void view_build(u32 idx, u64 key, u32 cpl) {
     pic_bump_view_epoch_el1(idx);
     v->cr3 = key;
     v->cpl = cpl;
+    v->ring_peer = 0;
     bool leg32 = (cpl & 8u) != 0;
     u64 r0_gt = leg32 ? (key & ~0xfffULL) : (key & X_ADDR);
     u64 r1_gt = leg32 ? ~0ULL : (key & X_ADDR);
@@ -1732,7 +1750,7 @@ static void view_build(u32 idx, u64 key, u32 cpl) {
     ((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff] = hole_entry_priv;
     ((u64 *)v->root0)[(RAM_ALIAS_VA >> 39) & 0x1ff] = hole_entry_ram;
     v->ttbr0 = VA_TO_IPA(v->root0) | (u64)view_asid(idx) << 48;
-    v->ttbr1 = VA_TO_IPA(v->root1);
+    v->ttbr1 = leg32 ? VA_TO_IPA((u64)leg32_zero_root1) : VA_TO_IPA(v->root1);
     v->hash_va = PRIV_VA + OFF_HASH + (u64)idx * HASH_BYTES;
     view_rs_prepare(idx);
     // The monitor is about to fetch through this root. Unlike a guest access, a walk that sees the private slot before these stores reach memory can't refault
@@ -1777,9 +1795,12 @@ static void view_drop(u32 best) {
     hostcall(HC_VIEW_DROP);
     __atomic_store_n(&fex_view_gen[best], __atomic_add_fetch(&fex_gen_seq, 1, __ATOMIC_ACQ_REL), __ATOMIC_RELEASE);
     pic_bump_view_epoch_el1(best);
+    __atomic_store_n(&v->ring_peer, 0, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < view_count; i++)
+        if (__atomic_load_n(&views[i].ring_peer, __ATOMIC_RELAXED) == best + 1u)
+            __atomic_store_n(&views[i].ring_peer, 0, __ATOMIC_RELEASE);
     v->valid = 0;
-    if (smp)
-        reset_all_return_stacks();
+    reset_all_return_stacks();
 }
 
 // zap_why, for the tally: what the next zaps are for
@@ -1977,8 +1998,37 @@ static void view_activate_core(View *v) {
     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(vi);
     WSR(ttbr0_el1, v->ttbr0);
-    WSR(ttbr1_el1, v->ttbr1);
+    if (old->ttbr1 != v->ttbr1)
+        WSR(ttbr1_el1, v->ttbr1);
     __asm__ volatile("isb");
+}
+
+// Fast ring switch between already-pinned same-CR3 kernel/user views (skipping FEX checks on legacy32 & redundant TTBR1 writes).
+static inline void view_activate_ring_fast(u32 old_idx, const View *old, u32 vi, View *v, u32 mode) {
+    if (!(mode & 8u) && __builtin_expect(c->x[R_FS] == (u64)c + 32768ULL, 0)) {
+        view_activate_core(v);
+        fex_l1_sync_view(vi, mode);
+        return;
+    }
+    if (__builtin_expect(((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff] != hole_entry_priv, 0))
+        stop(STOP_UNSUPPORTED, 0, 17, vi, ((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff]);
+    me->rs_saved[old_idx] = c->x[R_RS];
+    u64 next_rs = me->rs_saved[vi];
+    if (__builtin_expect(!next_rs, 0)) {
+        view_rs_prepare(vi);
+        next_rs = me->rs_saved[vi];
+    }
+    c->rs_top = view_rs_top(vi);
+    c->x[R_RS] = next_rs;
+    c->x[R_HASH] = v->hash_va;
+    __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
+    pic_sync_vcpu_epoch(vi);
+    WSR(ttbr0_el1, v->ttbr0);
+    if (__builtin_expect(old->ttbr1 != v->ttbr1, 0))
+        WSR(ttbr1_el1, v->ttbr1);
+    __asm__ volatile("isb");
+    if (!(mode & 8u))
+        fex_l1_sync_view(vi, mode);
 }
 
 // A cached CPL change leaves both views pinned and needs no shared lock.
@@ -2020,6 +2070,7 @@ static void view_switch(u64 key, u32 mode) {
 }
 
 static void reset_my_return_stacks(void) {
+    me->ring_tx_epoch++;
     for (u32 i = 0; i < view_count; i++)
         if (me->rs_saved[i]) {
             me->rs_saved[i] = view_rs_top(i);
@@ -5504,6 +5555,44 @@ static void set_mode(u32 cpl, bool compat) {
     view_switch(cr3_key(c->cr3), view_mode());
 }
 
+static inline void set_mode_ring_fast(u32 cpl, bool compat) {
+    if (compat) // what every 32-bit emitter counts on. The SDM leaves these undefined across the switch.
+        for (int i = 0; i < 8; i++)
+            c->x[i] = (u32)c->x[i];
+    if (c->cpl == cpl && c->compat == compat)
+        return;
+    bool enter_res_x87 = !c->compat && compat && is_legacy32();
+    c->cpl = cpl;
+    c->compat = compat;
+    mon_sync_fp_mode();
+    if (enter_res_x87)
+        c->mon_fp_mode |= MON_FP_RELOAD_X87;
+    u32 mode = view_mode();
+    u32 old_idx = c->view;
+    View *old = &views[old_idx];
+    u32 peer_1 = __atomic_load_n(&old->ring_peer, __ATOMIC_ACQUIRE);
+    u32 is_user = (mode & 3u) == 3u;
+    if (__builtin_expect(peer_1 && me->pin[is_user] == peer_1, 1)) {
+        u32 vi = peer_1 - 1u;
+        View *v = &views[vi];
+        if (__builtin_expect(v->valid && v->cr3 == old->cr3 && v->cpl == mode, 1)) {
+            view_activate_ring_fast(old_idx, old, vi, v, mode);
+            return;
+        }
+    }
+    u64 key = cr3_key(c->cr3);
+    view_switch(key, mode);
+    u32 new_idx = c->view;
+    View *nv = &views[new_idx];
+    u32 old_is_user = (old->cpl & 3u) == 3u;
+    if (new_idx != old_idx && old_is_user != is_user &&
+        nv->cr3 == old->cr3 && (nv->cpl & ~3u) == (old->cpl & ~3u) &&
+        me->pin[old_is_user] == old_idx + 1u && me->pin[is_user] == new_idx + 1u) {
+        __atomic_store_n(&old->ring_peer, new_idx + 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&nv->ring_peer, old_idx + 1u, __ATOMIC_RELEASE);
+    }
+}
+
 // Whether entering compatibility mode with this CS and SS can stay here. False: it raised #GP or #SS, or it never returns because TCG takes the instruction at `here`.
 static bool compat_entry_ok_with(u64 cd, u32 ss, u32 cpl, u32 seg_bad, u64 here) {
     if ((cpl != 0 && cpl != 3) || !(cd & DESC_D) || !desc_flat(cd) || engine_compat_segments_bad(seg_bad, cpl))
@@ -6130,46 +6219,96 @@ static void do_syscall(void) {
 
 // The 32-bit fast path XNU's libsystem and Windows XP take. The hidden parts of CS and SS come from the instruction, not a table: hvdbt.c forces CS's size bits to match.
 static void do_sysenter(void) {
-    u64 here = rip_here(c->elr - 4);
     u16 cs = (u16)(c->sysenter_cs & 0xfffc);
-    if (!cs) {
-        raise_gp(0, here);
+    if (__builtin_expect(!cs, 0)) {
+        raise_gp(0, rip_here(c->elr - 4));
         return;
     }
     bool leg32 = is_legacy32();
+    u64 elr_site = c->elr - 4;
+    u64 here;
+    if (!c->tr_flushed && elr_site == me->sysenter_site_elr &&
+        me->sysenter_site_tx_epoch == me->ring_tx_epoch &&
+        __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch) {
+        here = me->sysenter_site_rip;
+    } else {
+        here = rip_here(elr_site);
+        if (!c->tr_flushed) {
+            me->sysenter_site_elr = elr_site;
+            me->sysenter_site_rip = here;
+            me->sysenter_site_tx_epoch = me->ring_tx_epoch;
+        }
+    }
     note_event('S', here, c->x[0], 1);
     c->rflags_sys &= ~(RF_IF | RF_RF | RF_VM);
     c->seg_sel[1] = cs;
     c->seg_sel[2] = (u16)(cs + 8);
     c->x[4] = leg32 ? (u32)c->sysenter_esp : c->sysenter_esp;
-    set_mode(0, leg32);
-    c->elr = translate_here(leg32 ? (u32)c->sysenter_eip : c->sysenter_eip, 0, 0, false);
+    set_mode_ring_fast(0, leg32);
+    u64 eip = leg32 ? (u32)c->sysenter_eip : c->sysenter_eip;
+    if (__builtin_expect(!c->tr_flushed && !(c->hybrid && (c->dr[7] & 0xffULL)) &&
+            me->sysenter_arm && me->sysenter_view == c->view && me->sysenter_eip == eip &&
+            me->sysenter_tx_epoch == me->ring_tx_epoch &&
+            __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch &&
+            *(const u32 *)me->sysenter_arm != (0xD4000001u | (SVC_DEAD << 5)), 1)) {
+        c->elr = me->sysenter_arm;
+        return;
+    }
+    event_delivered = false;
+    code_cache_reset = false;
+    u64 arm = translate_here(eip, 0, 0, false);
+    if (!event_delivered && !code_cache_reset && !c->tr_flushed &&
+        in_code_cache(arm, 4) && *(const u32 *)arm != (0xD4000001u | (SVC_DEAD << 5))) {
+        me->sysenter_view = c->view;
+        me->sysenter_eip = eip;
+        me->sysenter_arm = arm;
+        me->sysenter_tx_epoch = me->ring_tx_epoch;
+    }
+    c->elr = arm;
 }
 
 // From a 64-bit or legacy 32-bit kernel to 32-bit (or 64-bit) user code. The selectors follow from IA32_SYSENTER_CS, and no table is read.
 static void do_sysexit(void) {
-    u64 here = rip_here(c->elr - 4);
     bool leg32 = is_legacy32();
     bool op64 = !leg32 && c->x[R_S0];
     u16 cs = (u16)c->sysenter_cs;
-    if (c->cpl != 0 || !(cs & 0xfffc)) {
-        raise_gp(0, here);
+    if (__builtin_expect(c->cpl != 0 || !(cs & 0xfffc), 0)) {
+        raise_gp(0, rip_here(c->elr - 4));
         return;
     }
-    if (!op64 && (c->seg_bad & (1u << SEG_ES | 1u << SEG_DS | 1u << SEG_FS | 1u << SEG_GS)))
-        stop(STOP_UNSUPPORTED, here, 8, cs, 0);
+    if (__builtin_expect(!op64 && (c->seg_bad & (1u << SEG_ES | 1u << SEG_DS | 1u << SEG_FS | 1u << SEG_GS)), 0))
+        stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 8, cs, 0);
     u64 rip = op64 ? c->x[2] : (u32)c->x[2], rsp = op64 ? c->x[1] : (u32)c->x[1];
-    if (!canonical(rip)) {
-        raise_gp(0, here);
+    if (__builtin_expect(!canonical(rip), 0)) {
+        raise_gp(0, rip_here(c->elr - 4));
         return;
     }
     note_event('R', rip, c->x[0], 1);
-    note_wait_returned(rip, rflags_get());
+    if (__builtin_expect(note_wait_cr3 && note_wait_cr3 == c->cr3, 0))
+        note_wait_returned(rip, rflags_get());
     c->seg_sel[1] = (u16)(((cs + (op64 ? 32 : 16)) & 0xfffc) | 3);
     c->seg_sel[2] = (u16)(((cs + (op64 ? 40 : 24)) & 0xfffc) | 3);
     c->x[4] = rsp;
-    set_mode(3, !op64);
-    c->elr = translate_here(rip, 0, 0, false);
+    set_mode_ring_fast(3, !op64);
+    if (__builtin_expect(!c->tr_flushed && !(c->hybrid && (c->dr[7] & 0xffULL)) &&
+            me->sysexit_arm && me->sysexit_view == c->view && me->sysexit_rip == rip &&
+            me->sysexit_tx_epoch == me->ring_tx_epoch &&
+            __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch &&
+            *(const u32 *)me->sysexit_arm != (0xD4000001u | (SVC_DEAD << 5)), 1)) {
+        c->elr = me->sysexit_arm;
+        return;
+    }
+    event_delivered = false;
+    code_cache_reset = false;
+    u64 arm = translate_here(rip, 0, 0, false);
+    if (!event_delivered && !code_cache_reset && !c->tr_flushed &&
+        in_code_cache(arm, 4) && *(const u32 *)arm != (0xD4000001u | (SVC_DEAD << 5))) {
+        me->sysexit_view = c->view;
+        me->sysexit_rip = rip;
+        me->sysexit_arm = arm;
+        me->sysexit_tx_epoch = me->ring_tx_epoch;
+    }
+    c->elr = arm;
 }
 
 static void do_sysret(void) {
@@ -6287,7 +6426,7 @@ static void do_iret(void) {
         u64 fl = (cur & ~mask) | ((u64)efl & mask) | RFLAGS_FIXED;
         if (fl & (RF_TF | RF_VM))
             stop(STOP_UNSUPPORTED, here, 9, fl, 0);
-        if (new_cpl == 3)
+        if (new_cpl == 3 && __builtin_expect(note_wait_cr3 && note_wait_cr3 == c->cr3, 0))
             note_wait_returned(eip, efl);
         rflags_set(fl);
         c->x[4] = (u64)new_esp;
@@ -6306,7 +6445,7 @@ static void do_iret(void) {
                 }
             }
         }
-        set_mode(new_cpl, true);
+        set_mode_ring_fast(new_cpl, true);
         c->elr = translate_here(eip, 0, 0, false);
         return;
     }
@@ -7676,7 +7815,7 @@ static bool msr_is_zero_read(u32 m) {
     switch (m) {
         case 0x17u: case 0x31u: case 0x39u:
         case 0xc1u: case 0xc2u: case 0xc3u: case 0xc4u:
-        case 0xceu: case 0xe7u: case 0xe8u: case 0x150u:
+        case 0xceu: case 0x150u:
         case 0x186u: case 0x187u:
         case 0x194u: case 0x196u: case 0x19au: case 0x19cu:
         case 0x1a2u: case 0x1a4u: case 0x1adu: case 0x1aeu:
@@ -7707,16 +7846,23 @@ static bool msr_is_hv_range(u32 m) {
     return hv_active() && m >= 0x40000000u && m <= 0x400001FFu;
 }
 
+static bool msr_is_host_freq(u32 m) {
+    return m == 0xe7u || m == 0xe8u || m == 0x198u;
+}
+
 static bool msr_is_monitors_read(u32 m) {
     return msr_is_monitors(m) || m == MSR_TSC ||
            (m == MSR_APIC_BASE && c->hybrid_apic_base_msr != 0) ||
            (m == MSR_CORE_THREAD_COUNT && c->msr_core_thread_count != 0) ||
            msr_is_hv_range(m) ||
+           msr_is_host_freq(m) ||
            msr_is_zero_read(m);
 }
 
 static bool msr_is_monitors_write(u32 m) {
-    return msr_is_monitors(m) || msr_is_hv_range(m) || msr_is_noop_write(m);
+    return msr_is_monitors(m) || msr_is_hv_range(m) ||
+           m == 0xe7u || m == 0xe8u ||
+           msr_is_noop_write(m);
 }
 
 static bool rdmsr(u32 m, u64 *v) {

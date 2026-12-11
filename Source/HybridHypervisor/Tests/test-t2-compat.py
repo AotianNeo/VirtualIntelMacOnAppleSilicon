@@ -262,6 +262,42 @@ test_inline_and_peep:
     popl %ebp
     ret
 
+/* ---- Test 5: Balanced OP_X87 loop in Tier-2 + x10..x13 counter + FXCH/FADD/FMUL ---- */
+.balign 16
+test_x87_t2_loop:
+    pushl %ebp
+    movl %esp, %ebp
+    subl $16, %esp
+    /* Store constants a=1.25 (0x3FF4000000000000), b=0.875 (0x3FEC000000000000), acc=0.5 (0x3FE0000000000000) */
+    movl $0x00000000, 0x00030500
+    movl $0x3FF40000, 0x00030504
+    movl $0x00000000, 0x00030508
+    movl $0x3FEC0000, 0x0003050C
+    movl $0x00000000, 0x00030510
+    movl $0x3FE00000, 0x00030514
+    movl $32, -4(%ebp)
+    movl $0x00030500, %esi
+    fninit
+.Lx87_loop:
+    fldl 0(%esi)                   /* ST0=a */
+    fldl 8(%esi)                   /* ST0=b, ST1=a */
+    fxch %st(1)                    /* ST0=a, ST1=b */
+    fmul %st(1), %st(0)            /* ST0=a*b, ST1=b */
+    faddl 16(%esi)                 /* ST0=a*b+acc, ST1=b */
+    fxch %st(1)                    /* ST0=b, ST1=a*b+acc */
+    fstp %st(0)                    /* ST0=a*b+acc */
+    fstpl 16(%esi)                 /* balanced net delta == 0 */
+    subl $1, -4(%ebp)
+    cmpl $0, -4(%ebp)
+    jg .Lx87_loop
+    movl 0x00030510, %eax
+    movl %eax, 0x00030174
+    movl 0x00030514, %eax
+    movl %eax, 0x00030178
+    movl %ebp, %esp
+    popl %ebp
+    ret
+
 /* Placed AFTER caller loop on same page so t2_decode_leaf_callee inlines it */
 .balign 16
 fn_leaf_stdcall:
@@ -273,12 +309,306 @@ fn_leaf_stdcall:
     addl %edi, %edx
     ret $8
 
+/* ---- Test 6: Cross-Page (page -> page+4096) T2 Loop on R/O page (KEY_USER_FRAME) ---- */
+.balign 4096
+/* Pad to 0xFA0 on this page so loop header + body cross the 4KB boundary into the next page */
+.space 0xFA0, 0x90
+test_cross_page_loop:
+    pushl %ebp
+    movl %esp, %ebp
+    subl $16, %esp
+    movl $0x12345678, -4(%ebp)
+    movl $0x01010203, -8(%ebp)
+    movl $32, %ecx
+    nop
+.Lxp_head:
+    addl -8(%ebp), %eax
+    xorl $0x5A5A5A5A, -4(%ebp)
+    addl $0x00100007, -4(%ebp)
+    rorl $3, -4(%ebp)
+    addl -4(%ebp), %eax
+    addl $3, -8(%ebp)
+    /* Following instructions cross page boundary */
+    xorl -8(%ebp), %eax
+    addl $0x00010001, -4(%ebp)
+    decl %ecx
+    jnz .Lxp_head
+    movl -4(%ebp), %edx
+    xorl %edx, %eax
+    movl %eax, 0x0003017C
+    movl %ebp, %esp
+    popl %ebp
+    ret
+
+/* ---- Test 7: Outer Loop + Small Inner Loop + Negative Aliasing Check ---- */
+.balign 4096
+fn_same_page_back_leaf:
+    xorl $0x3C6EF372, %eax
+    addl %ebx, %eax
+    ret
+
+.balign 16
+test_outer_inner_loops:
+    pushl %ebp
+    movl %esp, %ebp
+    subl $48, %esp
+    /* Seed static read buffer at 0x00030600 */
+    movl $0x00030600, %edi
+    movl $0x10203040, (%edi)
+    movl $0x55667788, 4(%edi)
+    movl $0x99AABBCC, 8(%edi)
+    movl $0xDDEEFF00, 12(%edi)
+    movl $0x00000001, -4(%ebp)
+    movl $0x22223333, -8(%ebp)
+    xorl %ebx, %ebx
+    movl $16, %ecx
+.Loi_outer:
+    xorl %edx, %edx
+.Loi_inner:
+    addl (%edi), %ebx
+    addl $0x00010003, -4(%ebp)
+    incl %edx
+    cmpl $4, %edx
+    jl .Loi_inner
+    xorl %ebx, -8(%ebp)
+    addl -8(%ebp), %eax
+    addl -4(%ebp), %eax
+    call fn_same_page_back_leaf    /* backward same-page leaf inside outer loop (x10..x13 active!) */
+    decl %ecx
+    jnz .Loi_outer
+    movl %eax, 0x00030180
+
+    /* Negative soundness check: inner loop modifies %esi stepping onto -12(%ebp) */
+    movl $0x11110000, -12(%ebp)
+    movl $8, %ecx
+.Lneg_outer:
+    leal -24(%ebp), %esi
+    xorl %edx, %edx
+.Lneg_inner:
+    movl $0xCAFE0001, (%esi)       /* MUST overwrite -12(%ebp) when edx==3 -> esi==ebp-12 */
+    addl $4, %esi
+    incl %edx
+    cmpl $4, %edx
+    jl .Lneg_inner
+    addl $5, -12(%ebp)
+    decl %ecx
+    jnz .Lneg_outer
+    movl -12(%ebp), %eax
+    movl %eax, 0x00030184
+    movl %ebp, %esp
+    popl %ebp
+    ret
+
+/* ---- Test 8: Backward Previous-Page (page - 4096) Leaf Callee + #PF PcMap Check ---- */
+.balign 4096
+fn_prev_page_leaf:
+    movl 4(%esp), %esi
+    addl $0x0708090A, %eax
+    xorl %esi, %eax
+    cmpl $5, %ecx
+    jne .Lppl_ok
+    movl (%edi), %edx              /* 2-byte #PF on 0x00090000 inside page-4096 inlined callee */
+.Lppl_ok:
+    ret $4
+
+.balign 4096
+test_prev_page_inline:
+    pushl %ebp
+    movl %esp, %ebp
+    subl $16, %esp
+    movl $0xAA000001, -4(%ebp)
+    movl $0xBB000002, -8(%ebp)
+    movl $0xCC000003, -12(%ebp)
+    movl $0xDD000004, -16(%ebp)
+    movl $0x00090000, %edi
+    movl $0x12340000, %eax
+    /* Warm up fn_prev_page_leaf before loop so page is translated/protected cleanly */
+    movl $1, %ecx
+    pushl $0x11223344
+    call fn_prev_page_leaf
+    movl $16, %ecx
+.Lppi_loop:
+    addl $0x00020001, -4(%ebp)
+    pushl -4(%ebp)
+    call fn_prev_page_leaf
+    decl %ecx
+    jnz .Lppi_loop
+    movl %eax, 0x00030188
+    movl %esp, 0x0003018C
+    movl %ebp, %esp
+    popl %ebp
+    ret
+
+/* ---- Test 9: WinRAR 0x47d850-shaped Outer Loop (2 Disjoint Inner Loops + Internal Forward JMP) ---- */
+.balign 4096
+test_winrar_2inner:
+    pushl %ebp
+    movl %esp, %ebp
+    subl $16, %esp
+    movl $0x13579BDF, %eax
+    movl $0x2468ACE0, %ebx
+    movl $0x00000101, -4(%ebp)
+    movl $0x0F0F0F0F, -8(%ebp)
+    movl $16, %ecx
+.Lwr_outer:
+    addl $0x00010005, -4(%ebp)
+    xorl %edx, %edx
+.Lwr_in1:
+    addl $0x11111111, %eax
+    roll $3, %eax
+    xorl %edx, %ebx
+    incl %edx
+    cmpl $4, %edx
+    jl .Lwr_in1
+    testl $1, %eax
+    jz .Lwr_mid_skip
+    addl -4(%ebp), %ebx
+.Lwr_mid_skip:
+    xorl %edi, %edi
+.Lwr_in2:
+    leal (%eax,%edi,4), %esi
+    testl $1, %esi
+    jz .Lwr_in2_else
+    xorl $0x5A5A5A5A, %ebx
+    jmp .Lwr_in2_join
+.Lwr_in2_else:
+    addl $0x10203040, %ebx
+.Lwr_in2_join:
+    addl %esi, %eax
+    incl %edi
+    cmpl $5, %edi
+    jl .Lwr_in2
+    xorl %ebx, -8(%ebp)
+    addl -8(%ebp), %eax
+    xorl %esi, %esi
+.Lwr_in3:
+    cmpl $0x01000000, %eax
+    jae .Lwr_norm_ok
+    shll $8, %eax
+    xorl $0xA5, %eax
+.Lwr_norm_ok:
+    subl $0x00234567, %eax
+    incl %esi
+    cmpl $3, %esi
+    jl .Lwr_in3
+    decl %ecx
+    jnz .Lwr_outer
+    movl %eax, 0x00030190
+    movl %ebp, %esp
+    popl %ebp
+    ret
+
+/* ---- Test 10: MOV+SHIFT/ALU & SHIFT+ALU Edge-Case Audit (partial reg, imm=0, ROR/ROL, SUB order, r_s==r_d, ZEXT, x10..x13) ---- */
+.balign 16
+test_shift_alu_edge:
+    pushl %ebp
+    movl %esp, %ebp
+    subl $16, %esp
+    movl $0x13579BDF, -4(%ebp)
+    movl $0x2468ACE1, -8(%ebp)
+    movl $0xA5A55A5A, %esi
+    movl $0x0F0F00FF, %ebx
+    movl $16, %ecx
+.Lsae_loop:
+    /* 1) Promoted [ebp-4] -> reg + SHR, eff+nx_eff ADD, imm==0 ($32), ROR/ROL, SAR */
+    movl -4(%ebp), %eax
+    shrl $5, %eax
+    addl -8(%ebp), %eax
+    movl %eax, %edx
+    shll $32, %edx
+    movl %edx, %edi
+    rorl $5, %edi
+    movl %edi, %edx
+    roll $7, %edx
+    addl %edx, %eax
+    movl %eax, %edx
+    sarl $3, %edx
+    xorl %edx, %eax
+
+    /* 2) MOV r, r + ALU: r_s==r_d (add %edx,%edx), SUB operand order, neg imm, lsl12 imm, logimm */
+    movl %eax, %edx
+    addl %edx, %edx
+    movl %edx, %edi
+    subl %ebx, %edi
+    movl %edi, %edx
+    addl $-4, %edx
+    movl %edx, %edi
+    addl $0x2000, %edi
+    movl %edi, %edx
+    andl $0xFFFF, %edx
+    addl %edx, %eax
+
+    /* 3) SHIFT + ALU (same dst != src), negative checks (dst==src must not fuse, SUB must not swap) */
+    shrl $5, %ebx
+    addl %esi, %ebx
+    shll $8, %ebx
+    orl %esi, %ebx
+    shrl $3, %esi
+    addl %esi, %esi
+    movl %ebx, %edx
+    addl $0x123, %edx
+    shrl $5, %edx
+    subl %eax, %edx
+    addl %edx, %eax
+
+    /* 4) Promoted [ebp-4] writeback fusion + 8/16-bit partial-reg/high-byte & ZEXT clear/set + CMP 0x80000000 */
+    movl %eax, -4(%ebp)
+    addl %ebx, -4(%ebp)
+    cmpl $0x80000000, %eax
+    jae .Lsae_hi
+    xorl $0x55AA55AA, %esi
+.Lsae_hi:
+    movl $0xAABBCCDD, %edx
+    movb %al, %dl
+    addb %bl, %dl
+    movb %ah, %dh
+    addb %bh, %dh
+    movw %ax, %si
+    subw %bx, %si
+    movl %eax, %edx
+    shrl $24, %edx
+    movzbl %dl, %edi
+    movl %ebx, %eax
+    andl $0xFF, %eax
+    testw %ax, %ax
+    jz .Lsae_z
+    addl %edi, %eax
+.Lsae_z:
+    /* Stale tr_zext8 poison check: mov+and sets zext8, then mov+add MUST clear zext8 so testb %al,%al checks only low byte! */
+    movl %edi, %eax
+    andl $0xFF, %eax
+    movl $0x100, %edi
+    movl %edi, %eax
+    addl $0x100, %eax
+    testb %al, %al
+    jnz .Lsae_bad_zext
+    addl $0x11, %eax
+.Lsae_bad_zext:
+    addl %esi, %eax
+    xorl %edx, -8(%ebp)
+    decl %ecx
+    jnz .Lsae_loop
+    movl -4(%ebp), %eax
+    addl -8(%ebp), %eax
+    movl %eax, 0x00030194
+    xorl %esi, %edx
+    movl %edx, 0x00030198
+    movl %ebp, %esp
+    popl %ebp
+    ret
+
 .balign 16
 user_main:
     call test_stk4_trap
     call test_raw_alias
     call test_pair64
     call test_inline_and_peep
+    call test_x87_t2_loop
+    call test_cross_page_loop
+    call test_outer_inner_loops
+    call test_prev_page_inline
+    call test_winrar_2inner
+    call test_shift_alu_edge
 
     movl $0xCAFE3202, %eax
     outl %eax, $0xF4
@@ -381,11 +711,12 @@ int main(int argc, char **argv) {
     gdt[4] = make_desc(0, 0xFFFFFu, 0xF2, 0xC); /* 0x20 R3 data */
     gdt[5] = make_desc(0x00012000u, 0x67u, 0x89, 0x0); /* 0x28 TSS */
 
-    /* Non-PAE PD at 0x20000, PT0 at 0x21000: map 0..2MB except 0x00090000 (PT index 0x90) */
+    /* Non-PAE PD at 0x20000, PT0 at 0x21000: map 0..2MB except 0x00090000; map 0x102..0x109 R/O user to test KEY_USER_FRAME */
     w32(ram, 0x00020000u, 0x00021007u);
     for (uint32_t i = 0; i < 512; i++) {
         if (i == 0x90u) continue;
-        w32(ram, 0x00021000u + i * 4, (i << 12) | 7u);
+        uint32_t flags = (i >= 0x102u && i <= 0x109u) ? 5u : 7u;
+        w32(ram, 0x00021000u + i * 4, (i << 12) | flags);
     }
 
     EngineX86State st = {0};
@@ -414,7 +745,7 @@ int main(int argc, char **argv) {
     }
 
     printf("RESULTS");
-    for (uint32_t off = 0x00030100u; off <= 0x00030170u; off += 4)
+    for (uint32_t off = 0x00030100u; off <= 0x00030198u; off += 4)
         printf(" %08x", r32(ram, off));
     printf("\n");
     TrStats ts = tr_stats();
@@ -488,7 +819,12 @@ def main() -> int:
             str(exe),
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        ref, _, _ = run_mode(exe, guest_bin, 't1-baseline', {
+        ref, _, _ = run_mode(exe, guest_bin, 't1-no-peep', {
+            'LC_HVDBT_NO_T2': '1',
+            'LC_HVDBT_T2_NO_PAIR64': '1',
+            'LC_HVDBT_NO_NATIVE_PEEP': '1',
+        })
+        t1_peep, _, _ = run_mode(exe, guest_bin, 't1-baseline', {
             'LC_HVDBT_NO_T2': '1',
             'LC_HVDBT_T2_NO_PAIR64': '1',
         })
@@ -496,6 +832,7 @@ def main() -> int:
         t2_eager, _, t2_err = run_mode(exe, guest_bin, 't2-eager', {
             'LC_HVDBT_T2_EAGER': '1',
             'LC_HVDBT_T2_STATS': '1',
+            'LC_HVDBT_T2_LOG': '1',
         })
         aot_cold, aot_cold_out, _ = run_mode(exe, guest_bin, 'aot-cold', {
             'LC_HVDBT_T2_EAGER': '1',
@@ -506,36 +843,44 @@ def main() -> int:
             'LC_HVDBT_AOT_CACHE': str(aot),
         })
 
-        for label, got in [('t1-pair64', t1_p64), ('t2-eager', t2_eager),
+        for label, got in [('t1-baseline', t1_peep), ('t1-pair64', t1_p64), ('t2-eager', t2_eager),
                            ('aot-cold', aot_cold), ('aot-warm', aot_warm)]:
             if got != ref:
                 sys.stderr.write(f'FAIL [{label}] mismatch!\nref: {ref}\ngot: {got}\n')
                 return 1
 
         # Verify Tier-2 stats actually fired pair64, x10..x13 stack-slot promotion, leaf inlining, and AOT reload
+        summary_line = next((l for l in reversed(t2_err.splitlines()) if l.startswith('[hvdbt-t2-summary]')), t2_err)
         def stat_val(text: str, key: str) -> int:
             m = re.search(rf'\b{re.escape(key)}=(\d+)', text)
             return int(m.group(1)) if m else -1
 
-        pf_cnt = int(ref.split()[1 + 4], 16)  # 0x00030110 (#PF snapshot count)
-        esp_after = int(ref.split()[-1], 16)  # 0x00030170 (ESP after __stdcall inlining)
-        stk_promo = stat_val(t2_err, 'stk_promo')
-        pair64 = stat_val(t2_err, 'pair64')
-        inline = stat_val(t2_err, 'inline')
-        compiled = stat_val(t2_err, 'compiled')
+        vals = ref.split()
+        pf_cnt = int(vals[1 + 0x10 // 4], 16)       # 0x00030110 (#PF snapshot count)
+        esp_after = int(vals[1 + 0x70 // 4], 16)    # 0x00030170 (ESP after __stdcall inlining)
+        neg_alias_val = int(vals[1 + 0x84 // 4], 16) # 0x00030184 (negative aliasing check: MUST == 0xCAFE0006)
+        esp_prev_pg = int(vals[1 + 0x8C // 4], 16)  # 0x0003018C (ESP after prev-page __stdcall)
+        wr_2inner = int(vals[1 + 0x90 // 4], 16)    # 0x00030190 (WinRAR-shaped 2-inner outer loop)
+        sae_res1 = int(vals[1 + 0x94 // 4], 16)     # 0x00030194 (MOV+SHIFT/ALU & SHIFT+ALU edge audit)
+        sae_res2 = int(vals[1 + 0x98 // 4], 16)
+        stk_promo = stat_val(summary_line, 'stk_promo')
+        pair64 = stat_val(summary_line, 'pair64')
+        inline = stat_val(summary_line, 'inline')
+        x87_loops = stat_val(summary_line, 'x87')
+        compiled = stat_val(summary_line, 'compiled')
         aot_hit_t1 = stat_val(aot_warm_out, 'hits_t1')
         aot_hit_t2 = stat_val(aot_warm_out, 'hits_t2')
         aot_reloc_fail = stat_val(aot_warm_out, 'reloc_fail')
 
-        print(f't2-eager stats: compiled={compiled} stk_promo={stk_promo} pair64={pair64} inline={inline} pf_trap={pf_cnt} esp=0x{esp_after:08x}')
+        print(f't2-eager stats: compiled={compiled} stk_promo={stk_promo} pair64={pair64} inline={inline} x87={x87_loops} pf_trap={pf_cnt} esp=0x{esp_after:08x} neg=0x{neg_alias_val:08x} esp_prev=0x{esp_prev_pg:08x} wr2=0x{wr_2inner:08x} sae=(0x{sae_res1:08x},0x{sae_res2:08x})')
         print(f'aot-cold: {aot_cold_out.splitlines()[-1]}')
         print(f'aot-warm: {aot_warm_out.splitlines()[-1]}')
-        if (pf_cnt != 1 or compiled <= 0 or stk_promo <= 0 or pair64 <= 0 or
-                inline <= 0 or aot_hit_t1 <= 0 or aot_reloc_fail != 0):
+        if (pf_cnt != 2 or neg_alias_val != 0xCAFE0006 or compiled < 12 or stk_promo < 6 or pair64 <= 0 or
+                inline < 3 or x87_loops <= 0 or aot_hit_t1 <= 0 or aot_reloc_fail != 0):
             sys.stderr.write(f'FAIL telemetry assertion!\n--- t2_err ---\n{t2_err}\n--- aot_warm_out ---\n{aot_warm_out}\n')
             return 1
 
-        print(f'PASS [t2-compat]: baseline == t1-pair64 == t2-eager == aot-cold == aot-warm (hits_t1={aot_hit_t1}, hits_t2={aot_hit_t2})')
+        print(f'PASS [t2-compat]: no-peep == baseline == t1-pair64 == t2-eager == aot-cold == aot-warm (hits_t1={aot_hit_t1}, hits_t2={aot_hit_t2})')
         return 0
 
 

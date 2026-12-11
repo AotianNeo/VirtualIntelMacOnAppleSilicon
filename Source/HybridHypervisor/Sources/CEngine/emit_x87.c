@@ -68,14 +68,6 @@ static inline void add_tbz(SlowList *sl, int nz, int rt, int bit) {
     tbz(nz, rt, bit, 0);
 }
 
-static inline void add_bcond(SlowList *sl, int cond) {
-    sl->p[sl->n] = tr_cc;
-    sl->is_tbz[sl->n] = 0;
-    sl->is_bcond[sl->n] = 1;
-    sl->n++;
-    b_cond(cond, 0);
-}
-
 static inline void patch_slow(const SlowList *sl) {
     for (int i = 0; i < sl->n; i++) {
         u32 off = (u32)(tr_cc - sl->p[i]);
@@ -88,6 +80,26 @@ static inline void patch_slow(const SlowList *sl) {
 
 static inline void patch_b(u32 *p) { *p |= (u32)(tr_cc - p) & 0x3ffffffu; }
 static inline void patch_cbz_here(u32 *p) { *p |= ((u32)(tr_cc - p) & 0x7ffffu) << 5; }
+
+static inline void emit_logic_imm32(u32 opc, int rd, int rn, u32 imm) {
+    u32 enc;
+    if (logimm(imm, 0, &enc)) {
+        E(0x12000000u | (opc << 29) | enc | ((u32)rn << 5) | (u32)rd);
+        return;
+    }
+    movimm(S1, imm);
+    logic_reg(0, (int)opc, 0, rd, rn, S1);
+}
+
+static inline void emit_bic_imm32(int rd, int rn, u32 imm) {
+    u32 enc;
+    if (logimm(~(u64)imm & 0xffffffffULL, 0, &enc)) {
+        E(0x12000000u | enc | ((u32)rn << 5) | (u32)rd);
+        return;
+    }
+    movimm(S1, imm);
+    logic_reg(0, 0, 1, rd, rn, S1);
+}
 
 // All encodings verified against clang -arch arm64 + objdump.
 static inline void fmov_d(int dd, int dn) {
@@ -751,22 +763,22 @@ static void store_fast_fp(const Insn *in, Addr a, bool is32, bool pop) {
         tr_ad_page = ~0ULL;
 }
 
-// Update x87 FSW C3/C2/C0 from ARM64 FCMP d0, d1 without clobbering x86 NZCV.
-static void emit_fcom_body_regs(int p0, int d0, int d1, bool pop) {
+// Update x87 FSW C3/C2/C0 from ARM64 FCMP d0, d1, optionally skipping dead x86 NZCV save/restore.
+static void emit_fcom_body_regs(int p0, int d0, int d1, bool pop, bool preserve_nzcv) {
     int sr = sw_reg();
-    mrs_nzcv(S4);
+    if (preserve_nzcv)
+        mrs_nzcv(S4);
     fcmp_d(d0, d1);
-    movimm(S2, 0);
-    movimm(S1, 0x40000000u); // C3 (EQ)
-    csel(0, S2, S1, S2, 0);
-    movimm(S1, 0x01000000u); // C0 (LT: N==1)
-    csel(0, S2, S1, S2, 4);
-    movimm(S1, 0x45000000u); // C3|C2|C0 (VS: unordered)
-    csel(0, S2, S1, S2, 6);
-    msr_nzcv(S4);
+    cset(S2, 11);                  // lt: 1 iff LT (N=1,V=0) or UN (N=0,V=1); 0 iff GT or EQ
+    movimm(S1, 0x40u);
+    csel(0, S2, S1, S2, 0);        // eq -> C3 (0x40)
+    movimm(S1, 0x45u);
+    csel(0, S2, S1, S2, 6);        // vs -> C3|C2|C0 (0x45)
+    if (preserve_nzcv)
+        msr_nzcv(S4);
     movimm(S1, 0x47000000u);
     logic_reg(0, 0, 1, sr, sr, S1);
-    logic_reg(0, 1, 0, sr, sr, S2);
+    logic_sh(0, 1, 0, sr, sr, S2, 0, 24);
     if (pop)
         emit_pop_st0(p0);
     else
@@ -774,7 +786,7 @@ static void emit_fcom_body_regs(int p0, int d0, int d1, bool pop) {
 }
 
 static inline void emit_fcom_body(int p0, bool pop) {
-    emit_fcom_body_regs(p0, V_S0, V_S1, pop);
+    emit_fcom_body_regs(p0, V_S0, V_S1, pop, true);
 }
 
 // Fast DC m64, D8 m32, DA int32, DE int16 arithmetic & compare.
@@ -1748,6 +1760,7 @@ static bool try_fast_reg(const Insn *in) {
 }
 
 void emit_x87(const Insn *in) {
+    sse_mmx_cache_reset();
     if (in->rm_reg) {
         if (try_fast_reg(in))
             return;
@@ -1968,7 +1981,24 @@ typedef struct {
     u8 cur_valid_known;
     u8 committed_valid;
     u8 committed_valid_known;
+    u8 vreg_map[8];    // logical slot p currently stored in d(8 + vreg_map[p])
+    bool s3_pg_valid;
+    u32 s3_pg;
+    bool s2_valid;
+    u8 s2_base;
+    u32 s2_bias;
+    bool ea_valid[2];  // [0]=S5, [1]=AD cached [base + index<<scale]
+    u8 ea_base[2];
+    u8 ea_index[2];
+    u8 ea_scale[2];
+    u8 ea_next;
 } X87FoldState;
+
+static inline bool x87_fold_insn_may_trap(const Insn *in) {
+    if (in->op == OP_X87)
+        return !in->rm_reg;
+    return in->memop || in->op == OP_PUSH || in->op == OP_POP;
+}
 
 static bool int_insn_fold_safe(const Insn *in) {
     if (!(tr_x87_fold_mask & 1u))
@@ -2023,10 +2053,65 @@ static bool x87_insn_foldable(const Insn *in) {
     return false;
 }
 
+static void xf_sync_regs(X87FoldState *xf) {
+    u8 todo = xf->cur_tags & xf->cur_tag_known;
+    for (int p = 0; p < 8; p++) {
+        if (!(xf->cur_tag_known & (1u << p)) && xf->vreg_map[p] != p)
+            todo |= (u8)(1u << p);
+    }
+    for (int p = 0; p < 8; p++) {
+        if ((todo & (1u << p)) && xf->vreg_map[p] == p)
+            todo &= (u8)~(1u << p);
+    }
+    u8 cur_src[8];
+    memcpy(cur_src, xf->vreg_map, 8);
+    while (todo) {
+        int progressed = 0;
+        for (int p = 0; p < 8; p++) {
+            if (!(todo & (1u << p)))
+                continue;
+            bool needed_by_other = false;
+            for (int q = 0; q < 8; q++) {
+                if (q != p && (todo & (1u << q)) && cur_src[q] == p) {
+                    needed_by_other = true;
+                    break;
+                }
+            }
+            if (!needed_by_other) {
+                fmov_d(8 + p, 8 + cur_src[p]);
+                todo &= (u8)~(1u << p);
+                progressed = 1;
+            }
+        }
+        if (!progressed) {
+            int p = __builtin_ctz(todo);
+            fmov_d(V_S0, 8 + p);
+            int dst = p;
+            for (;;) {
+                int src = cur_src[dst];
+                if (src == p) {
+                    fmov_d(8 + dst, V_S0);
+                    todo &= (u8)~(1u << dst);
+                    break;
+                }
+                fmov_d(8 + dst, 8 + src);
+                todo &= (u8)~(1u << dst);
+                dst = src;
+            }
+        }
+    }
+    for (int p = 0; p < 8; p++)
+        xf->vreg_map[p] = (u8)p;
+}
+
 static void xf_sync_w8_w9(X87FoldState *xf) {
     if (xf->cur_top != xf->committed_top) {
+        u32 enc;
+        u32 diff = (u32)(xf->cur_top ^ xf->committed_top);
         if (xf->cur_top == 0) {
             bfi(0, 8, XZR, 0, 3);
+        } else if (diff && logimm(diff, 0, &enc)) {
+            E(0x12000000u | (2u << 29) | enc | (8u << 5) | 8u); // eor w8, w8, #top_diff
         } else {
             movimm(S1, xf->cur_top);
             bfi(0, 8, S1, 0, 3);
@@ -2036,28 +2121,24 @@ static void xf_sync_w8_w9(X87FoldState *xf) {
     u8 tset = (xf->cur_tags & xf->cur_tag_known) & (u8)~(xf->committed_tags & xf->committed_tag_known);
     u8 tclr = ((u8)~xf->cur_tags & xf->cur_tag_known) & (u8)~((u8)~xf->committed_tags & xf->committed_tag_known);
     if (tset) {
-        movimm(S1, (u32)tset << 8);
-        logic_reg(0, 1, 0, 8, 8, S1);
+        emit_logic_imm32(1, 8, 8, (u32)tset << 8);
         xf->committed_tags |= tset;
         xf->committed_tag_known |= tset;
     }
     if (tclr) {
-        movimm(S1, (u32)tclr << 8);
-        logic_reg(0, 0, 1, 8, 8, S1);
+        emit_bic_imm32(8, 8, (u32)tclr << 8);
         xf->committed_tags &= (u8)~tclr;
         xf->committed_tag_known |= tclr;
     }
     u8 vset = (xf->cur_valid & xf->cur_valid_known) & (u8)~(xf->committed_valid & xf->committed_valid_known);
     u8 vclr = ((u8)~xf->cur_valid & xf->cur_valid_known) & (u8)~((u8)~xf->committed_valid & xf->committed_valid_known);
     if (vset) {
-        movimm(S1, vset);
-        logic_reg(0, 1, 0, 9, 9, S1);
+        emit_logic_imm32(1, 9, 9, vset);
         xf->committed_valid |= vset;
         xf->committed_valid_known |= vset;
     }
     if (vclr) {
-        movimm(S1, vclr);
-        logic_reg(0, 0, 1, 9, 9, S1);
+        emit_bic_imm32(9, 9, vclr);
         xf->committed_valid &= (u8)~vclr;
         xf->committed_valid_known |= vclr;
     }
@@ -2221,20 +2302,37 @@ static bool x87_dry_run_step(const Insn *in, int *top, u8 sym[8], u8 entry_req[8
     return true; // FLDCW/FNSTCW/FNSTSW m16
 }
 
-static bool build_x87_fold_plan(const Insn *list, int idx, int count, const bool *is_target, X87FoldPlan *plan) {
-    int limit = count < idx + 28 ? count : idx + 28;
+static inline bool is_ctrl_x87(const Insn *in) {
+    if (in->rm_reg)
+        return in->sub == 8 || (in->sub == 1 && in->opc == 0xD0) || (in->sub == 7 && in->opc == 0xE0);
+    int reg = (in->opc >> 3) & 7;
+    return (in->sub == 1 && (reg == 5 || reg == 7)) || (in->sub == 5 && reg == 7);
+}
+
+static bool build_x87_fold_plan_ex(const Insn *list, int idx, int count, const bool *is_target,
+                                    int min_x87, bool disallow_fldcw, int max_lookahead, X87FoldPlan *plan) {
+    if (idx >= count || list[idx].op != OP_X87 || !x87_insn_foldable(&list[idx]) || is_ctrl_x87(&list[idx]))
+        return false;
+    int win = max_lookahead <= 0 ? 384 : (max_lookahead > 512 ? 512 : max_lookahead);
+    int limit = count < idx + win ? count : idx + win;
     int last_x87 = idx;
     int x87_cnt = 0;
+    int useful_cnt = 0;
     int rel_depth = 0;
     int max_needed = 0;
+    int step_max[512];
 
     for (int k = idx; k < limit; k++) {
-        if (k > idx && is_target[k])
+        if (k > idx && is_target && is_target[k])
             break;
         if (list[k].op == OP_X87) {
             if (!x87_insn_foldable(&list[k]))
                 break;
+            if (disallow_fldcw && !list[k].rm_reg && list[k].sub == 1 && ((list[k].opc >> 3) & 7) == 5)
+                break;
             x87_cnt++;
+            if (!is_ctrl_x87(&list[k]))
+                useful_cnt++;
             last_x87 = k;
             const Insn *in = &list[k];
             if (in->rm_reg) {
@@ -2267,7 +2365,7 @@ static bool build_x87_fold_plan(const Insn *list, int idx, int count, const bool
                            ((esc == 0 || esc == 4 || esc == 6) && (reg == 0 || reg == 1 || reg >= 4))) {
                     int n = -rel_depth + rm + 1;
                     if (n > max_needed) max_needed = n;
-                    if (esc == 6 || esc == 7 || ((esc == 0 || esc == 5) && (reg & 1)))
+                    if (esc == 6 || esc == 7 || (esc == 0 && reg == 3) || (esc == 5 && reg == 5))
                         rel_depth--;
                 }
             } else {
@@ -2288,29 +2386,64 @@ static bool build_x87_fold_plan(const Insn *list, int idx, int count, const bool
                     if (reg == 3) rel_depth--;
                 }
             }
+            step_max[k - idx] = max_needed;
         } else if (!int_insn_fold_safe(&list[k])) {
             break;
+        } else {
+            step_max[k - idx] = max_needed;
         }
     }
-    if (x87_cnt < 2 || max_needed > 8)
+    if (x87_cnt < min_x87 || useful_cnt < min_x87)
         return false;
 
-    u8 spec_top = (u8)((8 - (max_needed & 7)) & 7);
-    int top = spec_top;
-    u8 sym[8] = {0}, entry_req[8] = {0}, entry_valid = 0;
-    int valid_end = idx;
-    int valid_x87 = 0;
     int cand_end = last_x87 + 1;
-    for (int k = idx; k < cand_end; k++) {
-        if (list[k].op == OP_X87) {
-            if (!x87_dry_run_step(&list[k], &top, sym, entry_req, &entry_valid))
+    if (max_needed > 8) {
+        int px = 0, upx = 0, plast = idx;
+        for (int k = idx; k < cand_end; k++) {
+            if (step_max[k - idx] > 8)
                 break;
-            valid_x87++;
-            valid_end = k + 1;
+            if (list[k].op == OP_X87) {
+                px++;
+                if (!is_ctrl_x87(&list[k]))
+                    upx++;
+                plast = k;
+            }
         }
+        if (px < min_x87 || upx < min_x87)
+            return false;
+        cand_end = plast + 1;
+        max_needed = step_max[plast - idx];
     }
-    if (valid_x87 < 2)
-        return false;
+
+    u8 spec_top = (u8)((8 - (max_needed & 7)) & 7);
+    u8 sym[8], entry_req[8], entry_valid;
+    int valid_end, valid_x87, valid_useful;
+    for (;;) {
+        int top = spec_top;
+        memset(sym, 0, sizeof(sym));
+        memset(entry_req, 0, sizeof(entry_req));
+        entry_valid = 0;
+        valid_end = idx;
+        valid_x87 = 0;
+        valid_useful = 0;
+        for (int k = idx; k < cand_end; k++) {
+            if (list[k].op == OP_X87) {
+                if (!x87_dry_run_step(&list[k], &top, sym, entry_req, &entry_valid))
+                    break;
+                valid_x87++;
+                if (!is_ctrl_x87(&list[k]))
+                    valid_useful++;
+                valid_end = k + 1;
+            }
+        }
+        if (valid_x87 < min_x87 || valid_useful < min_x87)
+            return false;
+        u8 trimmed_top = (u8)((8 - (step_max[valid_end - 1 - idx] & 7)) & 7);
+        if (trimmed_top == spec_top)
+            break;
+        spec_top = trimmed_top;
+        cand_end = valid_end;
+    }
 
     plan->end = valid_end;
     plan->x87_count = valid_x87;
@@ -2327,20 +2460,155 @@ static bool build_x87_fold_plan(const Insn *list, int idx, int count, const bool
     return true;
 }
 
-static inline int xf_d(const X87FoldState *xf, int i) {
-    return 8 + ((xf->cur_top + i) & 7);
+static bool build_x87_fold_plan_at_top(const Insn *list, int idx, int end, u8 spec_top,
+                                         int x87_count, X87FoldPlan *out) {
+    int top = spec_top;
+    u8 sym[8] = {0}, entry_req[8] = {0}, entry_valid = 0;
+    for (int k = idx; k < end; k++) {
+        if (list[k].op == OP_X87) {
+            if (!x87_dry_run_step(&list[k], &top, sym, entry_req, &entry_valid))
+                return false;
+        }
+    }
+    out->end = end;
+    out->x87_count = x87_count;
+    out->spec_top = spec_top;
+    out->req_one = 0;
+    out->req_zero = 0;
+    out->req_valid = entry_valid;
+    for (int p = 0; p < 8; p++) {
+        if (entry_req[p] == 1)
+            out->req_one |= (u8)(1u << p);
+        else if (entry_req[p] == 2)
+            out->req_zero |= (u8)(1u << p);
+    }
+    return true;
 }
 
-static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
+static inline bool build_x87_fold_plan(const Insn *list, int idx, int count, const bool *is_target,
+                                         int max_lookahead, X87FoldPlan *plan) {
+    return build_x87_fold_plan_ex(list, idx, count, is_target, 2, false, max_lookahead, plan);
+}
+
+static inline int xf_d(const X87FoldState *xf, int i) {
+    u8 p = (u8)((xf->cur_top + i) & 7);
+    return 8 + xf->vreg_map[p];
+}
+
+static inline bool x87_disp_fits_arm_imm(i64 disp, int acc) {
+    u32 s = acc == 8 ? 3u : (acc == 4 ? 2u : 1u);
+    return (disp >= 0 && !(disp & (acc - 1)) && (disp >> s) < 4096) ||
+           (disp >= -256 && disp < 256);
+}
+
+static Addr x87_fold_addr(const Insn *in, int acc, X87FoldState *xf) {
+    if (tr_compat && !in->addr16 && !in->riprel && in->seg == 0) {
+        if (in->no_base && in->no_index) {
+            u32 target = (u32)in->disp;
+            bool aligned = (target & (u32)(acc - 1)) == 0;
+            u32 span = aligned ? ((u32)acc << 12) : 256u; // ARM64 ldr/str uimm12 reaches 4096 * acc (32KB for double)
+            u32 cur_off = (xf->s3_pg_valid && target >= xf->s3_pg) ? (target - xf->s3_pg) : ~0u;
+            bool cur_ok = xf->s3_pg_valid && target >= xf->s3_pg &&
+                          (cur_off < 256u || (aligned && cur_off < span && (cur_off & (u32)(acc - 1)) == 0));
+            if (!cur_ok) {
+                u32 mask = aligned ? ~(span - 1u) : ~0xfffu;
+                u32 base = target & mask;
+                u32 off = target - base;
+                if (aligned || off < 256u) {
+                    movimm(S3, base);
+                    xf->s3_pg_valid = true;
+                    xf->s3_pg = base;
+                    cur_off = off;
+                    cur_ok = true;
+                }
+            }
+            if (cur_ok)
+                return (Addr){.base = S3, .imm = (i64)cur_off};
+        } else if (!in->no_base && in->no_index && in->base < 16 && in->disp < -256) {
+            if (xf->s2_valid && xf->s2_base == in->base) {
+                i64 rel = in->disp + (i64)xf->s2_bias;
+                if (x87_disp_fits_arm_imm(rel, acc))
+                    return (Addr){.base = S2, .imm = rel};
+            }
+            u64 neg = (u64)(-in->disp);
+            u64 bias_pages = (neg + 0xfffULL) >> 12;
+            if (bias_pages >= 1 && bias_pages < 4096) {
+                u32 bias = (u32)(bias_pages << 12);
+                i64 rel = in->disp + (i64)bias;
+                if (x87_disp_fits_arm_imm(rel, acc)) {
+                    // Use 64-bit SUB so (xBase - bias) + (bias + disp) matches 64-bit base + sext(disp) for any xBase.
+                    add_imm_lsl12(1, 1, 0, S2, in->base, (u32)bias_pages);
+                    xf->s2_valid = true;
+                    xf->s2_base = in->base;
+                    xf->s2_bias = bias;
+                    return (Addr){.base = S2, .imm = rel};
+                }
+            }
+        } else if (!in->no_base && !in->no_index && in->base < 16 && in->index < 16 &&
+                   x87_disp_fits_arm_imm(in->disp, acc)) {
+            for (int s = 0; s < 2; s++) {
+                if (xf->ea_valid[s] && xf->ea_base[s] == in->base &&
+                    xf->ea_index[s] == in->index && xf->ea_scale[s] == in->scale) {
+                    return (Addr){.base = (s == 0 ? S5 : AD), .imm = in->disp};
+                }
+            }
+            int s = !xf->ea_valid[0] ? 0 : (!xf->ea_valid[1] ? 1 : (int)(xf->ea_next & 1u));
+            if (xf->ea_valid[0] && xf->ea_valid[1])
+                xf->ea_next ^= 1u;
+            int rd = (s == 0) ? S5 : AD;
+            add_reg(0, 0, 0, rd, in->base, in->index, in->scale);
+            if (rd == AD)
+                tr_ad_page = ~0ULL;
+            xf->ea_valid[s] = true;
+            xf->ea_base[s] = in->base;
+            xf->ea_index[s] = in->index;
+            xf->ea_scale[s] = in->scale;
+            return (Addr){.base = rd, .imm = in->disp};
+        }
+    }
+    xf->ea_valid[1] = false; // addr_prepare may overwrite AD
+    return addr_prepare(in, acc);
+}
+
+static inline bool x87_fcom_nzcv_dead(const Insn *list, int k, int end, const u8 *live_after) {
+    if (!live_after)
+        return false;
+    if (!(live_after[k] & F_NZCV))
+        return true;
+    // x86_decode tags all OP_X87 with in->reads = F_ARITH; scan forward past fault-free reg x87 ops
+    // (FWAIT/FNOP/FNSTSW AX/FLD/FXCH/FST/FSTP reg) to observe true post-x87 NZCV liveness (e.g. TEST AH / SAHF).
+    for (int j = k + 1; j < end; j++) {
+        const Insn *nj = &list[j];
+        if (nj->op == OP_X87 && nj->rm_reg) {
+            int esc = nj->sub, m = nj->opc, reg = (m >> 3) & 7;
+            if ((esc == 3 || esc == 7) && (reg == 5 || reg == 6)) // FCOMI* overwrites F_NZCV
+                return true;
+            if ((esc == 8) || (esc == 1 && m == 0xD0) || (esc == 7 && m == 0xE0) ||
+                (esc == 5 && (reg == 2 || reg == 3)) ||
+                (esc == 1 && (reg == 0 || reg == 1))) {
+                if (!(live_after[j] & F_NZCV))
+                    return true;
+                continue;
+            }
+        }
+        break;
+    }
+    return false;
+}
+
+static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve_nzcv) {
     if (in->rm_reg) {
         int esc = in->sub, m = in->opc, reg = (m >> 3) & 7, rm = m & 7;
         if (esc == 8 || (esc == 1 && m == 0xD0))
             return;
-        if (esc == 7 && m == 0xE0) { // FNSTSW AX
-            xf_sync_w8_w9(xf);
+        if (esc == 7 && m == 0xE0) { // FNSTSW AX (always reflect xf->cur_top directly)
             lsr_imm(0, S0, 8, 16);
-            ubfx(0, S1, 8, 0, 3);
-            bfi(0, S0, S1, 11, 3);
+            if (xf->cur_top == 0) {
+                bfi(0, S0, XZR, 11, 3);
+            } else {
+                movimm(S1, xf->cur_top);
+                bfi(0, S0, S1, 11, 3);
+            }
             gpr_write(0, 2, false, S0);
             return;
         }
@@ -2351,34 +2619,36 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
                 0x0000000000000000ULL,
             };
             u8 nt = (u8)((xf->cur_top + 7) & 7);
-            movimm(S0, kconsts[m - 0xE8]);
-            fmov_d_x(8 + nt, S0);
+            if (m == 0xEE) {
+                fmov_d_x(8 + xf->vreg_map[nt], XZR);
+            } else {
+                movimm(S0, kconsts[m - 0xE8]);
+                fmov_d_x(8 + xf->vreg_map[nt], S0);
+            }
             xf->cur_top = nt;
             xf->cur_tags |= (u8)(1u << nt);
             xf->cur_tag_known |= (u8)(1u << nt);
             xf->cur_valid |= (u8)(1u << nt);
             xf->cur_valid_known |= (u8)(1u << nt);
-            xf_sync_w8_w9(xf);
             return;
         }
         if (esc == 1 && reg == 0) { // FLD ST(i)
             int dsrc = xf_d(xf, rm);
             u8 nt = (u8)((xf->cur_top + 7) & 7);
-            fmov_d(8 + nt, dsrc);
+            fmov_d(8 + xf->vreg_map[nt], dsrc);
             xf->cur_top = nt;
             xf->cur_tags |= (u8)(1u << nt);
             xf->cur_tag_known |= (u8)(1u << nt);
             xf->cur_valid |= (u8)(1u << nt);
             xf->cur_valid_known |= (u8)(1u << nt);
-            xf_sync_w8_w9(xf);
             return;
         }
-        if (esc == 1 && reg == 1) { // FXCH ST(i) -> immediate register swap (0-cycle rename on Apple Silicon)
+        if (esc == 1 && reg == 1) { // FXCH ST(i) -> pure compile-time remap (0 ARM64 insns!)
             if (rm != 0) {
-                int d0 = xf_d(xf, 0), di = xf_d(xf, rm);
-                fmov_d(V_S0, d0);
-                fmov_d(d0, di);
-                fmov_d(di, V_S0);
+                u8 p0 = xf->cur_top, pi = (u8)((xf->cur_top + rm) & 7);
+                u8 tmp = xf->vreg_map[p0];
+                xf->vreg_map[p0] = xf->vreg_map[pi];
+                xf->vreg_map[pi] = tmp;
             }
             return;
         }
@@ -2392,15 +2662,16 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
         }
         if (esc == 1 && (m == 0xFA || m == 0xFC)) { // FSQRT / FRNDINT
             int d0 = xf_d(xf, 0);
-            if (m == 0xFA)
+            if (m == 0xFA) {
                 fsqrt_d(d0, d0);
-            else
+            } else {
+                xf->s2_valid = false;
                 emit_fcw_round_dispatch_reg(2, d0);
+            }
             return;
         }
         if (esc == 1 && (m == 0xF6 || m == 0xF7)) {
             xf->cur_top = (u8)((xf->cur_top + (m == 0xF7 ? 1 : 7)) & 7);
-            xf_sync_w8_w9(xf);
             return;
         }
         if (esc == 5 && reg == 0) { // FFREE ST(i)
@@ -2409,14 +2680,13 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
             xf->cur_tag_known |= (u8)(1u << p);
             xf->cur_valid &= (u8)~(1u << p);
             xf->cur_valid_known |= (u8)(1u << p);
-            xf_sync_w8_w9(xf);
             return;
         }
         if (esc == 5 && (reg == 2 || reg == 3)) { // FST / FSTP ST(i)
             int d0 = xf_d(xf, 0);
             if (rm != 0) {
                 u8 pi = (u8)((xf->cur_top + rm) & 7);
-                fmov_d(8 + pi, d0);
+                fmov_d(8 + xf->vreg_map[pi], d0);
                 xf->cur_tags |= (u8)(1u << pi);
                 xf->cur_tag_known |= (u8)(1u << pi);
                 xf->cur_valid |= (u8)(1u << pi);
@@ -2430,25 +2700,25 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
                 xf->cur_valid_known |= (u8)(1u << p0);
                 xf->cur_top = (u8)((p0 + 1) & 7);
             }
-            xf_sync_w8_w9(xf);
             return;
         }
         if (esc == 1 && m == 0xE4) { // FTST
             int d0 = xf_d(xf, 0);
             fmov_d_x(V_S1, XZR);
-            emit_fcom_body_regs(xf->cur_top, d0, V_S1, false);
+            xf->s2_valid = false;
+            emit_fcom_body_regs(xf->cur_top, d0, V_S1, false, preserve_nzcv);
             return;
         }
         if ((esc == 6 && m == 0xD9) || (esc == 2 && m == 0xE9)) { // FCOMPP / FUCOMPP
             int d0 = xf_d(xf, 0), d1 = xf_d(xf, 1);
-            emit_fcom_body_regs(xf->cur_top, d0, d1, false);
+            xf->s2_valid = false;
+            emit_fcom_body_regs(xf->cur_top, d0, d1, false, preserve_nzcv);
             u8 p0 = xf->cur_top, p1 = (u8)((p0 + 1) & 7);
             xf->cur_tags &= (u8)~((1u << p0) | (1u << p1));
             xf->cur_tag_known |= (u8)((1u << p0) | (1u << p1));
             xf->cur_valid &= (u8)~((1u << p0) | (1u << p1));
             xf->cur_valid_known |= (u8)((1u << p0) | (1u << p1));
             xf->cur_top = (u8)((p0 + 2) & 7);
-            xf_sync_w8_w9(xf);
             return;
         }
         if ((esc == 3 || esc == 7) && (reg == 5 || reg == 6)) { // FCOMI*
@@ -2471,13 +2741,13 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
                 xf->cur_valid &= (u8)~(1u << p0);
                 xf->cur_valid_known |= (u8)(1u << p0);
                 xf->cur_top = (u8)((p0 + 1) & 7);
-                xf_sync_w8_w9(xf);
             }
             return;
         }
         if ((esc == 0 && (reg == 2 || reg == 3)) || (esc == 5 && (reg == 4 || reg == 5))) { // FCOM*
             int d0 = xf_d(xf, 0), di = xf_d(xf, rm);
-            emit_fcom_body_regs(xf->cur_top, d0, di, false);
+            xf->s2_valid = false;
+            emit_fcom_body_regs(xf->cur_top, d0, di, false, preserve_nzcv);
             if (reg & 1) {
                 u8 p0 = xf->cur_top;
                 xf->cur_tags &= (u8)~(1u << p0);
@@ -2485,7 +2755,6 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
                 xf->cur_valid &= (u8)~(1u << p0);
                 xf->cur_valid_known |= (u8)(1u << p0);
                 xf->cur_top = (u8)((p0 + 1) & 7);
-                xf_sync_w8_w9(xf);
             }
             return;
         }
@@ -2517,7 +2786,6 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
             xf->cur_valid &= (u8)~(1u << p0);
             xf->cur_valid_known |= (u8)(1u << p0);
             xf->cur_top = (u8)((p0 + 1) & 7);
-            xf_sync_w8_w9(xf);
         }
         return;
     }
@@ -2526,9 +2794,9 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
 
     if ((in->sub == 1 || in->sub == 5) && reg == 0) { // FLD m32 / m64
         bool is32 = in->sub == 1;
-        Addr a = addr_prepare(in, is32 ? 4 : 8);
+        Addr a = x87_fold_addr(in, is32 ? 4 : 8, xf);
         u8 nt = (u8)((xf->cur_top + 7) & 7);
-        int dt = 8 + nt;
+        int dt = 8 + xf->vreg_map[nt];
         if (is32) {
             x87_vldst(2, true, V_S0, a);
             fcvt_d_s(dt, V_S0);
@@ -2540,29 +2808,27 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
         xf->cur_tag_known |= (u8)(1u << nt);
         xf->cur_valid |= (u8)(1u << nt);
         xf->cur_valid_known |= (u8)(1u << nt);
-        xf_sync_w8_w9(xf);
         return;
     }
     if ((in->sub == 3 || in->sub == 7) && reg == 0) { // FILD m32 / m16
         bool is16 = in->sub == 7;
-        Addr a = addr_prepare(in, is16 ? 2 : 4);
+        Addr a = x87_fold_addr(in, is16 ? 2 : 4, xf);
         ldst(1, is16 ? 2 : 4, S0, a);
         if (is16)
             sbfx(0, S0, S0, 0, 16);
         u8 nt = (u8)((xf->cur_top + 7) & 7);
-        scvtf_d_w(8 + nt, S0);
+        scvtf_d_w(8 + xf->vreg_map[nt], S0);
         xf->cur_top = nt;
         xf->cur_tags |= (u8)(1u << nt);
         xf->cur_tag_known |= (u8)(1u << nt);
         xf->cur_valid |= (u8)(1u << nt);
         xf->cur_valid_known |= (u8)(1u << nt);
-        xf_sync_w8_w9(xf);
         return;
     }
     if ((in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) { // FST / FSTP m64 / m32
         bool is32 = in->sub == 1;
-        Addr a = addr_prepare(in, is32 ? 4 : 8);
-        int d0 = 8 + xf->cur_top;
+        Addr a = x87_fold_addr(in, is32 ? 4 : 8, xf);
+        int d0 = xf_d(xf, 0);
         if (is32) {
             fcvt_s_d(V_S0, d0);
             x87_vldst(2, false, V_S0, a);
@@ -2576,14 +2842,13 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
             xf->cur_valid &= (u8)~(1u << p0);
             xf->cur_valid_known |= (u8)(1u << p0);
             xf->cur_top = (u8)((p0 + 1) & 7);
-            xf_sync_w8_w9(xf);
         }
         return;
     }
     if (in->sub == 4 || in->sub == 0 || in->sub == 2 || in->sub == 6) { // mem arith & cmp
         int km = in->sub == 4 ? 0 : in->sub == 0 ? 1 : in->sub == 2 ? 2 : 3;
         int acc = km == 0 ? 8 : km == 3 ? 2 : 4;
-        Addr a = addr_prepare(in, acc);
+        Addr a = x87_fold_addr(in, acc, xf);
         if (km == 0) {
             x87_vldst(3, true, V_S1, a);
         } else if (km == 1) {
@@ -2595,9 +2860,10 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
                 sbfx(0, S0, S0, 0, 16);
             scvtf_d_w(V_S1, S0);
         }
-        int d0 = 8 + xf->cur_top;
+        int d0 = xf_d(xf, 0);
         if (reg == 2 || reg == 3) {
-            emit_fcom_body_regs(xf->cur_top, d0, V_S1, false);
+            xf->s2_valid = false;
+            emit_fcom_body_regs(xf->cur_top, d0, V_S1, false, preserve_nzcv);
             if (reg == 3) {
                 u8 p0 = xf->cur_top;
                 xf->cur_tags &= (u8)~(1u << p0);
@@ -2605,7 +2871,6 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
                 xf->cur_valid &= (u8)~(1u << p0);
                 xf->cur_valid_known |= (u8)(1u << p0);
                 xf->cur_top = (u8)((p0 + 1) & 7);
-                xf_sync_w8_w9(xf);
             }
         } else {
             switch (reg) {
@@ -2620,12 +2885,16 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
         return;
     }
     if (in->sub == 1 && (reg == 5 || reg == 7)) { // FLDCW / FNSTCW
+        xf->ea_valid[1] = false;
         bool is_store = reg == 7;
         Addr a = addr_prepare(in, 2);
         if (is_store) {
             lsr_imm(0, S0, 9, 16);
             ldst(0, 2, S0, a);
         } else {
+            xf->s3_pg_valid = false;
+            xf->s2_valid = false;
+            xf->ea_valid[0] = false;
             SlowList sl = {.n = 0};
             ldst(1, 2, S0, a);
             lsr_imm(0, S1, 8, 16);
@@ -2655,6 +2924,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
         return;
     }
     if (in->sub == 5 && reg == 7) { // FNSTSW m16
+        xf->ea_valid[1] = false;
         Addr a = addr_prepare(in, 2);
         lsr_imm(0, S0, 8, 16);
         ubfx(0, S1, 8, 0, 3);
@@ -2663,11 +2933,14 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
         return;
     }
     // FIST / FISTP m16, m32, m64 (including _ftol2_sse DF /7!)
+    xf->s3_pg_valid = false;
+    xf->s2_valid = false;
+    xf->ea_valid[0] = xf->ea_valid[1] = false;
     bool is64 = in->sub == 7 && reg == 7;
     bool is16 = in->sub == 7 && (reg == 2 || reg == 3);
     bool is_pop = is64 || reg == 3;
     int sz = is64 ? 8 : (is16 ? 2 : 4);
-    int d0 = 8 + xf->cur_top;
+    int d0 = xf_d(xf, 0);
     SlowList sl = {.n = 0};
     fmov_x_d(S4, d0);
     ubfx(1, S1, S4, 52, 11);
@@ -2708,9 +2981,251 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf) {
     tr_ad_page = ~0ULL;
 }
 
-int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_target,
-                      const u8 *live_after, u16 *zext8, u16 *zext16,
-                      X87PcMapFn pcm_cb, void *pcm_ctx) {
+static void emit_x87_fold_guard(const X87FoldPlan *plan, SlowList *sl) {
+    // Check {FSW.ES==0, tags&mask==req_one, top==spec_top} in 1 cbz/cbnz (±1 MB range, 0 NZCV touch).
+    u32 care_w8 = (1u << 23) | 7u | ((u32)(plan->req_one | plan->req_zero) << 8);
+    u32 expect_w8 = (u32)plan->spec_top | ((u32)plan->req_one << 8);
+    emit_logic_imm32(0, S0, 8, care_w8);
+    if (expect_w8 != 0)
+        emit_logic_imm32(2, S0, S0, expect_w8);
+    add_cbz(sl, 1, 0, S0);
+
+    // Check {CR0.(TS|EM)==0 (w9[8]==1), req_valid bits set} in 1 cbz/cbnz (±1 MB range, 0 NZCV touch).
+    u32 need_w9 = (1u << 8) | (u32)plan->req_valid;
+    movimm(S1, need_w9);
+    logic_reg(0, 0, 1, S0, S1, 9);
+    add_cbz(sl, 1, 0, S0);
+}
+
+typedef struct {
+    u8 seg, base, index, scale, width;
+    bool no_base, no_index, addr16, addr32, writable;
+    i64 disp;
+} X87SafeMem;
+
+static bool x87_memop_classify(const Insn *in, bool *out_write, u8 *out_width) {
+    if (in->op == OP_X87) {
+        if (in->rm_reg) return false;
+        int reg = (in->opc >> 3) & 7;
+        if ((in->sub == 1 || in->sub == 5) && reg == 0) { // FLD m32 / m64
+            *out_write = false; *out_width = (in->sub == 1) ? 4 : 8; return true;
+        }
+        if ((in->sub == 3 || in->sub == 7) && reg == 0) { // FILD m32 / m16
+            *out_write = false; *out_width = (in->sub == 7) ? 2 : 4; return true;
+        }
+        if ((in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) { // FST / FSTP m64 / m32
+            *out_write = true; *out_width = (in->sub == 1) ? 4 : 8; return true;
+        }
+        if (in->sub == 4 || in->sub == 0 || in->sub == 2 || in->sub == 6) { // mem arith & cmp
+            *out_write = false;
+            *out_width = (in->sub == 4) ? 8 : (in->sub == 6 ? 2 : 4);
+            return true;
+        }
+        return false;
+    }
+    if (in->op == OP_MOV && in->memop && in->to_reg && !in->high_reg && !in->high_rm &&
+        in->sz <= 8 && !in->riprel) {
+        *out_write = false;
+        *out_width = (u8)in->sz;
+        return true;
+    }
+    return false;
+}
+
+static inline void x87_pg_cache_add(u32 pg, u32 *pgs, int *pg_n, int *pg_next) {
+    for (int i = 0; i < *pg_n; i++) {
+        if (pgs[i] == pg)
+            return;
+    }
+    int slot = *pg_n < 8 ? (*pg_n)++ : ((*pg_next)++ & 7);
+    pgs[slot] = pg;
+}
+
+static inline bool x87_safe_mem_hit(const Insn *in, bool is_write, u8 width,
+                                    const X87SafeMem *sm, int sm_n,
+                                    const u32 *pgs, int pg_n,
+                                    const u32 *pgs_rw, int pg_rw_n) {
+    if (tr_compat && !in->addr16 && !in->riprel && in->seg == 0 &&
+        in->no_base && in->no_index) {
+        u32 va = (u32)in->disp;
+        if ((va & 0xfffU) + width <= 0x1000U) {
+            u32 pg = va & ~0xfffU;
+            const u32 *arr = is_write ? pgs_rw : pgs;
+            int n = is_write ? pg_rw_n : pg_n;
+            for (int i = 0; i < n; i++) {
+                if (arr[i] == pg)
+                    return true;
+            }
+        }
+    }
+    for (int i = 0; i < sm_n; i++) {
+        const X87SafeMem *e = &sm[i];
+        if (e->seg == in->seg && e->addr16 == in->addr16 && e->addr32 == in->addr32 &&
+            e->no_base == in->no_base && e->no_index == in->no_index &&
+            (in->no_base || e->base == in->base) &&
+            (in->no_index || (e->index == in->index && e->scale == in->scale)) &&
+            e->disp == in->disp && width <= e->width && (!is_write || e->writable)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline void x87_safe_mem_add(const Insn *in, bool is_write, u8 width,
+                                    X87SafeMem *sm, int *sm_n, int *sm_next,
+                                    u32 *pgs, int *pg_n, int *pg_next,
+                                    u32 *pgs_rw, int *pg_rw_n, int *pg_rw_next) {
+    if (tr_compat && !in->addr16 && !in->riprel && in->seg == 0 &&
+        in->no_base && in->no_index) {
+        u32 va = (u32)in->disp;
+        if ((va & 0xfffU) + width <= 0x1000U) {
+            u32 pg = va & ~0xfffU;
+            x87_pg_cache_add(pg, pgs, pg_n, pg_next);
+            if (is_write)
+                x87_pg_cache_add(pg, pgs_rw, pg_rw_n, pg_rw_next);
+        }
+    }
+    for (int i = 0; i < *sm_n; i++) {
+        X87SafeMem *e = &sm[i];
+        if (e->seg == in->seg && e->addr16 == in->addr16 && e->addr32 == in->addr32 &&
+            e->no_base == in->no_base && e->no_index == in->no_index &&
+            (in->no_base || e->base == in->base) &&
+            (in->no_index || (e->index == in->index && e->scale == in->scale)) &&
+            e->disp == in->disp) {
+            if (is_write) e->writable = true;
+            if (width > e->width) e->width = width;
+            return;
+        }
+    }
+    int slot = *sm_n < 64 ? (*sm_n)++ : ((*sm_next)++ & 63);
+    sm[slot] = (X87SafeMem){
+        .seg = in->seg, .base = in->base, .index = in->index, .scale = in->scale, .width = width,
+        .no_base = in->no_base, .no_index = in->no_index, .addr16 = in->addr16, .addr32 = in->addr32,
+        .writable = is_write, .disp = in->disp,
+    };
+}
+
+static u16 int_written_gpr_mask(const Insn *in) {
+    switch (in->op) {
+        case OP_NOP: case OP_CLC: case OP_STC: case OP_CMC: case OP_CLD: case OP_STD:
+            return 0;
+        case OP_ALU:
+            if (in->sub == ALU_CMP || in->sub == ALU_TEST)
+                return 0;
+            /* fallthrough */
+        case OP_MOV: case OP_MOVZX: case OP_MOVSX: case OP_LEA:
+        case OP_CMOV: case OP_SETCC: case OP_BSF: case OP_BSR: case OP_MOVBE: {
+            if (!in->to_reg && !in->rm_reg) return 0;
+            int r = in->to_reg ? in->reg : in->rm;
+            bool hi = in->to_reg ? in->high_reg : in->high_rm;
+            u16 m = (u16)(1u << (r & 15));
+            if (hi && in->sz == 1 && r >= 4 && r < 8)
+                m |= (u16)(1u << (r - 4));
+            return m;
+        }
+        case OP_INCDEC: case OP_NEG: case OP_NOT: case OP_SHIFT: {
+            if (!in->rm_reg) return 0;
+            u16 m = (u16)(1u << (in->rm & 15));
+            if (in->high_rm && in->sz == 1 && in->rm >= 4 && in->rm < 8)
+                m |= (u16)(1u << (in->rm - 4));
+            return m;
+        }
+        case OP_PUSH:
+            return (u16)(1u << 4);
+        case OP_POP:
+            return (u16)((1u << 4) | (in->rm_reg ? (1u << (in->rm & 15)) : 0));
+        default:
+            return 0xFFFFu;
+    }
+}
+
+static void emit_x87_fold_fast_span(const Insn *list, int idx, int end, const u8 *live_after,
+                                    u16 *zext8, u16 *zext16, X87PcMapFn pcm_cb, void *pcm_ctx,
+                                    const X87FoldPlan *plan) {
+    X87FoldState xf = {
+        .cur_top = plan->spec_top,
+        .committed_top = plan->spec_top,
+        .cur_tags = plan->req_one,
+        .cur_tag_known = (u8)(plan->req_one | plan->req_zero),
+        .committed_tags = plan->req_one,
+        .committed_tag_known = (u8)(plan->req_one | plan->req_zero),
+        .cur_valid = plan->req_valid,
+        .cur_valid_known = plan->req_valid,
+        .committed_valid = plan->req_valid,
+        .committed_valid_known = plan->req_valid,
+    };
+    for (int p = 0; p < 8; p++)
+        xf.vreg_map[p] = (u8)p;
+    if (zext8) *zext8 = 0;
+    if (zext16) *zext16 = 0;
+
+    X87SafeMem sm[64];
+    u32 pgs[8], pgs_rw[8];
+    int sm_n = 0, sm_next = 0, pg_n = 0, pg_next = 0, pg_rw_n = 0, pg_rw_next = 0;
+
+    for (int k = idx; k < end; k++) {
+        bool cls_write = false;
+        u8 cls_width = 0;
+        bool has_cls = x87_memop_classify(&list[k], &cls_write, &cls_width);
+        bool skip_trap_sync = has_cls && x87_safe_mem_hit(&list[k], cls_write, cls_width, sm, sm_n, pgs, pg_n, pgs_rw, pg_rw_n);
+
+        // Materialize pending register/w8/w9 state only before possibly-faulting memory accesses;
+        // repeated identical-EA/const-page memory accesses already survived #PF earlier in this span.
+        if (k > idx && x87_fold_insn_may_trap(&list[k]) && !skip_trap_sync) {
+            xf_sync_regs(&xf);
+            xf_sync_w8_w9(&xf);
+            if (pcm_cb)
+                pcm_cb(pcm_ctx, list[k].rip);
+        }
+        if (has_cls)
+            x87_safe_mem_add(&list[k], cls_write, cls_width, sm, &sm_n, &sm_next, pgs, &pg_n, &pg_next, pgs_rw, &pg_rw_n, &pg_rw_next);
+
+        if (list[k].op == OP_X87) {
+            emit_x87_folded_insn(&list[k], &xf, !x87_fcom_nzcv_dead(list, k, end, live_after));
+        } else {
+            const Insn *ii = &list[k];
+            bool simple_mov = ii->op == OP_MOV && ii->sz == 4 && !ii->high_reg && !ii->high_rm &&
+                              (ii->rm_reg || ii->no_index) && ii->seg == 0 && !ii->addr16 && !ii->riprel &&
+                              !(ii->no_base && ii->no_index);
+            emit_int(ii, live_after[k]);
+            if (zext8) *zext8 = 0;
+            if (zext16) *zext16 = 0;
+            u16 wmask = int_written_gpr_mask(ii);
+            if (!simple_mov) {
+                xf.s3_pg_valid = false;
+                xf.s2_valid = false;
+                xf.ea_valid[0] = false;
+                xf.ea_valid[1] = false;
+            } else {
+                if (xf.s2_valid && (wmask & (1u << xf.s2_base)))
+                    xf.s2_valid = false;
+                for (int s = 0; s < 2; s++) {
+                    if (xf.ea_valid[s] && (wmask & ((1u << xf.ea_base[s]) | (1u << xf.ea_index[s]))))
+                        xf.ea_valid[s] = false;
+                }
+            }
+            if (wmask) {
+                for (int i = 0; i < sm_n; ) {
+                    bool hit_g = (!sm[i].no_base && (wmask & (1u << sm[i].base))) ||
+                                 (!sm[i].no_index && (wmask & (1u << sm[i].index)));
+                    if (hit_g)
+                        sm[i] = sm[--sm_n];
+                    else
+                        i++;
+                }
+            }
+        }
+    }
+    xf_sync_regs(&xf);
+    xf_sync_w8_w9(&xf);
+}
+
+int emit_x87_try_fold_ex(const Insn *list, int idx, int count, const bool *is_target,
+                         const u8 *live_after, u16 *zext8, u16 *zext16,
+                         X87PcMapFn pcm_cb, void *pcm_ctx,
+                         int max_lookahead, X87FoldColdBail *cold_bail) {
+    if (cold_bail)
+        memset(cold_bail, 0, sizeof(*cold_bail));
     if (!tr_x87_resident || tr_single_step || idx >= count || list[idx].op != OP_X87)
         return 0;
     {
@@ -2726,72 +3241,50 @@ int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_targe
         }
     }
     X87FoldPlan plan;
-    if (!build_x87_fold_plan(list, idx, count, is_target, &plan))
+    if (!build_x87_fold_plan(list, idx, count, is_target, max_lookahead, &plan))
         return 0;
+    sse_mmx_cache_reset();
 
-    // 1. Entry guard (branches to cold fallback tail without touching ARM64 NZCV).
-    // Note: translate.c already recorded PcMap for list[idx] right before calling emit_x87_try_fold.
+    // 1. Entry guard (branches to caller-patched pend[] or cold fallback tail without touching ARM64 NZCV).
     SlowList to_cold = {.n = 0};
-    ubfx(0, S0, 8, 0, 3);
-    if (plan.spec_top == 0) {
-        add_cbz(&to_cold, 1, 0, S0); // cbnz wS0, cold
-    } else {
-        movimm(S1, plan.spec_top);
-        logic_reg(0, 2, 0, S0, S0, S1);
-        add_cbz(&to_cold, 1, 0, S0);
-    }
-    u32 care_w8 = (1u << 23) | ((u32)(plan.req_one | plan.req_zero) << 8);
-    u32 expect_w8 = (u32)plan.req_one << 8;
-    movimm(S0, care_w8);
-    logic_reg(0, 0, 0, S0, 8, S0);
-    if (expect_w8 == 0) {
-        add_cbz(&to_cold, 1, 0, S0);
-    } else {
-        movimm(S1, expect_w8);
-        logic_reg(0, 2, 0, S0, S0, S1);
-        add_cbz(&to_cold, 1, 0, S0);
-    }
-    if (plan.req_valid == 0) {
-        add_tbz(&to_cold, 0, 9, 8);
-    } else {
-        u32 need_w9 = (1u << 8) | (u32)plan.req_valid;
-        movimm(S0, need_w9);
-        logic_reg(0, 0, 0, S0, 9, S0);
-        movimm(S1, need_w9);
-        logic_reg(0, 2, 0, S0, S0, S1);
-        add_cbz(&to_cold, 1, 0, S0);
-    }
+    emit_x87_fold_guard(&plan, &to_cold);
 
-    // 2. Fast folded body [idx .. plan.end) — w8/w9/d8..d15 remain IRQ-exact at every PcMap boundary.
-    X87FoldState xf = {
-        .cur_top = plan.spec_top,
-        .committed_top = plan.spec_top,
-        .cur_tags = plan.req_one,
-        .cur_tag_known = (u8)(plan.req_one | plan.req_zero),
-        .committed_tags = plan.req_one,
-        .committed_tag_known = (u8)(plan.req_one | plan.req_zero),
-        .cur_valid = plan.req_valid,
-        .cur_valid_known = plan.req_valid,
-        .committed_valid = plan.req_valid,
-        .committed_valid_known = plan.req_valid,
-    };
-
-    for (int k = idx; k < plan.end; k++) {
-        if (k > idx && pcm_cb)
-            pcm_cb(pcm_ctx, list[k].rip);
-        if (list[k].op == OP_X87) {
-            emit_x87_folded_insn(&list[k], &xf);
-        } else {
-            emit_int(&list[k], live_after[k]);
-            if (zext8) *zext8 = 0;
-            if (zext16) *zext16 = 0;
+    // 2. Fast folded body [idx .. plan.end) with deferred FXCH & w8/w9 across non-trapping ops.
+    emit_x87_fold_fast_span(list, idx, plan.end, live_after, zext8, zext16, pcm_cb, pcm_ctx, &plan);
+    if (cold_bail) {
+        cold_bail->end = plan.end;
+        cold_bail->guard_cnt = (u8)to_cold.n;
+        for (int i = 0; i < to_cold.n && i < 3; i++) {
+            cold_bail->guard_is_tbz[i] = to_cold.is_tbz[i];
+            cold_bail->guard_sites[i] = to_cold.p[i];
         }
+        tr_ad_page = ~0ULL;
+        if (zext8) *zext8 = 0;
+        if (zext16) *zext16 = 0;
+        return plan.end - idx;
     }
-    xf_sync_w8_w9(&xf);
+
     u32 *merge_b = tr_cc;
     b_rel(0);
 
-    // 3. Cold dynamic resident tail [idx .. plan.end).
+    // Optional TOP == 7 / TOP == 6 alternate fast entry for compact Tier-1 blocks returning/reading ST(0).
+    u32 *merge_b2 = NULL;
+    X87FoldPlan alt_plan;
+    u8 alt_top = plan.spec_top == 0 ? 7 : 6;
+    if ((plan.spec_top == 0 || plan.spec_top == 7) && plan.x87_count <= 20 &&
+        build_x87_fold_plan_at_top(list, idx, plan.end, alt_top, plan.x87_count, &alt_plan)) {
+        patch_slow(&to_cold);
+        tr_ad_page = ~0ULL;
+        if (pcm_cb)
+            pcm_cb(pcm_ctx, list[idx].rip);
+        to_cold.n = 0;
+        emit_x87_fold_guard(&alt_plan, &to_cold);
+        emit_x87_fold_fast_span(list, idx, plan.end, live_after, zext8, zext16, pcm_cb, pcm_ctx, &alt_plan);
+        merge_b2 = tr_cc;
+        b_rel(0);
+    }
+
+    // 3. EL0 fast dynamic-top fallback tail [idx .. plan.end) (0 SVC_X87 traps on arbitrary TOP).
     patch_slow(&to_cold);
     tr_ad_page = ~0ULL;
     if (zext8) *zext8 = 0;
@@ -2810,10 +3303,18 @@ int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_targe
     }
 
     patch_b(merge_b);
+    if (merge_b2)
+        patch_b(merge_b2);
     tr_ad_page = ~0ULL;
     if (zext8) *zext8 = 0;
     if (zext16) *zext16 = 0;
     return plan.end - idx;
+}
+
+int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_target,
+                      const u8 *live_after, u16 *zext8, u16 *zext16,
+                      X87PcMapFn pcm_cb, void *pcm_ctx) {
+    return emit_x87_try_fold_ex(list, idx, count, is_target, live_after, zext8, zext16, pcm_cb, pcm_ctx, 384, NULL);
 }
 
 bool tr_fx_inline_available(void) {

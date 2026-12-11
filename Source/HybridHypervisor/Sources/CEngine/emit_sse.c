@@ -1120,15 +1120,11 @@ static _Thread_local bool sse_mmx_entered = false;
 static _Thread_local bool sse_mmx_res_mode = false;
 static _Thread_local u8 sse_mmx_exp_written = 0;
 static _Thread_local u8 sse_mmx_reg_valid = 0;
-static _Thread_local u64 sse_mmx_next_rip = 0;
-static _Thread_local const u32 *sse_mmx_next_cc = NULL;
 
 static inline void sse_mmx_seq_break(void) {
     sse_mmx_entered = false;
     sse_mmx_exp_written = 0;
     sse_mmx_reg_valid = 0;
-    sse_mmx_next_rip = 0;
-    sse_mmx_next_cc = NULL;
 }
 
 void sse_mmx_cache_reset(void) {
@@ -1189,13 +1185,9 @@ static void mmx_res_ensure_flushed(void) {
 }
 
 static void mmx_res_ensure_entered_post(void) {
-    ubfx(0, S0, 8, 0, 16);
-    logic_imm(0, 2, S0, S0, 0xFF00);
-    u32 *skip_w8 = tr_cc;
-    cbz(0, 0, S0, 0);
+    // Only called when !entered_here (after flush + memop succeeded); branchless 2-insn commit is faster than test+cbz.
     movimm(S1, 0xFF00);
     bfi(0, 8, S1, 0, 16);
-    patch_cb(skip_w8, tr_cc);
 }
 
 static void mmx_res_prepare_reg_only(void) {
@@ -1247,6 +1239,16 @@ static void mmx_res_store_v(int v, int mm, bool allow_vcache, bool track_exp) {
     }
 }
 
+// Returns 1 if (reg == rm) always produces all-zero, 2 if all-ones, 0 otherwise.
+static inline int sse_same_reg_const(int opc) {
+    if (opc == 0xEF || opc == 0xDF || opc == 0x55 || opc == 0x57 ||
+        (opc >= 0xF8 && opc <= 0xFB) || (opc >= 0x64 && opc <= 0x66))
+        return 1;
+    if (opc >= 0x74 && opc <= 0x76)
+        return 2;
+    return 0;
+}
+
 static void emit_sse_core(const Insn *in, int live);
 static void emit_mmx(const Insn *in, int live) {
     enum { A = 28, B = 29 }; // the operations use v24-v27 and V_MEM
@@ -1289,8 +1291,9 @@ static void emit_mmx(const Insn *in, int live) {
     }
 
     if (tr_x87_resident) {
-        bool seq_ok = sse_mmx_reset_wired && sse_mmx_entered && sse_mmx_res_mode &&
-                      (tr_cc == sse_mmx_next_cc) && (in->rip == sse_mmx_next_rip);
+        // Keep sse_mmx_entered, fp_exp tracking, and d16..d23 read cache warm across interleaved
+        // integer ALU/addr/mov/branch-fallthrough instructions; cleared at targets/calls/x87/SSE/EMMS.
+        bool seq_ok = sse_mmx_reset_wired && sse_mmx_entered && sse_mmx_res_mode;
         if (!seq_ok) {
             sse_mmx_entered = false;
             sse_mmx_exp_written = 0;
@@ -1333,9 +1336,12 @@ static void emit_mmx(const Insn *in, int live) {
             case 0x6F: {
                 int dst_v = allow_vcache ? 16 + dm : A;
                 if (in->rm_reg) {
-                    int src_v = allow_vcache ? 16 + sm : A;
-                    mmx_res_load_v(src_v, sm, allow_vcache, false);
-                    mmx_res_store_v(src_v, dm, allow_vcache, track_exp);
+                    if (dm != sm || !(allow_vcache && (sse_mmx_reg_valid & (1u << dm)) &&
+                                      (!track_exp || (sse_mmx_exp_written & (1u << dm))))) {
+                        int src_v = allow_vcache ? 16 + sm : A;
+                        mmx_res_load_v(src_v, sm, allow_vcache, false);
+                        mmx_res_store_v(src_v, dm, allow_vcache, track_exp);
+                    }
                 } else {
                     vldst(3, true, dst_v, addr_prepare(in, 8));
                     mmx_res_store_v(dst_v, dm, allow_vcache, track_exp);
@@ -1347,9 +1353,12 @@ static void emit_mmx(const Insn *in, int live) {
             case 0xE7:
             case 0x7F: {
                 if (in->rm_reg) {
-                    int src_v = allow_vcache ? 16 + dm : A;
-                    mmx_res_load_v(src_v, dm, allow_vcache, false);
-                    mmx_res_store_v(src_v, sm, allow_vcache, track_exp);
+                    if (dm != sm || !(allow_vcache && (sse_mmx_reg_valid & (1u << dm)) &&
+                                      (!track_exp || (sse_mmx_exp_written & (1u << dm))))) {
+                        int src_v = allow_vcache ? 16 + dm : A;
+                        mmx_res_load_v(src_v, dm, allow_vcache, false);
+                        mmx_res_store_v(src_v, sm, allow_vcache, track_exp);
+                    }
                 } else {
                     Addr a = addr_prepare(in, 8);
                     int src_v = allow_vcache ? 16 + dm : A;
@@ -1425,31 +1434,37 @@ static void emit_mmx(const Insn *in, int live) {
                     emit_sse_core(&t, live);
                     mmx_res_store_v(A, write, allow_vcache, track_exp);
                 } else {
-                    int b_reg;
-                    if (in->rm_reg) {
-                        if (is_var_shift) {
-                            mmx_res_load_v(B, sm, allow_vcache, true);
-                            b_reg = B;
-                        } else if (allow_vcache) {
-                            b_reg = 16 + sm;
-                            mmx_res_load_v(b_reg, sm, true, false);
+                    int ckind = (in->rm_reg && dm == sm) ? sse_same_reg_const(opc) : 0;
+                    int a_reg = allow_vcache ? 16 + dm : A;
+                    if (ckind != 0) {
+                        E((ckind == 1 ? 0x0F00E400u : 0x0F07E7E0u) | (u32)a_reg); // movi vd.8b, #0 / #0xff
+                        mmx_res_store_v(a_reg, write, allow_vcache, track_exp);
+                    } else {
+                        int b_reg;
+                        if (in->rm_reg) {
+                            if (is_var_shift) {
+                                mmx_res_load_v(B, sm, allow_vcache, true);
+                                b_reg = B;
+                            } else if (allow_vcache) {
+                                b_reg = 16 + sm;
+                                mmx_res_load_v(b_reg, sm, true, false);
+                            } else {
+                                mmx_res_load_v(B, sm, false, false);
+                                b_reg = B;
+                            }
                         } else {
-                            mmx_res_load_v(B, sm, false, false);
+                            vldst(3, true, B, addr_prepare(in, 8));
                             b_reg = B;
                         }
-                    } else {
-                        vldst(3, true, B, addr_prepare(in, 8));
-                        b_reg = B;
+                        mmx_res_load_v(a_reg, dm, allow_vcache, false);
+                        t.reg = (u8)a_reg;
+                        t.rm = (u8)b_reg;
+                        t.rm_reg = true;
+                        if (opc == 0x70)
+                            t.pfx = 0xF2;
+                        emit_sse_core(&t, live);
+                        mmx_res_store_v(a_reg, write, allow_vcache, track_exp);
                     }
-                    int a_reg = allow_vcache ? 16 + dm : A;
-                    mmx_res_load_v(a_reg, dm, allow_vcache, false);
-                    t.reg = (u8)a_reg;
-                    t.rm = (u8)b_reg;
-                    t.rm_reg = true;
-                    if (opc == 0x70)
-                        t.pfx = 0xF2;
-                    emit_sse_core(&t, live);
-                    mmx_res_store_v(a_reg, write, allow_vcache, track_exp);
                 }
                 if (!entered_here)
                     mmx_res_ensure_entered_post();
@@ -1460,8 +1475,6 @@ static void emit_mmx(const Insn *in, int live) {
         if (sse_mmx_reset_wired) {
             sse_mmx_entered = true;
             sse_mmx_res_mode = true;
-            sse_mmx_next_rip = in->next;
-            sse_mmx_next_cc = tr_cc;
         }
         return;
     }
@@ -1584,6 +1597,14 @@ static void emit_sse_core(const Insn *in, int live) {
     if (intop && pfx != 0x66 && !(opc == 0x6F || opc == 0x70 || opc == 0xD6 || opc == 0xF0)) {
         bad(in, "unsupported prefix on an integer SSE opcode");
         return;
+    }
+    if (in->op == OP_SSE && in->sub == 0 && in->rm_reg && d == in->rm &&
+        (intop || ((opc == 0x55 || opc == 0x57) && (pfx == 0 || pfx == 0x66)))) {
+        int ckind = sse_same_reg_const(opc);
+        if (ckind != 0) {
+            E((ckind == 1 ? 0x6F00E400u : 0x4F07E7E0u) | (u32)d); // movi vd.2d, #0 / vd.16b, #0xff
+            return;
+        }
     }
     switch (opc) {
         case 0x10:

@@ -2583,8 +2583,9 @@ static void emit_popf(const Insn *in) {
     *done |= (u32)(tr_cc - done) & 0x3ffffffu;
 }
 
-// EL0 fast path for CPL=0 32-bit ES/DS/FS/GS loads: validates live GDT entry directly
-// without touching NZCV or mutating ESP until checks pass, preserving SwapContext GDT edits.
+// EL0 fast path for 32-bit ES/DS/FS/GS loads:
+// - At CPL=0: validates live GDT entries and handles null FS/GS inline without touching NZCV/ESP before fault checks.
+// - At CPL=3: handles null FS/GS inline; non-null selectors trap to EL1 because User View unmaps U=0 supervisor GDT pages.
 void emit_mov_seg_el0(const Insn *in) {
     int sr = in->sub;
     if (!in->pop_seg && in->to_reg) {
@@ -2605,27 +2606,56 @@ void emit_mov_seg_el0(const Insn *in) {
         ldst(1, 2, S1, addr_prepare(in, 2));
     }
 
-    if (!tr_compat || tr_single_step || tr_cpl != 0 ||
-        (sr != 0 && sr != 3 && sr != 4 && sr != 5)) {
+    bool compat_ok = tr_compat && !tr_single_step && (sr == 0 || sr == 3 || sr == 4 || sr == 5);
+    if (!compat_ok || (tr_cpl != 0 && !(tr_cpl == 3 && sr >= 4))) {
         movimm(S0, (u64)sr | (in->pop_seg ? ((u64)in->sz << 8) : 0ULL));
         svc(SVC_MOV_SEG_WRITE);
         return;
     }
 
     ubfx(0, S1, S1, 0, 16);
+    u32 bit = 1u << (u32)sr;
+    if (tr_cpl == 3) {
+        // User View (CPL=3): only null FS/GS (TI=0, idx=0) can execute without reading U=0 GDT.
+        lsr_imm(0, S0, S1, 2);
+        u32 *not_null = tr_cc;
+        cbz(1, 0, S0, 0); // cbnz wS0, slow
+        ldst(1, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
+        movimm(S4, ~((u64)bit | ((u64)bit << 8)));
+        logic_reg(0, 0, 0, S0, S0, S4);
+        ldst(0, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
+        ldst(0, 2, S1, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_sel) + (i64)sr * 2});
+        mov_reg(1, sr == 4 ? R_FS : R_GS, XZR);
+        if (in->pop_seg)
+            add_imm(0, 0, 0, 4, 4, (u32)in->sz);
+        u32 *done = tr_cc;
+        b_rel(0);
+        *not_null |= ((u32)(tr_cc - not_null) & 0x7ffffu) << 5;
+        movimm(S0, (u64)sr | (in->pop_seg ? ((u64)in->sz << 8) : 0ULL));
+        svc(SVC_MOV_SEG_WRITE);
+        *done |= (u32)(tr_cc - done) & 0x3ffffffu;
+        return;
+    }
+
     u32 *slow_sites[6];
     u8 slow_kind[6];
     int nslow = 0;
 
-    // Non-null GDT selector only; LDT/null/out-of-bounds take SVC_MOV_SEG_WRITE.
+    // CPL=0: LDT selectors go to monitor; FS/GS null selectors (TI=0, idx=0) run inline; DS/ES null go to monitor.
     slow_sites[nslow] = tr_cc;
     slow_kind[nslow++] = 1;
     tbz(1, S1, 2, 0); // tbnz wS1, #2 (LDT)
 
     lsr_imm(0, S0, S1, 3);
-    slow_sites[nslow] = tr_cc;
-    slow_kind[nslow++] = 0;
-    cbz(0, 0, S0, 0); // cbz wS0 (null selector)
+    u32 *null_fast = NULL;
+    if (sr >= 4) {
+        null_fast = tr_cc;
+        cbz(0, 0, S0, 0); // cbz wS0 (null FS/GS fast path)
+    } else {
+        slow_sites[nslow] = tr_cc;
+        slow_kind[nslow++] = 0;
+        cbz(0, 0, S0, 0); // cbz wS0 (null DS/ES -> slow)
+    }
 
     lsl_imm(0, S0, S0, 3);
     add_imm(0, 0, 0, S3, S0, 7);
@@ -2648,7 +2678,7 @@ void emit_mov_seg_el0(const Insn *in) {
     slow_kind[nslow++] = 0;
     cbz(1, 0, S3, 0);
 
-    // Require DPL == 3 (valid for all RPL) or DPL == 0 && RPL == 0 (CPL=0 kernel seg such as FS=0x30).
+    // CPL=0 allows DPL == 3 (all RPL) or DPL == 0 && RPL == 0 (kernel seg such as FS=0x30).
     ubfx(0, S3, S0, 5, 2);
     movimm(S4, 3);
     logic_reg(0, 2, 0, S4, S3, S4);
@@ -2673,7 +2703,6 @@ void emit_mov_seg_el0(const Insn *in) {
     }
 
     // Update seg_bad, seg_sel[sr], FS/GS hidden base, and optional pop stack advance.
-    u32 bit = 1u << (u32)sr;
     ldst(1, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
     movimm(S4, ~((u64)bit | ((u64)bit << 8)));
     logic_reg(0, 0, 0, S0, S0, S4);
@@ -2696,11 +2725,28 @@ void emit_mov_seg_el0(const Insn *in) {
     u32 *done = tr_cc;
     b_rel(0);
 
+    u32 *null_done = NULL;
+    if (null_fast) {
+        *null_fast |= ((u32)(tr_cc - null_fast) & 0x7ffffu) << 5;
+        ldst(1, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
+        movimm(S4, ~((u64)bit | ((u64)bit << 8)));
+        logic_reg(0, 0, 0, S0, S0, S4);
+        ldst(0, 4, S0, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_bad)});
+        ldst(0, 2, S1, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_sel) + (i64)sr * 2});
+        mov_reg(1, sr == 4 ? R_FS : R_GS, XZR);
+        if (in->pop_seg)
+            add_imm(0, 0, 0, 4, 4, (u32)in->sz);
+        null_done = tr_cc;
+        b_rel(0);
+    }
+
     u32 *slow = tr_cc;
     patch_cond_branches(slow_sites, slow_kind, nslow, slow);
     movimm(S0, (u64)sr | (in->pop_seg ? ((u64)in->sz << 8) : 0ULL));
     svc(SVC_MOV_SEG_WRITE);
     *done |= (u32)(tr_cc - done) & 0x3ffffffu;
+    if (null_done)
+        *null_done |= (u32)(tr_cc - null_done) & 0x3ffffffu;
 }
 
 void emit_int(const Insn *in, int live) {

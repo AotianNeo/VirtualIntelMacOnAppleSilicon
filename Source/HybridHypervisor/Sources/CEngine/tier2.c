@@ -20,18 +20,32 @@
 #include "tr_internal.h"
 
 extern void sse_mmx_cache_reset(void);
+void tr_t2_set_snapshot_cal(u64 cal_va, const u8 *cal_bytes, u32 cal_len);
+void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
+                         u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
+                         u64 frame1, bool frame1_prev, u16 min_off, u16 span_bytes,
+                         u64 cal_va, u16 cal_len, u64 cal_frame,
+                         u32 key, u8 cpl, bool compat, u64 epoch);
+bool tr_t2_publish_ex(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip, u64 pcm_base_rip,
+                      u32 key, u8 cpl, bool compat, u32 patch_word, u64 frame0, u64 frame1, bool frame1_prev,
+                      u16 snap_off, u16 snap_len, const u8 *snap_bytes,
+                      u64 cal_va, u16 cal_len, const u8 *cal_bytes,
+                      const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
+                      const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt);
 
 #define T2_MAX_LOOPS_PER_BUCKET 65536U
 #define T2_BUCKETS 5U // 0..3: p0 ring slots 0..3, 4: p1 private
-#define T2_MAX_BODY_INSNS 256
+#define T2_MAX_BODY_INSNS 384
 #define T2_MAX_UNROLL_INSNS 384
 #define T2_MAX_INLINE_INSNS 24
 #define T2_MAX_INLINE_CALLS 2
 #define T2_MAX_CODE_WORDS 12288
 #define T2_MAX_PCMAP 1536
-#define T2_MAX_PEND 256
+#define T2_MAX_PEND 384
 #define T2_MAX_FWD 512
 #define T2_MAX_BAIL 16
+#define T2_MAX_INNER_LOOPS 4
+#define T2_MAX_INNER_LEN 80
 #define T2_WINDOW_MS 2000ULL
 #define T2_OLD_WINDOW_MS 400ULL
 #define T2_POLL_US 15000U
@@ -51,11 +65,17 @@ typedef struct {
     u64 entry_rip;
     u64 head_rip;
     u64 frame0;
+    u64 frame1;
+    bool frame1_prev;
+    u64 cal_va;
+    u64 cal_frame;
+    u16 cal_len;
     u64 epoch;
     u16 min_off;
     u16 span_bytes;
     u8 cpl;
     bool compat;
+    bool x87_resident;
     u8 state;
     u8 attempts;
     u32 hits;
@@ -72,7 +92,8 @@ typedef struct {
     u8 dirty_xreg[T2_MAX_YMM_SLOTS];
 } T2Pend;
 
-static void t2_add_pend(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, int form, bool has_t2_dirty) {
+static void t2_add_pend_ex(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, int form, bool has_t2_dirty,
+                           bool force_direct) {
     if (*pend_cnt >= T2_MAX_PEND)
         return;
     T2Pend *p = &pend[(*pend_cnt)++];
@@ -80,7 +101,11 @@ static void t2_add_pend(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, int 
     p->target = target;
     p->form = form;
     p->dirty_cnt = (u8)ext_ymm_cache_snapshot_dirty(p->dirty_vreg, p->dirty_xreg);
-    p->kind = (p->dirty_cnt || has_t2_dirty || form == 1) ? SVC_DIRECT : SVC_JCC;
+    p->kind = (force_direct || p->dirty_cnt || has_t2_dirty || form == 1) ? SVC_DIRECT : SVC_JCC;
+}
+
+static inline void t2_add_pend(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, int form, bool has_t2_dirty) {
+    t2_add_pend_ex(pend, pend_cnt, site, target, form, has_t2_dirty, false);
 }
 
 typedef struct {
@@ -142,6 +167,7 @@ static u64 t2_stat_acyclic;
 static u64 t2_stat_inlined_calls;
 static u64 t2_stat_cold_exits;
 static u64 t2_stat_pair64_fused;
+static u64 t2_stat_x87_loops;
 
 static inline u64 t2_now_ms(void) {
     u64 t = mach_absolute_time();
@@ -269,24 +295,8 @@ u16 t2_ablation_flags(void) {
 }
 
 // ---- Tier-2 instruction classification & safety checks ----
-static bool t2_op_hard_forbidden(const Insn *in) {
-    if (in->lock || tr_is_monitor_or_stop_op(in->op))
-        return true;
-    switch (in->op) {
-        case OP_BAD: case OP_UD:
-        case OP_POPF: case OP_PUSHF: case OP_LAHF: case OP_SAHF:
-        case OP_X87: case OP_STRING:
-        case OP_ENTER: case OP_LEAVE: case OP_FAR:
-        case OP_PUSHA: case OP_XLAT: case OP_AAD:
-        case OP_CMPXCHG: case OP_XADD:
-            return true;
-        case OP_XCHG:
-            return in->memop; // xchg [mem], reg has an implicit LOCK prefix on x86
-        case OP_EXT:
-            return ext_insn_t2_forbidden(in);
-        default:
-            return false;
-    }
+static inline bool t2_op_hard_forbidden(const Insn *in) {
+    return tr_t2_op_hard_forbidden(in);
 }
 
 static inline bool t2_is_call_or_ret_op(u8 op) {
@@ -411,6 +421,12 @@ static u16 t2_insn_written_gprs(const Insn *in) {
             m |= (u16)(1u << 1); // conservative for PCMPISTRI (RCX)
             return m;
         }
+        case OP_X87: {
+            bool weax = false;
+            if (tr_x87_insn_info(in, NULL, NULL, NULL, NULL, &weax))
+                return weax ? (u16)(1u << 0) : 0;
+            return 0xFFFFu;
+        }
         default:
             return 0xFFFFu;
     }
@@ -439,6 +455,12 @@ static bool t2_insn_stores_mem(const Insn *in) {
             return in->ext.op_cnt >= 1 && in->ext.op_type[0] == EXT_OP_MEM;
         case OP_SSE:
             return !in->to_reg;
+        case OP_X87: {
+            bool st = true;
+            if (tr_x87_insn_info(in, NULL, NULL, &st, NULL, NULL))
+                return st;
+            return true;
+        }
         default:
             return true;
     }
@@ -543,6 +565,11 @@ static int t2_mem_access_bytes(const Insn *in) {
     }
     if (in->op == OP_SSE)
         return 16;
+    if (in->op == OP_X87) {
+        int mb = 8;
+        tr_x87_insn_info(in, NULL, NULL, NULL, &mb, NULL);
+        return mb ? mb : 8;
+    }
     if (in->op == OP_MOVZX || in->op == OP_MOVSX)
         return in->srcsz ? in->srcsz : 8;
     return in->sz ? in->sz : 8;
@@ -657,6 +684,9 @@ static inline Insn t2_subst_stk(const Insn *in, u8 stk_base, const T2StkSlot *sl
 }
 
 // 32-bit 64-bit integer-pair fusion delegates to shared tr_try_emit_pair64() in translate.c.
+// Cross-file Tier-2 Pass-4 peepholes implemented in translate.c without touching tr_internal.h.
+bool tr_try_emit_mov_reg_op(const Insn *in, const Insn *nx, int live_in, int live_nx);
+bool tr_try_emit_shift_alu(const Insn *in, const Insn *nx, int live_in, int live_nx);
 
 static int t2_find_rip(const Insn *list, int count, u64 rip) {
     int lo = 0, hi = count;
@@ -707,13 +737,29 @@ static inline bool t2_overlaps(const Insn *list, int cnt, u64 s, u64 e) {
 
 // Decode a short same-page pure leaf callee (<=24 insns, acyclic, zero stores, zero RSP writes, plain RET)
 // strictly within [max(head_rip, win_lo), win_hi) so PcMap (rip - head_rip) and [RSP] return address are 100% exact.
+static inline bool t2_tbz_internal_ok(int target_i, int cur_after_i, u32 *const *insn_arm, const u32 *cur_cc) {
+    if (target_i >= cur_after_i)
+        return (target_i - cur_after_i) <= 128;
+    i64 bd = insn_arm[target_i] - cur_cc;
+    return bd >= -(1 << 13) + 64 && bd < (1 << 13);
+}
+
 static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, u64 win_lo, u64 win_hi,
-                                 Insn *out, int max_out) {
-    if (!t2_inline_enabled() || tr_precise_flags || max_out <= 0)
+                                 u64 cal_lo, u64 cal_hi, Insn *out, int max_out) {
+    if (!t2_inline_enabled() || tr_precise_flags || max_out <= 0 || callee_rip == head_rip)
         return 0;
     u64 page = head_rip & ~0xfffULL;
-    if (callee_rip < head_rip || callee_rip < win_lo || callee_rip >= win_hi || (callee_rip & ~0xfffULL) != page)
+    u64 sub_lo, sub_hi;
+    if (callee_rip > head_rip && callee_rip >= win_lo && callee_rip < win_hi && (callee_rip & ~0xfffULL) == page) {
+        sub_lo = head_rip > win_lo ? head_rip : win_lo;
+        sub_hi = win_hi < page + 4096ULL ? win_hi : page + 4096ULL;
+    } else if (cal_hi > cal_lo && callee_rip >= cal_lo && callee_rip < cal_hi) {
+        sub_lo = cal_lo;
+        sub_hi = cal_hi;
+    } else {
         return 0;
+    }
+    u64 sub_page = sub_lo & ~0xfffULL;
     if (max_out > T2_MAX_INLINE_INSNS)
         max_out = T2_MAX_INLINE_INSNS;
     int count = 0;
@@ -722,7 +768,7 @@ static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, u64 win_lo, u64 w
     q[qt++] = callee_rip;
     while (qh < qt && count < max_out) {
         u64 spc = q[qh++];
-        if (spc < head_rip || spc < win_lo || spc >= win_hi)
+        if (spc < sub_lo || spc >= sub_hi)
             return 0;
         bool seen = false;
         for (int i = 0; i < count; i++)
@@ -735,12 +781,12 @@ static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, u64 win_lo, u64 w
                 if (out[i].rip == spc) { hit = true; break; }
             if (hit)
                 break;
-            if (spc < head_rip || spc < win_lo || spc >= win_hi || (spc & ~0xfffULL) != page)
+            if (spc < sub_lo || spc >= sub_hi || (spc & ~0xfffULL) != sub_page)
                 return 0;
             Insn *in = &out[count];
             memset(in, 0, sizeof *in);
             x86_decode(spc, in);
-            if (in->next <= in->rip || in->next > win_hi || t2_op_hard_forbidden(in))
+            if (in->next <= in->rip || in->next > sub_hi || t2_op_hard_forbidden(in))
                 return 0;
             if (in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_JMPI ||
                 in->op == OP_PUSH || in->op == OP_POP || in->op == OP_FENCE ||
@@ -759,7 +805,7 @@ static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, u64 win_lo, u64 w
             spc = in->next;
             if (in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP) {
                 u64 t = in->target;
-                if (t > in->rip && t < win_hi && t < callee_rip + 192ULL) {
+                if (t > in->rip && t < sub_hi && t < callee_rip + 192ULL) {
                     bool dup = false;
                     for (int k = 0; k < qt; k++)
                         if (q[k] == t) { dup = true; break; }
@@ -805,6 +851,9 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
     u64 page = d->head_rip & ~0xfffULL;
     u64 win_lo = page + d->min_off;
     u64 win_hi = win_lo + d->span_bytes;
+    u64 max_page_hi = (d->frame1 != ~0ULL && !d->frame1_prev) ? (page + 8192ULL) : (page + 4096ULL);
+    u64 cal_lo = d->cal_va;
+    u64 cal_hi = d->cal_len ? (d->cal_va + d->cal_len) : 0ULL;
     int count = 0;
 
     u64 q[64];
@@ -830,14 +879,14 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
                 if (body[i].rip == spc) { hit = true; break; }
             if (hit)
                 break;
-            if (spc < d->head_rip || spc < win_lo || spc >= win_hi || (spc & ~0xfffULL) != page) {
+            if (spc < d->head_rip || spc < win_lo || spc >= win_hi || spc < page || spc >= max_page_hi) {
                 ok = false;
                 break;
             }
             memset(&tmp[tc], 0, sizeof(Insn));
             x86_decode(spc, &tmp[tc]);
             Insn *in = &tmp[tc];
-            if (in->next <= in->rip || in->next > win_hi || t2_op_hard_forbidden(in)) {
+            if (in->next <= in->rip || in->next > win_hi || in->next > max_page_hi || t2_op_hard_forbidden(in)) {
                 ok = false;
                 break;
             }
@@ -848,11 +897,13 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
             bool stop_bb = false;
             if (t2_is_call_or_ret_op(in->op)) {
                 bool inlineable = false;
-                if (in->op == OP_CALL && t2_inline_enabled() &&
-                    in->target > d->head_rip && in->target >= win_lo && in->target < win_hi &&
-                    (in->target & ~0xfffULL) == page) {
+                if (in->op == OP_CALL && t2_inline_enabled() && in->target != d->head_rip &&
+                    ((in->target > d->head_rip && in->target >= win_lo && in->target < win_hi &&
+                      (in->target & ~0xfffULL) == page) ||
+                     (cal_hi > cal_lo && in->target >= cal_lo && in->target < cal_hi))) {
                     Insn probe[T2_MAX_INLINE_INSNS];
-                    if (t2_decode_leaf_callee(in->target, d->head_rip, win_lo, win_hi, probe, T2_MAX_INLINE_INSNS) > 0)
+                    if (t2_decode_leaf_callee(in->target, d->head_rip, win_lo, win_hi, cal_lo, cal_hi,
+                                              probe, T2_MAX_INLINE_INSNS) > 0)
                         inlineable = true;
                 }
                 if (!inlineable) {
@@ -917,13 +968,42 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
     }
     if (last_back >= 1) {
         count = last_back + 1;
-        // Reject if any internal jump lands inside (0..count-1) via a backedge other than to 0.
+        // Allow 0 inner backedges, or up to T2_MAX_INNER_LOOPS disjoint single-entry inner loops (<= T2_MAX_INNER_LEN insns each, zero x87/calls).
+        int inner_h[T2_MAX_INNER_LOOPS], inner_t[T2_MAX_INNER_LOOPS];
+        int inner_cnt = 0;
         for (int i = 0; i < count; i++) {
             u8 op = body[i].op;
             if (op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) {
                 int ti = t2_find_rip(body, count, body[i].target);
-                if (ti > 0 && ti <= i)
-                    return 0; // nested inner backedge
+                if (ti > 0 && ti <= i) {
+                    if (inner_cnt >= T2_MAX_INNER_LOOPS || (i - ti + 1) > T2_MAX_INNER_LEN ||
+                        (inner_cnt > 0 && ti <= inner_t[inner_cnt - 1]))
+                        return 0;
+                    inner_h[inner_cnt] = ti;
+                    inner_t[inner_cnt] = i;
+                    inner_cnt++;
+                }
+            }
+        }
+        if (inner_cnt > 0) {
+            for (int i = 0; i < count; i++) {
+                if (body[i].op == OP_X87)
+                    return 0;
+            }
+            for (int m = 0; m < inner_cnt; m++) {
+                for (int i = 0; i < count; i++) {
+                    if (i >= inner_h[m] && i <= inner_t[m]) {
+                        if (t2_is_call_or_ret_op(body[i].op))
+                            return 0;
+                    } else {
+                        u8 op = body[i].op;
+                        if (op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) {
+                            int ti = t2_find_rip(body, count, body[i].target);
+                            if (ti > inner_h[m] && ti <= inner_t[m])
+                                return 0;
+                        }
+                    }
+                }
             }
         }
         *out_is_acyclic = false;
@@ -973,22 +1053,54 @@ static u8 t2_peek_exit_flags(u64 rip, u64 win_lo, u64 win_hi) {
 }
 
 static bool t2_compile_and_publish(const T2LoopDesc *d) {
-    if (d->span_bytes == 0 || d->span_bytes > 4096 || (u32)d->min_off + d->span_bytes > 4096)
+    if (d->span_bytes == 0 || d->span_bytes > 4096 || d->min_off >= 4096 || d->frame0 >= t2_cfg.ram_size)
         return false;
-    if (d->frame0 >= t2_cfg.ram_size)
+
+    u64 page = d->head_rip & ~0xfffULL;
+    u32 avail0 = 4096U - (u32)d->min_off;
+    u32 len0 = (u32)d->span_bytes <= avail0 ? (u32)d->span_bytes : avail0;
+    u32 len1 = (u32)d->span_bytes - len0;
+    if (len1 > 0 && (d->frame1 == ~0ULL || d->frame1_prev || d->frame1 >= t2_cfg.ram_size || len1 > 4096U))
         return false;
 
     u8 snap[4096];
-    memcpy(snap, t2_ram_at(d->frame0 + d->min_off), d->span_bytes);
+    memcpy(snap, t2_ram_at(d->frame0 + d->min_off), len0);
+    if (len1 > 0)
+        memcpy(snap + len0, t2_ram_at(d->frame1), len1);
 
-    u64 page = d->head_rip & ~0xfffULL;
+    u8 cal_snap[512];
+    u64 cal_lo = 0ULL, cal_hi = 0ULL;
+    if (d->cal_len > 0) {
+        if (d->cal_len > 512U || (d->cal_va & 0xfffULL) + d->cal_len > 4096ULL)
+            return false;
+        u64 cal_page = d->cal_va & ~0xfffULL;
+        u64 cframe = ~0ULL;
+        if (cal_page == page) {
+            cframe = d->frame0;
+        } else if (page >= 4096ULL && cal_page == page - 4096ULL && d->frame1 != ~0ULL && d->frame1_prev) {
+            cframe = d->frame1;
+            if (t2_cfg.priv &&
+                (__atomic_load_n(&t2_cfg.priv[OFF_PAGEINFO + (cframe >> 12)], __ATOMIC_ACQUIRE) &
+                 (PI_CODE | PI_HOT_SMC)) != PI_CODE)
+                return false;
+        }
+        if (cframe >= t2_cfg.ram_size)
+            return false;
+        memcpy(cal_snap, t2_ram_at(cframe + (d->cal_va & 0xfffULL)), d->cal_len);
+        cal_lo = d->cal_va;
+        cal_hi = d->cal_va + d->cal_len;
+    }
+
     u64 win_lo = page + d->min_off;
     u64 win_hi = win_lo + d->span_bytes;
     tr_t2_mode = true;
     tr_cpl = (int)d->cpl;
     tr_compat = d->compat;
+    x87_set_resident_mode(d->x87_resident);
     cur_part = (int)d->part;
     tr_t2_set_snapshot(win_lo, snap, d->span_bytes);
+    if (d->cal_len > 0)
+        tr_t2_set_snapshot_cal(cal_lo, cal_snap, d->cal_len);
 
     Insn raw[T2_MAX_BODY_INSNS];
     bool is_acyclic = false;
@@ -1028,14 +1140,15 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
         bcnt++;
         if (raw[ci].op == OP_CALL && t2_inline_enabled() &&
-            inlined_calls < T2_MAX_INLINE_CALLS && raw[ci].target > d->head_rip &&
-            raw[ci].target >= win_lo && raw[ci].target < win_hi &&
-            (raw[ci].target & ~0xfffULL) == page) {
+            inlined_calls < T2_MAX_INLINE_CALLS && raw[ci].target != d->head_rip &&
+            ((raw[ci].target > d->head_rip && raw[ci].target >= win_lo && raw[ci].target < win_hi &&
+              (raw[ci].target & ~0xfffULL) == page) ||
+             (cal_hi > cal_lo && raw[ci].target >= cal_lo && raw[ci].target < cal_hi))) {
             int rem = max_body - bcnt;
             if (rem > T2_MAX_INLINE_INSNS)
                 rem = T2_MAX_INLINE_INSNS;
             int clen = t2_decode_leaf_callee(raw[ci].target, d->head_rip, win_lo, win_hi,
-                                             callees[inlined_calls], rem);
+                                             cal_lo, cal_hi, callees[inlined_calls], rem);
             if (clen > 0) {
                 caller_inline_slot[ci] = inlined_calls;
                 callee_len[inlined_calls] = clen;
@@ -1169,6 +1282,53 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
     }
 
+    // Detect nested disjoint single-entry inner loops inside [0 .. bcnt-1] (copies forced to 1).
+    bool has_inner = false;
+    int inner_h[T2_MAX_INNER_LOOPS], inner_t[T2_MAX_INNER_LOOPS];
+    int inner_cnt = 0;
+    for (int i = 0; i < bcnt; i++) {
+        if (b_kind[i] != T2_K_NORMAL)
+            continue;
+        int bt = (b_tgt[i] >= 0 && b_tgt[i] <= i) ? b_tgt[i] : -1;
+        int bf = (b_fall[i] >= 0 && b_fall[i] <= i) ? b_fall[i] : -1;
+        int lo = (bt >= 0 && bf >= 0) ? (bt < bf ? bt : bf) : (bt >= 0 ? bt : bf);
+        if (lo >= 0) {
+            has_inner = true;
+            if (inner_cnt < T2_MAX_INNER_LOOPS && (inner_cnt == 0 || lo > inner_t[inner_cnt - 1])) {
+                inner_h[inner_cnt] = lo;
+                inner_t[inner_cnt] = i;
+                inner_cnt++;
+            } else {
+                int idx = inner_cnt > 0 ? inner_cnt - 1 : 0;
+                if (inner_h[idx] < 0 || lo < inner_h[idx]) inner_h[idx] = lo;
+                if (i > inner_t[idx]) inner_t[idx] = i;
+                if (inner_cnt == 0) inner_cnt = 1;
+            }
+        }
+    }
+
+    // Verify balanced x87 stack depth (net 0 per iteration) before Pass 1 when OP_X87 is present.
+    int x87_cnt = 0;
+    for (int i = 0; i < bcnt; i++) {
+        if (b_kind[i] == T2_K_NORMAL && body[i].op == OP_X87)
+            x87_cnt++;
+    }
+    if (x87_cnt > 0) {
+        if (is_acyclic || has_inner || inlined_calls > 0 || !d->x87_resident || tr_precise_flags || !tr_x87_fold_enabled()) {
+            tr_t2_clear_snapshot();
+            tr_t2_mode = false;
+            return false;
+        }
+        u8 cold_mask[T2_MAX_BODY_INSNS];
+        for (int i = 0; i < bcnt; i++)
+            cold_mask[i] = (b_kind[i] == T2_K_COLD_EXIT) ? 1 : 0;
+        if (!tr_t2_x87_region_balanced(body, b_tgt, b_fall, cold_mask, bcnt)) {
+            tr_t2_clear_snapshot();
+            tr_t2_mode = false;
+            return false;
+        }
+    }
+
     // ---- Pass 1: Loop/Region Analysis (memop, memop-safe YMM8..15 residency, LICM tr_ad_page, 4x/2x unroll) ----
     bool has_memop = false;
     bool ext_has_memop = false;
@@ -1205,7 +1365,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         touched_vecs |= ext_insn_touched_vecs(in);
         if (in->memop || in->op == OP_PUSH || in->op == OP_POP)
             has_memop = true;
-        if (in->op == OP_SSE || in->op == OP_LDMXCSR || in->op == OP_STMXCSR) {
+        if (in->op == OP_SSE || in->op == OP_LDMXCSR || in->op == OP_STMXCSR || in->op == OP_X87) {
             all_ymm_safe = false;
             all_v26_free = false;
         } else if (in->op == OP_EXT) {
@@ -1245,7 +1405,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
         if (b_tgt[i] == -2)
             backedge_cnt++;
-        est_words += in->op == OP_EXT ? 16 : in->op == OP_SSE ? 12 : 4;
+        est_words += in->op == OP_EXT ? 16 : in->op == OP_SSE ? 12 : in->op == OP_X87 ? 6 : 4;
     }
     if (!all_preserve_ad || licm_ad_pages != 1)
         licm_ad_page = ~0ULL;
@@ -1371,8 +1531,9 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                        (latch->op == OP_JMP || latch->op == OP_JCC ||
                         (latch->op == OP_JRCXZ && latch->sub == 2 && !latch->addr16));
     int copies = 1;
-    if (clean_latch) {
-        if (!t2_no_unroll4 && bcnt <= 10 && est_words * 4 <= 2048 && bcnt * 4 <= T2_MAX_UNROLL_INSNS)
+    if (clean_latch && !has_inner) {
+        if (!t2_no_unroll4 && (bcnt <= 10 || (x87_cnt > 0 && bcnt <= 24)) &&
+            est_words * 4 <= 2048 && bcnt * 4 <= T2_MAX_UNROLL_INSNS)
             copies = 4;
         else if (bcnt <= 144 && est_words * 2 <= 2400 && bcnt * 2 <= T2_MAX_UNROLL_INSNS)
             copies = 2;
@@ -1563,6 +1724,9 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             saw_exit = true;
                     } else if (b_tgt[i] == -1) {
                         saw_exit = true;
+                    } else if (b_tgt[i] >= 0 && b_tgt[i] <= i) {
+                        if (in->op == OP_JMP)
+                            saw_exit = true;
                     } else if (b_tgt[i] > i && b_tgt[i] > max_fwd) {
                         max_fwd = b_tgt[i];
                     }
@@ -1571,6 +1735,16 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     saw_exit = true;
                 else if (b_fall[i] > i + 1 && b_fall[i] > max_fwd)
                     max_fwd = b_fall[i];
+            }
+
+            u32 inner_gpr_written = 0;
+            if (has_inner) {
+                for (int m = 0; m < inner_cnt; m++) {
+                    for (int i = inner_h[m]; i <= inner_t[m]; i++) {
+                        if (b_kind[i] == T2_K_NORMAL)
+                            inner_gpr_written |= t2_insn_written_gprs(&body[i]);
+                    }
+                }
             }
 
             // Try RSP (4) first, then RBP (5).
@@ -1775,7 +1949,8 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             }
                         } else {
                             i64 stride = 0;
-                            if (!t2_gpr_bounded_stride(body, bcnt, rb, &stride) || stride * copies > 2048) {
+                            if ((has_inner && (inner_gpr_written & (1u << rb))) ||
+                                !t2_gpr_bounded_stride(body, bcnt, rb, &stride) || stride * copies > 2048) {
                                 alias_ok = false;
                                 break;
                             }
@@ -1802,7 +1977,8 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             }
                         } else {
                             i64 stride = 0;
-                            if (!t2_gpr_bounded_stride(body, bcnt, idx, &stride) ||
+                            if ((has_inner && (inner_gpr_written & (1u << idx))) ||
+                                !t2_gpr_bounded_stride(body, bcnt, idx, &stride) ||
                                 (stride << sc) * copies > 2048) {
                                 alias_ok = false;
                                 break;
@@ -1877,8 +2053,9 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 t1_live = (u8)((t1_live & ~body[i].writes) | tr_insn_reads(&body[i]));
             }
         }
+        bool x87_win = (x87_cnt > 0 && d->x87_resident && tr_x87_fold_enabled());
         if (copies <= 1 && res_ymm_cnt == 0 && ro_pin_cnt == 0 && stk_cnt == 0 &&
-            licm_ad_page == ~0ULL && !dirty_ymm_boost && !flag_elim_saved && inlined_calls == 0) {
+            licm_ad_page == ~0ULL && !dirty_ymm_boost && !flag_elim_saved && inlined_calls == 0 && !x87_win && !has_inner) {
             tr_t2_mode = false;
             return false;
         }
@@ -1897,25 +2074,41 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     int fwd_cnt = 0;
     u32 *pre_bail_sites[4];
     int pre_bail_cnt = 0;
-    u32 *body_bail_sites[4];
+    u32 *body_bail_sites[8];
     int body_bail_cnt = 0;
     u32 bail_sites[T2_MAX_BAIL];
     u32 bail_cnt = 0;
     bool overflow = false;
 
+    u64 pcm_base_rip = d->head_rip;
+    for (int i = 0; i < bcnt; i++) {
+        if (body[i].rip && body[i].rip < pcm_base_rip)
+            pcm_base_rip = body[i].rip;
+    }
+    for (int i = 0; i < bcnt; i++) {
+        if (body[i].rip >= pcm_base_rip && (body[i].rip - pcm_base_rip) > 65000ULL) {
+            tr_t2_mode = false;
+            return false;
+        }
+    }
+
+    bool allow_t2_aot = (d->frame1 == ~0ULL && pcm_base_rip == d->head_rip);
     tr_cc = local_buf;
-    if (tr_aot_active) {
+    if (tr_aot_active && allow_t2_aot) {
         tr_aot_block_start = local_buf;
         aot_capture_begin(&tr_aot_cap);
+    } else {
+        tr_aot_cap.active = false;
     }
     tr_ad_page = ~0ULL;
     tr_zext8 = tr_zext16 = 0;
+    tr_alignment_forget();
     ext_ymm_cache_reset();
     sse_mmx_cache_reset();
     ext_sha1_reset();
 
     // Entry PcMap at offset 0 (head_rip).
-    local_pcm[pcm_cnt++] = (PcMap){0, 0};
+    local_pcm[pcm_cnt++] = (PcMap){0, (u16)(d->head_rip - pcm_base_rip)};
 
     // Preheader (non-flag-setting instructions only: preserves NZCV/R_PF/R_AF from Tier-1 OSR entry!).
     // 1. Preheader-only alias guards (before modifying any resident YMM/borrowed XMM/stack state -> zero-flush direct B to T1_body!).
@@ -1949,7 +2142,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     u32 *loop_hdr_arm = tr_cc;
     u32 body_start_word = (u32)(loop_hdr_arm - local_buf);
     if (loop_hdr_arm > local_buf && pcm_cnt < T2_MAX_PCMAP)
-        local_pcm[pcm_cnt++] = (PcMap){(u16)body_start_word, 0};
+        local_pcm[pcm_cnt++] = (PcMap){(u16)body_start_word, (u16)(d->head_rip - pcm_base_rip)};
 
     // Per-unrolled-iteration alias guards (for bounded-stride stores): placed atomically at loop_hdr_arm (head_rip).
     for (int g = 0; g < iter_guard_cnt; g++)
@@ -1983,10 +2176,13 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 tr_ad_page = ~0ULL;
             tr_zext8 = tr_zext16 = 0;
             pcmap_suppress_until = -1;
+            tr_alignment_forget();
             ext_ymm_cache_reset_unpinned();
             sse_mmx_cache_reset();
             ext_sha1_reset();
         }
+        if (kind != T2_K_NORMAL || !tr_alignment_keeps(in))
+            tr_alignment_forget();
         // Non-resident dynamic YMM slots still flush cleanly before memop/target/dirty_limit/inline-call;
         // resident slots (ymm_t2_resident_mask) are skipped by ext_ymm_cache_has_dirty() and stay live!
         bool op_needs_flush = dirty_ymm_boost
@@ -2012,7 +2208,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             // so the per-iteration guard executes atomically with insn 0.
             if (!(i == 0 && iter_guard_cnt > 0)) {
                 u16 aw = (u16)(tr_cc - local_buf);
-                u16 ro = (u16)(in->rip - d->head_rip);
+                u16 ro = (u16)(in->rip - pcm_base_rip);
                 if (pcm_cnt == 0 || local_pcm[pcm_cnt - 1].arm_word != aw)
                     local_pcm[pcm_cnt++] = (PcMap){aw, ro};
             }
@@ -2107,7 +2303,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                         i++;
                         fused = true;
                     }
-                } else if (t >= 0 && (t - (i + 1)) <= 128) {
+                } else if (t >= 0 && t2_tbz_internal_ok(t, i + 1, insn_arm, tr_cc)) {
                     if (dirty_now) ext_ymm_cache_flush_dirty();
                     if (fwd_cnt < T2_MAX_FWD)
                         fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 2};
@@ -2134,7 +2330,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             i++;
                             fused = true;
                         }
-                    } else if (t >= 0) {
+                    } else if (t >= 0 && t2_tbz_internal_ok(t, i + 1, insn_arm, tr_cc)) {
                         if (dirty_now) ext_ymm_cache_flush_dirty();
                         if (fwd_cnt < T2_MAX_FWD)
                             fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 2};
@@ -2143,6 +2339,38 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                         i++;
                         fused = true;
                     }
+                }
+            }
+            // 2b) CMP r32/64, #pow2 + JB/JAE -> TST r32/64, #~(pow2-1); B.EQ/B.NE
+            if (!fused && eff.op == OP_ALU && eff.sub == ALU_CMP && eff.has_imm &&
+                eff.rm_reg && !eff.high_rm && (eff.sz == 4 || eff.sz == 8) &&
+                nx->op == OP_JCC && (nx->cc == 2 || nx->cc == 3) && live_after[i + 1] == 0) {
+                int sf = eff.sz == 8;
+                u64 p = sf ? (u64)eff.imm : (u32)eff.imm;
+                u64 mask = ~(p - 1ULL);
+                if (!sf)
+                    mask &= 0xffffffffULL;
+                u32 enc = 0;
+                if (p >= 4096ULL && (p & (p - 1ULL)) == 0 && logimm(mask, sf, &enc)) {
+                    E((u32)sf << 31 | 0x7200001Fu | enc | ((u32)eff.rm << 5));
+                    int acc = (nx->cc == 2) ? 0 : 1;
+                    int t = u_tgt[i + 1];
+                    bool dirty_now = ext_ymm_cache_has_dirty();
+                    if (t == -2) {
+                        if (dirty_now) ext_ymm_cache_flush_dirty();
+                        b_cond(acc, (int)(loop_hdr_arm - tr_cc));
+                    } else if (t >= 0) {
+                        if (dirty_now) ext_ymm_cache_flush_dirty();
+                        if (fwd_cnt < T2_MAX_FWD)
+                            fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 0};
+                        b_cond(acc, 0);
+                    } else {
+                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i + 1], 0, has_t2_dirty);
+                        b_cond(acc, 0);
+                    }
+                    insn_arm[i + 1] = insn_arm[i];
+                    i++;
+                    fused = true;
                 }
             }
             // 3) BT r32/64, imm + JC/JNC -> TBNZ/TBZ
@@ -2160,7 +2388,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                         i++;
                         fused = true;
                     }
-                } else if (t >= 0) {
+                } else if (t >= 0 && t2_tbz_internal_ok(t, i + 1, insn_arm, tr_cc)) {
                     if (dirty_now) ext_ymm_cache_flush_dirty();
                     if (fwd_cnt < T2_MAX_FWD)
                         fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 2};
@@ -2221,6 +2449,16 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 i++;
                 fused = true;
                 __atomic_add_fetch(&t2_stat_pair64_fused, 1, __ATOMIC_RELAXED);
+            }
+            // 7) MOV r_d, r_s; SHIFT/ALU and SHIFT #imm; ADD/AND/OR/XOR -> 1 ARM64 insn (incl. x10..x13 slots via eff/nx_eff)
+            if (!fused &&
+                (tr_try_emit_mov_reg_op(&eff, &nx_eff, live_after[i], live_after[i + 1]) ||
+                 tr_try_emit_shift_alu(&eff, &nx_eff, live_after[i], live_after[i + 1]))) {
+                tr_update_zext(&eff);
+                tr_update_zext(&nx_eff);
+                insn_arm[i + 1] = insn_arm[i];
+                i++;
+                fused = true;
             }
         }
 
@@ -2345,6 +2583,63 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             } else if (in->op == OP_SSE || in->op == OP_LDMXCSR || in->op == OP_STMXCSR) {
                 emit_sse(in, live_after[i]);
                 tr_update_zext(in);
+            } else if (in->op == OP_X87) {
+                if (tr_x87_fold_enabled()) {
+                    Insn fold_insns[T2_MAX_UNROLL_INSNS];
+                    bool fold_tgt[T2_MAX_UNROLL_INSNS];
+                    u8 fold_live[T2_MAX_UNROLL_INSNS];
+                    int span = 0;
+                    while (span < T2_MAX_UNROLL_INSNS && i + span < ucnt) {
+                        int k = i + span;
+                        if (u_kind[k] != T2_K_NORMAL || u_skip_nop[k])
+                            break;
+                        if (span > 0 && (u_is_target[k] || u_in_callee[k] != u_in_callee[i]))
+                            break;
+                        int sk_k = -1;
+                        bool can_sub_k = !(u_in_callee[k] && stk_base == 4);
+                        fold_insns[span] = can_sub_k ? t2_subst_stk(&ulist[k], stk_base, stk_slots, stk_cnt, &sk_k) : ulist[k];
+                        fold_tgt[span] = (span == 0) ? false : u_is_target[k];
+                        fold_live[span] = live_after[k];
+                        span++;
+                        if (u_fall[k] != k + 1 || (i + span < ucnt && ulist[k].next != ulist[i + span].rip))
+                            break;
+                    }
+                    TrX87PcMapCtx xctx = {
+                        .dst = local_pcm, .n = &pcm_cnt, .cap = T2_MAX_PCMAP,
+                        .start = local_buf, .base_rip = pcm_base_rip, .overflow = &overflow,
+                    };
+                    X87FoldColdBail cold_bail;
+                    memset(&cold_bail, 0, sizeof cold_bail);
+                    int xconsumed = emit_x87_try_fold_ex(fold_insns, 0, span, fold_tgt, fold_live,
+                                                          &tr_zext8, &tr_zext16,
+                                                          (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL,
+                                                          &xctx, T2_MAX_UNROLL_INSNS, &cold_bail);
+                    if (xconsumed > 0) {
+                        bool can_head_bail = (i == 0) && !ext_ymm_cache_has_dirty();
+                        for (u8 g = 0; g < cold_bail.guard_cnt; g++) {
+                            if (can_head_bail && !cold_bail.guard_is_tbz[g] && body_bail_cnt < 8) {
+                                body_bail_sites[body_bail_cnt++] = cold_bail.guard_sites[g];
+                            } else if (pend_cnt < T2_MAX_PEND) {
+                                t2_add_pend_ex(pend, &pend_cnt, cold_bail.guard_sites[g],
+                                               fold_insns[0].rip, cold_bail.guard_is_tbz[g] ? 2 : 0,
+                                               has_t2_dirty, true);
+                            } else {
+                                overflow = true;
+                                break;
+                            }
+                        }
+                        for (int k = 1; k < xconsumed; k++)
+                            insn_arm[i + k] = insn_arm[i];
+                        i += xconsumed - 1;
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = 0;
+                        goto step_done;
+                    }
+                }
+                emit_x87(in);
+                tr_ad_page = ~0ULL;
+                tr_zext8 = tr_zext16 = 0;
+            step_done: ;
             } else if (in->op == OP_EXT) {
                 if (tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
                     in->ext.op_type[0] == EXT_OP_VEC && in->ext.op_bytes[0] == 16) {
@@ -2508,13 +2803,14 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     }
 
     __atomic_add_fetch(&t2_stat_compiled, 1, __ATOMIC_RELAXED);
-    bool ok = tr_t2_publish(d->t1_idx, d->part, d->p0_slot, d->epoch, d->head_rip,
-                            d->key, d->cpl, d->compat, d->patch_word, d->frame0,
-                            d->min_off, d->span_bytes, snap,
-                            local_buf, code_words, local_pcm, pcm_cnt,
-                            &tmeta, bail_sites, bail_cnt);
+    bool ok = tr_t2_publish_ex(d->t1_idx, d->part, d->p0_slot, d->epoch, d->head_rip, pcm_base_rip,
+                               d->key, d->cpl, d->compat, d->patch_word, d->frame0, d->frame1, d->frame1_prev,
+                               d->min_off, d->span_bytes, snap,
+                               d->cal_va, d->cal_len, d->cal_len ? cal_snap : NULL,
+                               local_buf, code_words, local_pcm, pcm_cnt,
+                               &tmeta, bail_sites, bail_cnt);
     if (ok) {
-        if (tr_aot_active && tr_aot_cap.active && !tr_aot_cap.ineligible) {
+        if (allow_t2_aot && tr_aot_active && tr_aot_cap.active && !tr_aot_cap.ineligible) {
             tr_aot_record_t2(d->frame0, d->head_rip, d->cpl, d->compat,
                              local_buf, code_words, local_pcm, pcm_cnt,
                              &tmeta, bail_sites, bail_cnt, &tr_aot_cap);
@@ -2532,6 +2828,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         if (ro_pin_cnt > 0) __atomic_add_fetch(&t2_stat_ro_ymm_loops, 1, __ATOMIC_RELAXED);
         if (stk_cnt > 0) __atomic_add_fetch(&t2_stat_stk_promo_loops, 1, __ATOMIC_RELAXED);
         if (licm_ad_page != ~0ULL) __atomic_add_fetch(&t2_stat_licm_ad_loops, 1, __ATOMIC_RELAXED);
+        if (x87_cnt > 0) __atomic_add_fetch(&t2_stat_x87_loops, 1, __ATOMIC_RELAXED);
         if (t2_log_enabled) {
             fprintf(stderr, "[hvdbt-t2] promoted rip=%llx part=%u slot=%u acyclic=%d inline=%d cold=%d body=%d unroll=%d res_ymm=%d(pool=%d,borrow=%d,wr=%x) stk=%d(wr=%x,pg=%d,ig=%d) licm_ad=%d words=%u\n",
                     (unsigned long long)d->head_rip, d->part, d->p0_slot, is_acyclic ? 1 : 0,
@@ -2696,13 +2993,14 @@ static void t2_print_summary(void) {
     u64 inl = __atomic_load_n(&t2_stat_inlined_calls, __ATOMIC_RELAXED);
     u64 cld = __atomic_load_n(&t2_stat_cold_exits, __ATOMIC_RELAXED);
     u64 p64 = __atomic_load_n(&t2_stat_pair64_fused, __ATOMIC_RELAXED);
-    fprintf(stderr, "[hvdbt-t2-summary] reg=%llu samples=%llu compiled=%llu promoted=%llu unroll2=%llu unroll4=%llu res_ymm=%llu wide_ymm=%llu large=%llu ro_ymm=%llu stk_promo=%llu licm_ad=%llu acyclic=%llu inline=%llu cold_exit=%llu pair64=%llu\n",
+    u64 x87l = __atomic_load_n(&t2_stat_x87_loops, __ATOMIC_RELAXED);
+    fprintf(stderr, "[hvdbt-t2-summary] reg=%llu samples=%llu compiled=%llu promoted=%llu unroll2=%llu unroll4=%llu res_ymm=%llu wide_ymm=%llu large=%llu ro_ymm=%llu stk_promo=%llu licm_ad=%llu acyclic=%llu inline=%llu cold_exit=%llu pair64=%llu x87=%llu\n",
             (unsigned long long)reg, (unsigned long long)smp, (unsigned long long)cmp,
             (unsigned long long)pro, (unsigned long long)unr, (unsigned long long)un4,
             (unsigned long long)res, (unsigned long long)wid, (unsigned long long)lrg,
             (unsigned long long)ro, (unsigned long long)stk, (unsigned long long)ad,
             (unsigned long long)acy, (unsigned long long)inl, (unsigned long long)cld,
-            (unsigned long long)p64);
+            (unsigned long long)p64, (unsigned long long)x87l);
 }
 
 void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
@@ -2765,7 +3063,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_stat_unrolled = t2_stat_unrolled4 = t2_stat_ro_ymm_loops = t2_stat_res_ymm_loops = 0;
     t2_stat_wide_ymm_loops = t2_stat_large_loops = 0;
     t2_stat_stk_promo_loops = t2_stat_licm_ad_loops = 0;
-    t2_stat_acyclic = t2_stat_inlined_calls = t2_stat_cold_exits = t2_stat_pair64_fused = 0;
+    t2_stat_acyclic = t2_stat_inlined_calls = t2_stat_cold_exits = t2_stat_pair64_fused = t2_stat_x87_loops = 0;
     pthread_mutex_unlock(&t2_meta_lock);
 
     if (t2_is_enabled && !t2_is_eager && !t2_thread_started) {
@@ -2781,9 +3079,11 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     }
 }
 
-void t2_register_loop(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
-                      u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
-                      u16 min_off, u16 span_bytes, u32 key, u8 cpl, bool compat, u64 epoch) {
+void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
+                         u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
+                         u64 frame1, bool frame1_prev, u16 min_off, u16 span_bytes,
+                         u64 cal_va, u16 cal_len, u64 cal_frame,
+                         u32 key, u8 cpl, bool compat, u64 epoch) {
     if (!t2_is_enabled || !t2_t1_map)
         return;
     u32 b = t2_bucket_of(part, p0_slot);
@@ -2823,11 +3123,17 @@ void t2_register_loop(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm
             ld->entry_rip = entry_rip;
             ld->head_rip = head_rip;
             ld->frame0 = frame0;
+            ld->frame1 = frame1;
+            ld->frame1_prev = frame1_prev;
+            ld->cal_va = cal_va;
+            ld->cal_len = cal_len;
+            ld->cal_frame = cal_frame;
             ld->epoch = epoch;
             ld->min_off = min_off;
             ld->span_bytes = span_bytes;
             ld->cpl = cpl;
             ld->compat = compat;
+            ld->x87_resident = tr_x87_resident;
             ld->state = T2_IDLE;
             t2_bucket_cnt[b] = cnt + 1U;
             for (u32 k = ins; k <= cnt; k++)
@@ -2836,6 +3142,14 @@ void t2_register_loop(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm
         }
     }
     pthread_mutex_unlock(&t2_meta_lock);
+}
+
+void t2_register_loop(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
+                      u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
+                      u16 min_off, u16 span_bytes, u32 key, u8 cpl, bool compat, u64 epoch) {
+    t2_register_loop_ex(t1_idx, part, p0_slot, entry_word, arm_words,
+                        patch_word, entry_rip, head_rip, frame0, ~0ULL, false,
+                        min_off, span_bytes, 0ULL, 0, ~0ULL, key, cpl, compat, epoch);
 }
 
 void t2_on_kill(u32 t1_idx) {

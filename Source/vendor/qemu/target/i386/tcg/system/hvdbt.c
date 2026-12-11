@@ -20,6 +20,7 @@
 #include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "cpu.h"
+#include "host_freq.h"
 #include "accel/tcg/handoff.h"
 #include "exec/cputlb.h"
 #include "exec/target_page.h"
@@ -597,6 +598,22 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
 static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
 {
     CPUState *cs = opaque;
+    CPUX86State *env = cpu_env(cs);
+    switch (msr) {
+    case MSR_IA32_MPERF:
+        *value = x86_host_freq_read_mperf(cs->cpu_index);
+        return true;
+    case MSR_IA32_APERF:
+        *value = x86_host_freq_read_aperf(cs->cpu_index);
+        return true;
+    case MSR_IA32_PERF_STATUS:
+        if (env->user_tsc_khz == 0 && x86_host_freq_max_mhz() > 0) {
+            *value = x86_host_freq_read_perf_status(cs->cpu_index);
+        } else {
+            *value = 1000ULL | (((uint64_t)4ULL) << 40);
+        }
+        return true;
+    }
     if (msr >= 0x40000080u && msr <= 0x400000B7u) {
         bql_lock();
         bool ok = x86_hv_synic_msr_read_bql(X86_CPU(cs), msr, value);
@@ -610,6 +627,14 @@ static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
 static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
 {
     CPUState *cs = opaque;
+    switch (msr) {
+    case MSR_IA32_MPERF:
+        x86_host_freq_write_mperf(cs->cpu_index, value);
+        return true;
+    case MSR_IA32_APERF:
+        x86_host_freq_write_aperf(cs->cpu_index, value);
+        return true;
+    }
     if (msr >= 0x40000080u && msr <= 0x400000B7u) {
         bql_lock();
         hvdbt_sync_eoi_to_apic(cs);
@@ -906,24 +931,64 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
 {
     CPUState *cs = opaque;
     CPUX86State *env = cpu_env(cs);
+    bool custom_tsc = env->user_tsc_khz > 0;
+    bool lma = !!(env->hflags & HF_LMA_MASK);
+    bool pg32 = !custom_tsc && (env->cr[0] & CR0_PG_MASK);
+
     cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
-    if (env->hflags & HF_LMA_MASK) {
+    if (lma) {
         if (leaf == 0) {
-            if (out[0] < 0x15) {
-                out[0] = 0x15;
+            uint32_t min_level = custom_tsc ? 0x15u : 0x16u;
+            if (out[0] < min_level) {
+                out[0] = min_level;
             }
         } else if (leaf == 1) {
             out[0] = HVDBT_ALDER_VERSION;
+        } else if (leaf == 6 && !custom_tsc && x86_host_freq_max_mhz() > 0) {
+            out[2] |= CPUID_6_ECX_APERF_MPERF;
         } else if (leaf == 7 && subleaf == 0) {
             out[3] &= ~(1u << 15); /* Symmetric multi-core: never advertise Hybrid */
-        } else if (leaf == 0x15 && (out[0] == 0 || out[1] == 0)) {
-            /* TSC Hz = crystal * EBX / EAX. QEMU's guest TSC here is 1 GHz. */
+        } else if (leaf == 0x15 &&
+                   (env->cpuid_level < 0x15 || out[0] == 0 || out[1] == 0)) {
+            /* TSC Hz = crystal * EBX / EAX. QEMU's guest TSC is constant (1 GHz default, or user_tsc_khz). */
             out[0] = 1;
             out[1] = 1;
-            out[2] = 1000000000;
+            out[2] = custom_tsc
+                ? (uint32_t)((uint64_t)env->user_tsc_khz * 1000ULL)
+                : 1000000000u;
+            out[3] = 0;
+        } else if (leaf == 0x16 && !custom_tsc) {
+            uint32_t base_mhz = 0;
+            uint32_t max_mhz = 0;
+            x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
+            out[0] = base_mhz & 0xffffu;
+            out[1] = max_mhz & 0xffffu;
+            out[2] = max_mhz > 0 ? 100u : 0u;
+            out[3] = 0;
         } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
             static const char brand[48] = "12th Gen Intel(R) Core(TM) i9-12900K";
             memcpy(out, brand + (leaf - 0x80000002) * 16, 16);
+        }
+    } else if (pg32) {
+        if (leaf == 0) {
+            if (out[0] < 0x16u) {
+                out[0] = 0x16u;
+            }
+        } else if (leaf == 6 && x86_host_freq_max_mhz() > 0) {
+            out[2] |= CPUID_6_ECX_APERF_MPERF;
+        } else if (leaf == 0x15) {
+            out[0] = 1;
+            out[1] = 1;
+            out[2] = 1000000000u;
+            out[3] = 0;
+        } else if (leaf == 0x16) {
+            uint32_t base_mhz = 0;
+            uint32_t max_mhz = 0;
+            x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
+            out[0] = base_mhz & 0xffffu;
+            out[1] = max_mhz & 0xffffu;
+            out[2] = max_mhz > 0 ? 100u : 0u;
+            out[3] = 0;
         }
     }
     if (leaf == 0x80000007) {

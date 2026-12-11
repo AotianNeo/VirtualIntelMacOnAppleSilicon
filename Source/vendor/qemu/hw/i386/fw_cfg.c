@@ -27,6 +27,7 @@
 #include "qapi/error.h"
 #include CONFIG_DEVICES
 #include "target/i386/cpu.h"
+#include "target/i386/host_freq.h"
 
 #if !defined(CONFIG_HPET)
 struct hpet_fw_config hpet_fw_cfg = {.count = UINT8_MAX};
@@ -82,6 +83,14 @@ void fw_cfg_build_smbios(PCMachineState *pcms, FWCfgState *fw_cfg,
 
     /* tell smbios about cpuid version and features */
     smbios_set_cpuid(cpu->env.cpuid_version, cpu->env.features[FEAT_1_EDX]);
+    {
+        uint32_t host_mhz = x86_host_freq_max_mhz();
+        if (host_mhz > 0 && host_mhz <= UINT16_MAX &&
+            cpu->env.user_tsc_khz == 0) {
+            smbios_set_default_cpu_speed((uint16_t)host_mhz,
+                                         (uint16_t)host_mhz);
+        }
+    }
 
     if (pcmc->smbios_legacy_mode) {
         smbios_tables = smbios_get_table_legacy(&smbios_tables_len,

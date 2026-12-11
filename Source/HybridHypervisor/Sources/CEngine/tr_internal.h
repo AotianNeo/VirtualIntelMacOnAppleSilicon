@@ -385,6 +385,7 @@ void emit_int(const Insn *in, int live); // every non-control x86 op
 void emit_mov_seg_el0(const Insn *in); // EL0 CPL=0 fast path for OP_MOV_SEG
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 void tr_alignment_forget(void); // emit_sse.c: drop block-local 16-byte alignment tracking
+void sse_mmx_cache_reset(void); // emit_sse.c: reset resident MMX cache across targets/x87/SSE/exits
 bool tr_alignment_keeps(const Insn *in);
 bool ext_insn_keeps_gprs(const Insn *in);
 // S0 holds the guest MXCSR. Masked values (the Geekbench case) write FPCR/FPSR
@@ -398,11 +399,37 @@ void emit_x87(const Insn *in); // OP_X87
 bool tr_fx_inline_available(void);
 u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: EL0 fxsave/fxrstor, returns branch over monitor svc
 typedef void (*X87PcMapFn)(void *ctx, u64 rip);
+extern _Thread_local bool tr_x87_resident;
+typedef struct {
+    PcMap *dst;
+    u32 *n;
+    u32 cap;
+    u32 *start;
+    u64 base_rip;
+    bool *overflow;
+} TrX87PcMapCtx;
+void tr_x87_pcm_cb(void *vctx, u64 insn_rip);
 void x87_set_resident_mode(bool resident);
 void ext_set_avx_mode(bool avx_cap, bool avx_active);
+typedef struct {
+    int end;
+    u8 guard_cnt;
+    u8 guard_is_tbz[3];
+    u32 *guard_sites[3];
+} X87FoldColdBail;
 int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_target,
                       const u8 *live_after, u16 *zext8, u16 *zext16,
                       X87PcMapFn pcm_cb, void *pcm_ctx);
+int emit_x87_try_fold_ex(const Insn *list, int idx, int count, const bool *is_target,
+                         const u8 *live_after, u16 *zext8, u16 *zext16,
+                         X87PcMapFn pcm_cb, void *pcm_ctx,
+                         int max_lookahead, X87FoldColdBail *cold_bail);
+bool tr_x87_fold_enabled(void);
+bool tr_x87_insn_info(const Insn *in, int *delta_depth, int *req_depth,
+                      bool *stores_mem, int *mem_bytes, bool *writes_eax);
+bool tr_t2_op_hard_forbidden(const Insn *in);
+bool tr_t2_x87_region_balanced(const Insn *insns, const int *tgt, const int *fall,
+                               const u8 *cold_mask, int n);
 // 1: translated into *in. 0: not this translator's instruction. -1: the fetched
 // bytes run off a page, so the caller must raise a fetch fault and try again.
 int x86_decode_ext(u64 rip, Insn *in, const u8 *b, int avail);
