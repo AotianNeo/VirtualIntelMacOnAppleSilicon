@@ -165,6 +165,9 @@ bool engine_ctx_irq_due(void *ctx, uint64_t guest_cnt) {
         if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE) |
             __atomic_load_n(&c->apic_host_level[i], __ATOMIC_ACQUIRE))
             return true;
+    uint64_t stimer_dl = __atomic_load_n(&c->hv_stimer_deadline_cnt, __ATOMIC_ACQUIRE);
+    if (stimer_dl && guest_cnt >= stimer_dl)
+        return true;
     if (c->apic_lvt_timer & 0x10000)
         return false;
     uint64_t deadline = __atomic_load_n(&c->apic_deadline_cnt, __ATOMIC_ACQUIRE);

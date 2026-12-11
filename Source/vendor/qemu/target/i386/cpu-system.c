@@ -27,6 +27,14 @@
 #include "qapi/qobject-input-visitor.h"
 #include "qom/qom-qobject.h"
 #include "qapi/qapi-commands-machine.h"
+#include "qemu/timer.h"
+#include "qemu/main-loop.h"
+#include "system/cpu-timers.h"
+#include "system/memory.h"
+#include "system/address-spaces.h"
+#include "system/physmem.h"
+#include "hw/i386/apic.h"
+#include "kvm/hyperv-proto.h"
 
 #include "cpu-internal.h"
 
@@ -341,4 +349,419 @@ uint64_t cpu_x86_get_msr_core_thread_count(X86CPU *cpu)
     val |= x86_cores_per_pkg(&env->topo_info) << 16; /* core count, bits 31..16 */
 
     return val;
+}
+
+#define HV_STIMER_CFG_ENABLE       (1ULL << 0)
+#define HV_STIMER_CFG_PERIODIC     (1ULL << 1)
+#define HV_STIMER_CFG_LAZY         (1ULL << 2)
+#define HV_STIMER_CFG_AUTOENABLE   (1ULL << 3)
+#define HV_STIMER_CFG_DIRECT_MODE  (1ULL << 12)
+#define HV_STIMER_CFG_VALID_MASK   0x000FFFFFULL
+
+static void x86_hv_stimer_cb(void *opaque);
+
+static QEMUTimer *x86_hv_stimer_ensure_timer(X86CPU *cpu, int idx)
+{
+    X86HvStimer *st = &cpu->hv_stimers[idx];
+    if (!st->qtimer) {
+        st->cpu = cpu;
+        st->index = idx;
+        st->qtimer = timer_new_ns(QEMU_CLOCK_VIRTUAL, x86_hv_stimer_cb, st);
+    }
+    return st->qtimer;
+}
+
+static void x86_hv_stimer_disarm(X86CPU *cpu, int idx)
+{
+    X86HvStimer *st = &cpu->hv_stimers[idx];
+    st->next_exp_ns = 0;
+    st->msg_pending = false;
+    if (st->qtimer) {
+        timer_del(st->qtimer);
+    }
+}
+
+static inline uint64_t x86_hv_ref_now_ns(void)
+{
+    int64_t t = cpu_get_ticks();
+    return t > 0 ? (uint64_t)t : 0ULL;
+}
+
+static bool x86_hv_stimer_try_post_sint_bql(X86CPU *cpu, int idx, uint64_t hv_now_ns)
+{
+    CPUX86State *env = &cpu->env;
+    uint64_t cfg = env->msr_hv_stimer_config[idx];
+    uint32_t sint = (uint32_t)((cfg >> 16) & 0xFu);
+
+    if (!(env->msr_hv_synic_msg_page & HV_SIMP_ENABLE)) {
+        return true;
+    }
+    uint64_t sint_val = env->msr_hv_synic_sint[sint];
+    if (sint_val & HV_SINT_MASKED) {
+        return false;
+    }
+    int vec = (int)(sint_val & HV_SINT_VECTOR_MASK);
+    hwaddr slot_gpa = (env->msr_hv_synic_msg_page & ~0xFFFULL) +
+                      (hwaddr)sint * sizeof(struct hyperv_message);
+    struct hyperv_message_header cur_hdr;
+    memset(&cur_hdr, 0, sizeof(cur_hdr));
+    address_space_read(&address_space_memory, slot_gpa,
+                       MEMTXATTRS_UNSPECIFIED, &cur_hdr, sizeof(cur_hdr));
+    if (cur_hdr.message_type != HV_MESSAGE_NONE) {
+        if (!(cur_hdr.message_flags & HV_MESSAGE_FLAG_PENDING)) {
+            cur_hdr.message_flags |= HV_MESSAGE_FLAG_PENDING;
+            address_space_write(&address_space_memory, slot_gpa,
+                                MEMTXATTRS_UNSPECIFIED, &cur_hdr,
+                                sizeof(cur_hdr));
+        }
+        return false;
+    }
+
+    struct {
+        struct hyperv_message_header hdr;
+        uint32_t timer_index;
+        uint32_t reserved;
+        uint64_t expiration_time;
+        uint64_t delivery_time;
+    } QEMU_PACKED msg = { 0 };
+    msg.hdr.message_type = HV_MESSAGE_TIMER_EXPIRED;
+    msg.hdr.payload_size = 24;
+    msg.timer_index = (uint32_t)idx;
+    msg.expiration_time = env->msr_hv_stimer_count[idx];
+    msg.delivery_time = hv_now_ns / 100ULL;
+    address_space_write(&address_space_memory, slot_gpa,
+                        MEMTXATTRS_UNSPECIFIED, &msg, sizeof(msg));
+    if (vec >= 16 && cpu->apic_state) {
+        apic_deliver_edge_irq(cpu->apic_state, vec);
+    }
+    return true;
+}
+
+static void x86_hv_stimer_deliver_bql(X86CPU *cpu, int idx, uint64_t now_ns)
+{
+    CPUX86State *env = &cpu->env;
+    X86HvStimer *st = &cpu->hv_stimers[idx];
+    uint64_t cfg = env->msr_hv_stimer_config[idx];
+
+    if (!(cfg & HV_STIMER_CFG_ENABLE)) {
+        return;
+    }
+
+    if (cfg & HV_STIMER_CFG_PERIODIC) {
+        uint64_t count = MAX(env->msr_hv_stimer_count[idx], 500ULL);
+        __uint128_t p128 = (__uint128_t)count * 100ULL;
+        uint64_t period_ns = p128 > (uint64_t)(INT64_MAX / 4)
+                             ? (uint64_t)(INT64_MAX / 4) : (uint64_t)p128;
+        uint64_t next_ns = st->next_exp_ns + period_ns;
+        if (next_ns <= now_ns) {
+            uint64_t behind = now_ns - st->next_exp_ns;
+            uint64_t skips = (behind / period_ns) + 1ULL;
+            next_ns = st->next_exp_ns + skips * period_ns;
+        }
+        if (next_ns > (uint64_t)(INT64_MAX - 1000LL)) {
+            next_ns = (uint64_t)(INT64_MAX - 1000LL);
+        }
+        st->next_exp_ns = next_ns;
+        timer_mod_ns(x86_hv_stimer_ensure_timer(cpu, idx),
+                     (int64_t)(next_ns + 100ULL));
+    } else {
+        /* TLFS: one-shot synthetic timers clear Enable upon expiration. */
+        env->msr_hv_stimer_config[idx] &= ~HV_STIMER_CFG_ENABLE;
+        x86_hv_stimer_disarm(cpu, idx);
+    }
+
+    if (cfg & HV_STIMER_CFG_DIRECT_MODE) {
+        int vec = (int)((cfg >> 4) & 0xFFu);
+        if (vec >= 16 && cpu->apic_state) {
+            apic_deliver_edge_irq(cpu->apic_state, vec);
+        }
+    } else {
+        if (!x86_hv_stimer_try_post_sint_bql(cpu, idx, x86_hv_ref_now_ns())) {
+            st->msg_pending = true;
+        }
+    }
+}
+
+static void x86_hv_stimer_cb(void *opaque)
+{
+    X86HvStimer *st = opaque;
+    if (!st || !st->cpu) {
+        return;
+    }
+    X86CPU *cpu = st->cpu;
+    int idx = st->index;
+    uint64_t vclk_now_ns = (uint64_t)MAX(0LL, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    uint64_t cfg = cpu->env.msr_hv_stimer_config[idx];
+    if ((cfg & HV_STIMER_CFG_ENABLE) && !(cfg & HV_STIMER_CFG_PERIODIC)) {
+        /* Guard against slight NTP slew between CLOCK_MONOTONIC (QEMU_CLOCK_VIRTUAL)
+         * and CLOCK_UPTIME_RAW (cpu_get_ticks / HV_MSR_TIME_REF_COUNT): never deliver
+         * a one-shot STIMER before its absolute deadline in the Hyper-V reference clock. */
+        uint64_t hv_now_ns = x86_hv_ref_now_ns();
+        if (st->next_exp_ns > hv_now_ns) {
+            uint64_t delta_ns = st->next_exp_ns - hv_now_ns;
+            uint64_t fire_ns = (delta_ns > (uint64_t)(INT64_MAX - 1000LL) - vclk_now_ns)
+                               ? (uint64_t)(INT64_MAX - 1000LL)
+                               : (vclk_now_ns + delta_ns);
+            timer_mod_ns(x86_hv_stimer_ensure_timer(cpu, idx),
+                         (int64_t)(fire_ns + 100ULL));
+            return;
+        }
+    }
+    x86_hv_stimer_deliver_bql(cpu, idx, vclk_now_ns);
+}
+
+static void x86_hv_stimer_arm_bql(X86CPU *cpu, int idx)
+{
+    CPUX86State *env = &cpu->env;
+    X86HvStimer *st = &cpu->hv_stimers[idx];
+    uint64_t cfg = env->msr_hv_stimer_config[idx];
+    uint64_t count = env->msr_hv_stimer_count[idx];
+
+    if (!(cfg & HV_STIMER_CFG_ENABLE) || count == 0) {
+        x86_hv_stimer_disarm(cpu, idx);
+        return;
+    }
+
+    uint64_t vclk_now_ns = (uint64_t)MAX(0LL, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    if (cfg & HV_STIMER_CFG_PERIODIC) {
+        uint64_t period_ticks = MAX(count, 500ULL);
+        __uint128_t p128 = (__uint128_t)period_ticks * 100ULL;
+        uint64_t period_ns = p128 > (uint64_t)(INT64_MAX / 4)
+                             ? (uint64_t)(INT64_MAX / 4) : (uint64_t)p128;
+        uint64_t exp_ns = vclk_now_ns + period_ns;
+        if (exp_ns > (uint64_t)(INT64_MAX - 1000LL)) {
+            exp_ns = (uint64_t)(INT64_MAX - 1000LL);
+        }
+        st->next_exp_ns = exp_ns;
+        timer_mod_ns(x86_hv_stimer_ensure_timer(cpu, idx),
+                     (int64_t)(exp_ns + 100ULL));
+    } else {
+        /* One-shot STIMER count is absolute in Hyper-V partition reference time (100ns units
+         * backed by cpu_get_ticks() / CLOCK_UPTIME_RAW). Compute the relative delta in that
+         * clock domain before arming QEMU_CLOCK_VIRTUAL so macOS sleep/NTP drift never causes
+         * exp_ns <= now_ns immediate-expiry storms. */
+        uint64_t hv_now_ns = x86_hv_ref_now_ns();
+        __uint128_t t128 = (__uint128_t)count * 100ULL;
+        uint64_t exp_ns = t128 > (uint64_t)(INT64_MAX - 1000LL)
+                          ? (uint64_t)(INT64_MAX - 1000LL) : (uint64_t)t128;
+        if (exp_ns <= hv_now_ns) {
+            x86_hv_stimer_deliver_bql(cpu, idx, vclk_now_ns);
+        } else {
+            uint64_t delta_ns = exp_ns - hv_now_ns;
+            uint64_t fire_ns = (delta_ns > (uint64_t)(INT64_MAX - 1000LL) - vclk_now_ns)
+                               ? (uint64_t)(INT64_MAX - 1000LL)
+                               : (vclk_now_ns + delta_ns);
+            st->next_exp_ns = exp_ns;
+            timer_mod_ns(x86_hv_stimer_ensure_timer(cpu, idx),
+                         (int64_t)(fire_ns + 100ULL));
+        }
+    }
+}
+
+void x86_hv_synic_reset(X86CPU *cpu)
+{
+    CPUX86State *env = &cpu->env;
+    env->msr_hv_synic_control = 0;
+    env->msr_hv_synic_evt_page = 0;
+    env->msr_hv_synic_msg_page = 0;
+    for (int i = 0; i < HV_SINT_COUNT; i++) {
+        env->msr_hv_synic_sint[i] = HV_SINT_MASKED;
+    }
+    for (int i = 0; i < HV_STIMER_COUNT; i++) {
+        env->msr_hv_stimer_config[i] = 0;
+        env->msr_hv_stimer_count[i] = 0;
+        x86_hv_stimer_disarm(cpu, i);
+    }
+}
+
+void x86_hv_synic_unrealize(X86CPU *cpu)
+{
+    for (int i = 0; i < HV_STIMER_COUNT; i++) {
+        if (cpu->hv_stimers[i].qtimer) {
+            timer_free(cpu->hv_stimers[i].qtimer);
+            cpu->hv_stimers[i].qtimer = NULL;
+        }
+        cpu->hv_stimers[i].next_exp_ns = 0;
+    }
+}
+
+bool x86_hv_synic_msr_read_bql(X86CPU *cpu, uint32_t msr, uint64_t *val_out)
+{
+    CPUX86State *env = &cpu->env;
+    bool has_synic = hyperv_feat_enabled(cpu, HYPERV_FEAT_SYNIC) ||
+                     hyperv_feat_enabled(cpu, HYPERV_FEAT_STIMER);
+    bool has_stimer = hyperv_feat_enabled(cpu, HYPERV_FEAT_STIMER);
+
+    switch (msr) {
+    case HV_X64_MSR_SCONTROL:
+        if (!has_synic) {
+            return false;
+        }
+        *val_out = env->msr_hv_synic_control;
+        return true;
+    case HV_X64_MSR_SVERSION:
+        if (!has_synic) {
+            return false;
+        }
+        *val_out = HV_SYNIC_VERSION;
+        return true;
+    case HV_X64_MSR_SIEFP:
+        if (!has_synic) {
+            return false;
+        }
+        *val_out = env->msr_hv_synic_evt_page;
+        return true;
+    case HV_X64_MSR_SIMP:
+        if (!has_synic) {
+            return false;
+        }
+        *val_out = env->msr_hv_synic_msg_page;
+        return true;
+    case HV_X64_MSR_EOM:
+        if (!has_synic) {
+            return false;
+        }
+        *val_out = 0;
+        return true;
+    case HV_X64_MSR_SINT0 ... HV_X64_MSR_SINT15:
+        if (!has_synic) {
+            return false;
+        }
+        *val_out = env->msr_hv_synic_sint[msr - HV_X64_MSR_SINT0];
+        return true;
+    case HV_X64_MSR_STIMER0_CONFIG:
+    case HV_X64_MSR_STIMER1_CONFIG:
+    case HV_X64_MSR_STIMER2_CONFIG:
+    case HV_X64_MSR_STIMER3_CONFIG:
+        if (!has_stimer) {
+            return false;
+        }
+        *val_out = env->msr_hv_stimer_config[(msr - HV_X64_MSR_STIMER0_CONFIG) / 2];
+        return true;
+    case HV_X64_MSR_STIMER0_COUNT:
+    case HV_X64_MSR_STIMER1_COUNT:
+    case HV_X64_MSR_STIMER2_COUNT:
+    case HV_X64_MSR_STIMER3_COUNT:
+        if (!has_stimer) {
+            return false;
+        }
+        *val_out = env->msr_hv_stimer_count[(msr - HV_X64_MSR_STIMER0_COUNT) / 2];
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool x86_hv_synic_msr_write_bql(X86CPU *cpu, uint32_t msr, uint64_t val)
+{
+    CPUX86State *env = &cpu->env;
+    bool has_synic = hyperv_feat_enabled(cpu, HYPERV_FEAT_SYNIC) ||
+                     hyperv_feat_enabled(cpu, HYPERV_FEAT_STIMER);
+    bool has_stimer = hyperv_feat_enabled(cpu, HYPERV_FEAT_STIMER);
+
+    switch (msr) {
+    case HV_X64_MSR_SCONTROL:
+        if (!has_synic) {
+            return false;
+        }
+        env->msr_hv_synic_control = val;
+        return true;
+    case HV_X64_MSR_SIEFP: {
+        if (!has_synic) {
+            return false;
+        }
+        uint64_t old = env->msr_hv_synic_evt_page;
+        env->msr_hv_synic_evt_page = val;
+        if ((val & HV_SIEFP_ENABLE) &&
+            (!(old & HV_SIEFP_ENABLE) || ((old ^ val) & ~0xFFFULL))) {
+            uint8_t zero_page[4096] = { 0 };
+            address_space_write(&address_space_memory, val & ~0xFFFULL,
+                                MEMTXATTRS_UNSPECIFIED, zero_page,
+                                sizeof(zero_page));
+        }
+        return true;
+    }
+    case HV_X64_MSR_SIMP: {
+        if (!has_synic) {
+            return false;
+        }
+        uint64_t old = env->msr_hv_synic_msg_page;
+        env->msr_hv_synic_msg_page = val;
+        if ((val & HV_SIMP_ENABLE) &&
+            (!(old & HV_SIMP_ENABLE) || ((old ^ val) & ~0xFFFULL))) {
+            uint8_t zero_page[4096] = { 0 };
+            address_space_write(&address_space_memory, val & ~0xFFFULL,
+                                MEMTXATTRS_UNSPECIFIED, zero_page,
+                                sizeof(zero_page));
+        }
+        return true;
+    }
+    case HV_X64_MSR_EOM: {
+        if (!has_synic || val != 0) {
+            return false;
+        }
+        uint64_t hv_now_ns = x86_hv_ref_now_ns();
+        for (int i = 0; i < HV_STIMER_COUNT; i++) {
+            if (cpu->hv_stimers[i].msg_pending) {
+                if (x86_hv_stimer_try_post_sint_bql(cpu, i, hv_now_ns)) {
+                    cpu->hv_stimers[i].msg_pending = false;
+                }
+            }
+        }
+        return true;
+    }
+    case HV_X64_MSR_SINT0 ... HV_X64_MSR_SINT15:
+        if (!has_synic) {
+            return false;
+        }
+        if (!(val & HV_SINT_MASKED) && (val & HV_SINT_VECTOR_MASK) < 16) {
+            return false;
+        }
+        env->msr_hv_synic_sint[msr - HV_X64_MSR_SINT0] = val;
+        return true;
+    case HV_X64_MSR_STIMER0_CONFIG:
+    case HV_X64_MSR_STIMER1_CONFIG:
+    case HV_X64_MSR_STIMER2_CONFIG:
+    case HV_X64_MSR_STIMER3_CONFIG: {
+        if (!has_stimer) {
+            return false;
+        }
+        if ((val & HV_STIMER_CFG_DIRECT_MODE) &&
+            !hyperv_feat_enabled(cpu, HYPERV_FEAT_STIMER_DIRECT)) {
+            return false;
+        }
+        int idx = (int)((msr - HV_X64_MSR_STIMER0_CONFIG) / 2);
+        env->msr_hv_stimer_config[idx] = val & HV_STIMER_CFG_VALID_MASK;
+        if (val & HV_STIMER_CFG_ENABLE) {
+            x86_hv_stimer_arm_bql(cpu, idx);
+        } else {
+            x86_hv_stimer_disarm(cpu, idx);
+        }
+        return true;
+    }
+    case HV_X64_MSR_STIMER0_COUNT:
+    case HV_X64_MSR_STIMER1_COUNT:
+    case HV_X64_MSR_STIMER2_COUNT:
+    case HV_X64_MSR_STIMER3_COUNT: {
+        if (!has_stimer) {
+            return false;
+        }
+        int idx = (int)((msr - HV_X64_MSR_STIMER0_COUNT) / 2);
+        env->msr_hv_stimer_count[idx] = val;
+        if (val == 0) {
+            env->msr_hv_stimer_config[idx] &= ~HV_STIMER_CFG_ENABLE;
+            x86_hv_stimer_disarm(cpu, idx);
+        } else {
+            if (env->msr_hv_stimer_config[idx] & HV_STIMER_CFG_AUTOENABLE) {
+                env->msr_hv_stimer_config[idx] |= HV_STIMER_CFG_ENABLE;
+            }
+            if (env->msr_hv_stimer_config[idx] & HV_STIMER_CFG_ENABLE) {
+                x86_hv_stimer_arm_bql(cpu, idx);
+            }
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
 }

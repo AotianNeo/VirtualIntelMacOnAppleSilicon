@@ -578,11 +578,13 @@ public final class Engine {
         if iface.eax == 0x3123_7648 { // "Hv#1"
             let feat = machine.cpuid(leaf: 0x4000_0003, subleaf: 0)
             let enl = machine.cpuid(leaf: 0x4000_0004, subleaf: 0)
+            let fastStimer = options.hybrid && ProcessInfo.processInfo.environment["LC_HVDBT_FAST_STIMER"] != "0"
             base.storeBytes(of: Self.hvSharedVersion, toByteOffset: 0x08, as: UInt32.self)
             base.storeBytes(of: feat.eax, toByteOffset: 0x10, as: UInt32.self)
             base.storeBytes(of: feat.edx, toByteOffset: 0x14, as: UInt32.self)
             base.storeBytes(of: enl.eax, toByteOffset: 0x18, as: UInt32.self)
             base.storeBytes(of: enl.ebx, toByteOffset: 0x1C, as: UInt32.self)
+            base.storeBytes(of: UInt32(fastStimer ? 1 : 0), toByteOffset: 0x3C, as: UInt32.self)
             base.storeBytes(of: UInt32(1), toByteOffset: 0x0C, as: UInt32.self)
             base.storeBytes(of: Self.hvSharedMagic, toByteOffset: 0x00, as: UInt64.self)
         } else {
@@ -599,6 +601,9 @@ public final class Engine {
         base.storeBytes(of: UInt64(0), toByteOffset: 0x28, as: UInt64.self) // hypercall_msr
         base.storeBytes(of: UInt64(0), toByteOffset: 0x30, as: UInt64.self) // ref_tsc_msr
         base.storeBytes(of: UInt32(0), toByteOffset: 0x38, as: UInt32.self) // tsc_seq
+        let prevCtl = base.load(fromByteOffset: 0x3C, as: UInt32.self)
+        let nextCtl = (((prevCtl >> 1) &+ 1) << 1) | (prevCtl & 1)
+        base.storeBytes(of: nextCtl, toByteOffset: 0x3C, as: UInt32.self) // bump reset_gen, preserve fast_stimer enable
         for cpu in 0..<Int(MAX_VCPUS) {
             base.storeBytes(of: UInt64(0), toByteOffset: Self.hvCpuBaseOffset + cpu * Self.hvCpuStride, as: UInt64.self)
         }
@@ -748,12 +753,16 @@ public final class Engine {
             case HV_EXIT_REASON_VTIMER_ACTIVATED:
                 vtimerExits += 1
                 if options.hybrid && ctx.pointee.apic_enabled != 0 {
-                    // Hybrid in-VM APIC: deliver timer vector and rearm/disarm CNTV right here so we never need an HC_IRQ round-trip just to unmask vtimer.
+                    // Hybrid in-VM APIC + EL1 direct-mode Hyper-V STIMER:
+                    // deliver expired APIC timer directly here, and enter mon_irq whenever an
+                    // EL1 direct-mode STIMER is due (mon_irq runs hv_stimer_check() and rearms
+                    // CNTV_CVAL_EL0 cleanly with zero HC_IRQ round-trip and zero BQL).
                     let now = mach_absolute_time() &- vtimerOffset
                     let deadline = ctx.pointee.apic_deadline_cnt
                     let lvt = ctx.pointee.apic_lvt_timer
                     let masked = (lvt & 0x10000) != 0
                     var fired = false
+                    var nextApic: UInt64 = 0
                     if deadline != 0 && now >= deadline {
                         if !masked {
                             _ = engine_ctx_post_vector(ctx, UInt8(truncatingIfNeeded: lvt), false)
@@ -767,17 +776,30 @@ public final class Engine {
                             if next <= now { next = now &+ period }
                             ctx.pointee.apic_timer_start_cnt = next &- period
                             ctx.pointee.apic_deadline_cnt = next
-                            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, next)
-                            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, masked ? 2 : 1)
+                            if !masked { nextApic = next }
                         } else {
                             ctx.pointee.apic_deadline_cnt = 0
-                            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 2)
                         }
                     } else if deadline != 0 && !masked {
-                        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, deadline)
-                        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 1)
-                    } else {
+                        nextApic = deadline
+                    }
+                    let stimerDl = ctx.pointee.hv_stimer_deadline_cnt
+                    if stimerDl != 0 && now >= stimerDl {
                         hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 2)
+                        fired = true
+                    } else {
+                        let best: UInt64
+                        if nextApic != 0 && stimerDl != 0 {
+                            best = min(nextApic, stimerDl)
+                        } else {
+                            best = nextApic != 0 ? nextApic : stimerDl
+                        }
+                        if best != 0 {
+                            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, best)
+                            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 1)
+                        } else {
+                            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 2)
+                        }
                     }
                     hv_vcpu_set_vtimer_mask(vcpu, false)
                     vtimerMasked = false
@@ -1448,9 +1470,16 @@ public final class Engine {
         apicActive = ctx.pointee.apic_enabled != 0
         apicLock.unlock()
         if ctx.pointee.apic_enabled != 0 {
-            let dl = ctx.pointee.apic_deadline_cnt
-            if dl != 0 && (ctx.pointee.apic_lvt_timer & 0x10000) == 0 {
-                hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, dl)
+            let apicDl = (ctx.pointee.apic_lvt_timer & 0x10000) == 0 ? ctx.pointee.apic_deadline_cnt : 0
+            let stimerDl = ctx.pointee.hv_stimer_deadline_cnt
+            let best: UInt64
+            if apicDl != 0 && stimerDl != 0 {
+                best = min(apicDl, stimerDl)
+            } else {
+                best = apicDl != 0 ? apicDl : stimerDl
+            }
+            if best != 0 {
+                hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, best)
                 hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 1)
             } else {
                 hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 2)

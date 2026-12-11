@@ -8666,12 +8666,25 @@ static void tcg_hyperv_cpuid(X86CPU *cpu, CPUX86State *env, uint32_t index,
         break;
     case HV_CPUID_FEATURES: /* 0x40000003 */
         *eax = HV_HYPERCALL_AVAILABLE;
+        if (hyperv_feat_enabled(cpu, HYPERV_FEAT_RUNTIME)) {
+            *eax |= HV_VP_RUNTIME_AVAILABLE;
+        }
         if (hyperv_feat_enabled(cpu, HYPERV_FEAT_VPINDEX) ||
+            hyperv_feat_enabled(cpu, HYPERV_FEAT_SYNIC) ||
+            hyperv_feat_enabled(cpu, HYPERV_FEAT_STIMER) ||
             hyperv_feat_enabled(cpu, HYPERV_FEAT_TLBFLUSH)) {
             *eax |= HV_VP_INDEX_AVAILABLE;
         }
-        if (hyperv_feat_enabled(cpu, HYPERV_FEAT_TIME)) {
+        if (hyperv_feat_enabled(cpu, HYPERV_FEAT_TIME) ||
+            hyperv_feat_enabled(cpu, HYPERV_FEAT_STIMER)) {
             *eax |= HV_TIME_REF_COUNT_AVAILABLE | HV_REFERENCE_TSC_AVAILABLE;
+        }
+        if (hyperv_feat_enabled(cpu, HYPERV_FEAT_SYNIC) ||
+            hyperv_feat_enabled(cpu, HYPERV_FEAT_STIMER)) {
+            *eax |= HV_SYNIC_AVAILABLE;
+        }
+        if (hyperv_feat_enabled(cpu, HYPERV_FEAT_STIMER)) {
+            *eax |= HV_SYNTIMERS_AVAILABLE;
         }
         if (hyperv_feat_enabled(cpu, HYPERV_FEAT_VAPIC)) {
             *eax |= HV_APIC_ACCESS_AVAILABLE;
@@ -8686,13 +8699,17 @@ static void tcg_hyperv_cpuid(X86CPU *cpu, CPUX86State *env, uint32_t index,
         if (hyperv_feat_enabled(cpu, HYPERV_FEAT_TLBFLUSH_EXT)) {
             *edx |= HV_EXT_GVA_RANGES_FLUSH_AVAILABLE;
         }
+        if (hyperv_feat_enabled(cpu, HYPERV_FEAT_STIMER_DIRECT)) {
+            *edx |= HV_STIMER_DIRECT_MODE_AVAILABLE;
+        }
         break;
     case HV_CPUID_ENLIGHTMENT_INFO: /* 0x40000004 */
         if (hyperv_feat_enabled(cpu, HYPERV_FEAT_RELAXED)) {
             *eax |= HV_RELAXED_TIMING_RECOMMENDED;
         }
         if (hyperv_feat_enabled(cpu, HYPERV_FEAT_VAPIC)) {
-            *eax |= HV_APIC_ACCESS_RECOMMENDED;
+            *eax |= HV_APIC_ACCESS_RECOMMENDED |
+                    HV_DEPRECATING_AEOI_RECOMMENDED;
         }
         if (hyperv_feat_enabled(cpu, HYPERV_FEAT_TLBFLUSH)) {
             *eax |= HV_REMOTE_TLB_FLUSH_RECOMMENDED |
@@ -9645,6 +9662,11 @@ static void x86_cpu_reset_hold(Object *obj, ResetType type)
 
     env->xcr0 = xcr0;
     cpu_x86_update_cr4(env, cr4);
+#ifndef CONFIG_USER_ONLY
+    if (!kvm_enabled()) {
+        x86_hv_synic_reset(cpu);
+    }
+#endif
 
     /*
      * SDM 11.11.5 requires:
@@ -10495,6 +10517,7 @@ static void x86_cpu_unrealizefn(DeviceState *dev)
     X86CPUClass *xcc = X86_CPU_GET_CLASS(dev);
 
 #ifndef CONFIG_USER_ONLY
+    x86_hv_synic_unrealize(cpu);
     cpu_remove_sync(CPU(dev));
     qemu_unregister_reset(x86_cpu_machine_reset_cb, dev);
 #endif

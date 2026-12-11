@@ -515,6 +515,12 @@ static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
         bql_unlock();
         return ret >= 0;
     }
+    if (msr >= 0x40000080u && msr <= 0x400000B7u) {
+        bql_lock();
+        bool ok = x86_hv_synic_msr_read_bql(x86_cpu, msr, value);
+        bql_unlock();
+        return ok;
+    }
     switch (msr) {
     case MSR_IA32_APICBASE:
         bql_lock();
@@ -646,6 +652,17 @@ static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
         }
         bql_unlock();
         return ret >= 0;
+    }
+    if (msr >= 0x40000080u && msr <= 0x400000B7u) {
+        bql_lock();
+        if (!HV(cs)->in_engine_apic) {
+            hvdbt_sync_eoi_to_apic(cs);
+            hvdbt_sync_tpr(cs, false);
+        }
+        bool ok = x86_hv_synic_msr_write_bql(x86_cpu, msr, value);
+        hvdbt_after_device(cs);
+        bql_unlock();
+        return ok;
     }
     switch (msr) {
     case MSR_PAT:
