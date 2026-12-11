@@ -38,6 +38,9 @@ typedef struct {
     void (*cpuid_ex)(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
                      uint64_t cr3, uint64_t cr0, uint64_t cr4, uint64_t efer, uint64_t xcr0, uint32_t cpl,
                      uint32_t out[4]);
+    // Optional QoS/activity hook for hybrid hosts (in-engine HLT enter/exit, vtimer, translation).
+    // Returns max sleep cap in nanoseconds (0 = no cap) when called with hlt_enter=true.
+    uint64_t (*qos_sample)(void *opaque, bool hlt_enter, bool hlt_exit);
 } EngineMachineOps;
 
 enum {

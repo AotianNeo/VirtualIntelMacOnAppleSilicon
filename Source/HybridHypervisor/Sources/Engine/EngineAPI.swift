@@ -54,6 +54,9 @@ final class CMachine: EngineMachine {
     func syscall(_ state: UnsafeMutablePointer<EngineCtx>, engine: Engine) throws {
         throw EngineError.stop("syscall with no shim: the C API is the kernel model")
     }
+    func qosSample(hltEnter: Bool, hltExit: Bool) -> UInt64 {
+        ops.qos_sample?(ops.opaque, hltEnter, hltExit) ?? 0
+    }
 }
 
 private final class Handle {

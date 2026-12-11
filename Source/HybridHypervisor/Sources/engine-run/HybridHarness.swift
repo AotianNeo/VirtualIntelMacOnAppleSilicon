@@ -271,7 +271,8 @@ final class HybridHarness {
                 } else if leaf == 0xD && subleaf == 0 {
                     out[1] = (xcr0 & 4) != 0 ? 832 : 576
                 }
-            })
+            },
+            qos_sample: nil)
         guard let created = engine_create(&config, &ops) else { return 3 }
         machineOps = ops
         if ProcessInfo.processInfo.environment["ENGINE_HYBRID_SMP"] == "1" { engine_prepare_count(created, 2) }

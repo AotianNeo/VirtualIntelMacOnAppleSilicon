@@ -96,7 +96,8 @@ final class CAPIHarness {
             apic_eoi: { _, _ in CAPIHarness.current!.eois += 1 },
             apic_icr: { _, _ in },
             poll_and_ack_interrupt: nil,
-            cpuid_ex: nil)
+            cpuid_ex: nil,
+            qos_sample: nil)
         handle = engine_create(&config, &ops)
         let ram = engine_ram(handle)!
         let root = KernelGuest.buildBootTables(image: image, ram: ram, ramBytes: config.ram_bytes)

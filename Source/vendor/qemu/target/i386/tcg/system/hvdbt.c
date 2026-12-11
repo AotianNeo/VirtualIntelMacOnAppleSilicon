@@ -19,6 +19,9 @@
 #include "qemu/osdep.h"
 #include <mach/mach_time.h>
 #ifdef __APPLE__
+#include <mach/mach_init.h>
+#include <mach/task.h>
+#include <mach/task_policy.h>
 #include <pthread/qos.h>
 #endif
 #include "qemu/error-report.h"
@@ -73,12 +76,21 @@ static struct {
     bool hpet_fast;
     bool pm_tmr_synced;
     bool pm_tmr_fast;
+    uint64_t qos_busy_mask;
+    uint32_t qos_compute_active;
+    uint64_t qos_idle_since_ns;
 } hv;
+
+#ifdef __APPLE__
+static pthread_mutex_t hv_qos_policy_lock = PTHREAD_MUTEX_INITIALIZER;
+static int hv_qos_task_fg_cur = -1;
+#endif
 
 /* As the engine's MAX_VCPUS. */
 #define HVDBT_MAX_CPUS 64
 
 typedef struct {
+    CPUState *cs;
     EngineHandle *engine;
     bool in_engine;
     bool in_engine_apic;
@@ -95,9 +107,14 @@ typedef struct {
     char refused[64]; /* why the vCPU is on TCG, while it is */
     bool dump_done;
     uint8_t qos_tier;
-    int64_t qos_win_start_ns;
-    int64_t qos_busy_ns;
-    int64_t qos_hold_until_ns;
+    bool qos_need_reset;
+    uint64_t qos_win_start_ns;
+    uint64_t qos_win_cpu_ns;
+    uint64_t qos_last_wall_ns;
+    uint64_t qos_last_cpu_ns;
+    uint64_t qos_burst_cpu_ns;
+    uint64_t qos_burst_start_ns;
+    uint64_t qos_hold_until_ns;
     /* Per-vCPU shared pointers into EngineCtx for EL1 deferred edge-EOI sync. */
     uint32_t *eoi_isr, *eoi_tmr, *eoi_vapic, *eoi_pending;
     /* Per-vCPU lockless HLT sleep state (avoids BQL + TCG fallback on every idle HLT). */
@@ -109,6 +126,9 @@ typedef struct {
 
 static HvCpu hv_cpus[HVDBT_MAX_CPUS];
 #define HV(cs) (&hv_cpus[(cs)->cpu_index])
+
+static uint64_t hvdbt_qos_sample(HvCpu *cpu, bool from_hlt_enter, bool from_hlt_exit);
+static void hvdbt_qos_sample_throttled(HvCpu *cpu);
 
 /* ENGINE_AP_TCG=1: keep every AP on TCG, even when its state is live. For validating a fresh
  * multi-vCPU Windows installation while the AP hand-off bugchecks (0xFC/0x0A). The BSP is unchanged. */
@@ -303,6 +323,7 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
     address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
     hvdbt_after_device(opaque);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV((CPUState *)opaque));
     return v;
 }
 
@@ -395,6 +416,7 @@ static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t
     }
     hvdbt_after_device(cs);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV(cs));
 }
 
 static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
@@ -408,6 +430,7 @@ static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
     address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, size);
     hvdbt_after_device(opaque);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV((CPUState *)opaque));
     return v;
 }
 
@@ -477,6 +500,7 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
     address_space_write(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &value, size);
     hvdbt_after_device(opaque);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV((CPUState *)opaque));
 }
 
 static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
@@ -717,7 +741,7 @@ static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64
 
 static int hvdbt_qos_policy(void)
 {
-    static int mode = -1; /* 0=user_initiated (default), 1=perf, 2=eco, 3=adaptive */
+    static int mode = -1; /* 0=adaptive (opt-in), 1=perf, 2=eco, 3=off (default: steady user_initiated) */
     if (unlikely(mode < 0)) {
         const char *s = getenv("LC_HVDBT_QOS");
         if (s && strcmp(s, "perf") == 0) {
@@ -725,32 +749,129 @@ static int hvdbt_qos_policy(void)
         } else if (s && strcmp(s, "eco") == 0) {
             mode = 2;
         } else if (s && strcmp(s, "adaptive") == 0) {
-            mode = 3;
-        } else {
             mode = 0;
+        } else {
+            mode = 3;
         }
     }
     return mode;
 }
 
-static void hvdbt_apply_qos_tier(HvCpu *cpu, uint8_t tier)
+static inline uint64_t hvdbt_monotonic_ns(void)
 {
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    int64_t t = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    return t > 0 ? (uint64_t)t : 0ULL;
+#endif
+}
+
+static inline uint64_t hvdbt_thread_cpu_ns(void)
+{
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+#else
+    return hvdbt_monotonic_ns();
+#endif
+}
+
+/* Switch QEMU's Mach task category between TASK_FOREGROUND_APPLICATION during
+ * active tier >= 3 guest compute bursts and TASK_DEFAULT_APPLICATION when all
+ * vCPUs are idle so macOS timer coalescing and energy-efficient placement
+ * apply without throttling background compute bursts. */
+static void hvdbt_set_task_compute_active(bool active)
+{
+#ifdef __APPLE__
+    int want = active ? 1 : 0;
+    pthread_mutex_lock(&hv_qos_policy_lock);
+    if (hv_qos_task_fg_cur != want) {
+        hv_qos_task_fg_cur = want;
+        task_category_policy_data_t cat = {
+            .role = active ? TASK_FOREGROUND_APPLICATION
+                           : TASK_DEFAULT_APPLICATION
+        };
+        (void)task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY,
+                              (task_policy_t)&cat, TASK_CATEGORY_POLICY_COUNT);
+    }
+    pthread_mutex_unlock(&hv_qos_policy_lock);
+#else
+    (void)active;
+#endif
+}
+
+static void hvdbt_qos_update_compute_state(HvCpu *cpu, uint8_t new_tier, uint64_t wall_now)
+{
+    int idx = cpu->cs ? cpu->cs->cpu_index : -1;
+    if (idx < 0 || idx >= HVDBT_MAX_CPUS) {
+        return;
+    }
+    uint64_t bit = 1ULL << idx;
+    /* Only P-core compute bursts (tier >= 3: >= 4 ms dense burst or >= 25% duty)
+     * raise TASK_FOREGROUND_APPLICATION; tier-2 (13%..24%) blips stay default. */
+    if (new_tier >= 3) {
+        uint64_t old = __atomic_fetch_or(&hv.qos_busy_mask, bit, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&hv.qos_idle_since_ns, 0ULL, __ATOMIC_RELEASE);
+        if (old == 0 || !__atomic_load_n(&hv.qos_compute_active, __ATOMIC_ACQUIRE)) {
+            if (__atomic_exchange_n(&hv.qos_compute_active, 1u, __ATOMIC_SEQ_CST) == 0u) {
+                hvdbt_set_task_compute_active(true);
+            }
+        }
+    } else {
+        uint64_t after = __atomic_and_fetch(&hv.qos_busy_mask, ~bit, __ATOMIC_SEQ_CST);
+        if (after == 0) {
+            uint64_t expected = 0ULL;
+            __atomic_compare_exchange_n(&hv.qos_idle_since_ns, &expected, wall_now,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+static void hvdbt_qos_maybe_release_compute(uint64_t wall_now)
+{
+    if (!__atomic_load_n(&hv.qos_compute_active, __ATOMIC_RELAXED)) {
+        return;
+    }
+    if (__atomic_load_n(&hv.qos_busy_mask, __ATOMIC_ACQUIRE) != 0) {
+        return;
+    }
+    uint64_t since = __atomic_load_n(&hv.qos_idle_since_ns, __ATOMIC_ACQUIRE);
+    if (since != 0 && wall_now > since && (wall_now - since) >= 1000000000ULL) {
+        if (__atomic_load_n(&hv.qos_busy_mask, __ATOMIC_SEQ_CST) == 0 &&
+            __atomic_exchange_n(&hv.qos_compute_active, 0u, __ATOMIC_SEQ_CST) == 1u) {
+            /* Dekker re-check against concurrent 0 -> non-zero busy transition. */
+            if (__atomic_load_n(&hv.qos_busy_mask, __ATOMIC_SEQ_CST) != 0) {
+                if (__atomic_exchange_n(&hv.qos_compute_active, 1u, __ATOMIC_SEQ_CST) == 0u) {
+                    hvdbt_set_task_compute_active(true);
+                }
+            } else {
+                hvdbt_set_task_compute_active(false);
+            }
+        }
+    }
+}
+
+/* Steady QOS_CLASS_USER_INITIATED (tier 3) by default; opt-in 3-tier adaptive QoS
+ * via LC_HVDBT_QOS=adaptive (never QOS_CLASS_BACKGROUND to avoid Darwin BG throttling):
+ *   tier 1: QOS_CLASS_UTILITY          (0x11, E-core placement for idle / <=12% duty)
+ *   tier 2: QOS_CLASS_DEFAULT          (0x15, medium load 13%..24% duty)
+ *   tier 3: QOS_CLASS_USER_INITIATED   (0x19, default steady / P-core >=0.5 ms burst or >=25% duty)
+ *   tier 4: QOS_CLASS_USER_INTERACTIVE (0x21, explicit LC_HVDBT_QOS=perf only) */
+static void hvdbt_apply_qos_tier(HvCpu *cpu, uint8_t tier, uint64_t wall_now)
+{
+    hvdbt_qos_update_compute_state(cpu, tier, wall_now);
 #ifdef __APPLE__
     if (cpu->qos_tier == tier) {
         return;
     }
     cpu->qos_tier = tier;
-    /* Adapted from AotianNeo/VirtualIntelMacOnAppleSilicon@f009d5e7:
-     * default steady QOS_CLASS_USER_INITIATED avoids priority inversion
-     * against interactive Metal/display threads; perf/eco/adaptive opt-ins
-     * via LC_HVDBT_QOS. */
-    qos_class_t cls = QOS_CLASS_DEFAULT;
-    if (tier == 3) {
+    qos_class_t cls = QOS_CLASS_UTILITY;
+    if (tier == 4) {
         cls = QOS_CLASS_USER_INTERACTIVE;
-    } else if (tier == 2) {
+    } else if (tier == 3) {
         cls = QOS_CLASS_USER_INITIATED;
-    } else if (tier == 4) {
-        cls = QOS_CLASS_UTILITY;
+    } else if (tier == 2) {
+        cls = QOS_CLASS_DEFAULT;
     }
     pthread_set_qos_class_self_np(cls, 0);
 #else
@@ -763,54 +884,147 @@ static void hvdbt_set_qos(CPUState *cs)
 {
     HvCpu *cpu = HV(cs);
     int policy = hvdbt_qos_policy();
-    int64_t now_ns = (policy == 3) ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
-    cpu->qos_win_start_ns = now_ns;
-    cpu->qos_busy_ns = 0;
+    uint64_t wall_now = hvdbt_monotonic_ns();
+    uint64_t cpu_now = hvdbt_thread_cpu_ns();
+    cpu->qos_win_start_ns = wall_now;
+    cpu->qos_win_cpu_ns = 0;
+    cpu->qos_last_wall_ns = wall_now;
+    cpu->qos_last_cpu_ns = cpu_now;
+    cpu->qos_burst_cpu_ns = 0;
+    cpu->qos_burst_start_ns = wall_now;
     if (policy == 1) {
-        hvdbt_apply_qos_tier(cpu, 3);
-    } else if (policy == 2) {
-        hvdbt_apply_qos_tier(cpu, 4);
-    } else if (policy == 3) {
-        if (cs->cpu_index == 0) {
-            cpu->qos_hold_until_ns = now_ns + 2000000000LL;
-            hvdbt_apply_qos_tier(cpu, 2);
-        } else {
-            cpu->qos_hold_until_ns = 0;
-            hvdbt_apply_qos_tier(cpu, 1);
-        }
-    } else {
         cpu->qos_hold_until_ns = 0;
-        hvdbt_apply_qos_tier(cpu, 2);
+        hvdbt_apply_qos_tier(cpu, 4, wall_now);
+    } else if (policy == 2) {
+        cpu->qos_hold_until_ns = 0;
+        hvdbt_apply_qos_tier(cpu, 1, wall_now);
+        if (cs->cpu_index == 0) {
+            hvdbt_set_task_compute_active(false);
+        }
+    } else if (policy == 3) {
+        cpu->qos_hold_until_ns = 0;
+        hvdbt_apply_qos_tier(cpu, 3, wall_now);
+    } else {
+        cpu->qos_hold_until_ns = wall_now + 2000000000ULL;
+        hvdbt_apply_qos_tier(cpu, 3, wall_now);
     }
 }
 
-static inline void hvdbt_update_qos_after_run(HvCpu *cpu, int64_t t_enter, int64_t t_leave)
+static uint64_t hvdbt_qos_sleep_cap_ns(HvCpu *cpu, uint64_t wall_now)
 {
-    if (hvdbt_qos_policy() != 3) {
+    (void)cpu;
+    uint64_t cap = 0;
+    if (__atomic_load_n(&hv.qos_compute_active, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&hv.qos_busy_mask, __ATOMIC_ACQUIRE) == 0) {
+        uint64_t since = __atomic_load_n(&hv.qos_idle_since_ns, __ATOMIC_ACQUIRE);
+        if (since != 0) {
+            uint64_t rel_at = since + 1000000000ULL;
+            uint64_t wait_rel = rel_at > wall_now
+                ? (rel_at - wall_now + 2000000ULL) : 50000000ULL;
+            if (cap == 0 || wait_rel < cap) {
+                cap = wait_rel;
+            }
+        }
+    }
+    return cap;
+}
+
+/* Measure real thread CPU time (CLOCK_THREAD_CPUTIME_ID) so BQL waits, HLT sleep,
+ * or host preemptions never falsely promote an idle vCPU to P/Super cores. Burst
+ * accumulation requires >= 50% CPU density so sparse idle timer ticks cannot
+ * accumulate into false promotions. */
+static uint64_t hvdbt_qos_sample(HvCpu *cpu, bool from_hlt_enter, bool from_hlt_exit)
+{
+    if (hvdbt_qos_policy() != 0) {
+        return 0;
+    }
+    uint64_t wall_now = hvdbt_monotonic_ns();
+    uint64_t cpu_now = hvdbt_thread_cpu_ns();
+    if (unlikely(cpu->qos_win_start_ns == 0)) {
+        cpu->qos_win_start_ns = wall_now;
+        cpu->qos_last_wall_ns = wall_now;
+        cpu->qos_last_cpu_ns = cpu_now;
+        cpu->qos_win_cpu_ns = 0;
+        cpu->qos_burst_cpu_ns = 0;
+        cpu->qos_burst_start_ns = wall_now;
+        return from_hlt_enter ? hvdbt_qos_sleep_cap_ns(cpu, wall_now) : 0;
+    }
+
+    uint64_t cpu_dt = cpu_now > cpu->qos_last_cpu_ns ? (cpu_now - cpu->qos_last_cpu_ns) : 0ULL;
+    cpu->qos_last_wall_ns = wall_now;
+    cpu->qos_last_cpu_ns = cpu_now;
+    cpu->qos_win_cpu_ns += cpu_dt;
+
+    if (cpu->qos_burst_cpu_ns == 0) {
+        cpu->qos_burst_start_ns = wall_now > cpu_dt ? (wall_now - cpu_dt) : wall_now;
+    }
+    cpu->qos_burst_cpu_ns += cpu_dt;
+    uint64_t burst_wall = wall_now > cpu->qos_burst_start_ns ? (wall_now - cpu->qos_burst_start_ns) : 0ULL;
+    /* Discard sparse idle accumulation (< 50% CPU density across > 12 ms wall time). */
+    if (burst_wall > 12000000ULL && cpu->qos_burst_cpu_ns * 2ULL < burst_wall) {
+        cpu->qos_burst_cpu_ns = cpu_dt;
+        cpu->qos_burst_start_ns = wall_now > cpu_dt ? (wall_now - cpu_dt) : wall_now;
+        burst_wall = cpu_dt;
+    }
+    /* Instant promotion to P/Super cores on >= 0.5 ms dense thread CPU burst. */
+    if (cpu->qos_burst_cpu_ns >= 500000ULL &&
+        (burst_wall <= 1000000ULL || cpu->qos_burst_cpu_ns * 2ULL >= burst_wall)) {
+        cpu->qos_hold_until_ns = wall_now + 300000000ULL;
+        if (cpu->qos_tier < 3) {
+            hvdbt_apply_qos_tier(cpu, 3, wall_now);
+        }
+    }
+    (void)from_hlt_exit;
+
+    uint64_t win_ns = wall_now > cpu->qos_win_start_ns ? (wall_now - cpu->qos_win_start_ns) : 0ULL;
+    if (win_ns >= 50000000ULL) {
+        uint64_t pct = (cpu->qos_win_cpu_ns * 100ULL) / win_ns;
+        if (pct > 100ULL) {
+            pct = 100ULL;
+        }
+        cpu->qos_win_start_ns = wall_now;
+        cpu->qos_win_cpu_ns = 0;
+        if (pct >= 25ULL) {
+            cpu->qos_hold_until_ns = wall_now + 300000000ULL;
+            hvdbt_apply_qos_tier(cpu, 3, wall_now);
+        } else if (pct > 12ULL) {
+            cpu->qos_burst_cpu_ns = 0;
+            cpu->qos_burst_start_ns = wall_now;
+            if (cpu->qos_tier < 2 || wall_now >= cpu->qos_hold_until_ns) {
+                hvdbt_apply_qos_tier(cpu, 2, wall_now);
+            }
+        } else {
+            cpu->qos_burst_cpu_ns = 0;
+            cpu->qos_burst_start_ns = wall_now;
+            if (wall_now >= cpu->qos_hold_until_ns) {
+                hvdbt_apply_qos_tier(cpu, 1, wall_now);
+            }
+        }
+    }
+    hvdbt_qos_maybe_release_compute(wall_now);
+    return from_hlt_enter ? hvdbt_qos_sleep_cap_ns(cpu, wall_now) : 0;
+}
+
+static void hvdbt_qos_sample_throttled(HvCpu *cpu)
+{
+    if (hvdbt_qos_policy() != 0) {
         return;
     }
-    int64_t slice_ns = t_leave > t_enter ? (t_leave - t_enter) : 0;
-    cpu->qos_busy_ns += slice_ns;
-
-    if (slice_ns >= 8000000LL) {
-        cpu->qos_hold_until_ns = t_leave + 350000000LL;
-        if (cpu->qos_tier < 2) {
-            hvdbt_apply_qos_tier(cpu, 2);
-        }
+    uint64_t wall_now = hvdbt_monotonic_ns();
+    if (wall_now > cpu->qos_last_wall_ns && (wall_now - cpu->qos_last_wall_ns) >= 2000000ULL) {
+        (void)hvdbt_qos_sample(cpu, false, false);
     }
+}
 
-    int64_t win_ns = t_leave - cpu->qos_win_start_ns;
-    if (unlikely(win_ns >= 50000000LL)) {
-        uint64_t pct = (uint64_t)cpu->qos_busy_ns * 100ULL / (uint64_t)win_ns;
-        cpu->qos_win_start_ns = t_leave;
-        cpu->qos_busy_ns = 0;
-        if (pct >= 25) {
-            cpu->qos_hold_until_ns = t_leave + 350000000LL;
-            hvdbt_apply_qos_tier(cpu, 2);
-        } else if (pct <= 12 && t_leave >= cpu->qos_hold_until_ns) {
-            hvdbt_apply_qos_tier(cpu, 1);
-        }
+static uint64_t hvdbt_qos_callback(void *opaque, bool hlt_enter, bool hlt_exit)
+{
+    CPUState *cs = opaque;
+    HvCpu *cpu = HV(cs);
+    if (hlt_enter || hlt_exit) {
+        return hvdbt_qos_sample(cpu, hlt_enter, hlt_exit);
     }
+    hvdbt_qos_sample_throttled(cpu);
+    return 0;
 }
 
 /*
@@ -889,6 +1103,7 @@ static bool hvdbt_has_interrupt(void *opaque)
     }
     hard = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
     bql_unlock();
+    hvdbt_qos_sample_throttled(cpu);
     return hard;
 }
 
@@ -928,6 +1143,7 @@ static int hvdbt_acknowledge_interrupt(void *opaque)
         hvdbt_publish_irr_prio(cs);
     }
     bql_unlock();
+    hvdbt_qos_sample_throttled(cpu);
     return vector;
 }
 
@@ -981,6 +1197,7 @@ static int hvdbt_poll_and_ack_interrupt(void *opaque, bool can_ack, bool *still_
         hvdbt_publish_irr_prio(cs);
     }
     bql_unlock();
+    hvdbt_qos_sample_throttled(cpu);
     return vector;
 }
 
@@ -991,11 +1208,12 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
 {
     CPUState *cs = opaque;
     HvCpu *cpu = HV(cs);
-    (void)deadline_ns;
 
-    if (!cpu->hlt_init || hvdbt_must_leave(cs)) {
+    if (!qatomic_load_acquire(&cpu->hlt_init) || hvdbt_must_leave(cs)) {
         return false;
     }
+
+    uint64_t qos_cap_ns = hvdbt_qos_sample(cpu, true, false);
 
     /* Flush any EL1-deferred EOIs or lazy TPR drops into QEMU's APIC before
      * sleeping, otherwise QEMU's apic_update_irq() can see a stale ISR/TPR
@@ -1022,22 +1240,75 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
         return !cpu_test_interrupt(cs, OTHER_INTERRUPTS);
     }
 
+    uint64_t deadline_abs_ns = 0;
+    if (deadline_ns != 0) {
+        uint64_t clamped = MIN(deadline_ns, 3600ULL * 1000000000ULL);
+        deadline_abs_ns = hvdbt_monotonic_ns() + clamped;
+    }
+
     cpu_exec_end(cs);
     pthread_mutex_lock(&cpu->hlt_lock);
     while (!cpu->hlt_kicked && !hvdbt_must_leave(cs) &&
            !cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | CPU_INTERRUPT_HARD | OTHER_INTERRUPTS)) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 50000000L; /* 50 ms safety ceiling */
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec += 1;
-            ts.tv_nsec -= 1000000000L;
+        uint64_t wait_ns = 0;
+        bool is_qos_cap = false;
+        if (deadline_abs_ns != 0) {
+            uint64_t now_ns = hvdbt_monotonic_ns();
+            if (now_ns >= deadline_abs_ns) {
+                break;
+            }
+            wait_ns = deadline_abs_ns - now_ns;
         }
-        pthread_cond_timedwait(&cpu->hlt_cond, &cpu->hlt_lock, &ts);
+        if (qos_cap_ns != 0 && (wait_ns == 0 || qos_cap_ns < wait_ns)) {
+            wait_ns = qos_cap_ns;
+            is_qos_cap = true;
+        }
+        if (wait_ns != 0) {
+            if (wait_ns <= 1000ULL) {
+                if (is_qos_cap) {
+                    pthread_mutex_unlock(&cpu->hlt_lock);
+                    qos_cap_ns = hvdbt_qos_sample(cpu, true, false);
+                    pthread_mutex_lock(&cpu->hlt_lock);
+                    continue;
+                }
+                break;
+            }
+            int rc;
+#ifdef __APPLE__
+            struct timespec rel_ts = {
+                .tv_sec = (time_t)(wait_ns / 1000000000ULL),
+                .tv_nsec = (long)(wait_ns % 1000000000ULL),
+            };
+            rc = pthread_cond_timedwait_relative_np(&cpu->hlt_cond, &cpu->hlt_lock, &rel_ts);
+#else
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += (time_t)(wait_ns / 1000000000ULL);
+            ts.tv_nsec += (long)(wait_ns % 1000000000ULL);
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            rc = pthread_cond_timedwait(&cpu->hlt_cond, &cpu->hlt_lock, &ts);
+#endif
+            if (rc == ETIMEDOUT) {
+                if (is_qos_cap) {
+                    pthread_mutex_unlock(&cpu->hlt_lock);
+                    qos_cap_ns = hvdbt_qos_sample(cpu, true, false);
+                    pthread_mutex_lock(&cpu->hlt_lock);
+                    continue;
+                }
+                break;
+            }
+        } else {
+            pthread_cond_wait(&cpu->hlt_cond, &cpu->hlt_lock);
+        }
     }
     cpu->hlt_kicked = false;
     pthread_mutex_unlock(&cpu->hlt_lock);
     cpu_exec_start(cs);
+
+    (void)hvdbt_qos_sample(cpu, false, true);
 
     if (hvdbt_must_leave(cs) || cpu_test_interrupt(cs, OTHER_INTERRUPTS)) {
         return false;
@@ -1071,6 +1342,7 @@ static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
         ioapic_eoi_broadcast(vector);
         hvdbt_after_device(opaque);
         bql_unlock();
+        hvdbt_qos_sample_throttled(HV(cs));
         return;
     }
     APICCommonState *apic = X86_CPU(cs)->apic_state;
@@ -1087,6 +1359,7 @@ static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
     hvdbt_mirror_apic_to_ctx(cs);
     hvdbt_after_device(cs);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV(cs));
 }
 
 /* The write to the low word, with the high word from the monitor's copy: see hybrid_icr_hi. */
@@ -1110,6 +1383,7 @@ static void hvdbt_apic_icr(void *opaque, uint64_t icr)
     }
     hvdbt_after_device(opaque);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV(cs));
 }
 
 /* ---- State ---- */
@@ -1611,6 +1885,7 @@ static void hvdbt_set_ops(EngineMachineOps *ops, CPUState *cs)
         .apic_eoi = hvdbt_apic_eoi,
         .apic_icr = hvdbt_apic_icr,
         .poll_and_ack_interrupt = hvdbt_poll_and_ack_interrupt,
+        .qos_sample = hvdbt_qos_callback,
     };
 }
 
@@ -1627,6 +1902,13 @@ static void hvdbt_reset(void *opaque)
         engine_set_hpet(hv.engine, false, 0);
         engine_set_pm_tmr(hv.engine, false, 0);
     }
+    if (hvdbt_qos_policy() == 0) {
+        __atomic_store_n(&hv.qos_busy_mask, 0ULL, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&hv.qos_idle_since_ns, 0ULL, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&hv.qos_compute_active, 0u, __ATOMIC_SEQ_CST) != 0u) {
+            hvdbt_set_task_compute_active(false);
+        }
+    }
     for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
         hv_cpus[i].in_engine_apic = false;
         hv_cpus[i].until_kernel = true;
@@ -1637,6 +1919,7 @@ static void hvdbt_reset(void *opaque)
         hv_cpus[i].fallback_quantum = false;
         hv_cpus[i].fallback_left = 0;
         hv_cpus[i].transition_guard = false;
+        hv_cpus[i].qos_need_reset = true;
     }
 }
 
@@ -1688,8 +1971,10 @@ static bool hvdbt_create(CPUState *cs)
     hv.ram_base = memory_region_get_ram_addr(ms->ram);
     hv.ram_bytes = ms->ram_size;
     hv.below_4g = x86ms->above_4g_mem_size ? x86ms->below_4g_mem_size : ms->ram_size;
+    HV(cs)->cs = cs;
     HV(cs)->protect_all = true;
     HV(cs)->engine = engine;
+    HV(cs)->qos_need_reset = false;
     hvdbt_set_qos(cs);
     hv.engine = engine; /* hvdbt_mark_device reads it, and nothing else can until the release below */
 
@@ -1736,7 +2021,9 @@ static bool hvdbt_create_secondary(CPUState *cs)
         error_report("hvdbt: vCPU %d would not join the engine", cs->cpu_index);
         return false;
     }
+    cpu->cs = cs;
     cpu->protect_all = true;
+    cpu->qos_need_reset = false;
     hvdbt_set_qos(cs);
     if (tally) {
         g_autofree char *path = g_strdup_printf("%s.cpu%d", tally, cs->cpu_index);
@@ -2002,11 +2289,15 @@ static void hvdbt_run(CPUState *cs)
         engine_apic_eoi_ptrs(cpu->engine, &cpu->eoi_isr, &cpu->eoi_tmr,
                              &cpu->eoi_vapic, &cpu->eoi_pending);
     }
-    if (!cpu->hlt_init) {
+    if (!qatomic_load_acquire(&cpu->hlt_init)) {
         pthread_mutex_init(&cpu->hlt_lock, NULL);
         pthread_cond_init(&cpu->hlt_cond, NULL);
         cpu->hlt_kicked = false;
-        cpu->hlt_init = true;
+        qatomic_store_release(&cpu->hlt_init, true);
+    }
+    if (unlikely(cpu->qos_need_reset)) {
+        cpu->qos_need_reset = false;
+        hvdbt_set_qos(cs);
     }
     if (cpu->tcg_ran) { /* the flush runs from the work queue, then the TB miss brings control back. It is exclusive: with several vCPUs, it stops the others at a boundary */
         cpu->tcg_ran = false;
@@ -2034,12 +2325,8 @@ static void hvdbt_run(CPUState *cs)
      */
     bql_unlock();
     cpu_exec_start(cs);
-    bool track_qos = (hvdbt_qos_policy() == 3);
-    int64_t run_enter_ns = track_qos ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
     result = engine_run(cpu->engine);
-    if (unlikely(track_qos)) {
-        hvdbt_update_qos_after_run(cpu, run_enter_ns, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
-    }
+    (void)hvdbt_qos_sample(cpu, false, false);
     cpu_exec_end(cs);
     bql_lock();
     qatomic_set(&cpu->in_engine, false);
@@ -2086,7 +2373,7 @@ static void hvdbt_kick(CPUState *cs)
         engine_set_irq_line(cpu->engine, true);
         engine_kick(cpu->engine);
     }
-    if (cpu->hlt_init) {
+    if (qatomic_load_acquire(&cpu->hlt_init)) {
         pthread_mutex_lock(&cpu->hlt_lock);
         cpu->hlt_kicked = true;
         pthread_cond_signal(&cpu->hlt_cond);
