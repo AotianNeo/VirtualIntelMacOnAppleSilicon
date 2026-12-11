@@ -1196,6 +1196,15 @@ static void emit_x87_flush_d_guard(void) {
     svc(SVC_X87_FLUSH_D);
     *clean |= (u32)(tr_cc - clean) << 5;
 }
+// Returns 1 if (reg == rm) always produces all-zero, 2 if all-ones, 0 otherwise.
+static inline int sse_same_reg_const(int opc) {
+    if (opc == 0xEF || (opc >= 0xF8 && opc <= 0xFB)) // pxor, psubb/w/d/q
+        return 1;
+    if (opc >= 0x74 && opc <= 0x76) // pcmpeqb/w/d
+        return 2;
+    return 0;
+}
+
 void emit_sse(const Insn *in, int live);
 static void emit_mmx(const Insn *in, int live) {
     enum { A = 28, B = 29 }; // the operations use v24-v27 and V_MEM
@@ -1290,6 +1299,11 @@ static void emit_mmx(const Insn *in, int live) {
             mmx_enter();
             return;
         default: { // two operands, the second register or memory
+            int ckind = (in->rm_reg && dm == sm) ? sse_same_reg_const(opc) : 0;
+            if (ckind != 0) {
+                E((ckind == 1 ? 0x0F00E400u : 0x0F07E7E0u) | (u32)A); // movi dA.8b, #0 / #0xff
+                break;
+            }
             mm_ldst(true, A, dm);
             if (in->rm_reg)
                 mm_ldst(true, B, sm);
@@ -1588,6 +1602,13 @@ void emit_sse(const Insn *in, int live) {
     if (intop && pfx != 0x66 && !(opc == 0x6F || opc == 0x70 || opc == 0xD6 || opc == 0xF0)) {
         bad(in, "unsupported prefix on an integer SSE opcode");
         return;
+    }
+    if (pfx == 0x66 && in->rm_reg && d == in->rm) {
+        int ckind = sse_same_reg_const(opc);
+        if (ckind != 0) {
+            E((ckind == 1 ? 0x6F00E400u : 0x4F07E7E0u) | (u32)d); // movi vd.2d, #0 / vd.16b, #0xff
+            return;
+        }
     }
     switch (opc) {
         case 0x10:

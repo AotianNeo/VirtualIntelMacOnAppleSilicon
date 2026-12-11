@@ -171,7 +171,7 @@ bool insn_is_terminator(const Insn *in);
 
 // ---- emit state ----
 extern u32 *tr_cc; // write cursor
-extern bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_hybrid, tr_no_bulk_rep;
+extern bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_has_cssc, tr_hybrid, tr_no_bulk_rep;
 extern bool tr_single_step;
 extern u32 tr_x87_stubs_mask;
 extern u32 tr_x87_mode;
@@ -281,6 +281,8 @@ static inline void udiv(int sf, int rd, int rn, int rm) { E(0x1AC00800u | (u32)s
 static inline void sdiv(int sf, int rd, int rn, int rm) { E(0x1AC00C00u | (u32)sf << 31 | rm << 16 | rn << 5 | rd); }
 static inline void rbit(int sf, int rd, int rn) { E(0x5AC00000u | (u32)sf << 31 | rn << 5 | rd); }
 static inline void clz(int sf, int rd, int rn) { E(0x5AC01000u | (u32)sf << 31 | rn << 5 | rd); }
+static inline void ctz(int sf, int rd, int rn) { E(0x5AC01800u | (u32)sf << 31 | rn << 5 | rd); }
+static inline void cnt(int sf, int rd, int rn) { E(0x5AC01C00u | (u32)sf << 31 | rn << 5 | rd); }
 static inline void rev16w(int rd, int rn) { E(0x5AC00400u | rn << 5 | rd); }
 static inline void rev32(int sf, int rd, int rn) { E(sf ? 0xDAC00800u | rn << 5 | rd : 0x5AC00800u | rn << 5 | rd); }
 static inline void rev64(int rd, int rn) { E(0xDAC00C00u | rn << 5 | rd); }

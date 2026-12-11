@@ -1789,8 +1789,12 @@ static void emit_bitscan(const Insn *in, int live) {
     if (in->op == OP_BSF || in->op == OP_BSR) {
         logic_reg(1, 3, 0, XZR, S1, S1); // Z set for a zero source; the other flags are undefined
         if (in->op == OP_BSF) {
-            rbit(1, S2, S1);
-            clz(1, S2, S2);
+            if (tr_has_cssc) {
+                ctz(1, S2, S1);
+            } else {
+                rbit(1, S2, S1);
+                clz(1, S2, S2);
+            }
         } else {
             clz(1, S2, S1);
             logic_reg(1, 1, 1, S2, XZR, S2); // ~clz
@@ -1811,7 +1815,9 @@ static void emit_bitscan(const Insn *in, int live) {
     }
     // popcnt: ZF for a zero source, every other arithmetic flag clear.
     // In hybrid mode CR0.TS may be set so a kernel's own popcnt must not touch NEON (#NM).
-    if (tr_hybrid) {
+    if (tr_has_cssc) {
+        cnt(1, S2, S1);
+    } else if (tr_hybrid) {
         u32 m55, m33, m0f;
         logimm(0x5555555555555555ULL, 1, &m55);
         logimm(0x3333333333333333ULL, 1, &m33);
@@ -2599,13 +2605,23 @@ void emit_int(const Insn *in, int live) {
                 ldst(1, sz, S0, addr_prepare(in, sz));
             uext(S1, in->rm_reg ? in->rm : S0, sz);
             if (in->op == OP_TZCNT) {
-                if (sz < 8) {
-                    movimm(S2, 1ULL << (sz * 8));
-                    logic_reg(1, 1, 0, S2, S1, S2);
-                    rbit(1, S2, S2);
-                } else
-                    rbit(1, S2, S1);
-                clz(1, S2, S2);
+                if (tr_has_cssc) {
+                    if (sz == 8 || sz == 4) {
+                        ctz(sz == 8, S2, S1);
+                    } else {
+                        movimm(S2, 1ULL << (sz * 8));
+                        logic_reg(1, 1, 0, S2, S1, S2);
+                        ctz(1, S2, S2);
+                    }
+                } else {
+                    if (sz < 8) {
+                        movimm(S2, 1ULL << (sz * 8));
+                        logic_reg(1, 1, 0, S2, S1, S2);
+                        rbit(1, S2, S2);
+                    } else
+                        rbit(1, S2, S1);
+                    clz(1, S2, S2);
+                }
             } else {
                 clz(1, S2, S1);
                 if (sz < 8)

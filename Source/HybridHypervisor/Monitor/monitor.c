@@ -371,7 +371,8 @@ typedef struct {
     u64 ttbr0, ttbr1;
     u64 hash_va;
     u64 last_used;
-    u32 keeper, shared_slot_mask;
+    u32 keeper, ring_peer; // ring_peer: 1-based View index for same-CR3 opposite-ring peer (0 = unset)
+    u32 shared_slot_mask;
     u32 shared_slot_key[32]; // active 1 GB shared user directory domain keys for EL0 _stub_lookup_shared
     u32 kern_pml4_count;
     u32 kern_pml4_idx[4];
@@ -1191,6 +1192,7 @@ static void view_build(u32 idx, u64 key, u32 cpl) {
     View *v = &views[idx];
     v->cr3 = key;
     v->cpl = cpl;
+    v->ring_peer = 0;
     v->pin_count = 0;
     v->shared_slot_mask = 0;
     v->shared_pt_epoch = 0;
@@ -1285,6 +1287,10 @@ static void view_drop(u32 best) {
     evicting = false;
     __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb" : : "r"((u64)view_asid(best) << 48));
     view_shared_slots_clear(best);
+    __atomic_store_n(&v->ring_peer, 0, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < view_count; i++)
+        if (__atomic_load_n(&views[i].ring_peer, __ATOMIC_RELAXED) == best + 1u)
+            __atomic_store_n(&views[i].ring_peer, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&v->rs_gen, 1, __ATOMIC_RELEASE);
     if (smp && me->pending_drop_count < 8) {
         // Reserve slot as dropping (valid == 2) and run HC_VIEW_DROP after mon_unlock()
@@ -1651,7 +1657,8 @@ static void view_activate(View *v, bool need_isb) {
         c->kern_pml4_active = 0;
     }
     WSR(ttbr0_el1, view_ttbr0(v, asid));
-    WSR(ttbr1_el1, v->ttbr1);
+    if (old->ttbr1 != v->ttbr1)
+        WSR(ttbr1_el1, v->ttbr1);
     if (need_isb)
         __asm__ volatile("isb" : : : "memory");
 }
@@ -4597,6 +4604,56 @@ static void set_mode(u32 cpl, bool compat) {
     view_switch(cr3_key(c->cr3), view_mode());
 }
 
+static inline void set_mode_ring_fast(u32 cpl, bool compat) {
+    if (compat) // what every 32-bit emitter counts on. The SDM leaves these undefined across the switch.
+        for (int i = 0; i < 8; i++)
+            c->x[i] = (u32)c->x[i];
+    if (c->cpl == cpl && c->compat == compat)
+        return;
+    c->cpl = cpl;
+    c->compat = compat;
+    u32 mode = view_mode();
+    u32 old_idx = c->view;
+    View *old = &views[old_idx];
+    u32 peer_1 = __atomic_load_n(&old->ring_peer, __ATOMIC_ACQUIRE);
+    bool user = (mode & 3u) == 3u;
+    u32 *pins = user ? me->upin : me->kpin;
+    u32 *ages = user ? me->upin_age : me->kpin_age;
+    u32 *hintp = user ? &me->upin_hint : &me->kpin_hint;
+    u32 n = user ? active_upins() : active_kpins();
+    u32 h = *hintp;
+    if (__builtin_expect(peer_1 != 0 && h < n && pins[h] == peer_1, 1)) {
+        View *v = &views[peer_1 - 1u];
+        if (__builtin_expect(v->valid == 1 && v->cr3 == old->cr3 && v->cpl == mode, 1)) {
+            ages[h] = ++me->pin_clock;
+            view_activate(v, false);
+            return;
+        }
+    }
+    view_switch(cr3_key(c->cr3), mode);
+    u32 new_idx = c->view;
+    View *nv = &views[new_idx];
+    bool old_user = (old->cpl & 3u) == 3u;
+    u32 nh = *hintp;
+    if (new_idx != old_idx && old_user != user &&
+        nv->cr3 == old->cr3 && (nv->cpl & ~3u) == (old->cpl & ~3u) &&
+        nh < n && pins[nh] == new_idx + 1u) {
+        u32 *opins = old_user ? me->upin : me->kpin;
+        u32 on = old_user ? active_upins() : active_kpins();
+        bool old_still_pinned = false;
+        for (u32 j = 0; j < on; j++) {
+            if (opins[j] == old_idx + 1u) {
+                old_still_pinned = true;
+                break;
+            }
+        }
+        if (old_still_pinned) {
+            __atomic_store_n(&old->ring_peer, new_idx + 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&nv->ring_peer, old_idx + 1u, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 // Whether entering compatibility mode with this CS and SS can stay here. False: it raised #GP or #SS, or it never returns because TCG takes the instruction at `here`.
 static bool compat_entry_ok(u64 cd, u32 ss, u32 cpl, u64 here) {
     if ((cpl != 0 && cpl != 3) || !(cd & DESC_D) || !desc_flat(cd) || engine_compat_segments_bad(c->seg_bad,cpl))
@@ -5107,7 +5164,7 @@ static void do_syscall(void) {
     u16 cs = (u16)((c->star >> 32) & 0xfffc);
     c->seg_sel[1] = cs;
     c->seg_sel[2] = (u16)(cs + 8);
-    set_mode(0, false);
+    set_mode_ring_fast(0, false);
     u64 lstar = c->lstar;
     u64 arm = 0;
     if (!c->tr_flushed && me->lstar_arm && me->lstar_view == c->view && me->lstar_rip == lstar &&
@@ -5140,7 +5197,7 @@ static void do_sysenter(void) {
     c->seg_sel[1] = cs;
     c->seg_sel[2] = (u16)(cs + 8);
     c->x[4] = c->sysenter_esp;
-    set_mode(0, false);
+    set_mode_ring_fast(0, false);
     u64 eip = c->sysenter_eip;
     u64 arm = 0;
     if (!c->tr_flushed && me->sysenter_arm && me->sysenter_view == c->view && me->sysenter_rip == eip &&
@@ -5214,7 +5271,7 @@ static void do_sysexit(void) {
     c->seg_sel[1] = (u16)(((cs + (op64 ? 32 : 16)) & 0xfffc) | 3);
     c->seg_sel[2] = (u16)(((cs + (op64 ? 40 : 24)) & 0xfffc) | 3);
     c->x[4] = rsp;
-    set_mode(3, !op64);
+    set_mode_ring_fast(3, !op64);
     c->elr = translate_cached(rip);
 }
 
@@ -5240,7 +5297,7 @@ static void do_sysret(void) {
     u16 base = (u16)((c->star >> 48) & 0xffff);
     c->seg_sel[1] = (u16)((op64 ? base + 16 : base) | 3);
     c->seg_sel[2] = (u16)((base + 8) | 3);
-    set_mode(3, !op64);
+    set_mode_ring_fast(3, !op64);
     c->elr = translate_cached(rip);
 }
 
@@ -5328,7 +5385,7 @@ static void do_iret(void) {
     c->x[4] = rsp;
     c->seg_sel[1] = (u16)cs;
     c->seg_sel[2] = (u16)ss;
-    set_mode(new_cpl, to_compat);
+    set_mode_ring_fast(new_cpl, to_compat);
     c->elr = translate_cached(rip);
 }
 

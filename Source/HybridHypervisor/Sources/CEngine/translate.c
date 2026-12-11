@@ -14,7 +14,7 @@
 #define MAP_SIZE (1u << MAP_BITS)
 
 u32 *tr_cc;
-bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_hybrid, tr_no_bulk_rep;
+bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_has_cssc, tr_hybrid, tr_no_bulk_rep;
 u32 tr_x87_stubs_mask;
 u32 tr_x87_mode = X87_MODE_ACCURATE;
 bool tr_x87_turbo;
@@ -2099,7 +2099,8 @@ static void emit_monitor_op(const Insn *in) {
                     mov_reg(1, S1, in->rm);
                 else
                     ldst(1, 2, S1, addr_prepare(in, 2));
-                if (in->sub == 0 || in->sub == 3 || in->sub == 4 || in->sub == 5) {
+                if ((in->sub == 0 || in->sub == 3 || in->sub == 4 || in->sub == 5) &&
+                    (tr_cpl == 0 || !tr_compat || in->sub == 4 || in->sub == 5)) {
                     // Zero-WP EL0 MOV SEG fast path: unchanged null reloads (64-bit, any CPL) and unchanged
                     // valid GDT reloads (CPL 0) verify the live GDT descriptor directly without write-protect traps.
                     ubfx(0, S2, S1, 0, 16);
@@ -2109,12 +2110,13 @@ static void emit_monitor_op(const Insn *in) {
                     u32 *need_svc_diff = tr_cc;
                     cbz(1, 0, S3, 0); // cbnz w23 -> selector changed
                     u32 *fast_null = NULL;
-                    if (!tr_compat) {
+                    if (!tr_compat || in->sub == 4 || in->sub == 5) {
                         lsr_imm(0, S3, S2, 2);
                         fast_null = tr_cc;
-                        cbz(0, 0, S3, 0); // cbz w23 -> unchanged 64-bit null reload
+                        cbz(0, 0, S3, 0); // cbz w23 -> unchanged null reload (64-bit all, compat FS/GS)
                     }
-                    u32 *need_svc_ti = NULL, *need_svc_mask = NULL, *need_svc_lim = NULL, *need_svc_desc = NULL;
+                    u32 *need_svc_ti = NULL, *need_svc_mask = NULL, *need_svc_lim = NULL, *need_svc_desc = NULL,
+                        *need_svc_cpl = NULL;
                     u32 *done1 = NULL;
                     if (tr_cpl == 0) {
                         need_svc_ti = tr_cc;
@@ -2156,6 +2158,9 @@ static void emit_monitor_op(const Insn *in) {
                         }
                         done1 = tr_cc;
                         b_rel(0);
+                    } else if (fast_null) {
+                        need_svc_cpl = tr_cc;
+                        b_rel(0);
                     }
                     u32 *done2 = NULL;
                     if (fast_null) {
@@ -2170,6 +2175,7 @@ static void emit_monitor_op(const Insn *in) {
                     if (need_svc_mask) *need_svc_mask |= ((u32)(tr_cc - need_svc_mask) & 0x3fff) << 5;
                     if (need_svc_lim) *need_svc_lim |= ((u32)(tr_cc - need_svc_lim) & 0x3fff) << 5;
                     if (need_svc_desc) *need_svc_desc |= ((u32)(tr_cc - need_svc_desc) & 0x7ffff) << 5;
+                    if (need_svc_cpl) *need_svc_cpl |= (u32)(tr_cc - need_svc_cpl) & 0x3ffffff;
                     movimm(S0, in->sub);
                     svc(SVC_MOV_SEG_WRITE);
                     if (done1) *done1 |= (u32)(tr_cc - done1) & 0x3ffffff;
@@ -2293,6 +2299,16 @@ void tr_init(const TrConfig *config) {
             size_t len = sizeof(i8mm);
             if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &i8mm, &len, NULL, 0) == 0 && i8mm != 0)
                 tr_has_i8mm = true;
+        }
+    }
+    tr_has_cssc = false;
+    {
+        const char *no_cssc = getenv("LC_HVDBT_NO_CSSC");
+        if (!no_cssc || strcmp(no_cssc, "1") != 0) {
+            int cssc = 0;
+            size_t len = sizeof(cssc);
+            if (sysctlbyname("hw.optional.arm.FEAT_CSSC", &cssc, &len, NULL, 0) == 0 && cssc != 0)
+                tr_has_cssc = true;
         }
     }
     tr_hybrid = cfg.hybrid;
