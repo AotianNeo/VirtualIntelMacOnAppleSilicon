@@ -1010,6 +1010,31 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMSession *session=weakSelf;if(!session||!session.task.running)return;
         [session.vmwareTools syncHostClipboardIfNeeded];
     };
+    self.displayView.dragEnteredHandler=^NSDragOperation(NSArray<NSURL *> *fileURLs, CGPoint guestPoint) {
+        VIMSession *session=weakSelf;
+        if(!session||!session.task.running||!session.vmwareTools)return NSDragOperationNone;
+        return [session.vmwareTools beginHostDragWithFileURLs:fileURLs atGuestPoint:guestPoint]
+            ? NSDragOperationCopy
+            : NSDragOperationNone;
+    };
+    self.displayView.dragUpdatedHandler=^NSDragOperation(NSArray<NSURL *> *fileURLs, CGPoint guestPoint) {
+        VIMSession *session=weakSelf;
+        if(!session||!session.task.running||!session.vmwareTools||
+           ![session.vmwareTools canAcceptHostDragWithFileURLs:fileURLs])
+            return NSDragOperationNone;
+        [session.vmwareTools updateHostDragAtGuestPoint:guestPoint];
+        return NSDragOperationCopy;
+    };
+    self.displayView.dragExitedHandler=^{
+        VIMSession *session=weakSelf;
+        if(!session||!session.vmwareTools)return;
+        [session.vmwareTools cancelHostDrag];
+    };
+    self.displayView.dragDropHandler=^BOOL(NSArray<NSURL *> *fileURLs, CGPoint guestPoint) {
+        VIMSession *session=weakSelf;
+        if(!session||!session.task.running||!session.vmwareTools)return NO;
+        return [session.vmwareTools performHostDropWithFileURLs:fileURLs atGuestPoint:guestPoint];
+    };
     // External renderer: authenticate its exact PID before launch.
     // In-process OpenGL instead authenticates the spawned QEMU below,
     // while the guest remains paused. No arbitrary first-peer authentication.
@@ -4949,6 +4974,10 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     self.displayView.windowVisibilityChanged=nil;
     self.displayView.mouseFocusChanged=nil;
     self.displayView.clipboardPasteRequested=nil;
+    self.displayView.dragEnteredHandler=nil;
+    self.displayView.dragUpdatedHandler=nil;
+    self.displayView.dragExitedHandler=nil;
+    self.displayView.dragDropHandler=nil;
     self.displayConnection.computeStateHandler=nil;
     [self.displayConnection stop];[self.displayView discardFrameStorage];
     [self.control close];[self.log closeFile];self.log=nil;

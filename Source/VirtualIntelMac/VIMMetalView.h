@@ -3,13 +3,24 @@
 #import <Metal/Metal.h>
 NS_ASSUME_NONNULL_BEGIN
 /// Shared PVG / IOSurface frame consumer. Caller retains frame ownership until completion.
-@interface VIMMetalView : NSView
+@interface VIMMetalView : NSView <NSDraggingDestination>
 @property(nonatomic, readonly, nullable) id<MTLDevice> device;
 @property(nonatomic, copy, nullable) void (^inputHandler)(NSArray<NSDictionary *> *events);
 @property(nonatomic, copy, nullable) void (^windowVisibilityChanged)(BOOL visible, BOOL focused, uint32_t hostHz, BOOL inputPulse);
 @property(nonatomic, copy, nullable) void (^vsyncTickHandler)(uint64_t timestampNs, uint32_t hostHz);
 @property(nonatomic, copy, nullable) void (^mouseFocusChanged)(BOOL entered);
 @property(nonatomic, copy, nullable) void (^clipboardPasteRequested)(void);
+@property(nonatomic, copy, nullable) NSDragOperation (^dragEnteredHandler)(NSArray<NSURL *> *fileURLs, CGPoint guestPoint);
+@property(nonatomic, copy, nullable) NSDragOperation (^dragUpdatedHandler)(NSArray<NSURL *> *fileURLs, CGPoint guestPoint);
+@property(nonatomic, copy, nullable) void (^dragExitedHandler)(void);
+@property(nonatomic, copy, nullable) BOOL (^dragDropHandler)(NSArray<NSURL *> *fileURLs, CGPoint guestPoint);
+@property(nonatomic, readonly) CGSize currentGuestPixelSize;
++ (BOOL)convertViewPoint:(NSPoint)viewPoint
+            inViewBounds:(CGRect)viewBounds
+            contentFrame:(CGRect)contentFrame
+          guestPixelSize:(CGSize)guestSize
+       toGuestPixelPoint:(CGPoint *)outGuestPoint;
+- (BOOL)convertViewPoint:(NSPoint)viewPoint toGuestPixelPoint:(CGPoint *)outGuestPoint;
 - (void)updateWindowVisibility;
 - (BOOL)isWindowVisiblyPresented;
 - (void)noteGuestInputPulse;

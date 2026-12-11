@@ -28,6 +28,15 @@ NS_ASSUME_NONNULL_BEGIN
 /** Enable or disable bidirectional CopyPaste V4 clipboard sync (default YES). */
 @property(nonatomic) BOOL clipboardSyncEnabled;
 
+/** Enable or disable host<->guest drag-and-drop (DnD V4). Defaults to YES (or NO when VMPORT_DND=0). */
+@property(nonatomic) BOOL dragAndDropEnabled;
+
+/** YES when guest toolbox-dnd has completed DnD V4 capability negotiation. */
+@property(nonatomic, readonly) BOOL dragAndDropReady;
+
+/** YES when a host-to-guest DnD V4 drag/drop session is currently active. */
+@property(nonatomic, readonly) BOOL guestDragAndDropActive;
+
 /** Enable or disable automatic guest resize on window changes (default YES). */
 @property(nonatomic) BOOL autoFitEnabled;
 
@@ -104,6 +113,32 @@ NS_ASSUME_NONNULL_BEGIN
 
 /** Convenience focus hook: syncs host->guest on YES, pulls guest->host on NO. */
 - (void)setWindowFocused:(BOOL)focused;
+
+#pragma mark - Drag and Drop (DnD V4)
+
+/** Return YES if DnD is enabled/ready and at least one safe local file or directory URL is present. */
+- (BOOL)canAcceptHostDragWithFileURLs:(NSArray<NSURL *> *)fileURLs;
+
+/**
+ * Validate dragged local file or folder URLs and initiate a host-to-guest DnD V4
+ * session at guest pixel coordinates. Returns YES when DnD is enabled/ready and
+ * at least one safe local file or directory URL is present.
+ */
+- (BOOL)beginHostDragWithFileURLs:(NSArray<NSURL *> *)fileURLs
+                     atGuestPoint:(CGPoint)guestPoint;
+
+/** Update the active host-to-guest drag cursor position in guest pixel coordinates. */
+- (void)updateHostDragAtGuestPoint:(CGPoint)guestPoint;
+
+/** Cancel an in-progress host-to-guest drag session (e.g. cursor exited VM view). */
+- (void)cancelHostDrag;
+
+/**
+ * Drop local file or folder URLs onto the guest at guest pixel coordinates.
+ * Transfers the validated tree safely into the guest DnD staging directory.
+ */
+- (BOOL)performHostDropWithFileURLs:(NSArray<NSURL *> *)fileURLs
+                       atGuestPoint:(CGPoint)guestPoint;
 
 #pragma mark - Auto-Fit Resolution & ProMotion Refresh Rate Sync
 

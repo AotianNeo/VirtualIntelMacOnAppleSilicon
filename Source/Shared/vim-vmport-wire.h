@@ -15,7 +15,8 @@
  *     While QEMU synchronously awaits RPCI_REP or TCLO_CMD, AppKit may send
  *     unsolicited STATE_SYNC frames (seq=0); QEMU consumes STATE_SYNC frames
  *     transparently until the matching seq reply arrives.
- *   - RESET (QEMU->App), SVGA_EVENT (QEMU->App), TCLO_CLOSE (QEMU->App), and
+ *   - RESET (QEMU->App), SVGA_EVENT (QEMU->App), TCLO_CLOSE (QEMU->App),
+ *     CLIP_V1_G2H (QEMU->App), CLIP_V1_H2G (App->QEMU), and
  *     STATE_SYNC (App->QEMU) are one-way notifications (seq=0, no reply).
  */
 
@@ -24,19 +25,22 @@
 
 #include <stdint.h>
 
-#define VIM_VMPORT_MAGIC        0x564d5031u /* 'VMP1' */
-#define VIM_VMPORT_WIRE_VERSION 1u
-#define VIM_VMPORT_MAX_PAYLOAD  (1024u * 1024u) /* 1 MiB (GuestRPC max) */
+#define VIM_VMPORT_MAGIC            0x564d5031u /* 'VMP1' */
+#define VIM_VMPORT_WIRE_VERSION     1u
+#define VIM_VMPORT_MAX_PAYLOAD      (1024u * 1024u) /* 1 MiB (GuestRPC max) */
+#define VIM_VMPORT_CLIP_V1_MAX_LEN  ((1u << 16) - 100u)
 
 enum VimVmportOp {
-    VIM_VMPORT_RPCI_REQ   = 1, /* QEMU -> App: raw RPCI request bytes from guest */
-    VIM_VMPORT_RPCI_REP   = 2, /* App -> QEMU: raw RPCI reply bytes to guest */
-    VIM_VMPORT_TCLO_POLL  = 3, /* QEMU -> App: VimVmportTcloPollHeader + prev reply bytes */
-    VIM_VMPORT_TCLO_CMD   = 4, /* App -> QEMU: next TCLO command bytes (0 bytes = idle) */
-    VIM_VMPORT_RESET      = 5, /* QEMU -> App: VM reset notification (0-byte payload) */
-    VIM_VMPORT_STATE_SYNC = 6, /* App -> QEMU: VimVmportHostState */
-    VIM_VMPORT_SVGA_EVENT = 7, /* QEMU -> App: VimVmportSvgaEvent */
-    VIM_VMPORT_TCLO_CLOSE = 8, /* QEMU -> App: VimVmportTcloClose */
+    VIM_VMPORT_RPCI_REQ    = 1,  /* QEMU -> App: raw RPCI request bytes from guest */
+    VIM_VMPORT_RPCI_REP    = 2,  /* App -> QEMU: raw RPCI reply bytes to guest */
+    VIM_VMPORT_TCLO_POLL   = 3,  /* QEMU -> App: VimVmportTcloPollHeader + prev reply bytes */
+    VIM_VMPORT_TCLO_CMD    = 4,  /* App -> QEMU: next TCLO command bytes (0 bytes = idle) */
+    VIM_VMPORT_RESET       = 5,  /* QEMU -> App: VM reset notification (0-byte payload) */
+    VIM_VMPORT_STATE_SYNC  = 6,  /* App -> QEMU: VimVmportHostState */
+    VIM_VMPORT_SVGA_EVENT  = 7,  /* QEMU -> App: VimVmportSvgaEvent */
+    VIM_VMPORT_TCLO_CLOSE  = 8,  /* QEMU -> App: VimVmportTcloClose */
+    VIM_VMPORT_CLIP_V1_H2G = 9,  /* App -> QEMU: legacy V1 text selection bytes */
+    VIM_VMPORT_CLIP_V1_G2H = 10, /* QEMU -> App: legacy V1 guest selection bytes */
 };
 
 typedef struct VimVmportMsgHeader {

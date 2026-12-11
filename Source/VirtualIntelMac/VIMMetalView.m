@@ -582,6 +582,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             [self setFingerprintMeasurementEnabled:YES];
         self.pressedKeys = [NSMutableSet set];
         self.guestCursorVisible = YES;
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         self.wantsLayer = YES; self.layer.backgroundColor = NSColor.blackColor.CGColor;
         self.presentationLayer = [CAMetalLayer layer];
         self.presentationLayer.device = self.device;
@@ -1747,5 +1748,141 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     }];
     if(fingerprint)fingerprint.submittedAt=CACurrentMediaTime();
     [command commit];
+}
+
+#pragma mark - AppKit File Drag and Drop (NSDraggingDestination)
+
+- (CGSize)currentGuestPixelSize {
+    if (self.guestPixelSize.width > 0 && self.guestPixelSize.height > 0) {
+        return self.guestPixelSize;
+    }
+    if (self.presentationLayer.drawableSize.width > 0 &&
+        self.presentationLayer.drawableSize.height > 0) {
+        return self.presentationLayer.drawableSize;
+    }
+    return self.presentationLayer.frame.size;
+}
+
++ (BOOL)convertViewPoint:(NSPoint)viewPoint
+            inViewBounds:(CGRect)viewBounds
+            contentFrame:(CGRect)contentFrame
+          guestPixelSize:(CGSize)guestSize
+       toGuestPixelPoint:(CGPoint *)outGuestPoint {
+    if (!outGuestPoint ||
+        viewBounds.size.width <= 0 || viewBounds.size.height <= 0 ||
+        contentFrame.size.width <= 0 || contentFrame.size.height <= 0 ||
+        guestSize.width <= 0 || guestSize.height <= 0) {
+        return NO;
+    }
+    if (viewPoint.x < CGRectGetMinX(viewBounds) || viewPoint.x > CGRectGetMaxX(viewBounds) ||
+        viewPoint.y < CGRectGetMinY(viewBounds) || viewPoint.y > CGRectGetMaxY(viewBounds)) {
+        return NO;
+    }
+    CGFloat normX = (viewPoint.x - contentFrame.origin.x) / contentFrame.size.width;
+    CGFloat normY = 1.0 - ((viewPoint.y - contentFrame.origin.y) / contentFrame.size.height);
+    normX = MAX(0.0, MIN(1.0, normX));
+    normY = MAX(0.0, MIN(1.0, normY));
+    CGFloat gx = MAX(0.0, MIN(guestSize.width - 1.0, floor(normX * guestSize.width)));
+    CGFloat gy = MAX(0.0, MIN(guestSize.height - 1.0, floor(normY * guestSize.height)));
+    *outGuestPoint = CGPointMake(gx, gy);
+    return YES;
+}
+
+- (BOOL)convertViewPoint:(NSPoint)viewPoint toGuestPixelPoint:(CGPoint *)outGuestPoint {
+    return [self.class convertViewPoint:viewPoint
+                           inViewBounds:self.bounds
+                           contentFrame:self.presentationLayer.frame
+                         guestPixelSize:self.currentGuestPixelSize
+                      toGuestPixelPoint:outGuestPoint];
+}
+
+- (NSArray<NSURL *> *)droppedLocalFileURLsFromDraggingInfo:(id<NSDraggingInfo>)sender {
+    NSPasteboard *pb = sender.draggingPasteboard;
+    if (!pb) {
+        return @[];
+    }
+    NSArray<NSURL *> *urls =
+        [pb readObjectsForClasses:@[NSURL.class]
+                          options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (!urls.count) {
+        return @[];
+    }
+    NSMutableArray<NSURL *> *local = [NSMutableArray arrayWithCapacity:urls.count];
+    for (id item in urls) {
+        if ([item isKindOfClass:NSURL.class] && ((NSURL *)item).isFileURL) {
+            [local addObject:item];
+        }
+    }
+    return local;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if (self.displaySleeping || self.guestDisplaySleeping || !self.dragEnteredHandler) {
+        return NSDragOperationNone;
+    }
+    NSArray<NSURL *> *urls = [self droppedLocalFileURLsFromDraggingInfo:sender];
+    if (!urls.count) {
+        return NSDragOperationNone;
+    }
+    NSPoint local = [self convertPoint:sender.draggingLocation fromView:nil];
+    CGPoint guestPoint = CGPointZero;
+    if (![self convertViewPoint:local toGuestPixelPoint:&guestPoint]) {
+        return NSDragOperationNone;
+    }
+    return self.dragEnteredHandler(urls, guestPoint);
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    if (self.displaySleeping || self.guestDisplaySleeping) {
+        return NSDragOperationNone;
+    }
+    NSArray<NSURL *> *urls = [self droppedLocalFileURLsFromDraggingInfo:sender];
+    if (!urls.count) {
+        return NSDragOperationNone;
+    }
+    NSPoint local = [self convertPoint:sender.draggingLocation fromView:nil];
+    CGPoint guestPoint = CGPointZero;
+    if (![self convertViewPoint:local toGuestPixelPoint:&guestPoint]) {
+        return NSDragOperationNone;
+    }
+    if (self.dragUpdatedHandler) {
+        return self.dragUpdatedHandler(urls, guestPoint);
+    }
+    return self.dragEnteredHandler ? NSDragOperationCopy : NSDragOperationNone;
+}
+
+- (void)draggingExited:(nullable id<NSDraggingInfo>)sender {
+    (void)sender;
+    if (self.dragExitedHandler) {
+        self.dragExitedHandler();
+    }
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    if (self.displaySleeping || self.guestDisplaySleeping || !self.dragDropHandler) {
+        return NO;
+    }
+    if (![self droppedLocalFileURLsFromDraggingInfo:sender].count) {
+        return NO;
+    }
+    NSPoint local = [self convertPoint:sender.draggingLocation fromView:nil];
+    CGPoint guestPoint = CGPointZero;
+    return [self convertViewPoint:local toGuestPixelPoint:&guestPoint];
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    if (self.displaySleeping || self.guestDisplaySleeping || !self.dragDropHandler) {
+        return NO;
+    }
+    NSArray<NSURL *> *urls = [self droppedLocalFileURLsFromDraggingInfo:sender];
+    if (!urls.count) {
+        return NO;
+    }
+    NSPoint local = [self convertPoint:sender.draggingLocation fromView:nil];
+    CGPoint guestPoint = CGPointZero;
+    if (![self convertViewPoint:local toGuestPixelPoint:&guestPoint]) {
+        return NO;
+    }
+    return self.dragDropHandler(urls, guestPoint);
 }
 @end

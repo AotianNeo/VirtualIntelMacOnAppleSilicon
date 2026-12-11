@@ -32,6 +32,7 @@
 #include "qom/object.h"
 #include "trace/trace-hw_i386.h"
 #include "../../../../Shared/vim-vmport-wire.h"
+#include "../../../../Shared/vim-vmport-clip-v1.h"
 
 #include <poll.h>
 #include <sys/socket.h>
@@ -154,6 +155,7 @@ struct VMPortState {
     uint32_t next_seq;
     uint32_t last_host_hz;
     uint32_t last_eff_hz;
+    VimVmportClipV1State clip_v1;
     uint8_t *rx_buf;
     size_t rx_cap;
     size_t rx_len;
@@ -208,6 +210,8 @@ static void vmport_ext_handle_async_frame(VMPortState *s,
         VimVmportHostState st;
         memcpy(&st, payload, sizeof(st));
         vmport_ext_apply_host_state(s, &st);
+    } else if (hdr->op == VIM_VMPORT_CLIP_V1_H2G) {
+        vim_vmport_clip_v1_set_h2g(&s->clip_v1, payload, hdr->payload_len);
     }
 }
 
@@ -519,7 +523,8 @@ static bool vmport_ext_transact(VMPortState *s, uint32_t req_op,
                 vmport_ext_drain_async(s);
                 return true;
             }
-            if (hdr.op == VIM_VMPORT_STATE_SYNC) {
+            if (hdr.op == VIM_VMPORT_STATE_SYNC ||
+                hdr.op == VIM_VMPORT_CLIP_V1_H2G) {
                 vmport_ext_handle_async_frame(s, &hdr, payload);
                 g_free(payload);
                 continue;
@@ -636,6 +641,7 @@ static void vmport_guestrpc_reset_all(VMPortState *s)
         vmport_guestrpc_reset_channel(s, &s->guestrpc[i], false);
     }
     s->next_cookie = 1;
+    vim_vmport_clip_v1_reset(&s->clip_v1);
 }
 
 static uint32_t vmport_guestrpc_next_cookie(VMPortState *s)
@@ -890,9 +896,68 @@ static uint32_t vmport_cmd_get_mhz(void *opaque, uint32_t addr)
     return khz / 1000u;
 }
 
+static bool vmport_v1_cp_enabled(const VMPortState *s)
+{
+    return s != NULL &&
+           g_strcmp0(getenv("VMPORT_COPYPASTE"), "0") != 0 &&
+           (s->gui_options & VMWARE_GUI_EXCHANGE_SELECTIONS) != 0;
+}
+
 static uint32_t vmport_cmd_get_sel_length(void *opaque, uint32_t addr)
 {
-    return VMPORT_V1_SEL_NOT_READY;
+    VMPortState *s = opaque;
+
+    (void)addr;
+    if (!s) {
+        return VMPORT_V1_SEL_NOT_READY;
+    }
+    if (vmport_ext_connect(s, false)) {
+        vmport_ext_drain_async(s);
+    }
+    return vim_vmport_clip_v1_get_sel_length(&s->clip_v1,
+                                             vmport_v1_cp_enabled(s));
+}
+
+static uint32_t vmport_cmd_get_next_piece(void *opaque, uint32_t addr)
+{
+    VMPortState *s = opaque;
+
+    (void)addr;
+    return vim_vmport_clip_v1_get_next_piece(&s->clip_v1,
+                                             vmport_v1_cp_enabled(s));
+}
+
+static uint32_t vmport_cmd_set_sel_length(void *opaque, uint32_t addr)
+{
+    VMPortState *s = opaque;
+    X86CPU *cpu = X86_CPU(current_cpu);
+    uint32_t len = (uint32_t)cpu->env.regs[R_EBX];
+
+    (void)addr;
+    vim_vmport_clip_v1_set_sel_length(&s->clip_v1, len,
+                                      vmport_v1_cp_enabled(s));
+    return 0;
+}
+
+static uint32_t vmport_cmd_set_next_piece(void *opaque, uint32_t addr)
+{
+    VMPortState *s = opaque;
+    X86CPU *cpu = X86_CPU(current_cpu);
+    uint32_t word = (uint32_t)cpu->env.regs[R_EBX];
+    uint8_t *done_buf = NULL;
+    uint32_t done_len = 0;
+
+    (void)addr;
+    if (vim_vmport_clip_v1_set_next_piece(&s->clip_v1, word,
+                                          vmport_v1_cp_enabled(s),
+                                          &done_buf, &done_len)) {
+        if (done_buf != NULL && done_len > 0 && vmport_ext_connect(s, false)) {
+            (void)vmport_ext_send_frame(s, VIM_VMPORT_CLIP_V1_G2H, 0,
+                                        done_buf, done_len, NULL, 0);
+        }
+        free(done_buf);
+    }
+    return 0;
 }
 
 static uint32_t vmport_cmd_noop_zero(void *opaque, uint32_t addr)
@@ -1255,13 +1320,13 @@ static void vmport_realizefn(DeviceState *dev, Error **errp)
     vmport_register((VMPortCommand)VMPORT_EXT_CMD_GETMHZ,
                     vmport_cmd_get_mhz, NULL);
     vmport_register((VMPortCommand)VMPORT_EXT_CMD_GETSELLENGTH,
-                    vmport_cmd_get_sel_length, NULL);
+                    vmport_cmd_get_sel_length, s);
     vmport_register((VMPortCommand)VMPORT_EXT_CMD_GETNEXTPIECE,
-                    vmport_cmd_noop_zero, NULL);
+                    vmport_cmd_get_next_piece, s);
     vmport_register((VMPortCommand)VMPORT_EXT_CMD_SETSELLENGTH,
-                    vmport_cmd_noop_zero, NULL);
+                    vmport_cmd_set_sel_length, s);
     vmport_register((VMPortCommand)VMPORT_EXT_CMD_SETNEXTPIECE,
-                    vmport_cmd_noop_zero, NULL);
+                    vmport_cmd_set_next_piece, s);
     vmport_register(VMPORT_CMD_GETVERSION, vmport_cmd_get_version, NULL);
     vmport_register((VMPortCommand)VMPORT_EXT_CMD_GETGUIOPTIONS,
                     vmport_cmd_get_gui_options, s);

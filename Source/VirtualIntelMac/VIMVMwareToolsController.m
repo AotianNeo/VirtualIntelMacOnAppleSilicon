@@ -3,6 +3,7 @@
 #import "../Shared/vim-vmport-wire.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <os/lock.h>
@@ -14,15 +15,22 @@
 #include <time.h>
 #include <unistd.h>
 
-/* CopyPaste V4 protocol constants (open-vm-tools dndCPMsgV4.h / dnd.h). */
+/* CopyPaste V4 & DnD V4 protocol constants (open-vm-tools dndCPMsgV4.h / dnd.h). */
 static const char kVMPortCPCmdPrefix[] = "copypaste.transport ";
 static const size_t kVMPortCPCmdPrefixLen = 20u;
+static const char kVMPortDnDCmdPrefix[] = "dnd.transport ";
+static const size_t kVMPortDnDCmdPrefixLen = 14u;
 static const uint32_t kVMPortCPV4HdrSize = 56u;
 static const uint32_t kVMPortCPV4MaxPacket = ((1u << 16) - 100u);
 static const uint32_t kVMPortCPV4MaxPayload = (kVMPortCPV4MaxPacket - kVMPortCPV4HdrSize);
 static const uint32_t kVMPortCPV4MaxBinary = (1u << 22); /* 4 MiB */
 static const int64_t kVMPortCPPollTimeoutUs = 5000000LL;
 static const NSUInteger kVMPortTCLOMaxPending = 64u;
+enum { kVIMStageWriteChunkSize = 32768u };
+static const NSUInteger kVIMMaxStageFiles = 4096u;
+static const NSUInteger kVIMMaxStageDepth = 32u;
+static const uint64_t kVIMMaxStageTotalBytes = (512ULL * 1024ULL * 1024ULL); /* 512 MiB */
+static const size_t kVIMMaxGuestCPNameBytes = 6144u; /* DND_MAX_PATH */
 
 /* DnDCPMsgV4 command IDs. */
 enum {
@@ -32,30 +40,96 @@ enum {
     kDnDCPCmdRequestNext    = 3u,
     kDnDCPCmdReply          = 4u,
 
+    kDnDCmdDestDragEnter      = 1000u,
+    kDnDCmdDestDragEnterReply = 1001u,
+    kDnDCmdDestSendClipboard  = 1002u,
+    kDnDCmdDestDragLeave      = 1003u,
+    kDnDCmdDestDrop           = 1004u,
+    kDnDCmdSrcDragBegin       = 1005u,
+    kDnDCmdSrcDragBeginDone   = 1006u,
+    kDnDCmdSrcDrop            = 1007u,
+    kDnDCmdSrcDropDone        = 1008u,
+    kDnDCmdSrcCancel          = 1009u,
+    kDnDCmdMoveMouse          = 1013u,
+    kDnDCmdUpdateFeedback     = 1014u,
+    kDnDCmdRequestFiles       = 1015u,
+    kDnDCmdGetFilesDone       = 1016u,
+    kDnDCmdSendFilesDone      = 1017u,
+    kDnDCmdDestCancel         = 1020u,
+
     kCPCmdRequestClipboard  = 2000u,
     kCPCmdRequestFiles      = 2001u,
     kCPCmdRecvClipboard     = 2002u,
     kCPCmdSendClipboard     = 2003u,
+    kCPCmdGetFilesDone      = 2004u,
+    kCPCmdSendFilesDone     = 2005u,
+
+    kFTCmdHgfsRequest       = 3000u,
+    kFTCmdHgfsReply         = 3001u,
 };
 
 enum {
+    kDnDCPMsgTypeDND        = 1u,
     kDnDCPMsgTypeCP         = 2u,
+    kDnDCPMsgTypeFT         = 3u,
     kDnDCPMsgSrcController  = 2u,
     kDnDCPMsgStatusSuccess  = 0u,
+    kDnDCPMsgStatusError    = 1u,
+    kDnDCPMsgStatusCancel   = 2u,
 };
 
 enum {
     kDnDCPCapValid          = (1u << 0),
+    kDnDCPCapDnD            = (1u << 1),
     kDnDCPCapCP             = (1u << 2),
+    kDnDCPCapPlainTextDnD   = (1u << 3),
     kDnDCPCapPlainTextCP    = (1u << 4),
+    kDnDCPCapImageDnD       = (1u << 7),
     kDnDCPCapImageCP        = (1u << 8),
+    kDnDCPCapFileDnD        = (1u << 9),
+    kDnDCPCapFileCP         = (1u << 10),
     kDnDCPCapBigBuffer      = (1u << 15),
 };
 
 enum {
+    kDnDDropEffectNone      = 0u,
+    kDnDDropEffectCopy      = (1u << 0),
+};
+
+enum {
     kCPFormatText           = 1u,
+    kCPFormatFileList       = 2u,
     kCPFormatImgPNG         = 6u,
     kCPFormatSerializeMax   = 7u,
+};
+
+/* Guest-side HGFS V3 wire opcodes & flags (matching open-vm-tools hgfsProto.h). */
+enum {
+    kVIMHgfsOpOpenV3        = 24u,
+    kVIMHgfsOpWriteV3       = 26u,
+    kVIMHgfsOpCloseV3       = 27u,
+    kVIMHgfsOpCreateDirV3   = 33u,
+    kVIMHgfsOpDeleteFileV3  = 34u,
+    kVIMHgfsOpDeleteDirV3   = 35u,
+
+    kVIMHgfsStatusSuccess    = 0u,
+    kVIMHgfsStatusFileExists = 4u,
+
+    kVIMHgfsOpenModeWriteOnly    = 1u,
+    kVIMHgfsOpenCreateEmpty      = 4u,
+    kVIMHgfsOpenValidMode        = (1ULL << 0),
+    kVIMHgfsOpenValidFlags       = (1ULL << 1),
+    kVIMHgfsOpenValidOwnerPerms  = (1ULL << 3),
+    kVIMHgfsOpenValidFileName    = (1ULL << 11),
+
+    kVIMHgfsCreateDirValidOwnerPerms = (1ULL << 1),
+    kVIMHgfsCreateDirValidGroupPerms = (1ULL << 2),
+    kVIMHgfsCreateDirValidOtherPerms = (1ULL << 3),
+    kVIMHgfsCreateDirValidFileName   = (1ULL << 4),
+
+    kVIMHgfsCaseDefault          = 0u,
+    kVIMHgfsCaseInsensitive      = 2u,
+    kVIMHgfsInvalidHandle        = 0xffffffffu,
 };
 
 /* GuestNicInfoV1 constants (open-vm-tools guestInfo.h). */
@@ -79,6 +153,16 @@ static inline uint32_t VIMReadLE32(const void *p)
 static inline void VIMWriteLE32(void *p, uint32_t v)
 {
     memcpy(p, &v, sizeof(v));
+}
+
+static inline void VIMAppendLE32(NSMutableData *dst, uint32_t v)
+{
+    [dst appendBytes:&v length:sizeof(v)];
+}
+
+static inline void VIMAppendLE64(NSMutableData *dst, uint64_t v)
+{
+    [dst appendBytes:&v length:sizeof(v)];
 }
 
 static uint64_t VIMFNV1a64(const uint8_t *data, size_t len)
@@ -140,6 +224,239 @@ static NSData *VIMNormalizeCRLFToLF(const uint8_t *src, size_t len)
     return dst;
 }
 
+static NSData *VIMNormalizeLFToCRLF(const uint8_t *src, size_t len, size_t maxBytes)
+{
+    NSMutableData *dst = [NSMutableData dataWithCapacity:len + 16u];
+    for (size_t i = 0; i < len && dst.length < maxBytes; i++) {
+        uint8_t c = src[i];
+        if (c == '\r') {
+            if (i + 1 < len && src[i + 1] == '\n') {
+                if (dst.length + 2u > maxBytes) {
+                    break;
+                }
+                [dst appendBytes:"\r\n" length:2u];
+                i++;
+            } else {
+                if (dst.length + 2u > maxBytes) {
+                    break;
+                }
+                [dst appendBytes:"\r\n" length:2u];
+            }
+        } else if (c == '\n') {
+            if (dst.length + 2u > maxBytes) {
+                break;
+            }
+            [dst appendBytes:"\r\n" length:2u];
+        } else {
+            [dst appendBytes:&c length:1u];
+        }
+    }
+    return dst;
+}
+
+static BOOL VIMIsSafeFileNameComponent(NSString *comp)
+{
+    NSUInteger len = comp.length;
+    if (len == 0 || len > 255u ||
+        [comp isEqualToString:@"."] || [comp isEqualToString:@".."]) {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar ch = [comp characterAtIndex:i];
+        if (ch < 0x20u || ch == '/' || ch == '\\' || ch == ':' ||
+            ch == '<' || ch == '>' || ch == '"' || ch == '|' ||
+            ch == '?' || ch == '*') {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static NSArray<NSString *> * _Nullable VIMParseGuestCPNameBuffer(const uint8_t *buf, size_t len)
+{
+    if (!buf || len == 0 || len > kVIMMaxGuestCPNameBytes) {
+        return nil;
+    }
+    while (len > 0 && buf[len - 1] == '\0') {
+        len--;
+    }
+    if (len == 0) {
+        return nil;
+    }
+
+    NSMutableArray<NSString *> *components = [NSMutableArray array];
+    size_t pos = 0;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && buf[pos] != '\0') {
+            pos++;
+        }
+        size_t clen = pos - start;
+        if (clen == 0) {
+            return nil; /* Reject empty interior components ("//"). */
+        }
+        NSString *comp = [[NSString alloc] initWithBytes:buf + start
+                                                  length:clen
+                                                encoding:NSUTF8StringEncoding];
+        if (!comp.length || [comp isEqualToString:@"."] ||
+            [comp isEqualToString:@".."] ||
+            [comp containsString:@"/"] ||
+            [comp containsString:@"\\"]) {
+            return nil;
+        }
+        [components addObject:comp];
+        if (pos < len && buf[pos] == '\0') {
+            pos++;
+            if (pos == len) {
+                return nil;
+            }
+        }
+    }
+
+    if (components.count < 2 || ![components[0] isEqualToString:@"root"]) {
+        return nil;
+    }
+    if ([components[1] isEqualToString:@"drive"]) {
+        if (components.count < 4 || components[2].length != 1) {
+            return nil;
+        }
+        unichar drv = [components[2] characterAtIndex:0];
+        if (!((drv >= 'A' && drv <= 'Z') || (drv >= 'a' && drv <= 'z'))) {
+            return nil;
+        }
+    }
+    return components;
+}
+
+static NSData *VIMEncodeCPNameFromComponents(NSArray<NSString *> *components, BOOL withTrailingNul)
+{
+    NSMutableData *out = [NSMutableData data];
+    for (NSUInteger i = 0; i < components.count; i++) {
+        NSString *nfc = [components[i] precomposedStringWithCanonicalMapping];
+        NSData *utf8 = [nfc dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8.length) {
+            return [NSData data];
+        }
+        if (i > 0) {
+            uint8_t nul = 0;
+            [out appendBytes:&nul length:1u];
+        }
+        [out appendData:utf8];
+    }
+    if (withTrailingNul) {
+        uint8_t nul = 0;
+        [out appendBytes:&nul length:1u];
+    }
+    return out;
+}
+
+static NSData *VIMBuildHgfsFileRequest(uint32_t reqID, uint32_t op, NSData *payload)
+{
+    NSMutableData *pkt = [NSMutableData dataWithCapacity:8u + payload.length];
+    VIMAppendLE32(pkt, reqID);
+    VIMAppendLE32(pkt, op);
+    if (payload.length > 0) {
+        [pkt appendData:payload];
+    }
+    return pkt;
+}
+
+static void VIMAppendHgfsFileNameV3(NSMutableData *dst,
+                                    NSArray<NSString *> *cpComponents,
+                                    uint32_t caseType)
+{
+    NSData *cpBytes = VIMEncodeCPNameFromComponents(cpComponents, NO);
+    VIMAppendLE32(dst, (uint32_t)cpBytes.length);
+    VIMAppendLE32(dst, 0u);        /* flags */
+    VIMAppendLE32(dst, caseType);
+    VIMAppendLE32(dst, 0u);        /* fid */
+    [dst appendData:cpBytes];
+    uint8_t nul = 0;
+    [dst appendBytes:&nul length:1u];
+}
+
+static NSData *VIMBuildHgfsCreateDirV3(uint32_t reqID,
+                                       NSArray<NSString *> *cpComponents,
+                                       uint32_t caseType)
+{
+    NSMutableData *body = [NSMutableData dataWithCapacity:64u];
+    uint64_t mask = kVIMHgfsCreateDirValidOwnerPerms |
+                    kVIMHgfsCreateDirValidGroupPerms |
+                    kVIMHgfsCreateDirValidOtherPerms |
+                    kVIMHgfsCreateDirValidFileName;
+    VIMAppendLE64(body, mask);
+    uint8_t perms[4] = { 0u, 7u, 5u, 5u };
+    [body appendBytes:perms length:sizeof(perms)];
+    VIMAppendLE64(body, 0ULL); /* file_attr */
+    VIMAppendHgfsFileNameV3(body, cpComponents, caseType);
+    return VIMBuildHgfsFileRequest(reqID, kVIMHgfsOpCreateDirV3, body);
+}
+
+static NSData *VIMBuildHgfsOpenWriteV3(uint32_t reqID,
+                                       NSArray<NSString *> *cpComponents,
+                                       uint32_t caseType,
+                                       uint64_t fileSize)
+{
+    NSMutableData *body = [NSMutableData dataWithCapacity:96u];
+    uint64_t mask = kVIMHgfsOpenValidMode | kVIMHgfsOpenValidFlags |
+                    kVIMHgfsOpenValidOwnerPerms | kVIMHgfsOpenValidFileName;
+    VIMAppendLE64(body, mask);
+    VIMAppendLE32(body, kVIMHgfsOpenModeWriteOnly);
+    VIMAppendLE32(body, kVIMHgfsOpenCreateEmpty);
+    uint8_t perms[4] = { 0u, 6u, 4u, 4u };
+    [body appendBytes:perms length:sizeof(perms)];
+    VIMAppendLE64(body, 0ULL); /* attr */
+    VIMAppendLE64(body, fileSize);
+    VIMAppendLE32(body, 0u);   /* desired_access */
+    VIMAppendLE32(body, 0u);   /* share_access */
+    VIMAppendLE32(body, 0u);   /* desired_lock */
+    VIMAppendLE64(body, 0ULL); /* reserved1 */
+    VIMAppendLE64(body, 0ULL); /* reserved2 */
+    VIMAppendHgfsFileNameV3(body, cpComponents, caseType);
+    return VIMBuildHgfsFileRequest(reqID, kVIMHgfsOpOpenV3, body);
+}
+
+static NSData *VIMBuildHgfsWriteV3(uint32_t reqID,
+                                   uint32_t fileHandle,
+                                   uint64_t offset,
+                                   const uint8_t *bytes,
+                                   uint32_t length)
+{
+    NSMutableData *body = [NSMutableData dataWithCapacity:25u + length];
+    VIMAppendLE32(body, fileHandle);
+    uint8_t flags = 0u;
+    [body appendBytes:&flags length:1u];
+    VIMAppendLE64(body, offset);
+    VIMAppendLE32(body, length);
+    VIMAppendLE64(body, 0ULL); /* reserved */
+    if (length > 0 && bytes != NULL) {
+        [body appendBytes:bytes length:length];
+    }
+    return VIMBuildHgfsFileRequest(reqID, kVIMHgfsOpWriteV3, body);
+}
+
+static NSData *VIMBuildHgfsCloseV3(uint32_t reqID, uint32_t fileHandle)
+{
+    NSMutableData *body = [NSMutableData dataWithCapacity:12u];
+    VIMAppendLE32(body, fileHandle);
+    VIMAppendLE64(body, 0ULL);
+    return VIMBuildHgfsFileRequest(reqID, kVIMHgfsOpCloseV3, body);
+}
+
+static NSData *VIMBuildHgfsDeleteV3(uint32_t reqID,
+                                    BOOL isDir,
+                                    NSArray<NSString *> *cpComponents,
+                                    uint32_t caseType)
+{
+    NSMutableData *body = [NSMutableData dataWithCapacity:48u];
+    VIMAppendLE64(body, 0ULL); /* hints */
+    VIMAppendLE64(body, 0ULL); /* reserved */
+    VIMAppendHgfsFileNameV3(body, cpComponents, caseType);
+    return VIMBuildHgfsFileRequest(reqID,
+                                   isDir ? kVIMHgfsOpDeleteDirV3 : kVIMHgfsOpDeleteFileV3,
+                                   body);
+}
+
 static BOOL VIMIsPreferredGuestIP(NSString *ip)
 {
     if (!ip.length || [ip isEqualToString:@"0.0.0.0"] ||
@@ -168,6 +485,8 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 @property(nonatomic) BOOL lastWasTopo;
 @property(nonatomic) BOOL lastWasRes;
 @property(nonatomic) BOOL lastWasCpPoll;
+@property(nonatomic) BOOL lastWasHGFS;
+@property(nonatomic) uint32_t lastHGFSReqSeq;
 @property(nonatomic) NSMutableArray<NSData *> *queue;
 @end
 
@@ -183,6 +502,363 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     return self;
 }
 @end
+
+@interface VIMV4TransportState : NSObject
+@property(nonatomic, copy) NSString *prefix;
+@property(nonatomic) uint32_t msgType;
+@property(nonatomic) BOOL ready;
+@property(nonatomic) uint32_t caps;
+@property(nonatomic) uint32_t sessionID;
+@property(nonatomic, nullable) NSMutableData *txBuf;
+@property(nonatomic) uint32_t txTotal;
+@property(nonatomic) uint32_t txOffset;
+@property(nonatomic) uint32_t txSession;
+@property(nonatomic) uint32_t txCmd;
+@property(nonatomic) uint32_t txP1;
+@property(nonatomic) uint32_t txP2;
+@property(nonatomic) uint32_t txP3;
+@property(nonatomic) uint32_t txP4;
+@property(nonatomic, nullable) NSMutableData *rxBuf;
+@property(nonatomic) uint32_t rxTotal;
+@property(nonatomic) uint32_t rxOffset;
+@property(nonatomic) uint32_t rxSession;
+@property(nonatomic) uint32_t rxCmd;
+@end
+
+@implementation VIMV4TransportState
+- (instancetype)initWithPrefix:(NSString *)prefix msgType:(uint32_t)msgType
+{
+    if (!(self = [super init])) {
+        return nil;
+    }
+    _prefix = [prefix copy];
+    _msgType = msgType;
+    return self;
+}
+
+- (void)reset
+{
+    _ready = NO;
+    _caps = 0;
+    _txBuf = nil;
+    _txTotal = 0;
+    _txOffset = 0;
+    _txSession = 0;
+    _txCmd = 0;
+    _txP1 = 0;
+    _txP2 = 0;
+    _txP3 = 0;
+    _txP4 = 0;
+    _rxBuf = nil;
+    _rxTotal = 0;
+    _rxOffset = 0;
+    _rxSession = 0;
+    _rxCmd = 0;
+}
+@end
+
+@interface VIMStageEntry : NSObject
+@property(nonatomic) BOOL isDirectory;
+@property(nonatomic, copy) NSArray<NSString *> *relComponents;
+@property(nonatomic, copy) NSString *hostPath;
+@property(nonatomic) uint64_t fileSize;
+@end
+
+@implementation VIMStageEntry
+@end
+
+@interface VIMStageManifest : NSObject
+@property(nonatomic, copy) NSArray<NSString *> *topRelNames;
+@property(nonatomic, copy) NSArray<NSString *> *topHostPaths;
+@property(nonatomic, copy) NSArray<VIMStageEntry *> *entries;
+@property(nonatomic) uint64_t totalBytes;
+@end
+
+@implementation VIMStageManifest
+@end
+
+@interface VIMHGFSStageTransfer : NSObject
+@property(nonatomic) BOOL isDnD;
+@property(nonatomic) uint32_t sessionID;
+@property(nonatomic) uint32_t hgfsChannelID;
+@property(nonatomic) uint64_t dndInstanceID;
+@property(nonatomic, copy) NSArray<NSString *> *stagingComponents;
+@property(nonatomic, copy) NSData *stagingDirCPData;
+@property(nonatomic) uint32_t caseType;
+@property(nonatomic) VIMStageManifest *manifest;
+@property(nonatomic) NSUInteger entryIndex;
+@property(nonatomic) uint32_t reqSeq;
+@property(nonatomic) uint32_t minReqSeq;
+@property(nonatomic) uint32_t pendingOp;
+@property(nonatomic) uint32_t currentHandle;
+@property(nonatomic) int currentFD;
+@property(nonatomic) uint64_t fileOffset;
+@property(nonatomic) uint64_t lastChunkLen;
+@property(nonatomic) uint64_t bytesCommitted;
+@property(nonatomic) BOOL inFlight;
+@property(nonatomic) BOOL suppressCompletionReply;
+@property(nonatomic) BOOL aborting;
+@property(nonatomic) BOOL failed;
+@property(nonatomic) NSMutableArray<VIMStageEntry *> *createdStack;
+@property(nonatomic) NSUInteger cleanupIndex;
+@end
+
+@implementation VIMHGFSStageTransfer
+- (instancetype)init
+{
+    if (!(self = [super init])) {
+        return nil;
+    }
+    _currentHandle = kVIMHgfsInvalidHandle;
+    _currentFD = -1;
+    _createdStack = [NSMutableArray array];
+    return self;
+}
+
+- (void)closeHostFD
+{
+    if (_currentFD >= 0) {
+        close(_currentFD);
+        _currentFD = -1;
+    }
+}
+
+- (void)dealloc
+{
+    [self closeHostFD];
+}
+@end
+
+static NSArray<NSURL *> *VIMFilterSafeTopLevelFileURLs(NSArray<NSURL *> *urls)
+{
+    if (!urls.count) {
+        return @[];
+    }
+    NSMutableArray<NSURL *> *valid = [NSMutableArray arrayWithCapacity:urls.count];
+    for (id obj in urls) {
+        if (![obj isKindOfClass:NSURL.class]) {
+            continue;
+        }
+        NSURL *url = obj;
+        if (!url.isFileURL) {
+            continue;
+        }
+        const char *cpath = url.fileSystemRepresentation;
+        if (!cpath || cpath[0] == '\0') {
+            continue;
+        }
+        struct stat st;
+        if (lstat(cpath, &st) != 0) {
+            continue;
+        }
+        if (S_ISLNK(st.st_mode) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) {
+            continue;
+        }
+        NSString *name = [url.lastPathComponent precomposedStringWithCanonicalMapping];
+        if (!VIMIsSafeFileNameComponent(name)) {
+            continue;
+        }
+        [valid addObject:url];
+    }
+    return valid;
+}
+
+static NSString *VIMUniqueTopName(NSString *baseName, NSMutableSet<NSString *> *usedLower)
+{
+    if (![usedLower containsObject:baseName.lowercaseString]) {
+        [usedLower addObject:baseName.lowercaseString];
+        return baseName;
+    }
+    NSString *stem = baseName.stringByDeletingPathExtension;
+    NSString *ext = baseName.pathExtension;
+    for (NSUInteger idx = 2; idx < 10000; idx++) {
+        NSString *candidate = ext.length
+            ? [NSString stringWithFormat:@"%@ (%lu).%@", stem, (unsigned long)idx, ext]
+            : [NSString stringWithFormat:@"%@ (%lu)", baseName, (unsigned long)idx];
+        if (![usedLower containsObject:candidate.lowercaseString] &&
+            VIMIsSafeFileNameComponent(candidate)) {
+            [usedLower addObject:candidate.lowercaseString];
+            return candidate;
+        }
+    }
+    return baseName;
+}
+
+static BOOL VIMWalkSafeDirectory(int dirFD,
+                                 NSString *dirPath,
+                                 NSArray<NSString *> *relPrefix,
+                                 NSUInteger depth,
+                                 NSMutableSet<NSString *> *visitedInodes,
+                                 NSMutableArray<VIMStageEntry *> *entries,
+                                 uint64_t *totalBytes)
+{
+    if (depth > kVIMMaxStageDepth || entries.count >= kVIMMaxStageFiles) {
+        close(dirFD);
+        return NO;
+    }
+
+    DIR *dir = fdopendir(dirFD);
+    if (!dir) {
+        close(dirFD);
+        return NO;
+    }
+
+    struct dirent *de = NULL;
+    NSMutableArray<NSString *> *childNames = [NSMutableArray array];
+    while ((de = readdir(dir)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        NSString *rawName = @(de->d_name);
+        if (!rawName.length) {
+            continue;
+        }
+        [childNames addObject:rawName];
+    }
+    [childNames sortUsingSelector:@selector(localizedStandardCompare:)];
+
+    for (NSString *rawName in childNames) {
+        if (entries.count >= kVIMMaxStageFiles) {
+            closedir(dir);
+            return NO;
+        }
+        NSString *nfcName = [rawName precomposedStringWithCanonicalMapping];
+        if (!VIMIsSafeFileNameComponent(nfcName)) {
+            continue;
+        }
+        const char *cName = rawName.fileSystemRepresentation;
+        struct stat st;
+        if (fstatat(dirFD, cName, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            continue; /* Never follow symlinks inside dragged/copied directories. */
+        }
+
+        NSString *inoKey = [NSString stringWithFormat:@"%llu:%llu",
+                                                      (unsigned long long)st.st_dev,
+                                                      (unsigned long long)st.st_ino];
+        NSString *childPath = [dirPath stringByAppendingPathComponent:rawName];
+        NSArray<NSString *> *childRel = [relPrefix arrayByAddingObject:nfcName];
+
+        if (S_ISREG(st.st_mode)) {
+            uint64_t sz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+            if (*totalBytes + sz > kVIMMaxStageTotalBytes) {
+                closedir(dir);
+                return NO;
+            }
+            *totalBytes += sz;
+            VIMStageEntry *e = [VIMStageEntry new];
+            e.isDirectory = NO;
+            e.relComponents = childRel;
+            e.hostPath = childPath;
+            e.fileSize = sz;
+            [entries addObject:e];
+        } else if (S_ISDIR(st.st_mode)) {
+            if ([visitedInodes containsObject:inoKey]) {
+                continue;
+            }
+            [visitedInodes addObject:inoKey];
+            int subFD = openat(dirFD, cName, O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+            if (subFD < 0) {
+                continue;
+            }
+            VIMStageEntry *dirEntry = [VIMStageEntry new];
+            dirEntry.isDirectory = YES;
+            dirEntry.relComponents = childRel;
+            dirEntry.hostPath = childPath;
+            [entries addObject:dirEntry];
+            if (!VIMWalkSafeDirectory(subFD, childPath, childRel, depth + 1u,
+                                      visitedInodes, entries, totalBytes)) {
+                closedir(dir);
+                return NO;
+            }
+        }
+    }
+
+    closedir(dir);
+    return YES;
+}
+
+static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL *> *urls)
+{
+    NSArray<NSURL *> *roots = VIMFilterSafeTopLevelFileURLs(urls);
+    if (!roots.count) {
+        return nil;
+    }
+
+    NSMutableArray<NSString *> *topRelNames = [NSMutableArray array];
+    NSMutableArray<NSString *> *topHostPaths = [NSMutableArray array];
+    NSMutableArray<VIMStageEntry *> *entries = [NSMutableArray array];
+    NSMutableSet<NSString *> *usedLower = [NSMutableSet set];
+    NSMutableSet<NSString *> *visitedInodes = [NSMutableSet set];
+    uint64_t totalBytes = 0;
+
+    for (NSURL *url in roots) {
+        if (entries.count >= kVIMMaxStageFiles) {
+            return nil;
+        }
+        const char *cpath = url.fileSystemRepresentation;
+        struct stat st;
+        if (!cpath || lstat(cpath, &st) != 0 || S_ISLNK(st.st_mode)) {
+            continue;
+        }
+        NSString *hostPath = @(cpath);
+        NSString *topName = VIMUniqueTopName([url.lastPathComponent precomposedStringWithCanonicalMapping],
+                                             usedLower);
+        if (!VIMIsSafeFileNameComponent(topName)) {
+            continue;
+        }
+        if (S_ISREG(st.st_mode)) {
+            uint64_t sz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+            if (totalBytes + sz > kVIMMaxStageTotalBytes) {
+                return nil;
+            }
+            totalBytes += sz;
+            [topRelNames addObject:topName];
+            [topHostPaths addObject:hostPath];
+            VIMStageEntry *e = [VIMStageEntry new];
+            e.isDirectory = NO;
+            e.relComponents = @[topName];
+            e.hostPath = hostPath;
+            e.fileSize = sz;
+            [entries addObject:e];
+        } else if (S_ISDIR(st.st_mode)) {
+            NSString *inoKey = [NSString stringWithFormat:@"%llu:%llu",
+                                                          (unsigned long long)st.st_dev,
+                                                          (unsigned long long)st.st_ino];
+            if ([visitedInodes containsObject:inoKey]) {
+                continue;
+            }
+            [visitedInodes addObject:inoKey];
+            int rootFD = open(cpath, O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+            if (rootFD < 0) {
+                continue;
+            }
+            [topRelNames addObject:topName];
+            [topHostPaths addObject:hostPath];
+            VIMStageEntry *dirEntry = [VIMStageEntry new];
+            dirEntry.isDirectory = YES;
+            dirEntry.relComponents = @[topName];
+            dirEntry.hostPath = hostPath;
+            [entries addObject:dirEntry];
+            if (!VIMWalkSafeDirectory(rootFD, hostPath, @[topName], 1u,
+                                      visitedInodes, entries, &totalBytes)) {
+                return nil;
+            }
+        }
+    }
+
+    if (!entries.count) {
+        return nil;
+    }
+    VIMStageManifest *manifest = [VIMStageManifest new];
+    manifest.topRelNames = topRelNames;
+    manifest.topHostPaths = topHostPaths;
+    manifest.entries = entries;
+    manifest.totalBytes = totalBytes;
+    return manifest;
+}
 
 @interface VIMVMwareToolsController () {
     os_unfair_lock _propLock;
@@ -206,6 +882,9 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     /* Snapshot properties guarded by _propLock */
     BOOL _connected;
     BOOL _clipboardSyncEnabled;
+    BOOL _dragAndDropEnabled;
+    BOOL _dndReadySnapshot;
+    BOOL _dndActiveSnapshot;
     BOOL _autoFitEnabled;
     uint32_t _hostRefreshHz;
     CGSize _guestScreenSize;
@@ -237,31 +916,40 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     uint8_t _pendingResRetryLeft;
     uint32_t _resolutionSeq;
 
-    /* CopyPaste V4 state (accessed on _queue except _lastSyncedChangeCount) */
-    BOOL _cpV4Ready;
-    uint32_t _cpV4Caps;
-    uint32_t _cpSessionID;
+    /* CopyPaste V4 + DnD V4 + File Staging + Legacy V1 Clipboard state (on _queue) */
+    VIMV4TransportState *_cpTransport;
+    VIMV4TransportState *_dndTransport;
     BOOL _cpPollInflight;
     int64_t _cpPollSentUs;
     BOOL _syncRequestedBeforeReady;
     NSInteger _lastSyncedChangeCount;
 
-    NSMutableData *_cpTxBuf;
-    uint32_t _cpTxTotal;
-    uint32_t _cpTxOffset;
-    uint32_t _cpTxSession;
-    uint32_t _cpTxCmd;
-
-    NSMutableData *_cpRxBuf;
-    uint32_t _cpRxTotal;
-    uint32_t _cpRxOffset;
-    uint32_t _cpRxSession;
-    uint32_t _cpRxCmd;
-
     uint64_t _lastH2GTextHash;
     uint32_t _lastH2GTextLen;
     uint64_t _lastH2GPngHash;
     uint32_t _lastH2GPngLen;
+
+    NSInteger _lastV1SyncedChangeCount;
+    NSData *_pendingV1H2GData;
+
+    uint32_t _cpLastFileSessionID;
+    VIMStageManifest *_cpLastFileManifest;
+
+    BOOL _dndDragActive;
+    BOOL _dndDragBeginAcked;
+    BOOL _dndDropPending;
+    BOOL _dndWaitingGetFilesDone;
+    CGPoint _dndLastPoint;
+    CGPoint _dndPendingDropPoint;
+    uint32_t _dndFeedback;
+    VIMStageManifest *_dndManifest;
+    uint64_t _dndActiveInstanceID;
+    uint64_t _dndDragInstanceCounter;
+
+    BOOL _hgfsDndCapable;
+    BOOL _hgfsToolboxCapable;
+    VIMHGFSStageTransfer *_activeTransfer;
+    uint32_t _hgfsNextReqSeq;
 }
 
 @property(nonatomic, copy) NSString *socketDirectory;
@@ -291,8 +979,10 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     _listenFD = -1;
     _peerFD = -1;
     _clipboardSyncEnabled = YES;
+    _dragAndDropEnabled = YES;
     _autoFitEnabled = YES;
     _lastSyncedChangeCount = -1;
+    _lastV1SyncedChangeCount = -1;
 
     const char *dbgEnv = getenv("VMPORT_DEBUG");
     _debugEnabled = (dbgEnv && strcmp(dbgEnv, "1") == 0);
@@ -300,6 +990,14 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     if (cpEnv && strcmp(cpEnv, "0") == 0) {
         _clipboardSyncEnabled = NO;
     }
+    const char *dndEnv = getenv("VMPORT_DND");
+    if (dndEnv && strcmp(dndEnv, "0") == 0) {
+        _dragAndDropEnabled = NO;
+    }
+    _cpTransport = [[VIMV4TransportState alloc] initWithPrefix:@(kVMPortCPCmdPrefix)
+                                                       msgType:kDnDCPMsgTypeCP];
+    _dndTransport = [[VIMV4TransportState alloc] initWithPrefix:@(kVMPortDnDCmdPrefix)
+                                                        msgType:kDnDCPMsgTypeDND];
 
     _hgfs = vim_hgfs_create();
     if (!_hgfs) {
@@ -592,6 +1290,13 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         os_unfair_lock_unlock(&_propLock);
 
         [self sendStateSyncOnQueue];
+        if (self.clipboardSyncEnabled && _pendingV1H2GData.length > 0) {
+            [self sendWireOpOnQueue:VIM_VMPORT_CLIP_V1_H2G
+                                seq:0
+                              bytes:_pendingV1H2GData.bytes
+                             length:_pendingV1H2GData.length];
+            _pendingV1H2GData = nil;
+        }
         [self notifyStateChanged];
     }
 }
@@ -784,22 +1489,59 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 
 #pragma mark - Reset & State Lifecycle
 
+- (void)resetActiveDnDStateOnQueue
+{
+    _dndDragActive = NO;
+    _dndDragBeginAcked = NO;
+    _dndDropPending = NO;
+    _dndWaitingGetFilesDone = NO;
+    _dndManifest = nil;
+    os_unfair_lock_lock(&_propLock);
+    _dndActiveSnapshot = NO;
+    os_unfair_lock_unlock(&_propLock);
+}
+
+- (void)cancelActiveTransferOnQueue:(BOOL)onlyDnD
+{
+    VIMHGFSStageTransfer *tx = _activeTransfer;
+    if (!tx) {
+        return;
+    }
+    if (onlyDnD && !tx.isDnD) {
+        return;
+    }
+    if (!onlyDnD && tx.isDnD) {
+        return;
+    }
+    if (_tcloChannels[@(tx.hgfsChannelID)] != nil) {
+        VIMV4TransportState *t = tx.isDnD ? _dndTransport : _cpTransport;
+        if (!t.ready) {
+            tx.suppressCompletionReply = YES;
+        }
+        [self failActiveTransferOnQueue:@"Transfer canceled."];
+    } else {
+        [self finishActiveTransferOnQueueSuccess:NO];
+    }
+}
+
 - (void)cpV4ResetOnQueue
 {
-    _cpV4Ready = NO;
-    _cpV4Caps = 0;
+    [_cpTransport reset];
     _cpPollInflight = NO;
     _cpPollSentUs = 0;
-    _cpTxBuf = nil;
-    _cpTxTotal = 0;
-    _cpTxOffset = 0;
-    _cpTxSession = 0;
-    _cpTxCmd = 0;
-    _cpRxBuf = nil;
-    _cpRxTotal = 0;
-    _cpRxOffset = 0;
-    _cpRxSession = 0;
-    _cpRxCmd = 0;
+    _cpLastFileSessionID = 0;
+    _cpLastFileManifest = nil;
+    [self cancelActiveTransferOnQueue:NO];
+}
+
+- (void)dndV4ResetOnQueue
+{
+    [_dndTransport reset];
+    _dndLastPoint = CGPointZero;
+    _dndPendingDropPoint = CGPointZero;
+    _dndFeedback = kDnDDropEffectNone;
+    [self resetActiveDnDStateOnQueue];
+    [self cancelActiveTransferOnQueue:YES];
 }
 
 - (void)resetRuntimeStateOnQueue
@@ -810,6 +1552,8 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     _resServerApp = @"";
     _guestCanDisplayTopology = NO;
     _guestCanResolutionSet = NO;
+    _hgfsDndCapable = NO;
+    _hgfsToolboxCapable = NO;
     _pendingResActive = NO;
     _pendingResFallback = NO;
     _pendingResRestore = NO;
@@ -832,7 +1576,11 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     _lastH2GTextLen = 0;
     _lastH2GPngHash = 0;
     _lastH2GPngLen = 0;
+    os_unfair_lock_lock(&_propLock);
+    _dndReadySnapshot = NO;
+    os_unfair_lock_unlock(&_propLock);
     [self cpV4ResetOnQueue];
+    [self dndV4ResetOnQueue];
 }
 
 #pragma mark - Wire Message Dispatch
@@ -870,6 +1618,13 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         _guestIPAddresses = @[];
         os_unfair_lock_unlock(&_propLock);
         [self sendStateSyncOnQueue];
+        if (self.clipboardSyncEnabled && _pendingV1H2GData.length > 0) {
+            [self sendWireOpOnQueue:VIM_VMPORT_CLIP_V1_H2G
+                                seq:0
+                              bytes:_pendingV1H2GData.bytes
+                             length:_pendingV1H2GData.length];
+            _pendingV1H2GData = nil;
+        }
         [self notifyStateChanged];
         break;
 
@@ -878,6 +1633,16 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
             VimVmportSvgaEvent ev;
             memcpy(&ev, payload.bytes, sizeof(ev));
             [self handleSVGAEventOnQueue:ev];
+        }
+        break;
+
+    case VIM_VMPORT_CLIP_V1_G2H:
+        if (self.clipboardSyncEnabled && payload.length > 0) {
+            uint32_t capped = (uint32_t)MIN(payload.length, (NSUInteger)VIM_VMPORT_CLIP_V1_MAX_LEN);
+            [self publishGuestClipboardOnQueueText:payload.bytes
+                                           textLen:capped
+                                               png:NULL
+                                            pngLen:0];
         }
         break;
 
@@ -1179,14 +1944,17 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         return [self rpciStringReply:@"0 HGFS error"];
     }
 
-    /* Binary CopyPaste V4 RPCI transport. */
+    /* Binary CopyPaste V4 / DnD V4 RPCI transport. */
     if (len > kVMPortCPCmdPrefixLen &&
         memcmp(buf, kVMPortCPCmdPrefix, kVMPortCPCmdPrefixLen) == 0) {
         [self handleCopyPasteV4RxOnQueue:buf + kVMPortCPCmdPrefixLen
                                   length:len - kVMPortCPCmdPrefixLen];
         return [self rpciStringReply:@"1 "];
     }
-    if (len >= 14 && memcmp(buf, "dnd.transport ", 14) == 0) {
+    if (len > kVMPortDnDCmdPrefixLen &&
+        memcmp(buf, kVMPortDnDCmdPrefix, kVMPortDnDCmdPrefixLen) == 0) {
+        [self handleDnDV4RxOnQueue:buf + kVMPortDnDCmdPrefixLen
+                            length:len - kVMPortDnDCmdPrefixLen];
         return [self rpciStringReply:@"1 "];
     }
     if (len >= 13 && memcmp(buf, "SetGuestInfo ", 13) == 0) {
@@ -1254,7 +2022,19 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     } else if (strncmp(reqCStr, "vmx.capability.unified_loop", 27) == 0) {
         reply = [self rpciStringReply:@"1 "];
     } else if (strncmp(reqCStr, "dnd.is.active", 13) == 0) {
-        reply = [self rpciStringReply:@"1 0"];
+        BOOL active = (_dndDragActive || (_activeTransfer && _activeTransfer.isDnD));
+        reply = [self rpciStringReply:active ? @"1 1" : @"1 0"];
+    } else if (strncmp(reqCStr, "tools.capability.hgfs_server ", 29) == 0) {
+        char srv[32] = { 0 };
+        unsigned int val = 0;
+        if (sscanf(reqCStr + 29, "%31s %u", srv, &val) == 2) {
+            if (strcmp(srv, "toolbox-dnd") == 0) {
+                _hgfsDndCapable = (val != 0);
+            } else if (strcmp(srv, "toolbox") == 0) {
+                _hgfsToolboxCapable = (val != 0);
+            }
+        }
+        reply = [self rpciStringReply:@"1 "];
     } else if (strncmp(reqCStr, "tools.capability.resolution_server ", 35) == 0) {
         char srv[32] = { 0 };
         unsigned int val = 0;
@@ -1355,6 +2135,7 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 
     if ([app isEqualToString:@"toolbox-dnd"]) {
         [self cpV4ResetOnQueue];
+        [self dndV4ResetOnQueue];
         if (!_pendingResActive && _pendingResRetryLeft > 0 &&
             _pendingResRetryW > 0 && _pendingResRetryH > 0) {
             CGSize cur = self.guestScreenSize;
@@ -1387,7 +2168,10 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
                                      ? @"Set_Option copypaste 1"
                                      : @"Set_Option copypaste 0")
                       onChannel:ch];
-        [self enqueueTCLOString:@"Set_Option enableDnD 0" onChannel:ch];
+        [self enqueueTCLOString:(self.dragAndDropEnabled
+                                     ? @"Set_Option enableDnD 1"
+                                     : @"Set_Option enableDnD 0")
+                      onChannel:ch];
     }
 }
 
@@ -1401,7 +2185,14 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     BOOL wasDnD = ch.identified && [ch.app isEqualToString:@"toolbox-dnd"];
     [_tcloChannels removeObjectForKey:key];
     if (wasDnD && ![self findTCLOChannelForAppOnQueue:@"toolbox-dnd"]) {
+        os_unfair_lock_lock(&_propLock);
+        _dndReadySnapshot = NO;
+        os_unfair_lock_unlock(&_propLock);
         [self cpV4ResetOnQueue];
+        [self dndV4ResetOnQueue];
+    }
+    if (_activeTransfer && _activeTransfer.hgfsChannelID == channelID) {
+        [self finishActiveTransferOnQueueSuccess:NO];
     }
 }
 
@@ -1429,87 +2220,118 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         ch.lastWasTopo = NO;
         ch.lastWasRes = NO;
         ch.lastWasCpPoll = NO;
+        ch.lastWasHGFS = NO;
+        ch.lastHGFSReqSeq = 0;
         [ch.queue removeAllObjects];
         if (wasDnD && ![self findTCLOChannelForAppOnQueue:@"toolbox-dnd"]) {
+            os_unfair_lock_lock(&_propLock);
+            _dndReadySnapshot = NO;
+            os_unfair_lock_unlock(&_propLock);
             [self cpV4ResetOnQueue];
+            [self dndV4ResetOnQueue];
+        }
+        if (_activeTransfer && _activeTransfer.hgfsChannelID == ch.channelID) {
+            [self finishActiveTransferOnQueueSuccess:NO];
         }
     }
 
     NSUInteger replyLen = payload.length - sizeof(VimVmportTcloPollHeader);
     if (replyLen > 0) {
         const char *replyPtr = (const char *)payload.bytes + sizeof(VimVmportTcloPollHeader);
-        size_t cleanLen = strnlen(replyPtr, replyLen);
-        NSString *replyStr = [[NSString alloc] initWithBytes:replyPtr
-                                                      length:cleanLen
-                                                    encoding:NSUTF8StringEncoding] ?: @"";
         ch.lastWasCpPoll = NO;
+        if (ch.lastWasHGFS) {
+            uint32_t expectedSeq = ch.lastHGFSReqSeq;
+            ch.lastWasHGFS = NO;
+            ch.lastHGFSReqSeq = 0;
+            ch.lastWasTopo = NO;
+            ch.lastWasRes = NO;
+            if (replyLen >= 3 && memcmp(replyPtr, "OK ", 3) == 0) {
+                [self handleGuestHGFSReplyOnQueue:(const uint8_t *)(replyPtr + 3)
+                                           length:(size_t)(replyLen - 3)
+                                        onChannel:ch];
+            } else if (_activeTransfer &&
+                       _activeTransfer.hgfsChannelID == ch.channelID &&
+                       expectedSeq == _activeTransfer.reqSeq) {
+                _activeTransfer.inFlight = NO;
+                if (_activeTransfer.aborting &&
+                    _activeTransfer.pendingOp == kVIMHgfsOpCloseV3) {
+                    _activeTransfer.currentHandle = kVIMHgfsInvalidHandle;
+                }
+                [self failActiveTransferOnQueue:@"Guest HGFS command rejected."];
+            }
+        } else {
+            size_t cleanLen = strnlen(replyPtr, replyLen);
+            NSString *replyStr = [[NSString alloc] initWithBytes:replyPtr
+                                                          length:cleanLen
+                                                        encoding:NSUTF8StringEncoding] ?: @"";
 
-        if ([replyStr hasPrefix:@"OK ATR "]) {
-            NSString *rest = [replyStr substringFromIndex:7];
-            NSCharacterSet *ws = [NSCharacterSet characterSetWithCharactersInString:@" \r\n\t"];
-            NSRange sep = [rest rangeOfCharacterFromSet:ws];
-            NSString *app = (sep.location == NSNotFound) ? rest : [rest substringToIndex:sep.location];
-            if (app.length > 31) {
-                app = [app substringToIndex:31];
-            }
-            if (app.length > 0) {
-                [self onGuestIdentifiedOnQueue:ch app:app];
-            }
-        } else if (ch.lastWasTopo && ![replyStr hasPrefix:@"OK"]) {
-            /* DisplayTopology_Set rejected by guest; retry Resolution_Set. */
-            if (!_pendingResActive && _lastSentResW > 0 && _lastSentResH > 0) {
-                _pendingResW = _lastSentResW;
-                _pendingResH = _lastSentResH;
-                _pendingResActive = YES;
-                _pendingResFallback = YES;
-            }
-        } else if (ch.lastWasRes && [replyStr hasPrefix:@"OK"]) {
-            _pendingResRetryLeft = 0;
-            if (_pendingResRestore && !_pendingResActive &&
-                _pendingResRestoreW > 0 && _pendingResRestoreH > 0) {
-                _pendingResW = _pendingResRestoreW;
-                _pendingResH = _pendingResRestoreH;
-                _pendingResActive = YES;
-                _pendingResFallback = NO;
-                _pendingResRestore = NO;
-            } else if (_pendingResNudgeW > 0 &&
-                       _lastSentResW == _hzRestoreTargetW &&
-                       _lastSentResH == _hzRestoreTargetH) {
-                _pendingResNudgeW = 0;
-                _pendingResNudgeH = 0;
-                _hzRestoreTargetW = 0;
-                _hzRestoreTargetH = 0;
-                _pendingResNudgeUntilUs = 0;
-                [self sendStateSyncOnQueue];
-            }
-        } else if (ch.lastWasRes && ![replyStr hasPrefix:@"OK"]) {
-            if (!_resServerApp.length &&
-                [ch.app isEqualToString:@"toolbox"] &&
-                _lastSentResW > 0 && _lastSentResH > 0 &&
-                [self findTCLOChannelForAppOnQueue:@"toolbox-dnd"]) {
-                /* Legacy Windows XP VMware Tools runs resolutionSet inside
-                 * vmusr (toolbox-dnd) and may not advertise resolution_server. */
-                _resServerApp = @"toolbox-dnd";
-                _pendingResW = _lastSentResW;
-                _pendingResH = _lastSentResH;
-                _pendingResActive = YES;
-                _pendingResFallback = YES;
-            } else {
-                CGSize cur = self.guestScreenSize;
+            if ([replyStr hasPrefix:@"OK ATR "]) {
+                NSString *rest = [replyStr substringFromIndex:7];
+                NSCharacterSet *ws = [NSCharacterSet characterSetWithCharactersInString:@" \r\n\t"];
+                NSRange sep = [rest rangeOfCharacterFromSet:ws];
+                NSString *app = (sep.location == NSNotFound) ? rest : [rest substringToIndex:sep.location];
+                if (app.length > 31) {
+                    app = [app substringToIndex:31];
+                }
+                if (app.length > 0) {
+                    [self onGuestIdentifiedOnQueue:ch app:app];
+                }
+            } else if (ch.lastWasTopo && ![replyStr hasPrefix:@"OK"]) {
+                /* DisplayTopology_Set rejected by guest; retry Resolution_Set. */
+                if (!_pendingResActive && _lastSentResW > 0 && _lastSentResH > 0) {
+                    _pendingResW = _lastSentResW;
+                    _pendingResH = _lastSentResH;
+                    _pendingResActive = YES;
+                    _pendingResFallback = YES;
+                }
+            } else if (ch.lastWasRes && [replyStr hasPrefix:@"OK"]) {
+                _pendingResRetryLeft = 0;
                 if (_pendingResRestore && !_pendingResActive &&
-                    _pendingResRestoreW > 0 && _pendingResRestoreH > 0 &&
-                    ((uint32_t)cur.width != _pendingResRestoreW ||
-                     (uint32_t)cur.height != _pendingResRestoreH)) {
+                    _pendingResRestoreW > 0 && _pendingResRestoreH > 0) {
                     _pendingResW = _pendingResRestoreW;
                     _pendingResH = _pendingResRestoreH;
                     _pendingResActive = YES;
                     _pendingResFallback = NO;
+                    _pendingResRestore = NO;
+                } else if (_pendingResNudgeW > 0 &&
+                           _lastSentResW == _hzRestoreTargetW &&
+                           _lastSentResH == _hzRestoreTargetH) {
+                    _pendingResNudgeW = 0;
+                    _pendingResNudgeH = 0;
+                    _hzRestoreTargetW = 0;
+                    _hzRestoreTargetH = 0;
+                    _pendingResNudgeUntilUs = 0;
+                    [self sendStateSyncOnQueue];
                 }
-                _pendingResRestore = NO;
+            } else if (ch.lastWasRes && ![replyStr hasPrefix:@"OK"]) {
+                if (!_resServerApp.length &&
+                    [ch.app isEqualToString:@"toolbox"] &&
+                    _lastSentResW > 0 && _lastSentResH > 0 &&
+                    [self findTCLOChannelForAppOnQueue:@"toolbox-dnd"]) {
+                    /* Legacy Windows XP VMware Tools runs resolutionSet inside
+                     * vmusr (toolbox-dnd) and may not advertise resolution_server. */
+                    _resServerApp = @"toolbox-dnd";
+                    _pendingResW = _lastSentResW;
+                    _pendingResH = _lastSentResH;
+                    _pendingResActive = YES;
+                    _pendingResFallback = YES;
+                } else {
+                    CGSize cur = self.guestScreenSize;
+                    if (_pendingResRestore && !_pendingResActive &&
+                        _pendingResRestoreW > 0 && _pendingResRestoreH > 0 &&
+                        ((uint32_t)cur.width != _pendingResRestoreW ||
+                         (uint32_t)cur.height != _pendingResRestoreH)) {
+                        _pendingResW = _pendingResRestoreW;
+                        _pendingResH = _pendingResRestoreH;
+                        _pendingResActive = YES;
+                        _pendingResFallback = NO;
+                    }
+                    _pendingResRestore = NO;
+                }
             }
+            ch.lastWasTopo = NO;
+            ch.lastWasRes = NO;
         }
-        ch.lastWasTopo = NO;
-        ch.lastWasRes = NO;
     }
 
     /* Select next TCLO command for this channel. */
@@ -1524,6 +2346,8 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         ch.lastWasCpPoll = (nextCmd.length == kVMPortCPCmdPrefixLen + kVMPortCPV4HdrSize &&
                             memcmp(nb, kVMPortCPCmdPrefix, kVMPortCPCmdPrefixLen) == 0 &&
                             VIMReadLE32(nb + kVMPortCPCmdPrefixLen) == kCPCmdRequestClipboard);
+        ch.lastWasHGFS = (nextCmd.length >= 6 && nb[0] == 'f' && nb[1] == ' ');
+        ch.lastHGFSReqSeq = ch.lastWasHGFS ? VIMReadLE32(nb + 2) : 0;
     } else if (_globalTcloPending.count > 0 &&
                (!ch.identified || [ch.app isEqualToString:@"toolbox"])) {
         nextCmd = _globalTcloPending.firstObject;
@@ -1622,35 +2446,38 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     [self sendStateSyncOnQueue];
 }
 
-#pragma mark - CopyPaste V4 Engine
+#pragma mark - Unified CopyPaste / DnD V4 Transport & File Transfer Engine
 
-- (BOOL)enqueueCopyPastePacketOnQueue:(uint32_t)cmd
-                            sessionID:(uint32_t)sessionID
-                               status:(uint32_t)status
-                                   p1:(uint32_t)p1
-                                   p2:(uint32_t)p2
-                                   p3:(uint32_t)p3
-                                   p4:(uint32_t)p4
-                           binarySize:(uint32_t)binarySize
-                        payloadOffset:(uint32_t)payloadOffset
-                              payload:(nullable const uint8_t *)payload
-                          payloadSize:(uint32_t)payloadSize
+- (BOOL)enqueueV4PacketOnQueue:(uint32_t)cmd
+                     transport:(VIMV4TransportState *)transport
+                     sessionID:(uint32_t)sessionID
+                        status:(uint32_t)status
+                            p1:(uint32_t)p1
+                            p2:(uint32_t)p2
+                            p3:(uint32_t)p3
+                            p4:(uint32_t)p4
+                    binarySize:(uint32_t)binarySize
+                 payloadOffset:(uint32_t)payloadOffset
+                       payload:(nullable const uint8_t *)payload
+                   payloadSize:(uint32_t)payloadSize
 {
     VIMTCLOChannel *dnd = [self findTCLOChannelForAppOnQueue:@"toolbox-dnd"];
     if (!dnd || payloadSize > kVMPortCPV4MaxPayload) {
         return NO;
     }
-    size_t totalLen = kVMPortCPCmdPrefixLen + kVMPortCPV4HdrSize + payloadSize;
-    if (totalLen > VIM_VMPORT_MAX_PAYLOAD) {
+    NSData *prefixData = [transport.prefix dataUsingEncoding:NSUTF8StringEncoding];
+    size_t prefixLen = prefixData.length;
+    size_t totalLen = prefixLen + kVMPortCPV4HdrSize + payloadSize;
+    if (!prefixLen || totalLen > VIM_VMPORT_MAX_PAYLOAD) {
         return NO;
     }
 
     NSMutableData *pkt = [NSMutableData dataWithLength:totalLen];
     uint8_t *dst = pkt.mutableBytes;
-    memcpy(dst, kVMPortCPCmdPrefix, kVMPortCPCmdPrefixLen);
-    uint8_t *hdr = dst + kVMPortCPCmdPrefixLen;
+    memcpy(dst, prefixData.bytes, prefixLen);
+    uint8_t *hdr = dst + prefixLen;
     VIMWriteLE32(hdr + 0, cmd);
-    VIMWriteLE32(hdr + 4, kDnDCPMsgTypeCP);
+    VIMWriteLE32(hdr + 4, transport.msgType);
     VIMWriteLE32(hdr + 8, kDnDCPMsgSrcController);
     VIMWriteLE32(hdr + 12, sessionID);
     VIMWriteLE32(hdr + 16, status);
@@ -1667,45 +2494,246 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         memcpy(hdr + kVMPortCPV4HdrSize, payload, payloadSize);
     }
 
+    /* Coalesce queued DnD MoveMouse updates so trackpad motion cannot fill TCLO. */
+    if (transport.msgType == kDnDCPMsgTypeDND &&
+        cmd == kDnDCmdMoveMouse &&
+        dnd.queue.count > 0) {
+        for (NSInteger idx = (NSInteger)dnd.queue.count - 1; idx >= 0; idx--) {
+            NSData *queued = dnd.queue[(NSUInteger)idx];
+            if (queued.length == prefixLen + kVMPortCPV4HdrSize &&
+                memcmp(queued.bytes, prefixData.bytes, prefixLen) == 0) {
+                const uint8_t *qhdr = (const uint8_t *)queued.bytes + prefixLen;
+                if (VIMReadLE32(qhdr + 0) == kDnDCmdMoveMouse &&
+                    VIMReadLE32(qhdr + 12) == sessionID) {
+                    dnd.queue[(NSUInteger)idx] = pkt;
+                    return YES;
+                }
+            }
+        }
+    }
+
     [self enqueueTCLOCommandData:pkt onChannel:dnd];
     return YES;
 }
 
-- (void)sendNextCopyPasteChunkOnQueue
+- (void)sendNextV4ChunkOnQueueForTransport:(VIMV4TransportState *)transport
 {
-    if (!_cpTxBuf || _cpTxOffset >= _cpTxTotal) {
-        _cpTxBuf = nil;
-        _cpTxTotal = 0;
-        _cpTxOffset = 0;
+    if (!transport.txBuf || transport.txOffset >= transport.txTotal) {
+        transport.txBuf = nil;
+        transport.txTotal = 0;
+        transport.txOffset = 0;
         return;
     }
-    uint32_t remain = _cpTxTotal - _cpTxOffset;
+    uint32_t remain = transport.txTotal - transport.txOffset;
     uint32_t chunk = (remain < kVMPortCPV4MaxPayload) ? remain : kVMPortCPV4MaxPayload;
-    const uint8_t *bytes = (const uint8_t *)_cpTxBuf.bytes + _cpTxOffset;
-    BOOL ok = [self enqueueCopyPastePacketOnQueue:_cpTxCmd
-                                        sessionID:_cpTxSession
-                                           status:kDnDCPMsgStatusSuccess
-                                               p1:4 p2:0 p3:0 p4:0
-                                       binarySize:_cpTxTotal
-                                    payloadOffset:_cpTxOffset
-                                          payload:bytes
-                                      payloadSize:chunk];
+    const uint8_t *bytes = (const uint8_t *)transport.txBuf.bytes + transport.txOffset;
+    BOOL ok = [self enqueueV4PacketOnQueue:transport.txCmd
+                                 transport:transport
+                                 sessionID:transport.txSession
+                                    status:kDnDCPMsgStatusSuccess
+                                        p1:transport.txP1
+                                        p2:transport.txP2
+                                        p3:transport.txP3
+                                        p4:transport.txP4
+                                binarySize:transport.txTotal
+                             payloadOffset:transport.txOffset
+                                   payload:bytes
+                               payloadSize:chunk];
     if (!ok) {
-        _cpTxBuf = nil;
-        _cpTxTotal = 0;
-        _cpTxOffset = 0;
+        transport.txBuf = nil;
+        transport.txTotal = 0;
+        transport.txOffset = 0;
         return;
     }
-    _cpTxOffset += chunk;
-    if (_cpTxOffset >= _cpTxTotal) {
-        _cpTxBuf = nil;
-        _cpTxTotal = 0;
-        _cpTxOffset = 0;
+    transport.txOffset += chunk;
+    if (transport.txOffset >= transport.txTotal) {
+        transport.txBuf = nil;
+        transport.txTotal = 0;
+        transport.txOffset = 0;
     }
+}
+
+- (BOOL)sendV4MessageOnQueueCmd:(uint32_t)cmd
+                      transport:(VIMV4TransportState *)transport
+                      sessionID:(uint32_t)sessionID
+                         status:(uint32_t)status
+                             p1:(uint32_t)p1
+                             p2:(uint32_t)p2
+                             p3:(uint32_t)p3
+                             p4:(uint32_t)p4
+                         binary:(nullable NSData *)binary
+{
+    uint32_t totalLen = (uint32_t)binary.length;
+    if (totalLen > kVMPortCPV4MaxBinary) {
+        return NO;
+    }
+    if (totalLen <= kVMPortCPV4MaxPayload) {
+        return [self enqueueV4PacketOnQueue:cmd
+                                  transport:transport
+                                  sessionID:sessionID
+                                     status:status
+                                         p1:p1 p2:p2 p3:p3 p4:p4
+                                 binarySize:totalLen
+                              payloadOffset:0
+                                    payload:totalLen ? binary.bytes : NULL
+                                payloadSize:totalLen];
+    }
+
+    transport.txBuf = [binary mutableCopy];
+    transport.txTotal = totalLen;
+    transport.txOffset = 0;
+    transport.txSession = sessionID;
+    transport.txCmd = cmd;
+    transport.txP1 = p1;
+    transport.txP2 = p2;
+    transport.txP3 = p3;
+    transport.txP4 = p4;
+    [self sendNextV4ChunkOnQueueForTransport:transport];
+    return YES;
+}
+
+- (void)handleV4RxOnQueue:(const uint8_t *)packet
+                   length:(size_t)packetSize
+                transport:(VIMV4TransportState *)transport
+                 dispatch:(void (^)(uint32_t cmd,
+                                    uint32_t sessionID,
+                                    uint32_t status,
+                                    uint32_t p1,
+                                    uint32_t p2,
+                                    uint32_t p3,
+                                    const uint8_t * _Nullable binary,
+                                    uint32_t binarySize))handler
+{
+    if (packetSize < kVMPortCPV4HdrSize || packetSize > kVMPortCPV4MaxPacket) {
+        return;
+    }
+
+    uint32_t cmd = VIMReadLE32(packet + 0);
+    uint32_t sessionID = VIMReadLE32(packet + 12);
+    uint32_t status = VIMReadLE32(packet + 16);
+    uint32_t p1 = VIMReadLE32(packet + 20);
+    uint32_t p2 = VIMReadLE32(packet + 24);
+    uint32_t p3 = VIMReadLE32(packet + 28);
+    uint32_t binarySize = VIMReadLE32(packet + 44);
+    uint32_t payloadOffset = VIMReadLE32(packet + 48);
+    uint32_t payloadSize = VIMReadLE32(packet + 52);
+
+    if (payloadSize > kVMPortCPV4MaxPayload ||
+        kVMPortCPV4HdrSize + payloadSize != packetSize ||
+        binarySize > kVMPortCPV4MaxBinary ||
+        payloadOffset > binarySize ||
+        payloadSize > binarySize - payloadOffset) {
+        return;
+    }
+
+    if (binarySize <= kVMPortCPV4MaxPayload) {
+        if (payloadOffset != 0 || payloadSize != binarySize) {
+            return;
+        }
+        handler(cmd, sessionID, status, p1, p2, p3,
+                binarySize ? (packet + kVMPortCPV4HdrSize) : NULL,
+                binarySize);
+        return;
+    }
+
+    if (payloadOffset == 0) {
+        transport.rxBuf = [NSMutableData dataWithCapacity:binarySize];
+        transport.rxTotal = binarySize;
+        transport.rxOffset = 0;
+        transport.rxSession = sessionID;
+        transport.rxCmd = cmd;
+    } else if (!transport.rxBuf ||
+               transport.rxSession != sessionID ||
+               transport.rxTotal != binarySize ||
+               transport.rxOffset != payloadOffset) {
+        transport.rxBuf = nil;
+        transport.rxTotal = 0;
+        transport.rxOffset = 0;
+        return;
+    }
+
+    [transport.rxBuf appendBytes:packet + kVMPortCPV4HdrSize length:payloadSize];
+    transport.rxOffset += payloadSize;
+
+    if (transport.rxOffset < transport.rxTotal) {
+        [self enqueueV4PacketOnQueue:kDnDCPCmdRequestNext
+                           transport:transport
+                           sessionID:transport.rxSession
+                              status:kDnDCPMsgStatusSuccess
+                                  p1:transport.rxCmd
+                                  p2:transport.rxTotal
+                                  p3:transport.rxOffset
+                                  p4:0
+                          binarySize:0
+                       payloadOffset:0
+                             payload:NULL
+                         payloadSize:0];
+        return;
+    }
+
+    NSData *complete = transport.rxBuf;
+    uint32_t rxCmd = transport.rxCmd;
+    uint32_t rxSession = transport.rxSession;
+    transport.rxBuf = nil;
+    transport.rxTotal = 0;
+    transport.rxOffset = 0;
+    handler(rxCmd, rxSession, status, p1, p2, p3,
+            complete.bytes, (uint32_t)complete.length);
+}
+
+#pragma mark - Serialization (CPClipboard & CPFileList)
+
+- (nullable NSData *)serializeCPFileListForManifest:(VIMStageManifest *)manifest
+{
+    if (!manifest.topRelNames.count) {
+        return nil;
+    }
+
+    NSMutableData *relPaths = [NSMutableData data];
+    for (NSString *rel in manifest.topRelNames) {
+        NSString *nfc = [rel precomposedStringWithCanonicalMapping];
+        NSData *utf8 = [nfc dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8.length) {
+            return nil;
+        }
+        [relPaths appendData:utf8];
+        uint8_t nul = 0;
+        [relPaths appendBytes:&nul length:1u];
+    }
+
+    NSMutableData *fulPaths = [NSMutableData data];
+    for (NSString *hostPath in manifest.topHostPaths) {
+        NSMutableArray<NSString *> *comps = [NSMutableArray arrayWithObject:@"root"];
+        for (NSString *c in hostPath.pathComponents) {
+            if (!c.length || [c isEqualToString:@"/"]) {
+                continue;
+            }
+            [comps addObject:c];
+        }
+        NSData *cpData = VIMEncodeCPNameFromComponents(comps, YES);
+        if (!cpData.length || cpData.length > kVIMMaxGuestCPNameBytes) {
+            continue;
+        }
+        VIMAppendLE32(fulPaths, (uint32_t)cpData.length);
+        [fulPaths appendData:cpData];
+    }
+
+    if (16u + relPaths.length + fulPaths.length > kVMPortCPV4MaxBinary) {
+        return nil;
+    }
+
+    NSMutableData *out = [NSMutableData dataWithCapacity:16u + relPaths.length + fulPaths.length];
+    VIMAppendLE64(out, manifest.totalBytes);
+    VIMAppendLE32(out, (uint32_t)relPaths.length);
+    VIMAppendLE32(out, (uint32_t)fulPaths.length);
+    [out appendData:relPaths];
+    [out appendData:fulPaths];
+    return out;
 }
 
 - (NSData *)serializeClipboardText:(nullable NSData *)textUTF8
                                png:(nullable NSData *)pngData
+                          fileList:(nullable NSData *)fileListData
 {
     NSMutableData *arr = [NSMutableData data];
     uint8_t tmp4[4];
@@ -1730,6 +2758,12 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
                 uint8_t nul = 0;
                 [arr appendBytes:&nul length:1];
             }
+        } else if (fmt == kCPFormatFileList && fileListData.length > 0) {
+            flag = 1;
+            [arr appendBytes:&flag length:1];
+            VIMWriteLE32(tmp4, (uint32_t)fileListData.length);
+            [arr appendBytes:tmp4 length:4];
+            [arr appendData:fileListData];
         } else if (fmt == kCPFormatImgPNG && pngData.length > 0) {
             flag = 1;
             [arr appendBytes:&flag length:1];
@@ -1831,6 +2865,7 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         NSInteger cc = pb.changeCount;
         os_unfair_lock_lock(&strongSelf->_propLock);
         strongSelf->_lastSyncedChangeCount = cc;
+        strongSelf->_lastV1SyncedChangeCount = cc;
         os_unfair_lock_unlock(&strongSelf->_propLock);
     });
 }
@@ -1890,29 +2925,410 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     }
 }
 
+#pragma mark - Guest HGFS Staging File Transfer (TCLO "f ")
+
+- (nullable VIMTCLOChannel *)guestHGFSChannelOnQueue
+{
+    if (_hgfsDndCapable) {
+        VIMTCLOChannel *ch = [self findTCLOChannelForAppOnQueue:@"toolbox-dnd"];
+        if (ch) {
+            return ch;
+        }
+    }
+    if (_hgfsToolboxCapable) {
+        VIMTCLOChannel *ch = [self findTCLOChannelForAppOnQueue:@"toolbox"];
+        if (ch) {
+            return ch;
+        }
+    }
+    VIMTCLOChannel *fallback = [self findTCLOChannelForAppOnQueue:@"toolbox-dnd"];
+    return fallback ?: [self findTCLOChannelForAppOnQueue:@"toolbox"];
+}
+
+- (void)enqueueGuestHGFSPacketOnQueue:(NSData *)hgfsPkt
+                                   op:(uint32_t)op
+                            onChannel:(VIMTCLOChannel *)ch
+{
+    NSMutableData *cmd = [NSMutableData dataWithCapacity:2u + hgfsPkt.length];
+    [cmd appendBytes:"f " length:2u];
+    [cmd appendData:hgfsPkt];
+    _activeTransfer.pendingOp = op;
+    _activeTransfer.inFlight = YES;
+    [self enqueueTCLOCommandData:cmd onChannel:ch];
+}
+
+- (void)finishActiveTransferOnQueueSuccess:(BOOL)success
+{
+    VIMHGFSStageTransfer *tx = _activeTransfer;
+    if (!tx) {
+        return;
+    }
+    [tx closeHostFD];
+    _activeTransfer = nil;
+    tx.inFlight = NO;
+
+    VIMTCLOChannel *ch = _tcloChannels[@(tx.hgfsChannelID)];
+    if (ch && ch.queue.count > 0) {
+        NSIndexSet *hgfsIdxs =
+            [ch.queue indexesOfObjectsPassingTest:^BOOL(NSData *d, NSUInteger idx, BOOL *stop) {
+                (void)idx; (void)stop;
+                const uint8_t *b = d.bytes;
+                return (d.length >= 2 && b[0] == 'f' && b[1] == ' ');
+            }];
+        if (hgfsIdxs.count > 0) {
+            [ch.queue removeObjectsAtIndexes:hgfsIdxs];
+        }
+    }
+
+    uint32_t doneCmd = tx.isDnD ? kDnDCmdGetFilesDone : kCPCmdGetFilesDone;
+    VIMV4TransportState *t = tx.isDnD ? _dndTransport : _cpTransport;
+    uint32_t status = success ? kDnDCPMsgStatusSuccess : kDnDCPMsgStatusError;
+    if (t.ready && !tx.suppressCompletionReply) {
+        [self sendV4MessageOnQueueCmd:doneCmd
+                            transport:t
+                            sessionID:tx.sessionID
+                               status:status
+                                   p1:0 p2:0 p3:0 p4:0
+                               binary:tx.stagingDirCPData];
+    }
+
+    if (tx.isDnD && tx.dndInstanceID == _dndActiveInstanceID) {
+        [self resetActiveDnDStateOnQueue];
+    }
+}
+
+- (void)failActiveTransferOnQueue:(NSString *)reason
+{
+    (void)reason;
+    VIMHGFSStageTransfer *tx = _activeTransfer;
+    if (!tx) {
+        return;
+    }
+    [tx closeHostFD];
+    tx.failed = YES;
+    if (!tx.aborting) {
+        tx.aborting = YES;
+        tx.cleanupIndex = tx.createdStack.count;
+    }
+    if (tx.inFlight) {
+        return;
+    }
+    if (tx.currentHandle == kVIMHgfsInvalidHandle && tx.cleanupIndex == 0) {
+        [self finishActiveTransferOnQueueSuccess:NO];
+        return;
+    }
+    [self stepActiveTransferOnQueue];
+}
+
+- (void)stepActiveTransferOnQueue
+{
+    VIMHGFSStageTransfer *tx = _activeTransfer;
+    if (!tx || tx.inFlight) {
+        return;
+    }
+
+    VIMTCLOChannel *ch = _tcloChannels[@(tx.hgfsChannelID)];
+    if (!ch) {
+        [self finishActiveTransferOnQueueSuccess:NO];
+        return;
+    }
+
+    if (tx.aborting) {
+        if (tx.currentHandle != kVIMHgfsInvalidHandle) {
+            tx.reqSeq = ++_hgfsNextReqSeq;
+            NSData *pkt = VIMBuildHgfsCloseV3(tx.reqSeq, tx.currentHandle);
+            [self enqueueGuestHGFSPacketOnQueue:pkt op:kVIMHgfsOpCloseV3 onChannel:ch];
+            return;
+        }
+        if (tx.cleanupIndex > 0) {
+            tx.cleanupIndex--;
+            VIMStageEntry *entry = tx.createdStack[tx.cleanupIndex];
+            NSArray<NSString *> *fullComps =
+                [tx.stagingComponents arrayByAddingObjectsFromArray:entry.relComponents];
+            tx.reqSeq = ++_hgfsNextReqSeq;
+            uint32_t delOp = entry.isDirectory ? kVIMHgfsOpDeleteDirV3 : kVIMHgfsOpDeleteFileV3;
+            NSData *pkt = VIMBuildHgfsDeleteV3(tx.reqSeq, entry.isDirectory, fullComps, tx.caseType);
+            [self enqueueGuestHGFSPacketOnQueue:pkt op:delOp onChannel:ch];
+            return;
+        }
+        [self finishActiveTransferOnQueueSuccess:NO];
+        return;
+    }
+
+    if (tx.currentHandle != kVIMHgfsInvalidHandle) {
+        uint8_t buf[kVIMStageWriteChunkSize];
+        ssize_t n = -1;
+        do {
+            n = read(tx.currentFD, buf, sizeof(buf));
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) {
+            [self failActiveTransferOnQueue:@"Host file read failed."];
+            return;
+        }
+        if (n > 0) {
+            uint64_t chunkLen = (uint64_t)n;
+            if (tx.bytesCommitted > kVIMMaxStageTotalBytes ||
+                chunkLen > (kVIMMaxStageTotalBytes - tx.bytesCommitted)) {
+                [self failActiveTransferOnQueue:@"Transfer exceeded maximum staged byte limit."];
+                return;
+            }
+            tx.reqSeq = ++_hgfsNextReqSeq;
+            tx.lastChunkLen = chunkLen;
+            NSData *pkt = VIMBuildHgfsWriteV3(tx.reqSeq, tx.currentHandle, tx.fileOffset,
+                                              buf, (uint32_t)n);
+            [self enqueueGuestHGFSPacketOnQueue:pkt op:kVIMHgfsOpWriteV3 onChannel:ch];
+            return;
+        }
+        [tx closeHostFD];
+        tx.reqSeq = ++_hgfsNextReqSeq;
+        NSData *pkt = VIMBuildHgfsCloseV3(tx.reqSeq, tx.currentHandle);
+        [self enqueueGuestHGFSPacketOnQueue:pkt op:kVIMHgfsOpCloseV3 onChannel:ch];
+        return;
+    }
+
+    if (tx.entryIndex >= tx.manifest.entries.count) {
+        [self finishActiveTransferOnQueueSuccess:!tx.failed];
+        return;
+    }
+
+    VIMStageEntry *entry = tx.manifest.entries[tx.entryIndex];
+    NSArray<NSString *> *fullComps =
+        [tx.stagingComponents arrayByAddingObjectsFromArray:entry.relComponents];
+    if (entry.isDirectory) {
+        tx.reqSeq = ++_hgfsNextReqSeq;
+        NSData *pkt = VIMBuildHgfsCreateDirV3(tx.reqSeq, fullComps, tx.caseType);
+        [self enqueueGuestHGFSPacketOnQueue:pkt op:kVIMHgfsOpCreateDirV3 onChannel:ch];
+        return;
+    }
+
+    const char *hostPath = entry.hostPath.fileSystemRepresentation;
+    int fd = hostPath ? open(hostPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) : -1;
+    if (fd < 0) {
+        [self failActiveTransferOnQueue:@"Host file open failed."];
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        [self failActiveTransferOnQueue:@"Host source is not a regular file."];
+        return;
+    }
+    if (tx.bytesCommitted > kVIMMaxStageTotalBytes) {
+        close(fd);
+        [self failActiveTransferOnQueue:@"Transfer exceeded maximum staged byte limit."];
+        return;
+    }
+    tx.currentFD = fd;
+    tx.fileOffset = 0;
+    tx.lastChunkLen = 0;
+    tx.reqSeq = ++_hgfsNextReqSeq;
+    NSData *pkt = VIMBuildHgfsOpenWriteV3(tx.reqSeq, fullComps, tx.caseType, entry.fileSize);
+    [self enqueueGuestHGFSPacketOnQueue:pkt op:kVIMHgfsOpOpenV3 onChannel:ch];
+}
+
+- (void)handleGuestHGFSReplyOnQueue:(const uint8_t *)bytes
+                             length:(size_t)length
+                          onChannel:(VIMTCLOChannel *)ch
+{
+    VIMHGFSStageTransfer *tx = _activeTransfer;
+    if (!tx || !ch || ch.channelID != tx.hgfsChannelID) {
+        return;
+    }
+    if (bytes == NULL || length < 8u) {
+        tx.inFlight = NO;
+        if (tx.aborting && tx.pendingOp == kVIMHgfsOpCloseV3) {
+            tx.currentHandle = kVIMHgfsInvalidHandle;
+        }
+        [self failActiveTransferOnQueue:@"Short HGFS reply."];
+        return;
+    }
+
+    uint32_t reqID = VIMReadLE32(bytes + 0);
+    uint32_t status = VIMReadLE32(bytes + 4);
+    if (reqID != tx.reqSeq) {
+        if (reqID < tx.minReqSeq) {
+            /* Ignore stale reply left in flight from a superseded transfer. */
+            return;
+        }
+        tx.inFlight = NO;
+        if (tx.aborting && tx.pendingOp == kVIMHgfsOpCloseV3) {
+            tx.currentHandle = kVIMHgfsInvalidHandle;
+        }
+        [self failActiveTransferOnQueue:@"Mismatched HGFS reply ID."];
+        return;
+    }
+    tx.inFlight = NO;
+
+    if (tx.aborting) {
+        if (tx.pendingOp == kVIMHgfsOpCreateDirV3) {
+            if (status == kVIMHgfsStatusSuccess &&
+                tx.entryIndex < tx.manifest.entries.count) {
+                [tx.createdStack addObject:tx.manifest.entries[tx.entryIndex]];
+                tx.cleanupIndex = tx.createdStack.count;
+            }
+        } else if (tx.pendingOp == kVIMHgfsOpOpenV3) {
+            if (status == kVIMHgfsStatusSuccess && length >= 12u) {
+                uint32_t openedHandle = VIMReadLE32(bytes + 8);
+                if (openedHandle != kVIMHgfsInvalidHandle) {
+                    tx.currentHandle = openedHandle;
+                    if (tx.entryIndex < tx.manifest.entries.count) {
+                        [tx.createdStack addObject:tx.manifest.entries[tx.entryIndex]];
+                        tx.cleanupIndex = tx.createdStack.count;
+                    }
+                }
+            }
+        } else if (tx.pendingOp == kVIMHgfsOpCloseV3) {
+            tx.currentHandle = kVIMHgfsInvalidHandle;
+        }
+        [self stepActiveTransferOnQueue];
+        return;
+    }
+
+    switch (tx.pendingOp) {
+    case kVIMHgfsOpCreateDirV3:
+        if (status != kVIMHgfsStatusSuccess && status != kVIMHgfsStatusFileExists) {
+            [self failActiveTransferOnQueue:@"CreateDir failed."];
+            return;
+        }
+        if (status == kVIMHgfsStatusSuccess && tx.entryIndex < tx.manifest.entries.count) {
+            [tx.createdStack addObject:tx.manifest.entries[tx.entryIndex]];
+        }
+        tx.entryIndex++;
+        [self stepActiveTransferOnQueue];
+        break;
+
+    case kVIMHgfsOpOpenV3:
+        if (status != kVIMHgfsStatusSuccess || length < 12u) {
+            [self failActiveTransferOnQueue:@"OpenV3 failed."];
+            return;
+        }
+        tx.currentHandle = VIMReadLE32(bytes + 8);
+        if (tx.currentHandle == kVIMHgfsInvalidHandle) {
+            [self failActiveTransferOnQueue:@"Invalid HGFS file handle."];
+            return;
+        }
+        if (tx.entryIndex < tx.manifest.entries.count) {
+            [tx.createdStack addObject:tx.manifest.entries[tx.entryIndex]];
+        }
+        [self stepActiveTransferOnQueue];
+        break;
+
+    case kVIMHgfsOpWriteV3: {
+        if (status != kVIMHgfsStatusSuccess || length < 12u) {
+            [self failActiveTransferOnQueue:@"WriteV3 failed."];
+            return;
+        }
+        uint32_t written = VIMReadLE32(bytes + 8);
+        if (written == 0 || (uint64_t)written > tx.lastChunkLen) {
+            [self failActiveTransferOnQueue:@"Invalid HGFS write byte count."];
+            return;
+        }
+        tx.fileOffset += written;
+        tx.bytesCommitted += written;
+        if ((uint64_t)written < tx.lastChunkLen) {
+            if (tx.fileOffset > (uint64_t)INT64_MAX ||
+                lseek(tx.currentFD, (off_t)tx.fileOffset, SEEK_SET) < 0) {
+                [self failActiveTransferOnQueue:@"Seek after partial HGFS write failed."];
+                return;
+            }
+        }
+        [self stepActiveTransferOnQueue];
+        break;
+    }
+
+    case kVIMHgfsOpCloseV3:
+        tx.currentHandle = kVIMHgfsInvalidHandle;
+        if (status != kVIMHgfsStatusSuccess) {
+            [self failActiveTransferOnQueue:@"CloseV3 failed."];
+            return;
+        }
+        tx.entryIndex++;
+        [self stepActiveTransferOnQueue];
+        break;
+
+    default:
+        [self failActiveTransferOnQueue:@"Unexpected HGFS op."];
+        break;
+    }
+}
+
+- (void)startStagingTransferOnQueue:(nullable VIMStageManifest *)manifest
+                   stagingDirCPData:(nullable NSData *)stagingDirCPData
+                              isDnD:(BOOL)isDnD
+                          sessionID:(uint32_t)sessionID
+{
+    VIMV4TransportState *t = isDnD ? _dndTransport : _cpTransport;
+    uint32_t doneCmd = isDnD ? kDnDCmdGetFilesDone : kCPCmdGetFilesDone;
+    NSArray<NSString *> *stagingComponents =
+        stagingDirCPData.length ? VIMParseGuestCPNameBuffer(stagingDirCPData.bytes, stagingDirCPData.length) : nil;
+    VIMTCLOChannel *hgfsCh = [self guestHGFSChannelOnQueue];
+
+    if (_activeTransfer) {
+        [self finishActiveTransferOnQueueSuccess:NO];
+    }
+
+    if (!manifest.entries.count || !stagingComponents.count || !hgfsCh) {
+        if (t.ready) {
+            [self sendV4MessageOnQueueCmd:doneCmd
+                                transport:t
+                                sessionID:sessionID
+                                   status:kDnDCPMsgStatusError
+                                       p1:0 p2:0 p3:0 p4:0
+                                   binary:stagingDirCPData];
+        }
+        if (isDnD && sessionID == _dndTransport.sessionID) {
+            [self resetActiveDnDStateOnQueue];
+        }
+        return;
+    }
+
+    VIMHGFSStageTransfer *tx = [VIMHGFSStageTransfer new];
+    tx.isDnD = isDnD;
+    tx.sessionID = sessionID;
+    tx.hgfsChannelID = hgfsCh.channelID;
+    tx.dndInstanceID = isDnD ? _dndActiveInstanceID : 0u;
+    tx.minReqSeq = _hgfsNextReqSeq + 1u;
+    tx.stagingComponents = stagingComponents;
+    tx.stagingDirCPData = stagingDirCPData;
+    tx.manifest = manifest;
+    if (stagingComponents.count >= 2 &&
+        ([stagingComponents[1] isEqualToString:@"drive"] ||
+         [stagingComponents[1] isEqualToString:@"unc"])) {
+        tx.caseType = kVIMHgfsCaseInsensitive;
+    } else {
+        tx.caseType = kVIMHgfsCaseDefault;
+    }
+
+    _activeTransfer = tx;
+    [self stepActiveTransferOnQueue];
+}
+
+#pragma mark - CopyPaste V4 & DnD V4 Dispatchers
+
 - (void)dispatchCopyPasteV4OnQueue:(uint32_t)cmd
                           sessionID:(uint32_t)sessionID
                                  p3:(uint32_t)p3
                              binary:(nullable const uint8_t *)binary
                          binarySize:(uint32_t)binarySize
 {
-    (void)sessionID;
     switch (cmd) {
     case kDnDCPCmdPing: {
         uint32_t hostCaps = kDnDCPCapValid | kDnDCPCapCP |
                             kDnDCPCapPlainTextCP | kDnDCPCapImageCP |
-                            kDnDCPCapBigBuffer;
+                            kDnDCPCapFileCP | kDnDCPCapBigBuffer;
         uint32_t resolved = (p3 & hostCaps) | kDnDCPCapValid;
-        _cpV4Ready = YES;
-        _cpV4Caps = resolved;
+        _cpTransport.ready = YES;
+        _cpTransport.caps = resolved;
         _cpPollInflight = NO;
 
-        [self enqueueCopyPastePacketOnQueue:kDnDCPCmdPingReply
-                                  sessionID:0
-                                     status:kDnDCPMsgStatusSuccess
-                                         p1:4 p2:0 p3:resolved p4:0
-                                 binarySize:0 payloadOffset:0
-                                    payload:NULL payloadSize:0];
+        [self enqueueV4PacketOnQueue:kDnDCPCmdPingReply
+                           transport:_cpTransport
+                           sessionID:0
+                              status:kDnDCPMsgStatusSuccess
+                                  p1:4 p2:0 p3:resolved p4:0
+                          binarySize:0 payloadOffset:0
+                             payload:NULL payloadSize:0];
         if (_syncRequestedBeforeReady) {
             _syncRequestedBeforeReady = NO;
             __weak VIMVMwareToolsController *weakSelf = self;
@@ -1924,16 +3340,41 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     }
 
     case kDnDCPCmdRequestNext:
-        [self sendNextCopyPasteChunkOnQueue];
+        [self sendNextV4ChunkOnQueueForTransport:_cpTransport];
         break;
 
     case kCPCmdSendClipboard:
         _cpPollInflight = NO;
+        _cpLastFileSessionID = 0;
+        _cpLastFileManifest = nil;
         if (binary != NULL && binarySize > 0) {
             [self unserializeAndPublishGuestClipboardOnQueue:binary
                                                       length:binarySize];
         }
         break;
+
+    case kCPCmdRequestFiles: {
+        NSData *cpData = (binary != NULL && binarySize > 0)
+            ? [NSData dataWithBytes:binary length:binarySize]
+            : nil;
+        if (!_cpLastFileManifest ||
+            (sessionID != 0 && sessionID != _cpLastFileSessionID)) {
+            if (_cpTransport.ready) {
+                [self sendV4MessageOnQueueCmd:kCPCmdGetFilesDone
+                                    transport:_cpTransport
+                                    sessionID:sessionID
+                                       status:kDnDCPMsgStatusError
+                                           p1:0 p2:0 p3:0 p4:0
+                                       binary:cpData];
+            }
+            break;
+        }
+        [self startStagingTransferOnQueue:_cpLastFileManifest
+                         stagingDirCPData:cpData
+                                    isDnD:NO
+                                sessionID:sessionID];
+        break;
+    }
 
     default:
         break;
@@ -1942,106 +3383,226 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 
 - (void)handleCopyPasteV4RxOnQueue:(const uint8_t *)packet length:(size_t)packetSize
 {
-    if (!self.clipboardSyncEnabled ||
-        packetSize < kVMPortCPV4HdrSize ||
-        packetSize > kVMPortCPV4MaxPacket) {
+    if (!self.clipboardSyncEnabled) {
         return;
     }
+    __weak VIMVMwareToolsController *weakSelf = self;
+    [self handleV4RxOnQueue:packet
+                     length:packetSize
+                  transport:_cpTransport
+                   dispatch:^(uint32_t cmd, uint32_t sessionID, uint32_t status,
+                              uint32_t p1, uint32_t p2, uint32_t p3,
+                              const uint8_t * _Nullable binary, uint32_t binarySize) {
+        (void)status; (void)p1; (void)p2;
+        [weakSelf dispatchCopyPasteV4OnQueue:cmd
+                                   sessionID:sessionID
+                                          p3:p3
+                                      binary:binary
+                                  binarySize:binarySize];
+    }];
+}
 
-    uint32_t cmd = VIMReadLE32(packet + 0);
-    uint32_t sessionID = VIMReadLE32(packet + 12);
-    uint32_t p3 = VIMReadLE32(packet + 28);
-    uint32_t binarySize = VIMReadLE32(packet + 44);
-    uint32_t payloadOffset = VIMReadLE32(packet + 48);
-    uint32_t payloadSize = VIMReadLE32(packet + 52);
+- (void)dispatchDnDV4OnQueue:(uint32_t)cmd
+                    sessionID:(uint32_t)sessionID
+                           p1:(uint32_t)p1
+                           p3:(uint32_t)p3
+                       binary:(nullable const uint8_t *)binary
+                   binarySize:(uint32_t)binarySize
+{
+    switch (cmd) {
+    case kDnDCPCmdPing: {
+        uint32_t hostCaps = kDnDCPCapValid | kDnDCPCapDnD |
+                            kDnDCPCapPlainTextDnD | kDnDCPCapImageDnD |
+                            kDnDCPCapFileDnD | kDnDCPCapBigBuffer;
+        uint32_t resolved = (p3 & hostCaps) | kDnDCPCapValid;
+        _dndTransport.ready = YES;
+        _dndTransport.caps = resolved;
 
-    if (payloadSize > kVMPortCPV4MaxPayload ||
-        kVMPortCPV4HdrSize + payloadSize != packetSize ||
-        binarySize > kVMPortCPV4MaxBinary ||
-        payloadOffset > binarySize ||
-        payloadSize > binarySize - payloadOffset) {
-        return;
+        os_unfair_lock_lock(&_propLock);
+        _dndReadySnapshot = ((resolved & kDnDCPCapFileDnD) != 0);
+        os_unfair_lock_unlock(&_propLock);
+
+        [self enqueueV4PacketOnQueue:kDnDCPCmdPingReply
+                           transport:_dndTransport
+                           sessionID:0
+                              status:kDnDCPMsgStatusSuccess
+                                  p1:4 p2:0 p3:resolved p4:0
+                          binarySize:0 payloadOffset:0
+                             payload:NULL payloadSize:0];
+        [self notifyStateChanged];
+        break;
     }
 
-    if (binarySize <= kVMPortCPV4MaxPayload) {
-        if (payloadOffset != 0 || payloadSize != binarySize) {
-            return;
-        }
-        [self dispatchCopyPasteV4OnQueue:cmd
+    case kDnDCPCmdRequestNext:
+        [self sendNextV4ChunkOnQueueForTransport:_dndTransport];
+        break;
+
+    case kDnDCmdSrcDragBeginDone:
+        if (_dndDragActive && sessionID == _dndTransport.sessionID) {
+            _dndDragBeginAcked = YES;
+            [self enqueueV4PacketOnQueue:kDnDCmdMoveMouse
+                               transport:_dndTransport
                                sessionID:sessionID
-                                      p3:p3
-                                  binary:binarySize ? (packet + kVMPortCPV4HdrSize) : NULL
-                              binarySize:binarySize];
-        return;
+                                  status:kDnDCPMsgStatusSuccess
+                                      p1:(uint32_t)(int32_t)llround(_dndLastPoint.x)
+                                      p2:(uint32_t)(int32_t)llround(_dndLastPoint.y)
+                                      p3:0 p4:0
+                              binarySize:0 payloadOffset:0
+                                 payload:NULL payloadSize:0];
+            if (_dndDropPending) {
+                _dndDropPending = NO;
+                [self enqueueV4PacketOnQueue:kDnDCmdSrcDrop
+                                   transport:_dndTransport
+                                   sessionID:sessionID
+                                      status:kDnDCPMsgStatusSuccess
+                                          p1:(uint32_t)(int32_t)llround(_dndPendingDropPoint.x)
+                                          p2:(uint32_t)(int32_t)llround(_dndPendingDropPoint.y)
+                                          p3:0 p4:0
+                                  binarySize:0 payloadOffset:0
+                                     payload:NULL payloadSize:0];
+            }
+        }
+        break;
+
+    case kDnDCmdUpdateFeedback:
+        if (_dndDragActive && sessionID == _dndTransport.sessionID) {
+            _dndFeedback = p1;
+        }
+        break;
+
+    case kDnDCmdSrcDropDone: {
+        NSData *cpData = (binary != NULL && binarySize > 0)
+            ? [NSData dataWithBytes:binary length:binarySize]
+            : nil;
+        if (!_dndDragActive || sessionID != _dndTransport.sessionID || !_dndManifest) {
+            if (_dndTransport.ready) {
+                [self sendV4MessageOnQueueCmd:kDnDCmdGetFilesDone
+                                    transport:_dndTransport
+                                    sessionID:sessionID
+                                       status:kDnDCPMsgStatusError
+                                           p1:0 p2:0 p3:0 p4:0
+                                       binary:cpData];
+            }
+            break;
+        }
+        _dndWaitingGetFilesDone = YES;
+        [self startStagingTransferOnQueue:_dndManifest
+                         stagingDirCPData:cpData
+                                    isDnD:YES
+                                sessionID:sessionID];
+        break;
     }
 
-    /* Multi-packet reassembly. */
-    if (payloadOffset == 0) {
-        _cpRxBuf = [NSMutableData dataWithCapacity:binarySize];
-        _cpRxTotal = binarySize;
-        _cpRxOffset = 0;
-        _cpRxSession = sessionID;
-        _cpRxCmd = cmd;
-    } else if (!_cpRxBuf ||
-               _cpRxSession != sessionID ||
-               _cpRxTotal != binarySize ||
-               _cpRxOffset != payloadOffset) {
-        _cpRxBuf = nil;
-        _cpRxTotal = 0;
-        _cpRxOffset = 0;
+    case kDnDCmdSrcCancel:
+    case kDnDCmdDestCancel:
+        if (_dndDragActive && (sessionID == 0 || sessionID == _dndTransport.sessionID)) {
+            if (_activeTransfer && _activeTransfer.isDnD) {
+                [self failActiveTransferOnQueue:@"DnD canceled by guest."];
+            } else {
+                [self resetActiveDnDStateOnQueue];
+            }
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+- (void)handleDnDV4RxOnQueue:(const uint8_t *)packet length:(size_t)packetSize
+{
+    if (!self.dragAndDropEnabled) {
         return;
     }
-
-    [_cpRxBuf appendBytes:packet + kVMPortCPV4HdrSize length:payloadSize];
-    _cpRxOffset += payloadSize;
-
-    if (_cpRxOffset < _cpRxTotal) {
-        [self enqueueCopyPastePacketOnQueue:kDnDCPCmdRequestNext
-                                  sessionID:_cpRxSession
-                                     status:kDnDCPMsgStatusSuccess
-                                         p1:_cpRxCmd p2:_cpRxTotal
-                                         p3:_cpRxOffset p4:0
-                                 binarySize:0 payloadOffset:0
-                                    payload:NULL payloadSize:0];
-        return;
-    }
-
-    NSData *complete = _cpRxBuf;
-    uint32_t rxCmd = _cpRxCmd;
-    uint32_t rxSession = _cpRxSession;
-    _cpRxBuf = nil;
-    _cpRxTotal = 0;
-    _cpRxOffset = 0;
-    [self dispatchCopyPasteV4OnQueue:rxCmd
-                           sessionID:rxSession
-                                  p3:0
-                              binary:complete.bytes
-                          binarySize:(uint32_t)complete.length];
+    __weak VIMVMwareToolsController *weakSelf = self;
+    [self handleV4RxOnQueue:packet
+                     length:packetSize
+                  transport:_dndTransport
+                   dispatch:^(uint32_t cmd, uint32_t sessionID, uint32_t status,
+                              uint32_t p1, uint32_t p2, uint32_t p3,
+                              const uint8_t * _Nullable binary, uint32_t binarySize) {
+        (void)status; (void)p2;
+        [weakSelf dispatchDnDV4OnQueue:cmd
+                             sessionID:sessionID
+                                    p1:p1
+                                    p3:p3
+                                binary:binary
+                            binarySize:binarySize];
+    }];
 }
 
 - (void)sendHostClipboardOnQueueText:(nullable NSData *)textUTF8
                                  png:(nullable NSData *)pngData
+                            fileURLs:(nullable NSArray<NSURL *> *)fileURLs
                          changeCount:(NSInteger)changeCount
 {
     if (!self.clipboardSyncEnabled) {
         return;
     }
-    if (!_cpV4Ready) {
+
+    /* Always mirror plain text into legacy V1 XP clipboard over VIM_VMPORT_SOCKET,
+     * even when toolbox-dnd V4 is absent (e.g. older Windows XP VMware Tools). */
+    os_unfair_lock_lock(&_propLock);
+    BOOL v1Same = (changeCount == _lastV1SyncedChangeCount);
+    os_unfair_lock_unlock(&_propLock);
+    if (textUTF8.length > 0 && !v1Same) {
+        NSData *crlf = VIMNormalizeLFToCRLF(textUTF8.bytes, textUTF8.length,
+                                            VIM_VMPORT_CLIP_V1_MAX_LEN);
+        if (crlf.length > 0) {
+            os_unfair_lock_lock(&_propLock);
+            _lastV1SyncedChangeCount = changeCount;
+            os_unfair_lock_unlock(&_propLock);
+
+            NSData *normV1 = VIMNormalizeCRLFToLF(crlf.bytes, crlf.length);
+            _lastH2GTextHash = VIMFNV1a64(normV1.bytes, normV1.length);
+            _lastH2GTextLen = (uint32_t)normV1.length;
+
+            if (_peerFD >= 0) {
+                [self sendWireOpOnQueue:VIM_VMPORT_CLIP_V1_H2G
+                                    seq:0
+                                  bytes:crlf.bytes
+                                 length:crlf.length];
+                _pendingV1H2GData = nil;
+            } else {
+                _pendingV1H2GData = crlf;
+            }
+        }
+    }
+
+    if (!_cpTransport.ready) {
         _syncRequestedBeforeReady = YES;
         return;
     }
 
-    if (textUTF8.length > 0) {
-        NSData *norm = VIMNormalizeCRLFToLF(textUTF8.bytes, textUTF8.length);
+    VIMStageManifest *manifest = nil;
+    NSData *fileListData = nil;
+    if (fileURLs.count > 0 && (_cpTransport.caps & kDnDCPCapFileCP)) {
+        manifest = VIMBuildStageManifestFromURLs(fileURLs);
+        if (manifest) {
+            fileListData = [self serializeCPFileListForManifest:manifest];
+        }
+    }
+
+    NSData *effectiveText = fileListData ? nil : textUTF8;
+    NSData *effectivePNG = fileListData ? nil : pngData;
+
+    if (effectiveText.length > 0) {
+        NSData *norm = VIMNormalizeCRLFToLF(effectiveText.bytes, effectiveText.length);
         _lastH2GTextHash = VIMFNV1a64(norm.bytes, norm.length);
         _lastH2GTextLen = (uint32_t)norm.length;
     }
-    if (pngData.length > 0) {
-        _lastH2GPngHash = VIMFNV1a64(pngData.bytes, pngData.length);
-        _lastH2GPngLen = (uint32_t)pngData.length;
+    if (effectivePNG.length > 0) {
+        _lastH2GPngHash = VIMFNV1a64(effectivePNG.bytes, effectivePNG.length);
+        _lastH2GPngLen = (uint32_t)effectivePNG.length;
     }
 
-    NSData *serialized = [self serializeClipboardText:textUTF8 png:pngData];
+    if (!effectiveText.length && !effectivePNG.length && !fileListData.length) {
+        return;
+    }
+
+    NSData *serialized = [self serializeClipboardText:effectiveText
+                                                  png:effectivePNG
+                                             fileList:fileListData];
     if (!serialized.length || serialized.length > kVMPortCPV4MaxBinary) {
         return;
     }
@@ -2050,31 +3611,29 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     _lastSyncedChangeCount = changeCount;
     os_unfair_lock_unlock(&_propLock);
 
-    _cpSessionID++;
-    if (_cpSessionID == 0) {
-        _cpSessionID = 1;
+    uint32_t nextSess = _cpTransport.sessionID + 1u;
+    if (nextSess == 0) {
+        nextSess = 1u;
+    }
+    _cpTransport.sessionID = nextSess;
+
+    if (fileListData.length > 0) {
+        _cpLastFileSessionID = nextSess;
+        _cpLastFileManifest = manifest;
+    } else {
+        _cpLastFileSessionID = 0;
+        _cpLastFileManifest = nil;
     }
 
-    if (serialized.length <= kVMPortCPV4MaxPayload) {
-        [self enqueueCopyPastePacketOnQueue:kCPCmdRecvClipboard
-                                  sessionID:_cpSessionID
-                                     status:kDnDCPMsgStatusSuccess
-                                         p1:4 p2:0 p3:0 p4:0
-                                 binarySize:(uint32_t)serialized.length
-                              payloadOffset:0
-                                    payload:serialized.bytes
-                                payloadSize:(uint32_t)serialized.length];
-    } else {
-        _cpTxBuf = [serialized mutableCopy];
-        _cpTxTotal = (uint32_t)serialized.length;
-        _cpTxOffset = 0;
-        _cpTxSession = _cpSessionID;
-        _cpTxCmd = kCPCmdRecvClipboard;
-        [self sendNextCopyPasteChunkOnQueue];
-    }
+    [self sendV4MessageOnQueueCmd:kCPCmdRecvClipboard
+                        transport:_cpTransport
+                        sessionID:nextSess
+                           status:kDnDCPMsgStatusSuccess
+                               p1:4 p2:0 p3:0 p4:0
+                           binary:serialized];
 }
 
-#pragma mark - Public Event-Driven Clipboard API
+#pragma mark - Public Event-Driven Clipboard & Drag-and-Drop API
 
 - (void)syncHostClipboardIfNeeded
 {
@@ -2093,9 +3652,14 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         return;
     }
 
+    NSArray<NSURL *> *rawFileURLs =
+        [pb readObjectsForClasses:@[NSURL.class]
+                          options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    NSArray<NSURL *> *safeFileURLs = VIMFilterSafeTopLevelFileURLs(rawFileURLs);
+
     uint32_t maxPayload = kVMPortCPV4MaxBinary - 256u;
     NSData *textUTF8 = nil;
-    NSString *str = [pb stringForType:NSPasteboardTypeString];
+    NSString *str = safeFileURLs.count ? nil : [pb stringForType:NSPasteboardTypeString];
     if (str.length > 0) {
         NSData *raw = [str dataUsingEncoding:NSUTF8StringEncoding];
         if (raw.length > 0) {
@@ -2106,7 +3670,7 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     }
 
     NSData *pngData = nil;
-    if (!textUTF8.length) {
+    if (!safeFileURLs.count && !textUTF8.length) {
         NSData *rawPNG = [pb dataForType:NSPasteboardTypePNG];
         if (!rawPNG.length) {
             NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
@@ -2121,7 +3685,7 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         }
     }
 
-    if (!textUTF8.length && !pngData.length) {
+    if (!safeFileURLs.count && !textUTF8.length && !pngData.length) {
         os_unfair_lock_lock(&_propLock);
         _lastSyncedChangeCount = changeCount;
         os_unfair_lock_unlock(&_propLock);
@@ -2132,6 +3696,7 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     dispatch_async(_queue, ^{
         [weakSelf sendHostClipboardOnQueueText:textUTF8
                                            png:pngData
+                                      fileURLs:safeFileURLs.count ? safeFileURLs : nil
                                    changeCount:changeCount];
     });
 }
@@ -2144,7 +3709,7 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     __weak VIMVMwareToolsController *weakSelf = self;
     dispatch_async(_queue, ^{
         VIMVMwareToolsController *strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.clipboardSyncEnabled || !strongSelf->_cpV4Ready) {
+        if (!strongSelf || !strongSelf.clipboardSyncEnabled || !strongSelf->_cpTransport.ready) {
             return;
         }
         VIMTCLOChannel *dnd = [strongSelf findTCLOChannelForAppOnQueue:@"toolbox-dnd"];
@@ -2158,24 +3723,216 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
             strongSelf->_cpPollInflight = NO;
         }
         if (!strongSelf->_cpPollInflight &&
-            !strongSelf->_cpTxBuf &&
-            !strongSelf->_cpRxBuf &&
+            !strongSelf->_cpTransport.txBuf &&
+            !strongSelf->_cpTransport.rxBuf &&
             dnd.queue.count == 0) {
-            strongSelf->_cpSessionID++;
-            if (strongSelf->_cpSessionID == 0) {
-                strongSelf->_cpSessionID = 1;
+            uint32_t nextSess = strongSelf->_cpTransport.sessionID + 1u;
+            if (nextSess == 0) {
+                nextSess = 1u;
             }
-            if ([strongSelf enqueueCopyPastePacketOnQueue:kCPCmdRequestClipboard
-                                                sessionID:strongSelf->_cpSessionID
-                                                   status:kDnDCPMsgStatusSuccess
-                                                       p1:4 p2:0 p3:0 p4:0
-                                               binarySize:0 payloadOffset:0
-                                                  payload:NULL payloadSize:0]) {
+            strongSelf->_cpTransport.sessionID = nextSess;
+            if ([strongSelf enqueueV4PacketOnQueue:kCPCmdRequestClipboard
+                                         transport:strongSelf->_cpTransport
+                                         sessionID:nextSess
+                                            status:kDnDCPMsgStatusSuccess
+                                                p1:4 p2:0 p3:0 p4:0
+                                        binarySize:0 payloadOffset:0
+                                           payload:NULL payloadSize:0]) {
                 strongSelf->_cpPollInflight = YES;
                 strongSelf->_cpPollSentUs = now;
             }
         }
     });
+}
+
+- (void)beginHostDragOnQueueWithFileURLs:(NSArray<NSURL *> *)fileURLs
+                             atGuestPoint:(CGPoint)guestPoint
+{
+    if (!self.dragAndDropEnabled || !_dndTransport.ready ||
+        !(_dndTransport.caps & kDnDCPCapFileDnD)) {
+        return;
+    }
+
+    VIMStageManifest *manifest = VIMBuildStageManifestFromURLs(fileURLs);
+    NSData *fileListData = manifest ? [self serializeCPFileListForManifest:manifest] : nil;
+    if (!manifest || !fileListData) {
+        return;
+    }
+    NSData *serialized = [self serializeClipboardText:nil png:nil fileList:fileListData];
+    if (!serialized.length || serialized.length > kVMPortCPV4MaxBinary) {
+        return;
+    }
+
+    uint32_t nextSess = _dndTransport.sessionID + 1u;
+    if (nextSess == 0) {
+        nextSess = 1u;
+    }
+    _dndTransport.sessionID = nextSess;
+    _dndActiveInstanceID = ++_dndDragInstanceCounter;
+    if (_activeTransfer && _activeTransfer.isDnD) {
+        [self failActiveTransferOnQueue:@"Superseded by new drag."];
+    }
+
+    _dndManifest = manifest;
+    _dndDragActive = YES;
+    _dndDragBeginAcked = NO;
+    _dndDropPending = NO;
+    _dndWaitingGetFilesDone = NO;
+    _dndLastPoint = guestPoint;
+    _dndFeedback = kDnDDropEffectCopy;
+
+    os_unfair_lock_lock(&_propLock);
+    _dndActiveSnapshot = YES;
+    os_unfair_lock_unlock(&_propLock);
+
+    [self sendV4MessageOnQueueCmd:kDnDCmdSrcDragBegin
+                        transport:_dndTransport
+                        sessionID:nextSess
+                           status:kDnDCPMsgStatusSuccess
+                               p1:4 p2:0 p3:0 p4:0
+                           binary:serialized];
+}
+
+- (BOOL)canAcceptHostDragWithFileURLs:(NSArray<NSURL *> *)fileURLs
+{
+    if (!self.dragAndDropReady) {
+        return NO;
+    }
+    return VIMFilterSafeTopLevelFileURLs(fileURLs).count > 0;
+}
+
+- (BOOL)beginHostDragWithFileURLs:(NSArray<NSURL *> *)fileURLs
+                     atGuestPoint:(CGPoint)guestPoint
+{
+    if (!self.dragAndDropReady) {
+        return NO;
+    }
+    NSArray<NSURL *> *safeURLs = VIMFilterSafeTopLevelFileURLs(fileURLs);
+    if (!safeURLs.count) {
+        return NO;
+    }
+
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_async(_queue, ^{
+        [weakSelf beginHostDragOnQueueWithFileURLs:safeURLs atGuestPoint:guestPoint];
+    });
+    return YES;
+}
+
+- (void)updateHostDragAtGuestPoint:(CGPoint)guestPoint
+{
+    if (!self.dragAndDropEnabled) {
+        return;
+    }
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_async(_queue, ^{
+        VIMVMwareToolsController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.dragAndDropEnabled ||
+            !strongSelf->_dndDragActive || strongSelf->_dndDropPending ||
+            strongSelf->_dndWaitingGetFilesDone) {
+            return;
+        }
+        strongSelf->_dndLastPoint = guestPoint;
+        if (strongSelf->_dndDragBeginAcked) {
+            [strongSelf enqueueV4PacketOnQueue:kDnDCmdMoveMouse
+                                     transport:strongSelf->_dndTransport
+                                     sessionID:strongSelf->_dndTransport.sessionID
+                                        status:kDnDCPMsgStatusSuccess
+                                            p1:(uint32_t)(int32_t)llround(guestPoint.x)
+                                            p2:(uint32_t)(int32_t)llround(guestPoint.y)
+                                            p3:0 p4:0
+                                    binarySize:0 payloadOffset:0
+                                       payload:NULL payloadSize:0];
+        }
+    });
+}
+
+- (void)cancelHostDrag
+{
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_async(_queue, ^{
+        VIMVMwareToolsController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf->_dndDragActive) {
+            return;
+        }
+        uint32_t sess = strongSelf->_dndTransport.sessionID;
+        if (strongSelf->_activeTransfer && strongSelf->_activeTransfer.isDnD) {
+            [strongSelf failActiveTransferOnQueue:@"Host canceled drop transfer."];
+            return;
+        }
+        if (strongSelf->_dndTransport.ready && !strongSelf->_dndWaitingGetFilesDone) {
+            [strongSelf enqueueV4PacketOnQueue:kDnDCmdSrcCancel
+                                     transport:strongSelf->_dndTransport
+                                     sessionID:sess
+                                        status:kDnDCPMsgStatusCancel
+                                            p1:0 p2:0 p3:0 p4:0
+                                    binarySize:0 payloadOffset:0
+                                       payload:NULL payloadSize:0];
+        } else if (strongSelf->_dndWaitingGetFilesDone && strongSelf->_dndTransport.ready) {
+            [strongSelf enqueueV4PacketOnQueue:kDnDCmdGetFilesDone
+                                     transport:strongSelf->_dndTransport
+                                     sessionID:sess
+                                        status:kDnDCPMsgStatusError
+                                            p1:0 p2:0 p3:0 p4:0
+                                    binarySize:0 payloadOffset:0
+                                       payload:NULL payloadSize:0];
+        }
+        [strongSelf resetActiveDnDStateOnQueue];
+    });
+}
+
+- (BOOL)performHostDropWithFileURLs:(NSArray<NSURL *> *)fileURLs
+                       atGuestPoint:(CGPoint)guestPoint
+{
+    if (!self.dragAndDropEnabled || !self.dragAndDropReady) {
+        return NO;
+    }
+    NSArray<NSURL *> *safeURLs = VIMFilterSafeTopLevelFileURLs(fileURLs);
+    if (!safeURLs.count) {
+        return NO;
+    }
+
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_async(_queue, ^{
+        VIMVMwareToolsController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.dragAndDropEnabled ||
+            !strongSelf->_dndTransport.ready) {
+            return;
+        }
+        if (!strongSelf->_dndDragActive) {
+            [strongSelf beginHostDragOnQueueWithFileURLs:safeURLs
+                                            atGuestPoint:guestPoint];
+        }
+        if (!strongSelf->_dndDragActive) {
+            return;
+        }
+        strongSelf->_dndLastPoint = guestPoint;
+        strongSelf->_dndPendingDropPoint = guestPoint;
+        if (strongSelf->_dndDragBeginAcked) {
+            strongSelf->_dndDropPending = NO;
+            [strongSelf enqueueV4PacketOnQueue:kDnDCmdMoveMouse
+                                     transport:strongSelf->_dndTransport
+                                     sessionID:strongSelf->_dndTransport.sessionID
+                                        status:kDnDCPMsgStatusSuccess
+                                            p1:(uint32_t)(int32_t)llround(guestPoint.x)
+                                            p2:(uint32_t)(int32_t)llround(guestPoint.y)
+                                            p3:0 p4:0
+                                    binarySize:0 payloadOffset:0
+                                       payload:NULL payloadSize:0];
+            [strongSelf enqueueV4PacketOnQueue:kDnDCmdSrcDrop
+                                     transport:strongSelf->_dndTransport
+                                     sessionID:strongSelf->_dndTransport.sessionID
+                                        status:kDnDCPMsgStatusSuccess
+                                            p1:(uint32_t)(int32_t)llround(guestPoint.x)
+                                            p2:(uint32_t)(int32_t)llround(guestPoint.y)
+                                            p3:0 p4:0
+                                    binarySize:0 payloadOffset:0
+                                       payload:NULL payloadSize:0];
+        } else {
+            strongSelf->_dndDropPending = YES;
+        }
+    });
+    return YES;
 }
 
 - (void)setWindowFocused:(BOOL)focused
@@ -2309,6 +4066,14 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
             }
             if (!enabled) {
                 strongSelf->_cpPollInflight = NO;
+                strongSelf->_cpLastFileSessionID = 0;
+                strongSelf->_cpLastFileManifest = nil;
+                strongSelf->_pendingV1H2GData = nil;
+                [strongSelf cancelActiveTransferOnQueue:NO];
+                if (strongSelf->_peerFD >= 0) {
+                    [strongSelf sendWireOpOnQueue:VIM_VMPORT_CLIP_V1_H2G
+                                              seq:0 bytes:NULL length:0];
+                }
             }
             VIMTCLOChannel *dnd = [strongSelf findTCLOChannelForAppOnQueue:@"toolbox-dnd"];
             if (dnd) {
@@ -2320,6 +4085,63 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         });
         [self notifyStateChanged];
     }
+}
+
+- (BOOL)dragAndDropEnabled
+{
+    os_unfair_lock_lock(&_propLock);
+    BOOL e = _dragAndDropEnabled;
+    os_unfair_lock_unlock(&_propLock);
+    return e;
+}
+
+- (void)setDragAndDropEnabled:(BOOL)enabled
+{
+    os_unfair_lock_lock(&_propLock);
+    BOOL changed = (_dragAndDropEnabled != enabled);
+    _dragAndDropEnabled = enabled;
+    os_unfair_lock_unlock(&_propLock);
+
+    if (changed) {
+        __weak VIMVMwareToolsController *weakSelf = self;
+        dispatch_async(_queue, ^{
+            VIMVMwareToolsController *strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            if (!enabled && strongSelf->_dndDragActive) {
+                if (strongSelf->_activeTransfer && strongSelf->_activeTransfer.isDnD) {
+                    [strongSelf failActiveTransferOnQueue:@"DnD disabled."];
+                } else {
+                    [strongSelf resetActiveDnDStateOnQueue];
+                }
+            }
+            VIMTCLOChannel *dnd = [strongSelf findTCLOChannelForAppOnQueue:@"toolbox-dnd"];
+            if (dnd) {
+                [strongSelf enqueueTCLOString:(enabled
+                                                  ? @"Set_Option enableDnD 1"
+                                                  : @"Set_Option enableDnD 0")
+                                    onChannel:dnd];
+            }
+        });
+        [self notifyStateChanged];
+    }
+}
+
+- (BOOL)dragAndDropReady
+{
+    os_unfair_lock_lock(&_propLock);
+    BOOL r = (_dragAndDropEnabled && _dndReadySnapshot);
+    os_unfair_lock_unlock(&_propLock);
+    return r;
+}
+
+- (BOOL)guestDragAndDropActive
+{
+    os_unfair_lock_lock(&_propLock);
+    BOOL a = _dndActiveSnapshot;
+    os_unfair_lock_unlock(&_propLock);
+    return a;
 }
 
 - (BOOL)autoFitEnabled
@@ -2433,6 +4255,11 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         ? cpEnabled.boolValue
         : YES;
 
+    NSNumber *dndEnabled = config[@"DragAndDropEnabled"];
+    self.dragAndDropEnabled = [dndEnabled isKindOfClass:NSNumber.class]
+        ? dndEnabled.boolValue
+        : YES;
+
     NSNumber *afEnabled = config[@"AutoFitEnabled"];
     self.autoFitEnabled = [afEnabled isKindOfClass:NSNumber.class]
         ? afEnabled.boolValue
@@ -2473,6 +4300,7 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
         @"SharedFoldersEnabled": @(self.sharedFoldersEnabled),
         @"ClipboardEnabled": @(self.clipboardSyncEnabled),
         @"ClipboardSyncEnabled": @(self.clipboardSyncEnabled),
+        @"DragAndDropEnabled": @(self.dragAndDropEnabled),
         @"AutoFitEnabled": @(self.autoFitEnabled),
     };
 }

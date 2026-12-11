@@ -2,6 +2,7 @@
 #import "../VirtualIntelMac/VIMHGFSServer.h"
 #import "../VirtualIntelMac/VIMVMwareToolsController.h"
 #import "../Shared/vim-vmport-wire.h"
+#import "../Shared/vim-vmport-clip-v1.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -113,6 +114,8 @@ static uint32_t g_last_host_hz = 0;
 static uint32_t g_last_nudge_w = 0;
 static uint32_t g_last_nudge_h = 0;
 static int g_state_sync_count = 0;
+static NSData *g_last_v1_h2g = nil;
+static int g_v1_h2g_count = 0;
 
 static void sendFrame(int fd, uint32_t op, uint32_t seq, const void *payload, uint32_t len)
 {
@@ -150,6 +153,14 @@ static NSData *recvReplyFrame(int fd, uint32_t expectedOp, uint32_t expectedSeq)
             g_last_nudge_h = st.hz_nudge_h;
             g_state_sync_count++;
             if (expectedOp == VIM_VMPORT_STATE_SYNC) {
+                return payload;
+            }
+            continue;
+        }
+        if (hdr.op == VIM_VMPORT_CLIP_V1_H2G) {
+            g_last_v1_h2g = payload;
+            g_v1_h2g_count++;
+            if (expectedOp == VIM_VMPORT_CLIP_V1_H2G) {
                 return payload;
             }
             continue;
@@ -314,16 +325,17 @@ static void appendNameV1(NSMutableData *buf, const char *cpName, size_t cpLen)
     [buf appendBytes:&nul length:1];
 }
 
-static NSData *cpMakePacket(uint32_t cmd, uint32_t sessionID, uint32_t p1,
-                            uint32_t p2, uint32_t p3, const uint8_t *bin,
-                            uint32_t binLen)
+static NSData *transportMakePacket(const char *prefix, size_t prefixLen,
+                                   uint32_t msgType, uint32_t cmd, uint32_t sessionID,
+                                   uint32_t p1, uint32_t p2, uint32_t p3,
+                                   const uint8_t *bin, uint32_t binLen)
 {
-    NSMutableData *pkt = [NSMutableData dataWithLength:20 + 56 + binLen];
+    NSMutableData *pkt = [NSMutableData dataWithLength:prefixLen + 56 + binLen];
     uint8_t *p = pkt.mutableBytes;
-    memcpy(p, "copypaste.transport ", 20);
-    uint8_t *h = p + 20;
+    memcpy(p, prefix, prefixLen);
+    uint8_t *h = p + prefixLen;
     wr32(h + 0, cmd);
-    wr32(h + 4, 2); /* CP */
+    wr32(h + 4, msgType);
     wr32(h + 8, 3); /* GUEST */
     wr32(h + 12, sessionID);
     wr32(h + 16, 0);
@@ -337,6 +349,98 @@ static NSData *cpMakePacket(uint32_t cmd, uint32_t sessionID, uint32_t p1,
         memcpy(h + 56, bin, binLen);
     }
     return pkt;
+}
+
+static NSData *cpMakePacket(uint32_t cmd, uint32_t sessionID, uint32_t p1,
+                            uint32_t p2, uint32_t p3, const uint8_t *bin,
+                            uint32_t binLen)
+{
+    return transportMakePacket("copypaste.transport ", 20u, 2u, cmd, sessionID,
+                               p1, p2, p3, bin, binLen);
+}
+
+static NSData *dndMakePacket(uint32_t cmd, uint32_t sessionID, uint32_t p1,
+                             uint32_t p2, uint32_t p3, const uint8_t *bin,
+                             uint32_t binLen)
+{
+    return transportMakePacket("dnd.transport ", 14u, 1u, cmd, sessionID,
+                               p1, p2, p3, bin, binLen);
+}
+
+static NSData *pollUntilNonEmpty(int fd, uint32_t channelID, NSData *prevReply)
+{
+    __block NSData *out = nil;
+    __block NSData *pending = prevReply;
+    pumpMainLoopUntil(^BOOL {
+        out = tcloPoll(fd, channelID, 0, pending);
+        pending = [@"OK " dataUsingEncoding:NSUTF8StringEncoding];
+        return out.length > 0;
+    }, 2.0);
+    return out;
+}
+
+static uint32_t pumpGuestHGFSStagingTransfer(int fd,
+                                             uint32_t channelID,
+                                             VIMHGFSServer *guestHgfs,
+                                             const char *transportPrefix,
+                                             size_t prefixLen,
+                                             uint32_t expectedDoneCmd,
+                                             int failOnOp,
+                                             int *outHgfsOps)
+{
+    NSData *pendingReply = [@"OK " dataUsingEncoding:NSUTF8StringEncoding];
+    int hgfsOps = 0;
+
+    for (int step = 0; step < 512; step++) {
+        NSData *cmd = nil;
+        for (int tries = 0; tries < 40; tries++) {
+            cmd = tcloPoll(fd, channelID, 0, pendingReply);
+            pendingReply = [@"OK " dataUsingEncoding:NSUTF8StringEncoding];
+            if (cmd.length > 0) {
+                break;
+            }
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        }
+        CHECK(cmd.length > 0);
+        const uint8_t *cb = cmd.bytes;
+        if (cmd.length >= 2 && cb[0] == 'f' && cb[1] == ' ') {
+            hgfsOps++;
+            const uint8_t *hgfsReq = cb + 2;
+            size_t hgfsReqLen = cmd.length - 2;
+            CHECK(hgfsReqLen >= 8);
+            uint32_t reqID = rd32(hgfsReq + 0);
+            uint32_t op = rd32(hgfsReq + 4);
+            NSMutableData *tcloRep = [NSMutableData dataWithBytes:"OK " length:3];
+            if (failOnOp >= 0 && (int)op == failOnOp) {
+                uint8_t errRep[8];
+                wr32(errRep + 0, reqID);
+                wr32(errRep + 4, 8u); /* HGFS_STATUS_ACCESS_DENIED */
+                [tcloRep appendBytes:errRep length:sizeof(errRep)];
+            } else {
+                size_t repLen = 0;
+                uint8_t *rep = vim_hgfs_handle_request(guestHgfs, hgfsReq, hgfsReqLen, &repLen);
+                CHECK(rep != NULL && repLen >= 2 && rep[0] == '1' && rep[1] == ' ');
+                [tcloRep appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+            }
+            pendingReply = tcloRep;
+            continue;
+        }
+        if (cmd.length >= prefixLen + 56 &&
+            memcmp(cb, transportPrefix, prefixLen) == 0 &&
+            rd32(cb + prefixLen) == expectedDoneCmd) {
+            uint32_t status = rd32(cb + prefixLen + 16);
+            CHECK(tcloPollStr(fd, channelID, 0, @"OK ").length == 0);
+            if (outHgfsOps) {
+                *outHgfsOps = hgfsOps;
+            }
+            return status;
+        }
+        fprintf(stderr, "Unexpected TCLO command len=%zu\n", cmd.length);
+        CHECK(0);
+    }
+    CHECK(0);
+    return 1u;
 }
 
 int main(int argc, const char *argv[])
@@ -819,7 +923,16 @@ int main(int argc, const char *argv[])
         CHECK([tcloPollStr(fd, 2, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqualToString:@"reset"]);
         CHECK([tcloPollStr(fd, 2, 0, @"OK ATR toolbox-dnd") isEqualToString:@"Capabilities_Register"]);
         CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option copypaste 1"]);
-        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 0"]);
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
+        CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+        ctrl.dragAndDropEnabled = NO;
+        pumpMainLoopUntil(^BOOL {
+            return !ctrl.dragAndDropEnabled;
+        }, 1.0);
+        CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option enableDnD 0"]);
+        ctrl.dragAndDropEnabled = YES;
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
         CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
 
         {
@@ -1011,12 +1124,776 @@ int main(int argc, const char *argv[])
             pumpMainLoopUntil(^BOOL {
                 return [[ctrl guestInfoForKey:@"guestinfo.tools.version"] isEqualToString:@"13.0.0"];
             }, 2.0);
-
-            VimVmportTcloClose closeCh = { .channel_id = 2, .reserved = 0 };
-            sendFrame(fd, VIM_VMPORT_TCLO_CLOSE, 0, &closeCh, sizeof(closeCh));
         }
 
-        /* VM Reset preserves shares while resetting TCLO/CP/HGFS state */
+        /* 7. DnD V4 Protocol, Path-Safety & Guest HGFS Staging Transfer */
+        {
+            CHECK([[rpcCallStr(fd, @"tools.capability.hgfs_server toolbox-dnd 1") isEqualToString:@"1 "] ? @YES : @NO boolValue]);
+            NSData *dndPing = dndMakePacket(1u, 0u, 4u, 0u, 0x83ffu, NULL, 0u);
+            NSData *pingRep = rpcCallBytes(fd, dndPing.bytes, (uint32_t)dndPing.length);
+            CHECK(pingRep.length == 2);
+            NSData *pingReply = tcloPoll(fd, 2, 0, nil);
+            CHECK(pingReply.length == 14 + 56);
+            const uint8_t *pr = pingReply.bytes;
+            CHECK(memcmp(pr, "dnd.transport ", 14) == 0);
+            CHECK(rd32(pr + 14) == 2u); /* DNDCP_CMD_PING_REPLY */
+            uint32_t dndCaps = rd32(pr + 14 + 28);
+            CHECK((dndCaps & ((1u << 0) | (1u << 1) | (1u << 9) | (1u << 15))) ==
+                  ((1u << 0) | (1u << 1) | (1u << 9) | (1u << 15))); /* Valid | DnD | FileDnD | BigBuffer */
+            CHECK(ctrl.dragAndDropReady);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            /* Build Finder drag source tree with NFC/NFD, nested >32KiB binary, 0B file, and symlinks */
+            NSString *dragSrcDir = [baseDir stringByAppendingPathComponent:@"drag_src"];
+            NSString *subDir = [[dragSrcDir stringByAppendingPathComponent:@"ProjectDir"]
+                                stringByAppendingPathComponent:@"sub"];
+            CHECK([fm createDirectoryAtPath:subDir withIntermediateDirectories:YES attributes:nil error:nil]);
+            NSString *helloFile = [dragSrcDir stringByAppendingPathComponent:@"hello 👋.txt"];
+            CHECK([@"Hello DnD\nLine2" writeToFile:helloFile atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            NSString *nfdFile = [dragSrcDir stringByAppendingPathComponent:@"cafe\u0301.txt"];
+            CHECK([@"accent" writeToFile:nfdFile atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            NSString *emptyFile = [dragSrcDir stringByAppendingPathComponent:@"empty.txt"];
+            CHECK([[NSData data] writeToFile:emptyFile atomically:YES]);
+            NSMutableData *nestedBytes = [NSMutableData dataWithLength:100 * 1024];
+            uint8_t *nb = nestedBytes.mutableBytes;
+            for (NSUInteger i = 0; i < nestedBytes.length; i++) {
+                nb[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+            }
+            NSString *nestedFile = [subDir stringByAppendingPathComponent:@"nested.bin"];
+            CHECK([nestedBytes writeToFile:nestedFile atomically:YES]);
+
+            /* Symlink inside dragged folder + top-level symlink must be skipped safely */
+            CHECK(symlink("/etc/passwd", [[dragSrcDir stringByAppendingPathComponent:@"ProjectDir/evil_link"] fileSystemRepresentation]) == 0);
+            NSString *rootSymlink = [baseDir stringByAppendingPathComponent:@"root_link"];
+            CHECK(symlink("/etc/passwd", rootSymlink.fileSystemRepresentation) == 0);
+
+            NSArray<NSURL *> *dragURLs = @[
+                [NSURL fileURLWithPath:helloFile],
+                [NSURL fileURLWithPath:nfdFile],
+                [NSURL fileURLWithPath:emptyFile],
+                [NSURL fileURLWithPath:[dragSrcDir stringByAppendingPathComponent:@"ProjectDir"]],
+                [NSURL fileURLWithPath:rootSymlink],
+            ];
+
+            /* 7a. Begin Drag -> Cancel */
+            CHECK([ctrl beginHostDragWithFileURLs:@[[NSURL fileURLWithPath:rootSymlink]] atGuestPoint:CGPointMake(10, 10)] == NO);
+            CHECK([ctrl beginHostDragWithFileURLs:dragURLs atGuestPoint:CGPointMake(120, 240)]);
+            __block NSData *beginCmd = nil;
+            pumpMainLoopUntil(^BOOL {
+                beginCmd = tcloPoll(fd, 2, 0, nil);
+                return beginCmd.length > 0;
+            }, 2.0);
+            const uint8_t *bc = beginCmd.bytes;
+            CHECK(beginCmd.length > 14 + 56 && memcmp(bc, "dnd.transport ", 14) == 0);
+            CHECK(rd32(bc + 14) == 1005u); /* DND_CMD_SRC_DRAG_BEGIN */
+            uint32_t dndSess = rd32(bc + 14 + 12);
+            CHECK(dndSess != 0);
+            CHECK(ctrl.guestDragAndDropActive);
+            CHECK([rpcCallStr(fd, @"dnd.is.active") isEqualToString:@"1 1"]);
+
+            /* Validate CPFileList inside CPClipboard (text empty, fileList populated without root_link) */
+            const uint8_t *dser = bc + 14 + 56;
+            uint32_t dserLen = rd32(bc + 14 + 52);
+            CHECK(dserLen > 21 && rd32(dser) == 7);
+            CHECK(dser[4] == 0); /* CPFORMAT_TEXT = 0 */
+            CHECK(dser[9] == 1); /* CPFORMAT_FILELIST = 1 */
+            uint32_t flistLen = rd32(dser + 10);
+            const uint8_t *flist = dser + 14;
+            CHECK(flistLen >= 16);
+            uint64_t totalSz = rd64(flist + 0);
+            uint32_t relLen = rd32(flist + 8);
+            uint32_t fulLen = rd32(flist + 12);
+            CHECK(totalSz == nestedBytes.length + 15u + 6u);
+            CHECK(16u + relLen + fulLen == flistLen);
+            NSData *relBlob = [NSData dataWithBytes:flist + 16 length:relLen];
+            NSString *relDbg = [[NSString alloc] initWithData:relBlob encoding:NSUTF8StringEncoding];
+            (void)relDbg;
+            CHECK(memmem(relBlob.bytes, relBlob.length, "hello 👋.txt", strlen("hello 👋.txt")) != NULL);
+            CHECK(memmem(relBlob.bytes, relBlob.length, "caf\xc3\xa9.txt", strlen("caf\xc3\xa9.txt")) != NULL); /* NFC */
+            CHECK(memmem(relBlob.bytes, relBlob.length, "root_link", 9) == NULL);
+
+            /* Acknowledge DragBeginDone -> check MoveMouse coalescing & Cancel */
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            NSData *beginDone = dndMakePacket(1006u, dndSess, 4u, 0u, 0u, NULL, 0u);
+            CHECK([rpcCallBytes(fd, beginDone.bytes, (uint32_t)beginDone.length) length] == 2);
+            NSData *mm0 = tcloPoll(fd, 2, 0, nil);
+            CHECK(mm0.length == 14 + 56 && rd32((const uint8_t *)mm0.bytes + 14) == 1013u); /* MOVE_MOUSE */
+            CHECK(rd32((const uint8_t *)mm0.bytes + 14 + 20) == 120u);
+            CHECK(rd32((const uint8_t *)mm0.bytes + 14 + 24) == 240u);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            [ctrl updateHostDragAtGuestPoint:CGPointMake(200, 300)];
+            [ctrl updateHostDragAtGuestPoint:CGPointMake(640, 480)];
+            __block NSData *mmCoalesced = nil;
+            pumpMainLoopUntil(^BOOL {
+                mmCoalesced = tcloPoll(fd, 2, 0, nil);
+                return mmCoalesced.length > 0;
+            }, 2.0);
+            CHECK(rd32((const uint8_t *)mmCoalesced.bytes + 14) == 1013u);
+            CHECK(rd32((const uint8_t *)mmCoalesced.bytes + 14 + 20) == 640u);
+            CHECK(rd32((const uint8_t *)mmCoalesced.bytes + 14 + 24) == 480u);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            [ctrl cancelHostDrag];
+            __block NSData *cancelCmd = nil;
+            pumpMainLoopUntil(^BOOL {
+                cancelCmd = tcloPoll(fd, 2, 0, nil);
+                return cancelCmd.length > 0;
+            }, 2.0);
+            CHECK(rd32((const uint8_t *)cancelCmd.bytes + 14) == 1009u); /* DND_CMD_SRC_CANCEL */
+            CHECK(!ctrl.guestDragAndDropActive);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            /* 7b. Path-traversal stagingDirCP rejection in DND_CMD_SRC_DROP_DONE */
+            CHECK([ctrl beginHostDragWithFileURLs:dragURLs atGuestPoint:CGPointMake(300, 300)]);
+            beginCmd = nil;
+            pumpMainLoopUntil(^BOOL {
+                beginCmd = tcloPoll(fd, 2, 0, nil);
+                return beginCmd.length > 0;
+            }, 2.0);
+            dndSess = rd32((const uint8_t *)beginCmd.bytes + 14 + 12);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            const char unsafeStage[] = "root\0drive\0C\0..\0Windows";
+            NSData *badDropDone = dndMakePacket(1008u, dndSess, 0u, 0u, 0u,
+                                                (const uint8_t *)unsafeStage, sizeof(unsafeStage) - 1);
+            CHECK([rpcCallBytes(fd, badDropDone.bytes, (uint32_t)badDropDone.length) length] == 2);
+            __block NSData *badDoneRep = nil;
+            pumpMainLoopUntil(^BOOL {
+                badDoneRep = tcloPoll(fd, 2, 0, nil);
+                return badDoneRep.length > 0;
+            }, 2.0);
+            CHECK(badDoneRep.length >= 14 + 56 &&
+                  rd32((const uint8_t *)badDoneRep.bytes + 14) == 1016u && /* DND_CMD_GET_FILES_DONE */
+                  rd32((const uint8_t *)badDoneRep.bytes + 14 + 16) == 1u); /* DND_CP_MSG_STATUS_ERROR */
+            CHECK(!ctrl.guestDragAndDropActive);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            /* 7c. Full single-step performHostDrop + Guest HGFS staging verification */
+            NSString *stageRoot = [baseDir stringByAppendingPathComponent:@"guest_stage_root"];
+            NSString *stageTmp = [stageRoot stringByAppendingPathComponent:@"tmp"];
+            NSString *stageSub = [stageTmp stringByAppendingPathComponent:@"stage_dnd"];
+            CHECK([fm createDirectoryAtPath:stageSub withIntermediateDirectories:YES attributes:nil error:nil]);
+            VIMHGFSServer *guestHgfs = vim_hgfs_create();
+            CHECK(guestHgfs != NULL);
+            CHECK(vim_hgfs_add_share(guestHgfs, "root", stageRoot.fileSystemRepresentation, NO, NULL, 0));
+
+            CHECK([ctrl performHostDropWithFileURLs:dragURLs atGuestPoint:CGPointMake(512, 384)]);
+            NSData *dropBegin = nil;
+            pumpMainLoopUntil(^BOOL {
+                beginCmd = tcloPoll(fd, 2, 0, nil);
+                return beginCmd.length > 0;
+            }, 2.0);
+            dropBegin = beginCmd;
+            dndSess = rd32((const uint8_t *)dropBegin.bytes + 14 + 12);
+            CHECK(rd32((const uint8_t *)dropBegin.bytes + 14) == 1005u);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            /* Sending DRAG_BEGIN_DONE immediately flushes pending MOVE_MOUSE + SRC_DROP! */
+            beginDone = dndMakePacket(1006u, dndSess, 4u, 0u, 0u, NULL, 0u);
+            CHECK([rpcCallBytes(fd, beginDone.bytes, (uint32_t)beginDone.length) length] == 2);
+            NSData *okData = [@"OK " dataUsingEncoding:NSUTF8StringEncoding];
+            NSData *dropMM = tcloPoll(fd, 2, 0, nil);
+            CHECK(rd32((const uint8_t *)dropMM.bytes + 14) == 1013u);
+            NSData *dropCmd = tcloPoll(fd, 2, 0, okData);
+            CHECK(rd32((const uint8_t *)dropCmd.bytes + 14) == 1007u); /* DND_CMD_SRC_DROP */
+            CHECK(rd32((const uint8_t *)dropCmd.bytes + 14 + 20) == 512u);
+            CHECK(rd32((const uint8_t *)dropCmd.bytes + 14 + 24) == 384u);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            const char validStage[] = "root\0tmp\0stage_dnd";
+            NSData *dropDone = dndMakePacket(1008u, dndSess, 0u, 0u, 0u,
+                                             (const uint8_t *)validStage, sizeof(validStage) - 1);
+            CHECK([rpcCallBytes(fd, dropDone.bytes, (uint32_t)dropDone.length) length] == 2);
+
+            int hgfsOps = 0;
+            uint32_t doneStatus = pumpGuestHGFSStagingTransfer(fd, 2, guestHgfs,
+                                                               "dnd.transport ", 14u,
+                                                               1016u, -1, &hgfsOps);
+            CHECK(doneStatus == 0u); /* SUCCESS */
+            CHECK(hgfsOps >= 8);
+            CHECK(!ctrl.guestDragAndDropActive);
+
+            /* Verify exact guest staged files & symlink exclusions */
+            CHECK([[NSString stringWithContentsOfFile:[stageSub stringByAppendingPathComponent:@"hello 👋.txt"]
+                                             encoding:NSUTF8StringEncoding error:nil]
+                   isEqualToString:@"Hello DnD\nLine2"]);
+            CHECK([[NSString stringWithContentsOfFile:[stageSub stringByAppendingPathComponent:@"café.txt"]
+                                             encoding:NSUTF8StringEncoding error:nil]
+                   isEqualToString:@"accent"]);
+            NSData *stagedEmpty = [NSData dataWithContentsOfFile:[stageSub stringByAppendingPathComponent:@"empty.txt"]];
+            CHECK(stagedEmpty != nil && stagedEmpty.length == 0);
+            NSData *stagedNested = [NSData dataWithContentsOfFile:[stageSub stringByAppendingPathComponent:@"ProjectDir/sub/nested.bin"]];
+            CHECK([stagedNested isEqualToData:nestedBytes]);
+            CHECK(![fm fileExistsAtPath:[stageSub stringByAppendingPathComponent:@"ProjectDir/evil_link"]]);
+            CHECK(![fm fileExistsAtPath:[stageSub stringByAppendingPathComponent:@"root_link"]]);
+
+            /* 7d. Failure cleanup deletes partially created files/dirs on guest */
+            NSString *stageFail = [stageTmp stringByAppendingPathComponent:@"stage_fail"];
+            CHECK([fm createDirectoryAtPath:stageFail withIntermediateDirectories:YES attributes:nil error:nil]);
+            CHECK([ctrl performHostDropWithFileURLs:dragURLs atGuestPoint:CGPointMake(100, 100)]);
+            pumpMainLoopUntil(^BOOL {
+                beginCmd = tcloPoll(fd, 2, 0, nil);
+                return beginCmd.length > 0;
+            }, 2.0);
+            dndSess = rd32((const uint8_t *)beginCmd.bytes + 14 + 12);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            beginDone = dndMakePacket(1006u, dndSess, 4u, 0u, 0u, NULL, 0u);
+            CHECK([rpcCallBytes(fd, beginDone.bytes, (uint32_t)beginDone.length) length] == 2);
+            CHECK(rd32((const uint8_t *)tcloPoll(fd, 2, 0, nil).bytes + 14) == 1013u);
+            NSData *okData2 = [@"OK " dataUsingEncoding:NSUTF8StringEncoding];
+            CHECK(rd32((const uint8_t *)tcloPoll(fd, 2, 0, okData2).bytes + 14) == 1007u);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            const char failStage[] = "root\0tmp\0stage_fail";
+            NSData *dropDoneFail = dndMakePacket(1008u, dndSess, 0u, 0u, 0u,
+                                                 (const uint8_t *)failStage, sizeof(failStage) - 1);
+            CHECK([rpcCallBytes(fd, dropDoneFail.bytes, (uint32_t)dropDoneFail.length) length] == 2);
+            uint32_t failStatus = pumpGuestHGFSStagingTransfer(fd, 2, guestHgfs,
+                                                               "dnd.transport ", 14u,
+                                                               1016u, 26 /* HGFS_OP_WRITE_V3 */, NULL);
+            CHECK(failStatus == 1u); /* DND_CP_MSG_STATUS_ERROR */
+            CHECK([[fm contentsOfDirectoryAtPath:stageFail error:nil] count] == 0);
+
+            /* 8. CopyPaste V4 File Clipboard (CPFORMAT_FILELIST + CP_CMD_REQUEST_FILES) */
+            {
+                NSData *cpFilePing = cpMakePacket(1u, 0u, 4u, 0u, 0x8515u, NULL, 0u);
+                CHECK([rpcCallBytes(fd, cpFilePing.bytes, (uint32_t)cpFilePing.length) length] == 2);
+                NSData *cpFilePingRep = tcloPoll(fd, 2, 0, nil);
+                CHECK(cpFilePingRep.length == 20 + 56 &&
+                      rd32((const uint8_t *)cpFilePingRep.bytes + 20) == 2u);
+                CHECK((rd32((const uint8_t *)cpFilePingRep.bytes + 20 + 28) & (1u << 10)) != 0); /* kDnDCPCapFileCP */
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            }
+            NSString *stageCP = [stageTmp stringByAppendingPathComponent:@"stage_cp"];
+            CHECK([fm createDirectoryAtPath:stageCP withIntermediateDirectories:YES attributes:nil error:nil]);
+            NSPasteboard *pb = NSPasteboard.generalPasteboard;
+            [pb clearContents];
+            NSPasteboardItem *finderItem = [NSPasteboardItem new];
+            [finderItem setString:[NSURL fileURLWithPath:helloFile].absoluteString
+                          forType:NSPasteboardTypeFileURL];
+            /* Finder also puts the filename on NSPasteboardTypeString alongside FileURL: */
+            [finderItem setString:@"hello 👋.txt" forType:NSPasteboardTypeString];
+            [pb writeObjects:@[finderItem,
+                                 [NSURL fileURLWithPath:[dragSrcDir stringByAppendingPathComponent:@"ProjectDir"]]]];
+            [ctrl syncHostClipboardIfNeeded];
+
+            __block NSData *cpFileCmd = nil;
+            pumpMainLoopUntil(^BOOL {
+                cpFileCmd = tcloPoll(fd, 2, 0, nil);
+                return cpFileCmd.length > 0;
+            }, 2.0);
+            const uint8_t *cfc = cpFileCmd.bytes;
+            CHECK(cpFileCmd.length > 20 + 56 && memcmp(cfc, "copypaste.transport ", 20) == 0);
+            CHECK(rd32(cfc + 20) == 2002u);
+            uint32_t cpFileSess = rd32(cfc + 20 + 12);
+            const uint8_t *cpser = cfc + 20 + 56;
+            CHECK(cpser[4] == 0); /* Text suppressed when Finder FileURL is copied */
+            CHECK(cpser[9] == 1); /* CPFORMAT_FILELIST = 1 */
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            /* Unsafe CP_CMD_REQUEST_FILES rejected cleanly */
+            NSData *badCpReq = cpMakePacket(2001u, cpFileSess, 0u, 0u, 0u,
+                                            (const uint8_t *)unsafeStage, sizeof(unsafeStage) - 1);
+            CHECK([rpcCallBytes(fd, badCpReq.bytes, (uint32_t)badCpReq.length) length] == 2);
+            __block NSData *badCpDone = nil;
+            pumpMainLoopUntil(^BOOL {
+                badCpDone = tcloPoll(fd, 2, 0, nil);
+                return badCpDone.length > 0;
+            }, 2.0);
+            CHECK(rd32((const uint8_t *)badCpDone.bytes + 20) == 2004u &&
+                  rd32((const uint8_t *)badCpDone.bytes + 20 + 16) == 1u);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            /* Valid CP_CMD_REQUEST_FILES transfers into guest HGFS staging dir */
+            const char validCpStage[] = "root\0tmp\0stage_cp";
+            NSData *goodCpReq = cpMakePacket(2001u, cpFileSess, 0u, 0u, 0u,
+                                             (const uint8_t *)validCpStage, sizeof(validCpStage) - 1);
+            CHECK([rpcCallBytes(fd, goodCpReq.bytes, (uint32_t)goodCpReq.length) length] == 2);
+            uint32_t cpDoneStatus = pumpGuestHGFSStagingTransfer(fd, 2, guestHgfs,
+                                                                 "copypaste.transport ", 20u,
+                                                                 2004u, -1, NULL);
+            CHECK(cpDoneStatus == 0u);
+            CHECK([[NSString stringWithContentsOfFile:[stageCP stringByAppendingPathComponent:@"hello 👋.txt"]
+                                             encoding:NSUTF8StringEncoding error:nil]
+                   isEqualToString:@"Hello DnD\nLine2"]);
+            CHECK([[NSData dataWithContentsOfFile:[stageCP stringByAppendingPathComponent:@"ProjectDir/sub/nested.bin"]]
+                   isEqualToData:nestedBytes]);
+
+            /* 7e. Multi-packet dnd.transport chunking (DNDCP_CMD_REQUEST_NEXT) */
+            {
+                NSString *bigDir = [baseDir stringByAppendingPathComponent:@"big_drag"];
+                CHECK([fm createDirectoryAtPath:bigDir withIntermediateDirectories:YES attributes:nil error:nil]);
+                NSMutableArray<NSURL *> *bigURLs = [NSMutableArray array];
+                NSString *padName = @"vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv";
+                for (int idx = 0; idx < 600; idx++) {
+                    NSString *fn = [NSString stringWithFormat:@"%04d_%@.txt", idx, padName];
+                    NSString *p = [bigDir stringByAppendingPathComponent:fn];
+                    CHECK([@"x" writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+                    [bigURLs addObject:[NSURL fileURLWithPath:p]];
+                }
+                CHECK([ctrl beginHostDragWithFileURLs:bigURLs atGuestPoint:CGPointMake(50, 50)]);
+                __block NSData *dChunk0 = nil;
+                pumpMainLoopUntil(^BOOL {
+                    dChunk0 = tcloPoll(fd, 2, 0, nil);
+                    return dChunk0.length > 0;
+                }, 2.0);
+                const uint8_t *dc0 = dChunk0.bytes;
+                CHECK(dChunk0.length == 14 + 56 + 65380);
+                CHECK(memcmp(dc0, "dnd.transport ", 14) == 0);
+                CHECK(rd32(dc0 + 14) == 1005u); /* DND_CMD_SRC_DRAG_BEGIN */
+                uint32_t bigSess = rd32(dc0 + 14 + 12);
+                uint32_t totalSz = rd32(dc0 + 14 + 44);
+                CHECK(totalSz > 65380u);
+
+                NSData *reqNext = dndMakePacket(3u, bigSess, 4u, 0u, 0u, NULL, 0u);
+                CHECK([rpcCallBytes(fd, reqNext.bytes, (uint32_t)reqNext.length) length] == 2);
+                __block NSData *dChunk1 = nil;
+                pumpMainLoopUntil(^BOOL {
+                    dChunk1 = tcloPoll(fd, 2, 0, nil);
+                    return dChunk1.length > 0;
+                }, 2.0);
+                CHECK(dChunk1.length == 14 + 56 + rd32((const uint8_t *)dChunk1.bytes + 14 + 52));
+                CHECK(65380u + rd32((const uint8_t *)dChunk1.bytes + 14 + 52) == totalSz);
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+                [ctrl cancelHostDrag];
+                __block NSData *bigCancel = nil;
+                pumpMainLoopUntil(^BOOL {
+                    bigCancel = tcloPoll(fd, 2, 0, nil);
+                    return bigCancel.length > 0;
+                }, 2.0);
+                CHECK(rd32((const uint8_t *)bigCancel.bytes + 14) == 1009u);
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            }
+
+            vim_hgfs_destroy(guestHgfs);
+        }
+
+        /* 9. Legacy Windows XP V1 Clipboard (GETSELLENGTH/GETNEXTPIECE/SETSELLENGTH/SETNEXTPIECE + Wire Bridge) */
+        {
+            /* 9a. Direct C11 V1 state machine unit checks */
+            VimVmportClipV1State v1 = { 0 };
+            CHECK(vim_vmport_clip_v1_get_sel_length(&v1, true) == VIM_VMPORT_CLIP_V1_NOT_READY);
+            const uint8_t h2gMsg[] = "Abc12\r\n"; /* 7 bytes */
+            vim_vmport_clip_v1_set_h2g(&v1, h2gMsg, 7);
+            CHECK(vim_vmport_clip_v1_get_sel_length(&v1, false) == VIM_VMPORT_CLIP_V1_NOT_READY);
+            CHECK(vim_vmport_clip_v1_get_sel_length(&v1, true) == 7);
+            CHECK(vim_vmport_clip_v1_get_sel_length(&v1, true) == VIM_VMPORT_CLIP_V1_NOT_READY);
+            CHECK(vim_vmport_clip_v1_get_next_piece(&v1, true) == 0x31636241u); /* "Abc1" LE */
+            CHECK(vim_vmport_clip_v1_get_next_piece(&v1, true) == 0x000a0d32u); /* "2\r\n" LE */
+            CHECK(vim_vmport_clip_v1_get_next_piece(&v1, true) == 0u);
+
+            uint8_t *gOut = NULL;
+            uint32_t gOutLen = 0;
+            vim_vmport_clip_v1_set_sel_length(&v1, VIM_VMPORT_CLIP_V1_MAX_LEN + 1u, true);
+            CHECK(!vim_vmport_clip_v1_set_next_piece(&v1, 0x41424344u, true, &gOut, &gOutLen));
+            vim_vmport_clip_v1_set_sel_length(&v1, 7, true);
+            CHECK(!vim_vmport_clip_v1_set_next_piece(&v1, 0x50583149u, true, &gOut, &gOutLen)); /* "I1XP" */
+            CHECK(vim_vmport_clip_v1_set_next_piece(&v1, 0x000a0d32u, true, &gOut, &gOutLen));  /* "2\r\n" */
+            CHECK(gOut != NULL && gOutLen == 7 && memcmp(gOut, "I1XP2\r\n", 7) == 0);
+            free(gOut);
+            vim_vmport_clip_v1_reset(&v1);
+
+            /* 9b. Live VIM_VMPORT_SOCKET V1 H2G (LF->CRLF) & G2H (CRLF->LF) + Echo Suppression */
+            NSPasteboard *pb = NSPasteboard.generalPasteboard;
+            [pb clearContents];
+            [pb setString:@"Mac\nToXP\r\nText" forType:NSPasteboardTypeString];
+            int prevV1Count = g_v1_h2g_count;
+            [ctrl syncHostClipboardIfNeeded];
+            /* Drain CopyPaste V4 recv clipboard + V1 H2G frame */
+            CHECK(tcloPoll(fd, 2, 0, nil).length > 0);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            pumpMainLoopUntil(^BOOL {
+                return g_v1_h2g_count > prevV1Count;
+            }, 2.0);
+            CHECK(g_last_v1_h2g.length == 15);
+            NSString *v1Str = [[NSString alloc] initWithData:g_last_v1_h2g encoding:NSUTF8StringEncoding];
+            CHECK([v1Str isEqualToString:@"Mac\r\nToXP\r\nText"]);
+
+            /* Feed into V1 state machine, extract pieces as XP, send back as G2H -> macOS NSPasteboard */
+            vim_vmport_clip_v1_set_h2g(&v1, g_last_v1_h2g.bytes, (uint32_t)g_last_v1_h2g.length);
+            uint32_t xpLen = vim_vmport_clip_v1_get_sel_length(&v1, true);
+            CHECK(xpLen == (uint32_t)g_last_v1_h2g.length);
+            NSMutableData *rebuilt = [NSMutableData data];
+            for (uint32_t off = 0; off < xpLen; off += 4) {
+                uint32_t w = vim_vmport_clip_v1_get_next_piece(&v1, true);
+                uint32_t take = (xpLen - off < 4) ? (xpLen - off) : 4;
+                [rebuilt appendBytes:&w length:take];
+            }
+            CHECK([rebuilt isEqualToData:g_last_v1_h2g]);
+
+            const char xpReply[] = "FromWinXP\r\nLineTwo";
+            sendFrame(fd, VIM_VMPORT_CLIP_V1_G2H, 0, xpReply, (uint32_t)strlen(xpReply));
+            pumpMainLoopUntil(^BOOL {
+                return [[pb stringForType:NSPasteboardTypeString] isEqualToString:@"FromWinXP\nLineTwo"];
+            }, 2.0);
+
+            int beforeEchoSync = g_v1_h2g_count;
+            [ctrl syncHostClipboardIfNeeded];
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            CHECK(g_v1_h2g_count == beforeEchoSync);
+
+            /* Disabling clipboard clears H2G V1 buffer cleanly */
+            ctrl.clipboardSyncEnabled = NO;
+            NSData *clearedV1 = recvReplyFrame(fd, VIM_VMPORT_CLIP_V1_H2G, 0);
+            CHECK(clearedV1.length == 0);
+            CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option copypaste 0"]);
+            ctrl.clipboardSyncEnabled = YES;
+            CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option copypaste 1"]);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            vim_vmport_clip_v1_reset(&v1);
+        }
+
+        /* TCLO_CLOSE resets DnD/CP readiness, VM Reset preserves shares */
+        {
+            VimVmportTcloClose closeCh = { .channel_id = 2, .reserved = 0 };
+            sendFrame(fd, VIM_VMPORT_TCLO_CLOSE, 0, &closeCh, sizeof(closeCh));
+            pumpMainLoopUntil(^BOOL { return !ctrl.dragAndDropReady; }, 2.0);
+        }
+
+        /* 10. Regression Tests (#943): Pre-Ping Deferred V4 Sync + V1 Echo Suppression,
+         * Partial WRITE_V3, Mid-WRITE Cancel/CLOSE Error Loop Guard, Session Isolation,
+         * Channel Pinning/Close Abort, FIFO Guard & dragAndDropReady/canAcceptHostDrag */
+        {
+            /* 10a. While !_cpTransport.ready: V1 H2G sets echo suppression & deferred V4 sync fires post-Ping */
+            NSPasteboard *pb = NSPasteboard.generalPasteboard;
+            [pb clearContents];
+            [pb setString:@"EarlyBoot\nText" forType:NSPasteboardTypeString];
+            NSInteger preEchoCC = pb.changeCount;
+            [ctrl syncHostClipboardIfNeeded];
+            NSData *v1Early = recvReplyFrame(fd, VIM_VMPORT_CLIP_V1_H2G, 0);
+            CHECK([v1Early isEqualToData:[@"EarlyBoot\r\nText" dataUsingEncoding:NSUTF8StringEncoding]]);
+
+            /* Guest V1 echo back must be suppressed before CP V4 is ready */
+            const char v1Echo[] = "EarlyBoot\r\nText";
+            sendFrame(fd, VIM_VMPORT_CLIP_V1_G2H, 0, v1Echo, (uint32_t)strlen(v1Echo));
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            CHECK(pb.changeCount == preEchoCC);
+
+            /* Reopen ch 2 (toolbox-dnd) -> Ping -> deferred CP V4 sync fires without V1 dupe */
+            CHECK([tcloPollStr(fd, 2, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqualToString:@"reset"]);
+            CHECK([tcloPollStr(fd, 2, 0, @"OK ATR toolbox-dnd") isEqualToString:@"Capabilities_Register"]);
+            CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option copypaste 1"]);
+            CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+            int v1AtPing = g_v1_h2g_count;
+            NSData *cpPing2 = cpMakePacket(1u, 0u, 4u, 0u, 0x8515u, NULL, 0u);
+            CHECK([rpcCallBytes(fd, cpPing2.bytes, (uint32_t)cpPing2.length) length] == 2);
+            NSData *cpPing2Rep = tcloPoll(fd, 2, 0, nil);
+            CHECK(cpPing2Rep.length == 20 + 56 && rd32((const uint8_t *)cpPing2Rep.bytes + 20) == 2u);
+            NSData *deferredCP = pollUntilNonEmpty(fd, 2, [@"OK " dataUsingEncoding:NSUTF8StringEncoding]);
+            CHECK(deferredCP.length > 20 + 56 &&
+                  memcmp(deferredCP.bytes, "copypaste.transport ", 20) == 0 &&
+                  rd32((const uint8_t *)deferredCP.bytes + 20) == 2002u);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            CHECK(g_v1_h2g_count == v1AtPing);
+
+            /* 10b. dragAndDropReady respects dragAndDropEnabled & rejects symlinks/FIFOs */
+            NSData *dndPing2 = dndMakePacket(1u, 0u, 4u, 0u, 0x83ffu, NULL, 0u);
+            CHECK([rpcCallBytes(fd, dndPing2.bytes, (uint32_t)dndPing2.length) length] == 2);
+            NSData *dndPing2Rep = tcloPoll(fd, 2, 0, nil);
+            CHECK(dndPing2Rep.length == 14 + 56 && rd32((const uint8_t *)dndPing2Rep.bytes + 14) == 2u);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            CHECK(ctrl.dragAndDropReady);
+
+            NSString *regDir = [baseDir stringByAppendingPathComponent:@"reg_dnd"];
+            CHECK([fm createDirectoryAtPath:regDir withIntermediateDirectories:YES attributes:nil error:nil]);
+            NSString *shortFile = [regDir stringByAppendingPathComponent:@"short.txt"];
+            CHECK([@"0123456789ABCDEFGHIJ" writeToFile:shortFile atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            NSString *bigBinFile = [regDir stringByAppendingPathComponent:@"big.bin"];
+            NSMutableData *bigData = [NSMutableData dataWithLength:96 * 1024];
+            memset(bigData.mutableBytes, 0x5A, bigData.length);
+            CHECK([bigData writeToFile:bigBinFile atomically:YES]);
+            NSString *badSymPath = [regDir stringByAppendingPathComponent:@"sym_out"];
+            CHECK(symlink("/etc/passwd", badSymPath.fileSystemRepresentation) == 0);
+            NSString *fifoPath = [regDir stringByAppendingPathComponent:@"pipe_node"];
+            CHECK(mkfifo(fifoPath.fileSystemRepresentation, 0600) == 0);
+
+            NSURL *shortURL = [NSURL fileURLWithPath:shortFile];
+            NSURL *bigURL = [NSURL fileURLWithPath:bigBinFile];
+            NSURL *symURL = [NSURL fileURLWithPath:badSymPath];
+            NSURL *fifoURL = [NSURL fileURLWithPath:fifoPath];
+
+            ctrl.dragAndDropEnabled = NO;
+            pumpMainLoopUntil(^BOOL { return !ctrl.dragAndDropReady; }, 1.0);
+            CHECK(![ctrl canAcceptHostDragWithFileURLs:@[shortURL]]);
+            CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option enableDnD 0"]);
+            ctrl.dragAndDropEnabled = YES;
+            CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            CHECK(ctrl.dragAndDropReady);
+            CHECK(![ctrl canAcceptHostDragWithFileURLs:@[symURL]]);
+            CHECK(![ctrl canAcceptHostDragWithFileURLs:@[fifoURL]]);
+            CHECK(![ctrl beginHostDragWithFileURLs:@[fifoURL] atGuestPoint:CGPointMake(1, 1)]);
+            CHECK([ctrl canAcceptHostDragWithFileURLs:@[shortURL]]);
+
+            /* Guest HGFS backing directory shared as "root" for subtests 10c-10e */
+            NSString *regStageRoot = [regDir stringByAppendingPathComponent:@"stage_root"];
+            CHECK([fm createDirectoryAtPath:regStageRoot withIntermediateDirectories:YES attributes:nil error:nil]);
+            VIMHGFSServer *regHgfs = vim_hgfs_create();
+            CHECK(regHgfs != NULL);
+            CHECK(vim_hgfs_add_share(regHgfs, "root", regStageRoot.fileSystemRepresentation, false, NULL, 0));
+
+            /* Use ch 2 (toolbox-dnd) as HGFS initially */
+            CHECK([rpcCallStr(fd, @"tools.capability.hgfs_server toolbox-dnd 1") isEqualToString:@"1 "]);
+
+            /* Helper block to complete Drop -> SrcDropDone and return active sessionID */
+            uint32_t (^startDrop)(NSArray<NSURL *> *, const char *, size_t) =
+                ^uint32_t(NSArray<NSURL *> *urls, const char *stageCP, size_t stageLen) {
+                CHECK([ctrl performHostDropWithFileURLs:urls atGuestPoint:CGPointMake(40, 50)]);
+                NSData *bCmd = pollUntilNonEmpty(fd, 2, nil);
+                CHECK(bCmd.length > 14 + 56 && rd32((const uint8_t *)bCmd.bytes + 14) == 1005u);
+                uint32_t s = rd32((const uint8_t *)bCmd.bytes + 14 + 12);
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+                NSData *bDone = dndMakePacket(1006u, s, 4u, 0u, 0u, NULL, 0u);
+                CHECK([rpcCallBytes(fd, bDone.bytes, (uint32_t)bDone.length) length] == 2);
+                CHECK(rd32((const uint8_t *)tcloPoll(fd, 2, 0, nil).bytes + 14) == 1013u);
+                CHECK(rd32((const uint8_t *)tcloPoll(fd, 2, 0, [@"OK " dataUsingEncoding:NSUTF8StringEncoding]).bytes + 14) == 1007u);
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+                NSData *dDone = dndMakePacket(1008u, s, 0u, 0u, 0u, (const uint8_t *)stageCP, (uint32_t)stageLen);
+                CHECK([rpcCallBytes(fd, dDone.bytes, (uint32_t)dDone.length) length] == 2);
+                return s;
+            };
+
+            /* 10c. Partial WRITE_V3 short write (7 of 20 bytes) recovers remainder cleanly */
+            {
+                NSString *subShort = [regStageRoot stringByAppendingPathComponent:@"short"];
+                CHECK([fm createDirectoryAtPath:subShort withIntermediateDirectories:YES attributes:nil error:nil]);
+                const char cpShort[] = "root\0short";
+                uint32_t sShort = startDrop(@[shortURL], cpShort, sizeof(cpShort) - 1);
+                (void)sShort;
+
+                /* OPEN_V3 */
+                NSData *openCmd = pollUntilNonEmpty(fd, 2, nil);
+                CHECK(openCmd.length > 10 && openCmd.bytes != NULL &&
+                      rd32((const uint8_t *)openCmd.bytes + 6) == T_HGFS_OPEN_V3);
+                size_t repLen = 0;
+                uint8_t *rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)openCmd.bytes + 2,
+                                                       openCmd.length - 2, &repLen);
+                CHECK(rep != NULL && repLen > 2);
+                NSMutableData *okOpen = [NSMutableData dataWithBytes:"OK " length:3];
+                [okOpen appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                /* 1st WRITE_V3 (20 bytes) -> simulate short 7-byte write */
+                NSData *w1Cmd = pollUntilNonEmpty(fd, 2, okOpen);
+                CHECK(w1Cmd.length == 2 + 33 + 20 && rd32((const uint8_t *)w1Cmd.bytes + 6) == T_HGFS_WRITE_V3);
+                CHECK(rd32((const uint8_t *)w1Cmd.bytes + 2 + 21) == 20u);
+                NSMutableData *truncW1 = [NSMutableData dataWithBytes:(const uint8_t *)w1Cmd.bytes + 2
+                                                             length:33 + 7];
+                wr32((uint8_t *)truncW1.mutableBytes + 21, 7u);
+                rep = vim_hgfs_handle_request(regHgfs, truncW1.bytes, truncW1.length, &repLen);
+                CHECK(rep != NULL && repLen >= 2 + 12 &&
+                      rd32(rep + 2 + 4) == 0u && rd32(rep + 2 + 8) == 7u);
+                NSMutableData *okW1 = [NSMutableData dataWithBytes:"OK " length:3];
+                [okW1 appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                /* 2nd WRITE_V3 must carry remaining 13 bytes at offset 7 */
+                NSData *w2Cmd = pollUntilNonEmpty(fd, 2, okW1);
+                CHECK(w2Cmd.length == 2 + 33 + 13 &&
+                      rd32((const uint8_t *)w2Cmd.bytes + 6) == T_HGFS_WRITE_V3 &&
+                      rd64((const uint8_t *)w2Cmd.bytes + 2 + 13) == 7u &&
+                      rd32((const uint8_t *)w2Cmd.bytes + 2 + 21) == 13u);
+                rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)w2Cmd.bytes + 2,
+                                              w2Cmd.length - 2, &repLen);
+                CHECK(rep != NULL && repLen >= 2 + 12 &&
+                      rd32(rep + 2 + 4) == 0u && rd32(rep + 2 + 8) == 13u);
+                NSMutableData *okW2 = [NSMutableData dataWithBytes:"OK " length:3];
+                [okW2 appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                /* CLOSE_V3 -> GET_FILES_DONE(SUCCESS) */
+                NSData *clCmd = pollUntilNonEmpty(fd, 2, okW2);
+                CHECK(clCmd.length > 10 && rd32((const uint8_t *)clCmd.bytes + 6) == T_HGFS_CLOSE_V3);
+                rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)clCmd.bytes + 2,
+                                              clCmd.length - 2, &repLen);
+                CHECK(rep != NULL && repLen >= 10);
+                NSMutableData *okCl = [NSMutableData dataWithBytes:"OK " length:3];
+                [okCl appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                NSData *doneShort = pollUntilNonEmpty(fd, 2, okCl);
+                CHECK(doneShort.length >= 14 + 56 &&
+                      rd32((const uint8_t *)doneShort.bytes + 14) == 1016u &&
+                      rd32((const uint8_t *)doneShort.bytes + 14 + 16) == 0u);
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+                CHECK([[NSString stringWithContentsOfFile:[subShort stringByAppendingPathComponent:@"short.txt"]
+                                                 encoding:NSUTF8StringEncoding error:nil]
+                       isEqualToString:@"0123456789ABCDEFGHIJ"]);
+            }
+
+            /* 10d. Mid-WRITE_V3 cancel waits for in-flight reply, emits single CLOSE_V3, survives CLOSE TCLO error */
+            {
+                NSString *subCancel = [regStageRoot stringByAppendingPathComponent:@"cancel"];
+                CHECK([fm createDirectoryAtPath:subCancel withIntermediateDirectories:YES attributes:nil error:nil]);
+                const char cpCancel[] = "root\0cancel";
+                startDrop(@[bigURL], cpCancel, sizeof(cpCancel) - 1);
+
+                NSData *openCmd = pollUntilNonEmpty(fd, 2, nil);
+                CHECK(rd32((const uint8_t *)openCmd.bytes + 6) == T_HGFS_OPEN_V3);
+                size_t repLen = 0;
+                uint8_t *rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)openCmd.bytes + 2,
+                                                       openCmd.length - 2, &repLen);
+                NSMutableData *okOpen = [NSMutableData dataWithBytes:"OK " length:3];
+                [okOpen appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                /* Receive 1st WRITE_V3 (leave in-flight), cancel mid-flight -> NO duplicate CLOSE_V3 queued */
+                NSData *w1Cmd = pollUntilNonEmpty(fd, 2, okOpen);
+                CHECK(rd32((const uint8_t *)w1Cmd.bytes + 6) == T_HGFS_WRITE_V3);
+                [ctrl cancelHostDrag];
+                [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+                CHECK(tcloPoll(fd, 2, 0, nil).length == 0);
+
+                rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)w1Cmd.bytes + 2,
+                                              w1Cmd.length - 2, &repLen);
+                NSMutableData *okW1 = [NSMutableData dataWithBytes:"OK " length:3];
+                [okW1 appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                /* Controller sends CLOSE_V3 once; inject TCLO non-"OK " error -> must STILL proceed to DELETE */
+                NSData *clCmd = pollUntilNonEmpty(fd, 2, okW1);
+                CHECK(rd32((const uint8_t *)clCmd.bytes + 6) == T_HGFS_CLOSE_V3);
+                /* Close guest server handle locally so file delete unlinks cleanly too */
+                rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)clCmd.bytes + 2,
+                                              clCmd.length - 2, &repLen);
+                free(rep);
+                NSData *delCmd = pollUntilNonEmpty(fd, 2, [@"ERROR busy" dataUsingEncoding:NSUTF8StringEncoding]);
+                CHECK(rd32((const uint8_t *)delCmd.bytes + 6) == T_HGFS_DELETE_FILE_V3);
+                rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)delCmd.bytes + 2,
+                                              delCmd.length - 2, &repLen);
+                NSMutableData *okDel = [NSMutableData dataWithBytes:"OK " length:3];
+                [okDel appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                NSData *doneCancel = pollUntilNonEmpty(fd, 2, okDel);
+                CHECK(rd32((const uint8_t *)doneCancel.bytes + 14) == 1016u &&
+                      rd32((const uint8_t *)doneCancel.bytes + 14 + 16) == 1u);
+                CHECK(!ctrl.guestDragAndDropActive);
+                CHECK([[fm contentsOfDirectoryAtPath:subCancel error:nil] count] == 0);
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            }
+
+            /* 10e. Superseding drag mid-WRITE_V3 does NOT clobber new drag session */
+            {
+                NSString *subSuper = [regStageRoot stringByAppendingPathComponent:@"super"];
+                CHECK([fm createDirectoryAtPath:subSuper withIntermediateDirectories:YES attributes:nil error:nil]);
+                const char cpSuper[] = "root\0super";
+                uint32_t sOld = startDrop(@[bigURL], cpSuper, sizeof(cpSuper) - 1);
+
+                NSData *openCmd = pollUntilNonEmpty(fd, 2, nil);
+                size_t repLen = 0;
+                uint8_t *rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)openCmd.bytes + 2,
+                                                       openCmd.length - 2, &repLen);
+                NSMutableData *okOpen = [NSMutableData dataWithBytes:"OK " length:3];
+                [okOpen appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                NSData *w1Cmd = pollUntilNonEmpty(fd, 2, okOpen);
+                CHECK(rd32((const uint8_t *)w1Cmd.bytes + 6) == T_HGFS_WRITE_V3);
+
+                /* Start superseding drag while old WRITE_V3 is still in-flight */
+                CHECK([ctrl beginHostDragWithFileURLs:@[shortURL] atGuestPoint:CGPointMake(77, 88)]);
+                [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+
+                /* Guest completes in-flight WRITE_V3; controller queues DND_CMD_SRC_DRAG_BEGIN(sNew),
+                 * then CLOSE_V3 -> DELETE_FILE_V3 -> GET_FILES_DONE(ERROR, sOld). */
+                rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)w1Cmd.bytes + 2,
+                                              w1Cmd.length - 2, &repLen);
+                NSMutableData *okW1 = [NSMutableData dataWithBytes:"OK " length:3];
+                [okW1 appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                NSData *newBegin = pollUntilNonEmpty(fd, 2, okW1);
+                CHECK(newBegin.length > 14 + 56 &&
+                      rd32((const uint8_t *)newBegin.bytes + 14) == 1005u);
+                uint32_t sNew = rd32((const uint8_t *)newBegin.bytes + 14 + 12);
+                CHECK(sNew != sOld);
+
+                NSData *clCmd = pollUntilNonEmpty(fd, 2, [@"OK " dataUsingEncoding:NSUTF8StringEncoding]);
+                CHECK(rd32((const uint8_t *)clCmd.bytes + 6) == T_HGFS_CLOSE_V3);
+                rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)clCmd.bytes + 2,
+                                              clCmd.length - 2, &repLen);
+                NSMutableData *okCl = [NSMutableData dataWithBytes:"OK " length:3];
+                [okCl appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                NSData *delCmd = pollUntilNonEmpty(fd, 2, okCl);
+                CHECK(rd32((const uint8_t *)delCmd.bytes + 6) == T_HGFS_DELETE_FILE_V3);
+                rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)delCmd.bytes + 2,
+                                              delCmd.length - 2, &repLen);
+                NSMutableData *okDel = [NSMutableData dataWithBytes:"OK " length:3];
+                [okDel appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                NSData *oldDone = pollUntilNonEmpty(fd, 2, okDel);
+                CHECK(rd32((const uint8_t *)oldDone.bytes + 14) == 1016u &&
+                      rd32((const uint8_t *)oldDone.bytes + 14 + 12) == sOld &&
+                      rd32((const uint8_t *)oldDone.bytes + 14 + 16) == 1u);
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+                /* Superseding drag session must remain active! */
+                CHECK(ctrl.guestDragAndDropActive);
+
+                [ctrl cancelHostDrag];
+                NSData *newCancel = pollUntilNonEmpty(fd, 2, nil);
+                CHECK(rd32((const uint8_t *)newCancel.bytes + 14) == 1009u &&
+                      rd32((const uint8_t *)newCancel.bytes + 14 + 12) == sNew);
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            }
+
+            /* 10f. Pin HGFS TCLO channel across late hgfs_server switch + abort on pinned channel close */
+            {
+                CHECK([rpcCallStr(fd, @"tools.capability.hgfs_server toolbox-dnd 0") isEqualToString:@"1 "]);
+                CHECK([rpcCallStr(fd, @"tools.capability.hgfs_server toolbox 1") isEqualToString:@"1 "]);
+
+                NSString *subPin = [regStageRoot stringByAppendingPathComponent:@"pinned"];
+                CHECK([fm createDirectoryAtPath:subPin withIntermediateDirectories:YES attributes:nil error:nil]);
+                const char cpPin[] = "root\0pinned";
+                startDrop(@[bigURL], cpPin, sizeof(cpPin) - 1);
+
+                /* Transfer starts pinned to ch 1 (toolbox) */
+                NSData *openCh1 = pollUntilNonEmpty(fd, 1, nil);
+                CHECK(openCh1.length > 10 && rd32((const uint8_t *)openCh1.bytes + 6) == T_HGFS_OPEN_V3);
+                CHECK(tcloPoll(fd, 2, 0, nil).length == 0);
+                size_t repLen = 0;
+                uint8_t *rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)openCh1.bytes + 2,
+                                                       openCh1.length - 2, &repLen);
+                NSMutableData *okOpen1 = [NSMutableData dataWithBytes:"OK " length:3];
+                [okOpen1 appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                NSData *w1Ch1 = pollUntilNonEmpty(fd, 1, okOpen1);
+                CHECK(rd32((const uint8_t *)w1Ch1.bytes + 6) == T_HGFS_WRITE_V3);
+
+                /* toolbox-dnd advertises hgfs_server mid-transfer: MUST NOT switch away from ch 1 */
+                CHECK([rpcCallStr(fd, @"tools.capability.hgfs_server toolbox-dnd 1") isEqualToString:@"1 "]);
+                rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)w1Ch1.bytes + 2,
+                                              w1Ch1.length - 2, &repLen);
+                NSMutableData *okW1Ch1 = [NSMutableData dataWithBytes:"OK " length:3];
+                [okW1Ch1 appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+
+                NSData *w2Ch1 = pollUntilNonEmpty(fd, 1, okW1Ch1);
+                CHECK(rd32((const uint8_t *)w2Ch1.bytes + 6) == T_HGFS_WRITE_V3);
+                CHECK(tcloPoll(fd, 2, 0, nil).length == 0);
+
+                /* Closing pinned HGFS channel (ch 1) mid-flight aborts transfer with GET_FILES_DONE(ERROR) on ch 2 */
+                VimVmportTcloClose closeCh1 = { .channel_id = 1, .reserved = 0 };
+                sendFrame(fd, VIM_VMPORT_TCLO_CLOSE, 0, &closeCh1, sizeof(closeCh1));
+                NSData *abortDone = pollUntilNonEmpty(fd, 2, nil);
+                CHECK(abortDone.length >= 14 + 56 &&
+                      rd32((const uint8_t *)abortDone.bytes + 14) == 1016u &&
+                      rd32((const uint8_t *)abortDone.bytes + 14 + 16) == 1u);
+                CHECK(!ctrl.guestDragAndDropActive);
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            }
+
+            vim_hgfs_destroy(regHgfs);
+        }
+
         sendFrame(fd, VIM_VMPORT_RESET, 0, NULL, 0);
         recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
         CHECK(ctrl.sharedFolders.count == 2);
