@@ -23,6 +23,10 @@
 #include "qemu/qemu-print.h"
 #include "qemu/hw-version.h"
 #include "cpu.h"
+#include "host_freq.h"
+#ifndef CONFIG_USER_ONLY
+#include "accel/tcg/handoff.h"
+#endif
 #include "tcg/helper-tcg.h"
 #include "exec/translation-block.h"
 #include "system/hvf.h"
@@ -8928,6 +8932,12 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         *eax = env->features[FEAT_6_EAX];
         *ebx = 0;
         *ecx = 0;
+#ifndef CONFIG_USER_ONLY
+        if (tcg_enabled() && tcg_handoff && env->user_tsc_khz == 0 &&
+            x86_host_freq_max_mhz() > 0) {
+            *ecx |= CPUID_6_ECX_APERF_MPERF;
+        }
+#endif
         *edx = 0;
         break;
     case 7:
@@ -9131,6 +9141,43 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             *eax = INTEL_PT_MTC_BITMAP | INTEL_PT_ADDR_RANGES_NUM;
             *ebx = INTEL_PT_PSB_BITMAP | INTEL_PT_CYCLE_BITMAP;
         }
+        break;
+    }
+    case 0x15:
+        /* Time Stamp Counter and Nominal Core Crystal Clock Leaf */
+        if (tcg_enabled() && !kvm_enabled() && !hvf_enabled()) {
+#ifndef CONFIG_USER_ONLY
+            x86_host_freq_get_cpuid15(env->user_tsc_khz, eax, ebx, ecx, edx);
+#else
+            uint32_t crystal_hz = env->user_tsc_khz > 0
+                ? (uint32_t)((uint64_t)env->user_tsc_khz * 1000ULL)
+                : 1000000000u;
+            *eax = 1;
+            *ebx = 1;
+            *ecx = crystal_hz;
+            *edx = 0;
+#endif
+        } else {
+            *eax = 0;
+            *ebx = 0;
+            *ecx = 0;
+            *edx = 0;
+        }
+        break;
+    case 0x16: {
+        /* Processor Frequency Information Leaf (in MHz) */
+        uint32_t base_mhz = 0;
+        uint32_t max_mhz = 0;
+#ifndef CONFIG_USER_ONLY
+        if (tcg_enabled() && !kvm_enabled() && !hvf_enabled() &&
+            env->user_tsc_khz == 0) {
+            x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
+        }
+#endif
+        *eax = base_mhz & 0xffffu;
+        *ebx = max_mhz & 0xffffu;
+        *ecx = max_mhz > 0 ? 100u : 0u; /* Bus frequency = 100 MHz */
+        *edx = 0;
         break;
     }
     case 0x1C: /* Last Branch Records Information Leaf */

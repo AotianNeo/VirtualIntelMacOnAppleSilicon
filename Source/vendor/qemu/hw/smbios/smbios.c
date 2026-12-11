@@ -48,6 +48,7 @@ static SmbiosEntryPoint ep;
 
 static int smbios_type4_count = 0;
 static bool smbios_have_defaults;
+static bool smbios_type4_speed_explicit;
 static uint32_t smbios_cpuid_version, smbios_cpuid_features;
 
 DECLARE_BITMAP(smbios_have_binfile_bitmap, SMBIOS_MAX_TYPE + 1);
@@ -1022,6 +1023,19 @@ void smbios_set_default_processor_family(uint16_t processor_family)
     }
 }
 
+void smbios_set_default_cpu_speed(uint16_t max_speed_mhz,
+                                  uint16_t current_speed_mhz)
+{
+    if (!smbios_type4_speed_explicit) {
+        if (max_speed_mhz > 0) {
+            type4.max_speed = max_speed_mhz;
+        }
+        if (current_speed_mhz > 0) {
+            type4.current_speed = current_speed_mhz;
+        }
+    }
+}
+
 void smbios_set_defaults(const char *manufacturer, const char *product,
                          const char *version)
 {
@@ -1481,6 +1495,10 @@ void smbios_entry_add(QemuOpts *opts, Error **errp)
             save_opt(&type4.part, opts, "part");
             /* If the value is 0, it will take the value from the CPU model. */
             type4.processor_id = qemu_opt_get_number(opts, "processor-id", 0);
+            if (qemu_opt_find(opts, "max-speed") ||
+                qemu_opt_find(opts, "current-speed")) {
+                smbios_type4_speed_explicit = true;
+            }
             type4.max_speed = qemu_opt_get_number(opts, "max-speed",
                                                   DEFAULT_CPU_SPEED);
             type4.current_speed = qemu_opt_get_number(opts, "current-speed",

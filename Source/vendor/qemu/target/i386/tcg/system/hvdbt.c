@@ -31,6 +31,7 @@
 #include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "cpu.h"
+#include "host_freq.h"
 #include "accel/tcg/handoff.h"
 #include "exec/cputlb.h"
 #include "exec/target_page.h"
@@ -530,8 +531,21 @@ static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
     case MSR_PAT:
         *value = env->pat;
         return true;
+    case MSR_IA32_MPERF:
+        *value = x86_host_freq_read_mperf(cs->cpu_index);
+        return true;
+    case MSR_IA32_APERF:
+        *value = x86_host_freq_read_aperf(cs->cpu_index);
+        return true;
+    case 0xce: /* MSR_PLATFORM_INFO */
+        *value = (env->user_tsc_khz == 0) ? x86_host_freq_read_platform_info() : 0;
+        return true;
     case MSR_IA32_PERF_STATUS:
-        *value = 1000ULL | (((uint64_t)4ULL) << 40);
+        if (env->user_tsc_khz == 0 && x86_host_freq_max_mhz() > 0) {
+            *value = x86_host_freq_read_perf_status(cs->cpu_index);
+        } else {
+            *value = 1000ULL | (((uint64_t)4ULL) << 40);
+        }
         return true;
     case MSR_SMI_COUNT:
         *value = env->msr_smi_count;
@@ -600,8 +614,6 @@ static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
         *value = cpu_x86_get_msr_core_thread_count(x86_cpu);
         return true;
     case 0x17:  /* IA32_PLATFORM_ID */
-    case 0xE7:  /* IA32_MPERF */
-    case 0xE8:  /* IA32_APERF */
     case 0x199: /* IA32_PERF_CTL */
     case 0x1D9: /* IA32_DEBUGCTL */
     case 0x3F8: /* PKG_C3_RESIDENCY */
@@ -665,6 +677,12 @@ static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
         return ok;
     }
     switch (msr) {
+    case MSR_IA32_MPERF:
+        x86_host_freq_write_mperf(cs->cpu_index, value);
+        return true;
+    case MSR_IA32_APERF:
+        x86_host_freq_write_aperf(cs->cpu_index, value);
+        return true;
     case MSR_PAT:
         env->pat = value;
         return true;
@@ -734,17 +752,29 @@ static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
     }
 }
 
-static inline void hvdbt_apply_cpuid_overrides(uint32_t leaf, uint32_t out[4])
+static inline void hvdbt_apply_cpuid_overrides(CPUX86State *env, uint32_t leaf,
+                                               uint32_t out[4])
 {
+    bool custom_tsc = env->user_tsc_khz > 0;
     if (leaf == 0) {
-        if (out[0] < 0x15) {
-            out[0] = 0x15;
+        uint32_t min_level = custom_tsc ? 0x15u : 0x16u;
+        if (out[0] < min_level) {
+            out[0] = min_level;
         }
-    } else if (leaf == 0x15 && (out[0] == 0 || out[1] == 0)) {
-        /* TSC Hz = crystal * EBX / EAX. QEMU's guest TSC here is 1 GHz. */
-        out[0] = 1;
-        out[1] = 1;
-        out[2] = 1000000000u;
+    } else if (leaf == 6 && !custom_tsc && x86_host_freq_max_mhz() > 0) {
+        out[2] |= CPUID_6_ECX_APERF_MPERF;
+    } else if (leaf == 0x15 &&
+               (env->cpuid_level < 0x15 || out[0] == 0 || out[1] == 0)) {
+        x86_host_freq_get_cpuid15(env->user_tsc_khz,
+                                  &out[0], &out[1], &out[2], &out[3]);
+    } else if (leaf == 0x16 && !custom_tsc) {
+        uint32_t base_mhz = 0;
+        uint32_t max_mhz = 0;
+        x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
+        out[0] = base_mhz & 0xffffu;
+        out[1] = max_mhz & 0xffffu;
+        out[2] = max_mhz > 0 ? 100u : 0u;
+        out[3] = 0;
     } else if (leaf == 0x80000007) {
         out[3] |= (1u << 8); /* Invariant TSC: Apple Silicon cntvct_el0 is constant-rate */
     }
@@ -753,8 +783,9 @@ static inline void hvdbt_apply_cpuid_overrides(uint32_t leaf, uint32_t out[4])
 static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t out[4])
 {
     CPUState *cs = opaque;
-    cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
-    hvdbt_apply_cpuid_overrides(leaf, out);
+    CPUX86State *env = cpu_env(cs);
+    cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    hvdbt_apply_cpuid_overrides(env, leaf, out);
 }
 
 static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
@@ -771,7 +802,7 @@ static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64
     env->cr[4] = cr4;
     env->xcr0 = xcr0;
     cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
-    hvdbt_apply_cpuid_overrides(leaf, out);
+    hvdbt_apply_cpuid_overrides(env, leaf, out);
 }
 
 static int hvdbt_qos_policy(void)
@@ -1624,7 +1655,7 @@ static void hvdbt_put_state(CPUState *cs)
     }
 
     /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */
-    uint32_t khz = env->user_tsc_khz;
+    uint32_t khz = x86_host_freq_tsc_khz(env->user_tsc_khz);
     uint64_t num = khz > 1000000 ? khz - 1000000 : 0, den = 1000000, g = den;
     for (uint64_t r = num; r; ) { /* gcd: keeps ns * num in range, and 1.2 GHz is exactly floor(ns / 5), as cpu_get_tsc has it */
         uint64_t next = g % r;

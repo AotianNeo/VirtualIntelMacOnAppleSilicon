@@ -20,6 +20,7 @@
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
 #include "cpu.h"
+#include "host_freq.h"
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/cpu-loop.h"
@@ -169,6 +170,12 @@ void helper_wrmsr(CPUX86State *env)
         ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
 
     switch ((uint32_t)env->regs[R_ECX]) {
+    case MSR_IA32_MPERF:
+        x86_host_freq_write_mperf(env_cpu(env)->cpu_index, val);
+        break;
+    case MSR_IA32_APERF:
+        x86_host_freq_write_aperf(env_cpu(env)->cpu_index, val);
+        break;
     case MSR_IA32_SYSENTER_CS:
         env->sysenter_cs = val & 0xffff;
         break;
@@ -484,11 +491,24 @@ void helper_rdmsr(CPUX86State *env)
     case MSR_VM_HSAVE_PA:
         val = env->vm_hsave;
         break;
+    case MSR_IA32_MPERF:
+        val = x86_host_freq_read_mperf(env_cpu(env)->cpu_index);
+        break;
+    case MSR_IA32_APERF:
+        val = x86_host_freq_read_aperf(env_cpu(env)->cpu_index);
+        break;
+    case 0xce: /* MSR_PLATFORM_INFO */
+        val = (env->user_tsc_khz == 0) ? x86_host_freq_read_platform_info() : 0;
+        break;
     case MSR_IA32_PERF_STATUS:
-        /* tsc_increment_by_tick */
-        val = 1000ULL;
-        /* CPU multiplier */
-        val |= (((uint64_t)4ULL) << 40);
+        if (env->user_tsc_khz == 0 && x86_host_freq_max_mhz() > 0) {
+            val = x86_host_freq_read_perf_status(env_cpu(env)->cpu_index);
+        } else {
+            /* tsc_increment_by_tick */
+            val = 1000ULL;
+            /* CPU multiplier */
+            val |= (((uint64_t)4ULL) << 40);
+        }
         break;
 #ifdef TARGET_X86_64
     case MSR_LSTAR:
@@ -627,7 +647,9 @@ void helper_rdmsr(CPUX86State *env)
         val = tcg_hv_active(x86_cpu) ? env->msr_hv_tsc : 0;
         break;
     case HV_X64_MSR_TSC_FREQUENCY:
-        val = tcg_hv_active(x86_cpu) ? (env->user_tsc_khz ? (uint64_t)env->user_tsc_khz * 1000ULL : 1000000000ULL) : 0;
+        val = tcg_hv_active(x86_cpu)
+            ? (uint64_t)x86_host_freq_tsc_khz(env->user_tsc_khz) * 1000ULL
+            : 0;
         break;
     case HV_X64_MSR_APIC_FREQUENCY:
         val = tcg_hv_active(x86_cpu) ? 1000000000ULL : 0;

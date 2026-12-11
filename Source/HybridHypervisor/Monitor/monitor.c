@@ -5998,13 +5998,20 @@ static bool udiv128(u64 hi, u64 lo, u64 d, u64 *q, u64 *r);
 static inline u64 hv_vm_ns_now(void) {
     return (RSR(cntvct_el0) + c->tsc_counter_offset) * 125 / 3 + c->tsc_ns_offset;
 }
+static inline u64 tsc_scale_add(u64 ns, u64 num, u64 den) {
+    if (num == 0)
+        return 0;
+    if (den == 0)
+        den = 1;
+    u64 q = ns / den, r = ns % den;
+    return q * num + (r * num) / den;
+}
 static inline u64 tsc_now(void) {
     u64 ns = hv_vm_ns_now();
-    return ns + ns * c->tsc_num / c->tsc_den + c->tsc_offset;
+    return ns + tsc_scale_add(ns, c->tsc_num, c->tsc_den) + c->tsc_offset;
 }
 static inline u64 hv_tsc_freq_hz(void) {
-    u64 den = c->tsc_den ? c->tsc_den : 1;
-    return 1000000000ULL + (1000000000ULL * c->tsc_num) / den;
+    return 1000000000ULL + tsc_scale_add(1000000000ULL, c->tsc_num, c->tsc_den);
 }
 
 // ---- EL1 direct-mode Hyper-V STIMER0..3 (ZERO BQL, ZERO qemu_main wakeup) ----
@@ -6268,10 +6275,9 @@ static bool hv_setup_ref_tsc_page(u64 val) {
         scale++;
     i64 off = 0;
     if (c->tsc_offset != 0 || c->tsc_num != 0) {
-        u64 den = c->tsc_den ? c->tsc_den : 1;
         u64 now_ns = hv_vm_ns_now();
         u64 cur_ref = now_ns / 100ULL;
-        u64 cur_tsc = now_ns + now_ns * c->tsc_num / den + c->tsc_offset;
+        u64 cur_tsc = now_ns + tsc_scale_add(now_ns, c->tsc_num, c->tsc_den) + c->tsc_offset;
         u64 scaled = (u64)(((__uint128_t)cur_tsc * scale) >> 64);
         off = (i64)(cur_ref - scaled);
     }
@@ -6734,8 +6740,6 @@ static bool msr_is_hv_range(u32 m) {
 static bool msr_is_zero_read(u32 m) {
     switch (m) {
         case 0x17u:  // IA32_PLATFORM_ID
-        case 0xE7u:  // IA32_MPERF
-        case 0xE8u:  // IA32_APERF
         case 0x199u: // IA32_PERF_CTL
         case 0x19Cu: // IA32_THERM_STATUS
         case 0x1A2u: // MSR_TEMPERATURE_TARGET

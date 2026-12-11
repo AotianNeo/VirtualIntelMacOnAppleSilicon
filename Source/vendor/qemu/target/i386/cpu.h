@@ -477,6 +477,8 @@ typedef enum X86Seg {
 
 #define MSR_P6_EVNTSEL0                 0x186
 
+#define MSR_IA32_MPERF                  0xe7
+#define MSR_IA32_APERF                  0xe8
 #define MSR_IA32_PERF_STATUS            0x198
 
 #define MSR_IA32_MISC_ENABLE            0x1a0
@@ -1239,6 +1241,7 @@ uint64_t x86_cpu_get_supported_feature_word(X86CPU *cpu, FeatureWord w);
 #define CPUID_XSAVE_XFD        (1U << 4)
 
 #define CPUID_6_EAX_ARAT       (1U << 2)
+#define CPUID_6_ECX_APERF_MPERF (1U << 0)
 
 /* CPUID[0x80000007].EDX flags: */
 #define CPUID_APM_INVTSC       (1U << 8)
