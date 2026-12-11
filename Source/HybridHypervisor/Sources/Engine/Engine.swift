@@ -196,8 +196,11 @@ public final class Engine {
         try hvCheck("hv_vm_create") {
             if #available(macOS 13.0, *) {
                 let config = hv_vm_config_create()
-                if #available(macOS 26.0, *) {
-                    _ = hv_vm_config_set_ipa_granule(config, HV_IPA_GRANULE_16KB)
+                if #available(macOS 26.0, *),
+                   let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "hv_vm_config_set_ipa_granule") {
+                    typealias SetGranuleFn = @convention(c) (hv_vm_config_t, UInt32) -> hv_return_t
+                    let fn = unsafeBitCast(sym, to: SetGranuleFn.self)
+                    _ = fn(config, 1)  // HV_IPA_GRANULE_16KB
                 }
                 return hv_vm_create(config)
             } else {
@@ -510,14 +513,16 @@ public final class Engine {
         }
         try sys(HV_SYS_REG_MAIR_EL1, 0xFF)
         // 48-bit VA both ways, 4 KB granule, 16-bit ASIDs from TTBR0, 36-bit IPA.
-        let tcr: UInt64 =
-            16 | 16 << 16 | 3 << 12 | 1 << 10 | 1 << 8 | 3 << 28 | 1 << 26 | 1 << 24 | 2 << 30 | 1 << 32 | 1 << 36
+        let tcrLo: UInt64 = 16 | (16 << 16) | (3 << 12) | (1 << 10) | (1 << 8)
+        let tcrHi: UInt64 = (3 << 28) | (1 << 26) | (1 << 24) | (2 << 30) | (1 << 32) | (1 << 36)
+        let tcr: UInt64 = tcrLo | tcrHi
         try sys(HV_SYS_REG_TCR_EL1, tcr)
         try sys(HV_SYS_REG_TTBR0_EL1, bootTTBR)
         try sys(HV_SYS_REG_TTBR1_EL1, bootTTBR)
         try sys(HV_SYS_REG_VBAR_EL1, engine_sym_mon_vectors)
         // MMU, caches, nAA for LSE2, RES1 bits.
-        try sys(HV_SYS_REG_SCTLR_EL1, 0x30D0_0800 | 1 | 1 << 2 | 1 << 12 | 1 << 6)
+        let sctlr: UInt64 = 0x30D0_0800 | 1 | (1 << 2) | (1 << 12) | (1 << 6)
+        try sys(HV_SYS_REG_SCTLR_EL1, sctlr)
         try sys(HV_SYS_REG_CPACR_EL1, 3 << 20)
         let stackTop = kPrivVA + kOffMonCPU + (UInt64(cpuIndex) + 1) * kCtxSlot - 16
         try sys(HV_SYS_REG_SP_EL1, stackTop)
