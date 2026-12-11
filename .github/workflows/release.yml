@@ -55,7 +55,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends \
-            build-essential clang lld llvm cmake meson ninja-build pkg-config \
+            build-essential clang lld llvm ccache cmake meson ninja-build pkg-config \
             python3 python3-pip python3-venv python3-pil librsvg2-bin \
             nasm git curl jq zstd xz-utils \
             zip unzip file patch cpio xorriso glslang-tools nodejs \
@@ -119,6 +119,9 @@ jobs:
       - name: Cross-build HybridEngine, aero-runtime, QEMU, AppKit & package .zip/.dmg
         run: |
           set -euo pipefail
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.cross-build/cross-cache/ccache"
+          export CCACHE_MAXSIZE="2G"
+          mkdir -p "$CCACHE_DIR"
           EXTRA_ARGS=()
           if [ -n "${VIM_XP_VMWARE_TOOLS_ISO:-}" ] && [ -f "${VIM_XP_VMWARE_TOOLS_ISO}" ]; then
             EXTRA_ARGS+=(--xp-vmware-tools-iso "${VIM_XP_VMWARE_TOOLS_ISO}")

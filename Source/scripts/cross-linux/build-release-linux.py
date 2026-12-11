@@ -18,6 +18,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -187,6 +188,9 @@ for a in "$@"; do
   fi
 done
 if [ "$is_compile_only" -eq 1 ]; then
+  if [ -n "${{CCACHE_DIR:-}}" ] && command -v ccache >/dev/null 2>&1; then
+    exec ccache {real_cc} -target {TARGET_TRIPLE} -isysroot "{sdk}" "${{args[@]}}"
+  fi
   exec {real_cc} -target {TARGET_TRIPLE} -isysroot "{sdk}" "${{args[@]}}"
 else
   exec {real_cc} -target {TARGET_TRIPLE} -isysroot "{sdk}" -fuse-ld=lld "${{args[@]}}" "{ovc_a}"
@@ -321,6 +325,147 @@ needs_exe_wrapper = true
     return bin_dir, res_dir, cross_ini
 
 
+def build_monitor_blob(hv: Path, tmp_eng: Path) -> Path:
+    """Build freestanding ARM64 EL1 monitor at exact PRIV_VA segments and emit monitor_blob.c."""
+    mon_dir = tmp_eng / "monitor"
+    mon_dir.mkdir(parents=True, exist_ok=True)
+    vec_src = (hv / "Monitor/vectors.s").read_text(encoding="utf-8")
+    vec_elf = vec_src.replace(
+        ".section __TEXT,__text,regular,pure_instructions",
+        '.section .text,"ax",@progbits',
+    ).replace(
+        ".section __EL0,__stubs,regular,pure_instructions",
+        '.section .el0,"ax",@progbits',
+    )
+    vec_elf = re.sub(r"\b_(mon_[A-Za-z0-9_]+|stub_[A-Za-z0-9_]+)\b", r"\1", vec_elf)
+    vec_s = mon_dir / "vectors_elf.s"
+    vec_s.write_text(vec_elf, encoding="utf-8")
+
+    ld_script = mon_dir / "monitor.ld"
+    ld_script.write_text("""ENTRY(mon_init)
+SECTIONS {
+  . = 0xF00000000000;
+  .text : { *(.text .text.*) *(.rodata .rodata.*) }
+  . = 0xF00000200000;
+  .data : { *(.data .data.*) *(.bss .bss.* COMMON) }
+  . = 0xF00000400000;
+  .el0 : { *(.el0 .el0.*) }
+  /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
+}
+""", encoding="utf-8")
+
+    mon_o = mon_dir / "monitor.o"
+    vec_o = mon_dir / "vectors.o"
+    mon_elf = mon_dir / "monitor.elf"
+    run([
+        "/usr/bin/clang", "-target", "aarch64-none-elf", "-march=armv8.5-a+crc", "-O2",
+        "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-mgeneral-regs-only",
+        "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-ffixed-x18",
+        "-Wall", "-Wextra", "-Wno-unused-function",
+        f"-I{hv / 'Sources/CEngine/include'}",
+        "-c", str(hv / "Monitor/monitor.c"), "-o", str(mon_o),
+    ])
+    run([
+        "/usr/bin/clang", "-target", "aarch64-none-elf", "-march=armv8.5-a+crc",
+        "-c", str(vec_s), "-o", str(vec_o),
+    ])
+    run([
+        "/usr/bin/ld.lld", "-nostdlib", "-static", "-T", str(ld_script),
+        "-o", str(mon_elf), str(vec_o), str(mon_o),
+    ])
+
+    elf_bytes = mon_elf.read_bytes()
+    e_phoff = struct.unpack_from("<Q", elf_bytes, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", elf_bytes, 54)
+    va_names = {
+        0xF00000000000: (b"__TEXT", 5, 5),
+        0xF00000200000: (b"__DATA", 3, 3),
+        0xF00000400000: (b"__EL0", 5, 5),
+    }
+    segs = []
+    for i in range(e_phnum):
+        p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, p_memsz, _align = struct.unpack_from(
+            "<IIQQQQQQ", elf_bytes, e_phoff + i * e_phentsize
+        )
+        if p_type != 1:
+            continue
+        name, maxp, initp = va_names[p_vaddr]
+        data = elf_bytes[p_offset:p_offset + p_filesz]
+        if p_memsz > p_filesz:
+            data += b"\x00" * (p_memsz - p_filesz)
+        segs.append((name, p_vaddr, max(p_memsz, len(data)), data, maxp, initp))
+
+    nm_out = subprocess.check_output(["/usr/bin/llvm-nm", "--defined-only", str(mon_elf)], text=True)
+    syms = []
+    sym_map = {}
+    for line in nm_out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] in ("T", "t", "D", "d", "B", "b", "R", "r"):
+            addr = int(parts[0], 16)
+            sname = parts[2]
+            sym_map[sname] = addr
+            if parts[1] in ("T", "t"):
+                syms.append(("_" + sname, addr))
+
+    for req in ("mon_init", "mon_vectors", "mon_enter_guest"):
+        if req not in sym_map:
+            raise RuntimeError(f"Missing required monitor symbol {req} in monitor.elf")
+
+    ncmds = len(segs) + 1
+    sizeofcmds = len(segs) * 72 + 24
+    file_off = 4096
+    payload = bytearray(file_off)
+    lc_buf = bytearray()
+    for name, vmaddr, vmsize, data, maxp, initp in segs:
+        aligned_off = (file_off + 15) & ~15
+        payload.extend(b"\x00" * (aligned_off - len(payload)))
+        payload.extend(data)
+        lc_buf.extend(struct.pack(
+            "<II16sQQQQIIII",
+            0x19, 72, name.ljust(16, b"\x00"),
+            vmaddr, vmsize, aligned_off, len(data), maxp, initp, 0, 0,
+        ))
+        file_off = len(payload)
+
+    symoff = (len(payload) + 7) & ~7
+    payload.extend(b"\x00" * (symoff - len(payload)))
+    strtab = bytearray(b"\x00")
+    nlist_buf = bytearray()
+    for sname, addr in syms:
+        strx = len(strtab)
+        strtab.extend(sname.encode("utf-8") + b"\x00")
+        nlist_buf.extend(struct.pack("<IBBHQ", strx, 0x0F, 1, 0, addr))
+    payload.extend(nlist_buf)
+    stroff = len(payload)
+    payload.extend(strtab)
+
+    lc_buf.extend(struct.pack("<IIIIII", 0x2, 24, symoff, len(syms), stroff, len(strtab)))
+    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 5, ncmds, sizeofcmds, 1, 0)
+    payload[0:32] = hdr
+    payload[32:32 + len(lc_buf)] = lc_buf
+
+    macho_bytes = bytes(payload)
+    (mon_dir / "monitor.macho").write_bytes(macho_bytes)
+    blob_c = mon_dir / "monitor_blob.c"
+    hex_rows = []
+    for i in range(0, len(macho_bytes), 16):
+        hex_rows.append("  " + ", ".join(f"0x{b:02x}" for b in macho_bytes[i:i + 16]) + ",")
+    blob_c.write_text(
+        '// Generated by build-release-linux.py from Monitor/.\n'
+        '#include "monitor_blob.h"\n'
+        'static const unsigned char blob[] = {\n'
+        + "\n".join(hex_rows) + "\n};\n"
+        'const unsigned char *engine_monitor_macho_ptr(void) { return blob; }\n'
+        'long engine_monitor_macho_size(void) { return sizeof blob; }\n'
+        f'const unsigned long long engine_sym_mon_init = 0x{sym_map["mon_init"]:x}ULL;\n'
+        f'const unsigned long long engine_sym_mon_vectors = 0x{sym_map["mon_vectors"]:x}ULL;\n'
+        f'const unsigned long long engine_sym_mon_enter_guest = 0x{sym_map["mon_enter_guest"]:x}ULL;\n',
+        encoding="utf-8",
+    )
+    print(f"Generated monitor_blob.c ({len(macho_bytes)} bytes Mach-O, mon_init=0x{sym_map['mon_init']:x})", flush=True)
+    return blob_c
+
+
 def build_hybrid_engine(repo: Path, work: Path, sdk: Path, bin_dir: Path, res_dir: Path, jobs: int) -> Path:
     print("=== [Stage 1/4] Cross-compiling HybridEngine (CEngine + Swift Engine -> libEngine.a) ===", flush=True)
     hv = repo / "Source/HybridHypervisor"
@@ -337,11 +482,14 @@ def build_hybrid_engine(repo: Path, work: Path, sdk: Path, bin_dir: Path, res_di
     (tmp_eng / "cengine-mod").mkdir(parents=True)
     shutil.copytree(cengine / "include", eng_pkg / "Sources/CEngine/include")
 
+    monitor_blob_c = build_monitor_blob(hv, tmp_eng)
+
     cc = str(bin_dir / "darwin-clang")
-    c_files = sorted(cengine.rglob("*.c"))
+    c_files = [p for p in sorted(cengine.rglob("*.c")) if p.name != "monitor_blob.c"]
+    c_files.append(monitor_blob_c)
 
     def compile_c(src: Path):
-        rel = str(src.relative_to(cengine)).replace("/", "_")
+        rel = src.name if src == monitor_blob_c else str(src.relative_to(cengine)).replace("/", "_")
         out = tmp_eng / "obj" / f"{rel}.o"
         subprocess.run([
             cc, "-O2", "-march=armv8.5-a+crc",
@@ -848,9 +996,18 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
 
     bin_dir, res_dir, cross_ini = setup_toolchain(work, sdk, brew)
-    eng_pkg = build_hybrid_engine(repo, work, sdk, bin_dir, res_dir, args.jobs)
-    build_aero_runtime(work, brew, bin_dir, cross_ini, aero_dir, args.aero_repo, args.jobs)
-    q_bin, q_img = build_qemu(repo, work, sdk, brew, bin_dir, eng_pkg, args.jobs)
+
+    # Single-machine multi-process pipelining: overlap aero-runtime (git clone + meson + DXVK)
+    # with HybridEngine (single-threaded swiftc) and QEMU (single-threaded configure + ninja)
+    # so idle cores during configure/clone/link tails stay saturated.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        aero_fut = pool.submit(
+            build_aero_runtime, work, brew, bin_dir, cross_ini, aero_dir, args.aero_repo, args.jobs
+        )
+        eng_pkg = build_hybrid_engine(repo, work, sdk, bin_dir, res_dir, args.jobs)
+        q_bin, q_img = build_qemu(repo, work, sdk, brew, bin_dir, eng_pkg, args.jobs)
+        aero_fut.result()
+
     build_appkit_and_package(
         repo, work, bin_dir, brew, q_bin, q_img, aero_dir,
         args.output_app.resolve(), args.dist.resolve(), args.jobs, args.xp_vmware_tools_iso,
