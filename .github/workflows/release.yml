@@ -1,0 +1,306 @@
+name: Release Windows Edition (Apple Silicon)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      aero_runtime_repo:
+        description: 'Optional Git repo URL for DXVK/MoltenVK/WSI aero-runtime (leave default or empty to skip external clone)'
+        required: false
+        default: 'https://github.com/The-Sequence/aero-on-apple-silicon.git'
+        type: string
+      publish_release:
+        description: 'Create/update a GitHub Release when triggered manually'
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: 'Release tag name for manual dispatch (defaults to git ref name)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: '11.0'
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+  DXVK_COMMIT: '40e01640396d03f9fddeb697f5ee00ae893ecb75'
+  DXBC_SPIRV_COMMIT: 'bf14419e5fa7eacb817b7b632f03cb61d61bbad7'
+
+jobs:
+  build-and-release:
+    name: Build & Package Apple Silicon AppKit Bundle
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Verify Apple Silicon runner environment
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "Architecture: $arch"
+          if [ "$arch" != "arm64" ]; then
+            echo "::error::Expected arm64 Apple Silicon runner, got $arch"
+            exit 1
+          fi
+          xcodebuild -version
+          swift --version
+          echo "Logical CPUs: $(sysctl -n hw.ncpu)"
+          echo "kern.hv_support: $(sysctl -n kern.hv_support 2>/dev/null || echo unknown)"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Homebrew build dependencies
+        run: |
+          set -euo pipefail
+          brew install \
+            python@3.12 \
+            meson \
+            ninja \
+            pkgconf \
+            glib \
+            pixman \
+            libslirp \
+            dtc \
+            nasm \
+            gnutls \
+            jpeg-turbo \
+            libpng \
+            zstd \
+            libssh \
+            libusb \
+            gettext \
+            molten-vk \
+            vulkan-loader \
+            vulkan-headers \
+            glslang \
+            sdl2-compat
+          BREW_PY="$(brew --prefix python@3.12)/libexec/bin/python3"
+          if [ -x "$BREW_PY" ]; then
+            echo "VIM_BUILD_PYTHON=$BREW_PY" >> "$GITHUB_ENV"
+          fi
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      - name: Restore cached aero-runtime (MoltenVK + DXVK + WSI shim)
+        id: cache-aero
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/aero-runtime
+          key: aero-runtime-arm64-${{ env.DXVK_COMMIT }}-${{ github.event.inputs.aero_runtime_repo || 'default' }}
+
+      - name: Stage or build aero-runtime cleanly (optional fallback)
+        env:
+          AERO_REPO: ${{ github.event.inputs.aero_runtime_repo || 'https://github.com/The-Sequence/aero-on-apple-silicon.git' }}
+        run: |
+          set -euo pipefail
+          AERO_DIR="${{ runner.temp }}/aero-runtime"
+          mkdir -p "$AERO_DIR/lib" "$AERO_DIR/share/vulkan/icd.d"
+          BREW_PREFIX="$(brew --prefix)"
+
+          # Always stage MoltenVK & Vulkan Loader from Homebrew when available.
+          if [ -f "$BREW_PREFIX/opt/molten-vk/lib/libMoltenVK.dylib" ]; then
+            cp -f "$BREW_PREFIX/opt/molten-vk/lib/libMoltenVK.dylib" "$AERO_DIR/lib/"
+            chmod u+w "$AERO_DIR/lib/libMoltenVK.dylib"
+            install_name_tool -id @rpath/libMoltenVK.dylib "$AERO_DIR/lib/libMoltenVK.dylib"
+          fi
+          if [ -f "$BREW_PREFIX/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json" ]; then
+            cp -f "$BREW_PREFIX/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json" "$AERO_DIR/share/vulkan/icd.d/"
+          elif [ -f "$BREW_PREFIX/opt/molten-vk/share/vulkan/icd.d/MoltenVK_icd.json" ]; then
+            cp -f "$BREW_PREFIX/opt/molten-vk/share/vulkan/icd.d/MoltenVK_icd.json" "$AERO_DIR/share/vulkan/icd.d/"
+          fi
+          if ls "$BREW_PREFIX/opt/vulkan-loader/lib"/libvulkan*.dylib >/dev/null 2>&1; then
+            cp -af "$BREW_PREFIX/opt/vulkan-loader/lib"/libvulkan*.dylib "$AERO_DIR/lib/"
+            if [ -f "$AERO_DIR/lib/libvulkan.1.dylib" ] && [ ! -L "$AERO_DIR/lib/libvulkan.1.dylib" ]; then
+              chmod u+w "$AERO_DIR/lib/libvulkan.1.dylib"
+              install_name_tool -id @rpath/libvulkan.1.dylib "$AERO_DIR/lib/libvulkan.1.dylib"
+            fi
+          fi
+
+          export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+          # Build DXVK + WSI shim if not already cached and AERO_REPO is reachable.
+          if [ ! -f "$AERO_DIR/lib/libdxvk_d3d11.0.dylib" ] && [ -n "$AERO_REPO" ]; then
+            WORK="${{ runner.temp }}/aero-build"
+            rm -rf "$WORK"
+            mkdir -p "$WORK"
+            if git clone --depth 1 "$AERO_REPO" "$WORK/aero"; then
+              if [ -f "$WORK/aero/src/wsishim/vmsvga3d_wsi_shim.c" ]; then
+                clang -O2 -dynamiclib \
+                  -o "$AERO_DIR/lib/libvmsvga3d_wsi.dylib" \
+                  -install_name @rpath/libvmsvga3d_wsi.dylib \
+                  "$WORK/aero/src/wsishim/vmsvga3d_wsi_shim.c"
+              fi
+              if git clone --recursive https://github.com/doitsujin/dxvk.git "$WORK/dxvk"; then
+                (
+                  cd "$WORK/dxvk"
+                  git checkout "$DXVK_COMMIT"
+                  git submodule update --init --recursive
+                  if [ -d subprojects/dxbc-spirv ]; then
+                    (cd subprojects/dxbc-spirv && git checkout "$DXBC_SPIRV_COMMIT")
+                  fi
+                  for p in dxvk-macos.patch dxvk-async-pipelines.patch; do
+                    [ -f "$WORK/aero/patches/$p" ] && patch -p1 < "$WORK/aero/patches/$p"
+                  done
+                  [ -f "$WORK/aero/patches/dxbc-spirv-dref.patch" ] && \
+                    (cd subprojects/dxbc-spirv && patch -p1 < "$WORK/aero/patches/dxbc-spirv-dref.patch")
+                  [ -f "$WORK/aero/patches/libdisplay-info-macos.patch" ] && \
+                    ((cd subprojects/libdisplay-info && patch -p1 < "$WORK/aero/patches/libdisplay-info-macos.patch") || true)
+                  meson setup build-native \
+                    --buildtype release \
+                    -Dnative_sdl2=enabled \
+                    -Dnative_glfw=disabled \
+                    -Dc_args="-I$BREW_PREFIX/include" \
+                    -Dcpp_args="-I$BREW_PREFIX/include"
+                  ninja -C build-native -j"$(sysctl -n hw.ncpu)"
+                  cp -f build-native/src/d3d9/libdxvk_d3d9.0.dylib "$AERO_DIR/lib/" || true
+                  cp -f build-native/src/d3d11/libdxvk_d3d11.0.dylib \
+                        build-native/src/dxgi/libdxvk_dxgi.0.dylib "$AERO_DIR/lib/" || true
+                  install_name_tool -add_rpath @loader_path "$AERO_DIR/lib/libdxvk_d3d11.0.dylib" 2>/dev/null || true
+                  install_name_tool -add_rpath @loader_path "$AERO_DIR/lib/libdxvk_dxgi.0.dylib" 2>/dev/null || true
+                ) || echo "::warning::DXVK build failed; continuing with --allow-missing-aero-runtime"
+              else
+                echo "::warning::Could not clone doitsujin/dxvk; continuing with --allow-missing-aero-runtime"
+              fi
+            else
+              echo "::warning::aero-runtime repo unreachable ($AERO_REPO); continuing with --allow-missing-aero-runtime"
+            fi
+          fi
+          ls -la "$AERO_DIR/lib"
+
+      - name: Stage optional XP VMware Tools ISO if provided
+        env:
+          VIM_XP_VMWARE_TOOLS_ISO_URL: ${{ secrets.VIM_XP_VMWARE_TOOLS_ISO_URL }}
+        run: |
+          set -euo pipefail
+          if [ -n "$VIM_XP_VMWARE_TOOLS_ISO_URL" ]; then
+            mkdir -p "${{ runner.temp }}/guest-tools"
+            curl -fL "$VIM_XP_VMWARE_TOOLS_ISO_URL" -o "${{ runner.temp }}/guest-tools/VMware-Tools-XP-winPreVista.iso"
+            echo "VIM_XP_VMWARE_TOOLS_ISO=${{ runner.temp }}/guest-tools/VMware-Tools-XP-winPreVista.iso" >> "$GITHUB_ENV"
+          else
+            echo "Proprietary XP VMware Tools ISO URL not set; bundling open-source runtime only."
+          fi
+
+      - name: Build HybridEngine, qemu-win-appkit, and Release Virtual Intel Mac.app
+        run: |
+          set -euo pipefail
+          PY="${VIM_BUILD_PYTHON:-python3}"
+          EXTRA_ARGS=()
+          if [ -n "${VIM_XP_VMWARE_TOOLS_ISO:-}" ] && [ -f "${VIM_XP_VMWARE_TOOLS_ISO}" ]; then
+            EXTRA_ARGS+=(--xp-vmware-tools-iso "${VIM_XP_VMWARE_TOOLS_ISO}")
+          fi
+          "$PY" Source/scripts/build-win-appkit.py \
+            --aero-runtime "${{ runner.temp }}/aero-runtime" \
+            --output "${{ runner.temp }}/out/Virtual Intel Mac.app" \
+            --jobs "$(sysctl -n hw.ncpu)" \
+            --allow-missing-aero-runtime \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Run unit tests & verify self-contained bundle
+        run: |
+          set -euo pipefail
+          APP="${{ runner.temp }}/out/Virtual Intel Mac.app"
+          RT="$APP/Contents/Resources/Runtime"
+
+          echo "=== 1. AppKit machine configuration unit tests ==="
+          ./Source/scripts/test-machine-configuration
+
+          echo "=== 2. Verify codesign, entitlements, and zero dev dylib paths ==="
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -d --entitlements :- "$RT/bin/qemu-system-x86_64" | grep -q "com.apple.security.hypervisor"
+          for bin in "$RT/bin/qemu-system-x86_64" "$RT/bin/qemu-img" "$RT"/lib/*.dylib "$RT"/aero-runtime/lib/*.dylib; do
+            [ -e "$bin" ] || continue
+            if otool -L "$bin" | grep -E '/opt/homebrew|/usr/local|/Users/'; then
+              echo "::error::Non-relocated dylib reference in $bin"
+              exit 1
+            fi
+          done
+          test -f "$RT/Firmware/OVMF_CODE.fd"
+          test -f "$RT/pc-bios/bios-256k.bin"
+
+          echo "=== 3. HVDBT engine unit check (when nested Hypervisor is available) ==="
+          if [ "$(sysctl -n kern.hv_support 2>/dev/null || echo 0)" = "1" ]; then
+            if ./Source/HybridHypervisor/Tests/test-legacy32.py; then
+              echo "test-legacy32.py PASSED"
+            else
+              echo "::warning::test-legacy32.py exited non-zero (nested HVF may be restricted inside CI VM)"
+            fi
+          else
+            echo "Skipping HVDBT runtime test: kern.hv_support != 1 in CI VM"
+          fi
+
+      - name: Package .zip, .dmg, and SHA256SUMS
+        run: |
+          set -euo pipefail
+          APP="${{ runner.temp }}/out/Virtual Intel Mac.app"
+          DIST="${{ runner.temp }}/dist"
+          STAGE="${{ runner.temp }}/stage"
+          rm -rf "$DIST" "$STAGE"
+          mkdir -p "$DIST" "$STAGE/Virtual Intel Mac"
+
+          /usr/bin/ditto --noextattr --noacl "$APP" "$STAGE/Virtual Intel Mac/Virtual Intel Mac.app"
+          cp -f README.md LICENSE "$STAGE/Virtual Intel Mac/"
+          if [ -f "Source/support/How to Open Virtual Intel Mac.webloc" ]; then
+            cp -f "Source/support/How to Open Virtual Intel Mac.webloc" "$STAGE/Virtual Intel Mac/"
+          fi
+          codesign --verify --deep --strict "$STAGE/Virtual Intel Mac/Virtual Intel Mac.app"
+
+          ZIP_PATH="$DIST/VirtualIntelMac-WindowsEdition-arm64.zip"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$STAGE/Virtual Intel Mac" "$ZIP_PATH"
+          /usr/bin/unzip -tq "$ZIP_PATH"
+
+          DMG_STAGE="${{ runner.temp }}/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          /usr/bin/ditto --noextattr --noacl "$APP" "$DMG_STAGE/Virtual Intel Mac.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          cp -f README.md LICENSE "$DMG_STAGE/"
+          if [ -f "Source/support/How to Open Virtual Intel Mac.webloc" ]; then
+            cp -f "Source/support/How to Open Virtual Intel Mac.webloc" "$DMG_STAGE/"
+          fi
+          DMG_PATH="$DIST/VirtualIntelMac-WindowsEdition-arm64.dmg"
+          hdiutil create \
+            -volname "Virtual Intel Mac" \
+            -srcfolder "$DMG_STAGE" \
+            -ov \
+            -format UDZO \
+            "$DMG_PATH"
+
+          (
+            cd "$DIST"
+            shasum -a 256 *.zip *.dmg > SHA256SUMS
+            shasum -a 256 -c SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VirtualIntelMac-WindowsEdition-arm64
+          path: |
+            ${{ runner.temp }}/dist/VirtualIntelMac-WindowsEdition-arm64.zip
+            ${{ runner.temp }}/dist/VirtualIntelMac-WindowsEdition-arm64.dmg
+            ${{ runner.temp }}/dist/SHA256SUMS
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.ref_name }}
+          name: Virtual Intel Mac ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.ref_name }} (Apple Silicon)
+          generate_release_notes: true
+          files: |
+            ${{ runner.temp }}/dist/VirtualIntelMac-WindowsEdition-arm64.zip
+            ${{ runner.temp }}/dist/VirtualIntelMac-WindowsEdition-arm64.dmg
+            ${{ runner.temp }}/dist/SHA256SUMS

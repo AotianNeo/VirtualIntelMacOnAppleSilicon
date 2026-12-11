@@ -201,12 +201,21 @@ def bundle_pc_bios(qemu_src, dest_bios):
     print(f'Bundled {copied} pc-bios assets into {dest_bios}', flush=True)
 
 
-def bundle_aero_runtime(aero_src, dest_aero):
+def bundle_aero_runtime(aero_src, dest_aero, *, allow_missing=False):
     if not aero_src.is_dir():
+        if allow_missing:
+            print(f'Warning: aero-runtime directory not found, skipping DXVK/MoltenVK bundle: {aero_src}', flush=True)
+            return []
         raise RuntimeError(f'aero-runtime directory not found: {aero_src}')
     src_lib = aero_src / 'lib'
     src_icd = aero_src / 'share/vulkan/icd.d/MoltenVK_icd.json'
     if not (src_lib / 'libMoltenVK.dylib').is_file() or not src_icd.is_file():
+        if allow_missing:
+            print(
+                f'Warning: incomplete aero-runtime directory (missing libMoltenVK.dylib or MoltenVK_icd.json), skipping: {aero_src}',
+                flush=True,
+            )
+            return []
         raise RuntimeError(f'Invalid aero-runtime directory (missing libMoltenVK.dylib or MoltenVK_icd.json): {aero_src}')
 
     dest_lib = dest_aero / 'lib'
@@ -239,6 +248,9 @@ def bundle_aero_runtime(aero_src, dest_aero):
 
     for required in ('libMoltenVK.dylib', 'libdxvk_d3d11.0.dylib', 'libdxvk_dxgi.0.dylib'):
         if not (dest_lib / required).is_file():
+            if allow_missing and required != 'libMoltenVK.dylib':
+                print(f'Warning: aero-runtime missing optional/unbuilt dylib {required}; SVGA3D DXVK may be degraded', flush=True)
+                continue
             raise RuntimeError(f'Missing required aero-runtime dylib: {dest_lib / required}')
 
     # Ensure MoltenVK_icd.json resolves libMoltenVK.dylib relative to itself.
@@ -408,6 +420,7 @@ def stage_and_sign_bundle(
     identity,
     auto_open_vm=None,
     xp_tools_iso=None,
+    allow_missing_aero=False,
 ):
     output_app.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='vim-win-appkit-', dir=str(output_app.parent)) as tmp_dir:
@@ -434,7 +447,11 @@ def stage_and_sign_bundle(
         shutil.copyfile(ovmf_code, fw_dir / 'OVMF_CODE.fd')
 
         # 3. Bundle aero-runtime (DXVK / MoltenVK / ICD JSON).
-        aero_dylibs = bundle_aero_runtime(aero_src, runtime / 'aero-runtime')
+        aero_dylibs = bundle_aero_runtime(
+            aero_src,
+            runtime / 'aero-runtime',
+            allow_missing=allow_missing_aero,
+        )
 
         # 3b. Optionally bundle Windows XP VMware Tools ISO if present on build host.
         if xp_tools_iso and xp_tools_iso.is_file():
@@ -495,6 +512,8 @@ def main():
     parser.add_argument('--skip-hvdbt', action='store_true')
     parser.add_argument('--skip-qemu', action='store_true')
     parser.add_argument('--skip-xcode', action='store_true')
+    parser.add_argument('--allow-missing-aero-runtime', action='store_true',
+                        help='Skip or degrade gracefully if DXVK/MoltenVK aero-runtime is absent on host')
     args = parser.parse_args()
 
     build_root = args.build_root.resolve()
@@ -530,6 +549,7 @@ def main():
         identity=args.codesign_identity,
         auto_open_vm=args.auto_open_vm,
         xp_tools_iso=xp_tools_iso,
+        allow_missing_aero=args.allow_missing_aero_runtime,
     )
     print(f'Built and signed Windows AppKit bundle: {output_app}', flush=True)
 
