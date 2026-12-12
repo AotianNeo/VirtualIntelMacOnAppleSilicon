@@ -2,6 +2,8 @@ name: Release Windows Edition (Apple Silicon via Linux Cross-Build)
 
 on:
   push:
+    branches:
+      - '**'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -27,7 +29,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   DXVK_COMMIT: '40e01640396d03f9fddeb697f5ee00ae893ecb75'
