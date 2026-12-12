@@ -15833,9 +15833,15 @@ vmsvga3d_d3d10_present_bridge_d3d9_source_live(
             goto out;
         }
         rows = image->plane_size / image->pitch;
-        if (rows == 0 || !vmsvga3d_dxvk_surface_readback_level(
-                             s->dxvk, surface->dxvk_surface, subresource,
-                             image->data, image->pitch, rows)) {
+        if (rows == 0) {
+            goto out;
+        }
+        if (!((surface->format == SVGA3D_NV12 || surface->format == SVGA3D_YV12 ||
+               surface->format == SVGA3D_YUY2 || surface->format == SVGA3D_UYVY) &&
+              (surface->surface_flags & SVGA3D_SURFACE_HINT_RENDERTARGET) == 0) &&
+            !vmsvga3d_dxvk_surface_readback_level(
+                s->dxvk, surface->dxvk_surface, subresource,
+                image->data, image->pitch, rows)) {
             goto out;
         }
         upload_bytes += image->data_size;
@@ -16032,10 +16038,18 @@ static bool vmsvga3d_d3d10_present_d3d9_cpu_shadow_live(
     }
 
     rows = destination_image->plane_size / destination_image->pitch;
-    if (rows == 0 || !vmsvga3d_dxvk_surface_readback_level(
-                         s->dxvk, source->dxvk_surface,
-                         command->srcSubResource, destination_image->data,
-                         destination_image->pitch, rows)) {
+    if ((source->format == SVGA3D_NV12 || source->format == SVGA3D_YV12 ||
+         source->format == SVGA3D_YUY2 || source->format == SVGA3D_UYVY) &&
+        (source->surface_flags & SVGA3D_SURFACE_HINT_RENDERTARGET) == 0 &&
+        source_image->data != NULL &&
+        source_image->data_size == destination_image->data_size) {
+        memcpy(destination_image->data, source_image->data,
+               destination_image->data_size);
+    } else if (rows == 0 || !vmsvga3d_dxvk_surface_readback_level(
+                                s->dxvk, source->dxvk_surface,
+                                command->srcSubResource,
+                                destination_image->data,
+                                destination_image->pitch, rows)) {
         VMVGA_TRACE_LOCAL(
             VMVGA_TRACE_3D,
             "PRESENTBLT fast=d3d9-cpu-shadow src=%u/%u dst=%u/%u "

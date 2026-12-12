@@ -2462,6 +2462,18 @@ VMSVGA3DD3D9AccelResult vmsvga3d_d3d9_runtime_readback_surface_image(
                           : VMSVGA3D_D3D9_ACCEL_FAILED;
     }
 
+    /* Planar/packed YUV surfaces (NV12/YV12/YUY2/UYVY) are uploaded one-way
+     * through DXVK D3D9's format converter and are never D3D9 render targets.
+     * Calling LockRect(READONLY) on them logs "Reading back ... is not
+     * supported" and submits a broken copy that crashes MoltenVK's
+     * MVKCmdBufferImageCopy::encode with a NULL dereference at +0x20.
+     * Every guest write already resides in the canonical CPU shadow image. */
+    if ((surface->format == SVGA3D_NV12 || surface->format == SVGA3D_YV12 ||
+         surface->format == SVGA3D_YUY2 || surface->format == SVGA3D_UYVY) &&
+        (surface->surface_flags & SVGA3D_SURFACE_HINT_RENDERTARGET) == 0) {
+        return VMSVGA3D_D3D9_ACCEL_COMPLETE;
+    }
+
     if (!vmsvga3d_dxvk_readback_image(s->dxvk, surface->dxvk_surface, level,
                                       image)) {
         return VMSVGA3D_D3D9_ACCEL_FAILED;

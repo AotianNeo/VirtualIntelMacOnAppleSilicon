@@ -14248,6 +14248,10 @@ bool vmsvga3d_dxvk_surface_readback_level(
     if (!vmsvga3d_dxvk_ready(dxvk) || surface == NULL || !surface->d3d9_resident ||
         surface->d3d9_resource == NULL || data == NULL || row_bytes == 0 ||
         rows == 0 ||
+        surface->d3d9_format == VMSVGA3D_D3D9_MAKE_FOURCC('N', 'V', '1', '2') ||
+        surface->d3d9_format == VMSVGA3D_D3D9_MAKE_FOURCC('Y', 'V', '1', '2') ||
+        surface->d3d9_format == VMSVGA3D_D3D9_MAKE_FOURCC('Y', 'U', 'Y', '2') ||
+        surface->d3d9_format == VMSVGA3D_D3D9_MAKE_FOURCC('U', 'Y', 'V', 'Y') ||
         !vmsvga3d_dxvk_surface_level_acquire(surface, false, level,
                                              &source_surface)) {
         goto out;
