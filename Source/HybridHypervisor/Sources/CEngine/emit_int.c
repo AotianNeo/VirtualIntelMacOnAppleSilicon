@@ -418,6 +418,12 @@ static void alu_flags(int alu, int sz, int live, int a, int b, int r) {
             if (alu == ALU_AND || alu == ALU_TEST) {
                 lsl_imm(0, S5, a, k);
                 logic_sh(0, 3, 0, XZR, S5, b, 0, k);
+            } else if (!(live & (F_C | F_V))) {
+                // FEAT_FlagM2 SETF8/SETF16: 1-instruction N/Z when C and V are dead (avoids LSL+TST and S5 clobber).
+                if (sz == 1)
+                    setf8(r);
+                else
+                    setf16(r);
             } else {
                 lsl_imm(0, S5, r, k);
                 logic_reg(0, 3, 0, XZR, S5, S5);
@@ -2014,16 +2020,23 @@ static void emit_bitscan(const Insn *in, int live) {
 // ---- strings ----
 static void emit_string(const Insn *in) {
     int sz = in->sz, sub = in->sub, ls = log2sz(sz);
-    if ((in->addr32 && !tr_compat) || in->addr16 || in->seg) {
+    if (in->addr16 || in->seg) {
         emit_stop(in->rip, "string instruction with an address-size or segment override");
         return;
     }
-    int sf = !tr_compat;
+    bool addr32_64 = (!tr_compat && in->addr32);
+    int cnt_sf = (!tr_compat && !in->addr32) ? 1 : 0;
+    int sf = cnt_sf;
     u32 *start = tr_cc;
     u32 *skip = 0;
-    if (in->rep && !tr_no_bulk_rep && (sub == 0 || sub == 2)) {
+    if (in->rep && !tr_no_bulk_rep && (sub == 0 || sub == 2) && !addr32_64) {
         // Bulk first: a stub moves whole 32-byte chunks with exact registers between them. The plain loop below does what is left.
-        add_imm(1, 1, 0, S0, 1, (u32)(32 / sz)); // less than a chunk skips the stub cleanly
+        if (!cnt_sf) {
+            mov_reg(0, S0, 1); // zero-extend ECX before 64-bit threshold compare
+            add_imm(1, 1, 0, S0, S0, (u32)(32 / sz));
+        } else {
+            add_imm(1, 1, 0, S0, 1, (u32)(32 / sz)); // less than a chunk skips the stub cleanly
+        }
         u32 *shorter = tr_cc;
         tbz(1, S0, 63, 0);
         u32 *wraps[2] = {0, 0};
@@ -2061,13 +2074,21 @@ static void emit_string(const Insn *in) {
     }
     if (in->rep) {
         skip = tr_cc;
-        cbz(0, 1, 1, 0);
+        cbz(0, cnt_sf, 1, 0);
     }
     E(0xF9400000u | (u32)(offsetof(EngineCtx, df) / 8) << 10 | CTX << 5 | S4);
     if (ls)
         lsl_imm(1, S4, S4, ls);
     u32 *element = tr_cc;
-    Addr rsi = {.base = 6}, rdi = {.base = 7};
+    Addr rsi = {.base = addr32_64 ? S3 : 6};
+    Addr rdi = {.base = addr32_64 ? AD : 7};
+    if (addr32_64) {
+        tr_ad_page = ~0ULL;
+        if (sub == 0 || sub == 1 || sub == 3)
+            mov_reg(0, S3, 6); // zero-extend ESI into scratch without mutating RSI before memop
+        if (sub == 0 || sub == 1 || sub == 2 || sub == 4)
+            mov_reg(0, AD, 7); // zero-extend EDI into scratch without mutating RDI before memop
+    }
     switch (sub) {
         case 0: // movs
             ldst(1, sz, S2, rsi);
@@ -2100,14 +2121,14 @@ static void emit_string(const Insn *in) {
             break;
     }
     if (in->rep) {
-        add_imm(1, 1, 0, 1, 1, 1);
+        add_imm(cnt_sf, 1, 0, 1, 1, 1);
         if (sub == 1 || sub == 4) {
             b_cond(in->rep == 0xF3 ? 0 : 1, (int)(start - tr_cc));
         } else {
             // Stay in element loop up to 16 elements; return to start every 16 for IRQ boundary.
             ubfx(0, S0, 1, 0, 4);
             cbz(1, 0, S0, (int)(element - tr_cc));
-            cbz(1, 1, 1, (int)(start - tr_cc));
+            cbz(1, cnt_sf, 1, (int)(start - tr_cc));
         }
         *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
     }

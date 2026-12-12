@@ -240,14 +240,19 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 in->disp = *(i32 *)p;
                 p += 4;
             }
-        } else if (!tr_compat && opc >= 0xA0 && opc <= 0xA3 && !in->seg && !in->addr32) { // moffs: JavaScript's baseline code stores to fixed addresses this way
+        } else if (!tr_compat && opc >= 0xA0 && opc <= 0xA3) { // moffs64 (or moffs32 with 0x67), with optional FS:/GS: (e.g. Windows gs:[0x30] TEB/KPCR)
             w = (opc & 1) ? sz : 1;
             in->op = OP_MOV;
             in->memop = true;
             in->no_base = in->no_index = true;
             in->to_reg = opc < 0xA2;
-            in->disp = *(i64 *)p;
-            p += 8;
+            if (in->addr32) {
+                in->disp = (i64)(u64)(*(u32 *)p);
+                p += 4;
+            } else {
+                in->disp = *(i64 *)p;
+                p += 8;
+            }
         } else if (tr_compat && (opc == 0x9A || opc == 0xEA)) {
             in->op = OP_FAR;
             in->sub = opc == 0x9A ? 1 : 2;
@@ -1006,6 +1011,34 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
         }
     }
     (void)avail;
+    if (in->lock && in->op != OP_BAD && in->op != OP_UD) {
+        // Intel SDM Vol. 2A: LOCK (0xF0) is legal only on RMW memory-destination forms of
+        // ADD/ADC/AND/XOR/OR/SBB/SUB, INC/DEC, NEG/NOT, BTS/BTR/BTC, XCHG, XADD, CMPXCHG, CMPXCHG8B/16B.
+        bool lock_ok = false;
+        if (!in->rm_reg) {
+            switch (in->op) {
+                case OP_ALU:
+                    lock_ok = !in->to_reg && in->sub != ALU_CMP && in->sub != ALU_TEST;
+                    break;
+                case OP_INCDEC:
+                case OP_NOT:
+                case OP_NEG:
+                case OP_XCHG:
+                case OP_XADD:
+                case OP_CMPXCHG:
+                case OP_CMPXCHG8B:
+                    lock_ok = true;
+                    break;
+                case OP_BT:
+                    lock_ok = (in->sub != 0);
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (!lock_ok)
+            BADUD("illegal LOCK prefix");
+    }
     if (in->op == OP_JCC && in->cc >= 16)
         set_bad(in, "bad condition");
     if (tr_compat && p66 && (in->op == OP_JCC || in->op == OP_JMP || in->op == OP_CALL || in->op == OP_JRCXZ || in->op == OP_JMPI || in->op == OP_CALLI || in->op == OP_RET))
@@ -1886,6 +1919,7 @@ static bool x86_insn_natively_supported(const Insn *in, bool compat) {
         case OP_HLT:
             return false;
         case OP_STRING:
+            return !(in->addr16 || in->seg);
         case OP_XLAT:
             return !((in->addr32 && !compat) || in->addr16 || in->seg);
         case OP_LEAVE:

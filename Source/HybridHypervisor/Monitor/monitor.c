@@ -63,6 +63,7 @@ typedef struct {
 
 typedef struct {
     bool mon_resync, walk_any_tables, evicting, event_delivered, code_cache_reset, t2_synced;
+    u64 trap_pc;
     u32 zap_why, deliver_depth;
     u64 pt_step_slot, *pt_step_pte, pt_step_va;
     u64 note_wait_cr3, note_wait_status;
@@ -649,6 +650,8 @@ static RmapNode *const rmap2m_nodes = (RmapNode *)PRIV(RMAP2M_NODES_OFF);
 static u8 *const page_info = (u8 *)PRIV(OFF_PAGEINFO);
 static u8 *const smc_max_chunk = (u8 *)PRIV(OFF_SMC_MAX);
 static u8 *const smc_hits = (u8 *)PRIV(OFF_SMC_HITS);
+static u32 *const note_ring_buf = (u32 *)PRIV(OFF_NOTE_RING);
+static u64 *const note_summary_buf = (u64 *)PRIV(OFF_NOTE_SUMMARY);
 static u32 pool_next __attribute__((aligned(64))), pool_free_head, pool_free_count, rmap_next = 1, rmap_free, rmap_free_count;
 static u32 rmap2m_next = 1, rmap2m_free, rmap2m_free_count;
 static u64 hole_entry_priv, hole_entry_ram; // root-level descriptors for the private slots
@@ -1497,7 +1500,7 @@ static inline bool in_t2_code_region(u64 pc) {
 static bool t2_sync_on_trap(void) {
     if (me->t2_synced)
         return false;
-    u64 pc = c->elr;
+    u64 pc = me->trap_pc;
     u64 cc = PRIV_VA + OFF_CC;
     if (pc < cc || pc >= PRIV_VA + OFF_CC2 + CC_SIZE)
         return false;
@@ -1591,7 +1594,8 @@ static bool t2_sync_on_trap(void) {
         // Flush dirty promoted stack slots FIRST (while c->x[phys] still holds live slot values).
         u32 access = c->cpl == 3 ? 4U : 0U;
         bool compat_meta = (tm->flags & T2_META_FLAG_COMPAT32) != 0U;
-        u32 max_slots = compat_meta ? T2_MAX_STK_SLOTS_32 : T2_MAX_STK_SLOTS;
+        bool wide_stk = compat_meta || ((tm->flags & T2_META_FLAG_BORROW_GPR) != 0U);
+        u32 max_slots = wide_stk ? T2_MAX_STK_SLOTS_32 : T2_MAX_STK_SLOTS;
         u64 base_va = c->x[tm->stk_base];
         for (u32 k = 0; k < tm->stk_cnt && k < max_slots; k++) {
             if (!(tm->stk_dirty_mask & (1U << k)))
@@ -1600,7 +1604,7 @@ static bool t2_sync_on_trap(void) {
             u32 sz = (tm->stk_sz_mask & (1U << k)) ? 8U : 4U;
             if (phys < 31U) {
                 u64 val = c->x[phys];
-                i64 disp = compat_meta ? (i64)tm->stk_disp.d16[k] : tm->stk_disp.d64[k];
+                i64 disp = wide_stk ? (i64)tm->stk_disp.d16[k] : tm->stk_disp.d64[k];
                 u64 ea = base_va + (u64)disp;
                 if (compat_meta)
                     ea = (u32)ea;
@@ -4938,6 +4942,7 @@ static void handle_data_abort(bool lower) {
         u64 cur_start = cur_b ? (PRIV_VA + OFF_CC + (u64)cur_b->arm_off * 4ULL) : 0ULL;
         u64 cur_end = cur_b ? (cur_start + (u64)cur_b->arm_words * 4ULL) : 0ULL;
         if (!me->wrap_single_arm || !cur_b || c->elr < cur_start || c->elr >= cur_end || cur_start != me->wrap_single_arm) {
+            t2_sync_on_trap();
             event_delivered = false;
             code_cache_reset = false;
             u64 single_arm = translate_here(here, 0, 0, true);
@@ -5982,7 +5987,9 @@ static void irq_deliver_now(u64 rip, u32 apic_vector) {
 
 // Frames written behind the monitor's back. Same treatment as a store that traps, except that nothing has to be re-run.
 static void note_apply(u32 fr) {
-    u8 pi = __atomic_fetch_and(&page_info[fr], (u8)~PI_NOTE, __ATOMIC_ACQ_REL);
+    u8 pi = __atomic_fetch_and(&page_info[fr], (u8)~PI_NOTE, __ATOMIC_SEQ_CST);
+    if (!(pi & PI_NOTE))
+        return;
     if (pi & PI_CODE) {
         c->req_a[0] = (u64)fr << 12;
         c->req_a[1] = KILL_NOTE;
@@ -6000,36 +6007,60 @@ static void note_apply(u32 fr) {
     }
 }
 
-// One ring for the VM, in the first context, and any vCPU may drain it. A note is only looked at on the way out of the monitor, and what reaches the monitor first is not
-// a guest that has acted on the write: that takes an interrupt or a serialising instruction, which come through here.
+// One ring for the VM, in PRIV(OFF_NOTE_RING) with hierarchical summary bitmap in PRIV(OFF_NOTE_SUMMARY), and any vCPU may drain it.
+// Never blind-assigns note_tail = note_head; overflow rescans only set summary words in a do-while loop until note_overflow stays 0.
+static void notes_drain_ring_locked(void) {
+    u32 head = __atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE);
+    u32 tail = __atomic_load_n(&c0->note_tail, __ATOMIC_RELAXED);
+    while (tail != head) {
+        u32 v = __atomic_load_n(&note_ring_buf[tail & NOTE_RING_MASK], __ATOMIC_ACQUIRE);
+        if (!v)
+            break; // producer reserved slot, not stored yet: its kick comes after the store
+        __atomic_store_n(&note_ring_buf[tail & NOTE_RING_MASK], 0, __ATOMIC_RELEASE);
+        tail++;
+        __atomic_store_n(&c0->note_tail, tail, __ATOMIC_RELEASE);
+        note_apply(v - 1U);
+    }
+}
+
 static void notes_drain(void) {
     if (__atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE) == __atomic_load_n(&c0->note_tail, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE))
         return;
     u64 observed_at = c->profile_mmu_observations ? RSR(cntvct_el0) : 0;
     mon_lock();
-    // Overflow: rescan. The write came before the note, so a producer still storing its slot is covered, and its note, seen later, costs nothing.
+    notes_drain_ring_locked();
     if (__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE)) {
-        u64 before_code=c->stat_note_code, before_tables=c->stat_note_pt;
-        if(observed_at)c->note_rescans.active_start_ticks=observed_at+c->tsc_counter_offset;
-        __atomic_store_n(&c0->note_overflow, 0, __ATOMIC_RELEASE);
-        for (u32 fr = 0; fr < c->ram_size >> 12; fr++)
-            if (__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & PI_NOTE)
-                note_apply(fr);
-        __atomic_store_n(&c0->note_tail, __atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+        u64 before_code = c->stat_note_code, before_tables = c->stat_note_pt;
+        if (observed_at) c->note_rescans.active_start_ticks = observed_at + c->tsc_counter_offset;
+        u32 max_fr = (u32)(c->ram_size >> 12);
+        u32 max_words = (max_fr + (1U << (NOTE_SUMMARY_SHIFT + 6U)) - 1U) >> (NOTE_SUMMARY_SHIFT + 6U);
+        if (max_words > NOTE_SUMMARY_WORDS)
+            max_words = NOTE_SUMMARY_WORDS;
+        do {
+            __atomic_store_n(&c0->note_overflow, 0, __ATOMIC_SEQ_CST);
+            for (u32 w = 0; w < max_words; w++) {
+                u64 bits = __atomic_exchange_n(&note_summary_buf[w], 0ULL, __ATOMIC_SEQ_CST);
+                while (bits) {
+                    u32 b = (u32)__builtin_ctzll(bits);
+                    bits &= bits - 1ULL;
+                    u32 base_fr = ((w << 6) | b) << NOTE_SUMMARY_SHIFT;
+                    u32 end_fr = base_fr + (1U << NOTE_SUMMARY_SHIFT);
+                    if (end_fr > max_fr)
+                        end_fr = max_fr;
+                    for (u32 fr = base_fr; fr < end_fr; fr++) {
+                        if (__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & PI_NOTE)
+                            note_apply(fr);
+                    }
+                }
+            }
+            notes_drain_ring_locked();
+        } while (__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE));
         mon_unlock();
-        if(observed_at)engine_note_rescan_record(&c->note_rescans,
-            observed_at+c->tsc_counter_offset,RSR(cntvct_el0)-observed_at,
-            c->stat_note_code-before_code,c->stat_note_pt-before_tables);
+        if (observed_at) engine_note_rescan_record(&c->note_rescans,
+            observed_at + c->tsc_counter_offset, RSR(cntvct_el0) - observed_at,
+            c->stat_note_code - before_code, c->stat_note_pt - before_tables);
         return;
-    }
-    u32 head = __atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE);
-    while (c0->note_tail != head) {
-        u32 v = __atomic_exchange_n(&c0->note_ring[c0->note_tail % 256], 0, __ATOMIC_ACQ_REL);
-        if (!v)
-            break; // reserved, not stored yet: its kick comes after the store
-        note_apply(v - 1);
-        __atomic_store_n(&c0->note_tail, c0->note_tail + 1, __ATOMIC_RELEASE);
     }
     mon_unlock();
 }
@@ -8660,6 +8691,7 @@ void mon_sync(void) {
     u64 prof_hvc0 = c->profile_el1_ticks ? me->hvc_ticks_local : 0;
     me->t2_synced = false;
     u32 ec = (u32)(c->esr >> 26);
+    me->trap_pc = (ec == 0x15U) ? (c->elr - 4ULL) : c->elr;
     u32 n = (u32)c->esr & 0xffff;
     if (ec == 0 && retry_unknown_code_fetch()) {
         if (c->profile_el1_ticks) {
@@ -9558,6 +9590,7 @@ void mon_sync(void) {
                         x86_ud();
                         break;
                     }
+                    t2_sync_on_trap();
                     memset(c->ymm_hi, 0, 256);
                     mon_ymm_zero();
                     c->avx_active = 1;
@@ -9645,6 +9678,7 @@ void mon_irq(void) {
     u64 prof_t0 = c->profile_el1_ticks ? RSR(cntvct_el0) : 0;
     u64 prof_hvc0 = c->profile_el1_ticks ? me->hvc_ticks_local : 0;
     me->t2_synced = false;
+    me->trap_pc = c->elr;
     if (me->smc_held)
         __atomic_store_n(&me->smc_held, 0, __ATOMIC_RELEASE);
     // Lockless 4-instruction Tier-2 hot-loop PC sample (zero EL0 instrumentation, zero false sharing).
@@ -9672,6 +9706,7 @@ void mon_irq(void) {
 
 void mon_fiq(void) {
     me->t2_synced = false;
+    me->trap_pc = c->elr;
     stop(STOP_MONITOR_FAULT, 0, 0, 0, c->elr);
 }
 

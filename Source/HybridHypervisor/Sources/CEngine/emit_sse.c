@@ -262,6 +262,27 @@ static void fp_arith(const Insn *in, FpOp op) {
     }
 }
 
+// x86 MIN/MAX returns src2 on NaN or signed zeros (dst < src ? dst : src, or dst > src ? dst : src).
+// On M2+ (FEAT_AFP / FPCR.AH=1), ARM64 FMIN/FMAX matches x86 directly; on M1 (!tr_fpcr_merges_scalar), use FCMGT + BSL.
+static void fp_minmax(const Insn *in, bool is_max) {
+    if (tr_fpcr_merges_scalar) {
+        fp_arith(in, is_max ? fp_max : fp_min);
+        return;
+    }
+    int kind = in->pfx == 0xF3 ? 2 : in->pfx == 0xF2 ? 3 : 4;
+    int s = src_op(in, kind, true);
+    int d = in->reg;
+    bool isd = kind == 3 || (kind == 4 && in->pfx == 0x66);
+    u32 fsz = isd ? 1u << 22 : 0;
+    u32 gt = (kind == 4 ? 0x6EA0E400u : 0x7EA0E400u) | fsz;
+    RRR(gt, V_S1, is_max ? d : s, is_max ? s : d);
+    RRR(0x6E601C00u, V_S1, d, s); // bsl v25.16b, v_d.16b, v_s.16b
+    if (kind == 4)
+        RRR(0x4EA01C00u, d, V_S1, V_S1); // mov v_d.16b, v25.16b
+    else
+        ins_elem(d, 0, V_S1, 0, 1 << kind);
+}
+
 // x86 cmpps predicates (hardware masks imm8 to 3 bits for legacy SSE).
 static void emit_cmp_pred(const Insn *in) {
     int kind = in->pfx == 0xF3 ? 2 : in->pfx == 0xF2 ? 3 : 4;
@@ -1719,19 +1740,8 @@ static void emit_sse_core(const Insn *in, int live) {
             }
             bool x = in->sz == 8, isd = pfx == 0xF2;
             int s = src_op(in, isd ? 3 : 2, false);
-            if (!tr_precise_flags) {
-                // Avoid ARMv8.5 FRINT32Z/FRINT32X (which incurs a heavy trap/slowpath under HVF):
-                // CVTT* truncates directly via FCVTZS; CVT* rounds per FPCR.RMode via FRINTI then FCVTZS.
-                if (opc == 0x2C) {
-                    RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), d, s);
-                } else {
-                    if (tr_fpcr_merges_scalar)
-                        E(0x6F00E400u | V_S0); // movi v24, #0 breaks FPCR.NEP dependency chain
-                    RR((isd ? 0x1E67C000u : 0x1E27C000u), V_S0, s); // frinti
-                    RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), d, V_S0);
-                }
-                break;
-            }
+            // Always use ARMv8.5 FEAT_FRINTTS (FRINT32Z/X, FRINT64Z/X) + FCVTZS so out-of-range and NaN
+            // always return exact x86 Integer Indefinite (0x80000000 / 0x8000000000000000) even under FAST_FLAGS.
             u32 frint = (opc == 0x2C ? (x ? 0x1E294000u : 0x1E284000u) : (x ? 0x1E29C000u : 0x1E28C000u)) | (isd ? 1u << 22 : 0);
             if (tr_fpcr_merges_scalar)
                 E(0x6F00E400u | V_S0);
@@ -1884,16 +1894,9 @@ static void emit_sse_core(const Insn *in, int live) {
             int s = src_op(in, 4, true);
             if (pfx == 0)
                 RR(0x4E21D800u, d, s);
-            else if (!tr_precise_flags) {
-                if (pfx == 0xF3) {
-                    RR(0x4EA1B800u, d, s); // fcvtzs .4s
-                } else {
-                    RR(0x6EA19800u, V_S0, s); // frinti .4s
-                    RR(0x4EA1B800u, d, V_S0); // fcvtzs .4s
-                }
-            } else {
+            else {
                 RR(pfx == 0x66 ? 0x6E21E800u : 0x4E21E800u, V_S0, s); // frint32x, frint32z
-                RR(0x4EA1B800u, d, V_S0); // fcvtzs
+                RR(0x4EA1B800u, d, V_S0); // fcvtzs .4s
             }
             break;
         }
@@ -1901,13 +1904,13 @@ static void emit_sse_core(const Insn *in, int live) {
             fp_arith(in, fp_sub);
             break;
         case 0x5D:
-            fp_arith(in, fp_min);
+            fp_minmax(in, false);
             break;
         case 0x5E:
             fp_arith(in, fp_div);
             break;
         case 0x5F:
-            fp_arith(in, fp_max);
+            fp_minmax(in, true);
             break;
         case 0x7C: // haddpd, haddps
         case 0x7D: { // hsubpd, hsubps
@@ -2158,19 +2161,9 @@ static void emit_sse_core(const Insn *in, int live) {
                 RR(0x4E61D800u, d, V_S0);
             } else if (pfx == 0x66 || pfx == 0xF2) {
                 int s = src_op(in, 4, true);
-                if (!tr_precise_flags) {
-                    if (pfx == 0x66) {
-                        RR(0x4EE1B800u, V_S0, s); // fcvtzs .2d
-                    } else {
-                        RR(0x6EE19800u, V_S0, s); // frinti .2d
-                        RR(0x4EE1B800u, V_S0, V_S0); // fcvtzs .2d
-                    }
-                    RR(0x0EA12800u, d, V_S0); // xtn
-                } else {
-                    RR(pfx == 0x66 ? 0x4E61E800u : 0x6E61E800u, V_S0, s); // frint32z, frint32x
-                    RR(0x4EE1B800u, V_S0, V_S0); // fcvtzs .2d
-                    RR(0x0EA12800u, d, V_S0); // xtn
-                }
+                RR(pfx == 0x66 ? 0x4E61E800u : 0x6E61E800u, V_S0, s); // frint32z, frint32x
+                RR(0x4EE1B800u, V_S0, V_S0); // fcvtzs .2d
+                RR(0x0EA12800u, d, V_S0); // xtn
             } else
                 svc(SVC_UD);
             break;

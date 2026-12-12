@@ -1431,7 +1431,14 @@ public final class Engine {
 
     /// Any thread: guest RAM was written other than by this engine. See `engine_note_write`.
     public func noteWrite(gpa: UInt64, bytes: UInt64) {
-        guard engine_ctx_note_write(firstContext, (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self), gpa, bytes) else { return }
+        guard engine_ctx_note_write(
+            firstContext,
+            (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self),
+            (priv + Int(kOffNoteRing)).assumingMemoryBound(to: UInt32.self),
+            (priv + Int(kOffNoteSummary)).assumingMemoryBound(to: UInt64.self),
+            gpa,
+            bytes
+        ) else { return }
         if severalVCPUs {
             gate.condition.lock()
             let engines = gate.engines

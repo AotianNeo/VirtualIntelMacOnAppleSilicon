@@ -180,10 +180,13 @@ extern bool tr_has_isa_dp, tr_has_isa_i8mm, tr_has_isa_cssc;
 extern bool tr_opt_hw_popcnt, tr_opt_inline_pic;
 extern bool tr_opt_dead_ymm_zero, tr_opt_sdot_gemm;
 extern bool tr_opt_sha1, tr_opt_mxcsr;
+extern bool tr_opt_pmovmskb_shrn, tr_opt_const_pext, tr_opt_rmif_adx;
 extern _Thread_local u16 tr_dead_ymm_hi_mask;
 extern _Thread_local u16 tr_sha1_rev_mask;
 extern _Thread_local u64 tr_ad_page;
 extern _Thread_local u16 tr_zext8, tr_zext16;
+extern _Thread_local u16 tr_const_gpr_mask;
+extern _Thread_local u64 tr_const_gpr_val[16];
 extern bool tr_opt_peep, tr_opt_ymm_cache;
 void ext_sha1_reset(void);
 void ext_sha1_rev_flush_all(void);
@@ -213,6 +216,7 @@ int ext_ymm_hi_dead_until(const Insn *list, int idx, int count, const bool *is_t
 bool ext_insn_s5_free(const Insn *in);
 bool ext_insn_s4_free(const Insn *in);
 u16 ext_insn_written_gprs(const Insn *in);
+u16 ext_insn_used_gprs(const Insn *in);
 bool ext_insn_t2_forbidden(const Insn *in);
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
@@ -439,6 +443,11 @@ bool ext_try_emit_sxt_madd_dot(const Insn *list, int idx, int count, const bool 
                                int *out_consumed, int *out_dead_until);
 void ext_emit_madd_dot_lane128(int dst, int u, int s, int ones, bool accum, bool ones_known);
 bool sse_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_target, int *out_consumed);
+bool ext_is_pmovmskb_insn(const Insn *in, int *out_rd, int *out_src, bool *out_is256);
+bool ext_prev_is_byte_mask_for(const Insn *prev, int src_vec, bool is256);
+void ext_emit_pmovmskb_shrn_zero_test(int src_vec, bool is256, bool known_mask, int *out_hi_vreg);
+void ext_emit_pmovmskb_exact(int rd, int src_vec, bool is256, int hi_vreg);
+bool ext_try_emit_pmovmskb_tzcnt(const Insn *prev, const Insn *in0, const Insn *in1, bool in0_is_target, int live1);
 
 // Inline EL0 PCMPISTRI/VPCMPISTRI lowering (shared by emit_sse.c and emit_ext.c).
 void emit_pcmpistri_el0(int d, int s, u8 imm, int live);

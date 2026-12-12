@@ -14,6 +14,8 @@ extern void sse_mmx_cache_reset(void);
 
 _Thread_local u64 tr_ad_page = ~0ULL;
 _Thread_local u16 tr_zext8 = 0, tr_zext16 = 0;
+_Thread_local u16 tr_const_gpr_mask = 0;
+_Thread_local u64 tr_const_gpr_val[16];
 bool tr_opt_peep = true, tr_opt_ymm_cache = true;
 static bool native_dag = true, native_l1 = true;
 static bool p0_ring_enabled = false;
@@ -97,11 +99,13 @@ bool tr_reload_backend(const char *dylib_path) {
 _Thread_local u32 *tr_cc;
 bool tr_precise_flags, tr_has_tzcnt, tr_hybrid, tr_no_bulk_rep;
 bool tr_fpcr_merges_scalar;
+static bool tr_no_afp;
 bool tr_has_isa_dp, tr_has_isa_i8mm, tr_has_isa_cssc;
 bool tr_opt_hw_popcnt = true, tr_opt_inline_pic = true;
 static bool tr_opt_poly_pic = false;
 bool tr_opt_dead_ymm_zero = true, tr_opt_sdot_gemm = true;
 bool tr_opt_sha1 = true, tr_opt_mxcsr = true;
+bool tr_opt_pmovmskb_shrn = true, tr_opt_const_pext = true, tr_opt_rmif_adx = true;
 static bool tr_no_isa_dp, tr_no_isa_i8mm, tr_no_isa_cssc, tr_no_x87_res, tr_no_x87_fold;
 static bool tr_host_dp, tr_host_i8mm, tr_host_cssc;
 bool tr_profile_shift_helpers;
@@ -2430,16 +2434,25 @@ static void update_zext(const Insn *in) {
             u16 bit = (u16)(1u << d);
             tr_zext8 &= (u16)~bit;
             tr_zext16 &= (u16)~bit;
+            tr_const_gpr_mask &= (u16)~bit;
             if (in->has_imm && !high && in->sz >= 4) {
                 u64 v = in->sz == 4 ? (u32)in->imm : (u64)in->imm;
                 if (v <= 0xffULL) { tr_zext8 |= bit; tr_zext16 |= bit; }
                 else if (v <= 0xffffULL) tr_zext16 |= bit;
+                if (d >= 0 && d < 16) {
+                    tr_const_gpr_val[d] = v;
+                    tr_const_gpr_mask |= bit;
+                }
             } else if (!in->has_imm && in->rm_reg && !high && in->sz >= 4) {
                 int s = in->to_reg ? in->rm : in->reg;
                 bool sh = in->to_reg ? in->high_rm : in->high_reg;
                 if (!sh) {
                     if (tr_zext8 & (1u << s)) tr_zext8 |= bit;
                     if (tr_zext16 & (1u << s)) tr_zext16 |= bit;
+                    if (s >= 0 && s < 16 && d >= 0 && d < 16 && (tr_const_gpr_mask & (1u << s))) {
+                        tr_const_gpr_val[d] = in->sz == 4 ? (u32)tr_const_gpr_val[s] : tr_const_gpr_val[s];
+                        tr_const_gpr_mask |= bit;
+                    }
                 }
             }
             return;
@@ -2448,6 +2461,7 @@ static void update_zext(const Insn *in) {
             u16 bit = (u16)(1u << in->reg);
             tr_zext8 &= (u16)~bit;
             tr_zext16 &= (u16)~bit;
+            tr_const_gpr_mask &= (u16)~bit;
             if (in->sz >= 4) {
                 if (in->srcsz == 1) { tr_zext8 |= bit; tr_zext16 |= bit; }
                 else if (in->srcsz == 2) tr_zext16 |= bit;
@@ -2464,11 +2478,16 @@ static void update_zext(const Insn *in) {
             u16 bit = (u16)(1u << d);
             tr_zext8 &= (u16)~bit;
             tr_zext16 &= (u16)~bit;
+            tr_const_gpr_mask &= (u16)~bit;
             if (!high && in->sz >= 4) {
                 if ((in->sub == ALU_XOR || in->sub == ALU_SUB) && !in->has_imm && in->rm_reg &&
                     in->reg == in->rm && !in->high_reg && !in->high_rm) {
                     tr_zext8 |= bit;
                     tr_zext16 |= bit;
+                    if (d >= 0 && d < 16) {
+                        tr_const_gpr_val[d] = 0;
+                        tr_const_gpr_mask |= bit;
+                    }
                 } else if (in->sub == ALU_AND && in->has_imm) {
                     u64 m = in->sz == 4 ? (u32)in->imm : (u64)in->imm;
                     if ((m & ~0xffULL) == 0) { tr_zext8 |= bit; tr_zext16 |= bit; }
@@ -2484,6 +2503,7 @@ static void update_zext(const Insn *in) {
             u16 bit = (u16)(1u << d);
             tr_zext8 &= (u16)~bit;
             tr_zext16 &= (u16)~bit;
+            tr_const_gpr_mask &= (u16)~bit;
             if (in->sub == SH_SHR && !in->by_cl && !in->high_rm) {
                 int amt = (int)(in->imm & (in->sz == 8 ? 63 : 31));
                 if ((in->sz == 4 && amt >= 24) || (in->sz == 8 && amt >= 56)) {
@@ -2500,62 +2520,78 @@ static void update_zext(const Insn *in) {
                 int d = gpr_phys(in->rm, in->high_rm);
                 tr_zext8 &= (u16)~(1u << d);
                 tr_zext16 &= (u16)~(1u << d);
+                tr_const_gpr_mask &= (u16)~(1u << d);
             }
             return;
         case OP_BT:
             if (in->sub != 0 && in->rm_reg) {
                 tr_zext8 &= (u16)~(1u << in->rm);
                 tr_zext16 &= (u16)~(1u << in->rm);
+                tr_const_gpr_mask &= (u16)~(1u << in->rm);
             }
             return;
         case OP_LEA: case OP_MOVSX: case OP_CMOV: case OP_IMUL:
         case OP_BSF: case OP_BSR: case OP_TZCNT: case OP_LZCNT: case OP_POPCNT: case OP_CRC32:
             tr_zext8 &= (u16)~(1u << in->reg);
             tr_zext16 &= (u16)~(1u << in->reg);
+            tr_const_gpr_mask &= (u16)~(1u << in->reg);
             return;
         case OP_MOVBE:
             if (in->to_reg) {
                 tr_zext8 &= (u16)~(1u << in->reg);
                 tr_zext16 &= (u16)~(1u << in->reg);
+                tr_const_gpr_mask &= (u16)~(1u << in->reg);
             }
             return;
         case OP_PUSH:
             tr_zext8 &= (u16)~(1u << 4);
             tr_zext16 &= (u16)~(1u << 4);
+            tr_const_gpr_mask &= (u16)~(1u << 4);
             return;
         case OP_POP: {
             u16 clr = (u16)(1u << 4) | (in->rm_reg ? (u16)(1u << in->rm) : 0);
             tr_zext8 &= (u16)~clr;
             tr_zext16 &= (u16)~clr;
+            tr_const_gpr_mask &= (u16)~clr;
             return;
         }
         case OP_LEAVE: case OP_ENTER:
             tr_zext8 &= (u16)~((1u << 4) | (1u << 5));
             tr_zext16 &= (u16)~((1u << 4) | (1u << 5));
+            tr_const_gpr_mask &= (u16)~((1u << 4) | (1u << 5));
             return;
         case OP_XCHG: case OP_XADD: {
             int dr = gpr_phys(in->reg, in->high_reg);
             u16 clr = (u16)(1u << dr) | (in->rm_reg ? (u16)(1u << gpr_phys(in->rm, in->high_rm)) : 0);
             tr_zext8 &= (u16)~clr;
             tr_zext16 &= (u16)~clr;
+            tr_const_gpr_mask &= (u16)~clr;
             return;
         }
         case OP_CBW: case OP_XLAT: case OP_LAHF: case OP_AAD:
             tr_zext8 &= (u16)~1u;
             tr_zext16 &= (u16)~1u;
+            tr_const_gpr_mask &= (u16)~1u;
             return;
         case OP_CWD:
             tr_zext8 &= (u16)~(1u << 2);
             tr_zext16 &= (u16)~(1u << 2);
+            tr_const_gpr_mask &= (u16)~(1u << 2);
             return;
         case OP_JRCXZ:
             if (in->sub >= 2) {
                 tr_zext8 &= (u16)~(1u << 1);
                 tr_zext16 &= (u16)~(1u << 1);
+                tr_const_gpr_mask &= (u16)~(1u << 1);
             }
             return;
+        case OP_EXT:
+            tr_zext8 = 0;
+            tr_zext16 = 0;
+            tr_const_gpr_mask &= (u16)~ext_insn_written_gprs(in);
+            return;
         default:
-            tr_zext8 = tr_zext16 = 0;
+            tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
             return;
     }
 }
@@ -3533,6 +3569,7 @@ static bool emit_peep_stack_and_mem_pair(const Insn *in, const Insn *nx) {
         E((tr_compat ? 0x29800000u : 0xA9800000u) | ((u32)-2 & 0x7fu) << 15 | (u32)in->rm << 10 | 4u << 5 | (u32)nx->rm);
         tr_zext8 &= (u16)~(1u << 4);
         tr_zext16 &= (u16)~(1u << 4);
+        tr_const_gpr_mask &= (u16)~(1u << 4);
         return true;
     }
     // 4) POP r1; POP r2 -> ldp r1, r2, [x4], #(2*stk_sz) (r1 != r2 required by ARM64)
@@ -3543,6 +3580,7 @@ static bool emit_peep_stack_and_mem_pair(const Insn *in, const Insn *nx) {
         u16 clr = (u16)((1u << 4) | (1u << in->rm) | (1u << nx->rm));
         tr_zext8 &= (u16)~clr;
         tr_zext16 &= (u16)~clr;
+        tr_const_gpr_mask &= (u16)~clr;
         return true;
     }
     // 5) POP r1; RET (incl. __stdcall ret imm16 in tr_compat) -> ldp r1, w16/x16, [x4], #(2*stk_sz) + RAS return
@@ -3569,7 +3607,7 @@ static bool emit_peep_stack_and_mem_pair(const Insn *in, const Insn *nx) {
             b_rel((int)((i64)(ret_miss_va - tr_cc_va(tr_cc)) / 4));
         }
         tr_ad_page = ~0ULL;
-        tr_zext8 = tr_zext16 = 0;
+        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
         ext_ymm_cache_reset();
         sse_mmx_cache_reset();
         return true;
@@ -3602,12 +3640,88 @@ static bool emit_peep_stack_and_mem_pair(const Insn *in, const Insn *nx) {
                     u16 clr = (u16)((1u << rt1) | (1u << rt2));
                     tr_zext8 &= (u16)~clr;
                     tr_zext16 &= (u16)~clr;
+                    tr_const_gpr_mask &= (u16)~clr;
                 }
                 return true;
             }
         }
     }
     return false;
+}
+
+static bool tr_try_emit_pmovmskb_jcc_t1(const Insn *list, int i, int count, const bool *is_target,
+                                        const u8 *live_after, u32 **insn_arm) {
+    if (!tr_opt_pmovmskb_shrn || tr_precise_flags || tr_sha1_rev_mask || i + 2 >= count)
+        return false;
+    const Insn *in0 = &list[i], *in1 = &list[i + 1], *in2 = &list[i + 2];
+    if (is_target[i + 1] || is_target[i + 2] || in0->next != in1->rip || in1->next != in2->rip)
+        return false;
+    if (in2->op != OP_JCC || (in2->cc != 4 && in2->cc != 5) || live_after[i + 2] != 0)
+        return false;
+    int pm_rd = -1, pm_src = -1;
+    bool pm_256 = false;
+    if (!ext_is_pmovmskb_insn(in0, &pm_rd, &pm_src, &pm_256))
+        return false;
+    bool is_ztest = (in1->op == OP_ALU && in1->rm_reg && !in1->high_rm && (in1->sz == 4 || in1->sz == 8) &&
+                     in1->rm == (u8)pm_rd &&
+                     ((in1->sub == ALU_TEST && !in1->has_imm && !in1->high_reg && in1->reg == (u8)pm_rd) ||
+                      (in1->sub == ALU_CMP && in1->has_imm && in1->imm == 0)));
+    if (!is_ztest)
+        return false;
+    const Insn *prev_in = (i > 0 && list[i - 1].next == in0->rip) ? &list[i - 1] : NULL;
+    bool known_mask = !is_target[i] && ext_prev_is_byte_mask_for(prev_in, pm_src, pm_256);
+    int hi_vr = -1;
+    ext_emit_pmovmskb_shrn_zero_test(pm_src, pm_256, known_mask, &hi_vr);
+    mov_reg(0, pm_rd, XZR);
+    if (ext_ymm_cache_has_dirty())
+        ext_ymm_cache_flush_dirty();
+    u32 *back = internal_target(in2->target, i + 2);
+    int fwd = back ? -1 : forward_target_idx(in2->target, i + 2);
+    u32 *direct = (back || fwd >= 0) ? NULL : try_direct_link_target(cur_key, cur_entry_rip, cur_page, in2->target, cur_single);
+    if (in2->cc == 4) {
+        i64 dd = direct ? (direct - tr_cc) : 0;
+        if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
+            direct = NULL;
+        if (back) {
+            cbz(0, 1, S0, (int)(back - tr_cc));
+        } else if (fwd >= 0) {
+            add_fwd(tr_cc, fwd, 0);
+            cbz(0, 1, S0, 0);
+        } else if (direct) {
+            cbz(0, 1, S0, (int)dd);
+        } else {
+            add_pending(tr_cc, in2->target, SVC_JCC, 0);
+            cbz(0, 1, S0, 0);
+        }
+        ext_emit_pmovmskb_exact(pm_rd, pm_src, pm_256, hi_vr);
+    } else {
+        u32 *skip_nz = tr_cc;
+        cbz(0, 1, S0, 0);
+        ext_emit_pmovmskb_exact(pm_rd, pm_src, pm_256, hi_vr);
+        if (back) {
+            b_rel((int)(back - tr_cc));
+        } else if (fwd >= 0) {
+            add_fwd(tr_cc, fwd, 1);
+            b_rel(0);
+        } else {
+            i64 bd = direct ? (direct - tr_cc) : 0;
+            if (direct && bd >= -(1 << 25) && bd < (1 << 25)) {
+                b_rel((int)bd);
+            } else {
+                u32 *svc_site = tr_cc;
+                svc(SVC_DIRECT);
+                tr_aot_note_cc_branch(svc_site, AOT_CC_DIRECT, tr_cc);
+                stub_lit(in2->target);
+            }
+        }
+        *skip_nz |= ((u32)(tr_cc - skip_nz) & 0x7ffffu) << 5;
+    }
+    tr_zext8 &= (u16)~(1u << pm_rd);
+    tr_zext16 &= (u16)~(1u << pm_rd);
+    tr_const_gpr_mask &= (u16)~(1u << pm_rd);
+    insn_arm[i + 1] = insn_arm[i];
+    insn_arm[i + 2] = insn_arm[i];
+    return true;
 }
 
 static bool emit_peep_add_sub_imm(int sf, int rd, int rs, u64 add_eff) {
@@ -3900,7 +4014,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
     tr_single_step = single;
     l1_miss_count = 0;
     pic_site_count = 0;
-    tr_zext8 = tr_zext16 = 0;
+    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
     ext_ymm_cache_reset();
     sse_mmx_cache_reset();
     ext_sha1_reset();
@@ -4029,7 +4143,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                     ext_ymm_cache_flush_dirty();
             }
             tr_ad_page = ~0ULL;
-            tr_zext8 = tr_zext16 = 0;
+            tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
             pcmap_suppress_until = -1;
             ext_ymm_cache_reset();
             sse_mmx_cache_reset();
@@ -4090,7 +4204,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                 }
                 if (sxt_dead_until > pcmap_suppress_until)
                     pcmap_suppress_until = sxt_dead_until;
-                tr_zext8 = tr_zext16 = 0;
+                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                 i += sxt_consumed - 1;
                 fused = true;
             }
@@ -4098,14 +4212,26 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
         if (!fused && tr_opt_peep && !single && i + 1 < count && !is_target[i + 1] && in->next == list[i + 1].rip) {
             const Insn *nx = &list[i + 1];
             int madd_consumed = 0;
-            // 0) Fused VPMADDUBSW+VPMADDWD(+VPADDD) / PMADDUBSW+PMADDWD(+PADDD) -> hardware USDOT/SDOT.
-            if (in->op == OP_EXT && nx->op == OP_EXT &&
+            if (tr_try_emit_pmovmskb_jcc_t1(list, i, count, is_target, live_after, insn_arm)) {
+                block_stats_add_insn(sdelta, list[i + 1].op);
+                block_stats_add_insn(sdelta, list[i + 2].op);
+                i += 2;
+                fused = true;
+            } else if (!tr_sha1_rev_mask &&
+                       ext_try_emit_pmovmskb_tzcnt((i > 0 && list[i - 1].next == in->rip) ? &list[i - 1] : NULL,
+                                                   in, nx, is_target[i], live_after[i + 1])) {
+                update_zext(nx);
+                insn_arm[i + 1] = insn_arm[i];
+                block_stats_add_insn(sdelta, nx->op);
+                i++;
+                fused = true;
+            } else if (in->op == OP_EXT && nx->op == OP_EXT &&
                 ext_try_emit_madd_dot(list, i, count, is_target, &madd_consumed)) {
                 for (int k = 1; k < madd_consumed; k++) {
                     insn_arm[i + k] = insn_arm[i];
                     block_stats_add_insn(sdelta, list[i + k].op);
                 }
-                tr_zext8 = tr_zext16 = 0;
+                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                 i += madd_consumed - 1;
                 fused = true;
             } else if (in->op == OP_SSE && nx->op == OP_SSE &&
@@ -4114,7 +4240,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                     insn_arm[i + k] = insn_arm[i];
                     block_stats_add_insn(sdelta, list[i + k].op);
                 }
-                tr_zext8 = tr_zext16 = 0;
+                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                 i += madd_consumed - 1;
                 fused = true;
             } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
@@ -4232,6 +4358,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                 u16 bit = (u16)(1u << nx->reg);
                 tr_zext8 |= bit;
                 tr_zext16 |= bit;
+                tr_const_gpr_mask &= (u16)~bit;
                 insn_arm[i + 1] = insn_arm[i];
                 block_stats_add_insn(sdelta, nx->op);
                 i++;
@@ -4302,23 +4429,23 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                         ext_ymm_cache_reset();
                         sse_mmx_cache_reset();
                         tr_ad_page = ~0ULL;
-                        tr_zext8 = tr_zext16 = 0;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     } else {
                         update_zext(in);
                     }
                     break;
                 case OP_BAD:
                     emit_stop(in->rip, in->why);
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 case OP_UD:
                     svc(SVC_UD);
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 case OP_SSE:
                 case OP_LDMXCSR:
                     emit_sse(in, live_after[i]);
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 case OP_STMXCSR: {
                     int dk = !single ? stmxcsr_ctrl_only_until(list, i, count, is_target) : -1;
@@ -4331,7 +4458,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                     } else {
                         emit_sse(in, live_after[i]);
                     }
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 }
                 case OP_X87: {
@@ -4351,13 +4478,13 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                             }
                             i += xconsumed - 1;
                             tr_ad_page = ~0ULL;
-                            tr_zext8 = tr_zext16 = 0;
+                            tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                             break;
                         }
                     }
                     emit_x87(in);
                     tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 }
                 case OP_EXT:
@@ -4373,7 +4500,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                     }
                     emit_ext(in, live_after[i]);
                     tr_dead_ymm_hi_mask = 0;
-                    tr_zext8 = tr_zext16 = 0;
+                    update_zext(in);
                     break;
                 case OP_SYSCALL:
                 case OP_SYSRET:
@@ -4393,7 +4520,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                         const Insn *p = &list[i - 1];
                         if (p->op == OP_MOV && p->seg == 2 && p->to_reg && p->reg == 0 && !p->rm_reg) {
                             if (p->disp == 0x138) {
-                                tr_zext8 = tr_zext16 = 0;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                                 break;
                             }
                             if (p->disp == 0x140) {
@@ -4408,7 +4535,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                                 ext_ymm_cache_reset();
                                 sse_mmx_cache_reset();
                                 tr_ad_page = ~0ULL;
-                                tr_zext8 = tr_zext16 = 0;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                                 break;
                             }
                         }
@@ -4417,7 +4544,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                     ext_ymm_cache_reset();
                     sse_mmx_cache_reset();
                     tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 case OP_MOV_DR:
                 case OP_INVLPG:
@@ -4439,7 +4566,7 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                     ext_ymm_cache_reset();
                     sse_mmx_cache_reset();
                     tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 default:
                     emit_int(in, live_after[i]);
@@ -4703,7 +4830,7 @@ bool tr_translate_try_prepare_unlocked(int view, uint64_t cr3, int cpl, bool com
     walk_cr3 = cr3;
     walk_cpl = cpl;
     fetch_cache_valid = false;
-    __atomic_store_n(&tr_fpcr_merges_scalar, ctx_ptr->fpcr_merges_scalar != 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&tr_fpcr_merges_scalar, !tr_no_afp && ctx_ptr->fpcr_merges_scalar != 0, __ATOMIC_RELAXED);
     tr_refresh_isa_features();
 
     int key = block_key(view, cr3, cpl, rip);
@@ -4766,7 +4893,7 @@ bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t ri
     walk_cr3 = cr3;
     walk_cpl = cpl;
     fetch_cache_valid = false;
-    __atomic_store_n(&tr_fpcr_merges_scalar, ctx_ptr->fpcr_merges_scalar != 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&tr_fpcr_merges_scalar, !tr_no_afp && ctx_ptr->fpcr_merges_scalar != 0, __ATOMIC_RELAXED);
     tr_refresh_isa_features();
     if (view > view_high)
         view_high = view;
@@ -6090,7 +6217,7 @@ retry_rekey:
     tr_single_step = single;
     l1_miss_count = 0;
     pic_site_count = 0;
-    tr_zext8 = tr_zext16 = 0;
+    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
     ext_ymm_cache_reset();
     sse_mmx_cache_reset();
     ext_sha1_reset();
@@ -6264,7 +6391,7 @@ retry_rekey:
                     ext_ymm_cache_flush_dirty();
             }
             tr_ad_page = ~0ULL;
-            tr_zext8 = tr_zext16 = 0;
+            tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
             pcmap_suppress_until = -1;
             ext_ymm_cache_reset();
             sse_mmx_cache_reset();
@@ -6325,7 +6452,7 @@ retry_rekey:
                 }
                 if (sxt_dead_until > pcmap_suppress_until)
                     pcmap_suppress_until = sxt_dead_until;
-                tr_zext8 = tr_zext16 = 0;
+                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                 i += sxt_consumed - 1;
                 fused = true;
             }
@@ -6333,15 +6460,29 @@ retry_rekey:
         if (!fused && tr_opt_peep && !single && i + 1 < count && !is_target[i + 1] && in->next == list[i + 1].rip) {
             const Insn *nx = &list[i + 1];
             int madd_consumed = 0;
-            // 0) Fused VPMADDUBSW+VPMADDWD(+VPADDD) / PMADDUBSW+PMADDWD(+PADDD) -> hardware USDOT/SDOT.
-            if (in->op == OP_EXT && nx->op == OP_EXT &&
+            if (tr_try_emit_pmovmskb_jcc_t1(list, i, count, is_target, live_after, insn_arm)) {
+                stats.op_insns[list[i + 1].op & 127]++;
+                stats.op_insns[list[i + 2].op & 127]++;
+                stats.insns += 2;
+                i += 2;
+                fused = true;
+            } else if (!tr_sha1_rev_mask &&
+                       ext_try_emit_pmovmskb_tzcnt((i > 0 && list[i - 1].next == in->rip) ? &list[i - 1] : NULL,
+                                                   in, nx, is_target[i], live_after[i + 1])) {
+                update_zext(nx);
+                insn_arm[i + 1] = insn_arm[i];
+                stats.op_insns[nx->op & 127]++;
+                stats.insns++;
+                i++;
+                fused = true;
+            } else if (in->op == OP_EXT && nx->op == OP_EXT &&
                 ext_try_emit_madd_dot(list, i, count, is_target, &madd_consumed)) {
                 for (int k = 1; k < madd_consumed; k++) {
                     insn_arm[i + k] = insn_arm[i];
                     stats.op_insns[list[i + k].op & 127]++;
                     stats.insns++;
                 }
-                tr_zext8 = tr_zext16 = 0;
+                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                 i += madd_consumed - 1;
                 fused = true;
             } else if (in->op == OP_SSE && nx->op == OP_SSE &&
@@ -6351,7 +6492,7 @@ retry_rekey:
                     stats.op_insns[list[i + k].op & 127]++;
                     stats.insns++;
                 }
-                tr_zext8 = tr_zext16 = 0;
+                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                 i += madd_consumed - 1;
                 fused = true;
             } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
@@ -6472,6 +6613,7 @@ retry_rekey:
                 u16 bit = (u16)(1u << nx->reg);
                 tr_zext8 |= bit;
                 tr_zext16 |= bit;
+                tr_const_gpr_mask &= (u16)~bit;
                 insn_arm[i + 1] = insn_arm[i];
                 stats.op_insns[nx->op & 127]++;
                 stats.insns++;
@@ -6546,23 +6688,23 @@ retry_rekey:
                         ext_ymm_cache_reset();
                         sse_mmx_cache_reset();
                         tr_ad_page = ~0ULL;
-                        tr_zext8 = tr_zext16 = 0;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     } else {
                         update_zext(in);
                     }
                     break;
                 case OP_BAD:
                     emit_stop(in->rip, in->why);
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 case OP_UD:
                     svc(SVC_UD);
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 case OP_SSE:
                 case OP_LDMXCSR:
                     emit_sse(in, live_after[i]);
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 case OP_STMXCSR: {
                     int dk = !single ? stmxcsr_ctrl_only_until(list, i, count, is_target) : -1;
@@ -6575,7 +6717,7 @@ retry_rekey:
                     } else {
                         emit_sse(in, live_after[i]);
                     }
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 }
                 case OP_X87: {
@@ -6596,13 +6738,13 @@ retry_rekey:
                             }
                             i += xconsumed - 1;
                             tr_ad_page = ~0ULL;
-                            tr_zext8 = tr_zext16 = 0;
+                            tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                             break;
                         }
                     }
                     emit_x87(in);
                     tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 }
                 case OP_EXT:
@@ -6618,7 +6760,7 @@ retry_rekey:
                     }
                     emit_ext(in, live_after[i]);
                     tr_dead_ymm_hi_mask = 0;
-                    tr_zext8 = tr_zext16 = 0;
+                    update_zext(in);
                     break;
                 case OP_SYSCALL:
                 case OP_SYSRET:
@@ -6641,7 +6783,7 @@ retry_rekey:
                         const Insn *p = &list[i - 1];
                         if (p->op == OP_MOV && p->seg == 2 && p->to_reg && p->reg == 0 && !p->rm_reg) {
                             if (p->disp == 0x138) {
-                                tr_zext8 = tr_zext16 = 0;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                                 break;
                             }
                             if (p->disp == 0x140) {
@@ -6656,7 +6798,7 @@ retry_rekey:
                                 ext_ymm_cache_reset();
                                 sse_mmx_cache_reset();
                                 tr_ad_page = ~0ULL;
-                                tr_zext8 = tr_zext16 = 0;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                                 break;
                             }
                         }
@@ -6665,7 +6807,7 @@ retry_rekey:
                     ext_ymm_cache_reset();
                     sse_mmx_cache_reset();
                     tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 case OP_MOV_DR:
                 case OP_INVLPG:
@@ -6687,7 +6829,7 @@ retry_rekey:
                     ext_ymm_cache_reset();
                     sse_mmx_cache_reset();
                     tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = 0;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                     break;
                 default:
                     emit_int(in, live_after[i]);
@@ -7523,6 +7665,14 @@ void tr_init(const TrConfig *config) {
     tr_opt_sha1 = !(no_sha1 && !strcmp(no_sha1, "1"));
     const char *no_mxcsr = getenv("LC_HVDBT_NO_MXCSR_OPT");
     tr_opt_mxcsr = !(no_mxcsr && !strcmp(no_mxcsr, "1"));
+    const char *no_afp = getenv("LC_HVDBT_NO_AFP");
+    tr_no_afp = (no_afp && !strcmp(no_afp, "1"));
+    const char *no_pm_shrn = getenv("LC_HVDBT_NO_PMOVMSKB_SHRN");
+    tr_opt_pmovmskb_shrn = !(no_pm_shrn && !strcmp(no_pm_shrn, "1"));
+    const char *no_cpext = getenv("LC_HVDBT_NO_CONST_PEXT");
+    tr_opt_const_pext = !(no_cpext && !strcmp(no_cpext, "1"));
+    const char *no_rmif = getenv("LC_HVDBT_NO_RMIF_ADX");
+    tr_opt_rmif_adx = !(no_rmif && !strcmp(no_rmif, "1"));
     no_uframe_share = getenv("LC_HVDBT_NO_USER_FRAME_SHARE") != NULL;
     x86_decode_init();
     memset(tr_frame_inval_gen, 0, sizeof tr_frame_inval_gen);
@@ -7840,7 +7990,7 @@ static TrResult translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t
         }
     }
     tr_compat = compat; // the asking vCPU's: ctx_ptr is the first vCPU's, whatever it is running
-    __atomic_store_n(&tr_fpcr_merges_scalar, ctx_ptr->fpcr_merges_scalar != 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&tr_fpcr_merges_scalar, !tr_no_afp && ctx_ptr->fpcr_merges_scalar != 0, __ATOMIC_RELAXED);
     tr_refresh_isa_features();
     if (view > view_high)
         view_high = view;

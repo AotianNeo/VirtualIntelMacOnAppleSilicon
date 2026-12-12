@@ -110,6 +110,13 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define T2_PCMAP_ENTRIES (1U << 20)
 #define OFF_SMC_MAX (968ULL << 20)  // 16 MiB EL1 rw: per-frame max translated end offset in 16B chunks (0..255)
 #define OFF_SMC_HITS (984ULL << 20) // 16 MiB EL1 rw: per-frame saturating cross-page SMC counter (0..255)
+// Lock-free DMA/TCG write notification ring (8192 slots = 32 KiB) + hierarchical summary bitmap (1 bit / 64 frames = 32 KiB).
+#define NOTE_RING_CAP 8192U
+#define NOTE_RING_MASK (NOTE_RING_CAP - 1U)
+#define NOTE_SUMMARY_SHIFT 6U // 1 bit covers 64 guest 4 KiB frames (256 KiB); 1 u64 word covers 4096 frames (16 MiB)
+#define NOTE_SUMMARY_WORDS ((16ULL << 20) >> (NOTE_SUMMARY_SHIFT + 6U)) // 4096 u64 words = 32 KiB (covers 64 GiB RAM)
+#define OFF_NOTE_RING (1000ULL << 20)
+#define OFF_NOTE_SUMMARY (OFF_NOTE_RING + (64ULL << 10))
 #define T2_SAMPLE_RING 64U
 #define T2_MAX_STK_SLOTS 2U
 #define T2_MAX_STK_SLOTS_32 8U
@@ -166,7 +173,10 @@ _Static_assert(CC_T2_OFF + CC_T2_SIZE + 2ULL * P0_SLOT_BYTES <= CC_SIZE, "P0 rin
 _Static_assert(OFF_BLOCKS_T2 + 2ULL * T2_BLOCKS_MAX * 32ULL <= OFF_META_T2, "OFF_BLOCKS_T2 runs past OFF_META_T2");
 _Static_assert(OFF_META_T2 + 2ULL * T2_BLOCKS_MAX * sizeof(T2TrapMeta) <= OFF_PCMAP_T2, "OFF_META_T2 runs past OFF_PCMAP_T2");
 _Static_assert(OFF_PCMAP_T2 + 2ULL * T2_PCMAP_ENTRIES * 4ULL <= OFF_SMC_MAX, "OFF_PCMAP_T2 runs past OFF_SMC_MAX");
-_Static_assert(OFF_SMC_HITS + (16ULL << 20) <= OFF_HASH, "OFF_SMC_HITS runs past OFF_HASH");
+_Static_assert(OFF_SMC_HITS + (16ULL << 20) <= OFF_NOTE_RING, "OFF_SMC_HITS runs past OFF_NOTE_RING");
+_Static_assert((NOTE_RING_CAP & NOTE_RING_MASK) == 0, "NOTE_RING_CAP must be a power of two");
+_Static_assert(OFF_NOTE_RING + (uint64_t)NOTE_RING_CAP * sizeof(uint32_t) <= OFF_NOTE_SUMMARY, "OFF_NOTE_RING runs past OFF_NOTE_SUMMARY");
+_Static_assert(OFF_NOTE_SUMMARY + (uint64_t)NOTE_SUMMARY_WORDS * sizeof(uint64_t) <= OFF_HASH, "OFF_NOTE_SUMMARY runs past OFF_HASH");
 _Static_assert(OFF_CTX + MAX_VCPUS * CTX_SLOT <= OFF_PIC_TABLE, "vCPU contexts overlap OFF_PIC_TABLE");
 _Static_assert(OFF_PIC_TABLE + PIC_TABLE_BYTES <= OFF_CTX_END, "OFF_PIC_TABLE exceeds OFF_CTX_END");
 _Static_assert(OFF_FEX_L1 - OFF_CTX == (4ULL << 20), "OFF_FEX_L1 must remain exactly 4 MiB past OFF_CTX for vectors.s and L1 inline probes");

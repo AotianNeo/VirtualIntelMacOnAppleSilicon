@@ -603,6 +603,7 @@ static bool ext_simple_base_disp(const Insn *in) {
 }
 
 static void ext_load256_pair(const Insn *in, int vlo, int vhi) {
+    int tmp = (vlo < 16) ? (vhi != 27 ? 27 : 28) : vlo;
     if (ext_simple_base_disp(in)) {
         if (vlo != vhi && in->disp >= -1024 && in->disp <= 1008 && (in->disp & 15) == 0) {
             VLDP128_I7(vlo, vhi, in->base, in->disp);
@@ -610,8 +611,10 @@ static void ext_load256_pair(const Insn *in, int vlo, int vhi) {
         }
         if ((in->disp >= 0 && !(in->disp & 15) && ((in->disp + 16) >> 4) < 4096) ||
             (in->disp >= -256 && in->disp + 16 < 256)) {
-            ext_vldst(4, true, vlo, (Addr){.base = in->base, .imm = in->disp});
+            ext_vldst(4, true, tmp, (Addr){.base = in->base, .imm = in->disp});
             ext_vldst(4, true, vhi, (Addr){.base = in->base, .imm = in->disp + 16});
+            if (tmp != vlo)
+                vmov128(vlo, tmp);
             return;
         }
     }
@@ -628,8 +631,10 @@ static void ext_load256_pair(const Insn *in, int vlo, int vhi) {
                 VLDP128_I7(vlo, vhi, AD, (i32)off);
                 return;
             }
-            VLDR128_U12(vlo, AD, off);
+            VLDR128_U12(tmp, AD, off);
             VLDR128_U12(vhi, AD, off + 16u);
+            if (tmp != vlo)
+                vmov128(vlo, tmp);
             return;
         }
     }
@@ -638,8 +643,10 @@ static void ext_load256_pair(const Insn *in, int vlo, int vhi) {
         VLDP128_I7(vlo, vhi, r, 0);
         return;
     }
-    ext_vldst(4, true, vlo, (Addr){.base = r, .imm = 0});
+    ext_vldst(4, true, tmp, (Addr){.base = r, .imm = 0});
     ext_vldst(4, true, vhi, (Addr){.base = r, .imm = 16});
+    if (tmp != vlo && vlo != vhi)
+        vmov128(vlo, tmp);
 }
 
 static void ext_store256_pair(const Insn *in, int vlo, int vhi) {
@@ -650,8 +657,8 @@ static void ext_store256_pair(const Insn *in, int vlo, int vhi) {
         }
         if ((in->disp >= 0 && !(in->disp & 15) && ((in->disp + 16) >> 4) < 4096) ||
             (in->disp >= -256 && in->disp + 16 < 256)) {
-            ext_vldst(4, false, vhi, (Addr){.base = in->base, .imm = in->disp + 16});
             ext_vldst(4, false, vlo, (Addr){.base = in->base, .imm = in->disp});
+            ext_vldst(4, false, vhi, (Addr){.base = in->base, .imm = in->disp + 16});
             return;
         }
     }
@@ -2354,6 +2361,122 @@ static void ext_emit_vpmovmskb256(int rd_gpr, int src_lo, int src_hi, int t0, in
     umov_w(rd_gpr, t0, 0, 4);      // umov w_rd, t0.s[0] (full 32-bit mask!)
 }
 
+// ---- Wave 2.2: (V)PMOVMSKB + TEST/CMP 0 / TZCNT/BSF -> NEON SHRN .8b, .8h, #4 Peephole Helpers ----
+// Uses only T0 (v27) and T1 (v28) as vector scratch so Tier-2 resident YMM8..15 pool {q24..26,q29..31} is untouched.
+bool ext_is_pmovmskb_insn(const Insn *in, int *out_rd, int *out_src, bool *out_is256) {
+    if (in->op == OP_SSE && in->sub == 0 && in->opc == 0xD7 && in->pfx == 0x66 && in->rm_reg) {
+        *out_rd = in->reg;
+        *out_src = in->rm;
+        *out_is256 = false;
+        return true;
+    }
+    if (in->op == OP_EXT && in->ext.mnem == ZYDIS_MNEMONIC_VPMOVMSKB && tr_avx_cap) {
+        bool is256 = in->ext.op_bytes[1] == 32;
+        if (is256 && !tr_avx_active)
+            return false;
+        *out_rd = in->ext.op_reg[0];
+        *out_src = in->ext.op_reg[1];
+        *out_is256 = is256;
+        return true;
+    }
+    return false;
+}
+
+bool ext_prev_is_byte_mask_for(const Insn *prev, int src_vec, bool is256) {
+    if (!prev)
+        return false;
+    if (!is256 && prev->op == OP_SSE && prev->pfx == 0x66 && prev->reg == (u8)src_vec) {
+        if (prev->sub == 0 && (prev->opc == 0x74 || prev->opc == 0x75 || prev->opc == 0x76 ||
+                               prev->opc == 0x64 || prev->opc == 0x65 || prev->opc == 0x66))
+            return true;
+        if (prev->sub == 3 && (prev->opc == 0x29 || prev->opc == 0x37))
+            return true;
+        return false;
+    }
+    if (prev->op == OP_EXT && prev->ext.op_cnt >= 2 &&
+        prev->ext.op_type[0] == EXT_OP_VEC && prev->ext.op_reg[0] == (u8)src_vec &&
+        prev->ext.op_bytes[0] == (is256 ? 32 : 16)) {
+        switch (prev->ext.mnem) {
+            case ZYDIS_MNEMONIC_VPCMPEQB: case ZYDIS_MNEMONIC_VPCMPEQW:
+            case ZYDIS_MNEMONIC_VPCMPEQD: case ZYDIS_MNEMONIC_VPCMPEQQ:
+            case ZYDIS_MNEMONIC_VPCMPGTB: case ZYDIS_MNEMONIC_VPCMPGTW:
+            case ZYDIS_MNEMONIC_VPCMPGTD: case ZYDIS_MNEMONIC_VPCMPGTQ:
+                return true;
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+void ext_emit_pmovmskb_shrn_zero_test(int src_vec, bool is256, bool known_mask, int *out_hi_vreg) {
+    enum { T0 = 27, T1 = 28 };
+    int hi = -1;
+    if (!is256) {
+        if (known_mask) {
+            RR(0x0F0C8400u, T0, src_vec);  // shrn v27.8b, src.8h, #4
+        } else {
+            RR(0x4E20A800u, T0, src_vec);  // cmlt v27.16b, src.16b, #0 (sign bit -> 0x00/0xFF)
+            RR(0x0F0C8400u, T0, T0);       // shrn v27.8b, v27.8h, #4
+        }
+        RR(0x9E660000u, S0, T0);           // fmov x16, d27
+    } else {
+        u8 pin = 0;
+        hi = tr_opt_ymm_cache ? ymm_cache_get(src_vec, true, false, &pin) : ymm_resident(src_vec);
+        if (hi < 0) {
+            ymm_load_hi(T1, src_vec);
+            hi = T1;
+        }
+        VORRQ(T0, src_vec, hi);            // orr v27.16b, src_lo, src_hi (zero sign bits iff both halves zero!)
+        if (!known_mask)
+            RR(0x4E20A800u, T0, T0);       // cmlt v27.16b, v27.16b, #0
+        RR(0x0F0C8400u, T0, T0);           // shrn v27.8b, v27.8h, #4
+        RR(0x9E660000u, S0, T0);           // fmov x16, d27
+    }
+    if (out_hi_vreg)
+        *out_hi_vreg = hi;
+}
+
+void ext_emit_pmovmskb_exact(int rd, int src_vec, bool is256, int hi_vreg) {
+    enum { T0 = 27, T1 = 28 };
+    if (!is256) {
+        ext_emit_pmovmskb128(rd, src_vec, T0);
+    } else {
+        ext_emit_vpmovmskb256(rd, src_vec, hi_vreg, T0, T1);
+    }
+}
+
+bool ext_try_emit_pmovmskb_tzcnt(const Insn *prev, const Insn *in0, const Insn *in1, bool in0_is_target, int live1) {
+    if (!tr_opt_pmovmskb_shrn || tr_precise_flags || live1 != 0)
+        return false;
+    int rd = -1, src = -1;
+    bool is256 = false;
+    if (!ext_is_pmovmskb_insn(in0, &rd, &src, &is256) || is256)
+        return false;
+    if ((in1->op != OP_TZCNT && in1->op != OP_BSF) || !in1->rm_reg || in1->high_rm || in1->high_reg)
+        return false;
+    if ((in1->sz != 4 && in1->sz != 8) || in1->rm != (u8)rd || in1->reg != (u8)rd)
+        return false;
+    bool known_mask = !in0_is_target && ext_prev_is_byte_mask_for(prev, src, false);
+    ext_emit_pmovmskb_shrn_zero_test(src, false, known_mask, NULL);
+    // S0 has 16 4-bit nibbles (0xF per set byte bit 7, 0x0 per clear): ctz(S0) >> 2 == exact LSB index!
+    if (tr_has_isa_cssc) {
+        ctz(1, S1, S0);
+    } else {
+        rbit(1, S1, S0);
+        clz(1, S1, S1);
+    }
+    lsr_imm(1, S1, S1, 2);
+    add_imm(1, 1, 1, XZR, S0, 0); // cmp x16, #0 (live1 == 0)
+    if (in1->op == OP_TZCNT) {
+        movimm(S2, in1->sz == 8 ? 64 : 32);
+        csel(in1->sz == 8, rd, S2, S1, 0); // eq -> 32/64, ne -> ctz>>2
+    } else {
+        csel(in1->sz == 8, rd, XZR, S1, 0); // eq -> 0 (matches pmovmskb=0 preserved by bsf)
+    }
+    return true;
+}
+
 // Executes one 128-bit lane operation: vd = op(vn, vm, vc, imm).
 // Uses only T0=27, T1=28, T2=29 as internal vector scratch so caller's V_S0(24), V_S1(25), V_S2(26), V_MEM(30) are untouched.
 static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm, bool has_imm) {
@@ -2368,10 +2491,22 @@ static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm
         case ZYDIS_MNEMONIC_VMULPD:  RRR(0x6E60DC00u, d, n, s); return;
         case ZYDIS_MNEMONIC_VDIVPS:  RRR(0x6E20FC00u, d, n, s); return;
         case ZYDIS_MNEMONIC_VDIVPD:  RRR(0x6E60FC00u, d, n, s); return;
-        case ZYDIS_MNEMONIC_VMINPS:  RRR(0x4EA0F400u, d, n, s); return;
-        case ZYDIS_MNEMONIC_VMINPD:  RRR(0x4EE0F400u, d, n, s); return;
-        case ZYDIS_MNEMONIC_VMAXPS:  RRR(0x4E20F400u, d, n, s); return;
-        case ZYDIS_MNEMONIC_VMAXPD:  RRR(0x4E60F400u, d, n, s); return;
+        case ZYDIS_MNEMONIC_VMINPS:
+            if (tr_fpcr_merges_scalar) RRR(0x4EA0F400u, d, n, s);
+            else { RRR(0x6EA0E400u, T0, s, n); RRR(0x6E601C00u, T0, n, s); vmov128(d, T0); }
+            return;
+        case ZYDIS_MNEMONIC_VMINPD:
+            if (tr_fpcr_merges_scalar) RRR(0x4EE0F400u, d, n, s);
+            else { RRR(0x6EE0E400u, T0, s, n); RRR(0x6E601C00u, T0, n, s); vmov128(d, T0); }
+            return;
+        case ZYDIS_MNEMONIC_VMAXPS:
+            if (tr_fpcr_merges_scalar) RRR(0x4E20F400u, d, n, s);
+            else { RRR(0x6EA0E400u, T0, n, s); RRR(0x6E601C00u, T0, n, s); vmov128(d, T0); }
+            return;
+        case ZYDIS_MNEMONIC_VMAXPD:
+            if (tr_fpcr_merges_scalar) RRR(0x4E60F400u, d, n, s);
+            else { RRR(0x6EE0E400u, T0, n, s); RRR(0x6E601C00u, T0, n, s); vmov128(d, T0); }
+            return;
         case ZYDIS_MNEMONIC_VSQRTPS: RR(0x6EA1F800u, d, n); return;
         case ZYDIS_MNEMONIC_VSQRTPD: RR(0x6EE1F800u, d, n); return;
         case ZYDIS_MNEMONIC_VRSQRTPS:
@@ -3457,6 +3592,25 @@ u16 ext_insn_written_gprs(const Insn *in) {
     return 0;
 }
 
+u16 ext_insn_used_gprs(const Insn *in) {
+    if (in->op != OP_EXT)
+        return 0;
+    const ExtDecoded *ex = &in->ext;
+    u16 m = ext_insn_written_gprs(in);
+    for (u8 k = 0; k < ex->op_cnt; k++) {
+        if (ex->op_type[k] == EXT_OP_GPR && ex->op_reg[k] < 16)
+            m |= (u16)(1u << ex->op_reg[k]);
+    }
+    ZydisMnemonic mnem = (ZydisMnemonic)ex->mnem;
+    if (mnem == ZYDIS_MNEMONIC_MULX)
+        m |= (u16)(1u << 2); // implicit RDX/EDX
+    else if (mnem == ZYDIS_MNEMONIC_VPCMPISTRI || mnem == ZYDIS_MNEMONIC_PCMPESTRI || mnem == ZYDIS_MNEMONIC_VPCMPESTRI)
+        m |= (u16)((1u << 0) | (1u << 1) | (1u << 2));
+    else if (mnem == ZYDIS_MNEMONIC_MASKMOVDQU || mnem == ZYDIS_MNEMONIC_VMASKMOVDQU)
+        m |= (u16)(1u << 7);
+    return m;
+}
+
 bool ext_insn_t2_forbidden(const Insn *in) {
     if (in->op != OP_EXT)
         return false;
@@ -4161,6 +4315,50 @@ void emit_ext(const Insn *in, int live) {
             int dst = ex->op_reg[0];
             int sf = sz == 8;
             int src1 = ex->op_reg[1];
+            // Wave 2.4: Constant-mask PDEP -> branchless UBFX/BFI unroll for <= 6 contiguous 1-bit runs.
+            if (tr_opt_const_pext && ex->op_type[2] == EXT_OP_GPR &&
+                ex->op_reg[2] < 16 && (tr_const_gpr_mask & (1u << ex->op_reg[2]))) {
+                u64 m = sf ? tr_const_gpr_val[ex->op_reg[2]] : (u32)tr_const_gpr_val[ex->op_reg[2]];
+                u64 full_m = sf ? ~0ULL : 0xFFFFFFFFULL;
+                if (m == 0) {
+                    mov_reg(1, dst, XZR);
+                    return;
+                }
+                if (m == full_m) {
+                    mov_reg(sf, dst, src1);
+                    return;
+                }
+                int lo[7], wid[7], runs = 0;
+                u64 rem = m;
+                while (rem && runs <= 6) {
+                    int b0 = __builtin_ctzll(rem);
+                    u64 sh = rem >> b0;
+                    int w = (~sh == 0ULL) ? (64 - b0) : __builtin_ctzll(~sh);
+                    lo[runs] = b0;
+                    wid[runs] = w;
+                    runs++;
+                    rem &= ~((w >= 64 ? ~0ULL : ((1ULL << w) - 1ULL)) << b0);
+                }
+                if (runs <= 6) {
+                    int out = (dst != src1) ? dst : S1;
+                    int pos = 0;
+                    if (lo[0] == 0) {
+                        ubfx(sf, out, src1, 0, wid[0]);
+                    } else {
+                        mov_reg(1, out, XZR);
+                        bfi(sf, out, src1, lo[0], wid[0]);
+                    }
+                    pos += wid[0];
+                    for (int k = 1; k < runs; k++) {
+                        lsr_imm(sf, S2, src1, pos);
+                        bfi(sf, out, S2, lo[k], wid[k]);
+                        pos += wid[k];
+                    }
+                    if (out != dst)
+                        mov_reg(sf, dst, out);
+                    return;
+                }
+            }
             int mask = ext_gpr_src(in, 2, sz, S0);
             mov_reg(sf, S1, src1);
             mov_reg(sf, S2, mask);
@@ -4185,6 +4383,45 @@ void emit_ext(const Insn *in, int live) {
             int dst = ex->op_reg[0];
             int sf = sz == 8;
             int src1 = ex->op_reg[1];
+            // Wave 2.4: Constant-mask PEXT -> branchless UBFX/BFI unroll for <= 6 contiguous 1-bit runs.
+            if (tr_opt_const_pext && ex->op_type[2] == EXT_OP_GPR &&
+                ex->op_reg[2] < 16 && (tr_const_gpr_mask & (1u << ex->op_reg[2]))) {
+                u64 m = sf ? tr_const_gpr_val[ex->op_reg[2]] : (u32)tr_const_gpr_val[ex->op_reg[2]];
+                u64 full_m = sf ? ~0ULL : 0xFFFFFFFFULL;
+                if (m == 0) {
+                    mov_reg(1, dst, XZR);
+                    return;
+                }
+                if (m == full_m) {
+                    mov_reg(sf, dst, src1);
+                    return;
+                }
+                int lo[7], wid[7], runs = 0;
+                u64 rem = m;
+                while (rem && runs <= 6) {
+                    int b0 = __builtin_ctzll(rem);
+                    u64 sh = rem >> b0;
+                    int w = (~sh == 0ULL) ? (64 - b0) : __builtin_ctzll(~sh);
+                    lo[runs] = b0;
+                    wid[runs] = w;
+                    runs++;
+                    rem &= ~((w >= 64 ? ~0ULL : ((1ULL << w) - 1ULL)) << b0);
+                }
+                if (runs <= 6) {
+                    int out = (dst != src1) ? dst : S1;
+                    int pos = 0;
+                    ubfx(sf, out, src1, lo[0], wid[0]);
+                    pos += wid[0];
+                    for (int k = 1; k < runs; k++) {
+                        ubfx(sf, S2, src1, lo[k], wid[k]);
+                        bfi(sf, out, S2, pos, wid[k]);
+                        pos += wid[k];
+                    }
+                    if (out != dst)
+                        mov_reg(sf, dst, out);
+                    return;
+                }
+            }
             int mask = ext_gpr_src(in, 2, sz, S0);
             mov_reg(sf, S1, src1);
             mov_reg(sf, S2, mask);
@@ -4217,6 +4454,46 @@ void emit_ext(const Insn *in, int live) {
             int dst = ex->op_reg[0];
             int sf = sz == 8;
             int src = ext_gpr_src(in, 1, sz, S0);
+            if (tr_opt_rmif_adx) {
+                // Wave 2.3: FEAT_FlagM2 RMIF zero-MRS/zero-MSR path (preserves all other NZCV bits in hardware!).
+                // ARM64 C == !x86 CF (cc=3 LO means CF==1); ARM64 V == x86 OF (cc=6 VS means OF==1).
+                cset(S2, is_adcx ? 3 : 6);
+                if (!sf) {
+                    mov_reg(0, S1, dst);
+                    mov_reg(0, S0, src);
+                    add_reg(1, 0, 0, S1, S1, S0, 0);
+                    add_reg(1, 0, 0, S1, S1, S2, 0);
+                    mov_reg(0, dst, S1);
+                    if (live & (is_adcx ? F_C : F_V)) {
+                        if (is_adcx) {
+                            logic_reg(1, 1, 1, S1, XZR, S1); // bit 32 = !carry_out
+                            rmif(S1, 31, 2);                 // ROR(S1, 31)[1] = S1[32] -> C
+                        } else {
+                            rmif(S1, 32, 1);                 // ROR(S1, 32)[0] = S1[32] -> V
+                        }
+                    }
+                } else {
+                    add_reg(1, 0, 0, S1, dst, src, 0);
+                    add_reg(1, 0, 0, S1, S1, S2, 0);
+                    if (live & (is_adcx ? F_C : F_V)) {
+                        // Exact unsigned carry-out in bit 63: ((a & b) | ((a | b) & ~sum))[63].
+                        logic_reg(1, 0, 0, S2, dst, src);
+                        logic_reg(1, 1, 0, S3, dst, src);
+                        logic_reg(1, 0, 1, S3, S3, S1);
+                        logic_reg(1, 1, 0, S2, S2, S3);
+                        mov_reg(1, dst, S1);
+                        if (is_adcx) {
+                            logic_reg(1, 1, 1, S2, XZR, S2); // bit 63 = !carry_out
+                            rmif(S2, 62, 2);                 // ROR(S2, 62)[1] = S2[63] -> C
+                        } else {
+                            rmif(S2, 63, 1);                 // ROR(S2, 63)[0] = S2[63] -> V
+                        }
+                    } else {
+                        mov_reg(1, dst, S1);
+                    }
+                }
+                return;
+            }
             mrs_nzcv(S3);
             if (is_adcx) {
                 logic_reg(1, 1, 1, S2, XZR, S3);
@@ -4696,6 +4973,12 @@ void emit_ext(const Insn *in, int live) {
             int res_v = direct_d ? d : T0;
             if (mnem == ZYDIS_MNEMONIC_VSQRTSS || mnem == ZYDIS_MNEMONIC_VSQRTSD) {
                 RR(0x1E21C000u | fsz, res_v, s);
+            } else if (!tr_fpcr_merges_scalar &&
+                       (mnem == ZYDIS_MNEMONIC_VMINSS || mnem == ZYDIS_MNEMONIC_VMINSD ||
+                        mnem == ZYDIS_MNEMONIC_VMAXSS || mnem == ZYDIS_MNEMONIC_VMAXSD)) {
+                bool is_max = mnem == ZYDIS_MNEMONIC_VMAXSS || mnem == ZYDIS_MNEMONIC_VMAXSD;
+                RRR(0x7EA0E400u | fsz, res_v, is_max ? n : s, is_max ? s : n); // fcmgt scalar
+                RRR(0x6E601C00u, res_v, n, s);                                 // bsl
             } else {
                 u32 base = (mnem == ZYDIS_MNEMONIC_VADDSS || mnem == ZYDIS_MNEMONIC_VADDSD) ? 0x1E202800u :
                            (mnem == ZYDIS_MNEMONIC_VSUBSS || mnem == ZYDIS_MNEMONIC_VSUBSD) ? 0x1E203800u :
@@ -4741,12 +5024,13 @@ void emit_ext(const Insn *in, int live) {
             int s = ex->op_type[1] == EXT_OP_VEC
                         ? ex->op_reg[1]
                         : (ext_vldst(isd ? 3 : 2, true, V_MEM, addr_prepare(in, isd ? 8 : 4)), V_MEM);
-            if (trunc) {
-                RR((gsz == 8 ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), gd, s);
-            } else {
-                RR(isd ? 0x1E67C000u : 0x1E27C000u, T0, s);
-                RR((gsz == 8 ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), gd, T0);
-            }
+            // Always use ARMv8.5 FEAT_FRINTTS (FRINT32Z/X, FRINT64Z/X) + FCVTZS for exact x86 Integer Indefinite.
+            u32 frint = (trunc ? (gsz == 8 ? 0x1E294000u : 0x1E284000u)
+                               : (gsz == 8 ? 0x1E29C000u : 0x1E28C000u)) | (isd ? 1u << 22 : 0);
+            if (tr_fpcr_merges_scalar)
+                E(0x6F00E400u | T0); // break FPCR.NEP dependency chain
+            RR(frint, T0, s);
+            RR((gsz == 8 ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), gd, T0);
             return;
         }
         case ZYDIS_MNEMONIC_VCVTSS2SD:
@@ -4814,17 +5098,8 @@ void emit_ext(const Insn *in, int live) {
                 if (is_ps) {
                     RR(0x0E616800u, d, s); // fcvtn vD.2s, vS.2d
                 } else {
-                    if (!tr_precise_flags) {
-                        if (trunc) {
-                            RR(0x4EE1B800u, V_S0, s);
-                        } else {
-                            RR(0x6EE19800u, V_S0, s);
-                            RR(0x4EE1B800u, V_S0, V_S0);
-                        }
-                    } else {
-                        RR(trunc ? 0x4E61E800u : 0x6E61E800u, V_S0, s);
-                        RR(0x4EE1B800u, V_S0, V_S0);
-                    }
+                    RR(trunc ? 0x4E61E800u : 0x6E61E800u, V_S0, s);
+                    RR(0x4EE1B800u, V_S0, V_S0);
                     RR(0x0EA12800u, d, V_S0); // xtn vD.2s, vS0.2d
                 }
             } else {
@@ -4840,22 +5115,10 @@ void emit_ext(const Insn *in, int live) {
                     RR(0x0E616800u, d, s_lo);    // fcvtn vD.2s, s_lo.2d
                     RR(0x4E616800u, d, s_hi);    // fcvtn2 vD.4s, s_hi.2d
                 } else {
-                    if (!tr_precise_flags) {
-                        if (trunc) {
-                            RR(0x4EE1B800u, V_S0, s_lo);
-                            RR(0x4EE1B800u, V_S1, s_hi);
-                        } else {
-                            RR(0x6EE19800u, V_S0, s_lo);
-                            RR(0x4EE1B800u, V_S0, V_S0);
-                            RR(0x6EE19800u, V_S1, s_hi);
-                            RR(0x4EE1B800u, V_S1, V_S1);
-                        }
-                    } else {
-                        RR(trunc ? 0x4E61E800u : 0x6E61E800u, V_S0, s_lo);
-                        RR(0x4EE1B800u, V_S0, V_S0);
-                        RR(trunc ? 0x4E61E800u : 0x6E61E800u, V_S1, s_hi);
-                        RR(0x4EE1B800u, V_S1, V_S1);
-                    }
+                    RR(trunc ? 0x4E61E800u : 0x6E61E800u, V_S0, s_lo);
+                    RR(0x4EE1B800u, V_S0, V_S0);
+                    RR(trunc ? 0x4E61E800u : 0x6E61E800u, V_S1, s_hi);
+                    RR(0x4EE1B800u, V_S1, V_S1);
                     RR(0x0EA12800u, d, V_S0);    // xtn vD.2s, vS0.2d
                     RR(0x4EA12800u, d, V_S1);    // xtn2 vD.4s, vS1.2d
                 }
@@ -4898,13 +5161,6 @@ void emit_ext(const Insn *in, int live) {
                 int dst = lane == 0 ? d : d_hi;
                 if (mnem == ZYDIS_MNEMONIC_VCVTDQ2PS) {
                     RR(0x4E21D800u, dst, src);
-                } else if (!tr_precise_flags) {
-                    if (mnem == ZYDIS_MNEMONIC_VCVTTPS2DQ) {
-                        RR(0x4EA1B800u, dst, src);
-                    } else {
-                        RR(0x6EA19800u, T0, src);
-                        RR(0x4EA1B800u, dst, T0);
-                    }
                 } else {
                     RR(mnem == ZYDIS_MNEMONIC_VCVTPS2DQ ? 0x6E21E800u : 0x4E21E800u, T0, src);
                     RR(0x4EA1B800u, dst, T0);
@@ -5681,30 +5937,27 @@ void emit_ext(const Insn *in, int live) {
                 emit_stop(in->rip, "ext: gather operand");
                 return;
             }
+            // Intel SDM Vol. 2: #UD if any two of dest, idx, mask specify the same register.
+            if (dest == idx || dest == mask || idx == mask) {
+                svc(SVC_UD);
+                return;
+            }
+            // Stage dest low half in v27 and high half in V_S2 so a mid-gather #PF never leaves partial dest with stale mask.
+            vmov128(27, dest);
             if (index_bytes > 16)
                 ymm_load_hi(V_S0, idx);
             if (db == 32) {
                 ymm_load_hi(V_S2, dest);
                 ymm_load_hi(V_S1, mask);
             }
-            int idx_lo = idx;
-            if (idx == dest || idx == mask) {
-                vmov128(27, idx);
-                idx_lo = 27;
-            }
-            int mask_lo = mask;
-            if (mask == dest) {
-                vmov128(28, mask);
-                mask_lo = 28;
-            }
             for (int i = 0; i < nlanes; i++) {
                 int dhalf = (i * data_sz) >= 16;
                 int dlane = ((i * data_sz) & 15) / data_sz;
                 int ihalf = (i * idx_sz) >= 16;
                 int ilane = ((i * idx_sz) & 15) / idx_sz;
-                int mvec = dhalf ? V_S1 : mask_lo;
-                int ivec = ihalf ? V_S0 : idx_lo;
-                int dvec = dhalf ? V_S2 : dest;
+                int mvec = dhalf ? V_S1 : mask;
+                int ivec = ihalf ? V_S0 : idx;
+                int dvec = dhalf ? V_S2 : 27;
                 if (data_sz == 8)
                     umov_d(S0, mvec, dlane);
                 else
@@ -5723,6 +5976,7 @@ void emit_ext(const Insn *in, int live) {
                 ins_gpr(dvec, dlane, S2, data_sz);
                 *skip |= ((u32)(tr_cc - skip) & 0x3fff) << 5;
             }
+            vmov128(dest, 27);
             if (db == 32)
                 ymm_store_hi(V_S2, dest);
             else
