@@ -466,7 +466,10 @@ SECTIONS {
     return blob_c
 
 
-def build_hybrid_engine(repo: Path, work: Path, sdk: Path, bin_dir: Path, res_dir: Path, jobs: int) -> Path:
+def build_hybrid_engine(
+    repo: Path, work: Path, sdk: Path, bin_dir: Path, res_dir: Path, jobs: int,
+    swift_cache: Path | None = None,
+) -> Path:
     print("=== [Stage 1/4] Cross-compiling HybridEngine (CEngine + Swift Engine -> libEngine.a) ===", flush=True)
     hv = repo / "Source/HybridHypervisor"
     cengine = hv / "Sources/CEngine"
@@ -478,6 +481,7 @@ def build_hybrid_engine(repo: Path, work: Path, sdk: Path, bin_dir: Path, res_di
     (eng_pkg / ".build/release").mkdir(parents=True)
     (eng_pkg / "Sources/CEngine").mkdir(parents=True)
     (tmp_eng / "obj").mkdir(parents=True)
+    (tmp_eng / "swift-obj").mkdir(parents=True)
     (tmp_eng / "mod").mkdir(parents=True)
     (tmp_eng / "cengine-mod").mkdir(parents=True)
     shutil.copytree(cengine / "include", eng_pkg / "Sources/CEngine/include")
@@ -508,28 +512,86 @@ def build_hybrid_engine(repo: Path, work: Path, sdk: Path, bin_dir: Path, res_di
     )
 
     swift_files = sorted((hv / "Sources/Engine").glob("*.swift"))
-    eng_o = tmp_eng / "Engine.o"
-    run([
-        "swiftc",
-        "-target", TARGET_TRIPLE,
-        "-sdk", str(sdk),
-        "-resource-dir", str(res_dir),
-        "-I", str(sdk / "usr/lib/swift/shims"),
-        "-I", str(tmp_eng / "cengine-mod"),
-        "-Xcc", f"-I{cengine / 'include'}",
-        "-Xcc", f"-I{cengine / 'third_party/zydis'}",
-        "-Xcc", f"-I{cengine / 'third_party/box64'}",
-        "-Xfrontend", "-disable-emit-type-malloc-for-coro-frame",
-        "-module-name", "Engine",
-        "-O", "-whole-module-optimization",
-        "-parse-as-library",
-        "-emit-object", "-o", str(eng_o),
-        "-emit-module-path", str(tmp_eng / "mod/Engine.swiftmodule"),
-        *[str(f) for f in swift_files],
-    ])
+    swift_obj_dir = tmp_eng / "swift-obj"
+    swift_objs = [swift_obj_dir / f"{f.stem}.o" for f in swift_files]
+    mod_path = tmp_eng / "mod/Engine.swiftmodule"
+
+    # Content-addressed module cache key: swiftc version + target + SDK + flags + *.swift + CEngine/include/**
+    h = hashlib.sha256()
+    h.update(run(["swiftc", "--version"], capture=True).encode("utf-8"))
+    h.update(f"\0{TARGET_TRIPLE}\0{sdk.name}\0-O -whole-module-optimization -parse-as-library -disable-emit-type-malloc-for-coro-frame\0".encode("utf-8"))
+    for meta_name in ("SDKSettings.json", "SDKSettings.plist"):
+        mp = sdk / meta_name
+        if mp.is_file():
+            h.update(meta_name.encode("utf-8") + b"\0" + mp.read_bytes() + b"\0")
+    for f in swift_files:
+        h.update(f.name.encode("utf-8") + b"\0" + f.read_bytes() + b"\0")
+    inc_root = cengine / "include"
+    for hp in sorted(inc_root.rglob("*")):
+        if hp.is_file():
+            h.update(str(hp.relative_to(inc_root)).encode("utf-8") + b"\0" + hp.read_bytes() + b"\0")
+    swift_key = h.hexdigest()[:32]
+
+    cache_hit = False
+    cache_entry = (swift_cache / "objects" / swift_key) if swift_cache else None
+    if cache_entry and (cache_entry / "Engine.swiftmodule").is_file() and all((cache_entry / o.name).is_file() for o in swift_objs):
+        shutil.copyfile(cache_entry / "Engine.swiftmodule", mod_path)
+        total_bytes = mod_path.stat().st_size
+        for o in swift_objs:
+            shutil.copyfile(cache_entry / o.name, o)
+            total_bytes += o.stat().st_size
+        cache_hit = True
+        print(f"Reusing cached Swift Engine module (key={swift_key[:12]}, {len(swift_objs)} objs, {total_bytes / 1024:.1f} KiB)", flush=True)
+
+    if not cache_hit:
+        ofm_path = tmp_eng / "swift-ofm.json"
+        ofm_data = {str(f): {"object": str(swift_obj_dir / f"{f.stem}.o")} for f in swift_files}
+        ofm_path.write_text(json.dumps(ofm_data, indent=2), encoding="utf-8")
+        mc_dir = (swift_cache / "module-cache") if swift_cache else (tmp_eng / "module-cache")
+        mc_dir.mkdir(parents=True, exist_ok=True)
+        run([
+            "swiftc",
+            "-target", TARGET_TRIPLE,
+            "-sdk", str(sdk),
+            "-resource-dir", str(res_dir),
+            "-module-cache-path", str(mc_dir),
+            "-I", str(sdk / "usr/lib/swift/shims"),
+            "-I", str(tmp_eng / "cengine-mod"),
+            "-Xcc", f"-I{cengine / 'include'}",
+            "-Xcc", f"-I{cengine / 'third_party/zydis'}",
+            "-Xcc", f"-I{cengine / 'third_party/box64'}",
+            "-Xfrontend", "-disable-emit-type-malloc-for-coro-frame",
+            "-module-name", "Engine",
+            "-O", "-whole-module-optimization", "-num-threads", str(max(1, jobs)),
+            "-parse-as-library",
+            "-output-file-map", str(ofm_path),
+            "-emit-object", "-emit-module",
+            "-emit-module-path", str(mod_path),
+            *[str(f) for f in swift_files],
+        ])
+        if cache_entry:
+            tmp_stage = cache_entry.parent / f".tmp-{swift_key}-{os.getpid()}"
+            if tmp_stage.exists():
+                shutil.rmtree(tmp_stage)
+            tmp_stage.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(mod_path, tmp_stage / "Engine.swiftmodule")
+            for o in swift_objs:
+                shutil.copyfile(o, tmp_stage / o.name)
+            if cache_entry.exists():
+                shutil.rmtree(cache_entry)
+            tmp_stage.rename(cache_entry)
+            # Keep only the 4 most recent module snapshots to cap cache growth
+            entries = sorted(
+                [p for p in cache_entry.parent.iterdir() if p.is_dir() and not p.name.startswith(".")],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old in entries[4:]:
+                shutil.rmtree(old, ignore_errors=True)
+            print(f"Cached Swift Engine module (key={swift_key[:12]}, {len(swift_objs)} objs)", flush=True)
 
     lib_a = eng_pkg / ".build/release/libEngine.a"
-    run(["llvm-ar", "rcs", str(lib_a), str(eng_o), *[str(o) for o in c_objs]])
+    run(["llvm-ar", "rcs", str(lib_a), *[str(o) for o in swift_objs], *[str(o) for o in c_objs]])
     print(f"Built {lib_a} ({lib_a.stat().st_size / (1024*1024):.2f} MiB)", flush=True)
     return eng_pkg
 
@@ -985,6 +1047,7 @@ def main():
     ap.add_argument("--output-app", type=Path, required=True)
     ap.add_argument("--dist", type=Path, required=True)
     ap.add_argument("--xp-vmware-tools-iso", type=Path, default=None)
+    ap.add_argument("--swift-cache", type=Path, default=None)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     args = ap.parse_args()
 
@@ -994,17 +1057,22 @@ def main():
     aero_dir = args.aero_runtime.resolve()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
+    swift_cache = (
+        args.swift_cache.resolve()
+        if args.swift_cache
+        else (Path(os.environ["SWIFT_CACHE_DIR"]).resolve() if os.environ.get("SWIFT_CACHE_DIR") else None)
+    )
 
     bin_dir, res_dir, cross_ini = setup_toolchain(work, sdk, brew)
 
     # Single-machine multi-process pipelining: overlap aero-runtime (git clone + meson + DXVK)
-    # with HybridEngine (single-threaded swiftc) and QEMU (single-threaded configure + ninja)
+    # with HybridEngine (swiftc + CEngine) and QEMU (configure + ninja)
     # so idle cores during configure/clone/link tails stay saturated.
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         aero_fut = pool.submit(
             build_aero_runtime, work, brew, bin_dir, cross_ini, aero_dir, args.aero_repo, args.jobs
         )
-        eng_pkg = build_hybrid_engine(repo, work, sdk, bin_dir, res_dir, args.jobs)
+        eng_pkg = build_hybrid_engine(repo, work, sdk, bin_dir, res_dir, args.jobs, swift_cache=swift_cache)
         q_bin, q_img = build_qemu(repo, work, sdk, brew, bin_dir, eng_pkg, args.jobs)
         aero_fut.result()
 

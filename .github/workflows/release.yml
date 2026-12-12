@@ -102,6 +102,14 @@ jobs:
           restore-keys: |
             linux-cross-ccache-arm64-v2-
 
+      - name: Restore Swift Engine & SDK module cache
+        uses: actions/cache@v4
+        with:
+          path: .cross-build/cross-cache/swift-cache
+          key: linux-cross-swift-arm64-v1-${{ hashFiles('Source/HybridHypervisor/Sources/Engine/**/*.swift', 'Source/HybridHypervisor/Sources/CEngine/include/**') }}
+          restore-keys: |
+            linux-cross-swift-arm64-v1-
+
       - name: Fetch official Apple MacOSX.sdk (~58 MiB CDN pkg, no Apple ID required)
         run: |
           set -euo pipefail
@@ -153,6 +161,7 @@ jobs:
             --brew-sysroot "/tmp/cb/brew" \
             --aero-runtime "$GITHUB_WORKSPACE/.cross-build/aero-runtime" \
             --aero-repo "${{ github.event.inputs.aero_runtime_repo || 'https://github.com/The-Sequence/aero-on-apple-silicon.git' }}" \
+            --swift-cache "$GITHUB_WORKSPACE/.cross-build/cross-cache/swift-cache" \
             --work "/tmp/cb/work" \
             --output-app "/tmp/cb/out/Virtual Intel Mac.app" \
             --dist "$GITHUB_WORKSPACE/.cross-build/dist" \
