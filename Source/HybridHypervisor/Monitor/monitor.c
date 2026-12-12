@@ -88,6 +88,8 @@ typedef struct {
     u32 hybrid_apic_id_val;
     u32 hybrid_apic_ver_cached;
     u32 hybrid_apic_ver_val;
+    u32 pmtmr_last_tick;
+    u32 pmtmr_last_valid;
     u64 hv_hc_va_cached;
     u64 hv_hc_gpa_cached;
     u64 hvc_ticks_local;
@@ -9494,6 +9496,12 @@ void mon_sync(void) {
                 // Hybrid ACPI PM Timer EL1 fast read (typically port 0x608, 4-byte IN):
                 // read-only c0 seqlock calibrated against QEMU_CLOCK_VIRTUAL every 1s with monotonic floor,
                 // zero VM exit and zero BQL. Pure 64-bit split arithmetic matches muldiv64(vns, 3579545, 1e9) bit-for-bit.
+                // Real x86 LPC/southbridge IN latency is ~800-1500 ns (>=3 PM Timer ticks). Legacy Windows XP/2003
+                // halmacpi.dll (HalpWaitForPmTimerTicks) polls IN 0x608 for 125 ms and permanently disqualifies the
+                // PM Timer (falling back to 3s/CPU 1 Hz RTC UIP calibration) if cumulative consecutive-equal reads
+                // exceed 1000. On Apple Silicon our ~50-80 ns EL1 path hits >1000 duplicate ticks within 0.1 ms,
+                // so when the same vCPU reads the identical 24-bit tick back-to-back we wait until the real 3.579545 MHz
+                // clock crosses the next tick (<=279 ns, bounded at 64 CNTVCT ticks / ~2.67 us before falling back).
                 if (c->hybrid && n == SVC_IN && c->x[R_S1] == 4ULL) {
                     u32 pm_port = __atomic_load_n(&c0->pmtmr_fast_port, __ATOMIC_RELAXED);
                     if (pm_port != 0u && port == (u16)pm_port) {
@@ -9505,8 +9513,14 @@ void mon_sync(void) {
                             __asm__ volatile("dmb ishld" : : : "memory");
                             u32 s2 = __atomic_load_n(&c0->pmtmr_fast_seq, __ATOMIC_RELAXED);
                             if (s1 == s2) {
-                                u64 raw_ns = (RSR(cntvct_el0) + c->tsc_counter_offset) * 125ULL / 3ULL;
-                                if (raw_ns < expire_ns) {
+                                u64 start_cnt = RSR(cntvct_el0);
+                                u64 cur_cnt = start_cnt;
+                                bool fast_ok = false;
+                                u32 out_tick = 0;
+                                for (;;) {
+                                    u64 raw_ns = (cur_cnt + c->tsc_counter_offset) * 125ULL / 3ULL;
+                                    if (raw_ns >= expire_ns)
+                                        break;
                                     i64 vns = (i64)raw_ns + off_ns;
                                     u64 tick = 0ULL;
                                     if (vns > 0) {
@@ -9517,7 +9531,21 @@ void mon_sync(void) {
                                     }
                                     if (tick < floor_tick)
                                         tick = floor_tick;
-                                    c->x[R_S0] = (u32)(tick & 0xffffffu);
+                                    u32 t24 = (u32)(tick & 0xffffffu);
+                                    if (!me->pmtmr_last_valid || t24 != me->pmtmr_last_tick) {
+                                        me->pmtmr_last_tick = t24;
+                                        me->pmtmr_last_valid = 1;
+                                        out_tick = t24;
+                                        fast_ok = true;
+                                        break;
+                                    }
+                                    cur_cnt = RSR(cntvct_el0);
+                                    if (cur_cnt - start_cnt >= 64ULL)
+                                        break;
+                                    __asm__ volatile("yield");
+                                }
+                                if (fast_ok) {
+                                    c->x[R_S0] = out_tick;
                                     break;
                                 }
                             }
@@ -9531,8 +9559,16 @@ void mon_sync(void) {
                 if (c->hybrid) // who wrote a port, for the host to report
                     c->req_a[4] = rip_here(c->elr - 4);
                 hostcall(HC_PORT);
-                if (n == SVC_IN)
+                if (n == SVC_IN) {
                     c->x[R_S0] = c->req_r[0];
+                    if (c->hybrid && c->x[R_S1] == 4ULL) {
+                        u32 pm_port = __atomic_load_n(&c0->pmtmr_fast_port, __ATOMIC_RELAXED);
+                        if (pm_port != 0u && port == (u16)pm_port) {
+                            me->pmtmr_last_tick = (u32)(c->req_r[0] & 0xffffffu);
+                            me->pmtmr_last_valid = 1;
+                        }
+                    }
+                }
                 break;
             }
             case SVC_LDMXCSR: {

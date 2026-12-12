@@ -279,7 +279,14 @@ static void apic_common_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    /* Note: We need at least 1M to map the VAPIC option ROM */
+    /* Note: We need at least 1M to map the VAPIC option ROM.
+     * Under HVDBT, EL1 already handles APIC TPR (0xfee00080) locklessly with zero VM exit;
+     * enabling kvmvapic binary-patches 32-bit Windows XP/2003 halmacpi.dll into OUT 0x7e
+     * (BQL-serialized VM exits) and disables the EL1 TPR fast path. */
+    const char *hvdbt_env = getenv("LC_HVDBT");
+    if (hvdbt_env && hvdbt_env[0] == '1' && !getenv("LC_HVDBT_ALLOW_VAPIC")) {
+        s->vapic_control &= ~VAPIC_ENABLE_MASK;
+    }
     if (!vapic && s->vapic_control & VAPIC_ENABLE_MASK &&
             current_machine->ram_size >= 1024 * 1024) {
         vapic = sysbus_create_simple("kvmvapic", -1, NULL);

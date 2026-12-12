@@ -277,8 +277,7 @@ static void hvdbt_hpet_maybe_calibrate(void)
     if (!__atomic_load_n(&hv.hpet_seq, __ATOMIC_ACQUIRE) || !runstate_is_running()) {
         return;
     }
-    if (__atomic_test_and_set(&hv.hpet_cal_lock, __ATOMIC_ACQUIRE)) {
-        return;
+    while (__atomic_test_and_set(&hv.hpet_cal_lock, __ATOMIC_ACQUIRE)) {
     }
     uint64_t now_check = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (__atomic_load_n(hv.hpet_enabled, __ATOMIC_RELAXED) && now_check < *hv.hpet_expire_ns) {
@@ -295,6 +294,9 @@ static void hvdbt_hpet_maybe_calibrate(void)
         uint64_t t_mid = t1 + ((t2 - t1) >> 1);
         int64_t new_off = (int64_t)(tick * 10ULL) - (int64_t)t_mid;
         uint64_t floor_tick = tick;
+        if (*hv.hpet_floor_tick > floor_tick) {
+            floor_tick = *hv.hpet_floor_tick;
+        }
         if (hv.hpet_was_enabled) {
             int64_t prev_ns = (int64_t)t2 + hv.hpet_last_off;
             uint64_t prev_tick = prev_ns > 0 ? (uint64_t)prev_ns / 10ULL : 0ULL;
@@ -356,8 +358,7 @@ static void hvdbt_pmtmr_maybe_calibrate(uint16_t port)
         getenv("LC_HVDBT_NO_FAST_PMTMR")) {
         return;
     }
-    if (__atomic_test_and_set(&hv.pmtmr_cal_lock, __ATOMIC_ACQUIRE)) {
-        return;
+    while (__atomic_test_and_set(&hv.pmtmr_cal_lock, __ATOMIC_ACQUIRE)) {
     }
     uint64_t now_check = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (__atomic_load_n(hv.pmtmr_port, __ATOMIC_RELAXED) == (uint32_t)port &&
@@ -372,6 +373,9 @@ static void hvdbt_pmtmr_maybe_calibrate(uint16_t port)
         uint64_t t_mid = t1 + ((t2 - t1) >> 1);
         int64_t new_off = vns - (int64_t)t_mid;
         uint64_t floor_tick = vns > 0 ? muldiv64((uint64_t)vns, HVDBT_PM_TIMER_FREQ, NANOSECONDS_PER_SECOND) : 0ULL;
+        if (*hv.pmtmr_floor_tick > floor_tick) {
+            floor_tick = *hv.pmtmr_floor_tick;
+        }
         if (hv.pmtmr_was_enabled && hv.pmtmr_last_port == port) {
             int64_t prev_ns = (int64_t)t2 + hv.pmtmr_last_off;
             uint64_t prev_tick = prev_ns > 0
@@ -564,8 +568,20 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
     uint64_t v = 0;
     /* HPET main counter is lockless_io (seqlock in hw/timer/hpet.c): skip BQL and calibrate EL1 fast read. */
     if (((gpa == 0xfed000f0ULL && (size == 4 || size == 8)) || (gpa == 0xfed000f4ULL && size == 4))) {
-        address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
         hvdbt_hpet_maybe_calibrate();
+#ifdef __APPLE__
+        if (__atomic_load_n(&hv.hpet_seq, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(hv.hpet_enabled, __ATOMIC_RELAXED)) {
+            uint64_t tick64 = 0;
+            address_space_read(&address_space_memory, 0xfed000f0ULL, MEMTXATTRS_UNSPECIFIED, &tick64, 8);
+            uint64_t floor_tick = __atomic_load_n(hv.hpet_floor_tick, __ATOMIC_ACQUIRE);
+            if (tick64 < floor_tick) {
+                tick64 = floor_tick;
+            }
+            return gpa == 0xfed000f4ULL ? (tick64 >> 32) : (size == 4 ? (uint32_t)tick64 : tick64);
+        }
+#endif
+        address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
         return v;
     }
     bql_lock();
@@ -614,8 +630,20 @@ static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
     /* ACPI PM Timer ("acpi-tmr", typically 0x608 on Q35 or 0xb008 on PIIX4) is lockless_io: skip BQL and calibrate EL1 fast read. */
     if (size == 4 && (port == 0x608 || port == 0xb008 || (hv.pmtmr_last_port && port == hv.pmtmr_last_port)) &&
         hvdbt_port_is_acpi_tmr(port)) {
-        address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, 4);
         hvdbt_pmtmr_maybe_calibrate(port);
+        address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, 4);
+#ifdef __APPLE__
+        if (__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(hv.pmtmr_port, __ATOMIC_RELAXED) == (uint32_t)port) {
+            uint64_t floor_tick = __atomic_load_n(hv.pmtmr_floor_tick, __ATOMIC_ACQUIRE);
+            uint32_t floor24 = (uint32_t)(floor_tick & 0xffffffu);
+            /* Never return a backwards 24-bit tick relative to the EL1 monotonic floor at the 1s
+             * recalibration edge (e.g., NTP slew between CLOCK_MONOTONIC and CLOCK_UPTIME_RAW). */
+            if (((v - floor24) & 0xffffffu) >= 0x800000u) {
+                v = floor24;
+            }
+        }
+#endif
         return v;
     }
     bql_lock();
