@@ -346,6 +346,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSMutableDictionary<NSNumber *,NSDictionary *> *additionalMedia;
 @property NSMutableSet<NSNumber *> *imageDevices;
 @property VIMVMwareToolsController *vmwareTools;
+@property NSView *transferHUD;
+@property NSImageView *transferHUDIcon;
+@property NSTextField *transferHUDTitle;
+@property NSTextField *transferHUDDetail;
+@property NSProgressIndicator *transferHUDProgress;
+@property NSButton *transferHUDCancelButton;
+@property NSTimer *transferHUDShowTimer;
+@property NSTimer *transferHUDHideTimer;
+@property VIMFileTransferProgress *pendingTransferProgress;
 @property(nonatomic) BOOL guestComputeActive;
 @property NSLock *vmActivityLock;
 @property id vmActivity;
@@ -995,6 +1004,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         self.vmwareTools.onStateChanged=^{
             VIMSession *session=weakSelf;if(!session)return;
             [session refreshSharingToolbarMenu];
+        };
+        self.vmwareTools.onFileTransferProgress=^(VIMFileTransferProgress *progress) {
+            VIMSession *session=weakSelf;if(!session)return;
+            [session handleFileTransferProgress:progress];
         };
     }
     self.guestComputeActive=NO;
@@ -2987,6 +3000,245 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (void)removeSetupNotice {
     [self.setupNotice removeFromSuperview];self.setupNotice=nil;self.setupNoticeHeading=nil;
+}
+- (void)removeFileTransferHUD {
+    [self.transferHUDShowTimer invalidate];self.transferHUDShowTimer=nil;
+    [self.transferHUDHideTimer invalidate];self.transferHUDHideTimer=nil;
+    self.pendingTransferProgress=nil;
+    [self.transferHUD removeFromSuperview];
+    self.transferHUD=nil;
+    self.transferHUDIcon=nil;
+    self.transferHUDTitle=nil;
+    self.transferHUDDetail=nil;
+    self.transferHUDProgress=nil;
+    self.transferHUDCancelButton=nil;
+}
+- (void)cancelFileTransferHUD:(id)sender {
+    (void)sender;
+    [self.vmwareTools cancelActiveFileTransfer];
+}
+- (void)ensureFileTransferHUD {
+    if(self.transferHUD||!self.window.contentView)return;
+    NSView *content=self.window.contentView;
+    NSView *container=[NSView new];
+    container.wantsLayer=YES;
+    container.layer.shadowColor=NSColor.blackColor.CGColor;
+    container.layer.shadowOpacity=.30;
+    container.layer.shadowRadius=14;
+    container.layer.shadowOffset=CGSizeMake(0,-5);
+    container.translatesAutoresizingMaskIntoConstraints=NO;
+
+    NSVisualEffectView *material=[NSVisualEffectView new];
+    material.material=NSVisualEffectMaterialHUDWindow;
+    material.blendingMode=NSVisualEffectBlendingModeWithinWindow;
+    material.state=NSVisualEffectStateActive;
+    material.wantsLayer=YES;
+    material.layer.cornerRadius=14;
+    material.layer.masksToBounds=YES;
+    material.layer.borderWidth=0.5;
+    material.layer.borderColor=[NSColor separatorColor].CGColor;
+    material.translatesAutoresizingMaskIntoConstraints=NO;
+    [container addSubview:material];
+
+    NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"arrow.down.doc.fill" accessibilityDescription:nil]];
+    icon.contentTintColor=NSColor.controlAccentColor;
+    [icon setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSTextField *title=[NSTextField labelWithString:@""];
+    title.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    title.lineBreakMode=NSLineBreakByTruncatingMiddle;
+    [title setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSStackView *header=[NSStackView stackViewWithViews:@[icon,title]];
+    header.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+    header.alignment=NSLayoutAttributeCenterY;
+    header.spacing=7;
+
+    NSProgressIndicator *bar=[NSProgressIndicator new];
+    bar.style=NSProgressIndicatorStyleBar;
+    bar.controlSize=NSControlSizeSmall;
+    bar.indeterminate=NO;
+    bar.minValue=0;
+    bar.maxValue=100;
+    bar.doubleValue=0;
+    bar.translatesAutoresizingMaskIntoConstraints=NO;
+
+    NSTextField *detail=[NSTextField labelWithString:@""];
+    detail.font=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    detail.textColor=NSColor.secondaryLabelColor;
+    detail.lineBreakMode=NSLineBreakByTruncatingTail;
+
+    NSStackView *stack=[NSStackView stackViewWithViews:@[header,bar,detail]];
+    stack.orientation=NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment=NSLayoutAttributeLeading;
+    stack.spacing=6;
+    stack.translatesAutoresizingMaskIntoConstraints=NO;
+
+    NSButton *cancel=[NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark.circle.fill"
+        accessibilityDescription:VIMLocalized(@"session.cancel-file-transfer", @"Cancel file transfer")]
+        target:self action:@selector(cancelFileTransferHUD:)];
+    cancel.bordered=NO;
+    cancel.toolTip=VIMLocalized(@"session.cancel-file-transfer", @"Cancel file transfer");
+    cancel.translatesAutoresizingMaskIntoConstraints=NO;
+
+    [material addSubview:stack];
+    [material addSubview:cancel];
+    [content addSubview:container positioned:NSWindowAbove relativeTo:self.displayView];
+
+    NSLayoutConstraint *preferredWidth=[container.widthAnchor constraintEqualToConstant:380];
+    preferredWidth.priority=NSLayoutPriorityDefaultHigh;
+    [NSLayoutConstraint activateConstraints:@[
+        preferredWidth,
+        [container.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        [container.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-24],
+        [container.widthAnchor constraintLessThanOrEqualToAnchor:content.widthAnchor constant:-32],
+        [material.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [material.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [material.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [material.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:cancel.leadingAnchor constant:-10],
+        [stack.topAnchor constraintEqualToAnchor:container.topAnchor constant:12],
+        [stack.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-12],
+        [bar.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+        [cancel.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-12],
+        [cancel.topAnchor constraintEqualToAnchor:container.topAnchor constant:10],
+        [cancel.widthAnchor constraintEqualToConstant:22],
+        [cancel.heightAnchor constraintEqualToConstant:22],
+    ]];
+
+    self.transferHUD=container;
+    self.transferHUDIcon=icon;
+    self.transferHUDTitle=title;
+    self.transferHUDDetail=detail;
+    self.transferHUDProgress=bar;
+    self.transferHUDCancelButton=cancel;
+}
+- (void)applyFileTransferProgressToHUD:(VIMFileTransferProgress *)progress {
+    [self ensureFileTransferHUD];
+    if(!self.transferHUD)return;
+    NSString *itemName=progress.currentItemName.length?progress.currentItemName:VIMLocalized(@"session.transfer-files", @"Files");
+    NSString *doneStr=[NSByteCountFormatter stringFromByteCount:(long long)progress.bytesTransferred countStyle:NSByteCountFormatterCountStyleFile];
+    NSString *totalStr=[NSByteCountFormatter stringFromByteCount:(long long)progress.totalBytes countStyle:NSByteCountFormatterCountStyleFile];
+    NSString *speedStr=(progress.bytesPerSecond>=1024.0)
+        ? [NSString stringWithFormat:@"%@/s", [NSByteCountFormatter stringFromByteCount:(long long)progress.bytesPerSecond countStyle:NSByteCountFormatterCountStyleFile]]
+        : nil;
+
+    switch(progress.phase) {
+    case VIMFileTransferPhaseActive: {
+        self.transferHUDIcon.image=[NSImage imageWithSystemSymbolName:@"arrow.down.doc.fill" accessibilityDescription:nil];
+        self.transferHUDIcon.contentTintColor=NSColor.controlAccentColor;
+        if(progress.totalFiles>1) {
+            NSUInteger curIdx=MIN(progress.completedFiles+1,progress.totalFiles);
+            self.transferHUDTitle.stringValue=[NSString stringWithFormat:
+                VIMLocalized(@"session.copying-files-to-vm-count", @"Copying (%lu/%lu) — %@"),
+                (unsigned long)curIdx,(unsigned long)progress.totalFiles,itemName];
+        } else {
+            self.transferHUDTitle.stringValue=[NSString stringWithFormat:
+                VIMLocalized(@"session.copying-file-to-vm", @"Copying to VM — %@"),itemName];
+        }
+        if(progress.totalBytes>0) {
+            if(self.transferHUDProgress.indeterminate) {
+                [self.transferHUDProgress stopAnimation:nil];
+                self.transferHUDProgress.indeterminate=NO;
+            }
+            double pct=100.0*(double)progress.bytesTransferred/(double)progress.totalBytes;
+            self.transferHUDProgress.doubleValue=MIN(100.0,MAX(0.0,pct));
+            self.transferHUDDetail.stringValue=speedStr
+                ? [NSString stringWithFormat:@"%@ / %@  •  %@",doneStr,totalStr,speedStr]
+                : [NSString stringWithFormat:@"%@ / %@",doneStr,totalStr];
+        } else {
+            if(!self.transferHUDProgress.indeterminate) {
+                self.transferHUDProgress.indeterminate=YES;
+                [self.transferHUDProgress startAnimation:nil];
+            }
+            self.transferHUDDetail.stringValue=VIMLocalized(@"session.transfer-preparing", @"Preparing files…");
+        }
+        self.transferHUDCancelButton.hidden=NO;
+        self.transferHUDCancelButton.enabled=YES;
+        break;
+    }
+    case VIMFileTransferPhaseCanceling: {
+        self.transferHUDIcon.image=[NSImage imageWithSystemSymbolName:@"arrow.down.doc.fill" accessibilityDescription:nil];
+        self.transferHUDIcon.contentTintColor=NSColor.secondaryLabelColor;
+        self.transferHUDTitle.stringValue=VIMLocalized(@"session.canceling-transfer", @"Canceling transfer…");
+        self.transferHUDDetail.stringValue=VIMLocalized(@"session.cleaning-up-partial-files", @"Cleaning up partial files in VM…");
+        self.transferHUDCancelButton.enabled=NO;
+        break;
+    }
+    case VIMFileTransferPhaseCompleted: {
+        self.transferHUDIcon.image=[NSImage imageWithSystemSymbolName:@"checkmark.circle.fill" accessibilityDescription:nil];
+        self.transferHUDIcon.contentTintColor=NSColor.systemGreenColor;
+        self.transferHUDTitle.stringValue=VIMLocalized(@"session.transfer-complete", @"Copied to VM");
+        if(self.transferHUDProgress.indeterminate) {
+            [self.transferHUDProgress stopAnimation:nil];
+            self.transferHUDProgress.indeterminate=NO;
+        }
+        self.transferHUDProgress.doubleValue=100.0;
+        self.transferHUDDetail.stringValue=speedStr
+            ? [NSString stringWithFormat:@"%@  •  %@",totalStr,speedStr]
+            : totalStr;
+        self.transferHUDCancelButton.hidden=YES;
+        break;
+    }
+    case VIMFileTransferPhaseCanceled: {
+        self.transferHUDIcon.image=[NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:nil];
+        self.transferHUDIcon.contentTintColor=NSColor.secondaryLabelColor;
+        self.transferHUDTitle.stringValue=VIMLocalized(@"session.transfer-canceled", @"Transfer canceled");
+        self.transferHUDDetail.stringValue=itemName;
+        self.transferHUDCancelButton.hidden=YES;
+        break;
+    }
+    case VIMFileTransferPhaseFailed: {
+        self.transferHUDIcon.image=[NSImage imageWithSystemSymbolName:@"exclamationmark.triangle.fill" accessibilityDescription:nil];
+        self.transferHUDIcon.contentTintColor=NSColor.systemOrangeColor;
+        self.transferHUDTitle.stringValue=VIMLocalized(@"session.transfer-failed", @"File transfer interrupted");
+        self.transferHUDDetail.stringValue=itemName;
+        self.transferHUDCancelButton.hidden=YES;
+        break;
+    }
+    default:
+        break;
+    }
+}
+- (void)handleFileTransferProgress:(VIMFileTransferProgress *)progress {
+    if(!progress||progress.phase==VIMFileTransferPhaseIdle)return;
+    [self.transferHUDHideTimer invalidate];self.transferHUDHideTimer=nil;
+
+    if(progress.phase==VIMFileTransferPhaseActive||progress.phase==VIMFileTransferPhaseCanceling) {
+        self.pendingTransferProgress=progress;
+        BOOL showImmediately=(self.transferHUD!=nil)||
+            (progress.phase==VIMFileTransferPhaseCanceling)||
+            (progress.totalBytes>=2ULL*1024ULL*1024ULL);
+        if(showImmediately) {
+            [self.transferHUDShowTimer invalidate];self.transferHUDShowTimer=nil;
+            [self applyFileTransferProgressToHUD:progress];
+        } else if(!self.transferHUDShowTimer) {
+            __weak VIMSession *weakSelf=self;
+            self.transferHUDShowTimer=[NSTimer scheduledTimerWithTimeInterval:0.12 repeats:NO block:^(NSTimer *timer){
+                (void)timer;
+                VIMSession *session=weakSelf;
+                if(!session||!session.pendingTransferProgress)return;
+                session.transferHUDShowTimer=nil;
+                [session applyFileTransferProgressToHUD:session.pendingTransferProgress];
+            }];
+        }
+        return;
+    }
+
+    [self.transferHUDShowTimer invalidate];self.transferHUDShowTimer=nil;
+    self.pendingTransferProgress=nil;
+    if(!self.transferHUD) {
+        /* Tiny sub-120ms transfer finished before HUD needed to appear; skip flicker. */
+        if(progress.phase==VIMFileTransferPhaseCompleted||progress.phase==VIMFileTransferPhaseCanceled)return;
+    }
+    [self applyFileTransferProgressToHUD:progress];
+    NSTimeInterval hold=(progress.phase==VIMFileTransferPhaseFailed)?1.6:0.65;
+    __weak VIMSession *weakSelf=self;
+    self.transferHUDHideTimer=[NSTimer scheduledTimerWithTimeInterval:hold repeats:NO block:^(NSTimer *timer){
+        (void)timer;
+        [weakSelf removeFileTransferHUD];
+    }];
 }
 - (void)closeSetupNotice:(id)sender {
     self.closedSetupNoticeHeading=self.setupNoticeHeading;
@@ -5132,6 +5384,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     [self.statusTimer invalidate];self.statusTimer=nil;
     [self.resizeTimer invalidate];self.resizeTimer=nil;
     [self.vmwareTools stop];self.vmwareTools=nil;
+    [self removeFileTransferHUD];
     if(self.screenParamsObserver){[NSNotificationCenter.defaultCenter removeObserver:self.screenParamsObserver];self.screenParamsObserver=nil;}
     self.displayView.inputHandler=nil;
     self.displayView.vsyncTickHandler=nil;

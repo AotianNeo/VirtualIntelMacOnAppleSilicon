@@ -578,6 +578,33 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 @implementation VIMStageManifest
 @end
 
+@interface VIMFileTransferProgress ()
+@property(nonatomic, readwrite) VIMFileTransferPhase phase;
+@property(nonatomic, readwrite) BOOL isDragAndDrop;
+@property(nonatomic, readwrite, copy) NSString *currentItemName;
+@property(nonatomic, readwrite) NSUInteger completedFiles;
+@property(nonatomic, readwrite) NSUInteger totalFiles;
+@property(nonatomic, readwrite) uint64_t bytesTransferred;
+@property(nonatomic, readwrite) uint64_t totalBytes;
+@property(nonatomic, readwrite) double bytesPerSecond;
+@end
+
+@implementation VIMFileTransferProgress
+- (id)copyWithZone:(NSZone *)zone
+{
+    VIMFileTransferProgress *copy = [[VIMFileTransferProgress allocWithZone:zone] init];
+    copy.phase = self.phase;
+    copy.isDragAndDrop = self.isDragAndDrop;
+    copy.currentItemName = self.currentItemName;
+    copy.completedFiles = self.completedFiles;
+    copy.totalFiles = self.totalFiles;
+    copy.bytesTransferred = self.bytesTransferred;
+    copy.totalBytes = self.totalBytes;
+    copy.bytesPerSecond = self.bytesPerSecond;
+    return copy;
+}
+@end
+
 @interface VIMHGFSStageTransfer : NSObject
 @property(nonatomic) BOOL isDnD;
 @property(nonatomic) uint32_t sessionID;
@@ -588,6 +615,9 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 @property(nonatomic) uint32_t caseType;
 @property(nonatomic) VIMStageManifest *manifest;
 @property(nonatomic) NSUInteger entryIndex;
+@property(nonatomic) NSUInteger totalFiles;
+@property(nonatomic) NSUInteger completedFiles;
+@property(nonatomic, copy) NSString *currentItemName;
 @property(nonatomic) uint32_t reqSeq;
 @property(nonatomic) uint32_t minReqSeq;
 @property(nonatomic) uint32_t pendingOp;
@@ -596,9 +626,12 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 @property(nonatomic) uint64_t fileOffset;
 @property(nonatomic) uint64_t lastChunkLen;
 @property(nonatomic) uint64_t bytesCommitted;
+@property(nonatomic) int64_t startTimeUs;
+@property(nonatomic) int64_t lastProgressEmitUs;
 @property(nonatomic) BOOL inFlight;
 @property(nonatomic) BOOL suppressCompletionReply;
 @property(nonatomic) BOOL aborting;
+@property(nonatomic) BOOL canceledByUser;
 @property(nonatomic) BOOL failed;
 @property(nonatomic) int64_t lastActivityUs;
 @property(nonatomic) NSMutableArray<VIMStageEntry *> *createdStack;
@@ -2973,6 +3006,45 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     });
 }
 
+- (void)emitTransferProgressOnQueueForTransfer:(VIMHGFSStageTransfer *)tx
+                                         phase:(VIMFileTransferPhase)phase
+                                         force:(BOOL)force
+{
+    if (!tx) {
+        return;
+    }
+    int64_t nowUs = VIMMonotonicUs();
+    if (!force && phase == VIMFileTransferPhaseActive &&
+        (nowUs - tx.lastProgressEmitUs) < 30000LL) {
+        return;
+    }
+    tx.lastProgressEmitUs = nowUs;
+
+    void (^cb)(VIMFileTransferProgress *) = self.onFileTransferProgress;
+    if (!cb) {
+        return;
+    }
+    VIMFileTransferProgress *snap = [VIMFileTransferProgress new];
+    snap.phase = phase;
+    snap.isDragAndDrop = tx.isDnD;
+    snap.currentItemName = tx.currentItemName.length
+        ? tx.currentItemName
+        : (tx.manifest.topRelNames.firstObject ?: @"");
+    snap.completedFiles = tx.completedFiles;
+    snap.totalFiles = tx.totalFiles;
+    snap.bytesTransferred = (phase == VIMFileTransferPhaseCompleted)
+        ? MAX(tx.bytesCommitted, tx.manifest.totalBytes)
+        : tx.bytesCommitted;
+    snap.totalBytes = tx.manifest.totalBytes;
+    double elapsedSec = (double)(nowUs - tx.startTimeUs) / 1000000.0;
+    snap.bytesPerSecond = (elapsedSec > 0.001 && snap.bytesTransferred > 0)
+        ? ((double)snap.bytesTransferred / elapsedSec)
+        : 0.0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        cb(snap);
+    });
+}
+
 - (void)finishActiveTransferOnQueueSuccess:(BOOL)success
 {
     VIMHGFSStageTransfer *tx = _activeTransfer;
@@ -2982,6 +3054,11 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     [tx closeHostFD];
     _activeTransfer = nil;
     tx.inFlight = NO;
+
+    VIMFileTransferPhase finalPhase = success
+        ? VIMFileTransferPhaseCompleted
+        : (tx.canceledByUser ? VIMFileTransferPhaseCanceled : VIMFileTransferPhaseFailed);
+    [self emitTransferProgressOnQueueForTransfer:tx phase:finalPhase force:YES];
 
     VIMTCLOChannel *ch = _tcloChannels[@(tx.hgfsChannelID)];
     if (ch && ch.queue.count > 0) {
@@ -3139,6 +3216,8 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     tx.currentFD = fd;
     tx.fileOffset = 0;
     tx.lastChunkLen = 0;
+    tx.currentItemName = entry.relComponents.lastObject ?: (tx.manifest.topRelNames.firstObject ?: @"");
+    [self emitTransferProgressOnQueueForTransfer:tx phase:VIMFileTransferPhaseActive force:YES];
     tx.reqSeq = ++_hgfsNextReqSeq;
     NSData *pkt = VIMBuildHgfsOpenWriteV3(tx.reqSeq, fullComps, tx.caseType, entry.fileSize);
     [self enqueueGuestHGFSPacketOnQueue:pkt op:kVIMHgfsOpOpenV3 onChannel:ch];
@@ -3243,6 +3322,9 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
         }
         tx.fileOffset += written;
         tx.bytesCommitted += written;
+        [self emitTransferProgressOnQueueForTransfer:tx
+                                               phase:VIMFileTransferPhaseActive
+                                               force:(tx.bytesCommitted >= tx.manifest.totalBytes)];
         if ((uint64_t)written < tx.lastChunkLen) {
             if (tx.fileOffset > (uint64_t)INT64_MAX ||
                 lseek(tx.currentFD, (off_t)tx.fileOffset, SEEK_SET) < 0) {
@@ -3260,6 +3342,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
             [self failActiveTransferOnQueue:@"CloseV3 failed."];
             return;
         }
+        tx.completedFiles++;
         tx.entryIndex++;
         [self stepActiveTransferOnQueue];
         break;
@@ -3309,6 +3392,17 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     tx.stagingComponents = stagingComponents;
     tx.stagingDirCPData = stagingDirCPData;
     tx.manifest = manifest;
+    NSUInteger fileCount = 0;
+    for (VIMStageEntry *e in manifest.entries) {
+        if (!e.isDirectory) {
+            fileCount++;
+        }
+    }
+    tx.totalFiles = fileCount > 0 ? fileCount : manifest.entries.count;
+    tx.completedFiles = 0;
+    tx.currentItemName = manifest.topRelNames.firstObject ?: @"";
+    tx.startTimeUs = VIMMonotonicUs();
+    tx.lastProgressEmitUs = 0;
     if (stagingComponents.count >= 2 &&
         ([stagingComponents[1] isEqualToString:@"drive"] ||
          [stagingComponents[1] isEqualToString:@"unc"])) {
@@ -3318,6 +3412,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     }
 
     _activeTransfer = tx;
+    [self emitTransferProgressOnQueueForTransfer:tx phase:VIMFileTransferPhaseActive force:YES];
     [self stepActiveTransferOnQueue];
 }
 
@@ -3874,6 +3969,10 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
         }
         uint32_t sess = strongSelf->_dndTransport.sessionID;
         if (strongSelf->_activeTransfer && strongSelf->_activeTransfer.isDnD) {
+            strongSelf->_activeTransfer.canceledByUser = YES;
+            [strongSelf emitTransferProgressOnQueueForTransfer:strongSelf->_activeTransfer
+                                                         phase:VIMFileTransferPhaseCanceling
+                                                         force:YES];
             [strongSelf failActiveTransferOnQueue:@"Host canceled drop transfer."];
             return;
         }
@@ -3895,6 +3994,30 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
                                        payload:NULL payloadSize:0];
         }
         [strongSelf resetActiveDnDStateOnQueue];
+    });
+}
+
+- (void)cancelActiveFileTransfer
+{
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_async(_queue, ^{
+        VIMVMwareToolsController *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        VIMHGFSStageTransfer *tx = strongSelf->_activeTransfer;
+        if (!tx) {
+            return;
+        }
+        tx.canceledByUser = YES;
+        [strongSelf emitTransferProgressOnQueueForTransfer:tx
+                                                     phase:VIMFileTransferPhaseCanceling
+                                                     force:YES];
+        if (strongSelf->_tcloChannels[@(tx.hgfsChannelID)] != nil) {
+            [strongSelf failActiveTransferOnQueue:@"User canceled transfer."];
+        } else {
+            [strongSelf finishActiveTransferOnQueueSuccess:NO];
+        }
     });
 }
 

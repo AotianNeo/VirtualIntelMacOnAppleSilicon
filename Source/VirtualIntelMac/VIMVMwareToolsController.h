@@ -2,6 +2,27 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
+    VIMFileTransferPhaseIdle = 0,
+    VIMFileTransferPhaseActive = 1,
+    VIMFileTransferPhaseCanceling = 2,
+    VIMFileTransferPhaseCompleted = 3,
+    VIMFileTransferPhaseFailed = 4,
+    VIMFileTransferPhaseCanceled = 5,
+};
+
+/** Immutable snapshot of an in-progress or completed host->guest file transfer (DnD or CopyPaste). */
+@interface VIMFileTransferProgress : NSObject <NSCopying>
+@property(nonatomic, readonly) VIMFileTransferPhase phase;
+@property(nonatomic, readonly) BOOL isDragAndDrop;
+@property(nonatomic, readonly, copy) NSString *currentItemName;
+@property(nonatomic, readonly) NSUInteger completedFiles;
+@property(nonatomic, readonly) NSUInteger totalFiles;
+@property(nonatomic, readonly) uint64_t bytesTransferred;
+@property(nonatomic, readonly) uint64_t totalBytes;
+@property(nonatomic, readonly) double bytesPerSecond;
+@end
+
 /**
  * Native macOS AppKit host controller for VMware Tools over Contract B
  * (VIM_VMPORT_SOCKET).
@@ -63,6 +84,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 /** Invoked on the main queue if an active peer disconnects unexpectedly. */
 @property(nonatomic, copy, nullable) void (^onConnectionLost)(NSError * _Nullable error);
+
+/** Invoked on the main queue with throttled progress updates for host->guest file transfers. */
+@property(nonatomic, copy, nullable) void (^onFileTransferProgress)(VIMFileTransferProgress *progress);
 
 /** Create a controller listening on a private /tmp/vim-vmport.XXXXXX/vmport socket. */
 - (nullable instancetype)init;
@@ -139,6 +163,9 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (BOOL)performHostDropWithFileURLs:(NSArray<NSURL *> *)fileURLs
                        atGuestPoint:(CGPoint)guestPoint;
+
+/** Cancel any active host->guest file staging transfer (DnD or file CopyPaste) and roll back guest files. */
+- (void)cancelActiveFileTransfer;
 
 #pragma mark - Auto-Fit Resolution & ProMotion Refresh Rate Sync
 

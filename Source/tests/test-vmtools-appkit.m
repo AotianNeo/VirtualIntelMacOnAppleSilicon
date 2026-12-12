@@ -1891,6 +1891,94 @@ int main(int argc, const char *argv[])
                 CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
             }
 
+            /* 10g. onFileTransferProgress emits Active -> Completed and cancelActiveFileTransfer emits Canceling -> Canceled */
+            {
+                NSMutableArray<VIMFileTransferProgress *> *events = [NSMutableArray array];
+                ctrl.onFileTransferProgress = ^(VIMFileTransferProgress *p) {
+                    [events addObject:p];
+                };
+
+                NSString *subProg = [regStageRoot stringByAppendingPathComponent:@"prog_stage"];
+                CHECK([fm createDirectoryAtPath:subProg withIntermediateDirectories:YES attributes:nil error:nil]);
+                const char cpProg[] = "root\0prog_stage";
+                startDrop(@[bigURL], cpProg, sizeof(cpProg) - 1);
+                NSData *req = pollUntilNonEmpty(fd, 2, nil);
+                for (int step = 0; step < 32; step++) {
+                    if (req.length >= 14 + 56 && memcmp(req.bytes, "dnd.transport ", 14) == 0 &&
+                        rd32((const uint8_t *)req.bytes + 14) == 1016u) {
+                        CHECK(rd32((const uint8_t *)req.bytes + 14 + 16) == 0u);
+                        break;
+                    }
+                    CHECK(req.length > 2 && ((const uint8_t *)req.bytes)[0] == 'f' && ((const uint8_t *)req.bytes)[1] == ' ');
+                    size_t repLen = 0;
+                    uint8_t *rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)req.bytes + 2,
+                                                           req.length - 2, &repLen);
+                    NSMutableData *ok = [NSMutableData dataWithBytes:"OK " length:3];
+                    [ok appendBytes:rep + 2 length:repLen - 2];
+                    free(rep);
+                    req = pollUntilNonEmpty(fd, 2, ok);
+                }
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+                pumpMainLoopUntil(^BOOL {
+                    return events.count > 0 && events.lastObject.phase == VIMFileTransferPhaseCompleted;
+                }, 1.0);
+                CHECK(events.count >= 2);
+                CHECK(events.firstObject.phase == VIMFileTransferPhaseActive);
+                CHECK(events.firstObject.totalBytes == 300 * 1024);
+                CHECK([events.lastObject.currentItemName isEqualToString:@"big.bin"]);
+                CHECK(events.lastObject.phase == VIMFileTransferPhaseCompleted);
+                CHECK(events.lastObject.bytesTransferred == 300 * 1024);
+
+                /* Now test user cancel mid-transfer via cancelActiveFileTransfer */
+                [events removeAllObjects];
+                NSString *subCanc = [regStageRoot stringByAppendingPathComponent:@"cancel_stage"];
+                CHECK([fm createDirectoryAtPath:subCanc withIntermediateDirectories:YES attributes:nil error:nil]);
+                const char cpCanc[] = "root\0cancel_stage";
+                startDrop(@[bigURL], cpCanc, sizeof(cpCanc) - 1);
+                NSData *openC = pollUntilNonEmpty(fd, 2, nil);
+                CHECK(rd32((const uint8_t *)openC.bytes + 6) == T_HGFS_OPEN_V3);
+                size_t repLen = 0;
+                uint8_t *rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)openC.bytes + 2,
+                                                       openC.length - 2, &repLen);
+                NSMutableData *okOpen = [NSMutableData dataWithBytes:"OK " length:3];
+                [okOpen appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+                NSData *w1C = pollUntilNonEmpty(fd, 2, okOpen);
+                CHECK(rd32((const uint8_t *)w1C.bytes + 6) == T_HGFS_WRITE_V3);
+
+                [ctrl cancelActiveFileTransfer];
+                rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)w1C.bytes + 2,
+                                              w1C.length - 2, &repLen);
+                NSMutableData *okW1 = [NSMutableData dataWithBytes:"OK " length:3];
+                [okW1 appendBytes:rep + 2 length:repLen - 2];
+                free(rep);
+                NSData *nextC = pollUntilNonEmpty(fd, 2, okW1);
+                for (int step = 0; step < 16; step++) {
+                    if (nextC.length >= 14 + 56 && memcmp(nextC.bytes, "dnd.transport ", 14) == 0 &&
+                        rd32((const uint8_t *)nextC.bytes + 14) == 1016u) {
+                        CHECK(rd32((const uint8_t *)nextC.bytes + 14 + 16) == 1u);
+                        break;
+                    }
+                    rep = vim_hgfs_handle_request(regHgfs, (const uint8_t *)nextC.bytes + 2,
+                                                  nextC.length - 2, &repLen);
+                    NSMutableData *ok = [NSMutableData dataWithBytes:"OK " length:3];
+                    [ok appendBytes:rep + 2 length:repLen - 2];
+                    free(rep);
+                    nextC = pollUntilNonEmpty(fd, 2, ok);
+                }
+                CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+                pumpMainLoopUntil(^BOOL {
+                    return events.count > 0 && events.lastObject.phase == VIMFileTransferPhaseCanceled;
+                }, 1.0);
+                BOOL sawCanceling = NO;
+                for (VIMFileTransferProgress *p in events) {
+                    if (p.phase == VIMFileTransferPhaseCanceling) sawCanceling = YES;
+                }
+                CHECK(sawCanceling);
+                CHECK(events.lastObject.phase == VIMFileTransferPhaseCanceled);
+                ctrl.onFileTransferProgress = nil;
+            }
+
             vim_hgfs_destroy(regHgfs);
         }
 
