@@ -585,6 +585,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [source.widthAnchor constraintEqualToConstant:280].active=YES;
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.source", @"Source:")],source]];
         } else if(images.count<VIMImageSlotCount)[rows addObject:@[NSGridCell.emptyContentView,[self button:VIMLocalized(@"settings.connect-image", @"Connect Image…") action:@selector(chooseDisc:)]]];
+        if(self.machine.windowsGuest)[rows addObject:@[NSGridCell.emptyContentView,[self button:VIMLocalized(@"session.install-vmware-tools", @"Install VMware Tools") action:@selector(installVMwareTools:)]]];
         NSGridView *grid=[NSGridView gridViewWithViews:rows];grid.columnSpacing=12;grid.rowSpacing=14;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
         return VIMColumn(@[grid,VIMText(VIMLocalized(@"vimmachinesettings.connect-iso-cdr-toast-or-unencrypted-dmg-images", @"Connect ISO, CDR, Toast or unencrypted DMG images."),NO)]);
     }
@@ -1330,6 +1331,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)reveal:(id)sender {[NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[self.machine.URL]];}
 - (void)chooseDisc:(id)sender {[VIMSession chooseOpticalMediaForMachine:self.machine window:self.window];}
 - (void)ejectDisc:(id)sender {[VIMSession ejectOpticalMediaForMachine:self.machine window:self.window];}
+- (void)installVMwareTools:(id)sender {[VIMSession installVMwareToolsForMachine:self.machine window:self.window];}
 - (void)copyConnection:(NSButton *)sender {[NSPasteboard.generalPasteboard clearContents];[NSPasteboard.generalPasteboard setString:sender.identifier forType:NSPasteboardTypeString];}
 - (void)openConnection:(NSButton *)sender {
     if(self.hardwareIndex==1&&self.machine.preMetalGuest){

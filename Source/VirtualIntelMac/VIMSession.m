@@ -353,6 +353,22 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property uint32_t lastRequestedRefreshMHz;
 - (void)refreshSharingToolbarMenu;
 @end
+
+@interface VIMVMwareToolsDownloader : NSObject <NSURLSessionDownloadDelegate>
+@property (copy) NSString *downloadKey;
+@property (copy) NSString *destinationPath;
+@property (weak) NSWindow *parentWindow;
+@property NSWindow *sheetWindow;
+@property NSTextField *statusLabel;
+@property NSProgressIndicator *progressBar;
+@property NSURLSession *urlSession;
+@property NSURLSessionDownloadTask *downloadTask;
+@property BOOL cancelled;
+@property BOOL finished;
+@property (copy) void (^completion)(NSString *_Nullable isoPath,NSError *_Nullable error);
+- (void)startWithURL:(NSURL *)url;
+@end
+
 @implementation VIMSession
 + (void)initialize {
     if(self!=VIMSession.class)return;
@@ -3803,18 +3819,86 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
         }];
 }
-static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
-    NSArray<NSString *> *candidates=@[
-        [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/GuestTools/VMware-Tools-XP-winPreVista.iso"],
-        [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads/VMware-Tools-XP-winPreVista.iso"]
-    ];
+static NSMutableSet<NSString *> *VIMActiveVMwareToolsDownloads(void) {
+    static NSMutableSet<NSString *> *active=nil;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{active=[NSMutableSet set];});
+    return active;
+}
+static NSString *VIMVMwareToolsCacheDirectory(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Virtual Intel Mac/GuestTools"];
+}
+static NSDictionary<NSString *,NSString *> *VIMVMwareToolsSpecForGuest(NSString *guest) {
+    if(VIMIsXPWindowsGuest(guest)) {
+        return @{
+            @"filename":@"VMware-Tools-XP-winPreVista.iso",
+            @"url":@"https://packages-prod.broadcom.com/tools/frozen/windows/winPreVista.iso",
+            @"prefix":@"VMware-Tools-XP-winPreVista"
+        };
+    }
+    if([guest isEqual:@"vista"]) {
+        return @{
+            @"filename":@"VMware-tools-windows-11.0.6-15940789.iso",
+            @"url":@"https://packages-prod.broadcom.com/tools/releases/11.0.6/windows/VMware-tools-windows-11.0.6-15940789.iso",
+            @"prefix":@"VMware-tools-windows-11."
+        };
+    }
+    if([guest isEqual:@"win7"]) {
+        return @{
+            @"filename":@"VMware-tools-windows-12.5.4-24964629.iso",
+            @"url":@"https://packages-prod.broadcom.com/tools/releases/12.5.4/windows/VMware-tools-windows-12.5.4-24964629.iso",
+            @"prefix":@"VMware-tools-windows-12."
+        };
+    }
+    return @{
+        @"filename":@"VMware-tools-windows-13.1.10-25901045.iso",
+        @"url":@"https://packages-prod.broadcom.com/tools/releases/13.1.10/windows/VMware-tools-windows-13.1.10-25901045.iso",
+        @"indexURL":@"https://packages-prod.broadcom.com/tools/releases/latest/windows/",
+        @"prefix":@"VMware-tools-windows-13."
+    };
+}
+static BOOL VIMIsValidLocalISOFile(NSString *path) {
+    if(!path.length)return NO;
+    BOOL isDir=NO;
     NSFileManager *fm=NSFileManager.defaultManager;
-    for(NSString *cand in candidates) {
-        BOOL isDir=NO;
-        if(cand.length&&[fm fileExistsAtPath:cand isDirectory:&isDir]&&!isDir)
-            return cand.stringByResolvingSymlinksInPath;
+    if(![fm fileExistsAtPath:path isDirectory:&isDir]||isDir)return NO;
+    NSDictionary *attrs=[fm attributesOfItemAtPath:path error:nil];
+    return [attrs fileSize]>=(1024ULL*1024ULL);
+}
+static NSString *VIMWindowsVMwareToolsISOPathForGuest(NSString *guest) {
+    if(!VIMIsWindowsGuest(guest))return nil;
+    NSDictionary<NSString *,NSString *> *spec=VIMVMwareToolsSpecForGuest(guest);
+    NSString *filename=spec[@"filename"];
+    NSString *prefix=spec[@"prefix"];
+    NSString *bundleDir=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/GuestTools"];
+    NSString *cacheDir=VIMVMwareToolsCacheDirectory();
+    NSString *downloadsDir=[NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+    NSArray<NSString *> *exactCandidates=@[
+        [bundleDir stringByAppendingPathComponent:filename],
+        [cacheDir stringByAppendingPathComponent:filename],
+        [downloadsDir stringByAppendingPathComponent:filename]
+    ];
+    for(NSString *cand in exactCandidates) {
+        if(VIMIsValidLocalISOFile(cand))return cand.stringByResolvingSymlinksInPath;
+    }
+    if(prefix.length) {
+        NSFileManager *fm=NSFileManager.defaultManager;
+        for(NSString *dir in @[bundleDir,cacheDir,downloadsDir]) {
+            NSArray<NSString *> *entries=[[fm contentsOfDirectoryAtPath:dir error:nil]
+                sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+            for(NSString *name in entries.reverseObjectEnumerator) {
+                if([name hasPrefix:prefix]&&[[name pathExtension].lowercaseString isEqual:@"iso"]&&
+                   [name rangeOfString:@"-arm-" options:NSCaseInsensitiveSearch].location==NSNotFound) {
+                    NSString *full=[dir stringByAppendingPathComponent:name];
+                    if(VIMIsValidLocalISOFile(full))return full.stringByResolvingSymlinksInPath;
+                }
+            }
+        }
     }
     return nil;
+}
+static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
+    return VIMWindowsVMwareToolsISOPathForGuest(@"winxp");
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if(item.action==@selector(startAgain:)){item.state=self.task.running?NSControlStateValueOn:NSControlStateValueOff;return !self.task.running;}
@@ -3826,7 +3910,11 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     if(item.action==@selector(toggleUSBDevice:))return self.task.running&&self.shutdownButton.enabled;
     if(item.action==@selector(copyGuestIPAddress:))return self.task.running&&self.networkLinkConnected&&[self.guestIPAddresses containsObject:item.representedObject];
     if(item.action==@selector(ejectOpticalMedia:))return !self.mediaChangePending&&[self.class imageRecordForMachine:self.machine slot:[item.representedObject unsignedIntegerValue]]!=nil;
-    if(item.action==@selector(insertXPWindowsVMwareToolsISO:))return !self.mediaChangePending&&VIMWindowsXPVMwareToolsISOPath()!=nil;
+    if(item.action==@selector(installWindowsVMwareTools:)||item.action==@selector(insertXPWindowsVMwareToolsISO:)) {
+        NSString *guest=self.machine.guest;
+        NSString *dlKey=VIMVMwareToolsSpecForGuest(guest)[@"filename"]?:@"";
+        return VIMIsWindowsGuest(guest)&&!self.mediaChangePending&&![VIMActiveVMwareToolsDownloads() containsObject:dlKey];
+    }
     if(item.action==@selector(sendMenuShortcut:))return self.task.running&&!self.preparing;
     if(item.action==@selector(changeRetinaMode:)) {
         item.state=[self.displayMode isEqual:@[@"space",@"retina",@"scaled"][item.tag]]?NSControlStateValueOn:NSControlStateValueOff;
@@ -3900,13 +3988,18 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
                 item.representedObject=slot;item.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];
             }
         }
-        if(VIMIsXPWindowsGuest(self.machine.guest)) {
-            NSString *toolsISO=VIMWindowsXPVMwareToolsISOPath();
+        if(VIMIsWindowsGuest(self.machine.guest)) {
+            NSString *toolsISO=VIMWindowsVMwareToolsISOPathForGuest(self.machine.guest);
+            NSString *dlKey=VIMVMwareToolsSpecForGuest(self.machine.guest)[@"filename"]?:@"";
+            BOOL downloading=[VIMActiveVMwareToolsDownloads() containsObject:dlKey];
             NSString *currentSlot0=[VIMSession connectedOpticalMediaForMachine:self.machine];
             BOOL toolsInserted=toolsISO.length&&currentSlot0.length&&
                 [currentSlot0.stringByResolvingSymlinksInPath isEqual:toolsISO.stringByResolvingSymlinksInPath];
             [menu addItem:NSMenuItem.separatorItem];
-            NSMenuItem *toolsItem=[self addDeviceItem:@"Insert Windows XP VMware Tools ISO" action:@selector(insertXPWindowsVMwareToolsISO:) toMenu:menu];
+            NSString *title=downloading
+                ?VIMLocalized(@"session.downloading-vmware-tools", @"Downloading VMware Tools…")
+                :VIMLocalized(@"session.install-vmware-tools", @"Install VMware Tools");
+            NSMenuItem *toolsItem=[self addDeviceItem:title action:@selector(installWindowsVMwareTools:) toMenu:menu];
             toolsItem.image=[NSImage imageWithSystemSymbolName:@"wrench.and.screwdriver" accessibilityDescription:nil];
             toolsItem.state=toolsInserted?NSControlStateValueOn:NSControlStateValueOff;
         }
@@ -4777,29 +4870,100 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
 }
 - (void)chooseOpticalMedia:(id)sender {[VIMSession chooseOpticalMediaForMachine:self.machine window:self.window];}
 - (void)ejectOpticalMedia:(NSMenuItem *)sender {[VIMSession ejectImageForMachine:self.machine slot:[sender.representedObject unsignedIntegerValue] window:self.window];}
-- (void)insertXPWindowsVMwareToolsISO:(id)sender {
-    NSString *toolsISO=VIMWindowsXPVMwareToolsISOPath();
-    if(!toolsISO.length) {
-        VIMPresentError(VIMSessionError(@"Windows XP VMware Tools ISO (VMware-Tools-XP-winPreVista.iso) was not found in the application runtime or ~/Downloads."),self.window);
+- (void)installWindowsVMwareTools:(id)sender {[VIMSession installVMwareToolsForMachine:self.machine window:self.window];}
+- (void)insertXPWindowsVMwareToolsISO:(id)sender {[self installWindowsVMwareTools:sender];}
++ (void)installVMwareToolsForMachine:(VIMMachine *)machine window:(nullable NSWindow *)window {
+    if(!machine||!VIMIsWindowsGuest(machine.guest))return;
+    void (^attachISO)(NSString *)=^(NSString *toolsISO){
+        if(!toolsISO.length)return;
+        NSString *resolved=toolsISO.stringByResolvingSymlinksInPath;
+        NSString *current=[VIMSession connectedOpticalMediaForMachine:machine];
+        if(current.length&&[current.stringByResolvingSymlinksInPath isEqual:resolved]) {
+            NSAlert *alert=[NSAlert new];
+            alert.messageText=VIMLocalized(@"session.install-vmware-tools", @"Install VMware Tools");
+            alert.informativeText=VIMLocalized(@"session.vmware-tools-already-mounted", @"VMware Tools disc is already inserted. Open the CD/DVD drive in Windows and run setup.exe or setup64.exe.");
+            VIMSetAppAlertIcon(alert);
+            [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+            VIMPresentAlert(alert,window,nil);
+            return;
+        }
+        void (^doInsert)(void)=^{
+            [VIMSession insertOpticalMedia:resolved machine:machine completion:^(NSError *error){
+                if(error){VIMPresentError(error,window);return;}
+                VIMSession *session=sessions[SessionKey(machine)];
+                if(session&&session.task.running) {
+                    session.guestStatus.stringValue=VIMLocalized(@"session.vmware-tools-mounted", @"VMware Tools disc inserted. Run setup inside Windows to install.");
+                }
+            }];
+        };
+        if(current.length) {
+            [VIMSession insertOpticalMedia:@"" machine:machine completion:^(NSError *ejectError){
+                if(ejectError){VIMPresentError(ejectError,window);return;}
+                doInsert();
+            }];
+        } else {
+            doInsert();
+        }
+    };
+
+    NSString *existingISO=VIMWindowsVMwareToolsISOPathForGuest(machine.guest);
+    if(existingISO.length) {
+        attachISO(existingISO);
         return;
     }
-    NSString *current=[VIMSession connectedOpticalMediaForMachine:self.machine];
-    if(current.length&&[current.stringByResolvingSymlinksInPath isEqual:toolsISO])return;
-    __weak VIMSession *weakSelf=self;
-    void (^attachTools)(void)=^{
-        VIMSession *session=weakSelf;if(!session)return;
-        [VIMSession insertOpticalMedia:toolsISO machine:session.machine completion:^(NSError *error){
-            if(error)VIMPresentError(error,session.window);
-        }];
+
+    NSDictionary<NSString *,NSString *> *spec=VIMVMwareToolsSpecForGuest(machine.guest);
+    NSString *fallbackName=spec[@"filename"];
+    NSString *fallbackURL=spec[@"url"];
+    NSString *indexURL=spec[@"indexURL"];
+    if(!fallbackName.length||!fallbackURL.length)return;
+    if([VIMActiveVMwareToolsDownloads() containsObject:fallbackName])return;
+    [VIMActiveVMwareToolsDownloads() addObject:fallbackName];
+
+    void (^startDownload)(NSURL *,NSString *)=^(NSURL *dlURL,NSString *destName){
+        VIMVMwareToolsDownloader *dl=[VIMVMwareToolsDownloader new];
+        dl.downloadKey=fallbackName;
+        dl.destinationPath=[VIMVMwareToolsCacheDirectory() stringByAppendingPathComponent:destName];
+        dl.parentWindow=window;
+        dl.completion=^(NSString *isoPath,NSError *error){
+            if(error){VIMPresentError(error,window);return;}
+            if(isoPath.length)attachISO(isoPath);
+        };
+        [dl startWithURL:dlURL];
     };
-    if(current.length) {
-        [VIMSession insertOpticalMedia:@"" machine:self.machine completion:^(NSError *ejectError){
-            VIMSession *session=weakSelf;if(!session)return;
-            if(ejectError){VIMPresentError(ejectError,session.window);return;}
-            attachTools();
-        }];
+
+    if(indexURL.length) {
+        NSURL *idx=[NSURL URLWithString:indexURL];
+        NSURLSessionConfiguration *cfg=[NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest=6;
+        cfg.timeoutIntervalForResource=10;
+        NSURLSession *probe=[NSURLSession sessionWithConfiguration:cfg];
+        [[probe dataTaskWithURL:idx completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
+            NSURL *resolvedURL=[NSURL URLWithString:fallbackURL];
+            NSString *resolvedName=fallbackName;
+            if(!err&&data.length) {
+                NSString *html=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                NSRegularExpression *re=[NSRegularExpression regularExpressionWithPattern:@"href=\"(VMware-tools-windows-[0-9][A-Za-z0-9._-]*\\.iso)\"" options:0 error:nil];
+                if(html.length&&re) {
+                    NSArray<NSTextCheckingResult *> *matches=[re matchesInString:html options:0 range:NSMakeRange(0,html.length)];
+                    for(NSTextCheckingResult *m in matches) {
+                        NSString *cand=[html substringWithRange:[m rangeAtIndex:1]];
+                        if([cand rangeOfString:@"-arm-" options:NSCaseInsensitiveSearch].location==NSNotFound) {
+                            NSURL *u=[NSURL URLWithString:cand relativeToURL:idx].absoluteURL;
+                            if(u&&[u.scheme isEqual:@"https"]) {
+                                resolvedURL=u;
+                                resolvedName=cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            [probe finishTasksAndInvalidate];
+            dispatch_async(dispatch_get_main_queue(),^{startDownload(resolvedURL,resolvedName);});
+        }] resume];
     } else {
-        attachTools();
+        startDownload([NSURL URLWithString:fallbackURL],fallbackName);
     }
 }
 - (void)showSoundSettings:(id)sender {[VIMMachineSettings showForMachine:self.machine section:@"Hardware" category:@"Sound" window:self.window];}
@@ -5064,5 +5228,140 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         if(session.machine.windowsGuest)
             [session.vmwareTools requestGuestResolution:pixels];
     }];
+}
+@end
+
+@implementation VIMVMwareToolsDownloader
+- (void)startWithURL:(NSURL *)url {
+    dispatch_async(dispatch_get_main_queue(),^{
+        [self showProgressSheet];
+        NSURLSessionConfiguration *cfg=[NSURLSessionConfiguration defaultSessionConfiguration];
+        cfg.timeoutIntervalForRequest=30;
+        cfg.timeoutIntervalForResource=600;
+        self.urlSession=[NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:NSOperationQueue.mainQueue];
+        self.downloadTask=[self.urlSession downloadTaskWithURL:url];
+        [self.downloadTask resume];
+    });
+}
+- (void)showProgressSheet {
+    NSWindow *sheet=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,400,126)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    sheet.releasedWhenClosed=NO;
+    NSView *content=sheet.contentView;
+    NSTextField *title=[NSTextField labelWithString:VIMLocalized(@"session.downloading-vmware-tools", @"Downloading VMware Tools…")];
+    title.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    title.frame=NSMakeRect(20,88,360,20);
+    [content addSubview:title];
+    self.statusLabel=[NSTextField labelWithString:self.destinationPath.lastPathComponent?:@""];
+    self.statusLabel.font=[NSFont systemFontOfSize:11];
+    self.statusLabel.textColor=NSColor.secondaryLabelColor;
+    self.statusLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;
+    self.statusLabel.frame=NSMakeRect(20,66,360,16);
+    [content addSubview:self.statusLabel];
+    self.progressBar=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20,44,360,16)];
+    self.progressBar.style=NSProgressIndicatorStyleBar;
+    self.progressBar.indeterminate=YES;
+    [self.progressBar startAnimation:nil];
+    [content addSubview:self.progressBar];
+    NSButton *cancel=[NSButton buttonWithTitle:VIMLocalized(@"common.cancel", @"Cancel") target:self action:@selector(cancelDownload:)];
+    cancel.frame=NSMakeRect(300,12,80,24);
+    cancel.keyEquivalent=@"\033";
+    [content addSubview:cancel];
+    self.sheetWindow=sheet;
+    if(self.parentWindow&&self.parentWindow.visible) {
+        [self.parentWindow beginSheet:sheet completionHandler:nil];
+    } else {
+        [sheet center];
+        [sheet makeKeyAndOrderFront:nil];
+    }
+}
+- (void)cancelDownload:(id)sender {
+    self.cancelled=YES;
+    [self.downloadTask cancel];
+    [self finishWithPath:nil error:nil];
+}
+- (void)finishWithPath:(NSString *_Nullable)path error:(NSError *_Nullable)error {
+    if(self.finished)return;
+    self.finished=YES;
+    if(self.sheetWindow) {
+        if(self.parentWindow&&self.sheetWindow.sheetParent==self.parentWindow)
+            [self.parentWindow endSheet:self.sheetWindow];
+        else
+            [self.sheetWindow orderOut:nil];
+        self.sheetWindow=nil;
+    }
+    [self.urlSession invalidateAndCancel];
+    self.urlSession=nil;
+    self.downloadTask=nil;
+    if(self.downloadKey.length)[VIMActiveVMwareToolsDownloads() removeObject:self.downloadKey];
+    void (^cb)(NSString *,NSError *)=self.completion;
+    self.completion=nil;
+    if(cb)cb(path,error);
+}
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)downloadTask
+      didWriteData:(int64_t)bytesWritten totalBytesWritten:(int64_t)totalBytesWritten
+totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    if(self.cancelled||self.finished)return;
+    NSString *done=[NSByteCountFormatter stringFromByteCount:totalBytesWritten countStyle:NSByteCountFormatterCountStyleFile];
+    if(totalBytesExpectedToWrite>0) {
+        if(self.progressBar.indeterminate) {
+            [self.progressBar stopAnimation:nil];
+            self.progressBar.indeterminate=NO;
+            self.progressBar.minValue=0;
+            self.progressBar.maxValue=100;
+        }
+        self.progressBar.doubleValue=100.0*(double)totalBytesWritten/(double)totalBytesExpectedToWrite;
+        NSString *total=[NSByteCountFormatter stringFromByteCount:totalBytesExpectedToWrite countStyle:NSByteCountFormatterCountStyleFile];
+        self.statusLabel.stringValue=[NSString stringWithFormat:@"%@ — %@ / %@",self.destinationPath.lastPathComponent,done,total];
+    } else {
+        self.statusLabel.stringValue=[NSString stringWithFormat:@"%@ — %@",self.destinationPath.lastPathComponent,done];
+    }
+}
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)downloadTask
+didFinishDownloadingToURL:(NSURL *)location {
+    if(self.cancelled||self.finished)return;
+    NSHTTPURLResponse *resp=[downloadTask.response isKindOfClass:NSHTTPURLResponse.class]?(NSHTTPURLResponse *)downloadTask.response:nil;
+    if(resp&&resp.statusCode!=200) {
+        [self finishWithPath:nil error:VIMSessionError([NSString stringWithFormat:
+            VIMLocalized(@"session.vmware-tools-download-failed", @"Couldn’t download VMware Tools (%@). You can also place the ISO in ~/Downloads and try again."),
+            [NSString stringWithFormat:@"HTTP %ld",(long)resp.statusCode]])];
+        return;
+    }
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *dir=self.destinationPath.stringByDeletingLastPathComponent;
+    NSError *fsError=nil;
+    if(![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&fsError]) {
+        [self finishWithPath:nil error:fsError];
+        return;
+    }
+    NSString *partPath=[self.destinationPath stringByAppendingString:@".part"];
+    [fm removeItemAtPath:partPath error:nil];
+    if(![fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:partPath] error:&fsError]) {
+        [self finishWithPath:nil error:fsError];
+        return;
+    }
+    NSError *fmtError=nil;
+    if(!VIMIsValidLocalISOFile(partPath)||!VIMOpticalImageFormat(partPath,&fmtError)) {
+        [fm removeItemAtPath:partPath error:nil];
+        [self finishWithPath:nil error:VIMSessionError([NSString stringWithFormat:
+            VIMLocalized(@"session.vmware-tools-download-failed", @"Couldn’t download VMware Tools (%@). You can also place the ISO in ~/Downloads and try again."),
+            fmtError.localizedDescription?:@"Invalid ISO image"])];
+        return;
+    }
+    [fm removeItemAtPath:self.destinationPath error:nil];
+    if(![fm moveItemAtPath:partPath toPath:self.destinationPath error:&fsError]) {
+        [fm removeItemAtPath:partPath error:nil];
+        [self finishWithPath:nil error:fsError];
+        return;
+    }
+    [self finishWithPath:self.destinationPath.stringByResolvingSymlinksInPath error:nil];
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if(self.cancelled||self.finished)return;
+    if(error) {
+        [self finishWithPath:nil error:VIMSessionError([NSString stringWithFormat:
+            VIMLocalized(@"session.vmware-tools-download-failed", @"Couldn’t download VMware Tools (%@). You can also place the ISO in ~/Downloads and try again."),
+            error.localizedDescription])];
+    }
 }
 @end
