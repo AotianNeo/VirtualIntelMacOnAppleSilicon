@@ -4,7 +4,7 @@ Run x86 and x86-64 Windows (`XP`, `7`, `10`, `11`, `Server`) on Apple Silicon Ma
 
 ## Performance at a Glance
 
-![Measured Performance on Apple M5 Pro](docs/benchmarks.svg)
+![Measured Performance on Apple M5 Pro vs. Core i9-12900K](docs/benchmarks.svg)
 
 ## Download the Latest Build
 
