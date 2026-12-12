@@ -831,6 +831,7 @@ struct vmsvga3d_state_s {
     uint64_t trace_vgpu9_last_present_3d_cmd;
     size_t surface_bytes;
     size_t shader_bytes;
+    void *d3d9_ff_color_ps[3];
     uint64_t dx_context_active_mask[SVGA3D_MAX_CONTEXT_IDS / 64u];
 };
 
@@ -914,6 +915,13 @@ static void vmsvga3d_shader_native_reset_all(struct vmsvga_state_s *s)
 
     if (s == NULL || (state = s->svga3d) == NULL) {
         return;
+    }
+
+    for (shid = 0; shid < G_N_ELEMENTS(state->d3d9_ff_color_ps); shid++) {
+        if (state->d3d9_ff_color_ps[shid] != NULL) {
+            vmsvga3d_dxvk_shader_destroy(state->d3d9_ff_color_ps[shid]);
+            state->d3d9_ff_color_ps[shid] = NULL;
+        }
     }
 
     for (cid = 0; cid < SVGA3D_MAX_CONTEXT_IDS; cid++) {

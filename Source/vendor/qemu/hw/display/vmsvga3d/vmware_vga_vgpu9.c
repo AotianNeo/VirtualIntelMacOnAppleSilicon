@@ -3847,6 +3847,243 @@ static bool vmsvga3d_dxvk_apply_context_textures(
     return true;
 }
 
+/*
+ * Work around a MoltenVK / SPIRV-Cross descriptor aliasing bug in DXVK's
+ * precompiled fixed-function fragment shader (d3d9_ff_frag.spv), which emits
+ * both OpImageSampleImplicitLod and OpImageSampleDrefImplicitLod on the same
+ * Set=1/Binding=0 `t2d` texture array.  SPIRV-Cross statically promotes the
+ * aliased array to `depth2d<float>`, collapsing every fixed-function 2D color
+ * texture sample (such as ANGLE D3D9 / vm3dum.dll StretchRect swapchain blits
+ * in Chromium/Supermium on Windows XP) into single-channel red grayscale
+ * `(R, R, R, 1)`.
+ *
+ * When a draw uses the fixed-function pixel pipeline (ps == INVALID) with a
+ * standard single-stage 2D color texture, bind an equivalent cached ps_2_0
+ * shader compiled via dxbc-spirv (where color descriptors remain strictly
+ * `texture2d<float>`).  Set VMVGA_FF_COLOR_PS=0 to opt out.
+ */
+static void *vmsvga3d_d3d9_select_ff_color_ps(
+    struct vmsvga_state_s *s, const VMSVGA3DContext *context,
+    uint32_t vertex_decl_count, const SVGA3dVertexDecl *vertex_decls)
+{
+    static int enabled = -1;
+    uint32_t tex0_sid;
+    VMSVGA3DSurface *tex0;
+    uint32_t color_op, color_arg1, color_arg2;
+    uint32_t alpha_op, alpha_arg1, alpha_arg2;
+    bool has_diffuse = false;
+    bool has_texcoord0 = false;
+    bool need_diffuse_mul = false;
+    bool force_opaque_alpha = false;
+    uint32_t slot;
+    uint32_t i;
+
+    if (enabled < 0) {
+        enabled = g_strcmp0(getenv("VMVGA_FF_COLOR_PS"), "0") != 0;
+    }
+    if (!enabled || s == NULL || s->svga3d == NULL || s->dxvk == NULL ||
+        context == NULL) {
+        return NULL;
+    }
+
+    if (!context->texture_state[0][SVGA3D_TS_BIND_TEXTURE].valid) {
+        return NULL;
+    }
+    tex0_sid = context->texture_state[0][SVGA3D_TS_BIND_TEXTURE].value;
+    if (tex0_sid == SVGA3D_INVALID_ID || tex0_sid >= SVGA3D_MAX_SURFACE_IDS) {
+        return NULL;
+    }
+    tex0 = s->svga3d->surfaces[tex0_sid];
+    if (tex0 == NULL || tex0->mip_count == 0 ||
+        tex0->mips[0].size.depth != 1 ||
+        (tex0->surface_flags & SVGA3D_SURFACE_CUBEMAP) != 0 ||
+        vmsvga3d_d3d9_depth_format(vmsvga3d_d3d9_surface_format(tex0->format))) {
+        return NULL;
+    }
+
+    if ((context->render_state[SVGA3D_RS_FOGENABLE].valid &&
+         context->render_state[SVGA3D_RS_FOGENABLE].value != 0) ||
+        (context->render_state[SVGA3D_RS_ALPHATESTENABLE].valid &&
+         context->render_state[SVGA3D_RS_ALPHATESTENABLE].value != 0) ||
+        (context->render_state[SVGA3D_RS_SPECULARENABLE].valid &&
+         context->render_state[SVGA3D_RS_SPECULARENABLE].value != 0)) {
+        return NULL;
+    }
+
+    if (context->texture_state[0][SVGA3D_TS_TEXTURETRANSFORMFLAGS].valid &&
+        context->texture_state[0][SVGA3D_TS_TEXTURETRANSFORMFLAGS].value !=
+            SVGA3D_TEX_TRANSFORM_OFF) {
+        return NULL;
+    }
+    if (context->texture_state[0][SVGA3D_TS_TEXCOORDINDEX].valid &&
+        context->texture_state[0][SVGA3D_TS_TEXCOORDINDEX].value != 0) {
+        return NULL;
+    }
+
+    for (i = 1; i < VMSVGA3D_D3D9_MAX_TEXTURE_STAGES; i++) {
+        if (context->texture_state[i][SVGA3D_TS_COLOROP].valid &&
+            context->texture_state[i][SVGA3D_TS_COLOROP].value !=
+                SVGA3D_TC_DISABLE) {
+            return NULL;
+        }
+        if (context->texture_state[i][SVGA3D_TS_ALPHAOP].valid &&
+            context->texture_state[i][SVGA3D_TS_ALPHAOP].value !=
+                SVGA3D_TC_DISABLE) {
+            return NULL;
+        }
+    }
+
+    /* D3D9 stage-0 defaults: COLOROP=MODULATE(TEXTURE, CURRENT/DIFFUSE),
+     * ALPHAOP=SELECTARG1(TEXTURE). */
+    color_op = context->texture_state[0][SVGA3D_TS_COLOROP].valid
+                   ? context->texture_state[0][SVGA3D_TS_COLOROP].value
+                   : SVGA3D_TC_MODULATE;
+    color_arg1 = context->texture_state[0][SVGA3D_TS_COLORARG1].valid
+                     ? context->texture_state[0][SVGA3D_TS_COLORARG1].value
+                     : SVGA3D_TA_TEXTURE;
+    color_arg2 = context->texture_state[0][SVGA3D_TS_COLORARG2].valid
+                     ? context->texture_state[0][SVGA3D_TS_COLORARG2].value
+                     : SVGA3D_TA_PREVIOUS;
+
+    alpha_op = context->texture_state[0][SVGA3D_TS_ALPHAOP].valid
+                   ? context->texture_state[0][SVGA3D_TS_ALPHAOP].value
+                   : SVGA3D_TC_SELECTARG1;
+    alpha_arg1 = context->texture_state[0][SVGA3D_TS_ALPHAARG1].valid
+                     ? context->texture_state[0][SVGA3D_TS_ALPHAARG1].value
+                     : SVGA3D_TA_TEXTURE;
+    alpha_arg2 = context->texture_state[0][SVGA3D_TS_ALPHAARG2].valid
+                     ? context->texture_state[0][SVGA3D_TS_ALPHAARG2].value
+                     : SVGA3D_TA_PREVIOUS;
+
+    if (color_op == SVGA3D_TC_SELECTARG1) {
+        if (color_arg1 != SVGA3D_TA_TEXTURE) {
+            return NULL;
+        }
+    } else if (color_op == SVGA3D_TC_MODULATE) {
+        bool t1 = (color_arg1 == SVGA3D_TA_TEXTURE) &&
+                  (color_arg2 == SVGA3D_TA_DIFFUSE ||
+                   color_arg2 == SVGA3D_TA_PREVIOUS);
+        bool t2 = (color_arg2 == SVGA3D_TA_TEXTURE) &&
+                  (color_arg1 == SVGA3D_TA_DIFFUSE ||
+                   color_arg1 == SVGA3D_TA_PREVIOUS);
+        if (!t1 && !t2) {
+            return NULL;
+        }
+    } else {
+        return NULL;
+    }
+
+    if (alpha_op == SVGA3D_TC_SELECTARG1) {
+        if (alpha_arg1 == SVGA3D_TA_DIFFUSE ||
+            alpha_arg1 == SVGA3D_TA_PREVIOUS) {
+            force_opaque_alpha = true;
+        } else if (alpha_arg1 != SVGA3D_TA_TEXTURE) {
+            return NULL;
+        }
+    } else if (alpha_op == SVGA3D_TC_MODULATE) {
+        bool t1 = (alpha_arg1 == SVGA3D_TA_TEXTURE) &&
+                  (alpha_arg2 == SVGA3D_TA_DIFFUSE ||
+                   alpha_arg2 == SVGA3D_TA_PREVIOUS);
+        bool t2 = (alpha_arg2 == SVGA3D_TA_TEXTURE) &&
+                  (alpha_arg1 == SVGA3D_TA_DIFFUSE ||
+                   alpha_arg1 == SVGA3D_TA_PREVIOUS);
+        if (!t1 && !t2) {
+            return NULL;
+        }
+    } else if (alpha_op == SVGA3D_TC_DISABLE) {
+        force_opaque_alpha = true;
+    } else {
+        return NULL;
+    }
+
+    for (i = 0; i < vertex_decl_count; i++) {
+        if (vertex_decls[i].identity.usage == SVGA3D_DECLUSAGE_COLOR &&
+            vertex_decls[i].identity.usageIndex == 0) {
+            has_diffuse = true;
+        } else if (vertex_decls[i].identity.usage == SVGA3D_DECLUSAGE_TEXCOORD &&
+                   vertex_decls[i].identity.usageIndex == 0) {
+            has_texcoord0 = true;
+        }
+    }
+    if (!has_texcoord0 &&
+        context->bound_shader[SVGA3D_SHADERTYPE_VS - SVGA3D_SHADERTYPE_MIN] ==
+            SVGA3D_INVALID_ID) {
+        return NULL;
+    }
+
+    if (has_diffuse && (color_op == SVGA3D_TC_MODULATE ||
+                        alpha_op == SVGA3D_TC_MODULATE)) {
+        if (force_opaque_alpha) {
+            return NULL;
+        }
+        need_diffuse_mul = true;
+    } else if (has_diffuse && force_opaque_alpha) {
+        return NULL;
+    }
+
+    if (need_diffuse_mul) {
+        slot = 2;
+    } else if (force_opaque_alpha) {
+        slot = 1;
+    } else {
+        slot = 0;
+    }
+
+    if (s->svga3d->d3d9_ff_color_ps[slot] == NULL) {
+        static const uint32_t ps_tex2d[] = {
+            UINT32_C(0xffff0200),                               /* ps_2_0           */
+            UINT32_C(0x0200001f), UINT32_C(0x80000000),
+            UINT32_C(0xb0030000),                               /* dcl t0.xy        */
+            UINT32_C(0x0200001f), UINT32_C(0x90000000),
+            UINT32_C(0xa00f0800),                               /* dcl_2d s0        */
+            UINT32_C(0x03000042), UINT32_C(0x800f0000),
+            UINT32_C(0xb0e40000), UINT32_C(0xa0e40800),         /* texld r0, t0, s0 */
+            UINT32_C(0x02000001), UINT32_C(0x800f0800),
+            UINT32_C(0x80e40000),                               /* mov oC0, r0      */
+            UINT32_C(0x0000ffff),                               /* end              */
+        };
+        static const uint32_t ps_tex2d_opaque[] = {
+            UINT32_C(0xffff0200),                               /* ps_2_0           */
+            UINT32_C(0x05000051), UINT32_C(0xa00f0000),
+            UINT32_C(0x3f800000), UINT32_C(0x3f800000),
+            UINT32_C(0x3f800000), UINT32_C(0x3f800000),         /* def c0, 1,1,1,1  */
+            UINT32_C(0x0200001f), UINT32_C(0x80000000),
+            UINT32_C(0xb0030000),                               /* dcl t0.xy        */
+            UINT32_C(0x0200001f), UINT32_C(0x90000000),
+            UINT32_C(0xa00f0800),                               /* dcl_2d s0        */
+            UINT32_C(0x03000042), UINT32_C(0x800f0000),
+            UINT32_C(0xb0e40000), UINT32_C(0xa0e40800),         /* texld r0, t0, s0 */
+            UINT32_C(0x02000001), UINT32_C(0x80080000),
+            UINT32_C(0xa0000000),                               /* mov r0.w, c0.x   */
+            UINT32_C(0x02000001), UINT32_C(0x800f0800),
+            UINT32_C(0x80e40000),                               /* mov oC0, r0      */
+            UINT32_C(0x0000ffff),                               /* end              */
+        };
+        static const uint32_t ps_tex2d_diffuse[] = {
+            UINT32_C(0xffff0200),                               /* ps_2_0           */
+            UINT32_C(0x0200001f), UINT32_C(0x80000000),
+            UINT32_C(0x900f0000),                               /* dcl v0           */
+            UINT32_C(0x0200001f), UINT32_C(0x80000000),
+            UINT32_C(0xb0030000),                               /* dcl t0.xy        */
+            UINT32_C(0x0200001f), UINT32_C(0x90000000),
+            UINT32_C(0xa00f0800),                               /* dcl_2d s0        */
+            UINT32_C(0x03000042), UINT32_C(0x800f0000),
+            UINT32_C(0xb0e40000), UINT32_C(0xa0e40800),         /* texld r0, t0, s0 */
+            UINT32_C(0x03000005), UINT32_C(0x800f0000),
+            UINT32_C(0x80e40000), UINT32_C(0x90e40000),         /* mul r0, r0, v0   */
+            UINT32_C(0x02000001), UINT32_C(0x800f0800),
+            UINT32_C(0x80e40000),                               /* mov oC0, r0      */
+            UINT32_C(0x0000ffff),                               /* end              */
+        };
+        const uint32_t *bc = (slot == 2) ? ps_tex2d_diffuse :
+                             (slot == 1) ? ps_tex2d_opaque : ps_tex2d;
+        s->svga3d->d3d9_ff_color_ps[slot] = vmsvga3d_dxvk_shader_create(
+            s->dxvk, VMSVGA3D_D3D9_SHADER_STAGE_PIXEL, bc);
+    }
+
+    return s->svga3d->d3d9_ff_color_ps[slot];
+}
+
 static bool vmsvga3d_dxvk_apply_context_shaders(
     struct vmsvga_state_s *s, VMSVGA3DContext *context, bool full_replay)
 {
@@ -4739,6 +4976,17 @@ VMSVGA3DD3D9AccelResult vmsvga3d_d3d9_runtime_draw_primitives(
             s, context, full_replay || (force_mask & 16u))) {
         failure_stage = "apply-shaders";
         goto out;
+    }
+
+    if (context->bound_shader[SVGA3D_SHADERTYPE_PS - SVGA3D_SHADERTYPE_MIN] ==
+        SVGA3D_INVALID_ID) {
+        void *ff_ps = vmsvga3d_d3d9_select_ff_color_ps(
+            s, context, vertex_decl_count, vertex_decls);
+        if (!vmsvga3d_dxvk_shader_bind(
+                s->dxvk, VMSVGA3D_D3D9_SHADER_STAGE_PIXEL, ff_ps)) {
+            failure_stage = "apply-ff-color-ps";
+            goto out;
+        }
     }
 
     ps8_target_sid = context->render_targets[SVGA3D_RT_COLOR0].sid;
