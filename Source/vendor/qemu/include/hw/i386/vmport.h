@@ -25,4 +25,9 @@ static inline void vmport_init(ISABus *bus)
 
 void vmport_register(VMPortCommand command, VMPortReadFunc *func, void *opaque);
 
+bool vmport_hb_bulk_transfer(CPUState *cs, bool is_write, uint64_t addr,
+                             uint64_t count, uint64_t *copied_out,
+                             void (*note_write)(void *opaque, hwaddr gpa, uint64_t len),
+                             void *note_opaque);
+
 #endif

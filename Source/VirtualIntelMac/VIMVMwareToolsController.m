@@ -26,7 +26,8 @@ static const uint32_t kVMPortCPV4MaxPayload = (kVMPortCPV4MaxPacket - kVMPortCPV
 static const uint32_t kVMPortCPV4MaxBinary = (1u << 22); /* 4 MiB */
 static const int64_t kVMPortCPPollTimeoutUs = 5000000LL;
 static const NSUInteger kVMPortTCLOMaxPending = 64u;
-enum { kVIMStageWriteChunkSize = 32768u };
+enum { kVIMStageWriteChunkSize = 262144u }; /* 256 KiB (safely within HGFS_LARGE_IO_MAX = 508 KiB) */
+static const int64_t kVIMStageStallTimeoutUs = 15000000LL; /* 15s watchdog so guest Explorer never deadlocks */
 static const NSUInteger kVIMMaxStageFiles = 4096u;
 static const NSUInteger kVIMMaxStageDepth = 32u;
 static const uint64_t kVIMMaxStageTotalBytes = (512ULL * 1024ULL * 1024ULL); /* 512 MiB */
@@ -599,6 +600,7 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 @property(nonatomic) BOOL suppressCompletionReply;
 @property(nonatomic) BOOL aborting;
 @property(nonatomic) BOOL failed;
+@property(nonatomic) int64_t lastActivityUs;
 @property(nonatomic) NSMutableArray<VIMStageEntry *> *createdStack;
 @property(nonatomic) NSUInteger cleanupIndex;
 @end
@@ -2954,7 +2956,21 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     [cmd appendData:hgfsPkt];
     _activeTransfer.pendingOp = op;
     _activeTransfer.inFlight = YES;
+    _activeTransfer.lastActivityUs = VIMMonotonicUs();
     [self enqueueTCLOCommandData:cmd onChannel:ch];
+    uint32_t watchSeq = _activeTransfer.reqSeq;
+    VIMHGFSStageTransfer *watchTx = _activeTransfer;
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kVIMStageStallTimeoutUs * 1000LL)),
+                   _queue, ^{
+        VIMVMwareToolsController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_activeTransfer != watchTx ||
+            !watchTx.inFlight || watchTx.reqSeq != watchSeq) {
+            return;
+        }
+        watchTx.inFlight = NO;
+        [strongSelf finishActiveTransferOnQueueSuccess:NO];
+    });
 }
 
 - (void)finishActiveTransferOnQueueSuccess:(BOOL)success
@@ -3056,10 +3072,11 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     }
 
     if (tx.currentHandle != kVIMHgfsInvalidHandle) {
-        uint8_t buf[kVIMStageWriteChunkSize];
+        NSMutableData *bufData = [NSMutableData dataWithLength:kVIMStageWriteChunkSize];
+        uint8_t *buf = bufData.mutableBytes;
         ssize_t n = -1;
         do {
-            n = read(tx.currentFD, buf, sizeof(buf));
+            n = read(tx.currentFD, buf, kVIMStageWriteChunkSize);
         } while (n < 0 && errno == EINTR);
 
         if (n < 0) {

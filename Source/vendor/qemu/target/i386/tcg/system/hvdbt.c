@@ -31,6 +31,7 @@
 #include "system/reset.h"
 #include "hw/i386/apic.h"
 #include "hw/i386/apic_internal.h"
+#include "hw/i386/vmport.h"
 #include "hw/i386/x86.h"
 #include "system/address-spaces.h"
 #include "system/cpu-timers.h"
@@ -2525,6 +2526,64 @@ static void hvdbt_prepare_step(CPUState *cs)
         CF_NO_GOTO_TB | CF_NO_GOTO_PTR | CF_HANDOFF_GUARD | instructions;
 }
 
+static void hvdbt_vmport_hb_note_gpa(void *opaque, hwaddr gpa, uint64_t len)
+{
+    (void)opaque;
+    EngineHandle *engine = __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE);
+    if (engine && len > 0) {
+        engine_note_write(engine, gpa, len);
+    }
+}
+
+/* Accelerate VMware GuestRPC high-bandwidth backdoor REP INSB (F3 6C) / REP OUTSB (F3 6E) on port 0x5659
+ * with page-granularity direct host-RAM memcpy instead of falling back to TCG 1-byte-per-BQL-lock loops. */
+static bool hvdbt_try_vmport_hb_bulk(CPUState *cs)
+{
+    if (!hv.vmport_present) {
+        return false;
+    }
+    CPUX86State *env = cpu_env(cs);
+    if ((env->regs[R_EDX] & 0xffffu) != 0x5659u ||
+        (uint32_t)env->regs[R_EAX] != 0x564D5868u ||
+        (env->regs[R_EBX] & 0xffffu) != 0u ||
+        (env->eflags & DF_MASK) != 0u) {
+        return false;
+    }
+    uint8_t code[2] = { 0, 0 };
+    if (cpu_memory_rw_debug(cs, env->eip, code, 2, false) != 0 ||
+        code[0] != 0xf3u || (code[1] != 0x6cu && code[1] != 0x6eu)) {
+        return false;
+    }
+    bool is_write = (code[1] == 0x6eu);
+    if (env->segs[is_write ? R_DS : R_ES].base != 0) {
+        return false;
+    }
+    bool is_64 = (env->hflags & HF_CS64_MASK) != 0;
+    uint64_t cnt = is_64 ? env->regs[R_ECX] : (uint32_t)env->regs[R_ECX];
+    if (cnt == 0) {
+        env->eip += 2;
+        return true;
+    }
+    int ptr_reg = is_write ? R_ESI : R_EDI;
+    uint64_t addr = is_64 ? env->regs[ptr_reg] : (uint32_t)env->regs[ptr_reg];
+    uint64_t copied = 0;
+    if (!vmport_hb_bulk_transfer(cs, is_write, addr, cnt, &copied,
+                                 hvdbt_vmport_hb_note_gpa, NULL)) {
+        return false;
+    }
+    uint64_t new_ptr = addr + copied;
+    uint64_t new_cnt = cnt - copied;
+    env->regs[ptr_reg] = is_64 ? new_ptr : (uint32_t)new_ptr;
+    env->regs[R_ECX] = is_64 ? new_cnt : (uint32_t)new_cnt;
+    if (new_cnt == 0) {
+        env->eip += 2;
+        return true;
+    }
+    /* Partial transfer stopped at an unmapped/RO page boundary: leave EIP on F3 6C/6E
+     * so TCG executes the faulting byte and delivers the architectural #PF. */
+    return false;
+}
+
 static void hvdbt_run(CPUState *cs)
 {
     HvCpu *cpu = HV(cs);
@@ -2590,7 +2649,9 @@ static void hvdbt_run(CPUState *cs)
 
     switch (result) {
     case ENGINE_RUN_FALLBACK:
-        hvdbt_prepare_step(cs);
+        if (!hvdbt_try_vmport_hb_bulk(cs)) {
+            hvdbt_prepare_step(cs);
+        }
         break;
     case ENGINE_RUN_BOUNDARY: /* whatever asked for the stop is in TCG's loop now */
         break;

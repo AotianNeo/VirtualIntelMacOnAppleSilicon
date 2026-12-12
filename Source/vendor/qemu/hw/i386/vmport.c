@@ -312,4 +312,14 @@ static void vmport_register_types(void)
     type_register_static(&vmport_info);
 }
 
+bool vmport_hb_bulk_transfer(CPUState *cs, bool is_write, uint64_t addr,
+                             uint64_t count, uint64_t *copied_out,
+                             void (*note_write)(void *opaque, hwaddr gpa, uint64_t len),
+                             void *note_opaque)
+{
+    (void)cs; (void)is_write; (void)addr; (void)count;
+    (void)copied_out; (void)note_write; (void)note_opaque;
+    return false;
+}
+
 type_init(vmport_register_types)

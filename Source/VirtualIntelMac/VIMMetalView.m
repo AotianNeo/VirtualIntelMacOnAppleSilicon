@@ -178,6 +178,7 @@ static uint64_t VIMMonotonicTimeNs(void) {
 @property(nonatomic) BOOL guestCursorVisible;
 @property(nonatomic) BOOL inputCaptured;
 @property(nonatomic) BOOL ownsResponderFocus;
+@property(nonatomic) BOOL dragDropPerformed;
 @property id keyMonitor;
 @property id focusObserver;
 @property id becomeKeyObserver;
@@ -1817,6 +1818,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 }
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    self.dragDropPerformed = NO;
     if (self.displaySleeping || self.guestDisplaySleeping || !self.dragEnteredHandler) {
         return NSDragOperationNone;
     }
@@ -1883,6 +1885,19 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if (![self convertViewPoint:local toGuestPixelPoint:&guestPoint]) {
         return NO;
     }
-    return self.dragDropHandler(urls, guestPoint);
+    BOOL accepted = self.dragDropHandler(urls, guestPoint);
+    if (accepted) {
+        self.dragDropPerformed = YES;
+    }
+    return accepted;
+}
+
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    BOOL dropped = self.dragDropPerformed;
+    self.dragDropPerformed = NO;
+    if (!dropped && self.dragExitedHandler) {
+        self.dragExitedHandler();
+    }
 }
 @end

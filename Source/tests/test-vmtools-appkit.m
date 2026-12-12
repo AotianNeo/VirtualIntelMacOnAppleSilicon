@@ -1603,7 +1603,7 @@ int main(int argc, const char *argv[])
             NSString *shortFile = [regDir stringByAppendingPathComponent:@"short.txt"];
             CHECK([@"0123456789ABCDEFGHIJ" writeToFile:shortFile atomically:YES encoding:NSUTF8StringEncoding error:nil]);
             NSString *bigBinFile = [regDir stringByAppendingPathComponent:@"big.bin"];
-            NSMutableData *bigData = [NSMutableData dataWithLength:96 * 1024];
+            NSMutableData *bigData = [NSMutableData dataWithLength:300 * 1024];
             memset(bigData.mutableBytes, 0x5A, bigData.length);
             CHECK([bigData writeToFile:bigBinFile atomically:YES]);
             NSString *badSymPath = [regDir stringByAppendingPathComponent:@"sym_out"];

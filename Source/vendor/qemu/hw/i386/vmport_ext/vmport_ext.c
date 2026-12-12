@@ -20,6 +20,10 @@
 #include "system/system.h"
 #include "system/hw_accel.h"
 #include "system/qtest.h"
+#include "accel/tcg/probe.h"
+#include "accel/tcg/cpu-mmu-index.h"
+#include "exec/cputlb.h"
+#include "exec/target_page.h"
 #include "target/i386/cpu.h"
 #include "target/i386/host_freq.h"
 #include "ui/input.h"
@@ -70,6 +74,7 @@
 #define VMPORT_GUESTRPC_SUCCESS         0x0001u
 #define VMPORT_GUESTRPC_DORECV          0x0002u
 #define VMPORT_GUESTRPC_CLOSED          0x0004u
+#define VMPORT_GUESTRPC_HB              0x0080u
 
 /* GUI options bitmask (open-vm-tools tclodefs.h). */
 #define VMWARE_GUI_AUTO_GRAB            0x001u
@@ -808,7 +813,8 @@ static uint32_t vmport_cmd_message(void *opaque, uint32_t addr)
         } else {
             vmport_ext_finish_request(s, ch);
         }
-        return vmport_guestrpc_status(cpu, VMPORT_GUESTRPC_SUCCESS);
+        return vmport_guestrpc_status(cpu, VMPORT_GUESTRPC_SUCCESS |
+                                      VMPORT_GUESTRPC_HB);
 
     case VMPORT_GUESTRPC_SENDPAYLOAD:
         ch = vmport_guestrpc_channel(s, id, cookie, now);
@@ -843,7 +849,8 @@ static uint32_t vmport_cmd_message(void *opaque, uint32_t addr)
         env->regs[R_EDX] = (uint32_t)((env->regs[R_EDX] & 0xffffu) |
                                       (VMPORT_GUESTRPC_SENDSIZE << 16));
         return vmport_guestrpc_status(cpu, VMPORT_GUESTRPC_SUCCESS |
-                                      VMPORT_GUESTRPC_DORECV);
+                                      VMPORT_GUESTRPC_DORECV |
+                                      VMPORT_GUESTRPC_HB);
 
     case VMPORT_GUESTRPC_RECVPAYLOAD:
         ch = vmport_guestrpc_channel(s, id, cookie, now);
@@ -1192,26 +1199,43 @@ static void vmport_ioport_write(void *opaque, hwaddr addr,
 }
 
 static VMPortGuestRPCChannel *vmport_hb_channel(VMPortState *s,
-                                                CPUX86State *env)
+                                                CPUX86State *env,
+                                                bool is_write)
 {
     uint16_t id;
+    uint32_t cookie;
+    VMPortGuestRPCChannel *ch;
 
     if ((uint32_t)env->regs[R_EAX] != VMPORT_MAGIC ||
         (env->regs[R_EBX] & 0xffffu) != 0) {
         return NULL;
     }
-    id = (uint16_t)((env->regs[R_EBP] >> 16) & 0xffffu);
-    if (id == 0) {
-        id = (uint16_t)((env->regs[R_EDX] >> 16) & 0xffffu);
-    }
+    /* Per open-vm-tools lib/message/message.c:
+     * EDX.high is always chan->id.
+     * HbOut (REP OUTSB, is_write): EDI = cookieLow, EBP = cookieHigh.
+     * HbIn  (REP INSB, !is_write): EBP = cookieLow, ESI = cookieHigh. */
+    id = (uint16_t)((env->regs[R_EDX] >> 16) & 0xffffu);
     if (id == 0 || id > VMPORT_GUESTRPC_MAX_CHANNELS) {
         return NULL;
     }
-    if (!s->guestrpc[id - 1].open) {
+    ch = &s->guestrpc[id - 1];
+    if (!ch->open) {
         return NULL;
     }
-    s->guestrpc[id - 1].last_activity = g_get_monotonic_time();
-    return &s->guestrpc[id - 1];
+    if (ch->uses_cookie) {
+        if (is_write) {
+            cookie = (uint32_t)(env->regs[R_EDI] & 0xffffu) |
+                     ((uint32_t)(env->regs[R_EBP] & 0xffffu) << 16);
+        } else {
+            cookie = (uint32_t)(env->regs[R_EBP] & 0xffffu) |
+                     ((uint32_t)(env->regs[R_ESI] & 0xffffu) << 16);
+        }
+        if (cookie != ch->cookie) {
+            return NULL;
+        }
+    }
+    ch->last_activity = g_get_monotonic_time();
+    return ch;
 }
 
 static uint64_t vmport_hb_read(void *opaque, hwaddr addr, unsigned size)
@@ -1227,8 +1251,9 @@ static uint64_t vmport_hb_read(void *opaque, hwaddr addr, unsigned size)
         return 0;
     }
     cpu_synchronize_state(cs);
-    ch = vmport_hb_channel(s, env);
+    ch = vmport_hb_channel(s, env, false);
     if (!ch || !ch->reply || ch->reply_pos >= ch->reply_size) {
+        env->regs[R_EBX] = 0;
         return 0;
     }
     remaining = ch->reply_size - ch->reply_pos;
@@ -1256,8 +1281,9 @@ static void vmport_hb_write(void *opaque, hwaddr addr,
         return;
     }
     cpu_synchronize_state(cs);
-    ch = vmport_hb_channel(s, env);
+    ch = vmport_hb_channel(s, env, true);
     if (!ch || !ch->request || ch->request_pos >= ch->request_size) {
+        env->regs[R_EBX] = 0;
         return;
     }
     remaining = ch->request_size - ch->request_pos;
@@ -1269,6 +1295,97 @@ static void vmport_hb_write(void *opaque, hwaddr addr,
         vmport_ext_finish_request(s, ch);
         env->regs[R_EBX] = (uint32_t)VMPORT_GUESTRPC_SUCCESS << 16;
     }
+}
+
+bool vmport_hb_bulk_transfer(CPUState *cs, bool is_write, uint64_t addr,
+                             uint64_t count, uint64_t *copied_out,
+                             void (*note_write)(void *opaque, hwaddr gpa, uint64_t len),
+                             void *note_opaque)
+{
+    VMPortState *s = port_state;
+    X86CPU *cpu = X86_CPU(cs);
+    CPUX86State *env = &cpu->env;
+    VMPortGuestRPCChannel *ch;
+    uint64_t copied = 0;
+
+    if (copied_out) {
+        *copied_out = 0;
+    }
+    if (!s || qtest_enabled() || count == 0) {
+        return false;
+    }
+    ch = vmport_hb_channel(s, env, is_write);
+    if (!ch) {
+        return false;
+    }
+
+    int mmu_idx = cpu_mmu_index(cs, false);
+    if (!is_write) {
+        if (!ch->reply || ch->reply_pos >= ch->reply_size) {
+            return false;
+        }
+        uint64_t avail = ch->reply_size - ch->reply_pos;
+        uint64_t todo = MIN(count, avail);
+        uint64_t cur = addr;
+        while (todo > 0) {
+            uint64_t page_rem = TARGET_PAGE_SIZE - (cur & (TARGET_PAGE_SIZE - 1));
+            uint64_t chunk = MIN(todo, page_rem);
+            void *host_ptr = NULL;
+            CPUTLBEntryFull *full = NULL;
+            int flags = probe_access_full(env, (vaddr)cur, (int)chunk,
+                                          MMU_DATA_STORE, mmu_idx, true,
+                                          &host_ptr, &full, 0);
+            if (flags != 0 || !host_ptr) {
+                break;
+            }
+            memcpy(host_ptr, ch->reply + ch->reply_pos, (size_t)chunk);
+            if (note_write && full) {
+                note_write(note_opaque,
+                           (full->phys_addr & TARGET_PAGE_MASK) | (cur & ~TARGET_PAGE_MASK),
+                           chunk);
+            }
+            ch->reply_pos += (uint32_t)chunk;
+            cur += chunk;
+            copied += chunk;
+            todo -= chunk;
+        }
+        if (ch->reply_pos == ch->reply_size) {
+            env->regs[R_EBX] = (uint32_t)VMPORT_GUESTRPC_SUCCESS << 16;
+        }
+    } else {
+        if (!ch->request || ch->request_pos >= ch->request_size) {
+            return false;
+        }
+        uint64_t avail = ch->request_size - ch->request_pos;
+        uint64_t todo = MIN(count, avail);
+        uint64_t cur = addr;
+        while (todo > 0) {
+            uint64_t page_rem = TARGET_PAGE_SIZE - (cur & (TARGET_PAGE_SIZE - 1));
+            uint64_t chunk = MIN(todo, page_rem);
+            void *host_ptr = NULL;
+            CPUTLBEntryFull *full = NULL;
+            int flags = probe_access_full(env, (vaddr)cur, (int)chunk,
+                                          MMU_DATA_LOAD, mmu_idx, true,
+                                          &host_ptr, &full, 0);
+            if (flags != 0 || !host_ptr) {
+                break;
+            }
+            memcpy(ch->request + ch->request_pos, host_ptr, (size_t)chunk);
+            ch->request_pos += (uint32_t)chunk;
+            cur += chunk;
+            copied += chunk;
+            todo -= chunk;
+        }
+        if (ch->request_pos == ch->request_size) {
+            vmport_ext_finish_request(s, ch);
+            env->regs[R_EBX] = (uint32_t)VMPORT_GUESTRPC_SUCCESS << 16;
+        }
+    }
+
+    if (copied_out) {
+        *copied_out = copied;
+    }
+    return copied > 0;
 }
 
 static const MemoryRegionOps vmport_ops = {
