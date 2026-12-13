@@ -677,7 +677,7 @@ def build_aero_runtime(repo: Path, work: Path, brew: Path, bin_dir: Path, cross_
     run(["git", "submodule", "update", "--init", "--recursive"], cwd=dxvk_dir)
     if (dxvk_dir / "subprojects/dxbc-spirv").is_dir():
         run(["git", "checkout", DXBC_SPIRV_COMMIT], cwd=dxvk_dir / "subprojects/dxbc-spirv")
-    for pname in ("dxvk-macos.patch", "dxvk-async-pipelines.patch"):
+    for pname in ("dxvk-macos.patch", "dxvk-async-pipelines.patch", "dxvk-d3d9-dref-split.patch"):
         pf = patches_dir / pname
         if not pf.is_file():
             raise RuntimeError(f"Missing vendored DXVK patch: {pf}")

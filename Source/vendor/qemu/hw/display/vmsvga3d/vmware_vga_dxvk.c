@@ -4537,6 +4537,15 @@ static void vmsvga3d_dxvk_trace_d3d9_create_failure(
 #endif
 
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+static bool vmsvga3d_dxvk_is_depth_texture_format(uint32_t fmt)
+{
+    return fmt == VMSVGA3D_D3D9_MAKE_FOURCC('I', 'N', 'T', 'Z') ||
+           fmt == 71u /* D3DFMT_D32 */ ||
+           fmt == 75u /* D3DFMT_D24S8 */ ||
+           fmt == 77u /* D3DFMT_D24X8 */ ||
+           fmt == 80u /* D3DFMT_D16 */;
+}
+
 static bool vmsvga3d_dxvk_create_depth_surface(
     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface,
     const VMSVGA3DD3D9CreateDesc *desc, void **depth_surface)
@@ -4622,11 +4631,9 @@ bool vmsvga3d_dxvk_surface_materialize(
 
     primary_desc = &resource_plan->primary;
     if (primary_desc->resource_type == VMSVGA3D_DXVK_D3D9_RTYPE_TEXTURE) {
-        const uint32_t intz =
-            VMSVGA3D_D3D9_MAKE_FOURCC('I', 'N', 'T', 'Z');
         bool direct_lock_texture =
             resource_plan->stencil_as_texture && !resource_plan->has_bounce &&
-            primary_desc->format == intz &&
+            vmsvga3d_dxvk_is_depth_texture_format(primary_desc->format) &&
             (primary_desc->usage & VMSVGA3D_DXVK_D3DUSAGE_DEPTHSTENCIL) != 0;
         bool bounce_valid =
             resource_plan->has_bounce && resource_plan->bounce.valid &&
@@ -4660,7 +4667,9 @@ bool vmsvga3d_dxvk_surface_materialize(
                 resource_plan->fallback.width == resource_plan->primary.width &&
                 resource_plan->fallback.height == resource_plan->primary.height &&
                 resource_plan->fallback.levels == resource_plan->primary.levels &&
-                resource_plan->fallback.format == resource_plan->primary.format) {
+                (resource_plan->fallback.format == resource_plan->primary.format ||
+                 (resource_plan->stencil_as_texture &&
+                  vmsvga3d_dxvk_is_depth_texture_format(resource_plan->fallback.format)))) {
                 primary = NULL;
                 primary_desc = &resource_plan->fallback;
                 result = create_texture(
@@ -4747,7 +4756,9 @@ bool vmsvga3d_dxvk_surface_materialize(
                     VMSVGA3D_DXVK_D3D9_RTYPE_CUBETEXTURE &&
                 resource_plan->fallback.width == resource_plan->primary.width &&
                 resource_plan->fallback.levels == resource_plan->primary.levels &&
-                resource_plan->fallback.format == resource_plan->primary.format) {
+                (resource_plan->fallback.format == resource_plan->primary.format ||
+                 (resource_plan->stencil_as_texture &&
+                  vmsvga3d_dxvk_is_depth_texture_format(resource_plan->fallback.format)))) {
                 primary = NULL;
                 primary_desc = &resource_plan->fallback;
                 result = create_cube_texture(
@@ -4826,7 +4837,9 @@ bool vmsvga3d_dxvk_surface_materialize(
                 resource_plan->fallback.height == resource_plan->primary.height &&
                 resource_plan->fallback.depth == resource_plan->primary.depth &&
                 resource_plan->fallback.levels == resource_plan->primary.levels &&
-                resource_plan->fallback.format == resource_plan->primary.format) {
+                (resource_plan->fallback.format == resource_plan->primary.format ||
+                 (resource_plan->stencil_as_texture &&
+                  vmsvga3d_dxvk_is_depth_texture_format(resource_plan->fallback.format)))) {
                 primary = NULL;
                 primary_desc = &resource_plan->fallback;
                 result = create_volume_texture(
@@ -13846,8 +13859,6 @@ bool vmsvga3d_dxvk_surface_upload_level(
     uint32_t z;
     int32_t result;
     bool success = false;
-    const uint32_t intz =
-        VMSVGA3D_D3D9_MAKE_FOURCC('I', 'N', 'T', 'Z');
     bool direct_lock_texture;
 
     if (!vmsvga3d_dxvk_ready(dxvk) || surface == NULL ||
@@ -13861,7 +13872,7 @@ bool vmsvga3d_dxvk_surface_upload_level(
         surface->d3d9_resource_type ==
             VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE &&
         !surface->d3d9_has_bounce && surface->d3d9_bounce == NULL &&
-        surface->d3d9_format == intz &&
+        vmsvga3d_dxvk_is_depth_texture_format(surface->d3d9_format) &&
         (surface->d3d9_usage & VMSVGA3D_DXVK_D3DUSAGE_DEPTHSTENCIL) != 0;
 
     if (!direct_lock_texture &&
