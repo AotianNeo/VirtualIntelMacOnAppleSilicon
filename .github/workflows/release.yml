@@ -1,11 +1,9 @@
-name: Release Windows Edition (Apple Silicon via Linux Cross-Build)
+name: Build Windows Edition (Apple Silicon via Linux Cross-Build)
 
 on:
   push:
     branches:
       - '**'
-    tags:
-      - 'v*'
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
@@ -18,23 +16,13 @@ on:
         required: false
         default: 'https://github.com/The-Sequence/aero-on-apple-silicon.git'
         type: string
-      publish_release:
-        description: 'Create/update a GitHub Release when triggered manually'
-        required: false
-        default: false
-        type: boolean
-      release_tag:
-        description: 'Release tag name for manual dispatch (defaults to git ref name)'
-        required: false
-        default: ''
-        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: true
 
 env:
   DXVK_COMMIT: '40e01640396d03f9fddeb697f5ee00ae893ecb75'
@@ -183,18 +171,6 @@ jobs:
         with:
           name: VirtualIntelMac-WindowsEdition-arm64
           path: |
-            .cross-build/dist/VirtualIntelMac-WindowsEdition-arm64.zip
-            .cross-build/dist/VirtualIntelMac-WindowsEdition-arm64.dmg
-            .cross-build/dist/SHA256SUMS
-
-      - name: Create GitHub Release
-        if: ${{ !env.ACT && (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == true) }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.ref_name }}
-          name: Virtual Intel Mac ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.ref_name }} (Apple Silicon)
-          generate_release_notes: true
-          files: |
             .cross-build/dist/VirtualIntelMac-WindowsEdition-arm64.zip
             .cross-build/dist/VirtualIntelMac-WindowsEdition-arm64.dmg
             .cross-build/dist/SHA256SUMS
