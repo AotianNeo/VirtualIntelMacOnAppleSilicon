@@ -27,12 +27,12 @@ def parse_pbxproj_settings(pbx_path: Path) -> dict:
 def resolve_git_version(repo: Path):
     try:
         sha = subprocess.check_output(
-            ["git", "-C", str(repo), "rev-parse", "--short=8", "HEAD"],
+            ["git", "-c", "safe.directory=*", "-C", str(repo), "rev-parse", "--short=8", "HEAD"],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
         ts = subprocess.check_output(
-            ["git", "-C", str(repo), "show", "-s", "--format=%ct", "HEAD"],
+            ["git", "-c", "safe.directory=*", "-C", str(repo), "show", "-s", "--format=%ct", "HEAD"],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()

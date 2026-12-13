@@ -97,7 +97,7 @@ def main():
     if info.get("CFBundleIdentifier") != "com.aotianneo.chimeravm":
         fail(f"Unexpected CFBundleIdentifier: {info.get('CFBundleIdentifier')}")
     expected_sha = subprocess.check_output(
-        ["git", "-C", str(args.repo.resolve()), "rev-parse", "--short=8", "HEAD"],
+        ["git", "-c", "safe.directory=*", "-C", str(args.repo.resolve()), "rev-parse", "--short=8", "HEAD"],
         text=True,
     ).strip()
     if info.get("CFBundleShortVersionString") != expected_sha:
