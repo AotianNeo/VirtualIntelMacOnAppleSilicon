@@ -174,6 +174,9 @@ static NSArray<NSColor *> *VIMWindowsPaletteForGuest(NSString *guest) {
     if([guest isEqual:@"win7"])
         return @[[NSColor colorWithSRGBRed:0.08 green:0.56 blue:0.89 alpha:1],
                  [NSColor colorWithSRGBRed:0.04 green:0.28 blue:0.62 alpha:1]];
+    if([guest isEqual:@"win8"])
+        return @[[NSColor colorWithSRGBRed:0.00 green:0.72 blue:0.92 alpha:1],
+                 [NSColor colorWithSRGBRed:0.00 green:0.45 blue:0.76 alpha:1]];
     if([guest isEqual:@"win10"])
         return @[[NSColor colorWithSRGBRed:0.00 green:0.47 blue:0.84 alpha:1],
                  [NSColor colorWithSRGBRed:0.00 green:0.26 blue:0.56 alpha:1]];
@@ -1024,6 +1027,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     heading(@"Official Microsoft ISO Downloads (x64)");
     link(@"Windows 11 Disk Image (ISO)",@"https://www.microsoft.com/software-download/windows11");
     link(@"Windows 10 Disk Image (ISO)",@"https://www.microsoft.com/software-download/windows10ISO");
+    link(@"Windows 8.1 Disk Image (ISO)",@"https://www.microsoft.com/software-download/windows8ISO");
     link(@"Windows Server 2022 Evaluation ISO",@"https://www.microsoft.com/en-us/evalcenter/download-windows-server-2022");
     plain(@"\n");
     heading(@"Windows XP, Vista & Windows 7");

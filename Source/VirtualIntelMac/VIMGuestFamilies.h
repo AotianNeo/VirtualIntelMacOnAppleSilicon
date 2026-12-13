@@ -1,9 +1,9 @@
 #pragma once
 #import <Foundation/Foundation.h>
 
-/// Windows XP/Vista/7 (SeaBIOS) and Windows 10/11/Server 2022 (UEFI) guests.
+/// Windows XP/Vista/7 (SeaBIOS) and Windows 8/10/11/Server 2022 (UEFI) guests.
 NS_INLINE BOOL VIMIsWindowsGuest(NSString *guest) {
-    return [@[@"winxp",@"vista",@"win7",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
+    return [@[@"winxp",@"vista",@"win7",@"win8",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
 }
 
 /// Legacy 32-bit Windows XP guest (SeaBIOS + PIIX3 IDE + UHCI + RTL8139 + AC97).
@@ -13,13 +13,13 @@ NS_INLINE BOOL VIMIsXPWindowsGuest(NSString *guest) {
 
 /// Modern Windows guests booted with OVMF UEFI + Q35 by default.
 NS_INLINE BOOL VIMIsUEFIWindowsGuest(NSString *guest) {
-    return [@[@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
+    return [@[@"win8",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
 }
 
 /// Every guest the app can create, oldest first. One source of truth for the
 /// creation grid, the installer catalog and per-family policy below.
 NS_INLINE NSArray<NSString *> *VIMSupportedGuests(void) {
-    return @[@"winxp",@"win7",@"win10",@"win11",@"win2022",@"vista",
+    return @[@"winxp",@"win7",@"win8",@"win10",@"win11",@"win2022",@"vista",
              @"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",
              @"elcapitan",@"sierra",@"highsierra",@"mojave",@"catalina",@"bigsur",
              @"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"];
@@ -53,7 +53,7 @@ NS_INLINE NSArray<NSString *> *VIMCreationGuestChoices(BOOL experimental) {
         }
         return guests;
     }
-    return @[@"winxp",@"vista",@"win7",@"win10",@"win11"];
+    return @[@"winxp",@"vista",@"win7",@"win8",@"win10",@"win11"];
 }
 
 // Budget populated System/Data bytes, their sparse QCOW2 export and working
@@ -94,7 +94,7 @@ NS_INLINE NSString *VIMNetworkDeviceModel(NSString *guest,NSDictionary *configur
 NS_INLINE NSString *VIMEmulatedCPUModel(NSString *guest,BOOL appleSilicon) {
     if(VIMIsUEFIWindowsGuest(guest)) {
         if(!appleSilicon)return @"host";
-        return @"Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,+x2apic,+invtsc,model=151,stepping=2,model-id=12th Gen Intel(R) Core(TM) i9-12900K,hv_relaxed,hv_runtime,hv_time,hv_frequencies,hv_synic,hv_stimer,hv_stimer_direct,hv_vapic,hv_spinlocks=0x7f,hv_tlbflush";
+        return @"Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,+3dnowprefetch,+x2apic,+invtsc,model=151,stepping=2,model-id=12th Gen Intel(R) Core(TM) i9-12900K,hv_relaxed,hv_runtime,hv_time,hv_frequencies,hv_synic,hv_stimer,hv_stimer_direct,hv_vapic,hv_spinlocks=0x7f,hv_tlbflush";
     }
     if([guest isEqual:@"win7"]) {
         if(!appleSilicon)return @"host";
@@ -144,7 +144,7 @@ NS_INLINE BOOL VIMRequiresAPFSTarget(NSString *guest) {
 
 /// Release name without the "macOS" prefix, e.g. "Monterey".
 NS_INLINE NSString *VIMReleaseNameForGuest(NSString *guest) {
-    return @{@"win2022":@"Server 2022",@"win11":@"11",@"win10":@"10",@"win7":@"7",@"vista":@"Vista",@"winxp":@"XP",
+    return @{@"win2022":@"Server 2022",@"win11":@"11",@"win10":@"10",@"win8":@"8",@"win7":@"7",@"vista":@"Vista",@"winxp":@"XP",
              @"tiger":@"Tiger",@"leopard":@"Leopard",@"snowleopard":@"Snow Leopard",@"lion":@"Lion",
              @"mountainlion":@"Mountain Lion",@"mavericks":@"Mavericks",@"yosemite":@"Yosemite",
              @"elcapitan":@"El Capitan",@"sierra":@"Sierra",@"highsierra":@"High Sierra",@"mojave":@"Mojave",
@@ -154,7 +154,7 @@ NS_INLINE NSString *VIMReleaseNameForGuest(NSString *guest) {
 
 /// Full marketing title, e.g. "macOS Monterey 12".
 NS_INLINE NSString *VIMSystemTitleForGuest(NSString *guest) {
-    return @{@"win2022":@"Windows Server 2022",@"win11":@"Windows 11",@"win10":@"Windows 10",@"win7":@"Windows 7",@"vista":@"Windows Vista",@"winxp":@"Windows XP",
+    return @{@"win2022":@"Windows Server 2022",@"win11":@"Windows 11",@"win10":@"Windows 10",@"win8":@"Windows 8",@"win7":@"Windows 7",@"vista":@"Windows Vista",@"winxp":@"Windows XP",
              @"tiger":@"Mac OS X Tiger 10.4",@"leopard":@"Mac OS X Leopard 10.5",@"snowleopard":@"Mac OS X Snow Leopard 10.6",
              @"lion":@"Mac OS X Lion 10.7",@"mountainlion":@"OS X Mountain Lion 10.8",@"mavericks":@"OS X Mavericks 10.9",
              @"yosemite":@"OS X Yosemite 10.10",@"elcapitan":@"OS X El Capitan 10.11",@"sierra":@"macOS Sierra 10.12",

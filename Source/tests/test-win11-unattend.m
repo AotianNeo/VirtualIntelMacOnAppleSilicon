@@ -21,6 +21,12 @@ int main(void) {
               "win11 default NIC is e1000e");
         check([VIMNetworkDeviceModel(@"win10", @{}) isEqual:@"e1000e"],
               "win10 default NIC is e1000e");
+        check([VIMNetworkDeviceModel(@"win8", @{}) isEqual:@"e1000e"],
+              "win8 default NIC is e1000e");
+        check(VIMIsUEFIWindowsGuest(@"win8"),
+              "win8 defaults to UEFI");
+        check([VIMEmulatedCPUModel(@"win8", YES) containsString:@"+3dnowprefetch"],
+              "win8 CPU model includes +3dnowprefetch for Windows 8.1 x64");
         check([VIMNetworkDeviceModel(@"win7", @{}) isEqual:@"e1000"],
               "win7 default NIC is e1000");
         check([VIMNetworkDeviceModel(@"vista", @{}) isEqual:@"e1000"],
@@ -94,6 +100,8 @@ int main(void) {
               "win11 + non-bootable ISO does not attach helper ISO");
         check(!VIMShouldAttachWin11UnattendISO(@"win10", @{}, bootISO, @{}),
               "win10 does not attach win11 helper ISO");
+        check(!VIMShouldAttachWin11UnattendISO(@"win8", @{}, bootISO, @{}),
+              "win8 does not attach win11 helper ISO");
         check(!VIMShouldAttachWin11UnattendISO(@"win2022", @{}, bootISO, @{}),
               "win2022 does not attach win11 helper ISO");
 

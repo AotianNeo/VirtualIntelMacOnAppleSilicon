@@ -4340,7 +4340,7 @@ static NSDictionary<NSString *,NSString *> *VIMVMwareToolsSpecForGuest(NSString 
             @"prefix":@"VMware-tools-windows-11."
         };
     }
-    if([guest isEqual:@"win7"]) {
+    if([guest isEqual:@"win7"]||[guest isEqual:@"win8"]) {
         return @{
             @"filename":@"VMware-tools-windows-12.5.4-24964629.iso",
             @"url":@"https://packages-prod.broadcom.com/tools/releases/12.5.4/windows/VMware-tools-windows-12.5.4-24964629.iso",
