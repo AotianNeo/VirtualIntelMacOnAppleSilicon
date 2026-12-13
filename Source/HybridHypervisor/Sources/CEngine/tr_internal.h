@@ -134,6 +134,7 @@ enum {
     OP_SYSEXIT,
     OP_FAR, // sub 0 retf, 1 call, 2 jmp. has_imm: direct, imm the offset, disp the selector
     OP_AAD, // 32-bit BCD adjust before division (D5 imm8)
+    OP_SVM, // sub: 0=vmrun, 1=vmmcall, 2=vmload, 3=vmsave, 4=stgi, 5=clgi, 6=skinit, 7=invlpga
 };
 
 enum { EXT_OP_NONE = 0, EXT_OP_GPR = 1, EXT_OP_VEC = 2, EXT_OP_MEM = 3, EXT_OP_IMM = 4 };
@@ -225,6 +226,8 @@ extern _Thread_local int tr_cpl;
 extern _Thread_local bool tr_compat; // the block being built is 32-bit user code
 extern _Thread_local bool tr_t2_mode; // true on Tier-2 background optimizer thread
 extern _Thread_local bool tr_single_step; // true while compiling a single-step fallback block
+extern _Thread_local u32 tr_walk_flags; // per-vCPU paging / SVM mode bits (TR_WALK_*)
+static inline bool tr_in_svm_guest(void) { return (tr_walk_flags & TR_WALK_SVM_GUEST) != 0; }
 static inline void E(u32 v) { *tr_cc++ = v; }
 
 // Global to the block being built.

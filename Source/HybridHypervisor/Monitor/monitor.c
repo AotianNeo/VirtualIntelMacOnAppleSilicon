@@ -35,6 +35,9 @@ void *memset(void *d, int v, unsigned long n) {
         *p++ = (u8)v;
     return d;
 }
+void bzero(void *d, unsigned long n) {
+    memset(d, 0, n);
+}
 void *memcpy(void *d, const void *s, unsigned long n) {
     u8 *p = d;
     const u8 *q = s;
@@ -135,6 +138,19 @@ typedef struct {
         u64 rip, arm, tx_epoch;
         u32 view, pad;
     } syscall_cache[4], sysret_cache[8];
+    // Pending Nested Page Fault captured inside guest_read()/guest_write().
+    bool npf_pending;
+    u64 npf_err;
+    u64 npf_gpa;
+    // Cached x86 segment attributes/limits for lossless SVM VMLOAD/VMSAVE & VMRUN/VMEXIT.
+    u16 svm_seg_attr[6]; // es cs ss ds fs gs
+    u16 svm_tr_attr;
+    u16 svm_ldtr_attr;
+    u32 svm_seg_limit[6];
+    // Saved L1 64-bit R8..R15 and XMM8..XMM15 across legacy32 L2 (MON_FP_RES_X87 reuses w8/w9/d8..d15).
+    u64 svm_host_r8_15[8];
+    u64 svm_host_xmm8_15[8][2];
+    bool svm_host_hi_saved;
 } MonCpu;
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx outgrew its slot");
@@ -173,6 +189,8 @@ static u32 rmap_alloc_lock_word __attribute__((aligned(64)));
 static u32 rmap2m_alloc_lock_word __attribute__((aligned(64)));
 static inline void hostcall(u64 code);
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d);
+_Noreturn static void svm_vmexit(u64 rip, u64 code, u64 info1, u64 info2, u64 next_rip);
+static void shadow_drop_svm_views(u64 target_ncr3, u32 target_asid);
 #define smp (c0->vcpu_count > 1)
 
 typedef struct {
@@ -599,10 +617,286 @@ static inline bool is_block_desc(u64 e) { return (e & 3ULL) == PTE_BLOCK; }
 #define RF_AC 0x40000ULL
 #define RF_ARITH (RF_CF | RF_PF | RF_AF | RF_ZF | RF_SF | RF_OF)
 
+// ---- AMD-V (SVM) constants & helpers (matching QEMU target/i386/svm.h) ----
+#define EFER_SCE                (1ULL << 0)
+#define EFER_LME                (1ULL << 8)
+#define EFER_LMA                (1ULL << 10)
+#define EFER_NXE                (1ULL << 11)
+#define EFER_SVME               (1ULL << 12)
+#define EFER_FFXSR              (1ULL << 14)
+#define EFER_AUTOIBRS           (1ULL << 21)
+
+#define CR0_PE                  (1ULL << 0)
+#define CR0_MP                  (1ULL << 1)
+#define CR0_EM                  (1ULL << 2)
+#define CR0_TS                  (1ULL << 3)
+#define CR0_WP                  (1ULL << 16)
+#define CR0_NW                  (1ULL << 29)
+#define CR0_CD                  (1ULL << 30)
+#define CR0_PG                  (1ULL << 31)
+
+#define CR4_PAE                 (1ULL << 5)
+#define CR4_PCIDE               (1ULL << 17)
+#define CR4_OSXSAVE             (1ULL << 18)
+// Unsupported CR4 bits stop rather than half work. VME (bit 0) only affects VM86 mode (which is refused to TCG). MCE, PCE and OSXSAVE ask nothing of this monitor: it raises no machine checks, and rdpmc and the
+// xsave family stop anyway, where CR4 is checked by whoever runs them. UMIP (bit 11) and FSGSBASE (bit 16) are enforced natively in EL1/EL0.
+#define CR4_OK ((1ULL << 0) | (1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 11) | (1ULL << 16) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18))
+
+#define SVM_EXIT_READ_CR0       0x000ULL
+#define SVM_EXIT_WRITE_CR0      0x010ULL
+#define SVM_EXIT_READ_DR0       0x020ULL
+#define SVM_EXIT_WRITE_DR0      0x030ULL
+#define SVM_EXIT_EXCP_BASE      0x040ULL
+#define SVM_EXIT_INTR           0x060ULL
+#define SVM_EXIT_NMI            0x061ULL
+#define SVM_EXIT_SMI            0x062ULL
+#define SVM_EXIT_INIT           0x063ULL
+#define SVM_EXIT_VINTR          0x064ULL
+#define SVM_EXIT_CR0_SEL_WRITE  0x065ULL
+#define SVM_EXIT_IDTR_READ      0x066ULL
+#define SVM_EXIT_GDTR_READ      0x067ULL
+#define SVM_EXIT_LDTR_READ      0x068ULL
+#define SVM_EXIT_TR_READ        0x069ULL
+#define SVM_EXIT_IDTR_WRITE     0x06AULL
+#define SVM_EXIT_GDTR_WRITE     0x06BULL
+#define SVM_EXIT_LDTR_WRITE     0x06CULL
+#define SVM_EXIT_TR_WRITE       0x06DULL
+#define SVM_EXIT_RDTSC          0x06EULL
+#define SVM_EXIT_PUSHF          0x070ULL
+#define SVM_EXIT_POPF           0x071ULL
+#define SVM_EXIT_CPUID          0x072ULL
+#define SVM_EXIT_IRET           0x074ULL
+#define SVM_EXIT_SWINT          0x075ULL
+#define SVM_EXIT_INVD           0x076ULL
+#define SVM_EXIT_PAUSE          0x077ULL
+#define SVM_EXIT_HLT            0x078ULL
+#define SVM_EXIT_INVLPG         0x079ULL
+#define SVM_EXIT_INVLPGA        0x07AULL
+#define SVM_EXIT_IOIO           0x07BULL
+#define SVM_EXIT_MSR            0x07CULL
+#define SVM_EXIT_SHUTDOWN       0x07FULL
+#define SVM_EXIT_VMRUN          0x080ULL
+#define SVM_EXIT_VMMCALL        0x081ULL
+#define SVM_EXIT_VMLOAD         0x082ULL
+#define SVM_EXIT_VMSAVE         0x083ULL
+#define SVM_EXIT_STGI           0x084ULL
+#define SVM_EXIT_CLGI           0x085ULL
+#define SVM_EXIT_SKINIT         0x086ULL
+#define SVM_EXIT_RDTSCP         0x087ULL
+#define SVM_EXIT_WBINVD         0x089ULL
+#define SVM_EXIT_XSETBV         0x08DULL
+#define SVM_EXIT_NPF            0x400ULL
+#define SVM_EXIT_ERR            (~0ULL)
+
+#define CPUID_SVM_NRIPSAVE      (1u << 3)
+#define CPUID_SVM_DECODEASSIST  (1u << 7)
+#define CPUID_SVM_VGIF          (1u << 16)
+#define SVM_EVTINJ_VALID        (1u << 31)
+
+#define SVM_NPTEXIT_GPA         (1ULL << 32)
+#define SVM_NPTEXIT_GPT         (1ULL << 33)
+
+#define SVM_IOIO_TYPE_MASK      1ULL
+#define SVM_IOIO_SZ8            (1ULL << 4)
+#define SVM_IOIO_SZ16           (1ULL << 5)
+#define SVM_IOIO_SZ32           (1ULL << 6)
+#define SVM_IOIO_A16            (1ULL << 7)
+#define SVM_IOIO_A32            (1ULL << 8)
+#define SVM_IOIO_A64            (1ULL << 9)
+
+#define V_TPR_MASK              0x0Fu
+#define V_IRQ_MASK              (1u << 8)
+#define V_GIF_MASK              (1u << 9)
+#define V_INTR_PRIO_SHIFT       16u
+#define V_INTR_PRIO_MASK        (0xFu << 16)
+#define V_IGN_TPR_MASK          (1u << 20)
+#define V_INTR_MASKING_MASK     (1u << 24)
+#define V_GIF_ENABLED_MASK      (1u << 25)
+#define V_INTR_VECTOR_SHIFT     24u
+
+// Exact packed VMCB / HSAVE layout matching QEMU target/i386/svm.h byte-for-byte.
+typedef struct __attribute__((packed)) {
+    u16 selector;
+    u16 attrib;
+    u32 limit;
+    u64 base;
+} SvmVmcbSeg;
+
+typedef struct __attribute__((packed)) {
+    u16 intercept_cr_read;
+    u16 intercept_cr_write;
+    u16 intercept_dr_read;
+    u16 intercept_dr_write;
+    u32 intercept_exceptions;
+    u64 intercept;
+    u8  reserved_1[44];
+    u64 iopm_base_pa;
+    u64 msrpm_base_pa;
+    u64 tsc_offset;
+    u32 asid;
+    u8  tlb_ctl;
+    u8  reserved_2[3];
+    u32 int_ctl;
+    u32 int_vector;
+    u32 int_state;
+    u8  reserved_3[4];
+    u64 exit_code;
+    u64 exit_info_1;
+    u64 exit_info_2;
+    u32 exit_int_info;
+    u32 exit_int_info_err;
+    u64 nested_ctl;
+    u8  reserved_4[16];
+    u32 event_inj;
+    u32 event_inj_err;
+    u64 nested_cr3;
+    u64 lbr_ctl;
+    u32 clean;
+    u32 reserved_clean;
+    u64 next_rip;
+    u8  insn_len;
+    u8  insn_bytes[15];
+    u8  reserved_5[800];
+} SvmVmcbControl;
+
+typedef struct __attribute__((packed)) {
+    SvmVmcbSeg es;
+    SvmVmcbSeg cs;
+    SvmVmcbSeg ss;
+    SvmVmcbSeg ds;
+    SvmVmcbSeg fs;
+    SvmVmcbSeg gs;
+    SvmVmcbSeg gdtr;
+    SvmVmcbSeg ldtr;
+    SvmVmcbSeg idtr;
+    SvmVmcbSeg tr;
+    u8  reserved_1[43];
+    u8  cpl;
+    u8  reserved_2[4];
+    u64 efer;
+    u8  reserved_3[112];
+    u64 cr4;
+    u64 cr3;
+    u64 cr0;
+    u64 dr7;
+    u64 dr6;
+    u64 rflags;
+    u64 rip;
+    u8  reserved_4[88];
+    u64 rsp;
+    u8  reserved_5[24];
+    u64 rax;
+    u64 star;
+    u64 lstar;
+    u64 cstar;
+    u64 sfmask;
+    u64 kernel_gs_base;
+    u64 sysenter_cs;
+    u64 sysenter_esp;
+    u64 sysenter_eip;
+    u64 cr2;
+    u8  reserved_6[32];
+    u64 g_pat;
+    u64 dbgctl;
+    u64 br_from;
+    u64 br_to;
+    u64 last_excp_from;
+    u64 last_excp_to;
+} SvmVmcbSave;
+
+typedef struct __attribute__((packed)) {
+    SvmVmcbControl control;
+    SvmVmcbSave    save;
+} SvmVmcb;
+
+_Static_assert(sizeof(SvmVmcbSeg) == 0x10, "SvmVmcbSeg size");
+_Static_assert(sizeof(SvmVmcbControl) == 0x400, "SvmVmcbControl size");
+_Static_assert(offsetof(SvmVmcbControl, iopm_base_pa) == 0x040, "VMCB iopm_base_pa offset");
+_Static_assert(offsetof(SvmVmcbControl, int_ctl) == 0x060, "VMCB int_ctl offset");
+_Static_assert(offsetof(SvmVmcbControl, exit_code) == 0x070, "VMCB exit_code offset");
+_Static_assert(offsetof(SvmVmcbControl, nested_ctl) == 0x090, "VMCB nested_ctl offset");
+_Static_assert(offsetof(SvmVmcbControl, event_inj) == 0x0A8, "VMCB event_inj offset");
+_Static_assert(offsetof(SvmVmcbControl, nested_cr3) == 0x0B0, "VMCB nested_cr3 offset");
+_Static_assert(offsetof(SvmVmcbControl, lbr_ctl) == 0x0B8, "VMCB lbr_ctl offset");
+_Static_assert(offsetof(SvmVmcbControl, clean) == 0x0C0, "VMCB clean offset");
+_Static_assert(offsetof(SvmVmcbControl, next_rip) == 0x0C8, "VMCB next_rip offset");
+_Static_assert(offsetof(SvmVmcbControl, insn_len) == 0x0D0, "VMCB insn_len offset");
+_Static_assert(offsetof(SvmVmcbSave, cpl) == 0x0CB, "VMCB save.cpl offset");
+_Static_assert(offsetof(SvmVmcbSave, efer) == 0x0D0, "VMCB save.efer offset");
+_Static_assert(offsetof(SvmVmcbSave, cr4) == 0x148, "VMCB save.cr4 offset");
+_Static_assert(offsetof(SvmVmcbSave, cr3) == 0x150, "VMCB save.cr3 offset");
+_Static_assert(offsetof(SvmVmcbSave, cr0) == 0x158, "VMCB save.cr0 offset");
+_Static_assert(offsetof(SvmVmcbSave, dr7) == 0x160, "VMCB save.dr7 offset");
+_Static_assert(offsetof(SvmVmcbSave, dr6) == 0x168, "VMCB save.dr6 offset");
+_Static_assert(offsetof(SvmVmcbSave, rflags) == 0x170, "VMCB save.rflags offset");
+_Static_assert(offsetof(SvmVmcbSave, rip) == 0x178, "VMCB save.rip offset");
+_Static_assert(offsetof(SvmVmcbSave, rsp) == 0x1D8, "VMCB save.rsp offset");
+_Static_assert(offsetof(SvmVmcbSave, rax) == 0x1F8, "VMCB save.rax offset");
+_Static_assert(offsetof(SvmVmcbSave, star) == 0x200, "VMCB save.star offset");
+_Static_assert(offsetof(SvmVmcbSave, kernel_gs_base) == 0x220, "VMCB save.kernel_gs_base offset");
+_Static_assert(offsetof(SvmVmcbSave, cr2) == 0x240, "VMCB save.cr2 offset");
+_Static_assert(offsetof(SvmVmcbSave, g_pat) == 0x268, "VMCB save.g_pat offset");
+_Static_assert(offsetof(SvmVmcb, save) == 0x400, "VMCB save offset");
+_Static_assert(sizeof(SvmVmcb) <= 4096, "SvmVmcb fits in one 4 KiB page");
+
+static inline u16 svm_desc_to_attrib(u64 d) {
+    u32 flags = (u32)(d >> 32);
+    return (u16)(((flags >> 8) & 0xFFu) | ((flags >> 12) & 0x0F00u));
+}
+static inline u32 svm_attrib_to_flags(u16 attrib) {
+    return (((u32)attrib & 0xFFu) << 8) | (((u32)attrib & 0x0F00u) << 12);
+}
+static inline u64 svm_canon48(u64 v) {
+    return (u64)(((i64)(v << 16)) >> 16);
+}
+static inline bool svm_exit_has_nrip(u64 exit_code) {
+    switch (exit_code) {
+        case SVM_EXIT_INTR:
+        case SVM_EXIT_NMI:
+        case SVM_EXIT_SMI:
+        case SVM_EXIT_INIT:
+        case SVM_EXIT_VINTR:
+        case SVM_EXIT_SHUTDOWN:
+        case SVM_EXIT_NPF:
+        case SVM_EXIT_ERR:
+            return false;
+        default:
+            if (exit_code >= SVM_EXIT_EXCP_BASE && exit_code <= SVM_EXIT_EXCP_BASE + 31ULL)
+                return exit_code == SVM_EXIT_EXCP_BASE + 3ULL ||
+                       exit_code == SVM_EXIT_EXCP_BASE + 4ULL;
+            return true;
+    }
+}
+
+static inline bool svm_in_guest(void) { return (c->svm_flags & SVM_F_IN_GUEST) != 0; }
+static inline bool svm_npt_on(void) { return (c->svm_flags & (SVM_F_IN_GUEST | SVM_F_NPT_EN)) == (SVM_F_IN_GUEST | SVM_F_NPT_EN); }
+static inline bool svm_intercept_bit(u32 exit_code) {
+    return exit_code >= 0x60u && exit_code < 0xA0u &&
+           ((c->svm_intercept & (1ULL << (exit_code - 0x60u))) != 0);
+}
+static inline u64 svm_ncr3_key(void) {
+    if (!svm_npt_on())
+        return 0ULL;
+    u64 base = (c->svm_flags & SVM_F_HOST_PAE32) ? (c->svm_nested_cr3 & 0xffffffe0ULL)
+                                                 : (c->svm_nested_cr3 & X_ADDR);
+    return base | 1ULL; // bit 0 tags active NPT view (non-zero even if base == 0)
+}
+static inline bool svm_virq_ready(void) {
+    if (!svm_in_guest() || !(c->svm_int_ctl & V_IRQ_MASK) || !(c->svm_flags & SVM_F_GIF))
+        return false;
+    if ((c->svm_int_ctl & V_GIF_ENABLED_MASK) && !(c->svm_flags & SVM_F_VGIF))
+        return false;
+    if (c->svm_int_ctl & V_IGN_TPR_MASK)
+        return true;
+    return (((c->svm_int_ctl >> V_INTR_PRIO_SHIFT) & 0xFu) > (c->svm_int_ctl & V_TPR_MASK));
+}
+
 // ---- Views: an x86 address space seen from one privilege level ----
 typedef struct {
-    u64 cr3; // masked: table address
-    u32 cpl, valid; // cpl: 4 added in compatibility mode, whose code at any rip decodes differently
+    u64 cr3; // masked: table address (L2 CR3 when ncr3 != 0, or 0 for unpaged NPT)
+    u64 ncr3; // 0 for L1 views; svm_ncr3_key() for SVM NPT views
+    u32 cpl, valid; // cpl: view_mode() bits (CPL | compat<<2 | leg32<<3 | pae32<<4 | avx<<5 | svm<<6 | unpaged_npt<<7)
+    u32 svm_asid, pad_svm;
     u32 sees_shared, pad_shared; // sees_shared: its lookup table may hold blocks of a shared domain
     u64 root0, root1; // VA of shadow roots
     u64 ttbr0, ttbr1;
@@ -664,6 +958,12 @@ static inline u32 pool_index(const void *p) { return (u32)(((u64)p - POOL_VA) >>
 // Direct-mapped PCI BARs (e.g. VRAM/FIFO) may sit above ram_size on <=3 GB VMs or 64-bit BARs, up to PRIV_IPA (60 GB < 64 GB page_info).
 static inline bool is_ram(u64 gpa) { return gpa < c->ram_size && (page_info[gpa >> 12] & PI_RAM); }
 static inline bool is_direct(u64 gpa) { return gpa < PRIV_IPA && (page_info[gpa >> 12] & PI_DIRECT); }
+static inline bool svm_page_is_plain_ram(u64 pa) {
+    if ((pa & 0xFFFULL) != 0ULL || pa >= c->ram_size || c->ram_size - pa < 4096ULL)
+        return false;
+    u8 pi = __atomic_load_n(&page_info[pa >> 12], __ATOMIC_ACQUIRE);
+    return (pi & PI_RAM) != 0 && (pi & (PI_CODE | PI_PT | PI_NPT)) == 0;
+}
 
 
 #define POOL_MARGIN 16u
@@ -827,16 +1127,175 @@ static inline bool is_nonpae32(void) { return is_legacy32() && !(c->cr4 & (1ULL 
 // ---- x86 page walk ----
 typedef struct {
     bool ok;
-    u8 walk_mode; // 0=long64, 1=pae32, 2=nonpae32
+    u8 walk_mode; // 0=long64, 1=pae32, 2=nonpae32, 3=unpaged_npt
     u32 fault_err; // x86 page-fault error code when !ok
-    u64 gpa; // of the addressed byte
+    u64 gpa; // of the addressed byte (always L1 GPA)
     u64 *leaf; // alias pointer to the leaf entry
     u64 *chain[4]; // alias pointers to the entries used, chain[3] is the PML4E
     u64 read[4]; // what each held
     int leaf_level;
     bool user, write, nx; // effective permissions
     bool dirty;
+    // Stage 2A SVM / Nested Paging fields:
+    bool is_npf; // true when !ok due to NPT fault (must trigger SVM_EXIT_NPF, never L2 #PF)
+    bool is_svm_npt; // true when walk traversed 2-stage NPT
+    u64 npf_err; // exit_info_1 (PF error bits | SVM_NPTEXIT_GPA or SVM_NPTEXIT_GPT)
+    u64 npf_gpa; // exit_info_2 (faulting L2 GPA)
+    u64 tables[4]; // L1 GPA (4 KiB aligned, or ~0ULL) of L2 page table frame at each level 0..3
+    u32 npt_frame_cnt; // count of L1 NPT table frames traversed (<= 20)
+    u64 npt_frames[20]; // L1 frame numbers (>> 12) of all NPT tables walked
 } Walk;
+
+typedef struct {
+    bool ok;
+    u64 l1_gpa;
+    bool write;
+    bool nx;
+    bool dirty;
+    u32 leaf_shift;
+    u64 npf_err;
+    u64 npf_gpa;
+    u32 npt_count;
+    u64 npt_frames[4];
+} NptWalk;
+
+static inline void walk_add_npt_frames(Walk *w, const NptWalk *nw) {
+    for (u32 i = 0; i < nw->npt_count; i++) {
+        u64 fr = nw->npt_frames[i];
+        bool dup = false;
+        for (u32 j = 0; j < w->npt_frame_cnt; j++) {
+            if (w->npt_frames[j] == fr) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && w->npt_frame_cnt < 20u)
+            w->npt_frames[w->npt_frame_cnt++] = fr;
+    }
+}
+
+// AMD SVM Stage-2 Nested Page Table walk (supports 64-bit 4-level NPT and 32-bit PAE 3-level NPT).
+// Matches AMD APM Vol 2 §15.25 & QEMU target/i386/tcg/system/excp_helper.c.
+static bool npt_walk(u64 ncr3, u64 l2_gpa, u32 access, bool set_ad, bool is_gpt, NptWalk *out) {
+    bool host_pae32 = (c->svm_flags & SVM_F_HOST_PAE32) != 0;
+    bool host_nxe = (c->svm_flags & SVM_F_HOST_NXE) != 0;
+    u32 eff_access = is_gpt ? (2u | 4u) : ((access & (2u | 16u)) | 4u);
+    if (!host_nxe)
+        eff_access &= ~16u;
+    u64 stage2_tag = is_gpt ? SVM_NPTEXIT_GPT : SVM_NPTEXIT_GPA;
+    if (host_pae32)
+        l2_gpa = (u32)l2_gpa;
+
+    for (u32 attempt = 0; attempt < 32u; attempt++) {
+        *out = (NptWalk){0};
+        out->npf_gpa = l2_gpa;
+
+        if (!host_pae32 && l2_gpa >= (1ULL << 48)) {
+            out->npf_err = (u64)eff_access | stage2_tag;
+            return false;
+        }
+
+        u64 table;
+        int start_level;
+        if (host_pae32) {
+            u64 pdpt_base = ncr3 & 0xffffffe0ULL;
+            if (!is_ram(pdpt_base)) {
+                out->npf_err = (u64)eff_access | stage2_tag;
+                return false;
+            }
+            out->npt_frames[out->npt_count++] = pdpt_base >> 12;
+            u64 *ep2 = (u64 *)RAM(pdpt_base + ((l2_gpa >> 30) & 3u) * 8u);
+            u64 pdpte = __atomic_load_n(ep2, __ATOMIC_ACQUIRE);
+            if (!(pdpte & X_P)) {
+                out->npf_err = (u64)eff_access | stage2_tag;
+                return false;
+            }
+            if (pdpte & 0xFFF00000000001E6ULL) {
+                out->npf_err = (u64)(eff_access | 1u | 8u) | stage2_tag;
+                return false;
+            }
+            table = pdpte & X_ADDR;
+            start_level = 1;
+        } else {
+            table = ncr3 & X_ADDR;
+            start_level = 3;
+        }
+
+        u64 *chain[4] = {0, 0, 0, 0};
+        u64 read[4] = {0, 0, 0, 0};
+        bool user = true, write = true, nx = false;
+        bool retry_ad = false;
+
+        for (int level = start_level; level >= 0; level--) {
+            if (!is_ram(table)) {
+                out->npf_err = (u64)eff_access | stage2_tag;
+                return false;
+            }
+            out->npt_frames[out->npt_count++] = table >> 12;
+            u64 *ep = (u64 *)RAM(table + ((l2_gpa >> (12 + 9 * level)) & 0x1ffu) * 8u);
+            u64 e = __atomic_load_n(ep, __ATOMIC_ACQUIRE);
+            chain[level] = ep;
+            read[level] = e;
+            if (!(e & X_P)) {
+                out->npf_err = (u64)eff_access | stage2_tag;
+                return false;
+            }
+            if ((!host_nxe && (e & X_NX)) || (e & 0x7FF0000000000000ULL) || (level == 3 && (e & X_PS))) {
+                out->npf_err = (u64)(eff_access | 1u | 8u) | stage2_tag;
+                return false;
+            }
+            user = user && ((e & X_US) != 0);
+            write = write && ((e & X_RW) != 0);
+            if (host_nxe && (e & X_NX))
+                nx = true;
+
+            if (level == 0 || (level < 3 && (e & X_PS))) {
+                u32 shift = 12u + 9u * (u32)level;
+                u64 size = 1ULL << shift;
+                u64 mask = size - 1ULL;
+                if (level > 0 && (e & X_ADDR & mask & ~(1ULL << 12))) {
+                    out->npf_err = (u64)(eff_access | 1u | 8u) | stage2_tag;
+                    return false;
+                }
+                if (!user || ((eff_access & 2u) && !write) || ((eff_access & 16u) && nx)) {
+                    out->npf_err = (u64)(eff_access | 1u) | stage2_tag;
+                    return false;
+                }
+                bool dirty = (e & X_D) != 0;
+                if (set_ad) {
+                    for (int l = start_level; l >= level; l--) {
+                        u64 cur = read[l];
+                        u64 want = cur | X_A | ((l == level && (eff_access & 2u)) ? X_D : 0ULL);
+                        if (want != cur) {
+                            if (!__atomic_compare_exchange_n(chain[l], &cur, want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                                retry_ad = true;
+                                break;
+                            }
+                            read[l] = want;
+                        }
+                    }
+                    if (retry_ad)
+                        break;
+                    dirty = dirty || ((eff_access & 2u) != 0);
+                }
+                u64 base = level ? (e & X_ADDR & ~mask & ~(1ULL << 12)) : (e & X_ADDR);
+                out->ok = true;
+                out->l1_gpa = base | (l2_gpa & mask);
+                out->write = write;
+                out->nx = nx;
+                out->dirty = dirty;
+                out->leaf_shift = shift;
+                return true;
+            }
+            table = e & X_ADDR;
+        }
+        if (!retry_ad)
+            break;
+    }
+    out->ok = false;
+    out->npf_err = (u64)eff_access | stage2_tag;
+    return false;
+}
 
 static inline bool canonical(u64 va) { return (u64)((i64)(va << 16) >> 16) == va; }
 
@@ -1077,18 +1536,410 @@ static Walk x86_walk_mode(u64 cr3, u64 va, u32 access, bool set_ad, u8 mode) {
     return w;
 }
 
+// 2-Stage SVM walker: translates L2 VA -> L2 GPA (with every L2 PT read/update through NPT) -> L1 GPA via NPT.
+// mode: 0=long64, 1=pae32, 2=nonpae32, 3=unpaged_npt (CR0.PG=0 with NPT enabled).
+static Walk x86_walk_svm(u64 cr3, u64 ncr3, u64 va, u32 access, bool set_ad, u8 mode) {
+    Walk w = {0};
+    w.walk_mode = mode;
+    w.is_svm_npt = true;
+    w.tables[0] = w.tables[1] = w.tables[2] = w.tables[3] = ~0ULL;
+
+    if (mode == 3u) {
+        u64 l2_gpa = (c->efer & (1ULL << 10)) ? va : (u32)va;
+        NptWalk nw;
+        if (!npt_walk(ncr3, l2_gpa, access, set_ad, false, &nw)) {
+            w.ok = false;
+            w.is_npf = true;
+            w.npf_err = nw.npf_err;
+            w.npf_gpa = nw.npf_gpa;
+            return w;
+        }
+        walk_add_npt_frames(&w, &nw);
+        w.ok = true;
+        w.gpa = nw.l1_gpa;
+        w.write = nw.write;
+        w.user = true;
+        w.nx = nw.nx;
+        w.dirty = nw.dirty;
+        w.leaf_level = 0;
+        return w;
+    }
+
+    for (u32 attempt = 0; attempt < 32u; attempt++) {
+        w = (Walk){0};
+        w.walk_mode = mode;
+        w.is_svm_npt = true;
+        w.tables[0] = w.tables[1] = w.tables[2] = w.tables[3] = ~0ULL;
+        w.user = true;
+        w.write = true;
+        w.fault_err = access & (2u | 4u | 16u);
+        bool retry_ad = false;
+
+        if (mode == 1u) {
+            // 32-bit PAE L2 on NPT
+            va = (u32)va;
+            bool nxe = (c->efer & (1ULL << 11)) != 0;
+            if (!nxe && !(c->cr4 & (1ULL << 20)))
+                w.fault_err &= ~16u;
+            u64 pdpt_l2 = (cr3 & 0xffffffe0ULL) + ((va >> 30) & 3u) * 8u;
+            NptWalk nw;
+            if (!npt_walk(ncr3, pdpt_l2, 2u | 4u, set_ad, true, &nw)) {
+                w.is_npf = true;
+                w.npf_err = nw.npf_err;
+                w.npf_gpa = nw.npf_gpa;
+                return w;
+            }
+            walk_add_npt_frames(&w, &nw);
+            if (!is_ram(nw.l1_gpa)) {
+                if (walk_any_tables)
+                    return w;
+                stop(STOP_UNSUPPORTED, 0, 1, nw.l1_gpa, va);
+            }
+            w.tables[2] = nw.l1_gpa & ~0xfffULL;
+            u64 *ep2 = (u64 *)RAM(nw.l1_gpa);
+            u64 pdpte = __atomic_load_n(ep2, __ATOMIC_ACQUIRE);
+            w.chain[3] = NULL;
+            w.read[3] = X_P | X_RW | X_US;
+            w.chain[2] = ep2;
+            w.read[2] = pdpte;
+            if (!(pdpte & X_P))
+                return w;
+            u64 table_l2 = pdpte & X_ADDR;
+            for (int level = 1; level >= 0; level--) {
+                u64 ent_l2 = table_l2 + ((va >> (12 + 9 * level)) & 0x1ffu) * 8u;
+                if (!npt_walk(ncr3, ent_l2, 2u | 4u, set_ad, true, &nw)) {
+                    w.is_npf = true;
+                    w.npf_err = nw.npf_err;
+                    w.npf_gpa = nw.npf_gpa;
+                    return w;
+                }
+                walk_add_npt_frames(&w, &nw);
+                if (!is_ram(nw.l1_gpa)) {
+                    if (walk_any_tables)
+                        return w;
+                    stop(STOP_UNSUPPORTED, 0, 1, nw.l1_gpa, va);
+                }
+                w.tables[level] = nw.l1_gpa & ~0xfffULL;
+                u64 *ep = (u64 *)RAM(nw.l1_gpa);
+                u64 e = __atomic_load_n(ep, __ATOMIC_ACQUIRE);
+                w.chain[level] = ep;
+                w.read[level] = e;
+                if (!(e & X_P))
+                    return w;
+                w.user = w.user && (e & X_US);
+                w.write = w.write && (e & X_RW);
+                if (nxe && (e & X_NX))
+                    w.nx = true;
+                if (level == 0 || (e & X_PS)) {
+                    u64 size = 1ULL << (12 + 9 * level);
+                    u64 base = level ? (e & X_ADDR & ~(size - 1) & ~(1ULL << 12)) : (e & X_ADDR);
+                    u64 l2_gpa = base | (va & (size - 1));
+                    w.leaf = ep;
+                    w.leaf_level = level;
+                    w.dirty = (e & X_D) != 0;
+                    w.fault_err |= 1u;
+                    if (!(access & 4u) && !(c->cr0 & (1ULL << 16)))
+                        w.write = true;
+                    if ((access & 4u) && !w.user)
+                        return w;
+                    if ((access & 2u) && !w.write)
+                        return w;
+                    if ((access & 16u) && w.nx)
+                        return w;
+                    if ((access & 16u) && !(access & 4u) && w.user && (c->cr4 & (1ULL << 20)))
+                        return w;
+                    if (set_ad) {
+                        for (int l = 1; l >= level; l--) {
+                            u64 cur = w.read[l];
+                            u64 want = cur | X_A | ((l == level && (access & 2u)) ? X_D : 0ULL);
+                            if (want != cur) {
+                                if (!__atomic_compare_exchange_n(w.chain[l], &cur, want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                                    retry_ad = true;
+                                    break;
+                                }
+                                w.read[l] = want;
+                            }
+                        }
+                        if (retry_ad)
+                            break;
+                        w.dirty = w.dirty || ((access & 2u) != 0);
+                    }
+                    NptWalk nwf;
+                    if (!npt_walk(ncr3, l2_gpa, access, set_ad, false, &nwf)) {
+                        w.is_npf = true;
+                        w.npf_err = nwf.npf_err;
+                        w.npf_gpa = nwf.npf_gpa;
+                        return w;
+                    }
+                    walk_add_npt_frames(&w, &nwf);
+                    w.gpa = nwf.l1_gpa;
+                    w.write = w.write && nwf.write;
+                    w.nx = w.nx || nwf.nx;
+                    w.dirty = w.dirty && nwf.dirty;
+                    w.ok = true;
+                    return w;
+                }
+                table_l2 = e & X_ADDR;
+            }
+            if (retry_ad)
+                continue;
+            return w;
+        }
+
+        if (mode == 2u) {
+            // 32-bit non-PAE L2 on NPT
+            va = (u32)va;
+            if (!(c->cr4 & (1ULL << 20)))
+                w.fault_err &= ~16u;
+            w.chain[3] = NULL;
+            w.read[3] = X_P | X_RW | X_US;
+            w.chain[2] = NULL;
+            w.read[2] = X_P | X_RW | X_US;
+            u64 pd_l2 = (cr3 & 0xfffff000ULL) + ((va >> 22) & 0x3ffu) * 4u;
+            NptWalk nw;
+            if (!npt_walk(ncr3, pd_l2, 2u | 4u, set_ad, true, &nw)) {
+                w.is_npf = true;
+                w.npf_err = nw.npf_err;
+                w.npf_gpa = nw.npf_gpa;
+                return w;
+            }
+            walk_add_npt_frames(&w, &nw);
+            if (!is_ram(nw.l1_gpa)) {
+                if (walk_any_tables)
+                    return w;
+                stop(STOP_UNSUPPORTED, 0, 1, nw.l1_gpa, va);
+            }
+            w.tables[1] = nw.l1_gpa & ~0xfffULL;
+            u32 *ep1 = (u32 *)RAM(nw.l1_gpa);
+            u32 pde = __atomic_load_n(ep1, __ATOMIC_ACQUIRE);
+            w.chain[1] = (u64 *)ep1;
+            w.read[1] = (u64)pde;
+            if (!(pde & X_P))
+                return w;
+            w.user = (pde & X_US) != 0;
+            w.write = (pde & X_RW) != 0;
+            if ((c->cr4 & (1ULL << 4)) && (pde & X_PS)) {
+                u64 base = (u64)(pde & 0xffc00000u) | (((u64)(pde >> 13) & 0xffu) << 32);
+                u64 l2_gpa = base | (va & 0x3fffffu);
+                w.leaf = (u64 *)ep1;
+                w.leaf_level = 1;
+                w.dirty = (pde & X_D) != 0;
+                w.fault_err |= 1u;
+                if (!(access & 4u) && !(c->cr0 & (1ULL << 16)))
+                    w.write = true;
+                if ((access & 4u) && !w.user)
+                    return w;
+                if ((access & 2u) && !w.write)
+                    return w;
+                if ((access & 16u) && !(access & 4u) && w.user && (c->cr4 & (1ULL << 20)))
+                    return w;
+                if (set_ad) {
+                    u32 cur1 = pde;
+                    u32 want1 = cur1 | (u32)X_A | ((access & 2u) ? (u32)X_D : 0u);
+                    if (want1 != cur1) {
+                        if (!__atomic_compare_exchange_n(ep1, &cur1, want1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                            continue;
+                        w.read[1] = (u64)want1;
+                    }
+                    w.dirty = w.dirty || ((access & 2u) != 0);
+                }
+                NptWalk nwf;
+                if (!npt_walk(ncr3, l2_gpa, access, set_ad, false, &nwf)) {
+                    w.is_npf = true;
+                    w.npf_err = nwf.npf_err;
+                    w.npf_gpa = nwf.npf_gpa;
+                    return w;
+                }
+                walk_add_npt_frames(&w, &nwf);
+                w.gpa = nwf.l1_gpa;
+                w.write = w.write && nwf.write;
+                w.nx = nwf.nx;
+                w.dirty = w.dirty && nwf.dirty;
+                w.ok = true;
+                return w;
+            }
+            u64 pt_l2 = (u64)(pde & 0xfffff000u) + ((va >> 12) & 0x3ffu) * 4u;
+            if (!npt_walk(ncr3, pt_l2, 2u | 4u, set_ad, true, &nw)) {
+                w.is_npf = true;
+                w.npf_err = nw.npf_err;
+                w.npf_gpa = nw.npf_gpa;
+                return w;
+            }
+            walk_add_npt_frames(&w, &nw);
+            if (!is_ram(nw.l1_gpa)) {
+                if (walk_any_tables)
+                    return w;
+                stop(STOP_UNSUPPORTED, 0, 1, nw.l1_gpa, va);
+            }
+            w.tables[0] = nw.l1_gpa & ~0xfffULL;
+            u32 *ep0 = (u32 *)RAM(nw.l1_gpa);
+            u32 pte = __atomic_load_n(ep0, __ATOMIC_ACQUIRE);
+            w.chain[0] = (u64 *)ep0;
+            w.read[0] = (u64)pte;
+            if (!(pte & X_P))
+                return w;
+            w.user = w.user && (pte & X_US);
+            w.write = w.write && (pte & X_RW);
+            u64 l2_gpa = (u64)(pte & 0xfffff000u) | (va & 0xfffu);
+            w.leaf = (u64 *)ep0;
+            w.leaf_level = 0;
+            w.dirty = (pte & X_D) != 0;
+            w.fault_err |= 1u;
+            if (!(access & 4u) && !(c->cr0 & (1ULL << 16)))
+                w.write = true;
+            if ((access & 4u) && !w.user)
+                return w;
+            if ((access & 2u) && !w.write)
+                return w;
+            if ((access & 16u) && !(access & 4u) && w.user && (c->cr4 & (1ULL << 20)))
+                return w;
+            if (set_ad) {
+                u32 cur1 = pde, want1 = cur1 | (u32)X_A;
+                if (want1 != cur1) {
+                    if (!__atomic_compare_exchange_n(ep1, &cur1, want1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                        continue;
+                    w.read[1] = (u64)want1;
+                }
+                u32 cur0 = pte, want0 = cur0 | (u32)X_A | ((access & 2u) ? (u32)X_D : 0u);
+                if (want0 != cur0) {
+                    if (!__atomic_compare_exchange_n(ep0, &cur0, want0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                        continue;
+                    w.read[0] = (u64)want0;
+                }
+                w.dirty = w.dirty || ((access & 2u) != 0);
+            }
+            NptWalk nwf;
+            if (!npt_walk(ncr3, l2_gpa, access, set_ad, false, &nwf)) {
+                w.is_npf = true;
+                w.npf_err = nwf.npf_err;
+                w.npf_gpa = nwf.npf_gpa;
+                return w;
+            }
+            walk_add_npt_frames(&w, &nwf);
+            w.gpa = nwf.l1_gpa;
+            w.write = w.write && nwf.write;
+            w.nx = nwf.nx;
+            w.dirty = w.dirty && nwf.dirty;
+            w.ok = true;
+            return w;
+        }
+
+        // 64-bit 4-level long mode L2 on NPT
+        if (!canonical(va)) {
+            w.fault_err = ~0u; // #GP, not #PF or NPF
+            return w;
+        }
+        bool nxe = (c->efer & (1ULL << 11)) != 0;
+        if (!nxe && !(c->cr4 & (1ULL << 20)))
+            w.fault_err &= ~16u;
+        u64 table_l2 = cr3 & X_ADDR;
+        for (int level = 3; level >= 0; level--) {
+            u64 ent_l2 = table_l2 + ((va >> (12 + 9 * level)) & 0x1ffu) * 8u;
+            NptWalk nw;
+            if (!npt_walk(ncr3, ent_l2, 2u | 4u, set_ad, true, &nw)) {
+                w.is_npf = true;
+                w.npf_err = nw.npf_err;
+                w.npf_gpa = nw.npf_gpa;
+                return w;
+            }
+            walk_add_npt_frames(&w, &nw);
+            if (!is_ram(nw.l1_gpa)) {
+                if (walk_any_tables)
+                    return w;
+                stop(STOP_UNSUPPORTED, 0, 1, nw.l1_gpa, va);
+            }
+            w.tables[level] = nw.l1_gpa & ~0xfffULL;
+            u64 *ep = (u64 *)RAM(nw.l1_gpa);
+            u64 e = __atomic_load_n(ep, __ATOMIC_ACQUIRE);
+            w.chain[level] = ep;
+            w.read[level] = e;
+            if (!(e & X_P))
+                return w;
+            w.user = w.user && (e & X_US);
+            w.write = w.write && (e & X_RW);
+            if (nxe && (e & X_NX))
+                w.nx = true;
+            if (level == 0 || (level < 3 && (e & X_PS))) {
+                u64 size = 1ULL << (12 + 9 * level);
+                u64 base = level ? (e & X_ADDR & ~(size - 1) & ~(1ULL << 12)) : (e & X_ADDR);
+                u64 l2_gpa = base | (va & (size - 1));
+                w.leaf = ep;
+                w.leaf_level = level;
+                w.dirty = (e & X_D) != 0;
+                w.fault_err |= 1u;
+                if (!(access & 4u) && !(c->cr0 & (1ULL << 16)))
+                    w.write = true;
+                if ((access & 4u) && !w.user)
+                    return w;
+                if ((access & 2u) && !w.write)
+                    return w;
+                if ((access & 16u) && w.nx)
+                    return w;
+                if ((access & 16u) && !(access & 4u) && w.user && (c->cr4 & (1ULL << 20)))
+                    return w;
+                if (set_ad) {
+                    for (int l = 3; l >= level; l--) {
+                        u64 cur = w.read[l];
+                        u64 want = cur | X_A | ((l == level && (access & 2u)) ? X_D : 0ULL);
+                        if (want != cur) {
+                            if (!__atomic_compare_exchange_n(w.chain[l], &cur, want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                                retry_ad = true;
+                                break;
+                            }
+                            w.read[l] = want;
+                        }
+                    }
+                    if (retry_ad)
+                        break;
+                    w.dirty = w.dirty || ((access & 2u) != 0);
+                }
+                NptWalk nwf;
+                if (!npt_walk(ncr3, l2_gpa, access, set_ad, false, &nwf)) {
+                    w.is_npf = true;
+                    w.npf_err = nwf.npf_err;
+                    w.npf_gpa = nwf.npf_gpa;
+                    return w;
+                }
+                walk_add_npt_frames(&w, &nwf);
+                w.gpa = nwf.l1_gpa;
+                w.write = w.write && nwf.write;
+                w.nx = w.nx || nwf.nx;
+                w.dirty = w.dirty && nwf.dirty;
+                w.ok = true;
+                return w;
+            }
+            table_l2 = e & X_ADDR;
+        }
+        if (!retry_ad)
+            break;
+    }
+    return w;
+}
+
 static inline Walk x86_walk(u64 cr3, u64 va, u32 access, bool set_ad) {
+    if (svm_npt_on()) {
+        u8 mode = !(c->cr0 & (1ULL << 31)) ? 3u : (is_legacy32() ? (is_pae32() ? 1u : 2u) : 0u);
+        return x86_walk_svm(cr3, c->svm_nested_cr3, va, access, set_ad, mode);
+    }
     u8 mode = is_legacy32() ? (is_pae32() ? 1u : 2u) : 0u;
     return x86_walk_mode(cr3, va, access, set_ad, mode);
 }
 
 // Guest memory through the walker, for frames and descriptor tables. Returns false on a fault.
+// Sets me->npf_pending if the fault was a Stage-2 Nested Page Fault so callers exit with SVM_EXIT_NPF.
 static bool guest_read(u64 va, void *out, u32 n, u32 access) {
     u8 *o = out;
+    me->npf_pending = false;
     while (n) {
         Walk w = x86_walk(c->cr3, va, access, true);
-        if (!w.ok || !is_ram(w.gpa))
+        if (!w.ok || !is_ram(w.gpa)) {
+            if (!w.ok && w.is_npf) {
+                me->npf_pending = true;
+                me->npf_err = w.npf_err;
+                me->npf_gpa = w.npf_gpa;
+            }
             return false;
+        }
         u32 chunk = 4096 - (u32)(va & 0xfff);
         if (chunk > n)
             chunk = n;
@@ -1101,10 +1952,22 @@ static bool guest_read(u64 va, void *out, u32 n, u32 access) {
 }
 static bool guest_write(u64 va, const void *in, u32 n, u32 access) {
     const u8 *o = in;
+    me->npf_pending = false;
     while (n) {
         Walk w = x86_walk(c->cr3, va, access | 2, true);
-        if (!w.ok || !is_ram(w.gpa))
+        if (!w.ok || !is_ram(w.gpa)) {
+            if (!w.ok && w.is_npf) {
+                me->npf_pending = true;
+                me->npf_err = w.npf_err;
+                me->npf_gpa = w.npf_gpa;
+            }
             return false;
+        }
+        if (__atomic_load_n(&page_info[w.gpa >> 12], __ATOMIC_ACQUIRE) & PI_NPT) {
+            mon_lock();
+            shadow_drop_svm_views(0ULL, 0u);
+            mon_unlock();
+        }
         u32 chunk = 4096 - (u32)(va & 0xfff);
         if (chunk > n)
             chunk = n;
@@ -1488,6 +2351,36 @@ static u64 rip_here(u64 pc) {
     return rip;
 }
 
+// Next x86 RIP after the instruction at ARM pc (for SVM NRIPSAVE / IOIO exit_info_2).
+// Relies on PcMap entries (and the {0xFFFF, end_rip - rip} sentinel appended for SVM blocks).
+static u64 next_rip_of_pc(u64 pc) {
+    if (in_rep_stub(pc))
+        pc = c->x[R_LR] - 4;
+    BlockEntry *b = find_block(pc);
+    if (!b || !b->map_count)
+        return 0;
+    bool is_t2 = (u64)b >= PRIV_VA + OFF_BLOCKS_T2 && (u64)b < PRIV_VA + OFF_PCMAP_T2;
+    PcMap *m = (PcMap *)PRIV(is_t2 ? OFF_PCMAP_T2 : OFF_PCMAP) + b->map_off;
+    u32 word = (u32)((pc - (PRIV_VA + OFF_CC)) >> 2) - b->arm_off;
+    u32 best = 0;
+    for (u32 i = 0; i < b->map_count; i++) {
+        if (m[i].arm_word <= word)
+            best = i;
+        else
+            break;
+    }
+    u16 cur_off = m[best].rip_off;
+    for (u32 j = best + 1u; j < b->map_count; j++) {
+        if (m[j].rip_off != cur_off) {
+            u64 nrip = b->rip + m[j].rip_off;
+            if (c->compat || is_legacy32())
+                nrip = (u32)nrip;
+            return nrip;
+        }
+    }
+    return 0;
+}
+
 // Reconstruct architectural ymm8..15 and dirty promoted stack slots when leaving a Tier-2 loop body on trap/fault/IRQ/SMC/stop.
 // Zero cost on Tier-1 code and retryable shadow-PT fills (returns immediately unless c->elr is inside a T2 loop body).
 static inline bool in_t2_code_region(u64 pc) {
@@ -1631,7 +2524,24 @@ static bool t2_sync_on_trap(void) {
 static void x87_flush_fast_cache(void);
 static void irq_deliver_now(u64 rip, u32 apic_vector);
 static void fex_unspill_state(void);
+static void svm_restore_host_hi_regs(void);
+static void svm_init_seg_cache(void);
+
+static inline void svm_check_npf(u64 rip) {
+    if (__builtin_expect(me->npf_pending, 0)) {
+        u64 err = me->npf_err, gpa = me->npf_gpa;
+        me->npf_pending = false;
+        svm_vmexit(rip, SVM_EXIT_NPF, err, gpa, 0ULL);
+    }
+}
+
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
+    if (me->npf_pending && svm_in_guest() && (reason == STOP_FALLBACK || reason == STOP_UNSUPPORTED)) {
+        u64 err = me->npf_err, gpa = me->npf_gpa;
+        me->npf_pending = false;
+        svm_vmexit(rip, SVM_EXIT_NPF, err, gpa, 0ULL);
+    }
+    me->npf_pending = false;
     t2_sync_on_trap();
     fex_unspill_state();
     if (reason == STOP_MONITOR_FAULT)
@@ -1639,8 +2549,9 @@ _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
     mon_unlock_all();
     bool resumable = c->hybrid && rip && (reason == STOP_UNTRANSLATED || reason == STOP_UNSUPPORTED || reason == STOP_FALLBACK);
     // A vector already taken from QEMU's APIC goes first. The instruction restarts on return from the handler, and the host never sits on
-    // an interrupt it cannot see through a long stay on TCG.
-    if (resumable && c->irq_pending && (c->rflags_sys & RF_IF) && rip != c->irq_shadow_rip) {
+    // an interrupt it cannot see through a long stay on TCG. Never deliver L1 host IRQ while GIF=0 or in SVM L2 guest.
+    if (resumable && !svm_in_guest() && (c->svm_flags & SVM_F_GIF) &&
+        c->irq_pending && (c->rflags_sys & RF_IF) && rip != c->irq_shadow_rip) {
         irq_deliver_now(rip, 0);
         mon_restart();
     }
@@ -1652,6 +2563,7 @@ _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
     if (resumable) {
         c->req_r[0] = rip;
         x87_flush_fast_cache();
+        svm_restore_host_hi_regs();
         hostcall(HC_FALLBACK);
         c->fp_d_valid = 0;
         mon_resync = true;
@@ -1702,6 +2614,11 @@ static void rflags_set(u64 r) {
     c->x[R_AF] = c->x[R_PF] ^ (r & RF_AF);
     c->df = (r & RF_DF) ? -1 : 1;
     c->rflags_sys = (r & ~(RF_ARITH | RF_DF)) | RFLAGS_FIXED;
+}
+
+static void svm_load_rflags(u64 rflags) {
+    rflags = (rflags & 0x3F7FD5ULL) | RFLAGS_FIXED;
+    rflags_set(rflags);
 }
 
 // ---- Views ----
@@ -1764,16 +2681,23 @@ static void view_rs_prepare(u32 idx) {
     sent[1] = 0;
 }
 
-static void view_build(u32 idx, u64 key, u32 cpl) {
+static void view_build(u32 idx, u64 key, u64 ncr3, u32 asid, u32 cpl) {
     View *v = &views[idx];
     __atomic_store_n(&fex_view_gen[idx], __atomic_add_fetch(&fex_gen_seq, 1, __ATOMIC_ACQ_REL), __ATOMIC_RELEASE);
     pic_bump_view_epoch_el1(idx);
     v->cr3 = key;
+    v->ncr3 = ncr3;
+    v->svm_asid = asid;
     v->cpl = cpl;
+    v->sees_shared = 0;
+    v->keeper = 0;
     v->ring_peer = 0;
     bool leg32 = (cpl & 8u) != 0;
-    u64 r0_gt = leg32 ? (key & ~0xfffULL) : (key & X_ADDR);
-    u64 r1_gt = leg32 ? ~0ULL : (key & X_ADDR);
+    bool is_npt = (ncr3 != 0);
+    // For SVM NPT views, key is an L2 GPA (or 0 for unpaged NPT), never an L1 RAM frame:
+    // root0/root1 mirror links are attached on first track_root() using the translated L1 GPA.
+    u64 r0_gt = is_npt ? ~0ULL : (leg32 ? (key & ~0xfffULL) : (key & X_ADDR));
+    u64 r1_gt = (is_npt || leg32) ? ~0ULL : (key & X_ADDR);
     u32 r0 = pool_alloc(idx, 3, r0_gt, 0);
     u32 r1 = pool_alloc(idx, 3, r1_gt, 0xFFFF000000000000ULL); // upper half of the same guest table (unused in legacy32)
     v->root0 = (u64)pool_page(r0);
@@ -1830,12 +2754,141 @@ static void view_drop(u32 best) {
     for (u32 i = 0; i < view_count; i++)
         if (__atomic_load_n(&views[i].ring_peer, __ATOMIC_RELAXED) == best + 1u)
             __atomic_store_n(&views[i].ring_peer, 0, __ATOMIC_RELEASE);
+    v->ncr3 = 0;
+    v->svm_asid = 0;
     v->valid = 0;
     reset_all_return_stacks();
 }
 
+// ---- SVM PI_NPT write-protection tracking and view invalidation ----
+#define NPT_WP_MAX 4096u
+static u32 npt_wp_frames[NPT_WP_MAX];
+static u32 npt_wp_count;
+static bool npt_wp_overflow;
+
+static void npt_register_frame(u64 fr) {
+    LOCK_REQUIRED();
+    u64 gpa = fr << 12;
+    if (gpa >= c->ram_size)
+        return;
+    if (!(__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & PI_NPT)) {
+        __atomic_fetch_or(&page_info[fr], (u8)PI_NPT, __ATOMIC_ACQ_REL);
+        write_protect_frame(gpa);
+        if (npt_wp_count < NPT_WP_MAX)
+            npt_wp_frames[npt_wp_count++] = (u32)fr;
+        else
+            npt_wp_overflow = true;
+        me->tracked_new = true;
+    }
+}
+
+static void npt_clear_all_wp(void) {
+    LOCK_REQUIRED();
+    if (npt_wp_overflow) {
+        u32 nframes = (u32)(c->ram_size >> 12);
+        for (u32 fr = 0; fr < nframes; fr++) {
+            if (__atomic_load_n(&page_info[fr], __ATOMIC_RELAXED) & PI_NPT)
+                __atomic_fetch_and(&page_info[fr], (u8)~PI_NPT, __ATOMIC_RELEASE);
+        }
+    } else {
+        for (u32 i = 0; i < npt_wp_count; i++) {
+            u32 fr = npt_wp_frames[i];
+            if (((u64)fr << 12) < c->ram_size)
+                __atomic_fetch_and(&page_info[fr], (u8)~PI_NPT, __ATOMIC_RELEASE);
+        }
+    }
+    npt_wp_count = 0;
+    npt_wp_overflow = false;
+}
+
+static void unlink_root_mirror(u32 idx) {
+    LOCK_REQUIRED();
+    ShadowDesc *d = &desc[idx];
+    if (d->guest_table != ~0ULL && d->guest_table < c->ram_size) {
+        u32 fr = (u32)(d->guest_table >> 12);
+        u32 *link = &mirror_head[fr];
+        while (*link) {
+            if (*link == idx + 1u) {
+                *link = d->next_mirror;
+                break;
+            }
+            link = &desc[*link - 1u].next_mirror;
+        }
+        d->guest_table = ~0ULL;
+        d->next_mirror = 0;
+        if (!mirror_head[fr])
+            __atomic_fetch_and(&page_info[fr], (u8)~PI_PT, __ATOMIC_RELEASE);
+    }
+}
+
 // zap_why, for the tally: what the next zaps are for
 static void zap_entry(u64 *e, const ShadowDesc *d);
+
+// Drops/empties all SVM NPT views matching (target_ncr3, target_asid), or ALL SVM NPT views when both are 0.
+// Unpinned views are retired via view_drop(); pinned/active views have their shadow roots emptied and forgotten safely.
+static void shadow_drop_svm_views(u64 target_ncr3, u32 target_asid) {
+    LOCK_REQUIRED();
+    bool all = (target_ncr3 == 0ULL && target_asid == 0u);
+    bool any_dropped = false;
+    bool any_svm_remaining = false;
+    u32 saved_why = zap_why;
+    zap_why = KILL_PT_TABLE;
+    for (u32 i = 0; i < view_count; i++) {
+        View *v = &views[i];
+        if (!v->valid || !v->ncr3)
+            continue;
+        bool match = all ||
+                     (target_asid != 0u && v->svm_asid == target_asid) ||
+                     (target_ncr3 != 0ULL && v->ncr3 == target_ncr3);
+        if (!match) {
+            any_svm_remaining = true;
+            continue;
+        }
+        any_dropped = true;
+        if (i != c->view && !view_pinned(i) && !v->keeper) {
+            view_drop(i);
+        } else {
+            u32 r0_idx = pool_index((void *)v->root0);
+            u32 r1_idx = pool_index((void *)v->root1);
+            ShadowDesc *d0 = &desc[r0_idx], *d1 = &desc[r1_idx];
+            for (int n = 0; n < 256; n++) {
+                u64 *r0 = (u64 *)v->root0 + n, *r1 = (u64 *)v->root1 + 256 + n;
+                if (*r0)
+                    zap_entry(r0, d0);
+                if (*r1)
+                    zap_entry(r1, d1);
+            }
+            unlink_root_mirror(r0_idx);
+            unlink_root_mirror(r1_idx);
+            __atomic_store_n(&fex_view_gen[i], __atomic_add_fetch(&fex_gen_seq, 1, __ATOMIC_ACQ_REL), __ATOMIC_SEQ_CST);
+            pic_bump_view_epoch_el1(i);
+            c->req_a[0] = i;
+            hostcall(HC_VIEW_FORGET);
+        }
+    }
+    zap_why = saved_why;
+    if (any_dropped) {
+        tlbi_all();
+        reset_all_return_stacks();
+        c->stat_svm_npt_zaps++;
+    }
+    if (all || !any_svm_remaining)
+        npt_clear_all_wp();
+}
+
+static void svm_consume_tlb_ctl(void) {
+    if (!svm_in_guest() || !c->svm_tlb_ctl)
+        return;
+    u32 ctl = c->svm_tlb_ctl;
+    c->svm_tlb_ctl = 0;
+    mon_lock();
+    if (ctl == 1u) { // TLB_CONTROL_FLUSH_ALL_ASID
+        shadow_drop_svm_views(0ULL, 0u);
+    } else if (ctl == 3u || ctl == 7u) { // TLB_CONTROL_FLUSH_ASID / FLUSH_ASID_LOCAL
+        shadow_drop_svm_views(svm_ncr3_key(), c->svm_asid);
+    }
+    mon_unlock();
+}
 
 // Every path that allocates shadow tables comes through here first, while it holds no pointer into them. Old views go first; if the running
 // view and the keepers fill the pool alone, their shadows are dropped and refill on demand, and their translations go with their marks.
@@ -1843,7 +2896,8 @@ static void shadow_drop_all(void) {
     for (u32 i = 0; i < view_count; i++) {
         if (!views[i].valid)
             continue;
-        ShadowDesc *d0 = &desc[pool_index((void *)views[i].root0)], *d1 = &desc[pool_index((void *)views[i].root1)];
+        u32 r0_idx = pool_index((void *)views[i].root0), r1_idx = pool_index((void *)views[i].root1);
+        ShadowDesc *d0 = &desc[r0_idx], *d1 = &desc[r1_idx];
         for (int n = 0; n < 256; n++) {
             u64 *r0 = (u64 *)views[i].root0 + n, *r1 = (u64 *)views[i].root1 + 256 + n;
             if (*r0)
@@ -1851,7 +2905,12 @@ static void shadow_drop_all(void) {
             if (*r1)
                 zap_entry(r1, d1);
         }
+        if (views[i].ncr3) {
+            unlink_root_mirror(r0_idx);
+            unlink_root_mirror(r1_idx);
+        }
     }
+    npt_clear_all_wp();
     tlbi_all();
     for (u32 i = 0; i < view_count; i++)
         if (views[i].valid)
@@ -1875,14 +2934,15 @@ static void pool_reclaim(void) {
     }
 }
 
-static View *view_find_locked(u64 cr3_key, u32 cpl) {
+static View *view_find_locked(u64 cr3_key, u64 ncr3_key, u32 cpl) {
     static u16 hints[1024]; // the last view found under this hash, so that a guest crossing tables at every syscall doesn't scan them all under the lock
-    u16 *hint = &hints[(cr3_key >> 12 ^ cr3_key >> 22 ^ ((cr3_key >> 5) & 0x7f) ^ cpl * 37) & 1023];
+    u16 *hint = &hints[((cr3_key >> 12) ^ (cr3_key >> 22) ^ ((cr3_key >> 5) & 0x7f) ^
+                        (ncr3_key >> 12) ^ (ncr3_key >> 22) ^ (cpl * 37u)) & 1023u];
     View *hinted = &views[*hint];
-    if (hinted->cr3 == cr3_key && hinted->cpl == cpl && hinted->valid)
+    if (hinted->cr3 == cr3_key && hinted->ncr3 == ncr3_key && hinted->cpl == cpl && hinted->valid)
         return hinted;
     for (u32 i = 0; i < view_count; i++)
-        if (views[i].cr3 == cr3_key && views[i].cpl == cpl && views[i].valid) {
+        if (views[i].cr3 == cr3_key && views[i].ncr3 == ncr3_key && views[i].cpl == cpl && views[i].valid) {
             *hint = (u16)i;
             return &views[i];
         }
@@ -1897,23 +2957,23 @@ static View *view_find_locked(u64 cr3_key, u32 cpl) {
         else if ((idx = view_evict()) == MAX_VIEWS)
             stop(STOP_UNSUPPORTED, 0, 2, 0, 0); // every view is a keeper or running
     }
-    view_build(idx, cr3_key, cpl);
+    view_build(idx, cr3_key, ncr3_key, svm_in_guest() ? c->svm_asid : 0u, cpl);
     return &views[idx];
 }
 
 // A pinned view can't go away, so a CPL change in the same address space touches nothing shared: syscalls and iret stay off the lock.
-static View *view_find(u64 cr3_key, u32 cpl) {
-    u32 *pin = &me->pin[(cpl & 3) == 3]; // cpl here has 4 added in compatibility mode
+static View *view_find(u64 cr3_key, u64 ncr3_key, u32 cpl) {
+    u32 *pin = &me->pin[(cpl & 3) == 3]; // cpl here has mode bits
     if (*pin) {
         View *p = &views[*pin - 1];
-        if (p->cr3 == cr3_key && p->cpl == cpl)
+        if (p->valid && p->cr3 == cr3_key && p->ncr3 == ncr3_key && p->cpl == cpl)
             return p;
     }
     bool kernel = (cpl & 3) != 3;
     if (kernel && me->pin[2]) {
         u32 before = me->pin[2];
         View *p = &views[before - 1];
-        if (p->cr3 == cr3_key && p->cpl == cpl) {
+        if (p->valid && p->cr3 == cr3_key && p->ncr3 == ncr3_key && p->cpl == cpl) {
             me->pin[2] = *pin;
             *pin = before;
             return p;
@@ -1929,7 +2989,7 @@ static View *view_find(u64 cr3_key, u32 cpl) {
     }
     if (kernel)
         me->pin[2] = *pin;
-    View *v = view_find_locked(cr3_key, cpl);
+    View *v = view_find_locked(cr3_key, ncr3_key, cpl);
     *pin = (u32)(v - views) + 1;
     view_pin_cnt[v - views]++;
     mon_unlock();
@@ -1960,6 +3020,10 @@ static inline u32 view_mode(void) {
     u32 m = c->cpl | (c->compat ? 4u : 0u) | (is_legacy32() ? 8u : 0u) | (is_pae32() ? 16u : 0u);
     if ((c->cr4 & (1ULL << 18)) && (c->xcr0 & 4ULL))
         m |= 32u;
+    if (svm_in_guest())
+        m |= 64u;
+    if (svm_npt_on() && !(c->cr0 & (1ULL << 31)))
+        m |= 128u;
     return m;
 }
 
@@ -1987,6 +3051,8 @@ static inline void mon_sync_fp_mode(void) {
 // The table alone: shadows are always in step, so a PCID separates nothing here, and XNU gives one address space a PCID per CPU, which would be a view per CPU.
 // In 32-bit PAE, CR3 is 32-byte aligned and multiple XP processes can share one 4 KiB page for their 32-byte PDPTs.
 static inline u64 cr3_key(u64 cr3) {
+    if (svm_npt_on() && !(c->cr0 & (1ULL << 31)))
+        return 0ULL;
     return is_pae32() ? (cr3 & 0xffffffe0ULL) : (is_legacy32() ? (cr3 & 0xfffff000ULL) : (cr3 & X_ADDR));
 }
 
@@ -2068,10 +3134,11 @@ static inline void view_activate_ring_fast(u32 old_idx, const View *old, u32 vi,
 // through it. Keep selection, pin publication and the hardware TTBR switch in
 // one retirement-critical section. The recursive inner lock remains balanced.
 static void view_switch(u64 key, u32 mode) {
+    u64 ncr3 = svm_ncr3_key();
     u32 *pin = &me->pin[(mode & 3) == 3];
     if (*pin) {
         View *v = &views[*pin - 1];
-        if (v->cr3 == key && v->cpl == mode) {
+        if (v->valid && v->cr3 == key && v->ncr3 == ncr3 && v->cpl == mode) {
             view_activate_core(v);
             fex_l1_sync_view((u32)(v - views), mode);
             return;
@@ -2082,7 +3149,7 @@ static void view_switch(u64 key, u32 mode) {
     if ((mode & 3) != 3 && me->pin[2]) {
         u32 before = me->pin[2];
         View *v = &views[before - 1];
-        if (v->cr3 == key && v->cpl == mode) {
+        if (v->valid && v->cr3 == key && v->ncr3 == ncr3 && v->cpl == mode) {
             me->pin[2] = *pin;
             *pin = before;
             view_activate_core(v);
@@ -2091,7 +3158,7 @@ static void view_switch(u64 key, u32 mode) {
         }
     }
     mon_lock();
-    View *v = view_find(key, mode);
+    View *v = view_find(key, ncr3, mode);
     u32 vi = (u32)(v - views);
     view_activate_core(v);
     // Do not publish retirement eligibility before the MMU uses the new root.
@@ -2126,8 +3193,8 @@ static inline bool chunk_2m_clean_ram(u64 base_gpa) {
     if ((base_gpa & 0x1fffffULL) != 0 || base_gpa + (2ULL << 20) > c->ram_size)
         return false;
     const u64 *p = (const u64 *)&page_info[base_gpa >> 12];
-    const u64 mask = 0x0F0F0F0F0F0F0F0FULL;
-    const u64 want = 0x0404040404040404ULL; // PI_RAM only (no PI_CODE, PI_PT, PI_DIRECT)
+    const u64 mask = 0x4F4F4F4F4F4F4F4FULL;
+    const u64 want = 0x0404040404040404ULL; // PI_RAM only (no PI_CODE, PI_PT, PI_DIRECT, PI_NPT)
     for (u32 k = 0; k < 64; k++) {
         if ((p[k] & mask) != want)
             return false;
@@ -2139,13 +3206,13 @@ static inline bool chunk_64k_clean_ram(u64 base_gpa) {
     if ((base_gpa & 0xffffULL) != 0 || base_gpa + 65536ULL > c->ram_size)
         return false;
     const u64 *p = (const u64 *)&page_info[base_gpa >> 12];
-    const u64 mask = 0x0F0F0F0F0F0F0F0FULL;
+    const u64 mask = 0x4F4F4F4F4F4F4F4FULL;
     const u64 want = 0x0404040404040404ULL;
     return (p[0] & mask) == want && (p[1] & mask) == want;
 }
 
 static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u64 **parent_out) {
-    if (w->walk_mode != 0)
+    if (w->walk_mode == 1u || w->walk_mode == 2u || (w->walk_mode == 3u && is_legacy32()))
         va = (u32)va;
     bool high = va >> 47;
     u64 table_va = high ? v->root1 : v->root0;
@@ -2165,9 +3232,22 @@ static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u
         }
         if (!(*e & 1)) {
             int child = level - 1;
-            // The child mirrors the guest table this entry points at. Below a large page there is none: it is a fracture.
+            // The child mirrors the guest table this entry points at (always L1 GPA). Below a large page there is none: it is a fracture.
             u64 gt;
-            if (w->walk_mode == 1) { // pae32
+            if (w->is_svm_npt) {
+                if (w->walk_mode == 3u) {
+                    gt = ~0ULL;
+                } else if (w->walk_mode == 1u || w->walk_mode == 2u) {
+                    if (level == 3)
+                        gt = ~0ULL;
+                    else if (level == 2)
+                        gt = w->tables[1];
+                    else
+                        gt = w->leaf_level == 0 ? w->tables[0] : ~0ULL;
+                } else {
+                    gt = level > w->leaf_level ? w->tables[level - 1] : ~0ULL;
+                }
+            } else if (w->walk_mode == 1) { // pae32
                 if (level == 3)
                     gt = ~0ULL;
                 else if (level == 2)
@@ -2290,10 +3370,10 @@ static void track_root(View *v, u64 va, const Walk *w);
 
 // Installs a shadow mapping for va: 2 MiB L2 Block (for clean x86 large pages), 64 KiB PTE_CONT (for contiguous 16-page runs), or 4 KiB leaf.
 static u64 *shadow_install(View *v, u64 va, const Walk *w, bool want_write) {
-    if (w->walk_mode != 0)
+    if (w->walk_mode == 1u || w->walk_mode == 2u || (w->walk_mode == 3u && is_legacy32()))
         va = (u32)va;
     track_root(v, va, w);
-    if (w->leaf_level >= 1 && !(c->hugepages_disabled & 1u)) {
+    if (!w->is_svm_npt && w->leaf_level >= 1 && !(c->hugepages_disabled & 1u)) {
         u64 base_gpa = w->gpa & ~0x1fffffULL;
         if (chunk_2m_clean_ram(base_gpa)) {
             u64 *l1_slot = shadow_slot(v, va, w, 1, 0);
@@ -2338,12 +3418,12 @@ static u64 *shadow_install(View *v, u64 va, const Walk *w, bool want_write) {
         old = *slot;
     }
     u8 pi = gpa < PRIV_IPA ? page_info[gpa >> 12] : 0;
-    if (!old && !is_nonpae32() && !(c->hugepages_disabled & 2u) && !(pi & PI_DIRECT) && !(smp && me->tracked_new) &&
+    if (!old && !w->is_svm_npt && !is_nonpae32() && !(c->hugepages_disabled & 2u) && !(pi & PI_DIRECT) && !(smp && me->tracked_new) &&
         try_install_cont_64k(w, va, slot, gpa, want_write))
         return slot;
     u64 pte = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK);
     bool writable = w->write && w->dirty;
-    if (writable && (pi & (PI_CODE | PI_PT)))
+    if (writable && (pi & (PI_CODE | PI_PT | PI_NPT)))
         writable = false;
     pte |= writable ? AP_RW : AP_RO;
     if ((old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) != gpa)
@@ -2357,7 +3437,36 @@ static u64 *shadow_install(View *v, u64 va, const Walk *w, bool want_write) {
 
 static void track_root(View *v, u64 va, const Walk *w) {
     (void)va;
-    (void)w;
+    if (w->is_svm_npt) {
+        for (u32 i = 0; i < w->npt_frame_cnt; i++)
+            npt_register_frame(w->npt_frames[i]);
+        if (w->walk_mode == 0u || w->walk_mode == 1u) {
+            u64 l1_root = (w->walk_mode == 0u) ? w->tables[3] : w->tables[2];
+            if (l1_root != ~0ULL && l1_root < c->ram_size) {
+                u32 fr = (u32)(l1_root >> 12);
+                u32 r0_idx = pool_index((void *)v->root0);
+                if (desc[r0_idx].guest_table == ~0ULL) {
+                    desc[r0_idx].guest_table = l1_root;
+                    desc[r0_idx].next_mirror = mirror_head[fr];
+                    mirror_head[fr] = r0_idx + 1u;
+                }
+                if (w->walk_mode == 0u) {
+                    u32 r1_idx = pool_index((void *)v->root1);
+                    if (desc[r1_idx].guest_table == ~0ULL) {
+                        desc[r1_idx].guest_table = l1_root;
+                        desc[r1_idx].next_mirror = mirror_head[fr];
+                        mirror_head[fr] = r1_idx + 1u;
+                    }
+                }
+                if (!(__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & PI_PT)) {
+                    __atomic_fetch_or(&page_info[fr], PI_PT, __ATOMIC_RELEASE);
+                    write_protect_frame(l1_root);
+                    me->tracked_new = true;
+                }
+            }
+        }
+        return;
+    }
     u64 gt = v->cr3 & ~0xfffULL;
     if (gt < c->ram_size && !(__atomic_load_n(&page_info[gt >> 12], __ATOMIC_ACQUIRE) & PI_PT)) {
         __atomic_fetch_or(&page_info[gt >> 12], PI_PT, __ATOMIC_RELEASE);
@@ -2419,6 +3528,10 @@ static void shim_fault(u32 vector, u32 err, u64 rip, u64 cr2) {
 static void raise_pf(u64 va, u32 err, u64 rip) {
     if (is_legacy32())
         va = (u32)va;
+    if (svm_in_guest() && (c->svm_intercept_excp & (1u << 14))) {
+        // Intercepted #PF in SVM guest MUST NOT modify guest CR2.
+        svm_vmexit(rip, SVM_EXIT_EXCP_BASE + 14u, (u64)err, va, 0ULL);
+    }
     if (!c->model_kernel)
         shim_fault(14, err, rip, va);
     c->cr2 = va;
@@ -2623,6 +3736,8 @@ again:;
     }
     Walk w = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
     if (!w.ok) {
+        if (w.is_npf)
+            svm_vmexit(rip, SVM_EXIT_NPF, w.npf_err, w.npf_gpa, 0ULL);
         if (w.fault_err == ~0u) {
             if (!c->model_kernel)
                 shim_fault(13, 0, rip, rip);
@@ -2644,7 +3759,7 @@ again:;
         }
     }
     int shared = -1;
-    if (!single && c->share_user && !is_legacy32()) {
+    if (!single && c->share_user && !is_legacy32() && !svm_in_guest()) {
         bool maybe_compat = c->compat && engine_shared_compat_address(rip);
         if ((c->cpl == 3 || (maybe_compat && c->cpl == 0)) &&
             (maybe_compat || (!c->compat && rip >= SHARED_USER_BASE && rip < SHARED_USER_END - 4096)) &&
@@ -2667,6 +3782,8 @@ again:;
         if (!c->model_kernel)
             shim_fault(14, 0x10, rip, fault - 1);
         Walk f = x86_walk(c->cr3, fault - 1, 16 | (c->cpl == 3 ? 4 : 0), false);
+        if (!f.ok && f.is_npf)
+            svm_vmexit(rip, SVM_EXIT_NPF, f.npf_err, f.npf_gpa, 0ULL);
         if (c->hybrid && f.ok) // mapped, but the rest of the instruction is not in RAM
             stop(STOP_FALLBACK, rip, FB_FETCH_NOT_RAM, f.gpa, 0);
         raise_pf(fault - 1, f.fault_err, rip);
@@ -2715,7 +3832,7 @@ again:;
             continue;
         u64 gpa = fr & ~1ULL;
         u8 cur_pi = __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE);
-        bool allow_hot = (c->cpl == 3 && (!c->compat || is_legacy32()));
+        bool allow_hot = !svm_in_guest() && (c->cpl == 3 && (!c->compat || is_legacy32()));
         if (!allow_hot && (cur_pi & PI_HOT_SMC)) {
             __atomic_fetch_and(&page_info[gpa >> 12], (u8)~PI_HOT_SMC, __ATOMIC_RELEASE);
             smc_hits[gpa >> 12] = 0;
@@ -2743,7 +3860,7 @@ again:;
         shared_mark(shared, rip, v);
         if (tr_f1)
             shared_mark(shared, (rip & ~0xfffULL) + 4096, v);
-    } else if (!is_legacy32() && c->share_user && c->cpl == 0 && (rip >> 47)) {
+    } else if (!svm_in_guest() && !is_legacy32() && c->share_user && c->cpl == 0 && (rip >> 47)) {
         // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
         shadow_slot(v, rip, &w, 0, 0);
         v->sees_shared = 1;
@@ -2757,7 +3874,7 @@ again:;
         }
     } else {
         mark_x_slot(v, rip, &w);
-        if (!is_legacy32() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
+        if (!svm_in_guest() && !is_legacy32() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
             View *keeper = domain_keeper(*w.chain[3] & X_ADDR, v);
             if (keeper != v)
                 mark_x_slot(keeper, rip, &w);
@@ -2767,8 +3884,10 @@ again:;
             if (is_legacy32())
                 next = (u32)next;
             Walk w2 = x86_walk(c->cr3, next, 0, false);
-            if (w2.ok)
+            if (w2.ok) {
+                track_root(v, next, &w2);
                 mark_x_slot(v, next, &w2);
+            }
         }
     }
     if (smp) {
@@ -2838,12 +3957,15 @@ static void zap_entry(u64 *e, const ShadowDesc *d) {
         }
         if ((v & PTE_X_MARK) && !evicting) {
             mmu_xmark_zap(v, d->view);
-            walk_any_tables = true;
-            u32 vmode = views[d->view].cpl;
-            u8 wmode = !(vmode & 8u) ? 0u : ((vmode & 16u) ? 1u : 2u);
-            Walk now = (v & 1) ? x86_walk_mode(views[d->view].cr3, va, 0, false, wmode) : (Walk){0};
-            walk_any_tables = false;
-            bool unmoved = now.ok && (now.gpa & ~0xfffULL) == (v & PTE_ADDR);
+            bool unmoved = false;
+            if (!views[d->view].ncr3) {
+                walk_any_tables = true;
+                u32 vmode = views[d->view].cpl;
+                u8 wmode = !(vmode & 8u) ? 0u : ((vmode & 16u) ? 1u : 2u);
+                Walk now = (v & 1) ? x86_walk_mode(views[d->view].cr3, va, 0, false, wmode) : (Walk){0};
+                walk_any_tables = false;
+                unmoved = now.ok && (now.gpa & ~0xfffULL) == (v & PTE_ADDR);
+            }
             if (!unmoved && (v & 1) && is_ram(v & PTE_ADDR)) {
                 u32 old_fr = (u32)((v & PTE_ADDR) >> 12);
                 if (__atomic_load_n(&page_info[old_fr], __ATOMIC_ACQUIRE) & PI_HOT_SMC) {
@@ -3038,7 +4160,9 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
         if (d->level == 3) {
             View *v = &views[d->view];
             if (v_pae32) {
-                if (d->va_base == 0 && gpa_slot >= v->cr3 && gpa_slot < v->cr3 + 32ULL) {
+                u64 off_slot = gpa_slot & 0xfffULL;
+                u64 off_cr3 = v->cr3 & 0xfffULL;
+                if (d->va_base == 0 && off_slot >= off_cr3 && off_slot < off_cr3 + 32ULL) {
                     u64 *r = (u64 *)v->root0;
                     if (r[0]) {
                         ShadowDesc rd = *d;
@@ -3223,6 +4347,8 @@ static void pt_split_store(u64 ea, const ArmAccess *a, u64 val) {
     if (w1.ok) {
         Walk w2 = x86_walk(c->cr3, second, access, true);
         if (w2.ok && is_ram(w1.gpa) && is_ram(w2.gpa) && !((page_info[w1.gpa >> 12] | page_info[w2.gpa >> 12]) & PI_CODE)) {
+            if ((page_info[w1.gpa >> 12] | page_info[w2.gpa >> 12]) & PI_NPT)
+                shadow_drop_svm_views(0ULL, 0u);
             memcpy(RAM(w1.gpa), &val, first);
             memcpy(RAM(w2.gpa), (u8 *)&val + first, a->bytes - first);
             if (page_info[w1.gpa >> 12] & PI_PT)
@@ -3232,13 +4358,21 @@ static void pt_split_store(u64 ea, const ArmAccess *a, u64 val) {
             arm_finish(a, 0);
             return;
         }
-        if (!w2.ok && w2.fault_err != ~0u) {
-            raise_pf(second, w2.fault_err, here);
+        if (!w2.ok) {
+            if (w2.is_npf)
+                svm_vmexit(here, SVM_EXIT_NPF, w2.npf_err, w2.npf_gpa, 0ULL);
+            if (w2.fault_err != ~0u) {
+                raise_pf(second, w2.fault_err, here);
+                return;
+            }
+        }
+    } else {
+        if (w1.is_npf)
+            svm_vmexit(here, SVM_EXIT_NPF, w1.npf_err, w1.npf_gpa, 0ULL);
+        if (w1.fault_err != ~0u) {
+            raise_pf(ea, w1.fault_err, here);
             return;
         }
-    } else if (w1.fault_err != ~0u) {
-        raise_pf(ea, w1.fault_err, here);
-        return;
     }
     stop(STOP_UNSUPPORTED, here, 5, ea, c->esr); // code on one side, a device or a non-canonical address: TCG has the whole of it
 }
@@ -3408,6 +4542,8 @@ static bool try_emulate_pt_wide_store(u64 far) {
 
     Walk w1 = x86_walk(c->cr3, ea, access, true);
     if (!w1.ok) {
+        if (w1.is_npf)
+            svm_vmexit(rip_here(c->elr), SVM_EXIT_NPF, w1.npf_err, w1.npf_gpa, 0ULL);
         if (w1.fault_err != ~0u) {
             raise_pf(ea, w1.fault_err, rip_here(c->elr));
             mon_unlock();
@@ -3419,6 +4555,8 @@ static bool try_emulate_pt_wide_store(u64 far) {
     if (split) {
         w2 = x86_walk(c->cr3, second, access, true);
         if (!w2.ok) {
+            if (w2.is_npf)
+                svm_vmexit(rip_here(c->elr), SVM_EXIT_NPF, w2.npf_err, w2.npf_gpa, 0ULL);
             if (w2.fault_err != ~0u) {
                 raise_pf(second, w2.fault_err, rip_here(c->elr));
                 mon_unlock();
@@ -3431,6 +4569,9 @@ static bool try_emulate_pt_wide_store(u64 far) {
         return false;
     if (split && (!is_ram(w2.gpa) || (__atomic_load_n(&page_info[w2.gpa >> 12], __ATOMIC_ACQUIRE) & PI_CODE)))
         return false;
+    if ((__atomic_load_n(&page_info[w1.gpa >> 12], __ATOMIC_ACQUIRE) & PI_NPT) ||
+        (split && (__atomic_load_n(&page_info[w2.gpa >> 12], __ATOMIC_ACQUIRE) & PI_NPT)))
+        shadow_drop_svm_views(0ULL, 0u);
 
     if (split) {
         pt_write_range(w1.gpa, buf, first);
@@ -3847,6 +4988,8 @@ static inline void mmu_observe_store(u32 kind, u64 before, u64 after) {
 }
 
 static inline bool walk_still_valid(const Walk *w) {
+    if (w->is_svm_npt)
+        return false; // always rewalk 2-stage NPT under mon_lock()
     if (w->walk_mode == 2) {
         for (int l = 1; l >= w->leaf_level; l--) {
             u32 cur = __atomic_load_n((const u32 *)w->chain[l], __ATOMIC_ACQUIRE);
@@ -3925,7 +5068,7 @@ static void hybrid_apic_eoi_fast(bool *did_fast) {
 }
 
 static void shadow_prefetch_l0(const Walk *w, u64 far, u64 *installed, u8 pi) {
-    if (is_block_desc(*installed) || (pi & PI_DIRECT) || (w->leaf_level != 0 && w->leaf_level != 1))
+    if (w->is_svm_npt || is_block_desc(*installed) || (pi & PI_DIRECT) || (w->leaf_level != 0 && w->leaf_level != 1))
         return;
     u64 *shadow_l0 = (u64 *)((u64)installed & ~0xfffULL);
     u32 idx = (u32)((far >> 12) & 0x1ffu);
@@ -3965,7 +5108,7 @@ static void shadow_prefetch_l0(const Walk *w, u64 far, u64 *installed, u8 pi) {
                 u8 npi = page_info[ngpa >> 12];
                 if (!(npi & PI_RAM))
                     continue;
-                bool nwritable = upper_write && (ge & (u32)X_RW) && (ge & (u32)X_D) && !(npi & (PI_CODE | PI_PT));
+                bool nwritable = upper_write && (ge & (u32)X_RW) && (ge & (u32)X_D) && !(npi & (PI_CODE | PI_PT | PI_NPT));
                 u32 pnode = 0;
                 if (nwritable && !(npi & PI_DIRECT)) {
                     pnode = rmap_node_alloc_try();
@@ -3994,7 +5137,7 @@ static void shadow_prefetch_l0(const Walk *w, u64 far, u64 *installed, u8 pi) {
             u8 npi = page_info[ngpa >> 12];
             if (!(npi & PI_RAM))
                 continue;
-            bool nwritable = upper_write && (ge & X_RW) && (ge & X_D) && !(npi & (PI_CODE | PI_PT));
+            bool nwritable = upper_write && (ge & X_RW) && (ge & X_D) && !(npi & (PI_CODE | PI_PT | PI_NPT));
             u32 pnode = 0;
             if (nwritable && !(npi & PI_DIRECT)) {
                 pnode = rmap_node_alloc_try();
@@ -4017,7 +5160,7 @@ static void shadow_prefetch_l0(const Walk *w, u64 far, u64 *installed, u8 pi) {
             u8 npi = page_info[ngpa >> 12];
             if (!(npi & PI_RAM))
                 continue;
-            bool nwritable = lw && !(npi & (PI_CODE | PI_PT));
+            bool nwritable = lw && !(npi & (PI_CODE | PI_PT | PI_NPT));
             u32 pnode = 0;
             if (nwritable && !(npi & PI_DIRECT)) {
                 pnode = rmap_node_alloc_try();
@@ -4055,7 +5198,7 @@ static inline void shadow_init_l0_concurrent(u32 idx, u32 vi, u64 gt, u64 va_bas
 static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in, u32 access, bool write, bool perm) {
     Walk lw = *w_in;
     Walk *wp = &lw;
-    if (wp->walk_mode == 2)
+    if (wp->walk_mode == 2 || wp->is_svm_npt || v->ncr3 != 0)
         return false;
     if (wp->walk_mode != 0)
         far = (u32)far;
@@ -4125,7 +5268,7 @@ static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in
 
     u64 gpa = wp->gpa & ~0xfffULL;
     u8 pi = gpa < PRIV_IPA ? __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE) : 0;
-    if (write && (pi & (PI_CODE | PI_PT))) {
+    if (write && (pi & (PI_CODE | PI_PT | PI_NPT))) {
         pt_locks_release_all();
         mirror_lock_release();
         mon_read_unlock();
@@ -4223,7 +5366,7 @@ static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in
         __atomic_store_n(&d0->writes, 0u, __ATOMIC_RELAXED);
     u64 *slot = &shadow_l0[(far >> 12) & 0x1ffu];
     u64 old = *slot;
-    bool writable = wp->write && wp->dirty && !(pi & (PI_CODE | PI_PT));
+    bool writable = wp->write && wp->dirty && !(pi & (PI_CODE | PI_PT | PI_NPT));
     bool need_rmap = writable && gpa < c->ram_size && !(pi & PI_DIRECT);
     u32 rnode = 0;
 
@@ -4426,7 +5569,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     }
     u32 fr = (u32)(wp->gpa >> 12);
     u8 pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
-    if (!(pi & PI_PT) || (pi & PI_CODE)) {
+    if (!(pi & PI_PT) || (pi & (PI_CODE | PI_NPT))) {
         mon_read_unlock();
         return false;
     }
@@ -4489,7 +5632,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
             return false;
         }
         ShadowDesc *d = &desc[it - 1u];
-        if (d->level != lvl || (views[d->view].cpl & 24u) == 8u) {
+        if (d->level != lvl || (views[d->view].cpl & 24u) == 8u || views[d->view].ncr3 != 0) {
             mirror_locks_release_all();
             mon_read_unlock();
             return false;
@@ -4965,10 +6108,12 @@ static void handle_data_abort(bool lower) {
     Walk w = x86_walk(c->cr3, far, access, true);
     mmu_walk_end(false, walk_sample);
     if (!w.ok) {
-        if (in_rep_stub(c->elr)) { // fault inside chunk stub -> rewind LR to plain element loop for exact #PF state
+        if (in_rep_stub(c->elr)) { // fault inside chunk stub -> rewind LR to plain element loop for exact #PF/NPF state
             c->elr = c->x[R_LR];
             return;
         }
+        if (w.is_npf)
+            svm_vmexit(rip_here(c->elr), SVM_EXIT_NPF, w.npf_err, w.npf_gpa, 0ULL);
         raise_pf(far, w.fault_err, rip_here(c->elr));
         return;
     }
@@ -4984,10 +6129,10 @@ static void handle_data_abort(bool lower) {
             stop(STOP_UNSUPPORTED, rip_here(c->elr), 15, far, esr); // part of it is on another page
         u64 val = a.rt == 31 ? 0 : c->x[a.rt];
         u64 r = 0;
-        u64 reg = (w.gpa & ~0xfffULL) == c->hybrid_apic_page && a.bytes == 4 ? w.gpa & 0xfff : 0;
+        u64 reg = (!svm_in_guest() && (w.gpa & ~0xfffULL) == c->hybrid_apic_page && a.bytes == 4) ? (w.gpa & 0xfff) : 0;
         // Hybrid HPET main counter EL1 fast read (0xfed000f0 4B/8B, 0xfed000f4 4B): read-only c0 seqlock,
         // calibrated against QEMU HPET every 1s with monotonic floor, zero VM exit and zero BQL.
-        if (c->hybrid && a.load &&
+        if (!svm_in_guest() && c->hybrid && a.load &&
             ((w.gpa == 0xfed000f0ULL && (a.bytes == 4 || a.bytes == 8)) ||
              (w.gpa == 0xfed000f4ULL && a.bytes == 4))) {
             u32 s1 = __atomic_load_n(&c0->hpet_fast_seq, __ATOMIC_ACQUIRE);
@@ -5041,7 +6186,7 @@ static void handle_data_abort(bool lower) {
                 }
             }
             c->stat_mmio_vm++;
-        } else if (vapic_owns(w.gpa)) {
+        } else if (!svm_in_guest() && vapic_owns(w.gpa)) {
             if (a.load)
                 r = vapic_read((u32)(w.gpa & 0xfff));
             else
@@ -5058,6 +6203,11 @@ static void handle_data_abort(bool lower) {
             c->stat_mmio++;
             hostcall(HC_MMIO);
             r = c->req_r[0];
+            if (reg >= 0x200 && reg <= 0x270 && (reg & 0xf) == 0 && a.load) {
+                u32 idx = (u32)((reg - 0x200) >> 4);
+                r |= (u64)(__atomic_load_n(&c->apic_host_irr[idx], __ATOMIC_ACQUIRE) |
+                           __atomic_load_n(&c->apic_irr[idx], __ATOMIC_ACQUIRE));
+            }
             if (reg == 0x20 && a.load) {
                 me->hybrid_apic_id_val = (u32)r;
                 me->hybrid_apic_id_cached = 1;
@@ -5072,10 +6222,10 @@ static void handle_data_abort(bool lower) {
     // Lock-free fast path for aligned 64-bit guest page-table updates that do not invalidate any shadow mapping:
     // (A) Arch-bit-preserving updates on present PTEs (e.g. Windows clearing X_A or updating software bits)
     // (B) Populating a brand-new present RAM PTE into a previously non-present slot, verified via mon_lock_word + per-frame mirror seqlock.
-    if (smp && !is_nonpae32() && write && is_ram(w.gpa) && !(w.gpa & 7ULL) && !c->profile_mmu_observations && !c->pte_same64 && !in_rep_stub(c->elr)) {
+    if (smp && !svm_in_guest() && !is_nonpae32() && write && is_ram(w.gpa) && !(w.gpa & 7ULL) && !c->profile_mmu_observations && !c->pte_same64 && !in_rep_stub(c->elr)) {
         u32 fr_fast = (u32)(w.gpa >> 12);
         u8 pi_fast = __atomic_load_n(&page_info[fr_fast], __ATOMIC_ACQUIRE);
-        if ((pi_fast & PI_PT) && !(pi_fast & (PI_CODE | PI_NOTE))) {
+        if ((pi_fast & PI_PT) && !(pi_fast & (PI_CODE | PI_NOTE | PI_NPT))) {
             u32 mb = mirror_lock_bucket(fr_fast);
             u32 word = *(u32 *)c->elr;
             ArmAccess a;
@@ -5169,14 +6319,14 @@ static void handle_data_abort(bool lower) {
         }
     }
     bool perm = (dfsc & 0x3c) == 0x0c;
-    // Fine-grained concurrent shadow PT paths (disabled when LC_HVDBT_GLOBAL_MON_LOCK=1 or in non-PAE 32-bit paging).
-    if (smp && !c->global_mon_lock && !is_nonpae32()) {
+    // Fine-grained concurrent shadow PT paths (disabled when LC_HVDBT_GLOBAL_MON_LOCK=1, in non-PAE 32-bit paging, or in SVM guest).
+    if (smp && !c->global_mon_lock && !is_nonpae32() && !svm_in_guest()) {
         u64 gpa_peek = w.gpa & ~0xfffULL;
         u8 pi_peek = gpa_peek < PRIV_IPA ? __atomic_load_n(&page_info[gpa_peek >> 12], __ATOMIC_ACQUIRE) : 0;
-        if (!(write && (pi_peek & (PI_CODE | PI_PT)))) {
+        if (!(write && (pi_peek & (PI_CODE | PI_PT | PI_NPT)))) {
             if (handle_data_abort_fill_concurrent(v, far, &w, access, write, perm))
                 return;
-        } else if (write && (pi_peek & PI_PT) && !(pi_peek & PI_CODE) &&
+        } else if (write && (pi_peek & PI_PT) && !(pi_peek & (PI_CODE | PI_NPT)) &&
                    !c->profile_mmu_observations && !c->pte_same64 && !in_rep_stub(c->elr)) {
             if (handle_data_abort_pt_write_concurrent(far, &w, access))
                 return;
@@ -5196,13 +6346,29 @@ static void handle_data_abort(bool lower) {
     }
     u64 gpa = w.gpa & ~0xfffULL;
     u8 pi = __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE);
+    if (write && (pi & PI_NPT)) {
+        // L1 (or guest) wrote to a write-protected L1 Nested Page Table frame: zap all SVM NPT views & clear PI_NPT.
+        shadow_drop_svm_views(0ULL, 0u);
+        if (svm_in_guest() && w.is_svm_npt) {
+            u64 target_fr = gpa >> 12;
+            for (u32 i = 0; i < w.npt_frame_cnt; i++) {
+                if (w.npt_frames[i] == target_fr) {
+                    // Self-referential NPT (L2 writing to an active L1 NPT frame backing this very translation):
+                    // avoid AP_RO retry livelock after track_root() re-arms PI_NPT by delegating this store to TCG.
+                    mon_unlock();
+                    stop(STOP_UNSUPPORTED, rip_here(c->elr), 25, far, gpa);
+                }
+            }
+        }
+        pi = __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE);
+    }
     if (write && (pi & PI_CODE)) {
         // Opt-in JIT-on-JIT SMC fast paths (LC_HVDBT_HOT_SMC=1, STRICTLY CPL=3 64-bit user-mode writers ONLY).
         // Default OFF so V8 W^X / bump-allocated JIT pages take the 1-trap unprotect + dead_slots reuse path
         // without PI_HOT_SMC block fragmentation or private p1 code-cache exhaustion.
         u32 fr = (u32)(gpa >> 12);
         u64 writer_rip = rip_here(c->elr);
-        if (c->opt_hot_smc && c->cpl == 3 && (!c->compat || is_legacy32()) && !(pi & PI_PT) && !in_rep_stub(c->elr) && is_ram(w.gpa)) {
+        if (!svm_in_guest() && c->opt_hot_smc && c->cpl == 3 && (!c->compat || is_legacy32()) && !(pi & PI_PT) && !in_rep_stub(c->elr) && is_ram(w.gpa)) {
             bool simple_store = false, wide_store = false, wb = false, all_zero = false;
             ArmAccess sa;
             u8 sbuf[32];
@@ -5591,6 +6757,10 @@ static void set_mode(u32 cpl, bool compat) {
 }
 
 static inline void set_mode_ring_fast(u32 cpl, bool compat) {
+    if (svm_in_guest()) {
+        set_mode(cpl, compat);
+        return;
+    }
     if (compat) // what every 32-bit emitter counts on. The SDM leaves these undefined across the switch.
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];
@@ -5637,7 +6807,12 @@ static bool compat_entry_ok_with(u64 cd, u32 ss, u32 cpl, u32 seg_bad, u64 here)
         raise_gp(0, here);
         return false;
     }
-    if (!desc_read(ss, &sd) || (ss & 3) != cpl || desc_dpl(sd) != cpl || !(sd & DESC_S) || (sd & DESC_CODE) || !(sd & DESC_RW)) {
+    if (!desc_read(ss, &sd)) {
+        svm_check_npf(here);
+        raise_gp(ss & ~3u, here);
+        return false;
+    }
+    if ((ss & 3) != cpl || desc_dpl(sd) != cpl || !(sd & DESC_S) || (sd & DESC_CODE) || !(sd & DESC_RW)) {
         raise_gp(ss & ~3u, here);
         return false;
     }
@@ -5717,6 +6892,11 @@ static void fex_unspill_state(void) {
 }
 
 static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int) {
+    // SVM exception intercept check MUST run before writing CR2 or pushing any L2 IDT frame.
+    if (svm_in_guest() && !sw_int && vector < 32u && (c->svm_intercept_excp & (1u << vector))) {
+        svm_vmexit(ret_rip, SVM_EXIT_EXCP_BASE + (u64)vector, has_err ? (u64)err : 0ULL,
+                   (vector == 14u) ? c->cr2 : 0ULL, 0ULL);
+    }
     t2_sync_on_trap();
     bool was_fex = (c->x[R_FS] == (u64)c + 32768ULL);
     fex_unspill_state();
@@ -5756,8 +6936,11 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
             hostcall(HC_NOTE);
         }
     }
-    if (deliver_depth >= 3)
+    if (deliver_depth >= 3) {
+        if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_SHUTDOWN))
+            svm_vmexit(ret_rip, SVM_EXIT_SHUTDOWN, 0ULL, 0ULL, 0ULL);
         stop(STOP_TRIPLE_FAULT, ret_rip, vector, err, c->cr2);
+    }
     deliver_depth++;
     if (is_legacy32()) {
         ret_rip = (u32)ret_rip;
@@ -5765,15 +6948,22 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         u32 ext = sw_int ? 0u : 1u;
         u64 gate;
         if ((vector * 8u + 7u) > c->idtr_limit) {
-            if (vector == 8)
+            if (vector == 8) {
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_SHUTDOWN))
+                    svm_vmexit(fault_rip, SVM_EXIT_SHUTDOWN, 0ULL, 0ULL, 0ULL);
                 stop(STOP_TRIPLE_FAULT, fault_rip, vector, err, c->cr2);
+            }
             deliver(vector == 13 ? 8 : 13, vector == 13 ? 0 : (vector * 8u + 2u + ext), true, fault_rip, false);
             deliver_depth--;
             return;
         }
         if (!guest_read(c->idtr_base + (u64)vector * 8u, &gate, 8, 0)) {
-            if (vector == 8)
+            svm_check_npf(fault_rip);
+            if (vector == 8) {
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_SHUTDOWN))
+                    svm_vmexit(fault_rip, SVM_EXIT_SHUTDOWN, 0ULL, 0ULL, 0ULL);
                 stop(STOP_TRIPLE_FAULT, fault_rip, vector, err, c->cr2);
+            }
             deliver(8, 0, true, fault_rip, false);
             deliver_depth--;
             return;
@@ -5804,7 +6994,13 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         u64 target = (gate & 0xffffULL) | ((gate >> 32) & 0xffff0000ULL);
         u32 sel = (u32)((gate >> 16) & 0xffffu);
         u64 cdesc;
-        if (!(sel & ~3u) || !desc_read(sel, &cdesc) || !(cdesc & DESC_S) || !(cdesc & DESC_CODE) || desc_dpl(cdesc) > c->cpl) {
+        if (!(sel & ~3u) || !desc_read(sel, &cdesc)) {
+            svm_check_npf(fault_rip);
+            deliver(13, (sel & ~3u) + ext, true, fault_rip, false);
+            deliver_depth--;
+            return;
+        }
+        if (!(cdesc & DESC_S) || !(cdesc & DESC_CODE) || desc_dpl(cdesc) > c->cpl) {
             deliver(13, (sel & ~3u) + ext, true, fault_rip, false);
             deliver_depth--;
             return;
@@ -5823,6 +7019,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         u32 eflags = (u32)rflags_get();
         u32 old_cs = c->seg_sel[1], old_ss = c->seg_sel[2];
         u32 new_ss = old_ss;
+        u64 sd = 0;
         bool switched = new_cpl < c->cpl;
         if (switched) {
             u32 off = 4u + 8u * new_cpl;
@@ -5831,13 +7028,18 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
             if (off + 5u > c->tss_limit ||
                 !guest_read(c->tss_base + off, &tss_esp, 4, 0) ||
                 !guest_read(c->tss_base + off + 4u, &tss_ss, 2, 0)) {
+                svm_check_npf(fault_rip);
                 deliver(10, (c->tr & ~3u) + ext, true, fault_rip, false);
                 deliver_depth--;
                 return;
             }
-            u64 sd;
-            if (!(tss_ss & ~3u) || (tss_ss & 3u) != new_cpl || !desc_read(tss_ss, &sd) || desc_dpl(sd) != new_cpl ||
-                !(sd & DESC_S) || (sd & DESC_CODE) || !(sd & DESC_RW)) {
+            if (!(tss_ss & ~3u) || (tss_ss & 3u) != new_cpl || !desc_read(tss_ss, &sd)) {
+                svm_check_npf(fault_rip);
+                deliver(10, (tss_ss & ~3u) + ext, true, fault_rip, false);
+                deliver_depth--;
+                return;
+            }
+            if (desc_dpl(sd) != new_cpl || !(sd & DESC_S) || (sd & DESC_CODE) || !(sd & DESC_RW)) {
                 deliver(10, (tss_ss & ~3u) + ext, true, fault_rip, false);
                 deliver_depth--;
                 return;
@@ -5867,16 +7069,25 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         }
         esp -= (u32)n * 4u;
         if (!guest_write(esp, frame, (u32)n * 4u, new_cpl == 3 ? 4u : 0u)) {
-            if (vector == 8)
+            svm_check_npf(ret_rip);
+            if (vector == 8) {
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_SHUTDOWN))
+                    svm_vmexit(ret_rip, SVM_EXIT_SHUTDOWN, 0ULL, 0ULL, 0ULL);
                 stop(STOP_TRIPLE_FAULT, ret_rip, vector, err, esp);
+            }
             c->cr2 = esp;
             deliver(8, 0, true, ret_rip, false);
             deliver_depth--;
             return;
         }
         c->seg_sel[1] = (u16)((sel & ~3u) | new_cpl);
-        if (switched)
+        me->svm_seg_attr[1] = svm_desc_to_attrib(cdesc);
+        me->svm_seg_limit[1] = (u32)desc_limit(cdesc);
+        if (switched) {
             c->seg_sel[2] = (u16)new_ss;
+            me->svm_seg_attr[2] = svm_desc_to_attrib(sd);
+            me->svm_seg_limit[2] = (u32)desc_limit(sd);
+        }
         c->x[4] = (u64)esp;
         u64 keep = (u64)eflags & ~(RF_TF | RF_NT | RF_RF | RF_VM);
         if (type == 14u)
@@ -5890,6 +7101,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
     }
     u64 gate[2];
     if ((vector * 16 + 15) > c->idtr_limit || !guest_read(c->idtr_base + vector * 16, gate, 16, 0)) {
+        svm_check_npf(ret_rip);
         deliver(vector == 8 ? 8 : 8, 0, true, ret_rip, false); // an unreadable or short IDT goes to #DF, then triple
         deliver_depth--;
         return;
@@ -5909,7 +7121,13 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
     u64 target = (gate[0] & 0xffff) | ((gate[0] >> 32) & 0xffff0000ULL) | (gate[1] << 32);
     u32 sel = (u32)(gate[0] >> 16) & 0xffff;
     u64 cdesc;
-    if (!desc_read(sel, &cdesc) || !(cdesc & (1ULL << 47)) || !(cdesc & (1ULL << 53))) {
+    if (!desc_read(sel, &cdesc)) {
+        svm_check_npf(ret_rip);
+        deliver(13, sel & ~3u, true, ret_rip, false);
+        deliver_depth--;
+        return;
+    }
+    if (!(cdesc & (1ULL << 47)) || !(cdesc & (1ULL << 53))) {
         deliver(13, sel & ~3u, true, ret_rip, false);
         deliver_depth--;
         return;
@@ -5927,6 +7145,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
     if (switched || ist) {
         u32 off = ist ? 36 + 8 * (ist - 1) : 4 + 8 * new_cpl;
         if (off + 7 > c->tss_limit || !guest_read(c->tss_base + off, &rsp, 8, 0)) {
+            svm_check_npf(ret_rip);
             deliver(10, c->tr & ~3u, true, ret_rip, false);
             deliver_depth--;
             return;
@@ -5945,16 +7164,25 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
     rsp -= (u64)n * 8;
     // Frames are written with supervisor rights on the handler's stack. If that faults, the event becomes a double fault.
     if (!guest_write(rsp, frame, (u32)n * 8, 0)) {
-        if (vector == 8)
+        svm_check_npf(ret_rip);
+        if (vector == 8) {
+            if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_SHUTDOWN))
+                svm_vmexit(ret_rip, SVM_EXIT_SHUTDOWN, 0ULL, 0ULL, 0ULL);
             stop(STOP_TRIPLE_FAULT, ret_rip, vector, err, rsp);
+        }
         c->cr2 = rsp;
         deliver(8, 0, true, ret_rip, false);
         deliver_depth--;
         return;
     }
     c->seg_sel[1] = (u16)((sel & ~3u) | new_cpl);
-    if (switched)
+    me->svm_seg_attr[1] = svm_desc_to_attrib(cdesc);
+    me->svm_seg_limit[1] = (u32)desc_limit(cdesc);
+    if (switched) {
         c->seg_sel[2] = (u16)new_cpl;
+        me->svm_seg_attr[2] = (u16)(0x0C93u | ((new_cpl & 3u) << 5));
+        me->svm_seg_limit[2] = 0xFFFFFFFFu;
+    }
     c->x[4] = rsp;
     u64 keep = rflags & ~(RF_TF | RF_NT | RF_RF | RF_VM);
     if (type == 14)
@@ -5992,6 +7220,9 @@ static void note_apply(u32 fr) {
     u8 pi = __atomic_fetch_and(&page_info[fr], (u8)~PI_NOTE, __ATOMIC_SEQ_CST);
     if (!(pi & PI_NOTE))
         return;
+    if (pi & PI_NPT) {
+        shadow_drop_svm_views(0ULL, 0u);
+    }
     if (pi & PI_CODE) {
         c->req_a[0] = (u64)fr << 12;
         c->req_a[1] = KILL_NOTE;
@@ -6092,8 +7323,14 @@ static void host_resync(void) {
     mon_sync_fp_mode();
     if (c->mon_fp_mode & MON_FP_RES_X87)
         c->mon_fp_mode |= MON_FP_RELOAD_X87;
+    svm_init_seg_cache();
+    svm_consume_tlb_ctl();
     view_switch(cr3_key(c->cr3), view_mode());
     c->irq_shadow_rip = ~0ULL;
+    if (svm_in_guest() && (c->svm_int_state & 1u)) {
+        c->irq_shadow_rip = entry;
+        c->svm_int_state &= ~1u;
+    }
     me->shadow_stepping = false;
     deliver_depth = 0;
     if (c->tr_flushed) { // the code cache was reset while this vCPU was out: its return stacks hold old addresses
@@ -6154,11 +7391,24 @@ again:
     }
     bool stop_now = c->stop_requested;
     u32 apic_vector = 0;
-    bool if_open = c->rflags_sys & RF_IF;
-    if (if_open)
+    bool gif_open = (c->svm_flags & SVM_F_GIF) != 0;
+    bool in_svm = svm_in_guest();
+    bool svm_intr_intercept = in_svm && svm_intercept_bit(SVM_EXIT_INTR);
+    bool svm_vintr = in_svm && ((c->svm_flags & SVM_F_VINTR) != 0);
+    bool svm_hif = in_svm && ((c->svm_flags & SVM_F_HIF) != 0);
+    bool if_open = gif_open && ((c->rflags_sys & RF_IF) != 0);
+    bool host_irq_can_fire = !in_svm ? if_open
+        : (gif_open && (svm_hif || (!svm_vintr && ((c->rflags_sys & RF_IF) != 0))));
+    bool may_ack_host_irq = !in_svm ? if_open : (host_irq_can_fire && !svm_intr_intercept && !svm_vintr);
+    if (host_irq_can_fire && (!in_svm || !svm_vintr || svm_intr_intercept))
         apic_vector = apic_ready_vector();
-    bool waiting = if_open && (apic_vector || c->irq_pending || (c->hybrid && c->irq_line));
-    if (!stop_now && !waiting && !me->shadow_stepping && !(if_open && refresh_host_irq)) {
+    bool host_irq_waiting = host_irq_can_fire &&
+        (apic_vector || c->irq_pending || (c->hybrid && __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)));
+    bool host_irq_vmexit = in_svm && svm_intr_intercept && host_irq_waiting;
+    bool host_irq_deliver = host_irq_waiting && !svm_intr_intercept && !svm_vintr;
+    bool virq_waiting = in_svm && if_open && svm_virq_ready() && !(c->svm_int_state & 1u);
+    bool waiting = host_irq_vmexit || host_irq_deliver || virq_waiting;
+    if (!stop_now && !waiting && !me->shadow_stepping && !(may_ack_host_irq && refresh_host_irq)) {
         if (refresh_host_irq)
             sync_host_irq(false);
         return; // none waiting, or masked: sti, popf and iret come back through here
@@ -6187,10 +7437,17 @@ again:
     }
     // Do not dequeue an interrupt before a complete x86 boundary. In the
     // shadowed fallback case the pending vector must stay visible to TCG.
-    bool can_acknowledge = !stop_now && if_open && found && exact && rip != c->irq_shadow_rip;
-    bool fast_beats_host = c->hybrid && apic_vector != 0 && !c->irq_pending &&
+    // Never acknowledge a physical host IRQ into L2 when SVM INTR intercept or V_INTR_MASKING is active.
+    bool can_acknowledge = !stop_now && may_ack_host_irq && found && exact && rip != c->irq_shadow_rip;
+    bool fast_beats_host = c->hybrid && !in_svm && apic_vector != 0 && !c->irq_pending &&
         (!c->irq_line || (apic_vector & 0xf0u) >= __atomic_load_n(&c->apic_irr_prio, __ATOMIC_ACQUIRE));
-    if (fast_beats_host) {
+    if (in_svm && (svm_intr_intercept || svm_vintr)) {
+        if (refresh_host_irq) {
+            sync_host_irq(false); // drop HVF virtual IRQ line without acknowledging host vector
+            refresh_host_irq = false;
+            stop_now = c->stop_requested;
+        }
+    } else if (fast_beats_host) {
         if (refresh_host_irq) {
             sync_host_irq(false); // drop HVF virtual IRQ line without BQL; fast-IPI delivers in EL1
             refresh_host_irq = false;
@@ -6201,7 +7458,12 @@ again:
         refresh_host_irq = false;
         stop_now = c->stop_requested;
     }
-    waiting = if_open && (apic_vector || c->irq_pending || (c->hybrid && c->irq_line));
+    host_irq_waiting = host_irq_can_fire &&
+        (apic_vector || c->irq_pending || (c->hybrid && __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)));
+    host_irq_vmexit = in_svm && svm_intr_intercept && host_irq_waiting;
+    host_irq_deliver = host_irq_waiting && !svm_intr_intercept && !svm_vintr;
+    virq_waiting = in_svm && if_open && svm_virq_ready() && !(c->svm_int_state & 1u);
+    waiting = host_irq_vmexit || host_irq_deliver || virq_waiting;
     if (!stop_now && !waiting)
         return;
     if (found && exact) {
@@ -6213,6 +7475,7 @@ again:
             if (in_fex)
                 fex_unspill_state();
             x87_flush_fast_cache();
+            svm_restore_host_hi_regs();
             hostcall(HC_BOUNDARY);
             c->fp_d_valid = 0;
             if (c->hybrid)
@@ -6224,12 +7487,30 @@ again:
             after_sync_progress = false;
             goto again;
         }
+        if (host_irq_vmexit && (svm_hif || rip != c->irq_shadow_rip)) {
+            svm_vmexit(rip, SVM_EXIT_INTR, 0ULL, 0ULL, 0ULL);
+        }
         if (rip != c->irq_shadow_rip) {
-            if (!waiting || (!apic_vector && !c->irq_pending))
-                return;
-            irq_deliver_now(rip, (c->hybrid && c->irq_pending) ? 0 : apic_vector);
-            after_sync_progress = false;
-            goto again;
+            if (host_irq_deliver && (apic_vector || c->irq_pending)) {
+                irq_deliver_now(rip, (c->hybrid && c->irq_pending) ? 0 : apic_vector);
+                after_sync_progress = false;
+                goto again;
+            }
+            if (virq_waiting) {
+                if (svm_intercept_bit(SVM_EXIT_VINTR)) {
+                    // Leave V_IRQ set in c->svm_int_ctl for L1 VMCB.
+                    svm_vmexit(rip, SVM_EXIT_VINTR, 0ULL, 0ULL, 0ULL);
+                }
+                u32 vec = (c->svm_vmcb_pa != 0ULL && is_ram(c->svm_vmcb_pa + 0x64ULL))
+                    ? ((*(const u32 *)RAM(c->svm_vmcb_pa + 0x64ULL)) & 0xFFu)
+                    : ((c->svm_int_ctl >> V_INTR_VECTOR_SHIFT) & 0xFFu);
+                c->svm_int_ctl &= ~V_IRQ_MASK;
+                c->stat_irq++;
+                deliver(vec, 0, false, rip, false);
+                after_sync_progress = false;
+                goto again;
+            }
+            return;
         }
         me->shadow_stepping = true; // the instruction after sti runs first
         me->shadow_step_rip = rip;
@@ -6274,6 +7555,10 @@ static void do_syscall(void) {
     u16 cs = (u16)((c->star >> 32) & 0xfffc);
     c->seg_sel[1] = cs;
     c->seg_sel[2] = (u16)(cs + 8);
+    me->svm_seg_attr[1] = 0x0A9Bu;
+    me->svm_seg_limit[1] = 0xFFFFFFFFu;
+    me->svm_seg_attr[2] = 0x0C93u;
+    me->svm_seg_limit[2] = 0xFFFFFFFFu;
     set_mode_ring_fast(0, false);
     u64 lstar = c->lstar;
     u32 sc_slot = c->view & 3u;
@@ -6325,6 +7610,10 @@ static void do_sysenter(void) {
     c->rflags_sys &= ~(RF_IF | RF_RF | RF_VM);
     c->seg_sel[1] = cs;
     c->seg_sel[2] = (u16)(cs + 8);
+    me->svm_seg_attr[1] = leg32 ? 0x0C9Bu : 0x0A9Bu;
+    me->svm_seg_limit[1] = 0xFFFFFFFFu;
+    me->svm_seg_attr[2] = 0x0C93u;
+    me->svm_seg_limit[2] = 0xFFFFFFFFu;
     c->x[4] = leg32 ? (u32)c->sysenter_esp : c->sysenter_esp;
     set_mode_ring_fast(0, leg32);
     u64 eip = leg32 ? (u32)c->sysenter_eip : c->sysenter_eip;
@@ -6370,6 +7659,10 @@ static void do_sysexit(void) {
         note_wait_returned(rip, rflags_get());
     c->seg_sel[1] = (u16)(((cs + (op64 ? 32 : 16)) & 0xfffc) | 3);
     c->seg_sel[2] = (u16)(((cs + (op64 ? 40 : 24)) & 0xfffc) | 3);
+    me->svm_seg_attr[1] = op64 ? 0x0AFBu : 0x0CFBu;
+    me->svm_seg_limit[1] = 0xFFFFFFFFu;
+    me->svm_seg_attr[2] = 0x0CF3u;
+    me->svm_seg_limit[2] = 0xFFFFFFFFu;
     c->x[4] = rsp;
     set_mode_ring_fast(3, !op64);
     if (__builtin_expect(!c->tr_flushed && !(c->hybrid && (c->dr[7] & 0xffULL)) &&
@@ -6416,6 +7709,10 @@ static void do_sysret(void) {
     u16 base = (u16)((c->star >> 48) & 0xffff);
     c->seg_sel[1] = (u16)((op64 ? base + 16 : base) | 3);
     c->seg_sel[2] = (u16)((base + 8) | 3);
+    me->svm_seg_attr[1] = op64 ? 0x0AFBu : 0x0CFBu;
+    me->svm_seg_limit[1] = 0xFFFFFFFFu;
+    me->svm_seg_attr[2] = 0x0CF3u;
+    me->svm_seg_limit[2] = 0xFFFFFFFFu;
     set_mode_ring_fast(3, !op64);
     u32 sr_slot = (u32)((rip ^ (rip >> 4)) & 7u);
     if (__builtin_expect(!c->tr_flushed && !(c->hybrid && (c->dr[7] & 0xffULL)) &&
@@ -6444,6 +7741,8 @@ static void raise_range_fault(u64 va, u32 n, u32 access, u64 here);
 
 static void do_iret(void) {
     u64 here = rip_here(c->elr - 4);
+    if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_IRET))
+        svm_vmexit(here, SVM_EXIT_IRET, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
     if (is_legacy32() && c->x[R_S0] == 4) {
         u64 cur = rflags_get();
         // Nested-task hardware task switch or non-0/3 rings stay on TCG.
@@ -6454,6 +7753,7 @@ static void do_iret(void) {
         u32 esp = (u32)c->x[4];
         u32 f[3];
         if (!guest_read(esp, f, 12, access)) {
+            svm_check_npf(here);
             raise_range_fault(esp, 12, access, here);
             return;
         }
@@ -6471,7 +7771,12 @@ static void do_iret(void) {
             return;
         }
         u64 cd;
-        if (!desc_read(cs, &cd) || !(cd & DESC_S) || !(cd & DESC_CODE)) {
+        if (!desc_read(cs, &cd)) {
+            svm_check_npf(here);
+            raise_gp(cs & ~3u, here);
+            return;
+        }
+        if (!(cd & DESC_S) || !(cd & DESC_CODE)) {
             raise_gp(cs & ~3u, here);
             return;
         }
@@ -6495,6 +7800,7 @@ static void do_iret(void) {
         if (outer_return) {
             u32 outer[2];
             if (!guest_read(esp + 12u, outer, 8, access)) {
+                svm_check_npf(here);
                 raise_range_fault(esp + 12u, 8, access, here);
                 return;
             }
@@ -6510,6 +7816,8 @@ static void do_iret(void) {
                     continue;
                 u64 d = 0;
                 bool ok = desc_read(s, &d);
+                if (!ok)
+                    svm_check_npf(here);
                 bool conf_code = ok && (d & DESC_S) && (d & DESC_CODE) && (d & DESC_CONFORMING);
                 if (!ok || !(d & DESC_S) || (!conf_code && desc_dpl(d) < new_cpl)) {
                     cleared_mask |= (u16)(1u << i);
@@ -6534,12 +7842,18 @@ static void do_iret(void) {
         rflags_set(fl);
         c->x[4] = (u64)new_esp;
         c->seg_sel[1] = (u16)cs;
+        me->svm_seg_attr[1] = svm_desc_to_attrib(cd);
+        me->svm_seg_limit[1] = (u32)desc_limit(cd);
         if (outer_return) {
             c->seg_sel[SEG_SS] = (u16)new_ss;
+            me->svm_seg_attr[SEG_SS] = (u16)(0x0C93u | ((new_cpl & 3u) << 5));
+            me->svm_seg_limit[SEG_SS] = 0xFFFFFFFFu;
             for (int i = 0; i < 4; i++) {
                 if (cleared_mask & (1u << i)) {
                     u32 sr = dsregs[i];
                     c->seg_sel[sr] = 0;
+                    me->svm_seg_attr[sr] = 0;
+                    me->svm_seg_limit[sr] = 0;
                     seg_note(sr, 0, 0);
                     if (sr == SEG_FS)
                         c->x[R_FS] = 0;
@@ -6559,16 +7873,28 @@ static void do_iret(void) {
         if(c->cpl!=3)stop(STOP_UNSUPPORTED,here,7,4,0);
         u32 f[3];
         if (!guest_read(c->x[4], f, 12, 4)) {
+            svm_check_npf(here);
             Walk w = x86_walk(c->cr3, c->x[4], 4, false);
-            if (w.ok) // the second page of the frame
-                w = x86_walk(c->cr3, (c->x[4] | 0xfff) + 1, 4, false), raise_pf((c->x[4] | 0xfff) + 1, w.fault_err, here);
-            else
+            if (!w.ok && w.is_npf)
+                svm_vmexit(here, SVM_EXIT_NPF, w.npf_err, w.npf_gpa, 0ULL);
+            if (w.ok) { // the second page of the frame
+                w = x86_walk(c->cr3, (c->x[4] | 0xfff) + 1, 4, false);
+                if (!w.ok && w.is_npf)
+                    svm_vmexit(here, SVM_EXIT_NPF, w.npf_err, w.npf_gpa, 0ULL);
+                raise_pf((c->x[4] | 0xfff) + 1, w.fault_err, here);
+            } else {
                 raise_pf(c->x[4], w.fault_err, here);
+            }
             return;
         }
         u32 cs = f[1] & 0xffff;
         u64 cd;
-        if (!(cs & ~3u) || !desc_read(cs, &cd) || !(cd & DESC_S) || !(cd & DESC_CODE) || (cs & 3) != 3 || desc_dpl(cd) != 3 || !(cd & DESC_P)) {
+        if (!(cs & ~3u) || !desc_read(cs, &cd)) {
+            svm_check_npf(here);
+            raise_gp(cs & ~3u, here);
+            return;
+        }
+        if (!(cd & DESC_S) || !(cd & DESC_CODE) || (cs & 3) != 3 || desc_dpl(cd) != 3 || !(cd & DESC_P)) {
             raise_gp(cs & ~3u, here);
             return;
         }
@@ -6583,6 +7909,8 @@ static void do_iret(void) {
         rflags_set(fl);
         c->x[4] = (u32)(c->x[4] + 12);
         c->seg_sel[1] = (u16)cs;
+        me->svm_seg_attr[1] = svm_desc_to_attrib(cd);
+        me->svm_seg_limit[1] = (u32)desc_limit(cd);
         c->elr = translate_here(f[0], 0, 0, false);
         return;
     }
@@ -6591,8 +7919,8 @@ static void do_iret(void) {
     c->stat_iret++;
     u64 f[5];
     if (!guest_read(c->x[4], f, 40, c->cpl == 3 ? 4 : 0)) {
-        Walk w = x86_walk(c->cr3, c->x[4], c->cpl == 3 ? 4 : 0, false);
-        raise_pf(c->x[4], w.fault_err, here);
+        svm_check_npf(here);
+        raise_range_fault(c->x[4], 40, c->cpl == 3 ? 4 : 0, here);
         return;
     }
     u64 rip = f[0], rfl = f[2], rsp = f[3];
@@ -6606,7 +7934,12 @@ static void do_iret(void) {
         return;
     }
     u64 cd;
-    if (!desc_read(cs, &cd) || !(cd & (1ULL << 47)) || !(cd & (1ULL << 44)) || !(cd & (1ULL << 43))) {
+    if (!desc_read(cs, &cd)) {
+        svm_check_npf(here);
+        raise_gp(cs & ~3u, here);
+        return;
+    }
+    if (!(cd & (1ULL << 47)) || !(cd & (1ULL << 44)) || !(cd & (1ULL << 43))) {
         raise_gp(cs & ~3u, here);
         return;
     }
@@ -6634,6 +7967,10 @@ static void do_iret(void) {
     c->x[4] = rsp;
     c->seg_sel[1] = (u16)cs;
     c->seg_sel[2] = (u16)ss;
+    me->svm_seg_attr[1] = svm_desc_to_attrib(cd);
+    me->svm_seg_limit[1] = (u32)desc_limit(cd);
+    me->svm_seg_attr[2] = (ss & ~3u) ? (u16)(0x0C93u | ((new_cpl & 3u) << 5)) : 0u;
+    me->svm_seg_limit[2] = (ss & ~3u) ? 0xFFFFFFFFu : 0u;
     if (new_cpl > c->cpl) {
         // Intel SDM IRET / QEMU validate_seg: returning to an outer privilege level clears
         // non-conforming ES/DS/FS/GS selectors with DPL < new_cpl, preserving 64-bit FS/GS bases.
@@ -6648,6 +7985,8 @@ static void do_iret(void) {
             bool conf_code = ok && (d & DESC_S) && (d & DESC_CODE) && (d & DESC_CONFORMING);
             if (!ok || !(d & DESC_S) || (!conf_code && desc_dpl(d) < new_cpl)) {
                 c->seg_sel[sr] = 0;
+                me->svm_seg_attr[sr] = 0;
+                me->svm_seg_limit[sr] = 0;
                 seg_note(sr, 0, 0);
             }
         }
@@ -6669,6 +8008,8 @@ static void raise_range_fault(u64 va, u32 n, u32 access, u64 here) {
     }
     if (w.ok)
         stop(STOP_UNSUPPORTED, here, 19, va, n);
+    if (w.is_npf)
+        svm_vmexit(here, SVM_EXIT_NPF, w.npf_err, w.npf_gpa, 0ULL);
     if (w.fault_err == ~0u)
         raise_gp(0, here);
     else
@@ -6687,6 +8028,7 @@ static void do_far(void) {
         stop(STOP_UNSUPPORTED, here, 18, sel, opsz);
     if (kind == 0) { // retf: selector and offset from the stack, which moves last
         if (!guest_read(sp, mem, opsz * 2, access)) {
+            svm_check_npf(here);
             raise_range_fault(sp, opsz * 2, access, here);
             return;
         }
@@ -6699,6 +8041,7 @@ static void do_far(void) {
         return;
     }
     if (!desc_read(sel, &cd)) {
+        svm_check_npf(here);
         raise_gp(sel & ~3u, here);
         return;
     }
@@ -6746,6 +8089,7 @@ static void do_far(void) {
         memset(mem + opsz, 0, opsz);
         memcpy(mem + opsz, &old_cs, 2);
         if (!guest_write(at, mem, opsz * 2, access)) {
+            svm_check_npf(here);
             raise_range_fault(at, opsz * 2, access | 2, here);
             return;
         }
@@ -6754,6 +8098,8 @@ static void do_far(void) {
         sp += opsz * 2 + imm;
     c->x[4] = c->compat ? (u32)sp : sp;
     c->seg_sel[1] = (u16)((sel & ~3u) | privilege);
+    me->svm_seg_attr[1] = svm_desc_to_attrib(cd);
+    me->svm_seg_limit[1] = (u32)desc_limit(cd);
     set_mode(privilege, to_compat);
     c->elr = translate_here(off, 0, 0, false);
 }
@@ -6770,6 +8116,8 @@ static void do_mov_seg(void) {
     }
     bool validate = c->compat || c->model_kernel;
     bool got = !null && desc_read(sel, &d);
+    if (!null && !got)
+        svm_check_npf(here);
     if (!null && !got && (validate || sr >= SEG_FS)) {
         raise_gp(sel & ~3u, here);
         return;
@@ -6814,6 +8162,10 @@ static void do_mov_seg(void) {
         seg_note(sr, got ? d : 0, (u16)sel);
     }
     c->seg_sel[sr] = (u16)sel;
+    if (sr < 6u) {
+        me->svm_seg_attr[sr] = null ? 0u : (got ? svm_desc_to_attrib(d) : 0x0C93u);
+        me->svm_seg_limit[sr] = null ? 0u : (got ? (u32)desc_limit(d) : 0xFFFFFFFFu);
+    }
     // The exposed CPU is Intel: a null FS/GS load clears the hidden base
     // even in 64-bit code. Tiger expects this in its return trampoline.
     if (sr >= SEG_FS)
@@ -6826,6 +8178,8 @@ static void do_mov_seg(void) {
 
 static void do_popf(void) {
     u64 here = rip_here(c->elr - 4);
+    if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_POPF))
+        svm_vmexit(here, SVM_EXIT_POPF, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
     u64 v = c->x[R_S0], next_rsp = c->x[R_S1];
     u64 sz = c->x[R_S2];
     u64 cur = rflags_get();
@@ -6844,9 +8198,7 @@ static void do_popf(void) {
     c->x[4] = next_rsp;
 }
 
-// Unsupported CR4 bits stop rather than half work. VME (bit 0) only affects VM86 mode (which is refused to TCG). MCE, PCE and OSXSAVE ask nothing of this monitor: it raises no machine checks, and rdpmc and the
-// xsave family stop anyway, where CR4 is checked by whoever runs them. UMIP (bit 11) and FSGSBASE (bit 16) are enforced natively in EL1/EL0.
-#define CR4_OK ((1ULL << 0) | (1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 11) | (1ULL << 16) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18))
+// CR4_OK is defined above alongside SVM/CR4 architectural constants.
 
 #define DR6_BD      (1ULL << 13)
 #define DR6_FIXED_1 0xffff0ff0ULL
@@ -6881,13 +8233,14 @@ static void do_mov_dr_read(void) {
         deliver(6, 0, false, here, false);
         return;
     }
-    if (reg == 4 || reg == 5) {
-        if (c->cr4 & (1ULL << 3)) { // CR4.DE
-            deliver(6, 0, false, here, false);
-            return;
-        }
-        reg += 2;
+    if ((reg == 4 || reg == 5) && (c->cr4 & (1ULL << 3))) { // CR4.DE
+        deliver(6, 0, false, here, false);
+        return;
     }
+    if (svm_in_guest() && (c->svm_intercept_dr_rw & (1u << reg)))
+        svm_vmexit(here, SVM_EXIT_READ_DR0 + (u64)reg, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
+    if (reg == 4 || reg == 5)
+        reg += 2;
     if (c->dr[7] & DR7_GD) {
         c->dr[7] &= ~DR7_GD;
         c->dr[6] |= DR6_BD;
@@ -6914,13 +8267,14 @@ static void do_mov_dr_write(void) {
         deliver(6, 0, false, here, false);
         return;
     }
-    if (reg == 4 || reg == 5) {
-        if (c->cr4 & (1ULL << 3)) { // CR4.DE
-            deliver(6, 0, false, here, false);
-            return;
-        }
-        reg += 2;
+    if ((reg == 4 || reg == 5) && (c->cr4 & (1ULL << 3))) { // CR4.DE
+        deliver(6, 0, false, here, false);
+        return;
     }
+    if (svm_in_guest() && (c->svm_intercept_dr_rw & (1u << (16u + reg))))
+        svm_vmexit(here, SVM_EXIT_WRITE_DR0 + (u64)reg, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
+    if (reg == 4 || reg == 5)
+        reg += 2;
     if (c->dr[7] & DR7_GD) {
         c->dr[7] &= ~DR7_GD;
         c->dr[6] |= DR6_BD;
@@ -6953,13 +8307,30 @@ static void do_mov_dr_write(void) {
 static void do_mov_cr_write(void) {
     u64 cr = c->x[R_S0], v = c->x[R_S1];
     u64 here = rip_here(c->elr - 4);
+    if (c->cpl != 0) {
+        raise_gp(0, here);
+        return;
+    }
+    if (svm_in_guest() && cr < 16ULL && (c->svm_intercept_cr_rw & (1u << (16u + (u32)cr)))) {
+        u64 nrip = next_rip_of_pc(c->elr - 4);
+        if (!nrip && (cr == 3 || cr == 4))
+            nrip = next_rip_lit();
+        svm_vmexit(here, SVM_EXIT_WRITE_CR0 + cr, 0ULL, 0ULL, nrip);
+    }
     bool leg32 = is_legacy32();
     switch (cr) {
         case 0:
             if (leg32)
                 v = (u32)v;
-            if ((v & 0x80000001ULL) != 0x80000001ULL)
+            if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_CR0_SEL_WRITE) &&
+                (((c->cr0 ^ v) & ~((1ULL << 3) | (1ULL << 1))) != 0))
+                svm_vmexit(here, SVM_EXIT_CR0_SEL_WRITE, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
+            if (svm_npt_on()) {
+                if (!(v & 1ULL) || ((c->cr0 ^ v) & (1ULL << 31)))
+                    stop(STOP_UNSUPPORTED, here, 10, v, 0); // CR0.PE off or CR0.PG toggle -> QEMU updates LMA/mode
+            } else if ((v & 0x80000001ULL) != 0x80000001ULL) {
                 stop(STOP_UNSUPPORTED, here, 10, v, 0); // paging or protection off
+            }
             if ((c->cr0 ^ v) & (1ULL << 16)) {
                 c->cr0 = v;
                 mon_lock();
@@ -7015,6 +8386,10 @@ static void do_mov_cr_write(void) {
             break;
         }
         case 8: {
+            if (svm_in_guest() && (c->svm_flags & SVM_F_VINTR)) {
+                c->svm_int_ctl = (c->svm_int_ctl & ~V_TPR_MASK) | ((u32)v & V_TPR_MASK);
+                break; // mon_sync() invokes exit_check() right after, evaluating V_IRQ immediately
+            }
             u32 new_tpr = (u32)(v & 15) << 4;
             if (c->hybrid) {
                 hybrid_apic_tpr_write(new_tpr);
@@ -7041,6 +8416,8 @@ static void do_mov_cr_write(void) {
 #define MSR_SYSENTER_CS 0x174u
 #define MSR_SYSENTER_ESP 0x175u
 #define MSR_SYSENTER_EIP 0x176u
+#define MSR_TSC_AUX 0xC0000103u
+#define MSR_IA32_DEBUGCTLMSR 0x1D9u
 
 // ---- Hyper-V Enlightenments (Microsoft TLFS, EL1 zero-VM-exit fast paths) ----
 // Shared with Swift (Engine.swift / Tally.swift) at a dedicated 4 KiB page inside OFF_MON_DATA
@@ -7387,6 +8764,10 @@ static void hv_prepare_guest_page_write(u64 gpa) {
     LOCK_REQUIRED();
     u32 fr = (u32)(gpa >> 12);
     u8 pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
+    if (pi & PI_NPT) {
+        shadow_drop_svm_views(0ULL, 0u);
+        pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
+    }
     if (pi & PI_CODE) {
         c->req_a[0] = gpa;
         c->req_a[1] = KILL_STORE;
@@ -7777,7 +9158,7 @@ static bool hv_wrmsr(u32 m, u64 v) {
 }
 
 static bool try_hv_vmcall(u64 rip) {
-    if (!hv_active() || c->cpl != 0)
+    if (!hv_active() || c->cpl != 0 || svm_in_guest())
         return false;
     u64 hc_msr = __atomic_load_n(&hv_blk->hypercall_msr, __ATOMIC_ACQUIRE);
     if (!(hc_msr & 1ULL))
@@ -7952,7 +9333,7 @@ static bool msr_is_monitors(u32 m) {
 }
 
 static bool msr_is_hv_range(u32 m) {
-    return hv_active() && m >= 0x40000000u && m <= 0x400001FFu;
+    return !svm_in_guest() && hv_active() && m >= 0x40000000u && m <= 0x400001FFu;
 }
 
 static bool msr_is_host_freq(u32 m) {
@@ -7961,6 +9342,7 @@ static bool msr_is_host_freq(u32 m) {
 
 static bool msr_is_monitors_read(u32 m) {
     return msr_is_monitors(m) || m == MSR_TSC ||
+           m == MSR_TSC_AUX || m == MSR_IA32_DEBUGCTLMSR ||
            (m == MSR_APIC_BASE && c->hybrid_apic_base_msr != 0) ||
            (m == MSR_CORE_THREAD_COUNT && c->msr_core_thread_count != 0) ||
            ((m == 0x10au || m == 0x48u) && c->msr_arch_capabilities != 0) ||
@@ -7971,6 +9353,7 @@ static bool msr_is_monitors_read(u32 m) {
 
 static bool msr_is_monitors_write(u32 m) {
     return msr_is_monitors(m) || msr_is_hv_range(m) ||
+           m == MSR_TSC_AUX || m == MSR_IA32_DEBUGCTLMSR ||
            ((m == 0x48u || m == 0x49u) && c->msr_arch_capabilities != 0) ||
            m == 0xe7u || m == 0xe8u ||
            msr_is_noop_write(m);
@@ -8015,6 +9398,12 @@ static bool rdmsr(u32 m, u64 *v) {
             return true;
         case MSR_TSC:
             *v = tsc_now();
+            return true;
+        case MSR_TSC_AUX:
+            *v = c->msr_tsc_aux;
+            return true;
+        case MSR_IA32_DEBUGCTLMSR:
+            *v = c->msr_debugctl;
             return true;
         case MSR_APIC_BASE:
             *v = (c->hybrid && c->hybrid_apic_base_msr) ? c->hybrid_apic_base_msr
@@ -8099,21 +9488,30 @@ static bool wrmsr(u32 m, u64 v) {
         case MSR_SYSENTER_EIP:
             c->sysenter_eip = v;
             return true;
+        case MSR_TSC_AUX:
+            c->msr_tsc_aux = v;
+            return true;
+        case MSR_IA32_DEBUGCTLMSR:
+            if (v == 0ULL) {
+                c->msr_debugctl = 0ULL;
+                return true;
+            }
+            break;
         case MSR_APIC_BASE:
             c->apic_base = v & 0xFFFFF000ULL;
             c->apic_enabled = (v >> 11) & 1;
             return true;
-        case 0x48u: // MSR_IA32_SPEC_CTRL (IBRS | STIBP | SSBD | BHI_DIS_S)
+        case 0x48u: // MSR_IA32_SPEC_CTRL (IBRS | STIBP | SSBD | PSFD | BHI_DIS_S)
             if (c->msr_arch_capabilities != 0) {
-                if (v & ~0x407ULL)
+                if (v & ~0x487ULL)
                     return false;
                 c->msr_spec_ctrl = v;
                 return true;
             }
             break;
-        case 0x49u: // MSR_IA32_PRED_CMD (IBPB): write-only fast NOP in EL1
+        case 0x49u: // MSR_IA32_PRED_CMD (IBPB | SBPB): write-only fast NOP in EL1
             if (c->msr_arch_capabilities != 0) {
-                if (v & ~1ULL)
+                if (v & ~0x81ULL)
                     return false;
                 return true;
             }
@@ -8606,7 +10004,7 @@ static void rep_page_service(bool movs) {
     c->elr = c->x[R_LR]; // Every zero-progress/completion/decline path runs the existing scalar fallthrough.
     u32 size = 32 / (u32)elements;
     u64 count = c->x[1], src = c->x[6], dst = c->x[7];
-    if (!count || !c->model_kernel || (c->cpl != 0 && c->cpl != 3) || c->compat > 1 ||
+    if (!count || !c->model_kernel || svm_in_guest() || (c->cpl != 0 && c->cpl != 3) || c->compat > 1 ||
         c->df != 1 || (c->rflags_sys & RF_TF) || me->smc_held || me->shadow_stepping ||
         c->irq_shadow_rip != ~0ULL || c->stepping || pt_step_slot || c->stop_requested)
         return;
@@ -8640,7 +10038,7 @@ static void rep_page_service(bool movs) {
         return;
     }
     if (!is_ram(dest.gpa) || is_direct(dest.gpa) || !rep_page_tracked(&dest) ||
-        (page_info[dest.gpa >> 12] & (PI_CODE | PI_PT)) ||
+        (page_info[dest.gpa >> 12] & (PI_CODE | PI_PT | PI_NPT)) ||
         (movs && (source.gpa >> 12) == (dest.gpa >> 12))) {
         mon_unlock();
         return;
@@ -8666,7 +10064,7 @@ static void rep_page_service(bool movs) {
         return;
     }
     if (!is_ram(dest.gpa) || is_direct(dest.gpa) || !rep_page_tracked(&dest) ||
-        (page_info[dest.gpa >> 12] & (PI_CODE | PI_PT)) ||
+        (page_info[dest.gpa >> 12] & (PI_CODE | PI_PT | PI_NPT)) ||
         (movs && (source.gpa >> 12) == (dest.gpa >> 12))) {
         mon_unlock();
         return;
@@ -8717,10 +10115,775 @@ static bool retry_unknown_code_fetch(void) {
     return true;
 }
 
+static void svm_check_msr_intercept(bool is_write) {
+    if (!svm_in_guest() || !svm_intercept_bit(SVM_EXIT_MSR))
+        return;
+    u64 rip = rip_here(c->elr - 4);
+    u64 nrip = next_rip_of_pc(c->elr - 4);
+    u64 msrpm = c->svm_msrpm_base_pa & ~0xfffULL;
+    if (!is_ram(msrpm) || !is_ram(msrpm + 4096ULL))
+        stop(STOP_UNSUPPORTED, rip, 23, msrpm, (u32)c->x[1]);
+    u32 msr = (u32)c->x[1];
+    u32 off, bit;
+    if (msr <= 0x00001FFFu) {
+        off = 0x0000u + (msr >> 2);
+        bit = (msr & 3u) * 2u + (is_write ? 1u : 0u);
+    } else if (msr >= 0xC0000000u && msr <= 0xC0001FFFu) {
+        off = 0x0800u + ((msr - 0xC0000000u) >> 2);
+        bit = (msr & 3u) * 2u + (is_write ? 1u : 0u);
+    } else if (msr >= 0xC0010000u && msr <= 0xC0011FFFu) {
+        off = 0x1000u + ((msr - 0xC0010000u) >> 2);
+        bit = (msr & 3u) * 2u + (is_write ? 1u : 0u);
+    } else {
+        // AMD APM Vol 2 §15.11: any MSR outside the three 8K-MSR bitmap ranges is always intercepted.
+        svm_vmexit(rip, SVM_EXIT_MSR, is_write ? 1ULL : 0ULL, 0ULL, nrip);
+    }
+    u8 byte = *(const u8 *)RAM(msrpm + off);
+    if (byte & (1u << bit))
+        svm_vmexit(rip, SVM_EXIT_MSR, is_write ? 1ULL : 0ULL, 0ULL, nrip);
+}
+
+// ---- Stage 2B: EL1 Fast VMRUN / #VMEXIT / CLGI / STGI / VMLOAD / VMSAVE / VMMCALL / INVLPGA ----
+static u32 svm_compute_seg_bad(u16 es_sel, u16 es_attr, u32 es_lim, u64 es_base,
+                               u16 ds_sel, u16 ds_attr, u32 ds_lim, u64 ds_base) {
+    u32 bad = 0;
+    bad |= engine_compat_segment_bad(0, es_sel, svm_attrib_to_flags(es_attr), es_base, es_lim);
+    bad |= engine_compat_segment_bad(3, ds_sel, svm_attrib_to_flags(ds_attr), ds_base, ds_lim);
+    u16 fs_attr = me->svm_seg_attr[4];
+    u32 fs_lim = me->svm_seg_limit[4];
+    if (!fs_attr && (c->seg_sel[4] & ~3u)) {
+        fs_attr = (u16)(0x0C93u | ((c->seg_sel[4] & 3u) << 5));
+        fs_lim = 0xFFFFFFFFu;
+    }
+    u16 gs_attr = me->svm_seg_attr[5];
+    u32 gs_lim = me->svm_seg_limit[5];
+    if (!gs_attr && (c->seg_sel[5] & ~3u)) {
+        gs_attr = (u16)(0x0C93u | ((c->seg_sel[5] & 3u) << 5));
+        gs_lim = 0xFFFFFFFFu;
+    }
+    bad |= engine_compat_segment_bad(4, c->seg_sel[4], svm_attrib_to_flags(fs_attr), c->x[R_FS], fs_lim);
+    bad |= engine_compat_segment_bad(5, c->seg_sel[5], svm_attrib_to_flags(gs_attr), c->x[R_GS], gs_lim);
+    return bad;
+}
+
+static void svm_init_seg_cache(void) {
+    bool cs64 = !c->compat && ((c->efer & EFER_LMA) != 0);
+    me->svm_seg_attr[1] = (u16)((cs64 ? 0x029Bu : 0x0C9Bu) | ((c->cpl & 3u) << 5));
+    me->svm_seg_limit[1] = 0xFFFFFFFFu;
+    for (u32 i = 0; i < 6u; i++) {
+        if (i == 1u)
+            continue;
+        if (c->seg_sel[i] & ~3u) {
+            u32 dpl = (i == 2u) ? (c->cpl & 3u) : (c->seg_sel[i] & 3u);
+            me->svm_seg_attr[i] = (u16)(0x0C93u | (dpl << 5));
+            me->svm_seg_limit[i] = 0xFFFFFFFFu;
+        } else {
+            me->svm_seg_attr[i] = 0u;
+            me->svm_seg_limit[i] = 0u;
+        }
+    }
+    if (svm_in_guest() && svm_page_is_plain_ram(c->svm_vmcb_pa)) {
+        const SvmVmcb *vmcb = (const SvmVmcb *)RAM(c->svm_vmcb_pa);
+        const SvmVmcbSeg *segs[4] = {&vmcb->save.es, &vmcb->save.cs, &vmcb->save.ss, &vmcb->save.ds};
+        for (u32 i = 0; i < 4u; i++) {
+            if (segs[i]->selector == c->seg_sel[i]) {
+                if (i == 1u) {
+                    bool attr64 = (segs[i]->attrib & 0x200u) && !(segs[i]->attrib & 0x400u);
+                    if (attr64 != cs64)
+                        continue;
+                }
+                me->svm_seg_attr[i] = segs[i]->attrib;
+                me->svm_seg_limit[i] = segs[i]->limit;
+            }
+        }
+    }
+    me->svm_tr_attr = (c->tr & ~3u) ? 0x008Bu : 0u;
+    me->svm_ldtr_attr = (c->ldtr & ~3u) ? 0x0082u : 0u;
+    me->svm_host_hi_saved = false;
+}
+
+static void svm_restore_host_hi_regs(void) {
+    if (!me->svm_host_hi_saved)
+        return;
+    for (u32 i = 0; i < 8u; i++)
+        c->x[8u + i] = me->svm_host_r8_15[i];
+    u64 fp[16][2] __attribute__((aligned(16)));
+    mon_fp_save(fp);
+    for (u32 i = 0; i < 8u; i++) {
+        fp[8u + i][0] = me->svm_host_xmm8_15[i][0];
+        fp[8u + i][1] = me->svm_host_xmm8_15[i][1];
+    }
+    mon_fp_restore(fp);
+    me->svm_host_hi_saved = false;
+}
+
+static void svm_fp_sync_after_switch(bool entering_legacy32) {
+    fp_trap_sync();
+    if ((c->cr4 & CR4_OSXSAVE) && (c->xcr0 & 4ULL) && mon_ymm_hi_nonzero()) {
+        c->avx_active = 1;
+    } else {
+        c->avx_active = 0;
+        if (!c->compat && (c->cr4 & CR4_OSXSAVE) && (c->xcr0 & 4ULL))
+            mon_ymm_zero();
+    }
+    u32 m = mon_compute_fp_mode();
+    if (entering_legacy32 && (m & MON_FP_RES_X87))
+        m |= MON_FP_RELOAD_X87;
+    c->mon_fp_mode = m;
+}
+
+static void svm_decode_assist_fetch(SvmVmcb *vmcb, u64 rip) {
+    u8 buf[15];
+    memset(buf, 0, sizeof(buf));
+    u8 len = 0;
+    u32 access = 16u | (c->cpl == 3 ? 4u : 0u);
+    bool is32 = c->compat || is_legacy32();
+    bool saved_any = walk_any_tables;
+    walk_any_tables = true;
+    u64 cached_page = ~0ULL;
+    u64 cached_gpa = 0ULL;
+    for (u8 i = 0; i < 15u; i++) {
+        u64 cur = is32 ? (u32)(rip + i) : (rip + i);
+        u64 page = cur & ~0xFFFULL;
+        if (page != cached_page) {
+            Walk w = x86_walk(c->cr3, cur, access, false);
+            if (!w.ok || !is_ram(w.gpa))
+                break;
+            cached_page = page;
+            cached_gpa = w.gpa & ~0xFFFULL;
+        }
+        buf[i] = *(const u8 *)RAM(cached_gpa | (cur & 0xFFFULL));
+        len = (u8)(i + 1u);
+    }
+    walk_any_tables = saved_any;
+    vmcb->control.insn_len = len;
+    memcpy(vmcb->control.insn_bytes, buf, 15);
+}
+
+_Noreturn static void svm_vmexit(u64 rip, u64 code, u64 info1, u64 info2, u64 next_rip) {
+    mon_unlock_all();
+    t2_sync_on_trap();
+    fex_unspill_state();
+    x87_flush_fast_cache();
+    me->trap_pc = 0ULL;
+    me->t2_synced = false;
+    me->npf_pending = false;
+
+    bool fast_ok = c->svm_el1_fast_enable != 0u &&
+                   svm_in_guest() &&
+                   code != SVM_EXIT_SHUTDOWN &&
+                   svm_page_is_plain_ram(c->svm_vmcb_pa) &&
+                   svm_page_is_plain_ram(c->svm_hsave_pa);
+    const SvmVmcb *hsave = NULL;
+    if (fast_ok) {
+        hsave = (const SvmVmcb *)RAM(c->svm_hsave_pa);
+        u64 h_efer = hsave->save.efer;
+        u64 h_cr0 = hsave->save.cr0;
+        u64 h_cr4 = hsave->save.cr4;
+        u64 h_rflags = hsave->save.rflags;
+        u16 h_cs_attr = hsave->save.cs.attrib;
+        u64 h_rip = hsave->save.rip;
+        if (!((h_efer & EFER_LMA) &&
+              (h_cs_attr & 0x200u) &&
+              !(h_cs_attr & 0x400u) &&
+              (h_cr0 & CR0_PG) &&
+              !(h_cr4 & ~CR4_OK) &&
+              !(h_rflags & (RF_TF | RF_VM)) &&
+              canonical(h_rip))) {
+            fast_ok = false;
+        }
+    }
+
+    if (fast_ok) {
+        SvmVmcb *vmcb = (SvmVmcb *)RAM(c->svm_vmcb_pa);
+        bool l2_is32 = c->compat || is_legacy32();
+        u64 l2_rip = l2_is32 ? (u32)rip : rip;
+        u64 l2_rflags = rflags_get();
+
+        // Populate VMCB control exit fields (matching QEMU svm_do_vmexit() & do_vmexit()).
+        vmcb->control.exit_code = code;
+        vmcb->control.exit_info_1 = info1;
+        vmcb->control.exit_info_2 = info2;
+        if (c->svm_features & CPUID_SVM_NRIPSAVE) {
+            u64 nrip_val = 0ULL;
+            if (svm_exit_has_nrip(code)) {
+                nrip_val = (code == SVM_EXIT_IOIO) ? info2 : next_rip;
+                if (l2_is32)
+                    nrip_val = (u32)nrip_val;
+            }
+            vmcb->control.next_rip = nrip_val;
+        }
+        if (c->svm_features & CPUID_SVM_DECODEASSIST) {
+            if (code == SVM_EXIT_NPF || code == SVM_EXIT_EXCP_BASE + 14ULL) {
+                svm_decode_assist_fetch(vmcb, l2_rip);
+            } else {
+                vmcb->control.insn_len = 0u;
+            }
+        }
+        vmcb->control.int_state = (c->irq_shadow_rip == rip || c->irq_shadow_rip == l2_rip) ? 1u : 0u;
+        vmcb->control.int_ctl = c->svm_int_ctl;
+        vmcb->control.exit_int_info = vmcb->control.event_inj;
+        vmcb->control.exit_int_info_err = vmcb->control.event_inj_err;
+        vmcb->control.event_inj = 0u;
+
+        // Save L2 state into VMCB (matching QEMU do_vmexit() lines 998-1057).
+        if (c->svm_flags & SVM_F_NPT_EN)
+            vmcb->save.g_pat = c->msr_pat;
+
+        vmcb->save.es.selector = c->seg_sel[0];
+        vmcb->save.es.attrib = me->svm_seg_attr[0];
+        vmcb->save.es.limit = me->svm_seg_limit[0];
+        vmcb->save.es.base = 0ULL;
+
+        vmcb->save.cs.selector = c->seg_sel[1];
+        vmcb->save.cs.attrib = me->svm_seg_attr[1];
+        vmcb->save.cs.limit = me->svm_seg_limit[1];
+        vmcb->save.cs.base = 0ULL;
+
+        vmcb->save.ss.selector = c->seg_sel[2];
+        vmcb->save.ss.attrib = me->svm_seg_attr[2];
+        vmcb->save.ss.limit = me->svm_seg_limit[2];
+        vmcb->save.ss.base = 0ULL;
+
+        vmcb->save.ds.selector = c->seg_sel[3];
+        vmcb->save.ds.attrib = me->svm_seg_attr[3];
+        vmcb->save.ds.limit = me->svm_seg_limit[3];
+        vmcb->save.ds.base = 0ULL;
+
+        vmcb->save.gdtr.base = c->gdtr_base;
+        vmcb->save.gdtr.limit = c->gdtr_limit;
+        vmcb->save.idtr.base = c->idtr_base;
+        vmcb->save.idtr.limit = c->idtr_limit;
+
+        vmcb->save.efer = c->efer;
+        vmcb->save.cr0 = c->cr0;
+        vmcb->save.cr2 = c->cr2;
+        vmcb->save.cr3 = c->cr3;
+        vmcb->save.cr4 = c->cr4;
+        vmcb->save.rflags = l2_rflags;
+        vmcb->save.rip = l2_rip;
+        vmcb->save.rsp = l2_is32 ? (u32)c->x[4] : c->x[4];
+        vmcb->save.rax = l2_is32 ? (u32)c->x[0] : c->x[0];
+        vmcb->save.dr7 = c->dr[7];
+        vmcb->save.dr6 = c->dr[6];
+        vmcb->save.cpl = (u8)(c->cpl & 3u);
+
+        // Restore L1 R8..R15 and XMM8..XMM15 if we switched from 64-bit L1 into legacy32 L2.
+        svm_restore_host_hi_regs();
+
+        // Clear SVM guest state & restore L1 host state from HSAVE.
+        c->svm_flags &= ~(SVM_F_IN_GUEST | SVM_F_NPT_EN | SVM_F_GIF | SVM_F_HIF |
+                          SVM_F_VINTR | SVM_F_VGIF | SVM_F_HOST_PAE32 | SVM_F_HOST_NXE);
+        c->svm_intercept = 0ULL;
+        c->svm_intercept_cr_rw = 0u;
+        c->svm_intercept_dr_rw = 0u;
+        c->svm_intercept_excp = 0u;
+        c->svm_int_ctl = 0u;
+        c->svm_int_state = 0u;
+        c->svm_tlb_ctl = 0u;
+        c->tsc_offset = c->svm_host_tsc_offset;
+        c->svm_tsc_offset = 0ULL;
+        c->msr_pat = c->svm_host_pat;
+        c->irq_shadow_rip = ~0ULL;
+
+        c->gdtr_base = hsave->save.gdtr.base;
+        c->gdtr_limit = hsave->save.gdtr.limit;
+        c->idtr_base = hsave->save.idtr.base;
+        c->idtr_limit = hsave->save.idtr.limit;
+        c->cr0 = hsave->save.cr0 | CR0_PE;
+        c->cr4 = hsave->save.cr4;
+        c->cr3 = hsave->save.cr3;
+        c->efer = hsave->save.efer;
+        svm_load_rflags(hsave->save.rflags & ~(RF_RF | RF_VM));
+
+        c->seg_sel[0] = hsave->save.es.selector; me->svm_seg_attr[0] = hsave->save.es.attrib; me->svm_seg_limit[0] = hsave->save.es.limit;
+        c->seg_sel[1] = hsave->save.cs.selector; me->svm_seg_attr[1] = hsave->save.cs.attrib; me->svm_seg_limit[1] = hsave->save.cs.limit;
+        c->seg_sel[2] = hsave->save.ss.selector; me->svm_seg_attr[2] = hsave->save.ss.attrib; me->svm_seg_limit[2] = hsave->save.ss.limit;
+        c->seg_sel[3] = hsave->save.ds.selector; me->svm_seg_attr[3] = hsave->save.ds.attrib; me->svm_seg_limit[3] = hsave->save.ds.limit;
+        c->cpl = 0u;
+        c->compat = 0u;
+        c->seg_bad = svm_compute_seg_bad(hsave->save.es.selector, hsave->save.es.attrib, hsave->save.es.limit, hsave->save.es.base,
+                                         hsave->save.ds.selector, hsave->save.ds.attrib, hsave->save.ds.limit, hsave->save.ds.base);
+
+        u64 host_rip = hsave->save.rip;
+        c->x[4] = hsave->save.rsp;
+        c->x[0] = hsave->save.rax;
+        c->dr[6] = hsave->save.dr6;
+        c->dr[7] = hsave->save.dr7 & ~0xFFULL;
+        c->svm_exit_valid = 0u;
+        c->stat_svm_fast_vmexit++;
+        if (code == SVM_EXIT_NPF)
+            c->stat_svm_npf++;
+
+        svm_fp_sync_after_switch(false);
+        view_switch(cr3_key(c->cr3), view_mode());
+        mon_resync = false;
+        me->npf_pending = false;
+        me->shadow_stepping = false;
+        deliver_depth = 0;
+        c->elr = translate_here(host_rip, 0, 0, false);
+        mon_restart();
+    }
+
+    // Slow path: Stage 2A STOP_SVM_VMEXIT -> HC_FALLBACK -> QEMU svm_do_vmexit().
+    svm_restore_host_hi_regs();
+    if (c->irq_shadow_rip == rip)
+        c->svm_int_state |= 1u;
+    else
+        c->svm_int_state &= ~1u;
+    c->svm_exit_code = code;
+    c->svm_exit_info1 = info1;
+    c->svm_exit_info2 = info2;
+    c->svm_exit_next_rip = next_rip;
+    c->svm_exit_valid = 1u;
+    c->stat_svm_exits++;
+    if (code == SVM_EXIT_NPF)
+        c->stat_svm_npf++;
+    c->req_a[0] = STOP_SVM_VMEXIT;
+    c->req_a[1] = rip;
+    c->req_a[2] = code;
+    c->req_a[3] = info1;
+    c->req_a[4] = info2;
+    if (c->hybrid) {
+        c->req_r[0] = rip;
+        hostcall(HC_FALLBACK);
+        c->fp_d_valid = 0;
+        c->svm_exit_valid = 0;
+        mon_resync = true;
+        mon_restart();
+    }
+    for (;;)
+        hostcall(HC_STOP);
+}
+
+_Noreturn static void do_svm_fast_vmrun(u64 rip, u64 next_rip, bool addr32) {
+    if (!c->svm_el1_fast_enable)
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    if (c->compat || !(c->efer & EFER_LMA) || !(c->cr0 & CR0_PG) || !(c->cr0 & CR0_PE) ||
+        !next_rip || !canonical(next_rip))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+
+    u64 raw_vmcb = addr32 ? (u32)c->x[0] : c->x[0];
+    if ((raw_vmcb & 0xFFFULL) != 0ULL)
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    u64 vmcb_pa = raw_vmcb;
+    u64 hsave_pa = c->svm_hsave_pa;
+    if (hsave_pa == 0ULL || (hsave_pa & 0xFFFULL) != 0ULL || vmcb_pa == hsave_pa ||
+        !svm_page_is_plain_ram(vmcb_pa) || !svm_page_is_plain_ram(hsave_pa))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+
+    u64 host_rflags = rflags_get();
+    if (host_rflags & RF_TF)
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+
+    const SvmVmcb *vmcb = (const SvmVmcb *)RAM(vmcb_pa);
+    u64 intercept = vmcb->control.intercept;
+    if (!(intercept & (1ULL << (SVM_EXIT_VMRUN - 0x60ULL))))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    if (!(vmcb->control.nested_ctl & 1ULL))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    if (vmcb->control.lbr_ctl & 1ULL)
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    u32 asid = vmcb->control.asid;
+    if (asid == 0u || asid >= 0x40u)
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    if (vmcb->control.event_inj & SVM_EVTINJ_VALID)
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+
+    u64 iopm_pa = vmcb->control.iopm_base_pa & ~0xFFFULL;
+    u64 msrpm_pa = vmcb->control.msrpm_base_pa & ~0xFFFULL;
+    if (msrpm_pa >= (1ULL << 40) - 0x2000ULL || iopm_pa >= (1ULL << 40) - 0x2001ULL)
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+
+    u64 g_ncr3 = vmcb->control.nested_cr3;
+    if (!is_ram(g_ncr3 & ~0xFFFULL))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+
+    u64 g_efer = vmcb->save.efer;
+    u64 g_cr0 = vmcb->save.cr0;
+    u64 g_cr3 = vmcb->save.cr3;
+    u64 g_cr4 = vmcb->save.cr4;
+    u64 g_dr6 = vmcb->save.dr6;
+    u64 g_dr7 = vmcb->save.dr7;
+    u64 g_rflags = vmcb->save.rflags;
+    u32 g_cpl = vmcb->save.cpl & 3u;
+
+    if (!(g_efer & EFER_SVME))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    if (g_efer & ~(EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE | EFER_SVME | EFER_FFXSR))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    if (!(g_cr0 & CR0_PE) || (g_cr0 & 0xFFFFFFFF00000000ULL) || ((g_cr0 & CR0_NW) && !(g_cr0 & CR0_CD)))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    if (g_cr4 & ~CR4_OK)
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    if ((g_dr7 & 0xFFFFFFFF000000FFULL) || (g_dr6 & 0xFFFFFFFF00000000ULL))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    if (g_rflags & (RF_VM | RF_TF))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+    if (g_cpl != 0u && g_cpl != 3u)
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+
+    SvmVmcbSeg g_es = vmcb->save.es;
+    SvmVmcbSeg g_cs = vmcb->save.cs;
+    SvmVmcbSeg g_ss = vmcb->save.ss;
+    SvmVmcbSeg g_ds = vmcb->save.ds;
+    u32 g_seg_bad = svm_compute_seg_bad(g_es.selector, g_es.attrib, g_es.limit, g_es.base,
+                                        g_ds.selector, g_ds.attrib, g_ds.limit, g_ds.base);
+
+    bool g_compat = false;
+    if ((g_efer & EFER_LME) && (g_cr0 & CR0_PG)) {
+        if (!(g_cr4 & CR4_PAE) || !(g_efer & EFER_LMA))
+            stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+        if (g_cr3 & (~0ULL << 40))
+            stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+        if (g_cs.attrib & 0x200u) {
+            if (g_cs.attrib & 0x400u)
+                stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+            g_compat = false;
+        } else if (g_cs.attrib & 0x400u) {
+            if (g_cs.base != 0ULL || g_cs.limit != 0xFFFFFFFFu ||
+                g_ss.base != 0ULL || g_ss.limit != 0xFFFFFFFFu ||
+                !(g_ss.attrib & 0x400u) || (g_ss.attrib & 0x04u) ||
+                engine_compat_segments_bad(g_seg_bad, g_cpl))
+                stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+            g_compat = true;
+        } else {
+            stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+        }
+    } else {
+        if ((g_efer & EFER_LMA) || (g_cr4 & CR4_PCIDE))
+            stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+        if (!(g_cs.attrib & 0x400u) || (g_cs.attrib & 0x200u))
+            stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+        if (g_cs.base != 0ULL || g_cs.limit != 0xFFFFFFFFu ||
+            g_ss.base != 0ULL || g_ss.limit != 0xFFFFFFFFu ||
+            !(g_ss.attrib & 0x400u) || (g_ss.attrib & 0x04u) ||
+            engine_compat_segments_bad(g_seg_bad, g_cpl))
+            stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+        g_compat = true;
+    }
+
+    u64 g_rip = g_compat ? (u32)vmcb->save.rip : vmcb->save.rip;
+    if (!g_compat && !canonical(g_rip))
+        stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
+
+    // ---- Pre-flight passed: flush lazy state & commit L1 -> L2 switch ----
+    t2_sync_on_trap();
+    fex_unspill_state();
+    x87_flush_fast_cache();
+    me->trap_pc = 0ULL;
+    me->t2_synced = false;
+
+    bool g_leg32 = !(g_efer & EFER_LMA);
+    if (g_leg32) {
+        for (u32 i = 0; i < 8u; i++)
+            me->svm_host_r8_15[i] = c->x[8u + i];
+        u64 fp[16][2] __attribute__((aligned(16)));
+        mon_fp_save(fp);
+        for (u32 i = 0; i < 8u; i++) {
+            me->svm_host_xmm8_15[i][0] = fp[8u + i][0];
+            me->svm_host_xmm8_15[i][1] = fp[8u + i][1];
+        }
+        me->svm_host_hi_saved = true;
+    } else {
+        me->svm_host_hi_saved = false;
+    }
+
+    // Save L1 host state to HSAVE (matching QEMU svm_helper.c:289-338 byte-for-byte).
+    SvmVmcb *hsave = (SvmVmcb *)RAM(hsave_pa);
+    u16 h_cs_attr = me->svm_seg_attr[1];
+    if (!(h_cs_attr & 0x200u) || (h_cs_attr & 0x400u))
+        h_cs_attr = 0x029Bu;
+    u16 h_es_attr = (c->seg_sel[0] & ~3u) ? (me->svm_seg_attr[0] ? me->svm_seg_attr[0] : 0x0C93u) : 0u;
+    u16 h_ss_attr = (c->seg_sel[2] & ~3u) ? (me->svm_seg_attr[2] ? me->svm_seg_attr[2] : 0x0C93u) : 0u;
+    u16 h_ds_attr = (c->seg_sel[3] & ~3u) ? (me->svm_seg_attr[3] ? me->svm_seg_attr[3] : 0x0C93u) : 0u;
+
+    hsave->save.es.selector = c->seg_sel[0];
+    hsave->save.es.attrib = h_es_attr;
+    hsave->save.es.limit = (c->seg_sel[0] & ~3u) ? (me->svm_seg_limit[0] ? me->svm_seg_limit[0] : 0xFFFFFFFFu) : 0u;
+    hsave->save.es.base = 0ULL;
+
+    hsave->save.cs.selector = c->seg_sel[1];
+    hsave->save.cs.attrib = h_cs_attr;
+    hsave->save.cs.limit = me->svm_seg_limit[1] ? me->svm_seg_limit[1] : 0xFFFFFFFFu;
+    hsave->save.cs.base = 0ULL;
+
+    hsave->save.ss.selector = c->seg_sel[2];
+    hsave->save.ss.attrib = h_ss_attr;
+    hsave->save.ss.limit = (c->seg_sel[2] & ~3u) ? (me->svm_seg_limit[2] ? me->svm_seg_limit[2] : 0xFFFFFFFFu) : 0u;
+    hsave->save.ss.base = 0ULL;
+
+    hsave->save.ds.selector = c->seg_sel[3];
+    hsave->save.ds.attrib = h_ds_attr;
+    hsave->save.ds.limit = (c->seg_sel[3] & ~3u) ? (me->svm_seg_limit[3] ? me->svm_seg_limit[3] : 0xFFFFFFFFu) : 0u;
+    hsave->save.ds.base = 0ULL;
+
+    hsave->save.gdtr.base = c->gdtr_base;
+    hsave->save.gdtr.limit = c->gdtr_limit;
+    hsave->save.idtr.base = c->idtr_base;
+    hsave->save.idtr.limit = c->idtr_limit;
+
+    hsave->save.efer = c->efer;
+    hsave->save.cr0 = c->cr0;
+    hsave->save.cr2 = c->cr2;
+    hsave->save.cr3 = c->cr3;
+    hsave->save.cr4 = c->cr4;
+    hsave->save.dr6 = c->dr[6];
+    hsave->save.dr7 = c->dr[7];
+    hsave->save.rflags = host_rflags;
+    hsave->save.rip = next_rip;
+    hsave->save.rsp = c->x[4];
+    hsave->save.rax = c->x[0];
+
+    bool host_nxe = (c->efer & EFER_NXE) != 0;
+    c->svm_host_pat = c->msr_pat;
+    c->svm_host_tsc_offset = c->tsc_offset;
+
+    // Clear exit_info_2 in VMCB as real hardware & QEMU do.
+    ((SvmVmcb *)RAM(vmcb_pa))->control.exit_info_2 = 0ULL;
+
+    // Load VMCB control fields.
+    c->svm_vmcb_pa = vmcb_pa;
+    c->svm_nested_cr3 = g_ncr3;
+    c->svm_intercept = intercept;
+    c->svm_intercept_cr_rw = ((u32)vmcb->control.intercept_cr_write << 16) | (u32)vmcb->control.intercept_cr_read;
+    c->svm_intercept_dr_rw = ((u32)vmcb->control.intercept_dr_write << 16) | (u32)vmcb->control.intercept_dr_read;
+    c->svm_intercept_excp = vmcb->control.intercept_exceptions;
+    c->svm_iopm_base_pa = iopm_pa;
+    c->svm_msrpm_base_pa = msrpm_pa;
+    c->svm_tsc_offset = vmcb->control.tsc_offset;
+    c->tsc_offset = c->svm_host_tsc_offset + c->svm_tsc_offset;
+    c->svm_asid = asid;
+    c->svm_tlb_ctl = vmcb->control.tlb_ctl;
+    c->svm_int_ctl = vmcb->control.int_ctl;
+    u32 g_int_state = vmcb->control.int_state;
+    c->svm_int_state = g_int_state & ~1u;
+
+    u32 new_flags = SVM_F_IN_GUEST | SVM_F_NPT_EN | SVM_F_GIF;
+    if (c->svm_int_ctl & V_INTR_MASKING_MASK) {
+        new_flags |= SVM_F_VINTR;
+        if (host_rflags & RF_IF)
+            new_flags |= SVM_F_HIF;
+    }
+    bool vgif_en = (c->svm_features & CPUID_SVM_VGIF) && (c->svm_int_ctl & V_GIF_ENABLED_MASK);
+    if (!vgif_en || (c->svm_int_ctl & V_GIF_MASK))
+        new_flags |= SVM_F_VGIF;
+    if (host_nxe)
+        new_flags |= SVM_F_HOST_NXE;
+    c->svm_flags = new_flags;
+
+    // Load L2 save fields into EngineCtx.
+    c->seg_sel[0] = g_es.selector; me->svm_seg_attr[0] = g_es.attrib; me->svm_seg_limit[0] = g_es.limit;
+    c->seg_sel[1] = g_cs.selector; me->svm_seg_attr[1] = g_cs.attrib; me->svm_seg_limit[1] = g_cs.limit;
+    c->seg_sel[2] = g_ss.selector; me->svm_seg_attr[2] = g_ss.attrib; me->svm_seg_limit[2] = g_ss.limit;
+    c->seg_sel[3] = g_ds.selector; me->svm_seg_attr[3] = g_ds.attrib; me->svm_seg_limit[3] = g_ds.limit;
+
+    c->gdtr_base = g_leg32 ? (u32)vmcb->save.gdtr.base : svm_canon48(vmcb->save.gdtr.base);
+    c->gdtr_limit = vmcb->save.gdtr.limit;
+    c->idtr_base = g_leg32 ? (u32)vmcb->save.idtr.base : svm_canon48(vmcb->save.idtr.base);
+    c->idtr_limit = vmcb->save.idtr.limit;
+
+    c->efer = g_efer;
+    c->cr0 = g_leg32 ? (u32)g_cr0 : g_cr0;
+    c->cr2 = g_leg32 ? (u32)vmcb->save.cr2 : vmcb->save.cr2;
+    c->cr3 = g_leg32 ? (u32)g_cr3 : g_cr3;
+    c->cr4 = g_leg32 ? (u32)g_cr4 : g_cr4;
+    c->dr[6] = g_dr6;
+    c->dr[7] = g_dr7;
+    c->cpl = g_cpl;
+    c->compat = g_compat ? 1u : 0u;
+    c->seg_bad = g_seg_bad;
+    c->msr_pat = vmcb->save.g_pat;
+    svm_load_rflags(g_rflags);
+
+    if (g_compat) {
+        for (u32 i = 0; i < 8u; i++)
+            c->x[i] = (u32)c->x[i];
+    }
+    c->x[4] = g_compat ? (u32)vmcb->save.rsp : vmcb->save.rsp;
+    c->x[0] = g_compat ? (u32)vmcb->save.rax : vmcb->save.rax;
+    c->irq_shadow_rip = (g_int_state & 1u) ? g_rip : ~0ULL;
+    c->svm_exit_valid = 0u;
+    c->stat_svm_fast_vmrun++;
+
+    svm_consume_tlb_ctl();
+    svm_fp_sync_after_switch(g_leg32);
+    view_switch(cr3_key(c->cr3), view_mode());
+    mon_resync = false;
+    me->npf_pending = false;
+    me->shadow_stepping = false;
+    deliver_depth = 0;
+    c->elr = translate_here(g_rip, 0, 0, false);
+    mon_restart();
+}
+
+static void do_svc_svm(void) {
+    u32 sub = (u32)c->x[R_S0];
+    bool addr32 = c->x[R_S1] != 0ULL;
+    u64 next_rip = c->x[R_S2];
+    u64 rip = rip_here(c->elr - 4);
+    if (!next_rip)
+        next_rip = next_rip_of_pc(c->elr - 4);
+    if (c->compat || is_legacy32())
+        next_rip = (u32)next_rip;
+
+    // VMMCALL (sub == 1): valid in L2 even with EFER.SVME == 0 and at CPL == 3.
+    if (sub == 1u) {
+        if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_VMMCALL))
+            svm_vmexit(rip, SVM_EXIT_VMMCALL, 0ULL, 0ULL, next_rip);
+        deliver(6, 0, false, rip, false);
+        return;
+    }
+
+    if (sub > 7u)
+        stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+
+    if (!(c->efer & EFER_SVME) || !(c->cr0 & CR0_PE)) {
+        deliver(6, 0, false, rip, false);
+        return;
+    }
+    if (c->cpl != 0u) {
+        raise_gp(0, rip);
+        return;
+    }
+
+    if (svm_in_guest()) {
+        if (sub == 0u || sub == 2u || sub == 3u) {
+            u64 raw_addr = addr32 ? (u32)c->x[0] : c->x[0];
+            if ((raw_addr & 0xFFFULL) != 0ULL || (raw_addr >> 40) != 0ULL)
+                stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+        }
+        u64 exit_code = (sub == 7u) ? SVM_EXIT_INVLPGA : (SVM_EXIT_VMRUN + (u64)sub);
+        if (svm_intercept_bit((u32)exit_code)) {
+            u64 info1 = (sub == 7u) ? (addr32 ? (u32)c->x[0] : c->x[0]) : 0ULL;
+            svm_vmexit(rip, exit_code, info1, 0ULL, next_rip);
+        }
+        stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+    }
+
+    // L1 host, CPL == 0, EFER.SVME == 1.
+    switch (sub) {
+        case 5u: // CLGI
+            if (!c->svm_el1_fast_enable)
+                stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+            c->svm_flags &= ~SVM_F_GIF;
+            c->stat_svm_fast_misc++;
+            break;
+        case 4u: // STGI
+            if (!c->svm_el1_fast_enable)
+                stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+            c->svm_flags |= SVM_F_GIF;
+            c->stat_svm_fast_misc++;
+            break;
+        case 7u: { // INVLPGA
+            if (!c->svm_el1_fast_enable)
+                stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+            u32 asid = (u32)c->x[1];
+            mon_lock();
+            shadow_drop_svm_views(0ULL, asid);
+            mon_unlock();
+            c->stat_svm_fast_misc++;
+            break;
+        }
+        case 2u: { // VMLOAD
+            if (!c->svm_el1_fast_enable || c->compat)
+                stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+            u64 vmcb_pa = addr32 ? (u32)c->x[0] : c->x[0];
+            if ((vmcb_pa & 0xFFFULL) != 0ULL || !svm_page_is_plain_ram(vmcb_pa))
+                stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+            const SvmVmcb *vmcb = (const SvmVmcb *)RAM(vmcb_pa);
+            c->seg_sel[4] = vmcb->save.fs.selector;
+            c->x[R_FS] = svm_canon48(vmcb->save.fs.base);
+            me->svm_seg_attr[4] = vmcb->save.fs.attrib;
+            me->svm_seg_limit[4] = vmcb->save.fs.limit;
+
+            c->seg_sel[5] = vmcb->save.gs.selector;
+            c->x[R_GS] = svm_canon48(vmcb->save.gs.base);
+            me->svm_seg_attr[5] = vmcb->save.gs.attrib;
+            me->svm_seg_limit[5] = vmcb->save.gs.limit;
+
+            u32 m4 = (1u << 4) | (1u << 12);
+            c->seg_bad = (c->seg_bad & ~m4) |
+                         engine_compat_segment_bad(4, c->seg_sel[4], svm_attrib_to_flags(me->svm_seg_attr[4]),
+                                                   c->x[R_FS], me->svm_seg_limit[4]);
+            u32 m5 = (1u << 5) | (1u << 13);
+            c->seg_bad = (c->seg_bad & ~m5) |
+                         engine_compat_segment_bad(5, c->seg_sel[5], svm_attrib_to_flags(me->svm_seg_attr[5]),
+                                                   c->x[R_GS], me->svm_seg_limit[5]);
+
+            c->tr = vmcb->save.tr.selector;
+            c->tss_base = svm_canon48(vmcb->save.tr.base);
+            c->tss_limit = vmcb->save.tr.limit;
+            me->svm_tr_attr = vmcb->save.tr.attrib;
+
+            c->ldtr = vmcb->save.ldtr.selector;
+            c->ldt_base = svm_canon48(vmcb->save.ldtr.base);
+            c->ldt_limit = vmcb->save.ldtr.limit;
+            me->svm_ldtr_attr = vmcb->save.ldtr.attrib;
+
+            c->kernel_gs_base = svm_canon48(vmcb->save.kernel_gs_base);
+            c->star = vmcb->save.star;
+            c->lstar = vmcb->save.lstar;
+            c->cstar = vmcb->save.cstar;
+            c->sfmask = vmcb->save.sfmask;
+            c->sysenter_cs = vmcb->save.sysenter_cs;
+            c->sysenter_esp = vmcb->save.sysenter_esp;
+            c->sysenter_eip = vmcb->save.sysenter_eip;
+            c->stat_svm_fast_misc++;
+            break;
+        }
+        case 3u: { // VMSAVE
+            if (!c->svm_el1_fast_enable || c->compat)
+                stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+            u64 vmcb_pa = addr32 ? (u32)c->x[0] : c->x[0];
+            if ((vmcb_pa & 0xFFFULL) != 0ULL || !svm_page_is_plain_ram(vmcb_pa))
+                stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+            SvmVmcb *vmcb = (SvmVmcb *)RAM(vmcb_pa);
+            vmcb->save.fs.selector = c->seg_sel[4];
+            vmcb->save.fs.attrib = me->svm_seg_attr[4] ? me->svm_seg_attr[4] : ((c->seg_sel[4] & ~3u) ? 0x0C93u : 0u);
+            vmcb->save.fs.limit = me->svm_seg_limit[4] ? me->svm_seg_limit[4] : ((c->seg_sel[4] & ~3u) ? 0xFFFFFFFFu : 0u);
+            vmcb->save.fs.base = c->x[R_FS];
+
+            vmcb->save.gs.selector = c->seg_sel[5];
+            vmcb->save.gs.attrib = me->svm_seg_attr[5] ? me->svm_seg_attr[5] : ((c->seg_sel[5] & ~3u) ? 0x0C93u : 0u);
+            vmcb->save.gs.limit = me->svm_seg_limit[5] ? me->svm_seg_limit[5] : ((c->seg_sel[5] & ~3u) ? 0xFFFFFFFFu : 0u);
+            vmcb->save.gs.base = c->x[R_GS];
+
+            vmcb->save.tr.selector = c->tr;
+            vmcb->save.tr.attrib = me->svm_tr_attr ? me->svm_tr_attr : ((c->tr & ~3u) ? 0x008Bu : 0u);
+            vmcb->save.tr.limit = c->tss_limit;
+            vmcb->save.tr.base = c->tss_base;
+
+            vmcb->save.ldtr.selector = c->ldtr;
+            vmcb->save.ldtr.attrib = me->svm_ldtr_attr ? me->svm_ldtr_attr : ((c->ldtr & ~3u) ? 0x0082u : 0u);
+            vmcb->save.ldtr.limit = c->ldt_limit;
+            vmcb->save.ldtr.base = c->ldt_base;
+
+            vmcb->save.kernel_gs_base = c->kernel_gs_base;
+            vmcb->save.star = c->star;
+            vmcb->save.lstar = c->lstar;
+            vmcb->save.cstar = c->cstar;
+            vmcb->save.sfmask = c->sfmask;
+            vmcb->save.sysenter_cs = c->sysenter_cs;
+            vmcb->save.sysenter_esp = c->sysenter_esp;
+            vmcb->save.sysenter_eip = c->sysenter_eip;
+            c->stat_svm_fast_misc++;
+            break;
+        }
+        case 6u: // SKINIT
+            stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+        case 0u: // VMRUN
+            do_svm_fast_vmrun(rip, next_rip, addr32);
+        default:
+            stop(STOP_FALLBACK, rip, FB_SVM, sub, 0);
+    }
+}
+
 void mon_sync(void) {
     u64 prof_t0 = c->profile_el1_ticks ? RSR(cntvct_el0) : 0;
     u64 prof_hvc0 = c->profile_el1_ticks ? me->hvc_ticks_local : 0;
     me->t2_synced = false;
+    me->npf_pending = false;
     u32 ec = (u32)(c->esr >> 26);
     me->trap_pc = (ec == 0x15U) ? (c->elr - 4ULL) : c->elr;
     u32 n = (u32)c->esr & 0xffff;
@@ -9030,12 +11193,29 @@ void mon_sync(void) {
             case SVC_IRET:
                 do_iret();
                 break;
-            case SVC_INT:
-                deliver((u32)c->x[R_S1], 0, false, next_rip_lit(), true);
+            case SVC_INT: {
+                u32 vec = (u32)c->x[R_S1] & 0xFFu;
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_SWINT)) {
+                    u64 rip = rip_here(c->elr - 4);
+                    u64 nrip = next_rip_of_pc(c->elr - 4);
+                    if (!nrip)
+                        nrip = next_rip_lit();
+                    svm_vmexit(rip, SVM_EXIT_SWINT, (u64)vec, 0ULL, nrip);
+                }
+                deliver(vec, 0, false, next_rip_lit(), true);
                 break;
-            case SVC_INT3:
+            }
+            case SVC_INT3: {
+                if (svm_in_guest() && (c->svm_intercept_excp & (1u << 3))) {
+                    u64 rip = rip_here(c->elr - 4);
+                    u64 nrip = next_rip_of_pc(c->elr - 4);
+                    if (!nrip)
+                        nrip = next_rip_lit();
+                    svm_vmexit(rip, SVM_EXIT_EXCP_BASE + 3u, 0ULL, 0ULL, nrip);
+                }
                 deliver(3, 0, false, next_rip_lit(), true);
                 break;
+            }
             case SVC_UD:
                 if (c->hybrid)
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_UD, 0, 0);
@@ -9048,11 +11228,25 @@ void mon_sync(void) {
                 x86_gp0();
                 break;
             case SVC_HLT: {
+                if (c->model_kernel && c->cpl != 0) {
+                    x86_gp0();
+                    break;
+                }
                 if (!c->model_kernel) {
                     stop(STOP_GUEST_HALT, rip_here(c->elr - 4), c->x[0], 0, 0);
                 }
                 u64 hlt_rip = rip_here(c->elr - 4);
                 u64 next = next_rip_lit();
+                if (svm_in_guest()) {
+                    if (svm_intercept_bit(SVM_EXIT_HLT)) {
+                        u64 nrip = next_rip_of_pc(c->elr - 4);
+                        if (!nrip)
+                            nrip = next;
+                        svm_vmexit(hlt_rip, SVM_EXIT_HLT, 0ULL, 0ULL, nrip);
+                    }
+                    if (c->hybrid)
+                        stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
+                }
                 if (c->hybrid) {
                     // Adaptive KVM-style halt polling: grow up to 80 us only during rapid (<100 us) IPI/IO ping-pong;
                     // drop immediately to 0 ticks on genuine idle/timer/VSync sleeps (>=100 us) to save watts.
@@ -9068,9 +11262,9 @@ void mon_sync(void) {
                             me->hlt_poll_cur = 0;
                         }
                     }
-                    // Fall back to TCG FB_HLT when IF=0 (e.g. cli;hlt waiting on NMI/INIT/SIPI/shutdown)
+                    // Fall back to TCG FB_HLT when IF=0 or GIF=0 (e.g. cli;hlt or clgi;hlt)
                     // or while single-stepping.
-                    if (!(c->rflags_sys & RF_IF) || (c->rflags_sys & RF_TF) || c->stepping || me->shadow_stepping) {
+                    if (!(c->rflags_sys & RF_IF) || !(c->svm_flags & SVM_F_GIF) || (c->rflags_sys & RF_TF) || c->stepping || me->shadow_stepping) {
                         hv_stimer_flush_to_host();
                         me->hlt_sleep_enter_cnt = RSR(cntvct_el0);
                         stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
@@ -9226,6 +11420,8 @@ void mon_sync(void) {
                 break;
             }
             case SVC_CPUID: {
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_CPUID))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_CPUID, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
                 u32 leaf = (u32)c->x[0];
                 u32 subleaf = (u32)c->x[1];
                 if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0) {
@@ -9265,11 +11461,16 @@ void mon_sync(void) {
             }
             case SVC_RDTSC:
             case SVC_RDTSCP: {
+                if (svm_in_guest()) {
+                    u32 code = (n == SVC_RDTSCP) ? (u32)SVM_EXIT_RDTSCP : (u32)SVM_EXIT_RDTSC;
+                    if (svm_intercept_bit(code))
+                        svm_vmexit(rip_here(c->elr - 4), code, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
+                }
                 u64 t = tsc_now();
                 c->x[0] = (u32)t;
                 c->x[2] = t >> 32;
                 if (n == SVC_RDTSCP)
-                    c->x[1] = 0;
+                    c->x[1] = (u32)c->msr_tsc_aux;
                 break;
             }
             case SVC_RDMSR: {
@@ -9277,6 +11478,7 @@ void mon_sync(void) {
                     x86_gp0();
                     break;
                 }
+                svm_check_msr_intercept(false);
                 u64 v;
                 u32 msr = (u32)c->x[1];
                 if (c->hybrid && !msr_is_monitors_read(msr))
@@ -9294,14 +11496,26 @@ void mon_sync(void) {
                     x86_gp0();
                     break;
                 }
+                svm_check_msr_intercept(true);
                 u32 msr = (u32)c->x[1];
                 u64 val = (u64)(u32)c->x[2] << 32 | (u32)c->x[0];
-                if (msr == MSR_EFER && ((c->efer ^ val) & (1ULL << 8))) {
-                    // Toggling EFER.LME while CR0.PG=1 raises #GP(0) (let TCG decide in hybrid mode).
-                    if (c->hybrid)
+                if (msr == MSR_IA32_DEBUGCTLMSR && val != 0ULL && c->hybrid) {
+                    stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_WRMSR, msr, 0);
+                }
+                if (msr == MSR_EFER) {
+                    if (c->hybrid &&
+                        (((c->efer ^ val) & ((1ULL << 8) | (1ULL << 12) | (1ULL << 21))) ||
+                         (val & ~0x205D01ULL))) {
+                        // Let QEMU authoritatively validate LME/SVME/AUTOIBRS/reserved bits,
+                        // check CPUID_EXT3_SVM / AUTO_IBRS / MSR_VM_CR.SVMDIS, update
+                        // HF_SVME_MASK, and raise #GP(0) if disallowed.
                         stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_WRMSR, msr, 0);
-                    x86_gp0();
-                    break;
+                    }
+                    if ((c->cr0 & (1ULL << 31)) && ((c->efer ^ val) & (1ULL << 8))) {
+                        // Toggling EFER.LME while CR0.PG=1 raises #GP(0).
+                        x86_gp0();
+                        break;
+                    }
                 }
                 if (c->hybrid && !msr_is_monitors_write(msr)) {
                     if (msr == 0x6E0) { // the TSC deadline, written at every timer change: a call to QEMU's APIC is all that TCG would do for it
@@ -9326,8 +11540,15 @@ void mon_sync(void) {
             case SVC_POPF:
                 do_popf();
                 break;
-            case SVC_MOV_CR_READ:
-                switch (c->x[R_S0]) {
+            case SVC_MOV_CR_READ: {
+                if (c->cpl != 0) {
+                    x86_gp0();
+                    break;
+                }
+                u32 cr = (u32)c->x[R_S0];
+                if (svm_in_guest() && cr < 16u && (c->svm_intercept_cr_rw & (1u << cr)))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_READ_CR0 + (u64)cr, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
+                switch (cr) {
                     case 0:
                         c->x[R_S0] = c->cr0;
                         break;
@@ -9341,12 +11562,16 @@ void mon_sync(void) {
                         c->x[R_S0] = c->cr4;
                         break;
                     case 8:
-                        c->x[R_S0] = c->apic_tpr >> 4;
+                        if (svm_in_guest() && (c->svm_flags & SVM_F_VINTR))
+                            c->x[R_S0] = c->svm_int_ctl & V_TPR_MASK;
+                        else
+                            c->x[R_S0] = c->apic_tpr >> 4;
                         break;
                     default:
                         c->x[R_S0] = 0;
                 }
                 break;
+            }
             case SVC_MOV_CR_WRITE:
                 do_mov_cr_write();
                 break;
@@ -9357,20 +11582,57 @@ void mon_sync(void) {
                 do_mov_dr_write();
                 break;
             case SVC_INVLPG:
-            case SVC_INVPCID:
-            case SVC_WBINVD:
+                if (c->cpl != 0) {
+                    x86_gp0();
+                    break;
+                }
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_INVLPG))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_INVLPG, c->x[R_S0], 0ULL, next_rip_of_pc(c->elr - 4));
                 break; // the shadow is always in step: see the CR3 note
+            case SVC_INVPCID:
+                break;
+            case SVC_WBINVD: {
+                if (c->cpl != 0) {
+                    x86_gp0();
+                    break;
+                }
+                if (svm_in_guest()) {
+                    bool is_invd = (c->x[R_S0] != 0);
+                    u32 code = is_invd ? (u32)SVM_EXIT_INVD : (u32)SVM_EXIT_WBINVD;
+                    if (svm_intercept_bit(code))
+                        svm_vmexit(rip_here(c->elr - 4), code, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
+                }
+                break;
+            }
             case SVC_CLTS:
+                if (c->cpl != 0) {
+                    x86_gp0();
+                    break;
+                }
+                if (svm_in_guest() && (c->svm_intercept_cr_rw & (1u << 16)))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_WRITE_CR0, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
                 if (c->clts_on_host)
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CLTS, 0, 0);
                 c->cr0 &= ~8ULL;
                 fp_trap_sync();
                 break;
             case SVC_LGDT:
+                if (c->cpl != 0) {
+                    x86_gp0();
+                    break;
+                }
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_GDTR_WRITE))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_GDTR_WRITE, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
                 c->gdtr_base = is_legacy32() ? (u32)c->x[R_S0] : c->x[R_S0];
                 c->gdtr_limit = (u32)c->x[R_S1];
                 break;
             case SVC_LIDT:
+                if (c->cpl != 0) {
+                    x86_gp0();
+                    break;
+                }
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_IDTR_WRITE))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_IDTR_WRITE, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
                 c->idtr_base = is_legacy32() ? (u32)c->x[R_S0] : c->x[R_S0];
                 c->idtr_limit = (u32)c->x[R_S1];
                 break;
@@ -9379,6 +11641,8 @@ void mon_sync(void) {
                     x86_gp0();
                     break;
                 }
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_GDTR_READ))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_GDTR_READ, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
                 c->x[R_S0] = c->gdtr_base;
                 c->x[R_S1] = c->gdtr_limit;
                 break;
@@ -9387,39 +11651,52 @@ void mon_sync(void) {
                     x86_gp0();
                     break;
                 }
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_IDTR_READ))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_IDTR_READ, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
                 c->x[R_S0] = c->idtr_base;
                 c->x[R_S1] = c->idtr_limit;
                 break;
             case SVC_LTR: {
+                u64 here = rip_here(c->elr - 4);
+                if (c->cpl != 0) {
+                    raise_gp(0, here);
+                    break;
+                }
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_TR_WRITE))
+                    svm_vmexit(here, SVM_EXIT_TR_WRITE, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
                 u64 d[2] = {0, 0};
                 u32 sel = (u32)c->x[R_S0] & 0xffff;
                 u32 idx = sel & ~7u;
                 if (is_legacy32()) {
                     if (!(sel & ~3u) || (sel & 4) || idx + 7 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, &d[0], 8, 0)) {
-                        raise_gp(sel & ~3u, rip_here(c->elr - 4));
+                        svm_check_npf(here);
+                        raise_gp(sel & ~3u, here);
                         break;
                     }
                     u32 type = (u32)((d[0] >> 40) & 0x1fu);
                     if (type != 9u && type != 11u) {
-                        raise_gp(sel & ~3u, rip_here(c->elr - 4));
+                        raise_gp(sel & ~3u, here);
                         break;
                     }
                     if (!(d[0] & DESC_P)) {
-                        deliver(11, sel & ~3u, true, rip_here(c->elr - 4), false);
+                        deliver(11, sel & ~3u, true, here, false);
                         break;
                     }
                     c->tr = (u16)sel;
                     c->tss_base = desc_base(d[0]);
                     c->tss_limit = (u32)desc_limit(d[0]);
+                    me->svm_tr_attr = (u16)(svm_desc_to_attrib(d[0]) | 2u);
                     break;
                 }
                 if (idx + 15 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, d, 16, 0)) {
-                    raise_gp(sel & ~3u, rip_here(c->elr - 4));
+                    svm_check_npf(here);
+                    raise_gp(sel & ~3u, here);
                     break;
                 }
                 c->tr = (u16)sel;
                 c->tss_base = ((d[0] >> 16) & 0xffffff) | ((d[0] >> 32) & 0xff000000ULL) | (d[1] << 32);
                 c->tss_limit = (u32)((d[0] & 0xffff) | ((d[0] >> 32) & 0xf0000));
+                me->svm_tr_attr = (u16)(svm_desc_to_attrib(d[0]) | 2u);
                 break;
             }
             case SVC_STR:
@@ -9427,6 +11704,8 @@ void mon_sync(void) {
                     x86_gp0();
                     break;
                 }
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_TR_READ))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_TR_READ, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
                 c->x[R_S0] = c->tr;
                 break;
             case SVC_VERR:
@@ -9434,14 +11713,19 @@ void mon_sync(void) {
                 u32 sel = (u32)c->x[R_S0] & 0xffffu;
                 u64 d = 0;
                 bool ok = false;
-                if ((sel & ~3u) && (!(sel & 4) || (c->ldtr & ~3u)) && desc_read(sel, &d) && (d & DESC_S)) {
-                    u32 dpl = desc_dpl(d), rpl = sel & 3;
-                    if (n == SVC_VERW) {
-                        ok = !(d & DESC_CODE) && (d & DESC_RW) && c->cpl <= dpl && rpl <= dpl;
-                    } else if (d & DESC_CODE) {
-                        ok = (d & DESC_RW) && ((d & DESC_CONFORMING) || (c->cpl <= dpl && rpl <= dpl));
-                    } else {
-                        ok = c->cpl <= dpl && rpl <= dpl;
+                if ((sel & ~3u) && (!(sel & 4) || (c->ldtr & ~3u))) {
+                    bool got = desc_read(sel, &d);
+                    if (!got)
+                        svm_check_npf(rip_here(c->elr - 4));
+                    if (got && (d & DESC_S)) {
+                        u32 dpl = desc_dpl(d), rpl = sel & 3;
+                        if (n == SVC_VERW) {
+                            ok = !(d & DESC_CODE) && (d & DESC_RW) && c->cpl <= dpl && rpl <= dpl;
+                        } else if (d & DESC_CODE) {
+                            ok = (d & DESC_RW) && ((d & DESC_CONFORMING) || (c->cpl <= dpl && rpl <= dpl));
+                        } else {
+                            ok = c->cpl <= dpl && rpl <= dpl;
+                        }
                     }
                 }
                 if (ok)
@@ -9454,14 +11738,19 @@ void mon_sync(void) {
                 u32 sel = (u32)c->x[R_S0] & 0xffffu;
                 u64 d = 0;
                 bool ok = false;
-                if ((sel & ~3u) && (!(sel & 4) || (c->ldtr & ~3u)) && desc_read(sel, &d)) {
-                    u32 dpl = desc_dpl(d), rpl = sel & 3;
-                    if (d & DESC_S) {
-                        ok = ((d & DESC_CODE) && (d & DESC_CONFORMING)) || (c->cpl <= dpl && rpl <= dpl);
-                    } else {
-                        u32 type = (u32)(d >> 40) & 0xfu;
-                        ok = (type == 1 || type == 2 || type == 3 || type == 9 || type == 11) &&
-                             c->cpl <= dpl && rpl <= dpl;
+                if ((sel & ~3u) && (!(sel & 4) || (c->ldtr & ~3u))) {
+                    bool got = desc_read(sel, &d);
+                    if (!got)
+                        svm_check_npf(rip_here(c->elr - 4));
+                    if (got) {
+                        u32 dpl = desc_dpl(d), rpl = sel & 3;
+                        if (d & DESC_S) {
+                            ok = ((d & DESC_CODE) && (d & DESC_CONFORMING)) || (c->cpl <= dpl && rpl <= dpl);
+                        } else {
+                            u32 type = (u32)(d >> 40) & 0xfu;
+                            ok = (type == 1 || type == 2 || type == 3 || type == 9 || type == 11) &&
+                                 c->cpl <= dpl && rpl <= dpl;
+                        }
                     }
                 }
                 if (ok) {
@@ -9476,31 +11765,52 @@ void mon_sync(void) {
                 break;
             }
             case SVC_LLDT: {
+                u64 here = rip_here(c->elr - 4);
+                if (c->cpl != 0) {
+                    raise_gp(0, here);
+                    break;
+                }
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_LDTR_WRITE))
+                    svm_vmexit(here, SVM_EXIT_LDTR_WRITE, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
                 u64 d[2] = {0, 0};
                 u32 sel = (u32)c->x[R_S0] & 0xffff, idx = sel & ~7u;
                 if (is_legacy32()) {
                     if (sel & ~3u) {
-                        if ((sel & 4) || idx + 7 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, &d[0], 8, 0) || ((d[0] >> 40) & 0x1fu) != 2u) {
-                            raise_gp(sel & ~3u, rip_here(c->elr - 4));
+                        if ((sel & 4) || idx + 7 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, &d[0], 8, 0)) {
+                            svm_check_npf(here);
+                            raise_gp(sel & ~3u, here);
+                            break;
+                        }
+                        if (((d[0] >> 40) & 0x1fu) != 2u) {
+                            raise_gp(sel & ~3u, here);
                             break;
                         }
                         if (!(d[0] & DESC_P)) {
-                            deliver(11, sel & ~3u, true, rip_here(c->elr - 4), false);
+                            deliver(11, sel & ~3u, true, here, false);
                             break;
                         }
                     }
                     c->ldtr = (u16)sel;
                     c->ldt_base = (sel & ~3u) ? desc_base(d[0]) : 0;
                     c->ldt_limit = (sel & ~3u) ? (u32)desc_limit(d[0]) : 0;
+                    me->svm_ldtr_attr = (sel & ~3u) ? svm_desc_to_attrib(d[0]) : 0u;
                     break;
                 }
-                if ((sel & ~3u) && ((sel & 4) || idx + 15 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, d, 16, 0) || ((d[0] >> 40) & 0x1f) != 2)) {
-                    raise_gp(sel & ~3u, rip_here(c->elr - 4));
-                    break;
+                if (sel & ~3u) {
+                    if ((sel & 4) || idx + 15 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, d, 16, 0)) {
+                        svm_check_npf(here);
+                        raise_gp(sel & ~3u, here);
+                        break;
+                    }
+                    if (((d[0] >> 40) & 0x1f) != 2) {
+                        raise_gp(sel & ~3u, here);
+                        break;
+                    }
                 }
                 c->ldtr = (u16)sel;
                 c->ldt_base = desc_base(d[0]) | d[1] << 32;
                 c->ldt_limit = (u32)desc_limit(d[0]);
+                me->svm_ldtr_attr = (sel & ~3u) ? svm_desc_to_attrib(d[0]) : 0u;
                 break;
             }
             case SVC_SLDT:
@@ -9508,6 +11818,8 @@ void mon_sync(void) {
                     x86_gp0();
                     break;
                 }
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_LDTR_READ))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_LDTR_READ, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
                 c->x[R_S0] = c->ldtr;
                 break;
             case SVC_MOV_SEG_READ:
@@ -9519,7 +11831,39 @@ void mon_sync(void) {
             case SVC_IN:
             case SVC_OUT: {
                 u16 port = (u16)(c->x[R_S0] & 0xffff);
-                if (c->hybrid && port == 0x5658) {
+                if (svm_in_guest()) {
+                    u32 iopl = (u32)(c->rflags_sys >> 12) & 3u;
+                    if (c->cpl > iopl) {
+                        if (c->hybrid)
+                            stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 21, port, c->x[R_S1]);
+                        x86_gp0();
+                        break;
+                    }
+                    if (svm_intercept_bit(SVM_EXIT_IOIO)) {
+                        u64 iopm = c->svm_iopm_base_pa & ~0xfffULL;
+                        if (!is_ram(iopm) || !is_ram(iopm + 4096ULL) || !is_ram(iopm + 8192ULL))
+                            stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 22, iopm, port);
+                        u32 size = (u32)c->x[R_S1];
+                        if (size != 1u && size != 2u && size != 4u)
+                            stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 22, port, size);
+                        u32 byte_off = (u32)port >> 3;
+                        u32 bit_off = (u32)port & 7u;
+                        u16 mask = (u16)(((1u << size) - 1u) << bit_off);
+                        u16 bits = (u16)(*(const u8 *)RAM(iopm + byte_off)) |
+                                   ((u16)(*(const u8 *)RAM(iopm + byte_off + 1u)) << 8);
+                        if (bits & mask) {
+                            u64 rip = rip_here(c->elr - 4);
+                            u64 nrip = next_rip_of_pc(c->elr - 4);
+                            u64 info1 = ((u64)port << 16);
+                            if (n == SVC_IN)
+                                info1 |= SVM_IOIO_TYPE_MASK;
+                            info1 |= (size == 1u ? SVM_IOIO_SZ8 : size == 2u ? SVM_IOIO_SZ16 : SVM_IOIO_SZ32);
+                            info1 |= (!c->compat && !is_legacy32()) ? SVM_IOIO_A64 : SVM_IOIO_A32;
+                            svm_vmexit(rip, SVM_EXIT_IOIO, info1, nrip, nrip);
+                        }
+                    }
+                }
+                if (!svm_in_guest() && c->hybrid && port == 0x5658) {
                     // VMware backdoor: permit Ring-3 (vm3dum64.dll / guest agents) when QEMU vmport exists
                     // and sync all 7 backdoor GPRs directly without a TCG fallback or TLB flush.
                     c->req_a[0] = port;
@@ -9547,7 +11891,7 @@ void mon_sync(void) {
                 // exceed 1000. On Apple Silicon our ~50-80 ns EL1 path hits >1000 duplicate ticks within 0.1 ms,
                 // so when the same vCPU reads the identical 24-bit tick back-to-back we wait until the real 3.579545 MHz
                 // clock crosses the next tick (<=279 ns, bounded at 64 CNTVCT ticks / ~2.67 us before falling back).
-                if (c->hybrid && n == SVC_IN && c->x[R_S1] == 4ULL) {
+                if (!svm_in_guest() && c->hybrid && n == SVC_IN && c->x[R_S1] == 4ULL) {
                     u32 pm_port = __atomic_load_n(&c0->pmtmr_fast_port, __ATOMIC_RELAXED);
                     if (pm_port != 0u && port == (u16)pm_port) {
                         u32 s1 = __atomic_load_n(&c0->pmtmr_fast_seq, __ATOMIC_ACQUIRE);
@@ -9709,6 +12053,86 @@ void mon_sync(void) {
             case SVC_H_DIV:
                 h_div();
                 break;
+            case SVC_PAUSE:
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_PAUSE))
+                    svm_vmexit(rip_here(c->elr - 4), SVM_EXIT_PAUSE, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
+                __asm__ volatile("yield");
+                break;
+            case SVC_PUSHF: {
+                u64 here = rip_here(c->elr - 4);
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_PUSHF))
+                    svm_vmexit(here, SVM_EXIT_PUSHF, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
+                u32 sz = (u32)c->x[R_S0];
+                if (sz != 2u && sz != 4u && sz != 8u)
+                    stop(STOP_UNSUPPORTED, here, 15, SVC_PUSHF, sz);
+                u64 fl = (rflags_get() & ~(RF_RF | RF_VM)) | 2ULL;
+                bool is32 = c->compat || is_legacy32();
+                u64 next_rsp = c->x[4] - (u64)sz;
+                if (is32) {
+                    next_rsp = (u32)next_rsp;
+                    if ((u32)next_rsp + sz < (u32)next_rsp)
+                        stop(STOP_UNSUPPORTED, here, 24, next_rsp, sz);
+                }
+                u32 access = c->cpl == 3 ? 4u : 0u;
+                // Pre-check start & end bytes so PI_CODE/PI_PT/MMIO never bypass write-protection, and NPF/#PF fires before RSP changes.
+                for (int end = 0; end < 2; end++) {
+                    u64 probe = end ? (next_rsp + (u64)sz - 1ULL) : next_rsp;
+                    if (is32)
+                        probe = (u32)probe;
+                    Walk pw = x86_walk(c->cr3, probe, access | 2u, false);
+                    if (!pw.ok) {
+                        if (pw.is_npf)
+                            svm_vmexit(here, SVM_EXIT_NPF, pw.npf_err, pw.npf_gpa, 0ULL);
+                        if (pw.fault_err == ~0u)
+                            raise_gp(0, here);
+                        else
+                            raise_pf(probe, pw.fault_err, here);
+                        goto pushf_done;
+                    }
+                    if (!is_ram(pw.gpa) || (__atomic_load_n(&page_info[pw.gpa >> 12], __ATOMIC_ACQUIRE) & (PI_CODE | PI_PT)))
+                        stop(STOP_UNSUPPORTED, here, 24, next_rsp, sz);
+                }
+                if (!guest_write(next_rsp, &fl, sz, access)) {
+                    svm_check_npf(here);
+                    raise_range_fault(next_rsp, sz, access | 2u, here);
+                    break;
+                }
+                c->x[4] = next_rsp;
+            pushf_done:
+                break;
+            }
+            case SVC_XSETBV: {
+                u64 here = rip_here(c->elr - 4);
+                if (svm_in_guest() && svm_intercept_bit(SVM_EXIT_XSETBV))
+                    svm_vmexit(here, SVM_EXIT_XSETBV, 0ULL, 0ULL, next_rip_of_pc(c->elr - 4));
+                if (!(c->cr4 & (1ULL << 18))) {
+                    x86_ud();
+                    break;
+                }
+                if (c->cpl != 0 || (u32)c->x[1] != 0u) {
+                    x86_gp0();
+                    break;
+                }
+                u64 val = ((u64)(u32)c->x[2] << 32) | (u32)c->x[0];
+                if (!(val & 1ULL) || ((val & 4ULL) && !(val & 2ULL)) || (val & ~7ULL)) {
+                    if (c->hybrid && (val & ~7ULL))
+                        stop(STOP_FALLBACK, here, FB_UD, 0, 0);
+                    x86_gp0();
+                    break;
+                }
+                c->xcr0 = val;
+                if (!(c->xcr0 & 4ULL)) {
+                    c->avx_active = 0;
+                    if (!is_legacy32())
+                        mon_ymm_zero();
+                }
+                mon_sync_fp_mode();
+                view_switch(cr3_key(c->cr3), view_mode());
+                break;
+            }
+            case SVC_SVM:
+                do_svc_svm();
+                break;
             default:
                 stop(STOP_UNSUPPORTED, 0, 15, n, c->elr);
         }
@@ -9759,6 +12183,7 @@ void mon_irq(void) {
     u64 prof_t0 = c->profile_el1_ticks ? RSR(cntvct_el0) : 0;
     u64 prof_hvc0 = c->profile_el1_ticks ? me->hvc_ticks_local : 0;
     me->t2_synced = false;
+    me->npf_pending = false;
     me->trap_pc = c->elr;
     if (me->smc_held)
         __atomic_store_n(&me->smc_held, 0, __ATOMIC_RELEASE);
@@ -9774,8 +12199,11 @@ void mon_irq(void) {
     // Always exit via HC_IRQ in hybrid mode so Hypervisor.framework drops the level-asserted virtual IRQ line before ERET.
     apic_timer_check();
     hv_stimer_check();
-    if (!c->hybrid)
-        sync_host_irq(true);
+    if (!c->hybrid) {
+        bool allow_ack = !(svm_in_guest() && (svm_intercept_bit(SVM_EXIT_INTR) || (c->svm_flags & SVM_F_VINTR))) &&
+                         ((c->svm_flags & SVM_F_GIF) != 0);
+        sync_host_irq(allow_ack);
+    }
     apic_merge_host();
     exit_check(false, c->hybrid);
     if (c->profile_el1_ticks) {
@@ -9799,12 +12227,20 @@ void mon_init(void) {
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];
     zap_why = KILL_RECLAIM;
+    if (!c->hybrid && !c->svm_flags)
+        c->svm_flags = SVM_F_GIF;
     c->irq_shadow_rip = ~0ULL;
+    if (svm_in_guest() && (c->svm_int_state & 1u)) {
+        c->irq_shadow_rip = entry;
+        c->svm_int_state &= ~1u;
+    }
     WSR(cntkctl_el1, 2); // EL0VCTEN: rdtsc in translated code reads the virtual counter
     u64 *desc_hole = (u64 *)PRIV(OFF_MON_DATA + (1ULL << 19));
     hole_entry_priv = desc_hole[0];
     hole_entry_ram = desc_hole[1];
-    View *v = view_find(cr3_key(c->cr3), view_mode());
+    svm_init_seg_cache();
+    svm_consume_tlb_ctl();
+    View *v = view_find(cr3_key(c->cr3), svm_ncr3_key(), view_mode());
     __atomic_store_n(&c->view, (u32)(v - views), __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(c->view);
     if (!me->rs_saved[c->view]) // built by another vCPU

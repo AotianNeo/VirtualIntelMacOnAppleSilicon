@@ -16,6 +16,30 @@ NS_INLINE BOOL VIMIsUEFIWindowsGuest(NSString *guest) {
     return [@[@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
 }
 
+/// Linux guests (generic or distro-specific identifiers).
+NS_INLINE BOOL VIMIsLinuxGuest(NSString *guest) {
+    return [@[@"linux",@"ubuntu",@"debian",@"fedora",@"arch"] containsObject:guest?:@""] ||
+        [guest hasPrefix:@"linux-"];
+}
+
+/// Whether the guest family supports nested hardware virtualization (AMD-V / SVM).
+///
+/// macOS guests are intentionally excluded: stock Apple Intel XNU hardcodes a
+/// `GenuineIntel` vendor check during early boot (`cpuid_set_info`) and panics
+/// with "Unsupported CPU" on `AuthenticAMD` unless patched (e.g., AMD Vanilla
+/// OpenCore patches). Furthermore, macOS 11+ VirtualBox uses Apple's
+/// `Hypervisor.framework` (Intel VT-x only), and only pre-11 macOS (<= 10.15)
+/// with a patched AMD XNU kernel + `VBoxDrv.kext` (`HMR0Svm.cpp`) could ever
+/// invoke SVM.
+///
+/// Windows XP IS included: Windows XP (both 32-bit and x64) natively supports
+/// AMD CPUs (Athlon 64 / Opteron) and legacy hypervisors (VirtualBox 4/5,
+/// VMware Workstation, Virtual PC 2007 SP1) that utilize AMD-V. Default
+/// remains OFF.
+NS_INLINE BOOL VIMGuestSupportsNestedVirtualization(NSString *guest) {
+    return VIMIsWindowsGuest(guest) || VIMIsLinuxGuest(guest);
+}
+
 /// Every guest the app can create, oldest first. One source of truth for the
 /// creation grid, the installer catalog and per-family policy below.
 NS_INLINE NSArray<NSString *> *VIMSupportedGuests(void) {
@@ -117,6 +141,31 @@ NS_INLINE NSString *VIMEmulatedCPUModel(NSString *guest,BOOL appleSilicon) {
     if(appleSilicon)model=[model stringByAppendingString:cryptex?
         @",tsc-frequency=1200000000":@",tsc-frequency=1200000000,vmware-cpuid-freq=off"];
     return model;
+}
+
+/// Emulated CPU model with optional nested hardware virtualization (AMD-V / SVM).
+/// When enabled on Apple Silicon for a supported guest, exposes an AMD Ryzen 9
+/// 5950X (Zen 3 Vermeer, AVX2 boundary) identity with SVM extensions and omits
+/// L0 `hv_*` enlightenments so Windows `hvloader.dll`/`hvax64.exe` does not
+/// mistake the VM for an unprivileged Hyper-V child partition or issue
+/// unhandled L0 `VMMCALL`s, letting Hyper-V, WSL2, VirtualBox, and Linux
+/// `kvm_amd` treat the vCPU as a clean bare-metal AMD-V processor.
+NS_INLINE NSString *VIMEmulatedCPUModelWithNestedVirtualization(NSString *guest,BOOL appleSilicon,BOOL nestedVirtualization) {
+    if(!nestedVirtualization||!appleSilicon||!VIMGuestSupportsNestedVirtualization(guest))
+        return VIMEmulatedCPUModel(guest,appleSilicon);
+    NSString *amdvSuffix=@",vendor=AuthenticAMD,family=25,model=33,stepping=0,model-id=AMD Ryzen 9 5950X 16-Core Processor,+svm,+npt,+nrip-save,+vmcb-clean,+flushbyasid,+decodeassists,+vgif,+svme-addr-chk";
+    if(VIMIsUEFIWindowsGuest(guest)||VIMIsLinuxGuest(guest)) {
+        return [@"Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,+x2apic,+invtsc,+fsgsbase,+umip" stringByAppendingString:amdvSuffix];
+    }
+    if([guest isEqual:@"win7"]) {
+        if([NSProcessInfo.processInfo.environment[@"VIM_WIN_NO_AVX"] isEqual:@"1"])
+            return [@"max,-avx,-xsave" stringByAppendingString:amdvSuffix];
+        return [@"Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,+x2apic,+invtsc" stringByAppendingString:amdvSuffix];
+    }
+    if([guest isEqual:@"winxp"]) {
+        return [@"Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,-x2apic,-pcid,-tsc-deadline" stringByAppendingString:amdvSuffix];
+    }
+    return [@"max,-avx,-xsave" stringByAppendingString:amdvSuffix];
 }
 
 /// Widest guest display, in pixels, that the guest's WindowServer survives on

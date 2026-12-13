@@ -218,6 +218,7 @@ static inline uint64_t engine_off_rstacks(uint32_t cpu) { return OFF_RSTACKS + (
 #define PI_DIRECT 8 // device memory mapped straight into the VM: shadows may point at it, and nothing else about RAM holds
 #define PI_NOTE 16 // pending DMA/TCG write notification in note_ring / overflow scan
 #define PI_HOT_SMC 32 // frame hit repeated cross-page SMC: stays writable (no PI_CODE), blocks verify guest bytes at entry
+#define PI_NPT 64 // frame is an active L1 Nested Page Table backing one or more SVM L2 shadow views
 
 // svc immediates from translated code and stubs. Translator requests come first, then x86 events and helpers.
 enum {
@@ -293,6 +294,10 @@ enum {
     SVC_MOV_DR_READ = 73, // x16 dr number (0..7), result in x16
     SVC_MOV_DR_WRITE = 74, // x16 dr number (0..7), x17 value
     SVC_AVX_MODE = 75, // x16: 0=set avx_active=0 (VZEROALL), 1=set avx_active=1 (256-bit VEX write), 2=XSETBV sync
+    SVC_PAUSE = 76, // SVM guest intercept check for PAUSE (F3 90)
+    SVC_PUSHF = 77, // x16 operand size (2/4/8), SVM guest intercept check for PUSHF
+    SVC_XSETBV = 78, // SVM guest intercept + CPL0/ECX validation for XSETBV
+    SVC_SVM = 79, // x16 sub (0=vmrun,1=vmmcall,2=vmload,3=vmsave,4=stgi,5=clgi,6=skinit,7=invlpga), x17 addr32, x22 next_rip
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -345,6 +350,7 @@ enum {
     STOP_GUEST_FAULT_NO_IDT, // user-mode shim: x86 exception with no IDT model. a[2] vector, a[3] error code, a[4] cr2
     STOP_SHADOW_FULL,
     STOP_FALLBACK, // hybrid only, a[2]: why, FB_*
+    STOP_SVM_VMEXIT, // hybrid SVM guest intercepted exit or NPF: details in EngineCtx.svm_exit_*
 };
 
 // Why a hybrid engine hands an instruction to the host although it could have decoded it. The state these belong to lives in QEMU's CPU.
@@ -360,6 +366,7 @@ enum {
     FB_VMPORT, // the VMware backdoor port: its device model reads and writes the CPU's registers, which only TCG's CPU can show it
     FB_X87, // an x87 operation with an exception unmasked or pending, a[3] its opcode: only TCG raises #MF
     FB_DR, // debug register write or mapping activating a watchpoint or mapped execution breakpoint
+    FB_SVM, // SVM instruction (VMRUN/VMLOAD/VMSAVE/SKINIT/INVLPGA/etc.) requiring QEMU svm_helper fallback
 };
 
 // What the kernel model just did, for a person reading the tally: delivery, iret, syscall, sysret, CR3 writes, oldest overwritten. Hybrid only.
@@ -585,7 +592,54 @@ typedef struct {
     // Architectural vulnerability immunity & speculation control MSRs (EL1 fast path, 0 TCG fallback). Append-only.
     uint64_t msr_arch_capabilities;
     uint64_t msr_spec_ctrl;
+    // Fast EL1 auxiliary MSRs (0 TCG fallback for kvm_amd / Linux hot paths). Append-only.
+    uint64_t msr_tsc_aux;       // MSR_TSC_AUX (0xC0000103)
+    uint64_t msr_debugctl;      // MSR_IA32_DEBUGCTLMSR (0x1D9)
+    // AMD-V (SVM) Nested Virtualization & Shadow-on-NPT state (Stage 2A/2B). Append-only.
+    uint64_t svm_vmcb_pa;       // env->vm_vmcb (L1 GPA of active VMCB)
+    uint64_t svm_hsave_pa;      // env->vm_hsave (L1 GPA of HSAVE area)
+    uint64_t svm_nested_cr3;    // env->nested_cr3 (L1 GPA of NPT root)
+    uint64_t svm_intercept;     // env->intercept (VMCB +0x00C general intercept mask)
+    uint64_t svm_iopm_base_pa;  // VMCB +0x040 (4 KiB aligned)
+    uint64_t svm_msrpm_base_pa; // VMCB +0x048 (4 KiB aligned)
+    uint64_t svm_tsc_offset;    // VMCB +0x050 (mirror for Stage 2B; Stage 2A uses EngineCtx.tsc_offset)
+    uint64_t svm_exit_code;     // OUT: SVM_EXIT_* code on STOP_SVM_VMEXIT
+    uint64_t svm_exit_info1;    // OUT: exit_info_1
+    uint64_t svm_exit_info2;    // OUT: exit_info_2
+    uint64_t svm_exit_next_rip; // OUT: next_rip for NRIPSAVE (0 if fault/not applicable)
+    uint32_t svm_intercept_cr_rw; // bits 0..15 cr_read, bits 16..31 cr_write
+    uint32_t svm_intercept_dr_rw; // bits 0..15 dr_read, bits 16..31 dr_write
+    uint32_t svm_intercept_excp;  // VMCB +0x008 exception intercept bitmask
+    uint32_t svm_int_ctl;         // env->int_ctl (V_TPR/V_IRQ/V_INTR_PRIO/V_IGN_TPR/V_INTR_MASKING/V_INTR_VECTOR)
+    uint32_t svm_int_state;       // VMCB +0x068 bit 0 = interrupt shadow
+    uint32_t svm_asid;            // VMCB +0x058 guest ASID
+    uint32_t svm_tlb_ctl;         // VMCB +0x05C TLB flush request (consumed & cleared by EL1 on entry)
+    uint32_t svm_flags;           // SVM_F_* bitmask
+    uint32_t svm_exit_valid;      // OUT: 1 when svm_exit_* populated for STOP_SVM_VMEXIT
+    uint32_t svm_pad;
+    uint64_t stat_svm_exits;      // EL1 SVM #VMEXIT counter
+    uint64_t stat_svm_npf;        // EL1 SVM NPF counter
+    uint64_t stat_svm_npt_zaps;   // PI_NPT write-triggered SVM view zap counter
+    // Stage 2B EL1 fast VMRUN / VMEXIT / CLGI / STGI / VMLOAD / VMSAVE / INVLPGA state. Append-only.
+    uint64_t msr_pat;             // Current architectural IA32_PAT (0x277), swapped with VMCB save.g_pat on NPT VMRUN/VMEXIT
+    uint64_t svm_host_pat;        // Saved L1 host IA32_PAT across NPT VMRUN/VMEXIT
+    uint64_t svm_host_tsc_offset; // Saved L1 host tsc_offset across EL1 fast VMRUN/VMEXIT
+    uint32_t svm_features;        // Copy of QEMU env->features[FEAT_SVM] (NRIPSAVE, DECODEASSIST, etc.)
+    uint32_t svm_el1_fast_enable; // 1 to enable EL1 fast VMRUN/VMEXIT/CLGI/STGI/VMLOAD/VMSAVE/INVLPGA
+    uint64_t stat_svm_fast_vmrun;
+    uint64_t stat_svm_fast_vmexit;
+    uint64_t stat_svm_fast_misc;
 } EngineCtx;
+
+// EngineCtx.svm_flags / EngineSvmState.flags bit definitions.
+#define SVM_F_IN_GUEST    (1U << 0) // HF_GUEST_MASK: executing L2 SVM guest
+#define SVM_F_NPT_EN      (1U << 1) // HF2_NPT_MASK: Nested Paging active
+#define SVM_F_GIF         (1U << 2) // HF2_GIF_MASK: Global Interrupt Flag (1 when interrupts unmasked)
+#define SVM_F_HIF         (1U << 3) // HF2_HIF_MASK: Host IF saved on VMRUN (for physical IRQ intercept)
+#define SVM_F_VINTR       (1U << 4) // HF2_VINTR_MASK: V_INTR_MASKING active
+#define SVM_F_VGIF        (1U << 5) // HF2_VGIF_MASK: Virtual GIF active
+#define SVM_F_HOST_PAE32  (1U << 6) // L1 host paging is 32-bit PAE (NPT walks 3-level PAE instead of 4-level)
+#define SVM_F_HOST_NXE    (1U << 7) // L1 host EFER.NXE is set (NPT enforces NX bit)
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
     uint64_t seq;

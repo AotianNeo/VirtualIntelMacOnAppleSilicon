@@ -49,6 +49,23 @@ static inline bool tcg_hv_active(X86CPU *cpu)
             cpu->hyperv_spinlock_attempts != HYPERV_SPINLOCK_NEVER_NOTIFY);
 }
 
+static inline bool cpu_has_spec_ctrl_msr(CPUX86State *env)
+{
+    return (env->features[FEAT_7_0_EDX] &
+            (CPUID_7_0_EDX_SPEC_CTRL | CPUID_7_0_EDX_STIBP |
+             CPUID_7_0_EDX_SPEC_CTRL_SSBD)) ||
+           (env->features[FEAT_8000_0008_EBX] &
+            (CPUID_8000_0008_EBX_IBRS | CPUID_8000_0008_EBX_STIBP |
+             CPUID_8000_0008_EBX_AMD_SSBD | CPUID_8000_0008_EBX_AMD_PSFD));
+}
+
+static inline bool cpu_has_pred_cmd_msr(CPUX86State *env)
+{
+    return (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_SPEC_CTRL) ||
+           (env->features[FEAT_8000_0008_EBX] & CPUID_8000_0008_EBX_IBPB) ||
+           (env->features[FEAT_8000_0021_EAX] & CPUID_8000_0021_EAX_SBPB);
+}
+
 void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
 {
     address_space_stb(&address_space_io, port, data,
@@ -216,10 +233,15 @@ void helper_wrmsr(CPUX86State *env)
                 update_mask |= MSR_EFER_NXE;
             }
             if (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_SVM) {
+                if ((val & MSR_EFER_SVME) &&
+                    (env->msr_vm_cr & MSR_VM_CR_SVMDIS)) {
+                    goto error;
+                }
                 update_mask |= MSR_EFER_SVME;
             }
-            if (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_FFXSR) {
-                update_mask |= MSR_EFER_FFXSR;
+            if (env->features[FEAT_8000_0021_EAX] &
+                CPUID_8000_0021_EAX_AUTO_IBRS) {
+                update_mask |= MSR_EFER_AUTOIBRS;
             }
             cpu_load_efer(env, (env->efer & ~update_mask) |
                           (val & update_mask));
@@ -243,6 +265,33 @@ void helper_wrmsr(CPUX86State *env)
             goto error;
         }
         env->vm_hsave = val;
+        break;
+    case MSR_VM_CR: {
+        const uint64_t vm_cr_valid = MSR_VM_CR_DPD | MSR_VM_CR_R_INIT |
+            MSR_VM_CR_DIS_A20M | MSR_VM_CR_LOCK | MSR_VM_CR_SVMDIS;
+        if (val & ~vm_cr_valid) {
+            goto error;
+        }
+        if (env->msr_vm_cr & MSR_VM_CR_LOCK) {
+            const uint64_t locked_bits = MSR_VM_CR_LOCK | MSR_VM_CR_SVMDIS;
+            env->msr_vm_cr = (env->msr_vm_cr & locked_bits) |
+                             (val & ~locked_bits);
+        } else {
+            env->msr_vm_cr = val;
+        }
+        break;
+    }
+    case MSR_F10H_DECFG:
+        env->msr_decfg = val;
+        break;
+    case MSR_K7_HWCR:
+        env->msr_hwcr = val;
+        break;
+    case MSR_AMD64_TSC_RATIO:
+        env->amd_tsc_scale_msr = val;
+        break;
+    case MSR_VIRT_SSBD:
+        env->virt_ssbd = val & 1ULL;
         break;
 #ifdef TARGET_X86_64
     case MSR_LSTAR:
@@ -325,15 +374,13 @@ void helper_wrmsr(CPUX86State *env)
         env->msr_ia32_misc_enable = val;
         break;
     case MSR_IA32_SPEC_CTRL:
-        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_SPEC_CTRL) ||
-            (val & ~0x407ULL)) {
+        if (!cpu_has_spec_ctrl_msr(env) || (val & ~0x487ULL)) {
             goto error;
         }
         env->spec_ctrl = val;
         break;
     case MSR_IA32_PRED_CMD:
-        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_SPEC_CTRL) ||
-            (val & ~1ULL)) {
+        if (!cpu_has_pred_cmd_msr(env) || (val & ~0x81ULL)) {
             goto error;
         }
         break;
@@ -506,6 +553,21 @@ void helper_rdmsr(CPUX86State *env)
     case MSR_VM_HSAVE_PA:
         val = env->vm_hsave;
         break;
+    case MSR_VM_CR:
+        val = env->msr_vm_cr;
+        break;
+    case MSR_F10H_DECFG:
+        val = env->msr_decfg;
+        break;
+    case MSR_K7_HWCR:
+        val = env->msr_hwcr;
+        break;
+    case MSR_AMD64_TSC_RATIO:
+        val = env->amd_tsc_scale_msr;
+        break;
+    case MSR_VIRT_SSBD:
+        val = env->virt_ssbd;
+        break;
     case MSR_IA32_MPERF:
         val = x86_host_freq_read_mperf(env_cpu(env)->cpu_index);
         break;
@@ -621,7 +683,7 @@ void helper_rdmsr(CPUX86State *env)
         val = env->msr_ia32_misc_enable;
         break;
     case MSR_IA32_SPEC_CTRL:
-        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_SPEC_CTRL)) {
+        if (!cpu_has_spec_ctrl_msr(env)) {
             raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
         }
         val = env->spec_ctrl;

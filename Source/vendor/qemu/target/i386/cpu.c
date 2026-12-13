@@ -970,11 +970,13 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
 #define TCG_EXT4_FEATURES 0
 
 #if defined CONFIG_USER_ONLY
-#define CPUID_SVM_KERNEL_FEATURES (CPUID_SVM_NRIPSAVE | CPUID_SVM_VNMI)
+#define CPUID_SVM_KERNEL_FEATURES CPUID_SVM_VNMI
 #else
 #define CPUID_SVM_KERNEL_FEATURES 0
 #endif
-#define TCG_SVM_FEATURES (CPUID_SVM_NPT | CPUID_SVM_VGIF | \
+#define TCG_SVM_FEATURES (CPUID_SVM_NPT | CPUID_SVM_NRIPSAVE | \
+          CPUID_SVM_VMCBCLEAN | CPUID_SVM_FLUSHASID | \
+          CPUID_SVM_DECODEASSIST | CPUID_SVM_VGIF | \
           CPUID_SVM_SVME_ADDR_CHK | CPUID_SVM_KERNEL_FEATURES)
 
 #define TCG_KVM_FEATURES 0
@@ -1028,23 +1030,24 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
 #define TCG_1E_1_EAX_FEATURES 0
 #define TCG_24_1_ECX_FEATURES 0
 
-#if defined CONFIG_USER_ONLY
 #define CPUID_8000_0008_EBX_KERNEL_FEATURES (CPUID_8000_0008_EBX_IBPB | \
           CPUID_8000_0008_EBX_IBRS | CPUID_8000_0008_EBX_STIBP | \
           CPUID_8000_0008_EBX_STIBP_ALWAYS_ON | CPUID_8000_0008_EBX_AMD_SSBD | \
-          CPUID_8000_0008_EBX_AMD_PSFD)
-#else
-#define CPUID_8000_0008_EBX_KERNEL_FEATURES 0
-#endif
+          CPUID_8000_0008_EBX_VIRT_SSBD | CPUID_8000_0008_EBX_AMD_NO_SSB | \
+          CPUID_8000_0008_EBX_AMD_PSFD | CPUID_8000_0008_EBX_BTC_NO)
 
 #define TCG_8000_0008_EBX  (CPUID_8000_0008_EBX_XSAVEERPTR | \
           CPUID_8000_0008_EBX_WBNOINVD | CPUID_8000_0008_EBX_KERNEL_FEATURES)
 
-#if defined CONFIG_USER_ONLY
-#define CPUID_8000_0021_EAX_KERNEL_FEATURES CPUID_8000_0021_EAX_AUTO_IBRS
-#else
-#define CPUID_8000_0021_EAX_KERNEL_FEATURES 0
-#endif
+#define CPUID_8000_0021_EAX_KERNEL_FEATURES ( \
+            CPUID_8000_0021_EAX_FS_GS_BASE_NS | \
+            CPUID_8000_0021_EAX_LFENCE_ALWAYS_SERIALIZING | \
+            CPUID_8000_0021_EAX_VERW_CLEAR | \
+            CPUID_8000_0021_EAX_AUTO_IBRS | \
+            CPUID_8000_0021_EAX_SBPB | \
+            CPUID_8000_0021_EAX_IBPB_BRTYPE | \
+            CPUID_8000_0021_EAX_SRSO_NO | \
+            CPUID_8000_0021_EAX_SRSO_USER_KERNEL_NO)
 
 #define TCG_8000_0021_EAX_FEATURES ( \
             CPUID_8000_0021_EAX_NO_NESTED_DATA_BP | \
@@ -1428,7 +1431,7 @@ FeatureWordInfo feature_word_info[FEATURE_WORDS] = {
             NULL, "stibp-always-on", NULL, NULL,
             NULL, NULL, NULL, NULL,
             "amd-ssbd", "virt-ssbd", "amd-no-ssb", NULL,
-            "amd-psfd", NULL, NULL, NULL,
+            "amd-psfd", "btc-no", NULL, NULL,
         },
         .cpuid = { .eax = 0x80000008, .reg = R_EBX, },
         .tcg_features = TCG_8000_0008_EBX,
@@ -1469,7 +1472,8 @@ FeatureWordInfo feature_word_info[FEATURE_WORDS] = {
             NULL, NULL, NULL, NULL,
         },
         .cpuid = { .eax = 0x80000021, .reg = R_ECX, },
-        .tcg_features = 0,
+        .tcg_features = CPUID_8000_0021_ECX_TSA_SQ_NO |
+                        CPUID_8000_0021_ECX_TSA_L1_NO,
         .unmigratable_flags = 0,
     },
     [FEAT_8000_0022_EAX] = {
@@ -9456,7 +9460,7 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
     case 0x8000000A:
         if (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_SVM) {
             *eax = 0x00000001; /* SVM Revision */
-            *ebx = 0x00000010; /* nr of ASIDs */
+            *ebx = 0x00000040; /* nr of ASIDs */
             *ecx = 0;
             *edx = env->features[FEAT_SVM]; /* optional features */
         } else {
@@ -9765,6 +9769,7 @@ static void x86_cpu_reset_hold(Object *obj, ResetType type)
     x86_cpu_set_sgxlepubkeyhash(env);
 
     env->amd_tsc_scale_msr =  MSR_AMD64_TSC_RATIO_DEFAULT;
+    env->msr_decfg = 0x2ULL; /* LFENCE always serializing */
 
 #endif
 }
@@ -10084,7 +10089,8 @@ void x86_cpu_expand_features(X86CPU *cpu, Error **errp)
         x86_cpu_adjust_level(cpu, &env->cpuid_min_xlevel, 0x8000001F);
     }
 
-    if (env->features[FEAT_8000_0021_EAX]) {
+    if (env->features[FEAT_8000_0021_EAX] ||
+        env->features[FEAT_8000_0021_ECX]) {
         x86_cpu_adjust_level(cpu, &env->cpuid_min_xlevel, 0x80000021);
     }
 
@@ -10405,7 +10411,55 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
             }
 
             const char *strict_mit = getenv("LC_HVDBT_STRICT_MITIGATIONS");
-            if (!strict_mit || strcmp(strict_mit, "1") != 0) {
+            if (IS_AMD_CPU(env)) {
+                env->features[FEAT_7_0_EDX] &= ~CPUID_7_0_EDX_ARCH_CAPABILITIES;
+                env->features[FEAT_ARCH_CAPABILITIES] = 0;
+
+                if (!strict_mit || strcmp(strict_mit, "1") != 0) {
+                    env->features[FEAT_8000_0008_EBX] |=
+                        CPUID_8000_0008_EBX_IBPB |
+                        CPUID_8000_0008_EBX_IBRS |
+                        CPUID_8000_0008_EBX_STIBP |
+                        CPUID_8000_0008_EBX_STIBP_ALWAYS_ON |
+                        CPUID_8000_0008_EBX_AMD_SSBD |
+                        CPUID_8000_0008_EBX_AMD_NO_SSB |
+                        CPUID_8000_0008_EBX_AMD_PSFD |
+                        CPUID_8000_0008_EBX_BTC_NO;
+                    env->features[FEAT_8000_0021_EAX] |=
+                        CPUID_8000_0021_EAX_NO_NESTED_DATA_BP |
+                        CPUID_8000_0021_EAX_FS_GS_BASE_NS |
+                        CPUID_8000_0021_EAX_LFENCE_ALWAYS_SERIALIZING |
+                        CPUID_8000_0021_EAX_NULL_SEL_CLR_BASE |
+                        CPUID_8000_0021_EAX_AUTO_IBRS |
+                        CPUID_8000_0021_EAX_SBPB |
+                        CPUID_8000_0021_EAX_IBPB_BRTYPE |
+                        CPUID_8000_0021_EAX_SRSO_NO |
+                        CPUID_8000_0021_EAX_SRSO_USER_KERNEL_NO;
+                    env->features[FEAT_8000_0021_ECX] |=
+                        CPUID_8000_0021_ECX_TSA_SQ_NO |
+                        CPUID_8000_0021_ECX_TSA_L1_NO;
+                    if (env->cpuid_xlevel < 0x80000021) {
+                        env->cpuid_xlevel = 0x80000021;
+                    }
+                }
+
+                const char *hvdbt_svm = getenv("LC_HVDBT_SVM");
+                if ((hvdbt_svm && strcmp(hvdbt_svm, "1") == 0) ||
+                    (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_SVM)) {
+                    env->features[FEAT_8000_0001_ECX] |= CPUID_EXT3_SVM;
+                    env->features[FEAT_SVM] |=
+                        CPUID_SVM_NPT |
+                        CPUID_SVM_NRIPSAVE |
+                        CPUID_SVM_VMCBCLEAN |
+                        CPUID_SVM_FLUSHASID |
+                        CPUID_SVM_DECODEASSIST |
+                        CPUID_SVM_VGIF |
+                        CPUID_SVM_SVME_ADDR_CHK;
+                    if (env->cpuid_xlevel < 0x8000000A) {
+                        env->cpuid_xlevel = 0x8000000A;
+                    }
+                }
+            } else if (!strict_mit || strcmp(strict_mit, "1") != 0) {
                 const uint64_t hvdbt_arch_cap_immunity =
                     (1ULL << 0)  | /* RDCL_NO (Meltdown / KPTI / KVA Shadow) */
                     (1ULL << 1)  | /* IBRS_ALL (eIBRS -> disables Retpoline) */

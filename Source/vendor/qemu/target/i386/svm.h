@@ -3,6 +3,8 @@
 
 #define TLB_CONTROL_DO_NOTHING 0
 #define TLB_CONTROL_FLUSH_ALL_ASID 1
+#define TLB_CONTROL_FLUSH_ASID 3
+#define TLB_CONTROL_FLUSH_ASID_LOCAL 7
 
 #define V_TPR_MASK 0x0f
 
@@ -32,12 +34,14 @@
 #define SVM_IOIO_REP_SHIFT 3
 #define SVM_IOIO_SIZE_SHIFT 4
 #define SVM_IOIO_ASIZE_SHIFT 7
+#define SVM_IOIO_SEG_SHIFT 10
 
 #define SVM_IOIO_TYPE_MASK 1
 #define SVM_IOIO_STR_MASK (1 << SVM_IOIO_STR_SHIFT)
 #define SVM_IOIO_REP_MASK (1 << SVM_IOIO_REP_SHIFT)
 #define SVM_IOIO_SIZE_MASK (7 << SVM_IOIO_SIZE_SHIFT)
 #define SVM_IOIO_ASIZE_MASK (7 << SVM_IOIO_ASIZE_SHIFT)
+#define SVM_IOIO_SEG_MASK (7 << SVM_IOIO_SEG_SHIFT)
 
 #define SVM_EVTINJ_VEC_MASK 0xff
 
@@ -178,8 +182,18 @@ struct QEMU_PACKED vmcb_control_area {
     uint32_t event_inj_err;
     uint64_t nested_cr3;
     uint64_t lbr_ctl;
-    uint8_t reserved_5[832];
+    uint32_t clean;
+    uint32_t reserved_clean;
+    uint64_t next_rip;
+    uint8_t insn_len;
+    uint8_t insn_bytes[15];
+    uint8_t reserved_5[800];
 };
+
+QEMU_BUILD_BUG_ON(offsetof(struct vmcb_control_area, clean) != 0x0c0);
+QEMU_BUILD_BUG_ON(offsetof(struct vmcb_control_area, next_rip) != 0x0c8);
+QEMU_BUILD_BUG_ON(offsetof(struct vmcb_control_area, insn_len) != 0x0d0);
+QEMU_BUILD_BUG_ON(sizeof(struct vmcb_control_area) != 0x400);
 
 struct QEMU_PACKED vmcb_seg {
     uint16_t selector;

@@ -268,6 +268,7 @@ STUB_HELPER(outw, TCGv_env env, TCGv_i32 port, TCGv_i32 val)
 STUB_HELPER(outl, TCGv_env env, TCGv_i32 port, TCGv_i32 val)
 STUB_HELPER(stgi, TCGv_env env)
 STUB_HELPER(svm_check_intercept, TCGv_env env, TCGv_i32 type)
+STUB_HELPER(svm_check_intercept_param, TCGv_env env, TCGv_i32 type, TCGv_i64 param)
 STUB_HELPER(vmload, TCGv_env env, TCGv_i32 aflag)
 STUB_HELPER(vmmcall, TCGv_env env)
 STUB_HELPER(vmrun, TCGv_env env, TCGv_i32 aflag, TCGv_i32 pc_ofs)
@@ -787,6 +788,14 @@ static bool gen_check_io(DisasContext *s, MemOp ot, TCGv_i32 port,
             svm_flags |= SVM_IOIO_REP_MASK;
         }
         svm_flags |= 1 << (SVM_IOIO_SIZE_SHIFT + ot);
+        if (s->aflag >= MO_16 && s->aflag <= MO_64) {
+            svm_flags |= 1 << (SVM_IOIO_ASIZE_SHIFT + s->aflag - MO_16);
+        }
+        if ((svm_flags & (SVM_IOIO_STR_MASK | SVM_IOIO_TYPE_MASK)) ==
+            SVM_IOIO_STR_MASK) {
+            int seg = (s->override >= 0) ? s->override : R_DS;
+            svm_flags |= (seg & 7) << SVM_IOIO_SEG_SHIFT;
+        }
         gen_helper_svm_check_io(tcg_env, port,
                                 tcg_constant_i32(svm_flags),
                                 cur_insn_len_i32(s));
@@ -1826,6 +1835,20 @@ static void gen_svm_check_intercept(DisasContext *s, uint32_t type)
         return;
     }
     gen_helper_svm_check_intercept(tcg_env, tcg_constant_i32(type));
+}
+
+static void gen_svm_check_intercept_param(DisasContext *s, uint32_t type,
+                                          TCGv param)
+{
+    TCGv_i64 t64;
+
+    /* no SVM activated; fast case */
+    if (likely(!GUEST(s))) {
+        return;
+    }
+    t64 = tcg_temp_new_i64();
+    tcg_gen_extu_tl_i64(t64, param);
+    gen_helper_svm_check_intercept_param(tcg_env, tcg_constant_i32(type), t64);
 }
 
 static inline void gen_stack_update(DisasContext *s, int addend)
@@ -3086,13 +3109,18 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             break;
 
         case 0xd9: /* VMMCALL */
-            if (!SVME(s)) {
+#ifdef CONFIG_USER_ONLY
+            goto illegal_op;
+#else
+            if (!GUEST(s) && !SVME(s) &&
+                !(s->cpuid_ext3_features & CPUID_EXT3_SVM)) {
                 goto illegal_op;
             }
             gen_update_cc_op(s);
             gen_update_eip_cur(s);
             gen_helper_vmmcall(tcg_env);
             break;
+#endif
 
         case 0xda: /* VMLOAD */
             if (!SVME(s) || !PE(s)) {
@@ -3104,6 +3132,7 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             gen_update_cc_op(s);
             gen_update_eip_cur(s);
             gen_helper_vmload(tcg_env, tcg_constant_i32(s->aflag - 1));
+            s->base.is_jmp = DISAS_EOB_NEXT;
             break;
 
         case 0xdb: /* VMSAVE */
@@ -3159,12 +3188,12 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             if (!check_cpl0(s)) {
                 break;
             }
-            gen_svm_check_intercept(s, SVM_EXIT_INVLPGA);
             if (s->aflag == MO_64) {
                 tcg_gen_mov_tl(s->A0, cpu_regs[R_EAX]);
             } else {
                 tcg_gen_ext32u_tl(s->A0, cpu_regs[R_EAX]);
             }
+            gen_svm_check_intercept_param(s, SVM_EXIT_INVLPGA, s->A0);
             gen_helper_flush_page(tcg_env, s->A0);
             s->base.is_jmp = DISAS_EOB_NEXT;
             break;
@@ -3260,8 +3289,8 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             if (!check_cpl0(s)) {
                 break;
             }
-            gen_svm_check_intercept(s, SVM_EXIT_INVLPG);
             gen_lea_modrm(s, decode);
+            gen_svm_check_intercept_param(s, SVM_EXIT_INVLPG, s->A0);
             gen_helper_flush_page(tcg_env, s->A0);
             s->base.is_jmp = DISAS_EOB_NEXT;
             break;
@@ -3288,7 +3317,7 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             gen_update_cc_op(s);
             gen_update_eip_cur(s);
             translator_io_start(&s->base);
-            gen_helper_rdtsc(tcg_env);
+            gen_helper_rdtscp(tcg_env);
             gen_helper_rdpid(s->T0, tcg_env);
             gen_op_mov_reg_v(s, dflag, R_ECX, s->T0);
             break;
@@ -3691,6 +3720,8 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
      * Instruction decoding completed (possibly with #GP if the
      * 15-byte boundary was exceeded).
      */
+    tcg_set_insn_start_param(dc->base.insn_start, 2,
+                             (uint32_t)(dc->pc - dc->base.pc_next));
     dc->base.pc_next = dc->pc;
     if (dc->base.is_jmp == DISAS_NEXT) {
         if (dc->flags & (HF_TF_MASK | HF_INHIBIT_IRQ_MASK)) {

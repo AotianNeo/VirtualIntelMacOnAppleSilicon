@@ -417,10 +417,22 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         backend.enabled=YES;
         backend.toolTip=!appleSilicon?nil:VIMLocalized(@"vimmachinesettings.uses-emulation-for-unsupported-code-changes-apply-after-restart", @"Uses emulation for unsupported code. Changes apply after restart.");
         [backend.widthAnchor constraintEqualToConstant:MAX(170,backend.intrinsicContentSize.width)].active=YES;
-        NSGridView *grid=[NSGridView gridViewWithViews:@[
-            @[[NSTextField labelWithString:VIMLocalized(@"settings.processors", @"Processors:")],cpu],@[[NSTextField labelWithString:VIMLocalized(@"settings.memory", @"Memory:")],memoryColumn],
+        BOOL supportsNested=VIMGuestSupportsNestedVirtualization(self.machine.guest);
+        NSMutableArray *rows=[NSMutableArray arrayWithArray:@[
+            @[[NSTextField labelWithString:VIMLocalized(@"settings.processors", @"Processors:")],cpu],
+            @[[NSTextField labelWithString:VIMLocalized(@"settings.memory", @"Memory:")],memoryColumn],
             @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.cpu-backend", @"CPU Backend:")],backend]]];
-        grid.columnSpacing=12;grid.rowSpacing=22;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;[grid rowAtIndex:1].yPlacement=NSGridCellPlacementTop;
+        if(supportsNested) {
+            NSButton *nested=[NSButton checkboxWithTitle:VIMLocalized(@"settings.cpu.hardware-virtualization-amdv", @"Hardware Virtualization (AMD-V)")
+                target:self action:@selector(nestedVirtualizationChanged:)];
+            nested.identifier=@"NestedVirtualization";
+            nested.state=[c[@"NestedVirtualization"] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
+            nested.toolTip=VIMLocalized(@"settings.cpu.hardware-virtualization-amdv-tooltip", @"Exposes AMD-V (SVM) to the guest for nested hypervisors such as KVM, WSL2, or Hyper-V. Changes take effect after restart.");
+            self.fields[@"NestedVirtualization"]=nested;
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.cpu.virtualization", @"Virtualization:")],nested]];
+        }
+        NSGridView *grid=[NSGridView gridViewWithViews:rows];
+        grid.columnSpacing=12;grid.rowSpacing=supportsNested?18:22;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;[grid rowAtIndex:1].yPlacement=NSGridCellPlacementTop;
         NSMutableArray *views=[NSMutableArray arrayWithObject:grid];
         NSTextField *credit=nil;
         if(appleSilicon&&!VIMCPUUsesEmulation(c,appleSilicon)) {
@@ -1277,6 +1289,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     (void)sender;
 #endif
 }
+- (void)nestedVirtualizationChanged:(NSButton *)sender {
+    if([self commitSettings:@{@"NestedVirtualization":@(sender.state==NSControlStateValueOn)}])[self render];
+    else sender.state=[self.machine.editableConfiguration[@"NestedVirtualization"] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
+}
 - (void)inputPreferenceChanged:(NSPopUpButton *)sender {
     NSArray *values=[sender.identifier isEqual:@"MouseRegionAccommodation"]?@[@"automatic",@"on",@"off"]:@[@"control-option",@"command-option"];
     if([self commitSettings:@{sender.identifier:values[sender.indexOfSelectedItem]}])
@@ -1310,7 +1326,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL retina=!isXP&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
     NSUInteger defaultCores=MIN((NSUInteger)(isXP?6:4),NSProcessInfo.processInfo.processorCount);
     NSNumber *defaultMemory=isXP?@3072:@4096;
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"}));
+    NSDictionary *cpuDefaults=VIMGuestSupportsNestedVirtualization(self.machine.guest)?
+        @{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory,@"NestedVirtualization":@NO}:
+        @{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory};
+    NSDictionary *settings=self.hardwareIndex==0?cpuDefaults:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"}));
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1)[VIMSession displayScalingPreferencesChangedForMachine:self.machine];
         if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];

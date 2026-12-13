@@ -891,9 +891,12 @@ static bool ext_is_supported(const ZydisDecodedInstruction *zi, const ZydisDecod
     if (is_lanewise_vex(zi->mnemonic))
         return true;
     switch (zi->mnemonic) {
-        // Stage 3: XGETBV (XSETBV runs on TCG fallback once at boot so QEMU env->xcr0 stays in sync)
+        // Stage 3: XGETBV (outside SVM, XSETBV runs on TCG fallback once at boot so QEMU env->xcr0 stays in sync;
+        // inside an SVM L2 guest, XSETBV emits SVC_XSETBV so EL1 enforces SVM_EXIT_XSETBV / CPL0 / ECX).
         case ZYDIS_MNEMONIC_XGETBV:
             return true;
+        case ZYDIS_MNEMONIC_XSETBV:
+            return tr_in_svm_guest();
 
         // Stage 4a: BMI1
         case ZYDIS_MNEMONIC_ANDN:
@@ -4154,6 +4157,11 @@ void emit_ext(const Insn *in, int live) {
             return;
         }
         case ZYDIS_MNEMONIC_XSETBV: {
+            if (tr_in_svm_guest()) {
+                ext_ymm_cache_flush_and_drop();
+                svc(SVC_XSETBV);
+                return;
+            }
             mov_reg(0, S0, 0);
             bfi(1, S0, 2, 32, 32);
             STRx_U12(S0, CTX, (u32)offsetof(EngineCtx, xcr0));

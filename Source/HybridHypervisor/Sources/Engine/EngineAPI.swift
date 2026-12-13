@@ -151,6 +151,7 @@ public func engine_run(_ h: OpaquePointer) -> UInt32 {
         case .halted: return ENGINE_RUN_HALTED.rawValue
         case .boundary: return ENGINE_RUN_BOUNDARY.rawValue
         case .fallback: return ENGINE_RUN_FALLBACK.rawValue
+        case .svmVmexit: return ENGINE_RUN_SVM_VMEXIT.rawValue
         }
     } catch {
         free(box.error)
@@ -253,6 +254,88 @@ public func engine_set_spec_msrs(_ h: OpaquePointer, _ archCapabilities: UInt64,
 @_cdecl("engine_get_spec_ctrl")
 public func engine_get_spec_ctrl(_ h: OpaquePointer) -> UInt64 {
     return handle(h).engine.ctx.pointee.msr_spec_ctrl
+}
+
+@_cdecl("engine_set_aux_msrs")
+public func engine_set_aux_msrs(_ h: OpaquePointer, _ tscAux: UInt64, _ debugctl: UInt64) {
+    let c = handle(h).engine.ctx
+    c.pointee.msr_tsc_aux = tscAux
+    c.pointee.msr_debugctl = debugctl
+}
+
+@_cdecl("engine_get_aux_msrs")
+public func engine_get_aux_msrs(
+    _ h: OpaquePointer,
+    _ tscAuxOut: UnsafeMutablePointer<UInt64>?,
+    _ debugctlOut: UnsafeMutablePointer<UInt64>?
+) {
+    let c = handle(h).engine.ctx
+    tscAuxOut?.pointee = c.pointee.msr_tsc_aux
+    debugctlOut?.pointee = c.pointee.msr_debugctl
+}
+
+@_cdecl("engine_set_svm_state")
+public func engine_set_svm_state(_ h: OpaquePointer, _ state: UnsafePointer<EngineSvmState>) {
+    let c = handle(h).engine.ctx
+    let s = state.pointee
+    c.pointee.svm_vmcb_pa = s.vmcb_pa
+    c.pointee.svm_hsave_pa = s.hsave_pa
+    c.pointee.svm_nested_cr3 = s.nested_cr3
+    c.pointee.svm_intercept = s.intercept
+    c.pointee.svm_iopm_base_pa = s.iopm_base_pa
+    c.pointee.svm_msrpm_base_pa = s.msrpm_base_pa
+    c.pointee.svm_tsc_offset = s.tsc_offset
+    c.pointee.svm_intercept_cr_rw = s.intercept_cr_rw
+    c.pointee.svm_intercept_dr_rw = s.intercept_dr_rw
+    c.pointee.svm_intercept_excp = s.intercept_excp
+    c.pointee.svm_int_ctl = s.int_ctl
+    c.pointee.svm_int_state = s.int_state
+    c.pointee.svm_asid = s.asid
+    c.pointee.svm_tlb_ctl = s.tlb_ctl
+    c.pointee.svm_flags = s.flags
+    c.pointee.msr_pat = s.pat
+    c.pointee.svm_host_pat = s.host_pat
+    c.pointee.svm_features = s.svm_features
+    c.pointee.svm_el1_fast_enable = s.el1_fast_enable
+    c.pointee.svm_host_tsc_offset = (s.flags & UInt32(SVM_F_IN_GUEST)) != 0
+        ? (c.pointee.tsc_offset &- s.tsc_offset)
+        : c.pointee.tsc_offset
+    c.pointee.svm_exit_valid = 0
+    c.pointee.svm_exit_code = 0
+    c.pointee.svm_exit_info1 = 0
+    c.pointee.svm_exit_info2 = 0
+    c.pointee.svm_exit_next_rip = 0
+}
+
+@_cdecl("engine_get_svm_state")
+public func engine_get_svm_state(_ h: OpaquePointer, _ out: UnsafeMutablePointer<EngineSvmState>) {
+    let c = handle(h).engine.ctx
+    var s = EngineSvmState()
+    s.vmcb_pa = c.pointee.svm_vmcb_pa
+    s.hsave_pa = c.pointee.svm_hsave_pa
+    s.nested_cr3 = c.pointee.svm_nested_cr3
+    s.intercept = c.pointee.svm_intercept
+    s.iopm_base_pa = c.pointee.svm_iopm_base_pa
+    s.msrpm_base_pa = c.pointee.svm_msrpm_base_pa
+    s.tsc_offset = c.pointee.svm_tsc_offset
+    s.intercept_cr_rw = c.pointee.svm_intercept_cr_rw
+    s.intercept_dr_rw = c.pointee.svm_intercept_dr_rw
+    s.intercept_excp = c.pointee.svm_intercept_excp
+    s.int_ctl = c.pointee.svm_int_ctl
+    s.int_state = c.pointee.svm_int_state
+    s.asid = c.pointee.svm_asid
+    s.tlb_ctl = c.pointee.svm_tlb_ctl
+    s.flags = c.pointee.svm_flags
+    s.exit_valid = c.pointee.svm_exit_valid
+    s.exit_code = c.pointee.svm_exit_code
+    s.exit_info1 = c.pointee.svm_exit_info1
+    s.exit_info2 = c.pointee.svm_exit_info2
+    s.exit_next_rip = c.pointee.svm_exit_next_rip
+    s.pat = c.pointee.msr_pat
+    s.host_pat = c.pointee.svm_host_pat
+    s.svm_features = c.pointee.svm_features
+    s.el1_fast_enable = c.pointee.svm_el1_fast_enable
+    out.pointee = s
 }
 
 @_cdecl("engine_hpet_fast_ptrs")

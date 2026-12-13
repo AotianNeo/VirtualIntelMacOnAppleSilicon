@@ -16838,6 +16838,57 @@
         }
       }
     },
+    "settings.cpu.hardware-virtualization-amdv": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hardware Virtualization (AMD-V)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "硬件虚拟化（AMD-V）"
+          }
+        }
+      }
+    },
+    "settings.cpu.hardware-virtualization-amdv-tooltip": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exposes AMD-V (SVM) to the guest for nested hypervisors such as KVM, WSL2, or Hyper-V. Changes take effect after restart."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "向客户机公开AMD-V（SVM）以支持KVM、WSL2或Hyper-V等嵌套虚拟化程序。更改将在重新启动后生效。"
+          }
+        }
+      }
+    },
+    "settings.cpu.virtualization": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Virtualization:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "虚拟化："
+          }
+        }
+      }
+    },
     "settings.description": {
       "comment": "VIMMachineSettings.m: Description:",
       "extractionState": "manual",
@@ -22259,6 +22310,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法为此Mac预留本地连接端口。"
+          }
+        }
+      }
+    },
+    "vimmachine.nested-virtualization-is-not-supported-for-this-guest": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hardware virtualization (AMD-V) is only available for Windows and Linux virtual machines."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "硬件虚拟化（AMD-V）仅适用于Windows和Linux虚拟机。"
           }
         }
       }

@@ -2512,7 +2512,7 @@ static void emit_popf(const Insn *in) {
     int sz = in->sz;
     Addr a = {.base = 4};
     ldst(1, sz, S0, a);
-    if (sz == 2 || tr_single_step || (tr_cpl != 0 && tr_cpl != 3)) {
+    if (sz == 2 || tr_single_step || tr_in_svm_guest() || (tr_cpl != 0 && tr_cpl != 3)) {
         add_imm(!tr_compat, 0, 0, S1, 4, (u32)sz);
         movimm(S2, (u64)sz);
         svc(SVC_POPF);
@@ -2776,8 +2776,12 @@ void emit_int(const Insn *in, int live) {
     int sz = in->sz;
     switch (in->op) {
         case OP_NOP:
-            if (in->sub == 1)
-                E(0xD503203Fu); // yield (for x86 F3 90 PAUSE)
+            if (in->sub == 1) {
+                if (tr_in_svm_guest())
+                    svc(SVC_PAUSE);
+                else
+                    E(0xD503203Fu); // yield (for x86 F3 90 PAUSE)
+            }
             break;
         case OP_ALU:
             emit_alu(in, live);
@@ -2827,6 +2831,11 @@ void emit_int(const Insn *in, int live) {
             emit_pusha(in);
             break;
         case OP_PUSHF:
+            if (tr_in_svm_guest()) {
+                movimm(S0, (u64)sz);
+                svc(SVC_PUSHF);
+                break;
+            }
             tr_aot_note_stub(tr_cc, AOT_STUB_PUSHF, true);
             bl_abs(STUB(tr_stub_pushf));
             if (sz == 8)
