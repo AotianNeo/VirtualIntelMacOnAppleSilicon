@@ -634,13 +634,7 @@ public final class Tally: @unchecked Sendable {
             ("hugepage 2M block fills", c.stat_hp_2m_fills),
             ("hugepage 2M block splits", c.stat_hp_2m_splits),
             ("hugepage 64K cont fills", c.stat_hp_64k_fills),
-            ("hugepage 64K cont breaks", c.stat_hp_64k_breaks),
-            ("svm fast vmrun (EL1)", c.stat_svm_fast_vmrun),
-            ("svm fast vmexit (EL1)", c.stat_svm_fast_vmexit),
-            ("svm fast misc (CLGI/VMLOAD/...)", c.stat_svm_fast_misc),
-            ("svm qemu vmexit", c.stat_svm_exits),
-            ("svm npf", c.stat_svm_npf),
-            ("svm npt view zaps", c.stat_svm_npt_zaps)
+            ("hugepage 64K cont breaks", c.stat_hp_64k_breaks)
         ]
         for (name, value) in counters {
             o += name.padding(toLength: 34, withPad: " ", startingAt: 0) + perSecond(value) + "\n"

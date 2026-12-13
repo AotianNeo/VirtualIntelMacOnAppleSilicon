@@ -63,7 +63,6 @@ public enum RunOutcome: Equatable, Sendable {
     case halted(rax: UInt64)
     case exited(code: Int32)
     case fallback(rip: UInt64)
-    case svmVmexit(rip: UInt64)
 }
 
 /// Who is in the code cache. Resetting it needs them all out, each at an x86 boundary or out of the engine, and none back in until it is done.
@@ -576,8 +575,6 @@ public final class Engine {
         ctx.pointee.xcr0 = 1
         ctx.pointee.dr.6 = 0xFFFF_0FF0
         ctx.pointee.dr.7 = 0x400
-        ctx.pointee.msr_pat = 0x0007_0406_0007_0406
-        ctx.pointee.svm_flags = UInt32(SVM_F_GIF)
     }
 
     // ---- Hyper-V Enlightenments shared block at OFF_MON_DATA + 0x81000 ----
@@ -667,33 +664,6 @@ public final class Engine {
         translatorWaitTicks &+= mach_absolute_time() &- start
     }
 
-    /// Whether a physical host/APIC interrupt can wake EL0 into mon_irq (for direct delivery or SVM_EXIT_INTR).
-    private func physIrqOpen(_ c: EngineCtx) -> Bool {
-        let sf = c.svm_flags
-        if (sf & UInt32(SVM_F_GIF)) == 0 { return false }
-        if (sf & UInt32(SVM_F_IN_GUEST)) != 0 {
-            if (sf & UInt32(SVM_F_VINTR)) != 0 {
-                return (sf & UInt32(SVM_F_HIF)) != 0
-            }
-            if (sf & UInt32(SVM_F_HIF)) != 0 && (c.svm_intercept & 1) != 0 {
-                return true
-            }
-        }
-        return (c.rflags_sys & 0x200) != 0
-    }
-
-    /// Whether Hybrid mode may acknowledge a QEMU physical interrupt directly into the active guest.
-    private func canAckHostIrq(_ c: EngineCtx) -> Bool {
-        let sf = c.svm_flags
-        if (sf & UInt32(SVM_F_GIF)) == 0 { return false }
-        if (sf & UInt32(SVM_F_IN_GUEST)) != 0 {
-            return (sf & UInt32(SVM_F_VINTR)) == 0
-                && (c.rflags_sys & 0x200) != 0
-                && (c.svm_intercept & 1) == 0
-        }
-        return (c.rflags_sys & 0x200) != 0
-    }
-
     private func runLoop() throws -> RunOutcome {
         let counted = severalVCPUs
         if counted { gate.enter() }
@@ -762,7 +732,7 @@ public final class Engine {
                                          cpu: cpuIndex, el: el, cpl: UInt16(truncatingIfNeeded: ctx.pointee.cpl))
                     tr_profile_record_sample(&s)
                     let fc = firstContext.pointee
-                    let ifOpen = physIrqOpen(ctx.pointee)
+                    let ifOpen = (ctx.pointee.rflags_sys & 0x200) != 0
                     let hasHostIrq = options.hybrid && (machine?.hasInterruptWaiting() ?? false) && ifOpen
                     let otherWork = hasHostIrq || ctx.pointee.stop_requested != 0 || ctx.pointee.direct_flush != 0
                         || (ctx.pointee.irq_pending != 0 && ifOpen)
@@ -800,7 +770,7 @@ public final class Engine {
                     let hasFastIpi = engine_ctx_has_fast_ipi(ctx)
                     let line = machine?.hasInterruptWaiting() ?? false
                     engine_ctx_set_irq_line(ctx, line)
-                    let ifOpen = physIrqOpen(ctx.pointee)
+                    let ifOpen = (ctx.pointee.rflags_sys & 0x200) != 0
                     let fc = firstContext.pointee
                     if ((line || hasFastIpi) && ifOpen) || ctx.pointee.stop_requested != 0 || ctx.pointee.direct_flush != 0 ||
                         (ctx.pointee.irq_pending != 0 && ifOpen) ||
@@ -854,11 +824,6 @@ public final class Engine {
             + "admitted \(t.compile_inputs_admitted) exact \(t.compile_inputs_exact) evictions \(t.compile_inputs_evictions)"
         line += "\npage REP: enabled \(t.page_rep_enabled) (global configuration; repeated), "
             + "this vCPU committed prefixes \(ctx.pointee.stat_rep_page_prefixes) bytes \(ctx.pointee.stat_rep_page_bytes)"
-        let c = ctx
-        if (c.pointee.stat_svm_fast_vmrun | c.pointee.stat_svm_fast_vmexit | c.pointee.stat_svm_fast_misc
-            | c.pointee.stat_svm_exits | c.pointee.stat_svm_npf | c.pointee.stat_svm_npt_zaps) != 0 {
-            line += "\nsvm: fast_vmrun=\(c.pointee.stat_svm_fast_vmrun) fast_vmexit=\(c.pointee.stat_svm_fast_vmexit) fast_misc=\(c.pointee.stat_svm_fast_misc) q_exits=\(c.pointee.stat_svm_exits) npf=\(c.pointee.stat_svm_npf) npt_zaps=\(c.pointee.stat_svm_npt_zaps)"
-        }
         return line
     }
 
@@ -906,17 +871,6 @@ public final class Engine {
             if (c.pointee.cr4 & (1 << 5)) != 0 { walkMode |= UInt32(TR_WALK_PAE) }
             if (c.pointee.cr4 & (1 << 4)) != 0 { walkMode |= UInt32(TR_WALK_PSE) }
             if (c.pointee.efer & (1 << 11)) != 0 { walkMode |= UInt32(TR_WALK_NXE) }
-            let inSvmGuest = (c.pointee.svm_flags & UInt32(SVM_F_IN_GUEST)) != 0
-            if inSvmGuest {
-                walkMode |= UInt32(TR_WALK_SVM_GUEST)
-                if (c.pointee.svm_flags & UInt32(SVM_F_NPT_EN)) != 0 { walkMode |= UInt32(TR_WALK_NPT) }
-                if (c.pointee.cr0 & (1 << 31)) == 0 { walkMode |= UInt32(TR_WALK_UNPAGED) }
-                if (c.pointee.svm_flags & UInt32(SVM_F_HOST_PAE32)) != 0 { walkMode |= UInt32(TR_WALK_HOST_PAE32) }
-                if (c.pointee.svm_flags & UInt32(SVM_F_HOST_NXE)) != 0 { walkMode |= UInt32(TR_WALK_HOST_NXE) }
-                tr_set_svm_ncr3(c.pointee.svm_nested_cr3)
-            } else {
-                tr_set_svm_ncr3(0)
-            }
             tr_set_walk_mode(walkMode)
             let coldBefore = tally != nil ? tr_stats().blocks : 0
             var result = TrResult()
@@ -1009,7 +963,7 @@ public final class Engine {
                     break
                 }
             }
-            if let tally, !inSvmGuest, c.pointee.cpl == 3, (c.pointee.efer & (1 << 10)) != 0, tr_stats().blocks != coldBefore { tally.coldUserBlock(rip: rip, cr3: cr3) }
+            if let tally, c.pointee.cpl == 3, (c.pointee.efer & (1 << 10)) != 0, tr_stats().blocks != coldBefore { tally.coldUserBlock(rip: rip, cr3: cr3) }
             if result.fetch_fault_va != 0 {
                 c.pointee.req_r.1 = result.fetch_fault_va + 1
                 if needPost { lockHeld = false; translatorLock.unlock(); tr_translate_post() }
@@ -1151,7 +1105,7 @@ public final class Engine {
                         tally?.boundary(rip: boundaryRIP, cpl: c.pointee.cpl, cr3: c.pointee.cr3)
                         return .boundary(rip: boundaryRIP)
                     }
-                    if line && c.pointee.irq_pending == 0 && canAckHostIrq(c.pointee) {
+                    if line && c.pointee.irq_pending == 0 && (c.pointee.rflags_sys & 0x200) != 0 {
                         if let vector = machine.acknowledgeInterrupt() {
                             c.pointee.req_r.0 = UInt64(vector)
                         }
@@ -1263,16 +1217,6 @@ public final class Engine {
                 }
             }
         case Int(HC_FALLBACK):
-            if c.pointee.req_a.0 == UInt64(STOP_SVM_VMEXIT) {
-                boundaryRIP = c.pointee.req_a.1
-                fallbackCount += 1
-                if let tally {
-                    tally.fallback(
-                        reason: "svm_vmexit", rip: boundaryRIP, bytes: "",
-                        detail: c.pointee.req_a.2)
-                }
-                return .svmVmexit(rip: boundaryRIP)
-            }
             boundaryRIP = c.pointee.req_a.1
             fallbackCount += 1
             if let tally {
@@ -1297,22 +1241,16 @@ public final class Engine {
                     engine_ctx_set_irq_line(c, false)
                     let line = machine?.hasInterruptWaiting() ?? false
                     if line { engine_ctx_set_irq_line(c, true) }
-                    if line && c.pointee.irq_pending == 0 && canAckHostIrq(c.pointee) {
+                    if line && c.pointee.irq_pending == 0 && c.pointee.rflags_sys & 0x200 != 0 {
                         if let vector = machine?.acknowledgeInterrupt() { c.pointee.req_r.0 = UInt64(vector) }
                         engine_ctx_set_irq_line(c, false)
                         if machine?.hasInterruptWaiting() ?? false { engine_ctx_set_irq_line(c, true) }
                     }
                 }
+            } else if let vector = machine?.acknowledgeInterrupt() {
+                c.pointee.req_r.0 = UInt64(vector)
             } else {
-                let sf = c.pointee.svm_flags
-                let allowAck = (sf & UInt32(SVM_F_GIF)) != 0
-                    && ((sf & UInt32(SVM_F_IN_GUEST)) == 0
-                        || ((sf & UInt32(SVM_F_VINTR)) == 0 && (c.pointee.svm_intercept & 1) == 0))
-                if allowAck, let vector = machine?.acknowledgeInterrupt() {
-                    c.pointee.req_r.0 = UInt64(vector)
-                } else {
-                    c.pointee.req_r.0 = ~0
-                }
+                c.pointee.req_r.0 = ~0
             }
         case Int(HC_STOP):
             return try stopReport()
@@ -1329,8 +1267,6 @@ public final class Engine {
     private func fallbackReason() -> String {
         let a = ctx.pointee.req_a
         switch Int(a.0) {
-        case Int(STOP_SVM_VMEXIT):
-            return "svm_vmexit \(hex(a.2))"
         case Int(STOP_UNTRANSLATED):
             return String(cString: tr_stop_reason(UInt32(truncatingIfNeeded: a.2)))
         case Int(STOP_UNSUPPORTED):
@@ -1354,7 +1290,6 @@ public final class Engine {
             case Int(FB_CLTS): return "clts, on TCG by request"
             case Int(FB_VMPORT): return "vmport: its model uses the CPU's registers"
             case Int(FB_DR): return "debug registers: active breakpoint or watchpoint"
-            case Int(FB_SVM): return "svm_el1_fb"
             default: return "fallback \(a.2)"
             }
         }
@@ -1366,9 +1301,6 @@ public final class Engine {
         switch Int(a.0) {
         case Int(STOP_GUEST_HALT):
             return .halted(rax: a.2)
-        case Int(STOP_SVM_VMEXIT):
-            boundaryRIP = rip
-            return .svmVmexit(rip: rip)
         case Int(STOP_UNTRANSLATED):
             let why = String(cString: tr_stop_reason(UInt32(truncatingIfNeeded: a.2)))
             throw EngineError.stop("\(why) at x86 rip \(hex(rip)): \(bytes(at: rip))")
@@ -1434,7 +1366,6 @@ public final class Engine {
 
     /// Guest bytes at a VA for error messages, through the current CR3.
     public func bytes(at va: UInt64, count: Int = 12, cr3: UInt64? = nil) -> String {
-        if (ctx.pointee.svm_flags & UInt32(SVM_F_IN_GUEST)) != 0 { return "" }
         var out: [String] = []
         let cr3 = cr3 ?? ctx.pointee.cr3  // once: from another thread it changes mid-read, and a user page's bytes stop at the first switch
         for i in 0..<count {
@@ -1469,8 +1400,6 @@ public final class Engine {
         for engine in gate.engines {
             engine.ctx.pointee.tr_flushed = 1
             engine.ctx.pointee.direct_flush = 1 // the next run drops its shadows too
-            engine.ctx.pointee.svm_flags = UInt32(SVM_F_GIF)
-            engine.ctx.pointee.svm_exit_valid = 0
         }
         gate.condition.unlock()
         translatorLock.unlock()
@@ -1522,7 +1451,6 @@ public final class Engine {
 
     /// Software walk with no permission checks.
     public func translate(_ va: UInt64, cr3: UInt64? = nil) -> UInt64? {
-        if (ctx.pointee.svm_flags & UInt32(SVM_F_IN_GUEST)) != 0 { return nil }
         let curCR3 = cr3 ?? ctx.pointee.cr3
         let legacy32 = (ctx.pointee.efer & (1 << 10)) == 0
         if !legacy32 {
@@ -1647,7 +1575,6 @@ public final class Engine {
         let c = ctx.pointee
         return tr_stats().blocks &+ fallbackCount &+ portCount &+ c.stat_fills &+ c.stat_dirty &+ c.stat_smc &+ c.stat_pf_delivered
             &+ c.stat_pt_writes &+ c.stat_iret &+ c.stat_syscall &+ c.stat_mmio &+ c.stat_irq &+ c.stat_cr3
-            &+ c.stat_svm_fast_vmrun &+ c.stat_svm_fast_vmexit &+ c.stat_svm_fast_misc &+ c.stat_svm_exits
     }
 
     func debugText() -> String {
@@ -1658,10 +1585,6 @@ public final class Engine {
         o += "at the last kick: pc \(hex(pcAtKick)) lr \(hex(lrAtKick))\n"
         o += "monitor: elr \(hex(c.elr)) esr \(hex(c.esr)) far \(hex(c.far)) spsr \(hex(c.spsr)) cpl \(c.cpl) compat \(c.compat) view \(c.view) cr0 \(hex(c.cr0)) cr3 \(hex(c.cr3)) cr4 \(hex(c.cr4)) efer \(hex(c.efer))\n"
         o += "interrupts: rflags_sys \(hex(c.rflags_sys)) irq_line \(c.irq_line) irq_pending \(c.irq_pending) stop_requested \(c.stop_requested) stepping \(c.stepping) steps \(c.stat_steps) irqs \(c.stat_irq)\n"
-        if (c.stat_svm_fast_vmrun | c.stat_svm_fast_vmexit | c.stat_svm_fast_misc
-            | c.stat_svm_exits | c.stat_svm_npf | c.stat_svm_npt_zaps) != 0 || (c.svm_flags & UInt32(SVM_F_IN_GUEST)) != 0 {
-            o += "svm: flags \(hex(UInt64(c.svm_flags))) fast_vmrun=\(c.stat_svm_fast_vmrun) fast_vmexit=\(c.stat_svm_fast_vmexit) fast_misc=\(c.stat_svm_fast_misc) q_exits=\(c.stat_svm_exits) npf=\(c.stat_svm_npf) npt_zaps=\(c.stat_svm_npt_zaps)\n"
-        }
         o += "engine TSC by its formula: \(hex(tsc))\n"
         // When the vCPU will not stop, this says what it last entered the monitor from. The monitor's own loops do not move elr.
         let codeBase = kPrivVA + UInt64(kOffCC)

@@ -50,17 +50,11 @@ typedef struct {
 void tr_init(const TrConfig *config);
 
 // Per-vCPU paging mode bits for host instruction-fetch walks and block keying (thread-local on the calling vCPU thread).
-#define TR_WALK_LEGACY32    (1U << 0) // EFER.LMA == 0 (32-bit legacy protected mode)
-#define TR_WALK_PAE         (1U << 1) // CR4.PAE == 1
-#define TR_WALK_PSE         (1U << 2) // CR4.PSE == 1
-#define TR_WALK_NXE         (1U << 3) // EFER.NXE == 1
-#define TR_WALK_SVM_GUEST   (1U << 4) // Executing inside SVM L2 guest (private view, emit SVC for interceptables, no T2/FEX/AOT)
-#define TR_WALK_NPT         (1U << 5) // Nested Paging active: host fetch_walk performs 2-stage walk via ncr3
-#define TR_WALK_UNPAGED     (1U << 6) // L2 CR0.PG == 0 under NPT: Stage-1 is identity, Stage-2 walks ncr3
-#define TR_WALK_HOST_PAE32  (1U << 7) // L1 host uses 32-bit PAE NPT (3-level)
-#define TR_WALK_HOST_NXE    (1U << 8) // L1 host has EFER.NXE set (NPT enforces NX)
+#define TR_WALK_LEGACY32 (1U << 0) // EFER.LMA == 0 (32-bit legacy protected mode)
+#define TR_WALK_PAE      (1U << 1) // CR4.PAE == 1
+#define TR_WALK_PSE      (1U << 2) // CR4.PSE == 1
+#define TR_WALK_NXE      (1U << 3) // EFER.NXE == 1
 void tr_set_walk_mode(uint32_t flags);
-void tr_set_svm_ncr3(uint64_t ncr3);
 
 // Translates x86 `rip` in the given view. `cr3` and `cpl` describe the view. With `single` the block is exactly one
 // instruction, never registered for lookup: it runs once after a self-modifying write.

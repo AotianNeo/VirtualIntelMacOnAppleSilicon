@@ -24,10 +24,7 @@
 #include "exec/cputlb.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/cpu-loop.h"
-#include "accel/tcg/probe.h"
-#include "exec/tlb-flags.h"
 #include "tcg/helper-tcg.h"
-#include "tcg/tcg-cpu.h"
 
 /* Secure Virtual Machine helpers */
 
@@ -88,43 +85,35 @@ static void svm_load_seg_cache(CPUX86State *env, int mmu_idx,
                            sc.base, sc.limit, sc.flags);
 }
 
-static inline bool is_efer_invalid_state(CPUX86State *env, uint64_t new_efer,
-                                         uint64_t new_cr0, uint64_t new_cr4,
-                                         uint32_t cs_flags)
+static inline bool is_efer_invalid_state (CPUX86State *env)
 {
-    uint64_t reserved = MSR_EFER_RESERVED;
-
-    if (env->features[FEAT_8000_0021_EAX] & CPUID_8000_0021_EAX_AUTO_IBRS) {
-        reserved &= ~MSR_EFER_AUTOIBRS;
-    }
-
-    if (!(new_efer & MSR_EFER_SVME)) {
+    if (!(env->efer & MSR_EFER_SVME)) {
         return true;
     }
 
-    if (new_efer & reserved) {
+    if (env->efer & MSR_EFER_RESERVED) {
         return true;
     }
 
-    if ((new_efer & (MSR_EFER_LMA | MSR_EFER_LME)) &&
-        !(env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_LM)) {
+    if ((env->efer & (MSR_EFER_LMA | MSR_EFER_LME)) &&
+            !(env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_LM)) {
         return true;
     }
 
-    if ((new_efer & MSR_EFER_LME) && (new_cr0 & CR0_PG_MASK) &&
-        !(new_cr4 & CR4_PAE_MASK)) {
+    if ((env->efer & MSR_EFER_LME) && (env->cr[0] & CR0_PG_MASK)
+                                && !(env->cr[4] & CR4_PAE_MASK)) {
         return true;
     }
 
-    if ((new_efer & MSR_EFER_LME) && (new_cr0 & CR0_PG_MASK) &&
-        !(new_cr0 & CR0_PE_MASK)) {
+    if ((env->efer & MSR_EFER_LME) && (env->cr[0] & CR0_PG_MASK)
+                                && !(env->cr[0] & CR0_PE_MASK)) {
         return true;
     }
 
-    if ((new_efer & MSR_EFER_LME) && (new_cr0 & CR0_PG_MASK) &&
-        (new_cr4 & CR4_PAE_MASK) &&
-        (cs_flags & DESC_L_MASK) &&
-        (cs_flags & DESC_B_MASK)) {
+    if ((env->efer & MSR_EFER_LME) && (env->cr[0] & CR0_PG_MASK)
+                                && (env->cr[4] & CR4_PAE_MASK)
+                                && (env->segs[R_CS].flags & DESC_L_MASK)
+                                && (env->segs[R_CS].flags & DESC_B_MASK)) {
         return true;
     }
 
@@ -169,22 +158,14 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
     CPUState *cs = env_cpu(env);
     X86CPU *cpu = env_archcpu(env);
     target_ulong addr;
-    uint64_t new_intercept;
     uint64_t nested_ctl;
-    uint64_t new_nested_cr3;
-    uint64_t msrpm_base_pa;
-    uint64_t iopm_base_pa;
     uint32_t event_inj;
     uint32_t asid;
     uint64_t new_cr0;
     uint64_t new_cr3;
     uint64_t new_cr4;
-    uint64_t new_efer;
     uint64_t new_dr6;
     uint64_t new_dr7;
-    uint16_t cs_attrib;
-    uint32_t cs_flags;
-    uint8_t guest_cpl;
 
     if (aflag == 2) {
         addr = env->regs[R_EAX];
@@ -200,89 +181,6 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
     cpu_svm_check_intercept_param(env, SVM_EXIT_VMRUN, 0, GETPC());
 
     qemu_log_mask(CPU_LOG_TB_IN_ASM, "vmrun! " TARGET_FMT_lx "\n", addr);
-
-    /*
-     * Validate VMCB control and save fields before mutating host CPU state
-     * so an invalid VMCB cleanly returns VMEXIT_INVALID without clobbering
-     * the VMCB save area or host registers.
-     */
-    new_intercept = x86_ldq_phys(cs, addr + offsetof(struct vmcb,
-                                                     control.intercept));
-    nested_ctl = x86_ldq_phys(cs, addr + offsetof(struct vmcb,
-                                                  control.nested_ctl));
-    asid = x86_ldl_phys(cs, addr + offsetof(struct vmcb, control.asid));
-    msrpm_base_pa = x86_ldq_phys(cs, addr + offsetof(struct vmcb,
-                                                     control.msrpm_base_pa));
-    iopm_base_pa = x86_ldq_phys(cs, addr + offsetof(struct vmcb,
-                                                    control.iopm_base_pa));
-    new_nested_cr3 = x86_ldq_phys(cs, addr + offsetof(struct vmcb,
-                                                      control.nested_cr3));
-    event_inj = x86_ldl_phys(cs, addr + offsetof(struct vmcb,
-                                                 control.event_inj));
-
-    new_cr0 = x86_ldq_phys(cs, addr + offsetof(struct vmcb, save.cr0));
-    new_cr3 = x86_ldq_phys(cs, addr + offsetof(struct vmcb, save.cr3));
-    new_cr4 = x86_ldq_phys(cs, addr + offsetof(struct vmcb, save.cr4));
-    new_efer = x86_ldq_phys(cs, addr + offsetof(struct vmcb, save.efer));
-    new_dr6 = x86_ldq_phys(cs, addr + offsetof(struct vmcb, save.dr6));
-    new_dr7 = x86_ldq_phys(cs, addr + offsetof(struct vmcb, save.dr7));
-    cs_attrib = x86_lduw_phys(cs, addr + offsetof(struct vmcb, save.cs.attrib));
-    cs_flags = ((cs_attrib & 0xff) << 8) | ((cs_attrib & 0x0f00) << 12);
-
-    if (!(new_intercept & (1ULL << (SVM_EXIT_VMRUN - SVM_EXIT_INTR)))) {
-        goto vmrun_fail;
-    }
-    if (asid == 0 || asid >= 0x40) {
-        goto vmrun_fail;
-    }
-    if ((msrpm_base_pa & ~0xfffULL) >= (1ULL << cpu->phys_bits) - SVM_MSRPM_SIZE) {
-        goto vmrun_fail;
-    }
-    if ((iopm_base_pa & ~0xfffULL) >= (1ULL << cpu->phys_bits) - SVM_IOPM_SIZE) {
-        goto vmrun_fail;
-    }
-    if ((nested_ctl & SVM_NPT_ENABLED) &&
-        (new_nested_cr3 & ((~0ULL) << cpu->phys_bits))) {
-        goto vmrun_fail;
-    }
-    if (new_cr0 & SVM_CR0_RESERVED_MASK) {
-        goto vmrun_fail;
-    }
-    if ((new_cr0 & CR0_NW_MASK) && !(new_cr0 & CR0_CD_MASK)) {
-        goto vmrun_fail;
-    }
-    if ((new_cr0 & CR0_PG_MASK) && !(new_cr0 & CR0_PE_MASK)) {
-        goto vmrun_fail;
-    }
-    if (((new_efer & MSR_EFER_LMA) ||
-         ((new_efer & MSR_EFER_LME) && (new_cr0 & CR0_PG_MASK))) &&
-        (new_cr3 & ((~0ULL) << cpu->phys_bits))) {
-        goto vmrun_fail;
-    }
-    if (new_cr4 & cr4_reserved_bits(env)) {
-        goto vmrun_fail;
-    }
-#ifdef TARGET_X86_64
-    if ((new_dr7 & DR_RESERVED_MASK) || (new_dr6 & DR_RESERVED_MASK)) {
-        goto vmrun_fail;
-    }
-#endif
-    if (is_efer_invalid_state(env, new_efer, new_cr0, new_cr4, cs_flags)) {
-        goto vmrun_fail;
-    }
-    if (event_inj & SVM_EVTINJ_VALID) {
-        uint8_t vector = event_inj & SVM_EVTINJ_VEC_MASK;
-        uint32_t inj_type = event_inj & SVM_EVTINJ_TYPE_MASK;
-        if (inj_type == SVM_EVTINJ_TYPE_EXEPT) {
-            if (vector == EXCP02_NMI || vector >= 32) {
-                goto vmrun_fail;
-            }
-        } else if (inj_type != SVM_EVTINJ_TYPE_INTR &&
-                   inj_type != SVM_EVTINJ_TYPE_NMI &&
-                   inj_type != SVM_EVTINJ_TYPE_SOFT) {
-            goto vmrun_fail;
-        }
-    }
 
     env->vm_vmcb = addr;
 
@@ -338,7 +236,8 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
 
     /* load the interception bitmaps so we do not need to access the
        vmcb in svm mode */
-    env->intercept = new_intercept;
+    env->intercept = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb,
+                                                      control.intercept));
     env->intercept_cr_read = x86_lduw_phys(cs, env->vm_vmcb +
                                        offsetof(struct vmcb,
                                                 control.intercept_cr_read));
@@ -363,20 +262,43 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
         env->hflags |= HF_INHIBIT_IRQ_MASK;
     }
 
+    nested_ctl = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb,
+                                                          control.nested_ctl));
+    asid = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb,
+                                                          control.asid));
+
+    uint64_t msrpm_base_pa = x86_ldq_phys(cs, env->vm_vmcb +
+                                    offsetof(struct vmcb,
+                                            control.msrpm_base_pa));
+    uint64_t iopm_base_pa = x86_ldq_phys(cs, env->vm_vmcb +
+                                 offsetof(struct vmcb, control.iopm_base_pa));
+
+    if ((msrpm_base_pa & ~0xfff) >= (1ull << cpu->phys_bits) - SVM_MSRPM_SIZE) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+
+    if ((iopm_base_pa & ~0xfff) >= (1ull << cpu->phys_bits) - SVM_IOPM_SIZE) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+
     env->nested_pg_mode = 0;
 
+    if (!cpu_svm_has_intercept(env, SVM_EXIT_VMRUN)) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+    if (asid == 0) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+
     if (nested_ctl & SVM_NPT_ENABLED) {
-        env->nested_cr3 = new_nested_cr3;
+        env->nested_cr3 = x86_ldq_phys(cs,
+                                env->vm_vmcb + offsetof(struct vmcb,
+                                                        control.nested_cr3));
         env->hflags2 |= HF2_NPT_MASK;
 
         env->nested_pg_mode = get_pg_mode(env) & PG_MODE_SVM_MASK;
-        env->svm_host_pat = env->pat;
-        env->pat = x86_ldq_phys(cs, env->vm_vmcb +
-                                offsetof(struct vmcb, save.g_pat));
 
         tlb_flush_by_mmuidx(cs, 1 << MMU_NESTED_IDX);
-    } else {
-        env->hflags2 &= ~HF2_NPT_MASK;
     }
 
     /* enable intercepts */
@@ -385,6 +307,22 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
     env->tsc_offset = x86_ldq_phys(cs, env->vm_vmcb +
                                offsetof(struct vmcb, control.tsc_offset));
 
+    new_cr0 = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.cr0));
+    if (new_cr0 & SVM_CR0_RESERVED_MASK) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+    if ((new_cr0 & CR0_NW_MASK) && !(new_cr0 & CR0_CD_MASK)) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+    new_cr3 = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.cr3));
+    if ((env->efer & MSR_EFER_LMA) &&
+            (new_cr3 & ((~0ULL) << cpu->phys_bits))) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+    new_cr4 = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.cr4));
+    if (new_cr4 & cr4_reserved_bits(env)) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
     /* clear exit_info_2 so we behave like the real hardware */
     x86_stq_phys(cs,
              env->vm_vmcb + offsetof(struct vmcb, control.exit_info_2), 0);
@@ -404,7 +342,9 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
         }
     }
 
-    cpu_load_efer(env, new_efer);
+    cpu_load_efer(env,
+                  x86_ldq_phys(cs,
+                           env->vm_vmcb + offsetof(struct vmcb, save.efer)));
     env->eflags = 0;
     cpu_load_eflags(env, x86_ldq_phys(cs,
                                   env->vm_vmcb + offsetof(struct vmcb,
@@ -419,15 +359,6 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
                        env->vm_vmcb + offsetof(struct vmcb, save.ss), R_SS);
     svm_load_seg_cache(env, MMU_PHYS_IDX,
                        env->vm_vmcb + offsetof(struct vmcb, save.ds), R_DS);
-    if (!(env->cr[0] & CR0_PE_MASK)) {
-        guest_cpl = 0;
-    } else if (env->eflags & VM_MASK) {
-        guest_cpl = 3;
-    } else {
-        guest_cpl = x86_ldub_phys(cs, env->vm_vmcb +
-                                  offsetof(struct vmcb, save.cpl)) & 3;
-    }
-    cpu_x86_set_cpl(env, guest_cpl);
     svm_load_seg(env, MMU_PHYS_IDX,
                  env->vm_vmcb + offsetof(struct vmcb, save.idtr), &env->idt);
     svm_load_seg(env, MMU_PHYS_IDX,
@@ -441,18 +372,30 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
     env->regs[R_EAX] = x86_ldq_phys(cs,
                                 env->vm_vmcb + offsetof(struct vmcb, save.rax));
 
+    new_dr7 = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.dr7));
+    new_dr6 = x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.dr6));
+
+#ifdef TARGET_X86_64
+    if (new_dr7 & DR_RESERVED_MASK) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+    if (new_dr6 & DR_RESERVED_MASK) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+#endif
+
     cpu_x86_update_dr7(env, new_dr7);
     env->dr[6] = new_dr6;
 
-    uint8_t tlb_ctl = x86_ldub_phys(cs,
-                      env->vm_vmcb + offsetof(struct vmcb, control.tlb_ctl));
-    env->svm_pending_tlb_ctl = tlb_ctl;
-    switch (tlb_ctl) {
+    if (is_efer_invalid_state(env)) {
+        cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+    }
+
+    switch (x86_ldub_phys(cs,
+                      env->vm_vmcb + offsetof(struct vmcb, control.tlb_ctl))) {
     case TLB_CONTROL_DO_NOTHING:
         break;
     case TLB_CONTROL_FLUSH_ALL_ASID:
-    case TLB_CONTROL_FLUSH_ASID:
-    case TLB_CONTROL_FLUSH_ASID_LOCAL:
         /* FIXME: this is not 100% correct but should work for now */
         tlb_flush(cs);
         break;
@@ -469,6 +412,8 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
     }
 
     /* maybe we need to inject an event */
+    event_inj = x86_ldl_phys(cs, env->vm_vmcb + offsetof(struct vmcb,
+                                                 control.event_inj));
     if (event_inj & SVM_EVTINJ_VALID) {
         uint8_t vector = event_inj & SVM_EVTINJ_VEC_MASK;
         uint16_t valid_err = event_inj & SVM_EVTINJ_VALID_ERR;
@@ -477,6 +422,7 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
                                                    control.event_inj_err));
 
         qemu_log_mask(CPU_LOG_TB_IN_ASM, "Injecting(%#hx): ", valid_err);
+        /* FIXME: need to implement valid_err */
         switch (event_inj & SVM_EVTINJ_TYPE_MASK) {
         case SVM_EVTINJ_TYPE_INTR:
             cs->exception_index = vector;
@@ -488,7 +434,6 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
             do_interrupt_x86_hardirq(env, vector, 1);
             break;
         case SVM_EVTINJ_TYPE_NMI:
-            env->hflags2 |= HF2_NMI_MASK;
             cs->exception_index = EXCP02_NMI;
             env->error_code = event_inj_err;
             env->exception_is_int = 0;
@@ -497,8 +442,11 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
             cpu_loop_exit(cs);
             break;
         case SVM_EVTINJ_TYPE_EXEPT:
+            if (vector == EXCP02_NMI || vector >= 31)  {
+                cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+            }
             cs->exception_index = vector;
-            env->error_code = valid_err ? event_inj_err : 0;
+            env->error_code = event_inj_err;
             env->exception_is_int = 0;
             env->exception_next_eip = -1;
             qemu_log_mask(CPU_LOG_TB_IN_ASM, "EXEPT");
@@ -506,43 +454,18 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
             break;
         case SVM_EVTINJ_TYPE_SOFT:
             cs->exception_index = vector;
-            env->error_code = 0;
+            env->error_code = event_inj_err;
             env->exception_is_int = 1;
-            if (env->features[FEAT_SVM] & CPUID_SVM_NRIPSAVE) {
-                target_ulong nrip = x86_ldq_phys(cs, env->vm_vmcb +
-                                                 offsetof(struct vmcb,
-                                                          control.next_rip));
-                env->exception_next_eip = nrip ? nrip : env->eip;
-            } else {
-                env->exception_next_eip = env->eip;
-            }
+            env->exception_next_eip = env->eip;
             qemu_log_mask(CPU_LOG_TB_IN_ASM, "SOFT");
             cpu_loop_exit(cs);
             break;
         default:
-            g_assert_not_reached();
+            cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+            break;
         }
         qemu_log_mask(CPU_LOG_TB_IN_ASM, " %#x %#x\n", cs->exception_index,
                       env->error_code);
-    }
-    return;
-
-vmrun_fail:
-    x86_stq_phys(cs, addr + offsetof(struct vmcb, control.exit_code),
-                 SVM_EXIT_ERR);
-    x86_stq_phys(cs, addr + offsetof(struct vmcb, control.exit_info_1), 0);
-    x86_stq_phys(cs, addr + offsetof(struct vmcb, control.exit_info_2), 0);
-    env->eip += next_eip_addend;
-    env->eflags &= ~RF_MASK;
-    env->hflags &= ~HF_INHIBIT_IRQ_MASK;
-    env->hflags2 &= ~(HF2_GIF_MASK | HF2_VGIF_MASK);
-    if (env->eflags & TF_MASK) {
-        env->dr[6] |= DR6_BS;
-        cs->exception_index = EXCP01_DB;
-        env->error_code = 0;
-        env->exception_is_int = 0;
-        env->exception_next_eip = env->eip;
-        cpu_loop_exit(cs);
     }
 }
 
@@ -745,7 +668,7 @@ void cpu_svm_check_intercept_param(CPUX86State *env, uint32_t type,
         /* FIXME: this should be read in at vmrun (faster this way?) */
         uint64_t addr = x86_ldq_phys(cs, env->vm_vmcb +
                                     offsetof(struct vmcb,
-                                            control.msrpm_base_pa)) & ~0xfffULL;
+                                            control.msrpm_base_pa));
         uint32_t t0, t1;
 
         switch ((uint32_t)env->regs[R_ECX]) {
@@ -783,12 +706,6 @@ void helper_svm_check_intercept(CPUX86State *env, uint32_t type)
     cpu_svm_check_intercept_param(env, type, 0, GETPC());
 }
 
-void helper_svm_check_intercept_param(CPUX86State *env, uint32_t type,
-                                      uint64_t param)
-{
-    cpu_svm_check_intercept_param(env, type, param, GETPC());
-}
-
 void helper_svm_check_io(CPUX86State *env, uint32_t port, uint32_t param,
                          uint32_t next_eip_addend)
 {
@@ -797,8 +714,7 @@ void helper_svm_check_io(CPUX86State *env, uint32_t port, uint32_t param,
     if (env->intercept & (1ULL << (SVM_EXIT_IOIO - SVM_EXIT_INTR))) {
         /* FIXME: this should be read in at vmrun (faster this way?) */
         uint64_t addr = x86_ldq_phys(cs, env->vm_vmcb +
-                                 offsetof(struct vmcb, control.iopm_base_pa)) &
-                        ~0xfffULL;
+                                 offsetof(struct vmcb, control.iopm_base_pa));
         uint16_t mask = (1 << ((param >> 4) & 7)) - 1;
 
         if (x86_lduw_phys(cs, addr + port / 8) & (mask << (port & 7))) {
@@ -808,68 +724,6 @@ void helper_svm_check_io(CPUX86State *env, uint32_t port, uint32_t param,
                      env->eip + next_eip_addend);
             cpu_vmexit(env, SVM_EXIT_IOIO, param | (port << 16), GETPC());
         }
-    }
-}
-
-static bool svm_exit_has_nrip(uint64_t exit_code)
-{
-    switch (exit_code) {
-    case SVM_EXIT_INTR:
-    case SVM_EXIT_NMI:
-    case SVM_EXIT_SMI:
-    case SVM_EXIT_INIT:
-    case SVM_EXIT_VINTR:
-    case SVM_EXIT_SHUTDOWN:
-    case SVM_EXIT_NPF:
-    case (uint64_t)SVM_EXIT_ERR:
-        return false;
-    case SVM_EXIT_EXCP_BASE ... SVM_EXIT_EXCP_BASE + 31:
-        return exit_code == SVM_EXIT_EXCP_BASE + EXCP03_INT3 ||
-               exit_code == SVM_EXIT_EXCP_BASE + EXCP04_INTO;
-    default:
-        return true;
-    }
-}
-
-static void svm_decode_assist_fetch_insn(CPUX86State *env)
-{
-    CPUState *cs = env_cpu(env);
-    uint8_t buf[15];
-    uint8_t len = 0;
-    int mmu_idx = x86_mmu_index_pl(env, env->hflags & HF_CPL_MASK);
-    int saved_error_code = env->error_code;
-    target_ulong va = (env->hflags & HF_CS64_MASK)
-                      ? env->eip
-                      : (uint32_t)(env->segs[R_CS].base + env->eip);
-
-    memset(buf, 0, sizeof(buf));
-    for (uint8_t i = 0; i < sizeof(buf); i++) {
-        vaddr cur = (env->hflags & HF_CS64_MASK)
-                    ? (va + i)
-                    : (uint32_t)(va + i);
-        void *haddr = NULL;
-        CPUTLBEntryFull *full = NULL;
-        int flags = probe_access_full_mmu(env, cur, 0, MMU_INST_FETCH,
-                                          mmu_idx, &haddr, &full);
-        if (flags & TLB_INVALID_MASK) {
-            break;
-        }
-        if (haddr && !(flags & TLB_MMIO)) {
-            buf[i] = *(const uint8_t *)haddr;
-        } else {
-            hwaddr page_mask = (1ULL << full->lg_page_size) - 1;
-            hwaddr pa = (full->phys_addr & ~page_mask) | (cur & page_mask);
-            buf[i] = x86_ldub_phys(cs, pa);
-        }
-        len = i + 1;
-    }
-    env->error_code = saved_error_code;
-
-    x86_stb_phys(cs, env->vm_vmcb + offsetof(struct vmcb, control.insn_len),
-                 len);
-    for (uint8_t i = 0; i < sizeof(buf); i++) {
-        x86_stb_phys(cs, env->vm_vmcb +
-                     offsetof(struct vmcb, control.insn_bytes) + i, buf[i]);
     }
 }
 
@@ -887,34 +741,6 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
                                                    control.exit_info_2)),
                   env->eip);
 
-    if (env->features[FEAT_SVM] & CPUID_SVM_NRIPSAVE) {
-        uint64_t next_rip = 0;
-
-        if (svm_exit_has_nrip(exit_code)) {
-            if (exit_code == SVM_EXIT_IOIO) {
-                next_rip = x86_ldq_phys(cs, env->vm_vmcb +
-                                        offsetof(struct vmcb,
-                                                 control.exit_info_2));
-            } else if (env->hflags & HF_CS64_MASK) {
-                next_rip = env->eip + env->ins_len;
-            } else {
-                next_rip = (uint32_t)(env->eip + env->ins_len);
-            }
-        }
-        x86_stq_phys(cs, env->vm_vmcb +
-                     offsetof(struct vmcb, control.next_rip), next_rip);
-    }
-
-    if (env->features[FEAT_SVM] & CPUID_SVM_DECODEASSIST) {
-        if (exit_code == SVM_EXIT_NPF ||
-            exit_code == SVM_EXIT_EXCP_BASE + EXCP0E_PAGE) {
-            svm_decode_assist_fetch_insn(env);
-        } else {
-            x86_stb_phys(cs, env->vm_vmcb +
-                         offsetof(struct vmcb, control.insn_len), 0);
-        }
-    }
-
     cs->exception_index = EXCP_VMEXIT;
     x86_stq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, control.exit_code),
              exit_code);
@@ -927,64 +753,9 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
     cpu_loop_exit(cs);
 }
 
-void svm_do_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
-                   uint64_t exit_info_2, uint64_t next_rip)
-{
-    CPUState *cs = env_cpu(env);
-
-    qemu_log_mask(CPU_LOG_TB_IN_ASM, "vmexit(%08x, %016" PRIx64 ", %016"
-                  PRIx64 ", " TARGET_FMT_lx ")!\n",
-                  (uint32_t)exit_code, exit_info_1, exit_info_2, env->eip);
-
-    x86_stq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, control.exit_code),
-                 exit_code);
-    x86_stq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, control.exit_info_1),
-                 exit_info_1);
-    x86_stq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, control.exit_info_2),
-                 exit_info_2);
-
-    if (env->features[FEAT_SVM] & CPUID_SVM_NRIPSAVE) {
-        uint64_t nrip = svm_exit_has_nrip(exit_code)
-                        ? ((exit_code == SVM_EXIT_IOIO) ? exit_info_2 : next_rip)
-                        : 0;
-        x86_stq_phys(cs, env->vm_vmcb +
-                     offsetof(struct vmcb, control.next_rip), nrip);
-    }
-
-    if (env->features[FEAT_SVM] & CPUID_SVM_DECODEASSIST) {
-        if (exit_code == SVM_EXIT_NPF ||
-            exit_code == SVM_EXIT_EXCP_BASE + EXCP0E_PAGE) {
-            svm_decode_assist_fetch_insn(env);
-        } else {
-            x86_stb_phys(cs, env->vm_vmcb +
-                         offsetof(struct vmcb, control.insn_len), 0);
-        }
-    }
-
-    /*
-     * Callers outside tcg_cpu_exec() (e.g. hvdbt_run) hold whole flags in
-     * env->eflags, while do_vmexit() uses cpu_compute_eflags() (reading
-     * CC_SRC/CC_OP/df) and cpu_load_eflags() (leaving flags split).
-     * Bracket do_vmexit() with the split/recombine invariant from
-     * x86_cpu_exec_{enter,exit} so neither guest VMCB nor host RFLAGS lose CC/DF.
-     */
-    CC_SRC = env->eflags & (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
-    env->df = 1 - (2 * ((env->eflags >> 10) & 1));
-    CC_OP = CC_OP_EFLAGS;
-    env->eflags &= ~(DF_MASK | CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
-
-    env->old_exception = -1;
-    cs->exception_index = -1;
-    do_vmexit(env);
-
-    env->eflags = cpu_compute_eflags(env);
-}
-
 void do_vmexit(CPUX86State *env)
 {
     CPUState *cs = env_cpu(env);
-
-    env->svm_pending_tlb_ctl = 0;
 
     if (env->hflags & HF_INHIBIT_IRQ_MASK) {
         x86_stl_phys(cs,
@@ -995,12 +766,7 @@ void do_vmexit(CPUX86State *env)
         x86_stl_phys(cs,
                  env->vm_vmcb + offsetof(struct vmcb, control.int_state), 0);
     }
-    if (env->hflags2 & HF2_NPT_MASK) {
-        x86_stq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.g_pat),
-                     env->pat);
-        env->pat = env->svm_host_pat;
-        env->hflags2 &= ~HF2_NPT_MASK;
-    }
+    env->hflags2 &= ~HF2_NPT_MASK;
     tlb_flush_by_mmuidx(cs, 1 << MMU_NESTED_IDX);
 
     /* Save the VM state in the vmcb */
@@ -1118,7 +884,6 @@ void do_vmexit(CPUX86State *env)
                        env->vm_hsave + offsetof(struct vmcb, save.ss), R_SS);
     svm_load_seg_cache(env, MMU_PHYS_IDX,
                        env->vm_hsave + offsetof(struct vmcb, save.ds), R_DS);
-    cpu_x86_set_cpl(env, 0);
 
     env->eip = x86_ldq_phys(cs,
                         env->vm_hsave + offsetof(struct vmcb, save.rip));

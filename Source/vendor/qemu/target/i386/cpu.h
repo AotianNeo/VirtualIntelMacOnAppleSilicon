@@ -555,7 +555,6 @@ typedef enum X86Seg {
 #define MSR_EFER_NXE   (1 << 11)
 #define MSR_EFER_SVME  (1 << 12)
 #define MSR_EFER_FFXSR (1 << 14)
-#define MSR_EFER_AUTOIBRS (1ULL << 21)
 
 #define MSR_EFER_RESERVED\
         (~(target_ulong)(MSR_EFER_SCE | MSR_EFER_LME\
@@ -576,15 +575,7 @@ typedef enum X86Seg {
 
 #define MSR_K7_HWCR                     0xc0010015
 
-#define MSR_VM_CR                       0xc0010114
-#define MSR_VM_CR_DPD                   (1ULL << 0)
-#define MSR_VM_CR_R_INIT                (1ULL << 1)
-#define MSR_VM_CR_DIS_A20M              (1ULL << 2)
-#define MSR_VM_CR_LOCK                  (1ULL << 3)
-#define MSR_VM_CR_SVMDIS                (1ULL << 4)
-
 #define MSR_VM_HSAVE_PA                 0xc0010117
-#define MSR_F10H_DECFG                  0xc0011029
 
 #define MSR_IA32_XFD                    0x000001c4
 #define MSR_IA32_XFD_ERR                0x000001c5
@@ -1201,12 +1192,8 @@ uint64_t x86_cpu_get_supported_feature_word(X86CPU *cpu, FeatureWord w);
 #define CPUID_8000_0008_EBX_AMD_SSBD    (1U << 24)
 /* Paravirtualized Speculative Store Bypass Disable MSR */
 #define CPUID_8000_0008_EBX_VIRT_SSBD   (1U << 25)
-/* Speculative Store Bypass is not affected */
-#define CPUID_8000_0008_EBX_AMD_NO_SSB  (1U << 26)
 /* Predictive Store Forwarding Disable */
 #define CPUID_8000_0008_EBX_AMD_PSFD    (1U << 28)
-/* Branch Type Confusion not affected */
-#define CPUID_8000_0008_EBX_BTC_NO      (1U << 29)
 
 /* Processor ignores nested data breakpoints */
 #define CPUID_8000_0021_EAX_NO_NESTED_DATA_BP            (1U << 0)
@@ -2146,8 +2133,6 @@ typedef struct CPUArchState {
     uint64_t spec_ctrl;
     uint64_t amd_tsc_scale_msr;
     uint64_t virt_ssbd;
-    uint64_t msr_vm_cr;
-    uint64_t msr_decfg;
 
     /* End of state preserved by INIT (dummy marker).  */
     struct {} end_init_save;
@@ -2235,8 +2220,6 @@ typedef struct CPUArchState {
     uint32_t intercept_exceptions;
     uint64_t nested_cr3;
     uint32_t nested_pg_mode;
-    uint64_t svm_host_pat;
-    uint32_t svm_pending_tlb_ctl;
     uint8_t v_tpr;
     uint32_t int_ctl;
 
@@ -2658,16 +2641,6 @@ void cpu_clear_ignne(void);
 /* mpx_helper.c */
 void cpu_sync_bndcs_hflags(CPUX86State *env);
 
-static inline void cpu_x86_set_cpl(CPUX86State *env, int cpl)
-{
-#if HF_CPL_MASK != 3
-#error HF_CPL_MASK is hardcoded
-#endif
-    env->hflags = (env->hflags & ~HF_CPL_MASK) | (cpl & 3);
-    /* Possibly switch between BNDCFGS and BNDCFGU */
-    cpu_sync_bndcs_hflags(env);
-}
-
 /* this function must always be used to load data in the segment
    cache: it synchronizes the hflags with the segment cache values */
 static inline void cpu_x86_load_seg_cache(CPUX86State *env,
@@ -2712,7 +2685,12 @@ static inline void cpu_x86_load_seg_cache(CPUX86State *env,
         }
         if (seg_reg == R_SS) {
             int cpl = (flags >> DESC_DPL_SHIFT) & 3;
-            cpu_x86_set_cpl(env, cpl);
+#if HF_CPL_MASK != 3
+#error HF_CPL_MASK is hardcoded
+#endif
+            env->hflags = (env->hflags & ~HF_CPL_MASK) | cpl;
+            /* Possibly switch between BNDCFGS and BNDCFGU */
+            cpu_sync_bndcs_hflags(env);
         }
         new_hflags = (env->segs[R_SS].flags & DESC_B_MASK)
             >> (DESC_B_SHIFT - HF_SS32_SHIFT);
@@ -3157,7 +3135,7 @@ static inline bool ctl_has_irq(CPUX86State *env)
         return (env->int_ctl & V_IRQ_MASK);
     }
 
-    return (env->int_ctl & V_IRQ_MASK) && (int_prio > tpr);
+    return (env->int_ctl & V_IRQ_MASK) && (int_prio >= tpr);
 }
 
 static inline bool x86_cpu_interrupts_enabled(const CPUX86State *env)

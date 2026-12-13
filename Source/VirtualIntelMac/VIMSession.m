@@ -1284,8 +1284,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if([config[@"SSHEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:22",[config[@"SSHPort"] integerValue]];
     if([config[@"FileSharingEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:445",[config[@"FileSharingPort"] integerValue]];
     if(![VIMNetworkMode(config) isEqual:@"shared"])network=[NSMutableString stringWithString:@"socket,id=net0,fd=0"];
-    BOOL nestedVirtualization=appleSilicon&&VIMGuestSupportsNestedVirtualization(self.machine.guest)&&[config[@"NestedVirtualization"] boolValue];
-    NSString *cpu=VIMEmulatedCPUModelWithNestedVirtualization(self.machine.guest,appleSilicon,nestedVirtualization);
+    NSString *cpu=VIMEmulatedCPUModel(self.machine.guest,appleSilicon);
     // Use one virtual timestamp rate on ARM. At the default 1 GHz, early
     // XNU releases can wrap their nanotime multiplier or have no matching
     // commpage routine. This is not an instruction-speed limit. Intel HVF
@@ -1851,10 +1850,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(windowsGuest) {
         [environment addEntriesFromDictionary:VIMWindowsHybridEnvironment()];
         environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
-        if(nestedVirtualization&&appleSilicon&&!emulation)
-            environment[@"LC_HVDBT_SVM"]=@"1";
         environment[@"LC_HVDBT_AOT_CACHE"]=[self.machine.URL.path stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"State/%@%@-hvdbt.aot",self.machine.guest,nestedVirtualization?@"-svm":@""]];
+            [NSString stringWithFormat:@"State/%@-hvdbt.aot",self.machine.guest]];
         for(NSString *key in environment.allKeys)
             if([key hasPrefix:@"PVG_"])[environment removeObjectForKey:key];
         [environment removeObjectForKey:@"DYLD_INSERT_LIBRARIES"];
@@ -1932,11 +1929,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     } else {
     [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
     environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
-    if(nestedVirtualization&&appleSilicon&&!emulation) {
-        environment[@"LC_HVDBT_SVM"]=@"1";
-        environment[@"LC_HVDBT_AOT_CACHE"]=[self.machine.URL.path stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"State/%@-svm-hvdbt.aot",self.machine.guest]];
-    }
     [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] CPU backend: %@\n",
         emulation?@"Emulation (TCG)":appleSilicon?@"Hybrid Hypervisor (TCG fallback)":@"Native Hypervisor"] dataUsingEncoding:NSUTF8StringEncoding]];
     if(headlessOpenGL) {
@@ -2039,8 +2031,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] %@\n",win11UnattendLog] dataUsingEncoding:NSUTF8StringEncoding]];
     if(self.bootToFirmwareOnStart)
         [self.log writeData:[@"[Virtual Intel Mac] Booting into UEFI firmware setup\n" dataUsingEncoding:NSUTF8StringEncoding]];
-    if(nestedVirtualization)
-        [self.log writeData:[@"[Virtual Intel Mac] Nested Hardware Virtualization (AMD-V / SVM): enabled (AMD Ryzen 9 5950X)\n" dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
         [session.control drainLifecycleEventsAfterExitWithCompletion:^{

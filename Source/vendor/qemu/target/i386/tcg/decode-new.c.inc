@@ -2276,7 +2276,7 @@ static bool decode_op(DisasContext *s, CPUX86State *env, X86DecodedInsn *decode,
         if (op->n != 0 && op->n != 2 && op->n != 3 && op->n != 4 && op->n != 8) {
             return false;
         }
-        if (decode->e.has_intercept) {
+        if (decode->e.intercept) {
             decode->e.intercept += op->n;
         }
         break;
@@ -2291,7 +2291,7 @@ static bool decode_op(DisasContext *s, CPUX86State *env, X86DecodedInsn *decode,
              */
             return false;
         }
-        if (decode->e.has_intercept) {
+        if (decode->e.intercept) {
             decode->e.intercept += op->n;
         }
         break;
@@ -3111,23 +3111,8 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         }
     }
     if (decode.e.has_intercept && unlikely(GUEST(s))) {
-        uint64_t param = 0;
-
-        if (decode.op[0].unit == X86_OP_CR || decode.op[0].unit == X86_OP_DR) {
-            param = (1ULL << 63) | (decode.op[1].n & 0xf);
-        } else if (decode.op[1].unit == X86_OP_CR ||
-                   decode.op[1].unit == X86_OP_DR) {
-            param = (1ULL << 63) | (decode.op[0].n & 0xf);
-        }
-
-        if (param) {
-            gen_helper_svm_check_intercept_param(tcg_env,
-                                                 tcg_constant_i32(decode.e.intercept),
-                                                 tcg_constant_i64(param));
-        } else {
-            gen_helper_svm_check_intercept(tcg_env,
-                                           tcg_constant_i32(decode.e.intercept));
-        }
+        gen_helper_svm_check_intercept(tcg_env,
+                                       tcg_constant_i32(decode.e.intercept));
     }
     if (decode.e.check) {
         if ((decode.e.check & X86_CHECK_smm) && !(s->flags & HF_SMM_MASK)) {

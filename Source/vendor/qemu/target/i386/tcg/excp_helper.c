@@ -102,14 +102,7 @@ void raise_interrupt2(CPUX86State *env, int intno,
                                       error_code, retaddr);
         intno = check_exception(env, intno, &error_code, retaddr);
     } else {
-        env->ins_len = next_eip_addend;
-        if (intno == EXCP03_INT3 || intno == EXCP04_INTO) {
-            cpu_svm_check_intercept_param(env, SVM_EXIT_EXCP_BASE + intno,
-                                          0, retaddr);
-        } else {
-            cpu_svm_check_intercept_param(env, SVM_EXIT_SWINT,
-                                          intno & 0xff, retaddr);
-        }
+        cpu_svm_check_intercept_param(env, SVM_EXIT_SWINT, 0, retaddr);
     }
 
     cs->exception_index = intno;

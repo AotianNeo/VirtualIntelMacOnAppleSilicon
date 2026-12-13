@@ -233,89 +233,6 @@ static void CheckHostStagedBigSurGraphics(NSURL *root) {
     }
     puts("PASS: host-built Big Sur EFI admission is separate from live graphics verification");
 }
-static void CheckNestedVirtualization(NSURL *root) {
-    for(NSString *guest in @[@"winxp",@"vista",@"win7",@"win10",@"win11",@"win2022",@"linux",@"ubuntu",@"debian",@"fedora",@"arch",@"linux-alpine"])
-        NSCAssert(VIMGuestSupportsNestedVirtualization(guest),@"%@ should support nested virtualization",guest);
-    for(NSString *guest in @[@"tiger",@"mojave",@"catalina",@"bigsur",@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"])
-        NSCAssert(!VIMGuestSupportsNestedVirtualization(guest),@"macOS %@ must not support AMD-V nested virtualization",guest);
-
-    // Persistence and validation on Windows 11, Windows 7, and Windows XP.
-    for(NSString *guest in @[@"win11",@"win7",@"winxp"]) {
-        NSURL *URL=Fixture(root,[@"Nested-" stringByAppendingString:guest]);
-        NSURL *configURL=[URL URLByAppendingPathComponent:@"Machine.plist"];
-        NSMutableDictionary *config=[[NSDictionary dictionaryWithContentsOfURL:configURL] mutableCopy];
-        config[@"Guest"]=guest;
-        if([guest isEqual:@"winxp"])config[@"MemoryMiB"]=@3072;
-        [config writeToURL:configURL atomically:YES];
-        NSError *error=nil;
-        VIMMachine *machine=[VIMMachine loadURL:URL error:&error];
-        NSCAssert(machine&&!error,@"%@ fixture loads: %@",guest,error);
-        NSCAssert(![machine.configuration[@"NestedVirtualization"] boolValue],@"%@ defaults NestedVirtualization OFF",guest);
-        NSCAssert([machine saveSettings:@{@"NestedVirtualization":@YES} error:&error],@"%@ saves NestedVirtualization=@YES: %@",guest,error);
-        NSCAssert([machine.configuration[@"NestedVirtualization"] isEqual:@YES],@"%@ persists NestedVirtualization=@YES",guest);
-        VIMMachine *reloaded=[VIMMachine loadURL:machine.URL error:&error];
-        NSCAssert(reloaded&&[reloaded.configuration[@"NestedVirtualization"] isEqual:@YES],@"%@ reloads NestedVirtualization=@YES: %@",guest,error);
-        NSCAssert([reloaded saveSettings:@{@"NestedVirtualization":@NO} error:&error],@"%@ saves NestedVirtualization=@NO: %@",guest,error);
-        NSCAssert([reloaded.configuration[@"NestedVirtualization"] isEqual:@NO],@"%@ persists NestedVirtualization=@NO",guest);
-
-        // Live-session staging keeps active configuration untouched until restart.
-        int lockFd=open([reloaded.URL URLByAppendingPathComponent:@"State/Session.lock"].fileSystemRepresentation,O_CREAT|O_RDWR,0600);
-        NSCAssert(lockFd>=0&&flock(lockFd,LOCK_EX|LOCK_NB)==0,@"Own live lock for %@",guest);
-        NSCAssert([reloaded saveSettings:@{@"NestedVirtualization":@YES} error:&error],@"%@ queues live NestedVirtualization=@YES: %@",guest,error);
-        NSCAssert([reloaded.configuration[@"NestedVirtualization"] isEqual:@NO]&&[reloaded.editableConfiguration[@"NestedVirtualization"] isEqual:@YES],
-            @"%@ live edit stages without mutating active launch snapshot",guest);
-        flock(lockFd,LOCK_UN);close(lockFd);
-        NSCAssert([reloaded applyPendingChanges:&error]&&[reloaded.configuration[@"NestedVirtualization"] isEqual:@YES],
-            @"%@ applies pending NestedVirtualization=@YES after stop: %@",guest,error);
-
-        for(id invalid in @[@"yes",@2,@(-1),@[],@{}]) {
-            error=nil;
-            NSCAssert(![reloaded saveSettings:@{@"NestedVirtualization":invalid} error:&error],
-                @"%@ rejects non-boolean NestedVirtualization %@",guest,invalid);
-        }
-    }
-
-    // macOS rejects NestedVirtualization=@YES and non-boolean values.
-    NSURL *macURL=Fixture(root,@"Nested-Mojave");
-    NSError *macErr=nil;
-    VIMMachine *mojave=[VIMMachine loadURL:macURL error:&macErr];
-    NSCAssert(mojave&&!macErr,@"Mojave fixture loads: %@",macErr);
-    macErr=nil;
-    NSCAssert(![mojave saveSettings:@{@"NestedVirtualization":@YES} error:&macErr]&&macErr!=nil,
-        @"Mojave rejects NestedVirtualization=@YES");
-    NSCAssert(![mojave.configuration[@"NestedVirtualization"] boolValue],@"Mojave configuration stays without NestedVirtualization");
-    for(id invalid in @[@"yes",@2]) {
-        NSCAssert(![mojave saveSettings:@{@"NestedVirtualization":invalid} error:nil],
-            @"Mojave rejects non-boolean NestedVirtualization %@",invalid);
-    }
-
-    // CPU model selection with NestedVirtualization OFF vs ON.
-    NSString *expectedIdentity=@"vendor=AuthenticAMD,family=25,model=33,stepping=0,model-id=AMD Ryzen 9 5950X 16-Core Processor,+svm,+npt";
-    NSString *expectedSVMFlags=@"+nrip-save,+vmcb-clean,+flushbyasid,+decodeassists,+vgif,+svme-addr-chk";
-    for(NSString *guest in @[@"win11",@"win10",@"win2022",@"win7",@"vista",@"winxp",@"linux",@"mojave"]) {
-        NSString *offModel=VIMEmulatedCPUModelWithNestedVirtualization(guest,YES,NO);
-        NSString *baseModel=VIMEmulatedCPUModel(guest,YES);
-        NSCAssert([offModel isEqual:baseModel],@"Nested OFF preserves exact model for %@",guest);
-        NSString *intelHostModel=VIMEmulatedCPUModelWithNestedVirtualization(guest,NO,YES);
-        NSCAssert([intelHostModel isEqual:VIMEmulatedCPUModel(guest,NO)],@"Intel host preserves exact model for %@",guest);
-    }
-    NSString *mojaveForced=VIMEmulatedCPUModelWithNestedVirtualization(@"mojave",YES,YES);
-    NSCAssert([mojaveForced isEqual:VIMEmulatedCPUModel(@"mojave",YES)]&&[mojaveForced containsString:@"GenuineIntel"]&&![mojaveForced containsString:@"AuthenticAMD"],
-        @"Mojave keeps Intel CPU even if nestedVirtualization is forced YES: %@",mojaveForced);
-    for(NSString *guest in @[@"win11",@"win7",@"winxp",@"linux"]) {
-        NSString *onModel=VIMEmulatedCPUModelWithNestedVirtualization(guest,YES,YES);
-        NSCAssert([onModel containsString:expectedIdentity],@"%@ AMD-V model has Ryzen 9 5950X + SVM/NPT identity: %@",guest,onModel);
-        NSCAssert([onModel containsString:expectedSVMFlags],@"%@ AMD-V model includes full SVM flags: %@",guest,onModel);
-        NSCAssert(![onModel containsString:@"hv_"],@"%@ AMD-V model omits L0 hv_* enlightenments: %@",guest,onModel);
-        NSCAssert(![onModel containsString:@"i9-12900K"]&&![onModel containsString:@"GenuineIntel"],@"%@ AMD-V model drops Intel branding: %@",guest,onModel);
-    }
-    NSString *win11On=VIMEmulatedCPUModelWithNestedVirtualization(@"win11",YES,YES);
-    NSString *linuxOn=VIMEmulatedCPUModelWithNestedVirtualization(@"linux",YES,YES);
-    NSString *xpOn=VIMEmulatedCPUModelWithNestedVirtualization(@"winxp",YES,YES);
-    NSCAssert([win11On containsString:@"+fsgsbase,+umip"]&&[linuxOn containsString:@"+fsgsbase,+umip"],@"UEFI Windows and Linux AMD-V include +fsgsbase,+umip");
-    NSCAssert([xpOn containsString:@"-x2apic,-pcid,-tsc-deadline"]&&![xpOn containsString:@"+x2apic"],@"WinXP AMD-V preserves XP-safe flags: %@",xpOn);
-    puts("PASS: NestedVirtualization persistence, macOS rejection, and AMD Ryzen 9 5950X SVM CPU profiles");
-}
 int main(int argc,const char **argv) {@autoreleasepool {
     id previousKeep=[NSUserDefaults.standardUserDefaults objectForKey:@"VIMKeepInstallers"];
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"VIMKeepInstallers"];
@@ -333,7 +250,6 @@ int main(int argc,const char **argv) {@autoreleasepool {
     CheckUpdateRepairs(root);
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);
-    CheckNestedVirtualization(root);
     NSURL *original=Fixture(root,@"Mojave");NSError *error=nil;VIMMachine *machine=[VIMMachine loadURL:original error:&error];NSCAssert(machine,@"Fixture loads: %@",error);
     NSString *defaultMAC=VIMNetworkMACAddress(machine.configuration);
     NSCAssert(VIMNetworkMACAddressIsValid(defaultMAC),@"UUID default MAC is valid");

@@ -20,8 +20,6 @@
 #include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "cpu.h"
-#include "svm.h"
-#include "tcg/helper-tcg.h"
 #include "host_freq.h"
 #include "accel/tcg/handoff.h"
 #include "exec/cputlb.h"
@@ -48,19 +46,6 @@
 #include "engine_api.h"
 #include "compat_segments.h"
 #include "hvdbt-write-span.h"
-
-/* Must match SVM_F_* in Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h.
- * Do not include engine_abi.h here: its R_FS/R_GS register macros collide with cpu.h. */
-#ifndef SVM_F_IN_GUEST
-#define SVM_F_IN_GUEST    (1U << 0)
-#define SVM_F_NPT_EN      (1U << 1)
-#define SVM_F_GIF         (1U << 2)
-#define SVM_F_HIF         (1U << 3)
-#define SVM_F_VINTR       (1U << 4)
-#define SVM_F_VGIF        (1U << 5)
-#define SVM_F_HOST_PAE32  (1U << 6)
-#define SVM_F_HOST_NXE    (1U << 7)
-#endif
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
@@ -69,17 +54,7 @@
 /* What the monitor's CR4_OK allows. */
 #define ENGINE_CR4 (CR4_VME_MASK | CR4_TSD_MASK | CR4_DE_MASK | CR4_PSE_MASK | CR4_PAE_MASK | CR4_MCE_MASK | CR4_PGE_MASK | CR4_PCE_MASK | CR4_OSFXSR_MASK | \
                     CR4_OSXMMEXCPT_MASK | CR4_UMIP_MASK | CR4_FSGSBASE_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK)
-#define OTHER_INTERRUPTS (CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI | CPU_INTERRUPT_INIT | CPU_INTERRUPT_SIPI | CPU_INTERRUPT_MCE | CPU_INTERRUPT_VIRQ)
-#define OTHER_INTERRUPTS_SVM (OTHER_INTERRUPTS & ~CPU_INTERRUPT_VIRQ)
-
-static inline uint32_t hvdbt_other_interrupts(CPUState *cs)
-{
-    /* When running an SVM L2 guest in HVDBT, EL1 handles V_IRQ / SVM_EXIT_VINTR
-     * directly; do not bounce back to TCG on CPU_INTERRUPT_VIRQ. */
-    return (qatomic_read(&cpu_env(cs)->hflags) & HF_GUEST_MASK)
-           ? OTHER_INTERRUPTS_SVM
-           : OTHER_INTERRUPTS;
-}
+#define OTHER_INTERRUPTS (CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI | CPU_INTERRUPT_INIT | CPU_INTERRUPT_SIPI | CPU_INTERRUPT_MCE)
 
 /* As the engine's MAX_VCPUS. */
 #define HVDBT_MAX_CPUS 16
@@ -446,7 +421,7 @@ static void hvdbt_after_device(CPUState *cs)
     if (cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL)) {
         engine_set_irq_line(HV(cs)->engine, true);
     }
-    if (cpu_test_interrupt(cs, hvdbt_other_interrupts(cs)) || !cpu_can_run(cs) || !cpu_work_list_empty(cs)) {
+    if (cpu_test_interrupt(cs, OTHER_INTERRUPTS) || !cpu_can_run(cs) || !cpu_work_list_empty(cs)) {
         engine_request_boundary_local(HV(cs)->engine);
     }
 }
@@ -614,20 +589,6 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
     hvdbt_sync_eoi_to_apic(opaque);
     hvdbt_name_device(gpa);
     address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
-    {
-        CPUState *cs = opaque;
-        HvCpu *cpu = HV(cs);
-        APICCommonState *apic = X86_CPU(cs)->apic_state;
-        if (apic && cpu->fast_host_irr && cpu->fast_irr && size == 4 &&
-            (gpa & ~0xfffULL) == (apic->apicbase & MSR_IA32_APICBASE_BASE)) {
-            uint32_t reg = (uint32_t)(gpa & 0xfffULL);
-            if (reg >= 0x200 && reg <= 0x270 && (reg & 0xf) == 0) {
-                uint32_t idx = (reg - 0x200) >> 4;
-                v |= (uint64_t)(__atomic_load_n(&cpu->fast_host_irr[idx], __ATOMIC_ACQUIRE) |
-                                __atomic_load_n(&cpu->fast_irr[idx], __ATOMIC_ACQUIRE));
-            }
-        }
-    }
     hvdbt_after_device(opaque);
     bql_unlock();
     hvdbt_qos_sample_throttled(HV((CPUState *)opaque));
@@ -1115,21 +1076,9 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
     bool custom_tsc = env->user_tsc_khz > 0;
     bool lma = !!(env->hflags & HF_LMA_MASK);
     bool pg32 = !custom_tsc && (env->cr[0] & CR0_PG_MASK);
-    bool amd_or_svm = IS_AMD_CPU(env) ||
-                      !!(env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_SVM);
 
     cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
-    if (amd_or_svm) {
-        if (leaf == 0x16 && !custom_tsc && out[0] == 0) {
-            uint32_t base_mhz = 0;
-            uint32_t max_mhz = 0;
-            x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
-            out[0] = base_mhz & 0xffffu;
-            out[1] = max_mhz & 0xffffu;
-            out[2] = max_mhz > 0 ? 100u : 0u;
-            out[3] = 0;
-        }
-    } else if (lma) {
+    if (lma) {
         if (leaf == 0) {
             uint32_t min_level = custom_tsc ? 0x15u : 0x16u;
             if (out[0] < min_level) {
@@ -1185,10 +1134,9 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
 static bool hvdbt_has_interrupt(void *opaque)
 {
     CPUState *cs = opaque;
-    uint32_t other_irqs = hvdbt_other_interrupts(cs);
     bool hard;
 
-    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | other_irqs)) {
+    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | OTHER_INTERRUPTS)) {
         /* Most interrupts are already latched in CPU_INTERRUPT_HARD; avoid taking BQL just to read it. */
         hvdbt_qos_sample_throttled(HV(cs));
         return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
@@ -1199,7 +1147,7 @@ static bool hvdbt_has_interrupt(void *opaque)
         cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
         apic_poll_irq(X86_CPU(cs)->apic_state);
     }
-    if (cpu_test_interrupt(cs, other_irqs)) { /* TCG delivers these, when the boundary stop gets back to its loop */
+    if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) { /* TCG delivers these, when the boundary stop gets back to its loop */
         engine_request_boundary_local(HV(cs)->engine);
     }
     hard = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
@@ -1245,26 +1193,6 @@ static bool hvdbt_legacy32_enabled(void)
     return enabled != 0;
 }
 
-static bool hvdbt_svm_el1_enabled(void)
-{
-    static int enabled = -1;
-    if (unlikely(enabled < 0)) {
-        const char *s = getenv("LC_HVDBT_SVM_EL1");
-        enabled = (!s || strcmp(s, "0") != 0) ? 1 : 0;
-    }
-    return enabled != 0;
-}
-
-static bool hvdbt_svm_el1_fast_enabled(void)
-{
-    static int enabled = -1;
-    if (unlikely(enabled < 0)) {
-        const char *s = getenv("LC_HVDBT_SVM_EL1_FAST");
-        enabled = (hvdbt_svm_el1_enabled() && (!s || strcmp(s, "0") != 0)) ? 1 : 0;
-    }
-    return enabled != 0;
-}
-
 static void hvdbt_hlt_init_cpu(HvCpu *cpu)
 {
     if (!qatomic_load_acquire(&cpu->hlt_init)) {
@@ -1295,7 +1223,7 @@ static inline bool hvdbt_need_boundary_exit(CPUState *cs)
            qatomic_read(&cs->unplug) ||
            !cpu_can_run(cs) ||
            !cpu_work_list_empty(cs) ||
-           cpu_test_interrupt(cs, hvdbt_other_interrupts(cs) | CPU_INTERRUPT_HALT | CPU_INTERRUPT_DEBUG);
+           cpu_test_interrupt(cs, OTHER_INTERRUPTS | CPU_INTERRUPT_HALT | CPU_INTERRUPT_DEBUG);
 }
 
 /* Dekker-safe lockless-fast-path wake of a vCPU sleeping in hvdbt_wait() (ZERO BQL; strict leaf lock).
@@ -1566,275 +1494,17 @@ static bool hvdbt_vmport(void *opaque, uint64_t regs[7], uint16_t port, unsigned
 
 /* ---- State ---- */
 
-/* Compute QEMU env->nested_pg_mode (matching get_pg_mode(host) & PG_MODE_SVM_MASK in svm_helper.c)
- * from the L1 host state saved in HSAVE when EL1 enters L2 autonomously via fast VMRUN. */
-static int hvdbt_compute_nested_pg_mode(CPUState *cs, uint64_t hsave_pa)
-{
-    uint64_t host_cr0 = x86_ldq_phys(cs, hsave_pa + offsetof(struct vmcb, save.cr0));
-    if (!(host_cr0 & CR0_PG_MASK)) {
-        return 0;
-    }
-    uint64_t host_cr4 = x86_ldq_phys(cs, hsave_pa + offsetof(struct vmcb, save.cr4));
-    uint64_t host_efer = x86_ldq_phys(cs, hsave_pa + offsetof(struct vmcb, save.efer));
-    int pg_mode = 0;
-
-    if (host_cr4 & CR4_PAE_MASK) {
-        pg_mode |= PG_MODE_PAE;
-        if (host_efer & MSR_EFER_NXE) {
-            pg_mode |= PG_MODE_NXE;
-        }
-    }
-    if (host_cr4 & CR4_PSE_MASK) {
-        pg_mode |= PG_MODE_PSE;
-    }
-    if (host_efer & MSR_EFER_LMA) {
-        pg_mode |= PG_MODE_LMA;
-        if (host_cr4 & CR4_LA57_MASK) {
-            pg_mode |= PG_MODE_LA57;
-        }
-    }
-    return pg_mode & PG_MODE_SVM_MASK;
-}
-
-static void hvdbt_load_vmcb_seg_cache(CPUState *cs, hwaddr addr, X86Seg seg)
-{
-    CPUX86State *env = cpu_env(cs);
-    uint16_t sel = x86_lduw_phys(cs, addr + offsetof(struct vmcb_seg, selector));
-    uint64_t base = x86_ldq_phys(cs, addr + offsetof(struct vmcb_seg, base));
-    uint32_t limit = x86_ldl_phys(cs, addr + offsetof(struct vmcb_seg, limit));
-    uint16_t attrib = x86_lduw_phys(cs, addr + offsetof(struct vmcb_seg, attrib));
-    uint32_t flags = ((uint32_t)(attrib & 0xff) << 8) | ((uint32_t)(attrib & 0x0f00) << 12);
-    uint16_t shift_amt = 64 - cpu_x86_virtual_addr_width(env);
-
-    base = (uint64_t)(((int64_t)base << shift_amt) >> shift_amt);
-    cpu_x86_load_seg_cache(env, seg, sel, base, limit, flags);
-}
-
-static bool hvdbt_walk_npt(CPUState *cs, uint64_t gpa, uint64_t *hpa_out)
-{
-    CPUX86State *env = cpu_env(cs);
-    int pg_mode = env->nested_pg_mode;
-    uint64_t pte;
-    uint64_t page_size;
-
-    if (pg_mode & PG_MODE_LMA) {
-        bool la57 = !!(pg_mode & PG_MODE_LA57);
-        uint64_t table = env->nested_cr3 & PG_ADDRESS_MASK;
-        if (la57) {
-            uint64_t pml5e = x86_ldq_phys(cs, table + (((gpa >> 48) & 0x1ff) << 3));
-            if (!(pml5e & PG_PRESENT_MASK)) {
-                return false;
-            }
-            table = pml5e & PG_ADDRESS_MASK;
-        }
-        uint64_t pml4e = x86_ldq_phys(cs, table + (((gpa >> 39) & 0x1ff) << 3));
-        if (!(pml4e & PG_PRESENT_MASK)) {
-            return false;
-        }
-        uint64_t pdpe = x86_ldq_phys(cs, (pml4e & PG_ADDRESS_MASK) + (((gpa >> 30) & 0x1ff) << 3));
-        if (!(pdpe & PG_PRESENT_MASK)) {
-            return false;
-        }
-        if (pdpe & PG_PSE_MASK) {
-            pte = pdpe;
-            page_size = 1ULL << 30;
-        } else {
-            uint64_t pde = x86_ldq_phys(cs, (pdpe & PG_ADDRESS_MASK) + (((gpa >> 21) & 0x1ff) << 3));
-            if (!(pde & PG_PRESENT_MASK)) {
-                return false;
-            }
-            if (pde & PG_PSE_MASK) {
-                pte = pde;
-                page_size = 1ULL << 21;
-            } else {
-                pte = x86_ldq_phys(cs, (pde & PG_ADDRESS_MASK) + (((gpa >> 12) & 0x1ff) << 3));
-                if (!(pte & PG_PRESENT_MASK)) {
-                    return false;
-                }
-                page_size = 4096;
-            }
-        }
-    } else if (pg_mode & PG_MODE_PAE) {
-        if (gpa >> 32) {
-            return false;
-        }
-        uint64_t pdpe = x86_ldq_phys(cs, (env->nested_cr3 & ~0x1fULL) + (((gpa >> 30) & 3) << 3));
-        if (!(pdpe & PG_PRESENT_MASK)) {
-            return false;
-        }
-        uint64_t pde = x86_ldq_phys(cs, (pdpe & PG_ADDRESS_MASK) + (((gpa >> 21) & 0x1ff) << 3));
-        if (!(pde & PG_PRESENT_MASK)) {
-            return false;
-        }
-        if (pde & PG_PSE_MASK) {
-            pte = pde;
-            page_size = 1ULL << 21;
-        } else {
-            pte = x86_ldq_phys(cs, (pde & PG_ADDRESS_MASK) + (((gpa >> 12) & 0x1ff) << 3));
-            if (!(pte & PG_PRESENT_MASK)) {
-                return false;
-            }
-            page_size = 4096;
-        }
-    } else {
-        return false;
-    }
-    uint64_t mask = page_size - 1;
-    *hpa_out = (pte & PG_ADDRESS_MASK & ~mask) | (gpa & mask);
-    return true;
-}
-
-static bool hvdbt_walk_gva_npt(CPUState *cs, uint64_t va, uint64_t *hpa_out)
-{
-    CPUX86State *env = cpu_env(cs);
-    uint64_t l2_gpa;
-
-    if (!(env->cr[0] & CR0_PG_MASK)) {
-        l2_gpa = (env->hflags & HF_LMA_MASK) ? va : (uint32_t)va;
-        return hvdbt_walk_npt(cs, l2_gpa, hpa_out);
-    }
-    if (env->hflags & HF_LMA_MASK) {
-        bool la57 = !!(env->cr[4] & CR4_LA57_MASK);
-        int shift = la57 ? 56 : 47;
-        int64_t sext = (int64_t)va >> shift;
-        if (sext != 0 && sext != -1) {
-            return false;
-        }
-        uint64_t table = env->cr[3] & PG_ADDRESS_MASK;
-        uint64_t hpa;
-        if (la57) {
-            if (!hvdbt_walk_npt(cs, table + (((va >> 48) & 0x1ff) << 3), &hpa)) {
-                return false;
-            }
-            uint64_t pml5e = x86_ldq_phys(cs, hpa);
-            if (!(pml5e & PG_PRESENT_MASK)) {
-                return false;
-            }
-            table = pml5e & PG_ADDRESS_MASK;
-        }
-        if (!hvdbt_walk_npt(cs, table + (((va >> 39) & 0x1ff) << 3), &hpa)) {
-            return false;
-        }
-        uint64_t pml4e = x86_ldq_phys(cs, hpa);
-        if (!(pml4e & PG_PRESENT_MASK)) {
-            return false;
-        }
-        if (!hvdbt_walk_npt(cs, (pml4e & PG_ADDRESS_MASK) + (((va >> 30) & 0x1ff) << 3), &hpa)) {
-            return false;
-        }
-        uint64_t pdpe = x86_ldq_phys(cs, hpa);
-        if (!(pdpe & PG_PRESENT_MASK)) {
-            return false;
-        }
-        if (pdpe & PG_PSE_MASK) {
-            uint64_t mask = (1ULL << 30) - 1;
-            l2_gpa = (pdpe & PG_ADDRESS_MASK & ~mask) | (va & mask);
-        } else {
-            if (!hvdbt_walk_npt(cs, (pdpe & PG_ADDRESS_MASK) + (((va >> 21) & 0x1ff) << 3), &hpa)) {
-                return false;
-            }
-            uint64_t pde = x86_ldq_phys(cs, hpa);
-            if (!(pde & PG_PRESENT_MASK)) {
-                return false;
-            }
-            if (pde & PG_PSE_MASK) {
-                uint64_t mask = (1ULL << 21) - 1;
-                l2_gpa = (pde & PG_ADDRESS_MASK & ~mask) | (va & mask);
-            } else {
-                if (!hvdbt_walk_npt(cs, (pde & PG_ADDRESS_MASK) + (((va >> 12) & 0x1ff) << 3), &hpa)) {
-                    return false;
-                }
-                uint64_t pte = x86_ldq_phys(cs, hpa);
-                if (!(pte & PG_PRESENT_MASK)) {
-                    return false;
-                }
-                l2_gpa = (pte & PG_ADDRESS_MASK) | (va & 0xfffULL);
-            }
-        }
-    } else if (env->cr[4] & CR4_PAE_MASK) {
-        uint32_t va32 = (uint32_t)va;
-        uint64_t hpa;
-        if (!hvdbt_walk_npt(cs, (env->cr[3] & 0xffffffe0ULL) + (((va32 >> 30) & 3) << 3), &hpa)) {
-            return false;
-        }
-        uint64_t pdpe = x86_ldq_phys(cs, hpa);
-        if (!(pdpe & PG_PRESENT_MASK)) {
-            return false;
-        }
-        if (!hvdbt_walk_npt(cs, (pdpe & PG_ADDRESS_MASK) + (((va32 >> 21) & 0x1ff) << 3), &hpa)) {
-            return false;
-        }
-        uint64_t pde = x86_ldq_phys(cs, hpa);
-        if (!(pde & PG_PRESENT_MASK)) {
-            return false;
-        }
-        if (pde & PG_PSE_MASK) {
-            uint64_t mask = (1ULL << 21) - 1;
-            l2_gpa = (pde & PG_ADDRESS_MASK & ~mask) | (va32 & mask);
-        } else {
-            if (!hvdbt_walk_npt(cs, (pde & PG_ADDRESS_MASK) + (((va32 >> 12) & 0x1ff) << 3), &hpa)) {
-                return false;
-            }
-            uint64_t pte = x86_ldq_phys(cs, hpa);
-            if (!(pte & PG_PRESENT_MASK)) {
-                return false;
-            }
-            l2_gpa = (pte & PG_ADDRESS_MASK) | (va32 & 0xfffULL);
-        }
-    } else {
-        uint32_t va32 = (uint32_t)va;
-        uint64_t hpa;
-        if (!hvdbt_walk_npt(cs, (env->cr[3] & 0xfffff000ULL) + (((va32 >> 22) & 0x3ff) << 2), &hpa)) {
-            return false;
-        }
-        uint32_t pde = x86_ldl_phys(cs, hpa);
-        if (!(pde & PG_PRESENT_MASK)) {
-            return false;
-        }
-        if ((env->cr[4] & CR4_PSE_MASK) && (pde & PG_PSE_MASK)) {
-            uint64_t base = ((uint64_t)(pde & 0xffc00000U)) |
-                            (((uint64_t)((pde >> 13) & 0xffU)) << 32);
-            l2_gpa = base | (va32 & 0x3fffffULL);
-        } else {
-            if (!hvdbt_walk_npt(cs, (uint64_t)(pde & 0xfffff000U) + (((va32 >> 12) & 0x3ff) << 2), &hpa)) {
-                return false;
-            }
-            uint32_t pte = x86_ldl_phys(cs, hpa);
-            if (!(pte & PG_PRESENT_MASK)) {
-                return false;
-            }
-            l2_gpa = (uint64_t)(pte & 0xfffff000U) | (va32 & 0xfffULL);
-        }
-    }
-    return hvdbt_walk_npt(cs, l2_gpa, hpa_out);
-}
-
 static bool hvdbt_read_descriptor(CPUState *cs, uint16_t sel, uint32_t *e, unsigned words)
 {
     CPUX86State *env = cpu_env(cs);
     uint64_t table = sel & 4 ? env->ldt.base : env->gdt.base;
     uint64_t addr = table + (sel & ~7);
     uint8_t bytes[16];
-    size_t len = words * 4;
 
     if (!(env->hflags & HF_LMA_MASK)) {
         addr = (uint32_t)addr;
     }
-    if ((env->hflags & HF_GUEST_MASK) && (env->hflags2 & HF2_NPT_MASK)) {
-        size_t done = 0;
-        while (done < len) {
-            uint64_t va = (env->hflags & HF_LMA_MASK) ? (addr + done) : (uint32_t)(addr + done);
-            uint64_t hpa;
-            if (!hvdbt_walk_gva_npt(cs, va, &hpa)) {
-                return false;
-            }
-            size_t chunk = MIN(len - done, (size_t)(4096 - (va & 0xfffULL)));
-            for (size_t k = 0; k < chunk; k++) {
-                bytes[done + k] = x86_ldub_phys(cs, hpa + k);
-            }
-            done += chunk;
-        }
-    } else if (cpu_memory_rw_debug(cs, addr, bytes, len, false)) {
+    if (cpu_memory_rw_debug(cs, addr, bytes, words * 4, false)) {
         return false;
     }
     for (unsigned i = 0; i < words; i++) {
@@ -1902,15 +1572,9 @@ static void hvdbt_put_state(CPUState *cs)
             s.gpr[i] = (uint32_t)env->regs[i];
         }
     }
-    bool in_guest = !!(env->hflags & HF_GUEST_MASK);
-    bool keep64_aux = lma || in_guest;
     {
         APICCommonState *apic = X86_CPU(cs)->apic_state;
-        /* Monitor/monitor.c gates hybrid_apic_page on !svm_in_guest(); keeping it
-         * populated across L2 entry lets EL1 fast #VMEXIT resume L1 LAPIC fast paths. */
-        bool mapped = apic &&
-                      (apic->apicbase & MSR_IA32_APICBASE_ENABLE) &&
-                      !(apic->apicbase & MSR_IA32_APICBASE_EXTD);
+        bool mapped = apic && (apic->apicbase & MSR_IA32_APICBASE_ENABLE) && !(apic->apicbase & MSR_IA32_APICBASE_EXTD);
         s.hybrid_apic_page = mapped ? apic->apicbase & MSR_IA32_APICBASE_BASE : 0;
         s.hybrid_icr_lo = apic ? apic->icr[0] : 0;
         s.hybrid_icr_hi = apic ? apic->icr[1] : 0;
@@ -1927,27 +1591,27 @@ static void hvdbt_put_state(CPUState *cs)
     s.lstar = env->lstar;
     s.cstar = env->cstar;
     s.sfmask = env->fmask;
-    s.fs_base = keep64_aux ? env->segs[R_FS].base : (uint32_t)env->segs[R_FS].base;
-    s.gs_base = keep64_aux ? env->segs[R_GS].base : (uint32_t)env->segs[R_GS].base;
+    s.fs_base = lma ? env->segs[R_FS].base : (uint32_t)env->segs[R_FS].base;
+    s.gs_base = lma ? env->segs[R_GS].base : (uint32_t)env->segs[R_GS].base;
     s.kernel_gs_base = env->kernelgsbase;
     s.gdt_base = lma ? env->gdt.base : (uint32_t)env->gdt.base;
     s.gdt_limit = env->gdt.limit;
     s.idt_base = lma ? env->idt.base : (uint32_t)env->idt.base;
     s.idt_limit = env->idt.limit;
-    s.tss_base = keep64_aux ? env->tr.base : (uint32_t)env->tr.base;
+    s.tss_base = lma ? env->tr.base : (uint32_t)env->tr.base;
     s.tss_limit = env->tr.limit;
     for (int i = 0; i < 6; i++) {
         s.sel[i] = env->segs[i].selector; /* the same order: es cs ss ds fs gs */
     }
     s.tr = env->tr.selector;
     s.ldtr = env->ldt.selector;
-    s.ldt_base = keep64_aux ? env->ldt.base : (uint32_t)env->ldt.base;
+    s.ldt_base = lma ? env->ldt.base : (uint32_t)env->ldt.base;
     s.ldt_limit = env->ldt.limit;
     s.compat = !(env->hflags & HF_CS64_MASK);
     s.seg_bad = hvdbt_seg_bad(env);
     s.sysenter_cs = env->sysenter_cs;
-    s.sysenter_esp = keep64_aux ? env->sysenter_esp : (uint32_t)env->sysenter_esp;
-    s.sysenter_eip = keep64_aux ? env->sysenter_eip : (uint32_t)env->sysenter_eip;
+    s.sysenter_esp = lma ? env->sysenter_esp : (uint32_t)env->sysenter_esp;
+    s.sysenter_eip = lma ? env->sysenter_eip : (uint32_t)env->sysenter_eip;
     s.cpl = env->hflags & HF_CPL_MASK;
     update_mxcsr_from_sse_status(env);
     s.mxcsr = env->mxcsr;
@@ -1973,7 +1637,7 @@ static void hvdbt_put_state(CPUState *cs)
     s.fip = env->fpip;
     s.fdp = env->fpdp;
     for (int i = 0; i < 8; i++) {
-        s.dr[i] = (i < 6 ? keep64_aux : lma) ? env->dr[i] : (uint32_t)env->dr[i];
+        s.dr[i] = lma ? env->dr[i] : (uint32_t)env->dr[i];
     }
     engine_set_state(HV(cs)->engine, &s);
     hvdbt_mirror_apic_to_ctx(cs);
@@ -1985,12 +1649,9 @@ static void hvdbt_put_state(CPUState *cs)
         uint64_t arch_cap = (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES)
                             ? env->features[FEAT_ARCH_CAPABILITIES] : 0;
         engine_set_spec_msrs(HV(cs)->engine, arch_cap, env->spec_ctrl);
-        engine_set_aux_msrs(HV(cs)->engine, env->tsc_aux, 0);
     }
 
-    /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets.
-     * Set TSC BEFORE engine_set_svm_state() so engine_set_svm_state() can derive svm_host_tsc_offset
-     * from ctx->tsc_offset cleanly in both L1 and L2 entry cases. */
+    /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */
     uint32_t khz = x86_host_freq_tsc_khz(env->user_tsc_khz);
     uint64_t num = khz > 1000000 ? khz - 1000000 : 0, den = 1000000, g = den;
     for (uint64_t r = num; r; ) { /* gcd: keeps ns * num in range, and 1.2 GHz is exactly floor(ns / 5), as cpu_get_tsc has it */
@@ -2003,94 +1664,17 @@ static void hvdbt_put_state(CPUState *cs)
      * negative bias on every CPU and hand-off, allowing time to run backwards
      * in XNU's scheduler. Use the VM clock's actual shared offset. */
     engine_set_tsc(HV(cs)->engine, cpu_get_ticks_offset(), env->tsc_offset, num / g, den / g);
-
-    {
-        EngineSvmState svm = { 0 };
-        svm.hsave_pa = env->vm_hsave;
-        svm.pat = env->pat;
-        svm.host_pat = env->svm_host_pat;
-        svm.svm_features = env->features[FEAT_SVM];
-        svm.el1_fast_enable = hvdbt_svm_el1_fast_enabled() ? 1U : 0U;
-        if (env->hflags & HF_GUEST_MASK) {
-            svm.flags |= SVM_F_IN_GUEST;
-        }
-        if (env->hflags2 & HF2_NPT_MASK) {
-            svm.flags |= SVM_F_NPT_EN;
-        }
-        if (env->hflags2 & HF2_GIF_MASK) {
-            svm.flags |= SVM_F_GIF;
-        }
-        if (env->hflags2 & HF2_HIF_MASK) {
-            svm.flags |= SVM_F_HIF;
-        }
-        if (env->hflags2 & HF2_VINTR_MASK) {
-            svm.flags |= SVM_F_VINTR;
-        }
-        if (env->hflags2 & HF2_VGIF_MASK) {
-            svm.flags |= SVM_F_VGIF;
-        }
-        if (svm.flags & SVM_F_IN_GUEST) {
-            svm.vmcb_pa = env->vm_vmcb;
-            svm.nested_cr3 = env->nested_cr3;
-            svm.intercept = env->intercept;
-            svm.intercept_cr_rw = ((uint32_t)env->intercept_cr_write << 16) |
-                                  (uint32_t)env->intercept_cr_read;
-            svm.intercept_dr_rw = ((uint32_t)env->intercept_dr_write << 16) |
-                                  (uint32_t)env->intercept_dr_read;
-            svm.intercept_excp = env->intercept_exceptions;
-            svm.int_ctl = env->int_ctl;
-            svm.int_state = (env->hflags & HF_INHIBIT_IRQ_MASK) ? 1U : 0U;
-            svm.tsc_offset = env->tsc_offset;
-            svm.iopm_base_pa = x86_ldq_phys(cs, env->vm_vmcb +
-                                            offsetof(struct vmcb, control.iopm_base_pa)) & ~0xfffULL;
-            svm.msrpm_base_pa = x86_ldq_phys(cs, env->vm_vmcb +
-                                             offsetof(struct vmcb, control.msrpm_base_pa)) & ~0xfffULL;
-            svm.asid = x86_ldl_phys(cs, env->vm_vmcb +
-                                    offsetof(struct vmcb, control.asid));
-            uint64_t host_efer = x86_ldq_phys(cs, env->vm_hsave +
-                                              offsetof(struct vmcb, save.efer));
-            uint64_t host_cr4 = x86_ldq_phys(cs, env->vm_hsave +
-                                             offsetof(struct vmcb, save.cr4));
-            if (!(host_efer & MSR_EFER_LMA)) {
-                svm.flags |= SVM_F_HOST_PAE32;
-            }
-            if ((host_efer & MSR_EFER_NXE) &&
-                ((host_efer & MSR_EFER_LMA) || (host_cr4 & CR4_PAE_MASK))) {
-                svm.flags |= SVM_F_HOST_NXE;
-            }
-            svm.tlb_ctl = env->svm_pending_tlb_ctl;
-            env->svm_pending_tlb_ctl = 0;
-        } else {
-            if (!(env->efer & MSR_EFER_LMA)) {
-                svm.flags |= SVM_F_HOST_PAE32;
-            }
-            if ((env->efer & MSR_EFER_NXE) &&
-                ((env->efer & MSR_EFER_LMA) || (env->cr[4] & CR4_PAE_MASK))) {
-                svm.flags |= SVM_F_HOST_NXE;
-            }
-        }
-        engine_set_svm_state(HV(cs)->engine, &svm);
-    }
 }
 
 static void hvdbt_get_state(CPUState *cs)
 {
     CPUX86State *env = cpu_env(cs);
     EngineX86State s;
-    EngineSvmState svm;
-    bool was_guest = (env->hflags & HF_GUEST_MASK) != 0;
-    bool was_npt = (env->hflags2 & HF2_NPT_MASK) != 0;
-    uint64_t prev_vmcb = env->vm_vmcb;
 
     hvdbt_sync_eoi_to_apic(cs);
     hvdbt_drain_fast_ipi_to_apic(cs, true);
     engine_get_state(HV(cs)->engine, &s);
-    engine_get_svm_state(HV(cs)->engine, &svm);
-    bool now_guest = (svm.flags & SVM_F_IN_GUEST) != 0;
-    bool now_npt = (svm.flags & SVM_F_NPT_EN) != 0;
     bool lma = !!(s.efer & MSR_EFER_LMA);
-    bool keep64_aux = lma || now_guest;
-
     if (lma) {
         memcpy(env->regs, s.gpr, sizeof s.gpr);
     } else {
@@ -2098,7 +1682,7 @@ static void hvdbt_get_state(CPUState *cs)
             env->regs[i] = (uint32_t)s.gpr[i];
         }
     }
-    if (X86_CPU(cs)->apic_state && !now_guest) { /* TCG may be the one to read them next, or to finish an IPI begun here */
+    if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
         X86_CPU(cs)->apic_state->icr[0] = s.hybrid_icr_lo;
         X86_CPU(cs)->apic_state->icr[1] = s.hybrid_icr_hi;
         X86_CPU(cs)->apic_state->tpr = s.hybrid_tpr;
@@ -2109,22 +1693,17 @@ static void hvdbt_get_state(CPUState *cs)
     env->cr[2] = lma ? s.cr2 : (uint32_t)s.cr2;
     env->cr[3] = lma ? s.cr3 : (uint32_t)s.cr3;
     cpu_x86_update_cr4(env, s.cr4);
-    cpu_load_efer(env, s.efer);
+    env->efer = s.efer;
     env->star = s.star;
     env->lstar = s.lstar;
     env->cstar = s.cstar;
     env->fmask = s.sfmask;
     env->sysenter_cs = s.sysenter_cs;
-    env->sysenter_esp = keep64_aux ? s.sysenter_esp : (uint32_t)s.sysenter_esp;
-    env->sysenter_eip = keep64_aux ? s.sysenter_eip : (uint32_t)s.sysenter_eip;
+    env->sysenter_esp = lma ? s.sysenter_esp : (uint32_t)s.sysenter_esp;
+    env->sysenter_eip = lma ? s.sysenter_eip : (uint32_t)s.sysenter_eip;
     env->kernelgsbase = s.kernel_gs_base;
     if (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES) {
         env->spec_ctrl = engine_get_spec_ctrl(HV(cs)->engine);
-    }
-    {
-        uint64_t tsc_aux = 0, debugctl = 0;
-        engine_get_aux_msrs(HV(cs)->engine, &tsc_aux, &debugctl);
-        env->tsc_aux = tsc_aux;
     }
     env->gdt.base = lma ? s.gdt_base : (uint32_t)s.gdt_base;
     env->gdt.limit = s.gdt_limit;
@@ -2136,82 +1715,11 @@ static void hvdbt_get_state(CPUState *cs)
         env->hflags &= ~HF_LMA_MASK;
     }
 
-    /* Authoritative bidirectional SVM state sync before segment descriptor walks,
-     * since EL1 may have executed CLGI/STGI/VMRUN/fast #VMEXIT autonomously. */
-    env->vm_hsave = svm.hsave_pa;
-    env->pat = svm.pat;
-    env->svm_host_pat = svm.host_pat;
-    if (now_guest) {
-        env->hflags |= HF_GUEST_MASK;
-    } else {
-        env->hflags &= ~HF_GUEST_MASK;
-    }
-    if (now_npt) {
-        env->hflags2 |= HF2_NPT_MASK;
-    } else {
-        env->hflags2 &= ~HF2_NPT_MASK;
-    }
-    if (svm.flags & SVM_F_GIF) {
-        env->hflags2 |= HF2_GIF_MASK;
-    } else {
-        env->hflags2 &= ~HF2_GIF_MASK;
-    }
-    if (svm.flags & SVM_F_HIF) {
-        env->hflags2 |= HF2_HIF_MASK;
-    } else {
-        env->hflags2 &= ~HF2_HIF_MASK;
-    }
-    if (svm.flags & SVM_F_VINTR) {
-        env->hflags2 |= HF2_VINTR_MASK;
-    } else {
-        env->hflags2 &= ~HF2_VINTR_MASK;
-    }
-    if (svm.flags & SVM_F_VGIF) {
-        env->hflags2 |= HF2_VGIF_MASK;
-    } else {
-        env->hflags2 &= ~HF2_VGIF_MASK;
-    }
-    if (now_guest) {
-        env->vm_vmcb = svm.vmcb_pa;
-        env->nested_cr3 = svm.nested_cr3;
-        env->intercept = svm.intercept;
-        env->intercept_cr_read = (uint16_t)(svm.intercept_cr_rw & 0xffffU);
-        env->intercept_cr_write = (uint16_t)((svm.intercept_cr_rw >> 16) & 0xffffU);
-        env->intercept_dr_read = (uint16_t)(svm.intercept_dr_rw & 0xffffU);
-        env->intercept_dr_write = (uint16_t)((svm.intercept_dr_rw >> 16) & 0xffffU);
-        env->intercept_exceptions = svm.intercept_excp;
-        env->int_ctl = svm.int_ctl;
-        env->tsc_offset = svm.tsc_offset;
-        if (ctl_has_irq(env)) {
-            cpu_interrupt(cs, CPU_INTERRUPT_VIRQ);
-        } else {
-            cpu_reset_interrupt(cs, CPU_INTERRUPT_VIRQ);
-        }
-        if (now_npt) {
-            if (!was_guest || !was_npt || !env->nested_pg_mode) {
-                env->nested_pg_mode = hvdbt_compute_nested_pg_mode(cs, env->vm_hsave);
-            }
-        } else {
-            env->nested_pg_mode = 0;
-        }
-    } else if (was_guest) {
-        env->intercept = 0;
-        env->intercept_cr_read = 0;
-        env->intercept_cr_write = 0;
-        env->intercept_dr_read = 0;
-        env->intercept_dr_write = 0;
-        env->intercept_exceptions = 0;
-        env->int_ctl = 0;
-        env->tsc_offset = 0;
-        env->nested_pg_mode = 0;
-        cpu_reset_interrupt(cs, CPU_INTERRUPT_VIRQ);
-    }
-
     if (env->tr.selector != s.tr) {
         env->tr.selector = s.tr;
         env->tr.flags = DESC_P_MASK | (11 << DESC_TYPE_SHIFT);
     }
-    env->tr.base = keep64_aux ? s.tss_base : (uint32_t)s.tss_base;
+    env->tr.base = lma ? s.tss_base : (uint32_t)s.tss_base;
     env->tr.limit = s.tss_limit;
     if (env->ldt.selector != s.ldtr) { /* the monitor's lldt keeps only the selector */
         uint32_t e[4] = { 0, 0, 0, 0 };
@@ -2219,38 +1727,10 @@ static void hvdbt_get_state(CPUState *cs)
             hvdbt_read_descriptor(cs, s.ldtr & ~4, e, lma ? 4 : 2);
         }
         uint64_t ldt_base = hvdbt_desc_base(e) | (lma ? ((uint64_t)e[2] << 32) : 0);
-        uint32_t ldt_flags = e[1];
-        if ((s.ldtr & ~3) &&
-            !((ldt_flags & DESC_P_MASK) && !(ldt_flags & DESC_S_MASK) &&
-              ((ldt_flags >> DESC_TYPE_SHIFT) & 0xf) == 2)) {
-            ldt_flags = DESC_P_MASK | (2 << DESC_TYPE_SHIFT);
-        }
-        cpu_x86_load_seg_cache(env, R_LDTR, s.ldtr, ldt_base, hvdbt_desc_limit(e), ldt_flags);
+        cpu_x86_load_seg_cache(env, R_LDTR, s.ldtr, ldt_base, hvdbt_desc_limit(e), e[1]);
     }
-    env->ldt.base = keep64_aux ? s.ldt_base : (uint32_t)s.ldt_base;
+    env->ldt.base = lma ? s.ldt_base : (uint32_t)s.ldt_base;
     env->ldt.limit = s.ldt_limit;
-
-    /* On L1 <-> L2 transitions inside EL1, seed ES/CS/SS/DS caches from VMCB or HSAVE
-     * so matching selector numbers across worlds never retain stale base/limit/flags. */
-    if (now_guest && (!was_guest || prev_vmcb != svm.vmcb_pa)) {
-        if (svm.vmcb_pa && !(svm.vmcb_pa & 0xfffULL)) {
-            hvdbt_load_vmcb_seg_cache(cs, svm.vmcb_pa + offsetof(struct vmcb, save.es), R_ES);
-            hvdbt_load_vmcb_seg_cache(cs, svm.vmcb_pa + offsetof(struct vmcb, save.cs), R_CS);
-            hvdbt_load_vmcb_seg_cache(cs, svm.vmcb_pa + offsetof(struct vmcb, save.ss), R_SS);
-            hvdbt_load_vmcb_seg_cache(cs, svm.vmcb_pa + offsetof(struct vmcb, save.ds), R_DS);
-            env->segs[R_SS].flags = (env->segs[R_SS].flags & ~DESC_DPL_MASK) |
-                                    ((s.cpl & 3) << DESC_DPL_SHIFT);
-        }
-    } else if (!now_guest && was_guest) {
-        if (svm.hsave_pa && !(svm.hsave_pa & 0xfffULL)) {
-            hvdbt_load_vmcb_seg_cache(cs, svm.hsave_pa + offsetof(struct vmcb, save.es), R_ES);
-            hvdbt_load_vmcb_seg_cache(cs, svm.hsave_pa + offsetof(struct vmcb, save.cs), R_CS);
-            hvdbt_load_vmcb_seg_cache(cs, svm.hsave_pa + offsetof(struct vmcb, save.ss), R_SS);
-            hvdbt_load_vmcb_seg_cache(cs, svm.hsave_pa + offsetof(struct vmcb, save.ds), R_DS);
-            env->segs[R_SS].flags = (env->segs[R_SS].flags & ~DESC_DPL_MASK) |
-                                    ((s.cpl & 3) << DESC_DPL_SHIFT);
-        }
-    }
     for (int i = 0; i < 6; i++) {
         hvdbt_load_segment(cs, i, s.sel[i], s.cpl);
     }
@@ -2260,19 +1740,11 @@ static void hvdbt_get_state(CPUState *cs)
     if (cs32) {
         env->segs[R_SS].flags |= DESC_B_MASK;
     }
-    env->segs[R_FS].base = keep64_aux ? s.fs_base : (uint32_t)s.fs_base;
-    env->segs[R_GS].base = keep64_aux ? s.gs_base : (uint32_t)s.gs_base;
+    env->segs[R_FS].base = lma ? s.fs_base : (uint32_t)s.fs_base;
+    env->segs[R_GS].base = lma ? s.gs_base : (uint32_t)s.gs_base;
     x86_update_hflags(env);
-    if (now_guest) {
-        env->hflags |= HF_GUEST_MASK;
-    } else {
-        env->hflags &= ~HF_GUEST_MASK;
-    }
     env->hflags = (env->hflags & ~HF_INHIBIT_IRQ_MASK) |
         (s.irq_shadow ? HF_INHIBIT_IRQ_MASK : 0);
-    if (now_guest && (svm.int_state & SVM_INTERRUPT_SHADOW_MASK)) {
-        env->hflags |= HF_INHIBIT_IRQ_MASK;
-    }
 
     cpu_set_mxcsr(env, s.mxcsr);
     env->xcr0 = s.xcr0;
@@ -2298,14 +1770,14 @@ static void hvdbt_get_state(CPUState *cs)
     {
         bool dr_addr_changed = false;
         for (int i = 0; i < 4; i++) {
-            target_ulong nv = keep64_aux ? s.dr[i] : (uint32_t)s.dr[i];
+            target_ulong nv = lma ? s.dr[i] : (uint32_t)s.dr[i];
             if (env->dr[i] != nv) {
                 env->dr[i] = nv;
                 dr_addr_changed = true;
             }
         }
-        env->dr[4] = keep64_aux ? s.dr[4] : (uint32_t)s.dr[4];
-        env->dr[5] = keep64_aux ? s.dr[5] : (uint32_t)s.dr[5];
+        env->dr[4] = lma ? s.dr[4] : (uint32_t)s.dr[4];
+        env->dr[5] = lma ? s.dr[5] : (uint32_t)s.dr[5];
         env->dr[6] = (uint32_t)s.dr[6] | DR6_FIXED_1;
         uint32_t new_dr7 = (uint32_t)s.dr[7] | DR7_FIXED_1;
         if ((uint32_t)env->dr[7] != new_dr7) {
@@ -2318,7 +1790,7 @@ static void hvdbt_get_state(CPUState *cs)
             cpu_x86_update_dr7(env, new_dr7);
         }
     }
-    /* shortcut: a whole TLB flush at every return to TCG, since guest tables (and L1/L2 NPT mode) changed unseen. */
+    /* shortcut: a whole TLB flush at every return to TCG, since guest tables changed unseen. Measure before narrowing it. */
     tlb_flush(cs);
 }
 
@@ -2730,59 +2202,31 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
     }
     char why[sizeof cpu->refused];
     bool guarded_transition = false;
-    bool in_svm_npt = false;
     why[0] = 0;
-    if (flags & HF_GUEST_MASK) {
-        if (!hvdbt_svm_el1_enabled() ||
-            !(env->hflags2 & HF2_NPT_MASK) ||
-            !(env->nested_pg_mode & (PG_MODE_LMA | PG_MODE_PAE)) ||
-            !(env->hflags2 & HF2_GIF_MASK) ||
-            !(env->cr[0] & CR0_PE_MASK) ||
-            ((flags & HF_LMA_MASK) && !(env->cr[0] & CR0_PG_MASK)) ||
-            cs->exception_index >= 0 ||
-            cpu_test_interrupt(cs, OTHER_INTERRUPTS_SVM)) {
-            snprintf(why, sizeof why, "refused: SVM guest");
-        } else {
-            in_svm_npt = true;
-        }
-    } else if (env->hflags2 & (HF2_NPT_MASK | HF2_VINTR_MASK | HF2_HIF_MASK)) {
-        /* Note: HF2_VGIF_MASK is set at CPU reset for all CPUs (cpu.c) and
-         * cleared on #VMEXIT (svm_helper.c); virtual interrupts are only active
-         * with HF_GUEST_MASK or CPU_INTERRUPT_VIRQ (handled by OTHER_INTERRUPTS). */
-        snprintf(why, sizeof why, "refused: SVM guest state");
-    } else if (!(env->hflags2 & HF2_GIF_MASK)) {
-        if (!hvdbt_svm_el1_fast_enabled() || !(env->efer & MSR_EFER_SVME)) {
-            snprintf(why, sizeof why, "refused: GIF=0");
+    if (flags & HF_INHIBIT_IRQ_MASK) {
+        /* The input ABI contains RFLAGS but not TCG's one-instruction
+         * interrupt shadow. Finish the protected instruction in TCG
+         * rather than admitting IRQs early on return to the engine. */
+        snprintf(why, sizeof why, "refused: interrupt shadow");
+        guarded_transition = true;
+    } else if (!(flags & HF_CS64_MASK)) {
+        const SegmentCache *cseg = &env->segs[R_CS], *sseg = &env->segs[R_SS];
+        if (!(flags & HF_LMA_MASK) && !legacy32_enabled) {
+            snprintf(why, sizeof why, "refused: not in long mode");
+        } else if (!(flags & HF_LMA_MASK) &&
+                   (!(env->cr[0] & CR0_PE_MASK) || !(env->cr[0] & CR0_PG_MASK))) {
+            snprintf(why, sizeof why, "refused: unpaged or real mode");
+        } else if ((flags & VM_MASK) || (env->eflags & VM_MASK)) {
+            snprintf(why, sizeof why, "refused: VM86 mode");
+        } else if (!(flags & HF_CS32_MASK) || !(flags & HF_SS32_MASK)) {
+            snprintf(why, sizeof why, "refused: 16-bit code or stack");
+            guarded_transition = (flags & HF_CS32_MASK) && !(flags & HF_CPL_MASK);
+        } else if ((flags & HF_CPL_MASK) != 0 && (flags & HF_CPL_MASK) != 3) {
+            snprintf(why, sizeof why, "refused: compatibility mode in ring 1 or 2");
+        } else if (cseg->base || cseg->limit != 0xffffffff || sseg->base || sseg->limit != 0xffffffff || (sseg->flags & DESC_E_MASK) ||
+                   engine_compat_segments_bad(hvdbt_seg_bad(env), flags & HF_CPL_MASK)) {
+            snprintf(why, sizeof why, "refused: compatibility mode, non-flat segments");
             guarded_transition = true;
-        }
-    }
-    if (!why[0]) {
-        if (flags & HF_INHIBIT_IRQ_MASK) {
-            /* The input ABI contains RFLAGS but not TCG's one-instruction
-             * interrupt shadow. Finish the protected instruction in TCG
-             * rather than admitting IRQs early on return to the engine. */
-            snprintf(why, sizeof why, "refused: interrupt shadow");
-            guarded_transition = true;
-        } else if (!(flags & HF_CS64_MASK)) {
-            const SegmentCache *cseg = &env->segs[R_CS], *sseg = &env->segs[R_SS];
-            if (!(flags & HF_LMA_MASK) && !legacy32_enabled) {
-                snprintf(why, sizeof why, "refused: not in long mode");
-            } else if (!(flags & HF_LMA_MASK) &&
-                       (!(env->cr[0] & CR0_PE_MASK) ||
-                        (!in_svm_npt && !(env->cr[0] & CR0_PG_MASK)))) {
-                snprintf(why, sizeof why, "refused: unpaged or real mode");
-            } else if ((flags & VM_MASK) || (env->eflags & VM_MASK)) {
-                snprintf(why, sizeof why, "refused: VM86 mode");
-            } else if (!(flags & HF_CS32_MASK) || !(flags & HF_SS32_MASK)) {
-                snprintf(why, sizeof why, "refused: 16-bit code or stack");
-                guarded_transition = (flags & HF_CS32_MASK) && !(flags & HF_CPL_MASK);
-            } else if ((flags & HF_CPL_MASK) != 0 && (flags & HF_CPL_MASK) != 3) {
-                snprintf(why, sizeof why, "refused: compatibility mode in ring 1 or 2");
-            } else if (cseg->base || cseg->limit != 0xffffffff || sseg->base || sseg->limit != 0xffffffff || (sseg->flags & DESC_E_MASK) ||
-                       engine_compat_segments_bad(hvdbt_seg_bad(env), flags & HF_CPL_MASK)) {
-                snprintf(why, sizeof why, "refused: compatibility mode, non-flat segments");
-                guarded_transition = true;
-            }
         }
     }
     if (why[0]) {
@@ -2909,7 +2353,6 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
     if (!cpu->fallback_quantum && !cpu->transition_guard) {
         return cflags;
     }
-    bool priv_trip = false;
     if (cpu->fallback_quantum && cpu->fallback_left > 0 && !exact) {
         CPUX86State *env = cpu_env(cs);
         uint64_t cur_cr3 = (flags & HF_LMA_MASK) ? env->cr[3] : (uint32_t)env->cr[3];
@@ -2924,7 +2367,6 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
                                              (int)(flags & HF_CPL_MASK),
                                              !(flags & HF_CS64_MASK))) {
                 trip = true;
-                priv_trip = true;
             }
         }
         if (trip) {
@@ -2961,12 +2403,8 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
     }
     unsigned count = cflags & CF_COUNT_MASK;
     if (!count) {
-        if (priv_trip) {
-            count = 1;
-        } else {
-            count = (cpu->fallback_quantum && cpu->fallback_left > 0)
-                ? MIN(cpu->fallback_left, 256u) : 256u;
-        }
+        count = (cpu->fallback_quantum && cpu->fallback_left > 0)
+            ? MIN(cpu->fallback_left, 256u) : 256u;
     }
     return (cflags & ~CF_COUNT_MASK) | CF_HANDOFF_GUARD |
         CF_NO_GOTO_TB | CF_NO_GOTO_PTR | count;
@@ -2982,16 +2420,6 @@ static void hvdbt_completed_tb(CPUState *cs, unsigned instructions)
     }
 }
 
-static bool hvdbt_is_svm_opcode(const uint8_t *buf, size_t got)
-{
-    size_t i = 0;
-    while (i < got && (buf[i] == 0x66 || buf[i] == 0x67 || (buf[i] >= 0x40 && buf[i] <= 0x4f))) {
-        i++;
-    }
-    return i + 2 < got && buf[i] == 0x0f && buf[i + 1] == 0x01 &&
-           buf[i + 2] >= 0xd8 && buf[i + 2] <= 0xdf;
-}
-
 /* Run the unsupported instruction without an interrupt ahead of it.
  * Use CEngine's x86 decoder to look ahead up to 8 instructions (stopping at
  * branches/ret/syscall): isolated rare instructions (e.g. x87 fyl2x) get
@@ -3003,8 +2431,7 @@ static void hvdbt_prepare_step(CPUState *cs)
     HvCpu *cpu = HV(cs);
     unsigned instructions = 1;
     bool lma = !!(env->hflags & HF_LMA_MASK);
-    bool allow_extend = !(env->hflags & (HF_INHIBIT_IRQ_MASK | HF_GUEST_MASK)) &&
-        (env->hflags2 & HF2_GIF_MASK) &&
+    bool allow_extend = !(env->hflags & HF_INHIBIT_IRQ_MASK) &&
         (env->cr[0] & CR0_PG_MASK) &&
         (lma || (env->cr[0] & CR0_PE_MASK)) &&
         ((env->hflags & HF_CS64_MASK) || (env->hflags & HF_CS32_MASK));
@@ -3025,8 +2452,7 @@ static void hvdbt_prepare_step(CPUState *cs)
         engine_probe_fallback_lookahead(pc, buf, got, cpl, compat,
                                         HVDBT_FALLBACK_LOOKAHEAD_INSNS, &probe);
 
-        if (probe.current_decoded && !probe.current_is_priv_or_io &&
-            !hvdbt_is_svm_opcode(buf, got)) {
+        if (probe.current_decoded && !probe.current_is_priv_or_io) {
             int64_t now_ns = g_get_monotonic_time() * 1000LL;
             uint64_t rip = pc;
             uint64_t cr3 = lma ? env->cr[3] : (uint32_t)env->cr[3];
@@ -3123,9 +2549,6 @@ static bool hvdbt_try_vmport_hb_bulk(CPUState *cs)
         return false;
     }
     CPUX86State *env = cpu_env(cs);
-    if (env->hflags & HF_GUEST_MASK) {
-        return false;
-    }
     if ((env->regs[R_EDX] & 0xffffu) != 0x5659u ||
         (uint32_t)env->regs[R_EAX] != 0x564D5868u ||
         (env->regs[R_EBX] & 0xffffu) != 0u ||
@@ -3236,22 +2659,6 @@ static void hvdbt_run(CPUState *cs)
             hvdbt_prepare_step(cs);
         }
         break;
-    case ENGINE_RUN_SVM_VMEXIT: {
-        CPUX86State *env = cpu_env(cs);
-        EngineSvmState svm;
-        engine_get_svm_state(cpu->engine, &svm);
-        if (!(env->hflags & HF_GUEST_MASK) || !svm.exit_valid) {
-            error_report("hvdbt: unexpected ENGINE_RUN_SVM_VMEXIT (hflags=0x%x, exit_valid=%u)",
-                         env->hflags, svm.exit_valid);
-            hvdbt_finish(cs);
-            break;
-        }
-        uint64_t vmcb_pa = env->vm_vmcb;
-        svm_do_vmexit(env, svm.exit_code, svm.exit_info1, svm.exit_info2, svm.exit_next_rip);
-        engine_note_write(cpu->engine, vmcb_pa & ~0xfffULL, 4096);
-        cpu->transition_guard = true;
-        break;
-    }
     case ENGINE_RUN_BOUNDARY: /* whatever asked for the stop is in TCG's loop now */
         break;
     case ENGINE_RUN_ERROR:
@@ -3284,7 +2691,7 @@ static void hvdbt_kick(CPUState *cs)
         }
     } else if (qatomic_read(&cs->stop) || qatomic_read(&cs->unplug) ||
                !cpu_work_list_empty(cs) ||
-               cpu_test_interrupt(cs, hvdbt_other_interrupts(cs) | CPU_INTERRUPT_HALT | CPU_INTERRUPT_DEBUG)) {
+               cpu_test_interrupt(cs, OTHER_INTERRUPTS | CPU_INTERRUPT_HALT | CPU_INTERRUPT_DEBUG)) {
         engine_request_boundary_local(cpu->engine);
         if (!hvdbt_try_wake_hlt(cpu)) {
             engine_kick(cpu->engine);

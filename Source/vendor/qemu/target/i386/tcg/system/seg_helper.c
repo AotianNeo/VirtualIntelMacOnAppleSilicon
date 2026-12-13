@@ -92,19 +92,15 @@ void handle_even_inj(CPUX86State *env, int intno, int is_int,
                                                           control.event_inj));
 
     if (!(event_inj & SVM_EVTINJ_VALID)) {
-        uint32_t type;
+        int type;
 
-        if (is_hw) {
-            type = (intno == EXCP02_NMI) ? SVM_EVTINJ_TYPE_NMI
-                                         : SVM_EVTINJ_TYPE_INTR;
-        } else if (is_int) {
+        if (is_int) {
             type = SVM_EVTINJ_TYPE_SOFT;
         } else {
             type = SVM_EVTINJ_TYPE_EXEPT;
         }
-        event_inj = (intno & SVM_EVTINJ_VEC_MASK) | type | SVM_EVTINJ_VALID;
-        if (!rm && type == SVM_EVTINJ_TYPE_EXEPT &&
-            exception_has_error_code(intno)) {
+        event_inj = intno | type | SVM_EVTINJ_VALID;
+        if (!rm && exception_has_error_code(intno)) {
             event_inj |= SVM_EVTINJ_VALID_ERR;
             x86_stl_phys(cs, env->vm_vmcb + offsetof(struct vmcb,
                                              control.event_inj_err),
@@ -217,13 +213,12 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
     case CPU_INTERRUPT_VIRQ:
         cpu_svm_check_intercept_param(env, SVM_EXIT_VINTR, 0, 0);
         intno = x86_ldl_phys(cs, env->vm_vmcb
-                             + offsetof(struct vmcb, control.int_vector)) &
-                0xff;
-        cpu_reset_interrupt(cs, CPU_INTERRUPT_VIRQ);
-        env->int_ctl &= ~V_IRQ_MASK;
+                             + offsetof(struct vmcb, control.int_vector));
         qemu_log_mask(CPU_LOG_INT,
                       "Servicing virtual hardware INT=0x%02x\n", intno);
         do_interrupt_x86_hardirq(env, intno, 1);
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_VIRQ);
+        env->int_ctl &= ~V_IRQ_MASK;
         break;
     }
 

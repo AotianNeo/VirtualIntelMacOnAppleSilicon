@@ -766,15 +766,6 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                     return;
                 set_bad(in, "xgetbv");
                 p++;
-            } else if (m >= 0xD8 && m <= 0xDF) {
-                // AMD-V SVM: 0=VMRUN, 1=VMMCALL, 2=VMLOAD, 3=VMSAVE, 4=STGI, 5=CLGI, 6=SKINIT, 7=INVLPGA
-                p++;
-                in->op = OP_SVM;
-                in->sub = m & 7;
-                in->opc = m;
-                in->reads = F_ARITH; // EL1 build_rflags() needs exact RFLAGS (HSAVE / #VMEXIT / #UD / #GP / FB_SVM)
-                if (in->sub == 0 || in->sub == 1 || in->sub == 6)
-                    in->writes = F_ARITH; // VMRUN / VMMCALL / SKINIT transfer control / reload RFLAGS
             } else {
                 MODRM();
                 int s = in->reg & 7;
@@ -793,7 +784,6 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             in->op = OP_CLTS;
         } else if (opc == 0x08 || opc == 0x09) {
             in->op = OP_WBINVD;
-            in->sub = (opc == 0x08) ? 1 : 0; // 1 = INVD (0F 08), 0 = WBINVD (0F 09)
         } else if (opc == 0x20 || opc == 0x22) {
             u8 m = *p++;
             in->op = OP_MOV_CR;
@@ -1784,7 +1774,6 @@ bool insn_is_terminator(const Insn *in) {
         case OP_FAR:
         case OP_FXSAVE:
         case OP_FXRSTOR:
-        case OP_SVM:
             return true;
         default:
             return false;
@@ -1792,10 +1781,6 @@ bool insn_is_terminator(const Insn *in) {
 }
 
 /* ---- Static TCG fallback lookahead & privilege-boundary classification ---- */
-
-static bool x86_insn_is_svm(const Insn *in) {
-    return in->op == OP_SVM;
-}
 
 static bool x86_decode_one_buf(u64 rip, const u8 *code, size_t avail,
                                bool compat, Insn *in, int *out_len) {
@@ -1840,8 +1825,6 @@ static bool x86_decode_one_buf(u64 rip, const u8 *code, size_t avail,
 }
 
 static bool x86_insn_is_priv_boundary(const Insn *in) {
-    if (x86_insn_is_svm(in))
-        return true;
     switch (in->op) {
         case OP_SYSCALL:
         case OP_SYSRET:
@@ -2024,9 +2007,8 @@ void engine_probe_fallback_lookahead(uint64_t rip, const uint8_t *code, size_t c
         }
         out->lookahead_scanned++;
         if (x86_insn_stops_lookahead(&next_in)) {
-            /* Stop at control-flow / privilege boundaries; only count as unsupported if OP_UD */
-            if (!x86_insn_natively_supported(&next_in, compat) &&
-                next_in.op != OP_HLT && !x86_insn_is_priv_boundary(&next_in)) {
+            /* Stop at control-flow / privilege boundaries; only count as unsupported if OP_UD/OP_HLT */
+            if (!x86_insn_natively_supported(&next_in, compat) && next_in.op != OP_HLT) {
                 out->lookahead_unsupported++;
             }
             out->stopped_at_branch = true;

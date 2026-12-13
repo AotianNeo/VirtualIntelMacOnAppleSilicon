@@ -44,7 +44,7 @@ bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint32_t *note_r
     for (uint64_t at = gpa & ~0xFFFULL; at < top; at += 4096) {
         uint32_t fr = (uint32_t)(at >> 12);
         unsigned char pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
-        if (!(pi & (PI_CODE | PI_PT | PI_NPT)) || (pi & PI_NOTE))
+        if (!(pi & (PI_CODE | PI_PT)) || (pi & PI_NOTE))
             continue;
         if (__atomic_fetch_or(&page_info[fr], PI_NOTE, __ATOMIC_SEQ_CST) & PI_NOTE)
             continue;

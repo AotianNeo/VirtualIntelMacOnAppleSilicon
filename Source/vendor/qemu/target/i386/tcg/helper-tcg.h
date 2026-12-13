@@ -100,8 +100,6 @@ void cpu_load_eflags(CPUX86State *env, int eflags, int update_mask);
 G_NORETURN void cpu_vmexit(CPUX86State *nenv, uint64_t exit_code,
                            uint64_t exit_info_1, uintptr_t retaddr);
 void do_vmexit(CPUX86State *env);
-void svm_do_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
-                   uint64_t exit_info_2, uint64_t next_rip);
 #endif
 
 /* seg_helper.c */

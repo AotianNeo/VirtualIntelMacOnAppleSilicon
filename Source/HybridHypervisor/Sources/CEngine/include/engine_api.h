@@ -62,7 +62,6 @@ typedef enum {
     ENGINE_RUN_HALTED, // hlt with nothing able to wake it
     ENGINE_RUN_ERROR, // a clear stop: engine_error_text says why
     ENGINE_RUN_FALLBACK, // hybrid only: run the instruction at state.rip elsewhere, engine_set_state, engine_run
-    ENGINE_RUN_SVM_VMEXIT, // hybrid SVM guest intercepted exit or NPF: inspect engine_get_svm_state() and call svm_do_vmexit()
 } EngineRunResult;
 
 // CPU state in QEMU's terms, to fill CPUX86State at a boundary. Segment bases beyond fs and gs are always zero in long mode.
@@ -155,40 +154,6 @@ void engine_set_platform_msrs(EngineHandle *engine, uint64_t apic_base_msr, uint
 // Hybrid: mirror IA32_ARCH_CAPABILITIES (0x10A) and IA32_SPEC_CTRL (0x48) into EL1 fast path.
 void engine_set_spec_msrs(EngineHandle *engine, uint64_t arch_capabilities, uint64_t spec_ctrl);
 uint64_t engine_get_spec_ctrl(EngineHandle *engine);
-// Hybrid: mirror MSR_TSC_AUX (0xC0000103) and MSR_IA32_DEBUGCTLMSR (0x1D9) into EL1 fast path.
-void engine_set_aux_msrs(EngineHandle *engine, uint64_t tsc_aux, uint64_t debugctl);
-void engine_get_aux_msrs(EngineHandle *engine, uint64_t *tsc_aux_out, uint64_t *debugctl_out);
-
-// Hybrid AMD-V (SVM) nested guest & Shadow-on-NPT control state.
-typedef struct {
-    uint64_t vmcb_pa;
-    uint64_t hsave_pa;
-    uint64_t nested_cr3;
-    uint64_t intercept;
-    uint64_t iopm_base_pa;
-    uint64_t msrpm_base_pa;
-    uint64_t tsc_offset;
-    uint32_t intercept_cr_rw; // bits 0..15 cr_read, bits 16..31 cr_write
-    uint32_t intercept_dr_rw; // bits 0..15 dr_read, bits 16..31 dr_write
-    uint32_t intercept_excp;
-    uint32_t int_ctl;
-    uint32_t int_state;
-    uint32_t asid;
-    uint32_t tlb_ctl;
-    uint32_t flags;           // SVM_F_* bits from engine_abi.h
-    uint32_t exit_valid;      // OUT: 1 on ENGINE_RUN_SVM_VMEXIT
-    uint64_t exit_code;       // OUT
-    uint64_t exit_info1;      // OUT
-    uint64_t exit_info2;      // OUT
-    uint64_t exit_next_rip;   // OUT
-    uint64_t pat;             // IN/OUT: current IA32_PAT (env->pat)
-    uint64_t host_pat;        // IN/OUT: L1 host IA32_PAT (env->svm_host_pat)
-    uint32_t svm_features;    // IN: QEMU env->features[FEAT_SVM]
-    uint32_t el1_fast_enable; // IN: enable EL1 fast VMRUN/VMEXIT/CLGI/STGI/VMLOAD/VMSAVE/INVLPGA
-} EngineSvmState;
-
-void engine_set_svm_state(EngineHandle *engine, const EngineSvmState *in);
-void engine_get_svm_state(EngineHandle *engine, EngineSvmState *out);
 // Hybrid: shared pointers into VM-wide c0 HPET fast-read seqlock fields (read-only from EL1).
 void engine_hpet_fast_ptrs(EngineHandle *engine, uint32_t **seq_out, uint32_t **enabled_out,
                            int64_t **offset_ns_out, uint64_t **expire_ns_out, uint64_t **floor_tick_out);
