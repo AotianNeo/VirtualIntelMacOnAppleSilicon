@@ -118,12 +118,12 @@ typedef struct {
     u32 rmap_slab_cnt;
     u32 rmap_slab[RMAP_SLAB_CAP];
     u8 fx_area[512] __attribute__((aligned(16))); // the x87 save formats, one at a time
-    // Per-vCPU 8-slot CPUID cache, invalidated on any non-HC_CPUID hostcall or CR4/XCR0 change.
+    // Per-vCPU 8-slot CPUID cache, invalidated on any non-HC_CPUID hostcall or CR4/XCR0/LMA change.
     struct {
         u64 stamp;
         u32 leaf, sub, r[4];
     } cpuid_seen[8];
-    u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0;
+    u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0, cpuid_lma;
     // Per-vCPU SYSENTER/SYSEXIT & 64-bit SYSCALL/SYSRET translation micro-caches, invalidated by ring_tx_epoch / rs_epoch / SVC_DEAD.
     u64 ring_tx_epoch;
     u64 sysenter_site_elr, sysenter_site_rip, sysenter_site_tx_epoch;
@@ -5028,6 +5028,11 @@ static void handle_data_abort(bool lower) {
         } else if (reg == 0xb0 && !a.load) { // hybrid LAPIC EOI fast path: defer edge-triggered EOI when no IRR unmasked
             hybrid_apic_eoi_fast(0);
             c->stat_mmio_vm++;
+        } else if (c->hybrid && a.load && reg >= 0x100 && reg <= 0x170 && !(reg & 15) &&
+                   !__atomic_load_n(&c->hybrid_apic_vapic, __ATOMIC_ACQUIRE)) {
+            // Hybrid LAPIC ISR MMIO fast read: c->apic_isr is authoritative across QEMU ack, EL1 fast-IPI accept, and deferred fast EOI.
+            r = c->apic_isr[(reg - 0x100) >> 4];
+            c->stat_mmio_vm++;
         } else if (reg == 0x300 || reg == 0x310) { // the kernel reads both and writes both for each IPI, and only the last write needs QEMU
             if (a.load)
                 r = reg == 0x300 ? c->apic_icr_lo : c->apic_icr_hi;
@@ -9234,10 +9239,13 @@ void mon_sync(void) {
             case SVC_CPUID: {
                 u32 leaf = (u32)c->x[0];
                 u32 subleaf = (u32)c->x[1];
-                if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0) {
+                u64 lma = (c->efer >> 10) & 1ULL;
+                if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0 || lma != me->cpuid_lma) {
                     me->cpuid_stamp++;
                     me->cpuid_cr4 = c->cr4;
                     me->cpuid_xcr0 = c->xcr0;
+                    me->cpuid_lma = lma;
+                    c->cpuid0_cached = 0;
                 }
                 __typeof__(me->cpuid_seen[0]) *seen = &me->cpuid_seen[(leaf ^ (leaf >> 29) ^ subleaf) & 7];
                 bool keep = (leaf >> 28) != 4;

@@ -1069,6 +1069,17 @@ static inline void hvdbt_qos_sample_throttled(HvCpu *cpu)
     }
 }
 
+static void hvdbt_fill_cpuid16(uint32_t out[4])
+{
+    uint32_t base_mhz = 0;
+    uint32_t max_mhz = 0;
+    x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
+    out[0] = base_mhz & 0xffffu;
+    out[1] = max_mhz & 0xffffu;
+    out[2] = max_mhz > 0 ? 100u : 0u;
+    out[3] = 0;
+}
+
 static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t out[4])
 {
     CPUState *cs = opaque;
@@ -1077,10 +1088,28 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
     bool lma = !!(env->hflags & HF_LMA_MASK);
     bool pg32 = !custom_tsc && (env->cr[0] & CR0_PG_MASK);
     uint32_t min_level = custom_tsc ? 0x15u : 0x16u;
+    bool raised_basic = (lma || pg32) && env->cpuid_level < min_level;
+    bool clamped_basic = raised_basic &&
+                         ((leaf > min_level && leaf < 0x40000000u) ||
+                          (leaf >= 0x80000000u && leaf < 0xC0000000u &&
+                           leaf > env->cpuid_xlevel) ||
+                          (leaf >= 0xC0000000u && leaf > env->cpuid_xlevel2));
 
-    /* QEMU aliases out-of-range leaves to cpuid_level. Start the extra
-     * basic leaves advertised by HVDBT at zero before applying overrides. */
-    if ((lma || pg32) && leaf > env->cpuid_level && leaf <= min_level) {
+    /* Intel SDM Vol. 2A: out-of-range basic/extended leaves clamp to the
+     * highest advertised basic leaf (min_level when HVDBT raises CPUID(0).EAX),
+     * while unimplemented leaves within the advertised range read as zero. */
+    if (clamped_basic) {
+        memset(out, 0, 4 * sizeof(*out));
+        if (min_level == 0x16u) {
+            hvdbt_fill_cpuid16(out);
+        } else {
+            x86_host_freq_get_cpuid15(env->user_tsc_khz,
+                                      &out[0], &out[1], &out[2], &out[3]);
+        }
+        return;
+    }
+
+    if (raised_basic && leaf > env->cpuid_level && leaf <= min_level) {
         memset(out, 0, 4 * sizeof(*out));
     } else {
         cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
@@ -1101,13 +1130,7 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
             x86_host_freq_get_cpuid15(env->user_tsc_khz,
                                       &out[0], &out[1], &out[2], &out[3]);
         } else if (leaf == 0x16 && !custom_tsc) {
-            uint32_t base_mhz = 0;
-            uint32_t max_mhz = 0;
-            x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
-            out[0] = base_mhz & 0xffffu;
-            out[1] = max_mhz & 0xffffu;
-            out[2] = max_mhz > 0 ? 100u : 0u;
-            out[3] = 0;
+            hvdbt_fill_cpuid16(out);
         } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
             static const char brand[48] = "12th Gen Intel(R) Core(TM) i9-12900K";
             memcpy(out, brand + (leaf - 0x80000002) * 16, 16);
@@ -1123,13 +1146,7 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
             x86_host_freq_get_cpuid15(env->user_tsc_khz,
                                       &out[0], &out[1], &out[2], &out[3]);
         } else if (leaf == 0x16) {
-            uint32_t base_mhz = 0;
-            uint32_t max_mhz = 0;
-            x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
-            out[0] = base_mhz & 0xffffu;
-            out[1] = max_mhz & 0xffffu;
-            out[2] = max_mhz > 0 ? 100u : 0u;
-            out[3] = 0;
+            hvdbt_fill_cpuid16(out);
         }
     }
     if (leaf == 0x80000007) {

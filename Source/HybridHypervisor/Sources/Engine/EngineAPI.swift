@@ -451,6 +451,9 @@ extension Engine {
         c.pointee.cr2 = s.cr2
         c.pointee.cr3 = s.cr3
         c.pointee.cr4 = s.cr4
+        if ((c.pointee.efer ^ s.efer) & (1 << 10)) != 0 {
+            c.pointee.cpuid0_cached = 0
+        }
         c.pointee.efer = s.efer
         c.pointee.star = s.star
         c.pointee.lstar = s.lstar
