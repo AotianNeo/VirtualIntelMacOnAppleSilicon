@@ -585,9 +585,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         controls.showsIndicator=NO;
         controls.image=[NSImage imageWithSystemSymbolName:@"power" accessibilityDescription:nil];
         NSMenu *menu=[[NSMenu alloc] initWithTitle:VIMLocalized(@"ui.controls", @"Controls")];
-        NSArray *titles=@[VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.reset", @"Reset…"),VIMLocalized(@"menu.restart-to-uefi-firmware", @"Restart to UEFI Firmware…"),VIMLocalized(@"session.force-stop", @"Force Stop…")];
+        NSString *fwRestartTitle=self.supportsSeaBIOSBootMenu?
+            VIMLocalized(@"menu.restart-to-bios-boot-menu", @"Restart to BIOS Boot Menu…"):
+            VIMLocalized(@"menu.restart-to-uefi-firmware", @"Restart to UEFI Firmware…");
+        NSArray *titles=@[VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.reset", @"Reset…"),fwRestartTitle,VIMLocalized(@"session.force-stop", @"Force Stop…")];
         NSArray *actions=@[NSStringFromSelector(@selector(shutdown:)),NSStringFromSelector(@selector(resetMachine:)),NSStringFromSelector(@selector(bootToUEFIFirmware:)),NSStringFromSelector(@selector(forceStop:))];
-        for(NSUInteger i=0;i<titles.count;i++){NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:titles[i] action:NSSelectorFromString(actions[i]) keyEquivalent:@""];item.target=self;if(item.action==@selector(bootToUEFIFirmware:))item.hidden=!self.supportsUEFIFirmwareBoot;[menu addItem:item];}
+        for(NSUInteger i=0;i<titles.count;i++){NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:titles[i] action:NSSelectorFromString(actions[i]) keyEquivalent:@""];item.target=self;if(item.action==@selector(bootToUEFIFirmware:))item.hidden=!self.supportsFirmwareBootMenu;[menu addItem:item];}
         menu.delegate=self;controls.menu=menu;return controls;
     }
     NSToolbarItem *gear=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];gear.label=VIMLocalized(@"ui.configure.label", @"Configure");gear.toolTip=VIMLocalized(@"session.configure-this-mac", @"Configure this Mac");
@@ -625,8 +628,21 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [config[@"FirmwareSource"] isEqual:@"ovmf"]||
         [config[@"FirmwareSource"] isEqual:@"uefi"];
 }
++ (BOOL)machineSupportsSeaBIOSBootMenu:(VIMMachine *)machine {
+    if(!machine||!machine.windowsGuest)return NO;
+    return ![self machineSupportsUEFIFirmwareBoot:machine];
+}
++ (BOOL)machineSupportsFirmwareBootMenu:(VIMMachine *)machine {
+    return [self machineSupportsUEFIFirmwareBoot:machine]||[self machineSupportsSeaBIOSBootMenu:machine];
+}
 - (BOOL)supportsUEFIFirmwareBoot {
     return [self.class machineSupportsUEFIFirmwareBoot:self.machine];
+}
+- (BOOL)supportsSeaBIOSBootMenu {
+    return [self.class machineSupportsSeaBIOSBootMenu:self.machine];
+}
+- (BOOL)supportsFirmwareBootMenu {
+    return [self.class machineSupportsFirmwareBootMenu:self.machine];
 }
 + (BOOL)openMachine:(VIMMachine *)machine error:(NSError **)error {
     return [self openMachine:machine bootToFirmware:NO error:error];
@@ -709,7 +725,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Each boot owns fresh asynchronous transports; only the native window is
     // transferred, so callbacks from an old boot cannot mutate the new one.
     VIMSession *session=[[self alloc] initWithWindow:existing.window];session.machine=machine;
-    session.bootToFirmwareOnStart=bootToFirmware&&[self machineSupportsUEFIFirmwareBoot:machine];
+    session.bootToFirmwareOnStart=bootToFirmware&&[self machineSupportsFirmwareBootMenu:machine];
     if(![VIMNetworkMode(machine.configuration) isEqual:@"shared"]) {
         session.networkClient=[VIMNetworkClient new];session.networkStarting=YES;
         if(existing)existing.window=nil;sessions[key]=session;[session showStoppedScreen];
@@ -1458,6 +1474,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(self.bootToFirmwareOnStart) {
                 [baseArguments addObjectsFromArray:@[@"-boot",@"menu=on,splash-time=5000"]];
             }
+        } else if(windowsGuest&&self.bootToFirmwareOnStart) {
+            // SeaBIOS boot menu: remap the trigger key from ESC (0x01) to F2 (BIOS INT 16h
+            // scancode 0x3c = '<') via fw_cfg etc/boot-menu-key so repeated F2 presses from
+            // firmwareBootTimer open the menu idempotently (unlike ESC, which cancels once open).
+            [baseArguments addObjectsFromArray:@[
+                @"-boot",@"menu=on,splash-time=3000",
+                @"-fw_cfg",@"name=etc/boot-menu-key,string=<",
+                @"-fw_cfg",@"name=etc/boot-menu-message,string=\nPress F2 for boot menu.\n"]];
         }
         if(useIDE) {
             NSString *driveOpt=[diskFormat isEqual:@"raw"]?
@@ -2038,7 +2062,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(win11UnattendLog.length)
         [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] %@\n",win11UnattendLog] dataUsingEncoding:NSUTF8StringEncoding]];
     if(self.bootToFirmwareOnStart)
-        [self.log writeData:[@"[Virtual Intel Mac] Booting into UEFI firmware setup\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        [self.log writeData:[(self.supportsSeaBIOSBootMenu?
+            @"[Virtual Intel Mac] Booting into SeaBIOS boot menu\n":
+            @"[Virtual Intel Mac] Booting into UEFI firmware setup\n") dataUsingEncoding:NSUTF8StringEncoding]];
     if(nestedVirtualization)
         [self.log writeData:[@"[Virtual Intel Mac] Nested Hardware Virtualization (AMD-V / SVM): enabled (AMD Ryzen 9 5950X)\n" dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
@@ -2226,15 +2252,21 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(session.bootToFirmwareOnStart) {
                 session.firmwareBootStep=0;
                 [session.firmwareBootTimer invalidate];
-                session.firmwareBootTimer=[NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer){
+                BOOL seaBIOS=session.supportsSeaBIOSBootMenu;
+                session.firmwareBootTimer=[NSTimer scheduledTimerWithTimeInterval:(seaBIOS?0.20:0.25) repeats:YES block:^(NSTimer *timer){
                     VIMSession *s=weakSelf;
                     if(!s||!s.task.running||s.shutdownRequested){[timer invalidate];s.firmwareBootTimer=nil;return;}
                     NSUInteger step=s.firmwareBootStep++;
                     NSString *key=nil;
-                    if(step<14)key=@"f2";
-                    else if(step==14)key=@"up";
-                    else if(step==15)key=@"ret";
-                    else {[timer invalidate];s.firmwareBootTimer=nil;return;}
+                    if(seaBIOS) {
+                        if(step<15)key=@"f2";
+                        else {[timer invalidate];s.firmwareBootTimer=nil;return;}
+                    } else {
+                        if(step<14)key=@"f2";
+                        else if(step==14)key=@"up";
+                        else if(step==15)key=@"ret";
+                        else {[timer invalidate];s.firmwareBootTimer=nil;return;}
+                    }
                     [s.control execute:@"send-key" arguments:@{@"keys":@[@{@"type":@"qcode",@"data":key}],@"hold-time":@50} completion:^(id res,NSError *err){}];
                 }];
             }
@@ -4242,12 +4274,18 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     if(item.action==@selector(startAgain:)){item.state=self.task.running?NSControlStateValueOn:NSControlStateValueOff;return !self.task.running;}
     if(item.action==@selector(resetMachine:))return self.task.running&&!self.forceResetRequested;
     if(item.action==@selector(bootToUEFIFirmware:)) {
-        BOOL supported=self.supportsUEFIFirmwareBoot;
+        BOOL supported=self.supportsFirmwareBootMenu;
         item.hidden=!supported;
         if(!supported)return NO;
-        item.title=self.task.running?
-            VIMLocalized(@"menu.restart-to-uefi-firmware", @"Restart to UEFI Firmware…"):
-            VIMLocalized(@"menu.start-to-uefi-firmware", @"Start to UEFI Firmware");
+        if(self.supportsSeaBIOSBootMenu) {
+            item.title=self.task.running?
+                VIMLocalized(@"menu.restart-to-bios-boot-menu", @"Restart to BIOS Boot Menu…"):
+                VIMLocalized(@"menu.start-to-bios-boot-menu", @"Start to BIOS Boot Menu");
+        } else {
+            item.title=self.task.running?
+                VIMLocalized(@"menu.restart-to-uefi-firmware", @"Restart to UEFI Firmware…"):
+                VIMLocalized(@"menu.start-to-uefi-firmware", @"Start to UEFI Firmware");
+        }
         return !self.forceResetRequested&&!self.preparing;
     }
     if(item.action==@selector(sendForceQuitKey:)||item.action==@selector(takeScreenshot:))return self.task.running&&!self.preparing;
@@ -4721,7 +4759,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     });
 }
 - (void)bootToUEFIFirmware:(id)sender {
-    if(!self.supportsUEFIFirmwareBoot)return;
+    if(!self.supportsFirmwareBootMenu)return;
     if(!self.task.running) {
         NSError *error=nil;
         if(![VIMSession openMachine:self.machine bootToFirmware:YES error:&error])VIMPresentError(error,self.window);
@@ -4737,8 +4775,13 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     };
     if(VIMSkipsDevelopmentPowerConfirmation()){restartToFirmware();return;}
     NSAlert *alert=[NSAlert new];
-    alert.messageText=VIMLocalized(@"session.restart-to-uefi-firmware-title", @"Restart to UEFI Firmware?");
-    alert.informativeText=VIMLocalized(@"session.restart-to-uefi-firmware-message", @"This forcibly restarts the virtual machine into UEFI firmware setup. Unsaved work will be lost.");
+    if(self.supportsSeaBIOSBootMenu) {
+        alert.messageText=VIMLocalized(@"session.restart-to-bios-boot-menu-title", @"Restart to BIOS Boot Menu?");
+        alert.informativeText=VIMLocalized(@"session.restart-to-bios-boot-menu-message", @"This forcibly restarts the virtual machine into the BIOS boot menu. Unsaved work will be lost.");
+    } else {
+        alert.messageText=VIMLocalized(@"session.restart-to-uefi-firmware-title", @"Restart to UEFI Firmware?");
+        alert.informativeText=VIMLocalized(@"session.restart-to-uefi-firmware-message", @"This forcibly restarts the virtual machine into UEFI firmware setup. Unsaved work will be lost.");
+    }
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert addButtonWithTitle:VIMLocalized(@"ui.restart", @"Restart")];
     VIMPresentAlert(alert,self.window,^(NSModalResponse response){

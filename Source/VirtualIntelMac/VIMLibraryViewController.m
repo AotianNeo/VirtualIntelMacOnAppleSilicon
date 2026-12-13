@@ -609,8 +609,12 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     }
     BOOL selectedRunning=[VIMSession isRunningMachine:self.selected];
     [menu addItemWithTitle:selectedRunning?VIMLocalized(@"ui.show", @"Show"):VIMLocalized(@"library.start", @"Start") action:@selector(startMachine:) keyEquivalent:@""].target=self;
-    if(!selectedRunning&&[VIMSession machineSupportsUEFIFirmwareBoot:self.selected])
-        [menu addItemWithTitle:VIMLocalized(@"menu.start-to-uefi-firmware", @"Start to UEFI Firmware") action:@selector(startMachineToUEFIFirmware:) keyEquivalent:@""].target=self;
+    if(!selectedRunning&&[VIMSession machineSupportsFirmwareBootMenu:self.selected]) {
+        NSString *fwTitle=[VIMSession machineSupportsSeaBIOSBootMenu:self.selected]?
+            VIMLocalized(@"menu.start-to-bios-boot-menu", @"Start to BIOS Boot Menu"):
+            VIMLocalized(@"menu.start-to-uefi-firmware", @"Start to UEFI Firmware");
+        [menu addItemWithTitle:fwTitle action:@selector(startMachineToUEFIFirmware:) keyEquivalent:@""].target=self;
+    }
     [menu addItemWithTitle:VIMLocalized(@"library.open-window", @"Open Window") action:@selector(openMachineWindow:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:VIMLocalized(@"library.configure", @"Configure…") action:@selector(machineSettings:) keyEquivalent:@""].target=self;
     [menu addItem:NSMenuItem.separatorItem];

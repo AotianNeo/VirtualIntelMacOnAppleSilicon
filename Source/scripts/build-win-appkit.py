@@ -12,6 +12,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -201,6 +202,56 @@ def bundle_pc_bios(qemu_src, dest_bios):
     print(f'Bundled {copied} pc-bios assets into {dest_bios}', flush=True)
 
 
+def verify_dxvk_d3d9_dref_split(dylib_path):
+    """Ensure bundled libdxvk_d3d9.0.dylib contains the Dref descriptor split patch (SRV_PS_DREF_BASE=22).
+
+    Without dxvk-d3d9-dref-split.patch, d3d9_fixed_function_frag.spv aliases
+    OpImageSampleImplicitLod and OpImageSampleDrefImplicitLod onto Binding 0,
+    causing MoltenVK/SPIRV-Cross to promote fixed-function 2D textures to
+    depth2d<float> (turning XP Chromium/Supermium black-and-white).
+    """
+    data = dylib_path.read_bytes()
+    magic = struct.pack('<I', 0x07230203)
+    pos = 0
+    found_dref_split = False
+    while True:
+        idx = data.find(magic, pos)
+        if idx < 0:
+            break
+        pos = idx + 4
+        if idx % 4 != 0 or idx + 20 > len(data):
+            continue
+        _, _, _, bound, schema = struct.unpack_from('<5I', data, idx)
+        if schema != 0 or bound == 0 or bound > 100000:
+            continue
+        off = idx + 20
+        end = min(len(data) - 4, idx + 131072)
+        has_dref_op = False
+        has_binding_22 = False
+        while off < end:
+            word = struct.unpack_from('<I', data, off)[0]
+            op = word & 0xFFFF
+            wc = word >> 16
+            if wc == 0 or off + wc * 4 > len(data):
+                break
+            if op == 71 and wc >= 4:  # OpDecorate
+                _, dec, val = struct.unpack_from('<3I', data, off + 4)
+                if dec == 33 and val == 22:  # Binding == SRV_PS_DREF_BASE
+                    has_binding_22 = True
+            elif op in (89, 90, 93, 94):  # OpImageSample[Proj]Dref*
+                has_dref_op = True
+            off += wc * 4
+        if has_dref_op and has_binding_22:
+            found_dref_split = True
+            break
+    if not found_dref_split:
+        raise RuntimeError(
+            f'Stale/unpatched {dylib_path}: embedded D3D9 fixed-function SPIR-V is missing '
+            f'Dref descriptor split (Binding 22 / SRV_PS_DREF_BASE). Rebuild DXVK with '
+            f'Source/patches/aero/dxvk-d3d9-dref-split.patch + dxbc-spirv-dref.patch.'
+        )
+
+
 def bundle_aero_runtime(aero_src, dest_aero, *, allow_missing=False):
     if not aero_src.is_dir():
         if allow_missing:
@@ -246,12 +297,16 @@ def bundle_aero_runtime(aero_src, dest_aero, *, allow_missing=False):
                     run(['/usr/bin/xattr', '-d', attr, str(dest_file)])
             relocated_libs.append(dest_file)
 
-    for required in ('libMoltenVK.dylib', 'libdxvk_d3d11.0.dylib', 'libdxvk_dxgi.0.dylib'):
+    for required in ('libMoltenVK.dylib', 'libdxvk_d3d11.0.dylib', 'libdxvk_d3d9.0.dylib', 'libdxvk_dxgi.0.dylib'):
         if not (dest_lib / required).is_file():
             if allow_missing and required != 'libMoltenVK.dylib':
                 print(f'Warning: aero-runtime missing optional/unbuilt dylib {required}; SVGA3D DXVK may be degraded', flush=True)
                 continue
             raise RuntimeError(f'Missing required aero-runtime dylib: {dest_lib / required}')
+
+    d3d9_dylib = dest_lib / 'libdxvk_d3d9.0.dylib'
+    if d3d9_dylib.is_file():
+        verify_dxvk_d3d9_dref_split(d3d9_dylib)
 
     # Ensure MoltenVK_icd.json resolves libMoltenVK.dylib relative to itself.
     icd_text = src_icd.read_text()

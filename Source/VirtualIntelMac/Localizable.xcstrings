@@ -10812,6 +10812,24 @@
         }
       }
     },
+    "menu.restart-to-bios-boot-menu": {
+      "comment": "VIMSession.m: Restart to BIOS Boot Menu…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart to BIOS Boot Menu…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新启动到BIOS启动菜单…"
+          }
+        }
+      }
+    },
     "menu.restart-to-uefi-firmware": {
       "comment": "VIMSession.m: Restart to UEFI Firmware…",
       "extractionState": "manual",
@@ -10898,6 +10916,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "关机"
+          }
+        }
+      }
+    },
+    "menu.start-to-bios-boot-menu": {
+      "comment": "VIMSession.m: Start to BIOS Boot Menu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start to BIOS Boot Menu"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动到BIOS启动菜单"
           }
         }
       }
@@ -12931,7 +12967,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在下载 VMware Tools…"
+            "value": "正在下载VMware Tools…"
           }
         }
       }
@@ -13615,7 +13651,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "安装 VMware Tools"
+            "value": "安装VMware Tools"
           }
         }
       }
@@ -14426,6 +14462,42 @@
           "stringUnit": {
             "state": "translated",
             "value": "请重启此虚拟Intel Mac一次，以完成Retina显示模式的启用。"
+          }
+        }
+      }
+    },
+    "session.restart-to-bios-boot-menu-message": {
+      "comment": "VIMSession.m: Restart to BIOS Boot Menu confirmation body",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This forcibly restarts the virtual machine into the BIOS boot menu. Unsaved work will be lost."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这会强制重启虚拟机并进入BIOS启动菜单。未保存的工作将会丢失。"
+          }
+        }
+      }
+    },
+    "session.restart-to-bios-boot-menu-title": {
+      "comment": "VIMSession.m: Restart to BIOS Boot Menu?",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart to BIOS Boot Menu?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新启动到BIOS启动菜单？"
           }
         }
       }
@@ -15811,7 +15883,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "VMware Tools 光盘已插入。请在 Windows 中打开光驱并运行 setup.exe 或 setup64.exe。"
+            "value": "VMware Tools光盘已插入。请在Windows中打开光驱并运行setup.exe或setup64.exe。"
           }
         }
       }
@@ -15829,7 +15901,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无法下载 VMware Tools（%@）。你也可以手动将 ISO 放入“下载”文件夹后重试。"
+            "value": "无法下载VMware Tools（%@）。你也可以手动将ISO放入“下载”文件夹后重试。"
           }
         }
       }
@@ -15847,7 +15919,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已插入 VMware Tools 光盘，请在 Windows 内运行安装程序。"
+            "value": "已插入VMware Tools光盘，请在Windows内运行安装程序。"
           }
         }
       }

@@ -149,8 +149,10 @@
         if(@available(macOS 27.0,*))item.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif
     }
-    if(session.supportsUEFIFirmwareBoot) {
-        NSString *fwTitle=VIMLocalized(@"menu.start-to-uefi-firmware", @"Start to UEFI Firmware");
+    if(session.supportsFirmwareBootMenu) {
+        NSString *fwTitle=session.supportsSeaBIOSBootMenu?
+            VIMLocalized(@"menu.start-to-bios-boot-menu", @"Start to BIOS Boot Menu"):
+            VIMLocalized(@"menu.start-to-uefi-firmware", @"Start to UEFI Firmware");
         NSMenuItem *fwItem=[self add:fwTitle action:@selector(bootToUEFIFirmware:) key:@"" to:actions target:session];
         fwItem.image=VIMSystemSymbolImage(@"cpu",fwTitle);fwItem.enabled=YES;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
