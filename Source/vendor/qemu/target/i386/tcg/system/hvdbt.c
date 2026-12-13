@@ -1076,11 +1076,17 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
     bool custom_tsc = env->user_tsc_khz > 0;
     bool lma = !!(env->hflags & HF_LMA_MASK);
     bool pg32 = !custom_tsc && (env->cr[0] & CR0_PG_MASK);
+    uint32_t min_level = custom_tsc ? 0x15u : 0x16u;
 
-    cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    /* QEMU aliases out-of-range leaves to cpuid_level. Start the extra
+     * basic leaves advertised by HVDBT at zero before applying overrides. */
+    if ((lma || pg32) && leaf > env->cpuid_level && leaf <= min_level) {
+        memset(out, 0, 4 * sizeof(*out));
+    } else {
+        cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    }
     if (lma) {
         if (leaf == 0) {
-            uint32_t min_level = custom_tsc ? 0x15u : 0x16u;
             if (out[0] < min_level) {
                 out[0] = min_level;
             }
@@ -1108,8 +1114,8 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
         }
     } else if (pg32) {
         if (leaf == 0) {
-            if (out[0] < 0x16u) {
-                out[0] = 0x16u;
+            if (out[0] < min_level) {
+                out[0] = min_level;
             }
         } else if (leaf == 6 && x86_host_freq_max_mhz() > 0) {
             out[2] |= CPUID_6_ECX_APERF_MPERF;
