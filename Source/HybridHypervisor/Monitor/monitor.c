@@ -5058,6 +5058,12 @@ static void handle_data_abort(bool lower) {
             c->stat_mmio++;
             hostcall(HC_MMIO);
             r = c->req_r[0];
+            // QEMU's IRR excludes fast IPIs posted to EL1. Observe both
+            // pending sets without consuming or moving a posted interrupt.
+            if (c->hybrid && a.load && reg >= 0x200 && reg <= 0x270 && !(reg & 15)) {
+                u32 word = (reg - 0x200) >> 4;
+                r |= c->apic_irr[word] | __atomic_load_n(&c->apic_host_irr[word], __ATOMIC_ACQUIRE);
+            }
             if (reg == 0x20 && a.load) {
                 me->hybrid_apic_id_val = (u32)r;
                 me->hybrid_apic_id_cached = 1;
