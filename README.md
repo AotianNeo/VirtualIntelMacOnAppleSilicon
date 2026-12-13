@@ -1,6 +1,6 @@
-# Virtual Intel Mac on Apple Silicon — Windows Edition
+# ChimeraVM
 
-Run x86 and x86-64 Windows (`XP`, `7`, `10`, `11`, `Server`) on Apple Silicon Macs with a native macOS app.
+Run x86 and x86-64 Windows (`XP`, `7`, `10`, `11`, `Server`) on Apple Silicon Macs with a native macOS app. ChimeraVM uses its own bundle identifier (`com.aotianneo.chimeravm`) so it can be installed alongside upstream `Virtual Intel Mac.app` while sharing the existing `.vintelmac` VM library.
 
 ## Performance at a Glance
 
@@ -12,7 +12,7 @@ Every push automatically builds the latest macOS Apple Silicon app in GitHub Act
 
 1. Open the [**Actions**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon/actions) tab.
 2. Click the latest green workflow run.
-3. Download **`VirtualIntelMac-WindowsEdition-arm64`** under **Artifacts** (contains `.zip`, `.dmg`, and `SHA256SUMS`).
+3. Download **`ChimeraVM-arm64`** under **Artifacts** (contains `ChimeraVM-arm64.zip`, `ChimeraVM-arm64.dmg`, and `SHA256SUMS`).
 
 Tagged releases are also available on the [**Releases**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon/releases) page.
 

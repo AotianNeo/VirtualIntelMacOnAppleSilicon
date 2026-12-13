@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducibly build HybridHypervisor, minimal QEMU, and Release Virtual Intel Mac.app.
+"""Reproducibly build HybridHypervisor, minimal QEMU, and Release ChimeraVM.app.
 
 Bundles qemu-system-x86_64, qemu-img, transitive non-system dylibs, OVMF_CODE.fd,
 x86 pc-bios firmware, and aero-runtime (DXVK / MoltenVK) inside
@@ -403,14 +403,14 @@ def configure_and_build_qemu(qemu_src, qemu_build, engine_package, jobs, *, reco
 
 
 def build_release_app(source, derived_data, *, skip=False):
-    app = derived_data / 'Build/Products/Release/Virtual Intel Mac.app'
-    if skip and (app / 'Contents/MacOS/Virtual Intel Mac').is_file():
+    app = derived_data / 'Build/Products/Release/ChimeraVM.app'
+    if skip and (app / 'Contents/MacOS/ChimeraVM').is_file():
         print(f'Reusing Release AppKit build at {app}', flush=True)
         return app
     cmd = [
         'xcodebuild',
         '-project', str(source / 'VirtualIntelMac.xcodeproj'),
-        '-scheme', 'Virtual Intel Mac',
+        '-scheme', 'ChimeraVM',
         '-configuration', 'Release',
         '-arch', 'arm64',
         'ONLY_ACTIVE_ARCH=YES',
@@ -421,7 +421,7 @@ def build_release_app(source, derived_data, *, skip=False):
         'build',
     ]
     run(cmd, cwd=source)
-    if not (app / 'Contents/MacOS/Virtual Intel Mac').is_file():
+    if not (app / 'Contents/MacOS/ChimeraVM').is_file():
         raise RuntimeError(f'Expected built app missing: {app}')
     return app
 
@@ -536,7 +536,7 @@ def stage_and_sign_bundle(
             '--entitlements', str(entitlements),
             str(runtime / 'bin/qemu-system-x86_64'),
         ])
-        strip_dev_rpaths(staged / 'Contents/MacOS/Virtual Intel Mac')
+        strip_dev_rpaths(staged / 'Contents/MacOS/ChimeraVM')
         run(['/usr/bin/codesign', '--force', '--sign', identity, str(staged)])
         run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(staged)])
 
@@ -559,7 +559,7 @@ def main():
     parser.add_argument('--engine-output', type=Path, default=None)
     parser.add_argument('--qemu-build', type=Path, default=None)
     parser.add_argument('--derived-data', type=Path, default=None)
-    parser.add_argument('--output', type=Path, default=source / 'Build/WinAppKit/Virtual Intel Mac.app')
+    parser.add_argument('--output', type=Path, default=source / 'Build/WinAppKit/ChimeraVM.app')
     parser.add_argument('--jobs', type=int, default=min(os.cpu_count() or 8, 8))
     parser.add_argument('--codesign-identity', default=os.environ.get('VIM_CODESIGN_IDENTITY', '-'))
     parser.add_argument('--auto-open-vm', default=None, help='Optional VIMAutoOpenMachine name or .vim path embedded in Info.plist')

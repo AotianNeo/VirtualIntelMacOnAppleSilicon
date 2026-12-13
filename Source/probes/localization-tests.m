@@ -26,9 +26,9 @@ int main(int argc, const char *argv[]) {
         Check([VIMLocalized(@"settings.cpu.backend.hybrid", @"Hybrid Hypervisor") isEqual:chinese?@"融合式硬件加速虚拟化":@"Hybrid Hypervisor"], @"Wrong Hybrid Hypervisor terminology");
         Check([VIMLocalized(@"settings.cpu.backend.tcg", @"TCG Emulation") isEqual:chinese?@"软件TCG模拟器":@"TCG Emulation"], @"Wrong TCG terminology");
         Check([VIMLocalized(@"settings.opengl.passthrough", @"Passthrough OpenGL") isEqual:chinese?@"透传OpenGL":@"Passthrough OpenGL"], @"Wrong Passthrough OpenGL terminology");
-        Check([VIMLocalized(@"app.name", @"Virtual Intel Mac") isEqual:chinese?@"虚拟Intel Mac":@"Virtual Intel Mac"], @"Wrong localized application name");
+        Check([VIMLocalized(@"app.name", @"ChimeraVM") isEqual:@"ChimeraVM"], @"Wrong localized application name");
         for(NSString *key in @[@"CFBundleName",@"CFBundleDisplayName"])
-            Check([[NSBundle.mainBundle objectForInfoDictionaryKey:key] isEqual:chinese?@"虚拟Intel Mac":@"Virtual Intel Mac"], @"Finder/application bundle name was not localized");
+            Check([[NSBundle.mainBundle objectForInfoDictionaryKey:key] isEqual:@"ChimeraVM"], @"Finder/application bundle name was not localized");
         Check([VIMLocalized(@"updatechecker.view-release", @"View Releases") isEqual:chinese?@"查看发布版本":@"View Releases"], @"Release browsing is unavailable when already up to date");
         NSString *credit=VIMLocalized(@"vimmachinesettings.hybrid-hypervisor-is-invented-by-sam-henri-gold-the", @"Hybrid Hypervisor is developed by Sam Henri Gold.");
         Check([credit containsString:@"Sam Henri Gold"], @"The developer's name must retain its correct spelling");

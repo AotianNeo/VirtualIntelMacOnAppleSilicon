@@ -134,13 +134,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Check the Virtual Intel Mac releases page for a version compatible with this Mac."
+            "value": "Check the ChimeraVM releases page for a version compatible with this Mac."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请前往虚拟Intel Mac发布页面，查找兼容此Mac的版本。"
+            "value": "请前往ChimeraVM发布页面，查找兼容此Mac的版本。"
           }
         }
       }
@@ -152,13 +152,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose a Virtual Intel Mac package (.vintelmac)."
+            "value": "Choose a ChimeraVM package (.vintelmac)."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请选择虚拟Intel Mac包（.vintelmac）。"
+            "value": "请选择ChimeraVM包（.vintelmac）。"
           }
         }
       }
@@ -367,13 +367,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac"
+            "value": "ChimeraVM"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac"
+            "value": "ChimeraVM"
           }
         }
       }
@@ -637,13 +637,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn off Rosetta for Virtual Intel Mac"
+            "value": "Turn off Rosetta for ChimeraVM"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "关闭虚拟Intel Mac的Rosetta运行模式"
+            "value": "关闭ChimeraVM的Rosetta运行模式"
           }
         }
       }
@@ -673,13 +673,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac Library"
+            "value": "ChimeraVM Library"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac库"
+            "value": "ChimeraVM库"
           }
         }
       }
@@ -691,13 +691,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac needs to run natively on this Apple silicon Mac. Quit the app, select it in Finder, and choose File → Get Info. Turn off “Open using Rosetta”, then open the app again."
+            "value": "ChimeraVM needs to run natively on this Apple silicon Mac. Quit the app, select it in Finder, and choose File → Get Info. Turn off “Open using Rosetta”, then open the app again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac需要在此Apple芯片Mac上原生运行。请退出应用，在访达中选中它，然后选择“文件”→“显示简介”。关闭“使用Rosetta打开”，再重新打开应用。"
+            "value": "ChimeraVM需要在此Apple芯片Mac上原生运行。请退出应用，在访达中选中它，然后选择“文件”→“显示简介”。关闭“使用Rosetta打开”，再重新打开应用。"
           }
         }
       }
@@ -709,13 +709,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac Project"
+            "value": "ChimeraVM Project"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac项目"
+            "value": "ChimeraVM项目"
           }
         }
       }
@@ -727,13 +727,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac folder"
+            "value": "ChimeraVM folder"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac文件夹"
+            "value": "ChimeraVM文件夹"
           }
         }
       }
@@ -745,13 +745,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac folder:"
+            "value": "ChimeraVM folder:"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac文件夹："
+            "value": "ChimeraVM文件夹："
           }
         }
       }
@@ -1948,13 +1948,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Create Virtual Intel Mac"
+            "value": "Create ChimeraVM"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "创建虚拟Intel Mac"
+            "value": "创建ChimeraVM"
           }
         }
       }
@@ -3657,13 +3657,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This image uses a disk format or compression method that Virtual Intel Mac can’t read. Choose an ISO, CDR or Toast image, or a DMG that is uncompressed or uses zlib, bzip2 or LZFSE compression. No conversion was attempted, and your original image hasn’t been changed."
+            "value": "This image uses a disk format or compression method that ChimeraVM can’t read. Choose an ISO, CDR or Toast image, or a DMG that is uncompressed or uses zlib, bzip2 or LZFSE compression. No conversion was attempted, and your original image hasn’t been changed."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此映像使用了虚拟Intel Mac无法读取的磁盘格式或压缩方式。请选择ISO、CDR、Toast映像，或未压缩、使用zlib、bzip2或LZFSE压缩的DMG。"
+            "value": "此映像使用了ChimeraVM无法读取的磁盘格式或压缩方式。请选择ISO、CDR、Toast映像，或未压缩、使用zlib、bzip2或LZFSE压缩的DMG。"
           }
         }
       }
@@ -3693,13 +3693,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac can’t read this image. Choose it again using Connect Image, and allow access if macOS asks."
+            "value": "ChimeraVM can’t read this image. Choose it again using Connect Image, and allow access if macOS asks."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac无法读取此映像。请使用“连接映像”重新选择，并在macOS询问时允许访问。"
+            "value": "ChimeraVM无法读取此映像。请使用“连接映像”重新选择，并在macOS询问时允许访问。"
           }
         }
       }
@@ -6411,13 +6411,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Setup couldn’t finish. Check Session Details in the Virtual Intel Mac app before trying again."
+            "value": "Setup couldn’t finish. Check Session Details in the ChimeraVM app before trying again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "设置未能完成。重试前，请在虚拟Intel Mac应用中检查“会话详情”。"
+            "value": "设置未能完成。重试前，请在ChimeraVM应用中检查“会话详情”。"
           }
         }
       }
@@ -6936,13 +6936,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Try again, or use Restart in the Virtual Intel Mac app."
+            "value": "Try again, or use Restart in the ChimeraVM app."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请重试，或在虚拟Intel Mac应用中选择“重新启动”。"
+            "value": "请重试，或在ChimeraVM应用中选择“重新启动”。"
           }
         }
       }
@@ -6970,13 +6970,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac Setup"
+            "value": "ChimeraVM Setup"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac设置"
+            "value": "ChimeraVM设置"
           }
         }
       }
@@ -7075,13 +7075,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The Intel graphics helper could not be checked. Reinstall Virtual Intel Mac and try again."
+            "value": "The Intel graphics helper could not be checked. Reinstall ChimeraVM and try again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无法检查Intel图形辅助程序。请重新安装虚拟Intel Mac后重试。"
+            "value": "无法检查Intel图形辅助程序。请重新安装ChimeraVM后重试。"
           }
         }
       }
@@ -7093,13 +7093,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The Intel graphics helper could not finish its startup check. Reinstall Virtual Intel Mac or check for a macOS update."
+            "value": "The Intel graphics helper could not finish its startup check. Reinstall ChimeraVM or check for a macOS update."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Intel图形辅助程序未能完成启动检查。请重新安装虚拟Intel Mac，或检查macOS更新。"
+            "value": "Intel图形辅助程序未能完成启动检查。请重新安装ChimeraVM，或检查macOS更新。"
           }
         }
       }
@@ -7111,13 +7111,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The Intel graphics helper is missing. Reinstall Virtual Intel Mac before starting a virtual Mac."
+            "value": "The Intel graphics helper is missing. Reinstall ChimeraVM before starting a virtual Mac."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "缺少Intel图形辅助程序。请重新安装虚拟Intel Mac后再启动虚拟Intel Mac。"
+            "value": "缺少Intel图形辅助程序。请重新安装ChimeraVM后再启动虚拟机。"
           }
         }
       }
@@ -7129,13 +7129,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac needs Rosetta for Intel graphics support on this Apple silicon Mac. Install Rosetta using Apple’s installer, then try starting your virtual Mac again."
+            "value": "ChimeraVM needs Rosetta for Intel graphics support on this Apple silicon Mac. Install Rosetta using Apple’s installer, then try starting your virtual Mac again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac需要Rosetta来为此Apple芯片Mac提供Intel图形支持。请使用Apple的安装器安装Rosetta，然后重新启动虚拟Intel Mac。"
+            "value": "ChimeraVM需要Rosetta来为此Apple芯片Mac提供Intel图形支持。请使用Apple的安装器安装Rosetta，然后重新启动虚拟机。"
           }
         }
       }
@@ -7147,13 +7147,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac requires an update for macOS %@."
+            "value": "ChimeraVM requires an update for macOS %@."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac需要更新才能在macOS %@上运行。"
+            "value": "ChimeraVM需要更新才能在macOS %@上运行。"
           }
         }
       }
@@ -7183,13 +7183,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Allow Removable Volumes for Virtual Intel Mac USB Helper in System Settings → Privacy & Security → Files and Folders, then try again."
+            "value": "Allow Removable Volumes for ChimeraVM USB Helper in System Settings → Privacy & Security → Files and Folders, then try again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请在“系统设置”→“隐私与安全性”→“文件与文件夹”中，允许虚拟Intel Mac USB Helper访问可移除宗卷，然后重试。"
+            "value": "请在“系统设置”→“隐私与安全性”→“文件与文件夹”中，允许ChimeraVM USB Helper访问可移除宗卷，然后重试。"
           }
         }
       }
@@ -7291,13 +7291,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This device contains Virtual Intel Mac or its library and cannot be connected. Move those files to another drive first."
+            "value": "This device contains ChimeraVM or its library and cannot be connected. Move those files to another drive first."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此设备包含虚拟Intel Mac或其虚拟机库，无法连接。请先将这些文件移至其他驱动器。"
+            "value": "此设备包含ChimeraVM或其虚拟机库，无法连接。请先将这些文件移至其他驱动器。"
           }
         }
       }
@@ -7309,13 +7309,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This device contains Virtual Intel Mac or its library and cannot be unmounted. Move the app and library to another drive first."
+            "value": "This device contains ChimeraVM or its library and cannot be unmounted. Move the app and library to another drive first."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此设备包含虚拟Intel Mac或其虚拟机库，无法卸载。请先将应用和虚拟机库移至其他驱动器。"
+            "value": "此设备包含ChimeraVM或其虚拟机库，无法卸载。请先将应用和虚拟机库移至其他驱动器。"
           }
         }
       }
@@ -8659,13 +8659,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This Big Sur installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Intel Mac."
+            "value": "This Big Sur installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using ChimeraVM."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此Big Sur安装器缺少Apple签名的安装包。请选择完整安装器应用，或使用虚拟Intel Mac重新下载。"
+            "value": "此Big Sur安装器缺少Apple签名的安装包。请选择完整安装器应用，或使用ChimeraVM重新下载。"
           }
         }
       }
@@ -8731,13 +8731,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This image is %@ %@. Virtual Intel Mac installs %@ only from the %@ image.\n\nDownload the supported image, or choose %@ without an installer and Virtual Intel Mac downloads it for you."
+            "value": "This image is %@ %@. ChimeraVM installs %@ only from the %@ image.\n\nDownload the supported image, or choose %@ without an installer and ChimeraVM downloads it for you."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此映像是%@ %@。虚拟Intel Mac仅支持通过%@的%@映像安装。\n\n请下载受支持的映像，或选择%@并跳过安装器选择，由虚拟Intel Mac自动下载。"
+            "value": "此映像是%@ %@。ChimeraVM仅支持通过%@的%@映像安装。\n\n请下载受支持的映像，或选择%@并跳过安装器选择，由ChimeraVM自动下载。"
           }
         }
       }
@@ -9991,13 +9991,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Shut down the virtual Mac and close any other Virtual Intel Mac session using it, then try again."
+            "value": "Shut down the virtual Mac and close any other ChimeraVM session using it, then try again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请关闭虚拟Intel Mac，并关闭正在使用它的其他虚拟Intel Mac会话，然后重试。"
+            "value": "请关闭虚拟机，并关闭正在使用它的其他ChimeraVM会话，然后重试。"
           }
         }
       }
@@ -10243,13 +10243,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Another copy of Virtual Intel Mac is organizing this library. Try again after it finishes."
+            "value": "Another copy of ChimeraVM is organizing this library. Try again after it finishes."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "另一个虚拟Intel Mac实例正在整理此虚拟机库。请等待完成后重试。"
+            "value": "另一个ChimeraVM实例正在整理此虚拟机库。请等待完成后重试。"
           }
         }
       }
@@ -10711,13 +10711,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New Virtual Intel Mac…"
+            "value": "New ChimeraVM…"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新建虚拟Intel Mac…"
+            "value": "新建ChimeraVM…"
           }
         }
       }
@@ -10747,13 +10747,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open Virtual Intel Mac…"
+            "value": "Open ChimeraVM…"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开虚拟Intel Mac…"
+            "value": "打开ChimeraVM…"
           }
         }
       }
@@ -11413,13 +11413,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This app is missing its networking helper. Open the complete Virtual Intel Mac app."
+            "value": "This app is missing its networking helper. Open the complete ChimeraVM app."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此应用缺少网络辅助程序。请打开完整的虚拟Intel Mac应用。"
+            "value": "此应用缺少网络辅助程序。请打开完整的ChimeraVM应用。"
           }
         }
       }
@@ -14149,13 +14149,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open the Apple silicon version of Virtual Intel Mac. The Intel app cannot use hardware virtualization through Rosetta."
+            "value": "Open the Apple silicon version of ChimeraVM. The Intel app cannot use hardware virtualization through Rosetta."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请打开Apple芯片版本的虚拟Intel Mac。Intel版本无法通过Rosetta使用硬件虚拟化。"
+            "value": "请打开Apple芯片版本的ChimeraVM。Intel版本无法通过Rosetta使用硬件虚拟化。"
           }
         }
       }
@@ -14167,13 +14167,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open the complete Virtual Intel Mac app to connect disk images."
+            "value": "Open the complete ChimeraVM app to connect disk images."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请打开完整的虚拟Intel Mac应用以连接磁盘映像。"
+            "value": "请打开完整的ChimeraVM应用以连接磁盘映像。"
           }
         }
       }
@@ -14725,13 +14725,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Save your work in this Mac first. Virtual Intel Mac will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again."
+            "value": "Save your work in this Mac first. ChimeraVM will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请先保存此虚拟Intel Mac中的工作。虚拟Intel Mac将准备并安装图形支持。这可能需要几分钟。请保持此虚拟Intel Mac运行，直到设置完成，然后关机并重新打开。"
+            "value": "请先保存此虚拟机中的工作。ChimeraVM将准备并安装图形支持。这可能需要几分钟。请保持此虚拟机运行，直到设置完成，然后关机并重新打开。"
           }
         }
       }
@@ -14833,13 +14833,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the Virtual Intel Mac app."
+            "value": "Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the ChimeraVM app."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无法确认设置状态。请保持此虚拟Intel Mac运行，并在虚拟Intel Mac应用中查看“会话详情”。"
+            "value": "无法确认设置状态。请保持此虚拟机运行，并在ChimeraVM应用中查看“会话详情”。"
           }
         }
       }
@@ -15535,13 +15535,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This device contains Virtual Intel Mac, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first."
+            "value": "This device contains ChimeraVM, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此设备包含虚拟Intel Mac、虚拟Intel Mac或虚拟机库，无法卸载。请先将这些文件移至其他驱动器。"
+            "value": "此设备包含ChimeraVM、虚拟机或虚拟机库，无法卸载。请先将这些文件移至其他驱动器。"
           }
         }
       }
@@ -16507,13 +16507,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Allow Virtual Intel Mac to use this Mac’s microphone."
+            "value": "Allow ChimeraVM to use this Mac’s microphone."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "允许虚拟Intel Mac使用此Mac的麦克风。"
+            "value": "允许ChimeraVM使用此Mac的麦克风。"
           }
         }
       }
@@ -18356,13 +18356,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You can allow Virtual Intel Mac to use this Mac’s microphone in Privacy settings."
+            "value": "You can allow ChimeraVM to use this Mac’s microphone in Privacy settings."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "你可以在隐私设置中，允许虚拟Intel Mac使用此Mac的麦克风。"
+            "value": "你可以在隐私设置中，允许ChimeraVM使用此Mac的麦克风。"
           }
         }
       }
@@ -21272,13 +21272,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Virtual Intel Mac %@ is available. You’re using %@."
+            "value": "ChimeraVM %@ is available. You’re using %@."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "虚拟Intel Mac %@已发布。你正在使用%@。"
+            "value": "ChimeraVM %@已发布。你正在使用%@。"
           }
         }
       }
@@ -21326,13 +21326,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You’re using Virtual Intel Mac %@."
+            "value": "You’re using ChimeraVM %@."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "你正在使用虚拟Intel Mac %@。"
+            "value": "你正在使用ChimeraVM %@。"
           }
         }
       }
@@ -21434,13 +21434,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This development build does not include USB capture. Open the complete Virtual Intel Mac app."
+            "value": "This development build does not include USB capture. Open the complete ChimeraVM app."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此开发构建不包含USB捕获功能。请打开完整的虚拟Intel Mac应用。"
+            "value": "此开发构建不包含USB捕获功能。请打开完整的ChimeraVM应用。"
           }
         }
       }
@@ -21678,13 +21678,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The Intel graphics helper is missing. Reinstall Virtual Intel Mac and try again."
+            "value": "The Intel graphics helper is missing. Reinstall ChimeraVM and try again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "缺少Intel图形辅助程序。请重新安装虚拟Intel Mac，然后重试。"
+            "value": "缺少Intel图形辅助程序。请重新安装ChimeraVM，然后重试。"
           }
         }
       }
@@ -21695,13 +21695,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The Rosetta installer is missing. Reinstall Virtual Intel Mac, then try again."
+            "value": "The Rosetta installer is missing. Reinstall ChimeraVM, then try again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "缺少Rosetta安装程序。请重新安装虚拟Intel Mac，然后重试。"
+            "value": "缺少Rosetta安装程序。请重新安装ChimeraVM，然后重试。"
           }
         }
       }
@@ -22103,13 +22103,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This %@ installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Intel Mac."
+            "value": "This %@ installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using ChimeraVM."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此%@安装程序缺少Apple签名的安装软件包。请选择完整的安装程序应用，或使用虚拟Intel Mac重新下载。"
+            "value": "此%@安装程序缺少Apple签名的安装软件包。请选择完整的安装程序应用，或使用ChimeraVM重新下载。"
           }
         }
       }
@@ -22290,13 +22290,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Use this Virtual Intel Mac folder?"
+            "value": "Use this ChimeraVM folder?"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "使用此虚拟Mac文件夹？"
+            "value": "使用此ChimeraVM文件夹？"
           }
         }
       }
@@ -22681,13 +22681,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open the complete Virtual Intel Mac app to maintain its disks."
+            "value": "Open the complete ChimeraVM app to maintain its disks."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请打开完整的虚拟Intel Mac应用以维护磁盘。"
+            "value": "请打开完整的ChimeraVM应用以维护磁盘。"
           }
         }
       }
@@ -22936,13 +22936,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Continue with Virtual Intel Mac for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."
+            "value": "Continue with ChimeraVM for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "如需运行Intel专用应用、基于OpenGL的应用，或无法使用Rosetta的插件和内核扩展，请继续使用虚拟Intel Mac。"
+            "value": "如需运行Intel专用应用、基于OpenGL的应用，或无法使用Rosetta的插件和内核扩展，请继续使用ChimeraVM。"
           }
         }
       }

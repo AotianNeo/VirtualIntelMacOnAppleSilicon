@@ -58,7 +58,7 @@ int main(void) { @autoreleasepool {
         require(!checker.checking && [checker.title isEqual:item[2]], [NSString stringWithFormat:@"HTTP/JSON %@", item]);
         if([checker.title isEqual:@"You’re Up to Date"]) {
             require(checker.offersReleases,@"up-to-date checks must still offer release browsing");
-            require([checker.detail isEqual:@"You’re using Virtual Intel Mac 1.0."],@"up-to-date copy must not mention stable releases");
+            require([checker.detail isEqual:@"You’re using ChimeraVM 1.0."],@"up-to-date copy must not mention stable releases");
         }
     }
     NSUInteger previous = requests;

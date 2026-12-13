@@ -75,7 +75,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
     if(self.stopped){completion(VIMUSBError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual Mac has stopped.")));return;}
     if(self.prepared){completion(nil);return;}
     if(self.preparing){completion(VIMUSBError(VIMLocalized(@"usbclient.usb-helper-setup-is-already-in-progress", @"USB helper setup is already in progress.")));return;}
-    if(!NSBundle.mainBundle.infoDictionary[@"VIMUSBHelperSourceHash"]){completion(VIMUSBError(VIMLocalized(@"usbclient.this-development-build-does-not-include-usb-capture-open-the", @"This development build does not include USB capture. Open the complete Virtual Intel Mac app.")));return;}
+    if(!NSBundle.mainBundle.infoDictionary[@"VIMUSBHelperSourceHash"]){completion(VIMUSBError(VIMLocalized(@"usbclient.this-development-build-does-not-include-usb-capture-open-the", @"This development build does not include USB capture. Open the complete ChimeraVM app.")));return;}
     self.preparing=YES;[self openConnection];
     [self checkWithCompletion:^(BOOL valid){
         if(valid){self.preparing=NO;self.prepared=YES;completion(nil);return;}

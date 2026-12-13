@@ -208,8 +208,8 @@ NS_INLINE NSData *VIMBuildSingleFileUnattendISOData(NSData *xmlData) {
     VIMISOWriteDirRecord(pvd+156,kIsoRoot,kSector,0x02,&dot,1);
     VIMISOFillASCII(pvd+190,128,"");
     VIMISOFillASCII(pvd+318,128,"");
-    VIMISOFillASCII(pvd+446,128,"VIRTUAL INTEL MAC");
-    VIMISOFillASCII(pvd+574,128,"VIRTUAL INTEL MAC");
+    VIMISOFillASCII(pvd+446,128,"CHIMERAVM");
+    VIMISOFillASCII(pvd+574,128,"CHIMERAVM");
     VIMISOFillASCII(pvd+702,37,"");
     VIMISOFillASCII(pvd+739,37,"");
     VIMISOFillASCII(pvd+776,37,"");
@@ -231,8 +231,8 @@ NS_INLINE NSData *VIMBuildSingleFileUnattendISOData(NSData *xmlData) {
     VIMISOWriteDirRecord(svd+156,kJolRoot,kSector,0x02,&dot,1);
     VIMISOFillUCS2BE(svd+190,128,"");
     VIMISOFillUCS2BE(svd+318,128,"");
-    VIMISOFillUCS2BE(svd+446,128,"VIRTUAL INTEL MAC");
-    VIMISOFillUCS2BE(svd+574,128,"VIRTUAL INTEL MAC");
+    VIMISOFillUCS2BE(svd+446,128,"CHIMERAVM");
+    VIMISOFillUCS2BE(svd+574,128,"CHIMERAVM");
     VIMISOFillUCS2BE(svd+702,37,"");
     VIMISOFillUCS2BE(svd+739,37,"");
     VIMISOFillUCS2BE(svd+776,37,"");

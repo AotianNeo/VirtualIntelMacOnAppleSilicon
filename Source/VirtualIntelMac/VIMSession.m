@@ -741,7 +741,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(existing){existing.window=nil;session.window.windowController=session;session.window.delegate=session;}
     if(cleanupError) {
         session.guestStatus.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.installer-cleanup-pending", @"Installer cleanup pending: %@"),cleanupError.localizedDescription];
-        [session.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Cleanup retry: %@\n",cleanupError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+        [session.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Cleanup retry: %@\n",cleanupError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
     }
     sessions[key]=session;
     NSMutableDictionary *opened=[[NSUserDefaults.standardUserDefaults dictionaryForKey:@"VIMLastOpened"] mutableCopy]?:[NSMutableDictionary dictionary];opened[SessionKey(machine)]=NSDate.date;[NSUserDefaults.standardUserDefaults setObject:opened forKey:@"VIMLastOpened"];
@@ -891,7 +891,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL appleSilicon=NO;
     int translated=0;size_t translatedSize=sizeof(translated);
     if(sysctlbyname("sysctl.proc_translated",&translated,&translatedSize,NULL,0)==0&&translated) {
-        if(error)*error=VIMSessionError(VIMLocalized(@"session.open-the-apple-silicon-version-of-virtual-intel-mac-the", @"Open the Apple silicon version of Virtual Intel Mac. The Intel app cannot use hardware virtualization through Rosetta."));
+        if(error)*error=VIMSessionError(VIMLocalized(@"session.open-the-apple-silicon-version-of-virtual-intel-mac-the", @"Open the Apple silicon version of ChimeraVM. The Intel app cannot use hardware virtualization through Rosetta."));
         return NO;
     }
 #endif
@@ -1191,7 +1191,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
         NSData *json=[NSJSONSerialization dataWithJSONObject:event options:0 error:NULL];
         NSString *line=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
-        [session.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Lifecycle: %@\n",line] dataUsingEncoding:NSUTF8StringEncoding]];
+        [session.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Lifecycle: %@\n",line] dataUsingEncoding:NSUTF8StringEncoding]];
     };
     self.guestAgent=[[VIMGuestAgent alloc] initWithSocketPath:[self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"]];
     if([@[@"mojave",@"catalina"] containsObject:self.machine.guest])
@@ -1211,7 +1211,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [session showSetupNoticeAutomatic:automatic automaticLogin:automaticLogin restarting:NO];
         };
         self.openGLSetup.logVerificationFailure=^(NSString *message){
-            [weakSelf.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] %@\n",message]
+            [weakSelf.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] %@\n",message]
                 dataUsingEncoding:NSUTF8StringEncoding]];
         };
     }
@@ -1322,7 +1322,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if([model isEqual:@"haswell"])cpu=@"Haswell,vendor=GenuineIntel,+pcid,-hle,-rtm";
         if(appleSilicon&&[model isEqual:@"haswell"])
             cpu=[cpu stringByAppendingString:@",stepping=4,-tsc-deadline,-invpcid,tsc-frequency=1200000000,vmware-cpuid-freq=off"];
-        [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Research CPU comparison: %@\n",model] dataUsingEncoding:NSUTF8StringEncoding]];
+        [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Research CPU comparison: %@\n",model] dataUsingEncoding:NSUTF8StringEncoding]];
     }
     NSString *sataDisk=@"ide-hd,bus=ide.1,drive=macos,bootindex=2,rotation_rate=1";
     NSString *nvmeDisk=@"nvme,drive=macos,serial=VIM00000001,bus=pcie.0,addr=0x8,bootindex=2";
@@ -1341,7 +1341,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [self cleanUp];return NO;
         }
         systemDiskDevice=[interface isEqual:@"nvme"]?nvmeDisk:sataDisk;
-        [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Development system disk interface: %@\n",interface] dataUsingEncoding:NSUTF8StringEncoding]];
+        [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Development system disk interface: %@\n",interface] dataUsingEncoding:NSUTF8StringEncoding]];
     }
     self.task=[NSTask new];self.task.executableURL=[NSURL fileURLWithPath:qemu];
     // Interactive VM execution is user-initiated work, not a maintenance job.
@@ -1371,7 +1371,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSUInteger effectiveCPU=(appleSilicon&&!emulation)?MIN(configuredCPU,VIMHybridMaximumVCPUs):configuredCPU;
     NSUInteger effectiveMemory=(appleSilicon&&!emulation)?MIN(configuredMemory,VIMHybridMaximumMemoryMiB):configuredMemory;
     if(effectiveCPU!=configuredCPU||effectiveMemory!=configuredMemory)
-        [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Hybrid Hypervisor capped CPU/memory for this boot: %lu cores, %lu MB (configured %lu cores, %lu MB)\n",
+        [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Hybrid Hypervisor capped CPU/memory for this boot: %lu cores, %lu MB (configured %lu cores, %lu MB)\n",
             (unsigned long)effectiveCPU,(unsigned long)effectiveMemory,(unsigned long)configuredCPU,(unsigned long)configuredMemory] dataUsingEncoding:NSUTF8StringEncoding]];
     memory=[NSString stringWithFormat:@"%lu",(unsigned long)effectiveMemory];
     BOOL earlyAppleXHCI=[@[@"lion",@"mountainlion",@"mavericks",@"yosemite"] containsObject:self.machine.guest];
@@ -1855,7 +1855,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSDictionary *nativeSetup=[NSDictionary dictionaryWithContentsOfURL:[self.machine.URL URLByAppendingPathComponent:@"State/NativeSetup.plist"]];
         BOOL stagedInstall=!self.machine.preMetalGuest&&[nativeSetup[@"InstallDispatched"] isEqual:@YES]&&
             VIMFirmwareHasStagedInstallAtURL([self.machine.URL URLByAppendingPathComponent:config[@"NVRAM"]]);
-        if(stagedInstall)[self.log writeData:[@"\n[Virtual Intel Mac] Staged macOS install: installer media left off this boot.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        if(stagedInstall)[self.log writeData:[@"\n[ChimeraVM] Staged macOS install: installer media left off this boot.\n" dataUsingEncoding:NSUTF8StringEncoding]];
         if(config[@"InstallerMedia"]&&!stagedInstall) [arguments addObjectsFromArray:@[@"-drive",[NSString stringWithFormat:@"id=installer,if=none,format=raw,%@,file=%@",
             [config[@"InstallerMediaKind"] isEqual:@"disk"]?@"snapshot=on":@"readonly=on",path(@"InstallerMedia")],
             @"-device",[config[@"InstallerMediaKind"] isEqual:@"disk"]?
@@ -1953,7 +1953,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     } else {
     [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
     environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
-    [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] CPU backend: %@\n",
+    [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] CPU backend: %@\n",
         emulation?@"Emulation (TCG)":appleSilicon?@"Hybrid Hypervisor (TCG fallback)":@"Native Hypervisor"] dataUsingEncoding:NSUTF8StringEncoding]];
     if(headlessOpenGL) {
         if(![NSFileManager.defaultManager isReadableFileAtPath:inprocessLibrary]) {
@@ -1972,7 +1972,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             environment[@"VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB"]=@"2047";
         if(!environment[@"VIM_DISPLAY_EVENT_DRIVEN"])environment[@"VIM_DISPLAY_EVENT_DRIVEN"]=@"1";
         if(![environment[@"VIM_OPENGL_VRAM_SERVICE"] length])
-            environment[@"VIM_OPENGL_VRAM_SERVICE"]=[@"com.mac.virtualintelmac.ram." stringByAppendingString:NSUUID.UUID.UUIDString];
+            environment[@"VIM_OPENGL_VRAM_SERVICE"]=[@"com.aotianneo.chimeravm.ram." stringByAppendingString:NSUUID.UUID.UUIDString];
         if(![environment[@"VIM_OPENGL_VRAM_ENDPOINT"] length])
             environment[@"VIM_OPENGL_VRAM_ENDPOINT"]=[self.runtimeDirectory stringByAppendingPathComponent:@"vram-endpoint.plist"];
         if(![environment[@"VIM_OPENGL_DISPLAY_ENDPOINT"] length])
@@ -2047,16 +2047,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.log=[NSFileHandle fileHandleForWritingAtPath:logPath];
     if(!self.log) { if(error)*error=VIMSessionError(VIMLocalized(@"session.could-not-open-the-vm-session-log", @"Could not open the VM session log."));[self cleanUp];return NO; }
     [self.log seekToEndOfFile];self.task.standardOutput=self.log;self.task.standardError=self.log;
-    [self.log writeData:[@"\n[Virtual Intel Mac] Memory ordering: normal runtime barriers\n" dataUsingEncoding:NSUTF8StringEncoding]];
-    if(referenceTCG)[self.log writeData:[@"\n[Virtual Intel Mac] Development TCG control: optional CPU fast paths disabled; graphics unchanged.\n" dataUsingEncoding:NSUTF8StringEncoding]];
-    [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] %@ runtime: %@\n",
+    [self.log writeData:[@"\n[ChimeraVM] Memory ordering: normal runtime barriers\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    if(referenceTCG)[self.log writeData:[@"\n[ChimeraVM] Development TCG control: optional CPU fast paths disabled; graphics unchanged.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] %@ runtime: %@\n",
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
     if(win11UnattendLog.length)
-        [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] %@\n",win11UnattendLog] dataUsingEncoding:NSUTF8StringEncoding]];
+        [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] %@\n",win11UnattendLog] dataUsingEncoding:NSUTF8StringEncoding]];
     if(self.bootToFirmwareOnStart)
         [self.log writeData:[(self.supportsSeaBIOSBootMenu?
-            @"[Virtual Intel Mac] Booting into SeaBIOS boot menu\n":
-            @"[Virtual Intel Mac] Booting into UEFI firmware setup\n") dataUsingEncoding:NSUTF8StringEncoding]];
+            @"[ChimeraVM] Booting into SeaBIOS boot menu\n":
+            @"[ChimeraVM] Booting into UEFI firmware setup\n") dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
         [session.control drainLifecycleEventsAfterExitWithCompletion:^{
@@ -2135,14 +2135,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     if(error)*error=VIMSessionError(VIMLocalized(@"session.the-graphics-memory-connection-could-not-be-prepared", @"The graphics memory connection could not be prepared."));
                     [self.task terminate];[self cleanUp];return NO;
                 }
-                [self.log writeData:[@"\n[Virtual Intel Mac] Shared graphics memory endpoint unavailable; using copied graphics fallback.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+                [self.log writeData:[@"\n[ChimeraVM] Shared graphics memory endpoint unavailable; using copied graphics fallback.\n" dataUsingEncoding:NSUTF8StringEncoding]];
             }
         }
     }
     if([config[@"FileSharingEnabled"] boolValue]&&[VIMNetworkMode(config) isEqual:@"shared"]) {
         self.smbService=[[VIMSMBService alloc] initWithMachine:self.machine port:[config[@"FileSharingPort"] unsignedShortValue]];
         NSError *sharingError=nil;
-        if(![self.smbService start:&sharingError])[self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] %@\n",sharingError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+        if(![self.smbService start:&sharingError])[self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] %@\n",sharingError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
     }
     [self updateInstallationActivity];
     [self showWindow:nil];[self.window makeKeyAndOrderFront:nil];
@@ -2932,7 +2932,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSString *diagnostic=[[NSString alloc] initWithData:result[@"stderr"]?:NSData.data encoding:NSUTF8StringEncoding];
         NSString *message=verified?@"Host-assembled desktop verified on Apple PVG.":
             (failure.localizedDescription?:saveError.localizedDescription?:(diagnostic.length?diagnostic:@"No matching PVG verification was returned."));
-        [session.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Host assembly: %@\n",message] dataUsingEncoding:NSUTF8StringEncoding]];
+        [session.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Host assembly: %@\n",message] dataUsingEncoding:NSUTF8StringEncoding]];
         [session refreshGuestStatus];
     };
     if(self.machine.hasHostStagedPVGVerifier) {
@@ -2985,7 +2985,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             NSString *added=[output isKindOfClass:NSData.class]?[[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding]:nil;
             added=[added stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             if(added.length)[current.log writeData:[[NSString stringWithFormat:
-                @"\n[Virtual Intel Mac] Software Update: ignoring %@\n",[added stringByReplacingOccurrencesOfString:@"\n" withString:@", "]]
+                @"\n[ChimeraVM] Software Update: ignoring %@\n",[added stringByReplacingOccurrencesOfString:@"\n" withString:@", "]]
                 dataUsingEncoding:NSUTF8StringEncoding]];
         }];
     }];
@@ -3032,7 +3032,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     NSNumber *trim=VIMObservedTabletTrim(registry);
                     if(trim)live.automaticTabletTrim=trim.unsignedIntegerValue;
                     live.tabletTrim=VIMConfiguredTabletTrim(live.machine.editableConfiguration,live.automaticTabletTrim);
-                    [live.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Tablet range removal: %@ (applied %lu%%)\n",
+                    [live.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Tablet range removal: %@ (applied %lu%%)\n",
                         trim?:@"none",(unsigned long)live.tabletTrim] dataUsingEncoding:NSUTF8StringEncoding]];
                 }
             }
@@ -3473,7 +3473,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if([@[@"unmanaged",@"unsupported",@"setup-unavailable"] containsObject:phase]){
             [session dismissSetupNotice];
             if([phase isEqual:@"setup-unavailable"])
-                [session.log writeData:[@"\n[Virtual Intel Mac] Automatic OpenGL setup left the current system unchanged; continuing desktop monitoring.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+                [session.log writeData:[@"\n[ChimeraVM] Automatic OpenGL setup left the current system unchanged; continuing desktop monitoring.\n" dataUsingEncoding:NSUTF8StringEncoding]];
             session.openGLDesktopMonitoring=YES;[session refreshGuestStatus];return;
         }
         if([phase isEqual:@"recovery"]){
@@ -3595,7 +3595,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMSession *session=weakSelf;
         if(session.guestAgent!=agent||!session.task.running)return;
         session.guestPending=NO;
-        if(!ok)[session.log writeData:[@"\n[Virtual Intel Mac] Mavericks File Sharing compatibility could not be applied.\n"
+        if(!ok)[session.log writeData:[@"\n[ChimeraVM] Mavericks File Sharing compatibility could not be applied.\n"
             dataUsingEncoding:NSUTF8StringEncoding]];
         [session refreshGuestStatus];
     };
@@ -3700,13 +3700,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.guestStatus.toolTip=message;
     if(![message isEqual:self.lastGuestMessage]) {
         self.lastGuestMessage=message;
-        [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Guest status: %@\n",message] dataUsingEncoding:NSUTF8StringEncoding]];
+        [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Guest status: %@\n",message] dataUsingEncoding:NSUTF8StringEncoding]];
     }
     [self.guestTimer invalidate];
     if(!error&&!self.shutdownRequested&&!self.preparing&&!self.preparationRequested&&!self.relaunchForGraphics) {
         NSError *nativeError=nil;
         if([self.machine prepareNativeBigSurDisplayWithGuestReport:report error:&nativeError]) {
-            [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Installed %@ has native PVG; switching Setup Assistant to accelerated graphics. Guest patches and installer cleanup remain pending.\n",VIMSystemTitleForGuest(self.machine.guest)] dataUsingEncoding:NSUTF8StringEncoding]];
+            [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Installed %@ has native PVG; switching Setup Assistant to accelerated graphics. Guest patches and installer cleanup remain pending.\n",VIMSystemTitleForGuest(self.machine.guest)] dataUsingEncoding:NSUTF8StringEncoding]];
             [self handoffToGraphics];
             self.guestStatus.stringValue=[NSString stringWithFormat:VIMLocalized(@"vimsession.starting-native-graphics-for-setup-assistant", @"Starting native %@ graphics for Setup Assistant…"),VIMSystemTitleForGuest(self.machine.guest)];
             return;
@@ -3764,7 +3764,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 VIMSession *session=weakSelf;if(!session.task.running||![session.runtimeDirectory isEqual:runtime])return;
                 session.bootPolicyPending=NO;
                 NSString *message=ready?VIMLocalized(@"session.guest-privacy-compatibility-verified", @"Guest privacy compatibility verified."):failure.localizedDescription;
-                [session.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Boot policy: %@\n",message?:@"Verification did not finish; legacy boot retained."] dataUsingEncoding:NSUTF8StringEncoding]];
+                [session.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Boot policy: %@\n",message?:@"Verification did not finish; legacy boot retained."] dataUsingEncoding:NSUTF8StringEncoding]];
                 NSDictionary *policy=[NSDictionary dictionaryWithContentsOfURL:[session.machine.URL URLByAppendingPathComponent:@"State/BootPolicy.plist"]];
                 if(ready&&![report[@"DesktopRunning"] isEqual:@YES]&&
                    [policy[@"RecoveryBootSessionUUID"] isEqual:boot]&&
@@ -3797,7 +3797,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             session.guestPending=NO;
             NSString *message=failure.localizedDescription?:[[NSString alloc] initWithData:
                 result[[result[@"exitcode"] isEqual:@0]?@"stdout":@"stderr"]?:NSData.data encoding:NSUTF8StringEncoding];
-            [session.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Mojave app preferences: %@\n",message?:@"No result returned."] dataUsingEncoding:NSUTF8StringEncoding]];
+            [session.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Mojave app preferences: %@\n",message?:@"No result returned."] dataUsingEncoding:NSUTF8StringEncoding]];
             [session refreshGuestStatus];
         }];return;
     }
@@ -3815,7 +3815,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSError *claimError=nil;
         if([self.machine claimAutomaticInstallationWithGuestReport:report error:&claimError]) {
             self.preparationRequested=YES;self.installationRequested=YES;self.automaticInstallation=YES;
-            [self.log writeData:[@"\n[Virtual Intel Mac] macOS setup completed; beginning initial graphics installation.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+            [self.log writeData:[@"\n[ChimeraVM] macOS setup completed; beginning initial graphics installation.\n" dataUsingEncoding:NSUTF8StringEncoding]];
         } else if(claimError)self.guestStatus.stringValue=claimError.localizedDescription;
     }
     if(!error&&boot.length&&[report[@"SetupComplete"] isEqual:@YES])
@@ -3848,10 +3848,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSError *claimError=nil;
         if([self.machine claimAutomaticUpdateRepairWithGuestReport:report error:&claimError]) {
             self.repairRequested=YES;self.verifiedUpdateRepair=YES;
-            [self.log writeData:[@"\n[Virtual Intel Mac] Guest macOS build changed; beginning graphics repair from the updated system files.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+            [self.log writeData:[@"\n[ChimeraVM] Guest macOS build changed; beginning graphics repair from the updated system files.\n" dataUsingEncoding:NSUTF8StringEncoding]];
         } else if(claimError) {
             self.guestStatus.stringValue=claimError.localizedDescription;
-            [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Automatic update repair: %@\n",claimError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+            [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Automatic update repair: %@\n",claimError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
         }
     }
     if(self.repairRequested&&!error&&([report[@"DesktopRunning"] isEqual:@YES]||self.verifiedUpdateRepair)&&
@@ -3902,7 +3902,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 // tiles); size the guest again now rather than at a resize.
                 if(verified) {
                     CGFloat limit=session.machine.guestDisplayMaxWidth;
-                    [session.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Display: widest guest display %@\n",
+                    [session.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Display: widest guest display %@\n",
                         limit?[NSString stringWithFormat:@"%.0f pixels",limit]:@"unlimited"] dataUsingEncoding:NSUTF8StringEncoding]];
                     session.lastRequestedSize=NSZeroSize;[session scheduleResize];
                 }
@@ -3918,7 +3918,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                      [result[@"Phase"] isEqual:@"awaiting-reboot"]?VIMLocalized(@"session.installation-status-recovered-restart-required-for-graphics-verification", @"Installation status recovered — restart required for graphics verification"):
                      [NSString stringWithFormat:VIMLocalized(@"session.installation-status", @"Installation status: %@"),result[@"Phase"]?:@"unknown"]));
                 session.guestStatus.stringValue=message;
-                [session.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Reconciliation: %@\n",message] dataUsingEncoding:NSUTF8StringEncoding]];
+                [session.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Reconciliation: %@\n",message] dataUsingEncoding:NSUTF8StringEncoding]];
                 // Console discovery may have completed while this read-only
                 // check held preparing=YES. Resume clipboard provisioning now,
                 // not at the next minute-long desktop status refresh. Do not
@@ -3946,7 +3946,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             // Migrate pre-selector installations once. Subsequent renderer
             // changes only add/remove the PCI endpoint at the next launch.
             self.repairRequested=YES;self.explicitRepair=YES;
-            [self.log writeData:[@"\n[Virtual Intel Mac] Installing Mojave boot-time OpenGL selection support.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+            [self.log writeData:[@"\n[ChimeraVM] Installing Mojave boot-time OpenGL selection support.\n" dataUsingEncoding:NSUTF8StringEncoding]];
             [self refreshGuestStatus];return;
         }
     }
@@ -3998,10 +3998,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                             if(installError) {
                                 BOOL restored=[outcome[@"Phase"] isEqual:@"rolled-back"];
                                 [current.guestProgress updateMode:restored?@"failed":@"working" fraction:restored?0:-1
-                                    message:restored?VIMLocalized(@"session.setup-couldn-t-finish-the-original-system-files-were-restored", @"Setup couldn’t finish. The original system files were restored."):VIMLocalized(@"session.setup-status-couldn-t-be-confirmed-keep-this-mac-running", @"Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the Virtual Intel Mac app.")
+                                    message:restored?VIMLocalized(@"session.setup-couldn-t-finish-the-original-system-files-were-restored", @"Setup couldn’t finish. The original system files were restored."):VIMLocalized(@"session.setup-status-couldn-t-be-confirmed-keep-this-mac-running", @"Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the ChimeraVM app.")
                                     completion:nil];
                             }
-                            [current.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Installation: %@\n",result] dataUsingEncoding:NSUTF8StringEncoding]];
+                            [current.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Installation: %@\n",result] dataUsingEncoding:NSUTF8StringEncoding]];
                             current.reconciledBoot=nil;
                             if(!installError&&current.task.running&&
                                [outcome[@"Phase"] isEqual:@"awaiting-reboot"]&&[outcome[@"RebootRequired"] isEqual:@YES]&&
@@ -4028,7 +4028,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 NSString *message=failure.localizedDescription?:VIMLocalized(@"session.guest-files-prepared-installation-pending", @"Guest files prepared — installation pending");
                 session.guestStatus.stringValue=message;
                 if(!failure)[session.guestProgress updateMode:@"complete" fraction:1 message:VIMLocalized(@"session.support-files-are-prepared-no-system-files-were-installed", @"Support files are prepared. No system files were installed.") completion:nil];
-                [session.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Preparation: %@\n",message] dataUsingEncoding:NSUTF8StringEncoding]];
+                [session.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Preparation: %@\n",message] dataUsingEncoding:NSUTF8StringEncoding]];
                 // Explicit request runs once. No automatic retry of uncertain writes.
                 session.guestTimer=[NSTimer scheduledTimerWithTimeInterval:60 repeats:NO block:^(NSTimer *timer){[weakSession refreshGuestStatus];}];
             }];
@@ -4062,7 +4062,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             // Retry only through the ordinary cold readiness pass. A slow TCG
             // hot-plug must not become an immediate status/selection loop.
             self.displaySelectionRetryAfter=[NSDate dateWithTimeIntervalSinceNow:60];
-            [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Initial display selection pending: %@\n",failure.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+            [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Initial display selection pending: %@\n",failure.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
         } else self.displaySelectionRetryAfter=nil;
     };
     [self applyDisplayMode:self.displayMode completion:^(NSDictionary *observed,NSError *failure){
@@ -4076,7 +4076,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         // available; no guest restart, driver reinstall or cache rebuild here.
         if(failure&&self.hostAssemblyDisplayBootstrap&&self.displayPolicyRestartRequired&&
            [self.displayMode isEqual:@"retina"]) {
-            [self.log writeData:[@"\n[Virtual Intel Mac] Initial Big Sur display: selecting available More Space mode until Retina modes are ready.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+            [self.log writeData:[@"\n[ChimeraVM] Initial Big Sur display: selecting available More Space mode until Retina modes are ready.\n" dataUsingEncoding:NSUTF8StringEncoding]];
             [self applyDisplayMode:@"space" completion:selected];
         } else selected(observed,failure);
     }];
@@ -4109,7 +4109,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             session.displayView.displaySleeping=YES;session.statePanel.hidden=NO;
             session.stateLabel.stringValue=[session.status.stringValue stringByAppendingString:VIMLocalized(@"session.open-controls-session-details-for-more-information", @". Open Controls → Session Details for more information.")];
         }
-        NSData *line=[[NSString stringWithFormat:@"\n[Virtual Intel Mac] QEMU state: %@\n",state] dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *line=[[NSString stringWithFormat:@"\n[ChimeraVM] QEMU state: %@\n",state] dataUsingEncoding:NSUTF8StringEncoding];
         [session.log writeData:line];
     }];
 }
@@ -4663,7 +4663,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
     for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
     NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
-    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Intel Mac, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
+    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains ChimeraVM, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
     void (^connect)(void)=^{
         VIMSession *session=weakSelf;if(!session.task.running)return;
         session.usbOperationPending=YES;
@@ -4877,7 +4877,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
             self.lastRequestedSize=NSMakeSize(width,height);
             self.observedDisplayMode=observed;
             if(self.hostAssemblyDisplayBootstrap)
-                [self.log writeData:[@"\n[Virtual Intel Mac] Host-assembled Big Sur selected its desktop display mode.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+                [self.log writeData:[@"\n[ChimeraVM] Host-assembled Big Sur selected its desktop display mode.\n" dataUsingEncoding:NSUTF8StringEncoding]];
             self.hostAssemblyDisplayBootstrap=NO;
             if(saveError)failure=saveError;
             [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
@@ -5004,7 +5004,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         if(ok){if(powerOnly)session.powerConfiguredBoot=boot;else {session.clipboardFailure=nil;session.clipboardConfiguredBoot=boot;}[bridge awaitGuestHandshake];}
         else {
             NSString *message=[NSString stringWithFormat:@"Guest %@ %@ did not finish.",powerOnly?@"display-power observer":@"clipboard",step];
-            if(![session.clipboardFailure isEqual:message])[session.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] %@\n",message] dataUsingEncoding:NSUTF8StringEncoding]];
+            if(![session.clipboardFailure isEqual:message])[session.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] %@\n",message] dataUsingEncoding:NSUTF8StringEncoding]];
             [bridge stop];if(powerOnly)session.powerBridge=nil;else {session.clipboardFailure=message;session.clipboard=nil;}
         }
         // Let the independent clipboard provision after display setup releases
@@ -5187,7 +5187,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     NSString *root=VIMDevelopmentSourceRoot();
     NSString *tool=root.length?[NSDictionary dictionaryWithContentsOfFile:[root stringByAppendingPathComponent:@"Build/RuntimeLocation.plist"]][@"Directory"]:
         [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/bin"];
-    if(!tool.length){completion(VIMSessionError(VIMLocalized(@"session.open-the-complete-virtual-intel-mac-app-to-connect-disk", @"Open the complete Virtual Intel Mac app to connect disk images.")));return;}
+    if(!tool.length){completion(VIMSessionError(VIMLocalized(@"session.open-the-complete-virtual-intel-mac-app-to-connect-disk", @"Open the complete ChimeraVM app to connect disk images.")));return;}
     VIMCheckOpticalImage(path,format,[tool stringByAppendingPathComponent:@"qemu-img"],apply);
 }
 - (void)ensureImageDevice:(NSUInteger)slot completion:(void (^)(NSError *))completion {
@@ -5434,7 +5434,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     BOOL repair=[NSFileManager.defaultManager fileExistsAtPath:journal.path];
     NSAlert *alert=[NSAlert new];alert.messageText=repair?VIMLocalized(@"session.repair-graphics-support", @"Repair graphics support?"):VIMLocalized(@"session.finish-graphics-setup", @"Finish graphics setup?");
     VIMSetInstallerAlertIcon(alert,self.machine.guest);
-    alert.informativeText=repair?VIMLocalized(@"session.save-your-work-first-we-ll-check-the-previous-installation", @"Save your work first. We’ll check the previous installation, retain its recovery records, and prepare fresh graphics support for this macOS build. Keep this Mac running until repair finishes, then restart it. An unfinished or uncertain installation will not be replaced."):VIMLocalized(@"session.save-your-work-in-this-mac-first-virtual-intel-mac", @"Save your work in this Mac first. Virtual Intel Mac will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again.");
+    alert.informativeText=repair?VIMLocalized(@"session.save-your-work-first-we-ll-check-the-previous-installation", @"Save your work first. We’ll check the previous installation, retain its recovery records, and prepare fresh graphics support for this macOS build. Keep this Mac running until repair finishes, then restart it. An unfinished or uncertain installation will not be replaced."):VIMLocalized(@"session.save-your-work-in-this-mac-first-virtual-intel-mac", @"Save your work in this Mac first. ChimeraVM will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again.");
     [alert addButtonWithTitle:repair?VIMLocalized(@"ui.repair", @"Repair"):VIMLocalized(@"session.finish-setup", @"Finish Setup")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
         if(response!=NSAlertFirstButtonReturn||!self.task.running)return;
@@ -5481,7 +5481,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
             // modal alert here can outlive an otherwise successful shutdown.
             self.guestStatus.stringValue=VIMLocalized(@"session.the-shutdown-request-couldn-t-be-confirmed-this-mac-may", @"The shutdown request couldn’t be confirmed. This Mac may already be shutting down. If it stays on, choose Shut Down inside the virtual Mac, or use Force Stop.");
             self.guestStatus.toolTip=connectionError.localizedDescription;
-            [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Shutdown connection: %@\n",connectionError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+            [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Shutdown connection: %@\n",connectionError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
             return;
         }
         [self.guestAgent requestShutdownWithCompletion:^(NSError *error){

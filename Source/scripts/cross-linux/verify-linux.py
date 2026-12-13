@@ -28,7 +28,7 @@ def main():
 
     print("=== [L1] Mach-O Architecture, Dylib Closure & Forbidden Framework Audit ===", flush=True)
     machos = [
-        app / "Contents/MacOS/Virtual Intel Mac",
+        app / "Contents/MacOS/ChimeraVM",
         rt / "bin/qemu-system-x86_64",
         rt / "bin/qemu-img",
         *sorted(p for p in (rt / "lib").glob("*.dylib") if not p.is_symlink()),
@@ -92,12 +92,14 @@ def main():
         if not req.is_file():
             fail(f"Missing bundle asset: {req}")
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-    if info.get("CFBundleExecutable") != "Virtual Intel Mac":
+    if info.get("CFBundleExecutable") != "ChimeraVM":
         fail(f"Unexpected CFBundleExecutable: {info.get('CFBundleExecutable')}")
+    if info.get("CFBundleIdentifier") != "com.aotianneo.chimeravm":
+        fail(f"Unexpected CFBundleIdentifier: {info.get('CFBundleIdentifier')}")
     icd = json.loads((rt / "aero-runtime/share/vulkan/icd.d/MoltenVK_icd.json").read_text())
     if icd["ICD"]["library_path"] != "../../../lib/libMoltenVK.dylib":
         fail(f"Unexpected MoltenVK ICD path: {icd}")
-    subprocess.run(["unzip", "-tq", str(dist / "VirtualIntelMac-WindowsEdition-arm64.zip")], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["unzip", "-tq", str(dist / "ChimeraVM-arm64.zip")], check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dist, check=True)
     print("PASS [L2]: CodeResources, Hypervisor entitlement, assets, zip & SHA256SUMS verified.", flush=True)
 

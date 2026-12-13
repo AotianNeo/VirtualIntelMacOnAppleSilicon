@@ -38,7 +38,7 @@
 }
 @end
 
-static NSPasteboardType const VIMLibraryDragType=@"com.mac.virtualintelmac.library-row";
+static NSPasteboardType const VIMLibraryDragType=@"com.aotianneo.chimeravm.library-row";
 @interface VIMLibraryLabel : NSTextField
 @end
 @implementation VIMLibraryLabel
@@ -238,7 +238,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     if(self.view.window.toolbar)return;
     NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:@"VIMLibraryToolbar"];
     toolbar.delegate=self;toolbar.displayMode=NSToolbarDisplayModeIconOnly;
-    self.view.window.title=VIMLocalized(@"app.virtual-intel-mac-library", @"Virtual Intel Mac Library");self.view.window.titleVisibility=NSWindowTitleVisible;
+    self.view.window.title=VIMLocalized(@"app.virtual-intel-mac-library", @"ChimeraVM Library");self.view.window.titleVisibility=NSWindowTitleVisible;
     self.view.window.toolbar=toolbar;VIMApplyToolbarAppearance(self.view.window);
     self.view.window.tabbingMode=NSWindowTabbingModeDisallowed;
     [self sizeLibraryWindow];
@@ -695,7 +695,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         if(lock<0||fstat(lock,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||flock(lock,LOCK_EX|LOCK_NB)) {
             if(lock>=0)close(lock);
             NSAlert *busy=[NSAlert new];busy.messageText=VIMLocalized(@"library.this-mac-can-t-be-deleted-right-now", @"This Mac can’t be deleted right now");
-            busy.informativeText=VIMLocalized(@"library.shut-down-the-virtual-mac-and-close-any-other-virtual", @"Shut down the virtual Mac and close any other Virtual Intel Mac session using it, then try again.");
+            busy.informativeText=VIMLocalized(@"library.shut-down-the-virtual-mac-and-close-any-other-virtual", @"Shut down the virtual Mac and close any other ChimeraVM session using it, then try again.");
             [busy addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(busy,self.view.window,nil);return;
         }
         VIMMachine *current=[VIMMachine loadURL:machine.URL error:nil];

@@ -92,7 +92,7 @@ static NSError *VIMDisplayError(NSString *message) {
     mach_port_t port=MACH_PORT_NULL;
     kern_return_t kr=mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_RECEIVE,&port);
     if(!kr)kr=mach_port_insert_right(mach_task_self(),port,port,MACH_MSG_TYPE_MAKE_SEND);
-    NSString *name=[@"com.mac.virtualintelmac.surface." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *name=[@"com.aotianneo.chimeravm.surface." stringByAppendingString:NSUUID.UUID.UUIDString];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if(!kr)kr=bootstrap_register(bootstrap_port,(char *)name.UTF8String,port);
@@ -290,7 +290,7 @@ static NSError *VIMDisplayError(NSString *message) {
     for(NSUInteger i=0;i<VIMSurfaceSlotCount;i++)[_surfaceSlotCache addObject:NSNull.null];
     _requestedWindowVisible = YES;
     _requestedWindowFocused = YES;
-    _writer = dispatch_queue_create("com.mac.virtualintelmac.display.requests",
+    _writer = dispatch_queue_create("com.aotianneo.chimeravm.display.requests",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     // Short path avoids sockaddr_un's 104-byte limit even with long home paths.
     char directory[] = "/tmp/vim-display.XXXXXX";

@@ -2,7 +2,7 @@
 #import "VIMUpdateChecker.h"
 #import "VIMAlerts.h"
 
-static NSString * const VIMReleasePage = @"https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/releases";
+static NSString * const VIMReleasePage = @"https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon/releases";
 @interface VIMUpdateChecker ()
 @property(nonatomic, readwrite, getter=isChecking) BOOL checking;
 @property(nonatomic) BOOL manualRequested;
@@ -48,11 +48,11 @@ static NSString * const VIMReleasePage = @"https://github.com/nfzerox/VirtualInt
     [self publishResult:VIMLocalized(@"updatechecker.checking-for-updates", @"Checking for updates…")];
     [defaults setObject:NSDate.date forKey:@"VIMLastUpdateAttempt"];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:
-        @"https://api.github.com/repos/nfzerox/VirtualIntelMacOnAppleSilicon/releases/latest"]
+        @"https://api.github.com/repos/AotianNeo/VirtualIntelMacOnAppleSilicon/releases/latest"]
         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
     [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
     [request setValue:@"2026-03-10" forHTTPHeaderField:@"X-GitHub-Api-Version"];
-    [request setValue:@"VirtualIntelMac-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"ChimeraVM-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
     [[[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:
         ^(NSData *data, NSURLResponse *response, NSError *error) {
         NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ?
@@ -86,11 +86,11 @@ static NSString * const VIMReleasePage = @"https://github.com/nfzerox/VirtualInt
                 if (!interactive && [[defaults stringForKey:@"VIMAnnouncedRelease"] isEqual:version]) return;
                 [defaults setObject:version forKey:@"VIMAnnouncedRelease"];
                 [self showTitle:VIMLocalized(@"updatechecker.a-new-version-is-available", @"A New Version Is Available") detail:[NSString stringWithFormat:
-                    VIMLocalized(@"updatechecker.virtual-intel-mac-is-available-you-re-using", @"Virtual Intel Mac %@ is available. You’re using %@."), version, current] release:YES];
+                    VIMLocalized(@"updatechecker.virtual-intel-mac-is-available-you-re-using", @"ChimeraVM %@ is available. You’re using %@."), version, current] release:YES];
             } else {
                 [self publishResult:[NSString stringWithFormat:VIMLocalized(@"updatechecker.you-re-up-to-date", @"You’re up to date (%@)."),current]];
                 if(interactive)[self showTitle:VIMLocalized(@"updatechecker.you-re-up-to-date-2", @"You’re Up to Date") detail:[NSString stringWithFormat:
-                    VIMLocalized(@"updatechecker.you-re-using-virtual-intel-mac-no-newer-stable-release", @"You’re using Virtual Intel Mac %@."), current] release:YES];
+                    VIMLocalized(@"updatechecker.you-re-using-virtual-intel-mac-no-newer-stable-release", @"You’re using ChimeraVM %@."), current] release:YES];
             }
         });
     }] resume];

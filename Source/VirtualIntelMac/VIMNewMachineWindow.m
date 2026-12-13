@@ -534,7 +534,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     if((self=[super initWithWindow:window])) {
         NSArray<NSString *> *initialGuests=CreationGuests();
         BOOL windowsDefault=initialGuests.count>0&&VIMIsWindowsGuest(initialGuests.firstObject);
-        window.title=windowsDefault?@"Create Windows Virtual Machine":VIMLocalized(@"creation.create-virtual-intel-mac", @"Create Virtual Intel Mac");window.titleVisibility=NSWindowTitleHidden;window.titlebarAppearsTransparent=YES;
+        window.title=windowsDefault?@"Create Windows Virtual Machine":VIMLocalized(@"creation.create-virtual-intel-mac", @"Create ChimeraVM");window.titleVisibility=NSWindowTitleHidden;window.titlebarAppearsTransparent=YES;
         window.releasedWhenClosed=NO;window.delegate=self;
         window.autorecalculatesKeyViewLoop=YES;
         window.backgroundColor=NSColor.windowBackgroundColor;
@@ -939,8 +939,8 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     self.status=self.configurationStatus;
     NSArray *guests=CreationGuests();BOOL experimental=ExperimentalModernGuests();
     BOOL windowsMode=guests.count>0&&VIMIsWindowsGuest(guests.firstObject);
-    self.window.title=windowsMode?@"Create Windows Virtual Machine":VIMLocalized(@"creation.create-virtual-intel-mac", @"Create Virtual Intel Mac");
-    NSTextField *title=AssistantText(windowsMode?@"Create Windows Virtual Machine":VIMLocalized(@"creation.create-virtual-intel-mac", @"Create Virtual Intel Mac"),27,NSFontWeightSemibold);
+    self.window.title=windowsMode?@"Create Windows Virtual Machine":VIMLocalized(@"creation.create-virtual-intel-mac", @"Create ChimeraVM");
+    NSTextField *title=AssistantText(windowsMode?@"Create Windows Virtual Machine":VIMLocalized(@"creation.create-virtual-intel-mac", @"Create ChimeraVM"),27,NSFontWeightSemibold);
     NSImageView *appIcon=[NSImageView imageViewWithImage:NSApp.applicationIconImage];[appIcon.widthAnchor constraintEqualToConstant:48].active=YES;[appIcon.heightAnchor constraintEqualToConstant:48].active=YES;
     NSStackView *heading=[NSStackView stackViewWithViews:@[appIcon,title]];heading.spacing=12;AddAssistantView(page,heading);
     NSTextField *intro=AssistantText(windowsMode?@"Choose a Windows version, then select your installation ISO image. Every version supports VMware SVGA3D Metal acceleration and VMware Tools.":VIMLocalized(@"creation.choose-a-version-to-run-the-intel-or-powerpc-apps", @"Choose a version to run the Intel or PowerPC apps you love and revisit classic Mac designs. Every version supports graphics acceleration."),13,NSFontWeightRegular);intro.alignment=NSTextAlignmentCenter;AddAssistantView(page,intro);
@@ -1176,7 +1176,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     // macOS guests contain their own Rosetta installation. Do not promise
     // compatibility with an unreleased host OS or future Apple silicon.
     NSTextField *intro=Body([NSString stringWithFormat:VIMLocalized(@"vimnewmachinewindow.virtualbuddy-runs-the-apple-silicon-version-of-with-hardware", @"VirtualBuddy runs the Apple silicon version of %@ with hardware acceleration. Intel apps use Rosetta inside the virtual Mac, independently of this Mac’s Rosetta installation."),release]);
-    NSTextField *when=Body(VIMLocalized(@"vimnewmachinewindow.continue-with-virtual-intel-mac-for-intel-specific-apps", @"Continue with Virtual Intel Mac for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."));
+    NSTextField *when=Body(VIMLocalized(@"vimnewmachinewindow.continue-with-virtual-intel-mac-for-intel-specific-apps", @"Continue with ChimeraVM for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."));
     NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageNamed:@"RecommendedVirtualBuddy"]?:NSApp.applicationIconImage];
     [icon.widthAnchor constraintEqualToConstant:44].active=YES;[icon.heightAnchor constraintEqualToConstant:44].active=YES;
     NSTextField *name=AssistantText(@"VirtualBuddy",15,NSFontWeightSemibold);

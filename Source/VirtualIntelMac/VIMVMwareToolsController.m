@@ -1051,7 +1051,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     _rxBuffer = [NSMutableData data];
     _txBuffer = [NSMutableData data];
 
-    _queue = dispatch_queue_create("com.mac.virtualintelmac.vmtools",
+    _queue = dispatch_queue_create("com.aotianneo.chimeravm.vmtools",
                                    DISPATCH_QUEUE_SERIAL);
     dispatch_queue_set_specific(_queue, kVIMVMwareToolsQueueKey,
                                 (void *)kVIMVMwareToolsQueueKey, NULL);

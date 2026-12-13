@@ -39,7 +39,7 @@
     if (_thread) return;
     _readyCondition = [NSCondition new];
     _thread = [[NSThread alloc] initWithTarget:self selector:@selector(threadMain) object:nil];
-    _thread.name = @"com.mac.virtualintelmac.vsync";
+    _thread.name = @"com.aotianneo.chimeravm.vsync";
     _thread.qualityOfService = NSQualityOfServiceUserInitiated;
     [_thread start];
     [_readyCondition lock];
@@ -577,7 +577,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
                 self.nearestPipeline=[self.device newRenderPipelineStateWithDescriptor:pdesc error:&shaderErr];
             }
         }
-        self.drawableAcquisitionQueue=dispatch_queue_create("com.mac.virtualintelmac.drawable-acquisition",
+        self.drawableAcquisitionQueue=dispatch_queue_create("com.aotianneo.chimeravm.drawable-acquisition",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
         if([NSProcessInfo.processInfo.environment[@"VIM_DISPLAY_DISTINCT"] isEqualToString:@"1"])
             [self setFingerprintMeasurementEnabled:YES];

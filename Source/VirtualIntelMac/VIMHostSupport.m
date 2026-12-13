@@ -43,7 +43,7 @@ NSString *VIMHostUpdateNoticeForGuest(NSOperatingSystemVersion version,NSString 
     NSString *number=[NSString stringWithFormat:@"%ld",version.majorVersion];
     if(version.minorVersion||version.patchVersion)number=[number stringByAppendingFormat:@".%ld",version.minorVersion];
     if(version.patchVersion)number=[number stringByAppendingFormat:@".%ld",version.patchVersion];
-    return [NSString stringWithFormat:VIMLocalized(@"hostsupport.virtual-intel-mac-requires-an-update-for-macos", @"Virtual Intel Mac requires an update for macOS %@."),number];
+    return [NSString stringWithFormat:VIMLocalized(@"hostsupport.virtual-intel-mac-requires-an-update-for-macos", @"ChimeraVM requires an update for macOS %@."),number];
 }
 static BOOL AppleSiliconHost(void) {
 #if defined(__arm64__)
@@ -87,11 +87,11 @@ void VIMCheckRosettaForPVG(void (^completion)(BOOL,NSError *)) {
     if(![NSFileManager.defaultManager isExecutableFileAtPath:helper]) {
         helper=[VIMDevelopmentSourceRoot() stringByAppendingPathComponent:@"artifacts/host-arm64/apple-gfx-helper-app"];
         if(!helper.length||![NSFileManager.defaultManager isExecutableFileAtPath:helper]) {
-            NSError *error=[NSError errorWithDomain:@"VirtualIntelMac.Host" code:2 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"vimhostsupport.the-intel-graphics-helper-is-missing-reinstall-virtual-intel", @"The Intel graphics helper is missing. Reinstall Virtual Intel Mac and try again.")}];
+            NSError *error=[NSError errorWithDomain:@"VirtualIntelMac.Host" code:2 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"vimhostsupport.the-intel-graphics-helper-is-missing-reinstall-virtual-intel", @"The Intel graphics helper is missing. Reinstall ChimeraVM and try again.")}];
             completion(NO,error);return;
         }
     }
-    CheckIntelTool(helper,64,VIMLocalized(@"hostsupport.the-intel-graphics-helper-could-not-finish-its-startup-check", @"The Intel graphics helper could not finish its startup check. Reinstall Virtual Intel Mac or check for a macOS update."),completion);
+    CheckIntelTool(helper,64,VIMLocalized(@"hostsupport.the-intel-graphics-helper-could-not-finish-its-startup-check", @"The Intel graphics helper could not finish its startup check. Reinstall ChimeraVM or check for a macOS update."),completion);
 }
 void VIMCheckRosettaForHostInstaller(void (^completion)(BOOL,NSError *)) {
     if(!AppleSiliconHost()){completion(NO,nil);return;}
@@ -101,7 +101,7 @@ void VIMCheckRosettaForHostInstaller(void (^completion)(BOOL,NSError *)) {
 }
 void VIMPresentHostUpdateRequiredAlert(NSString *notice,NSWindow *window) {
     NSAlert *alert=[NSAlert new];alert.messageText=notice;
-    alert.informativeText=VIMLocalized(@"app.check-the-virtual-intel-mac-releases-page-for-a-version", @"Check the Virtual Intel Mac releases page for a version compatible with this Mac.");
+    alert.informativeText=VIMLocalized(@"app.check-the-virtual-intel-mac-releases-page-for-a-version", @"Check the ChimeraVM releases page for a version compatible with this Mac.");
     [alert addButtonWithTitle:VIMLocalized(@"app.check-for-updates", @"Check for Updates")];[alert addButtonWithTitle:VIMLocalized(@"app.not-now", @"Not Now")];
     VIMPresentAlert(alert,window,^(NSModalResponse response){
         if(response==NSAlertFirstButtonReturn)[NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/releases"]];
@@ -122,7 +122,7 @@ static void PresentRosettaRequiredAlert(NSWindow *window,NSString *title,NSStrin
         NSURL *installer=[NSBundle.mainBundle.bundleURL URLByAppendingPathComponent:@"Contents/Helpers/Rosetta Installer.app"];
         if(![NSFileManager.defaultManager fileExistsAtPath:installer.path]) {
             VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Host" code:3 userInfo:@{
-                NSLocalizedDescriptionKey:VIMLocalized(@"vimhostsupport.the-rosetta-installer-is-missing-reinstall-virtual-intel-mac", @"The Rosetta installer is missing. Reinstall Virtual Intel Mac, then try again.")}],window);
+                NSLocalizedDescriptionKey:VIMLocalized(@"vimhostsupport.the-rosetta-installer-is-missing-reinstall-virtual-intel-mac", @"The Rosetta installer is missing. Reinstall ChimeraVM, then try again.")}],window);
             return;
         }
         // The Intel trigger can report a launch failure while macOS is

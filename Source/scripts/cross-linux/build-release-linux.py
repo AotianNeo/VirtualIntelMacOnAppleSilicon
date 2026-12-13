@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end pure-Linux (Ubuntu 26.04 ARM64) cross-build orchestrator for Virtual Intel Mac.app.
+"""End-to-end pure-Linux (Ubuntu 26.04 ARM64) cross-build orchestrator for ChimeraVM.app.
 
 Zero Xcode, zero macOS runner, zero 680 MiB CLTools_Executables.pkg:
 - Targets arm64-apple-macosx13.0 (native Swift 5.6/Concurrency in macOS dyld shared cache; no libswiftCompatibility*.a needed)
@@ -852,7 +852,7 @@ def build_appkit_and_package(
         "UniformTypeIdentifiers", "vmnet",
     ]
     fw_args = [x for fw in frameworks for x in ("-framework", fw)]
-    app_bin = contents / "MacOS/Virtual Intel Mac"
+    app_bin = contents / "MacOS/ChimeraVM"
     run([
         cc, "-O2", "-fobjc-arc", f"-mmacosx-version-min={DEPLOY_TARGET}",
         *[str(o) for o in objs], *fw_args,
@@ -1029,14 +1029,14 @@ def build_appkit_and_package(
     for st in (zip_stage, dmg_stage):
         if st.exists():
             shutil.rmtree(st)
-    pkg_dir = zip_stage / "Virtual Intel Mac"
+    pkg_dir = zip_stage / "ChimeraVM"
     pkg_dir.mkdir(parents=True)
-    shutil.copytree(out_app, pkg_dir / "Virtual Intel Mac.app", symlinks=True)
+    shutil.copytree(out_app, pkg_dir / "ChimeraVM.app", symlinks=True)
     dmg_stage.mkdir(parents=True)
-    shutil.copytree(out_app, dmg_stage / "Virtual Intel Mac.app", symlinks=True)
+    shutil.copytree(out_app, dmg_stage / "ChimeraVM.app", symlinks=True)
     os.symlink("/Applications", dmg_stage / "Applications")
 
-    webloc = src / "support/How to Open Virtual Intel Mac.webloc"
+    webloc = src / "support/How to Open ChimeraVM.webloc"
     for doc in ("README.md", "LICENSE"):
         if (repo / doc).is_file():
             shutil.copyfile(repo / doc, pkg_dir / doc)
@@ -1045,13 +1045,13 @@ def build_appkit_and_package(
         shutil.copyfile(webloc, pkg_dir / webloc.name)
         shutil.copyfile(webloc, dmg_stage / webloc.name)
 
-    zip_path = dist_dir / "VirtualIntelMac-WindowsEdition-arm64.zip"
-    dmg_path = dist_dir / "VirtualIntelMac-WindowsEdition-arm64.dmg"
+    zip_path = dist_dir / "ChimeraVM-arm64.zip"
+    dmg_path = dist_dir / "ChimeraVM-arm64.dmg"
     for p in (zip_path, dmg_path):
         if p.exists():
             p.unlink()
-    run(["zip", "-r", "-y", "-q", str(zip_path), "Virtual Intel Mac"], cwd=zip_stage)
-    run(["xorriso", "-as", "mkisofs", "-V", "Virtual Intel Mac", "-iso-level", "3", "-rock", "-o", str(dmg_path), str(dmg_stage)])
+    run(["zip", "-r", "-y", "-q", str(zip_path), "ChimeraVM"], cwd=zip_stage)
+    run(["xorriso", "-as", "mkisofs", "-V", "ChimeraVM", "-iso-level", "3", "-rock", "-o", str(dmg_path), str(dmg_stage)])
 
     lines = []
     for p in (zip_path, dmg_path):

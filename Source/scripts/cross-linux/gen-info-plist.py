@@ -35,12 +35,12 @@ def main():
 
     defaults = {
         "CFBundleDevelopmentRegion": "en",
-        "CFBundleExecutable": "Virtual Intel Mac",
+        "CFBundleExecutable": "ChimeraVM",
         "CFBundleIconFile": "AppIcon",
         "CFBundleIconName": "AppIcon",
-        "CFBundleIdentifier": cfg.get("PRODUCT_BUNDLE_IDENTIFIER", "com.mac.virtualintelmac"),
+        "CFBundleIdentifier": cfg.get("PRODUCT_BUNDLE_IDENTIFIER", "com.aotianneo.chimeravm"),
         "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundleName": "Virtual Intel Mac",
+        "CFBundleName": "ChimeraVM",
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": cfg.get("MARKETING_VERSION", "2.2.1"),
         "CFBundleVersion": cfg.get("CURRENT_PROJECT_VERSION", "55"),

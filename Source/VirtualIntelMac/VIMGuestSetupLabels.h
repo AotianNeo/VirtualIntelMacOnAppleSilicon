@@ -4,7 +4,7 @@
 // only presentation labels once; never translate its control/protocol values.
 static inline NSDictionary<NSString *,NSString *> *VIMGuestSetupLabels(void) {
     return @{
-        @"Virtual Intel Mac Setup":VIMLocalized(@"guestsetup.virtual-intel-mac-setup", @"Virtual Intel Mac Setup"),
+        @"Virtual Intel Mac Setup":VIMLocalized(@"guestsetup.virtual-intel-mac-setup", @"ChimeraVM Setup"),
         @"Finishing Setup":VIMLocalized(@"guestsetup.finishing-setup", @"Finishing Setup"),
         @"Preparing your virtual Mac…":VIMLocalized(@"guestsetup.preparing-your-virtual-mac", @"Preparing your virtual Mac…"),
         @"Setup may take up to 30 minutes. Keep this Mac running.":VIMLocalized(@"guestsetup.setup-may-take-up-to-30-minutes-keep-this", @"Setup may take up to 30 minutes. Keep this Mac running."),
@@ -18,7 +18,7 @@ static inline NSDictionary<NSString *,NSString *> *VIMGuestSetupLabels(void) {
         @"You can close this window.":VIMLocalized(@"guestsetup.you-can-close-this-window", @"You can close this window."),
         @"Waiting for setup status…":VIMLocalized(@"guestsetup.waiting-for-setup-status", @"Waiting for setup status…"),
         @"Couldn’t Send Your Choice":VIMLocalized(@"guestsetup.couldn-t-send-your-choice", @"Couldn’t Send Your Choice"),
-        @"Try again, or use Restart in the Virtual Intel Mac app.":VIMLocalized(@"guestsetup.try-again-or-use-restart-in-the-virtual-intel", @"Try again, or use Restart in the Virtual Intel Mac app."),
+        @"Try again, or use Restart in the Virtual Intel Mac app.":VIMLocalized(@"guestsetup.try-again-or-use-restart-in-the-virtual-intel", @"Try again, or use Restart in the ChimeraVM app."),
         @"Setup Is Still in Progress":VIMLocalized(@"guestsetup.setup-is-still-in-progress", @"Setup Is Still in Progress"),
         @"Keep this window and your virtual Mac open until setup finishes. Interrupting installation could leave macOS unable to start.":VIMLocalized(@"guestsetup.keep-this-window-and-your-virtual-mac-open-until", @"Keep this window and your virtual Mac open until setup finishes. Interrupting installation could leave macOS unable to start."),
         @"Continue Setup":VIMLocalized(@"library.continue-setup", @"Continue Setup"),

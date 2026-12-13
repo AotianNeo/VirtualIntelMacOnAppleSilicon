@@ -1,14 +1,14 @@
 /* Main Menu */
 "AYu-sK-qS6.title" = "主菜单";
 
-/* Virtual Intel Mac */
-"1Xt-HY-uBw.title" = "虚拟Intel Mac";
+/* ChimeraVM */
+"1Xt-HY-uBw.title" = "ChimeraVM";
 
-/* Virtual Intel Mac */
-"uQy-DD-JDr.title" = "虚拟Intel Mac";
+/* ChimeraVM */
+"uQy-DD-JDr.title" = "ChimeraVM";
 
-/* About Virtual Intel Mac */
-"5kV-Vb-QxS.title" = "关于虚拟Intel Mac";
+/* About ChimeraVM */
+"5kV-Vb-QxS.title" = "关于ChimeraVM";
 
 /* Preferences… */
 "BOF-NM-1cW.title" = "偏好设置…";
@@ -19,8 +19,8 @@
 /* Services */
 "hz9-B4-Xy5.title" = "服务";
 
-/* Hide Virtual Intel Mac */
-"Olw-nP-bQN.title" = "隐藏虚拟Intel Mac";
+/* Hide ChimeraVM */
+"Olw-nP-bQN.title" = "隐藏ChimeraVM";
 
 /* Hide Others */
 "Vdr-fp-XzO.title" = "隐藏其他";
@@ -28,8 +28,8 @@
 /* Show All */
 "Kd2-mp-pUS.title" = "全部显示";
 
-/* Quit Virtual Intel Mac */
-"4sb-4s-VLi.title" = "退出虚拟Intel Mac";
+/* Quit ChimeraVM */
+"4sb-4s-VLi.title" = "退出ChimeraVM";
 
 /* File */
 "dMs-cI-mzQ.title" = "文件";
@@ -370,5 +370,5 @@
 /* Help */
 "F2S-fz-NVQ.title" = "帮助";
 
-/* Virtual Intel Mac Help */
-"FKE-Sm-Kum.title" = "虚拟Intel Mac帮助";
+/* ChimeraVM Help */
+"FKE-Sm-Kum.title" = "ChimeraVM帮助";

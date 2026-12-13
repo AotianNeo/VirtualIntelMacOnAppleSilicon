@@ -184,7 +184,7 @@ static BOOL ClassicReleaseSupported(NSString *guest,NSDictionary *version,NSErro
     for(NSDictionary *file in entry[@"Files"])if(!download&&[file[@"Role"] isEqual:@"diskimage"])download=[NSURL URLWithString:file[@"URL"]];
     NSMutableDictionary *info=[@{NSLocalizedDescriptionKey:[NSString stringWithFormat:VIMLocalized(@"installerassembly.this-disc-isn-t-supported", @"This %@ disc isn’t supported"),name],
         NSLocalizedRecoverySuggestionErrorKey:[NSString stringWithFormat:
-            VIMLocalized(@"installerassembly.this-image-is-virtual-intel-mac-installs-only-from-the", @"This image is %@ %@. Virtual Intel Mac installs %@ only from the %@ image.\n\nDownload the supported image, or choose %@ without an installer and Virtual Intel Mac downloads it for you."),
+            VIMLocalized(@"installerassembly.this-image-is-virtual-intel-mac-installs-only-from-the", @"This image is %@ %@. ChimeraVM installs %@ only from the %@ image.\n\nDownload the supported image, or choose %@ without an installer and ChimeraVM downloads it for you."),
             name,chosen,name,required,name]} mutableCopy];
     if(download)info[VIMSupportedReleaseURLKey]=download;
     info[@"Guest"]=guest;
@@ -510,7 +510,7 @@ static bool HFSExtractionProgress(uint64_t completed,uint64_t total,void *contex
     BOOL matches=identifier&&URL.isFileURL&&[URL.pathExtension.lowercaseString isEqual:@"app"]&&[info[@"CFBundleIdentifier"] isEqual:identifier]&&versionMatches;
     if(!matches||!complete)return AssemblyError(error,VIMLocalized(@"installerassembly.choose-the-complete-installer-app-for-the-selected-mac-os", @"Choose the complete installer app for the selected Mac OS version. This file is a different version or is missing installation files."));
     if(!splitInstaller&&!InstallerPackageImage([support URLByAppendingPathComponent:@"SharedSupport.dmg"]))
-        return AssemblyError(error,[NSString stringWithFormat:VIMLocalized(@"viminstallerassembly.this-installer-is-missing-apple-s-signed-installation-package", @"This %@ installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using Virtual Intel Mac."),VIMSystemTitleForGuest(guest)]);
+        return AssemblyError(error,[NSString stringWithFormat:VIMLocalized(@"viminstallerassembly.this-installer-is-missing-apple-s-signed-installation-package", @"This %@ installer is missing Apple’s signed installation package. Choose a complete installer app, or download a new copy using ChimeraVM."),VIMSystemTitleForGuest(guest)]);
     return YES;
 }
 - (void)report:(NSString *)stage {

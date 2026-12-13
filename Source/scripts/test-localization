@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory(prefix='vim-localization-') as work:
         if element.tag in ('menu', 'menuItem') and element.get('title'):
             assert element.get('id') + '.title' in menu_values, f'Missing XIB menu: {element.get("title")}'
     if options.derived_data:
-        product = options.derived_data / 'Build/Products' / options.configuration / 'Virtual Intel Mac.app'
+        product = options.derived_data / 'Build/Products' / options.configuration / 'ChimeraVM.app'
         info = plistlib.loads((product / 'Contents/Info.plist').read_bytes())
         assert info['CFBundleDevelopmentRegion'] == 'en'
         assert info['NSMicrophoneUsageDescription'] and info['NSRemovableVolumesUsageDescription']
@@ -116,7 +116,7 @@ with tempfile.TemporaryDirectory(prefix='vim-localization-') as work:
         subprocess.run([str(executable), '-AppleLanguages', f'({language})', expected], check=True)
     if options.derived_data:
         import platform
-        objects = options.derived_data / 'Build/Intermediates.noindex/VirtualIntelMac.build' / options.configuration / 'Virtual Intel Mac.build/Objects-normal' / platform.machine()
+        objects = options.derived_data / 'Build/Intermediates.noindex/VirtualIntelMac.build' / options.configuration / 'ChimeraVM.build/Objects-normal' / platform.machine()
         inputs = sorted(str(path) for path in objects.glob('*.o') if path.name != 'main.o')
         assert inputs, 'Missing production objects; build the app first'
         integration = executable.with_name('LocalizationIntegrationTests')

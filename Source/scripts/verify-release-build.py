@@ -155,7 +155,7 @@ def main():
             receipt.get('MinimumRuntimeVersion') != BINARY_MINIMUM):
         raise RuntimeError('App bundle must launch on 15+ while native app/runtime binaries retain 11.0 compatibility')
     runpy.run_path(str(args.source/'scripts/package-app-runtime.py'))['require_universal'](
-        app/'Contents/MacOS/Virtual Intel Mac', exact=True)
+        app/'Contents/MacOS/ChimeraVM', exact=True)
     if receipt.get('AppConfiguration') != args.configuration:
         raise RuntimeError('Packaged app configuration does not match the requested build')
     identity = receipt['HostSigningIdentity'].upper()
@@ -172,7 +172,7 @@ def main():
     # signature. It intentionally does not carry our shared signing identity.
     run('codesign', '--verify', '--strict', '-R', '=anchor apple', allocator)
     verify_linkage(allocator)
-    hosts = [app/'Contents/MacOS/Virtual Intel Mac', runtime/'bin/qemu-system-x86_64',
+    hosts = [app/'Contents/MacOS/ChimeraVM', runtime/'bin/qemu-system-x86_64',
              app/'Contents/Helpers/Rosetta Installer.app/Contents/MacOS/VIMRosettaInstaller',
              runtime/'bin/qemu-img', runtime/'bin/apple-gfx-helper',
              runtime/'bin/libVIMPassthroughOpenGLHost.dylib',
