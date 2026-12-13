@@ -36,6 +36,7 @@
 #import "VIMClipboardBridge.h"
 #import "VIMWindowGeometry.h"
 #import "VIMVMwareToolsController.h"
+#import "VIMWin11Unattend.h"
 #import "../compat/VIMForceTermination.h"
 #import "../compat/VIMTigerSoftwareUpdatePolicy.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -1350,6 +1351,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSMutableDictionary<NSNumber *,NSString *> *unavailableImages=[NSMutableDictionary new];
     NSMutableArray *baseArguments=nil;
     NSString *windowsQGACleanupSocket=nil;
+    NSString *win11UnattendLog=nil;
     if(windowsGuest) {
         BOOL isWinXP=VIMIsXPWindowsGuest(self.machine.guest);
         BOOL isWin2022=[self.machine.guest isEqual:@"win2022"];
@@ -1360,7 +1362,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(!config[@"DiskFormat"]&&[[config[@"Disk"] pathExtension].lowercaseString isEqual:@"raw"])diskFormat=@"raw";
         NSString *diskBus=config[@"DiskBus"];
         BOOL useIDE=[diskBus isEqual:@"ide"]||(isWinXP&&!diskBus.length);
-        BOOL useVirtioBlk=!useIDE&&([diskBus isEqual:@"virtio"]||[diskBus isEqual:@"virtio-blk"]||(isWin2022&&!diskBus.length));
+        BOOL useVirtioBlk=!useIDE&&([diskBus isEqual:@"virtio"]||[diskBus isEqual:@"virtio-blk"]);
         BOOL useAHCI=!useIDE&&!useVirtioBlk;
         NSString *gpuPref=NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"]?:config[@"WindowsGPU"];
         BOOL stdVGA=[gpuPref isEqual:@"vga"];
@@ -1503,6 +1505,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
         NSString *opticalDrive=optical.length?[NSString stringWithFormat:@"id=cdrom,if=none,media=cdrom,format=raw,readonly=on,file=%@",VIMOptionPath(optical)]:@"id=cdrom,if=none,media=cdrom,readonly=on";
         [baseArguments addObjectsFromArray:@[@"-drive",opticalDrive,@"-device",uefiWindows?@"ide-cd,id=cdrom-device,bus=ide.1,drive=cdrom,bootindex=2":@"ide-cd,id=cdrom-device,bus=ide.1,unit=0,drive=cdrom,bootindex=1"]];
+        if(VIMShouldAttachWin11UnattendISO(self.machine.guest,config,optical,NSProcessInfo.processInfo.environment)) {
+            NSString *unattendISO=[self.runtimeDirectory stringByAppendingPathComponent:@"win11-unattend.iso"];
+            NSError *unattendError=nil;
+            if(VIMWriteWin11UnattendISO(unattendISO,&unattendError)) {
+                [baseArguments addObjectsFromArray:@[
+                    @"-drive",[NSString stringWithFormat:@"id=win11-unattend,if=none,media=cdrom,format=raw,readonly=on,file=%@",VIMOptionPath(unattendISO)],
+                    @"-device",@"ide-cd,id=win11-unattend-device,bus=ide.2,drive=win11-unattend"]];
+                win11UnattendLog=@"Win11 AutoUnattend: attached Autounattend.xml helper ISO on ide.2 (TPM/SecureBoot/RAM/CPU/Storage bypass + interactive local account OOBE)";
+            } else {
+                win11UnattendLog=[NSString stringWithFormat:@"Win11 AutoUnattend: failed to stage helper ISO (%@)",unattendError.localizedDescription?:@"unknown error"];
+            }
+        }
         self.insertedMediaPath=optical?:@"";self.insertedMediaFormat=opticalFormat;
         self.additionalMedia=[NSMutableDictionary new];
         self.imageDevices=[NSMutableSet new];
@@ -1988,6 +2002,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(referenceTCG)[self.log writeData:[@"\n[Virtual Intel Mac] Development TCG control: optional CPU fast paths disabled; graphics unchanged.\n" dataUsingEncoding:NSUTF8StringEncoding]];
     [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] %@ runtime: %@\n",
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(win11UnattendLog.length)
+        [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] %@\n",win11UnattendLog] dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
         [session.control drainLifecycleEventsAfterExitWithCompletion:^{

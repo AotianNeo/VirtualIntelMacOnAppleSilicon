@@ -79,7 +79,6 @@ NS_INLINE NSString *VIMNetworkDeviceModel(NSString *guest,NSDictionary *configur
         NSString *adapter=configuration[@"NetworkAdapter"];
         if([@[@"e1000",@"e1000e",@"virtio-net-pci",@"rtl8139"] containsObject:adapter])return adapter;
         if([guest isEqual:@"winxp"])return @"rtl8139";
-        if([guest isEqual:@"win2022"])return @"virtio-net-pci";
         if(VIMIsUEFIWindowsGuest(guest))return @"e1000e";
         return @"e1000";
     }
