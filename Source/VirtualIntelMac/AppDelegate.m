@@ -1,6 +1,5 @@
 #import "VIMLocalization.h"
 #import "AppDelegate.h"
-#import "VIMUpdateChecker.h"
 #import "VIMLibraryLocation.h"
 #import "VIMLibraryViewController.h"
 #import "VIMSession.h"
@@ -52,14 +51,10 @@
 @interface AppDelegate ()
 
 @property (strong) IBOutlet NSWindow *window;
-@property (strong) VIMUpdateChecker *updateChecker;
-@property (strong) NSTimer *updateTimer;
 @property (strong) VIMLibraryViewController *libraryController;
 @property (strong) NSWindow *settingsWindow;
 @property (strong) NSPopUpButton *libraryLocationPopup;
 @property (strong) NSTimer *quitTimer;
-@property (strong) NSButton *updatesCheckbox;
-@property (strong) NSTextField *updateResult;
 @property BOOL quitConfirmationPending;
 @property BOOL quitApproved;
 @property VIMMenuController *menuController;
@@ -118,13 +113,10 @@
         [usb prepareWithCompletion:^(NSError *error){[usb stop];record(@"USB",error);}];
         [network startMode:@"host" bridge:@"" completion:^(NSError *error){[network stop];record(@"Network",error);}];
     }
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"VIMAutomaticUpdateChecks": @YES}];
     NSError *layoutError=nil;
     if(![VIMLibraryLocation prepareLayout:&layoutError]&&layoutError.code!=EBUSY)
         dispatch_async(dispatch_get_main_queue(),^{VIMPresentError(layoutError,self.window);});
     [VIMNewMachineWindow prewarmLibraryCapacity];
-    self.updateChecker = [VIMUpdateChecker new];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateResultChanged:) name:@"VIMUpdateResultChanged" object:nil];
     if (!self.window) self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 920, 560)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
@@ -147,9 +139,6 @@
         if([item.keyEquivalent isEqual:@","])[appMenu removeItem:item];
     NSMenuItem *settings=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.settings", @"Settings…") action:@selector(showSettings:) keyEquivalent:@","];
     settings.target=self;[appMenu insertItem:settings atIndex:MIN(2,appMenu.numberOfItems)];
-    NSMenuItem *check = [[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.check-for-updates-2", @"Check for Updates…")
-        action:@selector(checkForUpdates:) keyEquivalent:@""];
-    check.target = self; [appMenu insertItem:check atIndex:MIN(2, appMenu.numberOfItems)];
     NSMenu *help = [[NSMenu alloc] initWithTitle:VIMLocalized(@"app.help", @"Help")];
     [help addItemWithTitle:VIMLocalized(@"app.virtual-intel-mac-project", @"ChimeraVM Project") action:@selector(visitProject:) keyEquivalent:@""].target = self;
     [help addItemWithTitle:VIMLocalized(@"app.get-help-from-community", @"Get Help from Community") action:@selector(reportIssue:) keyEquivalent:@""].target = self;
@@ -187,10 +176,6 @@
     NSUInteger installerDownload=[arguments indexOfObject:@"--download-installer"];
     if(installerDownload!=NSNotFound&&installerDownload+1<arguments.count)
         [VIMNewMachineWindow downloadInstallerForGuest:arguments[installerDownload+1]];
-    self.updateTimer = [NSTimer scheduledTimerWithTimeInterval:3600 repeats:YES block:^(NSTimer *timer) {
-        [self.updateChecker checkManually:NO];
-    }];
-    [self.updateChecker checkManually:NO];
     if([arguments containsObject:@"--show-settings"]) {
         [self showSettings:nil];
         NSUInteger tab=[arguments indexOfObject:@"--settings-tab"];
@@ -338,7 +323,6 @@
     [NSRunLoop.mainRunLoop addTimer:self.quitTimer forMode:NSRunLoopCommonModes];
 }
 
-- (void)checkForUpdates:(id)sender { [self.updateChecker checkManually:YES]; }
 - (void)showInstallers:(id)sender { [VIMNewMachineWindow showWithInstaller:nil guest:nil]; }
 - (void)newMac:(id)sender { [VIMNewMachineWindow showWithInstaller:nil guest:nil]; }
 - (void)showLibrary:(id)sender { [self.libraryController showLibrary]; }
@@ -412,21 +396,16 @@
         self.libraryLocationPopup.accessibilityLabel=VIMLocalized(@"app.virtual-macs-folder", @"ChimeraVM folder");
         [self.libraryLocationPopup.widthAnchor constraintEqualToConstant:400].active=YES;
         self.libraryLocationPopup.cell.lineBreakMode=NSLineBreakByTruncatingMiddle;[self refreshLibraryLocationPopup];
-        NSButton *updates=[NSButton checkboxWithTitle:VIMLocalized(@"app.automatically-check-for-updates", @"Automatically check for updates") target:self action:@selector(toggleAutomaticUpdates:)];
-        self.updatesCheckbox=updates;
-        updates.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMAutomaticUpdateChecks"];
         NSButton *showLibrary=[NSButton buttonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") target:self action:@selector(revealLibrary:)];
         NSTextField *explanation=[NSTextField wrappingLabelWithString:VIMLocalized(@"app.changing-libraries-does-not-move-existing-macs-setups-already-in", @"Changing libraries does not move existing Macs. Setups already in progress keep their original location.")];explanation.textColor=NSColor.secondaryLabelColor;
         NSButton *downloads=[NSButton buttonWithTitle:VIMLocalized(@"app.show-downloads-in-finder", @"Show Downloads in Finder") target:self action:@selector(revealDownloads:)];
         NSStackView *libraryActions=[NSStackView stackViewWithViews:@[showLibrary,downloads]];libraryActions.spacing=12;
-        NSButton *check=[NSButton buttonWithTitle:VIMLocalized(@"app.check-now", @"Check Now") target:self action:@selector(checkForUpdates:)];
         NSButton *diagnostics=[NSButton buttonWithTitle:VIMLocalized(@"app.export-diagnostics", @"Export Diagnostics…") target:self action:@selector(exportDiagnostics:)];
         NSStackView *library=[NSStackView stackViewWithViews:@[self.libraryLocationPopup,libraryActions,explanation]];library.orientation=NSUserInterfaceLayoutOrientationVertical;library.alignment=NSLayoutAttributeLeading;library.spacing=8;
-        NSStackView *updateGroup=[NSStackView stackViewWithViews:@[updates,check]];updateGroup.orientation=NSUserInterfaceLayoutOrientationVertical;updateGroup.alignment=NSLayoutAttributeLeading;updateGroup.spacing=10;
-        NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"app.virtual-macs-folder-2", @"ChimeraVM folder:")],library],@[[NSTextField labelWithString:VIMLocalized(@"app.updates", @"Updates:")],updateGroup],@[[NSTextField labelWithString:VIMLocalized(@"app.support", @"Support:")],diagnostics]]];
+        NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"app.virtual-macs-folder-2", @"ChimeraVM folder:")],library],@[[NSTextField labelWithString:VIMLocalized(@"app.support", @"Support:")],diagnostics]]];
         grid.columnSpacing=14;grid.rowSpacing=24;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:0].width=150;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
-        for(NSInteger row=0;row<3;row++)[grid rowAtIndex:row].yPlacement=NSGridCellPlacementTop;
-        [grid rowAtIndex:2].yPlacement=NSGridCellPlacementCenter;
+        for(NSInteger row=0;row<2;row++)[grid rowAtIndex:row].yPlacement=NSGridCellPlacementTop;
+        [grid rowAtIndex:1].yPlacement=NSGridCellPlacementCenter;
         grid.translatesAutoresizingMaskIntoConstraints=NO;[general.view addSubview:grid];
         [NSLayoutConstraint activateConstraints:@[[grid.leadingAnchor constraintEqualToAnchor:general.view.leadingAnchor constant:24],[grid.trailingAnchor constraintEqualToAnchor:general.view.trailingAnchor constant:-24],[grid.topAnchor constraintEqualToAnchor:general.view.topAnchor constant:28],
             [grid.bottomAnchor constraintEqualToAnchor:general.view.bottomAnchor constant:-22],
@@ -478,9 +457,6 @@
     [credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:@"https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon"] range:[credits.string rangeOfString:VIMLocalized(@"app.project-on-github", @"Project on GitHub")]];
     [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionApplicationName:VIMLocalized(@"app.name", @"ChimeraVM"),NSAboutPanelOptionCredits:credits}];
 }
-- (void)updateResultChanged:(NSNotification *)notification {
-    self.updateResult.stringValue=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLastUpdateResult"]?:@"";
-}
 - (void)revealLibrary:(id)sender {[NSWorkspace.sharedWorkspace openURL:VIMLibraryLocation.rootURL];}
 - (void)revealDownloads:(id)sender {
     NSURL *URL=VIMLibraryLocation.downloadsURL;
@@ -488,15 +464,6 @@
         NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.no-downloads-yet", @"No downloads yet");alert.informativeText=VIMLocalized(@"app.downloads-will-appear-here-when-you-create-a-mac", @"Downloads will appear here when you create a Mac.");VIMPresentAlert(alert,self.settingsWindow,nil);return;
     }
     [NSWorkspace.sharedWorkspace openURL:URL];
-}
-- (void)toggleAutomaticUpdates:(NSMenuItem *)sender {
-    BOOL enabled = ![NSUserDefaults.standardUserDefaults boolForKey:@"VIMAutomaticUpdateChecks"];
-    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"VIMAutomaticUpdateChecks"];
-    sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
-    self.updatesCheckbox.state=enabled;
-    for(NSMenuItem *item in NSApp.mainMenu.itemArray.firstObject.submenu.itemArray)
-        if(item.action==@selector(toggleAutomaticUpdates:))item.state=enabled;
-    if (enabled) [self.updateChecker checkManually:NO];
 }
 - (void)visitProject:(id)sender {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon"]];
@@ -507,7 +474,6 @@
 
 
 - (void)applicationWillTerminate:(NSNotification *)aNotification {
-    [self.updateTimer invalidate];
     [self.quitTimer invalidate];[NSNotificationCenter.defaultCenter removeObserver:self];
 }
 

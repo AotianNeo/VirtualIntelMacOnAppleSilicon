@@ -10,7 +10,6 @@ xcrun clang -fobjc-arc -fmodules -Wno-incomplete-implementation \
   -I "$source_dir/VirtualIntelMac" \
   "$source_dir/tools/ui-previews.m" \
   "$source_dir/VirtualIntelMac/AppDelegate.m" \
-  "$source_dir/VirtualIntelMac/VIMUpdateChecker.m" \
   "$source_dir/VirtualIntelMac/VIMLibraryViewController.m" \
   "$source_dir/VirtualIntelMac/VIMMachineSettings.m" \
   "$source_dir/VirtualIntelMac/VIMConfigurationTabs.m" \

@@ -96,6 +96,12 @@ def main():
         fail(f"Unexpected CFBundleExecutable: {info.get('CFBundleExecutable')}")
     if info.get("CFBundleIdentifier") != "com.aotianneo.chimeravm":
         fail(f"Unexpected CFBundleIdentifier: {info.get('CFBundleIdentifier')}")
+    expected_sha = subprocess.check_output(
+        ["git", "-C", str(args.repo.resolve()), "rev-parse", "--short=8", "HEAD"],
+        text=True,
+    ).strip()
+    if info.get("CFBundleShortVersionString") != expected_sha:
+        fail(f"Unexpected CFBundleShortVersionString: {info.get('CFBundleShortVersionString')} != {expected_sha}")
     icd = json.loads((rt / "aero-runtime/share/vulkan/icd.d/MoltenVK_icd.json").read_text())
     if icd["ICD"]["library_path"] != "../../../lib/libMoltenVK.dylib":
         fail(f"Unexpected MoltenVK ICD path: {icd}")

@@ -7,6 +7,7 @@ Contents/Resources/Runtime/, strips development rpaths, and codesigns with
 com.apple.security.hypervisor.
 """
 import argparse
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import plistlib
@@ -402,7 +403,28 @@ def configure_and_build_qemu(qemu_src, qemu_build, engine_package, jobs, *, reco
     return q_bin, q_img
 
 
-def build_release_app(source, derived_data, *, skip=False):
+def resolve_git_version(repo):
+    """Return (short_sha, utc_build_version) derived deterministically from git HEAD."""
+    try:
+        sha = subprocess.check_output(
+            ['git', '-C', str(repo), 'rev-parse', '--short=8', 'HEAD'],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        ts = subprocess.check_output(
+            ['git', '-C', str(repo), 'show', '-s', '--format=%ct', 'HEAD'],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        build = datetime.fromtimestamp(int(ts), timezone.utc).strftime('%Y%m%d.%H%M')
+        if sha:
+            return sha, build
+    except Exception:
+        pass
+    return 'git', '1'
+
+
+def build_release_app(source, derived_data, *, marketing_version, build_version, skip=False):
     app = derived_data / 'Build/Products/Release/ChimeraVM.app'
     if skip and (app / 'Contents/MacOS/ChimeraVM').is_file():
         print(f'Reusing Release AppKit build at {app}', flush=True)
@@ -418,6 +440,8 @@ def build_release_app(source, derived_data, *, skip=False):
         'CODE_SIGNING_ALLOWED=NO',
         'MACOSX_DEPLOYMENT_TARGET=11.0',
         '__DIAGNOSE_INVALID_DEPLOYMENT_TARGET_AS_ERROR=NO',
+        f'MARKETING_VERSION={marketing_version}',
+        f'CURRENT_PROJECT_VERSION={build_version}',
         'build',
     ]
     run(cmd, cwd=source)
@@ -473,6 +497,8 @@ def stage_and_sign_bundle(
     aero_src,
     entitlements,
     identity,
+    marketing_version,
+    build_version,
     auto_open_vm=None,
     xp_tools_iso=None,
     allow_missing_aero=False,
@@ -515,14 +541,16 @@ def stage_and_sign_bundle(
             shutil.copyfile(xp_tools_iso, guest_tools_dir / 'VMware-Tools-XP-winPreVista.iso')
             print(f'Bundled Windows XP VMware Tools ISO: {xp_tools_iso}', flush=True)
 
-        # 4. Inject VIMAutoOpenMachine if requested.
+        # 4. Stamp deterministic git version and optional VIMAutoOpenMachine into Info.plist.
+        info_path = staged / 'Contents/Info.plist'
+        orig = info_path.read_bytes()
+        info = plistlib.loads(orig)
+        info['CFBundleShortVersionString'] = marketing_version
+        info['CFBundleVersion'] = build_version
         if auto_open_vm:
-            info_path = staged / 'Contents/Info.plist'
-            orig = info_path.read_bytes()
-            info = plistlib.loads(orig)
             info['VIMAutoOpenMachine'] = auto_open_vm
-            fmt = plistlib.FMT_BINARY if orig.startswith(b'bplist') else plistlib.FMT_XML
-            info_path.write_bytes(plistlib.dumps(info, sort_keys=False, fmt=fmt))
+        fmt = plistlib.FMT_BINARY if orig.startswith(b'bplist') else plistlib.FMT_XML
+        info_path.write_bytes(plistlib.dumps(info, sort_keys=False, fmt=fmt))
 
         # 5. Bottom-up codesigning with Hypervisor entitlement on qemu-system-x86_64 and app bundle.
         for item in sorted(relocated + aero_dylibs):
@@ -586,12 +614,19 @@ def main():
     ovmf_code = find_ovmf(source, args.ovmf)
     xp_tools_iso = find_xp_vmware_tools_iso(args.xp_vmware_tools_iso)
 
+    marketing_version, build_version = resolve_git_version(source.parent)
+    print(f'App version from git: {marketing_version} ({build_version})', flush=True)
+
     engine_package = build_hybrid_engine(source, engine_output, skip=args.skip_hvdbt)
     q_bin, q_img = configure_and_build_qemu(
         qemu_src, qemu_build, engine_package, args.jobs,
         reconfigure=args.reconfigure, skip=args.skip_qemu,
     )
-    built_app = build_release_app(source, derived_data, skip=args.skip_xcode)
+    built_app = build_release_app(
+        source, derived_data,
+        marketing_version=marketing_version, build_version=build_version,
+        skip=args.skip_xcode,
+    )
     stage_and_sign_bundle(
         built_app=built_app,
         output_app=output_app,
@@ -602,6 +637,8 @@ def main():
         aero_src=aero_src,
         entitlements=entitlements,
         identity=args.codesign_identity,
+        marketing_version=marketing_version,
+        build_version=build_version,
         auto_open_vm=args.auto_open_vm,
         xp_tools_iso=xp_tools_iso,
         allow_missing_aero=args.allow_missing_aero_runtime,

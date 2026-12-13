@@ -866,6 +866,7 @@ def build_appkit_and_package(
         sys.executable, str(tools_dir / "gen-info-plist.py"),
         "--app-info", str(src / "support/App-Info.plist"),
         "--pbxproj", str(src / "VirtualIntelMac.xcodeproj/project.pbxproj"),
+        "--repo", str(repo),
         "--min-macos", DEPLOY_TARGET,
         "--out", str(contents / "Info.plist"),
     ])
