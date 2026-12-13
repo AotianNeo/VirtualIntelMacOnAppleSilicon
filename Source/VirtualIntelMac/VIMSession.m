@@ -1354,13 +1354,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         BOOL isWinXP=VIMIsXPWindowsGuest(self.machine.guest);
         BOOL isWin2022=[self.machine.guest isEqual:@"win2022"];
         BOOL isWin7=[self.machine.guest isEqual:@"win7"];
+        BOOL isVista=[self.machine.guest isEqual:@"vista"];
         BOOL uefiWindows=VIMIsUEFIWindowsGuest(self.machine.guest)||[config[@"FirmwareSource"] isEqual:@"ovmf"]||[config[@"FirmwareSource"] isEqual:@"uefi"];
         NSString *diskFormat=[config[@"DiskFormat"] isEqual:@"raw"]?@"raw":@"qcow2";
         if(!config[@"DiskFormat"]&&[[config[@"Disk"] pathExtension].lowercaseString isEqual:@"raw"])diskFormat=@"raw";
         NSString *diskBus=config[@"DiskBus"];
         BOOL useIDE=[diskBus isEqual:@"ide"]||(isWinXP&&!diskBus.length);
-        BOOL useAHCI=!useIDE&&[diskBus isEqual:@"ahci"];
-        BOOL useVirtioBlk=!useIDE&&!useAHCI&&(isWin2022||[diskBus isEqual:@"virtio"]||[diskBus isEqual:@"virtio-blk"]||!diskBus.length);
+        BOOL useVirtioBlk=!useIDE&&([diskBus isEqual:@"virtio"]||[diskBus isEqual:@"virtio-blk"]||(isWin2022&&!diskBus.length));
+        BOOL useAHCI=!useIDE&&!useVirtioBlk;
         NSString *gpuPref=NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"]?:config[@"WindowsGPU"];
         BOOL stdVGA=[gpuPref isEqual:@"vga"];
         NSString *winMemory=isWinXP?[NSString stringWithFormat:@"%lu",(unsigned long)MAX((NSUInteger)512,MIN((NSUInteger)memory.integerValue,VIMXPMaximumMemoryMiB))]:memory;
@@ -1389,6 +1390,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 @"-global",@"apic-common.vapic=off",
                 @"-device",@"piix3-usb-uhci,id=uhci",
                 @"-device",@"usb-tablet,id=tablet,bus=uhci.0"]];
+        } else if(isWin7||isVista) {
+            // Windows Vista / 7 SP1 have no inbox USB 3.0 (xHCI) driver; attach
+            // keyboard & tablet to a USB 2.0 EHCI controller (inbox usbehci.sys)
+            // so absolute cursor tracking works immediately in Setup and Desktop.
+            [baseArguments addObjectsFromArray:@[
+                @"-device",@"usb-ehci,id=usb",
+                @"-device",@"usb-kbd,id=keyboard,bus=usb.0,port=1",
+                @"-device",@"usb-tablet,id=tablet,bus=usb.0,port=2"]];
         } else {
             [baseArguments addObjectsFromArray:@[
                 @"-device",@"qemu-xhci,id=xhci",
@@ -4520,7 +4529,8 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
 - (void)ensureUSBClient {
     if(!self.usbClient) {
         self.usbClient=[VIMUSBClient new];
-        self.usbClient.useUSB2Storage=[@[@"tiger",@"leopard",@"snowleopard"] containsObject:self.machine.guest];
+        self.usbClient.useUSB2Storage=[@[@"tiger",@"leopard",@"snowleopard",@"vista",@"win7"] containsObject:self.machine.guest];
+        self.usbClient.useUSB2Only=[@[@"vista",@"win7"] containsObject:self.machine.guest];
     }
 }
 - (void)toggleUSBDevice:(NSMenuItem *)sender {

@@ -140,7 +140,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
                 BOOL compatibility=[device[@"StorageInterface"] boolValue]&&speed>=kIOUSBHostConnectionSpeedSuper;
                 // Preserve SuperSpeed where the guest has xHCI. On earlier
                 // guests, usb-redir adapts the physical BOT packet boundary.
-                BOOL highSpeed=speed==kIOUSBHostConnectionSpeedHigh||(compatibility&&self.useUSB2Storage);
+                BOOL highSpeed=self.useUSB2Only||speed==kIOUSBHostConnectionSpeedHigh||(compatibility&&self.useUSB2Storage);
                 NSString *bus=highSpeed?@"usb.0":@"xhci.0";
                 [control execute:@"device_add" arguments:@{@"driver":@"usb-redir",@"id":identifier,@"bus":bus,@"chardev":character,@"bulk-only":compatibility?@YES:@NO}
                     completion:^(id value,NSError *addError){finish(addError);}];
