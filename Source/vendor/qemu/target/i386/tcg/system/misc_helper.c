@@ -159,6 +159,22 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
     }
 }
 
+/* Out-of-line so helper_wrmsr keeps a small stack frame on macOS arm64.
+ * A >=4 KiB local buffer inside helper_wrmsr makes Apple Clang emit a prologue
+ * call to ___chkstk_darwin, clobbering x30 (LR) before GETPC() is evaluated. */
+static G_GNUC_NO_INLINE void write_hv_hypercall_page(hwaddr gpa)
+{
+    static const uint8_t vmcall_stub[4] = { 0x0f, 0x01, 0xc1, 0xc3 };
+    uint8_t page[4096];
+
+    memset(page, 0, sizeof(page));
+    memcpy(page, vmcall_stub, sizeof(vmcall_stub));
+    bql_lock();
+    address_space_write(&address_space_memory, gpa,
+                        MEMTXATTRS_UNSPECIFIED, page, sizeof(page));
+    bql_unlock();
+}
+
 void helper_wrmsr(CPUX86State *env)
 {
     uint64_t val;
@@ -372,14 +388,7 @@ void helper_wrmsr(CPUX86State *env)
             break;
         }
         if (env->msr_hv_guest_os_id && (val & HV_HYPERCALL_ENABLE)) {
-            static const uint8_t vmcall_stub[4] = { 0x0f, 0x01, 0xc1, 0xc3 };
-            uint8_t page[4096];
-            memset(page, 0, sizeof(page));
-            memcpy(page, vmcall_stub, sizeof(vmcall_stub));
-            bql_lock();
-            address_space_write(&address_space_memory, val & ~0xFFFULL,
-                                MEMTXATTRS_UNSPECIFIED, page, sizeof(page));
-            bql_unlock();
+            write_hv_hypercall_page(val & ~0xFFFULL);
             env->msr_hv_hypercall = (val & ~0xFFFULL) | HV_HYPERCALL_ENABLE;
         } else {
             env->msr_hv_hypercall = val & ~(uint64_t)HV_HYPERCALL_ENABLE;
