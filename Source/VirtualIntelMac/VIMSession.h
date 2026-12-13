@@ -24,6 +24,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// Missing Rosetta cancels that start and presents Apple's installation option.
 + (BOOL)openMachine:(VIMMachine *)machine error:(NSError **)error;
 + (BOOL)openMachine:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error;
++ (BOOL)openMachine:(VIMMachine *)machine
+     bootToFirmware:(BOOL)bootToFirmware
+   extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment
+              error:(NSError **)error;
++ (NSArray<NSDictionary *> *)debugSessionSnapshots;
++ (void)debugCaptureScreenshotForMachineQuery:(NSString *)query
+                                       toPath:(nullable NSString *)outPath
+                                   completion:(void (^)(NSDictionary *result))completion;
++ (void)debugSendTCLOForMachineQuery:(NSString *)query
+                                 app:(NSString *)app
+                             payload:(NSData *)payload
+                             timeout:(NSTimeInterval)timeout
+                          completion:(void (^)(NSDictionary *result))completion;
 + (BOOL)machineSupportsUEFIFirmwareBoot:(VIMMachine *)machine;
 + (BOOL)machineSupportsSeaBIOSBootMenu:(VIMMachine *)machine;
 + (BOOL)machineSupportsFirmwareBootMenu:(VIMMachine *)machine;

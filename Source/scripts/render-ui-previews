@@ -28,6 +28,7 @@ xcrun clang -fobjc-arc -fmodules -Wno-incomplete-implementation \
   "$source_dir/VirtualIntelMac/VIMAlerts.m" \
   "$source_dir/VirtualIntelMac/VIMMenuController.m" \
   "$source_dir/VirtualIntelMac/VIMSession.m" \
+  "$source_dir/VirtualIntelMac/VIMDebugServer.m" \
   "$source_dir/VirtualIntelMac/VIMPlayButton.m" \
   "$source_dir/VirtualIntelMac/VIMMetalView.m" \
   "$source_dir/VirtualIntelMac/VIMDisplayConnection.m" \

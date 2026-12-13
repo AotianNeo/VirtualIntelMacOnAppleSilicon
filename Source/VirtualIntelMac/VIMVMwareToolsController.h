@@ -181,10 +181,23 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
  */
 - (void)requestHzSyncForSize:(CGSize)pixels;
 
-#pragma mark - GuestInfo
+#pragma mark - GuestInfo & Raw TCLO
 
 - (nullable NSString *)guestInfoForKey:(NSString *)key;
 - (void)setGuestInfoValue:(NSString *)value forKey:(NSString *)key;
+
+/** Snapshot of identified TCLO guest app channels (e.g. "toolbox", "toolbox-dnd"). */
+@property(nonatomic, readonly, copy) NSArray<NSString *> *identifiedTCLOApps;
+
+/**
+ * Send a raw TCLO command payload to a guest channel ("toolbox" or "toolbox-dnd")
+ * and return the guest's lossless raw TCLO reply bytes on the main queue.
+ * Enables native VIX (Vix_1_Relayed_Command / vmrun) and arbitrary TCLO control.
+ */
+- (void)sendTCLOCommand:(NSData *)payload
+                  toApp:(NSString *)app
+                timeout:(NSTimeInterval)timeoutSeconds
+             completion:(void (^)(NSData * _Nullable reply, NSError * _Nullable error))completion;
 
 @end
 

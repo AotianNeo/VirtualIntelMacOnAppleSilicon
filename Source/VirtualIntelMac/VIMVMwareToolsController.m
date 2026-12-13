@@ -477,6 +477,15 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
                            userInfo:@{NSLocalizedDescriptionKey: message}];
 }
 
+@interface VIMTCLORawRequest : NSObject
+@property(nonatomic, copy) NSData *payload;
+@property(nonatomic, copy) void (^completion)(NSData * _Nullable reply, NSError * _Nullable error);
+@property(nonatomic, nullable) dispatch_source_t timeoutTimer;
+@end
+
+@implementation VIMTCLORawRequest
+@end
+
 @interface VIMTCLOChannel : NSObject
 @property(nonatomic) uint32_t channelID;
 @property(nonatomic) BOOL resetSent;
@@ -489,6 +498,8 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 @property(nonatomic) BOOL lastWasHGFS;
 @property(nonatomic) uint32_t lastHGFSReqSeq;
 @property(nonatomic) NSMutableArray<NSData *> *queue;
+@property(nonatomic, nullable) VIMTCLORawRequest *inflightRaw;
+@property(nonatomic) NSMutableArray<VIMTCLORawRequest *> *rawQueue;
 @end
 
 @implementation VIMTCLOChannel
@@ -500,6 +511,7 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
     _channelID = channelID;
     _app = @"";
     _queue = [NSMutableArray array];
+    _rawQueue = [NSMutableArray array];
     return self;
 }
 @end
@@ -925,6 +937,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     CGSize _guestScreenSize;
     NSMutableDictionary<NSString *, NSString *> *_guestInfoDict;
     NSArray<NSString *> *_guestIPAddresses;
+    NSArray<NSString *> *_identifiedTCLOApps;
 
     /* TCLO & resolution state (accessed exclusively on _queue) */
     NSMutableDictionary<NSNumber *, VIMTCLOChannel *> *_tcloChannels;
@@ -1045,6 +1058,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
 
     _guestInfoDict = [NSMutableDictionary dictionary];
     _guestIPAddresses = @[];
+    _identifiedTCLOApps = @[];
     _tcloChannels = [NSMutableDictionary dictionary];
     _globalTcloPending = [NSMutableArray array];
     _resServerApp = @"";
@@ -1581,8 +1595,12 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
 
 - (void)resetRuntimeStateOnQueue
 {
+    for (VIMTCLOChannel *ch in _tcloChannels.allValues) {
+        [self failRawRequestsOnChannelOnQueue:ch reason:@"VMware Tools peer disconnected."];
+    }
     [_tcloChannels removeAllObjects];
     [_globalTcloPending removeAllObjects];
+    [self refreshIdentifiedTCLOAppsSnapshotOnQueue];
 
     _resServerApp = @"";
     _guestCanDisplayTopology = NO;
@@ -2162,11 +2180,154 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     return YES;
 }
 
+- (void)refreshIdentifiedTCLOAppsSnapshotOnQueue
+{
+    NSMutableOrderedSet<NSString *> *apps = [NSMutableOrderedSet orderedSet];
+    for (VIMTCLOChannel *ch in _tcloChannels.allValues) {
+        if (ch.identified && ch.app.length > 0) {
+            [apps addObject:ch.app];
+        }
+    }
+    NSArray<NSString *> *snapshot = apps.array;
+    BOOL changed = NO;
+    os_unfair_lock_lock(&_propLock);
+    if (![_identifiedTCLOApps isEqualToArray:snapshot]) {
+        _identifiedTCLOApps = [snapshot copy];
+        changed = YES;
+    }
+    os_unfair_lock_unlock(&_propLock);
+    if (changed) {
+        [self notifyStateChanged];
+    }
+}
+
+- (void)completeRawRequestOnQueue:(VIMTCLORawRequest *)req
+                            reply:(nullable NSData *)reply
+                            error:(nullable NSError *)error
+{
+    if (!req) {
+        return;
+    }
+    if (req.timeoutTimer) {
+        dispatch_source_cancel(req.timeoutTimer);
+        req.timeoutTimer = nil;
+    }
+    void (^cb)(NSData *, NSError *) = req.completion;
+    req.completion = nil;
+    if (cb) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            cb(reply, error);
+        });
+    }
+}
+
+- (void)failRawRequestsOnChannelOnQueue:(VIMTCLOChannel *)ch reason:(NSString *)reason
+{
+    if (!ch) {
+        return;
+    }
+    NSError *err = VIMVMwareToolsError(ECONNRESET, reason ?: @"TCLO channel closed.");
+    if (ch.inflightRaw) {
+        VIMTCLORawRequest *req = ch.inflightRaw;
+        ch.inflightRaw = nil;
+        [self completeRawRequestOnQueue:req reply:nil error:err];
+    }
+    if (ch.rawQueue.count > 0) {
+        NSArray<VIMTCLORawRequest *> *pending = [ch.rawQueue copy];
+        [ch.rawQueue removeAllObjects];
+        for (VIMTCLORawRequest *req in pending) {
+            [self completeRawRequestOnQueue:req reply:nil error:err];
+        }
+    }
+}
+
+- (NSArray<NSString *> *)identifiedTCLOApps
+{
+    os_unfair_lock_lock(&_propLock);
+    NSArray<NSString *> *copy = [_identifiedTCLOApps copy];
+    os_unfair_lock_unlock(&_propLock);
+    return copy ?: @[];
+}
+
+- (void)sendTCLOCommand:(NSData *)payload
+                  toApp:(NSString *)app
+                timeout:(NSTimeInterval)timeoutSeconds
+             completion:(void (^)(NSData * _Nullable reply, NSError * _Nullable error))completion
+{
+    if (!completion) {
+        return;
+    }
+    if (!payload.length || payload.length > VIM_VMPORT_MAX_PAYLOAD) {
+        NSError *err = VIMVMwareToolsError(EINVAL, @"TCLO payload is empty or exceeds max size.");
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, err); });
+        return;
+    }
+    NSString *targetApp = app.length ? [app copy] : @"toolbox";
+    NSTimeInterval clampedTimeout = (timeoutSeconds > 0.0) ? MIN(MAX(timeoutSeconds, 0.5), 120.0) : 15.0;
+    NSData *payloadCopy = [payload copy];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_queue, ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        if (strongSelf->_stopped || strongSelf->_peerFD < 0) {
+            NSError *err = VIMVMwareToolsError(ENOTCONN, @"VMware Tools is not connected.");
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, err); });
+            return;
+        }
+        VIMTCLOChannel *ch = [strongSelf findTCLOChannelForAppOnQueue:targetApp];
+        if (!ch) {
+            NSString *msg = [NSString stringWithFormat:@"TCLO channel '%@' is not connected.", targetApp];
+            NSError *err = VIMVMwareToolsError(ENOENT, msg);
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, err); });
+            return;
+        }
+        if (ch.rawQueue.count >= kVMPortTCLOMaxPending) {
+            NSError *err = VIMVMwareToolsError(EAGAIN, @"TCLO raw command queue is full.");
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, err); });
+            return;
+        }
+        VIMTCLORawRequest *req = [[VIMTCLORawRequest alloc] init];
+        req.payload = payloadCopy;
+        req.completion = completion;
+
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, strongSelf->_queue);
+        dispatch_source_set_timer(timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(clampedTimeout * (double)NSEC_PER_SEC)),
+                                  DISPATCH_TIME_FOREVER,
+                                  50 * NSEC_PER_MSEC);
+        __weak VIMTCLORawRequest *weakReq = req;
+        __weak VIMTCLOChannel *weakCh = ch;
+        dispatch_source_set_event_handler(timer, ^{
+            __strong typeof(self) s = weakSelf;
+            VIMTCLORawRequest *r = weakReq;
+            VIMTCLOChannel *c = weakCh;
+            if (!s || !r) {
+                return;
+            }
+            if (c) {
+                if (c.inflightRaw == r) {
+                    c.inflightRaw = nil;
+                } else {
+                    [c.rawQueue removeObjectIdenticalTo:r];
+                }
+            }
+            NSError *err = VIMVMwareToolsError(ETIMEDOUT, @"Timed out waiting for TCLO guest reply.");
+            [s completeRawRequestOnQueue:r reply:nil error:err];
+        });
+        req.timeoutTimer = timer;
+        dispatch_resume(timer);
+        [ch.rawQueue addObject:req];
+    });
+}
+
 - (void)onGuestIdentifiedOnQueue:(VIMTCLOChannel *)ch app:(NSString *)app
 {
     ch.app = app;
     ch.identified = YES;
     ch.identifiedAtUs = VIMMonotonicUs();
+    [self refreshIdentifiedTCLOAppsSnapshotOnQueue];
 
     if ([app isEqualToString:@"toolbox-dnd"]) {
         [self cpV4ResetOnQueue];
@@ -2218,7 +2379,9 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
         return;
     }
     BOOL wasDnD = ch.identified && [ch.app isEqualToString:@"toolbox-dnd"];
+    [self failRawRequestsOnChannelOnQueue:ch reason:@"TCLO channel closed."];
     [_tcloChannels removeObjectForKey:key];
+    [self refreshIdentifiedTCLOAppsSnapshotOnQueue];
     if (wasDnD && ![self findTCLOChannelForAppOnQueue:@"toolbox-dnd"]) {
         os_unfair_lock_lock(&_propLock);
         _dndReadySnapshot = NO;
@@ -2249,6 +2412,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
         _tcloChannels[chKey] = ch;
     } else if (pollHdr.flags & VIM_VMPORT_TCLO_FLAG_OPEN) {
         BOOL wasDnD = ch.identified && [ch.app isEqualToString:@"toolbox-dnd"];
+        [self failRawRequestsOnChannelOnQueue:ch reason:@"TCLO channel reopened."];
         ch.resetSent = NO;
         ch.identified = NO;
         ch.app = @"";
@@ -2258,6 +2422,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
         ch.lastWasHGFS = NO;
         ch.lastHGFSReqSeq = 0;
         [ch.queue removeAllObjects];
+        [self refreshIdentifiedTCLOAppsSnapshotOnQueue];
         if (wasDnD && ![self findTCLOChannelForAppOnQueue:@"toolbox-dnd"]) {
             os_unfair_lock_lock(&_propLock);
             _dndReadySnapshot = NO;
@@ -2274,7 +2439,12 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     if (replyLen > 0) {
         const char *replyPtr = (const char *)payload.bytes + sizeof(VimVmportTcloPollHeader);
         ch.lastWasCpPoll = NO;
-        if (ch.lastWasHGFS) {
+        if (ch.inflightRaw) {
+            VIMTCLORawRequest *rawReq = ch.inflightRaw;
+            ch.inflightRaw = nil;
+            NSData *rawReply = [NSData dataWithBytes:replyPtr length:replyLen];
+            [self completeRawRequestOnQueue:rawReq reply:rawReply error:nil];
+        } else if (ch.lastWasHGFS) {
             uint32_t expectedSeq = ch.lastHGFSReqSeq;
             ch.lastWasHGFS = NO;
             ch.lastHGFSReqSeq = 0;
@@ -2383,6 +2553,16 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
                             VIMReadLE32(nb + kVMPortCPCmdPrefixLen) == kCPCmdRequestClipboard);
         ch.lastWasHGFS = (nextCmd.length >= 6 && nb[0] == 'f' && nb[1] == ' ');
         ch.lastHGFSReqSeq = ch.lastWasHGFS ? VIMReadLE32(nb + 2) : 0;
+    } else if (!ch.inflightRaw && ch.rawQueue.count > 0) {
+        VIMTCLORawRequest *rawReq = ch.rawQueue.firstObject;
+        [ch.rawQueue removeObjectAtIndex:0];
+        ch.inflightRaw = rawReq;
+        ch.lastWasTopo = NO;
+        ch.lastWasRes = NO;
+        ch.lastWasCpPoll = NO;
+        ch.lastWasHGFS = NO;
+        ch.lastHGFSReqSeq = 0;
+        nextCmd = rawReq.payload;
     } else if (_globalTcloPending.count > 0 &&
                (!ch.identified || [ch.app isEqualToString:@"toolbox"])) {
         nextCmd = _globalTcloPending.firstObject;

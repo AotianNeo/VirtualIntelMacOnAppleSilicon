@@ -11,6 +11,7 @@
 #import "VIMMenuController.h"
 #import "VIMMachineSettings.h"
 #import "VIMDiagnostics.h"
+#import "VIMDebugServer.h"
 #import "VIMDiskMaintenance.h"
 #import "VIMUSBClient.h"
 #import "VIMNetworkClient.h"
@@ -117,6 +118,7 @@
     if(![VIMLibraryLocation prepareLayout:&layoutError]&&layoutError.code!=EBUSY)
         dispatch_async(dispatch_get_main_queue(),^{VIMPresentError(layoutError,self.window);});
     [VIMNewMachineWindow prewarmLibraryCapacity];
+    [VIMDebugServer.sharedServer start];
     if (!self.window) self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 920, 560)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
@@ -474,6 +476,7 @@
 
 
 - (void)applicationWillTerminate:(NSNotification *)aNotification {
+    [VIMDebugServer.sharedServer stop];
     [self.quitTimer invalidate];[NSNotificationCenter.defaultCenter removeObserver:self];
 }
 

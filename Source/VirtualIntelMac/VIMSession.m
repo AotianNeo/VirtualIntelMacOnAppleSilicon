@@ -1,6 +1,7 @@
 #import "VIMLocalization.h"
 #import "VIMGuestFamilies.h"
 #import "VIMSession.h"
+#import "VIMDebugServer.h"
 #import "VIMSymbolImages.h"
 #import "VIMToolbarAppearance.h"
 #import "VIMDeviceToolbarControl.h"
@@ -228,6 +229,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property VIMDisplayConnection *displayConnection;
 @property VIMQMPConnection *control;
 @property VIMGuestAgent *guestAgent;
+@property(copy) NSDictionary<NSString *, NSString *> *debugLaunchEnvironment;
+@property(copy) NSString *debugQMPPath;
+@property(copy) NSString *debugQGAPath;
+@property(copy) NSString *debugSessionID;
 @property VIMOpenGLSetup *openGLSetup;
 @property BOOL developmentSetupDeferred;
 @property BOOL openGLDesktopMonitoring;
@@ -645,9 +650,22 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return [self.class machineSupportsFirmwareBootMenu:self.machine];
 }
 + (BOOL)openMachine:(VIMMachine *)machine error:(NSError **)error {
-    return [self openMachine:machine bootToFirmware:NO error:error];
+    return [self openMachine:machine bootToFirmware:NO extraEnvironment:nil error:error];
 }
 + (BOOL)openMachine:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
+    return [self openMachine:machine bootToFirmware:bootToFirmware extraEnvironment:nil error:error];
+}
++ (BOOL)openMachine:(VIMMachine *)machine
+     bootToFirmware:(BOOL)bootToFirmware
+   extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment
+              error:(NSError **)error {
+    if(extraEnvironment.count&&!VIMGuestRequiresPVGHostSupport(machine.guest)) {
+        if([VIMDiskMaintenance isMaintainingPackage:machine.URL]) {
+            if(error)*error=VIMSessionError(VIMLocalized(@"diskmaintenance.wait-for-this-mac-s-disk-maintenance-to-finish-before-starting-it", @"Wait for this Mac’s disk maintenance to finish before starting it."));
+            return NO;
+        }
+        return [self openMachineAfterHostCheck:machine bootToFirmware:bootToFirmware extraEnvironment:extraEnvironment error:error];
+    }
     return [self requestMachine:machine operation:(bootToFirmware?VIMBootStartToFirmware:VIMBootStart) error:error];
 }
 + (BOOL)prepareMachine:(VIMMachine *)machine error:(NSError **)error {
@@ -707,9 +725,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 #endif
 }
 + (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine error:(NSError **)error {
-    return [self openMachineAfterHostCheck:machine bootToFirmware:NO error:error];
+    return [self openMachineAfterHostCheck:machine bootToFirmware:NO extraEnvironment:nil error:error];
 }
 + (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
+    return [self openMachineAfterHostCheck:machine bootToFirmware:bootToFirmware extraEnvironment:nil error:error];
+}
++ (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine
+                   bootToFirmware:(BOOL)bootToFirmware
+                 extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment
+                            error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
     if(![machine applyPendingChanges:error])return NO;
     machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
@@ -726,6 +750,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // transferred, so callbacks from an old boot cannot mutate the new one.
     VIMSession *session=[[self alloc] initWithWindow:existing.window];session.machine=machine;
     session.bootToFirmwareOnStart=bootToFirmware&&[self machineSupportsFirmwareBootMenu:machine];
+    session.debugLaunchEnvironment=extraEnvironment.count?[extraEnvironment copy]:nil;
     if(![VIMNetworkMode(machine.configuration) isEqual:@"shared"]) {
         session.networkClient=[VIMNetworkClient new];session.networkStarting=YES;
         if(existing)existing.window=nil;sessions[key]=session;[session showStoppedScreen];
@@ -746,6 +771,105 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     sessions[key]=session;
     NSMutableDictionary *opened=[[NSUserDefaults.standardUserDefaults dictionaryForKey:@"VIMLastOpened"] mutableCopy]?:[NSMutableDictionary dictionary];opened[SessionKey(machine)]=NSDate.date;[NSUserDefaults.standardUserDefaults setObject:opened forKey:@"VIMLastOpened"];
     [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];return YES;
+}
++ (nullable VIMSession *)debugFindRunningSessionForQuery:(NSString *)query {
+    if(!query.length)return nil;
+    for(VIMSession *s in sessions.allValues) {
+        if(!s.task.running)continue;
+        NSString *ident=s.debugSessionID?:s.machine.configuration[@"Identifier"];
+        if([ident isEqualToString:query]||[s.machine.name isEqualToString:query]||
+           [s.machine.URL.URLByStandardizingPath.path isEqualToString:query])return s;
+    }
+    for(VIMSession *s in sessions.allValues) {
+        if(!s.task.running)continue;
+        if([s.machine.name.lowercaseString isEqualToString:query.lowercaseString])return s;
+    }
+    return nil;
+}
+- (NSDictionary *)debugSnapshotDictionary {
+    NSString *ident=self.debugSessionID?:(self.machine.configuration[@"Identifier"]?:self.machine.name);
+    NSMutableDictionary *snap=[@{
+        @"id":ident?:@"",
+        @"name":self.machine.name?:@"",
+        @"guest":self.machine.guest?:@"",
+        @"pid":@(self.task.running?self.task.processIdentifier:0),
+        @"vm_bundle":self.machine.URL.URLByStandardizingPath.path?:@"",
+        @"qmp_socket":self.debugQMPPath?:@"",
+        @"session_log":[self.machine.URL.path stringByAppendingPathComponent:@"State/session.log"]?:@"",
+        @"serial_log":[self.machine.URL.path stringByAppendingPathComponent:@"State/serial.log"]?:@"",
+        @"guest_ips":self.guestIPAddresses?:@[],
+        @"vmtools_connected":@(self.vmwareTools.connected),
+        @"tclo_apps":self.vmwareTools.identifiedTCLOApps?:@[],
+        @"app_socket":VIMDebugServer.sharedServer.socketPath?:@"",
+    } mutableCopy];
+    if(self.debugQGAPath.length)snap[@"qga_socket"]=self.debugQGAPath;
+    return snap;
+}
+- (void)publishDebugSessionSnapshot {
+    if(!self.task.running||!self.debugSessionID.length)return;
+    [VIMDebugServer.sharedServer publishSessionSnapshot:[self debugSnapshotDictionary]];
+}
++ (NSArray<NSDictionary *> *)debugSessionSnapshots {
+    NSMutableArray<NSDictionary *> *out=[NSMutableArray array];
+    for(VIMSession *s in sessions.allValues) {
+        if(s.task.running)[out addObject:[s debugSnapshotDictionary]];
+    }
+    return out;
+}
++ (void)debugCaptureScreenshotForMachineQuery:(NSString *)query
+                                       toPath:(nullable NSString *)outPath
+                                   completion:(void (^)(NSDictionary *result))completion {
+    VIMSession *session=[self debugFindRunningSessionForQuery:query];
+    if(!session) {
+        completion(@{@"ok":@NO,@"error":@"vm_not_running"});return;
+    }
+    if(!session.displayView) {
+        completion(@{@"ok":@NO,@"error":@"display_view_unavailable"});return;
+    }
+    CGSize guestSize=session.displayView.currentGuestPixelSize;
+    NSDictionary *perf=[session.displayView livePerformanceSnapshot]?:@{};
+    NSString *dest=outPath.length?outPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"chimeravm-shot-%@.png",NSUUID.UUID.UUIDString]];
+    [session.displayView capturePNG:^(NSData *png) {
+        if(!png.length) {
+            completion(@{@"ok":@NO,@"error":@"no_metal_frame_yet_use_qmp_screendump",@"qmp_socket":session.debugQMPPath?:@""});
+            return;
+        }
+        NSError *writeErr=nil;
+        if(![png writeToFile:dest options:NSDataWritingAtomic error:&writeErr]) {
+            completion(@{@"ok":@NO,@"error":writeErr.localizedDescription?:@"write_failed"});
+            return;
+        }
+        completion(@{
+            @"ok":@YES,
+            @"path":dest,
+            @"bytes":@(png.length),
+            @"width":@((NSInteger)guestSize.width),
+            @"height":@((NSInteger)guestSize.height),
+            @"perf":perf,
+        });
+    }];
+}
++ (void)debugSendTCLOForMachineQuery:(NSString *)query
+                                 app:(NSString *)app
+                             payload:(NSData *)payload
+                             timeout:(NSTimeInterval)timeout
+                          completion:(void (^)(NSDictionary *result))completion {
+    VIMSession *session=[self debugFindRunningSessionForQuery:query];
+    if(!session) {
+        completion(@{@"ok":@NO,@"error":@"vm_not_running"});return;
+    }
+    if(!session.vmwareTools) {
+        completion(@{@"ok":@NO,@"error":@"vmware_tools_not_enabled_for_vm"});return;
+    }
+    [session.vmwareTools sendTCLOCommand:payload toApp:app timeout:timeout completion:^(NSData *reply, NSError *error) {
+        if(error) {
+            completion(@{@"ok":@NO,@"error":error.localizedDescription?:@"tclo_failed"});return;
+        }
+        NSString *b64=[reply base64EncodedStringWithOptions:0]?:@"";
+        NSString *utf8=reply.length?([[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding]?:@""):@"";
+        completion(@{@"ok":@YES,@"reply_b64":b64,@"reply_utf8":utf8,@"bytes":@(reply.length)});
+    }];
 }
 + (BOOL)hasRunningMachines {
     for(VIMSession *session in sessions.allValues)if(session.task.running||session.networkStarting)return YES;
@@ -1039,10 +1163,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             (void)info;
             VIMSession *session=weakSelf;if(!session)return;
             session.guestIPAddresses=session.vmwareTools.guestIPAddresses;
+            [session publishDebugSessionSnapshot];
         };
         self.vmwareTools.onStateChanged=^{
             VIMSession *session=weakSelf;if(!session)return;
             [session refreshSharingToolbarMenu];
+            [session publishDebugSessionSnapshot];
         };
         self.vmwareTools.onFileTransferProgress=^(VIMFileTransferProgress *progress) {
             VIMSession *session=weakSelf;if(!session)return;
@@ -1388,7 +1514,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         audioInput=@"disabled";
     NSMutableDictionary<NSNumber *,NSString *> *unavailableImages=[NSMutableDictionary new];
     NSMutableArray *baseArguments=nil;
-    NSString *windowsQGACleanupSocket=nil;
+    NSString *debugQMP=[self.runtimeDirectory stringByAppendingPathComponent:@"debug-qmp.sock"];
+    self.debugQMPPath=debugQMP;
+    self.debugQGAPath=nil;
+    self.debugSessionID=self.machine.configuration[@"Identifier"]?:SessionKey(self.machine);
     NSString *win11UnattendLog=nil;
     if(windowsGuest) {
         BOOL isWinXP=VIMIsXPWindowsGuest(self.machine.guest);
@@ -1508,11 +1637,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 @"-device",@"ide-hd,id=system-disk,bus=ahci0.0,drive=system,bootindex=0,rotation_rate=1"]];
         }
         if(!isWinXP) {
-            NSString *qgaPath=isWin2022?@"/tmp/qga-win2022-appkit.sock":(isWin7?@"/tmp/qga-win7-appkit.sock":[self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"]);
+            NSString *qgaPath=[self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"];
             struct stat qgaStat;
             if(lstat(qgaPath.fileSystemRepresentation,&qgaStat)==0&&qgaStat.st_uid==getuid()&&S_ISSOCK(qgaStat.st_mode))
                 unlink(qgaPath.fileSystemRepresentation);
-            windowsQGACleanupSocket=qgaPath;
+            self.debugQGAPath=qgaPath;
             [baseArguments addObjectsFromArray:@[
                 @"-device",@"virtio-rng-pci",
                 @"-device",@"virtio-serial-pci,id=guestserial",
@@ -1524,6 +1653,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 VIMNetworkDeviceModel(self.machine.guest,config),mac],
             @"-netdev",network,
             @"-qmp",[NSString stringWithFormat:@"unix:%@,server=on,wait=off",qmp],
+            @"-chardev",[NSString stringWithFormat:@"socket,id=debugqmp,path=%@,server=on,wait=off",VIMOptionPath(debugQMP)],
+            @"-mon",@"chardev=debugqmp,mode=control",
             @"-serial",[NSString stringWithFormat:@"file:%@",VIMOptionPath([self.machine.URL.path stringByAppendingPathComponent:@"State/serial.log"])],
             @"-monitor",@"none",
             @"-action",@"reboot=shutdown"]];
@@ -1718,8 +1849,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         @"-device",[NSString stringWithFormat:@"%@,id=ethernet,bus=pcie.0,addr=0x6,netdev=net0,mac=%@",
             VIMNetworkDeviceModel(self.machine.guest,config),mac],
         @"-qmp",[NSString stringWithFormat:@"unix:%@,server=on,wait=off",qmp],
+        @"-chardev",[NSString stringWithFormat:@"socket,id=debugqmp,path=%@,server=on,wait=off",VIMOptionPath(debugQMP)],
+        @"-mon",@"chardev=debugqmp,mode=control",
         @"-serial",self.machine.preMetalGuest?@"none":[NSString stringWithFormat:@"file:%@",[self.machine.URL.path stringByAppendingPathComponent:@"State/serial.log"]],
         @"-monitor",@"none",@"-action",@"reboot=shutdown"]];
+    self.debugQGAPath=[self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"];
     [baseArguments addObjectsFromArray:@[@"-netdev",network]];
     // Establish an unplugged cable before executing any guest instruction.
     // Keep the backend available so reconnecting never needs a guest reboot.
@@ -1949,6 +2083,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [weakSession.displayView updateWindowVisibility];
             }];
         }
+        if(self.debugLaunchEnvironment.count)[environment addEntriesFromDictionary:self.debugLaunchEnvironment];
         self.task.environment=environment;
     } else {
     [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
@@ -2039,6 +2174,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if([key hasPrefix:@"PVG_TCG_"]||[key hasPrefix:@"PVG_SHADOW_"]||[key hasPrefix:@"PVG_OOP_"]||[key isEqual:@"PVG_HOST_AIR_LLVM"]||[key isEqual:@"PVG_PRESERVE_IOSURFACE"])
             [environment removeObjectForKey:key];
     referenceTCG=VIMApplyTCGReferenceEnvironment(environment,appleSilicon,emulation,NSProcessInfo.processInfo.arguments);
+    if(self.debugLaunchEnvironment.count)[environment addEntriesFromDictionary:self.debugLaunchEnvironment];
     self.task.environment=environment;
     }
     if(!windowsGuest&&![self.machine prepareUpdaterDisplayForBoot:error]){[self cleanUp];return NO;}
@@ -2110,6 +2246,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }];
     });};
     if(![self.task launchAndReturnError:error]) { [self cleanUp];return NO; }
+    [self publishDebugSessionSnapshot];
     if(windowsGuest) {
         [self.displayConnection bindSurfaceRendererPID:self.task.processIdentifier];
     }
@@ -5553,8 +5690,14 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     self.displayConnection.computeStateHandler=nil;
     [self.displayConnection stop];[self.displayView discardFrameStorage];
     [self.control close];[self.log closeFile];self.log=nil;
+    if(self.debugSessionID.length) {
+        [VIMDebugServer.sharedServer removeSessionSnapshotForIdentifier:self.debugSessionID];
+        self.debugSessionID=nil;
+    }
+    self.debugQMPPath=nil;self.debugQGAPath=nil;self.debugLaunchEnvironment=nil;
     if(self.runtimeDirectory) {
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"control"].fileSystemRepresentation);
+        unlink([self.runtimeDirectory stringByAppendingPathComponent:@"debug-qmp.sock"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"recovery-agent"].fileSystemRepresentation);
         rmdir(self.runtimeDirectory.fileSystemRepresentation);
