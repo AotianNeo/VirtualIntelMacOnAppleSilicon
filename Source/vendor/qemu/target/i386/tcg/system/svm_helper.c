@@ -878,7 +878,7 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
 {
     CPUState *cs = env_cpu(env);
 
-    cpu_restore_state(cs, retaddr);
+    bool restored = cpu_restore_state(cs, retaddr);
 
     qemu_log_mask(CPU_LOG_TB_IN_ASM, "vmexit(%08x, %016" PRIx64 ", %016"
                   PRIx64 ", " TARGET_FMT_lx ")!\n",
@@ -891,14 +891,19 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
         uint64_t next_rip = 0;
 
         if (svm_exit_has_nrip(exit_code)) {
+            uint8_t ins_len = env->ins_len;
+            if (!restored && exit_code == SVM_EXIT_MSR) {
+                /* RDMSR (0F 32) and WRMSR (0F 30) are always 2-byte instructions. */
+                ins_len = 2;
+            }
             if (exit_code == SVM_EXIT_IOIO) {
                 next_rip = x86_ldq_phys(cs, env->vm_vmcb +
                                         offsetof(struct vmcb,
                                                  control.exit_info_2));
             } else if (env->hflags & HF_CS64_MASK) {
-                next_rip = env->eip + env->ins_len;
+                next_rip = env->eip + ins_len;
             } else {
-                next_rip = (uint32_t)(env->eip + env->ins_len);
+                next_rip = (uint32_t)(env->eip + ins_len);
             }
         }
         x86_stq_phys(cs, env->vm_vmcb +

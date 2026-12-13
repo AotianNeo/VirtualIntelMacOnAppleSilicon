@@ -1265,7 +1265,10 @@ int main(int argc, char **argv) {
     /* Map L2 64-bit code/PTs/GDT/IDT/stack/data (idx 0..16), SKIP idx 17 (NPF test!), map idx 18 (coherence) */
     for (uint32_t idx = 0; idx <= 18; idx++) {
         if (idx == 17u) continue; /* L2 GPA 0x00411000 intentionally UNMAPPED for Test 2A! */
-        w64(ram, NPT_PT_PA + idx * 8u, (0x00600000ULL + ((uint64_t)idx << 12)) | 7ULL);
+        /* Exercise x86-64 software-available PTE bits 62:52 (used by Microsoft hvax64.exe
+         * for SLAT/NPT metadata) on idx 16 (data page) to guard against false PF_RSVD #NPF. */
+        uint64_t avl_hi = (idx == 16u) ? 0x5A30000000000000ULL : 0ULL;
+        w64(ram, NPT_PT_PA + idx * 8u, (0x00600000ULL + ((uint64_t)idx << 12)) | 7ULL | avl_hi);
     }
     /* Map L2 32-bit unpaged code/data/stack (idx 0x40..0x45: L2 GPA 0x00440000..0x00445FFF -> L1 PA 0x00640000..0x00645FFF) */
     for (uint32_t idx = 0x40; idx <= 0x45; idx++) {
@@ -1320,7 +1323,7 @@ int main(int argc, char **argv) {
     v64->save.idtr = (SvmVmcbSeg){ 0, 0, 0xFFFu, 0x000000001000D000ULL };
     v64->save.tr   = (SvmVmcbSeg){ 0x38, 0x008B, 0x67u, 0x00012000ULL };
     v64->save.cpl = 0;
-    v64->save.efer = (1ULL << 0) | (1ULL << 8) | (1ULL << 10) | (1ULL << 11) | (1ULL << 12); /* SCE|LME|LMA|NXE|SVME */
+    v64->save.efer = (1ULL << 0) | (1ULL << 8) | (1ULL << 10) | (1ULL << 11) | (1ULL << 12) | (1ULL << 21); /* SCE|LME|LMA|NXE|SVME|AUTOIBRS */
     v64->save.cr4 = (1ULL << 5) | (1ULL << 9) | (1ULL << 10);
     v64->save.cr3 = 0x00408000ULL; /* L2 GPA of L2 PML4 */
     v64->save.cr0 = 0x80010033ULL;

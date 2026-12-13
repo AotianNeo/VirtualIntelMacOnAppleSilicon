@@ -1240,7 +1240,9 @@ static bool npt_walk(u64 ncr3, u64 l2_gpa, u32 access, bool set_ad, bool is_gpt,
                 out->npf_err = (u64)eff_access | stage2_tag;
                 return false;
             }
-            if ((!host_nxe && (e & X_NX)) || (e & 0x7FF0000000000000ULL) || (level == 3 && (e & X_PS))) {
+            // Bits 62:52 are software-available/ignored (used by Microsoft hvax64.exe for
+            // SLAT/NPT metadata); only bits 51:40 (above 40-bit MAXPHYADDR) are reserved.
+            if ((!host_nxe && (e & X_NX)) || (e & 0x000FFF0000000000ULL) || (level == 3 && (e & X_PS))) {
                 out->npf_err = (u64)(eff_access | 1u | 8u) | stage2_tag;
                 return false;
             }
@@ -10510,7 +10512,7 @@ _Noreturn static void do_svm_fast_vmrun(u64 rip, u64 next_rip, bool addr32) {
 
     if (!(g_efer & EFER_SVME))
         stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
-    if (g_efer & ~(EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE | EFER_SVME | EFER_FFXSR))
+    if (g_efer & ~(EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE | EFER_SVME | EFER_FFXSR | EFER_AUTOIBRS))
         stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);
     if (!(g_cr0 & CR0_PE) || (g_cr0 & 0xFFFFFFFF00000000ULL) || ((g_cr0 & CR0_NW) && !(g_cr0 & CR0_CD)))
         stop(STOP_FALLBACK, rip, FB_SVM, 0, 0);

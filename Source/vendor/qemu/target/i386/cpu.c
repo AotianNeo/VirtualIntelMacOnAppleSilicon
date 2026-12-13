@@ -10446,7 +10446,17 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
                 const char *hvdbt_svm = getenv("LC_HVDBT_SVM");
                 if ((hvdbt_svm && strcmp(hvdbt_svm, "1") == 0) ||
                     (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_SVM)) {
-                    env->features[FEAT_8000_0001_ECX] |= CPUID_EXT3_SVM;
+                    /* Microsoft hvloader.dll / hvax64.exe requires baseline CPUID.01h.EDX.VME
+                     * (0x178BFBFF), AMD alias 80000001h.EDX.VME/FFXSR/PDPE1GB/RDTSCP
+                     * (0x2F93FBFF), CR8LEG, and invariant TSC (80000007h.EDX.INVTSC,
+                     * provided natively by CNTVCT_EL0). */
+                    env->features[FEAT_1_EDX] |= CPUID_VME;
+                    env->features[FEAT_8000_0001_EDX] |=
+                        CPUID_VME | CPUID_EXT2_FFXSR |
+                        CPUID_EXT2_PDPE1GB | CPUID_EXT2_RDTSCP;
+                    env->features[FEAT_8000_0001_ECX] |=
+                        CPUID_EXT3_SVM | CPUID_EXT3_CR8LEG;
+                    env->features[FEAT_8000_0007_EDX] |= CPUID_APM_INVTSC;
                     env->features[FEAT_SVM] |=
                         CPUID_SVM_NPT |
                         CPUID_SVM_NRIPSAVE |
