@@ -3134,6 +3134,32 @@ void emit_int(const Insn *in, int live) {
             ldst(1, 1, XZR, a); // probes the page as x86 does. shortcut: no cache maintenance, fine while all RAM is coherent
             break;
         }
+        case OP_FSGSBASE: {
+            // Inline EL0 RDFSBASE / RDGSBASE / WRFSBASE / WRGSBASE (never touches NZCV flags!).
+            // Dynamically checks CR4.FSGSBASE (bit 16) from EngineCtx so runtime CR4 toggles are exact.
+            E(0xF9400000u | (u32)(CTX_CR4_OFFSET / 8) << 10 | CTX << 5 | S0); // ldr xS0, [CTX, #cr4]
+            tbz(1, S0, 16, 2); // if CR4.FSGSBASE == 1, skip svc(SVC_UD)
+            svc(SVC_UD);
+            int sr = (in->sub & 1) ? R_GS : R_FS;
+            int sf = (in->sz == 8) ? 1 : 0;
+            if (in->sub < 2) {
+                // RDFSBASE / RDGSBASE: 32-bit form zero-extends into 64-bit guest GPR automatically.
+                mov_reg(sf, in->rm, sr);
+            } else if (!sf) {
+                // 32-bit WRFSBASE / WRGSBASE: zero-extended 32-bit value is always 48-bit canonical.
+                mov_reg(0, sr, in->rm);
+            } else {
+                // 64-bit WRFSBASE / WRGSBASE: enforce 48-bit canonical address without clobbering NZCV.
+                // xRm is canonical iff ((i64)xRm >> 47) is 0 or -1  <=>  (((xRm >> 47) + 1) >> 1) == 0.
+                asr_imm(1, S0, in->rm, 47);
+                add_imm(1, 0, 0, S0, S0, 1);
+                ubfx(1, S0, S0, 1, 63);
+                cbz(0, 1, S0, 2); // canonical -> skip svc(SVC_GP0)
+                svc(SVC_GP0);
+                mov_reg(1, sr, in->rm);
+            }
+            break;
+        }
         default:
             emit_stop(in->rip, "no emitter for this instruction");
     }

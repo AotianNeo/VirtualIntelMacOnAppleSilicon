@@ -2573,6 +2573,14 @@ static void update_zext(const Insn *in) {
             tr_zext16 &= (u16)~1u;
             tr_const_gpr_mask &= (u16)~1u;
             return;
+        case OP_FSGSBASE:
+            if (in->sub < 2) {
+                u16 clr = (u16)(1u << in->rm);
+                tr_zext8 &= (u16)~clr;
+                tr_zext16 &= (u16)~clr;
+                tr_const_gpr_mask &= (u16)~clr;
+            }
+            return;
         case OP_CWD:
             tr_zext8 &= (u16)~(1u << 2);
             tr_zext16 &= (u16)~(1u << 2);
@@ -2689,7 +2697,7 @@ bool tr_t2_op_hard_forbidden(const Insn *in) {
         case OP_POPF: case OP_PUSHF: case OP_LAHF: case OP_SAHF:
         case OP_STRING:
         case OP_ENTER: case OP_LEAVE: case OP_FAR:
-        case OP_PUSHA: case OP_XLAT: case OP_AAD:
+        case OP_PUSHA: case OP_XLAT: case OP_AAD: case OP_FSGSBASE:
         case OP_CMPXCHG: case OP_XADD:
             return true;
         case OP_X87:
@@ -7428,6 +7436,12 @@ static void emit_monitor_op(const Insn *in) {
                     ubfx(0, S0, S0, 0, 24);
                 svc(in->sub == 0 ? SVC_LGDT : SVC_LIDT);
             } else {
+                if (tr_cpl != 0) {
+                    Addr cr4a = {.base = CTX, .imm = CTX_CR4_OFFSET};
+                    ldst(1, 8, S0, cr4a);
+                    tbz(0, S0, 11, 2);
+                    svc(SVC_GP0);
+                }
                 mov_reg(1, S2, r);
                 Addr from = {.base = CTX, .imm = in->sub == 2 ? __builtin_offsetof(EngineCtx, gdtr_base) : __builtin_offsetof(EngineCtx, idtr_base)};
                 ldst(1, 8, S0, from);

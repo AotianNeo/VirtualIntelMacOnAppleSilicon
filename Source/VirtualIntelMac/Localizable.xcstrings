@@ -10812,6 +10812,24 @@
         }
       }
     },
+    "menu.restart-to-uefi-firmware": {
+      "comment": "VIMSession.m: Restart to UEFI Firmware…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart to UEFI Firmware…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重启到UEFI固件…"
+          }
+        }
+      }
+    },
     "menu.scaling-filter": {
       "comment": "VIMMenuController.m: Scaling Filter",
       "extractionState": "manual",
@@ -10880,6 +10898,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "关机"
+          }
+        }
+      }
+    },
+    "menu.start-to-uefi-firmware": {
+      "comment": "VIMSession.m: Start to UEFI Firmware",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start to UEFI Firmware"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动到UEFI固件"
           }
         }
       }
@@ -14462,6 +14498,42 @@
           "stringUnit": {
             "state": "translated",
             "value": "重启以完成图形设置？"
+          }
+        }
+      }
+    },
+    "session.restart-to-uefi-firmware-message": {
+      "comment": "VIMSession.m: Restart to UEFI Firmware confirmation body",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This forcibly restarts the virtual machine into UEFI firmware setup. Unsaved work will be lost."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这会强制重启虚拟机并进入UEFI固件设置。未保存的工作将会丢失。"
+          }
+        }
+      }
+    },
+    "session.restart-to-uefi-firmware-title": {
+      "comment": "VIMSession.m: Restart to UEFI Firmware?",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart to UEFI Firmware?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重启到UEFI固件？"
           }
         }
       }

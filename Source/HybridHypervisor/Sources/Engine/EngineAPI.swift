@@ -243,6 +243,18 @@ public func engine_set_platform_msrs(_ h: OpaquePointer, _ apicBaseMsr: UInt64, 
     c.pointee.msr_core_thread_count = coreThreadCount
 }
 
+@_cdecl("engine_set_spec_msrs")
+public func engine_set_spec_msrs(_ h: OpaquePointer, _ archCapabilities: UInt64, _ specCtrl: UInt64) {
+    let c = handle(h).engine.ctx
+    c.pointee.msr_arch_capabilities = archCapabilities
+    c.pointee.msr_spec_ctrl = specCtrl
+}
+
+@_cdecl("engine_get_spec_ctrl")
+public func engine_get_spec_ctrl(_ h: OpaquePointer) -> UInt64 {
+    return handle(h).engine.ctx.pointee.msr_spec_ctrl
+}
+
 @_cdecl("engine_hpet_fast_ptrs")
 public func engine_hpet_fast_ptrs(
     _ h: OpaquePointer,

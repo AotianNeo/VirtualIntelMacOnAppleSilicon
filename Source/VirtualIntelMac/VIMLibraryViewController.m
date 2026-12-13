@@ -607,7 +607,10 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         [menu addItem:NSMenuItem.separatorItem];
         [menu addItemWithTitle:VIMLocalized(@"library.remove-from-library", @"Remove from Library…") action:@selector(removeSelectedMachine:) keyEquivalent:@""].target=self;return;
     }
-    [menu addItemWithTitle:[VIMSession isRunningMachine:self.selected]?VIMLocalized(@"ui.show", @"Show"):VIMLocalized(@"library.start", @"Start") action:@selector(startMachine:) keyEquivalent:@""].target=self;
+    BOOL selectedRunning=[VIMSession isRunningMachine:self.selected];
+    [menu addItemWithTitle:selectedRunning?VIMLocalized(@"ui.show", @"Show"):VIMLocalized(@"library.start", @"Start") action:@selector(startMachine:) keyEquivalent:@""].target=self;
+    if(!selectedRunning&&[VIMSession machineSupportsUEFIFirmwareBoot:self.selected])
+        [menu addItemWithTitle:VIMLocalized(@"menu.start-to-uefi-firmware", @"Start to UEFI Firmware") action:@selector(startMachineToUEFIFirmware:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:VIMLocalized(@"library.open-window", @"Open Window") action:@selector(openMachineWindow:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:VIMLocalized(@"library.configure", @"Configure…") action:@selector(machineSettings:) keyEquivalent:@""].target=self;
     [menu addItem:NSMenuItem.separatorItem];
@@ -626,6 +629,12 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     if(!self.selected)return;NSError *error=nil;
     if([self.selected isKindOfClass:VIMUnavailableMac.class]){[self locateUnavailable:(VIMUnavailableMac *)self.selected];return;}
     if(![VIMSession openMachine:self.selected error:&error])VIMPresentError(error,self.view.window);[self.table reloadData];
+}
+- (void)startMachineToUEFIFirmware:(id)sender {
+    if(!self.selected||[self.selected isKindOfClass:VIMUnavailableMac.class])return;
+    NSError *error=nil;
+    if(![VIMSession openMachine:self.selected bootToFirmware:YES error:&error])VIMPresentError(error,self.view.window);
+    [self.table reloadData];
 }
 - (void)machineSettings:(id)sender {
     if(self.selected&&![self.selected isKindOfClass:VIMUnavailableMac.class])[VIMMachineSettings showForMachine:self.selected window:self.view.window completion:^{[self reloadLibrary];}];

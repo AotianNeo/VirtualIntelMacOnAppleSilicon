@@ -6,6 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL retinaEnabled;
 @property(nonatomic, readonly) NSString *displayMode;
 @property(nonatomic, readonly) BOOL supportsRetinaDisplay;
+@property(nonatomic, readonly) BOOL supportsUEFIFirmwareBoot;
 @property(nonatomic, readonly) NSString *displayScalingFilter;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
@@ -20,6 +21,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// YES accepts the request; Apple silicon first verifies Rosetta asynchronously.
 /// Missing Rosetta cancels that start and presents Apple's installation option.
 + (BOOL)openMachine:(VIMMachine *)machine error:(NSError **)error;
++ (BOOL)openMachine:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error;
++ (BOOL)machineSupportsUEFIFirmwareBoot:(VIMMachine *)machine;
 /// Development/production-path preparation entry point; does not install yet.
 + (BOOL)prepareMachine:(VIMMachine *)machine error:(NSError **)error;
 /// Prepare and install using the native transaction; leaves reboot explicit.
@@ -51,6 +54,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSMenu *)deviceMenuForKind:(NSString *)kind;
 - (IBAction)sendMenuShortcut:(NSMenuItem *)sender;
 - (IBAction)resetMachine:(id)sender;
+- (IBAction)bootToUEFIFirmware:(id)sender;
 - (IBAction)changeRetinaMode:(NSMenuItem *)sender;
 - (IBAction)changeDisplayScalingFilter:(NSMenuItem *)sender;
 - (IBAction)takeScreenshot:(id)sender;

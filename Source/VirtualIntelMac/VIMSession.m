@@ -84,7 +84,7 @@ static BOOL VIMSkipsDevelopmentPowerConfirmation(void) {
     return [NSUserDefaults.standardUserDefaults boolForKey:@"VIMSkipPowerConfirmation"]||
         [NSProcessInfo.processInfo.arguments containsObject:@"--development-no-power-confirmation"];
 }
-typedef NS_ENUM(NSUInteger,VIMBootOperation) {VIMBootStart,VIMBootPrepare,VIMBootInstall,VIMBootRepair};
+typedef NS_ENUM(NSUInteger,VIMBootOperation) {VIMBootStart,VIMBootStartToFirmware,VIMBootPrepare,VIMBootInstall,VIMBootRepair};
 static NSString *SessionKey(VIMMachine *machine) {return machine.configuration[@"Identifier"]?:machine.URL.URLByResolvingSymlinksInPath.path;}
 static NSString *VIMOptionPath(NSString *path) { return [path stringByReplacingOccurrencesOfString:@"," withString:@",,"]; }
 static NSError *VIMSessionError(NSString *message) {
@@ -266,6 +266,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL automaticInstallation;
 @property BOOL relaunchForGraphics;
 @property BOOL relaunchForGuestReboot;
+@property BOOL bootToFirmwareOnStart;
+@property BOOL relaunchToFirmware;
+@property NSTimer *firmwareBootTimer;
+@property NSUInteger firmwareBootStep;
 @property NSArray<NSDate *> *recentGuestReboots;
 @property NSTimer *handoffTimer;
 @property NSString *reconciledBoot;
@@ -581,9 +585,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         controls.showsIndicator=NO;
         controls.image=[NSImage imageWithSystemSymbolName:@"power" accessibilityDescription:nil];
         NSMenu *menu=[[NSMenu alloc] initWithTitle:VIMLocalized(@"ui.controls", @"Controls")];
-        NSArray *titles=@[VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.reset", @"Reset…"),VIMLocalized(@"session.force-stop", @"Force Stop…")];
-        NSArray *actions=@[NSStringFromSelector(@selector(shutdown:)),NSStringFromSelector(@selector(resetMachine:)),NSStringFromSelector(@selector(forceStop:))];
-        for(NSUInteger i=0;i<titles.count;i++){NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:titles[i] action:NSSelectorFromString(actions[i]) keyEquivalent:@""];item.target=self;[menu addItem:item];}
+        NSArray *titles=@[VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.reset", @"Reset…"),VIMLocalized(@"menu.restart-to-uefi-firmware", @"Restart to UEFI Firmware…"),VIMLocalized(@"session.force-stop", @"Force Stop…")];
+        NSArray *actions=@[NSStringFromSelector(@selector(shutdown:)),NSStringFromSelector(@selector(resetMachine:)),NSStringFromSelector(@selector(bootToUEFIFirmware:)),NSStringFromSelector(@selector(forceStop:))];
+        for(NSUInteger i=0;i<titles.count;i++){NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:titles[i] action:NSSelectorFromString(actions[i]) keyEquivalent:@""];item.target=self;if(item.action==@selector(bootToUEFIFirmware:))item.hidden=!self.supportsUEFIFirmwareBoot;[menu addItem:item];}
         menu.delegate=self;controls.menu=menu;return controls;
     }
     NSToolbarItem *gear=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];gear.label=VIMLocalized(@"ui.configure.label", @"Configure");gear.toolTip=VIMLocalized(@"session.configure-this-mac", @"Configure this Mac");
@@ -614,8 +618,21 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         @"Style":@(session.window.toolbarStyle),@"ControlSize":NSStringFromSize(control.bounds.size),
         @"IntrinsicSize":NSStringFromSize(control.intrinsicContentSize),@"GuestRunning":@(session.task.running)};
 }
++ (BOOL)machineSupportsUEFIFirmwareBoot:(VIMMachine *)machine {
+    if(!machine||!machine.windowsGuest)return NO;
+    NSDictionary *config=machine.editableConfiguration?:machine.configuration;
+    return VIMIsUEFIWindowsGuest(machine.guest)||
+        [config[@"FirmwareSource"] isEqual:@"ovmf"]||
+        [config[@"FirmwareSource"] isEqual:@"uefi"];
+}
+- (BOOL)supportsUEFIFirmwareBoot {
+    return [self.class machineSupportsUEFIFirmwareBoot:self.machine];
+}
 + (BOOL)openMachine:(VIMMachine *)machine error:(NSError **)error {
-    return [self requestMachine:machine operation:VIMBootStart error:error];
+    return [self openMachine:machine bootToFirmware:NO error:error];
+}
++ (BOOL)openMachine:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
+    return [self requestMachine:machine operation:(bootToFirmware?VIMBootStartToFirmware:VIMBootStart) error:error];
 }
 + (BOOL)prepareMachine:(VIMMachine *)machine error:(NSError **)error {
     return [self requestMachine:machine operation:VIMBootPrepare error:error];
@@ -631,7 +648,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(error)*error=VIMSessionError(VIMLocalized(@"diskmaintenance.wait-for-this-mac-s-disk-maintenance-to-finish-before-starting-it", @"Wait for this Mac’s disk maintenance to finish before starting it."));return NO;
     }
     switch(operation) {
-        case VIMBootStart:return [self openMachineAfterHostCheck:machine error:error];
+        case VIMBootStart:return [self openMachineAfterHostCheck:machine bootToFirmware:NO error:error];
+        case VIMBootStartToFirmware:return [self openMachineAfterHostCheck:machine bootToFirmware:YES error:error];
         case VIMBootPrepare:return [self prepareMachineAfterHostCheck:machine error:error];
         case VIMBootInstall:return [self installMachineAfterHostCheck:machine error:error];
         case VIMBootRepair:return [self repairMachineAfterHostCheck:machine error:error];
@@ -673,6 +691,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 #endif
 }
 + (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine error:(NSError **)error {
+    return [self openMachineAfterHostCheck:machine bootToFirmware:NO error:error];
+}
++ (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
     if(![machine applyPendingChanges:error])return NO;
     machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
@@ -688,6 +709,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Each boot owns fresh asynchronous transports; only the native window is
     // transferred, so callbacks from an old boot cannot mutate the new one.
     VIMSession *session=[[self alloc] initWithWindow:existing.window];session.machine=machine;
+    session.bootToFirmwareOnStart=bootToFirmware&&[self machineSupportsUEFIFirmwareBoot:machine];
     if(![VIMNetworkMode(machine.configuration) isEqual:@"shared"]) {
         session.networkClient=[VIMNetworkClient new];session.networkStarting=YES;
         if(existing)existing.window=nil;sessions[key]=session;[session showStoppedScreen];
@@ -799,7 +821,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(session.preparing||session.preparationRequested){if(error)*error=VIMSessionError(VIMLocalized(@"session.guest-preparation-is-already-active", @"Guest preparation is already active."));return NO;}
     session.preparationRequested=YES;[session refreshGuestStatus];return YES;
 }
-+ (void)stopAll { [pendingRosettaStarts removeAllObjects];for(VIMSession *session in sessions.allValues){if(session.networkStarting){[session cleanUp];[session showStoppedScreen];}if(session.task.running){session.forceResetRequested=NO;session.relaunchForGraphics=NO;session.relaunchForGuestReboot=NO;session.shutdownRequested=YES;VIMForceTerminateTask(session.task);}} }
++ (void)stopAll { [pendingRosettaStarts removeAllObjects];for(VIMSession *session in sessions.allValues){if(session.networkStarting){[session cleanUp];[session showStoppedScreen];}if(session.task.running){session.forceResetRequested=NO;session.relaunchToFirmware=NO;session.relaunchForGraphics=NO;session.relaunchForGuestReboot=NO;session.shutdownRequested=YES;VIMForceTerminateTask(session.task);}} }
 + (NSArray<NSString *> *)runningMachineNames {
     NSMutableArray *names=[NSMutableArray array];for(VIMSession *session in sessions.allValues)if(session.task.running)[names addObject:session.machine.name];return names;
 }
@@ -1432,6 +1454,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
             [baseArguments addObjectsFromArray:@[
                 @"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,readonly=on,file=%@",VIMOptionPath(foundOVMF)]]];
+            if(self.bootToFirmwareOnStart) {
+                [baseArguments addObjectsFromArray:@[@"-boot",@"menu=on,splash-time=5000"]];
+            }
         }
         if(useIDE) {
             NSString *driveOpt=[diskFormat isEqual:@"raw"]?
@@ -2004,6 +2029,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
     if(win11UnattendLog.length)
         [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] %@\n",win11UnattendLog] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(self.bootToFirmwareOnStart)
+        [self.log writeData:[@"[Virtual Intel Mac] Booting into UEFI firmware setup\n" dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
         [session.control drainLifecycleEventsAfterExitWithCompletion:^{
@@ -2012,6 +2039,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.stateLabel.stringValue=task.terminationStatus==0?VIMLocalized(@"session.this-mac-is-shut-down", @"This Mac is shut down."):VIMLocalized(@"session.this-mac-stopped-unexpectedly-you-can-start-it-again-or", @"This Mac stopped unexpectedly. You can start it again or inspect Session Details.");
         session.statePanel.hidden=NO;session.stateAction.hidden=NO;
         BOOL forcedReset=session.forceResetRequested;
+        BOOL firmwareReboot=session.relaunchToFirmware&&!session.shutdownRequested&&!session.closeAfterShutdown;
         BOOL guestReboot=(session.relaunchForGuestReboot||forcedReset)&&!session.shutdownRequested&&!session.closeAfterShutdown;
         NSMutableArray *recent=[NSMutableArray array];
         for(NSDate *date in session.recentGuestReboots)if(-date.timeIntervalSinceNow<60)[recent addObject:date];
@@ -2021,6 +2049,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         BOOL graphicsRestart=session.relaunchForGraphics&&!session.shutdownRequested&&!session.closeAfterShutdown;
         BOOL relaunch=(graphicsRestart||guestReboot)&&(forcedReset||(task.terminationReason==NSTaskTerminationReasonExit&&task.terminationStatus==0));
         session.forceResetRequested=NO;
+        session.relaunchToFirmware=NO;
         session.relaunchForGraphics=NO;session.relaunchForGuestReboot=NO;
         NSURL *waitingURL=relaunch?session.pendingHostConnectionURL:nil;
         void (^waitingCompletion)(NSError *)=relaunch?session.pendingHostConnectionCompletion:nil;
@@ -2040,7 +2069,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             // The new session chooses its own safe display hardware. A valid
             // setup/privacy restart must also work before graphics publishing;
             // requiring acceleration here strands an otherwise bootable VM.
-            if(fresh&&[VIMSession openMachine:fresh error:&failure]) {
+            if(fresh&&[VIMSession openMachine:fresh bootToFirmware:firmwareReboot error:&failure]) {
                 VIMSession *replacement=sessions[SessionKey(fresh)];
                 replacement.pendingHostConnectionURL=waitingURL;replacement.pendingHostConnectionCompletion=waitingCompletion;
                 if(guestReboot)replacement.recentGuestReboots=recent;
@@ -2124,6 +2153,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.tabletTrim=VIMConfiguredTabletTrim(session.machine.editableConfiguration,session.automaticTabletTrim);
         session.displayView.releaseWithControlOption=![session.machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
         if(!failure)session.displayView.inputHandler=^(NSArray *events){
+            if(weakSelf.firmwareBootTimer) {
+                for(NSDictionary *ev in events) {
+                    if([ev[@"type"] isEqual:@"key"]) {
+                        [weakSelf.firmwareBootTimer invalidate];weakSelf.firmwareBootTimer=nil;break;
+                    }
+                }
+            }
             if([weakSelf.lastRunState isEqual:@"suspended"]) {
                 if(weakSelf.wakePending)return;
                 weakSelf.wakePending=YES;
@@ -2177,6 +2213,21 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     if(error)VIMPresentError(error,session.window);
                 }];
             if(session.window.isKeyWindow)[session.window makeFirstResponder:session.displayView];
+            if(session.bootToFirmwareOnStart) {
+                session.firmwareBootStep=0;
+                [session.firmwareBootTimer invalidate];
+                session.firmwareBootTimer=[NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer){
+                    VIMSession *s=weakSelf;
+                    if(!s||!s.task.running||s.shutdownRequested){[timer invalidate];s.firmwareBootTimer=nil;return;}
+                    NSUInteger step=s.firmwareBootStep++;
+                    NSString *key=nil;
+                    if(step<14)key=@"f2";
+                    else if(step==14)key=@"up";
+                    else if(step==15)key=@"ret";
+                    else {[timer invalidate];s.firmwareBootTimer=nil;return;}
+                    [s.control execute:@"send-key" arguments:@{@"keys":@[@{@"type":@"qcode",@"data":key}],@"hold-time":@50} completion:^(id res,NSError *err){}];
+                }];
+            }
             [session refreshRunState];
             [session refreshGuestStatus];
             session.statusTimer=[NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer){
@@ -4180,6 +4231,15 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if(item.action==@selector(startAgain:)){item.state=self.task.running?NSControlStateValueOn:NSControlStateValueOff;return !self.task.running;}
     if(item.action==@selector(resetMachine:))return self.task.running&&!self.forceResetRequested;
+    if(item.action==@selector(bootToUEFIFirmware:)) {
+        BOOL supported=self.supportsUEFIFirmwareBoot;
+        item.hidden=!supported;
+        if(!supported)return NO;
+        item.title=self.task.running?
+            VIMLocalized(@"menu.restart-to-uefi-firmware", @"Restart to UEFI Firmware…"):
+            VIMLocalized(@"menu.start-to-uefi-firmware", @"Start to UEFI Firmware");
+        return !self.forceResetRequested&&!self.preparing;
+    }
     if(item.action==@selector(sendForceQuitKey:)||item.action==@selector(takeScreenshot:))return self.task.running&&!self.preparing;
     if([@[@"undo:",@"cut:",@"copy:",@"paste:",@"selectAll:"] containsObject:NSStringFromSelector(item.action)])return self.task.running;
     if(item.action==@selector(shutdown:))return self.task.running&&self.shutdownButton.enabled&&!self.preparing&&!self.shutdownRequested;
@@ -4638,7 +4698,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     if(!self.task.running||self.forceResetRequested)return;
     void (^reset)(void)=^{
         if(!self.task.running||self.forceResetRequested)return;
-        self.forceResetRequested=YES;self.shutdownRequested=NO;self.closeAfterShutdown=NO;
+        self.forceResetRequested=YES;self.relaunchToFirmware=NO;self.shutdownRequested=NO;self.closeAfterShutdown=NO;
         self.relaunchForGraphics=NO;[self.displayView releasePressedKeys];
         self.displayView.displaySleeping=YES;
         VIMForceTerminateTask(self.task);
@@ -4648,6 +4708,31 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"ui.reset", @"Reset")];
     VIMPresentAlert(alert,self.window,^(NSModalResponse response){
         if(response==NSAlertSecondButtonReturn)reset();
+    });
+}
+- (void)bootToUEFIFirmware:(id)sender {
+    if(!self.supportsUEFIFirmwareBoot)return;
+    if(!self.task.running) {
+        NSError *error=nil;
+        if(![VIMSession openMachine:self.machine bootToFirmware:YES error:&error])VIMPresentError(error,self.window);
+        return;
+    }
+    if(self.forceResetRequested)return;
+    void (^restartToFirmware)(void)=^{
+        if(!self.task.running||self.forceResetRequested)return;
+        self.relaunchToFirmware=YES;self.forceResetRequested=YES;self.shutdownRequested=NO;self.closeAfterShutdown=NO;
+        self.relaunchForGraphics=NO;[self.displayView releasePressedKeys];
+        self.displayView.displaySleeping=YES;
+        VIMForceTerminateTask(self.task);
+    };
+    if(VIMSkipsDevelopmentPowerConfirmation()){restartToFirmware();return;}
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=VIMLocalized(@"session.restart-to-uefi-firmware-title", @"Restart to UEFI Firmware?");
+    alert.informativeText=VIMLocalized(@"session.restart-to-uefi-firmware-message", @"This forcibly restarts the virtual machine into UEFI firmware setup. Unsaved work will be lost.");
+    [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+    [alert addButtonWithTitle:VIMLocalized(@"ui.restart", @"Restart")];
+    VIMPresentAlert(alert,self.window,^(NSModalResponse response){
+        if(response==NSAlertSecondButtonReturn)restartToFirmware();
     });
 }
 - (void)changeRetinaMode:(NSMenuItem *)sender {
@@ -5374,7 +5459,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     if(!self.task.running)return;
     void (^stop)(void)=^{
         if(!self.task.running)return;
-        self.forceResetRequested=NO;self.relaunchForGraphics=NO;self.relaunchForGuestReboot=NO;self.shutdownRequested=YES;VIMForceTerminateTask(self.task);
+        self.forceResetRequested=NO;self.relaunchToFirmware=NO;self.relaunchForGraphics=NO;self.relaunchForGuestReboot=NO;self.shutdownRequested=YES;VIMForceTerminateTask(self.task);
     };
     if(VIMSkipsDevelopmentPowerConfirmation()){stop();return;}
     NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.force-stop-this-mac", @"Force stop this Mac?");
@@ -5392,6 +5477,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     self.pendingHostConnectionURL=nil;self.pendingHostConnectionCompletion=nil;
     if(waitingCompletion)waitingCompletion(VIMSessionError(VIMLocalized(@"session.the-virtual-mac-stopped-before-the-connection-could-open-start", @"The virtual Mac stopped before the connection could open. Start it and try again.")));
     [self.controlRetryTimer invalidate];self.controlRetryTimer=nil;
+    [self.firmwareBootTimer invalidate];self.firmwareBootTimer=nil;self.bootToFirmwareOnStart=NO;
     self.bootPolicyPending=NO;self.bootPolicyCheckedBoot=nil;self.mojaveAppPolicyBoot=nil;
     self.networkStarting=NO;[self.networkClient stop];self.networkClient=nil;self.guestIPAddresses=nil;
     [self.usbClient stop];self.usbClient=nil;self.usbOperationPending=NO;self.usbAttached=nil;

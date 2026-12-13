@@ -151,6 +151,9 @@ void engine_apic_fast_ipi_ptrs(EngineHandle *engine,
                                uint32_t **apic_ldr_out, uint32_t **apic_dfr_out);
 // Hybrid: publish constant/rarely-changing platform MSR values for EL1 RDMSR fast path.
 void engine_set_platform_msrs(EngineHandle *engine, uint64_t apic_base_msr, uint64_t core_thread_count);
+// Hybrid: mirror IA32_ARCH_CAPABILITIES (0x10A) and IA32_SPEC_CTRL (0x48) into EL1 fast path.
+void engine_set_spec_msrs(EngineHandle *engine, uint64_t arch_capabilities, uint64_t spec_ctrl);
+uint64_t engine_get_spec_ctrl(EngineHandle *engine);
 // Hybrid: shared pointers into VM-wide c0 HPET fast-read seqlock fields (read-only from EL1).
 void engine_hpet_fast_ptrs(EngineHandle *engine, uint32_t **seq_out, uint32_t **enabled_out,
                            int64_t **offset_ns_out, uint64_t **expire_ns_out, uint64_t **floor_tick_out);

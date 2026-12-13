@@ -946,6 +946,18 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 MODRM();
                 in->op = OP_CLFLUSH;
                 in->memop = false;
+            } else if ((m >> 6) == 3 && last_mand == 0xF3 && s <= 3) {
+                // F3 0F AE /0../3: RDFSBASE, RDGSBASE, WRFSBASE, WRGSBASE (64-bit mode only; #UD with 0x66/LOCK/compat).
+                p++;
+                if (tr_compat || p66 || in->lock) {
+                    BADUD("fsgsbase invalid prefix or mode");
+                } else {
+                    in->op = OP_FSGSBASE;
+                    in->sub = (u8)s;
+                    in->rm_reg = true;
+                    in->rm = (m & 7) | ((rex & 1) << 3);
+                    w = (rex & 8) ? 8 : 4;
+                }
             } else
                 set_bad(in, "0F AE with a mandatory prefix");
         } else if (opc == 0xAF) {

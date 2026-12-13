@@ -149,6 +149,14 @@
         if(@available(macOS 27.0,*))item.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif
     }
+    if(session.supportsUEFIFirmwareBoot) {
+        NSString *fwTitle=VIMLocalized(@"menu.start-to-uefi-firmware", @"Start to UEFI Firmware");
+        NSMenuItem *fwItem=[self add:fwTitle action:@selector(bootToUEFIFirmware:) key:@"" to:actions target:session];
+        fwItem.image=VIMSystemSymbolImage(@"cpu",fwTitle);fwItem.enabled=YES;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+        if(@available(macOS 27.0,*))fwItem.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
+#endif
+    }
     [actions addItem:NSMenuItem.separatorItem];
     NSMenuItem *apps=[self add:VIMLocalized(@"menu.download-apps", @"Download Apps…") action:@selector(downloadApps:) key:@"" to:actions target:session];
     apps.image=VIMAppsSymbolImage();apps.enabled=session!=nil;

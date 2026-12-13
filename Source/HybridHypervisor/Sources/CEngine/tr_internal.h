@@ -128,7 +128,7 @@ enum {
     OP_FXRSTOR,
     OP_X87, // sub: low three bits of the escape byte, 8 for fwait. opc: the modrm byte
     OP_EXT, // Zydis-decoded extended ISA (BMI1/BMI2/ADX/SHA-NI/AVX/AVX2/FMA/XGETBV) -> emit_ext.c
-    OP_RDFSGS_UNUSED,
+    OP_FSGSBASE, // sub: 0 rdfsbase, 1 rdgsbase, 2 wrfsbase, 3 wrgsbase (64-bit mode only, gated by CR4.FSGSBASE)
     OP_PUSHA, // sub 0 pushad, 1 popad
     OP_SYSENTER,
     OP_SYSEXIT,

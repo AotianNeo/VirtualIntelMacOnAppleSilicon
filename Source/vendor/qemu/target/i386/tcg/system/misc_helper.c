@@ -324,6 +324,21 @@ void helper_wrmsr(CPUX86State *env)
     case MSR_IA32_MISC_ENABLE:
         env->msr_ia32_misc_enable = val;
         break;
+    case MSR_IA32_SPEC_CTRL:
+        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_SPEC_CTRL) ||
+            (val & ~0x407ULL)) {
+            goto error;
+        }
+        env->spec_ctrl = val;
+        break;
+    case MSR_IA32_PRED_CMD:
+        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_SPEC_CTRL) ||
+            (val & ~1ULL)) {
+            goto error;
+        }
+        break;
+    case MSR_IA32_ARCH_CAPABILITIES:
+        goto error; /* read-only architectural MSR */
     case MSR_IA32_BNDCFGS:
         /* FIXME: #GP if reserved bits are set.  */
         /* FIXME: Extend highest implemented bit of linear address.  */
@@ -604,6 +619,18 @@ void helper_rdmsr(CPUX86State *env)
         break;
     case MSR_IA32_MISC_ENABLE:
         val = env->msr_ia32_misc_enable;
+        break;
+    case MSR_IA32_SPEC_CTRL:
+        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_SPEC_CTRL)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
+        val = env->spec_ctrl;
+        break;
+    case MSR_IA32_ARCH_CAPABILITIES:
+        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
+        val = env->features[FEAT_ARCH_CAPABILITIES];
         break;
     case MSR_IA32_BNDCFGS:
         val = env->msr_bndcfgs;

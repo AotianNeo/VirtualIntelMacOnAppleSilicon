@@ -53,7 +53,7 @@
 #define HIGH_RAM (1ULL << 32)
 /* What the monitor's CR4_OK allows. */
 #define ENGINE_CR4 (CR4_VME_MASK | CR4_TSD_MASK | CR4_DE_MASK | CR4_PSE_MASK | CR4_PAE_MASK | CR4_MCE_MASK | CR4_PGE_MASK | CR4_PCE_MASK | CR4_OSFXSR_MASK | \
-                    CR4_OSXMMEXCPT_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK)
+                    CR4_OSXMMEXCPT_MASK | CR4_UMIP_MASK | CR4_FSGSBASE_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK)
 #define OTHER_INTERRUPTS (CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI | CPU_INTERRUPT_INIT | CPU_INTERRUPT_SIPI | CPU_INTERRUPT_MCE)
 
 /* As the engine's MAX_VCPUS. */
@@ -1646,6 +1646,9 @@ static void hvdbt_put_state(CPUState *cs)
         engine_set_platform_msrs(HV(cs)->engine,
                                  apic ? cpu_get_apic_base(apic) : 0,
                                  cpu_x86_get_msr_core_thread_count(X86_CPU(cs)));
+        uint64_t arch_cap = (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES)
+                            ? env->features[FEAT_ARCH_CAPABILITIES] : 0;
+        engine_set_spec_msrs(HV(cs)->engine, arch_cap, env->spec_ctrl);
     }
 
     /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */
@@ -1699,6 +1702,9 @@ static void hvdbt_get_state(CPUState *cs)
     env->sysenter_esp = lma ? s.sysenter_esp : (uint32_t)s.sysenter_esp;
     env->sysenter_eip = lma ? s.sysenter_eip : (uint32_t)s.sysenter_eip;
     env->kernelgsbase = s.kernel_gs_base;
+    if (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES) {
+        env->spec_ctrl = engine_get_spec_ctrl(HV(cs)->engine);
+    }
     env->gdt.base = lma ? s.gdt_base : (uint32_t)s.gdt_base;
     env->gdt.limit = s.gdt_limit;
     env->idt.base = lma ? s.idt_base : (uint32_t)s.idt_base;

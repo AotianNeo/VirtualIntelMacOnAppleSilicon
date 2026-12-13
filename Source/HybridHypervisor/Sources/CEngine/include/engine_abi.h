@@ -582,6 +582,9 @@ typedef struct {
     int64_t pmtmr_fast_offset_ns;
     uint64_t pmtmr_fast_expire_ns;
     uint64_t pmtmr_fast_floor_tick;
+    // Architectural vulnerability immunity & speculation control MSRs (EL1 fast path, 0 TCG fallback). Append-only.
+    uint64_t msr_arch_capabilities;
+    uint64_t msr_spec_ctrl;
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
@@ -611,6 +614,7 @@ _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing p
 
 // Monitor/vectors.s reads these from x18 with fixed offsets.
 #define CTX_CR0_OFFSET 416
+#define CTX_CR4_OFFSET 440
 #define CTX_FP_TOP_WORD_OFFSET 4784
 #define CTX_FCW_OFFSET 4788
 #define CTX_MON_FP_MODE_OFFSET 4836
@@ -621,6 +625,7 @@ _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing p
 #define CTX_AVX_ACTIVE_OFFSET 30776
 #define CTX_YMM_HI_OFFSET 30784
 _Static_assert(__builtin_offsetof(EngineCtx, cr0) == CTX_CR0_OFFSET, "update CTX_CR0 in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, cr4) == CTX_CR4_OFFSET, "update CTX_CR4_OFFSET in engine_abi.h");
 _Static_assert(__builtin_offsetof(EngineCtx, fp_top) == CTX_FP_TOP_WORD_OFFSET, "update CTX_FP_TOP_WORD in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, fcw) == CTX_FCW_OFFSET, "update CTX_FCW in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, mon_fp_mode) == CTX_MON_FP_MODE_OFFSET, "update CTX_MON_FP_MODE in Monitor/vectors.s");
