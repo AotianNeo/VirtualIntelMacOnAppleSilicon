@@ -10,12 +10,6 @@ on:
       - 'LICENSE'
       - '.gitignore'
   workflow_dispatch:
-    inputs:
-      aero_runtime_repo:
-        description: 'Optional Git repo URL for DXVK/MoltenVK/WSI aero-runtime (leave default or empty to skip external clone)'
-        required: false
-        default: 'https://github.com/The-Sequence/aero-on-apple-silicon.git'
-        type: string
 
 permissions:
   contents: read
@@ -77,10 +71,11 @@ jobs:
             .cross-build/cross-cache/apple-pkg
             .cross-build/cross-cache/brew-bottles
             .cross-build/aero-runtime
-          key: linux-cross-deps-arm64-v2-${{ env.DXVK_COMMIT }}-${{ env.DXBC_SPIRV_COMMIT }}-${{ github.event.inputs.aero_runtime_repo || 'default' }}
+          key: linux-cross-deps-arm64-v3-${{ env.DXVK_COMMIT }}-${{ env.DXBC_SPIRV_COMMIT }}-${{ hashFiles('Source/vendor/wsishim/**', 'Source/patches/aero/**') }}
           restore-keys: |
+            linux-cross-deps-arm64-v3-${{ env.DXVK_COMMIT }}-${{ env.DXBC_SPIRV_COMMIT }}-
+            linux-cross-deps-arm64-v3-
             linux-cross-deps-arm64-v2-
-            linux-cross-arm64-v1-${{ env.DXVK_COMMIT }}-
 
       - name: Restore rolling ccache
         uses: actions/cache@v4
@@ -148,7 +143,6 @@ jobs:
             --sdk "$APPLE_MACOS_SDK" \
             --brew-sysroot "/tmp/cb/brew" \
             --aero-runtime "$GITHUB_WORKSPACE/.cross-build/aero-runtime" \
-            --aero-repo "${{ github.event.inputs.aero_runtime_repo || 'https://github.com/The-Sequence/aero-on-apple-silicon.git' }}" \
             --swift-cache "$GITHUB_WORKSPACE/.cross-build/cross-cache/swift-cache" \
             --work "/tmp/cb/work" \
             --output-app "/tmp/cb/out/Virtual Intel Mac.app" \

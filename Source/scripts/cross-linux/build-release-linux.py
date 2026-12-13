@@ -596,8 +596,21 @@ def build_hybrid_engine(
     return eng_pkg
 
 
-def build_aero_runtime(work: Path, brew: Path, bin_dir: Path, cross_ini: Path, aero_dir: Path, aero_repo: str, jobs: int):
-    print("=== [Stage 2/4] Staging/Building aero-runtime (MoltenVK + Vulkan + WSI + DXVK) ===", flush=True)
+def compute_aero_stamp(repo: Path) -> str:
+    h = hashlib.sha256()
+    h.update(f"dxvk={DXVK_COMMIT}\0dxbc-spirv={DXBC_SPIRV_COMMIT}\0".encode("utf-8"))
+    for rel_dir in ("Source/vendor/wsishim", "Source/patches/aero"):
+        d = repo / rel_dir
+        if not d.is_dir():
+            raise RuntimeError(f"Missing vendored aero directory: {d}")
+        for p in sorted(d.rglob("*")):
+            if p.is_file():
+                h.update(str(p.relative_to(repo)).encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
+    return h.hexdigest()[:32]
+
+
+def build_aero_runtime(repo: Path, work: Path, brew: Path, bin_dir: Path, cross_ini: Path, aero_dir: Path, jobs: int):
+    print("=== [Stage 2/4] Staging/Building aero-runtime (MoltenVK + Vulkan + vendored WSI + DXVK) ===", flush=True)
     (aero_dir / "lib").mkdir(parents=True, exist_ok=True)
     (aero_dir / "share/vulkan/icd.d").mkdir(parents=True, exist_ok=True)
 
@@ -626,12 +639,20 @@ def build_aero_runtime(work: Path, brew: Path, bin_dir: Path, cross_ini: Path, a
             dst.chmod(0o755)
             run(["llvm-install-name-tool", "-id", "@rpath/libvulkan.1.dylib", str(dst)])
 
-    if (aero_dir / "lib/libdxvk_d3d11.0.dylib").is_file() and (aero_dir / "lib/libvmsvga3d_wsi.dylib").is_file():
-        print(f"Reusing cached DXVK + WSI in {aero_dir}", flush=True)
-        return
-
-    if not aero_repo:
-        print("No aero_repo configured; keeping MoltenVK + Vulkan Loader only.", flush=True)
+    aero_stamp = compute_aero_stamp(repo)
+    stamp_file = aero_dir / ".build-stamp"
+    required_libs = (
+        aero_dir / "lib/libdxvk_d3d9.0.dylib",
+        aero_dir / "lib/libdxvk_d3d11.0.dylib",
+        aero_dir / "lib/libdxvk_dxgi.0.dylib",
+        aero_dir / "lib/libvmsvga3d_wsi.dylib",
+    )
+    if (
+        stamp_file.is_file()
+        and stamp_file.read_text(encoding="utf-8").strip() == aero_stamp
+        and all(p.is_file() for p in required_libs)
+    ):
+        print(f"Reusing cached DXVK + WSI in {aero_dir} (stamp={aero_stamp[:12]})", flush=True)
         return
 
     aero_work = work / "aero-build"
@@ -639,56 +660,60 @@ def build_aero_runtime(work: Path, brew: Path, bin_dir: Path, cross_ini: Path, a
         shutil.rmtree(aero_work)
     aero_work.mkdir(parents=True)
 
-    try:
-        run(["git", "clone", "--depth", "1", aero_repo, str(aero_work / "aero")])
-        wsi_c = aero_work / "aero/src/wsishim/vmsvga3d_wsi_shim.c"
-        if wsi_c.is_file():
-            run([
-                str(bin_dir / "darwin-clang"), "-O2", "-dynamiclib",
-                "-o", str(aero_dir / "lib/libvmsvga3d_wsi.dylib"),
-                "-install_name", "@rpath/libvmsvga3d_wsi.dylib",
-                str(wsi_c),
-            ])
-        dxvk_dir = aero_work / "dxvk"
-        run(["git", "clone", "--recursive", "https://github.com/doitsujin/dxvk.git", str(dxvk_dir)])
-        run(["git", "checkout", DXVK_COMMIT], cwd=dxvk_dir)
-        run(["git", "submodule", "update", "--init", "--recursive"], cwd=dxvk_dir)
-        if (dxvk_dir / "subprojects/dxbc-spirv").is_dir():
-            run(["git", "checkout", DXBC_SPIRV_COMMIT], cwd=dxvk_dir / "subprojects/dxbc-spirv")
-        for pname in ("dxvk-macos.patch", "dxvk-async-pipelines.patch"):
-            pf = aero_work / "aero/patches" / pname
-            if pf.is_file():
-                subprocess.run(["patch", "-p1"], cwd=dxvk_dir, input=pf.read_bytes(), check=True)
-        pf = aero_work / "aero/patches/dxbc-spirv-dref.patch"
-        if pf.is_file():
-            subprocess.run(["patch", "-p1"], cwd=dxvk_dir / "subprojects/dxbc-spirv", input=pf.read_bytes(), check=True)
-        pf = aero_work / "aero/patches/libdisplay-info-macos.patch"
-        if pf.is_file() and (dxvk_dir / "subprojects/libdisplay-info").is_dir():
-            subprocess.run(["patch", "-p1"], cwd=dxvk_dir / "subprojects/libdisplay-info", input=pf.read_bytes(), check=False)
+    wsi_c = repo / "Source/vendor/wsishim/vmsvga3d_wsi_shim.c"
+    patches_dir = repo / "Source/patches/aero"
+    if not wsi_c.is_file():
+        raise RuntimeError(f"Missing vendored WSI shim source: {wsi_c}")
+    run([
+        str(bin_dir / "darwin-clang"), "-O2", "-dynamiclib",
+        "-o", str(aero_dir / "lib/libvmsvga3d_wsi.dylib"),
+        "-install_name", "@rpath/libvmsvga3d_wsi.dylib",
+        str(wsi_c),
+    ])
 
-        run([
-            "meson", "setup", "build-cross",
-            "--cross-file", str(cross_ini),
-            "--buildtype", "release",
-            "-Dnative_sdl2=enabled",
-            "-Dnative_glfw=disabled",
-            f"-Dc_args=-I{brew}/include -mmacosx-version-min={DEPLOY_TARGET}",
-            f"-Dcpp_args=-I{brew}/include -mmacosx-version-min={DEPLOY_TARGET}",
-        ], cwd=dxvk_dir)
-        run(["ninja", "-C", "build-cross", f"-j{jobs}"], cwd=dxvk_dir)
-        for rel in (
-            "build-cross/src/d3d9/libdxvk_d3d9.0.dylib",
-            "build-cross/src/d3d11/libdxvk_d3d11.0.dylib",
-            "build-cross/src/dxgi/libdxvk_dxgi.0.dylib",
-        ):
-            src_d = dxvk_dir / rel
-            if src_d.is_file():
-                dst_d = aero_dir / "lib" / src_d.name
-                shutil.copyfile(src_d, dst_d)
-                dst_d.chmod(0o755)
-                subprocess.run(["llvm-install-name-tool", "-add_rpath", "@loader_path", str(dst_d)], check=False)
-    except Exception as exc:
-        print(f"Warning: DXVK build failed ({exc}); continuing with staged MoltenVK.", flush=True)
+    dxvk_dir = aero_work / "dxvk"
+    run(["git", "clone", "--recursive", "https://github.com/doitsujin/dxvk.git", str(dxvk_dir)])
+    run(["git", "checkout", DXVK_COMMIT], cwd=dxvk_dir)
+    run(["git", "submodule", "update", "--init", "--recursive"], cwd=dxvk_dir)
+    if (dxvk_dir / "subprojects/dxbc-spirv").is_dir():
+        run(["git", "checkout", DXBC_SPIRV_COMMIT], cwd=dxvk_dir / "subprojects/dxbc-spirv")
+    for pname in ("dxvk-macos.patch", "dxvk-async-pipelines.patch"):
+        pf = patches_dir / pname
+        if not pf.is_file():
+            raise RuntimeError(f"Missing vendored DXVK patch: {pf}")
+        subprocess.run(["patch", "-p1"], cwd=dxvk_dir, input=pf.read_bytes(), check=True)
+    pf = patches_dir / "dxbc-spirv-dref.patch"
+    if not pf.is_file():
+        raise RuntimeError(f"Missing vendored dxbc-spirv patch: {pf}")
+    subprocess.run(["patch", "-p1"], cwd=dxvk_dir / "subprojects/dxbc-spirv", input=pf.read_bytes(), check=True)
+    pf = patches_dir / "libdisplay-info-macos.patch"
+    if pf.is_file() and (dxvk_dir / "subprojects/libdisplay-info").is_dir():
+        subprocess.run(["patch", "-p1"], cwd=dxvk_dir / "subprojects/libdisplay-info", input=pf.read_bytes(), check=False)
+
+    run([
+        "meson", "setup", "build-cross",
+        "--cross-file", str(cross_ini),
+        "--buildtype", "release",
+        "-Dnative_sdl2=enabled",
+        "-Dnative_glfw=disabled",
+        f"-Dc_args=-I{brew}/include -mmacosx-version-min={DEPLOY_TARGET}",
+        f"-Dcpp_args=-I{brew}/include -mmacosx-version-min={DEPLOY_TARGET}",
+    ], cwd=dxvk_dir)
+    run(["ninja", "-C", "build-cross", f"-j{jobs}"], cwd=dxvk_dir)
+    for rel in (
+        "build-cross/src/d3d9/libdxvk_d3d9.0.dylib",
+        "build-cross/src/d3d11/libdxvk_d3d11.0.dylib",
+        "build-cross/src/dxgi/libdxvk_dxgi.0.dylib",
+    ):
+        src_d = dxvk_dir / rel
+        if not src_d.is_file():
+            raise RuntimeError(f"Expected DXVK build output missing: {src_d}")
+        dst_d = aero_dir / "lib" / src_d.name
+        shutil.copyfile(src_d, dst_d)
+        dst_d.chmod(0o755)
+        subprocess.run(["llvm-install-name-tool", "-add_rpath", "@loader_path", str(dst_d)], check=False)
+    stamp_file.write_text(aero_stamp + "\n", encoding="utf-8")
+    print(f"Built & stamped aero-runtime (stamp={aero_stamp[:12]})", flush=True)
 
 
 def build_qemu(repo: Path, work: Path, sdk: Path, brew: Path, bin_dir: Path, eng_pkg: Path, jobs: int):
@@ -1042,7 +1067,6 @@ def main():
     ap.add_argument("--sdk", type=Path, required=True)
     ap.add_argument("--brew-sysroot", type=Path, required=True)
     ap.add_argument("--aero-runtime", type=Path, required=True)
-    ap.add_argument("--aero-repo", default="https://github.com/The-Sequence/aero-on-apple-silicon.git")
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--output-app", type=Path, required=True)
     ap.add_argument("--dist", type=Path, required=True)
@@ -1070,7 +1094,7 @@ def main():
     # so idle cores during configure/clone/link tails stay saturated.
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         aero_fut = pool.submit(
-            build_aero_runtime, work, brew, bin_dir, cross_ini, aero_dir, args.aero_repo, args.jobs
+            build_aero_runtime, repo, work, brew, bin_dir, cross_ini, aero_dir, args.jobs
         )
         eng_pkg = build_hybrid_engine(repo, work, sdk, bin_dir, res_dir, args.jobs, swift_cache=swift_cache)
         q_bin, q_img = build_qemu(repo, work, sdk, brew, bin_dir, eng_pkg, args.jobs)
