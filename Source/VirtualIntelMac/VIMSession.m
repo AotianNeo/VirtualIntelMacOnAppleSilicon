@@ -28,6 +28,7 @@
 #import "VIMOpenGLRestartEvidence.h"
 #import "VIMMachineSettings.h"
 #import "VIMPerformanceMonitorController.h"
+#import "VIMGuestDiskScanner.h"
 #import "VIMDiskMaintenance.h"
 #import "VIMPlayButton.h"
 #import "VIMAlerts.h"
@@ -1605,6 +1606,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.debugQGAPath=nil;
     self.debugSessionID=self.machine.configuration[@"Identifier"]?:SessionKey(self.machine);
     NSString *win11UnattendLog=nil;
+    NSString *prioPagesLog=nil;
     if(windowsGuest) {
         BOOL isWinXP=VIMIsXPWindowsGuest(self.machine.guest);
         BOOL isWin2022=[self.machine.guest isEqual:@"win2022"];
@@ -2115,7 +2117,57 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSArray *resolvedPrio=[VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:self.machine.configuration];
         NSString *prioExes=[VIMPerformanceMonitorController environmentStringForPriorityExecutables:resolvedPrio];
         self.launchedPriorityExecutables=prioExes;
-        if(prioExes.length)environment[@"LC_HVDBT_PRIORITY_EXES"]=prioExes;
+        if(prioExes.length) {
+            environment[@"LC_HVDBT_PRIORITY_EXES"]=prioExes;
+            NSString *diskCfg=[config[@"Disk"] isKindOfClass:NSString.class]?config[@"Disk"]:@"";
+            NSString *diskPath=diskCfg.length?
+                (([config[@"DiskExternal"] isEqual:@YES]&&diskCfg.isAbsolutePath)?diskCfg:[self.machine.URL.path stringByAppendingPathComponent:diskCfg]):@"";
+            if(diskPath.length&&[NSFileManager.defaultManager fileExistsAtPath:diskPath]) {
+                NSString *stateDir=[self.machine.URL.path stringByAppendingPathComponent:@"State"];
+                [NSFileManager.defaultManager createDirectoryAtPath:stateDir withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *prioBinPath=[stateDir stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"%@-priority-pages.bin",self.machine.guest?:@"vm"]];
+                NSMutableArray<NSString *> *names=[NSMutableArray array];
+                uint8_t tiers[128];
+                size_t exeCnt=0;
+                NSMutableSet<NSString *> *seen=[NSMutableSet set];
+                for(id item in resolvedPrio) {
+                    if(exeCnt>=128||![item isKindOfClass:NSDictionary.class])continue;
+                    NSDictionary *d=(NSDictionary *)item;
+                    BOOL enabled=d[@"Enabled"]?[d[@"Enabled"] boolValue]:YES;
+                    if(!enabled)continue;
+                    NSString *nm=[d[@"Name"] isKindOfClass:NSString.class]?d[@"Name"]:@"";
+                    if(!nm.length)continue;
+                    NSString *low=nm.lowercaseString;
+                    if([seen containsObject:low])continue;
+                    [seen addObject:low];
+                    [names addObject:nm];
+                    BOOL isHigh=[d[@"Level"] isKindOfClass:NSString.class]&&[d[@"Level"] isEqualToString:@"high"];
+                    tiers[exeCnt++]=isHigh?1:2;
+                }
+                if(exeCnt>0) {
+                    const char *cNames[128];
+                    for(size_t i=0;i<exeCnt;i++)cNames[i]=names[i].UTF8String;
+                    size_t matchedExes=0, hashedPages=0;
+                    CFAbsoluteTime t0=CFAbsoluteTimeGetCurrent();
+                    int rc=VIMGuestDiskExtractPriorityPageHashes(diskPath.fileSystemRepresentation,
+                                                                 cNames, tiers, exeCnt,
+                                                                 prioBinPath.fileSystemRepresentation,
+                                                                 &matchedExes, &hashedPages);
+                    double ms=(CFAbsoluteTimeGetCurrent()-t0)*1000.0;
+                    if(rc==0&&hashedPages>0) {
+                        environment[@"LC_HVDBT_PRIORITY_PAGES"]=prioBinPath;
+                        prioPagesLog=[NSString stringWithFormat:@"Priority PE pages: matched_exes=%zu hashed_pages=%zu (%.1f ms) -> %@",
+                            matchedExes, hashedPages, ms, prioBinPath.lastPathComponent];
+                    } else if(rc==0) {
+                        prioPagesLog=[NSString stringWithFormat:@"Priority PE pages: matched_exes=%zu hashed_pages=0 (%.1f ms)",
+                            matchedExes, ms];
+                    } else {
+                        prioPagesLog=[NSString stringWithFormat:@"Priority PE pages: scan skipped/failed (rc=%d, %.1f ms)", rc, ms];
+                    }
+                }
+            }
+        }
         for(NSString *key in environment.allKeys)
             if([key hasPrefix:@"PVG_"])[environment removeObjectForKey:key];
         [environment removeObjectForKey:@"DYLD_INSERT_LIBRARIES"];
@@ -2296,6 +2348,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
     if(win11UnattendLog.length)
         [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] %@\n",win11UnattendLog] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(prioPagesLog.length)
+        [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] %@\n",prioPagesLog] dataUsingEncoding:NSUTF8StringEncoding]];
     if(self.bootToFirmwareOnStart)
         [self.log writeData:[(self.supportsSeaBIOSBootMenu?
             @"[ChimeraVM] Booting into SeaBIOS boot menu\n":
@@ -5797,6 +5851,8 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     uint64_t memMiB=MAX(256ULL,[cfg[@"MemoryMiB"] unsignedLongLongValue]);
     NSString *aotPath=[self.machine.URL.path stringByAppendingPathComponent:
         [NSString stringWithFormat:@"State/%@-hvdbt.aot",self.machine.guest?:@"vm"]];
+    NSString *prioPagesPath=[self.machine.URL.path stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"State/%@-priority-pages.bin",self.machine.guest?:@"vm"]];
     NSString *logPath=[self.machine.URL.path stringByAppendingPathComponent:@"State/session.log"];
     NSString *diskCfg=[cfg[@"Disk"] isKindOfClass:NSString.class]?cfg[@"Disk"]:@"";
     NSString *diskPath=diskCfg.length?
@@ -5815,6 +5871,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         @"cpuBackend":VIMCPUBackend(cfg),
         @"x87Mode":VIMX87Mode(cfg),
         @"aotCachePath":aotPath,
+        @"priorityPagesPath":prioPagesPath,
         @"sessionLogPath":logPath,
         @"diskImagePath":diskPath,
         @"diskImageFormat":diskFormat,
