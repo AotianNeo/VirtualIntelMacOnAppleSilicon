@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+"""Offline Tier-3 LLVM 23 Compiler, Mach-O Verifier, and HVDBT EL0 ABI Wrapper.
+
+Pipeline:
+  <loop>.ll + <loop>.meta.json
+    -> /opt/homebrew/opt/llvm/bin/opt -passes="default<O3>"
+    -> /opt/homebrew/opt/llvm/bin/llc -mtriple=arm64-apple-macosx -mcpu=apple-m4
+         -mattr=+reserve-x18,+reserve-x26,+reserve-x27,+reserve-x28 -fp-contract=off
+    -> Mach-O ARM64 extraction + literal-pool PC-relative rewriting + safety verification
+    -> Minimal HVDBT EL0 prologue/epilogue + #PF-safe page-chunking + SVC_DIRECT exit stubs
+    -> <loop>.t3bin.json (ready for t3_aot_inject)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+LLVM_BIN = Path(os.environ.get("HVDBT_LLVM_BIN", "/opt/homebrew/opt/llvm/bin"))
+OPT_BIN = LLVM_BIN / "opt"
+LLC_BIN = LLVM_BIN / "llc"
+OBJDUMP_BIN = LLVM_BIN / "llvm-objdump"
+
+# HVDBT AOT constants (mirroring Sources/CEngine/aot_cache.h & engine_abi.h)
+AOT_RELOC_GVA64_LIT = 1
+AOT_RELOC_CC_BRANCH = 6
+AOT_RELOC_T2_BAILOUT = 7
+AOT_CC_DIRECT = 0
+SVC_DIRECT = 1
+
+# Per-vCPU scratch layout inside CTX_SLOT (64 KiB at x18; EngineCtx <= 32 KiB)
+# T3State sits at x18 + 0x8400 (33792, 16-byte aligned):
+#   +0x000..+0x07F : gpr[0..15]
+#   +0x080..+0x17F : xmm[0..15]
+#   +0x180         : nzcv
+#   +0x188         : pfr (R_PF = x21)
+#   +0x190         : afr (R_AF = x25)
+#   +0x198         : saved_rem (page-chunk remaining iterations)
+#   +0x1A0..+0x1BF : saved_x19_pad
+#   +0x1C0..+0x23F : saved_ymm_hi[0..7] (q16..q23)
+# Private EL0 stack top (if LLVM spills): x18 + 0x10000 (64 KiB)
+T3_OFF_XMM = 0x80
+T3_OFF_NZCV = 0x180
+T3_OFF_PFR = 0x188
+T3_OFF_AFR = 0x190
+T3_OFF_REM = 0x198
+T3_OFF_X19 = 0x1A0
+T3_OFF_YMM_HI = 0x1C0
+CTX_AVX_ACTIVE_OFF = 30776
+CTX_YMM_HI_OFF = 30784
+
+
+# ---- Exact ARM64 Instruction Encoders ----
+def enc_nop() -> int:
+    return 0xD503201F
+
+
+def enc_add_imm(rd: int, rn: int, imm12: int, shift12: bool = False) -> int:
+    assert 0 <= imm12 <= 0xFFF
+    return 0x91000000 | ((1 if shift12 else 0) << 22) | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31)
+
+
+def enc_sub_reg(rd: int, rn: int, rm: int) -> int:
+    return 0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+
+
+def enc_cmp_reg(rn: int, rm: int) -> int:
+    return 0xEB00001F | ((rm & 31) << 16) | ((rn & 31) << 5)
+
+
+def enc_cmp_imm_w(rn: int, imm12: int) -> int:
+    assert 0 <= imm12 <= 0xFFF
+    return 0x7100001F | (imm12 << 10) | ((rn & 31) << 5)
+
+
+def enc_csel(rd: int, rn: int, rm: int, cond: int) -> int:
+    return 0x9A800000 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)
+
+
+def enc_mov_x(rd: int, rm: int) -> int:
+    return 0xAA0003E0 | ((rm & 31) << 16) | (rd & 31)
+
+
+def enc_mov_w(rd: int, rm: int) -> int:
+    return 0x2A0003E0 | ((rm & 31) << 16) | (rd & 31)
+
+
+def enc_movz_x(rd: int, imm16: int, shift: int = 0) -> int:
+    assert shift in (0, 16, 32, 48)
+    hw = shift // 16
+    return 0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+
+
+def enc_and_imm_0xfff(rd: int, rn: int) -> int:
+    # 64-bit AND Xd, Xn, #0xFFF: sf=1, opc=00, N=1, immr=0, imms=11
+    return 0x92402C00 | ((rn & 31) << 5) | (rd & 31)
+
+
+def enc_lsr_imm_x(rd: int, rn: int, shift: int) -> int:
+    assert 0 <= shift < 64
+    if shift == 0:
+        return enc_mov_x(rd, rn)
+    return 0xD340FC00 | (shift << 16) | ((rn & 31) << 5) | (rd & 31)
+
+
+def enc_stp_x(rt1: int, rt2: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 8 == 0 and -512 <= byte_off <= 504
+    imm7 = (byte_off // 8) & 0x7F
+    return 0xA9000000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
+
+
+def enc_ldp_x(rt1: int, rt2: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 8 == 0 and -512 <= byte_off <= 504
+    imm7 = (byte_off // 8) & 0x7F
+    return 0xA9400000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
+
+
+def enc_str_x(rt: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 8 == 0 and 0 <= byte_off < 32768
+    imm12 = byte_off // 8
+    return 0xF9000000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def enc_ldr_x(rt: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 8 == 0 and 0 <= byte_off < 32768
+    imm12 = byte_off // 8
+    return 0xF9400000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def enc_ldr_w(rt: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 4 == 0 and 0 <= byte_off < 16384
+    imm12 = byte_off // 4
+    return 0xB9400000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def enc_ldrb(rt: int, rn: int, byte_off: int = 0) -> int:
+    assert 0 <= byte_off < 4096
+    return 0x39400000 | (byte_off << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def enc_strb(rt: int, rn: int, byte_off: int = 0) -> int:
+    assert 0 <= byte_off < 4096
+    return 0x39000000 | (byte_off << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def enc_stp_q(qt1: int, qt2: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 16 == 0 and -1024 <= byte_off <= 1008
+    imm7 = (byte_off // 16) & 0x7F
+    return 0xAD000000 | (imm7 << 15) | ((qt2 & 31) << 10) | ((rn & 31) << 5) | (qt1 & 31)
+
+
+def enc_ldp_q(qt1: int, qt2: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 16 == 0 and -1024 <= byte_off <= 1008
+    imm7 = (byte_off // 16) & 0x7F
+    return 0xAD400000 | (imm7 << 15) | ((qt2 & 31) << 10) | ((rn & 31) << 5) | (qt1 & 31)
+
+
+def enc_str_q(qt: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 16 == 0 and 0 <= byte_off < 65536
+    imm12 = byte_off // 16
+    return 0x3D800000 | (imm12 << 10) | ((rn & 31) << 5) | (qt & 31)
+
+
+def enc_movi_v0(vd: int) -> int:
+    # movi vD.2d, #0
+    return 0x6F00E400 | (vd & 31)
+
+
+def enc_mrs_nzcv(rt: int) -> int:
+    return 0xD53B4200 | (rt & 31)
+
+
+def enc_msr_nzcv(rt: int) -> int:
+    return 0xD51B4200 | (rt & 31)
+
+
+def enc_b(words: int) -> int:
+    return 0x14000000 | (words & 0x3FFFFFF)
+
+
+def enc_bl(words: int) -> int:
+    return 0x94000000 | (words & 0x3FFFFFF)
+
+
+def enc_b_cond(cond: int, words: int) -> int:
+    return 0x54000000 | ((words & 0x7FFFF) << 5) | (cond & 15)
+
+
+def enc_cbz_x(rt: int, words: int) -> int:
+    return 0xB4000000 | ((words & 0x7FFFF) << 5) | (rt & 31)
+
+
+def enc_cbz_w(rt: int, words: int) -> int:
+    return 0x34000000 | ((words & 0x7FFFF) << 5) | (rt & 31)
+
+
+def enc_svc(imm: int) -> int:
+    return 0xD4000001 | ((imm & 0xFFFF) << 5)
+
+
+# ---- Mach-O 64-bit Object Parser & Literal Pool Rewriter ----
+MH_MAGIC_64 = 0xFEEDFACF
+LC_SEGMENT_64 = 0x19
+LC_SYMTAB = 0x2
+ARM64_RELOC_BRANCH26 = 2
+ARM64_RELOC_PAGE21 = 3
+ARM64_RELOC_PAGEOFF12 = 4
+
+
+def parse_macho_arm64_obj(obj_path: Path) -> tuple[list[int], list[int]]:
+    """Extract ARM64 instruction words from __TEXT,__text and resolve any local constant pool."""
+    data = obj_path.read_bytes()
+    magic, cputype, _, filetype, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != MH_MAGIC_64:
+        raise RuntimeError(f"{obj_path}: not a 64-bit Mach-O object")
+
+    sections: list[dict] = []
+    syms: list[tuple[str, int, int]] = []  # (name, n_sect, n_value)
+    off = 32
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == LC_SEGMENT_64:
+            nsects = struct.unpack_from("<I", data, off + 64)[0]
+            soff = off + 72
+            for _ in range(nsects):
+                sectname = data[soff : soff + 16].split(b"\0", 1)[0].decode()
+                segname = data[soff + 16 : soff + 32].split(b"\0", 1)[0].decode()
+                addr, size, foff, align, reloff, nreloc, flags = struct.unpack_from("<QQIIIII", data, soff + 32)
+                sections.append({
+                    "sect": sectname,
+                    "seg": segname,
+                    "addr": addr,
+                    "size": size,
+                    "foff": foff,
+                    "align": align,
+                    "reloff": reloff,
+                    "nreloc": nreloc,
+                    "bytes": data[foff : foff + size] if foff else b"\0" * size,
+                })
+                soff += 80
+        elif cmd == LC_SYMTAB:
+            symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", data, off + 8)
+            for k in range(nsyms):
+                strx, ntype, nsect, ndesc, nval = struct.unpack_from("<IBBHQ", data, symoff + k * 16)
+                end = data.index(0, stroff + strx)
+                nm = data[stroff + strx : end].decode(errors="replace")
+                syms.append((nm, nsect, nval))
+        off += cmdsize
+
+    text_sec = next((s for s in sections if s["seg"] == "__TEXT" and s["sect"] == "__text"), None)
+    if not text_sec:
+        raise RuntimeError(f"{obj_path}: missing __TEXT,__text")
+    if text_sec["size"] % 4 != 0:
+        raise RuntimeError(f"{obj_path}: __text size not 4-byte aligned")
+
+    words = list(struct.unpack(f"<{text_sec['size'] // 4}I", text_sec["bytes"]))
+
+    # Inspect relocations in __TEXT,__text
+    relocs = []
+    for k in range(text_sec["nreloc"]):
+        r_addr, r_val = struct.unpack_from("<iI", data, text_sec["reloff"] + k * 8)
+        r_sym = r_val & 0xFFFFFF
+        r_pcrel = (r_val >> 24) & 1
+        r_len = (r_val >> 25) & 3
+        r_extern = (r_val >> 27) & 1
+        r_type = (r_val >> 28) & 0xF
+        relocs.append((r_addr, r_sym, r_pcrel, r_len, r_extern, r_type))
+
+    # Support rewriting local literal-pool ADRP + LDR into PC-relative LDR #imm19 (100% position-independent!)
+    lit_pool_bytes = bytearray()
+    lit_map: dict[tuple[int, int], int] = {}  # (sect_1based, offset) -> byte offset in lit_pool_bytes
+
+    def alloc_literal(sect_idx1: int, sect_off: int, nbytes: int) -> int:
+        key = (sect_idx1, sect_off)
+        if key in lit_map:
+            return lit_map[key]
+        sec = sections[sect_idx1 - 1]
+        if sect_off + nbytes > len(sec["bytes"]):
+            raise RuntimeError(f"literal out of bounds in {sec['seg']},{sec['sect']}+{sect_off}")
+        while len(lit_pool_bytes) % 16 != 0:
+            lit_pool_bytes.append(0)
+        pos = len(lit_pool_bytes)
+        lit_pool_bytes.extend(sec["bytes"][sect_off : sect_off + nbytes])
+        while len(lit_pool_bytes) % 4 != 0:
+            lit_pool_bytes.append(0)
+        lit_map[key] = pos
+        return pos
+
+    # Pair PAGE21 (ADRP) with PAGEOFF12 (LDR)
+    page21_by_reg: dict[int, tuple[int, int, int]] = {}  # reg -> (word_idx, sect_1based, sym_off)
+    ldr_patches: list[tuple[int, int, int, int]] = []    # (ldr_word_idx, opc_base, rt, pool_byte_off)
+
+    # Sort relocs by r_addr ascending
+    relocs.sort(key=lambda x: x[0])
+    for r_addr, r_sym, r_pcrel, r_len, r_extern, r_type in relocs:
+        widx = r_addr // 4
+        if r_extern:
+            sym_name, sym_sect, sym_val = syms[r_sym]
+            if sym_sect == 0:
+                raise RuntimeError(f"Forbidden unresolved external symbol in LLVM output: {sym_name}")
+            sec_idx1 = sym_sect
+            target_off = sym_val - sections[sec_idx1 - 1]["addr"]
+        else:
+            sec_idx1 = r_sym
+            target_off = 0
+
+        if r_type == ARM64_RELOC_PAGE21:
+            insn = words[widx]
+            if (insn & 0x9F000000) != 0x90000000:
+                raise RuntimeError(f"PAGE21 reloc on non-ADRP instruction 0x{insn:08x}")
+            rd = insn & 31
+            page21_by_reg[rd] = (widx, sec_idx1, target_off)
+            words[widx] = enc_nop()
+        elif r_type == ARM64_RELOC_PAGEOFF12:
+            insn = words[widx]
+            rn = (insn >> 5) & 31
+            rt = insn & 31
+            if rn not in page21_by_reg:
+                raise RuntimeError(f"PAGEOFF12 without matching PAGE21 for x{rn}")
+            _, p_sec, p_off = page21_by_reg[rn]
+            # Decode unsigned-offset LDR (SIMD/FP or GPR)
+            imm12 = (insn >> 10) & 0xFFF
+            if (insn & 0xFFC00000) == 0x3DC00000:  # LDR Qt, [Xn, #imm12*16]
+                poff = alloc_literal(p_sec, p_off + imm12 * 16, 16)
+                ldr_patches.append((widx, 0x9C000000, rt, poff))
+            elif (insn & 0xFFC00000) == 0xFD400000:  # LDR Dt, [Xn, #imm12*8]
+                poff = alloc_literal(p_sec, p_off + imm12 * 8, 8)
+                ldr_patches.append((widx, 0x5C000000, rt, poff))
+            elif (insn & 0xFFC00000) == 0xBD400000:  # LDR St, [Xn, #imm12*4]
+                poff = alloc_literal(p_sec, p_off + imm12 * 4, 4)
+                ldr_patches.append((widx, 0x1C000000, rt, poff))
+            elif (insn & 0xFFC00000) == 0xF9400000:  # LDR Xt, [Xn, #imm12*8]
+                poff = alloc_literal(p_sec, p_off + imm12 * 8, 8)
+                ldr_patches.append((widx, 0x58000000, rt, poff))
+            elif (insn & 0xFFC00000) == 0xB9400000:  # LDR Wt, [Xn, #imm12*4]
+                poff = alloc_literal(p_sec, p_off + imm12 * 4, 4)
+                ldr_patches.append((widx, 0x18000000, rt, poff))
+            else:
+                raise RuntimeError(f"Unsupported PAGEOFF12 insn 0x{insn:08x} at word {widx}")
+        elif r_type == ARM64_RELOC_BRANCH26:
+            raise RuntimeError(f"Forbidden external/branch relocation in LLVM output at word {widx}")
+        else:
+            raise RuntimeError(f"Unsupported Mach-O reloc type {r_type} at word {widx}")
+
+    pool_words: list[int] = []
+    if lit_pool_bytes:
+        # Pad words to 4-word (16B) alignment before literal pool
+        while len(words) % 4 != 0:
+            words.append(enc_nop())
+        pool_base_word = len(words)
+        while len(lit_pool_bytes) % 4 != 0:
+            lit_pool_bytes.append(0)
+        pool_words = list(struct.unpack(f"<{len(lit_pool_bytes) // 4}I", lit_pool_bytes))
+        for widx, opc_base, rt, poff in ldr_patches:
+            target_word = pool_base_word + (poff // 4)
+            disp = target_word - widx
+            if disp < -(1 << 18) or disp >= (1 << 18):
+                raise RuntimeError(f"PC-relative literal out of range: {disp}")
+            words[widx] = opc_base | ((disp & 0x7FFFF) << 5) | rt
+
+    return words, pool_words
+
+
+def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool) -> dict:
+    """Use llvm-objdump to audit every instruction in <loop>.o and collect exact clobbered reg masks."""
+    res = subprocess.run(
+        [str(OBJDUMP_BIN), "-d", "--no-show-raw-insn", str(obj_path)],
+        capture_output=True, text=True, check=True,
+    )
+    gpr_mask = 0
+    vreg_mask = 0
+    uses_sp = False
+    neon_ops: dict[str, int] = {}
+    insn_cnt = 0
+    forbidden_mnems = {"svc", "hvc", "smc", "brk", "hlt", "mrs", "msr", "bl", "blr", "br"}
+    reserved_gprs = {18, 26, 27, 28}
+
+    for line in res.stdout.splitlines():
+        m = re.match(r"^\s*[0-9a-f]+:\s+([a-z0-9_.]+)\s*(.*)$", line.strip())
+        if not m:
+            continue
+        mnem = m.group(1).lower()
+        ops = m.group(2).split(";", 1)[0].strip()
+        insn_cnt += 1
+
+        if mnem == "adrp" and not had_rewritten_adrp:
+            raise RuntimeError(f"Unexpected ADRP in LLVM output: {line}")
+        if mnem in forbidden_mnems:
+            raise RuntimeError(f"Forbidden instruction '{mnem}' in LLVM output: {line}")
+
+        if mnem in ("fmla.4s", "fmla.2d", "fmul.4s", "fmul.2d", "fadd.4s", "fadd.2d",
+                    "add.4s", "add.2d", "addv.4s", "csel", "csinc", "csinv", "madd", "msub"):
+            neon_ops[mnem] = neon_ops.get(mnem, 0) + 1
+
+        if re.search(r"\bsp\b", ops):
+            uses_sp = True
+        for rm in re.finditer(r"\b[xw]([0-9]{1,2})\b", ops):
+            r = int(rm.group(1))
+            if r <= 30:
+                if r in reserved_gprs:
+                    raise RuntimeError(f"LLVM touched reserved HVDBT register x{r}: {line}")
+                gpr_mask |= (1 << r)
+        for vm in re.finditer(r"\b[vqdsbh]([0-9]{1,2})\b", ops):
+            v = int(vm.group(1))
+            if v <= 31:
+                vreg_mask |= (1 << v)
+
+    # Also treat x0 as always clobbered (carries &T3State in and exit_id out)
+    gpr_mask |= 1
+    return {
+        "insn_count": insn_cnt,
+        "gpr_mask": gpr_mask,
+        "vreg_mask": vreg_mask,
+        "uses_sp": uses_sp,
+        "neon_ops": neon_ops,
+        "disasm": res.stdout,
+    }
+
+
+def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int], audit: dict,
+                          disable_chunking: bool = False) -> dict:
+    """Assemble the complete position-independent HVDBT Tier-3 block:
+    [Preheader/Page-Chunk Wrapper] + [SVC_DIRECT Exit Stubs] + [Bailout Stub] + [LLVM -O3 Body + LitPool]
+    """
+    code: list[int] = []
+    relocs: list[dict] = []
+    pcmaps: list[dict] = []
+
+    def emit(w: int) -> int:
+        idx = len(code)
+        code.append(w & 0xFFFFFFFF)
+        return idx
+
+    def patch_b(site: int, target: int) -> None:
+        code[site] = enc_b(target - site)
+
+    def patch_bl(site: int, target: int) -> None:
+        code[site] = enc_bl(target - site)
+
+    def patch_cbz_x(site: int, rt: int, target: int) -> None:
+        code[site] = enc_cbz_x(rt, target - site)
+
+    def patch_cbz_w(site: int, rt: int, target: int) -> None:
+        code[site] = enc_cbz_w(rt, target - site)
+
+    def patch_b_cond(site: int, cond: int, target: int) -> None:
+        code[site] = enc_b_cond(cond, target - site)
+
+    gpr_read = meta["gpr_read_mask"]
+    gpr_write = meta["gpr_write_mask"]
+    xmm_read = meta["xmm_read_mask"]
+    xmm_write = meta["xmm_write_mask"]
+    clob_gpr = audit["gpr_mask"]
+    clob_vreg = audit["vreg_mask"]
+    uses_sp = audit["uses_sp"]
+    uses_vex = meta["uses_vex"]
+    exits: list[int] = meta["exits"]
+    chunk_ok = meta.get("chunk_ok", False) and (not disable_chunking)
+    streams = meta.get("streams", [])
+    counter_reg = meta.get("counter_reg", 1)
+
+    # Minimal exact guest register save/restore sets
+    save_gprs = (gpr_read | gpr_write | clob_gpr) & 0xFFFF
+    save_xmms = (xmm_read | xmm_write | clob_vreg) & 0xFFFF
+    save_ymm_hi = (clob_vreg >> 16) & 0xFF  # v16..v23
+    save_x19 = bool(clob_gpr & (1 << 19))
+
+    def emit_x16_t3state() -> None:
+        emit(enc_add_imm(16, 18, 8, shift12=True))  # x16 = x18 + 0x8000
+        emit(enc_add_imm(16, 16, 0x400))            # x16 = x18 + 0x8400
+
+    def emit_save_guest(override_cnt_reg: int | None = None) -> None:
+        # Save guest GPRs in pairs (x0..x15)
+        for p in range(0, 16, 2):
+            if save_gprs & (3 << p):
+                emit(enc_stp_x(p, p + 1, 16, p * 8))
+        if override_cnt_reg is not None:
+            # Store chunk_iters (x23) into T3State.gpr[counter_reg]
+            emit(enc_str_x(23, 16, override_cnt_reg * 8))
+        # Always save R_PF (x21) and R_AF (x25)
+        emit(enc_stp_x(21, 25, 16, T3_OFF_PFR))
+        if save_x19:
+            emit(enc_str_x(19, 16, T3_OFF_X19))
+        # Save touched/clobbered XMMs (q0..q15)
+        for p in range(0, 16, 2):
+            if save_xmms & (3 << p):
+                emit(enc_stp_q(p, p + 1, 16, T3_OFF_XMM + p * 16))
+        # Save clobbered YMM highs (q16..q23)
+        for p in range(0, 8, 2):
+            if save_ymm_hi & (3 << p):
+                emit(enc_stp_q(16 + p, 17 + p, 16, T3_OFF_YMM_HI + p * 16))
+
+    def emit_restore_guest() -> None:
+        # Restore clobbered YMM highs (q16..q23)
+        for p in range(0, 8, 2):
+            if save_ymm_hi & (3 << p):
+                emit(enc_ldp_q(16 + p, 17 + p, 16, T3_OFF_YMM_HI + p * 16))
+        # Restore touched/clobbered XMMs (q0..q15)
+        for p in range(0, 16, 2):
+            if save_xmms & (3 << p):
+                emit(enc_ldp_q(p, p + 1, 16, T3_OFF_XMM + p * 16))
+        if save_x19:
+            emit(enc_ldr_x(19, 16, T3_OFF_X19))
+        # Restore R_PF (x21), R_AF (x25)
+        emit(enc_ldp_x(21, 25, 16, T3_OFF_PFR))
+        # Restore guest GPRs (x0..x15)
+        for p in range(0, 16, 2):
+            if save_gprs & (3 << p):
+                emit(enc_ldp_x(p, p + 1, 16, p * 8))
+        # Restore NZCV
+        emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
+        emit(enc_msr_nzcv(22))
+
+    # PcMap 0: exact block entry at head_rip (arm_word = 0, rip_off = 0)
+    pcmaps.append({"arm_word": 0, "rip_off": 0})
+
+    emit_x16_t3state()
+    emit(enc_mrs_nzcv(22))
+    emit(enc_str_x(22, 16, T3_OFF_NZCV))
+
+    bail_fixups: list[tuple[str, int, int]] = []  # (kind, site, reg)
+
+    if chunk_ok:
+        # Guard: if counter == 0 (2^64 wraps in dec;jnz), bail out immediately to Tier-1
+        s_cbz0 = emit(0)
+        bail_fixups.append(("cbz_x", s_cbz0, counter_reg))
+
+        # ---- Page-Safe Chunk Loop Header ----
+        chunk_top = len(code)
+        emit(enc_mov_x(23, counter_reg))  # x23 = best_chunk = remaining
+        for st in streams:
+            breg = st["base_reg"]
+            stride = st["stride"]
+            sh = (stride & -stride).bit_length() - 1
+            emit(enc_and_imm_0xfff(24, breg))       # x24 = base & 0xFFF
+            emit(enc_movz_x(20, 0x1000))            # x20 = 4096
+            emit(enc_sub_reg(20, 20, 24))           # x20 = bytes left on 4 KiB page (1..4096)
+            if sh > 0:
+                emit(enc_lsr_imm_x(20, 20, sh))     # x20 = full iters on this page
+            emit(enc_cmp_reg(20, 23))
+            emit(enc_csel(23, 20, 23, 3))           # cond 3 = LO (unsigned <): x23 = min(x20, x23)
+        s_cbz_chunk = emit(0)
+        bail_fixups.append(("cbz_x", s_cbz_chunk, 23))
+
+        # Restore NZCV right before page probe so even #PF handler sees clean guest state
+        emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
+        emit(enc_msr_nzcv(22))
+
+        # Exact PcMap boundary right at the page probe!
+        probe_word = len(code)
+        pcmaps.append({"arm_word": probe_word, "rip_off": 0})
+        for st in streams:
+            breg = st["base_reg"]
+            disp = st["min_disp"]
+            emit(enc_ldrb(20, breg, disp))
+            if st["is_write"]:
+                emit(enc_strb(20, breg, disp))
+
+        # Compute new_remaining = counter - best_chunk, save in T3State.saved_rem
+        emit(enc_sub_reg(24, counter_reg, 23))
+        emit(enc_str_x(24, 16, T3_OFF_REM))
+
+        emit_save_guest(override_cnt_reg=counter_reg)
+        if uses_sp:
+            emit(enc_add_imm(31, 18, 16, shift12=True))  # sp = x18 + 64 KiB
+        emit(enc_mov_x(0, 16))
+        bl_site = emit(0)
+        emit(enc_mov_w(17, 0))
+        emit_x16_t3state()
+        emit_restore_guest()
+
+        # Check remaining iterations
+        emit(enc_ldr_x(24, 16, T3_OFF_REM))
+        done_cbz = emit(0)
+        emit(enc_mov_x(counter_reg, 24))
+        emit(enc_b(chunk_top - len(code)))
+
+        done_word = len(code)
+        patch_cbz_x(done_cbz, 24, done_word)
+    else:
+        # Pure-register or direct-call loop (no chunk loop needed)
+        emit_save_guest(override_cnt_reg=None)
+        if uses_sp:
+            emit(enc_add_imm(31, 18, 16, shift12=True))
+        emit(enc_mov_x(0, 16))
+        bl_site = emit(0)
+        emit(enc_mov_w(17, 0))
+        emit_x16_t3state()
+        emit_restore_guest()
+
+    # VEX128 architectural upper-128-bit zeroing (if loop used 128-bit VEX ops)
+    if uses_vex and xmm_write:
+        for k in range(8):
+            if xmm_write & (1 << k):
+                emit(enc_movi_v0(16 + k))
+        if xmm_write & 0xFF00:
+            # Only zero EngineCtx.ymm_hi[8..15] if avx_active != 0
+            # CTX_AVX_ACTIVE_OFF = 30776 (0x7838), CTX_YMM_HI_OFF = 30784 (0x7840):
+            # Base x20 = x18 + 0x7000 so offsets 0x838 / 0x840+ fit unsigned imm12!
+            emit(enc_add_imm(20, 18, 7, shift12=True))
+            emit(enc_ldr_w(22, 20, CTX_AVX_ACTIVE_OFF - 0x7000))
+            skip_hi = emit(0)
+            emit(enc_movi_v0(24))
+            for k in range(8, 16):
+                if xmm_write & (1 << k):
+                    emit(enc_str_q(24, 20, (CTX_YMM_HI_OFF - 0x7000) + k * 16))
+            patch_cbz_w(skip_hi, 22, len(code))
+
+    # ---- Dispatch exit_id (w17) to exact SVC_DIRECT exit stubs ----
+    if len(exits) == 1:
+        svc_word = emit(enc_svc(SVC_DIRECT))
+        lit_word = emit(exits[0] & 0xFFFFFFFF)
+        emit((exits[0] >> 32) & 0xFFFFFFFF)
+        relocs.append({"word_off": lit_word, "type": AOT_RELOC_GVA64_LIT, "aux": 0, "aux2": 0})
+        relocs.append({"word_off": svc_word, "type": AOT_RELOC_CC_BRANCH, "aux": AOT_CC_DIRECT, "aux2": lit_word})
+    else:
+        br_sites = []
+        for eid in range(len(exits) - 1):
+            if eid == 0:
+                s = emit(0)
+                br_sites.append(("cbz_w", s, eid))
+            else:
+                emit(enc_cmp_imm_w(17, eid))
+                s = emit(0)
+                br_sites.append(("beq", s, eid))
+        # Fallthrough is last exit (len(exits) - 1)
+        last_eid = len(exits) - 1
+        svc_word = emit(enc_svc(SVC_DIRECT))
+        lit_word = emit(exits[last_eid] & 0xFFFFFFFF)
+        emit((exits[last_eid] >> 32) & 0xFFFFFFFF)
+        relocs.append({"word_off": lit_word, "type": AOT_RELOC_GVA64_LIT, "aux": 0, "aux2": 0})
+        relocs.append({"word_off": svc_word, "type": AOT_RELOC_CC_BRANCH, "aux": AOT_CC_DIRECT, "aux2": lit_word})
+
+        for kind, s, eid in br_sites:
+            stub = len(code)
+            if kind == "cbz_w":
+                patch_cbz_w(s, 17, stub)
+            else:
+                patch_b_cond(s, 0, stub)  # EQ
+            sw = emit(enc_svc(SVC_DIRECT))
+            lw = emit(exits[eid] & 0xFFFFFFFF)
+            emit((exits[eid] >> 32) & 0xFFFFFFFF)
+            relocs.append({"word_off": lw, "type": AOT_RELOC_GVA64_LIT, "aux": 0, "aux2": 0})
+            relocs.append({"word_off": sw, "type": AOT_RELOC_CC_BRANCH, "aux": AOT_CC_DIRECT, "aux2": lw})
+
+    # ---- Tier-1 Bailout Trampoline (patched by tr_t2_publish_mp to B (t1_patch + 1)) ----
+    if bail_fixups:
+        bail_stub = len(code)
+        for kind, site, reg in bail_fixups:
+            if kind == "cbz_x":
+                patch_cbz_x(site, reg, bail_stub)
+        emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
+        emit(enc_msr_nzcv(22))
+        bail_b = emit(enc_b(0))
+        relocs.append({"word_off": bail_b, "type": AOT_RELOC_T2_BAILOUT, "aux": 0, "aux2": 0})
+
+    # ---- Embed LLVM -O3 ARM64 Function Body (16-byte aligned for M4/M5 fetch & literal pool!) ----
+    while len(code) % 4 != 0:
+        emit(enc_nop())
+    fn_start = len(code)
+    patch_bl(bl_site, fn_start)
+    code.extend(fn_words)
+    code.extend(pool_words)
+
+    return {
+        "head_rip": meta["head_rip"],
+        "page_va": meta["page_va"],
+        "page_offset": meta["page_offset"],
+        "min_off": meta["min_off"],
+        "span_bytes": meta["span_bytes"],
+        "has_internal_jmp": meta.get("has_internal_jmp", False),
+        "has_bailout": bool(bail_fixups),
+        "page_hex": meta["page_hex"],
+        "code_words": code,
+        "pcmaps": pcmaps,
+        "relocs": relocs,
+        "stats": {
+            "x86_insns": meta["x86_insn_count"],
+            "llvm_arm_insns": len(fn_words),
+            "wrapper_arm_insns": fn_start,
+            "total_arm_words": len(code),
+            "uses_sp": uses_sp,
+            "chunked": chunk_ok,
+            "neon_ops": audit["neon_ops"],
+            "save_gprs_mask": save_gprs,
+            "save_xmms_mask": save_xmms,
+            "save_ymm_hi_mask": save_ymm_hi,
+        },
+    }
+
+
+def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
+                 mcpu: str = "apple-m4", opt_pipeline: str = "default<O3>",
+                 disable_chunking: bool = False, keep_temps: bool = False,
+                 verbose: bool = False) -> dict:
+    meta = json.loads(meta_path.read_text())
+    opt_ll = ll_path.with_suffix(".opt.ll")
+    obj_o = ll_path.with_suffix(".o")
+
+    # 1. Run LLVM 23 opt -O3
+    subprocess.run(
+        [str(OPT_BIN), f"-passes={opt_pipeline}", "-S", str(ll_path), "-o", str(opt_ll)],
+        check=True,
+    )
+
+    # 2. Run LLVM 23 llc -> ARM64 Mach-O object
+    llc_cmd = [
+        str(LLC_BIN),
+        "-mtriple=arm64-apple-macosx",
+        f"-mcpu={mcpu}",
+        "-mattr=+reserve-x18,+reserve-x26,+reserve-x27,+reserve-x28",
+        "-fp-contract=off",
+        "-aarch64-enable-promote-const=false",
+        "-filetype=obj",
+        str(opt_ll),
+        "-o", str(obj_o),
+    ]
+    subprocess.run(llc_cmd, check=True)
+
+    # 3. Extract raw ARM64 code + resolve any local constant pool
+    fn_words, pool_words = parse_macho_arm64_obj(obj_o)
+
+    # 4. Audit EVERY instruction with llvm-objdump (exact clobbered regs + zero forbidden insns)
+    audit = analyze_objdump(obj_o, had_rewritten_adrp=(len(pool_words) > 0))
+
+    # 5. Assemble HVDBT EL0 wrapper + exit stubs + bailout + embedded LLVM body
+    t3bin = emit_wrapper_and_link(meta, fn_words, pool_words, audit, disable_chunking=disable_chunking)
+    out_json.write_text(json.dumps(t3bin, indent=2))
+
+    # Also write compact binary .t3bin for t3_aot_inject
+    bin_path = out_json.with_suffix(".t3bin")
+    page_bytes = bytes.fromhex(t3bin["page_hex"])
+    assert len(page_bytes) == 4096
+    with bin_path.open("wb") as bf:
+        t3_flags = (1 if (t3bin["has_internal_jmp"] and not t3bin["has_bailout"]) else 0)
+        bf.write(struct.pack(
+            "<8sQHHHHIII",
+            b"HVDBTT3B",
+            t3bin["head_rip"],
+            t3bin["page_offset"],
+            t3bin["min_off"],
+            t3bin["span_bytes"],
+            t3_flags,
+            len(t3bin["code_words"]),
+            len(t3bin["pcmaps"]),
+            len(t3bin["relocs"]),
+        ))
+        bf.write(page_bytes)
+        for w in t3bin["code_words"]:
+            bf.write(struct.pack("<I", w))
+        for pm in t3bin["pcmaps"]:
+            bf.write(struct.pack("<HH", pm["arm_word"], pm["rip_off"]))
+        for r in t3bin["relocs"]:
+            bf.write(struct.pack("<HBBHH", r["word_off"], r["type"], r["aux"], r["aux2"], 0))
+
+    st = t3bin["stats"]
+    neon_str = ",".join(f"{k}:{v}" for k, v in sorted(st["neon_ops"].items())) or "scalar"
+    sys.stderr.write(
+        f"[t3_compile] OK rip=0x{meta['head_rip']:x} x86={st['x86_insns']} -> "
+        f"llvm_arm={st['llvm_arm_insns']} total={st['total_arm_words']}w "
+        f"sp={int(st['uses_sp'])} chunk={int(st['chunked'])} ops=[{neon_str}]\n"
+    )
+    if verbose:
+        sys.stderr.write(audit["disasm"] + "\n")
+
+    if not keep_temps:
+        opt_ll.unlink(missing_ok=True)
+        obj_o.unlink(missing_ok=True)
+    return t3bin
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Compile lifted x86-64 LLVM IR to HVDBT Tier-3 ARM64 block")
+    ap.add_argument("--ll", required=True, type=Path)
+    ap.add_argument("--meta", required=True, type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--mcpu", default="apple-m4")
+    ap.add_argument("--opt-passes", default="default<O3>")
+    ap.add_argument("--no-chunk", action="store_true")
+    ap.add_argument("--keep-temps", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+    compile_loop(args.ll, args.meta, args.out, mcpu=args.mcpu,
+                 opt_pipeline=args.opt_passes, disable_chunking=args.no_chunk,
+                 keep_temps=args.keep_temps, verbose=args.verbose)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
