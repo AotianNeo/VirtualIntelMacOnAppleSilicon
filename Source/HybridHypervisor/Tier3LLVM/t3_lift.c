@@ -19,6 +19,7 @@
 // ---- Globals required by CEngine/x86_decode.c ----
 _Thread_local bool tr_compat = false;
 _Thread_local int tr_cpl = 3;
+_Thread_local bool tr_x87_resident = false;
 bool tr_has_tzcnt = true;
 bool tr_precise_flags = false;
 
