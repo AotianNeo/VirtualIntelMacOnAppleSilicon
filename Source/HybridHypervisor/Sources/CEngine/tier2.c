@@ -21,39 +21,37 @@
 
 extern void sse_mmx_cache_reset(void);
 extern bool tr_walk_is_legacy32(void);
-void tr_t2_set_snapshot_cal(u64 cal_va, const u8 *cal_bytes, u32 cal_len);
-void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
-                         u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
-                         u64 frame1, bool frame1_prev, u16 min_off, u16 span_bytes,
-                         u64 cal_va, u16 cal_len, u64 cal_frame,
-                         u32 key, u8 cpl, bool compat, u64 epoch);
-bool tr_t2_publish_ex(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip, u64 pcm_base_rip,
-                      u32 key, u8 cpl, bool compat, u32 patch_word, u64 frame0, u64 frame1, bool frame1_prev,
-                      u16 snap_off, u16 snap_len, const u8 *snap_bytes,
-                      u64 cal_va, u16 cal_len, const u8 *cal_bytes,
-                      const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
-                      const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt);
 
 #define T2_MAX_LOOPS_PER_BUCKET 65536U
 #define T2_BUCKETS 5U // 0..3: p0 ring slots 0..3, 4: p1 private
-#define T2_MAX_BODY_INSNS 384
-#define T2_MAX_UNROLL_INSNS 384
-#define T2_MAX_INLINE_INSNS 24
-#define T2_MAX_INLINE_CALLS 2
+#define T2_MAX_BODY_INSNS 512
+#define T2_MAX_UNROLL_INSNS 512
+#define T2_MAX_INLINE_INSNS 64
+#define T2_MAX_INLINE_CALLS 4
 #define T2_MAX_CODE_WORDS 12288
 #define T2_MAX_PCMAP 1536
 #define T2_MAX_PEND 384
-#define T2_MAX_FWD 512
-#define T2_MAX_BAIL 16
+#define T2_MAX_FWD 768
+#define T2_MAX_BAIL 24
 #define T2_MAX_INNER_LOOPS 4
 #define T2_MAX_INNER_LEN 80
 #define T2_WINDOW_MS 2000ULL
+#define T2_FAST_WINDOW_MS 200ULL
 #define T2_OLD_WINDOW_MS 400ULL
-#define T2_POLL_US 15000U
+#define T2_POLL_US 5000U
 #define T2_OLD_POLL_US 15000U
 
 enum { T2_IDLE = 0, T2_COMPILING = 1, T2_PROMOTED = 2, T2_REJECTED = 3, T2_DEAD = 4 };
-enum { T2_K_NORMAL = 0, T2_K_COLD_EXIT = 1, T2_K_INLINE_CALL = 2, T2_K_INLINE_RET = 3 };
+enum { T2_RES_REJECT = 0, T2_RES_PROMOTED = 1, T2_RES_DEFER_IC = 2 };
+enum {
+    T2_K_NORMAL = 0,
+    T2_K_COLD_EXIT = 1,
+    T2_K_INLINE_CALL = 2,
+    T2_K_INLINE_RET = 3,
+    T2_K_IC_CALL_INLINE = 4,
+    T2_K_IC_CALL_DIRECT = 5,
+    T2_K_IC_JMPI = 6,
+};
 
 typedef struct {
     u32 t1_idx;
@@ -65,23 +63,20 @@ typedef struct {
     u32 key;
     u64 entry_rip;
     u64 head_rip;
-    u64 frame0;
-    u64 frame1;
-    bool frame1_prev;
-    u64 cal_va;
-    u64 cal_frame;
-    u16 cal_len;
+    T2RegionPages rp;
     u64 epoch;
-    u16 min_off;
-    u16 span_bytes;
     u8 cpl;
     bool compat;
     bool legacy32;
     bool x87_resident;
     u8 state;
     u8 attempts;
+    u8 ic_defer_cnt;
+    bool has_pending_ic;
     u32 hits;
     u64 win_start_ms;
+    u64 first_hit_ms;
+    u64 ic_wait_start_ms;
 } T2LoopDesc;
 
 typedef struct {
@@ -110,6 +105,19 @@ static void t2_add_pend_ex(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, i
     p->x87_occ = x87_occ;
 }
 
+static inline void t2_add_call_pend(T2Pend *pend, int *pend_cnt, u32 *site, u64 target) {
+    if (*pend_cnt >= T2_MAX_PEND)
+        return;
+    T2Pend *p = &pend[(*pend_cnt)++];
+    p->site = site;
+    p->target = target;
+    p->form = 1;
+    p->dirty_cnt = 0;
+    p->kind = SVC_CALL;
+    p->x87_rel_top = 0;
+    p->x87_occ = 0;
+}
+
 static inline void t2_add_pend(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, int form, bool has_t2_dirty,
                                const T2X87Plan *x87p) {
     t2_add_pend_ex(pend, pend_cnt, site, target, form, has_t2_dirty, false,
@@ -124,6 +132,10 @@ typedef struct {
 } T2Fwd;
 
 static pthread_mutex_t t2_meta_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t t2_wake_cond = PTHREAD_COND_INITIALIZER;
+static bool t2_worker_sleeping;
+static u32 t2_wake_gen;
+static u32 t2_pending_ic_cnt;
 static T2LoopDesc *t2_buckets[T2_BUCKETS];
 static u32 t2_bucket_cnt[T2_BUCKETS];
 
@@ -154,7 +166,13 @@ static bool t2_no_cold_exit;
 static bool t2_no_pair64;
 static bool t2_no_borrow64;
 static bool t2_no_x87_res;
+static bool t2_no_multipage;
+static bool t2_no_ic;
+static bool t2_no_aot_direct;
+static bool t2_thresh_overridden;
 static u32 t2_hit_thresh = 3;
+static u64 t2_fast_win_ms = T2_FAST_WINDOW_MS;
+static u64 t2_steady_win_ms = T2_WINDOW_MS;
 static pthread_t t2_thread;
 static bool t2_thread_started;
 static volatile bool t2_thread_stop;
@@ -180,6 +198,10 @@ static u64 t2_stat_cold_exits;
 static u64 t2_stat_pair64_fused;
 static u64 t2_stat_x87_loops;
 static u64 t2_stat_x87_res_loops;
+static u64 t2_stat_multipage;
+static u64 t2_stat_ic_inline;
+static u64 t2_stat_ic_direct;
+static u64 t2_stat_aot_direct;
 
 static inline u64 t2_now_ms(void) {
     u64 t = mach_absolute_time();
@@ -287,6 +309,31 @@ bool t2_acyclic_enabled(void) { return t2_is_enabled && !t2_no_acyclic; }
 bool t2_inline_enabled(void) { return t2_is_enabled && !t2_no_inline; }
 bool t2_cold_exit_enabled(void) { return t2_is_enabled && !t2_no_cold_exit; }
 bool t2_x87_res_enabled(void) { return t2_is_enabled && !t2_no_x87_res; }
+bool t2_multipage_enabled(void) { return t2_is_enabled && !t2_no_multipage; }
+bool t2_ic_enabled(void) { return t2_is_enabled && !t2_no_ic; }
+bool t2_aot_direct_enabled(void) { return t2_is_enabled && !t2_no_aot_direct; }
+void t2_note_aot_direct(bool is_multipage) {
+    __atomic_add_fetch(&t2_stat_aot_direct, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&t2_stat_promoted, 1, __ATOMIC_RELAXED);
+    if (is_multipage)
+        __atomic_add_fetch(&t2_stat_multipage, 1, __ATOMIC_RELAXED);
+}
+void t2_mark_promoted(u32 t1_idx) {
+    if (!t2_is_enabled || !t2_t1_map)
+        return;
+    pthread_mutex_lock(&t2_meta_lock);
+    T2LoopDesc *ld = t2_t1_map_find(t1_idx);
+    if (ld && ld->state != T2_DEAD) {
+        if (ld->has_pending_ic) {
+            ld->has_pending_ic = false;
+            u32 prev = __atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_RELAXED);
+            if (prev > 0)
+                __atomic_store_n(&t2_pending_ic_cnt, prev - 1U, __ATOMIC_RELEASE);
+        }
+        ld->state = T2_PROMOTED;
+    }
+    pthread_mutex_unlock(&t2_meta_lock);
+}
 static inline bool t2_pair64_enabled(void) { return t2_is_enabled && !t2_no_pair64; }
 static inline bool t2_addr32_bad(const Insn *in) { return in->addr32 && !tr_compat; }
 u32 t2_ablation_bits(void) {
@@ -305,6 +352,8 @@ u16 t2_ablation_flags(void) {
     if (t2_no_cold_exit) f |= AOT_FLAG_T2_NO_COLD_EXIT;
     if (t2_no_pair64) f |= AOT_FLAG_T2_NO_PAIR64;
     if (t2_no_x87_res) f |= AOT_FLAG_T2_NO_X87_RES;
+    if (t2_no_multipage) f |= AOT_FLAG_T2_NO_MULTIPAGE;
+    if (t2_no_ic) f |= AOT_FLAG_T2_NO_IC;
     return f;
 }
 
@@ -520,6 +569,13 @@ static u16 t2_insn_used_gprs(const Insn *in) {
         }
         case OP_X87:
             return (u16)(u | (1u << 0)); // conservative for FNSTSW AX; never touches R8..R15
+        case OP_CALLI:
+        case OP_JMPI:
+            if (in->rm_reg)
+                u |= (u16)(1u << t2_gpr_phys(in->rm, in->high_rm));
+            if (in->op == OP_CALLI)
+                u |= (u16)(1u << 4);
+            return u;
         default:
             return 0xFFFFu;
     }
@@ -837,9 +893,10 @@ static inline bool t2_is_uncond_term(u8 op) {
 }
 
 static inline bool t2_ir_uncond_term(const Insn *in, u8 kind) {
-    if (kind == T2_K_COLD_EXIT)
+    if (kind == T2_K_COLD_EXIT || kind == T2_K_IC_JMPI)
         return true;
-    if (kind == T2_K_INLINE_CALL || kind == T2_K_INLINE_RET)
+    if (kind == T2_K_INLINE_CALL || kind == T2_K_INLINE_RET ||
+        kind == T2_K_IC_CALL_INLINE || kind == T2_K_IC_CALL_DIRECT)
         return false;
     return t2_is_uncond_term(in->op);
 }
@@ -851,8 +908,39 @@ static inline bool t2_overlaps(const Insn *list, int cnt, u64 s, u64 e) {
     return false;
 }
 
-// Decode a short same-page pure leaf callee (<=24 insns, acyclic, zero stores, zero RSP writes, plain RET)
-// strictly within [max(head_rip, win_lo), win_hi) so PcMap (rip - head_rip) and [RSP] return address are 100% exact.
+static inline bool t2_va_in_slices(u64 va, const T2PageSlice *snaps, int snap_cnt) {
+    for (int i = 0; i < snap_cnt; i++) {
+        u64 lo = snaps[i].page_va + snaps[i].snap_off;
+        u64 hi = lo + snaps[i].snap_len;
+        if (va >= lo && va < hi)
+            return true;
+    }
+    return false;
+}
+
+static bool t2_range_in_slices(u64 va, u64 end_va, const T2PageSlice *snaps, int snap_cnt) {
+    if (end_va <= va)
+        return false;
+    u64 cur = va;
+    while (cur < end_va) {
+        bool hit = false;
+        for (int i = 0; i < snap_cnt; i++) {
+            u64 lo = snaps[i].page_va + snaps[i].snap_off;
+            u64 hi = lo + snaps[i].snap_len;
+            if (cur >= lo && cur < hi) {
+                cur = hi < end_va ? hi : end_va;
+                hit = true;
+                break;
+            }
+        }
+        if (!hit)
+            return false;
+    }
+    return true;
+}
+
+// Decode a pure leaf callee (up to 64 insns, acyclic, zero stores, zero RSP writes, plain RET,
+// supporting cross-page placement within `snaps` and internal short forward conditional/unconditional branches).
 static inline bool t2_tbz_internal_ok(int target_i, int cur_after_i, u32 *const *insn_arm, const u32 *cur_cc) {
     if (target_i >= cur_after_i)
         return (target_i - cur_after_i) <= 128;
@@ -860,31 +948,24 @@ static inline bool t2_tbz_internal_ok(int target_i, int cur_after_i, u32 *const 
     return bd >= -(1 << 13) + 64 && bd < (1 << 13);
 }
 
-static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, u64 win_lo, u64 win_hi,
-                                 u64 cal_lo, u64 cal_hi, Insn *out, int max_out) {
+static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, const T2PageSlice *snaps, int snap_cnt,
+                                 Insn *out, int max_out) {
     if (!t2_inline_enabled() || tr_precise_flags || max_out <= 0 || callee_rip == head_rip)
         return 0;
-    u64 page = head_rip & ~0xfffULL;
-    u64 sub_lo, sub_hi;
-    if (callee_rip > head_rip && callee_rip >= win_lo && callee_rip < win_hi && (callee_rip & ~0xfffULL) == page) {
-        sub_lo = head_rip > win_lo ? head_rip : win_lo;
-        sub_hi = win_hi < page + 4096ULL ? win_hi : page + 4096ULL;
-    } else if (cal_hi > cal_lo && callee_rip >= cal_lo && callee_rip < cal_hi) {
-        sub_lo = cal_lo;
-        sub_hi = cal_hi;
-    } else {
+    if (!t2_va_in_slices(callee_rip, snaps, snap_cnt))
         return 0;
-    }
-    u64 sub_page = sub_lo & ~0xfffULL;
+    u64 diff_head = callee_rip > head_rip ? (callee_rip - head_rip) : (head_rip - callee_rip);
+    if (diff_head > 60000ULL)
+        return 0;
     if (max_out > T2_MAX_INLINE_INSNS)
         max_out = T2_MAX_INLINE_INSNS;
     int count = 0;
-    u64 q[16];
+    u64 q[32];
     int qh = 0, qt = 0;
     q[qt++] = callee_rip;
     while (qh < qt && count < max_out) {
         u64 spc = q[qh++];
-        if (spc < sub_lo || spc >= sub_hi)
+        if (!t2_va_in_slices(spc, snaps, snap_cnt))
             return 0;
         bool seen = false;
         for (int i = 0; i < count; i++)
@@ -897,12 +978,13 @@ static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, u64 win_lo, u64 w
                 if (out[i].rip == spc) { hit = true; break; }
             if (hit)
                 break;
-            if (spc < sub_lo || spc >= sub_hi || (spc & ~0xfffULL) != sub_page)
+            if (!t2_va_in_slices(spc, snaps, snap_cnt))
                 return 0;
             Insn *in = &out[count];
             memset(in, 0, sizeof *in);
             x86_decode(spc, in);
-            if (in->next <= in->rip || in->next > sub_hi || t2_op_hard_forbidden(in))
+            if (in->next <= in->rip || !t2_range_in_slices(in->rip, in->next, snaps, snap_cnt) ||
+                t2_op_hard_forbidden(in))
                 return 0;
             if (in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_JMPI ||
                 in->op == OP_PUSH || in->op == OP_POP || in->op == OP_FENCE ||
@@ -921,12 +1003,15 @@ static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, u64 win_lo, u64 w
             spc = in->next;
             if (in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP) {
                 u64 t = in->target;
-                if (t > in->rip && t < sub_hi && t < callee_rip + 192ULL) {
-                    bool dup = false;
-                    for (int k = 0; k < qt; k++)
-                        if (q[k] == t) { dup = true; break; }
-                    if (!dup && qt < 16)
-                        q[qt++] = t;
+                if (t <= in->rip || t >= callee_rip + 1024ULL || !t2_va_in_slices(t, snaps, snap_cnt))
+                    return 0; // only strictly forward short internal branches stay inside the leaf callee
+                bool dup = false;
+                for (int k = 0; k < qt; k++)
+                    if (q[k] == t) { dup = true; break; }
+                if (!dup) {
+                    if (qt >= 32)
+                        return 0;
+                    q[qt++] = t;
                 }
             }
             if (insn_is_terminator(in))
@@ -953,32 +1038,36 @@ static int t2_decode_leaf_callee(u64 callee_rip, u64 head_rip, u64 win_lo, u64 w
             has_ret = true;
         if (op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) {
             int ti = t2_find_rip(out, count, out[i].target);
-            if (ti >= 0 && ti <= i)
-                return 0; // acyclic leaf only
+            if (ti <= i)
+                return 0; // every branch inside leaf callee must target a strictly forward instruction in callee
         }
     }
     return has_ret ? count : 0;
 }
 
-// Decode a clean single-entry loop OR acyclic hot superblock/diamond starting at head_rip inside the immutable snapshot.
-static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acyclic) {
+static int t2_find_ic_site(const T2RegionPages *rp, u64 rip) {
+    for (u8 k = 0; k < rp->ic_cnt && k < T2_MAX_IC_SITES; k++) {
+        if (rp->ic[k].site_rip == rip)
+            return (int)k;
+    }
+    return -1;
+}
+
+// Decode a clean single-entry loop (up to 3 distinct 4KB pages) OR acyclic hot superblock/diamond starting at head_rip.
+static int t2_decode_region(const T2LoopDesc *d, const T2PageSlice *snaps, int snap_cnt,
+                            const u64 *ic_targets, Insn *body, bool *out_is_acyclic, bool *out_need_defer) {
     *out_is_acyclic = false;
+    *out_need_defer = false;
     int max_body = t2_max_body_insns();
-    u64 page = d->head_rip & ~0xfffULL;
-    u64 win_lo = page + d->min_off;
-    u64 win_hi = win_lo + d->span_bytes;
-    u64 max_page_hi = (d->frame1 != ~0ULL && !d->frame1_prev) ? (page + 8192ULL) : (page + 4096ULL);
-    u64 cal_lo = d->cal_va;
-    u64 cal_hi = d->cal_len ? (d->cal_va + d->cal_len) : 0ULL;
     int count = 0;
 
-    u64 q[64];
+    u64 q[96];
     int qh = 0, qt = 0;
     q[qt++] = d->head_rip;
 
     while (qh < qt && count < max_body) {
         u64 spc = q[qh++];
-        if (spc < d->head_rip || spc < win_lo || spc >= win_hi)
+        if (!t2_va_in_slices(spc, snaps, snap_cnt))
             continue;
         bool seen = false;
         for (int i = 0; i < count; i++)
@@ -993,16 +1082,19 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
             bool hit = false;
             for (int i = 0; i < count; i++)
                 if (body[i].rip == spc) { hit = true; break; }
+            for (int i = 0; !hit && i < tc; i++)
+                if (tmp[i].rip == spc) { hit = true; break; }
             if (hit)
                 break;
-            if (spc < d->head_rip || spc < win_lo || spc >= win_hi || spc < page || spc >= max_page_hi) {
+            if (!t2_va_in_slices(spc, snaps, snap_cnt)) {
                 ok = false;
                 break;
             }
             memset(&tmp[tc], 0, sizeof(Insn));
             x86_decode(spc, &tmp[tc]);
             Insn *in = &tmp[tc];
-            if (in->next <= in->rip || in->next > win_hi || in->next > max_page_hi || t2_op_hard_forbidden(in)) {
+            if (in->next <= in->rip || !t2_range_in_slices(in->rip, in->next, snaps, snap_cnt) ||
+                t2_op_hard_forbidden(in)) {
                 ok = false;
                 break;
             }
@@ -1012,17 +1104,35 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
             }
             bool stop_bb = false;
             if (t2_is_call_or_ret_op(in->op)) {
-                bool inlineable = false;
+                bool handled = false;
                 if (in->op == OP_CALL && t2_inline_enabled() && in->target != d->head_rip &&
-                    ((in->target > d->head_rip && in->target >= win_lo && in->target < win_hi &&
-                      (in->target & ~0xfffULL) == page) ||
-                     (cal_hi > cal_lo && in->target >= cal_lo && in->target < cal_hi))) {
+                    t2_va_in_slices(in->target, snaps, snap_cnt)) {
                     Insn probe[T2_MAX_INLINE_INSNS];
-                    if (t2_decode_leaf_callee(in->target, d->head_rip, win_lo, win_hi, cal_lo, cal_hi,
+                    if (t2_decode_leaf_callee(in->target, d->head_rip, snaps, snap_cnt,
                                               probe, T2_MAX_INLINE_INSNS) > 0)
-                        inlineable = true;
+                        handled = true;
+                } else if (t2_ic_enabled() && (in->op == OP_CALLI || in->op == OP_JMPI)) {
+                    int ik = t2_find_ic_site(&d->rp, in->rip);
+                    u64 hot = (ik >= 0) ? ic_targets[ik] : 0ULL;
+                    if (hot != 0ULL) {
+                        handled = true;
+                        if (in->op == OP_JMPI) {
+                            stop_bb = true;
+                            if (hot > d->head_rip && (hot - d->head_rip) < 60000ULL &&
+                                t2_va_in_slices(hot, snaps, snap_cnt)) {
+                                bool dup = false;
+                                for (int k = 0; k < qt; k++)
+                                    if (q[k] == hot) { dup = true; break; }
+                                if (!dup && qt < 96)
+                                    q[qt++] = hot;
+                            }
+                        }
+                    } else if (ik >= 0 && d->ic_defer_cnt < 10) {
+                        *out_need_defer = true;
+                        return 0;
+                    }
                 }
-                if (!inlineable) {
+                if (!handled) {
                     if (t2_cold_exit_enabled() && (count + tc) > 0) {
                         stop_bb = true; // emit as cold side-exit to Tier-1 at in->rip
                     } else {
@@ -1050,12 +1160,13 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
             if (op != OP_JCC && op != OP_JRCXZ && op != OP_JMP)
                 continue;
             u64 t = body[i].target;
-            if (t <= body[i].rip || t < d->head_rip || t >= win_hi)
+            if (t <= body[i].rip || t < d->head_rip || (t - d->head_rip) >= 60000ULL ||
+                !t2_va_in_slices(t, snaps, snap_cnt))
                 continue;
             bool dup = false;
             for (int k = 0; k < qt; k++)
                 if (q[k] == t) { dup = true; break; }
-            if (!dup && qt < 64)
+            if (!dup && qt < 96)
                 q[qt++] = t;
         }
     }
@@ -1081,6 +1192,11 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
         u8 op = body[i].op;
         if ((op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) && body[i].target == d->head_rip)
             last_back = i;
+        else if (t2_ic_enabled() && op == OP_JMPI) {
+            int ik = t2_find_ic_site(&d->rp, body[i].rip);
+            if (ik >= 0 && ic_targets[ik] == d->head_rip)
+                last_back = i;
+        }
     }
     if (last_back >= 1) {
         count = last_back + 1;
@@ -1140,17 +1256,18 @@ static int t2_decode_region(const T2LoopDesc *d, Insn *body, bool *out_is_acycli
     return count;
 }
 
-// Same-page exit flag-liveness peek inside the SMC-verified snapshot window:
-// eliminates dead CF/AF/PF/OF preservation (e.g. `dec rcx` 5 insns -> 1 `subs`!) whenever post-loop code overwrites flags.
-static u8 t2_peek_exit_flags(u64 rip, u64 win_lo, u64 win_hi) {
+// Exit flag-liveness peek inside the SMC-verified snapshot slices:
+// eliminates dead CF/AF/PF/OF preservation whenever post-loop code overwrites flags.
+static u8 t2_peek_exit_flags(u64 rip, const T2PageSlice *snaps, int snap_cnt) {
     u8 need = 0, written = 0;
     for (int i = 0; i < 16; i++) {
-        if (rip < win_lo || rip + 15 > win_hi)
+        if (!t2_range_in_slices(rip, rip + 15ULL, snaps, snap_cnt))
             return (u8)(need | (F_ARITH & ~written));
         Insn in;
         memset(&in, 0, sizeof in);
         x86_decode(rip, &in);
-        if (in.op == OP_BAD || in.op == OP_UD || in.next <= rip || in.next > win_hi)
+        if (in.op == OP_BAD || in.op == OP_UD || in.next <= rip ||
+            !t2_range_in_slices(rip, in.next, snaps, snap_cnt))
             return (u8)(need | (F_ARITH & ~written));
         need |= (u8)(tr_insn_reads(&in) & ~written);
         written |= in.writes;
@@ -1168,67 +1285,94 @@ static u8 t2_peek_exit_flags(u64 rip, u64 win_lo, u64 win_hi) {
     return (u8)(need | (F_ARITH & ~written));
 }
 
-static bool t2_compile_and_publish(const T2LoopDesc *d) {
-    if (d->span_bytes == 0 || d->span_bytes > 4096 || d->min_off >= 4096 || d->frame0 >= t2_cfg.ram_size)
-        return false;
+static int t2_compile_and_publish(const T2LoopDesc *d) {
+    if (d->rp.n_pages == 0 || d->rp.n_pages > T2_MAX_PAGES)
+        return T2_RES_REJECT;
+    if (d->rp.n_pages > 1 && !t2_multipage_enabled())
+        return T2_RES_REJECT;
 
-    u64 page = d->head_rip & ~0xfffULL;
-    u32 avail0 = 4096U - (u32)d->min_off;
-    u32 len0 = (u32)d->span_bytes <= avail0 ? (u32)d->span_bytes : avail0;
-    u32 len1 = (u32)d->span_bytes - len0;
-    if (len1 > 0 && (d->frame1 == ~0ULL || d->frame1_prev || d->frame1 >= t2_cfg.ram_size || len1 > 4096U))
-        return false;
-
-    u8 snap[4096];
-    memcpy(snap, t2_ram_at(d->frame0 + d->min_off), len0);
-    if (len1 > 0)
-        memcpy(snap + len0, t2_ram_at(d->frame1), len1);
-
-    u8 cal_snap[512];
-    u64 cal_lo = 0ULL, cal_hi = 0ULL;
-    if (d->cal_len > 0) {
-        if (d->cal_len > 512U || (d->cal_va & 0xfffULL) + d->cal_len > 4096ULL)
-            return false;
-        u64 cal_page = d->cal_va & ~0xfffULL;
-        u64 cframe = ~0ULL;
-        if (cal_page == page) {
-            cframe = d->frame0;
-        } else if (page >= 4096ULL && cal_page == page - 4096ULL && d->frame1 != ~0ULL && d->frame1_prev) {
-            cframe = d->frame1;
-            if (t2_cfg.priv &&
-                (__atomic_load_n(&t2_cfg.priv[OFF_PAGEINFO + (cframe >> 12)], __ATOMIC_ACQUIRE) &
-                 (PI_CODE | PI_HOT_SMC)) != PI_CODE)
-                return false;
-        }
-        if (cframe >= t2_cfg.ram_size)
-            return false;
-        memcpy(cal_snap, t2_ram_at(cframe + (d->cal_va & 0xfffULL)), d->cal_len);
-        cal_lo = d->cal_va;
-        cal_hi = d->cal_va + d->cal_len;
+    T2PageSlice snaps[T2_MAX_PAGES];
+    u8 snap_buf[T2_MAX_PAGES][4096];
+    int snap_cnt = (int)d->rp.n_pages;
+    for (int i = 0; i < snap_cnt; i++) {
+        snaps[i] = d->rp.pages[i];
+        if (snaps[i].frame_gpa == ~0ULL || snaps[i].frame_gpa >= t2_cfg.ram_size ||
+            snaps[i].snap_len == 0 || (u32)snaps[i].snap_off + snaps[i].snap_len > 4096U)
+            return T2_RES_REJECT;
+        if (i > 0 && t2_cfg.priv &&
+            (__atomic_load_n(&t2_cfg.priv[OFF_PAGEINFO + (snaps[i].frame_gpa >> 12)], __ATOMIC_ACQUIRE) & PI_HOT_SMC) != 0)
+            return T2_RES_REJECT;
+        memcpy(snap_buf[i], t2_ram_at(snaps[i].frame_gpa + snaps[i].snap_off), snaps[i].snap_len);
     }
 
-    u64 win_lo = page + d->min_off;
-    u64 win_hi = win_lo + d->span_bytes;
+    // Resolve monomorphic IC targets from OFF_PIC_TABLE and attach any cross-page IC callee slices (within 3-page budget).
+    u64 ic_targets[T2_MAX_IC_SITES];
+    memset(ic_targets, 0, sizeof ic_targets);
+    if (t2_ic_enabled() && d->rp.ic_cnt > 0) {
+        for (u8 k = 0; k < d->rp.ic_cnt && k < T2_MAX_IC_SITES; k++) {
+            u64 tgt = tr_t2_ic_lookup_target(d->key, d->rp.ic[k].site_rip, d->rp.ic[k].pic_slot);
+            ic_targets[k] = tgt;
+            if (!tgt)
+                continue;
+            u64 tpg = tgt & ~0xfffULL;
+            u32 toff = (u32)(tgt & 0xfffULL);
+            u32 tend = toff + 1024U <= 4096U ? (toff + 1024U) : 4096U;
+            int found = -1;
+            for (int s = 0; s < snap_cnt; s++) {
+                if (snaps[s].page_va == tpg) { found = s; break; }
+            }
+            if (found >= 0) {
+                u32 lo = snaps[found].snap_off;
+                u32 hi = lo + snaps[found].snap_len;
+                if (toff < lo) lo = toff;
+                if (tend > hi) hi = tend;
+                if (lo != snaps[found].snap_off || (hi - lo) != snaps[found].snap_len) {
+                    snaps[found].snap_off = (u16)lo;
+                    snaps[found].snap_len = (u16)(hi - lo);
+                    memcpy(snap_buf[found], t2_ram_at(snaps[found].frame_gpa + lo), hi - lo);
+                }
+            } else if (snap_cnt < (int)T2_MAX_PAGES && t2_multipage_enabled()) {
+                u64 diff = tpg > d->head_rip ? (tpg - d->head_rip) : (d->head_rip - tpg);
+                u64 tfr = ~0ULL;
+                if (diff <= 60000ULL &&
+                    tr_t2_lookup_code_frame(d->rp.view, d->cpl, d->compat, tgt, &tfr) &&
+                    tfr < t2_cfg.ram_size) {
+                    snaps[snap_cnt] = (T2PageSlice){ tpg, tfr, (u16)toff, (u16)(tend - toff) };
+                    memcpy(snap_buf[snap_cnt], t2_ram_at(tfr + toff), tend - toff);
+                    snap_cnt++;
+                }
+            }
+        }
+    }
+
+    u64 base_vas[T2_MAX_PAGES];
+    const u8 *snap_ptrs[T2_MAX_PAGES];
+    u32 snap_lens[T2_MAX_PAGES];
+    for (int i = 0; i < snap_cnt; i++) {
+        base_vas[i] = snaps[i].page_va + snaps[i].snap_off;
+        snap_ptrs[i] = snap_buf[i];
+        snap_lens[i] = snaps[i].snap_len;
+    }
+
     tr_t2_mode = true;
     tr_cpl = (int)d->cpl;
     tr_compat = d->compat;
     tr_set_walk_mode(d->legacy32 ? TR_WALK_LEGACY32 : 0);
     x87_set_resident_mode(d->x87_resident);
     cur_part = (int)d->part;
-    tr_t2_set_snapshot(win_lo, snap, d->span_bytes);
-    if (d->cal_len > 0)
-        tr_t2_set_snapshot_cal(cal_lo, cal_snap, d->cal_len);
+    tr_t2_set_snapshot_slices(snap_cnt, base_vas, snap_ptrs, snap_lens);
 
     Insn raw[T2_MAX_BODY_INSNS];
     bool is_acyclic = false;
-    int rcnt = t2_decode_region(d, raw, &is_acyclic);
+    bool need_defer = false;
+    int rcnt = t2_decode_region(d, snaps, snap_cnt, ic_targets, raw, &is_acyclic, &need_defer);
     if (rcnt < 2) {
         tr_t2_clear_snapshot();
         tr_t2_mode = false;
-        return false;
+        return need_defer ? T2_RES_DEFER_IC : T2_RES_REJECT;
     }
 
-    // ---- Pass 0: Inline Short Same-Page Leaf Callees & Build Unified Explicit CFG ----
+    // ---- Pass 0: Inline Pure Leaf Callees (Direct & Guarded IC) & Build Unified Explicit CFG ----
     int max_body = t2_max_body_insns();
     Insn body[T2_MAX_BODY_INSNS];
     u8 b_kind[T2_MAX_BODY_INSNS];
@@ -1236,41 +1380,84 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     int b_fall[T2_MAX_BODY_INSNS];
     u64 b_ext_tgt[T2_MAX_BODY_INSNS];
     u64 b_ext_fall[T2_MAX_BODY_INSNS];
+    u64 b_ic_target[T2_MAX_BODY_INSNS];
     bool b_in_callee[T2_MAX_BODY_INSNS];
     memset(b_in_callee, 0, sizeof b_in_callee);
+    memset(b_ic_target, 0, sizeof b_ic_target);
 
     Insn callees[T2_MAX_INLINE_CALLS][T2_MAX_INLINE_INSNS];
     int callee_len[T2_MAX_INLINE_CALLS];
     int caller_inline_slot[T2_MAX_BODY_INSNS];
+    u8 caller_ic_kind[T2_MAX_BODY_INSNS];
+    u64 caller_ic_tgt[T2_MAX_BODY_INSNS];
     int caller_pos[T2_MAX_BODY_INSNS];
     int inlined_calls = 0;
+    int ic_inlined = 0;
+    int ic_direct = 0;
     int cold_exits = 0;
     int bcnt = 0;
 
     for (int ci = 0; ci < rcnt; ci++) {
         caller_inline_slot[ci] = -1;
+        caller_ic_kind[ci] = T2_K_NORMAL;
+        caller_ic_tgt[ci] = 0ULL;
         caller_pos[ci] = bcnt;
         if (bcnt >= max_body) {
             tr_t2_clear_snapshot();
             tr_t2_mode = false;
-            return false;
+            return T2_RES_REJECT;
         }
         bcnt++;
         if (raw[ci].op == OP_CALL && t2_inline_enabled() &&
             inlined_calls < T2_MAX_INLINE_CALLS && raw[ci].target != d->head_rip &&
-            ((raw[ci].target > d->head_rip && raw[ci].target >= win_lo && raw[ci].target < win_hi &&
-              (raw[ci].target & ~0xfffULL) == page) ||
-             (cal_hi > cal_lo && raw[ci].target >= cal_lo && raw[ci].target < cal_hi))) {
+            t2_va_in_slices(raw[ci].target, snaps, snap_cnt)) {
             int rem = max_body - bcnt;
             if (rem > T2_MAX_INLINE_INSNS)
                 rem = T2_MAX_INLINE_INSNS;
-            int clen = t2_decode_leaf_callee(raw[ci].target, d->head_rip, win_lo, win_hi,
-                                             cal_lo, cal_hi, callees[inlined_calls], rem);
+            int clen = t2_decode_leaf_callee(raw[ci].target, d->head_rip, snaps, snap_cnt,
+                                             callees[inlined_calls], rem);
             if (clen > 0) {
                 caller_inline_slot[ci] = inlined_calls;
                 callee_len[inlined_calls] = clen;
                 bcnt += clen;
                 inlined_calls++;
+            }
+        } else if (t2_ic_enabled() && (raw[ci].op == OP_CALLI || raw[ci].op == OP_JMPI)) {
+            int ik = t2_find_ic_site(&d->rp, raw[ci].rip);
+            u64 hot = (ik >= 0) ? ic_targets[ik] : 0ULL;
+            if (hot != 0ULL) {
+                caller_ic_tgt[ci] = hot;
+                if (raw[ci].op == OP_CALLI) {
+                    bool did_inl = false;
+                    if (t2_inline_enabled() && inlined_calls < T2_MAX_INLINE_CALLS &&
+                        hot != d->head_rip && t2_va_in_slices(hot, snaps, snap_cnt)) {
+                        int rem = max_body - bcnt;
+                        if (rem > T2_MAX_INLINE_INSNS)
+                            rem = T2_MAX_INLINE_INSNS;
+                        int clen = t2_decode_leaf_callee(hot, d->head_rip, snaps, snap_cnt,
+                                                         callees[inlined_calls], rem);
+                        if (clen > 0) {
+                            caller_inline_slot[ci] = inlined_calls;
+                            caller_ic_kind[ci] = T2_K_IC_CALL_INLINE;
+                            callee_len[inlined_calls] = clen;
+                            bcnt += clen;
+                            inlined_calls++;
+                            ic_inlined++;
+                            did_inl = true;
+                        }
+                    }
+                    if (!did_inl) {
+                        caller_ic_kind[ci] = T2_K_IC_CALL_DIRECT;
+                        ic_direct++;
+                    }
+                } else {
+                    caller_ic_kind[ci] = T2_K_IC_JMPI;
+                    ic_direct++;
+                }
+            } else if (ik >= 0 && d->ic_defer_cnt < 10) {
+                tr_t2_clear_snapshot();
+                tr_t2_mode = false;
+                return T2_RES_DEFER_IC;
             }
         }
     }
@@ -1282,10 +1469,11 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         b_fall[pos] = -3;
         b_ext_tgt[pos] = 0;
         b_ext_fall[pos] = 0;
+        b_ic_target[pos] = caller_ic_tgt[ci];
 
         int islot = caller_inline_slot[ci];
         if (islot >= 0) {
-            b_kind[pos] = T2_K_INLINE_CALL;
+            b_kind[pos] = (caller_ic_kind[ci] == T2_K_IC_CALL_INLINE) ? T2_K_IC_CALL_INLINE : T2_K_INLINE_CALL;
             b_fall[pos] = pos + 1;
             int ret_next_idx = -1;
             u64 ret_next_rip = raw[ci].next;
@@ -1304,6 +1492,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 b_fall[cpos] = -3;
                 b_ext_tgt[cpos] = 0;
                 b_ext_fall[cpos] = 0;
+                b_ic_target[cpos] = 0;
                 if (cal[k].op == OP_RET) {
                     b_kind[cpos] = T2_K_INLINE_RET;
                     b_fall[cpos] = ret_next_idx;
@@ -1335,11 +1524,42 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             continue;
         }
 
+        if (caller_ic_kind[ci] == T2_K_IC_CALL_DIRECT) {
+            b_kind[pos] = T2_K_IC_CALL_DIRECT;
+            int fi = t2_find_rip(raw, rcnt, raw[ci].next);
+            if (fi == 0 && !is_acyclic) {
+                b_fall[pos] = -2;
+            } else if (fi >= 0) {
+                b_fall[pos] = caller_pos[fi];
+            } else {
+                b_fall[pos] = -1;
+                b_ext_fall[pos] = raw[ci].next;
+            }
+            continue;
+        }
+
+        if (caller_ic_kind[ci] == T2_K_IC_JMPI) {
+            b_kind[pos] = T2_K_IC_JMPI;
+            u64 hot = caller_ic_tgt[ci];
+            if (!is_acyclic && hot == d->head_rip) {
+                b_tgt[pos] = -2;
+            } else {
+                int ti = t2_find_rip(raw, rcnt, hot);
+                if (ti >= 0) {
+                    b_tgt[pos] = caller_pos[ti];
+                } else {
+                    b_tgt[pos] = -1;
+                    b_ext_tgt[pos] = hot;
+                }
+            }
+            continue;
+        }
+
         if (t2_is_call_or_ret_op(raw[ci].op)) {
             if (is_acyclic || !t2_cold_exit_enabled() || pos == 0) {
                 tr_t2_clear_snapshot();
                 tr_t2_mode = false;
-                return false;
+                return T2_RES_REJECT;
             }
             b_kind[pos] = T2_K_COLD_EXIT;
             b_tgt[pos] = -1;
@@ -1395,7 +1615,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         if (!back_reached) {
             tr_t2_clear_snapshot();
             tr_t2_mode = false;
-            return false;
+            return T2_RES_REJECT;
         }
     }
 
@@ -1440,11 +1660,12 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
     }
     if (x87_cnt > 0) {
-        if (is_acyclic || has_inner || inlined_calls > 0 || tr_precise_flags || !tr_x87_fold_enabled() ||
+        if (is_acyclic || has_inner || inlined_calls > 0 || ic_inlined > 0 || ic_direct > 0 ||
+            tr_precise_flags || !tr_x87_fold_enabled() ||
             (!d->x87_resident && !t2_x87_res_enabled())) {
             tr_t2_clear_snapshot();
             tr_t2_mode = false;
-            return false;
+            return T2_RES_REJECT;
         }
         u8 cold_mask[T2_MAX_BODY_INSNS];
         for (int i = 0; i < bcnt; i++)
@@ -1452,7 +1673,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         if (!tr_t2_x87_region_balanced(body, b_tgt, b_fall, cold_mask, bcnt)) {
             tr_t2_clear_snapshot();
             tr_t2_mode = false;
-            return false;
+            return T2_RES_REJECT;
         }
         if (t2_x87_res_enabled()) {
             t2_x87_analyze_loop(body, b_kind, b_tgt, b_fall, bcnt,
@@ -1496,6 +1717,27 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
         if (b_kind[i] == T2_K_INLINE_RET) {
             est_words += 2;
+            continue;
+        }
+        if (b_kind[i] == T2_K_IC_CALL_INLINE) {
+            has_memop = true;
+            all_preserve_ad = false;
+            est_words += 14;
+            continue;
+        }
+        if (b_kind[i] == T2_K_IC_CALL_DIRECT) {
+            has_memop = true;
+            all_ymm_safe = false;
+            all_v26_free = false;
+            all_preserve_ad = false;
+            est_words += 18;
+            continue;
+        }
+        if (b_kind[i] == T2_K_IC_JMPI) {
+            if (body[i].memop) has_memop = true;
+            all_preserve_ad = false;
+            if (b_tgt[i] == -2) backedge_cnt++;
+            est_words += 10;
             continue;
         }
         const Insn *in = &body[i];
@@ -1673,7 +1915,8 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                         (latch->op == OP_JRCXZ && latch->sub == 2 && !latch->addr16));
     int copies = 1;
     if (clean_latch && !has_inner) {
-        if (!t2_no_unroll4 && (bcnt <= 10 || (x87_cnt > 0 && bcnt <= 24)) &&
+        if (!t2_no_unroll4 && ic_inlined == 0 && ic_direct == 0 &&
+            (bcnt <= 10 || (x87_cnt > 0 && bcnt <= 24)) &&
             est_words * 4 <= 2048 && bcnt * 4 <= T2_MAX_UNROLL_INSNS)
             copies = 4;
         else if (bcnt <= 144 && est_words * 2 <= 2400 && bcnt * 2 <= T2_MAX_UNROLL_INSNS)
@@ -1688,6 +1931,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     int u_fall[T2_MAX_UNROLL_INSNS];     // >=0 internal idx, -2 backedge to 0, -1 external, -3 none
     u64 u_ext_tgt[T2_MAX_UNROLL_INSNS];
     u64 u_ext_fall[T2_MAX_UNROLL_INSNS];
+    u64 u_ic_target[T2_MAX_UNROLL_INSNS];
     bool u_is_target[T2_MAX_UNROLL_INSNS];
     bool u_iter0_jrcxz_inv[T2_MAX_UNROLL_INSNS];
     bool u_skip_nop[T2_MAX_UNROLL_INSNS];
@@ -1698,6 +1942,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     memset(u_iter0_jrcxz_inv, 0, (size_t)ucnt * sizeof(bool));
     memset(u_skip_nop, 0, (size_t)ucnt * sizeof(bool));
     memset(u_in_callee, 0, (size_t)ucnt * sizeof(bool));
+    memset(u_ic_target, 0, (size_t)ucnt * sizeof(u64));
 
     for (int c = 0; c < copies; c++) {
         int base = c * bcnt;
@@ -1706,6 +1951,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             ulist[idx] = body[j];
             u_kind[idx] = b_kind[j];
             u_in_callee[idx] = b_in_callee[j];
+            u_ic_target[idx] = b_ic_target[j];
             Insn *in = &ulist[idx];
             u_tgt[idx] = -3;
             u_fall[idx] = -3;
@@ -1759,12 +2005,12 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
     }
 
-    // ---- Pass 3: Cross-Backedge Fixed-Point Flag Liveness (with same-page exit peek) ----
+    // ---- Pass 3: Cross-Backedge Fixed-Point Flag Liveness (with multi-page exit peek) ----
     u8 ext_tgt_live[T2_MAX_UNROLL_INSNS];
     u8 ext_fall_live[T2_MAX_UNROLL_INSNS];
     for (int i = 0; i < ucnt; i++) {
-        ext_tgt_live[i] = u_tgt[i] == -1 ? t2_peek_exit_flags(u_ext_tgt[i], win_lo, win_hi) : F_ARITH;
-        ext_fall_live[i] = u_fall[i] == -1 ? t2_peek_exit_flags(u_ext_fall[i], win_lo, win_hi) : F_ARITH;
+        ext_tgt_live[i] = u_tgt[i] == -1 ? t2_peek_exit_flags(u_ext_tgt[i], snaps, snap_cnt) : F_ARITH;
+        ext_fall_live[i] = u_fall[i] == -1 ? t2_peek_exit_flags(u_ext_fall[i], snaps, snap_cnt) : F_ARITH;
     }
     tr_t2_clear_snapshot();
 
@@ -1782,9 +2028,13 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             if (u_skip_nop[i]) {
                 out = live_before[u_fall[i]];
                 lb = out;
-            } else if (u_kind[i] == T2_K_COLD_EXIT) {
+            } else if (u_kind[i] == T2_K_COLD_EXIT || u_kind[i] == T2_K_IC_CALL_DIRECT || u_kind[i] == T2_K_IC_JMPI) {
                 out = F_ARITH;
                 lb = F_ARITH;
+            } else if (u_kind[i] == T2_K_IC_CALL_INLINE) {
+                int f = u_fall[i];
+                out = f == -2 ? live_before[0] : (f >= 0 ? live_before[f] : ext_fall_live[i]);
+                lb = F_ARITH; // miss path bails to Tier-1 at in->rip
             } else if (u_kind[i] == T2_K_INLINE_CALL || u_kind[i] == T2_K_INLINE_RET) {
                 int f = u_fall[i];
                 out = f == -2 ? live_before[0] : (f >= 0 ? live_before[f] : ext_fall_live[i]);
@@ -1835,6 +2085,17 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         u16 gpr_written = 0;
         u16 gpr_used = 0;
         for (int i = 0; i < bcnt; i++) {
+            if (b_kind[i] == T2_K_IC_CALL_DIRECT) {
+                stk_loop_ok = false;
+                break;
+            }
+            if (b_kind[i] == T2_K_IC_CALL_INLINE || b_kind[i] == T2_K_IC_JMPI) {
+                if (!tr_compat)
+                    gpr_used |= t2_insn_used_gprs(&body[i]);
+                if (b_kind[i] == T2_K_IC_CALL_INLINE)
+                    gpr_written |= (u16)(1u << 4);
+                continue;
+            }
             if (b_kind[i] != T2_K_NORMAL)
                 continue;
             const Insn *in = &body[i];
@@ -2100,14 +2361,15 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 int pg_cnt = 0, ig_cnt = 0;
                 bool alias_ok = true;
                 for (int i = 0; i < bcnt && alias_ok; i++) {
-                    if (b_kind[i] != T2_K_NORMAL)
+                    if (b_kind[i] != T2_K_NORMAL && b_kind[i] != T2_K_IC_CALL_INLINE && b_kind[i] != T2_K_IC_JMPI)
                         continue;
                     const Insn *in = &body[i];
                     if (!in->memop || in->op == OP_PREFETCH || in->op == OP_CLFLUSH)
                         continue;
-                    if (!has_dirty_stk && !t2_insn_stores_mem(in))
+                    bool is_ic_load = (b_kind[i] == T2_K_IC_CALL_INLINE || b_kind[i] == T2_K_IC_JMPI);
+                    if (!has_dirty_stk && (is_ic_load || !t2_insn_stores_mem(in)))
                         continue;
-                    if (!(b_in_callee[i] && cand_base == 4) && t2_match_stk_slot(in, cand_base, picked, npick) >= 0)
+                    if (!is_ic_load && !(b_in_callee[i] && cand_base == 4) && t2_match_stk_slot(in, cand_base, picked, npick) >= 0)
                         continue;
                     i64 chk_disp = (b_in_callee[i] && !in->no_base && in->base == 4)
                                        ? (in->disp - call_stk_adj)
@@ -2246,18 +2508,18 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         bool acyclic_win = (res_ymm_cnt > 0 && res_ymm_acc >= 2 * res_ymm_cnt + 4);
         if (!acyclic_win) {
             tr_t2_mode = false;
-            return false;
+            return T2_RES_REJECT;
         }
     } else {
         // For large non-unrolled loops (bcnt > 64, copies == 1), require >=2 saved flag writes or substantive
-        // YMM/stack/LICM/inline wins (promotes deflate/CRC32/LZMA loops while skipping GB7's 1-flag calibration chain).
+        // YMM/stack/LICM/inline/IC/multi-page wins.
         bool flag_elim_saved = false;
         if (copies <= 1 && bcnt <= T2_MAX_BODY_INSNS) {
             int flag_elim_cnt = 0;
             u8 t1_live = F_ARITH;
             for (int i = bcnt - 1; i >= 0; i--) {
                 if (b_kind[i] != T2_K_NORMAL) {
-                    if (b_kind[i] == T2_K_COLD_EXIT)
+                    if (b_kind[i] == T2_K_COLD_EXIT || b_kind[i] == T2_K_IC_CALL_DIRECT || b_kind[i] == T2_K_IC_JMPI)
                         t1_live = F_ARITH;
                     continue;
                 }
@@ -2278,9 +2540,10 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
         bool x87_win = x87_plan.active || (x87_cnt > 0 && d->x87_resident && tr_x87_fold_enabled());
         if (copies <= 1 && res_ymm_cnt == 0 && ro_pin_cnt == 0 && stk_cnt == 0 &&
-            licm_ad_page == ~0ULL && !dirty_ymm_boost && !flag_elim_saved && inlined_calls == 0 && !x87_win && !has_inner) {
+            licm_ad_page == ~0ULL && !dirty_ymm_boost && !flag_elim_saved && inlined_calls == 0 &&
+            ic_inlined == 0 && ic_direct == 0 && snap_cnt <= 1 && !x87_win && !has_inner) {
             tr_t2_mode = false;
-            return false;
+            return T2_RES_REJECT;
         }
     }
 
@@ -2296,9 +2559,9 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     int pend_cnt = 0;
     T2Fwd fwd[T2_MAX_FWD];
     int fwd_cnt = 0;
-    u32 *pre_bail_sites[8];
+    u32 *pre_bail_sites[16];
     int pre_bail_cnt = 0;
-    u32 *body_bail_sites[8];
+    u32 *body_bail_sites[16];
     int body_bail_cnt = 0;
     u32 bail_sites[T2_MAX_BAIL];
     u32 bail_cnt = 0;
@@ -2312,11 +2575,12 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     for (int i = 0; i < bcnt; i++) {
         if (body[i].rip >= pcm_base_rip && (body[i].rip - pcm_base_rip) > 65000ULL) {
             tr_t2_mode = false;
-            return false;
+            return T2_RES_REJECT;
         }
     }
 
-    bool allow_t2_aot = (d->frame1 == ~0ULL && pcm_base_rip == d->head_rip);
+    bool allow_t2_aot = (ic_inlined == 0 && ic_direct == 0 && d->rp.ic_cnt == 0 &&
+                         (d->head_rip - pcm_base_rip) <= 65000ULL);
     tr_cc = local_buf;
     if (tr_aot_active && allow_t2_aot) {
         tr_aot_block_start = local_buf;
@@ -2860,6 +3124,89 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     E(0xF81F8C80u | (u32)S0); // str x16, [x4, #-8]!
                 tr_zext8 &= (u16)~(1u << 4);
                 tr_zext16 &= (u16)~(1u << 4);
+                tr_const_gpr_mask &= (u16)~(1u << 4);
+            } else if (kind == T2_K_IC_CALL_INLINE) {
+                // Monomorphic IC guard -> inline hot leaf callee (zero-flag guard, exact miss bail to in->rip).
+                if (in->rm_reg) {
+                    if (in->sz < 4) ubfx(0, S0, in->rm, 0, in->sz * 8);
+                    else mov_reg(!tr_compat, S0, in->rm);
+                } else {
+                    ldst(1, in->sz, S0, addr_prepare(in, in->sz));
+                }
+                tr_emit_movimm_gva(S1, u_ic_target[i], tr_compat);
+                logic_reg(1, 2, 0, S1, S1, S0); // eor x17, x17, x16 (preserves NZCV!)
+                u32 *ic_miss = tr_cc;
+                cbz(1, 1, S1, 0);               // cbnz x17, L_ic_miss
+                if (in->rip == d->head_rip && body_bail_cnt < 16)
+                    body_bail_sites[body_bail_cnt++] = ic_miss;
+                else
+                    t2_add_pend_ex(pend, &pend_cnt, ic_miss, in->rip, 0, has_t2_dirty, true, 0, 0);
+                tr_emit_movimm_gva(S0, in->next, tr_compat);
+                if (tr_compat)
+                    E(0xB8000C00u | ((u32)-4 & 0x1ffu) << 12 | 4u << 5 | (u32)S0);
+                else
+                    E(0xF81F8C80u | (u32)S0);
+                tr_zext8 &= (u16)~(1u << 4);
+                tr_zext16 &= (u16)~(1u << 4);
+                tr_const_gpr_mask &= (u16)~(1u << 4);
+            } else if (kind == T2_K_IC_CALL_DIRECT) {
+                // Monomorphic IC guard -> direct-linked BL SVC_CALL hot_rip (non-leaf virtual call devirtualization).
+                if (in->rm_reg) {
+                    if (in->sz < 4) ubfx(0, S0, in->rm, 0, in->sz * 8);
+                    else mov_reg(!tr_compat, S0, in->rm);
+                } else {
+                    ldst(1, in->sz, S0, addr_prepare(in, in->sz));
+                }
+                tr_emit_movimm_gva(S1, u_ic_target[i], tr_compat);
+                logic_reg(1, 2, 0, S1, S1, S0);
+                u32 *ic_miss = tr_cc;
+                cbz(1, 1, S1, 0);
+                if (in->rip == d->head_rip && body_bail_cnt < 16)
+                    body_bail_sites[body_bail_cnt++] = ic_miss;
+                else
+                    t2_add_pend_ex(pend, &pend_cnt, ic_miss, in->rip, 0, has_t2_dirty, true, 0, 0);
+                tr_emit_movimm_gva(S0, in->next, tr_compat);
+                if (tr_compat)
+                    E(0xB8000C00u | ((u32)-4 & 0x1ffu) << 12 | 4u << 5 | (u32)S0);
+                else
+                    E(0xF81F8C80u | (u32)S0);
+                adr_words(S1, 3);
+                E(0xA9800000u | ((u32)-2 & 0x7fu) << 15 | (u32)S1 << 10 | (u32)RS << 5 | (u32)S0);
+                t2_add_call_pend(pend, &pend_cnt, tr_cc, u_ic_target[i]);
+                bl_rel(0);
+                tr_ad_page = ~0ULL;
+                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                ext_ymm_cache_reset();
+                sse_mmx_cache_reset();
+            } else if (kind == T2_K_IC_JMPI) {
+                // Monomorphic IC guard -> direct branch/fallthrough for jump-table / virtual tail OP_JMPI.
+                if (in->rm_reg) {
+                    if (in->sz < 4) ubfx(0, S0, in->rm, 0, in->sz * 8);
+                    else mov_reg(!tr_compat, S0, in->rm);
+                } else {
+                    ldst(1, in->sz, S0, addr_prepare(in, in->sz));
+                }
+                tr_emit_movimm_gva(S1, u_ic_target[i], tr_compat);
+                logic_reg(1, 2, 0, S1, S1, S0);
+                u32 *ic_miss = tr_cc;
+                cbz(1, 1, S1, 0);
+                if (in->rip == d->head_rip && body_bail_cnt < 16)
+                    body_bail_sites[body_bail_cnt++] = ic_miss;
+                else
+                    t2_add_pend_ex(pend, &pend_cnt, ic_miss, in->rip, 0, has_t2_dirty, true, 0, 0);
+                int t = u_tgt[i];
+                if (t == i + 1) {
+                    // Fall straight through into hot switch case (0 extra instructions!).
+                } else if (t == -2) {
+                    b_rel((int)(loop_hdr_arm - tr_cc));
+                } else if (t >= 0) {
+                    if (fwd_cnt < T2_MAX_FWD)
+                        fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 1};
+                    b_rel(0);
+                } else {
+                    t2_add_pend_ex(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 1, has_t2_dirty, true, 0, 0);
+                    b_rel(0);
+                }
             } else if (kind == T2_K_INLINE_RET) {
                 // Pop return address (plus any __stdcall ret imm16) and continue directly to call_in->next.
                 u32 pop_bytes = (u32)(tr_compat ? 4 : 8) + (u32)in->imm;
@@ -3097,7 +3444,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         sse_mmx_cache_reset();
         ext_sha1_reset();
         tr_t2_mode = false;
-        return false;
+        return T2_RES_REJECT;
     }
 
     ext_sha1_rev_flush_all();
@@ -3153,7 +3500,11 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             break;
         }
         u32 *stub = tr_cc;
-        if (pend[k].dirty_cnt > 0 || has_t2_dirty) {
+        if (pend[k].kind == SVC_CALL) {
+            svc(SVC_CALL);
+            t2_stub_lit(pend[k].target);
+            t2_fix(pend[k].site, 1, stub);
+        } else if (pend[k].dirty_cnt > 0 || has_t2_dirty) {
             if (pend[k].dirty_cnt > 0)
                 ext_ymm_emit_flush_list(pend[k].dirty_cnt, pend[k].dirty_vreg, pend[k].dirty_xreg);
             if (res_ymm_wr_mask)
@@ -3284,21 +3635,20 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
 
     if (overflow || code_words == 0 || code_words >= T2_MAX_CODE_WORDS) {
         tr_aot_cap.active = false;
-        return false;
+        return T2_RES_REJECT;
     }
 
     __atomic_add_fetch(&t2_stat_compiled, 1, __ATOMIC_RELAXED);
-    bool ok = tr_t2_publish_ex(d->t1_idx, d->part, d->p0_slot, d->epoch, d->head_rip, pcm_base_rip,
-                               d->key, d->cpl, d->compat, d->patch_word, d->frame0, d->frame1, d->frame1_prev,
-                               d->min_off, d->span_bytes, snap,
-                               d->cal_va, d->cal_len, d->cal_len ? cal_snap : NULL,
+    bool ok = tr_t2_publish_mp(d->t1_idx, d->part, d->p0_slot, d->epoch, d->head_rip, pcm_base_rip,
+                               d->key, d->cpl, d->compat, d->patch_word,
+                               snaps, snap_cnt, snap_ptrs,
                                local_buf, code_words, local_pcm, pcm_cnt,
-                               &tmeta, bail_sites, bail_cnt);
+                               &tmeta, bail_sites, bail_cnt, NULL, 0);
     if (ok) {
         if (allow_t2_aot && tr_aot_active && tr_aot_cap.active && !tr_aot_cap.ineligible) {
-            tr_aot_record_t2(d->frame0, d->head_rip, d->cpl, d->compat,
-                             local_buf, code_words, local_pcm, pcm_cnt,
-                             &tmeta, bail_sites, bail_cnt, &tr_aot_cap);
+            tr_aot_record_t2_mp(&d->rp, d->head_rip, pcm_base_rip, d->cpl, d->compat,
+                                local_buf, code_words, local_pcm, pcm_cnt,
+                                &tmeta, bail_sites, bail_cnt, &tr_aot_cap);
         }
         tr_aot_cap.active = false;
         __atomic_add_fetch(&t2_stat_promoted, 1, __ATOMIC_RELAXED);
@@ -3315,19 +3665,22 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         if (licm_ad_page != ~0ULL) __atomic_add_fetch(&t2_stat_licm_ad_loops, 1, __ATOMIC_RELAXED);
         if (x87_cnt > 0) __atomic_add_fetch(&t2_stat_x87_loops, 1, __ATOMIC_RELAXED);
         if (x87_plan.active) __atomic_add_fetch(&t2_stat_x87_res_loops, 1, __ATOMIC_RELAXED);
+        if (snap_cnt > 1) __atomic_add_fetch(&t2_stat_multipage, 1, __ATOMIC_RELAXED);
+        if (ic_inlined > 0) __atomic_add_fetch(&t2_stat_ic_inline, (u64)ic_inlined, __ATOMIC_RELAXED);
+        if (ic_direct > 0) __atomic_add_fetch(&t2_stat_ic_direct, (u64)ic_direct, __ATOMIC_RELAXED);
         if (t2_log_enabled) {
-            fprintf(stderr, "[hvdbt-t2] promoted rip=%llx part=%u slot=%u acyclic=%d inline=%d cold=%d body=%d unroll=%d res_ymm=%d(pool=%d,borrow=%d,wr=%x) x87_res=%d(used=%x,wr=%x,borrow=%d) stk=%d(wr=%x,pg=%d,ig=%d) licm_ad=%d words=%u\n",
-                    (unsigned long long)d->head_rip, d->part, d->p0_slot, is_acyclic ? 1 : 0,
-                    inlined_calls, cold_exits, bcnt, copies,
+            fprintf(stderr, "[hvdbt-t2] promoted rip=%llx part=%u slot=%u pages=%d acyclic=%d inline=%d ic_inl=%d ic_dir=%d cold=%d body=%d unroll=%d res_ymm=%d(pool=%d,borrow=%d,wr=%x) x87_res=%d(used=%x,wr=%x,borrow=%d) stk=%d(wr=%x,pg=%d,ig=%d) licm_ad=%d words=%u\n",
+                    (unsigned long long)d->head_rip, d->part, d->p0_slot, snap_cnt, is_acyclic ? 1 : 0,
+                    inlined_calls, ic_inlined, ic_direct, cold_exits, bcnt, copies,
                     res_ymm_cnt, 4 + extra_cnt, borrow_cnt, res_ymm_wr_mask,
                     x87_plan.active ? 1 : 0, x87_plan.used_mask, x87_plan.wr_mask, x87_plan.borrow_cnt,
                     stk_cnt, stk_dirty_mask,
                     pre_guard_cnt, iter_guard_cnt, licm_ad_page != ~0ULL ? 1 : 0, code_words);
         }
-    } else {
-        tr_aot_cap.active = false;
+        return T2_RES_PROMOTED;
     }
-    return ok;
+    tr_aot_cap.active = false;
+    return T2_RES_REJECT;
 }
 
 static T2LoopDesc *t2_find_by_word_locked(u32 word) {
@@ -3360,31 +3713,81 @@ static T2LoopDesc *t2_find_by_word_locked(u32 word) {
     return (word >= ld->entry_word && word < ld->entry_word + ld->arm_words) ? ld : NULL;
 }
 
+static void *t2_worker_main(void *arg);
+
+static void t2_ensure_worker_started(void) {
+    pthread_mutex_lock(&t2_meta_lock);
+    bool start = t2_is_enabled && !t2_thread_started;
+    if (start) {
+        t2_thread_stop = false;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 1024 * 1024);
+        if (pthread_create(&t2_thread, &attr, t2_worker_main, NULL) == 0) {
+            pthread_detach(t2_thread);
+            t2_thread_started = true;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    if (t2_worker_sleeping) {
+        t2_wake_gen++;
+        pthread_cond_signal(&t2_wake_cond);
+    }
+    pthread_mutex_unlock(&t2_meta_lock);
+}
+
+static void t2_recount_pending_ic_locked(void) {
+    u32 cnt = 0;
+    for (u32 b = 0; b < T2_BUCKETS; b++) {
+        T2LoopDesc *arr = t2_buckets[b];
+        u32 n = t2_bucket_cnt[b];
+        if (!arr)
+            continue;
+        for (u32 i = 0; i < n; i++) {
+            if (arr[i].state == T2_IDLE && arr[i].has_pending_ic)
+                cnt++;
+        }
+    }
+    __atomic_store_n(&t2_pending_ic_cnt, cnt, __ATOMIC_RELEASE);
+}
+
 static void *t2_worker_main(void *arg) {
     (void)arg;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     const u32 base_us = t2_old_promo ? T2_OLD_POLL_US : T2_POLL_US;
     const u32 max_us = 1000000U;
     u32 poll_us = base_us;
-    const u64 win_ms = t2_old_promo ? T2_OLD_WINDOW_MS : T2_WINDOW_MS;
     const int batch_max = t2_old_promo ? 4 : 8;
+    u32 last_wake_gen = 0;
 
     while (!__atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE)) {
         struct timespec ts = {
             (time_t)(poll_us / 1000000U),
             (long)((poll_us % 1000000U) * 1000U)
         };
-        nanosleep(&ts, NULL);
+        if (poll_us >= 20000U) {
+            pthread_mutex_lock(&t2_meta_lock);
+            if (t2_wake_gen == last_wake_gen && !__atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE)) {
+                t2_worker_sleeping = true;
+                pthread_cond_timedwait_relative_np(&t2_wake_cond, &t2_meta_lock, &ts);
+                t2_worker_sleeping = false;
+            }
+            if (t2_wake_gen != last_wake_gen) {
+                last_wake_gen = t2_wake_gen;
+                poll_us = base_us;
+            }
+            pthread_mutex_unlock(&t2_meta_lock);
+        } else {
+            nanosleep(&ts, NULL);
+        }
         if (!t2_ctx || !t2_is_enabled) {
-            poll_us = poll_us < 120000U ? poll_us * 2U : (poll_us < 250000U ? 250000U : (poll_us < 500000U ? 500000U : max_us));
+            poll_us = poll_us < 160000U ? poll_us * 2U : (poll_us < 500000U ? poll_us * 2U : max_us);
             continue;
         }
         u32 vc = __atomic_load_n(&t2_ctx->vcpu_count, __ATOMIC_RELAXED);
         if (vc == 0) vc = 1;
         if (vc > MAX_VCPUS) vc = MAX_VCPUS;
 
-        // Lockless pre-scan: avoid taking t2_meta_lock and exponentially back off (15->30->60->120->250->500->1000ms)
-        // when 0 PC samples arrived across all vCPUs; reset instantaneously to 15ms on any sample.
         bool any_samples = false;
         for (u32 vi = 0; vi < vc; vi++) {
             const EngineCtx *vc_ctx = (const EngineCtx *)((const u8 *)t2_ctx + (u64)vi * CTX_SLOT);
@@ -3394,13 +3797,14 @@ static void *t2_worker_main(void *arg) {
                 break;
             }
         }
-        if (!any_samples) {
-            if (poll_us < 120000U)
+        bool has_pic = __atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) != 0;
+        if (!any_samples && !has_pic) {
+            if (poll_us < 160000U)
                 poll_us *= 2U;
-            else if (poll_us < 250000U)
-                poll_us = 250000U;
-            else if (poll_us < 500000U)
-                poll_us = 500000U;
+            else if (poll_us < 320000U)
+                poll_us = 320000U;
+            else if (poll_us < 640000U)
+                poll_us = 640000U;
             else
                 poll_us = max_us;
             continue;
@@ -3408,55 +3812,105 @@ static void *t2_worker_main(void *arg) {
         poll_us = base_us;
 
         u64 now = t2_now_ms();
+        u64 win_ms = t2_old_promo ? T2_OLD_WINDOW_MS : t2_steady_win_ms;
+        u64 fast_ms = t2_fast_win_ms;
+        bool fast_burst_ok = !t2_old_promo && !t2_thresh_overridden && (fast_ms <= 500ULL);
         T2LoopDesc batch[16];
         int batch_n = 0;
 
         pthread_mutex_lock(&t2_meta_lock);
-        for (u32 vi = 0; vi < vc; vi++) {
-            const EngineCtx *vc_ctx = (const EngineCtx *)((const u8 *)t2_ctx + (u64)vi * CTX_SLOT);
-            u32 head = __atomic_load_n(&vc_ctx->t2_sample_head, __ATOMIC_ACQUIRE);
-            u32 tail = t2_sample_tail[vi];
-            if (head == tail)
-                continue;
-            if (head - tail > T2_SAMPLE_RING)
-                tail = head - T2_SAMPLE_RING;
-            while (tail != head) {
-                u64 pc = vc_ctx->t2_sample_ring[tail & (T2_SAMPLE_RING - 1U)];
-                tail++;
-                t2_stat_samples++;
-                if (pc < PRIV_VA + OFF_CC || pc >= PRIV_VA + OFF_CC2 + CC_SIZE)
+        if (any_samples) {
+            for (u32 vi = 0; vi < vc; vi++) {
+                const EngineCtx *vc_ctx = (const EngineCtx *)((const u8 *)t2_ctx + (u64)vi * CTX_SLOT);
+                u32 head = __atomic_load_n(&vc_ctx->t2_sample_head, __ATOMIC_ACQUIRE);
+                u32 tail = t2_sample_tail[vi];
+                if (head == tail)
                     continue;
-                u32 word = (u32)((pc - (PRIV_VA + OFF_CC)) >> 2);
-                // Ignore samples already inside CC_T2.
-                if ((word >= CC_T2_WORD0 && word < CC_T2_WORD0 + CC_T2_WORDS) ||
-                    (word >= CC_T2_WORD1 && word < CC_T2_WORD1 + CC_T2_WORDS))
-                    continue;
-                T2LoopDesc *ld = t2_find_by_word_locked(word);
-                if (!ld || ld->state != T2_IDLE)
-                    continue;
-                if (now - ld->win_start_ms > win_ms) {
-                    ld->win_start_ms = now;
-                    // Smooth half-life decay prevents low-frequency IRQ sampling from wiping warm loops back to 1.
-                    ld->hits = t2_old_promo ? 1U : ((ld->hits >> 1) + 1U);
-                } else {
-                    ld->hits++;
+                if (head - tail > T2_SAMPLE_RING)
+                    tail = head - T2_SAMPLE_RING;
+                while (tail != head) {
+                    u64 pc = vc_ctx->t2_sample_ring[tail & (T2_SAMPLE_RING - 1U)];
+                    tail++;
+                    t2_stat_samples++;
+                    if (pc < PRIV_VA + OFF_CC || pc >= PRIV_VA + OFF_CC2 + CC_SIZE)
+                        continue;
+                    u32 word = (u32)((pc - (PRIV_VA + OFF_CC)) >> 2);
+                    if ((word >= CC_T2_WORD0 && word < CC_T2_WORD0 + CC_T2_WORDS) ||
+                        (word >= CC_T2_WORD1 && word < CC_T2_WORD1 + CC_T2_WORDS))
+                        continue;
+                    T2LoopDesc *ld = t2_find_by_word_locked(word);
+                    if (!ld || ld->state != T2_IDLE)
+                        continue;
+                    if (ld->hits == 0 || now - ld->win_start_ms > win_ms) {
+                        ld->win_start_ms = now;
+                        ld->first_hit_ms = now;
+                        ld->hits = (ld->hits == 0 || t2_old_promo) ? 1U : ((ld->hits >> 1) + 1U);
+                    } else {
+                        ld->hits++;
+                    }
+                    bool hot_now = (ld->hits >= t2_hit_thresh) ||
+                                   (fast_burst_ok && ld->hits >= 2U && (now - ld->first_hit_ms) <= fast_ms);
+                    if (hot_now && ld->attempts < 2 && batch_n < batch_max) {
+                        ld->state = T2_COMPILING;
+                        ld->attempts++;
+                        batch[batch_n++] = *ld;
+                    }
                 }
-                if (ld->hits >= t2_hit_thresh && ld->attempts < 2 && batch_n < batch_max) {
-                    ld->state = T2_COMPILING;
-                    ld->attempts++;
-                    batch[batch_n++] = *ld;
+                __atomic_store_n(&t2_sample_tail[vi], tail, __ATOMIC_RELAXED);
+            }
+        }
+        if (has_pic && batch_n < batch_max) {
+            u32 still_pending = 0;
+            for (u32 b = 0; b < T2_BUCKETS; b++) {
+                T2LoopDesc *arr = t2_buckets[b];
+                u32 cnt = t2_bucket_cnt[b];
+                if (!arr)
+                    continue;
+                for (u32 i = 0; i < cnt; i++) {
+                    T2LoopDesc *ld = &arr[i];
+                    if (ld->state != T2_IDLE || !ld->has_pending_ic)
+                        continue;
+                    bool ready = false;
+                    for (u8 k = 0; k < ld->rp.ic_cnt && k < T2_MAX_IC_SITES; k++) {
+                        if (tr_t2_ic_lookup_target(ld->key, ld->rp.ic[k].site_rip, ld->rp.ic[k].pic_slot) != 0ULL) {
+                            ready = true;
+                            break;
+                        }
+                    }
+                    if (ready && batch_n < batch_max) {
+                        ld->state = T2_COMPILING;
+                        ld->attempts++;
+                        batch[batch_n++] = *ld;
+                    } else if (now - ld->ic_wait_start_ms > 500ULL) {
+                        ld->has_pending_ic = false; // expire cold IC wait cleanly so idle sleep resumes
+                    } else {
+                        still_pending++;
+                    }
                 }
             }
-            __atomic_store_n(&t2_sample_tail[vi], tail, __ATOMIC_RELAXED);
+            __atomic_store_n(&t2_pending_ic_cnt, still_pending, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&t2_meta_lock);
 
         for (int i = 0; i < batch_n; i++) {
-            bool ok = t2_compile_and_publish(&batch[i]);
+            int res = t2_compile_and_publish(&batch[i]);
             pthread_mutex_lock(&t2_meta_lock);
             T2LoopDesc *ld = t2_t1_map_find(batch[i].t1_idx);
-            if (ld && ld->epoch == batch[i].epoch && ld->state == T2_COMPILING)
-                ld->state = ok ? T2_PROMOTED : T2_REJECTED;
+            if (ld && ld->epoch == batch[i].epoch && ld->state == T2_COMPILING) {
+                if (res == T2_RES_DEFER_IC) {
+                    ld->state = T2_IDLE;
+                    if (ld->attempts > 0) ld->attempts--;
+                    ld->ic_defer_cnt++;
+                    if (!ld->has_pending_ic) {
+                        ld->has_pending_ic = true;
+                        ld->ic_wait_start_ms = t2_now_ms();
+                    }
+                } else {
+                    ld->has_pending_ic = false;
+                    ld->state = (res == T2_RES_PROMOTED) ? T2_PROMOTED : T2_REJECTED;
+                }
+                t2_recount_pending_ic_locked();
+            }
             pthread_mutex_unlock(&t2_meta_lock);
         }
     }
@@ -3483,13 +3937,18 @@ static void t2_print_summary(void) {
     u64 p64 = __atomic_load_n(&t2_stat_pair64_fused, __ATOMIC_RELAXED);
     u64 x87l = __atomic_load_n(&t2_stat_x87_loops, __ATOMIC_RELAXED);
     u64 x87r = __atomic_load_n(&t2_stat_x87_res_loops, __ATOMIC_RELAXED);
-    fprintf(stderr, "[hvdbt-t2-summary] reg=%llu samples=%llu compiled=%llu promoted=%llu unroll2=%llu unroll4=%llu res_ymm=%llu wide_ymm=%llu large=%llu ro_ymm=%llu stk_promo=%llu licm_ad=%llu acyclic=%llu inline=%llu cold_exit=%llu pair64=%llu x87=%llu x87_res=%llu\n",
+    u64 mp   = __atomic_load_n(&t2_stat_multipage, __ATOMIC_RELAXED);
+    u64 ici  = __atomic_load_n(&t2_stat_ic_inline, __ATOMIC_RELAXED);
+    u64 icd  = __atomic_load_n(&t2_stat_ic_direct, __ATOMIC_RELAXED);
+    u64 aotd = __atomic_load_n(&t2_stat_aot_direct, __ATOMIC_RELAXED);
+    fprintf(stderr, "[hvdbt-t2-summary] reg=%llu samples=%llu compiled=%llu promoted=%llu unroll2=%llu unroll4=%llu res_ymm=%llu wide_ymm=%llu large=%llu ro_ymm=%llu stk_promo=%llu licm_ad=%llu acyclic=%llu inline=%llu cold_exit=%llu pair64=%llu x87=%llu x87_res=%llu multipage=%llu ic_inline=%llu ic_direct=%llu aot_direct=%llu\n",
             (unsigned long long)reg, (unsigned long long)smp, (unsigned long long)cmp,
             (unsigned long long)pro, (unsigned long long)unr, (unsigned long long)un4,
             (unsigned long long)res, (unsigned long long)wid, (unsigned long long)lrg,
             (unsigned long long)ro, (unsigned long long)stk, (unsigned long long)ad,
             (unsigned long long)acy, (unsigned long long)inl, (unsigned long long)cld,
-            (unsigned long long)p64, (unsigned long long)x87l, (unsigned long long)x87r);
+            (unsigned long long)p64, (unsigned long long)x87l, (unsigned long long)x87r,
+            (unsigned long long)mp, (unsigned long long)ici, (unsigned long long)icd, (unsigned long long)aotd);
 }
 
 void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
@@ -3497,6 +3956,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     const char *no_t2 = getenv("LC_HVDBT_NO_T2");
     const char *eager = getenv("LC_HVDBT_T2_EAGER");
     const char *thresh = getenv("LC_HVDBT_T2_THRESH");
+    const char *win_e = getenv("LC_HVDBT_T2_WINDOW_MS");
     const char *log_e = getenv("LC_HVDBT_T2_LOG");
     const char *stats_e = getenv("LC_HVDBT_T2_STATS");
     const char *no_mem_ymm = getenv("LC_HVDBT_T2_NO_MEM_YMM");
@@ -3511,6 +3971,9 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     const char *no_p64 = getenv("LC_HVDBT_T2_NO_PAIR64");
     const char *no_b64 = getenv("LC_HVDBT_T2_NO_BORROW64");
     const char *no_x87r = getenv("LC_HVDBT_T2_NO_X87_RES");
+    const char *no_mp = getenv("LC_HVDBT_T2_NO_MULTIPAGE");
+    const char *no_ic = getenv("LC_HVDBT_T2_NO_IC");
+    const char *no_aot_dir = getenv("LC_HVDBT_T2_NO_AOT_DIRECT");
 
     t2_is_enabled = !(no_t2 && !strcmp(no_t2, "1")) && !cfg->precise_flags && !cfg->all_flags_live && !cfg->profile_compile_inputs;
     t2_is_eager = (eager && !strcmp(eager, "1"));
@@ -3527,15 +3990,31 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_no_pair64 = (no_p64 && !strcmp(no_p64, "1"));
     t2_no_borrow64 = (no_b64 && !strcmp(no_b64, "1"));
     t2_no_x87_res = (no_x87r && !strcmp(no_x87r, "1"));
+    t2_no_multipage = (no_mp && !strcmp(no_mp, "1"));
+    t2_no_ic = (no_ic && !strcmp(no_ic, "1"));
+    t2_no_aot_direct = (no_aot_dir && !strcmp(no_aot_dir, "1"));
     if ((t2_log_enabled || (stats_e && !strcmp(stats_e, "1"))) && !t2_summary_registered) {
         atexit(t2_print_summary);
         t2_summary_registered = true;
     }
     t2_hit_thresh = t2_old_promo ? 4U : 3U;
+    t2_thresh_overridden = false;
     if (thresh && thresh[0]) {
         int v = atoi(thresh);
-        if (v >= 1 && v <= 1000)
+        if (v >= 1 && v <= 1000) {
             t2_hit_thresh = (u32)v;
+            t2_thresh_overridden = true;
+        }
+    }
+    t2_fast_win_ms = T2_FAST_WINDOW_MS;
+    t2_steady_win_ms = T2_WINDOW_MS;
+    if (win_e && win_e[0]) {
+        unsigned long long v = strtoull(win_e, NULL, 10);
+        if (v >= 50ULL && v <= 60000ULL) {
+            t2_fast_win_ms = (u64)v;
+            if ((u64)v > t2_steady_win_ms)
+                t2_steady_win_ms = (u64)v;
+        }
     }
 
     pthread_mutex_lock(&t2_meta_lock);
@@ -3543,6 +4022,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_ctx = ctx;
     t2_cc_base = cc_base_p;
     memset(t2_sample_tail, 0, sizeof t2_sample_tail);
+    __atomic_store_n(&t2_pending_ic_cnt, 0U, __ATOMIC_RELEASE);
     if (!t2_t1_map)
         t2_t1_map = calloc(T2_T1_HASH_SIZE, sizeof(T2T1Map));
     else
@@ -3557,27 +4037,17 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_stat_wide_ymm_loops = t2_stat_large_loops = 0;
     t2_stat_stk_promo_loops = t2_stat_licm_ad_loops = 0;
     t2_stat_acyclic = t2_stat_inlined_calls = t2_stat_cold_exits = t2_stat_pair64_fused = t2_stat_x87_loops = t2_stat_x87_res_loops = 0;
+    t2_stat_multipage = t2_stat_ic_inline = t2_stat_ic_direct = t2_stat_aot_direct = 0;
     pthread_mutex_unlock(&t2_meta_lock);
 
-    if (t2_is_enabled && !t2_is_eager && !t2_thread_started) {
-        t2_thread_stop = false;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 1024 * 1024);
-        if (pthread_create(&t2_thread, &attr, t2_worker_main, NULL) == 0) {
-            pthread_detach(t2_thread);
-            t2_thread_started = true;
-        }
-        pthread_attr_destroy(&attr);
-    }
+    if (t2_is_enabled && !t2_is_eager)
+        t2_ensure_worker_started();
 }
 
-void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
-                         u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
-                         u64 frame1, bool frame1_prev, u16 min_off, u16 span_bytes,
-                         u64 cal_va, u16 cal_len, u64 cal_frame,
+void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
+                         u32 patch_word, u64 entry_rip, u64 head_rip, const T2RegionPages *rp,
                          u32 key, u8 cpl, bool compat, u64 epoch) {
-    if (!t2_is_enabled || !t2_t1_map)
+    if (!t2_is_enabled || !t2_t1_map || !rp || rp->n_pages == 0 || rp->n_pages > T2_MAX_PAGES)
         return;
     u32 b = t2_bucket_of(part, p0_slot);
     pthread_mutex_lock(&t2_meta_lock);
@@ -3587,7 +4057,6 @@ void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
         u32 ins = cnt;
         bool dup = false;
         if (cnt > 0 && arr[cnt - 1].entry_word >= entry_word) {
-            // Parallel AOT hits can register unlocked out of entry_word order: insert sorted so no loop is dropped.
             u32 lo = 0, hi = cnt;
             while (lo < hi) {
                 u32 mid = lo + (hi - lo) / 2;
@@ -3615,15 +4084,8 @@ void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             ld->key = key;
             ld->entry_rip = entry_rip;
             ld->head_rip = head_rip;
-            ld->frame0 = frame0;
-            ld->frame1 = frame1;
-            ld->frame1_prev = frame1_prev;
-            ld->cal_va = cal_va;
-            ld->cal_len = cal_len;
-            ld->cal_frame = cal_frame;
+            ld->rp = *rp;
             ld->epoch = epoch;
-            ld->min_off = min_off;
-            ld->span_bytes = span_bytes;
             ld->cpl = cpl;
             ld->compat = compat;
             ld->legacy32 = tr_walk_is_legacy32();
@@ -3633,17 +4095,47 @@ void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             for (u32 k = ins; k <= cnt; k++)
                 t2_t1_map_insert(arr[k].t1_idx, b, k);
             t2_stat_registered++;
+            if (t2_worker_sleeping) {
+                t2_wake_gen++;
+                pthread_cond_signal(&t2_wake_cond);
+            }
         }
     }
     pthread_mutex_unlock(&t2_meta_lock);
 }
 
+void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
+                         u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
+                         u64 frame1, bool frame1_prev, u16 min_off, u16 span_bytes,
+                         u64 cal_va, u16 cal_len, u64 cal_frame,
+                         u32 key, u8 cpl, bool compat, u64 epoch) {
+    T2RegionPages rp;
+    memset(&rp, 0, sizeof rp);
+    u64 page = head_rip & ~0xfffULL;
+    u32 avail0 = 4096U - (u32)min_off;
+    u32 len0 = (u32)span_bytes <= avail0 ? (u32)span_bytes : avail0;
+    u32 len1 = (u32)span_bytes - len0;
+    rp.pages[rp.n_pages++] = (T2PageSlice){ page, frame0, min_off, (u16)len0 };
+    if (len1 > 0 && frame1 != ~0ULL && !frame1_prev && rp.n_pages < T2_MAX_PAGES)
+        rp.pages[rp.n_pages++] = (T2PageSlice){ page + 4096ULL, frame1, 0, (u16)len1 };
+    if (cal_len > 0 && cal_frame != ~0ULL && rp.n_pages < T2_MAX_PAGES) {
+        u64 cpg = cal_va & ~0xfffULL;
+        if (cpg != page)
+            rp.pages[rp.n_pages++] = (T2PageSlice){ cpg, cal_frame, (u16)(cal_va & 0xfffULL), cal_len };
+    }
+    t2_register_loop_mp(t1_idx, part, p0_slot, entry_word, arm_words,
+                        patch_word, entry_rip, head_rip, &rp, key, cpl, compat, epoch);
+}
+
 void t2_register_loop(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
                       u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
                       u16 min_off, u16 span_bytes, u32 key, u8 cpl, bool compat, u64 epoch) {
-    t2_register_loop_ex(t1_idx, part, p0_slot, entry_word, arm_words,
-                        patch_word, entry_rip, head_rip, frame0, ~0ULL, false,
-                        min_off, span_bytes, 0ULL, 0, ~0ULL, key, cpl, compat, epoch);
+    T2RegionPages rp;
+    memset(&rp, 0, sizeof rp);
+    rp.n_pages = 1;
+    rp.pages[0] = (T2PageSlice){ head_rip & ~0xfffULL, frame0, min_off, span_bytes };
+    t2_register_loop_mp(t1_idx, part, p0_slot, entry_word, arm_words,
+                        patch_word, entry_rip, head_rip, &rp, key, cpl, compat, epoch);
 }
 
 void t2_on_kill(u32 t1_idx) {
@@ -3652,8 +4144,12 @@ void t2_on_kill(u32 t1_idx) {
     pthread_mutex_lock(&t2_meta_lock);
     T2LoopDesc *ld = t2_t1_map_find(t1_idx);
     if (ld) {
+        bool was_pic = ld->has_pending_ic;
+        ld->has_pending_ic = false;
         ld->state = T2_DEAD;
         t2_t1_map_remove(t1_idx);
+        if (was_pic)
+            t2_recount_pending_ic_locked();
     }
     pthread_mutex_unlock(&t2_meta_lock);
 }
@@ -3681,6 +4177,8 @@ void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new
                             arr[i].state = T2_IDLE;
                             arr[i].hits = 0;
                             arr[i].attempts = 0;
+                            arr[i].has_pending_ic = false;
+                            arr[i].ic_defer_cnt = 0;
                             arr[i].epoch = (new_epoch0 << 32) | (arr[i].epoch & 0xFFFFFFFFULL);
                         }
                     }
@@ -3690,6 +4188,7 @@ void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new
             t2_clear_bucket(4U); // private p1 flush
         }
     }
+    t2_recount_pending_ic_locked();
     pthread_mutex_unlock(&t2_meta_lock);
 }
 
@@ -3709,10 +4208,25 @@ void t2_eager_promote_now(u32 t1_idx) {
     pthread_mutex_unlock(&t2_meta_lock);
     if (!found)
         return;
-    bool ok = t2_compile_and_publish(&desc);
+    int res = t2_compile_and_publish(&desc);
+    bool need_worker = false;
     pthread_mutex_lock(&t2_meta_lock);
     ld = t2_t1_map_find(t1_idx);
-    if (ld && ld->epoch == desc.epoch && ld->state == T2_COMPILING)
-        ld->state = ok ? T2_PROMOTED : T2_REJECTED;
+    if (ld && ld->epoch == desc.epoch && ld->state == T2_COMPILING) {
+        if (res == T2_RES_DEFER_IC) {
+            ld->state = T2_IDLE;
+            if (ld->attempts > 0) ld->attempts--;
+            ld->ic_defer_cnt++;
+            ld->has_pending_ic = true;
+            ld->ic_wait_start_ms = t2_now_ms();
+            t2_recount_pending_ic_locked();
+            need_worker = true;
+        } else {
+            ld->has_pending_ic = false;
+            ld->state = (res == T2_RES_PROMOTED) ? T2_PROMOTED : T2_REJECTED;
+        }
+    }
     pthread_mutex_unlock(&t2_meta_lock);
+    if (need_worker)
+        t2_ensure_worker_started();
 }

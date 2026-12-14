@@ -466,18 +466,18 @@ static u32 pic_slot_alloc_n(int part, u32 alloc_slot, u8 ways) {
     return aligned;
 }
 
-static void pic_bind_site(u32 *start, u32 code_words, int part, u32 alloc_slot,
-                          u32 add_off, u32 meta_slot_off, u32 cold_add_off, u8 ways_enc) {
+static u32 pic_bind_site(u32 *start, u32 code_words, int part, u32 alloc_slot,
+                         u32 add_off, u32 meta_slot_off, u32 cold_add_off, u8 ways_enc) {
     bool is_call = (ways_enc & 0x80U) != 0;
     u8 ways = ways_enc & 0x7FU;
     if (ways != 2U && ways != 4U)
         ways = 1U;
     u32 cold_stride = is_call ? 11U : 8U;
     if (add_off + 2U >= code_words || meta_slot_off >= code_words || meta_slot_off < 3U)
-        return;
+        return PIC_SLOT_NONE;
     if (ways > 1U && (cold_add_off == 0U || cold_add_off + 1U + (u32)(ways - 1U) * cold_stride > code_words ||
                       meta_slot_off + (u32)(ways - 1U) * 5U >= code_words))
-        return;
+        return PIC_SLOT_NONE;
     u32 slot = pic_slot_alloc_n(part, alloc_slot, ways);
     if (slot == PIC_SLOT_NONE) {
         // Table partition full: point all ways to permanent {0,0} sentinel at slot 255 (offset 4080 in page 0)
@@ -492,6 +492,11 @@ static void pic_bind_site(u32 *start, u32 code_words, int part, u32 alloc_slot,
                 start[wb] = (start[wb] & ~(0xFFFU << 10)) | (510U << 10);
                 start[wb + 1U] = (start[wb + 1U] & ~(0xFFFU << 10)) | (511U << 10);
             }
+        } else if (cold_add_off != 0U && cold_add_off + 3U < code_words) {
+            // Disable cold-miss IC recorder STR when no PIC slot is available.
+            start[cold_add_off] = (start[cold_add_off] & ~(0xFFFU << 10)) | (0x100U << 10);
+            start[cold_add_off + 1U] = (start[cold_add_off + 1U] & ~(0xFFFU << 10)) | (511U << 10);
+            start[cold_add_off + 3U] = 0xD503201Fu; // WORD_NOP
         }
         for (u8 w = 0U; w < ways; w++) {
             u32 ms_off = meta_slot_off + (u32)w * 5U;
@@ -501,7 +506,7 @@ static void pic_bind_site(u32 *start, u32 code_words, int part, u32 alloc_slot,
                 start[init_off - off_gate] = 0xD503201Fu; // WORD_NOP
             start[ms_off] = PIC_SLOT_NONE;
         }
-        return;
+        return PIC_SLOT_NONE;
     }
     for (u8 w = 0U; w < ways; w++) {
         __atomic_store_n(&pic_table[(size_t)(slot + w) * 2U], 0ULL, __ATOMIC_RELAXED);
@@ -524,7 +529,13 @@ static void pic_bind_site(u32 *start, u32 code_words, int part, u32 alloc_slot,
             start[wb + 1U] = (start[wb + 1U] & ~(0xFFFU << 10)) | ((ldr_w0 + 1U) << 10);
             start[meta_slot_off + (u32)w * 5U] = slot + w;
         }
+    } else if (cold_add_off != 0U && cold_add_off + 3U < code_words) {
+        // 1-way IC recorder in Lpic_lookup: add x22, ldr x23 [epoch], cbnz +2, str x16 [target].
+        start[cold_add_off] = (start[cold_add_off] & ~(0xFFFU << 10)) | (page_imm << 10);
+        start[cold_add_off + 1U] = (start[cold_add_off + 1U] & ~(0xFFFU << 10)) | ((ldr_imm0 + 1U) << 10);
+        start[cold_add_off + 3U] = (start[cold_add_off + 3U] & ~(0xFFFU << 10)) | (ldr_imm0 << 10);
     }
+    return slot;
 }
 static u64 p0_ring_evictions;
 
@@ -547,13 +558,15 @@ static u32 t2_pcmap_used[2];
 static u64 t2_epoch[2];
 static T2BlockMeta *t2_meta[2];
 
+#define HB_MAX_FRAMES T2_MAX_PAGES
 typedef struct {
     u64 rip;
     u32 view;
     u32 entry_word; // arm_off
-    u64 frame[2]; // ~0 when unused
-    u32 next_on_frame[2]; // block index + 1
-    u32 next_on_page[2]; // block index + 1: the x86 pages it was read from, for a change to their mappings
+    u64 frame[HB_MAX_FRAMES];         // ~0 when unused; frame[0] always backs (rip & ~0xfffULL)
+    u64 extra_page[HB_MAX_FRAMES - 1]; // 4KB-aligned guest VA backed by frame[1..2], or ~0ULL
+    u32 next_on_frame[HB_MAX_FRAMES]; // block index + 1
+    u32 next_on_page[HB_MAX_FRAMES];  // block index + 1: the x86 pages it was read from, for a change to their mappings
     u32 next_in_view; // block index + 1: blocks of one view, not of a shared kernel domain
     bool dead, registered;
     // For reuse. Only a block on one frame is ever reused, so the chains here are its first ones.
@@ -562,7 +575,6 @@ typedef struct {
     u8 p0_slot;
     bool t2_has_loop;
     bool hot_smc;
-    bool frame1_prev; // true when frame[1] backs page - 4096 (Tier-2 backward leaf callee) rather than page + 4096
     u16 read_off, read_bytes; // what translating it read of its frame, a copy of which is at read_copy. 0 bytes: never reused
     u32 read_copy;
     u32 first_word; // its entry word, which a kill overwrites
@@ -570,6 +582,253 @@ typedef struct {
     u32 t2_entry_word; // nonzero if promoted into CC_T2
     u32 t2_meta_idx;   // index into t2_meta[part] + 1
 } HostBlock;
+
+static inline u64 hb_next_page_frame(const HostBlock *hb) {
+    u64 next_pg = (hb->rip & ~0xfffULL) + 4096ULL;
+    if (hb->compat && (walk_paging_flags & TR_WALK_LEGACY32))
+        next_pg = (u32)next_pg;
+    for (int f = 1; f < HB_MAX_FRAMES; f++) {
+        if (hb->frame[f] != ~0ULL && hb->extra_page[f - 1] == next_pg)
+            return hb->frame[f];
+    }
+    return ~0ULL;
+}
+
+// Lock-free seqlock cache mapping (view, cpl, compat, page_va) -> frame_gpa for background Tier-2 dynamic IC callee resolution.
+#define TR_CODE_PAGE_CACHE_SZ 2048U
+typedef struct {
+    u32 seq;
+    u16 view;
+    u8  cpl;
+    u8  compat;
+    u64 page_va;
+    u64 frame_gpa;
+} TrCodePageEnt;
+static TrCodePageEnt tr_code_page_cache[TR_CODE_PAGE_CACHE_SZ];
+
+static inline u32 tr_code_page_hash(u16 view, u64 page_va) {
+    return (u32)(((page_va >> 12) ^ ((u64)view * 0x9E3779B97F4A7C15ULL)) * 0xBF58476D1CE4E5B9ULL >> 53) &
+           (TR_CODE_PAGE_CACHE_SZ - 1U);
+}
+
+static void tr_code_page_note(int view, int cpl, bool compat, u64 page_va, u64 frame_gpa) {
+    if (view < 0 || view >= MAX_VIEWS || frame_gpa == ~0ULL || frame_gpa >= cfg.ram_size)
+        return;
+    u64 pva = page_va & ~0xfffULL;
+    u64 fgpa = frame_gpa & ~0xfffULL;
+    TrCodePageEnt *e = &tr_code_page_cache[tr_code_page_hash((u16)view, pva)];
+    u32 s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->seq, s + 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->view, (u16)view, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->cpl, (u8)cpl, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->compat, compat ? 1U : 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->page_va, pva, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->frame_gpa, fgpa, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->seq, s + 2U, __ATOMIC_RELEASE);
+}
+
+static void tr_code_page_inval_frame(u64 frame_gpa) {
+    u64 fgpa = frame_gpa & ~0xfffULL;
+    for (u32 i = 0; i < TR_CODE_PAGE_CACHE_SZ; i++) {
+        if (__atomic_load_n(&tr_code_page_cache[i].frame_gpa, __ATOMIC_RELAXED) == fgpa) {
+            u32 s = __atomic_load_n(&tr_code_page_cache[i].seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&tr_code_page_cache[i].seq, s + 1U, __ATOMIC_RELEASE);
+            __atomic_store_n(&tr_code_page_cache[i].frame_gpa, ~0ULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&tr_code_page_cache[i].seq, s + 2U, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static void tr_code_page_inval_view_va(int view, u64 va) {
+    if (view < 0 || view >= MAX_VIEWS)
+        return;
+    u64 pva = va & ~0xfffULL;
+    TrCodePageEnt *e = &tr_code_page_cache[tr_code_page_hash((u16)view, pva)];
+    if (__atomic_load_n(&e->view, __ATOMIC_RELAXED) == (u16)view &&
+        __atomic_load_n(&e->page_va, __ATOMIC_RELAXED) == pva) {
+        u32 s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->seq, s + 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&e->frame_gpa, ~0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->seq, s + 2U, __ATOMIC_RELEASE);
+    }
+}
+
+static void tr_code_page_inval_view(int view) {
+    if (view < 0 || view >= MAX_VIEWS)
+        return;
+    for (u32 i = 0; i < TR_CODE_PAGE_CACHE_SZ; i++) {
+        if (__atomic_load_n(&tr_code_page_cache[i].view, __ATOMIC_RELAXED) == (u16)view &&
+            __atomic_load_n(&tr_code_page_cache[i].frame_gpa, __ATOMIC_RELAXED) != ~0ULL) {
+            u32 s = __atomic_load_n(&tr_code_page_cache[i].seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&tr_code_page_cache[i].seq, s + 1U, __ATOMIC_RELEASE);
+            __atomic_store_n(&tr_code_page_cache[i].frame_gpa, ~0ULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&tr_code_page_cache[i].seq, s + 2U, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static void tr_code_page_clear_all(void) {
+    for (u32 i = 0; i < TR_CODE_PAGE_CACHE_SZ; i++) {
+        u32 s = __atomic_load_n(&tr_code_page_cache[i].seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&tr_code_page_cache[i].seq, s + 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&tr_code_page_cache[i].frame_gpa, ~0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&tr_code_page_cache[i].seq, s + 2U, __ATOMIC_RELEASE);
+    }
+}
+
+bool tr_t2_lookup_code_frame(u16 view, u8 cpl, bool compat, u64 va, u64 *out_frame_gpa) {
+    if (!out_frame_gpa || !cfg.priv)
+        return false;
+    u64 pva = va & ~0xfffULL;
+    TrCodePageEnt *e = &tr_code_page_cache[tr_code_page_hash(view, pva)];
+    for (int tries = 0; tries < 4; tries++) {
+        u32 s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1U)
+            continue;
+        u16 ev = __atomic_load_n(&e->view, __ATOMIC_RELAXED);
+        u8 ecpl = __atomic_load_n(&e->cpl, __ATOMIC_RELAXED);
+        u8 ecomp = __atomic_load_n(&e->compat, __ATOMIC_RELAXED);
+        u64 epva = __atomic_load_n(&e->page_va, __ATOMIC_RELAXED);
+        u64 ef = __atomic_load_n(&e->frame_gpa, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) != s0)
+            continue;
+        if (ev == view && ecpl == cpl && ecomp == (compat ? 1U : 0U) && epva == pva &&
+            ef != ~0ULL && ef < cfg.ram_size) {
+            u8 pi = __atomic_load_n(&cfg.priv[OFF_PAGEINFO + (ef >> 12)], __ATOMIC_ACQUIRE);
+            if ((pi & (PI_CODE | PI_HOT_SMC)) == PI_CODE) {
+                *out_frame_gpa = ef;
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// Lock-free map (key, site_rip) -> pic_slot for Tier-2 monomorphic IC target lookup.
+#define TR_IC_MAP_SZ 1024U
+typedef struct {
+    u32 seq;
+    u32 key;
+    u64 site_rip;
+    u32 pic_slot;
+    u32 pad;
+} TrIcSiteEnt;
+static TrIcSiteEnt tr_ic_site_map[TR_IC_MAP_SZ];
+
+static inline u32 tr_ic_site_hash(u32 key, u64 site_rip) {
+    return (u32)((site_rip ^ ((u64)key * 0x9E3779B97F4A7C15ULL)) * 0xBF58476D1CE4E5B9ULL >> 54) & (TR_IC_MAP_SZ - 1U);
+}
+
+static void tr_ic_site_note(u32 key, u64 site_rip, u32 pic_slot) {
+    if (!site_rip || pic_slot == PIC_SLOT_NONE || pic_slot < PIC_FIRST_SLOT || pic_slot >= PIC_TABLE_ENTRIES)
+        return;
+    TrIcSiteEnt *e = &tr_ic_site_map[tr_ic_site_hash(key, site_rip)];
+    u32 s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->seq, s + 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->key, key, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->site_rip, site_rip, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->pic_slot, pic_slot, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->seq, s + 2U, __ATOMIC_RELEASE);
+}
+
+static void tr_ic_site_clear_all(void) {
+    for (u32 i = 0; i < TR_IC_MAP_SZ; i++) {
+        u32 s = __atomic_load_n(&tr_ic_site_map[i].seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&tr_ic_site_map[i].seq, s + 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&tr_ic_site_map[i].pic_slot, PIC_SLOT_NONE, __ATOMIC_RELAXED);
+        __atomic_store_n(&tr_ic_site_map[i].seq, s + 2U, __ATOMIC_RELEASE);
+    }
+}
+
+u64 tr_t2_ic_lookup_target(u32 key, u64 site_rip, u32 hint_pic_slot) {
+    if (!pic_table)
+        return 0ULL;
+    u32 slot = hint_pic_slot;
+    if (slot == PIC_SLOT_NONE || slot < PIC_FIRST_SLOT || slot >= PIC_TABLE_ENTRIES) {
+        TrIcSiteEnt *e = &tr_ic_site_map[tr_ic_site_hash(key, site_rip)];
+        slot = PIC_SLOT_NONE;
+        for (int tries = 0; tries < 4; tries++) {
+            u32 s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+            if (s0 & 1U)
+                continue;
+            u32 ek = __atomic_load_n(&e->key, __ATOMIC_RELAXED);
+            u64 er = __atomic_load_n(&e->site_rip, __ATOMIC_RELAXED);
+            u32 es = __atomic_load_n(&e->pic_slot, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) != s0)
+                continue;
+            if (ek == key && er == site_rip)
+                slot = es;
+            break;
+        }
+    }
+    if (slot == PIC_SLOT_NONE || slot < PIC_FIRST_SLOT || slot >= PIC_TABLE_ENTRIES)
+        return 0ULL;
+    u64 tgt = __atomic_load_n(&pic_table[(size_t)slot * 2U], __ATOMIC_ACQUIRE);
+    return (tgt == ~0ULL) ? 0ULL : tgt;
+}
+
+// Dynamic extra-page watch table (guarded by t2_pub_lock; fast-path skipped when t2_extra_watch_cnt == 0).
+// Tracks any cross-page callee dynamically inlined by Tier-2 (e.g. monomorphic IC leaf) that was not in hb->frame[].
+#define T2_EXTRA_WATCH_MAX 256U
+typedef struct {
+    u64 frame_gpa;
+    u64 page_va;
+    u32 t1_idx;
+    u32 view;
+} T2ExtraWatch;
+static T2ExtraWatch t2_extra_watch[T2_EXTRA_WATCH_MAX];
+static u32 t2_extra_watch_cnt;
+
+static void t2_extra_watch_add_locked(u64 frame_gpa, u64 page_va, u32 t1_idx, u32 view) {
+    u32 cnt = __atomic_load_n(&t2_extra_watch_cnt, __ATOMIC_RELAXED);
+    for (u32 i = 0; i < cnt; i++) {
+        if (t2_extra_watch[i].t1_idx == t1_idx && t2_extra_watch[i].frame_gpa == frame_gpa &&
+            t2_extra_watch[i].page_va == page_va)
+            return;
+    }
+    if (cnt >= T2_EXTRA_WATCH_MAX)
+        return;
+    t2_extra_watch[cnt] = (T2ExtraWatch){ frame_gpa, page_va, t1_idx, view };
+    __atomic_store_n(&t2_extra_watch_cnt, cnt + 1U, __ATOMIC_RELEASE);
+}
+
+static void t2_extra_watch_remove_block_locked(u32 t1_idx) {
+    u32 cnt = __atomic_load_n(&t2_extra_watch_cnt, __ATOMIC_RELAXED);
+    u32 dst = 0;
+    for (u32 i = 0; i < cnt; i++) {
+        if (t2_extra_watch[i].t1_idx != t1_idx)
+            t2_extra_watch[dst++] = t2_extra_watch[i];
+    }
+    if (dst != cnt)
+        __atomic_store_n(&t2_extra_watch_cnt, dst, __ATOMIC_RELEASE);
+}
+
+static void t2_extra_watch_clear_locked(bool everything, int victim_p0_slot, bool clear_p1) {
+    u32 cnt = __atomic_load_n(&t2_extra_watch_cnt, __ATOMIC_RELAXED);
+    if (cnt == 0)
+        return;
+    if (everything) {
+        __atomic_store_n(&t2_extra_watch_cnt, 0U, __ATOMIC_RELEASE);
+        return;
+    }
+    u32 dst = 0;
+    for (u32 i = 0; i < cnt; i++) {
+        u32 idx = t2_extra_watch[i].t1_idx;
+        bool drop = false;
+        if (clear_p1 && idx >= BLOCKS_MAX)
+            drop = true;
+        if (victim_p0_slot >= 0 && idx < BLOCKS_MAX && p0_ring_enabled &&
+            (idx / P0_BLOCKS_PER_SLOT) == (u32)victim_p0_slot)
+            drop = true;
+        if (!drop)
+            t2_extra_watch[dst++] = t2_extra_watch[i];
+    }
+    if (dst != cnt)
+        __atomic_store_n(&t2_extra_watch_cnt, dst, __ATOMIC_RELEASE);
+}
 static HostBlock *hblocks;
 static u32 hblock_count[2];
 // Only domain blocks (part 0) need this sidecar: 32 bytes * BLOCKS_MAX = 16 MiB, allocated only for the prototype.
@@ -1238,48 +1497,69 @@ static void compile_inputs_finish(void) {
 }
 // ---- End inert analyzed-input recurrence census ----
 
-static _Thread_local u64 t2_snap_base;
-static _Thread_local const u8 *t2_snap_ptr;
-static _Thread_local u32 t2_snap_len;
-static _Thread_local u64 t2_cal_base;
-static _Thread_local const u8 *t2_cal_ptr;
-static _Thread_local u32 t2_cal_len;
+static _Thread_local int t2_snap_cnt;
+static _Thread_local u64 t2_snap_base[T2_MAX_PAGES];
+static _Thread_local const u8 *t2_snap_ptr[T2_MAX_PAGES];
+static _Thread_local u32 t2_snap_len[T2_MAX_PAGES];
+
+void tr_t2_set_snapshot_slices(int cnt, const u64 *base_vas, const u8 *const *ptrs, const u32 *lens) {
+    if (cnt < 0) cnt = 0;
+    if (cnt > (int)T2_MAX_PAGES) cnt = (int)T2_MAX_PAGES;
+    t2_snap_cnt = cnt;
+    for (int i = 0; i < cnt; i++) {
+        t2_snap_base[i] = base_vas[i];
+        t2_snap_ptr[i] = ptrs[i];
+        t2_snap_len[i] = lens[i];
+    }
+}
 
 void tr_t2_set_snapshot(u64 base_va, const u8 *bytes, u32 len) {
-    t2_snap_base = base_va;
-    t2_snap_ptr = bytes;
-    t2_snap_len = len;
+    t2_snap_cnt = bytes && len ? 1 : 0;
+    t2_snap_base[0] = base_va;
+    t2_snap_ptr[0] = bytes;
+    t2_snap_len[0] = len;
 }
 
 void tr_t2_set_snapshot_cal(u64 cal_va, const u8 *cal_bytes, u32 cal_len) {
-    t2_cal_base = cal_va;
-    t2_cal_ptr = cal_bytes;
-    t2_cal_len = cal_len;
+    if (!cal_bytes || !cal_len)
+        return;
+    if (t2_snap_cnt < (int)T2_MAX_PAGES) {
+        int i = t2_snap_cnt++;
+        t2_snap_base[i] = cal_va;
+        t2_snap_ptr[i] = cal_bytes;
+        t2_snap_len[i] = cal_len;
+    }
 }
 
 void tr_t2_clear_snapshot(void) {
-    t2_snap_ptr = NULL;
-    t2_snap_len = 0;
-    t2_cal_ptr = NULL;
-    t2_cal_len = 0;
-    t2_cal_base = 0;
+    t2_snap_cnt = 0;
+    for (u32 i = 0; i < T2_MAX_PAGES; i++) {
+        t2_snap_base[i] = 0;
+        t2_snap_ptr[i] = NULL;
+        t2_snap_len[i] = 0;
+    }
 }
 
 int tr_fetch(u64 va, u8 *out, int n) {
     if (__builtin_expect(tr_t2_mode, 0)) {
-        if (t2_snap_ptr && va >= t2_snap_base && va < t2_snap_base + t2_snap_len) {
-            u64 avail = (t2_snap_base + t2_snap_len) - va;
-            int got = (u64)n < avail ? n : (int)avail;
-            memcpy(out, t2_snap_ptr + (va - t2_snap_base), (size_t)got);
-            return got;
+        int got = 0;
+        while (got < n) {
+            u64 cur = va + (u64)got;
+            int found = -1;
+            for (int s = 0; s < t2_snap_cnt; s++) {
+                if (t2_snap_ptr[s] && cur >= t2_snap_base[s] && cur < t2_snap_base[s] + t2_snap_len[s]) {
+                    found = s;
+                    break;
+                }
+            }
+            if (found < 0)
+                break;
+            u64 avail = (t2_snap_base[found] + t2_snap_len[found]) - cur;
+            int chunk = (u64)(n - got) < avail ? (n - got) : (int)avail;
+            memcpy(out + got, t2_snap_ptr[found] + (cur - t2_snap_base[found]), (size_t)chunk);
+            got += chunk;
         }
-        if (t2_cal_ptr && va >= t2_cal_base && va < t2_cal_base + t2_cal_len) {
-            u64 avail = (t2_cal_base + t2_cal_len) - va;
-            int got = (u64)n < avail ? n : (int)avail;
-            memcpy(out, t2_cal_ptr + (va - t2_cal_base), (size_t)got);
-            return got;
-        }
-        return 0;
+        return got;
     }
     if (walk_paging_flags & TR_WALK_LEGACY32)
         va = (u32)va;
@@ -1376,19 +1656,18 @@ static bool frame_unprotected(u64 va, u64 *frame) {
     return !(__atomic_load_n(&cfg.priv[OFF_PAGEINFO + (gpa >> 12)], __ATOMIC_ACQUIRE) & mask);
 }
 
-static inline bool cal_frame_unprotected(u64 cal_va, u64 *frame) {
-    if (frame_unprotected(cal_va, frame))
-        return true;
+static bool extra_frame_unprotected(u64 va, u64 *frame) {
     u64 gpa;
-    if (t2_eager_mode() && cfg.priv && fetch_walk(cal_va, &gpa) && gpa < cfg.ram_size) {
-        bool allow_hot = tr_cpl == 3 && (!tr_compat || (walk_paging_flags & TR_WALK_LEGACY32));
-        u8 mask = (u8)(PI_CODE | (allow_hot ? PI_HOT_SMC : 0U));
-        if (!(__atomic_load_n(&cfg.priv[OFF_PAGEINFO + (gpa >> 12)], __ATOMIC_ACQUIRE) & mask)) {
-            *frame = gpa & ~0xfffULL;
-            return true;
-        }
-    }
-    return false;
+    if (!cfg.priv || !fetch_walk(va, &gpa) || gpa >= cfg.ram_size)
+        return false;
+    *frame = gpa & ~0xfffULL;
+    bool allow_hot = tr_cpl == 3 && (!tr_compat || (walk_paging_flags & TR_WALK_LEGACY32));
+    u8 mask = (u8)(PI_CODE | (allow_hot ? PI_HOT_SMC : 0U));
+    return !(__atomic_load_n(&cfg.priv[OFF_PAGEINFO + (gpa >> 12)], __ATOMIC_ACQUIRE) & mask);
+}
+
+static inline bool cal_frame_unprotected(u64 cal_va, u64 *frame) {
+    return extra_frame_unprotected(cal_va, frame);
 }
 
 // ---- Liveness ----
@@ -1519,13 +1798,24 @@ typedef struct {
     u32 *br_site;        // Lpic_br: initially b Lpic_lookup; patched ONCE to B/BL cached_arm
     u32 *landing_pad;    // for OP_CALLI: next x86 instruction address right after Lpic_br
     u32 *meta_slot_site; // Way-0 meta[2] (Way-w is at meta_slot_site + 5*w)
-    u32 *cold_add_site;  // add x22, x22, #(0x100+page), lsl #12 for Ways 1..ways-1 (NULL when ways==1)
+    u32 *cold_add_site;  // ways>1: Ways 1..ways-1 add; ways==1 && record_ic: Lpic_lookup IC recorder add
+    u64 site_rip;        // guest RIP of OP_CALLI/OP_JMPI when record_ic == true (else 0)
     u8 ways;             // 1, 2, or 4
     bool is_call;
+    bool record_ic;
 } PicSite;
 #define MAX_PIC_SITES MAX_INSNS
 static _Thread_local PicSite pic_sites[MAX_PIC_SITES];
 static _Thread_local int pic_site_count;
+static _Thread_local u64 cur_t2_ic_rips[T2_MAX_IC_SITES];
+static _Thread_local u8 cur_t2_ic_cnt;
+
+static inline bool t2_is_cur_ic_site(u64 rip) {
+    for (u8 i = 0; i < cur_t2_ic_cnt; i++)
+        if (cur_t2_ic_rips[i] == rip)
+            return true;
+    return false;
+}
 
 static _Thread_local int cur_key;
 static _Thread_local u64 cur_entry_rip, cur_page;
@@ -1547,7 +1837,7 @@ static u32 *try_direct_link_target(int key, u64 entry_rip, u64 page, u64 target,
     return cc_base + hb->entry_word;
 }
 
-static void emit_pic_check(bool is_call, u8 ways) {
+static void emit_pic_check(bool is_call, u8 ways, u64 site_rip, bool record_ic) {
     // View-epoch-guarded inline PIC (1-way monomorphic, or 2/4-way polymorphic with cold ways at Lpic_miss).
     // Way-0 hot path is identical regardless of ways (0 extra instructions on monomorphic hits!),
     // preserving NZCV and leaving c->pic_epoch in x20 for out-of-line Ways 1..ways-1.
@@ -1570,23 +1860,26 @@ static void emit_pic_check(bool is_call, u8 ways) {
     cbz(1, 1, S1, 0);                                // cbnz x17, Lpic_miss
     u32 *br_site = tr_cc;
     b_rel(0);                                        // Lpic_br: b Lpic_lookup -> patched ONCE to bl/b cached_arm
-    pic_sites[pic_site_count++] = (PicSite){add_site, cbnz_site, br_site, is_call ? tr_cc : NULL, NULL, NULL, ways, is_call};
+    pic_sites[pic_site_count++] = (PicSite){
+        add_site, cbnz_site, br_site, is_call ? tr_cc : NULL, NULL, NULL,
+        record_ic ? site_rip : 0ULL, ways, is_call, record_ic
+    };
 }
 
-static void emit_indirect_tail(bool monomorphic_hint, bool poly_vtable_hint) {
+static void emit_indirect_tail(bool monomorphic_hint, bool poly_vtable_hint, u64 site_rip, bool t2_ic_site) {
     // x16 holds the x86 target. Lookup returns the translation in x22, and the branch stays here so that each site has
     // its own predictor entry.
-    // RIP-relative IAT tail-call thunks get 1-way PIC; non-indexed jmp [reg+off] virtual tail-calls get capacity-gated
-    // 2-way PIC; register/indexed switch jump tables keep the 9-insn polymorphic inline L1 probe!
+    // RIP-relative IAT tail-call thunks and Tier-2 IC loop sites get 1-way PIC; non-indexed jmp [reg+off] virtual
+    // tail-calls get capacity-gated 2-way PIC; other jump tables keep the 9-insn polymorphic inline L1 probe!
     if (tr_opt_inline_pic && !cur_single && use_native_l1(tr_cpl, tr_compat) && pic_site_count < MAX_PIC_SITES) {
-        if (monomorphic_hint && pic_has_capacity(cur_part)) {
-            emit_pic_check(false, 1U);
+        if ((t2_ic_site || monomorphic_hint) && pic_has_capacity(cur_part)) {
+            emit_pic_check(false, 1U, site_rip, t2_ic_site);
             return;
         }
         if ((tr_opt_poly_pic || tr_compat) && poly_vtable_hint) {
             u8 ways = pic_poly_ways(cur_part, false);
             if (ways > 0) {
-                emit_pic_check(false, ways);
+                emit_pic_check(false, ways, 0ULL, false);
                 return;
             }
         }
@@ -1859,21 +2152,22 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             // Default: 1-way monomorphic inline PIC for RIP-relative (64-bit) / disp32 (32-bit) IAT/fnptr calls;
             // in 32-bit legacy32 (or when LC_HVDBT_POLY_PIC=1), capacity-gated 2-way PIC covers call reg / call [reg+off].
             if (tr_opt_inline_pic && !cur_single && use_native_l1(tr_cpl, tr_compat) && pic_site_count < MAX_PIC_SITES) {
+                bool t2_ic_site = t2_is_cur_ic_site(in->rip);
                 bool mono_iat = tr_compat
                                     ? (!in->rm_reg && !in->riprel && in->no_base && in->no_index && !in->addr16 && in->seg == 0)
                                     : (!in->rm_reg && in->riprel);
                 bool poly_call = tr_compat
                                      ? (in->rm_reg || (!in->riprel && !in->no_base && in->no_index))
                                      : (in->rm_reg || (!in->riprel && in->no_index));
-                if (mono_iat) {
+                if (t2_ic_site || mono_iat) {
                     if (pic_has_capacity(cur_part)) {
-                        emit_pic_check(true, 1U);
+                        emit_pic_check(true, 1U, in->rip, t2_ic_site);
                         break;
                     }
                 } else if ((tr_opt_poly_pic || tr_compat) && poly_call) {
                     u8 ways = pic_poly_ways(cur_part, true);
                     if (ways > 0) {
-                        emit_pic_check(true, ways);
+                        emit_pic_check(true, ways, 0ULL, false);
                         break;
                     }
                 }
@@ -1904,13 +2198,14 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             } else {
                 ldst(1, in->sz, S0, addr_prepare(in, in->sz));
             }
+            bool t2_ic_site = t2_is_cur_ic_site(in->rip);
             bool mono_iat = tr_compat
                                 ? (!in->rm_reg && !in->riprel && in->no_base && in->no_index && !in->addr16 && in->seg == 0)
                                 : (!in->rm_reg && in->riprel);
             bool poly_vtable = tr_compat
                                    ? (!in->rm_reg && !in->riprel && !in->no_base && in->no_index)
                                    : (!in->rm_reg && !in->riprel && in->no_index);
-            emit_indirect_tail(mono_iat, poly_vtable);
+            emit_indirect_tail(mono_iat, poly_vtable, in->rip, t2_ic_site);
             break;
         }
         case OP_RET: {
@@ -2054,7 +2349,8 @@ static void flush_dead_slots(bool everything) {
 static void remember_reads(HostBlock *hb, u64 rip) {
     u64 page_end = (rip & ~0xfffULL) + 4096, lo = fetch_lo, hi = fetch_hi < page_end ? fetch_hi : page_end;
     u32 end = cur_part ? READ_COPY_BYTES : READ_COPY_BYTES / 2;
-    if (cfg.no_reuse || hb->frame[1] != ~0ULL || hb->frame[0] >= cfg.ram_size || read_copied[cur_part] + (hi - lo) > end)
+    if (cfg.no_reuse || hb->frame[1] != ~0ULL || hb->frame[2] != ~0ULL ||
+        hb->frame[0] >= cfg.ram_size || read_copied[cur_part] + (hi - lo) > end)
         return;
     memcpy(read_copies + read_copied[cur_part], ram_at(hb->frame[0] + (lo & 0xfff)), hi - lo);
     hb->read_copy = read_copied[cur_part];
@@ -2073,7 +2369,7 @@ static inline void smc_max_note_block(const HostBlock *hb, int f) {
     if (!cfg.priv || hb->frame[f] == ~0ULL || hb->frame[f] >= cfg.ram_size)
         return;
     u32 fr = (u32)(hb->frame[f] >> 12);
-    u32 end = (f == 0 && hb->frame[1] == ~0ULL && hb->read_bytes > 0)
+    u32 end = (f == 0 && hb->frame[1] == ~0ULL && hb->frame[2] == ~0ULL && hb->read_bytes > 0)
                   ? ((u32)hb->read_off + (u32)hb->read_bytes)
                   : 4096U;
     u8 chunk = end >= 4080U ? 255U : (u8)((end + 15U) >> 4);
@@ -2099,8 +2395,11 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     if (hb->compat != tr_compat) return reuse_rejected(TR_REUSE_COMPAT);
     if (!fetch_walk(rip, &gpa)) return reuse_rejected(TR_REUSE_FETCH);
     if ((gpa & ~0xfffULL) != hb->frame[0]) return reuse_rejected(TR_REUSE_FRAME);
-    bool want_hot = frame_allows_hot_smc(hb->frame[0], cpl, tr_compat) ||
-                    (hb->frame[1] != ~0ULL && frame_allows_hot_smc(hb->frame[1], cpl, tr_compat));
+    bool want_hot = false;
+    for (int fi = 0; fi < HB_MAX_FRAMES; fi++) {
+        if (hb->frame[fi] != ~0ULL && frame_allows_hot_smc(hb->frame[fi], cpl, tr_compat))
+            want_hot = true;
+    }
     if (hb->hot_smc != want_hot)
         return reuse_rejected(TR_REUSE_FRAME);
     if (hb->t2_has_loop && hb->t2_patch_word != hb->entry_word)
@@ -2147,27 +2446,42 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     return true;
 }
 
-// A block joins the chains that find it to kill it.
+// A block joins the chains that find it to kill it (supporting up to HB_MAX_FRAMES = 3 distinct pages/frames).
 static void link_block(u32 idx) {
     HostBlock *hb = &hblocks[idx];
-    for (int f = 0; f < 2; f++) {
-        if (f == 1 && hb->frame[1] == hb->frame[0])
+    for (int f = 0; f < HB_MAX_FRAMES; f++) {
+        hb->next_on_frame[f] = 0;
+        if (hb->frame[f] == ~0ULL || hb->frame[f] >= cfg.ram_size)
             continue;
-        if (hb->frame[f] != ~0ULL && hb->frame[f] < cfg.ram_size) {
-            u32 fr = (u32)(hb->frame[f] >> 12);
-            u32 *head = &frame_head[fr];
-            hb->next_on_frame[f] = *head;
-            *head = idx + 1;
-            smc_max_note_block(hb, f);
+        bool dup = false;
+        for (int p = 0; p < f; p++) {
+            if (hb->frame[p] == hb->frame[f]) { dup = true; break; }
         }
+        if (dup)
+            continue;
+        u32 fr = (u32)(hb->frame[f] >> 12);
+        u32 *head = &frame_head[fr];
+        hb->next_on_frame[f] = *head;
+        *head = idx + 1;
+        smc_max_note_block(hb, f);
     }
-    u32 *head = &page_head[page_slot(hb->rip)];
-    hb->next_on_page[0] = *head;
-    *head = idx + 1;
-    if (hb->frame[1] != ~0ULL) { // it spans into an adjacent page (page + 4096, or page - 4096 for T2 backward callee)
-        u64 sec_page = hb->frame1_prev ? ((hb->rip & ~0xfffULL) - 4096ULL) : (hb->rip + 4096ULL);
-        head = &page_head[page_slot(sec_page)];
-        hb->next_on_page[1] = *head;
+    u32 seen_slots[HB_MAX_FRAMES];
+    int nseen = 0;
+    for (int p = 0; p < HB_MAX_FRAMES; p++) {
+        hb->next_on_page[p] = 0;
+        u64 pva = (p == 0) ? (hb->rip & ~0xfffULL) : hb->extra_page[p - 1];
+        if (p > 0 && (hb->frame[p] == ~0ULL || pva == ~0ULL))
+            continue;
+        u32 sl = page_slot(pva);
+        bool dup = false;
+        for (int q = 0; q < nseen; q++) {
+            if (seen_slots[q] == sl) { dup = true; break; }
+        }
+        if (dup)
+            continue;
+        seen_slots[nseen++] = sl;
+        u32 *head = &page_head[sl];
+        hb->next_on_page[p] = *head;
         *head = idx + 1;
     }
     if (!(hb->view & KEY_DOMAIN)) {
@@ -2237,13 +2551,16 @@ static int est_insn_words(const Insn *in) {
 }
 
 // Quick Tier-2 loop feasibility filter used before prematurely splitting a Tier-1 block on backward JCC.
-static inline bool t2_call_inline_candidate(const Insn *in, u64 head_rip, u64 page, bool allow_prev_page) {
+static inline bool t2_call_inline_candidate(const Insn *in, u64 head_rip, u64 page, bool allow_cross_page) {
     if (!t2_inline_enabled() || in->op != OP_CALL || in->target == head_rip)
         return false;
     u64 cpage = in->target & ~0xfffULL;
     if (cpage == page)
         return true;
-    return allow_prev_page && in->target < head_rip && page >= 4096ULL && cpage == page - 4096ULL;
+    if (!allow_cross_page || !t2_multipage_enabled())
+        return false;
+    u64 diff = in->target > head_rip ? (in->target - head_rip) : (head_rip - in->target);
+    return diff <= 60000ULL;
 }
 
 static bool t2_backedge_worth_break(const Insn *list, int count, u64 target_rip, bool allow_prev_page) {
@@ -2262,20 +2579,28 @@ static bool t2_backedge_worth_break(const Insn *list, int count, u64 target_rip,
     if (body_cnt < 2 || body_cnt > t2_max_body_insns())
         return false;
     u64 page = target_rip & ~0xfffULL;
-    if ((list[count - 1].next - list[head_i].rip) > 4096ULL)
+    if (!t2_multipage_enabled() && list[count - 1].next > page + 4096ULL)
         return false;
-    if (list[count - 1].next > page + 4096ULL)
+    if ((list[count - 1].next - list[head_i].rip) > (t2_multipage_enabled() ? 12288ULL : 4096ULL))
+        return false;
+    if (!t2_multipage_enabled() && list[count - 1].next > page + 4096ULL)
         allow_prev_page = false;
     int inner_h[T2_MAX_INNER_LOOPS], inner_t[T2_MAX_INNER_LOOPS];
     int inner_cnt = 0;
+    int ic_cnt = 0;
     bool has_x87 = false;
     for (int k = head_i; k < count; k++) {
         const Insn *in = &list[k];
         if (is_monitor_or_stop_op(in->op) || in->lock)
             return false;
-        if (in->op == OP_POPF || in->op == OP_IRET || in->op == OP_RET ||
-            in->op == OP_CALLI || in->op == OP_JMPI)
+        if (in->op == OP_POPF || in->op == OP_IRET || in->op == OP_RET || in->op == OP_JMPI)
             return false;
+        if (in->op == OP_CALLI) {
+            if (!t2_ic_enabled() || ic_cnt >= (int)T2_MAX_IC_SITES)
+                return false;
+            ic_cnt++;
+            continue;
+        }
         if (in->op == OP_X87) {
             has_x87 = true;
             if ((!tr_x87_resident && !t2_x87_res_enabled()) || tr_no_x87_fold || !tr_x87_insn_info(in, NULL, NULL, NULL, NULL, NULL))
@@ -2308,7 +2633,7 @@ static bool t2_backedge_worth_break(const Insn *list, int count, u64 target_rip,
             return false;
         for (int m = 0; m < inner_cnt; m++) {
             for (int k = inner_h[m]; k <= inner_t[m]; k++) {
-                if (list[k].op == OP_CALL)
+                if (list[k].op == OP_CALL || list[k].op == OP_CALLI || list[k].op == OP_JMPI)
                     return false;
             }
             u64 in_lo = list[inner_h[m]].rip, in_hi = list[inner_t[m]].rip;
@@ -2815,8 +3140,8 @@ static inline bool t2_is_call_or_ret_op(u8 op) {
 }
 
 // Identify the highest-value clean single-entry loop [head_i .. tail_i] eligible for Tier-2 OSR.
-// Prefers vector/YMM loops over tiny scalar tail loops, supports same-page and backward-prev-page
-// leaf CALL inlining, 1 small single-entry inner loop (<= 48 insns), and cold non-spine side-exits.
+// Supports multi-page loops, cross-page branching leaf CALL inlining, monomorphic IC CALLI/JMPI,
+// up to T2_MAX_INNER_LOOPS disjoint single-entry inner loops, and cold non-spine side-exits.
 static int t2_find_clean_loop(const Insn *list, int count, const int *tgt_idx, u64 page) {
     if (!t2_enabled() || count < 2)
         return -1;
@@ -2839,10 +3164,12 @@ static int t2_find_clean_loop(const Insn *list, int count, const int *tgt_idx, u
                 break;
             }
         }
-        bool allow_prev_page = !loop_crossed;
+        if (loop_crossed && !t2_multipage_enabled())
+            continue;
+        bool allow_cross_cal = t2_multipage_enabled();
         bool ok = true;
         int cold_cnt = 0;
-        int ext_cnt = 0, ymm_hi_cnt = 0, x87_cnt = 0, inline_cnt = 0;
+        int ext_cnt = 0, ymm_hi_cnt = 0, x87_cnt = 0, inline_cnt = 0, ic_cnt = 0;
         int inner_h[T2_MAX_INNER_LOOPS], inner_t[T2_MAX_INNER_LOOPS];
         int inner_cnt = 0;
         for (int j = h; j <= i; j++) {
@@ -2851,9 +3178,11 @@ static int t2_find_clean_loop(const Insn *list, int count, const int *tgt_idx, u
             if (lj->op == OP_X87)
                 x87_cnt++;
             if (t2_is_call_or_ret_op(lj->op)) {
-                if (t2_call_inline_candidate(lj, list[h].rip, page, allow_prev_page)) {
-                    // Pure leaf call candidate (same-page or prev-page): tier2.c verifies full leaf contract.
+                if (t2_call_inline_candidate(lj, list[h].rip, page, allow_cross_cal)) {
                     inline_cnt++;
+                } else if (t2_ic_enabled() && (lj->op == OP_CALLI || lj->op == OP_JMPI) &&
+                           ic_cnt < (int)T2_MAX_IC_SITES) {
+                    ic_cnt++;
                 } else if (t2_cold_exit_enabled() && j > h && cold_cnt < 2) {
                     cold_cnt++;
                 } else {
@@ -2915,7 +3244,9 @@ static int t2_find_clean_loop(const Insn *list, int count, const int *tgt_idx, u
                 if (!reach[j])
                     continue;
                 const Insn *lj = &list[j];
-                if (t2_is_call_or_ret_op(lj->op) && !t2_call_inline_candidate(lj, list[h].rip, page, allow_prev_page))
+                bool is_ic = t2_ic_enabled() && (lj->op == OP_CALLI || lj->op == OP_JMPI);
+                if (t2_is_call_or_ret_op(lj->op) && !is_ic &&
+                    !t2_call_inline_candidate(lj, list[h].rip, page, allow_cross_cal))
                     continue; // cold side-exit terminates its Tier-2 path
                 if (lj->op == OP_JCC || lj->op == OP_JRCXZ || lj->op == OP_JMP) {
                     int tj = tgt_idx[j];
@@ -2929,7 +3260,7 @@ static int t2_find_clean_loop(const Insn *list, int count, const int *tgt_idx, u
                 ok = false;
         }
         if (ok && x87_cnt > 0) {
-            if (inline_cnt > 0 || len > MAX_INSNS) {
+            if (inline_cnt > 0 || ic_cnt > 0 || len > MAX_INSNS) {
                 ok = false;
             } else {
                 int tgt_rel[MAX_INSNS], fall_rel[MAX_INSNS];
@@ -2937,7 +3268,7 @@ static int t2_find_clean_loop(const Insn *list, int count, const int *tgt_idx, u
                 for (int j = h; j <= i; j++) {
                     int k = j - h;
                     const Insn *lj = &list[j];
-                    cold_rel[k] = (t2_is_call_or_ret_op(lj->op) && !t2_call_inline_candidate(lj, list[h].rip, page, allow_prev_page)) ? 1 : 0;
+                    cold_rel[k] = (t2_is_call_or_ret_op(lj->op) && !t2_call_inline_candidate(lj, list[h].rip, page, allow_cross_cal)) ? 1 : 0;
                     int tj = tgt_idx[j];
                     tgt_rel[k] = (tj == h) ? -2 : (tj > h && tj <= i) ? (tj - h) : -1;
                     fall_rel[k] = (!is_uncond_term_op(lj->op) && j < i && list[j + 1].rip == lj->next) ? (k + 1) : -1;
@@ -2949,6 +3280,7 @@ static int t2_find_clean_loop(const Insn *list, int count, const int *tgt_idx, u
         if (ok) {
             int score = (ymm_hi_cnt > 0 ? 10000 : 0) + (ext_cnt >= 2 ? 2000 : 0) +
                         (x87_cnt >= 2 ? 1500 : 0) + (inner_cnt > 0 ? 500 : 0) +
+                        (ic_cnt > 0 ? 400 : 0) + (inline_cnt > 0 ? 300 : 0) +
                         ext_cnt * 10 + x87_cnt * 8 - len;
             if (score > best_score) {
                 best_score = score;
@@ -2997,16 +3329,82 @@ static int t2_find_acyclic_candidate(const Insn *list, int count, u64 page) {
     return -1;
 }
 
-static bool t2_compute_snap_window_ex(const Insn *list, int count, const int *tgt_idx,
-                                      int t2_head_i, u64 page, u64 frame0, u64 frame1,
-                                      int cpl, u64 *out_lo, u64 *out_hi,
-                                      u64 *out_cal_va, u16 *out_cal_len,
-                                      u64 *out_cal_frame, bool *out_cal_prev) {
-    if (out_cal_va) *out_cal_va = 0ULL;
-    if (out_cal_len) *out_cal_len = 0;
-    if (out_cal_frame) *out_cal_frame = ~0ULL;
-    if (out_cal_prev) *out_cal_prev = false;
+static int t2_rp_add_page(T2RegionPages *rp, u32 p_lo[T2_MAX_PAGES], u32 p_hi[T2_MAX_PAGES],
+                          u64 va_pg, u64 known_frame, int cpl, u8 max_pages, u64 head_page) {
+    va_pg &= ~0xfffULL;
+    for (u8 i = 0; i < rp->n_pages; i++) {
+        if (rp->pages[i].page_va == va_pg)
+            return (int)i;
+    }
+    if (rp->n_pages >= max_pages)
+        return -1;
+    u64 diff = va_pg > head_page ? (va_pg - head_page) : (head_page - va_pg);
+    if (diff > 60000ULL)
+        return -1;
+    u64 fr = known_frame;
+    if (fr == ~0ULL) {
+        u64 gpa = 0;
+        if (!fetch_walk(va_pg, &gpa))
+            return -1;
+        fr = gpa & ~0xfffULL;
+    }
+    if (fr >= cfg.ram_size || frame_allows_hot_smc(fr, cpl, tr_compat))
+        return -1;
+    int idx = (int)rp->n_pages++;
+    rp->pages[idx].page_va = va_pg;
+    rp->pages[idx].frame_gpa = fr;
+    rp->pages[idx].snap_off = 0;
+    rp->pages[idx].snap_len = 0;
+    p_lo[idx] = 4096U;
+    p_hi[idx] = 0U;
+    return idx;
+}
 
+static void t2_rp_cover_range(T2RegionPages *rp, u32 p_lo[T2_MAX_PAGES], u32 p_hi[T2_MAX_PAGES],
+                              u64 start_va, u64 end_va) {
+    u64 cur = start_va;
+    while (cur < end_va) {
+        u64 pg = cur & ~0xfffULL;
+        u64 seg_end = pg + 4096ULL;
+        if (seg_end > end_va) seg_end = end_va;
+        for (u8 i = 0; i < rp->n_pages; i++) {
+            if (rp->pages[i].page_va == pg) {
+                u32 lo = (u32)(cur - pg);
+                u32 hi = (u32)(seg_end - pg);
+                if (lo < p_lo[i]) p_lo[i] = lo;
+                if (hi > p_hi[i]) p_hi[i] = hi;
+                break;
+            }
+        }
+        cur = seg_end;
+    }
+}
+
+static bool t2_rp_finalize(T2RegionPages *rp, u32 p_lo[T2_MAX_PAGES], u32 p_hi[T2_MAX_PAGES]) {
+    if (rp->n_pages == 0 || rp->n_pages > T2_MAX_PAGES)
+        return false;
+    u64 min_va = ~0ULL, max_va = 0ULL;
+    for (u8 i = 0; i < rp->n_pages; i++) {
+        if (p_hi[i] <= p_lo[i] || p_hi[i] > 4096U)
+            return false;
+        // Include up to 64B pre/post padding within each page for exit flag peeks.
+        u32 lo = p_lo[i] >= 64U ? (p_lo[i] - 64U) : 0U;
+        u32 hi = p_hi[i] + 64U <= 4096U ? (p_hi[i] + 64U) : 4096U;
+        rp->pages[i].snap_off = (u16)lo;
+        rp->pages[i].snap_len = (u16)(hi - lo);
+        u64 sva = rp->pages[i].page_va + lo;
+        u64 eva = rp->pages[i].page_va + hi;
+        if (sva < min_va) min_va = sva;
+        if (eva > max_va) max_va = eva;
+    }
+    return max_va > min_va && (max_va - min_va) <= 65000ULL;
+}
+
+static bool t2_build_region_pages(const Insn *list, int count, const int *tgt_idx,
+                                  int t2_head_i, int view, u64 page, u64 frame0, u64 frame1,
+                                  int cpl, T2RegionPages *out_rp) {
+    memset(out_rp, 0, sizeof *out_rp);
+    out_rp->view = (u16)(view >= 0 && view < MAX_VIEWS ? view : 0);
     int t2_tail_i = t2_head_i;
     bool has_backedge = false;
     for (int k = t2_head_i; k < count; k++) {
@@ -3019,98 +3417,283 @@ static bool t2_compute_snap_window_ex(const Insn *list, int count, const int *tg
     if (!has_backedge)
         t2_tail_i = count - 1;
     u64 head_rip = list[t2_head_i].rip;
-    u64 lo = head_rip, hi = list[t2_head_i].next;
-    for (int k = t2_head_i; k <= t2_tail_i; k++) {
-        if (list[k].rip < lo) lo = list[k].rip;
-        if (list[k].next > hi) hi = list[k].next;
-    }
-    if ((lo & ~0xfffULL) != page || hi <= lo)
+    if ((head_rip & ~0xfffULL) != page)
         return false;
-    bool allow_2page = (frame1 != ~0ULL);
-    u64 hi_lim = allow_2page ? (page + 8192ULL) : (page + 4096ULL);
-    if (hi > hi_lim || (hi - lo) > 4096ULL)
+    u8 max_pages = t2_multipage_enabled() ? (u8)T2_MAX_PAGES : 1U;
+    u32 p_lo[T2_MAX_PAGES], p_hi[T2_MAX_PAGES];
+    if (t2_rp_add_page(out_rp, p_lo, p_hi, page, frame0, cpl, max_pages, page) < 0)
         return false;
 
-    // Include up to 64 pre-loop and post-loop bytes in the SMC-verified snapshot for exit flag peeks, clamped to 4096B.
-    u64 snap_lo = lo >= page + 64ULL ? lo - 64ULL : page;
-    u64 snap_hi = hi + 64ULL <= hi_lim ? hi + 64ULL : hi_lim;
-    if (snap_hi - snap_lo > 4096ULL) {
-        u64 excess = (snap_hi - snap_lo) - 4096ULL;
-        u64 trim_hi = snap_hi - hi;
-        if (trim_hi >= excess) {
-            snap_hi -= excess;
-        } else {
-            snap_hi = hi;
-            excess -= trim_hi;
-            u64 trim_lo = lo - snap_lo;
-            snap_lo += excess <= trim_lo ? excess : trim_lo;
-        }
-        if (snap_hi - snap_lo > 4096ULL)
+    for (int k = t2_head_i; k <= t2_tail_i; k++) {
+        const Insn *in = &list[k];
+        if (in->next <= in->rip)
             return false;
+        u64 p0 = in->rip & ~0xfffULL;
+        u64 p1 = (in->next - 1ULL) & ~0xfffULL;
+        u64 fr0 = (p0 == page) ? frame0 : (p0 == page + 4096ULL ? frame1 : ~0ULL);
+        u64 fr1 = (p1 == page) ? frame0 : (p1 == page + 4096ULL ? frame1 : ~0ULL);
+        if (t2_rp_add_page(out_rp, p_lo, p_hi, p0, fr0, cpl, max_pages, page) < 0)
+            return false;
+        if (p1 != p0 && t2_rp_add_page(out_rp, p_lo, p_hi, p1, fr1, cpl, max_pages, page) < 0)
+            return false;
+        t2_rp_cover_range(out_rp, p_lo, p_hi, in->rip, in->next);
+        if (t2_ic_enabled() && (in->op == OP_CALLI || in->op == OP_JMPI) &&
+            out_rp->ic_cnt < T2_MAX_IC_SITES) {
+            out_rp->ic[out_rp->ic_cnt++] = (T2IcSite){ in->rip, PIC_SLOT_NONE, in->op == OP_CALLI ? 1U : 0U, {0, 0, 0} };
+        }
     }
 
-    u64 cal_va = 0ULL, cal_end = 0ULL, cal_page = 0ULL;
+    // Add snapshot slices for static inlineable leaf OP_CALL targets (same-page or cross-page within 3-page budget).
     for (int k = t2_head_i; k <= t2_tail_i; k++) {
-        if (!t2_call_inline_candidate(&list[k], head_rip, page, frame1 == ~0ULL))
+        const Insn *in = &list[k];
+        if (!t2_call_inline_candidate(in, head_rip, page, t2_multipage_enabled()))
             continue;
-        if (list[k].target > head_rip) {
-            u64 c_end = list[k].target + 192ULL;
-            if (c_end > hi_lim) c_end = hi_lim;
-            if (c_end > snap_hi && c_end - snap_lo <= 4096ULL)
-                snap_hi = c_end;
-            u64 n_end = list[k].next + 128ULL;
-            if (n_end > hi_lim) n_end = hi_lim;
-            if (n_end > snap_hi && n_end - snap_lo <= 4096ULL)
-                snap_hi = n_end;
+        u64 cva = in->target;
+        u64 cpg = cva & ~0xfffULL;
+        u64 cfr = (cpg == page) ? frame0 : (cpg == page + 4096ULL ? frame1 : ~0ULL);
+        if (t2_rp_add_page(out_rp, p_lo, p_hi, cpg, cfr, cpl, max_pages, page) < 0)
+            continue;
+        u64 cend = cva + 1024ULL;
+        if (cend > cpg + 4096ULL) {
+            // If callee sits near page end and another page slot fits, include the spill page too.
+            u64 npg = cpg + 4096ULL;
+            u64 nfr = (npg == page) ? frame0 : (npg == page + 4096ULL ? frame1 : ~0ULL);
+            if (t2_rp_add_page(out_rp, p_lo, p_hi, npg, nfr, cpl, max_pages, page) < 0)
+                cend = cpg + 4096ULL;
+        }
+        t2_rp_cover_range(out_rp, p_lo, p_hi, cva, cend);
+    }
+    return t2_rp_finalize(out_rp, p_lo, p_hi);
+}
+
+// Read-only multi-page & switch-JMPI Tier-2 loop probe starting at list[0].rip (head_rip == rip).
+// Discovers 2/3-page loops (incl. 64-bit if/else diamonds across 4KB boundaries and >4KB 3-page loops)
+// and OP_JMPI jump-table loops without modifying Tier-1 emission or fetch_lo/fetch_hi.
+static bool t2_probe_multipage_loop(int view, int key, const Insn *list, int count,
+                                    u64 page, u64 frame0, u64 frame1, int cpl, T2RegionPages *out_rp) {
+    if (!t2_enabled() || (!t2_multipage_enabled() && !t2_ic_enabled()) ||
+        count < 1 || frame0 == ~0ULL || frame0 >= cfg.ram_size)
+        return false;
+    if (tr_t2_op_hard_forbidden(&list[0]) || list[0].op == OP_RET ||
+        list[0].op == OP_BAD || list[0].op == OP_UD)
+        return false;
+    const Insn *last = &list[count - 1];
+    bool interesting = (t2_ic_enabled() && last->op == OP_JMPI);
+    if (!interesting && t2_multipage_enabled()) {
+        if (last->next >= page + 4096ULL - 15ULL) {
+            interesting = true;
+        } else if (last->op == OP_JMP && (last->target & ~0xfffULL) != page) {
+            u64 d = last->target > page ? (last->target - page) : (page - last->target);
+            if (d <= 60000ULL)
+                interesting = true;
         } else {
-            u64 cpage = list[k].target & ~0xfffULL;
-            u64 c_lo = list[k].target;
-            u64 c_hi = c_lo + 256ULL;
-            if (c_hi > cpage + 4096ULL) c_hi = cpage + 4096ULL;
-            if (cal_va == 0ULL) {
-                cal_va = c_lo;
-                cal_end = c_hi;
-                cal_page = cpage;
-            } else if (cpage == cal_page) {
-                u64 nlo = c_lo < cal_va ? c_lo : cal_va;
-                u64 nhi = c_hi > cal_end ? c_hi : cal_end;
-                if (nhi - nlo <= 512ULL) {
-                    cal_va = nlo;
-                    cal_end = nhi;
+            for (int i = 0; i < count; i++) {
+                u8 op = list[i].op;
+                if ((op == OP_JCC || op == OP_JRCXZ) && (list[i].target & ~0xfffULL) != page) {
+                    u64 d = list[i].target > page ? (list[i].target - page) : (page - list[i].target);
+                    if (d <= 60000ULL) { interesting = true; break; }
                 }
             }
         }
     }
-    if (cal_va != 0ULL && cal_end > cal_va) {
-        u16 clen = (u16)(cal_end - cal_va);
-        bool cprev = false;
-        u64 cframe = ~0ULL;
-        if (cal_page == page) {
-            cframe = frame0;
-        } else if (page >= 4096ULL && cal_page == page - 4096ULL && frame1 == ~0ULL) {
-            u64 cgpa = 0;
-            if (fetch_walk(cal_va, &cgpa)) {
-                u64 fr = cgpa & ~0xfffULL;
-                if (fr < cfg.ram_size && !frame_allows_hot_smc(fr, cpl, tr_compat)) {
-                    cframe = fr;
-                    cprev = true;
+    if (!interesting)
+        return false;
+
+    u64 saved_lo = fetch_lo, saved_hi = fetch_hi;
+    u64 head_rip = list[0].rip;
+    u8 max_pages = t2_multipage_enabled() ? (u8)T2_MAX_PAGES : 1U;
+    T2RegionPages rp;
+    memset(&rp, 0, sizeof rp);
+    rp.view = (u16)(view >= 0 && view < MAX_VIEWS ? view : 0);
+    u32 p_lo[T2_MAX_PAGES], p_hi[T2_MAX_PAGES];
+    if (t2_rp_add_page(&rp, p_lo, p_hi, page, frame0, cpl, max_pages, page) < 0) {
+        fetch_lo = saved_lo; fetch_hi = saved_hi;
+        return false;
+    }
+
+    Insn pbuf[256];
+    int pcnt = 0;
+    u64 q[48];
+    int qh = 0, qt = 0;
+    q[qt++] = head_rip;
+    bool found_backedge = false;
+    bool has_jmpi = false;
+    int ic_total = 0;
+
+    while (qh < qt && pcnt < 256) {
+        u64 spc = q[qh++];
+        bool seen = false;
+        for (int i = 0; i < pcnt; i++)
+            if (pbuf[i].rip == spc) { seen = true; break; }
+        if (seen)
+            continue;
+        Insn bb[128];
+        int bc = 0;
+        bool ok = true;
+        while (pcnt + bc < 256 && bc < 128) {
+            bool hit = false;
+            for (int i = 0; i < pcnt; i++)
+                if (pbuf[i].rip == spc) { hit = true; break; }
+            for (int i = 0; !hit && i < bc; i++)
+                if (bb[i].rip == spc) { hit = true; break; }
+            if (hit)
+                break;
+            u64 spg = spc & ~0xfffULL;
+            u64 sfr = (spg == page) ? frame0 : (spg == page + 4096ULL ? frame1 : ~0ULL);
+            if (t2_rp_add_page(&rp, p_lo, p_hi, spg, sfr, cpl, max_pages, page) < 0) {
+                ok = false; break;
+            }
+            memset(&bb[bc], 0, sizeof(Insn));
+            x86_decode(spc, &bb[bc]);
+            Insn *in = &bb[bc];
+            if (in->op == OP_BAD || in->op == OP_UD || in->next <= in->rip || tr_t2_op_hard_forbidden(in)) {
+                ok = false; break;
+            }
+            u64 epg = (in->next - 1ULL) & ~0xfffULL;
+            if (epg != spg) {
+                u64 efr = (epg == page) ? frame0 : (epg == page + 4096ULL ? frame1 : ~0ULL);
+                if (t2_rp_add_page(&rp, p_lo, p_hi, epg, efr, cpl, max_pages, page) < 0) {
+                    ok = false; break;
                 }
             }
+            if (overlaps_any(pbuf, pcnt, in->rip, in->next)) {
+                ok = false; break;
+            }
+            bool stop_bb = false;
+            if (t2_is_call_or_ret_op(in->op)) {
+                if (t2_call_inline_candidate(in, head_rip, page, t2_multipage_enabled())) {
+                    u64 cpg = in->target & ~0xfffULL;
+                    u64 cfr = (cpg == page) ? frame0 : (cpg == page + 4096ULL ? frame1 : ~0ULL);
+                    if (t2_rp_add_page(&rp, p_lo, p_hi, cpg, cfr, cpl, max_pages, page) < 0) {
+                        if (t2_cold_exit_enabled() && (pcnt + bc) > 0) stop_bb = true;
+                        else { ok = false; break; }
+                    }
+                } else if (t2_ic_enabled() && in->op == OP_CALLI && ic_total < (int)T2_MAX_IC_SITES) {
+                    ic_total++;
+                } else if (t2_ic_enabled() && in->op == OP_JMPI && ic_total < (int)T2_MAX_IC_SITES) {
+                    ic_total++;
+                    has_jmpi = true;
+                    stop_bb = true;
+                    // Speculatively enqueue immediately following switch case (in->next) and any known IC target.
+                    u64 cands[2] = { in->next, tr_t2_ic_lookup_target((u32)key, in->rip, PIC_SLOT_NONE) };
+                    for (int ci = 0; ci < 2; ci++) {
+                        u64 t = cands[ci];
+                        if (t > head_rip && (t - head_rip) < 60000ULL && qt < 48) {
+                            bool dup = false;
+                            for (int k = 0; k < qt; k++) if (q[k] == t) { dup = true; break; }
+                            if (!dup) q[qt++] = t;
+                        }
+                    }
+                } else if (t2_cold_exit_enabled() && (pcnt + bc) > 0) {
+                    stop_bb = true;
+                } else {
+                    ok = false; break;
+                }
+            }
+            if ((in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP) && in->target == head_rip)
+                found_backedge = true;
+            spc = in->next;
+            bc++;
+            if (stop_bb || insn_is_terminator(in) ||
+                ((in->op == OP_JCC || in->op == OP_JRCXZ) && in->target == head_rip))
+                break;
         }
-        if (cframe < cfg.ram_size) {
-            if (out_cal_va) *out_cal_va = cal_va;
-            if (out_cal_len) *out_cal_len = clen;
-            if (out_cal_frame) *out_cal_frame = cframe;
-            if (out_cal_prev) *out_cal_prev = cprev;
+        if (!ok || bc == 0) {
+            if (pcnt == 0) {
+                fetch_lo = saved_lo; fetch_hi = saved_hi;
+                return false;
+            }
+            continue;
+        }
+        memcpy(&pbuf[pcnt], bb, (size_t)bc * sizeof(Insn));
+        int base = pcnt;
+        pcnt += bc;
+        for (int i = base; i < pcnt; i++) {
+            u8 op = pbuf[i].op;
+            if (op != OP_JCC && op != OP_JRCXZ && op != OP_JMP)
+                continue;
+            u64 t = pbuf[i].target;
+            if (t <= pbuf[i].rip || t < head_rip || (t - head_rip) >= 60000ULL)
+                continue;
+            bool dup = false;
+            for (int k = 0; k < qt; k++) if (q[k] == t) { dup = true; break; }
+            if (!dup && qt < 48)
+                q[qt++] = t;
         }
     }
-    *out_lo = snap_lo;
-    *out_hi = snap_hi;
+
+    fetch_lo = saved_lo;
+    fetch_hi = saved_hi;
+    if (!found_backedge || pcnt < 2)
+        return false;
+
+    for (int i = 1; i < pcnt; i++) {
+        Insn cur = pbuf[i];
+        int j = i - 1;
+        while (j >= 0 && pbuf[j].rip > cur.rip) {
+            pbuf[j + 1] = pbuf[j];
+            j--;
+        }
+        pbuf[j + 1] = cur;
+    }
+    if (pbuf[0].rip != head_rip)
+        return false;
+    int last_back = -1;
+    for (int i = 0; i < pcnt; i++) {
+        u8 op = pbuf[i].op;
+        if ((op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) && pbuf[i].target == head_rip)
+            last_back = i;
+    }
+    if (last_back < 1)
+        return false;
+    pcnt = last_back + 1;
+
+    // Rebuild exact T2RegionPages over the trimmed loop body [0 .. pcnt-1] (dropping any unreachable/post-loop pages).
+    T2RegionPages final_rp;
+    memset(&final_rp, 0, sizeof final_rp);
+    final_rp.view = rp.view;
+    if (t2_rp_add_page(&final_rp, p_lo, p_hi, page, frame0, cpl, max_pages, page) < 0)
+        return false;
+    for (int i = 0; i < pcnt; i++) {
+        const Insn *in = &pbuf[i];
+        u64 p0 = in->rip & ~0xfffULL;
+        u64 p1 = (in->next - 1ULL) & ~0xfffULL;
+        u64 fr0 = (p0 == page) ? frame0 : (p0 == page + 4096ULL ? frame1 : ~0ULL);
+        u64 fr1 = (p1 == page) ? frame0 : (p1 == page + 4096ULL ? frame1 : ~0ULL);
+        if (t2_rp_add_page(&final_rp, p_lo, p_hi, p0, fr0, cpl, max_pages, page) < 0)
+            return false;
+        if (p1 != p0 && t2_rp_add_page(&final_rp, p_lo, p_hi, p1, fr1, cpl, max_pages, page) < 0)
+            return false;
+        t2_rp_cover_range(&final_rp, p_lo, p_hi, in->rip, in->next);
+        if (t2_ic_enabled() && (in->op == OP_CALLI || in->op == OP_JMPI) &&
+            final_rp.ic_cnt < T2_MAX_IC_SITES) {
+            final_rp.ic[final_rp.ic_cnt++] = (T2IcSite){ in->rip, PIC_SLOT_NONE, in->op == OP_CALLI ? 1U : 0U, {0, 0, 0} };
+        }
+    }
+    for (int i = 0; i < pcnt; i++) {
+        const Insn *in = &pbuf[i];
+        if (!t2_call_inline_candidate(in, head_rip, page, t2_multipage_enabled()))
+            continue;
+        u64 cva = in->target;
+        u64 cpg = cva & ~0xfffULL;
+        u64 cfr = (cpg == page) ? frame0 : (cpg == page + 4096ULL ? frame1 : ~0ULL);
+        if (t2_rp_add_page(&final_rp, p_lo, p_hi, cpg, cfr, cpl, max_pages, page) < 0)
+            continue;
+        u64 cend = cva + 1024ULL;
+        if (cend > cpg + 4096ULL)
+            cend = cpg + 4096ULL;
+        t2_rp_cover_range(&final_rp, p_lo, p_hi, cva, cend);
+    }
+    if (final_rp.n_pages <= 1 && !has_jmpi)
+        return false;
+    if (!t2_rp_finalize(&final_rp, p_lo, p_hi))
+        return false;
+    *out_rp = final_rp;
     return true;
 }
 
 static bool t2_cross_page_loop_ok(const Insn *list, int count, u64 page, u64 frame0, u64 f1_cand, int cpl) {
-    if (!t2_enabled() || count < 2 || f1_cand == ~0ULL || f1_cand >= cfg.ram_size)
+    if (!t2_enabled() || !t2_multipage_enabled() || count < 2 || f1_cand == ~0ULL || f1_cand >= cfg.ram_size)
         return false;
     int tgt_idx[MAX_INSNS];
     for (int i = 0; i < count; i++) {
@@ -3139,9 +3722,8 @@ static bool t2_cross_page_loop_ok(const Insn *list, int count, u64 page, u64 fra
     }
     if (!crosses)
         return false;
-    u64 slo = 0, shi = 0;
-    return t2_compute_snap_window_ex(list, count, tgt_idx, h, page, frame0, f1_cand, cpl,
-                                     &slo, &shi, NULL, NULL, NULL, NULL);
+    T2RegionPages tmp_rp;
+    return t2_build_region_pages(list, count, tgt_idx, h, 0, page, frame0, f1_cand, cpl, &tmp_rp);
 }
 
 static u16 aot_build_flags(void) {
@@ -3247,25 +3829,63 @@ static void aot_apply_live_eager_links(u32 *start, u32 code_words, const AotCapt
     }
 }
 
-void tr_aot_record_t2(u64 frame0, u64 head_rip, u8 cpl, bool compat,
-                      const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
-                      const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
-                      const AotCapture *cap) {
-    if (!tr_aot_active || !aot_cache || !cap || cap->ineligible || frame0 >= cfg.ram_size)
+static u64 aot_compute_mp_page_hash(const T2RegionPages *rp) {
+    if (!aot_cache || !rp || rp->n_pages == 0 || rp->n_pages > T2_MAX_PAGES)
+        return 0ULL;
+    if (rp->n_pages == 1) {
+        if (rp->pages[0].frame_gpa >= cfg.ram_size)
+            return 0ULL;
+        return aot_hash_frame_cached(aot_cache, rp->pages[0].frame_gpa, ram_at(rp->pages[0].frame_gpa));
+    }
+    u64 p0 = rp->pages[0].page_va;
+    int ord[T2_MAX_PAGES];
+    for (int i = 0; i < rp->n_pages; i++)
+        ord[i] = i;
+    for (int i = 1; i < rp->n_pages; i++) {
+        for (int j = i + 1; j < rp->n_pages; j++) {
+            i64 di = (i64)(rp->pages[ord[i]].page_va - p0);
+            i64 dj = (i64)(rp->pages[ord[j]].page_va - p0);
+            if (dj < di) {
+                int tmp = ord[i]; ord[i] = ord[j]; ord[j] = tmp;
+            }
+        }
+    }
+    u64 buf[1 + T2_MAX_PAGES * 2];
+    int n = 0;
+    buf[n++] = (u64)rp->n_pages | (0x54324D50ULL << 32);
+    for (int i = 0; i < rp->n_pages; i++) {
+        const T2PageSlice *s = &rp->pages[ord[i]];
+        if (s->frame_gpa >= cfg.ram_size)
+            return 0ULL;
+        buf[n++] = (u64)(s->page_va - p0);
+        buf[n++] = aot_hash_frame_cached(aot_cache, s->frame_gpa, ram_at(s->frame_gpa));
+    }
+    return aot_xxh64(buf, (size_t)n * sizeof(u64), 0xA0772A07ULL);
+}
+
+void tr_aot_record_t2_mp(const T2RegionPages *rp, u64 head_rip, u64 pcm_base_rip, u8 cpl, bool compat,
+                         const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
+                         const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
+                         const AotCapture *cap) {
+    if (!tr_aot_active || !aot_cache || !cap || cap->ineligible || !rp || rp->n_pages == 0 || rp->n_pages > T2_MAX_PAGES)
+        return;
+    if (pcm_base_rip > head_rip || (head_rip - pcm_base_rip) > 0xFFFFULL)
         return;
     AotCapture full_cap = *cap;
     for (u32 k = 0; k < bail_cnt; k++)
         aot_capture_add(&full_cap, bail_sites[k], AOT_RELOC_T2_BAILOUT, 0, 0);
     if (full_cap.ineligible)
         return;
-    u64 page_hash = aot_hash_frame_cached(aot_cache, frame0, ram_at(frame0));
+    u64 page_hash = aot_compute_mp_page_hash(rp);
+    if (!page_hash)
+        return;
     AotBlockView v;
     memset(&v, 0, sizeof v);
     v.key.page_hash = page_hash;
     v.key.abi_hash = aot_abi_hash;
     v.key.mode_bits = aot_build_mode_bits((int)cpl, compat, true);
     v.key.page_offset = (u16)(head_rip & 0xFFFULL);
-    v.key.flags = aot_build_flags();
+    v.key.flags = (u16)(aot_build_flags() | (rp->n_pages > 1 ? AOT_FLAG_T2_MULTIPAGE : 0U));
     v.orig_rip = head_rip;
     v.code = code;
     v.code_words = code_words;
@@ -3274,12 +3894,26 @@ void tr_aot_record_t2(u64 frame0, u64 head_rip, u8 cpl, bool compat,
     v.relocs = full_cap.relocs;
     v.reloc_count = (u16)full_cap.count;
     v.t2_patch_word_off = AOT_NO_PATCH_WORD;
+    v.t2_head_off = (u16)(head_rip - pcm_base_rip);
     v.priority = AOT_PRIO_TIER2;
     if (trap_meta) {
         v.has_t2_meta = true;
         v.t2_meta = *trap_meta;
     }
-    (void)aot_record(aot_cache, &v);
+    if (aot_record(aot_cache, &v))
+        aot_maybe_save_async(aot_cache, 65536U);
+}
+
+void tr_aot_record_t2(u64 frame0, u64 head_rip, u8 cpl, bool compat,
+                      const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
+                      const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
+                      const AotCapture *cap) {
+    T2RegionPages rp;
+    memset(&rp, 0, sizeof rp);
+    rp.n_pages = 1;
+    rp.pages[0] = (T2PageSlice){ head_rip & ~0xfffULL, frame0, 0, 4096 };
+    tr_aot_record_t2_mp(&rp, head_rip, head_rip, cpl, compat, code, code_words, pcm, pcm_count,
+                        trap_meta, bail_sites, bail_cnt, cap);
 }
 
 void tr_aot_flush(void) {
@@ -3419,12 +4053,12 @@ typedef struct {
     u64 aot_page_hash;
     bool aot_record_eligible;
     bool t2_has_loop;
-    bool t2_frame1_prev;
+    bool t2_rp_ok;
     u32 t2_patch_off; // word offset relative to start, or ~0U
     u16 aot_t2_patch_off, aot_t2_head_off, aot_t2_min_off, aot_t2_span_bytes;
     u64 t2_head_rip;
-    u64 t2_cal_va, t2_cal_frame;
-    u16 t2_cal_len;
+    T2RegionPages t2_rp;
+    u64 t2_fgen[T2_MAX_PAGES];
 
     BlockStatsDelta sdelta;
 
@@ -3442,7 +4076,7 @@ typedef struct {
     Insn list[MAX_INSNS];
     ParStubSite stubs[PAR_MAX_STUBS];
     ParLinkSite links[PAR_MAX_LINKS];
-    struct { u32 add_off; u32 meta_slot_off; u32 cold_add_off; u8 ways; } pics[MAX_PIC_SITES];
+    struct { u32 add_off; u32 meta_slot_off; u32 cold_add_off; u8 ways; u64 site_rip; } pics[MAX_PIC_SITES];
     AotCapture aot_cap;
 } ParScratch;
 
@@ -3474,7 +4108,7 @@ void tr_par_record_cc_branch(u32 word_off, AotCcBranchKind kind, u32 lit_off) {
     ps->links[ps->link_cnt++] = (ParLinkSite){ word_off, lit_off, (u8)kind };
 }
 
-void tr_par_record_pic(u32 add_off, u32 meta_slot_off, u32 cold_add_off, u8 ways) {
+void tr_par_record_pic(u32 add_off, u32 meta_slot_off, u32 cold_add_off, u8 ways, u64 site_rip) {
     ParScratch *ps = tls_par;
     if (!ps || ps->pic_cnt >= MAX_PIC_SITES) {
         if (ps)
@@ -3485,6 +4119,7 @@ void tr_par_record_pic(u32 add_off, u32 meta_slot_off, u32 cold_add_off, u8 ways
     ps->pics[ps->pic_cnt].meta_slot_off = meta_slot_off;
     ps->pics[ps->pic_cnt].cold_add_off = cold_add_off;
     ps->pics[ps->pic_cnt].ways = ways;
+    ps->pics[ps->pic_cnt].site_rip = site_rip;
     ps->pic_cnt++;
 }
 
@@ -4081,9 +4716,8 @@ typedef struct {
     u32 pcm_written;
     u16 aot_t2_patch_off, aot_t2_head_off, aot_t2_min_off, aot_t2_span_bytes;
     u64 t2_head_rip;
-    u64 t2_cal_va, t2_cal_frame;
-    u16 t2_cal_len;
-    bool t2_cal_prev;
+    T2RegionPages t2_rp;
+    bool t2_rp_ok;
     bool t2_no_aot;
     bool overflow;
 } ColdEmitOut;
@@ -4339,7 +4973,7 @@ static _Thread_local YmmInsnHint tr_ymm_hints[MAX_INSNS];
 
 // Shared cold emission engine: writes ARM64 into `start` (either live cc_base or thread-local ParScratch.code)
 // and PcMap into `pcm_dst[0..pcm_cap)`. Zero shared mutable global writes when `tr_par_active == true`.
-static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u64 frame0, u64 frame1,
+static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool single, u64 frame0, u64 frame1,
                             Insn *list, int count, u32 *start, u32 code_cap,
                             PcMap *pcm_dst, u32 pcm_cap, BlockStatsDelta *sdelta, ColdEmitOut *out) {
     memset(out, 0, sizeof *out);
@@ -4467,16 +5101,37 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
     }
 
     int t2_head_i = -1;
+    T2RegionPages t2_rp;
+    memset(&t2_rp, 0, sizeof t2_rp);
+    bool t2_rp_ok = false;
+    cur_t2_ic_cnt = 0;
     if (!single && (cpl == 3 || t2_eager_mode()) &&
         frame0 != ~0ULL && frame0 < cfg.ram_size &&
         !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs) {
         if (frame1 == ~0ULL) {
             t2_head_i = t2_find_clean_loop(list, count, tgt_idx, page);
+            if (t2_head_i < 0 && t2_probe_multipage_loop(view, key, list, count, page, frame0, frame1, cpl, &t2_rp)) {
+                t2_head_i = 0;
+                t2_rp_ok = true;
+            }
             if (t2_head_i < 0)
                 t2_head_i = t2_find_acyclic_candidate(list, count, page);
-        } else if (frame1 < cfg.ram_size && !frame_allows_hot_smc(frame1, cpl, tr_compat) &&
-                   count >= 2 && list[count - 1].next > page + 4096ULL) {
-            t2_head_i = t2_find_clean_loop(list, count, tgt_idx, page);
+        } else if (frame1 < cfg.ram_size && !frame_allows_hot_smc(frame1, cpl, tr_compat)) {
+            if (t2_multipage_enabled() && count >= 2 && list[count - 1].next > page + 4096ULL)
+                t2_head_i = t2_find_clean_loop(list, count, tgt_idx, page);
+            if (t2_head_i < 0 && t2_probe_multipage_loop(view, key, list, count, page, frame0, frame1, cpl, &t2_rp)) {
+                t2_head_i = 0;
+                t2_rp_ok = true;
+            }
+        }
+        if (t2_head_i >= 0 && !t2_rp_ok) {
+            t2_rp_ok = t2_build_region_pages(list, count, tgt_idx, t2_head_i, view, page, frame0, frame1, cpl, &t2_rp);
+            if (!t2_rp_ok)
+                t2_head_i = -1;
+        }
+        if (t2_head_i >= 0 && t2_rp_ok) {
+            for (u8 k = 0; k < t2_rp.ic_cnt && k < T2_MAX_IC_SITES; k++)
+                cur_t2_ic_rips[cur_t2_ic_cnt++] = t2_rp.ic[k].site_rip;
         }
     }
     out->t2_head_i = t2_head_i;
@@ -5207,6 +5862,15 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
             }
         }
         u32 *lookup = tr_cc;
+        if (ways == 1U && pic_sites[i].record_ic) {
+            // Cold-miss IC target recorder (5 insns, preserves NZCV): records target RIP in pic_ent[0] when epoch == 0.
+            E(0x926CAE56u); // and x22, x18, #0xfffffffffff00000
+            cold_add = tr_cc;
+            add_imm_lsl12(1, 0, 0, S2, S2, 0x100);     // +0 add x22, x22, #(0x100+page), lsl #12
+            E(0xF9400000u | (u32)S2 << 5 | (u32)S3);   // +1 ldr x23, [x22, #(idx*16+8)] (cached_epoch)
+            cbz(1, 1, S3, 2);                          // +2 cbnz x23, +2 (skip if live PIC entry)
+            E(0xF9000000u | (u32)S2 << 5 | (u32)S0);   // +3 str x16, [x22, #(idx*16)] (record target RIP)
+        }
         tr_aot_note_stub(tr_cc, sid, true);
         bl_rel((int)((i64)(stub_va - tr_cc_va(tr_cc)) / 4));
         if (is_call) {
@@ -5232,88 +5896,112 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
         pic_sites[i].meta_slot_site = meta_slot0;
         pic_sites[i].cold_add_site = cold_add;
         fix(pic_sites[i].cbnz_site, 0, miss0);
-        tr_aot_note_pic(pic_sites[i].add_site, meta_slot0, cold_add, (u8)(ways | (is_call ? 0x80U : 0U)));
+        tr_aot_note_pic(pic_sites[i].add_site, meta_slot0, cold_add,
+                        (u8)(ways | (is_call ? 0x80U : 0U)), pic_sites[i].site_rip);
     }
+    cur_t2_ic_cnt = 0;
     sdelta->exit_words = (u32)(tr_cc - tail);
     out->pcm_written = pcm_n;
     out->t2_patch_off = t2_patch_off;
 
-    if (t2_head_i >= 0 && t2_patch_off != ~0U) {
-        u64 snap_lo = 0, snap_hi = 0, cal_va = 0, cal_fr = ~0ULL;
-        u16 cal_len = 0;
-        bool cal_prev = false;
-        if (t2_compute_snap_window_ex(list, count, tgt_idx, t2_head_i, page, frame0, frame1, cpl,
-                                      &snap_lo, &snap_hi, &cal_va, &cal_len, &cal_fr, &cal_prev)) {
-            out->t2_head_rip = list[t2_head_i].rip;
-            out->aot_t2_min_off = (u16)(snap_lo & 0xfffULL);
-            out->aot_t2_span_bytes = (u16)(snap_hi - snap_lo);
-            out->t2_cal_va = cal_va;
-            out->t2_cal_len = cal_len;
-            out->t2_cal_frame = cal_fr;
-            out->t2_cal_prev = cal_prev;
-            out->t2_no_aot = (frame1 != ~0ULL || cal_len > 0);
-            if (!out->t2_no_aot && t2_patch_off < AOT_NO_PATCH_WORD) {
-                out->aot_t2_patch_off = (u16)t2_patch_off;
-                out->aot_t2_head_off = (u16)(list[t2_head_i].rip - rip);
-            }
+    if (t2_head_i >= 0 && t2_patch_off != ~0U && t2_rp_ok) {
+        out->t2_head_rip = list[t2_head_i].rip;
+        out->t2_rp = t2_rp;
+        out->t2_rp_ok = true;
+        out->aot_t2_min_off = t2_rp.pages[0].snap_off;
+        out->aot_t2_span_bytes = t2_rp.pages[0].snap_len;
+        out->t2_no_aot = (frame1 != ~0ULL || t2_rp.n_pages > 1 || t2_rp.ic_cnt > 0);
+        if (!out->t2_no_aot && t2_patch_off < AOT_NO_PATCH_WORD) {
+            out->aot_t2_patch_off = (u16)t2_patch_off;
+            out->aot_t2_head_off = (u16)(list[t2_head_i].rip - rip);
         }
     }
 }
 
-static void tr_aot_promote_t2_post(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key, u8 cpl, bool compat,
-                                   u32 entry_word, u32 arm_words, u32 t2_patch_word,
-                                   u64 rip, u64 head_rip, u64 frame0, u64 aot_page_hash,
-                                   u16 t2_min_off, u16 t2_span_bytes) {
+// AOT Tier-2 cold-start direct attach (works for BOTH cold and AOT-hit Tier-1, 1-page AND multi-page Tier-2 entries!).
+static bool tr_aot_promote_t2_mp(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key, u8 cpl, bool compat,
+                                 u32 entry_word, u32 arm_words, u32 t2_patch_word,
+                                 u64 rip, u64 head_rip, const T2RegionPages *rp,
+                                 bool already_registered) {
     bool promoted = false;
-    if (tr_aot_active && aot_cache && t2_enabled() && t2_span_bytes > 0 &&
-        (u32)t2_min_off + t2_span_bytes <= 4096U && frame0 < cfg.ram_size) {
-        AotKey t2key = {
-            .page_hash = aot_page_hash,
-            .abi_hash = aot_abi_hash,
-            .mode_bits = aot_build_mode_bits((int)cpl, compat, true),
-            .page_offset = (u16)(head_rip & 0xFFFULL),
-            .flags = aot_build_flags(),
-        };
-        AotBlockView t2view;
-        if (aot_lookup(aot_cache, &t2key, &t2view) && t2view.code_words <= 8192U && t2view.pcm_count <= 1024U) {
-            u32 t2_buf[8192];
-            PcMap t2_pcm[1024];
-            u32 bail_sites[32];
-            u32 bail_cnt = 0;
-            bool bail_ok = true;
-            bool has_stub = false;
-            for (u16 ri = 0; ri < t2view.reloc_count; ri++) {
-                if (t2view.relocs[ri].type == AOT_RELOC_T2_BAILOUT) {
-                    if (bail_cnt >= 32U) { bail_ok = false; break; }
-                    bail_sites[bail_cnt++] = t2view.relocs[ri].word_off;
-                } else if (t2view.relocs[ri].type == AOT_RELOC_STUB_BRANCH) {
-                    has_stub = true;
+    if (tr_aot_active && aot_cache && t2_enabled() && t2_aot_direct_enabled() &&
+        rp && rp->n_pages >= 1 && rp->n_pages <= T2_MAX_PAGES && rp->ic_cnt == 0) {
+        u64 mp_hash = aot_compute_mp_page_hash(rp);
+        if (mp_hash) {
+            AotKey t2key = {
+                .page_hash = mp_hash,
+                .abi_hash = aot_abi_hash,
+                .mode_bits = aot_build_mode_bits((int)cpl, compat, true),
+                .page_offset = (u16)(head_rip & 0xFFFULL),
+                .flags = (u16)(aot_build_flags() | (rp->n_pages > 1 ? AOT_FLAG_T2_MULTIPAGE : 0U)),
+            };
+            AotBlockView t2view;
+            if (aot_lookup(aot_cache, &t2key, &t2view) &&
+                t2view.code_words > 0 && t2view.code_words <= 12288U && t2view.pcm_count <= 1536U) {
+                u32 t2_buf[12288];
+                PcMap t2_pcm[1536];
+                u32 bail_sites[32];
+                u32 bail_cnt = 0;
+                T2StubReloc stub_relocs[T2_MAX_STUB_RELOCS];
+                u32 stub_cnt = 0;
+                bool reloc_ok = true;
+                for (u16 ri = 0; ri < t2view.reloc_count; ri++) {
+                    const AotReloc *r = &t2view.relocs[ri];
+                    if (r->type == AOT_RELOC_T2_BAILOUT) {
+                        if (bail_cnt >= 32U) { reloc_ok = false; break; }
+                        bail_sites[bail_cnt++] = r->word_off;
+                    } else if (r->type == AOT_RELOC_STUB_BRANCH) {
+                        if (stub_cnt >= T2_MAX_STUB_RELOCS) { reloc_ok = false; break; }
+                        stub_relocs[stub_cnt++] = (T2StubReloc){
+                            r->word_off, (u8)(r->aux & 0x7FU), (u8)((r->aux & 0x80U) ? 1U : 0U), 0
+                        };
+                    }
                 }
-            }
-            if (bail_ok && !has_stub) {
-                u64 t2_base_va = tr_cc_va(cc_base + (part ? CC_T2_WORD1 : CC_T2_WORD0));
-                if (aot_materialize(aot_cache, &t2view, head_rip, t2_buf, 8192U,
-                                    t2_pcm, 1024U, t2_base_va, (int)part,
-                                    &aot_stubs, NULL, NULL)) {
-                    promoted = tr_t2_publish(idx, part, slot, t2_ep, head_rip,
-                                             key, cpl, compat, t2_patch_word,
-                                             frame0, t2_min_off, t2_span_bytes,
-                                             ram_at(frame0 + t2_min_off),
-                                             t2_buf, t2view.code_words, t2_pcm, t2view.pcm_count,
-                                             t2view.has_t2_meta ? &t2view.t2_meta : NULL,
-                                             bail_cnt ? bail_sites : NULL, bail_cnt);
+                if (reloc_ok) {
+                    u64 t2_base_va = tr_cc_va(cc_base + (part ? CC_T2_WORD1 : CC_T2_WORD0));
+                    if (aot_materialize(aot_cache, &t2view, head_rip, t2_buf, 12288U,
+                                        t2_pcm, 1536U, t2_base_va, (int)part,
+                                        &aot_stubs, NULL, NULL)) {
+                        const u8 *snap_ptrs[T2_MAX_PAGES];
+                        bool ptrs_ok = true;
+                        for (u8 p = 0; p < rp->n_pages; p++) {
+                            if (rp->pages[p].frame_gpa >= cfg.ram_size ||
+                                (u32)rp->pages[p].snap_off + rp->pages[p].snap_len > 4096U ||
+                                rp->pages[p].snap_len == 0) {
+                                ptrs_ok = false;
+                                break;
+                            }
+                            snap_ptrs[p] = ram_at(rp->pages[p].frame_gpa + rp->pages[p].snap_off);
+                        }
+                        if (ptrs_ok) {
+                            u64 pcm_base_rip = (t2view.t2_head_off <= head_rip) ? (head_rip - t2view.t2_head_off) : head_rip;
+                            promoted = tr_t2_publish_mp(idx, part, slot, t2_ep, head_rip, pcm_base_rip,
+                                                        key, cpl, compat, t2_patch_word,
+                                                        rp->pages, (int)rp->n_pages, snap_ptrs,
+                                                        t2_buf, t2view.code_words, t2_pcm, t2view.pcm_count,
+                                                        t2view.has_t2_meta ? &t2view.t2_meta : NULL,
+                                                        bail_cnt ? bail_sites : NULL, bail_cnt,
+                                                        stub_cnt ? stub_relocs : NULL, stub_cnt);
+                        }
+                    }
                 }
             }
         }
     }
-    if (!promoted && t2_enabled() && t2_span_bytes > 0 && (u32)t2_min_off + t2_span_bytes <= 4096U &&
+    if (promoted) {
+        if (already_registered)
+            t2_mark_promoted(idx);
+        t2_note_aot_direct(rp && rp->n_pages > 1);
+        return true;
+    }
+    if (!already_registered && t2_enabled() && rp && rp->n_pages >= 1 &&
         !__atomic_load_n(&hblocks[idx].dead, __ATOMIC_ACQUIRE)) {
-        t2_register_loop(idx, part, slot, entry_word, arm_words,
-                         t2_patch_word, rip, head_rip, frame0,
-                         t2_min_off, t2_span_bytes, key, cpl, compat, t2_ep);
+        t2_register_loop_mp(idx, part, slot, entry_word, arm_words,
+                            t2_patch_word, rip, head_rip, rp, key, cpl, compat, t2_ep);
         if (t2_eager_mode())
             t2_eager_promote_now(idx);
     }
+    return false;
 }
 
 static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool single);
@@ -5376,10 +6064,9 @@ bool tr_translate_try_prepare_unlocked(int view, uint64_t cr3, int cpl, bool com
     ps->res_kind = PAR_RES_NONE;
     ps->need_post = false;
     ps->par_overflow = false;
-    ps->t2_frame1_prev = false;
-    ps->t2_cal_va = 0ULL;
-    ps->t2_cal_len = 0;
-    ps->t2_cal_frame = ~0ULL;
+    ps->t2_rp_ok = false;
+    memset(&ps->t2_rp, 0, sizeof ps->t2_rp);
+    memset(ps->t2_fgen, 0, sizeof ps->t2_fgen);
 
     tr_translate_prepare();
     return true;
@@ -5408,7 +6095,8 @@ bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t ri
             stats.par_fast_hits++;
             out->arm = tr_cc_va(cc_base + hblocks[hit - 1].entry_word);
             out->frames[0] = hblocks[hit - 1].frame[0];
-            out->frames[1] = hblocks[hit - 1].frame[1];
+            out->frames[1] = hb_next_page_frame(&hblocks[hit - 1]);
+            tr_code_page_note(view, cpl, compat, rip, hblocks[hit - 1].frame[0]);
             return true;
         }
     }
@@ -5494,10 +6182,9 @@ bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t ri
     ps->res_kind = PAR_RES_NONE;
     ps->need_post = false;
     ps->par_overflow = false;
-    ps->t2_frame1_prev = false;
-    ps->t2_cal_va = 0ULL;
-    ps->t2_cal_len = 0;
-    ps->t2_cal_frame = ~0ULL;
+    ps->t2_rp_ok = false;
+    memset(&ps->t2_rp, 0, sizeof ps->t2_rp);
+    memset(ps->t2_fgen, 0, sizeof ps->t2_fgen);
     return false;
 }
 
@@ -5529,6 +6216,7 @@ void tr_translate_prepare(void) {
     ps->aot_page_hash = 0;
     ps->aot_record_eligible = false;
     ps->t2_has_loop = false;
+    ps->t2_rp_ok = false;
     ps->t2_patch_off = ~0U;
     ps->aot_t2_patch_off = AOT_NO_PATCH_WORD;
     ps->aot_t2_head_off = 0;
@@ -5536,10 +6224,8 @@ void tr_translate_prepare(void) {
     ps->aot_t2_span_bytes = 0;
     ps->t2_head_rip = 0;
     ps->par_overflow = false;
-    ps->t2_frame1_prev = false;
-    ps->t2_cal_va = 0ULL;
-    ps->t2_cal_len = 0;
-    ps->t2_cal_frame = ~0ULL;
+    memset(&ps->t2_rp, 0, sizeof ps->t2_rp);
+    memset(ps->t2_fgen, 0, sizeof ps->t2_fgen);
     block_stats_reset(&ps->sdelta);
 
     // Hot-SMC anonymous JIT pages emit inline entry verification in do_translate and never touch AOT cache.
@@ -5584,6 +6270,7 @@ void tr_translate_prepare(void) {
                         ps->pics[ps->pic_cnt].meta_slot_off = r->aux2;
                         ps->pics[ps->pic_cnt].cold_add_off = r->pad;
                         ps->pics[ps->pic_cnt].ways = r->aux ? r->aux : 1U;
+                        ps->pics[ps->pic_cnt].site_rip = 0ULL;
                         ps->pic_cnt++;
                     }
                 }
@@ -5602,6 +6289,14 @@ void tr_translate_prepare(void) {
                     ps->aot_t2_min_off = aview.t2_min_off;
                     ps->aot_t2_span_bytes = aview.t2_span_bytes;
                     ps->t2_head_rip = ps->rip + aview.t2_head_off;
+                    if (ps->t2_has_loop && aview.t2_span_bytes > 0 &&
+                        (u32)aview.t2_min_off + aview.t2_span_bytes <= 4096U) {
+                        ps->t2_rp.n_pages = 1;
+                        ps->t2_rp.ic_cnt = 0;
+                        ps->t2_rp.view = (u16)(ps->view >= 0 && ps->view < MAX_VIEWS ? ps->view : 0);
+                        ps->t2_rp.pages[0] = (T2PageSlice){ ps->page, ps->frame0, aview.t2_min_off, aview.t2_span_bytes };
+                        ps->t2_rp_ok = true;
+                    }
                     ps->res_kind = PAR_RES_AOT_HIT;
                     ps->prep_ticks = mach_absolute_time() - prep_t0;
                     return;
@@ -5617,7 +6312,7 @@ void tr_translate_prepare(void) {
     Insn *list = ps->list;
     int count = 0;
     u64 pc = ps->rip, page = ps->page, gpa1 = ~0ULL, frame;
-    bool allow_cross_t2 = t2_enabled() && (ps->cpl == 3 || t2_eager_mode()) &&
+    bool allow_cross_t2 = t2_enabled() && t2_multipage_enabled() && (ps->cpl == 3 || t2_eager_mode()) &&
                           !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs &&
                           ps->frame0 != ~0ULL && ps->frame0 < cfg.ram_size;
     bool allow_lookahead = t2_enabled() && !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs;
@@ -5785,7 +6480,7 @@ void tr_translate_prepare(void) {
     tr_par_active = true;
     tr_par_block_start = ps->code;
     ColdEmitOut ceo;
-    emit_cold_block(ps->key, ps->rip, page, ps->cpl, false, ps->frame0, ps->frame1,
+    emit_cold_block(ps->view, ps->key, ps->rip, page, ps->cpl, false, ps->frame0, ps->frame1,
                     list, count, ps->code, PAR_CODE_CAP, ps->pcm, PAR_PCM_CAP,
                     &ps->sdelta, &ceo);
     u32 emitted_words = (u32)(tr_cc - ps->code);
@@ -5802,35 +6497,31 @@ void tr_translate_prepare(void) {
         ps->prep_ticks = mach_absolute_time() - prep_t0;
         return;
     }
-    if (ceo.t2_cal_prev && ceo.t2_cal_len > 0 && ceo.t2_cal_frame < cfg.ram_size && ps->frame1 == ~0ULL) {
+    if (ceo.t2_rp_ok && (ceo.t2_rp.n_pages > 1 || ceo.t2_rp.ic_cnt > 0)) {
         if ((ps->key & KEY_USER_FRAME) == KEY_USER_FRAME && ps->frame0 < cfg.ram_size) {
             uframe_cross_mark(ps->frame0 >> 12);
             ps->res_kind = PAR_RES_COLD;
             ps->prep_ticks = mach_absolute_time() - prep_t0;
             return;
         }
-        u64 cframe;
-        if (cal_frame_unprotected(ceo.t2_cal_va, &cframe)) {
-            ps->res_kind = PAR_RES_UNPROTECTED;
-            ps->fault_or_unprot = cframe + 1;
-            ps->prep_ticks = mach_absolute_time() - prep_t0;
-            return;
+        for (u8 p = 1; p < ceo.t2_rp.n_pages; p++) {
+            u64 cframe;
+            if (extra_frame_unprotected(ceo.t2_rp.pages[p].page_va, &cframe)) {
+                ps->res_kind = PAR_RES_UNPROTECTED;
+                ps->fault_or_unprot = cframe + 1;
+                ps->prep_ticks = mach_absolute_time() - prep_t0;
+                return;
+            }
+            ps->t2_fgen[p] = __atomic_load_n(&tr_frame_inval_gen[(ceo.t2_rp.pages[p].frame_gpa >> 12) & (PAR_GEN_BUCKETS - 1U)], __ATOMIC_ACQUIRE);
         }
-        ps->t2_frame1_prev = true;
-        ps->t2_cal_va = ceo.t2_cal_va;
-        ps->t2_cal_len = ceo.t2_cal_len;
-        ps->t2_cal_frame = ceo.t2_cal_frame;
-        ps->fgen1 = __atomic_load_n(&tr_frame_inval_gen[(ceo.t2_cal_frame >> 12) & (PAR_GEN_BUCKETS - 1U)], __ATOMIC_ACQUIRE);
-    } else if (ceo.t2_cal_len > 0) {
-        ps->t2_cal_va = ceo.t2_cal_va;
-        ps->t2_cal_len = ceo.t2_cal_len;
-        ps->t2_cal_frame = ceo.t2_cal_frame;
     }
 
     ps->code_words = emitted_words;
     ps->pcm_count = ceo.pcm_written;
     ps->aot_record_eligible = aot_ok;
-    ps->t2_has_loop = (ceo.t2_head_i >= 0 && ceo.t2_patch_off != ~0U);
+    ps->t2_has_loop = (ceo.t2_head_i >= 0 && ceo.t2_patch_off != ~0U && ceo.t2_rp_ok);
+    ps->t2_rp_ok = ceo.t2_rp_ok;
+    ps->t2_rp = ceo.t2_rp;
     ps->t2_patch_off = ceo.t2_patch_off;
     ps->aot_t2_patch_off = ceo.aot_t2_patch_off;
     ps->aot_t2_head_off = ceo.aot_t2_head_off;
@@ -5838,7 +6529,8 @@ void tr_translate_prepare(void) {
     ps->aot_t2_span_bytes = ceo.aot_t2_span_bytes;
     ps->t2_head_rip = ceo.t2_head_rip;
 
-    if (ps->frame1 == ~0ULL && ps->frame0 < cfg.ram_size && fetch_lo < fetch_hi) {
+    if (ps->frame1 == ~0ULL && (!ps->t2_rp_ok || ps->t2_rp.n_pages <= 1) &&
+        ps->frame0 < cfg.ram_size && fetch_lo < fetch_hi) {
         u64 page_end = page + 4096;
         u64 lo = fetch_lo < page ? page : fetch_lo;
         u64 hi = fetch_hi < page_end ? fetch_hi : page_end;
@@ -5905,7 +6597,7 @@ int tr_translate_commit(TrResult *out) {
             stats.shared_found++;
         out->arm = tr_cc_va(cc_base + hblocks[dup - 1].entry_word);
         out->frames[0] = hblocks[dup - 1].frame[0];
-        out->frames[1] = hblocks[dup - 1].frame[1];
+        out->frames[1] = hb_next_page_frame(&hblocks[dup - 1]);
         stats.translate_ns += ps->prep_ticks + (mach_absolute_time() - com_t0);
         return 1;
     }
@@ -5936,9 +6628,13 @@ int tr_translate_commit(TrResult *out) {
         out->unprotected = frame + 1;
         return 1;
     }
-    if (ps->t2_frame1_prev && ps->t2_cal_len > 0 && cal_frame_unprotected(ps->t2_cal_va, &frame)) {
-        out->unprotected = frame + 1;
-        return 1;
+    if (ps->t2_rp_ok && ps->t2_rp.n_pages > 1) {
+        for (u8 p = 1; p < ps->t2_rp.n_pages; p++) {
+            if (extra_frame_unprotected(ps->t2_rp.pages[p].page_va, &frame)) {
+                out->unprotected = frame + 1;
+                return 1;
+            }
+        }
     }
     if (__atomic_load_n(&tr_pt_inval_gen, __ATOMIC_ACQUIRE) != ps->pt_gen) {
         u64 g0 = 0, g1 = 0;
@@ -5954,10 +6650,12 @@ int tr_translate_commit(TrResult *out) {
                 return 0;
             }
         }
-        if (ps->t2_frame1_prev && ps->t2_cal_len > 0) {
-            if (!fetch_walk(ps->t2_cal_va, &g1) || (g1 & ~0xfffULL) != ps->t2_cal_frame) {
-                stats.par_retries++;
-                return 0;
+        if (ps->t2_rp_ok && ps->t2_rp.n_pages > 1) {
+            for (u8 p = 1; p < ps->t2_rp.n_pages; p++) {
+                if (!fetch_walk(ps->t2_rp.pages[p].page_va, &g1) || (g1 & ~0xfffULL) != ps->t2_rp.pages[p].frame_gpa) {
+                    stats.par_retries++;
+                    return 0;
+                }
             }
         }
     }
@@ -5971,14 +6669,18 @@ int tr_translate_commit(TrResult *out) {
         stats.par_retries++;
         return 0;
     }
-    if (ps->t2_frame1_prev && ps->t2_cal_frame != ~0ULL &&
-        __atomic_load_n(&tr_frame_inval_gen[(ps->t2_cal_frame >> 12) & (PAR_GEN_BUCKETS - 1U)], __ATOMIC_ACQUIRE) != ps->fgen1) {
-        stats.par_retries++;
-        return 0;
+    if (ps->t2_rp_ok && ps->t2_rp.n_pages > 1) {
+        for (u8 p = 1; p < ps->t2_rp.n_pages; p++) {
+            u64 fr = ps->t2_rp.pages[p].frame_gpa;
+            if (__atomic_load_n(&tr_frame_inval_gen[(fr >> 12) & (PAR_GEN_BUCKETS - 1U)], __ATOMIC_ACQUIRE) != ps->t2_fgen[p] ||
+                frame_allows_hot_smc(fr, ps->cpl, ps->compat)) {
+                stats.par_retries++;
+                return 0;
+            }
+        }
     }
     if ((ps->frame0 != ~0ULL && frame_allows_hot_smc(ps->frame0, ps->cpl, ps->compat)) ||
-        (ps->frame1 != ~0ULL && frame_allows_hot_smc(ps->frame1, ps->cpl, ps->compat)) ||
-        (ps->t2_frame1_prev && ps->t2_cal_frame != ~0ULL && frame_allows_hot_smc(ps->t2_cal_frame, ps->cpl, ps->compat))) {
+        (ps->frame1 != ~0ULL && frame_allows_hot_smc(ps->frame1, ps->cpl, ps->compat))) {
         stats.par_retries++;
         return 0;
     }
@@ -6048,9 +6750,19 @@ int tr_translate_commit(TrResult *out) {
         i64 disp = (i64)(stub_va - pc_va) / 4;
         start[w] = (ps->stubs[i].is_bl ? 0x94000000u : 0x14000000u) | ((u32)disp & 0x3FFFFFFu);
     }
-    for (u32 i = 0; i < ps->pic_cnt; i++)
-        pic_bind_site(start, ps->code_words, cur_part, alloc_slot, ps->pics[i].add_off,
-                      ps->pics[i].meta_slot_off, ps->pics[i].cold_add_off, ps->pics[i].ways);
+    for (u32 i = 0; i < ps->pic_cnt; i++) {
+        u32 pslot = pic_bind_site(start, ps->code_words, cur_part, alloc_slot, ps->pics[i].add_off,
+                                  ps->pics[i].meta_slot_off, ps->pics[i].cold_add_off, ps->pics[i].ways);
+        if (pslot != PIC_SLOT_NONE && ps->pics[i].site_rip != 0ULL) {
+            tr_ic_site_note((u32)key_now, ps->pics[i].site_rip, pslot);
+            if (ps->t2_rp_ok) {
+                for (u8 k = 0; k < ps->t2_rp.ic_cnt; k++) {
+                    if (ps->t2_rp.ic[k].site_rip == ps->pics[i].site_rip)
+                        ps->t2_rp.ic[k].pic_slot = pslot;
+                }
+            }
+        }
+    }
     u32 first_word_after_stubs = *start;
 
     if (aot_eager_link && ps->link_cnt > 0) {
@@ -6096,9 +6808,30 @@ int tr_translate_commit(TrResult *out) {
     hb->rip = ps->rip;
     hb->view = (u32)key_now;
     hb->entry_word = (u32)(start - cc_base);
+    for (int f = 0; f < HB_MAX_FRAMES; f++)
+        hb->frame[f] = ~0ULL;
+    for (int f = 0; f < HB_MAX_FRAMES - 1; f++)
+        hb->extra_page[f] = ~0ULL;
     hb->frame[0] = ps->frame0;
-    hb->frame[1] = ps->t2_frame1_prev ? ps->t2_cal_frame : ps->frame1;
-    hb->frame1_prev = ps->t2_frame1_prev;
+    int ef_cnt = 0;
+    if (ps->t2_rp_ok && ps->t2_rp.n_pages > 1) {
+        for (u8 p = 1; p < ps->t2_rp.n_pages && ef_cnt < HB_MAX_FRAMES - 1; p++) {
+            hb->frame[1 + ef_cnt] = ps->t2_rp.pages[p].frame_gpa;
+            hb->extra_page[ef_cnt] = ps->t2_rp.pages[p].page_va;
+            ef_cnt++;
+        }
+    }
+    if (ps->frame1 != ~0ULL) {
+        u64 npg = ps->page + 4096ULL;
+        bool already = false;
+        for (int e = 0; e < ef_cnt; e++)
+            if (hb->extra_page[e] == npg) { already = true; break; }
+        if (!already && ef_cnt < HB_MAX_FRAMES - 1) {
+            hb->frame[1 + ef_cnt] = ps->frame1;
+            hb->extra_page[ef_cnt] = npg;
+            ef_cnt++;
+        }
+    }
     hb->cpl = (u8)ps->cpl;
     hb->p0_slot = (u8)alloc_slot;
     hb->compat = ps->compat;
@@ -6106,7 +6839,7 @@ int tr_translate_commit(TrResult *out) {
     hb->t2_has_loop = ps->t2_has_loop;
     hb->t2_patch_word = (ps->t2_has_loop && ps->t2_patch_off != ~0U) ? (hb->entry_word + ps->t2_patch_off) : ~0U;
     hb->on_frame = hb->on_page = hb->on_view = true;
-    if (!cfg.no_reuse && ps->frame1 == ~0ULL && !ps->t2_frame1_prev && ps->frame0 < cfg.ram_size && ps->snap_len > 0) {
+    if (!cfg.no_reuse && hb->frame[1] == ~0ULL && hb->frame[2] == ~0ULL && ps->frame0 < cfg.ram_size && ps->snap_len > 0) {
         u32 end = cur_part ? READ_COPY_BYTES : READ_COPY_BYTES / 2;
         if (read_copied[cur_part] + ps->snap_len <= end) {
             memcpy(read_copies + read_copied[cur_part], ps->snap_bytes, ps->snap_len);
@@ -6118,6 +6851,11 @@ int tr_translate_commit(TrResult *out) {
     }
 
     link_block(idx);
+    tr_code_page_note(ps->view, ps->cpl, ps->compat, ps->page, hb->frame[0]);
+    for (int e = 0; e < HB_MAX_FRAMES - 1; e++) {
+        if (hb->frame[1 + e] != ~0ULL && hb->extra_page[e] != ~0ULL)
+            tr_code_page_note(ps->view, ps->cpl, ps->compat, hb->extra_page[e], hb->frame[1 + e]);
+    }
     BlockEntry *be = &block_table[cur_part ? BLOCK_TABLE_PART2 + (idx - BLOCK_BASE(1)) : idx];
     be->rip = ps->rip;
     be->key = hb->view;
@@ -6143,14 +6881,11 @@ int tr_translate_commit(TrResult *out) {
     code_published();
 
     // Register cold Tier-2 loop under commit lock (~80 ns, prevents kill_block vs register race);
-    // heavy AOT record, Tier-2 AOT materialize/publish, and eager T2 promotion run unlocked in tr_translate_post()!
+    // heavy AOT record, Tier-2 AOT cold-start direct attach, and eager T2 promotion run unlocked in tr_translate_post()!
     u64 t2_ep = t2_current_epoch((u32)cur_part, alloc_slot);
-    if (ps->res_kind == PAR_RES_COLD && hb->t2_has_loop && hb->t2_patch_word != ~0U && ps->aot_t2_span_bytes > 0) {
-        t2_register_loop_ex(idx, (u32)cur_part, alloc_slot, hb->entry_word, ps->code_words,
-                            hb->t2_patch_word, ps->rip, ps->t2_head_rip, ps->frame0,
-                            hb->frame[1], hb->frame1_prev,
-                            ps->aot_t2_min_off, ps->aot_t2_span_bytes,
-                            ps->t2_cal_va, ps->t2_cal_len, ps->t2_cal_frame,
+    if (ps->res_kind == PAR_RES_COLD && hb->t2_has_loop && hb->t2_patch_word != ~0U && ps->t2_rp_ok) {
+        t2_register_loop_mp(idx, (u32)cur_part, alloc_slot, hb->entry_word, ps->code_words,
+                            hb->t2_patch_word, ps->rip, ps->t2_head_rip, &ps->t2_rp,
                             (u32)key_now, (u8)ps->cpl, ps->compat, t2_ep);
     }
 
@@ -6164,8 +6899,10 @@ int tr_translate_commit(TrResult *out) {
     ps->pub_read_bytes = hb->read_bytes;
     ps->pub_t2_epoch = t2_ep;
     ps->post_is_aot_hit = (ps->res_kind == PAR_RES_AOT_HIT);
-    ps->need_post = (ps->res_kind == PAR_RES_COLD && (ps->aot_record_eligible || (hb->t2_has_loop && t2_eager_mode()))) ||
-                    (ps->res_kind == PAR_RES_AOT_HIT && hb->t2_has_loop && t2_enabled());
+    bool t2_cold_post = hb->t2_has_loop && ps->t2_rp_ok &&
+                        (t2_eager_mode() || (tr_aot_active && t2_aot_direct_enabled() && ps->t2_rp.ic_cnt == 0));
+    ps->need_post = (ps->res_kind == PAR_RES_COLD && (ps->aot_record_eligible || t2_cold_post)) ||
+                    (ps->res_kind == PAR_RES_AOT_HIT && hb->t2_has_loop && ps->t2_rp_ok && t2_enabled());
 
     if (ps->res_kind == PAR_RES_COLD)
         block_stats_merge(&ps->sdelta);
@@ -6177,8 +6914,8 @@ int tr_translate_commit(TrResult *out) {
     stats.translate_ns += ps->prep_ticks + (mach_absolute_time() - com_t0);
 
     out->arm = base_va;
-    out->frames[0] = ps->frame0;
-    out->frames[1] = ps->frame1;
+    out->frames[0] = hb->frame[0];
+    out->frames[1] = hb_next_page_frame(hb);
     return 1;
 }
 
@@ -6215,18 +6952,26 @@ void tr_translate_post(void) {
             if (aot_record(aot_cache, &rec))
                 aot_maybe_save_async(aot_cache, 65536U);
         }
-        if (ps->t2_has_loop && ps->pub_t2_patch_word != ~0U && ps->aot_t2_span_bytes > 0 && t2_eager_mode())
-            t2_eager_promote_now(ps->pub_idx);
+        if (ps->t2_has_loop && ps->t2_rp_ok && ps->pub_t2_patch_word != ~0U) {
+            bool aot_done = false;
+            if (tr_aot_active && t2_aot_direct_enabled() && ps->t2_rp.ic_cnt == 0) {
+                aot_done = tr_aot_promote_t2_mp(ps->pub_idx, ps->pub_part, ps->pub_slot, ps->pub_t2_epoch,
+                                                (u32)ps->key, (u8)ps->cpl, ps->compat,
+                                                ps->pub_entry_word, ps->pub_arm_words, ps->pub_t2_patch_word,
+                                                ps->rip, ps->t2_head_rip, &ps->t2_rp, true);
+            }
+            if (!aot_done && t2_eager_mode())
+                t2_eager_promote_now(ps->pub_idx);
+        }
         return;
     }
 
     // Warm AOT hit with Tier-2 loop: instant Tier-2 promotion outside translatorLock!
-    if (ps->t2_has_loop && ps->pub_t2_patch_word != ~0U) {
-        tr_aot_promote_t2_post(ps->pub_idx, ps->pub_part, ps->pub_slot, ps->pub_t2_epoch,
-                               (u32)ps->key, (u8)ps->cpl, ps->compat,
-                               ps->pub_entry_word, ps->pub_arm_words, ps->pub_t2_patch_word,
-                               ps->rip, ps->t2_head_rip, ps->frame0, ps->aot_page_hash,
-                               ps->aot_t2_min_off, ps->aot_t2_span_bytes);
+    if (ps->t2_has_loop && ps->t2_rp_ok && ps->pub_t2_patch_word != ~0U) {
+        (void)tr_aot_promote_t2_mp(ps->pub_idx, ps->pub_part, ps->pub_slot, ps->pub_t2_epoch,
+                                   (u32)ps->key, (u8)ps->cpl, ps->compat,
+                                   ps->pub_entry_word, ps->pub_arm_words, ps->pub_t2_patch_word,
+                                   ps->rip, ps->t2_head_rip, &ps->t2_rp, false);
     }
 }
 
@@ -6419,8 +7164,11 @@ retry_rekey:
                 hb->rip = rip;
                 hb->view = (u32)key;
                 hb->entry_word = (u32)(start - cc_base);
+                for (int f = 0; f < HB_MAX_FRAMES; f++)
+                    hb->frame[f] = ~0ULL;
+                for (int f = 0; f < HB_MAX_FRAMES - 1; f++)
+                    hb->extra_page[f] = ~0ULL;
                 hb->frame[0] = res.frames[0];
-                hb->frame[1] = ~0ULL;
                 hb->cpl = (u8)cpl;
                 hb->p0_slot = (u8)alloc_slot;
                 hb->compat = tr_compat;
@@ -6434,6 +7182,7 @@ retry_rekey:
                     remember_reads(hb, rip);
                 }
                 link_block(idx);
+                tr_code_page_note(view, cpl, tr_compat, page, hb->frame[0]);
 
                 BlockEntry *be = &block_table[cur_part ? BLOCK_TABLE_PART2 + (idx - BLOCK_BASE(1)) : idx];
                 be->rip = rip;
@@ -6463,49 +7212,15 @@ retry_rekey:
                 if (hb->t2_has_loop && t2_enabled() && aview.t2_span_bytes > 0 &&
                     (u32)aview.t2_min_off + aview.t2_span_bytes <= 4096U) {
                     u64 head_rip = rip + aview.t2_head_off;
-                    AotKey t2key = {
-                        .page_hash = aot_page_hash,
-                        .abi_hash = aot_abi_hash,
-                        .mode_bits = aot_build_mode_bits(cpl, tr_compat, true),
-                        .page_offset = (u16)(head_rip & 0xFFFULL),
-                        .flags = aot_build_flags(),
-                    };
-                    AotBlockView t2view;
-                    bool promoted = false;
-                    if (aot_lookup(aot_cache, &t2key, &t2view) && t2view.code_words <= 8192U && t2view.pcm_count <= 1024U) {
-                        u32 t2_buf[8192];
-                        PcMap t2_pcm[1024];
-                        u32 bail_sites[32];
-                        u32 bail_cnt = 0;
-                        bool bail_ok = true;
-                        for (u16 ri = 0; ri < t2view.reloc_count; ri++) {
-                            if (t2view.relocs[ri].type == AOT_RELOC_T2_BAILOUT) {
-                                if (bail_cnt >= 32U) { bail_ok = false; break; }
-                                bail_sites[bail_cnt++] = t2view.relocs[ri].word_off;
-                            }
-                        }
-                        u64 t2_dest_va = tr_cc_va(cc_t2_cursor[cur_part]);
-                        if (bail_ok && aot_materialize(aot_cache, &t2view, head_rip, t2_buf, 8192U,
-                                                       t2_pcm, 1024U, t2_dest_va, cur_part,
-                                                       &aot_stubs, NULL, NULL)) {
-                            u64 ep = t2_current_epoch((u32)cur_part, alloc_slot);
-                            promoted = tr_t2_publish(idx, (u32)cur_part, alloc_slot, ep, head_rip,
-                                                     (u32)key, (u8)cpl, tr_compat, hb->t2_patch_word,
-                                                     res.frames[0], aview.t2_min_off, aview.t2_span_bytes,
-                                                     ram_at(res.frames[0] + aview.t2_min_off),
-                                                     t2_buf, t2view.code_words, t2_pcm, t2view.pcm_count,
-                                                     t2view.has_t2_meta ? &t2view.t2_meta : NULL,
-                                                     bail_cnt ? bail_sites : NULL, bail_cnt);
-                        }
-                    }
-                    if (!promoted) {
-                        u64 ep = t2_current_epoch((u32)cur_part, alloc_slot);
-                        t2_register_loop(idx, (u32)cur_part, alloc_slot, hb->entry_word, be->arm_words,
-                                         hb->t2_patch_word, rip, head_rip, res.frames[0],
-                                         aview.t2_min_off, aview.t2_span_bytes, (u32)key, (u8)cpl, tr_compat, ep);
-                        if (t2_eager_mode())
-                            t2_eager_promote_now(idx);
-                    }
+                    T2RegionPages aot_rp;
+                    memset(&aot_rp, 0, sizeof aot_rp);
+                    aot_rp.n_pages = 1;
+                    aot_rp.view = (u16)(view >= 0 && view < MAX_VIEWS ? view : 0);
+                    aot_rp.pages[0] = (T2PageSlice){ page, res.frames[0], aview.t2_min_off, aview.t2_span_bytes };
+                    u64 ep = t2_current_epoch((u32)cur_part, alloc_slot);
+                    (void)tr_aot_promote_t2_mp(idx, (u32)cur_part, alloc_slot, ep, (u32)key, (u8)cpl, tr_compat,
+                                               hb->entry_word, be->arm_words, hb->t2_patch_word,
+                                               rip, head_rip, &aot_rp, false);
                 }
 
                 stats.blocks++;
@@ -6519,7 +7234,7 @@ retry_rekey:
 
     if (!did_rekey)
         compile_inputs_begin(rip, cpl, tr_compat, (u32)key, res.frames[0], single);
-    bool allow_cross_t2 = !single && t2_enabled() && (cpl == 3 || t2_eager_mode()) &&
+    bool allow_cross_t2 = !single && t2_enabled() && t2_multipage_enabled() && (cpl == 3 || t2_eager_mode()) &&
                           !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs &&
                           !hot_smc && have_gpa0 && res.frames[0] != ~0ULL && res.frames[0] < cfg.ram_size;
     bool allow_lookahead = !single && t2_enabled() && !hot_smc &&
@@ -6813,45 +7528,57 @@ retry_rekey:
     }
 
     int t2_head_i = -1;
+    T2RegionPages t2_rp;
+    memset(&t2_rp, 0, sizeof t2_rp);
+    bool t2_rp_ok = false;
+    bool t2_no_aot = (res.frames[1] != ~0ULL);
+    cur_t2_ic_cnt = 0;
     if (!single && !any_hot_smc && (cpl == 3 || t2_eager_mode()) &&
         res.frames[0] != ~0ULL && res.frames[0] < cfg.ram_size &&
         !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs) {
         if (res.frames[1] == ~0ULL) {
             t2_head_i = t2_find_clean_loop(list, count, tgt_idx, page);
+            if (t2_head_i < 0 && t2_probe_multipage_loop(view, key, list, count, page, res.frames[0], res.frames[1], cpl, &t2_rp)) {
+                t2_head_i = 0;
+                t2_rp_ok = true;
+            }
             if (t2_head_i < 0)
                 t2_head_i = t2_find_acyclic_candidate(list, count, page);
-        } else if (res.frames[1] < cfg.ram_size && !frame_allows_hot_smc(res.frames[1], cpl, tr_compat) &&
-                   count >= 2 && list[count - 1].next > page + 4096ULL) {
-            t2_head_i = t2_find_clean_loop(list, count, tgt_idx, page);
+        } else if (res.frames[1] < cfg.ram_size && !frame_allows_hot_smc(res.frames[1], cpl, tr_compat)) {
+            if (t2_multipage_enabled() && count >= 2 && list[count - 1].next > page + 4096ULL)
+                t2_head_i = t2_find_clean_loop(list, count, tgt_idx, page);
+            if (t2_head_i < 0 && t2_probe_multipage_loop(view, key, list, count, page, res.frames[0], res.frames[1], cpl, &t2_rp)) {
+                t2_head_i = 0;
+                t2_rp_ok = true;
+            }
         }
-    }
-    u64 t2_snap_lo = 0, t2_snap_hi = 0, t2_cal_va = 0, t2_cal_frame = ~0ULL;
-    u16 t2_cal_len = 0;
-    bool t2_cal_prev = false;
-    bool t2_snap_ok = false;
-    bool t2_no_aot = (res.frames[1] != ~0ULL);
-    if (t2_head_i >= 0) {
-        t2_snap_ok = t2_compute_snap_window_ex(list, count, tgt_idx, t2_head_i, page,
-                                               res.frames[0], res.frames[1], cpl,
-                                               &t2_snap_lo, &t2_snap_hi,
-                                               &t2_cal_va, &t2_cal_len, &t2_cal_frame, &t2_cal_prev);
-        if (t2_snap_ok && t2_cal_len > 0)
-            t2_no_aot = true;
-        if (t2_snap_ok && t2_cal_prev && t2_cal_len > 0 && t2_cal_frame < cfg.ram_size && res.frames[1] == ~0ULL) {
-            if ((key & KEY_USER_FRAME) == KEY_USER_FRAME && !did_rekey && res.frames[0] < cfg.ram_size) {
-                uframe_cross_mark(res.frames[0] >> 12);
-                tr_aot_cap.active = false;
-                key = block_key(view, cr3, cpl, rip);
-                did_rekey = true;
-                goto retry_rekey;
+        if (t2_head_i >= 0 && !t2_rp_ok) {
+            t2_rp_ok = t2_build_region_pages(list, count, tgt_idx, t2_head_i, view, page, res.frames[0], res.frames[1], cpl, &t2_rp);
+            if (!t2_rp_ok)
+                t2_head_i = -1;
+        }
+        if (t2_head_i >= 0 && t2_rp_ok) {
+            if (t2_rp.n_pages > 1 || t2_rp.ic_cnt > 0) {
+                t2_no_aot = true;
+                if ((key & KEY_USER_FRAME) == KEY_USER_FRAME && !did_rekey && res.frames[0] < cfg.ram_size) {
+                    uframe_cross_mark(res.frames[0] >> 12);
+                    tr_aot_cap.active = false;
+                    key = block_key(view, cr3, cpl, rip);
+                    did_rekey = true;
+                    goto retry_rekey;
+                }
+                for (u8 p = 1; p < t2_rp.n_pages; p++) {
+                    if (extra_frame_unprotected(t2_rp.pages[p].page_va, &frame)) {
+                        tr_aot_cap.active = false;
+                        compile_inputs_reject(TR_CI_UNPROTECTED);
+                        compile_inputs_finish();
+                        res.unprotected = frame + 1;
+                        return res;
+                    }
+                }
             }
-            if (cal_frame_unprotected(t2_cal_va, &frame)) {
-                tr_aot_cap.active = false;
-                compile_inputs_reject(TR_CI_UNPROTECTED);
-                compile_inputs_finish();
-                res.unprotected = frame + 1;
-                return res;
-            }
+            for (u8 k = 0; k < t2_rp.ic_cnt && k < T2_MAX_IC_SITES; k++)
+                cur_t2_ic_rips[cur_t2_ic_cnt++] = t2_rp.ic[k].site_rip;
         }
     }
     u32 t2_patch_word = ~0U;
@@ -7596,6 +8323,14 @@ retry_rekey:
             }
         }
         u32 *lookup = tr_cc;
+        if (ways == 1U && pic_sites[i].record_ic) {
+            E(0x926CAE56u); // and x22, x18, #0xfffffffffff00000
+            cold_add = tr_cc;
+            add_imm_lsl12(1, 0, 0, S2, S2, 0x100);
+            E(0xF9400000u | (u32)S2 << 5 | (u32)S3);
+            cbz(1, 1, S3, 2);
+            E(0xF9000000u | (u32)S2 << 5 | (u32)S0);
+        }
         tr_aot_note_stub(tr_cc, sid, true);
         bl_rel((int)((i64)(stub_va - tr_cc_va(tr_cc)) / 4));
         if (is_call) {
@@ -7621,8 +8356,10 @@ retry_rekey:
         pic_sites[i].meta_slot_site = meta_slot0;
         pic_sites[i].cold_add_site = cold_add;
         fix(pic_sites[i].cbnz_site, 0, miss0);
-        tr_aot_note_pic(pic_sites[i].add_site, meta_slot0, cold_add, (u8)(ways | (is_call ? 0x80U : 0U)));
+        tr_aot_note_pic(pic_sites[i].add_site, meta_slot0, cold_add,
+                        (u8)(ways | (is_call ? 0x80U : 0U)), pic_sites[i].site_rip);
     }
+    cur_t2_ic_cnt = 0;
     if (hot_smc_cbnz || hot_smc_cbnz2) {
         if (hot_smc_cbnz)
             fix(hot_smc_cbnz, 0, tr_cc);
@@ -7652,7 +8389,11 @@ retry_rekey:
                     stats.i386_again++;
                 break;
             }
-            it = other->frame[0] == res.frames[0] ? other->next_on_frame[0] : other->next_on_frame[1];
+            u32 nxt = 0;
+            for (int f = 0; f < HB_MAX_FRAMES; f++) {
+                if (other->frame[f] == res.frames[0]) { nxt = other->next_on_frame[f]; break; }
+            }
+            it = nxt;
         }
     }
 
@@ -7678,14 +8419,35 @@ retry_rekey:
     hb->rip = rip;
     hb->view = (u32)key; // one reading: the tables can change under this, and which part of the cache it's in goes by this
     hb->entry_word = (u32)(start - cc_base);
+    for (int f = 0; f < HB_MAX_FRAMES; f++)
+        hb->frame[f] = ~0ULL;
+    for (int f = 0; f < HB_MAX_FRAMES - 1; f++)
+        hb->extra_page[f] = ~0ULL;
     hb->frame[0] = res.frames[0];
-    hb->frame[1] = t2_cal_prev ? t2_cal_frame : res.frames[1];
-    hb->frame1_prev = t2_cal_prev;
+    int ef_cnt = 0;
+    if (t2_rp_ok && t2_rp.n_pages > 1) {
+        for (u8 p = 1; p < t2_rp.n_pages && ef_cnt < HB_MAX_FRAMES - 1; p++) {
+            hb->frame[1 + ef_cnt] = t2_rp.pages[p].frame_gpa;
+            hb->extra_page[ef_cnt] = t2_rp.pages[p].page_va;
+            ef_cnt++;
+        }
+    }
+    if (res.frames[1] != ~0ULL) {
+        u64 npg = page + 4096ULL;
+        bool already = false;
+        for (int e = 0; e < ef_cnt; e++)
+            if (hb->extra_page[e] == npg) { already = true; break; }
+        if (!already && ef_cnt < HB_MAX_FRAMES - 1) {
+            hb->frame[1 + ef_cnt] = res.frames[1];
+            hb->extra_page[ef_cnt] = npg;
+            ef_cnt++;
+        }
+    }
     hb->cpl = (u8)cpl;
     hb->p0_slot = (u8)alloc_slot;
     hb->compat = tr_compat;
     hb->first_word = *start;
-    hb->t2_has_loop = t2_head_i >= 0;
+    hb->t2_has_loop = (t2_head_i >= 0 && t2_rp_ok);
     hb->hot_smc = any_hot_smc;
     hb->t2_patch_word = t2_patch_word;
     hb->on_frame = hb->on_page = hb->on_view = true;
@@ -7695,12 +8457,12 @@ retry_rekey:
     // Record clean unlinked template into persistent AOT cache BEFORE applying any live direct links.
     u16 aot_t2_patch_off = AOT_NO_PATCH_WORD;
     u16 aot_t2_head_off = 0, aot_t2_min_off = 0, aot_t2_span_bytes = 0;
-    if (t2_head_i >= 0 && t2_patch_word != ~0U) {
-        if (t2_snap_ok && !t2_no_aot && t2_patch_word >= hb->entry_word && (t2_patch_word - hb->entry_word) < AOT_NO_PATCH_WORD) {
+    if (t2_head_i >= 0 && t2_patch_word != ~0U && t2_rp_ok) {
+        if (!t2_no_aot && t2_patch_word >= hb->entry_word && (t2_patch_word - hb->entry_word) < AOT_NO_PATCH_WORD) {
             aot_t2_patch_off = (u16)(t2_patch_word - hb->entry_word);
             aot_t2_head_off = (u16)(list[t2_head_i].rip - rip);
-            aot_t2_min_off = (u16)(t2_snap_lo & 0xfffULL);
-            aot_t2_span_bytes = (u16)(t2_snap_hi - t2_snap_lo);
+            aot_t2_min_off = t2_rp.pages[0].snap_off;
+            aot_t2_span_bytes = t2_rp.pages[0].snap_len;
         }
     }
     if (tr_aot_active && aot_cache && tr_aot_cap.active) {
@@ -7735,14 +8497,28 @@ retry_rekey:
         tr_aot_cap.active = false;
     }
     for (int i = 0; i < pic_site_count; i++) {
-        pic_bind_site(start, (u32)(tr_cc - start), cur_part, alloc_slot,
-                      (u32)(pic_sites[i].add_site - start),
-                      (u32)(pic_sites[i].meta_slot_site - start),
-                      pic_sites[i].cold_add_site ? (u32)(pic_sites[i].cold_add_site - start) : 0U,
-                      (u8)(pic_sites[i].ways | (pic_sites[i].is_call ? 0x80U : 0U)));
+        u32 pslot = pic_bind_site(start, (u32)(tr_cc - start), cur_part, alloc_slot,
+                                  (u32)(pic_sites[i].add_site - start),
+                                  (u32)(pic_sites[i].meta_slot_site - start),
+                                  pic_sites[i].cold_add_site ? (u32)(pic_sites[i].cold_add_site - start) : 0U,
+                                  (u8)(pic_sites[i].ways | (pic_sites[i].is_call ? 0x80U : 0U)));
+        if (pslot != PIC_SLOT_NONE && pic_sites[i].site_rip != 0ULL) {
+            tr_ic_site_note((u32)key, pic_sites[i].site_rip, pslot);
+            if (t2_rp_ok) {
+                for (u8 k = 0; k < t2_rp.ic_cnt; k++) {
+                    if (t2_rp.ic[k].site_rip == pic_sites[i].site_rip)
+                        t2_rp.ic[k].pic_slot = pslot;
+                }
+            }
+        }
     }
 
     link_block(idx);
+    tr_code_page_note(view, cpl, tr_compat, page, hb->frame[0]);
+    for (int e = 0; e < HB_MAX_FRAMES - 1; e++) {
+        if (hb->frame[1 + e] != ~0ULL && hb->extra_page[e] != ~0ULL)
+            tr_code_page_note(view, cpl, tr_compat, hb->extra_page[e], hb->frame[1 + e]);
+    }
     BlockEntry *be = &block_table[cur_part ? BLOCK_TABLE_PART2 + (idx - BLOCK_BASE(1)) : idx];
     be->rip = rip;
     be->key = hb->view;
@@ -7767,21 +8543,27 @@ retry_rekey:
     }
     sys_icache_invalidate(start, (u8 *)tr_cc - (u8 *)start);
     code_published();
-    if (t2_head_i >= 0 && t2_patch_word != ~0U && t2_snap_ok) {
+    if (t2_head_i >= 0 && t2_patch_word != ~0U && t2_rp_ok) {
         u64 ep = t2_current_epoch((u32)cur_part, alloc_slot);
-        t2_register_loop_ex(idx, (u32)cur_part, alloc_slot, hb->entry_word, be->arm_words,
-                            t2_patch_word, rip, list[t2_head_i].rip, res.frames[0],
-                            hb->frame[1], hb->frame1_prev,
-                            (u16)(t2_snap_lo & 0xfffULL), (u16)(t2_snap_hi - t2_snap_lo),
-                            t2_cal_va, t2_cal_len, t2_cal_frame,
+        t2_register_loop_mp(idx, (u32)cur_part, alloc_slot, hb->entry_word, be->arm_words,
+                            t2_patch_word, rip, list[t2_head_i].rip, &t2_rp,
                             (u32)key, (u8)cpl, tr_compat, ep);
-        if (t2_eager_mode())
+        bool aot_done = false;
+        if (tr_aot_active && t2_aot_direct_enabled() && t2_rp.ic_cnt == 0) {
+            aot_done = tr_aot_promote_t2_mp(idx, (u32)cur_part, alloc_slot, ep,
+                                            (u32)key, (u8)cpl, tr_compat,
+                                            hb->entry_word, be->arm_words, t2_patch_word,
+                                            rip, list[t2_head_i].rip, &t2_rp, true);
+        }
+        if (!aot_done && t2_eager_mode())
             t2_eager_promote_now(idx);
     }
     stats.blocks++;
     stats.words += tr_cc - start;
     stats.exit_words += (u64)(tr_cc - tail);
     res.arm = tr_cc_va(start);
+    res.frames[0] = hb->frame[0];
+    res.frames[1] = hb_next_page_frame(hb);
     stats.translate_ns += mach_absolute_time() - t0;
     return res;
 }
@@ -8251,10 +9033,11 @@ size_t tr_profile_read_block_x86(uint32_t tbl_idx, bool priv_part, bool is_t2,
                 done = chunk0;
             }
         }
-        if (done < max_len && hb->frame[1] != ~0ULL && !hb->frame1_prev) {
+        u64 next_fr = hb_next_page_frame(hb);
+        if (done < max_len && next_fr != ~0ULL) {
             size_t chunk1 = max_len - done;
             if (chunk1 > 4096U) chunk1 = 4096U;
-            u64 gpa1 = hb->frame[1];
+            u64 gpa1 = next_fr;
             bool in_hole1 = cfg.ram_below_4g && gpa1 >= cfg.ram_below_4g && gpa1 < (1ULL << 32);
             if (!in_hole1 && gpa1 + chunk1 <= cfg.ram_size) {
                 u64 h1 = (cfg.ram_below_4g && gpa1 >= (1ULL << 32)) ? (gpa1 - (1ULL << 32) + cfg.ram_below_4g) : gpa1;
@@ -8340,6 +9123,9 @@ void tr_init(const TrConfig *config) {
     pic_table = cfg.priv ? (u64 *)(cfg.priv + OFF_PIC_TABLE) : NULL;
     pic_reset_all();
     pic_init_epochs();
+    tr_code_page_clear_all();
+    tr_ic_site_clear_all();
+    __atomic_store_n(&t2_extra_watch_cnt, 0U, __ATOMIC_RELEASE);
     tr_refresh_isa_features();
     compile_inputs_init();
     tr_precise_flags = cfg.precise_flags;
@@ -8460,46 +9246,46 @@ void tr_init(const TrConfig *config) {
     }
 }
 
-static bool t2_verify_snap(u64 page, u64 frame0, u64 frame1, bool frame1_prev,
-                           u16 snap_off, u16 snap_len, const u8 *snap_bytes,
-                           u64 cal_va, u16 cal_len, const u8 *cal_bytes) {
-    if (frame0 >= cfg.ram_size || snap_len == 0 || snap_len > 4096U || snap_off >= 4096U || !snap_bytes)
+static bool t2_verify_slices(const HostBlock *hb, const T2PageSlice *snaps, int snap_cnt,
+                             const u8 *const *snap_bytes, bool *out_need_watch) {
+    if (snap_cnt <= 0 || snap_cnt > (int)T2_MAX_PAGES || !snaps || !snap_bytes)
         return false;
-    u32 avail0 = 4096U - (u32)snap_off;
-    u32 len0 = (u32)snap_len <= avail0 ? (u32)snap_len : avail0;
-    u32 len1 = (u32)snap_len - len0;
-    if (memcmp(ram_at(frame0 + snap_off), snap_bytes, len0) != 0)
+    if (snaps[0].frame_gpa != hb->frame[0] || snaps[0].frame_gpa >= cfg.ram_size)
         return false;
-    if (len1 > 0) {
-        if (frame1 == ~0ULL || frame1_prev || frame1 >= cfg.ram_size || len1 > 4096U)
+    for (int i = 0; i < snap_cnt; i++) {
+        out_need_watch[i] = false;
+        u64 fr = snaps[i].frame_gpa;
+        u16 off = snaps[i].snap_off;
+        u16 len = snaps[i].snap_len;
+        if (fr == ~0ULL || fr >= cfg.ram_size || len == 0 || (u32)off + len > 4096U || !snap_bytes[i])
             return false;
-        if (memcmp(ram_at(frame1), snap_bytes + len0, len1) != 0)
-            return false;
-    }
-    if (cal_len > 0) {
-        if (!cal_bytes || cal_len > 512U || (cal_va & 0xfffULL) + cal_len > 4096ULL)
-            return false;
-        u64 cal_page = cal_va & ~0xfffULL;
-        u64 cframe = ~0ULL;
-        if (cal_page == page) {
-            cframe = frame0;
-        } else if (page >= 4096ULL && cal_page == page - 4096ULL && frame1 != ~0ULL && frame1_prev) {
-            cframe = frame1;
+        bool in_hb = false;
+        for (int f = 0; f < HB_MAX_FRAMES; f++) {
+            if (hb->frame[f] == fr) { in_hb = true; break; }
         }
-        if (cframe >= cfg.ram_size)
-            return false;
-        if (memcmp(ram_at(cframe + (cal_va & 0xfffULL)), cal_bytes, cal_len) != 0)
+        if (!in_hb) {
+            // Dynamic extra page (e.g. cross-page monomorphic IC callee): MUST be write-protected PI_CODE & !PI_HOT_SMC.
+            if (!cfg.priv ||
+                (__atomic_load_n(&cfg.priv[OFF_PAGEINFO + (fr >> 12)], __ATOMIC_ACQUIRE) &
+                 (PI_CODE | PI_HOT_SMC)) != PI_CODE)
+                return false;
+            out_need_watch[i] = true;
+        } else if (i > 0 && cfg.priv) {
+            if ((__atomic_load_n(&cfg.priv[OFF_PAGEINFO + (fr >> 12)], __ATOMIC_ACQUIRE) & PI_HOT_SMC) != 0)
+                return false;
+        }
+        if (memcmp(ram_at(fr + off), snap_bytes[i], len) != 0)
             return false;
     }
     return true;
 }
 
-bool tr_t2_publish_ex(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip, u64 pcm_base_rip,
-                      u32 key, u8 cpl, bool compat, u32 patch_word, u64 frame0, u64 frame1, bool frame1_prev,
-                      u16 snap_off, u16 snap_len, const u8 *snap_bytes,
-                      u64 cal_va, u16 cal_len, const u8 *cal_bytes,
+bool tr_t2_publish_mp(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip, u64 pcm_base_rip,
+                      u32 key, u8 cpl, bool compat, u32 patch_word,
+                      const T2PageSlice *snaps, int snap_cnt, const u8 *const *snap_bytes,
                       const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
-                      const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt) {
+                      const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
+                      const T2StubReloc *stub_relocs, u32 stub_reloc_cnt) {
     if (part > 1 || (part == 0 && p0_ring_enabled && p0_slot >= P0_SLOTS) || !code_words || !pcm_count || !t2_meta[part])
         return false;
     pthread_mutex_lock(&t2_pub_lock);
@@ -8509,11 +9295,10 @@ bool tr_t2_publish_ex(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 he
     if (t1_idx >= BLOCKS_MAX + BLOCKS_MAX_PRIV)
         goto out;
     HostBlock *hb = &hblocks[t1_idx];
-    if (hb->dead || hb->t2_entry_word != 0 || hb->t2_patch_word != patch_word ||
-        hb->frame[0] != frame0 || hb->frame[1] != frame1 || hb->frame1_prev != frame1_prev)
+    if (hb->dead || hb->t2_entry_word != 0 || hb->t2_patch_word != patch_word)
         goto out;
-    if (!t2_verify_snap(hb->rip & ~0xfffULL, frame0, frame1, frame1_prev,
-                        snap_off, snap_len, snap_bytes, cal_va, cal_len, cal_bytes))
+    bool need_watch[T2_MAX_PAGES];
+    if (!t2_verify_slices(hb, snaps, snap_cnt, snap_bytes, need_watch))
         goto out;
     u32 t2_word_base = part ? CC_T2_WORD1 : CC_T2_WORD0;
     u32 *t2_end = cc_base + t2_word_base + CC_T2_WORDS;
@@ -8527,7 +9312,7 @@ bool tr_t2_publish_ex(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 he
     i64 dist = t2_start - t1_patch;
     if (dist < -(1 << 25) || dist >= (1 << 25))
         goto out;
-    // Validate all alias-guard Tier-1 fallback branch sites fit in ±128 MiB relative B before publishing.
+    // Validate all alias-guard / IC-miss Tier-1 fallback branch sites fit in +-128 MiB relative B before publishing.
     u32 *t1_body = t1_patch + 1;
     for (u32 k = 0; k < bail_cnt; k++) {
         if (!bail_sites || bail_sites[k] >= code_words)
@@ -8536,12 +9321,29 @@ bool tr_t2_publish_ex(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 he
         if (bdist < -(1 << 25) || bdist >= (1 << 25))
             goto out;
     }
+    u64 t2_base_va = tr_cc_va(t2_start);
+    for (u32 k = 0; k < stub_reloc_cnt; k++) {
+        if (!stub_relocs || stub_relocs[k].word_off >= code_words || stub_relocs[k].stub_id >= AOT_STUB_COUNT)
+            goto out;
+        u64 pc_va = t2_base_va + (u64)stub_relocs[k].word_off * 4ULL;
+        u64 sva = aot_resolve_stub_va(&aot_stubs, (AotStubId)stub_relocs[k].stub_id, (int)part, pc_va);
+        i64 sd = (i64)(sva - pc_va) / 4;
+        if (sd < -(1LL << 25) || sd >= (1LL << 25))
+            goto out;
+    }
 
     memcpy(t2_start, code, (size_t)code_words * 4);
     for (u32 k = 0; k < bail_cnt; k++) {
         u32 *site = t2_start + bail_sites[k];
         i64 bdist = t1_body - site;
         *site = 0x14000000u | ((u32)bdist & 0x3ffffffu);
+    }
+    for (u32 k = 0; k < stub_reloc_cnt; k++) {
+        u32 w = stub_relocs[k].word_off;
+        u64 pc_va = t2_base_va + (u64)w * 4ULL;
+        u64 sva = aot_resolve_stub_va(&aot_stubs, (AotStubId)stub_relocs[k].stub_id, (int)part, pc_va);
+        i64 sd = (i64)(sva - pc_va) / 4;
+        t2_start[w] = (stub_relocs[k].is_bl ? 0x94000000u : 0x14000000u) | ((u32)sd & 0x3ffffffu);
     }
     u32 map0 = t2_pcmap_used[part];
     memcpy(&t2_pc_map[map0], pcm, (size_t)pcm_count * sizeof(PcMap));
@@ -8586,6 +9388,10 @@ bool tr_t2_publish_ex(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 he
         sys_icache_invalidate(t1_patch, 4);
         hb->t2_entry_word = be->arm_off;
         hb->t2_meta_idx = bi + 1U;
+        for (int i = 0; i < snap_cnt; i++) {
+            if (need_watch[i])
+                t2_extra_watch_add_locked(snaps[i].frame_gpa, snaps[i].page_va, t1_idx, hb->view);
+        }
         ok = true;
     } else {
         // Entry was killed concurrently; poison T2 entry so it stays dead.
@@ -8598,15 +9404,46 @@ out:
     return ok;
 }
 
+bool tr_t2_publish_ex(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip, u64 pcm_base_rip,
+                      u32 key, u8 cpl, bool compat, u32 patch_word, u64 frame0, u64 frame1, bool frame1_prev,
+                      u16 snap_off, u16 snap_len, const u8 *snap_bytes,
+                      u64 cal_va, u16 cal_len, const u8 *cal_bytes,
+                      const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
+                      const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt) {
+    T2PageSlice snaps[T2_MAX_PAGES];
+    const u8 *ptrs[T2_MAX_PAGES];
+    int scnt = 0;
+    u64 page = head_rip & ~0xfffULL;
+    u32 avail0 = 4096U - (u32)snap_off;
+    u32 len0 = (u32)snap_len <= avail0 ? (u32)snap_len : avail0;
+    u32 len1 = (u32)snap_len - len0;
+    snaps[scnt] = (T2PageSlice){ page, frame0, snap_off, (u16)len0 };
+    ptrs[scnt++] = snap_bytes;
+    if (len1 > 0 && scnt < (int)T2_MAX_PAGES) {
+        snaps[scnt] = (T2PageSlice){ page + 4096ULL, frame1, 0, (u16)len1 };
+        ptrs[scnt++] = snap_bytes + len0;
+    }
+    if (cal_len > 0 && cal_bytes && scnt < (int)T2_MAX_PAGES) {
+        u64 cpg = cal_va & ~0xfffULL;
+        u64 cfr = (cpg == page) ? frame0 : (frame1_prev ? frame1 : ~0ULL);
+        snaps[scnt] = (T2PageSlice){ cpg, cfr, (u16)(cal_va & 0xfffULL), cal_len };
+        ptrs[scnt++] = cal_bytes;
+    }
+    return tr_t2_publish_mp(t1_idx, part, p0_slot, start_epoch, head_rip, pcm_base_rip,
+                            key, cpl, compat, patch_word, snaps, scnt, ptrs,
+                            code, code_words, pcm, pcm_count, trap_meta, bail_sites, bail_cnt, NULL, 0);
+}
+
 bool tr_t2_publish(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip,
                    u32 key, u8 cpl, bool compat, u32 patch_word, u64 frame0,
                    u16 snap_off, u16 snap_len, const u8 *snap_bytes,
                    const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
                    const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt) {
-    return tr_t2_publish_ex(t1_idx, part, p0_slot, start_epoch, head_rip, head_rip,
-                            key, cpl, compat, patch_word, frame0, ~0ULL, false,
-                            snap_off, snap_len, snap_bytes, 0ULL, 0, NULL,
-                            code, code_words, pcm, pcm_count, trap_meta, bail_sites, bail_cnt);
+    T2PageSlice s = { head_rip & ~0xfffULL, frame0, snap_off, snap_len };
+    const u8 *p = snap_bytes;
+    return tr_t2_publish_mp(t1_idx, part, p0_slot, start_epoch, head_rip, head_rip,
+                            key, cpl, compat, patch_word, &s, 1, &p,
+                            code, code_words, pcm, pcm_count, trap_meta, bail_sites, bail_cnt, NULL, 0);
 }
 
 static TrResult translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single) {
@@ -8648,8 +9485,9 @@ static TrResult translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t
             TrResult r = {0};
             r.arm = tr_cc_va(cc_base + hblocks[hit - 1].entry_word);
             r.frames[0] = hblocks[hit - 1].frame[0];
-            r.frames[1] = hblocks[hit - 1].frame[1];
+            r.frames[1] = hb_next_page_frame(&hblocks[hit - 1]);
             r.key = key;
+            tr_code_page_note(view, cpl, compat, rip, hblocks[hit - 1].frame[0]);
             return r;
         }
     }
@@ -9142,6 +9980,10 @@ static void kill_block(u32 idx) {
             sys_icache_invalidate(entry + 3, 4);
     }
     if (has_t2) {
+        if (t2_entry)
+            code_published();
+        if (__atomic_load_n(&t2_extra_watch_cnt, __ATOMIC_RELAXED) != 0)
+            t2_extra_watch_remove_block_locked(idx);
         pthread_mutex_unlock(&t2_pub_lock);
         t2_on_kill(idx);
     }
@@ -9158,10 +10000,10 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
         HostBlock *hb = (arm_word != ~0U) ? block_at(arm_word) : NULL;
         if (hb && !hb->dead && hb->entry_word == arm_word && hb->rip == arg0 && hb->view == why) {
             u32 idx = (u32)(hb - hblocks);
-            if (hb->frame[0] != ~0ULL && hb->frame[0] < cfg.ram_size)
-                __atomic_fetch_add(&tr_frame_inval_gen[(hb->frame[0] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
-            if (hb->frame[1] != ~0ULL && hb->frame[1] < cfg.ram_size)
-                __atomic_fetch_add(&tr_frame_inval_gen[(hb->frame[1] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
+            for (int f = 0; f < HB_MAX_FRAMES; f++) {
+                if (hb->frame[f] != ~0ULL && hb->frame[f] < cfg.ram_size)
+                    __atomic_fetch_add(&tr_frame_inval_gen[(hb->frame[f] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
+            }
             kill_block(idx);
             stats.kill_calls[KILL_STORE]++;
             stats.killed[KILL_STORE]++;
@@ -9170,10 +10012,10 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
         u32 hit = map_find((int)why, arg0);
         if (hit && !hblocks[hit - 1].dead && (arm_word == ~0U || hblocks[hit - 1].entry_word == arm_word)) {
             HostBlock *hm = &hblocks[hit - 1];
-            if (hm->frame[0] != ~0ULL && hm->frame[0] < cfg.ram_size)
-                __atomic_fetch_add(&tr_frame_inval_gen[(hm->frame[0] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
-            if (hm->frame[1] != ~0ULL && hm->frame[1] < cfg.ram_size)
-                __atomic_fetch_add(&tr_frame_inval_gen[(hm->frame[1] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
+            for (int f = 0; f < HB_MAX_FRAMES; f++) {
+                if (hm->frame[f] != ~0ULL && hm->frame[f] < cfg.ram_size)
+                    __atomic_fetch_add(&tr_frame_inval_gen[(hm->frame[f] >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
+            }
             kill_block(hit - 1);
             stats.kill_calls[KILL_STORE]++;
             stats.killed[KILL_STORE]++;
@@ -9185,12 +10027,31 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
     int n = 0;
     stats.kill_calls[why]++;
     __atomic_fetch_add(&tr_frame_inval_gen[(gpa >> 12) & (PAR_GEN_BUCKETS - 1U)], 1ULL, __ATOMIC_RELEASE);
+    tr_code_page_inval_frame(gpa);
     if (aot_cache)
         aot_invalidate_frame_hash(aot_cache, gpa);
     if (gpa >= cfg.ram_size)
         return 0;
     u32 fr = (u32)(gpa >> 12);
     u64 frame = gpa & ~0xfffULL;
+    // Kill any Tier-2 block that dynamically inlined an IC callee residing on this modified physical frame.
+    if (__builtin_expect(__atomic_load_n(&t2_extra_watch_cnt, __ATOMIC_ACQUIRE) != 0, 0)) {
+        u32 to_kill[T2_EXTRA_WATCH_MAX];
+        u32 nk = 0;
+        pthread_mutex_lock(&t2_pub_lock);
+        u32 wcnt = __atomic_load_n(&t2_extra_watch_cnt, __ATOMIC_RELAXED);
+        for (u32 i = 0; i < wcnt; i++) {
+            if (t2_extra_watch[i].frame_gpa == frame && nk < T2_EXTRA_WATCH_MAX)
+                to_kill[nk++] = t2_extra_watch[i].t1_idx;
+        }
+        pthread_mutex_unlock(&t2_pub_lock);
+        for (u32 i = 0; i < nk; i++) {
+            if (!hblocks[to_kill[i]].dead) {
+                kill_block(to_kill[i]);
+                n++;
+            }
+        }
+    }
     if (len > 0U && len < 4096U) {
         // Exact byte-range SMC [off, off + len): kill ONLY overlapping blocks, keep untouched blocks on frame alive!
         u32 s_lo = (u32)(gpa & 0xfffULL);
@@ -9202,13 +10063,17 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
         while (*pp) {
             u32 idx = *pp - 1U;
             HostBlock *hb = &hblocks[idx];
-            u32 *next_p = (hb->frame[0] == frame) ? &hb->next_on_frame[0] : &hb->next_on_frame[1];
+            int fi = 0;
+            for (int f = 0; f < HB_MAX_FRAMES; f++) {
+                if (hb->frame[f] == frame) { fi = f; break; }
+            }
+            u32 *next_p = &hb->next_on_frame[fi];
             if (hb->dead) {
                 hb->on_frame = false;
                 *pp = *next_p;
                 continue;
             }
-            bool single_fr = (hb->frame[0] == frame && hb->frame[1] == ~0ULL && hb->read_bytes > 0);
+            bool single_fr = (hb->frame[0] == frame && hb->frame[1] == ~0ULL && hb->frame[2] == ~0ULL && hb->read_bytes > 0);
             u32 b_lo = single_fr ? (u32)hb->read_off : 0U;
             u32 b_hi = single_fr ? ((u32)hb->read_off + (u32)hb->read_bytes) : 4096U;
             if (b_lo < s_hi && b_hi > s_lo) {
@@ -9233,7 +10098,11 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
     frame_head[fr] = 0;
     while (it) {
         HostBlock *hb = &hblocks[it - 1];
-        u32 next = hb->frame[0] == frame ? hb->next_on_frame[0] : hb->next_on_frame[1];
+        int fi = 0;
+        for (int f = 0; f < HB_MAX_FRAMES; f++) {
+            if (hb->frame[f] == frame) { fi = f; break; }
+        }
+        u32 next = hb->next_on_frame[fi];
         hb->on_frame = false;
         if (!hb->dead) {
             kill_block(it - 1);
@@ -9293,29 +10162,58 @@ void tr_view_forget(int view) {
 int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, bool keeper) {
     int n = 0;
     __atomic_fetch_add(&tr_pt_inval_gen, 1ULL, __ATOMIC_RELEASE);
+    tr_code_page_inval_view_va(view, va);
     bool unmapped_shared = false;
     u64 page = va & ~0xfffULL;
+    // Kill any Tier-2 block that dynamically inlined an IC callee mapped at this VA in this view.
+    if (__builtin_expect(__atomic_load_n(&t2_extra_watch_cnt, __ATOMIC_ACQUIRE) != 0, 0)) {
+        u32 to_kill[T2_EXTRA_WATCH_MAX];
+        u32 nk = 0;
+        pthread_mutex_lock(&t2_pub_lock);
+        u32 wcnt = __atomic_load_n(&t2_extra_watch_cnt, __ATOMIC_RELAXED);
+        for (u32 i = 0; i < wcnt; i++) {
+            if (t2_extra_watch[i].page_va == page &&
+                ((int)t2_extra_watch[i].view == view || (t2_extra_watch[i].view & KEY_DOMAIN)) &&
+                nk < T2_EXTRA_WATCH_MAX)
+                to_kill[nk++] = t2_extra_watch[i].t1_idx;
+        }
+        pthread_mutex_unlock(&t2_pub_lock);
+        for (u32 i = 0; i < nk; i++) {
+            if (!hblocks[to_kill[i]].dead) {
+                kill_block(to_kill[i]);
+                n++;
+            }
+        }
+    }
     u32 slot = page_slot(page);
     u32 *link = &page_head[slot];
     while (*link) {
         HostBlock *hb = &hblocks[*link - 1];
-        u32 *next = &hb->next_on_page[(hb->rip >> 12 & (PAGE_HEADS - 1)) == slot ? 0 : 1];
+        int pi = 0;
+        for (int p = 0; p < HB_MAX_FRAMES; p++) {
+            u64 pva = (p == 0) ? (hb->rip & ~0xfffULL) : hb->extra_page[p - 1];
+            if (p > 0 && (hb->frame[p] == ~0ULL || pva == ~0ULL))
+                continue;
+            if (page_slot(pva) == slot) { pi = p; break; }
+        }
+        u32 *next = &hb->next_on_page[pi];
         if (hb->dead) { // dead blocks leave here, which keeps the chains as short as the live blocks on these pages
             hb->on_page = false;
             *link = *next;
             continue;
         }
-        u64 first = hb->rip & ~0xfffULL;
-        bool here = first == page ||
-                    (hb->frame[1] != ~0ULL &&
-                     (hb->frame1_prev ? (first >= 4096ULL && first - 4096ULL == page) : (first + 4096ULL == page)));
+        bool here = ((hb->rip & ~0xfffULL) == page);
+        for (int p = 1; !here && p < HB_MAX_FRAMES; p++) {
+            if (hb->frame[p] != ~0ULL && hb->extra_page[p - 1] == page)
+                here = true;
+        }
         if (here && (hb->view & KEY_DOMAIN) && ((hb->view & KEY_USER_FRAME) == KEY_USER_FRAME || !keeper)) { // only this view's sight of it changed: the block stands for the others
             hash_remove(view, hb->rip);
             fex_l1_remove_rip(hb->rip);
             unmapped_shared = true;
         } else if (here && ((int)hb->view == view || (hb->view & KEY_DOMAIN))) {
             if (!unmoved && cfg.priv) {
-                for (int fi = 0; fi < 2; fi++) {
+                for (int fi = 0; fi < HB_MAX_FRAMES; fi++) {
                     u64 fr_gpa = hb->frame[fi];
                     if (fr_gpa != ~0ULL && fr_gpa < cfg.ram_size) {
                         u32 fr = (u32)(fr_gpa >> 12);
@@ -9348,13 +10246,14 @@ int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, boo
 
 void tr_view_drop(int view) {
     __atomic_fetch_add(&tr_pt_inval_gen, 1ULL, __ATOMIC_RELEASE);
+    tr_code_page_inval_view(view);
     stats.kill_calls[KILL_VIEW_DROP]++;
     for (u32 it = view_head[view]; it; it = hblocks[it - 1].next_in_view) {
         HostBlock *hb = &hblocks[it - 1];
         hb->on_view = false;
         if (!hb->dead) {
             if (!(hb->view & KEY_DOMAIN) && cfg.priv) {
-                for (int fi = 0; fi < 2; fi++) {
+                for (int fi = 0; fi < HB_MAX_FRAMES; fi++) {
                     u64 fr_gpa = hb->frame[fi];
                     if (fr_gpa != ~0ULL && fr_gpa < cfg.ram_size) {
                         u32 fr = (u32)(fr_gpa >> 12);
@@ -9538,6 +10437,8 @@ void tr_flush_parked(bool everything) {
         __atomic_store_n(&ctx_ptr->p0_slot_gen[victim], p0_slot_gen[victim], __ATOMIC_RELEASE);
         p0_ring_need_evict = false;
         p0_ring_evictions++;
+        t2_extra_watch_clear_locked(false, (int)victim, reset_p1);
+        tr_ic_site_clear_all();
         u64 ep0 = t2_epoch[0], ep1 = t2_epoch[1];
         pthread_mutex_unlock(&t2_pub_lock);
         t2_on_flush(false, (int)victim, reset_t2_p0, ep0, ep1);
@@ -9636,6 +10537,9 @@ void tr_flush_parked(bool everything) {
         t2_pcmap_used[0] = 0;
         __atomic_store_n(&ctx_ptr->t2_block_count[0], 0ULL, __ATOMIC_RELEASE);
         pic_reset_all();
+        t2_extra_watch_clear_locked(true, -1, true);
+        tr_ic_site_clear_all();
+        tr_code_page_clear_all();
         if (cfg.priv && cfg.ram_size > 0)
             memset(cfg.priv + OFF_SMC_MAX, 0, cfg.ram_size >> 12);
         u64 ep0 = t2_epoch[0], ep1 = t2_epoch[1];
@@ -9644,6 +10548,8 @@ void tr_flush_parked(bool everything) {
         return;
     }
     pic_reset_part1();
+    t2_extra_watch_clear_locked(false, -1, true);
+    tr_ic_site_clear_all();
     stats.cache_private_resets++;
     // The shared part stays, and finds its way back onto what was just emptied. Its dead blocks stay off, as a kill took them.
     if (p0_ring_enabled) {
