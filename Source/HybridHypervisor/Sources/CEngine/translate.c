@@ -530,9 +530,10 @@ static u32 pic_bind_site(u32 *start, u32 code_words, int part, u32 alloc_slot,
             start[meta_slot_off + (u32)w * 5U] = slot + w;
         }
     } else if (cold_add_off != 0U && cold_add_off + 3U < code_words) {
-        // 1-way IC recorder in Lpic_lookup: add x22, ldr x23 [epoch], cbnz +2, str x16 [target].
+        // 1-way IC recorder in Lpic_lookup: add x22, ldr x23 [target], cbnz +2, str x16 [target].
+        // Checking [target] ensures the STR runs at most once even when SVC_PIC_FILL cannot direct-link.
         start[cold_add_off] = (start[cold_add_off] & ~(0xFFFU << 10)) | (page_imm << 10);
-        start[cold_add_off + 1U] = (start[cold_add_off + 1U] & ~(0xFFFU << 10)) | ((ldr_imm0 + 1U) << 10);
+        start[cold_add_off + 1U] = (start[cold_add_off + 1U] & ~(0xFFFU << 10)) | (ldr_imm0 << 10);
         start[cold_add_off + 3U] = (start[cold_add_off + 3U] & ~(0xFFFU << 10)) | (ldr_imm0 << 10);
     }
     return slot;

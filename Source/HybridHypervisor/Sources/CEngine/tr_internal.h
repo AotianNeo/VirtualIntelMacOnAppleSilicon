@@ -234,12 +234,21 @@ bool ext_insn_s4_free(const Insn *in);
 u16 ext_insn_written_gprs(const Insn *in);
 u16 ext_insn_used_gprs(const Insn *in);
 bool ext_insn_t2_forbidden(const Insn *in);
+bool ext_avx_is_active(void);
+bool ext_insn_vec_rw(const Insn *in, u16 *out_read, u16 *out_write);
+bool ext_insn_pure_vec_load_store(const Insn *in, bool *out_is_load, u8 *out_vreg, u8 *out_bytes);
+void ext_ymm_zero_hi_reg(int reg);
+bool ext_insn_is_licm_vec_const(const Insn *in, u8 *out_dst_vreg, u8 *out_dst_bytes,
+                                u8 *out_mem_bytes, bool *out_is_broadcast, u8 *out_bcast_ebytes);
+void ext_emit_licm_vec_preload(const Insn *in, int dst_vr_lo, int dst_vr_hi, bool is_broadcast, u8 bcast_ebytes);
+void ext_emit_licm_vec_materialize(int dst_xreg, int dst_bytes, int src_vr_lo, int src_vr_hi);
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
 extern bool tr_page_rep;
 extern _Thread_local int tr_cpl;
 extern _Thread_local bool tr_compat; // the block being built is 32-bit user code
 extern _Thread_local bool tr_t2_mode; // true on Tier-2 background optimizer thread
+extern _Thread_local bool tr_t2_same_page_mem; // true while emitting same-page-guarded T2 fast path
 extern _Thread_local bool tr_single_step; // true while compiling a single-step fallback block
 static inline void E(u32 v) { *tr_cc++ = v; }
 

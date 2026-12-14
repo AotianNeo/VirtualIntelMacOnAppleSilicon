@@ -259,11 +259,11 @@ static void emit_x87_guard_masked(SlowList *sl) {
     movimm(S5, 0xC);
     logic_reg(1, 0, 0, S1, S1, S5);
     add_cbz(sl, 1, 1, S1);
-    ldst(1, 8, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     add_tbz(sl, 1, S3, 23);
-    ubfx(1, S1, S3, 32, 6);
+    ldst(1, 2, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
     movimm(S5, 0x3F);
-    logic_reg(0, 2, 0, S1, S1, S5);
+    logic_reg(0, 0, 1, S1, S5, S1); // 0x3F & ~fcw == 0 iff all 6 x87 exceptions masked
     add_cbz(sl, 1, 0, S1);
 }
 
@@ -280,9 +280,9 @@ static void emit_x87_guard_fcw(SlowList *sl) {
     movimm(S5, 0xC);
     logic_reg(1, 0, 0, S1, S1, S5);
     add_cbz(sl, 1, 1, S1);
-    ldst(1, 8, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     add_tbz(sl, 1, S3, 23);
-    ubfx(1, S1, S3, 32, 16);
+    ldst(1, 2, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
     movimm(S5, 0x0E3F);
     logic_reg(0, 0, 0, S1, S1, S5);
     movimm(S5, 0x023F);
@@ -4040,9 +4040,9 @@ u32 *t2_x87_emit_preheader_guards(const T2X87Plan *plan) {
         movimm(S5, 0xC);
         logic_reg(1, 0, 0, S1, S1, S5);
         add_cbz(&sl, 1, 1, S1);
-        ldst(1, 8, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+        ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
         add_tbz(&sl, 1, S3, 23);
-        ubfx(1, S1, S3, 32, 16);
+        ldst(1, 2, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
         movimm(S5, 0x0E3F);
         logic_reg(0, 0, 0, S1, S1, S5);
         movimm(S5, 0x023F);
