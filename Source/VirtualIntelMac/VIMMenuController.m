@@ -114,7 +114,10 @@
             NSMenuItem *item=[self add:[value isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):VIMLocalized(@"ui.linear", @"Linear") action:@selector(changeDisplayScalingFilter:) key:@"" to:filter.submenu target:session];
             item.representedObject=value;item.state=[session.displayScalingFilter isEqual:value]?NSControlStateValueOn:NSControlStateValueOff;
         }
-        [self.viewMenu addItem:NSMenuItem.separatorItem];[self add:VIMLocalized(@"menu.take-screenshot", @"Take Screenshot…") action:@selector(takeScreenshot:) key:@"" to:self.viewMenu target:session];
+        [self.viewMenu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *perfItem=[self add:VIMLocalized(@"session.performance-monitor", @"Performance Monitor") action:@selector(showPerformanceMonitor:) key:@"p" to:self.viewMenu target:session];
+        perfItem.keyEquivalentModifierMask=NSEventModifierFlagOption|NSEventModifierFlagCommand;
+        [self add:VIMLocalized(@"menu.take-screenshot", @"Take Screenshot…") action:@selector(takeScreenshot:) key:@"" to:self.viewMenu target:session];
     } else {
         for(NSUInteger i=0;i<2;i++){NSMenuItem *item=[self add:i?VIMLocalized(@"menu.compact-view", @"Compact View"):VIMLocalized(@"menu.expanded-view", @"Expanded View") action:@selector(setDensity:) key:@"" to:self.viewMenu target:self];item.tag=i;item.state=self.library.compact==(i==1)?NSControlStateValueOn:NSControlStateValueOff;}
         [self.viewMenu addItem:NSMenuItem.separatorItem];

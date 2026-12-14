@@ -38,6 +38,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)debugCaptureScreenshotForMachineQuery:(NSString *)query
                                        toPath:(nullable NSString *)outPath
                                    completion:(void (^)(NSDictionary *result))completion;
++ (void)debugShowPerformanceMonitorForMachineQuery:(NSString *)query
+                                               tab:(nullable NSString *)tabName
+                                            toPath:(nullable NSString *)outPath
+                                        completion:(void (^)(NSDictionary *result))completion;
 + (void)debugSendTCLOForMachineQuery:(NSString *)query
                                  app:(NSString *)app
                              payload:(NSData *)payload
@@ -70,6 +74,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)forceStop:(id)sender;
 - (IBAction)showInstallationGuide:(id)sender;
 - (IBAction)showSessionDetails:(id)sender;
+- (IBAction)showPerformanceMonitor:(id)sender;
 - (IBAction)finishGraphicsSetup:(id)sender;
 - (IBAction)checkGraphicsSetup:(id)sender;
 - (IBAction)showGuestDiagnostics:(id)sender;

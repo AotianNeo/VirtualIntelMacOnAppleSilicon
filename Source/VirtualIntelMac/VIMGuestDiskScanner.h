@@ -1,0 +1,38 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    char *name;       // e.g. "7z.exe"
+    char *directory;  // e.g. "C:\\Program Files\\7-Zip"
+    uint64_t size;    // file data size in bytes (from $FILE_NAME or $DATA)
+    bool is_system;   // true if under \Windows\ or \$Recycle.Bin\ etc.
+} VIMGuestExeEntry;
+
+typedef struct {
+    VIMGuestExeEntry *items;
+    size_t count;
+    size_t capacity;
+    uint32_t ntfs_partitions_scanned;
+    uint64_t mft_records_scanned;
+    char error[256];
+} VIMGuestExeList;
+
+/// Scans a raw or qcow2 virtual disk image strictly read-only (O_RDONLY, no mount, no lock)
+/// across MBR and GPT NTFS partitions, enumerating .exe files from $MFT.
+/// Returns true on success (even if 0 .exe files were found); false on open/format error (see out->error).
+bool vim_scan_guest_disk_exes(const char *disk_path,
+                              const char *format_hint, /* "raw", "qcow2", or NULL for auto */
+                              VIMGuestExeList *out);
+
+void vim_free_guest_exe_list(VIMGuestExeList *list);
+
+#ifdef __cplusplus
+}
+#endif

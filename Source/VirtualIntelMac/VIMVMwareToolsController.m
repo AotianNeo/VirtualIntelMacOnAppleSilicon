@@ -1005,6 +1005,10 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     NSMutableDictionary<NSString *, NSString *> *_guestInfoDict;
     NSArray<NSString *> *_guestIPAddresses;
     NSArray<NSString *> *_identifiedTCLOApps;
+    NSArray<NSDictionary<NSString *, NSString *> *> *_vixGuestProcesses;
+    NSString *_vixGuestProcessesTimestamp;
+    NSString *_vixInteractiveUser;
+    BOOL _vixQueryInFlight;
 
     /* TCLO & resolution state (accessed exclusively on _queue) */
     NSMutableDictionary<NSNumber *, VIMTCLOChannel *> *_tcloChannels;
@@ -1134,6 +1138,9 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     _guestInfoDict = [NSMutableDictionary dictionary];
     _guestIPAddresses = @[];
     _identifiedTCLOApps = @[];
+    _vixGuestProcesses = @[];
+    _vixGuestProcessesTimestamp = @"";
+    _vixInteractiveUser = @"";
     _tcloChannels = [NSMutableDictionary dictionary];
     _globalTcloPending = [NSMutableArray array];
     _resServerApp = @"";
@@ -2337,6 +2344,382 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     NSArray<NSString *> *copy = [_identifiedTCLOApps copy];
     os_unfair_lock_unlock(&_propLock);
     return copy ?: @[];
+}
+
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t magic;
+    uint16_t messageVersion;
+    uint32_t totalMessageLength;
+    uint32_t headerLength;
+    uint32_t bodyLength;
+    uint32_t credentialLength;
+    uint8_t  commonFlags;
+} VIMVixMsgHeader;
+
+typedef struct {
+    VIMVixMsgHeader commonHeader;
+    uint32_t opCode;
+    uint32_t requestFlags;
+    uint32_t timeOut;
+    uint64_t cookie;
+    uint32_t clientHandleId;
+    uint32_t userCredentialType;
+} VIMVixCommandRequestHeader;
+
+typedef struct {
+    uint32_t nameLength;
+    uint32_t passwordLength;
+} VIMVixCommandNamePassword;
+#pragma pack(pop)
+
+static NSString *VIMUnescapeVixXML(NSString *s)
+{
+    if (!s.length || [s rangeOfString:@"&"].location == NSNotFound) {
+        return s ?: @"";
+    }
+    NSMutableString *m = [s mutableCopy];
+    [m replaceOccurrencesOfString:@"&quot;" withString:@"\"" options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@"&apos;" withString:@"'"  options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@"&lt;"   withString:@"<"  options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@"&gt;"   withString:@">"  options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@"&amp;"  withString:@"&"  options:0 range:NSMakeRange(0, m.length)];
+    return m;
+}
+
+static NSString *VIMExtractXMLTag(NSString *xml, NSString *tag)
+{
+    NSString *open = [NSString stringWithFormat:@"<%@>", tag];
+    NSString *close = [NSString stringWithFormat:@"</%@>", tag];
+    NSRange r1 = [xml rangeOfString:open];
+    if (r1.location == NSNotFound) return @"";
+    NSUInteger start = NSMaxRange(r1);
+    NSRange r2 = [xml rangeOfString:close options:0 range:NSMakeRange(start, xml.length - start)];
+    if (r2.location == NSNotFound) return @"";
+    return VIMUnescapeVixXML([xml substringWithRange:NSMakeRange(start, r2.location - start)]);
+}
+
+static NSString *VIMExtractUserFromVixPropertiesReply(NSData *reply)
+{
+    if (!reply.length) return nil;
+    NSString *text = [[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding];
+    if (!text.length) {
+        text = [[NSString alloc] initWithData:reply encoding:NSISOLatin1StringEncoding];
+    }
+    if (![text hasPrefix:@"OK "]) return nil;
+    NSString *b64 = nil;
+    NSRange nl = [text rangeOfString:@"\n"];
+    if (nl.location != NSNotFound) {
+        b64 = [text substringFromIndex:NSMaxRange(nl)];
+    } else {
+        // VMware Tools returns "OK <err> <addErr> <base64>" (space-separated).
+        NSArray<NSString *> *parts = [text componentsSeparatedByString:@" "];
+        if (parts.count >= 4) {
+            b64 = parts[3];
+        } else if (parts.count >= 2) {
+            b64 = parts.lastObject;
+        }
+    }
+    b64 = [b64 stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!b64.length) return nil;
+    NSData *decoded = [[NSData alloc] initWithBase64EncodedString:b64
+                                                          options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (!decoded.length) return nil;
+
+    // Scan printable ASCII/UTF-8 runs inside the serialized VixPropertyList for tempDir ("vmware-<User>" or "\Users\<User>\").
+    const uint8_t *bytes = (const uint8_t *)decoded.bytes;
+    size_t n = decoded.length;
+    NSMutableData *clean = [NSMutableData dataWithLength:n];
+    uint8_t *dst = (uint8_t *)clean.mutableBytes;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = (bytes[i] >= 0x20 && bytes[i] != 0x7f) ? bytes[i] : '\n';
+    }
+    NSString *flat = [[NSString alloc] initWithData:clean encoding:NSUTF8StringEncoding];
+    if (!flat.length) {
+        flat = [[NSString alloc] initWithData:clean encoding:NSISOLatin1StringEncoding];
+    }
+    if (!flat.length) return nil;
+
+    // 1. Prefer "vmware-<username>" tempDir suffix (works on Windows XP..11 and Linux).
+    NSRange vmw = [flat rangeOfString:@"vmware-" options:NSCaseInsensitiveSearch];
+    while (vmw.location != NSNotFound) {
+        NSUInteger s = NSMaxRange(vmw);
+        NSRange end = [flat rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"\n\r\\/:\0"]
+                                            options:0
+                                              range:NSMakeRange(s, flat.length - s)];
+        NSUInteger e = (end.location == NSNotFound) ? flat.length : end.location;
+        if (e > s) {
+            NSString *cand = [flat substringWithRange:NSMakeRange(s, e - s)];
+            if (cand.length > 0 && cand.length <= 128 &&
+                ![cand.lowercaseString isEqualToString:@"tools"] &&
+                ![cand.lowercaseString isEqualToString:@"system"]) {
+                return cand;
+            }
+        }
+        if (e >= flat.length) break;
+        vmw = [flat rangeOfString:@"vmware-" options:NSCaseInsensitiveSearch range:NSMakeRange(e, flat.length - e)];
+    }
+
+    // 2. Fallback: "\Users\<username>\" or "\Documents and Settings\<username>\"
+    for (NSString *prefix in @[@"\\Users\\", @"\\Documents and Settings\\"]) {
+        NSRange pr = [flat rangeOfString:prefix options:NSCaseInsensitiveSearch];
+        if (pr.location != NSNotFound) {
+            NSUInteger s = NSMaxRange(pr);
+            NSRange end = [flat rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"\n\r\\/\0"]
+                                                options:0
+                                                  range:NSMakeRange(s, flat.length - s)];
+            NSUInteger e = (end.location == NSNotFound) ? flat.length : end.location;
+            if (e > s) {
+                NSString *cand = [flat substringWithRange:NSMakeRange(s, e - s)];
+                NSString *low = cand.lowercaseString;
+                if (cand.length > 0 && ![low isEqualToString:@"public"] &&
+                    ![low isEqualToString:@"default"] && ![low isEqualToString:@"all users"]) {
+                    return cand;
+                }
+            }
+        }
+    }
+    return nil;
+}
+
+static NSData *VIMBuildVixListProcessesPayload(NSString *username)
+{
+    NSData *userUtf8 = [username dataUsingEncoding:NSUTF8StringEncoding];
+    if (!userUtf8.length) return nil;
+    // VixMsg_ObfuscateNamePassword(username, "") = Base64("<username>\0\0")
+    NSMutableData *packedCred = [NSMutableData dataWithCapacity:userUtf8.length + 2];
+    [packedCred appendData:userUtf8];
+    const uint8_t twoNuls[2] = {0, 0};
+    [packedCred appendBytes:twoNuls length:2];
+    NSString *b64 = [packedCred base64EncodedStringWithOptions:0];
+    NSData *b64Data = [b64 dataUsingEncoding:NSASCIIStringEncoding];
+    if (!b64Data.length) return nil;
+
+    uint32_t credLen = (uint32_t)(sizeof(VIMVixCommandNamePassword) + b64Data.length + 1);
+    VIMVixCommandRequestHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.commonHeader.magic = 0xd00d0001u;
+    hdr.commonHeader.messageVersion = 5u;
+    hdr.commonHeader.headerLength = (uint32_t)sizeof(VIMVixCommandRequestHeader);
+    hdr.commonHeader.bodyLength = 0u;
+    hdr.commonHeader.credentialLength = credLen;
+    hdr.commonHeader.totalMessageLength = hdr.commonHeader.headerLength + credLen;
+    hdr.commonHeader.commonFlags = 0x01u; // VIX_COMMAND_REQUEST
+    hdr.opCode = 75u;                     // VIX_COMMAND_LIST_PROCESSES
+    hdr.requestFlags = 0x40u;             // VIX_REQUESTMSG_ESCAPE_XML_DATA
+    hdr.timeOut = 10u;
+    hdr.cookie = 1u;
+    hdr.clientHandleId = 0u;
+    hdr.userCredentialType = 8u;          // VIX_USER_CREDENTIAL_NAMED_INTERACTIVE_USER
+
+    VIMVixCommandNamePassword np;
+    np.nameLength = (uint32_t)b64Data.length;
+    np.passwordLength = 0u;
+
+    const char prefix[] = "Vix_1_Relayed_Command \"1\"";
+    NSMutableData *out = [NSMutableData dataWithCapacity:sizeof(prefix) + hdr.commonHeader.totalMessageLength];
+    [out appendBytes:prefix length:sizeof(prefix)]; // includes terminating '\0'
+    [out appendBytes:&hdr length:sizeof(hdr)];
+    [out appendBytes:&np length:sizeof(np)];
+    [out appendData:b64Data];
+    uint8_t nul = 0;
+    [out appendBytes:&nul length:1];
+    return out;
+}
+
+static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesReply(NSData *reply)
+{
+    if (!reply.length) return nil;
+    NSString *text = [[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding];
+    if (!text.length) {
+        text = [[NSString alloc] initWithData:reply encoding:NSISOLatin1StringEncoding];
+    }
+    if (![text hasPrefix:@"OK 0 0"]) return nil;
+
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *list = [NSMutableArray array];
+    NSUInteger pos = 0;
+    NSUInteger len = text.length;
+    while (pos < len) {
+        NSRange start = [text rangeOfString:@"<proc>" options:0 range:NSMakeRange(pos, len - pos)];
+        if (start.location == NSNotFound) break;
+        NSRange end = [text rangeOfString:@"</proc>" options:0 range:NSMakeRange(NSMaxRange(start), len - NSMaxRange(start))];
+        if (end.location == NSNotFound) break;
+        NSString *block = [text substringWithRange:NSMakeRange(NSMaxRange(start), end.location - NSMaxRange(start))];
+        pos = NSMaxRange(end);
+
+        NSString *cmd = [VIMExtractXMLTag(block, @"cmd") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *cmdline = [VIMExtractXMLTag(block, @"name") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *pidStr = [VIMExtractXMLTag(block, @"pid") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *user = [VIMExtractXMLTag(block, @"user") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+
+        NSString *procName = cmd;
+        if (!procName.length && cmdline.length) {
+            NSString *firstTok = cmdline;
+            if ([firstTok hasPrefix:@"\""]) {
+                NSRange q2 = [firstTok rangeOfString:@"\"" options:0 range:NSMakeRange(1, firstTok.length - 1)];
+                if (q2.location != NSNotFound) firstTok = [firstTok substringWithRange:NSMakeRange(1, q2.location - 1)];
+            } else {
+                NSRange sp = [firstTok rangeOfString:@" "];
+                if (sp.location != NSNotFound) firstTok = [firstTok substringToIndex:sp.location];
+            }
+            NSRange slash = [firstTok rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"\\/"]
+                                                      options:NSBackwardsSearch];
+            procName = (slash.location != NSNotFound) ? [firstTok substringFromIndex:slash.location + 1] : firstTok;
+        }
+        if (!procName.length) continue;
+
+        NSRange bk = [user rangeOfString:@"\\" options:NSBackwardsSearch];
+        NSString *shortUser = (bk.location != NSNotFound && bk.location + 1 < user.length)
+            ? [user substringFromIndex:bk.location + 1] : user;
+
+        [list addObject:@{
+            @"name": procName,
+            @"pid": pidStr ?: @"",
+            @"user": shortUser ?: @"",
+            @"version": pidStr.length ? [NSString stringWithFormat:@"PID %@", pidStr] : @"",
+            @"cmdline": cmdline ?: @"",
+            @"source": @"vix",
+        }];
+    }
+    return list;
+}
+
+- (NSDictionary *)parsedGuestAppInfoDictionary
+{
+    NSString *raw = [self guestInfoForKey:@"guestinfo.appInfo"];
+    if (!raw.length) {
+        return nil;
+    }
+    NSData *data = [raw dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data.length) {
+        return nil;
+    }
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    return [obj isKindOfClass:NSDictionary.class] ? (NSDictionary *)obj : nil;
+}
+
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)runningGuestApplications
+{
+    os_unfair_lock_lock(&_propLock);
+    NSArray<NSDictionary<NSString *, NSString *> *> *vixCopy = [_vixGuestProcesses copy];
+    os_unfair_lock_unlock(&_propLock);
+    if (vixCopy.count > 0) {
+        return vixCopy;
+    }
+
+    NSDictionary *parsed = [self parsedGuestAppInfoDictionary];
+    NSArray *apps = [parsed[@"applications"] isKindOfClass:NSArray.class] ? parsed[@"applications"] : nil;
+    if (!apps.count) {
+        return @[];
+    }
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *out = [NSMutableArray arrayWithCapacity:apps.count];
+    NSMutableSet<NSString *> *seen = [NSMutableSet setWithCapacity:apps.count];
+    for (id item in apps) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = [item[@"a"] isKindOfClass:NSString.class] ? item[@"a"] : @"";
+        name = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!name.length) continue;
+        NSString *key = name.lowercaseString;
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        NSString *ver = [item[@"v"] isKindOfClass:NSString.class] ? item[@"v"] : @"";
+        [out addObject:@{@"name": name, @"version": ver, @"source": @"appInfo"}];
+    }
+    return out;
+}
+
+- (nullable NSString *)guestAppInfoPublishTime
+{
+    os_unfair_lock_lock(&_propLock);
+    NSString *vixTs = [_vixGuestProcessesTimestamp copy];
+    NSUInteger vixCnt = _vixGuestProcesses.count;
+    os_unfair_lock_unlock(&_propLock);
+    if (vixCnt > 0 && vixTs.length) {
+        return vixTs;
+    }
+    NSDictionary *parsed = [self parsedGuestAppInfoDictionary];
+    return [parsed[@"publishTime"] isKindOfClass:NSString.class] ? parsed[@"publishTime"] : nil;
+}
+
+- (void)queryVixProcessesWithUser:(NSString *)user
+{
+    NSData *payload = VIMBuildVixListProcessesPayload(user);
+    if (!payload.length) {
+        os_unfair_lock_lock(&_propLock);
+        _vixQueryInFlight = NO;
+        os_unfair_lock_unlock(&_propLock);
+        return;
+    }
+    __weak VIMVMwareToolsController *weakSelf = self;
+    [self sendTCLOCommand:payload toApp:@"toolbox-dnd" timeout:4.0 completion:^(NSData *reply, NSError *err) {
+        VIMVMwareToolsController *s = weakSelf;
+        if (!s) return;
+        NSArray<NSDictionary<NSString *, NSString *> *> *procs = (!err && reply.length)
+            ? VIMParseVixProcessesReply(reply) : nil;
+        NSString *ts = nil;
+        if (procs.count > 0) {
+            static NSDateFormatter *fmt = nil;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                fmt = [[NSDateFormatter alloc] init];
+                fmt.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss";
+            });
+            ts = [fmt stringFromDate:NSDate.date];
+        }
+        os_unfair_lock_lock(&s->_propLock);
+        s->_vixQueryInFlight = NO;
+        if (procs.count > 0) {
+            s->_vixGuestProcesses = procs;
+            s->_vixGuestProcessesTimestamp = ts ?: @"";
+        } else if (!err && reply.length) {
+            // If cached username no longer matches (e.g. user switched accounts), clear cache for next poll.
+            s->_vixInteractiveUser = @"";
+        }
+        os_unfair_lock_unlock(&s->_propLock);
+        if (procs.count > 0) {
+            [s notifyStateChanged];
+        }
+    }];
+}
+
+- (void)refreshGuestAppInfo
+{
+    os_unfair_lock_lock(&_propLock);
+    if (_vixQueryInFlight) {
+        os_unfair_lock_unlock(&_propLock);
+        return;
+    }
+    NSString *cachedUser = [_vixInteractiveUser copy];
+    BOOL hasDnd = [_identifiedTCLOApps containsObject:@"toolbox-dnd"];
+    if (!hasDnd) {
+        os_unfair_lock_unlock(&_propLock);
+        return;
+    }
+    _vixQueryInFlight = YES;
+    os_unfair_lock_unlock(&_propLock);
+
+    if (cachedUser.length > 0) {
+        [self queryVixProcessesWithUser:cachedUser];
+        return;
+    }
+
+    NSData *propsCmd = [@"Vix_1_Get_ToolsProperties " dataUsingEncoding:NSASCIIStringEncoding];
+    __weak VIMVMwareToolsController *weakSelf = self;
+    [self sendTCLOCommand:propsCmd toApp:@"toolbox-dnd" timeout:4.0 completion:^(NSData *reply, NSError *err) {
+        VIMVMwareToolsController *s = weakSelf;
+        if (!s) return;
+        NSString *user = (!err && reply.length) ? VIMExtractUserFromVixPropertiesReply(reply) : nil;
+        if (user.length > 0) {
+            os_unfair_lock_lock(&s->_propLock);
+            s->_vixInteractiveUser = [user copy];
+            os_unfair_lock_unlock(&s->_propLock);
+            [s queryVixProcessesWithUser:user];
+        } else {
+            os_unfair_lock_lock(&s->_propLock);
+            s->_vixQueryInFlight = NO;
+            os_unfair_lock_unlock(&s->_propLock);
+        }
+    }];
 }
 
 - (void)sendTCLOCommand:(NSData *)payload

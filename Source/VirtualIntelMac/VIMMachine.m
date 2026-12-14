@@ -124,6 +124,20 @@ static BOOL SettingsValid(NSDictionary *c) {
                ([item[@"ReadOnly"] doubleValue]!=0&&[item[@"ReadOnly"] doubleValue]!=1)))return NO;
         }
     }
+    if(c[@"PriorityExecutables"]) {
+        if(![c[@"PriorityExecutables"] isKindOfClass:NSArray.class]||[c[@"PriorityExecutables"] count]>128)return NO;
+        NSCharacterSet *badChars=[NSCharacterSet characterSetWithCharactersInString:@"/\\,;\n\r\t\0"];
+        for(id item in c[@"PriorityExecutables"]) {
+            if(![item isKindOfClass:NSDictionary.class])return NO;
+            NSString *exeName=item[@"Name"];
+            if(![exeName isKindOfClass:NSString.class]||!exeName.length||exeName.length>128||
+               [exeName rangeOfCharacterFromSet:badChars].location!=NSNotFound)return NO;
+            if(item[@"Enabled"]&&(![item[@"Enabled"] isKindOfClass:NSNumber.class]||
+               ([item[@"Enabled"] doubleValue]!=0&&[item[@"Enabled"] doubleValue]!=1)))return NO;
+            if(item[@"Level"]&&(![item[@"Level"] isKindOfClass:NSString.class]||
+               ![@[@"max",@"high"] containsObject:item[@"Level"]]))return NO;
+        }
+    }
     if(c[@"MACAddress"]&&(![c[@"MACAddress"] isKindOfClass:NSString.class]||([c[@"MACAddress"] length]&&!VIMNetworkMACAddressIsValid(c[@"MACAddress"]))))return NO;
     if(c[@"DisplayMode"]&&![@[@"retina",@"scaled",@"space"] containsObject:c[@"DisplayMode"]])return NO;
     if(c[@"DisplayScalingFilter"]&&![@[@"linear",@"nearest"] containsObject:c[@"DisplayScalingFilter"]])return NO;
@@ -142,7 +156,7 @@ static NSSet *BaseEditableSettingKeys(void) {
     static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus",@"Win11AutoUnattend",@"PassPowerStatus"]];return keys;
+    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus",@"Win11AutoUnattend",@"PassPowerStatus",@"PriorityExecutables"]];return keys;
 }
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];

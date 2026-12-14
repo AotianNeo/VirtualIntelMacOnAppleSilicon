@@ -213,6 +213,15 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 /** Snapshot of identified TCLO guest app channels (e.g. "toolbox", "toolbox-dnd"). */
 @property(nonatomic, readonly, copy) NSArray<NSString *> *identifiedTCLOApps;
 
+/** Parsed list of running guest applications reported by VMware Tools appInfo plugin (guestinfo.appInfo). */
+@property(nonatomic, readonly, copy) NSArray<NSDictionary<NSString *, NSString *> *> *runningGuestApplications;
+
+/** ISO-8601 publishTime from the latest guestinfo.appInfo payload, if available. */
+@property(nonatomic, readonly, copy, nullable) NSString *guestAppInfoPublishTime;
+
+/** Ask VMware Tools appInfo plugin on toolbox to publish a fresh running-process snapshot. */
+- (void)refreshGuestAppInfo;
+
 /**
  * Send a raw TCLO command payload to a guest channel ("toolbox" or "toolbox-dnd")
  * and return the guest's lossless raw TCLO reply bytes on the main queue.

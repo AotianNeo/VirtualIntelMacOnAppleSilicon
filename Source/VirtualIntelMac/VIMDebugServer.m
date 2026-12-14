@@ -4,6 +4,7 @@
 #import "VIMSession.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -43,6 +44,10 @@ static void VIMDebugWriteJSONLine(int fd, NSDictionary *obj) {
             ptr += (size_t)n;
             remaining -= (size_t)n;
         } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            if (poll(&pfd, 1, 5000) <= 0) break;
             continue;
         } else {
             break;
@@ -216,6 +221,12 @@ static void VIMDebugWriteJSONLine(int fd, NSDictionary *obj) {
 
 - (void)handleClientFD:(int)clientFD {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int flags = fcntl(clientFD, F_GETFL, 0);
+        if (flags >= 0 && (flags & O_NONBLOCK)) {
+            fcntl(clientFD, F_SETFL, flags & ~O_NONBLOCK);
+        }
+        int sndbuf = 256 * 1024;
+        setsockopt(clientFD, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
         struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
         setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -343,6 +354,13 @@ static void VIMDebugWriteJSONLine(int fd, NSDictionary *obj) {
     if ([op isEqualToString:@"screenshot"]) {
         NSString *outPath = [req[@"out"] isKindOfClass:NSString.class] ? req[@"out"] : nil;
         [VIMSession debugCaptureScreenshotForMachineQuery:vmQuery toPath:outPath completion:completion];
+        return;
+    }
+
+    if ([op isEqualToString:@"performance_monitor"]) {
+        NSString *outPath = [req[@"out"] isKindOfClass:NSString.class] ? req[@"out"] : nil;
+        NSString *tabName = [req[@"tab"] isKindOfClass:NSString.class] ? req[@"tab"] : nil;
+        [VIMSession debugShowPerformanceMonitorForMachineQuery:vmQuery tab:tabName toPath:outPath completion:completion];
         return;
     }
 

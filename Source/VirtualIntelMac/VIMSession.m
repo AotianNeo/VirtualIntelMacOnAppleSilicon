@@ -27,6 +27,7 @@
 #import "VIMHostSupport.h"
 #import "VIMOpenGLRestartEvidence.h"
 #import "VIMMachineSettings.h"
+#import "VIMPerformanceMonitorController.h"
 #import "VIMDiskMaintenance.h"
 #import "VIMPlayButton.h"
 #import "VIMAlerts.h"
@@ -221,8 +222,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     copy.deviceKind=self.deviceKind;copy.delegate=self.delegate;return copy;
 }
 @end
-@interface VIMSession () <NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,NSToolbarDelegate>
+@interface VIMSession () <NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,NSToolbarDelegate,VIMPerformanceMonitorDataSource>
 @property VIMMachine *machine;
+@property VIMPerformanceMonitorController *performanceMonitor;
+@property(copy) NSString *launchedPriorityExecutables;
 @property NSTask *task;
 @property NSFileHandle *log;
 @property VIMMetalView *displayView;
@@ -537,8 +540,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         // SDL device selection is currently next-start only. Keep it in Sound
         // settings, not among controls that imply a live device change.
         NSArray *children=self.machine.windowsGuest?
-            @[@"GuestCPU",@"GuestMouse",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"]:
-            @[@"GuestApps",@"GuestCPU",@"GuestMouse",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
+            @[@"GuestCPU",@"GuestPerformance",@"GuestMouse",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"]:
+            @[@"GuestApps",@"GuestCPU",@"GuestPerformance",@"GuestMouse",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
         for(NSString *child in children) {
             if([child isEqual:@"GuestMouse"]&&![self supportsRelativeMouse])continue;
             [items addObject:[self toolbar:toolbar itemForItemIdentifier:child willBeInsertedIntoToolbar:NO]];
@@ -578,6 +581,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:label];
         sharing.menu=WithToolbarMenuTitle([self deviceMenuForKind:@"SharedFolders"],label);
         return sharing;
+    }
+    if([identifier isEqual:@"GuestPerformance"]) {
+        NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
+        NSString *label=VIMLocalized(@"session.performance-monitor", @"Performance Monitor");
+        item.label=label;
+        item.toolTip=[NSString stringWithFormat:@"%@ (⌘⌥P)", label];
+        item.image=[NSImage imageWithSystemSymbolName:@"gauge.with.dots.needle.67percent" accessibilityDescription:label]?:
+            [NSImage imageWithSystemSymbolName:@"waveform.path.ecg" accessibilityDescription:label];
+        item.target=self;item.action=@selector(showPerformanceMonitor:);return item;
     }
     NSDictionary *devices=@{@"GuestApps":@[VIMLocalized(@"menu.download-apps", @"Download Apps…"),@"appstore",@"downloadApps:"],@"GuestCPU":@[VIMLocalizedLabel(@"CPU & Memory"),@"cpu",@"showCPUSettings:"],@"GuestSharing":@[VIMLocalized(@"session.shared-folders", @"Shared Folders"),@"folder",@"showSharingSettings:"]};
     NSArray *device=devices[identifier];if(device){NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];item.label=device[0];item.toolTip=device[0];item.image=[identifier isEqual:@"GuestApps"]?VIMAppsSymbolImage():[NSImage imageWithSystemSymbolName:device[1] accessibilityDescription:device[0]];item.target=self;item.action=NSSelectorFromString(device[2]);return item;}
@@ -869,6 +881,41 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"perf":perf,
         });
     }];
+}
++ (void)debugShowPerformanceMonitorForMachineQuery:(NSString *)query
+                                               tab:(nullable NSString *)tabName
+                                            toPath:(nullable NSString *)outPath
+                                        completion:(void (^)(NSDictionary *result))completion {
+    VIMSession *session=[self debugFindRunningSessionForQuery:query];
+    if(!session) {
+        for(VIMSession *s in sessions.allValues) {
+            if([s.machine.name isEqualToString:query]||[s.machine.configuration[@"Identifier"] isEqualToString:query]) {
+                session=s;break;
+            }
+        }
+    }
+    if(!session) {
+        completion(@{@"ok":@NO,@"error":@"vm_session_not_open"});return;
+    }
+    [session showPerformanceMonitor:nil];
+    if([tabName isEqualToString:@"processes"]) {
+        [session.performanceMonitor selectBottomTab:0];
+    } else if([tabName isEqualToString:@"priority"]) {
+        [session.performanceMonitor selectBottomTab:1];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        NSData *png=[session.performanceMonitor captureWindowPNGData];
+        if(!png.length) {
+            completion(@{@"ok":@NO,@"error":@"perf_window_capture_failed"});return;
+        }
+        NSString *dest=outPath.length?outPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"chimeravm-perf-%@.png",NSUUID.UUID.UUIDString]];
+        NSError *writeErr=nil;
+        if(![png writeToFile:dest options:NSDataWritingAtomic error:&writeErr]) {
+            completion(@{@"ok":@NO,@"error":writeErr.localizedDescription?:@"write_failed"});return;
+        }
+        completion(@{@"ok":@YES,@"path":dest,@"bytes":@(png.length),@"snapshot":[session performanceMonitorSnapshot]});
+    });
 }
 + (void)debugSendTCLOForMachineQuery:(NSString *)query
                                  app:(NSString *)app
@@ -1203,6 +1250,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         };
     }
     self.guestComputeActive=NO;
+    [self.performanceMonitor noteSessionStateChanged];
     self.displayConnection.computeStateHandler=^(BOOL computeActive) {
         VIMSession *session=weakSelf;if(!session)return;
         session.guestComputeActive=computeActive;
@@ -2064,6 +2112,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
         environment[@"LC_HVDBT_AOT_CACHE"]=[self.machine.URL.path stringByAppendingPathComponent:
             [NSString stringWithFormat:@"State/%@-hvdbt.aot",self.machine.guest]];
+        NSArray *resolvedPrio=[VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:self.machine.configuration];
+        NSString *prioExes=[VIMPerformanceMonitorController environmentStringForPriorityExecutables:resolvedPrio];
+        self.launchedPriorityExecutables=prioExes;
+        if(prioExes.length)environment[@"LC_HVDBT_PRIORITY_EXES"]=prioExes;
         for(NSString *key in environment.allKeys)
             if([key hasPrefix:@"PVG_"])[environment removeObjectForKey:key];
         [environment removeObjectForKey:@"DYLD_INSERT_LIBRARIES"];
@@ -5732,6 +5784,61 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     [alert addButtonWithTitle:VIMLocalized(@"ui.done", @"Done")];[alert addButtonWithTitle:VIMLocalized(@"session.show-diagnostic-files", @"Show Diagnostic Files")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result){if(result==NSAlertSecondButtonReturn)[self showGuestDiagnostics:self];}];
 }
+- (IBAction)showPerformanceMonitor:(id)sender {
+    (void)sender;
+    if(!self.performanceMonitor) {
+        self.performanceMonitor=[[VIMPerformanceMonitorController alloc] initWithMachine:self.machine dataSource:self];
+    }
+    [self.performanceMonitor showMonitorRelativeToWindow:self.window];
+}
+- (NSDictionary<NSString *, id> *)performanceMonitorSnapshot {
+    NSDictionary *cfg=self.machine.configuration?:@{};
+    NSUInteger vcpus=MAX((NSUInteger)1,[cfg[@"CPUCount"] unsignedIntegerValue]);
+    uint64_t memMiB=MAX(256ULL,[cfg[@"MemoryMiB"] unsignedLongLongValue]);
+    NSString *aotPath=[self.machine.URL.path stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"State/%@-hvdbt.aot",self.machine.guest?:@"vm"]];
+    NSString *logPath=[self.machine.URL.path stringByAppendingPathComponent:@"State/session.log"];
+    NSString *diskCfg=[cfg[@"Disk"] isKindOfClass:NSString.class]?cfg[@"Disk"]:@"";
+    NSString *diskPath=diskCfg.length?
+        (([cfg[@"DiskExternal"] isEqual:@YES]&&diskCfg.isAbsolutePath)?diskCfg:[self.machine.URL.path stringByAppendingPathComponent:diskCfg]):@"";
+    NSString *diskFormat=[cfg[@"DiskFormat"] isKindOfClass:NSString.class]?cfg[@"DiskFormat"]:@"";
+    NSDictionary *disp=self.displayView?[self.displayView livePerformanceSnapshot]:@{};
+    uint32_t scalePct=self.vmwareTools.lastAppliedDisplayScalePercent?:self.lastRequestedScalePercent;
+    return @{
+        @"running":@(self.task.running),
+        @"pid":@(self.task.running?self.task.processIdentifier:0),
+        @"vcpuCount":@(vcpus),
+        @"memoryMiB":@(memMiB),
+        @"guest":self.machine.guest?:@"",
+        @"machineName":self.machine.name?:@"",
+        @"windowsGuest":@(self.machine.windowsGuest),
+        @"cpuBackend":VIMCPUBackend(cfg),
+        @"x87Mode":VIMX87Mode(cfg),
+        @"aotCachePath":aotPath,
+        @"sessionLogPath":logPath,
+        @"diskImagePath":diskPath,
+        @"diskImageFormat":diskFormat,
+        @"displayPerf":disp?:@{},
+        @"displayScalePercent":@(scalePct),
+        @"vmtoolsConnected":@(self.vmwareTools.connected),
+        @"tcloApps":self.vmwareTools.identifiedTCLOApps?:@[],
+        @"guestProcesses":self.vmwareTools.runningGuestApplications?:@[],
+        @"guestAppInfoPublishTime":self.vmwareTools.guestAppInfoPublishTime?:@"",
+        @"guestIPs":self.guestIPAddresses?:@[],
+        @"relativeMouse":@(self.displayView.relativeMouseMode),
+        @"launchedPriorityExecutables":self.launchedPriorityExecutables?:@"",
+    };
+}
+- (void)performanceMonitorRefreshGuestProcesses {
+    [self.vmwareTools refreshGuestAppInfo];
+}
+- (void)performanceMonitorQueryBlockStats:(void (^)(NSArray<NSDictionary *> *_Nullable stats))completion {
+    if(!self.task.running||!self.control){completion(nil);return;}
+    [self.control execute:@"query-blockstats" arguments:@{} completion:^(id result,NSError *error) {
+        if(error||![result isKindOfClass:NSArray.class]){completion(nil);return;}
+        completion((NSArray<NSDictionary *> *)result);
+    }];
+}
 - (IBAction)startAgain:(id)sender {
     NSError *error=nil;if(![VIMSession openMachine:self.machine error:&error])VIMPresentError(error,self.window);
 }
@@ -5891,6 +5998,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     [self.powerBridge stop];self.powerBridge=nil;self.powerConfiguredBoot=nil;self.powerRetryAfter=nil;
     self.sleepActivity=nil;
     self.guestComputeActive=NO;
+    [self.performanceMonitor noteSessionStateChanged];
     [self.vmActivityLock lock];
     if(self.vmActivity){id token=self.vmActivity;self.vmActivity=nil;[NSProcessInfo.processInfo endActivity:token];}
     [self.vmActivityLock unlock];
