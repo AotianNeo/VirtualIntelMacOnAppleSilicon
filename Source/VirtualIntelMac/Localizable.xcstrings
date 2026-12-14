@@ -23490,6 +23490,74 @@
           }
         }
       }
+    },
+    "category.battery": {
+      "comment": "Display label for the stable Battery identifier.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Battery"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电池"
+          }
+        }
+      }
+    },
+    "settings.battery.pass-power-status": {
+      "comment": "VIMMachineSettings.m: Pass power status to VM",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pass power status to VM"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将宿主机电池状态透传到虚拟机"
+          }
+        }
+      }
+    },
+    "settings.battery.description": {
+      "comment": "VIMMachineSettings.m: Exposes a virtual ACPI battery and AC adapter mirroring your Mac’s power status. Changes take effect the next time this virtual machine starts.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exposes a virtual ACPI battery and AC adapter mirroring your Mac’s power status. Changes take effect the next time this virtual machine starts."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "向虚拟机提供反映此Mac电源状态的虚拟ACPI电池和电源适配器。更改将在下次启动此虚拟机时生效。"
+          }
+        }
+      }
+    },
+    "vimmachine.battery-passthrough-is-not-supported-for-this-guest": {
+      "comment": "VIMMachine.m: Battery status passthrough is only available for Windows virtual machines.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Battery status passthrough is only available for Windows virtual machines."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电池状态透传仅适用于Windows虚拟机。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

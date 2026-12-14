@@ -45,6 +45,7 @@
 #include "hw/acpi/tpm.h"
 #include "hw/acpi/vmgenid.h"
 #include "hw/acpi/vmclock.h"
+#include "hw/acpi/battery.h"
 #include "hw/acpi/erst.h"
 #include "hw/acpi/piix4.h"
 #include "system/tpm_backend.h"
@@ -1316,6 +1317,13 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
             aml_append(scope, method);
         }
         aml_append(dsdt, scope);
+    }
+
+    {
+        Object *battery = object_resolve_path_type("", TYPE_ACPI_BATTERY, NULL);
+        if (battery) {
+            acpi_battery_build_aml(ACPI_BATTERY(battery), dsdt);
+        }
     }
 
     /* copy AML table into ACPI tables blob and patch header there */

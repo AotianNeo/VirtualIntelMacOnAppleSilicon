@@ -1577,9 +1577,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [baseArguments addObjectsFromArray:@[
                 @"-device",isWinXP?@"vmware-svga,vgpu=9,vgamem_mb=64":@"vmware-svga,vgpu=11,vgamem_mb=256"]];
         }
+        BOOL passPowerStatus=VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue];
         if(windowsGuest) {
             [baseArguments addObjectsFromArray:@[
                 @"-smbios",@"type=1,manufacturer=VMware,product=VMware Virtual Platform"]];
+        }
+        if(passPowerStatus) {
+            [baseArguments addObjectsFromArray:@[
+                @"-device",@"acpi-battery,id=acpi-battery0"]];
         }
         if(uefiWindows) {
             NSString *ovmf=config[@"UEFIFirmware"];
@@ -2193,6 +2198,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self.log writeData:[(self.supportsSeaBIOSBootMenu?
             @"[ChimeraVM] Booting into SeaBIOS boot menu\n":
             @"[ChimeraVM] Booting into UEFI firmware setup\n") dataUsingEncoding:NSUTF8StringEncoding]];
+    if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue])
+        [self.log writeData:[@"[ChimeraVM] Battery passthrough: enabled (ACPI PNP0C0A + ACPI0003)\n" dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
         [session.control drainLifecycleEventsAfterExitWithCompletion:^{

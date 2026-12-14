@@ -233,6 +233,56 @@ static void CheckHostStagedBigSurGraphics(NSURL *root) {
     }
     puts("PASS: host-built Big Sur EFI admission is separate from live graphics verification");
 }
+static void CheckBatteryPassthrough(NSURL *root) {
+    for(NSString *guest in @[@"winxp",@"vista",@"win7",@"win8",@"win10",@"win11",@"win2022"])
+        NSCAssert(VIMGuestSupportsBatteryPassthrough(guest),@"%@ should support battery passthrough",guest);
+    for(NSString *guest in @[@"tiger",@"mojave",@"catalina",@"bigsur",@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"])
+        NSCAssert(!VIMGuestSupportsBatteryPassthrough(guest),@"macOS %@ must not support battery passthrough",guest);
+
+    for(NSString *guest in @[@"win11",@"win7",@"winxp"]) {
+        NSURL *URL=Fixture(root,[@"Battery-" stringByAppendingString:guest]);
+        NSURL *configURL=[URL URLByAppendingPathComponent:@"Machine.plist"];
+        NSMutableDictionary *config=[[NSDictionary dictionaryWithContentsOfURL:configURL] mutableCopy];
+        config[@"Guest"]=guest;
+        if([guest isEqual:@"winxp"])config[@"MemoryMiB"]=@3072;
+        [config writeToURL:configURL atomically:YES];
+        NSError *error=nil;
+        VIMMachine *machine=[VIMMachine loadURL:URL error:&error];
+        NSCAssert(machine&&!error,@"%@ fixture loads: %@",guest,error);
+        NSCAssert(![machine.configuration[@"PassPowerStatus"] boolValue],@"%@ defaults PassPowerStatus OFF",guest);
+        NSCAssert([machine saveSettings:@{@"PassPowerStatus":@YES} error:&error],@"%@ saves PassPowerStatus=@YES: %@",guest,error);
+        NSCAssert([machine.configuration[@"PassPowerStatus"] isEqual:@YES],@"%@ persists PassPowerStatus=@YES",guest);
+        VIMMachine *reloaded=[VIMMachine loadURL:machine.URL error:&error];
+        NSCAssert(reloaded&&[reloaded.configuration[@"PassPowerStatus"] isEqual:@YES],@"%@ reloads PassPowerStatus=@YES: %@",guest,error);
+        NSCAssert([reloaded saveSettings:@{@"PassPowerStatus":@NO} error:&error],@"%@ saves PassPowerStatus=@NO: %@",guest,error);
+        NSCAssert([reloaded.configuration[@"PassPowerStatus"] isEqual:@NO],@"%@ persists PassPowerStatus=@NO",guest);
+
+        int lockFd=open([reloaded.URL URLByAppendingPathComponent:@"State/Session.lock"].fileSystemRepresentation,O_CREAT|O_RDWR,0600);
+        NSCAssert(lockFd>=0&&flock(lockFd,LOCK_EX|LOCK_NB)==0,@"Own live lock for %@",guest);
+        NSCAssert([reloaded saveSettings:@{@"PassPowerStatus":@YES} error:&error],@"%@ queues live PassPowerStatus=@YES: %@",guest,error);
+        NSCAssert([reloaded.configuration[@"PassPowerStatus"] isEqual:@NO]&&[reloaded.editableConfiguration[@"PassPowerStatus"] isEqual:@YES],
+            @"%@ live edit stages without mutating active launch snapshot",guest);
+        flock(lockFd,LOCK_UN);close(lockFd);
+        NSCAssert([reloaded applyPendingChanges:&error]&&[reloaded.configuration[@"PassPowerStatus"] isEqual:@YES],
+            @"%@ applies pending PassPowerStatus=@YES after stop: %@",guest,error);
+
+        for(id invalid in @[@"yes",@2,@(-1),@[],@{}]) {
+            error=nil;
+            NSCAssert(![reloaded saveSettings:@{@"PassPowerStatus":invalid} error:&error],
+                @"%@ rejects non-boolean PassPowerStatus %@",guest,invalid);
+        }
+    }
+
+    NSURL *macURL=Fixture(root,@"Battery-Mojave");
+    NSError *macErr=nil;
+    VIMMachine *mojave=[VIMMachine loadURL:macURL error:&macErr];
+    NSCAssert(mojave&&!macErr,@"Mojave fixture loads: %@",macErr);
+    macErr=nil;
+    NSCAssert(![mojave saveSettings:@{@"PassPowerStatus":@YES} error:&macErr]&&macErr!=nil,
+        @"Mojave rejects PassPowerStatus=@YES");
+    NSCAssert(![mojave.configuration[@"PassPowerStatus"] boolValue],@"Mojave configuration stays without PassPowerStatus");
+    puts("PASS: PassPowerStatus persistence, live staging, and macOS rejection");
+}
 int main(int argc,const char **argv) {@autoreleasepool {
     id previousKeep=[NSUserDefaults.standardUserDefaults objectForKey:@"VIMKeepInstallers"];
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"VIMKeepInstallers"];
@@ -250,6 +300,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     CheckUpdateRepairs(root);
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);
+    CheckBatteryPassthrough(root);
     NSURL *original=Fixture(root,@"Mojave");NSError *error=nil;VIMMachine *machine=[VIMMachine loadURL:original error:&error];NSCAssert(machine,@"Fixture loads: %@",error);
     NSString *defaultMAC=VIMNetworkMACAddress(machine.configuration);
     NSCAssert(VIMNetworkMACAddressIsValid(defaultMAC),@"UUID default MAC is valid");

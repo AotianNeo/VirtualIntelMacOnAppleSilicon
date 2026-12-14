@@ -7,6 +7,7 @@
 
 /* These values are part of guest ABI, and can not be changed */
 typedef enum {
+    ACPI_BATTERY_CHANGE_STATUS = 1,
     ACPI_PCI_HOTPLUG_STATUS = 2,
     ACPI_CPU_HOTPLUG_STATUS = 4,
     ACPI_MEMORY_HOTPLUG_STATUS = 8,

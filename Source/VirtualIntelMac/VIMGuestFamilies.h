@@ -16,6 +16,13 @@ NS_INLINE BOOL VIMIsUEFIWindowsGuest(NSString *guest) {
     return [@[@"win8",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
 }
 
+/// Whether the guest family supports ACPI host battery & AC adapter passthrough
+/// (PNP0C0A + ACPI0003). Windows XP through Windows 11 ship inbox CmBatt.sys /
+/// Acpi.sys drivers that natively mirror host MacBook power telemetry.
+NS_INLINE BOOL VIMGuestSupportsBatteryPassthrough(NSString *guest) {
+    return VIMIsWindowsGuest(guest);
+}
+
 /// Every guest the app can create, oldest first. One source of truth for the
 /// creation grid, the installer catalog and per-family policy below.
 NS_INLINE NSArray<NSString *> *VIMSupportedGuests(void) {
