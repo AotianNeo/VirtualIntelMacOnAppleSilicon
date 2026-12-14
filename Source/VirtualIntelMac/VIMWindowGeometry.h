@@ -76,19 +76,34 @@ static inline NSSize VIMDefaultWindowsContentSize(NSSize visible, CGFloat chrome
 }
 
 // Windows dynamic resize target: 8px width alignment, 2px height alignment,
-// bounded to [800x600, 3840x2160] while preserving aspect ratio when capped.
-static inline NSSize VIMRequestedWindowsGuestPixelSize(NSSize view, CGFloat factor) {
+// bounded to [800x600, maxWidth x maxHeight] while preserving aspect ratio.
+static inline NSSize VIMRequestedWindowsGuestPixelSizeWithin(NSSize view, CGFloat factor,
+    CGFloat maxWidth, CGFloat maxHeight) {
     if(view.width<=0||view.height<=0)return NSMakeSize(1280,720);
+    if(maxWidth<800.0)maxWidth=3840.0;
+    if(maxHeight<600.0)maxHeight=2160.0;
     CGFloat w=view.width*factor,h=view.height*factor;
-    if(w>3840.0||h>2160.0) {
-        CGFloat scale=MIN(3840.0/w,2160.0/h);
+    if(w>maxWidth||h>maxHeight) {
+        CGFloat scale=MIN(maxWidth/w,maxHeight/h);
         w*=scale;h*=scale;
     }
     CGFloat alignedW=floor(w/8.0)*8.0;
     CGFloat alignedH=floor(h/2.0)*2.0;
-    alignedW=MAX(800.0,MIN(3840.0,alignedW));
-    alignedH=MAX(600.0,MIN(2160.0,alignedH));
+    alignedW=MAX(800.0,MIN(maxWidth,alignedW));
+    alignedH=MAX(600.0,MIN(maxHeight,alignedH));
     return NSMakeSize(alignedW,alignedH);
+}
+static inline NSSize VIMRequestedWindowsGuestPixelSize(NSSize view, CGFloat factor) {
+    return VIMRequestedWindowsGuestPixelSizeWithin(view,factor,5120.0,2880.0);
+}
+// Quantize host backing scale factor (e.g. 1.0, 1.5, 2.0) to VMware Tools
+// desktopEvents.dll percentage steps (100..300 in 25% increments).
+static inline uint32_t VIMQuantizedDisplayScalePercent(CGFloat factor) {
+    if(!isfinite(factor)||factor<=1.0)return 100u;
+    long pct=llround(factor*4.0)*25L;
+    if(pct<100L)pct=100L;
+    if(pct>300L)pct=300L;
+    return (uint32_t)pct;
 }
 
 static inline uint64_t VIMScreenRefreshPeriodNs(NSScreen *screen, uint32_t *outMHz) {

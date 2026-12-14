@@ -23,6 +23,19 @@ NS_INLINE BOOL VIMGuestSupportsBatteryPassthrough(NSString *guest) {
     return VIMIsWindowsGuest(guest);
 }
 
+/// Windows 10 (1607+), Windows 11, and Server 2016+ support live per-monitor
+/// DPI scaling via VMware Tools desktopEvents.dll (XDR ghi.guest.setDisplayScaling)
+/// without forcing a Windows user logoff.
+NS_INLINE BOOL VIMWindowsGuestSupportsLiveHiDPI(NSString *guest) {
+    return [@[@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
+}
+
+/// Windows 7+ registers ghi.guest.setDisplayScaling in desktopEvents.dll
+/// (Win7/8 cap at 150% and require sign-out; Win10 1607+/11/Server are live).
+NS_INLINE BOOL VIMWindowsGuestSupportsDisplayScaling(NSString *guest) {
+    return [@[@"win7",@"win8",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
+}
+
 /// Every guest the app can create, oldest first. One source of truth for the
 /// creation grid, the installer catalog and per-family policy below.
 NS_INLINE NSArray<NSString *> *VIMSupportedGuests(void) {

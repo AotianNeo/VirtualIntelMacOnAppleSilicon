@@ -233,6 +233,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property(copy) NSString *debugQMPPath;
 @property(copy) NSString *debugQGAPath;
 @property(copy) NSString *debugSessionID;
+@property uint32_t lastRequestedScalePercent;
 @property VIMOpenGLSetup *openGLSetup;
 @property BOOL developmentSetupDeferred;
 @property BOOL openGLDesktopMonitoring;
@@ -800,6 +801,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         @"guest_ips":self.guestIPAddresses?:@[],
         @"vmtools_connected":@(self.vmwareTools.connected),
         @"tclo_apps":self.vmwareTools.identifiedTCLOApps?:@[],
+        @"display_scale_percent":@(self.vmwareTools.lastAppliedDisplayScalePercent),
         @"app_socket":VIMDebugServer.sharedServer.socketPath?:@"",
     } mutableCopy];
     if(self.debugQGAPath.length)snap[@"qga_socket"]=self.debugQGAPath;
@@ -1257,11 +1259,22 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     self.displayMode=(installerDisplay&&!openGLDirectDisplay)?@"scaled":VIMDisplayMode(self.machine.configuration);self.retinaEnabled=![self.displayMode isEqual:@"scaled"];
     [content layoutSubtreeIfNeeded];
-    CGFloat initialScale=[self.displayMode isEqual:@"retina"]?2:(self.retinaEnabled?self.window.backingScaleFactor:1);
+    CGFloat initialScale=windowsGuest?
+        self.windowsEffectiveBackingScale:
+        ([self.displayMode isEqual:@"retina"]?2:(self.retinaEnabled?self.window.backingScaleFactor:1));
     NSSize initialPixels=windowsGuest?
-        VIMRequestedWindowsGuestPixelSize(self.displayView.bounds.size,initialScale):
+        [self windowsRequestedPixelSizeForFactor:initialScale]:
         VIMRequestedGuestPixelSizeWithin(self.displayView.bounds.size,initialScale,
             self.machine.preMetalGuest,[self.displayMode isEqual:@"retina"],NO,self.machine.guestDisplayMaxWidth);
+    if(windowsGuest&&self.vmwareTools) {
+        self.vmwareTools.autoDisplayScalingEnabled=self.windowsAutoDisplayScalingEnabled;
+        self.vmwareTools.guestSupportsLiveDisplayScaling=VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
+        if(self.windowsAutoDisplayScalingEnabled&&VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest)) {
+            uint32_t initialPct=self.windowsRetinaEnabled?VIMQuantizedDisplayScalePercent(initialScale):100u;
+            self.lastRequestedScalePercent=initialPct;
+            [self.vmwareTools requestGuestDisplayScalingPercent:initialPct forScreenSize:initialPixels liveReset:YES];
+        }
+    }
     // A fresh Big Sur WindowServer can compose correctly while the first
     // high-resolution PVG scanout remains black on Apple silicon. Starting
     // with a distinct boot mode makes the verified console selection a real
@@ -2086,6 +2099,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             self.screenParamsObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
                 [weakSession syncWindowsRefreshRate];
                 [weakSession.displayView updateWindowVisibility];
+                [weakSession scheduleResize];
             }];
         }
         if(self.debugLaunchEnvironment.count)[environment addEntriesFromDictionary:self.debugLaunchEnvironment];
@@ -4439,6 +4453,18 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         item.state=[self.displayMode isEqual:@[@"space",@"retina",@"scaled"][item.tag]]?NSControlStateValueOn:NSControlStateValueOff;
         return !self.displayModePending&&(item.tag!=1||self.supportsRetinaDisplay);
     }
+    if(item.action==@selector(toggleWindowsAutoFit:)) {
+        item.state=self.dynamicResolutionEnabled?NSControlStateValueOn:NSControlStateValueOff;
+        return self.machine.windowsGuest;
+    }
+    if(item.action==@selector(toggleWindowsRetinaMode:)) {
+        item.state=self.windowsRetinaEnabled?NSControlStateValueOn:NSControlStateValueOff;
+        return self.machine.windowsGuest&&!VIMIsXPWindowsGuest(self.machine.guest);
+    }
+    if(item.action==@selector(toggleWindowsAutoDisplayScaling:)) {
+        item.state=self.windowsAutoDisplayScalingEnabled?NSControlStateValueOn:NSControlStateValueOff;
+        return self.windowsSupportsDisplayScaling&&self.windowsRetinaEnabled;
+    }
     if(item.action==@selector(changeDisplayScalingFilter:)) {
         item.state=[self.displayScalingFilter isEqual:item.representedObject]?NSControlStateValueOn:NSControlStateValueOff;
         return YES;
@@ -4930,6 +4956,83 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     }];
 }
 - (BOOL)supportsRetinaDisplay {return !self.machine.windowsGuest&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);}
+- (BOOL)isWindowsGuest {return self.machine.windowsGuest;}
+- (BOOL)windowsSupportsDisplayScaling {return self.machine.windowsGuest&&VIMWindowsGuestSupportsDisplayScaling(self.machine.guest);}
+- (BOOL)windowsRetinaEnabled {
+    if(!self.machine.windowsGuest)return self.retinaEnabled;
+    if(VIMIsXPWindowsGuest(self.machine.guest))return NO;
+    NSDictionary *c=self.machine.editableConfiguration;
+    NSNumber *v=c[@"RetinaEnabled"];
+    if(v)return v.boolValue;
+    NSString *mode=c[@"DisplayMode"];
+    if([mode isKindOfClass:NSString.class])return ![mode isEqual:@"scaled"];
+    return VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
+}
+- (BOOL)windowsAutoDisplayScalingEnabled {
+    if(!self.windowsSupportsDisplayScaling)return NO;
+    NSDictionary *c=self.machine.editableConfiguration;
+    NSNumber *v=c[@"AutoDisplayScalingEnabled"];
+    return v?v.boolValue:VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
+}
+- (CGFloat)windowsEffectiveBackingScale {
+    if(!self.windowsRetinaEnabled)return 1.0;
+    CGFloat backing=self.window.backingScaleFactor;
+    if(backing<=0)backing=self.window.screen.backingScaleFactor;
+    if(backing<=0)backing=NSScreen.mainScreen.backingScaleFactor;
+    return backing>0?backing:1.0;
+}
+- (NSSize)windowsRequestedPixelSizeForFactor:(CGFloat)factor {
+    BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
+    return VIMRequestedWindowsGuestPixelSizeWithin(self.displayView.bounds.size, factor,
+        isXP?3840.0:5120.0, isXP?2160.0:2880.0);
+}
+- (void)syncWindowsDisplayScalingExplicit:(BOOL)explicitAction forPixelSize:(NSSize)pixels factor:(CGFloat)factor {
+    if(!self.machine.windowsGuest||!self.task.running||!self.vmwareTools)return;
+    BOOL autoScale=self.windowsAutoDisplayScalingEnabled;
+    BOOL liveCapable=VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
+    self.vmwareTools.autoDisplayScalingEnabled=autoScale;
+    self.vmwareTools.guestSupportsLiveDisplayScaling=liveCapable;
+    if(!autoScale) {
+        if(explicitAction&&self.lastRequestedScalePercent!=0) {
+            self.lastRequestedScalePercent=0;
+            [self.vmwareTools resetGuestDisplayScaling];
+        }
+        return;
+    }
+    if(!liveCapable&&!explicitAction)return;
+    uint32_t pct=self.windowsRetinaEnabled?VIMQuantizedDisplayScalePercent(factor):100u;
+    if(explicitAction||pct!=self.lastRequestedScalePercent) {
+        self.lastRequestedScalePercent=pct;
+        [self.vmwareTools requestGuestDisplayScalingPercent:pct forScreenSize:pixels liveReset:YES];
+    }
+}
+- (void)toggleWindowsRetinaMode:(id)sender {
+    if(!self.machine.windowsGuest||VIMIsXPWindowsGuest(self.machine.guest))return;
+    BOOL next=!self.windowsRetinaEnabled;
+    NSError *error=nil;
+    if(![self.machine saveSettings:@{@"RetinaEnabled":@(next),@"DisplayMode":next?@"retina":@"scaled"} error:&error]) {
+        VIMPresentError(error,self.window);return;
+    }
+    [VIMSession windowsDisplayPreferencesChangedForMachine:self.machine];
+}
+- (void)toggleWindowsAutoDisplayScaling:(id)sender {
+    if(!self.windowsSupportsDisplayScaling)return;
+    BOOL next=!self.windowsAutoDisplayScalingEnabled;
+    NSError *error=nil;
+    if(![self.machine saveSettings:@{@"AutoDisplayScalingEnabled":@(next)} error:&error]) {
+        VIMPresentError(error,self.window);return;
+    }
+    [VIMSession windowsDisplayPreferencesChangedForMachine:self.machine];
+}
+- (void)toggleWindowsAutoFit:(id)sender {
+    if(!self.machine.windowsGuest)return;
+    BOOL next=!self.dynamicResolutionEnabled;
+    NSError *error=nil;
+    if(![self.machine saveSettings:@{@"AutoFitEnabled":@(next),@"DynamicResolutionEnabled":@(next)} error:&error]) {
+        VIMPresentError(error,self.window);return;
+    }
+    [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
+}
 - (BOOL)dynamicResolutionEnabled {
     NSDictionary *c=self.machine.editableConfiguration;
     NSNumber *v=c[@"AutoFitEnabled"]?:c[@"DynamicResolutionEnabled"];
@@ -4965,6 +5068,24 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     VIMSession *session=sessions[SessionKey(machine)];
     if(session.vmwareTools)session.vmwareTools.autoFitEnabled=session.dynamicResolutionEnabled;
     if(session.dynamicResolutionEnabled){session.lastRequestedSize=NSZeroSize;[session scheduleResize];}
+    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+}
++ (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(session&&session.machine.windowsGuest) {
+        session.displayMode=session.windowsRetinaEnabled?@"retina":@"scaled";
+        session.retinaEnabled=session.windowsRetinaEnabled;
+        if(session.task.running) {
+            CGFloat factor=session.windowsEffectiveBackingScale;
+            NSSize pixels=[session windowsRequestedPixelSizeForFactor:factor];
+            if(session.dynamicResolutionEnabled&&!NSEqualSizes(pixels,session.lastRequestedSize)) {
+                session.lastRequestedSize=pixels;
+                [session.displayConnection requestWidth:pixels.width height:pixels.height density:0];
+                [session.vmwareTools requestGuestResolution:pixels];
+            }
+            [session syncWindowsDisplayScalingExplicit:YES forPixelSize:pixels factor:factor];
+        }
+    }
     [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
 }
 + (void)vmwareToolsPreferencesChangedForMachine:(VIMMachine *)machine {
@@ -5772,19 +5893,26 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     self.resizeTimer=[NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer){
         VIMSession *session=weakSelf;
         if(!session.task.running)return;
-        if(session.machine.windowsGuest&&!session.dynamicResolutionEnabled)return;
+        if(session.machine.windowsGuest) {
+            CGFloat factor=session.windowsEffectiveBackingScale;
+            NSSize pixels=[session windowsRequestedPixelSizeForFactor:factor];
+            BOOL sizeChanged=!NSEqualSizes(pixels,session.lastRequestedSize);
+            if(session.dynamicResolutionEnabled&&sizeChanged) {
+                session.lastRequestedSize=pixels;
+                [session.displayConnection requestWidth:pixels.width height:pixels.height density:0];
+                [session.vmwareTools requestGuestResolution:pixels];
+            }
+            [session syncWindowsDisplayScalingExplicit:NO forPixelSize:pixels factor:factor];
+            return;
+        }
         BOOL retina=[session.displayMode isEqual:@"retina"];
         CGFloat factor=retina?2:(session.retinaEnabled?session.window.backingScaleFactor:1);
-        NSSize pixels=session.machine.windowsGuest?
-            VIMRequestedWindowsGuestPixelSize(session.displayView.bounds.size,factor):
-            VIMRequestedGuestPixelSizeWithin(session.displayView.bounds.size,factor,
-                session.machine.preMetalGuest,retina,session.openGLLargeResizeReady,session.machine.guestDisplayMaxWidth);
+        NSSize pixels=VIMRequestedGuestPixelSizeWithin(session.displayView.bounds.size,factor,
+            session.machine.preMetalGuest,retina,session.openGLLargeResizeReady,session.machine.guestDisplayMaxWidth);
         if(NSEqualSizes(pixels,session.lastRequestedSize))return;
         session.lastRequestedSize=pixels;
         [session.displayConnection requestWidth:pixels.width height:pixels.height
             density:session.machine.preMetalGuest?(retina?2:1):0];
-        if(session.machine.windowsGuest)
-            [session.vmwareTools requestGuestResolution:pixels];
     }];
 }
 @end

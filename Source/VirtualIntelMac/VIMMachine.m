@@ -96,7 +96,7 @@ static BOOL SettingsValid(NSDictionary *c) {
     NSInteger cpu=[c[@"CPUCount"] integerValue], memory=[c[@"MemoryMiB"] integerValue];
     NSInteger minMemory=VIMIsXPWindowsGuest(c[@"Guest"])?512:1024;
     if(cpu<1||cpu>64||memory<minMemory||memory>1048576)return NO;
-    for(NSString *key in @[@"SSHEnabled",@"FileSharingEnabled",@"AudioEnabled",@"RetinaEnabled",@"NetworkConnected",@"ClipboardEnabled",@"PassthroughOpenGLEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"DiskExternal",@"Win11AutoUnattend",@"PassPowerStatus"])
+    for(NSString *key in @[@"SSHEnabled",@"FileSharingEnabled",@"AudioEnabled",@"RetinaEnabled",@"NetworkConnected",@"ClipboardEnabled",@"PassthroughOpenGLEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DiskExternal",@"Win11AutoUnattend",@"PassPowerStatus"])
         if(c[key] && (![c[key] isKindOfClass:NSNumber.class] || ([c[key] doubleValue]!=0 && [c[key] doubleValue]!=1)))return NO;
     for(NSString *key in @[@"SSHPort",@"FileSharingPort"])
         if(c[key] && ([c[key] integerValue]<1024||[c[key] integerValue]>65535))return NO;
@@ -142,7 +142,7 @@ static NSSet *BaseEditableSettingKeys(void) {
     static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus",@"Win11AutoUnattend",@"PassPowerStatus"]];return keys;
+    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus",@"Win11AutoUnattend",@"PassPowerStatus"]];return keys;
 }
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
@@ -1242,6 +1242,7 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     if([fm fileExistsAtPath:downloadsPath isDirectory:&downloadsIsDir]&&downloadsIsDir) {
         [defaultShares addObject:@{@"Name":@"Downloads",@"Path":downloadsPath,@"ReadOnly":@YES}];
     }
+    BOOL liveHiDPI=VIMWindowsGuestSupportsLiveHiDPI(guest);
     NSMutableDictionary *base=[@{
         @"FormatVersion":@1,
         @"Identifier":identifier,
@@ -1256,8 +1257,9 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         @"NetworkAdapter":isXP?@"rtl8139":(uefi?@"e1000e":@"e1000"),
         @"WindowsGPU":@"vmware-svga",
         @"InstallState":@"installed",
-        @"DisplayMode":isXP?@"scaled":@"retina",
-        @"RetinaEnabled":@(!isXP),
+        @"DisplayMode":liveHiDPI?@"retina":@"scaled",
+        @"RetinaEnabled":@(liveHiDPI),
+        @"AutoDisplayScalingEnabled":@(liveHiDPI),
         @"DynamicResolutionEnabled":@YES,
         @"DisplayRefreshRate":@"auto",
         @"AudioEnabled":@YES,

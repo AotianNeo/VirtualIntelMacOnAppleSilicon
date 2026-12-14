@@ -1999,6 +1999,99 @@ int main(int argc, const char *argv[])
             vim_hgfs_destroy(regHgfs);
         }
 
+        /* 11. Adaptive HiDPI XDR ghi.guest.setDisplayScaling wire protocol & mode-change sequencing */
+        {
+            static const char kScalePrefix[] = "ghi.guest.setDisplayScaling ";
+            auto uint32_t (^rdBE32)(const uint8_t *) = ^uint32_t(const uint8_t *p) {
+                return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+            };
+            /* Reopen ch 1 (toolbox) which section 10d closed at line 1902 */
+            CHECK([tcloPollStr(fd, 1, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqualToString:@"reset"]);
+            CHECK([tcloPollStr(fd, 1, 0, @"OK ATR toolbox") isEqualToString:@"Capabilities_Register"]);
+            for (int i = 0; i < 5; i++) {
+                CHECK([tcloPollStr(fd, 1, 0, @"OK ") hasPrefix:@"Set_Option "]);
+            }
+            CHECK(tcloPollStr(fd, 1, 0, @"OK ").length == 0);
+
+            ctrl.autoDisplayScalingEnabled = YES;
+            ctrl.guestSupportsLiveDisplayScaling = YES;
+
+            /* Request 2880x1800 @ 200%: must sequence AFTER SVGA mode change */
+            [ctrl requestGuestResolution:CGSizeMake(2880, 1800)];
+            [ctrl requestGuestDisplayScalingPercent:200
+                                      forScreenSize:CGSizeMake(2880, 1800)
+                                          liveReset:YES];
+
+            /* Drain resolution command on ch 1 (toolbox) */
+            NSString *resCmd = nil;
+            for (int i = 0; i < 40 && !resCmd.length; i++) {
+                resCmd = tcloPollStr(fd, 1, 0, nil);
+                if (!resCmd.length) {
+                    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+                }
+            }
+            CHECK([resCmd isEqualToString:@"DisplayTopology_Set 1 , 0 0 2880 1800"] ||
+                  [resCmd isEqualToString:@"Resolution_Set 2880 1800"]);
+            CHECK(tcloPollStr(fd, 1, 0, @"OK ").length == 0);
+
+            /* Emit SVGA_EVENT_MODE_CHANGED(2880, 1800) -> settle -> XDR scaling on ch 2 (toolbox-dnd) */
+            VimVmportSvgaEvent modeEv = { 0 };
+            modeEv.kind = VIM_VMPORT_SVGA_EVENT_MODE_CHANGED;
+            modeEv.width = 2880u;
+            modeEv.height = 1800u;
+            sendFrame(fd, VIM_VMPORT_SVGA_EVENT, 0, &modeEv, sizeof(modeEv));
+
+            NSData *scaleCmd = pollUntilNonEmpty(fd, 2, nil);
+            CHECK(scaleCmd.length == 28u + 44u);
+            const uint8_t *sb = scaleCmd.bytes;
+            CHECK(memcmp(sb, kScalePrefix, 28u) == 0);
+            const uint8_t *xdr = sb + 28u;
+            CHECK(rdBE32(xdr + 0) == 1u);       /* version = 1 */
+            CHECK(rdBE32(xdr + 4) == 1u);       /* hasV1 = 1 */
+            CHECK(rdBE32(xdr + 8) == 200u);     /* systemDPI = 200% */
+            CHECK(rdBE32(xdr + 12) == 1u);      /* reset = 1 (live ActiveChanges) */
+            CHECK(rdBE32(xdr + 16) == 1u);      /* monitorCount = 1 */
+            CHECK(rdBE32(xdr + 20) == 1u);      /* arrayLen = 1 */
+            CHECK(rdBE32(xdr + 24) == 0u);      /* x = 0 */
+            CHECK(rdBE32(xdr + 28) == 0u);      /* y = 0 */
+            CHECK(rdBE32(xdr + 32) == 2880u);   /* width = 2880 */
+            CHECK(rdBE32(xdr + 36) == 1800u);   /* height = 1800 */
+            CHECK(rdBE32(xdr + 40) == 200u);    /* monitor dpi = 200% */
+
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            pumpMainLoopUntil(^BOOL { return ctrl.lastAppliedDisplayScalePercent == 200u; }, 1.0);
+
+            /* Reset scaling -> exact 52-byte XDR reset (systemDPI=0, monitorCount=0) */
+            [ctrl resetGuestDisplayScaling];
+            NSData *resetCmd = pollUntilNonEmpty(fd, 2, nil);
+            CHECK(resetCmd.length == 28u + 24u);
+            const uint8_t *rb = resetCmd.bytes;
+            CHECK(memcmp(rb, kScalePrefix, 28u) == 0);
+            const uint8_t *rx = rb + 28u;
+            CHECK(rdBE32(rx + 0) == 1u);
+            CHECK(rdBE32(rx + 4) == 1u);
+            CHECK(rdBE32(rx + 8) == 0u);        /* systemDPI = 0 (restore backup) */
+            CHECK(rdBE32(rx + 12) == 1u);       /* reset = 1 */
+            CHECK(rdBE32(rx + 16) == 0u);       /* monitorCount = 0 */
+            CHECK(rdBE32(rx + 20) == 0u);       /* arrayLen = 0 */
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+            pumpMainLoopUntil(^BOOL { return ctrl.lastAppliedDisplayScalePercent == 0u; }, 1.0);
+
+            /* Legacy XP/Vista returning ERROR Unknown command must suppress further sends */
+            [ctrl requestGuestDisplayScalingPercent:150
+                                      forScreenSize:CGSizeMake(2880, 1800)
+                                          liveReset:YES];
+            NSData *probeCmd = pollUntilNonEmpty(fd, 2, nil);
+            CHECK(probeCmd.length == 28u + 44u);
+            CHECK(tcloPollStr(fd, 2, 0, @"ERROR Unknown command").length == 0);
+            [ctrl requestGuestDisplayScalingPercent:200
+                                      forScreenSize:CGSizeMake(2880, 1800)
+                                          liveReset:YES];
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.12]];
+            CHECK(tcloPollStr(fd, 2, 0, nil).length == 0);
+        }
+
         sendFrame(fd, VIM_VMPORT_RESET, 0, NULL, 0);
         recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
         CHECK(ctrl.sharedFolders.count == 2);

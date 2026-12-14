@@ -326,7 +326,11 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     button.identifier=key;id value=self.machine.editableConfiguration[key];
     if(!value&&[key isEqual:@"ClipboardSyncEnabled"])value=self.machine.editableConfiguration[@"ClipboardEnabled"];
     if(!value&&[key isEqual:@"AutoFitEnabled"])value=self.machine.editableConfiguration[@"DynamicResolutionEnabled"];
-    button.state=value?[value boolValue]:([@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled"] containsObject:key]?NSControlStateValueOn:NSControlStateValueOff);
+    BOOL winLiveHiDPI=self.machine.windowsGuest&&VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
+    BOOL defaultOn=([key isEqual:@"RetinaEnabled"]||[key isEqual:@"AutoDisplayScalingEnabled"])
+        ?winLiveHiDPI
+        :[@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled"] containsObject:key];
+    button.state=value?[value boolValue]:(defaultOn?NSControlStateValueOn:NSControlStateValueOff);
     self.fields[key]=button;return button;
 }
 - (NSButton *)button:(NSString *)title action:(SEL)action {
@@ -468,6 +472,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [refresh selectItemAtIndex:rateIdx!=NSNotFound?rateIdx:0];
             refresh.target=self;refresh.action=@selector(windowsRefreshRateChanged:);
             NSButton *autofit=[self toggle:@"AutoFitEnabled" title:VIMLocalized(@"settings.auto-fit-guest-resolution", @"Automatically resize Windows desktop to match window")];
+            BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
+            BOOL supportsScaling=VIMWindowsGuestSupportsDisplayScaling(self.machine.guest);
+            BOOL liveHiDPI=VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
+            NSButton *retinaBox=[self toggle:@"RetinaEnabled" title:VIMLocalized(@"settings.use-full-resolution-for-retina", @"Use full resolution for Retina display")];
+            if(isXP){retinaBox.state=NSControlStateValueOff;retinaBox.enabled=NO;}
+            NSButton *autoScaleBox=[self toggle:@"AutoDisplayScalingEnabled" title:VIMLocalized(@"settings.auto-adjust-windows-ui-size", @"Automatically adjust user interface size in Windows")];
+            if(!supportsScaling||retinaBox.state!=NSControlStateValueOn)autoScaleBox.enabled=NO;
             NSGridView *grid=[NSGridView gridViewWithViews:@[
                 @[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter],
                 @[[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")],refresh]]];
@@ -476,7 +487,15 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [refresh.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
             [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
             [grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
-            return VIMColumn(@[grid,autofit,VIMText(VIMLocalized(@"settings.windows-svga3d-resolution-and-scaling", @"Scaling filter and Auto-Fit apply immediately via VMware Tools."),NO)]);
+            NSString *hint=liveHiDPI
+                ?VIMLocalized(@"settings.windows-hidpi-live-hint", @"Windows 10/11 automatically matches this Mac’s Retina scale live via VMware Tools without signing out.")
+                :(supportsScaling
+                    ?VIMLocalized(@"settings.windows-hidpi-legacy-hint", @"Scaling filter and Auto-Fit apply immediately. Windows 7/8 caps DPI scaling at 150% and prompts to sign out when changed.")
+                    :VIMLocalized(@"settings.windows-svga3d-resolution-and-scaling", @"Scaling filter and Auto-Fit apply immediately via VMware Tools."));
+            NSMutableArray<NSView *> *items=[NSMutableArray arrayWithObjects:grid,autofit,retinaBox,nil];
+            if(supportsScaling)[items addObject:autoScaleBox];
+            [items addObject:VIMText(hint,NO)];
+            return VIMColumn(items);
         }
         NSMutableArray *views=[NSMutableArray new];
         NSArray *modes=@[@"space",@"retina",@"scaled"],*titles=@[VIMLocalized(@"settings.more-space", @"More Space"),VIMLocalized(@"settings.best-for-retina-display", @"Best for Retina display"),VIMLocalized(@"ui.scaled", @"Scaled")];
@@ -1259,6 +1278,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         settings[@"AutoFitEnabled"]=@(val);
         settings[@"DynamicResolutionEnabled"]=@(val);
     }
+    if(self.machine.windowsGuest&&[sender.identifier isEqual:@"RetinaEnabled"]) {
+        settings[@"DisplayMode"]=val?@"retina":@"scaled";
+    }
     NSDictionary *ports=VIMSuggestedForwardPorts(self.machine.URL.URLByDeletingLastPathComponent,self.machine.URL);
     for(NSString *key in @[@"SSHPort",@"FileSharingPort"])if(!self.machine.editableConfiguration[key])settings[key]=ports[key];
     NSError *error=nil;if(![self.machine saveSettings:settings error:&error]){sender.state=prior;self.feedback.stringValue=error.localizedDescription;return;}
@@ -1270,6 +1292,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [VIMSession vmwareToolsPreferencesChangedForMachine:self.machine];
     if([sender.identifier isEqual:@"AutoFitEnabled"]||[sender.identifier isEqual:@"DynamicResolutionEnabled"])
         [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
+    if(self.machine.windowsGuest&&([sender.identifier isEqual:@"RetinaEnabled"]||[sender.identifier isEqual:@"AutoDisplayScalingEnabled"]))
+        [VIMSession windowsDisplayPreferencesChangedForMachine:self.machine];
     if(self.completion)self.completion();[self render];
 }
 - (void)windowsRefreshRateChanged:(NSPopUpButton *)sender {

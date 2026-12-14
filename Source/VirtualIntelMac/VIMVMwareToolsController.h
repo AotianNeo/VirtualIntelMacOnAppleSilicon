@@ -61,6 +61,15 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 /** Enable or disable automatic guest resize on window changes (default YES). */
 @property(nonatomic) BOOL autoFitEnabled;
 
+/** Enable or disable automatic Windows guest UI DPI scaling via desktopEvents.dll. */
+@property(nonatomic) BOOL autoDisplayScalingEnabled;
+
+/** YES when the guest OS supports live per-monitor DPI without user sign-out (Win10 1607+/11/Server 2016+). */
+@property(nonatomic) BOOL guestSupportsLiveDisplayScaling;
+
+/** Last guest DPI scaling percentage (100..300) acknowledged by desktopEvents.dll, or 0 if unset. */
+@property(nonatomic, readonly) uint32_t lastAppliedDisplayScalePercent;
+
 /** Host display nominal refresh rate in Hz (24..240, or 0 if unset). */
 @property(nonatomic) uint32_t hostRefreshHz;
 
@@ -171,6 +180,21 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 
 /** Queue a guest resolution change (DisplayTopology_Set or Resolution_Set) if Auto-Fit is enabled. */
 - (void)requestGuestResolution:(CGSize)pixels;
+
+/**
+ * Queue an RFC 4506 XDR ghi.guest.setDisplayScaling command on toolbox-dnd
+ * (VMware Tools desktopEvents.dll). Sequenced after any in-flight SVGA mode
+ * change so Windows commits GraphicsDrivers\Configuration\NOEDID* first.
+ */
+- (void)requestGuestDisplayScalingPercent:(uint32_t)percent
+                            forScreenSize:(CGSize)pixels
+                                liveReset:(BOOL)liveReset;
+
+/**
+ * Send XDR ghi.guest.setDisplayScaling reset (systemDPI=0, monitorCount=0)
+ * on toolbox-dnd to restore Windows' backed-up PerMonitorSettings\DpiValue.
+ */
+- (void)resetGuestDisplayScaling;
 
 /** Update host nominal refresh rate (24..240 Hz) and sync state to QEMU. */
 - (void)setHostRefreshHz:(uint32_t)hz;

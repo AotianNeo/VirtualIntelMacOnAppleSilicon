@@ -20,6 +20,68 @@ static const char kVMPortCPCmdPrefix[] = "copypaste.transport ";
 static const size_t kVMPortCPCmdPrefixLen = 20u;
 static const char kVMPortDnDCmdPrefix[] = "dnd.transport ";
 static const size_t kVMPortDnDCmdPrefixLen = 14u;
+static const char kVMPortDisplayScalingPrefix[] = "ghi.guest.setDisplayScaling ";
+static const size_t kVMPortDisplayScalingPrefixLen = 28u;
+
+static inline void VIMWriteBE32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)((v >> 24) & 0xffu);
+    p[1] = (uint8_t)((v >> 16) & 0xffu);
+    p[2] = (uint8_t)((v >> 8) & 0xffu);
+    p[3] = (uint8_t)(v & 0xffu);
+}
+
+/*
+ * Build an RFC 4506 XDR payload for VMware Tools desktopEvents.dll
+ * ("ghi.guest.setDisplayScaling ") on toolbox-dnd (vmusr).
+ * Binary XDR triggers live per-monitor DPI (PerMonitorSettings\DpiValue +
+ * ChangeDisplaySettingsExW(CDS_RESET_EX)) on Win10 1607+/11/Server 2016+
+ * with zero logoff prompt; plain ASCII percentages fall back to OldOS logoff.
+ */
+static NSData *VIMBuildDisplayScalingXDRCommand(uint32_t systemDPI,
+                                                BOOL liveReset,
+                                                BOOL includeMonitor,
+                                                uint32_t width,
+                                                uint32_t height,
+                                                uint32_t monitorDPI)
+{
+    const size_t xdrWords = includeMonitor ? 11u : 6u;
+    const size_t totalLen = kVMPortDisplayScalingPrefixLen + xdrWords * 4u;
+    NSMutableData *buf = [NSMutableData dataWithLength:totalLen];
+    uint8_t *p = buf.mutableBytes;
+    memcpy(p, kVMPortDisplayScalingPrefix, kVMPortDisplayScalingPrefixLen);
+    uint8_t *xdr = p + kVMPortDisplayScalingPrefixLen;
+    uint32_t monCount = includeMonitor ? 1u : 0u;
+    VIMWriteBE32(xdr + 0, 1u);                        /* version = 1 */
+    VIMWriteBE32(xdr + 4, 1u);                        /* hasV1 = 1 */
+    VIMWriteBE32(xdr + 8, systemDPI);                 /* systemDPI (pct or 0=reset) */
+    VIMWriteBE32(xdr + 12, liveReset ? 1u : 0u);      /* reset = 1 -> ActiveChanges() */
+    VIMWriteBE32(xdr + 16, monCount);                 /* monitorCount */
+    VIMWriteBE32(xdr + 20, monCount);                 /* xdr_array len */
+    if (includeMonitor) {
+        VIMWriteBE32(xdr + 24, 0u);                   /* x = 0 */
+        VIMWriteBE32(xdr + 28, 0u);                   /* y = 0 */
+        VIMWriteBE32(xdr + 32, width);                /* width */
+        VIMWriteBE32(xdr + 36, height);               /* height */
+        VIMWriteBE32(xdr + 40, monitorDPI);           /* dpi percent */
+    }
+    return buf;
+}
+
+static uint32_t VIMClampDisplayScalePercent(uint32_t percent)
+{
+    if (percent <= 100u) {
+        return 100u;
+    }
+    uint32_t q = ((percent + 12u) / 25u) * 25u;
+    if (q < 100u) {
+        q = 100u;
+    }
+    if (q > 300u) {
+        q = 300u;
+    }
+    return q;
+}
 static const uint32_t kVMPortCPV4HdrSize = 56u;
 static const uint32_t kVMPortCPV4MaxPacket = ((1u << 16) - 100u);
 static const uint32_t kVMPortCPV4MaxPayload = (kVMPortCPV4MaxPacket - kVMPortCPV4HdrSize);
@@ -497,6 +559,8 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 @property(nonatomic) BOOL lastWasCpPoll;
 @property(nonatomic) BOOL lastWasHGFS;
 @property(nonatomic) uint32_t lastHGFSReqSeq;
+@property(nonatomic) BOOL lastWasDisplayScaling;
+@property(nonatomic) uint32_t lastDisplayScalingPercent;
 @property(nonatomic) NSMutableArray<NSData *> *queue;
 @property(nonatomic, nullable) VIMTCLORawRequest *inflightRaw;
 @property(nonatomic) NSMutableArray<VIMTCLORawRequest *> *rawQueue;
@@ -933,6 +997,9 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     BOOL _dndReadySnapshot;
     BOOL _dndActiveSnapshot;
     BOOL _autoFitEnabled;
+    BOOL _autoDisplayScalingEnabled;
+    BOOL _guestSupportsLiveDisplayScaling;
+    uint32_t _lastAppliedDisplayScalePercent;
     uint32_t _hostRefreshHz;
     CGSize _guestScreenSize;
     NSMutableDictionary<NSString *, NSString *> *_guestInfoDict;
@@ -998,6 +1065,14 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     BOOL _hgfsToolboxCapable;
     VIMHGFSStageTransfer *_activeTransfer;
     uint32_t _hgfsNextReqSeq;
+
+    uint32_t _desiredScalePercent;
+    uint32_t _desiredScaleForW;
+    uint32_t _desiredScaleForH;
+    BOOL _desiredScaleLiveReset;
+    BOOL _waitingForModeBeforeScale;
+    BOOL _guestDisplayScalingUnsupported;
+    uint64_t _scaleSyncGen;
 }
 
 @property(nonatomic, copy) NSString *socketDirectory;
@@ -1624,6 +1699,12 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     _pendingResRetryW = 0;
     _pendingResRetryH = 0;
     _pendingResRetryLeft = 0;
+    _waitingForModeBeforeScale = NO;
+    _guestDisplayScalingUnsupported = NO;
+    _scaleSyncGen++;
+    os_unfair_lock_lock(&_propLock);
+    _lastAppliedDisplayScalePercent = 0;
+    os_unfair_lock_unlock(&_propLock);
 
     _lastH2GTextHash = 0;
     _lastH2GTextLen = 0;
@@ -1743,6 +1824,15 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
                 _hzRestoreTargetH = 0;
                 _pendingResNudgeUntilUs = 0;
                 [self sendStateSyncOnQueue];
+            }
+            if (_desiredScalePercent >= 100 && !_guestDisplayScalingUnsupported &&
+                !_pendingResRestore && _pendingResNudgeW == 0 &&
+                (_waitingForModeBeforeScale ||
+                 (ev.width == _desiredScaleForW &&
+                  ev.height == _desiredScaleForH &&
+                  self.lastAppliedDisplayScalePercent != _desiredScalePercent))) {
+                _waitingForModeBeforeScale = NO;
+                [self scheduleDisplayScalingSettleOnQueueMs:200];
             }
             [self notifyStateChanged];
         }
@@ -2369,6 +2459,15 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
                                      : @"Set_Option enableDnD 0")
                       onChannel:ch];
         [self syncGuestSharedFolderMappingOnQueue:ch];
+        _guestDisplayScalingUnsupported = NO;
+        os_unfair_lock_lock(&_propLock);
+        _lastAppliedDisplayScalePercent = 0;
+        os_unfair_lock_unlock(&_propLock);
+        if (_desiredScalePercent >= 100 &&
+            self.autoDisplayScalingEnabled &&
+            self.guestSupportsLiveDisplayScaling) {
+            [self scheduleDisplayScalingSettleOnQueueMs:350];
+        }
     }
 }
 
@@ -2482,6 +2581,18 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
                 if (app.length > 0) {
                     [self onGuestIdentifiedOnQueue:ch app:app];
                 }
+            } else if (ch.lastWasDisplayScaling) {
+                uint32_t sentPct = ch.lastDisplayScalingPercent;
+                ch.lastWasDisplayScaling = NO;
+                ch.lastDisplayScalingPercent = 0;
+                if ([replyStr hasPrefix:@"OK"]) {
+                    os_unfair_lock_lock(&_propLock);
+                    _lastAppliedDisplayScalePercent = sentPct;
+                    os_unfair_lock_unlock(&_propLock);
+                    [self notifyStateChanged];
+                } else if ([replyStr hasPrefix:@"ERROR Unknown"]) {
+                    _guestDisplayScalingUnsupported = YES;
+                }
             } else if (ch.lastWasTopo && ![replyStr hasPrefix:@"OK"]) {
                 /* DisplayTopology_Set rejected by guest; retry Resolution_Set. */
                 if (!_pendingResActive && _lastSentResW > 0 && _lastSentResH > 0) {
@@ -2537,6 +2648,8 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
             }
             ch.lastWasTopo = NO;
             ch.lastWasRes = NO;
+            ch.lastWasDisplayScaling = NO;
+            ch.lastDisplayScalingPercent = 0;
         }
     }
 
@@ -2554,6 +2667,18 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
                             VIMReadLE32(nb + kVMPortCPCmdPrefixLen) == kCPCmdRequestClipboard);
         ch.lastWasHGFS = (nextCmd.length >= 6 && nb[0] == 'f' && nb[1] == ' ');
         ch.lastHGFSReqSeq = ch.lastWasHGFS ? VIMReadLE32(nb + 2) : 0;
+        ch.lastWasDisplayScaling = (nextCmd.length >= kVMPortDisplayScalingPrefixLen + 24u &&
+                                    memcmp(nb, kVMPortDisplayScalingPrefix,
+                                           kVMPortDisplayScalingPrefixLen) == 0);
+        if (ch.lastWasDisplayScaling) {
+            const uint8_t *xdr = nb + kVMPortDisplayScalingPrefixLen;
+            ch.lastDisplayScalingPercent = ((uint32_t)xdr[8] << 24) |
+                                           ((uint32_t)xdr[9] << 16) |
+                                           ((uint32_t)xdr[10] << 8) |
+                                           (uint32_t)xdr[11];
+        } else {
+            ch.lastDisplayScalingPercent = 0;
+        }
     } else if (!ch.inflightRaw && ch.rawQueue.count > 0) {
         VIMTCLORawRequest *rawReq = ch.rawQueue.firstObject;
         [ch.rawQueue removeObjectAtIndex:0];
@@ -2563,6 +2688,8 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
         ch.lastWasCpPoll = NO;
         ch.lastWasHGFS = NO;
         ch.lastHGFSReqSeq = 0;
+        ch.lastWasDisplayScaling = NO;
+        ch.lastDisplayScalingPercent = 0;
         nextCmd = rawReq.payload;
     } else if (_globalTcloPending.count > 0 &&
                (!ch.identified || [ch.app isEqualToString:@"toolbox"])) {
@@ -4326,6 +4453,151 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     dispatch_async(_queue, ^{
         [weakSelf triggerHzSyncOnQueue:(uint32_t)w height:(uint32_t)h];
     });
+}
+
+- (void)dispatchPendingDisplayScalingOnQueue:(uint64_t)expectedGen
+{
+    if (expectedGen != _scaleSyncGen || _guestDisplayScalingUnsupported || _desiredScalePercent < 100) {
+        return;
+    }
+    VIMTCLOChannel *dnd = [self findTCLOChannelForAppOnQueue:@"toolbox-dnd"];
+    if (!dnd) {
+        return;
+    }
+    CGSize cur = self.guestScreenSize;
+    uint32_t w = (cur.width >= 320 && cur.height >= 200) ? (uint32_t)llround(cur.width) : _desiredScaleForW;
+    uint32_t h = (cur.width >= 320 && cur.height >= 200) ? (uint32_t)llround(cur.height) : _desiredScaleForH;
+    if (w == 0 || h == 0) {
+        w = 1920u;
+        h = 1080u;
+    }
+    NSData *cmd = VIMBuildDisplayScalingXDRCommand(_desiredScalePercent,
+                                                   _desiredScaleLiveReset,
+                                                   YES,
+                                                   w,
+                                                   h,
+                                                   _desiredScalePercent);
+    [self enqueueTCLOCommandData:cmd onChannel:dnd];
+    if (_debugEnabled) {
+        fprintf(stderr, "vim-vmport: enqueue ghi.guest.setDisplayScaling %u%% (%ux%u, live=%d)\n",
+                _desiredScalePercent, w, h, _desiredScaleLiveReset ? 1 : 0);
+    }
+}
+
+- (void)scheduleDisplayScalingSettleOnQueueMs:(uint64_t)delayMs
+{
+    uint64_t gen = ++_scaleSyncGen;
+    if (delayMs == 0) {
+        [self dispatchPendingDisplayScalingOnQueue:gen];
+        return;
+    }
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs * NSEC_PER_MSEC)),
+                   _queue, ^{
+        [weakSelf dispatchPendingDisplayScalingOnQueue:gen];
+    });
+}
+
+- (void)requestGuestDisplayScalingPercent:(uint32_t)percent
+                            forScreenSize:(CGSize)pixels
+                                liveReset:(BOOL)liveReset
+{
+    uint32_t clamped = VIMClampDisplayScalePercent(percent);
+    uint32_t w = (pixels.width >= 320 && pixels.width <= 16384) ? (uint32_t)llround(pixels.width) : 0u;
+    uint32_t h = (pixels.height >= 200 && pixels.height <= 16384) ? (uint32_t)llround(pixels.height) : 0u;
+
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_async(_queue, ^{
+        VIMVMwareToolsController *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        strongSelf->_desiredScalePercent = clamped;
+        if (w > 0 && h > 0) {
+            strongSelf->_desiredScaleForW = w;
+            strongSelf->_desiredScaleForH = h;
+        }
+        strongSelf->_desiredScaleLiveReset = liveReset;
+        if (strongSelf->_guestDisplayScalingUnsupported) {
+            return;
+        }
+        CGSize cur = strongSelf.guestScreenSize;
+        BOOL modePending = strongSelf->_pendingResActive ||
+            (w > 0 && h > 0 &&
+             ((uint32_t)llround(cur.width) != w || (uint32_t)llround(cur.height) != h));
+        if (modePending) {
+            strongSelf->_waitingForModeBeforeScale = YES;
+            /* Fallback settle in case SVGA mode was already equal or event lagged. */
+            [strongSelf scheduleDisplayScalingSettleOnQueueMs:750];
+        } else {
+            strongSelf->_waitingForModeBeforeScale = NO;
+            [strongSelf scheduleDisplayScalingSettleOnQueueMs:50];
+        }
+    });
+}
+
+- (void)resetGuestDisplayScaling
+{
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_async(_queue, ^{
+        VIMVMwareToolsController *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        strongSelf->_desiredScalePercent = 0;
+        strongSelf->_waitingForModeBeforeScale = NO;
+        strongSelf->_scaleSyncGen++;
+        if (strongSelf->_guestDisplayScalingUnsupported) {
+            return;
+        }
+        VIMTCLOChannel *dnd = [strongSelf findTCLOChannelForAppOnQueue:@"toolbox-dnd"];
+        if (dnd && strongSelf.lastAppliedDisplayScalePercent != 0) {
+            NSData *cmd = VIMBuildDisplayScalingXDRCommand(0u, YES, NO, 0u, 0u, 0u);
+            [strongSelf enqueueTCLOCommandData:cmd onChannel:dnd];
+        }
+    });
+}
+
+- (BOOL)autoDisplayScalingEnabled
+{
+    os_unfair_lock_lock(&_propLock);
+    BOOL e = _autoDisplayScalingEnabled;
+    os_unfair_lock_unlock(&_propLock);
+    return e;
+}
+
+- (void)setAutoDisplayScalingEnabled:(BOOL)enabled
+{
+    os_unfair_lock_lock(&_propLock);
+    BOOL changed = (_autoDisplayScalingEnabled != enabled);
+    _autoDisplayScalingEnabled = enabled;
+    os_unfair_lock_unlock(&_propLock);
+    if (changed) {
+        [self notifyStateChanged];
+    }
+}
+
+- (BOOL)guestSupportsLiveDisplayScaling
+{
+    os_unfair_lock_lock(&_propLock);
+    BOOL s = _guestSupportsLiveDisplayScaling;
+    os_unfair_lock_unlock(&_propLock);
+    return s;
+}
+
+- (void)setGuestSupportsLiveDisplayScaling:(BOOL)supported
+{
+    os_unfair_lock_lock(&_propLock);
+    _guestSupportsLiveDisplayScaling = supported;
+    os_unfair_lock_unlock(&_propLock);
+}
+
+- (uint32_t)lastAppliedDisplayScalePercent
+{
+    os_unfair_lock_lock(&_propLock);
+    uint32_t pct = _lastAppliedDisplayScalePercent;
+    os_unfair_lock_unlock(&_propLock);
+    return pct;
 }
 
 #pragma mark - Shared Folders & Settings API

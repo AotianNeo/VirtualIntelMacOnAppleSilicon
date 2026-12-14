@@ -6,6 +6,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL retinaEnabled;
 @property(nonatomic, readonly) NSString *displayMode;
 @property(nonatomic, readonly) BOOL supportsRetinaDisplay;
+@property(nonatomic, readonly) BOOL isWindowsGuest;
+@property(nonatomic, readonly) BOOL windowsRetinaEnabled;
+@property(nonatomic, readonly) BOOL windowsAutoDisplayScalingEnabled;
+@property(nonatomic, readonly) BOOL windowsSupportsDisplayScaling;
+@property(nonatomic, readonly) BOOL dynamicResolutionEnabled;
 @property(nonatomic, readonly) BOOL supportsUEFIFirmwareBoot;
 @property(nonatomic, readonly) BOOL supportsSeaBIOSBootMenu;
 @property(nonatomic, readonly) BOOL supportsFirmwareBootMenu;
@@ -13,6 +18,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)vmwareToolsPreferencesChangedForMachine:(VIMMachine *)machine;
 + (nullable VIMVMwareToolsController *)runningVMwareToolsForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
