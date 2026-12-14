@@ -28,14 +28,22 @@ typedef struct {
     uint32_t index_buckets;
     uint32_t entry_count;
     uint32_t t2_entry_count;
-    uint32_t flags;
+    uint32_t pinned_entry_count;
     uint64_t index_offset;
     uint64_t payload_offset;
     uint64_t file_bytes;
     uint64_t payload_xxh64;
 } VIMAotDiskHeader;
 
+// Exact 16-byte on-disk header layout of HVPRIO01 priority page hash sidecar.
+typedef struct {
+    char     magic[8];
+    uint32_t version;
+    uint32_t count;
+} VIMHvPrioDiskHeader;
+
 _Static_assert(sizeof(VIMAotDiskHeader) == 72, "VIMAotDiskHeader must match 72-byte AotFileHeader");
+_Static_assert(sizeof(VIMHvPrioDiskHeader) == 16, "VIMHvPrioDiskHeader must match 16-byte HVPRIO01 header");
 
 #pragma mark - Helpers
 
@@ -1143,6 +1151,11 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 @property(nonatomic) uint64_t hvdbtLastSlotCCCap;
 @property(nonatomic) uint64_t hvdbtLastSlotBlkUsed;
 @property(nonatomic) uint64_t hvdbtLastSlotBlkCap;
+@property(nonatomic) uint64_t hvdbtPrioLoaded;
+@property(nonatomic) uint64_t hvdbtPrioMatched;
+@property(nonatomic) uint64_t hvdbtPrioPromoted;
+@property(nonatomic) uint64_t hvdbtPrioPinned;
+@property(nonatomic) uint64_t hvdbtPrioMatchedExes;
 @property(nonatomic) uint64_t gpuPipelineCompiles;
 @property(nonatomic) uint64_t gpuLastCompileMs;
 @property(nonatomic) BOOL gpuSVGA3DReady;
@@ -1153,7 +1166,13 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 @property(nonatomic) BOOL aotValid;
 @property(nonatomic) uint32_t aotEntryCount;
 @property(nonatomic) uint32_t aotT2EntryCount;
+@property(nonatomic) uint32_t aotPinnedEntryCount;
 @property(nonatomic) uint64_t aotFileBytes;
+
+@property(nonatomic) time_t lastPrioSidecarMTime;
+@property(nonatomic) off_t lastPrioSidecarSize;
+@property(nonatomic) uint32_t prioSidecarPageCount;
+@property(nonatomic) uint64_t lastReportedPrioHash;
 @end
 
 @implementation VIMPerformanceMonitorController
@@ -1949,9 +1968,25 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         for (NSDictionary *d in self.priorityEntries) {
             if ([d[@"Enabled"] boolValue]) enabledCount++;
         }
-        self.bottomSummaryBadge.stringValue = [NSString stringWithFormat:
-            VIMPerfText(@"%lu enabled / %lu total", @"已启用 %lu / 共 %lu 项"),
-            (unsigned long)enabledCount, (unsigned long)self.priorityEntries.count];
+        uint64_t prioPages = MAX(self.hvdbtPrioLoaded, (uint64_t)self.prioSidecarPageCount);
+        uint64_t prioPinned = MAX(self.hvdbtPrioPinned, (uint64_t)self.aotPinnedEntryCount);
+        if (self.hvdbtPrioPromoted > 0 || prioPinned > 0) {
+            self.bottomSummaryBadge.stringValue = [NSString stringWithFormat:
+                VIMPerfText(@"%lu/%lu on · %@ pg · %@ T2 · %@ pin", @"启用 %lu/%lu · %@ 页 · %@ 晋升 · %@ 锁定"),
+                (unsigned long)enabledCount, (unsigned long)self.priorityEntries.count,
+                VIMFormatCountWithCommas(prioPages),
+                VIMFormatCountWithCommas(self.hvdbtPrioPromoted),
+                VIMFormatCountWithCommas(prioPinned)];
+        } else if (prioPages > 0) {
+            self.bottomSummaryBadge.stringValue = [NSString stringWithFormat:
+                VIMPerfText(@"%lu enabled / %lu total · %@ PE pages", @"已启用 %lu / 共 %lu 项 · %@ PE 代码页"),
+                (unsigned long)enabledCount, (unsigned long)self.priorityEntries.count,
+                VIMFormatCountWithCommas(prioPages)];
+        } else {
+            self.bottomSummaryBadge.stringValue = [NSString stringWithFormat:
+                VIMPerfText(@"%lu enabled / %lu total", @"已启用 %lu / 共 %lu 项"),
+                (unsigned long)enabledCount, (unsigned long)self.priorityEntries.count];
+        }
     }
 }
 
@@ -2031,6 +2066,11 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     self.hvdbtLastSlotCCCap = 0;
     self.hvdbtLastSlotBlkUsed = 0;
     self.hvdbtLastSlotBlkCap = 0;
+    self.hvdbtPrioLoaded = 0;
+    self.hvdbtPrioMatched = 0;
+    self.hvdbtPrioPromoted = 0;
+    self.hvdbtPrioPinned = 0;
+    self.hvdbtPrioMatchedExes = 0;
     self.gpuPipelineCompiles = 0;
     self.gpuLastCompileMs = 0;
     self.gpuSVGA3DReady = NO;
@@ -2048,6 +2088,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         self.aotValid = NO;
         self.aotEntryCount = 0;
         self.aotT2EntryCount = 0;
+        self.aotPinnedEntryCount = 0;
         self.aotFileBytes = 0;
         self.lastAOTMTime = 0;
         self.lastAOTSize = 0;
@@ -2060,6 +2101,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     self.lastAOTSize = st.st_size;
     self.aotFileBytes = (uint64_t)st.st_size;
     self.aotValid = NO;
+    self.aotPinnedEntryCount = 0;
     int fd = open(aotPath.fileSystemRepresentation, O_RDONLY);
     if (fd < 0) return;
     VIMAotDiskHeader hdr;
@@ -2069,7 +2111,36 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         self.aotValid = YES;
         self.aotEntryCount = hdr.entry_count;
         self.aotT2EntryCount = hdr.t2_entry_count;
+        self.aotPinnedEntryCount = hdr.pinned_entry_count;
         if (hdr.file_bytes > 0) self.aotFileBytes = hdr.file_bytes;
+    }
+}
+
+- (void)refreshPrioritySidecarAtPath:(NSString *)prioPath {
+    if (!prioPath.length) {
+        self.prioSidecarPageCount = 0;
+        return;
+    }
+    struct stat st;
+    if (stat(prioPath.fileSystemRepresentation, &st) != 0) {
+        self.prioSidecarPageCount = 0;
+        self.lastPrioSidecarMTime = 0;
+        self.lastPrioSidecarSize = 0;
+        return;
+    }
+    if (st.st_mtime == self.lastPrioSidecarMTime && st.st_size == self.lastPrioSidecarSize) {
+        return;
+    }
+    self.lastPrioSidecarMTime = st.st_mtime;
+    self.lastPrioSidecarSize = st.st_size;
+    self.prioSidecarPageCount = 0;
+    int fd = open(prioPath.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return;
+    VIMHvPrioDiskHeader hdr;
+    ssize_t n = pread(fd, &hdr, sizeof(hdr), 0);
+    close(fd);
+    if (n == (ssize_t)sizeof(hdr) && memcmp(hdr.magic, "HVPRIO01", 8) == 0 && hdr.version == 1U) {
+        self.prioSidecarPageCount = hdr.count;
     }
 }
 
@@ -2083,6 +2154,11 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         self.hvdbtTakenOver = NO;
         [self.hvdbtJoinedCPUs removeAllObjects];
         self.hvdbtRingEvictions = 0;
+        self.hvdbtPrioLoaded = 0;
+        self.hvdbtPrioMatched = 0;
+        self.hvdbtPrioPromoted = 0;
+        self.hvdbtPrioPinned = 0;
+        self.hvdbtPrioMatchedExes = 0;
         self.gpuPipelineCompiles = 0;
         self.gpuSVGA3DReady = NO;
         self.gpuZeroCopyEnabled = NO;
@@ -2121,6 +2197,11 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
             self.hvdbtLastSlotCCCap = 0;
             self.hvdbtLastSlotBlkUsed = 0;
             self.hvdbtLastSlotBlkCap = 0;
+            self.hvdbtPrioLoaded = 0;
+            self.hvdbtPrioMatched = 0;
+            self.hvdbtPrioPromoted = 0;
+            self.hvdbtPrioPinned = 0;
+            self.hvdbtPrioMatchedExes = 0;
             self.gpuPipelineCompiles = 0;
             self.gpuLastCompileMs = 0;
             self.gpuSVGA3DReady = NO;
@@ -2150,6 +2231,30 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
                 self.hvdbtLastSlotBlkUsed = blkU;
                 self.hvdbtLastSlotBlkCap = blkC;
             }
+        } else if ([line containsString:@"Priority PE pages:"]) {
+            const char *s = line.UTF8String;
+            unsigned long long mex = 0, hpg = 0;
+            const char *pm = strstr(s, "matched_exes=");
+            if (pm && sscanf(pm, "matched_exes=%llu", &mex) == 1) self.hvdbtPrioMatchedExes = mex;
+            const char *ph = strstr(s, "hashed_pages=");
+            if (ph && sscanf(ph, "hashed_pages=%llu", &hpg) == 1 && hpg > self.hvdbtPrioLoaded) self.hvdbtPrioLoaded = hpg;
+        } else if ([line containsString:@"[hvdbt-prio]"]) {
+            const char *s = line.UTF8String;
+            unsigned long long ld = 0;
+            const char *pl = strstr(s, "loaded_pages=");
+            if (pl && sscanf(pl, "loaded_pages=%llu", &ld) == 1) self.hvdbtPrioLoaded = ld;
+        } else if ([line containsString:@"[hvdbt-prio-live]"] || [line containsString:@"[hvdbt-t2-summary]"]) {
+            const char *s = line.UTF8String;
+            unsigned long long v = 0;
+            const char *p = NULL;
+            if ((p = strstr(s, "priority_pages_loaded=")) && sscanf(p, "priority_pages_loaded=%llu", &v) == 1)
+                self.hvdbtPrioLoaded = v;
+            if ((p = strstr(s, "priority_pages_matched=")) && sscanf(p, "priority_pages_matched=%llu", &v) == 1)
+                self.hvdbtPrioMatched = v;
+            if ((p = strstr(s, "priority_t2_promoted=")) && sscanf(p, "priority_t2_promoted=%llu", &v) == 1)
+                self.hvdbtPrioPromoted = v;
+            if ((p = strstr(s, "priority_aot_pinned=")) && sscanf(p, "priority_aot_pinned=%llu", &v) == 1)
+                self.hvdbtPrioPinned = v;
         } else if ([line containsString:@"VMVGA: SVGA3D initialized"]) {
             self.gpuSVGA3DReady = YES;
         } else if ([line containsString:@"VMVGA-IOSURFACE-ZC enabled"]) {
@@ -2176,6 +2281,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     BOOL isHVDBT = ![backend isEqualToString:@"tcg"];
     NSString *x87Mode = snap[@"x87Mode"] ?: VIMX87Mode(self.machine.configuration);
     NSString *aotPath = snap[@"aotCachePath"] ?: @"";
+    NSString *prioPagesPath = snap[@"priorityPagesPath"] ?: @"";
     NSString *logPath = snap[@"sessionLogPath"] ?: @"";
     NSString *launchedPrio = snap[@"launchedPriorityExecutables"] ?: @"";
     BOOL runningStateChanged = (self.lastRunningState != running);
@@ -2204,6 +2310,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 
     self.tickCounter++;
     [self refreshAOTCacheHeaderAtPath:aotPath];
+    [self refreshPrioritySidecarAtPath:prioPagesPath];
     if (running) {
         [self pollSessionLogIncrementally:logPath];
     }
@@ -2413,10 +2520,26 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     NSArray *tcloApps = [snap[@"tcloApps"] isKindOfClass:NSArray.class] ? snap[@"tcloApps"] : @[];
     NSUInteger joinedCount = self.hvdbtJoinedCPUs.count;
 
+    uint64_t prioLoaded = MAX(self.hvdbtPrioLoaded, (uint64_t)self.prioSidecarPageCount);
+    uint64_t prioPinned = MAX(self.hvdbtPrioPinned, (uint64_t)self.aotPinnedEntryCount);
+
     if (isHVDBT) {
         if (running && self.hvdbtTakenOver) {
-            self.optBadgeLabel.stringValue = VIMPerfText(@"HVDBT Active · Fast-Flags · Tier-2 · AOT",
-                                                         @"HVDBT 运行中 · Fast-Flags · Tier-2 · AOT");
+            if (self.hvdbtPrioPromoted > 0) {
+                self.optBadgeLabel.stringValue = [NSString stringWithFormat:
+                    VIMPerfText(@"HVDBT Active · Tier-2 · AOT · Prio %@ T2 (%@ pin)",
+                                @"HVDBT 运行中 · Tier-2 · AOT · 优先 %@ 晋升 (%@ 锁定)"),
+                    VIMFormatCountWithCommas(self.hvdbtPrioPromoted),
+                    VIMFormatCountWithCommas(prioPinned)];
+            } else if (prioLoaded > 0) {
+                self.optBadgeLabel.stringValue = [NSString stringWithFormat:
+                    VIMPerfText(@"HVDBT Active · Tier-2 · AOT · %@ Prio pg",
+                                @"HVDBT 运行中 · Tier-2 · AOT · %@ 优先页"),
+                    VIMFormatCountWithCommas(prioLoaded)];
+            } else {
+                self.optBadgeLabel.stringValue = VIMPerfText(@"HVDBT Active · Fast-Flags · Tier-2 · AOT",
+                                                             @"HVDBT 运行中 · Fast-Flags · Tier-2 · AOT");
+            }
             self.optBadgeLabel.textColor = NSColor.systemGreenColor;
         } else if (running) {
             self.optBadgeLabel.stringValue = VIMPerfText(@"Booting (TCG -> HVDBT handoff pending)",
@@ -2441,13 +2564,22 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     if (self.aotValid) {
         double aotFrac = (double)self.aotFileBytes / (double)kVIMAOTDefaultBudgetBytes;
         self.kpiAOTValue.stringValue = [NSString stringWithFormat:@"%@ / 512M", VIMFormatBytesCompact(self.aotFileBytes)];
-        self.kpiAOTSub.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ blocks (v2)", @"共 %@ 个块"),
-                                      VIMFormatCountWithCommas(self.aotEntryCount)];
+        if (prioPinned > 0) {
+            self.kpiAOTSub.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ blk · %@ pinned", @"共 %@ 块 · %@ 锁定"),
+                                          VIMFormatCountWithCommas(self.aotEntryCount),
+                                          VIMFormatCountWithCommas(prioPinned)];
+        } else {
+            self.kpiAOTSub.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ blocks (v2)", @"共 %@ 个块"),
+                                          VIMFormatCountWithCommas(self.aotEntryCount)];
+        }
         self.kpiAOTMeter.fraction = aotFrac;
         self.clearAOTButton.enabled = !running;
     } else {
         self.kpiAOTValue.stringValue = VIMPerfText(@"Empty", @"未生成");
-        self.kpiAOTSub.stringValue = VIMPerfText(@"0 blocks on disk", @"磁盘 0 块（关机落盘）");
+        self.kpiAOTSub.stringValue = prioPinned > 0
+            ? [NSString stringWithFormat:VIMPerfText(@"%@ pinned (pending save)", @"%@ 锁定（待落盘）"),
+               VIMFormatCountWithCommas(prioPinned)]
+            : VIMPerfText(@"0 blocks on disk", @"磁盘 0 块（关机落盘）");
         self.kpiAOTMeter.fraction = 0.0;
         self.clearAOTButton.enabled = NO;
     }
@@ -2458,11 +2590,39 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         double t2Share = self.aotEntryCount > 0 ? ((double)self.aotT2EntryCount * 100.0 / (double)self.aotEntryCount) : 0.0;
         self.kpiTier2Value.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ loops", @"%@ 热循环"),
                                           VIMFormatCountWithCommas(self.aotT2EntryCount)];
-        self.kpiTier2Sub.stringValue = [NSString stringWithFormat:@"T1 %@ · %.1f%% T2",
-                                        VIMFormatCountWithCommas(t1Count), t2Share];
+        if (running && (self.hvdbtPrioPromoted > 0 || self.hvdbtPrioMatched > 0)) {
+            self.kpiTier2Sub.stringValue = [NSString stringWithFormat:VIMPerfText(@"Prio %@ T2 · %@ match", @"优先 %@ 晋升 · %@ 命中"),
+                                            VIMFormatCountWithCommas(self.hvdbtPrioPromoted),
+                                            VIMFormatCountWithCommas(self.hvdbtPrioMatched)];
+        } else if (prioPinned > 0) {
+            self.kpiTier2Sub.stringValue = [NSString stringWithFormat:VIMPerfText(@"T1 %@ · %@ pinned", @"T1 %@ · %@ 锁定"),
+                                            VIMFormatCountWithCommas(t1Count),
+                                            VIMFormatCountWithCommas(prioPinned)];
+        } else {
+            self.kpiTier2Sub.stringValue = [NSString stringWithFormat:@"T1 %@ · %.1f%% T2",
+                                            VIMFormatCountWithCommas(t1Count), t2Share];
+        }
+    } else if (running && (self.hvdbtPrioPromoted > 0 || self.hvdbtPrioMatched > 0 || prioLoaded > 0)) {
+        self.kpiTier2Value.stringValue = self.hvdbtPrioPromoted > 0
+            ? [NSString stringWithFormat:VIMPerfText(@"%@ prio T2", @"%@ 优先循环"),
+               VIMFormatCountWithCommas(self.hvdbtPrioPromoted)]
+            : [NSString stringWithFormat:VIMPerfText(@"%@ prio pg", @"%@ 优先页"),
+               VIMFormatCountWithCommas(prioLoaded)];
+        self.kpiTier2Sub.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ match · %@ pin", @"%@ 命中 · %@ 锁定"),
+                                        VIMFormatCountWithCommas(self.hvdbtPrioMatched),
+                                        VIMFormatCountWithCommas(prioPinned)];
     } else {
         self.kpiTier2Value.stringValue = @"—";
         self.kpiTier2Sub.stringValue = VIMPerfText(@"Awaiting AOT save", @"等待首次 AOT 落盘");
+    }
+
+    uint64_t prioSig = prioLoaded ^ (self.hvdbtPrioMatched << 13) ^ (self.hvdbtPrioPromoted << 26) ^ (prioPinned << 39);
+    if (prioSig != self.lastReportedPrioHash) {
+        self.lastReportedPrioHash = prioSig;
+        [self updateBottomSummaryBadge];
+        if (self.bottomTabControl.selectedSegment == 1) {
+            [self.exeTableView reloadData];
+        }
     }
 
     // KPI 4: Code Cache Ring & Evictions
@@ -3032,13 +3192,30 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     if ([cid isEqualToString:@"status"]) {
         NSString *text = nil;
         NSColor *color = NSColor.secondaryLabelColor;
+        NSString *tip = nil;
         if (!enabled) {
             text = VIMPerfText(@"Disabled", @"已停用");
             color = NSColor.tertiaryLabelColor;
         } else if (self.lastRunningState) {
             if ([self isEntryActiveInRunningEnv:entry]) {
-                text = VIMPerfText(@"● Active", @"● 已生效");
-                color = NSColor.systemGreenColor;
+                uint64_t prioPages = MAX(self.hvdbtPrioLoaded, (uint64_t)self.prioSidecarPageCount);
+                uint64_t prioPinned = MAX(self.hvdbtPrioPinned, (uint64_t)self.aotPinnedEntryCount);
+                if (self.hvdbtPrioPromoted > 0) {
+                    text = VIMPerfText(@"● Boosted", @"● 已加速");
+                    color = NSColor.systemGreenColor;
+                } else {
+                    text = VIMPerfText(@"● Active", @"● 已生效");
+                    color = NSColor.systemGreenColor;
+                }
+                if (prioPages > 0 || self.hvdbtPrioMatched > 0 || self.hvdbtPrioPromoted > 0 || prioPinned > 0) {
+                    tip = [NSString stringWithFormat:
+                           VIMPerfText(@"PE pages loaded: %@ · Matched: %@ · Tier-2 promoted: %@ · AOT pinned: %@",
+                                       @"已加载 PE 页：%@ · 命中：%@ · Tier-2 晋升：%@ · AOT 锁定：%@"),
+                           VIMFormatCountWithCommas(prioPages),
+                           VIMFormatCountWithCommas(self.hvdbtPrioMatched),
+                           VIMFormatCountWithCommas(self.hvdbtPrioPromoted),
+                           VIMFormatCountWithCommas(prioPinned)];
+                }
             } else {
                 text = VIMPerfText(@"● Next Boot", @"● 下次启动生效");
                 color = NSColor.systemOrangeColor;
@@ -3048,6 +3225,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
             color = NSColor.systemBlueColor;
         }
         NSTextField *lbl = VIMMakeLabel(text, 11.0, NSFontWeightMedium, color, NO);
+        if (tip.length) lbl.toolTip = tip;
         NSView *wrap = [[NSView alloc] initWithFrame:NSZeroRect];
         [wrap addSubview:lbl];
         [NSLayoutConstraint activateConstraints:@[

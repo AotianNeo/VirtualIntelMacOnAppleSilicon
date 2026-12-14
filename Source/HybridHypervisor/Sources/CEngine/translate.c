@@ -3864,6 +3864,31 @@ static u64 aot_compute_mp_page_hash(const T2RegionPages *rp) {
     return aot_xxh64(buf, (size_t)n * sizeof(u64), 0xA0772A07ULL);
 }
 
+static inline u8 tr_t2_detect_priority(const T2RegionPages *rp, bool have_page0_hash, u64 page0_hash) {
+    if (!aot_priority_active() || !rp || rp->n_pages == 0)
+        return 0;
+    u8 best = 0;
+    for (u8 i = 0; i < rp->n_pages && i < T2_MAX_PAGES; i++) {
+        u64 fr = rp->pages[i].frame_gpa;
+        if (fr == ~0ULL || fr >= cfg.ram_size)
+            continue;
+        u64 h;
+        if (i == 0 && have_page0_hash)
+            h = page0_hash;
+        else if (aot_cache)
+            h = aot_hash_frame_cached(aot_cache, fr, ram_at(fr));
+        else
+            h = aot_hash_page(ram_at(fr));
+        u8 t = aot_priority_lookup(h);
+        if (t > best) {
+            best = t;
+            if (best >= 2U)
+                break;
+        }
+    }
+    return best;
+}
+
 void tr_aot_record_t2_mp(const T2RegionPages *rp, u64 head_rip, u64 pcm_base_rip, u8 cpl, bool compat,
                          const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
                          const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
@@ -3886,7 +3911,9 @@ void tr_aot_record_t2_mp(const T2RegionPages *rp, u64 head_rip, u64 pcm_base_rip
     v.key.abi_hash = aot_abi_hash;
     v.key.mode_bits = aot_build_mode_bits((int)cpl, compat, true);
     v.key.page_offset = (u16)(head_rip & 0xFFFULL);
-    v.key.flags = (u16)(aot_build_flags() | (rp->n_pages > 1 ? AOT_FLAG_T2_MULTIPAGE : 0U));
+    v.key.flags = (u16)(aot_build_flags() |
+                        (rp->n_pages > 1 ? AOT_FLAG_T2_MULTIPAGE : 0U) |
+                        (rp->prio_tier >= 2 ? AOT_FLAG_T2_PRIO_MAX : 0U));
     v.orig_rip = head_rip;
     v.code = code;
     v.code_words = code_words;
@@ -3896,7 +3923,7 @@ void tr_aot_record_t2_mp(const T2RegionPages *rp, u64 head_rip, u64 pcm_base_rip
     v.reloc_count = (u16)full_cap.count;
     v.t2_patch_word_off = AOT_NO_PATCH_WORD;
     v.t2_head_off = (u16)(head_rip - pcm_base_rip);
-    v.priority = AOT_PRIO_TIER2;
+    v.priority = (rp->prio_tier >= 1) ? AOT_PRIO_PINNED : AOT_PRIO_TIER2;
     if (trap_meta) {
         v.has_t2_meta = true;
         v.t2_meta = *trap_meta;
@@ -3923,6 +3950,7 @@ void tr_aot_flush(void) {
 }
 
 static void tr_aot_atexit_flush(void) {
+    t2_quiesce_for_exit();
     if (aot_cache) {
         AotCache *c = aot_cache;
         aot_cache = NULL;
@@ -5934,7 +5962,9 @@ static bool tr_aot_promote_t2_mp(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key
                 .abi_hash = aot_abi_hash,
                 .mode_bits = aot_build_mode_bits((int)cpl, compat, true),
                 .page_offset = (u16)(head_rip & 0xFFFULL),
-                .flags = (u16)(aot_build_flags() | (rp->n_pages > 1 ? AOT_FLAG_T2_MULTIPAGE : 0U)),
+                .flags = (u16)(aot_build_flags() |
+                               (rp->n_pages > 1 ? AOT_FLAG_T2_MULTIPAGE : 0U) |
+                               (rp->prio_tier >= 2 ? AOT_FLAG_T2_PRIO_MAX : 0U)),
             };
             AotBlockView t2view;
             if (aot_lookup(aot_cache, &t2key, &t2view) &&
@@ -5992,6 +6022,10 @@ static bool tr_aot_promote_t2_mp(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key
     if (promoted) {
         if (already_registered)
             t2_mark_promoted(idx);
+        else if (rp && rp->prio_tier >= 1)
+            aot_priority_note_page_matched();
+        if (rp && rp->prio_tier >= 1)
+            aot_priority_note_t2_promoted();
         t2_note_aot_direct(rp && rp->n_pages > 1);
         return true;
     }
@@ -6001,6 +6035,8 @@ static bool tr_aot_promote_t2_mp(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key
                             t2_patch_word, rip, head_rip, rp, key, cpl, compat, t2_ep);
         if (t2_eager_mode())
             t2_eager_promote_now(idx);
+        else if (rp->prio_tier >= 1)
+            t2_trigger_priority_promote(idx);
     }
     return false;
 }
@@ -6296,6 +6332,7 @@ void tr_translate_prepare(void) {
                         ps->t2_rp.ic_cnt = 0;
                         ps->t2_rp.view = (u16)(ps->view >= 0 && ps->view < MAX_VIEWS ? ps->view : 0);
                         ps->t2_rp.pages[0] = (T2PageSlice){ ps->page, ps->frame0, aview.t2_min_off, aview.t2_span_bytes };
+                        ps->t2_rp.prio_tier = tr_t2_detect_priority(&ps->t2_rp, ps->aot_have_page_hash, ps->aot_page_hash);
                         ps->t2_rp_ok = true;
                     }
                     ps->res_kind = PAR_RES_AOT_HIT;
@@ -6523,6 +6560,8 @@ void tr_translate_prepare(void) {
     ps->t2_has_loop = (ceo.t2_head_i >= 0 && ceo.t2_patch_off != ~0U && ceo.t2_rp_ok);
     ps->t2_rp_ok = ceo.t2_rp_ok;
     ps->t2_rp = ceo.t2_rp;
+    if (ps->t2_has_loop && ps->t2_rp_ok)
+        ps->t2_rp.prio_tier = tr_t2_detect_priority(&ps->t2_rp, ps->aot_have_page_hash, ps->aot_page_hash);
     ps->t2_patch_off = ceo.t2_patch_off;
     ps->aot_t2_patch_off = ceo.aot_t2_patch_off;
     ps->aot_t2_head_off = ceo.aot_t2_head_off;
@@ -6901,7 +6940,8 @@ int tr_translate_commit(TrResult *out) {
     ps->pub_t2_epoch = t2_ep;
     ps->post_is_aot_hit = (ps->res_kind == PAR_RES_AOT_HIT);
     bool t2_cold_post = hb->t2_has_loop && ps->t2_rp_ok &&
-                        (t2_eager_mode() || (tr_aot_active && t2_aot_direct_enabled() && ps->t2_rp.ic_cnt == 0));
+                        (t2_eager_mode() || ps->t2_rp.prio_tier >= 1 ||
+                         (tr_aot_active && t2_aot_direct_enabled() && ps->t2_rp.ic_cnt == 0));
     ps->need_post = (ps->res_kind == PAR_RES_COLD && (ps->aot_record_eligible || t2_cold_post)) ||
                     (ps->res_kind == PAR_RES_AOT_HIT && hb->t2_has_loop && ps->t2_rp_ok && t2_enabled());
 
@@ -6961,8 +7001,12 @@ void tr_translate_post(void) {
                                                 ps->pub_entry_word, ps->pub_arm_words, ps->pub_t2_patch_word,
                                                 ps->rip, ps->t2_head_rip, &ps->t2_rp, true);
             }
-            if (!aot_done && t2_eager_mode())
-                t2_eager_promote_now(ps->pub_idx);
+            if (!aot_done) {
+                if (t2_eager_mode())
+                    t2_eager_promote_now(ps->pub_idx);
+                else if (ps->t2_rp.prio_tier >= 1)
+                    t2_trigger_priority_promote(ps->pub_idx);
+            }
         }
         return;
     }
@@ -7218,6 +7262,7 @@ retry_rekey:
                     aot_rp.n_pages = 1;
                     aot_rp.view = (u16)(view >= 0 && view < MAX_VIEWS ? view : 0);
                     aot_rp.pages[0] = (T2PageSlice){ page, res.frames[0], aview.t2_min_off, aview.t2_span_bytes };
+                    aot_rp.prio_tier = tr_t2_detect_priority(&aot_rp, true, aot_page_hash);
                     u64 ep = t2_current_epoch((u32)cur_part, alloc_slot);
                     (void)tr_aot_promote_t2_mp(idx, (u32)cur_part, alloc_slot, ep, (u32)key, (u8)cpl, tr_compat,
                                                hb->entry_word, be->arm_words, hb->t2_patch_word,
@@ -8545,6 +8590,7 @@ retry_rekey:
     sys_icache_invalidate(start, (u8 *)tr_cc - (u8 *)start);
     code_published();
     if (t2_head_i >= 0 && t2_patch_word != ~0U && t2_rp_ok) {
+        t2_rp.prio_tier = tr_t2_detect_priority(&t2_rp, aot_have_page_hash, aot_page_hash);
         u64 ep = t2_current_epoch((u32)cur_part, alloc_slot);
         t2_register_loop_mp(idx, (u32)cur_part, alloc_slot, hb->entry_word, be->arm_words,
                             t2_patch_word, rip, list[t2_head_i].rip, &t2_rp,
@@ -8556,8 +8602,12 @@ retry_rekey:
                                             hb->entry_word, be->arm_words, t2_patch_word,
                                             rip, list[t2_head_i].rip, &t2_rp, true);
         }
-        if (!aot_done && t2_eager_mode())
-            t2_eager_promote_now(idx);
+        if (!aot_done) {
+            if (t2_eager_mode())
+                t2_eager_promote_now(idx);
+            else if (t2_rp.prio_tier >= 1)
+                t2_trigger_priority_promote(idx);
+        }
     }
     stats.blocks++;
     stats.words += tr_cc - start;
@@ -9204,6 +9254,7 @@ void tr_init(const TrConfig *config) {
     dead_slots = calloc(DEAD_SLOTS, sizeof(u32));
     read_copies = mmap(NULL, READ_COPY_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     page_head = calloc(PAGE_HEADS, sizeof(u32));
+    aot_priority_init_from_env();
     t2_init(&cfg, ctx_ptr, cc_base);
     tr_profile_init_mem(cfg.priv, cfg.ram, cfg.ram_size, cfg.ram_below_4g, ctx_ptr, NULL);
 
@@ -9215,11 +9266,16 @@ void tr_init(const TrConfig *config) {
     }
     const char *aot_path = getenv("LC_HVDBT_AOT_CACHE");
     if (aot_path && aot_path[0]) {
+        const char *max_bytes_s = getenv("LC_HVDBT_AOT_MAX_BYTES");
         const char *max_mb_s = getenv("LC_HVDBT_AOT_MAX_MB");
         const char *stamp_s = getenv("LC_HVDBT_AOT_BUILD_STAMP");
         const char *no_eager = getenv("LC_HVDBT_AOT_NO_EAGER_LINK");
         u64 max_bytes = AOT_DEFAULT_MAX_BYTES;
-        if (max_mb_s && max_mb_s[0]) {
+        if (max_bytes_s && max_bytes_s[0]) {
+            unsigned long long b = strtoull(max_bytes_s, NULL, 0);
+            if (b >= 4096ULL && b <= (4096ULL << 20))
+                max_bytes = (u64)b;
+        } else if (max_mb_s && max_mb_s[0]) {
             long mb = atol(max_mb_s);
             if (mb >= 1 && mb <= 4096)
                 max_bytes = (u64)mb << 20;

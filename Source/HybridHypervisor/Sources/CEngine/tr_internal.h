@@ -277,6 +277,8 @@ typedef struct {
 typedef struct {
     u8  n_pages;                        // 1..T2_MAX_PAGES
     u8  ic_cnt;                         // 0..T2_MAX_IC_SITES
+    u8  prio_tier;                      // 0 = normal, 1 = High priority, 2 = Max priority
+    u8  pad0;
     u16 view;                           // guest address-space view ID (for code-page lookup)
     T2PageSlice pages[T2_MAX_PAGES];    // pages[0] is always the head_rip page
     T2IcSite    ic[T2_MAX_IC_SITES];
@@ -313,6 +315,8 @@ void t2_note_aot_direct(bool is_multipage);
 void t2_mark_promoted(u32 t1_idx);
 u16 t2_ablation_flags(void);
 void t2_eager_promote_now(u32 t1_idx);
+void t2_trigger_priority_promote(u32 t1_idx);
+void t2_quiesce_for_exit(void);
 void tr_t2_set_snapshot(u64 base_va, const u8 *bytes, u32 len);
 void tr_t2_set_snapshot_slices(int cnt, const u64 *base_vas, const u8 *const *ptrs, const u32 *lens);
 void tr_t2_clear_snapshot(void);

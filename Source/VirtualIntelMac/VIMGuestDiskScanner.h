@@ -33,6 +33,23 @@ bool vim_scan_guest_disk_exes(const char *disk_path,
 
 void vim_free_guest_exe_list(VIMGuestExeList *list);
 
+#define VIM_HVPRIO_MAGIC   "HVPRIO01"
+#define VIM_HVPRIO_VERSION 1U
+
+/// Strictly read-only PE executable code-page XXH64 hash extractor (RAW + QCOW2, MBR + GPT NTFS).
+/// Matches each target in exeNames[0..exeCount-1] (case-insensitive basename, or path suffix if '/' or '\' present),
+/// reconstructs every 4096-byte virtual page of executable PE32/PE32+ sections as Windows maps them,
+/// computes the exact HVDBT aot_hash_page() XXH64, deduplicates (keeping max tier), and atomically writes
+/// an HVPRIO01 sidecar file to outBinPath.
+/// Returns 0 on success, -1 on open/format/IO error.
+int VIMGuestDiskExtractPriorityPageHashes(const char *diskPath,
+                                          const char *const *exeNames,
+                                          const uint8_t *tiers,
+                                          size_t exeCount,
+                                          const char *outBinPath,
+                                          size_t *outMatchedExes,
+                                          size_t *outHashedPages);
+
 #ifdef __cplusplus
 }
 #endif
