@@ -182,6 +182,8 @@ uint64_t engine_progress(EngineHandle *engine);
 void engine_debug_text(EngineHandle *engine, char *out, unsigned long size);
 
 // Static lookahead probe at a TCG fallback site (thread-safe, zero translator state mutation).
+// Scans the faulting instruction at `rip` plus up to `max_lookahead` subsequent instructions
+// in `code[0..code_len)` (skipping instruction 0 when counting lookahead_scanned/unsupported).
 typedef struct {
     bool current_decoded;          // true if instruction at rip had a valid x86 length (1..15)
     bool current_supported;        // true if CEngine natively translates instruction at rip
@@ -190,6 +192,7 @@ typedef struct {
     uint8_t lookahead_scanned;     // number of subsequent instructions decoded (0..max_lookahead)
     uint8_t lookahead_unsupported; // number of subsequent instructions not natively translatable by CEngine
     bool stopped_at_branch;        // stopped early on branch/call/ret/syscall/sysenter/int/iret/boundary
+    bool tight_loop_backedge;      // stopped on a short backward branch jumping back to <= rip
     bool truncated;                // ran out of readable bytes before scanning max_lookahead or branch
 } EngineFallbackProbe;
 
@@ -197,8 +200,21 @@ void engine_probe_fallback_lookahead(uint64_t rip, const uint8_t *code, size_t c
                                      int cpl, bool compat, int max_lookahead,
                                      EngineFallbackProbe *out);
 
-// True if the instruction at rip is a privilege or CR3 boundary
-// (syscall, sysenter, sysret, sysexit, int, int3, iret, or mov cr3, reg).
+// Pure, thread-safe static lookahead helper starting directly at `code[0..len)` (guest `rip`).
+// Callers pass bytes starting right after the faulting instruction (or any linear code slice).
+// Decodes up to `max_insns` (1..16) without clobbering thread-local translator state
+// (`tr_compat`, `tr_cpl`, `tr_x87_resident`), stopping at control-flow / privilege boundaries
+// (jmp/jcc/jrcxz/call/ret/far/syscall/sysret/sysenter/sysexit/int/int3/iret/mov cr0|cr3|cr4/
+// hlt/ud2/vmfunc).
+// Returns:
+//    0  : all scanned instructions up to boundary or `max_insns` are natively supported by HVDBT.
+//   >0  : number of unsupported instructions found in the lookahead window (dense cluster).
+//   -1  : decode error / insufficient bytes (0 instructions decoded or invalid arguments).
+int engine_lookahead_supported(const uint8_t *code, size_t len, uint64_t rip,
+                               int cpl, bool compat, int max_insns);
+
+// True if the instruction at rip is a privilege, mode, or CR0/CR3/CR4 boundary
+// (syscall, sysenter, sysret, sysexit, int, int3, iret, far call/jmp/ret, or mov cr0/3/4, reg).
 bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code_len,
                                    int cpl, bool compat);
 
