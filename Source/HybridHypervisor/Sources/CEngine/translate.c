@@ -3417,6 +3417,7 @@ static bool t2_build_region_pages(const Insn *list, int count, const int *tgt_id
     }
     if (!has_backedge)
         t2_tail_i = count - 1;
+    out_rp->has_backedge = has_backedge ? 1U : 0U;
     u64 head_rip = list[t2_head_i].rip;
     if ((head_rip & ~0xfffULL) != page)
         return false;
@@ -3652,6 +3653,7 @@ static bool t2_probe_multipage_loop(int view, int key, const Insn *list, int cou
     // Rebuild exact T2RegionPages over the trimmed loop body [0 .. pcnt-1] (dropping any unreachable/post-loop pages).
     T2RegionPages final_rp;
     memset(&final_rp, 0, sizeof final_rp);
+    final_rp.has_backedge = 1U;
     final_rp.view = rp.view;
     if (t2_rp_add_page(&final_rp, p_lo, p_hi, page, frame0, cpl, max_pages, page) < 0)
         return false;
@@ -5900,6 +5902,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
             cbz(1, 1, S3, 2);                          // +2 cbnz x23, +2 (skip if live PIC entry)
             E(0xF9000000u | (u32)S2 << 5 | (u32)S0);   // +3 str x16, [x22, #(idx*16)] (record target RIP)
         }
+        u32 *fast_lookup = tr_cc;
         tr_aot_note_stub(tr_cc, sid, true);
         bl_rel((int)((i64)(stub_va - tr_cc_va(tr_cc)) / 4));
         if (is_call) {
@@ -5918,7 +5921,8 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
             if (w == 0U)
                 meta_slot0 = ms;
             E(0U);                                 // meta[2]: pic_slot + w (bound at commit/materialize)
-            E(is_call ? 1U : 0U);                  // meta[3]: is_call (BL for all call ways -> 100% hardware RAS match!)
+            u32 fast_off = (ways == 1U) ? (u32)(init_w - fast_lookup) : 0U;
+            E((is_call ? 1U : 0U) | (fast_off << 8)); // meta[3]: bit0=is_call, [31:8]=off_fast_lookup (ways==1)
             fix(brs[w], 1, lookup);
             fix(gates[w], 1, init_w);
         }
@@ -6330,6 +6334,7 @@ void tr_translate_prepare(void) {
                         (u32)aview.t2_min_off + aview.t2_span_bytes <= 4096U) {
                         ps->t2_rp.n_pages = 1;
                         ps->t2_rp.ic_cnt = 0;
+                        ps->t2_rp.has_backedge = (aview.t2_head_off > 0) ? 1U : 0U;
                         ps->t2_rp.view = (u16)(ps->view >= 0 && ps->view < MAX_VIEWS ? ps->view : 0);
                         ps->t2_rp.pages[0] = (T2PageSlice){ ps->page, ps->frame0, aview.t2_min_off, aview.t2_span_bytes };
                         ps->t2_rp.prio_tier = tr_t2_detect_priority(&ps->t2_rp, ps->aot_have_page_hash, ps->aot_page_hash);
@@ -7260,6 +7265,7 @@ retry_rekey:
                     T2RegionPages aot_rp;
                     memset(&aot_rp, 0, sizeof aot_rp);
                     aot_rp.n_pages = 1;
+                    aot_rp.has_backedge = (aview.t2_head_off > 0) ? 1U : 0U;
                     aot_rp.view = (u16)(view >= 0 && view < MAX_VIEWS ? view : 0);
                     aot_rp.pages[0] = (T2PageSlice){ page, res.frames[0], aview.t2_min_off, aview.t2_span_bytes };
                     aot_rp.prio_tier = tr_t2_detect_priority(&aot_rp, true, aot_page_hash);
@@ -8377,6 +8383,7 @@ retry_rekey:
             cbz(1, 1, S3, 2);
             E(0xF9000000u | (u32)S2 << 5 | (u32)S0);
         }
+        u32 *fast_lookup = tr_cc;
         tr_aot_note_stub(tr_cc, sid, true);
         bl_rel((int)((i64)(stub_va - tr_cc_va(tr_cc)) / 4));
         if (is_call) {
@@ -8395,7 +8402,8 @@ retry_rekey:
             if (w == 0U)
                 meta_slot0 = ms;
             E(0U);
-            E(is_call ? 1U : 0U);
+            u32 fast_off = (ways == 1U) ? (u32)(init_w - fast_lookup) : 0U;
+            E((is_call ? 1U : 0U) | (fast_off << 8));
             fix(brs[w], 1, lookup);
             fix(gates[w], 1, init_w);
         }

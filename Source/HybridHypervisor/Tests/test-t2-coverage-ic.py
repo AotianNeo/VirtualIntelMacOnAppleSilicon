@@ -632,7 +632,7 @@ static void run_cross_page_branch_inline(uint64_t iters) {
 
 static void run_short_burst_300ms(uint64_t iters) {
     if (!iters) iters = 330000000ULL;
-    uint64_t touch_pages = 560ULL; // 560 pages -> 2 dabt samples (at 256 & 512), < 3!
+    uint64_t touch_pages = 120ULL; // 120 pages -> 1-2 dabt samples under 1-in-64 sampling, < 3!
     uint8_t *buf = (uint8_t *)mmap(0, (touch_pages + 8ULL) * 4096ULL,
                                    PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (buf == MAP_FAILED) exit(11);

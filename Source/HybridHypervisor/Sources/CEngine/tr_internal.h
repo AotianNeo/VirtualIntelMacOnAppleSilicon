@@ -278,7 +278,7 @@ typedef struct {
     u8  n_pages;                        // 1..T2_MAX_PAGES
     u8  ic_cnt;                         // 0..T2_MAX_IC_SITES
     u8  prio_tier;                      // 0 = normal, 1 = High priority, 2 = Max priority
-    u8  pad0;
+    u8  has_backedge;                   // 1 = true loop with backward branch to head_rip; 0 = acyclic superblock
     u16 view;                           // guest address-space view ID (for code-page lookup)
     T2PageSlice pages[T2_MAX_PAGES];    // pages[0] is always the head_rip page
     T2IcSite    ic[T2_MAX_IC_SITES];

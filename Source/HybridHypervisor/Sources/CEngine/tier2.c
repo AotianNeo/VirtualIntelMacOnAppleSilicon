@@ -40,7 +40,7 @@ extern bool tr_walk_is_legacy32(void);
 #define T2_WINDOW_MS 2000ULL
 #define T2_FAST_WINDOW_MS 200ULL
 #define T2_OLD_WINDOW_MS 400ULL
-#define T2_POLL_US 5000U
+#define T2_POLL_US 4000U
 #define T2_OLD_POLL_US 15000U
 
 enum { T2_IDLE = 0, T2_COMPILING = 1, T2_PROMOTED = 2, T2_REJECTED = 3, T2_DEAD = 4 };
@@ -70,6 +70,7 @@ typedef struct {
     u8 cpl;
     u8 prio_tier;
     bool prio_eager_pending;
+    bool has_backedge;
     bool compat;
     bool legacy32;
     bool x87_resident;
@@ -5248,11 +5249,11 @@ static void t2_recount_pending_ic_locked(void) {
 
 static void *t2_worker_main(void *arg) {
     (void)arg;
-    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    pthread_set_qos_class_self_np(t2_old_promo ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
     const u32 base_us = t2_old_promo ? T2_OLD_POLL_US : T2_POLL_US;
-    const u32 max_us = 1000000U;
-    u32 poll_us = __atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) ? 500U : base_us;
-    const int batch_max = t2_old_promo ? 4 : 8;
+    const u32 max_us = t2_old_promo ? 1000000U : 50000U;
+    u32 poll_us = __atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) ? 200U : base_us;
+    const int batch_max = t2_old_promo ? 4 : 16;
     u32 last_wake_gen = 0;
 
     for (;;) {
@@ -5261,28 +5262,32 @@ static void *t2_worker_main(void *arg) {
         if (stopping && !has_prio_now)
             break;
 
+        bool fresh_ic_wake = false;
+        bool woke_by_signal = false;
         if (!has_prio_now) {
             struct timespec ts = {
                 (time_t)(poll_us / 1000000U),
                 (long)((poll_us % 1000000U) * 1000U)
             };
-            if (poll_us >= 20000U || aot_priority_active()) {
-                pthread_mutex_lock(&t2_meta_lock);
-                if (t2_wake_gen == last_wake_gen &&
-                    __atomic_load_n(&t2_pending_prio_cnt, __ATOMIC_ACQUIRE) == 0 &&
-                    !__atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE)) {
-                    t2_worker_sleeping = true;
-                    pthread_cond_timedwait_relative_np(&t2_wake_cond, &t2_meta_lock, &ts);
-                    t2_worker_sleeping = false;
-                }
-                if (t2_wake_gen != last_wake_gen) {
-                    last_wake_gen = t2_wake_gen;
-                    poll_us = __atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) ? 500U : base_us;
-                }
-                pthread_mutex_unlock(&t2_meta_lock);
-            } else {
-                nanosleep(&ts, NULL);
+            pthread_mutex_lock(&t2_meta_lock);
+            if (t2_wake_gen == last_wake_gen &&
+                __atomic_load_n(&t2_pending_prio_cnt, __ATOMIC_ACQUIRE) == 0 &&
+                !__atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE)) {
+                t2_worker_sleeping = true;
+                pthread_cond_timedwait_relative_np(&t2_wake_cond, &t2_meta_lock, &ts);
+                t2_worker_sleeping = false;
             }
+            if (t2_wake_gen != last_wake_gen) {
+                last_wake_gen = t2_wake_gen;
+                woke_by_signal = true;
+                if (__atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) != 0) {
+                    fresh_ic_wake = true;
+                    poll_us = 200U;
+                } else {
+                    poll_us = base_us;
+                }
+            }
+            pthread_mutex_unlock(&t2_meta_lock);
         }
         stopping = __atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE);
         has_prio_now = __atomic_load_n(&t2_pending_prio_cnt, __ATOMIC_ACQUIRE) != 0;
@@ -5291,7 +5296,7 @@ static void *t2_worker_main(void *arg) {
         if (!t2_ctx || !t2_is_enabled) {
             if (stopping)
                 break;
-            poll_us = poll_us < 160000U ? poll_us * 2U : (poll_us < 500000U ? poll_us * 2U : max_us);
+            poll_us = (poll_us < max_us / 2U) ? (poll_us * 2U) : max_us;
             continue;
         }
         u32 vc = __atomic_load_n(&t2_ctx->vcpu_count, __ATOMIC_RELAXED);
@@ -5311,17 +5316,11 @@ static void *t2_worker_main(void *arg) {
         }
         bool has_pic = !stopping && (__atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) != 0);
         if (!has_prio_now && !any_samples && !has_pic) {
-            if (poll_us < 160000U)
-                poll_us *= 2U;
-            else if (poll_us < 320000U)
-                poll_us = 320000U;
-            else if (poll_us < 640000U)
-                poll_us = 640000U;
-            else
-                poll_us = max_us;
+            if (!woke_by_signal)
+                poll_us = (poll_us < max_us / 2U) ? (poll_us * 2U) : max_us;
             continue;
         }
-        poll_us = has_pic ? 500U : base_us;
+        poll_us = has_pic ? (fresh_ic_wake ? 200U : 500U) : base_us;
 
         u64 now = t2_now_ms();
         u64 win_ms = t2_old_promo ? T2_OLD_WINDOW_MS : t2_steady_win_ms;
@@ -5387,6 +5386,7 @@ static void *t2_worker_main(void *arg) {
                         ld->hits++;
                     }
                     bool hot_now = (ld->prio_tier >= 1 && ld->hits >= 1U) ||
+                                   (fast_burst_ok && ld->has_backedge && ld->hits >= 1U) ||
                                    (ld->hits >= t2_hit_thresh) ||
                                    (fast_burst_ok && ld->hits >= 2U && (now - ld->first_hit_ms) <= fast_ms);
                     if (hot_now && ld->attempts < 2 && batch_n < batch_max) {
@@ -5401,6 +5401,7 @@ static void *t2_worker_main(void *arg) {
         }
         if (has_pic && batch_n < batch_max) {
             u32 still_pending = 0;
+            bool young_ic = false;
             for (u32 b = 0; b < T2_BUCKETS; b++) {
                 T2LoopDesc *arr = t2_buckets[b];
                 u32 cnt = t2_bucket_cnt[b];
@@ -5425,10 +5426,16 @@ static void *t2_worker_main(void *arg) {
                         ld->has_pending_ic = false; // expire cold IC wait cleanly so idle sleep resumes
                     } else {
                         still_pending++;
+                        if (now - ld->ic_wait_start_ms < 5ULL)
+                            young_ic = true;
                     }
                 }
             }
             __atomic_store_n(&t2_pending_ic_cnt, still_pending, __ATOMIC_RELEASE);
+            if (still_pending == 0)
+                poll_us = base_us;
+            else if (young_ic)
+                poll_us = 200U;
         }
         pthread_mutex_unlock(&t2_meta_lock);
 
@@ -5445,6 +5452,7 @@ static void *t2_worker_main(void *arg) {
                         ld->has_pending_ic = true;
                         ld->ic_wait_start_ms = t2_now_ms();
                     }
+                    poll_us = 200U;
                 } else {
                     ld->has_pending_ic = false;
                     ld->prio_eager_pending = false;
@@ -5528,6 +5536,8 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     const char *no_t2 = getenv("LC_HVDBT_NO_T2");
     const char *eager = getenv("LC_HVDBT_T2_EAGER");
     const char *thresh = getenv("LC_HVDBT_T2_THRESH");
+    if (!thresh || !thresh[0])
+        thresh = getenv("LC_HVDBT_T2_MIN_SAMPLES");
     const char *win_e = getenv("LC_HVDBT_T2_WINDOW_MS");
     const char *log_e = getenv("LC_HVDBT_T2_LOG");
     const char *stats_e = getenv("LC_HVDBT_T2_STATS");
@@ -5601,6 +5611,8 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_cfg = *cfg;
     t2_ctx = ctx;
     t2_cc_base = cc_base_p;
+    if (t2_ctx)
+        __atomic_store_n(&t2_ctx->t2_sample_pad, t2_old_promo ? 255U : 0U, __ATOMIC_RELEASE);
     memset(t2_sample_tail, 0, sizeof t2_sample_tail);
     __atomic_store_n(&t2_pending_ic_cnt, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&t2_pending_prio_cnt, 0U, __ATOMIC_RELEASE);
@@ -5671,6 +5683,7 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             ld->cpl = cpl;
             ld->prio_tier = rp->prio_tier;
             ld->prio_eager_pending = false;
+            ld->has_backedge = (rp->has_backedge != 0);
             ld->compat = compat;
             ld->legacy32 = tr_walk_is_legacy32();
             ld->x87_resident = tr_x87_resident;
@@ -5681,7 +5694,7 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             t2_stat_registered++;
             if (ld->prio_tier >= 1)
                 aot_priority_note_page_matched();
-            if (t2_worker_sleeping) {
+            if (t2_worker_sleeping && !t2_is_eager) {
                 t2_wake_gen++;
                 pthread_cond_signal(&t2_wake_cond);
             }
@@ -5697,6 +5710,7 @@ void t2_register_loop_ex(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
                          u32 key, u8 cpl, bool compat, u64 epoch) {
     T2RegionPages rp;
     memset(&rp, 0, sizeof rp);
+    rp.has_backedge = 1U;
     u64 page = head_rip & ~0xfffULL;
     u32 avail0 = 4096U - (u32)min_off;
     u32 len0 = (u32)span_bytes <= avail0 ? (u32)span_bytes : avail0;
@@ -5719,6 +5733,7 @@ void t2_register_loop(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm
     T2RegionPages rp;
     memset(&rp, 0, sizeof rp);
     rp.n_pages = 1;
+    rp.has_backedge = 1U;
     rp.pages[0] = (T2PageSlice){ head_rip & ~0xfffULL, frame0, min_off, span_bytes };
     t2_register_loop_mp(t1_idx, part, p0_slot, entry_word, arm_words,
                         patch_word, entry_rip, head_rip, &rp, key, cpl, compat, epoch);
@@ -5830,6 +5845,8 @@ void t2_eager_promote_now(u32 t1_idx) {
             ld->has_pending_ic = true;
             ld->ic_wait_start_ms = t2_now_ms();
             t2_recount_pending_ic_locked();
+            t2_wake_gen++;
+            pthread_cond_signal(&t2_wake_cond);
             need_worker = true;
         } else {
             ld->has_pending_ic = false;
