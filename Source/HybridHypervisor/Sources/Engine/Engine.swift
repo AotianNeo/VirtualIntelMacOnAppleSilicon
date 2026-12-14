@@ -570,9 +570,9 @@ public final class Engine {
         ctx.pointee.model_kernel = options.kernelModel ? 1 : 0
         ctx.pointee.pool_limit = options.shadowPoolPages
         ctx.pointee.cr0 = 0x8001_0033
-        ctx.pointee.cr4 = 0x620
+        ctx.pointee.cr4 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 0x50620 : 0x620
         ctx.pointee.efer = 0xD01
-        ctx.pointee.xcr0 = 1
+        ctx.pointee.xcr0 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 7 : 1
         ctx.pointee.dr.6 = 0xFFFF_0FF0
         ctx.pointee.dr.7 = 0x400
     }
