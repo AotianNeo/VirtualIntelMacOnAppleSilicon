@@ -118,6 +118,7 @@ static inline int ymm_resident(int reg) {
 }
 
 #define YMM_CACHE_BASE_SLOTS 4
+#define YMM_T1_SLOTS 6
 #define YMM_CACHE_SLOTS ((int)T2_MAX_YMM_SLOTS)
 static _Thread_local u8 ymm_pool_vreg[YMM_CACHE_SLOTS];
 static _Thread_local int ymm_active_slots;
@@ -139,17 +140,23 @@ _Thread_local u16 tr_dead_ymm_hi_mask;           // bit r: next non-faulting ins
 _Thread_local u16 tr_sha1_rev_mask;              // bit r (0..15): xmm[r] currently holds 32-bit lane-reversed [w3,w2,w1,w0]
 static _Thread_local int8_t tr_sha1_k_func = -1; // 0..3 if v28 holds dup.4s(sha1_k[func]) and v27 holds 0
 static _Thread_local int ymm_dirty_run_cnt;
-static _Thread_local u8 ymm_pinned_mask; // bit s (0..7): Preheader-pinned slot (never evicted/dropped inside loop)
+static _Thread_local u8 ymm_pinned_mask; // bit s (0..7): Preheader/loop-pinned slot (never evicted/dropped inside loop)
 static _Thread_local u8 ymm_t2_resident_mask; // bit s (0..7): Tier-2 full RW resident slot (trap-synced via T2TrapMeta)
-static _Thread_local int ymm_dirty_run_limit = 8;
+static _Thread_local int ymm_dirty_run_limit = 12;
+static _Thread_local bool ymm_cache_allow_defer = true;
+static _Thread_local const YmmInsnHint *ymm_cur_hint;
 
 static inline void ymm_pool_ensure_init(void) {
     if (__builtin_expect(ymm_active_slots <= 0, 0)) {
-        ymm_active_slots = YMM_CACHE_BASE_SLOTS;
+        ymm_active_slots = tr_t2_mode ? YMM_CACHE_BASE_SLOTS : YMM_T1_SLOTS;
         ymm_pool_vreg[0] = 24;
         ymm_pool_vreg[1] = 25;
         ymm_pool_vreg[2] = 29;
         ymm_pool_vreg[3] = 31;
+        ymm_pool_vreg[4] = tr_t2_mode ? 0 : 26;
+        ymm_pool_vreg[5] = tr_t2_mode ? 0 : 30;
+        for (int s = 6; s < YMM_CACHE_SLOTS; s++)
+            ymm_pool_vreg[s] = 0;
         for (int s = 0; s < YMM_CACHE_SLOTS; s++) {
             ymm_cache[s].xreg = -1;
             ymm_cache[s].dirty = false;
@@ -159,12 +166,14 @@ static inline void ymm_pool_ensure_init(void) {
 }
 
 void ext_ymm_cache_reset(void) {
-    ymm_active_slots = YMM_CACHE_BASE_SLOTS;
+    ymm_active_slots = tr_t2_mode ? YMM_CACHE_BASE_SLOTS : YMM_T1_SLOTS;
     ymm_pool_vreg[0] = 24;
     ymm_pool_vreg[1] = 25;
     ymm_pool_vreg[2] = 29;
     ymm_pool_vreg[3] = 31;
-    for (int s = YMM_CACHE_BASE_SLOTS; s < YMM_CACHE_SLOTS; s++)
+    ymm_pool_vreg[4] = tr_t2_mode ? 0 : 26;
+    ymm_pool_vreg[5] = tr_t2_mode ? 0 : 30;
+    for (int s = 6; s < YMM_CACHE_SLOTS; s++)
         ymm_pool_vreg[s] = 0;
     for (int s = 0; s < YMM_CACHE_SLOTS; s++) {
         ymm_cache[s].xreg = -1;
@@ -180,7 +189,9 @@ void ext_ymm_cache_reset(void) {
     ymm_dirty_run_cnt = 0;
     ymm_pinned_mask = 0;
     ymm_t2_resident_mask = 0;
-    ymm_dirty_run_limit = 8;
+    ymm_dirty_run_limit = 12;
+    ymm_cache_allow_defer = true;
+    ymm_cur_hint = NULL;
     ext_ymm_armed = false;
 }
 
@@ -353,12 +364,34 @@ void ext_ymm_emit_flush_list(int cnt, const u8 vregs[T2_MAX_YMM_SLOTS], const u8
         VSTR128_U12(vregs[i], CTX, ymm_hi_off(xregs[i]));
 }
 
+void ext_ymm_cache_set_defer(bool allow_defer) {
+    ymm_cache_allow_defer = allow_defer;
+}
+
+void ext_ymm_cache_set_hint(const YmmInsnHint *hint) {
+    ymm_cur_hint = hint;
+}
+
+static int ymm_cache_find_slot(int reg) {
+    for (int s = 0; s < ymm_active_slots; s++)
+        if (ymm_cache[s].xreg == (int8_t)reg)
+            return s;
+    return -1;
+}
+
+static void ymm_cache_store_slot_src(int s, int src_vreg) {
+    VSTR128_U12(src_vreg, CTX, ymm_hi_off(ymm_cache[s].xreg));
+    ymm_cache[s].dirty = false;
+}
+
+static void ymm_cache_store_slot(int s) {
+    ymm_cache_store_slot_src(s, ymm_pool_vreg[s]);
+}
+
 void ext_ymm_cache_flush_dirty(void) {
     for (int s = 0; s < ymm_active_slots; s++) {
-        if (!(ymm_t2_resident_mask & (1u << s)) && ymm_cache[s].xreg >= 8 && ymm_cache[s].dirty) {
-            VSTR128_U12(ymm_pool_vreg[s], CTX, ymm_hi_off(ymm_cache[s].xreg));
-            ymm_cache[s].dirty = false;
-        }
+        if (!(ymm_t2_resident_mask & (1u << s)) && ymm_cache[s].xreg >= 8 && ymm_cache[s].dirty)
+            ymm_cache_store_slot(s);
     }
     ymm_dirty_run_cnt = 0;
 }
@@ -378,6 +411,46 @@ void ext_ymm_cache_flush_and_drop(void) {
     ymm_dirty_run_cnt = 0;
     ymm_pinned_mask = 0;
     ymm_t2_resident_mask = 0;
+}
+
+void ext_ymm_cache_drop_unpinned(void) {
+    ext_ymm_cache_flush_dirty();
+    for (int s = 0; s < ymm_active_slots; s++) {
+        if (!(ymm_pinned_mask & (1u << s))) {
+            ymm_cache[s].xreg = -1;
+            ymm_cache[s].dirty = false;
+        }
+    }
+}
+
+void ext_ymm_cache_evict_above(int keep_slots) {
+    if (tr_t2_mode)
+        return;
+    ymm_pool_ensure_init();
+    for (int s = keep_slots; s < ymm_active_slots; s++) {
+        if (ymm_cache[s].xreg >= 8 && ymm_cache[s].dirty)
+            ymm_cache_store_slot(s);
+        ymm_cache[s].xreg = -1;
+        ymm_cache[s].dirty = false;
+        ymm_pinned_mask &= (u8)~(1u << s);
+    }
+}
+
+void ext_ymm_cache_emit_preload(const u8 *regs, int cnt) {
+    ymm_pool_ensure_init();
+    for (int s = 0; s < cnt && s < ymm_active_slots; s++)
+        VLDR128_U12(ymm_pool_vreg[s], CTX, ymm_hi_off(regs[s]));
+}
+
+void ext_ymm_cache_pin_loop(const u8 *regs, int cnt, bool armed) {
+    ext_ymm_cache_reset();
+    for (int s = 0; s < cnt && s < ymm_active_slots; s++) {
+        ymm_cache[s].xreg = (int8_t)regs[s];
+        ymm_cache[s].dirty = false;
+        ymm_cache[s].age = ++ymm_cache_clk;
+        ymm_pinned_mask |= (u8)(1u << s);
+    }
+    ext_ymm_armed = armed;
 }
 
 static void ymm_cache_evict_vreg(int vreg) {
@@ -407,35 +480,68 @@ static void ymm_cache_drop_xreg(int reg) {
     }
 }
 
+static void ymm_cache_mark_written_src(int reg, int alt_src) {
+    if (reg < 8)
+        return;
+    int s = ymm_cache_find_slot(reg);
+    if (s < 0)
+        return;
+    if (ymm_t2_resident_mask & (1u << s))
+        return;
+    bool want_defer = ymm_cache_allow_defer && !tr_single_step &&
+                      (!ymm_cur_hint || (((ymm_cur_hint->rewrite_mask >> (reg - 8)) & 1u) != 0));
+    if (!want_defer) {
+        ymm_cache_store_slot_src(s, alt_src >= 0 ? alt_src : ymm_pool_vreg[s]);
+    } else {
+        ymm_cache[s].dirty = true;
+        ymm_dirty_run_cnt++;
+    }
+}
+
+static void ymm_cache_mark_written(int reg) {
+    ymm_cache_mark_written_src(reg, -1);
+}
+
 // Acquire a physical NEON register holding ymm_hi[reg] (0..15).
-// For reg < 8 returns v16+reg. For reg >= 8 uses the dynamic pool (4 slots in T1, up to 8 in T2).
-static int ymm_cache_get(int reg, bool load_if_miss, bool will_write, u8 *pin_mask) {
+// For reg < 8 returns v16+reg. For reg >= 8 uses Belady next-use eviction + cold one-shot bypass
+// over {v24,v25,v29,v31,v26,v30} in Tier-1 (up to 8 slots in Tier-2).
+// Callers MUST invoke ymm_cache_mark_written[_src](reg, ...) after writing to a cached reg >= 8.
+static int ymm_cache_get_ex(int reg, bool load_if_miss, bool will_write, bool allow_bypass,
+                            int slot_limit, u8 *pin_mask) {
     int home = ymm_resident(reg);
     if (home >= 0) {
         if (will_write)
             ymm_zero_mask &= (u16)~(1u << reg);
         return home;
     }
-    if (!tr_opt_ymm_cache)
+    if (!tr_opt_ymm_cache || tr_single_step)
         return -1;
     ymm_pool_ensure_init();
-    for (int s = 0; s < ymm_active_slots; s++) {
+    int lim = (tr_t2_mode || slot_limit > ymm_active_slots) ? ymm_active_slots : slot_limit;
+    for (int s = 0; s < lim; s++) {
         if (ymm_cache[s].xreg == (int8_t)reg) {
             ymm_cache[s].age = ++ymm_cache_clk;
             if (will_write) {
                 ymm_zero_mask &= (u16)~(1u << reg);
-                if (!(ymm_t2_resident_mask & (1u << s))) {
-                    ymm_cache[s].dirty = true;
+                if (tr_t2_mode && !(ymm_t2_resident_mask & (1u << s)))
                     ymm_pinned_mask &= (u8)~(1u << s);
-                }
             }
             if (pin_mask)
                 *pin_mask |= (u8)(1u << s);
             return ymm_pool_vreg[s];
         }
     }
+    u16 reg_nu = ymm_cur_hint ? ymm_cur_hint->next_use[reg - 8] : 0u;
+    bool reg_rw = will_write && ymm_cache_allow_defer && ymm_cur_hint &&
+                  (((ymm_cur_hint->rewrite_mask >> (reg - 8)) & 1u) != 0);
+    if (allow_bypass && ymm_cur_hint && reg_nu == 0xFFFFu && !reg_rw) {
+        if (will_write)
+            ymm_zero_mask &= (u16)~(1u << reg);
+        return -1;
+    }
     int pick = -1;
-    for (int s = 0; s < ymm_active_slots; s++) {
+    u16 best_nu = 0;
+    for (int s = 0; s < lim; s++) {
         if (ymm_pinned_mask & (1u << s))
             continue;
         if (pin_mask && (*pin_mask & (1u << s)))
@@ -444,18 +550,31 @@ static int ymm_cache_get(int reg, bool load_if_miss, bool will_write, u8 *pin_ma
             pick = s;
             break;
         }
+        u16 s_nu = ymm_cur_hint ? ymm_cur_hint->next_use[ymm_cache[s].xreg - 8] : 0u;
         if (pick < 0 ||
-            (!ymm_cache[s].dirty && ymm_cache[pick].dirty) ||
-            (ymm_cache[s].dirty == ymm_cache[pick].dirty && ymm_cache[s].age < ymm_cache[pick].age))
+            s_nu > best_nu ||
+            (s_nu == best_nu && !ymm_cache[s].dirty && ymm_cache[pick].dirty) ||
+            (s_nu == best_nu && ymm_cache[s].dirty == ymm_cache[pick].dirty && ymm_cache[s].age < ymm_cache[pick].age)) {
             pick = s;
+            best_nu = s_nu;
+        }
     }
-    if (pick < 0)
+    if (pick < 0) {
+        if (will_write)
+            ymm_zero_mask &= (u16)~(1u << reg);
         return -1;
+    }
+    if (allow_bypass && ymm_cur_hint && ymm_cache[pick].xreg >= 8 &&
+        best_nu != 0xFFFFu && reg_nu >= best_nu && !reg_rw) {
+        if (will_write)
+            ymm_zero_mask &= (u16)~(1u << reg);
+        return -1;
+    }
     int vreg = ymm_pool_vreg[pick];
     if (ymm_cache[pick].xreg >= 8 && ymm_cache[pick].dirty)
-        VSTR128_U12(vreg, CTX, ymm_hi_off(ymm_cache[pick].xreg));
+        ymm_cache_store_slot(pick);
     ymm_cache[pick].xreg = (int8_t)reg;
-    ymm_cache[pick].dirty = will_write;
+    ymm_cache[pick].dirty = false;
     ymm_cache[pick].age = ++ymm_cache_clk;
     if (pin_mask)
         *pin_mask |= (u8)(1u << pick);
@@ -474,21 +593,36 @@ static inline void ymm_zero_hi(int reg) {
     if (__builtin_expect((tr_dead_ymm_hi_mask & (1u << reg)) != 0, 0)) {
         // Subsequent non-faulting instruction(s) inside this PcMap-atomic span overwrite ymm_hi[reg] completely.
         ymm_zero_mask &= (u16)~(1u << reg);
-        if (reg >= 8)
-            ymm_cache_drop_xreg(reg);
+        if (reg >= 8) {
+            int ps = ymm_cache_find_slot(reg);
+            if (ps >= 0 && !(ymm_pinned_mask & (1u << ps)))
+                ymm_cache_drop_xreg(reg);
+        }
         return;
     }
-    if (reg >= 8 && ymm_t2_resident_mask) {
-        for (int s = 0; s < ymm_active_slots; s++) {
-            if ((ymm_t2_resident_mask & (1u << s)) && ymm_cache[s].xreg == (int8_t)reg) {
+    if (reg >= 8) {
+        int ps = ymm_cache_find_slot(reg);
+        if (ps >= 0 && (ymm_pinned_mask & (1u << ps))) {
+            if (ymm_t2_resident_mask & (1u << ps)) {
                 if (!(tr_opt_ymm_cache && (ymm_zero_mask & (1u << reg)))) {
-                    int vreg = ymm_pool_vreg[s];
+                    int vreg = ymm_pool_vreg[ps];
                     VEORQ(vreg, vreg, vreg);
                 }
                 if (tr_opt_ymm_cache)
                     ymm_zero_mask |= (u16)(1u << reg);
                 return;
             }
+            // Tier-1 pinned loop slot: keep pinned, zero vreg, and write through 0 to EngineCtx.ymm_hi.
+            if (!(tr_opt_ymm_cache && (ymm_zero_mask & (1u << reg)))) {
+                int vreg = ymm_pool_vreg[ps];
+                VEORQ(vreg, vreg, vreg);
+                ymm_cache_store_slot(ps);
+            } else if (ymm_cache[ps].dirty) {
+                ymm_cache_store_slot(ps);
+            }
+            if (tr_opt_ymm_cache)
+                ymm_zero_mask |= (u16)(1u << reg);
+            return;
         }
     }
     if (tr_opt_ymm_cache && (ymm_zero_mask & (1u << reg))) {
@@ -518,14 +652,13 @@ static inline void ymm_load_hi(int vtmp, int reg) {
             VMOVQ(vtmp, home);
         return;
     }
-    if (reg >= 8 && ymm_t2_resident_mask) {
-        for (int s = 0; s < ymm_active_slots; s++) {
-            if ((ymm_t2_resident_mask & (1u << s)) && ymm_cache[s].xreg == (int8_t)reg) {
-                int vreg = ymm_pool_vreg[s];
-                if (vtmp != vreg)
-                    VMOVQ(vtmp, vreg);
-                return;
-            }
+    if (reg >= 8) {
+        int ps = ymm_cache_find_slot(reg);
+        if (ps >= 0) {
+            int vreg = ymm_pool_vreg[ps];
+            if (vtmp != vreg)
+                VMOVQ(vtmp, vreg);
+            return;
         }
     }
     if (tr_opt_ymm_cache && (ymm_zero_mask & (1u << reg))) {
@@ -543,14 +676,15 @@ static inline void ymm_store_hi(int vtmp, int reg) {
             VMOVQ(home, vtmp);
         return;
     }
-    if (reg >= 8 && ymm_t2_resident_mask) {
-        for (int s = 0; s < ymm_active_slots; s++) {
-            if ((ymm_t2_resident_mask & (1u << s)) && ymm_cache[s].xreg == (int8_t)reg) {
-                int vreg = ymm_pool_vreg[s];
-                if (vtmp != vreg)
-                    VMOVQ(vreg, vtmp);
-                return;
-            }
+    if (reg >= 8) {
+        int ps = ymm_cache_find_slot(reg);
+        if (ps >= 0 && (ymm_pinned_mask & (1u << ps))) {
+            int vreg = ymm_pool_vreg[ps];
+            if (vtmp != vreg)
+                VMOVQ(vreg, vtmp);
+            if (!(ymm_t2_resident_mask & (1u << ps)))
+                ymm_cache_store_slot_src(ps, vtmp);
+            return;
         }
     }
     ymm_cache_drop_xreg(reg);
@@ -2422,7 +2556,7 @@ void ext_emit_pmovmskb_shrn_zero_test(int src_vec, bool is256, bool known_mask, 
         RR(0x9E660000u, S0, T0);           // fmov x16, d27
     } else {
         u8 pin = 0;
-        hi = tr_opt_ymm_cache ? ymm_cache_get(src_vec, true, false, &pin) : ymm_resident(src_vec);
+        hi = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(src_vec, true, false, true, YMM_T1_SLOTS, &pin) : ymm_resident(src_vec);
         if (hi < 0) {
             ymm_load_hi(T1, src_vec);
             hi = T1;
@@ -2451,28 +2585,81 @@ bool ext_try_emit_pmovmskb_tzcnt(const Insn *prev, const Insn *in0, const Insn *
         return false;
     int rd = -1, src = -1;
     bool is256 = false;
-    if (!ext_is_pmovmskb_insn(in0, &rd, &src, &is256) || is256)
+    if (!ext_is_pmovmskb_insn(in0, &rd, &src, &is256))
         return false;
     if ((in1->op != OP_TZCNT && in1->op != OP_BSF) || !in1->rm_reg || in1->high_rm || in1->high_reg)
         return false;
     if ((in1->sz != 4 && in1->sz != 8) || in1->rm != (u8)rd || in1->reg != (u8)rd)
         return false;
-    bool known_mask = !in0_is_target && ext_prev_is_byte_mask_for(prev, src, false);
-    ext_emit_pmovmskb_shrn_zero_test(src, false, known_mask, NULL);
-    // S0 has 16 4-bit nibbles (0xF per set byte bit 7, 0x0 per clear): ctz(S0) >> 2 == exact LSB index!
-    if (tr_has_isa_cssc) {
-        ctz(1, S1, S0);
-    } else {
-        rbit(1, S1, S0);
-        clz(1, S1, S1);
+    bool known_mask = !in0_is_target && ext_prev_is_byte_mask_for(prev, src, is256);
+    if (!is256) {
+        ext_emit_pmovmskb_shrn_zero_test(src, false, known_mask, NULL);
+        // S0 has 16 4-bit nibbles (0xF per set byte bit 7, 0x0 per clear): ctz(S0) >> 2 == exact LSB index!
+        if (tr_has_isa_cssc) {
+            ctz(1, S1, S0);
+        } else {
+            rbit(1, S1, S0);
+            clz(1, S1, S1);
+        }
+        lsr_imm(1, S1, S1, 2);
+        add_imm(1, 1, 1, XZR, S0, 0); // cmp x16, #0 (live1 == 0)
+        if (in1->op == OP_TZCNT && tr_has_tzcnt) {
+            movimm(S2, in1->sz == 8 ? 64 : 32);
+            csel(in1->sz == 8, rd, S2, S1, 0); // eq -> 32/64, ne -> ctz>>2
+        } else {
+            csel(in1->sz == 8, rd, XZR, S1, 0); // eq -> 0 (matches pmovmskb=0 preserved by bsf)
+        }
+        return true;
     }
-    lsr_imm(1, S1, S1, 2);
-    add_imm(1, 1, 1, XZR, S0, 0); // cmp x16, #0 (live1 == 0)
-    if (in1->op == OP_TZCNT) {
-        movimm(S2, in1->sz == 8 ? 64 : 32);
-        csel(in1->sz == 8, rd, S2, S1, 0); // eq -> 32/64, ne -> ctz>>2
+    // 256-bit VPMOVMSKB + TZCNT/BSF: SHRN low 16B into S0, high 16B into S1 (T0/T1 only, preserves all 6 YMM slots).
+    enum { T0 = 27, T1 = 28 };
+    if (known_mask) {
+        RR(0x0F0C8400u, T0, src);
     } else {
-        csel(in1->sz == 8, rd, XZR, S1, 0); // eq -> 0 (matches pmovmskb=0 preserved by bsf)
+        RR(0x4E20A800u, T0, src);
+        RR(0x0F0C8400u, T0, T0);
+    }
+    RR(0x9E660000u, S0, T0);
+    u8 pin = 0;
+    int hi = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(src, true, false, true, YMM_T1_SLOTS, &pin) : ymm_resident(src);
+    if (hi < 0) {
+        ymm_load_hi(T1, src);
+        hi = T1;
+    }
+    if (known_mask) {
+        RR(0x0F0C8400u, T1, hi);
+    } else {
+        RR(0x4E20A800u, T1, hi);
+        RR(0x0F0C8400u, T1, T1);
+    }
+    RR(0x9E660000u, S1, T1);
+    if (tr_has_isa_cssc) {
+        ctz(1, S2, S0);
+        ctz(1, S3, S1);
+    } else {
+        rbit(1, S2, S0);
+        clz(1, S2, S2);
+        rbit(1, S3, S1);
+        clz(1, S3, S3);
+    }
+    lsr_imm(1, S2, S2, 2);
+    lsr_imm(1, S3, S3, 2);
+    add_imm(1, 0, 0, S3, S3, 16);
+    add_imm(1, 1, 1, XZR, S0, 0);
+    csel(1, S2, S2, S3, 1); // S2 = (S0 != 0) ? lo_idx : hi_idx (32 if both zero)
+    if (in1->op == OP_TZCNT && tr_has_tzcnt) {
+        if (in1->sz == 4) {
+            mov_reg(0, rd, S2);
+        } else {
+            logic_reg(1, 1, 0, S0, S0, S1);
+            add_imm(1, 1, 1, XZR, S0, 0);
+            movimm(S3, 64);
+            csel(1, rd, S2, S3, 1);
+        }
+    } else {
+        logic_reg(1, 1, 0, S0, S0, S1);
+        add_imm(1, 1, 1, XZR, S0, 0);
+        csel(in1->sz == 8, rd, S2, XZR, 1);
     }
     return true;
 }
@@ -3263,17 +3450,74 @@ static void emit_mpsadbw_lane(int vd, int vs1, int vs2, u8 lane_imm) {
     vmov128(vd, acc);
 }
 
-bool ext_insn_keeps_ymm_cache(const Insn *in) {
+static bool ext_lane_is_zero_scratch(ZydisMnemonic m, bool has_imm) {
+    switch (m) {
+        case ZYDIS_MNEMONIC_VADDPS: case ZYDIS_MNEMONIC_VADDPD:
+        case ZYDIS_MNEMONIC_VSUBPS: case ZYDIS_MNEMONIC_VSUBPD:
+        case ZYDIS_MNEMONIC_VMULPS: case ZYDIS_MNEMONIC_VMULPD:
+        case ZYDIS_MNEMONIC_VDIVPS: case ZYDIS_MNEMONIC_VDIVPD:
+        case ZYDIS_MNEMONIC_VSQRTPS: case ZYDIS_MNEMONIC_VSQRTPD:
+        case ZYDIS_MNEMONIC_VANDPS: case ZYDIS_MNEMONIC_VANDPD: case ZYDIS_MNEMONIC_VPAND:
+        case ZYDIS_MNEMONIC_VORPS:  case ZYDIS_MNEMONIC_VORPD:  case ZYDIS_MNEMONIC_VPOR:
+        case ZYDIS_MNEMONIC_VXORPS: case ZYDIS_MNEMONIC_VXORPD: case ZYDIS_MNEMONIC_VPXOR:
+        case ZYDIS_MNEMONIC_VANDNPS: case ZYDIS_MNEMONIC_VANDNPD: case ZYDIS_MNEMONIC_VPANDN:
+        case ZYDIS_MNEMONIC_VPADDB: case ZYDIS_MNEMONIC_VPADDW: case ZYDIS_MNEMONIC_VPADDD: case ZYDIS_MNEMONIC_VPADDQ:
+        case ZYDIS_MNEMONIC_VPSUBB: case ZYDIS_MNEMONIC_VPSUBW: case ZYDIS_MNEMONIC_VPSUBD: case ZYDIS_MNEMONIC_VPSUBQ:
+        case ZYDIS_MNEMONIC_VPADDSB: case ZYDIS_MNEMONIC_VPADDSW:
+        case ZYDIS_MNEMONIC_VPADDUSB: case ZYDIS_MNEMONIC_VPADDUSW:
+        case ZYDIS_MNEMONIC_VPSUBSB: case ZYDIS_MNEMONIC_VPSUBSW:
+        case ZYDIS_MNEMONIC_VPSUBUSB: case ZYDIS_MNEMONIC_VPSUBUSW:
+        case ZYDIS_MNEMONIC_VPAVGB: case ZYDIS_MNEMONIC_VPAVGW:
+        case ZYDIS_MNEMONIC_VPMINSB: case ZYDIS_MNEMONIC_VPMINSW: case ZYDIS_MNEMONIC_VPMINSD:
+        case ZYDIS_MNEMONIC_VPMAXSB: case ZYDIS_MNEMONIC_VPMAXSW: case ZYDIS_MNEMONIC_VPMAXSD:
+        case ZYDIS_MNEMONIC_VPMINUB: case ZYDIS_MNEMONIC_VPMINUW: case ZYDIS_MNEMONIC_VPMINUD:
+        case ZYDIS_MNEMONIC_VPMAXUB: case ZYDIS_MNEMONIC_VPMAXUW: case ZYDIS_MNEMONIC_VPMAXUD:
+        case ZYDIS_MNEMONIC_VPABSB: case ZYDIS_MNEMONIC_VPABSW: case ZYDIS_MNEMONIC_VPABSD:
+        case ZYDIS_MNEMONIC_VPCMPEQB: case ZYDIS_MNEMONIC_VPCMPEQW: case ZYDIS_MNEMONIC_VPCMPEQD: case ZYDIS_MNEMONIC_VPCMPEQQ:
+        case ZYDIS_MNEMONIC_VPCMPGTB: case ZYDIS_MNEMONIC_VPCMPGTW: case ZYDIS_MNEMONIC_VPCMPGTD: case ZYDIS_MNEMONIC_VPCMPGTQ:
+        case ZYDIS_MNEMONIC_VPMULLW: case ZYDIS_MNEMONIC_VPMULLD:
+        case ZYDIS_MNEMONIC_VPUNPCKLBW: case ZYDIS_MNEMONIC_VPUNPCKLWD: case ZYDIS_MNEMONIC_VPUNPCKLDQ: case ZYDIS_MNEMONIC_VPUNPCKLQDQ:
+        case ZYDIS_MNEMONIC_VPUNPCKHBW: case ZYDIS_MNEMONIC_VPUNPCKHWD: case ZYDIS_MNEMONIC_VPUNPCKHDQ: case ZYDIS_MNEMONIC_VPUNPCKHQDQ:
+        case ZYDIS_MNEMONIC_VUNPCKLPS: case ZYDIS_MNEMONIC_VUNPCKLPD:
+        case ZYDIS_MNEMONIC_VUNPCKHPS: case ZYDIS_MNEMONIC_VUNPCKHPD:
+        case ZYDIS_MNEMONIC_VHADDPS: case ZYDIS_MNEMONIC_VHADDPD:
+        case ZYDIS_MNEMONIC_VPHADDW: case ZYDIS_MNEMONIC_VPHADDD:
+        case ZYDIS_MNEMONIC_VROUNDPS: case ZYDIS_MNEMONIC_VROUNDPD:
+        case ZYDIS_MNEMONIC_VMOVSLDUP: case ZYDIS_MNEMONIC_VMOVSHDUP: case ZYDIS_MNEMONIC_VMOVDDUP:
+        case ZYDIS_MNEMONIC_VAESIMC:
+            return true;
+        case ZYDIS_MNEMONIC_VMINPS: case ZYDIS_MNEMONIC_VMINPD:
+        case ZYDIS_MNEMONIC_VMAXPS: case ZYDIS_MNEMONIC_VMAXPD:
+            return tr_fpcr_merges_scalar;
+        case ZYDIS_MNEMONIC_VPSLLW: case ZYDIS_MNEMONIC_VPSLLD: case ZYDIS_MNEMONIC_VPSLLQ:
+        case ZYDIS_MNEMONIC_VPSRLW: case ZYDIS_MNEMONIC_VPSRLD: case ZYDIS_MNEMONIC_VPSRLQ:
+        case ZYDIS_MNEMONIC_VPSRAW: case ZYDIS_MNEMONIC_VPSRAD:
+            return has_imm;
+        default:
+            return false;
+    }
+}
+
+// How many Tier-1 YMM8..15 cache slots (0..6, in pool order {v24,v25,v29,v31,v26,v30}) are
+// guaranteed untouched by `in`. Returns 6 (T0/T1 only), 5 (uses V_MEM=v30), 4 (uses V_S2=v26 & V_MEM=v30),
+// or 0 (may clobber v24/v25/v29/v31 or calls monitor SVC -> flush & drop).
+int ext_insn_ymm_slot_limit(const Insn *in) {
     if (in->op != OP_EXT)
-        return false;
+        return 0;
     const ExtDecoded *ex = &in->ext;
     ZydisMnemonic mnem = (ZydisMnemonic)ex->mnem;
     int fma_ord = 0, fma_kind = 0;
     bool fma_sc = false, fma_dbl = false;
-    if (is_fma_mnemonic(mnem, &fma_ord, &fma_kind, &fma_sc, &fma_dbl))
-        return true;
-    if (vnni_kind(mnem))
-        return true;
+    if (is_fma_mnemonic(mnem, &fma_ord, &fma_kind, &fma_sc, &fma_dbl)) {
+        if (!in->memop)
+            return YMM_T1_SLOTS;
+        return (!fma_sc && ex->op_bytes[0] == 32) ? 4 : 5;
+    }
+    if (vnni_kind(mnem)) {
+        if (!in->memop)
+            return YMM_T1_SLOTS;
+        return ex->op_bytes[0] == 32 ? 4 : 5;
+    }
     if (is_lanewise_vex(mnem)) {
         bool has_imm = false;
         for (u8 i = 0; i < ex->op_cnt; i++)
@@ -3284,7 +3528,19 @@ bool ext_insn_keeps_ymm_cache(const Insn *in) {
                        (tr_precise_flags && (mnem == ZYDIS_MNEMONIC_VADDSUBPS || mnem == ZYDIS_MNEMONIC_VADDSUBPD)) ||
                        (mnem == ZYDIS_MNEMONIC_VPERMILPS && !has_imm) ||
                        mnem == ZYDIS_MNEMONIC_VAESKEYGENASSIST;
-        return !uses_t2;
+        if (uses_t2)
+            return 0;
+        if (!in->memop)
+            return YMM_T1_SLOTS;
+        if (ex->op_bytes[0] != 32)
+            return 5;
+        if (ext_lane_is_zero_scratch(mnem, has_imm))
+            return YMM_T1_SLOTS;
+        bool cnt_is_128 = (mnem == ZYDIS_MNEMONIC_VPSLLW || mnem == ZYDIS_MNEMONIC_VPSLLD ||
+                           mnem == ZYDIS_MNEMONIC_VPSLLQ || mnem == ZYDIS_MNEMONIC_VPSRLW ||
+                           mnem == ZYDIS_MNEMONIC_VPSRLD || mnem == ZYDIS_MNEMONIC_VPSRLQ ||
+                           mnem == ZYDIS_MNEMONIC_VPSRAW || mnem == ZYDIS_MNEMONIC_VPSRAD) && !has_imm;
+        return cnt_is_128 ? 5 : 4;
     }
     switch (mnem) {
         case ZYDIS_MNEMONIC_ANDN: case ZYDIS_MNEMONIC_BEXTR: case ZYDIS_MNEMONIC_BLSI:
@@ -3303,6 +3559,19 @@ bool ext_insn_keeps_ymm_cache(const Insn *in) {
         case ZYDIS_MNEMONIC_VMOVLPS: case ZYDIS_MNEMONIC_VMOVLPD:
         case ZYDIS_MNEMONIC_VMOVHPS: case ZYDIS_MNEMONIC_VMOVHPD:
         case ZYDIS_MNEMONIC_VMOVLHPS: case ZYDIS_MNEMONIC_VMOVHLPS:
+        case ZYDIS_MNEMONIC_VBROADCASTF128: case ZYDIS_MNEMONIC_VBROADCASTI128:
+        case ZYDIS_MNEMONIC_VBROADCASTSS: case ZYDIS_MNEMONIC_VBROADCASTSD:
+        case ZYDIS_MNEMONIC_VPBROADCASTB: case ZYDIS_MNEMONIC_VPBROADCASTW:
+        case ZYDIS_MNEMONIC_VPBROADCASTD: case ZYDIS_MNEMONIC_VPBROADCASTQ:
+        case ZYDIS_MNEMONIC_VEXTRACTF128: case ZYDIS_MNEMONIC_VEXTRACTI128:
+        case ZYDIS_MNEMONIC_VPMOVMSKB: case ZYDIS_MNEMONIC_VMOVMSKPS: case ZYDIS_MNEMONIC_VMOVMSKPD:
+        case ZYDIS_MNEMONIC_VPEXTRB: case ZYDIS_MNEMONIC_VPEXTRW:
+        case ZYDIS_MNEMONIC_VPEXTRD: case ZYDIS_MNEMONIC_VPEXTRQ:
+        case ZYDIS_MNEMONIC_VPINSRB: case ZYDIS_MNEMONIC_VPINSRW:
+        case ZYDIS_MNEMONIC_VPINSRD: case ZYDIS_MNEMONIC_VPINSRQ:
+        case ZYDIS_MNEMONIC_VEXTRACTPS:
+        case ZYDIS_MNEMONIC_VCVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SD:
+            return YMM_T1_SLOTS;
         case ZYDIS_MNEMONIC_VADDSS: case ZYDIS_MNEMONIC_VADDSD:
         case ZYDIS_MNEMONIC_VSUBSS: case ZYDIS_MNEMONIC_VSUBSD:
         case ZYDIS_MNEMONIC_VMULSS: case ZYDIS_MNEMONIC_VMULSD:
@@ -3311,39 +3580,113 @@ bool ext_insn_keeps_ymm_cache(const Insn *in) {
         case ZYDIS_MNEMONIC_VMAXSS: case ZYDIS_MNEMONIC_VMAXSD:
         case ZYDIS_MNEMONIC_VSQRTSS: case ZYDIS_MNEMONIC_VSQRTSD:
         case ZYDIS_MNEMONIC_VRSQRTSS: case ZYDIS_MNEMONIC_VRCPSS:
-        case ZYDIS_MNEMONIC_VCVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SD:
         case ZYDIS_MNEMONIC_VCVTSS2SI: case ZYDIS_MNEMONIC_VCVTTSS2SI:
         case ZYDIS_MNEMONIC_VCVTSD2SI: case ZYDIS_MNEMONIC_VCVTTSD2SI:
         case ZYDIS_MNEMONIC_VCVTSS2SD: case ZYDIS_MNEMONIC_VCVTSD2SS:
         case ZYDIS_MNEMONIC_VUCOMISS: case ZYDIS_MNEMONIC_VUCOMISD:
         case ZYDIS_MNEMONIC_VCOMISS: case ZYDIS_MNEMONIC_VCOMISD:
+        case ZYDIS_MNEMONIC_VINSERTF128: case ZYDIS_MNEMONIC_VINSERTI128:
+        case ZYDIS_MNEMONIC_VINSERTPS:
+        case ZYDIS_MNEMONIC_VROUNDSS: case ZYDIS_MNEMONIC_VROUNDSD:
+        case ZYDIS_MNEMONIC_VPMOVSXBW: case ZYDIS_MNEMONIC_VPMOVSXBD: case ZYDIS_MNEMONIC_VPMOVSXBQ:
+        case ZYDIS_MNEMONIC_VPMOVSXWD: case ZYDIS_MNEMONIC_VPMOVSXWQ: case ZYDIS_MNEMONIC_VPMOVSXDQ:
+        case ZYDIS_MNEMONIC_VPMOVZXBW: case ZYDIS_MNEMONIC_VPMOVZXBD: case ZYDIS_MNEMONIC_VPMOVZXBQ:
+        case ZYDIS_MNEMONIC_VPMOVZXWD: case ZYDIS_MNEMONIC_VPMOVZXWQ: case ZYDIS_MNEMONIC_VPMOVZXDQ:
+            return in->memop ? 5 : YMM_T1_SLOTS;
+        case ZYDIS_MNEMONIC_VPBLENDD:
+        case ZYDIS_MNEMONIC_VPERMQ: case ZYDIS_MNEMONIC_VPERMPD:
+        case ZYDIS_MNEMONIC_VCVTDQ2PS: case ZYDIS_MNEMONIC_VCVTPS2DQ: case ZYDIS_MNEMONIC_VCVTTPS2DQ:
+            if (!in->memop)
+                return YMM_T1_SLOTS;
+            return ex->op_bytes[0] == 32 ? 4 : 5;
+        case ZYDIS_MNEMONIC_VPERM2F128: case ZYDIS_MNEMONIC_VPERM2I128:
+        case ZYDIS_MNEMONIC_VCMPSS: case ZYDIS_MNEMONIC_VCMPSD:
+        case ZYDIS_MNEMONIC_VPTEST:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+bool ext_insn_is_cache_safe_nonfaulting(const Insn *in) {
+    if (in->op != OP_EXT || in->memop || !tr_avx_cap || !tr_avx_active)
+        return false;
+    return ext_insn_ymm_slot_limit(in) == YMM_T1_SLOTS;
+}
+
+int ext_insn_peel_dyn_need(const Insn *in, u8 pin_bits) {
+    if (in->op != OP_EXT)
+        return 0;
+    const ExtDecoded *ex = &in->ext;
+    ZydisMnemonic mnem = (ZydisMnemonic)ex->mnem;
+    u16 rd16 = 0, wr16 = 0;
+    ext_insn_ymm_rw(in, &rd16, &wr16);
+    u8 unp_rd = (u8)((rd16 >> 8) & ~pin_bits);
+    u8 unp_wr = (u8)((wr16 >> 8) & ~pin_bits);
+    u8 unp_all = (u8)(unp_rd | unp_wr);
+    if (!unp_all)
+        return 0;
+    int fma_ord = 0, fma_kind = 0;
+    bool fma_sc = false, fma_dbl = false;
+    if (is_fma_mnemonic(mnem, &fma_ord, &fma_kind, &fma_sc, &fma_dbl)) {
+        if (fma_sc || ex->op_bytes[0] != 32)
+            return 0;
+        if (!in->memop && fma_kind < 4) {
+            int d = ex->op_reg[0], n = ex->op_reg[1], s = ex->op_reg[2];
+            u8 d_bit = d >= 8 ? (u8)(1u << (d - 8)) : 0u;
+            if (d_bit && unp_all == d_bit && n != d && s != d)
+                return 0; // fast T0/T1 bypass for destination d
+        }
+        return __builtin_popcount((unsigned)unp_all);
+    }
+    if (vnni_kind(mnem))
+        return ex->op_bytes[0] == 32 ? __builtin_popcount((unsigned)unp_all) : 0;
+    if (is_lanewise_vex(mnem)) {
+        if (ex->op_bytes[0] != 32)
+            return 0;
+        bool has_imm = false;
+        for (u8 i = 0; i < ex->op_cnt; i++)
+            if (ex->op_type[i] == EXT_OP_IMM)
+                has_imm = true;
+        if (ext_lane_is_zero_scratch(mnem, has_imm))
+            return 0; // bypasses cleanly via T0/T1
+        return __builtin_popcount((unsigned)unp_all);
+    }
+    switch (mnem) {
+        case ZYDIS_MNEMONIC_VMOVAPS: case ZYDIS_MNEMONIC_VMOVAPD:
+        case ZYDIS_MNEMONIC_VMOVUPS: case ZYDIS_MNEMONIC_VMOVUPD:
+        case ZYDIS_MNEMONIC_VMOVDQA: case ZYDIS_MNEMONIC_VMOVDQU:
+        case ZYDIS_MNEMONIC_VMOVNTDQ: case ZYDIS_MNEMONIC_VMOVNTDQA:
+        case ZYDIS_MNEMONIC_VMOVNTPS: case ZYDIS_MNEMONIC_VMOVNTPD:
+        case ZYDIS_MNEMONIC_VLDDQU:
         case ZYDIS_MNEMONIC_VBROADCASTF128: case ZYDIS_MNEMONIC_VBROADCASTI128:
         case ZYDIS_MNEMONIC_VBROADCASTSS: case ZYDIS_MNEMONIC_VBROADCASTSD:
         case ZYDIS_MNEMONIC_VPBROADCASTB: case ZYDIS_MNEMONIC_VPBROADCASTW:
         case ZYDIS_MNEMONIC_VPBROADCASTD: case ZYDIS_MNEMONIC_VPBROADCASTQ:
-        case ZYDIS_MNEMONIC_VPBLENDD:
         case ZYDIS_MNEMONIC_VINSERTF128: case ZYDIS_MNEMONIC_VINSERTI128:
         case ZYDIS_MNEMONIC_VEXTRACTF128: case ZYDIS_MNEMONIC_VEXTRACTI128:
-        case ZYDIS_MNEMONIC_VPERM2F128: case ZYDIS_MNEMONIC_VPERM2I128:
-        case ZYDIS_MNEMONIC_VPERMQ: case ZYDIS_MNEMONIC_VPERMPD:
-        case ZYDIS_MNEMONIC_VPEXTRB: case ZYDIS_MNEMONIC_VPEXTRW:
-        case ZYDIS_MNEMONIC_VPEXTRD: case ZYDIS_MNEMONIC_VPEXTRQ:
-        case ZYDIS_MNEMONIC_VPINSRB: case ZYDIS_MNEMONIC_VPINSRW:
-        case ZYDIS_MNEMONIC_VPINSRD: case ZYDIS_MNEMONIC_VPINSRQ:
-        case ZYDIS_MNEMONIC_VINSERTPS: case ZYDIS_MNEMONIC_VEXTRACTPS:
-        case ZYDIS_MNEMONIC_VROUNDSS: case ZYDIS_MNEMONIC_VROUNDSD:
-        case ZYDIS_MNEMONIC_VCMPSS: case ZYDIS_MNEMONIC_VCMPSD:
         case ZYDIS_MNEMONIC_VPMOVSXBW: case ZYDIS_MNEMONIC_VPMOVSXBD: case ZYDIS_MNEMONIC_VPMOVSXBQ:
         case ZYDIS_MNEMONIC_VPMOVSXWD: case ZYDIS_MNEMONIC_VPMOVSXWQ: case ZYDIS_MNEMONIC_VPMOVSXDQ:
         case ZYDIS_MNEMONIC_VPMOVZXBW: case ZYDIS_MNEMONIC_VPMOVZXBD: case ZYDIS_MNEMONIC_VPMOVZXBQ:
         case ZYDIS_MNEMONIC_VPMOVZXWD: case ZYDIS_MNEMONIC_VPMOVZXWQ: case ZYDIS_MNEMONIC_VPMOVZXDQ:
         case ZYDIS_MNEMONIC_VPMOVMSKB: case ZYDIS_MNEMONIC_VMOVMSKPS: case ZYDIS_MNEMONIC_VMOVMSKPD:
-        case ZYDIS_MNEMONIC_VPTEST:
         case ZYDIS_MNEMONIC_VCVTDQ2PS: case ZYDIS_MNEMONIC_VCVTPS2DQ: case ZYDIS_MNEMONIC_VCVTTPS2DQ:
-            return true;
+        case ZYDIS_MNEMONIC_VMOVD: case ZYDIS_MNEMONIC_VMOVQ:
+            return 0;
+        case ZYDIS_MNEMONIC_VPBLENDD:
+            return ex->op_bytes[0] == 32 ? __builtin_popcount((unsigned)unp_all) : 0;
+        case ZYDIS_MNEMONIC_VPERMQ: case ZYDIS_MNEMONIC_VPERMPD:
+            return (!in->memop && unp_rd) ? 1 : 0;
+        case ZYDIS_MNEMONIC_VPERM2F128: case ZYDIS_MNEMONIC_VPERM2I128:
+        case ZYDIS_MNEMONIC_VPTEST:
+            return __builtin_popcount((unsigned)unp_all);
         default:
-            return false;
+            return 0;
     }
+}
+
+bool ext_insn_keeps_ymm_cache(const Insn *in) {
+    return ext_insn_ymm_slot_limit(in) >= 4;
 }
 
 bool ext_insn_v26_free(const Insn *in) {
@@ -3357,8 +3700,15 @@ bool ext_insn_v26_free(const Insn *in) {
         return !in->memop || ex->op_bytes[0] != 32;
     if (vnni_kind(mnem))
         return !in->memop || ex->op_bytes[0] != 32;
-    if (is_lanewise_vex(mnem))
-        return !in->memop || ex->op_bytes[0] != 32;
+    if (is_lanewise_vex(mnem)) {
+        if (!in->memop || ex->op_bytes[0] != 32)
+            return true;
+        bool has_imm = false;
+        for (u8 i = 0; i < ex->op_cnt; i++)
+            if (ex->op_type[i] == EXT_OP_IMM)
+                has_imm = true;
+        return ext_lane_is_zero_scratch(mnem, has_imm);
+    }
     switch (mnem) {
         case ZYDIS_MNEMONIC_ANDN: case ZYDIS_MNEMONIC_BEXTR: case ZYDIS_MNEMONIC_BLSI:
         case ZYDIS_MNEMONIC_BLSMSK: case ZYDIS_MNEMONIC_BLSR: case ZYDIS_MNEMONIC_BZHI:
@@ -3446,6 +3796,15 @@ void ext_insn_ymm_rw(const Insn *in, u16 *out_read_256, u16 *out_write_any) {
     if (mnem == ZYDIS_MNEMONIC_VZEROUPPER || mnem == ZYDIS_MNEMONIC_VZEROALL) {
         *out_read_256 = 0;
         *out_write_any = 0xFFFFu;
+        return;
+    }
+    // Zeroing idiom (vpxor/vxorps/vxorpd d, r, r): overwrites full YMM[d] without reading r!
+    if ((mnem == ZYDIS_MNEMONIC_VPXOR || mnem == ZYDIS_MNEMONIC_VXORPS || mnem == ZYDIS_MNEMONIC_VXORPD) &&
+        ex->op_cnt == 3 && ex->op_type[0] == EXT_OP_VEC &&
+        ex->op_type[1] == EXT_OP_VEC && ex->op_type[2] == EXT_OP_VEC &&
+        ex->op_reg[1] == ex->op_reg[2]) {
+        *out_read_256 = 0;
+        *out_write_any = (u16)(1u << ex->op_reg[0]);
         return;
     }
     bool is_pcmp_mask = (mnem == ZYDIS_MNEMONIC_PCMPISTRM || mnem == ZYDIS_MNEMONIC_VPCMPISTRM ||
@@ -3717,12 +4076,20 @@ static bool ext_insn_requires_avx(const Insn *in) {
     return false;
 }
 
+bool ext_insn_is_vex_avx(const Insn *in) {
+    return in->op == OP_EXT && ext_insn_requires_avx(in);
+}
+
 static bool ext_insn_writes_256(const Insn *in) {
     const ExtDecoded *ex = &in->ext;
     ZydisMnemonic mnem = (ZydisMnemonic)ex->mnem;
     if (mnem == ZYDIS_MNEMONIC_VPTEST)
         return false;
     return ex->op_cnt >= 1 && ex->op_type[0] == EXT_OP_VEC && ex->op_bytes[0] == 32;
+}
+
+bool ext_insn_writes_256_public(const Insn *in) {
+    return in->op == OP_EXT && ext_insn_writes_256(in);
 }
 
 void emit_ext(const Insn *in, int live) {
@@ -3762,6 +4129,11 @@ void emit_ext(const Insn *in, int live) {
         else
             tr_sha1_k_func = -1;
     }
+    int slot_limit = ext_insn_ymm_slot_limit(in);
+    if (slot_limit == 0)
+        ext_ymm_cache_flush_and_drop();
+    else if (!tr_t2_mode && slot_limit < ymm_active_slots)
+        ext_ymm_cache_evict_above(slot_limit);
 
     int fma_ord = 0, fma_kind = 0;
     bool fma_sc = false, fma_dbl = false;
@@ -3783,23 +4155,54 @@ void emit_ext(const Insn *in, int live) {
             ymm_zero_hi(d);
             return;
         }
-        if (tr_opt_ymm_cache) {
+        if (tr_opt_ymm_cache && !tr_single_step) {
             u8 pin = 0;
             int s_lo = V_MEM, s_hi_r = V_S2;
-            if (ex->op_type[2] == EXT_OP_VEC) {
-                int sr = ex->op_reg[2];
-                s_lo = sr;
-                s_hi_r = ymm_cache_get(sr, true, false, &pin);
-            } else {
+            bool s_is_vec = (ex->op_type[2] == EXT_OP_VEC);
+            int sr = s_is_vec ? ex->op_reg[2] : -1;
+            if (!s_is_vec)
                 ext_load256_pair(in, V_MEM, V_S2);
+            bool allow_d_bypass = (!in->memop && fma_kind < 4 && n != d && (!s_is_vec || sr != d));
+            int d_hi_r = ymm_cache_get_ex(d, true, true, allow_d_bypass, slot_limit, &pin);
+            int n_hi_r = (n == d) ? d_hi_r : ymm_cache_get_ex(n, true, false, false, slot_limit, &pin);
+            if (s_is_vec) {
+                s_lo = sr;
+                s_hi_r = (sr == d) ? d_hi_r : (sr == n) ? n_hi_r
+                                                        : ymm_cache_get_ex(sr, true, false, false, slot_limit, &pin);
             }
-            int n_hi_r = ymm_cache_get(n, true, false, &pin);
-            int d_hi_r = ymm_cache_get(d, true, true, &pin);
-            emit_fma128(d, d, n, s_lo, fma_ord, fma_kind, false, fma_dbl);
-            emit_fma128(d_hi_r, d_hi_r, n_hi_r, s_hi_r, fma_ord, fma_kind, false, fma_dbl);
-            if (d >= 8)
-                ymm_dirty_run_cnt++;
-            return;
+            if (d_hi_r >= 0 && n_hi_r >= 0 && s_hi_r >= 0) {
+                emit_fma128(d, d, n, s_lo, fma_ord, fma_kind, false, fma_dbl);
+                emit_fma128(d_hi_r, d_hi_r, n_hi_r, s_hi_r, fma_ord, fma_kind, false, fma_dbl);
+                ymm_cache_mark_written(d);
+                return;
+            }
+            if (d_hi_r < 0 && n_hi_r >= 0 && s_hi_r >= 0 && allow_d_bypass) {
+                emit_fma128(d, d, n, s_lo, fma_ord, fma_kind, false, fma_dbl);
+                if (fma_ord == 231 && (fma_kind == 0 || fma_kind == 2)) {
+                    ymm_load_hi(27, d);
+                    emit_fma128(27, 27, n_hi_r, s_hi_r, 231, fma_kind, false, fma_dbl);
+                    ymm_store_hi(27, d);
+                } else {
+                    ymm_load_hi(28, d);
+                    emit_fma128(27, 28, n_hi_r, s_hi_r, fma_ord, fma_kind, false, fma_dbl);
+                    ymm_store_hi(27, d);
+                }
+                return;
+            }
+            if (d_hi_r < 0)
+                d_hi_r = ymm_cache_get_ex(d, true, true, false, slot_limit, &pin);
+            if (n_hi_r < 0)
+                n_hi_r = (n == d) ? d_hi_r : ymm_cache_get_ex(n, true, false, false, slot_limit, &pin);
+            if (s_is_vec && s_hi_r < 0)
+                s_hi_r = (sr == d) ? d_hi_r : (sr == n) ? n_hi_r
+                                                        : ymm_cache_get_ex(sr, true, false, false, slot_limit, &pin);
+            if (d_hi_r >= 0 && n_hi_r >= 0 && s_hi_r >= 0) {
+                emit_fma128(d, d, n, s_lo, fma_ord, fma_kind, false, fma_dbl);
+                emit_fma128(d_hi_r, d_hi_r, n_hi_r, s_hi_r, fma_ord, fma_kind, false, fma_dbl);
+                ymm_cache_mark_written(d);
+                return;
+            }
+            ext_ymm_cache_flush_and_drop();
         }
         int s_lo = V_MEM, s_hi_r = V_S2;
         if (ex->op_type[2] == EXT_OP_VEC) {
@@ -3845,23 +4248,24 @@ void emit_ext(const Insn *in, int live) {
             ymm_zero_hi(d);
             return;
         }
-        if (tr_opt_ymm_cache) {
+        if (tr_opt_ymm_cache && !tr_single_step) {
             u8 pin = 0;
             int s_lo = V_MEM, s_hi_r = V_S2;
-            if (ex->op_type[2] == EXT_OP_VEC) {
-                int sr = ex->op_reg[2];
-                s_lo = sr;
-                s_hi_r = ymm_cache_get(sr, true, false, &pin);
-            } else {
+            bool s_is_vec = (ex->op_type[2] == EXT_OP_VEC);
+            int sr = s_is_vec ? ex->op_reg[2] : -1;
+            if (!s_is_vec)
                 ext_load256_pair(in, V_MEM, V_S2);
+            int d_hi_r = ymm_cache_get_ex(d, true, true, false, slot_limit, &pin);
+            int n_hi_r = (n == d) ? d_hi_r : ymm_cache_get_ex(n, true, false, false, slot_limit, &pin);
+            if (s_is_vec) {
+                s_lo = sr;
+                s_hi_r = (sr == d) ? d_hi_r : (sr == n) ? n_hi_r
+                                                        : ymm_cache_get_ex(sr, true, false, false, slot_limit, &pin);
             }
-            int n_hi_r = ymm_cache_get(n, true, false, &pin);
-            int d_hi_r = ymm_cache_get(d, true, true, &pin);
             if (s_hi_r >= 0 && n_hi_r >= 0 && d_hi_r >= 0) {
                 emit_vnni128(vk, d, n, s_lo);
                 emit_vnni128(vk, d_hi_r, n_hi_r, s_hi_r);
-                if (d >= 8)
-                    ymm_dirty_run_cnt++;
+                ymm_cache_mark_written(d);
                 return;
             }
             ext_ymm_cache_flush_and_drop();
@@ -3933,11 +4337,11 @@ void emit_ext(const Insn *in, int live) {
                 has_imm = true;
             }
         }
-        if (mnem == ZYDIS_MNEMONIC_VPBLENDVB ||
-            mnem == ZYDIS_MNEMONIC_VBLENDVPS ||
-            mnem == ZYDIS_MNEMONIC_VBLENDVPD) {
+        bool has_c = (mnem == ZYDIS_MNEMONIC_VPBLENDVB ||
+                      mnem == ZYDIS_MNEMONIC_VBLENDVPS ||
+                      mnem == ZYDIS_MNEMONIC_VBLENDVPD);
+        if (has_c)
             c_reg = ex->op_reg[3];
-        }
         bool cnt_is_128 = (mnem == ZYDIS_MNEMONIC_VPSLLW || mnem == ZYDIS_MNEMONIC_VPSLLD ||
                            mnem == ZYDIS_MNEMONIC_VPSLLQ || mnem == ZYDIS_MNEMONIC_VPSRLW ||
                            mnem == ZYDIS_MNEMONIC_VPSRLD || mnem == ZYDIS_MNEMONIC_VPSRLQ ||
@@ -3973,46 +4377,110 @@ void emit_ext(const Insn *in, int live) {
         int hi_imm = (mnem == ZYDIS_MNEMONIC_VBLENDPS) ? (imm >> 4) :
                      (mnem == ZYDIS_MNEMONIC_VBLENDPD || mnem == ZYDIS_MNEMONIC_VSHUFPD ||
                       mnem == ZYDIS_MNEMONIC_VPERMILPD) ? (imm >> 2) : imm;
-        if (tr_opt_ymm_cache) {
-            u8 pin = uses_t2 ? (u8)(1u << 2) : 0; // slot 2 is v29 (T2)
+        bool zscr = ext_lane_is_zero_scratch(mnem, has_imm);
+        if (zscr && in->memop) {
+            // Zero-scratch 256-bit memop: load into (T0=27, T1=28), execute low half first (freeing T0=27)
+            // so ALL 6 Tier-1 slots {v24,v25,v29,v31,v26,v30} stay preserved with zero slot eviction!
+            ext_load256_pair(in, 27, 28);
+            emit_lane128_op(mnem, d, two_vec ? 27 : n, two_vec ? 0 : 27, 0, imm, has_imm);
+            u8 pin = 0;
+            int n_hi = 28, s_hi = 0;
+            if (!two_vec) {
+                n_hi = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(n, true, false, true, slot_limit, &pin) : ymm_resident(n);
+                if (n_hi < 0) {
+                    ymm_load_hi(27, n);
+                    n_hi = 27;
+                }
+                s_hi = 28;
+            }
+            int d_hi = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, false, true, true, slot_limit, &pin) : ymm_resident(d);
+            int out_h = d_hi >= 0 ? d_hi : 27;
+            emit_lane128_op(mnem, out_h, n_hi, s_hi, 0, hi_imm, has_imm);
+            if (d_hi >= 0) {
+                if (d >= 8)
+                    ymm_cache_mark_written(d);
+                else
+                    ymm_zero_mask &= (u16)~(1u << d);
+            } else {
+                ymm_store_hi(out_h, d);
+            }
+            return;
+        }
+        if (zscr && !in->memop && tr_opt_ymm_cache && !tr_single_step) {
+            // Zero-scratch 256-bit reg-reg: cold operands bypass cleanly via T0=27 / T1=28.
+            u8 pin = 0;
+            int n_hi = ymm_cache_get_ex(n, true, false, true, slot_limit, &pin);
+            if (n_hi < 0) {
+                ymm_load_hi(27, n);
+                n_hi = 27;
+            }
+            int s_lo = 0, s_hi = 0;
+            if (!two_vec) {
+                int sr = ex->op_reg[s_idx];
+                s_lo = sr;
+                s_hi = (sr == n) ? n_hi : ymm_cache_get_ex(sr, true, false, true, slot_limit, &pin);
+                if (s_hi < 0) {
+                    ymm_load_hi(28, sr);
+                    s_hi = 28;
+                }
+            }
+            int d_hi = ymm_cache_get_ex(d, false, true, true, slot_limit, &pin);
+            int out_h = d_hi >= 0 ? d_hi : 27;
+            emit_lane128_op(mnem, out_h, n_hi, s_hi, 0, hi_imm, has_imm);
+            emit_lane128_op(mnem, d, n, s_lo, 0, imm, has_imm);
+            if (d_hi >= 0) {
+                if (d >= 8)
+                    ymm_cache_mark_written(d);
+                else
+                    ymm_zero_mask &= (u16)~(1u << d);
+            } else {
+                ymm_store_hi(out_h, d);
+            }
+            return;
+        }
+        if (tr_opt_ymm_cache && !tr_single_step && slot_limit > 0) {
+            u8 pin = 0;
             int n_lo = n, n_hi = V_S2, s_lo = 0, s_hi = V_S2, c_lo = c_reg, c_hi = c_reg;
             if (two_vec) {
                 if (ex->op_type[1] == EXT_OP_VEC) {
                     int nr = ex->op_reg[1];
                     n_lo = nr;
-                    n_hi = ymm_cache_get(nr, true, false, &pin);
+                    n_hi = ymm_cache_get_ex(nr, true, false, false, slot_limit, &pin);
                 } else {
                     ext_load256_pair(in, V_MEM, V_S2);
                     n_lo = V_MEM;
                     n_hi = V_S2;
                 }
             } else if (cnt_is_128) {
-                n_hi = ymm_cache_get(n, true, false, &pin);
                 s_lo = ext_vec_src128(in, s_idx, V_MEM);
                 s_hi = s_lo;
+                n_hi = ymm_cache_get_ex(n, true, false, false, slot_limit, &pin);
             } else {
-                n_hi = ymm_cache_get(n, true, false, &pin);
-                if (ex->op_type[s_idx] == EXT_OP_VEC) {
-                    int sr = ex->op_reg[s_idx];
-                    s_lo = sr;
-                    s_hi = ymm_cache_get(sr, true, false, &pin);
-                } else {
+                if (ex->op_type[s_idx] != EXT_OP_VEC) {
                     ext_load256_pair(in, V_MEM, V_S2);
                     s_lo = V_MEM;
                     s_hi = V_S2;
                 }
+                n_hi = ymm_cache_get_ex(n, true, false, false, slot_limit, &pin);
+                if (ex->op_type[s_idx] == EXT_OP_VEC) {
+                    int sr = ex->op_reg[s_idx];
+                    s_lo = sr;
+                    s_hi = (sr == n) ? n_hi : ymm_cache_get_ex(sr, true, false, false, slot_limit, &pin);
+                }
             }
-            if (mnem == ZYDIS_MNEMONIC_VPBLENDVB ||
-                mnem == ZYDIS_MNEMONIC_VBLENDVPS ||
-                mnem == ZYDIS_MNEMONIC_VBLENDVPD) {
-                c_hi = ymm_cache_get(c_reg, true, false, &pin);
+            if (has_c) {
+                if (c_reg == n && (!two_vec || ex->op_type[1] == EXT_OP_VEC))
+                    c_hi = n_hi;
+                else if (!two_vec && !cnt_is_128 && ex->op_type[s_idx] == EXT_OP_VEC && c_reg == ex->op_reg[s_idx])
+                    c_hi = s_hi;
+                else
+                    c_hi = ymm_cache_get_ex(c_reg, true, false, false, slot_limit, &pin);
             }
-            int d_hi = ymm_cache_get(d, false, true, &pin);
-            if (d_hi >= 0) {
+            int d_hi = ymm_cache_get_ex(d, false, true, false, slot_limit, &pin);
+            if (n_hi >= 0 && (two_vec || cnt_is_128 || s_hi >= 0) && (!has_c || c_hi >= 0) && d_hi >= 0) {
                 emit_lane128_op(mnem, d_hi, n_hi, s_hi, c_hi, hi_imm, has_imm);
                 emit_lane128_op(mnem, d, n_lo, s_lo, c_lo, imm, has_imm);
-                if (d >= 8)
-                    ymm_dirty_run_cnt++;
+                ymm_cache_mark_written(d);
                 return;
             }
             ext_ymm_cache_flush_and_drop();
@@ -4052,9 +4520,7 @@ void emit_ext(const Insn *in, int live) {
             }
         }
         // Compute high 128-bit half first so if d == s_lo (e.g. cnt_is_128), s_lo is not clobbered before high half uses it.
-        if (mnem == ZYDIS_MNEMONIC_VPBLENDVB ||
-            mnem == ZYDIS_MNEMONIC_VBLENDVPS ||
-            mnem == ZYDIS_MNEMONIC_VBLENDVPD) {
+        if (has_c) {
             int ch = ymm_resident(c_reg);
             if (ch >= 0) c_hi = ch;
             else { ymm_load_hi(V_S1, c_reg); c_hi = V_S1; }
@@ -4070,69 +4536,6 @@ void emit_ext(const Insn *in, int live) {
         else
             ymm_zero_mask &= (u16)~(1u << d);
         return;
-    }
-
-    // Rare vector/SHA-NI switch cases use V_S0/V_S1/T2 directly; preserve cache across integer/BMI/ADX and all cache-safe VEX cases.
-    switch (mnem) {
-        case ZYDIS_MNEMONIC_XGETBV: case ZYDIS_MNEMONIC_XSETBV:
-        case ZYDIS_MNEMONIC_ANDN: case ZYDIS_MNEMONIC_BEXTR: case ZYDIS_MNEMONIC_BLSI:
-        case ZYDIS_MNEMONIC_BLSMSK: case ZYDIS_MNEMONIC_BLSR: case ZYDIS_MNEMONIC_BZHI:
-        case ZYDIS_MNEMONIC_MULX: case ZYDIS_MNEMONIC_RORX: case ZYDIS_MNEMONIC_SARX:
-        case ZYDIS_MNEMONIC_SHLX: case ZYDIS_MNEMONIC_SHRX: case ZYDIS_MNEMONIC_PDEP:
-        case ZYDIS_MNEMONIC_PEXT: case ZYDIS_MNEMONIC_ADCX: case ZYDIS_MNEMONIC_ADOX:
-        case ZYDIS_MNEMONIC_VZEROUPPER: case ZYDIS_MNEMONIC_VZEROALL:
-        case ZYDIS_MNEMONIC_VMOVAPS: case ZYDIS_MNEMONIC_VMOVAPD:
-        case ZYDIS_MNEMONIC_VMOVUPS: case ZYDIS_MNEMONIC_VMOVUPD:
-        case ZYDIS_MNEMONIC_VMOVDQA: case ZYDIS_MNEMONIC_VMOVDQU:
-        case ZYDIS_MNEMONIC_VMOVNTDQ: case ZYDIS_MNEMONIC_VMOVNTDQA:
-        case ZYDIS_MNEMONIC_VMOVNTPS: case ZYDIS_MNEMONIC_VMOVNTPD:
-        case ZYDIS_MNEMONIC_VLDDQU:
-        case ZYDIS_MNEMONIC_VMOVSS: case ZYDIS_MNEMONIC_VMOVSD:
-        case ZYDIS_MNEMONIC_VMOVD: case ZYDIS_MNEMONIC_VMOVQ:
-        case ZYDIS_MNEMONIC_VMOVLPS: case ZYDIS_MNEMONIC_VMOVLPD:
-        case ZYDIS_MNEMONIC_VMOVHPS: case ZYDIS_MNEMONIC_VMOVHPD:
-        case ZYDIS_MNEMONIC_VMOVLHPS: case ZYDIS_MNEMONIC_VMOVHLPS:
-        case ZYDIS_MNEMONIC_VADDSS: case ZYDIS_MNEMONIC_VADDSD:
-        case ZYDIS_MNEMONIC_VSUBSS: case ZYDIS_MNEMONIC_VSUBSD:
-        case ZYDIS_MNEMONIC_VMULSS: case ZYDIS_MNEMONIC_VMULSD:
-        case ZYDIS_MNEMONIC_VDIVSS: case ZYDIS_MNEMONIC_VDIVSD:
-        case ZYDIS_MNEMONIC_VMINSS: case ZYDIS_MNEMONIC_VMINSD:
-        case ZYDIS_MNEMONIC_VMAXSS: case ZYDIS_MNEMONIC_VMAXSD:
-        case ZYDIS_MNEMONIC_VSQRTSS: case ZYDIS_MNEMONIC_VSQRTSD:
-        case ZYDIS_MNEMONIC_VRSQRTSS: case ZYDIS_MNEMONIC_VRCPSS:
-        case ZYDIS_MNEMONIC_VCVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SD:
-        case ZYDIS_MNEMONIC_VCVTSS2SI: case ZYDIS_MNEMONIC_VCVTTSS2SI:
-        case ZYDIS_MNEMONIC_VCVTSD2SI: case ZYDIS_MNEMONIC_VCVTTSD2SI:
-        case ZYDIS_MNEMONIC_VCVTSS2SD: case ZYDIS_MNEMONIC_VCVTSD2SS:
-        case ZYDIS_MNEMONIC_VUCOMISS: case ZYDIS_MNEMONIC_VUCOMISD:
-        case ZYDIS_MNEMONIC_VCOMISS: case ZYDIS_MNEMONIC_VCOMISD:
-        case ZYDIS_MNEMONIC_VBROADCASTF128: case ZYDIS_MNEMONIC_VBROADCASTI128:
-        case ZYDIS_MNEMONIC_VBROADCASTSS: case ZYDIS_MNEMONIC_VBROADCASTSD:
-        case ZYDIS_MNEMONIC_VPBROADCASTB: case ZYDIS_MNEMONIC_VPBROADCASTW:
-        case ZYDIS_MNEMONIC_VPBROADCASTD: case ZYDIS_MNEMONIC_VPBROADCASTQ:
-        case ZYDIS_MNEMONIC_VPBLENDD:
-        case ZYDIS_MNEMONIC_VINSERTF128: case ZYDIS_MNEMONIC_VINSERTI128:
-        case ZYDIS_MNEMONIC_VEXTRACTF128: case ZYDIS_MNEMONIC_VEXTRACTI128:
-        case ZYDIS_MNEMONIC_VPERM2F128: case ZYDIS_MNEMONIC_VPERM2I128:
-        case ZYDIS_MNEMONIC_VPERMQ: case ZYDIS_MNEMONIC_VPERMPD:
-        case ZYDIS_MNEMONIC_VPEXTRB: case ZYDIS_MNEMONIC_VPEXTRW:
-        case ZYDIS_MNEMONIC_VPEXTRD: case ZYDIS_MNEMONIC_VPEXTRQ:
-        case ZYDIS_MNEMONIC_VPINSRB: case ZYDIS_MNEMONIC_VPINSRW:
-        case ZYDIS_MNEMONIC_VPINSRD: case ZYDIS_MNEMONIC_VPINSRQ:
-        case ZYDIS_MNEMONIC_VINSERTPS: case ZYDIS_MNEMONIC_VEXTRACTPS:
-        case ZYDIS_MNEMONIC_VROUNDSS: case ZYDIS_MNEMONIC_VROUNDSD:
-        case ZYDIS_MNEMONIC_VCMPSS: case ZYDIS_MNEMONIC_VCMPSD:
-        case ZYDIS_MNEMONIC_VPMOVSXBW: case ZYDIS_MNEMONIC_VPMOVSXBD: case ZYDIS_MNEMONIC_VPMOVSXBQ:
-        case ZYDIS_MNEMONIC_VPMOVSXWD: case ZYDIS_MNEMONIC_VPMOVSXWQ: case ZYDIS_MNEMONIC_VPMOVSXDQ:
-        case ZYDIS_MNEMONIC_VPMOVZXBW: case ZYDIS_MNEMONIC_VPMOVZXBD: case ZYDIS_MNEMONIC_VPMOVZXBQ:
-        case ZYDIS_MNEMONIC_VPMOVZXWD: case ZYDIS_MNEMONIC_VPMOVZXWQ: case ZYDIS_MNEMONIC_VPMOVZXDQ:
-        case ZYDIS_MNEMONIC_VPMOVMSKB: case ZYDIS_MNEMONIC_VMOVMSKPS: case ZYDIS_MNEMONIC_VMOVMSKPD:
-        case ZYDIS_MNEMONIC_VPTEST:
-        case ZYDIS_MNEMONIC_VCVTDQ2PS: case ZYDIS_MNEMONIC_VCVTPS2DQ: case ZYDIS_MNEMONIC_VCVTTPS2DQ:
-            break;
-        default:
-            ext_ymm_cache_flush_and_drop();
-            break;
     }
 
     switch (mnem) {
@@ -4660,10 +5063,8 @@ void emit_ext(const Insn *in, int live) {
             }
             // If avx_active==0 already, ymm0-15 high halves and ymm_hi are already zero.
             if (tr_avx_active) {
-                for (int r = 0; r < 8; r++) {
+                for (int r = 0; r < 8; r++)
                     ymm_zero_hi(r);
-                    VEORQ(16 + r, 16 + r, 16 + r);
-                }
                 for (int s = 0; s < YMM_CACHE_SLOTS; s++) {
                     ymm_cache[s].xreg = -1;
                     ymm_cache[s].dirty = false;
@@ -4713,20 +5114,27 @@ void emit_ext(const Insn *in, int live) {
                     if (vbytes == 32) {
                         if (tr_opt_ymm_cache && (ymm_zero_mask & (1u << s))) {
                             ymm_zero_hi(d);
-                        } else if (tr_opt_ymm_cache) {
+                        } else if (tr_opt_ymm_cache && !tr_single_step) {
                             u8 pin = 0;
-                            int sh = ymm_cache_get(s, true, false, &pin);
-                            int dh = ymm_cache_get(d, false, true, &pin);
-                            vmov128(dh, sh);
-                            if (d >= 8)
-                                ymm_dirty_run_cnt++;
+                            int sh = ymm_cache_get_ex(s, true, false, true, slot_limit, &pin);
+                            if (sh < 0) {
+                                ymm_load_hi(28, s);
+                                sh = 28;
+                            }
+                            int dh = ymm_cache_get_ex(d, false, true, true, slot_limit, &pin);
+                            if (dh >= 0) {
+                                vmov128(dh, sh);
+                                ymm_cache_mark_written_src(d, sh);
+                            } else {
+                                ymm_store_hi(sh, d);
+                            }
                         } else {
                             int sh = ymm_resident(s);
                             if (sh >= 0) {
                                 ymm_store_hi(sh, d);
                             } else {
-                                ymm_load_hi(V_S0, s);
-                                ymm_store_hi(V_S0, d);
+                                ymm_load_hi(27, s);
+                                ymm_store_hi(27, d);
                             }
                         }
                     } else {
@@ -4737,27 +5145,36 @@ void emit_ext(const Insn *in, int live) {
                             tr_sha1_rev_mask &= (u16)~(1u << d);
                     }
                 } else if (vbytes == 32) {
-                    if (tr_opt_ymm_cache) {
+                    if (tr_opt_ymm_cache && !tr_single_step) {
                         u8 pin = 0;
-                        int dh = ymm_cache_get(d, false, true, &pin);
                         if (tr_t2_mode) {
-                            // Cross-page #PF exactness: load into scratch pair (V_MEM, T0) before committing d and dh;
-                            // uses T0 (v27) rather than V_S2 (v26) so v26 remains free for the Tier-2 YMM8..15 pool.
-                            ext_load256_pair(in, V_MEM, 27);
-                            vmov128(d, V_MEM);
-                            vmov128(dh, 27);
+                            // Cross-page #PF exactness: stage into (T0=27, T1=28) before committing d and dh.
+                            ext_load256_pair(in, 27, 28);
+                            int dh = ymm_cache_get_ex(d, false, true, false, slot_limit, &pin);
+                            vmov128(d, 27);
+                            if (dh >= 0) {
+                                vmov128(dh, 28);
+                                ymm_cache_mark_written_src(d, 28);
+                            } else {
+                                ymm_store_hi(28, d);
+                            }
                         } else {
-                            ext_load256_pair(in, d, dh);
+                            int dh = ymm_cache_get_ex(d, false, true, true, slot_limit, &pin);
+                            if (dh >= 0) {
+                                ext_load256_pair(in, d, dh);
+                                ymm_cache_mark_written(d);
+                            } else {
+                                ext_load256_pair(in, d, 28);
+                                ymm_store_hi(28, d);
+                            }
                         }
-                        if (d >= 8 && !(ymm_t2_resident_mask & pin))
-                            ymm_dirty_run_cnt++;
                     } else {
                         int dh = ymm_resident(d);
                         if (dh >= 0) {
                             ext_load256_pair(in, d, dh);
                         } else {
-                            ext_load256_pair(in, d, V_S1);
-                            ymm_store_hi(V_S1, d);
+                            ext_load256_pair(in, d, 28);
+                            ymm_store_hi(28, d);
                         }
                     }
                 } else {
@@ -4768,17 +5185,21 @@ void emit_ext(const Insn *in, int live) {
                 u8 vbytes = ex->op_bytes[1];
                 int s = ex->op_reg[1];
                 if (vbytes == 32) {
-                    if (tr_opt_ymm_cache) {
+                    if (tr_opt_ymm_cache && !tr_single_step) {
                         u8 pin = 0;
-                        int sh = ymm_cache_get(s, true, false, &pin);
+                        int sh = ymm_cache_get_ex(s, true, false, true, slot_limit, &pin);
+                        if (sh < 0) {
+                            ymm_load_hi(27, s);
+                            sh = 27;
+                        }
                         ext_store256_pair(in, s, sh);
                     } else {
                         int sh = ymm_resident(s);
                         if (sh >= 0) {
                             ext_store256_pair(in, s, sh);
                         } else {
-                            ymm_load_hi(V_S0, s);
-                            ext_store256_pair(in, s, V_S0);
+                            ymm_load_hi(27, s);
+                            ext_store256_pair(in, s, 27);
                         }
                     }
                 } else {
@@ -4844,9 +5265,9 @@ void emit_ext(const Insn *in, int live) {
             bool hi = mnem == ZYDIS_MNEMONIC_VMOVHPS || mnem == ZYDIS_MNEMONIC_VMOVHPD;
             if (op_cnt == 3) {
                 int d = ex->op_reg[0], n = ex->op_reg[1];
-                ext_vldst(3, true, V_MEM, addr_prepare(in, 8));
+                ext_vldst(3, true, T0, addr_prepare(in, 8));
                 vmov128(d, n);
-                ins_elem(d, hi ? 1 : 0, V_MEM, 0, 8);
+                ins_elem(d, hi ? 1 : 0, T0, 0, 8);
                 ymm_zero_hi(d);
             } else {
                 int s = ex->op_reg[1];
@@ -5138,9 +5559,9 @@ void emit_ext(const Insn *in, int live) {
                 int sr = ex->op_reg[1];
                 s_lo = sr;
                 if (vbytes == 32) {
-                    int sh = tr_opt_ymm_cache ? ymm_cache_get(sr, true, false, &pin) : ymm_resident(sr);
+                    int sh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(sr, true, false, true, slot_limit, &pin) : ymm_resident(sr);
                     if (sh >= 0) s_hi = sh;
-                    else ymm_load_hi(V_S2, sr);
+                    else { ymm_load_hi(T1, sr); s_hi = T1; }
                 }
             } else if (vbytes == 32) {
                 ext_load256_pair(in, V_MEM, V_S2);
@@ -5150,7 +5571,7 @@ void emit_ext(const Insn *in, int live) {
             int d_hi = T1;
             bool d_hi_cached = false;
             if (vbytes == 32) {
-                int dh = tr_opt_ymm_cache ? ymm_cache_get(d, false, true, &pin) : ymm_resident(d);
+                int dh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, false, true, true, slot_limit, &pin) : ymm_resident(d);
                 if (dh >= 0) {
                     d_hi = dh;
                     d_hi_cached = true;
@@ -5170,7 +5591,7 @@ void emit_ext(const Insn *in, int live) {
                 if (!d_hi_cached)
                     ymm_store_hi(d_hi, d);
                 else if (d >= 8)
-                    ymm_dirty_run_cnt++;
+                    ymm_cache_mark_written(d);
                 else
                     ymm_zero_mask &= (u16)~(1u << d);
             } else {
@@ -5195,22 +5616,25 @@ void emit_ext(const Insn *in, int live) {
             return;
         }
 
-        // Broadcasts
+        // Broadcasts (use T0=27 for memop scalar/128b staging -> preserves ALL 6 Tier-1 slots!)
         case ZYDIS_MNEMONIC_VBROADCASTF128:
         case ZYDIS_MNEMONIC_VBROADCASTI128: {
             int d = ex->op_reg[0];
             if (tr_t2_mode) {
-                ext_vldst(4, true, V_MEM, addr_prepare(in, 16));
-                vmov128(d, V_MEM);
+                ext_vldst(4, true, 27, addr_prepare(in, 16));
+                vmov128(d, 27);
             } else {
                 ext_vldst(4, true, d, addr_prepare(in, 16));
             }
-            if (tr_opt_ymm_cache) {
+            if (tr_opt_ymm_cache && !tr_single_step) {
                 u8 pin = 0;
-                int dh = ymm_cache_get(d, false, true, &pin);
-                vmov128(dh, d);
-                if (d >= 8 && !(ymm_t2_resident_mask & pin))
-                    ymm_dirty_run_cnt++;
+                int dh = ymm_cache_get_ex(d, false, true, true, slot_limit, &pin);
+                if (dh >= 0) {
+                    vmov128(dh, d);
+                    ymm_cache_mark_written_src(d, d);
+                } else {
+                    ymm_store_hi(d, d);
+                }
             } else {
                 ymm_store_hi(d, d);
             }
@@ -5227,23 +5651,26 @@ void emit_ext(const Insn *in, int live) {
             int ebytes = mnem == ZYDIS_MNEMONIC_VPBROADCASTB ? 1 :
                          mnem == ZYDIS_MNEMONIC_VPBROADCASTW ? 2 :
                          (mnem == ZYDIS_MNEMONIC_VBROADCASTSD || mnem == ZYDIS_MNEMONIC_VPBROADCASTQ) ? 8 : 4;
-            int s = V_MEM;
+            int s = 27;
             if (ex->op_type[1] == EXT_OP_VEC) {
                 s = ex->op_reg[1];
             } else {
-                ext_vldst(log2sz(ebytes), true, V_MEM, addr_prepare(in, ebytes));
+                ext_vldst(log2sz(ebytes), true, 27, addr_prepare(in, ebytes));
             }
             if (ebytes == 1) VDUPQ_8(d, s, 0);
             else if (ebytes == 2) VDUPQ_16(d, s, 0);
             else if (ebytes == 4) VDUPQ_32(d, s, 0);
             else VDUPQ_64(d, s, 0);
             if (vbytes == 32) {
-                if (tr_opt_ymm_cache) {
+                if (tr_opt_ymm_cache && !tr_single_step) {
                     u8 pin = 0;
-                    int dh = ymm_cache_get(d, false, true, &pin);
-                    vmov128(dh, d);
-                    if (d >= 8)
-                        ymm_dirty_run_cnt++;
+                    int dh = ymm_cache_get_ex(d, false, true, true, slot_limit, &pin);
+                    if (dh >= 0) {
+                        vmov128(dh, d);
+                        ymm_cache_mark_written_src(d, d);
+                    } else {
+                        ymm_store_hi(d, d);
+                    }
                 } else {
                     ymm_store_hi(d, d);
                 }
@@ -5253,7 +5680,7 @@ void emit_ext(const Insn *in, int live) {
             return;
         }
 
-        // Insert / Extract 128-bit half (YMM cache-aware: uses only T0=27, T1=28, V_S2=26, V_MEM=30)
+        // Insert / Extract 128-bit half (YMM cache-aware: uses only T0=27, T1=28, and V_MEM=30 on memop)
         case ZYDIS_MNEMONIC_VINSERTF128:
         case ZYDIS_MNEMONIC_VINSERTI128: {
             enum { T0 = 27, T1 = 28 };
@@ -5262,22 +5689,22 @@ void emit_ext(const Insn *in, int live) {
             int lane = (int)((u64)in->imm & 1);
             u8 pin = 0;
             if (lane == 0) {
-                int nh = tr_opt_ymm_cache ? ymm_cache_get(n, true, false, &pin) : ymm_resident(n);
+                int nh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(n, true, false, true, slot_limit, &pin) : ymm_resident(n);
                 int n_hi = nh >= 0 ? nh : (ymm_load_hi(T0, n), T0);
-                int dh = tr_opt_ymm_cache ? ymm_cache_get(d, false, true, &pin) : ymm_resident(d);
+                int dh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, false, true, true, slot_limit, &pin) : ymm_resident(d);
                 if (dh >= 0) {
                     vmov128(dh, n_hi);
-                    if (d >= 8) ymm_dirty_run_cnt++;
+                    if (d >= 8) ymm_cache_mark_written_src(d, n_hi);
                     else ymm_zero_mask &= (u16)~(1u << d);
                 } else {
                     ymm_store_hi(n_hi, d);
                 }
                 vmov128(d, s);
             } else {
-                int dh = tr_opt_ymm_cache ? ymm_cache_get(d, false, true, &pin) : ymm_resident(d);
+                int dh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, false, true, true, slot_limit, &pin) : ymm_resident(d);
                 if (dh >= 0) {
                     vmov128(dh, s);
-                    if (d >= 8) ymm_dirty_run_cnt++;
+                    if (d >= 8) ymm_cache_mark_written_src(d, s);
                     else ymm_zero_mask &= (u16)~(1u << d);
                 } else {
                     vmov128(T1, s);
@@ -5295,7 +5722,7 @@ void emit_ext(const Insn *in, int live) {
             int src = s;
             if (lane == 1) {
                 u8 pin = 0;
-                int sh = tr_opt_ymm_cache ? ymm_cache_get(s, true, false, &pin) : ymm_resident(s);
+                int sh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(s, true, false, true, slot_limit, &pin) : ymm_resident(s);
                 if (sh >= 0) {
                     src = sh;
                 } else {
@@ -5324,13 +5751,13 @@ void emit_ext(const Insn *in, int live) {
             if (ex->op_type[2] == EXT_OP_VEC) {
                 int sr = ex->op_reg[2];
                 s_lo = sr;
-                int sh = tr_opt_ymm_cache ? ymm_cache_get(sr, true, false, &pin) : ymm_resident(sr);
+                int sh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(sr, true, false, false, slot_limit, &pin) : ymm_resident(sr);
                 if (sh >= 0) s_hi = sh;
                 else ymm_load_hi(V_S2, sr);
             } else {
                 ext_load256_pair(in, V_MEM, V_S2);
             }
-            int nh = tr_opt_ymm_cache ? ymm_cache_get(n, true, false, &pin) : ymm_resident(n);
+            int nh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(n, true, false, false, slot_limit, &pin) : ymm_resident(n);
             int n_hi = nh;
             if (n_hi < 0) {
                 if (ex->op_type[2] == EXT_OP_VEC) {
@@ -5347,10 +5774,10 @@ void emit_ext(const Insn *in, int live) {
             if (imm & 0x80) VEORQ(T1, T1, T1); else vmov128(T1, halves[(imm >> 4) & 3]);
             vmov128(d, T0);
             u8 dpin = 0;
-            int dh = tr_opt_ymm_cache ? ymm_cache_get(d, false, true, &dpin) : ymm_resident(d);
+            int dh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, false, true, true, slot_limit, &dpin) : ymm_resident(d);
             if (dh >= 0) {
                 vmov128(dh, T1);
-                if (d >= 8) ymm_dirty_run_cnt++;
+                if (d >= 8) ymm_cache_mark_written_src(d, T1);
                 else ymm_zero_mask &= (u16)~(1u << d);
             } else {
                 ymm_store_hi(T1, d);
@@ -5367,13 +5794,17 @@ void emit_ext(const Insn *in, int live) {
             if (ex->op_type[1] == EXT_OP_VEC) {
                 int sr = ex->op_reg[1];
                 s_lo = sr;
-                int sh = tr_opt_ymm_cache ? ymm_cache_get(sr, true, false, &pin) : ymm_resident(sr);
+                int sh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(sr, true, false, false, slot_limit, &pin) : ymm_resident(sr);
                 if (sh >= 0) s_hi = sh;
-                else ymm_load_hi(V_S2, sr);
+                else {
+                    if (tr_opt_ymm_cache && !tr_single_step)
+                        ext_ymm_cache_evict_above(4);
+                    ymm_load_hi(V_S2, sr);
+                }
             } else {
                 ext_load256_pair(in, V_MEM, V_S2);
             }
-            int dh = tr_opt_ymm_cache ? ymm_cache_get(d, false, true, &pin) : ymm_resident(d);
+            int dh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, false, true, true, slot_limit, &pin) : ymm_resident(d);
             bool direct_hi = dh >= 0 && dh != s_lo && dh != s_hi;
             int out_lo = (d != s_lo && d != s_hi) ? d : T0;
             int out_hi = direct_hi ? dh : T1;
@@ -5386,7 +5817,7 @@ void emit_ext(const Insn *in, int live) {
             if (dh >= 0) {
                 if (!direct_hi)
                     vmov128(dh, out_hi);
-                if (d >= 8) ymm_dirty_run_cnt++;
+                if (d >= 8) ymm_cache_mark_written_src(d, out_hi);
                 else ymm_zero_mask &= (u16)~(1u << d);
             } else {
                 ymm_store_hi(out_hi, d);
@@ -5429,23 +5860,30 @@ void emit_ext(const Insn *in, int live) {
                 int s = ext_vec_src128(in, 2, V_MEM);
                 ext_emit_vblend32_128(d, n, s, (u8)(imm & 0xf), 27);
                 ymm_zero_hi(d);
-            } else if (tr_opt_ymm_cache) {
+                return;
+            }
+            if (tr_opt_ymm_cache && !tr_single_step) {
                 u8 pin = 0;
                 int s_lo = V_MEM, s_hi = V_S2;
-                if (ex->op_type[2] == EXT_OP_VEC) {
+                bool s_is_vec = (ex->op_type[2] == EXT_OP_VEC);
+                if (!s_is_vec)
+                    ext_load256_pair(in, V_MEM, V_S2);
+                int n_hi = ymm_cache_get_ex(n, true, false, false, slot_limit, &pin);
+                if (s_is_vec) {
                     int sr = ex->op_reg[2];
                     s_lo = sr;
-                    s_hi = ymm_cache_get(sr, true, false, &pin);
-                } else {
-                    ext_load256_pair(in, V_MEM, V_S2);
+                    s_hi = (sr == n) ? n_hi : ymm_cache_get_ex(sr, true, false, false, slot_limit, &pin);
                 }
-                int n_hi = ymm_cache_get(n, true, false, &pin);
-                int d_hi = ymm_cache_get(d, false, true, &pin);
-                ext_emit_vblend32_128(d_hi, n_hi, s_hi, (u8)((imm >> 4) & 0xf), 27);
-                ext_emit_vblend32_128(d, n, s_lo, (u8)(imm & 0xf), 27);
-                if (d >= 8)
-                    ymm_dirty_run_cnt++;
-            } else {
+                int d_hi = ymm_cache_get_ex(d, false, true, false, slot_limit, &pin);
+                if (n_hi >= 0 && (!s_is_vec || s_hi >= 0) && d_hi >= 0) {
+                    ext_emit_vblend32_128(d_hi, n_hi, s_hi, (u8)((imm >> 4) & 0xf), 27);
+                    ext_emit_vblend32_128(d, n, s_lo, (u8)(imm & 0xf), 27);
+                    ymm_cache_mark_written(d);
+                    return;
+                }
+                ext_ymm_cache_flush_and_drop();
+            }
+            {
                 int s_lo = V_MEM, s_hi = V_S2;
                 if (ex->op_type[2] == EXT_OP_VEC) {
                     int sr = ex->op_reg[2];
@@ -5533,12 +5971,12 @@ void emit_ext(const Insn *in, int live) {
             u32 base = sx ? 0x0F00A400u : 0x2F00A400u;
             if (vbytes == 32 && to - from == 1) {
                 u8 pin = 0;
-                int dh = tr_opt_ymm_cache ? ymm_cache_get(d, false, true, &pin) : ymm_resident(d);
+                int dh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, false, true, true, slot_limit, &pin) : ymm_resident(d);
                 int hi_dst = dh >= 0 ? dh : T1;
                 RR((base | 0x40000000u) | (1u << (19 + from)), hi_dst, s);
                 RR(base | (1u << (19 + from)), d, s);
                 if (dh >= 0) {
-                    if (d >= 8) ymm_dirty_run_cnt++;
+                    if (d >= 8) ymm_cache_mark_written(d);
                     else ymm_zero_mask &= (u16)~(1u << d);
                 } else {
                     ymm_store_hi(hi_dst, d);
@@ -5550,13 +5988,13 @@ void emit_ext(const Insn *in, int live) {
                 RR(base | 1u << (19 + w), T0, T0);
             if (vbytes == 32) {
                 u8 pin = 0;
-                int dh = tr_opt_ymm_cache ? ymm_cache_get(d, false, true, &pin) : ymm_resident(d);
+                int dh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, false, true, true, slot_limit, &pin) : ymm_resident(d);
                 int hi_dst = dh >= 0 ? dh : T1;
                 VEXTQ_8(hi_dst, s, s, half_bytes);
                 for (int w = from; w < to; w++)
                     RR(base | 1u << (19 + w), hi_dst, hi_dst);
                 if (dh >= 0) {
-                    if (d >= 8) ymm_dirty_run_cnt++;
+                    if (d >= 8) ymm_cache_mark_written(d);
                     else ymm_zero_mask &= (u16)~(1u << d);
                 } else {
                     ymm_store_hi(hi_dst, d);
@@ -5576,7 +6014,7 @@ void emit_ext(const Insn *in, int live) {
             int s = ex->op_reg[1];
             if (vbytes == 32) {
                 u8 pin = 0;
-                int sh = tr_opt_ymm_cache ? ymm_cache_get(s, true, false, &pin) : ymm_resident(s);
+                int sh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(s, true, false, true, slot_limit, &pin) : ymm_resident(s);
                 if (sh < 0) {
                     ymm_load_hi(T1, s);
                     sh = T1;
@@ -5610,7 +6048,7 @@ void emit_ext(const Insn *in, int live) {
                 return;
             }
             u8 pin = 0;
-            int sh = tr_opt_ymm_cache ? ymm_cache_get(s, true, false, &pin) : ymm_resident(s);
+            int sh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(s, true, false, true, slot_limit, &pin) : ymm_resident(s);
             if (sh < 0) {
                 ymm_load_hi(T1, s);
                 sh = T1;
@@ -5651,7 +6089,7 @@ void emit_ext(const Insn *in, int live) {
                 int sr = ex->op_reg[1];
                 s_lo = sr;
                 if (vbytes == 32) {
-                    int sh = tr_opt_ymm_cache ? ymm_cache_get(sr, true, false, &pin) : ymm_resident(sr);
+                    int sh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(sr, true, false, true, slot_limit, &pin) : ymm_resident(sr);
                     if (sh >= 0) s_hi = sh;
                     else ymm_load_hi(V_S2, sr);
                 }
@@ -5667,7 +6105,7 @@ void emit_ext(const Insn *in, int live) {
                 if (same_reg) {
                     d_hi = s_hi;
                 } else {
-                    int dh = tr_opt_ymm_cache ? ymm_cache_get(d, true, false, &pin) : ymm_resident(d);
+                    int dh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, true, false, true, slot_limit, &pin) : ymm_resident(d);
                     if (dh >= 0) d_hi = dh;
                     else { ymm_load_hi(T1, d); d_hi = T1; }
                 }
@@ -6469,11 +6907,13 @@ static bool ext_vec_dead_after(const Insn *list, int after_idx, int count, const
     return false;
 }
 
-static bool ymm_cache_can_hold_regs(u16 hi_mask) {
+static bool ymm_cache_can_hold_regs_limit(u16 hi_mask, int lim) {
     ymm_pool_ensure_init();
+    if (tr_t2_mode || lim > ymm_active_slots)
+        lim = ymm_active_slots;
     u8 pinned_other = 0;
     u16 already_pinned = 0;
-    for (int s = 0; s < ymm_active_slots; s++) {
+    for (int s = 0; s < lim; s++) {
         if (ymm_pinned_mask & (1u << s)) {
             if (ymm_cache[s].xreg >= 8 && (hi_mask & (1u << ymm_cache[s].xreg)))
                 already_pinned |= (u16)(1u << ymm_cache[s].xreg);
@@ -6482,7 +6922,11 @@ static bool ymm_cache_can_hold_regs(u16 hi_mask) {
         }
     }
     int need = __builtin_popcount((unsigned)(hi_mask & ~already_pinned));
-    return need <= (ymm_active_slots - (int)pinned_other);
+    return need <= (lim - (int)pinned_other);
+}
+
+static bool ymm_cache_can_hold_regs(u16 hi_mask) {
+    return ymm_cache_can_hold_regs_limit(hi_mask, ymm_active_slots);
 }
 
 static bool ymm_reg_is_pinned(int xreg) {
@@ -6570,6 +7014,8 @@ bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
                           : ((ymm_ones16_128_mask & (1u << ones_reg)) != 0);
 
     if (vbytes == 16) {
+        if (!s_is_vec && !tr_t2_mode)
+            ext_ymm_cache_evict_above(5);
         int s = s_is_vec ? s_reg : ext_vec_src128(in0, 2, V_MEM);
         ext_emit_madd_dot_lane128(dst_reg, u_reg, s, ones_reg, accum, ones_known);
         ymm_zero_hi(dst_reg);
@@ -6587,33 +7033,39 @@ bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
     }
 
     // 256-bit YMM fused path: verify YMM8..15 cache can hold all distinct high operands without evicting pinned slots.
+    int mlim = (!tr_t2_mode && !s_is_vec) ? 4 : YMM_T1_SLOTS;
     u16 hi_need = 0;
     if (u_reg >= 8) hi_need |= (u16)(1u << u_reg);
     if (s_is_vec && s_reg >= 8) hi_need |= (u16)(1u << s_reg);
     if (ones_reg >= 8) hi_need |= (u16)(1u << ones_reg);
     if (dst_reg >= 8) hi_need |= (u16)(1u << dst_reg);
-    if (tr_opt_ymm_cache && !ymm_cache_can_hold_regs(hi_need))
+    if (tr_opt_ymm_cache && !tr_single_step && !ymm_cache_can_hold_regs_limit(hi_need, mlim))
         return false;
 
+    if (!s_is_vec && !tr_t2_mode)
+        ext_ymm_cache_evict_above(4);
     // Load memory operand FIRST (before mutating any architectural/cache state) for exact #PF semantics.
     int s_lo = s_is_vec ? s_reg : V_MEM;
     int s_hi = V_S2;
     if (!s_is_vec)
         ext_load256_pair(in0, V_MEM, V_S2);
 
-    if (tr_opt_ymm_cache) {
+    if (tr_opt_ymm_cache && !tr_single_step) {
         if (accum && tmp != dst_reg && tmp >= 8 &&
             tmp != u_reg && (!s_is_vec || tmp != s_reg) && tmp != ones_reg)
             ymm_cache_drop_xreg(tmp);
         u8 pin = 0;
-        int u_hi = ymm_cache_get(u_reg, true, false, &pin);
+        int u_hi = ymm_cache_get_ex(u_reg, true, false, false, mlim, &pin);
         if (s_is_vec)
-            s_hi = ymm_cache_get(s_reg, true, false, &pin);
-        int ones_hi = ymm_cache_get(ones_reg, true, false, &pin);
-        int dst_hi = ymm_cache_get(dst_reg, accum, true, &pin);
+            s_hi = (s_reg == u_reg) ? u_hi : ymm_cache_get_ex(s_reg, true, false, false, mlim, &pin);
+        int ones_hi = (ones_reg == u_reg) ? u_hi : (s_is_vec && ones_reg == s_reg) ? s_hi : ymm_cache_get_ex(ones_reg, true, false, false, mlim, &pin);
+        int dst_hi = ymm_cache_get_ex(dst_reg, accum, true, false, mlim, &pin);
         ext_emit_madd_dot_pair256(dst_reg, dst_hi, u_reg, u_hi, s_lo, s_hi, ones_reg, ones_hi, accum, ones_known);
-        if (dst_reg >= 8)
-            ymm_dirty_run_cnt++;
+        const YmmInsnHint *saved_hint = ymm_cur_hint;
+        if (ymm_cur_hint)
+            ymm_cur_hint = saved_hint + (consumed - 1);
+        ymm_cache_mark_written(dst_reg);
+        ymm_cur_hint = saved_hint;
     } else {
         int u_home = ymm_resident(u_reg);
         int u_hi = u_home >= 0 ? u_home : (ymm_load_hi(V_S0, u_reg), V_S0);
@@ -6882,17 +7334,17 @@ bool ext_try_emit_sxt_madd_dot(const Insn *list, int idx, int count, const bool 
     if (n_reg >= 8) hi_need |= (u16)(1u << n_reg);
     if (!s_bcast && s_reg >= 8) hi_need |= (u16)(1u << s_reg);
     if (dst_reg >= 8) hi_need |= (u16)(1u << dst_reg);
-    if (tr_opt_ymm_cache && !ymm_cache_can_hold_regs(hi_need))
+    if (tr_opt_ymm_cache && !tr_single_step && !ymm_cache_can_hold_regs(hi_need))
         return false;
 
-    if (tr_opt_ymm_cache) {
+    if (tr_opt_ymm_cache && !tr_single_step) {
         if (accum && tmp != dst_reg && tmp >= 8 &&
             tmp != n_reg && tmp != s_reg)
             ymm_cache_drop_xreg(tmp);
         u8 pin = 0;
-        int n_hi = ymm_cache_get(n_reg, true, false, &pin);
-        int s_hi = s_bcast ? -1 : ymm_cache_get(s_reg, true, false, &pin);
-        int dst_hi = ymm_cache_get(dst_reg, accum, true, &pin);
+        int n_hi = ymm_cache_get_ex(n_reg, true, false, false, YMM_T1_SLOTS, &pin);
+        int s_hi = s_bcast ? -1 : ((s_reg == n_reg) ? n_hi : ymm_cache_get_ex(s_reg, true, false, false, YMM_T1_SLOTS, &pin));
+        int dst_hi = ymm_cache_get_ex(dst_reg, accum, true, false, YMM_T1_SLOTS, &pin);
         if (s_bcast) {
             vmov128(T0, s_reg);
             E(0x6F07B7E0u | (u32)T0); // bic T0.8h, #0xff, lsl #8
@@ -6906,8 +7358,11 @@ bool ext_try_emit_sxt_madd_dot(const Insn *list, int idx, int count, const bool 
             E(0x6F07B7E0u | (u32)T0);
             ext_emit_sxt_sdot_lane(dst_reg, n_reg, T0, accum);
         }
-        if (dst_reg >= 8)
-            ymm_dirty_run_cnt++;
+        const YmmInsnHint *saved_hint = ymm_cur_hint;
+        if (ymm_cur_hint)
+            ymm_cur_hint = saved_hint + (consumed - 1);
+        ymm_cache_mark_written(dst_reg);
+        ymm_cur_hint = saved_hint;
     } else {
         int n_home = ymm_resident(n_reg);
         int n_hi = n_home >= 0 ? n_home : (ymm_load_hi(V_S0, n_reg), V_S0);

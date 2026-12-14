@@ -188,6 +188,11 @@ extern _Thread_local u16 tr_zext8, tr_zext16;
 extern _Thread_local u16 tr_const_gpr_mask;
 extern _Thread_local u64 tr_const_gpr_val[16];
 extern bool tr_opt_peep, tr_opt_ymm_cache;
+extern _Thread_local bool tr_avx_cap, tr_avx_active;
+typedef struct {
+    u16 next_use[8]; // distance to next read of ymm8..15 before drop/overwrite/exit (0xFFFF = none)
+    u8 rewrite_mask; // bit r (0..7): ymm(8+r) will be written again before next flush point (safe to defer STR)
+} YmmInsnHint;
 void ext_sha1_reset(void);
 void ext_sha1_rev_flush_all(void);
 bool ext_sha1_commutes(const Insn *in);
@@ -198,6 +203,12 @@ void ext_emit_t2_borrow_save(int idx, u8 vreg);
 void ext_emit_t2_borrow_restore(int idx, u8 vreg);
 void ext_ymm_cache_flush_dirty(void);
 void ext_ymm_cache_flush_and_drop(void);
+void ext_ymm_cache_drop_unpinned(void);
+void ext_ymm_cache_evict_above(int keep_slots);
+void ext_ymm_cache_set_defer(bool allow_defer);
+void ext_ymm_cache_set_hint(const YmmInsnHint *hint);
+void ext_ymm_cache_emit_preload(const u8 *regs, int cnt);
+void ext_ymm_cache_pin_loop(const u8 *regs, int cnt, bool armed);
 void ext_ymm_cache_pin_ro(int xreg);
 void ext_ymm_cache_pin_rw(int xreg);
 void ext_ymm_cache_preload_clean(int xreg);
@@ -209,6 +220,11 @@ void ext_ymm_emit_flush_list(int cnt, const u8 vregs[T2_MAX_YMM_SLOTS], const u8
 void ext_ymm_cache_get_resident_map(u8 out_regs[T2_MAX_YMM_SLOTS], u8 out_vregs[T2_MAX_YMM_SLOTS]);
 void ext_ymm_emit_resident_flush(u8 wr_mask);
 bool ext_insn_keeps_ymm_cache(const Insn *in);
+int  ext_insn_ymm_slot_limit(const Insn *in);
+bool ext_insn_is_cache_safe_nonfaulting(const Insn *in);
+bool ext_insn_is_vex_avx(const Insn *in);
+bool ext_insn_writes_256_public(const Insn *in);
+int  ext_insn_peel_dyn_need(const Insn *in, u8 pin_bits);
 bool ext_insn_v26_free(const Insn *in);
 u16 ext_insn_touched_vecs(const Insn *in);
 void ext_insn_ymm_rw(const Insn *in, u16 *out_read_256, u16 *out_write_any);

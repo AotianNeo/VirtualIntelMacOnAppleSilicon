@@ -1624,9 +1624,27 @@ typedef struct {
 static _Thread_local FwdFix fwd_fix[MAX_FWD_FIX];
 static _Thread_local int fwd_count;
 
-// If target is an instruction already emitted in this block, returns where.
+typedef struct {
+    u32 *site;
+    int form;
+} PeelFix;
+enum { MAX_PEEL_FIX = 32 };
+static _Thread_local PeelFix peel_fix[MAX_PEEL_FIX];
+static _Thread_local int peel_fix_count;
+static _Thread_local bool tr_peel_pass0;
+static _Thread_local u64 tr_peel_loop_rip;
+static _Thread_local int tr_peel_phase_lo;
+
+static bool try_add_peel_fix(u32 *site, u64 target, int form) {
+    if (!tr_peel_pass0 || target != tr_peel_loop_rip || peel_fix_count >= MAX_PEEL_FIX)
+        return false;
+    peel_fix[peel_fix_count++] = (PeelFix){site, form};
+    return true;
+}
+
+// If target is an instruction already emitted in this block (within the current phase), returns where.
 static u32 *internal_target(u64 target, int upto) {
-    for (int i = 0; i <= upto && i < insn_total; i++)
+    for (int i = tr_peel_phase_lo; i <= upto && i < insn_total; i++)
         if (block_insns[i].rip == target)
             return insn_arm[i];
     return NULL;
@@ -1659,7 +1677,9 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 i64 dd = direct ? (direct - tr_cc) : 0;
                 if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
                     direct = NULL;
-                if (back) {
+                if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                    cbz(in->cc == 10, 0, S4, 0);
+                } else if (back) {
                     cbz(in->cc == 10, 0, S4, (int)(back - tr_cc));
                 } else if (fwd >= 0) {
                     add_fwd(tr_cc, fwd, 0);
@@ -1674,7 +1694,9 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 i64 dd = direct ? (direct - tr_cc) : 0;
                 if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
                     direct = NULL;
-                if (back) {
+                if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                    b_cond(acc, 0);
+                } else if (back) {
                     b_cond(acc, (int)(back - tr_cc));
                 } else if (fwd >= 0) {
                     add_fwd(tr_cc, fwd, 0);
@@ -1708,13 +1730,17 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 i64 dd = direct ? (direct - tr_cc) : 0;
                 if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
                     direct = NULL;
-                if (!back && !direct) {
-                    if (fwd >= 0)
-                        add_fwd(tr_cc, fwd, 0);
-                    else
-                        add_pending(tr_cc, in->target, SVC_JCC, 0);
+                if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                    cbz(sub >= 2, 0, S0, 0);
+                } else {
+                    if (!back && !direct) {
+                        if (fwd >= 0)
+                            add_fwd(tr_cc, fwd, 0);
+                        else
+                            add_pending(tr_cc, in->target, SVC_JCC, 0);
+                    }
+                    cbz(sub >= 2, 0, S0, back ? (int)(back - tr_cc) : direct ? (int)dd : 0);
                 }
-                cbz(sub >= 2, 0, S0, back ? (int)(back - tr_cc) : direct ? (int)dd : 0);
                 if (over)
                     *over |= ((u32)(tr_cc - over) & 0x7ffff) << 5;
                 break;
@@ -1725,37 +1751,49 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 i64 dd = direct ? (direct - tr_cc) : 0;
                 if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
                     direct = NULL;
-                if (!back && !direct) {
-                    if (fwd >= 0)
-                        add_fwd(tr_cc, fwd, 0);
-                    else
-                        add_pending(tr_cc, in->target, SVC_JCC, 0);
+                if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                    cbz(0, sub == 1 ? 0 : 1, 1, 0);
+                } else {
+                    if (!back && !direct) {
+                        if (fwd >= 0)
+                            add_fwd(tr_cc, fwd, 0);
+                        else
+                            add_pending(tr_cc, in->target, SVC_JCC, 0);
+                    }
+                    cbz(0, sub == 1 ? 0 : 1, 1, back ? (int)(back - tr_cc) : direct ? (int)dd : 0);
                 }
-                cbz(0, sub == 1 ? 0 : 1, 1, back ? (int)(back - tr_cc) : direct ? (int)dd : 0);
             } else if (sub == 2) {
                 i64 dd = direct ? (direct - tr_cc) : 0;
                 if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
                     direct = NULL;
-                if (!back && !direct) {
-                    if (fwd >= 0)
-                        add_fwd(tr_cc, fwd, 0);
-                    else
-                        add_pending(tr_cc, in->target, SVC_JCC, 0);
+                if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                    cbz(1, sf, 1, 0);
+                } else {
+                    if (!back && !direct) {
+                        if (fwd >= 0)
+                            add_fwd(tr_cc, fwd, 0);
+                        else
+                            add_pending(tr_cc, in->target, SVC_JCC, 0);
+                    }
+                    cbz(1, sf, 1, back ? (int)(back - tr_cc) : direct ? (int)dd : 0);
                 }
-                cbz(1, sf, 1, back ? (int)(back - tr_cc) : direct ? (int)dd : 0);
             } else {
                 u32 *over = tr_cc;
                 b_cond(sub == 3 ? 1 : 0, 0); // loope leaves when ZF is clear, loopne when it is set
                 i64 dd = direct ? (direct - tr_cc) : 0;
                 if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
                     direct = NULL;
-                if (!back && !direct) {
-                    if (fwd >= 0)
-                        add_fwd(tr_cc, fwd, 0);
-                    else
-                        add_pending(tr_cc, in->target, SVC_JCC, 0);
+                if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                    cbz(1, sf, 1, 0);
+                } else {
+                    if (!back && !direct) {
+                        if (fwd >= 0)
+                            add_fwd(tr_cc, fwd, 0);
+                        else
+                            add_pending(tr_cc, in->target, SVC_JCC, 0);
+                    }
+                    cbz(1, sf, 1, back ? (int)(back - tr_cc) : direct ? (int)dd : 0);
                 }
-                cbz(1, sf, 1, back ? (int)(back - tr_cc) : direct ? (int)dd : 0);
                 *over |= ((u32)(tr_cc - over) & 0x7ffff) << 5;
             }
             break;
@@ -1763,7 +1801,9 @@ static void emit_control(const Insn *in, int idx, int live_after) {
         case OP_JMP: {
             u32 *back = internal_target(in->target, idx);
             int fwd = back ? -1 : forward_target_idx(in->target, idx);
-            if (back) {
+            if (try_add_peel_fix(tr_cc, in->target, 1)) {
+                b_rel(0);
+            } else if (back) {
                 b_rel((int)(back - tr_cc));
             } else if (fwd >= 0) {
                 add_fwd(tr_cc, fwd, 1);
@@ -3453,6 +3493,8 @@ bool tr_par_enabled(void) {
 }
 
 static bool emit_peep_tbz_internal(const Insn *list, int i, u64 target, int reg, int bit, int nz, u32 **insn_arm) {
+    if (tr_peel_pass0 && target == tr_peel_loop_rip)
+        return false;
     u32 *back = internal_target(target, i);
     int fwd = back ? -1 : forward_target_idx(target, i + 1);
     bool back_ok = back && (back - tr_cc) >= -(1 << 13) + 16 && (back - tr_cc) < (1 << 13) - 16;
@@ -3502,7 +3544,9 @@ static bool emit_peep_cmp_pow2_jcc(const Insn *in, const Insn *nx, int idx, u32 
     i64 dd = direct ? (direct - tr_cc) : 0;
     if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
         direct = NULL;
-    if (back) {
+    if (try_add_peel_fix(tr_cc, nx->target, 0)) {
+        b_cond(acc, 0);
+    } else if (back) {
         b_cond(acc, (int)(back - tr_cc));
     } else if (fwd >= 0) {
         add_fwd(tr_cc, fwd, 0);
@@ -3748,7 +3792,9 @@ static bool tr_try_emit_pmovmskb_jcc_t1(const Insn *list, int i, int count, cons
         i64 dd = direct ? (direct - tr_cc) : 0;
         if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
             direct = NULL;
-        if (back) {
+        if (try_add_peel_fix(tr_cc, in2->target, 0)) {
+            cbz(0, 1, S0, 0);
+        } else if (back) {
             cbz(0, 1, S0, (int)(back - tr_cc));
         } else if (fwd >= 0) {
             add_fwd(tr_cc, fwd, 0);
@@ -3764,7 +3810,9 @@ static bool tr_try_emit_pmovmskb_jcc_t1(const Insn *list, int i, int count, cons
         u32 *skip_nz = tr_cc;
         cbz(0, 1, S0, 0);
         ext_emit_pmovmskb_exact(pm_rd, pm_src, pm_256, hi_vr);
-        if (back) {
+        if (try_add_peel_fix(tr_cc, in2->target, 1)) {
+            b_rel(0);
+        } else if (back) {
             b_rel((int)(back - tr_cc));
         } else if (fwd >= 0) {
             add_fwd(tr_cc, fwd, 1);
@@ -4040,6 +4088,255 @@ typedef struct {
     bool overflow;
 } ColdEmitOut;
 
+static bool ymm_op_drops_cache(const Insn *in) {
+    u8 op = in->op;
+    if (op == OP_EXT)
+        return ext_insn_ymm_slot_limit(in) == 0;
+    return op == OP_SSE || op == OP_X87 || op == OP_LDMXCSR || op == OP_STMXCSR ||
+           op == OP_FXSAVE || op == OP_FXRSTOR || op == OP_STRING ||
+           op == OP_JCC || op == OP_JRCXZ || op == OP_JMP ||
+           op == OP_JMPI || op == OP_CALL || op == OP_CALLI || op == OP_RET ||
+           op == OP_FAR || is_monitor_or_stop_op(op);
+}
+
+// O(N) backward pass over [ph_lo..ph_hi] computing per-instruction Belady next-use distances
+// and rewrite-before-flush masks for YMM8..15.
+static void compute_ymm_hints(const Insn *list, int ph_lo, int ph_hi, const bool *is_target,
+                              int loop_L, u8 ph_kind, YmmInsnHint *hints) {
+    u16 next_rd[8], next_wr[8];
+    for (int r = 0; r < 8; r++) {
+        next_rd[r] = 0xFFFFu;
+        next_wr[r] = 0xFFFFu;
+    }
+    for (int i = ph_hi; i >= ph_lo; i--) {
+        const Insn *in = &list[i];
+        u8 rw_mask = 0;
+        for (int r = 0; r < 8; r++) {
+            hints[i].next_use[r] = next_rd[r];
+            if (next_wr[r] <= 11u)
+                rw_mask |= (u8)(1u << r);
+        }
+        hints[i].rewrite_mask = rw_mask;
+
+        for (int r = 0; r < 8; r++) {
+            if (next_rd[r] < 0xFFFEu) next_rd[r]++;
+            if (next_wr[r] < 0xFFFEu) next_wr[r]++;
+        }
+
+        if (ymm_op_drops_cache(in)) {
+            for (int r = 0; r < 8; r++) {
+                next_rd[r] = 0xFFFFu;
+                next_wr[r] = 0xFFFFu;
+            }
+        } else if (in->op == OP_EXT) {
+            u16 rd16 = 0, wr16 = 0;
+            ext_insn_ymm_rw(in, &rd16, &wr16);
+            u8 rd = (u8)(rd16 >> 8);
+            u8 wr = (u8)(wr16 >> 8);
+            for (int r = 0; r < 8; r++) {
+                if ((wr >> r) & 1u)
+                    next_rd[r] = 0xFFFFu;
+                if ((rd >> r) & 1u)
+                    next_rd[r] = 1u;
+                if ((wr >> r) & 1u)
+                    next_wr[r] = 1u;
+            }
+        }
+        if (!ext_insn_is_cache_safe_nonfaulting(in)) {
+            for (int r = 0; r < 8; r++)
+                next_wr[r] = 0xFFFFu;
+        }
+        bool cfg_join = (is_target[i] && !(i == loop_L && ph_kind == 2)) ||
+                        (i > ph_lo && (is_uncond_term_op(list[i - 1].op) || list[i - 1].next != in->rip));
+        if (cfg_join) {
+            for (int r = 0; r < 8; r++) {
+                next_rd[r] = 0xFFFFu;
+                next_wr[r] = 0xFFFFu;
+            }
+        }
+    }
+}
+
+static bool find_unique_ymm_loop(const Insn *list, int count, const int *tgt_idx, const int *fall_idx,
+                                 int *out_L, int *out_R) {
+    int L = -1, R = -1;
+    int back_cnt = 0;
+    for (int i = 0; i < count; i++) {
+        u8 op = list[i].op;
+        if (op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) {
+            int t = tgt_idx[i];
+            if (t >= 0 && t <= i) {
+                if (L < 0) L = t;
+                else if (t != L) return false;
+                if (i > R) R = i;
+                back_cnt++;
+            }
+        }
+        if (i + 1 < count && !is_uncond_term_op(op) && list[i].next != list[i + 1].rip) {
+            int f = fall_idx[i];
+            if (f >= 0 && f <= i) {
+                if (L < 0) L = f;
+                else if (f != L) return false;
+                if (i > R) R = i;
+                back_cnt++;
+            }
+        }
+    }
+    if (L < 0 || R < L || back_cnt <= 0 || back_cnt > 16)
+        return false;
+    int body_len = R - L + 1;
+    if (body_len < 2 || body_len > 64)
+        return false;
+    for (int i = 0; i < L; i++) {
+        int t = tgt_idx[i], f = fall_idx[i];
+        if ((t > L && t <= R) || (f > L && f <= R))
+            return false;
+    }
+    for (int k = L; k <= R; k++) {
+        u8 op = list[k].op;
+        if (op == OP_CALL || op == OP_CALLI || op == OP_JMPI || op == OP_RET ||
+            op == OP_SSE || op == OP_X87 || op == OP_LDMXCSR || op == OP_STMXCSR ||
+            op == OP_FXSAVE || op == OP_FXRSTOR || op == OP_STRING ||
+            op == OP_PUSH || op == OP_POP || op == OP_PUSHA || op == OP_LEAVE ||
+            op == OP_ENTER || op == OP_POPF || op == OP_BAD || op == OP_UD ||
+            op == OP_FAR || is_monitor_or_stop_op(op))
+            return false;
+    }
+    *out_L = L;
+    *out_R = R;
+    return true;
+}
+
+// Detect live-in (loop-carried / loop-invariant) YMM8..15 registers inside a unique inner loop
+// [loop_L..loop_R] that can be pinned CLEAN (write-through) across Pass 1 iterations.
+static int detect_peel_ymm_loop(const Insn *list, int loop_L, int loop_R, const bool *is_target,
+                                u8 *out_regs, bool *out_wrote256) {
+    *out_wrote256 = false;
+    bool prefix_vex = false;
+    bool prefix_wrote256 = false;
+    for (int k = loop_L; k <= loop_R; k++) {
+        if (k > loop_L && is_target[k])
+            break;
+        const Insn *kin = &list[k];
+        if (ext_insn_is_vex_avx(kin)) {
+            prefix_vex = true;
+            if (ext_insn_writes_256_public(kin))
+                prefix_wrote256 = true;
+        }
+        u8 op = kin->op;
+        if (op == OP_JCC || op == OP_JRCXZ || op == OP_JMP || is_uncond_term_op(op))
+            break;
+    }
+    if (!prefix_vex)
+        return 0;
+
+    int max_slots = 6;
+    u8 uncond_killed = 0;
+    u8 live_in = 0;
+    u8 any_y8_15 = 0;
+    u16 rd_cnt[8] = {0}, wr_cnt[8] = {0};
+    bool prefix_open = true;
+
+    for (int k = loop_L; k <= loop_R; k++) {
+        const Insn *kin = &list[k];
+        if (k > loop_L && is_target[k])
+            prefix_open = false;
+        if (kin->op == OP_EXT) {
+            int keep = ext_insn_ymm_slot_limit(kin);
+            if (keep < max_slots)
+                max_slots = keep;
+            if (max_slots == 0)
+                return 0;
+            u16 rd16 = 0, wr16 = 0;
+            ext_insn_ymm_rw(kin, &rd16, &wr16);
+            u8 rd = (u8)(rd16 >> 8), wr = (u8)(wr16 >> 8);
+            any_y8_15 |= (u8)(rd | wr);
+            for (int r = 0; r < 8; r++) {
+                if ((rd >> r) & 1u) {
+                    rd_cnt[r]++;
+                    if (!((uncond_killed >> r) & 1u))
+                        live_in |= (u8)(1u << r);
+                }
+                if ((wr >> r) & 1u) {
+                    wr_cnt[r]++;
+                    if (prefix_open)
+                        uncond_killed |= (u8)(1u << r);
+                }
+            }
+        }
+        u8 op = kin->op;
+        if (op == OP_JCC || op == OP_JRCXZ || op == OP_JMP)
+            prefix_open = false;
+    }
+
+    if (max_slots <= 0)
+        return 0;
+    if (!live_in) {
+        if (prefix_wrote256 && any_y8_15)
+            *out_wrote256 = true;
+        return 0;
+    }
+
+    // Rank live-in registers by read frequency (ties: read-only constants first).
+    u8 order[8];
+    int ncand = 0;
+    for (int r = 0; r < 8; r++) {
+        if ((live_in >> r) & 1u)
+            order[ncand++] = (u8)r;
+    }
+    for (int a = 0; a < ncand; a++) {
+        for (int b = a + 1; b < ncand; b++) {
+            int ra = order[a], rb = order[b];
+            bool b_better = (rd_cnt[rb] > rd_cnt[ra]) ||
+                            (rd_cnt[rb] == rd_cnt[ra] && wr_cnt[rb] == 0 && wr_cnt[ra] > 0);
+            if (b_better) {
+                order[a] = (u8)rb;
+                order[b] = (u8)ra;
+            }
+        }
+    }
+
+    int cnt = ncand < max_slots ? ncand : max_slots;
+    while (cnt > 0) {
+        u8 pin_bits = 0;
+        for (int s = 0; s < cnt; s++)
+            pin_bits |= (u8)(1u << order[s]);
+        int dyn_avail = max_slots - cnt;
+        bool slack_ok = true;
+        for (int k = loop_L; k <= loop_R; k++) {
+            if (ext_insn_peel_dyn_need(&list[k], pin_bits) > dyn_avail) {
+                slack_ok = false;
+                break;
+            }
+        }
+        if (slack_ok)
+            break;
+        cnt--;
+    }
+
+    for (int s = 0; s < cnt; s++)
+        out_regs[s] = (u8)(8 + order[s]);
+    *out_wrote256 = prefix_wrote256;
+    return cnt;
+}
+
+static void emit_direct_exit(u64 target_rip, const Insn *from_in) {
+    u32 *direct = (!is_monitor_or_stop_op(from_in->op) && from_in->op != OP_POPF)
+                      ? try_direct_link_target(cur_key, cur_entry_rip, cur_page, target_rip, cur_single)
+                      : NULL;
+    i64 dd = direct ? (direct - tr_cc) : 0;
+    if (direct && dd >= -(1 << 25) && dd < (1 << 25)) {
+        b_rel((int)dd);
+    } else {
+        u32 *svc_site = tr_cc;
+        svc(SVC_DIRECT);
+        tr_aot_note_cc_branch(svc_site, AOT_CC_DIRECT, tr_cc);
+        stub_lit(target_rip);
+    }
+}
+
+static _Thread_local YmmInsnHint tr_ymm_hints[MAX_INSNS];
+
 // Shared cold emission engine: writes ARM64 into `start` (either live cc_base or thread-local ParScratch.code)
 // and PcMap into `pcm_dst[0..pcm_cap)`. Zero shared mutable global writes when `tr_par_active == true`.
 static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u64 frame0, u64 frame1,
@@ -4059,6 +4356,10 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
     insn_total = count;
     pend_count = 0;
     fwd_count = 0;
+    peel_fix_count = 0;
+    tr_peel_pass0 = false;
+    tr_peel_loop_rip = 0;
+    tr_peel_phase_lo = 0;
     tr_ad_page = ~0ULL;
     if (tr_aot_active && !single && frame1 == ~0ULL && !cfg.profile_compile_inputs) {
         tr_aot_block_start = start;
@@ -4185,517 +4486,650 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
     if (t2_head_i == 0)
         t2_patch_off = 0U;
 
+    u8 peel_ymm_regs[6] = {0};
+    int peel_ymm_cnt = 0;
+    bool peel_ymm_wrote256 = false;
+    int loop_L = -1, loop_R = -1;
+    bool peel_self_loop = false;
+    if (tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active &&
+        find_unique_ymm_loop(list, count, tgt_idx, fall_idx, &loop_L, &loop_R) &&
+        (!pcm_cap || (u32)(count + (loop_R - loop_L + 1) + 8) <= pcm_cap)) {
+        peel_ymm_cnt = detect_peel_ymm_loop(list, loop_L, loop_R, is_target, peel_ymm_regs, &peel_ymm_wrote256);
+        if (peel_ymm_cnt > 0 || peel_ymm_wrote256)
+            peel_self_loop = true;
+    }
+
+    typedef struct {
+        int lo, hi;
+        u8 kind; // 0 = normal/prologue, 1 = peel_pass0, 2 = peel_pass1, 3 = epilogue
+    } TrPhase;
+    TrPhase phases[4];
+    int nphases = 0;
+    if (peel_self_loop) {
+        if (loop_L > 0)
+            phases[nphases++] = (TrPhase){0, loop_L - 1, 0};
+        phases[nphases++] = (TrPhase){loop_L, loop_R, 1};
+        phases[nphases++] = (TrPhase){loop_L, loop_R, 2};
+        if (loop_R + 1 < count)
+            phases[nphases++] = (TrPhase){loop_R + 1, count - 1, 3};
+    } else {
+        phases[nphases++] = (TrPhase){0, count - 1, 0};
+    }
+
     u32 pcm_n = 0;
     int pcmap_suppress_until = -1;
     tr_alignment_forget();
     u32 *run_done = NULL;
     int run_end = -1;
-    for (int i = 0; i < count; i++) {
-        if (code_cap && (u32)(tr_cc - start) + 1024U >= code_cap) {
-            out->overflow = true;
-            return;
-        }
-        if (i == run_end) {
-            *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
-            run_done = NULL;
-        }
-        const Insn *in = &list[i];
-        bool prev_fell_through = i > 0 && !is_uncond_term_op(list[i - 1].op) && list[i - 1].next == in->rip;
-        if (is_target[i]) {
-            if (prev_fell_through) {
-                if (tr_sha1_rev_mask)
-                    ext_sha1_rev_flush_all();
-                if (ext_ymm_cache_has_dirty())
-                    ext_ymm_cache_flush_dirty();
+    u32 *ymm_last_pcmap_cc = NULL;
+    for (int ph = 0; ph < nphases; ph++) {
+        int ph_lo = phases[ph].lo, ph_hi = phases[ph].hi;
+        u8 ph_kind = phases[ph].kind;
+        tr_peel_pass0 = (ph_kind == 1);
+        tr_peel_loop_rip = (ph_kind == 1) ? list[loop_L].rip : 0;
+        tr_peel_phase_lo = ph_lo;
+
+        if (tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active)
+            compute_ymm_hints(list, ph_lo, ph_hi, is_target, loop_L, ph_kind, tr_ymm_hints);
+
+        if (ph_kind == 2) {
+            u32 *preload_entry = tr_cc;
+            for (int pf = 0; pf < peel_fix_count; pf++)
+                fix(peel_fix[pf].site, peel_fix[pf].form, preload_entry);
+            peel_fix_count = 0;
+            if (peel_ymm_cnt > 0 || peel_ymm_wrote256) {
+                if (peel_ymm_cnt > 0 || ((((u32)(tr_cc - start)) & 15u) != 0)) {
+                    if (pcm_cap && pcm_n >= pcm_cap) {
+                        tr_peel_pass0 = false; tr_peel_loop_rip = 0; tr_peel_phase_lo = 0;
+                        out->overflow = true;
+                        return;
+                    }
+                    pcm_dst[pcm_n].arm_word = (u16)(preload_entry - start);
+                    pcm_dst[pcm_n].rip_off = (u16)(list[loop_L].rip - rip);
+                    pcm_n++;
+                }
+                if (peel_ymm_cnt > 0)
+                    ext_ymm_cache_emit_preload(peel_ymm_regs, peel_ymm_cnt);
+                while ((((u32)(tr_cc - start)) & 15u) != 0)
+                    E(WORD_NOP); // 64B cache-line-align Pass 1 hot loop header (fast_entry) relative to start
             }
             tr_ad_page = ~0ULL;
             tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
             pcmap_suppress_until = -1;
+            tr_alignment_forget();
+            sse_mmx_cache_reset();
+            ext_sha1_reset();
+            if (peel_ymm_cnt > 0 || peel_ymm_wrote256)
+                ext_ymm_cache_pin_loop(peel_ymm_regs, peel_ymm_cnt, peel_ymm_wrote256);
+            else
+                ext_ymm_cache_reset();
+            run_done = NULL;
+            run_end = -1;
+            ymm_last_pcmap_cc = NULL;
+        } else if (ph_kind == 3 && peel_self_loop) {
+            tr_ad_page = ~0ULL;
+            tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+            pcmap_suppress_until = -1;
+            tr_alignment_forget();
             ext_ymm_cache_reset();
             sse_mmx_cache_reset();
             ext_sha1_reset();
+            run_done = NULL;
+            run_end = -1;
+            ymm_last_pcmap_cc = NULL;
         }
-        if (ext_ymm_cache_has_dirty() &&
-            (in->op != OP_EXT || in->memop || is_target[i] || ext_ymm_cache_dirty_run() >= 8)) {
-            ext_ymm_cache_flush_dirty();
-        }
-        if (in->op == OP_SSE || in->op == OP_LDMXCSR || in->op == OP_STMXCSR || in->op == OP_X87) {
-            ext_ymm_cache_flush_and_drop();
-        }
-        if ((!tr_opt_peep && in->op != OP_SSE && in->op != OP_EXT) ||
-            (tr_opt_peep && !ad_page_safe_op(in->op))) {
-            tr_ad_page = ~0ULL;
-        }
-        if (!ext_sha1_commutes(in))
-            ext_sha1_rev_flush_all();
-        if (is_target[i] || !tr_alignment_keeps(in))
-            tr_alignment_forget();
-        if (i == 0 && t2_head_i == 0) {
-            insn_arm[0] = start;
-        } else {
-            insn_arm[i] = tr_cc;
-        }
-        if (i)
-            block_stats_add_words(sdelta, list[i - 1].op, (u32)(tr_cc - insn_arm[i - 1]));
-        block_stats_add_insn(sdelta, in->op);
-        if (!ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until) {
-            if (pcm_cap && pcm_n >= pcm_cap) {
+
+        for (int i = ph_lo; i <= ph_hi; i++) {
+            if (code_cap && (u32)(tr_cc - start) + 1024U >= code_cap) {
+                tr_peel_pass0 = false; tr_peel_loop_rip = 0; tr_peel_phase_lo = 0;
                 out->overflow = true;
                 return;
             }
-            pcm_dst[pcm_n].arm_word = (u16)(tr_cc - start);
-            pcm_dst[pcm_n].rip_off = (u16)(in->rip - rip);
-            pcm_n++;
-        }
-        if (i > 0 && i == t2_head_i) {
-            t2_patch_off = (u32)(tr_cc - start);
-            E(WORD_NOP);
-        }
-        if (!run_done && !single && !ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until) {
-            int len = stack_run_len(list, i, count, is_target, t2_head_i);
-            if (len) {
-                run_done = emit_stack_run(in, len);
-                run_end = i + len;
+            if (i == run_end) {
+                *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
+                run_done = NULL;
             }
-        }
+            const Insn *in = &list[i];
+            bool prev_fell_through = i > ph_lo && !is_uncond_term_op(list[i - 1].op) && list[i - 1].next == in->rip;
+            if (is_target[i] && !(ph_kind == 2 && i == loop_L)) {
+                if (prev_fell_through) {
+                    if (tr_sha1_rev_mask)
+                        ext_sha1_rev_flush_all();
+                    if (ext_ymm_cache_has_dirty())
+                        ext_ymm_cache_flush_dirty();
+                }
+                tr_ad_page = ~0ULL;
+                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                pcmap_suppress_until = -1;
+                if (ph_kind == 2 && (peel_ymm_cnt > 0 || peel_ymm_wrote256))
+                    ext_ymm_cache_pin_loop(peel_ymm_regs, peel_ymm_cnt, peel_ymm_wrote256);
+                else
+                    ext_ymm_cache_reset();
+                sse_mmx_cache_reset();
+                ext_sha1_reset();
+            }
+            if (ext_ymm_cache_has_dirty() &&
+                (!ext_insn_is_cache_safe_nonfaulting(in) || single ||
+                 ext_ymm_cache_dirty_run() >= 12 ||
+                 (ymm_last_pcmap_cc && (tr_cc - ymm_last_pcmap_cc) >= 40))) {
+                ext_ymm_cache_flush_dirty();
+            }
+            if (in->op == OP_SSE || in->op == OP_LDMXCSR || in->op == OP_STMXCSR || in->op == OP_X87 ||
+                in->op == OP_FXSAVE || in->op == OP_FXRSTOR || in->op == OP_STRING ||
+                in->op == OP_JMPI || in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_RET ||
+                in->op == OP_FAR || is_monitor_or_stop_op(in->op)) {
+                ext_ymm_cache_flush_and_drop();
+            } else if (in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP) {
+                if (ph_kind == 2 && (peel_ymm_cnt > 0 || peel_ymm_wrote256))
+                    ext_ymm_cache_drop_unpinned();
+                else
+                    ext_ymm_cache_flush_and_drop();
+            }
+            ext_ymm_cache_set_defer(!single);
+            ext_ymm_cache_set_hint((tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active) ? &tr_ymm_hints[i] : NULL);
+            if ((!tr_opt_peep && in->op != OP_SSE && in->op != OP_EXT) ||
+                (tr_opt_peep && !ad_page_safe_op(in->op))) {
+                tr_ad_page = ~0ULL;
+            }
+            if (!ext_sha1_commutes(in))
+                ext_sha1_rev_flush_all();
+            if (is_target[i] || !tr_alignment_keeps(in))
+                tr_alignment_forget();
+            if (ph_kind != 2 && i == 0 && t2_head_i == 0) {
+                insn_arm[0] = start;
+            } else {
+                insn_arm[i] = tr_cc;
+            }
+            if (i > ph_lo)
+                block_stats_add_words(sdelta, list[i - 1].op, (u32)(tr_cc - insn_arm[i - 1]));
+            block_stats_add_insn(sdelta, in->op);
+            if (!ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until) {
+                if (pcm_cap && pcm_n >= pcm_cap) {
+                    tr_peel_pass0 = false; tr_peel_loop_rip = 0; tr_peel_phase_lo = 0;
+                    out->overflow = true;
+                    return;
+                }
+                pcm_dst[pcm_n].arm_word = (u16)(tr_cc - start);
+                pcm_dst[pcm_n].rip_off = (u16)(in->rip - rip);
+                pcm_n++;
+                ymm_last_pcmap_cc = tr_cc;
+            }
+            if (ph_kind != 2 && i > 0 && i == t2_head_i) {
+                t2_patch_off = (u32)(tr_cc - start);
+                E(WORD_NOP);
+            }
+            if (!run_done && !single && !ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until) {
+                int len = stack_run_len(list, i, ph_hi + 1, is_target, t2_head_i);
+                if (len) {
+                    run_done = emit_stack_run(in, len);
+                    run_end = i + len;
+                }
+            }
 
-        // P1-A multi-instruction peephole fusions (adjacent non-target pairs).
-        bool fused = false;
-        if (tr_opt_peep && !single && in->op == OP_EXT) {
-            int sxt_consumed = 0, sxt_dead_until = -1;
-            if (ext_try_emit_sxt_madd_dot(list, i, count, is_target, &sxt_consumed, &sxt_dead_until)) {
-                for (int k = 1; k < sxt_consumed; k++) {
-                    insn_arm[i + k] = insn_arm[i];
-                    block_stats_add_insn(sdelta, list[i + k].op);
+            // P1-A multi-instruction peephole fusions (adjacent non-target pairs within [ph_lo..ph_hi]).
+            bool fused = false;
+            if (tr_opt_peep && !single && in->op == OP_EXT) {
+                int sxt_consumed = 0, sxt_dead_until = -1;
+                if (ext_try_emit_sxt_madd_dot(list, i, ph_hi + 1, is_target, &sxt_consumed, &sxt_dead_until)) {
+                    for (int k = 1; k < sxt_consumed; k++) {
+                        insn_arm[i + k] = insn_arm[i];
+                        block_stats_add_insn(sdelta, list[i + k].op);
+                    }
+                    if (sxt_dead_until > pcmap_suppress_until)
+                        pcmap_suppress_until = sxt_dead_until;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                    i += sxt_consumed - 1;
+                    fused = true;
                 }
-                if (sxt_dead_until > pcmap_suppress_until)
-                    pcmap_suppress_until = sxt_dead_until;
-                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                i += sxt_consumed - 1;
-                fused = true;
             }
-        }
-        if (!fused && tr_opt_peep && !single && i + 1 < count && !is_target[i + 1] && in->next == list[i + 1].rip) {
-            const Insn *nx = &list[i + 1];
-            int madd_consumed = 0;
-            if (tr_try_emit_pmovmskb_jcc_t1(list, i, count, is_target, live_after, insn_arm)) {
-                block_stats_add_insn(sdelta, list[i + 1].op);
-                block_stats_add_insn(sdelta, list[i + 2].op);
-                i += 2;
-                fused = true;
-            } else if (!tr_sha1_rev_mask &&
-                       ext_try_emit_pmovmskb_tzcnt((i > 0 && list[i - 1].next == in->rip) ? &list[i - 1] : NULL,
-                                                   in, nx, is_target[i], live_after[i + 1])) {
-                update_zext(nx);
-                insn_arm[i + 1] = insn_arm[i];
-                block_stats_add_insn(sdelta, nx->op);
-                i++;
-                fused = true;
-            } else if (in->op == OP_EXT && nx->op == OP_EXT &&
-                ext_try_emit_madd_dot(list, i, count, is_target, &madd_consumed)) {
-                for (int k = 1; k < madd_consumed; k++) {
-                    insn_arm[i + k] = insn_arm[i];
-                    block_stats_add_insn(sdelta, list[i + k].op);
-                }
-                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                i += madd_consumed - 1;
-                fused = true;
-            } else if (in->op == OP_SSE && nx->op == OP_SSE &&
-                       sse_try_emit_madd_dot(list, i, count, is_target, &madd_consumed)) {
-                for (int k = 1; k < madd_consumed; k++) {
-                    insn_arm[i + k] = insn_arm[i];
-                    block_stats_add_insn(sdelta, list[i + k].op);
-                }
-                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                i += madd_consumed - 1;
-                fused = true;
-            } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
-                int cbz_reg = -1, cbz_sf = 0;
-                if (in->sub == ALU_TEST && !in->has_imm && in->rm_reg && !in->high_reg && !in->high_rm && in->reg == in->rm) {
-                    if (in->sz == 4 || in->sz == 8) {
-                        cbz_reg = in->rm;
-                        cbz_sf = in->sz == 8;
-                    } else if (in->sz == 1 && (tr_zext8 & (1u << in->rm))) {
-                        cbz_reg = in->rm;
-                        cbz_sf = 0;
-                    } else if (in->sz == 2 && (tr_zext16 & (1u << in->rm))) {
-                        cbz_reg = in->rm;
-                        cbz_sf = 0;
-                    }
-                } else if (in->sub == ALU_CMP && in->has_imm && in->imm == 0 && in->rm_reg && !in->high_rm) {
-                    if (in->sz == 4 || in->sz == 8) {
-                        cbz_reg = in->rm;
-                        cbz_sf = in->sz == 8;
-                    } else if (in->sz == 1 && (tr_zext8 & (1u << in->rm))) {
-                        cbz_reg = in->rm;
-                        cbz_sf = 0;
-                    } else if (in->sz == 2 && (tr_zext16 & (1u << in->rm))) {
-                        cbz_reg = in->rm;
-                        cbz_sf = 0;
-                    }
-                }
-                if (cbz_reg >= 0) {
-                    u32 *back = internal_target(nx->target, i);
-                    int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
-                    u32 *direct = (back || fwd >= 0) ? NULL : try_direct_link_target(cur_key, cur_entry_rip, cur_page, nx->target, cur_single);
-                    i64 dd = direct ? (direct - tr_cc) : 0;
-                    if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
-                        direct = NULL;
-                    if (back) {
-                        cbz(nx->cc == 5, cbz_sf, cbz_reg, (int)(back - tr_cc));
-                    } else if (fwd >= 0) {
-                        add_fwd(tr_cc, fwd, 0);
-                        cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
-                    } else if (direct) {
-                        cbz(nx->cc == 5, cbz_sf, cbz_reg, (int)dd);
-                    } else {
-                        add_pending(tr_cc, nx->target, SVC_JCC, 0);
-                        cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
-                    }
+            if (!fused && tr_opt_peep && !single && i + 1 <= ph_hi && !is_target[i + 1] && in->next == list[i + 1].rip) {
+                const Insn *nx = &list[i + 1];
+                int madd_consumed = 0;
+                if (tr_try_emit_pmovmskb_jcc_t1(list, i, ph_hi + 1, is_target, live_after, insn_arm)) {
+                    if (ph_kind == 2 && (peel_ymm_cnt > 0 || peel_ymm_wrote256))
+                        ext_ymm_cache_drop_unpinned();
+                    else
+                        ext_ymm_cache_reset();
+                    block_stats_add_insn(sdelta, list[i + 1].op);
+                    block_stats_add_insn(sdelta, list[i + 2].op);
+                    i += 2;
+                    fused = true;
+                } else if (!tr_sha1_rev_mask &&
+                           ext_try_emit_pmovmskb_tzcnt((i > ph_lo && list[i - 1].next == in->rip) ? &list[i - 1] : NULL,
+                                                       in, nx, is_target[i], live_after[i + 1])) {
+                    update_zext(nx);
                     insn_arm[i + 1] = insn_arm[i];
                     block_stats_add_insn(sdelta, nx->op);
                     i++;
                     fused = true;
-                } else if (!tr_precise_flags && in->rm_reg && !in->high_rm && (in->sz == 4 || in->sz == 8) &&
-                           (((nx->cc == 8 || nx->cc == 9) && in->sub == ALU_TEST && !in->has_imm && !in->high_reg && in->reg == in->rm) ||
-                            ((nx->cc == 12 || nx->cc == 13) && in->sub == ALU_CMP && in->has_imm && in->imm == 0))) {
-                    // 1b) TEST r, r + JS/JNS or CMP r, 0 + JL/JGE -> TBZ/TBNZ #(bits-1) (internal target).
-                    int bit = (in->sz == 8) ? 63 : 31;
-                    int nz = (nx->cc == 8 || nx->cc == 12) ? 1 : 0;
-                    if (emit_peep_tbz_internal(list, i, nx->target, in->rm, bit, nz, insn_arm)) {
+                } else if (in->op == OP_EXT && nx->op == OP_EXT &&
+                    ext_try_emit_madd_dot(list, i, ph_hi + 1, is_target, &madd_consumed)) {
+                    for (int k = 1; k < madd_consumed; k++) {
+                        insn_arm[i + k] = insn_arm[i];
+                        block_stats_add_insn(sdelta, list[i + k].op);
+                    }
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                    i += madd_consumed - 1;
+                    fused = true;
+                } else if (in->op == OP_SSE && nx->op == OP_SSE &&
+                           sse_try_emit_madd_dot(list, i, ph_hi + 1, is_target, &madd_consumed)) {
+                    for (int k = 1; k < madd_consumed; k++) {
+                        insn_arm[i + k] = insn_arm[i];
+                        block_stats_add_insn(sdelta, list[i + k].op);
+                    }
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                    i += madd_consumed - 1;
+                    fused = true;
+                } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
+                    int cbz_reg = -1, cbz_sf = 0;
+                    if (in->sub == ALU_TEST && !in->has_imm && in->rm_reg && !in->high_reg && !in->high_rm && in->reg == in->rm) {
+                        if (in->sz == 4 || in->sz == 8) {
+                            cbz_reg = in->rm;
+                            cbz_sf = in->sz == 8;
+                        } else if (in->sz == 1 && (tr_zext8 & (1u << in->rm))) {
+                            cbz_reg = in->rm;
+                            cbz_sf = 0;
+                        } else if (in->sz == 2 && (tr_zext16 & (1u << in->rm))) {
+                            cbz_reg = in->rm;
+                            cbz_sf = 0;
+                        }
+                    } else if (in->sub == ALU_CMP && in->has_imm && in->imm == 0 && in->rm_reg && !in->high_rm) {
+                        if (in->sz == 4 || in->sz == 8) {
+                            cbz_reg = in->rm;
+                            cbz_sf = in->sz == 8;
+                        } else if (in->sz == 1 && (tr_zext8 & (1u << in->rm))) {
+                            cbz_reg = in->rm;
+                            cbz_sf = 0;
+                        } else if (in->sz == 2 && (tr_zext16 & (1u << in->rm))) {
+                            cbz_reg = in->rm;
+                            cbz_sf = 0;
+                        }
+                    }
+                    if (cbz_reg >= 0) {
+                        u32 *back = internal_target(nx->target, i);
+                        int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
+                        u32 *direct = (back || fwd >= 0) ? NULL : try_direct_link_target(cur_key, cur_entry_rip, cur_page, nx->target, cur_single);
+                        i64 dd = direct ? (direct - tr_cc) : 0;
+                        if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
+                            direct = NULL;
+                        if (try_add_peel_fix(tr_cc, nx->target, 0)) {
+                            cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
+                        } else if (back) {
+                            cbz(nx->cc == 5, cbz_sf, cbz_reg, (int)(back - tr_cc));
+                        } else if (fwd >= 0) {
+                            add_fwd(tr_cc, fwd, 0);
+                            cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
+                        } else if (direct) {
+                            cbz(nx->cc == 5, cbz_sf, cbz_reg, (int)dd);
+                        } else {
+                            add_pending(tr_cc, nx->target, SVC_JCC, 0);
+                            cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
+                        }
+                        insn_arm[i + 1] = insn_arm[i];
                         block_stats_add_insn(sdelta, nx->op);
                         i++;
                         fused = true;
-                    }
-                } else if (in->sub == ALU_TEST && in->has_imm && (in->rm_reg || !tr_precise_flags)) {
-                    // 2) TEST r/m, #(1<<k) + JE/JNE -> TBZ/TBNZ (STRICTLY internal targets only; 14-bit range!).
-                    u64 m = in->sz == 1 ? (u8)in->imm : in->sz == 2 ? (u16)in->imm : in->sz == 4 ? (u32)in->imm : (u64)in->imm;
-                    if (m != 0 && (m & (m - 1)) == 0) {
-                        u32 *back = internal_target(nx->target, i);
-                        int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
-                        bool back_ok = back && (back - tr_cc) >= -(1 << 13) + 16 && (back - tr_cc) < (1 << 13) - 16;
-                        bool fwd_ok = false;
-                        if (fwd >= 0 && (fwd - (i + 1)) <= 48 && fwd_count < MAX_FWD_FIX) {
-                            fwd_ok = true;
-                            for (int k = i + 2; k < fwd; k++) {
-                                u8 kop = list[k].op;
-                                if (kop == OP_EXT || kop == OP_SSE || kop == OP_X87 || kop == OP_STRING) {
-                                    fwd_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if (back_ok || fwd_ok) {
-                            int bit = __builtin_ctzll(m);
-                            int treg;
-                            if (in->rm_reg) {
-                                treg = gpr_phys(in->rm, in->high_rm);
-                                if (in->high_rm)
-                                    bit += 8;
-                            } else {
-                                ldst(1, in->sz, S0, addr_prepare(in, in->sz));
-                                treg = S0;
-                            }
-                            if (back_ok) {
-                                tbz(nx->cc == 5, treg, bit, (int)(back - tr_cc));
-                            } else {
-                                add_fwd(tr_cc, fwd, 2);
-                                tbz(nx->cc == 5, treg, bit, 0);
-                            }
-                            insn_arm[i + 1] = insn_arm[i];
+                    } else if (!tr_precise_flags && in->rm_reg && !in->high_rm && (in->sz == 4 || in->sz == 8) &&
+                               (((nx->cc == 8 || nx->cc == 9) && in->sub == ALU_TEST && !in->has_imm && !in->high_reg && in->reg == in->rm) ||
+                                ((nx->cc == 12 || nx->cc == 13) && in->sub == ALU_CMP && in->has_imm && in->imm == 0))) {
+                        // 1b) TEST r, r + JS/JNS or CMP r, 0 + JL/JGE -> TBZ/TBNZ #(bits-1) (internal target).
+                        int bit = (in->sz == 8) ? 63 : 31;
+                        int nz = (nx->cc == 8 || nx->cc == 12) ? 1 : 0;
+                        if (emit_peep_tbz_internal(list, i, nx->target, in->rm, bit, nz, insn_arm)) {
                             block_stats_add_insn(sdelta, nx->op);
                             i++;
                             fused = true;
                         }
-                    }
-                }
-            } else if (in->op == OP_SETCC && in->rm_reg && !in->high_rm &&
-                       nx->op == OP_MOVZX && nx->rm_reg && !nx->high_rm &&
-                       nx->srcsz == 1 && nx->sz >= 4 && nx->rm == in->rm && nx->reg == in->rm) {
-                // 2b) SETcc r8; MOVZX r32/64, r8 (same reg) -> single CSET (1 insn vs 3).
-                int acc = x86_to_arm_cc[in->cc];
-                if (acc < 0) {
-                    emit_parity(nx->reg);
-                    if (in->cc == 11)
-                        E(0x52000000u | (u32)nx->reg << 5 | (u32)nx->reg); // eor wd, wd, #1
-                } else {
-                    cset(nx->reg, acc);
-                }
-                u16 bit = (u16)(1u << nx->reg);
-                tr_zext8 |= bit;
-                tr_zext16 |= bit;
-                tr_const_gpr_mask &= (u16)~bit;
-                insn_arm[i + 1] = insn_arm[i];
-                block_stats_add_insn(sdelta, nx->op);
-                i++;
-                fused = true;
-            } else if (in->op == OP_BT && in->sub == 0 && in->has_imm && in->rm_reg && in->sz >= 4 &&
-                       nx->op == OP_JCC && (nx->cc == 2 || nx->cc == 3) && live_after[i + 1] == 0) {
-                // 2c) BT r32/64, imm; JC/JNC -> TBNZ/TBZ (internal target within 14-bit range).
-                u32 *back = internal_target(nx->target, i);
-                int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
-                bool back_ok = back && (back - tr_cc) >= -(1 << 13) + 16 && (back - tr_cc) < (1 << 13) - 16;
-                bool fwd_ok = false;
-                if (fwd >= 0 && (fwd - (i + 1)) <= 48 && fwd_count < MAX_FWD_FIX) {
-                    fwd_ok = true;
-                    for (int k = i + 2; k < fwd; k++) {
-                        u8 kop = list[k].op;
-                        if (kop == OP_EXT || kop == OP_SSE || kop == OP_X87 || kop == OP_STRING) {
-                            fwd_ok = false;
-                            break;
+                    } else if (in->sub == ALU_TEST && in->has_imm && (in->rm_reg || !tr_precise_flags) &&
+                               !(tr_peel_pass0 && nx->target == tr_peel_loop_rip)) {
+                        // 2) TEST r/m, #(1<<k) + JE/JNE -> TBZ/TBNZ (STRICTLY internal targets only; 14-bit range!).
+                        u64 m = in->sz == 1 ? (u8)in->imm : in->sz == 2 ? (u16)in->imm : in->sz == 4 ? (u32)in->imm : (u64)in->imm;
+                        if (m != 0 && (m & (m - 1)) == 0) {
+                            u32 *back = internal_target(nx->target, i);
+                            int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
+                            bool back_ok = back && (back - tr_cc) >= -(1 << 13) + 16 && (back - tr_cc) < (1 << 13) - 16;
+                            bool fwd_ok = false;
+                            if (fwd >= 0 && (fwd - (i + 1)) <= 48 && fwd_count < MAX_FWD_FIX) {
+                                fwd_ok = true;
+                                for (int k = i + 2; k < fwd; k++) {
+                                    u8 kop = list[k].op;
+                                    if (kop == OP_EXT || kop == OP_SSE || kop == OP_X87 || kop == OP_STRING) {
+                                        fwd_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (back_ok || fwd_ok) {
+                                int bit = __builtin_ctzll(m);
+                                int treg;
+                                if (in->rm_reg) {
+                                    treg = gpr_phys(in->rm, in->high_rm);
+                                    if (in->high_rm)
+                                        bit += 8;
+                                } else {
+                                    ldst(1, in->sz, S0, addr_prepare(in, in->sz));
+                                    treg = S0;
+                                }
+                                if (back_ok) {
+                                    tbz(nx->cc == 5, treg, bit, (int)(back - tr_cc));
+                                } else {
+                                    add_fwd(tr_cc, fwd, 2);
+                                    tbz(nx->cc == 5, treg, bit, 0);
+                                }
+                                insn_arm[i + 1] = insn_arm[i];
+                                block_stats_add_insn(sdelta, nx->op);
+                                i++;
+                                fused = true;
+                            }
                         }
                     }
-                }
-                if (back_ok || fwd_ok) {
-                    int bit = (int)((u64)in->imm & (u64)(in->sz * 8 - 1));
-                    int nz = nx->cc == 2 ? 1 : 0; // cc==2 is JB/JC (CF==1 -> bit==1 -> TBNZ)
-                    if (back_ok) {
-                        tbz(nz, in->rm, bit, (int)(back - tr_cc));
+                } else if (in->op == OP_SETCC && in->rm_reg && !in->high_rm &&
+                           nx->op == OP_MOVZX && nx->rm_reg && !nx->high_rm &&
+                           nx->srcsz == 1 && nx->sz >= 4 && nx->rm == in->rm && nx->reg == in->rm) {
+                    // 2b) SETcc r8; MOVZX r32/64, r8 (same reg) -> single CSET (1 insn vs 3).
+                    int acc = x86_to_arm_cc[in->cc];
+                    if (acc < 0) {
+                        emit_parity(nx->reg);
+                        if (in->cc == 11)
+                            E(0x52000000u | (u32)nx->reg << 5 | (u32)nx->reg); // eor wd, wd, #1
                     } else {
-                        add_fwd(tr_cc, fwd, 2);
-                        tbz(nz, in->rm, bit, 0);
+                        cset(nx->reg, acc);
+                    }
+                    u16 bit = (u16)(1u << nx->reg);
+                    tr_zext8 |= bit;
+                    tr_zext16 |= bit;
+                    tr_const_gpr_mask &= (u16)~bit;
+                    insn_arm[i + 1] = insn_arm[i];
+                    block_stats_add_insn(sdelta, nx->op);
+                    i++;
+                    fused = true;
+                } else if (in->op == OP_BT && in->sub == 0 && in->has_imm && in->rm_reg && in->sz >= 4 &&
+                           nx->op == OP_JCC && (nx->cc == 2 || nx->cc == 3) && live_after[i + 1] == 0 &&
+                           !(tr_peel_pass0 && nx->target == tr_peel_loop_rip)) {
+                    // 2c) BT r32/64, imm; JC/JNC -> TBNZ/TBZ (internal target within 14-bit range).
+                    u32 *back = internal_target(nx->target, i);
+                    int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
+                    bool back_ok = back && (back - tr_cc) >= -(1 << 13) + 16 && (back - tr_cc) < (1 << 13) - 16;
+                    bool fwd_ok = false;
+                    if (fwd >= 0 && (fwd - (i + 1)) <= 48 && fwd_count < MAX_FWD_FIX) {
+                        fwd_ok = true;
+                        for (int k = i + 2; k < fwd; k++) {
+                            u8 kop = list[k].op;
+                            if (kop == OP_EXT || kop == OP_SSE || kop == OP_X87 || kop == OP_STRING) {
+                                fwd_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (back_ok || fwd_ok) {
+                        int bit = (int)((u64)in->imm & (u64)(in->sz * 8 - 1));
+                        int nz = nx->cc == 2 ? 1 : 0; // cc==2 is JB/JC (CF==1 -> bit==1 -> TBNZ)
+                        if (back_ok) {
+                            tbz(nz, in->rm, bit, (int)(back - tr_cc));
+                        } else {
+                            add_fwd(tr_cc, fwd, 2);
+                            tbz(nz, in->rm, bit, 0);
+                        }
+                        insn_arm[i + 1] = insn_arm[i];
+                        block_stats_add_insn(sdelta, nx->op);
+                        i++;
+                        fused = true;
+                    }
+                } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 2 || nx->cc == 3) &&
+                           live_after[i + 1] == 0 && emit_peep_cmp_pow2_jcc(in, nx, i, insn_arm)) {
+                    block_stats_add_insn(sdelta, nx->op);
+                    i++;
+                    fused = true;
+                } else if ((!run_done || i + 1 != run_end) &&
+                           (emit_peep_stack_and_mem_pair(in, nx) ||
+                            tr_try_emit_pair64(in, nx, live_after[i + 1]) ||
+                            tr_try_emit_mov_reg_op(in, nx, live_after[i], live_after[i + 1]) ||
+                            tr_try_emit_shift_alu(in, nx, live_after[i], live_after[i + 1]))) {
+                    if (in->op == OP_MOV || in->op == OP_SHIFT || in->op == OP_ALU || in->op == OP_SHD) {
+                        update_zext(in);
+                        update_zext(nx);
                     }
                     insn_arm[i + 1] = insn_arm[i];
                     block_stats_add_insn(sdelta, nx->op);
                     i++;
                     fused = true;
                 }
-            } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 2 || nx->cc == 3) &&
-                       live_after[i + 1] == 0 && emit_peep_cmp_pow2_jcc(in, nx, i, insn_arm)) {
-                block_stats_add_insn(sdelta, nx->op);
-                i++;
-                fused = true;
-            } else if ((!run_done || i + 1 != run_end) &&
-                       (emit_peep_stack_and_mem_pair(in, nx) ||
-                        tr_try_emit_pair64(in, nx, live_after[i + 1]) ||
-                        tr_try_emit_mov_reg_op(in, nx, live_after[i], live_after[i + 1]) ||
-                        tr_try_emit_shift_alu(in, nx, live_after[i], live_after[i + 1]))) {
-                if (in->op == OP_MOV || in->op == OP_SHIFT || in->op == OP_ALU || in->op == OP_SHD) {
-                    update_zext(in);
-                    update_zext(nx);
-                }
-                insn_arm[i + 1] = insn_arm[i];
-                block_stats_add_insn(sdelta, nx->op);
-                i++;
-                fused = true;
             }
-        }
 
-        if (!fused) {
-            switch (in->op) {
-                case OP_JCC:
-                case OP_JRCXZ:
-                case OP_JMP:
-                case OP_CALL:
-                case OP_CALLI:
-                case OP_JMPI:
-                case OP_RET:
-                    emit_control(in, i, live_after[i]);
-                    if (in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_JMPI || in->op == OP_RET) {
-                        ext_ymm_cache_reset();
-                        sse_mmx_cache_reset();
-                        tr_ad_page = ~0ULL;
-                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    } else {
-                        update_zext(in);
-                    }
-                    break;
-                case OP_BAD:
-                    emit_stop(in->rip, in->why);
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                case OP_UD:
-                    svc(SVC_UD);
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                case OP_SSE:
-                case OP_LDMXCSR:
-                    emit_sse(in, live_after[i]);
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                case OP_STMXCSR: {
-                    int dk = !single ? stmxcsr_ctrl_only_until(list, i, count, is_target) : -1;
-                    if (dk > i) {
-                        Addr a = addr_prepare(in, 4);
-                        emit_stmxcsr_ctrl_only_s0();
-                        ldst(0, 4, S0, a);
-                        if (dk > pcmap_suppress_until)
-                            pcmap_suppress_until = dk;
-                    } else {
-                        emit_sse(in, live_after[i]);
-                    }
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                }
-                case OP_X87: {
-                    if (!single && !tr_no_x87_fold) {
-                        TrX87PcMapCtx xctx = {
-                            .dst = pcm_dst, .n = &pcm_n, .cap = pcm_cap,
-                            .start = start, .base_rip = rip, .overflow = &out->overflow,
-                        };
-                        int xconsumed = emit_x87_try_fold(list, i, count, is_target, live_after,
-                                                          &tr_zext8, &tr_zext16,
-                                                          (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL,
-                                                          &xctx);
-                        if (xconsumed > 0) {
-                            for (int k = 1; k < xconsumed; k++) {
-                                insn_arm[i + k] = insn_arm[i];
-                                block_stats_add_insn(sdelta, list[i + k].op);
-                            }
-                            i += xconsumed - 1;
+            if (!fused) {
+                switch (in->op) {
+                    case OP_JCC:
+                    case OP_JRCXZ:
+                    case OP_JMP:
+                    case OP_CALL:
+                    case OP_CALLI:
+                    case OP_JMPI:
+                    case OP_RET:
+                        emit_control(in, i, live_after[i]);
+                        if (in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_JMPI || in->op == OP_RET) {
+                            ext_ymm_cache_reset();
+                            sse_mmx_cache_reset();
                             tr_ad_page = ~0ULL;
                             tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                            break;
+                        } else {
+                            update_zext(in);
                         }
-                    }
-                    emit_x87(in);
-                    tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                }
-                case OP_EXT:
-                    if (!single && tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
-                        in->ext.op_type[0] == EXT_OP_VEC && in->ext.op_bytes[0] == 16) {
-                        int dr = in->ext.op_reg[0];
-                        int dk = ext_ymm_hi_dead_until(list, i, count, is_target, dr);
+                        break;
+                    case OP_BAD:
+                        emit_stop(in->rip, in->why);
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    case OP_UD:
+                        svc(SVC_UD);
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    case OP_SSE:
+                    case OP_LDMXCSR:
+                        emit_sse(in, live_after[i]);
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    case OP_STMXCSR: {
+                        int dk = !single ? stmxcsr_ctrl_only_until(list, i, ph_hi + 1, is_target) : -1;
                         if (dk > i) {
-                            tr_dead_ymm_hi_mask = (u16)(1u << dr);
+                            Addr a = addr_prepare(in, 4);
+                            emit_stmxcsr_ctrl_only_s0();
+                            ldst(0, 4, S0, a);
                             if (dk > pcmap_suppress_until)
                                 pcmap_suppress_until = dk;
+                        } else {
+                            emit_sse(in, live_after[i]);
                         }
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
                     }
-                    emit_ext(in, live_after[i]);
-                    tr_dead_ymm_hi_mask = 0;
-                    update_zext(in);
-                    break;
-                case OP_SYSCALL:
-                case OP_SYSRET:
-                case OP_IRET:
-                case OP_INT:
-                case OP_INT3:
-                case OP_HLT:
-                case OP_CPUID:
-                case OP_RDTSC:
-                case OP_RDTSCP:
-                case OP_RDMSR:
-                case OP_WRMSR:
-                case OP_CLI:
-                case OP_STI:
-                case OP_MOV_CR:
-                    if (i && in->reg == 3 && !in->to_reg && in->rm == 0 && !cfg.keep_kernel_tables && tr_cpl == 0 && !tr_compat) {
-                        const Insn *p = &list[i - 1];
-                        if (p->op == OP_MOV && p->seg == 2 && p->to_reg && p->reg == 0 && !p->rm_reg) {
-                            if (p->disp == 0x138) {
-                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                                break;
-                            }
-                            if (p->disp == 0x140) {
-                                Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr3)};
-                                ldst(1, 8, S0, a);
-                                logic_sh(1, 2, 0, S0, S0, 0, 0, 0); // eor with rax
-                                ubfx(1, S0, S0, 12, 40); // the tables, whatever the PCID
-                                u32 *same = tr_cc;
-                                cbz(0, 1, S0, 0);
-                                emit_monitor_op(in);
-                                *same |= ((u32)(tr_cc - same) & 0x7ffff) << 5;
-                                ext_ymm_cache_reset();
-                                sse_mmx_cache_reset();
+                    case OP_X87: {
+                        if (!single && !tr_no_x87_fold) {
+                            TrX87PcMapCtx xctx = {
+                                .dst = pcm_dst, .n = &pcm_n, .cap = pcm_cap,
+                                .start = start, .base_rip = rip, .overflow = &out->overflow,
+                            };
+                            int xconsumed = emit_x87_try_fold(list, i, ph_hi + 1, is_target, live_after,
+                                                              &tr_zext8, &tr_zext16,
+                                                              (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL,
+                                                              &xctx);
+                            if (xconsumed > 0) {
+                                for (int k = 1; k < xconsumed; k++) {
+                                    insn_arm[i + k] = insn_arm[i];
+                                    block_stats_add_insn(sdelta, list[i + k].op);
+                                }
+                                i += xconsumed - 1;
                                 tr_ad_page = ~0ULL;
                                 tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                                 break;
                             }
                         }
+                        emit_x87(in);
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
                     }
-                    emit_monitor_op(in);
+                    case OP_EXT:
+                        if (!single && tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
+                            in->ext.op_type[0] == EXT_OP_VEC && in->ext.op_bytes[0] == 16) {
+                            int dr = in->ext.op_reg[0];
+                            int dk = ext_ymm_hi_dead_until(list, i, ph_hi + 1, is_target, dr);
+                            if (dk > i) {
+                                tr_dead_ymm_hi_mask = (u16)(1u << dr);
+                                if (dk > pcmap_suppress_until)
+                                    pcmap_suppress_until = dk;
+                            }
+                        }
+                        emit_ext(in, live_after[i]);
+                        tr_dead_ymm_hi_mask = 0;
+                        update_zext(in);
+                        break;
+                    case OP_SYSCALL:
+                    case OP_SYSRET:
+                    case OP_IRET:
+                    case OP_INT:
+                    case OP_INT3:
+                    case OP_HLT:
+                    case OP_CPUID:
+                    case OP_RDTSC:
+                    case OP_RDTSCP:
+                    case OP_RDMSR:
+                    case OP_WRMSR:
+                    case OP_CLI:
+                    case OP_STI:
+                    case OP_MOV_CR:
+                        if (i > ph_lo && in->reg == 3 && !in->to_reg && in->rm == 0 && !cfg.keep_kernel_tables && tr_cpl == 0 && !tr_compat) {
+                            const Insn *p = &list[i - 1];
+                            if (p->op == OP_MOV && p->seg == 2 && p->to_reg && p->reg == 0 && !p->rm_reg) {
+                                if (p->disp == 0x138) {
+                                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                    break;
+                                }
+                                if (p->disp == 0x140) {
+                                    Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr3)};
+                                    ldst(1, 8, S0, a);
+                                    logic_sh(1, 2, 0, S0, S0, 0, 0, 0); // eor with rax
+                                    ubfx(1, S0, S0, 12, 40); // the tables, whatever the PCID
+                                    u32 *same = tr_cc;
+                                    cbz(0, 1, S0, 0);
+                                    emit_monitor_op(in);
+                                    *same |= ((u32)(tr_cc - same) & 0x7ffff) << 5;
+                                    ext_ymm_cache_reset();
+                                    sse_mmx_cache_reset();
+                                    tr_ad_page = ~0ULL;
+                                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        emit_monitor_op(in);
+                        ext_ymm_cache_reset();
+                        sse_mmx_cache_reset();
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    case OP_MOV_DR:
+                    case OP_INVLPG:
+                    case OP_INVPCID:
+                    case OP_WBINVD:
+                    case OP_CLTS:
+                    case OP_LGDT:
+                    case OP_LTR:
+                    case OP_MOV_SEG:
+                    case OP_IN:
+                    case OP_OUT:
+                    case OP_SWAPGS:
+                    case OP_SYSENTER:
+                    case OP_SYSEXIT:
+                    case OP_FAR:
+                    case OP_FXSAVE:
+                    case OP_FXRSTOR:
+                        emit_monitor_op(in);
+                        ext_ymm_cache_reset();
+                        sse_mmx_cache_reset();
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    default:
+                        emit_int(in, live_after[i]);
+                        update_zext(in);
+                        break;
+                }
+            }
+
+            // Non-adjacent fallthrough inside Forward-DAG: emit exit/branch before next disconnected sub-block.
+            const Insn *end_in = &list[i];
+            if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip &&
+                !(tr_peel_pass0 && i == ph_hi)) {
+                if (tr_sha1_rev_mask)
+                    ext_sha1_rev_flush_all();
+                else
+                    ext_sha1_reset();
+                if (ext_ymm_cache_has_dirty())
+                    ext_ymm_cache_flush_dirty();
+                if (ph_kind == 2 && (peel_ymm_cnt > 0 || peel_ymm_wrote256))
+                    ext_ymm_cache_drop_unpinned();
+                else
                     ext_ymm_cache_reset();
-                    sse_mmx_cache_reset();
-                    tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                case OP_MOV_DR:
-                case OP_INVLPG:
-                case OP_INVPCID:
-                case OP_WBINVD:
-                case OP_CLTS:
-                case OP_LGDT:
-                case OP_LTR:
-                case OP_MOV_SEG:
-                case OP_IN:
-                case OP_OUT:
-                case OP_SWAPGS:
-                case OP_SYSENTER:
-                case OP_SYSEXIT:
-                case OP_FAR:
-                case OP_FXSAVE:
-                case OP_FXRSTOR:
-                    emit_monitor_op(in);
-                    ext_ymm_cache_reset();
-                    sse_mmx_cache_reset();
-                    tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                default:
-                    emit_int(in, live_after[i]);
-                    update_zext(in);
-                    break;
+                u32 *back = internal_target(end_in->next, i);
+                int fwd = back ? -1 : forward_target_idx(end_in->next, i);
+                if (try_add_peel_fix(tr_cc, end_in->next, 1)) {
+                    b_rel(0);
+                } else if (back) {
+                    b_rel((int)(back - tr_cc));
+                } else if (fwd >= 0) {
+                    add_fwd(tr_cc, fwd, 1);
+                    b_rel(0);
+                } else {
+                    emit_direct_exit(end_in->next, end_in);
+                }
             }
         }
-
-        // Non-adjacent fallthrough inside Forward-DAG: emit exit/branch before next disconnected sub-block.
-        const Insn *end_in = &list[i];
-        if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip) {
-            if (tr_sha1_rev_mask)
-                ext_sha1_rev_flush_all();
-            else
-                ext_sha1_reset();
-            if (ext_ymm_cache_has_dirty())
-                ext_ymm_cache_flush_dirty();
-            u32 *back = internal_target(end_in->next, i);
-            int fwd = back ? -1 : forward_target_idx(end_in->next, i);
-            if (back) {
-                b_rel((int)(back - tr_cc));
-            } else if (fwd >= 0) {
-                add_fwd(tr_cc, fwd, 1);
-                b_rel(0);
-            } else {
-                u32 *direct = (!is_monitor_or_stop_op(end_in->op) && end_in->op != OP_POPF)
-                                  ? try_direct_link_target(cur_key, cur_entry_rip, cur_page, end_in->next, cur_single)
-                                  : NULL;
-                i64 dd = direct ? (direct - tr_cc) : 0;
-                if (direct && dd >= -(1 << 25) && dd < (1 << 25)) {
-                    b_rel((int)dd);
+        if (run_done) {
+            *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
+            run_done = NULL;
+        }
+        ext_sha1_rev_flush_all();
+        if (ext_ymm_cache_has_dirty())
+            ext_ymm_cache_flush_dirty();
+        ext_ymm_cache_reset();
+        block_stats_add_words(sdelta, list[ph_hi].op, (u32)(tr_cc - insn_arm[ph_hi]));
+        int keep_fwd = 0;
+        for (int f = 0; f < fwd_count; f++) {
+            if (fwd_fix[f].target_idx > ph_hi) {
+                fwd_fix[keep_fwd++] = fwd_fix[f];
+                continue;
+            }
+            fix(fwd_fix[f].site, fwd_fix[f].form, insn_arm[fwd_fix[f].target_idx]);
+        }
+        fwd_count = keep_fwd;
+        if (ph_kind == 1) {
+            const Insn *loop_tail = &list[ph_hi];
+            if (!is_uncond_term_op(loop_tail->op)) {
+                if (try_add_peel_fix(tr_cc, loop_tail->next, 1)) {
+                    b_rel(0);
+                } else if (ph_hi + 1 < count) {
+                    int ep_idx = (loop_tail->next == list[ph_hi + 1].rip) ? (ph_hi + 1) : fall_idx[ph_hi];
+                    if (ep_idx > ph_hi && fwd_count < MAX_FWD_FIX) {
+                        add_fwd(tr_cc, ep_idx, 1);
+                        b_rel(0);
+                    } else {
+                        emit_direct_exit(loop_tail->next, loop_tail);
+                    }
                 } else {
-                    u32 *svc_site = tr_cc;
-                    svc(SVC_DIRECT);
-                    tr_aot_note_cc_branch(svc_site, AOT_CC_DIRECT, tr_cc);
-                    stub_lit(end_in->next);
+                    emit_direct_exit(last->next, last);
                 }
             }
         }
     }
-    if (run_done)
-        *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
-    ext_sha1_rev_flush_all();
-    if (ext_ymm_cache_has_dirty())
-        ext_ymm_cache_flush_dirty();
+    tr_peel_pass0 = false;
+    tr_peel_loop_rip = 0;
+    tr_peel_phase_lo = 0;
+    peel_fix_count = 0;
     for (int i = 0; i < fwd_count; i++)
         fix(fwd_fix[i].site, fwd_fix[i].form, insn_arm[fwd_fix[i].target_idx]);
     u32 *tail = tr_cc;
-    block_stats_add_words(sdelta, last->op, (u32)(tr_cc - insn_arm[count - 1]));
-    if (fallthrough_end) {
-        u32 *direct = (!is_monitor_or_stop_op(last->op) && last->op != OP_POPF)
-                          ? try_direct_link_target(cur_key, cur_entry_rip, cur_page, last->next, cur_single)
-                          : NULL;
-        i64 dd = direct ? (direct - tr_cc) : 0;
-        if (direct && dd >= -(1 << 25) && dd < (1 << 25)) {
-            b_rel((int)dd);
-        } else {
-            u32 *svc_site = tr_cc;
-            svc(SVC_DIRECT);
-            tr_aot_note_cc_branch(svc_site, AOT_CC_DIRECT, tr_cc);
-            stub_lit(last->next);
-        }
-    }
+    if (fallthrough_end)
+        emit_direct_exit(last->next, last);
     for (int i = 0; i < pend_count; i++) {
         if (code_cap && (u32)(tr_cc - start) + 16U >= code_cap) {
             out->overflow = true;
@@ -5565,6 +5999,8 @@ int tr_translate_commit(TrResult *out) {
         }
         alloc_slot = p0_cur_slot;
         start = p0_cc_cursor[alloc_slot];
+        u32 align_m = ps->code_words >= 64U ? 15U : 3U;
+        start = cc_base + (((u32)(start - cc_base) + align_m) & ~align_m);
         // p0_try_advance_empty_slot() already ensured start <= 59 MiB (2 MiB headroom before true slot end at 61 MiB).
         u32 *slot_end = cc_base + engine_p0_slot_word_base(alloc_slot) + P0_SLOT_WORDS;
         if (start + ps->code_words > slot_end || p0_block_count[alloc_slot] >= P0_BLOCKS_PER_SLOT ||
@@ -5582,6 +6018,8 @@ int tr_translate_commit(TrResult *out) {
             }
         }
         start = cc_cursor[cur_part];
+        u32 align_m = ps->code_words >= 64U ? 15U : 3U;
+        start = cc_base + (((u32)(start - cc_base) + align_m) & ~align_m);
         u64 lim = cur_part == 1 && cc_limit >= CC_SIZE ? CC_SIZE - (4ULL << 20) : cc_limit;
         u32 *part_end = cc_base + cur_part * CC_PART2_WORD + (u32)(lim / 4ULL);
         u32 first_map = cur_part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
@@ -5904,6 +6342,7 @@ retry_rekey:
         }
         alloc_slot = p0_cur_slot;
         tr_cc = p0_cc_cursor[alloc_slot];
+        tr_cc = cc_base + (((u32)(tr_cc - cc_base) + 15U) & ~15U);
     } else {
         // Linear mode: skip over CC_T2 mid-cache island when Tier-2 is enabled so T1 never collides with CC_T2.
         if (t2_enabled()) {
@@ -5914,6 +6353,7 @@ retry_rekey:
             }
         }
         tr_cc = cc_cursor[cur_part];
+        tr_cc = cc_base + (((u32)(tr_cc - cc_base) + 15U) & ~15U);
     }
     int count = 0;
     u64 pc = rip, page = rip & ~0xfffULL, frame;
@@ -6259,6 +6699,10 @@ retry_rekey:
     insn_total = count;
     pend_count = 0;
     fwd_count = 0;
+    peel_fix_count = 0;
+    tr_peel_pass0 = false;
+    tr_peel_loop_rip = 0;
+    tr_peel_phase_lo = 0;
     tr_ad_page = ~0ULL;
     u32 *start = tr_cc;
     if (tr_aot_active && !single && !any_hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
@@ -6438,278 +6882,409 @@ retry_rekey:
         }
     }
 
+    u8 peel_ymm_regs[6] = {0};
+    int peel_ymm_cnt = 0;
+    bool peel_ymm_wrote256 = false;
+    int loop_L = -1, loop_R = -1;
+    bool peel_self_loop = false;
+    u32 pcm_limit = (cur_part == 0 && p0_ring_enabled)
+                        ? ((alloc_slot + 1U) * P0_PCMAP_PER_SLOT)
+                        : ((cur_part ? (u32)((OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)) : 0U) + (u32)PCMAP_ENTRIES);
+    if (tr_opt_ymm_cache && !single && !any_hot_smc && !tr_compat && tr_avx_cap && tr_avx_active &&
+        find_unique_ymm_loop(list, count, tgt_idx, fall_idx, &loop_L, &loop_R) &&
+        (*pcm_cursor_p + (u32)(count + (loop_R - loop_L + 1) + 8) <= pcm_limit)) {
+        peel_ymm_cnt = detect_peel_ymm_loop(list, loop_L, loop_R, is_target, peel_ymm_regs, &peel_ymm_wrote256);
+        if (peel_ymm_cnt > 0 || peel_ymm_wrote256)
+            peel_self_loop = true;
+    }
+
+    typedef struct {
+        int lo, hi;
+        u8 kind; // 0 = normal/prologue, 1 = peel_pass0, 2 = peel_pass1, 3 = epilogue
+    } TrPhase;
+    TrPhase phases[4];
+    int nphases = 0;
+    if (peel_self_loop) {
+        if (loop_L > 0)
+            phases[nphases++] = (TrPhase){0, loop_L - 1, 0};
+        phases[nphases++] = (TrPhase){loop_L, loop_R, 1};
+        phases[nphases++] = (TrPhase){loop_L, loop_R, 2};
+        if (loop_R + 1 < count)
+            phases[nphases++] = (TrPhase){loop_R + 1, count - 1, 3};
+    } else {
+        phases[nphases++] = (TrPhase){0, count - 1, 0};
+    }
+
     int pcmap_suppress_until = -1;
     tr_alignment_forget();
     u32 *run_done = NULL;
     int run_end = -1;
-    for (int i = 0; i < count; i++) {
-        if (i == run_end) {
-            *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
-            run_done = NULL;
-        }
-        const Insn *in = &list[i];
-        bool prev_fell_through = i > 0 && !is_uncond_term_op(list[i - 1].op) && list[i - 1].next == in->rip;
-        if (is_target[i]) {
-            if (prev_fell_through) {
-                if (tr_sha1_rev_mask)
-                    ext_sha1_rev_flush_all();
-                if (ext_ymm_cache_has_dirty())
-                    ext_ymm_cache_flush_dirty();
+    u32 *ymm_last_pcmap_cc = NULL;
+    for (int ph = 0; ph < nphases; ph++) {
+        int ph_lo = phases[ph].lo, ph_hi = phases[ph].hi;
+        u8 ph_kind = phases[ph].kind;
+        tr_peel_pass0 = (ph_kind == 1);
+        tr_peel_loop_rip = (ph_kind == 1) ? list[loop_L].rip : 0;
+        tr_peel_phase_lo = ph_lo;
+
+        if (tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active)
+            compute_ymm_hints(list, ph_lo, ph_hi, is_target, loop_L, ph_kind, tr_ymm_hints);
+
+        if (ph_kind == 2) {
+            u32 *preload_entry = tr_cc;
+            for (int pf = 0; pf < peel_fix_count; pf++)
+                fix(peel_fix[pf].site, peel_fix[pf].form, preload_entry);
+            peel_fix_count = 0;
+            if (peel_ymm_cnt > 0 || peel_ymm_wrote256) {
+                if (peel_ymm_cnt > 0 || ((((u32)(tr_cc - start)) & 15u) != 0)) {
+                    pc_map[*pcm_cursor_p].arm_word = (u16)(preload_entry - start);
+                    pc_map[*pcm_cursor_p].rip_off = (u16)(list[loop_L].rip - rip);
+                    (*pcm_cursor_p)++;
+                }
+                if (peel_ymm_cnt > 0)
+                    ext_ymm_cache_emit_preload(peel_ymm_regs, peel_ymm_cnt);
+                while ((((u32)(tr_cc - start)) & 15u) != 0)
+                    E(WORD_NOP); // 64B cache-line-align Pass 1 hot loop header (fast_entry) relative to start
             }
             tr_ad_page = ~0ULL;
             tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
             pcmap_suppress_until = -1;
+            tr_alignment_forget();
+            sse_mmx_cache_reset();
+            ext_sha1_reset();
+            if (peel_ymm_cnt > 0 || peel_ymm_wrote256)
+                ext_ymm_cache_pin_loop(peel_ymm_regs, peel_ymm_cnt, peel_ymm_wrote256);
+            else
+                ext_ymm_cache_reset();
+            run_done = NULL;
+            run_end = -1;
+            ymm_last_pcmap_cc = NULL;
+        } else if (ph_kind == 3 && peel_self_loop) {
+            tr_ad_page = ~0ULL;
+            tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+            pcmap_suppress_until = -1;
+            tr_alignment_forget();
             ext_ymm_cache_reset();
             sse_mmx_cache_reset();
             ext_sha1_reset();
-        }
-        if (ext_ymm_cache_has_dirty() &&
-            (in->op != OP_EXT || in->memop || is_target[i] || ext_ymm_cache_dirty_run() >= 8)) {
-            ext_ymm_cache_flush_dirty();
-        }
-        if (in->op == OP_SSE || in->op == OP_LDMXCSR || in->op == OP_STMXCSR || in->op == OP_X87) {
-            ext_ymm_cache_flush_and_drop();
-        }
-        if ((!tr_opt_peep && in->op != OP_SSE && in->op != OP_EXT) ||
-            (tr_opt_peep && !ad_page_safe_op(in->op))) {
-            tr_ad_page = ~0ULL;
-        }
-        if (!ext_sha1_commutes(in))
-            ext_sha1_rev_flush_all();
-        if (is_target[i] || !tr_alignment_keeps(in))
-            tr_alignment_forget();
-        // Loop header OSR anchor: for head==0, backedges jump to start[0] (WORD_NOP);
-        // for head>0, emit WORD_NOP right at insn_arm[head] (canonical flushed state).
-        if (i == 0 && t2_head_i == 0) {
-            insn_arm[0] = start;
-        } else {
-            insn_arm[i] = tr_cc;
-        }
-        if (i)
-            stats.op_words[list[i - 1].op & 127] += (u64)(tr_cc - insn_arm[i - 1]);
-        stats.op_insns[in->op & 127]++;
-        if (!ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until) {
-            pc_map[*pcm_cursor_p].arm_word = (u16)(tr_cc - start);
-            pc_map[*pcm_cursor_p].rip_off = (u16)(in->rip - rip);
-            (*pcm_cursor_p)++;
-        }
-        if (i > 0 && i == t2_head_i) {
-            t2_patch_word = (u32)(tr_cc - cc_base);
-            E(WORD_NOP);
-        }
-        stats.insns++;
-        if (!run_done && !single && !ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until) {
-            int len = stack_run_len(list, i, count, is_target, t2_head_i);
-            if (len) {
-                run_done = emit_stack_run(in, len);
-                run_end = i + len;
-            }
+            run_done = NULL;
+            run_end = -1;
+            ymm_last_pcmap_cc = NULL;
         }
 
-        // P1-A multi-instruction peephole fusions (adjacent non-target pairs).
-        bool fused = false;
-        if (tr_opt_peep && !single && in->op == OP_EXT) {
-            int sxt_consumed = 0, sxt_dead_until = -1;
-            if (ext_try_emit_sxt_madd_dot(list, i, count, is_target, &sxt_consumed, &sxt_dead_until)) {
-                for (int k = 1; k < sxt_consumed; k++) {
-                    insn_arm[i + k] = insn_arm[i];
-                    stats.op_insns[list[i + k].op & 127]++;
-                    stats.insns++;
-                }
-                if (sxt_dead_until > pcmap_suppress_until)
-                    pcmap_suppress_until = sxt_dead_until;
-                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                i += sxt_consumed - 1;
-                fused = true;
+        for (int i = ph_lo; i <= ph_hi; i++) {
+            if (i == run_end) {
+                *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
+                run_done = NULL;
             }
-        }
-        if (!fused && tr_opt_peep && !single && i + 1 < count && !is_target[i + 1] && in->next == list[i + 1].rip) {
-            const Insn *nx = &list[i + 1];
-            int madd_consumed = 0;
-            if (tr_try_emit_pmovmskb_jcc_t1(list, i, count, is_target, live_after, insn_arm)) {
-                stats.op_insns[list[i + 1].op & 127]++;
-                stats.op_insns[list[i + 2].op & 127]++;
-                stats.insns += 2;
-                i += 2;
-                fused = true;
-            } else if (!tr_sha1_rev_mask &&
-                       ext_try_emit_pmovmskb_tzcnt((i > 0 && list[i - 1].next == in->rip) ? &list[i - 1] : NULL,
-                                                   in, nx, is_target[i], live_after[i + 1])) {
-                update_zext(nx);
-                insn_arm[i + 1] = insn_arm[i];
-                stats.op_insns[nx->op & 127]++;
-                stats.insns++;
-                i++;
-                fused = true;
-            } else if (in->op == OP_EXT && nx->op == OP_EXT &&
-                ext_try_emit_madd_dot(list, i, count, is_target, &madd_consumed)) {
-                for (int k = 1; k < madd_consumed; k++) {
-                    insn_arm[i + k] = insn_arm[i];
-                    stats.op_insns[list[i + k].op & 127]++;
-                    stats.insns++;
+            const Insn *in = &list[i];
+            bool prev_fell_through = i > ph_lo && !is_uncond_term_op(list[i - 1].op) && list[i - 1].next == in->rip;
+            if (is_target[i] && !(ph_kind == 2 && i == loop_L)) {
+                if (prev_fell_through) {
+                    if (tr_sha1_rev_mask)
+                        ext_sha1_rev_flush_all();
+                    if (ext_ymm_cache_has_dirty())
+                        ext_ymm_cache_flush_dirty();
                 }
+                tr_ad_page = ~0ULL;
                 tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                i += madd_consumed - 1;
-                fused = true;
-            } else if (in->op == OP_SSE && nx->op == OP_SSE &&
-                       sse_try_emit_madd_dot(list, i, count, is_target, &madd_consumed)) {
-                for (int k = 1; k < madd_consumed; k++) {
-                    insn_arm[i + k] = insn_arm[i];
-                    stats.op_insns[list[i + k].op & 127]++;
-                    stats.insns++;
+                pcmap_suppress_until = -1;
+                if (ph_kind == 2 && (peel_ymm_cnt > 0 || peel_ymm_wrote256))
+                    ext_ymm_cache_pin_loop(peel_ymm_regs, peel_ymm_cnt, peel_ymm_wrote256);
+                else
+                    ext_ymm_cache_reset();
+                sse_mmx_cache_reset();
+                ext_sha1_reset();
+            }
+            if (ext_ymm_cache_has_dirty() &&
+                (!ext_insn_is_cache_safe_nonfaulting(in) || single ||
+                 ext_ymm_cache_dirty_run() >= 12 ||
+                 (ymm_last_pcmap_cc && (tr_cc - ymm_last_pcmap_cc) >= 40))) {
+                ext_ymm_cache_flush_dirty();
+            }
+            if (in->op == OP_SSE || in->op == OP_LDMXCSR || in->op == OP_STMXCSR || in->op == OP_X87 ||
+                in->op == OP_FXSAVE || in->op == OP_FXRSTOR || in->op == OP_STRING ||
+                in->op == OP_JMPI || in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_RET ||
+                in->op == OP_FAR || is_monitor_or_stop_op(in->op)) {
+                ext_ymm_cache_flush_and_drop();
+            } else if (in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP) {
+                if (ph_kind == 2 && (peel_ymm_cnt > 0 || peel_ymm_wrote256))
+                    ext_ymm_cache_drop_unpinned();
+                else
+                    ext_ymm_cache_flush_and_drop();
+            }
+            ext_ymm_cache_set_defer(!single);
+            ext_ymm_cache_set_hint((tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active) ? &tr_ymm_hints[i] : NULL);
+            if ((!tr_opt_peep && in->op != OP_SSE && in->op != OP_EXT) ||
+                (tr_opt_peep && !ad_page_safe_op(in->op))) {
+                tr_ad_page = ~0ULL;
+            }
+            if (!ext_sha1_commutes(in))
+                ext_sha1_rev_flush_all();
+            if (is_target[i] || !tr_alignment_keeps(in))
+                tr_alignment_forget();
+            // Loop header OSR anchor: for head==0, backedges jump to start[0] (WORD_NOP);
+            // for head>0, emit WORD_NOP right at insn_arm[head] (canonical flushed state).
+            if (ph_kind != 2 && i == 0 && t2_head_i == 0) {
+                insn_arm[0] = start;
+            } else {
+                insn_arm[i] = tr_cc;
+            }
+            if (i > ph_lo)
+                stats.op_words[list[i - 1].op & 127] += (u64)(tr_cc - insn_arm[i - 1]);
+            stats.op_insns[in->op & 127]++;
+            if (!ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until) {
+                pc_map[*pcm_cursor_p].arm_word = (u16)(tr_cc - start);
+                pc_map[*pcm_cursor_p].rip_off = (u16)(in->rip - rip);
+                (*pcm_cursor_p)++;
+                ymm_last_pcmap_cc = tr_cc;
+            }
+            if (ph_kind != 2 && i > 0 && i == t2_head_i) {
+                t2_patch_word = (u32)(tr_cc - cc_base);
+                E(WORD_NOP);
+            }
+            stats.insns++;
+            if (!run_done && !single && !ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until) {
+                int len = stack_run_len(list, i, ph_hi + 1, is_target, t2_head_i);
+                if (len) {
+                    run_done = emit_stack_run(in, len);
+                    run_end = i + len;
                 }
-                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                i += madd_consumed - 1;
-                fused = true;
-            } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
-                int cbz_reg = -1, cbz_sf = 0;
-                if (in->sub == ALU_TEST && !in->has_imm && in->rm_reg && !in->high_reg && !in->high_rm && in->reg == in->rm) {
-                    if (in->sz == 4 || in->sz == 8) {
-                        cbz_reg = in->rm;
-                        cbz_sf = in->sz == 8;
-                    } else if (in->sz == 1 && (tr_zext8 & (1u << in->rm))) {
-                        cbz_reg = in->rm;
-                        cbz_sf = 0;
-                    } else if (in->sz == 2 && (tr_zext16 & (1u << in->rm))) {
-                        cbz_reg = in->rm;
-                        cbz_sf = 0;
+            }
+
+            // P1-A multi-instruction peephole fusions (adjacent non-target pairs within [ph_lo..ph_hi]).
+            bool fused = false;
+            if (tr_opt_peep && !single && in->op == OP_EXT) {
+                int sxt_consumed = 0, sxt_dead_until = -1;
+                if (ext_try_emit_sxt_madd_dot(list, i, ph_hi + 1, is_target, &sxt_consumed, &sxt_dead_until)) {
+                    for (int k = 1; k < sxt_consumed; k++) {
+                        insn_arm[i + k] = insn_arm[i];
+                        stats.op_insns[list[i + k].op & 127]++;
+                        stats.insns++;
                     }
-                } else if (in->sub == ALU_CMP && in->has_imm && in->imm == 0 && in->rm_reg && !in->high_rm) {
-                    if (in->sz == 4 || in->sz == 8) {
-                        cbz_reg = in->rm;
-                        cbz_sf = in->sz == 8;
-                    } else if (in->sz == 1 && (tr_zext8 & (1u << in->rm))) {
-                        cbz_reg = in->rm;
-                        cbz_sf = 0;
-                    } else if (in->sz == 2 && (tr_zext16 & (1u << in->rm))) {
-                        cbz_reg = in->rm;
-                        cbz_sf = 0;
-                    }
+                    if (sxt_dead_until > pcmap_suppress_until)
+                        pcmap_suppress_until = sxt_dead_until;
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                    i += sxt_consumed - 1;
+                    fused = true;
                 }
-                if (cbz_reg >= 0) {
-                    u32 *back = internal_target(nx->target, i);
-                    int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
-                    u32 *direct = (back || fwd >= 0) ? NULL : try_direct_link_target(cur_key, cur_entry_rip, cur_page, nx->target, cur_single);
-                    i64 dd = direct ? (direct - tr_cc) : 0;
-                    if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
-                        direct = NULL;
-                    if (back) {
-                        cbz(nx->cc == 5, cbz_sf, cbz_reg, (int)(back - tr_cc));
-                    } else if (fwd >= 0) {
-                        add_fwd(tr_cc, fwd, 0);
-                        cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
-                    } else if (direct) {
-                        cbz(nx->cc == 5, cbz_sf, cbz_reg, (int)dd);
-                    } else {
-                        add_pending(tr_cc, nx->target, SVC_JCC, 0);
-                        cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
-                    }
+            }
+            if (!fused && tr_opt_peep && !single && i + 1 <= ph_hi && !is_target[i + 1] && in->next == list[i + 1].rip) {
+                const Insn *nx = &list[i + 1];
+                int madd_consumed = 0;
+                if (tr_try_emit_pmovmskb_jcc_t1(list, i, ph_hi + 1, is_target, live_after, insn_arm)) {
+                    if (ph_kind == 2 && (peel_ymm_cnt > 0 || peel_ymm_wrote256))
+                        ext_ymm_cache_drop_unpinned();
+                    else
+                        ext_ymm_cache_reset();
+                    stats.op_insns[list[i + 1].op & 127]++;
+                    stats.op_insns[list[i + 2].op & 127]++;
+                    stats.insns += 2;
+                    i += 2;
+                    fused = true;
+                } else if (!tr_sha1_rev_mask &&
+                           ext_try_emit_pmovmskb_tzcnt((i > ph_lo && list[i - 1].next == in->rip) ? &list[i - 1] : NULL,
+                                                       in, nx, is_target[i], live_after[i + 1])) {
+                    update_zext(nx);
                     insn_arm[i + 1] = insn_arm[i];
                     stats.op_insns[nx->op & 127]++;
                     stats.insns++;
                     i++;
                     fused = true;
-                } else if (!tr_precise_flags && in->rm_reg && !in->high_rm && (in->sz == 4 || in->sz == 8) &&
-                           (((nx->cc == 8 || nx->cc == 9) && in->sub == ALU_TEST && !in->has_imm && !in->high_reg && in->reg == in->rm) ||
-                            ((nx->cc == 12 || nx->cc == 13) && in->sub == ALU_CMP && in->has_imm && in->imm == 0))) {
-                    // 1b) TEST r, r + JS/JNS or CMP r, 0 + JL/JGE -> TBZ/TBNZ #(bits-1) (internal target).
-                    int bit = (in->sz == 8) ? 63 : 31;
-                    int nz = (nx->cc == 8 || nx->cc == 12) ? 1 : 0;
-                    if (emit_peep_tbz_internal(list, i, nx->target, in->rm, bit, nz, insn_arm)) {
+                } else if (in->op == OP_EXT && nx->op == OP_EXT &&
+                    ext_try_emit_madd_dot(list, i, ph_hi + 1, is_target, &madd_consumed)) {
+                    for (int k = 1; k < madd_consumed; k++) {
+                        insn_arm[i + k] = insn_arm[i];
+                        stats.op_insns[list[i + k].op & 127]++;
+                        stats.insns++;
+                    }
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                    i += madd_consumed - 1;
+                    fused = true;
+                } else if (in->op == OP_SSE && nx->op == OP_SSE &&
+                           sse_try_emit_madd_dot(list, i, ph_hi + 1, is_target, &madd_consumed)) {
+                    for (int k = 1; k < madd_consumed; k++) {
+                        insn_arm[i + k] = insn_arm[i];
+                        stats.op_insns[list[i + k].op & 127]++;
+                        stats.insns++;
+                    }
+                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                    i += madd_consumed - 1;
+                    fused = true;
+                } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
+                    int cbz_reg = -1, cbz_sf = 0;
+                    if (in->sub == ALU_TEST && !in->has_imm && in->rm_reg && !in->high_reg && !in->high_rm && in->reg == in->rm) {
+                        if (in->sz == 4 || in->sz == 8) {
+                            cbz_reg = in->rm;
+                            cbz_sf = in->sz == 8;
+                        } else if (in->sz == 1 && (tr_zext8 & (1u << in->rm))) {
+                            cbz_reg = in->rm;
+                            cbz_sf = 0;
+                        } else if (in->sz == 2 && (tr_zext16 & (1u << in->rm))) {
+                            cbz_reg = in->rm;
+                            cbz_sf = 0;
+                        }
+                    } else if (in->sub == ALU_CMP && in->has_imm && in->imm == 0 && in->rm_reg && !in->high_rm) {
+                        if (in->sz == 4 || in->sz == 8) {
+                            cbz_reg = in->rm;
+                            cbz_sf = in->sz == 8;
+                        } else if (in->sz == 1 && (tr_zext8 & (1u << in->rm))) {
+                            cbz_reg = in->rm;
+                            cbz_sf = 0;
+                        } else if (in->sz == 2 && (tr_zext16 & (1u << in->rm))) {
+                            cbz_reg = in->rm;
+                            cbz_sf = 0;
+                        }
+                    }
+                    if (cbz_reg >= 0) {
+                        u32 *back = internal_target(nx->target, i);
+                        int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
+                        u32 *direct = (back || fwd >= 0) ? NULL : try_direct_link_target(cur_key, cur_entry_rip, cur_page, nx->target, cur_single);
+                        i64 dd = direct ? (direct - tr_cc) : 0;
+                        if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
+                            direct = NULL;
+                        if (try_add_peel_fix(tr_cc, nx->target, 0)) {
+                            cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
+                        } else if (back) {
+                            cbz(nx->cc == 5, cbz_sf, cbz_reg, (int)(back - tr_cc));
+                        } else if (fwd >= 0) {
+                            add_fwd(tr_cc, fwd, 0);
+                            cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
+                        } else if (direct) {
+                            cbz(nx->cc == 5, cbz_sf, cbz_reg, (int)dd);
+                        } else {
+                            add_pending(tr_cc, nx->target, SVC_JCC, 0);
+                            cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
+                        }
+                        insn_arm[i + 1] = insn_arm[i];
                         stats.op_insns[nx->op & 127]++;
                         stats.insns++;
                         i++;
                         fused = true;
-                    }
-                } else if (in->sub == ALU_TEST && in->has_imm && (in->rm_reg || !tr_precise_flags)) {
-                    // 2) TEST r/m, #(1<<k) + JE/JNE -> TBZ/TBNZ (STRICTLY internal targets only; 14-bit range!).
-                    u64 m = in->sz == 1 ? (u8)in->imm : in->sz == 2 ? (u16)in->imm : in->sz == 4 ? (u32)in->imm : (u64)in->imm;
-                    if (m != 0 && (m & (m - 1)) == 0) {
-                        u32 *back = internal_target(nx->target, i);
-                        int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
-                        bool back_ok = back && (back - tr_cc) >= -(1 << 13) + 16 && (back - tr_cc) < (1 << 13) - 16;
-                        bool fwd_ok = false;
-                        if (fwd >= 0 && (fwd - (i + 1)) <= 48 && fwd_count < MAX_FWD_FIX) {
-                            fwd_ok = true;
-                            for (int k = i + 2; k < fwd; k++) {
-                                u8 kop = list[k].op;
-                                if (kop == OP_EXT || kop == OP_SSE || kop == OP_X87 || kop == OP_STRING) {
-                                    fwd_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if (back_ok || fwd_ok) {
-                            int bit = __builtin_ctzll(m);
-                            int treg;
-                            if (in->rm_reg) {
-                                treg = gpr_phys(in->rm, in->high_rm);
-                                if (in->high_rm)
-                                    bit += 8;
-                            } else {
-                                ldst(1, in->sz, S0, addr_prepare(in, in->sz));
-                                treg = S0;
-                            }
-                            if (back_ok) {
-                                tbz(nx->cc == 5, treg, bit, (int)(back - tr_cc));
-                            } else {
-                                add_fwd(tr_cc, fwd, 2);
-                                tbz(nx->cc == 5, treg, bit, 0);
-                            }
-                            insn_arm[i + 1] = insn_arm[i];
+                    } else if (!tr_precise_flags && in->rm_reg && !in->high_rm && (in->sz == 4 || in->sz == 8) &&
+                               (((nx->cc == 8 || nx->cc == 9) && in->sub == ALU_TEST && !in->has_imm && !in->high_reg && in->reg == in->rm) ||
+                                ((nx->cc == 12 || nx->cc == 13) && in->sub == ALU_CMP && in->has_imm && in->imm == 0))) {
+                        // 1b) TEST r, r + JS/JNS or CMP r, 0 + JL/JGE -> TBZ/TBNZ #(bits-1) (internal target).
+                        int bit = (in->sz == 8) ? 63 : 31;
+                        int nz = (nx->cc == 8 || nx->cc == 12) ? 1 : 0;
+                        if (emit_peep_tbz_internal(list, i, nx->target, in->rm, bit, nz, insn_arm)) {
                             stats.op_insns[nx->op & 127]++;
                             stats.insns++;
                             i++;
                             fused = true;
                         }
-                    }
-                }
-            } else if (in->op == OP_SETCC && in->rm_reg && !in->high_rm &&
-                       nx->op == OP_MOVZX && nx->rm_reg && !nx->high_rm &&
-                       nx->srcsz == 1 && nx->sz >= 4 && nx->rm == in->rm && nx->reg == in->rm) {
-                // 2b) SETcc r8; MOVZX r32/64, r8 (same reg) -> single CSET (1 insn vs 3).
-                int acc = x86_to_arm_cc[in->cc];
-                if (acc < 0) {
-                    emit_parity(nx->reg);
-                    if (in->cc == 11)
-                        E(0x52000000u | (u32)nx->reg << 5 | (u32)nx->reg); // eor wd, wd, #1
-                } else {
-                    cset(nx->reg, acc);
-                }
-                u16 bit = (u16)(1u << nx->reg);
-                tr_zext8 |= bit;
-                tr_zext16 |= bit;
-                tr_const_gpr_mask &= (u16)~bit;
-                insn_arm[i + 1] = insn_arm[i];
-                stats.op_insns[nx->op & 127]++;
-                stats.insns++;
-                i++;
-                fused = true;
-            } else if (in->op == OP_BT && in->sub == 0 && in->has_imm && in->rm_reg && in->sz >= 4 &&
-                       nx->op == OP_JCC && (nx->cc == 2 || nx->cc == 3) && live_after[i + 1] == 0) {
-                // 2c) BT r32/64, imm; JC/JNC -> TBNZ/TBZ (internal target within 14-bit range).
-                u32 *back = internal_target(nx->target, i);
-                int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
-                bool back_ok = back && (back - tr_cc) >= -(1 << 13) + 16 && (back - tr_cc) < (1 << 13) - 16;
-                bool fwd_ok = false;
-                if (fwd >= 0 && (fwd - (i + 1)) <= 48 && fwd_count < MAX_FWD_FIX) {
-                    fwd_ok = true;
-                    for (int k = i + 2; k < fwd; k++) {
-                        u8 kop = list[k].op;
-                        if (kop == OP_EXT || kop == OP_SSE || kop == OP_X87 || kop == OP_STRING) {
-                            fwd_ok = false;
-                            break;
+                    } else if (in->sub == ALU_TEST && in->has_imm && (in->rm_reg || !tr_precise_flags) &&
+                               !(tr_peel_pass0 && nx->target == tr_peel_loop_rip)) {
+                        // 2) TEST r/m, #(1<<k) + JE/JNE -> TBZ/TBNZ (STRICTLY internal targets only; 14-bit range!).
+                        u64 m = in->sz == 1 ? (u8)in->imm : in->sz == 2 ? (u16)in->imm : in->sz == 4 ? (u32)in->imm : (u64)in->imm;
+                        if (m != 0 && (m & (m - 1)) == 0) {
+                            u32 *back = internal_target(nx->target, i);
+                            int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
+                            bool back_ok = back && (back - tr_cc) >= -(1 << 13) + 16 && (back - tr_cc) < (1 << 13) - 16;
+                            bool fwd_ok = false;
+                            if (fwd >= 0 && (fwd - (i + 1)) <= 48 && fwd_count < MAX_FWD_FIX) {
+                                fwd_ok = true;
+                                for (int k = i + 2; k < fwd; k++) {
+                                    u8 kop = list[k].op;
+                                    if (kop == OP_EXT || kop == OP_SSE || kop == OP_X87 || kop == OP_STRING) {
+                                        fwd_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (back_ok || fwd_ok) {
+                                int bit = __builtin_ctzll(m);
+                                int treg;
+                                if (in->rm_reg) {
+                                    treg = gpr_phys(in->rm, in->high_rm);
+                                    if (in->high_rm)
+                                        bit += 8;
+                                } else {
+                                    ldst(1, in->sz, S0, addr_prepare(in, in->sz));
+                                    treg = S0;
+                                }
+                                if (back_ok) {
+                                    tbz(nx->cc == 5, treg, bit, (int)(back - tr_cc));
+                                } else {
+                                    add_fwd(tr_cc, fwd, 2);
+                                    tbz(nx->cc == 5, treg, bit, 0);
+                                }
+                                insn_arm[i + 1] = insn_arm[i];
+                                stats.op_insns[nx->op & 127]++;
+                                stats.insns++;
+                                i++;
+                                fused = true;
+                            }
                         }
                     }
-                }
-                if (back_ok || fwd_ok) {
-                    int bit = (int)((u64)in->imm & (u64)(in->sz * 8 - 1));
-                    int nz = nx->cc == 2 ? 1 : 0; // cc==2 is JB/JC (CF==1 -> bit==1 -> TBNZ)
-                    if (back_ok) {
-                        tbz(nz, in->rm, bit, (int)(back - tr_cc));
+                } else if (in->op == OP_SETCC && in->rm_reg && !in->high_rm &&
+                           nx->op == OP_MOVZX && nx->rm_reg && !nx->high_rm &&
+                           nx->srcsz == 1 && nx->sz >= 4 && nx->rm == in->rm && nx->reg == in->rm) {
+                    // 2b) SETcc r8; MOVZX r32/64, r8 (same reg) -> single CSET (1 insn vs 3).
+                    int acc = x86_to_arm_cc[in->cc];
+                    if (acc < 0) {
+                        emit_parity(nx->reg);
+                        if (in->cc == 11)
+                            E(0x52000000u | (u32)nx->reg << 5 | (u32)nx->reg); // eor wd, wd, #1
                     } else {
-                        add_fwd(tr_cc, fwd, 2);
-                        tbz(nz, in->rm, bit, 0);
+                        cset(nx->reg, acc);
+                    }
+                    u16 bit = (u16)(1u << nx->reg);
+                    tr_zext8 |= bit;
+                    tr_zext16 |= bit;
+                    tr_const_gpr_mask &= (u16)~bit;
+                    insn_arm[i + 1] = insn_arm[i];
+                    stats.op_insns[nx->op & 127]++;
+                    stats.insns++;
+                    i++;
+                    fused = true;
+                } else if (in->op == OP_BT && in->sub == 0 && in->has_imm && in->rm_reg && in->sz >= 4 &&
+                           nx->op == OP_JCC && (nx->cc == 2 || nx->cc == 3) && live_after[i + 1] == 0 &&
+                           !(tr_peel_pass0 && nx->target == tr_peel_loop_rip)) {
+                    // 2c) BT r32/64, imm; JC/JNC -> TBNZ/TBZ (internal target within 14-bit range).
+                    u32 *back = internal_target(nx->target, i);
+                    int fwd = back ? -1 : forward_target_idx(nx->target, i + 1);
+                    bool back_ok = back && (back - tr_cc) >= -(1 << 13) + 16 && (back - tr_cc) < (1 << 13) - 16;
+                    bool fwd_ok = false;
+                    if (fwd >= 0 && (fwd - (i + 1)) <= 48 && fwd_count < MAX_FWD_FIX) {
+                        fwd_ok = true;
+                        for (int k = i + 2; k < fwd; k++) {
+                            u8 kop = list[k].op;
+                            if (kop == OP_EXT || kop == OP_SSE || kop == OP_X87 || kop == OP_STRING) {
+                                fwd_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (back_ok || fwd_ok) {
+                        int bit = (int)((u64)in->imm & (u64)(in->sz * 8 - 1));
+                        int nz = nx->cc == 2 ? 1 : 0; // cc==2 is JB/JC (CF==1 -> bit==1 -> TBNZ)
+                        if (back_ok) {
+                            tbz(nz, in->rm, bit, (int)(back - tr_cc));
+                        } else {
+                            add_fwd(tr_cc, fwd, 2);
+                            tbz(nz, in->rm, bit, 0);
+                        }
+                        insn_arm[i + 1] = insn_arm[i];
+                        stats.op_insns[nx->op & 127]++;
+                        stats.insns++;
+                        i++;
+                        fused = true;
+                    }
+                } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 2 || nx->cc == 3) &&
+                           live_after[i + 1] == 0 && emit_peep_cmp_pow2_jcc(in, nx, i, insn_arm)) {
+                    stats.op_insns[nx->op & 127]++;
+                    stats.insns++;
+                    i++;
+                    fused = true;
+                } else if ((!run_done || i + 1 != run_end) &&
+                           (emit_peep_stack_and_mem_pair(in, nx) ||
+                            tr_try_emit_pair64(in, nx, live_after[i + 1]) ||
+                            tr_try_emit_mov_reg_op(in, nx, live_after[i], live_after[i + 1]) ||
+                            tr_try_emit_shift_alu(in, nx, live_after[i], live_after[i + 1]))) {
+                    if (in->op == OP_MOV || in->op == OP_SHIFT || in->op == OP_ALU || in->op == OP_SHD) {
+                        update_zext(in);
+                        update_zext(nx);
                     }
                     insn_arm[i + 1] = insn_arm[i];
                     stats.op_insns[nx->op & 127]++;
@@ -6717,248 +7292,246 @@ retry_rekey:
                     i++;
                     fused = true;
                 }
-            } else if (in->op == OP_ALU && nx->op == OP_JCC && (nx->cc == 2 || nx->cc == 3) &&
-                       live_after[i + 1] == 0 && emit_peep_cmp_pow2_jcc(in, nx, i, insn_arm)) {
-                stats.op_insns[nx->op & 127]++;
-                stats.insns++;
-                i++;
-                fused = true;
-            } else if ((!run_done || i + 1 != run_end) &&
-                       (emit_peep_stack_and_mem_pair(in, nx) ||
-                        tr_try_emit_pair64(in, nx, live_after[i + 1]) ||
-                        tr_try_emit_mov_reg_op(in, nx, live_after[i], live_after[i + 1]) ||
-                        tr_try_emit_shift_alu(in, nx, live_after[i], live_after[i + 1]))) {
-                if (in->op == OP_MOV || in->op == OP_SHIFT || in->op == OP_ALU || in->op == OP_SHD) {
-                    update_zext(in);
-                    update_zext(nx);
-                }
-                insn_arm[i + 1] = insn_arm[i];
-                stats.op_insns[nx->op & 127]++;
-                stats.insns++;
-                i++;
-                fused = true;
             }
-        }
 
-        if (!fused) {
-            switch (in->op) {
-                case OP_JCC:
-                case OP_JRCXZ:
-                case OP_JMP:
-                case OP_CALL:
-                case OP_CALLI:
-                case OP_JMPI:
-                case OP_RET:
-                    emit_control(in, i, live_after[i]);
-                    if (in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_JMPI || in->op == OP_RET) {
-                        ext_ymm_cache_reset();
-                        sse_mmx_cache_reset();
-                        tr_ad_page = ~0ULL;
-                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    } else {
-                        update_zext(in);
-                    }
-                    break;
-                case OP_BAD:
-                    emit_stop(in->rip, in->why);
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                case OP_UD:
-                    svc(SVC_UD);
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                case OP_SSE:
-                case OP_LDMXCSR:
-                    emit_sse(in, live_after[i]);
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                case OP_STMXCSR: {
-                    int dk = !single ? stmxcsr_ctrl_only_until(list, i, count, is_target) : -1;
-                    if (dk > i) {
-                        Addr a = addr_prepare(in, 4);
-                        emit_stmxcsr_ctrl_only_s0();
-                        ldst(0, 4, S0, a);
-                        if (dk > pcmap_suppress_until)
-                            pcmap_suppress_until = dk;
-                    } else {
-                        emit_sse(in, live_after[i]);
-                    }
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                }
-                case OP_X87: {
-                    if (!single && !tr_no_x87_fold) {
-                        TrX87PcMapCtx xctx = {
-                            .dst = pc_map, .n = pcm_cursor_p, .cap = 0,
-                            .start = start, .base_rip = rip, .overflow = NULL,
-                        };
-                        int xconsumed = emit_x87_try_fold(list, i, count, is_target, live_after,
-                                                          &tr_zext8, &tr_zext16,
-                                                          (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL,
-                                                          &xctx);
-                        if (xconsumed > 0) {
-                            for (int k = 1; k < xconsumed; k++) {
-                                insn_arm[i + k] = insn_arm[i];
-                                stats.op_insns[list[i + k].op & 127]++;
-                                stats.insns++;
-                            }
-                            i += xconsumed - 1;
+            if (!fused) {
+                switch (in->op) {
+                    case OP_JCC:
+                    case OP_JRCXZ:
+                    case OP_JMP:
+                    case OP_CALL:
+                    case OP_CALLI:
+                    case OP_JMPI:
+                    case OP_RET:
+                        emit_control(in, i, live_after[i]);
+                        if (in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_JMPI || in->op == OP_RET) {
+                            ext_ymm_cache_reset();
+                            sse_mmx_cache_reset();
                             tr_ad_page = ~0ULL;
                             tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                            break;
+                        } else {
+                            update_zext(in);
                         }
-                    }
-                    emit_x87(in);
-                    tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                }
-                case OP_EXT:
-                    if (!single && tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
-                        in->ext.op_type[0] == EXT_OP_VEC && in->ext.op_bytes[0] == 16) {
-                        int dr = in->ext.op_reg[0];
-                        int dk = ext_ymm_hi_dead_until(list, i, count, is_target, dr);
+                        break;
+                    case OP_BAD:
+                        emit_stop(in->rip, in->why);
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    case OP_UD:
+                        svc(SVC_UD);
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    case OP_SSE:
+                    case OP_LDMXCSR:
+                        emit_sse(in, live_after[i]);
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    case OP_STMXCSR: {
+                        int dk = !single ? stmxcsr_ctrl_only_until(list, i, ph_hi + 1, is_target) : -1;
                         if (dk > i) {
-                            tr_dead_ymm_hi_mask = (u16)(1u << dr);
+                            Addr a = addr_prepare(in, 4);
+                            emit_stmxcsr_ctrl_only_s0();
+                            ldst(0, 4, S0, a);
                             if (dk > pcmap_suppress_until)
                                 pcmap_suppress_until = dk;
+                        } else {
+                            emit_sse(in, live_after[i]);
                         }
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
                     }
-                    emit_ext(in, live_after[i]);
-                    tr_dead_ymm_hi_mask = 0;
-                    update_zext(in);
-                    break;
-                case OP_SYSCALL:
-                case OP_SYSRET:
-                case OP_IRET:
-                case OP_INT:
-                case OP_INT3:
-                case OP_HLT:
-                case OP_CPUID:
-                case OP_RDTSC:
-                case OP_RDTSCP:
-                case OP_RDMSR:
-                case OP_WRMSR:
-                case OP_CLI:
-                case OP_STI:
-                case OP_MOV_CR:
-                    if (i && in->reg == 3 && !in->to_reg && in->rm == 0 && !cfg.keep_kernel_tables && tr_cpl == 0 && !tr_compat) {
-                        // XNU's Meltdown fix, from 10.13.2: a process runs on tables holding little of the kernel, and every way in and out changes between them and the full ones,
-                        // through two fields of its per-CPU data. Those are the same to a process, which can't read the kernel's pages either way, so it stays on the full tables.
-                        // Going out, that is nothing to do. Coming in, the tables may be the other ones if TCG took it out, so look.
-                        const Insn *p = &list[i - 1];
-                        if (p->op == OP_MOV && p->seg == 2 && p->to_reg && p->reg == 0 && !p->rm_reg) {
-                            if (p->disp == 0x138) {
-                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                                break;
-                            }
-                            if (p->disp == 0x140) {
-                                Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr3)};
-                                ldst(1, 8, S0, a);
-                                logic_sh(1, 2, 0, S0, S0, 0, 0, 0); // eor with rax
-                                ubfx(1, S0, S0, 12, 40); // the tables, whatever the PCID
-                                u32 *same = tr_cc;
-                                cbz(0, 1, S0, 0);
-                                emit_monitor_op(in);
-                                *same |= ((u32)(tr_cc - same) & 0x7ffff) << 5;
-                                ext_ymm_cache_reset();
-                                sse_mmx_cache_reset();
+                    case OP_X87: {
+                        if (!single && !tr_no_x87_fold) {
+                            TrX87PcMapCtx xctx = {
+                                .dst = pc_map, .n = pcm_cursor_p, .cap = 0,
+                                .start = start, .base_rip = rip, .overflow = NULL,
+                            };
+                            int xconsumed = emit_x87_try_fold(list, i, ph_hi + 1, is_target, live_after,
+                                                              &tr_zext8, &tr_zext16,
+                                                              (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL,
+                                                              &xctx);
+                            if (xconsumed > 0) {
+                                for (int k = 1; k < xconsumed; k++) {
+                                    insn_arm[i + k] = insn_arm[i];
+                                    stats.op_insns[list[i + k].op & 127]++;
+                                    stats.insns++;
+                                }
+                                i += xconsumed - 1;
                                 tr_ad_page = ~0ULL;
                                 tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                                 break;
                             }
                         }
+                        emit_x87(in);
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
                     }
-                    emit_monitor_op(in);
+                    case OP_EXT:
+                        if (!single && tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
+                            in->ext.op_type[0] == EXT_OP_VEC && in->ext.op_bytes[0] == 16) {
+                            int dr = in->ext.op_reg[0];
+                            int dk = ext_ymm_hi_dead_until(list, i, ph_hi + 1, is_target, dr);
+                            if (dk > i) {
+                                tr_dead_ymm_hi_mask = (u16)(1u << dr);
+                                if (dk > pcmap_suppress_until)
+                                    pcmap_suppress_until = dk;
+                            }
+                        }
+                        emit_ext(in, live_after[i]);
+                        tr_dead_ymm_hi_mask = 0;
+                        update_zext(in);
+                        break;
+                    case OP_SYSCALL:
+                    case OP_SYSRET:
+                    case OP_IRET:
+                    case OP_INT:
+                    case OP_INT3:
+                    case OP_HLT:
+                    case OP_CPUID:
+                    case OP_RDTSC:
+                    case OP_RDTSCP:
+                    case OP_RDMSR:
+                    case OP_WRMSR:
+                    case OP_CLI:
+                    case OP_STI:
+                    case OP_MOV_CR:
+                        if (i > ph_lo && in->reg == 3 && !in->to_reg && in->rm == 0 && !cfg.keep_kernel_tables && tr_cpl == 0 && !tr_compat) {
+                            // XNU's Meltdown fix, from 10.13.2: a process runs on tables holding little of the kernel, and every way in and out changes between them and the full ones,
+                            // through two fields of its per-CPU data. Those are the same to a process, which can't read the kernel's pages either way, so it stays on the full tables.
+                            // Going out, that is nothing to do. Coming in, the tables may be the other ones if TCG took it out, so look.
+                            const Insn *p = &list[i - 1];
+                            if (p->op == OP_MOV && p->seg == 2 && p->to_reg && p->reg == 0 && !p->rm_reg) {
+                                if (p->disp == 0x138) {
+                                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                    break;
+                                }
+                                if (p->disp == 0x140) {
+                                    Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr3)};
+                                    ldst(1, 8, S0, a);
+                                    logic_sh(1, 2, 0, S0, S0, 0, 0, 0); // eor with rax
+                                    ubfx(1, S0, S0, 12, 40); // the tables, whatever the PCID
+                                    u32 *same = tr_cc;
+                                    cbz(0, 1, S0, 0);
+                                    emit_monitor_op(in);
+                                    *same |= ((u32)(tr_cc - same) & 0x7ffff) << 5;
+                                    ext_ymm_cache_reset();
+                                    sse_mmx_cache_reset();
+                                    tr_ad_page = ~0ULL;
+                                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        emit_monitor_op(in);
+                        ext_ymm_cache_reset();
+                        sse_mmx_cache_reset();
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    case OP_MOV_DR:
+                    case OP_INVLPG:
+                    case OP_INVPCID:
+                    case OP_WBINVD:
+                    case OP_CLTS:
+                    case OP_LGDT:
+                    case OP_LTR:
+                    case OP_MOV_SEG:
+                    case OP_IN:
+                    case OP_OUT:
+                    case OP_SWAPGS:
+                    case OP_SYSENTER:
+                    case OP_SYSEXIT:
+                    case OP_FAR:
+                    case OP_FXSAVE:
+                    case OP_FXRSTOR:
+                        emit_monitor_op(in);
+                        ext_ymm_cache_reset();
+                        sse_mmx_cache_reset();
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    default:
+                        emit_int(in, live_after[i]);
+                        update_zext(in);
+                        break;
+                }
+            }
+
+            // Non-adjacent fallthrough inside Forward-DAG: emit exit/branch before next disconnected sub-block.
+            const Insn *end_in = &list[i];
+            if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip &&
+                !(tr_peel_pass0 && i == ph_hi)) {
+                if (tr_sha1_rev_mask)
+                    ext_sha1_rev_flush_all();
+                else
+                    ext_sha1_reset();
+                if (ext_ymm_cache_has_dirty())
+                    ext_ymm_cache_flush_dirty();
+                if (ph_kind == 2 && (peel_ymm_cnt > 0 || peel_ymm_wrote256))
+                    ext_ymm_cache_drop_unpinned();
+                else
                     ext_ymm_cache_reset();
-                    sse_mmx_cache_reset();
-                    tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                case OP_MOV_DR:
-                case OP_INVLPG:
-                case OP_INVPCID:
-                case OP_WBINVD:
-                case OP_CLTS:
-                case OP_LGDT:
-                case OP_LTR:
-                case OP_MOV_SEG:
-                case OP_IN:
-                case OP_OUT:
-                case OP_SWAPGS:
-                case OP_SYSENTER:
-                case OP_SYSEXIT:
-                case OP_FAR:
-                case OP_FXSAVE:
-                case OP_FXRSTOR:
-                    emit_monitor_op(in);
-                    ext_ymm_cache_reset();
-                    sse_mmx_cache_reset();
-                    tr_ad_page = ~0ULL;
-                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                    break;
-                default:
-                    emit_int(in, live_after[i]);
-                    update_zext(in);
-                    break;
+                u32 *back = internal_target(end_in->next, i);
+                int fwd = back ? -1 : forward_target_idx(end_in->next, i);
+                if (try_add_peel_fix(tr_cc, end_in->next, 1)) {
+                    b_rel(0);
+                } else if (back) {
+                    b_rel((int)(back - tr_cc));
+                } else if (fwd >= 0) {
+                    add_fwd(tr_cc, fwd, 1);
+                    b_rel(0);
+                } else {
+                    emit_direct_exit(end_in->next, end_in);
+                }
             }
         }
-
-        // Non-adjacent fallthrough inside Forward-DAG: emit exit/branch before next disconnected sub-block.
-        const Insn *end_in = &list[i];
-        if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip) {
-            if (tr_sha1_rev_mask)
-                ext_sha1_rev_flush_all();
-            else
-                ext_sha1_reset();
-            if (ext_ymm_cache_has_dirty())
-                ext_ymm_cache_flush_dirty();
-            u32 *back = internal_target(end_in->next, i);
-            int fwd = back ? -1 : forward_target_idx(end_in->next, i);
-            if (back) {
-                b_rel((int)(back - tr_cc));
-            } else if (fwd >= 0) {
-                add_fwd(tr_cc, fwd, 1);
-                b_rel(0);
-            } else {
-                u32 *direct = (!is_monitor_or_stop_op(end_in->op) && end_in->op != OP_POPF)
-                                  ? try_direct_link_target(cur_key, cur_entry_rip, cur_page, end_in->next, cur_single)
-                                  : NULL;
-                i64 dd = direct ? (direct - tr_cc) : 0;
-                if (direct && dd >= -(1 << 25) && dd < (1 << 25)) {
-                    b_rel((int)dd);
+        if (run_done) {
+            *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
+            run_done = NULL;
+        }
+        ext_sha1_rev_flush_all();
+        if (ext_ymm_cache_has_dirty())
+            ext_ymm_cache_flush_dirty();
+        ext_ymm_cache_reset();
+        stats.op_words[list[ph_hi].op & 127] += (u64)(tr_cc - insn_arm[ph_hi]);
+        int keep_fwd = 0;
+        for (int f = 0; f < fwd_count; f++) {
+            if (fwd_fix[f].target_idx > ph_hi) {
+                fwd_fix[keep_fwd++] = fwd_fix[f];
+                continue;
+            }
+            fix(fwd_fix[f].site, fwd_fix[f].form, insn_arm[fwd_fix[f].target_idx]);
+        }
+        fwd_count = keep_fwd;
+        if (ph_kind == 1) {
+            const Insn *loop_tail = &list[ph_hi];
+            if (!is_uncond_term_op(loop_tail->op)) {
+                if (try_add_peel_fix(tr_cc, loop_tail->next, 1)) {
+                    b_rel(0);
+                } else if (ph_hi + 1 < count) {
+                    int ep_idx = (loop_tail->next == list[ph_hi + 1].rip) ? (ph_hi + 1) : fall_idx[ph_hi];
+                    if (ep_idx > ph_hi && fwd_count < MAX_FWD_FIX) {
+                        add_fwd(tr_cc, ep_idx, 1);
+                        b_rel(0);
+                    } else {
+                        emit_direct_exit(loop_tail->next, loop_tail);
+                    }
                 } else {
-                    u32 *svc_site = tr_cc;
-                    svc(SVC_DIRECT);
-                    tr_aot_note_cc_branch(svc_site, AOT_CC_DIRECT, tr_cc);
-                    stub_lit(end_in->next);
+                    emit_direct_exit(last->next, last);
                 }
             }
         }
     }
-    if (run_done)
-        *run_done |= (u32)(tr_cc - run_done) & 0x3ffffffu;
-    ext_sha1_rev_flush_all();
-    if (ext_ymm_cache_has_dirty())
-        ext_ymm_cache_flush_dirty();
+    tr_peel_pass0 = false;
+    tr_peel_loop_rip = 0;
+    tr_peel_phase_lo = 0;
+    peel_fix_count = 0;
     for (int i = 0; i < fwd_count; i++)
         fix(fwd_fix[i].site, fwd_fix[i].form, insn_arm[fwd_fix[i].target_idx]);
     tail = tr_cc;
-    stats.op_words[last->op & 127] += (u64)(tr_cc - insn_arm[count - 1]);
-    if (fallthrough_end) {
-        u32 *direct = (!is_monitor_or_stop_op(last->op) && last->op != OP_POPF)
-                          ? try_direct_link_target(cur_key, cur_entry_rip, cur_page, last->next, cur_single)
-                          : NULL;
-        i64 dd = direct ? (direct - tr_cc) : 0;
-        if (direct && dd >= -(1 << 25) && dd < (1 << 25)) {
-            b_rel((int)dd);
-        } else {
-            u32 *svc_site = tr_cc;
-            svc(SVC_DIRECT);
-            tr_aot_note_cc_branch(svc_site, AOT_CC_DIRECT, tr_cc);
-            stub_lit(last->next);
-        }
-    }
+    if (fallthrough_end)
+        emit_direct_exit(last->next, last);
     for (int i = 0; i < pend_count; i++) {
         u32 *stub = tr_cc;
         svc(pend[i].kind);
