@@ -9056,8 +9056,11 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             *ecx = env->features[FEAT_XSAVE_XSS_LO];
             *edx = env->features[FEAT_XSAVE_XSS_HI];
         } else if (count < ARRAY_SIZE(x86_ext_save_areas)) {
-            const ExtSaveArea *esa = &x86_ext_save_areas[count];
-            if ((env->features[FEAT_XSAVE_XCR0_LO] | env->features[FEAT_XSAVE_XSS_LO]) & (1U << count)) {
+            uint64_t xstate = x86_cpu_xsave_xcr0_components(cpu) |
+                              x86_cpu_xsave_xss_components(cpu);
+            if (xstate & (1ULL << count)) {
+                const ExtSaveArea *esa = &x86_ext_save_areas[count];
+
                 *eax = esa->size;
                 *ebx = esa->offset;
                 *ecx = esa->ecx;

@@ -34,7 +34,12 @@
 #include "qom/object.h"
 #include "audio_int.h"
 
-#define COREAUDIO_SILENCE_EPSILON       1e-6f
+/*
+ * Threshold (~-76.5 dBFS, ~5 LSB at 16-bit PCM) clears Windows Audio Engine
+ * (WASAPI/AudioDG) 16-bit +/-1..2 LSB TPDF dither (~3.05e-5..6.1e-5) while
+ * waking instantaneously on any real audio signal.
+ */
+#define COREAUDIO_SILENCE_EPSILON       1.5e-4f
 #define COREAUDIO_SILENCE_SUSPEND_MS    500u
 
 #define TYPE_AUDIO_COREAUDIO "audio-coreaudio"
@@ -67,7 +72,10 @@ static bool coreaudio_silence_suspend_enabled(void)
     static int cached = -1;
 
     if (unlikely(cached < 0)) {
-        const char *env = getenv("QEMU_COREAUDIO_SILENCE_SUSPEND");
+        const char *env = getenv("QEMU_AUDIO_SILENCE_SUSPEND");
+        if (env == NULL) {
+            env = getenv("QEMU_COREAUDIO_SILENCE_SUSPEND");
+        }
         cached = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
     }
     return cached != 0;
