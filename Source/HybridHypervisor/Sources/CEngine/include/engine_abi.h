@@ -126,6 +126,7 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define T2_META_FLAG_ACTIVE 1U
 #define T2_META_FLAG_COMPAT32 2U
 #define T2_META_FLAG_BORROW_GPR 4U
+#define T2_META_FLAG_X87_RES 8U
 
 // Per-Tier-2-block trap reconstruction metadata (EL1 rw at OFF_META_T2).
 // When EL0 traps inside [body_start_word, body_end_word), Monitor/monitor.c uses this table to flush
@@ -155,7 +156,11 @@ typedef struct {
         int64_t d64[T2_MAX_STK_SLOTS];        // signed 64-bit displacement from stk_base
         int16_t d16[T2_MAX_STK_SLOTS_32];     // signed 16-bit displacement (T2_META_FLAG_COMPAT32; [-1024, +1024])
     } stk_disp;
-    uint64_t rsvd;
+    uint16_t x87_map_off;                     // word offset from block arm_off to u32 x87 state map (T2_META_FLAG_X87_RES)
+    uint16_t x87_map_cnt;                     // number of u32 state-map entries ({rel_top:3, occ:8, arm_word:16})
+    uint8_t  x87_used_mask;                   // bit r (0..7): relative slot r managed by T2 x87 residency (d-reg in ymm_vreg[r])
+    uint8_t  x87_wr_mask;                     // bit r (0..7): relative slot r written/pushed in loop body
+    uint16_t x87_pad;                         // reserved (0)
 } T2TrapMeta;
 _Static_assert(sizeof(T2TrapMeta) == 64, "T2TrapMeta must be 64 bytes");
 
@@ -585,6 +590,8 @@ typedef struct {
     // Architectural vulnerability immunity & speculation control MSRs (EL1 fast path, 0 TCG fallback). Append-only.
     uint64_t msr_arch_capabilities;
     uint64_t msr_spec_ctrl;
+    // Tier-2 x87 cross-backedge residency saved guest FPSR (restored on exit stubs & t2_sync_on_trap). Append-only.
+    uint64_t t2_saved_fpsr;
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
@@ -605,6 +612,9 @@ _Static_assert((__builtin_offsetof(EngineCtx, t2_saved_xmm) & 15ULL) == 0 &&
 _Static_assert((__builtin_offsetof(EngineCtx, t2_saved_gpr) & 7ULL) == 0 &&
                __builtin_offsetof(EngineCtx, t2_saved_gpr) + T2_MAX_BORROW_GPR * 8ULL <= 32768ULL,
                "EngineCtx.t2_saved_gpr must be 8B-aligned and fit unsigned 64-bit LDR/STR immediate");
+_Static_assert((__builtin_offsetof(EngineCtx, t2_saved_fpsr) & 7ULL) == 0 &&
+               __builtin_offsetof(EngineCtx, t2_saved_fpsr) < 32768ULL,
+               "EngineCtx.t2_saved_fpsr must be 8B-aligned and fit unsigned 64-bit LDR/STR immediate");
 _Static_assert(sizeof(EngineCtx) <= 32768, "EngineCtx must stay below the +32 KB per-vCPU scratch region");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 #define MON_FP_AVX_YMM    (1U << 0) // (cr4 & OSXSAVE) && (xcr0 & 4) && avx_active -> v16..v23 hold ymm0..7_hi

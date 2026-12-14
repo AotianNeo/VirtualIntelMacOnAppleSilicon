@@ -92,10 +92,12 @@ typedef struct {
     u8 dirty_cnt;
     u8 dirty_vreg[T2_MAX_YMM_SLOTS];
     u8 dirty_xreg[T2_MAX_YMM_SLOTS];
+    u8 x87_rel_top;
+    u8 x87_occ;
 } T2Pend;
 
 static void t2_add_pend_ex(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, int form, bool has_t2_dirty,
-                           bool force_direct) {
+                           bool force_direct, u8 x87_rel_top, u8 x87_occ) {
     if (*pend_cnt >= T2_MAX_PEND)
         return;
     T2Pend *p = &pend[(*pend_cnt)++];
@@ -104,10 +106,15 @@ static void t2_add_pend_ex(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, i
     p->form = form;
     p->dirty_cnt = (u8)ext_ymm_cache_snapshot_dirty(p->dirty_vreg, p->dirty_xreg);
     p->kind = (force_direct || p->dirty_cnt || has_t2_dirty || form == 1) ? SVC_DIRECT : SVC_JCC;
+    p->x87_rel_top = x87_rel_top;
+    p->x87_occ = x87_occ;
 }
 
-static inline void t2_add_pend(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, int form, bool has_t2_dirty) {
-    t2_add_pend_ex(pend, pend_cnt, site, target, form, has_t2_dirty, false);
+static inline void t2_add_pend(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, int form, bool has_t2_dirty,
+                               const T2X87Plan *x87p) {
+    t2_add_pend_ex(pend, pend_cnt, site, target, form, has_t2_dirty, false,
+                   (x87p && x87p->active) ? x87p->cur_rel_top : 0,
+                   (x87p && x87p->active) ? x87p->cur_occ : 0);
 }
 
 typedef struct {
@@ -146,6 +153,7 @@ static bool t2_no_inline;
 static bool t2_no_cold_exit;
 static bool t2_no_pair64;
 static bool t2_no_borrow64;
+static bool t2_no_x87_res;
 static u32 t2_hit_thresh = 3;
 static pthread_t t2_thread;
 static bool t2_thread_started;
@@ -171,6 +179,7 @@ static u64 t2_stat_inlined_calls;
 static u64 t2_stat_cold_exits;
 static u64 t2_stat_pair64_fused;
 static u64 t2_stat_x87_loops;
+static u64 t2_stat_x87_res_loops;
 
 static inline u64 t2_now_ms(void) {
     u64 t = mach_absolute_time();
@@ -277,6 +286,7 @@ int t2_max_body_insns(void) { return t2_max96 ? 96 : T2_MAX_BODY_INSNS; }
 bool t2_acyclic_enabled(void) { return t2_is_enabled && !t2_no_acyclic; }
 bool t2_inline_enabled(void) { return t2_is_enabled && !t2_no_inline; }
 bool t2_cold_exit_enabled(void) { return t2_is_enabled && !t2_no_cold_exit; }
+bool t2_x87_res_enabled(void) { return t2_is_enabled && !t2_no_x87_res; }
 static inline bool t2_pair64_enabled(void) { return t2_is_enabled && !t2_no_pair64; }
 static inline bool t2_addr32_bad(const Insn *in) { return in->addr32 && !tr_compat; }
 u32 t2_ablation_bits(void) {
@@ -294,6 +304,7 @@ u16 t2_ablation_flags(void) {
     if (t2_no_inline) f |= AOT_FLAG_T2_NO_INLINE;
     if (t2_no_cold_exit) f |= AOT_FLAG_T2_NO_COLD_EXIT;
     if (t2_no_pair64) f |= AOT_FLAG_T2_NO_PAIR64;
+    if (t2_no_x87_res) f |= AOT_FLAG_T2_NO_X87_RES;
     return f;
 }
 
@@ -1413,14 +1424,24 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         }
     }
 
-    // Verify balanced x87 stack depth (net 0 per iteration) before Pass 1 when OP_X87 is present.
+    // Verify balanced x87 stack depth (net 0 per iteration) & analyze cross-backedge x87 residency before Pass 1.
+    T2X87Plan x87_plan;
+    memset(&x87_plan, 0, sizeof x87_plan);
+    u8 body_x87_rt[T2_MAX_BODY_INSNS];
+    u8 body_x87_occ[T2_MAX_BODY_INSNS];
+    bool body_has_popcnt = false;
     int x87_cnt = 0;
     for (int i = 0; i < bcnt; i++) {
-        if (b_kind[i] == T2_K_NORMAL && body[i].op == OP_X87)
-            x87_cnt++;
+        if (b_kind[i] == T2_K_NORMAL) {
+            if (body[i].op == OP_X87)
+                x87_cnt++;
+            if (body[i].op == OP_POPCNT && !tr_has_isa_cssc)
+                body_has_popcnt = true;
+        }
     }
     if (x87_cnt > 0) {
-        if (is_acyclic || has_inner || inlined_calls > 0 || !d->x87_resident || tr_precise_flags || !tr_x87_fold_enabled()) {
+        if (is_acyclic || has_inner || inlined_calls > 0 || tr_precise_flags || !tr_x87_fold_enabled() ||
+            (!d->x87_resident && !t2_x87_res_enabled())) {
             tr_t2_clear_snapshot();
             tr_t2_mode = false;
             return false;
@@ -1429,6 +1450,16 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         for (int i = 0; i < bcnt; i++)
             cold_mask[i] = (b_kind[i] == T2_K_COLD_EXIT) ? 1 : 0;
         if (!tr_t2_x87_region_balanced(body, b_tgt, b_fall, cold_mask, bcnt)) {
+            tr_t2_clear_snapshot();
+            tr_t2_mode = false;
+            return false;
+        }
+        if (t2_x87_res_enabled()) {
+            t2_x87_analyze_loop(body, b_kind, b_tgt, b_fall, bcnt,
+                                d->x87_resident, body_has_popcnt,
+                                &x87_plan, body_x87_rt, body_x87_occ);
+        }
+        if (!x87_plan.active && !d->x87_resident) {
             tr_t2_clear_snapshot();
             tr_t2_mode = false;
             return false;
@@ -1628,6 +1659,10 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 }
             }
         }
+    }
+    if (x87_plan.active && x87_plan.borrow_cnt > 0) {
+        for (u8 j = 0; j < x87_plan.borrow_cnt && borrow_cnt < (int)T2_MAX_BORROW_XMM; j++)
+            borrow_vregs[borrow_cnt++] = x87_plan.borrow_vreg[j];
     }
 
     // Decide unroll factor: 4x for ultra-tight loops (<=10 insns), 2x up to 144 insns (within est_words*2<=2400), 1x up to 256 insns.
@@ -2241,7 +2276,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 t1_live = (u8)((t1_live & ~body[i].writes) | tr_insn_reads(&body[i]));
             }
         }
-        bool x87_win = (x87_cnt > 0 && d->x87_resident && tr_x87_fold_enabled());
+        bool x87_win = x87_plan.active || (x87_cnt > 0 && d->x87_resident && tr_x87_fold_enabled());
         if (copies <= 1 && res_ymm_cnt == 0 && ro_pin_cnt == 0 && stk_cnt == 0 &&
             licm_ad_page == ~0ULL && !dirty_ymm_boost && !flag_elim_saved && inlined_calls == 0 && !x87_win && !has_inner) {
             tr_t2_mode = false;
@@ -2250,7 +2285,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     }
 
     bool has_t2_dirty = (res_ymm_wr_mask != 0) || (stk_dirty_mask != 0) || (borrow_cnt > 0) ||
-                        (borrow_gpr && stk_cnt > 0);
+                        (borrow_gpr && stk_cnt > 0) || x87_plan.active;
 
     // ---- Pass 4: Emit Preheader + Optimized Loop Body into Thread-Local Buffer ----
     u32 local_buf[T2_MAX_CODE_WORDS];
@@ -2304,6 +2339,14 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     // 1. Preheader-only alias guards (before modifying any resident YMM/borrowed XMM/stack state -> zero-flush direct B to T1_body!).
     for (int g = 0; g < pre_guard_cnt; g++)
         pre_bail_sites[pre_bail_cnt++] = t2_emit_alias_guard(pre_guards[g], stk_base);
+    // 1b. Preheader x87 residency guards + live-in loads (0 guest state modified on bail -> direct B to T1_body!).
+    if (x87_plan.active) {
+        u32 *x87_pre_bail = t2_x87_emit_preheader_guards(&x87_plan);
+        if (bail_cnt < T2_MAX_BAIL)
+            bail_sites[bail_cnt++] = (u32)(x87_pre_bail - local_buf);
+        else
+            overflow = true;
+    }
     // 2. Save borrowed unused guest XMM regs and borrowed architectural GPRs (PRIV_VA only: cannot fault).
     for (int j = 0; j < borrow_cnt; j++)
         ext_emit_t2_borrow_save(j, borrow_vregs[j]);
@@ -2313,6 +2356,9 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 t2_emit_borrow_gpr_save(k, stk_slots[k].phys);
     }
     u32 pre_restore_word = (u32)(tr_cc - local_buf);
+    // 2a. Finalize x87 residency (move staged borrowed live-in slots + save FPSR; PRIV_VA only: cannot fault).
+    if (x87_plan.active)
+        t2_x87_emit_preheader_finalize(&x87_plan);
     // 2b. Expand YMM8..15 pool and pin resident/RO slots (PRIV_VA only: cannot fault).
     for (int j = 0; j < extra_cnt; j++)
         ext_ymm_cache_add_pool_vreg(extra_vregs[j]);
@@ -2343,6 +2389,12 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     if (loop_hdr_arm > local_buf && pcm_cnt < T2_MAX_PCMAP)
         local_pcm[pcm_cnt++] = (PcMap){(u16)body_start_word, (u16)(d->head_rip - pcm_base_rip)};
 
+    u32 x87_map[T2_MAX_UNROLL_INSNS + 8];
+    u32 x87_map_cnt = 0;
+    if (x87_plan.active) {
+        x87_map[x87_map_cnt++] = ((u32)x87_plan.live_in_mask << 16) | (u32)(body_start_word & 0xFFFFu);
+    }
+
     // Per-unrolled-iteration alias guards (for bounded-stride stores): placed atomically at loop_hdr_arm (head_rip).
     for (int g = 0; g < iter_guard_cnt; g++)
         body_bail_sites[body_bail_cnt++] = t2_emit_alias_guard(iter_guards[g], stk_base);
@@ -2370,6 +2422,15 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     ext_sha1_rev_flush_all();
                 if (ext_ymm_cache_has_dirty())
                     ext_ymm_cache_flush_dirty();
+                if (x87_plan.active && t2_x87_vmap_dirty(&x87_plan))
+                    t2_x87_sync_vmap(&x87_plan);
+            } else if (x87_plan.active) {
+                for (int r = 0; r < 8; r++)
+                    x87_plan.vmap[r] = x87_plan.dreg[r];
+            }
+            if (x87_plan.active) {
+                x87_plan.cur_rel_top = body_x87_rt[i % bcnt];
+                x87_plan.cur_occ = body_x87_occ[i % bcnt];
             }
             if (licm_ad_page == ~0ULL)
                 tr_ad_page = ~0ULL;
@@ -2380,6 +2441,21 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             ext_ymm_cache_reset_unpinned();
             sse_mmx_cache_reset();
             ext_sha1_reset();
+        } else if (x87_plan.active && i > 0 && !prev_fell) {
+            for (int r = 0; r < 8; r++)
+                x87_plan.vmap[r] = x87_plan.dreg[r];
+            x87_plan.cur_rel_top = body_x87_rt[i % bcnt];
+            x87_plan.cur_occ = body_x87_occ[i % bcnt];
+        }
+        if (x87_plan.active && t2_x87_vmap_dirty(&x87_plan)) {
+            bool next_is_br = (i + 1 < ucnt) && !u_skip_nop[i + 1] && u_kind[i + 1] == T2_K_NORMAL &&
+                              (ulist[i + 1].op == OP_JCC || ulist[i + 1].op == OP_JRCXZ || ulist[i + 1].op == OP_JMP);
+            if (kind != T2_K_NORMAL || u_iter0_jrcxz_inv[i] ||
+                in->memop || in->op == OP_PUSH || in->op == OP_POP || in->op == OP_DIV ||
+                in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP ||
+                next_is_br || i == ucnt - 1) {
+                t2_x87_sync_vmap(&x87_plan);
+            }
         }
         if (kind != T2_K_NORMAL || !tr_alignment_keeps(in))
             tr_alignment_forget();
@@ -2403,14 +2479,25 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             ext_sha1_rev_flush_all();
 
         insn_arm[i] = tr_cc;
-        if (!ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && i > pcmap_suppress_until && pcm_cnt < T2_MAX_PCMAP) {
+        bool x87_vdirty = x87_plan.active && t2_x87_vmap_dirty(&x87_plan);
+        if (!ext_ymm_cache_has_dirty() && !tr_sha1_rev_mask && !x87_vdirty && i > pcmap_suppress_until && pcm_cnt < T2_MAX_PCMAP) {
             // Note: for i == 0 with iter_guard_cnt > 0, keep PcMap at loop_hdr_arm (before the guard)
             // so the per-iteration guard executes atomically with insn 0.
             if (!(i == 0 && iter_guard_cnt > 0)) {
                 u16 aw = (u16)(tr_cc - local_buf);
                 u16 ro = (u16)(in->rip - pcm_base_rip);
-                if (pcm_cnt == 0 || local_pcm[pcm_cnt - 1].arm_word != aw)
+                if (pcm_cnt == 0 || local_pcm[pcm_cnt - 1].arm_word != aw) {
                     local_pcm[pcm_cnt++] = (PcMap){aw, ro};
+                    if (x87_plan.active && x87_map_cnt < T2_MAX_UNROLL_INSNS + 8) {
+                        u32 ent = ((u32)(x87_plan.cur_rel_top & 7u) << 24) |
+                                  ((u32)x87_plan.cur_occ << 16) | (u32)aw;
+                        if (x87_map_cnt == 0 ||
+                            ((x87_map[x87_map_cnt - 1] >> 16) != (ent >> 16) &&
+                             (x87_map[x87_map_cnt - 1] & 0xFFFFu) != (u32)aw)) {
+                            x87_map[x87_map_cnt++] = ent;
+                        }
+                    }
+                }
             }
         }
 
@@ -2472,7 +2559,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                                     fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 0};
                                 cbz(0, 1, S0, 0);
                             } else {
-                                t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i + 2], 0, has_t2_dirty);
+                                t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i + 2], 0, has_t2_dirty, &x87_plan);
                                 cbz(0, 1, S0, 0);
                             }
                             ext_emit_pmovmskb_exact(pm_rd, pm_src, pm_256, hi_vr);
@@ -2488,7 +2575,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                                     fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 1};
                                 b_rel(0);
                             } else {
-                                t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i + 2], 1, has_t2_dirty);
+                                t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i + 2], 1, has_t2_dirty, &x87_plan);
                                 b_rel(0);
                             }
                             *skip_nz |= ((u32)(tr_cc - skip_nz) & 0x7ffffu) << 5;
@@ -2531,7 +2618,26 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 tr_const_gpr_mask = 0;
                 i += madd_consumed - 1;
                 fused = true;
-            } else if (eff.op == OP_ALU && nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
+            } else if (x87_plan.active && in->op == OP_X87 && nx->op == OP_JCC && live_after[i + 1] == 0) {
+                int fcomi_cc = -1;
+                if (t2_x87_try_emit_fcomi_jcc(in, nx, live_after[i + 1], &x87_plan, &fcomi_cc)) {
+                    int t = u_tgt[i + 1];
+                    if (t == -2) {
+                        b_cond(fcomi_cc, (int)(loop_hdr_arm - tr_cc));
+                    } else if (t >= 0) {
+                        if (fwd_cnt < T2_MAX_FWD)
+                            fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 0};
+                        b_cond(fcomi_cc, 0);
+                    } else {
+                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i + 1], 0, has_t2_dirty, &x87_plan);
+                        b_cond(fcomi_cc, 0);
+                    }
+                    insn_arm[i + 1] = insn_arm[i];
+                    i++;
+                    fused = true;
+                }
+            }
+            if (!fused && eff.op == OP_ALU && nx->op == OP_JCC && (nx->cc == 4 || nx->cc == 5) && live_after[i + 1] == 0) {
                 int cbz_reg = -1, cbz_sf = 0;
                 if (eff.sub == ALU_TEST && !eff.has_imm && eff.rm_reg && !eff.high_reg && !eff.high_rm && eff.reg == eff.rm) {
                     if (eff.sz == 4 || eff.sz == 8) { cbz_reg = eff.rm; cbz_sf = eff.sz == 8; }
@@ -2554,7 +2660,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 0};
                         cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
                     } else {
-                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i + 1], 0, has_t2_dirty);
+                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i + 1], 0, has_t2_dirty, &x87_plan);
                         cbz(nx->cc == 5, cbz_sf, cbz_reg, 0);
                     }
                     insn_arm[i + 1] = insn_arm[i];
@@ -2642,7 +2748,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 0};
                         b_cond(acc, 0);
                     } else {
-                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i + 1], 0, has_t2_dirty);
+                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i + 1], 0, has_t2_dirty, &x87_plan);
                         b_cond(acc, 0);
                     }
                     insn_arm[i + 1] = insn_arm[i];
@@ -2743,7 +2849,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             if (kind == T2_K_COLD_EXIT) {
                 if (tr_sha1_rev_mask) ext_sha1_rev_flush_all();
                 if (ext_ymm_cache_has_dirty()) ext_ymm_cache_flush_dirty();
-                t2_add_pend(pend, &pend_cnt, tr_cc, in->rip, 1, has_t2_dirty);
+                t2_add_pend(pend, &pend_cnt, tr_cc, in->rip, 1, has_t2_dirty, &x87_plan);
                 b_rel(0);
             } else if (kind == T2_K_INLINE_CALL) {
                 // Push exact x86 return address onto guest stack (4B in tr_compat, 8B in 64-bit).
@@ -2764,7 +2870,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 // Intermediate inverted LOOP (sub==2, !addr16): dec rcx/ecx; cbz -> exit, else fall into next copy.
                 int sf = in->addr32 ? 0 : 1;
                 add_imm(sf, 1, 0, 1, 1, 1);
-                t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 0, has_t2_dirty);
+                t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 0, has_t2_dirty, &x87_plan);
                 cbz(0, sf, 1, 0);
             } else if (in->op == OP_JCC) {
                 int t = u_tgt[i];
@@ -2784,7 +2890,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 0};
                         cbz(in->cc == 10, 0, S4, 0);
                     } else {
-                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 0, has_t2_dirty);
+                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 0, has_t2_dirty, &x87_plan);
                         cbz(in->cc == 10, 0, S4, 0);
                     }
                 } else {
@@ -2795,7 +2901,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 0};
                         b_cond(acc, 0);
                     } else {
-                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 0, has_t2_dirty);
+                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 0, has_t2_dirty, &x87_plan);
                         b_cond(acc, 0);
                     }
                 }
@@ -2822,7 +2928,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                         if (fwd_cnt < T2_MAX_FWD) fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 0};
                         cbz(sub >= 2, 0, S0, 0);
                     } else {
-                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 0, has_t2_dirty);
+                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 0, has_t2_dirty, &x87_plan);
                         cbz(sub >= 2, 0, S0, 0);
                     }
                     if (over) *over |= ((u32)(tr_cc - over) & 0x7ffffu) << 5;
@@ -2837,7 +2943,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                         if (fwd_cnt < T2_MAX_FWD) fwd[fwd_cnt++] = (T2Fwd){tr_cc, t, 0};
                         cbz(sub >= 2, csf, 1, 0);
                     } else {
-                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 0, has_t2_dirty);
+                        t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 0, has_t2_dirty, &x87_plan);
                         cbz(sub >= 2, csf, 1, 0);
                     }
                     if (over) *over |= ((u32)(tr_cc - over) & 0x7ffffu) << 5;
@@ -2854,13 +2960,40 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     b_rel(0);
                 } else {
                     // Route external JMP through cold post-body_end_word stub so all exit flushes stay strictly outside body.
-                    t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 1, has_t2_dirty);
+                    t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_tgt[i], 1, has_t2_dirty, &x87_plan);
                     b_rel(0);
                 }
             } else if (in->op == OP_SSE || in->op == OP_LDMXCSR || in->op == OP_STMXCSR) {
                 emit_sse(in, live_after[i]);
                 tr_update_zext(in);
             } else if (in->op == OP_X87) {
+                if (x87_plan.active) {
+                    u8 pre_rt = x87_plan.cur_rel_top;
+                    u8 pre_occ = x87_plan.cur_occ;
+                    u32 *slow_site = NULL;
+                    bool slow_tbz = false;
+                    if (!t2_x87_emit_insn(in, &x87_plan, live_after[i] != 0, &slow_site, &slow_tbz)) {
+                        overflow = true;
+                        break;
+                    }
+                    if (slow_site) {
+                        if (pend_cnt < T2_MAX_PEND) {
+                            t2_add_pend_ex(pend, &pend_cnt, slow_site, in->rip, slow_tbz ? 2 : 0,
+                                           has_t2_dirty, true, pre_rt, pre_occ);
+                        } else {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                    if (in->rm_reg && in->sub == 7 && in->opc == 0xE0) {
+                        tr_zext8 &= (u16)~1u;
+                        tr_zext16 &= (u16)~1u;
+                        tr_const_gpr_mask &= (u16)~1u;
+                    }
+                    if (!in->rm_reg)
+                        tr_ad_page = ~0ULL;
+                    goto step_done;
+                }
                 if (tr_x87_fold_enabled()) {
                     Insn fold_insns[T2_MAX_UNROLL_INSNS];
                     bool fold_tgt[T2_MAX_UNROLL_INSNS];
@@ -2899,7 +3032,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                             } else if (pend_cnt < T2_MAX_PEND) {
                                 t2_add_pend_ex(pend, &pend_cnt, cold_bail.guard_sites[g],
                                                fold_insns[0].rip, cold_bail.guard_is_tbz[g] ? 2 : 0,
-                                               has_t2_dirty, true);
+                                               has_t2_dirty, true, 0, 0);
                             } else {
                                 overflow = true;
                                 break;
@@ -2944,6 +3077,8 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         if (!t2_ir_uncond_term(&ulist[i], u_kind[i]) && f != i + 1 && i + 1 < ucnt) {
             ext_sha1_rev_flush_all();
             if (ext_ymm_cache_has_dirty()) ext_ymm_cache_flush_dirty();
+            if (x87_plan.active && t2_x87_vmap_dirty(&x87_plan))
+                t2_x87_sync_vmap(&x87_plan);
             if (f == -2) {
                 b_rel((int)(loop_hdr_arm - tr_cc));
             } else if (f >= 0) {
@@ -2951,7 +3086,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     fwd[fwd_cnt++] = (T2Fwd){tr_cc, f, 1};
                 b_rel(0);
             } else if (f == -1) {
-                t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_fall[i], 1, has_t2_dirty);
+                t2_add_pend(pend, &pend_cnt, tr_cc, u_ext_fall[i], 1, has_t2_dirty, &x87_plan);
                 b_rel(0);
             }
         }
@@ -2968,6 +3103,8 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     ext_sha1_rev_flush_all();
     if (ext_ymm_cache_has_dirty())
         ext_ymm_cache_flush_dirty();
+    if (x87_plan.active && t2_x87_vmap_dirty(&x87_plan))
+        t2_x87_sync_vmap(&x87_plan);
 
     // Mark exact end of live resident-state loop body before epilogue & cold exit stubs.
     u32 body_end_word = (u32)(tr_cc - local_buf);
@@ -2976,32 +3113,42 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     for (int k = 0; k < fwd_cnt; k++)
         t2_fix(fwd[k].site, fwd[k].form, insn_arm[fwd[k].target_idx]);
 
+    u32 stub_headroom = x87_plan.active ? 256U : 48U;
+
     // Fallthrough after last instruction of region (loop exit after final latch JCC, or end of acyclic superblock).
     int last_f = u_fall[ucnt - 1];
     if (!t2_ir_uncond_term(&ulist[ucnt - 1], u_kind[ucnt - 1])) {
         if (last_f == -2) {
             b_rel((int)(loop_hdr_arm - tr_cc));
         } else if (last_f == -1) {
-            if (res_ymm_wr_mask)
-                ext_ymm_emit_resident_flush(res_ymm_wr_mask);
-            for (int j = 0; j < borrow_cnt; j++)
-                ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
-            for (int sk = 0; sk < stk_cnt; sk++)
-                if (stk_slots[sk].writes)
-                    t2_emit_stk_ldst(false, stk_slots[sk].sz, stk_slots[sk].phys, stk_base, stk_slots[sk].disp);
-            if (borrow_gpr) {
+            if ((u32)(tr_cc - local_buf) >= T2_MAX_CODE_WORDS - stub_headroom) {
+                overflow = true;
+            } else {
+                if (res_ymm_wr_mask)
+                    ext_ymm_emit_resident_flush(res_ymm_wr_mask);
                 for (int sk = 0; sk < stk_cnt; sk++)
-                    if (stk_slots[sk].phys < 16U)
-                        t2_emit_borrow_gpr_restore(sk, stk_slots[sk].phys);
+                    if (stk_slots[sk].writes)
+                        t2_emit_stk_ldst(false, stk_slots[sk].sz, stk_slots[sk].phys, stk_base, stk_slots[sk].disp);
+                if (borrow_gpr) {
+                    for (int sk = 0; sk < stk_cnt; sk++)
+                        if (stk_slots[sk].phys < 16U)
+                            t2_emit_borrow_gpr_restore(sk, stk_slots[sk].phys);
+                }
+                if (x87_plan.active)
+                    t2_x87_emit_exit_flush(&x87_plan, x87_plan.cur_rel_top, x87_plan.cur_occ);
+                for (int j = 0; j < borrow_cnt; j++)
+                    ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
+                if (x87_plan.active)
+                    t2_x87_emit_fpsr_restore();
+                svc(SVC_DIRECT);
+                t2_stub_lit(u_ext_fall[ucnt - 1]);
             }
-            svc(SVC_DIRECT);
-            t2_stub_lit(u_ext_fall[ucnt - 1]);
         }
     }
 
-    // Emit side-exit stubs (with exact dirty YMM8..15 + borrowed XMM restore + dirty stack flush + borrowed GPR restore).
-    for (int k = 0; k < pend_cnt; k++) {
-        if ((u32)(tr_cc - local_buf) >= T2_MAX_CODE_WORDS - 48) {
+    // Emit side-exit stubs (with exact dirty YMM8..15 + stack/GPR + x87 + borrowed XMM + FPSR restore).
+    for (int k = 0; !overflow && k < pend_cnt; k++) {
+        if ((u32)(tr_cc - local_buf) >= T2_MAX_CODE_WORDS - stub_headroom) {
             overflow = true;
             break;
         }
@@ -3011,8 +3158,6 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                 ext_ymm_emit_flush_list(pend[k].dirty_cnt, pend[k].dirty_vreg, pend[k].dirty_xreg);
             if (res_ymm_wr_mask)
                 ext_ymm_emit_resident_flush(res_ymm_wr_mask);
-            for (int j = 0; j < borrow_cnt; j++)
-                ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
             for (int sk = 0; sk < stk_cnt; sk++)
                 if (stk_slots[sk].writes)
                     t2_emit_stk_ldst(false, stk_slots[sk].sz, stk_slots[sk].phys, stk_base, stk_slots[sk].disp);
@@ -3021,6 +3166,12 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     if (stk_slots[sk].phys < 16U)
                         t2_emit_borrow_gpr_restore(sk, stk_slots[sk].phys);
             }
+            if (x87_plan.active)
+                t2_x87_emit_exit_flush(&x87_plan, pend[k].x87_rel_top, pend[k].x87_occ);
+            for (int j = 0; j < borrow_cnt; j++)
+                ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
+            if (x87_plan.active)
+                t2_x87_emit_fpsr_restore();
             svc(SVC_DIRECT);
             t2_stub_lit(pend[k].target);
             t2_fix(pend[k].site, pend[k].form, stub);
@@ -3034,7 +3185,7 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
     }
 
     // Emit alias-guard Tier-1 fallback trampolines (patched by tr_t2_publish to direct B (t1_patch + 1)).
-    if (pre_bail_cnt > 0) {
+    if (!overflow && pre_bail_cnt > 0) {
         if ((u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - 8 && bail_cnt < T2_MAX_BAIL) {
             u32 *stub = tr_cc;
             for (int g = 0; g < pre_bail_cnt; g++)
@@ -3045,15 +3196,13 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             overflow = true;
         }
     }
-    if (body_bail_cnt > 0) {
-        if ((u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - 48 && bail_cnt < T2_MAX_BAIL) {
+    if (!overflow && body_bail_cnt > 0) {
+        if ((u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - stub_headroom && bail_cnt < T2_MAX_BAIL) {
             u32 *stub = tr_cc;
             for (int g = 0; g < body_bail_cnt; g++)
                 t2_fix(body_bail_sites[g], 0, stub);
             if (res_ymm_wr_mask)
                 ext_ymm_emit_resident_flush(res_ymm_wr_mask);
-            for (int j = 0; j < borrow_cnt; j++)
-                ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
             for (int sk = 0; sk < stk_cnt; sk++)
                 if (stk_slots[sk].writes)
                     t2_emit_stk_ldst(false, stk_slots[sk].sz, stk_slots[sk].phys, stk_base, stk_slots[sk].disp);
@@ -3062,10 +3211,28 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
                     if (stk_slots[sk].phys < 16U)
                         t2_emit_borrow_gpr_restore(sk, stk_slots[sk].phys);
             }
+            if (x87_plan.active)
+                t2_x87_emit_exit_flush(&x87_plan, 0, x87_plan.live_in_mask);
+            for (int j = 0; j < borrow_cnt; j++)
+                ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
+            if (x87_plan.active)
+                t2_x87_emit_fpsr_restore();
             bail_sites[bail_cnt++] = (u32)(tr_cc - local_buf);
             b_rel(0);
         } else {
             overflow = true;
+        }
+    }
+
+    // Append cold read-only x87 trap state-map table (zero hot-loop overhead, persisted automatically in AOT cache).
+    u32 x87_map_off = 0;
+    if (!overflow && x87_plan.active) {
+        if ((u32)(tr_cc - local_buf) + x87_map_cnt >= T2_MAX_CODE_WORDS) {
+            overflow = true;
+        } else {
+            x87_map_off = (u32)(tr_cc - local_buf);
+            for (u32 m = 0; m < x87_map_cnt; m++)
+                E(x87_map[m]);
         }
     }
 
@@ -3075,8 +3242,17 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         tmeta.body_start_word = (u16)body_start_word;
         tmeta.body_end_word = (u16)body_end_word;
         tmeta.pre_restore_word = (u16)((borrow_cnt > 0 || (borrow_gpr && stk_cnt > 0)) ? pre_restore_word : body_start_word);
-        ext_ymm_cache_get_resident_map(tmeta.ymm_reg, tmeta.ymm_vreg);
-        tmeta.ymm_wr_mask = res_ymm_wr_mask;
+        if (x87_plan.active) {
+            for (int r = 0; r < 8; r++)
+                tmeta.ymm_vreg[r] = x87_plan.dreg[r];
+            tmeta.x87_map_off = (u16)x87_map_off;
+            tmeta.x87_map_cnt = (u16)x87_map_cnt;
+            tmeta.x87_used_mask = x87_plan.used_mask;
+            tmeta.x87_wr_mask = x87_plan.wr_mask;
+        } else {
+            ext_ymm_cache_get_resident_map(tmeta.ymm_reg, tmeta.ymm_vreg);
+            tmeta.ymm_wr_mask = res_ymm_wr_mask;
+        }
         tmeta.stk_cnt = (u8)stk_cnt;
         tmeta.stk_base = stk_base;
         tmeta.stk_dirty_mask = stk_dirty_mask;
@@ -3096,7 +3272,8 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
             tmeta.borrow_vreg[j] = borrow_vregs[j];
         tmeta.flags = (u8)(T2_META_FLAG_ACTIVE |
                            (tr_compat ? T2_META_FLAG_COMPAT32 : 0U) |
-                           ((borrow_gpr && stk_cnt > 0) ? T2_META_FLAG_BORROW_GPR : 0U));
+                           ((borrow_gpr && stk_cnt > 0) ? T2_META_FLAG_BORROW_GPR : 0U) |
+                           (x87_plan.active ? T2_META_FLAG_X87_RES : 0U));
     }
 
     u32 code_words = (u32)(tr_cc - local_buf);
@@ -3137,11 +3314,14 @@ static bool t2_compile_and_publish(const T2LoopDesc *d) {
         if (stk_cnt > 0) __atomic_add_fetch(&t2_stat_stk_promo_loops, 1, __ATOMIC_RELAXED);
         if (licm_ad_page != ~0ULL) __atomic_add_fetch(&t2_stat_licm_ad_loops, 1, __ATOMIC_RELAXED);
         if (x87_cnt > 0) __atomic_add_fetch(&t2_stat_x87_loops, 1, __ATOMIC_RELAXED);
+        if (x87_plan.active) __atomic_add_fetch(&t2_stat_x87_res_loops, 1, __ATOMIC_RELAXED);
         if (t2_log_enabled) {
-            fprintf(stderr, "[hvdbt-t2] promoted rip=%llx part=%u slot=%u acyclic=%d inline=%d cold=%d body=%d unroll=%d res_ymm=%d(pool=%d,borrow=%d,wr=%x) stk=%d(wr=%x,pg=%d,ig=%d) licm_ad=%d words=%u\n",
+            fprintf(stderr, "[hvdbt-t2] promoted rip=%llx part=%u slot=%u acyclic=%d inline=%d cold=%d body=%d unroll=%d res_ymm=%d(pool=%d,borrow=%d,wr=%x) x87_res=%d(used=%x,wr=%x,borrow=%d) stk=%d(wr=%x,pg=%d,ig=%d) licm_ad=%d words=%u\n",
                     (unsigned long long)d->head_rip, d->part, d->p0_slot, is_acyclic ? 1 : 0,
                     inlined_calls, cold_exits, bcnt, copies,
-                    res_ymm_cnt, 4 + extra_cnt, borrow_cnt, res_ymm_wr_mask, stk_cnt, stk_dirty_mask,
+                    res_ymm_cnt, 4 + extra_cnt, borrow_cnt, res_ymm_wr_mask,
+                    x87_plan.active ? 1 : 0, x87_plan.used_mask, x87_plan.wr_mask, x87_plan.borrow_cnt,
+                    stk_cnt, stk_dirty_mask,
                     pre_guard_cnt, iter_guard_cnt, licm_ad_page != ~0ULL ? 1 : 0, code_words);
         }
     } else {
@@ -3302,13 +3482,14 @@ static void t2_print_summary(void) {
     u64 cld = __atomic_load_n(&t2_stat_cold_exits, __ATOMIC_RELAXED);
     u64 p64 = __atomic_load_n(&t2_stat_pair64_fused, __ATOMIC_RELAXED);
     u64 x87l = __atomic_load_n(&t2_stat_x87_loops, __ATOMIC_RELAXED);
-    fprintf(stderr, "[hvdbt-t2-summary] reg=%llu samples=%llu compiled=%llu promoted=%llu unroll2=%llu unroll4=%llu res_ymm=%llu wide_ymm=%llu large=%llu ro_ymm=%llu stk_promo=%llu licm_ad=%llu acyclic=%llu inline=%llu cold_exit=%llu pair64=%llu x87=%llu\n",
+    u64 x87r = __atomic_load_n(&t2_stat_x87_res_loops, __ATOMIC_RELAXED);
+    fprintf(stderr, "[hvdbt-t2-summary] reg=%llu samples=%llu compiled=%llu promoted=%llu unroll2=%llu unroll4=%llu res_ymm=%llu wide_ymm=%llu large=%llu ro_ymm=%llu stk_promo=%llu licm_ad=%llu acyclic=%llu inline=%llu cold_exit=%llu pair64=%llu x87=%llu x87_res=%llu\n",
             (unsigned long long)reg, (unsigned long long)smp, (unsigned long long)cmp,
             (unsigned long long)pro, (unsigned long long)unr, (unsigned long long)un4,
             (unsigned long long)res, (unsigned long long)wid, (unsigned long long)lrg,
             (unsigned long long)ro, (unsigned long long)stk, (unsigned long long)ad,
             (unsigned long long)acy, (unsigned long long)inl, (unsigned long long)cld,
-            (unsigned long long)p64, (unsigned long long)x87l);
+            (unsigned long long)p64, (unsigned long long)x87l, (unsigned long long)x87r);
 }
 
 void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
@@ -3329,6 +3510,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     const char *no_cld = getenv("LC_HVDBT_T2_NO_COLD_EXIT");
     const char *no_p64 = getenv("LC_HVDBT_T2_NO_PAIR64");
     const char *no_b64 = getenv("LC_HVDBT_T2_NO_BORROW64");
+    const char *no_x87r = getenv("LC_HVDBT_T2_NO_X87_RES");
 
     t2_is_enabled = !(no_t2 && !strcmp(no_t2, "1")) && !cfg->precise_flags && !cfg->all_flags_live && !cfg->profile_compile_inputs;
     t2_is_eager = (eager && !strcmp(eager, "1"));
@@ -3344,6 +3526,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_no_cold_exit = (no_cld && !strcmp(no_cld, "1"));
     t2_no_pair64 = (no_p64 && !strcmp(no_p64, "1"));
     t2_no_borrow64 = (no_b64 && !strcmp(no_b64, "1"));
+    t2_no_x87_res = (no_x87r && !strcmp(no_x87r, "1"));
     if ((t2_log_enabled || (stats_e && !strcmp(stats_e, "1"))) && !t2_summary_registered) {
         atexit(t2_print_summary);
         t2_summary_registered = true;
@@ -3373,7 +3556,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_stat_unrolled = t2_stat_unrolled4 = t2_stat_ro_ymm_loops = t2_stat_res_ymm_loops = 0;
     t2_stat_wide_ymm_loops = t2_stat_large_loops = 0;
     t2_stat_stk_promo_loops = t2_stat_licm_ad_loops = 0;
-    t2_stat_acyclic = t2_stat_inlined_calls = t2_stat_cold_exits = t2_stat_pair64_fused = t2_stat_x87_loops = 0;
+    t2_stat_acyclic = t2_stat_inlined_calls = t2_stat_cold_exits = t2_stat_pair64_fused = t2_stat_x87_loops = t2_stat_x87_res_loops = 0;
     pthread_mutex_unlock(&t2_meta_lock);
 
     if (t2_is_enabled && !t2_is_eager && !t2_thread_started) {

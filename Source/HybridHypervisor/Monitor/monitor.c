@@ -20,6 +20,9 @@ void mon_hvc(void);
 void mon_fp_save(void *);
 void mon_fp_restore(void *);
 void mon_t2_read_pool(void *);
+void mon_x87_t2_read_scratch(void *);
+void mon_x87_spill(void *);
+void mon_x87_reload(void *);
 void mon_fp_save_all(void *);
 void mon_ymm_zero(void);
 void mon_enter_guest(void);
@@ -1558,7 +1561,8 @@ static bool t2_sync_on_trap(void) {
     me->t2_synced = true;
     u64 fp[16][2] __attribute__((aligned(16)));
     bool fp_loaded = false;
-    if (in_body && tm->ymm_wr_mask) {
+    bool x87_synced = false;
+    if (in_body && !(tm->flags & T2_META_FLAG_X87_RES) && tm->ymm_wr_mask) {
         u64 pool[6][2] __attribute__((aligned(16)));
         mon_t2_read_pool(pool);
         for (u32 s = 0; s < T2_MAX_YMM_SLOTS; s++) {
@@ -1592,21 +1596,80 @@ static bool t2_sync_on_trap(void) {
             }
         }
     }
+    if (in_body && (tm->flags & T2_META_FLAG_X87_RES) && tm->x87_map_cnt > 0U) {
+        u64 d_scratch[8] __attribute__((aligned(16)));
+        mon_x87_t2_read_scratch(d_scratch);
+        const u32 *xmap = (const u32 *)(PRIV_VA + OFF_CC + ((u64)b->arm_off + (u64)tm->x87_map_off) * 4ULL);
+        u32 mlo = 0U, mhi = tm->x87_map_cnt;
+        while (mlo < mhi) {
+            u32 mid = mlo + (mhi - mlo) / 2U;
+            if ((xmap[mid] & 0xFFFFU) <= rel)
+                mlo = mid + 1U;
+            else
+                mhi = mid;
+        }
+        u32 entry = mlo > 0U ? xmap[mlo - 1U] : xmap[0];
+        u32 rel_top = (entry >> 24) & 7U;
+        u32 occ_mask = (entry >> 16) & 0xFFU;
+        u32 entry_top = (u32)c->fp_top & 7U;
+        if (c->mon_fp_mode & MON_FP_RES_X87)
+            mon_x87_spill(c->fp_d);
+        u32 tags = (u32)c->fp_tags & 0xFFU;
+        u32 valid = (u32)c->fp_d_valid & 0xFFU;
+        for (u32 r = 0U; r < 8U; r++) {
+            if (!(tm->x87_used_mask & (1U << r)))
+                continue;
+            u32 p = (entry_top + r) & 7U;
+            if (occ_mask & (1U << r)) {
+                tags |= (1U << p);
+                if (tm->x87_wr_mask & (1U << r)) {
+                    u32 dr = tm->ymm_vreg[r];
+                    u64 bits = 0ULL;
+                    if (dr >= 24U && dr < 32U) {
+                        bits = d_scratch[dr - 24U];
+                    } else if (dr < 16U) {
+                        if (!fp_loaded) {
+                            mon_fp_save(fp);
+                            fp_loaded = true;
+                        }
+                        bits = fp[dr][0];
+                    }
+                    c->fp_d[p] = bits;
+                    valid |= (1U << p);
+                }
+            } else {
+                tags &= ~(1U << p);
+                valid &= ~(1U << p);
+            }
+        }
+        c->fp_top = (u8)((entry_top + rel_top) & 7U);
+        c->fp_tags = (u8)tags;
+        c->fp_d_valid = (u64)valid;
+        WSR(S3_3_C4_C4_1, c->t2_saved_fpsr);
+        x87_synced = true;
+    }
     if (tm->borrow_cnt) {
         if (!fp_loaded) {
             mon_fp_save(fp);
             fp_loaded = true;
         }
+        bool touched_x87_hi = false;
         for (u32 j = 0; j < tm->borrow_cnt && j < T2_MAX_BORROW_XMM; j++) {
             u32 vr = tm->borrow_vreg[j];
             if (vr < 16U) {
                 fp[vr][0] = c->t2_saved_xmm[j][0];
                 fp[vr][1] = c->t2_saved_xmm[j][1];
+                if (vr >= 8U)
+                    touched_x87_hi = true;
             }
         }
         mon_fp_restore(fp);
-        if (c->mon_fp_mode & MON_FP_RES_X87)
+        if (touched_x87_hi && (c->mon_fp_mode & MON_FP_RES_X87))
             c->mon_fp_mode |= MON_FP_RELOAD_X87;
+    }
+    if (x87_synced && (c->mon_fp_mode & MON_FP_RES_X87)) {
+        mon_x87_reload(c->fp_d);
+        c->mon_fp_mode &= ~MON_FP_RELOAD_X87;
     }
     if (in_body && tm->stk_cnt && tm->stk_dirty_mask && tm->stk_base < 16U) {
         // Flush dirty promoted stack slots FIRST (while c->x[phys] still holds live slot values).

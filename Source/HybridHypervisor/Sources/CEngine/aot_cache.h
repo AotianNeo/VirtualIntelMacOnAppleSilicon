@@ -80,6 +80,7 @@ typedef struct {
 #define AOT_FLAG_T2_NO_PAIR64    (1U << 7)   // LC_HVDBT_T2_NO_PAIR64=1
 #define AOT_FLAG_NO_X87_OPT      (1U << 8)   // LC_HVDBT_NO_X87_RES=1 || LC_HVDBT_NO_X87_FOLD=1
 #define AOT_FLAG_HOST_CSSC       (1U << 9)   // tr_has_isa_cssc (FEAT_CSSC: scalar CNT/CTZ)
+#define AOT_FLAG_T2_NO_X87_RES   (1U << 10)  // LC_HVDBT_T2_NO_X87_RES=1
 
 // Record persistence priority (higher persisted first; Tier-2 never evicted by Tier-1).
 typedef enum {

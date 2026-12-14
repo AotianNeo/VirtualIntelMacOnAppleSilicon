@@ -177,9 +177,9 @@ _mon_enter_guest:
     tst w1, #0xc
     cset w1, eq
     bfi w9, w1, #8, #1
-    movz w1, #0x0c3f
+    movz w1, #0x0e3f
     and w1, w1, w9, lsr #16
-    cmp w1, #0x3f
+    cmp w1, #0x023f
     cset w1, eq
     bfi w9, w1, #9, #1
 3:
@@ -263,6 +263,16 @@ _mon_t2_read_pool:
     stp q24, q25, [x0, #0]
     stp q26, q29, [x0, #32]
     stp q30, q31, [x0, #64]
+    ret
+
+// Tier-2 resident x87 scratch pool reader (d24..d31 -> 64B buffer in x0).
+// Called lazily only on Tier-2 x87-resident body trap exit.
+    .globl _mon_x87_t2_read_scratch
+_mon_x87_t2_read_scratch:
+    stp d24, d25, [x0, #0]
+    stp d26, d27, [x0, #16]
+    stp d28, d29, [x0, #32]
+    stp d30, d31, [x0, #48]
     ret
 
 // Save all 32 live guest NEON registers q0..q31 into a 512-byte buffer in x0.
