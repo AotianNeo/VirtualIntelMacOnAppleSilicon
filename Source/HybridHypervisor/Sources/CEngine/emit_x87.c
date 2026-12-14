@@ -135,6 +135,38 @@ static inline void fcvtns_x_d(int xd, int dn) { E(0x9E600000u | (u32)dn << 5 | (
 static inline void fcvtms_x_d(int xd, int dn) { E(0x9E700000u | (u32)dn << 5 | (u32)xd); }
 static inline void fcvtps_x_d(int xd, int dn) { E(0x9E680000u | (u32)dn << 5 | (u32)xd); }
 static inline void fcvtzs_x_d(int xd, int dn) { E(0x9E780000u | (u32)dn << 5 | (u32)xd); }
+// Save/restore ARM64 FPSR around inline x87 FP ops so x87 never pollutes guest SSE MXCSR sticky flags.
+static inline void mrs_fpsr(int xd) { E(0xD53B4420u | (u32)xd); }
+static inline void msr_fpsr(int xn) { E(0xD51B4420u | (u32)xn); }
+// Conditional FPSR restore: skips the serializing MSR FPSR (~10ns on Apple Silicon) whenever the FP op
+// did not change FPSR (exact ops or flags already set). Does NOT modify NZCV.
+static inline void emit_fpsr_restore_if_changed(int saved, int tmp) {
+    mrs_fpsr(tmp);
+    logic_reg(1, 2, 0, tmp, tmp, saved); // eor x_tmp, x_cur, x_saved (0 NZCV touch)
+    cbz(0, 1, tmp, 2);                   // skip msr fpsr if unchanged
+    msr_fpsr(saved);
+}
+// Pure-integer trunc(f64) -> int64 in S4 for |x| < 2^62 (0 FP insns, 0 FPSR touch, 0 NZCV touch).
+// Inputs: S4 = f64 bits, S1 = exp64 (< 1085). Clobbers S1, S2, S5. Output: S4 = (i64)trunc(x).
+static void emit_f64_trunc_int(void) {
+    add_imm(0, 1, 0, S1, S1, 1023);        // W_S1 = e = exp64 - 1023
+    u32 *lt_one = tr_cc;
+    tbz(1, S1, 31, 0);                     // tbnz W_S1, #31, lt_one (|x| < 1.0 -> 0)
+    asr_imm(1, S5, S4, 63);                // X_S5 = sign mask (0 or -1)
+    lsl_imm(1, S4, S4, 11);                // X_S4 = mantissa << 11
+    movimm(S2, 1ULL << 63);
+    logic_reg(1, 1, 0, S4, S4, S2);        // X_S4 = sig64 (implicit leading 1 at bit 63)
+    movimm(S2, 63);
+    add_reg(0, 1, 0, S2, S2, S1, 0);       // W_S2 = 63 - e (in [2, 63])
+    var_shift(1, 1, S4, S4, S2);           // X_S4 = mag = sig64 >> (63 - e)
+    logic_reg(1, 2, 0, S4, S4, S5);        // X_S4 = mag ^ sign_mask
+    add_reg(1, 1, 0, S4, S4, S5, 0);       // X_S4 = (mag ^ sign_mask) - sign_mask = +-mag
+    u32 *done = tr_cc;
+    b_rel(0);
+    *lt_one |= ((u32)(tr_cc - lt_one) & 0x3fffu) << 5;
+    movimm(S4, 0);
+    patch_b(done);
+}
 
 // Scalar FP load/store (kind: 2=32-bit s, 3=64-bit d), honoring SXTW (a.shift & 0x80). Clobbers S4 only if imm out of range.
 static void x87_vldst(int kind, bool load, int vt, Addr a) {
@@ -435,8 +467,9 @@ static void emit_push_cached_x64(int val_reg, SlowList *sl) {
 }
 
 // Dispatch 4-way FCW.RC (bits 11:10) on dreg (V_S0 for dyn, or arbitrary dreg in folded mode).
-// mode: 0 -> W_S4 (int32), 1 -> X_S4 (int64), 2 -> frint* on dreg. Clobbers S1, S2, S4.
+// mode: 0 -> W_S4 (int32), 1 -> X_S4 (int64), 2 -> frint* on dreg. Clobbers S1, S2, S4, S5.
 static void emit_fcw_round_dispatch_reg(int mode, int dreg) {
+    mrs_fpsr(S5);
     if (tr_x87_resident)
         ubfx(0, S1, 9, 26, 2); // w9[27:26] == FCW.RC
     else {
@@ -473,6 +506,7 @@ static void emit_fcw_round_dispatch_reg(int mode, int dreg) {
     patch_b(d0);
     patch_b(d1);
     patch_b(d3);
+    emit_fpsr_restore_if_changed(S5, S1);
 }
 
 static inline void emit_fcw_round_dispatch(int mode) {
@@ -540,8 +574,26 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
     SlowList sl = {.n = 0};
     emit_x87_guard(&sl);
     emit_st_phys_nonempty(S0, 0, &sl);
-    emit_load_cached_d(S0, V_S0, &sl);
-    fmov_x_d(S4, V_S0);
+    // Exact 80-bit slot (e.g. wide FILD m64 / FXRSTOR): store (mm[p], fp_exp[p]) directly with zero f64 rounding!
+    if (tr_x87_resident) {
+        movimm(S5, 1);
+        var_shift(0, 0, S5, S5, S0);
+        logic_reg(0, 0, 0, S5, 9, S5);
+    } else {
+        ldst(1, 8, S4, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_d_valid)});
+        movimm(S5, 1);
+        var_shift(0, 0, S5, S5, S0);
+        logic_reg(0, 0, 0, S5, S4, S5);
+    }
+    u32 *is_exact80 = tr_cc;
+    cbz(0, 0, S5, 0);
+
+    if (tr_x87_resident) {
+        res_dyn_xfer(2, S4, S0);
+    } else {
+        add_reg(1, 0, 0, S1, CTX, S0, 3);
+        ldst(1, 8, S4, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_d)});
+    }
     ubfx(1, S1, S4, 52, 11);
     u32 *is_zero = tr_cc;
     cbz(0, 0, S1, 0);
@@ -565,8 +617,17 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
     ubfx(1, S5, S4, 63, 1);
     lsl_imm(0, S5, S5, 15);
     movimm(S4, 0);
+    u32 *do_store_zero = tr_cc;
+    b_rel(0);
+
+    patch_cbz_here(is_exact80);
+    add_reg(1, 0, 0, S1, CTX, S0, 3);
+    ldst(1, 8, S4, (Addr){.base = S1, .imm = offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, S1, CTX, S0, 1);
+    ldst(1, 2, S5, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_exp)});
 
     patch_b(do_store);
+    patch_b(do_store_zero);
     if (tr_x87_resident) {
         mov_reg(0, S3, S0); // preserve p0 across addr_prepare/ldst/emit_pop_st0
         mov_reg(1, S0, S4); // S0/S1 never clobbered by addr_prepare or ldst
@@ -693,7 +754,9 @@ static void load_fast_fp(const Insn *in, bool is32) {
         Addr a = addr_prepare(in, is32 ? 4 : 8);
         if (is32) {
             x87_vldst(2, true, V_S0, a);
+            mrs_fpsr(S1);
             fcvt_d_s(V_S0, V_S0);
+            emit_fpsr_restore_if_changed(S1, S2);
             fmov_x_d(S0, V_S0);
         } else {
             ldst(1, 8, S0, a);
@@ -701,7 +764,9 @@ static void load_fast_fp(const Insn *in, bool is32) {
     } else {
         if (is32) {
             fmov_s_w(V_S0, S0);
+            mrs_fpsr(S1);
             fcvt_d_s(V_S0, V_S0);
+            emit_fpsr_restore_if_changed(S1, S2);
             fmov_x_d(S0, V_S0);
         }
     }
@@ -730,10 +795,14 @@ static void store_fast_fp(const Insn *in, Addr a, bool is32, bool pop) {
     emit_st_phys_nonempty(S0, 0, &sl);
     emit_load_cached_d(S0, V_S0, &sl);
     if (tr_x87_resident) {
+        if (is32) {
+            mrs_fpsr(S1);
+            fcvt_s_d(V_S0, V_S0);
+            emit_fpsr_restore_if_changed(S1, S2);
+        }
         mov_reg(0, S3, S0); // preserve p0 across addr_prepare
         Addr fa = addr_prepare(in, is32 ? 4 : 8);
         if (is32) {
-            fcvt_s_d(V_S0, V_S0);
             x87_vldst(2, false, V_S0, fa);
         } else {
             x87_vldst(3, false, V_S0, fa);
@@ -742,7 +811,9 @@ static void store_fast_fp(const Insn *in, Addr a, bool is32, bool pop) {
             emit_pop_st0(S3);
     } else {
         if (is32) {
+            mrs_fpsr(S1);
             fcvt_s_d(V_S0, V_S0);
+            emit_fpsr_restore_if_changed(S1, S2);
             fmov_w_s(S4, V_S0);
             ldst(0, 4, S4, a);
         } else {
@@ -774,7 +845,9 @@ static void emit_fcom_body_regs(int p0, int d0, int d1, bool pop, bool preserve_
     int sr = sw_reg();
     if (preserve_nzcv)
         mrs_nzcv(S4);
+    mrs_fpsr(S1);
     fcmp_d(d0, d1);
+    emit_fpsr_restore_if_changed(S1, S2);
     cset(S2, 11);                  // lt: 1 iff LT (N=1,V=0) or UN (N=0,V=1); 0 iff GT or EQ
     movimm(S1, 0x40u);
     csel(0, S2, S1, S2, 0);        // eq -> C3 (0x40)
@@ -807,7 +880,9 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
             x87_vldst(3, true, V_S1, fa);
         } else if (kind_mode == 1) {
             x87_vldst(2, true, V_S1, fa);
+            mrs_fpsr(S1);
             fcvt_d_s(V_S1, V_S1);
+            emit_fpsr_restore_if_changed(S1, S2);
         } else {
             ldst(1, acc, S0, fa);
             if (kind_mode == 3)
@@ -819,7 +894,9 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
             fmov_d_x(V_S1, S0);
         } else if (kind_mode == 1) {
             fmov_s_w(V_S1, S0);
+            mrs_fpsr(S1);
             fcvt_d_s(V_S1, V_S1);
+            emit_fpsr_restore_if_changed(S1, S2);
         } else {
             if (kind_mode == 3)
                 sbfx(0, S0, S0, 0, 16);
@@ -831,6 +908,7 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
     if (reg == 2 || reg == 3) {
         emit_fcom_body(S0, reg == 3);
     } else {
+        mrs_fpsr(S1);
         switch (reg) {
             case 0: fadd_d(V_S0, V_S0, V_S1); break;
             case 1: fmul_d(V_S0, V_S0, V_S1); break;
@@ -839,6 +917,7 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
             case 6: fdiv_d(V_S0, V_S0, V_S1); break;
             case 7: fdiv_d(V_S0, V_S1, V_S0); break;
         }
+        emit_fpsr_restore_if_changed(S1, S2);
         emit_store_cached_d(V_S0, S0);
     }
     u32 *done = tr_cc;
@@ -884,8 +963,8 @@ static void fild_int32_fast(const Insn *in, bool is16) {
         tr_ad_page = ~0ULL;
 }
 
-// Fast EL0 FIST/FISTP m16 (DF /2,/3) and m32 (DB /2,/3) honoring all 4 FCW.RC modes!
-static void fist_int_fast(const Insn *in, Addr a, bool is16, bool pop) {
+// Fast EL0 FIST/FISTP/FISTTP m16 (DF /1,/2,/3) and m32 (DB /1,/2,/3) honoring all 4 FCW.RC modes (or chop for FISTTP)!
+static void fist_int_fast(const Insn *in, Addr a, bool is16, bool pop, bool chop) {
     SlowList sl = {.n = 0};
     emit_x87_guard(&sl);
     emit_st_phys_nonempty(S0, 0, &sl);
@@ -893,9 +972,13 @@ static void fist_int_fast(const Insn *in, Addr a, bool is16, bool pop) {
     fmov_x_d(S4, V_S0);
     ubfx(1, S1, S4, 52, 11);
     movimm(S2, is16 ? 1037 : 1053); // |x| < 2^14 or 2^30
-    add_reg(0, 1, 0, S1, S1, S2, 0);
-    add_tbz(&sl, 0, S1, 31);
-    emit_fcw_round_dispatch(0); // W_S4 = rounded int32
+    add_reg(0, 1, 0, S2, S1, S2, 0);
+    add_tbz(&sl, 0, S2, 31);
+    if (chop) {
+        emit_f64_trunc_int(); // X_S4 = truncated int (0 FP insns, 0 FPSR touch)
+    } else {
+        emit_fcw_round_dispatch(0); // W_S4 = rounded int32
+    }
     if (tr_x87_resident) {
         mov_reg(0, S3, S0); // preserve p0 across addr_prepare
         mov_reg(0, S0, S4); // S0 is safe across addr_prepare/ldst
@@ -988,8 +1071,8 @@ static void fild_m64_fast(const Insn *in) {
         tr_ad_page = ~0ULL;
 }
 
-// Dual-path EL0 FISTP m64 (DF /7): cached double (all 4 FCW.RC) + exact 64-bit integer memcpy.
-static void fistp_m64_fast(const Insn *in, Addr a) {
+// Dual-path EL0 FISTP m64 (DF /7) and FISTTP m64 (DD /1): cached double + exact 64-bit integer path.
+static void fistp_m64_fast(const Insn *in, Addr a, bool chop) {
     SlowList sl = {.n = 0};
     emit_x87_guard(&sl);
     emit_st_phys_nonempty(S0, 0, &sl);
@@ -1015,10 +1098,14 @@ static void fistp_m64_fast(const Insn *in, Addr a) {
     }
     ubfx(1, S1, S4, 52, 11);
     movimm(S2, 1085);
-    add_reg(0, 1, 0, S1, S1, S2, 0);
-    add_tbz(&sl, 0, S1, 31);
-    fmov_d_x(V_S0, S4);
-    emit_fcw_round_dispatch(1); // X_S4 = rounded int64
+    add_reg(0, 1, 0, S2, S1, S2, 0);
+    add_tbz(&sl, 0, S2, 31);
+    if (chop) {
+        emit_f64_trunc_int(); // X_S4 = truncated int64 (0 FP insns, 0 FPSR touch)
+    } else {
+        fmov_d_x(V_S0, S4);
+        emit_fcw_round_dispatch(1); // X_S4 = rounded int64
+    }
     if (tr_x87_resident) {
         mov_reg(0, S3, S0); // preserve p0 across addr_prepare
         mov_reg(1, S0, S4); // S0 is safe across addr_prepare/ldst
@@ -1041,6 +1128,7 @@ static void fistp_m64_fast(const Insn *in, Addr a) {
     ubfx(0, S1, S5, 0, 15);
     u32 *is_zero = tr_cc;
     cbz(0, 0, S1, 0);
+    add_tbz(&sl, 0, S4, 63); // unnormal -> slow
 
     movimm(S2, 16383);
     add_reg(0, 1, 0, S1, S1, S2, 0);
@@ -1249,18 +1337,22 @@ static bool try_fast_reg(const Insn *in) {
         emit_st_phys_nonempty(AD, 1, &sl); // Never use S3 here: when !tr_x87_resident, sw_reg() IS S3.
         emit_load_cached_d(S0, V_S0, &sl);
         emit_load_cached_d(AD, V_S1, &sl);
+        mrs_fpsr(S1);
         fdiv_d(V_S2, V_S0, V_S1);
+        emit_fpsr_restore_if_changed(S1, S2);
         fmov_x_d(S1, V_S2);
         ubfx(1, S2, S1, 52, 11);
         movimm(S5, 1073); // |q| < 2^50
         add_reg(1, 1, 0, S1, S2, S5, 0);
         add_tbz(&sl, 0, S1, 63);
+        mrs_fpsr(S1);
         if (m == 0xF5)
             frintn_d(V_S2, V_S2);
         else
             frintz_d(V_S2, V_S2);
         fcvtzs_x_d(S4, V_S2);
         fmsub_d(V_S0, V_S2, V_S1, V_S0);
+        emit_fpsr_restore_if_changed(S1, S2);
         emit_store_cached_d(V_S0, S0);
         add_reg(1, 1, 0, S1, XZR, S4, 0);
         u32 *q_pos = tr_cc;
@@ -1303,7 +1395,9 @@ static bool try_fast_reg(const Insn *in) {
         movimm(S5, 1032);
         add_reg(1, 1, 0, S2, S2, S5, 0);
         add_tbz(&sl, 0, S2, 63);
+        mrs_fpsr(S5);
         fcvtzs_w_d(S2, V_S1);
+        emit_fpsr_restore_if_changed(S5, AD);
         sbfx(1, S2, S2, 0, 32);
         add_reg(1, 0, 0, S1, S1, S2, 0);
         add_imm(1, 1, 0, S2, S1, 1);
@@ -1347,6 +1441,7 @@ static bool try_fast_reg(const Insn *in) {
         movimm(S5, 0x4090000000000000ULL);
         add_reg(1, 1, 0, S1, S2, S5, 0);
         add_tbz(&sl, 0, S1, 63);
+        mrs_fpsr(S2);
         movimm(S1, 0x3FE45F306DC9C883ULL);
         fmov_d_x(28, S1);
         fmul_d(V_S1, V_S0, 28);
@@ -1382,6 +1477,7 @@ static bool try_fast_reg(const Insn *in) {
         fmov_d_x(28, S1);
         fdiv_d(V_S0, 28, V_S0);
         *b_even |= ((u32)(tr_cc - b_even) & 0x3fffu) << 5;
+        emit_fpsr_restore_if_changed(S2, S1);
         emit_store_cached_d(V_S0, S0);
         movimm(S1, 1u << 26);
         logic_reg(0, 0, 1, sr, sr, S1);
@@ -1412,6 +1508,7 @@ static bool try_fast_reg(const Insn *in) {
         movimm(S5, 0x3FF0000000000000ULL);
         add_reg(1, 1, 0, S1, S5, S2, 0);
         add_tbz(&sl, 1, S1, 63);
+        mrs_fpsr(S2);
         movimm(S1, 0x3FE62E42FEFA39EFULL);
         fmov_d_x(28, S1);
         fmul_d(V_S0, V_S0, 28);
@@ -1424,6 +1521,7 @@ static bool try_fast_reg(const Insn *in) {
             fmadd_d(V_S2, V_S2, V_S0, 28);
         }
         fmadd_d(V_S0, V_S1, V_S2, V_S0);
+        emit_fpsr_restore_if_changed(S2, S1);
         emit_store_cached_d(V_S0, S0);
         u32 *done = tr_cc;
         b_rel(0);
@@ -1461,6 +1559,7 @@ static bool try_fast_reg(const Insn *in) {
         movimm(S5, 0x4090000000000000ULL);
         add_reg(1, 1, 0, S1, S2, S5, 0);
         add_tbz(&sl, 0, S1, 63);
+        mrs_fpsr(S2);
         movimm(S1, 0x3FE45F306DC9C883ULL);
         fmov_d_x(28, S1);
         fmul_d(V_S1, V_S0, 28);
@@ -1503,6 +1602,7 @@ static bool try_fast_reg(const Insn *in) {
         fneg_d(V_S2, V_S2);
         fneg_d(29, 29);
         *b_k1 |= ((u32)(tr_cc - b_k1) & 0x3fffu) << 5;
+        emit_fpsr_restore_if_changed(S2, S1);
         movimm(S1, 1u << 26);
         logic_reg(0, 0, 1, sr, sr, S1);
         if (m == 0xFE) {
@@ -1530,10 +1630,13 @@ static bool try_fast_reg(const Insn *in) {
         emit_x87_guard(&sl);
         emit_st_phys_nonempty(S0, 0, &sl);
         emit_load_cached_d(S0, V_S0, &sl);
-        if (m == 0xFA)
+        if (m == 0xFA) {
+            mrs_fpsr(S1);
             fsqrt_d(V_S0, V_S0);
-        else
+            emit_fpsr_restore_if_changed(S1, S2);
+        } else {
             emit_fcw_round_dispatch(2);
+        }
         emit_store_cached_d(V_S0, S0);
         u32 *done = tr_cc;
         b_rel(0);
@@ -1687,7 +1790,9 @@ static bool try_fast_reg(const Insn *in) {
         emit_st_phys_nonempty(AD, rm, &sl);
         emit_load_cached_d(S0, V_S0, &sl);
         emit_load_cached_d(AD, V_S1, &sl);
+        mrs_fpsr(S1);
         fcmp_d(V_S0, V_S1);
+        emit_fpsr_restore_if_changed(S1, S2);
         movimm(S4, 0x20000000u);
         movimm(S1, 0x00000000u);
         csel(0, S4, S1, S4, 4);
@@ -1734,6 +1839,7 @@ static bool try_fast_reg(const Insn *in) {
         emit_load_cached_d(S0, V_S0, &sl);
         emit_load_cached_d(AD, V_S1, &sl);
         int dst_phys = (esc == 0) ? S0 : AD;
+        mrs_fpsr(S1);
         if (esc == 0) {
             switch (reg) {
                 case 0: fadd_d(V_S0, V_S0, V_S1); break;
@@ -1753,6 +1859,7 @@ static bool try_fast_reg(const Insn *in) {
                 case 7: fdiv_d(V_S0, V_S1, V_S0); break;
             }
         }
+        emit_fpsr_restore_if_changed(S1, S2);
         emit_store_cached_d(V_S0, dst_phys);
         if (esc == 6)
             emit_pop_st0(S0);
@@ -1826,16 +1933,16 @@ void emit_x87(const Insn *in) {
             fild_int32_fast(in, in->sub == 7);
             return;
         }
-        if ((in->sub == 3 || in->sub == 7) && (reg == 2 || reg == 3)) {
-            fist_int_fast(in, dummy_ad, in->sub == 7, reg == 3);
+        if ((in->sub == 3 || in->sub == 7) && (reg == 1 || reg == 2 || reg == 3)) {
+            fist_int_fast(in, dummy_ad, in->sub == 7, reg != 2, reg == 1);
             return;
         }
         if (in->sub == 7 && reg == 5) {
             fild_m64_fast(in);
             return;
         }
-        if (in->sub == 7 && reg == 7) {
-            fistp_m64_fast(in, dummy_ad);
+        if ((in->sub == 7 && reg == 7) || (in->sub == 5 && reg == 1)) {
+            fistp_m64_fast(in, dummy_ad, in->sub == 5);
             return;
         }
         if ((in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) {
@@ -1923,16 +2030,16 @@ void emit_x87(const Insn *in) {
         fild_int32_fast(in, in->sub == 7);
         return;
     }
-    if ((in->sub == 3 || in->sub == 7) && (reg == 2 || reg == 3)) { // fist / fistp m32 / m16
-        fist_int_fast(in, a, in->sub == 7, reg == 3);
+    if ((in->sub == 3 || in->sub == 7) && (reg == 1 || reg == 2 || reg == 3)) { // fisttp / fist / fistp m32 / m16
+        fist_int_fast(in, a, in->sub == 7, reg != 2, reg == 1);
         return;
     }
     if (in->sub == 7 && reg == 5) { // fild m64
         fild_m64_fast(in);
         return;
     }
-    if (in->sub == 7 && reg == 7) { // fistp m64
-        fistp_m64_fast(in, a);
+    if ((in->sub == 7 && reg == 7) || (in->sub == 5 && reg == 1)) { // fistp / fisttp m64
+        fistp_m64_fast(in, a, in->sub == 5);
         return;
     }
     if ((in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) { // fst / fstp m64 / m32
@@ -2053,8 +2160,8 @@ static bool x87_insn_foldable(const Insn *in) {
     if ((in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) return true; // FST/FSTP m64/m32
     if (in->sub == 4 || in->sub == 0 || in->sub == 2 || in->sub == 6) return true; // mem arith/cmp
     if ((in->sub == 3 || in->sub == 7) && reg == 0) return true; // FILD m32/m16
-    if ((in->sub == 3 || in->sub == 7) && (reg == 2 || reg == 3)) return true; // FIST/FISTP m32/m16
-    if (in->sub == 7 && reg == 7) return true; // FISTP m64 (_ftol2_sse)
+    if ((in->sub == 3 || in->sub == 7) && (reg == 1 || reg == 2 || reg == 3)) return true; // FISTTP/FIST/FISTP m32/m16
+    if ((in->sub == 7 && reg == 7) || (in->sub == 5 && reg == 1)) return true; // FISTP/FISTTP m64 (_ftol2_sse / SSE3)
     if (in->sub == 1 && (reg == 5 || reg == 7)) return true; // FLDCW/FNSTCW
     if (in->sub == 5 && reg == 7) return true; // FNSTSW m16
     return false;
@@ -2288,10 +2395,11 @@ static bool x87_dry_run_step(const Insn *in, int *top, u8 sym[8], u8 entry_req[8
         }
         return true;
     }
-    if (((in->sub == 3 || in->sub == 7) && (reg == 2 || reg == 3)) || (in->sub == 7 && reg == 7)) { // FIST/FISTP
+    if (((in->sub == 3 || in->sub == 7) && (reg == 1 || reg == 2 || reg == 3)) ||
+        (in->sub == 7 && reg == 7) || (in->sub == 5 && reg == 1)) { // FIST/FISTP/FISTTP
         if (sym[t] == SYM_FREE) return false;
         if (sym[t] == SYM_UNK) { sym[t] = SYM_OCC; entry_req[t] = 1; *entry_valid |= (u8)(1u << t); }
-        if (reg == 3 || reg == 7) {
+        if (reg == 1 || reg == 3 || reg == 7) {
             sym[t] = SYM_FREE;
             *top = (t + 1) & 7;
         }
@@ -2383,10 +2491,11 @@ static bool build_x87_fold_plan_ex(const Insn *list, int idx, int count, const b
                     int n = -rel_depth + 1;
                     if (n > max_needed) max_needed = n;
                     if (reg == 3) rel_depth--;
-                } else if (((in->sub == 3 || in->sub == 7) && (reg == 2 || reg == 3)) || (in->sub == 7 && reg == 7)) {
+                } else if (((in->sub == 3 || in->sub == 7) && (reg == 1 || reg == 2 || reg == 3)) ||
+                           (in->sub == 7 && reg == 7) || (in->sub == 5 && reg == 1)) {
                     int n = -rel_depth + 1;
                     if (n > max_needed) max_needed = n;
-                    if (reg == 3 || reg == 7) rel_depth--;
+                    if (reg == 1 || reg == 3 || reg == 7) rel_depth--;
                 } else if (in->sub == 4 || in->sub == 0 || in->sub == 2 || in->sub == 6) {
                     int n = -rel_depth + 1;
                     if (n > max_needed) max_needed = n;
@@ -2670,9 +2779,12 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         if (esc == 1 && (m == 0xFA || m == 0xFC)) { // FSQRT / FRNDINT
             int d0 = xf_d(xf, 0);
             if (m == 0xFA) {
+                mrs_fpsr(S1);
                 fsqrt_d(d0, d0);
+                emit_fpsr_restore_if_changed(S1, S4);
             } else {
                 xf->s2_valid = false;
+                xf->ea_valid[0] = false;
                 emit_fcw_round_dispatch_reg(2, d0);
             }
             return;
@@ -2730,7 +2842,9 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         }
         if ((esc == 3 || esc == 7) && (reg == 5 || reg == 6)) { // FCOMI*
             int d0 = xf_d(xf, 0), di = xf_d(xf, rm);
+            mrs_fpsr(S1);
             fcmp_d(d0, di);
+            emit_fpsr_restore_if_changed(S1, S4);
             movimm(S4, 0x20000000u);
             movimm(S1, 0x00000000u);
             csel(0, S4, S1, S4, 4);
@@ -2767,6 +2881,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         }
         // D8 / DC / DE register-register binary arithmetic -> 1 native ARM64 FP instruction!
         int d0 = xf_d(xf, 0), di = xf_d(xf, rm), dd = (esc == 0) ? d0 : di;
+        mrs_fpsr(S1);
         if (esc == 0) {
             switch (reg) {
                 case 0: fadd_d(dd, d0, di); break;
@@ -2786,6 +2901,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
                 case 7: fdiv_d(dd, di, d0); break;
             }
         }
+        emit_fpsr_restore_if_changed(S1, S4);
         if (esc == 6) {
             u8 p0 = xf->cur_top;
             xf->cur_tags &= (u8)~(1u << p0);
@@ -2806,7 +2922,9 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         int dt = 8 + xf->vreg_map[nt];
         if (is32) {
             x87_vldst(2, true, V_S0, a);
+            mrs_fpsr(S1);
             fcvt_d_s(dt, V_S0);
+            emit_fpsr_restore_if_changed(S1, S4);
         } else {
             x87_vldst(3, true, dt, a);
         }
@@ -2837,7 +2955,9 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         Addr a = x87_fold_addr(in, is32 ? 4 : 8, xf);
         int d0 = xf_d(xf, 0);
         if (is32) {
+            mrs_fpsr(S1);
             fcvt_s_d(V_S0, d0);
+            emit_fpsr_restore_if_changed(S1, S4);
             x87_vldst(2, false, V_S0, a);
         } else {
             x87_vldst(3, false, d0, a);
@@ -2860,7 +2980,9 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
             x87_vldst(3, true, V_S1, a);
         } else if (km == 1) {
             x87_vldst(2, true, V_S1, a);
+            mrs_fpsr(S1);
             fcvt_d_s(V_S1, V_S1);
+            emit_fpsr_restore_if_changed(S1, S4);
         } else {
             ldst(1, acc, S0, a);
             if (km == 3)
@@ -2880,6 +3002,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
                 xf->cur_top = (u8)((p0 + 1) & 7);
             }
         } else {
+            mrs_fpsr(S1);
             switch (reg) {
                 case 0: fadd_d(d0, d0, V_S1); break;
                 case 1: fmul_d(d0, d0, V_S1); break;
@@ -2888,6 +3011,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
                 case 6: fdiv_d(d0, d0, V_S1); break;
                 case 7: fdiv_d(d0, V_S1, d0); break;
             }
+            emit_fpsr_restore_if_changed(S1, S4);
         }
         return;
     }
@@ -2939,22 +3063,27 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         ldst(0, 2, S0, a);
         return;
     }
-    // FIST / FISTP m16, m32, m64 (including _ftol2_sse DF /7!)
+    // FIST / FISTP / FISTTP m16, m32, m64 (including _ftol2_sse DF /7 & SSE3 FISTTP!)
     xf->s3_pg_valid = false;
     xf->s2_valid = false;
     xf->ea_valid[0] = xf->ea_valid[1] = false;
-    bool is64 = in->sub == 7 && reg == 7;
-    bool is16 = in->sub == 7 && (reg == 2 || reg == 3);
-    bool is_pop = is64 || reg == 3;
+    bool is64 = (in->sub == 7 && reg == 7) || (in->sub == 5 && reg == 1);
+    bool is16 = in->sub == 7 && (reg == 1 || reg == 2 || reg == 3);
+    bool is_chop = (reg == 1);
+    bool is_pop = is64 || reg == 3 || reg == 1;
     int sz = is64 ? 8 : (is16 ? 2 : 4);
     int d0 = xf_d(xf, 0);
     SlowList sl = {.n = 0};
     fmov_x_d(S4, d0);
     ubfx(1, S1, S4, 52, 11);
     movimm(S2, is64 ? 1085 : (is16 ? 1037 : 1053));
-    add_reg(0, 1, 0, S1, S1, S2, 0);
-    add_tbz(&sl, 0, S1, 31);
-    emit_fcw_round_dispatch_reg(is64 ? 1 : 0, d0); // X_S4 / W_S4
+    add_reg(0, 1, 0, S2, S1, S2, 0);
+    add_tbz(&sl, 0, S2, 31);
+    if (is_chop) {
+        emit_f64_trunc_int(); // X_S4 = truncated int (0 FP insns, 0 FPSR touch)
+    } else {
+        emit_fcw_round_dispatch_reg(is64 ? 1 : 0, d0); // X_S4 / W_S4
+    }
     mov_reg(1, S0, S4); // S0 is safe across addr_prepare/ldst
     Addr a = addr_prepare(in, sz);
     ldst(0, sz, S0, a);

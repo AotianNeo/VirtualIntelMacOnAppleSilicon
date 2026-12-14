@@ -171,6 +171,7 @@ static u32 mon_lock_owner __attribute__((aligned(64)));
 static u32 pool_alloc_lock_word __attribute__((aligned(64)));
 static u32 rmap_alloc_lock_word __attribute__((aligned(64)));
 static u32 rmap2m_alloc_lock_word __attribute__((aligned(64)));
+static u32 split_cas_lock __attribute__((aligned(64)));
 static inline void hostcall(u64 code);
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d);
 #define smp (c0->vcpu_count > 1)
@@ -609,6 +610,7 @@ typedef struct {
     u64 hash_va;
     u64 last_used;
     u32 keeper, ring_peer; // ring_peer: 1-based View index for same-CR3 opposite-ring peer (0 = unset)
+    u64 asid_id; // 8-bit-ASID hosts: generation | ASID, 0 before the first switch in (asid_switch)
 } View;
 static u64 leg32_zero_root1[512] __attribute__((aligned(4096))); // shared read-only empty TTBR1 root for legacy32 views
 static View views[MAX_VIEWS] __attribute__((aligned(64)));
@@ -817,7 +819,21 @@ static inline void tlbi_va_64k(u32 asid, u64 base_va) {
     __asm__ volatile("dsb ish\n isb" : : : "memory");
 }
 static inline void tlbi_all(void) { __asm__ volatile("dsb ishst\n tlbi vmalle1is\n dsb ish\n isb"); }
-static inline u32 view_asid(u32 v) { return v + 1; }
+// ASIDs. With 16-bit ASIDs (M4+) view idx has ASID idx + 1 for good. A host whose ID_AA64MMFR0_EL1.ASIDBits is 0 (M1..M3)
+// keeps only ASID[7:0]: fixed per-slot ASIDs would make view 255 wrap to ASID 0 and views 256 apart share TLB entries
+// across x86 address spaces. So there a view takes an ASID when switched in, tagged with a generation; when the 255 run
+// out the generation moves on, the ASID each vCPU is running keeps its view, and one broadcast flush clears every other.
+#define ASID8_MASK 0xFFULL
+#define ASID_GEN_ONE 0x100ULL
+static bool asid8;
+static u64 asid_gen = ASID_GEN_ONE; // written under mon_lock, read without it
+static u64 asid_active[MAX_VCPUS]; // per vCPU, the ASID its TTBR0 holds; zeroed by a rollover
+static u64 asid_reserved[MAX_VCPUS]; // per vCPU, the ASID it was running at the last rollover
+static u64 asid_map[4]; // ASIDs given out this generation; ASID 0 is never one
+static u32 asid_next = 1;
+static inline u32 view_asid(u32 v) {
+    return asid8 ? (u32)(__atomic_load_n(&views[v].asid_id, __ATOMIC_RELAXED) & ASID8_MASK) : v + 1;
+}
 
 // ---- x86 mode helpers ----
 static inline bool is_legacy32(void) { return !(c->efer & (1ULL << 10)); } // MSR_EFER.LMA == 0
@@ -1801,6 +1817,7 @@ static inline bool view_pinned(u32 idx) {
 }
 
 static void view_drop(u32 best);
+static bool keepers_release_stale(void);
 
 static u32 view_evict(void) {
     u32 best = MAX_VIEWS;
@@ -1892,10 +1909,15 @@ static View *view_find_locked(u64 cr3_key, u32 cpl) {
         if (!views[i].valid)
             idx = i;
     if (idx == MAX_VIEWS) {
-        if (view_count < MAX_VIEWS)
+        if (view_count < MAX_VIEWS) {
             idx = view_count++;
-        else if ((idx = view_evict()) == MAX_VIEWS)
-            stop(STOP_UNSUPPORTED, 0, 2, 0, 0); // every view is a keeper or running
+        } else {
+            idx = view_evict();
+            if (idx == MAX_VIEWS && keepers_release_stale())
+                idx = view_evict();
+            if (idx == MAX_VIEWS)
+                stop(STOP_UNSUPPORTED, 0, 2, 0, 0); // every view is a keeper or running
+        }
     }
     view_build(idx, cr3_key, cpl);
     return &views[idx];
@@ -1938,20 +1960,20 @@ static View *view_find(u64 cr3_key, u32 cpl) {
 
 // The view that keeps code marks for a shared kernel domain: whichever view first translated from it. It is not evicted, so a write to a
 // kernel PTE always meets a mark, however many views have come and gone. Shortcut: a fixed table, more slots than kernels use.
+static struct {
+    u64 target;
+    u32 view;
+} domain_keepers[128];
+static u32 domain_keeper_count;
 static View *domain_keeper(u64 pml4e_target, View *requester) {
-    static struct {
-        u64 target;
-        u32 view;
-    } keepers[128];
-    static u32 count;
-    for (u32 i = 0; i < count; i++)
-        if (keepers[i].target == pml4e_target)
-            return &views[keepers[i].view];
-    if (count == 128)
+    for (u32 i = 0; i < domain_keeper_count; i++)
+        if (domain_keepers[i].target == pml4e_target)
+            return &views[domain_keepers[i].view];
+    if (domain_keeper_count == 128)
         stop(STOP_UNSUPPORTED, 0, 16, pml4e_target, 0);
-    keepers[count].target = pml4e_target;
-    keepers[count].view = (u32)(requester - views);
-    count++;
+    domain_keepers[domain_keeper_count].target = pml4e_target;
+    domain_keepers[domain_keeper_count].view = (u32)(requester - views);
+    domain_keeper_count++;
     requester->keeper = 1;
     return requester;
 }
@@ -2004,10 +2026,90 @@ static inline void fex_l1_sync_view(u32 view_idx, u32 cpl) {
     }
 }
 
+static u32 asid_find(void) {
+    for (u32 n = 0; n < 255; n++) {
+        u32 a = (asid_next + n - 1) % 255 + 1;
+        if (!(asid_map[a >> 6] >> (a & 63) & 1))
+            return a;
+    }
+    return 0;
+}
+static void asid_rollover(void) {
+    for (u32 i = 0; i < 4; i++)
+        asid_map[i] = 0;
+    u32 n = smp ? c0->vcpu_count : 1;
+    for (u32 i = 0; i < n; i++) {
+        u64 a = __atomic_exchange_n(&asid_active[i], 0, __ATOMIC_RELAXED);
+        if (!a) // it has not switched since the last rollover: still running what it ran then
+            a = asid_reserved[i];
+        if (a)
+            asid_map[(a & ASID8_MASK) >> 6] |= 1ULL << (a & 63);
+        asid_reserved[i] = a;
+    }
+    tlbi_all();
+}
+static u64 asid_new(View *v) {
+    LOCK_REQUIRED();
+    u64 asid = v->asid_id, gen = asid_gen;
+    if (asid) {
+        u64 fresh = gen | (asid & ASID8_MASK);
+        bool reserved = false;
+        u32 n = smp ? c0->vcpu_count : 1;
+        for (u32 i = 0; i < n; i++)
+            if (asid_reserved[i] == asid) { // a vCPU was running it at the rollover: it stays this view's
+                asid_reserved[i] = fresh;
+                reserved = true;
+            }
+        if (reserved)
+            return fresh;
+        u32 a = (u32)(asid & ASID8_MASK);
+        if (!(asid_map[a >> 6] >> (a & 63) & 1)) { // nobody took it this generation, and the rollover flushed it
+            asid_map[a >> 6] |= 1ULL << (a & 63);
+            return fresh;
+        }
+    }
+    u32 a = asid_find();
+    if (!a) {
+        gen += ASID_GEN_ONE;
+        __atomic_store_n(&asid_gen, gen, __ATOMIC_RELAXED);
+        asid_rollover();
+        a = asid_find();
+        if (!a) // more vCPUs than ASIDs
+            stop(STOP_UNSUPPORTED, 0, 18, 0, 0);
+    }
+    asid_map[a >> 6] |= 1ULL << (a & 63);
+    asid_next = a + 1;
+    return gen | a;
+}
+// v's ASID for this vCPU's TTBR0, current in this generation. Without mon_lock when v already has one.
+static u32 asid_switch(View *v) {
+    if (!asid8)
+        return (u32)(v - views) + 1;
+    u32 cpu = cpu_index();
+    u64 a = __atomic_load_n(&v->asid_id, __ATOMIC_ACQUIRE);
+    u64 old = __atomic_load_n(&asid_active[cpu], __ATOMIC_RELAXED);
+    // The exchange in asid_rollover and this compare-exchange are on the same word: either the rollover sees a and keeps it,
+    // or this fails and takes the lock.
+    if (old && a && !((a ^ __atomic_load_n(&asid_gen, __ATOMIC_RELAXED)) >> 8) &&
+        __atomic_compare_exchange_n(&asid_active[cpu], &old, a, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return (u32)(a & ASID8_MASK);
+    mon_lock();
+    a = v->asid_id;
+    if (!a || ((a ^ asid_gen) >> 8)) {
+        a = asid_new(v);
+        __atomic_store_n(&v->asid_id, a, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&asid_active[cpu], a, __ATOMIC_RELAXED);
+    mon_unlock();
+    return (u32)(a & ASID8_MASK);
+}
+static inline u64 view_ttbr0(View *v, u32 asid) { return (v->ttbr0 & ~(0xFFFFULL << 48)) | (u64)asid << 48; }
+
 static void view_activate_core(View *v) {
     View *old = view_current();
     if (old == v)
         return;
+    u32 asid = asid_switch(v); // first: it may take mon_lock
     if (((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff] != hole_entry_priv) // caught here, a stomped root is a stop with a name and not an abort at EL1
         stop(STOP_UNSUPPORTED, 0, 17, v - views, ((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff]);
     bool in_fex = (c->x[R_FS] == (u64)c + 32768ULL);
@@ -2028,7 +2130,7 @@ static void view_activate_core(View *v) {
     u32 vi = (u32)(v - views);
     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(vi);
-    WSR(ttbr0_el1, v->ttbr0);
+    WSR(ttbr0_el1, view_ttbr0(v, asid));
     if (old->ttbr1 != v->ttbr1)
         WSR(ttbr1_el1, v->ttbr1);
     __asm__ volatile("isb");
@@ -2041,6 +2143,7 @@ static inline void view_activate_ring_fast(u32 old_idx, const View *old, u32 vi,
         fex_l1_sync_view(vi, mode);
         return;
     }
+    u32 asid = asid_switch(v);
     if (__builtin_expect(((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff] != hole_entry_priv, 0))
         stop(STOP_UNSUPPORTED, 0, 17, vi, ((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff]);
     me->rs_saved[old_idx] = c->x[R_RS];
@@ -2054,7 +2157,7 @@ static inline void view_activate_ring_fast(u32 old_idx, const View *old, u32 vi,
     c->x[R_HASH] = v->hash_va;
     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(vi);
-    WSR(ttbr0_el1, v->ttbr0);
+    WSR(ttbr0_el1, view_ttbr0(v, asid));
     if (__builtin_expect(old->ttbr1 != v->ttbr1, 0))
         WSR(ttbr1_el1, v->ttbr1);
     __asm__ volatile("isb");
@@ -2182,7 +2285,7 @@ static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u
                 else
                     gt = w->leaf_level == 0 ? (w->read[1] & 0xfffff000ULL) : ~0ULL;
             } else {
-                gt = level > w->leaf_level ? (*w->chain[level] & X_ADDR) : ~0ULL;
+                gt = level > w->leaf_level ? (w->read[level] & X_ADDR) : ~0ULL; // what the walk read: the live entry may be gone already
             }
             u64 mask = ~((1ULL << (12 + 9 * (child + 1))) - 1);
             u64 base = va & mask;
@@ -2523,22 +2626,23 @@ static void link_here(u64 site, u32 kind, u64 arm) {
 // contents can change for every view at once, and only the keeper sees that: its shadow carries the code marks, and it stays while it maps the directory.
 static struct {
     u64 directory, first_cr3;
+    u64 va; // an address inside the domain, where keepers_release_stale walks a keeper's tables
     u32 first_view, keeper; // keeper is valid once shared
-} shared_seen[SHARED_USER_DIRS + 8];
-#define SHARED_SEEN (SHARED_USER_DIRS + 8)
-static u32 shared_seen_next;
+} shared_seen[SHARED_USER_DIRS + 256];
+#define SHARED_SEEN (SHARED_USER_DIRS + 256)
+static u32 shared_seen_next, shared_seen_used;
 
 // Whether the rip's directory is shared, deciding it now if a second address space has just reached it. Returns its row, or -1.
 static int shared_row(const Walk *w, const View *v, u64 rip) {
     bool compat = c->compat && engine_shared_compat_address(rip);
-    if (!c->share_user || (c->cpl != 3 && !(compat && c->cpl == 0)) ||
+    if (!c->share_user || is_legacy32() || (c->cpl != 3 && !(compat && c->cpl == 0)) ||
         (!compat && (c->compat || rip < SHARED_USER_BASE || rip >= SHARED_USER_END - 4096)) ||
         w->leaf_level > (compat ? 0 : 1))
         return -1;
-    u64 directory = compat ? engine_shared_compat_domain(rip, *w->chain[1] & X_ADDR) : *w->chain[2] & X_ADDR;
+    u64 directory = compat ? engine_shared_compat_domain(rip, w->read[1] & X_ADDR) : w->read[2] & X_ADDR;
     if (compat && c->cpl == 0)
         directory |= SHARED_COMPAT_KERNEL;
-    for (u32 i = 0; i < SHARED_SEEN; i++) {
+    for (u32 i = 0; i < shared_seen_used; i++) {
         if (shared_seen[i].directory != directory)
             continue;
         for (u32 d = 0; d < c0->shared_dir_count; d++)
@@ -2561,9 +2665,21 @@ static int shared_row(const Walk *w, const View *v, u64 rip) {
     }
     shared_seen[shared_seen_next].directory = directory;
     shared_seen[shared_seen_next].first_cr3 = v->cr3;
+    shared_seen[shared_seen_next].va = rip;
     shared_seen[shared_seen_next].first_view = (u32)(v - views);
+    if (shared_seen_next + 1 > shared_seen_used)
+        shared_seen_used = shared_seen_next + 1;
     shared_seen_next = (shared_seen_next + 1) % SHARED_SEEN;
     return -1;
+}
+
+static inline u64 shared_domain_of_walk(const Walk *own, u64 va, u64 directory) {
+    bool compat = (directory & SHARED_COMPAT_TAG) != 0;
+    if (!own->ok || own->leaf_level > (compat ? 0 : 1))
+        return ~0ULL; // matches no domain: a failed walk must never pass for one, or shadow_slot follows its missing entries
+    if (compat)
+        return engine_shared_compat_domain(va, own->read[1] & X_ADDR) | (directory & SHARED_COMPAT_KERNEL);
+    return own->read[2] & X_ADDR;
 }
 
 // Puts the code mark for a shared page on the keeper, choosing a new one if this one has stopped mapping the directory. Its zap then killed what it marked.
@@ -2573,23 +2689,86 @@ static void shared_mark(int row, u64 va, View *v) {
     walk_any_tables = true; // it may be a dead process's, with its tables freed and poisoned
     Walk own = x86_walk(k->cr3, va, 0, false);
     walk_any_tables = false;
-    bool compat = directory & SHARED_COMPAT_TAG;
-    u64 identity = !own.ok || own.leaf_level > (compat ? 0 : 1) ? 0 :
-        (compat ? engine_shared_compat_domain(va, *own.chain[1] & X_ADDR) : *own.chain[2] & X_ADDR);
-    if (identity && compat)
-        identity |= directory & SHARED_COMPAT_KERNEL;
-    if (!k->valid || identity != directory) {
+    if (!k->valid || shared_domain_of_walk(&own, va, directory) != directory) {
         k->keeper = 0;
         shared_seen[row].keeper = (u32)(v - views);
         k = v;
         k->keeper = 1;
         own = x86_walk(k->cr3, va, 0, false);
-        if (!own.ok || own.leaf_level > (compat ? 0 : 1) ||
-            (compat ? engine_shared_compat_domain(va, *own.chain[1] & X_ADDR) | (directory & SHARED_COMPAT_KERNEL) : *own.chain[2] & X_ADDR) != directory)
+        if (shared_domain_of_walk(&own, va, directory) != directory)
             return; // the block's own page is gone from under it: its next use faults
     }
+    k->keeper = 1; // keepers_release_stale may have released it, and its slot may hold a new view since
     track_root(k, va, &own);
     mark_x_slot(k, va, &own);
+}
+
+// Zaps every entry of view k's shadow while it is still a keeper, so that each code mark it carries takes its translations with it.
+static void keeper_drop_shadow(u32 k) {
+    zap_why = KILL_RECLAIM;
+    View *v = &views[k];
+    ShadowDesc *d0 = &desc[pool_index((void *)v->root0)], *d1 = &desc[pool_index((void *)v->root1)];
+    for (int n = 0; n < 256; n++) {
+        u64 *r0 = (u64 *)v->root0 + n, *r1 = (u64 *)v->root1 + 256 + n;
+        if (*r0)
+            zap_entry(r0, d0);
+        if (*r1)
+            zap_entry(r1, d1);
+    }
+    __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb" : : "r"((u64)view_asid(k) << 48));
+    pic_bump_view_epoch_el1(k);
+    reset_all_return_stacks();
+}
+
+// Every view is a keeper or running: frees one for view_evict. First releases each keeper that maps none of the active
+// domains it keeps and is no kernel domain's keeper. If none, drops the shadow of the LRU unpinned user-domain keeper
+// (zapping its marks) and clears its keeper flag so view_evict can reclaim it.
+static bool keepers_release_stale(void) {
+    static u8 needed[MAX_VIEWS];
+    for (u32 i = 0; i < view_count; i++)
+        needed[i] = 0;
+    for (u32 i = 0; i < domain_keeper_count; i++)
+        needed[domain_keepers[i].view] = 1;
+    for (u32 r = 0; r < shared_seen_used; r++) {
+        u64 directory = shared_seen[r].directory;
+        u32 k = shared_seen[r].keeper;
+        if (k >= view_count || needed[k] || views[k].valid != 1 || !views[k].keeper)
+            continue;
+        bool active = false;
+        for (u32 d = 0; d < c0->shared_dir_count && !active; d++)
+            active = c0->shared_dirs[d] == directory;
+        if (!active)
+            continue;
+        u64 va = shared_seen[r].va;
+        walk_any_tables = true; // as in shared_mark: it may be a dead process's tables
+        Walk own = x86_walk_mode(views[k].cr3, va, 0, false, 0);
+        walk_any_tables = false;
+        if (shared_domain_of_walk(&own, va, directory) == directory)
+            needed[k] = 1;
+    }
+    bool any = false;
+    for (u32 i = 0; i < view_count; i++)
+        if (views[i].valid == 1 && views[i].keeper && !needed[i]) {
+            views[i].keeper = 0;
+            any = true;
+        }
+    if (any)
+        return true;
+    for (u32 i = 0; i < domain_keeper_count; i++)
+        needed[domain_keepers[i].view] = 2;
+    u32 best = MAX_VIEWS;
+    for (u32 i = 0; i < view_count; i++) {
+        if (views[i].valid != 1 || !views[i].keeper || needed[i] == 2 || view_pinned(i) || i == c->view)
+            continue;
+        if (best != MAX_VIEWS && views[i].last_used >= views[best].last_used)
+            continue;
+        best = i;
+    }
+    if (best == MAX_VIEWS)
+        return false;
+    keeper_drop_shadow(best);
+    views[best].keeper = 0;
+    return true;
 }
 
 // The stack grows down from the top of this vCPU's slot toward its MonCpu, with nothing between. Going past would write over this vCPU's own state and show up as anything at all.
@@ -2747,7 +2926,7 @@ again:;
         // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
         shadow_slot(v, rip, &w, 0, 0);
         v->sees_shared = 1;
-        View *keeper = domain_keeper(*w.chain[3] & X_ADDR, v);
+        View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
         mark_x_slot(keeper, rip, &w);
         if (tr_f1) {
             u64 next = (rip & ~0xfffULL) + 4096;
@@ -2758,7 +2937,7 @@ again:;
     } else {
         mark_x_slot(v, rip, &w);
         if (!is_legacy32() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
-            View *keeper = domain_keeper(*w.chain[3] & X_ADDR, v);
+            View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
             if (keeper != v)
                 mark_x_slot(keeper, rip, &w);
         }
@@ -4924,8 +5103,41 @@ static void handle_data_abort(bool lower) {
     u32 dfsc = esr & 0x3f;
     bool write = esr & (1 << 6);
     View *v = view_current();
-    if ((dfsc & 0x3c) == 0x20 || dfsc == 0x21)
+    if ((dfsc & 0x3c) == 0x20 || dfsc == 0x21) {
+        if (dfsc == 0x21 && (far & 0xfffULL) <= 0xff8ULL && (far & 7ULL) != 0) {
+            u64 gva = is_legacy32() ? (u32)far : far;
+            u32 arm_insn = *(u32 *)c->elr;
+            if (canonical(gva) && (arm_insn & 0xFFE0FC00u) == 0xC8E0FC00u) {
+                u32 rs = (arm_insn >> 16) & 31u;
+                u32 rt = arm_insn & 31u;
+                if (rs < 31u && rt < 31u && (!(c->mon_fp_mode & MON_FP_RES_X87) || (rs != 8u && rs != 9u && rt != 8u && rt != 9u))) {
+                    u32 access = 2u | (c->cpl == 3 ? 4u : 0u);
+                    Walk w = x86_walk(c->cr3, gva, access, true);
+                    if (!w.ok) {
+                        raise_pf(gva, w.fault_err, rip_here(c->elr));
+                        return;
+                    }
+                    if (is_ram(w.gpa) && !is_direct(w.gpa) &&
+                        !(__atomic_load_n(&page_info[w.gpa >> 12], __ATOMIC_ACQUIRE) & (PI_PT | PI_CODE))) {
+                        u64 expect = c->x[rs], desired = c->x[rt], cur = 0;
+                        u8 *p = (u8 *)RAM(w.gpa);
+                        while (__atomic_exchange_n(&split_cas_lock, 1u, __ATOMIC_ACQUIRE))
+                            __asm__ volatile("yield");
+                        memcpy(&cur, p, 8);
+                        if (cur == expect) {
+                            memcpy(p, &desired, 8);
+                            __asm__ volatile("dmb ish" ::: "memory");
+                        }
+                        __atomic_store_n(&split_cas_lock, 0u, __ATOMIC_RELEASE);
+                        c->x[rs] = cur;
+                        c->elr += 4;
+                        return;
+                    }
+                }
+            }
+        }
         stop(STOP_UNSUPPORTED, rip_here(c->elr), 3, far, esr); // an alignment fault: split locked access
+    }
     // The return-stack guard: drop all the entries and retry the one ARM load/store.
     u64 rs_base = PRIV_VA + engine_off_rstacks(cpu_index());
     if (far >= rs_base && far < rs_base + MAX_VIEWS * RSTACK_SLOT + RSTACK_BYTES) {
@@ -5427,7 +5639,7 @@ static void handle_data_abort(bool lower) {
                 next = is_cas ? (changed ? (u32)rt_v : old) : (u32)rs_v;
             }
             if (next != old)
-                pt_slot_changed_impl(w.gpa & ~7ULL, false, wide_atomic, old, next);
+                pt_slot_changed_impl(w.gpa & ~7ULL, false, wide_atomic && !is_legacy32(), old, next);
             if (is_cas) {
                 if (rs != 31)
                     c->x[rs] = old;
@@ -5461,7 +5673,7 @@ static void handle_data_abort(bool lower) {
             if (!wide) next = (u32)next;
             mmu_observe_store(wide ? 3 : 2, old, next);
             if (next != old)
-                pt_slot_changed_impl(w.gpa & ~7ULL, false, wide, old, next);
+                pt_slot_changed_impl(w.gpa & ~7ULL, false, wide && !is_legacy32(), old, next);
             if (rt != 31)
                 c->x[rt] = old;
             c->elr += 4;
@@ -7821,8 +8033,11 @@ static bool try_hv_vmcall(u64 rip) {
         }
     }
 
-    u64 in_ctrl = c->x[1]; // RCX
-    u64 in_param = c->x[2]; // RDX
+    bool leg32 = is_legacy32();
+    // Hyper-V TLFS 3.3: 64-bit uses RCX (ctrl), RDX (input GPA), RAX (result);
+    // 32-bit uses EDX:EAX (ctrl), EBX:ECX (input GPA), EDX:EAX (result).
+    u64 in_ctrl = leg32 ? (((u64)(u32)c->x[2] << 32) | (u32)c->x[0]) : c->x[1];
+    u64 in_param = leg32 ? (((u64)(u32)c->x[3] << 32) | (u32)c->x[1]) : c->x[2];
     u32 code = (u32)(in_ctrl & 0xFFFFu);
     bool fast = ((in_ctrl >> 16) & 1u) != 0;
     u32 var_head = (u32)((in_ctrl >> 17) & 0x3FFu);
@@ -7923,7 +8138,12 @@ static bool try_hv_vmcall(u64 rip) {
                 break;
         }
     }
-    c->x[0] = result;
+    if (leg32) {
+        c->x[0] = (u32)result;
+        c->x[2] = (u32)(result >> 32);
+    } else {
+        c->x[0] = result;
+    }
     c->elr = translate_here(rip + 3, 0, 0, false);
     return true;
 }
@@ -9818,6 +10038,8 @@ void mon_init(void) {
     u64 *desc_hole = (u64 *)PRIV(OFF_MON_DATA + (1ULL << 19));
     hole_entry_priv = desc_hole[0];
     hole_entry_ram = desc_hole[1];
+    if (!((RSR(id_aa64mmfr0_el1) >> 4) & 0xf)) // ASIDBits 0: 8-bit ASIDs (M1..M3)
+        asid8 = true;
     View *v = view_find(cr3_key(c->cr3), view_mode());
     __atomic_store_n(&c->view, (u32)(v - views), __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(c->view);
@@ -9827,7 +10049,7 @@ void mon_init(void) {
     c->rs_top = view_rs_top(c->view);
     c->x[R_HASH] = v->hash_va;
     c->x[R_CTX] = (u64)c;
-    WSR(ttbr0_el1, v->ttbr0);
+    WSR(ttbr0_el1, view_ttbr0(v, asid_switch(v)));
     WSR(ttbr1_el1, v->ttbr1);
     __asm__ volatile("isb");
     mxcsr_apply(c->hybrid ? c->resume_mxcsr : 0x1F80);

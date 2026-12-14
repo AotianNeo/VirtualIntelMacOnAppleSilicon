@@ -255,10 +255,10 @@ bool tr_x87_insn_info(const Insn *in, int *delta_depth, int *req_depth,
             mbytes = (esc == 3) ? 4 : 2; delta = 1; ok = true; // FILD m32/m16
         } else if ((esc == 1 || esc == 5) && (reg == 2 || reg == 3)) {
             mbytes = (esc == 1) ? 4 : 8; stores = true; req = 1; delta = (reg == 3) ? -1 : 0; ok = true;
-        } else if ((esc == 3 || esc == 7) && (reg == 2 || reg == 3)) {
-            mbytes = (esc == 3) ? 4 : 2; stores = true; req = 1; delta = (reg == 3) ? -1 : 0; ok = true;
-        } else if (esc == 7 && reg == 7) {
-            mbytes = 8; stores = true; req = 1; delta = -1; ok = true; // FISTP m64
+        } else if ((esc == 3 || esc == 7) && (reg == 1 || reg == 2 || reg == 3)) {
+            mbytes = (esc == 3) ? 4 : 2; stores = true; req = 1; delta = (reg != 2) ? -1 : 0; ok = true; // FISTTP/FIST/FISTP m32/m16
+        } else if ((esc == 7 && reg == 7) || (esc == 5 && reg == 1)) {
+            mbytes = 8; stores = true; req = 1; delta = -1; ok = true; // FISTP / FISTTP m64
         } else if (esc == 0 || esc == 2 || esc == 4 || esc == 6) {
             mbytes = (esc == 0 || esc == 2) ? 4 : (esc == 4 ? 8 : 2);
             req = 1; delta = (reg == 3) ? -1 : 0; ok = true;
@@ -629,15 +629,35 @@ static u32 map_find(int view, u64 rip) {
             return e->block;
     }
 }
+// Live and deleted entry counts. Deleted entries only go away on a flush, and
+// a long-running guest that kills millions of blocks fills the table with them
+// until every miss probes thousands of slots, so rebuild once live plus deleted
+// passes half the table. Concurrent lock-free map_find_hint() readers observe
+// map_rebuilding + map_rebuild_seq and conservatively return true while a
+// rebuild is active or raced with the probe.
+static u32 map_live, map_dead;
+static u32 map_rebuilding;
+static u32 map_rebuild_seq;
+static void map_rebuild(void);
+
 // Advisory lock-free probe used ONLY to avoid taking translatorLock before parallel prepare.
 // Authoritative lookup always runs under translatorLock in tr_translate_fast / tr_translate_commit.
 static bool map_find_hint(int view, u64 rip) {
+    if (__atomic_load_n(&map_rebuilding, __ATOMIC_ACQUIRE))
+        return true;
+    u32 seq0 = __atomic_load_n(&map_rebuild_seq, __ATOMIC_ACQUIRE);
+    if (seq0 & 1u)
+        return true;
     u32 h = map_hash(view, rip);
     for (u32 probes = 0; probes < 32; probes++, h = (h + 1) & (MAP_SIZE - 1)) {
         MapEntry *e = &block_map[h];
-        u32 blk = __atomic_load_n(&e->block, __ATOMIC_RELAXED);
-        if (!blk)
+        u32 blk = __atomic_load_n(&e->block, __ATOMIC_ACQUIRE);
+        if (!blk) {
+            if (__atomic_load_n(&map_rebuilding, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&map_rebuild_seq, __ATOMIC_ACQUIRE) != seq0)
+                return true; // compaction ran concurrently -> let locked fast path decide
             return false;
+        }
         if (blk != ~0u &&
             __atomic_load_n(&e->rip, __ATOMIC_RELAXED) == rip &&
             __atomic_load_n(&e->view, __ATOMIC_RELAXED) == (u32)view)
@@ -646,9 +666,14 @@ static bool map_find_hint(int view, u64 rip) {
     return true; // long chain -> let locked fast path decide
 }
 static void map_insert(int view, u64 rip, u32 block) {
+    if (map_live + map_dead >= MAP_SIZE / 2 && map_dead >= MAP_SIZE / 8)
+        map_rebuild();
     for (u32 h = map_hash(view, rip);; h = (h + 1) & (MAP_SIZE - 1)) {
         MapEntry *e = &block_map[h];
         if (!e->block || e->block == ~0u) {
+            if (e->block)
+                map_dead--;
+            map_live++;
             __atomic_store_n(&e->rip, rip, __ATOMIC_RELAXED);
             __atomic_store_n(&e->view, (u32)view, __ATOMIC_RELAXED);
             __atomic_store_n(&e->block, block, __ATOMIC_RELEASE);
@@ -663,9 +688,42 @@ static void map_remove_exact(int view, u64 rip, u32 block) {
             return;
         if (e->block == block && e->rip == rip && e->view == (u32)view) {
             __atomic_store_n(&e->block, ~0u, __ATOMIC_RELEASE);
+            map_live--;
+            map_dead++;
             return;
         }
     }
+}
+static void map_rebuild(void) {
+    u32 n = 0;
+    for (u32 i = 0; i < MAP_SIZE; i++)
+        n += block_map[i].block && block_map[i].block != ~0u;
+    MapEntry *keep = malloc((size_t)(n ? n : 1) * sizeof(MapEntry));
+    if (!keep)
+        return;
+    n = 0;
+    for (u32 i = 0; i < MAP_SIZE; i++)
+        if (block_map[i].block && block_map[i].block != ~0u)
+            keep[n++] = block_map[i];
+    __atomic_store_n(&map_rebuilding, 1u, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&map_rebuild_seq, 1u, __ATOMIC_SEQ_CST);
+    memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
+    map_live = map_dead = 0;
+    stats.map_rebuilds++;
+    for (u32 i = 0; i < n; i++) {
+        for (u32 h = map_hash((int)keep[i].view, keep[i].rip);; h = (h + 1) & (MAP_SIZE - 1)) {
+            if (!block_map[h].block) {
+                __atomic_store_n(&block_map[h].rip, keep[i].rip, __ATOMIC_RELAXED);
+                __atomic_store_n(&block_map[h].view, keep[i].view, __ATOMIC_RELAXED);
+                __atomic_store_n(&block_map[h].block, keep[i].block, __ATOMIC_RELEASE);
+                map_live++;
+                break;
+            }
+        }
+    }
+    __atomic_fetch_add(&map_rebuild_seq, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&map_rebuilding, 0u, __ATOMIC_RELEASE);
+    free(keep);
 }
 
 static u8 *ram_at(u64 gpa) { return cfg.ram + (cfg.ram_below_4g && gpa >= 1ULL << 32 ? gpa - (1ULL << 32) + cfg.ram_below_4g : gpa); }
@@ -8807,6 +8865,7 @@ void tr_flush_parked(bool everything) {
         memset(page_head, 0, PAGE_HEADS * sizeof(u32));
         memset(view_head, 0, sizeof view_head);
         memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
+        map_live = map_dead = 0;
         memset(dead_slots, 0, DEAD_SLOTS * sizeof(u32));
         for (int v = 0; v <= view_high; v++)
             memset(hash_table(v), 0, HASH_BYTES);
@@ -8946,6 +9005,7 @@ void tr_flush_parked(bool everything) {
     memset(page_head, 0, PAGE_HEADS * sizeof(u32));
     memset(view_head, 0, sizeof view_head);
     memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
+    map_live = map_dead = 0;
     flush_dead_slots(everything);
     for (int v = 0; v <= view_high; v++)
         memset(hash_table(v), 0, HASH_BYTES);

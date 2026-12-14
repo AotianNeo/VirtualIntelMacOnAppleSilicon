@@ -1388,8 +1388,13 @@ static void x87_op(void) {
             deliver(7, 0, false, rip, false);
             return;
         }
-        if (c->fsw & FE_ES)
+        if (c->fsw & FE_ES) {
+            if (c->cr0 & 0x20) { // CR0.NE
+                deliver(16, 0, false, rip, false);
+                return;
+            }
             fp_cannot(rip, op, FB_X87, 16);
+        }
         c->elr += 12;
         return;
     }
@@ -1403,8 +1408,14 @@ static void x87_op(void) {
     bool control = mem ? (esc == 1 && reg >= 4) || (esc == 5 && reg >= 4)
                        : (esc == 3 && (m == 0xE2 || m == 0xE3)) || (esc == 7 && m == 0xE0);
     if (!control) {
-        if (c->fsw & FE_ES)
+        if (c->fsw & FE_ES) {
+            // QEMU TCG does not check ES in every waiting opcode (e.g., register FLD).
+            if (c->cr0 & 0x20) { // CR0.NE
+                deliver(16, 0, false, rip, false);
+                return;
+            }
             fp_cannot(rip, op, FB_X87, 16);
+        }
         c->fop = (u16)op;
         c->fip = rip;
         c->fcs = c->seg_sel[1];
