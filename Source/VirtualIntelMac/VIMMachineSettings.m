@@ -38,6 +38,23 @@
 }
 @end
 
+@interface VIMSharedFolderCardView : NSView @end
+@implementation VIMSharedFolderCardView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if((self=[super initWithFrame:frame])) {
+        self.wantsLayer=YES;
+        self.layerContentsRedrawPolicy=NSViewLayerContentsRedrawOnSetNeedsDisplay;
+    }return self;
+}
+- (BOOL)wantsUpdateLayer {return YES;}
+- (void)updateLayer {
+    self.layer.cornerRadius=6;
+    self.layer.borderWidth=0.5;
+    self.layer.borderColor=NSColor.separatorColor.CGColor;
+    self.layer.backgroundColor=[NSColor.controlBackgroundColor colorWithAlphaComponent:0.35].CGColor;
+}
+@end
+
 static NSView *VIMStyledConfigurationTabs(NSTabView *tabs) {
     if(@available(macOS 26.0,*))return tabs;
     return [[VIMConfigurationTabs alloc] initWithTabs:tabs];
@@ -165,7 +182,7 @@ static NSScrollView *VIMSharingScrollPane(NSView *pane) {
     // Keep padding in the document so the last line and its bottom margin can
     // scroll fully into view. The scroll view itself fills the native tab pane.
     NSLayoutConstraint *fit=[document.heightAnchor constraintEqualToAnchor:pane.heightAnchor constant:40];fit.priority=750;
-    NSLayoutConstraint *paneTrail=[pane.trailingAnchor constraintEqualToAnchor:document.trailingAnchor constant:-20];paneTrail.priority=750;
+    NSLayoutConstraint *paneTrail=[pane.trailingAnchor constraintEqualToAnchor:document.trailingAnchor constant:-20];paneTrail.priority=999;
     [NSLayoutConstraint activateConstraints:@[[document.leadingAnchor constraintEqualToAnchor:scroll.contentView.leadingAnchor],
         [document.topAnchor constraintEqualToAnchor:scroll.contentView.topAnchor],
         [document.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
@@ -800,51 +817,109 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (NSView *)windowsSharedFoldersPane {
     NSDictionary *c=self.machine.editableConfiguration;
     NSButton *enabled=[self toggle:@"SharedFoldersEnabled" title:VIMLocalized(@"settings.enable-vmware-shared-folders", @"Enable Shared Folders (\\\\vmware-host\\Shared Folders)")];
+    NSTextField *sectionTitle=VIMText(VIMLocalized(@"settings.shared-folders", @"Shared Folders"),YES);
+    [sectionTitle setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [sectionTitle setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSButton *addBtn=[self button:VIMLocalized(@"settings.add-folder", @"Add Folder…") action:@selector(addWindowsSharedFolder:)];
-    NSStackView *headerRow=[NSStackView stackViewWithViews:@[VIMText(VIMLocalized(@"settings.shared-folders", @"Shared Folders"),YES),addBtn]];
+    [addBtn setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [addBtn setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *headerRow=[NSStackView stackViewWithViews:@[sectionTitle,addBtn]];
+    headerRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+    headerRow.alignment=NSLayoutAttributeCenterY;
     headerRow.distribution=NSStackViewDistributionFill;
     headerRow.spacing=12;
+    [headerRow setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
     NSMutableArray<NSView *> *rows=[NSMutableArray arrayWithObjects:enabled,headerRow,nil];
     NSArray<NSDictionary *> *folders=c[@"SharedFolders"]?:@[];
     if(!folders.count) {
         [rows addObject:VIMText(VIMLocalized(@"settings.no-shared-folders-configured", @"No shared folders added. Add a folder to access it in Windows at \\\\vmware-host\\Shared Folders."),NO)];
     } else {
+        NSMutableArray<NSView *> *cards=[NSMutableArray arrayWithCapacity:folders.count];
         for(NSDictionary *entry in folders) {
             NSString *name=entry[@"Name"]?:@"";
             NSString *path=entry[@"Path"]?:@"";
             BOOL ro=[entry[@"ReadOnly"] boolValue];
             NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil]];
+            icon.imageScaling=NSImageScaleProportionallyDown;
             [icon.widthAnchor constraintEqualToConstant:18].active=YES;
             [icon.heightAnchor constraintEqualToConstant:18].active=YES;
+            [icon setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+            [icon setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+
             NSTextField *titleLabel=[NSTextField labelWithString:name];
             titleLabel.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+            titleLabel.usesSingleLineMode=YES;
+            titleLabel.lineBreakMode=NSLineBreakByTruncatingTail;
+            titleLabel.toolTip=name;
+            [titleLabel setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+            [titleLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
             NSTextField *pathLabel=[NSTextField labelWithString:path];
             pathLabel.font=[NSFont systemFontOfSize:11];
             pathLabel.textColor=NSColor.secondaryLabelColor;
+            pathLabel.usesSingleLineMode=YES;
             pathLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;
             pathLabel.toolTip=path;
+            [pathLabel setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
             [pathLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
             NSStackView *textCol=VIMColumn(@[titleLabel,pathLabel]);
             textCol.spacing=2;
+            [textCol setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+            [textCol setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+            [textCol setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+            [titleLabel.widthAnchor constraintLessThanOrEqualToAnchor:textCol.widthAnchor].active=YES;
+            [pathLabel.widthAnchor constraintLessThanOrEqualToAnchor:textCol.widthAnchor].active=YES;
+
             NSButton *roBox=[NSButton checkboxWithTitle:VIMLocalized(@"settings.read-only", @"Read-Only") target:self action:@selector(toggleWindowsSharedFolderReadOnly:)];
             roBox.identifier=name;roBox.state=ro?NSControlStateValueOn:NSControlStateValueOff;
+            roBox.controlSize=NSControlSizeSmall;
+            roBox.font=[NSFont systemFontOfSize:[NSFont systemFontSizeForControlSize:NSControlSizeSmall]];
             NSButton *revealBtn=[self button:VIMLocalized(@"settings.show", @"Show") action:@selector(revealWindowsSharedFolder:)];
             revealBtn.identifier=path;revealBtn.controlSize=NSControlSizeSmall;
             NSButton *removeBtn=[self button:VIMLocalized(@"settings.remove", @"Remove") action:@selector(removeWindowsSharedFolder:)];
             removeBtn.identifier=name;removeBtn.controlSize=NSControlSizeSmall;
+            for(NSControl *ctrl in @[roBox,revealBtn,removeBtn]) {
+                [ctrl setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+                [ctrl setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+            }
+
             NSStackView *row=[NSStackView stackViewWithViews:@[icon,textCol,roBox,revealBtn,removeBtn]];
+            row.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+            row.distribution=NSStackViewDistributionFill;
             row.spacing=8;row.alignment=NSLayoutAttributeCenterY;
-            NSBox *card=[NSBox new];card.boxType=NSBoxCustom;card.borderWidth=.5;card.borderColor=NSColor.separatorColor;card.cornerRadius=6;
-            card.contentViewMargins=NSMakeSize(10,8);card.contentView=row;
-            [rows addObject:card];
+            row.translatesAutoresizingMaskIntoConstraints=NO;
+            [row setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+
+            VIMSharedFolderCardView *card=[VIMSharedFolderCardView new];
+            card.translatesAutoresizingMaskIntoConstraints=NO;
+            [card setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+            [card setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+            [card addSubview:row];
+            [NSLayoutConstraint activateConstraints:@[
+                [row.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:10],
+                [row.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-10],
+                [row.topAnchor constraintEqualToAnchor:card.topAnchor constant:8],
+                [row.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-8],
+            ]];
+            [cards addObject:card];
         }
+        NSStackView *cardsCol=VIMColumn(cards);
+        cardsCol.spacing=8;
+        [cardsCol setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+        for(NSView *card in cards) {
+            NSLayoutConstraint *w=[card.widthAnchor constraintEqualToAnchor:cardsCol.widthAnchor];
+            w.priority=999;w.active=YES;
+        }
+        [rows addObject:cardsCol];
     }
     NSStackView *col=VIMColumn(rows);
+    col.spacing=12;
+    [col setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
     for(NSView *v in rows) {
-        if([v isKindOfClass:NSBox.class]||v==headerRow) {
+        if(v!=enabled) {
             NSLayoutConstraint *w=[v.widthAnchor constraintEqualToAnchor:col.widthAnchor];
-            w.priority=750;
-            w.active=YES;
+            w.priority=999;w.active=YES;
         }
     }
     return col;

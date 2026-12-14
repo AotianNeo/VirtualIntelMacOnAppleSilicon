@@ -2368,6 +2368,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
                                      ? @"Set_Option enableDnD 1"
                                      : @"Set_Option enableDnD 0")
                       onChannel:ch];
+        [self syncGuestSharedFolderMappingOnQueue:ch];
     }
 }
 
@@ -4345,6 +4346,32 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     return sz;
 }
 
+- (BOOL)shouldMapRootSharedFolder
+{
+    return (_hgfs && vim_hgfs_is_enabled(_hgfs) && vim_hgfs_share_count(_hgfs) > 0);
+}
+
+- (void)syncGuestSharedFolderMappingOnQueue:(nullable VIMTCLOChannel *)targetChannel
+{
+    VIMTCLOChannel *dnd = targetChannel ?: [self findTCLOChannelForAppOnQueue:@"toolbox-dnd"];
+    if (!dnd) {
+        return;
+    }
+    BOOL map = [self shouldMapRootSharedFolder];
+    [self enqueueTCLOString:(map
+                                 ? @"Set_Option mapRootHgfsShare 1"
+                                 : @"Set_Option mapRootHgfsShare 0")
+                  onChannel:dnd];
+}
+
+- (void)scheduleGuestSharedFolderMappingSync
+{
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_async(_queue, ^{
+        [weakSelf syncGuestSharedFolderMappingOnQueue:nil];
+    });
+}
+
 - (BOOL)sharedFoldersEnabled
 {
     return _hgfs ? vim_hgfs_is_enabled(_hgfs) : NO;
@@ -4358,6 +4385,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     BOOL was = vim_hgfs_is_enabled(_hgfs);
     vim_hgfs_set_enabled(_hgfs, enabled);
     if (was != enabled) {
+        [self scheduleGuestSharedFolderMappingSync];
         [self notifyStateChanged];
     }
 }
@@ -4529,6 +4557,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
         }
         return NO;
     }
+    [self scheduleGuestSharedFolderMappingSync];
     [self notifyStateChanged];
     return YES;
 }
@@ -4540,6 +4569,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     }
     BOOL ok = vim_hgfs_remove_share(_hgfs, name.UTF8String);
     if (ok) {
+        [self scheduleGuestSharedFolderMappingSync];
         [self notifyStateChanged];
     }
     return ok;
@@ -4610,6 +4640,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
         }
     }
 
+    [self scheduleGuestSharedFolderMappingSync];
     [self notifyStateChanged];
 }
 

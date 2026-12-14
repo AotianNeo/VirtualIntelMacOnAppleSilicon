@@ -924,6 +924,7 @@ int main(int argc, const char *argv[])
         CHECK([tcloPollStr(fd, 2, 0, @"OK ATR toolbox-dnd") isEqualToString:@"Capabilities_Register"]);
         CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option copypaste 1"]);
         CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
         CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
 
         ctrl.dragAndDropEnabled = NO;
@@ -934,6 +935,21 @@ int main(int argc, const char *argv[])
         ctrl.dragAndDropEnabled = YES;
         CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
         CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+        /* Verify mapRootHgfsShare tracks SharedFoldersEnabled and share count live */
+        ctrl.sharedFoldersEnabled = NO;
+        CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 0"]);
+        ctrl.sharedFoldersEnabled = YES;
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
+        CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+        {
+            NSDictionary *savedCfg = ctrl.configurationDictionary;
+            [ctrl loadConfiguration:@{ @"SharedFoldersEnabled": @YES, @"SharedFolders": @[] }];
+            CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 0"]);
+            [ctrl loadConfiguration:savedCfg];
+            CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
+            CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+        }
 
         {
             NSData *ping = cpMakePacket(1, 0, 4, 0, 0x8115u, NULL, 0);
@@ -1576,6 +1592,7 @@ int main(int argc, const char *argv[])
             CHECK([tcloPollStr(fd, 2, 0, @"OK ATR toolbox-dnd") isEqualToString:@"Capabilities_Register"]);
             CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option copypaste 1"]);
             CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
+            CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
             CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
 
             int v1AtPing = g_v1_h2g_count;
