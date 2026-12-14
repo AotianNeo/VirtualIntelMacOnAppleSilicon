@@ -243,6 +243,7 @@ int t2_max_body_insns(void);
 bool t2_acyclic_enabled(void);
 bool t2_inline_enabled(void);
 bool t2_cold_exit_enabled(void);
+bool t2_x87_res_enabled(void);
 u16 t2_ablation_flags(void);
 void t2_eager_promote_now(u32 t1_idx);
 void tr_t2_set_snapshot(u64 base_va, const u8 *bytes, u32 len);
@@ -434,6 +435,35 @@ bool tr_x87_insn_info(const Insn *in, int *delta_depth, int *req_depth,
 bool tr_t2_op_hard_forbidden(const Insn *in);
 bool tr_t2_x87_region_balanced(const Insn *insns, const int *tgt, const int *fall,
                                const u8 *cold_mask, int n);
+// Tier-2 x87 cross-backedge loop residency (64-bit, WOW64 32-bit, and Legacy32).
+typedef struct {
+    bool active;
+    bool legacy_res;          // d->x87_resident (MON_FP_RES_X87)
+    u8 used_mask;             // relative slots 0..7 touched in loop body
+    u8 live_in_mask;          // relative slots 0..7 required occupied at loop entry
+    u8 req_empty_mask;        // relative slots 0..7 required empty at loop entry
+    u8 wr_mask;               // relative slots 0..7 written/pushed/exchanged in loop body
+    u8 dreg[8];               // canonical ARM64 d-reg for rel slot r (0..31, or 0xFF)
+    u8 vmap[8];               // current ARM64 d-reg for rel slot r (bijection; canonical when vmap[r]==dreg[r])
+    u8 cur_rel_top;           // current compile-time rel_top (0..7)
+    u8 cur_occ;               // current compile-time occ_mask over used_mask
+    u8 borrow_cnt;            // 0..2 borrowed unused guest XMM regs used for 8-slot loops
+    u8 borrow_vreg[T2_MAX_BORROW_XMM];
+    u8 borrow_slot[T2_MAX_BORROW_XMM];
+} T2X87Plan;
+bool t2_x87_analyze_loop(const Insn *body, const u8 *b_kind, const int *b_tgt, const int *b_fall,
+                         int bcnt, bool legacy_res, bool has_popcnt,
+                         T2X87Plan *out, u8 *out_rel_top, u8 *out_occ);
+u32 *t2_x87_emit_preheader_guards(const T2X87Plan *plan);
+void t2_x87_emit_preheader_finalize(const T2X87Plan *plan);
+bool t2_x87_vmap_dirty(const T2X87Plan *plan);
+void t2_x87_sync_vmap(T2X87Plan *plan);
+bool t2_x87_emit_insn(const Insn *in, T2X87Plan *plan, bool preserve_nzcv,
+                      u32 **out_slow_site, bool *out_slow_is_tbz);
+bool t2_x87_try_emit_fcomi_jcc(const Insn *in, const Insn *nx, int live_after_jcc,
+                               T2X87Plan *plan, int *out_arm_cc);
+void t2_x87_emit_exit_flush(const T2X87Plan *plan, u8 exit_rel_top, u8 exit_occ);
+void t2_x87_emit_fpsr_restore(void);
 // 1: translated into *in. 0: not this translator's instruction. -1: the fetched
 // bytes run off a page, so the caller must raise a fetch fault and try again.
 int x86_decode_ext(u64 rip, Insn *in, const u8 *b, int avail);

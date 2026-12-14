@@ -241,6 +241,7 @@ uint64_t aot_compute_abi_hash(uint64_t build_stamp) {
         (uint64_t)T2_MAX_BORROW_XMM,
         (uint64_t)offsetof(EngineCtx, t2_saved_xmm),
         (uint64_t)offsetof(EngineCtx, t2_saved_gpr),
+        (uint64_t)offsetof(EngineCtx, t2_saved_fpsr),
         (uint64_t)PRIV_VA,
         (uint64_t)OFF_STUBS,
         (uint64_t)OFF_CC,

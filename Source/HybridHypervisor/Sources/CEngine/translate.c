@@ -276,7 +276,7 @@ bool tr_x87_insn_info(const Insn *in, int *delta_depth, int *req_depth,
 
 bool tr_t2_x87_region_balanced(const Insn *insns, const int *tgt, const int *fall,
                                const u8 *cold_mask, int n) {
-    if (!tr_x87_resident || tr_precise_flags || tr_no_x87_fold || n < 2 || n > MAX_INSNS)
+    if ((!tr_x87_resident && !t2_x87_res_enabled()) || tr_precise_flags || tr_no_x87_fold || n < 2 || n > MAX_INSNS)
         return false;
     int depth_at[MAX_INSNS];
     for (int i = 0; i < n; i++)
@@ -2238,7 +2238,7 @@ static bool t2_backedge_worth_break(const Insn *list, int count, u64 target_rip,
             return false;
         if (in->op == OP_X87) {
             has_x87 = true;
-            if (!tr_x87_resident || tr_no_x87_fold || !tr_x87_insn_info(in, NULL, NULL, NULL, NULL, NULL))
+            if ((!tr_x87_resident && !t2_x87_res_enabled()) || tr_no_x87_fold || !tr_x87_insn_info(in, NULL, NULL, NULL, NULL, NULL))
                 return false;
         }
         if (in->op == OP_CALL && !t2_call_inline_candidate(in, target_rip, page, allow_prev_page))
@@ -2759,7 +2759,7 @@ bool tr_t2_op_hard_forbidden(const Insn *in) {
         case OP_CMPXCHG: case OP_XADD:
             return true;
         case OP_X87:
-            return !tr_x87_resident || tr_precise_flags || tr_no_x87_fold ||
+            return (!tr_x87_resident && !t2_x87_res_enabled()) || tr_precise_flags || tr_no_x87_fold ||
                    !tr_x87_insn_info(in, NULL, NULL, NULL, NULL, NULL);
         case OP_XCHG:
             return in->memop;
