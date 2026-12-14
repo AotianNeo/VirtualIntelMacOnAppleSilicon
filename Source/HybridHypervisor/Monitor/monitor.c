@@ -9039,8 +9039,10 @@ void mon_sync(void) {
         u64 fills_before = c->stat_fills;
         u64 dabt_pc = c->elr;
         handle_data_abort(true);
-        // Zero-overhead 1-in-256 shadow-fill PC sample supplements IRQ sampling for streaming hot loops.
-        if (c->stat_fills != fills_before && (c->stat_fills & 255U) == 0 &&
+        // Zero-overhead 1-in-64 shadow-fill PC sample (1-in-256 under LC_HVDBT_T2_OLD_PROMO=1)
+        // supplements IRQ sampling for streaming hot loops.
+        u32 sample_mask = c0->t2_sample_pad ? c0->t2_sample_pad : 63U;
+        if (c->stat_fills != fills_before && (c->stat_fills & sample_mask) == 0 &&
             dabt_pc >= PRIV_VA + OFF_CC && dabt_pc < PRIV_VA + OFF_CC2 + CC_SIZE) {
             u32 sh = c->t2_sample_head;
             c->t2_sample_ring[sh & (T2_SAMPLE_RING - 1U)] = dabt_pc;
@@ -9099,7 +9101,9 @@ void mon_sync(void) {
                     u32 off_br = meta[0];
                     u32 off_gate = meta[1];
                     u32 pic_slot = meta[2];
-                    u32 is_call = meta[3];
+                    u32 flags = meta[3];
+                    u32 is_call = flags & 1U;
+                    u32 off_fast = flags >> 8;
                     u64 br_va = init_va - (u64)off_br * 4ULL;
                     u64 gate_va = init_va - (u64)off_gate * 4ULL;
                     if (off_br > 0 && off_gate > 0 && in_code_cache(br_va, 4) && in_code_cache(gate_va, 4)) {
@@ -9110,6 +9114,7 @@ void mon_sync(void) {
                         // Polymorphic misses then fall straight into pure EL0 lookup with zero EL1 traps.
                         if (__atomic_compare_exchange_n(pic_gate, &expected_gate, 0xD503201Fu,
                                                         false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                            bool linked = false;
                             u64 ep_after = (c->view == cur_view && cur_view < MAX_VIEWS)
                                                ? __atomic_load_n(&pic_epochs->view_epoch[cur_view], __ATOMIC_ACQUIRE)
                                                : 0ULL;
@@ -9141,6 +9146,30 @@ void mon_sync(void) {
                                     __atomic_thread_fence(__ATOMIC_RELEASE);
                                     __atomic_store_n(&pic_ent[1], ep_after, __ATOMIC_RELEASE);
                                     c->stat_links_here++;
+                                    linked = true;
+                                }
+                            }
+                            if (!linked) {
+                                // Cross-partition / out-of-reach target: immediately record observed target RIP in
+                                // pic_ent[0] (keeping epoch=0) so Tier-2 IC sees it on iteration 0, and bypass the
+                                // dead 1-way inline PIC check + IC recorder directly to Lpic_fast_lookup.
+                                if (target && target != ~0ULL && pic_slot >= PIC_FIRST_SLOT && pic_slot < PIC_TABLE_ENTRIES) {
+                                    u64 *pic_ent = (u64 *)(PRIV_VA + OFF_PIC_TABLE + (u64)pic_slot * PIC_ENTRY_BYTES);
+                                    __atomic_store_n(&pic_ent[0], target, __ATOMIC_RELEASE);
+                                }
+                                if (off_fast > 0) {
+                                    u64 fast_va = init_va - (u64)off_fast * 4ULL;
+                                    u64 chk_va = br_va - 9ULL * 4ULL;
+                                    i64 df = ((i64)fast_va - (i64)chk_va) >> 2;
+                                    if (in_code_cache(chk_va, 4) && in_code_cache(fast_va, 4) &&
+                                        df >= -(1 << 25) && df < (1 << 25)) {
+                                        u32 *chk_p = (u32 *)chk_va;
+                                        u32 exp_and = 0x926CAE54u; // and x20, x18, #0xfffffffffff00000
+                                        u32 b_fast = 0x14000000u | ((u32)df & 0x3ffffffu);
+                                        if (__atomic_compare_exchange_n(chk_p, &exp_and, b_fast,
+                                                                        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                            code_changed(chk_p);
+                                    }
                                 }
                             }
                             code_changed(pic_gate);
