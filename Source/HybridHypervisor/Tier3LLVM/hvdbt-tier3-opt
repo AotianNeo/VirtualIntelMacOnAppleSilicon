@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""hvdbt-tier3-opt: End-to-end Offline Tier-3 LLVM 23 AOT Optimizer for HVDBT.
+
+Lifts hot x86-64 loops -> LLVM 23 SSA IR -> opt -O3 -> llc (apple-m4) ->
+HVDBT EL0 ABI wrapper -> HVDBTAOT v2 cache file (.aot).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+import t3_compile
+
+
+def ensure_tools_built() -> tuple[Path, Path]:
+    out_dir = HERE.parent / ".build/tier3"
+    t3_lift = out_dir / "t3_lift"
+    t3_inject = out_dir / "t3_aot_inject"
+    if not t3_lift.is_file() or not t3_inject.is_file():
+        subprocess.run(["make", "-C", str(HERE)], check=True)
+    return t3_lift, t3_inject
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="HVDBT Offline Tier-3 LLVM 23 Optimizer")
+    ap.add_argument("--image", type=Path, help="x86-64 Mach-O image")
+    ap.add_argument("--raw", type=Path, help="Raw flat x86-64 binary")
+    ap.add_argument("--base", help="Base VA for --raw (hex)")
+    ap.add_argument("--syms", help="Comma-separated symbol names containing target loops")
+    ap.add_argument("--rips", help="Comma-separated hex loop head RIPs")
+    ap.add_argument("--out", required=True, type=Path, help="Output HVDBTAOT .aot cache path")
+    ap.add_argument("--seed", type=Path, help="Optional existing .aot cache to inherit mode_bits/carry blocks")
+    ap.add_argument("--cpl", type=int, default=3)
+    ap.add_argument("--mode-bits", help="Override AotKey.mode_bits (hex)")
+    ap.add_argument("--flags", help="Override AotKey.flags (hex)")
+    ap.add_argument("--mcpu", default="apple-m4")
+    ap.add_argument("--opt-passes", default="default<O3>")
+    ap.add_argument("--no-chunk", action="store_true", help="Disable page-safe chunk loop in wrapper")
+    ap.add_argument("--work-dir", type=Path, help="Keep intermediate .ll/.opt.ll/.o/.t3bin.json here")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+
+    if not args.image and not args.raw:
+        sys.exit("error: specify --image or --raw")
+    targets: list[tuple[str, str]] = []
+    if args.syms:
+        for s in args.syms.split(","):
+            s = s.strip()
+            if s:
+                targets.append(("sym", s))
+    if args.rips:
+        for r in args.rips.split(","):
+            r = r.strip()
+            if r:
+                targets.append(("rip", r))
+    if not targets:
+        sys.exit("error: specify --syms and/or --rips")
+
+    t3_lift, t3_inject = ensure_tools_built()
+
+    tmp_ctx = None
+    if args.work_dir:
+        work = args.work_dir
+        work.mkdir(parents=True, exist_ok=True)
+    else:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="hvdbt-tier3-")
+        work = Path(tmp_ctx.name)
+
+    try:
+        t3bin_paths: list[Path] = []
+        for idx, (kind, val) in enumerate(targets):
+            tag = f"loop_{idx}_{val.replace('0x', '')}"
+            ll_path = work / f"{tag}.ll"
+            meta_path = work / f"{tag}.meta.json"
+            out_json = work / f"{tag}.t3bin.json"
+
+            lift_cmd = [str(t3_lift)]
+            if args.raw:
+                lift_cmd += ["--raw", str(args.raw), "--base", args.base or "0x100000"]
+            else:
+                lift_cmd += ["--image", str(args.image)]
+            if kind == "sym":
+                lift_cmd += ["--sym", val]
+            else:
+                lift_cmd += ["--rip", val]
+            lift_cmd += ["--out-ll", str(ll_path), "--out-meta", str(meta_path)]
+            subprocess.run(lift_cmd, check=True)
+
+            t3_compile.compile_loop(
+                ll_path, meta_path, out_json,
+                mcpu=args.mcpu, opt_pipeline=args.opt_passes,
+                disable_chunking=args.no_chunk,
+                keep_temps=bool(args.work_dir),
+                verbose=args.verbose,
+            )
+            t3bin_paths.append(out_json.with_suffix(".t3bin"))
+
+        inj_cmd = [str(t3_inject), "--out", str(args.out), "--cpl", str(args.cpl)]
+        if args.seed:
+            inj_cmd += ["--seed", str(args.seed)]
+        if args.mode_bits:
+            inj_cmd += ["--mode-bits", args.mode_bits]
+        if args.flags:
+            inj_cmd += ["--flags", args.flags]
+        for bp in t3bin_paths:
+            inj_cmd += ["--block", str(bp)]
+        subprocess.run(inj_cmd, check=True)
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
