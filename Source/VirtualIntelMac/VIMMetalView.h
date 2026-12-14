@@ -32,12 +32,21 @@ NS_ASSUME_NONNULL_BEGIN
 /// PVG display power is independent of the emulator's system run state.
 @property(nonatomic) BOOL guestDisplaySleeping;
 @property(nonatomic) BOOL softwareCursor;
+/// Whether this VM declares a relative USB mouse alongside the absolute tablet
+/// (Windows and pre-Metal macOS guests). Prevents Cmd+Shift+M from decoupling
+/// the host cursor on guests without a relative mouse device.
+@property(nonatomic) BOOL supportsRelativeMouseMode;
+@property(nonatomic) BOOL relativeMouseMode;
+@property(nonatomic, copy, nullable) void (^relativeMouseModeObserver)(void);
 /// Compositor sampling only; no guest mode, pixel copy or extra render pass.
 @property(nonatomic) BOOL nearestNeighborScaling;
 @property(nonatomic,readonly) BOOL inputCaptured;
 @property(nonatomic) BOOL releaseWithControlOption;
 /// The boot's virtual ISO identity uses Apple's USB-to-ADB position swap.
 @property(nonatomic) BOOL appleISOKeyboard;
+/// Lion (10.7) and newer default to Natural Scrolling inside the guest OS;
+/// Tiger/Leopard/Snow Leopard and Windows do not apply Natural Scrolling in the guest.
+@property(nonatomic) BOOL guestHasNaturalScrolling;
 - (void)releaseInputCapture;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
 - (void)releasePressedKeys;
@@ -48,6 +57,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// fallback storage and the current guest/system power state.
 - (void)invalidatePresentation;
 - (void)setGuestCursorVisible:(BOOL)visible;
+- (void)setGuestCursorTrackedPosition:(NSPoint)guestPixelPosition;
 - (void)setGuestCursorPixels:(NSData *)pixels width:(NSUInteger)width height:(NSUInteger)height hotspot:(NSPoint)hotspot;
 - (void)clearGuestCursor;
 /// Read-only development snapshot; no guest calls or screen capture.

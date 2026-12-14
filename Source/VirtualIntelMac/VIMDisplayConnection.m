@@ -408,8 +408,13 @@ static NSError *VIMDisplayError(NSString *message) {
             });continue;
         }
         if(frame.magic==VIMDisplayMagic && frame.operation==APPLE_GFX_APP_CURSOR_STATE && !frame.sequence &&
-            frame.width<=1 && !frame.height && !frame.stride && !frame.reserved) {
-            dispatch_async(dispatch_get_main_queue(), ^{ if(!self.stopped)[self.view setGuestCursorVisible:frame.width!=0]; });
+            frame.width<=1 && !frame.reserved) {
+            NSPoint position=NSMakePoint(frame.height,frame.stride);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if(self.stopped)return;
+                [self.view setGuestCursorVisible:frame.width!=0];
+                [self.view setGuestCursorTrackedPosition:position];
+            });
             continue;
         }
         if(frame.magic==VIMDisplayMagic && frame.operation==APPLE_GFX_APP_CURSOR_GLYPH && !frame.sequence && !frame.reserved &&

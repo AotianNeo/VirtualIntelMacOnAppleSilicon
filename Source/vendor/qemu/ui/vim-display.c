@@ -37,6 +37,9 @@ typedef struct VIMDisplay {
     size_t input_used;
     QEMUCursor *cursor;
     bool cursor_owned, cursor_dirty, visibility_dirty, cursor_visible;
+    /* Authoritative guest-tracked cursor position (dpy_mouse_set x/y),
+     * forwarded alongside visibility for relative mouse mode sprite tracking. */
+    int cursor_x, cursor_y;
     uint8_t *output;
     size_t output_size, output_sent;
 
@@ -274,6 +277,8 @@ static bool vim_flush_cursor(VIMDisplay *s)
                 .magic = APPLE_GFX_APP_MAGIC,
                 .operation = APPLE_GFX_APP_CURSOR_STATE,
                 .width = s->cursor_visible,
+                .height = (uint32_t)MAX(s->cursor_x, 0),
+                .stride = (uint32_t)MAX(s->cursor_y, 0),
             };
             vim_send(s, &state, NULL, 0);
         }
@@ -486,6 +491,8 @@ static void vim_cursor_clear(DisplayChangeListener *dcl)
     if (s->cursor_owned) {
         s->cursor_owned = false;
         s->cursor_visible = false;
+        s->cursor_x = 0;
+        s->cursor_y = 0;
         s->visibility_dirty = false;
         s->cursor_dirty = true;
         vim_kick(s);
@@ -511,12 +518,12 @@ static void vim_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
 static void vim_mouse_set(DisplayChangeListener *dcl, int x, int y, bool on)
 {
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
-    (void)x;
-    (void)y;
     if (!s->cursor_owned) {
         return;
     }
     s->cursor_visible = on;
+    s->cursor_x = x;
+    s->cursor_y = y;
     s->visibility_dirty = true;
     vim_kick(s);
 }

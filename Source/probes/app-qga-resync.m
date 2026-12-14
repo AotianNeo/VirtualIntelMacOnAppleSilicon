@@ -35,12 +35,28 @@ int main(void) { @autoreleasepool {
     char directory[]="/tmp/vim-qga-resync.XXXXXX";
     Check(mkdtemp(directory)!=NULL,"Private fixture directory");
     NSString *path=[@(directory) stringByAppendingPathComponent:@"agent"];
+    // Verify QMP control queue uses QOS_CLASS_USER_INTERACTIVE and QGA uses a
+    // dedicated guest-agent queue label (3e7bb772).
+    {
+        VIMQMPConnection *qmp=[[VIMQMPConnection alloc] initWithSocketPath:path];
+        VIMQMPConnection *qga=[[VIMQMPConnection alloc] initWithGuestAgentSocketPath:path];
+        dispatch_queue_t qmpQueue=[qmp valueForKey:@"queue"];
+        dispatch_queue_t qgaQueue=[qga valueForKey:@"queue"];
+        __block qos_class_t qmpQoS=QOS_CLASS_UNSPECIFIED;
+        dispatch_semaphore_t sem=dispatch_semaphore_create(0);
+        dispatch_async(qmpQueue,^{ qmpQoS=qos_class_self(); dispatch_semaphore_signal(sem); });
+        dispatch_semaphore_wait(sem,DISPATCH_TIME_FOREVER);
+        Check(qmpQoS==QOS_CLASS_USER_INTERACTIVE,"QMP control serial queue runs at QOS_CLASS_USER_INTERACTIVE");
+        const char *qgaLabel=dispatch_queue_get_label(qgaQueue);
+        Check(qgaLabel&&strstr(qgaLabel,"guest-agent")!=NULL,"QGA serial queue uses dedicated guest-agent label");
+        [qmp close]; [qga close];
+    }
     int listener=socket(AF_UNIX,SOCK_STREAM,0);
     struct sockaddr_un address={.sun_family=AF_UNIX};
     strlcpy(address.sun_path,path.fileSystemRepresentation,sizeof(address.sun_path));
     Check(listener>=0&&!bind(listener,(struct sockaddr *)&address,sizeof(address))&&!listen(listener,1),"Local listener");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
-        int fd=accept(listener,NULL,NULL); Check(fd>=0,"Accept local owner");
+        __block int fd=accept(listener,NULL,NULL); Check(fd>=0,"Accept local owner");
         int one=1; setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
         struct timeval timeout={.tv_sec=10};
         setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
@@ -56,10 +72,41 @@ int main(void) { @autoreleasepool {
         NSDictionary *query=Read(fd);
         Check([query[@"execute"] isEqual:@"fixture-status"],"No old command is replayed");
         if(!Send(fd,@{@"return":@{@"working":@YES}})){close(fd);return;}
+        // Verify 32 MiB QGA cap allows a 2 MiB response (exceeding the 1 MiB QMP cap).
+        NSDictionary *med=Read(fd);
+        Check([med[@"execute"] isEqual:@"fixture-2mb"],"2 MiB QGA response request");
+        if(!Write(fd,"{\"return\":{\"blob\":\"",19)){close(fd);return;}
+        char block[4096]; memset(block,'A',sizeof(block));
+        for(unsigned i=0;i<512;i++) if(!Write(fd,block,sizeof(block))){close(fd);return;}
+        if(!Write(fd,"\"}}\n",4)){close(fd);return;}
+        // Verify 5s sliding deadline bounds silence rather than slow serial transfer time (>5.5s total).
+        NSDictionary *drip=Read(fd);
+        Check([drip[@"execute"] isEqual:@"fixture-sliding"],"Slow dripping QGA response request");
+        if(!Write(fd,"{\"return\":{\"drip\":\"",19)){close(fd);return;}
+        for(unsigned i=0;i<6;i++) {
+            usleep(1000000);
+            if(!Write(fd,"x",1)){close(fd);return;}
+        }
+        if(!Write(fd,"\"}}\n",4)){close(fd);return;}
+        // A silent command times out; the owner must hang up (Apple's agent
+        // recovers only on a port hang-up) and synchronize on a fresh stream.
+        NSDictionary *slow=Read(fd);
+        Check([slow[@"execute"] isEqual:@"fixture-slow"],"Slow command reaches the agent");
+        Check(Read(fd)==nil,"Timed-out stream is hung up");
+        close(fd);
+        fd=accept(listener,NULL,NULL); Check(fd>=0,"Owner reconnects");
+        setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
+        setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+        setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+        // A serial agent sees no hang-up: it still sends the late reply first.
+        if(!Send(fd,@{@"return":@{@"late":@YES}})){close(fd);return;}
+        NSDictionary *resync=Read(fd);
+        Check([resync[@"execute"] isEqual:@"guest-sync-delimited"],"Fresh stream resynchronizes");
+        if(!Write(fd,&delimiter,1)||!Send(fd,@{@"return":resync[@"arguments"][@"id"]})) {close(fd);return;}
         NSDictionary *large=Read(fd);
         Check([large[@"execute"] isEqual:@"fixture-large"],"Fresh oversized response control");
-        // The same data AFTER synchronization must still be refused.
-        for(unsigned i=0;i<258;i++) if(!Write(fd,stale+18,sizeof(stale)-18))break;
+        // The same data AFTER synchronization must still be refused (> 32 MiB).
+        for(unsigned i=0;i<8300;i++) if(!Write(fd,stale+18,sizeof(stale)-18))break;
         close(fd);
     });
     VIMQMPConnection *agent=[[VIMQMPConnection alloc] initWithGuestAgentSocketPath:path];
@@ -68,17 +115,29 @@ int main(void) { @autoreleasepool {
         Check(!error,"Discard six MiB of stale output and synchronize");
         [agent execute:@"fixture-status" arguments:@{} completion:^(id result,NSError *failure){
             Check(!failure&&[result[@"working"] isEqual:@YES],"Fresh response after delimiter");
-            [agent execute:@"fixture-large" arguments:@{} completion:^(id ignored,NSError *oversized){
-                Check(oversized&&[oversized.localizedDescription containsString:@"size limit"],"Fresh response limit remains enforced");
-                done=YES;
+            [agent execute:@"fixture-2mb" arguments:@{} completion:^(id bigResult,NSError *bigFailure){
+                Check(!bigFailure&&[bigResult[@"blob"] length]==512*4096,"2 MiB QGA reply accepted under 32 MiB QGA cap");
+                [agent execute:@"fixture-sliding" arguments:@{} completion:^(id dripResult,NSError *dripFailure){
+                    Check(!dripFailure&&[dripResult[@"drip"] isEqual:@"xxxxxx"],"Slow QGA transfer >5s succeeds via 5s sliding deadline");
+                    [agent execute:@"fixture-slow" arguments:@{} completion:^(id late,NSError *timeout){
+                        Check(timeout!=nil&&timeout.code==3,"Silent command times out with transport error code 3");
+                        [agent connectWithCompletion:^(NSError *again){
+                            Check(!again,"Resynchronize on a fresh stream past the late reply");
+                            [agent execute:@"fixture-large" arguments:@{} completion:^(id ignored,NSError *oversized){
+                                Check(oversized&&[oversized.localizedDescription containsString:@"size limit"],"Fresh response limit remains enforced");
+                                done=YES;
+                            }];
+                        }];
+                    }];
+                }];
             }];
         }];
     }];
-    NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:20];
+    NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:40];
     while(!done&&deadline.timeIntervalSinceNow>0)
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
     Check(done,"Finite fixture completion");
     [agent close]; close(listener); unlink(path.fileSystemRepresentation); rmdir(directory);
-    puts("PASS: discard stale QGA stream through delimiter, match fresh reply, no replay, retain fresh response size limit");
+    puts("PASS: QoS/label, 2 MiB under 32 MiB cap, 5s sliding deadline, code-3 timeout hang-up resync, >32 MiB size limit");
     return 0;
 }}

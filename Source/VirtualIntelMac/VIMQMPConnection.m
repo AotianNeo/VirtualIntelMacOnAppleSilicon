@@ -9,6 +9,13 @@ static NSError *VIMQMPError(NSString *message) {
     return [NSError errorWithDomain:@"VirtualIntelMac.Control" code:1
         userInfo:@{NSLocalizedDescriptionKey:message}];
 }
+// Code 3: the stream ended or went silent past its deadline. The peer may
+// still be healthy (a busy guest agent), so callers may reconnect and retry
+// idempotent requests; every other failure keeps code 1.
+static NSError *VIMQMPTransportError(NSString *message) {
+    return [NSError errorWithDomain:@"VirtualIntelMac.Control" code:3
+        userInfo:@{NSLocalizedDescriptionKey:message}];
+}
 @interface VIMQMPConnection ()
 @property NSString *path;
 @property dispatch_queue_t queue;
@@ -23,16 +30,21 @@ static NSError *VIMQMPError(NSString *message) {
 @property double responseDeadline;
 @end
 @implementation VIMQMPConnection
-- (instancetype)initWithSocketPath:(NSString *)path {
+- (instancetype)initWithSocketPath:(NSString *)path guestAgent:(BOOL)guestAgent {
     if ((self=[super init])) {
         _path=[path copy]; _descriptor=-1; _lock=[NSLock new]; _buffer=[NSMutableData data];
-        _queue=dispatch_queue_create("com.aotianneo.chimeravm.control",DISPATCH_QUEUE_SERIAL);
+        _guestAgent=guestAgent;
+        dispatch_queue_attr_t attr=guestAgent?DISPATCH_QUEUE_SERIAL:
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0);
+        _queue=dispatch_queue_create(guestAgent?"com.aotianneo.chimeravm.guest-agent":"com.aotianneo.chimeravm.control",attr);
     }
     return self;
 }
+- (instancetype)initWithSocketPath:(NSString *)path {
+    return [self initWithSocketPath:path guestAgent:NO];
+}
 - (instancetype)initWithGuestAgentSocketPath:(NSString *)path {
-    if((self=[self initWithSocketPath:path]))_guestAgent=YES;
-    return self;
+    return [self initWithSocketPath:path guestAgent:YES];
 }
 - (void)connectWithCompletion:(void (^)(NSError *))completion {
     dispatch_async(self.queue, ^{
@@ -114,18 +126,22 @@ static NSError *VIMQMPError(NSString *message) {
             }
             return object;
         }
-        if(self.buffer.length>=1024*1024) {
+        // guest-exec-status carries up to two base64-encoded captured streams.
+        if(self.buffer.length>=(self.guestAgent?32:1)*1024*1024) {
             if(error)*error=VIMQMPError(VIMLocalized(@"qmpconnection.the-control-response-exceeded-its-size-limit", @"The control response exceeded its size limit."));return nil;
         }
         uint8_t chunk[4096];ssize_t n;
         double left=self.responseDeadline-NSProcessInfo.processInfo.systemUptime;
-        if(left<=0) { if(error)*error=VIMQMPError(VIMLocalized(@"qmpconnection.the-control-response-timed-out", @"The control response timed out."));return nil; }
+        if(left<=0) { if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.the-control-response-timed-out", @"The control response timed out."));return nil; }
         struct timeval timeout={.tv_sec=(time_t)left,.tv_usec=(suseconds_t)((left-(time_t)left)*1000000)};
         if(!timeout.tv_sec&&!timeout.tv_usec)timeout.tv_usec=1;
         setsockopt(self.descriptor,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
         do { n=read(self.descriptor,chunk,sizeof(chunk)); } while(n<0&&errno==EINTR);
-        if(n<=0) { if(error)*error=VIMQMPError(VIMLocalized(@"qmpconnection.the-control-connection-ended-or-timed-out", @"The control connection ended or timed out."));return nil; }
+        if(n<=0) { if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.the-control-connection-ended-or-timed-out", @"The control connection ended or timed out."));return nil; }
         [self.buffer appendBytes:chunk length:n];
+        // The agent deadline bounds silence, not transfer time: a legacy guest
+        // answers over a 115200-baud UART, so a large capture takes minutes.
+        if(self.guestAgent)self.responseDeadline=MAX(self.responseDeadline,NSProcessInfo.processInfo.systemUptime+5);
     }
 }
 - (id)request:(NSString *)command arguments:(NSDictionary *)arguments error:(NSError **)error {
@@ -205,7 +221,12 @@ static NSError *VIMQMPError(NSString *message) {
                 if(stopped||NSProcessInfo.processInfo.systemUptime>=deadline)break;
                 usleep(10000);
             } while(YES);
-            // A timed-out QGA stream must synchronize again before reuse.
+            // A failed QGA exchange must synchronize again on a fresh stream.
+            // Keeping the stream and resynchronizing with a mid-stream 0xFF
+            // left Apple's AppleQEMUGuestAgent (Mojave) unresponsive for good;
+            // it recovers after the port hang-up. A legacy UART agent
+            // sees no hang-up and may still owe the abandoned reply; the
+            // silence-based deadline above lets the next sync drain it.
             if(error&&self.guestAgent)[self discardDescriptor];
         }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(result,error); });

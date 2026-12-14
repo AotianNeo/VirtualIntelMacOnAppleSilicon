@@ -342,6 +342,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property VIMUSBClient *usbClient;
 - (void)ensureUSBClient;
 @property BOOL usbOperationPending;
+@property BOOL pointerDeviceSynced;
 @property BOOL closeAfterShutdown;
 @property int machineLock;
 @property NSStackView *statePanel;
@@ -536,10 +537,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         // SDL device selection is currently next-start only. Keep it in Sound
         // settings, not among controls that imply a live device change.
         NSArray *children=self.machine.windowsGuest?
-            @[@"GuestCPU",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"]:
-            @[@"GuestApps",@"GuestCPU",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
-        for(NSString *child in children)
+            @[@"GuestCPU",@"GuestMouse",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"]:
+            @[@"GuestApps",@"GuestCPU",@"GuestMouse",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
+        for(NSString *child in children) {
+            if([child isEqual:@"GuestMouse"]&&![self supportsRelativeMouse])continue;
             [items addObject:[self toolbar:toolbar itemForItemIdentifier:child willBeInsertedIntoToolbar:NO]];
+        }
         group.subitems=items;
         if(@available(macOS 26.0,*))return group;
         group.view=[[VIMDeviceToolbarControl alloc] initWithItems:items];
@@ -552,6 +555,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [overflow.submenu addItem:entry];
         }
         group.menuFormRepresentation=overflow;return group;
+    }
+    if([identifier isEqual:@"GuestMouse"]) {
+        BOOL relative=self.displayView.relativeMouseMode;
+        NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
+        item.label=relative?VIMLocalized(@"session.relative-mouse", @"Relative Mouse"):VIMLocalized(@"session.tablet-mouse", @"Tablet Mouse");
+        item.toolTip=relative?VIMLocalized(@"session.using-a-relative-mouse-for-games-with-their-own-cursor", @"Using a relative mouse, for games with their own cursor or aim. Click to switch back to the tablet pointer for normal use."):
+            VIMLocalized(@"session.using-the-absolute-tablet-pointer-for-normal-use-click-to", @"Using the absolute tablet pointer, for normal use. Click to switch to a relative mouse for games (⌘⇧M).");
+        item.image=[NSImage imageWithSystemSymbolName:relative?@"computermouse.fill":@"computermouse" accessibilityDescription:item.label];
+        item.target=self;item.action=@selector(toggleRelativeMouse:);return item;
     }
     if([identifier isEqual:@"GuestExpand"]) {
         BOOL expanded=[self deviceToolbarExpanded];
@@ -597,6 +609,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSArray *titles=@[VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.reset", @"Reset…"),fwRestartTitle,VIMLocalized(@"session.force-stop", @"Force Stop…")];
         NSArray *actions=@[NSStringFromSelector(@selector(shutdown:)),NSStringFromSelector(@selector(resetMachine:)),NSStringFromSelector(@selector(bootToUEFIFirmware:)),NSStringFromSelector(@selector(forceStop:))];
         for(NSUInteger i=0;i<titles.count;i++){NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:titles[i] action:NSSelectorFromString(actions[i]) keyEquivalent:@""];item.target=self;if(item.action==@selector(bootToUEFIFirmware:))item.hidden=!self.supportsFirmwareBootMenu;[menu addItem:item];}
+        if([self supportsRelativeMouse]) {
+            [menu addItem:NSMenuItem.separatorItem];
+            NSMenuItem *relativeMouse=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"session.relative-mouse-for-games", @"Relative Mouse (for Games)") action:@selector(toggleRelativeMouse:) keyEquivalent:@"m"];
+            relativeMouse.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagShift;
+            relativeMouse.target=self;relativeMouse.state=self.displayView.relativeMouseMode?NSControlStateValueOn:NSControlStateValueOff;[menu addItem:relativeMouse];
+        }
         menu.delegate=self;controls.menu=menu;return controls;
     }
     NSToolbarItem *gear=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];gear.label=VIMLocalized(@"ui.configure.label", @"Configure");gear.toolTip=VIMLocalized(@"session.configure-this-mac", @"Configure this Mac");
@@ -1116,6 +1134,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.displayView=[[VIMMetalView alloc] initWithFrame:NSZeroRect];self.displayView.translatesAutoresizingMaskIntoConstraints=NO;
     NSString *keyboardLayout=VIMHostKeyboardLayout();
     self.displayView.appleISOKeyboard=[keyboardLayout isEqual:@"iso"];
+    self.displayView.guestHasNaturalScrolling=!self.machine.windowsGuest&&![@[@"tiger",@"leopard",@"snowleopard"] containsObject:self.machine.guest];
+    self.displayView.supportsRelativeMouseMode=[self supportsRelativeMouse];
+    self.pointerDeviceSynced=NO;
     // Apply this to the new view, not the view from the previous launch.
     // VGA draws its cursor into the frame and cannot receive PVG power messages.
     self.displayView.softwareCursor=installerDisplay&&!openGLDirectDisplay;
@@ -1171,6 +1192,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             VIMSession *session=weakSelf;if(!session)return;
             [session refreshSharingToolbarMenu];
             [session publishDebugSessionSnapshot];
+            if(session.vmwareTools.connected&&!session.pointerDeviceSynced) {
+                session.pointerDeviceSynced=YES;
+                [session selectPointerDevice];
+            }
         };
         self.vmwareTools.onFileTransferProgress=^(VIMFileTransferProgress *progress) {
             VIMSession *session=weakSelf;if(!session)return;
@@ -1571,20 +1596,27 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [baseArguments addObjectsFromArray:@[
                 @"-global",@"apic-common.vapic=off",
                 @"-device",@"piix3-usb-uhci,id=uhci",
-                @"-device",@"usb-tablet,id=tablet,bus=uhci.0"]];
+                @"-device",@"usb-tablet,id=tablet,bus=uhci.0",
+                @"-device",@"usb-mouse,id=relative-mouse,bus=uhci.0"]];
         } else if(isWin7||isVista) {
             // Windows Vista / 7 SP1 have no inbox USB 3.0 (xHCI) driver; attach
-            // keyboard & tablet to a USB 2.0 EHCI controller (inbox usbehci.sys)
-            // so absolute cursor tracking works immediately in Setup and Desktop.
+            // ICH9 EHCI + UHCI companion controllers (inbox usbehci.sys / usbuhci.sys)
+            // on multifunction PCI slot 0x1d so all 6 usb.0 ports accept Low, Full,
+            // and High speed devices (keyboard, tablet, relative mouse, USB passthrough).
             [baseArguments addObjectsFromArray:@[
-                @"-device",@"usb-ehci,id=usb",
+                @"-device",@"ich9-usb-ehci1,id=usb,addr=0x1d.7,multifunction=on",
+                @"-device",@"ich9-usb-uhci1,masterbus=usb.0,firstport=0,addr=0x1d.0,multifunction=on",
+                @"-device",@"ich9-usb-uhci2,masterbus=usb.0,firstport=2,addr=0x1d.1,multifunction=on",
+                @"-device",@"ich9-usb-uhci3,masterbus=usb.0,firstport=4,addr=0x1d.2,multifunction=on",
                 @"-device",@"usb-kbd,id=keyboard,bus=usb.0,port=1",
-                @"-device",@"usb-tablet,id=tablet,bus=usb.0,port=2"]];
+                @"-device",@"usb-tablet,id=tablet,bus=usb.0,port=2",
+                @"-device",@"usb-mouse,id=relative-mouse,bus=usb.0,port=3"]];
         } else {
             [baseArguments addObjectsFromArray:@[
                 @"-device",@"qemu-xhci,id=xhci",
                 @"-device",@"usb-kbd,id=keyboard,bus=xhci.0",
-                @"-device",@"usb-tablet,id=tablet,bus=xhci.0"]];
+                @"-device",@"usb-tablet,id=tablet,bus=xhci.0",
+                @"-device",@"usb-mouse,id=relative-mouse,bus=xhci.0"]];
         }
         if(!stdVGA) {
             [baseArguments addObjectsFromArray:@[
@@ -1761,6 +1793,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         @"-chardev",[NSString stringWithFormat:@"socket,id=displaypower,path=%@,server=on,wait=off",
             VIMOptionPath([self.runtimeDirectory stringByAppendingPathComponent:@"displaypower"])],
         @"-device",@"virtserialport,bus=guestserial.0,chardev=displaypower,name=org.vim.display"]];
+    // A true relative mouse beside the absolute tablet, for classic games that
+    // read the tablet's coordinates as huge deltas.
+    if(self.machine.preMetalGuest)[baseArguments addObjectsFromArray:@[@"-device",@"ich9-usb-ehci2,id=usb2",
+        @"-device",@"usb-mouse,id=relative-mouse,bus=usb2.0,port=2"]];
     if([@[@"mojave",@"catalina"] containsObject:self.machine.guest]) {
         // These Recovery images ship Apple16X50Serial but not Apple's QGA.
         // Installed macOS keeps its native VirtIO channel; only the Recovery
@@ -2216,6 +2252,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self.log writeData:[@"[ChimeraVM] Battery passthrough: enabled (ACPI PNP0C0A + ACPI0003)\n" dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
+        session.displayView.inputHandler=nil;
         [session.control drainLifecycleEventsAfterExitWithCompletion:^{
         session.status.stringValue=[NSString stringWithFormat:VIMLocalized(@"ui.stopped-exit-d", @"Stopped (exit %d)"),task.terminationStatus];
         session.displayView.displaySleeping=YES;
@@ -2336,6 +2373,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.automaticTabletTrim=VIMInitialTabletTrim(session.machine.guest,classicInstaller);
         session.tabletTrim=VIMConfiguredTabletTrim(session.machine.editableConfiguration,session.automaticTabletTrim);
         session.displayView.releaseWithControlOption=![session.machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
+        session.displayView.supportsRelativeMouseMode=[session supportsRelativeMouse];
+        if(!failure) {
+            session.displayView.relativeMouseModeObserver=^{[weakSelf selectPointerDevice];[weakSelf installWindowControls:weakSelf.task.running];};
+            [session selectPointerDevice];
+        }
         if(!failure)session.displayView.inputHandler=^(NSArray *events){
             if(weakSelf.firmwareBootTimer) {
                 for(NSDictionary *ev in events) {
@@ -2376,12 +2418,28 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 }
                 if(calibrated)events=calibrated;
             }
-            void (^observer)(CFTimeInterval,NSError *)=weakSelf.displayView.diagnosticInputObserver;
-            CFTimeInterval inputQueued=observer?CACurrentMediaTime():0;
-            [weakSelf.control execute:@"input-send-event" arguments:@{@"events":events} completion:^(id result,NSError *error){
-                if(observer)observer(inputQueued,error);
-                if(error && weakSelf.task.running)weakSelf.status.stringValue=error.localizedDescription;
-            }];
+            NSArray *dispatchEvents=events;
+            void (^sendInput)(void)=^{
+                void (^observer)(CFTimeInterval,NSError *)=weakSelf.displayView.diagnosticInputObserver;
+                CFTimeInterval inputQueued=observer?CACurrentMediaTime():0;
+                [weakSelf.control execute:@"input-send-event" arguments:@{@"events":dispatchEvents} completion:^(id result,NSError *error){
+                    if(observer)observer(inputQueued,error);
+                    if(error && weakSelf.task.running)weakSelf.status.stringValue=error.localizedDescription;
+                }];
+            };
+            // Guest USB PnP can activate usb-mouse after usb-tablet, stealing
+            // button events. Ensure the active pointer matches the current mode
+            // before delivering the first click after boot.
+            if(!weakSelf.pointerDeviceSynced&&[weakSelf supportsRelativeMouse]&&!weakSelf.displayView.relativeMouseMode) {
+                BOOL hasButton=NO;
+                for(NSDictionary *event in dispatchEvents)if([event[@"type"] isEqual:@"btn"]){hasButton=YES;break;}
+                if(hasButton) {
+                    weakSelf.pointerDeviceSynced=YES;
+                    [weakSelf selectPointerDeviceWithCompletion:sendInput];
+                    return;
+                }
+            }
+            sendInput();
         };
         if(!failure) {
             if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])
@@ -4440,6 +4498,10 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     if([@[@"undo:",@"cut:",@"copy:",@"paste:",@"selectAll:"] containsObject:NSStringFromSelector(item.action)])return self.task.running;
     if(item.action==@selector(shutdown:))return self.task.running&&self.shutdownButton.enabled&&!self.preparing&&!self.shutdownRequested;
     if(item.action==@selector(forceStop:))return self.task.running;
+    if(item.action==@selector(toggleRelativeMouse:)) {
+        item.state=self.displayView.relativeMouseMode?NSControlStateValueOn:NSControlStateValueOff;
+        return self.task.running&&[self supportsRelativeMouse];
+    }
     if(item.action==@selector(toggleUSBDevice:))return self.task.running&&self.shutdownButton.enabled;
     if(item.action==@selector(copyGuestIPAddress:))return self.task.running&&self.networkLinkConnected&&[self.guestIPAddresses containsObject:item.representedObject];
     if(item.action==@selector(ejectOpticalMedia:))return !self.mediaChangePending&&[self.class imageRecordForMachine:self.machine slot:[item.representedObject unsignedIntegerValue]]!=nil;
@@ -4895,12 +4957,12 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     [self releaseGuestKeys];NSMutableArray *codes=[NSMutableArray array];for(NSString *key in keys)[codes addObject:@{@"type":@"qcode",@"data":key}];
     [self.control execute:@"send-key" arguments:@{@"keys":codes,@"hold-time":@50} completion:^(id result,NSError *error){if(error)VIMPresentError(error,self.window);}];
 }
-- (void)undo:(id)sender {[self sendShortcut:@[@"meta_l",@"z"]];}
-- (void)cut:(id)sender {[self sendShortcut:@[@"meta_l",@"x"]];}
-- (void)copy:(id)sender {[self sendShortcut:@[@"meta_l",@"c"]];}
-- (void)paste:(id)sender {[self sendShortcut:@[@"meta_l",@"v"]];}
-- (void)selectAll:(id)sender {[self sendShortcut:@[@"meta_l",@"a"]];}
-- (void)sendForceQuitKey:(id)sender {[self sendShortcut:@[@"meta_l",@"alt",@"esc"]];}
+- (void)undo:(id)sender {[self sendShortcut:@[self.machine.windowsGuest?@"ctrl":@"meta_l",@"z"]];}
+- (void)cut:(id)sender {[self sendShortcut:@[self.machine.windowsGuest?@"ctrl":@"meta_l",@"x"]];}
+- (void)copy:(id)sender {[self sendShortcut:@[self.machine.windowsGuest?@"ctrl":@"meta_l",@"c"]];}
+- (void)paste:(id)sender {[self sendShortcut:@[self.machine.windowsGuest?@"ctrl":@"meta_l",@"v"]];}
+- (void)selectAll:(id)sender {[self sendShortcut:@[self.machine.windowsGuest?@"ctrl":@"meta_l",@"a"]];}
+- (void)sendForceQuitKey:(id)sender {[self sendShortcut:self.machine.windowsGuest?@[@"ctrl",@"shift",@"esc"]:@[@"meta_l",@"alt",@"esc"]];}
 - (void)sendMenuShortcut:(NSMenuItem *)sender {[self sendShortcut:sender.representedObject];}
 - (void)resetMachine:(id)sender {
     if(!self.task.running||self.forceResetRequested)return;
@@ -5674,9 +5736,9 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     NSError *error=nil;if(![VIMSession openMachine:self.machine error:&error])VIMPresentError(error,self.window);
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
+    [self.displayView releaseInputCapture];
     if(self.networkStarting){[self cleanUp];return YES;}
     if(!self.task.running)return YES;
-    [self.displayView releasePressedKeys];
     NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.close-this-mac-s-window", @"Close this Mac’s window?");
     VIMSetAppAlertIcon(alert);
     alert.informativeText=VIMLocalized(@"session.keep-it-running-in-the-background-or-shut-down-macos", @"Keep it running in the background, or shut down macOS. Save your work inside this Mac before shutting down. You can return to it from the library.");
@@ -5778,6 +5840,41 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         if(result==NSAlertSecondButtonReturn)stop();
     }];
 }
+- (BOOL)supportsRelativeMouse {
+    return self.machine.windowsGuest||self.machine.preMetalGuest;
+}
+// Movement is routed by event type, but QEMU delivers button presses to
+// whichever pointing device is current (last activated by guest USB PnP).
+// Select the device matching the current mode (preferring USB HID Mouse over
+// PS/2 Mouse on -machine pc in relative mode, and USB HID Tablet in absolute).
+- (void)selectPointerDeviceWithCompletion:(void (^)(void))completion {
+    if(![self supportsRelativeMouse]||!self.task.running){if(completion)completion();return;}
+    BOOL wantAbsolute=!self.displayView.relativeMouseMode;
+    __weak VIMSession *weakSelf=self;
+    [self.control execute:@"query-mice" arguments:@{} completion:^(id result,NSError *error){
+        VIMSession *session=weakSelf;
+        if(!session||error||![result isKindOfClass:NSArray.class]||!session.task.running){if(completion)completion();return;}
+        NSDictionary *chosen=nil;
+        for(NSDictionary *mouse in result) {
+            if([mouse[@"absolute"] boolValue]!=wantAbsolute)continue;
+            if(!wantAbsolute&&[mouse[@"name"] isEqual:@"QEMU HID Mouse"]){chosen=mouse;break;}
+            if(wantAbsolute&&[mouse[@"name"] isEqual:@"QEMU HID Tablet"]){chosen=mouse;break;}
+            if(!chosen)chosen=mouse;
+        }
+        if(!chosen||[chosen[@"current"] boolValue]){if(completion)completion();return;}
+        NSString *command=[NSString stringWithFormat:@"mouse_set %d",[chosen[@"index"] intValue]];
+        [session.control execute:@"human-monitor-command" arguments:@{@"command-line":command} completion:^(id ignored,NSError *unused){
+            if(completion)completion();
+        }];
+    }];
+}
+- (void)selectPointerDevice {
+    [self selectPointerDeviceWithCompletion:nil];
+}
+- (void)toggleRelativeMouse:(id)sender {
+    if(![self supportsRelativeMouse])return;
+    self.displayView.relativeMouseMode=!self.displayView.relativeMouseMode;
+}
 - (void)cleanUp {
     self.previewSetupNotice=NO;
     [self dismissSetupNotice];
@@ -5806,7 +5903,9 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     [self.vmwareTools stop];self.vmwareTools=nil;
     [self removeFileTransferHUD];
     if(self.screenParamsObserver){[NSNotificationCenter.defaultCenter removeObserver:self.screenParamsObserver];self.screenParamsObserver=nil;}
+    self.pointerDeviceSynced=NO;
     self.displayView.inputHandler=nil;
+    self.displayView.relativeMouseModeObserver=nil;
     self.displayView.vsyncTickHandler=nil;
     self.displayView.windowVisibilityChanged=nil;
     self.displayView.mouseFocusChanged=nil;

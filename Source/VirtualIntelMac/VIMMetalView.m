@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <math.h>
+#include <dlfcn.h>
 @import ApplicationServices;
 
 @class VIMMetalView;
@@ -181,6 +182,7 @@ static uint64_t VIMMonotonicTimeNs(void) {
 @property(nonatomic) BOOL dragDropPerformed;
 @property id keyMonitor;
 @property id focusObserver;
+@property id windowCloseObserver;
 @property id becomeKeyObserver;
 @property id appBecomeActiveObserver;
 @property id appResignActiveObserver;
@@ -205,11 +207,19 @@ static uint64_t VIMMonotonicTimeNs(void) {
 @property BOOL vsyncRunning;
 @property NSUInteger vsyncFallbackToken;
 @property CFTimeInterval lastFrameSubmittedAt;
-@property CFMachPortRef eventTap;
-@property CFRunLoopSourceRef eventTapSource;
+@property BOOL pausesSystemShortcuts;
+@property BOOL releaseArmed,releaseSpoiled;
 @property CGFloat wheelRemainderX;
 @property CGFloat wheelRemainderY;
+@property NSImage *guestCursorImage;
+@property NSPoint guestCursorHotspotPoints;
+@property NSImageView *relativeCursorView;
+@property NSPoint relativeCursorPoint;
+@property BOOL cursorDecoupled;
 - (void)routeCapturedKey:(NSEvent *)event;
+- (BOOL)releaseKeysTapped:(NSEvent *)event;
+- (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
+- (void)applyRelativeMouseWarpAndAssociation:(BOOL)relative;
 - (void)cancelPendingSurface;
 - (void)drainPendingSurface;
 - (void)handleVsyncDisplayLinkTickFromCADisplayLink:(BOOL)fromCA;
@@ -247,12 +257,36 @@ typedef struct {
     double cpuCompletionSeconds;
 } VIMPresentationTiming;
 
-static CGEventRef VIMCapturedKey(CGEventTapProxy proxy,CGEventType type,CGEventRef event,void *context) {
-    VIMMetalView *view=(__bridge VIMMetalView *)context;
-    if(type==kCGEventTapDisabledByTimeout||type==kCGEventTapDisabledByUserInput){if(view.inputCaptured)CGEventTapEnable(view.eventTap,true);return event;}
-    if(!view.inputCaptured||!view.window.isKeyWindow||view.window.firstResponder!=view)return event;
-    [view routeCapturedKey:[NSEvent eventWithCGEvent:event]];
-    return NULL;
+// While the guest has the keyboard, pausing the window server's system
+// shortcuts makes Cmd+Space, Cmd+Tab, Shift+Cmd+3 and Opt+Cmd+Esc arrive as
+// ordinary key events, with no permission. VM and remote desktop apps use the
+// same private call. The pause covers the whole login session, so it is held
+// only while input is captured, counted across windows; macOS lifts it if the
+// app quits or crashes. Without the call, ordinary typing still works and
+// system shortcuts stay with the host.
+typedef int32_t (*VIMHotKeyConnection)(void);
+typedef int32_t (*VIMSetHotKeyMode)(int32_t connection,int32_t mode);
+static VIMSetHotKeyMode VIMHotKeyModeSetter(int32_t *connection) {
+    static VIMSetHotKeyMode setter;static int32_t cid;static dispatch_once_t once;
+    dispatch_once(&once,^{
+        void *skyLight=dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",RTLD_LAZY);
+        VIMHotKeyConnection main=skyLight?(VIMHotKeyConnection)dlsym(skyLight,"SLSMainConnectionID"):NULL;
+        VIMSetHotKeyMode set=skyLight?(VIMSetHotKeyMode)dlsym(skyLight,"SLSSetGlobalHotKeyOperatingMode"):NULL;
+        if(!main||!set){   // the older CoreGraphics names
+            main=(VIMHotKeyConnection)dlsym(RTLD_DEFAULT,"CGSMainConnectionID");
+            set=(VIMSetHotKeyMode)dlsym(RTLD_DEFAULT,"CGSSetGlobalHotKeyOperatingMode");
+        }
+        if(main&&set){cid=main();if(cid)setter=set;}
+    });
+    if(connection)*connection=cid;
+    return setter;
+}
+static BOOL VIMSetSystemShortcutsPaused(BOOL paused) {
+    static NSInteger holders;int32_t connection;VIMSetHotKeyMode set=VIMHotKeyModeSetter(&connection);
+    if(!set)return NO;
+    if(paused){if(holders++==0&&set(connection,1)!=0){holders=0;return NO;}}   // 1: all system shortcuts off
+    else if(holders>0&&--holders==0)set(connection,0);                         // 0: back on
+    return YES;
 }
 static NSArray<NSArray *> *VIMModifierGroups(void) {
     static NSArray *groups;static dispatch_once_t once;
@@ -548,6 +582,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.releaseWithControlOption=YES;
+        self.guestHasNaturalScrolling=YES;
         self.diagnosticsDirectory=NSProcessInfo.processInfo.environment[@"VIM_FRAME_DIAGNOSTICS"];
         self.measurePresentation=[NSProcessInfo.processInfo.environment[@"VIM_DISPLAY_TIMING"] isEqualToString:@"1"];
         self.device = MTLCreateSystemDefaultDevice(); self.queue = [self.device newCommandQueue];
@@ -595,19 +630,25 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         [self.layer addSublayer:self.presentationLayer];
         __weak VIMMetalView *weakSelf=self;
         self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *event){
-            VIMMetalView *view=weakSelf;if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}return event;
+            VIMMetalView *view=weakSelf;if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}
+            return [view recaptureOnReleaseTap:event]?nil:event;
         }];
         self.appBecomeActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];[weakSelf refreshNativeCursor];}];
-        self.appResignActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];[weakSelf refreshNativeCursor];}];
+        self.appResignActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:NSApp queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];[weakSelf updateWindowVisibility];}];
         self.menuBeginTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf setHostCursorHidden:NO];}];
         self.menuEndTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
         self.screenParamsObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf handleScreenChanged];}];
     }
     return self;
 }
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    if(newWindow!=self.window)[self releaseInputCapture];
+    [super viewWillMoveToWindow:newWindow];
+}
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     if(self.focusObserver){[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];self.focusObserver=nil;}
+    if(self.windowCloseObserver){[NSNotificationCenter.defaultCenter removeObserver:self.windowCloseObserver];self.windowCloseObserver=nil;}
     if(self.becomeKeyObserver){[NSNotificationCenter.defaultCenter removeObserver:self.becomeKeyObserver];self.becomeKeyObserver=nil;}
     if(self.occlusionObserver){[NSNotificationCenter.defaultCenter removeObserver:self.occlusionObserver];self.occlusionObserver=nil;}
     if(self.miniaturizeObserver){[NSNotificationCenter.defaultCenter removeObserver:self.miniaturizeObserver];self.miniaturizeObserver=nil;}
@@ -618,6 +659,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(self.window) {
         __weak VIMMetalView *weakSelf=self;
         self.focusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];[weakSelf updateWindowVisibility];}];
+        self.windowCloseObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];}];
         self.becomeKeyObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];[weakSelf refreshNativeCursor];}];
         self.occlusionObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
         self.miniaturizeObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidMiniaturizeNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
@@ -870,6 +912,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self updateWindowVisibility];
 }
 - (void)dealloc {
+    if(_cursorDecoupled){CGAssociateMouseAndMouseCursorPosition(true);_cursorDecoupled=NO;}
     atomic_store_explicit(&_vsyncArmedAtomic, NO, memory_order_release);
     atomic_store_explicit(&_promotionActiveAtomic, NO, memory_order_release);
     if(self.vsyncTarget)self.vsyncTarget.view=nil;
@@ -896,6 +939,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(_vsyncRunner){[_vsyncRunner stop];_vsyncRunner=nil;}
     if(self.keyMonitor)[NSEvent removeMonitor:self.keyMonitor];
     if(self.focusObserver)[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];
+    if(self.windowCloseObserver)[NSNotificationCenter.defaultCenter removeObserver:self.windowCloseObserver];
     if(self.becomeKeyObserver)[NSNotificationCenter.defaultCenter removeObserver:self.becomeKeyObserver];
     if(self.appBecomeActiveObserver)[NSNotificationCenter.defaultCenter removeObserver:self.appBecomeActiveObserver];
     if(self.appResignActiveObserver)[NSNotificationCenter.defaultCenter removeObserver:self.appResignActiveObserver];
@@ -906,41 +950,63 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(self.deminiaturizeObserver)[NSNotificationCenter.defaultCenter removeObserver:self.deminiaturizeObserver];
     if(self.screenObserver)[NSNotificationCenter.defaultCenter removeObserver:self.screenObserver];
     if(self.screenParamsObserver)[NSNotificationCenter.defaultCenter removeObserver:self.screenParamsObserver];
-    if(_eventTapSource){CFRunLoopRemoveSource(CFRunLoopGetMain(),_eventTapSource,kCFRunLoopCommonModes);CFRelease(_eventTapSource);}
-    if(_eventTap){CFMachPortInvalidate(_eventTap);CFRelease(_eventTap);}
+    if(_pausesSystemShortcuts)VIMSetSystemShortcutsPaused(NO);
+}
+@synthesize inputHandler=_inputHandler;
+- (void)setInputHandler:(void (^)(NSArray<NSDictionary *> *))inputHandler {
+    if(!inputHandler&&_inputHandler)[self releaseInputCapture];
+    _inputHandler=[inputHandler copy];
+}
+- (BOOL)canCaptureInput {
+    return self.inputHandler&&NSApp.isActive&&self.window.isKeyWindow&&!self.window.attachedSheet;
 }
 - (void)captureInput {
+    if(![self canCaptureInput]||self.window.firstResponder!=self)return;
     self.inputCaptured=YES;
-    if(!self.eventTap) {
-        CGEventMask mask=CGEventMaskBit(kCGEventKeyDown)|CGEventMaskBit(kCGEventKeyUp)|CGEventMaskBit(kCGEventFlagsChanged);
-        self.eventTap=CGEventTapCreate(kCGSessionEventTap,kCGHeadInsertEventTap,kCGEventTapOptionDefault,mask,VIMCapturedKey,(__bridge void *)self);
-        if(self.eventTap){self.eventTapSource=CFMachPortCreateRunLoopSource(NULL,self.eventTap,0);CFRunLoopAddSource(CFRunLoopGetMain(),self.eventTapSource,kCFRunLoopCommonModes);}
-        else {
-            // Stock macOS requires user-approved Accessibility access to route
-            // system-reserved shortcuts such as Cmd-Tab and Cmd-Space. Ask only
-            // once; without it ordinary typing still works, and the tap is
-            // created automatically on a later capture once access is granted.
-            NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
-            if(![defaults boolForKey:@"VIMAccessibilityPrompted"]) {
-                [defaults setBool:YES forKey:@"VIMAccessibilityPrompted"];
-                AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES});
-            }
-        }
-    }
-    if(self.eventTap)CGEventTapEnable(self.eventTap,true);
+    if(!self.pausesSystemShortcuts&&VIMSetSystemShortcutsPaused(YES))self.pausesSystemShortcuts=YES;
     [self refreshNativeCursor];
 }
 - (void)releaseInputCapture {
-    self.inputCaptured=NO;[self releasePressedKeys];
+    self.relativeMouseMode=NO;
+    self.inputCaptured=NO;self.releaseArmed=NO;[self releasePressedKeys];
     self.wheelRemainderX=0;self.wheelRemainderY=0;
-    if(self.eventTap)CGEventTapEnable(self.eventTap,false);
+    if(self.pausesSystemShortcuts){VIMSetSystemShortcutsPaused(NO);self.pausesSystemShortcuts=NO;}
     [self refreshNativeCursor];
 }
-- (void)routeCapturedKey:(NSEvent *)event {
+// The release keys act on a tap: pressed together and let go with no other
+// key in between. So shortcuts that include them, such as Opt+Cmd+Esc and
+// Opt+Cmd+Space, still go to the guest, which sees the modifiers meanwhile.
+// Returns YES when `event` completes a tap.
+- (BOOL)releaseKeysTapped:(NSEvent *)event {
     NSEventModifierFlags release=NSEventModifierFlagOption|(self.releaseWithControlOption?NSEventModifierFlagControl:NSEventModifierFlagCommand);
-    if((event.modifierFlags&release)==release) {
+    NSEventModifierFlags held=event.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagOption|NSEventModifierFlagControl|NSEventModifierFlagShift);
+    if(event.type==NSEventTypeKeyDown&&self.releaseArmed)self.releaseSpoiled=YES;
+    if(event.type!=NSEventTypeFlagsChanged)return NO;
+    if(held==release){if(!self.releaseArmed){self.releaseArmed=YES;self.releaseSpoiled=NO;}return NO;}
+    if(!self.releaseArmed)return NO;
+    if(held&~release)self.releaseSpoiled=YES;
+    if((held&release)==release)return NO;
+    self.releaseArmed=NO;
+    return !self.releaseSpoiled;
+}
+// The release keys toggle: once released, a tap captures again, unless
+// something else in the window (a text field) has keyboard focus.
+- (BOOL)recaptureOnReleaseTap:(NSEvent *)event {
+    NSResponder *focus=self.window.firstResponder;
+    if(self.inputCaptured||![self canCaptureInput]||(focus&&focus!=self&&focus!=self.window))return NO;
+    if(![self releaseKeysTapped:event])return NO;
+    [self.window makeFirstResponder:self];[self captureInput];return self.inputCaptured;
+}
+- (void)routeCapturedKey:(NSEvent *)event {
+    if(self.supportsRelativeMouseMode&&event.type==NSEventTypeKeyDown&&
+       (event.modifierFlags&NSEventModifierFlagDeviceIndependentFlagsMask)==(NSEventModifierFlagCommand|NSEventModifierFlagShift)&&
+       [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"m"]) {
+        self.relativeMouseMode=!self.relativeMouseMode;
+        return;
+    }
+    if([self releaseKeysTapped:event]) {
         [self releaseInputCapture];
-        // Releasing only the tap leaves AppKit's first responder forwarding
+        // Releasing capture alone leaves AppKit's first responder forwarding
         // Command equivalents (and later key-ups) straight back to the guest.
         if(self.window.firstResponder==self)[self.window makeFirstResponder:nil];
         return;
@@ -1025,13 +1091,73 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     _softwareCursor=value;
     [self refreshNativeCursor];
 }
+- (void)applyRelativeMouseWarpAndAssociation:(BOOL)relative {
+    if(relative) {
+        if(self.window) {
+            NSRect onScreen=[self.window convertRectToScreen:[self convertRect:self.bounds toView:nil]];
+            NSScreen *primary=NSScreen.screens.firstObject;
+            if(primary) {
+                CGFloat top=NSMaxY(primary.frame);
+                CGWarpMouseCursorPosition(CGPointMake(NSMidX(onScreen),top-NSMidY(onScreen)));
+            }
+        }
+        CGAssociateMouseAndMouseCursorPosition(false);
+        self.cursorDecoupled=YES;
+    } else if(self.cursorDecoupled) {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        self.cursorDecoupled=NO;
+    }
+}
+- (void)setRelativeMouseMode:(BOOL)value {
+    if(value&&(!self.supportsRelativeMouseMode||![self canCaptureInput]))return;
+    if(_relativeMouseMode==value)return;
+    _relativeMouseMode=value;
+    if(value) {
+        CGRect frame=self.presentationLayer.frame;
+        self.relativeCursorPoint=NSMakePoint(NSMidX(frame),NSMidY(frame));
+        if(self.window){[self.window makeFirstResponder:self];[self captureInput];}
+        if(!self.inputCaptured) {
+            _relativeMouseMode=NO;
+            [self refreshNativeCursor];[self updateRelativeCursorView];
+            return;
+        }
+        [self applyRelativeMouseWarpAndAssociation:YES];
+    } else {
+        [self applyRelativeMouseWarpAndAssociation:NO];
+    }
+    [self refreshNativeCursor];[self updateRelativeCursorView];
+    if(self.relativeMouseModeObserver)self.relativeMouseModeObserver();
+}
+- (void)updateRelativeCursorView {
+    if(!self.relativeMouseMode||!self.guestCursorVisible||!self.guestCursorImage){self.relativeCursorView.hidden=YES;return;}
+    if(!self.relativeCursorView) {
+        self.relativeCursorView=[[NSImageView alloc] initWithFrame:NSZeroRect];
+        self.relativeCursorView.imageScaling=NSImageScaleNone;self.relativeCursorView.editable=NO;
+        [self addSubview:self.relativeCursorView];
+    }
+    self.relativeCursorView.image=self.guestCursorImage;
+    NSSize size=self.guestCursorImage.size;
+    self.relativeCursorView.frame=NSMakeRect(self.relativeCursorPoint.x-self.guestCursorHotspotPoints.x,
+        self.relativeCursorPoint.y-(size.height-self.guestCursorHotspotPoints.y),size.width,size.height);
+    self.relativeCursorView.hidden=NO;
+}
+- (void)setGuestCursorTrackedPosition:(NSPoint)guestPixelPosition {
+    CGSize pixels=self.guestPixelSize.width>0&&self.guestPixelSize.height>0?self.guestPixelSize:self.presentationLayer.drawableSize;
+    CGRect frame=self.presentationLayer.frame;
+    if(pixels.width<=0||pixels.height<=0||frame.size.width<=0||frame.size.height<=0)return;
+    CGFloat normalizedX=MAX(0,MIN(1,guestPixelPosition.x/pixels.width)),
+            normalizedY=MAX(0,MIN(1,guestPixelPosition.y/pixels.height));
+    self.relativeCursorPoint=NSMakePoint(frame.origin.x+normalizedX*frame.size.width,
+        frame.origin.y+(1-normalizedY)*frame.size.height);
+    if(self.relativeMouseMode)[self updateRelativeCursorView];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)setGuestCursorVisible:(BOOL)visible {
     // QEMU also reports visibility while the mouse moves. Reinstalling the
     // identical cursor invalidates AppKit's cursor rectangles and registers
     // its image with WindowServer on every report, even during window drags.
     if(_guestCursorVisible==visible)return;
-    self.cursorVisibilityUpdates++;_guestCursorVisible=visible;[self refreshNativeCursor];
+    self.cursorVisibilityUpdates++;_guestCursorVisible=visible;[self refreshNativeCursor];[self updateRelativeCursorView];
 }
 - (void)setGuestCursorPixels:(NSData *)pixels width:(NSUInteger)width height:(NSUInteger)height hotspot:(NSPoint)hotspot {
     if(!width||!height||width>256||height>256||pixels.length!=width*height*4||!isfinite(hotspot.x)||!isfinite(hotspot.y)||hotspot.x<0||hotspot.y<0||hotspot.x>=width||hotspot.y>=height)return;
@@ -1042,10 +1168,12 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     self.cursorPixelsPerPoint=0;[self updateGuestCursorScale];
 }
 - (void)clearGuestCursor {
-    BOOL hadState=self.guestCursor!=nil||self.cursorPixels!=nil||!self.guestCursorVisible;
+    BOOL hadState=self.guestCursor!=nil||self.cursorPixels!=nil||self.guestCursorImage!=nil||!self.guestCursorVisible;
     self.guestCursor=nil;self.cursorPixels=nil;self.cursorSize=NSZeroSize;
     self.cursorHotspot=NSZeroPoint;self.cursorPixelsPerPoint=0;
+    self.guestCursorImage=nil;self.guestCursorHotspotPoints=NSZeroPoint;
     self.guestCursorVisible=YES;
+    [self updateRelativeCursorView];
     if(hadState)[self refreshNativeCursor];
 }
 - (void)updateGuestCursorScale {
@@ -1063,7 +1191,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         kCGBitmapByteOrder32Little|(CGBitmapInfo)kCGImageAlphaPremultipliedFirst,provider,NULL,NO,kCGRenderingIntentDefault);
     if(cg) {
         NSImage *image=[[NSImage alloc] initWithCGImage:cg size:NSMakeSize(width/scale,height/scale)];
-        self.guestCursor=[[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(hotspot.x/scale,hotspot.y/scale)];
+        NSPoint hotspotPoints=NSMakePoint(hotspot.x/scale,hotspot.y/scale);
+        self.guestCursor=[[NSCursor alloc] initWithImage:image hotSpot:hotspotPoints];
+        self.guestCursorImage=image;self.guestCursorHotspotPoints=hotspotPoints;[self updateRelativeCursorView];
         CGImageRelease(cg);[self refreshNativeCursor];
     }
     CGColorSpaceRelease(color);CGDataProviderRelease(provider);
@@ -1093,12 +1223,15 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     NSCursor *cursor=self.guestCursor?:NSCursor.arrowCursor;
     BOOL hideSoftware=self.softwareCursor&&self.window.isKeyWindow&&
         (self.inputCaptured||self.ownsResponderFocus)&&!self.displaySleeping;
-    if(hideSoftware||(self.inputCaptured&&!self.guestCursorVisible))
+    if(self.relativeMouseMode||hideSoftware||(self.inputCaptured&&!self.guestCursorVisible))
         return [self ensureHiddenCursor];
     return cursor;
 }
 - (NSCursor *)effectiveCursorAtPoint:(NSPoint)point {
-    if(!self.window.isKeyWindow||!NSApp.isActive||self.hiddenOrHasHiddenAncestor||![self pointInsideGuestContent:point])
+    if(!self.window.isKeyWindow||!NSApp.isActive||self.hiddenOrHasHiddenAncestor)
+        return NSCursor.arrowCursor;
+    if(self.relativeMouseMode)return [self ensureHiddenCursor];
+    if(![self pointInsideGuestContent:point])
         return NSCursor.arrowCursor;
     return [self effectiveCursor];
 }
@@ -1117,7 +1250,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         return;
     }
     BOOL active=self.window.isKeyWindow&&NSApp.isActive;
-    if(!active||![self pointInsideGuestContent:point]) {
+    if(!active||(!self.relativeMouseMode&&![self pointInsideGuestContent:point])) {
         [self setHostCursorHidden:NO];
         if(active&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
             if(NSCursor.currentCursor!=NSCursor.arrowCursor)[NSCursor.arrowCursor set];
@@ -1305,6 +1438,17 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self emit:events];
 }
 - (void)mouseMoved:(NSEvent *)event {
+    if(self.relativeMouseMode) {
+        if(!self.window.isKeyWindow)return;
+        [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
+        int dx=(int)MAX(-127,MIN(127,llround(event.deltaX))),dy=(int)MAX(-127,MIN(127,llround(event.deltaY)));
+        if(dx||dy){
+            [self noteGuestInputPulse];
+            [self emit:@[@{@"type":@"rel",@"data":@{@"axis":@"x",@"value":@(dx)}},
+                         @{@"type":@"rel",@"data":@{@"axis":@"y",@"value":@(dy)}}]];
+        }
+        return;
+    }
     if(!self.window.isKeyWindow||event.window!=self.window)return;
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];CGRect frame=self.presentationLayer.frame;
     if(frame.size.width<=0||frame.size.height<=0)return;
@@ -1326,6 +1470,13 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
                  @{@"type":@"abs",@"data":@{@"axis":@"y",@"value":@(y)}}]];
 }
 - (void)button:(NSString *)button event:(NSEvent *)event down:(BOOL)down {
+    if(self.relativeMouseMode) {
+        if(down&&!self.window.isKeyWindow)return;
+        [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];
+        [self noteGuestInputPulseForced:down];
+        [self emit:@[@{@"type":@"btn",@"data":@{@"button":button,@"down":@(down)}}]];
+        return;
+    }
     if(down&&(event.window!=self.window||
        !CGRectContainsPoint(self.presentationLayer.frame,[self convertPoint:event.locationInWindow fromView:nil])))return;
     [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];[self mouseMoved:event];
@@ -1342,7 +1493,10 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (void)rightMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)scrollWheel:(NSEvent *)e {
-    if(e.phase==NSEventPhaseCancelled){self.wheelRemainderX=0;self.wheelRemainderY=0;return;}
+    NSEventPhase momentum=(e.type==NSEventTypeScrollWheel||
+        [e methodForSelector:@selector(momentumPhase)]!=[NSEvent instanceMethodForSelector:@selector(momentumPhase)])?
+        e.momentumPhase:NSEventPhaseNone;
+    if(e.phase==NSEventPhaseCancelled||momentum==NSEventPhaseCancelled){self.wheelRemainderX=0;self.wheelRemainderY=0;return;}
     // Precise scrollingDelta values are points, not wheel detents. AppKit's
     // legacy delta representation supplies its device-normalized wheel scale
     // without assuming a fixed points-per-line setting. Conserve fractions:
@@ -1351,9 +1505,11 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     CGFloat y=e.hasPreciseScrollingDeltas?e.deltaY:e.scrollingDeltaY;
     if(!isfinite(x)||!isfinite(y))return;
     if(e.phase==NSEventPhaseBegan){self.wheelRemainderX=0;self.wheelRemainderY=0;}
-    // Send physical direction exactly once; macOS in the guest applies its
-    // own natural-scrolling preference. Include both axes for diagonal motion.
-    CGFloat direction=e.isDirectionInvertedFromDevice?-1:1;
+    // Lion (10.7)+ applies its own Natural Scrolling preference to USB wheel
+    // events, so un-invert host Natural Scrolling once for Lion+ guests.
+    // Windows and Tiger/Leopard/Snow Leopard have no guest-side Natural
+    // Scrolling, so preserve the host's already-directed scroll delta directly.
+    CGFloat direction=(self.guestHasNaturalScrolling&&e.isDirectionInvertedFromDevice)?-1:1;
     CGFloat totals[2]={self.wheelRemainderX+x*direction,self.wheelRemainderY+y*direction};
     NSMutableArray *events=[NSMutableArray array];
     for(NSUInteger axis=0;axis<2;axis++) {
