@@ -230,11 +230,48 @@ static inline void E(u32 v) { *tr_cc++ = v; }
 // Global to the block being built.
 u64 tr_cc_va(const u32 *p);
 
+// Tier-2 multi-page region & monomorphic IC descriptors shared by translate.c and tier2.c.
+#define T2_MAX_PAGES 3U
+#define T2_MAX_IC_SITES 4U
+#define T2_MAX_STUB_RELOCS 16U
+
+typedef struct {
+    u64 page_va;   // 4KB-aligned guest VA
+    u64 frame_gpa; // 4KB-aligned guest physical frame GPA
+    u16 snap_off;  // byte offset inside page (0..4095)
+    u16 snap_len;  // byte count inside page (1..4096, snap_off + snap_len <= 4096)
+} T2PageSlice;
+
+typedef struct {
+    u64 site_rip;  // guest RIP of OP_CALLI or OP_JMPI inside the Tier-2 region
+    u32 pic_slot;  // OFF_PIC_TABLE slot (>= PIC_FIRST_SLOT), or PIC_SLOT_NONE
+    u8  is_call;   // 1 = OP_CALLI, 0 = OP_JMPI
+    u8  pad[3];
+} T2IcSite;
+
+typedef struct {
+    u8  n_pages;                        // 1..T2_MAX_PAGES
+    u8  ic_cnt;                         // 0..T2_MAX_IC_SITES
+    u16 view;                           // guest address-space view ID (for code-page lookup)
+    T2PageSlice pages[T2_MAX_PAGES];    // pages[0] is always the head_rip page
+    T2IcSite    ic[T2_MAX_IC_SITES];
+} T2RegionPages;
+
+typedef struct {
+    u32 word_off;
+    u8  stub_id;
+    u8  is_bl;
+    u16 pad;
+} T2StubReloc;
+
 // Tier-2 hot-loop optimizer hooks (implemented in tier2.c / translate.c).
 void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p);
 void t2_register_loop(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
                       u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
                       u16 min_off, u16 span_bytes, u32 key, u8 cpl, bool compat, u64 epoch);
+void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
+                         u32 patch_word, u64 entry_rip, u64 head_rip, const T2RegionPages *rp,
+                         u32 key, u8 cpl, bool compat, u64 epoch);
 void t2_on_kill(u32 t1_idx);
 void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new_epoch0, u64 new_epoch1);
 bool t2_enabled(void);
@@ -243,15 +280,29 @@ int t2_max_body_insns(void);
 bool t2_acyclic_enabled(void);
 bool t2_inline_enabled(void);
 bool t2_cold_exit_enabled(void);
+bool t2_multipage_enabled(void);
+bool t2_ic_enabled(void);
+bool t2_aot_direct_enabled(void);
+void t2_note_aot_direct(bool is_multipage);
+void t2_mark_promoted(u32 t1_idx);
 u16 t2_ablation_flags(void);
 void t2_eager_promote_now(u32 t1_idx);
 void tr_t2_set_snapshot(u64 base_va, const u8 *bytes, u32 len);
+void tr_t2_set_snapshot_slices(int cnt, const u64 *base_vas, const u8 *const *ptrs, const u32 *lens);
 void tr_t2_clear_snapshot(void);
+u64  tr_t2_ic_lookup_target(u32 key, u64 site_rip, u32 hint_pic_slot);
+bool tr_t2_lookup_code_frame(u16 view, u8 cpl, bool compat, u64 va, u64 *out_frame_gpa);
 bool tr_t2_publish(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip,
                    u32 key, u8 cpl, bool compat, u32 patch_word, u64 frame0,
                    u16 snap_off, u16 snap_len, const u8 *snap_bytes,
                    const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
                    const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt);
+bool tr_t2_publish_mp(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip, u64 pcm_base_rip,
+                      u32 key, u8 cpl, bool compat, u32 patch_word,
+                      const T2PageSlice *snaps, int snap_cnt, const u8 *const *snap_bytes,
+                      const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
+                      const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
+                      const T2StubReloc *stub_relocs, u32 stub_reloc_cnt);
 u8 tr_insn_reads(const Insn *in);
 void tr_update_zext(const Insn *in);
 bool tr_ad_page_safe_op(u8 op);
@@ -461,7 +512,7 @@ extern _Thread_local bool tr_par_active;
 extern _Thread_local u32 *tr_par_block_start;
 void tr_par_record_stub(u32 word_off, AotStubId id, bool is_bl);
 void tr_par_record_cc_branch(u32 word_off, AotCcBranchKind kind, u32 lit_off);
-void tr_par_record_pic(u32 add_off, u32 meta_slot_off, u32 cold_add_off, u8 ways);
+void tr_par_record_pic(u32 add_off, u32 meta_slot_off, u32 cold_add_off, u8 ways, u64 site_rip);
 
 // Persistent AOT cache relocation capture (inert when tr_aot_active == false).
 extern bool tr_aot_active;
@@ -472,6 +523,10 @@ void tr_aot_record_t2(u64 frame0, u64 head_rip, u8 cpl, bool compat,
                       const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
                       const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
                       const AotCapture *cap);
+void tr_aot_record_t2_mp(const T2RegionPages *rp, u64 head_rip, u64 pcm_base_rip, u8 cpl, bool compat,
+                         const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
+                         const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
+                         const AotCapture *cap);
 
 static inline void tr_emit_movimm_gva(int rd, u64 gva, bool force32) {
     if (__builtin_expect(tr_aot_active && tr_aot_cap.active, 0)) {
@@ -508,10 +563,10 @@ static inline void tr_aot_note_cc_branch(u32 *site, AotCcBranchKind kind, u32 *l
     }
 }
 
-static inline void tr_aot_note_pic(u32 *add_site, u32 *meta_slot_site, u32 *cold_add_site, u8 ways) {
+static inline void tr_aot_note_pic(u32 *add_site, u32 *meta_slot_site, u32 *cold_add_site, u8 ways, u64 site_rip) {
     u32 cold_off = cold_add_site ? (u32)(cold_add_site - (tr_par_active ? tr_par_block_start : tr_aot_block_start)) : 0U;
     if (__builtin_expect(tr_par_active, 0))
-        tr_par_record_pic((u32)(add_site - tr_par_block_start), (u32)(meta_slot_site - tr_par_block_start), cold_off, ways);
+        tr_par_record_pic((u32)(add_site - tr_par_block_start), (u32)(meta_slot_site - tr_par_block_start), cold_off, ways, site_rip);
     if (__builtin_expect(tr_aot_active && tr_aot_cap.active, 0)) {
         u32 meta_off = (u32)(meta_slot_site - tr_aot_block_start);
         u32 aot_cold_off = cold_add_site ? (u32)(cold_add_site - tr_aot_block_start) : 0U;
