@@ -13,7 +13,11 @@ xcrun clang -fobjc-arc -fmodules -Wno-incomplete-implementation \
   "$source_dir/VirtualIntelMac/VIMLibraryViewController.m" \
   "$source_dir/VirtualIntelMac/VIMMachineSettings.m" \
   "$source_dir/VirtualIntelMac/VIMPerformanceMonitorController.m" \
+  "$source_dir/VirtualIntelMac/VIMAOTOptimizerController.m" \
+  "$source_dir/VirtualIntelMac/VIMTier3SuggestionPopover.m" \
+  "$source_dir/VirtualIntelMac/VIMProcessHeatmapView.m" \
   "$source_dir/VirtualIntelMac/VIMGuestDiskScanner.c" \
+  "$source_dir/VirtualIntelMac/VIMNTFSFormatter.c" \
   "$source_dir/VirtualIntelMac/VIMConfigurationTabs.m" \
   "$source_dir/VirtualIntelMac/VIMDiskMaintenance.m" \
   "$source_dir/VirtualIntelMac/VIMSettingsIcon.m" \
