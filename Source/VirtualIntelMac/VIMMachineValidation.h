@@ -3,6 +3,7 @@
 #import "VIMImageSlots.h"
 #import "VIMLocalization.h"
 #import "VIMNetworkDefaults.h"
+#import "VIMWindowsPreferences.h"
 
 static BOOL ValidSettingBoolean(id value) {
     return [value isKindOfClass:NSNumber.class] && ([value doubleValue] == 0 || [value doubleValue] == 1);
@@ -134,10 +135,6 @@ static NSDictionary *Tier3Aliases(void) {
              @"tier3HotProcessPromptsEnabled": @"Tier3HotProcessPromptsEnabled"};
 }
 
-static NSDictionary *WindowsSettingPairs(void) {
-    return @{@"ClipboardSyncEnabled": @"ClipboardEnabled", @"AutoFitEnabled": @"DynamicResolutionEnabled"};
-}
-
 static NSArray *ForwardingKeys(void) {
     return @[@"SSHEnabled", @"SSHPort", @"FileSharingEnabled", @"FileSharingPort"];
 }
@@ -146,10 +143,7 @@ static NSArray *ForwardingKeys(void) {
 static inline NSString *SettingGroup(NSString *key, NSString *guest) {
     if ([ForwardingKeys() containsObject:key]) return @"Forwarding";
     if ([key isEqual:@"SharedFoldersEnabled"]) return @"SharedFolders";
-    if (VIMIsWindowsGuest(guest)) {
-        NSDictionary *pairs = WindowsSettingPairs();
-        for (NSString *primary in pairs) if ([key isEqual:pairs[primary]]) return primary;
-    }
+    if (VIMIsWindowsGuest(guest)) key = VIMWindowsPreferenceKey(key);
     return Tier3Aliases()[key] ?: key;
 }
 

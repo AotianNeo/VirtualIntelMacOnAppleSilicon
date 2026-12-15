@@ -1773,10 +1773,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(!windowsSurfaceService) { [self cleanUp];return NO; }
         self.vmwareTools=[[VIMVMwareToolsController alloc] initWithSocketDirectory:self.runtimeDirectory error:error];
         if(!self.vmwareTools) { [self cleanUp];return NO; }
-        NSMutableDictionary *toolsCfg=[self.machine.editableConfiguration mutableCopy]?:[NSMutableDictionary dictionary];
-        if(!toolsCfg[@"AutoFitEnabled"]&&toolsCfg[@"DynamicResolutionEnabled"])
-            toolsCfg[@"AutoFitEnabled"]=toolsCfg[@"DynamicResolutionEnabled"];
-        [self.vmwareTools loadConfiguration:toolsCfg];
+        [self.vmwareTools loadConfiguration:self.machine.editableConfiguration];
         [self.vmwareTools setHostRefreshHz:[self.displayView currentHostRefreshHz]];
         self.vmwareTools.onGuestInfoChanged=^(NSDictionary<NSString *,NSString *> *info) {
             (void)info;
@@ -1787,7 +1784,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         };
         self.vmwareTools.onStateChanged=^{
             VIMSession *session=weakSelf;if(!session)return;
-            [session refreshSharingToolbarMenu];
             [session publishDebugSessionSnapshot];
             [session.performanceMonitor noteSessionStateChanged];
             if(session.vmwareTools.connected&&!session.pointerDeviceSynced) {
@@ -3698,9 +3694,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     if([command[@"Action"] isEqual:@"clipboard"]) {
         NSNumber *enabled=command[@"Enabled"];NSError *error=nil;
-        if(enabled&&![self.machine saveSettings:@{@"ClipboardEnabled":enabled} error:&error]){finish(@{@"Error":error.localizedDescription});return;}
-        if(enabled)[self updateClipboardForBoot:self.usernameBoot];
-        finish(@{@"Enabled":@(!self.machine.editableConfiguration[@"ClipboardEnabled"]||[self.machine.editableConfiguration[@"ClipboardEnabled"] isEqual:@YES]),@"Connected":@(self.clipboard.isConnected),@"ExchangeAllowed":@(self.clipboard.exchangeAllowed&&self.clipboard.exchangeAllowed()),@"ApplicationActive":@(NSApp.active),@"WindowKey":@(self.window.keyWindow),@"DisplaySleeping":@(self.displayView.displaySleeping),@"Provisioning":@(self.clipboardPending),@"Failure":self.clipboardFailure?:@"",@"Transport":self.clipboard.diagnosticState?:@{}});return;
+        if(enabled&&![VIMSession saveSharingEdit:VIMSharingPreferenceEdit(@"ClipboardEnabled",enabled)
+                                     forMachine:self.machine error:&error]) {
+            finish(@{@"Error":error.localizedDescription});return;
+        }
+        NSDictionary *values=self.machine.editableConfiguration;
+        BOOL effective=self.machine.windowsGuest?VIMWindowsPreferenceEnabled(values,@"ClipboardSyncEnabled")
+                                                :[values[@"ClipboardEnabled"]?:@YES boolValue];
+        finish(@{@"Enabled":@(effective),@"Connected":@(self.clipboard.isConnected),@"ExchangeAllowed":@(self.clipboard.exchangeAllowed&&self.clipboard.exchangeAllowed()),@"ApplicationActive":@(NSApp.active),@"WindowKey":@(self.window.keyWindow),@"DisplaySleeping":@(self.displayView.displaySleeping),@"Provisioning":@(self.clipboardPending),@"Failure":self.clipboardFailure?:@"",@"Transport":self.clipboard.diagnosticState?:@{}});return;
     }
     if([command[@"Action"] isEqual:@"stage-probe"]) {
         NSURL *input=[NSURL fileURLWithPath:[self.diagnosticDirectory stringByAppendingPathComponent:@"Transfer.bin"]];
@@ -5333,11 +5334,11 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
 }
 - (void)populateSharedFoldersMenu:(NSMenu *)menu {
     NSDictionary *cfg=self.machine.editableConfiguration;
-    BOOL sfEnabled=self.vmwareTools?self.vmwareTools.sharedFoldersEnabled:(cfg[@"SharedFoldersEnabled"]?[cfg[@"SharedFoldersEnabled"] boolValue]:YES);
+    BOOL sfEnabled=VIMWindowsPreferenceEnabled(cfg,@"SharedFoldersEnabled");
     NSMenuItem *toggle=[self addDeviceItem:VIMLocalized(@"session.enable-shared-folders", @"Enable Shared Folders (\\\\vmware-host)") action:@selector(toggleSharedFolders:) toMenu:menu];
     toggle.state=sfEnabled?NSControlStateValueOn:NSControlStateValueOff;
     [menu addItem:NSMenuItem.separatorItem];
-    NSArray<NSDictionary<NSString *,id> *> *folders=self.vmwareTools?self.vmwareTools.sharedFolders:(cfg[@"SharedFolders"]?:@[]);
+    NSArray<NSDictionary<NSString *,id> *> *folders=cfg[@"SharedFolders"]?:@[];
     if(folders.count==0) {
         [self addDeviceItem:VIMLocalized(@"session.no-shared-folders", @"No Shared Folders Added") action:nil toMenu:menu].enabled=NO;
     } else {
@@ -5363,10 +5364,10 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     [menu addItem:NSMenuItem.separatorItem];
     [self addDeviceItem:VIMLocalized(@"session.add-shared-folder", @"Add Shared Folder…") action:@selector(addSharedFolder:) toMenu:menu];
     [menu addItem:NSMenuItem.separatorItem];
-    BOOL cpEnabled=self.vmwareTools?self.vmwareTools.clipboardSyncEnabled:((cfg[@"ClipboardSyncEnabled"]?:cfg[@"ClipboardEnabled"])?[(cfg[@"ClipboardSyncEnabled"]?:cfg[@"ClipboardEnabled"]) boolValue]:YES);
+    BOOL cpEnabled=VIMWindowsPreferenceEnabled(cfg,@"ClipboardSyncEnabled");
     NSMenuItem *cp=[self addDeviceItem:VIMLocalized(@"session.clipboard-sync", @"Clipboard Sync") action:@selector(toggleVMwareClipboardSync:) toMenu:menu];
     cp.state=cpEnabled?NSControlStateValueOn:NSControlStateValueOff;
-    BOOL afEnabled=self.vmwareTools?self.vmwareTools.autoFitEnabled:(cfg[@"AutoFitEnabled"]?[cfg[@"AutoFitEnabled"] boolValue]:self.dynamicResolutionEnabled);
+    BOOL afEnabled=VIMWindowsPreferenceEnabled(cfg,@"AutoFitEnabled");
     NSMenuItem *af=[self addDeviceItem:VIMLocalized(@"session.auto-fit-resolution", @"Auto-Fit Resolution") action:@selector(toggleAutoFitResolution:) toMenu:menu];
     af.state=afEnabled?NSControlStateValueOn:NSControlStateValueOff;
     [menu addItem:NSMenuItem.separatorItem];
@@ -5380,27 +5381,77 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
                 [self populateDeviceMenu:((NSMenuToolbarItem *)item).menu];
     }
 }
-- (void)saveVMwareToolsSettingsDictionary:(NSDictionary *)extra {
-    NSMutableDictionary *settings=[NSMutableDictionary dictionary];
-    if(self.vmwareTools) {
-        [settings addEntriesFromDictionary:self.vmwareTools.configurationDictionary];
+// The controller contains only available shares. The persisted action identifies
+// the one entry to apply, even when the two lists have different indexes.
+- (BOOL)applySharedFolderEdit:(VIMSettingsResult *)result error:(NSError **)error {
+    VIMVMwareToolsController *tools=self.vmwareTools;
+    if(!tools)return YES;
+    NSDictionary *previous=result.previousFolder,*folder=result.replacementFolder;
+    NSError *underlying=nil;
+    if(!previous) {
+        if([tools addSharedFolderNamed:folder[@"Name"] path:folder[@"Path"] readOnly:[folder[@"ReadOnly"] boolValue]
+                         enableSharing:[result.changes[@"SharedFoldersEnabled"] boolValue] error:&underlying])return YES;
+    } else {
+        NSData *nameKey=VIMShareNameKey(previous[@"Name"]);
+        NSDictionary *live=nil;
+        for(NSDictionary *entry in tools.sharedFolders) {
+            if([VIMShareNameKey(entry[@"Name"]) isEqual:nameKey]){live=entry;break;}
+        }
+        if(!live)return YES; // Already absent, e.g. an offline volume.
+        if(VIMSharedFolderMatchesPath(previous,live[@"Path"])) {
+            BOOL applied=folder?[tools setReadOnly:[folder[@"ReadOnly"] boolValue] forSharedFolderNamed:live[@"Name"]]
+                               :[tools removeSharedFolderNamed:live[@"Name"]];
+            if(applied)return YES;
+        }
     }
-    if(extra)[settings addEntriesFromDictionary:extra];
-    NSError *error=nil;
-    if(settings.count&&![self.machine saveSettings:settings error:&error]) {
-        VIMPresentError(error,self.window);
+    if(error) {
+        NSMutableDictionary *info=[@{@"Setting":@"SharedFolders",NSLocalizedDescriptionKey:
+            VIMLocalized(@"session.shared-folder-live-failed", @"The shared folder change was saved, but the running virtual machine could not apply it. Access may be unchanged. Shut down and restart the virtual machine before relying on the new settings.")} mutableCopy];
+        if(underlying)info[NSUnderlyingErrorKey]=underlying;
+        *error=[NSError errorWithDomain:@"VirtualIntelMac.Session" code:1 userInfo:info];
     }
-    [self refreshSharingToolbarMenu];
+    return NO;
 }
-- (void)saveSharedFolderEdit:(VIMCollectionEdit)edit {
++ (BOOL)saveSharingEdit:(VIMSettingsEdit)edit forMachine:(VIMMachine *)machine error:(NSError **)error {
+    VIMSettingsResult *result=[machine saveEditWithResult:edit];
+    if(error)*error=result.error;
+    if(result.state==VIMSettingsUnchanged)return YES;
+    if(result.state!=VIMSettingsQueued&&result.state!=VIMSettingsPublished)return NO;
+
+    VIMSession *session=sessions[SessionKey(machine)];
+    NSDictionary *changes=result.changes;
+    if(!machine.windowsGuest) {
+        if(changes[@"ClipboardEnabled"])[session updateClipboardForBoot:session.usernameBoot];
+    } else if(session) {
+        BOOL applied=YES;
+        if(changes[@"SharedFolders"]) {
+            applied=[session applySharedFolderEdit:result error:error];
+        } else if(changes[@"SharedFoldersEnabled"]) {
+            session.vmwareTools.sharedFoldersEnabled=[changes[@"SharedFoldersEnabled"] boolValue];
+        } else if(changes[@"ClipboardSyncEnabled"]) {
+            session.vmwareTools.clipboardSyncEnabled=[changes[@"ClipboardSyncEnabled"] boolValue];
+        } else if(changes[@"AutoFitEnabled"]) {
+            BOOL enabled=[changes[@"AutoFitEnabled"] boolValue];
+            session.vmwareTools.autoFitEnabled=enabled;
+            if(enabled) {
+                session.lastRequestedSize=NSZeroSize;
+                [session scheduleResize];
+            } else {
+                [session.resizeTimer invalidate];
+                session.resizeTimer=nil;
+            }
+        }
+        [session refreshSharingToolbarMenu];
+        if(!applied)return NO;
+    }
+    return !result.error;
+}
+- (void)commitSharingEdit:(VIMSettingsEdit)edit {
     NSError *error=nil;
-    if(![self.machine saveCollectionEdit:edit error:&error])VIMPresentError(error,self.window);
-    [self refreshSharingToolbarMenu];
+    if(![VIMSession saveSharingEdit:edit forMachine:self.machine error:&error])VIMPresentError(error,self.window);
 }
 - (void)toggleSharedFolders:(id)sender {
-    BOOL next=self.vmwareTools?!self.vmwareTools.sharedFoldersEnabled:![self.machine.editableConfiguration[@"SharedFoldersEnabled"]?:@YES boolValue];
-    if(self.vmwareTools)self.vmwareTools.sharedFoldersEnabled=next;
-    [self saveVMwareToolsSettingsDictionary:@{@"SharedFoldersEnabled":@(next)}];
+    [self commitSharingEdit:VIMSharingPreferenceEdit(@"SharedFoldersEnabled",nil)];
 }
 - (void)revealSharedFolder:(NSMenuItem *)sender {
     NSString *path=sender.representedObject;
@@ -5409,66 +5460,26 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
 }
 - (void)toggleSharedFolderReadOnly:(NSMenuItem *)sender {
     NSDictionary *folder=sender.representedObject;
-    if(![folder isKindOfClass:NSDictionary.class])return;
-    NSString *name=folder[@"Name"];
-    BOOL next=![folder[@"ReadOnly"] boolValue];
-    if(![name isKindOfClass:NSString.class]||!name.length)return;
-    if(self.vmwareTools) {
-        [self.vmwareTools setReadOnly:next forSharedFolderNamed:name];
-        [self saveVMwareToolsSettingsDictionary:nil];
-    } else [self saveSharedFolderEdit:VIMChangeSharedFolder(folder,@(next))];
+    if([folder isKindOfClass:NSDictionary.class])
+        [self commitSharingEdit:VIMChangeSharedFolder(folder,@(![folder[@"ReadOnly"] boolValue]))];
 }
 - (void)removeSharedFolder:(NSMenuItem *)sender {
     NSDictionary *folder=sender.representedObject;
-    if(![folder isKindOfClass:NSDictionary.class])return;
-    NSString *name=folder[@"Name"];
-    if(![name isKindOfClass:NSString.class]||!name.length)return;
-    if(self.vmwareTools) {
-        [self.vmwareTools removeSharedFolderNamed:name];
-        [self saveVMwareToolsSettingsDictionary:nil];
-    } else [self saveSharedFolderEdit:VIMChangeSharedFolder(folder,nil)];
+    if([folder isKindOfClass:NSDictionary.class])[self commitSharingEdit:VIMChangeSharedFolder(folder,nil)];
 }
 - (void)addSharedFolder:(id)sender {
     NSOpenPanel *panel=[NSOpenPanel openPanel];
     panel.canChooseDirectories=YES;panel.canChooseFiles=NO;panel.allowsMultipleSelection=NO;
     panel.prompt=VIMLocalized(@"session.add-folder", @"Add Folder");
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
-        if(response!=NSModalResponseOK||!panel.URL)return;
-        if(!self.vmwareTools) {
-            [self saveSharedFolderEdit:VIMAddSharedFolder(panel.URL)];
-            return;
-        }
-        NSString *path=panel.URL.path;
-        NSString *baseName=panel.URL.lastPathComponent.length?panel.URL.lastPathComponent:@"SharedFolder";
-        baseName=[[baseName componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:\0"]] componentsJoinedByString:@"-"];
-        if(!baseName.length||[baseName isEqual:@"."]||[baseName isEqual:@".."])baseName=@"SharedFolder";
-        NSArray *existing=self.vmwareTools.sharedFolders;
-        NSMutableSet *names=[NSMutableSet set];
-        for(NSDictionary *d in existing)if(d[@"Name"])[names addObject:d[@"Name"]];
-        NSString *name=baseName;
-        for(NSUInteger idx=2;[names containsObject:name];idx++)
-            name=[NSString stringWithFormat:@"%@-%lu",baseName,(unsigned long)idx];
-        NSError *err=nil;
-        if(![self.vmwareTools addSharedFolderNamed:name path:path readOnly:NO error:&err]) {
-            VIMPresentError(err,self.window);return;
-        }
-        self.vmwareTools.sharedFoldersEnabled=YES;
-        [self saveVMwareToolsSettingsDictionary:nil];
+        if(response==NSModalResponseOK&&panel.URL)[self commitSharingEdit:VIMAddSharedFolder(panel.URL)];
     }];
 }
 - (void)toggleVMwareClipboardSync:(id)sender {
-    NSDictionary *cfg=self.machine.editableConfiguration;
-    BOOL cur=self.vmwareTools?self.vmwareTools.clipboardSyncEnabled:((cfg[@"ClipboardSyncEnabled"]?:cfg[@"ClipboardEnabled"])?[(cfg[@"ClipboardSyncEnabled"]?:cfg[@"ClipboardEnabled"]) boolValue]:YES);
-    BOOL next=!cur;
-    if(self.vmwareTools)self.vmwareTools.clipboardSyncEnabled=next;
-    [self saveVMwareToolsSettingsDictionary:@{@"ClipboardSyncEnabled":@(next),@"ClipboardEnabled":@(next)}];
+    [self commitSharingEdit:VIMSharingPreferenceEdit(@"ClipboardSyncEnabled",nil)];
 }
 - (void)toggleAutoFitResolution:(id)sender {
-    BOOL cur=self.vmwareTools?self.vmwareTools.autoFitEnabled:self.dynamicResolutionEnabled;
-    BOOL next=!cur;
-    if(self.vmwareTools)self.vmwareTools.autoFitEnabled=next;
-    [self saveVMwareToolsSettingsDictionary:@{@"AutoFitEnabled":@(next),@"DynamicResolutionEnabled":@(next)}];
-    if(next){self.lastRequestedSize=NSZeroSize;[self scheduleResize];}
+    if(self.machine.windowsGuest)[self commitSharingEdit:VIMSharingPreferenceEdit(@"AutoFitEnabled",nil)];
 }
 - (void)showOpticalSettings:(id)sender {[VIMMachineSettings showForMachine:self.machine section:@"Hardware" category:@"CD/DVD" window:self.window];}
 - (void)copyGuestIPAddress:(NSMenuItem *)sender {
@@ -5745,19 +5756,11 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     [VIMSession windowsDisplayPreferencesChangedForMachine:self.machine];
 }
 - (void)toggleWindowsAutoFit:(id)sender {
-    if(!self.machine.windowsGuest)return;
-    BOOL next=!self.dynamicResolutionEnabled;
-    NSError *error=nil;
-    if(![self.machine saveSettings:@{@"AutoFitEnabled":@(next),@"DynamicResolutionEnabled":@(next)} error:&error]) {
-        VIMPresentError(error,self.window);return;
-    }
-    [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
+    [self toggleAutoFitResolution:sender];
 }
 - (NSString *)machineIdentifier {return SessionKey(self.machine);}
 - (BOOL)dynamicResolutionEnabled {
-    NSDictionary *c=self.machine.editableConfiguration;
-    NSNumber *v=c[@"AutoFitEnabled"]?:c[@"DynamicResolutionEnabled"];
-    return v?v.boolValue:YES;
+    return VIMWindowsPreferenceEnabled(self.machine.editableConfiguration,@"AutoFitEnabled");
 }
 - (NSString *)displayRefreshRate {
     NSString *v=self.machine.editableConfiguration[@"DisplayRefreshRate"];
@@ -5783,11 +5786,6 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     VIMSession *session=sessions[SessionKey(machine)];
     [session syncWindowsRefreshRate];
 }
-+ (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine {
-    VIMSession *session=sessions[SessionKey(machine)];
-    if(session.vmwareTools)session.vmwareTools.autoFitEnabled=session.dynamicResolutionEnabled;
-    if(session.dynamicResolutionEnabled){session.lastRequestedSize=NSZeroSize;[session scheduleResize];}
-}
 + (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
     if(session&&session.machine.windowsGuest) {
@@ -5804,16 +5802,6 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
             [session syncWindowsDisplayScalingExplicit:YES forPixelSize:pixels factor:factor];
         }
     }
-}
-+ (void)vmwareToolsPreferencesChangedForMachine:(VIMMachine *)machine {
-    VIMSession *session=sessions[SessionKey(machine)];
-    if(!session||!session.vmwareTools)return;
-    NSMutableDictionary *cfg=[machine.editableConfiguration mutableCopy]?:[NSMutableDictionary dictionary];
-    if(!cfg[@"AutoFitEnabled"]&&cfg[@"DynamicResolutionEnabled"])
-        cfg[@"AutoFitEnabled"]=cfg[@"DynamicResolutionEnabled"];
-    [session.vmwareTools loadConfiguration:cfg];
-    [session refreshSharingToolbarMenu];
-    if(session.dynamicResolutionEnabled){session.lastRequestedSize=NSZeroSize;[session scheduleResize];}
 }
 + (nullable VIMVMwareToolsController *)runningVMwareToolsForMachine:(VIMMachine *)machine {
     return sessions[SessionKey(machine)].vmwareTools;
@@ -5920,10 +5908,6 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     }];
 }
 - (void)showNetworkSettings:(id)sender {[VIMMachineSettings showForMachine:self.machine section:@"Hardware" category:@"Network" window:self.window];}
-+ (void)clipboardPreferencesChangedForMachine:(VIMMachine *)machine {
-    VIMSession *session=sessions[SessionKey(machine)];
-    [session updateClipboardForBoot:session.usernameBoot];
-}
 - (void)updateClipboardForBoot:(NSString *)boot {
     [self updateBridgeForBoot:boot displayPowerOnly:YES];
     [self updateBridgeForBoot:boot displayPowerOnly:NO];
@@ -7424,10 +7408,10 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         VIMSession *session=weakSelf;
         if(!session.task.running)return;
         if(session.machine.windowsGuest) {
+            if(timer!=session.resizeTimer||!session.dynamicResolutionEnabled)return;
             CGFloat factor=session.windowsEffectiveBackingScale;
             NSSize pixels=[session windowsRequestedPixelSizeForFactor:factor];
-            BOOL sizeChanged=!NSEqualSizes(pixels,session.lastRequestedSize);
-            if(session.dynamicResolutionEnabled&&sizeChanged) {
+            if(!NSEqualSizes(pixels,session.lastRequestedSize)) {
                 session.lastRequestedSize=pixels;
                 [session.displayConnection requestWidth:pixels.width height:pixels.height density:0];
                 [session.vmwareTools requestGuestResolution:pixels];

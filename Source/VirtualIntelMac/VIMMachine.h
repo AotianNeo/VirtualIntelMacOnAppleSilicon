@@ -4,7 +4,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// Delivered on the main thread after a durable edit and outside both locks.
 /// The object is the writer. Match Identifier across models, then use Keys
 /// (NSSet) and Changes (NSDictionary) to refresh only the affected controls.
+/// PublishedKeys includes older queued edits published in the same batch.
 FOUNDATION_EXPORT NSNotificationName const VIMMachineSettingsChanged;
+
+/// Build a single edit under Configuration.lock. Only the base is trusted.
+/// Read the relevant pending keys first, preserving the original guest identity.
+/// Return an empty dictionary for a no-op. Never call UI or guest code here.
+typedef NSDictionary * _Nullable (^VIMSettingsEdit)(NSDictionary *base, NSDictionary *pending, NSError **error);
 
 typedef NS_ENUM(NSUInteger, VIMSettingsState) {
     VIMSettingsRejected,
@@ -19,6 +25,10 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 @property(nonatomic, readonly, copy) NSDictionary *changes;
 /// NSNull denotes an absent key, distinct from a stored false or empty value.
 @property(nonatomic, readonly, copy) NSDictionary *previousValues;
+/// Only populated for single-folder actions. An add has no previous folder,
+/// and a removal has no replacement.
+@property(nonatomic, readonly, nullable, copy) NSDictionary *previousFolder;
+@property(nonatomic, readonly, nullable, copy) NSDictionary *replacementFolder;
 @property(nonatomic, readonly) VIMSettingsState state;
 @property(nonatomic, readonly, nullable) NSError *error;
 @end
@@ -112,6 +122,7 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
     name:(NSString *)name cores:(NSUInteger)cores memoryMiB:(NSUInteger)memory error:(NSError **)error;
 - (BOOL)rename:(NSString *)name error:(NSError **)error;
 - (VIMSettingsResult *)saveSettingsWithResult:(NSDictionary *)settings;
+- (VIMSettingsResult *)saveEditWithResult:(VIMSettingsEdit)edit;
 - (BOOL)saveSettings:(NSDictionary *)settings error:(NSError **)error;
 /// Pre-first-boot, non-secret policy only; credentials stay private on the host.
 - (BOOL)saveAutomaticSetup:(NSDictionary *)profile error:(NSError **)error;

@@ -289,7 +289,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([self.window.firstResponder isKindOfClass:NSTextView.class])return;
     if([self.section isEqual:@"Sharing"]&&self.hardwareIndex==0&&self.machine.windowsGuest&&
        [keys containsObject:@"SharedFolders"]){[self render];return;}
-    if([self showsNetworkDetails]&&([keys containsObject:@"NetworkMode"]||
+    if([self showsNetworkDetails]&&![VIMSession isRunningMachine:self.machine]&&([keys containsObject:@"NetworkMode"]||
        [keys containsObject:@"NetworkConnected"])){[self render];return;}
     if(![self.section isEqual:@"Hardware"])return;
     // Only rebuild panes whose layout or available choices depend on the edit.
@@ -362,16 +362,19 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [field.widthAnchor constraintEqualToConstant:[key isEqual:@"GuestUsername"]?240:90].active=YES;
     self.fields[key]=field;return field;
 }
+- (BOOL)toggleValue:(NSString *)key configuration:(NSDictionary *)values {
+    if(self.machine.windowsGuest&&VIMIsSharingPreference(key,YES))
+        return VIMWindowsPreferenceEnabled(values,key);
+    if(values[key])return [values[key] boolValue];
+    if([key isEqual:@"RetinaEnabled"]||[key isEqual:@"AutoDisplayScalingEnabled"])
+        return self.machine.windowsGuest&&VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
+    return [@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"AutoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled"] containsObject:key];
+}
 - (NSButton *)toggle:(NSString *)key title:(NSString *)title {
     NSButton *button=[NSButton checkboxWithTitle:title target:self action:@selector(saveToggle:)];
-    button.identifier=key;id value=(self.renderValues?:self.machine.editableConfiguration)[key];
-    if(!value&&[key isEqual:@"ClipboardSyncEnabled"])value=(self.renderValues?:self.machine.editableConfiguration)[@"ClipboardEnabled"];
-    if(!value&&[key isEqual:@"AutoFitEnabled"])value=(self.renderValues?:self.machine.editableConfiguration)[@"DynamicResolutionEnabled"];
-    BOOL winLiveHiDPI=self.machine.windowsGuest&&VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
-    BOOL defaultOn=([key isEqual:@"RetinaEnabled"]||[key isEqual:@"AutoDisplayScalingEnabled"])
-        ?winLiveHiDPI
-        :[@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled"] containsObject:key];
-    button.state=value?[value boolValue]:(defaultOn?NSControlStateValueOn:NSControlStateValueOff);
+    button.identifier=key;
+    button.state=[self toggleValue:key configuration:self.renderValues?:self.machine.editableConfiguration]
+        ?NSControlStateValueOn:NSControlStateValueOff;
     self.fields[key]=button;return button;
 }
 - (NSButton *)button:(NSString *)title action:(SEL)action {
@@ -1380,31 +1383,23 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     else {self.feedback.stringValue=@"";if(port)dispatch_async(dispatch_get_main_queue(),^{[self render];});}
 }
 - (void)saveToggle:(NSButton *)sender {
-    BOOL defaultOn=[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled"] containsObject:sender.identifier];
-    BOOL prior=self.machine.editableConfiguration[sender.identifier]?[self.machine.editableConfiguration[sender.identifier] boolValue]:defaultOn;
-    BOOL val=(sender.state==NSControlStateValueOn);
-    NSMutableDictionary *settings=[NSMutableDictionary dictionaryWithObject:@(val) forKey:sender.identifier];
-    if([sender.identifier isEqual:@"ClipboardSyncEnabled"]||[sender.identifier isEqual:@"ClipboardEnabled"]) {
-        settings[@"ClipboardSyncEnabled"]=@(val);
-        settings[@"ClipboardEnabled"]=@(val);
+    NSString *key=sender.identifier;
+    BOOL val=sender.state==NSControlStateValueOn;
+    if(VIMIsSharingPreference(key,self.machine.windowsGuest)) {
+        NSError *error=nil;
+        if(![VIMSession saveSharingEdit:VIMSharingPreferenceEdit(key,@(val)) forMachine:self.machine error:&error]) {
+            sender.state=[self toggleValue:key configuration:self.machine.editableConfiguration];
+            VIMPresentError(error,self.window);
+        }
+        return;
     }
-    if([sender.identifier isEqual:@"AutoFitEnabled"]||[sender.identifier isEqual:@"DynamicResolutionEnabled"]) {
-        settings[@"AutoFitEnabled"]=@(val);
-        settings[@"DynamicResolutionEnabled"]=@(val);
-    }
+    BOOL prior=[self toggleValue:key configuration:self.machine.editableConfiguration];
+    NSMutableDictionary *settings=[NSMutableDictionary dictionaryWithObject:@(val) forKey:key];
     if(self.machine.windowsGuest&&[sender.identifier isEqual:@"RetinaEnabled"]) {
         settings[@"DisplayMode"]=val?@"retina":@"scaled";
     }
     if(![self includeMissingForwardPort:settings]){sender.state=prior;return;}
     NSError *error=nil;if(![self.machine saveSettings:settings error:&error]){sender.state=prior;self.feedback.stringValue=error.localizedDescription;return;}
-    if([sender.identifier isEqual:@"ClipboardEnabled"]||[sender.identifier isEqual:@"ClipboardSyncEnabled"]) {
-        [VIMSession clipboardPreferencesChangedForMachine:self.machine];
-        [VIMSession vmwareToolsPreferencesChangedForMachine:self.machine];
-    }
-    if([sender.identifier isEqual:@"SharedFoldersEnabled"])
-        [VIMSession vmwareToolsPreferencesChangedForMachine:self.machine];
-    if([sender.identifier isEqual:@"AutoFitEnabled"]||[sender.identifier isEqual:@"DynamicResolutionEnabled"])
-        [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
     if(self.machine.windowsGuest&&([sender.identifier isEqual:@"RetinaEnabled"]||[sender.identifier isEqual:@"AutoDisplayScalingEnabled"]))
         [VIMSession windowsDisplayPreferencesChangedForMachine:self.machine];
     if([sender.identifier isEqual:@"AutoTier3AOTOnIdleAC"])
@@ -1420,9 +1415,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)commitSharedFolderEdit:(VIMCollectionEdit)edit {
     NSError *error=nil;
-    if([self.machine saveCollectionEdit:edit error:&error]) {
-        [VIMSession vmwareToolsPreferencesChangedForMachine:self.machine];
-    } else {VIMPresentError(error,self.window);[self render];}
+    if(![VIMSession saveSharingEdit:edit forMachine:self.machine error:&error]) {
+        [self render];
+        VIMPresentError(error,self.window);
+    }
 }
 - (void)addWindowsSharedFolder:(id)sender {
     NSOpenPanel *panel=[NSOpenPanel openPanel];

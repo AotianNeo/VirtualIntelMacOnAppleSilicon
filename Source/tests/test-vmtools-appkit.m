@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 #import "../VirtualIntelMac/VIMHGFSServer.h"
 #import "../VirtualIntelMac/VIMVMwareToolsController.h"
 #import "../Shared/vim-vmport-wire.h"
@@ -325,6 +326,96 @@ static void appendNameV1(NSMutableData *buf, const char *cpName, size_t cpLen)
     [buf appendBytes:&nul length:1];
 }
 
+static uint32_t openWritableFile(int fd, const char *name, size_t length)
+{
+    NSMutableData *body = [NSMutableData dataWithLength:9];
+    uint8_t *p = body.mutableBytes;
+    wr32(p, 2);         /* READ_WRITE */
+    wr32(p + 4, 4);     /* CREATE_EMPTY */
+    p[8] = 6;
+    appendNameV1(body, name, length);
+    uint32_t status;
+    NSData *reply = hgfsV1Call(fd, T_HGFS_OPEN_V1, body, &status);
+    CHECK(status == 0 && reply.length == 4);
+    return rd32(reply.bytes);
+}
+
+static uint32_t writeByte(int fd, uint32_t handle)
+{
+    uint8_t body[18] = { 0 };
+    wr32(body, handle);
+    wr32(body + 13, 1);
+    body[17] = 'x';
+    uint32_t status;
+    hgfsV1Call(fd, T_HGFS_WRITE_V1, [NSData dataWithBytes:body length:sizeof(body)], &status);
+    return status;
+}
+
+static void testLivePreferences(VIMVMwareToolsController *ctrl, int fd, NSString *baseDir)
+{
+    NSString *directory = [baseDir stringByAppendingPathComponent:@"second"];
+    CHECK([NSFileManager.defaultManager createDirectoryAtPath:directory
+                                withIntermediateDirectories:NO attributes:nil error:nil]);
+    ctrl.sharedFoldersEnabled = NO;
+    CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 0"]);
+
+    // Collision with an existing live name must neither replace it nor enable sharing.
+    NSArray *original = ctrl.sharedFolders;
+    NSError *error = nil;
+    CHECK(![ctrl addSharedFolderNamed:@"sHAREDrw" path:directory readOnly:YES
+                        enableSharing:YES error:&error]);
+    CHECK(error && !ctrl.sharedFoldersEnabled && [ctrl.sharedFolders isEqual:original]);
+    CHECK(tcloPoll(fd, 2, 0, nil).length == 0);
+    CHECK([ctrl addSharedFolderNamed:@"Second" path:directory readOnly:NO
+                       enableSharing:YES error:nil]);
+    CHECK(ctrl.sharedFoldersEnabled);
+    CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
+    CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+    const char fileA[] = "SharedRW\0first.txt", fileB[] = "Second\0other.txt";
+    uint32_t a = openWritableFile(fd, fileA, sizeof(fileA) - 1);
+    uint32_t b = openWritableFile(fd, fileB, sizeof(fileB) - 1);
+    CHECK(writeByte(fd, a) == 0 && writeByte(fd, b) == 0);
+    ctrl.clipboardSyncEnabled = NO;
+    CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option copypaste 0"]);
+    ctrl.clipboardSyncEnabled = YES;
+    CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option copypaste 1"]);
+    CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+    CHECK(writeByte(fd, a) == 0);
+
+    // Disable before the next poll and after an in-flight topology request.
+    // Neither a queued size nor a rejected command may provoke a late resize.
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
+    ctrl.autoFitEnabled = NO;
+    ctrl.autoFitEnabled = YES;
+    CHECK(tcloPoll(fd, 1, 0, nil).length == 0);
+    [ctrl requestGuestResolution:CGSizeMake(1440, 900)];
+    CHECK([tcloPollStr(fd, 1, 0, nil) isEqualToString:@"DisplayTopology_Set 1 , 0 0 1440 900"]);
+    ctrl.autoFitEnabled = NO;
+    CHECK(tcloPollStr(fd, 1, 0, @"ERROR Unknown").length == 0);
+    ctrl.autoFitEnabled = YES;
+    CHECK(tcloPoll(fd, 1, 0, nil).length == 0);
+    CHECK(tcloPoll(fd, 2, 0, nil).length == 0);
+    CHECK(writeByte(fd, a) == 0 && writeByte(fd, b) == 0);
+
+    CHECK([ctrl setReadOnly:YES forSharedFolderNamed:@"Second"]);
+    CHECK(tcloPoll(fd, 2, 0, nil).length == 0);
+    CHECK(writeByte(fd, b) == 2); /* HGFS_STATUS_INVALID_HANDLE */
+    CHECK(writeByte(fd, a) == 0);
+    CHECK([ctrl removeSharedFolderNamed:@"Second"]);
+    CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
+    CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+    CHECK(writeByte(fd, a) == 0);
+    ctrl.sharedFoldersEnabled = NO;
+    CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 0"]);
+    ctrl.sharedFoldersEnabled = YES;
+    CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
+    CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+    CHECK(writeByte(fd, a) == 2); /* Global disable retires all file handles. */
+    printf("PASS: live preferences, guest options, resize cancellation and HGFS handle lifetime\n");
+}
+
 static NSData *transportMakePacket(const char *prefix, size_t prefixLen,
                                    uint32_t msgType, uint32_t cmd, uint32_t sessionID,
                                    uint32_t p1, uint32_t p2, uint32_t p3,
@@ -449,7 +540,18 @@ int main(int argc, const char *argv[])
     (void)argv;
     @autoreleasepool {
         [NSApplication sharedApplication];
-        NSString *savedPasteboardText = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        // Redirect the controller as well as the test, even on early CHECK failures.
+        NSPasteboard *clipboard = [NSPasteboard pasteboardWithUniqueName];
+        CHECK(clipboard != nil);
+        Method method = class_getClassMethod(NSPasteboard.class, @selector(generalPasteboard));
+        IMP replacement = imp_implementationWithBlock(^NSPasteboard *(id receiver) { return clipboard; });
+        IMP original = method_setImplementation(method, replacement);
+        atexit_b(^{
+            method_setImplementation(method, original);
+            imp_removeBlock(replacement);
+            [clipboard releaseGlobally];
+        });
+        CHECK(NSPasteboard.generalPasteboard == clipboard);
 
         char tmpBase[] = "/tmp/vim-vmtools-test.XXXXXX";
         CHECK(mkdtemp(tmpBase) != NULL);
@@ -478,10 +580,14 @@ int main(int argc, const char *argv[])
             stateChanges++;
         };
 
+        [ctrl loadConfiguration:@{@"DynamicResolutionEnabled": @NO, @"ClipboardEnabled": @NO}];
+        CHECK(!ctrl.autoFitEnabled && !ctrl.clipboardSyncEnabled && ctrl.sharedFoldersEnabled);
         [ctrl loadConfiguration:@{
             @"SharedFoldersEnabled": @YES,
-            @"ClipboardEnabled": @YES,
+            @"ClipboardSyncEnabled": @YES,
+            @"ClipboardEnabled": @NO,
             @"AutoFitEnabled": @YES,
+            @"DynamicResolutionEnabled": @NO,
             @"SharedFolders": @[
                 @{@"Name": @"SharedRW", @"Path": rwDir, @"ReadOnly": @NO},
                 @{@"Name": @"SharedRO", @"Path": roDir, @"ReadOnly": @YES},
@@ -820,16 +926,8 @@ int main(int argc, const char *argv[])
         /* Legacy HGFS V1 Open/Write/Read/Close/Delete sanity check */
         {
             const char v1CP[] = "SharedRW\0legacy_v1.txt";
-            NSMutableData *ob = [NSMutableData dataWithLength:9];
-            uint8_t *p = ob.mutableBytes;
-            wr32(p + 0, 2); /* READ_WRITE */
-            wr32(p + 4, 4); /* CREATE_EMPTY */
-            p[8] = 6;
-            appendNameV1(ob, v1CP, sizeof(v1CP) - 1);
+            uint32_t fh = openWritableFile(fd, v1CP, sizeof(v1CP) - 1);
             uint32_t st = 999;
-            NSData *orep = hgfsV1Call(fd, T_HGFS_OPEN_V1, ob, &st);
-            CHECK(st == 0 && orep.length == 4);
-            uint32_t fh = rd32(orep.bytes);
 
             NSMutableData *wb = [NSMutableData dataWithLength:17 + 3];
             wr32((uint8_t *)wb.mutableBytes + 0, fh);
@@ -915,9 +1013,11 @@ int main(int argc, const char *argv[])
         recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
         CHECK(g_state_sync_count > priorSyncs && g_last_nudge_w == 1912 && g_last_nudge_h == 1080);
         CHECK([tcloPollStr(fd, 1, 0, nil) isEqualToString:@"DisplayTopology_Set 1 , 0 0 1912 1080"]);
+        ctrl.autoFitEnabled = NO; /* The independent Hz restore must still complete. */
         CHECK([tcloPollStr(fd, 1, 0, @"OK ") isEqualToString:@"DisplayTopology_Set 1 , 0 0 1920 1080"]);
         CHECK(tcloPollStr(fd, 1, 0, @"OK ").length == 0);
         CHECK(g_last_nudge_w == 0 && g_last_nudge_h == 0);
+        ctrl.autoFitEnabled = YES;
 
         /* 5. CopyPaste V4 Bidirectional Text Round-Trip */
         CHECK([tcloPollStr(fd, 2, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqualToString:@"reset"]);
@@ -936,12 +1036,7 @@ int main(int argc, const char *argv[])
         CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
         CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
 
-        /* Verify mapRootHgfsShare tracks SharedFoldersEnabled and share count live */
-        ctrl.sharedFoldersEnabled = NO;
-        CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 0"]);
-        ctrl.sharedFoldersEnabled = YES;
-        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
-        CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+        testLivePreferences(ctrl, fd, baseDir);
         {
             NSDictionary *savedCfg = ctrl.configurationDictionary;
             [ctrl loadConfiguration:@{ @"SharedFoldersEnabled": @YES, @"SharedFolders": @[] }];
@@ -2107,15 +2202,25 @@ int main(int argc, const char *argv[])
         CHECK(ctrl.sharedFolders.count == 2);
         CHECK(stateChanges > 0);
 
+        // A fresh peer gets the current options, including edits with no peer.
+        close(fd);
+        pumpMainLoopUntil(^BOOL { return !ctrl.isConnected; }, 2.0);
+        ctrl.clipboardSyncEnabled = NO;
+        ctrl.sharedFoldersEnabled = NO;
+        ctrl.autoFitEnabled = NO;
+        fd = connectUnixSocket(ctrl.socketPath);
+        recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
+        CHECK(!ctrl.autoFitEnabled && !ctrl.sharedFoldersEnabled && !ctrl.clipboardSyncEnabled);
+        CHECK([tcloPollStr(fd, 2, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqualToString:@"reset"]);
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ATR toolbox-dnd") isEqualToString:@"Capabilities_Register"]);
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option copypaste 0"]);
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option mapRootHgfsShare 0"]);
+        CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+        printf("PASS: disconnected preference retention and reconnect handshake\n");
+
         close(fd);
         [ctrl stop];
-        if (savedPasteboardText) {
-            [NSPasteboard.generalPasteboard clearContents];
-            [NSPasteboard.generalPasteboard setString:savedPasteboardText
-                                              forType:NSPasteboardTypeString];
-        } else {
-            [NSPasteboard.generalPasteboard clearContents];
-        }
         [fm removeItemAtPath:baseDir error:nil];
 
         printf("ALL PASS: VIMHGFSServer + VIMVMwareToolsController Unix-socket integration verified!\n");

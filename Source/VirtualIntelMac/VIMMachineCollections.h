@@ -2,15 +2,23 @@
 #import "VIMMachine.h"
 #import "VIMImageSlots.h"
 #import "VIMLocalization.h"
+#import "VIMWindowsPreferences.h"
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
 // These builders run synchronously under Configuration.lock. Capture the
 // selection shown to the user, never a list to write back from the UI.
-typedef NSDictionary * _Nullable (^VIMCollectionEdit)(NSDictionary *current, NSError **error);
+typedef VIMSettingsEdit VIMCollectionEdit;
 @interface VIMMachine (CollectionUpdates)
 - (BOOL)saveCollectionEdit:(VIMCollectionEdit)edit error:(NSError **)error;
 @end
+
+// Menus invert the current preference. Checkboxes and diagnostics request
+// an explicit value. Never coerce a malformed diagnostic input to a Boolean.
+FOUNDATION_EXPORT VIMSettingsEdit VIMSharingPreferenceEdit(NSString *key, NSNumber * _Nullable requested);
 
 static inline NSDictionary * _Nullable VIMCollectionConflict(NSString *key, NSError **error) {
     if (error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1 userInfo:@{
@@ -28,6 +36,15 @@ static inline NSData *VIMShareNameKey(NSString *name) {
     return data;
 }
 
+// HGFS records realpath(3) while the package must retain the selected path.
+// Resolve only a matching live target, after releasing the package lock.
+static inline BOOL VIMSharedFolderMatchesPath(NSDictionary *folder, NSString *livePath) {
+    NSString *path = folder[@"Path"];
+    if ([path isEqual:livePath]) return YES;
+    char resolved[PATH_MAX];
+    return realpath(path.fileSystemRepresentation, resolved) && !strcmp(resolved, livePath.fileSystemRepresentation);
+}
+
 static inline id VIMEntryIdentity(NSString *key, NSString *name) {
     if ([key isEqual:@"SharedFolders"]) return VIMShareNameKey(name);
     return [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
@@ -38,8 +55,8 @@ static inline id VIMEntryIdentity(NSString *key, NSString *name) {
 static inline VIMCollectionEdit VIMNamedItemEdit(NSString *key, NSArray *defaults,
                                                 NSDictionary * _Nullable expected,
                                                 NSDictionary * _Nullable patch) {
-    return ^NSDictionary *(NSDictionary *current, NSError **error) {
-        NSArray *entries = current[key] ?: defaults;
+    return ^NSDictionary *(NSDictionary *base, NSDictionary *pending, NSError **error) {
+        NSArray *entries = pending[key] ?: base[key] ?: defaults;
         if ((expected && ![expected isKindOfClass:NSDictionary.class]) ||
             (patch && ![patch isKindOfClass:NSDictionary.class])) return VIMCollectionConflict(key, error);
         NSString *name = (expected ?: patch)[@"Name"];
@@ -60,6 +77,8 @@ static inline VIMCollectionEdit VIMNamedItemEdit(NSString *key, NSArray *default
         else if (match == NSNotFound) return VIMCollectionConflict(key, error);
         else if (!patch) [updated removeObjectAtIndex:match];
         else {
+            if ([key isEqual:@"SharedFolders"] &&
+                [patch[@"ReadOnly"] isEqual:entries[match][@"ReadOnly"] ?: @NO]) return @{};
             NSMutableDictionary *entry = [entries[match] mutableCopy];
             [entry addEntriesFromDictionary:patch];
             updated[match] = entry;
@@ -74,7 +93,7 @@ static inline VIMCollectionEdit VIMAddSharedFolder(NSURL *directory) {
     NSFileManager *fm = NSFileManager.defaultManager;
     if (!directory.isFileURL || ![fm fileExistsAtPath:directory.path isDirectory:&isDirectory] ||
         !isDirectory || ![fm isReadableFileAtPath:directory.path]) {
-        return ^NSDictionary *(NSDictionary *current, NSError **error) {
+        return ^NSDictionary *(NSDictionary *base, NSDictionary *pending, NSError **error) {
             if (error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1 userInfo:@{
                 @"Setting":@"SharedFolders", NSLocalizedDescriptionKey:
                     VIMLocalized(@"vimmachine.folder-unavailable", @"The selected folder is unavailable. Choose an accessible folder.")}];
@@ -84,8 +103,8 @@ static inline VIMCollectionEdit VIMAddSharedFolder(NSURL *directory) {
     NSString *name = [[directory.lastPathComponent componentsSeparatedByCharactersInSet:
         [NSCharacterSet characterSetWithCharactersInString:@"/\\:\0"]] componentsJoinedByString:@"-"];
     if (!name.length || [name isEqual:@"."] || [name isEqual:@".."]) name = @"SharedFolder";
-    return ^NSDictionary *(NSDictionary *current, NSError **error) {
-        NSArray *entries = current[@"SharedFolders"] ?: @[];
+    return ^NSDictionary *(NSDictionary *base, NSDictionary *pending, NSError **error) {
+        NSArray *entries = pending[@"SharedFolders"] ?: base[@"SharedFolders"] ?: @[];
         if (![entries isKindOfClass:NSArray.class]) return VIMCollectionConflict(@"SharedFolders", error);
         NSMutableSet *used = [NSMutableSet set];
         for (NSDictionary *entry in entries) {
@@ -98,7 +117,7 @@ static inline VIMCollectionEdit VIMAddSharedFolder(NSURL *directory) {
             unique = [NSString stringWithFormat:@"%@-%lu", name, (unsigned long)suffix];
         NSDictionary *entry = @{@"Name":unique, @"Path":directory.path, @"ReadOnly":@NO};
         NSArray *updated = [entries arrayByAddingObject:entry];
-        if (current[@"SharedFoldersEnabled"] && ![current[@"SharedFoldersEnabled"] isEqual:@YES])
+        if (![pending[@"SharedFoldersEnabled"] ?: base[@"SharedFoldersEnabled"] ?: @YES isEqual:@YES])
             return @{@"SharedFolders":updated, @"SharedFoldersEnabled":@YES};
         return @{@"SharedFolders":updated};
     };
@@ -114,8 +133,8 @@ static inline VIMCollectionEdit VIMPriorityEdit(NSArray *defaults, NSDictionary 
 }
 
 static inline VIMCollectionEdit VIMRestorePriorityDefaults(NSArray *defaults, NSArray *expected) {
-    return ^NSDictionary *(NSDictionary *current, NSError **error) {
-        NSArray *entries = current[@"PriorityExecutables"] ?: defaults;
+    return ^NSDictionary *(NSDictionary *base, NSDictionary *pending, NSError **error) {
+        NSArray *entries = pending[@"PriorityExecutables"] ?: base[@"PriorityExecutables"] ?: defaults;
         if (![entries isEqual:expected]) return VIMCollectionConflict(@"PriorityExecutables", error);
         return @{@"PriorityExecutables":defaults};
     };
@@ -123,6 +142,11 @@ static inline VIMCollectionEdit VIMRestorePriorityDefaults(NSArray *defaults, NS
 
 // Pending values can be malformed. Avoid subscripting or trimming a broken
 // array in the slot helpers. The resulting changes still pass field validation.
+static inline NSDictionary *VIMCurrentImages(NSDictionary *base, NSDictionary *pending) {
+    return @{@"OpticalMedia":pending[@"OpticalMedia"] ?: base[@"OpticalMedia"] ?: @"",
+             @"AdditionalMedia":pending[@"AdditionalMedia"] ?: base[@"AdditionalMedia"] ?: @[]};
+}
+
 static inline BOOL VIMImageSlotReadable(NSDictionary *current, NSUInteger slot) {
     if (!slot) return !current[@"OpticalMedia"] || [current[@"OpticalMedia"] isKindOfClass:NSString.class];
     NSArray *more = current[@"AdditionalMedia"] ?: @[];
@@ -132,7 +156,8 @@ static inline BOOL VIMImageSlotReadable(NSDictionary *current, NSUInteger slot) 
 }
 
 static inline VIMCollectionEdit VIMImageSlotEdit(NSUInteger slot, NSString *expected, NSString *path) {
-    return ^NSDictionary *(NSDictionary *current, NSError **error) {
+    return ^NSDictionary *(NSDictionary *base, NSDictionary *pending, NSError **error) {
+        NSDictionary *current = VIMCurrentImages(base, pending);
         if (!VIMImageSlotReadable(current, slot) || ![VIMImageSlotPath(current, slot) isEqual:expected])
             return VIMCollectionConflict(slot ? @"AdditionalMedia" : @"OpticalMedia", error);
         return VIMImageSlotSettings(current, slot, path);
@@ -140,7 +165,8 @@ static inline VIMCollectionEdit VIMImageSlotEdit(NSUInteger slot, NSString *expe
 }
 
 static inline VIMCollectionEdit VIMForgetImages(NSDictionary<NSNumber *, NSString *> *removed) {
-    return ^NSDictionary *(NSDictionary *current, NSError **error) {
+    return ^NSDictionary *(NSDictionary *base, NSDictionary *pending, NSError **error) {
+        NSDictionary *current = VIMCurrentImages(base, pending);
         for (NSNumber *index in removed)
             if (!VIMImageSlotReadable(current, index.unsignedIntegerValue))
                 return VIMCollectionConflict(index.unsignedIntegerValue ? @"AdditionalMedia" : @"OpticalMedia", error);

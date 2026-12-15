@@ -1,7 +1,42 @@
 #import "VIMMachineCollections.h"
 #import "windows-sharing-fixture.h"
 
+static void CheckSharingPreferenceEdits(void) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+        legacyOnly:NO locked:YES];
+    VIMMachine *machine = fixture.machine;
+    NSURL *pending = [machine.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+    __block NSDictionary *last;
+    id observer = [NSNotificationCenter.defaultCenter addObserverForName:VIMMachineSettingsChanged
+        object:machine queue:nil usingBlock:^(NSNotification *note) { last = note.userInfo; }];
+    @try {
+        NSDictionary *legacy = @{@"Settings":@{@"ClipboardEnabled":@NO, @"Guest":@"mojave"}};
+        NSCAssert([legacy writeToURL:pending atomically:YES], @"Seed an invalid guest override and a legacy clipboard edit");
+        VIMSettingsResult *edit = [machine saveEditWithResult:VIMSharingPreferenceEdit(@"ClipboardEnabled",nil)];
+        NSCAssert((edit.state == VIMSettingsQueued && [edit.changes isEqual:@{@"ClipboardEnabled":@YES,
+                   @"ClipboardSyncEnabled":@YES}] && [fixture.snapshot[@"Pending"][@"Settings"][@"Guest"] isEqual:@"mojave"] &&
+                   ![last[@"PublishedKeys"] count]), @"Toggle the queued name while retaining the trusted guest");
+        last = nil;
+        edit = [machine saveEditWithResult:VIMSharingPreferenceEdit(@"ClipboardSyncEnabled",@YES)];
+        NSCAssert(edit.state == VIMSettingsUnchanged && !last, @"An unchanged pair does not notify");
+
+        [fixture unlock];
+        NSDictionary *malformed = @{@"Settings":@{@"CPUCount":@7, @"ClipboardSyncEnabled":@YES, @"ClipboardEnabled":@[]}};
+        NSCAssert([malformed writeToURL:pending atomically:YES], @"Seed an invalid pair blocking publication");
+        edit = [machine saveEditWithResult:VIMSharingPreferenceEdit(@"ClipboardEnabled",@YES)];
+        NSCAssert(edit.state == VIMSettingsPublished && !edit.error && [machine.configuration[@"CPUCount"] isEqual:@7] &&
+                  [last[@"Keys"] count] == 2 && ![last[@"Keys"] containsObject:@"CPUCount"] &&
+                  [last[@"PublishedKeys"] containsObject:@"CPUCount"],
+                  @"Correct invalid pairs even if the displayed fallback matches. Distinguish publication from the action");
+    } @finally {
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        [fixture tearDown];
+    }
+    puts("PASS: effective Windows edits, trusted identity, corrective pairing and publication notifications");
+}
+
 static void TestMachineCollections(NSURL *root) {
+    CheckSharingPreferenceEdits();
     WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
         legacyOnly:NO locked:YES];
     @try {

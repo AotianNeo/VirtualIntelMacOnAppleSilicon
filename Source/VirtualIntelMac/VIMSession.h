@@ -1,5 +1,5 @@
 #import <Cocoa/Cocoa.h>
-@class VIMMachine;
+#import "VIMMachine.h"
 @class VIMPerformanceMonitorController;
 @class VIMVMwareToolsController;
 NS_ASSUME_NONNULL_BEGIN
@@ -76,9 +76,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSString *displayScalingFilter;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
-+ (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine;
-+ (void)vmwareToolsPreferencesChangedForMachine:(VIMMachine *)machine;
+/// Persist one preference or folder edit, then apply only its live effect.
++ (BOOL)saveSharingEdit:(VIMSettingsEdit)edit forMachine:(VIMMachine *)machine error:(NSError **)error;
 + (nullable VIMVMwareToolsController *)runningVMwareToolsForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
 /// Opens/focuses the window without starting an emulator or acquiring the disk.
@@ -140,7 +140,6 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)changeNetworkMode:(NSString *)mode connected:(BOOL)connected machine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^)(NSError *_Nullable))completion;
 + (void)setNetworkConnected:(BOOL)connected machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (void)enableGuestRemoteLogin:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
-+ (void)clipboardPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)openGuestPreferences:(NSString *)pane machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (void)openHostConnection:(NSURL *)URL inMachine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (NSString *)statusForMachine:(VIMMachine *)machine;

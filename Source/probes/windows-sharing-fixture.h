@@ -12,6 +12,8 @@
 @property(nonatomic, readonly) VIMMachine *machine;
 @property(nonatomic, readonly) NSDictionary *snapshot;
 - (instancetype)initWithMachineClass:(Class)machineClass legacyOnly:(BOOL)legacy locked:(BOOL)locked;
+- (instancetype)initWithMachineClass:(Class)machineClass legacyOnly:(BOOL)legacy locked:(BOOL)locked
+                           configure:(void (^)(NSMutableDictionary *))configure;
 - (void)unlock;
 - (void)tearDown;
 @end
@@ -20,6 +22,10 @@
     int _sessionFD;
 }
 - (instancetype)initWithMachineClass:(Class)machineClass legacyOnly:(BOOL)legacy locked:(BOOL)locked {
+    return [self initWithMachineClass:machineClass legacyOnly:legacy locked:locked configure:nil];
+}
+- (instancetype)initWithMachineClass:(Class)machineClass legacyOnly:(BOOL)legacy locked:(BOOL)locked
+                           configure:(void (^)(NSMutableDictionary *))configure {
     if (!(self = [super init])) return nil;
     _sessionFD = -1;
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -52,6 +58,7 @@
         config[@"AutoFitEnabled"] = config[@"DynamicResolutionEnabled"];
         config[@"ClipboardSyncEnabled"] = config[@"ClipboardEnabled"];
     }
+    if (configure) configure(config);
     NSCAssert([config writeToURL:[package URLByAppendingPathComponent:@"Machine.plist"] atomically:YES],
               @"Write Windows 7 configuration");
     _machine = [machineClass loadURL:package error:&error];

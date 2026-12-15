@@ -120,6 +120,13 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
                     readOnly:(BOOL)readOnly
                        error:(NSError **)error;
 
+/** Register a share and optionally enable HGFS on success, refreshing the guest mapping once. */
+- (BOOL)addSharedFolderNamed:(NSString *)name
+                        path:(NSString *)path
+                    readOnly:(BOOL)readOnly
+               enableSharing:(BOOL)enableSharing
+                       error:(NSError **)error;
+
 - (BOOL)removeSharedFolderNamed:(NSString *)name;
 
 - (BOOL)setReadOnly:(BOOL)readOnly forSharedFolderNamed:(NSString *)name;
@@ -127,7 +134,7 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 /** Load SharedFolders / SharedFoldersEnabled / ClipboardEnabled / AutoFitEnabled from Machine.plist. */
 - (void)loadConfiguration:(NSDictionary *)config;
 
-/** Serialize current SharedFolders and toggle settings for Machine.plist persistence. */
+/** Snapshot live state only. Unavailable configured folders are absent. */
 - (NSDictionary<NSString *, id> *)configurationDictionary;
 
 #pragma mark - Event-Driven Clipboard (Zero Polling)

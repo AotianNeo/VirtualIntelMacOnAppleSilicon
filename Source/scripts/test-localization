@@ -125,6 +125,9 @@ with tempfile.TemporaryDirectory(prefix='vim-localization-') as work:
                         *inputs, '-o', str(integration)], check=True)
         for language in ('en', 'zh-Hans'):
             for experimental in ('NO', 'YES'):
+                # The integration probe inspects the macOS picker in both
+                # modes. The creation wizard otherwise defaults to Windows.
                 subprocess.run([str(integration), '-AppleLanguages', f'({language})',
+                                '-VIMEnableMacOSCreationMode', 'YES',
                                 '-VIMEnableExperimentalModernGuests', experimental, work, language], check=True)
 print('Localization checks passed: translations, formats, XIB coverage, language selection and stable identifiers.')

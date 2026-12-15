@@ -1,5 +1,6 @@
 #import "VIMVMwareToolsController.h"
 #import "VIMHGFSServer.h"
+#import "VIMWindowsPreferences.h"
 #import "../Shared/vim-vmport-wire.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -1017,6 +1018,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     BOOL _guestCanDisplayTopology;
     BOOL _guestCanResolutionSet;
     BOOL _pendingResActive;
+    BOOL _resolutionIsAutoFit;
     BOOL _pendingResFallback;
     BOOL _pendingResRestore;
     uint32_t _pendingResW;
@@ -1690,6 +1692,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     _hgfsDndCapable = NO;
     _hgfsToolboxCapable = NO;
     _pendingResActive = NO;
+    _resolutionIsAutoFit = NO;
     _pendingResFallback = NO;
     _pendingResRestore = NO;
     _pendingResW = 0;
@@ -3078,7 +3081,8 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
                (!ch.identified || [ch.app isEqualToString:@"toolbox"])) {
         nextCmd = _globalTcloPending.firstObject;
         [_globalTcloPending removeObjectAtIndex:0];
-    } else if (_pendingResActive && [self channelOwnsResolutionOnQueue:ch]) {
+    } else if (_pendingResActive && (!_resolutionIsAutoFit || self.autoFitEnabled) &&
+               [self channelOwnsResolutionOnQueue:ch]) {
         CGSize cur = self.guestScreenSize;
         if (!_pendingResFallback && !_pendingResRestore &&
             cur.width > 0 && cur.height > 0 &&
@@ -3114,9 +3118,10 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
 
 - (void)queueResolutionOnQueue:(uint32_t)width height:(uint32_t)height
 {
-    if (width == 0 || height == 0) {
+    if (!self.autoFitEnabled || width == 0 || height == 0) {
         return;
     }
+    _resolutionIsAutoFit = YES;
     _pendingResW = width;
     _pendingResH = height;
     _pendingResActive = YES;
@@ -3153,6 +3158,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
     if (nudgeW == width) {
         nudgeW = width + 8u;
     }
+    _resolutionIsAutoFit = NO;
     _pendingResW = nudgeW;
     _pendingResH = height;
     _pendingResActive = YES;
@@ -5037,9 +5043,8 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
     if (!_hgfs) {
         return;
     }
-    BOOL was = vim_hgfs_is_enabled(_hgfs);
-    vim_hgfs_set_enabled(_hgfs, enabled);
-    if (was != enabled) {
+    if (vim_hgfs_is_enabled(_hgfs) != enabled) {
+        vim_hgfs_set_enabled(_hgfs, enabled);
         [self scheduleGuestSharedFolderMappingSync];
         [self notifyStateChanged];
     }
@@ -5163,6 +5168,17 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
     os_unfair_lock_unlock(&_propLock);
 
     if (changed) {
+        if (!enabled) {
+            // Drop unsent work, reconnect retries and fallback on a late reply.
+            // A refresh-rate nudge has its own restore and must still finish.
+            dispatch_async(_queue, ^{
+                if (self->_resolutionIsAutoFit) {
+                    self->_pendingResActive = NO;
+                    self->_pendingResRetryLeft = 0;
+                    self->_lastSentResW = self->_lastSentResH = 0;
+                }
+            });
+        }
         [self notifyStateChanged];
     }
 }
@@ -5194,6 +5210,15 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
                     readOnly:(BOOL)readOnly
                        error:(NSError **)error
 {
+    return [self addSharedFolderNamed:name path:path readOnly:readOnly enableSharing:NO error:error];
+}
+
+- (BOOL)addSharedFolderNamed:(NSString *)name
+                        path:(NSString *)path
+                    readOnly:(BOOL)readOnly
+               enableSharing:(BOOL)enableSharing
+                       error:(NSError **)error
+{
     if (!_hgfs) {
         if (error) {
             *error = VIMVMwareToolsError(EINVAL, @"HGFS server is unavailable.");
@@ -5201,9 +5226,9 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
         return NO;
     }
     char errbuf[256] = { 0 };
-    BOOL ok = vim_hgfs_add_share(_hgfs, name.UTF8String,
-                                 path.fileSystemRepresentation,
-                                 readOnly, errbuf, sizeof(errbuf));
+    BOOL ok = vim_hgfs_register_share(_hgfs, name.UTF8String,
+                                      path.fileSystemRepresentation,
+                                      readOnly, enableSharing, errbuf, sizeof(errbuf));
     if (!ok) {
         if (error) {
             *error = VIMVMwareToolsError(EINVAL, errbuf[0]
@@ -5248,27 +5273,15 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
         vim_hgfs_clear_shares(_hgfs);
     }
 
-    NSNumber *sfEnabled = config[@"SharedFoldersEnabled"];
-    if ([sfEnabled isKindOfClass:NSNumber.class]) {
-        vim_hgfs_set_enabled(_hgfs, sfEnabled.boolValue);
-    } else if (_hgfs) {
-        vim_hgfs_set_enabled(_hgfs, YES);
-    }
-
-    NSNumber *cpEnabled = config[@"ClipboardSyncEnabled"] ?: config[@"ClipboardEnabled"];
-    self.clipboardSyncEnabled = [cpEnabled isKindOfClass:NSNumber.class]
-        ? cpEnabled.boolValue
-        : YES;
+    vim_hgfs_set_enabled(_hgfs, VIMWindowsPreferenceEnabled(config, @"SharedFoldersEnabled"));
+    self.clipboardSyncEnabled = VIMWindowsPreferenceEnabled(config, @"ClipboardSyncEnabled");
 
     NSNumber *dndEnabled = config[@"DragAndDropEnabled"];
     self.dragAndDropEnabled = [dndEnabled isKindOfClass:NSNumber.class]
         ? dndEnabled.boolValue
         : YES;
 
-    NSNumber *afEnabled = config[@"AutoFitEnabled"];
-    self.autoFitEnabled = [afEnabled isKindOfClass:NSNumber.class]
-        ? afEnabled.boolValue
-        : YES;
+    self.autoFitEnabled = VIMWindowsPreferenceEnabled(config, @"AutoFitEnabled");
 
     NSArray *folders = config[@"SharedFolders"];
     if ([folders isKindOfClass:NSArray.class]) {

@@ -14844,6 +14844,24 @@
         }
       }
     },
+    "session.shared-folder-live-failed": {
+      "comment": "VIMSession.m: A persisted folder change could not be applied to the current session.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The shared folder change was saved, but the running virtual machine could not apply it. Access may be unchanged. Shut down and restart the virtual machine before relying on the new settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享文件夹的更改已保存，但正在运行的虚拟机无法应用该更改。访问权限可能尚未改变。请关闭虚拟机并重新启动，然后再使用新设置。"
+          }
+        }
+      }
+    },
     "session.shared-folders": {
       "comment": "VIMSession.m: Shared Folders",
       "extractionState": "manual",

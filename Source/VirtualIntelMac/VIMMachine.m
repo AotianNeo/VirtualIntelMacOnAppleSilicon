@@ -283,6 +283,9 @@ static NSDictionary *EditableValues(NSDictionary *base, NSDictionary *values, NS
 @interface VIMSettingsResult ()
 @property(nonatomic, copy) NSDictionary *changes;
 @property(nonatomic, copy) NSDictionary *previousValues;
+@property(nonatomic, copy) NSDictionary *previousFolder;
+@property(nonatomic, copy) NSDictionary *replacementFolder;
+@property(nonatomic, copy) NSSet<NSString *> *publishedKeys;
 @property(nonatomic) VIMSettingsState state;
 @property(nonatomic) NSError *error;
 @end
@@ -802,6 +805,60 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         return Save(state,journal,error);
     } @finally {close(fd);}
 }
+VIMSettingsEdit VIMSharingPreferenceEdit(NSString *key, NSNumber *requested) {
+    return ^NSDictionary *(NSDictionary *base, NSDictionary *pending, NSError **error) {
+        BOOL windows = VIMIsWindowsGuest(base[@"Guest"]);
+        if (!VIMIsSharingPreference(key, windows)) {
+            SettingError(error, key, VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting."));
+            return nil;
+        }
+        NSString *primary = windows ? VIMWindowsPreferenceKey(key) : key;
+        NSString *legacy = windows ? WindowsSettingPairs()[primary] : nil;
+        id first = pending[primary], second = legacy ? pending[legacy] : nil;
+        // A queued legacy name overrides even a primary name in the package.
+        // A broken pair is hidden in the editor, so invert the same base
+        // value the user saw and allow explicit corrections to replace it.
+        BOOL malformed = (first && !ValidSettingBoolean(first)) || (second && !ValidSettingBoolean(second)) ||
+                         (first && second && ![first isEqual:second]);
+        NSDictionary *source = !malformed && (first || second) ? pending : base;
+        BOOL enabled = windows ? VIMWindowsPreferenceEnabled(source, primary) : [source[key] ?: @YES boolValue];
+        if (!malformed && [@(enabled) isEqual:requested]) return @{};
+        NSNumber *value = requested ?: @(!enabled);
+        return legacy ? @{primary:value, legacy:value} : @{primary:value};
+    };
+}
+
+// The folder builders retain each untouched dictionary and preserve its order.
+// Verify that contract before relying on the validated base or identifying a
+// live operation. Direct array writes and replay always use the full rule.
+static NSDictionary *ValidatedFolderEdit(NSDictionary *settings, NSDictionary *base, NSDictionary *pending,
+                                         VIMSettingsResult *result, NSError **error) {
+    NSArray *before = pending[@"SharedFolders"] ?: base[@"SharedFolders"] ?: @[];
+    NSArray *after = settings[@"SharedFolders"];
+    if (![before isKindOfClass:NSArray.class] || ![after isKindOfClass:NSArray.class])
+        return VIMCollectionConflict(@"SharedFolders", error);
+    NSUInteger i = 0;
+    while (i < before.count && i < after.count && before[i] == after[i]) i++;
+    if (i == before.count && i == after.count) return VIMCollectionConflict(@"SharedFolders", error);
+    BOOL add = after.count == before.count + 1, remove = before.count == after.count + 1;
+    if ((!add && !remove && before.count != after.count) || (add && i != before.count))
+        return VIMCollectionConflict(@"SharedFolders", error);
+    for (NSUInteger j = i + 1; j < before.count; j++)
+        if (before[j] != after[j - (remove ? 1 : 0)]) return VIMCollectionConflict(@"SharedFolders", error);
+
+    // A previous writer's raw queue is untrusted. Only skip entries from
+    // the already validated package. Never probe availability of old paths.
+    NSMutableDictionary *checks = [settings mutableCopy];
+    if (!pending[@"SharedFolders"]) checks[@"SharedFolders"] = remove ? @[] : @[after[i]];
+    NSDictionary *verified = ValidatedSettings(checks, base, pending, error);
+    if (!verified) return nil;
+    result.previousFolder = add ? nil : before[i];
+    result.replacementFolder = remove ? nil : after[i];
+    NSMutableDictionary *changes = [verified mutableCopy];
+    changes[@"SharedFolders"] = [after copy];
+    return [changes copy];
+}
+
 - (BOOL)stageSettings:(NSDictionary *)settings collection:(VIMCollectionEdit)edit
                result:(VIMSettingsResult *)result error:(NSError **)error {
     int fd = ConfigurationLock(self.URL, error);
@@ -815,12 +872,12 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         if (edit) {
             // Builders only compare and amend the selected collection. No UI,
             // guest calls or callbacks run inside this critical section.
-            NSMutableDictionary *current = [base mutableCopy];
-            [current addEntriesFromDictionary:values];
-            settings = edit(current, error);
+            settings = edit(base, [values copy], error);
             if (!settings) return NO;
         }
-        NSDictionary *changes = ValidatedSettings(settings, base, values, error);
+        NSDictionary *changes = edit && settings[@"SharedFolders"]
+            ? ValidatedFolderEdit(settings, base, values, result, error)
+            : ValidatedSettings(settings, base, values, error);
         if (!changes) return NO;
         if (!changes.count) {
             result.state = VIMSettingsUnchanged;
@@ -866,7 +923,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     if (result.state == VIMSettingsPublished || result.state == VIMSettingsQueued) {
         NSDictionary *info = @{@"Identifier":self.configuration[@"Identifier"],
                                @"Keys":[NSSet setWithArray:result.changes.allKeys],
-                               @"Changes":result.changes, @"Published":@(result.state == VIMSettingsPublished)};
+                               @"Changes":result.changes, @"PublishedKeys":result.publishedKeys ?: [NSSet set]};
         void (^notify)(void) = ^{
             [NSNotificationCenter.defaultCenter postNotificationName:VIMMachineSettingsChanged object:self userInfo:info];
         };
@@ -880,6 +937,10 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     return [self saveSettings:settings collection:nil];
 }
 
+- (VIMSettingsResult *)saveEditWithResult:(VIMSettingsEdit)edit {
+    return [self saveSettings:nil collection:edit];
+}
+
 - (BOOL)saveSettings:(NSDictionary *)settings error:(NSError **)error {
     VIMSettingsResult *result = [self saveSettingsWithResult:settings];
     if (error) *error = result.error;
@@ -887,7 +948,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
 }
 
 - (BOOL)saveCollectionEdit:(VIMCollectionEdit)edit error:(NSError **)error {
-    VIMSettingsResult *result = [self saveSettings:nil collection:edit];
+    VIMSettingsResult *result = [self saveEditWithResult:edit];
     if (error) *error = result.error;
     return !result.error;
 }
@@ -1004,6 +1065,9 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     // Another writer may have staged or published a newer value while we
     // released Configuration.lock to acquire the session lock.
     result.state = VIMSettingsPublished;
+    // A corrective edit can publish older queued hardware along with its own
+    // keys. Keep the complete publication separate from the live action.
+    if (result) result.publishedKeys = [NSSet setWithArray:changes.allKeys];
     NSString *superseded = nil;
     for (NSString *key in result.changes) {
         if (![config[key] isEqual:result.changes[key]]) {

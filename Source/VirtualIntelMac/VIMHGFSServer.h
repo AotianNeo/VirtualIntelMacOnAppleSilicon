@@ -63,6 +63,15 @@ bool vim_hgfs_add_share(VIMHGFSServer *hgfs,
                         char *errbuf,
                         size_t errsz);
 
+/** Insert a new share without replacing a live name. Optionally enable on success. */
+bool vim_hgfs_register_share(VIMHGFSServer *hgfs,
+                             const char *name,
+                             const char *host_path,
+                             bool read_only,
+                             bool enable_sharing,
+                             char *errbuf,
+                             size_t errsz);
+
 bool vim_hgfs_remove_share(VIMHGFSServer *hgfs, const char *name);
 
 bool vim_hgfs_set_share_readonly(VIMHGFSServer *hgfs,
