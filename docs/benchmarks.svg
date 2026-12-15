@@ -1,24 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="980" height="1850" viewBox="0 0 980 1850" role="img" aria-label="ChimeraVM Performance Benchmarks">
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="1379" viewBox="0 0 980 1379" role="img" aria-label="ChimeraVM Performance Benchmarks">
   <defs>
     <linearGradient id="gBlue" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#0969da"/>
       <stop offset="100%" stop-color="#218bff"/>
-    </linearGradient>
-    <linearGradient id="gGreen" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#1a7f37"/>
-      <stop offset="100%" stop-color="#2da44e"/>
-    </linearGradient>
-    <linearGradient id="gPurple" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#8250df"/>
-      <stop offset="100%" stop-color="#a475f9"/>
-    </linearGradient>
-    <linearGradient id="gOrange" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#d45500"/>
-      <stop offset="100%" stop-color="#fb8f44"/>
-    </linearGradient>
-    <linearGradient id="gAmber" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#bf8700"/>
-      <stop offset="100%" stop-color="#d4a72c"/>
     </linearGradient>
     <linearGradient id="gGray" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#8c959f"/>
@@ -35,316 +19,257 @@
   </style>
 
   <!-- Solid White Card Background (readable in both GitHub light & dark themes) -->
-  <rect x="0.5" y="0.5" width="979" height="1849" rx="16" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <rect x="0.5" y="0.5" width="979" height="1378" rx="16" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
 
   <!-- Top Brand Accent & Header -->
   <rect x="32" y="19" width="144" height="22" rx="11" fill="#ddf4ff" stroke="#54aeff" stroke-width="1"/>
   <text x="104" y="34" text-anchor="middle" fill="#0969da" font-size="10" font-weight="800" letter-spacing="0.5">CHIMERAVM · HVDBT</text>
   <text x="188" y="36" fill="#1f2328" font-size="20.5" font-weight="800">ChimeraVM Performance Benchmarks</text>
-  <text x="32" y="59" fill="#59636e" font-size="12.2">Apple M5 Pro · 18C · 48 GB · LLVM 23.1.4 · git 4d2e5a45 · 2026-12-15 · Median-of-N verified results</text>
+  <text x="32" y="59" fill="#59636e" font-size="12.2">Apple M5 Pro · 18C · 48 GB · LLVM 23.1.4 · git dd3070b2 · 2026-12-15 · Head-to-head vs. Rosetta 2 &amp; Native ARM64</text>
   <!-- Legend Row -->
   <g transform="translate(32, 74)">
     <rect x="0" y="0" width="12" height="12" rx="3" fill="url(#gBlue)"/>
-    <text x="17" y="10" fill="#1f2328" font-size="11.5" font-weight="600">ChimeraVM Tier-3 (LLVM)</text>
-    <rect x="196" y="0" width="12" height="12" rx="3" fill="url(#gGreen)"/>
-    <text x="213" y="10" fill="#1f2328" font-size="11.5" font-weight="600">ChimeraVM Tier-2 (Warm)</text>
-    <rect x="392" y="0" width="12" height="12" rx="3" fill="url(#gAmber)"/>
-    <text x="409" y="10" fill="#59636e" font-size="11.5" font-weight="500">ChimeraVM Tier-1 (Cold)</text>
-    <rect x="578" y="0" width="12" height="12" rx="3" fill="url(#gGray)"/>
-    <text x="595" y="10" fill="#59636e" font-size="11.5" font-weight="500">macOS Rosetta 2</text>
-    <rect x="730" y="0" width="12" height="12" rx="3" fill="url(#gSlate)"/>
-    <text x="747" y="10" fill="#59636e" font-size="11.5" font-weight="500">Native ARM64</text>
+    <text x="17" y="10" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (Apple M5 Pro)</text>
+    <rect x="248" y="0" width="12" height="12" rx="3" fill="url(#gGray)"/>
+    <text x="265" y="10" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2</text>
+    <rect x="416" y="0" width="12" height="12" rx="3" fill="url(#gSlate)"/>
+    <text x="433" y="10" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (Apple M5 Pro)</text>
   </g>
 
   <!-- KPI Hero Strip -->
   <g transform="translate(32, 102)">
     <rect x="0" y="0" width="217" height="70" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="14" y="21" fill="#59636e" font-size="10.2" font-weight="700">7-ZIP 64-BIT (6T) vs NATIVE</text>
-    <text x="14" y="46" fill="#0969da" font-size="21" font-weight="800">78.8%</text>
-    <text x="14" y="62" fill="#59636e" font-size="10.2">54.8k vs 69.5k MIPS (WIN7)</text>
+    <text x="14" y="21" fill="#59636e" font-size="10.2" font-weight="700">7-ZIP 16T vs ROSETTA 2</text>
+    <text x="14" y="46" fill="#0969da" font-size="22" font-weight="800">1.04×</text>
+    <text x="14" y="62" fill="#59636e" font-size="10.3">111.0k MIPS vs 106.9k MIPS</text>
     <rect x="233" y="0" width="217" height="70" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="247" y="21" fill="#59636e" font-size="10.2" font-weight="700">TIER-3 LLVM vs COLD TIER-1</text>
-    <text x="247" y="46" fill="#1a7f37" font-size="21" font-weight="800">1.22×</text>
-    <text x="247" y="62" fill="#59636e" font-size="10.2">0.172s → 0.141s · x87 Pi WINXP</text>
+    <text x="247" y="21" fill="#59636e" font-size="10.2" font-weight="700">7-ZIP 1T vs ROSETTA 2</text>
+    <text x="247" y="46" fill="#1a7f37" font-size="22" font-weight="800">1.22×</text>
+    <text x="247" y="62" fill="#59636e" font-size="10.3">7,963 MIPS vs 6,523 MIPS</text>
     <rect x="466" y="0" width="217" height="70" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="480" y="21" fill="#59636e" font-size="10.2" font-weight="700">32-BIT WINXP 16T PEAK</text>
-    <text x="480" y="46" fill="#8250df" font-size="21" font-weight="800">49,302</text>
-    <text x="480" y="62" fill="#59636e" font-size="10.2">MIPS · 1T→16T 8.65× scaling</text>
+    <text x="480" y="21" fill="#59636e" font-size="10.2" font-weight="700">X87 GAUSS PI vs ROSETTA 2</text>
+    <text x="480" y="46" fill="#8250df" font-size="22" font-weight="800">9.81×</text>
+    <text x="480" y="62" fill="#59636e" font-size="10.3">0.321 s vs 3.15 s</text>
     <rect x="699" y="0" width="217" height="70" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="713" y="21" fill="#59636e" font-size="10.2" font-weight="700">DESKTOP WARM AOT BOOT</text>
-    <text x="713" y="46" fill="#d45500" font-size="21" font-weight="800">23.8 s</text>
-    <text x="713" y="62" fill="#59636e" font-size="10.2">WIN7 warm boot · Aero 60 FPS</text>
+    <text x="713" y="21" fill="#59636e" font-size="10.2" font-weight="700">SSE2 SAXPY vs ROSETTA 2</text>
+    <text x="713" y="46" fill="#d45500" font-size="22" font-weight="800">8.86×</text>
+    <text x="713" y="62" fill="#59636e" font-size="10.3">0.063 ns/op vs 0.562 ns/op</text>
   </g>
 
-  <!-- Section 1: Real-World Suite -->
-  <rect x="32" y="188" width="916" height="405" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="50" y="212" fill="#1f2328" font-size="15" font-weight="700">64-bit Windows Real-World Suite &amp; Apple Silicon Host Baselines — Higher is Better</text>
-  <text x="50" y="234" fill="#59636e" font-size="11" font-weight="700">7-ZIP 64-BIT MULTI-THREAD (32MB DICT, MIPS — TOTAL WITH COMPR / DECOMPR BREAKDOWN)</text>
-  <text x="50" y="260" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (16T Host)</text>
-  <rect x="282" y="246" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="246" width="300" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="591" y="260" fill="#59636e" font-size="11.8" font-weight="500">156,020</text>
-  <rect x="706" y="246.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="259" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">C: 160.5k · D: 151.6k MIPS</text>
-  <text x="50" y="287" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (6T Host)</text>
-  <rect x="282" y="273" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="273" width="134" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="425" y="287" fill="#59636e" font-size="11.8" font-weight="500">69,454</text>
-  <rect x="706" y="273.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="286" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">C: 77.3k · D: 61.6k MIPS</text>
-  <text x="50" y="314" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM Tier-3 (WIN7 · 6T)</text>
-  <rect x="282" y="300" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="300" width="102" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="393" y="314" fill="#1f2328" font-size="11.8" font-weight="700">52,879</text>
-  <rect x="706" y="300.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="313" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">C: 51.7k · D: 54.0k MIPS</text>
-  <line x1="50" y1="335" x2="930" y2="335" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="355" fill="#59636e" font-size="11" font-weight="700">7-ZIP 64-BIT SINGLE-THREAD (1T, 32MB DICT, MIPS)</text>
-  <text x="50" y="381" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64</text>
-  <rect x="282" y="367" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="367" width="300" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="591" y="381" fill="#59636e" font-size="11.8" font-weight="500">10,182</text>
-  <rect x="706" y="367.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="380" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">C: 9,016 · D: 11.3k MIPS</text>
-  <text x="50" y="408" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM Tier-3 LLVM (WIN7)</text>
-  <rect x="282" y="394" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="394" width="215" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="506" y="408" fill="#1f2328" font-size="11.8" font-weight="700">7,281</text>
-  <rect x="706" y="394.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="407" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">C: 5,653 · D: 8,894 MIPS</text>
-  <line x1="50" y1="429" x2="930" y2="429" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="447" fill="#59636e" font-size="11" font-weight="700">OPEN-SOURCE CLI &amp; HOST BASELINE HIGHLIGHTS</text>
-  <rect x="50" y="457" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="60" y="472" fill="#59636e" font-size="9.8" font-weight="700">WINXP · OPENSSL AES-256-GCM</text>
-  <text x="60" y="491" fill="#8250df" font-size="14.5" font-weight="800">1900.5 MB/s</text>
-  <text x="60" y="503" fill="#6e7781" font-size="9.4">ChimeraVM Tier-3 LLVM</text>
-  <rect x="273" y="457" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="283" y="472" fill="#59636e" font-size="9.8" font-weight="700">HOST OPENSSL AES-256-GCM</text>
-  <text x="283" y="491" fill="#8250df" font-size="14.5" font-weight="800">9869.9 MB/s</text>
-  <text x="283" y="503" fill="#6e7781" font-size="9.4">Host · Native ARM64</text>
-  <rect x="496" y="457" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="506" y="472" fill="#59636e" font-size="9.8" font-weight="700">HOST OPENSSL SHA-256</text>
-  <text x="506" y="491" fill="#8250df" font-size="14.5" font-weight="800">3474.8 MB/s</text>
-  <text x="506" y="503" fill="#6e7781" font-size="9.4">Host · Native ARM64</text>
-  <rect x="719" y="457" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="729" y="472" fill="#59636e" font-size="9.8" font-weight="700">HOST ZSTD L3 COMPRESS</text>
-  <text x="729" y="491" fill="#0969da" font-size="14.5" font-weight="800">1610.6 MB/s</text>
-  <text x="729" y="503" fill="#6e7781" font-size="9.4">Host · Native ARM64</text>
-  <rect x="50" y="519" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="60" y="534" fill="#59636e" font-size="9.8" font-weight="700">HOST ZSTD L3 DECOMPRESS</text>
-  <text x="60" y="553" fill="#0969da" font-size="14.5" font-weight="800">3174.6 MB/s</text>
-  <text x="60" y="565" fill="#6e7781" font-size="9.4">Host · Native ARM64</text>
-  <rect x="273" y="519" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="283" y="534" fill="#59636e" font-size="9.8" font-weight="700">HOST SQLITE IN-MEMORY TX</text>
-  <text x="283" y="553" fill="#1a7f37" font-size="14.5" font-weight="800">2,033,962 ops/s</text>
-  <text x="283" y="565" fill="#6e7781" font-size="9.4">Native · 1.72× vs Rosetta 2</text>
-  <rect x="496" y="519" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="506" y="534" fill="#59636e" font-size="9.8" font-weight="700">HOST SQLITE WAL FILE TX</text>
-  <text x="506" y="553" fill="#1a7f37" font-size="14.5" font-weight="800">1,688,278 ops/s</text>
-  <text x="506" y="565" fill="#6e7781" font-size="9.4">Native · 1.65× vs Rosetta 2</text>
-  <rect x="719" y="519" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="729" y="534" fill="#59636e" font-size="9.8" font-weight="700">HOST CLANG -O2 COMPILE</text>
-  <text x="729" y="553" fill="#bf8700" font-size="14.5" font-weight="800">0.386 s</text>
-  <text x="729" y="565" fill="#6e7781" font-size="9.4">Native · 1.11× vs Rosetta 2</text>
-  <!-- Section 2: Optimization Tier Ladder -->
-  <rect x="32" y="609" width="916" height="575" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="50" y="633" fill="#1f2328" font-size="15" font-weight="700">Optimization Tier Ladder — Cold Tier-1 → Warm Tier-2 → Tier-3 LLVM</text>
-  <text x="50" y="657" fill="#59636e" font-size="11" font-weight="700">WIN7 · 7ZIP (6T 32MB) — MIPS (higher is better)</text>
-  <text x="50" y="683" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (6T Host)</text>
-  <rect x="282" y="669" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="669" width="300" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="591" y="683" fill="#59636e" font-size="11.8" font-weight="500">69,454 MIPS</text>
-  <text x="50" y="710" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM Tier-3 LLVM (WIN7)</text>
-  <rect x="282" y="696" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="696" width="228" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="519" y="710" fill="#1f2328" font-size="11.8" font-weight="700">52,879 MIPS</text>
-  <rect x="706" y="696.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="709" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">76.1% of Native 6T</text>
-  <text x="50" y="737" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM Tier-2 Warm (WIN7)</text>
-  <rect x="282" y="723" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="723" width="230" height="20" rx="5" fill="url(#gGreen)"/>
-  <text x="521" y="737" fill="#1f2328" font-size="11.8" font-weight="700">53,289 MIPS</text>
-  <rect x="706" y="723.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="736" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">76.7% of Native 6T</text>
-  <text x="50" y="764" fill="#59636e" font-size="11.8" font-weight="500">ChimeraVM Tier-1 Cold (WIN7)</text>
-  <rect x="282" y="750" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="750" width="236" height="20" rx="5" fill="url(#gAmber)"/>
-  <text x="527" y="764" fill="#59636e" font-size="11.8" font-weight="500">54,751 MIPS</text>
-  <rect x="706" y="750.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="763" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">78.8% of Native 6T</text>
-  <line x1="50" y1="779" x2="930" y2="779" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="797" fill="#59636e" font-size="11" font-weight="700">WINXP · X87 GAUSS PI (40K ITER) — s (lower is better)</text>
-  <text x="50" y="823" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM Tier-3 LLVM (WINXP)</text>
-  <rect x="282" y="809" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="809" width="245" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="536" y="823" fill="#1f2328" font-size="11.8" font-weight="700">0.141 s</text>
-  <rect x="706" y="809.5" width="224" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="818" y="822" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">1.22× (+22%) vs Cold</text>
-  <text x="50" y="850" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM Tier-2 Warm (WINXP)</text>
-  <rect x="282" y="836" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="836" width="273" height="20" rx="5" fill="url(#gGreen)"/>
-  <text x="564" y="850" fill="#1f2328" font-size="11.8" font-weight="700">0.156 s</text>
-  <rect x="706" y="836.5" width="224" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="818" y="849" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">1.10× (+10%) vs Cold</text>
-  <text x="50" y="877" fill="#59636e" font-size="11.8" font-weight="500">ChimeraVM Tier-1 Cold (WINXP)</text>
-  <rect x="282" y="863" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="863" width="300" height="20" rx="5" fill="url(#gAmber)"/>
-  <text x="591" y="877" fill="#59636e" font-size="11.8" font-weight="500">0.172 s</text>
-  <line x1="50" y1="892" x2="930" y2="892" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="910" fill="#59636e" font-size="11" font-weight="700">WINXP · 7ZIP (16T 16MB) — MIPS (higher is better)</text>
-  <text x="50" y="936" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM Tier-3 LLVM (WINXP)</text>
-  <rect x="282" y="922" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="922" width="291" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="582" y="936" fill="#1f2328" font-size="11.8" font-weight="700">47,885 MIPS</text>
-  <rect x="706" y="922.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="935" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">C: 29.0k · D: 66.8k MIPS</text>
-  <text x="50" y="963" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM Tier-2 Warm (WINXP)</text>
-  <rect x="282" y="949" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="949" width="293" height="20" rx="5" fill="url(#gGreen)"/>
-  <text x="584" y="963" fill="#1f2328" font-size="11.8" font-weight="700">48,097 MIPS</text>
-  <rect x="706" y="949.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="962" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">C: 30.1k · D: 66.7k MIPS</text>
-  <text x="50" y="990" fill="#59636e" font-size="11.8" font-weight="500">ChimeraVM Tier-1 Cold (WINXP)</text>
-  <rect x="282" y="976" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="976" width="300" height="20" rx="5" fill="url(#gAmber)"/>
-  <text x="591" y="990" fill="#59636e" font-size="11.8" font-weight="500">49,302 MIPS</text>
-  <rect x="706" y="976.5" width="224" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="818" y="989" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">C: 31.6k · D: 67.0k MIPS</text>
-  <line x1="50" y1="1005" x2="930" y2="1005" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="1023" fill="#59636e" font-size="11" font-weight="700">ENGINE · SSE2_SAXPY (X64) — ns/op (lower is better)</text>
-  <text x="50" y="1049" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64</text>
-  <rect x="282" y="1035" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="1035" width="23" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="314" y="1049" fill="#59636e" font-size="11.8" font-weight="500">0.041 ns/op</text>
-  <text x="50" y="1076" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM Tier-3 LLVM</text>
-  <rect x="282" y="1062" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="1062" width="33" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="324" y="1076" fill="#1f2328" font-size="11.8" font-weight="700">0.059 ns/op</text>
-  <rect x="706" y="1062.5" width="224" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="818" y="1075" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">7.55× Cold · 9.02× R2</text>
-  <text x="50" y="1103" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM Tier-2 Warm</text>
-  <rect x="282" y="1089" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="1089" width="210" height="20" rx="5" fill="url(#gGreen)"/>
-  <text x="501" y="1103" fill="#1f2328" font-size="11.8" font-weight="700">0.374 ns/op</text>
-  <rect x="706" y="1089.5" width="224" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="818" y="1102" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">1.19× (+19%) vs Cold</text>
-  <text x="50" y="1130" fill="#59636e" font-size="11.8" font-weight="500">ChimeraVM Tier-1 Cold</text>
-  <rect x="282" y="1116" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="1116" width="251" height="20" rx="5" fill="url(#gAmber)"/>
-  <text x="542" y="1130" fill="#59636e" font-size="11.8" font-weight="500">0.446 ns/op</text>
-  <rect x="706" y="1116.5" width="224" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="818" y="1129" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">1.20× (+20%) vs Rosetta 2</text>
-  <text x="50" y="1157" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2</text>
-  <rect x="282" y="1143" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="282" y="1143" width="300" height="20" rx="5" fill="url(#gGray)"/>
-  <text x="591" y="1157" fill="#59636e" font-size="11.8" font-weight="500">0.533 ns/op</text>
-  <!-- Section 3: 32-bit Windows XP -->
-  <rect x="32" y="1200" width="916" height="236" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="50" y="1224" fill="#1f2328" font-size="15" font-weight="700">32-bit Windows XP SP3 (Legacy32, 16 vCPUs) — Multi-Core Scaling &amp; x87 FPU Speed</text>
-  <text x="50" y="1248" fill="#59636e" font-size="11" font-weight="700">7-ZIP x86 SCALING (16MB DICT, MIPS — HIGHER IS BETTER)</text>
-  <rect x="50" y="1258" width="415" height="162" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <rect x="82" y="1382" width="46" height="12" rx="5" fill="#54aeff"/>
-  <text x="105" y="1376" text-anchor="middle" fill="#1f2328" font-size="10.5" font-weight="700">5,348</text>
-  <text x="105" y="1410" text-anchor="middle" fill="#59636e" font-size="11" font-weight="600">1T</text>
-  <rect x="157" y="1364" width="46" height="30" rx="5" fill="#218bff"/>
-  <text x="180" y="1358" text-anchor="middle" fill="#1f2328" font-size="10.5" font-weight="700">13,907</text>
-  <text x="180" y="1410" text-anchor="middle" fill="#59636e" font-size="11" font-weight="600">2T</text>
-  <rect x="232" y="1320" width="46" height="74" rx="5" fill="#0969da"/>
-  <text x="255" y="1314" text-anchor="middle" fill="#1f2328" font-size="10.5" font-weight="700">34,043</text>
-  <text x="255" y="1410" text-anchor="middle" fill="#59636e" font-size="11" font-weight="600">6T</text>
-  <rect x="307" y="1290" width="46" height="104" rx="5" fill="#2da44e"/>
-  <text x="330" y="1284" text-anchor="middle" fill="#1f2328" font-size="10.5" font-weight="700">47,722</text>
-  <text x="330" y="1410" text-anchor="middle" fill="#59636e" font-size="11" font-weight="600">12T</text>
-  <rect x="382" y="1290" width="46" height="104" rx="5" fill="#1a7f37"/>
-  <text x="405" y="1284" text-anchor="middle" fill="#1f2328" font-size="10.5" font-weight="700">47,885</text>
-  <text x="405" y="1410" text-anchor="middle" fill="#59636e" font-size="11" font-weight="600">16T</text>
-  <text x="485" y="1248" fill="#59636e" font-size="11" font-weight="700">X87 FPU / PI COMPUTE (SECONDS — LOWER IS BETTER)</text>
-  <rect x="485" y="1258" width="445" height="162" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="500" y="1287" fill="#59636e" font-size="11.2" font-weight="500">x87 Gauss Pi (T1 Cold)</text>
-  <rect x="665" y="1274" width="170" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="665" y="1274" width="170" height="18" rx="4" fill="url(#gAmber)"/>
-  <text x="842" y="1287" fill="#59636e" font-size="11.2" font-weight="500">0.172 s</text>
-  <text x="500" y="1315" fill="#1f2328" font-size="11.2" font-weight="700">x87 Gauss Pi (T2 Warm)</text>
-  <rect x="665" y="1302" width="170" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="665" y="1302" width="155" height="18" rx="4" fill="url(#gGreen)"/>
-  <text x="827" y="1315" fill="#1f2328" font-size="11.2" font-weight="700">0.156 s</text>
-  <text x="500" y="1343" fill="#1f2328" font-size="11.2" font-weight="700">x87 Gauss Pi (T3 LLVM)</text>
-  <rect x="665" y="1330" width="170" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="665" y="1330" width="139" height="18" rx="4" fill="url(#gBlue)"/>
-  <text x="811" y="1343" fill="#1f2328" font-size="11.2" font-weight="700">0.141 s</text>
-  <rect x="500" y="1384" width="415" height="26" rx="6" fill="#dafbe1" stroke="#4ac26b"/>
-  <text x="707" y="1401" text-anchor="middle" fill="#116329" font-size="11" font-weight="700">XP Multi-Core Scaling: 1T → 16T = 8.95× (5,348 → 47,885 MIPS)</text>
-  <!-- Section 4: Micro-Suite & Desktop Telemetry -->
-  <rect x="32" y="1452" width="916" height="350" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="50" y="1476" fill="#1f2328" font-size="15" font-weight="700">Layer 1 Engine Micro-Suite &amp; Guest Desktop / Storage Telemetry</text>
-  <text x="50" y="1500" fill="#59636e" font-size="11" font-weight="700">GUEST DESKTOP, BOOT, SVGA3D / AERO &amp; UNBUFFERED STORAGE TELEMETRY</text>
-  <rect x="50" y="1510" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="60" y="1525" fill="#59636e" font-size="9.8" font-weight="700">WIN7 WARM AOT BOOT</text>
-  <text x="60" y="1544" fill="#d45500" font-size="14.5" font-weight="800">23.80 s</text>
-  <text x="60" y="1556" fill="#6e7781" font-size="9.4">WIN7 · Cold 22.9s → Warm 23.8s</text>
-  <rect x="273" y="1510" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="283" y="1525" fill="#59636e" font-size="9.8" font-weight="700">WIN7 AERO DWM P99</text>
-  <text x="283" y="1544" fill="#d45500" font-size="14.5" font-weight="800">24.20 ms</text>
-  <text x="283" y="1556" fill="#6e7781" font-size="9.4">P50 16.7ms · 60 FPS (WIN7)</text>
-  <rect x="496" y="1510" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="506" y="1525" fill="#59636e" font-size="9.8" font-weight="700">WIN7 SEQ READ THROUGHPUT</text>
-  <text x="506" y="1544" fill="#d45500" font-size="14.5" font-weight="800">6444.1 MB/s</text>
-  <text x="506" y="1556" fill="#6e7781" font-size="9.4">Write 323 MB/s · Unbuffered</text>
-  <rect x="719" y="1510" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="729" y="1525" fill="#59636e" font-size="9.8" font-weight="700">WIN7 4K RAND READ (QD32)</text>
-  <text x="729" y="1544" fill="#d45500" font-size="14.5" font-weight="800">85,557 IOPS</text>
-  <text x="729" y="1556" fill="#6e7781" font-size="9.4">QD1 19.6k IOPS · Unbuffered</text>
-  <rect x="50" y="1572" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="60" y="1587" fill="#59636e" font-size="9.8" font-weight="700">WINXP WARM AOT BOOT</text>
-  <text x="60" y="1606" fill="#d45500" font-size="14.5" font-weight="800">38.69 s</text>
-  <text x="60" y="1618" fill="#6e7781" font-size="9.4">WINXP · Cold 38.1s → Warm 38.7s</text>
-  <rect x="273" y="1572" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="283" y="1587" fill="#59636e" font-size="9.8" font-weight="700">WINXP SVGA3D UI P99</text>
-  <text x="283" y="1606" fill="#d45500" font-size="14.5" font-weight="800">0.079 ms</text>
-  <text x="283" y="1618" fill="#6e7781" font-size="9.4">Unthrottled GDI QPC (WINXP)</text>
-  <rect x="496" y="1572" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="506" y="1587" fill="#59636e" font-size="9.8" font-weight="700">WINXP SEQ READ THROUGHPUT</text>
-  <text x="506" y="1606" fill="#d45500" font-size="14.5" font-weight="800">625.1 MB/s</text>
-  <text x="506" y="1618" fill="#6e7781" font-size="9.4">Write 245 MB/s · Unbuffered</text>
-  <rect x="719" y="1572" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="729" y="1587" fill="#59636e" font-size="9.8" font-weight="700">WINXP 4K RAND READ (QD32)</text>
-  <text x="729" y="1606" fill="#d45500" font-size="14.5" font-weight="800">9,436 IOPS</text>
-  <text x="729" y="1618" fill="#6e7781" font-size="9.4">QD1 7,070 IOPS · Unbuffered</text>
-  <line x1="50" y1="1638" x2="930" y2="1638" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="1656" fill="#59636e" font-size="11" font-weight="700">LAYER 1 ENGINE MICRO-SUITE HIGHLIGHTS (INT · BRANCH · SIMD · CRYPTO · X87 · COMPAT32 · SMP · TCG)</text>
-  <rect x="50" y="1666" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="60" y="1681" fill="#59636e" font-size="9.8" font-weight="700">SIMD: SSE2_SAXPY</text>
-  <text x="60" y="1700" fill="#0969da" font-size="14.5" font-weight="800">0.059 ns/op</text>
-  <text x="60" y="1712" fill="#6e7781" font-size="9.4">T3 LLVM · 9.02× R2 · ✓ exact</text>
-  <rect x="273" y="1666" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="283" y="1681" fill="#59636e" font-size="9.8" font-weight="700">INT/CRC: CRC32_POLY</text>
-  <text x="283" y="1700" fill="#0969da" font-size="14.5" font-weight="800">1.129 ns/op</text>
-  <text x="283" y="1712" fill="#6e7781" font-size="9.4">T3 LLVM · 2.02× R2 · ✓ exact</text>
-  <rect x="496" y="1666" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="506" y="1681" fill="#59636e" font-size="9.8" font-weight="700">AVX2: AVX2_SGEMM_4X4</text>
-  <text x="506" y="1700" fill="#1a7f37" font-size="14.5" font-weight="800">0.158 ns/op</text>
-  <text x="506" y="1712" fill="#6e7781" font-size="9.4">T2 Warm · 3.67× R2 · ✓ exact</text>
-  <rect x="719" y="1666" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="729" y="1681" fill="#59636e" font-size="9.8" font-weight="700">X87: HORNER_POLY</text>
-  <text x="729" y="1700" fill="#1a7f37" font-size="14.5" font-weight="800">0.611 ns/op</text>
-  <text x="729" y="1712" fill="#6e7781" font-size="9.4">T2 Warm · 159.6× R2 · ✓ exact</text>
-  <rect x="50" y="1728" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="60" y="1743" fill="#59636e" font-size="9.8" font-weight="700">COMPAT32: X87_HORNER</text>
-  <text x="60" y="1762" fill="#1a7f37" font-size="14.5" font-weight="800">0.610 ns/op</text>
-  <text x="60" y="1774" fill="#6e7781" font-size="9.4">T2 Warm · 56.3× Cold · ✓ exact</text>
-  <rect x="273" y="1728" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="283" y="1743" fill="#59636e" font-size="9.8" font-weight="700">CRYPTO: AES_ENC_CBC</text>
-  <text x="283" y="1762" fill="#1a7f37" font-size="14.5" font-weight="800">1331.1 MB/s</text>
-  <text x="283" y="1774" fill="#6e7781" font-size="9.4">T2 Warm · 1.05× R2 · ✓ exact</text>
-  <rect x="496" y="1728" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="506" y="1743" fill="#59636e" font-size="9.8" font-weight="700">SMP: SCALE_8T</text>
-  <text x="506" y="1762" fill="#1a7f37" font-size="14.5" font-weight="800">2817.4 Mops/s</text>
-  <text x="506" y="1774" fill="#6e7781" font-size="9.4">T2 Warm · 1.08× R2 · ✓ exact</text>
-  <rect x="719" y="1728" width="212" height="52" rx="8" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="729" y="1743" fill="#59636e" font-size="9.8" font-weight="700">TCG: MIXED_QUANTUM</text>
-  <text x="729" y="1762" fill="#1a7f37" font-size="14.5" font-weight="800">45.01 ns/op</text>
-  <text x="729" y="1774" fill="#6e7781" font-size="9.4">T2 Warm · 3.81× Cold · ✓ exact</text>
+  <!-- Section 1: Real-World Head-to-Head Comparisons -->
+  <rect x="32" y="188" width="916" height="615" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="50" y="212" fill="#1f2328" font-size="15" font-weight="700">Real-World Windows Workloads vs. macOS Rosetta 2 &amp; Native Apple Silicon</text>
+  <text x="50" y="236" fill="#59636e" font-size="11" font-weight="700">7-ZIP 64-BIT MULTI-THREAD (16T, 32MB DICT — MIPS, HIGHER IS BETTER)</text>
+  <text x="50" y="262" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (16T)</text>
+  <rect x="286" y="248" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="248" width="300" height="20" rx="5" fill="url(#gSlate)"/>
+  <text x="595" y="262" fill="#59636e" font-size="11.8" font-weight="500">156,281 MIPS</text>
+  <text x="50" y="289" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WIN7 x64 · 16T)</text>
+  <rect x="286" y="275" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="275" width="213" height="20" rx="5" fill="url(#gBlue)"/>
+  <text x="508" y="289" fill="#1f2328" font-size="11.8" font-weight="700">110,952 MIPS</text>
+  <rect x="700" y="275.5" width="230" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="815" y="288" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">1.04× vs Rosetta 2 · 71.0% Native</text>
+  <text x="50" y="316" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2 (16T)</text>
+  <rect x="286" y="302" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="302" width="205" height="20" rx="5" fill="url(#gGray)"/>
+  <text x="500" y="316" fill="#59636e" font-size="11.8" font-weight="500">106,860 MIPS</text>
+  <line x1="50" y1="331" x2="930" y2="331" stroke="#d8dee4" stroke-width="1"/>
+  <text x="50" y="351" fill="#59636e" font-size="11" font-weight="700">7-ZIP 64-BIT SINGLE-THREAD (1T, 32MB DICT — MIPS, HIGHER IS BETTER)</text>
+  <text x="50" y="377" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (1T)</text>
+  <rect x="286" y="363" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="363" width="300" height="20" rx="5" fill="url(#gSlate)"/>
+  <text x="595" y="377" fill="#59636e" font-size="11.8" font-weight="500">10,644 MIPS</text>
+  <text x="50" y="404" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WIN7 x64 · 1T)</text>
+  <rect x="286" y="390" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="390" width="224" height="20" rx="5" fill="url(#gBlue)"/>
+  <text x="519" y="404" fill="#1f2328" font-size="11.8" font-weight="700">7,963 MIPS</text>
+  <rect x="700" y="390.5" width="230" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="815" y="403" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">1.22× vs Rosetta 2 · 74.8% Native</text>
+  <text x="50" y="431" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2 (1T)</text>
+  <rect x="286" y="417" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="417" width="184" height="20" rx="5" fill="url(#gGray)"/>
+  <text x="479" y="431" fill="#59636e" font-size="11.8" font-weight="500">6,523 MIPS</text>
+  <line x1="50" y1="446" x2="930" y2="446" stroke="#d8dee4" stroke-width="1"/>
+  <text x="50" y="466" fill="#59636e" font-size="11" font-weight="700">7-ZIP 32-BIT LEGACY WINDOWS XP (16T, 16MB DICT — MIPS, HIGHER IS BETTER)</text>
+  <text x="50" y="492" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (64-bit · 16T)</text>
+  <rect x="286" y="478" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="478" width="300" height="20" rx="5" fill="url(#gSlate)"/>
+  <text x="595" y="492" fill="#59636e" font-size="11.8" font-weight="500">153,124 MIPS</text>
+  <text x="50" y="519" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WINXP x86 · 16T)</text>
+  <rect x="286" y="505" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="505" width="97" height="20" rx="5" fill="url(#gBlue)"/>
+  <text x="392" y="519" fill="#1f2328" font-size="11.8" font-weight="700">49,348 MIPS</text>
+  <rect x="700" y="505.5" width="230" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
+  <text x="815" y="518" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">32-bit IA-32 · 46% of x64 R2</text>
+  <text x="50" y="546" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2 (64-bit · 16T)</text>
+  <rect x="286" y="532" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="532" width="210" height="20" rx="5" fill="url(#gGray)"/>
+  <text x="505" y="546" fill="#59636e" font-size="11.8" font-weight="500">107,152 MIPS</text>
+  <line x1="50" y1="561" x2="930" y2="561" stroke="#d8dee4" stroke-width="1"/>
+  <text x="50" y="581" fill="#59636e" font-size="11" font-weight="700">7-ZIP 32-BIT LEGACY WINDOWS XP SINGLE-THREAD (1T, 16MB DICT — MIPS, HIGHER IS BETTER)</text>
+  <text x="50" y="607" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (64-bit · 1T)</text>
+  <rect x="286" y="593" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="593" width="300" height="20" rx="5" fill="url(#gSlate)"/>
+  <text x="595" y="607" fill="#59636e" font-size="11.8" font-weight="500">10,542 MIPS</text>
+  <text x="50" y="634" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WINXP x86 · 1T)</text>
+  <rect x="286" y="620" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="620" width="165" height="20" rx="5" fill="url(#gBlue)"/>
+  <text x="460" y="634" fill="#1f2328" font-size="11.8" font-weight="700">5,808 MIPS</text>
+  <rect x="700" y="620.5" width="230" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
+  <text x="815" y="633" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">32-bit IA-32 · 85% of x64 R2</text>
+  <text x="50" y="661" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2 (64-bit · 1T)</text>
+  <rect x="286" y="647" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="647" width="195" height="20" rx="5" fill="url(#gGray)"/>
+  <text x="490" y="661" fill="#59636e" font-size="11.8" font-weight="500">6,837 MIPS</text>
+  <line x1="50" y1="676" x2="930" y2="676" stroke="#d8dee4" stroke-width="1"/>
+  <text x="50" y="696" fill="#59636e" font-size="11" font-weight="700">LEGACY X87 FPU — GAUSS-LEGENDRE PI (2M ITER — SECONDS, LOWER IS BETTER)</text>
+  <text x="50" y="722" fill="#59636e" font-size="11.8" font-weight="500">Native Apple Silicon</text>
+  <rect x="286" y="708" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="708" width="5" height="20" rx="5" fill="url(#gSlate)"/>
+  <text x="300" y="722" fill="#59636e" font-size="11.8" font-weight="500">0.009 s</text>
+  <text x="50" y="749" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WINXP 32-bit)</text>
+  <rect x="286" y="735" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="735" width="31" height="20" rx="5" fill="url(#gBlue)"/>
+  <text x="326" y="749" fill="#1f2328" font-size="11.8" font-weight="700">0.321 s</text>
+  <rect x="700" y="735.5" width="230" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="815" y="748" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">9.81× vs Rosetta 2 · 2.7% Native</text>
+  <text x="50" y="776" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2 (x86_64 x87)</text>
+  <rect x="286" y="762" width="300" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="286" y="762" width="300" height="20" rx="5" fill="url(#gGray)"/>
+  <text x="595" y="776" fill="#59636e" font-size="11.8" font-weight="500">3.15 s</text>
+  <!-- Section 2: Layer 1 x86-64 Engine Head-to-Head -->
+  <rect x="32" y="819" width="916" height="512" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="50" y="843" fill="#1f2328" font-size="15" font-weight="700">x86-64 Translation Engine Head-to-Head vs. macOS Rosetta 2 &amp; Native Apple Silicon</text>
+  <rect x="50" y="865" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="64" y="885" fill="#1f2328" font-size="10.5" font-weight="700">SSE2 · SAXPY (lower is better)</text>
+  <rect x="328" y="872" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="399" y="884" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">8.86× vs Rosetta 2</text>
+  <text x="64" y="909" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
+  <rect x="146" y="896" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="896" width="16" height="16" rx="4" fill="url(#gSlate)"/>
+  <text x="170" y="909" fill="#59636e" font-size="11" font-weight="500">0.044 ns/op</text>
+  <text x="64" y="931" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
+  <rect x="146" y="918" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="918" width="23" height="16" rx="4" fill="url(#gBlue)"/>
+  <text x="177" y="931" fill="#1f2328" font-size="11" font-weight="700">0.063 ns/op</text>
+  <text x="64" y="953" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
+  <rect x="146" y="940" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="940" width="206" height="16" rx="4" fill="url(#gGray)"/>
+  <text x="360" y="953" fill="#59636e" font-size="11" font-weight="500">0.562 ns/op</text>
+  <rect x="498" y="865" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="512" y="885" fill="#1f2328" font-size="10.5" font-weight="700">AVX2 · SGEMM 4x4 (lower is better)</text>
+  <rect x="776" y="872" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="847" y="884" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">3.74× vs Rosetta 2</text>
+  <text x="512" y="909" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
+  <rect x="594" y="896" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="896" width="43" height="16" rx="4" fill="url(#gSlate)"/>
+  <text x="645" y="909" fill="#59636e" font-size="11" font-weight="500">0.127 ns/op</text>
+  <text x="512" y="931" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
+  <rect x="594" y="918" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="918" width="55" height="16" rx="4" fill="url(#gBlue)"/>
+  <text x="657" y="931" fill="#1f2328" font-size="11" font-weight="700">0.164 ns/op</text>
+  <text x="512" y="953" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
+  <rect x="594" y="940" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="940" width="206" height="16" rx="4" fill="url(#gGray)"/>
+  <text x="808" y="953" fill="#59636e" font-size="11" font-weight="500">0.615 ns/op</text>
+  <rect x="50" y="981" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="64" y="1001" fill="#1f2328" font-size="10.5" font-weight="700">X87 FPU · HORNER (lower is better)</text>
+  <rect x="328" y="988" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="399" y="1000" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">160.2× vs Rosetta 2</text>
+  <text x="64" y="1025" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
+  <rect x="146" y="1012" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="1012" width="5" height="16" rx="4" fill="url(#gSlate)"/>
+  <text x="159" y="1025" fill="#59636e" font-size="11" font-weight="500">0.537 ns/op</text>
+  <text x="64" y="1047" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
+  <rect x="146" y="1034" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="1034" width="5" height="16" rx="4" fill="url(#gBlue)"/>
+  <text x="159" y="1047" fill="#1f2328" font-size="11" font-weight="700">0.630 ns/op</text>
+  <text x="64" y="1069" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
+  <rect x="146" y="1056" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="1056" width="206" height="16" rx="4" fill="url(#gGray)"/>
+  <text x="360" y="1069" fill="#59636e" font-size="11" font-weight="500">100.9 ns/op</text>
+  <rect x="498" y="981" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="512" y="1001" fill="#1f2328" font-size="10.5" font-weight="700">CRC32 · CRC32C (lower is better)</text>
+  <rect x="776" y="988" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="847" y="1000" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">1.99× vs Rosetta 2</text>
+  <text x="512" y="1025" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
+  <rect x="594" y="1012" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="1012" width="98" height="16" rx="4" fill="url(#gSlate)"/>
+  <text x="700" y="1025" fill="#59636e" font-size="11" font-weight="500">1.135 ns/op</text>
+  <text x="512" y="1047" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
+  <rect x="594" y="1034" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="1034" width="104" height="16" rx="4" fill="url(#gBlue)"/>
+  <text x="706" y="1047" fill="#1f2328" font-size="11" font-weight="700">1.200 ns/op</text>
+  <text x="512" y="1069" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
+  <rect x="594" y="1056" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="1056" width="206" height="16" rx="4" fill="url(#gGray)"/>
+  <text x="808" y="1069" fill="#59636e" font-size="11" font-weight="500">2.385 ns/op</text>
+  <rect x="50" y="1097" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="64" y="1117" fill="#1f2328" font-size="10.5" font-weight="700">SSE2 · DOT FP64 (lower is better)</text>
+  <rect x="328" y="1104" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="399" y="1116" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">1.69× vs Rosetta 2</text>
+  <text x="64" y="1141" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
+  <rect x="146" y="1128" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="1128" width="114" height="16" rx="4" fill="url(#gSlate)"/>
+  <text x="268" y="1141" fill="#59636e" font-size="11" font-weight="500">0.385 ns/op</text>
+  <text x="64" y="1163" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
+  <rect x="146" y="1150" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="1150" width="122" height="16" rx="4" fill="url(#gBlue)"/>
+  <text x="276" y="1163" fill="#1f2328" font-size="11" font-weight="700">0.411 ns/op</text>
+  <text x="64" y="1185" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
+  <rect x="146" y="1172" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="1172" width="206" height="16" rx="4" fill="url(#gGray)"/>
+  <text x="360" y="1185" fill="#59636e" font-size="11" font-weight="500">0.697 ns/op</text>
+  <rect x="498" y="1097" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="512" y="1117" fill="#1f2328" font-size="10.5" font-weight="700">AVX2 · FMA DOT (lower is better)</text>
+  <rect x="776" y="1104" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="847" y="1116" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">1.45× vs Rosetta 2</text>
+  <text x="512" y="1141" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
+  <rect x="594" y="1128" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="1128" width="112" height="16" rx="4" fill="url(#gSlate)"/>
+  <text x="714" y="1141" fill="#59636e" font-size="11" font-weight="500">0.258 ns/op</text>
+  <text x="512" y="1163" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
+  <rect x="594" y="1150" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="1150" width="142" height="16" rx="4" fill="url(#gBlue)"/>
+  <text x="744" y="1163" fill="#1f2328" font-size="11" font-weight="700">0.328 ns/op</text>
+  <text x="512" y="1185" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
+  <rect x="594" y="1172" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="1172" width="206" height="16" rx="4" fill="url(#gGray)"/>
+  <text x="808" y="1185" fill="#59636e" font-size="11" font-weight="500">0.475 ns/op</text>
+  <rect x="50" y="1213" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="64" y="1233" fill="#1f2328" font-size="10.5" font-weight="700">SMP 8C · ATOMIC (higher is better)</text>
+  <rect x="328" y="1220" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="399" y="1232" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">1.10× vs Rosetta 2</text>
+  <text x="64" y="1257" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
+  <rect x="146" y="1244" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="1244" width="206" height="16" rx="4" fill="url(#gSlate)"/>
+  <text x="360" y="1257" fill="#59636e" font-size="11" font-weight="500">2757.6 Mops/s</text>
+  <text x="64" y="1279" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
+  <rect x="146" y="1266" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="1266" width="206" height="16" rx="4" fill="url(#gBlue)"/>
+  <text x="360" y="1279" fill="#1f2328" font-size="11" font-weight="700">2758.0 Mops/s</text>
+  <text x="64" y="1301" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
+  <rect x="146" y="1288" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="146" y="1288" width="188" height="16" rx="4" fill="url(#gGray)"/>
+  <text x="342" y="1301" fill="#59636e" font-size="11" font-weight="500">2517.9 Mops/s</text>
+  <rect x="498" y="1213" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="512" y="1233" fill="#1f2328" font-size="10.5" font-weight="700">AES-NI · AES-CBC (higher is better)</text>
+  <rect x="776" y="1220" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="847" y="1232" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">1.06× vs Rosetta 2</text>
+  <text x="512" y="1257" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
+  <rect x="594" y="1244" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="1244" width="206" height="16" rx="4" fill="url(#gSlate)"/>
+  <text x="808" y="1257" fill="#59636e" font-size="11" font-weight="500">2696.3 MB/s</text>
+  <text x="512" y="1279" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
+  <rect x="594" y="1266" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="1266" width="97" height="16" rx="4" fill="url(#gBlue)"/>
+  <text x="699" y="1279" fill="#1f2328" font-size="11" font-weight="700">1267.2 MB/s</text>
+  <text x="512" y="1301" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
+  <rect x="594" y="1288" width="206" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="594" y="1288" width="91" height="16" rx="4" fill="url(#gGray)"/>
+  <text x="693" y="1301" fill="#59636e" font-size="11" font-weight="500">1194.9 MB/s</text>
   <!-- Footer -->
-  <text x="32" y="1832" fill="#59636e" font-size="10.5" font-weight="500">git:4d2e5a45 · Apple M5 Pro · macOS 27.2 (26B123) · LLVM 23.1.4 · 210/210 verified</text>
-  <text x="948" y="1832" text-anchor="end" fill="#6e7781" font-size="10.5">Generated automatically by chimerabench — zero hand-edited figures</text>
+  <text x="32" y="1361" fill="#59636e" font-size="10.5" font-weight="500">All figures measured on the same Apple M5 Pro (macOS 27.2 (26B123)) · git:dd3070b2</text>
+  <text x="948" y="1361" text-anchor="end" fill="#6e7781" font-size="10.5">Head-to-head comparisons only — generated automatically by chimerabench</text>
 </svg>
