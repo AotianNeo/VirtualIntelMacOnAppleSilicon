@@ -1,6 +1,11 @@
 #import <Foundation/Foundation.h>
 NS_ASSUME_NONNULL_BEGIN
 
+/// Delivered on the main thread after a durable edit and outside both locks.
+/// The object is the writer. Match Identifier across models, then use Keys
+/// (NSSet) and Changes (NSDictionary) to refresh only the affected controls.
+FOUNDATION_EXPORT NSNotificationName const VIMMachineSettingsChanged;
+
 typedef NS_ENUM(NSUInteger, VIMSettingsState) {
     VIMSettingsRejected,
     VIMSettingsQueued,

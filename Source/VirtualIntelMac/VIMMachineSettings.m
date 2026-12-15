@@ -260,6 +260,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         self.guestUsername=[NSUserDefaults.standardUserDefaults stringForKey:[@"VIMGuestUsername-" stringByAppendingString:machine.URL.path]]?:@"";
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:@"VIMLibraryChanged" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:@"VIMNetworkChanged" object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(packageRelocated:) name:@"VIMMachineRelocated" object:nil];
         window.title=[NSString stringWithFormat:VIMLocalized(@"ui.configuration", @"“%@” Configuration"),machine.name];
         NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:@"VIMConfigurationToolbar"];
@@ -271,9 +272,44 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }return self;
 }
 - (void)dealloc {[NSNotificationCenter.defaultCenter removeObserver:self];}
+- (BOOL)showsNetworkDetails {
+    return [self.section isEqual:@"Sharing"]&&(self.hardwareIndex==1||
+        (self.hardwareIndex==0&&!self.machine.windowsGuest));
+}
+- (void)machineSettingsChanged:(NSNotification *)note {
+    if(![note.userInfo[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])return;
+    NSSet *keys=note.userInfo[@"Keys"];
+    NSDictionary *changes=note.userInfo[@"Changes"];
+    // Programmatic state changes leave focus intact and do not send actions.
+    for(NSString *key in keys) {
+        NSButton *button=(id)self.fields[key];
+        if([button isKindOfClass:NSButton.class]&&button.action==@selector(saveToggle:))
+            button.state=[changes[key] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
+    }
+    if([self.window.firstResponder isKindOfClass:NSTextView.class])return;
+    if([self.section isEqual:@"Sharing"]&&self.hardwareIndex==0&&self.machine.windowsGuest&&
+       [keys containsObject:@"SharedFolders"]){[self render];return;}
+    if([self showsNetworkDetails]&&([keys containsObject:@"NetworkMode"]||
+       [keys containsObject:@"NetworkConnected"])){[self render];return;}
+    if(![self.section isEqual:@"Hardware"])return;
+    // Only rebuild panes whose layout or available choices depend on the edit.
+    NSDictionary *paneKeys=@{
+        @1:@[@"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter"],
+        @3:@[@"NetworkMode",@"NetworkConnected"],
+        @4:@[@"AudioInputDevice",@"AudioOutputDevice"],
+        @6:@[@"OpticalMedia",@"AdditionalMedia"]
+    };
+    for(NSString *key in paneKeys[@(self.hardwareIndex)])
+        if([keys containsObject:key]){[self render];return;}
+}
 - (void)sessionStateChanged:(NSNotification *)notification {
-    VIMMachine *fresh=[VIMMachine loadURL:self.machine.URL error:nil];
-    if([fresh.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])self.machine=fresh;
+    if([notification.name isEqual:@"VIMNetworkChanged"]) {
+        VIMMachine *sender=notification.object;
+        if(![self showsNetworkDetails]||![sender.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])return;
+    } else {
+        VIMMachine *fresh=[VIMMachine loadURL:self.machine.URL error:nil];
+        if([fresh.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])self.machine=fresh;
+    }
     if(!self.window.firstResponder||![self.window.firstResponder isKindOfClass:NSTextView.class]){
         self.guestUsername=[NSUserDefaults.standardUserDefaults stringForKey:[@"VIMGuestUsername-" stringByAppendingString:self.machine.URL.path]]?:@"";
         [self render];
@@ -814,15 +850,15 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     NSString *key=files?@"FileSharingEnabled":@"SSHEnabled";
     NSString *portKey=files?@"FileSharingPort":@"SSHPort";
-    NSDictionary *ports=VIMSuggestedForwardPorts(self.machine.URL.URLByDeletingLastPathComponent,self.machine.URL);
-    NSNumber *port=(self.renderValues?:self.machine.editableConfiguration)[portKey]?:ports[portKey];
+    NSNumber *port=(self.renderValues?:self.machine.editableConfiguration)[portKey];
     NSButton *enabled=[self toggle:key title:files?VIMLocalized(@"settings.allow-connections-to-this-virtual-mac-s-shared-files", @"Allow connections to this virtual Mac’s shared files"):VIMLocalized(@"settings.allow-ssh-connections-to-this-virtual-mac", @"Allow SSH connections to this virtual Mac")];
-    NSString *address=files?[VIMSMBService URLForMachine:self.machine].absoluteString:
-        [NSString stringWithFormat:@"ssh -p %@ -l '%@' 127.0.0.1",port,self.guestUsername];
+    NSString *address=@"";
     NSString *guestIP=[network[@"GuestAddresses"] firstObject];
     if(!shared)address=guestIP.length?(files?[@"smb://" stringByAppendingString:guestIP]:[NSString stringWithFormat:@"ssh -l '%@' %@",self.guestUsername,guestIP]):@"";
+    else if(port)address=files?[VIMSMBService URLForMachine:self.machine].absoluteString:
+        [NSString stringWithFormat:@"ssh -p %@ -l '%@' 127.0.0.1",port,self.guestUsername];
     BOOL tigerSharing=files&&[self.machine.guest isEqual:@"tiger"];
-    if(tigerSharing&&self.guestUsername.length&&(shared||guestIP.length)) {
+    if(tigerSharing&&self.guestUsername.length&&address.length) {
         // A current host can mount Tiger's home share and transfer files,
         // but its server-browser request to Tiger's native Samba can fail.
         // Connect to the actual share rather than enumerating the server.
@@ -1025,9 +1061,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     [self.window makeFirstResponder:nil];if(self.invalidField)return;
     BOOL files=self.hardwareIndex==0;NSString *key=files?@"FileSharingEnabled":@"SSHEnabled",*portKey=files?@"FileSharingPort":@"SSHPort";
     NSDictionary *c=self.renderValues?:self.machine.editableConfiguration;
-    NSButton *allowed=[NSButton checkboxWithTitle:files?VIMLocalized(@"settings.allow-connections-to-shared-files", @"Allow connections to shared files"):VIMLocalized(@"settings.allow-ssh-connections", @"Allow SSH connections") target:nil action:nil];allowed.state=c[key]?[c[key] boolValue]:YES;
-    NSNumber *port=c[portKey]?:VIMSuggestedForwardPorts(self.machine.URL.URLByDeletingLastPathComponent,self.machine.URL)[portKey];
-    NSTextField *field=[NSTextField textFieldWithString:port.stringValue];[field.widthAnchor constraintEqualToConstant:100].active=YES;
+    BOOL wasEnabled=c[key]?[c[key] boolValue]:YES;
+    NSButton *allowed=[NSButton checkboxWithTitle:files?VIMLocalized(@"settings.allow-connections-to-shared-files", @"Allow connections to shared files"):VIMLocalized(@"settings.allow-ssh-connections", @"Allow SSH connections") target:nil action:nil];allowed.state=wasEnabled;
+    NSString *initialPort=VIMSuggestedForwardPort(portKey,c,self.machine.URL).stringValue?:@"";
+    NSTextField *field=[NSTextField textFieldWithString:initialPort];[field.widthAnchor constraintEqualToConstant:100].active=YES;
     NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"settings.local-port", @"Local port:")],field]]];grid.columnSpacing=12;
     grid.rowAlignment=NSGridRowAlignmentFirstBaseline;
     [grid columnAtIndex:0].width=80;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
@@ -1038,12 +1075,23 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         content:VIMColumn(@[allowed,grid,explanation])];
     __weak typeof(self) weakSelf=self;
     sheet.save=^BOOL(NSWindow *window){
-        NSScanner *scanner=[NSScanner scannerWithString:field.stringValue];long long value=0;NSError *error=nil;
-        if(![scanner scanLongLong:&value]||!scanner.isAtEnd||value<1024||value>65535)
-            error=[NSError errorWithDomain:@"VirtualIntelMac.Settings" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"settings.enter-a-local-port-from-1024-to-65535", @"Enter a local port from 1024 to 65535.")}];
-        if(!error)[weakSelf.machine saveSettings:@{key:@(allowed.state==NSControlStateValueOn),portKey:@(value)} error:&error];
+        BOOL enabled=allowed.state==NSControlStateValueOn;
+        NSMutableDictionary *changes=[NSMutableDictionary dictionary];
+        if(enabled!=wasEnabled)changes[key]=@(enabled);
+        // A suggestion is not an assignment. Preserve any custom port set
+        // while the sheet was open unless the user edited that field.
+        NSNumber *current=weakSelf.machine.editableConfiguration[portKey];
+        NSError *error=nil;
+        if(![field.stringValue isEqual:initialPort]||(enabled&&!wasEnabled&&!current)) {
+            NSScanner *scanner=[NSScanner scannerWithString:field.stringValue];long long value=0;
+            if(![scanner scanLongLong:&value]||!scanner.isAtEnd||value<1024||value>65535)
+                error=[NSError errorWithDomain:@"VirtualIntelMac.Settings" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"settings.enter-a-local-port-from-1024-to-65535", @"Enter a local port from 1024 to 65535.")}];
+            else if(![current isEqual:@(value)])changes[portKey]=@(value);
+        }
+        if(!error&&!changes.count)return YES;
+        if(!error)[weakSelf.machine saveSettings:changes error:&error];
         if(error){VIMPresentError(error,window);return NO;}
-        if(weakSelf.completion)weakSelf.completion();[weakSelf render];return YES;
+        [weakSelf render];return YES;
     };[self presentEditor:sheet];
 }
 - (NSPopUpButton *)audioPopup:(BOOL)input {
@@ -1062,13 +1110,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     [popup selectItem:choice];return popup;
 }
 - (void)audioChanged:(NSPopUpButton *)sender {
-    if([self commitSettings:@{@"AudioEnabled":@YES,sender.identifier:sender.selectedItem.representedObject}])[self render];
+    [self commitSettings:@{@"AudioEnabled":@YES,sender.identifier:sender.selectedItem.representedObject}];
 }
 - (void)networkChanged:(NSPopUpButton *)sender {
     BOOL connected=sender.indexOfSelectedItem!=0;
     NSString *mode=connected?@[@"shared",@"host",@"bridged"][sender.indexOfSelectedItem-1]:VIMNetworkMode(self.machine.editableConfiguration);
     [VIMSession changeNetworkMode:mode connected:connected machine:self.machine window:self.window completion:^(NSError *error){
-        if(error)VIMPresentError(error,self.window);[self render];
+        if(error){VIMPresentError(error,self.window);[self render];}
     }];
 }
 - (void)bridgeChanged:(NSPopUpButton *)sender {
@@ -1106,7 +1154,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSError *error=nil;
         if(!VIMNetworkMACAddressIsValid(mac.stringValue))error=[NSError errorWithDomain:@"VirtualIntelMac.Settings" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"settings.enter-a-valid-mac-address-such-as-52-54-00", @"Enter a valid MAC address, such as 52:54:00:12:34:56. Use a unicast address unique to this network.")}];
         if(!error)[weakSelf.machine saveSettings:@{@"MACAddress":mac.stringValue.uppercaseString} error:&error];
-        if(error){VIMPresentError(error,window);return NO;}if(weakSelf.completion)weakSelf.completion();[weakSelf render];return YES;
+        if(error){VIMPresentError(error,window);return NO;}[weakSelf render];return YES;
     };[self presentEditor:sheet];
 }
 - (void)opticalChanged:(NSPopUpButton *)sender {
@@ -1127,13 +1175,31 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [VIMSession showMachineWindow:self.machine];
     }];
 }
+- (BOOL)includeMissingForwardPort:(NSMutableDictionary *)settings {
+    NSString *portKey=[settings[@"SSHEnabled"] boolValue]?@"SSHPort":
+        ([settings[@"FileSharingEnabled"] boolValue]?@"FileSharingPort":nil);
+    if(!portKey)return YES;
+    NSDictionary *current=self.machine.editableConfiguration;
+    if(current[portKey])return YES;
+    NSNumber *port=VIMSuggestedForwardPort(portKey,current,self.machine.URL);
+    if(!port) {
+        VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Settings" code:1 userInfo:@{
+            @"Setting":portKey,NSLocalizedDescriptionKey:VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual Macs or network services, then try again.")
+        }],self.window);
+        return NO;
+    }
+    settings[portKey]=port;
+    return YES;
+}
 - (void)enableGuestRemoteLogin:(NSButton *)sender {
     sender.enabled=NO;
     [VIMSession enableGuestRemoteLogin:self.machine completion:^(NSError *error){
         sender.enabled=YES;
         if(error){VIMPresentError(error,self.window);return;}
         NSError *saveError=nil;
-        if(![self.machine saveSettings:@{@"SSHEnabled":@YES} error:&saveError]){VIMPresentError(saveError,self.window);return;}
+        NSMutableDictionary *settings=[@{@"SSHEnabled":@YES} mutableCopy];
+        if(![self includeMissingForwardPort:settings])return;
+        if(![self.machine saveSettings:settings error:&saveError]){VIMPresentError(saveError,self.window);return;}
         [self render];
         NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"settings.remote-login-is-on", @"Remote Login is on");
         BOOL restart=![self.machine.configuration[@"SSHEnabled"] boolValue]||
@@ -1311,7 +1377,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([key isEqual:@"MemoryGiB"]){key=@"MemoryMiB";value*=1024;}
     if([self.machine.editableConfiguration[key] longLongValue]==value){self.feedback.stringValue=@"";return;}
     if(![self.machine saveSettings:@{key:@(value)} error:&error]){self.feedback.stringValue=error.localizedDescription;self.invalidField=YES;}
-    else {self.feedback.stringValue=@"";if(self.completion)self.completion();if(port)dispatch_async(dispatch_get_main_queue(),^{[self render];});}
+    else {self.feedback.stringValue=@"";if(port)dispatch_async(dispatch_get_main_queue(),^{[self render];});}
 }
 - (void)saveToggle:(NSButton *)sender {
     BOOL defaultOn=[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled"] containsObject:sender.identifier];
@@ -1329,8 +1395,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(self.machine.windowsGuest&&[sender.identifier isEqual:@"RetinaEnabled"]) {
         settings[@"DisplayMode"]=val?@"retina":@"scaled";
     }
-    NSDictionary *ports=VIMSuggestedForwardPorts(self.machine.URL.URLByDeletingLastPathComponent,self.machine.URL);
-    for(NSString *key in @[@"SSHPort",@"FileSharingPort"])if(!self.machine.editableConfiguration[key])settings[key]=ports[key];
+    if(![self includeMissingForwardPort:settings]){sender.state=prior;return;}
     NSError *error=nil;if(![self.machine saveSettings:settings error:&error]){sender.state=prior;self.feedback.stringValue=error.localizedDescription;return;}
     if([sender.identifier isEqual:@"ClipboardEnabled"]||[sender.identifier isEqual:@"ClipboardSyncEnabled"]) {
         [VIMSession clipboardPreferencesChangedForMachine:self.machine];
@@ -1344,7 +1409,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [VIMSession windowsDisplayPreferencesChangedForMachine:self.machine];
     if([sender.identifier isEqual:@"AutoTier3AOTOnIdleAC"])
         [[VIMAOTOptimizerController sharedController] noteSettingsChangedForMachine:self.machine];
-    if(self.completion)self.completion();[self render];
+    if([sender.identifier isEqual:@"SSHEnabled"]||[sender.identifier isEqual:@"FileSharingEnabled"])[self render];
 }
 - (void)windowsRefreshRateChanged:(NSPopUpButton *)sender {
     NSArray *rates=@[@"auto",@"60",@"75",@"90",@"120",@"144"];
@@ -1356,10 +1421,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)commitSharedFolderEdit:(VIMCollectionEdit)edit {
     NSError *error=nil;
     if([self.machine saveCollectionEdit:edit error:&error]) {
-        if(self.completion)self.completion();
         [VIMSession vmwareToolsPreferencesChangedForMachine:self.machine];
-    } else VIMPresentError(error,self.window);
-    [self render];
+    } else {VIMPresentError(error,self.window);[self render];}
 }
 - (void)addWindowsSharedFolder:(id)sender {
     NSOpenPanel *panel=[NSOpenPanel openPanel];
@@ -1382,7 +1445,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (BOOL)commitSettings:(NSDictionary *)settings {
     NSError *error=nil;if(![self.machine saveSettings:settings error:&error]){VIMPresentError(error,self.window);return NO;}
-    if(self.completion)self.completion();return YES;
+    return YES;
 }
 - (void)processorsChanged:(NSPopUpButton *)sender {[self commitSettings:@{@"CPUCount":@(sender.indexOfSelectedItem+1)}];}
 - (void)diskBusChanged:(NSPopUpButton *)sender {
@@ -1424,7 +1487,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSInteger mib=(NSInteger)MIN(maxMemoryMiB,(NSUInteger)(1024*(NSInteger)llround(sender.doubleValue)));self.memoryValue.integerValue=mib;
     [self commitSettings:@{@"MemoryMiB":@(mib)}];
 }
-- (void)retinaChanged:(NSButton *)sender {if([self commitSettings:@{@"DisplayMode":@[@"space",@"retina",@"scaled"][sender.tag],@"RetinaEnabled":@(sender.tag!=2)}])[self render];}
+- (void)retinaChanged:(NSButton *)sender {[self commitSettings:@{@"DisplayMode":@[@"space",@"retina",@"scaled"][sender.tag],@"RetinaEnabled":@(sender.tag!=2)}];}
 - (void)openGLRendererChanged:(NSPopUpButton *)sender {
     if([self commitSettings:@{@"PassthroughOpenGLEnabled":@(sender.indexOfSelectedItem==0)}])[self render];
 }
@@ -1435,7 +1498,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)restoreDefaults:(id)sender {
     if(self.hardwareIndex==3) {
         if(![self commitSettings:@{@"MACAddress":@"",@"BridgeInterface":@""}])return;
-        [VIMSession changeNetworkMode:@"shared" connected:YES machine:self.machine window:self.window completion:^(NSError *error){if(error)VIMPresentError(error,self.window);[self render];}];return;
+        [VIMSession changeNetworkMode:@"shared" connected:YES machine:self.machine window:self.window completion:^(NSError *error){if(error){VIMPresentError(error,self.window);[self render];}}];return;
     }
     BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
     BOOL retina=!isXP&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
@@ -1445,7 +1508,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1)[VIMSession displayScalingPreferencesChangedForMachine:self.machine];
         if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];
-        [self render];
+        if(self.hardwareIndex==0||self.hardwareIndex==7)[self render];
     }
 }
 - (void)showSharingSection:(id)sender {NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:@"Options"];[self selectSection:item];}

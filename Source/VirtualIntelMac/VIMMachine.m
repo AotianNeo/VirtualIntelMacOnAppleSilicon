@@ -20,6 +20,8 @@
 #include <sys/file.h>
 #include <errno.h>
 
+NSNotificationName const VIMMachineSettingsChanged = @"VIMMachineSettingsChanged";
+
 static BOOL EFIDisk(NSURL *URL) {
     int fd=open(URL.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW);
     if(fd<0)return NO;
@@ -861,6 +863,16 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     if ([self stageSettings:settings collection:edit result:result error:&failure] && result.changes.count)
         [self publishPendingForLaunch:NO result:result error:&failure];
     result.error = failure;
+    if (result.state == VIMSettingsPublished || result.state == VIMSettingsQueued) {
+        NSDictionary *info = @{@"Identifier":self.configuration[@"Identifier"],
+                               @"Keys":[NSSet setWithArray:result.changes.allKeys],
+                               @"Changes":result.changes, @"Published":@(result.state == VIMSettingsPublished)};
+        void (^notify)(void) = ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:VIMMachineSettingsChanged object:self userInfo:info];
+        };
+        if (NSThread.isMainThread) notify();
+        else dispatch_async(dispatch_get_main_queue(), notify);
+    }
     return result;
 }
 

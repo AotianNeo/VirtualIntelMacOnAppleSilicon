@@ -61,6 +61,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface VIMSession : NSWindowController <NSMenuItemValidation>
+@property(nonatomic, readonly) NSString *machineIdentifier;
 @property(nonatomic, readonly) BOOL retinaEnabled;
 @property(nonatomic, readonly) NSString *displayMode;
 @property(nonatomic, readonly) BOOL supportsRetinaDisplay;

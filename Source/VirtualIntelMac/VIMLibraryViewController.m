@@ -229,7 +229,34 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     self.machines=@[];self.visibleMachines=@[];
     for(NSString *name in @[@"VIMLibraryChanged",@"VIMMachineRelocated",NSApplicationDidBecomeActiveNotification])
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refresh:) name:name object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
     [self reloadLibrary];
+}
+- (void)machineSettingsChanged:(NSNotification *)note {
+    // The library displays published hardware. Queued edits wait for the
+    // normal stop notification. No directory scan is needed for a row edit.
+    NSSet *keys=note.userInfo[@"Keys"];
+    if(![note.userInfo[@"Published"] boolValue]||
+       (![keys containsObject:@"CPUCount"]&&![keys containsObject:@"MemoryMiB"]))return;
+    VIMMachine *writer=note.object;
+    for(VIMMachine *machine in self.machines) {
+        if([machine isKindOfClass:VIMUnavailableMac.class]||
+           ![machine.configuration[@"Identifier"] isEqual:note.userInfo[@"Identifier"]])continue;
+        NSUInteger row=[self.visibleMachines indexOfObjectIdenticalTo:machine];
+        if(machine!=writer) {
+            NSMutableArray *updated=[self.machines mutableCopy];
+            updated[[updated indexOfObjectIdenticalTo:machine]]=writer;
+            self.machines=updated;
+            if(row!=NSNotFound) {
+                updated=[self.visibleMachines mutableCopy];
+                updated[row]=writer;
+                self.visibleMachines=updated;
+            }
+        }
+        if(row!=NSNotFound)[self.table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:row]
+            columnIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,self.table.numberOfColumns)]];
+        break;
+    }
 }
 - (void)viewDidAppear {
     [super viewDidAppear];

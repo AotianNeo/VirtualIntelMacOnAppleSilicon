@@ -148,7 +148,52 @@ static BOOL SendHelloWithFD(int sock, int memfd) {
 @property(readonly) VIMMachine *machine;
 @property(readonly) NSTextField *feedback;
 @property(readonly) NSTextView *descriptionEditor;
+@property(readonly) NSDictionary *fields;
 @end
+
+static void CheckPreferenceNotifications(void) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                              legacyOnly:YES locked:YES];
+    WindowsSharingFixture *other = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                            legacyOnly:NO locked:NO];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    __block unsigned edits = 0, scans = 0;
+    id library = [center addObserverForName:@"VIMLibraryChanged" object:nil queue:nil
+                                usingBlock:^(NSNotification *note) { scans++; }];
+    id settings = [center addObserverForName:VIMMachineSettingsChanged object:fixture.machine queue:nil
+                                 usingBlock:^(NSNotification *note) {
+        edits++;
+        NSError *error = nil;
+        NSDictionary *values = [fixture.machine editableConfigurationWithError:&error];
+        CHECK(!error && [values[@"SharedFoldersEnabled"] isEqual:@NO] &&
+              [note.userInfo[@"Keys"] isEqual:[NSSet setWithObject:@"SharedFoldersEnabled"]],
+              "Deliver just the committed key after releasing the configuration lock");
+    }];
+    @try {
+        VIMMachine *reader = [VIMMachine loadURL:fixture.machine.URL error:nil];
+        VIMConfigurationWindow *editor = [[VIMConfigurationWindow alloc] initWithMachine:reader];
+        VIMConfigurationWindow *sibling = [[VIMConfigurationWindow alloc] initWithMachine:other.machine];
+        for (VIMConfigurationWindow *window in @[editor, sibling])
+            [window selectSection:[[NSToolbarItem alloc] initWithItemIdentifier:@"Sharing"]];
+        NSButton *button = editor.fields[@"SharedFoldersEnabled"];
+        NSButton *untouched = sibling.fields[@"SharedFoldersEnabled"];
+        CHECK(button.state && untouched.state, "Both editors begin with sharing enabled");
+        CHECK([fixture.machine saveSettings:@{@"SharedFoldersEnabled":@NO} error:nil] &&
+              ![fixture.machine saveSettings:@{@"SharedFoldersEnabled":@2} error:nil],
+              "Stage one accepted and one rejected edit");
+        CHECK(edits == 1 && !scans && editor.machine == reader &&
+              button == editor.fields[@"SharedFoldersEnabled"] && !button.state &&
+              untouched == sibling.fields[@"SharedFoldersEnabled"] && untouched.state,
+              "Update the matching checkmark in place without re-entry or a library scan");
+        [editor close];
+        [sibling close];
+    } @finally {
+        [center removeObserver:settings];
+        [center removeObserver:library];
+        [fixture tearDown];
+        [other tearDown];
+    }
+}
 
 static void CheckQueuedSettingsInEditor(void) {
     WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
@@ -182,6 +227,7 @@ int main(void) { @autoreleasepool {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     CheckQueuedSettingsInEditor();
+    CheckPreferenceNotifications();
 
     // --- 3(a) Windows Natural Scrolling & momentumPhase cancellation ---
     VIMMetalView *view = [[VIMMetalView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];

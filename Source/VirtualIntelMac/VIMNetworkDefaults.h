@@ -3,6 +3,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Suggestions only: QEMU's eventual bind remains authoritative. Existing
 /// settings are never reassigned behind the user's back.
 NSDictionary<NSString *,NSNumber *> *VIMSuggestedForwardPorts(NSURL *library, NSURL *excludingMachine);
+/// Suggest only the requested SSHPort or FileSharingPort, respecting the
+/// machine's existing assignments. Returns nil if no candidate is available.
+NSNumber *_Nullable VIMSuggestedForwardPort(NSString *key, NSDictionary *configuration, NSURL *machine);
 /// Fill missing defaults without changing explicit opt-outs or assigned ports.
 /// Returns nil if an unassigned local port cannot be allocated.
 NSDictionary *_Nullable VIMNetworkConfigurationWithDefaults(NSDictionary *configuration, NSURL *library, NSURL *machine);
