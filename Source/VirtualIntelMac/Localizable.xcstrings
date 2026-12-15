@@ -10470,6 +10470,42 @@
         }
       }
     },
+    "menu.auto-adjust-windows-ui-size": {
+      "comment": "VIMMenuController.m: Automatically Adjust Windows UI Size",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically Adjust Windows UI Size"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动调整Windows界面大小"
+          }
+        }
+      }
+    },
+    "menu.auto-fit-window": {
+      "comment": "VIMMenuController.m: Auto-Fit Window Resolution",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-Fit Window Resolution"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根据窗口大小自动调整分辨率"
+          }
+        }
+      }
+    },
     "menu.close-window": {
       "comment": "VIMMenuController.m: Close Window",
       "extractionState": "manual",
@@ -11006,6 +11042,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "撤销"
+          }
+        }
+      }
+    },
+    "menu.use-full-resolution-for-retina": {
+      "comment": "VIMMenuController.m: Use Full Resolution for Retina Display",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use Full Resolution for Retina Display"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用Retina显示屏的完整分辨率"
           }
         }
       }
@@ -12432,6 +12486,42 @@
         }
       }
     },
+    "session.add-folder": {
+      "comment": "VIMMachineSettings.m, VIMSession.m: Add Folder",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Folder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加文件夹"
+          }
+        }
+      }
+    },
+    "session.add-shared-folder": {
+      "comment": "VIMSession.m: Add Shared Folder…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Shared Folder…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加共享文件夹…"
+          }
+        }
+      }
+    },
     "session.an-image-couldn-t-be-found": {
       "comment": "VIMSession.m: An image couldn’t be found",
       "extractionState": "manual",
@@ -12504,6 +12594,42 @@
         }
       }
     },
+    "session.asking-windows-to-shut-down": {
+      "comment": "VIMSession.m: Asking Windows to shut down…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Asking Windows to shut down…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在请求Windows关机…"
+          }
+        }
+      }
+    },
+    "session.auto-fit-resolution": {
+      "comment": "VIMSession.m: Auto-Fit Resolution",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-Fit Resolution"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动调整分辨率"
+          }
+        }
+      }
+    },
     "session.automatic-setup-in-progress": {
       "comment": "VIMSession.m: Automatic Setup in Progress…",
       "extractionState": "manual",
@@ -12558,6 +12684,42 @@
         }
       }
     },
+    "session.cancel-file-transfer": {
+      "comment": "VIMSession.m: Cancel file transfer",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel file transfer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消文件传输"
+          }
+        }
+      }
+    },
+    "session.canceling-transfer": {
+      "comment": "VIMSession.m: Canceling transfer…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canceling transfer…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在取消传输…"
+          }
+        }
+      }
+    },
     "session.choose-an-available-image-drive": {
       "comment": "VIMSession.m: Choose an available image drive.",
       "extractionState": "manual",
@@ -12608,6 +12770,42 @@
           "stringUnit": {
             "state": "translated",
             "value": "请选择“更多空间”“Retina”或“缩放”。"
+          }
+        }
+      }
+    },
+    "session.cleaning-up-partial-files": {
+      "comment": "VIMSession.m: Cleaning up partial files in VM…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cleaning up partial files in VM…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在清理虚拟机中未传输完的文件…"
+          }
+        }
+      }
+    },
+    "session.clipboard-sync": {
+      "comment": "VIMSession.m: Clipboard Sync",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clipboard Sync"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剪贴板同步"
           }
         }
       }
@@ -12828,6 +13026,42 @@
         }
       }
     },
+    "session.copying-file-to-vm": {
+      "comment": "VIMSession.m: Copying to VM — %@",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copying to VM — %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在拷贝到虚拟机：%@"
+          }
+        }
+      }
+    },
+    "session.copying-files-to-vm-count": {
+      "comment": "VIMSession.m: Copying (%lu/%lu) — %@",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copying (%lu/%lu) — %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在拷贝（%lu/%lu）：%@"
+          }
+        }
+      }
+    },
     "session.could-not-create-the-vm-session-directory": {
       "comment": "VIMSession.m: Could not create the VM session directory.",
       "extractionState": "manual",
@@ -12986,6 +13220,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "请在虚拟Intel Mac中推出映像，然后选择“断开连接”，再连接其他映像。"
+          }
+        }
+      }
+    },
+    "session.enable-shared-folders": {
+      "comment": "VIMSession.m: Enable Shared Folders (\\\\vmware-host)",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Shared Folders (\\\\vmware-host)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用共享文件夹（\\\\vmware-host）"
           }
         }
       }
@@ -14070,6 +14322,24 @@
         }
       }
     },
+    "session.missing-ovmf-firmware": {
+      "comment": "VIMSession.m: This app is missing OVMF_CODE.fd firmware. Rebuild or reinstall the complete app.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This app is missing OVMF_CODE.fd firmware. Rebuild or reinstall the complete app."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此应用缺少OVMF_CODE.fd固件。请重新构建或重新安装完整的应用。"
+          }
+        }
+      }
+    },
     "session.missing-runtime-resource": {
       "comment": "VIMSession.m: Missing runtime resource: ",
       "extractionState": "manual",
@@ -14102,6 +14372,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "未连接映像"
+          }
+        }
+      }
+    },
+    "session.no-shared-folders": {
+      "comment": "VIMSession.m: No Shared Folders Added",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Shared Folders Added"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未添加共享文件夹"
           }
         }
       }
@@ -14286,6 +14574,24 @@
         }
       }
     },
+    "session.read-only": {
+      "comment": "VIMSession.m: Read-Only",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只读"
+          }
+        }
+      }
+    },
     "session.relative-mouse": {
       "comment": "VIMSession.m: Relative Mouse",
       "extractionState": "manual",
@@ -14336,6 +14642,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "远程登录仍处于关闭状态。请在虚拟Intel Mac的“系统偏好设置”→“共享”中启用；macOS可能需要你在那里批准。"
+          }
+        }
+      }
+    },
+    "session.remove": {
+      "comment": "VIMSession.m: Remove",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除"
           }
         }
       }
@@ -14876,6 +15200,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "共享文件夹"
+          }
+        }
+      }
+    },
+    "session.shared-folders-settings": {
+      "comment": "VIMSession.m: Shared Folders Settings…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared Folders Settings…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享文件夹设置…"
           }
         }
       }
@@ -15744,6 +16086,96 @@
         }
       }
     },
+    "session.transfer-canceled": {
+      "comment": "VIMSession.m: Transfer canceled",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfer canceled"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "传输已取消"
+          }
+        }
+      }
+    },
+    "session.transfer-complete": {
+      "comment": "VIMSession.m: Copied to VM",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copied to VM"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已拷贝到虚拟机"
+          }
+        }
+      }
+    },
+    "session.transfer-failed": {
+      "comment": "VIMSession.m: File transfer interrupted",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File transfer interrupted"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件传输中断"
+          }
+        }
+      }
+    },
+    "session.transfer-files": {
+      "comment": "VIMSession.m: Files",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件"
+          }
+        }
+      }
+    },
+    "session.transfer-preparing": {
+      "comment": "VIMSession.m: Preparing files…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing files…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在准备文件…"
+          }
+        }
+      }
+    },
     "session.try-again-after-the-desktop-appears": {
       "comment": "VIMSession.m: Try again after the desktop appears.",
       "extractionState": "manual",
@@ -15902,6 +16334,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "VMware Tools光盘已插入。请在Windows中打开光驱并运行setup.exe或setup64.exe。"
+          }
+        }
+      }
+    },
+    "session.vmware-tools-connected": {
+      "comment": "VIMSession.m: VMware Tools connected",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VMware Tools connected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VMware Tools已连接"
           }
         }
       }
@@ -16100,6 +16550,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在等待此虚拟Intel Mac的启动磁盘…"
+          }
+        }
+      }
+    },
+    "session.windows-shutdown-unconfirmed": {
+      "comment": "VIMSession.m: Shutdown has not been confirmed. Wait for Windows to finish, or use Force Stop if it is unresponsive.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shutdown has not been confirmed. Wait for Windows to finish, or use Force Stop if it is unresponsive."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未确认关机。请等待Windows完成关机。如果Windows无响应，可以使用“强制停止”。"
           }
         }
       }
@@ -16428,6 +16896,24 @@
         }
       }
     },
+    "settings.add-folder": {
+      "comment": "VIMMachineSettings.m: Add Folder…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Folder…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加文件夹…"
+          }
+        }
+      }
+    },
     "settings.advanced": {
       "comment": "VIMMachineSettings.m: Advanced…",
       "extractionState": "manual",
@@ -16532,6 +17018,42 @@
           "stringUnit": {
             "state": "translated",
             "value": "允许ChimeraVM使用此Mac的麦克风。"
+          }
+        }
+      }
+    },
+    "settings.auto-adjust-windows-ui-size": {
+      "comment": "VIMMachineSettings.m: Automatically adjust user interface size in Windows",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically adjust user interface size in Windows"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动调整Windows用户界面大小"
+          }
+        }
+      }
+    },
+    "settings.auto-fit-guest-resolution": {
+      "comment": "VIMMachineSettings.m: Automatically resize Windows desktop to match window",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically resize Windows desktop to match window"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动调整Windows桌面大小以适应窗口"
           }
         }
       }
@@ -16860,6 +17382,42 @@
         }
       }
     },
+    "settings.cpu.auto-tier3-aot": {
+      "comment": "VIMMachineSettings.m: Automatically optimize AOT cache (Tier-3 LLVM) when shut down, idle, and plugged in",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically optimize AOT cache (Tier-3 LLVM) when shut down, idle, and plugged in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "虚拟机关机且Mac空闲并接通电源时自动优化AOT缓存（Tier-3 LLVM）"
+          }
+        }
+      }
+    },
+    "settings.cpu.auto-tier3-aot.caption": {
+      "comment": "VIMMachineSettings.m: Runs at background priority on Priority Executables and their companion/imported DLLs. Stops immediately if the VM launches, power is unplugged, or you resume using your Mac.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Runs at background priority on Priority Executables and their companion/imported DLLs. Stops immediately if the VM launches, power is unplugged, or you resume using your Mac."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以后台优先级优化“加速名单”中的可执行文件及其配套或导入的DLL。虚拟机启动、Mac断开电源或你重新开始使用Mac时，优化会立即停止。"
+          }
+        }
+      }
+    },
     "settings.cpu.backend.hvf": {
       "extractionState": "manual",
       "localizations": {
@@ -16924,6 +17482,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "软件TCG模拟器"
+          }
+        }
+      }
+    },
+    "settings.cpu.tier3-hot-prompts": {
+      "comment": "VIMMachineSettings.m: Suggest Tier-3 LLVM boost from Performance Monitor icon for sustained high-CPU apps",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suggest Tier-3 LLVM boost from Performance Monitor icon for sustained high-CPU apps"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过性能监控器图标提示为持续占用大量CPU资源的应用启用Tier-3 LLVM加速"
           }
         }
       }
@@ -17014,6 +17590,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "驱动器%lu："
+          }
+        }
+      }
+    },
+    "settings.enable-vmware-shared-folders": {
+      "comment": "VIMMachineSettings.m: Enable Shared Folders (\\\\vmware-host\\Shared Folders)",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Shared Folders (\\\\vmware-host\\Shared Folders)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用共享文件夹（\\\\vmware-host\\Shared Folders）"
           }
         }
       }
@@ -17522,6 +18116,24 @@
         }
       }
     },
+    "settings.no-shared-folders-configured": {
+      "comment": "VIMMachineSettings.m: No shared folders added. Add a folder to access it in Windows at \\\\vmware-host\\Shared Folders.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No shared folders added. Add a folder to access it in Windows at \\\\vmware-host\\Shared Folders."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未添加共享文件夹。添加文件夹后，即可在Windows中通过路径“\\\\vmware-host\\Shared Folders”访问它。"
+          }
+        }
+      }
+    },
     "settings.not-recorded": {
       "comment": "VIMMachineSettings.m: Not recorded",
       "extractionState": "manual",
@@ -17719,6 +18331,42 @@
         }
       }
     },
+    "settings.read-only": {
+      "comment": "VIMMachineSettings.m: Read-Only",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只读"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate": {
+      "comment": "VIMMachineSettings.m: Refresh Rate:",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh Rate:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新率："
+          }
+        }
+      }
+    },
     "settings.remote-login": {
       "comment": "VIMMachineSettings.m: Remote Login",
       "extractionState": "manual",
@@ -17805,6 +18453,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "远程登录已开启"
+          }
+        }
+      }
+    },
+    "settings.remove": {
+      "comment": "VIMMachineSettings.m: Remove",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除"
           }
         }
       }
@@ -17953,6 +18619,24 @@
         }
       }
     },
+    "settings.shared-folders": {
+      "comment": "VIMMachineSettings.m: Shared Folders",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared Folders"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享文件夹"
+          }
+        }
+      }
+    },
     "settings.shared-network-recommended": {
       "comment": "VIMMachineSettings.m: Shared Network (Recommended)",
       "extractionState": "manual",
@@ -17985,6 +18669,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "共享分类"
+          }
+        }
+      }
+    },
+    "settings.show": {
+      "comment": "VIMMachineSettings.m: Show",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示"
           }
         }
       }
@@ -18223,6 +18925,24 @@
         }
       }
     },
+    "settings.use-full-resolution-for-retina": {
+      "comment": "VIMMachineSettings.m: Use full resolution for Retina display",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use full resolution for Retina display"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用Retina显示屏的完整分辨率"
+          }
+        }
+      }
+    },
     "settings.use-the-guest-account-s-short-name-letters-numbers-dots": {
       "comment": "VIMMachineSettings.m: Use the guest account’s short name (letters, numbers, dots, hyphens or underscores).",
       "extractionState": "manual",
@@ -18349,6 +19069,24 @@
         }
       }
     },
+    "settings.vmware-shared-folders": {
+      "comment": "VIMMachineSettings.m: Shared Folders",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared Folders"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享文件夹"
+          }
+        }
+      }
+    },
     "settings.which-mac-to-connect-to": {
       "comment": "VIMMachineSettings.m: Which Mac to connect to",
       "extractionState": "manual",
@@ -18363,6 +19101,60 @@
           "stringUnit": {
             "state": "translated",
             "value": "要连接的Mac"
+          }
+        }
+      }
+    },
+    "settings.windows-hidpi-legacy-hint": {
+      "comment": "VIMMachineSettings.m: Scaling filter and Auto-Fit apply immediately. Windows 7/8 caps DPI scaling at 150%. Changing the scale prompts you to sign out.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scaling filter and Auto-Fit apply immediately. Windows 7/8 caps DPI scaling at 150%. Changing the scale prompts you to sign out."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缩放滤镜和自动调整分辨率的设置立即生效。Windows 7/8的DPI缩放比例最高为150%，更改后会提示你注销。"
+          }
+        }
+      }
+    },
+    "settings.windows-hidpi-live-hint": {
+      "comment": "VIMMachineSettings.m: Windows 10/11 automatically matches this Mac’s Retina scale live via VMware Tools without signing out.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Windows 10/11 automatically matches this Mac’s Retina scale live via VMware Tools without signing out."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Windows 10/11会通过VMware Tools自动实时匹配此Mac的Retina缩放比例，无需注销。"
+          }
+        }
+      }
+    },
+    "settings.windows-svga3d-resolution-and-scaling": {
+      "comment": "VIMMachineSettings.m: Scaling filter and Auto-Fit apply immediately via VMware Tools.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scaling filter and Auto-Fit apply immediately via VMware Tools."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缩放滤镜和自动调整分辨率的设置通过VMware Tools立即生效。"
           }
         }
       }

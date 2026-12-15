@@ -2243,7 +2243,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 if(cand.length&&[NSFileManager.defaultManager fileExistsAtPath:cand]){foundOVMF=cand;break;}
             }
             if(!foundOVMF) {
-                if(error)*error=VIMSessionError(VIMLocalized(@"session.this-app-is-missing-its-firmware-rebuild-or-reinstall-the", @"This app is missing OVMF_CODE.fd firmware. Rebuild or reinstall the complete app."));
+                if(error)*error=VIMSessionError(VIMLocalized(@"session.missing-ovmf-firmware", @"This app is missing OVMF_CODE.fd firmware. Rebuild or reinstall the complete app."));
                 [self cleanUp];return NO;
             }
             [baseArguments addObjectsFromArray:@[
@@ -7363,7 +7363,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
             [self.control execute:@"system_powerdown" arguments:@{} completion:^(id result,NSError *error){
                 if(!self.task.running)return;
                 if(error){self.shutdownRequested=NO;self.shutdownButton.enabled=YES;}
-                self.guestStatus.stringValue=error?VIMLocalized(@"session.shutdown-has-not-been-confirmed-wait-for-your-virtual-mac", @"Shutdown has not been confirmed. Wait for Windows to finish, or use Force Stop if it is unresponsive."):[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
+                self.guestStatus.stringValue=error?VIMLocalized(@"session.windows-shutdown-unconfirmed", @"Shutdown has not been confirmed. Wait for Windows to finish, or use Force Stop if it is unresponsive."):[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
             }];
         };
         if([self.lastRunState isEqual:@"paused"]||[self.lastRunState isEqual:@"suspended"]) {
