@@ -135,7 +135,9 @@ def main():
     for src in c_srcs:
         subprocess.run([
             "clang", "-O2", "-march=armv8.5-a+crc",
-            "-DKERN_SUCCESS=0", "-DQOS_CLASS_UTILITY=0", "-Dpthread_set_qos_class_self_np(a,b)=0",
+            "-DKERN_SUCCESS=0", "-DQOS_CLASS_UTILITY=0", "-DQOS_CLASS_USER_INITIATED=0",
+            "-Dpthread_set_qos_class_self_np(a,b)=0",
+            "-Dpthread_cond_timedwait_relative_np(c,m,t)=pthread_cond_timedwait(c,m,t)",
             f"-I{shim}", f"-I{cdir / 'include'}", f"-I{cdir / 'third_party/zydis'}", f"-I{cdir / 'third_party/box64'}",
             "-c", str(src), "-o", str(tdir / f"{src.name}.o"),
         ], check=True)

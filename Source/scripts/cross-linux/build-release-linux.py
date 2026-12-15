@@ -856,7 +856,7 @@ def build_appkit_and_package(
     run([
         cc, "-O2", "-fobjc-arc", f"-mmacosx-version-min={DEPLOY_TARGET}",
         *[str(o) for o in objs], *fw_args,
-        "-lbsm", "-lcompression", "-lobjc",
+        "-lbsm", "-lcompression", "-lz", "-lobjc",
         "-o", str(app_bin),
     ])
 
