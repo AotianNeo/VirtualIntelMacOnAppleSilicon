@@ -10,6 +10,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// PassthroughOpenGL family; independent of developer instrumentation flags.
 @property(nonatomic, readonly) BOOL preMetalGuest;
 @property(nonatomic, readonly) BOOL passthroughOpenGLEnabled;
+/// Automatically run offline Tier-3 LLVM AOT optimization when shut down, idle, and on AC power (defaults to YES).
+@property(nonatomic, readonly) BOOL autoTier3AOTOnIdleAC;
 /// Explicit CLI-only legacy research session; never enables graphics setup.
 @property(nonatomic, readonly) BOOL openGLResearchGuest;
 @property(nonatomic, readonly) NSDictionary *editableConfiguration;

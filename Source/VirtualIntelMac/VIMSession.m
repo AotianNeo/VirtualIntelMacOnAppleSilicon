@@ -28,6 +28,7 @@
 #import "VIMOpenGLRestartEvidence.h"
 #import "VIMMachineSettings.h"
 #import "VIMPerformanceMonitorController.h"
+#import "VIMAOTOptimizerController.h"
 #import "VIMGuestDiskScanner.h"
 #import "VIMDiskMaintenance.h"
 #import "VIMPlayButton.h"
@@ -767,6 +768,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                  extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment
                             error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    [[VIMAOTOptimizerController sharedController] noteMachineWillStart:machine];
     if(![machine applyPendingChanges:error])return NO;
     machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
     if(!sessions)sessions=[NSMutableDictionary dictionary];
@@ -915,7 +917,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(![png writeToFile:dest options:NSDataWritingAtomic error:&writeErr]) {
             completion(@{@"ok":@NO,@"error":writeErr.localizedDescription?:@"write_failed"});return;
         }
-        completion(@{@"ok":@YES,@"path":dest,@"bytes":@(png.length),@"snapshot":[session performanceMonitorSnapshot]});
+        NSDictionary *snap=[session performanceMonitorSnapshot];
+        completion(@{
+            @"ok":@YES,
+            @"path":dest,
+            @"bytes":@(png.length),
+            @"tier3_blocks":snap[@"tier3_blocks"]?:@0,
+            @"auto_tier3_idle_ac":snap[@"auto_tier3_idle_ac"]?:@YES,
+            @"snapshot":snap,
+        });
     });
 }
 + (void)debugSendTCLOForMachineQuery:(NSString *)query
@@ -1252,6 +1262,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     self.guestComputeActive=NO;
     [self.performanceMonitor noteSessionStateChanged];
+    if(!self.task.running&&self.machine)[[VIMAOTOptimizerController sharedController] noteMachineDidStop:self.machine];
     self.displayConnection.computeStateHandler=^(BOOL computeActive) {
         VIMSession *session=weakSelf;if(!session)return;
         session.guestComputeActive=computeActive;
@@ -5860,6 +5871,8 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     NSString *diskFormat=[cfg[@"DiskFormat"] isKindOfClass:NSString.class]?cfg[@"DiskFormat"]:@"";
     NSDictionary *disp=self.displayView?[self.displayView livePerformanceSnapshot]:@{};
     uint32_t scalePct=self.vmwareTools.lastAppliedDisplayScalePercent?:self.lastRequestedScalePercent;
+    uint32_t tier3Blocks=0;
+    [VIMAOTOptimizerController inspectAOTCacheAtPath:aotPath totalBlocks:NULL tier2Blocks:NULL pinnedBlocks:NULL tier3Blocks:&tier3Blocks];
     return @{
         @"running":@(self.task.running),
         @"pid":@(self.task.running?self.task.processIdentifier:0),
@@ -5871,6 +5884,8 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         @"cpuBackend":VIMCPUBackend(cfg),
         @"x87Mode":VIMX87Mode(cfg),
         @"aotCachePath":aotPath,
+        @"tier3_blocks":@(tier3Blocks),
+        @"auto_tier3_idle_ac":@(self.machine.autoTier3AOTOnIdleAC),
         @"priorityPagesPath":prioPagesPath,
         @"sessionLogPath":logPath,
         @"diskImagePath":diskPath,
@@ -6056,6 +6071,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     self.sleepActivity=nil;
     self.guestComputeActive=NO;
     [self.performanceMonitor noteSessionStateChanged];
+    if(!self.task.running&&self.machine)[[VIMAOTOptimizerController sharedController] noteMachineDidStop:self.machine];
     [self.vmActivityLock lock];
     if(self.vmActivity){id token=self.vmActivity;self.vmActivity=nil;[NSProcessInfo.processInfo endActivity:token];}
     [self.vmActivityLock unlock];

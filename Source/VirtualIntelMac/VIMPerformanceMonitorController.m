@@ -1,6 +1,8 @@
 #import "VIMPerformanceMonitorController.h"
+#import "VIMAOTOptimizerController.h"
 #import "VIMGuestDiskScanner.h"
 #import "VIMMachine.h"
+#import "VIMSession.h"
 #import "VIMLocalization.h"
 #import "VIMCPUBackend.h"
 #import "VIMGuestFamilies.h"
@@ -117,6 +119,15 @@ static BOOL VIMIsChineseLocale(void) {
 
 static NSString *VIMPerfText(NSString *en, NSString *zh) {
     return VIMIsChineseLocale() ? zh : en;
+}
+
+static NSString *VIMFormatTimeAgo(double epochSeconds) {
+    if (epochSeconds <= 0.0) return @"";
+    double delta = fmax(0.0, [NSDate date].timeIntervalSince1970 - epochSeconds);
+    if (delta < 60.0) return VIMPerfText(@"just now", @"刚刚");
+    if (delta < 3600.0) return [NSString stringWithFormat:VIMPerfText(@"%dm ago", @"%d 分钟前"), (int)(delta / 60.0)];
+    if (delta < 86400.0) return [NSString stringWithFormat:VIMPerfText(@"%dh ago", @"%d 小时前"), (int)(delta / 3600.0)];
+    return [NSString stringWithFormat:VIMPerfText(@"%dd ago", @"%d 天前"), (int)(delta / 86400.0)];
 }
 
 static NSTextField *VIMMakeLabel(NSString *text, CGFloat size, NSFontWeight weight, NSColor *color, BOOL monospacedDigits) {
@@ -1046,7 +1057,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 
 #pragma mark - Performance Monitor Controller
 
-@interface VIMPerformanceMonitorController () <NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate>
+@interface VIMPerformanceMonitorController () <NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate>
 @property(nonatomic, strong, readwrite) VIMMachine *machine;
 @property(nonatomic, strong) NSTimer *sampleTimer;
 @property(nonatomic) NSTimeInterval sampleInterval;
@@ -1077,6 +1088,9 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 @property(nonatomic, strong) VIMPerfMeterView *kpiAOTMeter;
 @property(nonatomic, strong) NSTextField *kpiTier2Value;
 @property(nonatomic, strong) NSTextField *kpiTier2Sub;
+@property(nonatomic, strong) NSView *kpiTier3Tile;
+@property(nonatomic, strong) NSTextField *kpiTier3Value;
+@property(nonatomic, strong) NSTextField *kpiTier3Sub;
 @property(nonatomic, strong) NSTextField *kpiCacheValue;
 @property(nonatomic, strong) NSTextField *kpiCacheSub;
 @property(nonatomic, strong) NSTextField *kpiPowerValue;
@@ -1109,6 +1123,11 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 @property(nonatomic, strong) NSButton *restoreDefaultsButton;
 @property(nonatomic, strong) NSTableView *exeTableView;
 @property(nonatomic, strong) NSTextField *emptyTableLabel;
+@property(nonatomic, strong) VIMPerfCardView *tier3PanelView;
+@property(nonatomic, strong) NSButton *tier3AutoCheckbox;
+@property(nonatomic, strong) NSTextField *tier3StatusLabel;
+@property(nonatomic, strong) VIMPerfMeterView *tier3ProgressMeter;
+@property(nonatomic, strong) NSButton *tier3ActionButton;
 @property(nonatomic, copy) NSString *launchedPriorityEnvString;
 @property(nonatomic) BOOL lastRunningState;
 @property(nonatomic, strong, nullable) VIMGuestDiskBrowserSheetController *diskBrowserSheet;
@@ -1167,7 +1186,10 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 @property(nonatomic) uint32_t aotEntryCount;
 @property(nonatomic) uint32_t aotT2EntryCount;
 @property(nonatomic) uint32_t aotPinnedEntryCount;
+@property(nonatomic) uint32_t aotTier3EntryCount;
 @property(nonatomic) uint64_t aotFileBytes;
+@property(nonatomic, copy, nullable) NSDictionary<NSString *, id> *lastTier3Status;
+@property(nonatomic, copy) NSSet<NSString *> *tier3ModuleNamesLower;
 
 @property(nonatomic) time_t lastPrioSidecarMTime;
 @property(nonatomic) off_t lastPrioSidecarSize;
@@ -1216,6 +1238,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 + (NSArray<NSDictionary<NSString *, id> *> *)defaultPriorityExecutables {
     return @[
         @{@"Name": @"7z.exe",         @"Enabled": @YES, @"Level": @"max"},
+        @{@"Name": @"7zFM.exe",       @"Enabled": @YES, @"Level": @"max"},
         @{@"Name": @"geekbench6.exe", @"Enabled": @YES, @"Level": @"max"},
         @{@"Name": @"geekbench7.exe", @"Enabled": @YES, @"Level": @"max"},
         @{@"Name": @"y-cruncher.exe", @"Enabled": @YES, @"Level": @"max"},
@@ -1223,6 +1246,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         @{@"Name": @"ffmpeg.exe",     @"Enabled": @YES, @"Level": @"max"},
         @{@"Name": @"blender.exe",    @"Enabled": @YES, @"Level": @"max"},
         @{@"Name": @"chrome.exe",     @"Enabled": @YES, @"Level": @"high"},
+        @{@"Name": @"supermium.exe",  @"Enabled": @YES, @"Level": @"high"},
         @{@"Name": @"msedge.exe",     @"Enabled": @YES, @"Level": @"high"},
     ];
 }
@@ -1259,7 +1283,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 
 - (instancetype)initWithMachine:(VIMMachine *)machine
                      dataSource:(id<VIMPerformanceMonitorDataSource>)dataSource {
-    NSRect frame = NSMakeRect(0, 0, 790, 775);
+    NSRect frame = NSMakeRect(0, 0, 810, 830);
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:frame
                                                 styleMask:(NSWindowStyleMaskTitled |
                                                            NSWindowStyleMaskClosable |
@@ -1269,7 +1293,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
                                                     defer:NO];
     panel.title = [NSString stringWithFormat:VIMPerfText(@"%@ — Performance Monitor", @"“%@” 性能监控器"),
                    machine.name ?: @"ChimeraVM"];
-    panel.minSize = NSMakeSize(700, 650);
+    panel.minSize = NSMakeSize(720, 700);
     panel.releasedWhenClosed = NO;
     panel.hidesOnDeactivate = NO;
     panel.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorMoveToActiveSpace;
@@ -1287,16 +1311,30 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         _lastAppInfoPublishTime = @"";
         _launchedPriorityEnvString = @"";
         _lastSnapshot = @{};
+        _tier3ModuleNamesLower = [NSSet set];
         _lastIsHVDBT = ![VIMCPUBackend(machine.configuration) isEqualToString:@"tcg"];
         panel.delegate = self;
         [self loadPriorityEntriesFromMachine];
         [self buildUI];
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(handleTier3OptimizerUpdate:)
+                                                   name:VIMAOTOptimizerDidUpdateNotification
+                                                 object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(handleTier3OptimizerUpdate:)
+                                                   name:@"VIMLibraryChanged"
+                                                 object:nil];
     }
     return self;
 }
 
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [self stopMonitoring];
+}
+
+- (uint32_t)cachedTier3BlockCount {
+    return self.aotTier3EntryCount;
 }
 
 - (void)loadPriorityEntriesFromMachine {
@@ -1451,27 +1489,31 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     NSView *kpi1 = [self makeKPITileWithTitle:VIMPerfText(@"Engine & vCPUs", @"执行引擎") valueOut:&_kpiEngineValue subOut:&_kpiEngineSub meterOut:NULL tint:NSColor.systemBlueColor];
     NSView *kpi2 = [self makeKPITileWithTitle:VIMPerfText(@"AOT Disk Cache", @"AOT 磁盘缓存") valueOut:&_kpiAOTValue subOut:&_kpiAOTSub meterOut:&_kpiAOTMeter tint:NSColor.systemGreenColor];
     NSView *kpi3 = [self makeKPITileWithTitle:VIMPerfText(@"Tier-2 Hot Loops", @"Tier-2 热循环") valueOut:&_kpiTier2Value subOut:&_kpiTier2Sub meterOut:NULL tint:NSColor.systemOrangeColor];
-    NSView *kpi4 = [self makeKPITileWithTitle:VIMPerfText(@"Code Cache Ring", @"Code Cache 槽") valueOut:&_kpiCacheValue subOut:&_kpiCacheSub meterOut:NULL tint:NSColor.systemPurpleColor];
+    NSView *kpiTier3 = [self makeKPITileWithTitle:VIMPerfText(@"Tier-3 LLVM", @"Tier-3 LLVM") valueOut:&_kpiTier3Value subOut:&_kpiTier3Sub meterOut:NULL tint:NSColor.systemPurpleColor];
+    self.kpiTier3Tile = kpiTier3;
+    NSView *kpi4 = [self makeKPITileWithTitle:VIMPerfText(@"Code Cache Ring", @"Code Cache 槽") valueOut:&_kpiCacheValue subOut:&_kpiCacheSub meterOut:NULL tint:NSColor.systemIndigoColor];
     NSView *kpi5 = [self makeKPITileWithTitle:VIMPerfText(@"Power & Graphics", @"功耗与图形") valueOut:&_kpiPowerValue subOut:&_kpiPowerSub meterOut:NULL tint:NSColor.systemTealColor];
 
     NSStackView *kpiRow = [NSStackView stackViewWithViews:@[
         kpi1, [self makeVerticalHairline],
         kpi2, [self makeVerticalHairline],
         kpi3, [self makeVerticalHairline],
+        kpiTier3, [self makeVerticalHairline],
         kpi4, [self makeVerticalHairline],
         kpi5
     ]];
     kpiRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     kpiRow.alignment = NSLayoutAttributeTop;
     kpiRow.distribution = NSStackViewDistributionFill;
-    kpiRow.spacing = 8.0;
+    kpiRow.spacing = 6.0;
     kpiRow.translatesAutoresizingMaskIntoConstraints = NO;
     [optCard addSubview:kpiRow];
 
     [NSLayoutConstraint activateConstraints:@[
         [kpi1.widthAnchor constraintEqualToAnchor:kpi2.widthAnchor],
         [kpi2.widthAnchor constraintEqualToAnchor:kpi3.widthAnchor],
-        [kpi3.widthAnchor constraintEqualToAnchor:kpi4.widthAnchor],
+        [kpi3.widthAnchor constraintEqualToAnchor:kpiTier3.widthAnchor],
+        [kpiTier3.widthAnchor constraintEqualToAnchor:kpi4.widthAnchor],
         [kpi4.widthAnchor constraintEqualToAnchor:kpi5.widthAnchor],
     ]];
 
@@ -1668,6 +1710,70 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
                                         11.5, NSFontWeightRegular, NSColor.tertiaryLabelColor, NO);
     self.emptyTableLabel.alignment = NSTextAlignmentCenter;
 
+    // Tier-3 LLVM Offline Optimization Bar
+    self.tier3PanelView = [[VIMPerfCardView alloc] initWithFrame:NSZeroRect];
+    self.tier3PanelView.cornerRadius = 8.0;
+
+    NSImageView *t3Icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    t3Icon.translatesAutoresizingMaskIntoConstraints = NO;
+    t3Icon.image = [NSImage imageWithSystemSymbolName:@"sparkles" accessibilityDescription:@"Tier-3 LLVM"]
+                ?: [NSImage imageWithSystemSymbolName:@"bolt.fill" accessibilityDescription:@"Tier-3 LLVM"];
+    t3Icon.contentTintColor = NSColor.systemPurpleColor;
+    t3Icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightSemibold];
+
+    self.tier3AutoCheckbox = [NSButton checkboxWithTitle:VIMPerfText(@"Auto-optimize Tier-3 LLVM when shut down, idle & plugged in",
+                                                                     @"关机、空闲且接通电源时自动运行 Tier-3 LLVM 离线优化")
+                                                  target:self
+                                                  action:@selector(toggleTier3AutoOptimize:)];
+    self.tier3AutoCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
+    self.tier3AutoCheckbox.controlSize = NSControlSizeSmall;
+    self.tier3AutoCheckbox.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    self.tier3AutoCheckbox.state = self.machine.autoTier3AOTOnIdleAC ? NSControlStateValueOn : NSControlStateValueOff;
+
+    self.tier3StatusLabel = VIMMakeLabel(VIMPerfText(@"Auto · AC + Idle ready", @"自动优化就绪 · 关机插电空闲时运行"),
+                                         10.5, NSFontWeightRegular, NSColor.secondaryLabelColor, YES);
+
+    self.tier3ProgressMeter = [[VIMPerfMeterView alloc] initWithFrame:NSZeroRect];
+    self.tier3ProgressMeter.tintColor = NSColor.systemPurpleColor;
+    self.tier3ProgressMeter.hidden = YES;
+
+    self.tier3ActionButton = [NSButton buttonWithTitle:VIMPerfText(@"Optimize Now…", @"立即优化…")
+                                                target:self
+                                                action:@selector(tier3OptimizeActionClicked:)];
+    self.tier3ActionButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.tier3ActionButton.bezelStyle = NSBezelStyleRounded;
+    self.tier3ActionButton.controlSize = NSControlSizeSmall;
+    self.tier3ActionButton.contentTintColor = NSColor.systemPurpleColor;
+
+    [self.tier3PanelView addSubview:t3Icon];
+    [self.tier3PanelView addSubview:self.tier3AutoCheckbox];
+    [self.tier3PanelView addSubview:self.tier3StatusLabel];
+    [self.tier3PanelView addSubview:self.tier3ProgressMeter];
+    [self.tier3PanelView addSubview:self.tier3ActionButton];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [t3Icon.leadingAnchor constraintEqualToAnchor:self.tier3PanelView.leadingAnchor constant:10],
+        [t3Icon.topAnchor constraintEqualToAnchor:self.tier3PanelView.topAnchor constant:9],
+        [t3Icon.widthAnchor constraintEqualToConstant:16],
+        [t3Icon.heightAnchor constraintEqualToConstant:16],
+
+        [self.tier3AutoCheckbox.leadingAnchor constraintEqualToAnchor:t3Icon.trailingAnchor constant:6],
+        [self.tier3AutoCheckbox.centerYAnchor constraintEqualToAnchor:t3Icon.centerYAnchor],
+        [self.tier3AutoCheckbox.trailingAnchor constraintLessThanOrEqualToAnchor:self.tier3ActionButton.leadingAnchor constant:-10],
+
+        [self.tier3StatusLabel.leadingAnchor constraintEqualToAnchor:self.tier3AutoCheckbox.leadingAnchor constant:18],
+        [self.tier3StatusLabel.topAnchor constraintEqualToAnchor:self.tier3AutoCheckbox.bottomAnchor constant:3],
+        [self.tier3StatusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.tier3ActionButton.leadingAnchor constant:-10],
+
+        [self.tier3ProgressMeter.leadingAnchor constraintEqualToAnchor:self.tier3StatusLabel.leadingAnchor],
+        [self.tier3ProgressMeter.trailingAnchor constraintEqualToAnchor:self.tier3ActionButton.leadingAnchor constant:-12],
+        [self.tier3ProgressMeter.topAnchor constraintEqualToAnchor:self.tier3StatusLabel.bottomAnchor constant:4],
+        [self.tier3ProgressMeter.heightAnchor constraintEqualToConstant:4.0],
+
+        [self.tier3ActionButton.trailingAnchor constraintEqualToAnchor:self.tier3PanelView.trailingAnchor constant:-10],
+        [self.tier3ActionButton.centerYAnchor constraintEqualToAnchor:self.tier3PanelView.centerYAnchor],
+    ]];
+
     [self.priorityListContainer addSubview:exeSub];
     [self.priorityListContainer addSubview:self.addExeField];
     [self.priorityListContainer addSubview:self.addExeButton];
@@ -1675,6 +1781,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     [self.priorityListContainer addSubview:self.restoreDefaultsButton];
     [self.priorityListContainer addSubview:scroll];
     [self.priorityListContainer addSubview:self.emptyTableLabel];
+    [self.priorityListContainer addSubview:self.tier3PanelView];
 
     // ---- Master Auto Layout Constraints ----
     [NSLayoutConstraint activateConstraints:@[
@@ -1816,7 +1923,12 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         [scroll.topAnchor constraintEqualToAnchor:self.addExeField.bottomAnchor constant:8],
         [scroll.leadingAnchor constraintEqualToAnchor:self.priorityListContainer.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:self.priorityListContainer.trailingAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:self.priorityListContainer.bottomAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.tier3PanelView.topAnchor constant:-8],
+
+        [self.tier3PanelView.leadingAnchor constraintEqualToAnchor:self.priorityListContainer.leadingAnchor],
+        [self.tier3PanelView.trailingAnchor constraintEqualToAnchor:self.priorityListContainer.trailingAnchor],
+        [self.tier3PanelView.bottomAnchor constraintEqualToAnchor:self.priorityListContainer.bottomAnchor],
+        [self.tier3PanelView.heightAnchor constraintEqualToConstant:56],
 
         [self.emptyTableLabel.centerXAnchor constraintEqualToAnchor:scroll.centerXAnchor],
         [self.emptyTableLabel.centerYAnchor constraintEqualToAnchor:scroll.centerYAnchor constant:10],
@@ -1827,6 +1939,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     [self applyBottomTabSelection:0];
     [self refreshPriorityTableUI];
     [self refreshLiveProcessesUI];
+    [self refreshTier3OptimizerUI];
 }
 
 - (NSView *)makeVerticalHairline {
@@ -2081,6 +2194,11 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 - (void)refreshAOTCacheHeaderAtPath:(NSString *)aotPath {
     if (!aotPath.length) {
         self.aotValid = NO;
+        self.aotEntryCount = 0;
+        self.aotT2EntryCount = 0;
+        self.aotPinnedEntryCount = 0;
+        self.aotTier3EntryCount = 0;
+        self.aotFileBytes = 0;
         return;
     }
     struct stat st;
@@ -2089,6 +2207,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         self.aotEntryCount = 0;
         self.aotT2EntryCount = 0;
         self.aotPinnedEntryCount = 0;
+        self.aotTier3EntryCount = 0;
         self.aotFileBytes = 0;
         self.lastAOTMTime = 0;
         self.lastAOTSize = 0;
@@ -2101,7 +2220,25 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     self.lastAOTSize = st.st_size;
     self.aotFileBytes = (uint64_t)st.st_size;
     self.aotValid = NO;
+    self.aotEntryCount = 0;
+    self.aotT2EntryCount = 0;
     self.aotPinnedEntryCount = 0;
+    self.aotTier3EntryCount = 0;
+
+    uint32_t total = 0, t2 = 0, pinned = 0, t3 = 0;
+    if ([VIMAOTOptimizerController inspectAOTCacheAtPath:aotPath
+                                             totalBlocks:&total
+                                             tier2Blocks:&t2
+                                            pinnedBlocks:&pinned
+                                             tier3Blocks:&t3]) {
+        self.aotValid = YES;
+        self.aotEntryCount = total;
+        self.aotT2EntryCount = t2;
+        self.aotPinnedEntryCount = pinned;
+        self.aotTier3EntryCount = t3;
+        return;
+    }
+
     int fd = open(aotPath.fileSystemRepresentation, O_RDONLY);
     if (fd < 0) return;
     VIMAotDiskHeader hdr;
@@ -2114,6 +2251,188 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         self.aotPinnedEntryCount = hdr.pinned_entry_count;
         if (hdr.file_bytes > 0) self.aotFileBytes = hdr.file_bytes;
     }
+}
+
+- (void)refreshTier3StatusCache {
+    NSDictionary *status = [[VIMAOTOptimizerController sharedController] lastStatusForMachine:self.machine];
+    self.lastTier3Status = status;
+    NSMutableSet<NSString *> *mods = [NSMutableSet set];
+    if ([status[@"modules"] isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)status[@"modules"]) {
+            if ([item isKindOfClass:NSString.class] && [(NSString *)item length]) {
+                [mods addObject:[(NSString *)item lowercaseString]];
+            }
+        }
+    }
+    self.tier3ModuleNamesLower = mods;
+}
+
+- (void)handleTier3OptimizerUpdate:(NSNotification *)note {
+    (void)note;
+    VIMMachine *fresh = [VIMMachine loadURL:self.machine.URL error:NULL];
+    if (fresh) self.machine = fresh;
+    self.lastAOTMTime = 0;
+    self.lastAOTSize = 0;
+    NSString *aotPath = [[VIMAOTOptimizerController sharedController] aotCachePathForMachine:self.machine];
+    [self refreshAOTCacheHeaderAtPath:aotPath];
+    [self refreshTier3OptimizerUI];
+    [self refreshLiveProcessesUI];
+}
+
+- (void)refreshTier3OptimizerUI {
+    [self refreshTier3StatusCache];
+    VIMAOTOptimizerController *opt = [VIMAOTOptimizerController sharedController];
+    BOOL optimizingThis = [opt isOptimizingMachine:self.machine];
+    BOOL vmRunning = self.lastRunningState || [VIMSession isRunningMachine:self.machine];
+    BOOL autoEnabled = self.machine.autoTier3AOTOnIdleAC;
+    NSDictionary *last = self.lastTier3Status;
+    double lastEpoch = [last[@"lastRunEpoch"] isKindOfClass:NSNumber.class] ? [last[@"lastRunEpoch"] doubleValue] : 0.0;
+    NSString *relTime = VIMFormatTimeAgo(lastEpoch);
+    uint32_t t3Blocks = self.aotTier3EntryCount;
+
+    // 1. Update Tier-3 LLVM KPI tile
+    if (optimizingThis) {
+        self.kpiTier3Value.stringValue = [NSString stringWithFormat:@"%.0f%%", opt.progress * 100.0];
+        self.kpiTier3Value.textColor = NSColor.systemPurpleColor;
+        self.kpiTier3Sub.stringValue = VIMPerfText(@"LLVM -O3 optimizing…", @"LLVM -O3 优化中…");
+    } else if (t3Blocks > 0) {
+        self.kpiTier3Value.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ blocks", @"%@ 块"),
+                                          VIMFormatCountWithCommas(t3Blocks)];
+        self.kpiTier3Value.textColor = NSColor.systemPurpleColor;
+        self.kpiTier3Sub.stringValue = relTime.length
+            ? [NSString stringWithFormat:VIMPerfText(@"Last run %@", @"上次 %@"), relTime]
+            : VIMPerfText(@"LLVM -O3 cached", @"LLVM -O3 已缓存");
+    } else {
+        self.kpiTier3Value.stringValue = VIMPerfText(@"0 blocks", @"0 块");
+        self.kpiTier3Value.textColor = NSColor.secondaryLabelColor;
+        if (!opt.llvmAvailable) {
+            self.kpiTier3Sub.stringValue = VIMPerfText(@"LLVM missing", @"缺少 LLVM");
+        } else if (autoEnabled) {
+            self.kpiTier3Sub.stringValue = VIMPerfText(@"Auto · AC+Idle", @"自动·插电空闲");
+        } else {
+            self.kpiTier3Sub.stringValue = VIMPerfText(@"Manual only", @"仅手动触发");
+        }
+    }
+
+    // Build rich tooltip for the Tier-3 KPI tile
+    NSMutableArray<NSString *> *tipLines = [NSMutableArray array];
+    [tipLines addObject:[NSString stringWithFormat:VIMPerfText(@"Tier-3 LLVM AOT blocks: %@", @"Tier-3 LLVM AOT 块数：%@"),
+                         VIMFormatCountWithCommas(t3Blocks)]];
+    if (lastEpoch > 0.0) {
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateStyle = NSDateFormatterShortStyle;
+        df.timeStyle = NSDateFormatterShortStyle;
+        NSString *when = [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:lastEpoch]];
+        NSString *st = [last[@"status"] isKindOfClass:NSString.class] ? last[@"status"] : @"";
+        [tipLines addObject:[NSString stringWithFormat:VIMPerfText(@"Last run: %@ (%@)", @"上次运行：%@（%@）"), when, st]];
+        uint64_t lifted = [last[@"liftedLoops"] unsignedLongLongValue];
+        uint64_t compiled = [last[@"compiledLoops"] unsignedLongLongValue];
+        uint64_t injected = [last[@"injectedLoops"] unsignedLongLongValue];
+        if (lifted || compiled || injected) {
+            [tipLines addObject:[NSString stringWithFormat:@"Loops: lifted %llu · compiled %llu · injected %llu",
+                                 lifted, compiled, injected]];
+        }
+        NSArray *mods = [last[@"modules"] isKindOfClass:NSArray.class] ? last[@"modules"] : @[];
+        if (mods.count > 0) {
+            NSArray *head = mods.count > 6 ? [mods subarrayWithRange:NSMakeRange(0, 6)] : mods;
+            [tipLines addObject:[NSString stringWithFormat:@"Modules: %@%@",
+                                 [head componentsJoinedByString:@", "],
+                                 mods.count > 6 ? @"…" : @""]];
+        }
+    } else {
+        [tipLines addObject:VIMPerfText(@"No offline Tier-3 LLVM run recorded yet.", @"尚未执行过 Tier-3 LLVM 离线优化。")];
+    }
+    if (opt.llvmVersionString.length) {
+        [tipLines addObject:opt.llvmVersionString];
+    }
+    self.kpiTier3Tile.toolTip = [tipLines componentsJoinedByString:@"\n"];
+
+    // 2. Update Tier-3 Offline Optimization Bar in Priority List tab
+    self.tier3AutoCheckbox.state = autoEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+
+    if (optimizingThis) {
+        self.tier3ActionButton.title = VIMPerfText(@"Cancel", @"取消");
+        self.tier3ActionButton.enabled = YES;
+        self.tier3ProgressMeter.hidden = NO;
+        self.tier3ProgressMeter.fraction = opt.progress;
+        self.tier3StatusLabel.stringValue = opt.statusText.length
+            ? opt.statusText
+            : VIMPerfText(@"Running Tier-3 LLVM optimization…", @"正在执行 Tier-3 LLVM 优化…");
+        self.tier3StatusLabel.textColor = NSColor.systemPurpleColor;
+    } else {
+        self.tier3ActionButton.title = VIMPerfText(@"Optimize Now…", @"立即优化…");
+        self.tier3ProgressMeter.hidden = YES;
+        self.tier3ProgressMeter.fraction = 0.0;
+        BOOL otherRunning = opt.running;
+        self.tier3ActionButton.enabled = (!vmRunning && !otherRunning && opt.llvmAvailable && self.machine.windowsGuest && self.lastIsHVDBT);
+
+        NSString *lastErr = [last[@"error"] isKindOfClass:NSString.class] ? last[@"error"] : @"";
+        NSString *lastState = [last[@"status"] isKindOfClass:NSString.class] ? last[@"status"] : @"";
+
+        if (!opt.llvmAvailable) {
+            self.tier3StatusLabel.stringValue = VIMPerfText(@"Install Homebrew LLVM (brew install llvm)",
+                                                            @"请先安装 Homebrew LLVM（brew install llvm）");
+            self.tier3StatusLabel.textColor = NSColor.systemOrangeColor;
+        } else if (vmRunning) {
+            if (t3Blocks > 0) {
+                self.tier3StatusLabel.stringValue = [NSString stringWithFormat:
+                    VIMPerfText(@"%@ Tier-3 blocks cached · Shut down VM to run Tier-3 optimization",
+                                @"已缓存 %@ 个 Tier-3 块 · 关闭虚拟机后可运行 Tier-3 优化"),
+                    VIMFormatCountWithCommas(t3Blocks)];
+                self.tier3StatusLabel.textColor = NSColor.systemPurpleColor;
+            } else {
+                self.tier3StatusLabel.stringValue = VIMPerfText(@"Shut down VM to run Tier-3 optimization",
+                                                                @"关闭虚拟机后即可运行 Tier-3 离线优化");
+                self.tier3StatusLabel.textColor = NSColor.secondaryLabelColor;
+            }
+        } else if (t3Blocks > 0) {
+            self.tier3StatusLabel.stringValue = relTime.length
+                ? [NSString stringWithFormat:VIMPerfText(@"%@ Tier-3 blocks cached · Last run %@",
+                                                         @"已缓存 %@ 个 Tier-3 块 · 上次运行 %@"),
+                   VIMFormatCountWithCommas(t3Blocks), relTime]
+                : [NSString stringWithFormat:VIMPerfText(@"%@ Tier-3 blocks cached", @"已缓存 %@ 个 Tier-3 块"),
+                   VIMFormatCountWithCommas(t3Blocks)];
+            self.tier3StatusLabel.textColor = NSColor.systemPurpleColor;
+        } else if ([lastState isEqualToString:@"error"] && lastErr.length) {
+            self.tier3StatusLabel.stringValue = [NSString stringWithFormat:VIMPerfText(@"Last run failed: %@", @"上次失败：%@"), lastErr];
+            self.tier3StatusLabel.textColor = NSColor.systemOrangeColor;
+        } else if (autoEnabled) {
+            self.tier3StatusLabel.stringValue = opt.onACPower
+                ? VIMPerfText(@"Auto · AC + Idle ready", @"自动优化就绪 · 已接电源，空闲时自动执行")
+                : VIMPerfText(@"Auto · Waiting for AC power & idle", @"自动优化等待中 · 接通电源且空闲时执行");
+            self.tier3StatusLabel.textColor = NSColor.secondaryLabelColor;
+        } else {
+            self.tier3StatusLabel.stringValue = VIMPerfText(@"Manual · Click Optimize Now while VM is shut down",
+                                                            @"手动模式 · 关机时点击“立即优化…”生成 Tier-3 缓存");
+            self.tier3StatusLabel.textColor = NSColor.secondaryLabelColor;
+        }
+    }
+}
+
+- (void)toggleTier3AutoOptimize:(NSButton *)sender {
+    BOOL enabled = (sender.state == NSControlStateValueOn);
+    NSError *err = nil;
+    if (![self.machine saveSettings:@{@"AutoTier3AOTOnIdleAC": @(enabled)} error:&err]) {
+        sender.state = self.machine.autoTier3AOTOnIdleAC ? NSControlStateValueOn : NSControlStateValueOff;
+        if (err) VIMPresentError(err, self.window);
+        return;
+    }
+    [[VIMAOTOptimizerController sharedController] noteSettingsChangedForMachine:self.machine];
+    [self refreshTier3OptimizerUI];
+}
+
+- (void)tier3OptimizeActionClicked:(id)sender {
+    (void)sender;
+    VIMAOTOptimizerController *opt = [VIMAOTOptimizerController sharedController];
+    if ([opt isOptimizingMachine:self.machine]) {
+        [opt cancelOptimizationForMachine:self.machine reason:@"Cancelled by user"];
+        return;
+    }
+    NSError *err = nil;
+    if (![opt startOptimizationForMachine:self.machine manual:YES error:&err] && err) {
+        VIMPresentError(err, self.window);
+    }
+    [self refreshTier3OptimizerUI];
 }
 
 - (void)refreshPrioritySidecarAtPath:(NSString *)prioPath {
@@ -2517,7 +2836,6 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 
     // ---- Update Section 3: HVDBT & AOT Optimization Engine Strip ----
     BOOL vmtoolsOK = [snap[@"vmtoolsConnected"] boolValue];
-    NSArray *tcloApps = [snap[@"tcloApps"] isKindOfClass:NSArray.class] ? snap[@"tcloApps"] : @[];
     NSUInteger joinedCount = self.hvdbtJoinedCPUs.count;
 
     uint64_t prioLoaded = MAX(self.hvdbtPrioLoaded, (uint64_t)self.prioSidecarPageCount);
@@ -2573,7 +2891,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
                                           VIMFormatCountWithCommas(self.aotEntryCount)];
         }
         self.kpiAOTMeter.fraction = aotFrac;
-        self.clearAOTButton.enabled = !running;
+        self.clearAOTButton.enabled = !running && ![[VIMAOTOptimizerController sharedController] isOptimizingMachine:self.machine];
     } else {
         self.kpiAOTValue.stringValue = VIMPerfText(@"Empty", @"未生成");
         self.kpiAOTSub.stringValue = prioPinned > 0
@@ -2624,6 +2942,9 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
             [self.exeTableView reloadData];
         }
     }
+
+    // KPI 3b: Tier-3 LLVM Offline AOT status & panel
+    [self refreshTier3OptimizerUI];
 
     // KPI 4: Code Cache Ring & Evictions
     if (running && self.hvdbtRingEvictions > 0 && self.hvdbtLastSlotCCCap > 0) {
@@ -2733,8 +3054,18 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     return nil;
 }
 
+- (BOOL)processHasTier3LLVM:(NSString *)name {
+    if (!self.lastIsHVDBT || self.aotTier3EntryCount == 0 || !name.length) return NO;
+    NSString *low = name.lowercaseString;
+    if ([self.tier3ModuleNamesLower containsObject:low]) return YES;
+    NSDictionary *match = [self priorityEntryMatchingName:name];
+    if (match && [match[@"Enabled"] boolValue]) return YES;
+    return NO;
+}
+
 - (NSInteger)tierRankForProcessName:(NSString *)name {
     if (!self.lastIsHVDBT) return 0;
+    if ([self processHasTier3LLVM:name]) return 4;
     NSDictionary *match = [self priorityEntryMatchingName:name];
     if (match && [match[@"Enabled"] boolValue]) {
         return [match[@"Level"] isEqualToString:@"high"] ? 2 : 3;
@@ -3008,6 +3339,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 
     NSDictionary *match = [self priorityEntryMatchingName:name];
     BOOL boosted = (match != nil && [match[@"Enabled"] boolValue]);
+    BOOL hasTier3 = [self processHasTier3LLVM:name];
     BOOL isMax = boosted && ![match[@"Level"] isEqualToString:@"high"];
     BOOL activeInEnv = boosted && [self isEntryActiveInRunningEnv:match];
 
@@ -3015,10 +3347,11 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         NSTableCellView *cell = [[NSTableCellView alloc] initWithFrame:NSZeroRect];
         NSImageView *icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
         icon.translatesAutoresizingMaskIntoConstraints = NO;
-        icon.image = [NSImage imageWithSystemSymbolName:boosted ? @"flame.fill" : @"gearshape.fill" accessibilityDescription:nil];
-        icon.contentTintColor = boosted
-            ? (isMax ? NSColor.systemOrangeColor : NSColor.systemBlueColor)
-            : NSColor.secondaryLabelColor;
+        icon.image = [NSImage imageWithSystemSymbolName:(hasTier3 ? @"bolt.fill" : (boosted ? @"flame.fill" : @"gearshape.fill"))
+                               accessibilityDescription:nil];
+        icon.contentTintColor = hasTier3
+            ? NSColor.systemPurpleColor
+            : (boosted ? (isMax ? NSColor.systemOrangeColor : NSColor.systemBlueColor) : NSColor.secondaryLabelColor);
         icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightMedium];
 
         NSTextField *lbl = VIMMakeLabel(name, 11.5, boosted ? NSFontWeightSemibold : NSFontWeightRegular, NSColor.labelColor, NO);
@@ -3066,6 +3399,10 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         if (!self.lastIsHVDBT) {
             tierText = VIMPerfText(@"○ Standard (QEMU TCG)", @"○ 标准 (QEMU TCG)");
             tierColor = NSColor.secondaryLabelColor;
+        } else if (hasTier3) {
+            weight = NSFontWeightSemibold;
+            tierText = VIMPerfText(@"● Tier-3 LLVM", @"● Tier-3 LLVM");
+            tierColor = NSColor.systemPurpleColor;
         } else if (boosted) {
             weight = NSFontWeightSemibold;
             if (isMax) {

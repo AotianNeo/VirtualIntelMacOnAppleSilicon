@@ -320,6 +320,43 @@ def bundle_aero_runtime(aero_src, dest_aero, *, allow_missing=False):
     return relocated_libs
 
 
+def bundle_tier3_runtime(source, dest_tier3):
+    """Build Tier3LLVM helpers (if present) and copy scripts + binaries into Runtime/tier3/."""
+    tier3_src = source / 'HybridHypervisor/Tier3LLVM'
+    if not tier3_src.is_dir():
+        print(f'Warning: Tier3LLVM directory not found, skipping Tier-3 bundle: {tier3_src}', flush=True)
+        return []
+    build_out = source / 'HybridHypervisor/.build/tier3'
+    if (tier3_src / 'Makefile').is_file():
+        try:
+            run(['/usr/bin/make', '-C', str(tier3_src)])
+        except Exception as exc:
+            print(f'Warning: Tier3LLVM build skipped/failed ({exc}); bundling available scripts only', flush=True)
+
+    dest_tier3.mkdir(parents=True, exist_ok=True)
+    bundled_bins = []
+    for script_name in ('hvdbt-tier3-opt', 't3_compile.py'):
+        src_file = tier3_src / script_name
+        if src_file.is_file():
+            dst_file = dest_tier3 / script_name
+            shutil.copyfile(src_file, dst_file)
+            dst_file.chmod(0o755)
+    for bin_name in ('t3_lift', 't3_aot_inject'):
+        src_bin = build_out / bin_name
+        if src_bin.is_file():
+            dst_bin = dest_tier3 / bin_name
+            shutil.copyfile(src_bin, dst_bin)
+            dst_bin.chmod(0o755)
+            strip_dev_rpaths(dst_bin)
+            for attr in ('com.apple.FinderInfo', 'com.apple.ResourceFork'):
+                if subprocess.run(['/usr/bin/xattr', '-p', attr, str(dst_bin)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    run(['/usr/bin/xattr', '-d', attr, str(dst_bin)])
+            bundled_bins.append(dst_bin)
+    print(f'Bundled Tier-3 LLVM runtime into {dest_tier3} ({len(bundled_bins)} native tools)', flush=True)
+    return bundled_bins
+
+
 def build_hybrid_engine(source, engine_output, skip=False):
     package = engine_output / 'Package'
     lib_engine = package / '.build/release/libEngine.a'
@@ -488,6 +525,7 @@ def find_xp_vmware_tools_iso(explicit):
 
 def stage_and_sign_bundle(
     *,
+    source,
     built_app,
     output_app,
     qemu_src,
@@ -541,6 +579,9 @@ def stage_and_sign_bundle(
             shutil.copyfile(xp_tools_iso, guest_tools_dir / 'VMware-Tools-XP-winPreVista.iso')
             print(f'Bundled Windows XP VMware Tools ISO: {xp_tools_iso}', flush=True)
 
+        # 3c. Bundle Tier-3 LLVM AOT optimizer tools into Runtime/tier3/.
+        tier3_bins = bundle_tier3_runtime(source, runtime / 'tier3')
+
         # 4. Stamp deterministic git version and optional VIMAutoOpenMachine into Info.plist.
         info_path = staged / 'Contents/Info.plist'
         orig = info_path.read_bytes()
@@ -553,7 +594,7 @@ def stage_and_sign_bundle(
         info_path.write_bytes(plistlib.dumps(info, sort_keys=False, fmt=fmt))
 
         # 5. Bottom-up codesigning with Hypervisor entitlement on qemu-system-x86_64 and app bundle.
-        for item in sorted(relocated + aero_dylibs):
+        for item in sorted(relocated + aero_dylibs + tier3_bins):
             if item.parent == runtime / 'bin':
                 continue
             run(['/usr/bin/codesign', '--force', '--sign', identity, str(item)])
@@ -628,6 +669,7 @@ def main():
         skip=args.skip_xcode,
     )
     stage_and_sign_bundle(
+        source=source,
         built_app=built_app,
         output_app=output_app,
         qemu_src=qemu_src,
