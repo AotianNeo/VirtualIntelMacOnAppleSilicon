@@ -71,6 +71,7 @@
 
 static NSMutableDictionary<NSString *,VIMSession *> *sessions;
 static NSMutableDictionary<NSString *,NSUUID *> *pendingRosettaStarts;
+static NSMutableDictionary<NSString *,VIMPerformanceMonitorController *> *performanceMonitors;
 
 @interface VIMSetupNoticeView : NSView
 @property(nonatomic,weak) NSButton *closeButton;
@@ -754,7 +755,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(self!=VIMSession.class)return;
     [NSNotificationCenter.defaultCenter addObserverForName:@"VIMMachineRelocated" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
         VIMSession *session=sessions[note.userInfo[@"Identifier"]];
-        if(session&&!session.task.running){VIMMachine *fresh=[VIMMachine loadURL:note.userInfo[@"URL"] error:nil];if(fresh){session.machine=fresh;[session showStoppedScreen];}}
+        if(session&&!session.task.running){VIMMachine *fresh=[VIMMachine loadURL:note.userInfo[@"URL"] error:nil];if(fresh){session.machine=fresh;[session showStoppedScreen];[self syncPerformanceMonitorForSession:session];}}
     }];
 }
 - (void)updateInstallationActivity {
@@ -810,6 +811,56 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     return self;
 }
++ (void)syncPerformanceMonitorForSession:(VIMSession *)session {
+    if(!session||!session.machine)return;
+    if(!performanceMonitors)performanceMonitors=[NSMutableDictionary dictionary];
+    NSString *key=SessionKey(session.machine);
+    VIMPerformanceMonitorController *monitor=performanceMonitors[key]?:session.performanceMonitor;
+    if(!monitor&&session.task.running) {
+        NSString *idleKey=nil;
+        VIMPerformanceMonitorController *idleMonitor=nil;
+        NSUInteger idleCount=0;
+        for(NSString *candKey in performanceMonitors.allKeys) {
+            VIMPerformanceMonitorController *cand=performanceMonitors[candKey];
+            if(!cand.window.isVisible||cand.window.attachedSheet)continue;
+            if([self isRunningMachine:cand.machine])continue;
+            if([[VIMAOTOptimizerController sharedController] isOptimizingMachine:cand.machine])continue;
+            idleKey=candKey;
+            idleMonitor=cand;
+            idleCount++;
+        }
+        if(idleCount==1&&idleMonitor&&idleKey) {
+            VIMSession *prevOwner=sessions[idleKey];
+            if(prevOwner.performanceMonitor==idleMonitor)prevOwner.performanceMonitor=nil;
+            [performanceMonitors removeObjectForKey:idleKey];
+            monitor=idleMonitor;
+        }
+    }
+    if(monitor) {
+        performanceMonitors[key]=monitor;
+        session.performanceMonitor=monitor;
+        [monitor attachToMachine:session.machine dataSource:session];
+    }
+    [VIMPerformanceMonitorController registerActiveDataSource:session forMachine:session.machine];
+}
++ (VIMPerformanceMonitorController *)showPerformanceMonitorForMachine:(VIMMachine *)machine
+                                                     relativeToWindow:(nullable NSWindow *)parentWindow {
+    NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    if(!performanceMonitors)performanceMonitors=[NSMutableDictionary dictionary];
+    NSString *key=SessionKey(machine);
+    VIMSession *activeSession=sessions[key];
+    VIMMachine *effectiveMachine=activeSession.machine?:machine;
+    VIMPerformanceMonitorController *monitor=performanceMonitors[key]?:activeSession.performanceMonitor;
+    if(!monitor) {
+        monitor=[[VIMPerformanceMonitorController alloc] initWithMachine:effectiveMachine dataSource:activeSession];
+    } else {
+        [monitor attachToMachine:effectiveMachine dataSource:activeSession];
+    }
+    performanceMonitors[key]=monitor;
+    if(activeSession)activeSession.performanceMonitor=monitor;
+    [monitor showMonitorRelativeToWindow:(parentWindow?:activeSession.window)];
+    return monitor;
+}
 + (void)showMachineWindow:(VIMMachine *)machine {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
     if(!sessions)sessions=[NSMutableDictionary dictionary];
@@ -817,6 +868,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     VIMSession *session=sessions[key];
     if(!session){session=[[self alloc] initWithWindow:nil];session.machine=machine;sessions[key]=session;[session showStoppedScreen];}
     else if(!session.task.running){session.machine=machine;[session showStoppedScreen];}
+    [self syncPerformanceMonitorForSession:session];
     [session showWindow:nil];[session.window makeKeyAndOrderFront:nil];
     [session.displayView updateWindowVisibility];
     [session updateVMActivity];
@@ -1136,14 +1188,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Cleanup may have retired routing even when deletion failed. Reload before
     // constructing arguments so a stale library model cannot remount the ISO.
     machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
-    // Each boot owns fresh asynchronous transports; only the native window is
-    // transferred, so callbacks from an old boot cannot mutate the new one.
+    // Each boot owns fresh asynchronous transports; transfer the native window
+    // and rebind any open Performance Monitor controller to the new session.
+    if(!performanceMonitors)performanceMonitors=[NSMutableDictionary dictionary];
+    if(existing.performanceMonitor&&!performanceMonitors[key])performanceMonitors[key]=existing.performanceMonitor;
     VIMSession *session=[[self alloc] initWithWindow:existing.window];session.machine=machine;
     session.bootToFirmwareOnStart=bootToFirmware&&[self machineSupportsFirmwareBootMenu:machine];
     session.debugLaunchEnvironment=extraEnvironment.count?[extraEnvironment copy]:nil;
     if(![VIMNetworkMode(machine.configuration) isEqual:@"shared"]) {
         session.networkClient=[VIMNetworkClient new];session.networkStarting=YES;
-        if(existing)existing.window=nil;sessions[key]=session;[session showStoppedScreen];
+        if(existing){existing.window=nil;existing.performanceMonitor=nil;}
+        sessions[key]=session;[session showStoppedScreen];
+        [self syncPerformanceMonitorForSession:session];
         NSString *bridge=machine.configuration[@"BridgeInterface"];
         if(!bridge.length)bridge=VIMNetworkDefaultBridge()?:@"";
         [session.networkClient startMode:VIMNetworkMode(machine.configuration) bridge:bridge completion:^(NSError *failure){
@@ -1152,13 +1208,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [session cleanUp];[session showStoppedScreen];if(failure)VIMPresentError(failure,session.window);
         }];return YES;
     }
-    if(![session launch:error]){if(existing)[session showStoppedScreen];return NO;}
-    if(existing){existing.window=nil;session.window.windowController=session;session.window.delegate=session;}
+    if(![session launch:error]){if(existing){[session showStoppedScreen];[self syncPerformanceMonitorForSession:existing];}return NO;}
+    if(existing){existing.window=nil;existing.performanceMonitor=nil;session.window.windowController=session;session.window.delegate=session;}
     if(cleanupError) {
         session.guestStatus.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.installer-cleanup-pending", @"Installer cleanup pending: %@"),cleanupError.localizedDescription];
         [session.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Cleanup retry: %@\n",cleanupError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
     }
     sessions[key]=session;
+    [self syncPerformanceMonitorForSession:session];
     NSMutableDictionary *opened=[[NSUserDefaults.standardUserDefaults dictionaryForKey:@"VIMLastOpened"] mutableCopy]?:[NSMutableDictionary dictionary];opened[SessionKey(machine)]=NSDate.date;[NSUserDefaults.standardUserDefaults setObject:opened forKey:@"VIMLastOpened"];
     [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];return YES;
 }
@@ -1715,11 +1772,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             VIMSession *session=weakSelf;if(!session)return;
             session.guestIPAddresses=session.vmwareTools.guestIPAddresses;
             [session publishDebugSessionSnapshot];
+            [session.performanceMonitor noteSessionStateChanged];
         };
         self.vmwareTools.onStateChanged=^{
             VIMSession *session=weakSelf;if(!session)return;
             [session refreshSharingToolbarMenu];
             [session publishDebugSessionSnapshot];
+            [session.performanceMonitor noteSessionStateChanged];
             if(session.vmwareTools.connected&&!session.pointerDeviceSynced) {
                 session.pointerDeviceSynced=YES;
                 [session selectPointerDevice];
@@ -2900,6 +2959,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(appleSilicon&&!emulation) {
         [self startLiveTier3Telemetry];
     }
+    [self.class syncPerformanceMonitorForSession:self];
+    [self.performanceMonitor noteSessionStateChanged];
     if(windowsGuest) {
         [self.displayConnection bindSurfaceRendererPID:self.task.processIdentifier];
     }
@@ -6997,12 +7058,9 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
 - (void)reloadPriorityExecutablesLive {
     [self rebuildAndReloadLivePriorityPagesWithReason:@"priority-list-edit" completion:nil];
 }
-- (IBAction)showPerformanceMonitor:(id)sender {
+- (IBAction)showPerformanceMonitor:(nullable id)sender {
     (void)sender;
-    if(!self.performanceMonitor) {
-        self.performanceMonitor=[[VIMPerformanceMonitorController alloc] initWithMachine:self.machine dataSource:self];
-    }
-    [self.performanceMonitor showMonitorRelativeToWindow:self.window];
+    self.performanceMonitor=[self.class showPerformanceMonitorForMachine:self.machine relativeToWindow:self.window];
 }
 - (NSDictionary<NSString *, id> *)performanceMonitorSnapshot {
     NSDictionary *cfg=self.machine.configuration?:@{};

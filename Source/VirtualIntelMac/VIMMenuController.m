@@ -129,6 +129,9 @@
             NSMenuItem *item=[self add:VIMLocalizedLabel(names[i]) action:@selector(arrange:) key:keys[i] to:arrange.submenu target:self];
             item.keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;item.representedObject=names[i];item.state=[self.library.arrangement isEqual:names[i]]?NSControlStateValueOn:NSControlStateValueOff;
         }
+        [self.viewMenu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *perfItem=[self add:VIMLocalized(@"session.performance-monitor", @"Performance Monitor") action:@selector(showSelectedPerformanceMonitor:) key:@"p" to:self.viewMenu target:self.library];
+        perfItem.keyEquivalentModifierMask=NSEventModifierFlagOption|NSEventModifierFlagCommand;
     }
     [self.viewMenu addItem:NSMenuItem.separatorItem];
     NSMenuItem *compact=[self add:VIMLocalized(@"vimmenucontroller.compact-toolbar", @"Compact Toolbar") action:@selector(toggleCompactToolbar:) key:@"" to:self.viewMenu target:self];

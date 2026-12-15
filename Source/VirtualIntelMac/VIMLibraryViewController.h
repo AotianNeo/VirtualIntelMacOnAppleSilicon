@@ -11,4 +11,5 @@
 - (void)setDensityFromMenu:(NSMenuItem *)sender;
 - (void)arrangeFromMenu:(NSMenuItem *)sender;
 - (void)removeSelectedMachine:(id)sender;
+- (IBAction)showSelectedPerformanceMonitor:(id)sender;
 @end

@@ -14,7 +14,7 @@ for f in "$src"/*.m "$src"/*.c; do
     [[ "$base" == "main.m" ]] && continue
     o="$obj/${base}.o"
     objs+=("$o")
-    if [[ ! -f "$o" || "$f" -nt "$o" || "$src/VIMMetalView.h" -nt "$o" || "$src/VIMSession.h" -nt "$o" ]]; then
+    if [[ ! -f "$o" || "$f" -nt "$o" || "$src/VIMMetalView.h" -nt "$o" || "$src/VIMSession.h" -nt "$o" || "$src/VIMPerformanceMonitorController.h" -nt "$o" ]]; then
         if [[ "$f" == *.m ]]; then
             xcrun clang -fobjc-arc -fmodules -mmacosx-version-min=11.0 -arch arm64 \
                 -I "$src" -I "$root/Source/Shared" -c "$f" -o "$o"

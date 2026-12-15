@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 @class VIMMachine;
+@class VIMPerformanceMonitorController;
 @class VIMVMwareToolsController;
 NS_ASSUME_NONNULL_BEGIN
 
@@ -81,6 +82,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
 /// Opens/focuses the window without starting an emulator or acquiring the disk.
 + (void)showMachineWindow:(VIMMachine *)machine;
+/// Opens/focuses the live Performance Monitor panel for machine (even before starting the VM).
++ (VIMPerformanceMonitorController *)showPerformanceMonitorForMachine:(VIMMachine *)machine
+                                                     relativeToWindow:(nullable NSWindow *)parentWindow;
 /// Read-only toolbar layout inspection, without booting or opening menus.
 + (NSDictionary *)inspectToolbarForMachine:(VIMMachine *)machine;
 /// YES accepts the request; Apple silicon first verifies Rosetta asynchronously.
@@ -148,7 +152,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)forceStop:(id)sender;
 - (IBAction)showInstallationGuide:(id)sender;
 - (IBAction)showSessionDetails:(id)sender;
-- (IBAction)showPerformanceMonitor:(id)sender;
+- (IBAction)showPerformanceMonitor:(nullable id)sender;
 - (IBAction)finishGraphicsSetup:(id)sender;
 - (IBAction)checkGraphicsSetup:(id)sender;
 - (IBAction)showGuestDiagnostics:(id)sender;

@@ -1211,9 +1211,116 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 @property(nonatomic) uint64_t lastReportedPrioHash;
 @end
 
+NSNotificationName const VIMPerformanceMonitorDataSourceDidChangeNotification =
+    @"VIMPerformanceMonitorDataSourceDidChange";
+
+static NSMapTable<NSString *, id<VIMPerformanceMonitorDataSource>> *sActiveDataSources;
+static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
+
 @implementation VIMPerformanceMonitorController
 
-#pragma mark - Class Helpers
+#pragma mark - Live DataSource Registry & Class Helpers
+
++ (NSString *)machineRegistryKeyForMachine:(nullable VIMMachine *)machine {
+    if (!machine) return @"";
+    id rawIdent = machine.configuration[@"Identifier"];
+    if ([rawIdent isKindOfClass:NSString.class] && [(NSString *)rawIdent length] > 0) {
+        return (NSString *)rawIdent;
+    }
+    return machine.URL.URLByResolvingSymlinksInPath.path ?: @"";
+}
+
++ (nullable id<VIMPerformanceMonitorDataSource>)activeDataSourceForMachine:(nullable VIMMachine *)machine {
+    NSString *key = [self machineRegistryKeyForMachine:machine];
+    if (!key.length) return nil;
+    @synchronized(VIMPerformanceMonitorController.class) {
+        return [sActiveDataSources objectForKey:key];
+    }
+}
+
++ (void)registerActiveDataSource:(nullable id<VIMPerformanceMonitorDataSource>)dataSource
+                      forMachine:(VIMMachine *)machine {
+    NSString *key = [self machineRegistryKeyForMachine:machine];
+    if (!key.length) return;
+    NSArray<VIMPerformanceMonitorController *> *monitors = nil;
+    @synchronized(VIMPerformanceMonitorController.class) {
+        if (!sActiveDataSources) {
+            sActiveDataSources = [NSMapTable strongToWeakObjectsMapTable];
+        }
+        if (!sLiveMonitors) {
+            sLiveMonitors = [NSHashTable weakObjectsHashTable];
+        }
+        if (dataSource) {
+            [sActiveDataSources setObject:dataSource forKey:key];
+        } else {
+            [sActiveDataSources removeObjectForKey:key];
+        }
+        monitors = sLiveMonitors.allObjects;
+    }
+    void (^applyOnMain)(void) = ^{
+        NSUInteger matched = 0;
+        for (VIMPerformanceMonitorController *mon in monitors) {
+            NSString *monKey = [self machineRegistryKeyForMachine:mon.machine];
+            if ([monKey isEqualToString:key]) {
+                matched++;
+                [mon attachToMachine:machine dataSource:dataSource];
+            }
+        }
+        if (matched == 0 && dataSource != nil) {
+            NSDictionary *incomingSnap = [dataSource performanceMonitorSnapshot] ?: @{};
+            if ([incomingSnap[@"running"] boolValue]) {
+                NSMutableArray<VIMPerformanceMonitorController *> *idleVisible = [NSMutableArray array];
+                for (VIMPerformanceMonitorController *mon in monitors) {
+                    if (!mon.window.isVisible || mon.window.attachedSheet != nil) continue;
+                    if (mon.lastRunningState) continue;
+                    NSDictionary *curSnap = [mon.dataSource performanceMonitorSnapshot] ?: @{};
+                    if ([curSnap[@"running"] boolValue]) continue;
+                    if ([[VIMAOTOptimizerController sharedController] isOptimizingMachine:mon.machine]) continue;
+                    [idleVisible addObject:mon];
+                }
+                if (idleVisible.count == 1) {
+                    [idleVisible.firstObject attachToMachine:machine dataSource:dataSource];
+                }
+            }
+        }
+        NSMutableDictionary *info = [@{@"MachineKey": key} mutableCopy];
+        if (machine) info[@"Machine"] = machine;
+        [NSNotificationCenter.defaultCenter postNotificationName:VIMPerformanceMonitorDataSourceDidChangeNotification
+                                                          object:dataSource
+                                                        userInfo:info];
+    };
+    if (NSThread.isMainThread) {
+        applyOnMain();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), applyOnMain);
+    }
+}
+
++ (void)unregisterActiveDataSource:(id<VIMPerformanceMonitorDataSource>)dataSource
+                        forMachine:(VIMMachine *)machine {
+    if (!dataSource) return;
+    NSString *key = [self machineRegistryKeyForMachine:machine];
+    NSArray<VIMPerformanceMonitorController *> *monitors = nil;
+    @synchronized(VIMPerformanceMonitorController.class) {
+        if (key.length && [sActiveDataSources objectForKey:key] == dataSource) {
+            [sActiveDataSources removeObjectForKey:key];
+        }
+        monitors = sLiveMonitors.allObjects;
+    }
+    void (^applyOnMain)(void) = ^{
+        for (VIMPerformanceMonitorController *mon in monitors) {
+            if (mon.dataSource == dataSource) {
+                mon.dataSource = nil;
+                [mon noteSessionStateChanged];
+            }
+        }
+    };
+    if (NSThread.isMainThread) {
+        applyOnMain();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), applyOnMain);
+    }
+}
 
 + (NSString *)sanitizedExecutableName:(NSString *)raw {
     if (![raw isKindOfClass:NSString.class]) return @"";
@@ -1297,7 +1404,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 #pragma mark - Lifecycle
 
 - (instancetype)initWithMachine:(VIMMachine *)machine
-                     dataSource:(id<VIMPerformanceMonitorDataSource>)dataSource {
+                     dataSource:(nullable id<VIMPerformanceMonitorDataSource>)dataSource {
     NSRect frame = NSMakeRect(0, 0, 860, 860);
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:frame
                                                 styleMask:(NSWindowStyleMaskTitled |
@@ -1317,7 +1424,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 
     if ((self = [super initWithWindow:panel])) {
         _machine = machine;
-        _dataSource = dataSource;
+        _dataSource = dataSource ?: [self.class activeDataSourceForMachine:machine];
         _sampleInterval = 0.5;
         _hvdbtJoinedCPUs = [NSMutableSet set];
         _priorityEntries = [NSMutableArray array];
@@ -1332,6 +1439,12 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         _tier3ModuleNamesLower = [NSSet set];
         _lastIsHVDBT = ![VIMCPUBackend(machine.configuration) isEqualToString:@"tcg"];
         panel.delegate = self;
+        @synchronized(VIMPerformanceMonitorController.class) {
+            if (!sLiveMonitors) {
+                sLiveMonitors = [NSHashTable weakObjectsHashTable];
+            }
+            [sLiveMonitors addObject:self];
+        }
         [self loadPriorityEntriesFromMachine];
         [self buildUI];
         [NSNotificationCenter.defaultCenter addObserver:self
@@ -1342,8 +1455,86 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
                                                selector:@selector(handleTier3OptimizerUpdate:)
                                                    name:@"VIMLibraryChanged"
                                                  object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(handleDataSourceRegistryChange:)
+                                                   name:VIMPerformanceMonitorDataSourceDidChangeNotification
+                                                 object:nil];
     }
     return self;
+}
+
+- (void)handleDataSourceRegistryChange:(NSNotification *)note {
+    NSString *changedKey = [note.userInfo[@"MachineKey"] isKindOfClass:NSString.class] ? note.userInfo[@"MachineKey"] : @"";
+    NSString *myKey = [self.class machineRegistryKeyForMachine:self.machine];
+    if (!changedKey.length || ![changedKey isEqualToString:myKey]) return;
+    VIMMachine *updatedMachine = [note.userInfo[@"Machine"] isKindOfClass:VIMMachine.class] ? note.userInfo[@"Machine"] : self.machine;
+    id<VIMPerformanceMonitorDataSource> activeDS = [self.class activeDataSourceForMachine:updatedMachine];
+    [self attachToMachine:updatedMachine dataSource:activeDS];
+}
+
+- (void)attachToMachine:(VIMMachine *)machine
+             dataSource:(nullable id<VIMPerformanceMonitorDataSource>)dataSource {
+    NSString *oldKey = [self.class machineRegistryKeyForMachine:self.machine];
+    NSString *newKey = [self.class machineRegistryKeyForMachine:machine];
+    BOOL machineIdentityChanged = (machine != nil && newKey.length > 0 && ![oldKey isEqualToString:newKey]);
+    id<VIMPerformanceMonitorDataSource> resolvedDS = dataSource ?: [self.class activeDataSourceForMachine:(machine ?: self.machine)];
+    BOOL dataSourceChanged = (self.dataSource != resolvedDS);
+
+    if (machine) {
+        self.machine = machine;
+        self.window.title = [NSString stringWithFormat:VIMPerfText(@"%@ — Performance Monitor", @"“%@” 性能监控器"),
+                             machine.name ?: @"ChimeraVM"];
+        [self.window setFrameAutosaveName:[NSString stringWithFormat:@"PerfMonitor-%@",
+                                           machine.configuration[@"Identifier"] ?: (machine.name ?: @"VM")]];
+        self.lastIsHVDBT = ![VIMCPUBackend(machine.configuration) isEqualToString:@"tcg"];
+    }
+    self.dataSource = resolvedDS;
+
+    if (machineIdentityChanged) {
+        if (self.diskBrowserSheet && self.window.attachedSheet == self.diskBrowserSheet.window) {
+            [self.window endSheet:self.diskBrowserSheet.window];
+        }
+        self.diskBrowserSheet = nil;
+        self.lastPID = 0;
+        self.lastRunningState = NO;
+        self.launchedPriorityEnvString = @"";
+        self.lastSnapshot = @{};
+        self.lastLiveHVDBTStatus = @{};
+        self.lastAOTMTime = 0;
+        self.lastAOTSize = 0;
+        self.aotValid = NO;
+        self.lastPrioSidecarMTime = 0;
+        self.lastPrioSidecarSize = 0;
+        self.prioSidecarPageCount = 0;
+        self.trackedLogPath = nil;
+        self.trackedLogOffset = 0;
+        self.rawGuestProcesses = @[];
+        self.filteredGuestProcesses = @[];
+        self.lastAppInfoPublishTime = @"";
+        self.selectedHeatmapProcessName = nil;
+        [self resetProcessTracking];
+        [self.cpuCard.graphView resetHistory];
+        [self.memCard.graphView resetHistory];
+        [self.gpuCard.graphView resetHistory];
+        [self.ioCard.graphView resetHistory];
+        [self loadPriorityEntriesFromMachine];
+        [self refreshPriorityTableUI];
+        [self refreshLiveProcessesUI];
+    } else if (machine) {
+        [self loadPriorityEntriesFromMachine];
+        [self refreshPriorityTableUI];
+    }
+
+    if (self.window.isVisible) {
+        [self startTimerIfNeeded];
+        if (machineIdentityChanged || dataSourceChanged) {
+            [self sampleNow];
+            if (self.lastRunningState && self.rawGuestProcesses.count == 0 &&
+                [self.dataSource respondsToSelector:@selector(performanceMonitorRefreshGuestProcesses)]) {
+                [self.dataSource performanceMonitorRefreshGuestProcesses];
+            }
+        }
+    }
 }
 
 - (void)dealloc {
@@ -2400,11 +2591,18 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         [weakSelf sampleNow];
     }];
     self.sampleTimer.tolerance = self.sampleInterval * 0.15;
+    [NSRunLoop.mainRunLoop addTimer:self.sampleTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)stopMonitoring {
     [self.sampleTimer invalidate];
     self.sampleTimer = nil;
+}
+
+- (void)windowDidDeminiaturize:(NSNotification *)notification {
+    (void)notification;
+    [self startTimerIfNeeded];
+    [self sampleNow];
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -2824,7 +3022,9 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 
     for (NSString *line in [chunk componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
         if (!line.length) continue;
-        if ([line containsString:@"Bundled runtime:"]) {
+        if ([line containsString:@"Bundled runtime:"] ||
+            [line containsString:@"Development override runtime:"] ||
+            [line containsString:@"[ChimeraVM] Memory ordering:"]) {
             // New boot section inside session.log — reset per-boot live counters cleanly.
             self.hvdbtTakenOver = NO;
             [self.hvdbtJoinedCPUs removeAllObjects];
@@ -2906,6 +3106,10 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 }
 
 - (void)sampleNow {
+    id<VIMPerformanceMonitorDataSource> registeredDS = [self.class activeDataSourceForMachine:self.machine];
+    if (registeredDS && registeredDS != self.dataSource) {
+        self.dataSource = registeredDS;
+    }
     NSDictionary *snap = [self.dataSource performanceMonitorSnapshot] ?: @{};
     self.lastSnapshot = snap;
     BOOL running = [snap[@"running"] boolValue];
@@ -2931,12 +3135,17 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
             [self applyBottomTabSelection:autoTab];
         }
         [self refreshPriorityTableUI];
+        if (runningStateChanged && running && self.rawGuestProcesses.count == 0 &&
+            [self.dataSource respondsToSelector:@selector(performanceMonitorRefreshGuestProcesses)]) {
+            [self.dataSource performanceMonitorRefreshGuestProcesses];
+        }
     }
 
     if (pid != self.lastPID) {
+        pid_t prevPID = self.lastPID;
         self.lastPID = pid;
         [self resetProcessTracking];
-        if (pid <= 0) {
+        if (pid <= 0 || prevPID > 0) {
             [self.cpuCard.graphView resetHistory];
             [self.memCard.graphView resetHistory];
             [self.gpuCard.graphView resetHistory];

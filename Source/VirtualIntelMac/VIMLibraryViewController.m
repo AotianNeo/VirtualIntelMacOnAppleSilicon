@@ -616,6 +616,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         [menu addItemWithTitle:fwTitle action:@selector(startMachineToUEFIFirmware:) keyEquivalent:@""].target=self;
     }
     [menu addItemWithTitle:VIMLocalized(@"library.open-window", @"Open Window") action:@selector(openMachineWindow:) keyEquivalent:@""].target=self;
+    [menu addItemWithTitle:VIMLocalized(@"session.performance-monitor", @"Performance Monitor") action:@selector(showSelectedPerformanceMonitor:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:VIMLocalized(@"library.configure", @"Configure…") action:@selector(machineSettings:) keyEquivalent:@""].target=self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:VIMLocalized(@"library.rename", @"Rename…") action:@selector(renameMachine:) keyEquivalent:@""].target=self;
@@ -628,6 +629,11 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     if(!self.selected)return;
     if([self.selected isKindOfClass:VIMUnavailableMac.class]){[self locateUnavailable:(VIMUnavailableMac *)self.selected];return;}
     [VIMSession showMachineWindow:self.selected];
+}
+- (IBAction)showSelectedPerformanceMonitor:(nullable id)sender {
+    (void)sender;
+    if(!self.selected||[self.selected isKindOfClass:VIMUnavailableMac.class])return;
+    [VIMSession showPerformanceMonitorForMachine:self.selected relativeToWindow:self.view.window];
 }
 - (void)startMachine:(id)sender {
     if(!self.selected)return;NSError *error=nil;
@@ -705,6 +711,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if(item.action==@selector(removeSelectedMachine:))return self.selected!=nil&&![VIMSession isRunningMachine:self.selected];
+    if(item.action==@selector(showSelectedPerformanceMonitor:))return self.selected!=nil&&![self.selected isKindOfClass:VIMUnavailableMac.class];
     return YES;
 }
 @end
