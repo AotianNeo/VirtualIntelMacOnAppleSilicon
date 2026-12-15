@@ -168,7 +168,7 @@ static NSError *VIMQMPTransportError(NSString *message) {
     for(unsigned events=0;events<1024;events++) {
         NSDictionary *response=[self readObject:error];if(!response)return nil;
         if(response[@"event"]) {
-            if(!self.guestAgent&&[@[@"RESET",@"SHUTDOWN",@"SUSPEND",@"WAKEUP",@"GUEST_PANICKED",@"WATCHDOG",@"DEVICE_TRAY_MOVED"] containsObject:response[@"event"]]) {
+            if(!self.guestAgent&&[@[@"RESET",@"SHUTDOWN",@"SUSPEND",@"WAKEUP",@"STOP",@"RESUME",@"GUEST_PANICKED",@"WATCHDOG",@"DEVICE_TRAY_MOVED"] containsObject:response[@"event"]]) {
                 void (^handler)(NSDictionary *)=self.lifecycleEventHandler;
                 if(handler)dispatch_async(dispatch_get_main_queue(),^{handler(response);});
             }

@@ -251,6 +251,30 @@ BASELINE_TESTS = [
         adcx r12d, eax
         adox r13d, ecx
     """),
+    ("narrow_sbb_self_flags", """
+        ; Test narrow 8/16-bit sbb r, r (CF=0 and CF=1) preserving upper GPR bits & exact flags (AF/PF/ZF/SF/CF/OF)
+        mov rax, 0x1122334455667788
+        mov rbx, 0xaabbccddeeff0011
+        clc
+        sbb al, al
+        pushfq
+        pop r8
+        clc
+        sbb bx, bx
+        pushfq
+        pop r9
+        stc
+        sbb al, al
+        pushfq
+        pop r10
+        stc
+        sbb bx, bx
+        pushfq
+        pop r11
+        stc
+        sbb cx, cx
+        adc r12, 0
+    """),
     ("sha_ni_sha1_all", """
         sha1nexte xmm0, xmm1
         sha1msg1 xmm2, xmm3
@@ -410,6 +434,23 @@ BASELINE_TESTS = [
         mov eax, 4
         xor edx, edx
         xrstor [rel xsave_buf]
+    """),
+    ("vzeroupper_rearm_ymm_after_branch", """
+        ; VZEROUPPER clears MON_FP_AVX_YMM; subsequent branched 256-bit write must cleanly zero v16..v23 and re-arm
+        vmovdqu ymm0, [rel scratch_buf]
+        vmovdqu ymm1, [rel scratch_buf + 32]
+        vzeroupper
+        xor eax, eax
+        test eax, eax
+        jnz .Lskip_branch
+        vmovdqu ymm2, [rel scratch_buf]
+        jmp .Lrearm_next
+    .Lskip_branch:
+        vpaddd ymm3, ymm3, ymm4
+    .Lrearm_next:
+        vpaddd ymm3, ymm2, ymm0
+        vmovdqu ymm4, [rel scratch_buf + 64]
+        vpaddd ymm5, ymm4, ymm1
     """),
     ("avx2_cvt_vec", """
         mov rax, 0x00000007fffffffd

@@ -903,8 +903,12 @@ void vim_free_guest_exe_list(VIMGuestExeList *list) {
 #define VIM_XXH_P4        0x85EBCA77C2B2AE63ULL
 #define VIM_XXH_P5        0x27D4EB2F165667C5ULL
 
-#define VIM_PRIO_MAX_PAGES_PER_EXE 131072U
-#define VIM_PRIO_MAX_TOTAL_PAGES   262144U
+#define VIM_PRIO_MAX_PAGES_PER_EXE         131072U
+#define VIM_PRIO_MAX_TOTAL_PAGES           262144U
+#define VIM_PRIO_MAX_COMPANION_DLL_BYTES   (32ULL << 20)
+#define VIM_PRIO_MAX_COMPANION_TOTAL_BYTES (128ULL << 20)
+#define VIM_PRIO_HASH_MAX_PAGES_PER_MOD    8192U
+#define VIM_PRIO_HASH_MAX_TOTAL_PAGES      16384U
 
 typedef struct {
     char     magic[8];
@@ -1466,6 +1470,8 @@ static bool pe_hash_executable_pages(DiskReader *disk,
                                      uint32_t cluster_bytes,
                                      const NtfsFileData *fd,
                                      uint8_t tier,
+                                     size_t max_mod_pages,
+                                     size_t max_total_pages,
                                      PrioHashSet *out_set,
                                      uint8_t *scratch_256k) {
     if (fd->real_size < 128) return false;
@@ -1504,7 +1510,10 @@ static bool pe_hash_executable_pages(DiskReader *disk,
     size_t exe_pages_hashed = 0;
     uint8_t page[4096];
 
-    for (uint16_t s = 0; s < num_secs && exe_pages_hashed < VIM_PRIO_MAX_PAGES_PER_EXE && out_set->count < VIM_PRIO_MAX_TOTAL_PAGES; s++) {
+    if (max_mod_pages == 0) max_mod_pages = VIM_PRIO_MAX_PAGES_PER_EXE;
+    if (max_total_pages == 0) max_total_pages = VIM_PRIO_MAX_TOTAL_PAGES;
+
+    for (uint16_t s = 0; s < num_secs && exe_pages_hashed < max_mod_pages && out_set->count < max_total_pages; s++) {
         const uint8_t *sh = sec_tbl + (size_t)s * 40U;
         uint32_t virt_sz = rd_le32(sh + 8);
         uint32_t virt_addr = rd_le32(sh + 12);
@@ -1530,7 +1539,7 @@ static bool pe_hash_executable_pages(DiskReader *disk,
             // Low-alignment PE: Windows maps the raw file 1:1 from offset 0.
             uint64_t p_start = (uint64_t)virt_addr & ~0xFFFULL;
             uint64_t p_end = ((uint64_t)virt_addr + mapped_sz + 0xFFFULL) & ~0xFFFULL;
-            for (uint64_t vp = p_start; vp < p_end && exe_pages_hashed < VIM_PRIO_MAX_PAGES_PER_EXE && out_set->count < VIM_PRIO_MAX_TOTAL_PAGES; vp += 4096ULL) {
+            for (uint64_t vp = p_start; vp < p_end && exe_pages_hashed < max_mod_pages && out_set->count < max_total_pages; vp += 4096ULL) {
                 memset(page, 0, sizeof(page));
                 if (!ntfs_file_read(disk, part_off, cluster_bytes, fd, vp, page, sizeof(page))) break;
                 if (page_is_all_zero(page)) continue;
@@ -1550,13 +1559,13 @@ static bool pe_hash_executable_pages(DiskReader *disk,
             // Fast path: 4KB-aligned section (99.99% of PE32/PE32+ binaries) -> batched 256 KiB reads.
             const uint64_t batch_bytes = 256ULL * 1024ULL;
             uint64_t off_in_sec = 0;
-            while (off_in_sec < init_sz && exe_pages_hashed < VIM_PRIO_MAX_PAGES_PER_EXE && out_set->count < VIM_PRIO_MAX_TOTAL_PAGES) {
+            while (off_in_sec < init_sz && exe_pages_hashed < max_mod_pages && out_set->count < max_total_pages) {
                 uint64_t rem = init_sz - off_in_sec;
                 size_t to_read = (rem > batch_bytes) ? (size_t)batch_bytes : (size_t)rem;
                 size_t padded = (to_read + 4095U) & ~(size_t)4095U;
                 if (padded > to_read) memset(scratch_256k + to_read, 0, padded - to_read);
                 if (!ntfs_file_read(disk, part_off, cluster_bytes, fd, (uint64_t)raw_off + off_in_sec, scratch_256k, to_read)) break;
-                for (size_t p_off = 0; p_off < padded && exe_pages_hashed < VIM_PRIO_MAX_PAGES_PER_EXE && out_set->count < VIM_PRIO_MAX_TOTAL_PAGES; p_off += 4096U) {
+                for (size_t p_off = 0; p_off < padded && exe_pages_hashed < max_mod_pages && out_set->count < max_total_pages; p_off += 4096U) {
                     const uint8_t *pg = scratch_256k + p_off;
                     if (page_is_all_zero(pg)) continue;
                     uint64_t h = vim_hash_page_4096(pg);
@@ -1566,7 +1575,7 @@ static bool pe_hash_executable_pages(DiskReader *disk,
             }
         } else {
             // General path (non-4KB-aligned VirtualAddress)
-            for (uint64_t vp = first_page; vp < last_init_page && exe_pages_hashed < VIM_PRIO_MAX_PAGES_PER_EXE && out_set->count < VIM_PRIO_MAX_TOTAL_PAGES; vp += 4096ULL) {
+            for (uint64_t vp = first_page; vp < last_init_page && exe_pages_hashed < max_mod_pages && out_set->count < max_total_pages; vp += 4096ULL) {
                 memset(page, 0, sizeof(page));
                 uint64_t c_start = (vp > sec_va) ? vp : sec_va;
                 uint64_t c_end = (vp + 4096ULL < init_end) ? (vp + 4096ULL) : init_end;
@@ -1667,6 +1676,7 @@ static bool utf16le_ends_with_dll_ci(const uint8_t *u16, size_t nchars) {
 typedef struct {
     uint64_t rec_id;
     uint64_t parent_id;
+    uint64_t file_size;
     uint32_t name_off;
     uint16_t name_len;
 } DllLink;
@@ -2347,10 +2357,29 @@ typedef struct {
 
 typedef struct {
     uint64_t parent_id;
+    uint64_t real_size;
     const uint8_t *u16;
     size_t len;
     int score;
 } MftFnLink;
+
+static bool is_windows_core_os_dll_name(const char *name) {
+    if (!name || !name[0]) return false;
+    static const char *const kCoreOsDlls[] = {
+        "ntdll.dll", "kernel32.dll", "kernelbase.dll",
+        "user32.dll", "gdi32.dll", "gdi32full.dll", "win32u.dll",
+        "advapi32.dll", "sechost.dll", "rpcrt4.dll",
+        "ole32.dll", "oleaut32.dll", "combase.dll",
+        "ucrtbase.dll", "msvcrt.dll",
+        "shlwapi.dll", "shell32.dll", "ws2_32.dll",
+        "bcrypt.dll", "crypt32.dll", "cfgmgr32.dll",
+        "imm32.dll", "setupapi.dll",
+    };
+    for (size_t i = 0; i < sizeof(kCoreOsDlls) / sizeof(kCoreOsDlls[0]); i++) {
+        if (strcasecmp(name, kCoreOsDlls[i]) == 0) return true;
+    }
+    return starts_with_ci(name, "api-ms-win-") || starts_with_ci(name, "ext-ms-win-");
+}
 
 static void resolve_and_add_sys_dll(DiskReader *disk,
                                     const NtfsPartitionCtx *pctx,
@@ -2430,6 +2459,7 @@ static bool scan_partition_priority_closure(DiskReader *disk,
                                             uint32_t part_idx,
                                             const PrioTargetSpec *targets,
                                             size_t target_cnt,
+                                            uint8_t max_sys_tier,
                                             NtfsPartitionCtx *out_pctx,
                                             DiscoveredPE **global_pes,
                                             size_t *global_cnt,
@@ -2588,13 +2618,24 @@ static bool scan_partition_priority_closure(DiskReader *disk,
                 // File record (or file extension record): keep best $FILE_NAME per unique parent_id
                 MftFnLink links[32];
                 size_t link_cnt = 0;
+                uint64_t data_size = 0;
+                bool have_data_size = false;
                 uint16_t ao = rd_le16(rec + 20);
                 while (ao + 16U <= mft_rec_size) {
                     uint32_t at = rd_le32(rec + ao);
                     if (at == 0xFFFFFFFFU) break;
                     uint32_t al = rd_le32(rec + ao + 4);
                     if (al < 16U || ao + al > mft_rec_size) break;
-                    if (at == 0x30U && rec[ao + 8] == 0 && al >= 24U) {
+                    if (at == 0x80U && rec[ao + 9] == 0) {
+                        uint8_t nr = rec[ao + 8];
+                        if (nr == 0 && al >= 24U) {
+                            data_size = rd_le32(rec + ao + 16);
+                            have_data_size = true;
+                        } else if (nr == 1 && al >= 64U && rd_le64(rec + ao + 16) == 0) {
+                            data_size = rd_le64(rec + ao + 48);
+                            have_data_size = true;
+                        }
+                    } else if (at == 0x30U && rec[ao + 8] == 0 && al >= 24U) {
                         uint32_t vlen = rd_le32(rec + ao + 16);
                         uint16_t voff = rd_le16(rec + ao + 20);
                         if (voff + vlen <= al && vlen >= 66U) {
@@ -2603,12 +2644,16 @@ static bool scan_partition_priority_closure(DiskReader *disk,
                             uint8_t ns = fn[65];
                             if (66U + (uint32_t)nlen * 2U <= vlen && nlen > 0) {
                                 uint64_t pid = rd_le64(fn) & 0x0000FFFFFFFFFFFFULL;
+                                uint64_t fn_real = rd_le64(fn + 48);
                                 int score = (ns == 3) ? 4 : (ns == 1 ? 3 : (ns == 0 ? 2 : 1));
                                 ssize_t found = -1;
                                 for (size_t j = 0; j < link_cnt; j++) {
                                     if (links[j].parent_id == pid) { found = (ssize_t)j; break; }
                                 }
                                 if (found >= 0) {
+                                    if (fn_real > links[found].real_size) {
+                                        links[found].real_size = fn_real;
+                                    }
                                     if (score > links[found].score) {
                                         links[found].u16 = fn + 66;
                                         links[found].len = nlen;
@@ -2617,6 +2662,7 @@ static bool scan_partition_priority_closure(DiskReader *disk,
                                 } else if (link_cnt < 32U) {
                                     links[link_cnt++] = (MftFnLink){
                                         .parent_id = pid,
+                                        .real_size = fn_real,
                                         .u16 = fn + 66,
                                         .len = nlen,
                                         .score = score,
@@ -2696,6 +2742,7 @@ static bool scan_partition_priority_closure(DiskReader *disk,
                             all_dlls[dll_cnt++] = (DllLink){
                                 .rec_id = owner_id,
                                 .parent_id = pid,
+                                .file_size = have_data_size ? data_size : links[li].real_size,
                                 .name_off = name_off,
                                 .name_len = name_len,
                             };
@@ -2831,19 +2878,32 @@ static bool scan_partition_priority_closure(DiskReader *disk,
             }
         }
         if (companion_dirs.count > 0) {
+            uint64_t companion_bytes_budget = 0;
             for (size_t i = 0; i < dll_cnt; i++) {
                 uint8_t ctier = dirtier_get(&companion_dirs, all_dlls[i].parent_id);
                 if (ctier == 0) continue;
+                // Skip DLLs explicitly matched in Phase A as direct targets (already added)
+                if (pdisc_find(&disc, all_dlls[i].rec_id) >= 0) continue;
+                // Enforce per-DLL size cap (32 MiB) and total companion discovery budget (128 MiB)
+                // so bloated runtime/CUDA/TensorRT DLLs do not stall boot or bloat HVPRIO01.
+                if (all_dlls[i].file_size > VIM_PRIO_MAX_COMPANION_DLL_BYTES) continue;
+                if (all_dlls[i].file_size > 0 &&
+                    companion_bytes_budget + all_dlls[i].file_size > VIM_PRIO_MAX_COMPANION_TOTAL_BYTES) {
+                    continue;
+                }
                 const char *dname = arena.buf + all_dlls[i].name_off;
+                if (max_sys_tier == 0U && is_windows_core_os_dll_name(dname)) continue;
                 bool dsys = false;
                 char *dpath = reconstruct_dir_path(&dirs, all_dlls[i].parent_id, drive_letter, &dsys);
                 if (!dpath) continue;
                 if (!dsys) {
                     char *full = build_guest_full_path(dpath, dname);
                     if (full) {
-                        pdisc_upsert(&disc, part_idx, all_dlls[i].rec_id, all_dlls[i].parent_id,
-                                     dname, full, ctier, PE_ROLE_APP_COMPANION,
-                                     false, true, 3);
+                        if (pdisc_upsert(&disc, part_idx, all_dlls[i].rec_id, all_dlls[i].parent_id,
+                                         dname, full, ctier, PE_ROLE_APP_COMPANION,
+                                         false, true, 3) >= 0) {
+                            companion_bytes_budget += all_dlls[i].file_size;
+                        }
                         free(full);
                     }
                 }
@@ -2868,6 +2928,14 @@ static bool scan_partition_priority_closure(DiskReader *disk,
         NtfsFileData fd;
         if (!ntfs_extract_file_data(disk, part_off, cluster_bytes, &mft_runs,
                                     mft_rec_size, bps, disc.items[i].rec_id, &fd)) {
+            disc.items[i].pe_parsed = true;
+            disc.items[i].pe_valid = false;
+            continue;
+        }
+        if (disc.items[i].role == PE_ROLE_APP_COMPANION &&
+            fd.real_size > VIM_PRIO_MAX_COMPANION_DLL_BYTES) {
+            disc.items[i].file_size = fd.real_size;
+            ntfs_file_data_free(&fd);
             disc.items[i].pe_parsed = true;
             disc.items[i].pe_valid = false;
             continue;
@@ -2930,31 +2998,33 @@ static bool scan_partition_priority_closure(DiskReader *disk,
                         if (lhit) break;
                     }
                 }
-                if (lhit) {
+                if (lhit && lhit->file_size <= VIM_PRIO_MAX_COMPANION_DLL_BYTES) {
                     const char *lname = arena.buf + lhit->name_off;
-                    bool lsys = false;
-                    char *ldir = reconstruct_dir_path(&dirs, lhit->parent_id, drive_letter, &lsys);
-                    if (ldir) {
-                        if (!lsys) {
-                            char *lfull = build_guest_full_path(ldir, lname);
-                            if (lfull) {
-                                pdisc_upsert(&disc, part_idx, lhit->rec_id, lhit->parent_id,
-                                             lname, lfull, seed_tier, PE_ROLE_APP_COMPANION,
-                                             false, true, 3);
-                                free(lfull);
-                                found_local = true;
+                    if (max_sys_tier > 0U || !is_windows_core_os_dll_name(lname)) {
+                        bool lsys = false;
+                        char *ldir = reconstruct_dir_path(&dirs, lhit->parent_id, drive_letter, &lsys);
+                        if (ldir) {
+                            if (!lsys) {
+                                char *lfull = build_guest_full_path(ldir, lname);
+                                if (lfull) {
+                                    pdisc_upsert(&disc, part_idx, lhit->rec_id, lhit->parent_id,
+                                                 lname, lfull, seed_tier, PE_ROLE_APP_COMPANION,
+                                                 false, true, 3);
+                                    free(lfull);
+                                    found_local = true;
+                                }
                             }
+                            free(ldir);
                         }
-                        free(ldir);
                     }
                 }
             }
 
             // (b) Architecture-matched Windows system directory on the same NTFS partition.
             // Never propagate per-process Tier-1/Tier-2 cap overrides (tier 4/5) to shared System32/SysWOW64 DLLs,
-            // and keep shared OS DLLs capped at tier 2 when an app is promoted to live Tier-3 (tier 3).
-            if (seed_tier <= 3U) {
-                uint8_t sys_tier = (seed_tier > 2U) ? 2U : seed_tier;
+            // and cap/skip shared OS DLLs per max_sys_tier (0 skips cross-process OS DLLs in HVPRIO01).
+            if (max_sys_tier > 0U && seed_tier <= 3U) {
+                uint8_t sys_tier = (seed_tier > max_sys_tier) ? max_sys_tier : seed_tier;
                 if (!found_local) {
                     resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
                                             system32_dir_id, syswow64_dir_id,
@@ -2992,6 +3062,14 @@ static bool scan_partition_priority_closure(DiskReader *disk,
         NtfsFileData fd;
         if (!ntfs_extract_file_data(disk, part_off, cluster_bytes, &mft_runs,
                                     mft_rec_size, bps, disc.items[i].rec_id, &fd)) {
+            disc.items[i].pe_parsed = true;
+            disc.items[i].pe_valid = false;
+            continue;
+        }
+        if (disc.items[i].role == PE_ROLE_APP_COMPANION &&
+            fd.real_size > VIM_PRIO_MAX_COMPANION_DLL_BYTES) {
+            disc.items[i].file_size = fd.real_size;
+            ntfs_file_data_free(&fd);
             disc.items[i].pe_parsed = true;
             disc.items[i].pe_valid = false;
             continue;
@@ -3109,6 +3187,7 @@ static void free_priority_targets(PrioTargetSpec *targets, size_t tcnt) {
 static void discover_disk_priority_closure(DiskReader *disk,
                                            const PrioTargetSpec *targets,
                                            size_t tcnt,
+                                           uint8_t max_sys_tier,
                                            NtfsPartitionCtx **out_parts,
                                            size_t *out_part_cnt,
                                            DiscoveredPE **out_pes,
@@ -3181,7 +3260,7 @@ static void discover_disk_priority_closure(DiskReader *disk,
     for (size_t i = 0; i < cand_parts; i++) {
         NtfsPartitionCtx ctx;
         if (scan_partition_priority_closure(disk, part_offs[i], next_drive, (uint32_t)part_cnt,
-                                            targets, tcnt, &ctx, &pes, &pe_cnt, &pe_cap)) {
+                                            targets, tcnt, max_sys_tier, &ctx, &pes, &pe_cnt, &pe_cap)) {
             parts[part_cnt++] = ctx;
             if (next_drive < 'Z') next_drive++;
         }
@@ -3303,21 +3382,41 @@ int VIMGuestDiskExtractPriorityPageHashes(const char *diskPath,
     size_t part_cnt = 0;
     DiscoveredPE *pes = NULL;
     size_t pe_cnt = 0;
-    discover_disk_priority_closure(&disk, targets, tcnt, &parts, &part_cnt, &pes, &pe_cnt);
+    // Do NOT promote Windows core OS DLLs (System32/SysWOW64/WinSxS) into HVPRIO01 cross-process.
+    discover_disk_priority_closure(&disk, targets, tcnt, 0U, &parts, &part_cnt, &pes, &pe_cnt);
 
     uint8_t *scratch_256k = (uint8_t *)malloc(256U * 1024U);
     size_t matched_exes = 0;
+    uint64_t companion_bytes_hashed = 0;
 
-    for (size_t i = 0; i < pe_cnt && set.count < VIM_PRIO_MAX_TOTAL_PAGES; i++) {
+    for (size_t i = 0; i < pe_cnt && set.count < VIM_PRIO_HASH_MAX_TOTAL_PAGES; i++) {
         const DiscoveredPE *pe = &pes[i];
+        if (pe->role == PE_ROLE_SYSTEM_IMPORT) continue;
+        if (pe->role == PE_ROLE_APP_COMPANION) {
+            if (pe->file_size > VIM_PRIO_MAX_COMPANION_DLL_BYTES) continue;
+            if (companion_bytes_hashed + pe->file_size > VIM_PRIO_MAX_COMPANION_TOTAL_BYTES) continue;
+        }
         const NtfsPartitionCtx *pctx = &parts[pe->part_idx];
         NtfsFileData fd;
         if (ntfs_extract_file_data(&disk, pctx->part_off, pctx->cluster_bytes,
                                    &pctx->mft_runs, pctx->mft_rec_size, pctx->bps,
                                    pe->rec_id, &fd)) {
+            if (pe->role == PE_ROLE_APP_COMPANION &&
+                (fd.real_size > VIM_PRIO_MAX_COMPANION_DLL_BYTES ||
+                 companion_bytes_hashed + fd.real_size > VIM_PRIO_MAX_COMPANION_TOTAL_BYTES)) {
+                ntfs_file_data_free(&fd);
+                continue;
+            }
+            size_t mod_cap = (pe->role == PE_ROLE_APP_COMPANION)
+                ? VIM_PRIO_HASH_MAX_PAGES_PER_MOD
+                : VIM_PRIO_HASH_MAX_TOTAL_PAGES;
             if (pe_hash_executable_pages(&disk, pctx->part_off, pctx->cluster_bytes,
-                                         &fd, pe->tier, &set, scratch_256k)) {
+                                         &fd, pe->tier, mod_cap, VIM_PRIO_HASH_MAX_TOTAL_PAGES,
+                                         &set, scratch_256k)) {
                 matched_exes++;
+                if (pe->role == PE_ROLE_APP_COMPANION) {
+                    companion_bytes_hashed += fd.real_size;
+                }
             }
             ntfs_file_data_free(&fd);
         }
@@ -3463,7 +3562,7 @@ int VIMGuestDiskExtractPriorityPEFiles(const char *diskPath,
     size_t part_cnt = 0;
     DiscoveredPE *pes = NULL;
     size_t pe_cnt = 0;
-    discover_disk_priority_closure(&disk, targets, tcnt, &parts, &part_cnt, &pes, &pe_cnt);
+    discover_disk_priority_closure(&disk, targets, tcnt, VIM_HVPRIO_TIER_HIGH, &parts, &part_cnt, &pes, &pe_cnt);
 
     const size_t io_chunk = 256U * 1024U;
     uint8_t *io_buf = (uint8_t *)malloc(io_chunk);
@@ -3720,7 +3819,7 @@ int VIMGuestDiskExtractProcessPageHashes(const char *diskPath,
     size_t part_cnt = 0;
     DiscoveredPE *pes = NULL;
     size_t pe_cnt = 0;
-    discover_disk_priority_closure(&disk, targets, tcnt, &parts, &part_cnt, &pes, &pe_cnt);
+    discover_disk_priority_closure(&disk, targets, tcnt, VIM_HVPRIO_TIER_MAX, &parts, &part_cnt, &pes, &pe_cnt);
 
     uint8_t *scratch_256k = (uint8_t *)malloc(256U * 1024U);
     char **mods = NULL;
@@ -3738,7 +3837,9 @@ int VIMGuestDiskExtractProcessPageHashes(const char *diskPath,
                                    &pctx->mft_runs, pctx->mft_rec_size, pctx->bps,
                                    pe->rec_id, &fd)) {
             bool hashed = pe_hash_executable_pages(&disk, pctx->part_off, pctx->cluster_bytes,
-                                                   &fd, VIM_HVPRIO_TIER_MAX, dst, scratch_256k);
+                                                   &fd, VIM_HVPRIO_TIER_MAX,
+                                                   VIM_PRIO_MAX_PAGES_PER_EXE, VIM_PRIO_MAX_TOTAL_PAGES,
+                                                   dst, scratch_256k);
             ntfs_file_data_free(&fd);
             if (hashed && is_own && outOwnModules && pe->name && pe->name[0]) {
                 bool dup = false;

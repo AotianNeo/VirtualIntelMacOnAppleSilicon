@@ -1140,6 +1140,8 @@ def main() -> int:
             errs.append(f'short_burst_300ms with WINDOW_MS=2000 unexpectedly promoted: {ab_s3}')
         if eng_s4.get('ic_inline', 0) < 1 or eng_s4.get('ic_direct', 0) < 1:
             errs.append(f'vtable_monomorphic_ic expected ic_inline>=1 and ic_direct>=1, got: {eng_s4}')
+        if eng_s4.get('cold_exit', 0) != 0:
+            errs.append(f'vtable_monomorphic_ic IC-miss must stay in EL0 without cold exits, got: {eng_s4}')
         if ab_s4.get('ic_inline', 0) != 0 or ab_s4.get('ic_direct', 0) != 0:
             errs.append(f'NO_IC ablation did not suppress IC: {ab_s4}')
         if eng_s5.get('promoted', 0) < 3 or eng_s5.get('multipage', 0) < 3:

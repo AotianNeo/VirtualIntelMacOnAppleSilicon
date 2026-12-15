@@ -21,6 +21,16 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
                 prioReloadPath:(nullable NSString *)prioReloadPath
                          error:(NSError *_Nullable *_Nullable)error;
 
+/// Atomically writes `hvdbt-ctl`, optionally appending `force_t3=1` when sweeping all Tier-2 anchors to Tier-3.
++ (BOOL)writeControlFileAtPath:(NSString *)path
+                           seq:(uint64_t)seq
+                       maxTier:(NSInteger)maxTier
+                         scope:(NSString *)scope
+                      t3Enable:(BOOL)t3Enable
+                       forceT3:(BOOL)forceT3
+                prioReloadPath:(nullable NSString *)prioReloadPath
+                         error:(NSError *_Nullable *_Nullable)error;
+
 /// Reads and parses `<controlPath>.status` JSON written atomically by CEngine.
 + (nullable NSDictionary<NSString *, id> *)readStatusFileForControlPath:(NSString *)controlPath;
 
@@ -64,6 +74,22 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 
 @end
 
+/// Lossless, low-latency pointer-move coalescer and discrete-event serializer
+/// for QEMU `input-send-event`. Coalesces consecutive pure `abs` moves to the
+/// latest coordinates, accumulates consecutive pure `rel` moves without loss,
+/// and flushes any pending pointer state strictly before any discrete event
+/// (`btn`, `key`, `wheel`, or mixed batch).
+@interface VIMInputCoalescer : NSObject
+@property(nonatomic) NSTimeInterval minDispatchInterval;
+@property(nonatomic, readonly) NSUInteger inFlightCount;
+@property(nonatomic, readonly) BOOL hasPendingPointerMove;
+@property(nonatomic, copy, nullable) void (^dispatchHandler)(NSArray<NSDictionary *> *events, void (^done)(void));
+@property(nonatomic, copy, nullable) NSTimeInterval (^clockProvider)(void);
+- (void)enqueueEvents:(NSArray<NSDictionary *> *)events;
+- (void)flushNow;
+- (void)reset;
+@end
+
 @interface VIMSession : NSWindowController <NSMenuItemValidation>
 @property(nonatomic, readonly) NSString *machineIdentifier;
 @property(nonatomic, readonly) BOOL retinaEnabled;
@@ -78,6 +104,7 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 @property(nonatomic, readonly) BOOL supportsSeaBIOSBootMenu;
 @property(nonatomic, readonly) BOOL supportsFirmwareBootMenu;
 @property(nonatomic, readonly) NSString *displayScalingFilter;
+@property(nonatomic, readonly, getter=isPaused) BOOL paused;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine;
@@ -141,6 +168,8 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 + (BOOL)repairMachine:(VIMMachine *)machine error:(NSError **)error;
 + (BOOL)hasRunningMachines;
 + (BOOL)isRunningMachine:(VIMMachine *)machine;
++ (BOOL)isPausedMachine:(VIMMachine *)machine;
++ (void)togglePauseForMachine:(VIMMachine *)machine;
 + (NSDictionary *)networkDetailsForMachine:(VIMMachine *)machine;
 + (void)changeNetworkMode:(NSString *)mode connected:(BOOL)connected machine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^)(NSError *_Nullable))completion;
 + (void)setNetworkConnected:(BOOL)connected machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
@@ -150,11 +179,18 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 + (NSString *)statusForMachine:(VIMMachine *)machine;
 + (void)stopAll;
 + (NSArray<NSString *> *)runningMachineNames;
++ (NSArray<NSString *> *)windowsUSBArgumentsForGuest:(nullable NSString *)guest;
++ (BOOL)windowsGuestUsesUSB2Storage:(nullable NSString *)guest;
++ (BOOL)windowsGuestUsesUSB2Only:(nullable NSString *)guest;
 + (void)requestShutdownAll;
 - (IBAction)configureMachine:(id)sender;
 - (IBAction)startAgain:(id)sender;
 - (IBAction)shutdown:(id)sender;
 - (IBAction)forceStop:(id)sender;
+- (IBAction)togglePause:(nullable id)sender;
+- (IBAction)pauseMachine:(nullable id)sender;
+- (IBAction)resumeMachine:(nullable id)sender;
+- (void)syncWindowsRefreshRate;
 - (IBAction)showInstallationGuide:(id)sender;
 - (IBAction)showSessionDetails:(id)sender;
 - (IBAction)showPerformanceMonitor:(nullable id)sender;

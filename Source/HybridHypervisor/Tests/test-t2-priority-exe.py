@@ -869,6 +869,19 @@ def main() -> int:
         if c7_s.get('aot_direct', 0) >= 6:
             errs.append(f'Test C noise reload expected heavy eviction (aot_direct < 6), got: {c7_s}')
 
+        # ====================================================================
+        # TEST D: Bloated >4096-page HVPRIO01 Boot-Storm / Prio-Max Throttle
+        # ====================================================================
+        bloated_entries = [(0xABCDEF0000000000 + i, 2) for i in range(4500)]
+        bloated_entries.append((page_hashes['_asm_max_unroll_24'], 2))
+        prio_d_file = work / 'prio_d_bloated.bin'
+        write_hvprio_file(prio_d_file, bloated_entries)
+        d_env = {**no_sample_env, 'LC_HVDBT_PRIORITY_PAGES': str(prio_d_file)}
+        d_h, _, d_s, _ = run_cmd([str(engine), str(img), '3', '30000000'], d_env, 'eng-d-bloated')
+        verify_hashes('testD-bloated-hvprio', d_h, ros_b1_h)
+        if d_s.get('priority_pages_loaded', 0) != 4501 or d_s.get('priority_t2_promoted', 0) != 0 or d_s.get('unroll4', 0) != 0:
+            errs.append(f'Test D expected bloated (>4096) HVPRIO01 to throttle tier=2 prio_eager & unroll4, got: {d_s}')
+
         # ---- Print Report Table ----
         a1_ms = eng_a1_t['prio_loop']
         a2_ms = eng_a2_t['ctrl_loop']

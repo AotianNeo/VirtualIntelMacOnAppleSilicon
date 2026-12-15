@@ -124,7 +124,7 @@ NS_INLINE NSString *VIMEmulatedCPUModel(NSString *guest,BOOL appleSilicon) {
     }
     if([guest isEqual:@"winxp"]) {
         if(!appleSilicon)return @"host";
-        return @"Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,-x2apic,-pcid,-tsc-deadline,model=151,stepping=2,model-id=12th Gen Intel(R) Core(TM) i9-12900K,hv_relaxed,hv_runtime,hv_time,hv_frequencies,hv_vapic,hv_spinlocks=0x7f,hv_tlbflush";
+        return @"Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,-x2apic,-pcid,-tsc-deadline,+invtsc,model=151,stepping=2,model-id=12th Gen Intel(R) Core(TM) i9-12900K,hv_relaxed,hv_runtime,hv_time,hv_frequencies,hv_vapic,hv_spinlocks=0x7f,hv_tlbflush";
     }
     if(VIMIsWindowsGuest(guest))return appleSilicon?@"max,-avx,-xsave":@"host";
     BOOL cryptex=[@[@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];

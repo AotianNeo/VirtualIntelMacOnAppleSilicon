@@ -50,8 +50,13 @@ PREFIX = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "tr_internal.h"
-bool tr_compat, tr_precise_flags, tr_has_tzcnt, tr_hybrid;
-int tr_cpl;
+_Thread_local bool tr_compat;
+bool tr_precise_flags, tr_has_tzcnt, tr_hybrid;
+_Thread_local int tr_cpl;
+_Thread_local bool tr_x87_resident;
+const u8 *tr_fetch_fast(u64 va, int *avail) { (void)va; if (avail) *avail = 0; return NULL; }
+int x86_decode_ext(u64 rip, Insn *in, const u8 *b, int avail) { (void)rip; (void)in; (void)b; (void)avail; return 0; }
+int x86_ext_insn_len(const u8 *buf, int len) { (void)buf; (void)len; return 0; }
 static u8 text[4096];
 static const u64 page = 0x100000;
 static unsigned fetches;

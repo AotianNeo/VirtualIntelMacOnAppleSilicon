@@ -121,20 +121,34 @@ static void default_mode_and_flags(int cpl, bool compat, bool legacy32,
 
 static size_t align8(size_t n) { return (n + 7U) & ~(size_t)7U; }
 
+static bool valid_index_span(const DiskFileHdr *fh, size_t fsz) {
+    if (!fh || fh->index_buckets == 0 || fh->index_offset > fsz)
+        return false;
+    uint64_t avail = (uint64_t)(fsz - fh->index_offset);
+    return (uint64_t)fh->index_buckets <= avail / sizeof(DiskIdxSlot);
+}
+
 static bool unpack_disk_rec(const uint8_t *buf, size_t fsz, uint64_t off, AotBlockView *out) {
-    if ((off & 7ULL) != 0 || off + sizeof(DiskRecHdr) > fsz) return false;
+    if ((off & 7ULL) != 0 || off > fsz || (size_t)(fsz - off) < sizeof(DiskRecHdr)) return false;
     const DiskRecHdr *h = (const DiskRecHdr *)(buf + off);
-    size_t pos = sizeof(DiskRecHdr);
+    if (h->code_words == 0 || h->code_words > 12288U ||
+        h->pcm_count > 1536U || h->reloc_count > 512U)
+        return false;
+    uint64_t pos = sizeof(DiskRecHdr);
     const uint32_t *code = (const uint32_t *)(buf + off + pos);
-    pos += (size_t)h->code_words * 4;
+    pos += (uint64_t)h->code_words * 4ULL;
     const PcMap *pcm = (const PcMap *)(buf + off + pos);
-    pos += (size_t)h->pcm_count * sizeof(PcMap);
+    pos += (uint64_t)h->pcm_count * sizeof(PcMap);
     const AotReloc *relocs = (const AotReloc *)(buf + off + pos);
-    pos += (size_t)h->reloc_count * sizeof(AotReloc);
-    pos = align8(pos);
+    pos += (uint64_t)h->reloc_count * sizeof(AotReloc);
+    pos = (pos + 7ULL) & ~7ULL;
+    if (pos > (uint64_t)(fsz - off)) return false;
     const T2TrapMeta *tm = h->has_t2_meta ? (const T2TrapMeta *)(buf + off + pos) : NULL;
-    if (h->has_t2_meta) pos += sizeof(T2TrapMeta);
-    if (off + pos > fsz) return false;
+    if (h->has_t2_meta) {
+        if ((uint64_t)(fsz - off) - pos < sizeof(T2TrapMeta)) return false;
+        pos += sizeof(T2TrapMeta);
+    }
+    if (pos > (uint64_t)(fsz - off)) return false;
 
     memset(out, 0, sizeof *out);
     out->key = h->key;
@@ -212,6 +226,11 @@ static int cmd_inspect(const char *path) {
     printf("  abi_hash=0x%016" PRIx64 " (local=0x%016" PRIx64 ", match=%s)\n",
            fh->abi_hash, local_abi, fh->abi_hash == local_abi ? "YES" : "NO");
 
+    if (!valid_index_span(fh, fsz)) {
+        fprintf(stderr, "t3_aot_inject: corrupted index table in %s\n", path);
+        free(buf);
+        return 1;
+    }
     const DiskIdxSlot *idx = (const DiskIdxSlot *)(buf + fh->index_offset);
     for (uint32_t i = 0; i < fh->index_buckets; i++) {
         if (!idx[i].rec_off) continue;
@@ -267,6 +286,13 @@ static bool load_t3bin(const char *path, uint64_t abi_hash,
     const T3BinHdr *h = (const T3BinHdr *)buf;
     if (memcmp(h->magic, "HVDBTT3B", 8) != 0) {
         fprintf(stderr, "t3_aot_inject: bad magic in %s\n", path);
+        free(buf);
+        return false;
+    }
+    if (h->code_words == 0 || h->code_words > 12288U ||
+        h->pcm_count > 1536U || h->reloc_count > 512U) {
+        fprintf(stderr, "t3_aot_inject: resource limits exceeded in %s (words=%u pcm=%u relocs=%u)\n",
+                path, h->code_words, h->pcm_count, h->reloc_count);
         free(buf);
         return false;
     }
@@ -418,12 +444,14 @@ int main(int argc, char **argv) {
         if (seed_buf && seed_sz >= sizeof(DiskFileHdr)) {
             const DiskFileHdr *fh = (const DiskFileHdr *)seed_buf;
             if (memcmp(fh->magic, AOT_MAGIC_STR, 8) == 0 && fh->format_version == AOT_FORMAT_VERSION &&
-                fh->abi_hash == abi_hash) {
+                fh->abi_hash == abi_hash && valid_index_span(fh, seed_sz)) {
                 const DiskIdxSlot *idx = (const DiskIdxSlot *)(seed_buf + fh->index_offset);
                 for (uint32_t i = 0; i < fh->index_buckets; i++) {
                     if (!idx[i].rec_off) continue;
                     AotBlockView sv;
                     if (unpack_disk_rec(seed_buf, seed_sz, idx[i].rec_off, &sv)) {
+                        if (replace_tier3 && sv.priority == AOT_PRIO_TIER3)
+                            continue;
                         if ((int)(sv.key.mode_bits & AOT_MODE_CPL_MASK) != cpl)
                             continue;
                         bool s_leg32 = (sv.key.flags & AOT_FLAG_LEGACY32) != 0;
@@ -448,15 +476,18 @@ int main(int argc, char **argv) {
     }
 
     LoadedT3Block *loaded = (LoadedT3Block *)calloc((size_t)block_cnt, sizeof(LoadedT3Block));
+    int rej_invalid_t3bin = 0;
     for (int i = 0; i < block_cnt; i++) {
         if (!load_t3bin(blocks[i], abi_hash, cpl, cli_compat, cli_legacy32,
                         no_tzcnt, hybrid, smp,
                         have_mode, cli_mode, have_flags, cli_flags,
                         seed_modes, &seed_any_cpl, &loaded[i])) {
+            rej_invalid_t3bin++;
             free(seed_buf);
             free(blocks);
             for (int j = 0; j < i; j++) free(loaded[j].raw_buf);
             free(loaded);
+            fprintf(stderr, "[t3_aot_inject] REJECT reason=invalid_t3bin file=%s rejected=%d\n", blocks ? "" : "", rej_invalid_t3bin);
             return 1;
         }
     }
@@ -478,6 +509,7 @@ int main(int argc, char **argv) {
     // T2 (AOT_MODE_IS_T2=1, hit when translate.c DAG-expands from prologue) and T1 (AOT_MODE_IS_T2=0,
     // hit when entered directly at head_rip), ensuring 100% 0-ms cold-start attachment either way!
     int injected_cnt = 0;
+    int injected_t3 = 0, injected_t1_alias = 0, injected_fp_trap = 0;
     for (int i = 0; i < block_cnt; i++) {
         if (!aot_record(cache, &loaded[i].view)) {
             fprintf(stderr, "t3_aot_inject: aot_record failed for block %d\n", i);
@@ -489,6 +521,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         injected_cnt++;
+        injected_t3++;
         if (loaded[i].also_as_t1) {
             AotBlockView t1v = loaded[i].view;
             t1v.key.mode_bits &= ~AOT_MODE_IS_T2;
@@ -502,6 +535,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             injected_cnt++;
+            injected_t1_alias++;
         }
         if (!loaded[i].guest_fp) {
             AotBlockView v_ts = loaded[i].view;
@@ -516,6 +550,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             injected_cnt++;
+            injected_fp_trap++;
             if (loaded[i].also_as_t1) {
                 AotBlockView t1v_ts = v_ts;
                 t1v_ts.key.mode_bits &= ~AOT_MODE_IS_T2;
@@ -529,22 +564,23 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 injected_cnt++;
+                injected_t1_alias++;
             }
         }
     }
 
     // 2. Carry forward non-overridden blocks from seed_path (if any)
-    uint32_t carried = 0, replaced = 0;
+    uint32_t carried = 0, replaced = 0, skipped_stale_t3 = 0, skipped_seed_bad = 0;
     if (seed_buf && seed_sz >= sizeof(DiskFileHdr)) {
         const DiskFileHdr *fh = (const DiskFileHdr *)seed_buf;
         if (memcmp(fh->magic, AOT_MAGIC_STR, 8) == 0 && fh->format_version == AOT_FORMAT_VERSION &&
-            fh->abi_hash == abi_hash) {
+            fh->abi_hash == abi_hash && valid_index_span(fh, seed_sz)) {
             const DiskIdxSlot *idx = (const DiskIdxSlot *)(seed_buf + fh->index_offset);
             for (uint32_t i = 0; i < fh->index_buckets; i++) {
                 if (!idx[i].rec_off) continue;
                 AotBlockView sv;
-                if (!unpack_disk_rec(seed_buf, seed_sz, idx[i].rec_off, &sv)) continue;
-                if (replace_tier3 && sv.priority == AOT_PRIO_TIER3) { replaced++; continue; }
+                if (!unpack_disk_rec(seed_buf, seed_sz, idx[i].rec_off, &sv)) { skipped_seed_bad++; continue; }
+                if (replace_tier3 && sv.priority == AOT_PRIO_TIER3) { replaced++; skipped_stale_t3++; continue; }
                 bool dup = false;
                 for (int k = 0; k < block_cnt; k++) {
                     AotKey k0 = loaded[k].view.key;
@@ -567,6 +603,8 @@ int main(int argc, char **argv) {
                 if (dup) { replaced++; continue; }
                 if (aot_record(cache, &sv)) carried++;
             }
+        } else {
+            skipped_seed_bad++;
         }
     }
 
@@ -576,8 +614,9 @@ int main(int argc, char **argv) {
     uint32_t rep_mode = block_cnt > 0 ? loaded[0].view.key.mode_bits : 0;
     uint16_t rep_flags = block_cnt > 0 ? loaded[0].view.key.flags : 0;
     fprintf(stderr,
-            "[t3_aot_inject] %s out=%s injected=%d blocks=%d replaced=%u carried=%u abi=0x%016" PRIx64 " mode=0x%08x flags=0x%04x prio=%u\n",
-            ok ? "OK" : "FAIL", out_path, injected_cnt, block_cnt, replaced, carried, abi_hash, rep_mode, rep_flags, AOT_PRIO_TIER3);
+            "[t3_aot_inject] %s out=%s injected=%d (t3=%d t1_alias=%d fp_trap=%d) blocks=%d replaced=%u (stale_t3=%u) carried=%u skipped_seed=%u abi=0x%016" PRIx64 " mode=0x%08x flags=0x%04x prio=%u\n",
+            ok ? "OK" : "FAIL", out_path, injected_cnt, injected_t3, injected_t1_alias, injected_fp_trap,
+            block_cnt, replaced, skipped_stale_t3, carried, skipped_seed_bad, abi_hash, rep_mode, rep_flags, AOT_PRIO_TIER3);
 
     free(seed_buf);
     free(blocks);

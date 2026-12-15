@@ -158,7 +158,8 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
     if((self=[super initWithFrame:NSZeroRect])) {
         self.guest=guest;self.wantsLayer=YES;self.layer.masksToBounds=YES;
         NSImage *image=[NSImage imageNamed:[guest stringByAppendingString:@"Wallpaper"]]?:[NSImage imageNamed:@"tigerWallpaper"];
-        self.wallpaper=[NSImageView imageViewWithImage:image];
+        self.wallpaper=[NSImageView new];
+        self.wallpaper.image=image;
         self.wallpaper.imageScaling=NSImageScaleProportionallyUpOrDown;
         // This presentation is frame-laid-out, not a sizing contract for the
         // window. Neither wallpaper size nor a capped proportional Play button
@@ -177,7 +178,8 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
         NSImage *product=VIMGuestProductImage(guest);
         if(!product&&![@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest])
             product=[NSImage imageNamed:[guest stringByAppendingString:@"Roundel"]];
-        self.mark=[NSImageView imageViewWithImage:product?:NSApp.applicationIconImage];
+        self.mark=[NSImageView new];
+        self.mark.image=product?:NSApp.applicationIconImage;
         self.mark.imageScaling=NSImageScaleProportionallyUpOrDown;[self addSubview:self.mark];
         self.nameField=[NSTextField labelWithString:name];self.nameField.font=[NSFont systemFontOfSize:38 weight:NSFontWeightLight];
         self.nameField.textColor=NSColor.labelColor;self.nameField.lineBreakMode=NSLineBreakByTruncatingTail;
@@ -237,7 +239,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     copy.deviceKind=self.deviceKind;copy.delegate=self.delegate;return copy;
 }
 @end
-@interface VIMSession () <NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,NSToolbarDelegate,VIMPerformanceMonitorDataSource>
+@interface VIMSession () <NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,NSToolbarDelegate,NSToolbarItemValidation,VIMPerformanceMonitorDataSource>
 @property VIMMachine *machine;
 @property VIMPerformanceMonitorController *performanceMonitor;
 @property(copy) NSString *launchedPriorityExecutables;
@@ -351,6 +353,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL statusPending;
 @property BOOL runStateQueryFailed;
 @property NSString *lastRunState;
+@property BOOL pauseTransitionPending;
 @property BOOL wakePending;
 @property BOOL shutdownRequested;
 @property BOOL forceResetRequested;
@@ -389,8 +392,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSLock *vmActivityLock;
 @property id vmActivity;
 @property id screenParamsObserver;
+@property id windowScreenObserver;
+@property VIMInputCoalescer *inputCoalescer;
 @property uint32_t lastRequestedRefreshMHz;
 @property(weak) NSToolbarItem *performanceMonitorToolbarItem;
+@property(weak) NSToolbarItem *pauseToolbarItem;
 @property(copy) NSString *liveControlPath;
 @property uint64_t liveControlSeq;
 @property NSInteger liveActiveMaxTier;
@@ -449,6 +455,24 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                       t3Enable:(BOOL)t3Enable
                 prioReloadPath:(nullable NSString *)prioReloadPath
                          error:(NSError *_Nullable *_Nullable)error {
+    return [self writeControlFileAtPath:path
+                                    seq:seq
+                                maxTier:maxTier
+                                  scope:scope
+                               t3Enable:t3Enable
+                                forceT3:NO
+                         prioReloadPath:prioReloadPath
+                                  error:error];
+}
+
++ (BOOL)writeControlFileAtPath:(NSString *)path
+                           seq:(uint64_t)seq
+                       maxTier:(NSInteger)maxTier
+                         scope:(NSString *)scope
+                      t3Enable:(BOOL)t3Enable
+                       forceT3:(BOOL)forceT3
+                prioReloadPath:(nullable NSString *)prioReloadPath
+                         error:(NSError *_Nullable *_Nullable)error {
     if (!path.length) {
         if (error) {
             *error = [NSError errorWithDomain:@"com.aotianneo.chimeravm.live-ctl"
@@ -465,6 +489,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         (long)clampedTier,
         normScope,
         t3Enable ? 1 : 0];
+    if (forceT3 && t3Enable) {
+        [body appendString:@"force_t3=1\n"];
+    }
     if (prioReloadPath.length) {
         [body appendFormat:@"prio_reload=%@\n", prioReloadPath];
     }
@@ -757,6 +784,228 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 
 @end
 
+@interface VIMInputCoalescer ()
+@property(nonatomic, readwrite) NSUInteger inFlightCount;
+@property(nonatomic) NSTimeInterval lastDispatchTime;
+@property(nonatomic) BOOL hasPendingAbsX;
+@property(nonatomic) BOOL hasPendingAbsY;
+@property(nonatomic) int64_t pendingAbsX;
+@property(nonatomic) int64_t pendingAbsY;
+@property(nonatomic) BOOL hasPendingRel;
+@property(nonatomic) int64_t pendingRelX;
+@property(nonatomic) int64_t pendingRelY;
+@property(nonatomic, strong, nullable) NSTimer *flushTimer;
+@end
+
+@implementation VIMInputCoalescer
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _minDispatchInterval = 0.008;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_flushTimer invalidate];
+    _flushTimer = nil;
+}
+
+- (NSTimeInterval)currentTime {
+    return self.clockProvider ? self.clockProvider() : CACurrentMediaTime();
+}
+
+- (BOOL)hasPendingPointerMove {
+    NSAssert(NSThread.isMainThread, @"VIMInputCoalescer -hasPendingPointerMove must run on main thread");
+    return self.hasPendingAbsX || self.hasPendingAbsY || self.hasPendingRel;
+}
+
++ (BOOL)isPureAxisEvents:(NSArray<NSDictionary *> *)events type:(NSString *)expectedType {
+    if (!events.count) return NO;
+    for (NSDictionary *ev in events) {
+        if (![ev isKindOfClass:NSDictionary.class]) return NO;
+        if (![ev[@"type"] isEqual:expectedType]) return NO;
+        NSDictionary *data = ev[@"data"];
+        if (![data isKindOfClass:NSDictionary.class]) return NO;
+        NSString *axis = data[@"axis"];
+        if (![axis isEqual:@"x"] && ![axis isEqual:@"y"]) return NO;
+        if (![data[@"value"] isKindOfClass:NSNumber.class]) return NO;
+    }
+    return YES;
+}
+
+- (NSMutableArray<NSDictionary *> *)takePendingMoveEvents {
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    if (self.hasPendingAbsX) {
+        [out addObject:@{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @(self.pendingAbsX)}}];
+        self.hasPendingAbsX = NO;
+    }
+    if (self.hasPendingAbsY) {
+        [out addObject:@{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @(self.pendingAbsY)}}];
+        self.hasPendingAbsY = NO;
+    }
+    if (self.hasPendingRel) {
+        if (self.pendingRelX != 0) {
+            [out addObject:@{@"type": @"rel", @"data": @{@"axis": @"x", @"value": @(self.pendingRelX)}}];
+        }
+        if (self.pendingRelY != 0) {
+            [out addObject:@{@"type": @"rel", @"data": @{@"axis": @"y", @"value": @(self.pendingRelY)}}];
+        }
+        self.hasPendingRel = NO;
+        self.pendingRelX = 0;
+        self.pendingRelY = 0;
+    }
+    return out;
+}
+
+- (void)dispatchBatch:(NSArray<NSDictionary *> *)batch {
+    if (!batch.count) return;
+    [self.flushTimer invalidate];
+    self.flushTimer = nil;
+    self.lastDispatchTime = [self currentTime];
+    void (^handler)(NSArray<NSDictionary *> *, void (^)(void)) = self.dispatchHandler;
+    if (!handler) return;
+    self.inFlightCount++;
+    __weak VIMInputCoalescer *weakSelf = self;
+    __block BOOL finished = NO;
+    void (^done)(void) = ^{
+        void (^finishOnMain)(void) = ^{
+            if (finished) return;
+            finished = YES;
+            VIMInputCoalescer *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (strongSelf.inFlightCount > 0) strongSelf.inFlightCount--;
+            if (strongSelf.inFlightCount == 0 && strongSelf.hasPendingPointerMove) {
+                NSTimeInterval now = [strongSelf currentTime];
+                if (strongSelf.minDispatchInterval <= 0 ||
+                    (now - strongSelf.lastDispatchTime) >= strongSelf.minDispatchInterval) {
+                    [strongSelf flushPendingMoveNow];
+                } else {
+                    [strongSelf scheduleFlushTimerAt:now];
+                }
+            }
+        };
+        if (NSThread.isMainThread) {
+            finishOnMain();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), finishOnMain);
+        }
+    };
+    handler(batch, done);
+}
+
+- (void)scheduleFlushTimerAt:(NSTimeInterval)now {
+    if (self.flushTimer || !self.hasPendingPointerMove) return;
+    NSTimeInterval remaining = self.minDispatchInterval - (now - self.lastDispatchTime);
+    if (remaining < 0.001) remaining = 0.001;
+    __weak VIMInputCoalescer *weakSelf = self;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:remaining repeats:NO block:^(NSTimer *t) {
+        (void)t;
+        VIMInputCoalescer *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.flushTimer = nil;
+        if (strongSelf.inFlightCount == 0 && strongSelf.hasPendingPointerMove) {
+            [strongSelf flushPendingMoveNow];
+        }
+    }];
+    self.flushTimer = timer;
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)flushPendingMoveNow {
+    [self.flushTimer invalidate];
+    self.flushTimer = nil;
+    NSArray<NSDictionary *> *pending = [self takePendingMoveEvents];
+    if (pending.count) {
+        [self dispatchBatch:pending];
+    }
+}
+
+- (void)flushNow {
+    NSAssert(NSThread.isMainThread, @"VIMInputCoalescer -flushNow must run on main thread");
+    [self flushPendingMoveNow];
+}
+
+- (void)enqueueEvents:(NSArray<NSDictionary *> *)events {
+    NSAssert(NSThread.isMainThread, @"VIMInputCoalescer -enqueueEvents: must run on main thread");
+    if (!events.count) return;
+    if ([self.class isPureAxisEvents:events type:@"abs"]) {
+        if (self.hasPendingRel) {
+            [self flushPendingMoveNow];
+        }
+        for (NSDictionary *ev in events) {
+            NSDictionary *data = ev[@"data"];
+            int64_t val = [data[@"value"] longLongValue];
+            if ([data[@"axis"] isEqual:@"x"]) {
+                self.pendingAbsX = val;
+                self.hasPendingAbsX = YES;
+            } else {
+                self.pendingAbsY = val;
+                self.hasPendingAbsY = YES;
+            }
+        }
+        NSTimeInterval now = [self currentTime];
+        if (self.inFlightCount == 0 &&
+            (self.minDispatchInterval <= 0 ||
+             self.lastDispatchTime <= 0 ||
+             (now - self.lastDispatchTime) >= self.minDispatchInterval)) {
+            [self flushPendingMoveNow];
+        } else if (self.inFlightCount == 0) {
+            [self scheduleFlushTimerAt:now];
+        }
+        return;
+    }
+    if ([self.class isPureAxisEvents:events type:@"rel"]) {
+        if (self.hasPendingAbsX || self.hasPendingAbsY) {
+            [self flushPendingMoveNow];
+        }
+        for (NSDictionary *ev in events) {
+            NSDictionary *data = ev[@"data"];
+            int64_t val = [data[@"value"] longLongValue];
+            if ([data[@"axis"] isEqual:@"x"]) {
+                self.pendingRelX += val;
+            } else {
+                self.pendingRelY += val;
+            }
+            self.hasPendingRel = YES;
+        }
+        NSTimeInterval now = [self currentTime];
+        if (self.inFlightCount == 0 &&
+            (self.minDispatchInterval <= 0 ||
+             self.lastDispatchTime <= 0 ||
+             (now - self.lastDispatchTime) >= self.minDispatchInterval)) {
+            [self flushPendingMoveNow];
+        } else if (self.inFlightCount == 0) {
+            [self scheduleFlushTimerAt:now];
+        }
+        return;
+    }
+    // Discrete event (btn / key / wheel / mixed): flush any pending pointer
+    // move strictly BEFORE the discrete event with zero coordinate skew.
+    [self.flushTimer invalidate];
+    self.flushTimer = nil;
+    NSMutableArray<NSDictionary *> *batch = [self takePendingMoveEvents];
+    [batch addObjectsFromArray:events];
+    [self dispatchBatch:batch];
+}
+
+- (void)reset {
+    NSAssert(NSThread.isMainThread, @"VIMInputCoalescer -reset must run on main thread");
+    [self.flushTimer invalidate];
+    self.flushTimer = nil;
+    self.hasPendingAbsX = NO;
+    self.hasPendingAbsY = NO;
+    self.pendingAbsX = 0;
+    self.pendingAbsY = 0;
+    self.hasPendingRel = NO;
+    self.pendingRelX = 0;
+    self.pendingRelY = 0;
+    self.inFlightCount = 0;
+    self.lastDispatchTime = 0;
+}
+
+@end
+
 @implementation VIMSession
 + (void)initialize {
     if(self!=VIMSession.class)return;
@@ -931,8 +1180,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return saved?saved.boolValue:YES;
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
-    if(![self deviceToolbarExpanded])return @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestExpand",@"GuestSettings"];
-    return @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestDevices",@"GuestExpand",@"GuestSettings"];
+    BOOL runningToolbar=[toolbar.identifier isEqual:@"GuestRunning"];
+    if(![self deviceToolbarExpanded])return runningToolbar?
+        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestPause",@"GuestExpand",@"GuestSettings"]:
+        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestExpand",@"GuestSettings"];
+    return runningToolbar?
+        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestPause",@"GuestDevices",@"GuestExpand",@"GuestSettings"]:
+        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestDevices",@"GuestExpand",@"GuestSettings"];
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {return [self toolbarDefaultItemIdentifiers:toolbar];}
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)identifier willBeInsertedIntoToolbar:(BOOL)insert {
@@ -941,10 +1195,49 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // AppKit15 and earlier otherwise size standalone items differently from
     // the same symbols in an expanded item group (notably the Configure gear).
     if(item.image) {
-        if([identifier isEqual:@"GuestSettings"]||[identifier isEqual:@"GuestExpand"])
-            item.view=VIMToolbarButton(item.image,item.label,item.target,item.action);
+        if([identifier isEqual:@"GuestSettings"]||[identifier isEqual:@"GuestExpand"]||[identifier isEqual:@"GuestPause"]) {
+            NSButton *button=VIMToolbarButton(item.image,item.label,item.target,item.action);
+            if([identifier isEqual:@"GuestPause"])button.enabled=item.enabled;
+            item.view=button;
+        }
     }
     return item;
+}
+- (void)configurePauseToolbarItem:(NSToolbarItem *)item {
+    if(!item)return;
+    BOOL paused=self.isPaused;
+    NSString *title=paused?VIMLocalized(@"session.resume", @"Resume"):VIMLocalized(@"session.pause", @"Pause");
+    NSString *tip=paused?VIMLocalized(@"session.resume-this-mac", @"Resume this Mac"):VIMLocalized(@"session.pause-this-mac", @"Pause this Mac");
+    NSImage *image=[NSImage imageWithSystemSymbolName:paused?@"play.fill":@"pause.fill" accessibilityDescription:title];
+    BOOL enabled=self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    item.label=title;
+    item.paletteLabel=title;
+    item.toolTip=tip;
+    item.image=image;
+    item.enabled=enabled;
+    if([item.view isKindOfClass:NSButton.class]) {
+        NSButton *button=(NSButton *)item.view;
+        button.image=VIMToolbarSymbolImage(image);
+        button.toolTip=tip;
+        button.accessibilityLabel=title;
+        button.enabled=enabled;
+    }
+}
+- (void)updatePauseToolbarItem {
+    if(self.pauseToolbarItem)[self configurePauseToolbarItem:self.pauseToolbarItem];
+    for(NSToolbarItem *item in self.window.toolbar.items) {
+        if([item.itemIdentifier isEqual:@"GuestPause"]) {
+            self.pauseToolbarItem=item;
+            [self configurePauseToolbarItem:item];
+        }
+    }
+}
+- (BOOL)validateToolbarItem:(NSToolbarItem *)item {
+    if([item.itemIdentifier isEqual:@"GuestPause"]||item.action==@selector(togglePause:)) {
+        [self configurePauseToolbarItem:item];
+        return self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    }
+    return YES;
 }
 - (NSToolbarItem *)deviceToolbar:(NSToolbar *)toolbar itemForIdentifier:(NSToolbarItemIdentifier)identifier inserted:(BOOL)insert {
     if([identifier isEqual:@"GuestDevices"]) {
@@ -982,6 +1275,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             VIMLocalized(@"session.using-the-absolute-tablet-pointer-for-normal-use-click-to", @"Using the absolute tablet pointer, for normal use. Click to switch to a relative mouse for games (⌘⇧M).");
         item.image=[NSImage imageWithSystemSymbolName:relative?@"computermouse.fill":@"computermouse" accessibilityDescription:item.label];
         item.target=self;item.action=@selector(toggleRelativeMouse:);return item;
+    }
+    if([identifier isEqual:@"GuestPause"]) {
+        NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
+        item.target=self;item.action=@selector(togglePause:);
+        self.pauseToolbarItem=item;
+        [self configurePauseToolbarItem:item];
+        return item;
     }
     if([identifier isEqual:@"GuestExpand"]) {
         BOOL expanded=[self deviceToolbarExpanded];
@@ -1492,6 +1792,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 + (BOOL)isRunningMachine:(VIMMachine *)machine {
     return sessions[SessionKey(machine)].task.running;
 }
++ (BOOL)isPausedMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    return session.task.running&&session.isPaused;
+}
++ (void)togglePauseForMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    [session togglePause:nil];
+}
 + (void)enableGuestRemoteLogin:(VIMMachine *)machine completion:(void (^)(NSError *))completion {
     VIMSession *session=sessions[SessionKey(machine)];
     if(!session.task.running||session.preparing||session.guestPending||session.diagnosticPending||session.preparationRequested) {
@@ -1812,7 +2120,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.displayView.windowVisibilityChanged=^(BOOL visible, BOOL focused, uint32_t hostHz, BOOL inputPulse) {
         VIMSession *session=weakSelf;if(!session)return;
         [session.displayConnection requestWindowVisible:visible focused:focused hostHz:hostHz inputPulse:inputPulse];
-        if(hostHz>=24&&hostHz<=240)[session.vmwareTools setHostRefreshHz:hostHz];
+        if(hostHz>=24&&hostHz<=240) {
+            [session.vmwareTools setHostRefreshHz:hostHz];
+            if(session.inputCoalescer) {
+                NSTimeInterval frameInterval=1.0/(double)hostHz;
+                session.inputCoalescer.minDispatchInterval=MAX(0.004,MIN(0.0167,frameInterval));
+            }
+        }
         [session updateVMActivity];
     };
     self.displayView.mouseFocusChanged=^(BOOL entered) {
@@ -1929,10 +2243,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                !session.shutdownRequested&&!session.closeAfterShutdown&&
                ![NSProcessInfo.processInfo.arguments containsObject:@"--trace-boot-exceptions"])session.relaunchForGuestReboot=YES;
             session.displayView.displaySleeping=YES;session.statePanel.hidden=YES;
-            if([kind isEqual:@"SUSPEND"]){session.lastRunState=@"suspended";session.status.stringValue=VIMLocalized(@"session.sleeping", @"Sleeping");}
-        } else if([kind isEqual:@"WAKEUP"]) {
-            session.lastRunState=@"running";session.displayView.displaySleeping=NO;
-            session.statePanel.hidden=YES;session.status.stringValue=VIMLocalized(@"session.running", @"Running");
+            if([kind isEqual:@"SUSPEND"]){session.lastRunState=@"suspended";session.status.stringValue=VIMLocalized(@"session.sleeping", @"Sleeping");[session updatePauseToolbarItem];[session.performanceMonitor noteSessionStateChanged];[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];}
+        } else if([kind isEqual:@"WAKEUP"]||[kind isEqual:@"RESUME"]) {
+            [session applyRunState:@"running"];
+        } else if([kind isEqual:@"STOP"]) {
+            [session applyRunState:@"paused"];
         } else if([kind isEqual:@"DEVICE_TRAY_MOVED"]&&[event[@"data"][@"tray-open"] isEqual:@YES]&&!session.mediaChangePending) {
             NSString *identifier=event[@"data"][@"id"]?:event[@"data"][@"device"];
             NSMutableDictionary *removed=[NSMutableDictionary new];
@@ -2174,6 +2489,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         uint32_t initialRefreshMHz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
         self.lastRequestedRefreshMHz=initialRefreshMHz;
         self.displayView.asynchronousDrawableAcquisition=YES;
+        self.displayView.autoRefreshRate=[self.displayRefreshRate isEqual:@"auto"];
         self.displayView.targetRefreshRateHz=(initialRefreshMHz+500)/1000;
         self.lastRequestedSize=initialPixels;
         if(self.dynamicResolutionEnabled)
@@ -2191,32 +2507,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-nodefaults",
             @"-vga",stdVGA?@"std":@"none",
             @"-display",@"none"]];
-        if(isWinXP) {
-            [baseArguments addObjectsFromArray:@[
-                @"-global",@"apic-common.vapic=off",
-                @"-device",@"piix3-usb-uhci,id=uhci",
-                @"-device",@"usb-tablet,id=tablet,bus=uhci.0",
-                @"-device",@"usb-mouse,id=relative-mouse,bus=uhci.0"]];
-        } else if(isWin7||isVista) {
-            // Windows Vista / 7 SP1 have no inbox USB 3.0 (xHCI) driver; attach
-            // ICH9 EHCI + UHCI companion controllers (inbox usbehci.sys / usbuhci.sys)
-            // on multifunction PCI slot 0x1d so all 6 usb.0 ports accept Low, Full,
-            // and High speed devices (keyboard, tablet, relative mouse, USB passthrough).
-            [baseArguments addObjectsFromArray:@[
-                @"-device",@"ich9-usb-ehci1,id=usb,addr=0x1d.7,multifunction=on",
-                @"-device",@"ich9-usb-uhci1,masterbus=usb.0,firstport=0,addr=0x1d.0,multifunction=on",
-                @"-device",@"ich9-usb-uhci2,masterbus=usb.0,firstport=2,addr=0x1d.1,multifunction=on",
-                @"-device",@"ich9-usb-uhci3,masterbus=usb.0,firstport=4,addr=0x1d.2,multifunction=on",
-                @"-device",@"usb-kbd,id=keyboard,bus=usb.0,port=1",
-                @"-device",@"usb-tablet,id=tablet,bus=usb.0,port=2",
-                @"-device",@"usb-mouse,id=relative-mouse,bus=usb.0,port=3"]];
-        } else {
-            [baseArguments addObjectsFromArray:@[
-                @"-device",@"qemu-xhci,id=xhci",
-                @"-device",@"usb-kbd,id=keyboard,bus=xhci.0",
-                @"-device",@"usb-tablet,id=tablet,bus=xhci.0",
-                @"-device",@"usb-mouse,id=relative-mouse,bus=xhci.0"]];
-        }
+        [baseArguments addObjectsFromArray:[VIMSession windowsUSBArgumentsForGuest:self.machine.guest]];
         if(!stdVGA) {
             [baseArguments addObjectsFromArray:@[
                 @"-device",isWinXP?@"vmware-svga,vgpu=9,vgamem_mb=64":@"vmware-svga,vgpu=11,vgamem_mb=256"]];
@@ -2790,6 +3081,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [weakSession scheduleResize];
             }];
         }
+        if(!self.windowScreenObserver&&self.window) {
+            __weak VIMSession *weakSession=self;
+            self.windowScreenObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeScreenNotification object:self.window queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+                [weakSession syncWindowsRefreshRate];
+                [weakSession.displayView updateWindowVisibility];
+                [weakSession scheduleResize];
+            }];
+        }
         if(appleSilicon&&!emulation) {
             [self configureLiveHVDBTControlInEnvironment:environment];
         }
@@ -3044,69 +3343,54 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             session.displayView.relativeMouseModeObserver=^{[weakSelf selectPointerDevice];[weakSelf installWindowControls:weakSelf.task.running];};
             [session selectPointerDevice];
         }
-        if(!failure)session.displayView.inputHandler=^(NSArray *events){
-            if(weakSelf.firmwareBootTimer) {
-                for(NSDictionary *ev in events) {
-                    if([ev[@"type"] isEqual:@"key"]) {
-                        [weakSelf.firmwareBootTimer invalidate];weakSelf.firmwareBootTimer=nil;break;
+        if(!failure) {
+            [session ensureInputCoalescer];
+            session.displayView.inputHandler=^(NSArray *events){
+                if(weakSelf.firmwareBootTimer) {
+                    for(NSDictionary *ev in events) {
+                        if([ev[@"type"] isEqual:@"key"]) {
+                            [weakSelf.firmwareBootTimer invalidate];weakSelf.firmwareBootTimer=nil;break;
+                        }
                     }
                 }
-            }
-            if([weakSelf.lastRunState isEqual:@"suspended"]) {
-                if(weakSelf.wakePending)return;
-                weakSelf.wakePending=YES;
-                [weakSelf.control execute:@"system_wakeup" arguments:@{} completion:^(id result,NSError *error){
-                    weakSelf.wakePending=NO;
-                    if(!error) {
-                        weakSelf.lastRunState=nil;
-                        [weakSelf.displayView releasePressedKeys];
-                        [weakSelf refreshRunState];
-                    } else weakSelf.status.stringValue=error.localizedDescription;
-                }];
-                return;
-            }
-            NSUInteger trim=weakSelf.tabletTrim;
-            if(trim) {
-                // IOHIDEventDriver splits its removal percentage between both
-                // ends of the tablet range. An installed override may be zero.
-                NSMutableArray *calibrated=nil;
-                const int64_t maximum=32767,inset=maximum*trim/200,span=maximum-2*inset;
-                for(NSUInteger index=0;index<events.count;index++) {
-                    NSDictionary *event=events[index],*data=event[@"data"];
-                    NSNumber *value=data[@"value"];NSString *axis=data[@"axis"];
-                    if(![event[@"type"] isEqual:@"abs"]||
-                       (![@"x" isEqual:axis]&&![@"y" isEqual:axis])||
-                       ![value isKindOfClass:NSNumber.class]||value.longLongValue<0||value.longLongValue>maximum)continue;
-                    if(!calibrated)calibrated=[events mutableCopy];
-                    NSMutableDictionary *mapped=[data mutableCopy];
-                    mapped[@"value"]=@(inset+(value.longLongValue*span+maximum/2)/maximum);
-                    calibrated[index]=@{@"type":@"abs",@"data":mapped};
-                }
-                if(calibrated)events=calibrated;
-            }
-            NSArray *dispatchEvents=events;
-            void (^sendInput)(void)=^{
-                void (^observer)(CFTimeInterval,NSError *)=weakSelf.displayView.diagnosticInputObserver;
-                CFTimeInterval inputQueued=observer?CACurrentMediaTime():0;
-                [weakSelf.control execute:@"input-send-event" arguments:@{@"events":dispatchEvents} completion:^(id result,NSError *error){
-                    if(observer)observer(inputQueued,error);
-                    if(error && weakSelf.task.running)weakSelf.status.stringValue=error.localizedDescription;
-                }];
-            };
-            // Guest USB PnP can activate usb-mouse after usb-tablet, stealing
-            // button events. Ensure the active pointer matches the current mode
-            // before delivering the first click after boot.
-            if(!weakSelf.pointerDeviceSynced&&[weakSelf supportsRelativeMouse]&&!weakSelf.displayView.relativeMouseMode) {
-                BOOL hasButton=NO;
-                for(NSDictionary *event in dispatchEvents)if([event[@"type"] isEqual:@"btn"]){hasButton=YES;break;}
-                if(hasButton) {
-                    weakSelf.pointerDeviceSynced=YES;
-                    [weakSelf selectPointerDeviceWithCompletion:sendInput];
+                if([weakSelf.lastRunState isEqual:@"paused"] || weakSelf.pauseTransitionPending) {
                     return;
                 }
-            }
-            sendInput();
-        };
+                if([weakSelf.lastRunState isEqual:@"suspended"]) {
+                    if(weakSelf.wakePending)return;
+                    weakSelf.wakePending=YES;
+                    [weakSelf.control execute:@"system_wakeup" arguments:@{} completion:^(id result,NSError *error){
+                        weakSelf.wakePending=NO;
+                        if(!error) {
+                            weakSelf.lastRunState=nil;
+                            [weakSelf.displayView releasePressedKeys];
+                            [weakSelf refreshRunState];
+                        } else weakSelf.status.stringValue=error.localizedDescription;
+                    }];
+                    return;
+                }
+                NSUInteger trim=weakSelf.tabletTrim;
+                if(trim) {
+                    // IOHIDEventDriver splits its removal percentage between both
+                    // ends of the tablet range. An installed override may be zero.
+                    NSMutableArray *calibrated=nil;
+                    const int64_t maximum=32767,inset=maximum*trim/200,span=maximum-2*inset;
+                    for(NSUInteger index=0;index<events.count;index++) {
+                        NSDictionary *event=events[index],*data=event[@"data"];
+                        NSNumber *value=data[@"value"];NSString *axis=data[@"axis"];
+                        if(![event[@"type"] isEqual:@"abs"]||
+                           (![@"x" isEqual:axis]&&![@"y" isEqual:axis])||
+                           ![value isKindOfClass:NSNumber.class]||value.longLongValue<0||value.longLongValue>maximum)continue;
+                        if(!calibrated)calibrated=[events mutableCopy];
+                        NSMutableDictionary *mapped=[data mutableCopy];
+                        mapped[@"value"]=@(inset+(value.longLongValue*span+maximum/2)/maximum);
+                        calibrated[index]=@{@"type":@"abs",@"data":mapped};
+                    }
+                    if(calibrated)events=calibrated;
+                }
+                [[weakSelf ensureInputCoalescer] enqueueEvents:events];
+            };
+        }
         if(!failure) {
             if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])
                 [session.control execute:@"set_link" arguments:@{@"name":@"ethernet",@"up":@NO} completion:^(id result,NSError *error){
@@ -4968,6 +5252,69 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         } else selected(observed,failure);
     }];
 }
+- (VIMInputCoalescer *)ensureInputCoalescer {
+    if(!self.inputCoalescer) {
+        VIMInputCoalescer *coalescer=[VIMInputCoalescer new];
+        uint32_t hz=self.displayView?[self.displayView currentHostRefreshHz]:120;
+        if(hz>=24&&hz<=240)coalescer.minDispatchInterval=MAX(0.004,MIN(0.0167,1.0/(double)hz));
+        __weak VIMSession *weakSelf=self;
+        coalescer.dispatchHandler=^(NSArray<NSDictionary *> *dispatchEvents,void (^done)(void)){
+            VIMSession *session=weakSelf;
+            if(!session){done();return;}
+            void (^sendInput)(void)=^{
+                void (^observer)(CFTimeInterval,NSError *)=session.displayView.diagnosticInputObserver;
+                CFTimeInterval inputQueued=observer?CACurrentMediaTime():0;
+                [session.control execute:@"input-send-event" arguments:@{@"events":dispatchEvents} completion:^(id result,NSError *error){
+                    if(observer)observer(inputQueued,error);
+                    BOOL suppressPausedErr = (session.isPaused || session.pauseTransitionPending) &&
+                        [error.localizedDescription localizedCaseInsensitiveContainsString:@"VM not running"];
+                    if(error && session.task.running && !suppressPausedErr) {
+                        session.status.stringValue=error.localizedDescription;
+                    }
+                    done();
+                }];
+            };
+            // Guest USB PnP can activate usb-mouse after usb-tablet, stealing
+            // button events. Ensure the active pointer matches the current mode
+            // before delivering the first click after boot.
+            if(!session.pointerDeviceSynced&&[session supportsRelativeMouse]&&!session.displayView.relativeMouseMode) {
+                BOOL hasButton=NO;
+                for(NSDictionary *event in dispatchEvents)if([event[@"type"] isEqual:@"btn"]){hasButton=YES;break;}
+                if(hasButton) {
+                    session.pointerDeviceSynced=YES;
+                    [session selectPointerDeviceWithCompletion:sendInput];
+                    return;
+                }
+            }
+            sendInput();
+        };
+        self.inputCoalescer=coalescer;
+    }
+    return self.inputCoalescer;
+}
+- (void)applyRunState:(NSString *)state {
+    if(![state isKindOfClass:NSString.class]||!state.length)return;
+    self.runStateQueryFailed=NO;
+    self.lastRunState=state;
+    [self updateInstallationActivity];
+    self.displayView.displaySleeping=[@[@"suspended",@"shutdown"] containsObject:state];
+    self.statePanel.hidden=YES;
+    self.stateAction.hidden=YES;
+    NSDictionary *labels=@{@"running":VIMLocalized(@"session.running", @"Running"),@"paused":VIMLocalized(@"session.paused", @"Paused"),@"io-error":VIMLocalized(@"session.paused-a-disk-operation-failed", @"Paused: a disk operation failed"),
+        @"guest-panicked":VIMLocalized(@"session.the-guest-reported-a-kernel-panic", @"The guest reported a kernel panic"),@"internal-error":VIMLocalized(@"session.stopped-an-internal-emulator-error", @"Stopped: an internal emulator error"),
+        @"shutdown":VIMLocalized(@"session.guest-shut-down", @"Guest shut down"),@"suspended":VIMLocalized(@"session.sleeping", @"Sleeping"),@"prelaunch":VIMLocalized(@"session.starting", @"Starting…"),@"watchdog":VIMLocalized(@"session.paused-guest-watchdog-expired", @"Paused: guest watchdog expired")};
+    self.status.stringValue=labels[state]?:[NSString stringWithFormat:VIMLocalized(@"session.guest-state", @"Guest state: %@"),state];
+    if(!self.preparing) {
+        self.window.subtitle=[state isEqual:@"paused"]?VIMLocalized(@"session.paused", @"Paused"):@"";
+    }
+    if([@[@"io-error",@"guest-panicked",@"internal-error",@"watchdog"] containsObject:state]) {
+        self.displayView.displaySleeping=YES;self.statePanel.hidden=NO;
+        self.stateLabel.stringValue=[self.status.stringValue stringByAppendingString:VIMLocalized(@"session.open-controls-session-details-for-more-information", @". Open Controls → Session Details for more information.")];
+    }
+    [self updatePauseToolbarItem];
+    [self.performanceMonitor noteSessionStateChanged];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+}
 - (void)refreshRunState {
     if(self.statusPending||!self.task.running)return;
     self.statusPending=YES;
@@ -4981,21 +5328,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         // Restore the visible status after a transient control timeout even if
         // the VM stayed running throughout it. Preserve the last known sleep
         // state while disconnected so input can still request a wakeup.
-        session.runStateQueryFailed=NO;
-        session.lastRunState=state;
-        [session updateInstallationActivity];
-        [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
-        session.displayView.displaySleeping=[@[@"suspended",@"shutdown"] containsObject:state];
-        session.statePanel.hidden=YES;
-        session.stateAction.hidden=YES;
-        NSDictionary *labels=@{@"running":VIMLocalized(@"session.running", @"Running"),@"paused":VIMLocalized(@"session.paused", @"Paused"),@"io-error":VIMLocalized(@"session.paused-a-disk-operation-failed", @"Paused: a disk operation failed"),
-            @"guest-panicked":VIMLocalized(@"session.the-guest-reported-a-kernel-panic", @"The guest reported a kernel panic"),@"internal-error":VIMLocalized(@"session.stopped-an-internal-emulator-error", @"Stopped: an internal emulator error"),
-            @"shutdown":VIMLocalized(@"session.guest-shut-down", @"Guest shut down"),@"suspended":VIMLocalized(@"session.sleeping", @"Sleeping"),@"prelaunch":VIMLocalized(@"session.starting", @"Starting…"),@"watchdog":VIMLocalized(@"session.paused-guest-watchdog-expired", @"Paused: guest watchdog expired")};
-        session.status.stringValue=labels[state]?:[NSString stringWithFormat:VIMLocalized(@"session.guest-state", @"Guest state: %@"),state];
-        if([@[@"io-error",@"guest-panicked",@"internal-error",@"watchdog"] containsObject:state]) {
-            session.displayView.displaySleeping=YES;session.statePanel.hidden=NO;
-            session.stateLabel.stringValue=[session.status.stringValue stringByAppendingString:VIMLocalized(@"session.open-controls-session-details-for-more-information", @". Open Controls → Session Details for more information.")];
-        }
+        [session applyRunState:state];
         NSData *line=[[NSString stringWithFormat:@"\n[ChimeraVM] QEMU state: %@\n",state] dataUsingEncoding:NSUTF8StringEncoding];
         [session.log writeData:line];
     }];
@@ -5169,6 +5502,19 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     if([@[@"undo:",@"cut:",@"copy:",@"paste:",@"selectAll:"] containsObject:NSStringFromSelector(item.action)])return self.task.running;
     if(item.action==@selector(shutdown:))return self.task.running&&self.shutdownButton.enabled&&!self.preparing&&!self.shutdownRequested;
     if(item.action==@selector(forceStop:))return self.task.running;
+    if(item.action==@selector(togglePause:)) {
+        BOOL paused=self.isPaused;
+        item.title=paused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause");
+        item.image=VIMSystemSymbolImage(paused?@"play.fill":@"pause.fill",item.title);
+        item.state=paused?NSControlStateValueOn:NSControlStateValueOff;
+        return self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    }
+    if(item.action==@selector(pauseMachine:)) {
+        return self.task.running&&!self.isPaused&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    }
+    if(item.action==@selector(resumeMachine:)) {
+        return self.task.running&&self.isPaused&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    }
     if(item.action==@selector(toggleRelativeMouse:)) {
         item.state=self.displayView.relativeMouseMode?NSControlStateValueOn:NSControlStateValueOff;
         return self.task.running&&[self supportsRelativeMouse];
@@ -5716,11 +6062,52 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         empty.enabled=NO;
     }
 }
++ (NSArray<NSString *> *)windowsUSBArgumentsForGuest:(NSString *)guest {
+    if(VIMIsXPWindowsGuest(guest)) {
+        // Windows XP SP2/SP3 and XP x64 SP2 have inbox usbehci.sys + usbuhci.sys
+        // (no inbox xHCI driver); attach ICH9 EHCI + 3x UHCI companion controllers
+        // exposing bus=usb.0 (6 ports) while keeping tablet & relative mouse on
+        // ports 1-2 and leaving ports 3-6 available for USB passthrough (usb-redir).
+        return @[
+            @"-global",@"apic-common.vapic=off",
+            @"-device",@"ich9-usb-ehci1,id=usb,addr=0x1d.7,multifunction=on",
+            @"-device",@"ich9-usb-uhci1,masterbus=usb.0,firstport=0,addr=0x1d.0,multifunction=on",
+            @"-device",@"ich9-usb-uhci2,masterbus=usb.0,firstport=2,addr=0x1d.1,multifunction=on",
+            @"-device",@"ich9-usb-uhci3,masterbus=usb.0,firstport=4,addr=0x1d.2,multifunction=on",
+            @"-device",@"usb-tablet,id=tablet,bus=usb.0,port=1",
+            @"-device",@"usb-mouse,id=relative-mouse,bus=usb.0,port=2"];
+    }
+    if([guest isEqual:@"win7"]||[guest isEqual:@"vista"]) {
+        // Windows Vista / 7 SP1 have no inbox USB 3.0 (xHCI) driver; attach
+        // ICH9 EHCI + UHCI companion controllers (inbox usbehci.sys / usbuhci.sys)
+        // on multifunction PCI slot 0x1d so all 6 usb.0 ports accept Low, Full,
+        // and High speed devices (keyboard, tablet, relative mouse, USB passthrough).
+        return @[
+            @"-device",@"ich9-usb-ehci1,id=usb,addr=0x1d.7,multifunction=on",
+            @"-device",@"ich9-usb-uhci1,masterbus=usb.0,firstport=0,addr=0x1d.0,multifunction=on",
+            @"-device",@"ich9-usb-uhci2,masterbus=usb.0,firstport=2,addr=0x1d.1,multifunction=on",
+            @"-device",@"ich9-usb-uhci3,masterbus=usb.0,firstport=4,addr=0x1d.2,multifunction=on",
+            @"-device",@"usb-kbd,id=keyboard,bus=usb.0,port=1",
+            @"-device",@"usb-tablet,id=tablet,bus=usb.0,port=2",
+            @"-device",@"usb-mouse,id=relative-mouse,bus=usb.0,port=3"];
+    }
+    return @[
+        @"-device",@"qemu-xhci,id=xhci",
+        @"-device",@"usb-kbd,id=keyboard,bus=xhci.0",
+        @"-device",@"usb-tablet,id=tablet,bus=xhci.0",
+        @"-device",@"usb-mouse,id=relative-mouse,bus=xhci.0"];
+}
++ (BOOL)windowsGuestUsesUSB2Storage:(NSString *)guest {
+    return [@[@"tiger",@"leopard",@"snowleopard",@"winxp",@"vista",@"win7"] containsObject:guest?:@""];
+}
++ (BOOL)windowsGuestUsesUSB2Only:(NSString *)guest {
+    return [@[@"winxp",@"vista",@"win7"] containsObject:guest?:@""];
+}
 - (void)ensureUSBClient {
     if(!self.usbClient) {
         self.usbClient=[VIMUSBClient new];
-        self.usbClient.useUSB2Storage=[@[@"tiger",@"leopard",@"snowleopard",@"vista",@"win7"] containsObject:self.machine.guest];
-        self.usbClient.useUSB2Only=[@[@"vista",@"win7"] containsObject:self.machine.guest];
+        self.usbClient.useUSB2Storage=[VIMSession windowsGuestUsesUSB2Storage:self.machine.guest];
+        self.usbClient.useUSB2Only=[VIMSession windowsGuestUsesUSB2Only:self.machine.guest];
     }
 }
 - (void)toggleUSBDevice:(NSMenuItem *)sender {
@@ -5943,9 +6330,12 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 }
 - (void)syncWindowsRefreshRate {
     if(!self.machine.windowsGuest||!self.task.running)return;
+    BOOL autoRate=[self.displayRefreshRate isEqual:@"auto"];
+    self.displayView.autoRefreshRate=autoRate;
     uint32_t mhz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
     self.displayView.targetRefreshRateHz=(mhz+500)/1000;
-    [self.vmwareTools setHostRefreshHz:[self.displayView currentHostRefreshHz]];
+    uint32_t effectiveHz=[self.displayView currentHostRefreshHz];
+    [self.vmwareTools setHostRefreshHz:effectiveHz];
     if(mhz!=self.lastRequestedRefreshMHz) {
         self.lastRequestedRefreshMHz=mhz;
         [self.displayConnection requestRefreshRateMHz:mhz];
@@ -7012,11 +7402,13 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     NSString *normScope=[scope isEqualToString:@"all"]?@"all":@"priority";
     uint64_t nextSeq=self.liveControlSeq+1;
     BOOL t3En=(clamped>=3);
+    BOOL forceT3=(t3En && [normScope isEqualToString:@"all"]);
     if(![VIMLiveHVDBTControl writeControlFileAtPath:self.liveControlPath
                                                 seq:nextSeq
                                             maxTier:clamped
                                               scope:normScope
                                            t3Enable:t3En
+                                            forceT3:forceT3
                                      prioReloadPath:nil
                                               error:NULL]) {
         return NO;
@@ -7123,11 +7515,13 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         NSError *ctlErr=nil;
         BOOL wroteCtl=NO;
         if(rc==0) {
+            BOOL forceT3=(t3En && [scope isEqualToString:@"all"]);
             wroteCtl=[VIMLiveHVDBTControl writeControlFileAtPath:ctlPath
                                                              seq:nextSeq
                                                          maxTier:maxTier
                                                            scope:scope
                                                         t3Enable:t3En
+                                                         forceT3:forceT3
                                                   prioReloadPath:outBin
                                                            error:&ctlErr];
         }
@@ -7251,6 +7645,8 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     NSArray<NSDictionary<NSString *, id> *> *enrichedProcs=[self enrichedGuestProcessesWithAOTPath:aotPath];
     return @{
         @"running":@(self.task.running),
+        @"runState":self.lastRunState?:(self.task.running?@"running":@"stopped"),
+        @"vmPaused":@(self.isPaused),
         @"pid":@(self.task.running?self.task.processIdentifier:0),
         @"vcpuCount":@(vcpus),
         @"memoryMiB":@(memMiB),
@@ -7306,6 +7702,70 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     [self.control execute:@"query-blockstats" arguments:@{} completion:^(id result,NSError *error) {
         if(error||![result isKindOfClass:NSArray.class]){completion(nil);return;}
         completion((NSArray<NSDictionary *> *)result);
+    }];
+}
+- (BOOL)isPaused {
+    return [self.lastRunState isEqual:@"paused"];
+}
+- (IBAction)togglePause:(id)sender {
+    if(self.isPaused)[self resumeMachine:sender];
+    else [self pauseMachine:sender];
+}
+- (IBAction)pauseMachine:(id)sender {
+    (void)sender;
+    if(!self.task.running||!self.control||self.isPaused||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
+    self.pauseTransitionPending=YES;
+    [self updatePauseToolbarItem];
+    [self.displayView releasePressedKeys];
+    [self.inputCoalescer flushNow];
+    __weak VIMSession *weakSelf=self;
+    [self.control execute:@"stop" arguments:@{} completion:^(id result,NSError *error){
+        (void)result;
+        VIMSession *session=weakSelf;
+        if(!session)return;
+        session.pauseTransitionPending=NO;
+        if(!session.task.running)return;
+        if(error) {
+            [session updatePauseToolbarItem];
+            VIMPresentError(error,session.window);
+            return;
+        }
+        [session applyRunState:@"paused"];
+        [session.log writeData:[@"\n[ChimeraVM] QEMU state: paused (user stop)\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    }];
+}
+- (IBAction)resumeMachine:(id)sender {
+    (void)sender;
+    if(!self.task.running||!self.control||!self.isPaused||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
+    self.pauseTransitionPending=YES;
+    [self updatePauseToolbarItem];
+    __weak VIMSession *weakSelf=self;
+    [self.control execute:@"cont" arguments:@{} completion:^(id result,NSError *error){
+        (void)result;
+        VIMSession *session=weakSelf;
+        if(!session)return;
+        session.pauseTransitionPending=NO;
+        if(!session.task.running)return;
+        if(error) {
+            [session updatePauseToolbarItem];
+            VIMPresentError(error,session.window);
+            return;
+        }
+        [session applyRunState:@"running"];
+        [session refreshRunState];
+        if(session.window.isKeyWindow) {
+            [session.window makeFirstResponder:session.displayView];
+            [session.displayView captureInput];
+        }
+        [session.displayView refreshNativeCursor];
+        [session.displayView updateWindowVisibility];
+        [session syncWindowsRefreshRate];
+        session.lastRequestedSize=NSZeroSize;
+        [session scheduleResize];
+        if(session.machine.windowsGuest&&session.window.isKeyWindow) {
+            [session.vmwareTools setWindowFocused:YES];
+        }
+        [session.log writeData:[@"\n[ChimeraVM] QEMU state: running (user cont)\n" dataUsingEncoding:NSUTF8StringEncoding]];
     }];
 }
 - (IBAction)startAgain:(id)sender {
@@ -7490,6 +7950,9 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     [self.vmwareTools stop];self.vmwareTools=nil;
     [self removeFileTransferHUD];
     if(self.screenParamsObserver){[NSNotificationCenter.defaultCenter removeObserver:self.screenParamsObserver];self.screenParamsObserver=nil;}
+    if(self.windowScreenObserver){[NSNotificationCenter.defaultCenter removeObserver:self.windowScreenObserver];self.windowScreenObserver=nil;}
+    [self.inputCoalescer reset];self.inputCoalescer=nil;
+    self.lastRunState=nil;self.pauseTransitionPending=NO;self.statusPending=NO;self.runStateQueryFailed=NO;
     self.pointerDeviceSynced=NO;
     self.displayView.inputHandler=nil;
     self.displayView.relativeMouseModeObserver=nil;

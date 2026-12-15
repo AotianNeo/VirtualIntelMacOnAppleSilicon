@@ -24,7 +24,9 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 import t3_compile
 
+AOT_MODE_COMPAT = 1 << 2
 AOT_FLAG_LEGACY32 = 1 << 6
+AOT_PRIO_TIER3 = 4
 
 
 def ensure_tools_built(tools_dir: Path | None = None) -> tuple[Path, Path]:
@@ -74,14 +76,17 @@ def detect_pe_arch(pe_path: Path) -> str | None:
         return None
 
 
-def inspect_seed_aot(seed_path: Path | None, out_seed_pages: Path | None = None) -> tuple[bool, int]:
+def inspect_seed_aot_ex(seed_path: Path | None, out_seed_pages: Path | None = None) -> tuple[bool, bool, int]:
     """Inspect an existing HVDBTAOT v2 seed file in a single pass.
-    Returns (has_legacy32, hint_count). When out_seed_pages is given, writes
+    Returns (has_legacy32, has_64bit_or_wow64, hint_count). When out_seed_pages is given, writes
     Seed-Guided page/loop hints ('L <ph> <off>', 'H <ph>', 'P <ph>') for t3_lift --seed-pages.
+    Stale AOT_PRIO_TIER3 (prio == 4) entries are ignored when determining guest bitness, and
+    any live runtime (prio in 1..3) long64 or wow64 record forces has_legacy32 = False.
     """
     if not seed_path or not seed_path.is_file():
-        return False, 0
-    has_leg32 = False
+        return False, False, 0
+    live_leg32 = False
+    live_64_or_wow64 = False
     t2_loops: set[tuple[int, int]] = set()
     t2_pages: set[int] = set()
     t1_pages: set[int] = set()
@@ -89,12 +94,12 @@ def inspect_seed_aot(seed_path: Path | None, out_seed_pages: Path | None = None)
         with seed_path.open("rb") as f:
             hdr = f.read(72)
             if len(hdr) < 72:
-                return False, 0
+                return False, False, 0
             magic, ver, hbytes, _abi, _buckets, entry_cnt, _t2, _pin, _idx_off, pay_off, file_bytes, _crc = (
                 struct.unpack_from("<8sIIQIIIIQQQQ", hdr, 0)
             )
             if magic != b"HVDBTAOT" or ver != 2 or hbytes != 72:
-                return False, 0
+                return False, False, 0
             f.seek(pay_off)
             payload = f.read()
         pos = 0
@@ -102,11 +107,17 @@ def inspect_seed_aot(seed_path: Path | None, out_seed_pages: Path | None = None)
         for _ in range(entry_cnt):
             if pos + 64 > plen:
                 break
-            ph, _r_abi, _mb, poff, flags, _orig_rip, cw, pcm_c, rel_c = struct.unpack_from("<QQIHHQIHH", payload, pos)
+            ph, _r_abi, mb, poff, flags, _orig_rip, cw, pcm_c, rel_c = struct.unpack_from("<QQIHHQIHH", payload, pos)
             prio = struct.unpack_from("<I", payload, pos + 52)[0]
             has_meta = payload[pos + 60]
-            if flags & AOT_FLAG_LEGACY32:
-                has_leg32 = True
+            # Ignore stale prio == 4 (AOT_PRIO_TIER3) entries when inferring guest architecture;
+            # determine guest mode from live runtime entries (prio in 1, 2, 3) only.
+            if prio in (1, 2, 3):
+                if flags & AOT_FLAG_LEGACY32:
+                    live_leg32 = True
+                else:
+                    # Either long64 ((mb & AOT_MODE_COMPAT) == 0) or WOW64 compat ((mb & AOT_MODE_COMPAT) != 0)
+                    live_64_or_wow64 = True
             if prio in (2, 3):
                 t2_loops.add((ph, poff))
                 t2_pages.add(ph)
@@ -115,8 +126,9 @@ def inspect_seed_aot(seed_path: Path | None, out_seed_pages: Path | None = None)
             stride = 64 + cw * 4 + pcm_c * 4 + rel_c * 8 + (64 if has_meta else 0)
             pos += (stride + 7) & ~7
     except OSError:
-        return False, 0
+        return False, False, 0
 
+    has_leg32 = False if live_64_or_wow64 else live_leg32
     hint_count = len(t2_loops) + len(t1_pages)
     if out_seed_pages is not None and hint_count > 0:
         with out_seed_pages.open("w") as sf:
@@ -127,6 +139,15 @@ def inspect_seed_aot(seed_path: Path | None, out_seed_pages: Path | None = None)
             for ph in t1_pages:
                 if ph not in t2_pages:
                     sf.write(f"P {ph:016x}\n")
+    return has_leg32, live_64_or_wow64, hint_count
+
+
+def inspect_seed_aot(seed_path: Path | None, out_seed_pages: Path | None = None) -> tuple[bool, int]:
+    """Inspect an existing HVDBTAOT v2 seed file in a single pass.
+    Returns (has_legacy32, hint_count). When out_seed_pages is given, writes
+    Seed-Guided page/loop hints ('L <ph> <off>', 'H <ph>', 'P <ph>') for t3_lift --seed-pages.
+    """
+    has_leg32, _has_64, hint_count = inspect_seed_aot_ex(seed_path, out_seed_pages)
     return has_leg32, hint_count
 
 
@@ -239,8 +260,17 @@ def main() -> int:
         if auto_pe_scan:
             pe_files = collect_pe_files(args.pe, args.pe_dir)
             seed_pages_file = work / "seed_pages.txt"
-            seed_leg32, seed_hint_cnt = inspect_seed_aot(args.seed, seed_pages_file)
+            seed_leg32, seed_has_64, seed_hint_cnt = inspect_seed_aot_ex(args.seed, seed_pages_file)
             use_seed_pages = seed_hint_cnt > 0 and seed_pages_file.is_file()
+            pe_archs = [(p, detect_pe_arch(p)) for p in pe_files]
+            any_pe32plus = any(arch == "pe32+" for _p, arch in pe_archs)
+            any_pe32 = any(arch == "pe32" for _p, arch in pe_archs)
+            auto_use_leg32 = (
+                args.guest_mode == "auto"
+                and not seed_has_64
+                and not any_pe32plus
+                and (seed_leg32 or any_pe32)
+            )
             total_budget = max(0, args.max_loops)
             # Fair per-file quota so a single early binary (e.g. 000_7z.exe) never starves
             # companion DLLs (7z.dll, chrome.dll, msedge.dll, ucrtbase.dll) of loop budget!
@@ -251,10 +281,9 @@ def main() -> int:
             per_file_cands: list[list[tuple[bool, int, Path, Path, Path]]] = []
             total_seed_hits = 0
 
-            for f_idx, pe_path in enumerate(pe_files):
+            for f_idx, (pe_path, arch) in enumerate(pe_archs):
                 if total_budget <= 0:
                     break
-                arch = detect_pe_arch(pe_path)
                 if arch is None:
                     continue
                 if args.guest_mode == "legacy32" and arch == "pe32+":
@@ -279,7 +308,7 @@ def main() -> int:
                     lift_cmd.append("--allow-reloc-pages")
 
                 if arch == "pe32":
-                    if args.legacy32 or args.guest_mode == "legacy32" or (args.guest_mode == "auto" and seed_leg32):
+                    if args.legacy32 or args.guest_mode == "legacy32" or auto_use_leg32:
                         lift_cmd.append("--legacy32")
                     else:
                         lift_cmd.append("--compat")
@@ -373,8 +402,15 @@ def main() -> int:
                     lift_cmd.append("--legacy32")
                 elif args.compat or args.guest_mode == "wow64":
                     lift_cmd.append("--compat")
-                elif pe_mode and args.guest_mode == "auto" and detect_pe_arch(args.pe[0]) == "pe32" and seed_has_legacy32(args.seed):
-                    lift_cmd.append("--legacy32")
+                elif pe_mode and args.guest_mode == "auto":
+                    pe_archs_explicit = [detect_pe_arch(p) for p in args.pe]
+                    if pe_archs_explicit and pe_archs_explicit[0] == "pe32":
+                        _sl32, s_has_64, _shc = inspect_seed_aot_ex(args.seed, None)
+                        any_exp_64 = any(a == "pe32+" for a in pe_archs_explicit)
+                        if not s_has_64 and not any_exp_64:
+                            lift_cmd.append("--legacy32")
+                        else:
+                            lift_cmd.append("--compat")
 
                 if kind == "sym":
                     lift_cmd += ["--sym", val]
@@ -433,7 +469,7 @@ def main() -> int:
                 try:
                     t3bin_paths.append(_run_one(job))
                 except Exception as exc:
-                    if auto_pe_scan:
+                    if pe_mode:
                         sys.stderr.write(f"[hvdbt-tier3-opt] warn: compile skipped for {job[0].name}: {exc}\n")
                     else:
                         raise
@@ -454,7 +490,7 @@ def main() -> int:
                     try:
                         results_ordered[idx] = fut.result()
                     except Exception as exc:
-                        if auto_pe_scan:
+                        if pe_mode:
                             sys.stderr.write(f"[hvdbt-tier3-opt] warn: compile skipped for {compile_jobs[idx][0].name}: {exc}\n")
                         else:
                             raise

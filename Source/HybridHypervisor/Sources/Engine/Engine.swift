@@ -876,7 +876,14 @@ public final class Engine {
             let coldBefore = tally != nil ? tr_stats().blocks : 0
             var result = TrResult()
             var needPost = false
-            if parFastTranslate {
+            if kind == 0xDE07 {
+                if !lockHeld {
+                    lockTranslator()
+                    lockHeld = true
+                }
+                tr_t3_deopt_invalidate(view, rip)
+            }
+            if parFastTranslate && kind != 0xDE07 {
                 var parRetries = 0
                 while true {
                     let flushGen = gate.flushGeneration

@@ -176,11 +176,16 @@
 - (void)buildGuestMenus:(VIMSession *)session {
     NSMenu *actions=self.actionsItem.submenu,*devices=self.devicesItem.submenu;[actions removeAllItems];[devices removeAllItems];
     actions.autoenablesItems=devices.autoenablesItems=session!=nil;
-    NSArray *titles=@[VIMLocalized(@"library.start", @"Start"),VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.stop", @"Stop…"),VIMLocalized(@"menu.reset", @"Reset…")],*selectors=@[@"startAgain:",@"shutdown:",@"forceStop:",@"resetMachine:"];
-    NSArray *symbols=@[@"power",@"power.circle",@"stop.fill",@"arrow.counterclockwise"];
+    NSString *pauseTitle=session.isPaused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause");
+    NSString *pauseSymbol=session.isPaused?@"play.fill":@"pause.fill";
+    NSArray *titles=@[VIMLocalized(@"library.start", @"Start"),pauseTitle,VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.stop", @"Stop…"),VIMLocalized(@"menu.reset", @"Reset…")],*selectors=@[@"startAgain:",@"togglePause:",@"shutdown:",@"forceStop:",@"resetMachine:"];
+    NSArray *symbols=@[@"power",pauseSymbol,@"power.circle",@"stop.fill",@"arrow.counterclockwise"];
     for(NSUInteger i=0;i<titles.count;i++) {
-        if(i==1||i==2)[actions addItem:NSMenuItem.separatorItem];
-        NSMenuItem *item=[self add:titles[i] action:NSSelectorFromString(selectors[i]) key:@"" to:actions target:session];item.image=VIMSystemSymbolImage(symbols[i],titles[i]);item.enabled=session!=nil;
+        if(i==1||i==3)[actions addItem:NSMenuItem.separatorItem];
+        NSString *key=(i==1)?@"p":@"";
+        NSMenuItem *item=[self add:titles[i] action:NSSelectorFromString(selectors[i]) key:key to:actions target:session];
+        if(i==1)item.keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;
+        item.image=VIMSystemSymbolImage(symbols[i],titles[i]);item.enabled=session!=nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
         if(@available(macOS 27.0,*))item.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif

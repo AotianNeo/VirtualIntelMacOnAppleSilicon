@@ -15,6 +15,17 @@
 _Thread_local bool tr_x87_resident = false;
 static u32 tr_x87_fold_mask = 7;
 
+static inline bool x87_nonres_fast(void) {
+    static int mode = -1;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (__builtin_expect(m < 0, 0)) {
+        const char *e = getenv("VAG_X87_MODE");
+        m = (e && strcmp(e, "fast") == 0) ? 1 : 0;
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+    }
+    return m != 0;
+}
+
 void x87_set_resident_mode(bool resident) {
     tr_x87_resident = resident;
 }
@@ -695,8 +706,8 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
         }
         emit_pop_st0(S3);
     } else {
-        ldst(0, 8, S4, a);
         ldst(0, 2, S5, hi);
+        ldst(0, 8, S4, a);
         emit_pop_st0(S0);
     }
     u32 *done = tr_cc;
@@ -708,8 +719,8 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
         emit_ad_from_in(in);
     }
     call_monitor(in);
-    ldst(0, 8, S0, a);
     ldst(0, 2, S1, hi);
+    ldst(0, 8, S0, a);
     ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     emit_slow_sync_sw();
     patch_b(done);
@@ -1947,7 +1958,7 @@ void emit_x87(const Insn *in) {
         return;
     }
     if (in->rm_reg) {
-        if (try_fast_reg(in))
+        if ((tr_x87_resident || x87_nonres_fast()) && try_fast_reg(in))
             return;
         call_monitor(in);
         if (in->sub == 7 && in->opc == 0xE0)
@@ -2057,15 +2068,15 @@ void emit_x87(const Insn *in) {
         default:
             break;
     }
-    if ((in->sub == 1 || in->sub == 5) && reg == 0) {
+    if ((tr_x87_resident || x87_nonres_fast()) && (in->sub == 1 || in->sub == 5) && reg == 0) {
         load_fast_fp(in, in->sub == 1);
         return;
     }
-    if (in->sub == 3 && reg == 5) { // fld m80
+    if ((tr_x87_resident || x87_nonres_fast()) && in->sub == 3 && reg == 5) { // fld m80
         load_m80_fast(in);
         return;
     }
-    if (in->sub == 3 && reg == 7) { // fstp m80
+    if ((tr_x87_resident || x87_nonres_fast()) && in->sub == 3 && reg == 7) { // fstp m80
         store_m80_fast(in, a, hi);
         return;
     }
@@ -2093,27 +2104,27 @@ void emit_x87(const Insn *in) {
         patch_b(done);
         return;
     }
-    if ((in->sub == 3 || in->sub == 7) && reg == 0) { // fild m32 / m16
+    if ((tr_x87_resident || x87_nonres_fast()) && (in->sub == 3 || in->sub == 7) && reg == 0) { // fild m32 / m16
         fild_int32_fast(in, in->sub == 7);
         return;
     }
-    if ((in->sub == 3 || in->sub == 7) && (reg == 1 || reg == 2 || reg == 3)) { // fisttp / fist / fistp m32 / m16
+    if ((tr_x87_resident || x87_nonres_fast()) && (in->sub == 3 || in->sub == 7) && (reg == 1 || reg == 2 || reg == 3)) { // fisttp / fist / fistp m32 / m16
         fist_int_fast(in, a, in->sub == 7, reg != 2, reg == 1);
         return;
     }
-    if (in->sub == 7 && reg == 5) { // fild m64
+    if ((tr_x87_resident || x87_nonres_fast()) && in->sub == 7 && reg == 5) { // fild m64
         fild_m64_fast(in);
         return;
     }
-    if ((in->sub == 7 && reg == 7) || (in->sub == 5 && reg == 1)) { // fistp / fisttp m64
+    if ((tr_x87_resident || x87_nonres_fast()) && ((in->sub == 7 && reg == 7) || (in->sub == 5 && reg == 1))) { // fistp / fisttp m64
         fistp_m64_fast(in, a, in->sub == 5);
         return;
     }
-    if ((in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) { // fst / fstp m64 / m32
+    if ((tr_x87_resident || x87_nonres_fast()) && (in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) { // fst / fstp m64 / m32
         store_fast_fp(in, a, in->sub == 1, reg == 3);
         return;
     }
-    if (in->sub == 4 || in->sub == 0 || in->sub == 2 || in->sub == 6) { // DC m64, D8 m32, DA int32, DE int16
+    if ((tr_x87_resident || x87_nonres_fast()) && (in->sub == 4 || in->sub == 0 || in->sub == 2 || in->sub == 6)) { // DC m64, D8 m32, DA int32, DE int16
         int km = in->sub == 4 ? 0 : in->sub == 0 ? 1 : in->sub == 2 ? 2 : 3;
         arith_mem_fast(in, reg, km);
         return;
@@ -2135,8 +2146,8 @@ void emit_x87(const Insn *in) {
             ldst(0, 8, S0, a);
             break;
         case STORE80:
-            ldst(0, 8, S0, a);
             ldst(0, 2, S1, hi);
+            ldst(0, 8, S0, a);
             break;
         default:
             break;

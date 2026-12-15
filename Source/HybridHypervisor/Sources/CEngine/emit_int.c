@@ -532,6 +532,21 @@ static void emit_alu(const Insn *in, int live) {
     int dst_gpr = in->to_reg ? in->reg : in->rm;
     bool dst_high = in->to_reg ? in->high_reg : in->high_rm;
 
+    // Fast path: narrow (8/16-bit) sbb r, r -> 2..4 ARM64 insns, zero AD clobber!
+    if (narrow && alu == ALU_SBB && dst_is_reg && !mem && !use_imm && !dst_high &&
+        !in->high_reg && !in->high_rm && dst_gpr == src) {
+        if (live & F_A)
+            mov_reg(1, R_AF, XZR);
+        if (live & F_NZCV)
+            adc(0, 1, 1, S2, XZR, XZR); // sbcs wS2, wzr, wzr (exact N,Z,C,V and wS2 = -CF)
+        else
+            adc(0, 1, 0, S2, XZR, XZR); // sbc wS2, wzr, wzr
+        if (live & (F_P | F_A))
+            mov_reg(0, R_PF, S2);
+        bfi(1, dst_gpr, S2, 0, sz * 8);
+        return;
+    }
+
     // Fast path: 32/64-bit, no store. One flag-setting ALU instruction.
     if (!narrow && (dst_is_reg || !wb)) {
         int rd = !wb ? XZR : dst_gpr;
@@ -2893,6 +2908,10 @@ void emit_int(const Insn *in, int live) {
         case OP_BSF:
         case OP_BSR:
         case OP_POPCNT:
+            if (tr_hybrid && tr_cpl == 0) {
+                emit_stop(in->rip, "popcnt");
+                break;
+            }
             emit_bitscan(in, live);
             break;
         case OP_TZCNT:
