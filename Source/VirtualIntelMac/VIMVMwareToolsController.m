@@ -2399,7 +2399,7 @@ static NSString *VIMExtractXMLTag(NSString *xml, NSString *tag)
     return VIMUnescapeVixXML([xml substringWithRange:NSMakeRange(start, r2.location - start)]);
 }
 
-static NSString *VIMExtractUserFromVixPropertiesReply(NSData *reply)
+NSString *VIMExtractUserFromVixPropertiesReply(NSData *reply)
 {
     if (!reply.length) return nil;
     NSString *text = [[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding];
@@ -2450,9 +2450,11 @@ static NSString *VIMExtractUserFromVixPropertiesReply(NSData *reply)
         NSUInteger e = (end.location == NSNotFound) ? flat.length : end.location;
         if (e > s) {
             NSString *cand = [flat substringWithRange:NSMakeRange(s, e - s)];
+            NSString *low = cand.lowercaseString;
             if (cand.length > 0 && cand.length <= 128 &&
-                ![cand.lowercaseString isEqualToString:@"tools"] &&
-                ![cand.lowercaseString isEqualToString:@"system"]) {
+                ![low isEqualToString:@"tools"] &&
+                ![low isEqualToString:@"system"] &&
+                ![low isEqualToString:@"host"]) {
                 return cand;
             }
         }
@@ -4806,7 +4808,17 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
     if (changed) {
         __weak VIMVMwareToolsController *weakSelf = self;
         dispatch_async(_queue, ^{
-            [weakSelf sendStateSyncOnQueue];
+            VIMVMwareToolsController *strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            CGSize sz = strongSelf.guestScreenSize;
+            if (hz > 0 && sz.width >= 640 && sz.height >= 480) {
+                [strongSelf triggerHzSyncOnQueue:(uint32_t)llround(sz.width)
+                                          height:(uint32_t)llround(sz.height)];
+            } else {
+                [strongSelf sendStateSyncOnQueue];
+            }
         });
         [self notifyStateChanged];
     }

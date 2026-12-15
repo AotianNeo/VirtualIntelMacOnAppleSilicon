@@ -421,7 +421,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSStackView *ticks=[NSStackView stackViewWithViews:@[low,mid,high]];ticks.distribution=NSStackViewDistributionFillEqually;[ticks.widthAnchor constraintEqualToConstant:280].active=YES;
         NSMutableArray *colViews=[NSMutableArray arrayWithObjects:memoryRow,self.memorySlider,ticks,nil];
         if(isXP) {
-            NSTextField *xpMemNote=VIMText(@"Memory above 3 GB requires a PAE-patched Windows XP kernel to recognize more than 3 GB.",NO);
+            NSTextField *xpMemNote=VIMText(@"32-bit Windows XP requires a PAE-patched kernel above 3 GB (Windows XP x64 recognizes >3 GB natively).",NO);
             xpMemNote.textColor=NSColor.secondaryLabelColor;
             xpMemNote.font=[NSFont systemFontOfSize:11];
             [xpMemNote.widthAnchor constraintEqualToConstant:280].active=YES;

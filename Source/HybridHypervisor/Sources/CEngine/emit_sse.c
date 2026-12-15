@@ -600,24 +600,10 @@ static void emit_ssse3(const Insn *in) {
     }
 }
 
-// addsubps and addsubpd: 3-4 insn pure NEON fast path when !tr_precise_flags; lane-by-lane under precise flags.
+// addsubps and addsubpd: lane-by-lane scalar ops ensure exact x86 MXCSR sticky flags (no spurious discarded-lane PE/UE).
 static void emit_addsub(const Insn *in) {
     bool isd = in->pfx == 0x66;
     int s = src_op(in, 4, true), d = in->reg;
-    if (!tr_precise_flags) {
-        if (isd) {
-            RRR(0x4EE0D400u, V_S0, d, s); // fsub .2d
-            RRR(0x4E60D400u, V_S1, d, s); // fadd .2d
-            ins_elem(V_S0, 1, V_S1, 1, 8);
-            vmov(d, V_S0);
-        } else {
-            RRR(0x4EA0D400u, V_S0, d, s); // fsub .4s
-            RRR(0x4E20D400u, V_S1, d, s); // fadd .4s
-            RR(0x4EA00800u, V_S0, V_S0);  // rev64 .4s -> [sub1, sub0, sub3, sub2]
-            RRR(0x4E806800u, d, V_S0, V_S1); // trn2 .4s -> [sub0, add1, sub2, add3]
-        }
-        return;
-    }
     int bytes = isd ? 8 : 4, lanes = 16 / bytes;
     u32 ftype = isd ? 1u << 22 : 0;
     for (int i = 0; i < lanes; i++) {

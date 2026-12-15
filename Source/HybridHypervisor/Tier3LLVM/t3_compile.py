@@ -34,6 +34,8 @@ AOT_RELOC_CC_BRANCH = 6
 AOT_RELOC_T2_BAILOUT = 7
 AOT_CC_DIRECT = 0
 SVC_DIRECT = 1
+SVC_AVX_MODE = 75
+SVC_AVX_TRAP = 78
 
 # Per-vCPU scratch layout inside CTX_SLOT (64 KiB at x18; EngineCtx <= 32 KiB)
 # T3State sits at x18 + 0x8400 (33792, 16-byte aligned):
@@ -44,7 +46,7 @@ SVC_DIRECT = 1
 #   +0x190         : afr (R_AF = x25)
 #   +0x198         : saved_rem (page-chunk remaining iterations)
 #   +0x1A0..+0x1BF : saved_x19_pad
-#   +0x1C0..+0x23F : saved_ymm_hi[0..7] (q16..q23)
+#   +0x1C0..+0x2BF : saved_ymm_hi[0..15] (q16..q23 + EngineCtx.ymm_hi[8..15])
 # Private EL0 stack top (if LLVM spills): x18 + 0x10000 (64 KiB)
 T3_OFF_XMM = 0x80
 T3_OFF_NZCV = 0x180
@@ -54,13 +56,15 @@ T3_OFF_REM = 0x198
 T3_OFF_X19 = 0x1A0
 T3_OFF_FP_MODE = 0x1A8
 T3_OFF_YMM_HI = 0x1C0
-T3_OFF_LIT_POOL = 0x240  # x16 + 0x240 == x18 + 0x8640 (16B-aligned EL0-RW literal pool; OFF_CC is execute-only!)
-T3_CTX_LIT_POOL_OFF = 0x400 + T3_OFF_LIT_POOL  # offset from (x18 + 0x8000) = 0x640
+T3_OFF_LIT_POOL = 0x2C0  # x16 + 0x2C0 == x18 + 0x86C0 (16B-aligned EL0-RW literal pool; OFF_CC is execute-only!)
+T3_CTX_LIT_POOL_OFF = 0x400 + T3_OFF_LIT_POOL  # offset from (x18 + 0x8000) = 0x6C0
 CTX_CR0_OFF = 416
+CTX_CR4_OFF = 440
 CTX_FP_TOP_WORD_OFF = 4784
 CTX_MON_FP_MODE_OFF = 4836
 CTX_FP_D_VALID_OFF = 30696
 CTX_FP_D_OFF = 30704
+CTX_XCR0_OFF = 30768
 CTX_AVX_ACTIVE_OFF = 30776
 CTX_YMM_HI_OFF = 30784
 
@@ -78,6 +82,10 @@ def enc_add_imm(rd: int, rn: int, imm12: int, shift12: bool = False) -> int:
 def enc_sub_imm(rd: int, rn: int, imm12: int, shift12: bool = False) -> int:
     assert 0 <= imm12 <= 0xFFF
     return 0xD1000000 | ((1 if shift12 else 0) << 22) | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31)
+
+
+def enc_uxth_w(rd: int, rn: int) -> int:
+    return 0x53003C00 | ((rn & 31) << 5) | (rd & 31)
 
 
 def enc_add_imm_w(rd: int, rn: int, imm12: int) -> int:
@@ -114,6 +122,11 @@ def enc_mov_x(rd: int, rm: int) -> int:
 
 def enc_mov_w(rd: int, rm: int) -> int:
     return 0x2A0003E0 | ((rm & 31) << 16) | (rd & 31)
+
+
+def enc_orr_v16b(vd: int, vn: int) -> int:
+    # MOV Vd.16B, Vn.16B (ORR Vd.16B, Vn.16B, Vn.16B)
+    return 0x4EA01C00 | ((vn & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
 
 
 def enc_movz_x(rd: int, imm16: int, shift: int = 0) -> int:
@@ -227,10 +240,21 @@ def enc_ldp_q(qt1: int, qt2: int, rn: int, byte_off: int) -> int:
     return 0xAD400000 | (imm7 << 15) | ((qt2 & 31) << 10) | ((rn & 31) << 5) | (qt1 & 31)
 
 
+def enc_tst_w_0xc(rn: int) -> int:
+    # TST Wn, #0xc (ANDS WZR, Wn, #0xc)
+    return 0x721E041F | ((rn & 31) << 5)
+
+
 def enc_str_q(qt: int, rn: int, byte_off: int) -> int:
     assert byte_off % 16 == 0 and 0 <= byte_off < 65536
     imm12 = byte_off // 16
     return 0x3D800000 | (imm12 << 10) | ((rn & 31) << 5) | (qt & 31)
+
+
+def enc_ldr_q(qt: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 16 == 0 and 0 <= byte_off < 65536
+    imm12 = byte_off // 16
+    return 0x3DC00000 | (imm12 << 10) | ((rn & 31) << 5) | (qt & 31)
 
 
 def enc_movi_v0(vd: int) -> int:
@@ -266,8 +290,24 @@ def enc_cbz_w(rt: int, words: int) -> int:
     return 0x34000000 | ((words & 0x7FFFF) << 5) | (rt & 31)
 
 
+def enc_cbnz_w(rt: int, words: int) -> int:
+    return 0x35000000 | ((words & 0x7FFFF) << 5) | (rt & 31)
+
+
 def enc_svc(imm: int) -> int:
     return 0xD4000001 | ((imm & 0xFFFF) << 5)
+
+
+def enc_udiv_x(rd: int, rn: int, rm: int) -> int:
+    return 0x9AC00800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+
+
+def enc_add_reg_x(rd: int, rn: int, rm: int) -> int:
+    return 0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+
+
+def enc_add_reg_w(rd: int, rn: int, rm: int) -> int:
+    return 0x0B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 
 
 # ---- Mach-O 64-bit Object Parser & Literal Pool Rewriter ----
@@ -339,7 +379,7 @@ def parse_macho_arm64_obj(obj_path: Path) -> tuple[list[int], list[int]]:
         relocs.append((r_addr, r_sym, r_pcrel, r_len, r_extern, r_type))
 
     # Rewrite local literal-pool ADRP (PAGE21) + LDR/ADD (PAGEOFF12) to read from per-vCPU EL0-RW T3State
-    # (`x18 + 0x8640`, i.e. `[xN, #(0x640 + poff)]` with `ADRP xN -> add xN, x18, #8, lsl #12`).
+    # (`x18 + 0x86C0`, i.e. `[xN, #(0x6C0 + poff)]` with `ADRP xN -> add xN, x18, #8, lsl #12`).
     # CRITICAL: Stage-1 maps OFF_CC / OFF_CC2 as EL0 execute-only (AP=00, UXN=0), so PC-relative `LDR #imm19`
     # into OFF_CC would raise an EL0 Data Abort permission fault!
     lit_pool_bytes = bytearray()
@@ -698,6 +738,9 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     def patch_cbz_w(site: int, rt: int, target: int) -> None:
         code[site] = enc_cbz_w(rt, target - site)
 
+    def patch_cbnz_w(site: int, rt: int, target: int) -> None:
+        code[site] = enc_cbnz_w(rt, target - site)
+
     def patch_b_cond(site: int, cond: int, target: int) -> None:
         code[site] = enc_b_cond(cond, target - site)
 
@@ -711,57 +754,120 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     gpr_write = meta["gpr_write_mask"]
     xmm_read = meta["xmm_read_mask"]
     xmm_write = meta["xmm_write_mask"]
+    vex128_xmm_write = meta.get("vex128_xmm_write_mask", xmm_write if meta["uses_vex"] else 0)
+    ymm256_read = meta.get("ymm256_read_mask", 0)
+    ymm256_write = meta.get("ymm256_write_mask", 0)
+    ymm256_used = ymm256_read | ymm256_write
+    uses_ymm256 = bool(ymm256_used != 0)
     clob_gpr = audit["gpr_mask"]
     clob_vreg = audit["vreg_mask"]
     uses_sp = audit["uses_sp"]
     uses_vex = meta["uses_vex"]
+    first_avx_at_head = bool(meta.get("first_avx_at_head", False))
     compat = bool(meta.get("compat", False))
     legacy32 = bool(meta.get("legacy32", False))
     is_32 = compat or legacy32
     has_internal_jmp = bool(meta.get("has_internal_jmp", False))
     single_bb = bool(meta.get("single_bb", not has_internal_jmp))
     has_inner_backedge = bool(meta.get("has_inner_backedge", False))
+    nested_inner_ok = bool(meta.get("nested_inner_ok", False))
+    has_mem_writes = bool(meta.get("has_mem_writes", True))
+    deopt_ro = bool(meta.get("deopt_ro", False)) and (not has_mem_writes)
+    has_vzeroupper_uncond = bool(meta.get("has_vzeroupper_uncond", False))
+    has_vzeroupper_cond = bool(meta.get("has_vzeroupper_cond", False))
+    latch_exit_id = int(meta.get("latch_exit_id", 0))
     has_mem_ops = bool(meta.get("has_mem_ops", False))
     exits: list[int] = [(x & 0xFFFFFFFF) if is_32 else x for x in meta["exits"]]
-    chunk_ok = meta.get("chunk_ok", False) and (not disable_chunking) and single_bb and (not has_internal_jmp)
+    chunk_ok = meta.get("chunk_ok", False) and (not disable_chunking) and (not has_inner_backedge) and (not deopt_ro)
     fixed_probes = meta.get("fixed_probes", [])
-    # Enforce forward-only stack-only fixed_mem_ok defense-in-depth (only ESP/RSP=4 or EBP/RBP=5, zero inner backedges)
+    # Enforce forward-only fixed_mem_ok defense-in-depth (0 <= base_reg < 16, zero inner backedges)
     fixed_mem_ok = (
         bool(meta.get("fixed_mem_ok", False))
         and (not has_inner_backedge)
+        and (not deopt_ro)
         and len(fixed_probes) > 0
-        and all(int(fp.get("base_reg", -1)) in (4, 5) for fp in fixed_probes)
+        and all(0 <= int(fp.get("base_reg", -1)) < 16 for fp in fixed_probes)
     )
-    if has_mem_ops and not chunk_ok and not fixed_mem_ok and not disable_chunking:
+    # Multi-BB strict-dominance guarded memory accesses (counted loop, !has_inner_backedge, all uncond mem covered)
+    guarded_mem_ok = (
+        bool(meta.get("guarded_mem_ok", False))
+        and (not single_bb)
+        and (not has_inner_backedge)
+        and (not deopt_ro)
+    )
+    if has_mem_ops and not chunk_ok and not fixed_mem_ok and not guarded_mem_ok and not deopt_ro and not disable_chunking:
         raise RuntimeError(
             f"Refusing #PF/spinlock-unsafe Tier-3 loop at 0x{meta.get('head_rip', 0):x}: "
-            "has_mem_ops=True without proven single-BB page-safe chunk_ok or counted stack fixed_mem_ok"
+            "has_mem_ops=True without proven page-safe chunk_ok, counted stack fixed_mem_ok, guarded_mem_ok, or deopt_ro"
         )
     streams = meta.get("streams", [])
     counter_reg = meta.get("counter_reg", 1)
 
-    # Minimal exact guest register save/restore sets.
-    # In Legacy32 (MON_FP_RES_X87), EL0 pins live x87 state in w8/w9 and d8..d15:
-    # - Fast path (`legacy32_x87_clean=True`): static .s renaming eliminated all x8/x9/v8..v15 from fn_words,
-    #   giving 0 runtime instructions, 0 w8/w9 save/restore, and keeping x87 hot-resident across loops & IRQs!
-    # - Fallback (`need_x87_mode_sync=True`, e.g. all 32 vector regs full): save/restore x8/x9 and temporarily
-    #   flush/clear MON_FP_RES_X87 across fn_words.
+    # Minimal exact guest register save/restore sets using upward-exposed live-in masks & direct ABI args.
+    reg_args: list[int] = [int(r) for r in meta.get("reg_args", [])]
+    pass_ctx_ymm_hi: bool = bool(meta.get("pass_ctx_ymm_hi", False))
+    ctx_hi_reg: int = (1 + len(reg_args)) if pass_ctx_ymm_hi else -1
+    vec_args: list[dict] = list(meta.get("vec_args", []))
+    ret_gpr: int = int(meta.get("ret_gpr", -1))
+
     need_x87_mode_sync = bool(legacy32 and not legacy32_x87_clean)
     arch_gpr_mask = (0x00FF | (0x0300 if need_x87_mode_sync else 0)) if legacy32 else 0xFFFF
     guest_rd_mask = (gpr_read & 0x00FF) if is_32 else (gpr_read & 0xFFFF)
     guest_wr_mask = (gpr_write & 0x00FF) if is_32 else (gpr_write & 0xFFFF)
-    clob_arch = (clob_gpr | 1) & arch_gpr_mask
+    guest_live_in_gpr = (meta.get("gpr_live_in_mask", gpr_read) & 0x00FF) if is_32 else (meta.get("gpr_live_in_mask", gpr_read) & 0xFFFF)
+    guest_live_in_xmm = meta.get("xmm_live_in_mask", xmm_read) & 0xFFFF
+    guest_live_in_ymm = meta.get("ymm256_live_in_mask", ymm256_read) & 0xFFFF
+
+    reg_arg_mask = 0
+    for r in reg_args:
+        reg_arg_mask |= (1 << r)
+    arg_dst_gpr_mask = ((1 << (len(reg_args) + (1 if pass_ctx_ymm_hi else 0))) - 1) << 1  # x1..xK[, x(K+1)]
+    clob_arch = (clob_gpr | 1 | arg_dst_gpr_mask) & arch_gpr_mask
+
+    vec_arg_lo_mask = 0
+    vec_arg_hi_mask = 0
+    for va in vec_args:
+        if int(va.get("half", 0)) == 0:
+            vec_arg_lo_mask |= (1 << int(va["reg"]))
+        else:
+            vec_arg_hi_mask |= (1 << int(va["reg"]))
+    arg_dst_vreg_mask = (1 << len(vec_args)) - 1  # v0..vM-1
+
+    vec_wr_any = (xmm_write | ymm256_write | vex128_xmm_write) & 0xFFFF
+    clob_xmms_all = ((clob_vreg & 0xFFFF) | arg_dst_vreg_mask) & 0xFFFF
+    ymm_wr_lo8 = (ymm256_write | (ymm256_used & vex128_xmm_write)) & 0xFF
+    clob_ymm_lo8 = (clob_vreg >> 16) & 0xFF
+
+    # Entry saves (executed ONCE before chunk_top, never per chunk!):
+    # - Any live-in reg NOT passed via register argument (x1..x7 / v0..v7)
+    # - Any caller-clobbered reg NOT overwritten by @t3_loop
+    save_gprs = ((guest_live_in_gpr & ~reg_arg_mask) | (clob_arch & ~guest_wr_mask)) & arch_gpr_mask
     restore_gprs = (guest_wr_mask | clob_arch) & arch_gpr_mask
-    save_gprs = (guest_rd_mask | restore_gprs) & arch_gpr_mask
+    if deopt_ro:
+        # T3_DEOPT_RO: save complete entry snapshot of all 16 GPRs (0..15) so #PF mid-body can restore
+        # full unmodified entry state (including RSP and Legacy32 x8..x15!) from T3State.
+        save_gprs = 0xFFFF
     if need_x87_mode_sync:
         save_gprs |= (1 << 8) | (1 << 9)
         restore_gprs |= (1 << 8) | (1 << 9)
-    save_xmms = (xmm_read | xmm_write | clob_vreg) & 0xFFFF
-    save_ymm_hi = (clob_vreg >> 16) & 0xFF  # v16..v23
-    save_x19 = bool(clob_gpr & (1 << 19))
-    guest_uses_fp_simd = bool((xmm_read | xmm_write) != 0 or uses_vex)
+
+    save_xmms = ((guest_live_in_xmm & ~vec_arg_lo_mask) | (clob_xmms_all & ~vec_wr_any)) & 0xFFFF
+    restore_xmms = (vec_wr_any | clob_xmms_all) & 0xFFFF
+
+    save_ymm_hi_lo8 = (((guest_live_in_ymm & 0xFF) & ~vec_arg_hi_mask) | (clob_ymm_lo8 & ~ymm_wr_lo8)) & 0xFF
+    save_ymm_hi_hi8 = 0  # YMM8..15 high lanes are read/written directly in EngineCtx.ymm_hi[8..15] (%st - 3008 + x*16)
+    restore_ymm_hi_lo8 = (ymm_wr_lo8 | clob_ymm_lo8) & 0xFF
+    restore_ymm_hi_hi8 = 0
+    save_x19 = bool(clob_gpr & (1 << 19)) or deopt_ro
+    flags_live_in = bool(meta.get("flags_live_in", True))
+    flags_modified = bool(meta.get("flags_modified", True))
+    guest_uses_fp_simd = bool((xmm_read | xmm_write | ymm256_used) != 0 or uses_vex)
+    if deopt_ro and guest_uses_fp_simd:
+        save_xmms = 0xFFFF
+        save_ymm_hi_lo8 = 0xFF
+    save_ymm_hi = save_ymm_hi_lo8 | (save_ymm_hi_hi8 << 8)
     if not guest_uses_fp_simd:
-        if (clob_vreg & 0x00FFFFFF) != 0 or save_xmms != 0 or save_ymm_hi != 0:
+        if (clob_vreg & 0x00FFFFFF) != 0 or save_xmms != 0 or restore_xmms != 0 or save_ymm_hi != 0 or restore_ymm_hi_lo8 != 0:
             raise RuntimeError(
                 f"Pure-integer Tier-3 loop at 0x{meta.get('head_rip', 0):x} violated v24..v31 isolation "
                 f"(clob_vreg=0x{clob_vreg:08x}, save_xmms=0x{save_xmms:x}, save_ymm_hi=0x{save_ymm_hi:x})"
@@ -771,28 +877,143 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         emit(enc_add_imm(16, 18, 8, shift12=True))  # x16 = x18 + 0x8000
         emit(enc_add_imm(16, 16, 0x400))            # x16 = x18 + 0x8400
 
-    def emit_save_guest(override_cnt_reg: int | None = None) -> None:
-        # Save guest GPRs in pairs (x0..x15)
+    def emit_gpr_stores(mask: int) -> None:
         for p in range(0, 16, 2):
-            if save_gprs & (3 << p):
+            m2 = (mask >> p) & 3
+            if m2 == 3:
                 emit(enc_stp_x(p, p + 1, 16, p * 8))
-        if override_cnt_reg is not None:
-            # Store chunk_iters (x23) into T3State.gpr[counter_reg]
-            emit(enc_str_x(23, 16, override_cnt_reg * 8))
-        # Always save R_PF (x21) and R_AF (x25)
-        emit(enc_stp_x(21, 25, 16, T3_OFF_PFR))
+            elif m2 == 1:
+                emit(enc_str_x(p, 16, p * 8))
+            elif m2 == 2:
+                emit(enc_str_x(p + 1, 16, (p + 1) * 8))
+
+    def emit_gpr_loads(mask: int) -> None:
+        for p in range(0, 16, 2):
+            m2 = (mask >> p) & 3
+            if m2 == 3:
+                emit(enc_ldp_x(p, p + 1, 16, p * 8))
+            elif m2 == 1:
+                emit(enc_ldr_x(p, 16, p * 8))
+            elif m2 == 2:
+                emit(enc_ldr_x(p + 1, 16, (p + 1) * 8))
+
+    def emit_q_stores(mask: int, base_off: int, q_off: int = 0) -> None:
+        for p in range(0, 16, 2):
+            m2 = (mask >> p) & 3
+            if m2 == 3:
+                emit(enc_stp_q(q_off + p, q_off + p + 1, 16, base_off + p * 16))
+            elif m2 == 1:
+                emit(enc_str_q(q_off + p, 16, base_off + p * 16))
+            elif m2 == 2:
+                emit(enc_str_q(q_off + p + 1, 16, base_off + (p + 1) * 16))
+
+    def emit_q_loads(mask: int, base_off: int, q_off: int = 0) -> None:
+        for p in range(0, 16, 2):
+            m2 = (mask >> p) & 3
+            if m2 == 3:
+                emit(enc_ldp_q(q_off + p, q_off + p + 1, 16, base_off + p * 16))
+            elif m2 == 1:
+                emit(enc_ldr_q(q_off + p, 16, base_off + p * 16))
+            elif m2 == 2:
+                emit(enc_ldr_q(q_off + p + 1, 16, base_off + (p + 1) * 16))
+
+    def emit_parallel_move_gpr(moves: list[tuple[int, int]], tmp: int = 22) -> None:
+        """Cycle-safe parallel register copy: dst_i <- src_i for distinct dst_i."""
+        pending = {d: s for d, s in moves if d != s}
+        while pending:
+            srcs = set(pending.values())
+            ready = [d for d in sorted(pending) if d not in srcs]
+            if ready:
+                for d in ready:
+                    s = pending.pop(d)
+                    emit(enc_mov_x(d, s))
+            else:
+                d0 = min(pending)
+                s0 = pending[d0]
+                emit(enc_mov_x(tmp, d0))
+                # Chain moves ending at d0: d0 <- s0 <- ... <- prev
+                cur = d0
+                while cur in pending:
+                    nxt = pending.pop(cur)
+                    if nxt == d0:
+                        emit(enc_mov_x(cur, tmp))
+                        break
+                    emit(enc_mov_x(cur, nxt))
+                    cur = nxt
+
+    def emit_parallel_move_v16b(moves: list[tuple[int, int]], tmp: int = 24) -> None:
+        """Cycle-safe parallel 128-bit vector copy: v_dst <- v_src."""
+        pending = {d: s for d, s in moves if d != s}
+        while pending:
+            srcs = set(pending.values())
+            ready = [d for d in sorted(pending) if d not in srcs]
+            if ready:
+                for d in ready:
+                    s = pending.pop(d)
+                    emit(enc_orr_v16b(d, s))
+            else:
+                d0 = min(pending)
+                emit(enc_orr_v16b(tmp, d0))
+                cur = d0
+                while cur in pending:
+                    nxt = pending.pop(cur)
+                    if nxt == d0:
+                        emit(enc_orr_v16b(cur, tmp))
+                        break
+                    emit(enc_orr_v16b(cur, nxt))
+                    cur = nxt
+
+    def emit_prep_gpr_args(use_chunk_cnt: bool) -> None:
+        if use_chunk_cnt and reg_args and reg_args[0] == counter_reg:
+            g_moves = [(1 + idx, reg_args[idx]) for idx in range(1, len(reg_args))]
+            emit_parallel_move_gpr(g_moves, tmp=22)
+            emit(enc_mov_x(1, 23))
+        else:
+            g_moves = [(1 + idx, reg_args[idx]) for idx in range(len(reg_args))]
+            emit_parallel_move_gpr(g_moves, tmp=22)
+        if pass_ctx_ymm_hi:
+            emit(enc_add_imm(ctx_hi_reg, 18, 7, shift12=True))
+            emit(enc_add_imm(ctx_hi_reg, ctx_hi_reg, (CTX_YMM_HI_OFF - 0x7000) + 8 * 16))
+
+    def emit_prep_vec_args() -> None:
+        if vec_args:
+            v_lo_moves = [(idx, int(va["reg"])) for idx, va in enumerate(vec_args) if int(va.get("half", 0)) == 0]
+            emit_parallel_move_v16b(v_lo_moves, tmp=24)
+            for idx, va in enumerate(vec_args):
+                if int(va.get("half", 0)) == 1:
+                    r = int(va["reg"])
+                    if r < 8:
+                        emit(enc_orr_v16b(idx, 16 + r))
+                    else:
+                        emit(enc_ldr_q(idx, 16, T3_OFF_YMM_HI + r * 16))
+
+    def emit_prep_call_args(use_chunk_cnt: bool) -> None:
+        emit_prep_gpr_args(use_chunk_cnt)
+        emit_prep_vec_args()
+
+    def emit_save_guest() -> None:
+        emit_gpr_stores(save_gprs)
+        if flags_live_in or deopt_ro:
+            emit(enc_stp_x(21, 25, 16, T3_OFF_PFR))
         if save_x19:
             emit(enc_str_x(19, 16, T3_OFF_X19))
-        # Save touched/clobbered XMMs (q0..q15)
-        for p in range(0, 16, 2):
-            if save_xmms & (3 << p):
-                emit(enc_stp_q(p, p + 1, 16, T3_OFF_XMM + p * 16))
-        # Save clobbered YMM highs (q16..q23)
-        for p in range(0, 8, 2):
-            if save_ymm_hi & (3 << p):
-                emit(enc_stp_q(16 + p, 17 + p, 16, T3_OFF_YMM_HI + p * 16))
+        emit_q_stores(save_xmms, T3_OFF_XMM, 0)
+        emit_q_stores(save_ymm_hi_lo8, T3_OFF_YMM_HI, 16)
+        if save_ymm_hi_hi8:
+            emit(enc_add_imm(20, 18, 7, shift12=True))
+            emit(enc_add_imm(20, 20, CTX_YMM_HI_OFF - 0x7000))
+            for p in range(0, 8, 2):
+                m2 = (save_ymm_hi_hi8 >> p) & 3
+                if m2 == 3:
+                    emit(enc_ldp_q(24, 25, 20, (8 + p) * 16))
+                    emit(enc_stp_q(24, 25, 16, T3_OFF_YMM_HI + (8 + p) * 16))
+                elif m2 == 1:
+                    emit(enc_ldr_q(24, 20, (8 + p) * 16))
+                    emit(enc_str_q(24, 16, T3_OFF_YMM_HI + (8 + p) * 16))
+                elif m2 == 2:
+                    emit(enc_ldr_q(24, 20, (8 + p + 1) * 16))
+                    emit(enc_str_q(24, 16, T3_OFF_YMM_HI + (8 + p + 1) * 16))
         if need_x87_mode_sync:
-            # Flush live x87 w8/w9 (+ d8..d15 if touched) to EngineCtx and clear MON_FP_RES_X87
             emit(enc_ldr_w(22, 18, CTX_MON_FP_MODE_OFF))
             emit(enc_str_w(22, 16, T3_OFF_FP_MODE))
             skip_x87 = emit(0)
@@ -809,43 +1030,76 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
             patch_tbz_w(skip_x87, 22, 1, len(code))
 
     def emit_restore_guest() -> None:
-        # Restore clobbered YMM highs (q16..q23)
-        for p in range(0, 8, 2):
-            if save_ymm_hi & (3 << p):
-                emit(enc_ldp_q(16 + p, 17 + p, 16, T3_OFF_YMM_HI + p * 16))
-        # Restore touched/clobbered XMMs (q0..q15)
-        for p in range(0, 16, 2):
-            if save_xmms & (3 << p):
-                emit(enc_ldp_q(p, p + 1, 16, T3_OFF_XMM + p * 16))
+        if restore_ymm_hi_hi8:
+            emit(enc_add_imm(20, 18, 7, shift12=True))
+            emit(enc_add_imm(20, 20, CTX_YMM_HI_OFF - 0x7000))
+            for p in range(0, 8, 2):
+                m2 = (restore_ymm_hi_hi8 >> p) & 3
+                if m2 == 3:
+                    emit(enc_ldp_q(24, 25, 16, T3_OFF_YMM_HI + (8 + p) * 16))
+                    emit(enc_stp_q(24, 25, 20, (8 + p) * 16))
+                elif m2 == 1:
+                    emit(enc_ldr_q(24, 16, T3_OFF_YMM_HI + (8 + p) * 16))
+                    emit(enc_str_q(24, 20, (8 + p) * 16))
+                elif m2 == 2:
+                    emit(enc_ldr_q(24, 16, T3_OFF_YMM_HI + (8 + p + 1) * 16))
+                    emit(enc_str_q(24, 20, (8 + p + 1) * 16))
+        emit_q_loads(restore_ymm_hi_lo8, T3_OFF_YMM_HI, 16)
+        emit_q_loads(restore_xmms, T3_OFF_XMM, 0)
         if save_x19:
             emit(enc_ldr_x(19, 16, T3_OFF_X19))
-        # Restore R_PF (x21), R_AF (x25)
-        emit(enc_ldp_x(21, 25, 16, T3_OFF_PFR))
-        # Restore modified/clobbered guest GPRs (x0..x15; x10..x15 never touched on Legacy32)
-        for p in range(0, 16, 2):
-            if restore_gprs & (3 << p):
-                emit(enc_ldp_x(p, p + 1, 16, p * 8))
-        # Guarantee zero upper 32 bits on modified 32-bit architectural GPRs (x0..x7)
+        if flags_modified:
+            emit(enc_ldp_x(21, 25, 16, T3_OFF_PFR))
+        mem_restore_gprs = restore_gprs & ~(1 << ret_gpr) if ret_gpr >= 0 else restore_gprs
+        emit_gpr_loads(mem_restore_gprs)
+        if ret_gpr >= 0 and (restore_gprs & (1 << ret_gpr)):
+            emit(enc_mov_x(ret_gpr, 23))
         if is_32:
             for r in range(8):
                 if gpr_write & (1 << r):
                     emit(enc_mov_w(r, r))
         if need_x87_mode_sync:
-            # Re-enable MON_FP_RES_X87 AFTER x8, x9, and d8..d15 hold restored guest x87 state
             emit(enc_ldr_w(22, 16, T3_OFF_FP_MODE))
             emit(enc_str_w(22, 18, CTX_MON_FP_MODE_OFF))
-        # Restore NZCV
         emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
         emit(enc_msr_nzcv(22))
 
     # PcMap 0: exact block entry at head_rip (arm_word = 0, rip_off = 0)
     pcmaps.append({"arm_word": 0, "rip_off": 0})
 
+    if deopt_ro:
+        # Word 0 marker for Monitor T3_DEOPT_RO fast detection (pure-GPR NOP immediately overwritten at word 1)
+        emit(0xAA1103F1 if guest_uses_fp_simd else 0xAA1003F0)
     emit_x16_t3state()
     emit(enc_mrs_nzcv(22))
     emit(enc_str_x(22, 16, T3_OFF_NZCV))
 
     bail_fixups: list[tuple[str, int, int]] = []  # (kind, site, reg)
+    avx_trap_fixups: list[tuple[str, int, int]] = []
+
+    # YMM/VEX architectural guard & MON_FP_AVX_YMM materialization:
+    # - Guard (CR0 & 0xC) != 0 (#NM/#UD), !CR4.OSXSAVE, !XCR0.AVX -> bail to Tier-1 (or SVC_AVX_TRAP if AS_T1).
+    # - When 256-bit YMM is used and (mon_fp_mode & MON_FP_AVX_YMM) == 0: invoke SVC_AVX_MODE (x16 = 1).
+    if (uses_ymm256 or uses_vex) and not legacy32:
+        can_bail = (not first_avx_at_head) and (not has_internal_jmp)
+        target_fixups = bail_fixups if can_bail else avx_trap_fixups
+        emit(enc_ldr_w(22, 18, CTX_CR0_OFF))
+        emit(enc_tst_w_0xc(22))
+        target_fixups.append(("bne", emit(0), 0))
+        emit(enc_ldr_w(22, 18, CTX_CR4_OFF))
+        target_fixups.append(("tbz_w18", emit(0), 22))
+        emit(enc_add_imm(20, 18, 7, shift12=True))
+        emit(enc_ldr_w(22, 20, CTX_XCR0_OFF - 0x7000))
+        target_fixups.append(("tbz_w2", emit(0), 22))
+        if uses_ymm256:
+            emit(enc_ldr_w(22, 18, CTX_MON_FP_MODE_OFF))
+            s_avx_ok = emit(0)
+            emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
+            emit(enc_msr_nzcv(22))
+            emit(enc_movz_x(16, 1))
+            emit(enc_svc(SVC_AVX_MODE))
+            emit_x16_t3state()
+            patch_tbnz_w(s_avx_ok, 22, 0, len(code))
 
     # Zero-Trap Dual-View Lazy-FPU invariant:
     # - CPACR_EL1.FPEN=3 is permanently enabled.
@@ -876,11 +1130,61 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
                 emit_mov_u64(20, v64)
                 emit(enc_str_x(20, 16, boff))
 
+    def emit_fixed_probes() -> None:
+        if not fixed_probes:
+            return
+        pcmaps.append({"arm_word": len(code), "rip_off": 0})
+        for fp in fixed_probes:
+            breg = fp["base_reg"]
+            if int(breg) not in (4, 5):
+                continue
+            d_lo = int(fp["min_disp"])
+            d_hi = int(fp["max_end"]) - 1
+            offsets = [d_lo] if d_hi <= d_lo else [d_lo, d_hi]
+            for off in offsets:
+                if is_32:
+                    if off >= 0:
+                        emit(enc_add_imm_w(24, breg, off))
+                    else:
+                        emit(enc_sub_imm_w(24, breg, -off))
+                else:
+                    if off >= 0:
+                        emit(enc_add_imm(24, breg, off))
+                    else:
+                        emit(enc_sub_imm(24, breg, -off))
+                emit(enc_ldrb(20, 24, 0))
+                if fp["is_write"]:
+                    emit(enc_strb(20, 24, 0))
+
+    def emit_vzeroupper_runtime() -> None:
+        emit(enc_ldr_w(22, 18, CTX_MON_FP_MODE_OFF))
+        skip_lo = emit(0)
+        for k in range(8):
+            emit(enc_movi_v0(16 + k))
+        patch_tbz_w(skip_lo, 22, 0, len(code))
+        emit(enc_add_imm(20, 18, 7, shift12=True))
+        emit(enc_ldr_w(22, 20, CTX_AVX_ACTIVE_OFF - 0x7000))
+        skip_hi = emit(0)
+        emit(enc_movi_v0(24))
+        for k in range(8, 16):
+            emit(enc_str_q(24, 20, (CTX_YMM_HI_OFF - 0x7000) + k * 16))
+        patch_cbz_w(skip_hi, 22, len(code))
+
+    inline_straddle = bool(meta.get("has_internal_jmp", False))
     if chunk_ok:
-        # Guard: if counter == 0 (2^64 or 2^32 wraps in dec;jnz), bail out immediately to Tier-1
-        s_cbz0 = emit(0)
-        bail_fixups.append(("cbz_w" if is_32 else "cbz_x", s_cbz0, counter_reg))
-        emit_stage_lit_pool()
+        # Hoist entry save ONCE before s_cbz0 / chunk_top so neither s_cbz0 nor chunk loop skips it!
+        emit_save_guest()
+        if inline_straddle:
+            emit_fixed_probes()
+            emit_stage_lit_pool()
+            s_cbz0 = emit(0)
+        else:
+            # Guard: if counter == 0 (2^64 or 2^32 wraps in dec;jnz), bail out immediately to Tier-1
+            s_cbz0 = emit(0)
+            bail_fixups.append(("cbz_w" if is_32 else "cbz_x", s_cbz0, counter_reg))
+            emit_fixed_probes()
+            emit_stage_lit_pool()
+            emit(enc_mov_w(17, 31))
 
         # ---- Page-Safe Chunk Loop Header ----
         chunk_top = len(code)
@@ -888,16 +1192,22 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         for st in streams:
             breg = st["base_reg"]
             stride = st["stride"]
-            sh = (stride & -stride).bit_length() - 1
             emit(enc_and_imm_0xfff(24, breg))       # x24 = base & 0xFFF
             emit(enc_movz_x(20, 0x1000))            # x20 = 4096
             emit(enc_sub_reg(20, 20, 24))           # x20 = bytes left on 4 KiB page (1..4096)
-            if sh > 0:
-                emit(enc_lsr_imm_x(20, 20, sh))     # x20 = full iters on this page
+            if (stride & (stride - 1)) == 0:
+                sh = (stride & -stride).bit_length() - 1
+                if sh > 0:
+                    emit(enc_lsr_imm_x(20, 20, sh))     # x20 = full iters on this page
+            else:
+                emit(enc_movz_x(24, stride & 0xFFFF))
+                emit(enc_udiv_x(20, 20, 24))            # x20 = full iters on this page (non-pow2 stride)
             emit(enc_cmp_reg(20, 23))
             emit(enc_csel(23, 20, 23, 3))           # cond 3 = LO (unsigned <): x23 = min(x20, x23)
         s_cbz_chunk = emit(0)
-        bail_fixups.append(("cbz_x", s_cbz_chunk, 23))
+        chunk_bail_sites: list[int] = []
+        if not inline_straddle:
+            chunk_bail_sites.append(s_cbz_chunk)
 
         # Restore NZCV right before page probe so even #PF handler sees clean guest state
         emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
@@ -919,81 +1229,200 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
                 if st["is_write"]:
                     emit(enc_strb(20, breg, disp))
 
-        # Compute new_remaining = counter - best_chunk, save in T3State.saved_rem
-        if is_32:
-            emit(enc_mov_w(24, counter_reg))
-            emit(enc_sub_reg(24, 24, 23))
-        else:
-            emit(enc_sub_reg(24, counter_reg, 23))
-        emit(enc_str_x(24, 16, T3_OFF_REM))
-
-        emit_save_guest(override_cnt_reg=counter_reg)
-        if uses_sp:
-            emit(enc_add_imm(31, 18, 16, shift12=True))  # sp = x18 + 64 KiB
-        emit(enc_mov_x(0, 16))
-        bl_site = emit(0)
-        emit(enc_mov_w(17, 0))
-        emit_x16_t3state()
-        emit_restore_guest()
-
-        # Check remaining iterations
-        emit(enc_ldr_x(24, 16, T3_OFF_REM))
-        done_cbz = emit(0)
-        emit(enc_mov_w(counter_reg, 24) if is_32 else enc_mov_x(counter_reg, 24))
-        emit(enc_b(chunk_top - len(code)))
-
-        done_word = len(code)
-        patch_cbz_x(done_cbz, 24, done_word)
-    else:
-        # Pure-register loop OR counted stack-frame fixed-address loop (probed BEFORE touching guest regs!)
-        if fixed_mem_ok:
+        if inline_straddle:
+            b_after_straddle = emit(0)
+            straddle_lbl = len(code)
+            if is_32:
+                patch_cbz_w(s_cbz0, counter_reg, straddle_lbl)
+            else:
+                patch_cbz_x(s_cbz0, counter_reg, straddle_lbl)
+            patch_cbz_x(s_cbz_chunk, 23, straddle_lbl)
+            emit(enc_movz_x(23, 1))
+            emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
+            emit(enc_msr_nzcv(22))
             pcmaps.append({"arm_word": len(code), "rip_off": 0})
-            for fp in fixed_probes:
-                breg = fp["base_reg"]
-                d_lo = int(fp["min_disp"])
-                d_hi = int(fp["max_end"]) - 1
-                offsets = [d_lo] if d_hi <= d_lo else [d_lo, d_hi]
-                for off in offsets:
+            for st in streams:
+                breg = st["base_reg"]
+                d0 = int(st["min_disp"])
+                d1 = max(d0, int(st["max_end"]) - 1)
+                offs = [d0] if d1 == d0 else [d0, d1]
+                for idx_off, off in enumerate(offs):
+                    page_align_straddle = (idx_off > 0)
                     if is_32:
                         if off >= 0:
                             emit(enc_add_imm_w(24, breg, off))
                         else:
                             emit(enc_sub_imm_w(24, breg, -off))
+                        if page_align_straddle:
+                            emit(0x1214CC00 | (24 << 5) | 24)  # AND W24, W24, #~0xFFF
+                        emit(enc_ldrb(20, 24, 0))
+                        if st["is_write"]:
+                            emit(enc_strb(20, 24, 0))
                     else:
                         if off >= 0:
                             emit(enc_add_imm(24, breg, off))
                         else:
                             emit(enc_sub_imm(24, breg, -off))
-                    emit(enc_ldrb(20, 24, 0))
-                    if fp["is_write"]:
-                        emit(enc_strb(20, 24, 0))
+                        if page_align_straddle:
+                            emit(0x9274CC00 | (24 << 5) | 24)  # AND X24, X24, #~0xFFF
+                        emit(enc_ldrb(20, 24, 0))
+                        if st["is_write"]:
+                            emit(enc_strb(20, 24, 0))
+            patch_b(b_after_straddle, len(code))
+
+        # Compute new_remaining = counter - best_chunk, save in T3State.saved_rem
+        if is_32:
+            emit(enc_mov_w(24, counter_reg))
+            emit(enc_sub_reg(24, 24, 23))
+            emit(enc_mov_w(24, 24))
+        else:
+            emit(enc_sub_reg(24, counter_reg, 23))
+        emit(enc_str_x(24, 16, T3_OFF_REM))
+
+        emit_prep_gpr_args(use_chunk_cnt=True)
+        if vec_args:
+            emit_prep_vec_args()
+        if uses_sp:
+            emit(enc_add_imm(31, 18, 16, shift12=True))  # sp = x18 + 64 KiB
+        emit(enc_mov_x(0, 16))
+        bl_site = emit(0)
+        emit(enc_mov_w(17, 0))
+        emit(enc_mov_x(23, 1))
+        emit_x16_t3state()
+
+        # If a multi-exit chunked loop exited early (eid != latch_exit_id), adjust counter += saved_rem and exit!
+        early_exit_b = None
+        if len(exits) > 1:
+            if has_vzeroupper_cond:
+                emit(enc_uxth_w(22, 17))
+            else:
+                emit(enc_mov_w(22, 17))
+            if latch_exit_id == 0:
+                norm_cbz = emit(0)
+            else:
+                emit(enc_sub_imm_w(22, 22, latch_exit_id))
+                norm_cbz = emit(0)
+            emit(enc_ldr_x(24, 16, T3_OFF_REM))
+            if ret_gpr == counter_reg:
+                if is_32:
+                    emit(enc_add_reg_w(23, 23, 24))
+                else:
+                    emit(enc_add_reg_x(23, 23, 24))
+            else:
+                emit(enc_ldr_x(22, 16, counter_reg * 8))
+                if is_32:
+                    emit(enc_add_reg_w(22, 22, 24))
+                else:
+                    emit(enc_add_reg_x(22, 22, 24))
+                emit(enc_str_x(22, 16, counter_reg * 8))
+            early_exit_b = emit(0)
+            patch_cbz_w(norm_cbz, 22, len(code))
+
+        # Check remaining iterations: fast-path exit straight to hoisted restore!
+        emit(enc_ldr_x(24, 16, T3_OFF_REM))
+        done_cbz = emit(0)
+
+        # Cross-page chunk continuation ONLY (executed at 4 KiB page boundaries):
+        # Sync ALL modified guest state from T3State back into architectural guest ARM64 regs + EngineCtx
+        # BEFORE looping to chunk_top / probe_word / straddle_lbl, so any #PF + iretq sees 100% consistent regs!
+        if has_vzeroupper_cond:
+            skip_cvz = emit(0)
+            emit_vzeroupper_runtime()
+            patch_tbz_w(skip_cvz, 17, 30, len(code))
+        emit_restore_guest()
+        if ret_gpr >= 0 and (restore_gprs & (1 << ret_gpr)):
+            emit(enc_str_x(ret_gpr, 16, ret_gpr * 8))
+        emit(enc_ldr_x(24, 16, T3_OFF_REM))
+        emit(enc_mov_w(counter_reg, 24) if is_32 else enc_mov_x(counter_reg, 24))
+        emit(enc_str_x(counter_reg, 16, counter_reg * 8))
+        if not inline_straddle:
+            emit(enc_movz_x(17, 1))
+        emit(enc_b(chunk_top - len(code)))
+
+        if not inline_straddle and chunk_bail_sites:
+            chunk_bail_lbl = len(code)
+            for s in chunk_bail_sites:
+                patch_cbz_x(s, 23, chunk_bail_lbl)
+            s_skip_flush = emit(0)
+            bail_fixups.append(("cbz_w", s_skip_flush, 17))
+            # Chunk >= 2 already ran @t3_loop into T3State: flush remaining modified state back to guest regs before Tier-1 bailout!
+            if restore_ymm_hi_hi8:
+                emit(enc_add_imm(20, 18, 7, shift12=True))
+                emit(enc_add_imm(20, 20, CTX_YMM_HI_OFF - 0x7000))
+                for p in range(0, 8, 2):
+                    m2 = (restore_ymm_hi_hi8 >> p) & 3
+                    if m2 == 3:
+                        emit(enc_ldp_q(24, 25, 16, T3_OFF_YMM_HI + (8 + p) * 16))
+                        emit(enc_stp_q(24, 25, 20, (8 + p) * 16))
+                    elif m2 == 1:
+                        emit(enc_ldr_q(24, 16, T3_OFF_YMM_HI + (8 + p) * 16))
+                        emit(enc_str_q(24, 20, (8 + p) * 16))
+                    elif m2 == 2:
+                        emit(enc_ldr_q(24, 16, T3_OFF_YMM_HI + (8 + p + 1) * 16))
+                        emit(enc_str_q(24, 20, (8 + p + 1) * 16))
+            emit_q_loads(restore_ymm_hi_lo8, T3_OFF_YMM_HI, 16)
+            emit_q_loads(restore_xmms, T3_OFF_XMM, 0)
+            if save_x19:
+                emit(enc_ldr_x(19, 16, T3_OFF_X19))
+            if flags_modified:
+                emit(enc_ldp_x(21, 25, 16, T3_OFF_PFR))
+            emit_gpr_loads(restore_gprs & ~(1 << counter_reg))
+            if is_32:
+                for r in range(8):
+                    if (gpr_write & (1 << r)) and r != counter_reg:
+                        emit(enc_mov_w(r, r))
+            if need_x87_mode_sync:
+                emit(enc_ldr_w(22, 16, T3_OFF_FP_MODE))
+                emit(enc_str_w(22, 18, CTX_MON_FP_MODE_OFF))
+            b_chunk_bail = emit(0)
+            bail_fixups.append(("b", b_chunk_bail, 0))
+
+        done_word = len(code)
+        patch_cbz_x(done_cbz, 24, done_word)
+        if early_exit_b is not None:
+            patch_b(early_exit_b, done_word)
+        emit_restore_guest()
+    else:
+        # Pure-register loop OR counted stack-frame fixed-address / guarded multi-BB loop
+        if fixed_mem_ok or (guarded_mem_ok and fixed_probes):
+            emit_fixed_probes()
         emit_stage_lit_pool()
-        emit_save_guest(override_cnt_reg=None)
+        emit_save_guest()
+        emit_prep_call_args(use_chunk_cnt=False)
         if uses_sp:
             emit(enc_add_imm(31, 18, 16, shift12=True))
         emit(enc_mov_x(0, 16))
         bl_site = emit(0)
         emit(enc_mov_w(17, 0))
+        emit(enc_mov_x(23, 1))
         emit_x16_t3state()
         emit_restore_guest()
 
-    # VEX128 architectural upper-128-bit zeroing (if loop used 128-bit VEX ops; disabled in Legacy32)
-    if uses_vex and xmm_write and not legacy32:
-        for k in range(8):
-            if xmm_write & (1 << k):
-                emit(enc_movi_v0(16 + k))
-        if xmm_write & 0xFF00:
-            # Only zero EngineCtx.ymm_hi[8..15] if avx_active != 0
-            # CTX_AVX_ACTIVE_OFF = 30776 (0x7838), CTX_YMM_HI_OFF = 30784 (0x7840):
-            # Base x20 = x18 + 0x7000 so offsets 0x838 / 0x840+ fit unsigned imm12!
+    # VEX128 architectural upper-128-bit zeroing (ONLY for unconditional VEX128 ops NOT managed as 256-bit YMM,
+    # plus conditional/unconditional VZEROUPPER upper-half clearing).
+    vex_zero_mask = (vex128_xmm_write | (0xFFFF if has_vzeroupper_uncond else 0)) & (~ymm256_used & 0xFFFF)
+    if uses_vex and vex_zero_mask and not legacy32:
+        if vex_zero_mask & 0x00FF:
+            emit(enc_ldr_w(22, 18, CTX_MON_FP_MODE_OFF))
+            skip_lo_hi = emit(0)
+            for k in range(8):
+                if vex_zero_mask & (1 << k):
+                    emit(enc_movi_v0(16 + k))
+            patch_tbz_w(skip_lo_hi, 22, 0, len(code))
+        if vex_zero_mask & 0xFF00:
             emit(enc_add_imm(20, 18, 7, shift12=True))
             emit(enc_ldr_w(22, 20, CTX_AVX_ACTIVE_OFF - 0x7000))
             skip_hi = emit(0)
             emit(enc_movi_v0(24))
             for k in range(8, 16):
-                if xmm_write & (1 << k):
+                if vex_zero_mask & (1 << k):
                     emit(enc_str_q(24, 20, (CTX_YMM_HI_OFF - 0x7000) + k * 16))
             patch_cbz_w(skip_hi, 22, len(code))
+    if has_vzeroupper_cond and not legacy32:
+        skip_vz_exit = emit(0)
+        emit_vzeroupper_runtime()
+        patch_tbz_w(skip_vz_exit, 17, 30, len(code))
+        emit(enc_uxth_w(17, 17))
 
     # ---- Dispatch exit_id (w17) to exact SVC_DIRECT exit stubs ----
     if len(exits) == 1:
@@ -1037,18 +1466,41 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     if bail_fixups:
         bail_stub = len(code)
         for kind, site, reg in bail_fixups:
-            if kind == "cbz_x":
+            if kind == "b":
+                patch_b(site, bail_stub)
+            elif kind == "cbz_x":
                 patch_cbz_x(site, reg, bail_stub)
             elif kind == "cbz_w":
                 patch_cbz_w(site, reg, bail_stub)
             elif kind == "tbnz_w3":
                 patch_tbnz_w(site, reg, 3, bail_stub)
+            elif kind == "bne":
+                patch_b_cond(site, 1, bail_stub)
+            elif kind == "tbz_w18":
+                patch_tbz_w(site, reg, 18, bail_stub)
+            elif kind == "tbz_w2":
+                patch_tbz_w(site, reg, 2, bail_stub)
             else:
                 raise RuntimeError(f"Unknown bail_fixup kind: {kind}")
         emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
         emit(enc_msr_nzcv(22))
         bail_b = emit(enc_b(0))
         relocs.append({"word_off": bail_b, "type": AOT_RELOC_T2_BAILOUT, "aux": 0, "aux2": 0})
+
+    if avx_trap_fixups:
+        trap_stub = len(code)
+        for kind, site, reg in avx_trap_fixups:
+            if kind == "bne":
+                patch_b_cond(site, 1, trap_stub)
+            elif kind == "tbz_w18":
+                patch_tbz_w(site, reg, 18, trap_stub)
+            elif kind == "tbz_w2":
+                patch_tbz_w(site, reg, 2, trap_stub)
+            else:
+                raise RuntimeError(f"Unknown avx_trap_fixup kind: {kind}")
+        emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
+        emit(enc_msr_nzcv(22))
+        emit(enc_svc(SVC_AVX_TRAP))
 
     # ---- Embed LLVM -O3 ARM64 Function Body (16-byte aligned; 0 pool_words in execute-only OFF_CC!) ----
     while len(code) % 4 != 0:
@@ -1063,6 +1515,12 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
                 f"PC-relative literal load 0x{w_val:08x} at word {w_idx} violates EL0 execute-only OFF_CC!"
             )
 
+    if len(code) > 12288 or len(pcmaps) > 1536 or len(relocs) > 512:
+        raise RuntimeError(
+            f"Tier-3 loop at 0x{meta.get('head_rip', 0):x} exceeds HVDBT AOT limits "
+            f"(words={len(code)}/12288, pcm={len(pcmaps)}/1536, relocs={len(relocs)}/512)"
+        )
+
     head_rip = (meta["head_rip"] & 0xFFFFFFFF) if is_32 else meta["head_rip"]
     page_va = (meta["page_va"] & 0xFFFFFFFF) if is_32 else meta["page_va"]
     return {
@@ -1076,6 +1534,7 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         "guest_uses_fp_simd": guest_uses_fp_simd,
         "has_internal_jmp": has_internal_jmp,
         "has_bailout": bool(bail_fixups),
+        "deopt_ro": deopt_ro,
         "page_hex": meta["page_hex"],
         "code_words": code,
         "pcmaps": pcmaps,
@@ -1098,6 +1557,10 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
             "restore_gprs_mask": restore_gprs,
             "save_xmms_mask": save_xmms,
             "save_ymm_hi_mask": save_ymm_hi,
+            "reg_args": reg_args,
+            "vec_args": vec_args,
+            "ret_gpr": ret_gpr,
+            "hoisted_save_restore": True,
         },
     }
 
@@ -1120,7 +1583,7 @@ def verify_no_self_branches(fn_words: list[int], head_rip: int) -> None:
 def check_profitability_gate(meta: dict, audit: dict, guest_uses_fp_simd: bool) -> None:
     """Reject scalar loops where T3State marshaling + chunk wrapper costs more than Tier-1/Tier-2."""
     head_rip = int(meta.get("head_rip", 0))
-    has_vec = bool(audit.get("vreg_mask", 0) != 0) or guest_uses_fp_simd
+    has_vec = any("." in k for k in audit.get("neon_ops", {})) or guest_uses_fp_simd
     if has_vec:
         return
     hw_ops = audit.get("hw_scalar_ops", {})
@@ -1134,13 +1597,30 @@ def check_profitability_gate(meta: dict, audit: dict, guest_uses_fp_simd: bool) 
     if hw_ops and x86_insns >= 4:
         return
 
-    # Dense pure-register arithmetic / branchless-if-converted CRC/ALU loops (0 memory probes, 1 exit)
-    if (not has_mem) and len(exits) == 1 and x86_insns >= 10 and arm_insns <= x86_insns * 3:
+    # Dense pure-register arithmetic / branchless-if-converted CRC/ALU loops
+    if (not has_mem) and x86_insns >= 8 and arm_insns <= max(x86_insns * 3, 40):
         return
+
+    # Short-trip (<32-insn) scalar deopt_ro byte-compare/scan loops lose to Tier-2 from wrapper marshaling;
+    # require LLVM SIMD vectorization (handled above) or substantial unrolled body (>=32 x86 or >=48 ARM insns).
+    is_deopt_ro_only = (
+        bool(meta.get("deopt_ro", False))
+        and not bool(meta.get("chunk_ok", False))
+        and not bool(meta.get("fixed_mem_ok", False))
+    )
+    if is_deopt_ro_only:
+        if (x86_insns >= 32 or arm_insns >= 48) and arm_insns <= max(x86_insns * 4, 96):
+            return
+    else:
+        # Scalar memory / multi-BB loops under hoisted register-passing ABI
+        chunk_or_guarded = bool(meta.get("chunk_ok", False) or meta.get("guarded_mem_ok", False) or meta.get("fixed_mem_ok", False))
+        if has_mem and chunk_or_guarded and (x86_insns >= 12 or has_ijmp or len(exits) > 1 or meta.get("nested_inner_ok", False)) and arm_insns <= max(x86_insns * 4, 64):
+            return
 
     raise RuntimeError(
         f"Tier-3 profitability gate rejected scalar loop at 0x{head_rip:x} "
-        f"(x86={x86_insns}, arm={arm_insns}, mem={int(has_mem)}, ijmp={int(has_ijmp)}, vec=0, hw_ops=0)"
+        f"(x86={x86_insns}, arm={arm_insns}, mem={int(has_mem)}, ijmp={int(has_ijmp)}, "
+        f"deopt_ro={int(bool(meta.get('deopt_ro', False)))}, vec=0, hw_ops=0)"
     )
 
 
@@ -1163,10 +1643,16 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
     obj_o = ll_path.with_suffix(".o")
 
     # 1. Run LLVM 23 opt -O3
+    raw_ll_txt = ll_path.read_text()
+    if '"no-builtin"' in raw_ll_txt and '"no-builtins"' not in raw_ll_txt:
+        ll_path.write_text(raw_ll_txt.replace('"no-builtin"', '"no-builtins"'))
     subprocess.run(
         [str(opt_bin), f"-passes={opt_pipeline}", "-S", str(ll_path), "-o", str(opt_ll)],
         check=True,
     )
+    opt_text = opt_ll.read_text()
+    if "sret" in opt_text:
+        raise RuntimeError(f"Tier-3 loop at 0x{int(meta.get('head_rip', 0)):x} emitted stack sret in optimized IR!")
 
     # 2. Run LLVM 23 llc -> ARM64 Mach-O object:
     #    - Pure-integer loops (`not guest_uses_fp_simd`, across x64, WOW64, AND Legacy32): auto-vectorize with NEON
@@ -1176,7 +1662,11 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
     #    - Guest-FP/SIMD loops (`guest_uses_fp_simd`): in Legacy32 remap `v8..v15` + `x8->x15`; in x64/WOW64 emit `.o` directly.
     base_mattr = "+reserve-x18,+reserve-x26,+reserve-x27,+reserve-x28"
     guest_uses_fp_simd = bool(
-        meta.get("xmm_read_mask", 0) or meta.get("xmm_write_mask", 0) or meta.get("uses_vex", False)
+        meta.get("xmm_read_mask", 0)
+        or meta.get("xmm_write_mask", 0)
+        or meta.get("ymm256_read_mask", 0)
+        or meta.get("ymm256_write_mask", 0)
+        or meta.get("uses_vex", False)
     )
     legacy32_x87_clean = False
 
@@ -1293,6 +1783,8 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
             t3_flags |= 4 | 2
         if t3bin["guest_uses_fp_simd"]:
             t3_flags |= 8
+        if t3bin.get("deopt_ro", False):
+            t3_flags |= 16
         bf.write(struct.pack(
             "<8sQHHHHIII",
             b"HVDBTT3B",

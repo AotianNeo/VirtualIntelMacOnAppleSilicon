@@ -24,6 +24,7 @@ void mon_x87_t2_read_scratch(void *);
 void mon_x87_spill(void *);
 void mon_x87_reload(void *);
 void mon_fp_save_all(void *);
+void mon_fp_restore_ymm24(void *);
 void mon_ymm_zero(void);
 void mon_enter_guest(void);
 _Noreturn void mon_restart(void);
@@ -2855,7 +2856,7 @@ static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
     u32 attempts = 0;
 again:;
     View *v = view_current();
-    if (!single) {
+    if (!single && kind != 0xDE07u) {
         u64 hit = view_lookup(rip);
         if (hit && in_code_cache(hit, 4) && *(const u32 *)hit != (0xD4000001u | (SVC_DEAD << 5))) {
             if (site && kind)
@@ -3257,7 +3258,9 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
             if (d->level == 1 && (k0 >> 8) != ((d->va_base >> 30) & 3u))
                 continue;
         }
-        if (!v_nonpae32 && !(v_pae32 && d->level == 3) && has_old_next && pte_arch_same(old_val, next_val, d->level))
+        if (!v_nonpae32 && !(v_pae32 && d->level == 3) && has_old_next &&
+            pte_arch_same(old_val, next_val, d->level) &&
+            !(d->level == 0 && (old_val & X_A) && !(next_val & X_A) && (t[i] & PTE_X_MARK)))
             continue;
         // A user table of an address space no vCPU is in: it is being torn down or its frame reused, and every store would trap. It refills if that address space ever runs.
         bool nobody_home = shadow_desc_nobody_home(d);
@@ -3706,9 +3709,14 @@ static u32 apic_ppr(void) {
 }
 
 static inline bool apic_host_irr_any(void) {
-    for (int i = 0; i < 8; i++)
-        if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE))
-            return true;
+    const u64 *irr64 = (const u64 *)c->apic_host_irr;
+    if ((__atomic_load_n(&irr64[0], __ATOMIC_RELAXED) |
+         __atomic_load_n(&irr64[1], __ATOMIC_RELAXED) |
+         __atomic_load_n(&irr64[2], __ATOMIC_RELAXED) |
+         __atomic_load_n(&irr64[3], __ATOMIC_RELAXED)) != 0ULL) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return true;
+    }
     return false;
 }
 
@@ -4967,6 +4975,14 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                 any_arch_diff = true;
     } else {
         any_arch_diff = !pte_arch_same(old_val, next_val, lvl);
+        if (!any_arch_diff && lvl == 0u && (old_val & X_A) && !(next_val & X_A)) {
+            for (u32 k = 0; k < nm; k++) {
+                if (m_flags[k] & 4u) {
+                    any_arch_diff = true;
+                    break;
+                }
+            }
+        }
     }
 
     if (run_zap && any_arch_diff) {
@@ -5248,6 +5264,42 @@ static void handle_data_abort(bool lower) {
             c->elr = c->x[R_LR];
             return;
         }
+        BlockEntry *deopt_b = find_block(c->elr);
+        if (deopt_b && deopt_b->arm_words >= 4U) {
+            const u32 *bw = (const u32 *)(PRIV_VA + OFF_CC + (u64)deopt_b->arm_off * 4ULL);
+            u32 m0 = bw[0];
+            if ((m0 == 0xAA1003F0u || m0 == 0xAA1103F1u) &&
+                bw[1] == 0x91402250u && bw[2] == 0x91100210u &&
+                c->elr >= (u64)(bw + 3)) {
+                // T3_DEOPT_RO: read-only Tier-3 loop hit #PF inside body -> restore unmodified entry snapshot
+                // from T3State (x18 + 0x8400) and replay cleanly on Tier-1 at head_rip for exact #PF!
+                const u8 *t3s = (const u8 *)c + 0x8400ULL;
+                const u64 *t3g = (const u64 *)t3s;
+                for (int r = 0; r < 16; r++)
+                    c->x[r] = t3g[r];
+                u64 nzcv = *(const u64 *)(t3s + 0x180ULL);
+                c->spsr = (c->spsr & ~(0xFULL << 28)) | (nzcv & (0xFULL << 28));
+                c->x[R_PF] = *(const u64 *)(t3s + 0x188ULL);
+                c->x[R_AF] = *(const u64 *)(t3s + 0x190ULL);
+                c->x[19] = *(const u64 *)(t3s + 0x1A0ULL);
+                if (m0 == 0xAA1103F1u && !(c->cr0 & 0xCULL)) {
+                    u64 fp32[32][2] __attribute__((aligned(16)));
+                    mon_fp_save_all(fp32);
+                    memcpy(fp32, t3s + 0x80ULL, 16 * 16);
+                    if (c->mon_fp_mode & MON_FP_AVX_YMM)
+                        memcpy(&fp32[16], t3s + 0x1C0ULL, 8 * 16);
+                    mon_fp_restore_ymm24(fp32);
+                    if (is_legacy32() && (c->mon_fp_mode & MON_FP_RES_X87))
+                        c->mon_fp_mode |= MON_FP_RELOAD_X87;
+                }
+                if (c->mon_fp_mode & MON_FP_RES_X87) {
+                    mon_x87_reload(c->fp_d);
+                    c->mon_fp_mode &= ~MON_FP_RELOAD_X87;
+                }
+                c->elr = translate_here(deopt_b->rip, 0, 0xDE07u, false);
+                return;
+            }
+        }
         raise_pf(far, w.fault_err, rip_here(c->elr));
         return;
     }
@@ -5375,10 +5427,12 @@ static void handle_data_abort(bool lower) {
                 u32 s1 = __atomic_load_n(&mon_lock_word, __ATOMIC_ACQUIRE);
                 u32 ms1 = c->global_mon_lock ? 0u : __atomic_load_n(&mirror_locks[mb].word, __ATOMIC_ACQUIRE);
                 u64 peek = __atomic_load_n(slot8, __ATOMIC_ACQUIRE);
-                bool arch_same = (peek & X_P) && (((peek ^ val) & X_ARCH_ALL) == 0);
+                bool arch_same = (peek & X_P) && (((peek ^ val) & X_ARCH_ALL) == 0) &&
+                                 !((peek & X_A) && !(val & X_A));
                 bool pop_new = !(peek & X_P) && (val & X_P) &&
                                ((val & X_ADDR) >= 0x1000ULL) && ((val & X_ADDR) < c->ram_size) &&
-                               !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE);
+                               !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE) &&
+                               !c->keeper_inactive_guard;
                 if (arch_same || pop_new) {
                     u64 expected = peek;
                     if (__atomic_compare_exchange_n(slot8, &expected, val, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
@@ -5402,10 +5456,12 @@ static void handle_data_abort(bool lower) {
                 u64 rs_v = rs == 31 ? 0 : c->x[rs], rt_v = rt == 31 ? 0 : c->x[rt];
                 u32 s1 = __atomic_load_n(&mon_lock_word, __ATOMIC_ACQUIRE);
                 u32 ms1 = c->global_mon_lock ? 0u : __atomic_load_n(&mirror_locks[mb].word, __ATOMIC_ACQUIRE);
-                bool arch_same = (rs_v & X_P) && (((rs_v ^ rt_v) & X_ARCH_ALL) == 0);
+                bool arch_same = (rs_v & X_P) && (((rs_v ^ rt_v) & X_ARCH_ALL) == 0) &&
+                                 !((rs_v & X_A) && !(rt_v & X_A));
                 bool pop_new = !(rs_v & X_P) && (rt_v & X_P) &&
                                ((rt_v & X_ADDR) >= 0x1000ULL) && ((rt_v & X_ADDR) < c->ram_size) &&
-                               !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE);
+                               !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE) &&
+                               !c->keeper_inactive_guard;
                 if (arch_same || pop_new) {
                     u64 expected = rs_v;
                     bool changed = __atomic_compare_exchange_n((u64 *)RAM(w.gpa), &expected, rt_v,
@@ -7058,7 +7114,7 @@ static void do_mov_seg(void) {
         x86_ud();
         return;
     }
-    bool validate = c->compat || c->model_kernel;
+    bool validate = c->compat || (c->model_kernel && c->gdtr_limit != 0);
     bool got = !null && desc_read(sel, &d);
     if (!null && !got && (validate || sr >= SEG_FS)) {
         raise_gp(sel & ~3u, here);
@@ -7314,6 +7370,8 @@ static void do_mov_cr_write(void) {
             break;
         }
         case 8: {
+            if (c->hybrid && !c->apic_enabled && !c->hybrid_apic_base_msr)
+                stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CR8, 0, 0);
             u32 new_tpr = (u32)(v & 15) << 4;
             if (c->hybrid) {
                 hybrid_apic_tpr_write(new_tpr);
@@ -9002,8 +9060,8 @@ static void rep_page_service(bool movs) {
 }
 // ---- End experimental page REP service ----
 
-#define HLT_POLL_STEP_TICKS 360u  // 15 us initial step on rapid (<100 us) wakeups
-#define HLT_POLL_MAX_TICKS  1920u // 80 us max adaptive poll window
+#define HLT_POLL_STEP_TICKS 120u  // 5 us initial step on rapid (<100 us) wakeups
+#define HLT_POLL_MAX_TICKS  480u  // 20 us max adaptive poll window
 #define HLT_FAST_WAKE_TICKS 2400u // < 100 us sleep+ISR grows poll; >= 100 us resets to 0 for zero idle burn
 static bool retry_unknown_code_fetch(void) {
     // See engine_code_fetch_can_retry: a stale fetch of translated code that
@@ -9427,10 +9485,11 @@ void mon_sync(void) {
                             if (st_dl != 0 && st_dl < until)
                                 until = st_dl;
                             while (!apic_host_irr_any() &&
-                                   !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
-                                   !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) &&
+                                   !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
+                                   !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED) &&
                                    RSR(cntvct_el0) < until)
                                 __asm__ volatile("yield");
+                            __atomic_thread_fence(__ATOMIC_ACQUIRE);
                             __atomic_store_n(&c->hybrid_hlt_polling, 0u, __ATOMIC_SEQ_CST);
                             hv_stimer_check();
                             apic_merge_host();
@@ -9523,9 +9582,10 @@ void mon_sync(void) {
                             if (rem_dl != 0 && rem_dl > now_c && (rem_dl - now_c) <= 1200ULL) {
                                 while (RSR(cntvct_el0) < rem_dl &&
                                        !apic_host_irr_any() &&
-                                       !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
-                                       !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+                                       !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
+                                       !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED))
                                     __asm__ volatile("yield");
+                                __atomic_thread_fence(__ATOMIC_ACQUIRE);
                                 hv_stimer_check();
                             }
                         }
@@ -9582,7 +9642,7 @@ void mon_sync(void) {
                     c->req_a[1] = subleaf;
                     c->req_a[2] = ((u64)(u32)c->x[2] << 32) | (u32)c->x[3];
                     hostcall(HC_CPUID);
-                    if (leaf == 0 && !c->cpuid0_cached) {
+                    if (!smp && leaf == 0 && !c->cpuid0_cached) {
                         c->cpuid0_eax_ebx = ((u64)(u32)c->req_r[1] << 32) | (u32)c->req_r[0];
                         c->cpuid0_ecx_edx = ((u64)(u32)c->req_r[3] << 32) | (u32)c->req_r[2];
                         c->cpuid0_cached = 1;
@@ -9681,6 +9741,8 @@ void mon_sync(void) {
                         c->x[R_S0] = c->cr4;
                         break;
                     case 8:
+                        if (c->hybrid && !c->apic_enabled && !c->hybrid_apic_base_msr)
+                            stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CR8, 0, 0);
                         c->x[R_S0] = c->apic_tpr >> 4;
                         break;
                     default:

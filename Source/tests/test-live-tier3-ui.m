@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <objc/message.h>
 #import "VIMMachine.h"
 #import "VIMMachineSettings.h"
 #import "VIMAOTOptimizerController.h"
@@ -369,6 +370,11 @@ typedef struct {
 - (BOOL)performanceMonitorSetLiveExecutionTier:(NSInteger)tier scope:(NSString *)scope {
     self.lastSetTier = tier;
     self.lastSetScope = scope;
+    NSMutableDictionary *mut = [self.snapshot mutableCopy] ?: [NSMutableDictionary dictionary];
+    mut[@"liveActiveMaxTier"] = @(tier);
+    mut[@"liveTierScope"] = scope ?: @"priority";
+    mut[@"liveTier3Enabled"] = @(tier >= 3);
+    self.snapshot = mut;
     return YES;
 }
 - (void)performanceMonitorPromoteProcessToTier3:(NSString *)exeName persistAlways:(BOOL)persistAlways {
@@ -785,24 +791,24 @@ int main(void) { @autoreleasepool {
                   "CAP_T2 HVPRIO01 entries must carry tier == 5 (got %u, %u)", ents[0].tier, ents[1].tier);
         }
 
-        // Verify LIVE_T3 (3) marks 7zFM.exe + 7z.dll with tier == 3 and keeps ntdll.dll at tier == 2
+        // Verify LIVE_T3 (3) marks 7zFM.exe + 7z.dll with tier == 3 and does NOT poison ntdll.dll into HVPRIO01
         NSString *liveT3Bin = [tmpRoot stringByAppendingPathComponent:@"live-t3.bin"];
         const uint8_t t3Tiers[1] = { [VIMLiveHVDBTControl hvprioTierForLiveOverrideTier:3] };
         CHECK(t3Tiers[0] == 3, "Live override tier 3 must map to HVPRIO LIVE_T3 (3)");
         size_t m3 = 0, p3 = 0;
         CHECK(VIMGuestDiskExtractPriorityPageHashes(ntfsDisk.fileSystemRepresentation, t1Names, t3Tiers, 1,
-                                                    liveT3Bin.fileSystemRepresentation, &m3, &p3) == 0 && p3 == 3,
-              "LIVE_T3 (3) must emit 3 pages (2 own @ tier 3 + 1 ntdll @ tier 2), got matched=%zu pages=%zu", m3, p3);
+                                                    liveT3Bin.fileSystemRepresentation, &m3, &p3) == 0 && p3 == 2,
+              "LIVE_T3 (3) must emit ONLY 2 own pages (excluding System32/ntdll.dll), got matched=%zu pages=%zu", m3, p3);
         NSData *liveT3Data = [NSData dataWithContentsOfFile:liveT3Bin];
-        if (liveT3Data.length >= sizeof(TestHvPrioHdr) + 3 * sizeof(TestHvPrioEntry)) {
+        if (liveT3Data.length >= sizeof(TestHvPrioHdr) + 2 * sizeof(TestHvPrioEntry)) {
             const TestHvPrioEntry *ents = (const TestHvPrioEntry *)((const uint8_t *)liveT3Data.bytes + sizeof(TestHvPrioHdr));
             int cntT3 = 0, cntT2 = 0;
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < 2; i++) {
                 if (ents[i].tier == 3) cntT3++;
                 else if (ents[i].tier == 2) cntT2++;
             }
-            CHECK(cntT3 == 2 && cntT2 == 1,
-                  "LIVE_T3 HVPRIO01 must have 2 tier-3 app pages + 1 tier-2 sys page (got t3=%d t2=%d)", cntT3, cntT2);
+            CHECK(cntT3 == 2 && cntT2 == 0,
+                  "LIVE_T3 HVPRIO01 must have 2 tier-3 app pages + 0 tier-2 sys pages (got t3=%d t2=%d)", cntT3, cntT2);
         }
         VIMGuestFreeProcessPageHashes(ownH, sysH, mods, modN);
 
@@ -917,6 +923,99 @@ int main(void) { @autoreleasepool {
         [perf selectLiveProcessesViewMode:1]; // List
         NSData *pngList = [perf captureWindowPNGData];
         CHECK(pngList.length > 2048, "Performance Monitor List PNG capture must succeed (got %lu bytes)", (unsigned long)pngList.length);
+
+        // ====================================================================
+        // 8. "All T2 -> T3" Scope Toggle, force_t3 Wire Output, & Status Telemetry
+        // ====================================================================
+        NSString *allCtlPath = [tmpRoot stringByAppendingPathComponent:@"hvdbt-ctl-all"];
+        err = nil;
+        CHECK([VIMLiveHVDBTControl writeControlFileAtPath:allCtlPath
+                                                      seq:8
+                                                  maxTier:3
+                                                    scope:@"all"
+                                                 t3Enable:YES
+                                                  forceT3:YES
+                                           prioReloadPath:nil
+                                                    error:&err] && err == nil,
+              "Atomic hvdbt-ctl write with tier_scope=all + force_t3=1 failed: %@", err);
+        NSString *allCtlBody = [NSString stringWithContentsOfFile:allCtlPath encoding:NSUTF8StringEncoding error:nil];
+        NSString *expectedAllCtl = @"seq=8\nmax_tier=3\ntier_scope=all\nt3_enable=1\nforce_t3=1\n";
+        CHECK([allCtlBody isEqualToString:expectedAllCtl],
+              "All T2 -> T3 hvdbt-ctl wire format mismatch:\nGot:\n%@\nExpected:\n%@", allCtlBody, expectedAllCtl);
+
+        NSSegmentedControl *tierCtl = [perf valueForKey:@"liveTierControl"];
+        NSSegmentedControl *scopeCtl = [perf valueForKey:@"liveTierScopeControl"];
+        NSButton *allT2Btn = [perf valueForKey:@"upgradeAllT2ToT3Button"];
+        CHECK(tierCtl != nil && scopeCtl != nil && allT2Btn != nil,
+              "Performance Monitor must expose liveTierControl, liveTierScopeControl, and upgradeAllT2ToT3Button");
+        CHECK(scopeCtl.segmentCount == 2 && scopeCtl.selectedSegment == 0 && scopeCtl.enabled,
+              "liveTierScopeControl must have 2 segments and default to Priority (0) when running");
+        CHECK(allT2Btn.enabled && [allT2Btn.title containsString:@"T2"] && [allT2Btn.title containsString:@"T3"],
+              "upgradeAllT2ToT3Button must be enabled with clear T2 -> T3 label, got: %@", allT2Btn.title);
+
+        // Toggle scope control -> All (segment 1)
+        scopeCtl.selectedSegment = 1;
+        [scopeCtl sendAction:scopeCtl.action to:scopeCtl.target];
+        CHECK(ds.lastSetTier == 3 && [ds.lastSetScope isEqualToString:@"all"],
+              "Selecting All on scope toggle must set maxTier=3 scope=all (got tier=%ld scope=%@)",
+              (long)ds.lastSetTier, ds.lastSetScope);
+
+        // Toggle back to Priority (segment 0), switch to Tier-2, then click "All T2 -> T3" button
+        scopeCtl.selectedSegment = 0;
+        [scopeCtl sendAction:scopeCtl.action to:scopeCtl.target];
+        CHECK([ds.lastSetScope isEqualToString:@"priority"],
+              "Selecting Priority on scope toggle must set scope=priority, got %@", ds.lastSetScope);
+
+        tierCtl.selectedSegment = 1; // Tier-2
+        [tierCtl sendAction:tierCtl.action to:tierCtl.target];
+        CHECK(ds.lastSetTier == 2, "Selecting Tier-2 segment must set lastSetTier=2");
+
+        [allT2Btn performClick:nil];
+        CHECK(ds.lastSetTier == 3 && [ds.lastSetScope isEqualToString:@"all"] &&
+              tierCtl.selectedSegment == 2 && scopeCtl.selectedSegment == 1,
+              "Clicking 'All T2 -> T3' must immediately switch to Tier-3 + All (tier=%ld scope=%@ seg=%ld/%ld)",
+              (long)ds.lastSetTier, ds.lastSetScope, (long)tierCtl.selectedSegment, (long)scopeCtl.selectedSegment);
+
+        // Verify transparent hvdbt-ctl.status rendering (anchors_t3 / anchors_t2, t3_queued, t3_skipped, t3_reject_summary)
+        NSMutableDictionary *allSnap = [ds.snapshot mutableCopy];
+        allSnap[@"liveTierScope"] = @"all";
+        allSnap[@"liveHVDBTStatus"] = @{
+            @"seq": @9,
+            @"active_max_tier": @3,
+            @"tier_scope": @"all",
+            @"t3_enable": @YES,
+            @"anchors_total": @65,
+            @"anchors_t1": @5,
+            @"anchors_t2": @42,
+            @"anchors_t3": @18,
+            @"t3_queued": @5,
+            @"t3_skipped": @3,
+            @"t3_errors": @0,
+            @"t3_busy": @YES,
+            @"t3_compiled_live": @18,
+            @"t3_hotpatched_live": @18,
+            @"t3_reject_summary": @"3 reloc",
+        };
+        ds.snapshot = allSnap;
+        ((void (*)(id, SEL))objc_msgSend)(perf, sel_registerName("sampleNow"));
+        NSTextField *kpiTier3Val = [perf valueForKey:@"kpiTier3Value"];
+        NSTextField *kpiTier3Sub = [perf valueForKey:@"kpiTier3Sub"];
+        NSView *kpiTier3Tile = [perf valueForKey:@"kpiTier3Tile"];
+        CHECK([kpiTier3Val.stringValue containsString:@"18"] && [kpiTier3Val.stringValue containsString:@"42"],
+              "kpiTier3Value must display live T3/T2 counts (18 / 42), got: %@", kpiTier3Val.stringValue);
+        CHECK([kpiTier3Sub.stringValue containsString:@"Q:5"] &&
+              [kpiTier3Sub.stringValue containsString:@"18"] &&
+              [kpiTier3Sub.stringValue containsString:@"42"] &&
+              [kpiTier3Sub.stringValue containsString:@"skip:3"],
+              "kpiTier3Sub must surface queue/T3/T2/skip telemetry (Q:5 · T3:18/T2:42 · skip:3), got: %@",
+              kpiTier3Sub.stringValue);
+        CHECK([kpiTier3Tile.toolTip containsString:@"scope=all"] &&
+              [kpiTier3Tile.toolTip containsString:@"T3/T2=18/42"] &&
+              [kpiTier3Tile.toolTip containsString:@"skipped=3"] &&
+              [kpiTier3Tile.toolTip containsString:@"3 reloc"],
+              "kpiTier3Tile tooltip must include scope, T3/T2, skipped, and reject summary, got: %@",
+              kpiTier3Tile.toolTip);
+
         [perf stopMonitoring];
         [perf.window close];
 

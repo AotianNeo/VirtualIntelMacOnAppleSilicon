@@ -10776,6 +10776,24 @@
         }
       }
     },
+    "menu.pause": {
+      "comment": "VIMMenuController.m: Pause",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂停"
+          }
+        }
+      }
+    },
     "menu.remote-login": {
       "comment": "VIMMenuController.m: Remote Login…",
       "extractionState": "manual",
@@ -10844,6 +10862,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "重启到UEFI固件…"
+          }
+        }
+      }
+    },
+    "menu.resume": {
+      "comment": "VIMMenuController.m: Resume",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续"
           }
         }
       }
@@ -14178,6 +14214,42 @@
         }
       }
     },
+    "session.pause": {
+      "comment": "VIMSession.m: Pause",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂停"
+          }
+        }
+      }
+    },
+    "session.pause-this-mac": {
+      "comment": "VIMSession.m: Pause this Mac",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause this Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂停此Mac"
+          }
+        }
+      }
+    },
     "session.paused": {
       "comment": "VIMSession.m: Paused",
       "extractionState": "manual",
@@ -14300,6 +14372,42 @@
           "stringUnit": {
             "state": "translated",
             "value": "相对鼠标"
+          }
+        }
+      }
+    },
+    "session.resume": {
+      "comment": "VIMSession.m: Resume",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续"
+          }
+        }
+      }
+    },
+    "session.resume-this-mac": {
+      "comment": "VIMSession.m: Resume this Mac",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume this Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续此Mac"
           }
         }
       }
@@ -23555,6 +23663,91 @@
           "stringUnit": {
             "state": "translated",
             "value": "电池状态透传仅适用于Windows虚拟机。"
+          }
+        }
+      }
+    },
+    "perf.tier-scope.all": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部"
+          }
+        }
+      }
+    },
+    "perf.tier-scope.priority": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Priority"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅加速名单"
+          }
+        }
+      }
+    },
+    "perf.tier-scope.tooltip": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch live Tier-3 scope between Priority list only or All hot Tier-2 loops"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换实时 Tier-3 优化范围：仅加速名单 或 全部热 Tier-2 循环"
+          }
+        }
+      }
+    },
+    "perf.upgrade-all-t2-t3": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All T2 → T3"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部 T2 → T3"
+          }
+        }
+      }
+    },
+    "perf.upgrade-all-t2-t3.tooltip": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upgrade all eligible live Tier-2 loops to Tier-3 LLVM (sets tier_scope=all, max_tier=3, t3_enable=1)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即将所有可优化的实时 Tier-2 循环升级至 Tier-3 LLVM（设置 tier_scope=all, max_tier=3, t3_enable=1）"
           }
         }
       }

@@ -965,7 +965,8 @@ def main() -> int:
         print(f't2-eager stats: compiled={compiled} stk_promo={stk_promo} pair64={pair64} inline={inline} x87={x87_loops} iv_fold={iv_fold32} licm_ptr={licm_ptr32} ldp_stp={ldp_stp32} wrap=0x{wrap_res:08x} pf_trap={pf_cnt} esp=0x{esp_after:08x} neg=0x{neg_alias_val:08x} esp_prev=0x{esp_prev_pg:08x} wr2=0x{wr_2inner:08x} sae=(0x{sae_res1:08x},0x{sae_res2:08x})')
         print(f'aot-cold: {aot_cold_out.splitlines()[-1]}')
         print(f'aot-warm: {aot_warm_out.splitlines()[-1]}')
-        if (pf_cnt != 2 or neg_alias_val != 0xCAFE0006 or compiled < 12 or stk_promo < 6 or pair64 <= 0 or
+        if (pf_cnt != 2 or neg_alias_val != 0xCAFE0006 or compiled < 12 or compiled > 64 or
+                stk_promo < 6 or pair64 <= 0 or
                 inline < 3 or x87_loops <= 0 or iv_fold32 < 1 or licm_ptr32 < 1 or ldp_stp32 < 2 or
                 aot_hit_t1 <= 0 or aot_reloc_fail != 0):
             sys.stderr.write(f'FAIL telemetry assertion!\n--- t2_err ---\n{t2_err}\n--- aot_warm_out ---\n{aot_warm_out}\n')

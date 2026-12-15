@@ -1082,6 +1082,8 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 // Optimization Engine KPI strip
 @property(nonatomic, strong) NSTextField *optBadgeLabel;
 @property(nonatomic, strong) NSSegmentedControl *liveTierControl;
+@property(nonatomic, strong) NSSegmentedControl *liveTierScopeControl;
+@property(nonatomic, strong) NSButton *upgradeAllT2ToT3Button;
 @property(nonatomic, strong) NSButton *clearAOTButton;
 @property(nonatomic, copy) NSDictionary<NSString *, id> *lastLiveHVDBTStatus;
 @property(nonatomic) NSInteger lastLiveActiveMaxTier;
@@ -1695,6 +1697,37 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     self.liveTierControl.toolTip = VIMPerfText(@"Switch maximum live execution tier immediately without restarting the VM",
                                                @"免重启实时切换最高执行层级（Tier-1 / Tier-2 / Tier-3）");
 
+    self.liveTierScopeControl = [NSSegmentedControl segmentedControlWithLabels:@[
+        VIMIsChineseLocale() ? VIMLocalized(@"perf.tier-scope.priority", @"仅加速名单") : VIMLocalized(@"perf.tier-scope.priority", @"Priority"),
+        VIMIsChineseLocale() ? VIMLocalized(@"perf.tier-scope.all", @"全部") : VIMLocalized(@"perf.tier-scope.all", @"All"),
+    ]
+                                                                  trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                        target:self
+                                                                        action:@selector(liveTierScopeChanged:)];
+    self.liveTierScopeControl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.liveTierScopeControl.controlSize = NSControlSizeSmall;
+    self.liveTierScopeControl.selectedSegment = 0;
+    self.liveTierScopeControl.enabled = NO;
+    self.liveTierScopeControl.toolTip = VIMIsChineseLocale()
+        ? VIMLocalized(@"perf.tier-scope.tooltip", @"切换实时 Tier-3 优化范围：仅加速名单 或 全部热 Tier-2 循环")
+        : VIMLocalized(@"perf.tier-scope.tooltip", @"Switch live Tier-3 scope between Priority list only or All hot Tier-2 loops");
+    self.liveTierScopeControl.accessibilityLabel = VIMPerfText(@"Tier-3 Scope", @"Tier-3 优化范围");
+
+    self.upgradeAllT2ToT3Button = [NSButton buttonWithTitle:VIMIsChineseLocale()
+                                       ? VIMLocalized(@"perf.upgrade-all-t2-t3", @"全部 T2 → T3")
+                                       : VIMLocalized(@"perf.upgrade-all-t2-t3", @"All T2 → T3")
+                                                     target:self
+                                                     action:@selector(upgradeAllTier2ToTier3Clicked:)];
+    self.upgradeAllT2ToT3Button.translatesAutoresizingMaskIntoConstraints = NO;
+    self.upgradeAllT2ToT3Button.bezelStyle = NSBezelStyleRounded;
+    self.upgradeAllT2ToT3Button.controlSize = NSControlSizeSmall;
+    self.upgradeAllT2ToT3Button.contentTintColor = NSColor.systemPurpleColor;
+    self.upgradeAllT2ToT3Button.enabled = NO;
+    self.upgradeAllT2ToT3Button.toolTip = VIMIsChineseLocale()
+        ? VIMLocalized(@"perf.upgrade-all-t2-t3.tooltip", @"立即将所有可优化的实时 Tier-2 循环升级至 Tier-3 LLVM（设置 tier_scope=all, max_tier=3, t3_enable=1）")
+        : VIMLocalized(@"perf.upgrade-all-t2-t3.tooltip", @"Upgrade all eligible live Tier-2 loops to Tier-3 LLVM (sets tier_scope=all, max_tier=3, t3_enable=1)");
+    self.upgradeAllT2ToT3Button.accessibilityLabel = self.upgradeAllT2ToT3Button.title;
+
     self.clearAOTButton = [NSButton buttonWithTitle:VIMPerfText(@"Clear AOT Cache", @"清空 AOT 缓存")
                                              target:self
                                              action:@selector(clearAOTCache:)];
@@ -1706,6 +1739,8 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     [optCard addSubview:optTitle];
     [optCard addSubview:self.optBadgeLabel];
     [optCard addSubview:self.liveTierControl];
+    [optCard addSubview:self.liveTierScopeControl];
+    [optCard addSubview:self.upgradeAllT2ToT3Button];
     [optCard addSubview:self.clearAOTButton];
 
     NSView *kpi1 = [self makeKPITileWithTitle:VIMPerfText(@"Engine & vCPUs", @"执行引擎") valueOut:&_kpiEngineValue subOut:&_kpiEngineSub meterOut:NULL tint:NSColor.systemBlueColor];
@@ -2147,27 +2182,34 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
         [optCard.topAnchor constraintEqualToAnchor:row2.bottomAnchor constant:10],
         [optCard.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
         [optCard.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
-        [optCard.heightAnchor constraintEqualToConstant:114],
+        [optCard.heightAnchor constraintEqualToConstant:134],
 
         [optIcon.leadingAnchor constraintEqualToAnchor:optCard.leadingAnchor constant:12],
-        [optIcon.topAnchor constraintEqualToAnchor:optCard.topAnchor constant:10],
+        [optIcon.topAnchor constraintEqualToAnchor:optCard.topAnchor constant:9],
         [optIcon.widthAnchor constraintEqualToConstant:15],
         [optIcon.heightAnchor constraintEqualToConstant:15],
 
         [optTitle.leadingAnchor constraintEqualToAnchor:optIcon.trailingAnchor constant:5],
         [optTitle.centerYAnchor constraintEqualToAnchor:optIcon.centerYAnchor],
 
-        [self.clearAOTButton.trailingAnchor constraintEqualToAnchor:optCard.trailingAnchor constant:-12],
-        [self.clearAOTButton.centerYAnchor constraintEqualToAnchor:optIcon.centerYAnchor],
-
-        [self.liveTierControl.trailingAnchor constraintEqualToAnchor:self.clearAOTButton.leadingAnchor constant:-8],
-        [self.liveTierControl.centerYAnchor constraintEqualToAnchor:optIcon.centerYAnchor],
-
-        [self.optBadgeLabel.trailingAnchor constraintEqualToAnchor:self.liveTierControl.leadingAnchor constant:-8],
+        [self.optBadgeLabel.trailingAnchor constraintEqualToAnchor:optCard.trailingAnchor constant:-12],
         [self.optBadgeLabel.centerYAnchor constraintEqualToAnchor:optIcon.centerYAnchor],
-        [self.optBadgeLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:optTitle.trailingAnchor constant:8],
+        [self.optBadgeLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:optTitle.trailingAnchor constant:10],
 
-        [kpiRow.topAnchor constraintEqualToAnchor:optIcon.bottomAnchor constant:10],
+        [self.liveTierControl.leadingAnchor constraintEqualToAnchor:optCard.leadingAnchor constant:12],
+        [self.liveTierControl.topAnchor constraintEqualToAnchor:optIcon.bottomAnchor constant:7],
+
+        [self.liveTierScopeControl.leadingAnchor constraintEqualToAnchor:self.liveTierControl.trailingAnchor constant:8],
+        [self.liveTierScopeControl.centerYAnchor constraintEqualToAnchor:self.liveTierControl.centerYAnchor],
+
+        [self.upgradeAllT2ToT3Button.leadingAnchor constraintEqualToAnchor:self.liveTierScopeControl.trailingAnchor constant:8],
+        [self.upgradeAllT2ToT3Button.centerYAnchor constraintEqualToAnchor:self.liveTierControl.centerYAnchor],
+
+        [self.clearAOTButton.trailingAnchor constraintEqualToAnchor:optCard.trailingAnchor constant:-12],
+        [self.clearAOTButton.centerYAnchor constraintEqualToAnchor:self.liveTierControl.centerYAnchor],
+        [self.clearAOTButton.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.upgradeAllT2ToT3Button.trailingAnchor constant:8],
+
+        [kpiRow.topAnchor constraintEqualToAnchor:self.liveTierControl.bottomAnchor constant:8],
         [kpiRow.leadingAnchor constraintEqualToAnchor:optCard.leadingAnchor constant:12],
         [kpiRow.trailingAnchor constraintEqualToAnchor:optCard.trailingAnchor constant:-12],
         [kpiRow.bottomAnchor constraintEqualToAnchor:optCard.bottomAnchor constant:-10],
@@ -2512,6 +2554,31 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     }
 }
 
+- (void)liveTierScopeChanged:(NSSegmentedControl *)sender {
+    NSString *scope = (sender.selectedSegment == 1) ? @"all" : @"priority";
+    NSInteger targetTier = [scope isEqualToString:@"all"] ? 3 : MAX((NSInteger)1, MIN((NSInteger)3, self.lastLiveActiveMaxTier));
+    if ([self.dataSource respondsToSelector:@selector(performanceMonitorSetLiveExecutionTier:scope:)]) {
+        if ([self.dataSource performanceMonitorSetLiveExecutionTier:targetTier scope:scope]) {
+            self.lastLiveActiveMaxTier = targetTier;
+            self.lastLiveTierScope = scope;
+            [self sampleNow];
+        }
+    }
+}
+
+- (void)upgradeAllTier2ToTier3Clicked:(id)sender {
+    (void)sender;
+    if ([self.dataSource respondsToSelector:@selector(performanceMonitorSetLiveExecutionTier:scope:)]) {
+        if ([self.dataSource performanceMonitorSetLiveExecutionTier:3 scope:@"all"]) {
+            self.lastLiveActiveMaxTier = 3;
+            self.lastLiveTierScope = @"all";
+            self.liveTierControl.selectedSegment = 2;
+            self.liveTierScopeControl.selectedSegment = 1;
+            [self sampleNow];
+        }
+    }
+}
+
 - (void)bottomTabChanged:(NSSegmentedControl *)sender {
     self.userSelectedTab = YES;
     [self applyBottomTabSelection:sender.selectedSegment];
@@ -2771,38 +2838,59 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 
     // 1. Update Tier-3 LLVM KPI tile (combines offline AOT count + live CEngine hvdbt-ctl.status!)
     NSDictionary *liveSt = self.lastLiveHVDBTStatus ?: @{};
+    NSString *liveScope = [liveSt[@"tier_scope"] isKindOfClass:NSString.class]
+        ? liveSt[@"tier_scope"]
+        : (self.lastLiveTierScope.length ? self.lastLiveTierScope : @"priority");
+    BOOL isAllScope = [liveScope isEqualToString:@"all"];
     uint64_t liveAnchorsT1 = [liveSt[@"anchors_t1"] unsignedLongLongValue];
     uint64_t liveAnchorsT2 = [liveSt[@"anchors_t2"] unsignedLongLongValue];
     uint64_t liveAnchorsT3 = [liveSt[@"anchors_t3"] unsignedLongLongValue];
     uint64_t liveCompiled = [liveSt[@"t3_compiled_live"] unsignedLongLongValue];
     uint64_t livePatched = [liveSt[@"t3_hotpatched_live"] unsignedLongLongValue];
     uint64_t liveQDepth = [liveSt[@"t3_queue_depth"] unsignedLongLongValue];
+    uint64_t liveQueued = [liveSt[@"t3_queued"] isKindOfClass:NSNumber.class]
+        ? [liveSt[@"t3_queued"] unsignedLongLongValue]
+        : liveQDepth;
+    uint64_t liveSkipped = [liveSt[@"t3_skipped"] unsignedLongLongValue];
+    uint64_t liveErrors = [liveSt[@"t3_errors"] unsignedLongLongValue];
     uint64_t liveBusy = [liveSt[@"t3_busy"] unsignedLongLongValue];
     uint64_t livePrioT3Pages = [liveSt[@"prio_tier3_pages"] unsignedLongLongValue];
     uint64_t liveAOTHitsT3 = [liveSt[@"aot_hits_t3"] unsignedLongLongValue];
-    BOOL hasLiveT3Activity = vmRunning && (liveAnchorsT3 > 0 || liveCompiled > 0 || livePatched > 0 || liveBusy > 0 || liveQDepth > 0 || liveAOTHitsT3 > 0);
+    NSString *rejectSummary = [liveSt[@"t3_reject_summary"] isKindOfClass:NSString.class]
+        ? liveSt[@"t3_reject_summary"]
+        : ([liveSt[@"t3_skip_reason"] isKindOfClass:NSString.class] ? liveSt[@"t3_skip_reason"] : @"");
+    BOOL hasLiveT3Activity = vmRunning && (liveAnchorsT3 > 0 || (isAllScope && liveAnchorsT2 > 0) || liveCompiled > 0 || livePatched > 0 || liveBusy > 0 || liveQueued > 0 || liveSkipped > 0 || liveAOTHitsT3 > 0);
 
     if (optimizingThis) {
         self.kpiTier3Value.stringValue = [NSString stringWithFormat:@"%.0f%%", opt.progress * 100.0];
         self.kpiTier3Value.textColor = NSColor.systemPurpleColor;
         self.kpiTier3Sub.stringValue = VIMPerfText(@"LLVM -O3 optimizing…", @"LLVM -O3 优化中…");
     } else if (hasLiveT3Activity) {
-        self.kpiTier3Value.stringValue = (t3Blocks > 0)
-            ? [NSString stringWithFormat:VIMPerfText(@"%@ blocks", @"%@ 块"), VIMFormatCountWithCommas(t3Blocks)]
-            : [NSString stringWithFormat:VIMPerfText(@"%llu live", @"%llu 实时"), MAX(livePatched, liveAnchorsT3)];
+        if (liveAnchorsT3 > 0 || liveAnchorsT2 > 0) {
+            self.kpiTier3Value.stringValue = [NSString stringWithFormat:@"T3 %llu / T2 %llu", liveAnchorsT3, liveAnchorsT2];
+        } else {
+            self.kpiTier3Value.stringValue = (t3Blocks > 0)
+                ? [NSString stringWithFormat:VIMPerfText(@"%@ blocks", @"%@ 块"), VIMFormatCountWithCommas(t3Blocks)]
+                : [NSString stringWithFormat:VIMPerfText(@"%llu live", @"%llu 实时"), MAX(livePatched, liveAnchorsT3)];
+        }
         self.kpiTier3Value.textColor = NSColor.systemPurpleColor;
-        if (liveBusy > 0 || liveQDepth > 0) {
+        if (liveBusy > 0 || liveQueued > 0) {
             self.kpiTier3Sub.stringValue = [NSString stringWithFormat:
-                VIMPerfText(@"Live: compiling (Q:%llu) · T3:%llu", @"实时编译中 (队列:%llu) · T3:%llu"),
-                liveQDepth, liveAnchorsT3];
+                VIMPerfText(@"Q:%llu · T3:%llu/T2:%llu · skip:%llu", @"队列:%llu · T3:%llu/T2:%llu · 跳过:%llu"),
+                liveQueued, liveAnchorsT3, liveAnchorsT2, liveSkipped];
+        } else if (liveSkipped > 0 || liveErrors > 0) {
+            self.kpiTier3Sub.stringValue = [NSString stringWithFormat:
+                VIMPerfText(@"T3:%llu/T2:%llu · skip:%llu · err:%llu", @"T3:%llu/T2:%llu · 跳过:%llu · 错:%llu"),
+                liveAnchorsT3, liveAnchorsT2, liveSkipped, liveErrors];
         } else if (liveAOTHitsT3 > 0) {
             self.kpiTier3Sub.stringValue = [NSString stringWithFormat:
-                VIMPerfText(@"%@ hits · T2:%llu T3:%llu", @"命中 %@ · T2:%llu T3:%llu"),
-                VIMFormatCountWithCommas(liveAOTHitsT3), liveAnchorsT2, liveAnchorsT3];
+                VIMPerfText(@"%@ hits · T3:%llu/T2:%llu", @"命中 %@ · T3:%llu/T2:%llu"),
+                VIMFormatCountWithCommas(liveAOTHitsT3), liveAnchorsT3, liveAnchorsT2];
         } else {
             self.kpiTier3Sub.stringValue = [NSString stringWithFormat:
-                VIMPerfText(@"Live: %llu patched · T1:%llu T2:%llu T3:%llu", @"实时 %llu 热替换 · T1:%llu T2:%llu T3:%llu"),
-                livePatched, liveAnchorsT1, liveAnchorsT2, liveAnchorsT3];
+                VIMPerfText(@"Live:%llu · T3:%llu/T2:%llu (%@)", @"实时:%llu · T3:%llu/T2:%llu (%@)"),
+                livePatched, liveAnchorsT3, liveAnchorsT2,
+                isAllScope ? VIMPerfText(@"All", @"全部") : VIMPerfText(@"Priority", @"名单")];
         }
     } else if (t3Blocks > 0) {
         self.kpiTier3Value.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ blocks", @"%@ 块"),
@@ -2829,9 +2917,13 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
                          VIMFormatCountWithCommas(t3Blocks)]];
     if (vmRunning && liveSt.count > 0) {
         [tipLines addObject:[NSString stringWithFormat:
-            @"Live Runtime: max_tier=%ld · compiled=%llu · hotpatched=%llu · queue=%llu · T1:%llu T2:%llu T3:%llu · T3 prio pages:%llu",
-            (long)self.lastLiveActiveMaxTier, liveCompiled, livePatched, liveQDepth,
-            liveAnchorsT1, liveAnchorsT2, liveAnchorsT3, livePrioT3Pages]];
+            @"Live Runtime: scope=%@ · max_tier=%ld · T3/T2=%llu/%llu (T1:%llu) · queued=%llu · compiled=%llu · hotpatched=%llu · skipped=%llu · errors=%llu · T3 prio pages=%llu",
+            liveScope, (long)self.lastLiveActiveMaxTier,
+            liveAnchorsT3, liveAnchorsT2, liveAnchorsT1,
+            liveQueued, liveCompiled, livePatched, liveSkipped, liveErrors, livePrioT3Pages]];
+        if (rejectSummary.length > 0) {
+            [tipLines addObject:[NSString stringWithFormat:@"Reject/Skip summary: %@", rejectSummary]];
+        }
     }
     if (lastEpoch > 0.0) {
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
@@ -3113,6 +3205,7 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     NSDictionary *snap = [self.dataSource performanceMonitorSnapshot] ?: @{};
     self.lastSnapshot = snap;
     BOOL running = [snap[@"running"] boolValue];
+    BOOL vmPaused = running && ([snap[@"vmPaused"] boolValue] || [snap[@"runState"] isEqualToString:@"paused"]);
     pid_t pid = (pid_t)[snap[@"pid"] intValue];
     NSUInteger vcpus = MAX((NSUInteger)1, [snap[@"vcpuCount"] unsignedIntegerValue]);
     uint64_t memMiB = MAX(256ULL, [snap[@"memoryMiB"] unsignedLongLongValue]);
@@ -3162,7 +3255,7 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 
     // Update header status
     self.vmTitleLabel.stringValue = self.machine.name ?: @"ChimeraVM";
-    self.statusDot.dotColor = running ? NSColor.systemGreenColor : NSColor.systemGrayColor;
+    self.statusDot.dotColor = !running ? NSColor.systemGrayColor : (vmPaused ? NSColor.systemOrangeColor : NSColor.systemGreenColor);
 
     // Sample QEMU process kernel rusage + task info
     double totalCPUPct = 0.0;
@@ -3276,15 +3369,21 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 
     // Header meta strip
     NSString *osTitle = VIMGuestFriendlyName(guest);
-    NSString *stateStr = running
-        ? [NSString stringWithFormat:@"PID %d · %@", (int)pid, VIMFormatUptime(uptimeSec)]
-        : VIMPerfText(@"Stopped", @"已停止");
+    NSString *stateStr = !running
+        ? VIMPerfText(@"Stopped", @"已停止")
+        : (vmPaused
+           ? [NSString stringWithFormat:@"PID %d · %@", (int)pid, VIMPerfText(@"Paused", @"已暂停")]
+           : [NSString stringWithFormat:@"PID %d · %@", (int)pid, VIMFormatUptime(uptimeSec)]);
     self.vmMetaLabel.stringValue = [NSString stringWithFormat:@"%@ · %@ · %lu vCPU · %.1f GB · %@",
                                     osTitle, isHVDBT ? @"HVDBT" : @"TCG",
                                     (unsigned long)vcpus, (double)memMiB / 1024.0, stateStr];
 
     // ---- Update Card 1: CPU ----
-    if (running) {
+    if (vmPaused) {
+        self.cpuCard.valueLabel.stringValue = @"0.0%";
+        self.cpuCard.detailLabel.stringValue = VIMPerfText(@"VM paused (vCPUs frozen)", @"虚拟机已暂停（vCPU 已冻结）");
+        [self.cpuCard.graphView pushPrimary:0.0 secondary:0.0];
+    } else if (running) {
         self.cpuCard.valueLabel.stringValue = [NSString stringWithFormat:@"%.1f%%", normCPUPct];
         self.cpuCard.detailLabel.stringValue = [NSString stringWithFormat:VIMPerfText(@"Host %.0f%% / %lu00%% · Sys %.0f%% · %d threads",
                                                                                       @"宿主机 %.0f%% / %lu00%% · 系统 %.0f%% · %d 线程"),
@@ -3367,7 +3466,14 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     uint64_t prioLoaded = MAX(self.hvdbtPrioLoaded, (uint64_t)self.prioSidecarPageCount);
     uint64_t prioPinned = MAX(self.hvdbtPrioPinned, (uint64_t)self.aotPinnedEntryCount);
 
-    if (isHVDBT) {
+    if (vmPaused) {
+        self.optBadgeLabel.stringValue = VIMPerfText(@"VM Paused (vCPUs Frozen)", @"虚拟机已暂停（vCPU 已冻结）");
+        self.optBadgeLabel.textColor = NSColor.systemOrangeColor;
+        self.kpiEngineValue.stringValue = isHVDBT ? @"HVDBT (Paused)" : @"QEMU TCG (Paused)";
+        self.kpiEngineSub.stringValue = isHVDBT
+            ? [NSString stringWithFormat:@"x87: %@ · TSO", x87Mode]
+            : [NSString stringWithFormat:@"%lu vCPU", (unsigned long)vcpus];
+    } else if (isHVDBT) {
         if (running && self.hvdbtTakenOver) {
             if (self.hvdbtPrioPromoted > 0) {
                 self.optBadgeLabel.stringValue = [NSString stringWithFormat:
@@ -3413,8 +3519,12 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     if (liveMaxTier < 1 || liveMaxTier > 3) liveMaxTier = 3;
     self.lastLiveActiveMaxTier = liveMaxTier;
     self.lastLiveTierScope = [snap[@"liveTierScope"] isKindOfClass:NSString.class] ? snap[@"liveTierScope"] : @"priority";
-    self.liveTierControl.enabled = (running && isHVDBT);
+    BOOL ctlEnabled = (running && isHVDBT);
+    self.liveTierControl.enabled = ctlEnabled;
     self.liveTierControl.selectedSegment = liveMaxTier - 1;
+    self.liveTierScopeControl.enabled = ctlEnabled;
+    self.liveTierScopeControl.selectedSegment = [self.lastLiveTierScope isEqualToString:@"all"] ? 1 : 0;
+    self.upgradeAllT2ToT3Button.enabled = ctlEnabled;
 
     // KPI 2: AOT Disk Cache
     if (self.aotValid) {
@@ -3536,7 +3646,9 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
         self.kpiPowerSub.stringValue = [NSString stringWithFormat:@"%@ · %@", gpuPart, toolsPart];
     } else {
         self.kpiPowerValue.stringValue = @"0.0 W";
-        self.kpiPowerSub.stringValue = self.machine.windowsGuest ? @"VMware SVGA3D vgpu11" : @"Apple Metal";
+        self.kpiPowerSub.stringValue = self.machine.windowsGuest
+            ? (VIMIsXPWindowsGuest(self.machine.guest) ? @"VMware SVGA II (vgpu9)" : @"VMware SVGA3D vgpu11")
+            : @"Apple Metal";
     }
 
     // ---- Update Live Guest Processes (VMware Tools VIX / appInfo) ----

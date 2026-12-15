@@ -1471,7 +1471,7 @@ static BOOL VIMAotHistAdd(VIMAotHistSlot **slotsPtr, size_t *capPtr, size_t *cnt
         [self updateProgress:0.15
                   statusText:[NSString stringWithFormat:@"Optimizing %llu extracted PE files…", scannedFiles]];
 
-        NSString *guestMode = VIMIsXPWindowsGuest(machine.guest) ? @"legacy32" : @"auto";
+        NSString *guestMode = @"auto";
         NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:
                                             @"-n", @"19",
                                             python3Path,
@@ -1486,7 +1486,7 @@ static BOOL VIMAotHistAdd(VIMAotHistSlot **slotsPtr, size_t *capPtr, size_t *cnt
             @"--guest-mode", guestMode,
             @"--hybrid",
             @"--replace-tier3",
-            @"--max-loops", @"64",
+            @"--max-loops", @"256",
             @"--jobs", @"2",
             @"--llvm-bin", llvmBin,
             @"--progress-json",

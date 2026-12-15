@@ -49,6 +49,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL guestHasNaturalScrolling;
 - (void)captureInput;
 - (void)releaseInputCapture;
+- (void)refreshNativeCursor;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
 - (void)releasePressedKeys;
 /// After disconnecting the producer, retire shared frame storage. Submitted
@@ -74,6 +75,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Target refresh rate (0 = automatic host display rate). When >60 on a
 /// ProMotion panel, boosts frame rate during active frame bursts.
 @property(nonatomic) NSUInteger targetRefreshRateHz;
+/// When YES, currentHostRefreshHz tracks the active NSScreen refresh rate
+/// without capping to an earlier targetRefreshRateHz.
+@property(nonatomic) BOOL autoRefreshRate;
+/// Count of actual NSCursor -set calls performed by this view (diagnostic/testing).
+@property(nonatomic, readonly) NSUInteger cursorSetCount;
 /// Lightweight recent FPS/frame-time snapshot for interactive UI displays.
 - (NSDictionary *)livePerformanceSnapshot;
 /// Explicit developer-only measurement; GPU fingerprints, not full-image CPU

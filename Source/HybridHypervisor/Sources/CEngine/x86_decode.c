@@ -67,6 +67,8 @@ static const char *x87_rare(int esc, u8 m) {
     u8 r = m & 0xF8;
     switch (esc) {
         case 1:
+            if (m == 0xFF)
+                return "x87: fcos";
             return r == 0xC0 || r == 0xC8 || m == 0xD0 || (m >= 0xE0 && m != 0xE2 && m != 0xE3 && m != 0xE6 && m != 0xE7 && m != 0xEF) ? NULL : "x87: reserved D9 form";
         case 2: return m < 0xE0 || m == 0xE9 ? NULL : "x87: reserved DA form";
         case 3: return m < 0xE0 || m == 0xE2 || m == 0xE3 || (m >= 0xE8 && m < 0xF8) ? NULL : "x87: reserved or 287 DB form";

@@ -234,4 +234,7 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 
 @end
 
+/** Extract guest interactive username from a VIX GetToolsProperties reply payload. */
+FOUNDATION_EXPORT NSString * _Nullable VIMExtractUserFromVixPropertiesReply(NSData *reply);
+
 NS_ASSUME_NONNULL_END

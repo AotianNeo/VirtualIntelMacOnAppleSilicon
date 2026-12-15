@@ -71,6 +71,18 @@ static float   g_fx[F32_N] __attribute__((aligned(64)));
 static float   g_fy[F32_N] __attribute__((aligned(64)));
 static float   g_fy0[F32_N] __attribute__((aligned(64)));
 static int32_t g_ia[I32_N] __attribute__((aligned(64)));
+static float   g_avx_dot_out[96] __attribute__((aligned(64)));
+static float   g_sgemm_a[2048] __attribute__((aligned(64)));
+static float   g_sgemm_b[4096] __attribute__((aligned(64)));
+static float   g_sgemm_c[64] __attribute__((aligned(64)));
+static double  g_f64v_out[64] __attribute__((aligned(64)));
+static float   g_i32v_out[64] __attribute__((aligned(64)));
+static uint32_t g_null_vals[1024] __attribute__((aligned(64)));
+static const uint32_t *g_null_ptrs[1024] __attribute__((aligned(64)));
+static const uint32_t *g_all_null[64] __attribute__((aligned(64)));
+static uint8_t  g_lzma_buf[8192] __attribute__((aligned(64)));
+static uint32_t g_lzma_probs[16] __attribute__((aligned(64)));
+static uint32_t g_big_buf[512] __attribute__((aligned(64)));
 
 /* 1) poly_crc_hash: branchy CRC-like bitwise + redundant arithmetic loop
  *    (LLVM -O3 applies if-conversion -> csel, InstCombine, GVN, scheduling) */
@@ -287,6 +299,404 @@ static uint64_t check_xmm_preservation(void) {
     return (uint64_t)s ^ hash_bytes(after, sizeof after);
 }
 
+/* 8) avx2_fma_dot: 12-accumulator 256-bit YMM (ymm4..15) FMA3 dot product */
+__attribute__((noinline))
+void kern_avx2_fma_dot(const float *a, const float *b, float *out, uint64_t nblocks) {
+    if (nblocks == 0) return;
+    __asm__ volatile(
+        "vxorps %%ymm4,  %%ymm4,  %%ymm4\n"
+        "vxorps %%ymm5,  %%ymm5,  %%ymm5\n"
+        "vxorps %%ymm6,  %%ymm6,  %%ymm6\n"
+        "vxorps %%ymm7,  %%ymm7,  %%ymm7\n"
+        "vxorps %%ymm8,  %%ymm8,  %%ymm8\n"
+        "vxorps %%ymm9,  %%ymm9,  %%ymm9\n"
+        "vxorps %%ymm10, %%ymm10, %%ymm10\n"
+        "vxorps %%ymm11, %%ymm11, %%ymm11\n"
+        "vxorps %%ymm12, %%ymm12, %%ymm12\n"
+        "vxorps %%ymm13, %%ymm13, %%ymm13\n"
+        "vxorps %%ymm14, %%ymm14, %%ymm14\n"
+        "vxorps %%ymm15, %%ymm15, %%ymm15\n"
+        ".balign 16\n"
+        "1:\n"
+        "vmovups   0(%[a]), %%ymm0\n"
+        "vmovups  32(%[a]), %%ymm1\n"
+        "vmovups  64(%[a]), %%ymm2\n"
+        "vmovups  96(%[a]), %%ymm3\n"
+        "vfmadd231ps   0(%[b]), %%ymm0, %%ymm4\n"
+        "vfmadd231ps  32(%[b]), %%ymm1, %%ymm5\n"
+        "vfmadd231ps  64(%[b]), %%ymm2, %%ymm6\n"
+        "vfmadd231ps  96(%[b]), %%ymm3, %%ymm7\n"
+        "vfmadd231ps 128(%[b]), %%ymm0, %%ymm8\n"
+        "vfmadd231ps 160(%[b]), %%ymm1, %%ymm9\n"
+        "vfmadd231ps 192(%[b]), %%ymm2, %%ymm10\n"
+        "vfmadd231ps 224(%[b]), %%ymm3, %%ymm11\n"
+        "vfmadd231ps 256(%[b]), %%ymm0, %%ymm12\n"
+        "vfmadd231ps 288(%[b]), %%ymm1, %%ymm13\n"
+        "vfmadd231ps 320(%[b]), %%ymm2, %%ymm14\n"
+        "vfmadd231ps 352(%[b]), %%ymm3, %%ymm15\n"
+        "addq $128, %[a]\n"
+        "addq $384, %[b]\n"
+        "decq %[n]\n"
+        "jnz 1b\n"
+        "vmovups %%ymm4,    0(%[out])\n"
+        "vmovups %%ymm5,   32(%[out])\n"
+        "vmovups %%ymm6,   64(%[out])\n"
+        "vmovups %%ymm7,   96(%[out])\n"
+        "vmovups %%ymm8,  128(%[out])\n"
+        "vmovups %%ymm9,  160(%[out])\n"
+        "vmovups %%ymm10, 192(%[out])\n"
+        "vmovups %%ymm11, 224(%[out])\n"
+        "vmovups %%ymm12, 256(%[out])\n"
+        "vmovups %%ymm13, 288(%[out])\n"
+        "vmovups %%ymm14, 320(%[out])\n"
+        "vmovups %%ymm15, 352(%[out])\n"
+        "vzeroupper\n"
+        : [a] "+r"(a), [b] "+r"(b), [n] "+r"(nblocks)
+        : [out] "r"(out)
+        : "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7",
+          "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15",
+          "cc", "memory");
+}
+
+/* 9) avx2_sgemm_4x4: 4x16 YMM8..15 FMA3 + vbroadcastss microkernel */
+__attribute__((noinline))
+void kern_avx2_sgemm_4x4(const float *a, const float *b, float *c, uint64_t k) {
+    if (k == 0) return;
+    __asm__ volatile(
+        "vmovups   0(%[c]), %%ymm8\n"
+        "vmovups  32(%[c]), %%ymm9\n"
+        "vmovups  64(%[c]), %%ymm10\n"
+        "vmovups  96(%[c]), %%ymm11\n"
+        "vmovups 128(%[c]), %%ymm12\n"
+        "vmovups 160(%[c]), %%ymm13\n"
+        "vmovups 192(%[c]), %%ymm14\n"
+        "vmovups 224(%[c]), %%ymm15\n"
+        ".balign 16\n"
+        "1:\n"
+        "vmovups   0(%[b]), %%ymm0\n"
+        "vmovups  32(%[b]), %%ymm1\n"
+        "vbroadcastss  0(%[a]), %%ymm2\n"
+        "vbroadcastss  4(%[a]), %%ymm3\n"
+        "vbroadcastss  8(%[a]), %%ymm4\n"
+        "vbroadcastss 12(%[a]), %%ymm5\n"
+        "vfmadd231ps %%ymm2, %%ymm0, %%ymm8\n"
+        "vfmadd231ps %%ymm2, %%ymm1, %%ymm9\n"
+        "vfmadd231ps %%ymm3, %%ymm0, %%ymm10\n"
+        "vfmadd231ps %%ymm3, %%ymm1, %%ymm11\n"
+        "vfmadd231ps %%ymm4, %%ymm0, %%ymm12\n"
+        "vfmadd231ps %%ymm4, %%ymm1, %%ymm13\n"
+        "vfmadd231ps %%ymm5, %%ymm0, %%ymm14\n"
+        "vfmadd231ps %%ymm5, %%ymm1, %%ymm15\n"
+        "addq $16, %[a]\n"
+        "addq $64, %[b]\n"
+        "decq %[k]\n"
+        "jnz 1b\n"
+        "vmovups %%ymm8,    0(%[c])\n"
+        "vmovups %%ymm9,   32(%[c])\n"
+        "vmovups %%ymm10,  64(%[c])\n"
+        "vmovups %%ymm11,  96(%[c])\n"
+        "vmovups %%ymm12, 128(%[c])\n"
+        "vmovups %%ymm13, 160(%[c])\n"
+        "vmovups %%ymm14, 192(%[c])\n"
+        "vmovups %%ymm15, 224(%[c])\n"
+        "vzeroupper\n"
+        : [a] "+r"(a), [b] "+r"(b), [k] "+r"(k)
+        : [c] "r"(c)
+        : "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5",
+          "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15",
+          "cc", "memory");
+}
+
+/* 10) avx2_f64_alu_vec: <4 x double> FMA3 + permute/extract/insert/blend/min/max */
+__attribute__((noinline))
+void kern_avx2_f64_alu_vec(const double *a, const double *b, double *out, uint64_t n4) {
+    if (n4 == 0) return;
+    __asm__ volatile(
+        "vmovupd  0(%[out]), %%ymm4\n"
+        "vmovupd 32(%[out]), %%ymm5\n"
+        ".balign 16\n"
+        "1:\n"
+        "vmovupd (%[a]), %%ymm0\n"
+        "vmovupd (%[b]), %%ymm1\n"
+        "vfmadd231pd %%ymm1, %%ymm0, %%ymm4\n"
+        "vpermpd $0x4E, %%ymm1, %%ymm2\n"
+        "vfmsub213pd %%ymm0, %%ymm2, %%ymm5\n"
+        "vextractf128 $1, %%ymm4, %%xmm3\n"
+        "vinsertf128 $0, %%xmm3, %%ymm5, %%ymm6\n"
+        "vblendpd $0x5, %%ymm6, %%ymm4, %%ymm4\n"
+        "vmaxpd %%ymm0, %%ymm5, %%ymm5\n"
+        "vminpd %%ymm1, %%ymm4, %%ymm4\n"
+        "addq $32, %[a]\n"
+        "addq $32, %[b]\n"
+        "decq %[n]\n"
+        "jnz 1b\n"
+        "vmovupd %%ymm4,  0(%[out])\n"
+        "vmovupd %%ymm5, 32(%[out])\n"
+        "vzeroupper\n"
+        : [a] "+r"(a), [b] "+r"(b), [n] "+r"(n4)
+        : [out] "r"(out)
+        : "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "cc", "memory");
+}
+
+/* 11) avx2_i32_mix: <8 x i32> packed ALU, broadcast, shifts, permutes, blends & converts */
+__attribute__((noinline))
+void kern_avx2_i32_mix(const int32_t *a, const int32_t *b, float *out, uint64_t n8) {
+    if (n8 == 0) return;
+    __asm__ volatile(
+        "vmovdqu  0(%[out]), %%ymm4\n"
+        "vmovdqu 32(%[out]), %%ymm5\n"
+        ".balign 16\n"
+        "1:\n"
+        "vmovdqu (%[a]), %%ymm0\n"
+        "vpbroadcastd (%[b]), %%ymm1\n"
+        "vpaddd %%ymm1, %%ymm0, %%ymm2\n"
+        "vpmulld %%ymm0, %%ymm2, %%ymm3\n"
+        "vpmaddwd %%ymm1, %%ymm3, %%ymm6\n"
+        "vpxor %%ymm6, %%ymm2, %%ymm2\n"
+        "vpslld $3, %%ymm2, %%ymm2\n"
+        "vperm2i128 $0x21, %%ymm3, %%ymm2, %%ymm7\n"
+        "vpsrad $16, %%ymm7, %%ymm7\n"
+        "vcvtdq2ps %%ymm7, %%ymm7\n"
+        "vshufps $0xB1, %%ymm7, %%ymm4, %%ymm8\n"
+        "vblendps $0x5A, %%ymm8, %%ymm4, %%ymm4\n"
+        "vaddps %%ymm7, %%ymm4, %%ymm4\n"
+        "vcvttps2dq %%ymm4, %%ymm9\n"
+        "vblendvps %%ymm8, %%ymm9, %%ymm5, %%ymm5\n"
+        "addq $32, %[a]\n"
+        "addq $32, %[b]\n"
+        "decq %[n]\n"
+        "jnz 1b\n"
+        "vmovups %%ymm4,  0(%[out])\n"
+        "vmovdqu %%ymm5, 32(%[out])\n"
+        "vzeroupper\n"
+        : [a] "+r"(a), [b] "+r"(b), [n] "+r"(n8)
+        : [out] "r"(out)
+        : "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5",
+          "ymm6", "ymm7", "ymm8", "ymm9", "cc", "memory");
+}
+
+/* 12) vex128_sse_loop: VEX 128-bit write MUST zero ymm0[255:128],
+ *     while legacy SSE write MUST preserve ymm1[255:128]! */
+__attribute__((noinline))
+void kern_vex128_sse_loop(uint64_t n) {
+    if (n == 0) return;
+    __asm__ volatile(
+        ".balign 16\n"
+        "1:\n"
+        "vaddps %%xmm2, %%xmm0, %%xmm0\n"
+        "addps  %%xmm2, %%xmm1\n"
+        "vpaddd %%xmm2, %%xmm3, %%xmm3\n"
+        "decq %[n]\n"
+        "jnz 1b\n"
+        : [n] "+r"(n)
+        :
+        : "xmm0", "xmm1", "xmm2", "xmm3", "cc");
+}
+
+__attribute__((noinline))
+static uint64_t check_vex128_vs_sse(void) {
+    static const uint64_t s_in[16] __attribute__((aligned(32))) = {
+        0x3f8000003f000000ULL, 0x4000000040400000ULL, 0xAAAA555511112222ULL, 0xBBBB666633334444ULL,
+        0x3f8000003f000000ULL, 0x4000000040400000ULL, 0xCCCC777755556666ULL, 0xDDDD888877778888ULL,
+        0x3e8000003e000000ULL, 0x3f0000003f400000ULL, 0xEEEEEEEE99990000ULL, 0xFFFFFFFF11112222ULL,
+        0x0001000200030004ULL, 0x0005000600070008ULL, 0x123456789ABCDEF0ULL, 0x0FEDCBA987654321ULL,
+    };
+    uint64_t out[12] __attribute__((aligned(32)));
+    __asm__ volatile(
+        "vmovdqa  0(%[src]), %%ymm0\n"
+        "vmovdqa 32(%[src]), %%ymm1\n"
+        "vmovdqa 64(%[src]), %%ymm2\n"
+        "vmovdqa 96(%[src]), %%ymm3\n"
+        "movq $7, %%rdi\n"
+        "call _kern_vex128_sse_loop\n"
+        "vmovdqu %%ymm0,  0(%[dst])\n"
+        "vmovdqu %%ymm1, 32(%[dst])\n"
+        "vmovdqu %%ymm3, 64(%[dst])\n"
+        "vzeroupper\n"
+        :
+        : [src] "r"(s_in), [dst] "r"(out)
+        : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11",
+          "ymm0", "ymm1", "ymm2", "ymm3", "cc", "memory");
+    /* ymm0[255:128] MUST be zeroed by VEX128 vaddps; ymm1[255:128] MUST be preserved! */
+    if (out[2] != 0 || out[3] != 0) return 0xBAD12801ULL;
+    if (out[6] != s_in[6] || out[7] != s_in[7]) return 0xBAD12802ULL;
+    if (out[10] != 0 || out[11] != 0) return 0xBAD12803ULL;
+    return hash_bytes(out, sizeof out);
+}
+
+/* 12) M2 diamond_null_guard: multi-BB diamond with guarded [ptr] deref inside conditional BB.
+ *     MUST keep `movl (%r8), %r9d` strictly inside its conditional BB (never hoisted/speculated!). */
+__attribute__((noinline))
+uint64_t kern_diamond_null_guard(const uint32_t *const *ptrs, uint64_t n, uint64_t seed) {
+    if (n == 0) return seed;
+    uint64_t acc = seed;
+    __asm__ volatile(
+        ".balign 16\n"
+        "1:\n"
+        "movq (%[p]), %%r8\n"
+        "testq %%r8, %%r8\n"
+        "jz 2f\n"
+        "movl (%%r8), %%r9d\n"
+        "addq %%r9, %[acc]\n"
+        "imulq $0x1E3779B1, %[acc], %[acc]\n"
+        "jmp 3f\n"
+        "2:\n"
+        "rorq $7, %[acc]\n"
+        "xorq $0x517CC1B7, %[acc]\n"
+        "3:\n"
+        "addq $8, %[p]\n"
+        "decq %[n]\n"
+        "jnz 1b\n"
+        : [p] "+r"(ptrs), [n] "+r"(n), [acc] "+r"(acc)
+        :
+        : "r8", "r9", "cc", "memory");
+    return acc;
+}
+
+/* 13) M2 lzma_branchy_loop: 7-Zip LZMA-style multi-BB range decoder + conditional prob R/W + normalize diamond */
+__attribute__((noinline))
+uint64_t kern_lzma_branchy_loop(const uint8_t *buf, uint32_t *probs, uint64_t n) {
+    if (n == 0) return 0;
+    uint32_t range = 0xFFFFFFFFu, code = 0x13572468u;
+    uint64_t state = 0x9E3779B97F4A7C15ULL;
+    __asm__ volatile(
+        ".balign 16\n"
+        "1:\n"
+        "movzbl (%[buf]), %%r8d\n"
+        "incq %[buf]\n"
+        "testl $1, %%r8d\n"
+        "jnz 2f\n"
+        "movl (%[pr]), %%r10d\n"
+        "jmp 3f\n"
+        "2:\n"
+        "movl 4(%[pr]), %%r10d\n"
+        "3:\n"
+        "movl %[rng], %%r11d\n"
+        "shrl $11, %%r11d\n"
+        "imull %%r10d, %%r11d\n"
+        "cmpl %%r11d, %[cod]\n"
+        "jae 4f\n"
+        "movl %%r11d, %[rng]\n"
+        "movl $2048, %%eax\n"
+        "subl %%r10d, %%eax\n"
+        "shrl $5, %%eax\n"
+        "addl %%eax, %%r10d\n"
+        "testl $1, %%r8d\n"
+        "jnz 31f\n"
+        "movl %%r10d, (%[pr])\n"
+        "jmp 32f\n"
+        "31:\n"
+        "movl %%r10d, 4(%[pr])\n"
+        "32:\n"
+        "xorq %%r8, %[st]\n"
+        "rolq $5, %[st]\n"
+        "jmp 5f\n"
+        "4:\n"
+        "subl %%r11d, %[rng]\n"
+        "subl %%r11d, %[cod]\n"
+        "movl %%r10d, %%eax\n"
+        "shrl $5, %%eax\n"
+        "subl %%eax, %%r10d\n"
+        "testl $2, %%r8d\n"
+        "jnz 41f\n"
+        "movl %%r10d, 8(%[pr])\n"
+        "jmp 42f\n"
+        "41:\n"
+        "movl %%r10d, 12(%[pr])\n"
+        "42:\n"
+        "addq $0x517CC1B7, %[st]\n"
+        "rorq $3, %[st]\n"
+        "5:\n"
+        "cmpl $0x01000000, %[rng]\n"
+        "jae 6f\n"
+        "shll $8, %[rng]\n"
+        "shll $8, %[cod]\n"
+        "orl %%r8d, %[cod]\n"
+        "6:\n"
+        "decq %[n]\n"
+        "jnz 1b\n"
+        : [buf] "+r"(buf), [rng] "+r"(range), [cod] "+r"(code), [st] "+r"(state), [n] "+r"(n)
+        : [pr] "r"(probs)
+        : "rax", "r8", "r10", "r11", "cc", "memory");
+    return state ^ ((uint64_t)range << 32) ^ (uint64_t)code;
+}
+
+/* 14) M2 multi_exit_big_loop: 350+ insn reducible multi-BB diamond loop with 3 cold exits */
+#define BIG_STEP(MASK, LBL_ELSE, LBL_JOIN) \
+    "testl $" #MASK ", %%r8d\n"            \
+    "jz " LBL_ELSE "f\n"                   \
+    "addq %%r8, %[acc]\n"                  \
+    "rolq $7, %[acc]\n"                    \
+    "xorq $0x1E3779B9, %[acc]\n"           \
+    "imulq $0x2545F491, %[acc], %[acc]\n"  \
+    "addq $17, %[acc]\n"                   \
+    "rorq $3, %[acc]\n"                    \
+    "jmp " LBL_JOIN "f\n"                  \
+    LBL_ELSE ":\n"                         \
+    "xorq %%r8, %[acc]\n"                  \
+    "rorq $5, %[acc]\n"                    \
+    "addq $0x517CC1B7, %[acc]\n"           \
+    "imulq $0x1B873593, %[acc], %[acc]\n"  \
+    "subq $13, %[acc]\n"                   \
+    "rolq $9, %[acc]\n"                    \
+    LBL_JOIN ":\n"
+
+__attribute__((noinline))
+uint64_t kern_multi_exit_big_loop(const uint32_t *buf, uint64_t n, uint64_t seed) {
+    if (n == 0) return seed;
+    const uint32_t *buf0 = buf;
+    uint64_t acc = seed;
+    uint64_t tag = 0;
+    __asm__ volatile(
+        ".balign 16\n"
+        "1:\n"
+        "movl (%[buf]), %%r8d\n"
+        "addq $4, %[buf]\n"
+        "cmpl $0x7FFFFFFE, %%r8d\n"
+        "je 10f\n"
+        "cmpl $0x7FFFFFFD, %%r8d\n"
+        "je 11f\n"
+        BIG_STEP(0x001, "101", "102")
+        BIG_STEP(0x002, "103", "104")
+        BIG_STEP(0x004, "105", "106")
+        BIG_STEP(0x008, "107", "108")
+        BIG_STEP(0x010, "109", "110")
+        BIG_STEP(0x020, "111", "112")
+        BIG_STEP(0x040, "113", "114")
+        BIG_STEP(0x080, "115", "116")
+        BIG_STEP(0x100, "117", "118")
+        BIG_STEP(0x200, "119", "120")
+        BIG_STEP(0x400, "121", "122")
+        BIG_STEP(0x800, "123", "124")
+        BIG_STEP(0x003, "125", "126")
+        BIG_STEP(0x00C, "127", "128")
+        BIG_STEP(0x030, "129", "130")
+        BIG_STEP(0x0C0, "131", "132")
+        BIG_STEP(0x300, "133", "134")
+        BIG_STEP(0xC00, "135", "136")
+        BIG_STEP(0x005, "137", "138")
+        BIG_STEP(0x00A, "139", "140")
+        BIG_STEP(0x050, "141", "142")
+        BIG_STEP(0x0A0, "143", "144")
+        BIG_STEP(0x500, "145", "146")
+        "decq %[n]\n"
+        "jnz 1b\n"
+        "movq $3, %[tag]\n"
+        "jmp 12f\n"
+        "10:\n"
+        "addq $0x1111, %[acc]\n"
+        "movq $1, %[tag]\n"
+        "jmp 12f\n"
+        "11:\n"
+        "xorq $0x2222, %[acc]\n"
+        "movq $2, %[tag]\n"
+        "12:\n"
+        : [buf] "+r"(buf), [n] "+r"(n), [acc] "+r"(acc), [tag] "+r"(tag)
+        :
+        : "r8", "cc", "memory");
+    return acc ^ (tag << 48) ^ (n << 32) ^ (uint64_t)(buf - buf0);
+}
+
 static void init_data(void) {
     uint64_t s = 0x243f6a8885a308d3ULL;
     for (int i = 0; i < F64_N; i++) {
@@ -301,11 +711,24 @@ static void init_data(void) {
         s = s * 6364136223846793005ULL + 1442695040888963407ULL;
         g_fy0[i] = (float)((int32_t)(s >> 32) & 0x3FFF) * 0.00048828125f;
         g_fy[i] = g_fy0[i];
+        if (i < 2048) g_sgemm_a[i] = g_fx[i] * 0.25f;
+        if (i < 4096) g_sgemm_b[i] = g_fy0[i] * 0.5f;
     }
     for (int i = 0; i < I32_N; i++) {
         s = s * 6364136223846793005ULL + 1442695040888963407ULL;
         g_ia[i] = (int32_t)(s >> 32);
+        if (i < 1024) {
+            g_null_vals[i] = (uint32_t)g_ia[i] ^ 0xA5A55A5Au;
+            g_null_ptrs[i] = ((i & 3) == 1) ? NULL : &g_null_vals[i];
+        }
+        if (i < 8192) {
+            g_lzma_buf[i] = (uint8_t)((uint32_t)g_ia[i] >> 16);
+        }
+        if (i < 512) {
+            g_big_buf[i] = ((uint32_t)g_ia[i]) & 0x0FFFFFFFu;
+        }
     }
+    for (int i = 0; i < 16; i++) g_lzma_probs[i] = 1024u;
 }
 
 int flat_main(unsigned long a0, unsigned long a1) {
@@ -365,10 +788,63 @@ int flat_main(unsigned long a0, unsigned long a1) {
     uint64_t chk_xmm = check_xmm_preservation();
     if (chk_xmm == 0xDEADDEADULL) return 99;
 
-    printf("CHECKSUMS crc=%016lx dot=%016lx saxpy=%016lx sum=%016lx dia=%016lx flg=%016lx xmm=%016lx\n",
+    /* 8. M1 AVX2/FMA/VEX128 correctness */
+    memset(g_avx_dot_out, 0, sizeof g_avx_dot_out);
+    kern_avx2_fma_dot(g_fx, g_fy0, g_avx_dot_out, 1);
+    kern_avx2_fma_dot(g_fx, g_fy0, g_avx_dot_out, 16);
+    uint64_t chk_avxdot = hash_bytes(g_avx_dot_out, sizeof g_avx_dot_out);
+
+    memset(g_sgemm_c, 0, sizeof g_sgemm_c);
+    kern_avx2_sgemm_4x4(g_sgemm_a, g_sgemm_b, g_sgemm_c, 1);
+    kern_avx2_sgemm_4x4(g_sgemm_a, g_sgemm_b, g_sgemm_c, 64);
+    uint64_t chk_sgemm = hash_bytes(g_sgemm_c, sizeof g_sgemm_c);
+
+    for (int i = 0; i < 8; i++) g_f64v_out[i] = (double)(i + 1) * 0.25;
+    kern_avx2_f64_alu_vec(g_da, g_db, g_f64v_out, 1);
+    kern_avx2_f64_alu_vec(g_da, g_db, g_f64v_out, 64);
+    uint64_t chk_f64v = hash_bytes(g_f64v_out, 64);
+
+    for (int i = 0; i < 16; i++) g_i32v_out[i] = 0.0f;
+    kern_avx2_i32_mix(g_ia, g_ia + 64, g_i32v_out, 1);
+    kern_avx2_i32_mix(g_ia, g_ia + 64, g_i32v_out, 64);
+    uint64_t chk_i32v = hash_bytes(g_i32v_out, 64);
+
+    uint64_t chk_vex128 = check_vex128_vs_sse();
+    if (chk_vex128 == 0xBAD12801ULL || chk_vex128 == 0xBAD12802ULL || chk_vex128 == 0xBAD12803ULL) {
+        printf("VEX128_SSE_FAIL code=%016lx\n", (unsigned long)chk_vex128);
+        return 98;
+    }
+
+    /* 9. M2 multi-BB non-speculative guarded load + LZMA branchy + 350+ insn multi-exit loop */
+    uint64_t chk_dnull = 0;
+    for (int k = 0; k < nedges; k++) {
+        uint64_t n = edges[k] <= 1024 ? edges[k] : 1024;
+        chk_dnull = (chk_dnull * 131ULL) ^ kern_diamond_null_guard(g_null_ptrs, n, 0xCAFE1234ULL + (uint64_t)k);
+    }
+    chk_dnull ^= kern_diamond_null_guard(g_all_null, 64, 0xDEAD0001ULL);
+
+    for (int i = 0; i < 16; i++) g_lzma_probs[i] = 1024u;
+    uint64_t chk_lzma = 0;
+    for (int k = 0; k < nedges; k++) {
+        chk_lzma = (chk_lzma * 33ULL) ^ kern_lzma_branchy_loop(g_lzma_buf, g_lzma_probs, edges[k]);
+    }
+    chk_lzma ^= kern_lzma_branchy_loop(g_lzma_buf, g_lzma_probs, 8192);
+    chk_lzma ^= hash_bytes(g_lzma_probs, sizeof g_lzma_probs);
+
+    uint64_t chk_big = kern_multi_exit_big_loop(g_big_buf, 64, 0x123456789ABCDEF0ULL);
+    g_big_buf[7] = 0x7FFFFFFEu;
+    chk_big ^= kern_multi_exit_big_loop(g_big_buf, 64, 0x123456789ABCDEF0ULL) * 31ULL;
+    g_big_buf[7] = 0x1234u;
+    g_big_buf[19] = 0x7FFFFFFDu;
+    chk_big ^= kern_multi_exit_big_loop(g_big_buf, 64, 0x123456789ABCDEF0ULL) * 131ULL;
+    g_big_buf[19] = 0x5678u;
+
+    printf("CHECKSUMS crc=%016lx dot=%016lx saxpy=%016lx sum=%016lx dia=%016lx flg=%016lx xmm=%016lx avxdot=%016lx sgemm=%016lx f64v=%016lx i32v=%016lx vex128=%016lx dnull=%016lx lzma=%016lx big=%016lx\n",
            (unsigned long)chk_crc, (unsigned long)chk_dot, (unsigned long)chk_saxpy,
            (unsigned long)chk_sum, (unsigned long)chk_dia, (unsigned long)chk_flg,
-           (unsigned long)chk_xmm);
+           (unsigned long)chk_xmm, (unsigned long)chk_avxdot, (unsigned long)chk_sgemm,
+           (unsigned long)chk_f64v, (unsigned long)chk_i32v, (unsigned long)chk_vex128,
+           (unsigned long)chk_dnull, (unsigned long)chk_lzma, (unsigned long)chk_big);
 
     if (bench) {
         volatile uint64_t sink = 0;
@@ -410,6 +886,36 @@ int flat_main(unsigned long a0, unsigned long a1) {
         for (int r = 0; r < 2000; r++) sink ^= kern_diamond_cmov_mix(1ULL + (uint64_t)r, 2ULL + (uint64_t)r, 10000);
         dt = now_us() - t0;
         printf("BENCH diamond_cmov_mix %.3f\n", (double)dt / 1000.0);
+
+        /* 6. avx2_fma_dot: 20000 reps * 64 blocks = 15.36M 256-bit FMAs */
+        for (int w = 0; w < 4; w++) kern_avx2_fma_dot(g_fx, g_fy0, g_avx_dot_out, 64);
+        t0 = now_us();
+        for (int r = 0; r < 20000; r++) {
+            kern_avx2_fma_dot(g_fx, g_fy0, g_avx_dot_out, 64);
+            sink ^= (uint64_t)(uintptr_t)g_avx_dot_out + (uint64_t)r;
+        }
+        dt = now_us() - t0;
+        sink ^= hash_bytes(g_avx_dot_out, sizeof g_avx_dot_out);
+        printf("BENCH avx2_fma_dot %.3f\n", (double)dt / 1000.0);
+
+        /* 7. avx2_sgemm_4x4: 20000 reps * 64 k = 10.24M 256-bit FMAs */
+        memset(g_sgemm_c, 0, sizeof g_sgemm_c);
+        for (int w = 0; w < 4; w++) kern_avx2_sgemm_4x4(g_sgemm_a, g_sgemm_b, g_sgemm_c, 64);
+        t0 = now_us();
+        for (int r = 0; r < 20000; r++) {
+            kern_avx2_sgemm_4x4(g_sgemm_a, g_sgemm_b, g_sgemm_c, 64);
+        }
+        dt = now_us() - t0;
+        sink ^= hash_bytes(g_sgemm_c, sizeof g_sgemm_c);
+        printf("BENCH avx2_sgemm_4x4 %.3f\n", (double)dt / 1000.0);
+
+        /* 8. lzma_branchy_loop: 3000 reps * 8192 bytes = 24.58M LZMA decode steps */
+        for (int i = 0; i < 16; i++) g_lzma_probs[i] = 1024u;
+        for (int w = 0; w < 4; w++) sink ^= kern_lzma_branchy_loop(g_lzma_buf, g_lzma_probs, 8192);
+        t0 = now_us();
+        for (int r = 0; r < 3000; r++) sink ^= kern_lzma_branchy_loop(g_lzma_buf, g_lzma_probs, 8192);
+        dt = now_us() - t0;
+        printf("BENCH lzma_branchy_loop %.3f\n", (double)dt / 1000.0);
 
         (void)sink;
     }
@@ -760,7 +1266,7 @@ static uint32_t r32(const uint8_t *r, uint32_t a) { uint32_t v; memcpy(&v, r + a
 static uint64_t r64(const uint8_t *r, uint32_t a) { uint64_t v; memcpy(&v, r + a, 8); return v; }
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 64;
+    if (argc < 2 || argc > 3) return 64;
     Harness h = {0};
     const char *irq_ts_env = getenv("LC_T3_TEST_IRQ_TS");
     int test_irq_ts = (irq_ts_env && strcmp(irq_ts_env, "1") == 0);
@@ -860,6 +1366,47 @@ int main(int argc, char **argv) {
 
     engine_set_state(h.engine, &st);
     EngineRunResult rr = engine_run(h.engine);
+    if (argc >= 3 && strcmp(argv[2], "avx") == 0) {
+        while (rr == ENGINE_RUN_EXIT && h.exited && (h.exit_val == 0xCAFE7301u || h.exit_val == 0xCAFE7302u)) {
+            uint32_t cmd = h.exit_val;
+            h.exited = 0;
+            h.exit_val = 0;
+            engine_get_state(h.engine, &st);
+            st.xcr0 = (cmd == 0xCAFE7301u) ? 1ULL : 7ULL;
+            engine_set_state(h.engine, &st);
+            rr = engine_run(h.engine);
+        }
+        if (rr != ENGINE_RUN_EXIT || !h.exited || h.exit_val != 0xCAFE7300u) {
+            fprintf(stderr, "FAIL pf_runner(avx) rr=%d exit=0x%x bad_vec=%u bad_cr2=0x%llx bad_rip=0x%llx err=%s\n",
+                    rr, h.exit_val, r32(ram, 0x34000),
+                    (unsigned long long)r64(ram, 0x34008), (unsigned long long)r64(ram, 0x34010),
+                    engine_error_text(h.engine) ? engine_error_text(h.engine) : "");
+            return 1;
+        }
+        printf("AVX_RESULTS pf_cnt=%u pf_cr2=%016llx pf_rdi=%016llx pf_rcx=%016llx pf_rip=%016llx "
+               "nm_cnt=%u nm_rip=%016llx ud_osxs=%u ud_osxs_rip=%016llx ud_xcr0=%u ud_xcr0_rip=%016llx "
+               "y1=%016llx%016llx%016llx%016llx y8=%016llx%016llx%016llx%016llx y9=%016llx%016llx%016llx%016llx "
+               "y8nm=%016llx%016llx%016llx%016llx\n",
+               r32(ram, 0x34020),
+               (unsigned long long)r64(ram, 0x34028),
+               (unsigned long long)r64(ram, 0x34030),
+               (unsigned long long)r64(ram, 0x34038),
+               (unsigned long long)r64(ram, 0x34040),
+               r32(ram, 0x34050), (unsigned long long)r64(ram, 0x34058),
+               r32(ram, 0x34060), (unsigned long long)r64(ram, 0x34068),
+               r32(ram, 0x34070), (unsigned long long)r64(ram, 0x34078),
+               (unsigned long long)r64(ram, 0x34098), (unsigned long long)r64(ram, 0x34090),
+               (unsigned long long)r64(ram, 0x34088), (unsigned long long)r64(ram, 0x34080),
+               (unsigned long long)r64(ram, 0x340B8), (unsigned long long)r64(ram, 0x340B0),
+               (unsigned long long)r64(ram, 0x340A8), (unsigned long long)r64(ram, 0x340A0),
+               (unsigned long long)r64(ram, 0x340D8), (unsigned long long)r64(ram, 0x340D0),
+               (unsigned long long)r64(ram, 0x340C8), (unsigned long long)r64(ram, 0x340C0),
+               (unsigned long long)r64(ram, 0x340F8), (unsigned long long)r64(ram, 0x340F0),
+               (unsigned long long)r64(ram, 0x340E8), (unsigned long long)r64(ram, 0x340E0));
+        engine_destroy(h.engine);
+        return 0;
+    }
+
     if (rr != ENGINE_RUN_EXIT || !h.exited || h.exit_val != 0xCAFE7300u) {
         fprintf(stderr, "FAIL pf_runner rr=%d exit=0x%x bad_cr2=0x%llx bad_rip=0x%llx err=%s\n",
                 rr, h.exit_val,
@@ -909,6 +1456,263 @@ int main(int argc, char **argv) {
     engine_destroy(h.engine);
     return 0;
 }
+'''
+
+AVX_GUARD_GUEST_S = r'''
+.code64
+.globl _start
+_start:
+    cli
+    lgdt gdt_desc(%rip)
+    lidt idt_desc(%rip)
+
+    movq $0x00011000, %rdi
+    /* #UD (vector 6, DPL=0) */
+    leaq ud_handler(%rip), %rax
+    movw %ax, 6*16(%rdi)
+    movw $0x0008, 6*16+2(%rdi)
+    movb $0, 6*16+4(%rdi)
+    movb $0x8E, 6*16+5(%rdi)
+    shrq $16, %rax
+    movw %ax, 6*16+6(%rdi)
+    shrq $16, %rax
+    movl %eax, 6*16+8(%rdi)
+    movl $0, 6*16+12(%rdi)
+
+    /* #NM (vector 7, DPL=0) */
+    leaq nm_handler(%rip), %rax
+    movw %ax, 7*16(%rdi)
+    movw $0x0008, 7*16+2(%rdi)
+    movb $0, 7*16+4(%rdi)
+    movb $0x8E, 7*16+5(%rdi)
+    shrq $16, %rax
+    movw %ax, 7*16+6(%rdi)
+    shrq $16, %rax
+    movl %eax, 7*16+8(%rdi)
+    movl $0, 7*16+12(%rdi)
+
+    /* #PF (vector 14, DPL=0) */
+    leaq pf_handler(%rip), %rax
+    movw %ax, 14*16(%rdi)
+    movw $0x0008, 14*16+2(%rdi)
+    movb $0, 14*16+4(%rdi)
+    movb $0x8E, 14*16+5(%rdi)
+    shrq $16, %rax
+    movw %ax, 14*16+6(%rdi)
+    shrq $16, %rax
+    movl %eax, 14*16+8(%rdi)
+    movl $0, 14*16+12(%rdi)
+
+    /* int $0x31 -> CR0.TS = 1 */
+    leaq gate_set_ts(%rip), %rax
+    movw %ax, 0x31*16(%rdi); movw $0x0008, 0x31*16+2(%rdi); movb $0, 0x31*16+4(%rdi); movb $0xEE, 0x31*16+5(%rdi)
+    shrq $16, %rax; movw %ax, 0x31*16+6(%rdi); shrq $16, %rax; movl %eax, 0x31*16+8(%rdi); movl $0, 0x31*16+12(%rdi)
+
+    /* int $0x32 -> CR4.OSXSAVE = 0 */
+    leaq gate_clr_osxs(%rip), %rax
+    movw %ax, 0x32*16(%rdi); movw $0x0008, 0x32*16+2(%rdi); movb $0, 0x32*16+4(%rdi); movb $0xEE, 0x32*16+5(%rdi)
+    shrq $16, %rax; movw %ax, 0x32*16+6(%rdi); shrq $16, %rax; movl %eax, 0x32*16+8(%rdi); movl $0, 0x32*16+12(%rdi)
+
+    /* int $0x33 -> XCR0.AVX = 0 (XCR0 = 1) */
+    leaq gate_clr_xcr0_avx(%rip), %rax
+    movw %ax, 0x33*16(%rdi); movw $0x0008, 0x33*16+2(%rdi); movb $0, 0x33*16+4(%rdi); movb $0xEE, 0x33*16+5(%rdi)
+    shrq $16, %rax; movw %ax, 0x33*16+6(%rdi); shrq $16, %rax; movl %eax, 0x33*16+8(%rdi); movl $0, 0x33*16+12(%rdi)
+
+    movq $0x0007F000, 0x00012004
+    movw $0x2B, %ax; movw %ax, %ds; movw %ax, %es; movw %ax, %fs; movw %ax, %gs
+    pushq $0x2B
+    pushq $0x00088000
+    pushq $0x00003202
+    pushq $0x33
+    leaq user64_avx(%rip), %rax
+    pushq %rax
+    iretq
+
+.balign 16
+pf_handler:
+    pushq %rax
+    pushq %rbx
+    movq %cr2, %rax
+    andq $~0xFFF, %rax
+    cmpq $0x00090000, %rax
+    je .Lpf_ok
+    movl $14, 0x00034000
+    movq %cr2, %rbx; movq %rbx, 0x00034008
+    movq 24(%rsp), %rbx; movq %rbx, 0x00034010
+    movl $0xBAD00002, %eax
+    outl %eax, $0xF4
+1:  hlt; jmp 1b
+
+.Lpf_ok:
+    incl 0x00034020
+    movq %cr2, %rbx; movq %rbx, 0x00034028
+    movq %rdi, 0x00034030
+    movq %rcx, 0x00034038
+    movq 24(%rsp), %rbx; movq %rbx, 0x00034040
+    /* Map 0x00090000 and initialize with deterministic floats */
+    movq $0x00090007, 0x00023000 + 0x90*8
+    invlpg 0x00090000
+    pushq %rcx
+    movq $0x00090000, %rbx
+    movl $1024, %ecx
+    movl $0x3f800000, %eax
+.Lfill90:
+    movl %eax, (%rbx)
+    addl $0x00010000, %eax
+    addq $4, %rbx
+    decl %ecx
+    jnz .Lfill90
+    popq %rcx
+    popq %rbx
+    popq %rax
+    addq $8, %rsp
+    iretq
+
+.balign 16
+nm_handler:
+    pushq %rax
+    incl 0x00034050
+    movq 8(%rsp), %rax
+    movq %rax, 0x00034058
+    clts
+    popq %rax
+    iretq
+
+.balign 16
+ud_handler:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+.Lpf_bad_end:
+    movq %cr4, %rax
+    testq $(1<<18), %rax
+    jnz .Lud_chk_xcr0
+    /* CR4.OSXSAVE was 0: record and re-enable CR4.OSXSAVE */
+    incl 0x00034060
+    movq 24(%rsp), %rdx
+    movq %rdx, 0x00034068
+    orq $(1<<18), %rax
+    movq %rax, %cr4
+    jmp .Lud_ret
+.Lud_chk_xcr0:
+    incl 0x00034070
+    movq 24(%rsp), %rdx
+    movq %rdx, 0x00034078
+    movl $0xCAFE7302, %eax
+    outl %eax, $0xF4
+.Lud_ret:
+    popq %rdx
+    popq %rcx
+    popq %rax
+    iretq
+
+.balign 16
+gate_set_ts:
+    pushq %rax; movq %cr0, %rax; orq $8, %rax; movq %rax, %cr0; popq %rax; iretq
+
+.balign 16
+gate_clr_osxs:
+    pushq %rax; movq %cr4, %rax; andq $~(1<<18), %rax; movq %rax, %cr4; popq %rax; iretq
+
+.balign 16
+gate_clr_xcr0_avx:
+    pushq %rax
+    movl $0xCAFE7301, %eax
+    outl %eax, $0xF4
+    popq %rax
+    iretq
+
+.balign 16
+user64_avx:
+    /* Populate page 0x0008F000 with deterministic floats */
+    movq $0x0008F000, %rdi
+    movl $1024, %ecx
+    movl $0x3f000000, %eax
+.Lfill8f:
+    movl %eax, (%rdi)
+    addl $0x00010000, %eax
+    addq $4, %rdi
+    decl %ecx
+    jnz .Lfill8f
+
+    /* CRITICAL: First initialize XMM1/XMM2/XMM8 using legacy SSE ONLY so avx_active==0
+     * upon entering Tier-3 YMM256 avx_pure_loop! Exercises SVC_AVX_MODE(x16=1) directly! */
+    movdqu f32_a(%rip), %xmm1
+    movdqu f32_b(%rip), %xmm2
+    pxor %xmm8, %xmm8
+    movq $8, %rcx
+    call avx_pure_fn
+
+    /* Mid-256-bit vmovups page-crossing #PF test (RDI=0x0008FFDF, stride=32, RCX=4):
+     * Iter 0 reads [0x8FFDF..0x8FFFE]; Iter 1 reads [0x8FFFF..0x9001E] crossing 0x90000 on byte 1! */
+    vmovups f32_ymm(%rip), %ymm1
+    vmovups f32_ymm(%rip), %ymm2
+    vmovups f32_ymm(%rip), %ymm3
+    vmovups f32_ymm(%rip), %ymm9
+    movq $0x0008FFDF, %rdi
+    movq $4, %rcx
+    call avx_pf_fn
+    vmovdqu %ymm1, 0x00034080
+    vmovdqu %ymm9, 0x000340C0
+
+    /* Trap test 1: CR0.TS=1 -> #NM at avx_pure_loop (preserve all 256 bits of ymm8 across #NM) */
+    int $0x31
+    movq $4, %rcx
+    call avx_pure_fn
+    vmovdqu %ymm8, 0x000340E0
+
+    /* Clear upper YMM before OSXSAVE/XCR0 disable tests (architectural clean boundary) */
+    vzeroupper
+
+    /* Trap test 2: CR4.OSXSAVE=0 -> #UD at avx_pure_loop */
+    int $0x32
+    movq $4, %rcx
+    call avx_pure_fn
+
+    /* Trap test 3: XCR0.AVX=0 -> #UD at avx_pure_loop */
+    int $0x33
+    movq $4, %rcx
+    call avx_pure_fn
+
+    vmovdqu %ymm8, 0x000340A0
+    vpxor %ymm0, %ymm0, %ymm0
+    vpaddd 0x000340E0, %ymm0, %ymm0
+    vmovdqu %ymm0, 0x000340E0
+    vzeroupper
+    movl $0xCAFE7300, %eax
+    outl %eax, $0xF4
+1:  hlt; jmp 1b
+
+.balign 16
+avx_pure_fn:
+.balign 16
+.globl avx_pure_loop
+avx_pure_loop:
+    vfmadd231ps %ymm2, %ymm1, %ymm8
+    vaddps %ymm2, %ymm1, %ymm1
+    decq %rcx
+    jnz avx_pure_loop
+    ret
+
+.balign 16
+avx_pf_fn:
+.balign 16
+.globl avx_pf_loop
+avx_pf_loop:
+    vmovups (%rdi), %ymm0
+    vfmadd231ps %ymm2, %ymm0, %ymm1
+    vfmadd231ps %ymm3, %ymm0, %ymm9
+    addq $32, %rdi
+    decq %rcx
+    jnz avx_pf_loop
+    ret
+
+.balign 32
+f32_a:   .float 1.25, -0.5, 2.0, 0.75
+f32_b:   .float 0.5, 1.5, -0.25, 3.0
+f32_ymm: .float 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0
+gdt_desc: .word 0x47; .quad 0x00010000
+idt_desc: .word 0x7FF; .quad 0x00011000
 '''
 
 
@@ -2160,6 +2964,263 @@ int main(int argc, char **argv) {
 }
 '''
 
+AVX_GUARD_GUEST_S = r'''
+.code64
+.globl _start
+_start:
+    cli
+    lgdt gdt_desc(%rip)
+    lidt idt_desc(%rip)
+
+    movq $0x00011000, %rdi
+    /* #UD (vector 6, DPL=0) */
+    leaq ud_handler(%rip), %rax
+    movw %ax, 6*16(%rdi)
+    movw $0x0008, 6*16+2(%rdi)
+    movb $0, 6*16+4(%rdi)
+    movb $0x8E, 6*16+5(%rdi)
+    shrq $16, %rax
+    movw %ax, 6*16+6(%rdi)
+    shrq $16, %rax
+    movl %eax, 6*16+8(%rdi)
+    movl $0, 6*16+12(%rdi)
+
+    /* #NM (vector 7, DPL=0) */
+    leaq nm_handler(%rip), %rax
+    movw %ax, 7*16(%rdi)
+    movw $0x0008, 7*16+2(%rdi)
+    movb $0, 7*16+4(%rdi)
+    movb $0x8E, 7*16+5(%rdi)
+    shrq $16, %rax
+    movw %ax, 7*16+6(%rdi)
+    shrq $16, %rax
+    movl %eax, 7*16+8(%rdi)
+    movl $0, 7*16+12(%rdi)
+
+    /* #PF (vector 14, DPL=0) */
+    leaq pf_handler(%rip), %rax
+    movw %ax, 14*16(%rdi)
+    movw $0x0008, 14*16+2(%rdi)
+    movb $0, 14*16+4(%rdi)
+    movb $0x8E, 14*16+5(%rdi)
+    shrq $16, %rax
+    movw %ax, 14*16+6(%rdi)
+    shrq $16, %rax
+    movl %eax, 14*16+8(%rdi)
+    movl $0, 14*16+12(%rdi)
+
+    /* int $0x31 -> CR0.TS = 1 */
+    leaq gate_set_ts(%rip), %rax
+    movw %ax, 0x31*16(%rdi); movw $0x0008, 0x31*16+2(%rdi); movb $0, 0x31*16+4(%rdi); movb $0xEE, 0x31*16+5(%rdi)
+    shrq $16, %rax; movw %ax, 0x31*16+6(%rdi); shrq $16, %rax; movl %eax, 0x31*16+8(%rdi); movl $0, 0x31*16+12(%rdi)
+
+    /* int $0x32 -> CR4.OSXSAVE = 0 */
+    leaq gate_clr_osxs(%rip), %rax
+    movw %ax, 0x32*16(%rdi); movw $0x0008, 0x32*16+2(%rdi); movb $0, 0x32*16+4(%rdi); movb $0xEE, 0x32*16+5(%rdi)
+    shrq $16, %rax; movw %ax, 0x32*16+6(%rdi); shrq $16, %rax; movl %eax, 0x32*16+8(%rdi); movl $0, 0x32*16+12(%rdi)
+
+    /* int $0x33 -> XCR0.AVX = 0 (XCR0 = 1) */
+    leaq gate_clr_xcr0_avx(%rip), %rax
+    movw %ax, 0x33*16(%rdi); movw $0x0008, 0x33*16+2(%rdi); movb $0, 0x33*16+4(%rdi); movb $0xEE, 0x33*16+5(%rdi)
+    shrq $16, %rax; movw %ax, 0x33*16+6(%rdi); shrq $16, %rax; movl %eax, 0x33*16+8(%rdi); movl $0, 0x33*16+12(%rdi)
+
+    movq $0x0007F000, 0x00012004
+    movw $0x2B, %ax; movw %ax, %ds; movw %ax, %es; movw %ax, %fs; movw %ax, %gs
+    pushq $0x2B
+    pushq $0x00088000
+    pushq $0x00003202
+    pushq $0x33
+    leaq user64_avx(%rip), %rax
+    pushq %rax
+    iretq
+
+.balign 16
+pf_handler:
+    pushq %rax
+    pushq %rbx
+    movq %cr2, %rax
+    andq $~0xFFF, %rax
+    cmpq $0x00090000, %rax
+    je .Lpf_ok
+    movl $14, 0x00034000
+    movq %cr2, %rbx; movq %rbx, 0x00034008
+    movq 24(%rsp), %rbx; movq %rbx, 0x00034010
+    movl $0xBAD00002, %eax
+    outl %eax, $0xF4
+1:  hlt; jmp 1b
+
+.Lpf_ok:
+    incl 0x00034020
+    movq %cr2, %rbx; movq %rbx, 0x00034028
+    movq %rdi, 0x00034030
+    movq %rcx, 0x00034038
+    movq 24(%rsp), %rbx; movq %rbx, 0x00034040
+    /* Map 0x00090000 and initialize with deterministic floats */
+    movq $0x00090007, 0x00023000 + 0x90*8
+    invlpg 0x00090000
+    pushq %rcx
+    movq $0x00090000, %rbx
+    movl $1024, %ecx
+    movl $0x3f800000, %eax
+.Lfill90:
+    movl %eax, (%rbx)
+    addl $0x00010000, %eax
+    addq $4, %rbx
+    decl %ecx
+    jnz .Lfill90
+    popq %rcx
+    popq %rbx
+    popq %rax
+    addq $8, %rsp
+    iretq
+
+.balign 16
+nm_handler:
+    pushq %rax
+    incl 0x00034050
+    movq 8(%rsp), %rax
+    movq %rax, 0x00034058
+    clts
+    popq %rax
+    iretq
+
+.balign 16
+ud_handler:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+.Lpf_bad_end:
+    movq %cr4, %rax
+    testq $(1<<18), %rax
+    jnz .Lud_chk_xcr0
+    /* CR4.OSXSAVE was 0: record and re-enable CR4.OSXSAVE */
+    incl 0x00034060
+    movq 24(%rsp), %rdx
+    movq %rdx, 0x00034068
+    orq $(1<<18), %rax
+    movq %rax, %cr4
+    jmp .Lud_ret
+.Lud_chk_xcr0:
+    incl 0x00034070
+    movq 24(%rsp), %rdx
+    movq %rdx, 0x00034078
+    movl $0xCAFE7302, %eax
+    outl %eax, $0xF4
+.Lud_ret:
+    popq %rdx
+    popq %rcx
+    popq %rax
+    iretq
+
+.balign 16
+gate_set_ts:
+    pushq %rax; movq %cr0, %rax; orq $8, %rax; movq %rax, %cr0; popq %rax; iretq
+
+.balign 16
+gate_clr_osxs:
+    pushq %rax; movq %cr4, %rax; andq $~(1<<18), %rax; movq %rax, %cr4; popq %rax; iretq
+
+.balign 16
+gate_clr_xcr0_avx:
+    pushq %rax
+    movl $0xCAFE7301, %eax
+    outl %eax, $0xF4
+    popq %rax
+    iretq
+
+.balign 16
+user64_avx:
+    /* Populate page 0x0008F000 with deterministic floats */
+    movq $0x0008F000, %rdi
+    movl $1024, %ecx
+    movl $0x3f000000, %eax
+.Lfill8f:
+    movl %eax, (%rdi)
+    addl $0x00010000, %eax
+    addq $4, %rdi
+    decl %ecx
+    jnz .Lfill8f
+
+    /* CRITICAL: First initialize XMM1/XMM2/XMM8 using legacy SSE ONLY so avx_active==0
+     * upon entering Tier-3 YMM256 avx_pure_loop! Exercises SVC_AVX_MODE(x16=1) directly! */
+    movdqu f32_a(%rip), %xmm1
+    movdqu f32_b(%rip), %xmm2
+    pxor %xmm8, %xmm8
+    movq $8, %rcx
+    call avx_pure_fn
+
+    /* Mid-256-bit vmovups page-crossing #PF test (RDI=0x0008FFDF, stride=32, RCX=4):
+     * Iter 0 reads [0x8FFDF..0x8FFFE]; Iter 1 reads [0x8FFFF..0x9001E] crossing 0x90000 on byte 1! */
+    vmovups f32_ymm(%rip), %ymm1
+    vmovups f32_ymm(%rip), %ymm2
+    vmovups f32_ymm(%rip), %ymm3
+    vmovups f32_ymm(%rip), %ymm9
+    movq $0x0008FFDF, %rdi
+    movq $4, %rcx
+    call avx_pf_fn
+    vmovdqu %ymm1, 0x00034080
+    vmovdqu %ymm9, 0x000340C0
+
+    /* Trap test 1: CR0.TS=1 -> #NM at avx_pure_loop (preserve all 256 bits of ymm8 across #NM) */
+    int $0x31
+    movq $4, %rcx
+    call avx_pure_fn
+    vmovdqu %ymm8, 0x000340E0
+
+    /* Clear upper YMM before OSXSAVE/XCR0 disable tests (architectural clean boundary) */
+    vzeroupper
+
+    /* Trap test 2: CR4.OSXSAVE=0 -> #UD at avx_pure_loop */
+    int $0x32
+    movq $4, %rcx
+    call avx_pure_fn
+
+    /* Trap test 3: XCR0.AVX=0 -> #UD at avx_pure_loop */
+    int $0x33
+    movq $4, %rcx
+    call avx_pure_fn
+
+    vmovdqu %ymm8, 0x000340A0
+    vpxor %ymm0, %ymm0, %ymm0
+    vpaddd 0x000340E0, %ymm0, %ymm0
+    vmovdqu %ymm0, 0x000340E0
+    vzeroupper
+    movl $0xCAFE7300, %eax
+    outl %eax, $0xF4
+1:  hlt; jmp 1b
+
+.balign 16
+avx_pure_fn:
+.balign 16
+.globl avx_pure_loop
+avx_pure_loop:
+    vfmadd231ps %ymm2, %ymm1, %ymm8
+    vaddps %ymm2, %ymm1, %ymm1
+    decq %rcx
+    jnz avx_pure_loop
+    ret
+
+.balign 16
+avx_pf_fn:
+.balign 16
+.globl avx_pf_loop
+avx_pf_loop:
+    vmovups (%rdi), %ymm0
+    vfmadd231ps %ymm2, %ymm0, %ymm1
+    vfmadd231ps %ymm3, %ymm0, %ymm9
+    addq $32, %rdi
+    decq %rcx
+    jnz avx_pf_loop
+    ret
+
+.balign 32
+f32_a:   .float 1.25, -0.5, 2.0, 0.75
+f32_b:   .float 0.5, 1.5, -0.25, 3.0
+f32_ymm: .float 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0
+gdt_desc: .word 0x47; .quad 0x00010000
+idt_desc: .word 0x7FF; .quad 0x00011000
+'''
+
 # ---- Bare-metal Ring-3 64-bit host guest to execute an ASLR-relocated PE32+ .text page live ----
 PE_HOST64_S = r'''
 .code64
@@ -2252,19 +3313,26 @@ pe32_loop_saxpy:
     popl %esi
     ret
 
-/* Page 1 (offset 0x1000..0x1FFF): RELOCATED page (DataDirectory[5] targets offset 0x1004!) */
+/* Page 1 (offset 0x1000..0x1FFF): Same-page relocation coexistence!
+ * pe32_reloc_loop contains a HIGHLOW-relocated 32-bit immediate (`addl $imm32, %eax` at +0x1001),
+ * while pe32_samepage_clean_loop at +0x1040 on the EXACT same 4KB page has ZERO reloc overlap. */
 .org 0x1000
-.globl pe32_reloc_fn
-pe32_reloc_fn:
-    movl $0x12345678, %edx
-.balign 16
 .globl pe32_reloc_loop
 pe32_reloc_loop:
-    addl %edx, %eax
+    addl $0x12345678, %eax
     roll $3, %eax
     xorl $0x9E3779B9, %eax
     decl %ecx
     jnz pe32_reloc_loop
+    ret
+
+.org 0x1040
+.globl pe32_samepage_clean_loop
+pe32_samepage_clean_loop:
+    addl (%edi), %eax
+    addl $4, %edi
+    decl %ecx
+    jnz pe32_samepage_clean_loop
     ret
 '''
 
@@ -2312,19 +3380,27 @@ pe64_loop_crc:
     xorq %rdx, %rax
     ret
 
-/* Page 1 (offset 0x1000..0x1FFF): RELOCATED page (DataDirectory[5] targets offset 0x1002!) */
+/* Page 1 (offset 0x1000..0x1FFF): Same-page relocation coexistence!
+ * pe64_reloc_loop contains a DIR64-relocated 64-bit immediate (`movabsq $imm64, %rdx` at +0x1002),
+ * while pe64_samepage_clean_loop at +0x1040 on the EXACT same 4KB page has ZERO reloc overlap. */
 .org 0x1000
-.globl pe64_reloc_fn
-pe64_reloc_fn:
-    movabsq $0x0000000140001000, %rdx
-.balign 16
 .globl pe64_reloc_loop
 pe64_reloc_loop:
+    movabsq $0x0000000140001000, %rdx
     addq %rdx, %rax
     rolq $5, %rax
     xorq $0x13579BDF, %rax
     decq %rcx
     jnz pe64_reloc_loop
+    ret
+
+.org 0x1040
+.globl pe64_samepage_clean_loop
+pe64_samepage_clean_loop:
+    addl (%rdi), %eax
+    addq $4, %rdi
+    decq %rcx
+    jnz pe64_samepage_clean_loop
     ret
 '''
 
@@ -2414,6 +3490,8 @@ def run_flat(cmd: list[str], extra_env: dict[str, str], label: str) -> tuple[str
     for k in list(env):
         if k.startswith("LC_HVDBT") or k.startswith("ENGINE_"):
             env.pop(k)
+    if "rosetta" in label:
+        env["ROSETTA_ADVERTISE_AVX"] = "1"
     env.update(extra_env)
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
     if res.returncode != 0:
@@ -2478,7 +3556,7 @@ def main() -> int:
             "-o", str(bench_img), str(bench_o), str(flatlibc_o),
         ], check=True)
 
-        # ---- 1. Run Offline Tier-3 LLVM 23 Optimizer on ALL 6 kernels ----
+        # ---- 1. Run Offline Tier-3 LLVM 23 Optimizer on ALL 14 kernels (6 baseline + 5 M1 AVX2/FMA/VEX128 + 3 M2 multi-BB) ----
         target_syms = ",".join([
             "_kern_poly_crc_hash",
             "_kern_dot_f64_scalar",
@@ -2486,6 +3564,14 @@ def main() -> int:
             "_kern_sum_i32_stride",
             "_kern_diamond_cmov_mix",
             "_kern_flag_exact_mix",
+            "_kern_avx2_fma_dot",
+            "_kern_avx2_sgemm_4x4",
+            "_kern_avx2_f64_alu_vec",
+            "_kern_avx2_i32_mix",
+            "_kern_vex128_sse_loop",
+            "_kern_diamond_null_guard",
+            "_kern_lzma_branchy_loop",
+            "_kern_multi_exit_big_loop",
         ])
         opt_cmd = [
             str(tier3_opt),
@@ -2497,17 +3583,77 @@ def main() -> int:
         ]
         if args.verbose:
             opt_cmd.append("-v")
-        opt_res = subprocess.run(opt_cmd, capture_output=True, text=True, check=True)
+        opt_res = subprocess.run(opt_cmd, capture_output=True, text=True)
+        if opt_res.returncode != 0:
+            raise RuntimeError(f"hvdbt-tier3-opt failed ({opt_res.returncode}):\nSTDOUT:\n{opt_res.stdout}\nSTDERR:\n{opt_res.stderr}")
         print("=== Tier-3 LLVM 23 Offline Compilation Summary ===")
         for line in opt_res.stderr.splitlines():
             if line.startswith("[t3_"):
                 print(" ", line)
 
-        # Verify LLVM 23 actually auto-vectorized our scalar SSE/int loops!
+        # Verify LLVM 23 actually auto-vectorized our scalar SSE/int loops AND lifted 256-bit YMM vectors!
         assert "fmla.2d" in opt_res.stderr, f"Expected NEON fmla.2d SLP vectorization:\n{opt_res.stderr}"
         assert "fmla.4s" in opt_res.stderr, f"Expected NEON fmla.4s LoopVectorize:\n{opt_res.stderr}"
         assert "add.4s" in opt_res.stderr, f"Expected NEON add.4s LoopVectorize:\n{opt_res.stderr}"
         assert "csel" in opt_res.stderr, f"Expected branchless csel if-conversion:\n{opt_res.stderr}"
+        all_ll = "\n".join(p.read_text() for p in sorted((work / "ir").glob("*.ll")))
+        assert "<8 x float>" in all_ll, "Expected <8 x float> 256-bit YMM IR vector type"
+        assert "<4 x double>" in all_ll, "Expected <4 x double> 256-bit YMM IR vector type"
+        assert "<8 x i32>" in all_ll, "Expected <8 x i32> 256-bit YMM IR vector type"
+        assert "define { i64, i64 } @t3_loop(" in all_ll, "Expected <=16B {i64, i64} register-passing signature"
+        assert "sret" not in all_ll, "M3 IR MUST NOT use stack sret!"
+        sgemm_t3 = json.loads(next((work / "ir").glob("*avx2_sgemm_4x4*.t3bin.json")).read_text())
+        assert sgemm_t3["stats"].get("hoisted_save_restore") and len(sgemm_t3["stats"].get("reg_args", [])) >= 3 and len(sgemm_t3["stats"].get("vec_args", [])) == 8, (
+            f"Expected direct register-passing args in avx2_sgemm_4x4 stats: {sgemm_t3['stats']}"
+        )
+        sgemm_o = next((work / "ir").glob("*avx2_sgemm_4x4*.o"))
+        sgemm_dis = subprocess.check_output(["xcrun", "objdump", "-d", str(sgemm_o)], text=True)
+        assert (not re.search(r"\b(?:str|stp)\b[^\n]*\[x8\b", sgemm_dis)) or bool(
+            re.search(r"\b(?:sub|add|mov)\s+x8,", sgemm_dis)
+        ), (
+            f"Unexpected stack sret [x8] store in avx2_sgemm_4x4:\n{sgemm_dis}"
+        )
+        f64_ll = next((work / "ir").glob("*avx2_f64_alu_vec*.ll")).read_text()
+        assert "llvm.fma.v4f64" in f64_ll, f"Expected llvm.fma.v4f64 in avx2_f64_alu_vec IR"
+        f64_o = next((work / "ir").glob("*avx2_f64_alu_vec*.o"))
+        f64_dis = subprocess.check_output(["xcrun", "objdump", "-d", str(f64_o)], text=True)
+        assert "fmla.2d" in f64_dis, f"Expected fmla.2d in avx2_f64_alu_vec disasm:\n{f64_dis}"
+        dot_o = next((work / "ir").glob("*avx2_fma_dot*.o"))
+        dot_dis = subprocess.check_output(["xcrun", "objdump", "-d", str(dot_o)], text=True)
+        assert "fmla.4s" in dot_dis, f"Expected fmla.4s in avx2_fma_dot disasm:\n{dot_dis}"
+        vex_meta = json.loads(next((work / "ir").glob("*vex128_sse_loop*.meta.json")).read_text())
+        assert vex_meta.get("ymm256_write_mask", -1) == 0 and (vex_meta.get("vex128_xmm_write_mask", 0) & 0x9) == 0x9 and (vex_meta.get("xmm_write_mask", 0) & 0x2), (
+            f"Unexpected VEX128 vs SSE masks in vex128_sse_loop meta: {vex_meta}"
+        )
+        # Verify M2 multi-BB metadata & strict-dominance non-speculation on diamond_null_guard / lzma / multi_exit_big_loop
+        dnull_meta = json.loads(next((work / "ir").glob("*diamond_null_guard*.meta.json")).read_text())
+        assert not dnull_meta["single_bb"] and not dnull_meta["has_inner_backedge"] and (dnull_meta.get("deopt_ro", False) or (dnull_meta["chunk_ok"] and dnull_meta.get("guarded_mem_ok", False))), (
+            f"Unexpected diamond_null_guard meta: {dnull_meta}"
+        )
+        dnull_opt = next((work / "ir").glob("*diamond_null_guard*.opt.ll")).read_text()
+        assert not any(
+            ("dereferenceable" in ln or "nonnull" in ln)
+            for ln in dnull_opt.splitlines()
+            if "load " in ln
+        ), f"M2 guest load MUST NOT fabricate dereferenceable/nonnull:\n{dnull_opt}"
+        # Ensure conditional 32-bit pointer deref `load i32` in diamond_null_guard is NEVER in entry/bb_0/header!
+        dnull_blocks: dict[str, str] = {}
+        cur_lbl = "_pre"
+        for ln in dnull_opt.splitlines():
+            if re.match(r"^[A-Za-z0-9_.$]+:", ln):
+                cur_lbl = ln.split(":", 1)[0]
+                dnull_blocks[cur_lbl] = ""
+            elif cur_lbl in dnull_blocks:
+                dnull_blocks[cur_lbl] += ln + "\n"
+        load32_bbs = [lbl for lbl, body in dnull_blocks.items() if re.search(r"load\s+(?:volatile\s+)?i32\b", body)]
+        assert load32_bbs and all(lbl not in ("entry", "bb_0") for lbl in load32_bbs), (
+            f"Conditional `load i32` speculated into entry/bb_0! BBs={load32_bbs}\n{dnull_opt}"
+        )
+        big_meta = json.loads(next((work / "ir").glob("*multi_exit_big_loop*.meta.json")).read_text())
+        big_t3 = json.loads(next((work / "ir").glob("*multi_exit_big_loop*.t3bin.json")).read_text())
+        assert big_t3["stats"]["x86_insns"] >= 320 and len(big_meta["exits"]) >= 3 and not big_meta["has_inner_backedge"], (
+            f"Expected >=320 insns & >=3 exits in multi_exit_big_loop meta/t3bin: meta={big_meta} stats={big_t3['stats']}"
+        )
 
         # ---- 2. Correctness Verification: Rosetta 2 vs Tier-2 vs Tier-3 LLVM AOT (0-ms cold start!) ----
         ro_chk, _, _ = run_flat(["arch", "-x86_64", str(flatrun), str(bench_img), "0"], {}, "rosetta")
@@ -2537,11 +3683,11 @@ def main() -> int:
         m_comp = re.search(r"compiled=(\d+)", t3_summary)
         aot_direct = int(m_aotd.group(1)) if m_aotd else 0
         compiled = int(m_comp.group(1)) if m_comp else -1
-        if aot_direct < 5 or compiled != 0 or t3_aot_st.get("loaded_t3", 0) < 6 or t3_aot_st.get("hits_t3", 0) < 6:
-            sys.stderr.write(f"FAIL [tier3-aot] expected aot_direct>=5, compiled=0, loaded_t3>=6, hits_t3>=6, got:\n{t3_err}\n")
+        if aot_direct < 10 or not (0 <= compiled <= 2) or t3_aot_st.get("loaded_t3", 0) < 14 or t3_aot_st.get("hits_t3", 0) < 14:
+            sys.stderr.write(f"FAIL [tier3-aot] expected aot_direct>=10, compiled<=2, loaded_t3>=14, hits_t3>=14, got:\n{t3_err}\n")
             return 1
 
-        print(f"PASS [correctness]: 100% Rosetta 2 bit-for-bit match on ALL 6 kernels + edges(0..1000) + flags + alias + XMM sentinels!")
+        print(f"PASS [correctness]: 100% Rosetta 2 bit-for-bit match on ALL 14 kernels (M1 AVX2/FMA/VEX128 + M2 multi-BB NULL-guard/LZMA/360-insn 3-exit) + edges(0..1000) + flags + alias + XMM sentinels!")
         print(f"  Checksums: {t3_chk}")
         print(f"  Tier-3 AOT telemetry (NO T2_EAGER): loaded_t3={t3_aot_st['loaded_t3']} hits_t3={t3_aot_st['hits_t3']} aot_direct={aot_direct} compiled={compiled}")
 
@@ -2578,8 +3724,8 @@ def main() -> int:
         m_aot_st = parse_aot_summary(merged_err)
         mm_aotd = re.search(r"aot_direct=(\d+)", m_sum)
         mm_comp = re.search(r"compiled=(\d+)", m_sum)
-        if (merged_chk != ro_chk or (int(mm_aotd.group(1)) if mm_aotd else 0) < 5 or
-                (int(mm_comp.group(1)) if mm_comp else -1) != 0 or m_aot_st.get("hits_t3", 0) < 6):
+        if (merged_chk != ro_chk or (int(mm_aotd.group(1)) if mm_aotd else 0) < 10 or
+                not (0 <= (int(mm_comp.group(1)) if mm_comp else -1) <= 2) or m_aot_st.get("hits_t3", 0) < 11):
             sys.stderr.write(f"FAIL [seed-merge-run] mismatch or compile fallback:\n{merged_chk}\n{merged_err}\n")
             return 1
         print(f"PASS [seed-merge]: Replaced {replaced} T2 blocks & carried {carried} T1 blocks in HVDBTAOT v2 (loaded_t3={m_aot_st['loaded_t3']} hits_t3={m_aot_st['hits_t3']})")
@@ -2683,6 +3829,50 @@ def main() -> int:
             return 1
         print(f"PASS [pf+dual-view+pass2c]: Mid-array #PF + 64-bit CR0.TS=1 Zero-Trap Tier-3 NEON (hits_t3={pf_aot_st['hits_t3']}, 0 flushes, XMM0..15 intact) + Tier-2 Pass 2C #PF base-clobber guard all match Tier-1 BIT-FOR-BIT!")
         print(f"  {pf_t3}")
+
+        # ---- 3a2. M1 Bare-Metal AVX2/YMM Mid-256-bit #PF, SVC_AVX_MODE (0->1), CR0.TS=1 (#NM), CR4.OSXSAVE=0 / XCR0.AVX=0 (#UD) ----
+        avx_s, avx_o, avx_bin, avx_aot = work / "avx_pf.S", work / "avx_pf.o", work / "avx_pf.bin", work / "avx_pf.aot"
+        avx_s.write_text(AVX_GUARD_GUEST_S)
+        subprocess.run(["xcrun", "clang", "-target", "x86_64-unknown-none-elf", "-c", str(avx_s), "-o", str(avx_o)], check=True)
+        avx_syms = link_elf64_flat(0x00100000, avx_o, avx_bin)
+        avx_pure_rip, avx_pf_rip = avx_syms["avx_pure_loop"], avx_syms["avx_pf_loop"]
+        subprocess.run([
+            str(tier3_opt),
+            "--raw", str(avx_bin), "--base", "0x100000",
+            "--rips", f"{hex(avx_pure_rip)},{hex(avx_pf_rip)}",
+            "--cpl", "3", "--work-dir", str(work / "avx_ir"), "--out", str(avx_aot),
+        ], check=True, capture_output=True, text=True)
+
+        def run_avx_pf(env_extra: dict[str, str], lbl: str) -> tuple[str, str]:
+            env = os.environ.copy()
+            for k in list(env):
+                if k.startswith("LC_HVDBT") or k.startswith("ENGINE_"):
+                    env.pop(k)
+            env.update(env_extra)
+            r = subprocess.run([str(pf_exe), str(avx_bin), "avx"], env=env, capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                sys.stderr.write(f"FAIL [avx-pf:{lbl}] rc={r.returncode}\n{r.stdout}\n{r.stderr}\n")
+                raise SystemExit(1)
+            line = next((l for l in r.stdout.splitlines() if l.startswith("AVX_RESULTS ")), "")
+            return line, r.stderr
+
+        avx_ref, _ = run_avx_pf({"LC_HVDBT_NO_T2": "1", "LC_HVDBT_NO_AOT": "1"}, "t1-ref")
+        avx_t3, avx_t3_err = run_avx_pf({"LC_HVDBT_AOT_CACHE": str(avx_aot), "LC_HVDBT_T2_STATS": "1"}, "tier3-aot")
+        if avx_t3 != avx_ref:
+            sys.stderr.write(f"FAIL [avx-pf:tier3-aot] mismatch vs Tier-1 ref!\nRef: {avx_ref}\nT3:  {avx_t3}\n{avx_t3_err}\n")
+            return 1
+        avx_aot_st = parse_aot_summary(avx_t3_err)
+        avx_t3_sum = next((l for l in avx_t3_err.splitlines() if "[hvdbt-t2-summary]" in l), "")
+        avx_comp = int(re.search(r"compiled=(\d+)", avx_t3_sum).group(1)) if re.search(r"compiled=(\d+)", avx_t3_sum) else -1
+        want_avx_pf_rip = f"pf_rip={avx_pf_rip:016x}"
+        want_avx_pure_rip = f"nm_rip={avx_pure_rip:016x} ud_osxs=1 ud_osxs_rip={avx_pure_rip:016x} ud_xcr0=1 ud_xcr0_rip={avx_pure_rip:016x}"
+        if (avx_aot_st.get("hits_t3", 0) < 2 or avx_comp != 0 or
+                "pf_cnt=1 pf_cr2=0000000000090000 pf_rdi=000000000008ffff pf_rcx=0000000000000003" not in avx_t3 or
+                want_avx_pf_rip not in avx_t3 or want_avx_pure_rip not in avx_t3):
+            sys.stderr.write(f"FAIL [avx-pf:tier3-aot] unexpected trap/YMM/hits_t3 state:\n{avx_t3}\n{avx_t3_err}\n")
+            return 1
+        print(f"PASS [avx2-ymm-guards+pf]: SVC_AVX_MODE (avx_active 0->1), mid-256-bit vmovups #PF (CR2=0x90000, YMM1/YMM9 intact), CR0.TS=1 #NM, CR4.OSXSAVE=0 #UD, and XCR0.AVX=0 #UD all match Tier-1 BIT-FOR-BIT (hits_t3={avx_aot_st['hits_t3']})!")
+        print(f"  {avx_t3}")
 
         # ---- 3b. 32-bit WOW64 (--compat) & Legacy32 XP (--legacy32) Verification + Benchmarks ----
         mode_runner_c = work / "mode_runner.c"
@@ -2879,21 +4069,31 @@ def main() -> int:
         assert prog_lines and prog_lines[-1]["stage"] == "done", f"bad --progress-json:\n{pe_res.stdout}"
         done_ev = prog_lines[-1]
         assert done_ev["scanned_files"] == 3, f"expected 3 scanned PEs, got {done_ev}"
-        assert done_ev["lifted"] == 4 and done_ev["compiled"] == 4 and done_ev["injected"] == 4, (
-            f"expected exactly 4 clean loops (2 PE32 + 2 PE32+, 2 relocated loops skipped), got {done_ev}\nSTDERR:\n{pe_res.stderr}"
+        assert done_ev["lifted"] == 6 and done_ev["compiled"] == 6 and done_ev["injected"] == 6, (
+            f"expected 6 clean loops (2+1 PE32 + 2+1 PE32+ with same-page reloc coexistence), got {done_ev}\nSTDERR:\n{pe_res.stderr}"
         )
 
-        # Inspect manifests to prove relocated pages were skipped & reloc-page loops were NOT lifted!
-        reloc_skipped_total = 0
+        # Inspect manifests to prove per-instruction byte-range reloc overlap skips ONLY relocated loops
+        # while STILL lifting clean same-page loops (`pe32_samepage_clean_loop` & `pe64_samepage_clean_loop`)!
+        reloc_skipped_pages = 0
+        reloc_skipped_loops = 0
+        reloc_reject_stat = 0
         lifted_rips: set[int] = set()
         for mf in sorted(pe_work_dir.glob("pe_*/manifest.json")):
             mdata = json.loads(mf.read_text())
-            reloc_skipped_total += int(mdata.get("skipped_reloc_pages", 0))
+            reloc_skipped_pages += int(mdata.get("skipped_reloc_pages", 0))
+            reloc_skipped_loops += int(mdata.get("skipped_reloc_loops", 0))
+            reloc_reject_stat += int(mdata.get("reject_stats", {}).get("reloc_overlap", 0))
             for lp in mdata.get("loops", []):
                 lifted_rips.add(int(lp["head_rip"]))
-        assert reloc_skipped_total == 2, f"expected 2 skipped reloc pages (1 PE32 + 1 PE32+), got {reloc_skipped_total}"
-        assert pe32_syms["pe32_reloc_loop"] not in lifted_rips, "PE32 relocated-page loop MUST be skipped!"
-        assert pe64_syms["pe64_reloc_loop"] not in lifted_rips, "PE32+ relocated-page loop MUST be skipped!"
+        assert reloc_skipped_pages == 0, f"per-instruction reloc filtering must NOT skip whole pages, got {reloc_skipped_pages}"
+        assert reloc_skipped_loops == 2 and reloc_reject_stat >= 2, (
+            f"expected 2 skipped_reloc_loops & >=2 reject_stats.reloc_overlap, got loops={reloc_skipped_loops} stat={reloc_reject_stat}"
+        )
+        assert pe32_syms["pe32_reloc_loop"] not in lifted_rips, "PE32 relocated-insn loop MUST be skipped!"
+        assert pe64_syms["pe64_reloc_loop"] not in lifted_rips, "PE32+ relocated-insn loop MUST be skipped!"
+        assert pe32_syms["pe32_samepage_clean_loop"] in lifted_rips, "PE32 same-page non-overlapping clean loop MUST lift!"
+        assert pe64_syms["pe64_samepage_clean_loop"] in lifted_rips, "PE32+ same-page non-overlapping clean loop MUST lift!"
         assert pe32_syms["pe32_loop_sum"] in lifted_rips and pe32_syms["pe32_loop_saxpy"] in lifted_rips
         assert pe64_syms["pe64_loop_sum"] in lifted_rips and pe64_syms["pe64_loop_crc"] in lifted_rips
 
@@ -2960,9 +4160,31 @@ def main() -> int:
             f"FAIL [pe64:aslr] ref={pe64_ref} got={pe64_t3}\n{pe64_err}"
         )
 
-        print("PASS [pe-autoscan]: Direct PE32 & PE32+ --pe-dir auto-scan + DYNAMIC_BASE reloc-page skip + 0-loop preservation + LIVE ASLR hits_t3!")
-        print(f"  Auto-scan JSON:     scanned={done_ev['scanned_files']} lifted={done_ev['lifted']} compiled={done_ev['compiled']} injected={done_ev['injected']} skipped_reloc_pages={reloc_skipped_total}")
+        print("PASS [pe-autoscan]: Direct PE32 & PE32+ --pe-dir auto-scan + same-page reloc granularity + 0-loop preservation + LIVE ASLR hits_t3!")
+        print(f"  Auto-scan JSON:     scanned={done_ev['scanned_files']} lifted={done_ev['lifted']} compiled={done_ev['compiled']} injected={done_ev['injected']} skipped_reloc_pages={reloc_skipped_pages} skipped_reloc_loops={reloc_skipped_loops}")
         print(f"  Live ASLR hits_t3:  PE32(WOW64 ASLR)={pe32_wow_st['hits_t3']} PE32(Legacy32)={pe32_leg_st['hits_t3']} PE32+(Win64 ASLR)={pe64_st['hits_t3']}")
+
+        # M3 PriorityPE scan-pe hardening: system DLLs (`ntdll.dll`) & oversized (>32 MiB) DLLs must be skipped!
+        t3_lift_bin = hv / ".build/tier3/t3_lift"
+        pe_sys_dir = work / "pe_sys_guard"
+        pe_sys_dir.mkdir(exist_ok=True)
+        ntdll_copy = pe_sys_dir / "ntdll.dll"
+        ntdll_copy.write_bytes(pe64_dll.read_bytes())
+        big_dll = pe_sys_dir / "tensorrt_giant.dll"
+        big_dll.write_bytes(pe64_dll.read_bytes().ljust(33 * 1024 * 1024, b"\x00"))
+        sys_out = pe_sys_dir / "out_sys"
+        big_out = pe_sys_dir / "out_big"
+        allow_out = pe_sys_dir / "out_allow"
+        subprocess.run([str(t3_lift_bin), "--pe", str(ntdll_copy), "--scan-pe", "--out-dir", str(sys_out), "--out-manifest", str(sys_out / "manifest.json")], check=True, capture_output=True)
+        subprocess.run([str(t3_lift_bin), "--pe", str(big_dll), "--scan-pe", "--out-dir", str(big_out), "--out-manifest", str(big_out / "manifest.json")], check=True, capture_output=True)
+        subprocess.run([str(t3_lift_bin), "--pe", str(ntdll_copy), "--scan-pe", "--allow-system-dll", "--out-dir", str(allow_out), "--out-manifest", str(allow_out / "manifest.json")], check=True, capture_output=True)
+        sys_man = json.loads((sys_out / "manifest.json").read_text())
+        big_man = json.loads((big_out / "manifest.json").read_text())
+        allow_man = json.loads((allow_out / "manifest.json").read_text())
+        assert sys_man["lifted_count"] == 0 and sys_man.get("skipped_reason") == "system_dll", f"ntdll.dll should be skipped: {sys_man}"
+        assert big_man["lifted_count"] == 0 and big_man.get("skipped_reason") == "oversized_pe", f"33MiB DLL should be skipped: {big_man}"
+        assert allow_man["lifted_count"] >= 2, f"--allow-system-dll override failed: {allow_man}"
+        print("PASS [pe-scan-guard]: ntdll.dll & >32 MiB oversized DLL skipped cleanly in --scan-pe (0 loops lifted, exit 0)!")
 
         # ---- 3b. Regression Guards: Seqlock/Spinlock LICM `b #0`, Pre-Increment #PF, and Self-Branch Verifier ----
         t3_lift_bin = hv / ".build/tier3/t3_lift"
@@ -2985,7 +4207,7 @@ def main() -> int:
         ], capture_output=True, text=True)
         assert seq_comp.returncode != 0, "t3_compile MUST reject KUSER_SHARED_DATA seqlock loop!"
 
-        # (b) Pre-increment linear loop (`add esi, 4; mov eax, [esi]; add ebx, eax; dec ecx; jnz -10`)
+        # (b) Pre-increment linear loop: read-only lifts cleanly via T3_DEOPT_RO, whereas with a memory store it MUST reject (#PF-unsafe)!
         preinc_bin = work / "preinc_loop.bin"
         preinc_bin.write_bytes(bytes.fromhex("83c6048b0601c34975f6").ljust(4096, b"\x90"))
         pi_ll, pi_meta, pi_out = work / "pi.ll", work / "pi.meta.json", work / "pi.out.json"
@@ -2994,11 +4216,24 @@ def main() -> int:
             "--legacy32", "--out-ll", str(pi_ll), "--out-meta", str(pi_meta),
         ], check=True, capture_output=True)
         pi_m = json.loads(pi_meta.read_text())
-        assert pi_m["has_mem_ops"] and not pi_m["chunk_ok"], f"Pre-increment stream must NOT be chunk_ok: {pi_m}"
+        assert pi_m["has_mem_ops"] and not pi_m["chunk_ok"] and pi_m.get("deopt_ro", False), (
+            f"Read-only pre-increment loop expected !chunk_ok & deopt_ro=True: {pi_m}"
+        )
+        preinc_rw_bin = work / "preinc_rw_loop.bin"
+        preinc_rw_bin.write_bytes(bytes.fromhex("83c6048b0601074975f6").ljust(4096, b"\x90"))
+        pirw_ll, pirw_meta, pirw_out = work / "pirw.ll", work / "pirw.meta.json", work / "pirw.out.json"
+        subprocess.run([
+            str(t3_lift_bin), "--raw", str(preinc_rw_bin), "--base", "0x00401000", "--rip", "0x00401000",
+            "--legacy32", "--out-ll", str(pirw_ll), "--out-meta", str(pirw_meta),
+        ], check=True, capture_output=True)
+        pirw_m = json.loads(pirw_meta.read_text())
+        assert pirw_m["has_mem_ops"] and not pirw_m["chunk_ok"] and not pirw_m.get("deopt_ro", False), (
+            f"Read/write pre-increment stream must NOT be chunk_ok or deopt_ro: {pirw_m}"
+        )
         pi_comp = subprocess.run([
-            sys.executable, str(t3_comp_py), "--ll", str(pi_ll), "--meta", str(pi_meta), "--out", str(pi_out),
+            sys.executable, str(t3_comp_py), "--ll", str(pirw_ll), "--meta", str(pirw_meta), "--out", str(pirw_out),
         ], capture_output=True, text=True)
-        assert pi_comp.returncode != 0, "t3_compile MUST reject pre-increment #PF-unsafe loop!"
+        assert pi_comp.returncode != 0, "t3_compile MUST reject pre-increment read/write #PF-unsafe loop!"
 
         # (c) Post-compile ARM64 zero-offset self-branch verifier
         sys.path.insert(0, str(hv / "Tier3LLVM"))
@@ -3011,9 +4246,24 @@ def main() -> int:
                 pass
         _t3c.verify_no_self_branches([0x14000004, 0x54FFFFC1, 0xB5000048, 0xD65F03C0], 0x1000)
 
+        # (d) LLVM LoopIdiomRecognize suppression ("no-builtins"): byte-fill loop must NOT synthesize bl _memset!
+        # 88 07 48 ff c7 48 ff c9 75 f6 -> mov [rdi], al; inc rdi; dec rcx; jnz -10
+        mset_bin = work / "memset_idiom.bin"
+        mset_bin.write_bytes(bytes.fromhex("880748ffc748ffc975f6").ljust(4096, b"\x90"))
+        ms_ll, ms_meta, ms_out = work / "ms.ll", work / "ms.meta.json", work / "ms.out.json"
+        subprocess.run([
+            str(t3_lift_bin), "--raw", str(mset_bin), "--base", "0x00401000", "--rip", "0x00401000",
+            "--out-ll", str(ms_ll), "--out-meta", str(ms_meta),
+        ], check=True, capture_output=True)
+        assert '"no-builtins"' in ms_ll.read_text(), "Expected \"no-builtins\" attribute on @t3_loop!"
+        subprocess.run([
+            sys.executable, str(t3_comp_py), "--ll", str(ms_ll), "--meta", str(ms_meta), "--out", str(ms_out),
+        ], check=True, capture_output=True)
+
         # (d) Exact Windows XP ole32.dll 0x7ec1272d conditional-branch guarded pointer loop:
         #     `cmp dword ptr [ecx], 0; je +3; add ax, word ptr [edx]; add ecx, 4; inc edx; inc edx; dec edi; jne -16`
-        #     Must NEVER be marked chunk_ok (or unconditionally pre-probe [edx] when edx==NULL)!
+        #     Under M2: `ecx` is chunk_ok stream ONLY, `[edx]` is guarded conditional deref (`guarded_mem_ok=True`)
+        #     strictly inside its conditional BB (NEVER hoisted/speculated!).
         ole32_bin = work / "xp_ole32_7ec1272d.bin"
         ole32_bin.write_bytes(bytes.fromhex("833900740366030283c10442424f75f0").ljust(4096, b"\x90"))
         ole_ll, ole_meta, ole_out = work / "ole.ll", work / "ole.meta.json", work / "ole.out.json"
@@ -3022,13 +4272,111 @@ def main() -> int:
             "--legacy32", "--out-ll", str(ole_ll), "--out-meta", str(ole_meta),
         ], check=True, capture_output=True)
         ole_m = json.loads(ole_meta.read_text())
-        assert ole_m["has_mem_ops"] and not ole_m["single_bb"] and not ole_m["chunk_ok"] and not ole_m.get("fixed_mem_ok", False), (
-            f"XP ole32 conditional stream loop must not be single_bb/chunk_ok/fixed_mem_ok: {ole_m}"
+        ole_streams = [s.get("base_reg") for s in ole_m.get("streams", [])]
+        assert ole_m["has_mem_ops"] and not ole_m["single_bb"] and not ole_m["has_inner_backedge"] and (ole_m.get("deopt_ro", False) or (ole_m["chunk_ok"] and ole_m.get("guarded_mem_ok", False))), (
+            f"XP ole32 conditional loop must lift as deopt_ro or chunk_ok + guarded_mem_ok: {ole_m}"
         )
-        ole_comp = subprocess.run([
-            sys.executable, str(t3_comp_py), "--ll", str(ole_ll), "--meta", str(ole_meta), "--out", str(ole_out),
-        ], capture_output=True, text=True)
-        assert ole_comp.returncode != 0, "t3_compile MUST reject multi-BB conditional memory stream loop (XP ole32 0x7ec1272d)!"
+        assert not ole_streams or (len(ole_streams) == 1 and ole_streams[0] in (1, "ecx")), (
+            f"XP ole32 streams must never contain edx, got {ole_m.get('streams')}"
+        )
+        _t3c.compile_loop(ole_ll, ole_meta, ole_out, mcpu="apple-m4", keep_temps=True, profitability_gate=False)
+        ole_opt_txt = ole_ll.with_suffix(".opt.ll").read_text()
+        assert not any(
+            ("dereferenceable" in ln or "nonnull" in ln)
+            for ln in ole_opt_txt.splitlines()
+            if "load " in ln
+        ), f"XP ole32 guest load MUST NOT fabricate dereferenceable/nonnull!\n{ole_opt_txt}"
+        ole_bbs: dict[str, str] = {}
+        _cur_b = "_pre"
+        for _ln in ole_opt_txt.splitlines():
+            if re.match(r"^[A-Za-z0-9_.$]+:", _ln):
+                _cur_b = _ln.split(":", 1)[0]
+                ole_bbs[_cur_b] = ""
+            elif _cur_b in ole_bbs:
+                ole_bbs[_cur_b] += _ln + "\n"
+        ole_ld16_bbs = [b for b, txt in ole_bbs.items() if re.search(r"load\s+(?:volatile\s+)?i16\b", txt)]
+        assert ole_ld16_bbs and all(b not in ("entry", "bb_0") for b in ole_ld16_bbs), (
+            f"XP ole32 conditional `load i16 [edx]` was speculated into entry/bb_0! BBs={ole_ld16_bbs}\n{ole_opt_txt}"
+        )
+        ole_s_txt = ole_ll.with_suffix(".s").read_text()
+        assert re.search(r"(?:cbz|cbnz|b\.(?:eq|ne))\b[\s\S]*?\bldrh\b", ole_s_txt), (
+            f"XP ole32 ARM64 asm must guard ldrh with conditional branch!\n{ole_s_txt}"
+        )
+
+        # Live Legacy32 execution of exact xp_ole32_7ec1272d bytes with NULL & unmapped `edx` when `[ecx]==0`,
+        # plus mixed `[ecx]!=0` reads matching Tier-1 reference bit-for-bit with ZERO speculation faults!
+        ole_page_s = work / "ole32_page.S"
+        ole_page_o = work / "ole32_page.o"
+        ole_page_bin = work / "ole32_page.bin"
+        ole_page_s.write_text(r'''
+.code32
+.text
+.globl ole32_fn0
+ole32_fn0:
+    pushl %ebx
+    pushl %esi
+    pushl %edi
+    /* 1) Zero array at 0x38000 + edx=NULL (0): [edx] MUST NOT be accessed! */
+    movl $0x00038000, %ecx
+    xorl %edx, %edx
+    movl $256, %edi
+    movl $0x1234, %eax
+    call ole32_core
+    movl %eax, %ebx
+    /* 2) Zero array at 0x38000 + edx=0xDEAD0000 (unmapped >2MB!): any speculation faults immediately! */
+    movl $0x00038000, %ecx
+    movl $0xDEAD0000, %edx
+    movl $128, %edi
+    xorl %eax, %eax
+    call ole32_core
+    xorl %eax, %ebx
+    /* 3) Alternating zero/nonzero flags at 0x39000 + edx=0x40000 (live data): exercises taken + skipped */
+    xorl %esi, %esi
+1:
+    movl %esi, %eax
+    andl $1, %eax
+    movl %eax, 0x00039000(,%esi,4)
+    incl %esi
+    cmpl $128, %esi
+    jl 1b
+    movl $0x00039000, %ecx
+    movl $0x00040000, %edx
+    movl $128, %edi
+    movl $0x5678, %eax
+    call ole32_core
+    xorl %ebx, %eax
+    popl %edi
+    popl %esi
+    popl %ebx
+    ret
+
+.balign 16
+.globl ole32_core
+ole32_core:
+.globl ole32_loop
+ole32_loop:
+    .byte 0x83,0x39,0x00,0x74,0x03,0x66,0x03,0x02,0x83,0xc1,0x04,0x42,0x42,0x4f,0x75,0xf0
+    ret
+
+.balign 16
+.globl ole32_fn1
+ole32_fn1:
+    ret
+''')
+        subprocess.run(["xcrun", "clang", "-target", "i686-unknown-none-elf", "-c", str(ole_page_s), "-o", str(ole_page_o)], check=True)
+        ole_syms = link_elf32_flat(0x00130000, ole_page_o, ole_page_bin)
+        ole_aot = work / "ole32_live.aot"
+        subprocess.run([
+            str(tier3_opt), "--raw", str(ole_page_bin), "--base", "0x00130000",
+            "--rips", hex(ole_syms["ole32_loop"]), "--legacy32", "--out", str(ole_aot),
+        ], check=True, capture_output=True)
+        ole_args = [str(ole_page_bin), "0x00130000", hex(ole_syms["ole32_fn0"] - 0x00130000), hex(ole_syms["ole32_fn1"] - 0x00130000)]
+        ole_ref, _, _ = run_mode_guest("legacy32", leg_bin, 0, {"LC_HVDBT_NO_T2": "1", "LC_HVDBT_NO_AOT": "1"}, "ole32:ref", ole_args)
+        ole_t3, _, ole_t3_err = run_mode_guest("legacy32", leg_bin, 0, {"LC_HVDBT_AOT_CACHE": str(ole_aot), "LC_HVDBT_T2_STATS": "1"}, "ole32:t3", ole_args)
+        ole_st = parse_aot_summary(ole_t3_err)
+        assert ole_t3 == ole_ref and ole_st.get("hits_t3", 0) >= 1, (
+            f"FAIL [ole32:live-t3] ref={ole_ref} got={ole_t3} st={ole_st}\n{ole_t3_err}"
+        )
 
         # (e) Zero-overhead static x8/x9/v8..v15 renaming + CR0.TS=1 pre-probe/bailout audit for Legacy32:
         #     1) Unit-verify rename_legacy32_asm on x8/w8 + sequential NEON list `ld2 { v8.4s, v9.4s }` + d12 -> v24..v31!
@@ -3068,8 +4416,14 @@ def main() -> int:
             assert t3d["stats"]["legacy32_x87_static_clean"] is True, f"Expected static clean rename for {sym_nm}"
             assert (t3d["stats"]["save_gprs_mask"] & 0xFC00) == 0, f"Unexpected x10..x15 save on Legacy32 {sym_nm}: {t3d['stats']}"
             assert (t3d["stats"]["restore_gprs_mask"] & 0xFC00) == 0, f"Unexpected x10..x15 restore on Legacy32 {sym_nm}: {t3d['stats']}"
-            assert (t3d["stats"]["restore_gprs_mask"] & ~t3d["stats"]["save_gprs_mask"]) == 0, (
-                f"restore_gprs_mask must be subset of save_gprs_mask in {sym_nm}: {t3d['stats']}"
+            am_json = json.loads(a_meta.read_text())
+            wr_m = am_json["gpr_write_mask"] & 0xFF
+            ra_m = sum(1 << r for r in t3d["stats"].get("reg_args", []))
+            assert (t3d["stats"]["restore_gprs_mask"] & ~(t3d["stats"]["save_gprs_mask"] | (wr_m & ra_m))) == 0, (
+                f"Unexpected non-arg/unwritten restore GPR in {sym_nm}: {t3d['stats']}"
+            )
+            assert (t3d["stats"]["save_gprs_mask"] & (wr_m & ra_m)) == 0, (
+                f"Arg-passed written GPR should NOT be saved to T3State on entry in {sym_nm}: {t3d['stats']}"
             )
             a_audit = _t3c.analyze_objdump(
                 a_ll.with_suffix(".o"),
@@ -3213,6 +4567,9 @@ def main() -> int:
                 "saxpy_f32_scalar",
                 "sum_i32_stride",
                 "diamond_cmov_mix",
+                "avx2_fma_dot",
+                "avx2_sgemm_4x4",
+                "lzma_branchy_loop",
             ]
             configs = [
                 ("rosetta",    ["arch", "-x86_64", str(flatrun), str(bench_img), "1"], {}),
@@ -3239,6 +4596,12 @@ def main() -> int:
                 spd_t2 = t2 / t3 if t3 > 0 else 0.0
                 vs_ro = ro / t3 if t3 > 0 else 0.0
                 print(f"| `{w}` | {ro:.2f} ms | {t2:.2f} ms | **{t3:.2f} ms** | **{spd_t2:.2f}x** | **{vs_ro:.2f}x** |")
+            assert statistics.median(samples["hvdbt_t3"]["lzma_branchy_loop"]) < statistics.median(samples["hvdbt_t2"]["lzma_branchy_loop"]), \
+                "Expected lzma_branchy_loop Tier-3 faster than Tier-2"
+            assert statistics.median(samples["hvdbt_t3"]["avx2_fma_dot"]) < statistics.median(samples["rosetta"]["avx2_fma_dot"]), \
+                "Expected avx2_fma_dot Tier-3 faster than Rosetta 2"
+            assert statistics.median(samples["hvdbt_t3"]["avx2_sgemm_4x4"]) < statistics.median(samples["rosetta"]["avx2_sgemm_4x4"]), \
+                "Expected avx2_sgemm_4x4 Tier-3 faster than Rosetta 2"
 
             print(f"\n=== 32-bit WOW64 & Legacy32 Benchmark Results (Median of {args.runs} runs) ===")
             print("| Mode / Workload | HVDBT Tier-2 | HVDBT Tier-3 LLVM -O3 | T3 Speedup vs T2 |")

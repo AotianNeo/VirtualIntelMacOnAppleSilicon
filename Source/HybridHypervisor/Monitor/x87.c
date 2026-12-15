@@ -1389,7 +1389,7 @@ static void x87_op(void) {
             return;
         }
         if (c->fsw & FE_ES) {
-            if (c->cr0 & 0x20) { // CR0.NE
+            if (!c->hybrid && (c->cr0 & 0x20)) { // CR0.NE (standalone: deliver #MF; hybrid: hand pending ES to TCG)
                 deliver(16, 0, false, rip, false);
                 return;
             }
@@ -1410,7 +1410,7 @@ static void x87_op(void) {
     if (!control) {
         if (c->fsw & FE_ES) {
             // QEMU TCG does not check ES in every waiting opcode (e.g., register FLD).
-            if (c->cr0 & 0x20) { // CR0.NE
+            if (!c->hybrid && (c->cr0 & 0x20)) { // CR0.NE (standalone: deliver #MF; hybrid: hand pending ES to TCG)
                 deliver(16, 0, false, rip, false);
                 return;
             }

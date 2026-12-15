@@ -17,7 +17,9 @@ static inline NSString *VIMX87Mode(NSDictionary *configuration) {
 // (with Q35 placing 2 GiB below 4 GiB, ramBytes <= 30 GiB = 30720 MiB).
 static const NSUInteger VIMHybridMaximumVCPUs=16;
 static const NSUInteger VIMHybridMaximumMemoryMiB=30*1024;
-static const NSUInteger VIMXPMaximumMemoryMiB=16384;
+// XP x64 (and PAE-patched 32-bit XP) share the HybridHypervisor <= 30 GiB guest
+// memory cap (with max-ram-below-4g=3G placing 27 GiB at 4..31 GiB, ramTop <= 32 GiB).
+static const NSUInteger VIMXPMaximumMemoryMiB=VIMHybridMaximumMemoryMiB;
 static inline NSUInteger VIMMaximumProcessorCount(NSDictionary *configuration,BOOL appleSilicon) {
     NSUInteger host=MAX((NSUInteger)1,NSProcessInfo.processInfo.processorCount);
     NSUInteger cap=(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))?VIMHybridMaximumVCPUs:64;

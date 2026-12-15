@@ -583,7 +583,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         self.cpuSlider=[NSSlider sliderWithValue:self.cpuField.doubleValue minValue:1 maxValue:VIMMaximumProcessorCount(nil,appleSilicon) target:self action:@selector(cpuChanged:)];
         [self.cpuSlider.widthAnchor constraintEqualToConstant:140].active=YES;
         self.cpuSlider.accessibilityLabel=VIMLocalized(@"creation.number-of-processors", @"Number of processors");self.cpuField.target=self;self.cpuField.action=@selector(cpuFieldChanged:);
-        self.xpMemoryNote=AssistantText(@"Above 3 GB requires a PAE-patched Windows XP kernel to recognize >3 GB RAM.",11,NSFontWeightRegular);
+        self.xpMemoryNote=AssistantText(@"32-bit Windows XP requires a PAE-patched kernel above 3 GB (Windows XP x64 recognizes >3 GB natively).",11,NSFontWeightRegular);
         self.xpMemoryNote.textColor=NSColor.secondaryLabelColor;
         self.xpMemoryNote.hidden=YES;
         NSStackView *memory=[NSStackView stackViewWithViews:@[self.memorySlider,self.memoryField,[NSTextField labelWithString:@"GB"],self.xpMemoryNote]];memory.spacing=8;memory.alignment=NSLayoutAttributeCenterY;

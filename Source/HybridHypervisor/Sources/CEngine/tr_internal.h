@@ -346,7 +346,9 @@ bool   tr_t3_publish_live(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch,
 bool   tr_aot_record_t3_live(const AotBlockView *view, bool also_as_t1, bool guest_fp);
 u32    tr_invalidate_direct_hi_blocks(void);
 void   tr_t2_set_pub_opt_hint(u32 opt_bits);
+bool   tr_use_native_l1(int cpl, bool compat);
 bool   tr_aot_get_stats(AotStats *out);
+bool   tr_t3_is_deopt_blacklisted(uint64_t rip);
 
 typedef struct {
     u32 word_off;
@@ -364,6 +366,7 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
                          u32 patch_word, u64 entry_rip, u64 head_rip, const T2RegionPages *rp,
                          u32 key, u8 cpl, bool compat, u64 epoch);
 void t2_on_kill(u32 t1_idx);
+bool t2_kill_hist_cooled(u32 key, u64 head_rip);
 void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new_epoch0, u64 new_epoch1);
 bool t2_enabled(void);
 bool t2_eager_mode(void);
@@ -385,7 +388,9 @@ void tr_t2_set_snapshot(u64 base_va, const u8 *bytes, u32 len);
 void tr_t2_set_snapshot_slices(int cnt, const u64 *base_vas, const u8 *const *ptrs, const u32 *lens);
 void tr_t2_clear_snapshot(void);
 u64  tr_t2_ic_lookup_target(u32 key, u64 site_rip, u32 hint_pic_slot);
+u64  tr_t2_ic_lookup_target_ex(u32 key, u64 site_rip, u32 hint_pic_slot, bool *out_poly);
 bool tr_t2_lookup_code_frame(u16 view, u8 cpl, bool compat, u64 va, u64 *out_frame_gpa);
+bool tr_t2_loop_alive_for_anchor(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch, u32 patch_word);
 bool tr_t2_publish(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip,
                    u32 key, u8 cpl, bool compat, u32 patch_word, u64 frame0,
                    u16 snap_off, u16 snap_len, const u8 *snap_bytes,

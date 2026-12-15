@@ -513,10 +513,13 @@ static u32 pic_bind_site(u32 *start, u32 code_words, int part, u32 alloc_slot,
                 start[wb + 1U] = (start[wb + 1U] & ~(0xFFFU << 10)) | (511U << 10);
             }
         } else if (cold_add_off != 0U && cold_add_off + 3U < code_words) {
-            // Disable cold-miss IC recorder STR when no PIC slot is available.
+            // Disable cold-miss IC recorder STRs when no PIC slot is available.
             start[cold_add_off] = (start[cold_add_off] & ~(0xFFFU << 10)) | (0x100U << 10);
             start[cold_add_off + 1U] = (start[cold_add_off + 1U] & ~(0xFFFU << 10)) | (511U << 10);
             start[cold_add_off + 3U] = 0xD503201Fu; // WORD_NOP
+            if (cold_add_off + 10U < code_words &&
+                (start[cold_add_off + 10U] & 0xFFC003FFu) == (0xF9000000u | ((u32)S2 << 5) | (u32)S3))
+                start[cold_add_off + 10U] = 0xD503201Fu; // WORD_NOP
         }
         for (u8 w = 0U; w < ways; w++) {
             u32 ms_off = meta_slot_off + (u32)w * 5U;
@@ -550,11 +553,14 @@ static u32 pic_bind_site(u32 *start, u32 code_words, int part, u32 alloc_slot,
             start[meta_slot_off + (u32)w * 5U] = slot + w;
         }
     } else if (cold_add_off != 0U && cold_add_off + 3U < code_words) {
-        // 1-way IC recorder in Lpic_lookup: add x22, ldr x23 [target], cbnz +2, str x16 [target].
-        // Checking [target] ensures the STR runs at most once even when SVC_PIC_FILL cannot direct-link.
+        // 1-way IC recorder + polymorphic detector in Lpic_lookup:
+        // +0 add x22, +1 ldr x23 [target], +2 cbnz +3, +3 str x16 [target], ..., +10 str ~0 [target].
         start[cold_add_off] = (start[cold_add_off] & ~(0xFFFU << 10)) | (page_imm << 10);
         start[cold_add_off + 1U] = (start[cold_add_off + 1U] & ~(0xFFFU << 10)) | (ldr_imm0 << 10);
         start[cold_add_off + 3U] = (start[cold_add_off + 3U] & ~(0xFFFU << 10)) | (ldr_imm0 << 10);
+        if (cold_add_off + 10U < code_words &&
+            (start[cold_add_off + 10U] & 0xFFC003FFu) == (0xF9000000u | ((u32)S2 << 5) | (u32)S3))
+            start[cold_add_off + 10U] = (start[cold_add_off + 10U] & ~(0xFFFU << 10)) | (ldr_imm0 << 10);
     }
     return slot;
 }
@@ -767,7 +773,9 @@ static void tr_ic_site_clear_all(void) {
     }
 }
 
-u64 tr_t2_ic_lookup_target(u32 key, u64 site_rip, u32 hint_pic_slot) {
+u64 tr_t2_ic_lookup_target_ex(u32 key, u64 site_rip, u32 hint_pic_slot, bool *out_poly) {
+    if (out_poly)
+        *out_poly = false;
     if (!pic_table)
         return 0ULL;
     u32 slot = hint_pic_slot;
@@ -792,7 +800,16 @@ u64 tr_t2_ic_lookup_target(u32 key, u64 site_rip, u32 hint_pic_slot) {
     if (slot == PIC_SLOT_NONE || slot < PIC_FIRST_SLOT || slot >= PIC_TABLE_ENTRIES)
         return 0ULL;
     u64 tgt = __atomic_load_n(&pic_table[(size_t)slot * 2U], __ATOMIC_ACQUIRE);
-    return (tgt == ~0ULL) ? 0ULL : tgt;
+    if (tgt == ~0ULL) {
+        if (out_poly)
+            *out_poly = true;
+        return 0ULL;
+    }
+    return tgt;
+}
+
+u64 tr_t2_ic_lookup_target(u32 key, u64 site_rip, u32 hint_pic_slot) {
+    return tr_t2_ic_lookup_target_ex(key, site_rip, hint_pic_slot, NULL);
 }
 
 // Dynamic extra-page watch table (guarded by t2_pub_lock; fast-path skipped when t2_extra_watch_cnt == 0).
@@ -1913,6 +1930,10 @@ static inline bool use_native_l1(int cpl, bool compat) {
     return native_l1 && cpl == 3 && (!compat || (walk_paging_flags & TR_WALK_LEGACY32));
 }
 
+bool tr_use_native_l1(int cpl, bool compat) {
+    return use_native_l1(cpl, compat);
+}
+
 typedef struct {
     u32 *site1; // cbz x16, miss
     u32 *site2; // cbnz x23, miss
@@ -2795,6 +2816,7 @@ static bool t2_backedge_worth_break(const Insn *list, int count, u64 target_rip,
         }
     }
     if (!has_x87 && ext_cnt == 0 && sse_cnt == 0 && inline_cnt == 0 && ic_cnt == 0 &&
+        atomic_load_explicit(&tr_live_t3_enable, memory_order_relaxed) == 0 &&
         (body_cnt > 48 || jcc_cnt > 6))
         return false;
     return true;
@@ -3639,7 +3661,10 @@ static bool t2_probe_multipage_loop(int view, int key, const Insn *list, int cou
     if (!interesting && t2_multipage_enabled()) {
         if (last->next >= page + 4096ULL - 15ULL) {
             interesting = true;
-        } else if (last->op == OP_JMP && (last->target & ~0xfffULL) != page) {
+        } else if (last->op == OP_JMP && last->target > list[0].rip &&
+                   ((last->target & ~0xfffULL) != page ||
+                    (atomic_load_explicit(&tr_live_t3_enable, memory_order_relaxed) != 0 &&
+                     (last->target - list[0].rip) <= 2048ULL))) {
             u64 d = last->target > page ? (last->target - page) : (page - last->target);
             if (d <= 60000ULL)
                 interesting = true;
@@ -3668,26 +3693,26 @@ static bool t2_probe_multipage_loop(int view, int key, const Insn *list, int cou
         return false;
     }
 
-    Insn pbuf[256];
+    Insn pbuf[512];
     int pcnt = 0;
-    u64 q[48];
+    u64 q[96];
     int qh = 0, qt = 0;
     q[qt++] = head_rip;
     bool found_backedge = false;
     bool has_jmpi = false;
     int ic_total = 0;
 
-    while (qh < qt && pcnt < 256) {
+    while (qh < qt && pcnt < 512) {
         u64 spc = q[qh++];
         bool seen = false;
         for (int i = 0; i < pcnt; i++)
             if (pbuf[i].rip == spc) { seen = true; break; }
         if (seen)
             continue;
-        Insn bb[128];
+        Insn bb[256];
         int bc = 0;
         bool ok = true;
-        while (pcnt + bc < 256 && bc < 128) {
+        while (pcnt + bc < 512 && bc < 256) {
             bool hit = false;
             for (int i = 0; i < pcnt; i++)
                 if (pbuf[i].rip == spc) { hit = true; break; }
@@ -3735,7 +3760,7 @@ static bool t2_probe_multipage_loop(int view, int key, const Insn *list, int cou
                     u64 cands[2] = { in->next, tr_t2_ic_lookup_target((u32)key, in->rip, PIC_SLOT_NONE) };
                     for (int ci = 0; ci < 2; ci++) {
                         u64 t = cands[ci];
-                        if (t > head_rip && (t - head_rip) < 60000ULL && qt < 48) {
+                        if (t > head_rip && (t - head_rip) < 60000ULL && qt < 96) {
                             bool dup = false;
                             for (int k = 0; k < qt; k++) if (q[k] == t) { dup = true; break; }
                             if (!dup) q[qt++] = t;
@@ -3774,7 +3799,7 @@ static bool t2_probe_multipage_loop(int view, int key, const Insn *list, int cou
                 continue;
             bool dup = false;
             for (int k = 0; k < qt; k++) if (q[k] == t) { dup = true; break; }
-            if (!dup && qt < 48)
+            if (!dup && qt < 96)
                 q[qt++] = t;
         }
     }
@@ -3842,7 +3867,8 @@ static bool t2_probe_multipage_loop(int view, int key, const Insn *list, int cou
             cend = cpg + 4096ULL;
         t2_rp_cover_range(&final_rp, p_lo, p_hi, cva, cend);
     }
-    if (final_rp.n_pages <= 1 && !has_jmpi)
+    if (final_rp.n_pages <= 1 && !has_jmpi &&
+        atomic_load_explicit(&tr_live_t3_enable, memory_order_relaxed) == 0)
         return false;
     if (!t2_rp_finalize(&final_rp, p_lo, p_hi))
         return false;
@@ -3918,7 +3944,12 @@ static u32 aot_build_mode_bits(int cpl, bool compat, bool is_t2) {
     if (native_dag) m |= AOT_MODE_NATIVE_DAG;
     if (native_l1) m |= AOT_MODE_NATIVE_L1;
     if (tr_opt_peep) m |= AOT_MODE_OPT_PEEP;
-    if (tr_opt_ymm_cache) m |= AOT_MODE_OPT_YMM_CACHE;
+    bool leg32 = (walk_paging_flags & TR_WALK_LEGACY32) != 0;
+    bool res_x87 = !tr_no_x87_res && compat && leg32;
+    bool avx_cap = !res_x87 && !leg32 && ctx_ptr &&
+                   ((__atomic_load_n(&ctx_ptr->cr4, __ATOMIC_RELAXED) & (1ULL << 18)) != 0) &&
+                   ((__atomic_load_n(&ctx_ptr->xcr0, __ATOMIC_RELAXED) & 4ULL) != 0);
+    if (tr_opt_ymm_cache && (leg32 || avx_cap)) m |= AOT_MODE_OPT_YMM_CACHE;
     if (t2_enabled()) m |= AOT_MODE_T2_ENABLED;
     if (cfg.keep_kernel_tables) m |= AOT_MODE_KEEP_KPTI;
     if (cfg.no_bulk_rep) m |= AOT_MODE_NO_BULK_REP;
@@ -4085,6 +4116,22 @@ bool tr_aot_record_t3_live(const AotBlockView *view, bool also_as_t1, bool guest
             AotBlockView t1v_ts = v_ts;
             t1v_ts.key.mode_bits &= ~AOT_MODE_IS_T2;
             (void)aot_record(aot_cache, &t1v_ts);
+        }
+        if (!(v.key.flags & AOT_FLAG_LEGACY32) && tr_opt_ymm_cache) {
+            AotBlockView v_avx = v;
+            v_avx.key.mode_bits ^= AOT_MODE_OPT_YMM_CACHE;
+            (void)aot_record(aot_cache, &v_avx);
+            AotBlockView v_avx_ts = v_ts;
+            v_avx_ts.key.mode_bits ^= AOT_MODE_OPT_YMM_CACHE;
+            (void)aot_record(aot_cache, &v_avx_ts);
+            if (also_as_t1) {
+                AotBlockView t1v_avx = v_avx;
+                t1v_avx.key.mode_bits &= ~AOT_MODE_IS_T2;
+                (void)aot_record(aot_cache, &t1v_avx);
+                AotBlockView t1v_avx_ts = v_avx_ts;
+                t1v_avx_ts.key.mode_bits &= ~AOT_MODE_IS_T2;
+                (void)aot_record(aot_cache, &t1v_avx_ts);
+            }
         }
     }
     if (ok) {
@@ -6067,7 +6114,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
         if (ways != 2U && ways != 4U)
             ways = 1U;
         bool is_call = pic_sites[i].is_call;
-        if (code_cap && (u32)(tr_cc - start) + 72U >= code_cap) {
+        if (code_cap && (u32)(tr_cc - start) + 84U >= code_cap) {
             out->overflow = true;
             return;
         }
@@ -6108,13 +6155,20 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
         }
         u32 *lookup = tr_cc;
         if (ways == 1U && pic_sites[i].record_ic) {
-            // Cold-miss IC target recorder (5 insns, preserves NZCV): records target RIP in pic_ent[0] when epoch == 0.
+            // Cold-miss IC target recorder + polymorphic marker (11 insns, preserves NZCV).
             E(0x926CAE56u); // and x22, x18, #0xfffffffffff00000
             cold_add = tr_cc;
             add_imm_lsl12(1, 0, 0, S2, S2, 0x100);     // +0 add x22, x22, #(0x100+page), lsl #12
-            E(0xF9400000u | (u32)S2 << 5 | (u32)S3);   // +1 ldr x23, [x22, #(idx*16+8)] (cached_epoch)
-            cbz(1, 1, S3, 2);                          // +2 cbnz x23, +2 (skip if live PIC entry)
-            E(0xF9000000u | (u32)S2 << 5 | (u32)S0);   // +3 str x16, [x22, #(idx*16)] (record target RIP)
+            E(0xF9400000u | (u32)S2 << 5 | (u32)S3);   // +1 ldr x23, [x22, #(idx*16)]
+            cbz(1, 1, S3, 3);                          // +2 cbnz x23, +3 (+5)
+            E(0xF9000000u | (u32)S2 << 5 | (u32)S0);   // +3 str x16, [x22, #(idx*16)]
+            b_rel(7);                                  // +4 b +7 (+11 = fast_lookup)
+            add_imm(1, 0, 0, S1, S3, 1);               // +5 add x17, x23, #1 (0 iff ~0ULL)
+            cbz(0, 1, S1, 5);                          // +6 cbz x17, +5 (+11)
+            logic_reg(1, 2, 0, S3, S3, S0);            // +7 eor x23, x23, x16
+            cbz(0, 1, S3, 3);                          // +8 cbz x23, +3 (+11)
+            E(0x92800000u | (u32)S3);                     // +9 movn x23, #0 (~0ULL)
+            E(0xF9000000u | (u32)S2 << 5 | (u32)S3);   // +10 str x23, [x22, #(idx*16)]
         }
         u32 *fast_lookup = tr_cc;
         tr_aot_note_stub(tr_cc, sid, true);
@@ -6179,6 +6233,8 @@ static bool tr_aot_promote_t2_mp(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key
     }
     int eff_max = page0_hash ? tr_effective_max_tier_for_page(page0_hash)
                              : atomic_load_explicit(&tr_live_max_tier, memory_order_relaxed);
+    if (eff_max >= 3 && tr_t3_is_deopt_blacklisted(head_rip))
+        eff_max = 2;
     bool leg32 = (walk_paging_flags & TR_WALK_LEGACY32) != 0;
 
     if (eff_max >= 2 && tr_aot_active && aot_cache && t2_enabled() && t2_aot_direct_enabled() &&
@@ -6200,6 +6256,8 @@ static bool tr_aot_promote_t2_mp(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key
         }
 
         // 2) Otherwise look up standard Tier-2 AOT key (1-page or multi-page).
+        if (t2_kill_hist_cooled(key, head_rip))
+            have_view = false;
         if (!have_view) {
             u64 mp_hash = aot_compute_mp_page_hash(rp);
             if (mp_hash) {
@@ -6594,6 +6652,8 @@ void tr_translate_prepare(void) {
         ps->aot_page_hash = aot_hash_frame_cached(aot_cache, ps->frame0, ram_at(ps->frame0));
         ps->aot_have_page_hash = true;
         int eff_max_page = tr_effective_max_tier_for_page(ps->aot_page_hash);
+        if (eff_max_page >= 3 && tr_t3_is_deopt_blacklisted(ps->rip))
+            eff_max_page = 2;
         AotKey akey = {
             .page_hash = ps->aot_page_hash,
             .abi_hash = aot_abi_hash,
@@ -7530,6 +7590,8 @@ retry_rekey:
         aot_page_hash = aot_hash_frame_cached(aot_cache, res.frames[0], ram_at(res.frames[0]));
         aot_have_page_hash = true;
         int eff_max_page = tr_effective_max_tier_for_page(aot_page_hash);
+        if (eff_max_page >= 3 && tr_t3_is_deopt_blacklisted(rip))
+            eff_max_page = 2;
         AotKey akey = {
             .page_hash = aot_page_hash,
             .abi_hash = aot_abi_hash,
@@ -8755,8 +8817,15 @@ retry_rekey:
             cold_add = tr_cc;
             add_imm_lsl12(1, 0, 0, S2, S2, 0x100);
             E(0xF9400000u | (u32)S2 << 5 | (u32)S3);
-            cbz(1, 1, S3, 2);
+            cbz(1, 1, S3, 3);
             E(0xF9000000u | (u32)S2 << 5 | (u32)S0);
+            b_rel(7);
+            add_imm(1, 0, 0, S1, S3, 1);
+            cbz(0, 1, S1, 5);
+            logic_reg(1, 2, 0, S3, S3, S0);
+            cbz(0, 1, S3, 3);
+            E(0x92800000u | (u32)S3);
+            E(0xF9000000u | (u32)S2 << 5 | (u32)S3);
         }
         u32 *fast_lookup = tr_cc;
         tr_aot_note_stub(tr_cc, sid, true);
@@ -9212,6 +9281,12 @@ static void emit_monitor_op(const Insn *in) {
             if (in->to_reg) { // the context holds them, and only the monitor/fast-path changes them
                 Addr a = {.base = CTX};
                 if (cr == 8) {
+                    if (tr_hybrid && !ctx_ptr->apic_enabled && !ctx_ptr->hybrid_apic_base_msr) {
+                        movimm(S0, 8);
+                        svc(SVC_MOV_CR_READ);
+                        mov_reg(!tr_compat, in->rm, S0);
+                        break;
+                    }
                     a.imm = __builtin_offsetof(EngineCtx, apic_tpr);
                     ldst(1, 4, in->rm, a);
                     lsr_imm(1, in->rm, in->rm, 4);
@@ -9224,7 +9299,7 @@ static void emit_monitor_op(const Insn *in) {
                 ldst(1, tr_compat ? 4 : 8, in->rm, a);
                 break;
             }
-            if (cr == 8 && tr_hybrid) {
+            if (cr == 8 && tr_hybrid && (ctx_ptr->apic_enabled || ctx_ptr->hybrid_apic_base_msr)) {
                 // Fast-path CR8/TPR write without EL1 trap; preserves NZCV.
                 ubfx(0, S1, in->rm, 0, 4);
                 lsl_imm(0, S1, S1, 4);
@@ -9315,6 +9390,10 @@ static void emit_monitor_op(const Insn *in) {
         }
         case OP_LTR: {
             int mode = in->sub; // 0 ltr, 1 str, 2 lldt, 3 sldt, 4 verr, 5 verw, 6 lsl
+            if (tr_hybrid && (mode == 4 || mode == 5)) {
+                emit_stop(in->rip, "verr, verw");
+                break;
+            }
             if (mode == 6) {
                 if (in->rm_reg)
                     mov_reg(0, S0, in->rm);
@@ -10014,6 +10093,24 @@ bool tr_t2_publish(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_
                             code, code_words, pcm, pcm_count, trap_meta, bail_sites, bail_cnt, NULL, 0);
 }
 
+bool tr_t2_loop_alive_for_anchor(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch, u32 patch_word) {
+    if (part > 1 || (part == 0 && p0_ring_enabled && p0_slot >= P0_SLOTS) ||
+        t1_idx >= BLOCKS_MAX + BLOCKS_MAX_PRIV || !cc_base)
+        return false;
+    pthread_mutex_lock(&t2_pub_lock);
+    bool alive = false;
+    if (t2_current_epoch(part, p0_slot) == epoch) {
+        const HostBlock *hb = &hblocks[t1_idx];
+        if (!__atomic_load_n(&hb->dead, __ATOMIC_ACQUIRE) && hb->t2_patch_word == patch_word) {
+            u32 *t1_patch = cc_base + patch_word;
+            if (__atomic_load_n(t1_patch, __ATOMIC_ACQUIRE) == WORD_NOP)
+                alive = true;
+        }
+    }
+    pthread_mutex_unlock(&t2_pub_lock);
+    return alive;
+}
+
 // Atomically rewrites a live Tier-1 OSR anchor word (WORD_NOP <-> B t2_va <-> B t3_va) with I-cache sync.
 bool tr_live_patch_anchor(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch,
                           u32 patch_word, u64 target_va, bool *out_dead) {
@@ -10294,6 +10391,44 @@ static TrResult translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t
     if (!r.key)
         r.key = key;
     return r;
+}
+
+static u64 t3_deopt_blacklist[64];
+static _Atomic u32 t3_deopt_bl_cnt;
+
+bool tr_t3_is_deopt_blacklisted(uint64_t rip) {
+    u32 cnt = atomic_load_explicit(&t3_deopt_bl_cnt, memory_order_acquire);
+    u32 lim = cnt < 64U ? cnt : 64U;
+    for (u32 i = 0; i < lim; i++) {
+        if (t3_deopt_blacklist[i] == rip)
+            return true;
+    }
+    return false;
+}
+
+static void kill_block(u32 idx);
+
+void tr_t3_deopt_invalidate(int view, uint64_t rip) {
+    bool seen = false;
+    u32 cnt = atomic_load_explicit(&t3_deopt_bl_cnt, memory_order_relaxed);
+    u32 lim = cnt < 64U ? cnt : 64U;
+    for (u32 i = 0; i < lim; i++) {
+        if (t3_deopt_blacklist[i] == rip) {
+            seen = true;
+            break;
+        }
+    }
+    if (!seen) {
+        u32 slot = cnt & 63U;
+        t3_deopt_blacklist[slot] = rip;
+        atomic_store_explicit(&t3_deopt_bl_cnt, cnt + 1U, memory_order_release);
+    }
+    u32 hit = map_find(view, rip);
+    if (hit) {
+        HostBlock *hb = &hblocks[hit - 1U];
+        if (hb->aot_direct_t3 || hb->t3_entry_word != 0U || hb->t2_entry_word != 0U)
+            kill_block(hit - 1U);
+    }
 }
 
 TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single) {

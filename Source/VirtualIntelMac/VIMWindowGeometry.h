@@ -111,6 +111,22 @@ static inline uint64_t VIMScreenRefreshPeriodNs(NSScreen *screen, uint32_t *outM
     uint32_t mhz=0;
     NSScreen *target=screen?:NSScreen.mainScreen;
     if(target) {
+        NSInteger maxFPS=0;
+        if(@available(macOS 12.0,*)) {
+            maxFPS=target.maximumFramesPerSecond;
+            NSTimeInterval minInterval=target.minimumRefreshInterval;
+            if(minInterval>0.001&&minInterval<0.1) {
+                uint32_t intervalMHz=(uint32_t)llround(1000.0/minInterval);
+                if(maxFPS<24||maxFPS>240||llabs((long)(intervalMHz/1000u)-maxFPS)<=1) {
+                    periodNs=(uint64_t)llround(minInterval*1e9);
+                    mhz=intervalMHz;
+                }
+            }
+            if(mhz==0&&maxFPS>=24&&maxFPS<=240) {
+                mhz=(uint32_t)maxFPS*1000u;
+                periodNs=1000000000000ULL/mhz;
+            }
+        }
         NSNumber *screenNumber=target.deviceDescription[@"NSScreenNumber"];
         if([screenNumber isKindOfClass:NSNumber.class]) {
             CGDirectDisplayID displayID=(CGDirectDisplayID)screenNumber.unsignedIntValue;
@@ -123,38 +139,18 @@ static inline uint64_t VIMScreenRefreshPeriodNs(NSScreen *screen, uint32_t *outM
                 if(!(nominal.flags&kCVTimeIsIndefinite)&&nominal.timeScale>0&&nominal.timeValue>0) {
                     double sec=(double)nominal.timeValue/(double)nominal.timeScale;
                     if(sec>0.001&&sec<0.1) {
-                        periodNs=(uint64_t)llround(sec*1e9);
-                        mhz=(uint32_t)llround(1000.0/sec);
+                        uint32_t cvMHz=(uint32_t)llround(1000.0/sec);
+                        if(mhz==0||(maxFPS>=24&&maxFPS<=240&&llabs((long)(cvMHz/1000u)-maxFPS)<=1)) {
+                            periodNs=(uint64_t)llround(sec*1e9);
+                            mhz=cvMHz;
+                        }
                     }
                 }
             }
 #pragma clang diagnostic pop
         }
-        if(periodNs==0) {
-            if(@available(macOS 12.0,*)) {
-                NSTimeInterval minInterval=target.minimumRefreshInterval;
-                if(minInterval>0.001&&minInterval<0.1) {
-                    periodNs=(uint64_t)llround(minInterval*1e9);
-                    mhz=(uint32_t)llround(1000.0/minInterval);
-                } else if(target.maximumFramesPerSecond>0) {
-                    mhz=(uint32_t)target.maximumFramesPerSecond*1000u;
-                    periodNs=1000000000000ULL/mhz;
-                }
-            }
-        }
     }
-    if(mhz<60000u) {
-        if(target) {
-            if(@available(macOS 12.0,*)) {
-                NSInteger maxFPS=target.maximumFramesPerSecond;
-                if(maxFPS>=60&&maxFPS<=240) {
-                    mhz=(uint32_t)maxFPS*1000u;
-                    periodNs=1000000000000ULL/mhz;
-                }
-            }
-        }
-        if(mhz<60000u){mhz=60000u;periodNs=16666667ULL;}
-    }
+    if(mhz<24000u){mhz=60000u;periodNs=16666667ULL;}
     if(mhz>240000u){mhz=240000u;periodNs=1000000000000ULL/mhz;}
     if(outMHz)*outMHz=mhz;
     return periodNs;

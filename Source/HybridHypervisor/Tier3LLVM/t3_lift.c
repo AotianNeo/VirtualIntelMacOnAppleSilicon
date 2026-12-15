@@ -56,9 +56,12 @@ typedef struct {
     bool pe_dynamic_base;
     bool pe_filter_reloc_pages;
     uint64_t pe_image_base;
-    uint64_t *reloc_pages;
-    size_t reloc_page_cnt;
-    size_t reloc_page_cap;
+    struct {
+        uint64_t start;
+        uint64_t end;
+    } *reloc_ranges;
+    size_t reloc_range_cnt;
+    size_t reloc_range_cap;
 } GuestImage;
 
 static GuestImage g_img;
@@ -69,38 +72,51 @@ static int cmp_u64(const void *a, const void *b) {
     return (xa < xb) ? -1 : (xa > xb) ? 1 : 0;
 }
 
-static void img_mark_reloc_page(uint64_t page_va) {
-    page_va &= ~0xFFFULL;
-    if (g_img.reloc_page_cnt == g_img.reloc_page_cap) {
-        size_t ncap = g_img.reloc_page_cap ? g_img.reloc_page_cap * 2 : 256;
-        uint64_t *np = (uint64_t *)realloc(g_img.reloc_pages, ncap * sizeof(uint64_t));
+static int cmp_reloc_range(const void *a, const void *b) {
+    uint64_t sa = *(const uint64_t *)a;
+    uint64_t sb = *(const uint64_t *)b;
+    return (sa < sb) ? -1 : (sa > sb) ? 1 : 0;
+}
+
+static void img_mark_reloc_range(uint64_t start, uint64_t end) {
+    if (end <= start) return;
+    if (g_img.reloc_range_cnt == g_img.reloc_range_cap) {
+        size_t ncap = g_img.reloc_range_cap ? g_img.reloc_range_cap * 2 : 256;
+        void *np = realloc(g_img.reloc_ranges, ncap * sizeof(*g_img.reloc_ranges));
         if (!np) return;
-        g_img.reloc_pages = np;
-        g_img.reloc_page_cap = ncap;
+        g_img.reloc_ranges = np;
+        g_img.reloc_range_cap = ncap;
     }
-    g_img.reloc_pages[g_img.reloc_page_cnt++] = page_va;
+    g_img.reloc_ranges[g_img.reloc_range_cnt].start = start;
+    g_img.reloc_ranges[g_img.reloc_range_cnt].end = end;
+    g_img.reloc_range_cnt++;
 }
 
-static void img_finalize_reloc_pages(void) {
-    if (g_img.reloc_page_cnt <= 1) return;
-    qsort(g_img.reloc_pages, g_img.reloc_page_cnt, sizeof(uint64_t), cmp_u64);
-    size_t w = 1;
-    for (size_t i = 1; i < g_img.reloc_page_cnt; i++) {
-        if (g_img.reloc_pages[i] != g_img.reloc_pages[w - 1])
-            g_img.reloc_pages[w++] = g_img.reloc_pages[i];
+static void img_finalize_reloc_ranges(void) {
+    if (g_img.reloc_range_cnt <= 1) return;
+    qsort(g_img.reloc_ranges, g_img.reloc_range_cnt, sizeof(*g_img.reloc_ranges), cmp_reloc_range);
+    size_t w = 0;
+    for (size_t i = 1; i < g_img.reloc_range_cnt; i++) {
+        if (g_img.reloc_ranges[i].start <= g_img.reloc_ranges[w].end) {
+            if (g_img.reloc_ranges[i].end > g_img.reloc_ranges[w].end)
+                g_img.reloc_ranges[w].end = g_img.reloc_ranges[i].end;
+        } else {
+            w++;
+            g_img.reloc_ranges[w] = g_img.reloc_ranges[i];
+        }
     }
-    g_img.reloc_page_cnt = w;
+    g_img.reloc_range_cnt = w + 1;
 }
 
-static bool img_page_has_reloc(uint64_t page_va) {
-    page_va &= ~0xFFFULL;
-    size_t lo = 0, hi = g_img.reloc_page_cnt;
+static bool img_range_has_reloc(uint64_t va_start, uint64_t va_end) {
+    if (va_end <= va_start || g_img.reloc_range_cnt == 0) return false;
+    size_t lo = 0, hi = g_img.reloc_range_cnt;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (g_img.reloc_pages[mid] < page_va) lo = mid + 1;
+        if (g_img.reloc_ranges[mid].end <= va_start) lo = mid + 1;
         else hi = mid;
     }
-    return lo < g_img.reloc_page_cnt && g_img.reloc_pages[lo] == page_va;
+    return lo < g_img.reloc_range_cnt && g_img.reloc_ranges[lo].start < va_end;
 }
 
 static const uint8_t *img_ptr_for_va(uint64_t va, size_t *out_avail) {
@@ -490,14 +506,13 @@ static bool load_pe_image(const char *path, bool allow_reloc_pages, bool force_l
                         uint16_t roff = ent & 0x0FFFU;
                         if (rtype == 0) continue; // IMAGE_REL_BASED_ABSOLUTE (padding)
                         uint64_t rva = (uint64_t)blk_rva + (uint64_t)roff;
-                        img_mark_reloc_page(image_base + rva);
                         uint64_t span = (rtype == 10) ? 8ULL : (rtype == 3) ? 4ULL : 2ULL;
-                        img_mark_reloc_page(image_base + rva + span - 1ULL);
+                        img_mark_reloc_range(image_base + rva, image_base + rva + span);
                         if (rtype == 4 && k + 1U < n_ent) k++; // IMAGE_REL_BASED_HIGHADJ extra word
                     }
                     pos += blk_sz;
                 }
-                img_finalize_reloc_pages();
+                img_finalize_reloc_ranges();
             }
             free(rbuf);
         }
@@ -592,8 +607,8 @@ static bool lookup_symbol(const char *name, uint64_t *out_addr) {
 }
 
 // ---- Loop Discovery (mirrors CEngine translate.c t2_find_clean_loop) ----
-#define T3_MAX_INSNS 256
-#define T3_MAX_EXITS 32
+#define T3_MAX_INSNS 640
+#define T3_MAX_EXITS 64
 #define T3_MAX_STREAMS 8
 
 typedef struct {
@@ -613,9 +628,26 @@ typedef struct {
 
     uint16_t gpr_read_mask;
     uint16_t gpr_write_mask;
+    uint16_t gpr_live_in_mask;
     uint16_t xmm_read_mask;
     uint16_t xmm_write_mask;
+    uint16_t xmm_live_in_mask;
+    uint16_t vex128_xmm_write_mask;
+    uint16_t ymm256_read_mask;
+    uint16_t ymm256_write_mask;
+    uint16_t ymm256_live_in_mask;
+    int reg_args[7];
+    int n_reg_args;
+    struct {
+        uint8_t reg;
+        uint8_t half; // 0 = low 128b / XMM, 1 = high 128b YMM_hi
+        uint8_t kind; // 0 = <16 x i8>, 1 = double, 2 = float
+    } vec_args[8];
+    int n_vec_args;
+    int ret_gpr; // -1 if none, else 0..15 returned in x1 of {i64, i64}
+    bool pass_ctx_ymm_hi; // pass EngineCtx.ymm_hi[8] directly in x(1+n_reg_args)
     bool uses_vex;
+    bool first_avx_at_head;
     bool has_mem_ops;
     bool has_internal_jmp;
     bool single_bb;
@@ -637,6 +669,13 @@ typedef struct {
     uint16_t xmm_zero_hi_mask;   // Subset of s64/s32 whose upper lanes are always zeroed (movsd/ss mem)
 
     // Linear memory stream + counted loop metadata for 100% #PF-safe page-chunked wrapper
+    int latch_exit_id;
+    bool has_mem_writes;
+    bool has_cold_call;
+    bool has_vzeroupper_uncond;
+    bool has_vzeroupper_cond;
+    bool nested_inner_ok;
+    bool deopt_ro;
     bool chunk_ok;
     int counter_reg;        // GPR index (e.g. RCX=1)
     int counter_kind;       // 0=none, 1=DEC_JNZ, 2=INC_CMP_ULT/NE (idx < limit)
@@ -661,7 +700,43 @@ typedef struct {
         int64_t max_end;
         bool is_write;
     } fixed_probes[T3_MAX_STREAMS];
+
+    // Strict-dominance conditional memory ops in multi-BB counted loops (never speculated before guard)
+    bool guarded_mem_ok;
 } LoopRegion;
+
+typedef enum {
+    REJECT_NONE = 0,
+    REJECT_NO_BACKEDGE,
+    REJECT_TOO_BIG,
+    REJECT_CALL_RET,
+    REJECT_INNER_BACKEDGE,
+    REJECT_UNSAFE_MEM,
+    REJECT_RELOC_OVERLAP,
+    REJECT_UNSUPPORTED_OP,
+    REJECT_NO_REG_WRITE,
+    REJECT_NO_REAL_WORK,
+    REJECT_KIND_COUNT
+} RejectKind;
+
+typedef struct {
+    size_t counts[REJECT_KIND_COUNT];
+} RejectStats;
+
+static const char *reject_kind_name(RejectKind rk) {
+    switch (rk) {
+        case REJECT_NO_BACKEDGE:     return "no_backedge";
+        case REJECT_TOO_BIG:         return "too_big";
+        case REJECT_CALL_RET:        return "call_ret";
+        case REJECT_INNER_BACKEDGE:  return "inner_backedge";
+        case REJECT_UNSAFE_MEM:      return "unsafe_mem";
+        case REJECT_RELOC_OVERLAP:   return "reloc_overlap";
+        case REJECT_UNSUPPORTED_OP:  return "unsupported_op";
+        case REJECT_NO_REG_WRITE:    return "no_reg_write";
+        case REJECT_NO_REAL_WORK:    return "no_real_work";
+        default:                     return "none";
+    }
+}
 
 static int cmp_insn_rip(const void *a, const void *b) {
     uint64_t ra = ((const Insn *)a)->rip;
@@ -688,14 +763,19 @@ static int add_exit(LoopRegion *lr, uint64_t rip) {
     return lr->exit_cnt++;
 }
 
-// Find the first clean single-page loop header starting from a function entry VA.
+static int add_latch_exit(LoopRegion *lr, uint64_t rip) {
+    if (tr_compat) rip &= 0xFFFFFFFFULL;
+    if (lr->exit_cnt >= T3_MAX_EXITS) return -1;
+    lr->exits[lr->exit_cnt] = rip;
+    return lr->exit_cnt++;
+}
 static bool find_loop_in_function(uint64_t fn_rip, uint64_t *out_head_rip) {
     uint64_t page = fn_rip & ~0xFFFULL;
     uint64_t page_end = page + 4096ULL;
-    Insn seq[512];
+    Insn seq[T3_MAX_INSNS];
     int cnt = 0;
     uint64_t cur = fn_rip;
-    while (cur < page_end && cnt < 512) {
+    while (cur < page_end && cnt < T3_MAX_INSNS) {
         Insn in;
         x86_decode(cur, &in);
         if (in.op == OP_BAD || in.op == OP_UD || in.next <= cur || in.next > page_end)
@@ -717,8 +797,10 @@ static bool find_loop_in_function(uint64_t fn_rip, uint64_t *out_head_rip) {
     return false;
 }
 
-static bool decode_loop_region(uint64_t head_rip, LoopRegion *lr, bool quiet) {
+static bool decode_loop_region_ex(uint64_t head_rip, LoopRegion *lr, bool quiet, RejectKind *out_rej) {
     memset(lr, 0, sizeof *lr);
+    lr->latch_exit_id = -1;
+    if (out_rej) *out_rej = REJECT_NONE;
     if (tr_compat) head_rip &= 0xFFFFFFFFULL;
     lr->head_rip = head_rip;
     lr->page_va = head_rip & ~0xFFFULL;
@@ -729,27 +811,37 @@ static bool decode_loop_region(uint64_t head_rip, LoopRegion *lr, bool quiet) {
     int raw_cnt = 0;
     uint64_t cur = head_rip;
     int last_backedge = -1;
-    while (cur < page_end && raw_cnt < T3_MAX_INSNS) {
+    bool hit_call_or_ret = false;
+    bool saw_call = false;
+    bool hit_bad_op = false;
+    bool hit_capacity = false;
+    while (cur < page_end) {
+        if (raw_cnt >= T3_MAX_INSNS) { hit_capacity = true; break; }
         Insn in;
         x86_decode(cur, &in);
-        if (in.op == OP_BAD || in.op == OP_UD || in.next <= cur || in.next > page_end)
+        if (in.op == OP_BAD || in.op == OP_UD || in.next <= cur || in.next > page_end) {
+            hit_bad_op = true;
             break;
+        }
+        if (in.op == OP_CALL) saw_call = true;
+        if (in.op == OP_SYSCALL || in.op == OP_INT || in.op == OP_SYSRET || in.op == OP_IRET)
+            hit_call_or_ret = true;
         raw[raw_cnt] = in;
         if ((in.op == OP_JCC || in.op == OP_JMP || in.op == OP_JRCXZ) && in.target == head_rip) {
             last_backedge = raw_cnt;
         }
         raw_cnt++;
-        // Stop scanning once we hit RET/UD/HLT past a backedge
-        if (last_backedge >= 0 && (in.op == OP_RET || in.op == OP_HLT))
+        if (in.op == OP_RET || in.op == OP_HLT) {
+            if (last_backedge >= 0) break;
+            hit_call_or_ret = true;
             break;
-        // Or if we have a clean latch at the end and next instruction is unreachable alignment/epilogue
+        }
+        // If we hit a latch backedge, check if any forward branch in the loop targets past it (e.g., if/else diamond tail)
         if (last_backedge == raw_cnt - 1 && (in.op == OP_JCC || in.op == OP_JMP)) {
-            // Check if any forward branch in [0..last_backedge] jumps past raw[last_backedge].next
             bool has_fwd_inside = false;
             for (int k = 0; k < last_backedge; k++) {
                 if ((raw[k].op == OP_JCC || raw[k].op == OP_JMP) &&
                     raw[k].target >= raw[last_backedge].next && raw[k].target < page_end) {
-                    // Could be an exit or a diamond tail that jumps back to head_rip; scan up to 32 more insns to check
                     has_fwd_inside = true;
                 }
             }
@@ -757,10 +849,15 @@ static bool decode_loop_region(uint64_t head_rip, LoopRegion *lr, bool quiet) {
                 break;
         }
         cur = in.next;
-        if (last_backedge >= 0 && raw_cnt - last_backedge > 32)
+        if (last_backedge >= 0 && raw_cnt - last_backedge > 96)
             break;
     }
     if (last_backedge < 0) {
+        if (out_rej) {
+            *out_rej = hit_capacity ? REJECT_TOO_BIG :
+                       (hit_call_or_ret || saw_call) ? REJECT_CALL_RET :
+                       hit_bad_op ? REJECT_UNSUPPORTED_OP : REJECT_NO_BACKEDGE;
+        }
         if (!quiet)
             fprintf(stderr, "t3_lift: no backedge targeting 0x%" PRIx64 " found on page\n", head_rip);
         return false;
@@ -783,6 +880,15 @@ static bool decode_loop_region(uint64_t head_rip, LoopRegion *lr, bool quiet) {
     }
     for (int i = 0; i < lr->count; i++) {
         const Insn *in = &lr->list[i];
+        if (in->op == OP_CALL) {
+            int eid = add_exit(lr, in->rip);
+            if (eid < 0) { if (out_rej) *out_rej = REJECT_TOO_BIG; return false; }
+            lr->exit_id[i] = eid;
+            lr->has_cold_call = true;
+            if (i + 1 < lr->count)
+                lr->is_bb_head[i + 1] = true;
+            continue;
+        }
         if (in->op == OP_JCC || in->op == OP_JMP || in->op == OP_JRCXZ) {
             int t = find_insn_by_rip(lr->list, lr->count, in->target);
             if (t >= 0) {
@@ -790,27 +896,41 @@ static bool decode_loop_region(uint64_t head_rip, LoopRegion *lr, bool quiet) {
                 lr->is_bb_head[t] = true;
             } else {
                 int eid = add_exit(lr, in->target);
-                if (eid < 0) return false;
+                if (eid < 0) { if (out_rej) *out_rej = REJECT_TOO_BIG; return false; }
                 lr->exit_id[i] = eid;
             }
             if (in->op != OP_JMP) {
                 if (i + 1 < lr->count && lr->list[i + 1].rip == in->next) {
                     lr->is_bb_head[i + 1] = true;
                 } else {
-                    int fid = add_exit(lr, in->next);
-                    if (fid < 0) return false;
+                    int fid = (lr->tgt_idx[i] == 0 && lr->latch_exit_id < 0)
+                                  ? add_latch_exit(lr, in->next)
+                                  : add_exit(lr, in->next);
+                    if (fid < 0) { if (out_rej) *out_rej = REJECT_TOO_BIG; return false; }
+                    if (lr->tgt_idx[i] == 0 && lr->latch_exit_id < 0)
+                        lr->latch_exit_id = fid;
                     lr->fall_exit_id[i] = fid;
                 }
+            } else if (i + 1 < lr->count) {
+                lr->is_bb_head[i + 1] = true;
             }
         } else {
             if (i + 1 == lr->count) {
-                int fid = add_exit(lr, in->next);
-                if (fid < 0) return false;
+                int fid = (lr->latch_exit_id < 0) ? add_latch_exit(lr, in->next) : add_exit(lr, in->next);
+                if (fid < 0) { if (out_rej) *out_rej = REJECT_TOO_BIG; return false; }
+                if (lr->latch_exit_id < 0) lr->latch_exit_id = fid;
                 lr->fall_exit_id[i] = fid;
             }
         }
     }
+    if (lr->latch_exit_id < 0 && lr->exit_cnt > 0)
+        lr->latch_exit_id = 0;
+    if (lr->exit_cnt == 0 && out_rej) *out_rej = REJECT_NO_BACKEDGE;
     return lr->exit_cnt > 0;
+}
+
+static bool decode_loop_region(uint64_t head_rip, LoopRegion *lr, bool quiet) {
+    return decode_loop_region_ex(head_rip, lr, quiet, NULL);
 }
 
 // ---- Instruction Operands & Register Usage Helpers ----
@@ -868,6 +988,62 @@ static bool insn_writes_mem(const Insn *in) {
         case OP_EXT:
             return in->ext.op_cnt > 0 && in->ext.op_type[0] == EXT_OP_MEM;
         default: return false;
+    }
+}
+
+static bool ext_is_fma(u16 mnem) {
+    switch (mnem) {
+        case ZYDIS_MNEMONIC_VFMADD132SS: case ZYDIS_MNEMONIC_VFMADD213SS: case ZYDIS_MNEMONIC_VFMADD231SS:
+        case ZYDIS_MNEMONIC_VFMADD132SD: case ZYDIS_MNEMONIC_VFMADD213SD: case ZYDIS_MNEMONIC_VFMADD231SD:
+        case ZYDIS_MNEMONIC_VFMADD132PS: case ZYDIS_MNEMONIC_VFMADD213PS: case ZYDIS_MNEMONIC_VFMADD231PS:
+        case ZYDIS_MNEMONIC_VFMADD132PD: case ZYDIS_MNEMONIC_VFMADD213PD: case ZYDIS_MNEMONIC_VFMADD231PD:
+        case ZYDIS_MNEMONIC_VFMSUB132SS: case ZYDIS_MNEMONIC_VFMSUB213SS: case ZYDIS_MNEMONIC_VFMSUB231SS:
+        case ZYDIS_MNEMONIC_VFMSUB132SD: case ZYDIS_MNEMONIC_VFMSUB213SD: case ZYDIS_MNEMONIC_VFMSUB231SD:
+        case ZYDIS_MNEMONIC_VFMSUB132PS: case ZYDIS_MNEMONIC_VFMSUB213PS: case ZYDIS_MNEMONIC_VFMSUB231PS:
+        case ZYDIS_MNEMONIC_VFMSUB132PD: case ZYDIS_MNEMONIC_VFMSUB213PD: case ZYDIS_MNEMONIC_VFMSUB231PD:
+        case ZYDIS_MNEMONIC_VFNMADD132SS: case ZYDIS_MNEMONIC_VFNMADD213SS: case ZYDIS_MNEMONIC_VFNMADD231SS:
+        case ZYDIS_MNEMONIC_VFNMADD132SD: case ZYDIS_MNEMONIC_VFNMADD213SD: case ZYDIS_MNEMONIC_VFNMADD231SD:
+        case ZYDIS_MNEMONIC_VFNMADD132PS: case ZYDIS_MNEMONIC_VFNMADD213PS: case ZYDIS_MNEMONIC_VFNMADD231PS:
+        case ZYDIS_MNEMONIC_VFNMADD132PD: case ZYDIS_MNEMONIC_VFNMADD213PD: case ZYDIS_MNEMONIC_VFNMADD231PD:
+        case ZYDIS_MNEMONIC_VFNMSUB132SS: case ZYDIS_MNEMONIC_VFNMSUB213SS: case ZYDIS_MNEMONIC_VFNMSUB231SS:
+        case ZYDIS_MNEMONIC_VFNMSUB132SD: case ZYDIS_MNEMONIC_VFNMSUB213SD: case ZYDIS_MNEMONIC_VFNMSUB231SD:
+        case ZYDIS_MNEMONIC_VFNMSUB132PS: case ZYDIS_MNEMONIC_VFNMSUB213PS: case ZYDIS_MNEMONIC_VFNMSUB231PS:
+        case ZYDIS_MNEMONIC_VFNMSUB132PD: case ZYDIS_MNEMONIC_VFNMSUB213PD: case ZYDIS_MNEMONIC_VFNMSUB231PD:
+        case ZYDIS_MNEMONIC_VFMADDSUB132PS: case ZYDIS_MNEMONIC_VFMADDSUB213PS: case ZYDIS_MNEMONIC_VFMADDSUB231PS:
+        case ZYDIS_MNEMONIC_VFMADDSUB132PD: case ZYDIS_MNEMONIC_VFMADDSUB213PD: case ZYDIS_MNEMONIC_VFMADDSUB231PD:
+        case ZYDIS_MNEMONIC_VFMSUBADD132PS: case ZYDIS_MNEMONIC_VFMSUBADD213PS: case ZYDIS_MNEMONIC_VFMSUBADD231PS:
+        case ZYDIS_MNEMONIC_VFMSUBADD132PD: case ZYDIS_MNEMONIC_VFMSUBADD213PD: case ZYDIS_MNEMONIC_VFMSUBADD231PD:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool ext_op0_ro(u16 mnem) {
+    return mnem == ZYDIS_MNEMONIC_VUCOMISS || mnem == ZYDIS_MNEMONIC_VUCOMISD ||
+           mnem == ZYDIS_MNEMONIC_VCOMISS  || mnem == ZYDIS_MNEMONIC_VCOMISD  ||
+           mnem == ZYDIS_MNEMONIC_VPTEST   || mnem == ZYDIS_MNEMONIC_VTESTPS  ||
+           mnem == ZYDIS_MNEMONIC_VTESTPD;
+}
+
+static void insn_ymm_masks(const Insn *in, uint16_t *yr, uint16_t *yw, uint16_t *vxw) {
+    *yr = 0; *yw = 0; *vxw = 0;
+    if (in->op != OP_EXT) return;
+    const ExtDecoded *e = &in->ext;
+    if (e->mnem == ZYDIS_MNEMONIC_VZEROUPPER) {
+        *vxw = 0xFFFFu;
+        return;
+    }
+    bool op0_rw = ext_is_fma(e->mnem);
+    bool op0_ro = ext_op0_ro(e->mnem);
+    for (int k = 0; k < e->op_cnt; k++) {
+        if (e->op_type[k] != EXT_OP_VEC) continue;
+        if (e->op_bytes[k] == 32) {
+            if (k == 0 && !op0_ro) *yw |= (uint16_t)(1u << e->op_reg[k]);
+            if (k > 0 || op0_rw || op0_ro) *yr |= (uint16_t)(1u << e->op_reg[k]);
+        } else if (e->op_bytes[k] == 16) {
+            if (k == 0 && !op0_ro) *vxw |= (uint16_t)(1u << e->op_reg[k]);
+        }
     }
 }
 
@@ -1056,25 +1232,8 @@ static void insn_rw_masks(const Insn *in, uint16_t *gr, uint16_t *gw, uint16_t *
         }
         case OP_EXT: {
             const ExtDecoded *e = &in->ext;
-            bool op0_rw = false;
-            bool op0_ro = false;
-            switch (e->mnem) {
-                case ZYDIS_MNEMONIC_VFMADD132SS: case ZYDIS_MNEMONIC_VFMADD213SS: case ZYDIS_MNEMONIC_VFMADD231SS:
-                case ZYDIS_MNEMONIC_VFMADD132SD: case ZYDIS_MNEMONIC_VFMADD213SD: case ZYDIS_MNEMONIC_VFMADD231SD:
-                case ZYDIS_MNEMONIC_VFMADD132PS: case ZYDIS_MNEMONIC_VFMADD213PS: case ZYDIS_MNEMONIC_VFMADD231PS:
-                case ZYDIS_MNEMONIC_VFMADD132PD: case ZYDIS_MNEMONIC_VFMADD213PD: case ZYDIS_MNEMONIC_VFMADD231PD:
-                case ZYDIS_MNEMONIC_VFMSUB132SS: case ZYDIS_MNEMONIC_VFMSUB213SS: case ZYDIS_MNEMONIC_VFMSUB231SS:
-                case ZYDIS_MNEMONIC_VFMSUB132SD: case ZYDIS_MNEMONIC_VFMSUB213SD: case ZYDIS_MNEMONIC_VFMSUB231SD:
-                case ZYDIS_MNEMONIC_VFNMADD132SS: case ZYDIS_MNEMONIC_VFNMADD213SS: case ZYDIS_MNEMONIC_VFNMADD231SS:
-                case ZYDIS_MNEMONIC_VFNMADD132SD: case ZYDIS_MNEMONIC_VFNMADD213SD: case ZYDIS_MNEMONIC_VFNMADD231SD:
-                    op0_rw = true;
-                    break;
-                case ZYDIS_MNEMONIC_VUCOMISS: case ZYDIS_MNEMONIC_VUCOMISD:
-                case ZYDIS_MNEMONIC_VCOMISS:  case ZYDIS_MNEMONIC_VCOMISD:
-                    op0_ro = true;
-                    break;
-                default: break;
-            }
+            bool op0_rw = ext_is_fma(e->mnem);
+            bool op0_ro = ext_op0_ro(e->mnem);
             for (int k = 0; k < e->op_cnt; k++) {
                 if (e->op_type[k] == EXT_OP_GPR) {
                     if (k == 0 && !op0_ro) w |= (uint16_t)(1u << e->op_reg[k]);
@@ -1121,14 +1280,22 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
 
     for (int i = 0; i < lr->count; i++) {
         const Insn *in = &lr->list[i];
+        if (in->op == OP_CALL) continue; // cold exit before CALL executes
         uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
         insn_rw_masks(in, &gr, &gw, &xr, &xw);
         lr->gpr_read_mask |= gr;
         lr->gpr_write_mask |= gw;
         lr->xmm_read_mask |= xr;
         lr->xmm_write_mask |= xw;
+        uint16_t yr = 0, yw = 0, vxw = 0;
+        insn_ymm_masks(in, &yr, &yw, &vxw);
+        lr->ymm256_read_mask |= yr;
+        lr->ymm256_write_mask |= yw;
         if (in->op == OP_EXT) lr->uses_vex = true;
-        if (in->memop) lr->has_mem_ops = true;
+        if (in->memop) {
+            lr->has_mem_ops = true;
+            if (insn_writes_mem(in)) lr->has_mem_writes = true;
+        }
         if (in->op == OP_JMP && i < lr->count - 1) lr->has_internal_jmp = true;
         if (in->writes) lr->flags_modified = true;
 
@@ -1187,17 +1354,182 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
     // and unlocks LLVM 23 SLP auto-vectorization into NEON fmla.2d / fmla.4s!).
     uint16_t all_xmm = lr->xmm_read_mask | lr->xmm_write_mask;
     uint16_t s64_ok = all_xmm, s32_ok = all_xmm, zero_hi = 0;
-    bool single_bb = true;
-    bool has_inner_backedge = false;
+    // Build basic-block CFG and prove whether inner CFG (excluding outer backedges to bb_0) is acyclic
+    int bb_of[T3_MAX_INSNS];
+    int bb_start[T3_MAX_INSNS];
+    int bb_end[T3_MAX_INSNS];
+    int nb = 0;
     for (int i = 0; i < lr->count; i++) {
-        if (i >= 1 && lr->is_bb_head[i])
-            single_bb = false;
-        if (i < lr->count - 1 &&
-            (lr->list[i].op == OP_JMP || lr->list[i].op == OP_JCC || lr->list[i].op == OP_JRCXZ)) {
-            single_bb = false;
-            if (lr->tgt_idx[i] >= 0 && lr->tgt_idx[i] <= i)
-                has_inner_backedge = true;
+        if (lr->is_bb_head[i]) {
+            if (nb > 0) bb_end[nb - 1] = i - 1;
+            bb_start[nb] = i;
+            nb++;
         }
+        bb_of[i] = nb - 1;
+    }
+    if (nb > 0) bb_end[nb - 1] = lr->count - 1;
+
+    int bb_succ[T3_MAX_INSNS][2];
+    int bb_nsucc[T3_MAX_INSNS];
+    bool bb_has_outer_backedge[T3_MAX_INSNS];
+    memset(bb_nsucc, 0, (size_t)nb * sizeof(int));
+    memset(bb_has_outer_backedge, 0, (size_t)nb * sizeof(bool));
+    bool has_inner_backedge = false;
+    bool single_bb = (nb <= 1);
+    for (int b = 0; b < nb; b++) {
+        int ei = bb_end[b];
+        const Insn *in = &lr->list[ei];
+        if (in->op == OP_CALL) {
+            single_bb = false;
+            continue; // cold branch CALL terminates BB cleanly via exit_id
+        }
+        if (in->op == OP_JMP || in->op == OP_JCC || in->op == OP_JRCXZ) {
+            if (ei < lr->count - 1) single_bb = false;
+            if (lr->tgt_idx[ei] == 0) {
+                bb_has_outer_backedge[b] = true;
+            } else if (lr->tgt_idx[ei] > 0) {
+                int tb = bb_of[lr->tgt_idx[ei]];
+                if (lr->tgt_idx[ei] <= ei) has_inner_backedge = true;
+                bb_succ[b][bb_nsucc[b]++] = tb;
+            }
+            if (in->op != OP_JMP && ei + 1 < lr->count && lr->list[ei + 1].rip == in->next && lr->fall_exit_id[ei] < 0) {
+                int fb = bb_of[ei + 1];
+                if (bb_nsucc[b] == 0 || bb_succ[b][0] != fb)
+                    bb_succ[b][bb_nsucc[b]++] = fb;
+            }
+        } else if (ei + 1 < lr->count && lr->fall_exit_id[ei] < 0) {
+            bb_succ[b][bb_nsucc[b]++] = bb_of[ei + 1];
+        }
+    }
+    // 3-color DFS on inner CFG (edges to bb_0 omitted) to catch any inner cycle
+    if (nb > 0 && !has_inner_backedge) {
+        uint8_t vis[T3_MAX_INSNS];
+        int stk[T3_MAX_INSNS];
+        int sidx[T3_MAX_INSNS];
+        memset(vis, 0, (size_t)nb);
+        int sp = 0;
+        vis[0] = 1;
+        stk[sp] = 0; sidx[sp] = 0; sp++;
+        while (sp > 0) {
+            int u = stk[sp - 1];
+            if (sidx[sp - 1] < bb_nsucc[u]) {
+                int v = bb_succ[u][sidx[sp - 1]++];
+                if (vis[v] == 1) { has_inner_backedge = true; break; }
+                if (vis[v] == 0) {
+                    vis[v] = 1;
+                    stk[sp] = v; sidx[sp] = 0; sp++;
+                }
+            } else {
+                vis[u] = 2;
+                sp--;
+            }
+        }
+    }
+    // Compute can_reach_backedge[b] and uncond_bb[b] (must-execute along paths from bb_0 to any outer backedge)
+    bool can_reach_back[T3_MAX_INSNS];
+    bool uncond_bb[T3_MAX_INSNS];
+    memset(can_reach_back, 0, (size_t)nb * sizeof(bool));
+    memset(uncond_bb, 0, (size_t)nb * sizeof(bool));
+    for (int b = 0; b < nb; b++)
+        if (bb_has_outer_backedge[b]) can_reach_back[b] = true;
+    bool chg_b = true;
+    while (chg_b) {
+        chg_b = false;
+        for (int b = 0; b < nb; b++) {
+            if (can_reach_back[b]) continue;
+            for (int k = 0; k < bb_nsucc[b]; k++) {
+                if (can_reach_back[bb_succ[b][k]]) {
+                    can_reach_back[b] = true;
+                    chg_b = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (nb > 0) {
+        uncond_bb[0] = true;
+        for (int skip_b = 1; skip_b < nb; skip_b++) {
+            if (!can_reach_back[skip_b] || has_inner_backedge) continue;
+            bool reach[T3_MAX_INSNS];
+            int q[T3_MAX_INSNS];
+            memset(reach, 0, (size_t)nb * sizeof(bool));
+            int qh = 0, qt = 0;
+            reach[0] = true; q[qt++] = 0;
+            bool escaped_without_skip = false;
+            while (qh < qt) {
+                int u = q[qh++];
+                int eiu = bb_end[u];
+                if (bb_has_outer_backedge[u] || lr->exit_id[eiu] >= 0 || lr->fall_exit_id[eiu] >= 0) {
+                    escaped_without_skip = true;
+                    break;
+                }
+                for (int k = 0; k < bb_nsucc[u]; k++) {
+                    int v = bb_succ[u][k];
+                    if (v != skip_b && !reach[v]) {
+                        reach[v] = true;
+                        q[qt++] = v;
+                    }
+                }
+            }
+            if (!escaped_without_skip)
+                uncond_bb[skip_b] = true;
+        }
+    }
+    lr->vex128_xmm_write_mask = 0;
+    lr->has_vzeroupper_uncond = false;
+    lr->has_vzeroupper_cond = false;
+    for (int i = 0; i < lr->count; i++) {
+        const Insn *in = &lr->list[i];
+        if (in->op == OP_EXT) {
+            if (in->ext.mnem == ZYDIS_MNEMONIC_VZEROUPPER) {
+                if (uncond_bb[bb_of[i]]) lr->has_vzeroupper_uncond = true;
+                else lr->has_vzeroupper_cond = true;
+            } else {
+                uint16_t yr = 0, yw = 0, vxw = 0;
+                insn_ymm_masks(in, &yr, &yw, &vxw);
+                if (vxw) {
+                    if (uncond_bb[bb_of[i]]) {
+                        lr->vex128_xmm_write_mask |= vxw;
+                    } else {
+                        lr->ymm256_write_mask |= vxw;
+                        lr->ymm256_read_mask |= vxw;
+                    }
+                }
+            }
+        }
+    }
+    lr->nested_inner_ok = false;
+    if (has_inner_backedge && !lr->has_mem_writes) {
+        // Safe natural read-only nested inner loop: every inner backward edge span must modify
+        // at least one non-RSP/RBP GPR counter/induction reg (never a seqlock spin wait).
+        bool all_cycles_progress = true;
+        for (int b = 0; b < nb && all_cycles_progress; b++) {
+            int ei = bb_end[b];
+            const Insn *in = &lr->list[ei];
+            if ((in->op == OP_JCC || in->op == OP_JMP || in->op == OP_JRCXZ) && lr->tgt_idx[ei] > 0 && lr->tgt_idx[ei] <= ei) {
+                int s0 = lr->tgt_idx[ei];
+                bool has_alu_ctr = false;
+                for (int j = s0; j <= ei; j++) {
+                    const Insn *ij = &lr->list[j];
+                    if (ij->op == OP_INCDEC ||
+                        (ij->op == OP_ALU && ij->sub != ALU_CMP && ij->sub != ALU_TEST) ||
+                        ij->op == OP_SHIFT || ij->op == OP_SHD || ij->op == OP_JRCXZ) {
+                        uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
+                        insn_rw_masks(ij, &gr, &gw, &xr, &xw);
+                        if (gw & ~(uint16_t)((1u << 4) | (1u << 5))) has_alu_ctr = true;
+                    }
+                }
+                if (!has_alu_ctr) all_cycles_progress = false;
+            }
+        }
+        if (all_cycles_progress) lr->nested_inner_ok = true;
+    }
+    lr->first_avx_at_head = false;
+    if (lr->count > 0 && lr->list[0].op == OP_EXT) {
+        uint16_t yr0 = 0, yw0 = 0, vx0 = 0;
+        insn_ymm_masks(&lr->list[0], &yr0, &yw0, &vx0);
+        if ((yr0 | yw0 | vx0) != 0)
+            lr->first_avx_at_head = true;
     }
     lr->single_bb = single_bb;
     lr->has_inner_backedge = has_inner_backedge;
@@ -1221,19 +1553,22 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
             }
         } else if (in->op == OP_EXT) {
             u16 mn = in->ext.mnem;
-            if (mn == ZYDIS_MNEMONIC_VMOVSD || mn == ZYDIS_MNEMONIC_VADDSD || mn == ZYDIS_MNEMONIC_VSUBSD ||
-                mn == ZYDIS_MNEMONIC_VMULSD || mn == ZYDIS_MNEMONIC_VDIVSD || mn == ZYDIS_MNEMONIC_VUCOMISD ||
-                mn == ZYDIS_MNEMONIC_VFMADD132SD || mn == ZYDIS_MNEMONIC_VFMADD213SD || mn == ZYDIS_MNEMONIC_VFMADD231SD ||
-                mn == ZYDIS_MNEMONIC_VFMSUB132SD || mn == ZYDIS_MNEMONIC_VFMSUB213SD || mn == ZYDIS_MNEMONIC_VFMSUB231SD ||
-                mn == ZYDIS_MNEMONIC_VFNMADD132SD || mn == ZYDIS_MNEMONIC_VFNMADD213SD || mn == ZYDIS_MNEMONIC_VFNMADD231SD) {
+            bool scalar_3op_diff = (in->ext.op_cnt == 3 && in->ext.op_reg[0] != in->ext.op_reg[1]);
+            if (!scalar_3op_diff &&
+                (mn == ZYDIS_MNEMONIC_VMOVSD || mn == ZYDIS_MNEMONIC_VADDSD || mn == ZYDIS_MNEMONIC_VSUBSD ||
+                 mn == ZYDIS_MNEMONIC_VMULSD || mn == ZYDIS_MNEMONIC_VDIVSD || mn == ZYDIS_MNEMONIC_VUCOMISD ||
+                 mn == ZYDIS_MNEMONIC_VFMADD132SD || mn == ZYDIS_MNEMONIC_VFMADD213SD || mn == ZYDIS_MNEMONIC_VFMADD231SD ||
+                 mn == ZYDIS_MNEMONIC_VFMSUB132SD || mn == ZYDIS_MNEMONIC_VFMSUB213SD || mn == ZYDIS_MNEMONIC_VFMSUB231SD ||
+                 mn == ZYDIS_MNEMONIC_VFNMADD132SD || mn == ZYDIS_MNEMONIC_VFNMADD213SD || mn == ZYDIS_MNEMONIC_VFNMADD231SD)) {
                 is_s64 = true;
                 if (mn == ZYDIS_MNEMONIC_VMOVSD && in->ext.op_cnt == 2 && in->ext.op_type[1] == EXT_OP_MEM)
                     z_dst = (uint16_t)(1u << in->ext.op_reg[0]);
-            } else if (mn == ZYDIS_MNEMONIC_VMOVSS || mn == ZYDIS_MNEMONIC_VADDSS || mn == ZYDIS_MNEMONIC_VSUBSS ||
-                       mn == ZYDIS_MNEMONIC_VMULSS || mn == ZYDIS_MNEMONIC_VDIVSS || mn == ZYDIS_MNEMONIC_VUCOMISS ||
-                       mn == ZYDIS_MNEMONIC_VFMADD132SS || mn == ZYDIS_MNEMONIC_VFMADD213SS || mn == ZYDIS_MNEMONIC_VFMADD231SS ||
-                       mn == ZYDIS_MNEMONIC_VFMSUB132SS || mn == ZYDIS_MNEMONIC_VFMSUB213SS || mn == ZYDIS_MNEMONIC_VFMSUB231SS ||
-                       mn == ZYDIS_MNEMONIC_VFNMADD132SS || mn == ZYDIS_MNEMONIC_VFNMADD213SS || mn == ZYDIS_MNEMONIC_VFNMADD231SS) {
+            } else if (!scalar_3op_diff &&
+                       (mn == ZYDIS_MNEMONIC_VMOVSS || mn == ZYDIS_MNEMONIC_VADDSS || mn == ZYDIS_MNEMONIC_VSUBSS ||
+                        mn == ZYDIS_MNEMONIC_VMULSS || mn == ZYDIS_MNEMONIC_VDIVSS || mn == ZYDIS_MNEMONIC_VUCOMISS ||
+                        mn == ZYDIS_MNEMONIC_VFMADD132SS || mn == ZYDIS_MNEMONIC_VFMADD213SS || mn == ZYDIS_MNEMONIC_VFMADD231SS ||
+                        mn == ZYDIS_MNEMONIC_VFMSUB132SS || mn == ZYDIS_MNEMONIC_VFMSUB213SS || mn == ZYDIS_MNEMONIC_VFMSUB231SS ||
+                        mn == ZYDIS_MNEMONIC_VFNMADD132SS || mn == ZYDIS_MNEMONIC_VFNMADD213SS || mn == ZYDIS_MNEMONIC_VFNMADD231SS)) {
                 is_s32 = true;
                 if (mn == ZYDIS_MNEMONIC_VMOVSS && in->ext.op_cnt == 2 && in->ext.op_type[1] == EXT_OP_MEM)
                     z_dst = (uint16_t)(1u << in->ext.op_reg[0]);
@@ -1291,239 +1626,512 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
     }
     lr->flags_live_in = (lr->live_flags_before[0] != 0);
 
-    // ---- Analyze Counted Linear-Stride Memory Loop for 100% #PF-Safe Page Chunking ----
-    // Recognizes single-basic-block loops with a counted latch (`dec r; jnz head` or
-    // `add r, -1; jnz head` or `add idx, step; cmp idx, lim; jb/jne head`) and linear ptr_iv streams.
-    // Loops with internal conditional branches (!lr->single_bb, e.g. XP ole32.dll 0x7ec1272d
-    // `cmp [ecx], 0; je skip; add ax, [edx]`) MUST NOT unconditionally pre-probe guarded streams!
-    if (lr->has_mem_ops && lr->count >= 2 && lr->single_bb && !lr->has_internal_jmp) {
-        const Insn *latch = &lr->list[lr->count - 1];
-        const Insn *prev  = &lr->list[lr->count - 2];
-        // Ensure no internal side-exits (only exit is fall-through of latch) so chunking preserves exact exits
-        bool single_exit = (lr->exit_cnt == 1 && lr->fall_exit_id[lr->count - 1] == 0);
-        for (int i = 0; i < lr->count - 1; i++)
-            if (lr->exit_id[i] >= 0 || lr->fall_exit_id[i] >= 0)
-                single_exit = false;
+    // ---- Analyze Counted Loop, Page-Safe Streams, Stack Fixed Slots, & Strict-Dominance Guarded Mem ----
+    lr->chunk_ok = false;
+    lr->fixed_mem_ok = false;
+    lr->guarded_mem_ok = false;
+    lr->stream_cnt = 0;
+    lr->fixed_probe_cnt = 0;
 
-        int creg = -1, ckind = 0, lreg = -1;
-        int64_t cstep = 0;
-        if (single_exit && latch->op == OP_JCC && latch->target == lr->head_rip && latch->cc == 5 /* JNZ */) {
-            if (prev->op == OP_INCDEC && prev->sub == 1 && prev->rm_reg && prev->sz == ptr_sz) {
-                creg = prev->rm; ckind = 1; cstep = -1;
-            } else if (prev->op == OP_ALU && prev->rm_reg && prev->has_imm && prev->sz == ptr_sz &&
-                       ((prev->sub == ALU_SUB && prev->imm == 1) || (prev->sub == ALU_ADD && prev->imm == -1))) {
-                creg = prev->rm; ckind = 1; cstep = -1;
+    // 1. Identify terminating register loop counter (`dec creg; jnz head`, `add idx, d; cmp idx, lim; jb/jne head`)
+    int creg = -1, ckind = 0, lreg = -1;
+    int64_t cstep = 0;
+    int n_outer_back = 0;
+    for (int b = 0; b < nb; b++)
+        if (bb_has_outer_backedge[b]) n_outer_back++;
+
+    const Insn *latch = (lr->count >= 1) ? &lr->list[lr->count - 1] : NULL;
+    const Insn *prev  = (lr->count >= 2) ? &lr->list[lr->count - 2] : NULL;
+    if (n_outer_back == 1 && latch && latch->op == OP_JCC && latch->target == lr->head_rip && latch->cc == 5 /* JNZ */) {
+        if (prev->op == OP_INCDEC && prev->sub == 1 && prev->rm_reg && prev->sz == ptr_sz) {
+            creg = prev->rm; ckind = 1; cstep = -1;
+        } else if (prev->op == OP_ALU && prev->rm_reg && prev->has_imm && prev->sz == ptr_sz &&
+                   ((prev->sub == ALU_SUB && prev->imm == 1) || (prev->sub == ALU_ADD && prev->imm == -1))) {
+            creg = prev->rm; ckind = 1; cstep = -1;
+        }
+    }
+    if (ckind == 0 && n_outer_back == 1 && lr->count >= 3 && latch->op == OP_JCC &&
+        latch->target == lr->head_rip && (latch->cc == 2 /* JB */ || latch->cc == 5 /* JNE */)) {
+        const Insn *p2 = &lr->list[lr->count - 3];
+        if (prev->op == OP_ALU && prev->sub == ALU_CMP && prev->rm_reg && !prev->has_imm && prev->sz == ptr_sz) {
+            int r_lhs = prev->to_reg ? prev->reg : prev->rm;
+            int r_rhs = prev->to_reg ? prev->rm  : prev->reg;
+            int64_t d = 0;
+            if (insn_is_const_ptr_bump(p2, r_lhs, &d, lr->compat) && d > 0 && !(lr->gpr_write_mask & (1u << r_rhs))) {
+                creg = r_lhs; lreg = r_rhs; ckind = 2; cstep = d;
             }
         }
-        // Check `add idx, step; cmp lim, idx / cmp idx, lim; jb/jne head`
-        if (ckind == 0 && single_exit && lr->count >= 3 && latch->op == OP_JCC &&
-            latch->target == lr->head_rip && (latch->cc == 2 /* JB */ || latch->cc == 5 /* JNE */)) {
-            const Insn *p2 = &lr->list[lr->count - 3];
-            if (prev->op == OP_ALU && prev->sub == ALU_CMP && prev->rm_reg && !prev->has_imm && prev->sz == ptr_sz) {
-                int r_lhs = prev->to_reg ? prev->reg : prev->rm;
-                int r_rhs = prev->to_reg ? prev->rm  : prev->reg;
-                int64_t d = 0;
-                if (insn_is_const_ptr_bump(p2, r_lhs, &d, lr->compat) && d > 0 && !(lr->gpr_write_mask & (1u << r_rhs))) {
-                    creg = r_lhs; lreg = r_rhs; ckind = 2; cstep = d;
-                }
+    }
+    // Multi-backedge counted loop (e.g. if { ... dec rcx; jnz head; } else { ... dec rcx; jnz head; })
+    bool multi_back_counted = false;
+    if (ckind == 0 && n_outer_back > 1 && !has_inner_backedge) {
+        int candidate_reg = -1;
+        bool all_dec = true;
+        for (int b = 0; b < nb && all_dec; b++) {
+            if (!bb_has_outer_backedge[b]) continue;
+            int ei = bb_end[b];
+            if (ei - bb_start[b] < 1) { all_dec = false; break; }
+            const Insn *jl = &lr->list[ei];
+            const Insn *dl = &lr->list[ei - 1];
+            int r = -1;
+            if (jl->op == OP_JCC && jl->target == lr->head_rip && jl->cc == 5) {
+                if (dl->op == OP_INCDEC && dl->sub == 1 && dl->rm_reg && dl->sz == ptr_sz)
+                    r = dl->rm;
+                else if (dl->op == OP_ALU && dl->rm_reg && dl->has_imm && dl->sz == ptr_sz &&
+                         ((dl->sub == ALU_SUB && dl->imm == 1) || (dl->sub == ALU_ADD && dl->imm == -1)))
+                    r = dl->rm;
             }
+            if (r < 0 || (candidate_reg >= 0 && candidate_reg != r)) { all_dec = false; break; }
+            candidate_reg = r;
         }
+        if (all_dec && candidate_reg >= 0) {
+            creg = candidate_reg;
+            multi_back_counted = true;
+        }
+    }
 
-        // Verify counter isn't modified anywhere else in the loop and no flags are live across backedge into body
-        if (ckind != 0) {
-            int cwrites = 0;
-            for (int i = 0; i < lr->count; i++) {
-                uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
-                insn_rw_masks(&lr->list[i], &gr, &gw, &xr, &xw);
-                if (gw & (1u << creg)) cwrites++;
+    bool counted_ok = false;
+    if (creg >= 0 && !has_inner_backedge) {
+        int cwrites = 0;
+        for (int i = 0; i < lr->count; i++) {
+            uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
+            insn_rw_masks(&lr->list[i], &gr, &gw, &xr, &xw);
+            if (gw & (1u << creg)) cwrites++;
+        }
+        if (multi_back_counted)
+            counted_ok = (cwrites == n_outer_back);
+        else
+            counted_ok = (cwrites == 1);
+    }
+
+    bool body_reads_entry_flags = false;
+    if (counted_ok) {
+        uint8_t written_so_far = 0;
+        for (int i = 0; i < lr->count; i++) {
+            if (lr->is_bb_head[i] && i > 0) written_so_far = 0; // conservative across branch joins
+            if (i == 0 && (lr->list[i].reads & ~written_so_far) != 0)
+                body_reads_entry_flags = true;
+            written_so_far |= lr->list[i].writes;
+        }
+    }
+
+    // 2. Classify every memory access in the loop:
+    //    - Unconditional BB (bb_0 or must-execute post-dom): MUST be linear stream (chunk_ok) or stack slot (fixed_mem_ok).
+    //    - Conditional BB (!uncond_bb, strictly guarded by in-loop branch): allowed under guarded_mem_ok when counted_ok.
+    if (lr->has_mem_ops && counted_ok && !has_inner_backedge) {
+        bool all_uncond_safe = true;
+        bool has_guarded_mem = false;
+        for (int i = 0; i < lr->count && all_uncond_safe; i++) {
+            const Insn *in = &lr->list[i];
+            if (!in->memop) continue;
+            bool addr_bad = lr->compat ? (in->seg != 0 || in->addr16) : (in->seg != 0 || in->addr32 || in->addr16);
+            if (addr_bad) { all_uncond_safe = false; break; }
+
+            if (!uncond_bb[bb_of[i]]) {
+                // Strictly inside a guarded conditional branch (`!single_bb`)
+                has_guarded_mem = true;
+                continue;
             }
-            // Check flags are NOT read inside loop body before being written (DEC preserves CF, which is only live-out)
-            bool body_reads_entry_flags = false;
-            uint8_t written_so_far = 0;
-            for (int i = 0; i < lr->count; i++) {
-                if ((lr->list[i].reads & ~written_so_far) != 0)
-                    body_reads_entry_flags = true;
-                written_so_far |= lr->list[i].writes;
+            if (in->riprel) {
+                all_uncond_safe = false;
+                break;
             }
-            if (cwrites == 1 && !body_reads_entry_flags) {
-                // Collect all memory accesses and ensure every one is a linear stream with positive constant stride!
-                bool all_linear = true;
-                for (int i = 0; i < lr->count && all_linear; i++) {
-                    const Insn *in = &lr->list[i];
-                    if (!in->memop) continue;
-                    bool addr_bad = lr->compat ? (in->seg != 0 || in->addr16) : (in->seg != 0 || in->addr32 || in->addr16);
-                    if (addr_bad) { all_linear = false; break; }
-                    if (in->riprel) {
-                        // RIP-relative data page could demand-fault (#PF) without a page probe.
-                        all_linear = false;
-                        break;
-                    }
-                    int breg = -1;
-                    int64_t stride = 0;
-                    int64_t disp = in->disp;
-                    int acc_sz = mem_access_bytes(in);
+            // Check 2a: Stack-frame invariant base slot (ESP/RSP=4 disp>=0, EBP/RBP=5)
+            if (!in->no_base && in->no_index && (in->base == 4 || in->base == 5) &&
+                !(lr->gpr_write_mask & (1u << in->base))) {
+                int acc_sz = mem_access_bytes(in);
+                int64_t d0 = in->disp;
+                int64_t d1 = in->disp + acc_sz;
+                if (acc_sz > 0 && d0 >= -4095 && d1 <= 4096 && !(in->base == 4 && d0 < 0)) {
                     bool is_wr = insn_writes_mem(in);
-
-                    if (!in->no_base && in->no_index && (cand_ptr_iv & (1u << in->base))) {
-                        breg = in->base;
-                        // Sum all constant bumps to breg in loop, tracking pre-access bumps
-                        // so pre-increment loops (`add ptr, 4; mov [ptr]`) cannot escape the probed 4 KiB page!
-                        int bumps = 0;
-                        int64_t pre_bump = 0;
-                        for (int j = 0; j < lr->count; j++) {
-                            int64_t d = 0;
-                            uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
-                            insn_rw_masks(&lr->list[j], &gr, &gw, &xr, &xw);
-                            if (gw & (1u << breg)) {
-                                if (insn_is_const_ptr_bump(&lr->list[j], breg, &d, lr->compat)) {
-                                    stride += d;
-                                    if (j < i) pre_bump += d;
-                                    bumps++;
-                                } else {
-                                    all_linear = false;
-                                    break;
-                                }
-                            }
+                    int fi = -1;
+                    for (int k = 0; k < lr->fixed_probe_cnt; k++)
+                        if (lr->fixed_probes[k].base_reg == in->base) { fi = k; break; }
+                    if (fi < 0) {
+                        if (lr->fixed_probe_cnt >= T3_MAX_STREAMS) { all_uncond_safe = false; break; }
+                        fi = lr->fixed_probe_cnt++;
+                        lr->fixed_probes[fi].base_reg = in->base;
+                        lr->fixed_probes[fi].min_disp = d0;
+                        lr->fixed_probes[fi].max_end = d1;
+                        lr->fixed_probes[fi].is_write = is_wr;
+                    } else {
+                        if (d0 < lr->fixed_probes[fi].min_disp) lr->fixed_probes[fi].min_disp = d0;
+                        if (d1 > lr->fixed_probes[fi].max_end) lr->fixed_probes[fi].max_end = d1;
+                        if (is_wr) lr->fixed_probes[fi].is_write = true;
+                    }
+                    continue;
+                }
+            }
+            // Check 2b: Unconditional linear ptr_iv stream (ckind == 1 && !body_reads_entry_flags)
+            if (ckind == 1 && !body_reads_entry_flags && !in->no_base && in->no_index &&
+                (cand_ptr_iv & (1u << in->base))) {
+                int breg = in->base;
+                int64_t stride = 0;
+                int64_t disp = in->disp;
+                int acc_sz = mem_access_bytes(in);
+                bool is_wr = insn_writes_mem(in);
+                int bumps = 0;
+                int64_t pre_bump = 0;
+                bool stream_ok = true;
+                for (int j = 0; j < lr->count; j++) {
+                    int64_t d = 0;
+                    uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
+                    insn_rw_masks(&lr->list[j], &gr, &gw, &xr, &xw);
+                    if (gw & (1u << breg)) {
+                        if (!uncond_bb[bb_of[j]]) { stream_ok = false; break; }
+                        if (insn_is_const_ptr_bump(&lr->list[j], breg, &d, lr->compat)) {
+                            stride += d;
+                            if (j < i) pre_bump += d;
+                            bumps++;
+                        } else {
+                            stream_ok = false;
+                            break;
                         }
-                        disp += pre_bump;
-                        if (bumps == 0 || stride <= 0) all_linear = false;
-                    } else if (!in->no_base && !in->no_index && ckind == 2 &&
-                               in->index == creg && (cand_ptr_base & (1u << in->base))) {
-                        all_linear = false;
-                    } else {
-                        all_linear = false;
                     }
-                    if (!all_linear) break;
+                }
+                disp += pre_bump;
+                if (!stream_ok || bumps == 0 || stride <= 0 || stride > 2048 || disp < 0 || disp + acc_sz > stride) {
+                    all_uncond_safe = false;
+                    break;
+                }
+                int si = -1;
+                for (int k = 0; k < lr->stream_cnt; k++)
+                    if (lr->streams[k].base_reg == breg) { si = k; break; }
+                if (si < 0) {
+                    if (lr->stream_cnt >= T3_MAX_STREAMS) { all_uncond_safe = false; break; }
+                    si = lr->stream_cnt++;
+                    lr->streams[si].base_reg = breg;
+                    lr->streams[si].stride = stride;
+                    lr->streams[si].min_disp = disp;
+                    lr->streams[si].max_end = disp + acc_sz;
+                    lr->streams[si].is_write = is_wr;
+                } else {
+                    if (disp < lr->streams[si].min_disp) lr->streams[si].min_disp = disp;
+                    if (disp + acc_sz > lr->streams[si].max_end) lr->streams[si].max_end = disp + acc_sz;
+                    if (is_wr) lr->streams[si].is_write = true;
+                }
+            } else {
+                all_uncond_safe = false;
+            }
+        }
 
-                    // Merge into lr->streams[]
-                    int si = -1;
+        for (int k = 0; k < lr->fixed_probe_cnt && all_uncond_safe; k++) {
+            if (lr->fixed_probes[k].max_end - lr->fixed_probes[k].min_disp > 4096)
+                all_uncond_safe = false;
+        }
+        if (all_uncond_safe) {
+            if (lr->stream_cnt > 0 && ckind == 1 && !body_reads_entry_flags) {
+                lr->chunk_ok = true;
+                lr->counter_reg = creg;
+                lr->counter_kind = ckind;
+                lr->limit_reg = lreg;
+                lr->counter_step = cstep;
+                lr->first_mem_at_head = lr->list[0].memop;
+                if (lr->compat) {
+                    uint16_t smask = 0;
                     for (int k = 0; k < lr->stream_cnt; k++)
-                        if (lr->streams[k].base_reg == breg) { si = k; break; }
-                    if (si < 0) {
-                        if (lr->stream_cnt >= T3_MAX_STREAMS) { all_linear = false; break; }
-                        si = lr->stream_cnt++;
-                        lr->streams[si].base_reg = breg;
-                        lr->streams[si].stride = stride;
-                        lr->streams[si].min_disp = disp;
-                        lr->streams[si].max_end = disp + acc_sz;
-                        lr->streams[si].is_write = is_wr;
-                    } else {
-                        if (disp < lr->streams[si].min_disp) lr->streams[si].min_disp = disp;
-                        if (disp + acc_sz > lr->streams[si].max_end) lr->streams[si].max_end = disp + acc_sz;
-                        if (is_wr) lr->streams[si].is_write = true;
+                        smask |= (uint16_t)(1u << lr->streams[k].base_reg);
+                    lr->ptr_iv_mask = smask;
+                }
+            }
+            if (lr->fixed_probe_cnt > 0 && !lr->chunk_ok)
+                lr->fixed_mem_ok = true;
+            if (has_guarded_mem && !lr->single_bb)
+                lr->guarded_mem_ok = true;
+        } else {
+            lr->stream_cnt = 0;
+            lr->fixed_probe_cnt = 0;
+        }
+    }
+
+    // Check 2c: Must-execute diamond invariant-base probes (e.g. if/else where BOTH arms access `[base+d]`):
+    // Guaranteed non-null on iter 0; pre-probing min..max covers all guarded arms on that base safely.
+    if (lr->has_mem_ops && !has_inner_backedge && nb >= 3) {
+        for (int b = 0; b < nb; b++) {
+            if (!uncond_bb[b]) continue;
+            int ei = bb_end[b];
+            const Insn *jb = &lr->list[ei];
+            if (jb->op != OP_JCC || lr->tgt_idx[ei] < 0 || lr->fall_exit_id[ei] >= 0 || ei + 1 >= lr->count)
+                continue;
+            int tb = bb_of[lr->tgt_idx[ei]];
+            int fb = bb_of[ei + 1];
+            if (tb == fb || tb == 0 || fb == 0) continue;
+            // Collect loop-invariant bases unconditionally read/written in tb AND in fb
+            uint16_t t_bases = 0, f_bases = 0;
+            for (int j = bb_start[tb]; j <= bb_end[tb]; j++) {
+                const Insn *ij = &lr->list[j];
+                bool addr_bad = lr->compat ? (ij->seg != 0 || ij->addr16) : (ij->seg != 0 || ij->addr32 || ij->addr16);
+                if (ij->memop && !addr_bad && !ij->riprel && !ij->no_base && ij->no_index &&
+                    !(lr->gpr_write_mask & (1u << ij->base)) && ij->disp >= -256 && ij->disp <= 256)
+                    t_bases |= (uint16_t)(1u << ij->base);
+            }
+            for (int j = bb_start[fb]; j <= bb_end[fb]; j++) {
+                const Insn *ij = &lr->list[j];
+                bool addr_bad = lr->compat ? (ij->seg != 0 || ij->addr16) : (ij->seg != 0 || ij->addr32 || ij->addr16);
+                if (ij->memop && !addr_bad && !ij->riprel && !ij->no_base && ij->no_index &&
+                    !(lr->gpr_write_mask & (1u << ij->base)) && ij->disp >= -256 && ij->disp <= 256)
+                    f_bases |= (uint16_t)(1u << ij->base);
+            }
+            uint16_t both_bases = t_bases & f_bases;
+            for (int r = 0; r < max_gpr && both_bases; r++) {
+                if (!(both_bases & (1u << r))) continue;
+                int64_t min_d = 4096, max_e = -4096;
+                bool any_wr = false;
+                for (int j = 0; j < lr->count; j++) {
+                    const Insn *ij = &lr->list[j];
+                    bool addr_bad = lr->compat ? (ij->seg != 0 || ij->addr16) : (ij->seg != 0 || ij->addr32 || ij->addr16);
+                    if (ij->memop && !addr_bad && !ij->riprel && !ij->no_base && ij->no_index && ij->base == r) {
+                        int asz = mem_access_bytes(ij);
+                        if (ij->disp < min_d) min_d = ij->disp;
+                        if (ij->disp + asz > max_e) max_e = ij->disp + asz;
+                        if (insn_writes_mem(ij)) any_wr = true;
                     }
                 }
-                // Require non-negative displacements and access span <= stride for clean page-chunk arithmetic
-                for (int k = 0; k < lr->stream_cnt; k++) {
-                    if (lr->streams[k].min_disp < 0 || lr->streams[k].max_end > lr->streams[k].stride ||
-                        lr->streams[k].stride > 256 || (lr->streams[k].stride & (lr->streams[k].stride - 1)) != 0)
-                        all_linear = false;
-                }
-                if (all_linear && lr->stream_cnt > 0 && ckind == 1 &&
-                    lr->single_bb && !lr->has_internal_jmp && lr->exit_cnt == 1) {
-                    lr->chunk_ok = true;
-                    lr->counter_reg = creg;
-                    lr->counter_kind = ckind;
-                    lr->limit_reg = lreg;
-                    lr->counter_step = cstep;
-                    lr->first_mem_at_head = lr->list[0].memop;
-                    // In 32-bit mode, promote ONLY page-chunked linear stream bases to ptr_iv (100% wrap-safe & vectorizable!).
-                    if (lr->compat) {
-                        uint16_t smask = 0;
-                        for (int k = 0; k < lr->stream_cnt; k++)
-                            smask |= (uint16_t)(1u << lr->streams[k].base_reg);
-                        lr->ptr_iv_mask = smask;
+                if (max_e > min_d && max_e - min_d <= 256 && lr->fixed_probe_cnt < T3_MAX_STREAMS) {
+                    int fi = -1;
+                    for (int k = 0; k < lr->fixed_probe_cnt; k++)
+                        if (lr->fixed_probes[k].base_reg == r) { fi = k; break; }
+                    if (fi < 0) {
+                        fi = lr->fixed_probe_cnt++;
+                        lr->fixed_probes[fi].base_reg = r;
+                        lr->fixed_probes[fi].min_disp = min_d;
+                        lr->fixed_probes[fi].max_end = max_e;
+                        lr->fixed_probes[fi].is_write = any_wr;
                     }
                 }
             }
         }
     }
 
-    // ---- Analyze Stack-Frame Fixed-Base Memory Accesses (e.g. 32-bit [ebp-disp], [esp+disp] spills) ----
-    // STRICT safety invariant: ONLY permit fixed-address memory ops when:
-    //   1) EVERY memory operand uses stack-frame base ESP/RSP (4, disp >= 0) or EBP/RBP (5) — NEVER general
-    //      pointers like EDX/EAX (blocks Windows KUSER_SHARED_DATA seqlocks & shared-struct spinlocks!).
-    //   2) The loop has a proven single-exit register counter (`dec creg; jnz head` or `sub/add creg, 1/-1; jnz`)
-    //      with creg written ONLY at the latch — guarantees termination independent of memory so LLVM -O3 LICM
-    //      can NEVER hoist a memory load into an infinite `b #0` loop!
-    lr->fixed_mem_ok = false;
-    lr->fixed_probe_cnt = 0;
-    if (lr->has_mem_ops && !lr->chunk_ok && lr->count >= 2 && !lr->has_inner_backedge) {
-        const Insn *latch = &lr->list[lr->count - 1];
-        const Insn *prev  = &lr->list[lr->count - 2];
-        bool single_exit = (lr->exit_cnt == 1 && lr->fall_exit_id[lr->count - 1] == 0);
-        for (int i = 0; i < lr->count - 1 && single_exit; i++)
-            if (lr->exit_id[i] >= 0 || lr->fall_exit_id[i] >= 0)
-                single_exit = false;
-        int fcreg = -1;
-        if (single_exit && latch->op == OP_JCC && latch->target == lr->head_rip && latch->cc == 5 /* JNZ */) {
-            if (prev->op == OP_INCDEC && prev->sub == 1 && prev->rm_reg && prev->sz == ptr_sz)
-                fcreg = prev->rm;
-            else if (prev->op == OP_ALU && prev->rm_reg && prev->has_imm && prev->sz == ptr_sz &&
-                     ((prev->sub == ALU_SUB && prev->imm == 1) || (prev->sub == ALU_ADD && prev->imm == -1)))
-                fcreg = prev->rm;
-        }
-        bool counted_ok = false;
-        if (fcreg >= 0) {
-            int fcwrites = 0;
-            for (int i = 0; i < lr->count; i++) {
-                uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
-                insn_rw_masks(&lr->list[i], &gr, &gw, &xr, &xw);
-                if (gw & (1u << fcreg)) fcwrites++;
-            }
-            counted_ok = (fcwrites == 1);
-        }
-        if (counted_ok) {
-            bool all_stack_fixed = true;
-            for (int i = 0; i < lr->count && all_stack_fixed; i++) {
-                const Insn *in = &lr->list[i];
-                if (!in->memop) continue;
-                bool addr_bad = lr->compat ? (in->seg != 0 || in->addr16) : (in->seg != 0 || in->addr32 || in->addr16);
-                if (addr_bad || in->riprel || in->no_base || !in->no_index) {
-                    all_stack_fixed = false;
-                    break;
-                }
-                if (in->base != 4 && in->base != 5) { // Strictly ESP/RSP (4) or EBP/RBP (5)
-                    all_stack_fixed = false;
-                    break;
-                }
-                if (lr->gpr_write_mask & (1u << in->base)) {
-                    all_stack_fixed = false;
-                    break;
-                }
+    // Check if ALL conditional memory ops in `!uncond_bb` are strictly covered by probed streams/fixed_probes
+    bool all_cond_covered = true;
+    bool has_any_guarded = false;
+    if (lr->has_mem_ops && !has_inner_backedge) {
+        for (int i = 0; i < lr->count; i++) {
+            const Insn *in = &lr->list[i];
+            if (!in->memop || uncond_bb[bb_of[i]]) continue;
+            has_any_guarded = true;
+            bool covered = false;
+            bool addr_bad = lr->compat ? (in->seg != 0 || in->addr16) : (in->seg != 0 || in->addr32 || in->addr16);
+            if (!addr_bad && !in->riprel && !in->no_base && in->no_index) {
                 int acc_sz = mem_access_bytes(in);
-                int64_t d0 = in->disp;
-                int64_t d1 = in->disp + acc_sz;
-                if (acc_sz <= 0 || d0 < -4095 || d1 > 4096 || (in->base == 4 && d0 < 0)) {
-                    all_stack_fixed = false;
-                    break;
+                int64_t d0 = in->disp, d1 = in->disp + acc_sz;
+                for (int k = 0; k < lr->fixed_probe_cnt && !covered; k++) {
+                    if (lr->fixed_probes[k].base_reg == in->base &&
+                        d0 >= lr->fixed_probes[k].min_disp && d1 <= lr->fixed_probes[k].max_end &&
+                        (!insn_writes_mem(in) || lr->fixed_probes[k].is_write))
+                        covered = true;
                 }
-                bool is_wr = insn_writes_mem(in);
-                int fi = -1;
-                for (int k = 0; k < lr->fixed_probe_cnt; k++) {
-                    if (lr->fixed_probes[k].base_reg == in->base) { fi = k; break; }
-                }
-                if (fi < 0) {
-                    if (lr->fixed_probe_cnt >= T3_MAX_STREAMS) { all_stack_fixed = false; break; }
-                    fi = lr->fixed_probe_cnt++;
-                    lr->fixed_probes[fi].base_reg = in->base;
-                    lr->fixed_probes[fi].min_disp = d0;
-                    lr->fixed_probes[fi].max_end = d1;
-                    lr->fixed_probes[fi].is_write = is_wr;
-                } else {
-                    if (d0 < lr->fixed_probes[fi].min_disp) lr->fixed_probes[fi].min_disp = d0;
-                    if (d1 > lr->fixed_probes[fi].max_end) lr->fixed_probes[fi].max_end = d1;
-                    if (is_wr) lr->fixed_probes[fi].is_write = true;
+                for (int k = 0; k < lr->stream_cnt && !covered && lr->chunk_ok; k++) {
+                    if (lr->streams[k].base_reg == in->base &&
+                        d0 >= lr->streams[k].min_disp && d1 <= lr->streams[k].max_end &&
+                        (!insn_writes_mem(in) || lr->streams[k].is_write))
+                        covered = true;
                 }
             }
-            for (int k = 0; k < lr->fixed_probe_cnt && all_stack_fixed; k++) {
-                if (lr->fixed_probes[k].max_end - lr->fixed_probes[k].min_disp > 4096)
-                    all_stack_fixed = false;
+            if (!covered) { all_cond_covered = false; break; }
+        }
+    }
+    if (lr->has_mem_ops && has_any_guarded && !all_cond_covered) {
+        lr->guarded_mem_ok = false;
+        lr->chunk_ok = false;
+        lr->fixed_mem_ok = false;
+        lr->stream_cnt = 0;
+        lr->fixed_probe_cnt = 0;
+    }
+
+    // Read-Only / Zero-Store Entry-Snapshot Deopt (`T3_DEOPT_RO`):
+    // Any read-only loop (`!has_mem_writes`) that is NOT an uncounted spin-wait (must make register/counter progress)
+    // and isn't already covered by chunk_ok/fixed_mem_ok runs at full LLVM speed with 0 pre-probes and deopts cleanly on #PF!
+    lr->deopt_ro = false;
+    if (lr->has_mem_ops && !lr->has_mem_writes && !lr->chunk_ok && !lr->fixed_mem_ok &&
+        (!has_inner_backedge || lr->nested_inner_ok)) {
+        bool has_alu_progress = counted_ok || lr->nested_inner_ok;
+        for (int i = 0; i < lr->count && !has_alu_progress; i++) {
+            const Insn *in = &lr->list[i];
+            if (in->op == OP_INCDEC || in->op == OP_SHIFT || in->op == OP_SHD || in->op == OP_LEA ||
+                in->op == OP_JRCXZ || (in->op == OP_ALU && in->sub != ALU_CMP && in->sub != ALU_TEST)) {
+                has_alu_progress = true;
             }
-            if (all_stack_fixed && lr->fixed_probe_cnt > 0) {
-                lr->fixed_mem_ok = true;
-            } else {
-                lr->fixed_probe_cnt = 0;
+        }
+        bool has_ptr_chase = (used_as_base & lr->gpr_write_mask) != 0;
+        if (has_alu_progress || has_ptr_chase)
+            lr->deopt_ro = true;
+    }
+
+    // Reject if any OP_CALL sits inside an unconditional BB (cannot cold-exit)
+    bool has_uncond_call = false;
+    for (int i = 0; i < lr->count; i++) {
+        if (lr->list[i].op == OP_CALL && uncond_bb[bb_of[i]]) {
+            lr->exit_id[i] = -1;
+            has_uncond_call = true;
+        }
+    }
+    if (has_uncond_call) {
+        lr->chunk_ok = false;
+        lr->fixed_mem_ok = false;
+        lr->guarded_mem_ok = false;
+        lr->deopt_ro = false;
+    }
+
+    // ---- Exact Upward-Exposed Live-In Analysis + Direct Register-Passing ABI Plan ----
+    uint16_t gpr_li = 0, xmm_li = 0, ymm_li = 0;
+    uint16_t gpr_def0 = 0, xmm_def0 = 0, ymm_def0 = 0;
+    int b0_end = (nb > 0) ? bb_end[0] : (lr->count - 1);
+    for (int i = 0; i < lr->count; i++) {
+        const Insn *in = &lr->list[i];
+        if (in->op == OP_CALL) continue;
+        uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
+        insn_rw_masks(in, &gr, &gw, &xr, &xw);
+        uint16_t yr = 0, yw = 0, vxw = 0;
+        insn_ymm_masks(in, &yr, &yw, &vxw);
+
+        bool self_zero_gpr = (in->op == OP_ALU && in->sub == ALU_XOR && !in->has_imm &&
+                              in->rm_reg && in->reg == in->rm && in->sz >= 4);
+        if (self_zero_gpr)
+            gr &= (uint16_t)~(1u << in->reg);
+
+        bool self_zero_sse = (in->op == OP_SSE && in->sub == 0 && (in->opc == 0x57 || in->opc == 0xEF) &&
+                              in->rm_reg && in->reg == in->rm);
+        if (self_zero_sse)
+            xr &= (uint16_t)~(1u << in->reg);
+
+        bool self_zero_vex = (in->op == OP_EXT &&
+                              (in->ext.mnem == ZYDIS_MNEMONIC_VPXOR || in->ext.mnem == ZYDIS_MNEMONIC_VPXORD ||
+                               in->ext.mnem == ZYDIS_MNEMONIC_VPXORQ || in->ext.mnem == ZYDIS_MNEMONIC_VXORPS ||
+                               in->ext.mnem == ZYDIS_MNEMONIC_VXORPD) &&
+                              in->ext.op_cnt == 3 &&
+                              in->ext.op_type[1] == EXT_OP_VEC && in->ext.op_type[2] == EXT_OP_VEC &&
+                              in->ext.op_reg[1] == in->ext.op_reg[2]);
+        if (self_zero_vex) {
+            uint16_t zm = (uint16_t)(1u << in->ext.op_reg[1]);
+            xr &= (uint16_t)~zm;
+            yr &= (uint16_t)~zm;
+        }
+
+        gpr_li |= (uint16_t)(gr & ~gpr_def0);
+        xmm_li |= (uint16_t)((xr | yr) & ~xmm_def0);
+        ymm_li |= (uint16_t)(yr & ~ymm_def0);
+
+        if (i <= b0_end) {
+            if (in->sz >= 4 && (in->op == OP_MOV || in->op == OP_MOVZX || in->op == OP_MOVSX ||
+                                in->op == OP_LEA || self_zero_gpr ||
+                                in->op == OP_POPCNT || in->op == OP_TZCNT || in->op == OP_LZCNT)) {
+                gpr_def0 |= gw;
+            }
+            if (in->op == OP_EXT) {
+                u16 mn = in->ext.mnem;
+                bool is_vz = (mn == ZYDIS_MNEMONIC_VZEROUPPER);
+                bool is_sc_mem = (mn == ZYDIS_MNEMONIC_VMOVSS || mn == ZYDIS_MNEMONIC_VMOVSD) &&
+                                 in->ext.op_cnt == 2 && in->ext.op_type[1] == EXT_OP_MEM;
+                bool is_sc_partial = (mn == ZYDIS_MNEMONIC_VMOVSS || mn == ZYDIS_MNEMONIC_VMOVSD ||
+                                      mn == ZYDIS_MNEMONIC_VADDSS || mn == ZYDIS_MNEMONIC_VSUBSS ||
+                                      mn == ZYDIS_MNEMONIC_VMULSS || mn == ZYDIS_MNEMONIC_VDIVSS ||
+                                      mn == ZYDIS_MNEMONIC_VMINSS || mn == ZYDIS_MNEMONIC_VMAXSS ||
+                                      mn == ZYDIS_MNEMONIC_VSQRTSS || mn == ZYDIS_MNEMONIC_VADDSD ||
+                                      mn == ZYDIS_MNEMONIC_VSUBSD || mn == ZYDIS_MNEMONIC_VMULSD ||
+                                      mn == ZYDIS_MNEMONIC_VDIVSD || mn == ZYDIS_MNEMONIC_VMINSD ||
+                                      mn == ZYDIS_MNEMONIC_VMAXSD || mn == ZYDIS_MNEMONIC_VSQRTSD ||
+                                      mn == ZYDIS_MNEMONIC_VFMADD132SS || mn == ZYDIS_MNEMONIC_VFMADD213SS || mn == ZYDIS_MNEMONIC_VFMADD231SS ||
+                                      mn == ZYDIS_MNEMONIC_VFMADD132SD || mn == ZYDIS_MNEMONIC_VFMADD213SD || mn == ZYDIS_MNEMONIC_VFMADD231SD) &&
+                                     !is_sc_mem;
+                uint16_t full_vxw = (is_vz || is_sc_partial) ? 0 : vxw;
+                ymm_def0 |= yw | full_vxw;
+                xmm_def0 |= yw | full_vxw;
+            } else if (in->op == OP_SSE && in->sub == 0) {
+                bool full_xmm = self_zero_sse ||
+                                ((in->opc == 0x10 || in->opc == 0x28 || in->opc == 0x6F) &&
+                                 (in->pfx == 0 || in->pfx == 0x66)) ||
+                                ((in->opc == 0x10 && !in->rm_reg) && single_bb);
+                if (full_xmm) xmm_def0 |= xw;
+            }
+        }
+    }
+    // Any conditionally written reg without guaranteed prior full write in bb_0 must remain live-in
+    // so common_exit preserves its entry value on untaken branches.
+    gpr_li |= (uint16_t)(lr->gpr_write_mask & ~gpr_def0);
+    xmm_li |= (uint16_t)(lr->xmm_write_mask & ~xmm_def0);
+    ymm_li |= (uint16_t)(lr->ymm256_write_mask & ~ymm_def0);
+    // Scalar XMM ops without zero_hi preserve upper lanes from entry XMM.
+    xmm_li |= (uint16_t)((lr->xmm_s64_mask | lr->xmm_s32_mask) & ~lr->xmm_zero_hi_mask);
+    // Any YMM slot promoted to <32 x i8> MUST preload entry XMM+YMM_hi if its low 128 XMM was live-in!
+    ymm_li |= (uint16_t)(xmm_li & (lr->ymm256_read_mask | lr->ymm256_write_mask));
+    if (lr->compat) {
+        gpr_li &= 0x00FFu;
+        xmm_li &= 0x00FFu;
+        ymm_li &= 0x00FFu;
+    }
+    lr->gpr_live_in_mask = gpr_li;
+    lr->xmm_live_in_mask = xmm_li;
+    lr->ymm256_live_in_mask = ymm_li;
+
+    lr->n_reg_args = 0;
+    uint16_t added_g = 0;
+    if (lr->chunk_ok && ((lr->gpr_live_in_mask | lr->gpr_write_mask) & (1u << lr->counter_reg))) {
+        lr->reg_args[lr->n_reg_args++] = lr->counter_reg;
+        added_g |= (uint16_t)(1u << lr->counter_reg);
+    }
+    for (int k = 0; k < lr->stream_cnt && lr->n_reg_args < 7; k++) {
+        int b = lr->streams[k].base_reg;
+        if ((gpr_li & (1u << b)) && !(added_g & (1u << b))) {
+            lr->reg_args[lr->n_reg_args++] = b;
+            added_g |= (uint16_t)(1u << b);
+        }
+    }
+    for (int r = 0; r < max_gpr && lr->n_reg_args < 7; r++) {
+        if ((gpr_li & (1u << r)) && ((lr->ptr_iv_mask | lr->ptr_base_mask) & (1u << r)) && !(added_g & (1u << r))) {
+            lr->reg_args[lr->n_reg_args++] = r;
+            added_g |= (uint16_t)(1u << r);
+        }
+    }
+    for (int r = 0; r < max_gpr && lr->n_reg_args < 7; r++) {
+        if ((gpr_li & (1u << r)) && !(added_g & (1u << r))) {
+            lr->reg_args[lr->n_reg_args++] = r;
+            added_g |= (uint16_t)(1u << r);
+        }
+    }
+
+    lr->ret_gpr = -1;
+    uint16_t wr_gpr_arch = lr->compat ? (lr->gpr_write_mask & 0x00FFu) : lr->gpr_write_mask;
+    if (lr->chunk_ok && (wr_gpr_arch & (1u << lr->counter_reg))) {
+        lr->ret_gpr = lr->counter_reg;
+    } else if (wr_gpr_arch) {
+        for (int r = 0; r < max_gpr; r++) {
+            if (wr_gpr_arch & (1u << r)) { lr->ret_gpr = r; break; }
+        }
+    }
+
+    lr->n_vec_args = 0;
+    uint16_t all_ymms_l = lr->ymm256_read_mask | lr->ymm256_write_mask;
+    lr->pass_ctx_ymm_hi = (!lr->legacy32 && ((all_ymms_l & 0xFF00u) != 0) && lr->n_reg_args < 7);
+    uint16_t all_xmms_l = (lr->xmm_read_mask | lr->xmm_write_mask) & (uint16_t)~all_ymms_l;
+    bool uses_fp = (lr->xmm_read_mask | lr->xmm_write_mask | lr->ymm256_read_mask | lr->ymm256_write_mask) != 0 || lr->uses_vex;
+    if (uses_fp) {
+        for (int x = 0; x < max_gpr && lr->n_vec_args < 8; x++) {
+            if ((all_ymms_l & (1u << x)) && (lr->ymm256_live_in_mask & (1u << x))) {
+                int vi = lr->n_vec_args++;
+                lr->vec_args[vi].reg = (uint8_t)x;
+                lr->vec_args[vi].half = 0;
+                lr->vec_args[vi].kind = 0;
+            }
+        }
+        for (int x = 0; x < max_gpr && lr->n_vec_args < 8; x++) {
+            if ((all_xmms_l & (1u << x)) && (lr->xmm_live_in_mask & (1u << x))) {
+                uint8_t kind = 0;
+                if ((lr->xmm_s64_mask & (1u << x)) && (lr->xmm_zero_hi_mask & (1u << x))) kind = 1;
+                else if ((lr->xmm_s32_mask & (1u << x)) && (lr->xmm_zero_hi_mask & (1u << x))) kind = 2;
+                int vi = lr->n_vec_args++;
+                lr->vec_args[vi].reg = (uint8_t)x;
+                lr->vec_args[vi].half = 0;
+                lr->vec_args[vi].kind = kind;
+            }
+        }
+        for (int x = 0; x < 8 && lr->n_vec_args < 8; x++) {
+            if ((all_ymms_l & (1u << x)) && (lr->ymm256_live_in_mask & (1u << x))) {
+                int vi = lr->n_vec_args++;
+                lr->vec_args[vi].reg = (uint8_t)x;
+                lr->vec_args[vi].half = 1;
+                lr->vec_args[vi].kind = 0;
             }
         }
     }
@@ -1537,8 +2145,8 @@ typedef struct {
     bool need_ctpop8;
     bool need_uadd[4], need_sadd[4], need_usub[4], need_ssub[4], need_smul[4];
     bool need_fshl[4], need_fshr[4], need_bswap[4], need_cttz[4], need_ctlz[4], need_ctpop[4];
-    bool need_fma_f32, need_fma_f64, need_fma_v4f32, need_fma_v2f64;
-    bool need_sqrt_f32, need_sqrt_f64, need_sqrt_v4f32, need_sqrt_v2f64;
+    bool need_fma_f32, need_fma_f64, need_fma_v4f32, need_fma_v2f64, need_fma_v8f32, need_fma_v4f64;
+    bool need_sqrt_f32, need_sqrt_f64, need_sqrt_v4f32, need_sqrt_v2f64, need_sqrt_v8f32, need_sqrt_v4f64;
     bool forbid_abs_or_riprel;
     bool cmp_valid;
     int cmp_sz, cmp_lhs, cmp_rhs;
@@ -2061,15 +2669,77 @@ static int emit_alu_core(Emitter *e, int sub, int sz, int lhs, int rhs, uint8_t 
     return res;
 }
 
-// ---- SSE2 / VEX128 Helpers ----
-static int load_xmm(Emitter *e, int r, const char *vty) {
+// ---- SSE2 / VEX128 / YMM256 Helpers ----
+static bool vec_is_ymm_slot(const Emitter *e, int r) {
+    return ((e->lr->ymm256_read_mask | e->lr->ymm256_write_mask) & (1u << r)) != 0;
+}
+
+static int load_vec(Emitter *e, int r, int vbytes, const char *vty) {
+    if (vbytes == 32) {
+        int raw = nt(e);
+        fprintf(e->fp, "  %%t%d = load <32 x i8>, ptr %%ymm_%d, align 16\n", raw, r);
+        if (strcmp(vty, "<32 x i8>") == 0) return raw;
+        int bc = nt(e);
+        fprintf(e->fp, "  %%t%d = bitcast <32 x i8> %%t%d to %s\n", bc, raw, vty);
+        return bc;
+    }
+    if (vec_is_ymm_slot(e, r)) {
+        int raw = nt(e), lo = nt(e);
+        fprintf(e->fp, "  %%t%d = load <32 x i8>, ptr %%ymm_%d, align 16\n", raw, r);
+        fprintf(e->fp, "  %%t%d = shufflevector <32 x i8> %%t%d, <32 x i8> poison, <16 x i32> <", lo, raw);
+        for (int i = 0; i < 16; i++) fprintf(e->fp, "%si32 %d", i ? ", " : "", i);
+        fprintf(e->fp, ">\n");
+        if (strcmp(vty, "<16 x i8>") == 0) return lo;
+        int bc = nt(e);
+        fprintf(e->fp, "  %%t%d = bitcast <16 x i8> %%t%d to %s\n", bc, lo, vty);
+        return bc;
+    }
     int t = nt(e);
     fprintf(e->fp, "  %%t%d = load %s, ptr %%xmm_%d\n", t, vty, r);
     return t;
 }
 
-static void store_xmm(Emitter *e, int r, const char *vty, int val) {
+static void store_vec(Emitter *e, int r, int vbytes, const char *vty, int val, bool is_vex) {
+    if (vbytes == 32) {
+        int raw = val;
+        if (strcmp(vty, "<32 x i8>") != 0) {
+            raw = nt(e);
+            fprintf(e->fp, "  %%t%d = bitcast %s %%t%d to <32 x i8>\n", raw, vty, val);
+        }
+        fprintf(e->fp, "  store <32 x i8> %%t%d, ptr %%ymm_%d, align 16\n", raw, r);
+        return;
+    }
+    if (vec_is_ymm_slot(e, r)) {
+        int v16 = val;
+        if (strcmp(vty, "<16 x i8>") != 0) {
+            v16 = nt(e);
+            fprintf(e->fp, "  %%t%d = bitcast %s %%t%d to <16 x i8>\n", v16, vty, val);
+        }
+        int comb = nt(e);
+        if (is_vex) {
+            fprintf(e->fp, "  %%t%d = shufflevector <16 x i8> %%t%d, <16 x i8> zeroinitializer, <32 x i32> <", comb, v16);
+        } else {
+            int cur = nt(e), hi = nt(e);
+            fprintf(e->fp, "  %%t%d = load <32 x i8>, ptr %%ymm_%d, align 16\n", cur, r);
+            fprintf(e->fp, "  %%t%d = shufflevector <32 x i8> %%t%d, <32 x i8> poison, <16 x i32> <", hi, cur);
+            for (int i = 16; i < 32; i++) fprintf(e->fp, "%si32 %d", i > 16 ? ", " : "", i);
+            fprintf(e->fp, ">\n");
+            fprintf(e->fp, "  %%t%d = shufflevector <16 x i8> %%t%d, <16 x i8> %%t%d, <32 x i32> <", comb, v16, hi);
+        }
+        for (int i = 0; i < 32; i++) fprintf(e->fp, "%si32 %d", i ? ", " : "", i);
+        fprintf(e->fp, ">\n");
+        fprintf(e->fp, "  store <32 x i8> %%t%d, ptr %%ymm_%d, align 16\n", comb, r);
+        return;
+    }
     fprintf(e->fp, "  store %s %%t%d, ptr %%xmm_%d\n", vty, val, r);
+}
+
+static int load_xmm(Emitter *e, int r, const char *vty) {
+    return load_vec(e, r, 16, vty);
+}
+
+static void store_xmm(Emitter *e, int r, const char *vty, int val) {
+    store_vec(e, r, 16, vty, val, false);
 }
 
 static bool xmm_is_scalar(const Emitter *e, int r, bool is_f64) {
@@ -2083,13 +2753,13 @@ static int read_xmm_scalar(Emitter *e, int r, bool is_f64) {
         return t;
     }
     const char *vty = is_f64 ? "<2 x double>" : "<4 x float>";
-    int v = load_xmm(e, r, vty);
+    int v = load_vec(e, r, 16, vty);
     int el = nt(e);
     fprintf(e->fp, "  %%t%d = extractelement %s %%t%d, i32 0\n", el, vty, v);
     return el;
 }
 
-static void write_xmm_scalar(Emitter *e, int r, bool is_f64, int val, bool zero_hi) {
+static void write_xmm_scalar_ex(Emitter *e, int r, bool is_f64, int val, bool zero_hi, bool is_vex) {
     if (xmm_is_scalar(e, r, is_f64)) {
         fprintf(e->fp, "  store %s %%t%d, ptr %%xs%d_%d\n", is_f64 ? "double" : "float", val, is_f64 ? 64 : 32, r);
         return;
@@ -2100,10 +2770,14 @@ static void write_xmm_scalar(Emitter *e, int r, bool is_f64, int val, bool zero_
     if (zero_hi) {
         fprintf(e->fp, "  %%t%d = insertelement %s zeroinitializer, %s %%t%d, i32 0\n", nw, vty, sty, val);
     } else {
-        int dv = load_xmm(e, r, vty);
+        int dv = load_vec(e, r, 16, vty);
         fprintf(e->fp, "  %%t%d = insertelement %s %%t%d, %s %%t%d, i32 0\n", nw, vty, dv, sty, val);
     }
-    store_xmm(e, r, vty, nw);
+    store_vec(e, r, 16, vty, nw, is_vex);
+}
+
+static void write_xmm_scalar(Emitter *e, int r, bool is_f64, int val, bool zero_hi) {
+    write_xmm_scalar_ex(e, r, is_f64, val, zero_hi, false);
 }
 
 static int emit_sse_scalar_op(Emitter *e, const Insn *in, const char *fop, bool is_f64, bool is_minmax, bool is_max) {
@@ -2399,14 +3073,13 @@ static void emit_sse_insn(Emitter *e, const Insn *in, uint8_t live) {
     }
 }
 
-// ---- VEX128 / FMA / BMI (`OP_EXT`) Emitter ----
-static int ext_load_vec_or_scalar(Emitter *e, const Insn *in, int op_i, bool scalar, bool f64) {
+// ---- VEX128 / YMM256 / FMA / BMI (`OP_EXT`) Emitter ----
+static int ext_load_vec_ex(Emitter *e, const Insn *in, int op_i, int vbytes, const char *vty, bool scalar, bool f64) {
     const ExtDecoded *ex = &in->ext;
     const char *sty = f64 ? "double" : "float";
-    const char *vty = f64 ? "<2 x double>" : "<4 x float>";
     if (ex->op_type[op_i] == EXT_OP_VEC) {
         if (scalar) return read_xmm_scalar(e, ex->op_reg[op_i], f64);
-        return load_xmm(e, ex->op_reg[op_i], vty);
+        return load_vec(e, ex->op_reg[op_i], vbytes, vty);
     }
     int p = emit_mem_ptr(e, in);
     int v = nt(e);
@@ -2414,21 +3087,116 @@ static int ext_load_vec_or_scalar(Emitter *e, const Insn *in, int op_i, bool sca
     return v;
 }
 
+static bool classify_fma(u16 mnem, int *kind, int *ord, bool *f64, bool *scalar) {
+    // kind: 0=fmadd, 1=fmsub, 2=fnmadd, 3=fnmsub, 4=fmaddsub, 5=fmsubadd
+    // ord:  0=132, 1=213, 2=231
+    switch (mnem) {
+        #define FMA_CASE(K, O, F, S, M) case ZYDIS_MNEMONIC_##M: *kind = (K); *ord = (O); *f64 = (F); *scalar = (S); return true;
+        #define FMA_GROUP(K, PFX) \
+            FMA_CASE(K, 0, false, true,  PFX##132SS) FMA_CASE(K, 1, false, true,  PFX##213SS) FMA_CASE(K, 2, false, true,  PFX##231SS) \
+            FMA_CASE(K, 0, true,  true,  PFX##132SD) FMA_CASE(K, 1, true,  true,  PFX##213SD) FMA_CASE(K, 2, true,  true,  PFX##231SD) \
+            FMA_CASE(K, 0, false, false, PFX##132PS) FMA_CASE(K, 1, false, false, PFX##213PS) FMA_CASE(K, 2, false, false, PFX##231PS) \
+            FMA_CASE(K, 0, true,  false, PFX##132PD) FMA_CASE(K, 1, true,  false, PFX##213PD) FMA_CASE(K, 2, true,  false, PFX##231PD)
+        FMA_GROUP(0, VFMADD)
+        FMA_GROUP(1, VFMSUB)
+        FMA_GROUP(2, VFNMADD)
+        FMA_GROUP(3, VFNMSUB)
+        FMA_CASE(4, 0, false, false, VFMADDSUB132PS) FMA_CASE(4, 1, false, false, VFMADDSUB213PS) FMA_CASE(4, 2, false, false, VFMADDSUB231PS)
+        FMA_CASE(4, 0, true,  false, VFMADDSUB132PD) FMA_CASE(4, 1, true,  false, VFMADDSUB213PD) FMA_CASE(4, 2, true,  false, VFMADDSUB231PD)
+        FMA_CASE(5, 0, false, false, VFMSUBADD132PS) FMA_CASE(5, 1, false, false, VFMSUBADD213PS) FMA_CASE(5, 2, false, false, VFMSUBADD231PS)
+        FMA_CASE(5, 0, true,  false, VFMSUBADD132PD) FMA_CASE(5, 1, true,  false, VFMSUBADD213PD) FMA_CASE(5, 2, true,  false, VFMSUBADD231PD)
+        #undef FMA_GROUP
+        #undef FMA_CASE
+        default: return false;
+    }
+}
+
+static const char *vec_fp_ty(int vbytes, bool f64) {
+    if (vbytes == 32) return f64 ? "<4 x double>" : "<8 x float>";
+    return f64 ? "<2 x double>" : "<4 x float>";
+}
+
+static const char *vec_int_ty(int vbytes, int ebytes) {
+    if (vbytes == 32) return ebytes == 1 ? "<32 x i8>" : ebytes == 2 ? "<16 x i16>" : ebytes == 4 ? "<8 x i32>" : "<4 x i64>";
+    return ebytes == 1 ? "<16 x i8>" : ebytes == 2 ? "<8 x i16>" : ebytes == 4 ? "<4 x i32>" : "<2 x i64>";
+}
+
 static void emit_ext_insn(Emitter *e, const Insn *in, uint8_t live) {
     const ExtDecoded *ex = &in->ext;
-    // Reject 256-bit YMM operands cleanly (keep 128-bit XMM ABI 100% self-contained)
-    // and reject VEX vector ops in Legacy32 (where x87 resident mode owns v8..v15 and AVX is disabled).
+    if (in->vsib) {
+        emit_fail(e, "VSIB gather/scatter not supported in Tier-3", in->rip);
+        return;
+    }
     for (int k = 0; k < ex->op_cnt; k++) {
-        if (ex->op_type[k] == EXT_OP_VEC && ex->op_bytes[k] > 16) {
-            emit_fail(e, "256-bit YMM op not enabled in Tier-3 XMM lifter", in->rip);
-            return;
-        }
         if (e->lr->legacy32 && ex->op_type[k] == EXT_OP_VEC) {
             emit_fail(e, "VEX vector op disabled in Legacy32 mode", in->rip);
             return;
         }
     }
+    int fma_kind = 0, fma_ord = 0;
+    bool fma_f64 = false, fma_scalar = false;
+    if (classify_fma(ex->mnem, &fma_kind, &fma_ord, &fma_f64, &fma_scalar)) {
+        int vbytes = fma_scalar ? 16 : ex->op_bytes[0];
+        const char *ty = fma_scalar ? (fma_f64 ? "double" : "float") : vec_fp_ty(vbytes, fma_f64);
+        const char *suf = fma_scalar ? (fma_f64 ? "f64" : "f32")
+                          : (vbytes == 32 ? (fma_f64 ? "v4f64" : "v8f32") : (fma_f64 ? "v2f64" : "v4f32"));
+        if (fma_scalar && !fma_f64) e->need_fma_f32 = true;
+        else if (fma_scalar && fma_f64) e->need_fma_f64 = true;
+        else if (vbytes == 32 && !fma_f64) e->need_fma_v8f32 = true;
+        else if (vbytes == 32 && fma_f64) e->need_fma_v4f64 = true;
+        else if (!fma_f64) e->need_fma_v4f32 = true;
+        else e->need_fma_v2f64 = true;
+
+        int o0 = fma_scalar ? read_xmm_scalar(e, ex->op_reg[0], fma_f64) : load_vec(e, ex->op_reg[0], vbytes, ty);
+        int o1 = ext_load_vec_ex(e, in, 1, vbytes, ty, fma_scalar, fma_f64);
+        int o2 = ext_load_vec_ex(e, in, 2, vbytes, ty, fma_scalar, fma_f64);
+        int ma, mb, mc;
+        if (fma_ord == 0)      { ma = o0; mb = o2; mc = o1; }
+        else if (fma_ord == 1) { ma = o1; mb = o0; mc = o2; }
+        else                   { ma = o1; mb = o2; mc = o0; }
+        if (fma_kind == 4 || fma_kind == 5) {
+            int nlanes = vbytes / (fma_f64 ? 8 : 4);
+            int nc = nt(e), r_add = nt(e), r_sub = nt(e), res = nt(e);
+            fprintf(e->fp, "  %%t%d = fneg %s %%t%d\n", nc, ty, mc);
+            fprintf(e->fp, "  %%t%d = call %s @llvm.fma.%s(%s %%t%d, %s %%t%d, %s %%t%d)\n", r_add, ty, suf, ty, ma, ty, mb, ty, mc);
+            fprintf(e->fp, "  %%t%d = call %s @llvm.fma.%s(%s %%t%d, %s %%t%d, %s %%t%d)\n", r_sub, ty, suf, ty, ma, ty, mb, ty, nc);
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s %%t%d, <%d x i32> <", res, ty, r_sub, ty, r_add, nlanes);
+            for (int i = 0; i < nlanes; i++) {
+                int src_idx = (fma_kind == 4) ? ((i & 1) ? (nlanes + i) : i) : ((i & 1) ? i : (nlanes + i));
+                fprintf(e->fp, "%si32 %d", i ? ", " : "", src_idx);
+            }
+            fprintf(e->fp, ">\n");
+            store_vec(e, ex->op_reg[0], vbytes, ty, res, true);
+            return;
+        }
+        if (fma_kind == 2 || fma_kind == 3) {
+            int na = nt(e);
+            fprintf(e->fp, "  %%t%d = fneg %s %%t%d\n", na, ty, ma);
+            ma = na;
+        }
+        if (fma_kind == 1 || fma_kind == 3) {
+            int nc = nt(e);
+            fprintf(e->fp, "  %%t%d = fneg %s %%t%d\n", nc, ty, mc);
+            mc = nc;
+        }
+        int res = nt(e);
+        fprintf(e->fp, "  %%t%d = call %s @llvm.fma.%s(%s %%t%d, %s %%t%d, %s %%t%d)\n", res, ty, suf, ty, ma, ty, mb, ty, mc);
+        if (fma_scalar) write_xmm_scalar_ex(e, ex->op_reg[0], fma_f64, res, false, true);
+        else store_vec(e, ex->op_reg[0], vbytes, ty, res, true);
+        return;
+    }
+
     switch (ex->mnem) {
+        case ZYDIS_MNEMONIC_VZEROUPPER:
+            if (e->lr->has_vzeroupper_cond)
+                fprintf(e->fp, "  store i1 true, ptr %%did_vzeroupper\n");
+            for (int r = 0; r < 16; r++) {
+                if (vec_is_ymm_slot(e, r)) {
+                    int lo = load_vec(e, r, 16, "<16 x i8>");
+                    store_vec(e, r, 16, "<16 x i8>", lo, true);
+                }
+            }
+            return;
         case ZYDIS_MNEMONIC_VMOVSS:
         case ZYDIS_MNEMONIC_VMOVSD: {
             bool f64 = (ex->mnem == ZYDIS_MNEMONIC_VMOVSD);
@@ -2442,158 +3210,846 @@ static void emit_ext_insn(Emitter *e, const Insn *in, uint8_t live) {
                 int p = emit_mem_ptr(e, in);
                 int el = nt(e);
                 fprintf(e->fp, "  %%t%d = load %s, ptr %%t%d, align 1\n", el, sty, p);
-                write_xmm_scalar(e, ex->op_reg[0], f64, el, true);
+                write_xmm_scalar_ex(e, ex->op_reg[0], f64, el, true, true);
             } else if (ex->op_cnt == 3) {
-                int lo = ext_load_vec_or_scalar(e, in, 2, true, f64);
+                int lo = ext_load_vec_ex(e, in, 2, 16, vty, true, f64);
                 if (ex->op_reg[0] == ex->op_reg[1] && xmm_is_scalar(e, ex->op_reg[0], f64)) {
-                    write_xmm_scalar(e, ex->op_reg[0], f64, lo, false);
+                    write_xmm_scalar_ex(e, ex->op_reg[0], f64, lo, false, true);
                 } else {
-                    int hi = load_xmm(e, ex->op_reg[1], vty);
+                    int hi = load_vec(e, ex->op_reg[1], 16, vty);
                     int nw = nt(e);
                     fprintf(e->fp, "  %%t%d = insertelement %s %%t%d, %s %%t%d, i32 0\n", nw, vty, hi, sty, lo);
-                    store_xmm(e, ex->op_reg[0], vty, nw);
+                    store_vec(e, ex->op_reg[0], 16, vty, nw, true);
                 }
             } else {
                 emit_fail(e, "unsupported VMOVSS/SD form", in->rip);
             }
             return;
         }
+        case ZYDIS_MNEMONIC_VMOVD:
+        case ZYDIS_MNEMONIC_VMOVQ: {
+            bool is_q = (ex->mnem == ZYDIS_MNEMONIC_VMOVQ);
+            int esz = is_q ? 8 : 4;
+            const char *sty = is_q ? "i64" : "i32";
+            const char *vty = is_q ? "<2 x i64>" : "<4 x i32>";
+            if (ex->op_type[0] == EXT_OP_VEC) {
+                int el = nt(e);
+                if (ex->op_type[1] == EXT_OP_GPR) {
+                    el = read_gpr(e, ex->op_reg[1], esz, false);
+                } else if (ex->op_type[1] == EXT_OP_VEC) {
+                    int sv = load_vec(e, ex->op_reg[1], 16, vty);
+                    fprintf(e->fp, "  %%t%d = extractelement %s %%t%d, i32 0\n", el, vty, sv);
+                } else {
+                    int p = emit_mem_ptr(e, in);
+                    fprintf(e->fp, "  %%t%d = load %s, ptr %%t%d, align 1\n", el, sty, p);
+                }
+                int nw = nt(e);
+                fprintf(e->fp, "  %%t%d = insertelement %s zeroinitializer, %s %%t%d, i32 0\n", nw, vty, sty, el);
+                store_vec(e, ex->op_reg[0], 16, vty, nw, true);
+            } else {
+                int sv = load_vec(e, ex->op_reg[1], 16, vty);
+                int el = nt(e);
+                fprintf(e->fp, "  %%t%d = extractelement %s %%t%d, i32 0\n", el, vty, sv);
+                if (ex->op_type[0] == EXT_OP_GPR) write_gpr(e, ex->op_reg[0], esz, false, el);
+                else { int p = emit_mem_ptr(e, in); fprintf(e->fp, "  store %s %%t%d, ptr %%t%d, align 1\n", sty, el, p); }
+            }
+            return;
+        }
         case ZYDIS_MNEMONIC_VMOVUPS: case ZYDIS_MNEMONIC_VMOVAPS:
         case ZYDIS_MNEMONIC_VMOVUPD: case ZYDIS_MNEMONIC_VMOVAPD:
         case ZYDIS_MNEMONIC_VMOVDQU: case ZYDIS_MNEMONIC_VMOVDQA:
+        case ZYDIS_MNEMONIC_VLDDQU: {
+            int vbytes = (ex->op_type[0] == EXT_OP_MEM) ? ex->op_bytes[1] : ex->op_bytes[0];
+            const char *vty = vec_int_ty(vbytes, 4);
             if (ex->op_type[0] == EXT_OP_MEM) {
-                int sv = load_xmm(e, ex->op_reg[1], "<4 x i32>");
+                int sv = load_vec(e, ex->op_reg[1], vbytes, vty);
                 int p = emit_mem_ptr(e, in);
-                fprintf(e->fp, "  store <4 x i32> %%t%d, ptr %%t%d, align 1\n", sv, p);
+                fprintf(e->fp, "  store %s %%t%d, ptr %%t%d, align 1\n", vty, sv, p);
             } else {
-                int v;
-                if (ex->op_type[1] == EXT_OP_VEC) v = load_xmm(e, ex->op_reg[1], "<4 x i32>");
-                else { int p = emit_mem_ptr(e, in); v = nt(e); fprintf(e->fp, "  %%t%d = load <4 x i32>, ptr %%t%d, align 1\n", v, p); }
-                store_xmm(e, ex->op_reg[0], "<4 x i32>", v);
+                int v = ext_load_vec_ex(e, in, 1, vbytes, vty, false, false);
+                store_vec(e, ex->op_reg[0], vbytes, vty, v, true);
             }
             return;
-        case ZYDIS_MNEMONIC_VBROADCASTSS: {
-            int el = ext_load_vec_or_scalar(e, in, 1, true, false);
+        }
+        case ZYDIS_MNEMONIC_VMOVDDUP: {
+            int vbytes = ex->op_bytes[0];
+            if (vbytes == 16) {
+                int el = nt(e);
+                if (ex->op_type[1] == EXT_OP_VEC) {
+                    int sv = load_vec(e, ex->op_reg[1], 16, "<2 x i64>");
+                    fprintf(e->fp, "  %%t%d = extractelement <2 x i64> %%t%d, i32 0\n", el, sv);
+                } else {
+                    int p = emit_mem_ptr(e, in);
+                    fprintf(e->fp, "  %%t%d = load i64, ptr %%t%d, align 1\n", el, p);
+                }
+                int i0 = nt(e), sh = nt(e);
+                fprintf(e->fp, "  %%t%d = insertelement <2 x i64> poison, i64 %%t%d, i32 0\n", i0, el);
+                fprintf(e->fp, "  %%t%d = shufflevector <2 x i64> %%t%d, <2 x i64> poison, <2 x i32> zeroinitializer\n", sh, i0);
+                store_vec(e, ex->op_reg[0], 16, "<2 x i64>", sh, true);
+            } else {
+                int sv = ext_load_vec_ex(e, in, 1, 32, "<4 x i64>", false, false);
+                int sh = nt(e);
+                fprintf(e->fp, "  %%t%d = shufflevector <4 x i64> %%t%d, <4 x i64> poison, <4 x i32> <i32 0, i32 0, i32 2, i32 2>\n", sh, sv);
+                store_vec(e, ex->op_reg[0], 32, "<4 x i64>", sh, true);
+            }
+            return;
+        }
+        case ZYDIS_MNEMONIC_VMOVSLDUP:
+        case ZYDIS_MNEMONIC_VMOVSHDUP: {
+            int vbytes = ex->op_bytes[0];
+            bool hi = (ex->mnem == ZYDIS_MNEMONIC_VMOVSHDUP);
+            const char *vty = vec_int_ty(vbytes, 4);
+            int sv = ext_load_vec_ex(e, in, 1, vbytes, vty, false, false);
+            int sh = nt(e), n = vbytes / 4;
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s poison, <%d x i32> <", sh, vty, sv, vty, n);
+            for (int i = 0; i < n; i++) {
+                int idx = (i & ~1) + (hi ? 1 : 0);
+                fprintf(e->fp, "%si32 %d", i ? ", " : "", idx);
+            }
+            fprintf(e->fp, ">\n");
+            store_vec(e, ex->op_reg[0], vbytes, vty, sh, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VBROADCASTF128:
+        case ZYDIS_MNEMONIC_VBROADCASTI128: {
+            int p = emit_mem_ptr(e, in);
+            int v = nt(e), sh = nt(e);
+            fprintf(e->fp, "  %%t%d = load <4 x i32>, ptr %%t%d, align 1\n", v, p);
+            fprintf(e->fp, "  %%t%d = shufflevector <4 x i32> %%t%d, <4 x i32> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 0, i32 1, i32 2, i32 3>\n", sh, v);
+            store_vec(e, ex->op_reg[0], 32, "<8 x i32>", sh, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VBROADCASTSS:
+        case ZYDIS_MNEMONIC_VBROADCASTSD:
+        case ZYDIS_MNEMONIC_VPBROADCASTB:
+        case ZYDIS_MNEMONIC_VPBROADCASTW:
+        case ZYDIS_MNEMONIC_VPBROADCASTD:
+        case ZYDIS_MNEMONIC_VPBROADCASTQ: {
+            int vbytes = ex->op_bytes[0];
+            int eb = (ex->mnem == ZYDIS_MNEMONIC_VPBROADCASTB) ? 1 :
+                     (ex->mnem == ZYDIS_MNEMONIC_VPBROADCASTW) ? 2 :
+                     (ex->mnem == ZYDIS_MNEMONIC_VBROADCASTSD || ex->mnem == ZYDIS_MNEMONIC_VPBROADCASTQ) ? 8 : 4;
+            const char *sty = ity(eb);
+            const char *vty = vec_int_ty(vbytes, eb);
+            int nlanes = vbytes / eb;
+            int el = nt(e);
+            if (ex->op_type[1] == EXT_OP_VEC) {
+                const char *src_vty = vec_int_ty(16, eb);
+                int sv = load_vec(e, ex->op_reg[1], 16, src_vty);
+                fprintf(e->fp, "  %%t%d = extractelement %s %%t%d, i32 0\n", el, src_vty, sv);
+            } else {
+                int p = emit_mem_ptr(e, in);
+                fprintf(e->fp, "  %%t%d = load %s, ptr %%t%d, align 1\n", el, sty, p);
+            }
             int i0 = nt(e), sh = nt(e);
-            fprintf(e->fp, "  %%t%d = insertelement <4 x float> poison, float %%t%d, i32 0\n", i0, el);
-            fprintf(e->fp, "  %%t%d = shufflevector <4 x float> %%t%d, <4 x float> poison, <4 x i32> zeroinitializer\n", sh, i0);
-            store_xmm(e, ex->op_reg[0], "<4 x float>", sh);
+            fprintf(e->fp, "  %%t%d = insertelement %s poison, %s %%t%d, i32 0\n", i0, vty, sty, el);
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s poison, <%d x i32> zeroinitializer\n", sh, vty, i0, vty, nlanes);
+            store_vec(e, ex->op_reg[0], vbytes, vty, sh, true);
             return;
         }
         case ZYDIS_MNEMONIC_VADDSS: case ZYDIS_MNEMONIC_VSUBSS: case ZYDIS_MNEMONIC_VMULSS: case ZYDIS_MNEMONIC_VDIVSS:
-        case ZYDIS_MNEMONIC_VADDSD: case ZYDIS_MNEMONIC_VSUBSD: case ZYDIS_MNEMONIC_VMULSD: case ZYDIS_MNEMONIC_VDIVSD: {
+        case ZYDIS_MNEMONIC_VSQRTSS: case ZYDIS_MNEMONIC_VMINSS: case ZYDIS_MNEMONIC_VMAXSS:
+        case ZYDIS_MNEMONIC_VADDSD: case ZYDIS_MNEMONIC_VSUBSD: case ZYDIS_MNEMONIC_VMULSD: case ZYDIS_MNEMONIC_VDIVSD:
+        case ZYDIS_MNEMONIC_VSQRTSD: case ZYDIS_MNEMONIC_VMINSD: case ZYDIS_MNEMONIC_VMAXSD: {
             bool f64 = (ex->mnem == ZYDIS_MNEMONIC_VADDSD || ex->mnem == ZYDIS_MNEMONIC_VSUBSD ||
-                        ex->mnem == ZYDIS_MNEMONIC_VMULSD || ex->mnem == ZYDIS_MNEMONIC_VDIVSD);
+                        ex->mnem == ZYDIS_MNEMONIC_VMULSD || ex->mnem == ZYDIS_MNEMONIC_VDIVSD ||
+                        ex->mnem == ZYDIS_MNEMONIC_VSQRTSD || ex->mnem == ZYDIS_MNEMONIC_VMINSD ||
+                        ex->mnem == ZYDIS_MNEMONIC_VMAXSD);
+            bool is_sqrt = (ex->mnem == ZYDIS_MNEMONIC_VSQRTSS || ex->mnem == ZYDIS_MNEMONIC_VSQRTSD);
+            bool is_min = (ex->mnem == ZYDIS_MNEMONIC_VMINSS || ex->mnem == ZYDIS_MNEMONIC_VMINSD);
+            bool is_max = (ex->mnem == ZYDIS_MNEMONIC_VMAXSS || ex->mnem == ZYDIS_MNEMONIC_VMAXSD);
             const char *fop = (ex->mnem == ZYDIS_MNEMONIC_VADDSS || ex->mnem == ZYDIS_MNEMONIC_VADDSD) ? "fadd" :
                               (ex->mnem == ZYDIS_MNEMONIC_VSUBSS || ex->mnem == ZYDIS_MNEMONIC_VSUBSD) ? "fsub" :
                               (ex->mnem == ZYDIS_MNEMONIC_VMULSS || ex->mnem == ZYDIS_MNEMONIC_VMULSD) ? "fmul" : "fdiv";
             const char *sty = f64 ? "double" : "float";
             const char *vty = f64 ? "<2 x double>" : "<4 x float>";
-            int s1 = read_xmm_scalar(e, ex->op_reg[1], f64);
-            int s2 = ext_load_vec_or_scalar(e, in, 2, true, f64);
+            int s2 = ext_load_vec_ex(e, in, 2, 16, vty, true, f64);
             int rs = nt(e);
-            fprintf(e->fp, "  %%t%d = %s %s %%t%d, %%t%d\n", rs, fop, sty, s1, s2);
-            if (ex->op_reg[0] == ex->op_reg[1] && xmm_is_scalar(e, ex->op_reg[0], f64)) {
-                write_xmm_scalar(e, ex->op_reg[0], f64, rs, false);
-            } else if (xmm_is_scalar(e, ex->op_reg[0], f64) && (e->lr->xmm_zero_hi_mask & (1u << ex->op_reg[0]))) {
-                write_xmm_scalar(e, ex->op_reg[0], f64, rs, true);
+            if (is_sqrt) {
+                if (f64) e->need_sqrt_f64 = true; else e->need_sqrt_f32 = true;
+                fprintf(e->fp, "  %%t%d = call %s @llvm.sqrt.%s(%s %%t%d)\n", rs, sty, f64 ? "f64" : "f32", sty, s2);
+            } else if (is_min || is_max) {
+                int s1 = read_xmm_scalar(e, ex->op_reg[1], f64);
+                int cmp = nt(e);
+                fprintf(e->fp, "  %%t%d = fcmp %s %s %%t%d, %%t%d\n", cmp, is_max ? "ogt" : "olt", sty, s1, s2);
+                fprintf(e->fp, "  %%t%d = select i1 %%t%d, %s %%t%d, %s %%t%d\n", rs, cmp, sty, s1, sty, s2);
             } else {
-                int v1 = load_xmm(e, ex->op_reg[1], vty);
+                int s1 = read_xmm_scalar(e, ex->op_reg[1], f64);
+                fprintf(e->fp, "  %%t%d = %s %s %%t%d, %%t%d\n", rs, fop, sty, s1, s2);
+            }
+            if (ex->op_reg[0] == ex->op_reg[1] && xmm_is_scalar(e, ex->op_reg[0], f64)) {
+                write_xmm_scalar_ex(e, ex->op_reg[0], f64, rs, false, true);
+            } else if (xmm_is_scalar(e, ex->op_reg[0], f64) && (e->lr->xmm_zero_hi_mask & (1u << ex->op_reg[0]))) {
+                write_xmm_scalar_ex(e, ex->op_reg[0], f64, rs, true, true);
+            } else {
+                int v1 = load_vec(e, ex->op_reg[1], 16, vty);
                 int nw = nt(e);
                 fprintf(e->fp, "  %%t%d = insertelement %s %%t%d, %s %%t%d, i32 0\n", nw, vty, v1, sty, rs);
-                store_xmm(e, ex->op_reg[0], vty, nw);
+                store_vec(e, ex->op_reg[0], 16, vty, nw, true);
             }
             return;
         }
         case ZYDIS_MNEMONIC_VADDPS: case ZYDIS_MNEMONIC_VSUBPS: case ZYDIS_MNEMONIC_VMULPS: case ZYDIS_MNEMONIC_VDIVPS:
-        case ZYDIS_MNEMONIC_VADDPD: case ZYDIS_MNEMONIC_VSUBPD: case ZYDIS_MNEMONIC_VMULPD: case ZYDIS_MNEMONIC_VDIVPD: {
+        case ZYDIS_MNEMONIC_VSQRTPS: case ZYDIS_MNEMONIC_VMINPS: case ZYDIS_MNEMONIC_VMAXPS:
+        case ZYDIS_MNEMONIC_VADDPD: case ZYDIS_MNEMONIC_VSUBPD: case ZYDIS_MNEMONIC_VMULPD: case ZYDIS_MNEMONIC_VDIVPD:
+        case ZYDIS_MNEMONIC_VSQRTPD: case ZYDIS_MNEMONIC_VMINPD: case ZYDIS_MNEMONIC_VMAXPD: {
+            int vbytes = ex->op_bytes[0];
             bool f64 = (ex->mnem == ZYDIS_MNEMONIC_VADDPD || ex->mnem == ZYDIS_MNEMONIC_VSUBPD ||
-                        ex->mnem == ZYDIS_MNEMONIC_VMULPD || ex->mnem == ZYDIS_MNEMONIC_VDIVPD);
-            const char *fop = (ex->mnem == ZYDIS_MNEMONIC_VADDPS || ex->mnem == ZYDIS_MNEMONIC_VADDPD) ? "fadd" :
-                              (ex->mnem == ZYDIS_MNEMONIC_VSUBPS || ex->mnem == ZYDIS_MNEMONIC_VSUBPD) ? "fsub" :
-                              (ex->mnem == ZYDIS_MNEMONIC_VMULPS || ex->mnem == ZYDIS_MNEMONIC_VMULPD) ? "fmul" : "fdiv";
-            const char *vty = f64 ? "<2 x double>" : "<4 x float>";
-            int v1 = load_xmm(e, ex->op_reg[1], vty);
-            int v2 = ext_load_vec_or_scalar(e, in, 2, false, f64);
-            int rv = nt(e);
-            fprintf(e->fp, "  %%t%d = %s %s %%t%d, %%t%d\n", rv, fop, vty, v1, v2);
-            store_xmm(e, ex->op_reg[0], vty, rv);
-            return;
-        }
-        case ZYDIS_MNEMONIC_VFMADD132SS: case ZYDIS_MNEMONIC_VFMADD213SS: case ZYDIS_MNEMONIC_VFMADD231SS:
-        case ZYDIS_MNEMONIC_VFMADD132SD: case ZYDIS_MNEMONIC_VFMADD213SD: case ZYDIS_MNEMONIC_VFMADD231SD:
-        case ZYDIS_MNEMONIC_VFMADD132PS: case ZYDIS_MNEMONIC_VFMADD213PS: case ZYDIS_MNEMONIC_VFMADD231PS:
-        case ZYDIS_MNEMONIC_VFMADD132PD: case ZYDIS_MNEMONIC_VFMADD213PD: case ZYDIS_MNEMONIC_VFMADD231PD:
-        case ZYDIS_MNEMONIC_VFMSUB132SS: case ZYDIS_MNEMONIC_VFMSUB213SS: case ZYDIS_MNEMONIC_VFMSUB231SS:
-        case ZYDIS_MNEMONIC_VFMSUB132SD: case ZYDIS_MNEMONIC_VFMSUB213SD: case ZYDIS_MNEMONIC_VFMSUB231SD:
-        case ZYDIS_MNEMONIC_VFNMADD132SS: case ZYDIS_MNEMONIC_VFNMADD213SS: case ZYDIS_MNEMONIC_VFNMADD231SS:
-        case ZYDIS_MNEMONIC_VFNMADD132SD: case ZYDIS_MNEMONIC_VFNMADD213SD: case ZYDIS_MNEMONIC_VFNMADD231SD: {
-            bool f64 = (ex->mnem == ZYDIS_MNEMONIC_VFMADD132SD || ex->mnem == ZYDIS_MNEMONIC_VFMADD213SD || ex->mnem == ZYDIS_MNEMONIC_VFMADD231SD ||
-                        ex->mnem == ZYDIS_MNEMONIC_VFMADD132PD || ex->mnem == ZYDIS_MNEMONIC_VFMADD213PD || ex->mnem == ZYDIS_MNEMONIC_VFMADD231PD ||
-                        ex->mnem == ZYDIS_MNEMONIC_VFMSUB132SD || ex->mnem == ZYDIS_MNEMONIC_VFMSUB213SD || ex->mnem == ZYDIS_MNEMONIC_VFMSUB231SD ||
-                        ex->mnem == ZYDIS_MNEMONIC_VFNMADD132SD || ex->mnem == ZYDIS_MNEMONIC_VFNMADD213SD || ex->mnem == ZYDIS_MNEMONIC_VFNMADD231SD);
-            bool scalar = !(ex->mnem == ZYDIS_MNEMONIC_VFMADD132PS || ex->mnem == ZYDIS_MNEMONIC_VFMADD213PS || ex->mnem == ZYDIS_MNEMONIC_VFMADD231PS ||
-                            ex->mnem == ZYDIS_MNEMONIC_VFMADD132PD || ex->mnem == ZYDIS_MNEMONIC_VFMADD213PD || ex->mnem == ZYDIS_MNEMONIC_VFMADD231PD);
-            bool neg_prod = (ex->mnem >= ZYDIS_MNEMONIC_VFNMADD132PD && ex->mnem <= ZYDIS_MNEMONIC_VFNMADD231SS);
-            bool neg_add  = (ex->mnem >= ZYDIS_MNEMONIC_VFMSUB132PD && ex->mnem <= ZYDIS_MNEMONIC_VFMSUB231SS);
-            bool is_132 = (ex->mnem == ZYDIS_MNEMONIC_VFMADD132SS || ex->mnem == ZYDIS_MNEMONIC_VFMADD132SD ||
-                           ex->mnem == ZYDIS_MNEMONIC_VFMADD132PS || ex->mnem == ZYDIS_MNEMONIC_VFMADD132PD ||
-                           ex->mnem == ZYDIS_MNEMONIC_VFMSUB132SS || ex->mnem == ZYDIS_MNEMONIC_VFMSUB132SD ||
-                           ex->mnem == ZYDIS_MNEMONIC_VFNMADD132SS || ex->mnem == ZYDIS_MNEMONIC_VFNMADD132SD);
-            bool is_213 = (ex->mnem == ZYDIS_MNEMONIC_VFMADD213SS || ex->mnem == ZYDIS_MNEMONIC_VFMADD213SD ||
-                           ex->mnem == ZYDIS_MNEMONIC_VFMADD213PS || ex->mnem == ZYDIS_MNEMONIC_VFMADD213PD ||
-                           ex->mnem == ZYDIS_MNEMONIC_VFMSUB213SS || ex->mnem == ZYDIS_MNEMONIC_VFMSUB213SD ||
-                           ex->mnem == ZYDIS_MNEMONIC_VFNMADD213SS || ex->mnem == ZYDIS_MNEMONIC_VFNMADD213SD);
-            const char *ty = scalar ? (f64 ? "double" : "float") : (f64 ? "<2 x double>" : "<4 x float>");
-            const char *vty = f64 ? "<2 x double>" : "<4 x float>";
-            const char *suf = scalar ? (f64 ? "f64" : "f32") : (f64 ? "v2f64" : "v4f32");
-            if (scalar && !f64) e->need_fma_f32 = true;
-            else if (scalar && f64) e->need_fma_f64 = true;
-            else if (!scalar && !f64) e->need_fma_v4f32 = true;
-            else e->need_fma_v2f64 = true;
-
-            int o0 = scalar ? read_xmm_scalar(e, ex->op_reg[0], f64) : load_xmm(e, ex->op_reg[0], vty);
-            int o1 = ext_load_vec_or_scalar(e, in, 1, scalar, f64);
-            int o2 = ext_load_vec_or_scalar(e, in, 2, scalar, f64);
-            int ma, mb, mc;
-            if (is_132)      { ma = o0; mb = o2; mc = o1; }
-            else if (is_213) { ma = o1; mb = o0; mc = o2; }
-            else             { ma = o1; mb = o2; mc = o0; }
-            if (neg_prod) { int na = nt(e); fprintf(e->fp, "  %%t%d = fneg %s %%t%d\n", na, ty, ma); ma = na; }
-            if (neg_add)  { int nc = nt(e); fprintf(e->fp, "  %%t%d = fneg %s %%t%d\n", nc, ty, mc); mc = nc; }
-            int res = nt(e);
-            fprintf(e->fp, "  %%t%d = call %s @llvm.fma.%s(%s %%t%d, %s %%t%d, %s %%t%d)\n", res, ty, suf, ty, ma, ty, mb, ty, mc);
-            if (scalar) {
-                write_xmm_scalar(e, ex->op_reg[0], f64, res, false);
-            } else {
-                store_xmm(e, ex->op_reg[0], vty, res);
+                        ex->mnem == ZYDIS_MNEMONIC_VMULPD || ex->mnem == ZYDIS_MNEMONIC_VDIVPD ||
+                        ex->mnem == ZYDIS_MNEMONIC_VSQRTPD || ex->mnem == ZYDIS_MNEMONIC_VMINPD ||
+                        ex->mnem == ZYDIS_MNEMONIC_VMAXPD);
+            const char *vty = vec_fp_ty(vbytes, f64);
+            if (ex->mnem == ZYDIS_MNEMONIC_VSQRTPS || ex->mnem == ZYDIS_MNEMONIC_VSQRTPD) {
+                const char *suf = (vbytes == 32) ? (f64 ? "v4f64" : "v8f32") : (f64 ? "v2f64" : "v4f32");
+                if (vbytes == 32 && f64) e->need_sqrt_v4f64 = true;
+                else if (vbytes == 32) e->need_sqrt_v8f32 = true;
+                else if (f64) e->need_sqrt_v2f64 = true;
+                else e->need_sqrt_v4f32 = true;
+                int sv = ext_load_vec_ex(e, in, 1, vbytes, vty, false, f64);
+                int rv = nt(e);
+                fprintf(e->fp, "  %%t%d = call %s @llvm.sqrt.%s(%s %%t%d)\n", rv, vty, suf, vty, sv);
+                store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+                return;
             }
+            int v1 = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int v2 = ext_load_vec_ex(e, in, 2, vbytes, vty, false, f64);
+            int rv = nt(e);
+            if (ex->mnem == ZYDIS_MNEMONIC_VMINPS || ex->mnem == ZYDIS_MNEMONIC_VMINPD ||
+                ex->mnem == ZYDIS_MNEMONIC_VMAXPS || ex->mnem == ZYDIS_MNEMONIC_VMAXPD) {
+                bool is_max = (ex->mnem == ZYDIS_MNEMONIC_VMAXPS || ex->mnem == ZYDIS_MNEMONIC_VMAXPD);
+                int nlanes = vbytes / (f64 ? 8 : 4);
+                int cmp = nt(e);
+                fprintf(e->fp, "  %%t%d = fcmp %s %s %%t%d, %%t%d\n", cmp, is_max ? "ogt" : "olt", vty, v1, v2);
+                fprintf(e->fp, "  %%t%d = select <%d x i1> %%t%d, %s %%t%d, %s %%t%d\n", rv, nlanes, cmp, vty, v1, vty, v2);
+            } else {
+                const char *fop = (ex->mnem == ZYDIS_MNEMONIC_VADDPS || ex->mnem == ZYDIS_MNEMONIC_VADDPD) ? "fadd" :
+                                  (ex->mnem == ZYDIS_MNEMONIC_VSUBPS || ex->mnem == ZYDIS_MNEMONIC_VSUBPD) ? "fsub" :
+                                  (ex->mnem == ZYDIS_MNEMONIC_VMULPS || ex->mnem == ZYDIS_MNEMONIC_VMULPD) ? "fmul" : "fdiv";
+                fprintf(e->fp, "  %%t%d = %s %s %%t%d, %%t%d\n", rv, fop, vty, v1, v2);
+            }
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
             return;
         }
         case ZYDIS_MNEMONIC_VXORPS: case ZYDIS_MNEMONIC_VXORPD: case ZYDIS_MNEMONIC_VPXOR:
         case ZYDIS_MNEMONIC_VANDPS: case ZYDIS_MNEMONIC_VANDPD: case ZYDIS_MNEMONIC_VPAND:
         case ZYDIS_MNEMONIC_VORPS:  case ZYDIS_MNEMONIC_VORPD:  case ZYDIS_MNEMONIC_VPOR:
-        case ZYDIS_MNEMONIC_VPADDD: case ZYDIS_MNEMONIC_VPADDQ: case ZYDIS_MNEMONIC_VPSUBD: case ZYDIS_MNEMONIC_VPMULLD: {
-            const char *vty = (ex->mnem == ZYDIS_MNEMONIC_VPADDQ) ? "<2 x i64>" : "<4 x i32>";
+        case ZYDIS_MNEMONIC_VANDNPS: case ZYDIS_MNEMONIC_VANDNPD: case ZYDIS_MNEMONIC_VPANDN:
+        case ZYDIS_MNEMONIC_VPADDB: case ZYDIS_MNEMONIC_VPADDW: case ZYDIS_MNEMONIC_VPADDD: case ZYDIS_MNEMONIC_VPADDQ:
+        case ZYDIS_MNEMONIC_VPSUBB: case ZYDIS_MNEMONIC_VPSUBW: case ZYDIS_MNEMONIC_VPSUBD: case ZYDIS_MNEMONIC_VPSUBQ:
+        case ZYDIS_MNEMONIC_VPMULLW: case ZYDIS_MNEMONIC_VPMULLD: {
+            int vbytes = ex->op_bytes[0];
+            int eb = (ex->mnem == ZYDIS_MNEMONIC_VPADDB || ex->mnem == ZYDIS_MNEMONIC_VPSUBB) ? 1 :
+                     (ex->mnem == ZYDIS_MNEMONIC_VPADDW || ex->mnem == ZYDIS_MNEMONIC_VPSUBW || ex->mnem == ZYDIS_MNEMONIC_VPMULLW) ? 2 :
+                     (ex->mnem == ZYDIS_MNEMONIC_VPADDQ || ex->mnem == ZYDIS_MNEMONIC_VPSUBQ) ? 8 : 4;
+            const char *vty = vec_int_ty(vbytes, eb);
+            bool is_andn = (ex->mnem == ZYDIS_MNEMONIC_VANDNPS || ex->mnem == ZYDIS_MNEMONIC_VANDNPD || ex->mnem == ZYDIS_MNEMONIC_VPANDN);
             const char *op = (ex->mnem == ZYDIS_MNEMONIC_VXORPS || ex->mnem == ZYDIS_MNEMONIC_VXORPD || ex->mnem == ZYDIS_MNEMONIC_VPXOR) ? "xor" :
                              (ex->mnem == ZYDIS_MNEMONIC_VANDPS || ex->mnem == ZYDIS_MNEMONIC_VANDPD || ex->mnem == ZYDIS_MNEMONIC_VPAND) ? "and" :
                              (ex->mnem == ZYDIS_MNEMONIC_VORPS  || ex->mnem == ZYDIS_MNEMONIC_VORPD  || ex->mnem == ZYDIS_MNEMONIC_VPOR)  ? "or" :
-                             (ex->mnem == ZYDIS_MNEMONIC_VPSUBD) ? "sub" :
-                             (ex->mnem == ZYDIS_MNEMONIC_VPMULLD) ? "mul" : "add";
-            int v1 = load_xmm(e, ex->op_reg[1], vty);
-            int v2;
-            if (ex->op_type[2] == EXT_OP_VEC) v2 = load_xmm(e, ex->op_reg[2], vty);
-            else { int p = emit_mem_ptr(e, in); v2 = nt(e); fprintf(e->fp, "  %%t%d = load %s, ptr %%t%d, align 1\n", v2, vty, p); }
+                             (ex->mnem == ZYDIS_MNEMONIC_VPSUBB || ex->mnem == ZYDIS_MNEMONIC_VPSUBW || ex->mnem == ZYDIS_MNEMONIC_VPSUBD || ex->mnem == ZYDIS_MNEMONIC_VPSUBQ) ? "sub" :
+                             (ex->mnem == ZYDIS_MNEMONIC_VPMULLW || ex->mnem == ZYDIS_MNEMONIC_VPMULLD) ? "mul" : "add";
+            int v1 = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int v2 = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
             int rv = nt(e);
-            fprintf(e->fp, "  %%t%d = %s %s %%t%d, %%t%d\n", rv, op, vty, v1, v2);
-            store_xmm(e, ex->op_reg[0], vty, rv);
+            if (is_andn) {
+                int inv = nt(e);
+                fprintf(e->fp, "  %%t%d = xor %s %%t%d, splat (i32 -1)\n", inv, vty, v1);
+                fprintf(e->fp, "  %%t%d = and %s %%t%d, %%t%d\n", rv, vty, inv, v2);
+            } else {
+                fprintf(e->fp, "  %%t%d = %s %s %%t%d, %%t%d\n", rv, op, vty, v1, v2);
+            }
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPMULHW:
+        case ZYDIS_MNEMONIC_VPMULHUW: {
+            int vbytes = ex->op_bytes[0];
+            bool sgn = (ex->mnem == ZYDIS_MNEMONIC_VPMULHW);
+            const char *vty = vec_int_ty(vbytes, 2);
+            char wbuf[24];
+            snprintf(wbuf, sizeof wbuf, "<%d x i32>", vbytes / 2);
+            const char *wty = wbuf;
+            int v1 = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int v2 = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+            int w1 = nt(e), w2 = nt(e), prod = nt(e), sh = nt(e), rv = nt(e);
+            fprintf(e->fp, "  %%t%d = %s %s %%t%d to %s\n", w1, sgn ? "sext" : "zext", vty, v1, wty);
+            fprintf(e->fp, "  %%t%d = %s %s %%t%d to %s\n", w2, sgn ? "sext" : "zext", vty, v2, wty);
+            fprintf(e->fp, "  %%t%d = mul %s %%t%d, %%t%d\n", prod, wty, w1, w2);
+            fprintf(e->fp, "  %%t%d = lshr %s %%t%d, splat (i32 16)\n", sh, wty, prod);
+            fprintf(e->fp, "  %%t%d = trunc %s %%t%d to %s\n", rv, wty, sh, vty);
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPMADDWD: {
+            int vbytes = ex->op_bytes[0];
+            int n16 = vbytes / 2;
+            int n32 = vbytes / 4;
+            const char *v16 = vec_int_ty(vbytes, 2);
+            const char *v32 = vec_int_ty(vbytes, 4);
+            char wty[24];
+            snprintf(wty, sizeof wty, "<%d x i32>", n16);
+            int a = load_vec(e, ex->op_reg[1], vbytes, v16);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, v16, false, false);
+            int aw = nt(e), bw = nt(e), p = nt(e), ev = nt(e), od = nt(e), rv = nt(e);
+            fprintf(e->fp, "  %%t%d = sext %s %%t%d to %s\n", aw, v16, a, wty);
+            fprintf(e->fp, "  %%t%d = sext %s %%t%d to %s\n", bw, v16, b, wty);
+            fprintf(e->fp, "  %%t%d = mul %s %%t%d, %%t%d\n", p, wty, aw, bw);
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s poison, <%d x i32> <", ev, wty, p, wty, n32);
+            for (int i = 0; i < n32; i++) fprintf(e->fp, "%si32 %d", i ? ", " : "", i * 2);
+            fprintf(e->fp, ">\n");
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s poison, <%d x i32> <", od, wty, p, wty, n32);
+            for (int i = 0; i < n32; i++) fprintf(e->fp, "%si32 %d", i ? ", " : "", i * 2 + 1);
+            fprintf(e->fp, ">\n");
+            fprintf(e->fp, "  %%t%d = add %s %%t%d, %%t%d\n", rv, v32, ev, od);
+            store_vec(e, ex->op_reg[0], vbytes, v32, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPMULUDQ:
+        case ZYDIS_MNEMONIC_VPMULDQ: {
+            int vbytes = ex->op_bytes[0];
+            bool sgn = (ex->mnem == ZYDIS_MNEMONIC_VPMULDQ);
+            const char *v32 = vec_int_ty(vbytes, 4);
+            const char *v64 = vec_int_ty(vbytes, 8);
+            int n64 = vbytes / 8;
+            char half32[24];
+            snprintf(half32, sizeof half32, "<%d x i32>", n64);
+            int a = load_vec(e, ex->op_reg[1], vbytes, v32);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, v32, false, false);
+            int ae = nt(e), be = nt(e), ax = nt(e), bx = nt(e), rv = nt(e);
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s poison, <%d x i32> <", ae, v32, a, v32, n64);
+            for (int i = 0; i < n64; i++) fprintf(e->fp, "%si32 %d", i ? ", " : "", i * 2);
+            fprintf(e->fp, ">\n");
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s poison, <%d x i32> <", be, v32, b, v32, n64);
+            for (int i = 0; i < n64; i++) fprintf(e->fp, "%si32 %d", i ? ", " : "", i * 2);
+            fprintf(e->fp, ">\n");
+            fprintf(e->fp, "  %%t%d = %s %s %%t%d to %s\n", ax, sgn ? "sext" : "zext", half32, ae, v64);
+            fprintf(e->fp, "  %%t%d = %s %s %%t%d to %s\n", bx, sgn ? "sext" : "zext", half32, be, v64);
+            fprintf(e->fp, "  %%t%d = mul %s %%t%d, %%t%d\n", rv, v64, ax, bx);
+            store_vec(e, ex->op_reg[0], vbytes, v64, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPCMPEQB: case ZYDIS_MNEMONIC_VPCMPEQW: case ZYDIS_MNEMONIC_VPCMPEQD: case ZYDIS_MNEMONIC_VPCMPEQQ:
+        case ZYDIS_MNEMONIC_VPCMPGTB: case ZYDIS_MNEMONIC_VPCMPGTW: case ZYDIS_MNEMONIC_VPCMPGTD: case ZYDIS_MNEMONIC_VPCMPGTQ: {
+            int vbytes = ex->op_bytes[0];
+            bool is_gt = (ex->mnem == ZYDIS_MNEMONIC_VPCMPGTB || ex->mnem == ZYDIS_MNEMONIC_VPCMPGTW ||
+                          ex->mnem == ZYDIS_MNEMONIC_VPCMPGTD || ex->mnem == ZYDIS_MNEMONIC_VPCMPGTQ);
+            int eb = (ex->mnem == ZYDIS_MNEMONIC_VPCMPEQB || ex->mnem == ZYDIS_MNEMONIC_VPCMPGTB) ? 1 :
+                     (ex->mnem == ZYDIS_MNEMONIC_VPCMPEQW || ex->mnem == ZYDIS_MNEMONIC_VPCMPGTW) ? 2 :
+                     (ex->mnem == ZYDIS_MNEMONIC_VPCMPEQD || ex->mnem == ZYDIS_MNEMONIC_VPCMPGTD) ? 4 : 8;
+            const char *vty = vec_int_ty(vbytes, eb);
+            int n = vbytes / eb;
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+            int cmp = nt(e), rv = nt(e);
+            fprintf(e->fp, "  %%t%d = icmp %s %s %%t%d, %%t%d\n", cmp, is_gt ? "sgt" : "eq", vty, a, b);
+            fprintf(e->fp, "  %%t%d = sext <%d x i1> %%t%d to %s\n", rv, n, cmp, vty);
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VCMPPS:
+        case ZYDIS_MNEMONIC_VCMPPD: {
+            int vbytes = ex->op_bytes[0];
+            bool f64 = (ex->mnem == ZYDIS_MNEMONIC_VCMPPD);
+            int eb = f64 ? 8 : 4;
+            int n = vbytes / eb;
+            const char *fty = vec_fp_ty(vbytes, f64);
+            const char *ity_v = vec_int_ty(vbytes, eb);
+            int imm = (int)(in->imm & 0x1F);
+            const char *pred = NULL;
+            switch (imm) {
+                case 0: case 8:  case 16: case 24: pred = (imm & 8) ? "ueq" : "oeq"; break;
+                case 1: case 9:  case 17: case 25: pred = "olt"; break;
+                case 2: case 10: case 18: case 26: pred = "ole"; break;
+                case 3: case 19: pred = "uno"; break;
+                case 4: case 12: case 20: case 28: pred = (imm == 12 || imm == 28) ? "one" : "une"; break;
+                case 5: case 21: pred = "uge"; break;
+                case 6: case 22: pred = "ugt"; break;
+                case 7: case 23: pred = "ord"; break;
+                case 11: case 27: pred = "false"; break;
+                case 13: case 29: pred = "oge"; break;
+                case 14: case 30: pred = "ogt"; break;
+                case 15: case 31: pred = "true"; break;
+                default: pred = "oeq"; break;
+            }
+            int a = load_vec(e, ex->op_reg[1], vbytes, fty);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, fty, false, f64);
+            int cmp = nt(e), rv = nt(e);
+            fprintf(e->fp, "  %%t%d = fcmp %s %s %%t%d, %%t%d\n", cmp, pred, fty, a, b);
+            fprintf(e->fp, "  %%t%d = sext <%d x i1> %%t%d to %s\n", rv, n, cmp, ity_v);
+            store_vec(e, ex->op_reg[0], vbytes, ity_v, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPSLLW: case ZYDIS_MNEMONIC_VPSLLD: case ZYDIS_MNEMONIC_VPSLLQ:
+        case ZYDIS_MNEMONIC_VPSRLW: case ZYDIS_MNEMONIC_VPSRLD: case ZYDIS_MNEMONIC_VPSRLQ:
+        case ZYDIS_MNEMONIC_VPSRAW: case ZYDIS_MNEMONIC_VPSRAD: {
+            int vbytes = ex->op_bytes[0];
+            int eb = (ex->mnem == ZYDIS_MNEMONIC_VPSLLW || ex->mnem == ZYDIS_MNEMONIC_VPSRLW || ex->mnem == ZYDIS_MNEMONIC_VPSRAW) ? 2 :
+                     (ex->mnem == ZYDIS_MNEMONIC_VPSLLQ || ex->mnem == ZYDIS_MNEMONIC_VPSRLQ) ? 8 : 4;
+            int bits = eb * 8;
+            bool is_shl = (ex->mnem == ZYDIS_MNEMONIC_VPSLLW || ex->mnem == ZYDIS_MNEMONIC_VPSLLD || ex->mnem == ZYDIS_MNEMONIC_VPSLLQ);
+            bool is_sra = (ex->mnem == ZYDIS_MNEMONIC_VPSRAW || ex->mnem == ZYDIS_MNEMONIC_VPSRAD);
+            const char *sop = is_shl ? "shl" : (is_sra ? "ashr" : "lshr");
+            const char *sty = ity(eb);
+            const char *vty = vec_int_ty(vbytes, eb);
+            int nlanes = vbytes / eb;
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            if (ex->op_type[2] == EXT_OP_IMM) {
+                uint64_t c = (uint64_t)(uint8_t)in->imm;
+                int rv = nt(e);
+                if (c >= (uint64_t)bits) {
+                    if (is_sra) fprintf(e->fp, "  %%t%d = ashr %s %%t%d, splat (%s %d)\n", rv, vty, a, sty, bits - 1);
+                    else fprintf(e->fp, "  %%t%d = xor %s %%t%d, %%t%d\n", rv, vty, a, a);
+                } else {
+                    fprintf(e->fp, "  %%t%d = %s %s %%t%d, splat (%s %" PRIu64 ")\n", rv, sop, vty, a, sty, c);
+                }
+                store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            } else {
+                int cnt64 = nt(e);
+                if (ex->op_type[2] == EXT_OP_VEC) {
+                    int cv = load_vec(e, ex->op_reg[2], 16, "<2 x i64>");
+                    fprintf(e->fp, "  %%t%d = extractelement <2 x i64> %%t%d, i32 0\n", cnt64, cv);
+                } else {
+                    int p = emit_mem_ptr(e, in);
+                    fprintf(e->fp, "  %%t%d = load i64, ptr %%t%d, align 1\n", cnt64, p);
+                }
+                int ov = nt(e), safe64 = nt(e), c_el = nt(e), i0 = nt(e), cvec = nt(e), sh = nt(e), rv = nt(e);
+                fprintf(e->fp, "  %%t%d = icmp uge i64 %%t%d, %d\n", ov, cnt64, bits);
+                fprintf(e->fp, "  %%t%d = select i1 %%t%d, i64 0, i64 %%t%d\n", safe64, ov, cnt64);
+                fprintf(e->fp, "  %%t%d = trunc i64 %%t%d to %s\n", c_el, safe64, sty);
+                fprintf(e->fp, "  %%t%d = insertelement %s poison, %s %%t%d, i32 0\n", i0, vty, sty, c_el);
+                fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s poison, <%d x i32> zeroinitializer\n", cvec, vty, i0, vty, nlanes);
+                fprintf(e->fp, "  %%t%d = %s %s %%t%d, %%t%d\n", sh, sop, vty, a, cvec);
+                if (is_sra) {
+                    int sf = nt(e);
+                    fprintf(e->fp, "  %%t%d = ashr %s %%t%d, splat (%s %d)\n", sf, vty, a, sty, bits - 1);
+                    fprintf(e->fp, "  %%t%d = select i1 %%t%d, %s %%t%d, %s %%t%d\n", rv, ov, vty, sf, vty, sh);
+                } else {
+                    fprintf(e->fp, "  %%t%d = select i1 %%t%d, %s zeroinitializer, %s %%t%d\n", rv, ov, vty, vty, sh);
+                }
+                store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            }
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPSLLVD: case ZYDIS_MNEMONIC_VPSLLVQ:
+        case ZYDIS_MNEMONIC_VPSRLVD: case ZYDIS_MNEMONIC_VPSRLVQ:
+        case ZYDIS_MNEMONIC_VPSRAVD: {
+            int vbytes = ex->op_bytes[0];
+            int eb = (ex->mnem == ZYDIS_MNEMONIC_VPSLLVQ || ex->mnem == ZYDIS_MNEMONIC_VPSRLVQ) ? 8 : 4;
+            int bits = eb * 8;
+            bool is_shl = (ex->mnem == ZYDIS_MNEMONIC_VPSLLVD || ex->mnem == ZYDIS_MNEMONIC_VPSLLVQ);
+            bool is_sra = (ex->mnem == ZYDIS_MNEMONIC_VPSRAVD);
+            const char *sop = is_shl ? "shl" : (is_sra ? "ashr" : "lshr");
+            const char *sty = ity(eb);
+            const char *vty = vec_int_ty(vbytes, eb);
+            int nlanes = vbytes / eb;
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+            int ov = nt(e), csafe = nt(e), sh = nt(e), rv = nt(e);
+            fprintf(e->fp, "  %%t%d = icmp uge %s %%t%d, splat (%s %d)\n", ov, vty, b, sty, bits);
+            fprintf(e->fp, "  %%t%d = select <%d x i1> %%t%d, %s zeroinitializer, %s %%t%d\n", csafe, nlanes, ov, vty, vty, b);
+            fprintf(e->fp, "  %%t%d = %s %s %%t%d, %%t%d\n", sh, sop, vty, a, csafe);
+            if (is_sra) {
+                int sf = nt(e);
+                fprintf(e->fp, "  %%t%d = ashr %s %%t%d, splat (%s %d)\n", sf, vty, a, sty, bits - 1);
+                fprintf(e->fp, "  %%t%d = select <%d x i1> %%t%d, %s %%t%d, %s %%t%d\n", rv, nlanes, ov, vty, sf, vty, sh);
+            } else {
+                fprintf(e->fp, "  %%t%d = select <%d x i1> %%t%d, %s zeroinitializer, %s %%t%d\n", rv, nlanes, ov, vty, vty, sh);
+            }
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPSLLDQ:
+        case ZYDIS_MNEMONIC_VPSRLDQ: {
+            int vbytes = ex->op_bytes[0];
+            bool is_shl = (ex->mnem == ZYDIS_MNEMONIC_VPSLLDQ);
+            int c = (int)(uint8_t)in->imm;
+            const char *vty = vec_int_ty(vbytes, 1);
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int rv = nt(e);
+            if (c >= 16) {
+                fprintf(e->fp, "  %%t%d = xor %s %%t%d, %%t%d\n", rv, vty, a, a);
+            } else {
+                fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s zeroinitializer, <%d x i32> <", rv, vty, a, vty, vbytes);
+                for (int i = 0; i < vbytes; i++) {
+                    int base = i & ~15;
+                    int off = i & 15;
+                    int idx;
+                    if (is_shl) idx = (off < c) ? vbytes : (base + off - c);
+                    else idx = (off + c >= 16) ? vbytes : (base + off + c);
+                    fprintf(e->fp, "%si32 %d", i ? ", " : "", idx);
+                }
+                fprintf(e->fp, ">\n");
+            }
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VCVTDQ2PS:
+        case ZYDIS_MNEMONIC_VCVTPS2DQ:
+        case ZYDIS_MNEMONIC_VCVTTPS2DQ: {
+            int vbytes = ex->op_bytes[0];
+            bool to_flt = (ex->mnem == ZYDIS_MNEMONIC_VCVTDQ2PS);
+            const char *ity_v = vec_int_ty(vbytes, 4);
+            const char *fty_v = vec_fp_ty(vbytes, false);
+            int sv = ext_load_vec_ex(e, in, 1, vbytes, to_flt ? ity_v : fty_v, false, false);
+            int rv = nt(e);
+            if (to_flt) {
+                fprintf(e->fp, "  %%t%d = sitofp %s %%t%d to %s\n", rv, ity_v, sv, fty_v);
+                store_vec(e, ex->op_reg[0], vbytes, fty_v, rv, true);
+            } else {
+                fprintf(e->fp, "  %%t%d = fptosi %s %%t%d to %s\n", rv, fty_v, sv, ity_v);
+                store_vec(e, ex->op_reg[0], vbytes, ity_v, rv, true);
+            }
+            return;
+        }
+        case ZYDIS_MNEMONIC_VCVTPS2PD:
+        case ZYDIS_MNEMONIC_VCVTDQ2PD: {
+            int dst_bytes = ex->op_bytes[0];
+            bool from_int = (ex->mnem == ZYDIS_MNEMONIC_VCVTDQ2PD);
+            int nlanes = dst_bytes / 8; // 2 or 4
+            const char *dty = vec_fp_ty(dst_bytes, true);
+            char sty[24];
+            snprintf(sty, sizeof sty, "<%d x %s>", nlanes, from_int ? "i32" : "float");
+            int src;
+            if (ex->op_type[1] == EXT_OP_VEC) {
+                const char *full16 = from_int ? "<4 x i32>" : "<4 x float>";
+                int sv = load_vec(e, ex->op_reg[1], 16, full16);
+                if (nlanes == 4) {
+                    src = sv;
+                } else {
+                    src = nt(e);
+                    fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s poison, <2 x i32> <i32 0, i32 1>\n", src, full16, sv, full16);
+                }
+            } else {
+                int p = emit_mem_ptr(e, in);
+                src = nt(e);
+                fprintf(e->fp, "  %%t%d = load %s, ptr %%t%d, align 1\n", src, sty, p);
+            }
+            int rv = nt(e);
+            fprintf(e->fp, "  %%t%d = %s %s %%t%d to %s\n", rv, from_int ? "sitofp" : "fpext", sty, src, dty);
+            store_vec(e, ex->op_reg[0], dst_bytes, dty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VCVTPD2PS:
+        case ZYDIS_MNEMONIC_VCVTTPD2DQ:
+        case ZYDIS_MNEMONIC_VCVTPD2DQ: {
+            int src_bytes = ex->op_bytes[1];
+            bool to_int = (ex->mnem != ZYDIS_MNEMONIC_VCVTPD2PS);
+            int nlanes = src_bytes / 8; // 2 or 4
+            const char *sty = vec_fp_ty(src_bytes, true);
+            char nty[24];
+            snprintf(nty, sizeof nty, "<%d x %s>", nlanes, to_int ? "i32" : "float");
+            int sv = ext_load_vec_ex(e, in, 1, src_bytes, sty, false, true);
+            int cv = nt(e);
+            fprintf(e->fp, "  %%t%d = %s %s %%t%d to %s\n", cv, to_int ? "fptosi" : "fptrunc", sty, sv, nty);
+            int out = cv;
+            const char *out_ty = to_int ? "<4 x i32>" : "<4 x float>";
+            if (nlanes == 2) {
+                out = nt(e);
+                fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s zeroinitializer, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n", out, nty, cv, nty);
+            }
+            store_vec(e, ex->op_reg[0], 16, out_ty, out, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VEXTRACTF128:
+        case ZYDIS_MNEMONIC_VEXTRACTI128: {
+            int lane = (int)(in->imm & 1);
+            int yv = load_vec(e, ex->op_reg[1], 32, "<32 x i8>");
+            int half = nt(e);
+            int base = lane ? 16 : 0;
+            fprintf(e->fp, "  %%t%d = shufflevector <32 x i8> %%t%d, <32 x i8> poison, <16 x i32> <", half, yv);
+            for (int i = 0; i < 16; i++) fprintf(e->fp, "%si32 %d", i ? ", " : "", base + i);
+            fprintf(e->fp, ">\n");
+            if (ex->op_type[0] == EXT_OP_MEM) {
+                int p = emit_mem_ptr(e, in);
+                fprintf(e->fp, "  store <16 x i8> %%t%d, ptr %%t%d, align 1\n", half, p);
+            } else {
+                store_vec(e, ex->op_reg[0], 16, "<16 x i8>", half, true);
+            }
+            return;
+        }
+        case ZYDIS_MNEMONIC_VINSERTF128:
+        case ZYDIS_MNEMONIC_VINSERTI128: {
+            int lane = (int)(in->imm & 1);
+            int y1 = load_vec(e, ex->op_reg[1], 32, "<32 x i8>");
+            int x2 = ext_load_vec_ex(e, in, 2, 16, "<16 x i8>", false, false);
+            int x2w = nt(e), rv = nt(e);
+            fprintf(e->fp, "  %%t%d = shufflevector <16 x i8> %%t%d, <16 x i8> poison, <32 x i32> <", x2w, x2);
+            for (int i = 0; i < 16; i++) fprintf(e->fp, "%si32 %d", i ? ", " : "", i);
+            for (int i = 16; i < 32; i++) fprintf(e->fp, ", i32 0");
+            fprintf(e->fp, ">\n");
+            fprintf(e->fp, "  %%t%d = shufflevector <32 x i8> %%t%d, <32 x i8> %%t%d, <32 x i32> <", rv, y1, x2w);
+            for (int i = 0; i < 32; i++) {
+                int idx = (lane == 0) ? (i < 16 ? (32 + i) : i) : (i < 16 ? i : (32 + i - 16));
+                fprintf(e->fp, "%si32 %d", i ? ", " : "", idx);
+            }
+            fprintf(e->fp, ">\n");
+            store_vec(e, ex->op_reg[0], 32, "<32 x i8>", rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPERM2F128:
+        case ZYDIS_MNEMONIC_VPERM2I128: {
+            int imm = (int)(in->imm & 0xFF);
+            int a = load_vec(e, ex->op_reg[1], 32, "<4 x i64>");
+            int b = ext_load_vec_ex(e, in, 2, 32, "<4 x i64>", false, false);
+            int sh = nt(e), rv = sh;
+            int h0 = (imm & 0x08) ? 0 : (imm & 3);
+            int h1 = (imm & 0x80) ? 0 : ((imm >> 4) & 3);
+            fprintf(e->fp, "  %%t%d = shufflevector <4 x i64> %%t%d, <4 x i64> %%t%d, <4 x i32> <i32 %d, i32 %d, i32 %d, i32 %d>\n",
+                    sh, a, b, h0 * 2, h0 * 2 + 1, h1 * 2, h1 * 2 + 1);
+            if (imm & 0x88) {
+                rv = nt(e);
+                fprintf(e->fp, "  %%t%d = shufflevector <4 x i64> %%t%d, <4 x i64> zeroinitializer, <4 x i32> <i32 %d, i32 %d, i32 %d, i32 %d>\n",
+                        rv, sh, (imm & 0x08) ? 4 : 0, (imm & 0x08) ? 4 : 1, (imm & 0x80) ? 4 : 2, (imm & 0x80) ? 4 : 3);
+            }
+            store_vec(e, ex->op_reg[0], 32, "<4 x i64>", rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPERMPD:
+        case ZYDIS_MNEMONIC_VPERMQ: {
+            int m = (int)(in->imm & 0xFF);
+            int sv = ext_load_vec_ex(e, in, 1, 32, "<4 x i64>", false, false);
+            int rv = nt(e);
+            fprintf(e->fp, "  %%t%d = shufflevector <4 x i64> %%t%d, <4 x i64> poison, <4 x i32> <i32 %d, i32 %d, i32 %d, i32 %d>\n",
+                    rv, sv, m & 3, (m >> 2) & 3, (m >> 4) & 3, (m >> 6) & 3);
+            store_vec(e, ex->op_reg[0], 32, "<4 x i64>", rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPERMD:
+        case ZYDIS_MNEMONIC_VPERMPS: {
+            int idx_v = load_vec(e, ex->op_reg[1], 32, "<8 x i32>");
+            int src_v = ext_load_vec_ex(e, in, 2, 32, "<8 x i32>", false, false);
+            int cur = nt(e);
+            fprintf(e->fp, "  %%t%d = add <8 x i32> zeroinitializer, zeroinitializer\n", cur);
+            for (int i = 0; i < 8; i++) {
+                int ie = nt(e), im = nt(e), el = nt(e), nx = nt(e);
+                fprintf(e->fp, "  %%t%d = extractelement <8 x i32> %%t%d, i32 %d\n", ie, idx_v, i);
+                fprintf(e->fp, "  %%t%d = and i32 %%t%d, 7\n", im, ie);
+                fprintf(e->fp, "  %%t%d = extractelement <8 x i32> %%t%d, i32 %%t%d\n", el, src_v, im);
+                fprintf(e->fp, "  %%t%d = insertelement <8 x i32> %%t%d, i32 %%t%d, i32 %d\n", nx, cur, el, i);
+                cur = nx;
+            }
+            store_vec(e, ex->op_reg[0], 32, "<8 x i32>", cur, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VSHUFPS: {
+            int vbytes = ex->op_bytes[0];
+            int m = (int)(in->imm & 0xFF);
+            const char *vty = vec_int_ty(vbytes, 4);
+            int n = vbytes / 4;
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+            int rv = nt(e);
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s %%t%d, <%d x i32> <", rv, vty, a, vty, b, n);
+            for (int lane = 0; lane < n; lane += 4) {
+                fprintf(e->fp, "%si32 %d, i32 %d, i32 %d, i32 %d",
+                        lane ? ", " : "",
+                        lane + (m & 3), lane + ((m >> 2) & 3),
+                        n + lane + ((m >> 4) & 3), n + lane + ((m >> 6) & 3));
+            }
+            fprintf(e->fp, ">\n");
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VSHUFPD: {
+            int vbytes = ex->op_bytes[0];
+            int m = (int)(in->imm & 0xFF);
+            const char *vty = vec_int_ty(vbytes, 8);
+            int n = vbytes / 8;
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+            int rv = nt(e);
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s %%t%d, <%d x i32> <", rv, vty, a, vty, b, n);
+            for (int lane = 0; lane < n; lane += 2) {
+                int sh = lane; // bit 0..1 for lane 0, bit 2..3 for lane 2
+                fprintf(e->fp, "%si32 %d, i32 %d",
+                        lane ? ", " : "",
+                        lane + ((m >> sh) & 1), n + lane + ((m >> (sh + 1)) & 1));
+            }
+            fprintf(e->fp, ">\n");
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPSHUFD:
+        case ZYDIS_MNEMONIC_VPERMILPS:
+        case ZYDIS_MNEMONIC_VPERMILPD: {
+            int vbytes = ex->op_bytes[0];
+            bool is_pd = (ex->mnem == ZYDIS_MNEMONIC_VPERMILPD);
+            int eb = is_pd ? 8 : 4;
+            const char *vty = vec_int_ty(vbytes, eb);
+            int n = vbytes / eb;
+            if (ex->mnem == ZYDIS_MNEMONIC_VPERMILPS && ex->op_type[2] != EXT_OP_IMM) {
+                int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+                int ctl = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+                int cur = nt(e);
+                fprintf(e->fp, "  %%t%d = add %s zeroinitializer, zeroinitializer\n", cur, vty);
+                for (int i = 0; i < n; i++) {
+                    int base = i & ~3;
+                    int ci = nt(e), cm = nt(e), cidx = nt(e), el = nt(e), nx = nt(e);
+                    fprintf(e->fp, "  %%t%d = extractelement %s %%t%d, i32 %d\n", ci, vty, ctl, i);
+                    fprintf(e->fp, "  %%t%d = and i32 %%t%d, 3\n", cm, ci);
+                    if (base > 0) fprintf(e->fp, "  %%t%d = add i32 %%t%d, %d\n", cidx, cm, base);
+                    else cidx = cm;
+                    fprintf(e->fp, "  %%t%d = extractelement %s %%t%d, i32 %%t%d\n", el, vty, a, cidx);
+                    fprintf(e->fp, "  %%t%d = insertelement %s %%t%d, i32 %%t%d, i32 %d\n", nx, vty, cur, el, i);
+                    cur = nx;
+                }
+                store_vec(e, ex->op_reg[0], vbytes, vty, cur, true);
+                return;
+            }
+            if (is_pd && ex->op_type[2] != EXT_OP_IMM) {
+                emit_fail(e, "variable VPERMILPD not supported in Tier-3", in->rip);
+                return;
+            }
+            int m = (int)(in->imm & 0xFF);
+            int sv = ext_load_vec_ex(e, in, 1, vbytes, vty, false, false);
+            int rv = nt(e);
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s poison, <%d x i32> <", rv, vty, sv, vty, n);
+            if (is_pd) {
+                for (int lane = 0; lane < n; lane += 2) {
+                    fprintf(e->fp, "%si32 %d, i32 %d",
+                            lane ? ", " : "", lane + ((m >> lane) & 1), lane + ((m >> (lane + 1)) & 1));
+                }
+            } else {
+                for (int lane = 0; lane < n; lane += 4) {
+                    fprintf(e->fp, "%si32 %d, i32 %d, i32 %d, i32 %d",
+                            lane ? ", " : "", lane + (m & 3), lane + ((m >> 2) & 3), lane + ((m >> 4) & 3), lane + ((m >> 6) & 3));
+                }
+            }
+            fprintf(e->fp, ">\n");
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VBLENDPS:
+        case ZYDIS_MNEMONIC_VBLENDPD:
+        case ZYDIS_MNEMONIC_VPBLENDD:
+        case ZYDIS_MNEMONIC_VPBLENDW: {
+            int vbytes = ex->op_bytes[0];
+            int eb = (ex->mnem == ZYDIS_MNEMONIC_VPBLENDW) ? 2 : (ex->mnem == ZYDIS_MNEMONIC_VBLENDPD) ? 8 : 4;
+            int n = vbytes / eb;
+            const char *vty = vec_int_ty(vbytes, eb);
+            int m = (int)(in->imm & 0xFF);
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+            int rv = nt(e);
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s %%t%d, <%d x i32> <", rv, vty, a, vty, b, n);
+            for (int i = 0; i < n; i++) {
+                int bit = (ex->mnem == ZYDIS_MNEMONIC_VPBLENDW) ? (i & 7) : i;
+                fprintf(e->fp, "%si32 %d", i ? ", " : "", ((m >> bit) & 1) ? (n + i) : i);
+            }
+            fprintf(e->fp, ">\n");
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VBLENDVPS:
+        case ZYDIS_MNEMONIC_VBLENDVPD:
+        case ZYDIS_MNEMONIC_VPBLENDVB: {
+            int vbytes = ex->op_bytes[0];
+            int eb = (ex->mnem == ZYDIS_MNEMONIC_VPBLENDVB) ? 1 : (ex->mnem == ZYDIS_MNEMONIC_VBLENDVPD) ? 8 : 4;
+            int n = vbytes / eb;
+            const char *vty = vec_int_ty(vbytes, eb);
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+            int c = load_vec(e, ex->op_reg[3], vbytes, vty);
+            int cmp = nt(e), rv = nt(e);
+            fprintf(e->fp, "  %%t%d = icmp slt %s %%t%d, zeroinitializer\n", cmp, vty, c);
+            fprintf(e->fp, "  %%t%d = select <%d x i1> %%t%d, %s %%t%d, %s %%t%d\n", rv, n, cmp, vty, b, vty, a);
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPUNPCKLBW: case ZYDIS_MNEMONIC_VPUNPCKLWD: case ZYDIS_MNEMONIC_VPUNPCKLDQ: case ZYDIS_MNEMONIC_VPUNPCKLQDQ:
+        case ZYDIS_MNEMONIC_VPUNPCKHBW: case ZYDIS_MNEMONIC_VPUNPCKHWD: case ZYDIS_MNEMONIC_VPUNPCKHDQ: case ZYDIS_MNEMONIC_VPUNPCKHQDQ:
+        case ZYDIS_MNEMONIC_VUNPCKLPS: case ZYDIS_MNEMONIC_VUNPCKLPD: case ZYDIS_MNEMONIC_VUNPCKHPS: case ZYDIS_MNEMONIC_VUNPCKHPD: {
+            int vbytes = ex->op_bytes[0];
+            bool is_hi = (ex->mnem == ZYDIS_MNEMONIC_VPUNPCKHBW || ex->mnem == ZYDIS_MNEMONIC_VPUNPCKHWD ||
+                          ex->mnem == ZYDIS_MNEMONIC_VPUNPCKHDQ || ex->mnem == ZYDIS_MNEMONIC_VPUNPCKHQDQ ||
+                          ex->mnem == ZYDIS_MNEMONIC_VUNPCKHPS  || ex->mnem == ZYDIS_MNEMONIC_VUNPCKHPD);
+            int eb = (ex->mnem == ZYDIS_MNEMONIC_VPUNPCKLBW || ex->mnem == ZYDIS_MNEMONIC_VPUNPCKHBW) ? 1 :
+                     (ex->mnem == ZYDIS_MNEMONIC_VPUNPCKLWD || ex->mnem == ZYDIS_MNEMONIC_VPUNPCKHWD) ? 2 :
+                     (ex->mnem == ZYDIS_MNEMONIC_VPUNPCKLQDQ || ex->mnem == ZYDIS_MNEMONIC_VPUNPCKHQDQ ||
+                      ex->mnem == ZYDIS_MNEMONIC_VUNPCKLPD || ex->mnem == ZYDIS_MNEMONIC_VUNPCKHPD) ? 8 : 4;
+            const char *vty = vec_int_ty(vbytes, eb);
+            int n = vbytes / eb;
+            int per_lane = 16 / eb;
+            int half_lane = per_lane / 2;
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+            int rv = nt(e);
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s %%t%d, <%d x i32> <", rv, vty, a, vty, b, n);
+            int first = 1;
+            for (int lane = 0; lane < n; lane += per_lane) {
+                int base = lane + (is_hi ? half_lane : 0);
+                for (int i = 0; i < half_lane; i++) {
+                    fprintf(e->fp, "%si32 %d, i32 %d", first ? "" : ", ", base + i, n + base + i);
+                    first = 0;
+                }
+            }
+            fprintf(e->fp, ">\n");
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPALIGNR: {
+            int vbytes = ex->op_bytes[0];
+            int imm = (int)(uint8_t)in->imm;
+            const char *vty = vec_int_ty(vbytes, 1);
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int b = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+            int rv = nt(e);
+            fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s %%t%d, <%d x i32> <", rv, vty, b, vty, a, vbytes);
+            for (int i = 0; i < vbytes; i++) {
+                int base = i & ~15;
+                int off = (i & 15) + imm;
+                int idx;
+                if (off < 16) idx = base + off;
+                else if (off < 32) idx = vbytes + base + (off - 16);
+                else idx = 0; // handled below with zeroinitializer if needed
+                fprintf(e->fp, "%si32 %d", i ? ", " : "", idx);
+            }
+            fprintf(e->fp, ">\n");
+            if (imm > 16) {
+                // Zero elements where off >= 32 (or all if imm >= 32)
+                int zv = nt(e);
+                fprintf(e->fp, "  %%t%d = shufflevector %s %%t%d, %s zeroinitializer, <%d x i32> <", zv, vty, rv, vty, vbytes);
+                for (int i = 0; i < vbytes; i++) {
+                    int off = (i & 15) + imm;
+                    fprintf(e->fp, "%si32 %d", i ? ", " : "", (off >= 32) ? vbytes : i);
+                }
+                fprintf(e->fp, ">\n");
+                rv = zv;
+            }
+            store_vec(e, ex->op_reg[0], vbytes, vty, rv, true);
+            return;
+        }
+        case ZYDIS_MNEMONIC_VPSHUFB: {
+            int vbytes = ex->op_bytes[0];
+            const char *vty = vec_int_ty(vbytes, 1);
+            int a = load_vec(e, ex->op_reg[1], vbytes, vty);
+            int ctl = ext_load_vec_ex(e, in, 2, vbytes, vty, false, false);
+            int cur = nt(e);
+            fprintf(e->fp, "  %%t%d = add %s zeroinitializer, zeroinitializer\n", cur, vty);
+            for (int i = 0; i < vbytes; i++) {
+                int base = i & ~15;
+                int ci = nt(e), zbit = nt(e), cm = nt(e), c32 = nt(e), cidx = nt(e), el = nt(e), sel = nt(e), nx = nt(e);
+                fprintf(e->fp, "  %%t%d = extractelement %s %%t%d, i32 %d\n", ci, vty, ctl, i);
+                fprintf(e->fp, "  %%t%d = icmp slt i8 %%t%d, 0\n", zbit, ci);
+                fprintf(e->fp, "  %%t%d = and i8 %%t%d, 15\n", cm, ci);
+                fprintf(e->fp, "  %%t%d = zext i8 %%t%d to i32\n", c32, cm);
+                if (base > 0) fprintf(e->fp, "  %%t%d = add i32 %%t%d, %d\n", cidx, c32, base);
+                else cidx = c32;
+                fprintf(e->fp, "  %%t%d = extractelement %s %%t%d, i32 %%t%d\n", el, vty, a, cidx);
+                fprintf(e->fp, "  %%t%d = select i1 %%t%d, i8 0, i8 %%t%d\n", sel, zbit, el);
+                fprintf(e->fp, "  %%t%d = insertelement %s %%t%d, i8 %%t%d, i32 %d\n", nx, vty, cur, sel, i);
+                cur = nx;
+            }
+            store_vec(e, ex->op_reg[0], vbytes, vty, cur, true);
             return;
         }
         case ZYDIS_MNEMONIC_VUCOMISS:
-        case ZYDIS_MNEMONIC_VUCOMISD: {
-            bool f64 = (ex->mnem == ZYDIS_MNEMONIC_VUCOMISD);
-            int s1 = ext_load_vec_or_scalar(e, in, 0, true, f64);
-            int s2 = ext_load_vec_or_scalar(e, in, 1, true, f64);
+        case ZYDIS_MNEMONIC_VUCOMISD:
+        case ZYDIS_MNEMONIC_VCOMISS:
+        case ZYDIS_MNEMONIC_VCOMISD: {
+            bool f64 = (ex->mnem == ZYDIS_MNEMONIC_VUCOMISD || ex->mnem == ZYDIS_MNEMONIC_VCOMISD);
+            int s1 = ext_load_vec_ex(e, in, 0, 16, f64 ? "<2 x double>" : "<4 x float>", true, f64);
+            int s2 = ext_load_vec_ex(e, in, 1, 16, f64 ? "<2 x double>" : "<4 x float>", true, f64);
             emit_ucomis(e, f64, s1, s2, live);
             return;
         }
@@ -3278,12 +4734,33 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, 
     e.lr = lr;
     e.forbid_abs_or_riprel = forbid_abs_or_riprel;
 
-    fprintf(mem_fp, "define i32 @t3_loop(ptr noalias nocapture %%st) #0 {\n");
+    int gpr_arg_slot[16];
+    for (int r = 0; r < 16; r++) gpr_arg_slot[r] = -1;
+    for (int i = 0; i < lr->n_reg_args; i++) gpr_arg_slot[lr->reg_args[i]] = i;
+
+    int vec_lo_slot[16], vec_hi_slot[16];
+    for (int x = 0; x < 16; x++) { vec_lo_slot[x] = -1; vec_hi_slot[x] = -1; }
+    for (int i = 0; i < lr->n_vec_args; i++) {
+        if (lr->vec_args[i].half == 0) vec_lo_slot[lr->vec_args[i].reg] = i;
+        else vec_hi_slot[lr->vec_args[i].reg] = i;
+    }
+
+    fprintf(mem_fp, "define { i64, i64 } @t3_loop(ptr noalias nocapture %%st");
+    for (int i = 0; i < lr->n_reg_args; i++)
+        fprintf(mem_fp, ", i64 %%arg_g%d", i);
+    if (lr->pass_ctx_ymm_hi)
+        fprintf(mem_fp, ", ptr noalias nocapture %%ctx_hi");
+    for (int i = 0; i < lr->n_vec_args; i++) {
+        const char *vt = (lr->vec_args[i].kind == 1) ? "double" : ((lr->vec_args[i].kind == 2) ? "float" : "<16 x i8>");
+        fprintf(mem_fp, ", %s %%arg_v%d", vt, i);
+    }
+    fprintf(mem_fp, ") #0 {\n");
     fprintf(mem_fp, "entry:\n");
 
-    // 1. Allocas for touched GPRs, ptr_iv, ptr_base, XMMs, and flags
+    // 1. Allocas for touched GPRs, ptr_iv, ptr_base, XMMs, YMMs, and flags
     uint16_t all_gprs = lr->gpr_read_mask | lr->gpr_write_mask;
-    uint16_t all_xmms = lr->xmm_read_mask | lr->xmm_write_mask;
+    uint16_t all_ymms = lr->ymm256_read_mask | lr->ymm256_write_mask;
+    uint16_t all_xmms = (lr->xmm_read_mask | lr->xmm_write_mask) & (uint16_t)~all_ymms;
     for (int r = 0; r < 16; r++) {
         if (!(all_gprs & (1u << r))) continue;
         if (lr->ptr_iv_mask & (1u << r))
@@ -3294,6 +4771,10 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, 
             fprintf(mem_fp, "  %%pbase_%d = alloca ptr\n", r);
     }
     for (int x = 0; x < 16; x++) {
+        if (all_ymms & (1u << x)) {
+            fprintf(mem_fp, "  %%ymm_%d = alloca <32 x i8>, align 16\n", x);
+            continue;
+        }
         if (!(all_xmms & (1u << x))) continue;
         if (lr->xmm_s64_mask & (1u << x))
             fprintf(mem_fp, "  %%xs64_%d = alloca double\n", x);
@@ -3308,37 +4789,133 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, 
     fprintf(mem_fp, "  %%fl_of = alloca i1\n");
     fprintf(mem_fp, "  %%fl_pf = alloca i1\n");
     fprintf(mem_fp, "  %%fl_af = alloca i1\n");
+    if (lr->has_vzeroupper_cond)
+        fprintf(mem_fp, "  %%did_vzeroupper = alloca i1\n  store i1 false, ptr %%did_vzeroupper\n");
 
-    // 2. Load live-in GPRs from T3State (offset r * 8)
+    // 2. Load live-in GPRs (directly from %arg_g<i> in x1..x7 when passed, else T3State %st)
     for (int r = 0; r < 16; r++) {
         if (!(all_gprs & (1u << r))) continue;
-        int gp = nt(&e), v = nt(&e);
-        fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 %d\n", gp, r * 8);
-        fprintf(mem_fp, "  %%t%d = load i64, ptr %%t%d, align 8\n", v, gp);
-        if (lr->ptr_iv_mask & (1u << r)) {
-            int pv = v;
-            if (lr->compat) {
-                pv = nt(&e);
-                fprintf(mem_fp, "  %%t%d = and i64 %%t%d, 4294967295\n", pv, v);
+        if (gpr_arg_slot[r] >= 0) {
+            int slot = gpr_arg_slot[r];
+            if (lr->ptr_iv_mask & (1u << r)) {
+                int p = nt(&e);
+                if (lr->compat) {
+                    int pv = nt(&e);
+                    fprintf(mem_fp, "  %%t%d = and i64 %%arg_g%d, 4294967295\n", pv, slot);
+                    fprintf(mem_fp, "  %%t%d = inttoptr i64 %%t%d to ptr\n", p, pv);
+                } else {
+                    fprintf(mem_fp, "  %%t%d = inttoptr i64 %%arg_g%d to ptr\n", p, slot);
+                }
+                fprintf(mem_fp, "  store ptr %%t%d, ptr %%piv_%d\n", p, r);
+            } else {
+                fprintf(mem_fp, "  store i64 %%arg_g%d, ptr %%gpr_%d\n", slot, r);
             }
-            int p = nt(&e);
-            fprintf(mem_fp, "  %%t%d = inttoptr i64 %%t%d to ptr\n", p, pv);
-            fprintf(mem_fp, "  store ptr %%t%d, ptr %%piv_%d\n", p, r);
+            if (lr->ptr_base_mask & (1u << r)) {
+                int p = nt(&e);
+                fprintf(mem_fp, "  %%t%d = inttoptr i64 %%arg_g%d to ptr\n", p, slot);
+                fprintf(mem_fp, "  store ptr %%t%d, ptr %%pbase_%d\n", p, r);
+            }
+        } else if (lr->gpr_live_in_mask & (1u << r)) {
+            int gp = nt(&e), v = nt(&e);
+            fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 %d\n", gp, r * 8);
+            fprintf(mem_fp, "  %%t%d = load i64, ptr %%t%d, align 8\n", v, gp);
+            if (lr->ptr_iv_mask & (1u << r)) {
+                int pv = v;
+                if (lr->compat) {
+                    pv = nt(&e);
+                    fprintf(mem_fp, "  %%t%d = and i64 %%t%d, 4294967295\n", pv, v);
+                }
+                int p = nt(&e);
+                fprintf(mem_fp, "  %%t%d = inttoptr i64 %%t%d to ptr\n", p, pv);
+                fprintf(mem_fp, "  store ptr %%t%d, ptr %%piv_%d\n", p, r);
+            } else {
+                fprintf(mem_fp, "  store i64 %%t%d, ptr %%gpr_%d\n", v, r);
+            }
+            if (lr->ptr_base_mask & (1u << r)) {
+                int p = nt(&e);
+                fprintf(mem_fp, "  %%t%d = inttoptr i64 %%t%d to ptr\n", p, v);
+                fprintf(mem_fp, "  store ptr %%t%d, ptr %%pbase_%d\n", p, r);
+            }
         } else {
-            fprintf(mem_fp, "  store i64 %%t%d, ptr %%gpr_%d\n", v, r);
-        }
-        if (lr->ptr_base_mask & (1u << r)) {
-            int p = nt(&e);
-            fprintf(mem_fp, "  %%t%d = inttoptr i64 %%t%d to ptr\n", p, v);
-            fprintf(mem_fp, "  store ptr %%t%d, ptr %%pbase_%d\n", p, r);
+            if (lr->ptr_iv_mask & (1u << r)) fprintf(mem_fp, "  store ptr null, ptr %%piv_%d\n", r);
+            else fprintf(mem_fp, "  store i64 0, ptr %%gpr_%d\n", r);
+            if (lr->ptr_base_mask & (1u << r)) fprintf(mem_fp, "  store ptr null, ptr %%pbase_%d\n", r);
         }
     }
 
-    // 3. Load live-in XMMs from T3State (offset 128 + x * 16)
+    // 3. Load live-in XMMs & YMMs (directly from %arg_v<j> in v0..v7 when passed, else T3State %st)
     int xorig_tmp[16];
     for (int x = 0; x < 16; x++) xorig_tmp[x] = -1;
     for (int x = 0; x < 16; x++) {
+        if (all_ymms & (1u << x)) {
+            if (!(lr->ymm256_live_in_mask & (1u << x))) {
+                fprintf(mem_fp, "  store <32 x i8> zeroinitializer, ptr %%ymm_%d, align 16\n", x);
+                continue;
+            }
+            char vlo_s[32], vhi_s[32];
+            if (vec_lo_slot[x] >= 0) {
+                snprintf(vlo_s, sizeof vlo_s, "%%arg_v%d", vec_lo_slot[x]);
+            } else {
+                int gplo = nt(&e), vlo = nt(&e);
+                fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 %d\n", gplo, 128 + x * 16);
+                fprintf(mem_fp, "  %%t%d = load <16 x i8>, ptr %%t%d, align 16\n", vlo, gplo);
+                snprintf(vlo_s, sizeof vlo_s, "%%t%d", vlo);
+            }
+            if (vec_hi_slot[x] >= 0) {
+                snprintf(vhi_s, sizeof vhi_s, "%%arg_v%d", vec_hi_slot[x]);
+            } else {
+                int gphi = nt(&e), vhi = nt(&e);
+                if (x >= 8 && lr->pass_ctx_ymm_hi) {
+                    fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%ctx_hi, i64 %d\n", gphi, (x - 8) * 16);
+                } else {
+                    int off_hi = (x < 8) ? (448 + x * 16) : (-3008 + x * 16);
+                    fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 %d\n", gphi, off_hi);
+                }
+                fprintf(mem_fp, "  %%t%d = load <16 x i8>, ptr %%t%d, align 16\n", vhi, gphi);
+                snprintf(vhi_s, sizeof vhi_s, "%%t%d", vhi);
+            }
+            int comb = nt(&e);
+            fprintf(mem_fp, "  %%t%d = shufflevector <16 x i8> %s, <16 x i8> %s, <32 x i32> <", comb, vlo_s, vhi_s);
+            for (int i = 0; i < 32; i++) fprintf(mem_fp, "%si32 %d", i ? ", " : "", i);
+            fprintf(mem_fp, ">\n");
+            fprintf(mem_fp, "  store <32 x i8> %%t%d, ptr %%ymm_%d, align 16\n", comb, x);
+            continue;
+        }
         if (!(all_xmms & (1u << x))) continue;
+        if (!(lr->xmm_live_in_mask & (1u << x))) {
+            if (lr->xmm_s64_mask & (1u << x)) fprintf(mem_fp, "  store double 0.0, ptr %%xs64_%d\n", x);
+            else if (lr->xmm_s32_mask & (1u << x)) fprintf(mem_fp, "  store float 0.0, ptr %%xs32_%d\n", x);
+            else fprintf(mem_fp, "  store <16 x i8> zeroinitializer, ptr %%xmm_%d, align 16\n", x);
+            continue;
+        }
+        if (vec_lo_slot[x] >= 0) {
+            int slot = vec_lo_slot[x];
+            uint8_t ak = lr->vec_args[slot].kind;
+            if (lr->xmm_s64_mask & (1u << x)) {
+                if (ak == 1) {
+                    fprintf(mem_fp, "  store double %%arg_v%d, ptr %%xs64_%d\n", slot, x);
+                } else {
+                    int bc = nt(&e), el = nt(&e);
+                    fprintf(mem_fp, "  %%t%d = bitcast <16 x i8> %%arg_v%d to <2 x double>\n", bc, slot);
+                    fprintf(mem_fp, "  %%t%d = extractelement <2 x double> %%t%d, i32 0\n", el, bc);
+                    fprintf(mem_fp, "  store double %%t%d, ptr %%xs64_%d\n", el, x);
+                    xorig_tmp[x] = bc;
+                }
+            } else if (lr->xmm_s32_mask & (1u << x)) {
+                if (ak == 2) {
+                    fprintf(mem_fp, "  store float %%arg_v%d, ptr %%xs32_%d\n", slot, x);
+                } else {
+                    int bc = nt(&e), el = nt(&e);
+                    fprintf(mem_fp, "  %%t%d = bitcast <16 x i8> %%arg_v%d to <4 x float>\n", bc, slot);
+                    fprintf(mem_fp, "  %%t%d = extractelement <4 x float> %%t%d, i32 0\n", el, bc);
+                    fprintf(mem_fp, "  store float %%t%d, ptr %%xs32_%d\n", el, x);
+                    xorig_tmp[x] = bc;
+                }
+            } else {
+                fprintf(mem_fp, "  store <16 x i8> %%arg_v%d, ptr %%xmm_%d, align 16\n", slot, x);
+            }
+            continue;
+        }
         if (lr->xmm_s64_mask & (1u << x)) {
             int gp = nt(&e), v = nt(&e), el = nt(&e);
             fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 %d\n", gp, 128 + x * 16);
@@ -3400,6 +4977,14 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, 
             fprintf(mem_fp, "bb_%d:\n", i);
         }
         const Insn *in = &lr->list[i];
+        if (in->op == OP_CALL) {
+            if (lr->exit_id[i] < 0) {
+                emit_fail(&e, "unconditional CALL not allowed in Tier-3", in->rip);
+                break;
+            }
+            fprintf(mem_fp, "  br label %%exit_%d\n\n", lr->exit_id[i]);
+            continue;
+        }
         if (in->writes != 0)
             e.cmp_valid = false;
         emit_insn(&e, i);
@@ -3464,6 +5049,7 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, 
 
     for (int r = 0; r < 16; r++) {
         if (!(lr->gpr_write_mask & (1u << r))) continue;
+        if (r == lr->ret_gpr) continue;
         int v = load_gpr64(&e, r);
         if (lr->compat && (lr->ptr_iv_mask & (1u << r))) {
             int mv = nt(&e);
@@ -3475,6 +5061,34 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, 
         fprintf(mem_fp, "  store i64 %%t%d, ptr %%t%d, align 8\n", v, gp);
     }
     for (int x = 0; x < 16; x++) {
+        if (all_ymms & (1u << x)) {
+            uint16_t wr_any = lr->ymm256_write_mask | lr->xmm_write_mask | lr->vex128_xmm_write_mask;
+            if (!(wr_any & (1u << x))) continue;
+            int y = nt(&e);
+            fprintf(mem_fp, "  %%t%d = load <32 x i8>, ptr %%ymm_%d, align 16\n", y, x);
+            if ((lr->ymm256_write_mask | lr->xmm_write_mask) & (1u << x)) {
+                int lo = nt(&e), gplo = nt(&e);
+                fprintf(mem_fp, "  %%t%d = shufflevector <32 x i8> %%t%d, <32 x i8> poison, <16 x i32> <", lo, y);
+                for (int i = 0; i < 16; i++) fprintf(mem_fp, "%si32 %d", i ? ", " : "", i);
+                fprintf(mem_fp, ">\n");
+                fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 %d\n", gplo, 128 + x * 16);
+                fprintf(mem_fp, "  store <16 x i8> %%t%d, ptr %%t%d, align 16\n", lo, gplo);
+            }
+            if ((lr->ymm256_write_mask | lr->vex128_xmm_write_mask) & (1u << x)) {
+                int hi = nt(&e), gphi = nt(&e);
+                fprintf(mem_fp, "  %%t%d = shufflevector <32 x i8> %%t%d, <32 x i8> poison, <16 x i32> <", hi, y);
+                for (int i = 16; i < 32; i++) fprintf(mem_fp, "%si32 %d", i > 16 ? ", " : "", i);
+                fprintf(mem_fp, ">\n");
+                if (x >= 8 && lr->pass_ctx_ymm_hi) {
+                    fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%ctx_hi, i64 %d\n", gphi, (x - 8) * 16);
+                } else {
+                    int off_hi = (x < 8) ? (448 + x * 16) : (-3008 + x * 16);
+                    fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 %d\n", gphi, off_hi);
+                }
+                fprintf(mem_fp, "  store <16 x i8> %%t%d, ptr %%t%d, align 16\n", hi, gphi);
+            }
+            continue;
+        }
         if (!(lr->xmm_write_mask & (1u << x))) continue;
         int gp = nt(&e);
         fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 %d\n", gp, 128 + x * 16);
@@ -3529,7 +5143,29 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, 
         fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 392\n  store i64 %%t%d, ptr %%t%d, align 8\n", pp, pfr, pp);
         fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 400\n  store i64 %%t%d, ptr %%t%d, align 8\n", ap, afr, ap);
     }
-    fprintf(mem_fp, "  ret i32 %%exit_id\n}\n");
+    int ez = nt(&e), r0 = nt(&e), r1 = nt(&e);
+    fprintf(mem_fp, "  %%t%d = zext i32 %%exit_id to i64\n", ez);
+    if (lr->has_vzeroupper_cond) {
+        int dv = nt(&e), vz = nt(&e), ez_vz = nt(&e);
+        fprintf(mem_fp, "  %%t%d = load i1, ptr %%did_vzeroupper\n", dv);
+        fprintf(mem_fp, "  %%t%d = select i1 %%t%d, i64 1073741824, i64 0\n", vz, dv);
+        fprintf(mem_fp, "  %%t%d = or i64 %%t%d, %%t%d\n", ez_vz, ez, vz);
+        ez = ez_vz;
+    }
+    if (lr->ret_gpr >= 0) {
+        int rv = load_gpr64(&e, lr->ret_gpr);
+        if (lr->compat && (lr->ptr_iv_mask & (1u << lr->ret_gpr))) {
+            int mv = nt(&e);
+            fprintf(mem_fp, "  %%t%d = and i64 %%t%d, 4294967295\n", mv, rv);
+            rv = mv;
+        }
+        fprintf(mem_fp, "  %%t%d = insertvalue { i64, i64 } poison, i64 %%t%d, 0\n", r0, ez);
+        fprintf(mem_fp, "  %%t%d = insertvalue { i64, i64 } %%t%d, i64 %%t%d, 1\n", r1, r0, rv);
+    } else {
+        fprintf(mem_fp, "  %%t%d = insertvalue { i64, i64 } poison, i64 %%t%d, 0\n", r0, ez);
+        fprintf(mem_fp, "  %%t%d = insertvalue { i64, i64 } %%t%d, i64 0, 1\n", r1, r0);
+    }
+    fprintf(mem_fp, "  ret { i64, i64 } %%t%d\n}\n", r1);
     fclose(mem_fp);
 
     if (e.failed) {
@@ -3572,13 +5208,17 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, 
     if (e.need_fma_f64)    fprintf(out, "declare double @llvm.fma.f64(double, double, double)\n");
     if (e.need_fma_v4f32)  fprintf(out, "declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)\n");
     if (e.need_fma_v2f64)  fprintf(out, "declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)\n");
+    if (e.need_fma_v8f32)  fprintf(out, "declare <8 x float> @llvm.fma.v8f32(<8 x float>, <8 x float>, <8 x float>)\n");
+    if (e.need_fma_v4f64)  fprintf(out, "declare <4 x double> @llvm.fma.v4f64(<4 x double>, <4 x double>, <4 x double>)\n");
     if (e.need_sqrt_f32)   fprintf(out, "declare float @llvm.sqrt.f32(float)\n");
     if (e.need_sqrt_f64)   fprintf(out, "declare double @llvm.sqrt.f64(double)\n");
     if (e.need_sqrt_v4f32) fprintf(out, "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n");
     if (e.need_sqrt_v2f64) fprintf(out, "declare <2 x double> @llvm.sqrt.v2f64(<2 x double>)\n");
+    if (e.need_sqrt_v8f32) fprintf(out, "declare <8 x float> @llvm.sqrt.v8f32(<8 x float>)\n");
+    if (e.need_sqrt_v4f64) fprintf(out, "declare <4 x double> @llvm.sqrt.v4f64(<4 x double>)\n");
 
     fprintf(out, "\n%s\n", body_buf);
-    fprintf(out, "attributes #0 = { nounwind \"no-builtin\" \"frame-pointer\"=\"none\" }\n");
+    fprintf(out, "attributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"none\" }\n");
     fclose(out);
     free(body_buf);
     return true;
@@ -3600,11 +5240,30 @@ static bool write_meta_json(const LoopRegion *lr, const char *meta_path) {
     fprintf(f, "  \"x86_insn_count\": %d,\n", lr->count);
     fprintf(f, "  \"gpr_read_mask\": %u,\n", (unsigned)lr->gpr_read_mask);
     fprintf(f, "  \"gpr_write_mask\": %u,\n", (unsigned)lr->gpr_write_mask);
+    fprintf(f, "  \"gpr_live_in_mask\": %u,\n", (unsigned)lr->gpr_live_in_mask);
     fprintf(f, "  \"xmm_read_mask\": %u,\n", (unsigned)lr->xmm_read_mask);
     fprintf(f, "  \"xmm_write_mask\": %u,\n", (unsigned)lr->xmm_write_mask);
+    fprintf(f, "  \"xmm_live_in_mask\": %u,\n", (unsigned)lr->xmm_live_in_mask);
+    fprintf(f, "  \"vex128_xmm_write_mask\": %u,\n", (unsigned)lr->vex128_xmm_write_mask);
+    fprintf(f, "  \"ymm256_read_mask\": %u,\n", (unsigned)lr->ymm256_read_mask);
+    fprintf(f, "  \"ymm256_write_mask\": %u,\n", (unsigned)lr->ymm256_write_mask);
+    fprintf(f, "  \"ymm256_live_in_mask\": %u,\n", (unsigned)lr->ymm256_live_in_mask);
+    fprintf(f, "  \"reg_args\": [");
+    for (int i = 0; i < lr->n_reg_args; i++) fprintf(f, "%s%d", i ? ", " : "", lr->reg_args[i]);
+    fprintf(f, "],\n");
+    fprintf(f, "  \"vec_args\": [");
+    for (int i = 0; i < lr->n_vec_args; i++) {
+        const char *ks = (lr->vec_args[i].kind == 1) ? "f64" : ((lr->vec_args[i].kind == 2) ? "f32" : "v16i8");
+        fprintf(f, "%s{\"reg\": %u, \"half\": %u, \"kind\": \"%s\"}",
+                i ? ", " : "", (unsigned)lr->vec_args[i].reg, (unsigned)lr->vec_args[i].half, ks);
+    }
+    fprintf(f, "],\n");
+    fprintf(f, "  \"ret_gpr\": %d,\n", lr->ret_gpr);
+    fprintf(f, "  \"pass_ctx_ymm_hi\": %s,\n", lr->pass_ctx_ymm_hi ? "true" : "false");
     fprintf(f, "  \"ptr_iv_mask\": %u,\n", (unsigned)lr->ptr_iv_mask);
     fprintf(f, "  \"ptr_base_mask\": %u,\n", (unsigned)lr->ptr_base_mask);
     fprintf(f, "  \"uses_vex\": %s,\n", lr->uses_vex ? "true" : "false");
+    fprintf(f, "  \"first_avx_at_head\": %s,\n", lr->first_avx_at_head ? "true" : "false");
     fprintf(f, "  \"has_mem_ops\": %s,\n", lr->has_mem_ops ? "true" : "false");
     fprintf(f, "  \"has_internal_jmp\": %s,\n", lr->has_internal_jmp ? "true" : "false");
     fprintf(f, "  \"single_bb\": %s,\n", lr->single_bb ? "true" : "false");
@@ -3617,6 +5276,12 @@ static bool write_meta_json(const LoopRegion *lr, const char *meta_path) {
     for (int i = 0; i < lr->exit_cnt; i++)
         fprintf(f, "%s%" PRIu64, i ? ", " : "", lr->exits[i]);
     fprintf(f, "],\n");
+    fprintf(f, "  \"latch_exit_id\": %d,\n", lr->latch_exit_id);
+    fprintf(f, "  \"has_mem_writes\": %s,\n", lr->has_mem_writes ? "true" : "false");
+    fprintf(f, "  \"has_vzeroupper_uncond\": %s,\n", lr->has_vzeroupper_uncond ? "true" : "false");
+    fprintf(f, "  \"has_vzeroupper_cond\": %s,\n", lr->has_vzeroupper_cond ? "true" : "false");
+    fprintf(f, "  \"nested_inner_ok\": %s,\n", lr->nested_inner_ok ? "true" : "false");
+    fprintf(f, "  \"deopt_ro\": %s,\n", lr->deopt_ro ? "true" : "false");
     fprintf(f, "  \"chunk_ok\": %s,\n", lr->chunk_ok ? "true" : "false");
     fprintf(f, "  \"counter_reg\": %d,\n", lr->counter_reg);
     fprintf(f, "  \"counter_kind\": %d,\n", lr->counter_kind);
@@ -3630,6 +5295,7 @@ static bool write_meta_json(const LoopRegion *lr, const char *meta_path) {
     }
     fprintf(f, "],\n");
     fprintf(f, "  \"fixed_mem_ok\": %s,\n", lr->fixed_mem_ok ? "true" : "false");
+    fprintf(f, "  \"guarded_mem_ok\": %s,\n", lr->guarded_mem_ok ? "true" : "false");
     fprintf(f, "  \"fixed_probes\": [");
     for (int k = 0; k < lr->fixed_probe_cnt; k++) {
         fprintf(f, "%s{\"base_reg\": %d, \"min_disp\": %" PRId64 ", \"max_end\": %" PRId64 ", \"is_write\": %s}",
@@ -3800,6 +5466,15 @@ static void json_write_escaped(FILE *f, const char *s) {
     fputc('"', f);
 }
 
+static bool loop_has_reloc_overlap(const LoopRegion *lr) {
+    if (!g_img.pe_filter_reloc_pages || g_img.reloc_range_cnt == 0) return false;
+    for (int i = 0; i < lr->count; i++) {
+        if (img_range_has_reloc(lr->list[i].rip, lr->list[i].next))
+            return true;
+    }
+    return false;
+}
+
 static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const char *out_manifest,
                              int max_loops, bool legacy32, const char *seed_pages_path) {
     ensure_zydis();
@@ -3844,6 +5519,8 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
 
     size_t scanned_pages = 0, skipped_reloc_pages = 0, raw_candidates = 0;
     size_t seed_pages_matched = 0, cold_pages_decoded = 0;
+    RejectStats rej;
+    memset(&rej, 0, sizeof rej);
     const size_t cold_page_cap = (seeds.active && page_cnt > 512) ? 192 : (page_cnt > 2048 ? 1024 : page_cnt);
     ZydisDecoder *zdec = tr_compat ? &g_zdec32 : &g_zdec64;
     bool forbid_abs = g_img.pe_filter_reloc_pages;
@@ -3853,10 +5530,6 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
         uint64_t page_va = exec_pages[pi];
         if (!img_read_page(page_va, pg) || page_is_all_zero(pg))
             continue;
-        if (g_img.pe_filter_reloc_pages && img_page_has_reloc(page_va)) {
-            skipped_reloc_pages++;
-            continue;
-        }
         uint64_t ph = seeds.active ? aot_hash_page(pg) : 0ULL;
         bool is_seed_t2 = seeds.active && u64set_has(&seeds.t2_pages, ph);
         bool is_seed_t1 = !is_seed_t2 && seeds.active && u64set_has(&seeds.t1_pages, ph);
@@ -3874,7 +5547,6 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
 
         size_t off = 0;
         while (off < 4096) {
-            // Skip INT3 (0xCC) or zero padding runs cleanly
             if (pg[off] == 0xCC) { off++; continue; }
             if (pg[off] == 0x00 && off + 1 < 4096 && pg[off + 1] == 0x00) {
                 while (off < 4096 && pg[off] == 0x00) off++;
@@ -3895,33 +5567,58 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
                 ZyanU64 tgt = 0;
                 if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&zi, &ops[0], cur_va, &tgt))) {
                     if (tr_compat) tgt &= 0xFFFFFFFFULL;
-                    if (tgt >= page_va && tgt < cur_va && (cur_va - tgt) <= 512ULL) {
+                    if (tgt >= page_va && tgt < cur_va && (cur_va - tgt) <= 4096ULL) {
                         uint16_t h_off = (uint16_t)(tgt - page_va);
                         if (!tried_head[h_off] && pg[h_off] != 0xCC) {
                             tried_head[h_off] = 1;
                             raw_candidates++;
                             LoopRegion lr;
-                            if (decode_loop_region(tgt, &lr, true) &&
-                                lr.count >= 3 && lr.count <= 128 &&
-                                lr.exit_cnt > 0 &&
-                                find_insn_by_rip(lr.list, lr.count, cur_va) >= 0 &&
-                                loop_has_real_work(&lr)) {
+                            RejectKind rk = REJECT_NONE;
+                            if (!decode_loop_region_ex(tgt, &lr, true, &rk)) {
+                                rej.counts[rk != REJECT_NONE ? rk : REJECT_NO_BACKEDGE]++;
+                            } else if (lr.count < 3) {
+                                rej.counts[REJECT_NO_BACKEDGE]++;
+                            } else if (lr.count > 600) {
+                                rej.counts[REJECT_TOO_BIG]++;
+                            } else if (lr.exit_cnt == 0 || find_insn_by_rip(lr.list, lr.count, cur_va) < 0) {
+                                rej.counts[REJECT_NO_BACKEDGE]++;
+                            } else if (!loop_has_real_work(&lr)) {
+                                rej.counts[REJECT_NO_REAL_WORK]++;
+                            } else if (loop_has_reloc_overlap(&lr)) {
+                                rej.counts[REJECT_RELOC_OVERLAP]++;
+                            } else {
                                 analyze_loop(&lr, legacy32);
-                                // Hard #PF + spinlock safety invariant: NEVER lift memory-accessing loops
-                                // without proven page-safe linear chunking OR counted stack-frame fixed slots,
-                                // and require at least one register state write (filters jump-table fake loops).
-                                if (lr.has_mem_ops && !lr.chunk_ok && !lr.fixed_mem_ok)
-                                    continue;
-                                if ((lr.gpr_write_mask | lr.xmm_write_mask) == 0)
-                                    continue;
-                                if (emit_llvm_ir(&lr, NULL, true, forbid_abs)) {
+                                bool has_uncond_call = false;
+                                if (lr.has_cold_call) {
+                                    // Unconditional CALL sets deopt_ro/chunk_ok/fixed/guarded all false when mem, or check explicitly
+                                    for (int k = 0; k < lr.count; k++)
+                                        if (lr.list[k].op == OP_CALL && lr.exit_id[k] < 0) has_uncond_call = true;
+                                }
+                                if (lr.has_inner_backedge && !lr.nested_inner_ok) {
+                                    rej.counts[REJECT_INNER_BACKEDGE]++;
+                                } else if (lr.has_mem_ops && !lr.chunk_ok && !lr.fixed_mem_ok && !lr.guarded_mem_ok && !lr.deopt_ro) {
+                                    rej.counts[REJECT_UNSAFE_MEM]++;
+                                } else if ((lr.gpr_write_mask | lr.xmm_write_mask | lr.ymm256_write_mask) == 0) {
+                                    rej.counts[REJECT_NO_REG_WRITE]++;
+                                } else if (has_uncond_call || !emit_llvm_ir(&lr, NULL, true, forbid_abs)) {
+                                    bool is_call = has_uncond_call;
+                                    for (int k = 0; k < lr.count && !is_call; k++)
+                                        if (lr.list[k].op == OP_CALL || lr.list[k].op == OP_RET || lr.list[k].op == OP_SYSCALL)
+                                            is_call = true;
+                                    rej.counts[is_call ? REJECT_CALL_RET : REJECT_UNSUPPORTED_OP]++;
+                                } else {
                                     bool exact_t2_loop = seeds.active && u64set_has(&seeds.t2_loops, seed_loop_key(ph, h_off));
                                     bool seed_hit = exact_t2_loop || is_seed_t2 || is_seed_t1;
+                                    bool has_vec = (lr.xmm_read_mask | lr.xmm_write_mask | lr.ymm256_read_mask | lr.ymm256_write_mask) != 0;
                                     int sc = (exact_t2_loop ? 5000 : (is_seed_t2 ? 2000 : (is_seed_t1 ? 500 : 0))) +
-                                             (lr.chunk_ok ? 200 : 0) +
-                                             ((lr.xmm_read_mask | lr.xmm_write_mask) ? 60 : 0) +
-                                             (lr.has_mem_ops ? 30 : 0) +
-                                             (lr.count < 64 ? lr.count : 64);
+                                             (lr.count < 10 && !has_vec ? -400 : 0) +
+                                             (lr.chunk_ok ? 250 : 0) +
+                                             (lr.deopt_ro && lr.count >= 12 ? 180 : 0) +
+                                             (lr.guarded_mem_ok ? 100 : 0) +
+                                             (has_vec ? 150 : 0) +
+                                             (!lr.single_bb ? 80 : 0) +
+                                             (lr.nested_inner_ok ? 80 : 0) +
+                                             (lr.count < 128 ? lr.count * 3 : 384);
                                     if (cand_cnt == cand_cap) {
                                         cand_cap *= 2;
                                         ScanCandidate *nc = (ScanCandidate *)realloc(cands, cand_cap * sizeof(ScanCandidate));
@@ -3969,7 +5666,14 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
     fprintf(mf, "  \"scanned_pages\": %zu,\n", scanned_pages);
     fprintf(mf, "  \"seed_pages_matched\": %zu,\n", seed_pages_matched);
     fprintf(mf, "  \"skipped_reloc_pages\": %zu,\n", skipped_reloc_pages);
+    fprintf(mf, "  \"skipped_reloc_loops\": %zu,\n", rej.counts[REJECT_RELOC_OVERLAP]);
     fprintf(mf, "  \"candidates_found\": %zu,\n", cand_cnt);
+    fprintf(mf, "  \"reject_stats\": {\n");
+    for (int r = 1; r < REJECT_KIND_COUNT; r++) {
+        fprintf(mf, "    \"%s\": %zu%s\n", reject_kind_name((RejectKind)r), rej.counts[r],
+                (r + 1 < REJECT_KIND_COUNT) ? "," : "");
+    }
+    fprintf(mf, "  },\n");
     fprintf(mf, "  \"loops\": [\n");
 
     size_t lifted = 0, lifted_seed_hits = 0;
@@ -4008,11 +5712,14 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
     fclose(mf);
 
     fprintf(stderr,
-            "[t3_lift] scan_pe=%s arch=%s mode=%s dyn_base=%d scanned_pages=%zu seed_pages=%zu skipped_reloc_pages=%zu raw_cand=%zu liftable=%zu lifted=%zu (seed_hits=%zu)\n",
+            "[t3_lift] scan_pe=%s arch=%s mode=%s dyn_base=%d scanned_pages=%zu seed_pages=%zu raw_cand=%zu liftable=%zu lifted=%zu (seed_hits=%zu) reject={reloc_overlap:%zu inner_backedge:%zu unsafe_mem:%zu call_ret:%zu too_big:%zu unsupported_op:%zu no_backedge:%zu no_reg_write:%zu}\n",
             pe_path, g_img.is_pe64 ? "pe32+" : "pe32",
             legacy32 ? "legacy32" : (tr_compat ? "compat32" : "x64"),
             g_img.pe_dynamic_base ? 1 : 0,
-            scanned_pages, seed_pages_matched, skipped_reloc_pages, raw_candidates, cand_cnt, lifted, lifted_seed_hits);
+            scanned_pages, seed_pages_matched, raw_candidates, cand_cnt, lifted, lifted_seed_hits,
+            rej.counts[REJECT_RELOC_OVERLAP], rej.counts[REJECT_INNER_BACKEDGE], rej.counts[REJECT_UNSAFE_MEM],
+            rej.counts[REJECT_CALL_RET], rej.counts[REJECT_TOO_BIG], rej.counts[REJECT_UNSUPPORTED_OP],
+            rej.counts[REJECT_NO_BACKEDGE], rej.counts[REJECT_NO_REG_WRITE]);
 
     seed_hints_free(&seeds);
     free(cands);
@@ -4029,6 +5736,62 @@ static void usage(void) {
             "  t3_lift --pe <file> --scan-pe [--compat | --legacy32] [--allow-reloc-pages] --max-loops <N> --out-dir <dir> --out-manifest <json>\n");
 }
 
+static bool is_core_windows_sys_dll_path(const char *path) {
+    if (!path || !path[0]) return false;
+    // Check directory path components (System32 / SysWOW64 / WinSxS)
+    char lower[1024];
+    size_t n = 0;
+    for (const char *p = path; *p && n + 1 < sizeof lower; p++) {
+        char c = *p;
+        if (c == '\\') c = '/';
+        else if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        lower[n++] = c;
+    }
+    lower[n] = '\0';
+    if (strstr(lower, "/windows/system32/") || strstr(lower, "/windows/syswow64/") ||
+        strstr(lower, "/windows/winsxs/")) {
+        return true;
+    }
+    const char *base = strrchr(lower, '/');
+    base = base ? base + 1 : lower;
+    static const char *const k_sys_dlls[] = {
+        "ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll",
+        "gdi32.dll", "gdi32full.dll", "win32u.dll", "ole32.dll",
+        "oleaut32.dll", "ucrtbase.dll", "msvcrt.dll", "advapi32.dll",
+        "combase.dll", "sechost.dll", "rpcrt4.dll", "bcrypt.dll",
+        "bcryptprimitives.dll", "crypt32.dll", "shell32.dll", "shlwapi.dll",
+        "shcore.dll", "ws2_32.dll", "imm32.dll", "setupapi.dll",
+        "cfgmgr32.dll", "wintrust.dll", "clbcatq.dll", "powrprof.dll",
+        "profapi.dll", "uxtheme.dll", "dwmapi.dll", "comctl32.dll",
+    };
+    for (size_t i = 0; i < sizeof(k_sys_dlls) / sizeof(k_sys_dlls[0]); i++) {
+        if (strcmp(base, k_sys_dlls[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool write_empty_scan_manifest(const char *pe_path, const char *out_dir,
+                                      const char *out_manifest, const char *reason,
+                                      bool legacy32) {
+    mkdir(out_dir, 0755);
+    FILE *mf = fopen(out_manifest, "w");
+    if (!mf) return false;
+    fprintf(mf, "{\n");
+    fprintf(mf, "  \"pe\": "); json_write_escaped(mf, pe_path); fprintf(mf, ",\n");
+    fprintf(mf, "  \"skipped_reason\": "); json_write_escaped(mf, reason); fprintf(mf, ",\n");
+    fprintf(mf, "  \"legacy32\": %s,\n", legacy32 ? "true" : "false");
+    fprintf(mf, "  \"scanned_pages\": 0,\n");
+    fprintf(mf, "  \"skipped_reloc_pages\": 0,\n");
+    fprintf(mf, "  \"skipped_reloc_loops\": 0,\n");
+    fprintf(mf, "  \"loops\": [],\n");
+    fprintf(mf, "  \"lifted_seed_hits\": 0,\n");
+    fprintf(mf, "  \"lifted_count\": 0\n");
+    fprintf(mf, "}\n");
+    fclose(mf);
+    return true;
+}
+
 int main(int argc, char **argv) {
     const char *img_path = NULL;
     const char *sym_name = NULL;
@@ -4041,9 +5804,18 @@ int main(int argc, char **argv) {
     bool is_pe = false;
     bool scan_pe = false;
     bool allow_reloc_pages = false;
+    bool allow_system_dll = false;
     bool cli_compat = false;
     bool cli_legacy32 = false;
     int max_loops = 64;
+    uint64_t max_pe_bytes = 32ULL << 20; // 32 MiB cap for --scan-pe (excludes giant CUDA/TensorRT DLLs)
+    const char *env_max_mb = getenv("LC_HVDBT_T3_MAX_PE_MB");
+    if (env_max_mb && env_max_mb[0]) {
+        unsigned long long mb = strtoull(env_max_mb, NULL, 0);
+        max_pe_bytes = mb ? (mb << 20) : 0ULL;
+    }
+    const char *env_allow_sys = getenv("LC_HVDBT_T3_ALLOW_SYS_DLL");
+    if (env_allow_sys && !strcmp(env_allow_sys, "1")) allow_system_dll = true;
     uint64_t raw_base = 0;
     uint64_t rip = 0;
     bool have_rip = false;
@@ -4054,6 +5826,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--pe") && i + 1 < argc) { img_path = argv[++i]; is_pe = true; is_raw = false; }
         else if (!strcmp(argv[i], "--scan-pe")) { scan_pe = true; }
         else if (!strcmp(argv[i], "--allow-reloc-pages")) { allow_reloc_pages = true; }
+        else if (!strcmp(argv[i], "--allow-system-dll")) { allow_system_dll = true; }
+        else if (!strcmp(argv[i], "--max-pe-mb") && i + 1 < argc) {
+            unsigned long long mb = strtoull(argv[++i], NULL, 0);
+            max_pe_bytes = mb ? (mb << 20) : 0ULL;
+        }
         else if (!strcmp(argv[i], "--compat")) { cli_compat = true; }
         else if (!strcmp(argv[i], "--legacy32")) { cli_legacy32 = true; cli_compat = true; }
         else if (!strcmp(argv[i], "--max-loops") && i + 1 < argc) { max_loops = atoi(argv[++i]); }
@@ -4073,6 +5850,20 @@ int main(int argc, char **argv) {
     x86_decode_init();
 
     if (is_pe) {
+        if (scan_pe) {
+            if (!out_dir || !out_manifest) { usage(); return 2; }
+            if (!allow_system_dll && is_core_windows_sys_dll_path(img_path)) {
+                fprintf(stderr, "[t3_lift] skip_pe=%s reason=system_dll\n", img_path);
+                return write_empty_scan_manifest(img_path, out_dir, out_manifest, "system_dll", cli_legacy32) ? 0 : 1;
+            }
+            struct stat pe_st;
+            if (max_pe_bytes > 0 && stat(img_path, &pe_st) == 0 && (uint64_t)pe_st.st_size > max_pe_bytes) {
+                fprintf(stderr, "[t3_lift] skip_pe=%s reason=oversized_pe size_mb=%llu cap_mb=%llu\n",
+                        img_path, (unsigned long long)((uint64_t)pe_st.st_size >> 20),
+                        (unsigned long long)(max_pe_bytes >> 20));
+                return write_empty_scan_manifest(img_path, out_dir, out_manifest, "oversized_pe", cli_legacy32) ? 0 : 1;
+            }
+        }
         if (!load_pe_image(img_path, allow_reloc_pages, cli_legacy32))
             return 1;
         // Auto-select 32-bit for PE32 (0x10B), 64-bit for PE32+ (0x20B) unless explicitly specified.
@@ -4087,16 +5878,26 @@ int main(int argc, char **argv) {
         }
         if (!out_ll || !out_meta || !have_rip) { usage(); return 2; }
         LoopRegion lr;
-        if (!decode_loop_region(rip, &lr, false))
+        RejectKind rk = REJECT_NONE;
+        if (!decode_loop_region_ex(rip, &lr, false, &rk)) {
+            fprintf(stderr, "[t3_lift] REJECT head_rip=0x%" PRIx64 " reason=%s\n", rip, reject_kind_name(rk));
             return 1;
+        }
+        if (loop_has_reloc_overlap(&lr)) {
+            fprintf(stderr, "[t3_lift] REJECT head_rip=0x%" PRIx64 " reason=%s\n", rip, reject_kind_name(REJECT_RELOC_OVERLAP));
+            return 1;
+        }
         analyze_loop(&lr, use_legacy32);
-        if (!emit_llvm_ir(&lr, out_ll, false, false))
+        if (!emit_llvm_ir(&lr, out_ll, false, g_img.pe_filter_reloc_pages)) {
+            fprintf(stderr, "[t3_lift] REJECT head_rip=0x%" PRIx64 " reason=%s\n", rip, reject_kind_name(REJECT_UNSUPPORTED_OP));
             return 1;
+        }
         if (!write_meta_json(&lr, out_meta))
             return 1;
-        fprintf(stderr, "[t3_lift] OK head_rip=0x%" PRIx64 " mode=%s insns=%d exits=%d ptr_iv=0x%x ptr_base=0x%x chunk_ok=%d streams=%d\n",
+        fprintf(stderr, "[t3_lift] OK head_rip=0x%" PRIx64 " mode=%s insns=%d exits=%d ptr_iv=0x%x ptr_base=0x%x chunk_ok=%d guarded_mem_ok=%d streams=%d\n",
                 lr.head_rip, use_legacy32 ? "legacy32" : (use_compat ? "compat32" : "x64"),
-                lr.count, lr.exit_cnt, lr.ptr_iv_mask, lr.ptr_base_mask, lr.chunk_ok ? 1 : 0, lr.stream_cnt);
+                lr.count, lr.exit_cnt, lr.ptr_iv_mask, lr.ptr_base_mask,
+                lr.chunk_ok ? 1 : 0, lr.guarded_mem_ok ? 1 : 0, lr.stream_cnt);
         return 0;
     }
 
@@ -4125,16 +5926,22 @@ int main(int argc, char **argv) {
     }
 
     LoopRegion lr;
-    if (!decode_loop_region(head_rip, &lr, false))
+    RejectKind rk = REJECT_NONE;
+    if (!decode_loop_region_ex(head_rip, &lr, false, &rk)) {
+        fprintf(stderr, "[t3_lift] REJECT head_rip=0x%" PRIx64 " reason=%s\n", head_rip, reject_kind_name(rk));
         return 1;
+    }
     analyze_loop(&lr, cli_legacy32);
-    if (!emit_llvm_ir(&lr, out_ll, false, false))
+    if (!emit_llvm_ir(&lr, out_ll, false, false)) {
+        fprintf(stderr, "[t3_lift] REJECT head_rip=0x%" PRIx64 " reason=%s\n", head_rip, reject_kind_name(REJECT_UNSUPPORTED_OP));
         return 1;
+    }
     if (!write_meta_json(&lr, out_meta))
         return 1;
 
-    fprintf(stderr, "[t3_lift] OK head_rip=0x%" PRIx64 " mode=%s insns=%d exits=%d ptr_iv=0x%x ptr_base=0x%x chunk_ok=%d streams=%d\n",
+    fprintf(stderr, "[t3_lift] OK head_rip=0x%" PRIx64 " mode=%s insns=%d exits=%d ptr_iv=0x%x ptr_base=0x%x chunk_ok=%d guarded_mem_ok=%d streams=%d\n",
             lr.head_rip, cli_legacy32 ? "legacy32" : (cli_compat ? "compat32" : "x64"),
-            lr.count, lr.exit_cnt, lr.ptr_iv_mask, lr.ptr_base_mask, lr.chunk_ok ? 1 : 0, lr.stream_cnt);
+            lr.count, lr.exit_cnt, lr.ptr_iv_mask, lr.ptr_base_mask,
+            lr.chunk_ok ? 1 : 0, lr.guarded_mem_ok ? 1 : 0, lr.stream_cnt);
     return 0;
 }

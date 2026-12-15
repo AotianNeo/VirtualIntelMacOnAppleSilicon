@@ -4195,10 +4195,12 @@ void ext_emit_licm_vec_materialize(int dst_xreg, int dst_bytes, int src_vr_lo, i
         ldst(1, 4, S0, (Addr){.base = CTX, .imm = (i64)offsetof(EngineCtx, mon_fp_mode)});
         u32 *already_on = tr_cc;
         tbz(1, S0, 0, 0);
+        for (int hr = 16; hr < 24; hr++)
+            VEORQ(hr, hr, hr);
         movimm(S1, 1);
+        STRx_U12(S1, CTX, (u32)offsetof(EngineCtx, avx_active));
         logic_reg(0, 1, 0, S0, S0, S1);
         ldst(0, 4, S0, (Addr){.base = CTX, .imm = (i64)offsetof(EngineCtx, mon_fp_mode)});
-        STRx_U12(S1, CTX, (u32)offsetof(EngineCtx, avx_active));
         *already_on |= ((u32)(tr_cc - already_on) & 0x3fffu) << 5;
         ext_ymm_armed = true;
     }
@@ -4383,13 +4385,16 @@ void emit_ext(const Insn *in, int live) {
     }
     if (tr_avx_active && !ext_ymm_armed && ext_insn_writes_256(in)) {
         // Re-arm EL0 MON_FP_AVX_YMM if an earlier VZEROUPPER cleared bit 0 without trapping.
+        // Zero q16..q23 before exposing MON_FP_AVX_YMM=1 so async traps never observe stale EL0/Monitor scratch.
         ldst(1, 4, S0, (Addr){.base = CTX, .imm = (i64)offsetof(EngineCtx, mon_fp_mode)});
         u32 *already_on = tr_cc;
         tbz(1, S0, 0, 0);
+        for (int hr = 16; hr < 24; hr++)
+            VEORQ(hr, hr, hr);
         movimm(S1, 1);
+        STRx_U12(S1, CTX, (u32)offsetof(EngineCtx, avx_active));
         logic_reg(0, 1, 0, S0, S0, S1);
         ldst(0, 4, S0, (Addr){.base = CTX, .imm = (i64)offsetof(EngineCtx, mon_fp_mode)});
-        STRx_U12(S1, CTX, (u32)offsetof(EngineCtx, avx_active));
         *already_on |= ((u32)(tr_cc - already_on) & 0x3fffu) << 5;
         ext_ymm_armed = true;
     }
@@ -7382,23 +7387,25 @@ static bool ext_insn_full_overwrites_vec(const Insn *nk, int r, bool check_low_r
         return true;
     int fma_o = 0, fma_k = 0;
     bool fma_s = false, fma_d = false;
-    bool op0_reads = is_fma_mnemonic(m, &fma_o, &fma_k, &fma_s, &fma_d) ||
-                     m == ZYDIS_MNEMONIC_VPTEST || m == ZYDIS_MNEMONIC_VTESTPS ||
-                     m == ZYDIS_MNEMONIC_VTESTPD || m == ZYDIS_MNEMONIC_VUCOMISS ||
-                     m == ZYDIS_MNEMONIC_VUCOMISD || m == ZYDIS_MNEMONIC_VCOMISS ||
-                     m == ZYDIS_MNEMONIC_VCOMISD || m == ZYDIS_MNEMONIC_VPCMPISTRI;
-    if (op0_reads || ex->op_cnt < 2 || ex->op_type[0] != EXT_OP_VEC || ex->op_reg[0] != (u8)r)
-        return false;
-    if (check_low_reads) {
-        for (u8 j = 1; j < ex->op_cnt; j++)
-            if (ex->op_type[j] == EXT_OP_VEC && ex->op_reg[j] == (u8)r)
-                return false;
-    } else {
+    bool op0_read_only = (m == ZYDIS_MNEMONIC_VPTEST || m == ZYDIS_MNEMONIC_VTESTPS ||
+                          m == ZYDIS_MNEMONIC_VTESTPD || m == ZYDIS_MNEMONIC_VUCOMISS ||
+                          m == ZYDIS_MNEMONIC_VUCOMISD || m == ZYDIS_MNEMONIC_VCOMISS ||
+                          m == ZYDIS_MNEMONIC_VCOMISD || m == ZYDIS_MNEMONIC_VPCMPISTRI ||
+                          m == ZYDIS_MNEMONIC_VPCMPESTRI || m == ZYDIS_MNEMONIC_VPCMPISTRM ||
+                          m == ZYDIS_MNEMONIC_VPCMPESTRM || m == ZYDIS_MNEMONIC_VMASKMOVDQU);
+    if (!check_low_reads) {
+        if (op0_read_only || ex->op_cnt < 1 || ex->op_type[0] != EXT_OP_VEC || ex->op_reg[0] != (u8)r)
+            return false;
         u16 rd256 = 0, wr_any = 0;
         ext_insn_ymm_rw(nk, &rd256, &wr_any);
-        if (rd256 & (1u << r))
-            return false;
+        return (wr_any & (1u << r)) != 0 && !(rd256 & (1u << r));
     }
+    bool op0_reads = is_fma_mnemonic(m, &fma_o, &fma_k, &fma_s, &fma_d) || op0_read_only;
+    if (op0_reads || ex->op_cnt < 2 || ex->op_type[0] != EXT_OP_VEC || ex->op_reg[0] != (u8)r)
+        return false;
+    for (u8 j = 1; j < ex->op_cnt; j++)
+        if (ex->op_type[j] == EXT_OP_VEC && ex->op_reg[j] == (u8)r)
+            return false;
     return is_lanewise_vex(m) ||
            m == ZYDIS_MNEMONIC_VMOVDQU || m == ZYDIS_MNEMONIC_VMOVDQA ||
            m == ZYDIS_MNEMONIC_VMOVUPS || m == ZYDIS_MNEMONIC_VMOVAPS ||
