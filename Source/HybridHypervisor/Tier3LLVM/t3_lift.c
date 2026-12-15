@@ -1351,17 +1351,26 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
 
                     if (!in->no_base && in->no_index && (cand_ptr_iv & (1u << in->base))) {
                         breg = in->base;
-                        // Sum all constant bumps to breg in loop
+                        // Sum all constant bumps to breg in loop, tracking pre-access bumps
+                        // so pre-increment loops (`add ptr, 4; mov [ptr]`) cannot escape the probed 4 KiB page!
                         int bumps = 0;
+                        int64_t pre_bump = 0;
                         for (int j = 0; j < lr->count; j++) {
                             int64_t d = 0;
                             uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
                             insn_rw_masks(&lr->list[j], &gr, &gw, &xr, &xw);
                             if (gw & (1u << breg)) {
-                                if (insn_is_const_ptr_bump(&lr->list[j], breg, &d, lr->compat)) { stride += d; bumps++; }
-                                else { all_linear = false; break; }
+                                if (insn_is_const_ptr_bump(&lr->list[j], breg, &d, lr->compat)) {
+                                    stride += d;
+                                    if (j < i) pre_bump += d;
+                                    bumps++;
+                                } else {
+                                    all_linear = false;
+                                    break;
+                                }
                             }
                         }
+                        disp += pre_bump;
                         if (bumps == 0 || stride <= 0) all_linear = false;
                     } else if (!in->no_base && !in->no_index && ckind == 2 &&
                                in->index == creg && (cand_ptr_base & (1u << in->base))) {
@@ -1415,54 +1424,92 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
         }
     }
 
-    // ---- Analyze Loop-Invariant Fixed-Base Memory Accesses (e.g. [ebp-disp], [esp+disp]) ----
-    if (lr->has_mem_ops && !lr->chunk_ok) {
-        bool all_fixed = true;
-        for (int i = 0; i < lr->count && all_fixed; i++) {
-            const Insn *in = &lr->list[i];
-            if (!in->memop) continue;
-            bool addr_bad = lr->compat ? (in->seg != 0 || in->addr16) : (in->seg != 0 || in->addr32 || in->addr16);
-            if (addr_bad || in->riprel || in->no_base || !in->no_index) {
-                all_fixed = false;
-                break;
+    // ---- Analyze Stack-Frame Fixed-Base Memory Accesses (e.g. 32-bit [ebp-disp], [esp+disp] spills) ----
+    // STRICT safety invariant: ONLY permit fixed-address memory ops when:
+    //   1) EVERY memory operand uses stack-frame base ESP/RSP (4, disp >= 0) or EBP/RBP (5) — NEVER general
+    //      pointers like EDX/EAX (blocks Windows KUSER_SHARED_DATA seqlocks & shared-struct spinlocks!).
+    //   2) The loop has a proven single-exit register counter (`dec creg; jnz head` or `sub/add creg, 1/-1; jnz`)
+    //      with creg written ONLY at the latch — guarantees termination independent of memory so LLVM -O3 LICM
+    //      can NEVER hoist a memory load into an infinite `b #0` loop!
+    lr->fixed_mem_ok = false;
+    lr->fixed_probe_cnt = 0;
+    if (lr->has_mem_ops && !lr->chunk_ok && lr->count >= 2) {
+        const Insn *latch = &lr->list[lr->count - 1];
+        const Insn *prev  = &lr->list[lr->count - 2];
+        bool single_exit = (lr->exit_cnt == 1 && lr->fall_exit_id[lr->count - 1] == 0);
+        for (int i = 0; i < lr->count - 1 && single_exit; i++)
+            if (lr->exit_id[i] >= 0 || lr->fall_exit_id[i] >= 0)
+                single_exit = false;
+        int fcreg = -1;
+        if (single_exit && latch->op == OP_JCC && latch->target == lr->head_rip && latch->cc == 5 /* JNZ */) {
+            if (prev->op == OP_INCDEC && prev->sub == 1 && prev->rm_reg && prev->sz == ptr_sz)
+                fcreg = prev->rm;
+            else if (prev->op == OP_ALU && prev->rm_reg && prev->has_imm && prev->sz == ptr_sz &&
+                     ((prev->sub == ALU_SUB && prev->imm == 1) || (prev->sub == ALU_ADD && prev->imm == -1)))
+                fcreg = prev->rm;
+        }
+        bool counted_ok = false;
+        if (fcreg >= 0) {
+            int fcwrites = 0;
+            for (int i = 0; i < lr->count; i++) {
+                uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
+                insn_rw_masks(&lr->list[i], &gr, &gw, &xr, &xw);
+                if (gw & (1u << fcreg)) fcwrites++;
             }
-            if (lr->gpr_write_mask & (1u << in->base)) {
-                all_fixed = false;
-                break;
+            counted_ok = (fcwrites == 1);
+        }
+        if (counted_ok) {
+            bool all_stack_fixed = true;
+            for (int i = 0; i < lr->count && all_stack_fixed; i++) {
+                const Insn *in = &lr->list[i];
+                if (!in->memop) continue;
+                bool addr_bad = lr->compat ? (in->seg != 0 || in->addr16) : (in->seg != 0 || in->addr32 || in->addr16);
+                if (addr_bad || in->riprel || in->no_base || !in->no_index) {
+                    all_stack_fixed = false;
+                    break;
+                }
+                if (in->base != 4 && in->base != 5) { // Strictly ESP/RSP (4) or EBP/RBP (5)
+                    all_stack_fixed = false;
+                    break;
+                }
+                if (lr->gpr_write_mask & (1u << in->base)) {
+                    all_stack_fixed = false;
+                    break;
+                }
+                int acc_sz = mem_access_bytes(in);
+                int64_t d0 = in->disp;
+                int64_t d1 = in->disp + acc_sz;
+                if (acc_sz <= 0 || d0 < -4095 || d1 > 4096 || (in->base == 4 && d0 < 0)) {
+                    all_stack_fixed = false;
+                    break;
+                }
+                bool is_wr = insn_writes_mem(in);
+                int fi = -1;
+                for (int k = 0; k < lr->fixed_probe_cnt; k++) {
+                    if (lr->fixed_probes[k].base_reg == in->base) { fi = k; break; }
+                }
+                if (fi < 0) {
+                    if (lr->fixed_probe_cnt >= T3_MAX_STREAMS) { all_stack_fixed = false; break; }
+                    fi = lr->fixed_probe_cnt++;
+                    lr->fixed_probes[fi].base_reg = in->base;
+                    lr->fixed_probes[fi].min_disp = d0;
+                    lr->fixed_probes[fi].max_end = d1;
+                    lr->fixed_probes[fi].is_write = is_wr;
+                } else {
+                    if (d0 < lr->fixed_probes[fi].min_disp) lr->fixed_probes[fi].min_disp = d0;
+                    if (d1 > lr->fixed_probes[fi].max_end) lr->fixed_probes[fi].max_end = d1;
+                    if (is_wr) lr->fixed_probes[fi].is_write = true;
+                }
             }
-            int acc_sz = mem_access_bytes(in);
-            int64_t d0 = in->disp;
-            int64_t d1 = in->disp + acc_sz;
-            if (acc_sz <= 0 || d0 < -4095 || d1 > 4096) {
-                all_fixed = false;
-                break;
+            for (int k = 0; k < lr->fixed_probe_cnt && all_stack_fixed; k++) {
+                if (lr->fixed_probes[k].max_end - lr->fixed_probes[k].min_disp > 4096)
+                    all_stack_fixed = false;
             }
-            bool is_wr = insn_writes_mem(in);
-            int fi = -1;
-            for (int k = 0; k < lr->fixed_probe_cnt; k++) {
-                if (lr->fixed_probes[k].base_reg == in->base) { fi = k; break; }
-            }
-            if (fi < 0) {
-                if (lr->fixed_probe_cnt >= T3_MAX_STREAMS) { all_fixed = false; break; }
-                fi = lr->fixed_probe_cnt++;
-                lr->fixed_probes[fi].base_reg = in->base;
-                lr->fixed_probes[fi].min_disp = d0;
-                lr->fixed_probes[fi].max_end = d1;
-                lr->fixed_probes[fi].is_write = is_wr;
+            if (all_stack_fixed && lr->fixed_probe_cnt > 0) {
+                lr->fixed_mem_ok = true;
             } else {
-                if (d0 < lr->fixed_probes[fi].min_disp) lr->fixed_probes[fi].min_disp = d0;
-                if (d1 > lr->fixed_probes[fi].max_end) lr->fixed_probes[fi].max_end = d1;
-                if (is_wr) lr->fixed_probes[fi].is_write = true;
+                lr->fixed_probe_cnt = 0;
             }
-        }
-        for (int k = 0; k < lr->fixed_probe_cnt && all_fixed; k++) {
-            if (lr->fixed_probes[k].max_end - lr->fixed_probes[k].min_disp > 4096)
-                all_fixed = false;
-        }
-        if (all_fixed && lr->fixed_probe_cnt > 0) {
-            lr->fixed_mem_ok = true;
-        } else {
-            lr->fixed_probe_cnt = 0;
         }
     }
 }
@@ -3843,9 +3890,12 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
                                 find_insn_by_rip(lr.list, lr.count, cur_va) >= 0 &&
                                 loop_has_real_work(&lr)) {
                                 analyze_loop(&lr, legacy32);
-                                // Hard #PF safety invariant: NEVER lift memory-accessing loops without
-                                // proven page-safe linear chunking OR loop-invariant pre-probed slots!
+                                // Hard #PF + spinlock safety invariant: NEVER lift memory-accessing loops
+                                // without proven page-safe linear chunking OR counted stack-frame fixed slots,
+                                // and require at least one register state write (filters jump-table fake loops).
                                 if (lr.has_mem_ops && !lr.chunk_ok && !lr.fixed_mem_ok)
+                                    continue;
+                                if ((lr.gpr_write_mask | lr.xmm_write_mask) == 0)
                                     continue;
                                 if (emit_llvm_ir(&lr, NULL, true, forbid_abs)) {
                                     bool exact_t2_loop = seeds.active && u64set_has(&seeds.t2_loops, seed_loop_key(ph, h_off));

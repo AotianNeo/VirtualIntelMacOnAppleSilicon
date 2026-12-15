@@ -2519,6 +2519,54 @@ def main() -> int:
         print(f"  Auto-scan JSON:     scanned={done_ev['scanned_files']} lifted={done_ev['lifted']} compiled={done_ev['compiled']} injected={done_ev['injected']} skipped_reloc_pages={reloc_skipped_total}")
         print(f"  Live ASLR hits_t3:  PE32(WOW64 ASLR)={pe32_wow_st['hits_t3']} PE32(Legacy32)={pe32_leg_st['hits_t3']} PE32+(Win64 ASLR)={pe64_st['hits_t3']}")
 
+        # ---- 3b. Regression Guards: Seqlock/Spinlock LICM `b #0`, Pre-Increment #PF, and Self-Branch Verifier ----
+        t3_lift_bin = hv / ".build/tier3/t3_lift"
+        t3_comp_py = hv / "Tier3LLVM/t3_compile.py"
+
+        # (a) Exact Windows XP kernel32!GetSystemTimeAsFileTime seqlock (must NEVER lift as fixed_mem_ok or compile to `b #0`)
+        seqlock_bin = work / "xp_seqlock.bin"
+        seqlock_bin.write_bytes(bytes.fromhex("8b72048b3a3b720875f6").ljust(4096, b"\x90"))
+        seq_ll, seq_meta, seq_out = work / "seq.ll", work / "seq.meta.json", work / "seq.out.json"
+        subprocess.run([
+            str(t3_lift_bin), "--raw", str(seqlock_bin), "--base", "0x7c80a000", "--rip", "0x7c80a000",
+            "--legacy32", "--out-ll", str(seq_ll), "--out-meta", str(seq_meta),
+        ], check=True, capture_output=True)
+        seq_m = json.loads(seq_meta.read_text())
+        assert seq_m["has_mem_ops"] and not seq_m["chunk_ok"] and not seq_m.get("fixed_mem_ok", False), (
+            f"Seqlock must not be chunk_ok or fixed_mem_ok: {seq_m}"
+        )
+        seq_comp = subprocess.run([
+            sys.executable, str(t3_comp_py), "--ll", str(seq_ll), "--meta", str(seq_meta), "--out", str(seq_out),
+        ], capture_output=True, text=True)
+        assert seq_comp.returncode != 0, "t3_compile MUST reject KUSER_SHARED_DATA seqlock loop!"
+
+        # (b) Pre-increment linear loop (`add esi, 4; mov eax, [esi]; add ebx, eax; dec ecx; jnz -10`)
+        preinc_bin = work / "preinc_loop.bin"
+        preinc_bin.write_bytes(bytes.fromhex("83c6048b0601c34975f6").ljust(4096, b"\x90"))
+        pi_ll, pi_meta, pi_out = work / "pi.ll", work / "pi.meta.json", work / "pi.out.json"
+        subprocess.run([
+            str(t3_lift_bin), "--raw", str(preinc_bin), "--base", "0x00401000", "--rip", "0x00401000",
+            "--legacy32", "--out-ll", str(pi_ll), "--out-meta", str(pi_meta),
+        ], check=True, capture_output=True)
+        pi_m = json.loads(pi_meta.read_text())
+        assert pi_m["has_mem_ops"] and not pi_m["chunk_ok"], f"Pre-increment stream must NOT be chunk_ok: {pi_m}"
+        pi_comp = subprocess.run([
+            sys.executable, str(t3_comp_py), "--ll", str(pi_ll), "--meta", str(pi_meta), "--out", str(pi_out),
+        ], capture_output=True, text=True)
+        assert pi_comp.returncode != 0, "t3_compile MUST reject pre-increment #PF-unsafe loop!"
+
+        # (c) Post-compile ARM64 zero-offset self-branch verifier
+        sys.path.insert(0, str(hv / "Tier3LLVM"))
+        import t3_compile as _t3c
+        for bad_w in (0x14000000, 0x54000001, 0xB5000008, 0x34000000, 0x36000000):
+            try:
+                _t3c.verify_no_self_branches([0xD503201F, bad_w, 0xD65F03C0], 0x1000)
+                raise AssertionError(f"verify_no_self_branches failed to reject 0x{bad_w:08x}")
+            except RuntimeError:
+                pass
+        _t3c.verify_no_self_branches([0x14000004, 0x54FFFFC1, 0xB5000048, 0xD65F03C0], 0x1000)
+        print("PASS [t3-safety-guards]: KUSER_SHARED_DATA seqlock, pre-increment #PF stream, and ARM64 self-branch verifier all enforced!")
+
         # ---- 4. Benchmarks: Rosetta 2 vs HVDBT Tier-2 vs HVDBT Tier-3 LLVM -O3 (64-bit + 32-bit WOW64/Legacy32) ----
         if not args.no_bench:
             workloads = [

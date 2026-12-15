@@ -484,11 +484,16 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     exits: list[int] = [(x & 0xFFFFFFFF) if is_32 else x for x in meta["exits"]]
     chunk_ok = meta.get("chunk_ok", False) and (not disable_chunking) and (not has_internal_jmp)
     fixed_probes = meta.get("fixed_probes", [])
-    fixed_mem_ok = bool(meta.get("fixed_mem_ok", False)) and len(fixed_probes) > 0
+    # Enforce stack-only fixed_mem_ok defense-in-depth (only ESP/RSP=4 or EBP/RBP=5)
+    fixed_mem_ok = (
+        bool(meta.get("fixed_mem_ok", False))
+        and len(fixed_probes) > 0
+        and all(int(fp.get("base_reg", -1)) in (4, 5) for fp in fixed_probes)
+    )
     if has_mem_ops and not chunk_ok and not fixed_mem_ok and not disable_chunking:
         raise RuntimeError(
-            f"Refusing #PF-unsafe Tier-3 loop at 0x{meta.get('head_rip', 0):x}: "
-            "has_mem_ops=True without proven page-safe chunk_ok or fixed_mem_ok"
+            f"Refusing #PF/spinlock-unsafe Tier-3 loop at 0x{meta.get('head_rip', 0):x}: "
+            "has_mem_ops=True without proven page-safe chunk_ok or counted stack fixed_mem_ok"
         )
     streams = meta.get("streams", [])
     counter_reg = meta.get("counter_reg", 1)
@@ -622,9 +627,8 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         done_word = len(code)
         patch_cbz_x(done_cbz, 24, done_word)
     else:
-        # Pure-register loop OR loop-invariant fixed-address memory loop (probed BEFORE touching guest regs!)
+        # Pure-register loop OR counted stack-frame fixed-address loop (probed BEFORE touching guest regs!)
         if fixed_mem_ok:
-            # Exact PcMap boundary right at invariant memory probes (guest regs & NZCV are 100% pristine!)
             pcmaps.append({"arm_word": len(code), "rip_off": 0})
             for fp in fixed_probes:
                 breg = fp["base_reg"]
@@ -764,6 +768,19 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     }
 
 
+def verify_no_self_branches(fn_words: list[int], head_rip: int) -> None:
+    """Reject any LLVM-emitted ARM64 zero-offset self-branch (infinite spin trap)."""
+    for idx, w in enumerate(fn_words):
+        if w == 0x14000000:
+            raise RuntimeError(f"Refusing Tier-3 loop at 0x{head_rip:x}: LLVM emitted literal `b #0` infinite loop at word {idx}")
+        if (w & 0xFF000010) == 0x54000000 and ((w >> 5) & 0x7FFFF) == 0:
+            raise RuntimeError(f"Refusing Tier-3 loop at 0x{head_rip:x}: LLVM emitted `b.cond #0` self-branch at word {idx}")
+        if (w & 0x7E000000) == 0x34000000 and ((w >> 5) & 0x7FFFF) == 0:
+            raise RuntimeError(f"Refusing Tier-3 loop at 0x{head_rip:x}: LLVM emitted `cbz/cbnz #0` self-branch at word {idx}")
+        if (w & 0x7E000000) == 0x36000000 and ((w >> 5) & 0x3FFF) == 0:
+            raise RuntimeError(f"Refusing Tier-3 loop at 0x{head_rip:x}: LLVM emitted `tbz/tbnz #0` self-branch at word {idx}")
+
+
 def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
                  mcpu: str = "apple-m4", opt_pipeline: str = "default<O3>",
                  disable_chunking: bool = False, keep_temps: bool = False,
@@ -799,6 +816,9 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
 
     # 3. Extract raw ARM64 code + resolve any local constant pool
     fn_words, pool_words = parse_macho_arm64_obj(obj_o)
+
+    # 3b. Hard post-compile verifier: reject ANY zero-offset self-branch (e.g. LICM-hoisted `b #0`)
+    verify_no_self_branches(fn_words, int(meta.get("head_rip", 0)))
 
     # 4. Audit EVERY instruction with llvm-objdump (exact clobbered regs + zero forbidden insns)
     audit = analyze_objdump(obj_o, had_rewritten_adrp=(len(pool_words) > 0), objdump_bin=objdump_bin)
