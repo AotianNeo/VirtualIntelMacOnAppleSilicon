@@ -181,6 +181,7 @@ def main() -> int:
     ap.add_argument("--rips", help="Comma-separated hex loop head RIPs")
     ap.add_argument("--out", required=True, type=Path, help="Output HVDBTAOT .aot cache path")
     ap.add_argument("--seed", type=Path, help="Optional existing .aot cache to inherit mode_bits/carry blocks")
+    ap.add_argument("--replace-tier3", action="store_true", help="Drop stale AOT_PRIO_TIER3 blocks from --seed while keeping all T1/T2/PINNED blocks")
     ap.add_argument("--cpl", type=int, default=3)
     ap.add_argument("--no-tzcnt", action="store_true", help="Do not set AOT_MODE_TZCNT_LZCNT in cold default mode_bits")
     ap.add_argument("--hybrid", action="store_true", help="Set AOT_MODE_HYBRID in cold default mode_bits")
@@ -381,11 +382,13 @@ def main() -> int:
 
         lifted_total = len(compile_jobs)
 
-        # Handle 0 liftable loops cleanly (exit 0, preserve --seed to --out if present)
+        # Handle 0 liftable loops cleanly (exit 0, preserve --seed to --out if present, stripping stale T3 if --replace-tier3)
         if lifted_total == 0:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             if args.seed and args.seed.is_file():
-                if args.seed.resolve() != args.out.resolve():
+                if args.replace_tier3:
+                    subprocess.run([str(t3_inject), "--out", str(args.out), "--seed", str(args.seed), "--replace-tier3"], check=True)
+                elif args.seed.resolve() != args.out.resolve():
                     shutil.copy2(args.seed, args.out)
             emit_progress(args.progress_json, {
                 "stage": "done",
@@ -456,7 +459,9 @@ def main() -> int:
         if compiled_total == 0:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             if args.seed and args.seed.is_file():
-                if args.seed.resolve() != args.out.resolve():
+                if args.replace_tier3:
+                    subprocess.run([str(t3_inject), "--out", str(args.out), "--seed", str(args.seed), "--replace-tier3"], check=True)
+                elif args.seed.resolve() != args.out.resolve():
                     shutil.copy2(args.seed, args.out)
             emit_progress(args.progress_json, {
                 "stage": "done",
@@ -478,6 +483,8 @@ def main() -> int:
         inj_cmd = [str(t3_inject), "--out", str(args.out), "--cpl", str(args.cpl)]
         if args.seed and args.seed.is_file():
             inj_cmd += ["--seed", str(args.seed)]
+        if args.replace_tier3:
+            inj_cmd.append("--replace-tier3")
         if args.legacy32 or args.guest_mode == "legacy32":
             inj_cmd.append("--legacy32")
         elif args.compat:

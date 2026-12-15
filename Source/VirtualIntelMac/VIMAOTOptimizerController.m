@@ -1485,6 +1485,7 @@ static BOOL VIMAotHistAdd(VIMAotHistSlot **slotsPtr, size_t *capPtr, size_t *cnt
         [args addObjectsFromArray:@[
             @"--guest-mode", guestMode,
             @"--hybrid",
+            @"--replace-tier3",
             @"--max-loops", @"64",
             @"--jobs", @"2",
             @"--llvm-bin", llvmBin,

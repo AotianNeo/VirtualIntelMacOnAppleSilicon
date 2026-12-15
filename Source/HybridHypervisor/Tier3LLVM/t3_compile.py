@@ -66,6 +66,16 @@ def enc_add_imm(rd: int, rn: int, imm12: int, shift12: bool = False) -> int:
     return 0x91000000 | ((1 if shift12 else 0) << 22) | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31)
 
 
+def enc_sub_imm(rd: int, rn: int, imm12: int, shift12: bool = False) -> int:
+    assert 0 <= imm12 <= 0xFFF
+    return 0xD1000000 | ((1 if shift12 else 0) << 22) | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31)
+
+
+def enc_add_imm_w(rd: int, rn: int, imm12: int) -> int:
+    assert 0 <= imm12 <= 0xFFF
+    return 0x11000000 | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31)
+
+
 def enc_sub_reg(rd: int, rn: int, rm: int) -> int:
     return 0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 
@@ -77,6 +87,12 @@ def enc_cmp_reg(rn: int, rm: int) -> int:
 def enc_cmp_imm_w(rn: int, imm12: int) -> int:
     assert 0 <= imm12 <= 0xFFF
     return 0x7100001F | (imm12 << 10) | ((rn & 31) << 5)
+
+
+def enc_sub_imm_w(rd: int, rn: int, imm12: int) -> int:
+    # 32-bit SUB Wd, Wn, #imm12 (does NOT modify NZCV flags!)
+    assert 0 <= imm12 <= 0xFFF
+    return 0x51000000 | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31)
 
 
 def enc_csel(rd: int, rn: int, rm: int, cond: int) -> int:
@@ -464,8 +480,16 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     legacy32 = bool(meta.get("legacy32", False))
     is_32 = compat or legacy32
     has_internal_jmp = bool(meta.get("has_internal_jmp", False))
+    has_mem_ops = bool(meta.get("has_mem_ops", False))
     exits: list[int] = [(x & 0xFFFFFFFF) if is_32 else x for x in meta["exits"]]
     chunk_ok = meta.get("chunk_ok", False) and (not disable_chunking) and (not has_internal_jmp)
+    fixed_probes = meta.get("fixed_probes", [])
+    fixed_mem_ok = bool(meta.get("fixed_mem_ok", False)) and len(fixed_probes) > 0
+    if has_mem_ops and not chunk_ok and not fixed_mem_ok and not disable_chunking:
+        raise RuntimeError(
+            f"Refusing #PF-unsafe Tier-3 loop at 0x{meta.get('head_rip', 0):x}: "
+            "has_mem_ops=True without proven page-safe chunk_ok or fixed_mem_ok"
+        )
     streams = meta.get("streams", [])
     counter_reg = meta.get("counter_reg", 1)
 
@@ -598,7 +622,29 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         done_word = len(code)
         patch_cbz_x(done_cbz, 24, done_word)
     else:
-        # Pure-register or direct-call loop (no chunk loop needed)
+        # Pure-register loop OR loop-invariant fixed-address memory loop (probed BEFORE touching guest regs!)
+        if fixed_mem_ok:
+            # Exact PcMap boundary right at invariant memory probes (guest regs & NZCV are 100% pristine!)
+            pcmaps.append({"arm_word": len(code), "rip_off": 0})
+            for fp in fixed_probes:
+                breg = fp["base_reg"]
+                d_lo = int(fp["min_disp"])
+                d_hi = int(fp["max_end"]) - 1
+                offsets = [d_lo] if d_hi <= d_lo else [d_lo, d_hi]
+                for off in offsets:
+                    if is_32:
+                        if off >= 0:
+                            emit(enc_add_imm_w(24, breg, off))
+                        else:
+                            emit(enc_sub_imm_w(24, breg, -off))
+                    else:
+                        if off >= 0:
+                            emit(enc_add_imm(24, breg, off))
+                        else:
+                            emit(enc_sub_imm(24, breg, -off))
+                    emit(enc_ldrb(20, 24, 0))
+                    if fp["is_write"]:
+                        emit(enc_strb(20, 24, 0))
         emit_save_guest(override_cnt_reg=None)
         if uses_sp:
             emit(enc_add_imm(31, 18, 16, shift12=True))
@@ -638,11 +684,12 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         for eid in range(len(exits) - 1):
             if eid == 0:
                 s = emit(0)
-                br_sites.append(("cbz_w", s, eid))
+                br_sites.append(("cbz_w17", s, eid))
             else:
-                emit(enc_cmp_imm_w(17, eid))
+                # SUB W22, W17, #eid + CBZ W22 NEVER clobbers restored guest NZCV!
+                emit(enc_sub_imm_w(22, 17, eid))
                 s = emit(0)
-                br_sites.append(("beq", s, eid))
+                br_sites.append(("cbz_w22", s, eid))
         # Fallthrough is last exit (len(exits) - 1)
         last_eid = len(exits) - 1
         svc_word = emit(enc_svc(SVC_DIRECT))
@@ -653,10 +700,10 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
 
         for kind, s, eid in br_sites:
             stub = len(code)
-            if kind == "cbz_w":
+            if kind == "cbz_w17":
                 patch_cbz_w(s, 17, stub)
             else:
-                patch_b_cond(s, 0, stub)  # EQ
+                patch_cbz_w(s, 22, stub)
             sw = emit(enc_svc(SVC_DIRECT))
             lw = emit(exits[eid] & 0xFFFFFFFF)
             emit((exits[eid] >> 32) & 0xFFFFFFFF)

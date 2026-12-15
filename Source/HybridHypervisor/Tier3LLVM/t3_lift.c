@@ -649,6 +649,16 @@ typedef struct {
         int64_t max_end;    // max(disp + access_bytes)
         bool is_write;
     } streams[T3_MAX_STREAMS];
+
+    // Loop-invariant fixed-address memory accesses (e.g. [ebp-16], [esp+4]): 100% #PF-safe via pre-probing!
+    bool fixed_mem_ok;
+    int fixed_probe_cnt;
+    struct {
+        int base_reg;
+        int64_t min_disp;
+        int64_t max_end;
+        bool is_write;
+    } fixed_probes[T3_MAX_STREAMS];
 } LoopRegion;
 
 static int cmp_insn_rip(const void *a, const void *b) {
@@ -1329,8 +1339,9 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
                     bool addr_bad = lr->compat ? (in->seg != 0 || in->addr16) : (in->seg != 0 || in->addr32 || in->addr16);
                     if (addr_bad) { all_linear = false; break; }
                     if (in->riprel) {
-                        // RIP-relative constant in mapped image: invariant single address, never crosses pages
-                        continue;
+                        // RIP-relative data page could demand-fault (#PF) without a page probe.
+                        all_linear = false;
+                        break;
                     }
                     int breg = -1;
                     int64_t stride = 0;
@@ -1384,7 +1395,8 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
                         lr->streams[k].stride > 256 || (lr->streams[k].stride & (lr->streams[k].stride - 1)) != 0)
                         all_linear = false;
                 }
-                if (all_linear && lr->stream_cnt > 0 && ckind == 1) {
+                if (all_linear && lr->stream_cnt > 0 && ckind == 1 &&
+                    !lr->has_internal_jmp && lr->exit_cnt == 1) {
                     lr->chunk_ok = true;
                     lr->counter_reg = creg;
                     lr->counter_kind = ckind;
@@ -1400,6 +1412,57 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
                     }
                 }
             }
+        }
+    }
+
+    // ---- Analyze Loop-Invariant Fixed-Base Memory Accesses (e.g. [ebp-disp], [esp+disp]) ----
+    if (lr->has_mem_ops && !lr->chunk_ok) {
+        bool all_fixed = true;
+        for (int i = 0; i < lr->count && all_fixed; i++) {
+            const Insn *in = &lr->list[i];
+            if (!in->memop) continue;
+            bool addr_bad = lr->compat ? (in->seg != 0 || in->addr16) : (in->seg != 0 || in->addr32 || in->addr16);
+            if (addr_bad || in->riprel || in->no_base || !in->no_index) {
+                all_fixed = false;
+                break;
+            }
+            if (lr->gpr_write_mask & (1u << in->base)) {
+                all_fixed = false;
+                break;
+            }
+            int acc_sz = mem_access_bytes(in);
+            int64_t d0 = in->disp;
+            int64_t d1 = in->disp + acc_sz;
+            if (acc_sz <= 0 || d0 < -4095 || d1 > 4096) {
+                all_fixed = false;
+                break;
+            }
+            bool is_wr = insn_writes_mem(in);
+            int fi = -1;
+            for (int k = 0; k < lr->fixed_probe_cnt; k++) {
+                if (lr->fixed_probes[k].base_reg == in->base) { fi = k; break; }
+            }
+            if (fi < 0) {
+                if (lr->fixed_probe_cnt >= T3_MAX_STREAMS) { all_fixed = false; break; }
+                fi = lr->fixed_probe_cnt++;
+                lr->fixed_probes[fi].base_reg = in->base;
+                lr->fixed_probes[fi].min_disp = d0;
+                lr->fixed_probes[fi].max_end = d1;
+                lr->fixed_probes[fi].is_write = is_wr;
+            } else {
+                if (d0 < lr->fixed_probes[fi].min_disp) lr->fixed_probes[fi].min_disp = d0;
+                if (d1 > lr->fixed_probes[fi].max_end) lr->fixed_probes[fi].max_end = d1;
+                if (is_wr) lr->fixed_probes[fi].is_write = true;
+            }
+        }
+        for (int k = 0; k < lr->fixed_probe_cnt && all_fixed; k++) {
+            if (lr->fixed_probes[k].max_end - lr->fixed_probes[k].min_disp > 4096)
+                all_fixed = false;
+        }
+        if (all_fixed && lr->fixed_probe_cnt > 0) {
+            lr->fixed_mem_ok = true;
+        } else {
+            lr->fixed_probe_cnt = 0;
         }
     }
 }
@@ -3502,6 +3565,15 @@ static bool write_meta_json(const LoopRegion *lr, const char *meta_path) {
                 lr->streams[k].is_write ? "true" : "false");
     }
     fprintf(f, "],\n");
+    fprintf(f, "  \"fixed_mem_ok\": %s,\n", lr->fixed_mem_ok ? "true" : "false");
+    fprintf(f, "  \"fixed_probes\": [");
+    for (int k = 0; k < lr->fixed_probe_cnt; k++) {
+        fprintf(f, "%s{\"base_reg\": %d, \"min_disp\": %" PRId64 ", \"max_end\": %" PRId64 ", \"is_write\": %s}",
+                k ? ", " : "", lr->fixed_probes[k].base_reg,
+                lr->fixed_probes[k].min_disp, lr->fixed_probes[k].max_end,
+                lr->fixed_probes[k].is_write ? "true" : "false");
+    }
+    fprintf(f, "],\n");
     fprintf(f, "  \"page_hex\": \"");
     for (int i = 0; i < 4096; i++) fprintf(f, "%02x", page[i]);
     fprintf(f, "\"\n}\n");
@@ -3771,6 +3843,10 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
                                 find_insn_by_rip(lr.list, lr.count, cur_va) >= 0 &&
                                 loop_has_real_work(&lr)) {
                                 analyze_loop(&lr, legacy32);
+                                // Hard #PF safety invariant: NEVER lift memory-accessing loops without
+                                // proven page-safe linear chunking OR loop-invariant pre-probed slots!
+                                if (lr.has_mem_ops && !lr.chunk_ok && !lr.fixed_mem_ok)
+                                    continue;
                                 if (emit_llvm_ir(&lr, NULL, true, forbid_abs)) {
                                     bool exact_t2_loop = seeds.active && u64set_has(&seeds.t2_loops, seed_loop_key(ph, h_off));
                                     bool seed_hit = exact_t2_loop || is_seed_t2 || is_seed_t1;

@@ -365,6 +365,7 @@ int main(int argc, char **argv) {
     int cpl = 3;
     bool cli_compat = false, cli_legacy32 = false;
     bool no_tzcnt = false, hybrid = false, smp = false;
+    bool replace_tier3 = false;
     bool have_mode = false, have_flags = false;
     uint32_t cli_mode = 0;
     uint16_t cli_flags = 0;
@@ -388,6 +389,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-tzcnt")) no_tzcnt = true;
         else if (!strcmp(argv[i], "--hybrid")) hybrid = true;
         else if (!strcmp(argv[i], "--smp")) smp = true;
+        else if (!strcmp(argv[i], "--replace-tier3")) replace_tier3 = true;
         else if (!strcmp(argv[i], "--mode-bits") && i + 1 < argc) { cli_mode = (uint32_t)strtoull(argv[++i], NULL, 0); have_mode = true; }
         else if (!strcmp(argv[i], "--flags") && i + 1 < argc) { cli_flags = (uint16_t)strtoull(argv[++i], NULL, 0); have_flags = true; }
         else if (!strcmp(argv[i], "--build-stamp") && i + 1 < argc) build_stamp = strtoull(argv[++i], NULL, 0);
@@ -395,7 +397,7 @@ int main(int argc, char **argv) {
     }
 
     if (inspect_path) { free(blocks); return cmd_inspect(inspect_path); }
-    if (!out_path || block_cnt == 0) { free(blocks); usage(); return 2; }
+    if (!out_path || (block_cnt == 0 && !(replace_tier3 && seed_path))) { free(blocks); usage(); return 2; }
 
     uint64_t abi_hash = aot_compute_abi_hash(build_stamp);
 
@@ -510,6 +512,7 @@ int main(int argc, char **argv) {
                 if (!idx[i].rec_off) continue;
                 AotBlockView sv;
                 if (!unpack_disk_rec(seed_buf, seed_sz, idx[i].rec_off, &sv)) continue;
+                if (replace_tier3 && sv.priority == AOT_PRIO_TIER3) { replaced++; continue; }
                 bool dup = false;
                 for (int k = 0; k < block_cnt; k++) {
                     if (key_eq(&sv.key, &loaded[k].view.key)) { dup = true; break; }
@@ -528,8 +531,8 @@ int main(int argc, char **argv) {
     bool ok = aot_save(cache);
     aot_close(cache, false);
 
-    uint32_t rep_mode = loaded[0].view.key.mode_bits;
-    uint16_t rep_flags = loaded[0].view.key.flags;
+    uint32_t rep_mode = block_cnt > 0 ? loaded[0].view.key.mode_bits : 0;
+    uint16_t rep_flags = block_cnt > 0 ? loaded[0].view.key.flags : 0;
     fprintf(stderr,
             "[t3_aot_inject] %s out=%s injected=%d blocks=%d replaced=%u carried=%u abi=0x%016" PRIx64 " mode=0x%08x flags=0x%04x prio=%u\n",
             ok ? "OK" : "FAIL", out_path, injected_cnt, block_cnt, replaced, carried, abi_hash, rep_mode, rep_flags, AOT_PRIO_TIER3);
