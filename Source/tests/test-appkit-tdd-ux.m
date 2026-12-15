@@ -896,8 +896,9 @@ int main(void) { @autoreleasepool {
         // Wire VIMSession + VIMTDDRefreshWindow + VIMTDDMockScreen + VIMMetalView + tools
         VIMTDDMockScreen *mockScreen = [VIMTDDMockScreen new];
         mockScreen.mockFPS = 144;
+        // A title bar asks AppKit for the display gamut, which a synthetic NSScreen cannot supply.
         VIMTDDRefreshWindow *rwin = [[VIMTDDRefreshWindow alloc] initWithContentRect:NSMakeRect(0, 0, 800, 600)
-                                                                           styleMask:NSWindowStyleMaskTitled
+                                                                           styleMask:NSWindowStyleMaskBorderless
                                                                              backing:NSBackingStoreBuffered defer:NO];
         rwin.mockScreen = mockScreen;
         rwin.mockKey = YES;

@@ -435,9 +435,10 @@ int main(int argc,const char **argv) {@autoreleasepool {
         VIMMachine *xpVM=[VIMMachine createWindowsGuest:@"winxp" name:@"XP-Aligned-Test" diskGiB:32 cores:6 memoryMiB:0 diskBus:nil installerISO:nil library:root qemuImage:qemuImg error:&xpErr];
         NSCAssert(xpVM&&!xpErr,@"Aligned XP VM created: %@",xpErr);
         NSCAssert([xpVM.configuration[@"CPUCount"] isEqual:@6]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@3072]&&[xpVM.configuration[@"DiskBus"] isEqual:@"ide"],@"XP defaults 6 cores + 3072 MiB + ide");
-        NSCAssert([xpVM saveSettings:@{@"MemoryMiB":@16384} error:&xpErr]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@16384],@"XP accepts up to 16384 MiB: %@",xpErr);
-        NSUInteger expectedMax=MIN((NSUInteger)16384,(NSUInteger)(NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL)));
-        NSCAssert(VIMMaximumMemoryMiB(@{@"Guest":@"winxp"},YES)==expectedMax,@"XP max memory tracks 16384 MiB cap");
+        NSUInteger hostMiB=(NSUInteger)(NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL));
+        NSUInteger expectedMax=MIN((NSUInteger)(30*1024),hostMiB);
+        NSCAssert(VIMMaximumMemoryMiB(@{@"Guest":@"winxp"},YES)==expectedMax,@"XP memory is limited by host RAM and the 30 GiB cap");
+        NSCAssert([xpVM saveSettings:@{@"MemoryMiB":@(expectedMax)} error:&xpErr]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@(expectedMax)],@"XP accepts its maximum memory: %@",xpErr);
         NSString *xpCPU=VIMEmulatedCPUModel(@"winxp",YES);
         NSCAssert([xpCPU containsString:@"Westmere"]&&[xpCPU containsString:@"level=0xd"]&&[xpCPU containsString:@"12th Gen Intel(R) Core(TM) i9-12900K"]&&[xpCPU containsString:@"+avx-vnni"]&&[xpCPU containsString:@"-x2apic"]&&[xpCPU containsString:@"hv_relaxed"]&&[xpCPU containsString:@"hv_tlbflush"]&&![xpCPU containsString:@"hv_synic"],@"XP CPU matches dual-boot i9-12900K allowlist: %@",xpCPU);
         NSCAssert([VIMEmulatedCPUModel(@"win7",YES) containsString:@"+avx-vnni"]&&[VIMEmulatedCPUModel(@"win11",YES) containsString:@"+avx-vnni"],@"Win7/Win11 include +avx-vnni");

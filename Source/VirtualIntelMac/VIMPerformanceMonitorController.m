@@ -1703,8 +1703,8 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
                                                @"免重启实时切换最高执行层级（Tier-1 / Tier-2 / Tier-3）");
 
     self.liveTierScopeControl = [NSSegmentedControl segmentedControlWithLabels:@[
-        VIMIsChineseLocale() ? VIMLocalized(@"perf.tier-scope.priority", @"仅加速名单") : VIMLocalized(@"perf.tier-scope.priority", @"Priority"),
-        VIMIsChineseLocale() ? VIMLocalized(@"perf.tier-scope.all", @"全部") : VIMLocalized(@"perf.tier-scope.all", @"All"),
+        VIMLocalized(@"perf.tier-scope.priority", @"Priority"),
+        VIMLocalized(@"perf.tier-scope.all", @"All"),
     ]
                                                                   trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                         target:self
@@ -1713,14 +1713,10 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     self.liveTierScopeControl.controlSize = NSControlSizeSmall;
     self.liveTierScopeControl.selectedSegment = 0;
     self.liveTierScopeControl.enabled = NO;
-    self.liveTierScopeControl.toolTip = VIMIsChineseLocale()
-        ? VIMLocalized(@"perf.tier-scope.tooltip", @"切换实时 Tier-3 优化范围：仅加速名单 或 全部热 Tier-2 循环")
-        : VIMLocalized(@"perf.tier-scope.tooltip", @"Switch live Tier-3 scope between Priority list only or All hot Tier-2 loops");
+    self.liveTierScopeControl.toolTip = VIMLocalized(@"perf.tier-scope.tooltip", @"Switch live Tier-3 scope between Priority list only or All hot Tier-2 loops");
     self.liveTierScopeControl.accessibilityLabel = VIMPerfText(@"Tier-3 Scope", @"Tier-3 优化范围");
 
-    self.upgradeAllT2ToT3Button = [NSButton buttonWithTitle:VIMIsChineseLocale()
-                                       ? VIMLocalized(@"perf.upgrade-all-t2-t3", @"全部 T2 → T3")
-                                       : VIMLocalized(@"perf.upgrade-all-t2-t3", @"All T2 → T3")
+    self.upgradeAllT2ToT3Button = [NSButton buttonWithTitle:VIMLocalized(@"perf.upgrade-all-t2-t3", @"All T2 → T3")
                                                      target:self
                                                      action:@selector(upgradeAllTier2ToTier3Clicked:)];
     self.upgradeAllT2ToT3Button.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1728,9 +1724,7 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     self.upgradeAllT2ToT3Button.controlSize = NSControlSizeSmall;
     self.upgradeAllT2ToT3Button.contentTintColor = NSColor.systemPurpleColor;
     self.upgradeAllT2ToT3Button.enabled = NO;
-    self.upgradeAllT2ToT3Button.toolTip = VIMIsChineseLocale()
-        ? VIMLocalized(@"perf.upgrade-all-t2-t3.tooltip", @"立即将所有可优化的实时 Tier-2 循环升级至 Tier-3 LLVM（设置 tier_scope=all, max_tier=3, t3_enable=1）")
-        : VIMLocalized(@"perf.upgrade-all-t2-t3.tooltip", @"Upgrade all eligible live Tier-2 loops to Tier-3 LLVM (sets tier_scope=all, max_tier=3, t3_enable=1)");
+    self.upgradeAllT2ToT3Button.toolTip = VIMLocalized(@"perf.upgrade-all-t2-t3.tooltip", @"Upgrade all eligible live Tier-2 loops to Tier-3 LLVM (sets tier_scope=all, max_tier=3, t3_enable=1)");
     self.upgradeAllT2ToT3Button.accessibilityLabel = self.upgradeAllT2ToT3Button.title;
 
     self.clearAOTButton = [NSButton buttonWithTitle:VIMPerfText(@"Clear AOT Cache", @"清空 AOT 缓存")
