@@ -607,13 +607,15 @@ static uint64_t r64(const uint8_t *r, uint32_t a) { uint64_t v; memcpy(&v, r + a
 int main(int argc, char **argv) {
     if (argc != 2) return 64;
     Harness h = {0};
+    const char *irq_ts_env = getenv("LC_T3_TEST_IRQ_TS");
+    int test_irq_ts = (irq_ts_env && strcmp(irq_ts_env, "1") == 0);
     EngineConfig cfg = {
         .ram_bytes = RAM_BYTES,
         .kernel_model = true,
         .precise_flags = false,
         .tso = false,
         .tzcnt_lzcnt = true,
-        .hybrid = false,
+        .hybrid = test_irq_ts ? true : false,
     };
     EngineMachineOps ops = {
         .opaque = &h,
@@ -1424,6 +1426,32 @@ _start:
     movl $0x00018000, %eax
     movl %eax, 0x00012004
     movl $0x00000010, 0x00012008
+
+    /* Install 32-bit IDT gates at 0x00011000:
+     *   vec 0x07 (#NM, DPL=0, 0x8E00): leg32_isr_nm
+     *   vec 0x31 (int $0x31 set CR0.TS=1, DPL=3, 0xEE00): leg32_isr_set_ts
+     *   vec 0x40 (external IRQ, DPL=0, 0x8E00): leg32_isr_irq */
+    movl $leg32_isr_nm, %eax
+    movw %ax, 0x00011038
+    movw $0x0008, 0x0001103A
+    movw $0x8E00, 0x0001103C
+    shrl $16, %eax
+    movw %ax, 0x0001103E
+
+    movl $leg32_isr_set_ts, %eax
+    movw %ax, 0x00011188
+    movw $0x0008, 0x0001118A
+    movw $0xEE00, 0x0001118C
+    shrl $16, %eax
+    movw %ax, 0x0001118E
+
+    movl $leg32_isr_irq, %eax
+    movw %ax, 0x00011200
+    movw $0x0008, 0x00011202
+    movw $0x8E00, 0x00011204
+    shrl $16, %eax
+    movw %ax, 0x00011206
+
     movw $0x0023, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -1437,6 +1465,30 @@ _start:
     iretl
 
 .balign 16
+leg32_isr_nm:
+    incl 0x00030224
+    pushl %eax
+    movl 4(%esp), %eax
+    movl %eax, 0x00030228
+    popl %eax
+    clts
+    iretl
+
+.balign 16
+leg32_isr_set_ts:
+    pushl %eax
+    movl %cr0, %eax
+    orl $8, %eax
+    movl %eax, %cr0
+    popl %eax
+    iretl
+
+.balign 16
+leg32_isr_irq:
+    incl 0x00030220
+    iretl
+
+.balign 16
 leg32_user_entry:
     /* Push 3 live resident x87 values onto the x87 stack (d8..d15, w8, w9 in Legacy32!) */
     fninit
@@ -1444,6 +1496,43 @@ leg32_user_entry:
     fldl x87_sent1
     fldl x87_sent2
 
+    cmpl $0, 0x0003000C
+    je .Lleg_normal_dispatch
+
+    /* CR0.TS=1 + live Hardware IRQ stress across Tier-3 Legacy32 MON_FP_RES_X87!
+     * 1) Preload xmm0 while TS=0, then set CR0.TS=1 via int $0x31.
+     * 2) Run pure-integer NEON-vectorized fn_sum_i32_32 -> MUST cause 0 #NM traps!
+     * 3) With CR0.TS still 1, run SSE fn_saxpy_f32_32 on scratch 0x70000 -> MUST trap #NM once at loop_saxpy_f32_32!
+     * 4) Arm host IRQ storm (port 0xF6 = 1) and run 24 full workload passes with live x87 st(0..2) resident! */
+    movss alpha_pos, %xmm0
+    int $0x31
+    movl $0x00040000, %eax
+    movl $4096, %edx
+    call fn_sum_i32_32
+    movl 0x00030224, %edx
+    movl %edx, 0x0003022C
+
+    movl $0x00070000, %eax
+    movl $0x00050000, %edx
+    movl $64, %ecx
+    call fn_saxpy_f32_32
+
+    movl $1, %eax
+    outl %eax, $0xF6
+    pushl %esi
+    movl $24, %esi
+.Lleg_irq_stress_loop:
+    movl $1, %eax
+    outl %eax, $0xF7
+    call run_all_32_workloads
+    decl %esi
+    jnz .Lleg_irq_stress_loop
+    popl %esi
+    xorl %eax, %eax
+    outl %eax, $0xF6
+    jmp .Lleg_check_x87
+
+.Lleg_normal_dispatch:
     movl 0x00030004, %eax
     testl %eax, %eax
     jnz .Lleg_pe32_ext
@@ -1487,22 +1576,47 @@ x87_sent2: .double 42.625
 
 # ---- Unified Bare-Metal Runner for WOW64 (--compat), Legacy32 (--legacy32), and 64-bit PE32+ Live Exec ----
 MODE_RUNNER_C = r'''
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "engine_api.h"
 
 #define RAM_BYTES (16u * 1024u * 1024u)
 
 typedef struct {
     EngineHandle *engine;
+    uint8_t *ram;
     int exited;
     uint32_t exit_val;
+    int irq_armed;
+    int irq_stop;
+    int irq_pending;
+    pthread_t irq_thread;
     uint64_t t_start[8];
     uint64_t t_ns[8];
 } Harness;
+
+static void init_arrays(uint8_t *ram);
+
+static void *irq_injector(void *arg) {
+    Harness *h = (Harness *)arg;
+    while (!__atomic_load_n(&h->irq_stop, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&h->irq_armed, __ATOMIC_ACQUIRE)) {
+            if (!__atomic_exchange_n(&h->irq_pending, 1, __ATOMIC_ACQ_REL)) {
+                engine_set_irq_line(h->engine, true);
+                engine_kick(h->engine);
+            }
+            usleep(60);
+        } else {
+            usleep(100);
+        }
+    }
+    return NULL;
+}
 
 static uint64_t mono_ns(void) {
     struct timespec ts;
@@ -1517,9 +1631,18 @@ static void cb_port_w(void *o, uint16_t p, unsigned s, uint32_t v) {
     (void)s;
     Harness *h = (Harness *)o;
     if (p == 0xF4) {
+        __atomic_store_n(&h->irq_armed, 0, __ATOMIC_RELEASE);
         h->exited = 1;
         h->exit_val = v;
         engine_request_exit(h->engine);
+    } else if (p == 0xF6) {
+        __atomic_store_n(&h->irq_armed, v != 0 ? 1 : 0, __ATOMIC_RELEASE);
+        if (!v) {
+            __atomic_store_n(&h->irq_pending, 0, __ATOMIC_RELEASE);
+            engine_set_irq_line(h->engine, false);
+        }
+    } else if (p == 0xF7) {
+        if (h->ram) init_arrays(h->ram);
     } else if (p == 0xF5) {
         uint32_t id = v & 0xFFu;
         if (id < 8u) {
@@ -1531,8 +1654,18 @@ static void cb_port_w(void *o, uint16_t p, unsigned s, uint32_t v) {
 static bool cb_rdmsr(void *o, uint32_t m, uint64_t *v) { (void)o; (void)m; *v = 0; return true; }
 static bool cb_wrmsr(void *o, uint32_t m, uint64_t v) { (void)o; (void)m; (void)v; return true; }
 static void cb_cpuid(void *o, uint32_t l, uint32_t sl, uint32_t out[4]) { (void)o; (void)l; (void)sl; memset(out, 0, 16); }
-static int cb_ack(void *o) { (void)o; return -1; }
-static bool cb_has_irq(void *o) { (void)o; return false; }
+static int cb_ack(void *o) {
+    Harness *h = (Harness *)o;
+    if (__atomic_exchange_n(&h->irq_pending, 0, __ATOMIC_ACQ_REL)) {
+        engine_set_irq_line(h->engine, false);
+        return 0x40;
+    }
+    return -1;
+}
+static bool cb_has_irq(void *o) {
+    Harness *h = (Harness *)o;
+    return __atomic_load_n(&h->irq_pending, __ATOMIC_ACQUIRE) != 0;
+}
 static bool cb_wfi(void *o, uint64_t d) { (void)o; (void)d; return false; }
 static void cb_eoi(void *o, uint8_t v) { (void)o; (void)v; }
 static void cb_icr(void *o, uint64_t v) { (void)o; (void)v; }
@@ -1577,13 +1710,15 @@ int main(int argc, char **argv) {
     int is_pe64  = (strcmp(mode, "pe64") == 0);
 
     Harness h = {0};
+    const char *irq_ts_env = getenv("LC_T3_TEST_IRQ_TS");
+    int test_irq_ts = (irq_ts_env && strcmp(irq_ts_env, "1") == 0);
     EngineConfig cfg = {
         .ram_bytes = RAM_BYTES,
         .kernel_model = true,
         .precise_flags = false,
         .tso = false,
         .tzcnt_lzcnt = true,
-        .hybrid = false,
+        .hybrid = test_irq_ts ? true : false,
     };
     EngineMachineOps ops = {
         .opaque = &h,
@@ -1599,9 +1734,12 @@ int main(int argc, char **argv) {
     h.engine = engine_create(&cfg, &ops);
     if (!h.engine) return 1;
     uint8_t *ram = (uint8_t *)engine_ram(h.engine);
+    h.ram = ram;
     memset(ram, 0, RAM_BYTES);
     init_arrays(ram);
     w32(ram, 0x00030000u, (uint32_t)bench);
+    if (test_irq_ts)
+        w32(ram, 0x0003000Cu, 1u);
 
     FILE *f = fopen(guest_path, "rb");
     if (!f) return 2;
@@ -1689,7 +1827,25 @@ int main(int argc, char **argv) {
     }
 
     engine_set_state(h.engine, &st);
-    EngineRunResult rr = engine_run(h.engine);
+    if (test_irq_ts)
+        pthread_create(&h.irq_thread, NULL, irq_injector, &h);
+    EngineRunResult rr;
+    for (;;) {
+        rr = engine_run(h.engine);
+        if (test_irq_ts && rr == ENGINE_RUN_FALLBACK) {
+            EngineX86State fst = {0};
+            engine_get_state(h.engine, &fst);
+            /* Only HLT at exit reaches fallback if h.exited was set */
+            if (h.exited) { rr = ENGINE_RUN_EXIT; break; }
+            fprintf(stderr, "FAIL unexpected fallback at rip=0x%llx\n", (unsigned long long)fst.rip);
+            break;
+        }
+        break;
+    }
+    if (test_irq_ts) {
+        __atomic_store_n(&h.irq_stop, 1, __ATOMIC_RELEASE);
+        pthread_join(h.irq_thread, NULL);
+    }
     uint32_t want_exit = is_leg32 ? 0xCAFE3232u : (is_wow64 ? 0xCAFE3264u : 0xCAFE6464u);
     if (rr != ENGINE_RUN_EXIT || !h.exited || h.exit_val != want_exit) {
         fprintf(stderr, "FAIL mode=%s rr=%d exit=0x%x want=0x%x err=%s\n",
@@ -1733,6 +1889,19 @@ int main(int argc, char **argv) {
                         i, (unsigned long long)wbits, (unsigned long long)gbits);
                 return 4;
             }
+        }
+        if (test_irq_ts) {
+            uint32_t irq_cnt = r32(ram, 0x00030220u);
+            uint32_t nm_tot  = r32(ram, 0x00030224u);
+            uint32_t nm_eip  = r32(ram, 0x00030228u);
+            uint32_t nm_int  = r32(ram, 0x0003022Cu);
+            if (nm_int != 0u || nm_tot != 1u || irq_cnt == 0u) {
+                fprintf(stderr, "FAIL legacy32 IRQ/CR0.TS check: irq_cnt=%u nm_after_int=%u (want 0) nm_tot=%u (want 1) nm_eip=0x%x\n",
+                        irq_cnt, nm_int, nm_tot, nm_eip);
+                return 5;
+            }
+            fprintf(stderr, "[leg32-irq-ts] irq_cnt=%u nm_after_int=%u nm_tot=%u nm_eip=0x%08x\n",
+                    irq_cnt, nm_int, nm_tot, nm_eip);
         }
     }
 
@@ -2370,6 +2539,27 @@ def main() -> int:
             print(f"  Cold (no --seed):   loaded_t3={cold_aot_st['loaded_t3']} hits_t3={cold_aot_st['hits_t3']} compiled={cold_comp}")
             print(f"  Seeded (--seed):    replaced={rep32} carried={car32} hits_t3={seed_aot_st['hits_t3']} compiled={seed_comp}")
 
+            if mode_name == "legacy32":
+                # Live HVF Legacy32 MON_FP_RES_X87 + EL1 Lirq storm + CR0.TS=1 (#NM) regression test!
+                # Note: hybrid=true flips AOT_MODE_HYBRID/KEEP_KPTI in AotKey.mode_bits, so build a matching --hybrid AOT cache.
+                hyb_leg_aot = work / "legacy32_hybrid_t3.aot"
+                subprocess.run([
+                    str(tier3_opt), "--raw", str(gbin), "--base", "0x00100000",
+                    "--rips", rips_32, "--legacy32", "--hybrid", "--cpl", "3",
+                    "--out", str(hyb_leg_aot), "--mcpu", "apple-m4",
+                ], capture_output=True, text=True, check=True)
+                irq_r, _, irq_err = run_mode_guest(
+                    "legacy32", gbin, 0,
+                    {"LC_HVDBT_AOT_CACHE": str(hyb_leg_aot), "LC_HVDBT_T2_STATS": "1", "LC_T3_TEST_IRQ_TS": "1"},
+                    "legacy32:irq-ts-x87",
+                )
+                irq_st = parse_aot_summary(irq_err)
+                saxpy_head = gsyms["loop_saxpy_f32_32"]
+                assert irq_r == ref_r and irq_st.get("hits_t3", 0) >= 3 and f"nm_eip=0x{saxpy_head:08x}" in irq_err, (
+                    f"FAIL [legacy32:irq-ts-x87] Ref={ref_r} Got={irq_r} want nm_eip=0x{saxpy_head:08x}\n{irq_err}"
+                )
+                print(f"  IRQ + CR0.TS=1:     PASS ({next(l.strip() for l in irq_err.splitlines() if '[leg32-irq-ts]' in l)}, hits_t3={irq_st['hits_t3']})")
+
             if not args.no_bench:
                 w32_list = ["sum_i32_32", "lzma_mix_32", "saxpy_f32_32"]
                 s32 = {"t2": {w: [] for w in w32_list}, "t3": {w: [] for w in w32_list}}
@@ -2565,7 +2755,73 @@ def main() -> int:
             except RuntimeError:
                 pass
         _t3c.verify_no_self_branches([0x14000004, 0x54FFFFC1, 0xB5000048, 0xD65F03C0], 0x1000)
-        print("PASS [t3-safety-guards]: KUSER_SHARED_DATA seqlock, pre-increment #PF stream, and ARM64 self-branch verifier all enforced!")
+
+        # (d) Exact Windows XP ole32.dll 0x7ec1272d conditional-branch guarded pointer loop:
+        #     `cmp dword ptr [ecx], 0; je +3; add ax, word ptr [edx]; add ecx, 4; inc edx; inc edx; dec edi; jne -16`
+        #     Must NEVER be marked chunk_ok (or unconditionally pre-probe [edx] when edx==NULL)!
+        ole32_bin = work / "xp_ole32_7ec1272d.bin"
+        ole32_bin.write_bytes(bytes.fromhex("833900740366030283c10442424f75f0").ljust(4096, b"\x90"))
+        ole_ll, ole_meta, ole_out = work / "ole.ll", work / "ole.meta.json", work / "ole.out.json"
+        subprocess.run([
+            str(t3_lift_bin), "--raw", str(ole32_bin), "--base", "0x7ec12000", "--rip", "0x7ec12000",
+            "--legacy32", "--out-ll", str(ole_ll), "--out-meta", str(ole_meta),
+        ], check=True, capture_output=True)
+        ole_m = json.loads(ole_meta.read_text())
+        assert ole_m["has_mem_ops"] and not ole_m["single_bb"] and not ole_m["chunk_ok"] and not ole_m.get("fixed_mem_ok", False), (
+            f"XP ole32 conditional stream loop must not be single_bb/chunk_ok/fixed_mem_ok: {ole_m}"
+        )
+        ole_comp = subprocess.run([
+            sys.executable, str(t3_comp_py), "--ll", str(ole_ll), "--meta", str(ole_meta), "--out", str(ole_out),
+        ], capture_output=True, text=True)
+        assert ole_comp.returncode != 0, "t3_compile MUST reject multi-BB conditional memory stream loop (XP ole32 0x7ec1272d)!"
+
+        # (e) Zero-overhead static x8/x9/v8..v15 renaming + CR0.TS=1 pre-probe/bailout audit for Legacy32:
+        #     1) Unit-verify rename_legacy32_asm on x8/w8 + sequential NEON list `ld2 { v8.4s, v9.4s }` + d12 -> v24..v31!
+        synth_s = (
+            "\t.text\n_t3_loop:\n"
+            "\tldr\tw8, [x0]\n"
+            "\tld2.4s\t{ v8, v9 }, [x8]\n"
+            "\tfadd\td12, d8, d9\n"
+            "\tstr\td12, [x0, #16]\n"
+            "\tret\n"
+        )
+        ren_txt, ren_ok = _t3c.rename_legacy32_asm(synth_s)
+        assert ren_ok and "w15" in ren_txt and "[x15]" in ren_txt, f"Expected x8/w8 -> x15/w15 rename: {ren_txt}"
+        assert not re.search(r"\b[xw][89]\b", ren_txt), f"Residual x8/x9 in {ren_txt}"
+        assert not re.search(r"\b[vqdsbh](?:8|9|1[0-5])\b", ren_txt), f"Residual v8..v15 in {ren_txt}"
+        assert "{ v24, v25 }" in ren_txt, f"Expected contiguous scratch v24,v25 for ld2 list: {ren_txt}"
+
+        #     2) Real compiled Legacy32 loops: ZERO x8/x9/v8..v15 in fn_words, ZERO w8/w9 save/restore, ZERO mon_fp_mode overhead!
+        #        Auto-vectorized integer loop (`loop_sum_i32_32`): words[4..5] = `ldr w22, [x18, #416]; tbnz w22, #3, bail`
+        #        Real SSE loop (`loop_saxpy_f32_32`): words[4] = `fmov x20, d0` (0x9e660014) BEFORE any stp x / stp q!
+        for sym_nm, expect_fmov in (("loop_sum_i32_32", False), ("loop_saxpy_f32_32", True)):
+            s_rip = hex(leg_syms[sym_nm])
+            a_ll = work / f"audit_{sym_nm}.ll"
+            a_meta = work / f"audit_{sym_nm}.meta.json"
+            a_out = work / f"audit_{sym_nm}.t3bin.json"
+            subprocess.run([
+                str(t3_lift_bin), "--raw", str(leg_bin), "--base", "0x00100000", "--rip", s_rip,
+                "--legacy32", "--out-ll", str(a_ll), "--out-meta", str(a_meta),
+            ], check=True, capture_output=True)
+            t3d = _t3c.compile_loop(a_ll, a_meta, a_out, keep_temps=True)
+            cw = t3d["code_words"]
+            fn_start = t3d["stats"]["wrapper_arm_insns"]
+            wrapper_w = cw[:fn_start]
+            assert t3d["stats"]["legacy32_x87_static_clean"] is True, f"Expected static clean rename for {sym_nm}"
+            a_audit = _t3c.analyze_objdump(a_ll.with_suffix(".o"), had_rewritten_adrp=True, legacy32_x87_clean=True)
+            assert (a_audit["gpr_mask"] & ((1 << 8) | (1 << 9))) == 0, f"fn_words touched x8/x9 in {sym_nm}"
+            assert (a_audit["vreg_mask"] & 0xFF00) == 0, f"fn_words touched v8..v15 in {sym_nm}"
+            assert (t3d["stats"]["save_gprs_mask"] & ((1 << 8) | (1 << 9))) == 0, f"Unexpected x8/x9 save/restore in {sym_nm}"
+            assert 0xB912E656 not in wrapper_w, f"Unexpected mon_fp_mode store overhead in {sym_nm}"
+            first_save = next(i for i, w in enumerate(wrapper_w) if (w & 0xFFC00000) in (0xA9000000, 0xAD000000))
+            if expect_fmov:
+                assert cw[4] == 0x9E660014 and 4 < first_save, f"Expected fmov x20, d0 at word +4 before save in {sym_nm}"
+            else:
+                assert cw[4] == _t3c.enc_ldr_w(22, 18, 416) and (cw[5] & 0xFFF8001F) == 0x37180016 and 5 < first_save, (
+                    f"Expected CR0.TS ldr+tbnz bailout at words +4..+5 before save in {sym_nm}: {hex(cw[4])} {hex(cw[5])}"
+                )
+
+        print("PASS [t3-safety-guards]: KUSER_SHARED_DATA seqlock, pre-increment #PF, XP ole32 conditional stream, Legacy32 0-overhead static x8/x9/v8..v15 rename, CR0.TS=1, and ARM64 self-branch verifier all enforced!")
 
         # ---- 4. Benchmarks: Rosetta 2 vs HVDBT Tier-2 vs HVDBT Tier-3 LLVM -O3 (64-bit + 32-bit WOW64/Legacy32) ----
         if not args.no_bench:

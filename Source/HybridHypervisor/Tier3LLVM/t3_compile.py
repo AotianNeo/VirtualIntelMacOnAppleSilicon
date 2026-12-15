@@ -25,6 +25,7 @@ from pathlib import Path
 LLVM_BIN = Path(os.environ.get("HVDBT_LLVM_BIN", "/opt/homebrew/opt/llvm/bin"))
 OPT_BIN = LLVM_BIN / "opt"
 LLC_BIN = LLVM_BIN / "llc"
+MC_BIN = LLVM_BIN / "llvm-mc"
 OBJDUMP_BIN = LLVM_BIN / "llvm-objdump"
 
 # HVDBT AOT constants (mirroring Sources/CEngine/aot_cache.h & engine_abi.h)
@@ -51,7 +52,13 @@ T3_OFF_PFR = 0x188
 T3_OFF_AFR = 0x190
 T3_OFF_REM = 0x198
 T3_OFF_X19 = 0x1A0
+T3_OFF_FP_MODE = 0x1A8
 T3_OFF_YMM_HI = 0x1C0
+CTX_CR0_OFF = 416
+CTX_FP_TOP_WORD_OFF = 4784
+CTX_MON_FP_MODE_OFF = 4836
+CTX_FP_D_VALID_OFF = 30696
+CTX_FP_D_OFF = 30704
 CTX_AVX_ACTIVE_OFF = 30776
 CTX_YMM_HI_OFF = 30784
 
@@ -153,6 +160,41 @@ def enc_ldr_w(rt: int, rn: int, byte_off: int) -> int:
     assert byte_off % 4 == 0 and 0 <= byte_off < 16384
     imm12 = byte_off // 4
     return 0xB9400000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def enc_str_w(rt: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 4 == 0 and 0 <= byte_off < 16384
+    imm12 = byte_off // 4
+    return 0xB9000000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def enc_uxtb_w(rd: int, rn: int) -> int:
+    return 0x53001C00 | ((rn & 31) << 5) | (rd & 31)
+
+
+def enc_bfc_w_bit1(rd: int) -> int:
+    # BFI Wd, WZR, #1, #1 (clears MON_FP_RES_X87 bit 1 without touching NZCV)
+    return 0x331F03E0 | (rd & 31)
+
+
+def enc_stp_d(dt1: int, dt2: int, rn: int, byte_off: int) -> int:
+    assert byte_off % 8 == 0 and -512 <= byte_off <= 504
+    imm7 = (byte_off // 8) & 0x7F
+    return 0x6D000000 | (imm7 << 15) | ((dt2 & 31) << 10) | ((rn & 31) << 5) | (dt1 & 31)
+
+
+def enc_fmov_x_d(rd: int, dn: int) -> int:
+    return 0x9E660000 | ((dn & 31) << 5) | (rd & 31)
+
+
+def enc_tbz_w(rt: int, bit: int, words: int) -> int:
+    assert 0 <= bit < 32 and -8192 <= words < 8192
+    return 0x36000000 | ((bit & 31) << 19) | ((words & 0x3FFF) << 5) | (rt & 31)
+
+
+def enc_tbnz_w(rt: int, bit: int, words: int) -> int:
+    assert 0 <= bit < 32 and -8192 <= words < 8192
+    return 0x37000000 | ((bit & 31) << 19) | ((words & 0x3FFF) << 5) | (rt & 31)
 
 
 def enc_ldrb(rt: int, rn: int, byte_off: int = 0) -> int:
@@ -383,7 +425,147 @@ def parse_macho_arm64_obj(obj_path: Path) -> tuple[list[int], list[int]]:
     return words, pool_words
 
 
-def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path = OBJDUMP_BIN) -> dict:
+def rename_legacy32_asm(asm_text: str) -> tuple[str, bool]:
+    """Zero-runtime-overhead static register renaming for Legacy32 (MON_FP_RES_X87):
+    - Renames GPR scratch x8/w8 -> x15/w15 (llc reserves x9 and x15, leaf fn has zero bl calls).
+    - Remaps any NEON/FP v8..v15 (q/d/s/h/b/v8..15) to unused registers, prioritizing caller-saved
+      scratch v24..v31 first (0 save/restore cost!), then v16..v23, then unused v0..v7, preserving
+      contiguity for ARM64 multi-register list instructions (`ld2 { v8.4s, v9.4s }`, `{ v8.16b - v11.16b }`).
+    Returns (rewritten_asm, True) on success, or (asm_text, False) to trigger mon_fp_mode fallback.
+    """
+    lines = asm_text.splitlines()
+    parsed: list[tuple[bool, str, str, str]] = []  # (is_insn, code_part, sep, comment)
+    used_vregs: set[int] = set()
+    brace_ranges: list[tuple[int, int]] = []
+
+    vreg_re = re.compile(r"\b([vqdsbh])([0-9]{1,2})(?=\b|\.)")
+    gpr_forbid_re = re.compile(r"\b[xw](?:9|15)\b")
+
+    for line in lines:
+        code_part, sep, comment = line.partition(";")
+        st = code_part.strip()
+        if not st or st.startswith(".") or st.endswith(":"):
+            parsed.append((False, code_part, sep, comment))
+            continue
+        # Handle inline label prefix if any (`LBB0_1: mov ...`)
+        if ":" in st:
+            lbl, _, rest = code_part.partition(":")
+            if not rest.strip() or rest.strip().startswith("."):
+                parsed.append((False, code_part, sep, comment))
+                continue
+        if gpr_forbid_re.search(code_part):
+            return asm_text, False
+        for vm in vreg_re.finditer(code_part):
+            vn = int(vm.group(2))
+            if 0 <= vn <= 31:
+                used_vregs.add(vn)
+        # Detect multi-register NEON lists `{ ... }` so sequential tuples remap contiguously
+        for bm in re.finditer(r"\{([^}]*)\}", code_part):
+            bbody = bm.group(1)
+            bnums = [int(m.group(2)) for m in vreg_re.finditer(bbody) if 0 <= int(m.group(2)) <= 31]
+            if len(bnums) >= 2:
+                lo, hi = min(bnums), max(bnums)
+                # Reject wrap-around lists (`{ v31.16b, v0.16b }`) overlapping 8..15
+                if "-" in bbody and bnums[0] > bnums[-1]:
+                    if any(8 <= x <= 15 for x in range(bnums[0], 32)) or any(8 <= x <= 15 for x in range(0, bnums[-1] + 1)):
+                        return asm_text, False
+                elif hi - lo != len(bnums) - 1 and "-" not in bbody:
+                    # Non-contiguous or wraparound list
+                    if any(8 <= x <= 15 for x in bnums):
+                        return asm_text, False
+                if lo <= 15 and hi >= 8:
+                    brace_ranges.append((lo, hi))
+        parsed.append((True, code_part, sep, comment))
+
+    vmap: dict[int, int] = {}
+    need_remap = {v for v in used_vregs if 8 <= v <= 15}
+    if need_remap:
+        # Merge overlapping intervals covering all registers in need_remap + any spanning brace_ranges
+        intervals: list[list[int]] = [[v, v] for v in sorted(need_remap)]
+        for lo, hi in brace_ranges:
+            intervals.append([lo, hi])
+        intervals.sort()
+        merged: list[list[int]] = []
+        for lo, hi in intervals:
+            if not merged or lo > merged[-1][1] + 1:
+                merged.append([lo, hi])
+            else:
+                # Only merge adjacent intervals if required by a brace_range; singletons need not be contiguous
+                pass
+        # Rebuild exact minimal contiguous components from brace_ranges + remaining singletons
+        parent = {v: v for v in range(32)}
+        active = set(need_remap)
+        for lo, hi in brace_ranges:
+            for r in range(lo, hi + 1):
+                active.add(r)
+                if r > lo:
+                    ra, rb = parent[lo], parent[r]
+                    for k in range(32):
+                        if parent[k] == rb:
+                            parent[k] = ra
+        groups_by_root: dict[int, list[int]] = {}
+        for r in sorted(active):
+            groups_by_root.setdefault(parent[r], []).append(r)
+        groups: list[tuple[int, int]] = []
+        for regs in groups_by_root.values():
+            lo, hi = min(regs), max(regs)
+            if regs != list(range(lo, hi + 1)):
+                return asm_text, False
+            groups.append((lo, hi))
+        # Allocate longest contiguous groups first
+        groups.sort(key=lambda g: -(g[1] - g[0] + 1))
+
+        avail = set(range(32)) - set(range(8, 16)) - (used_vregs - active)
+        # Candidate start order: v24..v31 first (0 save/restore!), then v16..v23, then v0..v7
+        cand_windows = [range(24, 32), range(16, 32), range(0, 8)]
+        for lo, hi in groups:
+            width = hi - lo + 1
+            placed = None
+            for win in cand_windows:
+                wlist = list(win)
+                for idx in range(len(wlist) - width + 1):
+                    span = wlist[idx : idx + width]
+                    if span[-1] - span[0] == width - 1 and all(r in avail for r in span):
+                        placed = span
+                        break
+                if placed is not None:
+                    break
+            if placed is None:
+                return asm_text, False
+            for src_r, dst_r in zip(range(lo, hi + 1), placed):
+                vmap[src_r] = dst_r
+                avail.remove(dst_r)
+
+    token_re = re.compile(r"\b([xw])8\b|\b([vqdsbh])([0-9]{1,2})(?=\b|\.)")
+
+    def repl_tok(m: re.Match) -> str:
+        if m.group(1) is not None:
+            return f"{m.group(1)}15"
+        pfx = m.group(2)
+        vn = int(m.group(3))
+        return f"{pfx}{vmap.get(vn, vn)}"
+
+    out_lines: list[str] = []
+    for is_insn, code_part, sep, comment in parsed:
+        if not is_insn:
+            out_lines.append(code_part + sep + comment)
+            continue
+        if ":" in code_part and not code_part.lstrip().startswith(":"):
+            # Preserve any leading label token untouched before `:`
+            first_ws = code_part.strip().split(None, 1)[0]
+            if first_ws.endswith(":"):
+                lbl_part, colon, rest_part = code_part.partition(":")
+                new_code = lbl_part + colon + token_re.sub(repl_tok, rest_part)
+                out_lines.append(new_code + sep + comment)
+                continue
+        new_code = token_re.sub(repl_tok, code_part)
+        out_lines.append(new_code + sep + comment)
+
+    return "\n".join(out_lines) + "\n", True
+
+
+def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path = OBJDUMP_BIN,
+                    legacy32_x87_clean: bool = False) -> dict:
     """Use llvm-objdump to audit every instruction in <loop>.o and collect exact clobbered reg masks."""
     res = subprocess.run(
         [str(objdump_bin), "-d", "--no-show-raw-insn", str(obj_path)],
@@ -396,6 +578,8 @@ def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path 
     insn_cnt = 0
     forbidden_mnems = {"svc", "hvc", "smc", "brk", "hlt", "mrs", "msr", "bl", "blr", "br"}
     reserved_gprs = {18, 26, 27, 28}
+    if legacy32_x87_clean:
+        reserved_gprs |= {8, 9}
 
     for line in res.stdout.splitlines():
         m = re.match(r"^\s*[0-9a-f]+:\s+([a-z0-9_.]+)\s*(.*)$", line.strip())
@@ -425,6 +609,8 @@ def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path 
         for vm in re.finditer(r"\b[vqdsbh]([0-9]{1,2})\b", ops):
             v = int(vm.group(1))
             if v <= 31:
+                if legacy32_x87_clean and 8 <= v <= 15:
+                    raise RuntimeError(f"Legacy32 static x87 rename left forbidden v{v} (d8..d15) in LLVM output: {line}")
                 vreg_mask |= (1 << v)
 
     # Also treat x0 as always clobbered (carries &T3State in and exit_id out)
@@ -440,7 +626,7 @@ def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path 
 
 
 def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int], audit: dict,
-                          disable_chunking: bool = False) -> dict:
+                          disable_chunking: bool = False, legacy32_x87_clean: bool = False) -> dict:
     """Assemble the complete position-independent HVDBT Tier-3 block:
     [Preheader/Page-Chunk Wrapper] + [SVC_DIRECT Exit Stubs] + [Bailout Stub] + [LLVM -O3 Body + LitPool]
     """
@@ -468,6 +654,12 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     def patch_b_cond(site: int, cond: int, target: int) -> None:
         code[site] = enc_b_cond(cond, target - site)
 
+    def patch_tbz_w(site: int, rt: int, bit: int, target: int) -> None:
+        code[site] = enc_tbz_w(rt, bit, target - site)
+
+    def patch_tbnz_w(site: int, rt: int, bit: int, target: int) -> None:
+        code[site] = enc_tbnz_w(rt, bit, target - site)
+
     gpr_read = meta["gpr_read_mask"]
     gpr_write = meta["gpr_write_mask"]
     xmm_read = meta["xmm_read_mask"]
@@ -480,29 +672,42 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     legacy32 = bool(meta.get("legacy32", False))
     is_32 = compat or legacy32
     has_internal_jmp = bool(meta.get("has_internal_jmp", False))
+    single_bb = bool(meta.get("single_bb", not has_internal_jmp))
+    has_inner_backedge = bool(meta.get("has_inner_backedge", False))
     has_mem_ops = bool(meta.get("has_mem_ops", False))
     exits: list[int] = [(x & 0xFFFFFFFF) if is_32 else x for x in meta["exits"]]
-    chunk_ok = meta.get("chunk_ok", False) and (not disable_chunking) and (not has_internal_jmp)
+    chunk_ok = meta.get("chunk_ok", False) and (not disable_chunking) and single_bb and (not has_internal_jmp)
     fixed_probes = meta.get("fixed_probes", [])
-    # Enforce stack-only fixed_mem_ok defense-in-depth (only ESP/RSP=4 or EBP/RBP=5)
+    # Enforce forward-only stack-only fixed_mem_ok defense-in-depth (only ESP/RSP=4 or EBP/RBP=5, zero inner backedges)
     fixed_mem_ok = (
         bool(meta.get("fixed_mem_ok", False))
+        and (not has_inner_backedge)
         and len(fixed_probes) > 0
         and all(int(fp.get("base_reg", -1)) in (4, 5) for fp in fixed_probes)
     )
     if has_mem_ops and not chunk_ok and not fixed_mem_ok and not disable_chunking:
         raise RuntimeError(
             f"Refusing #PF/spinlock-unsafe Tier-3 loop at 0x{meta.get('head_rip', 0):x}: "
-            "has_mem_ops=True without proven page-safe chunk_ok or counted stack fixed_mem_ok"
+            "has_mem_ops=True without proven single-BB page-safe chunk_ok or counted stack fixed_mem_ok"
         )
     streams = meta.get("streams", [])
     counter_reg = meta.get("counter_reg", 1)
 
-    # Minimal exact guest register save/restore sets
+    # Minimal exact guest register save/restore sets.
+    # In Legacy32 (MON_FP_RES_X87), EL0 pins live x87 state in w8/w9 and d8..d15:
+    # - Fast path (`legacy32_x87_clean=True`): static .s renaming eliminated all x8/x9/v8..v15 from fn_words,
+    #   giving 0 runtime instructions, 0 w8/w9 save/restore, and keeping x87 hot-resident across loops & IRQs!
+    # - Fallback (`need_x87_mode_sync=True`, e.g. all 32 vector regs full): save/restore x8/x9 and temporarily
+    #   flush/clear MON_FP_RES_X87 across fn_words.
+    need_x87_mode_sync = bool(legacy32 and not legacy32_x87_clean)
     save_gprs = (gpr_read | gpr_write | clob_gpr) & 0xFFFF
+    if need_x87_mode_sync:
+        save_gprs |= (1 << 8) | (1 << 9)
     save_xmms = (xmm_read | xmm_write | clob_vreg) & 0xFFFF
     save_ymm_hi = (clob_vreg >> 16) & 0xFF  # v16..v23
     save_x19 = bool(clob_gpr & (1 << 19))
+    guest_uses_fp_simd = bool((xmm_read | xmm_write) != 0 or uses_vex)
+    llvm_uses_fp_simd = bool(clob_vreg != 0 or save_xmms != 0 or save_ymm_hi != 0)
 
     def emit_x16_t3state() -> None:
         emit(enc_add_imm(16, 18, 8, shift12=True))  # x16 = x18 + 0x8000
@@ -528,6 +733,22 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         for p in range(0, 8, 2):
             if save_ymm_hi & (3 << p):
                 emit(enc_stp_q(16 + p, 17 + p, 16, T3_OFF_YMM_HI + p * 16))
+        if need_x87_mode_sync:
+            # Flush live x87 w8/w9 (+ d8..d15 if touched) to EngineCtx and clear MON_FP_RES_X87
+            emit(enc_ldr_w(22, 18, CTX_MON_FP_MODE_OFF))
+            emit(enc_str_w(22, 16, T3_OFF_FP_MODE))
+            skip_x87 = emit(0)
+            emit(enc_str_w(8, 18, CTX_FP_TOP_WORD_OFF))
+            emit(enc_uxtb_w(20, 9))
+            emit(enc_str_x(20, 18, CTX_FP_D_VALID_OFF))
+            if save_xmms & 0xFF00:
+                emit(enc_add_imm(20, 18, 7, shift12=True))
+                emit(enc_add_imm(20, 20, CTX_FP_D_OFF - 0x7000))
+                for p in range(0, 8, 2):
+                    emit(enc_stp_d(8 + p, 9 + p, 20, p * 8))
+            emit(enc_bfc_w_bit1(22))
+            emit(enc_str_w(22, 18, CTX_MON_FP_MODE_OFF))
+            patch_tbz_w(skip_x87, 22, 1, len(code))
 
     def emit_restore_guest() -> None:
         # Restore clobbered YMM highs (q16..q23)
@@ -546,6 +767,15 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         for p in range(0, 16, 2):
             if save_gprs & (3 << p):
                 emit(enc_ldp_x(p, p + 1, 16, p * 8))
+        # Guarantee zero upper 32 bits on modified 32-bit architectural GPRs (x0..x7)
+        if is_32:
+            for r in range(8):
+                if gpr_write & (1 << r):
+                    emit(enc_mov_w(r, r))
+        if need_x87_mode_sync:
+            # Re-enable MON_FP_RES_X87 AFTER x8, x9, and d8..d15 hold restored guest x87 state
+            emit(enc_ldr_w(22, 16, T3_OFF_FP_MODE))
+            emit(enc_str_w(22, 18, CTX_MON_FP_MODE_OFF))
         # Restore NZCV
         emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
         emit(enc_msr_nzcv(22))
@@ -558,6 +788,17 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     emit(enc_str_x(22, 16, T3_OFF_NZCV))
 
     bail_fixups: list[tuple[str, int, int]] = []  # (kind, site, reg)
+
+    # CR0.TS=1 (EC=0x07 #NM) safety BEFORE touching any guest register or q0..q15:
+    # - Real guest SSE/AVX loops MUST trap #NM cleanly at head_rip (word +4, NZCV & x0..x15 pristine).
+    # - Pure-integer loops auto-vectorized by LLVM into NEON MUST NEVER raise spurious #NM (which
+    #   bugchecks Windows XP _KiTrap07 with STOP 0x12 in CPL=0); bail out to Tier-1 if CR0.TS == 1!
+    if guest_uses_fp_simd:
+        emit(enc_fmov_x_d(20, 0))
+    elif llvm_uses_fp_simd:
+        emit(enc_ldr_w(22, 18, CTX_CR0_OFF))
+        s_ts = emit(0)
+        bail_fixups.append(("tbnz_w3", s_ts, 22))
 
     if chunk_ok:
         # Guard: if counter == 0 (2^64 or 2^32 wraps in dec;jnz), bail out immediately to Tier-1
@@ -722,6 +963,10 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
                 patch_cbz_x(site, reg, bail_stub)
             elif kind == "cbz_w":
                 patch_cbz_w(site, reg, bail_stub)
+            elif kind == "tbnz_w3":
+                patch_tbnz_w(site, reg, 3, bail_stub)
+            else:
+                raise RuntimeError(f"Unknown bail_fixup kind: {kind}")
         emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
         emit(enc_msr_nzcv(22))
         bail_b = emit(enc_b(0))
@@ -760,6 +1005,7 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
             "chunked": chunk_ok,
             "compat": compat or legacy32,
             "legacy32": legacy32,
+            "legacy32_x87_static_clean": bool(legacy32 and legacy32_x87_clean),
             "neon_ops": audit["neon_ops"],
             "save_gprs_mask": save_gprs,
             "save_xmms_mask": save_xmms,
@@ -788,10 +1034,14 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
     bin_dir = Path(llvm_bin) if llvm_bin else LLVM_BIN
     opt_bin = bin_dir / "opt"
     llc_bin = bin_dir / "llc"
+    mc_bin = bin_dir / "llvm-mc"
     objdump_bin = bin_dir / "llvm-objdump"
 
     meta = json.loads(meta_path.read_text())
+    is_legacy32 = bool(meta.get("legacy32", False))
     opt_ll = ll_path.with_suffix(".opt.ll")
+    asm_s = ll_path.with_suffix(".s")
+    ren_s = ll_path.with_suffix(".renamed.s")
     obj_o = ll_path.with_suffix(".o")
 
     # 1. Run LLVM 23 opt -O3
@@ -800,19 +1050,59 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
         check=True,
     )
 
-    # 2. Run LLVM 23 llc -> ARM64 Mach-O object
-    llc_cmd = [
-        str(llc_bin),
-        "-mtriple=arm64-apple-macosx",
-        f"-mcpu={mcpu}",
-        "-mattr=+reserve-x18,+reserve-x26,+reserve-x27,+reserve-x28",
-        "-fp-contract=off",
-        "-aarch64-enable-promote-const=false",
-        "-filetype=obj",
-        str(opt_ll),
-        "-o", str(obj_o),
-    ]
-    subprocess.run(llc_cmd, check=True)
+    # 2. Run LLVM 23 llc -> ARM64 Mach-O object (with zero-overhead static x8/x9/v8..v15 renaming in Legacy32!)
+    base_mattr = "+reserve-x18,+reserve-x26,+reserve-x27,+reserve-x28"
+    # Unanchored multi-BB OP_JMP pure-integer diamond loops (including stack fixed_mem_ok like lzma_mix_32)
+    # attach as T3BIN_FLAG_AS_T1 without a t1_patch+1 bailout target: keep scalar GPRs (-neon)
+    # so CR0.TS=1 never traps EC=0x07 and T3BIN_FLAG_AS_T1 stays enabled!
+    no_neon_attr = ""
+    if (
+        bool(meta.get("has_internal_jmp", False))
+        and not (meta.get("xmm_read_mask", 0) or meta.get("xmm_write_mask", 0) or meta.get("uses_vex", False))
+    ):
+        no_neon_attr = ",-neon"
+
+    legacy32_x87_clean = False
+    if is_legacy32:
+        mattr_ren = base_mattr + ",+reserve-x9,+reserve-x15" + no_neon_attr
+        subprocess.run([
+            str(llc_bin),
+            "-mtriple=arm64-apple-macosx",
+            f"-mcpu={mcpu}",
+            f"-mattr={mattr_ren}",
+            "-fp-contract=off",
+            "-aarch64-enable-promote-const=false",
+            "-filetype=asm",
+            str(opt_ll),
+            "-o", str(asm_s),
+        ], check=True)
+        rewritten, ok = rename_legacy32_asm(asm_s.read_text())
+        if ok:
+            ren_s.write_text(rewritten)
+            mc_res = subprocess.run([
+                str(mc_bin),
+                "-triple=arm64-apple-macosx",
+                f"-mcpu={mcpu}",
+                "-filetype=obj",
+                str(ren_s),
+                "-o", str(obj_o),
+            ], capture_output=True, text=True)
+            if mc_res.returncode == 0:
+                legacy32_x87_clean = True
+
+    if not legacy32_x87_clean:
+        mattr_obj = base_mattr + (",+reserve-x9" if is_legacy32 else "") + no_neon_attr
+        subprocess.run([
+            str(llc_bin),
+            "-mtriple=arm64-apple-macosx",
+            f"-mcpu={mcpu}",
+            f"-mattr={mattr_obj}",
+            "-fp-contract=off",
+            "-aarch64-enable-promote-const=false",
+            "-filetype=obj",
+            str(opt_ll),
+            "-o", str(obj_o),
+        ], check=True)
 
     # 3. Extract raw ARM64 code + resolve any local constant pool
     fn_words, pool_words = parse_macho_arm64_obj(obj_o)
@@ -821,10 +1111,19 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
     verify_no_self_branches(fn_words, int(meta.get("head_rip", 0)))
 
     # 4. Audit EVERY instruction with llvm-objdump (exact clobbered regs + zero forbidden insns)
-    audit = analyze_objdump(obj_o, had_rewritten_adrp=(len(pool_words) > 0), objdump_bin=objdump_bin)
+    audit = analyze_objdump(
+        obj_o,
+        had_rewritten_adrp=(len(pool_words) > 0),
+        objdump_bin=objdump_bin,
+        legacy32_x87_clean=legacy32_x87_clean,
+    )
 
     # 5. Assemble HVDBT EL0 wrapper + exit stubs + bailout + embedded LLVM body
-    t3bin = emit_wrapper_and_link(meta, fn_words, pool_words, audit, disable_chunking=disable_chunking)
+    t3bin = emit_wrapper_and_link(
+        meta, fn_words, pool_words, audit,
+        disable_chunking=disable_chunking,
+        legacy32_x87_clean=legacy32_x87_clean,
+    )
     out_json.write_text(json.dumps(t3bin, indent=2))
 
     # Also write compact binary .t3bin for t3_aot_inject
@@ -870,6 +1169,8 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
 
     if not keep_temps:
         opt_ll.unlink(missing_ok=True)
+        asm_s.unlink(missing_ok=True)
+        ren_s.unlink(missing_ok=True)
         obj_o.unlink(missing_ok=True)
     return t3bin
 

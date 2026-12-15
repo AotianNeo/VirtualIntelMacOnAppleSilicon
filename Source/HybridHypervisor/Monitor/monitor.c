@@ -5220,6 +5220,8 @@ static void handle_data_abort(bool lower) {
         u64 cur_end = cur_b ? (cur_start + (u64)cur_b->arm_words * 4ULL) : 0ULL;
         if (!me->wrap_single_arm || !cur_b || c->elr < cur_start || c->elr >= cur_end || cur_start != me->wrap_single_arm) {
             t2_sync_on_trap();
+            for (int i = 0; i < 8; i++)
+                c->x[i] = (u32)c->x[i];
             event_delivered = false;
             code_cache_reset = false;
             u64 single_arm = translate_here(here, 0, 0, true);

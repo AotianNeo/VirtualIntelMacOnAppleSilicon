@@ -618,6 +618,8 @@ typedef struct {
     bool uses_vex;
     bool has_mem_ops;
     bool has_internal_jmp;
+    bool single_bb;
+    bool has_inner_backedge;
     bool flags_live_in;
     bool flags_modified;
     bool compat;
@@ -1186,8 +1188,19 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
     uint16_t all_xmm = lr->xmm_read_mask | lr->xmm_write_mask;
     uint16_t s64_ok = all_xmm, s32_ok = all_xmm, zero_hi = 0;
     bool single_bb = true;
-    for (int i = 1; i < lr->count; i++)
-        if (lr->is_bb_head[i]) single_bb = false;
+    bool has_inner_backedge = false;
+    for (int i = 0; i < lr->count; i++) {
+        if (i >= 1 && lr->is_bb_head[i])
+            single_bb = false;
+        if (i < lr->count - 1 &&
+            (lr->list[i].op == OP_JMP || lr->list[i].op == OP_JCC || lr->list[i].op == OP_JRCXZ)) {
+            single_bb = false;
+            if (lr->tgt_idx[i] >= 0 && lr->tgt_idx[i] <= i)
+                has_inner_backedge = true;
+        }
+    }
+    lr->single_bb = single_bb;
+    lr->has_inner_backedge = has_inner_backedge;
     for (int i = 0; i < lr->count; i++) {
         const Insn *in = &lr->list[i];
         uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
@@ -1279,9 +1292,11 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
     lr->flags_live_in = (lr->live_flags_before[0] != 0);
 
     // ---- Analyze Counted Linear-Stride Memory Loop for 100% #PF-Safe Page Chunking ----
-    // Recognizes single-block or branchless loops with a counted latch (`dec r; jnz head` or
+    // Recognizes single-basic-block loops with a counted latch (`dec r; jnz head` or
     // `add r, -1; jnz head` or `add idx, step; cmp idx, lim; jb/jne head`) and linear ptr_iv streams.
-    if (lr->has_mem_ops && lr->count >= 2 && !lr->has_internal_jmp) {
+    // Loops with internal conditional branches (!lr->single_bb, e.g. XP ole32.dll 0x7ec1272d
+    // `cmp [ecx], 0; je skip; add ax, [edx]`) MUST NOT unconditionally pre-probe guarded streams!
+    if (lr->has_mem_ops && lr->count >= 2 && lr->single_bb && !lr->has_internal_jmp) {
         const Insn *latch = &lr->list[lr->count - 1];
         const Insn *prev  = &lr->list[lr->count - 2];
         // Ensure no internal side-exits (only exit is fall-through of latch) so chunking preserves exact exits
@@ -1405,7 +1420,7 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
                         all_linear = false;
                 }
                 if (all_linear && lr->stream_cnt > 0 && ckind == 1 &&
-                    !lr->has_internal_jmp && lr->exit_cnt == 1) {
+                    lr->single_bb && !lr->has_internal_jmp && lr->exit_cnt == 1) {
                     lr->chunk_ok = true;
                     lr->counter_reg = creg;
                     lr->counter_kind = ckind;
@@ -1433,7 +1448,7 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
     //      can NEVER hoist a memory load into an infinite `b #0` loop!
     lr->fixed_mem_ok = false;
     lr->fixed_probe_cnt = 0;
-    if (lr->has_mem_ops && !lr->chunk_ok && lr->count >= 2) {
+    if (lr->has_mem_ops && !lr->chunk_ok && lr->count >= 2 && !lr->has_inner_backedge) {
         const Insn *latch = &lr->list[lr->count - 1];
         const Insn *prev  = &lr->list[lr->count - 2];
         bool single_exit = (lr->exit_cnt == 1 && lr->fall_exit_id[lr->count - 1] == 0);
@@ -3592,6 +3607,8 @@ static bool write_meta_json(const LoopRegion *lr, const char *meta_path) {
     fprintf(f, "  \"uses_vex\": %s,\n", lr->uses_vex ? "true" : "false");
     fprintf(f, "  \"has_mem_ops\": %s,\n", lr->has_mem_ops ? "true" : "false");
     fprintf(f, "  \"has_internal_jmp\": %s,\n", lr->has_internal_jmp ? "true" : "false");
+    fprintf(f, "  \"single_bb\": %s,\n", lr->single_bb ? "true" : "false");
+    fprintf(f, "  \"has_inner_backedge\": %s,\n", lr->has_inner_backedge ? "true" : "false");
     fprintf(f, "  \"flags_live_in\": %s,\n", lr->flags_live_in ? "true" : "false");
     fprintf(f, "  \"flags_modified\": %s,\n", lr->flags_modified ? "true" : "false");
     fprintf(f, "  \"compat\": %s,\n", lr->compat ? "true" : "false");
