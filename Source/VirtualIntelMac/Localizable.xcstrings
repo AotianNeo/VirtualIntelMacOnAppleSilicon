@@ -22318,6 +22318,60 @@
         }
       }
     },
+    "vimmachine.conflicting-aliases": {
+      "comment": "VIMMachineValidation.h: %@ and %@ must have the same value.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ and %@ must have the same value."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@和%@的值必须相同。"
+          }
+        }
+      }
+    },
+    "vimmachine.conflicting-ports": {
+      "comment": "VIMMachineValidation.h: Remote Login and File Sharing must use different ports.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote Login and File Sharing must use different ports."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "远程登录和文件共享必须使用不同的端口。"
+          }
+        }
+      }
+    },
+    "vimmachine.invalid-setting": {
+      "comment": "VIMMachineValidation.h: Invalid value for %@.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invalid value for %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@的值无效。"
+          }
+        }
+      }
+    },
     "vimmachine.local-connection-ports-could-not-be-reserved-for-this": {
       "extractionState": "manual",
       "localizations": {
@@ -22348,6 +22402,42 @@
           "stringUnit": {
             "state": "translated",
             "value": "找不到完整且准备好的Mac。请尝试重新准备。"
+          }
+        }
+      }
+    },
+    "vimmachine.sharing-port-required": {
+      "comment": "VIMMachineValidation.h: File Sharing requires a port.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File Sharing requires a port."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件共享需要指定端口。"
+          }
+        }
+      }
+    },
+    "vimmachine.ssh-port-required": {
+      "comment": "VIMMachineValidation.h: Remote Login requires an SSH port.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote Login requires an SSH port."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "远程登录需要指定SSH端口。"
           }
         }
       }

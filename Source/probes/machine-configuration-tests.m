@@ -19,6 +19,8 @@ static NSURL *Fixture(NSURL *root,NSString *name) {
       @"Disk":@"Disks/System.qcow2",@"NVRAM":@"Firmware/NVRAM.fd",@"Firmware":@"Firmware/CODE.fd",@"BootMedia":@"Firmware/EFI.img",@"FirmwareSource":@"application"}
         writeToURL:[URL URLByAppendingPathComponent:@"Machine.plist"] atomically:YES];return URL;
 }
+#import "machine-validation-tests.h"
+
 static void CheckModernSetupProfiles(NSURL *root) {
     for(NSString *guest in @[@"mojave",@"catalina",@"bigsur"]){
         NSCAssert([VIMAutomaticSetup supportsGuest:guest],@"Modern creation controls are supported");
@@ -297,6 +299,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
         else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMKeepInstallers"];
         return 0;
     }
+    TestMachineValidation();
     CheckUpdateRepairs(root);
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);

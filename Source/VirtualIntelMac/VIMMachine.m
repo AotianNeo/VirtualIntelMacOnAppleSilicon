@@ -85,80 +85,8 @@ static NSURL *NewPackageURL(NSURL *library, NSString *name) {
         if(![NSFileManager.defaultManager fileExistsAtPath:url.path])return url;
     }
 }
-static BOOL SettingsValid(NSDictionary *c) {
-    if(c[@"CPUBackend"]&&![@[@"hybrid",@"tcg"] containsObject:c[@"CPUBackend"]])return NO;
-    if(c[@"X87Mode"]&&![@[@"accurate",@"balanced",@"fast"] containsObject:c[@"X87Mode"]])return NO;
-    if(c[@"MouseRegionAccommodation"]&&![@[@"automatic",@"on",@"off"] containsObject:c[@"MouseRegionAccommodation"]])return NO;
-    if(c[@"InputReleaseShortcut"]&&![@[@"command-option",@"control-option"] containsObject:c[@"InputReleaseShortcut"]])return NO;
-    if(c[@"NetworkMode"]&&![@[@"shared",@"host",@"bridged"] containsObject:c[@"NetworkMode"]])return NO;
-    if(c[@"BridgeInterface"]&&(![c[@"BridgeInterface"] isKindOfClass:NSString.class]||[c[@"BridgeInterface"] length]>64))return NO;
-    for(NSString *key in @[@"CPUCount",@"MemoryMiB",@"SSHPort",@"FileSharingPort"])
-        if(c[key] && (![c[key] isKindOfClass:NSNumber.class] || [c[key] doubleValue] != [c[key] integerValue]))return NO;
-    NSInteger cpu=[c[@"CPUCount"] integerValue], memory=[c[@"MemoryMiB"] integerValue];
-    NSInteger minMemory=VIMIsXPWindowsGuest(c[@"Guest"])?512:1024;
-    if(cpu<1||cpu>64||memory<minMemory||memory>1048576)return NO;
-    for(NSString *key in @[@"SSHEnabled",@"FileSharingEnabled",@"AudioEnabled",@"RetinaEnabled",@"NetworkConnected",@"ClipboardEnabled",@"PassthroughOpenGLEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DiskExternal",@"Win11AutoUnattend",@"PassPowerStatus",@"AutoTier3AOTOnIdleAC",@"autoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled",@"tier3HotProcessPromptsEnabled"])
-        if(c[key] && (![c[key] isKindOfClass:NSNumber.class] || ([c[key] doubleValue]!=0 && [c[key] doubleValue]!=1)))return NO;
-    for(NSString *key in @[@"SSHPort",@"FileSharingPort"])
-        if(c[key] && ([c[key] integerValue]<1024||[c[key] integerValue]>65535))return NO;
-    if([c[@"SSHEnabled"] boolValue] && !c[@"SSHPort"])return NO;
-    if([c[@"FileSharingEnabled"] boolValue] && !c[@"FileSharingPort"])return NO;
-    if([c[@"SSHEnabled"] boolValue] && [c[@"FileSharingEnabled"] boolValue] &&
-        [c[@"SSHPort"] isEqual:c[@"FileSharingPort"]])return NO;
-    if(c[@"Description"]&&(![c[@"Description"] isKindOfClass:NSString.class]||[c[@"Description"] length]>4096))return NO;
-    if(c[@"OpticalMedia"]&&(![c[@"OpticalMedia"] isKindOfClass:NSString.class]||([c[@"OpticalMedia"] length]&&![c[@"OpticalMedia"] isAbsolutePath])))return NO;
-    if(c[@"AdditionalMedia"]) {
-        if(![c[@"AdditionalMedia"] isKindOfClass:NSArray.class]||[c[@"AdditionalMedia"] count]>=VIMImageSlotCount)return NO;
-        for(id path in c[@"AdditionalMedia"])
-            if(![path isKindOfClass:NSString.class]||([path length]&&![path isAbsolutePath]))return NO;
-    }
-    if(c[@"SharedFolders"]) {
-        if(![c[@"SharedFolders"] isKindOfClass:NSArray.class])return NO;
-        for(id item in c[@"SharedFolders"]) {
-            if(![item isKindOfClass:NSDictionary.class])return NO;
-            NSString *sfName=item[@"Name"],*sfPath=item[@"Path"];
-            if(![sfName isKindOfClass:NSString.class]||!sfName.length||sfName.length>255||
-               [sfName isEqual:@"."]||[sfName isEqual:@".."]||
-               [sfName rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:\0"]].location!=NSNotFound)return NO;
-            if(![sfPath isKindOfClass:NSString.class]||!sfPath.isAbsolutePath)return NO;
-            if(item[@"ReadOnly"]&&(![item[@"ReadOnly"] isKindOfClass:NSNumber.class]||
-               ([item[@"ReadOnly"] doubleValue]!=0&&[item[@"ReadOnly"] doubleValue]!=1)))return NO;
-        }
-    }
-    if(c[@"PriorityExecutables"]) {
-        if(![c[@"PriorityExecutables"] isKindOfClass:NSArray.class]||[c[@"PriorityExecutables"] count]>128)return NO;
-        NSCharacterSet *badChars=[NSCharacterSet characterSetWithCharactersInString:@"/\\,;\n\r\t\0"];
-        for(id item in c[@"PriorityExecutables"]) {
-            if(![item isKindOfClass:NSDictionary.class])return NO;
-            NSString *exeName=item[@"Name"];
-            if(![exeName isKindOfClass:NSString.class]||!exeName.length||exeName.length>128||
-               [exeName rangeOfCharacterFromSet:badChars].location!=NSNotFound)return NO;
-            if(item[@"Enabled"]&&(![item[@"Enabled"] isKindOfClass:NSNumber.class]||
-               ([item[@"Enabled"] doubleValue]!=0&&[item[@"Enabled"] doubleValue]!=1)))return NO;
-            if(item[@"Level"]&&(![item[@"Level"] isKindOfClass:NSString.class]||
-               ![@[@"max",@"high",@"tier3"] containsObject:item[@"Level"]]))return NO;
-        }
-    }
-    if(c[@"MACAddress"]&&(![c[@"MACAddress"] isKindOfClass:NSString.class]||([c[@"MACAddress"] length]&&!VIMNetworkMACAddressIsValid(c[@"MACAddress"]))))return NO;
-    if(c[@"DisplayMode"]&&![@[@"retina",@"scaled",@"space"] containsObject:c[@"DisplayMode"]])return NO;
-    if(c[@"DisplayScalingFilter"]&&![@[@"linear",@"nearest"] containsObject:c[@"DisplayScalingFilter"]])return NO;
-    if(c[@"DisplayRefreshRate"]&&![@[@"auto",@"60",@"75",@"90",@"120",@"144"] containsObject:c[@"DisplayRefreshRate"]])return NO;
-    if(c[@"DiskFormat"]&&![@[@"raw",@"qcow2"] containsObject:c[@"DiskFormat"]])return NO;
-    if(c[@"DiskBus"]&&![@[@"virtio",@"virtio-blk",@"ahci",@"ide"] containsObject:c[@"DiskBus"]])return NO;
-    if(c[@"NetworkAdapter"]&&![@[@"e1000",@"e1000e",@"virtio-net-pci",@"rtl8139"] containsObject:c[@"NetworkAdapter"]])return NO;
-    if(c[@"WindowsGPU"]&&![@[@"vmware-svga",@"svga",@"qxl",@"vga"] containsObject:c[@"WindowsGPU"]])return NO;
-    if(c[@"FirmwareSource"]&&![@[@"application",@"package",@"seabios",@"ovmf",@"uefi"] containsObject:c[@"FirmwareSource"]])return NO;
-    if(c[@"UEFIFirmware"]&&(![c[@"UEFIFirmware"] isKindOfClass:NSString.class]||([c[@"UEFIFirmware"] length]&&[c[@"UEFIFirmware"] length]>1024)))return NO;
-    for(NSString *key in @[@"AudioOutputDevice",@"AudioInputDevice"])
-        if(c[key]&&(![c[key] isKindOfClass:NSString.class]||[c[key] length]>1024))return NO;
-    return YES;
-}
-static NSSet *BaseEditableSettingKeys(void) {
-    static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled"]];});return keys;
-}
-static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus",@"Win11AutoUnattend",@"PassPowerStatus",@"PriorityExecutables",@"AutoTier3AOTOnIdleAC",@"autoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled",@"tier3HotProcessPromptsEnabled"]];return keys;
-}
+#import "VIMMachineValidation.h"
+
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
     int fd=open(lock.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);struct stat info;
@@ -354,9 +282,7 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     if (![c isKindOfClass:NSDictionary.class] || ![c[@"FormatVersion"] isEqual:@1] ||
         !NameValid(URL.lastPathComponent.stringByDeletingPathExtension) ||
         (c[@"Name"]&&!NameValid(c[@"Name"])) ||
-        !Supported(c[@"Guest"]) || ![c[@"CPUCount"] isKindOfClass:NSNumber.class] ||
-        [c[@"CPUCount"] integerValue] < 1 || [c[@"CPUCount"] integerValue] > 64 ||
-        ![c[@"MemoryMiB"] isKindOfClass:NSNumber.class] || [c[@"MemoryMiB"] integerValue] < (VIMIsXPWindowsGuest(c[@"Guest"]) ? 512 : 1024) ||
+        !Supported(c[@"Guest"]) ||
         ![c[@"Identifier"] isKindOfClass:NSString.class] ||
         ![[NSUUID alloc] initWithUUIDString:c[@"Identifier"]]) {
         Fail(error, VIMLocalized(@"ui.this-mac-s-configuration-is-invalid-or-not-supported-by-this-version", @"This Mac’s configuration is invalid or not supported by this version.")); return nil;
@@ -702,37 +628,19 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     } @finally {close(fd);}
 }
 - (BOOL)saveSettings:(NSDictionary *)settings error:(NSError **)error {
-    if(settings[@"PassthroughOpenGLEnabled"]&&![self.guest isEqual:@"mojave"])
-        return Fail(error,VIMLocalized(@"vimmachine.the-opengl-renderer-selection-is-available-for-mojave-only", @"The OpenGL renderer selection is available for Mojave only."));
-    id passPower=settings[@"PassPowerStatus"];
-    if([passPower isKindOfClass:NSNumber.class]&&[passPower doubleValue]==1&&
-       !VIMGuestSupportsBatteryPassthrough(self.guest))
-        return Fail(error,VIMLocalized(@"vimmachine.battery-passthrough-is-not-supported-for-this-guest", @"Battery status passthrough is only available for Windows virtual machines."));
-    if(settings[@"autoTier3AOTOnIdleAC"]||settings[@"tier3HotProcessPromptsEnabled"]) {
-        NSMutableDictionary *normalized=[settings mutableCopy];
-        if(normalized[@"autoTier3AOTOnIdleAC"]) {
-            if(!normalized[@"AutoTier3AOTOnIdleAC"])normalized[@"AutoTier3AOTOnIdleAC"]=normalized[@"autoTier3AOTOnIdleAC"];
-            [normalized removeObjectForKey:@"autoTier3AOTOnIdleAC"];
-        }
-        if(normalized[@"tier3HotProcessPromptsEnabled"]) {
-            if(!normalized[@"Tier3HotProcessPromptsEnabled"])normalized[@"Tier3HotProcessPromptsEnabled"]=normalized[@"tier3HotProcessPromptsEnabled"];
-            [normalized removeObjectForKey:@"tier3HotProcessPromptsEnabled"];
-        }
-        settings=normalized;
-    }
-    NSSet *allowed=EditableSettingKeys();
-    for(NSString *key in settings)if(![allowed containsObject:key])return Fail(error,VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting."));
     // Stage edits independently of the live launch snapshot. Never rewrite the
     // active configuration or move a live package. Session locking decides when
     // publication is safe, including when another app process owns the VM.
     int edit=ConfigurationLock(self.URL,error);if(edit<0)return NO;
     @try {
-    NSMutableDictionary *candidate=[self.editableConfiguration mutableCopy];[candidate addEntriesFromDictionary:settings];
-    if(!SettingsValid(candidate))return Fail(error,VIMLocalized(@"ui.use-1-64-processors-1-1024-gb-of-memory-and-distinct-ports", @"Use 1–64 processors, 1–1024 GB of memory and distinct ports from 1024–65535."));
-    NSURL *pendingURL=[self.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
-    NSMutableDictionary *pending=[[NSDictionary dictionaryWithContentsOfURL:pendingURL] mutableCopy]?:[NSMutableDictionary dictionary];
-    NSMutableDictionary *values=[pending[@"Settings"] mutableCopy]?:[NSMutableDictionary dictionary];[values addEntriesFromDictionary:settings];pending[@"Settings"]=values;
-    if(!Save(pending,pendingURL,error))return NO;
+        NSURL *pendingURL=[self.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+        NSMutableDictionary *pending=[[NSDictionary dictionaryWithContentsOfURL:pendingURL] mutableCopy]?:[NSMutableDictionary dictionary];
+        NSMutableDictionary *values=[pending[@"Settings"] mutableCopy]?:[NSMutableDictionary dictionary];
+        NSDictionary *changes=ValidatedSettings(settings,self.configuration,values,error);
+        if(!changes)return NO;
+        [values addEntriesFromDictionary:changes];
+        pending[@"Settings"]=values;
+        if(!Save(pending,pendingURL,error))return NO;
     } @finally {close(edit);}
     return [self applyPendingChanges:error];
 }
@@ -751,10 +659,10 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     NSDictionary *pending=[NSDictionary dictionaryWithContentsOfURL:pendingURL];
     NSMutableDictionary *c=[fresh.configuration mutableCopy];
     if([pending[@"Settings"] isKindOfClass:NSDictionary.class]) {
-        for(NSString *key in pending[@"Settings"])if(![EditableSettingKeys() containsObject:key])return Fail(error,VIMLocalized(@"ui.the-queued-configuration-contains-an-unsupported-setting", @"The queued configuration contains an unsupported setting."));
-        [c addEntriesFromDictionary:pending[@"Settings"]];
+        NSDictionary *changes=ValidatedSettings(pending[@"Settings"],fresh.configuration,@{},error);
+        if(!changes)return NO;
+        [c addEntriesFromDictionary:changes];
     }
-    if(!SettingsValid(c))return Fail(error,VIMLocalized(@"ui.use-1-64-processors-1-1024-gb-of-memory-and-distinct-ports", @"Use 1–64 processors, 1–1024 GB of memory and distinct ports from 1024–65535."));
     NSDictionary *network=VIMNetworkConfigurationWithDefaults(c,self.URL.URLByDeletingLastPathComponent,self.URL);
     if(!network)return Fail(error,VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual Macs or network services, then try again."));
     [c addEntriesFromDictionary:network];
