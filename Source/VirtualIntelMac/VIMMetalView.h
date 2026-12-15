@@ -47,6 +47,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// Lion (10.7) and newer default to Natural Scrolling inside the guest OS;
 /// Tiger/Leopard/Snow Leopard and Windows do not apply Natural Scrolling in the guest.
 @property(nonatomic) BOOL guestHasNaturalScrolling;
+- (void)captureInput;
 - (void)releaseInputCapture;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
 - (void)releasePressedKeys;

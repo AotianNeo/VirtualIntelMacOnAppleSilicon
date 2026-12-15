@@ -272,6 +272,38 @@ int main(void) { @autoreleasepool {
     view.inputHandler=nil;
     NSCAssert(!view.relativeMouseMode&&!view.simulatedDecoupled&&view.relativeAssociateCount==3,@"Clearing inputHandler exits relative mode and re-associates host cursor");
     view.relativeMouseModeObserver=nil;
+    // Focus-return CJK IME capture: returning via Cmd+Tab or window-key transition
+    // while VIMMetalView still owns firstResponder must re-arm captureInput so an
+    // immediate bare Shift tap (Windows IME EN/CN toggle) or Win+Space reaches the
+    // guest without requiring a click, while preserving intentional Ctrl+Opt release.
+    view.inputHandler=savedHandler;
+    view.simulatedAppActive=YES;
+    [window makeFirstResponder:view];[view captureInput];[events removeAllObjects];
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidResignKeyNotification object:window];
+    NSCAssert(!view.inputCaptured&&window.firstResponder==view,@"Resigning key window releases capture while keeping responder ownership");
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
+    NSCAssert(view.inputCaptured,@"Becoming key window while owning firstResponder restores capture for IME hotkeys");
+    [events removeAllObjects];
+    [view flagsChanged:Flags(56,NSEventModifierFlagShift|NX_DEVICELSHIFTKEYMASK)];
+    [view flagsChanged:Flags(56,0)];
+    NSCAssert(events.count==2&&[events[0][@"data"][@"key"][@"data"] isEqual:@"shift"]&&[events[0][@"data"][@"down"] boolValue]&&
+              [events[1][@"data"][@"key"][@"data"] isEqual:@"shift"]&&![events[1][@"data"][@"down"] boolValue],
+              @"Immediate bare Left Shift tap after focus return reaches guest IME");
+    [events removeAllObjects];
+    view.simulatedAppActive=NO;
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidResignActiveNotification object:NSApp];
+    NSCAssert(!view.inputCaptured,@"App deactivation releases capture");
+    view.simulatedAppActive=YES;
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidBecomeActiveNotification object:NSApp];
+    NSCAssert(view.inputCaptured,@"App reactivation while owning firstResponder restores capture");
+    // Explicit Ctrl+Opt release clears firstResponder, so focus return must NOT silently recapture.
+    [view routeCapturedKey:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)];
+    [view routeCapturedKey:Flags(58,NSEventModifierFlagControl)];
+    [view recaptureOnReleaseTap:Flags(59,0)];
+    NSCAssert(!view.inputCaptured&&window.firstResponder!=view,@"Explicit Ctrl+Opt release clears firstResponder");
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidBecomeActiveNotification object:NSApp];
+    NSCAssert(!view.inputCaptured,@"Focus return after explicit Ctrl+Opt release must not silently recapture");
     printf("Host physical keyboard: %s\n",VIMHostKeyboardLayout().UTF8String);
     puts("PASS: modifiers, shortcut/focus release, relative mouse lifecycle, ISO/JIS language and punctuation keys, keypad and F13-F20; no host input injection");
     return 0;

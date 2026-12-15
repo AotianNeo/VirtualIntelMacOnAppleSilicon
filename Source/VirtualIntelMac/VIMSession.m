@@ -3049,7 +3049,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [session.control execute:@"cont" arguments:@{} completion:^(id result,NSError *error){
                     if(error)VIMPresentError(error,session.window);
                 }];
-            if(session.window.isKeyWindow)[session.window makeFirstResponder:session.displayView];
+            if(session.window.isKeyWindow){[session.window makeFirstResponder:session.displayView];[session.displayView captureInput];}
             if(session.bootToFirmwareOnStart) {
                 session.firmwareBootStep=0;
                 [session.firmwareBootTimer invalidate];
