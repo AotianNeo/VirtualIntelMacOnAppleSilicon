@@ -659,6 +659,33 @@ user64_main:
     vmovdqu %xmm14, 0x00030290
     vmovdqu %xmm15, 0x000302A0
 
+    /* TEST 3: Post-u_pos OP_LEA IV-folded unrolled loop (Win10 Windows.UI.Xaml.dll+0x1CCCDF pattern):
+     *   mov [rbx], r9; mov 8[rbx], r10; add rbx, 0x10; lea rcx, [r8 + rbx]; cmp rcx, rdx; jne
+     * Test both odd & even iteration counts (1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17) near unmapped page 0x92000
+     * so any +0x10/+0x30 overrun past rdx faults or corrupts the trailing canary! */
+    xorq %r13, %r13
+    leaq xaml_counts(%rip), %r12
+    movl $11, %ebp
+.Lxaml_outer:
+    movzbl (%r12), %eax       /* count in 1..17 */
+    shlq $4, %rax             /* count * 16 bytes */
+    movq $0x00092000, %rbx
+    subq %rax, %rbx           /* rbx_0 = 0x92000 - count*16 (ends right at unmapped 0x92000 boundary!) */
+    movq $0x00055000, %r8
+    leaq (%r8,%rbx), %rdx
+    addq %rax, %rdx           /* rdx = r8 + rbx_0 + count*16 = r8 + 0x92000 */
+    call xaml_post_iv_lea_fn
+    imulq $16777619, %r13, %r13
+    xorq %rbx, %r13
+    xorq %rcx, %r13
+    subq %rax, %rbx
+    xorq (%rbx), %r13
+    xorq -8(%rbx,%rax), %r13
+    incq %r12
+    decl %ebp
+    jnz .Lxaml_outer
+    movq %r13, 0x00030030
+
     movl $0xCAFE72A0, %eax
     outl %eax, $0xF4
 1:  hlt
@@ -693,6 +720,23 @@ licm_pf_fn:
     vmovd %xmm2, %edx
     xorq %rdx, %rax
     ret
+
+.balign 16
+xaml_post_iv_lea_fn:
+    movabsq $0xA1B2C3D4E5F60718, %r9
+    movabsq $0x1122334455667788, %r10
+.balign 16
+.Lxaml_lea_loop:
+    movq %r9, (%rbx)
+    movq %r10, 8(%rbx)
+    addq $0x10, %rbx
+    leaq (%r8,%rbx), %rcx
+    cmpq %rdx, %rcx
+    jne .Lxaml_lea_loop
+    ret
+
+xaml_counts:
+    .byte 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17
 
 .balign 16
 xmm14_sent:
@@ -810,7 +854,7 @@ int main(int argc, char **argv) {
     w64(ram, 0x00021000u, 0x00022007ULL);
     w64(ram, 0x00022000u, 0x00023007ULL);
     for (uint32_t i = 0; i < 512; i++) {
-        if (i == 0x90u || i == 0x91u) continue; /* unmapped for #PF tests */
+        if (i == 0x90u || i == 0x91u || i == 0x92u) continue; /* unmapped for #PF & overrun guard tests */
         w64(ram, 0x00023000u + i * 8, ((uint64_t)i << 12) | 7ULL);
     }
 
@@ -845,7 +889,8 @@ int main(int argc, char **argv) {
            "pf1_cr2=%016llx pf1_rdi=%016llx pf1_rcx=%016llx pf1_rax=%016llx pf1_rip=%016llx "
            "licm_w=%016llx licm_f=%016llx pf2_cr2=%016llx pf2_rdi=%016llx "
            "pf2_r14=%016llx pf2_r15=%016llx pf2_x14=%016llx%016llx pf2_x15=%016llx%016llx "
-           "end_r14=%016llx end_r15=%016llx end_x14=%016llx%016llx end_x15=%016llx%016llx\n",
+           "end_r14=%016llx end_r15=%016llx end_x14=%016llx%016llx end_x15=%016llx%016llx "
+           "xaml_lea=%016llx\n",
            r32(ram, 0x30100), r32(ram, 0x30104),
            (unsigned long long)r64(ram, 0x30000), (unsigned long long)r64(ram, 0x30008),
            (unsigned long long)r64(ram, 0x30010), (unsigned long long)r64(ram, 0x30018),
@@ -859,7 +904,8 @@ int main(int argc, char **argv) {
            (unsigned long long)r64(ram, 0x30278), (unsigned long long)r64(ram, 0x30270),
            (unsigned long long)r64(ram, 0x30280), (unsigned long long)r64(ram, 0x30288),
            (unsigned long long)r64(ram, 0x30298), (unsigned long long)r64(ram, 0x30290),
-           (unsigned long long)r64(ram, 0x302A8), (unsigned long long)r64(ram, 0x302A0));
+           (unsigned long long)r64(ram, 0x302A8), (unsigned long long)r64(ram, 0x302A0),
+           (unsigned long long)r64(ram, 0x30030));
     engine_destroy(h.engine);
     return 0;
 }

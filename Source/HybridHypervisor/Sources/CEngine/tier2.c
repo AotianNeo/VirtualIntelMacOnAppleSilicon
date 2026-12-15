@@ -947,7 +947,10 @@ static u32 *t2_emit_alias_guard(T2GuardExpr g) {
         ref = S1;
     }
     if (g.base == 0xFF && g.idx == 0xFF) {
-        movimm(S0, g.abs_page);
+        if (g.scale)
+            tr_emit_movimm_gva(S0, g.abs_page, false);
+        else
+            movimm(S0, g.abs_page);
         add_reg(sf, 1, 0, S0, S0, ref, 0);                 // sub x16/w16, abs_page, ref
     } else if (g.base == 0xFF) {
         add_reg(sf, 0, 0, S0, XZR, g.idx, g.scale);        // lsl x16/w16, idx, #scale
@@ -1309,7 +1312,7 @@ static bool t2_collect_licm_alias_guards(const Insn *body, const u8 *b_kind, int
                 continue;
             }
             u64 st_pg = (in->next + (u64)in->disp) & ~0xFFFULL;
-            T2GuardExpr g = {0xFF, 0xFF, 0, ref_reg, st_pg, 0};
+            T2GuardExpr g = {0xFF, 0xFF, 1, ref_reg, st_pg, 0};
             if (!t2_add_guard_unique(pre_g, pre_cnt, pre_cap, g))
                 goto fail;
             continue;
@@ -3601,14 +3604,21 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                                     continue;
                                 }
                             }
-                            // Fold IV offsets into memory/LEA displacements of copies 1..U-1.
-                            if (c > 0 && (ulist[idx].memop || ulist[idx].op == OP_LEA) && !ulist[idx].riprel) {
+                            // Fold IV offsets into memory/LEA displacements across all copies 0..U-1
+                            // (matching u_iv_fix: j < u_pos sees c*step; j > u_pos sees (c+1)*step for c < copies-1,
+                            // and 0 for c == copies-1 where u_pos already applied copies*step).
+                            if ((ulist[idx].memop || ulist[idx].op == OP_LEA) && !ulist[idx].riprel) {
                                 i64 adj = 0;
                                 for (int m = 0; m < fold_iv_cnt; m++) {
+                                    i64 dlt = 0;
+                                    if (j < fold_ivs[m].u_pos)
+                                        dlt = (i64)c * fold_ivs[m].step;
+                                    else if (c < copies - 1)
+                                        dlt = (i64)(c + 1) * fold_ivs[m].step;
                                     if (!ulist[idx].no_base && ulist[idx].base == fold_ivs[m].reg)
-                                        adj += (i64)c * fold_ivs[m].step;
+                                        adj += dlt;
                                     if (!ulist[idx].no_index && ulist[idx].index == fold_ivs[m].reg)
-                                        adj += (i64)c * (fold_ivs[m].step << ulist[idx].scale);
+                                        adj += dlt << ulist[idx].scale;
                                 }
                                 ulist[idx].disp += adj;
                             }
