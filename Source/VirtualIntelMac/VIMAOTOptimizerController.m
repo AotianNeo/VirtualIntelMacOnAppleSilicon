@@ -1236,8 +1236,8 @@ static void VIMPowerSourceChangedCallback(void *context) {
                                                        tiers,
                                                        exeCnt,
                                                        stageDir.fileSystemRepresentation,
-                                                       256ULL * 1024ULL * 1024ULL,
-                                                       64ULL * 1024ULL * 1024ULL,
+                                                       1024ULL * 1024ULL * 1024ULL,
+                                                       512ULL * 1024ULL * 1024ULL,
                                                        &extracted);
         if (extRC == 0) {
             scannedFiles = (uint64_t)extracted.count;
@@ -1290,11 +1290,16 @@ static void VIMPowerSourceChangedCallback(void *context) {
         }
         [args addObjectsFromArray:@[
             @"--guest-mode", guestMode,
+            @"--hybrid",
             @"--max-loops", @"64",
             @"--jobs", @"2",
             @"--llvm-bin", llvmBin,
             @"--progress-json",
         ]];
+        NSInteger cpuCount = [machine.configuration[@"CPUCount"] integerValue];
+        if (cpuCount > 1) {
+            [args addObject:@"--smp"];
+        }
 
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/nice"];
@@ -1369,18 +1374,20 @@ static void VIMPowerSourceChangedCallback(void *context) {
                 NSData *lineData = [lineBuf subdataWithRange:NSMakeRange(0, len)];
                 [lineBuf replaceBytesInRange:NSMakeRange(0, len + 1) withBytes:NULL length:0];
                 [self handleProgressJSONLine:lineData
-                                liftedLoops:&liftedLoops
-                              compiledLoops:&compiledLoops
-                              injectedLoops:&injectedLoops
-                                    modules:modules];
+                                scannedTotal:scannedFiles
+                                 liftedLoops:&liftedLoops
+                               compiledLoops:&compiledLoops
+                               injectedLoops:&injectedLoops
+                                     modules:modules];
             }
         }
         if (lineBuf.length > 0) {
             [self handleProgressJSONLine:lineBuf
-                            liftedLoops:&liftedLoops
-                          compiledLoops:&compiledLoops
-                          injectedLoops:&injectedLoops
-                                modules:modules];
+                            scannedTotal:scannedFiles
+                             liftedLoops:&liftedLoops
+                           compiledLoops:&compiledLoops
+                           injectedLoops:&injectedLoops
+                                 modules:modules];
         }
 
         [task waitUntilExit];
@@ -1510,6 +1517,7 @@ static void VIMPowerSourceChangedCallback(void *context) {
 }
 
 - (void)handleProgressJSONLine:(NSData *)lineData
+                  scannedTotal:(uint64_t)scannedTotal
                    liftedLoops:(uint64_t *)liftedLoops
                  compiledLoops:(uint64_t *)compiledLoops
                  injectedLoops:(uint64_t *)injectedLoops
@@ -1540,18 +1548,39 @@ static void VIMPowerSourceChangedCallback(void *context) {
 
     NSString *stage = [d[@"stage"] isKindOfClass:NSString.class] ? d[@"stage"] : @"";
     NSString *file = [d[@"file"] isKindOfClass:NSString.class] ? d[@"file"] : @"";
-    NSUInteger done = [d[@"done"] isKindOfClass:NSNumber.class] ? [d[@"done"] unsignedIntegerValue] : 0;
+    NSNumber *doneNum = [d[@"completed"] isKindOfClass:NSNumber.class] ? d[@"completed"]
+                      : ([d[@"done"] isKindOfClass:NSNumber.class] ? d[@"done"]
+                      : ([d[@"scanned_files"] isKindOfClass:NSNumber.class] ? d[@"scanned_files"] : nil));
+    NSUInteger done = doneNum ? doneNum.unsignedIntegerValue : 0;
     NSUInteger total = [d[@"total"] isKindOfClass:NSNumber.class] ? [d[@"total"] unsignedIntegerValue] : 0;
 
     double frac = self.progress;
-    if (total > 0) {
+    if ([stage isEqualToString:@"scan"]) {
+        NSUInteger denom = total > 0 ? total : (NSUInteger)scannedTotal;
+        if (denom > 0) {
+            frac = 0.15 + 0.30 * fmin(1.0, (double)done / (double)denom);
+        }
+    } else if ([stage isEqualToString:@"compile"] && total > 0) {
+        frac = 0.45 + 0.50 * fmin(1.0, (double)done / (double)total);
+    } else if (total > 0) {
         frac = 0.15 + 0.80 * fmin(1.0, (double)done / (double)total);
     } else if ([stage isEqualToString:@"inject"] || [stage isEqualToString:@"done"]) {
         frac = 0.96;
     }
 
     NSString *msg = nil;
-    if (file.length && total > 0) {
+    if ([stage isEqualToString:@"scan"] && file.length) {
+        NSUInteger denom = total > 0 ? total : (NSUInteger)scannedTotal;
+        if (denom > 0) {
+            msg = [NSString stringWithFormat:@"Scanning: %@ (%lu/%lu)…",
+                   file.lastPathComponent, (unsigned long)MIN(done, denom), (unsigned long)denom];
+        } else {
+            msg = [NSString stringWithFormat:@"Scanning: %@…", file.lastPathComponent];
+        }
+    } else if ([stage isEqualToString:@"compile"] && total > 0) {
+        msg = [NSString stringWithFormat:@"Compiling Tier-3 LLVM (%lu/%lu loops)…",
+               (unsigned long)MIN(done, total), (unsigned long)total];
+    } else if (file.length && total > 0) {
         msg = [NSString stringWithFormat:@"Running: %@ (%lu/%lu)…",
                file.lastPathComponent, (unsigned long)MIN(done + 1, total), (unsigned long)total];
     } else if (file.length) {
