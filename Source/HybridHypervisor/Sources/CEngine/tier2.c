@@ -11,14 +11,26 @@
 //   3. 4x unrolling for ultra-tight loops (<=10 insns), 2x unrolling up to 64 insns, loop admission up to 96 insns,
 //      expanded AVX2/scalar Preheader LICM (tr_ad_page), and exact PcMap at every x86 instruction.
 //   4. Publication verifies epoch, !hb->dead, and raw guest byte snapshot under t2_pub_lock (< 5 us).
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include "tr_internal.h"
 
+extern char **environ;
 extern void sse_mmx_cache_reset(void);
 extern bool tr_walk_is_legacy32(void);
 
@@ -65,6 +77,7 @@ typedef struct {
     u32 key;
     u64 entry_rip;
     u64 head_rip;
+    u64 page0_hash;
     T2RegionPages rp;
     u64 epoch;
     u8 cpl;
@@ -379,9 +392,11 @@ bool t2_x87_res_enabled(void) { return t2_is_enabled && !t2_no_x87_res; }
 bool t2_multipage_enabled(void) { return t2_is_enabled && !t2_no_multipage; }
 bool t2_ic_enabled(void) { return t2_is_enabled && !t2_no_ic; }
 bool t2_aot_direct_enabled(void) { return t2_is_enabled && !t2_no_aot_direct; }
+static void t2_note_promo_ts(u64 now_ms);
 void t2_note_aot_direct(bool is_multipage) {
     __atomic_add_fetch(&t2_stat_aot_direct, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&t2_stat_promoted, 1, __ATOMIC_RELAXED);
+    t2_note_promo_ts(t2_now_ms());
     if (is_multipage)
         __atomic_add_fetch(&t2_stat_multipage, 1, __ATOMIC_RELAXED);
 }
@@ -5122,11 +5137,22 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     }
 
     __atomic_add_fetch(&t2_stat_compiled, 1, __ATOMIC_RELAXED);
+    u32 pub_hint = TR_OPT_BIT_T2_LOOP;
+    if (aot_prio_is_max_t2(d->prio_tier))
+        pub_hint |= TR_OPT_BIT_T2_MAX;
+    if (aot_prio_is_boosted(d->prio_tier))
+        pub_hint |= TR_OPT_BIT_AOT_PIN;
+    if (res_ymm_cnt > 0 || ro_pin_cnt > 0)
+        pub_hint |= TR_OPT_BIT_YMM_CACHE;
+    if (ic_inlined > 0 || ic_direct > 0)
+        pub_hint |= TR_OPT_BIT_INLINE_PIC;
+    tr_t2_set_pub_opt_hint(pub_hint);
     bool ok = tr_t2_publish_mp(d->t1_idx, d->part, d->p0_slot, d->epoch, d->head_rip, pcm_base_rip,
                                d->key, d->cpl, d->compat, d->patch_word,
                                snaps, snap_cnt, snap_ptrs,
                                local_buf, code_words, local_pcm, pcm_cnt,
                                &tmeta, bail_sites, bail_cnt, NULL, 0);
+    tr_t2_set_pub_opt_hint(0);
     if (ok) {
         if (allow_t2_aot && tr_aot_active && tr_aot_cap.active && !tr_aot_cap.ineligible) {
             tr_aot_record_t2_mp(&d->rp, d->head_rip, pcm_base_rip, d->cpl, d->compat,
@@ -5135,7 +5161,8 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
         }
         tr_aot_cap.active = false;
         __atomic_add_fetch(&t2_stat_promoted, 1, __ATOMIC_RELAXED);
-        if (d->prio_tier >= 1)
+        t2_note_promo_ts(t2_now_ms());
+        if (aot_prio_is_boosted(d->prio_tier))
             aot_priority_note_t2_promoted();
         if (is_acyclic) __atomic_add_fetch(&t2_stat_acyclic, 1, __ATOMIC_RELAXED);
         if (inlined_calls > 0) __atomic_add_fetch(&t2_stat_inlined_calls, (u64)inlined_calls, __ATOMIC_RELAXED);
@@ -5202,6 +5229,1564 @@ static T2LoopDesc *t2_find_by_word_locked(u32 word) {
     return (word >= ld->entry_word && word < ld->entry_word + ld->arm_words) ? ld : NULL;
 }
 
+// ---- Runtime Live Tier Switching (T1 <-> T2 <-> T3), T2TierRegistry, Online Async t3_worker & LC_HVDBT_LIVE_CTL ----
+
+#define T2_TIER_ANCHOR_MAX 4096U
+#define T2_PROMO_RING_SZ   256U
+#define T2_PAGE_ACT_CAP    2048U
+#define T3_QUEUE_CAP       64U
+#define T3_SUBPROC_TIMEOUT_MS 15000ULL
+
+#define T3BIN_FLAG_AS_T1    (1u << 0)
+#define T3BIN_FLAG_COMPAT   (1u << 1)
+#define T3BIN_FLAG_LEGACY32 (1u << 2)
+
+typedef struct __attribute__((packed)) {
+    char     magic[8]; // "HVDBTT3B"
+    uint64_t head_rip;
+    uint16_t page_offset;
+    uint16_t min_off;
+    uint16_t span_bytes;
+    uint16_t t3_flags;
+    uint32_t code_words;
+    uint32_t pcm_count;
+    uint32_t reloc_count;
+} LiveT3BinHdr;
+_Static_assert(sizeof(LiveT3BinHdr) == 36, "LiveT3BinHdr must be 36 bytes");
+
+typedef struct {
+    u32 *t1_patch_ptr;
+    u64  t1_patch_va;
+    u32  t1_patch_word;
+    u32 *t2_code_ptr;
+    u64  t2_code_va;
+    u32 *t3_code_ptr;
+    u64  t3_code_va;
+    u64  page_hash;
+    u64  frame0;
+    u64  head_rip;
+    u64  entry_rip;
+    AotKey t2_key;
+    u32  t1_idx;
+    u32  key;
+    u64  epoch;
+    int  part;
+    u32  p0_slot;
+    u8   cpl;
+    u8   active_tier; // 1, 2, or 3 currently patched at t1_patch_ptr
+    bool dead;
+    bool compat;
+    bool legacy32;
+    bool t3_queued;
+    bool t3_attempted;
+    bool t3_failed;
+    u32  opt_bits;
+    u16  t2_min_off;
+    u16  t2_span_bytes;
+    u64  last_seen_ms;
+    u8   page_snap[4096];
+    bool has_page_snap;
+} T2TierAnchor;
+
+typedef struct {
+    u64 page_hash;
+    u32 aot_hits;
+    u32 t3_direct;
+    u32 pinned_hits;
+    u32 opt_bits;
+    u64 last_seen_ms;
+} TrPageActivity;
+
+typedef struct {
+    u32    anchor_idx;
+    u32    t1_idx;
+    u32    part;
+    u32    p0_slot;
+    u32    key;
+    u32    t1_patch_word;
+    u64    epoch;
+    u64    head_rip;
+    u64    page_hash;
+    u64    frame0;
+    AotKey t2_key;
+    u8     cpl;
+    bool   compat;
+    bool   legacy32;
+    u8     page_snap[4096];
+} T3Job;
+
+static pthread_mutex_t t2_anchor_lock = PTHREAD_MUTEX_INITIALIZER;
+static T2TierAnchor   *t2_anchors[T2_TIER_ANCHOR_MAX];
+static u32             t2_anchor_cnt;
+static u64             t2_anchor_change_gen;
+
+static pthread_mutex_t t2_page_act_lock = PTHREAD_MUTEX_INITIALIZER;
+static TrPageActivity  t2_page_act[T2_PAGE_ACT_CAP];
+
+static pthread_mutex_t t2_promo_ring_lock = PTHREAD_MUTEX_INITIALIZER;
+static u64             t2_promo_ts_ring[T2_PROMO_RING_SZ];
+static u32             t2_promo_ts_head;
+
+static pthread_mutex_t t3_q_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  t3_q_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  t3_exit_cond = PTHREAD_COND_INITIALIZER;
+static T3Job          *t3_q_ring;
+static u32             t3_q_head;
+static u32             t3_q_tail;
+static u32             t3_q_count;
+static pthread_t       t3_thread;
+static bool            t3_thread_started;
+static bool            t3_worker_exited;
+static volatile bool   t3_thread_stop;
+static _Atomic int     t3_busy_flag;
+static _Atomic pid_t   t3_active_child_pid;
+static _Atomic u64     t3_stat_compiled_live;
+static _Atomic u64     t3_stat_hotpatched_live;
+static _Atomic u64     t3_stat_errors;
+static _Atomic u64     t3_tmp_seq;
+
+static pthread_mutex_t t2_status_write_lock = PTHREAD_MUTEX_INITIALIZER;
+static char            t2_live_ctl_path[PATH_MAX];
+static char            t2_live_status_path[PATH_MAX];
+static char            t2_live_prio_path[PATH_MAX];
+static bool            t2_live_ctl_have_stat;
+static int64_t         t2_live_ctl_mtime_ns;
+static off_t           t2_live_ctl_size;
+static ino_t           t2_live_ctl_ino;
+static bool            t2_live_ctl_seen_seq;
+static u64             t2_live_ctl_last_seq;
+static bool            t2_live_prio_have_stat;
+static int64_t         t2_live_prio_mtime_ns;
+static off_t           t2_live_prio_size;
+static ino_t           t2_live_prio_ino;
+static u64             t2_live_last_status_ms;
+static u64             t2_live_last_status_gen;
+static bool            t2_live_log_enabled;
+static bool            t2_quiesce_atexit_registered;
+
+static inline int64_t t2_stat_mtime_ns(const struct stat *st) {
+#ifdef __APPLE__
+    return (int64_t)st->st_mtimespec.tv_sec * 1000000000LL + (int64_t)st->st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st->st_mtim.tv_sec * 1000000000LL + (int64_t)st->st_mtim.tv_nsec;
+#endif
+}
+
+static void t2_cond_timedwait_us(pthread_cond_t *cv, pthread_mutex_t *mtx, u32 us) {
+#ifdef __APPLE__
+    struct timespec ts = { (time_t)(us / 1000000U), (long)((us % 1000000U) * 1000U) };
+    pthread_cond_timedwait_relative_np(cv, mtx, &ts);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(us / 1000000U);
+    ts.tv_nsec += (long)((us % 1000000U) * 1000U);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(cv, mtx, &ts);
+#endif
+}
+
+static void t2_note_promo_ts(u64 now_ms) {
+    pthread_mutex_lock(&t2_promo_ring_lock);
+    t2_promo_ts_ring[t2_promo_ts_head & (T2_PROMO_RING_SZ - 1U)] = now_ms ? now_ms : 1ULL;
+    t2_promo_ts_head++;
+    pthread_mutex_unlock(&t2_promo_ring_lock);
+}
+
+static u64 t2_count_hot_recent(u64 now_ms) {
+    u64 cnt = 0;
+    pthread_mutex_lock(&t2_promo_ring_lock);
+    u32 n = t2_promo_ts_head < T2_PROMO_RING_SZ ? t2_promo_ts_head : T2_PROMO_RING_SZ;
+    for (u32 i = 0; i < n; i++) {
+        u64 ts = t2_promo_ts_ring[i];
+        if (ts > 0 && now_ms >= ts && (now_ms - ts) <= 5000ULL)
+            cnt++;
+    }
+    pthread_mutex_unlock(&t2_promo_ring_lock);
+    return cnt;
+}
+
+void t2_page_note_activity(u64 page_hash, u32 add_aot_hits, u32 add_t3_direct,
+                           u32 add_pinned, u32 add_opt_bits) {
+    if (!page_hash)
+        return;
+    u64 now = t2_now_ms();
+    pthread_mutex_lock(&t2_page_act_lock);
+    u32 mask = T2_PAGE_ACT_CAP - 1U;
+    u32 h = (u32)((page_hash ^ (page_hash >> 32)) * 2654435761U) & mask;
+    for (u32 n = 0; n < T2_PAGE_ACT_CAP; n++, h = (h + 1U) & mask) {
+        TrPageActivity *e = &t2_page_act[h];
+        if (e->page_hash == 0ULL || e->page_hash == page_hash) {
+            e->page_hash = page_hash;
+            e->aot_hits += add_aot_hits;
+            e->t3_direct += add_t3_direct;
+            e->pinned_hits += add_pinned;
+            e->opt_bits |= add_opt_bits;
+            e->last_seen_ms = now;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&t2_page_act_lock);
+    __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
+}
+
+void t2_page_clear_direct_t3(u64 page_hash) {
+    if (!page_hash)
+        return;
+    pthread_mutex_lock(&t2_page_act_lock);
+    u32 mask = T2_PAGE_ACT_CAP - 1U;
+    u32 h = (u32)((page_hash ^ (page_hash >> 32)) * 2654435761U) & mask;
+    for (u32 n = 0; n < T2_PAGE_ACT_CAP; n++, h = (h + 1U) & mask) {
+        TrPageActivity *e = &t2_page_act[h];
+        if (e->page_hash == 0ULL)
+            break;
+        if (e->page_hash == page_hash) {
+            e->t3_direct = 0U;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&t2_page_act_lock);
+    __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
+}
+
+static void t2_live_write_status(u64 now_ms);
+static void t3_sweep_and_enqueue_eligible(void);
+static void t3_ensure_worker_started(void);
+
+static bool t3_anchor_is_eligible_locked(const T2TierAnchor *a) {
+    if (!a || a->dead || !a->has_page_snap || a->t3_code_va != 0ULL || a->t3_queued || a->t3_attempted)
+        return false;
+    if (atomic_load_explicit(&tr_live_t3_enable, memory_order_acquire) == 0)
+        return false;
+    if (tr_effective_max_tier_for_page(a->page_hash) < 3)
+        return false;
+    int scope = atomic_load_explicit(&tr_live_tier_scope, memory_order_acquire);
+    if (scope == 1)
+        return true;
+    return aot_prio_is_live_t3(aot_priority_lookup(a->page_hash));
+}
+
+static bool t3_enqueue_job(const T3Job *job) {
+    bool queued = false;
+    pthread_mutex_lock(&t3_q_lock);
+    if (!t3_q_ring)
+        t3_q_ring = (T3Job *)calloc(T3_QUEUE_CAP, sizeof(T3Job));
+    if (t3_q_ring && t3_q_count < T3_QUEUE_CAP && !__atomic_load_n(&t3_thread_stop, __ATOMIC_ACQUIRE)) {
+        t3_q_ring[t3_q_tail] = *job;
+        t3_q_tail = (t3_q_tail + 1U) % T3_QUEUE_CAP;
+        t3_q_count++;
+        pthread_cond_signal(&t3_q_cond);
+        queued = true;
+    }
+    pthread_mutex_unlock(&t3_q_lock);
+    if (queued)
+        t3_ensure_worker_started();
+    return queued;
+}
+
+static void t3_sweep_and_enqueue_eligible(void) {
+    if (atomic_load_explicit(&tr_live_t3_enable, memory_order_acquire) == 0)
+        return;
+    if (atomic_load_explicit(&tr_live_max_tier, memory_order_acquire) < 3)
+        return;
+
+    T3Job *pending = NULL;
+    u32 pend_n = 0;
+    u32 pend_cap = 0;
+
+    pthread_mutex_lock(&t2_anchor_lock);
+    for (u32 i = 0; i < t2_anchor_cnt; i++) {
+        T2TierAnchor *a = t2_anchors[i];
+        if (!t3_anchor_is_eligible_locked(a))
+            continue;
+        if (pend_n >= T3_QUEUE_CAP)
+            break;
+        if (pend_n == pend_cap) {
+            u32 ncap = pend_cap ? pend_cap * 2U : 8U;
+            if (ncap > T3_QUEUE_CAP) ncap = T3_QUEUE_CAP;
+            T3Job *np = (T3Job *)realloc(pending, (size_t)ncap * sizeof(T3Job));
+            if (!np)
+                break;
+            pending = np;
+            pend_cap = ncap;
+        }
+        a->t3_queued = true;
+        T3Job *j = &pending[pend_n++];
+        memset(j, 0, sizeof *j);
+        j->anchor_idx = i;
+        j->t1_idx = a->t1_idx;
+        j->part = (u32)a->part;
+        j->p0_slot = a->p0_slot;
+        j->key = a->key;
+        j->t1_patch_word = a->t1_patch_word;
+        j->epoch = a->epoch;
+        j->head_rip = a->head_rip;
+        j->page_hash = a->page_hash;
+        j->frame0 = a->frame0;
+        j->t2_key = a->t2_key;
+        j->cpl = a->cpl;
+        j->compat = a->compat;
+        j->legacy32 = a->legacy32;
+        memcpy(j->page_snap, a->page_snap, 4096);
+    }
+    pthread_mutex_unlock(&t2_anchor_lock);
+
+    for (u32 k = 0; k < pend_n; k++) {
+        if (!t3_enqueue_job(&pending[k])) {
+            pthread_mutex_lock(&t2_anchor_lock);
+            u32 idx = pending[k].anchor_idx;
+            if (idx < t2_anchor_cnt && t2_anchors[idx] &&
+                t2_anchors[idx]->t1_idx == pending[k].t1_idx &&
+                t2_anchors[idx]->epoch == pending[k].epoch) {
+                t2_anchors[idx]->t3_queued = false;
+            }
+            pthread_mutex_unlock(&t2_anchor_lock);
+        }
+    }
+    free(pending);
+}
+
+static T2TierAnchor *t2_anchor_find_or_alloc_locked(u32 t1_idx, u64 epoch, u32 *out_idx) {
+    u32 free_slot = T2_TIER_ANCHOR_MAX;
+    for (u32 i = 0; i < t2_anchor_cnt; i++) {
+        T2TierAnchor *a = t2_anchors[i];
+        if (!a) {
+            if (free_slot == T2_TIER_ANCHOR_MAX)
+                free_slot = i;
+            continue;
+        }
+        if (!a->dead && a->t1_idx == t1_idx && a->epoch == epoch) {
+            if (out_idx) *out_idx = i;
+            return a;
+        }
+        if (a->dead && free_slot == T2_TIER_ANCHOR_MAX)
+            free_slot = i;
+    }
+    u32 slot = free_slot;
+    if (slot == T2_TIER_ANCHOR_MAX) {
+        if (t2_anchor_cnt >= T2_TIER_ANCHOR_MAX)
+            return NULL;
+        slot = t2_anchor_cnt++;
+    }
+    if (!t2_anchors[slot]) {
+        t2_anchors[slot] = (T2TierAnchor *)calloc(1, sizeof(T2TierAnchor));
+        if (!t2_anchors[slot])
+            return NULL;
+    } else {
+        memset(t2_anchors[slot], 0, sizeof(T2TierAnchor));
+    }
+    if (out_idx) *out_idx = slot;
+    return t2_anchors[slot];
+}
+
+void t2_anchor_on_t2_published(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch,
+                               u32 patch_word, u32 *t1_patch_ptr, u64 t1_patch_va,
+                               u32 *t2_code_ptr, u64 t2_code_va,
+                               u64 page_hash, u64 frame0, u64 entry_rip, u64 head_rip,
+                               u32 key, u8 cpl, bool compat, bool legacy32,
+                               u8 active_tier, u32 opt_bits, u16 min_off, u16 span_bytes,
+                               const AotKey *t2_key, const u8 page_snap[4096]) {
+    u64 now = t2_now_ms();
+    bool enqueue_now = false;
+    T3Job *job = NULL;
+    pthread_mutex_lock(&t2_anchor_lock);
+    u32 aidx = 0;
+    T2TierAnchor *a = t2_anchor_find_or_alloc_locked(t1_idx, epoch, &aidx);
+    if (a) {
+        a->t1_patch_ptr = t1_patch_ptr;
+        a->t1_patch_va = t1_patch_va;
+        a->t1_patch_word = patch_word;
+        a->t2_code_ptr = t2_code_ptr;
+        a->t2_code_va = t2_code_va;
+        a->page_hash = page_hash;
+        a->frame0 = frame0;
+        a->head_rip = head_rip;
+        a->entry_rip = entry_rip;
+        if (t2_key) a->t2_key = *t2_key;
+        a->t1_idx = t1_idx;
+        a->key = key;
+        a->epoch = epoch;
+        a->part = (int)part;
+        a->p0_slot = p0_slot;
+        a->cpl = cpl;
+        a->active_tier = active_tier;
+        a->dead = false;
+        a->compat = compat;
+        a->legacy32 = legacy32;
+        a->opt_bits |= opt_bits;
+        a->t2_min_off = min_off;
+        a->t2_span_bytes = span_bytes;
+        a->last_seen_ms = now;
+        if (page_snap && !a->has_page_snap) {
+            memcpy(a->page_snap, page_snap, 4096);
+            a->has_page_snap = true;
+        }
+        if (t3_anchor_is_eligible_locked(a)) {
+            job = (T3Job *)calloc(1, sizeof(T3Job));
+            if (job) {
+                a->t3_queued = true;
+                job->anchor_idx = aidx;
+                job->t1_idx = t1_idx;
+                job->part = part;
+                job->p0_slot = p0_slot;
+                job->key = key;
+                job->t1_patch_word = patch_word;
+                job->epoch = epoch;
+                job->head_rip = head_rip;
+                job->page_hash = page_hash;
+                job->frame0 = frame0;
+                job->t2_key = a->t2_key;
+                job->cpl = cpl;
+                job->compat = compat;
+                job->legacy32 = legacy32;
+                memcpy(job->page_snap, a->page_snap, 4096);
+                enqueue_now = true;
+            }
+        }
+    }
+    pthread_mutex_unlock(&t2_anchor_lock);
+    __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
+
+    if (enqueue_now && job) {
+        if (!t3_enqueue_job(job)) {
+            pthread_mutex_lock(&t2_anchor_lock);
+            if (aidx < t2_anchor_cnt && t2_anchors[aidx] &&
+                t2_anchors[aidx]->t1_idx == t1_idx && t2_anchors[aidx]->epoch == epoch)
+                t2_anchors[aidx]->t3_queued = false;
+            pthread_mutex_unlock(&t2_anchor_lock);
+        }
+        free(job);
+    }
+}
+
+void t2_anchor_on_t3_published(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch,
+                               u32 patch_word, u32 *t1_patch_ptr, u64 t1_patch_va,
+                               u32 *t3_code_ptr, u64 t3_code_va,
+                               u64 page_hash, u64 frame0, u64 entry_rip, u64 head_rip,
+                               u32 key, u8 cpl, bool compat, bool legacy32,
+                               u8 active_tier, u32 opt_bits, u16 min_off, u16 span_bytes,
+                               const AotKey *t2_key, const u8 page_snap[4096]) {
+    u64 now = t2_now_ms();
+    pthread_mutex_lock(&t2_anchor_lock);
+    T2TierAnchor *a = t2_anchor_find_or_alloc_locked(t1_idx, epoch, NULL);
+    if (a) {
+        a->t1_patch_ptr = t1_patch_ptr;
+        a->t1_patch_va = t1_patch_va;
+        a->t1_patch_word = patch_word;
+        a->t3_code_ptr = t3_code_ptr;
+        a->t3_code_va = t3_code_va;
+        a->page_hash = page_hash;
+        a->frame0 = frame0;
+        a->head_rip = head_rip;
+        a->entry_rip = entry_rip;
+        if (t2_key) a->t2_key = *t2_key;
+        a->t1_idx = t1_idx;
+        a->key = key;
+        a->epoch = epoch;
+        a->part = (int)part;
+        a->p0_slot = p0_slot;
+        a->cpl = cpl;
+        a->active_tier = active_tier;
+        a->dead = false;
+        a->compat = compat;
+        a->legacy32 = legacy32;
+        a->t3_queued = false;
+        a->t3_attempted = true;
+        a->t3_failed = false;
+        a->opt_bits |= (opt_bits | TR_OPT_BIT_T3_LLVM);
+        a->t2_min_off = min_off;
+        a->t2_span_bytes = span_bytes;
+        a->last_seen_ms = now;
+        if (page_snap && !a->has_page_snap) {
+            memcpy(a->page_snap, page_snap, 4096);
+            a->has_page_snap = true;
+        }
+    }
+    pthread_mutex_unlock(&t2_anchor_lock);
+    __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
+}
+
+static void t2_anchor_on_kill(u32 t1_idx) {
+    pthread_mutex_lock(&t2_anchor_lock);
+    for (u32 i = 0; i < t2_anchor_cnt; i++) {
+        T2TierAnchor *a = t2_anchors[i];
+        if (a && !a->dead && a->t1_idx == t1_idx)
+            a->dead = true;
+    }
+    pthread_mutex_unlock(&t2_anchor_lock);
+    __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
+}
+
+static void t2_anchor_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0) {
+    pthread_mutex_lock(&t2_anchor_lock);
+    for (u32 i = 0; i < t2_anchor_cnt; i++) {
+        T2TierAnchor *a = t2_anchors[i];
+        if (!a || a->dead)
+            continue;
+        if (everything) {
+            a->dead = true;
+        } else if (evicted_p0_slot < 0) {
+            if (a->part == 1)
+                a->dead = true;
+        } else {
+            if (a->part == 0 && (reset_t2_p0 || a->p0_slot == (u32)evicted_p0_slot))
+                a->dead = true;
+        }
+    }
+    pthread_mutex_unlock(&t2_anchor_lock);
+    __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
+}
+
+// Re-evaluates ALL active anchors against global tr_live_max_tier + per-page HVPRIO01 overrides,
+// atomically hot-patching every OSR anchor (WORD_NOP <-> B t2 <-> B t3) in <0.1 ms with zero reboot!
+static void tr_live_reconcile_all(bool check_direct_downgrade) {
+    typedef struct {
+        u32 anchor_idx;
+        u32 t1_idx;
+        u32 part;
+        u32 p0_slot;
+        u64 epoch;
+        u32 patch_word;
+        u64 page_hash;
+        u64 desired_va;
+        u8  desired_tier;
+        bool need_t2_compile;
+    } AnchorWork;
+
+    AnchorWork *work = NULL;
+    u32 wn = 0;
+
+    pthread_mutex_lock(&t2_anchor_lock);
+    if (t2_anchor_cnt > 0)
+        work = (AnchorWork *)malloc((size_t)t2_anchor_cnt * sizeof(AnchorWork));
+    for (u32 i = 0; work && i < t2_anchor_cnt; i++) {
+        T2TierAnchor *a = t2_anchors[i];
+        if (!a || a->dead)
+            continue;
+        int eff = tr_effective_max_tier_for_page(a->page_hash);
+        u64 want_va = 0ULL;
+        u8 want_tier = 1U;
+        bool need_t2 = false;
+        if (eff >= 3) {
+            if (a->t3_code_va != 0ULL) {
+                want_va = a->t3_code_va;
+                want_tier = 3U;
+            } else if (a->t2_code_va != 0ULL) {
+                want_va = a->t2_code_va;
+                want_tier = 2U;
+            } else {
+                want_va = 0ULL;
+                want_tier = 1U;
+                need_t2 = true;
+            }
+        } else if (eff == 2) {
+            if (a->t2_code_va != 0ULL) {
+                want_va = a->t2_code_va;
+                want_tier = 2U;
+            } else {
+                want_va = 0ULL;
+                want_tier = 1U;
+                need_t2 = true;
+            }
+        } else {
+            want_va = 0ULL;
+            want_tier = 1U;
+        }
+        work[wn++] = (AnchorWork){
+            .anchor_idx = i,
+            .t1_idx = a->t1_idx,
+            .part = (u32)a->part,
+            .p0_slot = a->p0_slot,
+            .epoch = a->epoch,
+            .patch_word = a->t1_patch_word,
+            .page_hash = a->page_hash,
+            .desired_va = want_va,
+            .desired_tier = want_tier,
+            .need_t2_compile = need_t2,
+        };
+    }
+    pthread_mutex_unlock(&t2_anchor_lock);
+
+    u32 *requeue_t2 = wn ? (u32 *)malloc((size_t)wn * sizeof(u32)) : NULL;
+    u32 req_n = 0;
+
+    for (u32 k = 0; k < wn; k++) {
+        bool dead = false;
+        bool ok = tr_live_patch_anchor(work[k].t1_idx, work[k].part, work[k].p0_slot,
+                                       work[k].epoch, work[k].patch_word, work[k].desired_va, &dead);
+        pthread_mutex_lock(&t2_anchor_lock);
+        T2TierAnchor *a = (work[k].anchor_idx < t2_anchor_cnt) ? t2_anchors[work[k].anchor_idx] : NULL;
+        if (a && a->t1_idx == work[k].t1_idx && a->epoch == work[k].epoch) {
+            if (dead)
+                a->dead = true;
+            else if (ok)
+                a->active_tier = work[k].desired_tier;
+        }
+        pthread_mutex_unlock(&t2_anchor_lock);
+        if (!dead && work[k].need_t2_compile && requeue_t2)
+            requeue_t2[req_n++] = work[k].t1_idx;
+    }
+    free(work);
+
+    // Anti-leak downgrade guard for unanchored direct-attached AOT Tier-3 blocks.
+    if (check_direct_downgrade)
+        (void)tr_invalidate_direct_hi_blocks();
+
+    // Wake Tier-2 worker for:
+    //  (a) anchors that downgraded from AOT Tier-3 -> Tier-2 and need a live Tier-2 compile, AND
+    //  (b) T2_IDLE loops whose page is now permitted (>= 2) and either had prior hits or became priority-boosted.
+    bool wake_t2 = false;
+    pthread_mutex_lock(&t2_meta_lock);
+    for (u32 r = 0; r < req_n; r++) {
+        T2LoopDesc *ld = t2_t1_map_find(requeue_t2[r]);
+        if (ld && ld->state != T2_DEAD && ld->state != T2_COMPILING &&
+            tr_effective_max_tier_for_page(ld->page0_hash) >= 2) {
+            ld->state = T2_IDLE;
+            ld->attempts = 0;
+            ld->prio_eager_pending = true;
+            wake_t2 = true;
+        }
+    }
+    for (u32 b = 0; b < T2_BUCKETS; b++) {
+        T2LoopDesc *arr = t2_buckets[b];
+        u32 cnt = t2_bucket_cnt[b];
+        if (!arr)
+            continue;
+        for (u32 i = 0; i < cnt; i++) {
+            T2LoopDesc *ld = &arr[i];
+            if (ld->state != T2_IDLE)
+                continue;
+            u8 p = ld->page0_hash ? aot_priority_lookup(ld->page0_hash) : 0U;
+            ld->prio_tier = aot_prio_is_boosted(p) ? p : 0U;
+            ld->rp.prio_tier = ld->prio_tier;
+            if (tr_effective_max_tier_for_page(ld->page0_hash) >= 2) {
+                if (ld->prio_tier >= 1 || ld->hits >= 1U) {
+                    ld->prio_eager_pending = true;
+                    wake_t2 = true;
+                }
+            }
+        }
+    }
+    if (wake_t2) {
+        u32 ic_c = 0, pr_c = 0;
+        for (u32 b = 0; b < T2_BUCKETS; b++) {
+            T2LoopDesc *arr = t2_buckets[b];
+            u32 cnt = t2_bucket_cnt[b];
+            for (u32 i = 0; arr && i < cnt; i++) {
+                if (arr[i].state == T2_IDLE) {
+                    if (arr[i].has_pending_ic) ic_c++;
+                    if (arr[i].prio_eager_pending) pr_c++;
+                }
+            }
+        }
+        __atomic_store_n(&t2_pending_ic_cnt, ic_c, __ATOMIC_RELEASE);
+        __atomic_store_n(&t2_pending_prio_cnt, pr_c, __ATOMIC_RELEASE);
+        t2_wake_gen++;
+        pthread_cond_signal(&t2_wake_cond);
+    }
+    pthread_mutex_unlock(&t2_meta_lock);
+    free(requeue_t2);
+
+    // Enqueue any live anchors newly eligible for online Tier-3 compilation.
+    t3_sweep_and_enqueue_eligible();
+    __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
+}
+
+void tr_live_switch_tier(int new_max_tier, int new_scope) {
+    if (new_max_tier < 1) new_max_tier = 1;
+    if (new_max_tier > 3) new_max_tier = 3;
+    if (new_scope != 0) new_scope = 1;
+    int old_max = atomic_exchange_explicit(&tr_live_max_tier, new_max_tier, memory_order_acq_rel);
+    atomic_store_explicit(&tr_live_tier_scope, new_scope, memory_order_release);
+    // Always run direct-T3 downgrade check on global downgrade OR whenever per-page overrides are active.
+    tr_live_reconcile_all(new_max_tier < old_max || aot_priority_active());
+}
+
+void tr_live_apply_page_overrides(void) {
+    tr_live_reconcile_all(true);
+}
+
+// ---- Online Async t3_worker (Subprocess Lift + LLVM 23 -O3 Compile + Live Atomic Hot-Patch) ----
+
+static bool t3_path_is_exec(const char *p) { return p && p[0] && access(p, X_OK) == 0; }
+static bool t3_path_is_read(const char *p) { return p && p[0] && access(p, R_OK) == 0; }
+
+static bool t3_dir_has_llvm(const char *dir) {
+    if (!dir || !dir[0])
+        return false;
+    char p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX];
+    snprintf(p1, sizeof p1, "%s/opt", dir);
+    snprintf(p2, sizeof p2, "%s/llc", dir);
+    snprintf(p3, sizeof p3, "%s/llvm-objdump", dir);
+    return t3_path_is_exec(p1) && t3_path_is_exec(p2) && t3_path_is_exec(p3);
+}
+
+static bool t3_try_dir_tools(const char *dir, char *out_lift, size_t lift_sz,
+                             char *out_compile, size_t comp_sz) {
+    if (!dir || !dir[0])
+        return false;
+    char cand[PATH_MAX];
+    if (!out_compile[0]) {
+        snprintf(cand, sizeof cand, "%s/t3_compile.py", dir);
+        if (t3_path_is_read(cand))
+            snprintf(out_compile, comp_sz, "%s", cand);
+    }
+    if (!out_lift[0]) {
+        snprintf(cand, sizeof cand, "%s/t3_lift", dir);
+        if (t3_path_is_exec(cand)) {
+            snprintf(out_lift, lift_sz, "%s", cand);
+        } else {
+            snprintf(cand, sizeof cand, "%s/../.build/tier3/t3_lift", dir);
+            if (t3_path_is_exec(cand))
+                snprintf(out_lift, lift_sz, "%s", cand);
+        }
+    }
+    return out_lift[0] && out_compile[0];
+}
+
+static bool t3_resolve_tools(char *lift_out, size_t lift_sz,
+                             char *comp_out, size_t comp_sz,
+                             char *llvm_out, size_t llvm_sz,
+                             char *py_out, size_t py_sz) {
+    lift_out[0] = comp_out[0] = llvm_out[0] = py_out[0] = '\0';
+
+    const char *e_lift = getenv("LC_HVDBT_T3_LIFT");
+    if (t3_path_is_exec(e_lift))
+        snprintf(lift_out, lift_sz, "%s", e_lift);
+    const char *e_comp = getenv("LC_HVDBT_T3_COMPILE");
+    if (t3_path_is_read(e_comp))
+        snprintf(comp_out, comp_sz, "%s", e_comp);
+
+    const char *e_opt = getenv("LC_HVDBT_TIER3_OPT");
+    if (e_opt && e_opt[0]) {
+        struct stat st;
+        if (stat(e_opt, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                (void)t3_try_dir_tools(e_opt, lift_out, lift_sz, comp_out, comp_sz);
+            } else {
+                char dir[PATH_MAX];
+                snprintf(dir, sizeof dir, "%s", e_opt);
+                char *sl = strrchr(dir, '/');
+                if (sl) {
+                    *sl = '\0';
+                    (void)t3_try_dir_tools(dir, lift_out, lift_sz, comp_out, comp_sz);
+                }
+            }
+        }
+    }
+
+    if (!lift_out[0] || !comp_out[0]) {
+        char exe_buf[PATH_MAX];
+        exe_buf[0] = '\0';
+#ifdef __APPLE__
+        uint32_t esz = (uint32_t)sizeof exe_buf;
+        if (_NSGetExecutablePath(exe_buf, &esz) != 0)
+            exe_buf[0] = '\0';
+#else
+        ssize_t r = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1U);
+        if (r > 0) exe_buf[r] = '\0';
+#endif
+        if (exe_buf[0]) {
+            char real_exe[PATH_MAX];
+            const char *base_p = realpath(exe_buf, real_exe) ? real_exe : exe_buf;
+            char exe_dir[PATH_MAX];
+            snprintf(exe_dir, sizeof exe_dir, "%s", base_p);
+            char *sl = strrchr(exe_dir, '/');
+            if (sl) {
+                *sl = '\0';
+                static const char *const rels[] = {
+                    "%s/tier3",
+                    "%s/../tier3",
+                    "%s/../../Tier3LLVM",
+                    "%s/../Resources/Runtime/tier3",
+                    "%s/../../../Tier3LLVM",
+                };
+                for (size_t i = 0; i < sizeof(rels) / sizeof(rels[0]) && (!lift_out[0] || !comp_out[0]); i++) {
+                    char d[PATH_MAX];
+                    snprintf(d, sizeof d, rels[i], exe_dir);
+                    (void)t3_try_dir_tools(d, lift_out, lift_sz, comp_out, comp_sz);
+                }
+            }
+        }
+    }
+
+    const char *llvm_cands[] = {
+        getenv("LC_HVDBT_LLVM_BIN"),
+        getenv("HVDBT_LLVM_BIN"),
+        "/opt/homebrew/opt/llvm/bin",
+        "/usr/local/opt/llvm/bin",
+        "/usr/bin",
+    };
+    for (size_t i = 0; i < sizeof(llvm_cands) / sizeof(llvm_cands[0]); i++) {
+        if (t3_dir_has_llvm(llvm_cands[i])) {
+            snprintf(llvm_out, llvm_sz, "%s", llvm_cands[i]);
+            break;
+        }
+    }
+
+    const char *py_cands[] = {
+        getenv("LC_HVDBT_PYTHON3"),
+        "/opt/homebrew/bin/python3",
+        "/usr/bin/python3",
+        "/usr/local/bin/python3",
+    };
+    for (size_t i = 0; i < sizeof(py_cands) / sizeof(py_cands[0]); i++) {
+        if (t3_path_is_exec(py_cands[i])) {
+            snprintf(py_out, py_sz, "%s", py_cands[i]);
+            break;
+        }
+    }
+    if (!py_out[0])
+        snprintf(py_out, py_sz, "python3");
+
+    return lift_out[0] && comp_out[0] && llvm_out[0];
+}
+
+static bool t3_run_cmd_timeout(char *const argv[], u64 timeout_ms) {
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0)
+        return false;
+    (void)posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!t2_log_enabled && !t2_live_log_enabled)
+        (void)posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    pid_t pid = 0;
+    int rc = (strchr(argv[0], '/') != NULL)
+                 ? posix_spawn(&pid, argv[0], &fa, NULL, argv, environ)
+                 : posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0 || pid <= 0)
+        return false;
+
+    atomic_store_explicit(&t3_active_child_pid, pid, memory_order_release);
+    u64 start_ms = t2_now_ms();
+    int status = 0;
+    bool ok = false;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            ok = WIFEXITED(status) && (WEXITSTATUS(status) == 0);
+            break;
+        }
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (__atomic_load_n(&t3_thread_stop, __ATOMIC_ACQUIRE) || (t2_now_ms() - start_ms) >= timeout_ms) {
+            kill(pid, SIGTERM);
+            for (int k = 0; k < 20; k++) {
+                struct timespec sl = { 0, 5000000L };
+                nanosleep(&sl, NULL);
+                if (waitpid(pid, &status, WNOHANG) == pid) {
+                    pid = 0;
+                    break;
+                }
+            }
+            if (pid > 0) {
+                kill(pid, SIGKILL);
+                (void)waitpid(pid, &status, 0);
+            }
+            ok = false;
+            break;
+        }
+        struct timespec sl = { 0, 5000000L }; // 5 ms poll
+        nanosleep(&sl, NULL);
+    }
+    atomic_store_explicit(&t3_active_child_pid, (pid_t)0, memory_order_release);
+    return ok;
+}
+
+static bool t3_write_raw_page(const char *path, const u8 page[4096]) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return false;
+    size_t done = 0;
+    while (done < 4096U) {
+        ssize_t w = write(fd, page + done, 4096U - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(path);
+            return false;
+        }
+        done += (size_t)w;
+    }
+    if (close(fd) != 0) {
+        unlink(path);
+        return false;
+    }
+    return true;
+}
+
+static u8 *t3_read_whole_file(const char *path, size_t *out_sz) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > (off_t)(4U << 20)) {
+        close(fd);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    u8 *buf = (u8 *)malloc(sz);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    size_t done = 0;
+    while (done < sz) {
+        ssize_t r = read(fd, buf + done, sz - done);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (r == 0)
+            break;
+        done += (size_t)r;
+    }
+    close(fd);
+    if (done != sz) {
+        free(buf);
+        return NULL;
+    }
+    *out_sz = sz;
+    return buf;
+}
+
+static void t3_process_job(const T3Job *job) {
+    // Skip quickly if anchor died while waiting in FIFO.
+    bool still_alive = false;
+    pthread_mutex_lock(&t2_anchor_lock);
+    if (job->anchor_idx < t2_anchor_cnt) {
+        T2TierAnchor *a = t2_anchors[job->anchor_idx];
+        if (a && !a->dead && a->t1_idx == job->t1_idx && a->epoch == job->epoch && a->t3_code_va == 0ULL) {
+            a->t3_queued = false;
+            a->t3_attempted = true;
+            still_alive = true;
+        }
+    }
+    pthread_mutex_unlock(&t2_anchor_lock);
+    if (!still_alive)
+        return;
+
+    char lift_path[PATH_MAX], comp_path[PATH_MAX], llvm_dir[PATH_MAX], py_path[PATH_MAX];
+    if (!t3_resolve_tools(lift_path, sizeof lift_path, comp_path, sizeof comp_path,
+                          llvm_dir, sizeof llvm_dir, py_path, sizeof py_path)) {
+        if (t2_log_enabled || t2_live_log_enabled)
+            fprintf(stderr, "[hvdbt-live-t3] tools unavailable (set LC_HVDBT_TIER3_OPT / LC_HVDBT_LLVM_BIN)\n");
+        pthread_mutex_lock(&t2_anchor_lock);
+        if (job->anchor_idx < t2_anchor_cnt && t2_anchors[job->anchor_idx] &&
+            t2_anchors[job->anchor_idx]->t1_idx == job->t1_idx &&
+            t2_anchors[job->anchor_idx]->epoch == job->epoch)
+            t2_anchors[job->anchor_idx]->t3_failed = true;
+        pthread_mutex_unlock(&t2_anchor_lock);
+        atomic_fetch_add_explicit(&t3_stat_errors, 1ULL, memory_order_relaxed);
+        return;
+    }
+
+    u64 seq = atomic_fetch_add_explicit(&t3_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
+    long pid_l = (long)getpid();
+    char raw_p[256], ll_p[256], opt_ll_p[256], obj_p[256], meta_p[256], json_p[256], t3bin_p[256];
+    snprintf(raw_p,    sizeof raw_p,    "/tmp/hvdbt-live-t3-%ld-%llu.raw",    pid_l, (unsigned long long)seq);
+    snprintf(ll_p,     sizeof ll_p,     "/tmp/hvdbt-live-t3-%ld-%llu.ll",     pid_l, (unsigned long long)seq);
+    snprintf(opt_ll_p, sizeof opt_ll_p, "/tmp/hvdbt-live-t3-%ld-%llu.opt.ll", pid_l, (unsigned long long)seq);
+    snprintf(obj_p,    sizeof obj_p,    "/tmp/hvdbt-live-t3-%ld-%llu.o",      pid_l, (unsigned long long)seq);
+    snprintf(meta_p,   sizeof meta_p,   "/tmp/hvdbt-live-t3-%ld-%llu.meta",   pid_l, (unsigned long long)seq);
+    snprintf(json_p,   sizeof json_p,   "/tmp/hvdbt-live-t3-%ld-%llu.json",   pid_l, (unsigned long long)seq);
+    snprintf(t3bin_p,  sizeof t3bin_p,  "/tmp/hvdbt-live-t3-%ld-%llu.t3bin",  pid_l, (unsigned long long)seq);
+
+    bool ok = false;
+    u8 *bin_buf = NULL;
+    size_t bin_sz = 0;
+    u32 *code_aligned = NULL;
+    PcMap *pcm_aligned = NULL;
+    AotReloc *reloc_aligned = NULL;
+
+    if (!t3_write_raw_page(raw_p, job->page_snap))
+        goto cleanup;
+
+    bool is_32 = job->compat || job->legacy32;
+    u64 rip_u = is_32 ? (job->head_rip & 0xFFFFFFFFULL) : job->head_rip;
+    u64 base_u = rip_u & ~0xFFFULL;
+    char base_hex[32], rip_hex[32];
+    snprintf(base_hex, sizeof base_hex, "0x%llx", (unsigned long long)base_u);
+    snprintf(rip_hex,  sizeof rip_hex,  "0x%llx", (unsigned long long)rip_u);
+
+    char *lift_argv[16];
+    int la = 0;
+    lift_argv[la++] = lift_path;
+    lift_argv[la++] = "--raw";
+    lift_argv[la++] = raw_p;
+    lift_argv[la++] = "--base";
+    lift_argv[la++] = base_hex;
+    lift_argv[la++] = "--rip";
+    lift_argv[la++] = rip_hex;
+    if (job->legacy32)
+        lift_argv[la++] = "--legacy32";
+    else if (job->compat)
+        lift_argv[la++] = "--compat";
+    lift_argv[la++] = "--out-ll";
+    lift_argv[la++] = ll_p;
+    lift_argv[la++] = "--out-meta";
+    lift_argv[la++] = meta_p;
+    lift_argv[la] = NULL;
+
+    if (!t3_run_cmd_timeout(lift_argv, T3_SUBPROC_TIMEOUT_MS))
+        goto cleanup;
+
+    char *comp_argv[16];
+    int ca = 0;
+    comp_argv[ca++] = py_path;
+    comp_argv[ca++] = comp_path;
+    comp_argv[ca++] = "--ll";
+    comp_argv[ca++] = ll_p;
+    comp_argv[ca++] = "--meta";
+    comp_argv[ca++] = meta_p;
+    comp_argv[ca++] = "--out";
+    comp_argv[ca++] = json_p;
+    comp_argv[ca++] = "--llvm-bin";
+    comp_argv[ca++] = llvm_dir;
+    comp_argv[ca] = NULL;
+
+    if (!t3_run_cmd_timeout(comp_argv, T3_SUBPROC_TIMEOUT_MS))
+        goto cleanup;
+
+    bin_buf = t3_read_whole_file(t3bin_p, &bin_sz);
+    if (!bin_buf || bin_sz < sizeof(LiveT3BinHdr) + 4096U)
+        goto cleanup;
+
+    LiveT3BinHdr hdr;
+    memcpy(&hdr, bin_buf, sizeof hdr);
+    if (memcmp(hdr.magic, "HVDBTT3B", 8) != 0 ||
+        hdr.code_words == 0 || hdr.code_words > 12288U ||
+        hdr.pcm_count == 0 || hdr.pcm_count > 1536U ||
+        hdr.reloc_count > AOT_MAX_RELOCS_PER_BLOCK)
+        goto cleanup;
+
+    size_t off = sizeof(LiveT3BinHdr);
+    const u8 *page_p = bin_buf + off;
+    off += 4096U;
+    size_t code_bytes = (size_t)hdr.code_words * sizeof(u32);
+    size_t pcm_bytes = (size_t)hdr.pcm_count * sizeof(PcMap);
+    size_t reloc_bytes = (size_t)hdr.reloc_count * sizeof(AotReloc);
+    if (off + code_bytes + pcm_bytes + reloc_bytes > bin_sz)
+        goto cleanup;
+    if (aot_hash_page(page_p) != job->page_hash)
+        goto cleanup;
+
+    code_aligned = (u32 *)malloc(code_bytes);
+    pcm_aligned = (PcMap *)malloc(pcm_bytes);
+    reloc_aligned = reloc_bytes ? (AotReloc *)malloc(reloc_bytes) : NULL;
+    if (!code_aligned || !pcm_aligned || (reloc_bytes && !reloc_aligned))
+        goto cleanup;
+    memcpy(code_aligned, bin_buf + off, code_bytes); off += code_bytes;
+    memcpy(pcm_aligned, bin_buf + off, pcm_bytes); off += pcm_bytes;
+    if (reloc_bytes) memcpy(reloc_aligned, bin_buf + off, reloc_bytes);
+
+    AotBlockView view;
+    memset(&view, 0, sizeof view);
+    view.key = job->t2_key;
+    view.key.page_hash = job->page_hash;
+    view.key.page_offset = hdr.page_offset;
+    view.orig_rip = is_32 ? (u64)(u32)hdr.head_rip : hdr.head_rip;
+    view.code = code_aligned;
+    view.code_words = hdr.code_words;
+    view.pcm = pcm_aligned;
+    view.pcm_count = (u16)hdr.pcm_count;
+    view.relocs = reloc_aligned;
+    view.reloc_count = (u16)hdr.reloc_count;
+    view.read_off = hdr.min_off;
+    view.read_bytes = hdr.span_bytes;
+    view.t2_patch_word_off = AOT_NO_PATCH_WORD;
+    view.t2_head_off = 0;
+    view.t2_min_off = hdr.min_off;
+    view.t2_span_bytes = hdr.span_bytes;
+    view.priority = AOT_PRIO_TIER3;
+    view.has_t2_meta = false;
+
+    u16 soff = hdr.min_off;
+    u16 slen = hdr.span_bytes;
+    if (slen == 0 || (u32)soff + slen > 4096U) {
+        soff = 0;
+        slen = 4096U;
+    }
+
+    u32 *t3_ptr = NULL;
+    u64 t3_va = 0ULL;
+    bool patched_live = false;
+    bool pub_ok = tr_t3_publish_live(job->t1_idx, job->part, job->p0_slot, job->epoch,
+                                     job->head_rip, job->key, job->cpl, job->compat,
+                                     job->t1_patch_word, job->frame0,
+                                     soff, slen, job->page_snap + soff,
+                                     &view, true, &t3_ptr, &t3_va, &patched_live);
+    if (pub_ok) {
+        ok = true;
+        u32 t3_opts = TR_OPT_BIT_T3_LLVM | TR_OPT_BIT_AOT_PIN;
+        if (job->legacy32) t3_opts |= TR_OPT_BIT_LEGACY32;
+        else if (job->compat) t3_opts |= TR_OPT_BIT_COMPAT32;
+
+        pthread_mutex_lock(&t2_anchor_lock);
+        if (job->anchor_idx < t2_anchor_cnt) {
+            T2TierAnchor *a = t2_anchors[job->anchor_idx];
+            if (a && !a->dead && a->t1_idx == job->t1_idx && a->epoch == job->epoch) {
+                a->t3_code_ptr = t3_ptr;
+                a->t3_code_va = t3_va;
+                if (patched_live)
+                    a->active_tier = 3U;
+                a->opt_bits |= t3_opts;
+                a->t3_failed = false;
+                a->last_seen_ms = t2_now_ms();
+            }
+        }
+        pthread_mutex_unlock(&t2_anchor_lock);
+
+        atomic_fetch_add_explicit(&t3_stat_compiled_live, 1ULL, memory_order_relaxed);
+        if (patched_live)
+            atomic_fetch_add_explicit(&t3_stat_hotpatched_live, 1ULL, memory_order_relaxed);
+        __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
+
+        // Persist as AOT_PRIO_TIER3 = 4 so next boot hits at 0 ms!
+        bool also_t1 = (hdr.t3_flags & T3BIN_FLAG_AS_T1) != 0;
+        (void)tr_aot_record_t3_live(&view, also_t1);
+
+        if (t2_log_enabled || t2_live_log_enabled) {
+            fprintf(stderr,
+                    "[hvdbt-live-t3] HOTPATCHED rip=0x%llx ph=%016llx mode=%s words=%u patched=%d\n",
+                    (unsigned long long)job->head_rip, (unsigned long long)job->page_hash,
+                    job->legacy32 ? "leg32" : (job->compat ? "compat32" : "x64"),
+                    hdr.code_words, patched_live ? 1 : 0);
+        }
+    }
+
+cleanup:
+    unlink(raw_p);
+    unlink(ll_p);
+    unlink(opt_ll_p);
+    unlink(obj_p);
+    unlink(meta_p);
+    unlink(json_p);
+    unlink(t3bin_p);
+    free(bin_buf);
+    free(code_aligned);
+    free(pcm_aligned);
+    free(reloc_aligned);
+
+    if (!ok) {
+        pthread_mutex_lock(&t2_anchor_lock);
+        if (job->anchor_idx < t2_anchor_cnt) {
+            T2TierAnchor *a = t2_anchors[job->anchor_idx];
+            if (a && a->t1_idx == job->t1_idx && a->epoch == job->epoch)
+                a->t3_failed = true;
+        }
+        pthread_mutex_unlock(&t2_anchor_lock);
+        if (!__atomic_load_n(&t3_thread_stop, __ATOMIC_ACQUIRE))
+            atomic_fetch_add_explicit(&t3_stat_errors, 1ULL, memory_order_relaxed);
+    }
+}
+
+static void *t3_worker_main(void *arg) {
+    (void)arg;
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+    T3Job *job = (T3Job *)malloc(sizeof(T3Job));
+    for (;;) {
+        pthread_mutex_lock(&t3_q_lock);
+        while (t3_q_count == 0 && !__atomic_load_n(&t3_thread_stop, __ATOMIC_ACQUIRE))
+            t2_cond_timedwait_us(&t3_q_cond, &t3_q_lock, 100000U);
+        if (__atomic_load_n(&t3_thread_stop, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&t3_q_lock);
+            break;
+        }
+        bool have = false;
+        if (t3_q_count > 0 && t3_q_ring && job) {
+            *job = t3_q_ring[t3_q_head];
+            t3_q_head = (t3_q_head + 1U) % T3_QUEUE_CAP;
+            t3_q_count--;
+            have = true;
+        }
+        pthread_mutex_unlock(&t3_q_lock);
+
+        if (have) {
+            atomic_store_explicit(&t3_busy_flag, 1, memory_order_release);
+            t2_live_write_status(t2_now_ms());
+            t3_process_job(job);
+            atomic_store_explicit(&t3_busy_flag, 0, memory_order_release);
+            t2_live_write_status(t2_now_ms());
+        }
+    }
+    free(job);
+    pthread_mutex_lock(&t3_q_lock);
+    t3_worker_exited = true;
+    t3_thread_started = false;
+    pthread_cond_broadcast(&t3_exit_cond);
+    pthread_mutex_unlock(&t3_q_lock);
+    return NULL;
+}
+
+static void t3_ensure_worker_started(void) {
+    pthread_mutex_lock(&t3_q_lock);
+    if (!t3_thread_started && !__atomic_load_n(&t3_thread_stop, __ATOMIC_ACQUIRE)) {
+        t3_worker_exited = false;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+        if (pthread_create(&t3_thread, &attr, t3_worker_main, NULL) == 0) {
+            pthread_detach(t3_thread);
+            t3_thread_started = true;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    pthread_mutex_unlock(&t3_q_lock);
+}
+
+// ---- Atomic <LC_HVDBT_LIVE_CTL>.status JSON Writer (including per-page hot_pages[]) ----
+
+typedef struct {
+    u64 page_hash;
+    u32 t1;
+    u32 t2;
+    u32 t3;
+    u32 pinned;
+    u8  active_tier;
+    u32 aot_hits;
+    u32 opt_bits;
+    u64 last_seen_ms;
+} HotPageAgg;
+
+static int hot_page_cmp_desc(const void *pa, const void *pb) {
+    const HotPageAgg *a = (const HotPageAgg *)pa;
+    const HotPageAgg *b = (const HotPageAgg *)pb;
+    if (a->active_tier != b->active_tier) return (b->active_tier > a->active_tier) ? 1 : -1;
+    u32 ah = a->t3 + a->t2, bh = b->t3 + b->t2;
+    if (ah != bh) return (bh > ah) ? 1 : -1;
+    if (a->aot_hits != b->aot_hits) return (b->aot_hits > a->aot_hits) ? 1 : -1;
+    if (a->t1 != b->t1) return (b->t1 > a->t1) ? 1 : -1;
+    if (a->last_seen_ms != b->last_seen_ms) return (b->last_seen_ms > a->last_seen_ms) ? 1 : -1;
+    return (a->page_hash < b->page_hash) ? -1 : (a->page_hash > b->page_hash ? 1 : 0);
+}
+
+static void t2_live_write_status(u64 now_ms) {
+    if (!t2_live_status_path[0])
+        return;
+    pthread_mutex_lock(&t2_status_write_lock);
+
+    u32 anchors_total = 0, anchors_t1 = 0, anchors_t2 = 0, anchors_t3 = 0;
+    u32 agg_cap = 64, agg_n = 0;
+    HotPageAgg *agg = (HotPageAgg *)calloc(agg_cap, sizeof(HotPageAgg));
+
+    pthread_mutex_lock(&t2_anchor_lock);
+    for (u32 i = 0; i < t2_anchor_cnt; i++) {
+        const T2TierAnchor *a = t2_anchors[i];
+        if (!a || a->dead)
+            continue;
+        anchors_total++;
+        if (a->active_tier == 3U) anchors_t3++;
+        else if (a->active_tier == 2U) anchors_t2++;
+        else anchors_t1++;
+
+        if (!agg || a->page_hash == 0ULL)
+            continue;
+        u32 idx = agg_n;
+        for (u32 j = 0; j < agg_n; j++) {
+            if (agg[j].page_hash == a->page_hash) { idx = j; break; }
+        }
+        if (idx == agg_n) {
+            if (agg_n == agg_cap) {
+                u32 ncap = agg_cap * 2U;
+                HotPageAgg *na = (HotPageAgg *)realloc(agg, (size_t)ncap * sizeof(HotPageAgg));
+                if (!na) continue;
+                agg = na;
+                agg_cap = ncap;
+            }
+            memset(&agg[idx], 0, sizeof(HotPageAgg));
+            agg[idx].page_hash = a->page_hash;
+            agg_n++;
+        }
+        HotPageAgg *hp = &agg[idx];
+        if (a->active_tier == 3U) hp->t3++;
+        else if (a->active_tier == 2U) hp->t2++;
+        else hp->t1++;
+        if (a->active_tier > hp->active_tier)
+            hp->active_tier = a->active_tier;
+        u8 prio_t = aot_priority_lookup(a->page_hash);
+        if ((a->opt_bits & TR_OPT_BIT_AOT_PIN) || a->t3_code_va != 0ULL || aot_prio_is_max_t2(prio_t))
+            hp->pinned++;
+        hp->opt_bits |= a->opt_bits;
+        if (a->t3_code_va != 0ULL) hp->opt_bits |= TR_OPT_BIT_T3_LLVM;
+        if (a->t2_code_va != 0ULL) hp->opt_bits |= TR_OPT_BIT_T2_LOOP;
+        if (a->last_seen_ms > hp->last_seen_ms)
+            hp->last_seen_ms = a->last_seen_ms;
+    }
+    pthread_mutex_unlock(&t2_anchor_lock);
+
+    // Merge per-page live AOT hits & direct-T3 activity.
+    pthread_mutex_lock(&t2_page_act_lock);
+    for (u32 i = 0; agg && i < T2_PAGE_ACT_CAP; i++) {
+        const TrPageActivity *act = &t2_page_act[i];
+        if (act->page_hash == 0ULL)
+            continue;
+        if (act->aot_hits == 0U && act->t3_direct == 0U && act->opt_bits == 0U)
+            continue;
+        u32 idx = agg_n;
+        for (u32 j = 0; j < agg_n; j++) {
+            if (agg[j].page_hash == act->page_hash) { idx = j; break; }
+        }
+        if (idx == agg_n) {
+            if (act->aot_hits == 0U && act->t3_direct == 0U)
+                continue;
+            if (agg_n == agg_cap) {
+                u32 ncap = agg_cap * 2U;
+                HotPageAgg *na = (HotPageAgg *)realloc(agg, (size_t)ncap * sizeof(HotPageAgg));
+                if (!na) continue;
+                agg = na;
+                agg_cap = ncap;
+            }
+            memset(&agg[idx], 0, sizeof(HotPageAgg));
+            agg[idx].page_hash = act->page_hash;
+            agg_n++;
+        }
+        HotPageAgg *hp = &agg[idx];
+        hp->aot_hits += act->aot_hits;
+        hp->t3 += act->t3_direct;
+        if (act->t3_direct > 0 && hp->active_tier < 3U)
+            hp->active_tier = 3U;
+        if (hp->active_tier == 0U)
+            hp->active_tier = 1U;
+        if (hp->pinned == 0U && act->pinned_hits > 0U)
+            hp->pinned = act->pinned_hits;
+        else if (act->t3_direct > 0U)
+            hp->pinned += act->t3_direct;
+        hp->opt_bits |= act->opt_bits;
+        if (act->last_seen_ms > hp->last_seen_ms)
+            hp->last_seen_ms = act->last_seen_ms;
+    }
+    pthread_mutex_unlock(&t2_page_act_lock);
+
+    if (agg && agg_n > 1U)
+        qsort(agg, agg_n, sizeof(HotPageAgg), hot_page_cmp_desc);
+    if (agg_n > 512U)
+        agg_n = 512U;
+
+    pthread_mutex_lock(&t3_q_lock);
+    u32 q_depth = t3_q_count;
+    pthread_mutex_unlock(&t3_q_lock);
+
+    AotPriorityStats ps = aot_priority_get_stats();
+    int max_t = atomic_load_explicit(&tr_live_max_tier, memory_order_acquire);
+    int scope = atomic_load_explicit(&tr_live_tier_scope, memory_order_acquire);
+    int t3_en = atomic_load_explicit(&tr_live_t3_enable, memory_order_acquire);
+    int t3_busy = atomic_load_explicit(&t3_busy_flag, memory_order_acquire);
+    u64 c_live = atomic_load_explicit(&t3_stat_compiled_live, memory_order_relaxed);
+    u64 h_live = atomic_load_explicit(&t3_stat_hotpatched_live, memory_order_relaxed);
+    u64 t3_err = atomic_load_explicit(&t3_stat_errors, memory_order_relaxed);
+    u64 t2_prom = __atomic_load_n(&t2_stat_promoted, __ATOMIC_RELAXED);
+    u64 hot_rec = t2_count_hot_recent(now_ms);
+    u64 seq_out = t2_live_ctl_last_seq;
+
+    char tmp_path[PATH_MAX + 32];
+    snprintf(tmp_path, sizeof tmp_path, "%s.tmp.%ld", t2_live_status_path, (long)getpid());
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        FILE *fp = fdopen(fd, "wb");
+        if (fp) {
+            fprintf(fp,
+                    "{\"seq\":%llu,\"active_max_tier\":%d,\"tier_scope\":\"%s\",\"t3_enable\":%s,"
+                    "\"anchors_total\":%u,\"anchors_t1\":%u,\"anchors_t2\":%u,\"anchors_t3\":%u,"
+                    "\"t3_queue_depth\":%u,\"t3_compiled_live\":%llu,\"t3_hotpatched_live\":%llu,"
+                    "\"t3_errors\":%llu,\"t3_busy\":%s,\"t2_promotions_total\":%llu,"
+                    "\"t2_hot_recent\":%llu,\"prio_pages_loaded\":%llu,\"prio_tier3_pages\":%llu,"
+                    "\"hot_pages\":[",
+                    (unsigned long long)seq_out,
+                    max_t,
+                    scope ? "all" : "priority",
+                    t3_en ? "true" : "false",
+                    anchors_total, anchors_t1, anchors_t2, anchors_t3,
+                    q_depth,
+                    (unsigned long long)c_live,
+                    (unsigned long long)h_live,
+                    (unsigned long long)t3_err,
+                    t3_busy ? "true" : "false",
+                    (unsigned long long)t2_prom,
+                    (unsigned long long)hot_rec,
+                    (unsigned long long)ps.pages_loaded,
+                    (unsigned long long)ps.tier3_pages);
+            for (u32 i = 0; i < agg_n; i++) {
+                const HotPageAgg *hp = &agg[i];
+                u8 pt = aot_priority_lookup(hp->page_hash);
+                u32 ob = hp->opt_bits;
+                if (aot_prio_is_max_t2(pt))
+                    ob |= TR_OPT_BIT_AOT_PIN;
+                fprintf(fp, "%s{\"ph\":\"%016llx\",\"t1\":%u,\"t2\":%u,\"t3\":%u,\"pinned\":%u,\"active_tier\":%u,\"aot_hits\":%u,\"opts\":[",
+                        i ? "," : "",
+                        (unsigned long long)hp->page_hash,
+                        hp->t1, hp->t2, hp->t3, hp->pinned, (unsigned)hp->active_tier, hp->aot_hits);
+                int oc = 0;
+                if (ob & TR_OPT_BIT_T3_LLVM)    fprintf(fp, "%s\"T3-LLVM\"",    oc++ ? "," : "");
+                if (ob & TR_OPT_BIT_T2_MAX)     fprintf(fp, "%s\"T2-Max\"",     oc++ ? "," : "");
+                if (ob & TR_OPT_BIT_T2_LOOP)    fprintf(fp, "%s\"T2-Loop\"",    oc++ ? "," : "");
+                if (ob & TR_OPT_BIT_AOT_PIN)    fprintf(fp, "%s\"AOT-Pin\"",    oc++ ? "," : "");
+                if (ob & TR_OPT_BIT_X87_RES)    fprintf(fp, "%s\"x87-Res\"",    oc++ ? "," : "");
+                if (ob & TR_OPT_BIT_INLINE_PIC) fprintf(fp, "%s\"Inline-PIC\"", oc++ ? "," : "");
+                if (ob & TR_OPT_BIT_YMM_CACHE)  fprintf(fp, "%s\"YMM-Cache\"",  oc++ ? "," : "");
+                if (ob & TR_OPT_BIT_COMPAT32)   fprintf(fp, "%s\"Compat32\"",   oc++ ? "," : "");
+                if (ob & TR_OPT_BIT_LEGACY32)   fprintf(fp, "%s\"Legacy32\"",   oc++ ? "," : "");
+                fputs("]}", fp);
+            }
+            fputs("]}\n", fp);
+            fflush(fp);
+            fclose(fp);
+            if (rename(tmp_path, t2_live_status_path) != 0)
+                unlink(tmp_path);
+        } else {
+            close(fd);
+            unlink(tmp_path);
+        }
+    }
+    t2_live_last_status_ms = now_ms;
+    t2_live_last_status_gen = __atomic_load_n(&t2_anchor_change_gen, __ATOMIC_RELAXED);
+    free(agg);
+    pthread_mutex_unlock(&t2_status_write_lock);
+}
+
+static char *t2_trim_ws(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = '\0';
+    return s;
+}
+
+static void t2_live_ctl_poll(u64 now_ms, bool force_status) {
+    bool status_dirty = force_status;
+
+    if (t2_live_ctl_path[0]) {
+        struct stat st;
+        if (stat(t2_live_ctl_path, &st) == 0 && S_ISREG(st.st_mode)) {
+            int64_t mt = t2_stat_mtime_ns(&st);
+            bool changed = !t2_live_ctl_have_stat ||
+                           mt != t2_live_ctl_mtime_ns ||
+                           st.st_size != t2_live_ctl_size ||
+                           st.st_ino != t2_live_ctl_ino;
+            if (changed) {
+                t2_live_ctl_have_stat = true;
+                t2_live_ctl_mtime_ns = mt;
+                t2_live_ctl_size = st.st_size;
+                t2_live_ctl_ino = st.st_ino;
+
+                FILE *fp = fopen(t2_live_ctl_path, "rb");
+                if (fp) {
+                    bool has_seq = false, has_max = false, has_scope = false, has_t3 = false, has_prio = false;
+                    u64 seq = 0;
+                    int max_t = atomic_load_explicit(&tr_live_max_tier, memory_order_relaxed);
+                    int scope = atomic_load_explicit(&tr_live_tier_scope, memory_order_relaxed);
+                    int t3_en = atomic_load_explicit(&tr_live_t3_enable, memory_order_relaxed);
+                    char prio_p[PATH_MAX];
+                    prio_p[0] = '\0';
+
+                    char line[PATH_MAX + 64];
+                    while (fgets(line, sizeof line, fp)) {
+                        char *s = t2_trim_ws(line);
+                        if (!s[0] || s[0] == '#')
+                            continue;
+                        char *eq = strchr(s, '=');
+                        if (!eq)
+                            continue;
+                        *eq = '\0';
+                        char *k = t2_trim_ws(s);
+                        char *v = t2_trim_ws(eq + 1);
+                        if (!strcmp(k, "seq")) {
+                            seq = strtoull(v, NULL, 0);
+                            has_seq = true;
+                        } else if (!strcmp(k, "max_tier")) {
+                            int mv = atoi(v);
+                            if (mv >= 1 && mv <= 3) { max_t = mv; has_max = true; }
+                        } else if (!strcmp(k, "tier_scope")) {
+                            if (!strcmp(v, "all") || !strcmp(v, "1")) { scope = 1; has_scope = true; }
+                            else if (!strcmp(v, "priority") || !strcmp(v, "0")) { scope = 0; has_scope = true; }
+                        } else if (!strcmp(k, "t3_enable")) {
+                            if (!strcmp(v, "1") || !strcmp(v, "true") || !strcmp(v, "yes")) { t3_en = 1; has_t3 = true; }
+                            else if (!strcmp(v, "0") || !strcmp(v, "false") || !strcmp(v, "no")) { t3_en = 0; has_t3 = true; }
+                        } else if (!strcmp(k, "prio_reload") && v[0]) {
+                            snprintf(prio_p, sizeof prio_p, "%s", v);
+                            has_prio = true;
+                        }
+                    }
+                    fclose(fp);
+
+                    bool should_apply = has_seq ? (!t2_live_ctl_seen_seq || seq > t2_live_ctl_last_seq) : true;
+                    if (should_apply) {
+                        if (has_seq) {
+                            t2_live_ctl_last_seq = seq;
+                            t2_live_ctl_seen_seq = true;
+                        }
+                        if (has_prio) {
+                            if (aot_priority_load_file(prio_p)) {
+                                snprintf(t2_live_prio_path, sizeof t2_live_prio_path, "%s", prio_p);
+                                struct stat pst;
+                                if (stat(t2_live_prio_path, &pst) == 0) {
+                                    t2_live_prio_have_stat = true;
+                                    t2_live_prio_mtime_ns = t2_stat_mtime_ns(&pst);
+                                    t2_live_prio_size = pst.st_size;
+                                    t2_live_prio_ino = pst.st_ino;
+                                }
+                            }
+                        }
+                        if (has_t3)
+                            atomic_store_explicit(&tr_live_t3_enable, t3_en, memory_order_release);
+                        if (has_max || has_scope || has_prio || has_t3)
+                            tr_live_switch_tier(max_t, scope);
+                        status_dirty = true;
+                        if (t2_log_enabled || t2_live_log_enabled) {
+                            fprintf(stderr,
+                                    "[hvdbt-live-ctl] applied seq=%llu max_tier=%d scope=%s t3_enable=%d prio=%s\n",
+                                    (unsigned long long)t2_live_ctl_last_seq,
+                                    max_t, scope ? "all" : "priority", t3_en,
+                                    has_prio ? prio_p : "-");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also auto-hot-reload HVPRIO01 whenever LC_HVDBT_PRIORITY_PAGES (or last prio_reload) file mtime changes!
+    if (t2_live_prio_path[0]) {
+        struct stat pst;
+        if (stat(t2_live_prio_path, &pst) == 0 && S_ISREG(pst.st_mode)) {
+            int64_t pmt = t2_stat_mtime_ns(&pst);
+            bool pchanged = !t2_live_prio_have_stat ||
+                            pmt != t2_live_prio_mtime_ns ||
+                            pst.st_size != t2_live_prio_size ||
+                            pst.st_ino != t2_live_prio_ino;
+            if (pchanged) {
+                t2_live_prio_have_stat = true;
+                t2_live_prio_mtime_ns = pmt;
+                t2_live_prio_size = pst.st_size;
+                t2_live_prio_ino = pst.st_ino;
+                if (aot_priority_load_file(t2_live_prio_path)) {
+                    tr_live_apply_page_overrides();
+                    status_dirty = true;
+                }
+            }
+        }
+    }
+
+    if (t2_live_status_path[0]) {
+        u64 cur_gen = __atomic_load_n(&t2_anchor_change_gen, __ATOMIC_RELAXED);
+        bool gen_changed = (cur_gen != t2_live_last_status_gen) && (now_ms - t2_live_last_status_ms >= 100ULL);
+        bool periodic = (now_ms - t2_live_last_status_ms >= 1000ULL);
+        if (status_dirty || gen_changed || periodic)
+            t2_live_write_status(now_ms);
+    }
+}
+
 static void *t2_worker_main(void *arg);
 
 static void t2_ensure_worker_started(void) {
@@ -5249,12 +6834,16 @@ static void t2_recount_pending_ic_locked(void) {
 
 static void *t2_worker_main(void *arg) {
     (void)arg;
+#ifdef __APPLE__
     pthread_set_qos_class_self_np(t2_old_promo ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
+#endif
     const u32 base_us = t2_old_promo ? T2_OLD_POLL_US : T2_POLL_US;
-    const u32 max_us = t2_old_promo ? 1000000U : 50000U;
+    const u32 max_us = (t2_live_ctl_path[0] || t2_live_prio_path[0]) ? 50000U : (t2_old_promo ? 1000000U : 50000U);
     u32 poll_us = __atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) ? 200U : base_us;
     const int batch_max = t2_old_promo ? 4 : 16;
     u32 last_wake_gen = 0;
+    u64 last_ctl_poll_ms = 0;
+    bool first_ctl = true;
 
     for (;;) {
         bool stopping = __atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE);
@@ -5265,16 +6854,12 @@ static void *t2_worker_main(void *arg) {
         bool fresh_ic_wake = false;
         bool woke_by_signal = false;
         if (!has_prio_now) {
-            struct timespec ts = {
-                (time_t)(poll_us / 1000000U),
-                (long)((poll_us % 1000000U) * 1000U)
-            };
             pthread_mutex_lock(&t2_meta_lock);
             if (t2_wake_gen == last_wake_gen &&
                 __atomic_load_n(&t2_pending_prio_cnt, __ATOMIC_ACQUIRE) == 0 &&
                 !__atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE)) {
                 t2_worker_sleeping = true;
-                pthread_cond_timedwait_relative_np(&t2_wake_cond, &t2_meta_lock, &ts);
+                t2_cond_timedwait_us(&t2_wake_cond, &t2_meta_lock, poll_us);
                 t2_worker_sleeping = false;
             }
             if (t2_wake_gen != last_wake_gen) {
@@ -5299,6 +6884,18 @@ static void *t2_worker_main(void *arg) {
             poll_us = (poll_us < max_us / 2U) ? (poll_us * 2U) : max_us;
             continue;
         }
+
+        // Poll LC_HVDBT_LIVE_CTL & HVPRIO01 mtime every ~50ms with zero I/O when unchanged.
+        if (!stopping && (t2_live_ctl_path[0] || t2_live_prio_path[0])) {
+            u64 ctl_now = t2_now_ms();
+            if (first_ctl || ctl_now - last_ctl_poll_ms >= 50ULL) {
+                last_ctl_poll_ms = ctl_now;
+                t2_live_ctl_poll(ctl_now, first_ctl);
+                first_ctl = false;
+                has_prio_now = __atomic_load_n(&t2_pending_prio_cnt, __ATOMIC_ACQUIRE) != 0;
+            }
+        }
+
         u32 vc = __atomic_load_n(&t2_ctx->vcpu_count, __ATOMIC_RELAXED);
         if (vc == 0) vc = 1;
         if (vc > MAX_VCPUS) vc = MAX_VCPUS;
@@ -5342,6 +6939,10 @@ static void *t2_worker_main(void *arg) {
                     T2LoopDesc *ld = &arr[i];
                     if (ld->state != T2_IDLE || !ld->prio_eager_pending)
                         continue;
+                    if (tr_effective_max_tier_for_page(ld->page0_hash) < 2) {
+                        ld->prio_eager_pending = false;
+                        continue;
+                    }
                     if (batch_n < prio_batch_max && ld->attempts < 2) {
                         ld->prio_eager_pending = false;
                         ld->state = T2_COMPILING;
@@ -5385,7 +6986,9 @@ static void *t2_worker_main(void *arg) {
                     } else {
                         ld->hits++;
                     }
-                    bool hot_now = (ld->prio_tier >= 1 && ld->hits >= 1U) ||
+                    if (tr_effective_max_tier_for_page(ld->page0_hash) < 2)
+                        continue;
+                    bool hot_now = (aot_prio_is_boosted(ld->prio_tier) && ld->hits >= 1U) ||
                                    (fast_burst_ok && ld->has_backedge && ld->hits >= 1U) ||
                                    (ld->hits >= t2_hit_thresh) ||
                                    (fast_burst_ok && ld->hits >= 2U && (now - ld->first_hit_ms) <= fast_ms);
@@ -5410,6 +7013,8 @@ static void *t2_worker_main(void *arg) {
                 for (u32 i = 0; i < cnt; i++) {
                     T2LoopDesc *ld = &arr[i];
                     if (ld->state != T2_IDLE || !ld->has_pending_ic)
+                        continue;
+                    if (tr_effective_max_tier_for_page(ld->page0_hash) < 2)
                         continue;
                     bool ready = false;
                     for (u8 k = 0; k < ld->rp.ic_cnt && k < T2_MAX_IC_SITES; k++) {
@@ -5463,6 +7068,8 @@ static void *t2_worker_main(void *arg) {
             pthread_mutex_unlock(&t2_meta_lock);
         }
     }
+    if (t2_live_status_path[0])
+        t2_live_write_status(t2_now_ms());
     pthread_mutex_lock(&t2_meta_lock);
     t2_worker_exited = true;
     t2_thread_started = false;
@@ -5472,6 +7079,20 @@ static void *t2_worker_main(void *arg) {
 }
 
 void t2_quiesce_for_exit(void) {
+    // 1. Stop t3_worker first (terminating any in-flight t3_lift/t3_compile subprocess cleanly).
+    pthread_mutex_lock(&t3_q_lock);
+    if (t3_thread_started && !t3_worker_exited) {
+        __atomic_store_n(&t3_thread_stop, true, __ATOMIC_RELEASE);
+        pid_t cpid = atomic_load_explicit(&t3_active_child_pid, memory_order_acquire);
+        if (cpid > 0)
+            kill(cpid, SIGTERM);
+        pthread_cond_broadcast(&t3_q_cond);
+        if (!t3_worker_exited)
+            t2_cond_timedwait_us(&t3_exit_cond, &t3_q_lock, 500000U);
+    }
+    pthread_mutex_unlock(&t3_q_lock);
+
+    // 2. Stop t2_worker_main cleanly.
     pthread_mutex_lock(&t2_meta_lock);
     if (!t2_thread_started || t2_worker_exited) {
         pthread_mutex_unlock(&t2_meta_lock);
@@ -5480,9 +7101,8 @@ void t2_quiesce_for_exit(void) {
     __atomic_store_n(&t2_thread_stop, true, __ATOMIC_RELEASE);
     t2_wake_gen++;
     pthread_cond_broadcast(&t2_wake_cond);
-    struct timespec ts = { 0, 500000000L }; // up to 500 ms for in-flight compile/pinning to finish cleanly
     if (!t2_worker_exited)
-        pthread_cond_timedwait_relative_np(&t2_exit_cond, &t2_meta_lock, &ts);
+        t2_cond_timedwait_us(&t2_exit_cond, &t2_meta_lock, 500000U);
     pthread_mutex_unlock(&t2_meta_lock);
 }
 
@@ -5532,6 +7152,7 @@ static void t2_print_summary(void) {
 }
 
 void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
+    t2_quiesce_for_exit();
     mach_timebase_info(&t2_tb);
     const char *no_t2 = getenv("LC_HVDBT_NO_T2");
     const char *eager = getenv("LC_HVDBT_T2_EAGER");
@@ -5540,6 +7161,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
         thresh = getenv("LC_HVDBT_T2_MIN_SAMPLES");
     const char *win_e = getenv("LC_HVDBT_T2_WINDOW_MS");
     const char *log_e = getenv("LC_HVDBT_T2_LOG");
+    const char *live_log_e = getenv("LC_HVDBT_LIVE_T3_LOG");
     const char *stats_e = getenv("LC_HVDBT_T2_STATS");
     const char *no_mem_ymm = getenv("LC_HVDBT_T2_NO_MEM_YMM");
     const char *no_stk = getenv("LC_HVDBT_T2_NO_STK_PROMO");
@@ -5564,6 +7186,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_is_enabled = !(no_t2 && !strcmp(no_t2, "1")) && !cfg->precise_flags && !cfg->all_flags_live && !cfg->profile_compile_inputs;
     t2_is_eager = (eager && !strcmp(eager, "1"));
     t2_log_enabled = (log_e && !strcmp(log_e, "1"));
+    t2_live_log_enabled = (live_log_e && !strcmp(live_log_e, "1"));
     t2_no_mem_ymm = (no_mem_ymm && !strcmp(no_mem_ymm, "1"));
     t2_no_stk_promo = (no_stk && !strcmp(no_stk, "1"));
     t2_no_unroll4 = (no_u4 && !strcmp(no_u4, "1"));
@@ -5587,6 +7210,10 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
         atexit(t2_print_summary);
         t2_summary_registered = true;
     }
+    if (!t2_quiesce_atexit_registered) {
+        atexit(t2_quiesce_for_exit);
+        t2_quiesce_atexit_registered = true;
+    }
     t2_hit_thresh = t2_old_promo ? 4U : 3U;
     t2_thresh_overridden = false;
     if (thresh && thresh[0]) {
@@ -5604,6 +7231,63 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
             t2_fast_win_ms = (u64)v;
             if ((u64)v > t2_steady_win_ms)
                 t2_steady_win_ms = (u64)v;
+        }
+    }
+
+    // Reset live tier registry, per-page activity, and t3_worker state cleanly.
+    pthread_mutex_lock(&t2_anchor_lock);
+    for (u32 i = 0; i < t2_anchor_cnt; i++) {
+        free(t2_anchors[i]);
+        t2_anchors[i] = NULL;
+    }
+    t2_anchor_cnt = 0;
+    pthread_mutex_unlock(&t2_anchor_lock);
+    __atomic_store_n(&t2_anchor_change_gen, 0ULL, __ATOMIC_RELEASE);
+
+    pthread_mutex_lock(&t2_page_act_lock);
+    memset(t2_page_act, 0, sizeof t2_page_act);
+    pthread_mutex_unlock(&t2_page_act_lock);
+
+    pthread_mutex_lock(&t2_promo_ring_lock);
+    memset(t2_promo_ts_ring, 0, sizeof t2_promo_ts_ring);
+    t2_promo_ts_head = 0;
+    pthread_mutex_unlock(&t2_promo_ring_lock);
+
+    pthread_mutex_lock(&t3_q_lock);
+    t3_q_head = t3_q_tail = t3_q_count = 0;
+    __atomic_store_n(&t3_thread_stop, false, __ATOMIC_RELEASE);
+    t3_worker_exited = false;
+    pthread_mutex_unlock(&t3_q_lock);
+    atomic_store_explicit(&t3_busy_flag, 0, memory_order_release);
+    atomic_store_explicit(&t3_active_child_pid, (pid_t)0, memory_order_release);
+    atomic_store_explicit(&t3_stat_compiled_live, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&t3_stat_hotpatched_live, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&t3_stat_errors, 0ULL, memory_order_relaxed);
+
+    t2_live_ctl_path[0] = '\0';
+    t2_live_status_path[0] = '\0';
+    t2_live_prio_path[0] = '\0';
+    t2_live_ctl_have_stat = false;
+    t2_live_ctl_seen_seq = false;
+    t2_live_ctl_last_seq = 0ULL;
+    t2_live_prio_have_stat = false;
+    t2_live_last_status_ms = 0ULL;
+    t2_live_last_status_gen = 0ULL;
+
+    const char *ctl_env = getenv("LC_HVDBT_LIVE_CTL");
+    if (ctl_env && ctl_env[0]) {
+        snprintf(t2_live_ctl_path, sizeof t2_live_ctl_path, "%s", ctl_env);
+        snprintf(t2_live_status_path, sizeof t2_live_status_path, "%s.status", ctl_env);
+    }
+    const char *prio_env = getenv("LC_HVDBT_PRIORITY_PAGES");
+    if (prio_env && prio_env[0]) {
+        snprintf(t2_live_prio_path, sizeof t2_live_prio_path, "%s", prio_env);
+        struct stat pst;
+        if (stat(t2_live_prio_path, &pst) == 0 && S_ISREG(pst.st_mode)) {
+            t2_live_prio_have_stat = true;
+            t2_live_prio_mtime_ns = t2_stat_mtime_ns(&pst);
+            t2_live_prio_size = pst.st_size;
+            t2_live_prio_ino = pst.st_ino;
         }
     }
 
@@ -5634,7 +7318,11 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     t2_stat_iv_folded_loops = t2_stat_ldp_stp_paired = t2_stat_licm_const_loops = t2_stat_licm_ptr_loops = t2_stat_sched_hoisted = 0;
     pthread_mutex_unlock(&t2_meta_lock);
 
-    if (t2_is_enabled && !t2_is_eager)
+    // Apply any pre-existing LC_HVDBT_LIVE_CTL file & emit initial .status BEFORE guest execution starts!
+    if (t2_live_ctl_path[0])
+        t2_live_ctl_poll(t2_now_ms(), true);
+
+    if (t2_is_enabled && (!t2_is_eager || t2_live_ctl_path[0] || t2_live_prio_path[0]))
         t2_ensure_worker_started();
 }
 
@@ -5643,6 +7331,9 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
                          u32 key, u8 cpl, bool compat, u64 epoch) {
     if (!t2_is_enabled || !t2_t1_map || !rp || rp->n_pages == 0 || rp->n_pages > T2_MAX_PAGES)
         return;
+    u64 p0h = (rp->pages[0].frame_gpa != ~0ULL && rp->pages[0].frame_gpa < t2_cfg.ram_size)
+                  ? aot_hash_page(t2_ram_at(rp->pages[0].frame_gpa))
+                  : 0ULL;
     u32 b = t2_bucket_of(part, p0_slot);
     pthread_mutex_lock(&t2_meta_lock);
     if (t2_buckets[b] && t2_bucket_cnt[b] < T2_MAX_LOOPS_PER_BUCKET) {
@@ -5678,10 +7369,11 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             ld->key = key;
             ld->entry_rip = entry_rip;
             ld->head_rip = head_rip;
+            ld->page0_hash = p0h;
             ld->rp = *rp;
             ld->epoch = epoch;
             ld->cpl = cpl;
-            ld->prio_tier = rp->prio_tier;
+            ld->prio_tier = aot_prio_is_boosted(rp->prio_tier) ? rp->prio_tier : 0U;
             ld->prio_eager_pending = false;
             ld->has_backedge = (rp->has_backedge != 0);
             ld->compat = compat;
@@ -5692,7 +7384,7 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             for (u32 k = ins; k <= cnt; k++)
                 t2_t1_map_insert(arr[k].t1_idx, b, k);
             t2_stat_registered++;
-            if (ld->prio_tier >= 1)
+            if (aot_prio_is_boosted(ld->prio_tier))
                 aot_priority_note_page_matched();
             if (t2_worker_sleeping && !t2_is_eager) {
                 t2_wake_gen++;
@@ -5754,6 +7446,7 @@ void t2_on_kill(u32 t1_idx) {
             t2_recount_pending_ic_locked();
     }
     pthread_mutex_unlock(&t2_meta_lock);
+    t2_anchor_on_kill(t1_idx);
 }
 
 void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new_epoch0, u64 new_epoch1) {
@@ -5793,6 +7486,7 @@ void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new
     }
     t2_recount_pending_ic_locked();
     pthread_mutex_unlock(&t2_meta_lock);
+    t2_anchor_on_flush(everything, evicted_p0_slot, reset_t2_p0);
 }
 
 void t2_trigger_priority_promote(u32 t1_idx) {
@@ -5801,7 +7495,8 @@ void t2_trigger_priority_promote(u32 t1_idx) {
     bool wake = false;
     pthread_mutex_lock(&t2_meta_lock);
     T2LoopDesc *ld = t2_t1_map_find(t1_idx);
-    if (ld && ld->state == T2_IDLE && ld->prio_tier >= 1 && !ld->prio_eager_pending) {
+    if (ld && ld->state == T2_IDLE && aot_prio_is_boosted(ld->prio_tier) &&
+        !ld->prio_eager_pending && tr_effective_max_tier_for_page(ld->page0_hash) >= 2) {
         ld->prio_eager_pending = true;
         __atomic_fetch_add(&t2_pending_prio_cnt, 1U, __ATOMIC_RELEASE);
         t2_wake_gen++;
@@ -5820,7 +7515,7 @@ void t2_eager_promote_now(u32 t1_idx) {
     bool found = false;
     pthread_mutex_lock(&t2_meta_lock);
     T2LoopDesc *ld = t2_t1_map_find(t1_idx);
-    if (ld && ld->state == T2_IDLE) {
+    if (ld && ld->state == T2_IDLE && tr_effective_max_tier_for_page(ld->page0_hash) >= 2) {
         bool had_prio = ld->prio_eager_pending;
         ld->prio_eager_pending = false;
         ld->state = T2_COMPILING;
