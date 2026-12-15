@@ -54,6 +54,8 @@ T3_OFF_REM = 0x198
 T3_OFF_X19 = 0x1A0
 T3_OFF_FP_MODE = 0x1A8
 T3_OFF_YMM_HI = 0x1C0
+T3_OFF_LIT_POOL = 0x240  # x16 + 0x240 == x18 + 0x8640 (16B-aligned EL0-RW literal pool; OFF_CC is execute-only!)
+T3_CTX_LIT_POOL_OFF = 0x400 + T3_OFF_LIT_POOL  # offset from (x18 + 0x8000) = 0x640
 CTX_CR0_OFF = 416
 CTX_FP_TOP_WORD_OFF = 4784
 CTX_MON_FP_MODE_OFF = 4836
@@ -118,6 +120,12 @@ def enc_movz_x(rd: int, imm16: int, shift: int = 0) -> int:
     assert shift in (0, 16, 32, 48)
     hw = shift // 16
     return 0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+
+
+def enc_movk_x(rd: int, imm16: int, shift: int) -> int:
+    assert shift in (0, 16, 32, 48)
+    hw = shift // 16
+    return 0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
 
 
 def enc_and_imm_0xfff(rd: int, rn: int) -> int:
@@ -330,7 +338,10 @@ def parse_macho_arm64_obj(obj_path: Path) -> tuple[list[int], list[int]]:
         r_type = (r_val >> 28) & 0xF
         relocs.append((r_addr, r_sym, r_pcrel, r_len, r_extern, r_type))
 
-    # Support rewriting local literal-pool ADRP + LDR into PC-relative LDR #imm19 (100% position-independent!)
+    # Rewrite local literal-pool ADRP (PAGE21) + LDR/ADD (PAGEOFF12) to read from per-vCPU EL0-RW T3State
+    # (`x18 + 0x8640`, i.e. `[xN, #(0x640 + poff)]` with `ADRP xN -> add xN, x18, #8, lsl #12`).
+    # CRITICAL: Stage-1 maps OFF_CC / OFF_CC2 as EL0 execute-only (AP=00, UXN=0), so PC-relative `LDR #imm19`
+    # into OFF_CC would raise an EL0 Data Abort permission fault!
     lit_pool_bytes = bytearray()
     lit_map: dict[tuple[int, int], int] = {}  # (sect_1based, offset) -> byte offset in lit_pool_bytes
 
@@ -339,20 +350,18 @@ def parse_macho_arm64_obj(obj_path: Path) -> tuple[list[int], list[int]]:
         if key in lit_map:
             return lit_map[key]
         sec = sections[sect_idx1 - 1]
-        if sect_off + nbytes > len(sec["bytes"]):
+        if sect_off < 0 or sect_off + nbytes > len(sec["bytes"]):
             raise RuntimeError(f"literal out of bounds in {sec['seg']},{sec['sect']}+{sect_off}")
         while len(lit_pool_bytes) % 16 != 0:
             lit_pool_bytes.append(0)
         pos = len(lit_pool_bytes)
         lit_pool_bytes.extend(sec["bytes"][sect_off : sect_off + nbytes])
-        while len(lit_pool_bytes) % 4 != 0:
+        while len(lit_pool_bytes) % 8 != 0:
             lit_pool_bytes.append(0)
         lit_map[key] = pos
         return pos
 
-    # Pair PAGE21 (ADRP) with PAGEOFF12 (LDR)
     page21_by_reg: dict[int, tuple[int, int, int]] = {}  # reg -> (word_idx, sect_1based, sym_off)
-    ldr_patches: list[tuple[int, int, int, int]] = []    # (ldr_word_idx, opc_base, rt, pool_byte_off)
 
     # Sort relocs by r_addr ascending
     relocs.sort(key=lambda x: x[0])
@@ -374,7 +383,8 @@ def parse_macho_arm64_obj(obj_path: Path) -> tuple[list[int], list[int]]:
                 raise RuntimeError(f"PAGE21 reloc on non-ADRP instruction 0x{insn:08x}")
             rd = insn & 31
             page21_by_reg[rd] = (widx, sec_idx1, target_off)
-            words[widx] = enc_nop()
+            # xRd = x18 + 0x8000 (works even when one ADRP feeds multiple PAGEOFF12 loads/adds!)
+            words[widx] = enc_add_imm(rd, 18, 8, shift12=True)
         elif r_type == ARM64_RELOC_PAGEOFF12:
             insn = words[widx]
             rn = (insn >> 5) & 31
@@ -382,23 +392,41 @@ def parse_macho_arm64_obj(obj_path: Path) -> tuple[list[int], list[int]]:
             if rn not in page21_by_reg:
                 raise RuntimeError(f"PAGEOFF12 without matching PAGE21 for x{rn}")
             _, p_sec, p_off = page21_by_reg[rn]
-            # Decode unsigned-offset LDR (SIMD/FP or GPR)
             imm12 = (insn >> 10) & 0xFFF
             if (insn & 0xFFC00000) == 0x3DC00000:  # LDR Qt, [Xn, #imm12*16]
                 poff = alloc_literal(p_sec, p_off + imm12 * 16, 16)
-                ldr_patches.append((widx, 0x9C000000, rt, poff))
+                boff = T3_CTX_LIT_POOL_OFF + poff
+                assert boff % 16 == 0 and (boff // 16) <= 0xFFF
+                words[widx] = 0x3DC00000 | ((boff // 16) << 10) | (rn << 5) | rt
             elif (insn & 0xFFC00000) == 0xFD400000:  # LDR Dt, [Xn, #imm12*8]
                 poff = alloc_literal(p_sec, p_off + imm12 * 8, 8)
-                ldr_patches.append((widx, 0x5C000000, rt, poff))
+                boff = T3_CTX_LIT_POOL_OFF + poff
+                assert boff % 8 == 0 and (boff // 8) <= 0xFFF
+                words[widx] = 0xFD400000 | ((boff // 8) << 10) | (rn << 5) | rt
             elif (insn & 0xFFC00000) == 0xBD400000:  # LDR St, [Xn, #imm12*4]
                 poff = alloc_literal(p_sec, p_off + imm12 * 4, 4)
-                ldr_patches.append((widx, 0x1C000000, rt, poff))
+                boff = T3_CTX_LIT_POOL_OFF + poff
+                assert boff % 4 == 0 and (boff // 4) <= 0xFFF
+                words[widx] = 0xBD400000 | ((boff // 4) << 10) | (rn << 5) | rt
             elif (insn & 0xFFC00000) == 0xF9400000:  # LDR Xt, [Xn, #imm12*8]
                 poff = alloc_literal(p_sec, p_off + imm12 * 8, 8)
-                ldr_patches.append((widx, 0x58000000, rt, poff))
+                boff = T3_CTX_LIT_POOL_OFF + poff
+                assert boff % 8 == 0 and (boff // 8) <= 0xFFF
+                words[widx] = 0xF9400000 | ((boff // 8) << 10) | (rn << 5) | rt
             elif (insn & 0xFFC00000) == 0xB9400000:  # LDR Wt, [Xn, #imm12*4]
                 poff = alloc_literal(p_sec, p_off + imm12 * 4, 4)
-                ldr_patches.append((widx, 0x18000000, rt, poff))
+                boff = T3_CTX_LIT_POOL_OFF + poff
+                assert boff % 4 == 0 and (boff // 4) <= 0xFFF
+                words[widx] = 0xB9400000 | ((boff // 4) << 10) | (rn << 5) | rt
+            elif (insn & 0xFFC00000) == 0x91000000:  # ADD Xd, Xn, #imm12
+                rem_sec = len(sections[p_sec - 1]["bytes"]) - (p_off + imm12)
+                if rem_sec <= 0 or rem_sec > 256:
+                    raise RuntimeError(f"Unsupported PAGEOFF12 ADD span={rem_sec} at word {widx}")
+                poff = alloc_literal(p_sec, p_off + imm12, rem_sec)
+                boff = T3_CTX_LIT_POOL_OFF + poff
+                if boff > 0xFFF:
+                    raise RuntimeError(f"PAGEOFF12 ADD offset {boff} exceeds imm12")
+                words[widx] = enc_add_imm(rt, rn, boff)
             else:
                 raise RuntimeError(f"Unsupported PAGEOFF12 insn 0x{insn:08x} at word {widx}")
         elif r_type == ARM64_RELOC_BRANCH26:
@@ -408,19 +436,11 @@ def parse_macho_arm64_obj(obj_path: Path) -> tuple[list[int], list[int]]:
 
     pool_words: list[int] = []
     if lit_pool_bytes:
-        # Pad words to 4-word (16B) alignment before literal pool
-        while len(words) % 4 != 0:
-            words.append(enc_nop())
-        pool_base_word = len(words)
-        while len(lit_pool_bytes) % 4 != 0:
+        while len(lit_pool_bytes) % 8 != 0:
             lit_pool_bytes.append(0)
+        if len(lit_pool_bytes) > 4096:
+            raise RuntimeError(f"Tier-3 literal pool too large ({len(lit_pool_bytes)} bytes)")
         pool_words = list(struct.unpack(f"<{len(lit_pool_bytes) // 4}I", lit_pool_bytes))
-        for widx, opc_base, rt, poff in ldr_patches:
-            target_word = pool_base_word + (poff // 4)
-            disp = target_word - widx
-            if disp < -(1 << 18) or disp >= (1 << 18):
-                raise RuntimeError(f"PC-relative literal out of range: {disp}")
-            words[widx] = opc_base | ((disp & 0x7FFFF) << 5) | rt
 
     return words, pool_words
 
@@ -816,10 +836,33 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     # - Guest-FP/SIMD Tier-3 loops (`guest_uses_fp_simd`, tagged T3BIN_FLAG_GUEST_FP) attach ONLY in TS=0&&EM=0
     #   views (0 fmov/CR0 checks!), while TS=1/EM=1 views stay in Tier-1 and deliver exact #NM/#UD.
 
+    def emit_mov_u64(rd: int, val: int) -> None:
+        chunks = [(sh, (val >> sh) & 0xFFFF) for sh in (0, 16, 32, 48) if ((val >> sh) & 0xFFFF) != 0]
+        if not chunks:
+            emit(enc_movz_x(rd, 0, 0))
+            return
+        emit(enc_movz_x(rd, chunks[0][1], chunks[0][0]))
+        for sh, imm16 in chunks[1:]:
+            emit(enc_movk_x(rd, imm16, sh))
+
+    def emit_stage_lit_pool() -> None:
+        if not pool_words:
+            return
+        assert len(pool_words) % 2 == 0
+        for pw_i in range(0, len(pool_words), 2):
+            v64 = (pool_words[pw_i] & 0xFFFFFFFF) | ((pool_words[pw_i + 1] & 0xFFFFFFFF) << 32)
+            boff = T3_OFF_LIT_POOL + pw_i * 4
+            if v64 == 0:
+                emit(enc_str_x(31, 16, boff))
+            else:
+                emit_mov_u64(20, v64)
+                emit(enc_str_x(20, 16, boff))
+
     if chunk_ok:
         # Guard: if counter == 0 (2^64 or 2^32 wraps in dec;jnz), bail out immediately to Tier-1
         s_cbz0 = emit(0)
         bail_fixups.append(("cbz_w" if is_32 else "cbz_x", s_cbz0, counter_reg))
+        emit_stage_lit_pool()
 
         # ---- Page-Safe Chunk Loop Header ----
         chunk_top = len(code)
@@ -906,6 +949,7 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
                     emit(enc_ldrb(20, 24, 0))
                     if fp["is_write"]:
                         emit(enc_strb(20, 24, 0))
+        emit_stage_lit_pool()
         emit_save_guest(override_cnt_reg=None)
         if uses_sp:
             emit(enc_add_imm(31, 18, 16, shift12=True))
@@ -988,13 +1032,18 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         bail_b = emit(enc_b(0))
         relocs.append({"word_off": bail_b, "type": AOT_RELOC_T2_BAILOUT, "aux": 0, "aux2": 0})
 
-    # ---- Embed LLVM -O3 ARM64 Function Body (16-byte aligned for M4/M5 fetch & literal pool!) ----
+    # ---- Embed LLVM -O3 ARM64 Function Body (16-byte aligned; 0 pool_words in execute-only OFF_CC!) ----
     while len(code) % 4 != 0:
         emit(enc_nop())
     fn_start = len(code)
     patch_bl(bl_site, fn_start)
     code.extend(fn_words)
-    code.extend(pool_words)
+    for w_idx, w_val in enumerate(code):
+        if (w_val & 0x3B000000) == 0x18000000:
+            raise RuntimeError(
+                f"Refusing Tier-3 loop at 0x{meta.get('head_rip', 0):x}: "
+                f"PC-relative literal load 0x{w_val:08x} at word {w_idx} violates EL0 execute-only OFF_CC!"
+            )
 
     head_rip = (meta["head_rip"] & 0xFFFFFFFF) if is_32 else meta["head_rip"]
     page_va = (meta["page_va"] & 0xFFFFFFFF) if is_32 else meta["page_va"]
@@ -1024,6 +1073,7 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
             "legacy32": legacy32,
             "legacy32_x87_static_clean": bool(legacy32 and legacy32_x87_clean),
             "neon_ops": audit["neon_ops"],
+            "lit_pool_words": len(pool_words),
             "save_gprs_mask": save_gprs,
             "save_xmms_mask": save_xmms,
             "save_ymm_hi_mask": save_ymm_hi,
@@ -1032,8 +1082,10 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
 
 
 def verify_no_self_branches(fn_words: list[int], head_rip: int) -> None:
-    """Reject any LLVM-emitted ARM64 zero-offset self-branch (infinite spin trap)."""
+    """Reject any LLVM-emitted ARM64 zero-offset self-branch or PC-relative literal load into execute-only OFF_CC."""
     for idx, w in enumerate(fn_words):
+        if (w & 0x3B000000) == 0x18000000:
+            raise RuntimeError(f"Refusing Tier-3 loop at 0x{head_rip:x}: PC-relative literal LDR 0x{w:08x} at word {idx} violates execute-only OFF_CC")
         if w == 0x14000000:
             raise RuntimeError(f"Refusing Tier-3 loop at 0x{head_rip:x}: LLVM emitted literal `b #0` infinite loop at word {idx}")
         if (w & 0xFF000010) == 0x54000000 and ((w >> 5) & 0x7FFFF) == 0:

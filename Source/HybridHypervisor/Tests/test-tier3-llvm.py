@@ -613,6 +613,14 @@ user64_main:
     movq $256, %rcx
     call sum_i32_pf           /* Tier-3 NEON in v24..v31 under CR0.TS=1: 0 #NM, 0 bailouts, 0 XMM clobber! */
     movq %rax, 0x00030308
+    /* Also run 16-byte NEON literal-pool SLP Tier-3 loop in Stage-1 execute-only OFF_CC while CR0.TS=1! */
+    movq $0x00033000, %rdi
+    movq $32, %rcx
+    call slp_lit_fn
+    movq $0x00033000, %rdi
+    movq $128, %rcx
+    call sum_i32_pf
+    movq %rax, 0x00030338
     movl 0x00030304, %eax
     movl %eax, 0x00030300     /* nm_after_pure_int MUST be 0! */
 
@@ -674,6 +682,20 @@ sum_i32_pf_loop:
     addq $4, %rdi
     decq %rcx
     jnz sum_i32_pf_loop
+    ret
+
+.balign 16
+slp_lit_fn:
+.balign 16
+.globl slp_lit_loop
+slp_lit_loop:
+    addl $0x12345678, (%rdi)
+    addl $0x23456789, 4(%rdi)
+    addl $0x3456789A, 8(%rdi)
+    addl $0x456789AB, 12(%rdi)
+    addq $16, %rdi
+    decq %rcx
+    jnz slp_lit_loop
     ret
 
 .balign 16
@@ -768,6 +790,8 @@ int main(int argc, char **argv) {
 
     for (uint32_t i = 0; i < 1024; i++)
         w32(ram, 0x00090000u + i * 4u, 0x10000u + i * 7u);
+    for (uint32_t i = 0; i < 128; i++)
+        w32(ram, 0x00033000u + i * 4u, 0x1000u + i * 13u);
 
     /* XMM0..15 distinct 128-bit sentinels at 0x00031000 */
     for (uint32_t r = 0; r < 16; r++) {
@@ -865,7 +889,7 @@ int main(int argc, char **argv) {
     printf("PF_RESULTS cnt=%u sum=%016llx end_rdi=%016llx end_rcx=%016llx "
            "pf_cr2=%016llx pf_rdi=%016llx pf_rcx=%016llx pf_rax=%016llx pf_rip=%016llx "
            "pf_x0=%016llx%016llx end_x0=%016llx%016llx "
-           "ts1_sum=%016llx nm_rip=%016llx p2c_sum=%016llx p2c_rip=%016llx\n",
+           "ts1_sum=%016llx lit_sum=%016llx nm_rip=%016llx p2c_sum=%016llx p2c_rip=%016llx\n",
            r32(ram, 0x30100),
            (unsigned long long)r64(ram, 0x30008),
            (unsigned long long)r64(ram, 0x30010),
@@ -878,6 +902,7 @@ int main(int argc, char **argv) {
            (unsigned long long)r64(ram, 0x30238), (unsigned long long)r64(ram, 0x30230),
            (unsigned long long)r64(ram, 0x30248), (unsigned long long)r64(ram, 0x30240),
            (unsigned long long)r64(ram, 0x30308),
+           (unsigned long long)r64(ram, 0x30338),
            (unsigned long long)r64(ram, 0x30310),
            (unsigned long long)r64(ram, 0x30330),
            (unsigned long long)r64(ram, 0x30328));
@@ -2584,16 +2609,27 @@ def main() -> int:
         subprocess.run(["xcrun", "clang", "-target", "x86_64-unknown-none-elf", "-c", str(pf_s), "-o", str(pf_o)], check=True)
         sym_addrs = link_elf64_flat(0x00100000, pf_o, pf_bin)
         pf_loop_rip = sym_addrs["sum_i32_pf_loop"]
+        slp_lit_rip = sym_addrs["slp_lit_loop"]
+        pf_ir_dir = work / "pf_ir"
 
-        # Lift & compile sum_i32_pf_loop (CPL=3) into pf_tier3.aot!
+        # Lift & compile sum_i32_pf_loop + slp_lit_loop (CPL=3, __literal16 pool!) into pf_tier3.aot!
         subprocess.run([
             str(tier3_opt),
             "--raw", str(pf_bin),
             "--base", "0x100000",
-            "--rips", hex(pf_loop_rip),
+            "--rips", f"{hex(pf_loop_rip)},{hex(slp_lit_rip)}",
             "--cpl", "3",
+            "--work-dir", str(pf_ir_dir),
             "--out", str(pf_aot),
         ], check=True)
+        slp_t3json = next(
+            json.loads(p.read_text()) for p in pf_ir_dir.glob("*.t3bin.json")
+            if json.loads(p.read_text())["head_rip"] == slp_lit_rip
+        )
+        assert slp_t3json["stats"]["lit_pool_words"] >= 4, f"Expected >=4 lit_pool_words in slp_lit_loop: {slp_t3json['stats']}"
+        assert all((w & 0x3B000000) != 0x18000000 for w in slp_t3json["code_words"]), (
+            "PC-relative literal LDR leaked into execute-only OFF_CC Tier-3 block!"
+        )
 
         subprocess.run([
             "xcrun", "clang", "-O2", "-Wall", "-Wextra", "-Werror",
