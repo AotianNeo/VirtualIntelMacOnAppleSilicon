@@ -367,10 +367,10 @@ def parse_macho_arm64_obj(obj_path: Path) -> tuple[list[int], list[int]]:
     return words, pool_words
 
 
-def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool) -> dict:
+def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path = OBJDUMP_BIN) -> dict:
     """Use llvm-objdump to audit every instruction in <loop>.o and collect exact clobbered reg masks."""
     res = subprocess.run(
-        [str(OBJDUMP_BIN), "-d", "--no-show-raw-insn", str(obj_path)],
+        [str(objdump_bin), "-d", "--no-show-raw-insn", str(obj_path)],
         capture_output=True, text=True, check=True,
     )
     gpr_mask = 0
@@ -460,8 +460,12 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     clob_vreg = audit["vreg_mask"]
     uses_sp = audit["uses_sp"]
     uses_vex = meta["uses_vex"]
-    exits: list[int] = meta["exits"]
-    chunk_ok = meta.get("chunk_ok", False) and (not disable_chunking)
+    compat = bool(meta.get("compat", False))
+    legacy32 = bool(meta.get("legacy32", False))
+    is_32 = compat or legacy32
+    has_internal_jmp = bool(meta.get("has_internal_jmp", False))
+    exits: list[int] = [(x & 0xFFFFFFFF) if is_32 else x for x in meta["exits"]]
+    chunk_ok = meta.get("chunk_ok", False) and (not disable_chunking) and (not has_internal_jmp)
     streams = meta.get("streams", [])
     counter_reg = meta.get("counter_reg", 1)
 
@@ -527,13 +531,13 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     bail_fixups: list[tuple[str, int, int]] = []  # (kind, site, reg)
 
     if chunk_ok:
-        # Guard: if counter == 0 (2^64 wraps in dec;jnz), bail out immediately to Tier-1
+        # Guard: if counter == 0 (2^64 or 2^32 wraps in dec;jnz), bail out immediately to Tier-1
         s_cbz0 = emit(0)
-        bail_fixups.append(("cbz_x", s_cbz0, counter_reg))
+        bail_fixups.append(("cbz_w" if is_32 else "cbz_x", s_cbz0, counter_reg))
 
         # ---- Page-Safe Chunk Loop Header ----
         chunk_top = len(code)
-        emit(enc_mov_x(23, counter_reg))  # x23 = best_chunk = remaining
+        emit(enc_mov_w(23, counter_reg) if is_32 else enc_mov_x(23, counter_reg))  # x23 = best_chunk = remaining
         for st in streams:
             breg = st["base_reg"]
             stride = st["stride"]
@@ -558,12 +562,22 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         for st in streams:
             breg = st["base_reg"]
             disp = st["min_disp"]
-            emit(enc_ldrb(20, breg, disp))
-            if st["is_write"]:
-                emit(enc_strb(20, breg, disp))
+            if is_32:
+                emit(enc_mov_w(24, breg))
+                emit(enc_ldrb(20, 24, disp))
+                if st["is_write"]:
+                    emit(enc_strb(20, 24, disp))
+            else:
+                emit(enc_ldrb(20, breg, disp))
+                if st["is_write"]:
+                    emit(enc_strb(20, breg, disp))
 
         # Compute new_remaining = counter - best_chunk, save in T3State.saved_rem
-        emit(enc_sub_reg(24, counter_reg, 23))
+        if is_32:
+            emit(enc_mov_w(24, counter_reg))
+            emit(enc_sub_reg(24, 24, 23))
+        else:
+            emit(enc_sub_reg(24, counter_reg, 23))
         emit(enc_str_x(24, 16, T3_OFF_REM))
 
         emit_save_guest(override_cnt_reg=counter_reg)
@@ -578,7 +592,7 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         # Check remaining iterations
         emit(enc_ldr_x(24, 16, T3_OFF_REM))
         done_cbz = emit(0)
-        emit(enc_mov_x(counter_reg, 24))
+        emit(enc_mov_w(counter_reg, 24) if is_32 else enc_mov_x(counter_reg, 24))
         emit(enc_b(chunk_top - len(code)))
 
         done_word = len(code)
@@ -594,8 +608,8 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         emit_x16_t3state()
         emit_restore_guest()
 
-    # VEX128 architectural upper-128-bit zeroing (if loop used 128-bit VEX ops)
-    if uses_vex and xmm_write:
+    # VEX128 architectural upper-128-bit zeroing (if loop used 128-bit VEX ops; disabled in Legacy32)
+    if uses_vex and xmm_write and not legacy32:
         for k in range(8):
             if xmm_write & (1 << k):
                 emit(enc_movi_v0(16 + k))
@@ -655,6 +669,8 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         for kind, site, reg in bail_fixups:
             if kind == "cbz_x":
                 patch_cbz_x(site, reg, bail_stub)
+            elif kind == "cbz_w":
+                patch_cbz_w(site, reg, bail_stub)
         emit(enc_ldr_x(22, 16, T3_OFF_NZCV))
         emit(enc_msr_nzcv(22))
         bail_b = emit(enc_b(0))
@@ -668,13 +684,17 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     code.extend(fn_words)
     code.extend(pool_words)
 
+    head_rip = (meta["head_rip"] & 0xFFFFFFFF) if is_32 else meta["head_rip"]
+    page_va = (meta["page_va"] & 0xFFFFFFFF) if is_32 else meta["page_va"]
     return {
-        "head_rip": meta["head_rip"],
-        "page_va": meta["page_va"],
+        "head_rip": head_rip,
+        "page_va": page_va,
         "page_offset": meta["page_offset"],
         "min_off": meta["min_off"],
         "span_bytes": meta["span_bytes"],
-        "has_internal_jmp": meta.get("has_internal_jmp", False),
+        "compat": compat or legacy32,
+        "legacy32": legacy32,
+        "has_internal_jmp": has_internal_jmp,
         "has_bailout": bool(bail_fixups),
         "page_hex": meta["page_hex"],
         "code_words": code,
@@ -687,6 +707,8 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
             "total_arm_words": len(code),
             "uses_sp": uses_sp,
             "chunked": chunk_ok,
+            "compat": compat or legacy32,
+            "legacy32": legacy32,
             "neon_ops": audit["neon_ops"],
             "save_gprs_mask": save_gprs,
             "save_xmms_mask": save_xmms,
@@ -698,20 +720,25 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
 def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
                  mcpu: str = "apple-m4", opt_pipeline: str = "default<O3>",
                  disable_chunking: bool = False, keep_temps: bool = False,
-                 verbose: bool = False) -> dict:
+                 verbose: bool = False, llvm_bin: Path | None = None) -> dict:
+    bin_dir = Path(llvm_bin) if llvm_bin else LLVM_BIN
+    opt_bin = bin_dir / "opt"
+    llc_bin = bin_dir / "llc"
+    objdump_bin = bin_dir / "llvm-objdump"
+
     meta = json.loads(meta_path.read_text())
     opt_ll = ll_path.with_suffix(".opt.ll")
     obj_o = ll_path.with_suffix(".o")
 
     # 1. Run LLVM 23 opt -O3
     subprocess.run(
-        [str(OPT_BIN), f"-passes={opt_pipeline}", "-S", str(ll_path), "-o", str(opt_ll)],
+        [str(opt_bin), f"-passes={opt_pipeline}", "-S", str(ll_path), "-o", str(opt_ll)],
         check=True,
     )
 
     # 2. Run LLVM 23 llc -> ARM64 Mach-O object
     llc_cmd = [
-        str(LLC_BIN),
+        str(llc_bin),
         "-mtriple=arm64-apple-macosx",
         f"-mcpu={mcpu}",
         "-mattr=+reserve-x18,+reserve-x26,+reserve-x27,+reserve-x28",
@@ -727,7 +754,7 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
     fn_words, pool_words = parse_macho_arm64_obj(obj_o)
 
     # 4. Audit EVERY instruction with llvm-objdump (exact clobbered regs + zero forbidden insns)
-    audit = analyze_objdump(obj_o, had_rewritten_adrp=(len(pool_words) > 0))
+    audit = analyze_objdump(obj_o, had_rewritten_adrp=(len(pool_words) > 0), objdump_bin=objdump_bin)
 
     # 5. Assemble HVDBT EL0 wrapper + exit stubs + bailout + embedded LLVM body
     t3bin = emit_wrapper_and_link(meta, fn_words, pool_words, audit, disable_chunking=disable_chunking)
@@ -739,6 +766,10 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
     assert len(page_bytes) == 4096
     with bin_path.open("wb") as bf:
         t3_flags = (1 if (t3bin["has_internal_jmp"] and not t3bin["has_bailout"]) else 0)
+        if t3bin["compat"]:
+            t3_flags |= 2
+        if t3bin["legacy32"]:
+            t3_flags |= 4 | 2
         bf.write(struct.pack(
             "<8sQHHHHIII",
             b"HVDBTT3B",
@@ -761,8 +792,9 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
 
     st = t3bin["stats"]
     neon_str = ",".join(f"{k}:{v}" for k, v in sorted(st["neon_ops"].items())) or "scalar"
+    mode_tag = "legacy32" if st["legacy32"] else ("compat32" if st["compat"] else "x64")
     sys.stderr.write(
-        f"[t3_compile] OK rip=0x{meta['head_rip']:x} x86={st['x86_insns']} -> "
+        f"[t3_compile] OK rip=0x{t3bin['head_rip']:x} mode={mode_tag} x86={st['x86_insns']} -> "
         f"llvm_arm={st['llvm_arm_insns']} total={st['total_arm_words']}w "
         f"sp={int(st['uses_sp'])} chunk={int(st['chunked'])} ops=[{neon_str}]\n"
     )
@@ -776,19 +808,20 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Compile lifted x86-64 LLVM IR to HVDBT Tier-3 ARM64 block")
+    ap = argparse.ArgumentParser(description="Compile lifted x86/x86-64 LLVM IR to HVDBT Tier-3 ARM64 block")
     ap.add_argument("--ll", required=True, type=Path)
     ap.add_argument("--meta", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--mcpu", default="apple-m4")
     ap.add_argument("--opt-passes", default="default<O3>")
+    ap.add_argument("--llvm-bin", type=Path, help="Path to LLVM bin directory containing opt/llc/llvm-objdump")
     ap.add_argument("--no-chunk", action="store_true")
     ap.add_argument("--keep-temps", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
     compile_loop(args.ll, args.meta, args.out, mcpu=args.mcpu,
                  opt_pipeline=args.opt_passes, disable_chunking=args.no_chunk,
-                 keep_temps=args.keep_temps, verbose=args.verbose)
+                 keep_temps=args.keep_temps, verbose=args.verbose, llvm_bin=args.llvm_bin)
     return 0
 
 

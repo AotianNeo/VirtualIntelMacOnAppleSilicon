@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "tr_internal.h"
 #include "Zydis.h"
@@ -23,12 +24,15 @@ _Thread_local bool tr_x87_resident = false;
 bool tr_has_tzcnt = true;
 bool tr_precise_flags = false;
 
-// ---- Guest Image Backing Store (Mach-O 64 or Raw Flat Binary) ----
+// ---- Guest Image Backing Store (Mach-O 64, PE32/PE32+, or Raw Flat Binary) ----
+#define T3_MAX_SEGS 128
+
 typedef struct {
     uint64_t vmaddr;
     uint64_t vmsize;
     uint64_t fileoff;
     uint64_t filesize;
+    bool is_exec;
 } Segment;
 
 typedef struct {
@@ -39,15 +43,65 @@ typedef struct {
 typedef struct {
     uint8_t *file_buf;
     size_t file_size;
-    Segment segs[32];
+    Segment segs[T3_MAX_SEGS];
     int seg_cnt;
     SymEntry *syms;
     int sym_cnt;
     bool is_raw;
     uint64_t raw_base;
+
+    // PE32 / PE32+ metadata
+    bool is_pe;
+    bool is_pe64;
+    bool pe_dynamic_base;
+    bool pe_filter_reloc_pages;
+    uint64_t pe_image_base;
+    uint64_t *reloc_pages;
+    size_t reloc_page_cnt;
+    size_t reloc_page_cap;
 } GuestImage;
 
 static GuestImage g_img;
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t xa = *(const uint64_t *)a;
+    uint64_t xb = *(const uint64_t *)b;
+    return (xa < xb) ? -1 : (xa > xb) ? 1 : 0;
+}
+
+static void img_mark_reloc_page(uint64_t page_va) {
+    page_va &= ~0xFFFULL;
+    if (g_img.reloc_page_cnt == g_img.reloc_page_cap) {
+        size_t ncap = g_img.reloc_page_cap ? g_img.reloc_page_cap * 2 : 256;
+        uint64_t *np = (uint64_t *)realloc(g_img.reloc_pages, ncap * sizeof(uint64_t));
+        if (!np) return;
+        g_img.reloc_pages = np;
+        g_img.reloc_page_cap = ncap;
+    }
+    g_img.reloc_pages[g_img.reloc_page_cnt++] = page_va;
+}
+
+static void img_finalize_reloc_pages(void) {
+    if (g_img.reloc_page_cnt <= 1) return;
+    qsort(g_img.reloc_pages, g_img.reloc_page_cnt, sizeof(uint64_t), cmp_u64);
+    size_t w = 1;
+    for (size_t i = 1; i < g_img.reloc_page_cnt; i++) {
+        if (g_img.reloc_pages[i] != g_img.reloc_pages[w - 1])
+            g_img.reloc_pages[w++] = g_img.reloc_pages[i];
+    }
+    g_img.reloc_page_cnt = w;
+}
+
+static bool img_page_has_reloc(uint64_t page_va) {
+    page_va &= ~0xFFFULL;
+    size_t lo = 0, hi = g_img.reloc_page_cnt;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (g_img.reloc_pages[mid] < page_va) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < g_img.reloc_page_cnt && g_img.reloc_pages[lo] == page_va;
+}
 
 static const uint8_t *img_ptr_for_va(uint64_t va, size_t *out_avail) {
     if (g_img.is_raw) {
@@ -72,6 +126,26 @@ static const uint8_t *img_ptr_for_va(uint64_t va, size_t *out_avail) {
         }
     }
     return NULL;
+}
+
+static bool img_read_bytes(uint64_t va, uint8_t *out, size_t n) {
+    memset(out, 0, n);
+    bool any = false;
+    size_t done = 0;
+    while (done < n) {
+        size_t avail = 0;
+        const uint8_t *p = img_ptr_for_va(va + done, &avail);
+        if (!p || avail == 0) {
+            done++;
+            continue;
+        }
+        size_t chunk = n - done;
+        if (avail < chunk) chunk = avail;
+        memcpy(out + done, p, chunk);
+        any = true;
+        done += chunk;
+    }
+    return any;
 }
 
 static bool img_read_page(uint64_t page_va, uint8_t out[4096]) {
@@ -123,13 +197,15 @@ const u8 *tr_fetch_fast(u64 va, int *avail_out) {
     return p;
 }
 
-// ---- Zydis Extended Decoder (VEX/AVX/FMA/BMI) for x86_decode.c ----
+// ---- Zydis Extended Decoder (VEX/AVX/FMA/BMI + PE Scanner, 64-bit & 32-bit) ----
 static ZydisDecoder g_zdec64;
+static ZydisDecoder g_zdec32;
 static bool g_zdec_inited = false;
 
 static void ensure_zydis(void) {
     if (!g_zdec_inited) {
         ZydisDecoderInit(&g_zdec64, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+        ZydisDecoderInit(&g_zdec32, ZYDIS_MACHINE_MODE_LONG_COMPAT_32, ZYDIS_STACK_WIDTH_32);
         g_zdec_inited = true;
     }
 }
@@ -171,11 +247,11 @@ static int zydis_vec_idx(ZydisRegister r, uint8_t *out_bytes) {
 }
 
 int x86_ext_insn_len(const u8 *b, int avail, bool compat, bool *out_is_ud) {
-    (void)compat;
     ensure_zydis();
     ZydisDecodedInstruction zi;
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-    ZyanStatus st = ZydisDecoderDecodeFull(&g_zdec64, b, avail > 0 ? (ZyanUSize)avail : 0, &zi, ops);
+    ZyanStatus st = ZydisDecoderDecodeFull(compat ? &g_zdec32 : &g_zdec64, b,
+                                           avail > 0 ? (ZyanUSize)avail : 0, &zi, ops);
     if (!ZYAN_SUCCESS(st)) {
         if (out_is_ud) *out_is_ud = true;
         return 0;
@@ -188,13 +264,14 @@ int x86_decode_ext(u64 rip, Insn *in, const u8 *b, int avail) {
     ensure_zydis();
     ZydisDecodedInstruction zi;
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-    ZyanStatus st = ZydisDecoderDecodeFull(&g_zdec64, b, avail > 0 ? (ZyanUSize)avail : 0, &zi, ops);
+    ZyanStatus st = ZydisDecoderDecodeFull(tr_compat ? &g_zdec32 : &g_zdec64, b,
+                                           avail > 0 ? (ZyanUSize)avail : 0, &zi, ops);
     if (!ZYAN_SUCCESS(st) || zi.length == 0 || zi.length > 15 || zi.length > (u8)avail)
         return 0;
 
     Insn tmp = *in;
     tmp.op = OP_EXT;
-    tmp.next = rip + zi.length;
+    tmp.next = tr_compat ? (uint64_t)(uint32_t)(rip + zi.length) : (rip + zi.length);
     tmp.reads = 0;
     tmp.writes = 0;
     tmp.memop = false;
@@ -278,13 +355,155 @@ int x86_decode_ext(u64 rip, Insn *in, const u8 *b, int avail) {
     return 1;
 }
 
-// ---- Minimal Mach-O 64-bit Parser ----
+// ---- Minimal Mach-O 64-bit & Windows PE32 / PE32+ Parser ----
 #define MH_MAGIC_64 0xfeedfacfu
 #define LC_SYMTAB 0x2u
 #define LC_SEGMENT_64 0x19u
 
+static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static bool load_pe_image(const char *path, bool allow_reloc_pages, bool force_legacy32) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror("fopen PE"); return false; }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 128) { fclose(f); return false; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf); fclose(f); return false;
+    }
+    fclose(f);
+    memset(&g_img, 0, sizeof g_img);
+    g_img.file_buf = buf;
+    g_img.file_size = (size_t)sz;
+    g_img.is_pe = true;
+
+    if (buf[0] != 'M' || buf[1] != 'Z') {
+        fprintf(stderr, "t3_lift: %s is not a valid PE (missing MZ)\n", path);
+        return false;
+    }
+    uint32_t e_lfanew = rd32(buf + 60);
+    if (e_lfanew < 64 || (uint64_t)e_lfanew + 24ULL > (uint64_t)sz || e_lfanew > (16U << 20)) {
+        fprintf(stderr, "t3_lift: %s invalid e_lfanew=0x%x\n", path, e_lfanew);
+        return false;
+    }
+    if (memcmp(buf + e_lfanew, "PE\0\0", 4) != 0) {
+        fprintf(stderr, "t3_lift: %s missing PE signature\n", path);
+        return false;
+    }
+    uint16_t machine = rd16(buf + e_lfanew + 4);
+    if (machine != 0x014CU && machine != 0x8664U) {
+        fprintf(stderr, "t3_lift: %s unsupported PE machine=0x%04x\n", path, machine);
+        return false;
+    }
+    uint16_t num_secs = rd16(buf + e_lfanew + 6);
+    uint16_t opt_sz = rd16(buf + e_lfanew + 20);
+    uint64_t opt_off = (uint64_t)e_lfanew + 24ULL;
+    if (num_secs == 0 || num_secs > T3_MAX_SEGS || opt_sz < 68 || opt_sz > 4096 ||
+        opt_off + (uint64_t)opt_sz > (uint64_t)sz) {
+        fprintf(stderr, "t3_lift: %s malformed PE headers (secs=%u opt_sz=%u)\n", path, num_secs, opt_sz);
+        return false;
+    }
+
+    const uint8_t *opt = buf + opt_off;
+    uint16_t opt_magic = rd16(opt);
+    if (opt_magic != 0x010BU && opt_magic != 0x020BU) {
+        fprintf(stderr, "t3_lift: %s unsupported OptionalHeader magic=0x%04x\n", path, opt_magic);
+        return false;
+    }
+    bool is_pe64 = (opt_magic == 0x020BU);
+    g_img.is_pe64 = is_pe64;
+    uint64_t image_base = is_pe64 ? rd64(opt + 24) : (uint64_t)rd32(opt + 28);
+    uint32_t sec_align = rd32(opt + 32);
+    if (sec_align == 0) sec_align = 4096U;
+    uint16_t dll_chars = (opt_sz >= 72) ? rd16(opt + 70) : 0U;
+    uint32_t num_dd = is_pe64 ? ((opt_sz >= 112) ? rd32(opt + 108) : 0U)
+                              : ((opt_sz >= 96) ? rd32(opt + 92) : 0U);
+    uint64_t dd_off = opt_off + (is_pe64 ? 112ULL : 96ULL);
+    g_img.pe_image_base = image_base;
+    g_img.pe_dynamic_base = (dll_chars & 0x0040U) != 0; // IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
+    g_img.pe_filter_reloc_pages = g_img.pe_dynamic_base && !allow_reloc_pages && !force_legacy32;
+
+    uint64_t sec_tbl_off = opt_off + (uint64_t)opt_sz;
+    if (sec_tbl_off + (uint64_t)num_secs * 40ULL > (uint64_t)sz) {
+        fprintf(stderr, "t3_lift: %s truncated PE section table\n", path);
+        return false;
+    }
+
+    // Map sections at ImageBase + VirtualAddress matching Windows loader & VIMGuestDiskScanner.c bit-for-bit.
+    for (uint16_t i = 0; i < num_secs && g_img.seg_cnt < T3_MAX_SEGS; i++) {
+        const uint8_t *sh = buf + sec_tbl_off + (size_t)i * 40U;
+        uint32_t virt_sz = rd32(sh + 8);
+        uint32_t virt_addr = rd32(sh + 12);
+        uint32_t raw_sz = rd32(sh + 16);
+        uint32_t raw_off = rd32(sh + 20);
+        uint32_t chars = rd32(sh + 36);
+        bool is_exec = (chars & (0x20000000U | 0x00000020U)) != 0; // IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE
+
+        uint64_t mapped_sz = virt_sz ? (uint64_t)virt_sz : (uint64_t)raw_sz;
+        if (mapped_sz == 0) continue;
+
+        if (sec_align < 4096U) {
+            // Low-alignment PE: file mapped 1:1 from offset 0.
+            uint64_t f_avail = ((uint64_t)virt_addr < (uint64_t)sz) ? ((uint64_t)sz - (uint64_t)virt_addr) : 0ULL;
+            uint64_t init_sz = (mapped_sz < f_avail) ? mapped_sz : f_avail;
+            if (init_sz == 0) continue;
+            Segment *s = &g_img.segs[g_img.seg_cnt++];
+            s->vmaddr = image_base + (uint64_t)virt_addr;
+            s->vmsize = mapped_sz;
+            s->fileoff = (uint64_t)virt_addr;
+            s->filesize = init_sz;
+            s->is_exec = is_exec;
+        } else {
+            uint64_t init_sz = (raw_sz < mapped_sz) ? (uint64_t)raw_sz : mapped_sz;
+            if ((uint64_t)raw_off >= (uint64_t)sz) init_sz = 0;
+            else if ((uint64_t)raw_off + init_sz > (uint64_t)sz) init_sz = (uint64_t)sz - (uint64_t)raw_off;
+            if (init_sz == 0) continue;
+            Segment *s = &g_img.segs[g_img.seg_cnt++];
+            s->vmaddr = image_base + (uint64_t)virt_addr;
+            s->vmsize = mapped_sz;
+            s->fileoff = (uint64_t)raw_off;
+            s->filesize = init_sz;
+            s->is_exec = is_exec;
+        }
+    }
+
+    // Parse Base Relocation Directory (data_dir[5]) when DYNAMIC_BASE is set (and not overridden/legacy32).
+    if (g_img.pe_filter_reloc_pages && num_dd > 5U && dd_off + 6ULL * 8ULL <= opt_off + (uint64_t)opt_sz) {
+        uint32_t reloc_rva = rd32(buf + dd_off + 5U * 8U);
+        uint32_t reloc_sz = rd32(buf + dd_off + 5U * 8U + 4U);
+        if (reloc_rva != 0 && reloc_sz >= 8U && reloc_sz <= (64U << 20)) {
+            uint8_t *rbuf = (uint8_t *)malloc(reloc_sz);
+            if (rbuf && img_read_bytes(image_base + (uint64_t)reloc_rva, rbuf, reloc_sz)) {
+                size_t pos = 0;
+                while (pos + 8U <= reloc_sz) {
+                    uint32_t blk_rva = rd32(rbuf + pos);
+                    uint32_t blk_sz = rd32(rbuf + pos + 4U);
+                    if (blk_sz < 8U || pos + blk_sz > reloc_sz) break;
+                    uint32_t n_ent = (blk_sz - 8U) / 2U;
+                    for (uint32_t k = 0; k < n_ent; k++) {
+                        uint16_t ent = rd16(rbuf + pos + 8U + (size_t)k * 2U);
+                        uint8_t rtype = (uint8_t)(ent >> 12);
+                        uint16_t roff = ent & 0x0FFFU;
+                        if (rtype == 0) continue; // IMAGE_REL_BASED_ABSOLUTE (padding)
+                        uint64_t rva = (uint64_t)blk_rva + (uint64_t)roff;
+                        img_mark_reloc_page(image_base + rva);
+                        uint64_t span = (rtype == 10) ? 8ULL : (rtype == 3) ? 4ULL : 2ULL;
+                        img_mark_reloc_page(image_base + rva + span - 1ULL);
+                        if (rtype == 4 && k + 1U < n_ent) k++; // IMAGE_REL_BASED_HIGHADJ extra word
+                    }
+                    pos += blk_sz;
+                }
+                img_finalize_reloc_pages();
+            }
+            free(rbuf);
+        }
+    }
+    return true;
+}
 
 static bool load_guest_image(const char *path, bool is_raw, uint64_t raw_base) {
     FILE *f = fopen(path, "rb");
@@ -315,12 +534,13 @@ static bool load_guest_image(const char *path, bool is_raw, uint64_t raw_base) {
         uint32_t cmd = rd32(buf + off);
         uint32_t cmdsize = rd32(buf + off + 4);
         if (cmdsize < 8 || off + cmdsize > (size_t)sz) break;
-        if (cmd == LC_SEGMENT_64 && cmdsize >= 72 && g_img.seg_cnt < 32) {
+        if (cmd == LC_SEGMENT_64 && cmdsize >= 72 && g_img.seg_cnt < T3_MAX_SEGS) {
             Segment *s = &g_img.segs[g_img.seg_cnt++];
             s->vmaddr = rd64(buf + off + 24);
             s->vmsize = rd64(buf + off + 32);
             s->fileoff = rd64(buf + off + 40);
             s->filesize = rd64(buf + off + 48);
+            s->is_exec = (memcmp(buf + off + 8, "__TEXT", 6) == 0);
         } else if (cmd == LC_SYMTAB && cmdsize >= 24) {
             uint32_t symoff = rd32(buf + off + 8);
             uint32_t nsyms  = rd32(buf + off + 12);
@@ -400,6 +620,8 @@ typedef struct {
     bool has_internal_jmp;
     bool flags_live_in;
     bool flags_modified;
+    bool compat;
+    bool legacy32;
     uint8_t live_flags_before[T3_MAX_INSNS];
     uint8_t live_flags_after[T3_MAX_INSNS];
 
@@ -446,6 +668,7 @@ static int find_insn_by_rip(const Insn *list, int count, uint64_t rip) {
 }
 
 static int add_exit(LoopRegion *lr, uint64_t rip) {
+    if (tr_compat) rip &= 0xFFFFFFFFULL;
     for (int i = 0; i < lr->exit_cnt; i++)
         if (lr->exits[i] == rip) return i;
     if (lr->exit_cnt >= T3_MAX_EXITS) return -1;
@@ -482,8 +705,9 @@ static bool find_loop_in_function(uint64_t fn_rip, uint64_t *out_head_rip) {
     return false;
 }
 
-static bool decode_loop_region(uint64_t head_rip, LoopRegion *lr) {
+static bool decode_loop_region(uint64_t head_rip, LoopRegion *lr, bool quiet) {
     memset(lr, 0, sizeof *lr);
+    if (tr_compat) head_rip &= 0xFFFFFFFFULL;
     lr->head_rip = head_rip;
     lr->page_va = head_rip & ~0xFFFULL;
     uint64_t page_end = lr->page_va + 4096ULL;
@@ -525,7 +749,8 @@ static bool decode_loop_region(uint64_t head_rip, LoopRegion *lr) {
             break;
     }
     if (last_backedge < 0) {
-        fprintf(stderr, "t3_lift: no backedge targeting 0x%" PRIx64 " found on page\n", head_rip);
+        if (!quiet)
+            fprintf(stderr, "t3_lift: no backedge targeting 0x%" PRIx64 " found on page\n", head_rip);
         return false;
     }
 
@@ -636,6 +861,8 @@ static bool insn_writes_mem(const Insn *in) {
 
 static void insn_rw_masks(const Insn *in, uint16_t *gr, uint16_t *gw, uint16_t *xr, uint16_t *xw) {
     uint16_t r = 0, w = 0, vr = 0, vw = 0;
+    int g_reg = (in->high_reg && in->reg >= 4 && in->reg <= 7) ? (in->reg - 4) : in->reg;
+    int g_rm  = (in->high_rm  && in->rm  >= 4 && in->rm  <= 7) ? (in->rm  - 4) : in->rm;
     if (in->memop || in->op == OP_LEA) {
         if (!in->riprel && !in->no_base) r |= (uint16_t)(1u << in->base);
         if (!in->no_index) r |= (uint16_t)(1u << in->index);
@@ -649,25 +876,26 @@ static void insn_rw_masks(const Insn *in, uint16_t *gr, uint16_t *gw, uint16_t *
             break;
         case OP_LEA:
             w |= (uint16_t)(1u << in->reg);
+            if (in->sz < 4) r |= (uint16_t)(1u << in->reg);
             break;
         case OP_MOV:
             if (in->has_imm) {
                 if (in->to_reg) {
-                    w |= (uint16_t)(1u << in->reg);
-                    if (in->sz < 4) r |= (uint16_t)(1u << in->reg);
+                    w |= (uint16_t)(1u << g_reg);
+                    if (in->sz < 4 || in->high_reg) r |= (uint16_t)(1u << g_reg);
                 } else if (in->rm_reg) {
-                    w |= (uint16_t)(1u << in->rm);
-                    if (in->sz < 4) r |= (uint16_t)(1u << in->rm);
+                    w |= (uint16_t)(1u << g_rm);
+                    if (in->sz < 4 || in->high_rm) r |= (uint16_t)(1u << g_rm);
                 }
             } else if (in->to_reg) {
-                w |= (uint16_t)(1u << in->reg);
-                if (in->sz < 4) r |= (uint16_t)(1u << in->reg);
-                if (in->rm_reg) r |= (uint16_t)(1u << in->rm);
+                w |= (uint16_t)(1u << g_reg);
+                if (in->sz < 4 || in->high_reg) r |= (uint16_t)(1u << g_reg);
+                if (in->rm_reg) r |= (uint16_t)(1u << g_rm);
             } else {
-                r |= (uint16_t)(1u << in->reg);
+                r |= (uint16_t)(1u << g_reg);
                 if (in->rm_reg) {
-                    w |= (uint16_t)(1u << in->rm);
-                    if (in->sz < 4) r |= (uint16_t)(1u << in->rm);
+                    w |= (uint16_t)(1u << g_rm);
+                    if (in->sz < 4 || in->high_rm) r |= (uint16_t)(1u << g_rm);
                 }
             }
             break;
@@ -675,24 +903,24 @@ static void insn_rw_masks(const Insn *in, uint16_t *gr, uint16_t *gw, uint16_t *
         case OP_MOVSX:
             w |= (uint16_t)(1u << in->reg);
             if (in->sz < 4) r |= (uint16_t)(1u << in->reg);
-            if (in->rm_reg) r |= (uint16_t)(1u << in->rm);
+            if (in->rm_reg) r |= (uint16_t)(1u << g_rm);
             break;
         case OP_ALU: {
             bool is_cmp = (in->sub == ALU_CMP || in->sub == ALU_TEST);
             if (in->has_imm) {
                 if (in->rm_reg) {
-                    r |= (uint16_t)(1u << in->rm);
-                    if (!is_cmp) w |= (uint16_t)(1u << in->rm);
+                    r |= (uint16_t)(1u << g_rm);
+                    if (!is_cmp) w |= (uint16_t)(1u << g_rm);
                 }
             } else if (in->to_reg) {
-                r |= (uint16_t)(1u << in->reg);
-                if (!is_cmp) w |= (uint16_t)(1u << in->reg);
-                if (in->rm_reg) r |= (uint16_t)(1u << in->rm);
+                r |= (uint16_t)(1u << g_reg);
+                if (!is_cmp) w |= (uint16_t)(1u << g_reg);
+                if (in->rm_reg) r |= (uint16_t)(1u << g_rm);
             } else {
-                r |= (uint16_t)(1u << in->reg);
+                r |= (uint16_t)(1u << g_reg);
                 if (in->rm_reg) {
-                    r |= (uint16_t)(1u << in->rm);
-                    if (!is_cmp) w |= (uint16_t)(1u << in->rm);
+                    r |= (uint16_t)(1u << g_rm);
+                    if (!is_cmp) w |= (uint16_t)(1u << g_rm);
                 }
             }
             break;
@@ -702,15 +930,15 @@ static void insn_rw_masks(const Insn *in, uint16_t *gr, uint16_t *gw, uint16_t *
         case OP_NOT:
         case OP_BSWAP:
             if (in->rm_reg) {
-                r |= (uint16_t)(1u << in->rm);
-                w |= (uint16_t)(1u << in->rm);
+                r |= (uint16_t)(1u << g_rm);
+                w |= (uint16_t)(1u << g_rm);
             }
             break;
         case OP_SHIFT:
             if (in->by_cl) r |= (1u << 1);
             if (in->rm_reg) {
-                r |= (uint16_t)(1u << in->rm);
-                w |= (uint16_t)(1u << in->rm);
+                r |= (uint16_t)(1u << g_rm);
+                w |= (uint16_t)(1u << g_rm);
             }
             break;
         case OP_SHD:
@@ -731,7 +959,7 @@ static void insn_rw_masks(const Insn *in, uint16_t *gr, uint16_t *gw, uint16_t *
             r |= (1u << 0); // RAX
             w |= (1u << 0);
             if (in->sz > 1) w |= (1u << 2); // RDX
-            if (in->rm_reg) r |= (uint16_t)(1u << in->rm);
+            if (in->rm_reg) r |= (uint16_t)(1u << g_rm);
             break;
         case OP_CMOV:
             r |= (uint16_t)(1u << in->reg);
@@ -740,16 +968,16 @@ static void insn_rw_masks(const Insn *in, uint16_t *gr, uint16_t *gw, uint16_t *
             break;
         case OP_SETCC:
             if (in->rm_reg) {
-                r |= (uint16_t)(1u << in->rm);
-                w |= (uint16_t)(1u << in->rm);
+                r |= (uint16_t)(1u << g_rm);
+                w |= (uint16_t)(1u << g_rm);
             }
             break;
         case OP_XCHG:
-            r |= (uint16_t)(1u << in->reg);
-            w |= (uint16_t)(1u << in->reg);
+            r |= (uint16_t)(1u << g_reg);
+            w |= (uint16_t)(1u << g_reg);
             if (in->rm_reg) {
-                r |= (uint16_t)(1u << in->rm);
-                w |= (uint16_t)(1u << in->rm);
+                r |= (uint16_t)(1u << g_rm);
+                w |= (uint16_t)(1u << g_rm);
             }
             break;
         case OP_CBW:
@@ -852,8 +1080,9 @@ static void insn_rw_masks(const Insn *in, uint16_t *gr, uint16_t *gw, uint16_t *
 }
 
 // Check if instruction is a pure additive update of GPR `reg` by constant `out_delta`
-static bool insn_is_const_ptr_bump(const Insn *in, int reg, int64_t *out_delta) {
-    if (in->sz != 8) return false;
+static bool insn_is_const_ptr_bump(const Insn *in, int reg, int64_t *out_delta, bool compat) {
+    int ptr_sz = compat ? 4 : 8;
+    if (in->sz != ptr_sz) return false;
     if (in->op == OP_ALU && in->rm_reg && in->rm == reg && in->has_imm) {
         if (in->sub == ALU_ADD) { *out_delta = in->imm; return true; }
         if (in->sub == ALU_SUB) { *out_delta = -in->imm; return true; }
@@ -871,7 +1100,10 @@ static bool insn_is_const_ptr_bump(const Insn *in, int reg, int64_t *out_delta) 
 }
 
 // Analyze liveness, pointer-IV promotion, and page-chunking safety.
-static void analyze_loop(LoopRegion *lr) {
+static void analyze_loop(LoopRegion *lr, bool legacy32) {
+    lr->compat = tr_compat;
+    lr->legacy32 = legacy32;
+    int ptr_sz = lr->compat ? 4 : 8;
     uint16_t used_as_base = 0;
     uint16_t bad_for_ptr_iv = 0;
 
@@ -888,16 +1120,20 @@ static void analyze_loop(LoopRegion *lr) {
         if (in->op == OP_JMP && i < lr->count - 1) lr->has_internal_jmp = true;
         if (in->writes) lr->flags_modified = true;
 
-        if (in->memop && !in->riprel && !in->no_base && in->seg == 0 && !in->addr32 && !in->addr16) {
+        bool addr_ok = lr->compat ? (!in->addr16) : (!in->addr32 && !in->addr16);
+        if (in->memop && !in->riprel && !in->no_base && in->seg == 0 && addr_ok) {
             used_as_base |= (uint16_t)(1u << in->base);
         }
     }
 
     // Check which memory base GPRs can be promoted to LLVM `ptr` (invariant or pure-bump IV)
-    for (int r = 0; r < 16; r++) {
+    uint16_t cand_ptr_iv = 0;
+    uint16_t cand_ptr_base = 0;
+    int max_gpr = lr->compat ? 8 : 16;
+    for (int r = 0; r < max_gpr; r++) {
         if (!(used_as_base & (1u << r))) continue;
         if (!(lr->gpr_write_mask & (1u << r))) {
-            lr->ptr_base_mask |= (uint16_t)(1u << r);
+            cand_ptr_base |= (uint16_t)(1u << r);
             continue;
         }
         bool ok = true;
@@ -907,7 +1143,7 @@ static void analyze_loop(LoopRegion *lr) {
             insn_rw_masks(in, &gr, &gw, &xr, &xw);
             if (gw & (1u << r)) {
                 int64_t delta = 0;
-                if (!insn_is_const_ptr_bump(in, r, &delta))
+                if (!insn_is_const_ptr_bump(in, r, &delta, lr->compat))
                     ok = false;
             }
             if (gr & (1u << r)) {
@@ -915,9 +1151,9 @@ static void analyze_loop(LoopRegion *lr) {
                 bool only_mem_base = in->memop && !in->riprel && !in->no_base && in->base == r &&
                                      (in->no_index || in->index != r);
                 int64_t dummy = 0;
-                bool is_bump = insn_is_const_ptr_bump(in, r, &dummy);
-                bool is_cmp64 = (in->op == OP_ALU && in->sub == ALU_CMP && in->sz == 8);
-                if (!only_mem_base && !is_bump && !is_cmp64)
+                bool is_bump = insn_is_const_ptr_bump(in, r, &dummy, lr->compat);
+                bool is_cmp_p = (in->op == OP_ALU && in->sub == ALU_CMP && in->sz == ptr_sz);
+                if (!only_mem_base && !is_bump && !is_cmp_p)
                     ok = false;
                 if (only_mem_base) {
                     // Check `r` is not also a non-address operand (e.g., `mov [r], r` or `add r, [r]`)
@@ -927,7 +1163,11 @@ static void analyze_loop(LoopRegion *lr) {
             }
         }
         if (ok && !(bad_for_ptr_iv & (1u << r)))
-            lr->ptr_iv_mask |= (uint16_t)(1u << r);
+            cand_ptr_iv |= (uint16_t)(1u << r);
+    }
+    if (!lr->compat) {
+        lr->ptr_base_mask = cand_ptr_base;
+        lr->ptr_iv_mask = cand_ptr_iv;
     }
 
     // Scalar-Lane XMM Promotion: promote XMMs used exclusively as scalar f64 or scalar f32
@@ -1031,7 +1271,7 @@ static void analyze_loop(LoopRegion *lr) {
     // ---- Analyze Counted Linear-Stride Memory Loop for 100% #PF-Safe Page Chunking ----
     // Recognizes single-block or branchless loops with a counted latch (`dec r; jnz head` or
     // `add r, -1; jnz head` or `add idx, step; cmp idx, lim; jb/jne head`) and linear ptr_iv streams.
-    if (lr->has_mem_ops && lr->count >= 2) {
+    if (lr->has_mem_ops && lr->count >= 2 && !lr->has_internal_jmp) {
         const Insn *latch = &lr->list[lr->count - 1];
         const Insn *prev  = &lr->list[lr->count - 2];
         // Ensure no internal side-exits (only exit is fall-through of latch) so chunking preserves exact exits
@@ -1043,9 +1283,9 @@ static void analyze_loop(LoopRegion *lr) {
         int creg = -1, ckind = 0, lreg = -1;
         int64_t cstep = 0;
         if (single_exit && latch->op == OP_JCC && latch->target == lr->head_rip && latch->cc == 5 /* JNZ */) {
-            if (prev->op == OP_INCDEC && prev->sub == 1 && prev->rm_reg && prev->sz == 8) {
+            if (prev->op == OP_INCDEC && prev->sub == 1 && prev->rm_reg && prev->sz == ptr_sz) {
                 creg = prev->rm; ckind = 1; cstep = -1;
-            } else if (prev->op == OP_ALU && prev->rm_reg && prev->has_imm && prev->sz == 8 &&
+            } else if (prev->op == OP_ALU && prev->rm_reg && prev->has_imm && prev->sz == ptr_sz &&
                        ((prev->sub == ALU_SUB && prev->imm == 1) || (prev->sub == ALU_ADD && prev->imm == -1))) {
                 creg = prev->rm; ckind = 1; cstep = -1;
             }
@@ -1054,11 +1294,11 @@ static void analyze_loop(LoopRegion *lr) {
         if (ckind == 0 && single_exit && lr->count >= 3 && latch->op == OP_JCC &&
             latch->target == lr->head_rip && (latch->cc == 2 /* JB */ || latch->cc == 5 /* JNE */)) {
             const Insn *p2 = &lr->list[lr->count - 3];
-            if (prev->op == OP_ALU && prev->sub == ALU_CMP && prev->rm_reg && !prev->has_imm && prev->sz == 8) {
+            if (prev->op == OP_ALU && prev->sub == ALU_CMP && prev->rm_reg && !prev->has_imm && prev->sz == ptr_sz) {
                 int r_lhs = prev->to_reg ? prev->reg : prev->rm;
                 int r_rhs = prev->to_reg ? prev->rm  : prev->reg;
                 int64_t d = 0;
-                if (insn_is_const_ptr_bump(p2, r_lhs, &d) && d > 0 && !(lr->gpr_write_mask & (1u << r_rhs))) {
+                if (insn_is_const_ptr_bump(p2, r_lhs, &d, lr->compat) && d > 0 && !(lr->gpr_write_mask & (1u << r_rhs))) {
                     creg = r_lhs; lreg = r_rhs; ckind = 2; cstep = d;
                 }
             }
@@ -1086,7 +1326,8 @@ static void analyze_loop(LoopRegion *lr) {
                 for (int i = 0; i < lr->count && all_linear; i++) {
                     const Insn *in = &lr->list[i];
                     if (!in->memop) continue;
-                    if (in->seg != 0 || in->addr32 || in->addr16) { all_linear = false; break; }
+                    bool addr_bad = lr->compat ? (in->seg != 0 || in->addr16) : (in->seg != 0 || in->addr32 || in->addr16);
+                    if (addr_bad) { all_linear = false; break; }
                     if (in->riprel) {
                         // RIP-relative constant in mapped image: invariant single address, never crosses pages
                         continue;
@@ -1097,7 +1338,7 @@ static void analyze_loop(LoopRegion *lr) {
                     int acc_sz = mem_access_bytes(in);
                     bool is_wr = insn_writes_mem(in);
 
-                    if (!in->no_base && in->no_index && (lr->ptr_iv_mask & (1u << in->base))) {
+                    if (!in->no_base && in->no_index && (cand_ptr_iv & (1u << in->base))) {
                         breg = in->base;
                         // Sum all constant bumps to breg in loop
                         int bumps = 0;
@@ -1106,16 +1347,13 @@ static void analyze_loop(LoopRegion *lr) {
                             uint16_t gr = 0, gw = 0, xr = 0, xw = 0;
                             insn_rw_masks(&lr->list[j], &gr, &gw, &xr, &xw);
                             if (gw & (1u << breg)) {
-                                if (insn_is_const_ptr_bump(&lr->list[j], breg, &d)) { stride += d; bumps++; }
+                                if (insn_is_const_ptr_bump(&lr->list[j], breg, &d, lr->compat)) { stride += d; bumps++; }
                                 else { all_linear = false; break; }
                             }
                         }
                         if (bumps == 0 || stride <= 0) all_linear = false;
                     } else if (!in->no_base && !in->no_index && ckind == 2 &&
-                               in->index == creg && (lr->ptr_base_mask & (1u << in->base))) {
-                        // [base + idx * scale + disp] where base is invariant and idx steps by cstep
-                        // Only safe for simple page-chunking when idx starts at 0 or we check base+idx*scale;
-                        // here we handle base-IV streams directly and let general ptr-base loops use single-call.
+                               in->index == creg && (cand_ptr_base & (1u << in->base))) {
                         all_linear = false;
                     } else {
                         all_linear = false;
@@ -1153,6 +1391,13 @@ static void analyze_loop(LoopRegion *lr) {
                     lr->limit_reg = lreg;
                     lr->counter_step = cstep;
                     lr->first_mem_at_head = lr->list[0].memop;
+                    // In 32-bit mode, promote ONLY page-chunked linear stream bases to ptr_iv (100% wrap-safe & vectorizable!).
+                    if (lr->compat) {
+                        uint16_t smask = 0;
+                        for (int k = 0; k < lr->stream_cnt; k++)
+                            smask |= (uint16_t)(1u << lr->streams[k].base_reg);
+                        lr->ptr_iv_mask = smask;
+                    }
                 }
             }
         }
@@ -1169,6 +1414,9 @@ typedef struct {
     bool need_fshl[4], need_fshr[4], need_bswap[4], need_cttz[4], need_ctlz[4], need_ctpop[4];
     bool need_fma_f32, need_fma_f64, need_fma_v4f32, need_fma_v2f64;
     bool need_sqrt_f32, need_sqrt_f64, need_sqrt_v4f32, need_sqrt_v2f64;
+    bool forbid_abs_or_riprel;
+    bool cmp_valid;
+    int cmp_sz, cmp_lhs, cmp_rhs;
     bool failed;
     char err[256];
 } Emitter;
@@ -1246,7 +1494,13 @@ static void write_gpr(Emitter *e, int r, int sz, bool high, int val_tmp) {
     } else if (sz == 4) {
         int z = nt(e);
         fprintf(e->fp, "  %%t%d = zext i32 %%t%d to i64\n", z, val_tmp);
-        fprintf(e->fp, "  store i64 %%t%d, ptr %%gpr_%d\n", z, r);
+        if (reg_is_ptr_iv(e, r)) {
+            int p = nt(e);
+            fprintf(e->fp, "  %%t%d = inttoptr i64 %%t%d to ptr\n", p, z);
+            fprintf(e->fp, "  store ptr %%t%d, ptr %%piv_%d\n", p, r);
+        } else {
+            fprintf(e->fp, "  store i64 %%t%d, ptr %%gpr_%d\n", z, r);
+        }
     } else if (sz == 2) {
         int cur = load_gpr64(e, r);
         int clr = nt(e), z = nt(e), nw = nt(e);
@@ -1271,14 +1525,25 @@ static int emit_mem_ptr(Emitter *e, const Insn *in) {
         return 0;
     }
     if (in->riprel) {
+        if (e->forbid_abs_or_riprel) {
+            emit_fail(e, "RIP-relative memory operand skipped under ASLR DYNAMIC_BASE", in->rip);
+            return 0;
+        }
         uint64_t ea = in->next + (uint64_t)in->disp;
         int p = nt(e);
         fprintf(e->fp, "  %%t%d = inttoptr i64 %" PRIu64 " to ptr\n", p, ea);
         return p;
     }
+    if (in->no_base && in->no_index && e->forbid_abs_or_riprel) {
+        emit_fail(e, "Absolute memory operand skipped under ASLR DYNAMIC_BASE", in->rip);
+        return 0;
+    }
     // Promoted pointer base or pointer IV fast path -> preserves LLVM pointer provenance!
-    if (!in->no_base && !in->addr32 && !in->addr16 &&
-        (reg_is_ptr_iv(e, in->base) || reg_is_ptr_base(e, in->base))) {
+    bool ptr_fast_ok = e->lr->compat
+        ? (!in->no_base && !in->addr16 && in->no_index && reg_is_ptr_iv(e, in->base))
+        : (!in->no_base && !in->addr32 && !in->addr16 &&
+           (reg_is_ptr_iv(e, in->base) || reg_is_ptr_base(e, in->base)));
+    if (ptr_fast_ok) {
         int base_p = nt(e);
         if (reg_is_ptr_iv(e, in->base))
             fprintf(e->fp, "  %%t%d = load ptr, ptr %%piv_%d\n", base_p, in->base);
@@ -1312,7 +1577,49 @@ static int emit_mem_ptr(Emitter *e, const Insn *in) {
         return gp;
     }
 
-    // Fallback: integer arithmetic + inttoptr
+    // 32-bit effective address (WOW64 compat, Legacy32, or 0x67 override): compute exact 32-bit wrap -> zext to i64 -> inttoptr
+    if (in->addr32 || in->addr16 || e->lr->compat) {
+        int ea32 = -1;
+        if (!in->no_base) {
+            ea32 = read_gpr(e, in->base, 4, false);
+        }
+        if (!in->no_index) {
+            int idx = read_gpr(e, in->index, 4, false);
+            int sc = idx;
+            if (in->scale > 0) {
+                sc = nt(e);
+                fprintf(e->fp, "  %%t%d = shl i32 %%t%d, %u\n", sc, idx, in->scale);
+            }
+            if (ea32 >= 0) {
+                int sum = nt(e);
+                fprintf(e->fp, "  %%t%d = add i32 %%t%d, %%t%d\n", sum, ea32, sc);
+                ea32 = sum;
+            } else {
+                ea32 = sc;
+            }
+        }
+        int32_t d32 = (int32_t)in->disp;
+        if (ea32 < 0) {
+            ea32 = nt(e);
+            fprintf(e->fp, "  %%t%d = add i32 0, %" PRId32 "\n", ea32, d32);
+        } else if (d32 != 0) {
+            int sum = nt(e);
+            fprintf(e->fp, "  %%t%d = add i32 %%t%d, %" PRId32 "\n", sum, ea32, d32);
+            ea32 = sum;
+        }
+        if (in->addr16) {
+            int m16 = nt(e);
+            fprintf(e->fp, "  %%t%d = and i32 %%t%d, 65535\n", m16, ea32);
+            ea32 = m16;
+        }
+        int ea64 = nt(e);
+        fprintf(e->fp, "  %%t%d = zext i32 %%t%d to i64\n", ea64, ea32);
+        int p = nt(e);
+        fprintf(e->fp, "  %%t%d = inttoptr i64 %%t%d to ptr\n", p, ea64);
+        return p;
+    }
+
+    // 64-bit fallback: integer arithmetic + inttoptr
     int ea = -1;
     if (!in->no_base) {
         ea = load_gpr64(e, in->base);
@@ -1340,11 +1647,6 @@ static int emit_mem_ptr(Emitter *e, const Insn *in) {
         fprintf(e->fp, "  %%t%d = add i64 %%t%d, %" PRId64 "\n", sum, ea, in->disp);
         ea = sum;
     }
-    if (in->addr32) {
-        int m = nt(e);
-        fprintf(e->fp, "  %%t%d = and i64 %%t%d, 4294967295\n", m, ea);
-        ea = m;
-    }
     int p = nt(e);
     fprintf(e->fp, "  %%t%d = inttoptr i64 %%t%d to ptr\n", p, ea);
     return p;
@@ -1352,9 +1654,47 @@ static int emit_mem_ptr(Emitter *e, const Insn *in) {
 
 static int emit_lea_i64(Emitter *e, const Insn *in) {
     if (in->riprel) {
+        if (e->forbid_abs_or_riprel) {
+            emit_fail(e, "RIP-relative LEA skipped under ASLR DYNAMIC_BASE", in->rip);
+            return 0;
+        }
         int t = nt(e);
         fprintf(e->fp, "  %%t%d = add i64 0, %" PRIu64 "\n", t, in->next + (uint64_t)in->disp);
         return t;
+    }
+    if (in->addr32 || in->addr16 || e->lr->compat) {
+        int ea32 = -1;
+        if (!in->no_base) ea32 = read_gpr(e, in->base, 4, false);
+        if (!in->no_index) {
+            int idx = read_gpr(e, in->index, 4, false);
+            int sc = idx;
+            if (in->scale > 0) {
+                sc = nt(e);
+                fprintf(e->fp, "  %%t%d = shl i32 %%t%d, %u\n", sc, idx, in->scale);
+            }
+            if (ea32 >= 0) {
+                int s = nt(e);
+                fprintf(e->fp, "  %%t%d = add i32 %%t%d, %%t%d\n", s, ea32, sc);
+                ea32 = s;
+            } else ea32 = sc;
+        }
+        int32_t d32 = (int32_t)in->disp;
+        if (ea32 < 0) {
+            ea32 = nt(e);
+            fprintf(e->fp, "  %%t%d = add i32 0, %" PRId32 "\n", ea32, d32);
+        } else if (d32 != 0) {
+            int s = nt(e);
+            fprintf(e->fp, "  %%t%d = add i32 %%t%d, %" PRId32 "\n", s, ea32, d32);
+            ea32 = s;
+        }
+        if (in->addr16) {
+            int m16 = nt(e);
+            fprintf(e->fp, "  %%t%d = and i32 %%t%d, 65535\n", m16, ea32);
+            ea32 = m16;
+        }
+        int ea64 = nt(e);
+        fprintf(e->fp, "  %%t%d = zext i32 %%t%d to i64\n", ea64, ea32);
+        return ea64;
     }
     int ea = -1;
     if (!in->no_base) ea = load_gpr64(e, in->base);
@@ -1378,11 +1718,6 @@ static int emit_lea_i64(Emitter *e, const Insn *in) {
         int s = nt(e);
         fprintf(e->fp, "  %%t%d = add i64 %%t%d, %" PRId64 "\n", s, ea, in->disp);
         ea = s;
-    }
-    if (in->addr32) {
-        int m = nt(e);
-        fprintf(e->fp, "  %%t%d = and i64 %%t%d, 4294967295\n", m, ea);
-        ea = m;
     }
     return ea;
 }
@@ -1449,6 +1784,27 @@ static void emit_set_af_addsub(Emitter *e, int sz, int a_tmp, int b_tmp, int res
 
 static int emit_cc(Emitter *e, u8 cc) {
     int r = nt(e);
+    if (e->cmp_valid) {
+        const char *pred = NULL;
+        switch (cc) {
+            case 2:  pred = "ult"; break;
+            case 3:  pred = "uge"; break;
+            case 4:  pred = "eq";  break;
+            case 5:  pred = "ne";  break;
+            case 6:  pred = "ule"; break;
+            case 7:  pred = "ugt"; break;
+            case 12: pred = "slt"; break;
+            case 13: pred = "sge"; break;
+            case 14: pred = "sle"; break;
+            case 15: pred = "sgt"; break;
+            default: break;
+        }
+        if (pred) {
+            fprintf(e->fp, "  %%t%d = icmp %s %s %%t%d, %%t%d\n",
+                    r, pred, ity(e->cmp_sz), e->cmp_lhs, e->cmp_rhs);
+            return r;
+        }
+    }
     switch (cc) {
         case 0: fprintf(e->fp, "  %%t%d = load i1, ptr %%fl_of\n", r); return r;
         case 1: { int v = nt(e); fprintf(e->fp, "  %%t%d = load i1, ptr %%fl_of\n  %%t%d = xor i1 %%t%d, true\n", v, r, v); return r; }
@@ -1936,9 +2292,14 @@ static int ext_load_vec_or_scalar(Emitter *e, const Insn *in, int op_i, bool sca
 static void emit_ext_insn(Emitter *e, const Insn *in, uint8_t live) {
     const ExtDecoded *ex = &in->ext;
     // Reject 256-bit YMM operands cleanly (keep 128-bit XMM ABI 100% self-contained)
+    // and reject VEX vector ops in Legacy32 (where x87 resident mode owns v8..v15 and AVX is disabled).
     for (int k = 0; k < ex->op_cnt; k++) {
         if (ex->op_type[k] == EXT_OP_VEC && ex->op_bytes[k] > 16) {
             emit_fail(e, "256-bit YMM op not enabled in Tier-3 XMM lifter", in->rip);
+            return;
+        }
+        if (e->lr->legacy32 && ex->op_type[k] == EXT_OP_VEC) {
+            emit_fail(e, "VEX vector op disabled in Legacy32 mode", in->rip);
             return;
         }
     }
@@ -2164,32 +2525,38 @@ static void emit_ext_insn(Emitter *e, const Insn *in, uint8_t live) {
     }
 }
 
-// ---- Emit a Single x86-64 Instruction ----
+// ---- Emit a Single x86/x86-64 Instruction ----
 static void emit_insn(Emitter *e, int idx) {
     const LoopRegion *lr = e->lr;
     const Insn *in = &lr->list[idx];
     uint8_t live = lr->live_flags_after[idx];
-    int sz = in->sz ? in->sz : 8;
+    int sz = in->sz ? in->sz : (lr->compat ? 4 : 8);
     const char *ty = ity(sz);
 
     // Special Pointer-IV pure constant bump fast path (keeps ptr PHI + GEP clean for LLVM SCEV!)
     for (int r = 0; r < 16; r++) {
         int64_t delta = 0;
-        if (reg_is_ptr_iv(e, r) && insn_is_const_ptr_bump(in, r, &delta)) {
+        if (reg_is_ptr_iv(e, r) && insn_is_const_ptr_bump(in, r, &delta, lr->compat)) {
             int cur_p = nt(e);
             fprintf(e->fp, "  %%t%d = load ptr, ptr %%piv_%d\n", cur_p, r);
             if (in->writes && (live & in->writes)) {
-                int cur_i = nt(e), d_t = nt(e);
-                fprintf(e->fp, "  %%t%d = ptrtoint ptr %%t%d to i64\n", cur_i, cur_p);
+                int psz = lr->compat ? 4 : 8;
+                const char *pty = ity(psz);
+                int cur_i64 = nt(e), cur_i = cur_i64, d_t = nt(e);
+                fprintf(e->fp, "  %%t%d = ptrtoint ptr %%t%d to i64\n", cur_i64, cur_p);
+                if (psz == 4) {
+                    cur_i = nt(e);
+                    fprintf(e->fp, "  %%t%d = trunc i64 %%t%d to i32\n", cur_i, cur_i64);
+                }
                 if (in->op == OP_ALU && in->sub == ALU_SUB) {
-                    fprintf(e->fp, "  %%t%d = add i64 0, %" PRId64 "\n", d_t, -delta);
-                    emit_alu_core(e, ALU_SUB, 8, cur_i, d_t, live & in->writes);
+                    fprintf(e->fp, "  %%t%d = add %s 0, %" PRId64 "\n", d_t, pty, -delta);
+                    emit_alu_core(e, ALU_SUB, psz, cur_i, d_t, live & in->writes);
                 } else if (in->op == OP_ALU && in->sub == ALU_ADD) {
-                    fprintf(e->fp, "  %%t%d = add i64 0, %" PRId64 "\n", d_t, delta);
-                    emit_alu_core(e, ALU_ADD, 8, cur_i, d_t, live & in->writes);
+                    fprintf(e->fp, "  %%t%d = add %s 0, %" PRId64 "\n", d_t, pty, delta);
+                    emit_alu_core(e, ALU_ADD, psz, cur_i, d_t, live & in->writes);
                 } else if (in->op == OP_INCDEC) {
-                    fprintf(e->fp, "  %%t%d = add i64 0, 1\n", d_t);
-                    emit_alu_core(e, in->sub == 0 ? ALU_ADD : ALU_SUB, 8, cur_i, d_t, live & in->writes);
+                    fprintf(e->fp, "  %%t%d = add %s 0, 1\n", d_t, pty);
+                    emit_alu_core(e, in->sub == 0 ? ALU_ADD : ALU_SUB, psz, cur_i, d_t, live & in->writes);
                 }
             }
             int next_p = nt(e);
@@ -2272,6 +2639,12 @@ static void emit_insn(Emitter *e, int idx) {
                 int res = emit_alu_core(e, in->sub, sz, lhs, rhs, live);
                 if (!is_cmp) write_rm(e, in, sz, res, mem_p);
             }
+            if (in->sub == ALU_CMP || in->sub == ALU_SUB) {
+                e->cmp_valid = true;
+                e->cmp_sz = sz;
+                e->cmp_lhs = lhs;
+                e->cmp_rhs = rhs;
+            }
             return;
         }
 
@@ -2320,7 +2693,10 @@ static void emit_insn(Emitter *e, int idx) {
                 if (c == 0) return;
                 int res = nt(e);
                 if (in->sub == SH_SHL || in->sub == SH_SAL) {
-                    fprintf(e->fp, "  %%t%d = shl %s %%t%d, %d\n", res, ty, a, c);
+                    if (c < bits)
+                        fprintf(e->fp, "  %%t%d = shl %s %%t%d, %d\n", res, ty, a, c);
+                    else
+                        fprintf(e->fp, "  %%t%d = add %s 0, 0\n", res, ty);
                     if (live & (F_C | F_V)) {
                         int cf = nt(e);
                         if (c <= bits) {
@@ -2338,7 +2714,12 @@ static void emit_insn(Emitter *e, int idx) {
                     }
                     emit_set_zsp(e, sz, res, live);
                 } else if (in->sub == SH_SHR || in->sub == SH_SAR) {
-                    fprintf(e->fp, "  %%t%d = %s %s %%t%d, %d\n", res, in->sub == SH_SAR ? "ashr" : "lshr", ty, a, c);
+                    if (c < bits)
+                        fprintf(e->fp, "  %%t%d = %s %s %%t%d, %d\n", res, in->sub == SH_SAR ? "ashr" : "lshr", ty, a, c);
+                    else if (in->sub == SH_SAR)
+                        fprintf(e->fp, "  %%t%d = ashr %s %%t%d, %d\n", res, ty, a, bits - 1);
+                    else
+                        fprintf(e->fp, "  %%t%d = add %s 0, 0\n", res, ty);
                     if (live & F_C) {
                         int cf = nt(e);
                         if (c <= bits) {
@@ -2420,13 +2801,25 @@ static void emit_insn(Emitter *e, int idx) {
                     const char *sop = (in->sub == SH_SHL || in->sub == SH_SAL) ? "shl" : (in->sub == SH_SAR ? "ashr" : "lshr");
                     // Safe shift amount when sz < 4 (avoid LLVM poison if c >= bits)
                     int c_safe = c;
+                    int ov_wide = -1;
                     if (sz < 4) {
-                        int ov = nt(e), cs = nt(e);
-                        fprintf(e->fp, "  %%t%d = icmp uge %s %%t%d, %d\n", ov, ty, c, bits);
-                        fprintf(e->fp, "  %%t%d = select i1 %%t%d, %s 0, %s %%t%d\n", cs, ov, ty, ty, c);
+                        int cs = nt(e);
+                        ov_wide = nt(e);
+                        fprintf(e->fp, "  %%t%d = icmp uge %s %%t%d, %d\n", ov_wide, ty, c, bits);
+                        fprintf(e->fp, "  %%t%d = select i1 %%t%d, %s 0, %s %%t%d\n", cs, ov_wide, ty, ty, c);
                         c_safe = cs;
                     }
-                    fprintf(e->fp, "  %%t%d = %s %s %%t%d, %%t%d\n", res, sop, ty, a, c_safe);
+                    int r0 = (ov_wide >= 0) ? nt(e) : res;
+                    fprintf(e->fp, "  %%t%d = %s %s %%t%d, %%t%d\n", r0, sop, ty, a, c_safe);
+                    if (ov_wide >= 0) {
+                        if (in->sub == SH_SAR) {
+                            int sfv = nt(e);
+                            fprintf(e->fp, "  %%t%d = ashr %s %%t%d, %d\n", sfv, ty, a, bits - 1);
+                            fprintf(e->fp, "  %%t%d = select i1 %%t%d, %s %%t%d, %s %%t%d\n", res, ov_wide, ty, sfv, ty, r0);
+                        } else {
+                            fprintf(e->fp, "  %%t%d = select i1 %%t%d, %s 0, %s %%t%d\n", res, ov_wide, ty, ty, r0);
+                        }
+                    }
                     if (live & F_Z) {
                         int old_f = nt(e), nf = nt(e), sf = nt(e);
                         fprintf(e->fp, "  %%t%d = load i1, ptr %%fl_zf\n  %%t%d = icmp eq %s %%t%d, 0\n  %%t%d = select i1 %%t%d, i1 %%t%d, i1 %%t%d\n  store i1 %%t%d, ptr %%fl_zf\n",
@@ -2452,6 +2845,104 @@ static void emit_insn(Emitter *e, int idx) {
                 }
                 write_rm(e, in, sz, res, mem_p);
             }
+            return;
+        }
+
+        case OP_SHD: {
+            if (sz != 4 && sz != 8) {
+                emit_fail(e, "16-bit SHLD/SHRD not supported in Tier-3", in->rip);
+                return;
+            }
+            int mem_p = -1;
+            int dst = read_rm(e, in, sz, &mem_p);
+            int src = read_gpr(e, in->reg, sz, false);
+            int si = sz_idx(sz);
+            int mask = (sz == 8) ? 63 : 31;
+            int cnt;
+            if (in->has_imm) {
+                int c = (int)(in->imm & mask);
+                if (c == 0) return;
+                cnt = nt(e);
+                fprintf(e->fp, "  %%t%d = add %s 0, %d\n", cnt, ty, c);
+                int res = nt(e);
+                if (in->sub == 0) {
+                    e->need_fshl[si] = true;
+                    fprintf(e->fp, "  %%t%d = call %s @llvm.fshl.%s(%s %%t%d, %s %%t%d, %s %%t%d)\n",
+                            res, ty, ty, ty, dst, ty, src, ty, cnt);
+                } else {
+                    e->need_fshr[si] = true;
+                    fprintf(e->fp, "  %%t%d = call %s @llvm.fshr.%s(%s %%t%d, %s %%t%d, %s %%t%d)\n",
+                            res, ty, ty, ty, src, ty, dst, ty, cnt);
+                }
+                if (live & F_C) {
+                    int sh = nt(e), cf = nt(e);
+                    int bitpos = (in->sub == 0) ? (sz_bits(sz) - c) : (c - 1);
+                    fprintf(e->fp, "  %%t%d = lshr %s %%t%d, %d\n  %%t%d = trunc %s %%t%d to i1\n  store i1 %%t%d, ptr %%fl_cf\n",
+                            sh, ty, dst, bitpos, cf, ty, sh, cf);
+                }
+                emit_set_zsp(e, sz, res, live);
+                write_rm(e, in, sz, res, mem_p);
+            } else {
+                int cl = read_gpr(e, 1, 1, false);
+                int cm = nt(e), is0 = nt(e);
+                cnt = nt(e);
+                fprintf(e->fp, "  %%t%d = and i8 %%t%d, %d\n", cm, cl, mask);
+                fprintf(e->fp, "  %%t%d = zext i8 %%t%d to %s\n", cnt, cm, ty);
+                fprintf(e->fp, "  %%t%d = icmp eq %s %%t%d, 0\n", is0, ty, cnt);
+                int res = nt(e);
+                if (in->sub == 0) {
+                    e->need_fshl[si] = true;
+                    fprintf(e->fp, "  %%t%d = call %s @llvm.fshl.%s(%s %%t%d, %s %%t%d, %s %%t%d)\n",
+                            res, ty, ty, ty, dst, ty, src, ty, cnt);
+                } else {
+                    e->need_fshr[si] = true;
+                    fprintf(e->fp, "  %%t%d = call %s @llvm.fshr.%s(%s %%t%d, %s %%t%d, %s %%t%d)\n",
+                            res, ty, ty, ty, src, ty, dst, ty, cnt);
+                }
+                if (live & F_Z) {
+                    int ofl = nt(e), nf = nt(e), sf = nt(e);
+                    fprintf(e->fp, "  %%t%d = load i1, ptr %%fl_zf\n  %%t%d = icmp eq %s %%t%d, 0\n  %%t%d = select i1 %%t%d, i1 %%t%d, i1 %%t%d\n  store i1 %%t%d, ptr %%fl_zf\n",
+                            ofl, nf, ty, res, sf, is0, ofl, nf, sf);
+                }
+                if (live & F_N) {
+                    int ofl = nt(e), nf = nt(e), sf = nt(e);
+                    fprintf(e->fp, "  %%t%d = load i1, ptr %%fl_sf\n  %%t%d = icmp slt %s %%t%d, 0\n  %%t%d = select i1 %%t%d, i1 %%t%d, i1 %%t%d\n  store i1 %%t%d, ptr %%fl_sf\n",
+                            ofl, nf, ty, res, sf, is0, ofl, nf, sf);
+                }
+                if (live & F_C) {
+                    int ofl = nt(e), bp = nt(e), sbp = nt(e), sh = nt(e), ncf = nt(e), sf = nt(e);
+                    fprintf(e->fp, "  %%t%d = load i1, ptr %%fl_cf\n", ofl);
+                    if (in->sub == 0)
+                        fprintf(e->fp, "  %%t%d = sub %s %d, %%t%d\n", bp, ty, sz_bits(sz), cnt);
+                    else
+                        fprintf(e->fp, "  %%t%d = sub %s %%t%d, 1\n", bp, ty, cnt);
+                    fprintf(e->fp, "  %%t%d = select i1 %%t%d, %s 0, %s %%t%d\n", sbp, is0, ty, ty, bp);
+                    fprintf(e->fp, "  %%t%d = lshr %s %%t%d, %%t%d\n  %%t%d = trunc %s %%t%d to i1\n  %%t%d = select i1 %%t%d, i1 %%t%d, i1 %%t%d\n  store i1 %%t%d, ptr %%fl_cf\n",
+                            sh, ty, dst, sbp, ncf, ty, sh, sf, is0, ofl, ncf, sf);
+                }
+                write_rm(e, in, sz, res, mem_p);
+            }
+            return;
+        }
+
+        case OP_BSF:
+        case OP_BSR: {
+            int si = sz_idx(sz);
+            bool is_bsf = (in->op == OP_BSF);
+            if (is_bsf) e->need_cttz[si] = true; else e->need_ctlz[si] = true;
+            int src = read_rm(e, in, sz, NULL);
+            int cur = read_gpr(e, in->reg, sz, false);
+            int isz = nt(e), cnt = nt(e), val = cnt, sel = nt(e);
+            fprintf(e->fp, "  %%t%d = icmp eq %s %%t%d, 0\n", isz, ty, src);
+            fprintf(e->fp, "  %%t%d = call %s @llvm.%s.%s(%s %%t%d, i1 false)\n",
+                    cnt, ty, is_bsf ? "cttz" : "ctlz", ty, ty, src);
+            if (!is_bsf) {
+                val = nt(e);
+                fprintf(e->fp, "  %%t%d = sub %s %d, %%t%d\n", val, ty, sz_bits(sz) - 1, cnt);
+            }
+            fprintf(e->fp, "  %%t%d = select i1 %%t%d, %s %%t%d, %s %%t%d\n", sel, isz, ty, cur, ty, val);
+            write_gpr(e, in->reg, sz, false, sel);
+            if (live & F_Z) fprintf(e->fp, "  store i1 %%t%d, ptr %%fl_zf\n", isz);
             return;
         }
 
@@ -2649,7 +3140,7 @@ static void emit_insn(Emitter *e, int idx) {
     }
 }
 
-static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path) {
+static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, bool forbid_abs_or_riprel) {
     // First emit body into an in-memory buffer so we know exact intrinsic declarations to put at top.
     char *body_buf = NULL;
     size_t body_len = 0;
@@ -2660,6 +3151,7 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path) {
     memset(&e, 0, sizeof e);
     e.fp = mem_fp;
     e.lr = lr;
+    e.forbid_abs_or_riprel = forbid_abs_or_riprel;
 
     fprintf(mem_fp, "define i32 @t3_loop(ptr noalias nocapture %%st) #0 {\n");
     fprintf(mem_fp, "entry:\n");
@@ -2699,8 +3191,13 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path) {
         fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 %d\n", gp, r * 8);
         fprintf(mem_fp, "  %%t%d = load i64, ptr %%t%d, align 8\n", v, gp);
         if (lr->ptr_iv_mask & (1u << r)) {
+            int pv = v;
+            if (lr->compat) {
+                pv = nt(&e);
+                fprintf(mem_fp, "  %%t%d = and i64 %%t%d, 4294967295\n", pv, v);
+            }
             int p = nt(&e);
-            fprintf(mem_fp, "  %%t%d = inttoptr i64 %%t%d to ptr\n", p, v);
+            fprintf(mem_fp, "  %%t%d = inttoptr i64 %%t%d to ptr\n", p, pv);
             fprintf(mem_fp, "  store ptr %%t%d, ptr %%piv_%d\n", p, r);
         } else {
             fprintf(mem_fp, "  store i64 %%t%d, ptr %%gpr_%d\n", v, r);
@@ -2769,6 +3266,7 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path) {
     // 5. Emit Basic Blocks for the Loop Region
     for (int i = 0; i < lr->count && !e.failed; i++) {
         if (lr->is_bb_head[i]) {
+            e.cmp_valid = false;
             if (i > 0) {
                 const Insn *prev = &lr->list[i - 1];
                 if (prev->op != OP_JMP && prev->op != OP_JCC && prev->op != OP_JRCXZ)
@@ -2777,6 +3275,8 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path) {
             fprintf(mem_fp, "bb_%d:\n", i);
         }
         const Insn *in = &lr->list[i];
+        if (in->writes != 0)
+            e.cmp_valid = false;
         emit_insn(&e, i);
         if (e.failed) break;
 
@@ -2792,7 +3292,7 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path) {
             else snprintf(flbl, sizeof flbl, "%%bb_%d", i + 1);
             fprintf(mem_fp, "  br i1 %%t%d, label %s, label %s\n\n", cond, tlbl, flbl);
         } else if (in->op == OP_JRCXZ) {
-            int csz = (in->sub == 1 || in->addr32) ? 4 : 8;
+            int csz = (in->sub == 1 || in->addr32 || lr->compat) ? 4 : 8;
             int cnt = read_gpr(&e, 1, csz, false);
             int cond;
             if (in->sub <= 1) {
@@ -2840,6 +3340,11 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path) {
     for (int r = 0; r < 16; r++) {
         if (!(lr->gpr_write_mask & (1u << r))) continue;
         int v = load_gpr64(&e, r);
+        if (lr->compat && (lr->ptr_iv_mask & (1u << r))) {
+            int mv = nt(&e);
+            fprintf(mem_fp, "  %%t%d = and i64 %%t%d, 4294967295\n", mv, v);
+            v = mv;
+        }
         int gp = nt(&e);
         fprintf(mem_fp, "  %%t%d = getelementptr i8, ptr %%st, i64 %d\n", gp, r * 8);
         fprintf(mem_fp, "  store i64 %%t%d, ptr %%t%d, align 8\n", v, gp);
@@ -2903,9 +3408,15 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path) {
     fclose(mem_fp);
 
     if (e.failed) {
-        fprintf(stderr, "t3_lift: ERROR: %s\n", e.err);
+        if (!quiet)
+            fprintf(stderr, "t3_lift: ERROR: %s\n", e.err);
         free(body_buf);
         return false;
+    }
+
+    if (!ll_path) {
+        free(body_buf);
+        return true;
     }
 
     FILE *out = fopen(ll_path, "w");
@@ -2973,6 +3484,8 @@ static bool write_meta_json(const LoopRegion *lr, const char *meta_path) {
     fprintf(f, "  \"has_internal_jmp\": %s,\n", lr->has_internal_jmp ? "true" : "false");
     fprintf(f, "  \"flags_live_in\": %s,\n", lr->flags_live_in ? "true" : "false");
     fprintf(f, "  \"flags_modified\": %s,\n", lr->flags_modified ? "true" : "false");
+    fprintf(f, "  \"compat\": %s,\n", lr->compat ? "true" : "false");
+    fprintf(f, "  \"legacy32\": %s,\n", lr->legacy32 ? "true" : "false");
     fprintf(f, "  \"exits\": [");
     for (int i = 0; i < lr->exit_cnt; i++)
         fprintf(f, "%s%" PRIu64, i ? ", " : "", lr->exits[i]);
@@ -2996,11 +3509,250 @@ static bool write_meta_json(const LoopRegion *lr, const char *meta_path) {
     return true;
 }
 
+// ---- Automatic Hot-Loop Scanner for Windows PE32 / PE32+ (--scan-pe) ----
+typedef struct {
+    uint64_t head_rip;
+    int score;
+    int insn_count;
+    bool chunk_ok;
+} ScanCandidate;
+
+static int cmp_scan_cand(const void *a, const void *b) {
+    const ScanCandidate *ca = (const ScanCandidate *)a;
+    const ScanCandidate *cb = (const ScanCandidate *)b;
+    if (ca->score != cb->score) return (cb->score > ca->score) ? 1 : -1;
+    return (ca->head_rip < cb->head_rip) ? -1 : (ca->head_rip > cb->head_rip) ? 1 : 0;
+}
+
+static bool page_is_all_zero(const uint8_t pg[4096]) {
+    for (int i = 0; i < 4096; i++)
+        if (pg[i] != 0) return false;
+    return true;
+}
+
+static bool loop_has_real_work(const LoopRegion *lr) {
+    for (int i = 0; i < lr->count; i++) {
+        switch (lr->list[i].op) {
+            case OP_ALU: case OP_IMUL: case OP_MUL: case OP_SHIFT: case OP_SHD:
+            case OP_SSE: case OP_EXT: case OP_INCDEC: case OP_MOV: case OP_MOVZX:
+            case OP_MOVSX: case OP_CMOV: case OP_LEA: case OP_POPCNT:
+            case OP_TZCNT: case OP_LZCNT: case OP_BSWAP: case OP_BSF: case OP_BSR:
+            case OP_NEG: case OP_NOT: case OP_XCHG: case OP_SETCC: case OP_BT:
+                return true;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
+static void json_write_escaped(FILE *f, const char *s) {
+    fputc('"', f);
+    for (const char *p = s; *p; p++) {
+        if (*p == '"' || *p == '\\') { fputc('\\', f); fputc(*p, f); }
+        else if (*p == '\n') fputs("\\n", f);
+        else if (*p == '\r') fputs("\\r", f);
+        else if (*p == '\t') fputs("\\t", f);
+        else fputc(*p, f);
+    }
+    fputc('"', f);
+}
+
+static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const char *out_manifest,
+                             int max_loops, bool legacy32) {
+    ensure_zydis();
+    mkdir(out_dir, 0755);
+
+    // Collect unique 4KB executable page VAs across all executable PE sections
+    size_t page_cap = 256, page_cnt = 0;
+    uint64_t *exec_pages = (uint64_t *)malloc(page_cap * sizeof(uint64_t));
+    if (!exec_pages) return false;
+
+    for (int s = 0; s < g_img.seg_cnt; s++) {
+        const Segment *seg = &g_img.segs[s];
+        if (!seg->is_exec || seg->filesize == 0) continue;
+        uint64_t p_start = seg->vmaddr & ~0xFFFULL;
+        uint64_t p_end = (seg->vmaddr + seg->filesize + 0xFFFULL) & ~0xFFFULL;
+        for (uint64_t pv = p_start; pv < p_end; pv += 4096ULL) {
+            if (page_cnt == page_cap) {
+                page_cap *= 2;
+                uint64_t *np = (uint64_t *)realloc(exec_pages, page_cap * sizeof(uint64_t));
+                if (!np) { free(exec_pages); return false; }
+                exec_pages = np;
+            }
+            exec_pages[page_cnt++] = pv;
+        }
+    }
+    if (page_cnt > 1) {
+        qsort(exec_pages, page_cnt, sizeof(uint64_t), cmp_u64);
+        size_t w = 1;
+        for (size_t i = 1; i < page_cnt; i++) {
+            if (exec_pages[i] != exec_pages[w - 1])
+                exec_pages[w++] = exec_pages[i];
+        }
+        page_cnt = w;
+    }
+
+    size_t cand_cap = 128, cand_cnt = 0;
+    ScanCandidate *cands = (ScanCandidate *)malloc(cand_cap * sizeof(ScanCandidate));
+    if (!cands) { free(exec_pages); return false; }
+
+    size_t scanned_pages = 0, skipped_reloc_pages = 0, raw_candidates = 0;
+    ZydisDecoder *zdec = tr_compat ? &g_zdec32 : &g_zdec64;
+    bool forbid_abs = g_img.pe_filter_reloc_pages;
+    uint8_t pg[4096];
+
+    for (size_t pi = 0; pi < page_cnt; pi++) {
+        uint64_t page_va = exec_pages[pi];
+        if (!img_read_page(page_va, pg) || page_is_all_zero(pg))
+            continue;
+        if (g_img.pe_filter_reloc_pages && img_page_has_reloc(page_va)) {
+            skipped_reloc_pages++;
+            continue;
+        }
+        scanned_pages++;
+
+        uint8_t tried_head[4096];
+        memset(tried_head, 0, sizeof tried_head);
+
+        size_t off = 0;
+        while (off < 4096) {
+            // Skip INT3 (0xCC) or zero padding runs cleanly
+            if (pg[off] == 0xCC) { off++; continue; }
+            if (pg[off] == 0x00 && off + 1 < 4096 && pg[off + 1] == 0x00) {
+                while (off < 4096 && pg[off] == 0x00) off++;
+                continue;
+            }
+            ZydisDecodedInstruction zi;
+            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+            ZyanStatus st = ZydisDecoderDecodeFull(zdec, pg + off, (ZyanUSize)(4096 - off), &zi, ops);
+            if (!ZYAN_SUCCESS(st) || zi.length == 0) {
+                off++;
+                continue;
+            }
+            uint64_t cur_va = page_va + (uint64_t)off;
+            if ((zi.meta.category == ZYDIS_CATEGORY_COND_BR || zi.meta.category == ZYDIS_CATEGORY_UNCOND_BR) &&
+                zi.operand_count_visible >= 1 &&
+                ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                ops[0].imm.is_relative) {
+                ZyanU64 tgt = 0;
+                if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&zi, &ops[0], cur_va, &tgt))) {
+                    if (tr_compat) tgt &= 0xFFFFFFFFULL;
+                    if (tgt >= page_va && tgt < cur_va && (cur_va - tgt) <= 512ULL) {
+                        uint16_t h_off = (uint16_t)(tgt - page_va);
+                        if (!tried_head[h_off] && pg[h_off] != 0xCC) {
+                            tried_head[h_off] = 1;
+                            raw_candidates++;
+                            LoopRegion lr;
+                            if (decode_loop_region(tgt, &lr, true) &&
+                                lr.count >= 3 && lr.count <= 128 &&
+                                lr.exit_cnt > 0 &&
+                                find_insn_by_rip(lr.list, lr.count, cur_va) >= 0 &&
+                                loop_has_real_work(&lr)) {
+                                analyze_loop(&lr, legacy32);
+                                if (emit_llvm_ir(&lr, NULL, true, forbid_abs)) {
+                                    int sc = (lr.chunk_ok ? 200 : 0) +
+                                             ((lr.xmm_read_mask | lr.xmm_write_mask) ? 60 : 0) +
+                                             (lr.has_mem_ops ? 30 : 0) +
+                                             (lr.count < 64 ? lr.count : 64);
+                                    if (cand_cnt == cand_cap) {
+                                        cand_cap *= 2;
+                                        ScanCandidate *nc = (ScanCandidate *)realloc(cands, cand_cap * sizeof(ScanCandidate));
+                                        if (!nc) break;
+                                        cands = nc;
+                                    }
+                                    cands[cand_cnt++] = (ScanCandidate){
+                                        .head_rip = lr.head_rip,
+                                        .score = sc,
+                                        .insn_count = lr.count,
+                                        .chunk_ok = lr.chunk_ok,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            off += zi.length;
+        }
+    }
+
+    if (cand_cnt > 1)
+        qsort(cands, cand_cnt, sizeof(ScanCandidate), cmp_scan_cand);
+
+    size_t limit = (max_loops > 0 && (size_t)max_loops < cand_cnt) ? (size_t)max_loops : cand_cnt;
+
+    FILE *mf = fopen(out_manifest, "w");
+    if (!mf) {
+        perror("fopen manifest");
+        free(cands);
+        free(exec_pages);
+        return false;
+    }
+
+    fprintf(mf, "{\n");
+    fprintf(mf, "  \"pe\": "); json_write_escaped(mf, pe_path); fprintf(mf, ",\n");
+    fprintf(mf, "  \"is_pe64\": %s,\n", g_img.is_pe64 ? "true" : "false");
+    fprintf(mf, "  \"compat\": %s,\n", tr_compat ? "true" : "false");
+    fprintf(mf, "  \"legacy32\": %s,\n", legacy32 ? "true" : "false");
+    fprintf(mf, "  \"dynamic_base\": %s,\n", g_img.pe_dynamic_base ? "true" : "false");
+    fprintf(mf, "  \"filter_reloc_pages\": %s,\n", g_img.pe_filter_reloc_pages ? "true" : "false");
+    fprintf(mf, "  \"image_base\": %" PRIu64 ",\n", g_img.pe_image_base);
+    fprintf(mf, "  \"scanned_pages\": %zu,\n", scanned_pages);
+    fprintf(mf, "  \"skipped_reloc_pages\": %zu,\n", skipped_reloc_pages);
+    fprintf(mf, "  \"candidates_found\": %zu,\n", cand_cnt);
+    fprintf(mf, "  \"loops\": [\n");
+
+    size_t lifted = 0;
+    for (size_t i = 0; i < limit; i++) {
+        LoopRegion lr;
+        if (!decode_loop_region(cands[i].head_rip, &lr, true))
+            continue;
+        analyze_loop(&lr, legacy32);
+        char ll_path[1024], meta_path[1024];
+        snprintf(ll_path, sizeof ll_path, "%s/loop_%zu_%" PRIx64 ".ll", out_dir, lifted, lr.head_rip);
+        snprintf(meta_path, sizeof meta_path, "%s/loop_%zu_%" PRIx64 ".meta.json", out_dir, lifted, lr.head_rip);
+        if (!emit_llvm_ir(&lr, ll_path, true, forbid_abs))
+            continue;
+        if (!write_meta_json(&lr, meta_path))
+            continue;
+        if (lifted > 0) fprintf(mf, ",\n");
+        fprintf(mf, "    {\"head_rip\": %" PRIu64 ", \"page_va\": %" PRIu64 ", \"page_offset\": %u, "
+                    "\"x86_insn_count\": %d, \"chunk_ok\": %s, \"compat\": %s, \"legacy32\": %s, \"score\": %d, \"ll\": ",
+                lr.head_rip, lr.page_va, (unsigned)(lr.head_rip & 0xFFFULL),
+                lr.count, lr.chunk_ok ? "true" : "false",
+                lr.compat ? "true" : "false", lr.legacy32 ? "true" : "false",
+                cands[i].score);
+        json_write_escaped(mf, ll_path);
+        fprintf(mf, ", \"meta\": ");
+        json_write_escaped(mf, meta_path);
+        fprintf(mf, "}");
+        lifted++;
+    }
+    fprintf(mf, "\n  ],\n");
+    fprintf(mf, "  \"lifted_count\": %zu\n", lifted);
+    fprintf(mf, "}\n");
+    fclose(mf);
+
+    fprintf(stderr,
+            "[t3_lift] scan_pe=%s arch=%s mode=%s dyn_base=%d scanned_pages=%zu skipped_reloc_pages=%zu raw_cand=%zu liftable=%zu lifted=%zu\n",
+            pe_path, g_img.is_pe64 ? "pe32+" : "pe32",
+            legacy32 ? "legacy32" : (tr_compat ? "compat32" : "x64"),
+            g_img.pe_dynamic_base ? 1 : 0,
+            scanned_pages, skipped_reloc_pages, raw_candidates, cand_cnt, lifted);
+
+    free(cands);
+    free(exec_pages);
+    return true;
+}
+
 static void usage(void) {
     fprintf(stderr,
             "Usage:\n"
             "  t3_lift --image <macho> [--sym <name> | --rip <hex>] --out-ll <file.ll> --out-meta <file.json>\n"
-            "  t3_lift --raw <bin> --base <hex> --rip <hex> --out-ll <file.ll> --out-meta <file.json>\n");
+            "  t3_lift --raw <bin> --base <hex> --rip <hex> [--compat | --legacy32] --out-ll <file.ll> --out-meta <file.json>\n"
+            "  t3_lift --pe <file> --rip <hex> [--compat | --legacy32] [--allow-reloc-pages] --out-ll <file.ll> --out-meta <file.json>\n"
+            "  t3_lift --pe <file> --scan-pe [--compat | --legacy32] [--allow-reloc-pages] --max-loops <N> --out-dir <dir> --out-manifest <json>\n");
 }
 
 int main(int argc, char **argv) {
@@ -3008,14 +3760,30 @@ int main(int argc, char **argv) {
     const char *sym_name = NULL;
     const char *out_ll = NULL;
     const char *out_meta = NULL;
+    const char *out_dir = NULL;
+    const char *out_manifest = NULL;
     bool is_raw = false;
+    bool is_pe = false;
+    bool scan_pe = false;
+    bool allow_reloc_pages = false;
+    bool cli_compat = false;
+    bool cli_legacy32 = false;
+    int max_loops = 64;
     uint64_t raw_base = 0;
     uint64_t rip = 0;
     bool have_rip = false;
 
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--image") && i + 1 < argc) { img_path = argv[++i]; is_raw = false; }
-        else if (!strcmp(argv[i], "--raw") && i + 1 < argc) { img_path = argv[++i]; is_raw = true; }
+        if (!strcmp(argv[i], "--image") && i + 1 < argc) { img_path = argv[++i]; is_raw = false; is_pe = false; }
+        else if (!strcmp(argv[i], "--raw") && i + 1 < argc) { img_path = argv[++i]; is_raw = true; is_pe = false; }
+        else if (!strcmp(argv[i], "--pe") && i + 1 < argc) { img_path = argv[++i]; is_pe = true; is_raw = false; }
+        else if (!strcmp(argv[i], "--scan-pe")) { scan_pe = true; }
+        else if (!strcmp(argv[i], "--allow-reloc-pages")) { allow_reloc_pages = true; }
+        else if (!strcmp(argv[i], "--compat")) { cli_compat = true; }
+        else if (!strcmp(argv[i], "--legacy32")) { cli_legacy32 = true; cli_compat = true; }
+        else if (!strcmp(argv[i], "--max-loops") && i + 1 < argc) { max_loops = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--out-dir") && i + 1 < argc) { out_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--out-manifest") && i + 1 < argc) { out_manifest = argv[++i]; }
         else if (!strcmp(argv[i], "--base") && i + 1 < argc) { raw_base = strtoull(argv[++i], NULL, 0); }
         else if (!strcmp(argv[i], "--sym") && i + 1 < argc) { sym_name = argv[++i]; }
         else if (!strcmp(argv[i], "--rip") && i + 1 < argc) { rip = strtoull(argv[++i], NULL, 0); have_rip = true; }
@@ -3024,12 +3792,44 @@ int main(int argc, char **argv) {
         else { usage(); return 2; }
     }
 
-    if (!img_path || !out_ll || !out_meta || (!have_rip && !sym_name)) {
+    if (!img_path) { usage(); return 2; }
+
+    x86_decode_init();
+
+    if (is_pe) {
+        if (!load_pe_image(img_path, allow_reloc_pages, cli_legacy32))
+            return 1;
+        // Auto-select 32-bit for PE32 (0x10B), 64-bit for PE32+ (0x20B) unless explicitly specified.
+        bool use_compat = g_img.is_pe64 ? false : true;
+        bool use_legacy32 = (!g_img.is_pe64 && cli_legacy32);
+        if (!g_img.is_pe64 && cli_compat) use_compat = true;
+        tr_compat = use_compat;
+
+        if (scan_pe) {
+            if (!out_dir || !out_manifest) { usage(); return 2; }
+            return scan_pe_and_lift(img_path, out_dir, out_manifest, max_loops, use_legacy32) ? 0 : 1;
+        }
+        if (!out_ll || !out_meta || !have_rip) { usage(); return 2; }
+        LoopRegion lr;
+        if (!decode_loop_region(rip, &lr, false))
+            return 1;
+        analyze_loop(&lr, use_legacy32);
+        if (!emit_llvm_ir(&lr, out_ll, false, false))
+            return 1;
+        if (!write_meta_json(&lr, out_meta))
+            return 1;
+        fprintf(stderr, "[t3_lift] OK head_rip=0x%" PRIx64 " mode=%s insns=%d exits=%d ptr_iv=0x%x ptr_base=0x%x chunk_ok=%d streams=%d\n",
+                lr.head_rip, use_legacy32 ? "legacy32" : (use_compat ? "compat32" : "x64"),
+                lr.count, lr.exit_cnt, lr.ptr_iv_mask, lr.ptr_base_mask, lr.chunk_ok ? 1 : 0, lr.stream_cnt);
+        return 0;
+    }
+
+    if (!out_ll || !out_meta || (!have_rip && !sym_name)) {
         usage();
         return 2;
     }
 
-    x86_decode_init();
+    tr_compat = cli_compat;
     if (!load_guest_image(img_path, is_raw, raw_base))
         return 1;
 
@@ -3049,15 +3849,16 @@ int main(int argc, char **argv) {
     }
 
     LoopRegion lr;
-    if (!decode_loop_region(head_rip, &lr))
+    if (!decode_loop_region(head_rip, &lr, false))
         return 1;
-    analyze_loop(&lr);
-    if (!emit_llvm_ir(&lr, out_ll))
+    analyze_loop(&lr, cli_legacy32);
+    if (!emit_llvm_ir(&lr, out_ll, false, false))
         return 1;
     if (!write_meta_json(&lr, out_meta))
         return 1;
 
-    fprintf(stderr, "[t3_lift] OK head_rip=0x%" PRIx64 " insns=%d exits=%d ptr_iv=0x%x ptr_base=0x%x chunk_ok=%d streams=%d\n",
-            lr.head_rip, lr.count, lr.exit_cnt, lr.ptr_iv_mask, lr.ptr_base_mask, lr.chunk_ok ? 1 : 0, lr.stream_cnt);
+    fprintf(stderr, "[t3_lift] OK head_rip=0x%" PRIx64 " mode=%s insns=%d exits=%d ptr_iv=0x%x ptr_base=0x%x chunk_ok=%d streams=%d\n",
+            lr.head_rip, cli_legacy32 ? "legacy32" : (cli_compat ? "compat32" : "x64"),
+            lr.count, lr.exit_cnt, lr.ptr_iv_mask, lr.ptr_base_mask, lr.chunk_ok ? 1 : 0, lr.stream_cnt);
     return 0;
 }
