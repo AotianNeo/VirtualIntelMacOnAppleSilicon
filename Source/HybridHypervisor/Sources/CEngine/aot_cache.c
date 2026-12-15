@@ -531,21 +531,6 @@ static AotStageSlot *aot_stage_find_slot_locked(AotCache *c, const AotKey *key, 
     return NULL;
 }
 
-static const AotDiskRecordHeader *aot_stage_find_locked(const AotCache *c, const AotKey *key, uint64_t kh) {
-    const AotStageTable *st = c->stage_cur;
-    if (!st || st->buckets == 0)
-        return NULL;
-    uint32_t mask = st->buckets - 1U;
-    for (uint32_t h = (uint32_t)kh & mask, n = 0; n < st->buckets; n++, h = (h + 1U) & mask) {
-        const AotStageSlot *s = &st->slots[h];
-        if (!s->rec)
-            return NULL;
-        if (s->key_hash == kh && aot_key_eq(&s->rec->key, key))
-            return s->rec;
-    }
-    return NULL;
-}
-
 static const AotDiskRecordHeader *aot_stage_find_lockfree(const AotCache *c, const AotKey *key, uint64_t kh) {
     const AotStageTable *st = __atomic_load_n(&c->stage_cur, __ATOMIC_ACQUIRE);
     if (!st || st->buckets == 0)
