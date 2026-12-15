@@ -4,6 +4,10 @@
 @class VIMVMwareToolsController;
 NS_ASSUME_NONNULL_BEGIN
 
+/// Refresh the affected controls from storage after a failed action. This is
+/// separate from the notification that announces an accepted preference.
+FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
+
 /// Pure, side-effect-free helper for the HVDBT live control channel (`LC_HVDBT_LIVE_CTL`)
 /// and per-process AOT / `hot_pages` attribution.
 @interface VIMLiveHVDBTControl : NSObject
@@ -79,6 +83,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine;
 /// Persist one preference or folder edit, then apply only its live effect.
 + (BOOL)saveSharingEdit:(VIMSettingsEdit)edit forMachine:(VIMMachine *)machine error:(NSError **)error;
++ (NSControlStateValue)readOnlyStateForFolder:(NSDictionary *)folder liveFolders:(nullable NSArray *)folders;
 + (nullable VIMVMwareToolsController *)runningVMwareToolsForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
 /// Opens/focuses the window without starting an emulator or acquiring the disk.

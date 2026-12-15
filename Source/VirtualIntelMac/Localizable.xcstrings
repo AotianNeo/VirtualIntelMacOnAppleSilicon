@@ -23827,6 +23827,456 @@
           }
         }
       }
+    },
+    "session.folder-absent": {
+      "comment": "VIMSession.m: not shared",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "not shared"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未共享"
+          }
+        }
+      }
+    },
+    "session.folder-access-mismatch": {
+      "comment": "VIMSession.m: %@ (access differs)",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (access differs)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（访问权限不同）"
+          }
+        }
+      }
+    },
+    "session.folder-access-report": {
+      "comment": "VIMSession.m: The saved folder is %@. The running VM lists it as %@.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The saved folder is %@. The running VM lists it as %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存的文件夹状态为“%@”。运行中的虚拟机显示的状态为“%@”。"
+          }
+        }
+      }
+    },
+    "session.folder-operation-failed": {
+      "comment": "VIMSession.m: The running VM could not apply the shared folder change.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The running VM could not apply the shared folder change."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行中的虚拟机无法应用共享文件夹更改。"
+          }
+        }
+      }
+    },
+    "session.folder-read-only": {
+      "comment": "VIMSession.m: read-only",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "read-only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只读"
+          }
+        }
+      }
+    },
+    "session.folder-replaced": {
+      "comment": "VIMSession.m: a different folder",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "a different folder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "另一个文件夹"
+          }
+        }
+      }
+    },
+    "session.folder-retry": {
+      "comment": "VIMSession.m: Check folder access and choose Try Again to apply the saved change.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check folder access and choose Try Again to apply the saved change."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请检查文件夹的访问权限，然后选择“重试”以应用已保存的更改。"
+          }
+        }
+      }
+    },
+    "session.folder-reverted": {
+      "comment": "VIMSession.m: The previous setting was restored. Check folder access and try the change again.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The previous setting was restored. Check folder access and try the change again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已恢复之前的设置。请检查文件夹的访问权限，然后重试更改。"
+          }
+        }
+      }
+    },
+    "session.folder-review": {
+      "comment": "VIMSession.m: Review Shared Folders and restart the VM to apply the current settings.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Shared Folders and restart the VM to apply the current settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请检查共享文件夹设置，然后重新启动虚拟机以应用当前设置。"
+          }
+        }
+      }
+    },
+    "session.folder-sharing-disabled-mismatch": {
+      "comment": "VIMSession.m: Sharing is disabled in Settings but enabled in the running VM.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sharing is disabled in Settings but enabled in the running VM."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存的设置已关闭共享，但运行中的虚拟机已开启共享。"
+          }
+        }
+      }
+    },
+    "session.folder-sharing-enabled-mismatch": {
+      "comment": "VIMSession.m: Sharing is enabled in Settings but disabled in the running VM.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sharing is enabled in Settings but disabled in the running VM."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存的设置已开启共享，但运行中的虚拟机已关闭共享。"
+          }
+        }
+      }
+    },
+    "session.folder-unknown": {
+      "comment": "VIMSession.m: unverified",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "unverified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未经验证"
+          }
+        }
+      }
+    },
+    "session.folder-writable": {
+      "comment": "VIMSession.m: writable",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "writable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可写"
+          }
+        }
+      }
+    },
+    "session.sharing-busy": {
+      "comment": "VIMSession.m: Another sharing change is in progress. Try again when it finishes.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Another sharing change is in progress. Try again when it finishes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在更改其他共享设置。请在操作完成后重试。"
+          }
+        }
+      }
+    },
+    "session.vmware-tools-disconnected": {
+      "comment": "VIMSession.m: VMware Tools disconnected",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VMware Tools disconnected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VMware Tools已断开连接"
+          }
+        }
+      }
+    },
+    "settings.folder-access-mismatch": {
+      "comment": "VIMMachineSettings.m: The running VM’s access differs from the saved permission. Check access before using this folder.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The running VM’s access differs from the saved permission. Check access before using this folder."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行中的虚拟机的访问权限与已保存的权限不同。使用此文件夹前，请检查访问权限。"
+          }
+        }
+      }
+    },
+    "vimmachine.base-write": {
+      "comment": "VIMMachine.m: Could not update Machine.plist. Check disk space and write access.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not update Machine.plist. Check disk space and write access."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法更新Machine.plist。请检查磁盘空间和写入权限。"
+          }
+        }
+      }
+    },
+    "vimmachine.cleanup-changed": {
+      "comment": "VIMMachine.m: Settings changed after the save. The current queue was left intact. Review the latest settings.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Settings changed after the save. The current queue was left intact. Review the latest settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置在保存后发生了变化。当前队列已保留。请检查最新设置。"
+          }
+        }
+      }
+    },
+    "vimmachine.cleanup-failed": {
+      "comment": "VIMMachine.m: The settings were saved, but the queue could not be cleared. Check write access and retry cleanup. You do not need to repeat the edit.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The settings were saved, but the queue could not be cleared. Check write access and retry cleanup. You do not need to repeat the edit."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置已保存，但无法清空队列。请检查写入权限，然后重试清理。无需重复编辑。"
+          }
+        }
+      }
+    },
+    "vimmachine.edit-queued": {
+      "comment": "VIMMachine.m: Your change is queued. %@ Retry to apply the queued settings.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your change is queued. %@ Retry to apply the queued settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的更改已加入队列。%@请重试以应用队列中的设置。"
+          }
+        }
+      }
+    },
+    "vimmachine.edit-rejected": {
+      "comment": "VIMMachine.m: Could not save %@. %@",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save %@. %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存%@。%@"
+          }
+        }
+      }
+    },
+    "vimmachine.folder-recovery": {
+      "comment": "VIMMachine.m: Could not verify or restore the shared folder settings. Check access to the virtual machine and try again.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not verify or restore the shared folder settings. Check access to the virtual machine and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法核实或恢复共享文件夹设置。请检查是否有权访问虚拟机，然后重试。"
+          }
+        }
+      }
+    },
+    "vimmachine.rename-failed": {
+      "comment": "VIMMachine.m: Could not rename the virtual machine. Check write access to its parent folder.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not rename the virtual machine. Check write access to its parent folder."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法重新命名虚拟机。请检查其上级文件夹的写入权限。"
+          }
+        }
+      }
+    },
+    "vimmachine.stage-write": {
+      "comment": "VIMMachine.m: Could not save %@ to the settings queue. Check disk space and write access, then try again.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save %@ to the settings queue. Check disk space and write access, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法将%@保存到设置队列。请检查磁盘空间和写入权限，然后重试。"
+          }
+        }
+      }
+    },
+    "vimmachine.unsupported-key": {
+      "comment": "VIMMachineValidation.h: The setting “%@” is not supported.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The setting “%@” is not supported."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不支持“%@”设置。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

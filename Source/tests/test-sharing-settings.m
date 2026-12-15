@@ -71,6 +71,7 @@ static void CaptureError(NSError *error, NSWindow *window) {
 @property unsigned stagedFolders;
 @property VIMSettingsResult *result;
 @property(copy) NSArray<NSString *> *checkedRules;
+@property(copy) void (^afterStage)(void);
 @end
 @implementation SharingMachine
 // Isolate staging rules from subsequent observer reads and publication.
@@ -85,7 +86,11 @@ static void CaptureError(NSError *error, NSWindow *window) {
     };
     unsigned before = activeTrace ? activeTrace->folders : 0;
     checkedRules = [NSMutableArray array];
-    @try { return [super stageSettings:settings collection:observedEdit result:result error:error]; }
+    @try {
+        BOOL ok = [super stageSettings:settings collection:observedEdit result:result error:error];
+        if (ok && self.afterStage) self.afterStage();
+        return ok;
+    }
     @finally {
         if (activeTrace) self.stagedFolders = activeTrace->folders - before;
         self.checkedRules = checkedRules;
@@ -106,7 +111,9 @@ static void CaptureError(NSError *error, NSWindow *window) {
 @property NSMutableArray<NSString *> *calls;
 @property NSUInteger callbacks, resolutions;
 @property SharingMachine *machine;
-@property BOOL rejectFolderOperations;
+@property NSUInteger rejectCount;
+@property(copy) void (^onRejection)(NSUInteger remaining);
+@property BOOL reportFailureAfterSuccess, enableOnFailedAdd;
 @end
 @implementation SharingTools
 - (void)record:(SEL)selector {
@@ -126,21 +133,33 @@ static void CaptureError(NSError *error, NSWindow *window) {
 - (void)setClipboardSyncEnabled:(BOOL)value { [self record:_cmd]; [super setClipboardSyncEnabled:value]; }
 - (void)setSharedFoldersEnabled:(BOOL)value { [self record:_cmd]; [super setSharedFoldersEnabled:value]; }
 - (void)setDragAndDropEnabled:(BOOL)value { [self record:_cmd]; [super setDragAndDropEnabled:value]; }
+- (BOOL)rejectOperation {
+    if (!self.rejectCount) return NO;
+    self.rejectCount--;
+    if (self.onRejection) self.onRejection(self.rejectCount);
+    return YES;
+}
 - (BOOL)addSharedFolderNamed:(NSString *)name path:(NSString *)path readOnly:(BOOL)readOnly
                enableSharing:(BOOL)enable error:(NSError **)error {
     [self record:_cmd];
-    if (self.rejectFolderOperations) return NO;
-    return [super addSharedFolderNamed:name path:path readOnly:readOnly enableSharing:enable error:error];
+    if ([self rejectOperation]) {
+        if (self.enableOnFailedAdd && enable && !self.sharedFoldersEnabled) [super setSharedFoldersEnabled:YES];
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EACCES
+            userInfo:@{NSLocalizedDescriptionKey:path}]; // Must not leak into the message.
+        return NO;
+    }
+    return [super addSharedFolderNamed:name path:path readOnly:readOnly enableSharing:enable error:error]
+        && !self.reportFailureAfterSuccess;
 }
 - (BOOL)removeSharedFolderNamed:(NSString *)name {
     [self record:_cmd];
-    if (self.rejectFolderOperations) return NO;
-    return [super removeSharedFolderNamed:name];
+    if ([self rejectOperation]) return NO;
+    return [super removeSharedFolderNamed:name] && !self.reportFailureAfterSuccess;
 }
 - (BOOL)setReadOnly:(BOOL)readOnly forSharedFolderNamed:(NSString *)name {
     [self record:_cmd];
-    if (self.rejectFolderOperations) return NO;
-    return [super setReadOnly:readOnly forSharedFolderNamed:name];
+    if ([self rejectOperation]) return NO;
+    return [super setReadOnly:readOnly forSharedFolderNamed:name] && !self.reportFailureAfterSuccess;
 }
 - (void)notifyStateChanged { if (self.calls) self.callbacks++; }
 - (void)requestGuestResolution:(CGSize)pixels { self.resolutions++; }
@@ -178,6 +197,8 @@ static void CaptureError(NSError *error, NSWindow *window) {
 @interface VIMConfigurationWindow : NSWindowController
 - (instancetype)initWithMachine:(VIMMachine *)machine;
 - (void)render;
+- (void)controlTextDidBeginEditing:(NSNotification *)notification;
+- (void)controlTextDidEndEditing:(NSNotification *)notification;
 @property(copy) NSString *section;
 @property NSInteger hardwareIndex;
 @property(readonly) VIMMachine *machine;
@@ -265,6 +286,10 @@ static BOOL CheckUncommittedActions(void) {
         NSDictionary *before = fixture.snapshot;
         activeTrace = &trace;
         BOOL ok = SendClipboardCommand(session, fixture.root, nil, @YES) && !machine.attempts;
+        session.guestStatus = [NSTextField labelWithString:@""];
+        [session refreshGuestStatus];
+        ok &= !tools.connected && [session.guestStatus.stringValue isEqual:
+              VIMLocalized(@"session.vmware-tools-disconnected", @"VMware Tools disconnected")];
         ok &= SendClipboardCommand(session, fixture.root, @YES, @YES);
         for (id invalid in @[@2, @-1, @0.5, @"1", NSNull.null])
             ok &= SendClipboardCommand(session, fixture.root, invalid, nil);
@@ -274,6 +299,9 @@ static BOOL CheckUncommittedActions(void) {
         @try { [session toggleVMwareClipboardSync:nil]; }
         @finally { close(fd); }
         ok &= alerts.count == 1 && !trace.writes && !notifications && !tools.calls.count &&
+              [alerts.firstObject.userInfo[@"Reason"] isEqual:@"ConfigurationLock"] &&
+              [alerts.firstObject.userInfo[@"Setting"] isEqual:@"ClipboardSyncEnabled"] &&
+              alerts.firstObject.userInfo[NSUnderlyingErrorKey] != nil &&
               tools.clipboardSyncEnabled && tools.autoFitEnabled && tools.sharedFoldersEnabled &&
               [fixture.snapshot isEqual:before];
         printf("%s: clipboard query, defaults, no-op, invalid booleans and blocked staging\n", ok ? "PASS" : "FAIL");
@@ -554,36 +582,350 @@ static BOOL RunCase(SEL action, EntryPoint entry, BOOL drag, BOOL legacy, BOOL w
     }
 }
 
-// A BOOL failure is meaningful even when the controller supplies no NSError.
-// Phase 6 covers reconciliation. Here verify that no failure goes unnoticed.
-static BOOL CheckFailedFolderOperation(SEL action) {
-    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:SharingMachine.class
+// The launch snapshot is 4096. A failed edit must keep the earlier queued
+// value on screen, even when the configuration lock prevents a fresh read.
+static BOOL CheckRejectedMemoryField(void) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                             legacyOnly:NO locked:YES];
+    VIMMachine *machine = fixture.machine;
+    SharingEditor *editor = nil;
+    @try {
+        NSCAssert([machine saveSettings:@{@"MemoryMiB":@2048} error:nil], @"Set pending memory");
+        NSDictionary *before = fixture.snapshot;
+        editor = [[SharingEditor alloc] initWithMachine:machine];
+        editor.section = @"Hardware";
+        editor.hardwareIndex = 0;
+        [editor render];
+        NSTextField *memory = editor.fields[@"MemoryMiB"];
+        BOOL ok = memory.integerValue == 2048;
+        [editor controlTextDidBeginEditing:[NSNotification notificationWithName:NSControlTextDidBeginEditingNotification
+                                                                         object:memory]];
+        memory.stringValue = @"4096"; // Typed text, without locale-specific digit grouping.
+        int lock = ConfigurationLock(machine.URL, nil);
+        NSCAssert(lock >= 0, @"Hold the configuration lock");
+        @try {
+            [editor controlTextDidEndEditing:[NSNotification notificationWithName:NSControlTextDidEndEditingNotification
+                                                                           object:memory]];
+        } @finally { close(lock); }
+        ok &= memory.integerValue == 2048 && [editor.feedback.stringValue containsString:@"MemoryMiB"] &&
+              [fixture.snapshot isEqual:before];
+        if (!ok) NSLog(@"Memory field %@, prior %@, feedback %@, plists unchanged %d", memory.stringValue,
+                       memory.cell.representedObject, editor.feedback.stringValue, [fixture.snapshot isEqual:before]);
+        printf("%s: rejected memory edit retains the prior queued value while locked\n", ok ? "PASS" : "FAIL");
+        return ok;
+    } @finally { [editor close]; [fixture tearDown]; }
+}
+
+// Keep the main thread occupied until the background write has returned.
+// Its notification is still waiting when a second writer changes Clipboard.
+static BOOL CheckDelayedNotification(void) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                             legacyOnly:YES locked:YES];
+    VIMMachine *machine = fixture.machine, *background = [VIMMachine loadURL:machine.URL error:nil];
+    SharingEditor *editor = [[SharingEditor alloc] initWithMachine:machine];
+    editor.section = @"Sharing";
+    editor.hardwareIndex = 2;
+    [editor render];
+    NSMutableArray *deliveries = [NSMutableArray array];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    id observer = [center addObserverForName:VIMMachineSettingsChanged object:nil queue:nil usingBlock:^(NSNotification *note) {
+        if (note.object == machine || note.object == background) [deliveries addObject:note.userInfo[@"Changes"]];
+    }];
+    @try {
+        __block VIMSettingsResult *older;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            older = [background saveSettingsWithResult:@{@"Description":@"Keep", @"ClipboardEnabled":@NO}];
+            dispatch_semaphore_signal(done);
+        });
+        NSCAssert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)),
+                  @"Background save must not block on notification delivery");
+        BOOL ok = older.state == VIMSettingsQueued && !older.error && !deliveries.count;
+        ok &= [VIMSession saveSharingEdit:VIMSharingPreferenceEdit(@"ClipboardSyncEnabled", @YES)
+                               forMachine:machine error:nil];
+        __block BOOL drained = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2];
+        while (!drained && deadline.timeIntervalSinceNow > 0)
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        NSDictionary *newer = @{@"ClipboardSyncEnabled":@YES, @"ClipboardEnabled":@YES};
+        ok &= drained && [deliveries isEqual:@[newer, @{@"Description":@"Keep"}]] &&
+              [editor.fields[@"ClipboardSyncEnabled"] state] == NSControlStateValueOn &&
+              [machine.editableConfiguration[@"ClipboardSyncEnabled"] isEqual:@YES];
+        printf("%s: delayed notification preserves an independent edit and skips the stale Clipboard pair\n",
+               ok ? "PASS" : "FAIL");
+        return ok;
+    } @finally {
+        [center removeObserver:observer];
+        [editor close];
+        [fixture tearDown];
+    }
+}
+
+// A synchronous observer may re-enter the save path with a different model
+// for the same machine. A second machine should remain independently editable.
+static BOOL CheckSharingReentry(void) {
+    WindowsSharingFixture *first = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                           legacyOnly:NO locked:YES];
+    WindowsSharingFixture *second = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
                                                                             legacyOnly:NO locked:YES];
+    VIMMachine *reader = [VIMMachine loadURL:first.machine.URL error:nil];
+    VIMSettingsEdit edit = VIMSharingPreferenceEdit(@"AutoFitEnabled", @YES);
+    __block BOOL blocked = NO, independent = NO;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    id observer = [center addObserverForName:VIMMachineSettingsChanged object:first.machine queue:nil
+                                 usingBlock:^(NSNotification *note) {
+        NSError *error = nil;
+        blocked = ![VIMSession saveSharingEdit:edit forMachine:reader error:&error] &&
+                  [error.userInfo[@"Reason"] isEqual:@"Busy"] && [error.userInfo[@"Setting"] isEqual:@"AutoFitEnabled"];
+        independent = [VIMSession saveSharingEdit:edit forMachine:second.machine error:nil];
+    }];
+    @try {
+        BOOL ok = [VIMSession saveSharingEdit:VIMSharingPreferenceEdit(@"ClipboardSyncEnabled", @NO)
+                                   forMachine:first.machine error:nil] && blocked && independent &&
+                  !first.snapshot[@"Pending"][@"Settings"][@"AutoFitEnabled"] &&
+                  [second.snapshot[@"Pending"][@"Settings"][@"AutoFitEnabled"] isEqual:@YES] &&
+                  [VIMSession saveSharingEdit:edit forMachine:reader error:nil] &&
+                  [first.snapshot[@"Pending"][@"Settings"][@"AutoFitEnabled"] isEqual:@YES];
+        printf("%s: observer reentry is blocked only during the same machine’s edit\n", ok ? "PASS" : "FAIL");
+        return ok;
+    } @finally {
+        [center removeObserver:observer];
+        [first tearDown];
+        [second tearDown];
+    }
+}
+
+typedef enum { RetryOnce, AlreadyApplied, Permanent, OtherFolderChanged, TargetChanged,
+               ReversalBlocked, RetrySuperseded, PartialEnable } FolderFault;
+static const char *const FaultNames[] = { "retry once", "false negative", "restore prior values",
+    "concurrent offline edit", "replaced target", "blocked reversal then retry", "superseded retry",
+    "restore partial enable" };
+
+static BOOL FolderControls(SharingSession *session, SharingEditor *editor, NSString *target,
+                           BOOL present, NSControlStateValue readOnly, BOOL enabled) {
+    NSMenu *menu = [session deviceMenuForKind:@"SharedFolders"];
+    NSMenuItem *item = FindAction(menu, @selector(toggleSharedFolderReadOnly:), target);
+    NSButton *button = FindButton(editor.window.contentView, @selector(toggleWindowsSharedFolderReadOnly:), target);
+    NSMenuItem *toggle = FindAction(menu, @selector(toggleSharedFolders:), nil);
+    NSButton *checkbox = editor.fields[@"SharedFoldersEnabled"];
+    return checkbox && toggle && checkbox.state == enabled && toggle.state == enabled &&
+           (present ? item && button && item.state == readOnly && button.state == readOnly : !item && !button);
+}
+
+// Keep the real HGFS server, package locks, editor and AppKit action. Only
+// interrupt the selected host operation, after the edit is on disk.
+static BOOL CheckFolderRecovery(SEL action, FolderFault fault) {
+    BOOL add = action == @selector(addSharedFolder:), remove = action == @selector(removeSharedFolder:);
+    BOOL accepted = fault == RetryOnce || fault == AlreadyApplied;
+    BOOL blocked = fault == ReversalBlocked || fault == RetrySuperseded;
+    BOOL mismatch = blocked || fault == TargetChanged;
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc]
+        initWithMachineClass:SharingMachine.class legacyOnly:NO locked:YES configure:^(NSMutableDictionary *c) {
+            if (add) {
+                [c removeObjectForKey:@"SharedFolders"];
+                c[@"SharedFoldersEnabled"] = @NO;
+            } else {
+                NSMutableDictionary *online = [c[@"SharedFolders"][0] mutableCopy];
+                [online removeObjectForKey:@"ReadOnly"];
+                online[@"Metadata"] = @"Keep";
+                c[@"SharedFolders"] = @[online, c[@"SharedFolders"][1]];
+            }
+        }];
     SharingMachine *machine = (SharingMachine *)fixture.machine;
+    NSURL *state = [machine.URL URLByAppendingPathComponent:@"State"];
     SharingSession *session = [[SharingSession alloc] initWithWindow:nil];
     session.machine = machine;
+    session.task = (id)[SharingTask new];
     SharingTools *tools = [[SharingTools alloc] initWithError:nil];
     NSCAssert(tools, @"Cannot initialize controller");
+    SharingEditor *editor = nil;
+    __block NSUInteger notifications = 0;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    id observer = [center addObserverForName:VIMMachineSettingsChanged object:machine queue:nil
+                                 usingBlock:^(NSNotification *note) { notifications++; }];
     @try {
+        NSDictionary *seed = @{@"Settings":@{@"Description":@"Existing edit"},
+                               @"RequestedBundleName":@"Renamed", @"Metadata":@{@"Revision":@7}};
+        NSCAssert([seed writeToURL:PendingURL(machine.URL) atomically:YES], @"Seed unrelated pending work");
+        NSDictionary *before = fixture.snapshot;
+        VIMMachine *other = [VIMMachine loadURL:machine.URL error:nil];
         session.vmwareTools = tools;
         sessions[SessionKey(machine)] = session;
         [tools loadConfiguration:machine.configuration];
-        NSArray *before = tools.sharedFolders;
+        NSArray *liveBefore = tools.sharedFolders;
         tools.machine = machine;
         tools.calls = [NSMutableArray array];
-        tools.rejectFolderOperations = YES;
+        tools.reportFailureAfterSuccess = fault == AlreadyApplied;
+        tools.enableOnFailedAdd = fault == PartialEnable;
+        tools.rejectCount = tools.reportFailureAfterSuccess ? 0 : fault == RetryOnce ? 1 : 2;
+        tools.onRejection = ^(NSUInteger remaining) {
+            if (fault == TargetChanged && remaining == 1) {
+                // Same name and path, but a new entry. Neither a second live
+                // call nor a reversal may assume it is still our selection.
+                NSArray *folders = other.editableConfiguration[@"SharedFolders"];
+                NSMutableDictionary *newer = [folders[0] mutableCopy];
+                newer[@"Metadata"] = @"Newer";
+                NSCAssert(([other saveSettings:@{@"SharedFolders":@[newer, folders[1]]} error:nil]),
+                          @"Replace the selected entry before reconciliation");
+            } else if (fault == OtherFolderChanged && !remaining) {
+                NSDictionary *offline = other.editableConfiguration[@"SharedFolders"][1];
+                NSCAssert([other saveCollectionEdit:VIMChangeSharedFolder(offline, @NO) error:nil],
+                          @"Edit another folder before reversal");
+            } else if (blocked && !remaining) {
+                NSCAssert(!chmod(state.fileSystemRepresentation, 0500), @"Prevent the reversal write");
+            }
+        };
+        editor = [[SharingEditor alloc] initWithMachine:machine];
+        editor.section = @"Sharing";
+        editor.hardwareIndex = 0;
+        [editor render];
         alerts = [NSMutableArray array];
         chosenFolder = fixture.addURL;
-        NSMenuItem *item = FindAction([session deviceMenuForKind:@"SharedFolders"], action, nil);
-        BOOL ok = item && [NSApp sendAction:item.action to:item.target from:item] &&
-                  machine.result.state == VIMSettingsQueued && tools.calls.count == 1 &&
-                  [tools.sharedFolders isEqual:before] && alerts.count == 1 &&
-                  [alerts.firstObject.userInfo[@"Setting"] isEqual:@"SharedFolders"];
-        printf("%s: failed live %s reported once after persistence\n", ok ? "PASS" : "FAIL", sel_getName(action));
+        NSMenuItem *item = FindAction([session deviceMenuForKind:@"SharedFolders"], action, add ? nil : @"Online");
+        BOOL ok = item && [NSApp sendAction:item.action to:item.target from:item];
+        if (blocked) NSCAssert(!chmod(state.fileSystemRepresentation, 0700), @"Allow retry");
+
+        NSMutableDictionary *pending = [seed[@"Settings"] mutableCopy];
+        NSMutableArray *folders = [before[@"Machine"][@"SharedFolders"] mutableCopy] ?: [NSMutableArray array];
+        if (accepted || mismatch) {
+            if (add) {
+                [folders addObject:@{@"Name":@"Added", @"Path":fixture.addURL.path, @"ReadOnly":@NO}];
+                pending[@"SharedFoldersEnabled"] = @YES;
+            } else if (remove) [folders removeObjectAtIndex:0];
+            else {
+                NSMutableDictionary *online = [folders[0] mutableCopy];
+                online[@"ReadOnly"] = @YES;
+                if (fault == TargetChanged) online[@"Metadata"] = @"Newer";
+                folders[0] = online;
+            }
+            pending[@"SharedFolders"] = folders;
+        } else if (fault == OtherFolderChanged) {
+            NSMutableDictionary *offline = [folders[1] mutableCopy];
+            offline[@"ReadOnly"] = @NO;
+            folders[1] = offline;
+            pending[@"SharedFolders"] = folders;
+        }
+        NSMutableDictionary *queue = [seed mutableCopy];
+        queue[@"Settings"] = pending;
+        NSDictionary *after = fixture.snapshot;
+        NSString *call = add ? @"addSharedFolderNamed:path:readOnly:enableSharing:error:" :
+                         remove ? @"removeSharedFolderNamed:" : @"setReadOnly:forSharedFolderNamed:";
+        BOOL once = fault == AlreadyApplied || fault == TargetChanged;
+        NSArray *expectedCalls = once ? @[call] : fault == PartialEnable ? @[call, call, @"setSharedFoldersEnabled:"]
+                                                                          : @[call, call];
+        ok &= machine.attempts == 1 && notifications == accepted &&
+              [tools.calls isEqual:expectedCalls] &&
+              [after[@"Pending"] isEqual:queue] && [after[@"Machine"] isEqual:before[@"Machine"]] &&
+              [after[@"Launch"] isEqual:before[@"Launch"]] && tools.sharedFoldersEnabled == (!add || accepted) &&
+              FolderControls(session, editor, add ? @"Added" : @"Online", add ? accepted : !remove || !accepted,
+                             mismatch ? NSControlStateValueMixed : accepted && !add && !remove, !add || accepted);
+        if (accepted) {
+            ok &= !alerts.count && tools.callbacks == 1 && tools.sharedFolders.count == !remove;
+            if (!remove) ok &= [tools.sharedFolders.firstObject[@"Name"] isEqual:add ? @"Added" : @"Online"] &&
+                               [tools.sharedFolders.firstObject[@"ReadOnly"] isEqual:@(!add)];
+        } else {
+            NSError *failure = alerts.firstObject;
+            NSDictionary *info = failure.userInfo;
+            ok &= [tools.sharedFolders isEqual:liveBefore] && alerts.count == 1 &&
+                  [info[@"Setting"] isEqual:@"SharedFolders"] &&
+                  [info[@"Reason"] isEqual:mismatch ? @"LiveMismatch" : @"LiveReverted"] &&
+                  failure.localizedDescription.length && ![failure.localizedDescription containsString:fixture.root.path];
+            NSString *originalState = add ? @"Absent" : @"Writable";
+            ok &= [info[@"LiveState"] isEqual:originalState] &&
+                  [info[@"SavedState"] isEqual:mismatch ? @"ReadOnly" : originalState];
+            if (blocked) {
+                NSError *(^retry)(void) = info[@"RetryLiveEdit"];
+                if (fault == RetrySuperseded) {
+                    NSCAssert([other saveCollectionEdit:VIMChangeSharedFolder(folders[0], @NO) error:nil],
+                              @"Change permission again while the warning is open");
+                }
+                NSDictionary *prior = fixture.snapshot;
+                NSError *error = retry ? retry() : nil;
+                BOOL stale = fault == RetrySuperseded;
+                ok &= retry != nil && (error != nil) == stale && [fixture.snapshot isEqual:prior] &&
+                      machine.attempts == 1 && notifications == !stale && tools.calls.count == (stale ? 2 : 3) &&
+                      [tools.sharedFolders.firstObject[@"ReadOnly"] isEqual:@(!stale)] &&
+                      FolderControls(session, editor, @"Online", YES, !stale, YES);
+            }
+        }
+        printf("%s: %s %s\n", ok ? "PASS" : "FAIL", sel_getName(action), FaultNames[fault]);
+        if (!ok) NSLog(@"calls=%@ alerts=%lu reason=%@ notifications=%lu pendingMatches=%d",
+            tools.calls, (unsigned long)alerts.count, alerts.firstObject.userInfo[@"Reason"],
+            (unsigned long)notifications, [after[@"Pending"] isEqual:queue]);
         return ok;
     } @finally {
+        if (blocked) chmod(state.fileSystemRepresentation, 0700);
+        [center removeObserver:observer];
         [sessions removeObjectForKey:SessionKey(machine)];
         [tools stop];
+        [editor close];
+        [fixture tearDown];
+    }
+}
+
+// Prevent exactly one file operation in a stopped VM. Locks already exist
+// and remain writable. Retry the warning without submitting a second toggle.
+static BOOL CheckPersistenceWarning(VIMSettingsState outcome) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:SharingMachine.class
+                                                                             legacyOnly:YES locked:NO];
+    SharingMachine *machine = (SharingMachine *)fixture.machine;
+    NSCAssert([machine applyPendingChanges:nil], @"Create fixture locks");
+    BOOL reject = outcome == VIMSettingsRejected, queued = outcome == VIMSettingsQueued;
+    NSURL *directory = queued ? machine.URL : [machine.URL URLByAppendingPathComponent:@"State"];
+    SharingSession *session = [[SharingSession alloc] initWithWindow:nil];
+    session.machine = machine;
+    sessions[SessionKey(machine)] = session;
+    SharingEditor *editor = [[SharingEditor alloc] initWithMachine:machine];
+    editor.section = @"Sharing";
+    editor.hardwareIndex = 2;
+    [editor render];
+    __block NSUInteger notifications = 0;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    id observer = [center addObserverForName:VIMMachineSettingsChanged object:machine queue:nil
+                                 usingBlock:^(NSNotification *note) { notifications++; }];
+    @try {
+        alerts = [NSMutableArray array];
+        NSDictionary *before = fixture.snapshot;
+        void (^denyWrites)(void) = ^{
+            NSCAssert(!chmod(directory.fileSystemRepresentation, 0500), @"Block one fixture write");
+        };
+        if (reject) denyWrites();
+        else machine.afterStage = denyWrites;
+        [session toggleVMwareClipboardSync:nil];
+        NSCAssert(!chmod(directory.fileSystemRepresentation, 0700), @"Allow publication retry");
+
+        NSError *failure = alerts.firstObject;
+        NSDictionary *info = failure.userInfo;
+        NSDictionary *after = fixture.snapshot;
+        NSDictionary *pair = @{@"ClipboardSyncEnabled":@NO, @"ClipboardEnabled":@NO};
+        NSMutableDictionary *published = [before[@"Machine"] mutableCopy];
+        [published addEntriesFromDictionary:pair];
+        NSMenuItem *item = FindAction([session deviceMenuForKind:@"SharedFolders"], @selector(toggleVMwareClipboardSync:), nil);
+        NSButton *button = editor.fields[@"ClipboardSyncEnabled"];
+        BOOL ok = alerts.count == 1 && [info[@"Reason"] length] && [info[@"Setting"] length] &&
+                  info[NSUnderlyingErrorKey] && ![failure.localizedDescription containsString:fixture.root.path] &&
+                  machine.result.state == outcome && notifications == !reject && item && button &&
+                  item.state == reject && button.state == reject;
+        if (reject) ok &= [info[@"Reason"] isEqual:@"PendingWrite"] && [after isEqual:before] && !info[@"RetryMachine"];
+        else {
+            ok &= [info[@"Reason"] isEqual:queued ? @"Queued" : @"Cleanup"] && info[@"RetryMachine"] == machine &&
+                  [after[@"Machine"] isEqual:queued ? before[@"Machine"] : published] &&
+                  [after[@"Pending"] isEqual:@{@"Settings":pair}] &&
+                  [machine retrySettingsError:failure error:nil] && ![fixture.snapshot[@"Pending"] count] &&
+                  [[VIMMachine loadURL:machine.URL error:nil].configuration isEqual:published] &&
+                  [editor.fields[@"ClipboardSyncEnabled"] state] == NSControlStateValueOff;
+        }
+        ok &= machine.attempts == 1 && notifications == !reject;
+        printf("%s: %s\n", ok ? "PASS" : "FAIL", reject ? "failed staging preserves the prior preference" :
+               queued ? "publication retry keeps the queued preference" : "cleanup retry keeps the saved preference");
+        return ok;
+    } @finally {
+        chmod(directory.fileSystemRepresentation, 0700);
+        [center removeObserver:observer];
+        [sessions removeObjectForKey:SessionKey(machine)];
+        machine.result = nil;
+        [editor close];
         [fixture tearDown];
     }
 }
@@ -604,6 +946,10 @@ int main(int argc, const char **argv) { @autoreleasepool {
     IMP originalPicker = method_setImplementation(picker, stub);
     unsigned cases = 0, failures = 0;
     @try {
+        cases += 3;
+        if (!CheckRejectedMemoryField()) failures++;
+        if (!CheckDelayedNotification()) failures++;
+        if (!CheckSharingReentry()) failures++;
         SEL actions[] = { @selector(toggleAutoFitResolution:), @selector(toggleVMwareClipboardSync:),
                           @selector(toggleSharedFolders:), @selector(addSharedFolder:),
                           @selector(toggleSharedFolderReadOnly:), @selector(removeSharedFolder:) };
@@ -624,8 +970,17 @@ int main(int argc, const char **argv) { @autoreleasepool {
             }
         }
         for (NSString *action in @[@"addSharedFolder:", @"toggleSharedFolderReadOnly:", @"removeSharedFolder:"]) {
+            FolderFault last = [action isEqual:@"toggleSharedFolderReadOnly:"] ? RetrySuperseded : Permanent;
+            for (FolderFault fault = RetryOnce; fault <= last; fault++) @autoreleasepool {
+                cases++;
+                if (!CheckFolderRecovery(NSSelectorFromString(action), fault)) failures++;
+            }
+        }
+        cases++;
+        if (!CheckFolderRecovery(@selector(addSharedFolder:), PartialEnable)) failures++;
+        for (NSNumber *outcome in @[@(VIMSettingsRejected), @(VIMSettingsQueued), @(VIMSettingsPublished)]) {
             cases++;
-            if (!CheckFailedFolderOperation(NSSelectorFromString(action))) failures++;
+            if (!CheckPersistenceWarning(outcome.unsignedIntegerValue)) failures++;
         }
         cases += 3;
         if (!CheckUncommittedActions()) failures++;

@@ -71,6 +71,7 @@
 #import "VIMKeyboardLayout.h"
 
 static NSMutableDictionary<NSString *,VIMSession *> *sessions;
+NSNotificationName const VIMSharingStateInvalidated = @"VIMSharingStateInvalidated";
 static NSMutableDictionary<NSString *,NSUUID *> *pendingRosettaStarts;
 static NSMutableDictionary<NSString *,VIMPerformanceMonitorController *> *performanceMonitors;
 
@@ -1784,6 +1785,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         };
         self.vmwareTools.onStateChanged=^{
             VIMSession *session=weakSelf;if(!session)return;
+            if(session.task.running&&!session.shutdownRequested)[session refreshGuestStatus];
             [session publishDebugSessionSnapshot];
             [session.performanceMonitor noteSessionStateChanged];
             if(session.vmwareTools.connected&&!session.pointerDeviceSynced) {
@@ -2932,10 +2934,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSURL *waitingURL=relaunch?session.pendingHostConnectionURL:nil;
         void (^waitingCompletion)(NSError *)=relaunch?session.pendingHostConnectionCompletion:nil;
         if(relaunch){session.pendingHostConnectionURL=nil;session.pendingHostConnectionCompletion=nil;}
-        session.shutdownButton.enabled=NO;[session cleanUp];
+        session.shutdownButton.enabled=NO;
+        NSError *publicationError=[session cleanUp];
         if(!relaunch&&task.terminationReason==NSTaskTerminationReasonExit&&task.terminationStatus==0)[session showStoppedScreen];
         if(rebootLoop)VIMPresentError(VIMSessionError(VIMLocalized(@"session.this-mac-restarted-repeatedly-and-was-stopped-open-session-details", @"This Mac restarted repeatedly and was stopped. Open Session Details to check its boot log, then try starting it again.")),session.window);
         if(session.closeAfterShutdown&&task.terminationReason==NSTaskTerminationReasonExit&&task.terminationStatus==0)[session.window close];
+        if(!relaunch&&publicationError.userInfo[@"RetryMachine"])
+            VIMPresentError(publicationError,session.closeAfterShutdown?nil:session.window);
         // Successful openMachine publishes its own library notification once
         // the replacement owns the session lock. Do not invite background
         // maintenance into the gap between cleanup and that acquisition.
@@ -3925,7 +3930,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(self.machine.windowsGuest) {
         self.guestStatus.stringValue=self.vmwareTools.connected?
             VIMLocalized(@"session.vmware-tools-connected", @"VMware Tools connected"):
-            VIMLocalized(@"session.running", @"Running");
+            VIMLocalized(@"session.vmware-tools-disconnected", @"VMware Tools disconnected");
         return;
     }
     if(self.guestPending||self.preparing||self.shutdownRequested||self.relaunchForGraphics||!self.task.running)return;
@@ -5339,14 +5344,19 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     toggle.state=sfEnabled?NSControlStateValueOn:NSControlStateValueOff;
     [menu addItem:NSMenuItem.separatorItem];
     NSArray<NSDictionary<NSString *,id> *> *folders=cfg[@"SharedFolders"]?:@[];
+    NSArray *liveFolders=self.vmwareTools.sharedFolders;
     if(folders.count==0) {
         [self addDeviceItem:VIMLocalized(@"session.no-shared-folders", @"No Shared Folders Added") action:nil toMenu:menu].enabled=NO;
     } else {
         for(NSDictionary<NSString *,id> *folder in folders) {
             NSString *name=folder[@"Name"]?:@"";
             NSString *path=folder[@"Path"]?:@"";
-            BOOL ro=[folder[@"ReadOnly"] boolValue];
-            NSString *title=ro?[NSString stringWithFormat:@"%@ (Read-Only)",name]:name;
+            NSControlStateValue permission=[VIMSession readOnlyStateForFolder:folder liveFolders:liveFolders];
+            NSString *title=name;
+            if(permission==NSControlStateValueOn)
+                title=[NSString stringWithFormat:@"%@ (%@)",name,VIMLocalized(@"session.read-only", @"Read-Only")];
+            if(permission==NSControlStateValueMixed)
+                title=[NSString stringWithFormat:VIMLocalized(@"session.folder-access-mismatch", @"%@ (access differs)"),name];
             NSMenuItem *item=[self addDeviceItem:title action:nil toMenu:menu];
             item.image=[NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
             item.toolTip=path;
@@ -5354,7 +5364,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
             NSMenuItem *reveal=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(revealSharedFolder:) keyEquivalent:@""];
             reveal.target=self;reveal.representedObject=path;[sub addItem:reveal];
             NSMenuItem *roItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"session.read-only", @"Read-Only") action:@selector(toggleSharedFolderReadOnly:) keyEquivalent:@""];
-            roItem.target=self;roItem.representedObject=folder;roItem.state=ro?NSControlStateValueOn:NSControlStateValueOff;[sub addItem:roItem];
+            roItem.target=self;roItem.representedObject=folder;roItem.state=permission;[sub addItem:roItem];
             [sub addItem:NSMenuItem.separatorItem];
             NSMenuItem *remove=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"session.remove", @"Remove") action:@selector(removeSharedFolder:) keyEquivalent:@""];
             remove.target=self;remove.representedObject=folder;[sub addItem:remove];
@@ -5381,70 +5391,235 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
                 [self populateDeviceMenu:((NSMenuToolbarItem *)item).menu];
     }
 }
-// The controller contains only available shares. The persisted action identifies
-// the one entry to apply, even when the two lists have different indexes.
-- (BOOL)applySharedFolderEdit:(VIMSettingsResult *)result error:(NSError **)error {
-    VIMVMwareToolsController *tools=self.vmwareTools;
-    if(!tools)return YES;
-    NSDictionary *previous=result.previousFolder,*folder=result.replacementFolder;
-    NSError *underlying=nil;
-    if(!previous) {
-        if([tools addSharedFolderNamed:folder[@"Name"] path:folder[@"Path"] readOnly:[folder[@"ReadOnly"] boolValue]
-                         enableSharing:[result.changes[@"SharedFoldersEnabled"] boolValue] error:&underlying])return YES;
-    } else {
-        NSData *nameKey=VIMShareNameKey(previous[@"Name"]);
-        NSDictionary *live=nil;
-        for(NSDictionary *entry in tools.sharedFolders) {
-            if([VIMShareNameKey(entry[@"Name"]) isEqual:nameKey]){live=entry;break;}
-        }
-        if(!live)return YES; // Already absent, e.g. an offline volume.
-        if(VIMSharedFolderMatchesPath(previous,live[@"Path"])) {
-            BOOL applied=folder?[tools setReadOnly:[folder[@"ReadOnly"] boolValue] forSharedFolderNamed:live[@"Name"]]
-                               :[tools removeSharedFolderNamed:live[@"Name"]];
-            if(applied)return YES;
-        }
-    }
-    if(error) {
-        NSMutableDictionary *info=[@{@"Setting":@"SharedFolders",NSLocalizedDescriptionKey:
-            VIMLocalized(@"session.shared-folder-live-failed", @"The shared folder change was saved, but the running virtual machine could not apply it. Access may be unchanged. Shut down and restart the virtual machine before relying on the new settings.")} mutableCopy];
-        if(underlying)info[NSUnderlyingErrorKey]=underlying;
-        *error=[NSError errorWithDomain:@"VirtualIntelMac.Session" code:1 userInfo:info];
-    }
-    return NO;
+// HGFS lists only registered folders and canonicalizes their paths. A share
+// with the right name but a different path must never be edited by name.
+static NSDictionary *SharingEntry(NSArray *folders, NSDictionary *target) {
+    NSData *name=VIMShareNameKey(target[@"Name"]);
+    for(NSDictionary *folder in folders)
+        if([VIMShareNameKey(folder[@"Name"]) isEqual:name])return folder;
+    return nil;
 }
-+ (BOOL)saveSharingEdit:(VIMSettingsEdit)edit forMachine:(VIMMachine *)machine error:(NSError **)error {
-    VIMSettingsResult *result=[machine saveEditWithResult:edit];
-    if(error)*error=result.error;
-    if(result.state==VIMSettingsUnchanged)return YES;
-    if(result.state!=VIMSettingsQueued&&result.state!=VIMSettingsPublished)return NO;
 
-    VIMSession *session=sessions[SessionKey(machine)];
-    NSDictionary *changes=result.changes;
-    if(!machine.windowsGuest) {
-        if(changes[@"ClipboardEnabled"])[session updateClipboardForBoot:session.usernameBoot];
-    } else if(session) {
-        BOOL applied=YES;
-        if(changes[@"SharedFolders"]) {
-            applied=[session applySharedFolderEdit:result error:error];
-        } else if(changes[@"SharedFoldersEnabled"]) {
-            session.vmwareTools.sharedFoldersEnabled=[changes[@"SharedFoldersEnabled"] boolValue];
-        } else if(changes[@"ClipboardSyncEnabled"]) {
-            session.vmwareTools.clipboardSyncEnabled=[changes[@"ClipboardSyncEnabled"] boolValue];
-        } else if(changes[@"AutoFitEnabled"]) {
-            BOOL enabled=[changes[@"AutoFitEnabled"] boolValue];
-            session.vmwareTools.autoFitEnabled=enabled;
-            if(enabled) {
-                session.lastRequestedSize=NSZeroSize;
-                [session scheduleResize];
-            } else {
-                [session.resizeTimer invalidate];
-                session.resizeTimer=nil;
-            }
-        }
-        [session refreshSharingToolbarMenu];
-        if(!applied)return NO;
++ (NSControlStateValue)readOnlyStateForFolder:(NSDictionary *)folder liveFolders:(NSArray *)folders {
+    NSDictionary *live=SharingEntry(folders,folder);
+    BOOL readOnly=[folder[@"ReadOnly"] boolValue];
+    if(live&&(!VIMSharedFolderMatchesPath(folder,live[@"Path"])||[live[@"ReadOnly"] boolValue]!=readOnly))
+        return NSControlStateValueMixed;
+    return readOnly?NSControlStateValueOn:NSControlStateValueOff;
+}
+
+// AppKit and the diagnostic command run synchronously on the main thread.
+// Also exclude same-machine re-entry from observers or nested modal loops.
+static NSError *PerformSharingAction(VIMMachine *machine, NSString *key, NSError *(^action)(void)) {
+    NSCAssert(NSThread.isMainThread,@"Sharing actions run on the main thread");
+    static NSMutableSet<NSString *> *active;
+    if(!active)active=[NSMutableSet set];
+    NSString *identifier=SessionKey(machine);
+    if([active containsObject:identifier])
+        return [NSError errorWithDomain:@"VirtualIntelMac.Session" code:2 userInfo:@{
+            @"Reason":@"Busy",@"Setting":key,NSLocalizedDescriptionKey:
+            VIMLocalized(@"session.sharing-busy", @"Another sharing change is in progress. Try again when it finishes.")}];
+    [active addObject:identifier];
+    @try {return action();}
+    @finally {[active removeObject:identifier];}
+}
+
+static void RefreshSharingAfterFailure(VIMMachine *machine, NSString *key) {
+    NSError *failure=nil;
+    NSDictionary *current=[machine editableConfigurationWithError:&failure];
+    // With a busy lock the launch snapshot may be older than the displayed
+    // preference. Leave the current menu intact until a fresh read succeeds.
+    if(failure&&![failure.userInfo[@"Reason"] isEqual:@"Blocked"])return;
+    NSMutableDictionary *values=[NSMutableDictionary dictionary];
+    if([key isEqual:@"SharedFolders"]) {
+        values[key]=current[key]?:@[];
+        values[@"SharedFoldersEnabled"]=@(VIMWindowsPreferenceEnabled(current,@"SharedFoldersEnabled"));
+    } else {
+        NSString *primary=machine.windowsGuest?VIMWindowsPreferenceKey(key):key;
+        values[primary]=machine.windowsGuest?@(VIMWindowsPreferenceEnabled(current,primary)):(current[primary]?:@YES);
     }
-    return !result.error;
+    [NSNotificationCenter.defaultCenter postNotificationName:VIMSharingStateInvalidated object:machine
+        userInfo:@{@"Identifier":SessionKey(machine),@"Keys":[NSSet setWithArray:values.allKeys],@"Changes":values}];
+    if(machine.windowsGuest)[sessions[SessionKey(machine)] refreshSharingToolbarMenu];
+}
+
+static NSString *FolderAccess(NSDictionary *folder, NSDictionary *target) {
+    if(!folder)return @"Absent";
+    if(!VIMSharedFolderMatchesPath(target,folder[@"Path"]))return @"Replaced";
+    return [folder[@"ReadOnly"] boolValue]?@"ReadOnly":@"Writable";
+}
+
+static NSString *FolderAccessLabel(NSString *access) {
+    if([access isEqual:@"ReadOnly"])return VIMLocalized(@"session.folder-read-only", @"read-only");
+    if([access isEqual:@"Writable"])return VIMLocalized(@"session.folder-writable", @"writable");
+    if([access isEqual:@"Absent"])return VIMLocalized(@"session.folder-absent", @"not shared");
+    if([access isEqual:@"Replaced"])return VIMLocalized(@"session.folder-replaced", @"a different folder");
+    return VIMLocalized(@"session.folder-unknown", @"unverified");
+}
+
+// Retry only the missing part of an operation. Never re-register a matching
+// share, clear unrelated handles, or change global sharing for a single row.
+static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult *result, NSError **error) {
+    NSDictionary *folder=result.replacementFolder,*target=folder?:result.previousFolder;
+    NSDictionary *live=SharingEntry(tools.sharedFolders,target);
+    if(live&&!VIMSharedFolderMatchesPath(target,live[@"Path"]))return NO;
+    BOOL enable=[result.changes[@"SharedFoldersEnabled"] boolValue];
+    BOOL accepted=YES;
+    NSError *cause=nil;
+    if(!folder) {
+        if(!live)return YES;
+        accepted=[tools removeSharedFolderNamed:live[@"Name"]];
+    } else if(!live) {
+        if(result.previousFolder)return NO;
+        accepted=[tools addSharedFolderNamed:folder[@"Name"] path:folder[@"Path"] readOnly:[folder[@"ReadOnly"] boolValue]
+                               enableSharing:enable error:&cause];
+    } else if([live[@"ReadOnly"] boolValue]!=[folder[@"ReadOnly"] boolValue]) {
+        if(!result.previousFolder)return NO;
+        accepted=[tools setReadOnly:[folder[@"ReadOnly"] boolValue] forSharedFolderNamed:live[@"Name"]];
+    } else if(enable&&!tools.sharedFoldersEnabled) {
+        tools.sharedFoldersEnabled=YES;
+    }
+    // Even an operation returning NO may already have changed HGFS. Verify
+    // the actual registration, permissions and any coupled enable before retry.
+    live=SharingEntry(tools.sharedFolders,target);
+    BOOL applied=folder?(live&&VIMSharedFolderMatchesPath(folder,live[@"Path"])&&
+        [live[@"ReadOnly"] boolValue]==[folder[@"ReadOnly"] boolValue]&&(!enable||tools.sharedFoldersEnabled)):!live;
+    if(!applied&&!accepted&&error)*error=cause?:[NSError errorWithDomain:@"VirtualIntelMac.Session" code:4
+        userInfo:@{@"Reason":@"HGFSRejected",@"Setting":@"SharedFolders",NSLocalizedDescriptionKey:
+            VIMLocalized(@"session.folder-operation-failed", @"The running VM could not apply the shared folder change.")}];
+    return applied;
+}
+
+- (NSError *)folderFailureForMachine:(VIMMachine *)machine result:(VIMSettingsResult *)result
+                           reverted:(BOOL)reverted cause:(NSError *)cause retryable:(BOOL)retryable {
+    NSDictionary *target=result.replacementFolder?:result.previousFolder;
+    NSError *readFailure=nil;
+    NSDictionary *current=[machine editableConfigurationWithError:&readFailure];
+    NSString *saved=FolderAccess(SharingEntry(current[@"SharedFolders"],target),target);
+    if(readFailure&&(![readFailure.userInfo[@"Reason"] isEqual:@"Blocked"]||
+                     [readFailure.userInfo[@"Setting"] isEqual:@"SharedFolders"]))saved=@"Unknown";
+    VIMVMwareToolsController *tools=self.vmwareTools;
+    NSString *live=tools?FolderAccess(SharingEntry(tools.sharedFolders,target),target):@"Unknown";
+    NSString *summary=[NSString stringWithFormat:
+        VIMLocalized(@"session.folder-access-report", @"The saved folder is %@. The running VM lists it as %@."),
+        FolderAccessLabel(saved),FolderAccessLabel(live)];
+    BOOL enabled=VIMWindowsPreferenceEnabled(current,@"SharedFoldersEnabled");
+    if(!readFailure&&tools&&enabled!=tools.sharedFoldersEnabled) {
+        NSString *detail=enabled
+            ?VIMLocalized(@"session.folder-sharing-enabled-mismatch", @"Sharing is enabled in Settings but disabled in the running VM.")
+            :VIMLocalized(@"session.folder-sharing-disabled-mismatch", @"Sharing is disabled in Settings but enabled in the running VM.");
+        summary=[NSString stringWithFormat:@"%@ %@",summary,detail];
+    }
+    NSString *guidance=reverted
+        ?VIMLocalized(@"session.folder-reverted", @"The previous setting was restored. Check folder access and try the change again.")
+        :retryable?VIMLocalized(@"session.folder-retry", @"Check folder access and choose Try Again to apply the saved change.")
+                  :VIMLocalized(@"session.folder-review", @"Review Shared Folders and restart the VM to apply the current settings.");
+    NSMutableDictionary *info=[@{@"Setting":@"SharedFolders",@"Reason":reverted?@"LiveReverted":@"LiveMismatch",
+        @"SavedState":saved,@"LiveState":live,NSLocalizedDescriptionKey:[NSString stringWithFormat:@"%@ %@",summary,guidance]} mutableCopy];
+    if(cause)info[NSUnderlyingErrorKey]=cause;
+    if(!readFailure)info[@"SavedSharingEnabled"]=@(enabled);
+    if(tools)info[@"LiveSharingEnabled"]=@(tools.sharedFoldersEnabled);
+    if(retryable) {
+        __weak VIMSession *weakSession=self;
+        __weak VIMVMwareToolsController *weakTools=tools;
+        info[@"RetryLiveEdit"]=[^NSError *{
+            return PerformSharingAction(machine,@"SharedFolders",^NSError *{
+                VIMSession *session=weakSession;
+                if(!session||sessions[SessionKey(machine)]!=session||!weakTools||session.vmwareTools!=weakTools)
+                    return nil; // A restarted controller loads its own configuration.
+                NSError *failure=[session reconcileFolderEdit:result machine:machine retry:YES];
+                if(failure)RefreshSharingAfterFailure(machine,@"SharedFolders");
+                else {
+                    [machine notifySettingsResult:result];
+                    [session refreshSharingToolbarMenu];
+                }
+                return failure;
+            });
+        } copy];
+    }
+    return [NSError errorWithDomain:@"VirtualIntelMac.Session" code:3 userInfo:info];
+}
+
+- (NSError *)reconcileFolderEdit:(VIMSettingsResult *)result machine:(VIMMachine *)machine retry:(BOOL)retry {
+    VIMVMwareToolsController *tools=self.vmwareTools;
+    if(!tools)return nil;
+    NSDictionary *target=result.replacementFolder?:result.previousFolder;
+    NSDictionary *before=SharingEntry(tools.sharedFolders,target);
+    // An offline configured share was never registered. Editing it only
+    // changes the package. A delayed retry, however, must check ownership.
+    BOOL enabledBefore=tools.sharedFoldersEnabled;
+    NSError *failure=nil;
+    BOOL current=[machine sharedFolderEditIsCurrent:result error:&failure];
+    if(current&&!retry&&result.previousFolder&&!before)return nil;
+    for(unsigned attempt=0;current&&attempt<(retry?1:2);attempt++) {
+        BOOL applied=ApplyFolderTarget(tools,result,&failure);
+        current=[machine sharedFolderEditIsCurrent:result error:&failure];
+        if(applied&&current)return nil;
+    }
+
+    BOOL reverted=NO;
+    if(current&&!retry) {
+        // Only an add can change both registration and global sharing. Undo
+        // partial effects only if they were introduced by this very action.
+        if(!result.previousFolder&&!before) {
+            NSDictionary *live=SharingEntry(tools.sharedFolders,target);
+            if(live&&VIMSharedFolderMatchesPath(target,live[@"Path"])&&
+               [live[@"ReadOnly"] boolValue]==[target[@"ReadOnly"] boolValue])
+                [tools removeSharedFolderNamed:live[@"Name"]];
+            if(result.changes[@"SharedFoldersEnabled"]&&tools.sharedFoldersEnabled!=enabledBefore)
+                tools.sharedFoldersEnabled=enabledBefore;
+        }
+        NSDictionary *after=SharingEntry(tools.sharedFolders,target);
+        if(((!before&&!after)||[before isEqual:after])&&
+           (!result.changes[@"SharedFoldersEnabled"]||tools.sharedFoldersEnabled==enabledBefore))
+            reverted=[machine restoreSharedFolderEdit:result error:&failure];
+    }
+    BOOL retryable=!reverted&&current&&![failure.userInfo[@"Reason"] isEqual:@"Superseded"];
+    return [self folderFailureForMachine:machine result:result reverted:reverted cause:failure retryable:retryable];
+}
+
++ (BOOL)saveSharingEdit:(VIMSettingsEdit)edit forMachine:(VIMMachine *)machine error:(NSError **)error {
+    NSString *key=VIMSettingKeyForEdit(edit)?:@"SharedFolders";
+    NSError *failure=PerformSharingAction(machine,key,^NSError *{
+        VIMSettingsResult *result=[machine saveSharingEditWithResult:edit];
+        if(result.state==VIMSettingsUnchanged)return nil;
+        if(result.state!=VIMSettingsQueued&&result.state!=VIMSettingsPublished) {
+            RefreshSharingAfterFailure(machine,key);
+            return result.error;
+        }
+        VIMSession *session=sessions[SessionKey(machine)];
+        NSDictionary *changes=result.changes;
+        if(!machine.windowsGuest) {
+            if(changes[@"ClipboardEnabled"])[session updateClipboardForBoot:session.usernameBoot];
+        } else if(session) {
+            if(changes[@"SharedFolders"]) {
+                NSError *liveError=[session reconcileFolderEdit:result machine:machine retry:NO];
+                if(liveError) {
+                    RefreshSharingAfterFailure(machine,@"SharedFolders");
+                    return liveError;
+                }
+            } else if(changes[@"SharedFoldersEnabled"]) {
+                session.vmwareTools.sharedFoldersEnabled=[changes[@"SharedFoldersEnabled"] boolValue];
+            } else if(changes[@"ClipboardSyncEnabled"]) {
+                session.vmwareTools.clipboardSyncEnabled=[changes[@"ClipboardSyncEnabled"] boolValue];
+            } else if(changes[@"AutoFitEnabled"]) {
+                BOOL enabled=[changes[@"AutoFitEnabled"] boolValue];
+                session.vmwareTools.autoFitEnabled=enabled;
+                if(enabled) {
+                    session.lastRequestedSize=NSZeroSize;
+                    [session scheduleResize];
+                } else {
+                    [session.resizeTimer invalidate];
+                    session.resizeTimer=nil;
+                }
+            }
+            [session refreshSharingToolbarMenu];
+        }
+        [machine notifySettingsResult:result];
+        return result.error;
+    });
+    if(error)*error=failure;
+    return failure==nil;
 }
 - (void)commitSharingEdit:(VIMSettingsEdit)edit {
     NSError *error=nil;
@@ -7276,7 +7451,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     if(![self supportsRelativeMouse])return;
     self.displayView.relativeMouseMode=!self.displayView.relativeMouseMode;
 }
-- (void)cleanUp {
+- (NSError *)cleanUp {
     self.previewSetupNotice=NO;
     [self dismissSetupNotice];
     void (^waitingCompletion)(NSError *)=self.pendingHostConnectionCompletion;
@@ -7354,13 +7529,15 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
             [NSString stringWithFormat:VIMLocalized(@"session.installer-cleanup-pending", @"Installer cleanup pending: %@"),error.localizedDescription];
         self.completionGuestReport=nil;
     }
+    NSError *publicationError=nil;
     if(self.machine&&!self.task.running) {
         NSError *error=nil;
         if(![self.machine retryInstallerCleanup:&error])self.guestStatus.stringValue=error.localizedDescription;
-        error=nil;
-        if(![self.machine applyPendingChanges:&error])self.guestStatus.stringValue=error.localizedDescription;
+        if(![self.machine applyPendingChanges:&publicationError]&&!publicationError.userInfo[@"RetryMachine"])
+            self.guestStatus.stringValue=publicationError.localizedDescription;
         self.window.title=self.machine.name;
     }
+    return publicationError;
 }
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     [self.displayView updateWindowVisibility];

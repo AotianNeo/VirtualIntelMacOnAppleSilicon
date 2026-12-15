@@ -14,6 +14,7 @@
 #import "VIMOSNaming.h"
 #import "VIMPackagePublication.h"
 #import "VIMNTFSFormatter.h"
+#import <objc/runtime.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -65,7 +66,10 @@ static BOOL NameValid(NSString *name) {
 }
 static BOOL RegularDirectory(NSURL *url) {
     struct stat info;
-    return !lstat(url.fileSystemRepresentation,&info)&&S_ISDIR(info.st_mode);
+    if (lstat(url.fileSystemRepresentation, &info)) return NO;
+    if (S_ISDIR(info.st_mode)) return YES;
+    errno = ENOTDIR;
+    return NO;
 }
 static BOOL StandaloneHostDisk(NSURL *url, uint64_t bytes) {
     // The worker already ran qemu-img check. Inspect the published header
@@ -97,16 +101,63 @@ extern void VIMRecordSettingRule(NSString *key);
 #endif
 #import "VIMMachineValidation.h"
 
-static int ConfigurationLock(NSURL *package,NSError **error) {
+static char editKey;
+VIMSettingsEdit VIMSettingEditForKey(NSString *key, VIMSettingsEdit edit) {
+    // A noncapturing block may be a shared singleton. Associate metadata
+    // with a unique copy of the wrapper, never with the caller's block.
+    VIMSettingsEdit tagged = [^NSDictionary *(NSDictionary *base, NSDictionary *pending, NSError **error) {
+        return edit(base, pending, error);
+    } copy];
+    objc_setAssociatedObject(tagged, &editKey, key, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    return tagged;
+}
+
+NSString *VIMSettingKeyForEdit(VIMSettingsEdit edit) {
+    return objc_getAssociatedObject(edit, &editKey);
+}
+
+static NSError *POSIXFailure(int issue) {
+    return [NSError errorWithDomain:NSPOSIXErrorDomain code:issue userInfo:nil];
+}
+
+static int AcquireSettingsLock(NSURL *lock, int *issue) {
+    int fd = open(lock.fileSystemRepresentation, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    struct stat info;
+    if (fd < 0 || fstat(fd, &info)) *issue = errno;
+    else if (!S_ISREG(info.st_mode) || info.st_nlink != 1) *issue = EINVAL;
+    else if (flock(fd, LOCK_EX | LOCK_NB)) *issue = errno;
+    else return fd;
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+static int AcquireSessionLock(NSURL *package, BOOL *busy, NSError **error) {
+    int issue = 0;
+    int fd = AcquireSettingsLock([package URLByAppendingPathComponent:@"State/Session.lock"], &issue);
+    *busy = issue == EWOULDBLOCK;
+    if (fd >= 0) return fd;
+    NSString *message = *busy
+        ? VIMLocalized(@"session.this-mac-is-already-in-use-or-its-session-lock", @"This Mac is already in use, or its session lock could not be opened. Close its other session before starting it here.")
+        : VIMLocalized(@"ui.this-mac-s-configuration-lock-is-unavailable", @"This Mac’s configuration lock is unavailable.");
+    if (error) *error = MachineSettingsError(*busy ? @"SessionBusy" : @"SessionLock", @"Settings", message, POSIXFailure(issue));
+    return -1;
+}
+
+static int ConfigurationLock(NSURL *package, NSError **error) {
     if (!RegularDirectory(package) || !RegularDirectory([package URLByAppendingPathComponent:@"State"])) {
-        Fail(error,VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This Mac’s State folder is missing or is not a regular folder."));
+        int issue = errno;
+        if (error) *error = MachineSettingsError(@"StateDirectory", @"Settings",
+            VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This Mac’s State folder is missing or is not a regular folder."), POSIXFailure(issue));
         return -1;
     }
-    NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
-    int fd=open(lock.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);struct stat info;
-    if(fd<0||fstat(fd,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||flock(fd,LOCK_EX|LOCK_NB)) {
-        if(fd>=0)close(fd);Fail(error,VIMLocalized(@"ui.this-mac-s-settings-are-being-saved-please-try-again", @"This Mac’s settings are being saved. Please try again."));return -1;
-    }return fd;
+    int issue = 0;
+    int fd = AcquireSettingsLock([package URLByAppendingPathComponent:@"State/Configuration.lock"], &issue);
+    if (fd >= 0) return fd;
+    NSString *message = issue == EWOULDBLOCK
+        ? VIMLocalized(@"ui.this-mac-s-settings-are-being-saved-please-try-again", @"This Mac’s settings are being saved. Please try again.")
+        : VIMLocalized(@"ui.this-mac-s-configuration-lock-could-not-be-opened", @"This Mac’s configuration lock could not be opened.");
+    if (error) *error = MachineSettingsError(@"ConfigurationLock", @"Settings", message, POSIXFailure(issue));
+    return -1;
 }
 static void RelocatedPackage(NSURL *old,NSURL *new,NSString *identifier) {
     NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
@@ -200,13 +251,27 @@ static NSURL *PendingURL(NSURL *package) {
     return [package URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
 }
 
+static BOOL SavePending(NSDictionary *queue, NSURL *package, NSString *key, NSError **error) {
+    NSError *failure = nil;
+    if (Save(queue, PendingURL(package), &failure)) return YES;
+    if (error) *error = MachineSettingsError(@"PendingWrite", key, [NSString stringWithFormat:
+        VIMLocalized(@"vimmachine.stage-write", @"Could not save %@ to the settings queue. Check disk space and write access, then try again."), DisplaySetting(key)], failure);
+    return NO;
+}
+
+static NSData *WriteBase(NSDictionary *config, NSURL *package, NSError **error) {
+    NSError *failure = nil;
+    NSData *data = WritePlist(config, [package URLByAppendingPathComponent:@"Machine.plist"], &failure);
+    if (!data && error) *error = MachineSettingsError(@"BaseWrite", @"Settings",
+        VIMLocalized(@"vimmachine.base-write", @"Could not update Machine.plist. Check disk space and write access."), failure);
+    return data;
+}
+
 static NSError *PendingFileError(BOOL damaged, NSError *underlying) {
     NSString *message = damaged
         ? VIMLocalized(@"vimmachine.pending-invalid", @"The queued settings file is damaged. Restore PendingConfiguration.plist from a backup. The file was left unchanged.")
         : VIMLocalized(@"vimmachine.pending-unreadable", @"The queued settings could not be read. Check access to PendingConfiguration.plist or restore it from a backup. The file was left unchanged.");
-    NSMutableDictionary *info = [@{NSLocalizedDescriptionKey:message} mutableCopy];
-    if (underlying) info[NSUnderlyingErrorKey] = underlying;
-    return [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:damaged ? 3 : 2 userInfo:info];
+    return MachineSettingsError(damaged ? @"PendingInvalid" : @"PendingRead", @"Settings", message, underlying);
 }
 
 // Call under Configuration.lock. An absent journal is an empty queue. A bad
@@ -252,9 +317,53 @@ static NSError *BlockedSettingsError(NSError *cause) {
     NSString *key = cause.userInfo[@"Setting"] ?: @"Settings";
     NSString *message = [NSString stringWithFormat:
         VIMLocalized(@"vimmachine.pending-blocked", @"The queued settings cannot be applied because of %@. %@"),
-        key, cause.localizedDescription];
-    return [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:4 userInfo:@{
-        NSLocalizedDescriptionKey:message, @"Setting":key, NSUnderlyingErrorKey:cause}];
+        DisplaySetting(key), cause.localizedDescription];
+    return MachineSettingsError(@"Blocked", key, message, cause);
+}
+
+static NSString *AffectedSetting(NSDictionary *changes, NSString *guest) {
+    if (![changes isKindOfClass:NSDictionary.class]) return @"Settings";
+    NSString *group = nil;
+    for (NSString *key in changes) {
+        if (![key isKindOfClass:NSString.class]) return @"Settings";
+        if (changes.count == 1) return DisplaySetting(key);
+        NSString *current = SettingGroup(key, guest);
+        if (group && ![group isEqual:current]) return @"Settings";
+        group = current;
+    }
+    return DisplaySetting(group);
+}
+
+static NSError *RejectedEdit(NSString *key, NSError *cause) {
+    // Validation already identifies the specific field. File and lock errors
+    // precede the builder and need the identity of the submitted edit.
+    NSString *field = cause.userInfo[@"Setting"];
+    if (field && ![field isEqual:@"Settings"]) return cause;
+    NSString *message = [NSString stringWithFormat:VIMLocalized(@"vimmachine.edit-rejected", @"Could not save %@. %@"),
+        DisplaySetting(key), cause.localizedDescription ?: VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting.")];
+    return MachineSettingsError(cause.userInfo[@"Reason"] ?: @"Rejected", key, message,
+                                cause.userInfo[NSUnderlyingErrorKey] ?: cause);
+}
+
+// A cleanup retry is authorized for this exact publication only. Keep the
+// snapshots opaque so a diagnostic description cannot print the user's paths.
+@interface VIMCleanupReceipt : NSObject
+@property(nonatomic, copy) NSDictionary *base;
+@property(nonatomic, copy) NSDictionary *queue;
+@end
+@implementation VIMCleanupReceipt
+@end
+
+static NSError *PublicationWarning(VIMMachine *machine, NSString *key, NSError *cause, VIMCleanupReceipt *receipt) {
+    NSString *field = cause.userInfo[@"Setting"];
+    if (field && ![field isEqual:@"Settings"]) key = field;
+    NSString *message = receipt
+        ? VIMLocalized(@"vimmachine.cleanup-failed", @"The settings were saved, but the queue could not be cleared. Check write access and retry cleanup. You do not need to repeat the edit.")
+        : [NSString stringWithFormat:VIMLocalized(@"vimmachine.edit-queued", @"Your change is queued. %@ Retry to apply the queued settings."), cause.localizedDescription];
+    NSMutableDictionary *info = [@{@"Reason":receipt ? @"Cleanup" : @"Queued", @"Setting":key,
+        @"RetryMachine":machine, NSLocalizedDescriptionKey:message, NSUnderlyingErrorKey:cause} mutableCopy];
+    if (receipt) info[@"Receipt"] = receipt;
+    return [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1 userInfo:info];
 }
 
 // A flat legacy journal cannot tell us which edits were submitted together.
@@ -285,6 +394,9 @@ static NSDictionary *EditableValues(NSDictionary *base, NSDictionary *values, NS
 @property(nonatomic, copy) NSDictionary *previousValues;
 @property(nonatomic, copy) NSDictionary *previousFolder;
 @property(nonatomic, copy) NSDictionary *replacementFolder;
+@property(nonatomic, copy) NSString *folderMachineIdentifier;
+@property(nonatomic, copy) NSSet<NSString *> *priorPendingKeys;
+@property(nonatomic) BOOL hadPendingFile;
 @property(nonatomic, copy) NSSet<NSString *> *publishedKeys;
 @property(nonatomic) VIMSettingsState state;
 @property(nonatomic) NSError *error;
@@ -305,21 +417,25 @@ static NSData *ReadMachineData(NSURL *URL, NSError **error) {
     NSError *readError=nil;
     NSData *data = [NSData dataWithContentsOfURL:[URL URLByAppendingPathComponent:@"Machine.plist"] options:0 error:&readError];
     if (!data) {
-        if(error)*error=[NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"ui.this-mac-isn-t-available-reconnect-its-drive-or-locate-its-current", @"This Mac isn’t available. Reconnect its drive or locate its current folder."),NSUnderlyingErrorKey:readError?:[NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil]}];
+        if (error) *error = MachineSettingsError(@"BaseRead", @"Settings",
+            VIMLocalized(@"ui.this-mac-isn-t-available-reconnect-its-drive-or-locate-its-current", @"This Mac isn’t available. Reconnect its drive or locate its current folder."), readError);
         return nil;
     }
     return data;
 }
 
 static NSDictionary *ValidatedPackage(NSURL *URL, NSData *data, NSError **error) {
-    id c = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:error];
+    NSError *failure = nil;
+    id c = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:&failure];
     if (![c isKindOfClass:NSDictionary.class] || ![c[@"FormatVersion"] isEqual:@1] ||
         !NameValid(URL.lastPathComponent.stringByDeletingPathExtension) ||
         (c[@"Name"]&&!NameValid(c[@"Name"])) ||
         !Supported(c[@"Guest"]) ||
         ![c[@"Identifier"] isKindOfClass:NSString.class] ||
         ![[NSUUID alloc] initWithUUIDString:c[@"Identifier"]]) {
-        Fail(error, VIMLocalized(@"ui.this-mac-s-configuration-is-invalid-or-not-supported-by-this-version", @"This Mac’s configuration is invalid or not supported by this version.")); return nil;
+        if (error) *error = MachineSettingsError(@"BaseInvalid", @"Settings",
+            VIMLocalized(@"ui.this-mac-s-configuration-is-invalid-or-not-supported-by-this-version", @"This Mac’s configuration is invalid or not supported by this version."), failure);
+        return nil;
     }
     NSMutableArray *fileKeys=[NSMutableArray arrayWithArray:@[@"Disk",@"Firmware",@"NVRAM",@"BootMedia"]];
     if(VIMIsWindowsGuest(c[@"Guest"])||[@[@"seabios",@"ovmf"] containsObject:c[@"FirmwareSource"]?:@""]) {
@@ -348,8 +464,9 @@ static NSDictionary *ValidatedPackage(NSURL *URL, NSData *data, NSError **error)
                 Fail(error,VIMLocalized(@"ui.the-package-contains-an-invalid-file-path", @"The package contains an invalid file path."));return nil;
             }
             NSNumber *regular=nil;
-            if(![[NSURL fileURLWithPath:path] getResourceValue:&regular forKey:NSURLIsRegularFileKey error:error]||!regular.boolValue) {
-                Fail(error,[NSString stringWithFormat:VIMLocalized(@"ui.the-file-is-missing-or-outside-this-package", @"The %@ file is missing or outside this package."),key]);return nil;
+            if(![[NSURL fileURLWithPath:path] getResourceValue:&regular forKey:NSURLIsRegularFileKey error:&failure]||!regular.boolValue) {
+                if (error) *error = MachineSettingsError(@"BaseInvalid", key, [NSString stringWithFormat:VIMLocalized(@"ui.the-file-is-missing-or-outside-this-package", @"The %@ file is missing or outside this package."),key], failure);
+                return nil;
             }
             continue;
         }
@@ -358,8 +475,9 @@ static NSDictionary *ValidatedPackage(NSURL *URL, NSData *data, NSError **error)
                 Fail(error,VIMLocalized(@"ui.shared-installer-path-must-be-absolute", @"Shared installer path must be absolute."));return nil;
             }
             NSNumber *regular=nil;
-            if(![[NSURL fileURLWithPath:path] getResourceValue:&regular forKey:NSURLIsRegularFileKey error:error]||!regular.boolValue) {
-                Fail(error,VIMLocalized(@"ui.the-shared-installer-is-missing-restore-it-to-its-original-location", @"The shared installer is missing. Restore it to its original location."));return nil;
+            if(![[NSURL fileURLWithPath:path] getResourceValue:&regular forKey:NSURLIsRegularFileKey error:&failure]||!regular.boolValue) {
+                if (error) *error = MachineSettingsError(@"BaseInvalid", key, VIMLocalized(@"ui.the-shared-installer-is-missing-restore-it-to-its-original-location", @"The shared installer is missing. Restore it to its original location."), failure);
+                return nil;
             }
             continue;
         }
@@ -369,13 +487,17 @@ static NSDictionary *ValidatedPackage(NSURL *URL, NSData *data, NSError **error)
         NSURL *file = [[URL URLByAppendingPathComponent:path] URLByResolvingSymlinksInPath];
         NSNumber *regular = nil;
         if (![file.path hasPrefix:[URL.path stringByAppendingString:@"/"]] ||
-            ![file getResourceValue:&regular forKey:NSURLIsRegularFileKey error:error] || !regular.boolValue) {
-            Fail(error, [NSString stringWithFormat:VIMLocalized(@"ui.the-file-is-missing-or-outside-this-package", @"The %@ file is missing or outside this package."), key]); return nil;
+            ![file getResourceValue:&regular forKey:NSURLIsRegularFileKey error:&failure] || !regular.boolValue) {
+            if (error) *error = MachineSettingsError(@"BaseInvalid", key, [NSString stringWithFormat:VIMLocalized(@"ui.the-file-is-missing-or-outside-this-package", @"The %@ file is missing or outside this package."), key], failure);
+            return nil;
         }
     }
     if(!SettingsValid(c)) { Fail(error,VIMLocalized(@"ui.this-mac-has-invalid-memory-processor-or-network-settings", @"This Mac has invalid memory, processor or network settings."));return nil; }
-    NSDictionary *state=[NSFileManager.defaultManager attributesOfItemAtPath:[URL URLByAppendingPathComponent:@"State"].path error:error];
-    if(![state[NSFileType] isEqual:NSFileTypeDirectory]){Fail(error,VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This Mac’s State folder is missing or is not a regular folder."));return nil;}
+    NSDictionary *state=[NSFileManager.defaultManager attributesOfItemAtPath:[URL URLByAppendingPathComponent:@"State"].path error:&failure];
+    if (![state[NSFileType] isEqual:NSFileTypeDirectory]) {
+        if (error) *error = MachineSettingsError(@"StateDirectory", @"Settings", VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This Mac’s State folder is missing or is not a regular folder."), failure);
+        return nil;
+    }
     return c;
 }
 
@@ -470,10 +592,15 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     NSData *data = ReadMachineData(self.URL, error);
     if (!data) return nil;
     if ([data isEqualToData:_validatedData]) return _validatedBase;
-    NSDictionary *base = ValidatedPackage(self.URL, data, error);
-    if (!base) return nil;
+    NSError *failure = nil;
+    NSDictionary *base = ValidatedPackage(self.URL, data, &failure);
+    if (!base) {
+        if (error) *error = failure.userInfo[@"Reason"] ? failure :
+            MachineSettingsError(@"BaseInvalid", @"Settings", failure.localizedDescription, failure);
+        return nil;
+    }
     if (![base[@"Identifier"] isEqual:self.configuration[@"Identifier"]]) {
-        Fail(error, VIMLocalized(@"vimmachine.package-replaced", @"A different virtual machine is now at this location. Reopen the correct machine and try again."));
+        SettingError(error, @"Replaced", @"Identifier", VIMLocalized(@"vimmachine.package-replaced", @"A different virtual machine is now at this location. Reopen the correct machine and try again."));
         return nil;
     }
     _validatedBase = base;
@@ -753,17 +880,22 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
 }
 - (BOOL)rename:(NSString *)name error:(NSError **)error {
     if (!ValidRequestedName(name))
-        return Fail(error,VIMLocalized(@"ui.enter-a-name-of-1-128-characters-without-slashes-colons-or-a", @"Enter a name of 1–128 characters without slashes, colons, or a leading dot."));
-    int fd = ConfigurationLock(self.URL, error);
-    if (fd < 0) return NO;
+        return SettingError(error, @"InvalidValue", @"Name", VIMLocalized(@"ui.enter-a-name-of-1-128-characters-without-slashes-colons-or-a", @"Enter a name of 1–128 characters without slashes, colons, or a leading dot."));
+    NSError *failure = nil;
+    int fd = ConfigurationLock(self.URL, &failure);
     @try {
-        if (![self latestBase:error]) return NO;
-        NSMutableDictionary *pending = [ReadPending(self.URL, NULL, error) mutableCopy];
-        if (!pending) return NO;
+        NSDictionary *base = fd >= 0 ? [self latestBase:&failure] : nil;
+        NSMutableDictionary *pending = base ? [ReadPending(self.URL, NULL, &failure) mutableCopy] : nil;
+        if (!pending) {
+            if (error) *error = RejectedEdit(@"Name", failure);
+            return NO;
+        }
         pending[@"RequestedBundleName"] = name;
-        if (!Save(pending, PendingURL(self.URL), error)) return NO;
-    } @finally { close(fd); }
-    return [self applyPendingChanges:error];
+        if (!SavePending(pending, self.URL, @"Name", error)) return NO;
+    } @finally { if (fd >= 0) close(fd); }
+    if ([self applyPendingChanges:&failure]) return YES;
+    if (error) *error = failure.userInfo[@"RetryMachine"] ? failure : PublicationWarning(self, @"Name", failure, nil);
+    return NO;
 }
 - (BOOL)saveAutomaticSetup:(NSDictionary *)profile error:(NSError **)error {
     if(![VIMAutomaticSetup supportsGuest:self.guest]||![self.configuration[@"InstallState"] isEqual:@"installing"]||
@@ -806,10 +938,10 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     } @finally {close(fd);}
 }
 VIMSettingsEdit VIMSharingPreferenceEdit(NSString *key, NSNumber *requested) {
-    return ^NSDictionary *(NSDictionary *base, NSDictionary *pending, NSError **error) {
+    return VIMSettingEditForKey(key, ^NSDictionary *(NSDictionary *base, NSDictionary *pending, NSError **error) {
         BOOL windows = VIMIsWindowsGuest(base[@"Guest"]);
         if (!VIMIsSharingPreference(key, windows)) {
-            SettingError(error, key, VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting."));
+            UnsupportedSetting(error, key);
             return nil;
         }
         NSString *primary = windows ? VIMWindowsPreferenceKey(key) : key;
@@ -825,7 +957,7 @@ VIMSettingsEdit VIMSharingPreferenceEdit(NSString *key, NSNumber *requested) {
         if (!malformed && [@(enabled) isEqual:requested]) return @{};
         NSNumber *value = requested ?: @(!enabled);
         return legacy ? @{primary:value, legacy:value} : @{primary:value};
-    };
+    });
 }
 
 // The folder builders retain each untouched dictionary and preserve its order.
@@ -866,7 +998,8 @@ static NSDictionary *ValidatedFolderEdit(NSDictionary *settings, NSDictionary *b
     @try {
         NSDictionary *base = [self latestBase:error];
         if (!base) return NO;
-        NSMutableDictionary *queue = [ReadPending(self.URL, NULL, error) mutableCopy];
+        BOOL exists = NO;
+        NSMutableDictionary *queue = [ReadPending(self.URL, &exists, error) mutableCopy];
         if (!queue) return NO;
         NSMutableDictionary *values = [queue[@"Settings"] mutableCopy] ?: [NSMutableDictionary dictionary];
         if (edit) {
@@ -886,6 +1019,11 @@ static NSDictionary *ValidatedFolderEdit(NSDictionary *settings, NSDictionary *b
 
         NSMutableDictionary *previous = [NSMutableDictionary dictionary];
         for (NSString *key in changes) previous[key] = values[key] ?: base[key] ?: NSNull.null;
+        if (result.previousFolder || result.replacementFolder) {
+            result.folderMachineIdentifier = base[@"Identifier"];
+            result.hadPendingFile = exists;
+            if (queue[@"Settings"]) result.priorPendingKeys = [NSSet setWithArray:values.allKeys];
+        }
         // An older writer may have queued only one spelling. The editor
         // projects that value onto both names, preserving absent base keys
         // when there was no such edit.
@@ -906,7 +1044,7 @@ static NSDictionary *ValidatedFolderEdit(NSDictionary *settings, NSDictionary *b
         }
         [values addEntriesFromDictionary:changes];
         queue[@"Settings"] = values;
-        if (!Save(queue, PendingURL(self.URL), error)) return NO;
+        if (!SavePending(queue, self.URL, AffectedSetting(changes, base[@"Guest"]), error)) return NO;
         result.changes = changes;
         result.previousValues = previous;
         result.state = VIMSettingsQueued;
@@ -917,27 +1055,54 @@ static NSDictionary *ValidatedFolderEdit(NSDictionary *settings, NSDictionary *b
 - (VIMSettingsResult *)saveSettings:(NSDictionary *)settings collection:(VIMCollectionEdit)edit {
     VIMSettingsResult *result = [VIMSettingsResult new];
     NSError *failure = nil;
-    if ([self stageSettings:settings collection:edit result:result error:&failure] && result.changes.count)
-        [self publishPendingForLaunch:NO result:result error:&failure];
-    result.error = failure;
-    if (result.state == VIMSettingsPublished || result.state == VIMSettingsQueued) {
-        NSDictionary *info = @{@"Identifier":self.configuration[@"Identifier"],
-                               @"Keys":[NSSet setWithArray:result.changes.allKeys],
-                               @"Changes":result.changes, @"PublishedKeys":result.publishedKeys ?: [NSSet set]};
-        void (^notify)(void) = ^{
-            [NSNotificationCenter.defaultCenter postNotificationName:VIMMachineSettingsChanged object:self userInfo:info];
-        };
-        if (NSThread.isMainThread) notify();
-        else dispatch_async(dispatch_get_main_queue(), notify);
+    if (![self stageSettings:settings collection:edit result:result error:&failure]) {
+        NSString *key = edit ? VIMSettingKeyForEdit(edit) : AffectedSetting(settings, self.guest);
+        failure = RejectedEdit(key ?: @"Settings", failure);
+    } else if (result.changes.count && ![self publishPendingForLaunch:NO result:result error:&failure]
+               && result.state == VIMSettingsQueued && !failure.userInfo[@"RetryMachine"]) {
+        failure = PublicationWarning(self, AffectedSetting(result.changes, self.guest), failure, nil);
     }
+    result.error = failure;
     return result;
 }
 
+- (void)notifySettingsResult:(VIMSettingsResult *)result {
+    if (result.state != VIMSettingsPublished && result.state != VIMSettingsQueued) return;
+    BOOL delayed = !NSThread.isMainThread;
+    void (^notify)(void) = ^{
+        NSDictionary *changes = result.changes;
+        if (delayed) {
+            // A main-thread edit can overtake a background writer's delivery.
+            // Never put the old value back into a checkbox.
+            NSDictionary *current = self.editableConfiguration;
+            NSMutableDictionary *remaining = [changes mutableCopy];
+            for (NSString *key in changes)
+                if (![current[key] isEqual:changes[key]]) [remaining removeObjectForKey:key];
+            if (!remaining.count) return;
+            changes = [remaining copy];
+        }
+        NSDictionary *info = @{@"Identifier":self.configuration[@"Identifier"],
+                               @"Keys":[NSSet setWithArray:changes.allKeys],
+                               @"Changes":changes, @"PublishedKeys":result.publishedKeys ?: [NSSet set]};
+        [NSNotificationCenter.defaultCenter postNotificationName:VIMMachineSettingsChanged object:self userInfo:info];
+    };
+    if (delayed) dispatch_async(dispatch_get_main_queue(), notify);
+    else notify();
+}
+
 - (VIMSettingsResult *)saveSettingsWithResult:(NSDictionary *)settings {
-    return [self saveSettings:settings collection:nil];
+    VIMSettingsResult *result = [self saveSettings:settings collection:nil];
+    [self notifySettingsResult:result];
+    return result;
 }
 
 - (VIMSettingsResult *)saveEditWithResult:(VIMSettingsEdit)edit {
+    VIMSettingsResult *result = [self saveSettings:nil collection:edit];
+    [self notifySettingsResult:result];
+    return result;
+}
+
+- (VIMSettingsResult *)saveSharingEditWithResult:(VIMSettingsEdit)edit {
     return [self saveSettings:nil collection:edit];
 }
 
@@ -957,8 +1122,188 @@ static NSDictionary *ValidatedFolderEdit(NSDictionary *settings, NSDictionary *b
     return [self publishPendingForLaunch:NO result:nil error:error];
 }
 
+// Caller owns Configuration.lock. Keep this separate from publication so a
+// cleanup retry never reapplies a settings dictionary or moves the package.
+- (BOOL)retirePublishedQueue:(NSDictionary *)queue key:(NSString *)key error:(NSError **)error {
+    NSError *failure = nil;
+    if ([NSFileManager.defaultManager removeItemAtURL:PendingURL(self.URL) error:&failure]) return YES;
+    if (error) {
+        VIMCleanupReceipt *receipt = [VIMCleanupReceipt new];
+        receipt.queue = queue;
+        receipt.base = self.configuration;
+        *error = PublicationWarning(self, key, failure, receipt);
+    }
+    return NO;
+}
+
+- (BOOL)retrySettingsError:(NSError *)failure error:(NSError **)error {
+    NSString *key = failure.userInfo[@"Setting"];
+    NSString *reason = failure.userInfo[@"Reason"];
+    if (failure.userInfo[@"RetryMachine"] == self && [reason isEqual:@"Queued"]) {
+        VIMSettingsResult *publication = [VIMSettingsResult new];
+        BOOL ok = [self publishPendingForLaunch:NO result:publication error:error];
+        // The library row shows published hardware only. Ordinary preferences
+        // were already delivered on acceptance and must not be sent twice.
+        NSMutableDictionary *hardware = [NSMutableDictionary dictionary];
+        for (NSString *field in @[@"CPUCount", @"MemoryMiB"])
+            if ([publication.publishedKeys containsObject:field]) hardware[field] = self.configuration[field];
+        if (hardware.count) {
+            publication.changes = hardware;
+            [self notifySettingsResult:publication];
+        }
+        return ok;
+    }
+    VIMCleanupReceipt *receipt = failure.userInfo[@"Receipt"];
+    if (failure.userInfo[@"RetryMachine"] != self || ![receipt isKindOfClass:VIMCleanupReceipt.class]) {
+        if (error) *error = failure;
+        return NO;
+    }
+    int fd = ConfigurationLock(self.URL, error);
+    if (fd < 0) return NO;
+    @try {
+        NSDictionary *base = [self latestBase:error];
+        if (!base) return NO;
+        BOOL exists = NO;
+        NSDictionary *queue = ReadPending(self.URL, &exists, error);
+        if (!queue) return NO;
+        if (!exists) return YES;
+        if (![receipt.queue isEqual:queue] || ![receipt.base isEqual:base])
+            return SettingError(error, @"Superseded", key, VIMLocalized(@"vimmachine.cleanup-changed", @"Settings changed after the save. The current queue was left intact. Review the latest settings."));
+        return [self retirePublishedQueue:queue key:key error:error];
+    } @finally { close(fd); }
+}
+
 - (BOOL)prepareConfigurationForLaunch:(NSError **)error {
     return [self publishPendingForLaunch:YES result:nil error:error];
+}
+
+// A second writer can reorder the list, change another share, or publish
+// while the controller is working. Compare the exact affected entry (including
+// its metadata) and only the enable flag changed by this same action.
+static BOOL FolderEditMatches(VIMSettingsResult *result, NSArray *entries, id enabled, NSUInteger *match) {
+    if (![entries isKindOfClass:NSArray.class]) return NO;
+    id expected = result.changes[@"SharedFoldersEnabled"];
+    if (expected && ![expected isEqual:enabled]) return NO;
+    NSData *name = VIMShareNameKey((result.replacementFolder ?: result.previousFolder)[@"Name"]);
+    *match = NSNotFound;
+    for (NSUInteger i = 0; i < entries.count; i++) {
+        NSDictionary *entry = entries[i];
+        if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"Name"] isKindOfClass:NSString.class]) return NO;
+        if (![VIMShareNameKey(entry[@"Name"]) isEqual:name]) continue;
+        if (*match != NSNotFound || ![entry isEqual:result.replacementFolder]) return NO;
+        *match = i;
+    }
+    return result.replacementFolder ? *match != NSNotFound : *match == NSNotFound;
+}
+
+static id RestoredFolders(VIMSettingsResult *result, NSArray *entries, NSUInteger match) {
+    id previous = result.previousValues[@"SharedFolders"];
+    if ([entries isEqual:result.changes[@"SharedFolders"]]) return previous;
+    NSMutableArray *updated = [entries mutableCopy];
+    if (!result.previousFolder) [updated removeObjectAtIndex:match];
+    else if (result.replacementFolder) updated[match] = result.previousFolder;
+    else {
+        // Restore a removal after the surviving predecessors. An old row
+        // number would reorder shares if a different row was removed too.
+        NSMutableSet *earlier = [NSMutableSet set];
+        for (NSDictionary *entry in previous) {
+            if ([entry isEqual:result.previousFolder]) break;
+            [earlier addObject:VIMShareNameKey(entry[@"Name"])];
+        }
+        NSUInteger insertion = 0;
+        for (NSUInteger i = 0; i < entries.count; i++)
+            if ([earlier containsObject:VIMShareNameKey(entries[i][@"Name"])]) insertion = i + 1;
+        [updated insertObject:result.previousFolder atIndex:insertion];
+    }
+    return [updated copy];
+}
+
+static BOOL FolderRecoveryFailure(NSError **error, NSError *cause) {
+    if (!cause) return SettingError(error, @"Superseded", @"SharedFolders", [NSString stringWithFormat:
+        VIMLocalized(@"vimmachine.setting-superseded", @"A newer edit changed %@. Review the current value."),
+        VIMLocalized(@"settings.shared-folders", @"Shared Folders")]);
+    if (error) *error = MachineSettingsError(@"FolderRecovery", @"SharedFolders",
+        VIMLocalized(@"vimmachine.folder-recovery", @"Could not verify or restore the shared folder settings. Check access to the virtual machine and try again."), cause);
+    return NO;
+}
+
+- (BOOL)checkSharedFolderEdit:(VIMSettingsResult *)result restore:(BOOL)restore error:(NSError **)error {
+    if ((result.state != VIMSettingsQueued && result.state != VIMSettingsPublished) ||
+        ![result.folderMachineIdentifier isEqual:self.configuration[@"Identifier"]])
+        return FolderRecoveryFailure(error, nil);
+
+    // Publication takes the session lock first. A busy session still permits
+    // an inverse edit to the queue, but never a change to its launch snapshot.
+    BOOL busy = NO;
+    NSError *sessionError = nil, *failure = nil;
+    int session = restore ? AcquireSessionLock(self.URL, &busy, &sessionError) : -1;
+    int fd = ConfigurationLock(self.URL, &failure);
+    @try {
+        NSDictionary *base = fd >= 0 ? [self latestBase:&failure] : nil;
+        NSDictionary *queue = base ? ReadPending(self.URL, NULL, &failure) : nil;
+        if (!queue) return FolderRecoveryFailure(error, failure);
+        NSDictionary *pending = queue[@"Settings"];
+        NSArray *entries = pending[@"SharedFolders"] ?: base[@"SharedFolders"];
+        id enabled = pending[@"SharedFoldersEnabled"] ?: base[@"SharedFoldersEnabled"];
+        // A concurrent replacement of this pending group must still be
+        // readable by the editor. The original submitted list was checked
+        // during staging, and an unchanged base was checked on load.
+        if ((pending[@"SharedFolders"] && ![entries isEqual:result.changes[@"SharedFolders"]] &&
+             !SettingValueValid(@"SharedFolders", entries, base[@"Guest"], &failure)) ||
+            (pending[@"SharedFoldersEnabled"] && !ValidSettingBoolean(enabled)))
+            return FolderRecoveryFailure(error, failure);
+        NSUInteger match;
+        if (!FolderEditMatches(result, entries, enabled, &match)) return FolderRecoveryFailure(error, nil);
+        if (!restore) return YES;
+
+        // The same edit can exist in both files if publication succeeded
+        // without retiring the queue. Retire only that exact copy before
+        // restoring the base, which may need to lose a previously absent key.
+        VIMCleanupReceipt *receipt = result.error.userInfo[@"Receipt"];
+        if ([receipt.queue isEqual:queue] && [receipt.base isEqual:base]) {
+            if (session < 0) return FolderRecoveryFailure(error, sessionError);
+            if (![self retirePublishedQueue:queue key:@"SharedFolders" error:&failure])
+                return FolderRecoveryFailure(error, failure);
+            pending = nil;
+        }
+        BOOL queued = pending[@"SharedFolders"] || (result.changes[@"SharedFoldersEnabled"] && pending[@"SharedFoldersEnabled"]);
+        if (!queued && session < 0) return FolderRecoveryFailure(error, sessionError);
+        NSMutableDictionary *settings = [(queued ? pending : base) mutableCopy];
+        for (NSString *key in @[@"SharedFolders", @"SharedFoldersEnabled"]) {
+            if (!result.changes[key]) continue;
+            id value = [key isEqual:@"SharedFolders"] ? RestoredFolders(result, entries, match) : result.previousValues[key];
+            if (value != NSNull.null && !SettingValueValid(key, value, base[@"Guest"], &failure))
+                return FolderRecoveryFailure(error, failure);
+            // The journal cannot express deletion of a key in a newer base.
+            if (queued && value == NSNull.null && base[key]) return FolderRecoveryFailure(error, nil);
+            if (queued && ![result.priorPendingKeys containsObject:key] && [value isEqual:base[key]]) value = nil;
+            settings[key] = value == NSNull.null ? nil : value;
+        }
+        if (queued) {
+            NSMutableDictionary *updated = [queue mutableCopy];
+            updated[@"Settings"] = settings.count || result.priorPendingKeys ? settings : nil;
+            BOOL saved = !updated.count && !result.hadPendingFile
+                ? [NSFileManager.defaultManager removeItemAtURL:PendingURL(self.URL) error:&failure]
+                : SavePending(updated, self.URL, @"SharedFolders", &failure);
+            return saved || FolderRecoveryFailure(error, failure);
+        }
+        NSData *data = WriteBase(settings, self.URL, &failure);
+        if (!data) return FolderRecoveryFailure(error, failure);
+        _validatedData = data;
+        _configuration = _validatedBase = [settings copy];
+        return YES;
+    } @finally {
+        if (fd >= 0) close(fd);
+        if (session >= 0) close(session);
+    }
+}
+
+- (BOOL)sharedFolderEditIsCurrent:(VIMSettingsResult *)result error:(NSError **)error {
+    return [self checkSharedFolderEdit:result restore:NO error:error];
+}
+
+- (BOOL)restoreSharedFolderEdit:(VIMSettingsResult *)result error:(NSError **)error {
+    return [self checkSharedFolderEdit:result restore:YES error:error];
 }
 
 // Launch can span asynchronous network startup. Check the prepared snapshot
@@ -982,43 +1327,90 @@ static NSDictionary *ValidatedFolderEdit(NSDictionary *settings, NSDictionary *b
     } @finally { close(fd); }
 }
 
+// A writer can overtake the staged edit while the locks change hands. Check
+// only its keys, including when publication is deferred or a different group
+// blocks it. An unrelated folder edit does not supersede the selected row.
+static NSString *SupersededSetting(VIMSettingsResult *result, NSDictionary *base, NSDictionary *pending) {
+    for (NSString *key in result.changes) {
+        id current = pending[key];
+        if ([key isEqual:@"SharedFolders"] && (result.previousFolder || result.replacementFolder)) {
+            NSUInteger match;
+            if (!FolderEditMatches(result, current ?: base[key],
+                                   pending[@"SharedFoldersEnabled"] ?: base[@"SharedFoldersEnabled"], &match)) return key;
+            continue;
+        }
+        if (!current && VIMIsWindowsGuest(base[@"Guest"])) {
+            NSString *primary = VIMWindowsPreferenceKey(key), *legacy = WindowsSettingPairs()[primary];
+            if (legacy) current = pending[primary] ?: pending[legacy];
+        }
+        if (!current && [Tier3Aliases().allValues containsObject:key])
+            current = pending[[Tier3Aliases() allKeysForObject:key].firstObject];
+        if (![current ?: base[key] isEqual:result.changes[key]]) return key;
+    }
+    return nil;
+}
+
+static NSError *SupersededError(NSString *key, NSError *issue) {
+    NSString *message = [NSString stringWithFormat:
+        VIMLocalized(@"vimmachine.setting-superseded", @"A newer edit changed %@. Review the current value."), key];
+    if (!issue) return MachineSettingsError(@"Superseded", key, message, nil);
+    // If the newer value was saved but cleanup failed, keep its receipt and
+    // allow only cleanup. Never present the older edit as successful.
+    NSMutableDictionary *info = [issue.userInfo mutableCopy];
+    info[@"Reason"] = @"Superseded";
+    info[@"Setting"] = key;
+    info[NSLocalizedDescriptionKey] = [NSString stringWithFormat:@"%@ %@", message, issue.localizedDescription];
+    info[NSUnderlyingErrorKey] = issue;
+    return [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1 userInfo:info];
+}
+
 // Staging has released Configuration.lock. Always take the session lock first,
 // in the same order as library relocation. A busy session defers publication.
 - (BOOL)publishPendingForLaunch:(BOOL)launch result:(VIMSettingsResult *)result error:(NSError **)error {
     NSURL *old = self.URL;
-    NSURL *lock = [old URLByAppendingPathComponent:@"State/Session.lock"];
-    int fd = open(lock.fileSystemRepresentation, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    struct stat info;
-    if (fd < 0 || fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1) {
-        if (fd >= 0) close(fd);
-        return Fail(error, VIMLocalized(@"ui.this-mac-s-configuration-lock-could-not-be-opened", @"This Mac’s configuration lock could not be opened."));
+    BOOL busy = NO;
+    NSError *failure = nil;
+    int fd = AcquireSessionLock(old, &busy, &failure);
+    if (fd < 0 && (!busy || launch)) {
+        if (error) *error = failure;
+        return NO;
     }
-    if (flock(fd, LOCK_EX | LOCK_NB)) {
-        int issue = errno;
-        close(fd);
-        if (issue == EWOULDBLOCK && !launch) return YES;
-        if (issue == EWOULDBLOCK) return Fail(error, VIMLocalized(@"session.this-mac-is-already-in-use-or-its-session-lock", @"This Mac is already in use, or its session lock could not be opened. Close its other session before starting it here."));
-        return Fail(error, VIMLocalized(@"ui.this-mac-s-configuration-lock-is-unavailable", @"This Mac’s configuration lock is unavailable."));
-    }
+    if (busy && !result.changes.count) return YES;
     int edit = ConfigurationLock(old, error);
-    if (edit < 0) { close(fd); return NO; }
+    if (edit < 0) { if (fd >= 0) close(fd); return NO; }
     @try {
-        return [self publishLockedForLaunch:launch result:result error:error];
+        NSDictionary *base = [self latestBase:error];
+        if (!base) return NO;
+        BOOL exists = NO;
+        NSDictionary *queue = ReadPending(old, &exists, error);
+        if (!queue) return NO;
+        NSString *superseded = SupersededSetting(result, base, queue[@"Settings"]);
+        failure = nil;
+        BOOL ok = busy || [self publishLockedForLaunch:launch base:base queue:exists ? queue : nil
+                                               result:result error:&failure];
+        if (superseded) {
+            result.state = VIMSettingsSuperseded;
+            if (error) *error = SupersededError(superseded, failure);
+            return NO;
+        }
+        if (!ok && error) {
+            NSDictionary *changes = result.changes.count ? result.changes : queue[@"Settings"];
+            NSString *key = changes.count ? AffectedSetting(changes, base[@"Guest"]) : @"Name";
+            *error = exists && !launch && !failure.userInfo[@"RetryMachine"]
+                ? PublicationWarning(self, key, failure, nil) : failure;
+        }
+        return ok;
     } @finally {
         NSURL *destination = self.URL;
         close(edit);
-        close(fd);
+        if (fd >= 0) close(fd);
         if (![destination isEqual:old]) RelocatedPackage(old, destination, self.configuration[@"Identifier"]);
     }
 }
 
-- (BOOL)publishLockedForLaunch:(BOOL)launch result:(VIMSettingsResult *)result error:(NSError **)error {
-    NSDictionary *base = [self latestBase:error];
-    if (!base) return NO;
+- (BOOL)publishLockedForLaunch:(BOOL)launch base:(NSDictionary *)base queue:(NSDictionary *)queue
+                        result:(VIMSettingsResult *)result error:(NSError **)error {
     NSURL *old = self.URL;
-    BOOL exists = NO;
-    NSDictionary *queue = ReadPending(old, &exists, error);
-    if (!queue) return NO;
 
     // The whole queue must pass, including settings from older app versions.
     NSError *failure = nil;
@@ -1050,11 +1442,26 @@ static NSDictionary *ValidatedFolderEdit(NSDictionary *settings, NSDictionary *b
     if (requested && ![requested isEqual:stem]) destination = NewPackageURL(old.URLByDeletingLastPathComponent, requested);
     BOOL moved = ![destination isEqual:old];
     NSFileManager *fm = NSFileManager.defaultManager;
-    if (moved && ![fm moveItemAtURL:old toURL:destination error:error]) return NO;
+    // Persist a resolved collision suffix before moving. Otherwise a leftover
+    // queue for “Work” could rename “Work 2” to “Work 3” on the next scan.
+    NSString *resolved = destination.lastPathComponent.stringByDeletingPathExtension;
+    if (moved && queue[@"RequestedBundleName"] && ![resolved isEqual:requested]) {
+        if (!ValidRequestedName(resolved))
+            return SettingError(error, @"InvalidValue", @"Name", VIMLocalized(@"ui.enter-a-name-of-1-128-characters-without-slashes-colons-or-a", @"Enter a name of 1–128 characters without slashes, colons, or a leading dot."));
+        NSMutableDictionary *updated = [queue mutableCopy];
+        updated[@"RequestedBundleName"] = resolved;
+        if (!SavePending(updated, old, @"Name", error)) return NO;
+        queue = updated;
+    }
+    if (moved && ![fm moveItemAtURL:old toURL:destination error:&failure]) {
+        if (error) *error = MachineSettingsError(@"Rename", @"Name",
+            VIMLocalized(@"vimmachine.rename-failed", @"Could not rename the virtual machine. Check write access to its parent folder."), failure);
+        return NO;
+    }
     if (![config isEqualToDictionary:base]) {
-        NSData *data = WritePlist(config, [destination URLByAppendingPathComponent:@"Machine.plist"], error);
+        NSData *data = WriteBase(config, destination, error);
         if (!data) {
-            if (moved) [fm moveItemAtURL:destination toURL:old error:nil];
+            if (moved && ![fm moveItemAtURL:destination toURL:old error:nil]) _URL = destination;
             return NO;
         }
         _validatedData = data;
@@ -1062,23 +1469,14 @@ static NSDictionary *ValidatedFolderEdit(NSDictionary *settings, NSDictionary *b
     }
     _URL = destination;
     _configuration = _validatedBase;
-    // Another writer may have staged or published a newer value while we
-    // released Configuration.lock to acquire the session lock.
     result.state = VIMSettingsPublished;
     // A corrective edit can publish older queued hardware along with its own
     // keys. Keep the complete publication separate from the live action.
     if (result) result.publishedKeys = [NSSet setWithArray:changes.allKeys];
-    NSString *superseded = nil;
-    for (NSString *key in result.changes) {
-        if (![config[key] isEqual:result.changes[key]]) {
-            superseded = key;
-            result.state = VIMSettingsSuperseded;
-            break;
-        }
+    if (queue) {
+        NSString *key = changes.count ? AffectedSetting(result.changes.count ? result.changes : changes, self.guest) : @"Name";
+        if (![self retirePublishedQueue:queue key:key error:error]) return NO;
     }
-    if (exists && ![fm removeItemAtURL:PendingURL(destination) error:error]) return NO;
-    if (superseded) return SettingError(error, superseded, [NSString stringWithFormat:
-        VIMLocalized(@"vimmachine.setting-superseded", @"A newer edit changed %@. Review the current value."), superseded]);
     return YES;
 }
 - (BOOL)claimAutomaticInstallationWithGuestReport:(NSDictionary *)report error:(NSError **)error {

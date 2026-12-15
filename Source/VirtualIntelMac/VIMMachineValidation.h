@@ -147,10 +147,31 @@ static inline NSString *SettingGroup(NSString *key, NSString *guest) {
     return Tier3Aliases()[key] ?: key;
 }
 
-static BOOL SettingError(NSError **error, NSString *key, NSString *message) {
-    if (error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1
-        userInfo:@{NSLocalizedDescriptionKey:message, @"Setting":key}];
+// Reasons and setting identifiers are stable across locales. Keep the original
+// file error for diagnostics without presenting its paths in a sheet.
+static NSError *MachineSettingsError(NSString *reason, NSString *key, NSString *message, NSError *underlying) {
+    NSMutableDictionary *info = [@{@"Reason":reason, @"Setting":key, NSLocalizedDescriptionKey:message} mutableCopy];
+    if (underlying) info[NSUnderlyingErrorKey] = underlying;
+    return [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1 userInfo:info];
+}
+
+static BOOL SettingError(NSError **error, NSString *reason, NSString *key, NSString *message) {
+    if (error) *error = MachineSettingsError(reason, key, message, nil);
     return NO;
+}
+
+// An unsupported key can come from a hand-written queue. Display only a
+// plausible identifier, never arbitrary text or a private path.
+static NSString *DisplaySetting(NSString *key) {
+    if (![key isKindOfClass:NSString.class] || !key.length || key.length > 64 ||
+        [key rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet.invertedSet].location != NSNotFound)
+        return @"Settings";
+    return key;
+}
+
+static void UnsupportedSetting(NSError **error, id key) {
+    SettingError(error, @"Unsupported", [key isKindOfClass:NSString.class] ? key : @"Settings",
+                 [NSString stringWithFormat:VIMLocalized(@"vimmachine.unsupported-key", @"The setting “%@” is not supported."), DisplaySetting(key)]);
 }
 
 static BOOL SettingValueValid(NSString *key, id value, NSString *guest, NSError **error) {
@@ -159,7 +180,7 @@ static BOOL SettingValueValid(NSString *key, id value, NSString *guest, NSError 
 #endif
     VIMSettingRule rule = PackageSettingRules()[key];
     if (rule && rule(value, guest)) return YES;
-    return SettingError(error, key, [NSString stringWithFormat:VIMLocalized(@"vimmachine.invalid-setting", @"Invalid value for %@."), key]);
+    return SettingError(error, @"InvalidValue", key, [NSString stringWithFormat:VIMLocalized(@"vimmachine.invalid-setting", @"Invalid value for %@."), key]);
 }
 
 // Only these four fields can change the forwarding outcome. Overlay the entire
@@ -177,11 +198,11 @@ static BOOL ForwardingValid(NSDictionary *base, NSDictionary *pending, NSDiction
     }
     BOOL ssh = [final[@"SSHEnabled"] boolValue], sharing = [final[@"FileSharingEnabled"] boolValue];
     if (ssh && !final[@"SSHPort"])
-        return SettingError(error, @"SSHPort", VIMLocalized(@"vimmachine.ssh-port-required", @"Remote Login requires an SSH port."));
+        return SettingError(error, @"MissingPort", @"SSHPort", VIMLocalized(@"vimmachine.ssh-port-required", @"Remote Login requires an SSH port."));
     if (sharing && !final[@"FileSharingPort"])
-        return SettingError(error, @"FileSharingPort", VIMLocalized(@"vimmachine.sharing-port-required", @"File Sharing requires a port."));
+        return SettingError(error, @"MissingPort", @"FileSharingPort", VIMLocalized(@"vimmachine.sharing-port-required", @"File Sharing requires a port."));
     if (ssh && sharing && [final[@"SSHPort"] isEqual:final[@"FileSharingPort"]])
-        return SettingError(error, @"Forwarding", VIMLocalized(@"vimmachine.conflicting-ports", @"Remote Login and File Sharing must use different ports."));
+        return SettingError(error, @"Conflict", @"Forwarding", VIMLocalized(@"vimmachine.conflicting-ports", @"Remote Login and File Sharing must use different ports."));
     return YES;
 }
 
@@ -197,14 +218,13 @@ static BOOL SettingsValid(NSDictionary *c) {
 // values or materialize defaults in the returned write set.
 static NSDictionary *ValidatedSettings(NSDictionary *request, NSDictionary *base, NSDictionary *pending, NSError **error) {
     if (![request isKindOfClass:NSDictionary.class]) {
-        SettingError(error, @"Settings", VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting."));
+        UnsupportedSetting(error, @"Settings");
         return nil;
     }
     NSSet *allowed = EditableSettingKeys();
     for (id key in request) {
         if (![allowed containsObject:key]) {
-            SettingError(error, [key isKindOfClass:NSString.class] ? key : @"Settings",
-                         VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting."));
+            UnsupportedSetting(error, key);
             return nil;
         }
     }
@@ -224,14 +244,14 @@ static NSDictionary *ValidatedSettings(NSDictionary *request, NSDictionary *base
             id value = changes[primary] ?: changes[legacy];
             if (!value) continue;
             if (changes[legacy] && ![value isEqual:changes[legacy]]) {
-                SettingError(error, primary, [NSString stringWithFormat:VIMLocalized(@"vimmachine.conflicting-aliases", @"%@ and %@ must have the same value."), primary, legacy]);
+                SettingError(error, @"Conflict", primary, [NSString stringWithFormat:VIMLocalized(@"vimmachine.conflicting-aliases", @"%@ and %@ must have the same value."), primary, legacy]);
                 return nil;
             }
             changes[primary] = changes[legacy] = value;
         }
     }
     if (changes[@"PassthroughOpenGLEnabled"] && ![guest isEqual:@"mojave"]) {
-        SettingError(error, @"PassthroughOpenGLEnabled", VIMLocalized(@"vimmachine.the-opengl-renderer-selection-is-available-for-mojave-only", @"The OpenGL renderer selection is available for Mojave only."));
+        SettingError(error, @"GuestRestriction", @"PassthroughOpenGLEnabled", VIMLocalized(@"vimmachine.the-opengl-renderer-selection-is-available-for-mojave-only", @"The OpenGL renderer selection is available for Mojave only."));
         return nil;
     }
     BOOL checkForwarding = NO;
@@ -240,7 +260,7 @@ static NSDictionary *ValidatedSettings(NSDictionary *request, NSDictionary *base
         if ([ForwardingKeys() containsObject:key]) checkForwarding = YES;
     }
     if ([changes[@"PassPowerStatus"] boolValue] && !VIMGuestSupportsBatteryPassthrough(guest)) {
-        SettingError(error, @"PassPowerStatus", VIMLocalized(@"vimmachine.battery-passthrough-is-not-supported-for-this-guest", @"Battery status passthrough is only available for Windows virtual machines."));
+        SettingError(error, @"GuestRestriction", @"PassPowerStatus", VIMLocalized(@"vimmachine.battery-passthrough-is-not-supported-for-this-guest", @"Battery status passthrough is only available for Windows virtual machines."));
         return nil;
     }
     if (checkForwarding && !ForwardingValid(base, pending, changes, error)) return nil;

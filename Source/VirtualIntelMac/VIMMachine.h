@@ -59,6 +59,9 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 /// Applies queued changes / migrates legacy package names only while stopped.
 /// A running VM is a successful deferred operation, never moved in use.
 - (BOOL)applyPendingChanges:(NSError **)error;
+/// Retry publication of the current queue, or just retire the exact queue
+/// whose publication succeeded. Never resubmit the original UI action.
+- (BOOL)retrySettingsError:(NSError *)failure error:(NSError **)error;
 /// Publish the queue and migrate legacy forwarding defaults before a full load.
 - (BOOL)prepareConfigurationForLaunch:(NSError **)error;
 /// Called after acquiring Session.lock, before starting the guest.
@@ -123,6 +126,12 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 - (BOOL)rename:(NSString *)name error:(NSError **)error;
 - (VIMSettingsResult *)saveSettingsWithResult:(NSDictionary *)settings;
 - (VIMSettingsResult *)saveEditWithResult:(VIMSettingsEdit)edit;
+/// Session edits defer the success notification until the targeted host
+/// operation has finished. The result also guards retries and compensation.
+- (VIMSettingsResult *)saveSharingEditWithResult:(VIMSettingsEdit)edit;
+- (void)notifySettingsResult:(VIMSettingsResult *)result;
+- (BOOL)sharedFolderEditIsCurrent:(VIMSettingsResult *)result error:(NSError **)error;
+- (BOOL)restoreSharedFolderEdit:(VIMSettingsResult *)result error:(NSError **)error;
 - (BOOL)saveSettings:(NSDictionary *)settings error:(NSError **)error;
 /// Pre-first-boot, non-secret policy only; credentials stay private on the host.
 - (BOOL)saveAutomaticSetup:(NSDictionary *)profile error:(NSError **)error;
