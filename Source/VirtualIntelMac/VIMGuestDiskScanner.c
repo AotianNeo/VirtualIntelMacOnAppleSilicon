@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -442,6 +443,25 @@ static bool starts_with_ci(const char *s, const char *prefix) {
     return true;
 }
 
+static bool path_is_under_ci(const char *rel_path, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (!starts_with_ci(rel_path, prefix)) return false;
+    char next = rel_path[plen];
+    return next == '\0' || next == '\\';
+}
+
+static bool is_system_rel_dir_path(const char *rel_path) {
+    if (!rel_path) return false;
+    return path_is_under_ci(rel_path, "\\Windows") ||
+           path_is_under_ci(rel_path, "\\$Recycle.Bin") ||
+           path_is_under_ci(rel_path, "\\RECYCLER") ||
+           path_is_under_ci(rel_path, "\\System Volume Information") ||
+           path_is_under_ci(rel_path, "\\ProgramData\\Package Cache") ||
+           path_is_under_ci(rel_path, "\\Recovery") ||
+           path_is_under_ci(rel_path, "\\PerfLogs") ||
+           path_is_under_ci(rel_path, "\\Boot");
+}
+
 // Compact directory hash table (MFT record index -> parent index + name)
 typedef struct {
     uint64_t mft_id;
@@ -548,13 +568,7 @@ static char *reconstruct_dir_path(const DirMap *dirs, uint64_t parent_id, char d
     }
     path[pos] = '\0';
     if (out_is_sys) {
-        if (starts_with_ci(path + 2, "\\Windows") ||
-            starts_with_ci(path + 2, "\\$Recycle.Bin") ||
-            starts_with_ci(path + 2, "\\System Volume Information") ||
-            starts_with_ci(path + 2, "\\ProgramData\\Package Cache") ||
-            starts_with_ci(path + 2, "\\Recovery") ||
-            starts_with_ci(path + 2, "\\PerfLogs") ||
-            starts_with_ci(path + 2, "\\Boot")) {
+        if (is_system_rel_dir_path(path + 2)) {
             *out_is_sys = true;
         }
     }
@@ -781,9 +795,9 @@ static int cmp_exe_entries(const void *a, const void *b) {
     const VIMGuestExeEntry *eb = (const VIMGuestExeEntry *)b;
     // Non-system apps first, then alphabetical by filename, then by directory.
     if (ea->is_system != eb->is_system) return ea->is_system ? 1 : -1;
-    int c = strcasecmp(ea->name ?: "", eb->name ?: "");
+    int c = strcasecmp(ea->name ? ea->name : "", eb->name ? eb->name : "");
     if (c != 0) return c;
-    return strcasecmp(ea->directory ?: "", eb->directory ?: "");
+    return strcasecmp(ea->directory ? ea->directory : "", eb->directory ? eb->directory : "");
 }
 
 bool vim_scan_guest_disk_exes(const char *disk_path, const char *format_hint, VIMGuestExeList *out) {
@@ -889,8 +903,8 @@ void vim_free_guest_exe_list(VIMGuestExeList *list) {
 #define VIM_XXH_P4        0x85EBCA77C2B2AE63ULL
 #define VIM_XXH_P5        0x27D4EB2F165667C5ULL
 
-#define VIM_PRIO_MAX_PAGES_PER_EXE 16384U
-#define VIM_PRIO_MAX_TOTAL_PAGES   65536U
+#define VIM_PRIO_MAX_PAGES_PER_EXE 131072U
+#define VIM_PRIO_MAX_TOTAL_PAGES   262144U
 
 typedef struct {
     char     magic[8];
@@ -1105,13 +1119,6 @@ static bool path_matches_suffix_ci(const char *full_path, const char *pattern_lo
 }
 
 typedef struct {
-    uint64_t rec_id;
-    uint64_t parent_id;
-    char *name;
-    uint8_t tier;
-} PrioMftCandidate;
-
-typedef struct {
     bool resident;
     uint8_t *res_data;
     uint64_t real_size;
@@ -1260,6 +1267,10 @@ static bool ntfs_extract_file_data(DiskReader *disk,
     memset(out, 0, sizeof(*out));
     uint8_t rec[4096];
     if (!ntfs_read_mft_record(disk, part_off, cluster_bytes, mft_runs, mft_rec_size, bps, rec_id, rec)) {
+        return false;
+    }
+    uint16_t base_flags = rd_le16(rec + 22);
+    if (!(base_flags & 0x0001U) || (base_flags & 0x0002U)) {
         return false;
     }
 
@@ -1574,27 +1585,870 @@ static bool pe_hash_executable_pages(DiskReader *disk,
     return true;
 }
 
-static bool extract_priority_from_ntfs_partition(DiskReader *disk,
-                                                 uint64_t part_off,
-                                                 char drive_letter,
-                                                 const PrioTargetSpec *targets,
-                                                 size_t target_cnt,
-                                                 bool need_dir_map,
-                                                 PrioHashSet *out_set,
-                                                 size_t *out_matched_exes,
-                                                 uint8_t *scratch_256k) {
+// Flat string arena for zero-fragmentation filename storage during MFT scans.
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} StrArena;
+
+static bool arena_init(StrArena *a, size_t init_cap) {
+    memset(a, 0, sizeof(*a));
+    a->buf = (char *)malloc(init_cap);
+    if (!a->buf) return false;
+    a->cap = init_cap;
+    return true;
+}
+
+static void arena_free(StrArena *a) {
+    free(a->buf);
+    memset(a, 0, sizeof(*a));
+}
+
+static bool arena_append_utf16le(StrArena *a,
+                                 const uint8_t *src,
+                                 size_t nchars,
+                                 uint32_t *out_off,
+                                 uint16_t *out_len) {
+    size_t max_need = nchars * 3U + 1U;
+    if (a->len > (size_t)UINT32_MAX - max_need - 16U) return false;
+    if (a->len + max_need > a->cap) {
+        size_t ncap = a->cap ? a->cap * 2U : (256U * 1024U);
+        while (ncap < a->len + max_need) ncap *= 2U;
+        char *nb = (char *)realloc(a->buf, ncap);
+        if (!nb) return false;
+        a->buf = nb;
+        a->cap = ncap;
+    }
+    size_t start = a->len;
+    char *dst = a->buf + start;
+    size_t w = 0;
+    for (size_t i = 0; i < nchars; i++) {
+        uint32_t ch = rd_le16(src + i * 2U);
+        if (ch >= 0xD800U && ch <= 0xDBFFU && i + 1U < nchars) {
+            uint32_t lo = rd_le16(src + (i + 1U) * 2U);
+            if (lo >= 0xDC00U && lo <= 0xDFFFU) {
+                ch = 0x10000U + (((ch - 0xD800U) << 10) | (lo - 0xDC00U));
+                i++;
+            }
+        }
+        if (ch < 0x80U) {
+            dst[w++] = (char)ch;
+        } else if (ch < 0x800U) {
+            dst[w++] = (char)(0xC0U | (ch >> 6));
+            dst[w++] = (char)(0x80U | (ch & 0x3FU));
+        } else if (ch < 0x10000U) {
+            dst[w++] = (char)(0xE0U | (ch >> 12));
+            dst[w++] = (char)(0x80U | ((ch >> 6) & 0x3FU));
+            dst[w++] = (char)(0x80U | (ch & 0x3FU));
+        } else {
+            dst[w++] = (char)(0xF0U | (ch >> 18));
+            dst[w++] = (char)(0x80U | ((ch >> 12) & 0x3FU));
+            dst[w++] = (char)(0x80U | ((ch >> 6) & 0x3FU));
+            dst[w++] = (char)(0x80U | (ch & 0x3FU));
+        }
+    }
+    dst[w] = '\0';
+    a->len = start + w + 1U;
+    *out_off = (uint32_t)start;
+    *out_len = (uint16_t)(w > 65535U ? 65535U : w);
+    return true;
+}
+
+static bool utf16le_ends_with_dll_ci(const uint8_t *u16, size_t nchars) {
+    if (nchars <= 4U) return false;
+    uint16_t c0 = rd_le16(u16 + (nchars - 4U) * 2U);
+    uint16_t c1 = rd_le16(u16 + (nchars - 3U) * 2U);
+    uint16_t c2 = rd_le16(u16 + (nchars - 2U) * 2U);
+    uint16_t c3 = rd_le16(u16 + (nchars - 1U) * 2U);
+    return c0 == '.' && (c1 == 'd' || c1 == 'D') && (c2 == 'l' || c2 == 'L') && (c3 == 'l' || c3 == 'L');
+}
+
+typedef struct {
+    uint64_t rec_id;
+    uint64_t parent_id;
+    uint32_t name_off;
+    uint16_t name_len;
+} DllLink;
+
+typedef struct {
+    uint64_t key_hash;
+    uint32_t idx_plus_1; // 0 = empty, else index in all_dlls + 1
+} DllMapSlot;
+
+typedef struct {
+    DllMapSlot *slots;
+    size_t cap; // power of 2
+} DllByParentName;
+
+static uint64_t hash_parent_name_ci(uint64_t parent_id, const char *name) {
+    uint64_t h = 14695981039346656037ULL ^ (parent_id * 11400714819323198485ULL);
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        h ^= (uint64_t)(unsigned char)tolower(*p);
+        h *= 1099511628211ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
+}
+
+static bool dllmap_build(DllByParentName *m, const DllLink *dlls, size_t cnt, const StrArena *arena) {
+    memset(m, 0, sizeof(*m));
+    size_t cap = 1024U;
+    while (cap < cnt * 2U) cap *= 2U;
+    m->slots = (DllMapSlot *)calloc(cap, sizeof(DllMapSlot));
+    if (!m->slots) return false;
+    m->cap = cap;
+    size_t mask = cap - 1U;
+    for (size_t i = 0; i < cnt; i++) {
+        const char *name = arena->buf + dlls[i].name_off;
+        uint64_t h = hash_parent_name_ci(dlls[i].parent_id, name);
+        size_t idx = (size_t)h & mask;
+        while (m->slots[idx].idx_plus_1 != 0) {
+            const DllLink *ex = &dlls[m->slots[idx].idx_plus_1 - 1U];
+            if (ex->parent_id == dlls[i].parent_id &&
+                strcasecmp(arena->buf + ex->name_off, name) == 0) {
+                goto next_dll;
+            }
+            idx = (idx + 1U) & mask;
+        }
+        m->slots[idx].key_hash = h;
+        m->slots[idx].idx_plus_1 = (uint32_t)(i + 1U);
+    next_dll:;
+    }
+    return true;
+}
+
+static void dllmap_free(DllByParentName *m) {
+    free(m->slots);
+    memset(m, 0, sizeof(*m));
+}
+
+static const DllLink *dllmap_find(const DllByParentName *m,
+                                  const DllLink *dlls,
+                                  const StrArena *arena,
+                                  uint64_t parent_id,
+                                  const char *name) {
+    if (!m->slots || m->cap == 0 || parent_id == 0 || !name || !name[0]) return NULL;
+    uint64_t h = hash_parent_name_ci(parent_id, name);
+    size_t mask = m->cap - 1U;
+    size_t idx = (size_t)h & mask;
+    while (m->slots[idx].idx_plus_1 != 0) {
+        if (m->slots[idx].key_hash == h) {
+            const DllLink *cand = &dlls[m->slots[idx].idx_plus_1 - 1U];
+            if (cand->parent_id == parent_id &&
+                strcasecmp(arena->buf + cand->name_off, name) == 0) {
+                return cand;
+            }
+        }
+        idx = (idx + 1U) & mask;
+    }
+    return NULL;
+}
+
+typedef struct {
+    uint64_t dir_id;
+    uint8_t tier; // 0 = empty, 1 = High, 2 = Max
+} DirTierSlot;
+
+typedef struct {
+    DirTierSlot *slots;
+    size_t cap;
+    size_t count;
+} DirTierMap;
+
+static bool dirtier_init(DirTierMap *m, size_t init_cap) {
+    memset(m, 0, sizeof(*m));
+    m->slots = (DirTierSlot *)calloc(init_cap, sizeof(DirTierSlot));
+    if (!m->slots) return false;
+    m->cap = init_cap;
+    return true;
+}
+
+static void dirtier_free(DirTierMap *m) {
+    free(m->slots);
+    memset(m, 0, sizeof(*m));
+}
+
+static bool dirtier_put(DirTierMap *m, uint64_t dir_id, uint8_t tier) {
+    if (!m->slots || dir_id == 0 || tier == 0) return false;
+    if ((m->count + 1U) * 10U >= m->cap * 7U) {
+        size_t ncap = m->cap * 2U;
+        DirTierSlot *ns = (DirTierSlot *)calloc(ncap, sizeof(DirTierSlot));
+        if (!ns) return false;
+        size_t nmask = ncap - 1U;
+        for (size_t i = 0; i < m->cap; i++) {
+            if (m->slots[i].tier == 0) continue;
+            size_t idx = (size_t)((m->slots[i].dir_id * 11400714819323198485ULL) >> 32) & nmask;
+            while (ns[idx].tier != 0) idx = (idx + 1U) & nmask;
+            ns[idx] = m->slots[i];
+        }
+        free(m->slots);
+        m->slots = ns;
+        m->cap = ncap;
+    }
+    size_t mask = m->cap - 1U;
+    size_t idx = (size_t)((dir_id * 11400714819323198485ULL) >> 32) & mask;
+    while (m->slots[idx].tier != 0) {
+        if (m->slots[idx].dir_id == dir_id) {
+            if (tier > m->slots[idx].tier) m->slots[idx].tier = tier;
+            return true;
+        }
+        idx = (idx + 1U) & mask;
+    }
+    m->slots[idx].dir_id = dir_id;
+    m->slots[idx].tier = tier;
+    m->count++;
+    return true;
+}
+
+static uint8_t dirtier_get(const DirTierMap *m, uint64_t dir_id) {
+    if (!m->slots || dir_id == 0) return 0;
+    size_t mask = m->cap - 1U;
+    size_t idx = (size_t)((dir_id * 11400714819323198485ULL) >> 32) & mask;
+    while (m->slots[idx].tier != 0) {
+        if (m->slots[idx].dir_id == dir_id) return m->slots[idx].tier;
+        idx = (idx + 1U) & mask;
+    }
+    return 0;
+}
+
+// Small 16 KiB single-window cache over ntfs_file_read for fast PE header & import table parsing.
+typedef struct {
+    DiskReader *disk;
+    uint64_t part_off;
+    uint32_t cluster_bytes;
+    const NtfsFileData *fd;
+    uint64_t win_off;
+    size_t win_len;
+    uint8_t buf[16384];
+} PeBufferedReader;
+
+static void pe_buf_init(PeBufferedReader *r,
+                        DiskReader *disk,
+                        uint64_t part_off,
+                        uint32_t cluster_bytes,
+                        const NtfsFileData *fd) {
+    r->disk = disk;
+    r->part_off = part_off;
+    r->cluster_bytes = cluster_bytes;
+    r->fd = fd;
+    r->win_off = 0;
+    r->win_len = 0;
+}
+
+static bool pe_buf_read(PeBufferedReader *r, uint64_t off, void *dst, size_t len) {
+    if (len == 0) return true;
+    if (off >= r->fd->real_size || len > r->fd->real_size - off) return false;
+    if (r->win_len > 0 && off >= r->win_off && off + len <= r->win_off + r->win_len) {
+        memcpy(dst, r->buf + (off - r->win_off), len);
+        return true;
+    }
+    if (len <= sizeof(r->buf) / 2U) {
+        uint64_t woff = off & ~4095ULL;
+        uint64_t avail = r->fd->real_size - woff;
+        size_t wlen = (avail > sizeof(r->buf)) ? sizeof(r->buf) : (size_t)avail;
+        if (off + len > woff + wlen) {
+            woff = off;
+            avail = r->fd->real_size - woff;
+            wlen = (avail > sizeof(r->buf)) ? sizeof(r->buf) : (size_t)avail;
+        }
+        if (!ntfs_file_read(r->disk, r->part_off, r->cluster_bytes, r->fd, woff, r->buf, wlen)) {
+            r->win_len = 0;
+            return false;
+        }
+        r->win_off = woff;
+        r->win_len = wlen;
+        memcpy(dst, r->buf + (off - r->win_off), len);
+        return true;
+    }
+    return ntfs_file_read(r->disk, r->part_off, r->cluster_bytes, r->fd, off, dst, len);
+}
+
+typedef struct {
+    bool valid;
+    bool is_pe64;
+    bool is_dll_flag;
+    uint64_t file_size;
+} PeHeaderInfo;
+
+typedef struct {
+    char **names;
+    size_t count;
+    size_t cap;
+} PeImportList;
+
+static void pe_import_list_free(PeImportList *l) {
+    if (!l) return;
+    for (size_t i = 0; i < l->count; i++) free(l->names[i]);
+    free(l->names);
+    memset(l, 0, sizeof(*l));
+}
+
+static void pe_import_list_add(PeImportList *l, const char *raw_name) {
+    if (!l || !raw_name || !raw_name[0]) return;
+    // Strip any accidental path prefix
+    const char *base = raw_name;
+    for (const char *p = raw_name; *p; p++) {
+        if (*p == '\\' || *p == '/') base = p + 1;
+    }
+    size_t blen = strlen(base);
+    if (blen == 0 || blen > 240U) return;
+    for (size_t i = 0; i < blen; i++) {
+        unsigned char c = (unsigned char)base[i];
+        if (c < 0x20U || c > 0x7EU) return;
+    }
+    bool need_ext = (strchr(base, '.') == NULL);
+    char norm[256];
+    if (need_ext) {
+        snprintf(norm, sizeof(norm), "%s.dll", base);
+    } else {
+        snprintf(norm, sizeof(norm), "%s", base);
+    }
+    for (size_t i = 0; i < l->count; i++) {
+        if (strcasecmp(l->names[i], norm) == 0) return;
+    }
+    if (l->count >= 512U) return;
+    if (l->count == l->cap) {
+        size_t nc = l->cap ? l->cap * 2U : 32U;
+        char **nn = (char **)realloc(l->names, nc * sizeof(char *));
+        if (!nn) return;
+        l->names = nn;
+        l->cap = nc;
+    }
+    char *dup = strdup(norm);
+    if (!dup) return;
+    l->names[l->count++] = dup;
+}
+
+static uint64_t pe_rva_to_file_off(const uint8_t *sec_tbl,
+                                   uint16_t num_secs,
+                                   uint32_t sec_align,
+                                   uint32_t size_of_headers,
+                                   uint64_t file_size,
+                                   uint32_t rva,
+                                   uint64_t *out_avail) {
+    if (out_avail) *out_avail = 0;
+    if (sec_align < 4096U) {
+        if ((uint64_t)rva >= file_size) return UINT64_MAX;
+        if (out_avail) *out_avail = file_size - (uint64_t)rva;
+        return (uint64_t)rva;
+    }
+    for (uint16_t s = 0; s < num_secs; s++) {
+        const uint8_t *sh = sec_tbl + (size_t)s * 40U;
+        uint32_t virt_sz = rd_le32(sh + 8);
+        uint32_t virt_addr = rd_le32(sh + 12);
+        uint32_t raw_sz = rd_le32(sh + 16);
+        uint32_t raw_off = rd_le32(sh + 20);
+        uint64_t vspan = virt_sz ? (uint64_t)virt_sz : (uint64_t)raw_sz;
+        if ((uint64_t)raw_sz > vspan) vspan = (uint64_t)raw_sz;
+        if ((uint64_t)rva >= (uint64_t)virt_addr && (uint64_t)rva < (uint64_t)virt_addr + vspan) {
+            uint64_t delta = (uint64_t)rva - (uint64_t)virt_addr;
+            if (delta >= (uint64_t)raw_sz) return UINT64_MAX;
+            uint64_t foff = (uint64_t)raw_off + delta;
+            if (foff >= file_size) return UINT64_MAX;
+            uint64_t avail = (uint64_t)raw_sz - delta;
+            if (foff + avail > file_size) avail = file_size - foff;
+            if (out_avail) *out_avail = avail;
+            return foff;
+        }
+    }
+    if (rva < size_of_headers && (uint64_t)rva < file_size) {
+        uint64_t avail = (uint64_t)size_of_headers - (uint64_t)rva;
+        if ((uint64_t)rva + avail > file_size) avail = file_size - (uint64_t)rva;
+        if (out_avail) *out_avail = avail;
+        return (uint64_t)rva;
+    }
+    return UINT64_MAX;
+}
+
+static void pe_read_import_name_at_rva(PeBufferedReader *br,
+                                       const uint8_t *sec_tbl,
+                                       uint16_t num_secs,
+                                       uint32_t sec_align,
+                                       uint32_t size_of_headers,
+                                       uint32_t name_rva,
+                                       PeImportList *out_imports) {
+    uint64_t avail = 0;
+    uint64_t foff = pe_rva_to_file_off(sec_tbl, num_secs, sec_align, size_of_headers,
+                                       br->fd->real_size, name_rva, &avail);
+    if (foff == UINT64_MAX || avail == 0) return;
+    size_t to_read = (avail > 255U) ? 255U : (size_t)avail;
+    char name_buf[256];
+    if (!pe_buf_read(br, foff, name_buf, to_read)) return;
+    name_buf[to_read] = '\0';
+    pe_import_list_add(out_imports, name_buf);
+}
+
+static bool pe_parse_headers_and_imports(DiskReader *disk,
+                                         uint64_t part_off,
+                                         uint32_t cluster_bytes,
+                                         const NtfsFileData *fd,
+                                         PeHeaderInfo *out_info,
+                                         PeImportList *out_imports) {
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->file_size = fd->real_size;
+    if (fd->real_size < 128ULL) return false;
+
+    PeBufferedReader br;
+    pe_buf_init(&br, disk, part_off, cluster_bytes, fd);
+
+    uint8_t dos[64];
+    if (!pe_buf_read(&br, 0, dos, sizeof(dos))) return false;
+    if (dos[0] != 'M' || dos[1] != 'Z') return false;
+    uint32_t e_lfanew = rd_le32(dos + 60);
+    if (e_lfanew < 64U || (uint64_t)e_lfanew + 24ULL > fd->real_size || e_lfanew > (16U << 20)) return false;
+
+    uint8_t coff[24];
+    if (!pe_buf_read(&br, e_lfanew, coff, sizeof(coff))) return false;
+    if (memcmp(coff, "PE\0\0", 4) != 0) return false;
+    uint16_t machine = rd_le16(coff + 4);
+    if (machine != 0x014CU && machine != 0x8664U) return false;
+    uint16_t num_secs = rd_le16(coff + 6);
+    uint16_t opt_sz = rd_le16(coff + 20);
+    uint16_t coff_chars = rd_le16(coff + 22);
+    if (num_secs == 0 || num_secs > 128U || opt_sz < 68U || opt_sz > 4096U) return false;
+
+    uint64_t opt_off = (uint64_t)e_lfanew + 24ULL;
+    if (opt_off + opt_sz > fd->real_size) return false;
+
+    uint8_t opt_hdr[240];
+    memset(opt_hdr, 0, sizeof(opt_hdr));
+    size_t opt_read = (opt_sz < sizeof(opt_hdr)) ? (size_t)opt_sz : sizeof(opt_hdr);
+    if (!pe_buf_read(&br, opt_off, opt_hdr, opt_read)) return false;
+
+    uint16_t opt_magic = rd_le16(opt_hdr);
+    if (opt_magic != 0x010BU && opt_magic != 0x020BU) return false;
+
+    out_info->valid = true;
+    out_info->is_pe64 = (opt_magic == 0x020BU);
+    out_info->is_dll_flag = (coff_chars & 0x2000U) != 0;
+
+    if (!out_imports) return true;
+
+    uint32_t sec_align = rd_le32(opt_hdr + 32);
+    if (sec_align == 0) sec_align = 4096U;
+    uint32_t size_of_headers = rd_le32(opt_hdr + 60);
+    uint64_t image_base = out_info->is_pe64 ? rd_le64(opt_hdr + 24) : (uint64_t)rd_le32(opt_hdr + 28);
+
+    uint32_t dd_cnt_off = out_info->is_pe64 ? 108U : 92U;
+    uint32_t dd_base_off = out_info->is_pe64 ? 112U : 96U;
+    uint32_t num_dd = (opt_read >= dd_cnt_off + 4U) ? rd_le32(opt_hdr + dd_cnt_off) : 0U;
+    if (num_dd > 16U) num_dd = 16U;
+
+    uint32_t imp_rva = 0, imp_sz = 0;
+    uint32_t delay_rva = 0, delay_sz = 0;
+    if (num_dd > 1U && opt_read >= dd_base_off + 2U * 8U) {
+        imp_rva = rd_le32(opt_hdr + dd_base_off + 1U * 8U);
+        imp_sz  = rd_le32(opt_hdr + dd_base_off + 1U * 8U + 4U);
+    }
+    if (num_dd > 13U && opt_read >= dd_base_off + 14U * 8U) {
+        delay_rva = rd_le32(opt_hdr + dd_base_off + 13U * 8U);
+        delay_sz  = rd_le32(opt_hdr + dd_base_off + 13U * 8U + 4U);
+    }
+    if (imp_rva == 0 && delay_rva == 0) return true;
+
+    uint64_t sec_tbl_off = opt_off + opt_sz;
+    size_t sec_tbl_bytes = (size_t)num_secs * 40U;
+    if (sec_tbl_off + sec_tbl_bytes > fd->real_size) return true;
+    uint8_t sec_tbl[128 * 40];
+    if (!pe_buf_read(&br, sec_tbl_off, sec_tbl, sec_tbl_bytes)) return true;
+
+    // Parse PE Import Directory (data_dir[1], 20-byte IMAGE_IMPORT_DESCRIPTOR entries)
+    if (imp_rva != 0) {
+        uint64_t avail = 0;
+        uint64_t imp_foff = pe_rva_to_file_off(sec_tbl, num_secs, sec_align, size_of_headers,
+                                               fd->real_size, imp_rva, &avail);
+        if (imp_foff != UINT64_MAX && avail >= 20ULL) {
+            size_t max_descs = (size_t)(avail / 20ULL);
+            if (imp_sz >= 20U && (size_t)(imp_sz / 20U) < max_descs) {
+                max_descs = (size_t)(imp_sz / 20U);
+            }
+            if (max_descs > 512U) max_descs = 512U;
+            uint8_t dbuf[64 * 20];
+            size_t idx = 0;
+            bool done = false;
+            while (idx < max_descs && !done) {
+                size_t batch = max_descs - idx;
+                if (batch > 64U) batch = 64U;
+                if (!pe_buf_read(&br, imp_foff + (uint64_t)idx * 20ULL, dbuf, batch * 20U)) break;
+                for (size_t b = 0; b < batch; b++) {
+                    const uint8_t *d = dbuf + b * 20U;
+                    uint32_t oft = rd_le32(d + 0);
+                    uint32_t name_rva = rd_le32(d + 12);
+                    uint32_t ft = rd_le32(d + 16);
+                    if (oft == 0 && name_rva == 0 && ft == 0) {
+                        done = true;
+                        break;
+                    }
+                    if (name_rva != 0) {
+                        pe_read_import_name_at_rva(&br, sec_tbl, num_secs, sec_align,
+                                                   size_of_headers, name_rva, out_imports);
+                    }
+                }
+                idx += batch;
+            }
+        }
+    }
+
+    // Parse PE Delay-Load Import Directory (data_dir[13], 32-byte ImgDelayDescr entries)
+    if (delay_rva != 0) {
+        uint64_t avail = 0;
+        uint64_t delay_foff = pe_rva_to_file_off(sec_tbl, num_secs, sec_align, size_of_headers,
+                                                 fd->real_size, delay_rva, &avail);
+        if (delay_foff != UINT64_MAX && avail >= 32ULL) {
+            size_t max_descs = (size_t)(avail / 32ULL);
+            if (delay_sz >= 32U && (size_t)(delay_sz / 32U) < max_descs) {
+                max_descs = (size_t)(delay_sz / 32U);
+            }
+            if (max_descs > 512U) max_descs = 512U;
+            uint8_t dbuf[64 * 32];
+            size_t idx = 0;
+            bool done = false;
+            while (idx < max_descs && !done) {
+                size_t batch = max_descs - idx;
+                if (batch > 64U) batch = 64U;
+                if (!pe_buf_read(&br, delay_foff + (uint64_t)idx * 32ULL, dbuf, batch * 32U)) break;
+                for (size_t b = 0; b < batch; b++) {
+                    const uint8_t *d = dbuf + b * 32U;
+                    uint32_t gr_attrs = rd_le32(d + 0);
+                    uint32_t raw_name = rd_le32(d + 4);
+                    uint32_t rva_iat  = rd_le32(d + 12);
+                    if (raw_name == 0 && rva_iat == 0) {
+                        done = true;
+                        break;
+                    }
+                    if (raw_name == 0) continue;
+                    uint32_t name_rva = 0;
+                    if ((gr_attrs & 1U) != 0) {
+                        name_rva = raw_name;
+                    } else if ((uint64_t)raw_name >= image_base &&
+                               ((uint64_t)raw_name - image_base) <= (uint64_t)UINT32_MAX) {
+                        name_rva = (uint32_t)((uint64_t)raw_name - image_base);
+                    } else {
+                        continue;
+                    }
+                    pe_read_import_name_at_rva(&br, sec_tbl, num_secs, sec_align,
+                                               size_of_headers, name_rva, out_imports);
+                }
+                idx += batch;
+            }
+        }
+    }
+
+    return true;
+}
+
+typedef enum {
+    PE_ROLE_DIRECT_TARGET = 0,
+    PE_ROLE_APP_COMPANION = 1,
+    PE_ROLE_SYSTEM_IMPORT = 2,
+} PeDiscoveryRole;
+
+typedef struct {
+    uint32_t part_idx;
+    uint64_t part_off;
+    uint32_t cluster_bytes;
+    uint32_t mft_rec_size;
+    uint16_t bps;
+    char drive_letter;
+    NtfsRunList mft_runs;
+} NtfsPartitionCtx;
+
+static void ntfs_part_ctx_free(NtfsPartitionCtx *p) {
+    free(p->mft_runs.runs);
+    memset(p, 0, sizeof(*p));
+}
+
+typedef struct {
+    uint32_t part_idx;
+    uint64_t rec_id;
+    uint64_t parent_id;
+    char *name;
+    char *guest_path;
+    uint8_t tier;
+    PeDiscoveryRole role;
+    bool is_sys_dir;
+    bool is_dll;
+    bool is_pe64;
+    bool pe_parsed;
+    bool pe_valid;
+    uint64_t file_size;
+    int path_pref;
+} DiscoveredPE;
+
+static void discovered_pe_free(DiscoveredPE *p) {
+    free(p->name);
+    free(p->guest_path);
+    memset(p, 0, sizeof(*p));
+}
+
+typedef struct {
+    DiscoveredPE *items;
+    size_t count;
+    size_t cap;
+    uint32_t *ht_idx_plus_1; // open-addressing map rec_id -> index + 1
+    size_t ht_cap;
+} PartDiscoveredMap;
+
+static bool pdisc_init(PartDiscoveredMap *m, size_t init_ht_cap) {
+    memset(m, 0, sizeof(*m));
+    m->ht_idx_plus_1 = (uint32_t *)calloc(init_ht_cap, sizeof(uint32_t));
+    if (!m->ht_idx_plus_1) return false;
+    m->ht_cap = init_ht_cap;
+    return true;
+}
+
+static void pdisc_free(PartDiscoveredMap *m) {
+    for (size_t i = 0; i < m->count; i++) discovered_pe_free(&m->items[i]);
+    free(m->items);
+    free(m->ht_idx_plus_1);
+    memset(m, 0, sizeof(*m));
+}
+
+static bool pdisc_rehash(PartDiscoveredMap *m, size_t ncap) {
+    uint32_t *nht = (uint32_t *)calloc(ncap, sizeof(uint32_t));
+    if (!nht) return false;
+    size_t mask = ncap - 1U;
+    for (size_t i = 0; i < m->count; i++) {
+        size_t slot = (size_t)((m->items[i].rec_id * 11400714819323198485ULL) >> 32) & mask;
+        while (nht[slot] != 0) slot = (slot + 1U) & mask;
+        nht[slot] = (uint32_t)(i + 1U);
+    }
+    free(m->ht_idx_plus_1);
+    m->ht_idx_plus_1 = nht;
+    m->ht_cap = ncap;
+    return true;
+}
+
+static ssize_t pdisc_find(const PartDiscoveredMap *m, uint64_t rec_id) {
+    if (!m->ht_idx_plus_1 || m->ht_cap == 0) return -1;
+    size_t mask = m->ht_cap - 1U;
+    size_t slot = (size_t)((rec_id * 11400714819323198485ULL) >> 32) & mask;
+    while (m->ht_idx_plus_1[slot] != 0) {
+        size_t idx = (size_t)(m->ht_idx_plus_1[slot] - 1U);
+        if (m->items[idx].rec_id == rec_id) return (ssize_t)idx;
+        slot = (slot + 1U) & mask;
+    }
+    return -1;
+}
+
+static ssize_t pdisc_upsert(PartDiscoveredMap *m,
+                            uint32_t part_idx,
+                            uint64_t rec_id,
+                            uint64_t parent_id,
+                            const char *name,
+                            const char *guest_path,
+                            uint8_t tier,
+                            PeDiscoveryRole role,
+                            bool is_sys_dir,
+                            bool is_dll,
+                            int path_pref) {
+    if (tier < 1U) return -1;
+    if (tier > 2U) tier = 2U;
+    ssize_t existing = pdisc_find(m, rec_id);
+    if (existing >= 0) {
+        DiscoveredPE *e = &m->items[existing];
+        if (tier > e->tier) e->tier = tier;
+        if (role < e->role) e->role = role;
+        if (is_dll && role == PE_ROLE_DIRECT_TARGET && e->role == PE_ROLE_DIRECT_TARGET) {
+            e->is_dll = e->is_dll && is_dll;
+        }
+        if (path_pref > e->path_pref) {
+            char *nn = strdup(name);
+            char *ng = strdup(guest_path);
+            if (nn && ng) {
+                free(e->name);
+                free(e->guest_path);
+                e->name = nn;
+                e->guest_path = ng;
+                e->parent_id = parent_id;
+                e->is_sys_dir = is_sys_dir;
+                e->path_pref = path_pref;
+            } else {
+                free(nn);
+                free(ng);
+            }
+        }
+        return existing;
+    }
+    if ((m->count + 1U) * 10U >= m->ht_cap * 7U) {
+        if (!pdisc_rehash(m, m->ht_cap * 2U)) return -1;
+    }
+    if (m->count == m->cap) {
+        size_t ncap = m->cap ? m->cap * 2U : 64U;
+        DiscoveredPE *ni = (DiscoveredPE *)realloc(m->items, ncap * sizeof(DiscoveredPE));
+        if (!ni) return -1;
+        m->items = ni;
+        m->cap = ncap;
+    }
+    char *dup_name = strdup(name);
+    char *dup_path = strdup(guest_path);
+    if (!dup_name || !dup_path) {
+        free(dup_name);
+        free(dup_path);
+        return -1;
+    }
+    size_t idx = m->count++;
+    m->items[idx] = (DiscoveredPE){
+        .part_idx = part_idx,
+        .rec_id = rec_id,
+        .parent_id = parent_id,
+        .name = dup_name,
+        .guest_path = dup_path,
+        .tier = tier,
+        .role = role,
+        .is_sys_dir = is_sys_dir,
+        .is_dll = is_dll,
+        .is_pe64 = false,
+        .pe_parsed = false,
+        .pe_valid = false,
+        .file_size = 0,
+        .path_pref = path_pref,
+    };
+    size_t mask = m->ht_cap - 1U;
+    size_t slot = (size_t)((rec_id * 11400714819323198485ULL) >> 32) & mask;
+    while (m->ht_idx_plus_1[slot] != 0) slot = (slot + 1U) & mask;
+    m->ht_idx_plus_1[slot] = (uint32_t)(idx + 1U);
+    return (ssize_t)idx;
+}
+
+static char *build_guest_full_path(const char *dir_path, const char *name) {
+    size_t dl = strlen(dir_path);
+    size_t nl = strlen(name);
+    bool trailing = (dl > 0 && dir_path[dl - 1U] == '\\');
+    size_t sz = dl + (trailing ? 0U : 1U) + nl + 1U;
+    char *full = (char *)malloc(sz);
+    if (!full) return NULL;
+    snprintf(full, sz, "%s%s%s", dir_path, trailing ? "" : "\\", name);
+    return full;
+}
+
+static int compute_path_pref(const char *dir_path, bool is_sys_dir) {
+    if (!is_sys_dir) return 3;
+    const char *rel = (dir_path && strlen(dir_path) >= 2U) ? (dir_path + 2U) : "";
+    if (path_is_under_ci(rel, "\\Windows\\WinSxS") ||
+        path_is_under_ci(rel, "\\$Recycle.Bin") ||
+        path_is_under_ci(rel, "\\RECYCLER")) {
+        return 1;
+    }
+    return 2;
+}
+
+typedef struct {
+    uint64_t rec_id;
+    uint64_t parent_id;
+    uint32_t name_off;
+    uint16_t name_len;
+    uint8_t base_tier;
+    bool is_dll;
+} DirectCand;
+
+typedef struct {
+    uint64_t parent_id;
+    const uint8_t *u16;
+    size_t len;
+    int score;
+} MftFnLink;
+
+static void resolve_and_add_sys_dll(DiskReader *disk,
+                                    const NtfsPartitionCtx *pctx,
+                                    const DirMap *dirs,
+                                    const DllByParentName *dll_map,
+                                    const DllLink *all_dlls,
+                                    const StrArena *arena,
+                                    uint64_t system32_dir_id,
+                                    uint64_t syswow64_dir_id,
+                                    const char *dll_name,
+                                    bool want_pe64,
+                                    uint8_t tier,
+                                    PartDiscoveredMap *disc) {
+    const DllLink *hit = NULL;
+    bool via_wow64_fallback = false;
+    if (want_pe64) {
+        if (system32_dir_id != 0) {
+            hit = dllmap_find(dll_map, all_dlls, arena, system32_dir_id, dll_name);
+        }
+    } else {
+        if (syswow64_dir_id != 0) {
+            hit = dllmap_find(dll_map, all_dlls, arena, syswow64_dir_id, dll_name);
+        }
+        if (!hit && system32_dir_id != 0) {
+            hit = dllmap_find(dll_map, all_dlls, arena, system32_dir_id, dll_name);
+            via_wow64_fallback = (syswow64_dir_id != 0);
+        }
+    }
+    if (!hit) return;
+
+    // If this PE32 fell back from SysWOW64 to System32 on a 64-bit Windows volume,
+    // verify the candidate in System32 is genuinely PE32 before attaching it.
+    PeHeaderInfo probed;
+    bool have_probe = false;
+    if (via_wow64_fallback) {
+        ssize_t ex = pdisc_find(disc, hit->rec_id);
+        if (ex >= 0 && disc->items[ex].pe_parsed) {
+            if (!disc->items[ex].pe_valid || disc->items[ex].is_pe64) return;
+        } else {
+            NtfsFileData fd;
+            if (!ntfs_extract_file_data(disk, pctx->part_off, pctx->cluster_bytes, &pctx->mft_runs,
+                                        pctx->mft_rec_size, pctx->bps, hit->rec_id, &fd)) {
+                return;
+            }
+            bool ok = pe_parse_headers_and_imports(disk, pctx->part_off, pctx->cluster_bytes, &fd, &probed, NULL);
+            ntfs_file_data_free(&fd);
+            if (!ok || !probed.valid || probed.is_pe64) return;
+            have_probe = true;
+        }
+    }
+
+    const char *hit_name = arena->buf + hit->name_off;
+    bool is_sys = false;
+    char *dir_path = reconstruct_dir_path(dirs, hit->parent_id, pctx->drive_letter, &is_sys);
+    if (!dir_path) return;
+    char *full_path = build_guest_full_path(dir_path, hit_name);
+    int pref = compute_path_pref(dir_path, true);
+    free(dir_path);
+    if (!full_path) return;
+
+    ssize_t idx = pdisc_upsert(disc, pctx->part_idx, hit->rec_id, hit->parent_id,
+                               hit_name, full_path, tier, PE_ROLE_SYSTEM_IMPORT,
+                               true, true, pref);
+    free(full_path);
+    if (idx >= 0 && have_probe && !disc->items[idx].pe_parsed) {
+        disc->items[idx].pe_parsed = true;
+        disc->items[idx].pe_valid = probed.valid;
+        disc->items[idx].is_pe64 = probed.is_pe64;
+        disc->items[idx].is_dll = disc->items[idx].is_dll || probed.is_dll_flag;
+        disc->items[idx].file_size = probed.file_size;
+    }
+}
+
+static bool scan_partition_priority_closure(DiskReader *disk,
+                                            uint64_t part_off,
+                                            char drive_letter,
+                                            uint32_t part_idx,
+                                            const PrioTargetSpec *targets,
+                                            size_t target_cnt,
+                                            NtfsPartitionCtx *out_pctx,
+                                            DiscoveredPE **global_pes,
+                                            size_t *global_cnt,
+                                            size_t *global_cap) {
+    memset(out_pctx, 0, sizeof(*out_pctx));
     uint8_t boot[512];
     if (!disk_read(disk, part_off, boot, sizeof(boot))) return false;
     if (memcmp(boot + 3, "NTFS    ", 8) != 0) return false;
 
     uint16_t bps = rd_le16(boot + 11);
     uint8_t spc = boot[13];
-    if (bps < 512 || bps > 4096 || (bps & (bps - 1)) != 0 || spc == 0) return false;
+    if (bps < 512U || bps > 4096U || (bps & (bps - 1U)) != 0 || spc == 0) return false;
     uint32_t cluster_bytes = (uint32_t)bps * (uint32_t)spc;
     uint64_t mft_lcn = rd_le64(boot + 48);
     int8_t mft_rec_raw = (int8_t)boot[64];
-    uint32_t mft_rec_size = (mft_rec_raw < 0) ? (1U << (unsigned)(-mft_rec_raw)) : ((uint32_t)mft_rec_raw * cluster_bytes);
-    if (mft_rec_size < 512 || mft_rec_size > 4096) return false;
+    uint32_t mft_rec_size = (mft_rec_raw < 0)
+                                ? (1U << (unsigned)(-mft_rec_raw))
+                                : ((uint32_t)mft_rec_raw * cluster_bytes);
+    if (mft_rec_size < 512U || mft_rec_size > 4096U) return false;
 
     uint8_t mft0[4096];
     if (!disk_read(disk, part_off + mft_lcn * cluster_bytes, mft0, mft_rec_size)) return false;
@@ -1605,14 +2459,14 @@ static bool extract_priority_from_ntfs_partition(DiskReader *disk,
     uint64_t mft_data_bytes = 0;
 
     uint16_t attr_off = rd_le16(mft0 + 20);
-    while (attr_off + 16 <= mft_rec_size) {
+    while (attr_off + 16U <= mft_rec_size) {
         uint32_t atype = rd_le32(mft0 + attr_off);
         if (atype == 0xFFFFFFFFU) break;
         uint32_t alen = rd_le32(mft0 + attr_off + 4);
-        if (alen < 16 || attr_off + alen > mft_rec_size) break;
+        if (alen < 16U || attr_off + alen > mft_rec_size) break;
         uint8_t non_res = mft0[attr_off + 8];
         uint8_t name_len = mft0[attr_off + 9];
-        if (atype == 0x80 && name_len == 0 && non_res == 1 && alen >= 64) {
+        if (atype == 0x80U && name_len == 0 && non_res == 1U && alen >= 64U) {
             uint16_t run_off = rd_le16(mft0 + attr_off + 32);
             mft_data_bytes = rd_le64(mft0 + attr_off + 48);
             if (run_off < alen) {
@@ -1627,25 +2481,43 @@ static bool extract_priority_from_ntfs_partition(DiskReader *disk,
         return false;
     }
 
+    out_pctx->part_idx = part_idx;
+    out_pctx->part_off = part_off;
+    out_pctx->cluster_bytes = cluster_bytes;
+    out_pctx->mft_rec_size = mft_rec_size;
+    out_pctx->bps = bps;
+    out_pctx->drive_letter = drive_letter;
+    out_pctx->mft_runs = mft_runs;
+
     uint64_t total_records = mft_data_bytes / mft_rec_size;
     if (total_records == 0) total_records = (mft_runs.total_clusters * cluster_bytes) / mft_rec_size;
     if (total_records > 1000000ULL) total_records = 1000000ULL;
 
     DirMap dirs;
-    memset(&dirs, 0, sizeof(dirs));
-    if (need_dir_map) dirmap_init(&dirs, 16384);
+    dirmap_init(&dirs, 16384U);
 
-    PrioMftCandidate *cands = NULL;
-    size_t cand_cnt = 0, cand_cap = 0;
+    StrArena arena;
+    if (!arena_init(&arena, 256U * 1024U)) {
+        dirmap_free(&dirs);
+        return true;
+    }
+
+    DirectCand *direct_cands = NULL;
+    size_t direct_cnt = 0, direct_cap = 0;
+
+    DllLink *all_dlls = NULL;
+    size_t dll_cnt = 0, dll_cap = 0;
 
     const size_t chunk_bytes = 256U * 1024U;
     uint8_t *io_buf = (uint8_t *)malloc(chunk_bytes);
     if (!io_buf) {
-        if (need_dir_map) dirmap_free(&dirs);
-        free(mft_runs.runs);
-        return false;
+        arena_free(&arena);
+        dirmap_free(&dirs);
+        return true;
     }
 
+    // Single sequential MFT pass: collect directory tree, direct target matches, and all .dll links.
+    // Preserves ALL unique parent hardlinks per MFT record (crucial for WinSxS + System32/SysWOW64!).
     uint64_t rec_id = 0;
     for (size_t ri = 0; ri < mft_runs.count && rec_id < total_records; ri++) {
         uint64_t run_bytes = mft_runs.runs[ri].len_clusters * cluster_bytes;
@@ -1667,39 +2539,88 @@ static bool extract_priority_from_ntfs_partition(DiskReader *disk,
                 uint8_t *rec = io_buf + k * mft_rec_size;
                 if (memcmp(rec, "FILE", 4) != 0) continue;
                 uint16_t flags = rd_le16(rec + 22);
-                if (!(flags & 0x0001)) continue;
+                if (!(flags & 0x0001U)) continue;
                 uint64_t base_ref = rd_le64(rec + 32) & 0x0000FFFFFFFFFFFFULL;
-                if (base_ref != 0) continue;
-                bool is_dir = (flags & 0x0002) != 0;
-                if (is_dir && !need_dir_map) continue;
+                bool is_dir = (flags & 0x0002U) != 0;
+                if (base_ref != 0 && is_dir) continue;
                 if (!ntfs_apply_fixup(rec, mft_rec_size, bps)) continue;
 
-                uint64_t best_parent = 0;
-                const uint8_t *best_name_u16 = NULL;
-                size_t best_name_len = 0;
-                int best_ns_score = -1;
+                uint64_t owner_id = (base_ref != 0) ? base_ref : rec_id;
 
+                if (is_dir) {
+                    uint64_t best_parent = 0;
+                    const uint8_t *best_u16 = NULL;
+                    size_t best_len = 0;
+                    int best_score = -1;
+                    uint16_t ao = rd_le16(rec + 20);
+                    while (ao + 16U <= mft_rec_size) {
+                        uint32_t at = rd_le32(rec + ao);
+                        if (at == 0xFFFFFFFFU) break;
+                        uint32_t al = rd_le32(rec + ao + 4);
+                        if (al < 16U || ao + al > mft_rec_size) break;
+                        if (at == 0x30U && rec[ao + 8] == 0 && al >= 24U) {
+                            uint32_t vlen = rd_le32(rec + ao + 16);
+                            uint16_t voff = rd_le16(rec + ao + 20);
+                            if (voff + vlen <= al && vlen >= 66U) {
+                                const uint8_t *fn = rec + ao + voff;
+                                uint8_t nlen = fn[64];
+                                uint8_t ns = fn[65];
+                                if (66U + (uint32_t)nlen * 2U <= vlen && nlen > 0) {
+                                    int score = (ns == 3) ? 4 : (ns == 1 ? 3 : (ns == 0 ? 2 : 1));
+                                    if (score > best_score) {
+                                        best_score = score;
+                                        best_parent = rd_le64(fn) & 0x0000FFFFFFFFFFFFULL;
+                                        best_u16 = fn + 66;
+                                        best_len = nlen;
+                                    }
+                                }
+                            }
+                        }
+                        ao += (uint16_t)al;
+                    }
+                    if (best_u16 && best_len > 0) {
+                        char *dname = utf16le_to_utf8(best_u16, best_len);
+                        if (dname) dirmap_put(&dirs, rec_id, best_parent, dname);
+                    }
+                    continue;
+                }
+
+                // File record (or file extension record): keep best $FILE_NAME per unique parent_id
+                MftFnLink links[32];
+                size_t link_cnt = 0;
                 uint16_t ao = rd_le16(rec + 20);
-                while (ao + 16 <= mft_rec_size) {
+                while (ao + 16U <= mft_rec_size) {
                     uint32_t at = rd_le32(rec + ao);
                     if (at == 0xFFFFFFFFU) break;
                     uint32_t al = rd_le32(rec + ao + 4);
-                    if (al < 16 || ao + al > mft_rec_size) break;
-                    uint8_t nr = rec[ao + 8];
-                    if (at == 0x30 && nr == 0 && al >= 24) {
+                    if (al < 16U || ao + al > mft_rec_size) break;
+                    if (at == 0x30U && rec[ao + 8] == 0 && al >= 24U) {
                         uint32_t vlen = rd_le32(rec + ao + 16);
                         uint16_t voff = rd_le16(rec + ao + 20);
-                        if (voff + vlen <= al && vlen >= 66) {
+                        if (voff + vlen <= al && vlen >= 66U) {
                             const uint8_t *fn = rec + ao + voff;
                             uint8_t nlen = fn[64];
                             uint8_t ns = fn[65];
                             if (66U + (uint32_t)nlen * 2U <= vlen && nlen > 0) {
+                                uint64_t pid = rd_le64(fn) & 0x0000FFFFFFFFFFFFULL;
                                 int score = (ns == 3) ? 4 : (ns == 1 ? 3 : (ns == 0 ? 2 : 1));
-                                if (score > best_ns_score) {
-                                    best_ns_score = score;
-                                    best_parent = rd_le64(fn) & 0x0000FFFFFFFFFFFFULL;
-                                    best_name_u16 = fn + 66;
-                                    best_name_len = nlen;
+                                ssize_t found = -1;
+                                for (size_t j = 0; j < link_cnt; j++) {
+                                    if (links[j].parent_id == pid) { found = (ssize_t)j; break; }
+                                }
+                                if (found >= 0) {
+                                    if (score > links[found].score) {
+                                        links[found].u16 = fn + 66;
+                                        links[found].len = nlen;
+                                        links[found].score = score;
+                                    }
+                                } else if (link_cnt < 32U) {
+                                    links[link_cnt++] = (MftFnLink){
+                                        .parent_id = pid,
+                                        .u16 = fn + 66,
+                                        .len = nlen,
+                                        .score = score,
+                                    };
                                 }
                             }
                         }
@@ -1707,98 +2628,568 @@ static bool extract_priority_from_ntfs_partition(DiskReader *disk,
                     ao += (uint16_t)al;
                 }
 
-                if (!best_name_u16 || best_name_len == 0) continue;
-                if (is_dir) {
-                    char *dname = utf16le_to_utf8(best_name_u16, best_name_len);
-                    if (dname) dirmap_put(&dirs, rec_id, best_parent, dname);
-                    continue;
-                }
+                for (size_t li = 0; li < link_cnt; li++) {
+                    const uint8_t *nu16 = links[li].u16;
+                    size_t nlen = links[li].len;
+                    uint64_t pid = links[li].parent_id;
 
-                // Fast inline basename check against target specs
-                bool any_base_match = false;
-                uint8_t max_base_tier = 0;
-                char *utf8_name = NULL;
-                for (size_t t = 0; t < target_cnt; t++) {
-                    bool hit = false;
-                    if (targets[t].basename_ascii) {
-                        hit = utf16le_equals_ascii_ci(best_name_u16, best_name_len,
-                                                      targets[t].basename, targets[t].basename_len);
-                    } else {
-                        if (!utf8_name) utf8_name = utf16le_to_utf8(best_name_u16, best_name_len);
-                        if (utf8_name && strcasecmp(utf8_name, targets[t].basename) == 0) hit = true;
+                    bool is_dll_suffix = utf16le_ends_with_dll_ci(nu16, nlen);
+                    bool any_base_match = false;
+                    uint8_t max_base_tier = 0;
+                    bool have_arena_name = false;
+                    uint32_t name_off = 0;
+                    uint16_t name_len = 0;
+
+                    for (size_t t = 0; t < target_cnt; t++) {
+                        bool hit = false;
+                        if (targets[t].basename_ascii) {
+                            hit = utf16le_equals_ascii_ci(nu16, nlen,
+                                                          targets[t].basename, targets[t].basename_len);
+                        } else {
+                            if (!have_arena_name) {
+                                have_arena_name = arena_append_utf16le(&arena, nu16, nlen, &name_off, &name_len);
+                            }
+                            if (have_arena_name &&
+                                strcasecmp(arena.buf + name_off, targets[t].basename) == 0) {
+                                hit = true;
+                            }
+                        }
+                        if (hit) {
+                            any_base_match = true;
+                            if (!targets[t].has_sep && targets[t].tier > max_base_tier) {
+                                max_base_tier = targets[t].tier;
+                            }
+                        }
                     }
-                    if (hit) {
-                        any_base_match = true;
-                        if (!targets[t].has_sep && targets[t].tier > max_base_tier) {
-                            max_base_tier = targets[t].tier;
+
+                    if (!any_base_match && !is_dll_suffix) continue;
+
+                    if (!have_arena_name) {
+                        if (!arena_append_utf16le(&arena, nu16, nlen, &name_off, &name_len)) continue;
+                    }
+
+                    if (any_base_match) {
+                        if (direct_cnt == direct_cap) {
+                            size_t nc = direct_cap ? direct_cap * 2U : 32U;
+                            DirectCand *arr = (DirectCand *)realloc(direct_cands, nc * sizeof(DirectCand));
+                            if (arr) { direct_cands = arr; direct_cap = nc; }
+                        }
+                        if (direct_cnt < direct_cap) {
+                            direct_cands[direct_cnt++] = (DirectCand){
+                                .rec_id = owner_id,
+                                .parent_id = pid,
+                                .name_off = name_off,
+                                .name_len = name_len,
+                                .base_tier = max_base_tier,
+                                .is_dll = is_dll_suffix,
+                            };
+                        }
+                    }
+
+                    if (is_dll_suffix) {
+                        if (dll_cnt == dll_cap) {
+                            size_t nc = dll_cap ? dll_cap * 2U : 2048U;
+                            DllLink *arr = (DllLink *)realloc(all_dlls, nc * sizeof(DllLink));
+                            if (arr) { all_dlls = arr; dll_cap = nc; }
+                        }
+                        if (dll_cnt < dll_cap) {
+                            all_dlls[dll_cnt++] = (DllLink){
+                                .rec_id = owner_id,
+                                .parent_id = pid,
+                                .name_off = name_off,
+                                .name_len = name_len,
+                            };
                         }
                     }
                 }
-                if (!any_base_match) {
-                    free(utf8_name);
-                    continue;
-                }
-                if (need_dir_map && !utf8_name) {
-                    utf8_name = utf16le_to_utf8(best_name_u16, best_name_len);
-                }
-                if (cand_cnt == cand_cap) {
-                    size_t nc = cand_cap ? cand_cap * 2 : 32;
-                    PrioMftCandidate *arr = (PrioMftCandidate *)realloc(cands, nc * sizeof(PrioMftCandidate));
-                    if (!arr) { free(utf8_name); continue; }
-                    cands = arr;
-                    cand_cap = nc;
-                }
-                cands[cand_cnt++] = (PrioMftCandidate){
-                    .rec_id = rec_id,
-                    .parent_id = best_parent,
-                    .name = utf8_name,
-                    .tier = max_base_tier,
-                };
             }
             run_off += to_read;
         }
     }
 
-    // Extract PE executable pages for matched candidates
-    for (size_t i = 0; i < cand_cnt; i++) {
-        uint8_t tier = cands[i].tier;
-        if (need_dir_map && cands[i].name) {
-            char *dir_path = reconstruct_dir_path(&dirs, cands[i].parent_id, drive_letter, NULL);
-            if (dir_path) {
-                size_t dl = strlen(dir_path);
-                size_t nl = strlen(cands[i].name);
-                char *full = (char *)malloc(dl + 1 + nl + 1);
-                if (full) {
-                    bool trailing = (dl > 0 && dir_path[dl - 1] == '\\');
-                    snprintf(full, dl + 1 + nl + 1, "%s%s%s", dir_path, trailing ? "" : "\\", cands[i].name);
-                    for (size_t t = 0; t < target_cnt; t++) {
-                        if (!targets[t].has_sep) continue;
-                        if (path_matches_suffix_ci(full, targets[t].pattern, targets[t].pattern_len)) {
-                            if (targets[t].tier > tier) tier = targets[t].tier;
-                        }
-                    }
-                    free(full);
-                }
-                free(dir_path);
-            }
-        }
-        if (tier >= 1 && out_set->count < VIM_PRIO_MAX_TOTAL_PAGES) {
-            NtfsFileData fd;
-            if (ntfs_extract_file_data(disk, part_off, cluster_bytes, &mft_runs, mft_rec_size, bps, cands[i].rec_id, &fd)) {
-                if (pe_hash_executable_pages(disk, part_off, cluster_bytes, &fd, tier, out_set, scratch_256k)) {
-                    (*out_matched_exes)++;
-                }
-                ntfs_file_data_free(&fd);
-            }
-        }
-        free(cands[i].name);
+    free(io_buf);
+
+    if (direct_cnt == 0) {
+        free(direct_cands);
+        free(all_dlls);
+        arena_free(&arena);
+        dirmap_free(&dirs);
+        return true;
     }
 
-    free(cands);
-    free(io_buf);
-    if (need_dir_map) dirmap_free(&dirs);
-    free(mft_runs.runs);
+    // Locate \Windows, \Windows\System32, and \Windows\SysWOW64 on this NTFS partition.
+    uint64_t windows_dir_id = 0;
+    uint64_t system32_dir_id = 0;
+    uint64_t syswow64_dir_id = 0;
+    for (size_t i = 0; i < dirs.cap; i++) {
+        if (!dirs.slots[i].name) continue;
+        if (dirs.slots[i].parent_id == 5ULL) {
+            if (strcasecmp(dirs.slots[i].name, "Windows") == 0) {
+                windows_dir_id = dirs.slots[i].mft_id;
+                break;
+            }
+        }
+    }
+    if (windows_dir_id == 0) {
+        for (size_t i = 0; i < dirs.cap; i++) {
+            if (!dirs.slots[i].name) continue;
+            if (dirs.slots[i].parent_id == 5ULL && strcasecmp(dirs.slots[i].name, "WINNT") == 0) {
+                windows_dir_id = dirs.slots[i].mft_id;
+                break;
+            }
+        }
+    }
+    if (windows_dir_id != 0) {
+        for (size_t i = 0; i < dirs.cap; i++) {
+            if (!dirs.slots[i].name) continue;
+            if (dirs.slots[i].parent_id == windows_dir_id) {
+                if (strcasecmp(dirs.slots[i].name, "System32") == 0) {
+                    system32_dir_id = dirs.slots[i].mft_id;
+                } else if (strcasecmp(dirs.slots[i].name, "SysWOW64") == 0) {
+                    syswow64_dir_id = dirs.slots[i].mft_id;
+                }
+            }
+        }
+    }
+
+    PartDiscoveredMap disc;
+    if (!pdisc_init(&disc, 256U)) {
+        free(direct_cands);
+        free(all_dlls);
+        arena_free(&arena);
+        dirmap_free(&dirs);
+        return true;
+    }
+
+    // Closure Phase A: evaluate direct targets (including path-suffix rules) & deduplicate by rec_id.
+    for (size_t i = 0; i < direct_cnt; i++) {
+        const char *name = arena.buf + direct_cands[i].name_off;
+        bool is_sys = false;
+        char *dir_path = reconstruct_dir_path(&dirs, direct_cands[i].parent_id, drive_letter, &is_sys);
+        if (!dir_path) continue;
+        char *full_path = build_guest_full_path(dir_path, name);
+        if (!full_path) {
+            free(dir_path);
+            continue;
+        }
+        uint8_t tier = direct_cands[i].base_tier;
+        for (size_t t = 0; t < target_cnt; t++) {
+            if (!targets[t].has_sep) continue;
+            if (path_matches_suffix_ci(full_path, targets[t].pattern, targets[t].pattern_len)) {
+                if (targets[t].tier > tier) tier = targets[t].tier;
+            }
+        }
+        if (tier >= 1U) {
+            int pref = compute_path_pref(dir_path, is_sys);
+            pdisc_upsert(&disc, part_idx, direct_cands[i].rec_id, direct_cands[i].parent_id,
+                         name, full_path, tier, PE_ROLE_DIRECT_TARGET,
+                         is_sys, direct_cands[i].is_dll, pref);
+        }
+        free(full_path);
+        free(dir_path);
+    }
+
+    free(direct_cands);
+    direct_cands = NULL;
+
+    if (disc.count == 0) {
+        pdisc_free(&disc);
+        free(all_dlls);
+        arena_free(&arena);
+        dirmap_free(&dirs);
+        return true;
+    }
+
+    // Closure Phase B: for every matched non-system .exe, collect ALL .dll files in its
+    // same NTFS parent directory AND 1-level non-system child directories.
+    DirTierMap exe_parent_dirs;
+    DirTierMap companion_dirs;
+    if (dirtier_init(&exe_parent_dirs, 64U) && dirtier_init(&companion_dirs, 128U)) {
+        for (size_t i = 0; i < disc.count; i++) {
+            const DiscoveredPE *pe = &disc.items[i];
+            if (pe->role != PE_ROLE_DIRECT_TARGET || pe->is_sys_dir || pe->is_dll) continue;
+            if (pe->parent_id == 0) continue;
+            dirtier_put(&companion_dirs, pe->parent_id, pe->tier);
+            if (pe->parent_id != 5ULL) {
+                dirtier_put(&exe_parent_dirs, pe->parent_id, pe->tier);
+            }
+        }
+        if (exe_parent_dirs.count > 0) {
+            for (size_t i = 0; i < dirs.cap; i++) {
+                if (!dirs.slots[i].name) continue;
+                uint64_t cpid = dirs.slots[i].parent_id;
+                if (cpid == 0 || dirs.slots[i].mft_id == cpid) continue;
+                uint8_t ptier = dirtier_get(&exe_parent_dirs, cpid);
+                if (ptier == 0) continue;
+                if (dirs.slots[i].name[0] == '$') continue;
+                bool child_sys = false;
+                char *cpath = reconstruct_dir_path(&dirs, dirs.slots[i].mft_id, drive_letter, &child_sys);
+                free(cpath);
+                if (!child_sys) {
+                    dirtier_put(&companion_dirs, dirs.slots[i].mft_id, ptier);
+                }
+            }
+        }
+        if (companion_dirs.count > 0) {
+            for (size_t i = 0; i < dll_cnt; i++) {
+                uint8_t ctier = dirtier_get(&companion_dirs, all_dlls[i].parent_id);
+                if (ctier == 0) continue;
+                const char *dname = arena.buf + all_dlls[i].name_off;
+                bool dsys = false;
+                char *dpath = reconstruct_dir_path(&dirs, all_dlls[i].parent_id, drive_letter, &dsys);
+                if (!dpath) continue;
+                if (!dsys) {
+                    char *full = build_guest_full_path(dpath, dname);
+                    if (full) {
+                        pdisc_upsert(&disc, part_idx, all_dlls[i].rec_id, all_dlls[i].parent_id,
+                                     dname, full, ctier, PE_ROLE_APP_COMPANION,
+                                     false, true, 3);
+                        free(full);
+                    }
+                }
+                free(dpath);
+            }
+        }
+    }
+    dirtier_free(&exe_parent_dirs);
+    dirtier_free(&companion_dirs);
+
+    // Build O(1) (parent_id, dll_name_ci) lookup index over all .dll links on this partition.
+    DllByParentName dll_map;
+    bool has_dll_map = dllmap_build(&dll_map, all_dlls, dll_cnt, &arena);
+
+    // Closure Phase C: 1-hop PE32/PE32+ Import (data_dir[1]) + Delay-Load Import (data_dir[13])
+    // resolution for every matched target AND every discovered non-system companion DLL.
+    size_t seed_cnt = disc.count;
+    uint64_t *child_ids = NULL;
+    size_t child_cap = 0;
+
+    for (size_t i = 0; i < seed_cnt; i++) {
+        NtfsFileData fd;
+        if (!ntfs_extract_file_data(disk, part_off, cluster_bytes, &mft_runs,
+                                    mft_rec_size, bps, disc.items[i].rec_id, &fd)) {
+            disc.items[i].pe_parsed = true;
+            disc.items[i].pe_valid = false;
+            continue;
+        }
+
+        PeHeaderInfo hinfo;
+        PeImportList imports;
+        memset(&imports, 0, sizeof(imports));
+        bool parsed_ok = pe_parse_headers_and_imports(disk, part_off, cluster_bytes, &fd,
+                                                      &hinfo, has_dll_map ? &imports : NULL);
+        ntfs_file_data_free(&fd);
+
+        disc.items[i].pe_parsed = true;
+        disc.items[i].pe_valid = parsed_ok && hinfo.valid;
+        disc.items[i].is_pe64 = hinfo.is_pe64;
+        disc.items[i].is_dll = disc.items[i].is_dll || hinfo.is_dll_flag;
+        disc.items[i].file_size = hinfo.file_size;
+
+        if (!disc.items[i].pe_valid || !has_dll_map || imports.count == 0) {
+            pe_import_list_free(&imports);
+            continue;
+        }
+
+        // Snapshot scalar fields before pdisc_upsert may realloc disc.items
+        uint64_t seed_parent = disc.items[i].parent_id;
+        bool seed_is_sys = disc.items[i].is_sys_dir;
+        bool seed_is_pe64 = disc.items[i].is_pe64;
+        uint8_t seed_tier = disc.items[i].tier;
+
+        // Collect 1-level non-system child dirs of this non-system PE once
+        size_t child_cnt = 0;
+        if (!seed_is_sys && seed_parent != 0 && seed_parent != 5ULL) {
+            for (size_t d = 0; d < dirs.cap; d++) {
+                if (!dirs.slots[d].name) continue;
+                if (dirs.slots[d].parent_id == seed_parent &&
+                    dirs.slots[d].mft_id != seed_parent &&
+                    dirs.slots[d].name[0] != '$') {
+                    if (child_cnt == child_cap) {
+                        size_t nc = child_cap ? child_cap * 2U : 32U;
+                        uint64_t *arr = (uint64_t *)realloc(child_ids, nc * sizeof(uint64_t));
+                        if (!arr) break;
+                        child_ids = arr;
+                        child_cap = nc;
+                    }
+                    child_ids[child_cnt++] = dirs.slots[d].mft_id;
+                }
+            }
+        }
+
+        for (size_t k = 0; k < imports.count; k++) {
+            const char *imp_name = imports.names[k];
+            bool found_local = false;
+
+            // (a) Same directory / 1-level child directory of non-system importing PE
+            if (!seed_is_sys && seed_parent != 0) {
+                const DllLink *lhit = dllmap_find(&dll_map, all_dlls, &arena, seed_parent, imp_name);
+                if (!lhit) {
+                    for (size_t c = 0; c < child_cnt; c++) {
+                        lhit = dllmap_find(&dll_map, all_dlls, &arena, child_ids[c], imp_name);
+                        if (lhit) break;
+                    }
+                }
+                if (lhit) {
+                    const char *lname = arena.buf + lhit->name_off;
+                    bool lsys = false;
+                    char *ldir = reconstruct_dir_path(&dirs, lhit->parent_id, drive_letter, &lsys);
+                    if (ldir) {
+                        if (!lsys) {
+                            char *lfull = build_guest_full_path(ldir, lname);
+                            if (lfull) {
+                                pdisc_upsert(&disc, part_idx, lhit->rec_id, lhit->parent_id,
+                                             lname, lfull, seed_tier, PE_ROLE_APP_COMPANION,
+                                             false, true, 3);
+                                free(lfull);
+                                found_local = true;
+                            }
+                        }
+                        free(ldir);
+                    }
+                }
+            }
+
+            // (b) Architecture-matched Windows system directory on the same NTFS partition
+            if (!found_local) {
+                resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
+                                        system32_dir_id, syswow64_dir_id,
+                                        imp_name, seed_is_pe64, seed_tier, &disc);
+            }
+
+            // Windows API-Set virtual DLL resolution
+            if (starts_with_ci(imp_name, "api-ms-win-crt-")) {
+                resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
+                                        system32_dir_id, syswow64_dir_id,
+                                        "ucrtbase.dll", seed_is_pe64, seed_tier, &disc);
+            } else if (starts_with_ci(imp_name, "api-ms-win-core-")) {
+                resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
+                                        system32_dir_id, syswow64_dir_id,
+                                        "kernelbase.dll", seed_is_pe64, seed_tier, &disc);
+                resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
+                                        system32_dir_id, syswow64_dir_id,
+                                        "ntdll.dll", seed_is_pe64, seed_tier, &disc);
+            }
+        }
+
+        pe_import_list_free(&imports);
+    }
+
+    free(child_ids);
+    if (has_dll_map) dllmap_free(&dll_map);
+    free(all_dlls);
+    arena_free(&arena);
+    dirmap_free(&dirs);
+
+    // Header-validate all newly added Phase C DLLs (imported system DLLs & any local-import app DLLs).
+    for (size_t i = seed_cnt; i < disc.count; i++) {
+        if (disc.items[i].pe_parsed) continue;
+        NtfsFileData fd;
+        if (!ntfs_extract_file_data(disk, part_off, cluster_bytes, &mft_runs,
+                                    mft_rec_size, bps, disc.items[i].rec_id, &fd)) {
+            disc.items[i].pe_parsed = true;
+            disc.items[i].pe_valid = false;
+            continue;
+        }
+        PeHeaderInfo hinfo;
+        bool ok = pe_parse_headers_and_imports(disk, part_off, cluster_bytes, &fd, &hinfo, NULL);
+        ntfs_file_data_free(&fd);
+        disc.items[i].pe_parsed = true;
+        disc.items[i].pe_valid = ok && hinfo.valid;
+        disc.items[i].is_pe64 = hinfo.is_pe64;
+        disc.items[i].is_dll = disc.items[i].is_dll || hinfo.is_dll_flag;
+        disc.items[i].file_size = hinfo.file_size;
+    }
+
+    // Move valid PEs into global array (transferring owned strings)
+    for (size_t i = 0; i < disc.count; i++) {
+        if (!disc.items[i].pe_valid) continue;
+        if (*global_cnt == *global_cap) {
+            size_t nc = *global_cap ? (*global_cap) * 2U : 64U;
+            DiscoveredPE *arr = (DiscoveredPE *)realloc(*global_pes, nc * sizeof(DiscoveredPE));
+            if (!arr) continue;
+            *global_pes = arr;
+            *global_cap = nc;
+        }
+        (*global_pes)[(*global_cnt)++] = disc.items[i];
+        disc.items[i].name = NULL;
+        disc.items[i].guest_path = NULL;
+    }
+
+    pdisc_free(&disc);
     return true;
+}
+
+static int cmp_discovered_pe(const void *a, const void *b) {
+    const DiscoveredPE *pa = (const DiscoveredPE *)a;
+    const DiscoveredPE *pb = (const DiscoveredPE *)b;
+    // Priority order:
+    //   0: direct matched targets (non-system first, then system)
+    //   1: non-system companion DLLs
+    //   2: imported system DLLs
+    if (pa->role != pb->role) return (pa->role < pb->role) ? -1 : 1;
+    if (pa->is_sys_dir != pb->is_sys_dir) return pa->is_sys_dir ? 1 : -1;
+    if (pa->tier != pb->tier) return (pa->tier > pb->tier) ? -1 : 1;
+    int c = strcasecmp(pa->guest_path ? pa->guest_path : "", pb->guest_path ? pb->guest_path : "");
+    if (c != 0) return c;
+    if (pa->part_idx != pb->part_idx) return (pa->part_idx < pb->part_idx) ? -1 : 1;
+    if (pa->rec_id != pb->rec_id) return (pa->rec_id < pb->rec_id) ? -1 : 1;
+    return 0;
+}
+
+static bool parse_priority_targets(const char *const *exeNames,
+                                   const uint8_t *tiers,
+                                   size_t exeCount,
+                                   PrioTargetSpec **out_targets,
+                                   size_t *out_cnt) {
+    *out_targets = NULL;
+    *out_cnt = 0;
+    if (!exeNames || exeCount == 0) return true;
+    PrioTargetSpec *targets = (PrioTargetSpec *)calloc(exeCount, sizeof(PrioTargetSpec));
+    if (!targets) return false;
+    size_t tcnt = 0;
+
+    for (size_t i = 0; i < exeCount; i++) {
+        const char *raw = exeNames[i];
+        if (!raw || !raw[0]) continue;
+        uint8_t tier = tiers ? tiers[i] : 2U;
+        if (tier == 0) continue;
+        if (tier > 2U) tier = 2U;
+
+        size_t rlen = strlen(raw);
+        char *norm = (char *)malloc(rlen + 1U);
+        if (!norm) continue;
+        bool has_sep = false;
+        for (size_t j = 0; j < rlen; j++) {
+            char c = raw[j];
+            if (c == '/') { c = '\\'; has_sep = true; }
+            else if (c == '\\') { has_sep = true; }
+            else c = (char)tolower((unsigned char)c);
+            norm[j] = c;
+        }
+        norm[rlen] = '\0';
+        char *base = norm;
+        if (has_sep) {
+            char *last = strrchr(norm, '\\');
+            if (last && last[1]) base = last + 1;
+        }
+        size_t blen = strlen(base);
+        if (blen == 0) { free(norm); continue; }
+        bool ascii = true;
+        for (size_t j = 0; j < blen; j++) {
+            if ((unsigned char)base[j] >= 0x80U) { ascii = false; break; }
+        }
+        targets[tcnt++] = (PrioTargetSpec){
+            .pattern = norm,
+            .basename = base,
+            .pattern_len = rlen,
+            .basename_len = blen,
+            .has_sep = has_sep,
+            .basename_ascii = ascii,
+            .tier = tier,
+        };
+    }
+
+    *out_targets = targets;
+    *out_cnt = tcnt;
+    return true;
+}
+
+static void free_priority_targets(PrioTargetSpec *targets, size_t tcnt) {
+    if (!targets) return;
+    for (size_t i = 0; i < tcnt; i++) free(targets[i].pattern);
+    free(targets);
+}
+
+static void discover_disk_priority_closure(DiskReader *disk,
+                                           const PrioTargetSpec *targets,
+                                           size_t tcnt,
+                                           NtfsPartitionCtx **out_parts,
+                                           size_t *out_part_cnt,
+                                           DiscoveredPE **out_pes,
+                                           size_t *out_pe_cnt) {
+    *out_parts = NULL;
+    *out_part_cnt = 0;
+    *out_pes = NULL;
+    *out_pe_cnt = 0;
+
+    uint64_t part_offs[128];
+    size_t cand_parts = 0;
+
+    uint8_t mbr[512];
+    if (!disk_read(disk, 0, mbr, sizeof(mbr))) return;
+
+    if (memcmp(mbr + 3, "NTFS    ", 8) == 0) {
+        part_offs[cand_parts++] = 0;
+    } else if (mbr[510] == 0x55 && mbr[511] == 0xAA) {
+        bool has_gpt_protective = false;
+        for (int i = 0; i < 4; i++) {
+            if (mbr[446 + i * 16 + 4] == 0xEE) { has_gpt_protective = true; break; }
+        }
+        if (has_gpt_protective) {
+            uint8_t gpt_hdr[512];
+            if (disk_read(disk, 512, gpt_hdr, sizeof(gpt_hdr)) && memcmp(gpt_hdr, "EFI PART", 8) == 0) {
+                uint64_t ent_lba = rd_le64(gpt_hdr + 72);
+                uint32_t num_ents = rd_le32(gpt_hdr + 80);
+                uint32_t ent_sz = rd_le32(gpt_hdr + 84);
+                if (num_ents > 128U) num_ents = 128U;
+                if (ent_sz >= 128U && ent_sz <= 512U) {
+                    uint8_t *ents = (uint8_t *)malloc((size_t)num_ents * ent_sz);
+                    if (ents && disk_read(disk, ent_lba * 512ULL, ents, (size_t)num_ents * ent_sz)) {
+                        for (uint32_t i = 0; i < num_ents && cand_parts < 128U; i++) {
+                            const uint8_t *e = ents + (size_t)i * ent_sz;
+                            bool empty = true;
+                            for (int b = 0; b < 16; b++) if (e[b]) { empty = false; break; }
+                            if (empty) continue;
+                            uint64_t first_lba = rd_le64(e + 32);
+                            uint64_t last_lba = rd_le64(e + 40);
+                            if (first_lba > 0 && last_lba > first_lba) {
+                                part_offs[cand_parts++] = first_lba * 512ULL;
+                            }
+                        }
+                    }
+                    free(ents);
+                }
+            }
+        } else {
+            for (int i = 0; i < 4 && cand_parts < 128U; i++) {
+                const uint8_t *pe = mbr + 446 + i * 16;
+                uint8_t ptype = pe[4];
+                uint32_t lba = rd_le32(pe + 8);
+                uint32_t secs = rd_le32(pe + 12);
+                if (ptype != 0 && lba > 0 && secs > 0) {
+                    part_offs[cand_parts++] = (uint64_t)lba * 512ULL;
+                }
+            }
+        }
+    }
+
+    if (cand_parts == 0) return;
+
+    NtfsPartitionCtx *parts = (NtfsPartitionCtx *)calloc(cand_parts, sizeof(NtfsPartitionCtx));
+    if (!parts) return;
+    size_t part_cnt = 0;
+    DiscoveredPE *pes = NULL;
+    size_t pe_cnt = 0, pe_cap = 0;
+    char next_drive = 'C';
+
+    for (size_t i = 0; i < cand_parts; i++) {
+        NtfsPartitionCtx ctx;
+        if (scan_partition_priority_closure(disk, part_offs[i], next_drive, (uint32_t)part_cnt,
+                                            targets, tcnt, &ctx, &pes, &pe_cnt, &pe_cap)) {
+            parts[part_cnt++] = ctx;
+            if (next_drive < 'Z') next_drive++;
+        }
+    }
+
+    if (pe_cnt > 1U) {
+        qsort(pes, pe_cnt, sizeof(DiscoveredPE), cmp_discovered_pe);
+    }
+
+    *out_parts = parts;
+    *out_part_cnt = part_cnt;
+    *out_pes = pes;
+    *out_pe_cnt = pe_cnt;
 }
 
 static int cmp_hvprio_entry(const void *a, const void *b) {
@@ -1878,63 +3269,17 @@ int VIMGuestDiskExtractPriorityPageHashes(const char *diskPath,
     if (!diskPath || !diskPath[0] || !outBinPath || !outBinPath[0]) return -1;
 
     PrioHashSet set;
-    if (!prio_set_init(&set, 4096)) return -1;
+    if (!prio_set_init(&set, 4096U)) return -1;
 
-    if (!exeNames || exeCount == 0) {
-        bool ok = write_hvprio_atomic(outBinPath, &set);
-        prio_set_free(&set);
-        return ok ? 0 : -1;
-    }
-
-    PrioTargetSpec *targets = (PrioTargetSpec *)calloc(exeCount, sizeof(PrioTargetSpec));
-    if (!targets) { prio_set_free(&set); return -1; }
+    PrioTargetSpec *targets = NULL;
     size_t tcnt = 0;
-    bool need_dir_map = false;
-
-    for (size_t i = 0; i < exeCount; i++) {
-        const char *raw = exeNames[i];
-        if (!raw || !raw[0]) continue;
-        uint8_t tier = tiers ? tiers[i] : 2U;
-        if (tier == 0) continue;
-        if (tier > 2U) tier = 2U;
-
-        size_t rlen = strlen(raw);
-        char *norm = (char *)malloc(rlen + 1);
-        if (!norm) continue;
-        bool has_sep = false;
-        for (size_t j = 0; j < rlen; j++) {
-            char c = raw[j];
-            if (c == '/') { c = '\\'; has_sep = true; }
-            else if (c == '\\') { has_sep = true; }
-            else c = (char)tolower((unsigned char)c);
-            norm[j] = c;
-        }
-        norm[rlen] = '\0';
-        char *base = norm;
-        if (has_sep) {
-            char *last = strrchr(norm, '\\');
-            if (last && last[1]) base = last + 1;
-            need_dir_map = true;
-        }
-        size_t blen = strlen(base);
-        if (blen == 0) { free(norm); continue; }
-        bool ascii = true;
-        for (size_t j = 0; j < blen; j++) {
-            if ((unsigned char)base[j] >= 0x80) { ascii = false; break; }
-        }
-        targets[tcnt++] = (PrioTargetSpec){
-            .pattern = norm,
-            .basename = base,
-            .pattern_len = rlen,
-            .basename_len = blen,
-            .has_sep = has_sep,
-            .basename_ascii = ascii,
-            .tier = tier,
-        };
+    if (!parse_priority_targets(exeNames, tiers, exeCount, &targets, &tcnt)) {
+        prio_set_free(&set);
+        return -1;
     }
 
     if (tcnt == 0) {
-        free(targets);
+        free_priority_targets(targets, tcnt);
         bool ok = write_hvprio_atomic(outBinPath, &set);
         prio_set_free(&set);
         return ok ? 0 : -1;
@@ -1944,80 +3289,306 @@ int VIMGuestDiskExtractPriorityPageHashes(const char *diskPath,
     memset(err, 0, sizeof(err));
     DiskReader disk;
     if (!disk_reader_open(&disk, diskPath, NULL, err, sizeof(err))) {
-        for (size_t i = 0; i < tcnt; i++) free(targets[i].pattern);
-        free(targets);
+        free_priority_targets(targets, tcnt);
         prio_set_free(&set);
         return -1;
     }
 
+    NtfsPartitionCtx *parts = NULL;
+    size_t part_cnt = 0;
+    DiscoveredPE *pes = NULL;
+    size_t pe_cnt = 0;
+    discover_disk_priority_closure(&disk, targets, tcnt, &parts, &part_cnt, &pes, &pe_cnt);
+
     uint8_t *scratch_256k = (uint8_t *)malloc(256U * 1024U);
     size_t matched_exes = 0;
-    uint8_t mbr[512];
-    if (disk_read(&disk, 0, mbr, sizeof(mbr))) {
-        char next_drive = 'C';
-        if (memcmp(mbr + 3, "NTFS    ", 8) == 0) {
-            extract_priority_from_ntfs_partition(&disk, 0, next_drive++, targets, tcnt, need_dir_map,
-                                                 &set, &matched_exes, scratch_256k);
-        } else if (mbr[510] == 0x55 && mbr[511] == 0xAA) {
-            bool has_gpt_protective = false;
-            for (int i = 0; i < 4; i++) {
-                if (mbr[446 + i * 16 + 4] == 0xEE) { has_gpt_protective = true; break; }
+
+    for (size_t i = 0; i < pe_cnt && set.count < VIM_PRIO_MAX_TOTAL_PAGES; i++) {
+        const DiscoveredPE *pe = &pes[i];
+        const NtfsPartitionCtx *pctx = &parts[pe->part_idx];
+        NtfsFileData fd;
+        if (ntfs_extract_file_data(&disk, pctx->part_off, pctx->cluster_bytes,
+                                   &pctx->mft_runs, pctx->mft_rec_size, pctx->bps,
+                                   pe->rec_id, &fd)) {
+            if (pe_hash_executable_pages(&disk, pctx->part_off, pctx->cluster_bytes,
+                                         &fd, pe->tier, &set, scratch_256k)) {
+                matched_exes++;
             }
-            if (has_gpt_protective) {
-                uint8_t gpt_hdr[512];
-                if (disk_read(&disk, 512, gpt_hdr, sizeof(gpt_hdr)) && memcmp(gpt_hdr, "EFI PART", 8) == 0) {
-                    uint64_t ent_lba = rd_le64(gpt_hdr + 72);
-                    uint32_t num_ents = rd_le32(gpt_hdr + 80);
-                    uint32_t ent_sz = rd_le32(gpt_hdr + 84);
-                    if (num_ents > 128) num_ents = 128;
-                    if (ent_sz >= 128 && ent_sz <= 512) {
-                        uint8_t *ents = (uint8_t *)malloc((size_t)num_ents * ent_sz);
-                        if (ents && disk_read(&disk, ent_lba * 512ULL, ents, (size_t)num_ents * ent_sz)) {
-                            for (uint32_t i = 0; i < num_ents; i++) {
-                                const uint8_t *e = ents + (size_t)i * ent_sz;
-                                bool empty = true;
-                                for (int b = 0; b < 16; b++) if (e[b]) { empty = false; break; }
-                                if (empty) continue;
-                                uint64_t first_lba = rd_le64(e + 32);
-                                uint64_t last_lba = rd_le64(e + 40);
-                                if (first_lba > 0 && last_lba > first_lba) {
-                                    if (extract_priority_from_ntfs_partition(&disk, first_lba * 512ULL, next_drive,
-                                                                             targets, tcnt, need_dir_map,
-                                                                             &set, &matched_exes, scratch_256k)) {
-                                        if (next_drive < 'Z') next_drive++;
-                                    }
-                                }
-                            }
-                        }
-                        free(ents);
-                    }
-                }
-            } else {
-                for (int i = 0; i < 4; i++) {
-                    const uint8_t *pe = mbr + 446 + i * 16;
-                    uint8_t ptype = pe[4];
-                    uint32_t lba = rd_le32(pe + 8);
-                    uint32_t secs = rd_le32(pe + 12);
-                    if (ptype != 0 && lba > 0 && secs > 0) {
-                        if (extract_priority_from_ntfs_partition(&disk, (uint64_t)lba * 512ULL, next_drive,
-                                                                 targets, tcnt, need_dir_map,
-                                                                 &set, &matched_exes, scratch_256k)) {
-                            if (next_drive < 'Z') next_drive++;
-                        }
-                    }
-                }
-            }
+            ntfs_file_data_free(&fd);
         }
     }
 
     free(scratch_256k);
+    for (size_t i = 0; i < pe_cnt; i++) discovered_pe_free(&pes[i]);
+    free(pes);
+    for (size_t i = 0; i < part_cnt; i++) ntfs_part_ctx_free(&parts[i]);
+    free(parts);
     disk_reader_close(&disk);
-    for (size_t i = 0; i < tcnt; i++) free(targets[i].pattern);
-    free(targets);
+    free_priority_targets(targets, tcnt);
 
     bool wrote = write_hvprio_atomic(outBinPath, &set);
     if (outMatchedExes) *outMatchedExes = matched_exes;
     if (outHashedPages) *outHashedPages = set.count;
     prio_set_free(&set);
     return wrote ? 0 : -1;
+}
+
+// ============================================================================
+// Read-Only Priority PE Binary Extractor (for Offline Tier-3 LLVM Optimization)
+// ============================================================================
+
+static bool ensure_dir_exists(const char *path) {
+    if (!path || !path[0]) return false;
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        return S_ISDIR(st.st_mode);
+    }
+    size_t len = strlen(path);
+    char *tmp = (char *)malloc(len + 1U);
+    if (!tmp) return false;
+    memcpy(tmp, path, len + 1U);
+    while (len > 1U && tmp[len - 1U] == '/') tmp[--len] = '\0';
+
+    for (size_t i = 1U; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                free(tmp);
+                return false;
+            }
+            tmp[i] = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+        free(tmp);
+        return false;
+    }
+    free(tmp);
+    return (stat(path, &st) == 0) && S_ISDIR(st.st_mode);
+}
+
+static void sanitize_pe_filename(const char *name, char *out, size_t out_sz) {
+    if (!name || !name[0] || out_sz < 12U) {
+        snprintf(out, out_sz, "module.bin");
+        return;
+    }
+    const char *dot = strrchr(name, '.');
+    size_t nlen = strlen(name);
+    size_t ext_len = (dot && dot != name && strlen(dot) <= 12U) ? strlen(dot) : 0U;
+    size_t max_base = (out_sz > ext_len + 1U) ? (out_sz - 1U - ext_len) : 1U;
+    if (max_base > 100U) max_base = 100U;
+    size_t base_src_len = ext_len ? (size_t)(dot - name) : nlen;
+    if (base_src_len > max_base) base_src_len = max_base;
+
+    size_t w = 0;
+    for (size_t i = 0; i < base_src_len && w + 1U < out_sz; i++) {
+        unsigned char c = (unsigned char)name[i];
+        out[w++] = (isalnum(c) || c == '_' || c == '-' || c == '.') ? (char)c : '_';
+    }
+    if (ext_len > 0U) {
+        for (size_t i = 0; i < ext_len && w + 1U < out_sz; i++) {
+            unsigned char c = (unsigned char)dot[i];
+            out[w++] = (isalnum(c) || c == '.' || c == '_' || c == '-') ? (char)c : '_';
+        }
+    }
+    if (w == 0) {
+        snprintf(out, out_sz, "module.bin");
+        return;
+    }
+    out[w] = '\0';
+    for (size_t i = 0; i + 1U < w; i++) {
+        if (out[i] == '.' && out[i + 1U] == '.') out[i] = '_';
+    }
+}
+
+void VIMGuestFreeExtractedPEList(VIMGuestExtractedPEList *list) {
+    if (!list) return;
+    for (size_t i = 0; i < list->count; i++) {
+        free(list->items[i].guest_path);
+        free(list->items[i].local_path);
+    }
+    free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+int VIMGuestDiskExtractPriorityPEFiles(const char *diskPath,
+                                       const char *const *exeNames,
+                                       const uint8_t *tiers,
+                                       size_t exeCount,
+                                       const char *outDir,
+                                       uint64_t maxTotalBytes,
+                                       uint64_t maxSingleFileBytes,
+                                       VIMGuestExtractedPEList *outList) {
+    if (!outList) return -1;
+    memset(outList, 0, sizeof(*outList));
+    if (!diskPath || !diskPath[0]) {
+        snprintf(outList->error, sizeof(outList->error), "No disk path specified");
+        return -1;
+    }
+    if (!outDir || !outDir[0]) {
+        snprintf(outList->error, sizeof(outList->error), "No output directory specified");
+        return -1;
+    }
+    if (!ensure_dir_exists(outDir)) {
+        snprintf(outList->error, sizeof(outList->error), "Failed to create output directory: %s", strerror(errno));
+        return -1;
+    }
+
+    if (maxTotalBytes == 0) maxTotalBytes = 512ULL << 20;
+    if (maxSingleFileBytes == 0) maxSingleFileBytes = 256ULL << 20;
+
+    PrioTargetSpec *targets = NULL;
+    size_t tcnt = 0;
+    if (!parse_priority_targets(exeNames, tiers, exeCount, &targets, &tcnt)) {
+        snprintf(outList->error, sizeof(outList->error), "Out of memory parsing priority targets");
+        return -1;
+    }
+    if (tcnt == 0) {
+        free_priority_targets(targets, tcnt);
+        return 0;
+    }
+
+    DiskReader disk;
+    if (!disk_reader_open(&disk, diskPath, NULL, outList->error, sizeof(outList->error))) {
+        free_priority_targets(targets, tcnt);
+        return -1;
+    }
+
+    NtfsPartitionCtx *parts = NULL;
+    size_t part_cnt = 0;
+    DiscoveredPE *pes = NULL;
+    size_t pe_cnt = 0;
+    discover_disk_priority_closure(&disk, targets, tcnt, &parts, &part_cnt, &pes, &pe_cnt);
+
+    const size_t io_chunk = 256U * 1024U;
+    uint8_t *io_buf = (uint8_t *)malloc(io_chunk);
+    if (!io_buf) {
+        snprintf(outList->error, sizeof(outList->error), "Out of memory allocating IO buffer");
+        for (size_t i = 0; i < pe_cnt; i++) discovered_pe_free(&pes[i]);
+        free(pes);
+        for (size_t i = 0; i < part_cnt; i++) ntfs_part_ctx_free(&parts[i]);
+        free(parts);
+        disk_reader_close(&disk);
+        free_priority_targets(targets, tcnt);
+        return -1;
+    }
+
+    size_t dir_len = strlen(outDir);
+    while (dir_len > 1U && outDir[dir_len - 1U] == '/') dir_len--;
+
+    int rc = 0;
+    for (size_t i = 0; i < pe_cnt; i++) {
+        const DiscoveredPE *pe = &pes[i];
+        if (pe->file_size == 0 || pe->file_size > maxSingleFileBytes) continue;
+        if (pe->file_size > maxTotalBytes || outList->total_bytes > maxTotalBytes - pe->file_size) continue;
+
+        const NtfsPartitionCtx *pctx = &parts[pe->part_idx];
+        NtfsFileData fd;
+        if (!ntfs_extract_file_data(&disk, pctx->part_off, pctx->cluster_bytes,
+                                    &pctx->mft_runs, pctx->mft_rec_size, pctx->bps,
+                                    pe->rec_id, &fd)) {
+            continue;
+        }
+        uint64_t fsize = fd.real_size;
+        if (fsize == 0 || fsize > maxSingleFileBytes ||
+            fsize > maxTotalBytes || outList->total_bytes > maxTotalBytes - fsize) {
+            ntfs_file_data_free(&fd);
+            continue;
+        }
+
+        char safe_name[128];
+        sanitize_pe_filename(pe->name, safe_name, sizeof(safe_name));
+        size_t lpath_sz = dir_len + 1U + 16U + strlen(safe_name) + 1U;
+        char *local_path = (char *)malloc(lpath_sz);
+        if (!local_path) {
+            ntfs_file_data_free(&fd);
+            snprintf(outList->error, sizeof(outList->error), "Out of memory allocating output path");
+            rc = -1;
+            break;
+        }
+        snprintf(local_path, lpath_sz, "%.*s/%03zu_%s",
+                 (int)dir_len, outDir, outList->count, safe_name);
+
+        int ofd = open(local_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (ofd < 0) {
+            snprintf(outList->error, sizeof(outList->error), "Failed to create %s: %s", local_path, strerror(errno));
+            free(local_path);
+            ntfs_file_data_free(&fd);
+            rc = -1;
+            break;
+        }
+
+        bool io_ok = true;
+        uint64_t off = 0;
+        while (off < fsize) {
+            uint64_t rem = fsize - off;
+            size_t chunk = (rem > io_chunk) ? io_chunk : (size_t)rem;
+            if (!ntfs_file_read(&disk, pctx->part_off, pctx->cluster_bytes, &fd, off, io_buf, chunk) ||
+                !write_all_fd(ofd, io_buf, chunk)) {
+                io_ok = false;
+                break;
+            }
+            off += chunk;
+        }
+        if (close(ofd) != 0) io_ok = false;
+        ntfs_file_data_free(&fd);
+
+        if (!io_ok) {
+            unlink(local_path);
+            snprintf(outList->error, sizeof(outList->error), "Failed writing extracted PE %s", local_path);
+            free(local_path);
+            rc = -1;
+            break;
+        }
+
+        if (outList->count == outList->capacity) {
+            size_t ncap = outList->capacity ? outList->capacity * 2U : 32U;
+            VIMGuestExtractedPE *ni = (VIMGuestExtractedPE *)realloc(outList->items,
+                                                                     ncap * sizeof(VIMGuestExtractedPE));
+            if (!ni) {
+                unlink(local_path);
+                free(local_path);
+                snprintf(outList->error, sizeof(outList->error), "Out of memory growing extracted PE list");
+                rc = -1;
+                break;
+            }
+            outList->items = ni;
+            outList->capacity = ncap;
+        }
+
+        char *gpath_dup = strdup(pe->guest_path ? pe->guest_path : "");
+        if (!gpath_dup) {
+            unlink(local_path);
+            free(local_path);
+            snprintf(outList->error, sizeof(outList->error), "Out of memory duplicating guest path");
+            rc = -1;
+            break;
+        }
+
+        outList->items[outList->count++] = (VIMGuestExtractedPE){
+            .guest_path = gpath_dup,
+            .local_path = local_path,
+            .tier = pe->tier,
+            .is_dll = pe->is_dll,
+            .is_pe64 = pe->is_pe64,
+            .size = fsize,
+        };
+        outList->total_bytes += fsize;
+    }
+
+    free(io_buf);
+    for (size_t i = 0; i < pe_cnt; i++) discovered_pe_free(&pes[i]);
+    free(pes);
+    for (size_t i = 0; i < part_cnt; i++) ntfs_part_ctx_free(&parts[i]);
+    free(parts);
+    disk_reader_close(&disk);
+    free_priority_targets(targets, tcnt);
+
+    if (rc != 0) {
+        char saved_err[256];
+        memcpy(saved_err, outList->error, sizeof(saved_err));
+        VIMGuestFreeExtractedPEList(outList);
+        memcpy(outList->error, saved_err, sizeof(saved_err));
+    }
+    return rc;
 }
