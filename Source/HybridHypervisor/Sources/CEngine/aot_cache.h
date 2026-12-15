@@ -86,11 +86,12 @@ typedef struct {
 #define AOT_FLAG_T2_MULTIPAGE    (1U << 13)  // Multi-page Tier-2 record (combined multi-page content/layout hash)
 #define AOT_FLAG_T2_PRIO_MAX     (1U << 14)  // Max-Aggression Tier-2 block compiled for a priority page (tier=2)
 
-// Record persistence priority (higher persisted first; PINNED never evicted ahead of TIER2/TIER1).
+// Record persistence priority (higher persisted first; TIER3 > PINNED > TIER2 > TIER1).
 typedef enum {
     AOT_PRIO_TIER1  = 1,
     AOT_PRIO_TIER2  = 2,
     AOT_PRIO_PINNED = 3,
+    AOT_PRIO_TIER3  = 4,
 } AotPriority;
 
 // Priority page hash sidecar binary format (LC_HVDBT_PRIORITY_PAGES).
@@ -189,7 +190,7 @@ typedef struct {
     uint16_t t2_head_off;       // head_rip - entry_rip (when t2_patch_word_off != AOT_NO_PATCH_WORD)
     uint16_t t2_min_off;        // loop snapshot min_off inside page
     uint16_t t2_span_bytes;     // loop snapshot span_bytes
-    uint32_t priority;          // AOT_PRIO_TIER1, AOT_PRIO_TIER2, or AOT_PRIO_PINNED
+    uint32_t priority;          // AOT_PRIO_TIER1, AOT_PRIO_TIER2, AOT_PRIO_PINNED, or AOT_PRIO_TIER3
     bool     has_t2_meta;       // true when t2_meta carries Tier-2 Round 2 T2TrapMeta
     T2TrapMeta t2_meta;         // Tier-2 trap reconstruction metadata (64B)
 } AotBlockView;
@@ -198,23 +199,27 @@ typedef struct {
 typedef struct {
     uint64_t enabled;
     uint64_t loaded_from_disk;      // total blocks in mmap'd file on open
-    uint64_t loaded_t2_from_disk;   // Tier-2 (incl. pinned) blocks in mmap'd file on open
-    uint64_t loaded_pinned_from_disk; // AOT_PRIO_PINNED blocks in mmap'd file on open
+    uint64_t loaded_t2_from_disk;   // Tier-2 (incl. pinned & tier3) blocks in mmap'd file on open
+    uint64_t loaded_pinned_from_disk; // AOT_PRIO_PINNED (incl. tier3) blocks in mmap'd file on open
+    uint64_t loaded_t3_from_disk;   // AOT_PRIO_TIER3 blocks in mmap'd file on open
     uint64_t lookups;
     uint64_t hits_t1;
     uint64_t hits_t2;
+    uint64_t hits_t3;
     uint64_t misses;
     uint64_t reloc_failures;
     uint64_t eager_cc_links;        // AOT_RELOC_CC_BRANCH hits patched directly at load time
     uint64_t recorded_t1;
     uint64_t recorded_t2;
     uint64_t recorded_pinned;
+    uint64_t recorded_t3;
     uint64_t recorded_dups;
     uint64_t saves_ok;
     uint64_t saves_failed;
     uint64_t saved_blocks_last;
     uint64_t saved_t2_last;
     uint64_t saved_pinned_last;
+    uint64_t saved_t3_last;
     uint64_t saved_bytes_last;
     uint64_t corrupt_files_ignored;
     uint64_t abi_mismatches_ignored;

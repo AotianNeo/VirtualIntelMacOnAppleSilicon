@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import statistics
@@ -751,6 +752,1258 @@ def link_elf64_flat(load_va: int, obj: Path, out: Path) -> dict[str, int]:
     return sym_addrs
 
 
+def link_elf32_flat(load_va: int, obj: Path, out: Path) -> dict[str, int]:
+    """Flatten a single ELF32 relocatable object to raw image loaded at `load_va`, returning symbol addresses."""
+    d = obj.read_bytes()
+    assert d[:6] == b"\x7fELF\x01\x01", f"not ELF32 LE: {obj}"
+    shoff, = struct.unpack_from("<I", d, 32)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 46)
+    sh = [struct.unpack_from("<10I", d, shoff + i * shentsize) for i in range(shnum)]
+    str_off = sh[shstrndx][4]
+    names = [d[str_off + s[0] : d.index(b"\0", str_off + s[0])].decode() for s in sh]
+
+    SHT_SYMTAB, SHT_NOBITS, SHT_REL, SHF_ALLOC = 2, 8, 9, 2
+    alloc_secs = [i for i, s in enumerate(sh) if s[2] & SHF_ALLOC]
+    alloc_secs.sort(key=lambda i: (not names[i].startswith(".text"), i))
+
+    at = load_va
+    image = bytearray()
+    addr: dict[int, int] = {}
+    for i in alloc_secs:
+        s = sh[i]
+        align = max(s[8], 1)
+        at = (at + align - 1) & ~(align - 1)
+        image.extend(b"\0" * (at - load_va - len(image)))
+        addr[i] = at
+        image.extend(b"\0" * s[5] if s[1] == SHT_NOBITS else d[s[4] : s[4] + s[5]])
+        at += s[5]
+
+    sym_sec = next(s for s in sh if s[1] == SHT_SYMTAB)
+    sym_str = sh[sym_sec[6]][4]
+    syms = []
+    sym_addrs: dict[str, int] = {}
+    for n in range(sym_sec[5] // 16):
+        name_off, val, sz, info, other, shndx = struct.unpack_from("<IIIBBH", d, sym_sec[4] + n * 16)
+        nm = d[sym_str + name_off : d.index(b"\0", sym_str + name_off)].decode()
+        syms.append((nm, val, info, shndx))
+        if nm and shndx in addr:
+            sym_addrs[nm] = addr[shndx] + val
+
+    for s in sh:
+        target = s[7]
+        if s[1] != SHT_REL or target not in addr:
+            continue
+        for n in range(s[5] // 8):
+            off, info = struct.unpack_from("<II", d, s[4] + n * 8)
+            kind, sym_i = info & 0xFF, info >> 8
+            nm, val, _inf, shndx = syms[sym_i]
+            sv = val if shndx == 0xFFF1 else addr[shndx] + val
+            place_at = addr[target] + off
+            p = place_at - load_va
+            if kind == 1:  # R_386_32
+                struct.pack_into("<I", image, p, (struct.unpack_from("<I", image, p)[0] + sv) & 0xFFFFFFFF)
+            elif kind in (2, 4):  # R_386_PC32 / R_386_PLT32
+                struct.pack_into("<I", image, p, (struct.unpack_from("<I", image, p)[0] + sv - place_at) & 0xFFFFFFFF)
+            else:
+                raise RuntimeError(f"unsupported ELF32 reloc type {kind}")
+
+    out.write_bytes(image)
+    return sym_addrs
+
+
+def parse_aot_summary(stderr_text: str) -> dict[str, int]:
+    line = next((l for l in stderr_text.splitlines() if "[hvdbt-aot-summary]" in l), "")
+    out: dict[str, int] = {}
+    for k, v in re.findall(r"([a-z0-9_]+)=(\d+)", line):
+        out[k] = int(v)
+    return out
+
+
+# ---- Unit test for AOT_PRIO_TIER3 persistence, contiguous layout, non-overwrite & eviction ----
+AOT_PRIO_UNIT_C = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "aot_cache.h"
+
+typedef struct {
+    char     magic[8];
+    uint32_t format_version;
+    uint32_t header_bytes;
+    uint64_t abi_hash;
+    uint32_t index_buckets;
+    uint32_t entry_count;
+    uint32_t t2_entry_count;
+    uint32_t pinned_entry_count;
+    uint64_t index_offset;
+    uint64_t payload_offset;
+    uint64_t file_bytes;
+    uint64_t payload_xxh64;
+} DiskHdr;
+
+typedef struct {
+    AotKey   key;
+    uint64_t orig_rip;
+    uint32_t code_words;
+    uint16_t pcm_count;
+    uint16_t reloc_count;
+    uint16_t read_off;
+    uint16_t read_bytes;
+    uint16_t t2_patch_word_off;
+    uint16_t t2_head_off;
+    uint16_t t2_min_off;
+    uint16_t t2_span_bytes;
+    uint32_t priority;
+    uint32_t rec_xxh32;
+    uint8_t  has_t2_meta;
+    uint8_t  pad[3];
+} DiskRec;
+
+_Static_assert(sizeof(DiskHdr) == 72, "AotFileHeader must remain strictly 72 bytes");
+_Static_assert(sizeof(DiskRec) == 64, "AotDiskRecordHeader must remain strictly 64 bytes");
+_Static_assert(AOT_FORMAT_VERSION == 2U, "HVDBTAOT format must stay v2");
+_Static_assert(AOT_PRIO_TIER3 == 4, "AOT_PRIO_TIER3 must equal 4");
+
+static size_t align8(size_t n) { return (n + 7U) & ~(size_t)7U; }
+
+static AotBlockView make_blk(uint64_t abi, uint64_t ph, uint16_t off, uint32_t prio, uint32_t *code, uint32_t nwords) {
+    AotBlockView v;
+    memset(&v, 0, sizeof v);
+    v.key.page_hash = ph;
+    v.key.abi_hash = abi;
+    v.key.mode_bits = 3U | (prio >= AOT_PRIO_TIER2 ? AOT_MODE_IS_T2 : 0U);
+    v.key.page_offset = off;
+    v.key.flags = 0;
+    v.orig_rip = 0x100000ULL + off;
+    v.code = code;
+    v.code_words = nwords;
+    v.t2_patch_word_off = AOT_NO_PATCH_WORD;
+    v.priority = prio;
+    return v;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    const char *path = argv[1];
+    uint64_t abi = aot_compute_abi_hash(0);
+
+    uint32_t code_t3_a[32], code_t3_b[32], code_pin[32], code_t2[32], code_t1[32], code_bad[32];
+    for (int i = 0; i < 32; i++) {
+        code_t3_a[i] = 0xAA000000u + (uint32_t)i;
+        code_t3_b[i] = 0xBB000000u + (uint32_t)i;
+        code_pin[i]  = 0xCC000000u + (uint32_t)i;
+        code_t2[i]   = 0xDD000000u + (uint32_t)i;
+        code_t1[i]   = 0xEE000000u + (uint32_t)i;
+        code_bad[i]  = 0xDEAD0000u + (uint32_t)i;
+    }
+
+    AotCache *c = aot_open(path, abi, 1024 * 1024);
+    assert(c != NULL);
+
+    AotBlockView t1_0 = make_blk(abi, 0x1001, 0x10, AOT_PRIO_TIER1,  code_t1, 32);
+    AotBlockView t1_1 = make_blk(abi, 0x1002, 0x20, AOT_PRIO_TIER1,  code_t1, 32);
+    AotBlockView t2_0 = make_blk(abi, 0x2001, 0x30, AOT_PRIO_TIER2,  code_t2, 32);
+    AotBlockView t2_1 = make_blk(abi, 0x2002, 0x40, AOT_PRIO_TIER2,  code_t2, 32);
+    AotBlockView pn_0 = make_blk(abi, 0x3001, 0x50, AOT_PRIO_PINNED, code_pin, 32);
+    AotBlockView pn_1 = make_blk(abi, 0x3002, 0x60, AOT_PRIO_PINNED, code_pin, 32);
+    AotBlockView t3_0 = make_blk(abi, 0x4001, 0x70, AOT_PRIO_TIER3,  code_t3_a, 32);
+    AotBlockView t3_1 = make_blk(abi, 0x4002, 0x80, AOT_PRIO_TIER3,  code_t3_b, 32);
+
+    assert(aot_record(c, &t1_0));
+    assert(aot_record(c, &t1_1));
+    assert(aot_record(c, &t2_0));
+    assert(aot_record(c, &t2_1));
+    assert(aot_record(c, &pn_0));
+    assert(aot_record(c, &pn_1));
+    assert(aot_record(c, &t3_0));
+    assert(aot_record(c, &t3_1));
+
+    // Attempt to overwrite staged T3 with T1, T2, PINNED using exact same AotKey!
+    AotBlockView ov = t3_0;
+    ov.code = code_bad;
+    ov.priority = AOT_PRIO_TIER1;  assert(aot_record(c, &ov));
+    ov.priority = AOT_PRIO_TIER2;  assert(aot_record(c, &ov));
+    ov.priority = AOT_PRIO_PINNED; assert(aot_record(c, &ov));
+
+    AotBlockView got;
+    assert(aot_lookup(c, &t3_0.key, &got));
+    assert(got.priority == AOT_PRIO_TIER3);
+    assert(got.code[0] == code_t3_a[0]);
+    AotStats st = aot_get_stats(c);
+    assert(st.recorded_t3 == 2);
+    assert(st.hits_t3 == 1 && st.hits_t2 == 1);
+
+    assert(aot_save(c));
+    st = aot_get_stats(c);
+    assert(st.saved_t3_last == 2);
+    assert(st.saved_pinned_last == 4);
+    assert(st.saved_t2_last == 6);
+    assert(st.saved_blocks_last == 8);
+    aot_close(c, false);
+
+    // Inspect raw disk file: verify 72B header counts & contiguous-first T3 > PINNED > T2 > T1 layout!
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    fseek(f, 0, SEEK_END);
+    size_t fsz = (size_t)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *raw = (uint8_t *)malloc(fsz);
+    assert(raw && fread(raw, 1, fsz, f) == fsz);
+    fclose(f);
+
+    const DiskHdr *fh = (const DiskHdr *)raw;
+    assert(fh->format_version == 2U && fh->header_bytes == 72U);
+    assert(fh->entry_count == 8U && fh->t2_entry_count == 6U && fh->pinned_entry_count == 4U);
+
+    uint8_t want_prios[8] = {
+        AOT_PRIO_TIER3, AOT_PRIO_TIER3,
+        AOT_PRIO_PINNED, AOT_PRIO_PINNED,
+        AOT_PRIO_TIER2, AOT_PRIO_TIER2,
+        AOT_PRIO_TIER1, AOT_PRIO_TIER1
+    };
+    uint64_t pos = fh->payload_offset;
+    for (int i = 0; i < 8; i++) {
+        assert(pos + sizeof(DiskRec) <= fsz);
+        const DiskRec *rh = (const DiskRec *)(raw + pos);
+        assert(rh->priority == want_prios[i]);
+        size_t rsz = sizeof(DiskRec) + (size_t)rh->code_words * 4 + (size_t)rh->pcm_count * sizeof(PcMap) +
+                     (size_t)rh->reloc_count * sizeof(AotReloc);
+        rsz = align8(rsz);
+        if (rh->has_t2_meta) rsz += sizeof(T2TrapMeta);
+        pos += rsz;
+    }
+    assert(pos == fsz);
+    free(raw);
+
+    // Reopen from disk: check loaded_t3_from_disk == 2, non-overwrite on disk T3, and T2->T3 upgrade!
+    c = aot_open(path, abi, 1024 * 1024);
+    assert(c != NULL);
+    st = aot_get_stats(c);
+    assert(st.loaded_from_disk == 8 && st.loaded_t2_from_disk == 6 &&
+           st.loaded_pinned_from_disk == 4 && st.loaded_t3_from_disk == 2);
+
+    // Try overwriting disk T3 with PINNED/T2/T1 -> must NOT overwrite!
+    ov = t3_1;
+    ov.code = code_bad;
+    ov.priority = AOT_PRIO_PINNED; assert(aot_record(c, &ov));
+    ov.priority = AOT_PRIO_TIER2;  assert(aot_record(c, &ov));
+    assert(aot_lookup(c, &t3_1.key, &got));
+    assert(got.priority == AOT_PRIO_TIER3 && got.code[0] == code_t3_b[0]);
+
+    // Upgrade disk T2 (t2_0) to T3 -> lookup must return upgraded T3 immediately!
+    AotBlockView up = t2_0;
+    up.code = code_t3_a;
+    up.priority = AOT_PRIO_TIER3;
+    assert(aot_record(c, &up));
+    assert(aot_lookup(c, &t2_0.key, &got));
+    assert(got.priority == AOT_PRIO_TIER3 && got.code[0] == code_t3_a[0]);
+    st = aot_get_stats(c);
+    assert(st.hits_t3 == 2 && st.hits_t2 == 2);
+
+    assert(aot_save(c));
+    st = aot_get_stats(c);
+    assert(st.saved_blocks_last == 8 && st.saved_t3_last == 3);
+    aot_close(c, false);
+
+    // Tight max_bytes eviction: allow ONLY 3 records + 64 index slots + header (~1800 bytes) ->
+    // MUST evict T1, T2, PINNED and preserve ALL 3 T3 blocks!
+    size_t one_rec = sizeof(DiskRec) + 32 * 4;
+    size_t tight_max = sizeof(DiskHdr) + 64 * 16 + 3 * one_rec + 16;
+    c = aot_open(path, abi, tight_max);
+    assert(c != NULL);
+    assert(aot_get_stats(c).loaded_t3_from_disk == 3);
+    // Force dirty save by attempting a small new T1 record? No, aot_save always writes if dirty or let's add 1 T1!
+    AotBlockView t1_extra = make_blk(abi, 0x9999, 0x90, AOT_PRIO_TIER1, code_t1, 32);
+    (void)aot_record(c, &t1_extra);
+    assert(aot_save(c));
+    st = aot_get_stats(c);
+    assert(st.saved_t3_last == 3);
+    assert(st.saved_blocks_last == 3);
+    aot_close(c, false);
+
+    c = aot_open(path, abi, 1024 * 1024);
+    assert(c != NULL);
+    st = aot_get_stats(c);
+    assert(st.loaded_from_disk == 3 && st.loaded_t3_from_disk == 3);
+    assert(aot_lookup(c, &t3_0.key, &got) && got.priority == AOT_PRIO_TIER3);
+    assert(aot_lookup(c, &t3_1.key, &got) && got.priority == AOT_PRIO_TIER3);
+    assert(aot_lookup(c, &t2_0.key, &got) && got.priority == AOT_PRIO_TIER3);
+    aot_close(c, false);
+
+    printf("AOT_PRIO_UNIT_OK\n");
+    return 0;
+}
+'''
+
+# ---- Shared 32-bit x86 Kernels (used by BOTH WOW64 --compat AND Legacy32 XP --legacy32!) ----
+KERNELS_32_S = r'''
+/* 1) 32-bit sum_i32_32: scalar int32 reduction -> LLVM LoopVectorize -> NEON add.4s + addv.4s */
+.balign 16
+.globl fn_sum_i32_32
+fn_sum_i32_32:
+    /* eax = ptr, edx = count -> returns eax = sum */
+    pushl %esi
+    movl %eax, %esi
+    movl %edx, %ecx
+    xorl %eax, %eax
+    testl %ecx, %ecx
+    jz .Lsum32_done
+.balign 16
+.globl loop_sum_i32_32
+loop_sum_i32_32:
+    addl (%esi), %eax
+    addl $4, %esi
+    decl %ecx
+    jnz loop_sum_i32_32
+.Lsum32_done:
+    popl %esi
+    ret
+
+/* 2) 32-bit lzma_mix_32: branchy LZMA-style integer loop exercising [ebp-disp], [esp+disp],
+ *    8/16/32-bit sub-regs (al/ah/bl/bh/dx), movzx/movsx, lea, shl/shr/sar/rol/ror, imul, cmov, jcc+diamond */
+.balign 16
+.globl fn_lzma_mix_32
+fn_lzma_mix_32:
+    /* eax = seed, edx = iters -> returns eax */
+    pushl %ebp
+    movl %esp, %ebp
+    pushl %ebx
+    pushl %esi
+    pushl %edi
+    subl $24, %esp
+    movl %eax, -16(%ebp)
+    xorl $0x9E3779B9, %eax
+    movl %eax, -20(%ebp)
+    movl $0x13579BDF, 4(%esp)
+    movl %edx, %ecx
+    testl %ecx, %ecx
+    jz .Llzma32_done
+    movl -16(%ebp), %eax
+    movl -20(%ebp), %ebx
+.balign 16
+.globl loop_lzma_mix_32
+loop_lzma_mix_32:
+    movl %eax, %edx
+    shrl $11, %edx
+    imull -16(%ebp), %edx
+    testl $1, %eax
+    jz .Llzma32_else
+    leal 7(%edx,%ebx,2), %esi
+    movzbl %al, %edi
+    addl %edi, %esi
+    roll $5, %esi
+    jmp .Llzma32_join
+.Llzma32_else:
+    movsbl %bh, %edi
+    leal (%edx,%edi,4), %esi
+    xorl $0x5A5A5A5A, %esi
+    rorl $3, %esi
+.Llzma32_join:
+    xorl 4(%esp), %esi
+    movl %esi, %edx
+    sarl $2, %edx
+    cmpl %ebx, %esi
+    cmovgl %edx, %esi
+    addb %bl, %al
+    xorb %ah, %bl
+    movw %si, %dx
+    movzwl %dx, %edi
+    addl %edi, %ebx
+    xorl %esi, %eax
+    addl %eax, -20(%ebp)
+    xorl %ebx, -16(%ebp)
+    addl $0x01010101, %eax
+    decl %ecx
+    jnz loop_lzma_mix_32
+.Llzma32_done:
+    xorl -20(%ebp), %eax
+    xorl -16(%ebp), %eax
+    xorl %ebx, %eax
+    addl $24, %esp
+    popl %edi
+    popl %esi
+    popl %ebx
+    popl %ebp
+    ret
+
+/* 3) 32-bit SSE2 saxpy_f32_32: scalar float SAXPY -> LLVM LoopVectorize -> NEON fmul.4s + fadd.4s + alias check */
+.balign 16
+.globl fn_saxpy_f32_32
+fn_saxpy_f32_32:
+    /* eax = y, edx = x, ecx = n, xmm0 = alpha */
+    pushl %esi
+    pushl %edi
+    movl %edx, %esi
+    movl %eax, %edi
+    testl %ecx, %ecx
+    jz .Lsaxpy32_done
+.balign 16
+.globl loop_saxpy_f32_32
+loop_saxpy_f32_32:
+    movss (%esi), %xmm1
+    mulss %xmm0, %xmm1
+    addss (%edi), %xmm1
+    movss %xmm1, (%edi)
+    addl $4, %esi
+    addl $4, %edi
+    decl %ecx
+    jnz loop_saxpy_f32_32
+.Lsaxpy32_done:
+    popl %edi
+    popl %esi
+    ret
+
+/* Common 32-bit driver: runs correctness (edges + alias) & optional bench (if [0x30000] != 0) */
+.balign 16
+run_all_32_workloads:
+    pushl %ebp
+    movl %esp, %ebp
+    pushl %ebx
+    pushl %esi
+    pushl %edi
+
+    /* Memory layout in guest RAM:
+     *   0x00040000: int32 g_i32[4096] (16 KiB)
+     *   0x00050000: float g_fx[4096]  (16 KiB)
+     *   0x00060000: float g_fy[4096]  (16 KiB)
+     *   0x00030000: uint32 bench_flag (0=correctness only, 1=run timed bench)
+     *   0x00030100: results[0..7] */
+    xorl %ebx, %ebx
+    movl $0, %edi
+.Ledge_sum:
+    movl edge_counts(,%edi,4), %edx
+    movl $0x00040000, %eax
+    call fn_sum_i32_32
+    imull $131, %ebx, %ebx
+    xorl %eax, %ebx
+    incl %edi
+    cmpl $10, %edi
+    jl .Ledge_sum
+    movl $0x0004000C, %eax          /* misaligned +3 int32s */
+    movl $4093, %edx
+    call fn_sum_i32_32
+    xorl %eax, %ebx
+    movl %ebx, 0x00030100
+
+    xorl %ebx, %ebx
+    movl $0, %edi
+.Ledge_lzma:
+    movl edge_counts(,%edi,4), %edx
+    movl $0xCAFEBAB1, %eax
+    addl %edi, %eax
+    call fn_lzma_mix_32
+    imull $31, %ebx, %ebx
+    xorl %eax, %ebx
+    incl %edi
+    cmpl $10, %edi
+    jl .Ledge_lzma
+    movl %ebx, 0x00030104
+
+    /* SSE2 saxpy_f32_32: edges + full 4096 + overlapping alias (y = x + 1) */
+    movss alpha_pos, %xmm0
+    movl $0, %edi
+.Ledge_saxpy:
+    movl edge_counts(,%edi,4), %ecx
+    movl $0x00060000, %eax
+    movl $0x00050000, %edx
+    call fn_saxpy_f32_32
+    incl %edi
+    cmpl $10, %edi
+    jl .Ledge_saxpy
+    movss alpha_neg, %xmm0
+    movl $0x00060000, %eax
+    movl $0x00050000, %edx
+    movl $4096, %ecx
+    call fn_saxpy_f32_32
+    /* Forward overlap alias: y = 0x60004, x = 0x60000, n = 256 */
+    movss alpha_alias, %xmm0
+    movl $0x00060004, %eax
+    movl $0x00060000, %edx
+    movl $256, %ecx
+    call fn_saxpy_f32_32
+    /* Hash g_fy[0..4095] with fn_sum_i32_32 (interpreting float bits as int32s) */
+    movl $0x00060000, %eax
+    movl $4096, %edx
+    call fn_sum_i32_32
+    movl %eax, 0x00030108
+    /* Also fold g_fy[0]..g_fy[7] XOR for sensitivity to element order */
+    xorl %ebx, %ebx
+    movl $0, %edi
+.Lfy_chk:
+    imull $16777619, %ebx, %ebx
+    xorl 0x00060000(,%edi,4), %ebx
+    incl %edi
+    cmpl $4096, %edi
+    jl .Lfy_chk
+    movl %ebx, 0x0003010C
+
+    /* Optional benchmark phase if [0x00030000] != 0 */
+    cmpl $0, 0x00030000
+    je .Ldone_32_work
+
+    /* Warmup */
+    movl $0x00040000, %eax; movl $4096, %edx; call fn_sum_i32_32
+    movl $0x12345678, %eax; movl $2000, %edx; call fn_lzma_mix_32
+    movss alpha_bench, %xmm0; movl $0x00060000, %eax; movl $0x00050000, %edx; movl $4096, %ecx; call fn_saxpy_f32_32
+
+    /* Bench 0: sum_i32_32 (16000 reps * 4096 int32s = 65.5M int32s) */
+    movl $0x1000, %eax; outl %eax, $0xF5
+    movl $16000, %ebx
+    xorl %edi, %edi
+.Lb_sum32:
+    movl $0x00040000, %eax
+    movl $4096, %edx
+    call fn_sum_i32_32
+    xorl %eax, %edi
+    decl %ebx
+    jnz .Lb_sum32
+    movl $0x2000, %eax; outl %eax, $0xF5
+    movl %edi, 0x00030110
+
+    /* Bench 1: lzma_mix_32 (2000 reps * 4000 iters = 8M iters) */
+    movl $0x1001, %eax; outl %eax, $0xF5
+    movl $2000, %ebx
+    xorl %edi, %edi
+.Lb_lzma32:
+    movl %ebx, %eax
+    movl $4000, %edx
+    call fn_lzma_mix_32
+    xorl %eax, %edi
+    decl %ebx
+    jnz .Lb_lzma32
+    movl $0x2001, %eax; outl %eax, $0xF5
+    movl %edi, 0x00030114
+
+    /* Bench 2: saxpy_f32_32 (12000 reps * 4096 floats = 49.2M floats) */
+    movl $0x1002, %eax; outl %eax, $0xF5
+    movss alpha_bench, %xmm0
+    movl $12000, %ebx
+.Lb_saxpy32:
+    movl $0x00060000, %eax
+    movl $0x00050000, %edx
+    movl $4096, %ecx
+    call fn_saxpy_f32_32
+    decl %ebx
+    jnz .Lb_saxpy32
+    movl $0x2002, %eax; outl %eax, $0xF5
+    movl 0x00060000, %eax
+    movl %eax, 0x00030118
+
+.Ldone_32_work:
+    popl %edi
+    popl %esi
+    popl %ebx
+    popl %ebp
+    ret
+
+.balign 16
+edge_counts:
+    .long 0, 1, 2, 3, 7, 15, 16, 17, 31, 256
+alpha_pos:
+    .float 1.375
+alpha_neg:
+    .float -0.625
+alpha_alias:
+    .float 0.25
+alpha_bench:
+    .float 1.0001
+'''
+
+# ---- WOW64 (Long Mode EFER.LMA=1, Ring-3 CS=0x23 Compat -> Heaven's Gate CS=0x33) Guest ----
+WOW64_GUEST_S = r'''
+.code64
+.text
+.globl _start
+_start:
+    movq $0x00018000, %rax
+    movq %rax, 0x00012004
+    movw $0x002B, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+
+    /* Seed 64-bit R8..R15 AND XMM8..15 sentinels that MUST survive 32-bit WOW64 Tier-3 LLVM execution! */
+    movabsq $0x08080808CAFEBABE, %r8
+    movabsq $0x09090909DEADBEEF, %r9
+    movabsq $0x10101010AAAABBBB, %r10
+    movabsq $0x11111111CCCCDDDD, %r11
+    movabsq $0x1212121200288000, %r12
+    movabsq $0x131313130009FDA0, %r13
+    movabsq $0xFFFFFFFFFFFFFFFF, %r14
+    movabsq $0x15151515ABCD1234, %r15
+    leaq xmm_sent_tbl(%rip), %rax
+    movdqu 0(%rax), %xmm8
+    movdqu 16(%rax), %xmm9
+    movdqu 32(%rax), %xmm10
+    movdqu 48(%rax), %xmm11
+    movdqu 64(%rax), %xmm12
+    movdqu 80(%rax), %xmm13
+    movdqu 96(%rax), %xmm14
+    movdqu 112(%rax), %xmm15
+
+    /* Drop to Ring-3 32-bit Compat Mode (SS=0x2B, RSP=0x88000, RFLAGS=0x3202, CS=0x23) */
+    pushq $0x0000002B
+    pushq $0x00088000
+    pushq $0x00003202
+    pushq $0x00000023
+    pushq $wow64_compat_entry
+    iretq
+
+.balign 16
+wow64_exit64:
+    /* Back in 64-bit Ring-3 (CS=0x33): save R8..R15 & XMM8..15 for host sentinel verification */
+    movq %r8,  0x00030200
+    movq %r9,  0x00030208
+    movq %r10, 0x00030210
+    movq %r11, 0x00030218
+    movq %r12, 0x00030220
+    movq %r13, 0x00030228
+    movq %r14, 0x00030230
+    movq %r15, 0x00030238
+    movdqu %xmm8,  0x00030280
+    movdqu %xmm9,  0x00030290
+    movdqu %xmm10, 0x000302A0
+    movdqu %xmm11, 0x000302B0
+    movdqu %xmm12, 0x000302C0
+    movdqu %xmm13, 0x000302D0
+    movdqu %xmm14, 0x000302E0
+    movdqu %xmm15, 0x000302F0
+    movl $0xCAFE3264, %eax
+    outl %eax, $0xF4
+1:  hlt
+    jmp 1b
+
+.balign 16
+xmm_sent_tbl:
+    .quad 0x0800000011223344, 0x0800000055667788
+    .quad 0x0900000011223344, 0x0900000055667788
+    .quad 0x0A00000011223344, 0x0A00000055667788
+    .quad 0x0B00000011223344, 0x0B00000055667788
+    .quad 0x0C00000011223344, 0x0C00000055667788
+    .quad 0x0D00000011223344, 0x0D00000055667788
+    .quad 0x0E00000011223344, 0x0E00000055667788
+    .quad 0x0F00000011223344, 0x0F00000055667788
+
+.code32
+.balign 16
+wow64_compat_entry:
+    /* If [0x00030004] != 0, run external PE32 test hook at [0x00030004], else standard 32-bit suite */
+    movl 0x00030004, %eax
+    testl %eax, %eax
+    jnz .Lrun_pe32_ext
+    call run_all_32_workloads
+    ljmp $0x0033, $wow64_exit64
+
+.Lrun_pe32_ext:
+    /* Call PE32 page entry: [0x00030004] = fn_pe_sum32, [0x00030008] = fn_pe_saxpy32 */
+    movl $0x00040000, %eax
+    movl $4096, %edx
+    call *0x00030004
+    movl %eax, 0x00030100
+    movss alpha_pos, %xmm0
+    movl $0x00060000, %eax
+    movl $0x00050000, %edx
+    movl $4096, %ecx
+    call *0x00030008
+    movl $0x00060000, %eax
+    movl $4096, %edx
+    call *0x00030004
+    movl %eax, 0x00030104
+    ljmp $0x0033, $wow64_exit64
+''' + KERNELS_32_S
+
+# ---- Legacy32 XP (Non-PAE 32-bit Protected Mode, Ring-3 CS=0x1B, Live Resident x87 State) Guest ----
+LEGACY32_GUEST_S = r'''
+.code32
+.text
+.globl _start
+_start:
+    movl $0x00018000, %eax
+    movl %eax, 0x00012004
+    movl $0x00000010, 0x00012008
+    movw $0x0023, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    pushl $0x00000023
+    pushl $0x00088000
+    pushl $0x00003202
+    pushl $0x0000001B
+    pushl $leg32_user_entry
+    iretl
+
+.balign 16
+leg32_user_entry:
+    /* Push 3 live resident x87 values onto the x87 stack (d8..d15, w8, w9 in Legacy32!) */
+    fninit
+    fldl x87_sent0
+    fldl x87_sent1
+    fldl x87_sent2
+
+    movl 0x00030004, %eax
+    testl %eax, %eax
+    jnz .Lleg_pe32_ext
+    call run_all_32_workloads
+    jmp .Lleg_check_x87
+
+.Lleg_pe32_ext:
+    movl $0x00040000, %eax
+    movl $4096, %edx
+    call *0x00030004
+    movl %eax, 0x00030100
+    movss alpha_pos, %xmm0
+    movl $0x00060000, %eax
+    movl $0x00050000, %edx
+    movl $4096, %ecx
+    call *0x00030008
+    movl $0x00060000, %eax
+    movl $4096, %edx
+    call *0x00030004
+    movl %eax, 0x00030104
+
+.Lleg_check_x87:
+    /* Pop & store x87 stack in reverse order (st0=sent2, st1=sent1, st2=sent0) + status word! */
+    fstpl 0x00030210
+    fstpl 0x00030208
+    fstpl 0x00030200
+    fnstsw %ax
+    movzwl %ax, %eax
+    movl %eax, 0x00030218
+
+    movl $0xCAFE3232, %eax
+    outl %eax, $0xF4
+1:  hlt
+    jmp 1b
+
+.balign 8
+x87_sent0: .double 3.141592653589793
+x87_sent1: .double -271.8281828459045
+x87_sent2: .double 42.625
+''' + KERNELS_32_S
+
+# ---- Unified Bare-Metal Runner for WOW64 (--compat), Legacy32 (--legacy32), and 64-bit PE32+ Live Exec ----
+MODE_RUNNER_C = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "engine_api.h"
+
+#define RAM_BYTES (16u * 1024u * 1024u)
+
+typedef struct {
+    EngineHandle *engine;
+    int exited;
+    uint32_t exit_val;
+    uint64_t t_start[8];
+    uint64_t t_ns[8];
+} Harness;
+
+static uint64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t cb_mmio_r(void *o, uint64_t g, unsigned s) { (void)o; (void)g; (void)s; return ~0ULL; }
+static void cb_mmio_w(void *o, uint64_t g, unsigned s, uint64_t v) { (void)o; (void)g; (void)s; (void)v; }
+static uint32_t cb_port_r(void *o, uint16_t p, unsigned s) { (void)o; (void)p; (void)s; return ~0U; }
+static void cb_port_w(void *o, uint16_t p, unsigned s, uint32_t v) {
+    (void)s;
+    Harness *h = (Harness *)o;
+    if (p == 0xF4) {
+        h->exited = 1;
+        h->exit_val = v;
+        engine_request_exit(h->engine);
+    } else if (p == 0xF5) {
+        uint32_t id = v & 0xFFu;
+        if (id < 8u) {
+            if ((v & 0xF000u) == 0x1000u) h->t_start[id] = mono_ns();
+            else if ((v & 0xF000u) == 0x2000u) h->t_ns[id] = mono_ns() - h->t_start[id];
+        }
+    }
+}
+static bool cb_rdmsr(void *o, uint32_t m, uint64_t *v) { (void)o; (void)m; *v = 0; return true; }
+static bool cb_wrmsr(void *o, uint32_t m, uint64_t v) { (void)o; (void)m; (void)v; return true; }
+static void cb_cpuid(void *o, uint32_t l, uint32_t sl, uint32_t out[4]) { (void)o; (void)l; (void)sl; memset(out, 0, 16); }
+static int cb_ack(void *o) { (void)o; return -1; }
+static bool cb_has_irq(void *o) { (void)o; return false; }
+static bool cb_wfi(void *o, uint64_t d) { (void)o; (void)d; return false; }
+static void cb_eoi(void *o, uint8_t v) { (void)o; (void)v; }
+static void cb_icr(void *o, uint64_t v) { (void)o; (void)v; }
+
+static uint64_t make_desc(uint32_t base, uint32_t lim, uint8_t access, uint8_t gran) {
+    uint64_t d = (lim & 0xFFFFu);
+    d |= ((uint64_t)(base & 0xFFFFFFu)) << 16;
+    d |= ((uint64_t)access) << 40;
+    d |= ((uint64_t)((lim >> 16) & 0xFu)) << 48;
+    d |= ((uint64_t)(gran & 0xFu)) << 52;
+    d |= ((uint64_t)((base >> 24) & 0xFFu)) << 56;
+    return d;
+}
+static void w32(uint8_t *r, uint32_t a, uint32_t v) { memcpy(r + a, &v, 4); }
+static void w64(uint8_t *r, uint32_t a, uint64_t v) { memcpy(r + a, &v, 8); }
+static uint32_t r32(const uint8_t *r, uint32_t a) { uint32_t v; memcpy(&v, r + a, 4); return v; }
+static uint64_t r64(const uint8_t *r, uint32_t a) { uint64_t v; memcpy(&v, r + a, 8); return v; }
+
+static void init_arrays(uint8_t *ram) {
+    uint64_t s = 0x243f6a8885a308d3ULL;
+    int32_t *ia = (int32_t *)(ram + 0x00040000u);
+    float   *fx = (float   *)(ram + 0x00050000u);
+    float   *fy = (float   *)(ram + 0x00060000u);
+    for (int i = 0; i < 4096; i++) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        ia[i] = (int32_t)(s >> 32);
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        fx[i] = (float)((int32_t)(s >> 32) & 0x3FFF) * 0.0009765625f;
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        fy[i] = (float)((int32_t)(s >> 32) & 0x3FFF) * 0.00048828125f;
+    }
+}
+
+int main(int argc, char **argv) {
+    /* argv: <mode: wow64|legacy32|pe64> <guest.bin> <bench:0|1> [pe_page.bin pe_load_va fn0_off fn1_off] */
+    if (argc < 4) return 64;
+    const char *mode = argv[1];
+    const char *guest_path = argv[2];
+    int bench = atoi(argv[3]);
+    int is_leg32 = (strcmp(mode, "legacy32") == 0);
+    int is_wow64 = (strcmp(mode, "wow64") == 0);
+    int is_pe64  = (strcmp(mode, "pe64") == 0);
+
+    Harness h = {0};
+    EngineConfig cfg = {
+        .ram_bytes = RAM_BYTES,
+        .kernel_model = true,
+        .precise_flags = false,
+        .tso = false,
+        .tzcnt_lzcnt = true,
+        .hybrid = false,
+    };
+    EngineMachineOps ops = {
+        .opaque = &h,
+        .mmio_read = cb_mmio_r, .mmio_write = cb_mmio_w,
+        .port_read = cb_port_r, .port_write = cb_port_w,
+        .read_msr = cb_rdmsr,   .write_msr = cb_wrmsr,
+        .cpuid = cb_cpuid,
+        .acknowledge_interrupt = cb_ack,
+        .has_interrupt_waiting = cb_has_irq,
+        .wait_for_interrupt = cb_wfi,
+        .apic_eoi = cb_eoi,     .apic_icr = cb_icr,
+    };
+    h.engine = engine_create(&cfg, &ops);
+    if (!h.engine) return 1;
+    uint8_t *ram = (uint8_t *)engine_ram(h.engine);
+    memset(ram, 0, RAM_BYTES);
+    init_arrays(ram);
+    w32(ram, 0x00030000u, (uint32_t)bench);
+
+    FILE *f = fopen(guest_path, "rb");
+    if (!f) return 2;
+    size_t nr = fread(ram + 0x00100000u, 1, 0x00018000u, f);
+    fclose(f);
+    if (nr == 0) return 3;
+
+    if (argc >= 8) {
+        const char *pe_page = argv[4];
+        uint32_t pe_va = (uint32_t)strtoul(argv[5], NULL, 0);
+        uint32_t fn0 = (uint32_t)strtoul(argv[6], NULL, 0);
+        uint32_t fn1 = (uint32_t)strtoul(argv[7], NULL, 0);
+        FILE *pf = fopen(pe_page, "rb");
+        if (!pf) return 4;
+        size_t pr = fread(ram + pe_va, 1, 4096, pf);
+        fclose(pf);
+        if (pr == 0) return 5;
+        if (is_pe64) {
+            w64(ram, 0x00030008u, (uint64_t)(pe_va + fn0));
+            w64(ram, 0x00030010u, (uint64_t)(pe_va + fn1));
+        } else {
+            w32(ram, 0x00030004u, pe_va + fn0);
+            w32(ram, 0x00030008u, pe_va + fn1);
+        }
+    }
+
+    uint64_t *gdt = (uint64_t *)(ram + 0x00010000u);
+    EngineX86State st = {0};
+    if (is_leg32) {
+        gdt[0] = 0;
+        gdt[1] = make_desc(0, 0xFFFFFu, 0x9A, 0xC);
+        gdt[2] = make_desc(0, 0xFFFFFu, 0x92, 0xC);
+        gdt[3] = make_desc(0, 0xFFFFFu, 0xFA, 0xC);
+        gdt[4] = make_desc(0, 0xFFFFFu, 0xF2, 0xC);
+        gdt[5] = make_desc(0x00012000u, 0x67u, 0x89, 0x0);
+        w32(ram, 0x00020000u, 0x00021007u);
+        for (uint32_t i = 0; i < 512; i++)
+            w32(ram, 0x00021000u + i * 4, (i << 12) | 7u);
+        st.rip = 0x00100000u;
+        st.rflags = 0x002;
+        st.cr0 = 0x80010033u;
+        st.cr3 = 0x00020000u;
+        st.cr4 = (1u << 4) | (1u << 9) | (1u << 10);
+        st.gdt_base = 0x00010000u; st.gdt_limit = 0x2Fu;
+        st.idt_base = 0x00011000u; st.idt_limit = 0x7FFu;
+        st.tss_base = 0x00012000u; st.tss_limit = 0x67u;
+        st.tr = 0x28;
+        st.sel[0] = st.sel[2] = st.sel[3] = st.sel[4] = st.sel[5] = 0x10;
+        st.sel[1] = 0x08;
+        st.cpl = 0;
+        st.compat = 1;
+        st.mxcsr = 0x1F80; st.fcw = 0x037F; st.xcr0 = 1;
+        st.gpr[4] = 0x00018000u;
+    } else {
+        gdt[0] = 0;
+        gdt[1] = make_desc(0, 0xFFFFFu, 0x9A, 0xA);
+        gdt[2] = make_desc(0, 0xFFFFFu, 0x92, 0xC);
+        gdt[3] = 0;
+        gdt[4] = make_desc(0, 0xFFFFFu, 0xFA, 0xC); /* 0x23 R3 compat32 */
+        gdt[5] = make_desc(0, 0xFFFFFu, 0xF2, 0xC); /* 0x2B R3 data */
+        gdt[6] = make_desc(0, 0xFFFFFu, 0xFA, 0xA); /* 0x33 R3 code64 */
+        gdt[7] = make_desc(0x00012000u, 0x67u, 0x89, 0x0);
+        gdt[8] = 0;
+        w64(ram, 0x00020000u, 0x00021007ULL);
+        w64(ram, 0x00021000u, 0x00022007ULL);
+        w64(ram, 0x00022000u, 0x00023007ULL);
+        for (uint32_t i = 0; i < 512; i++)
+            w64(ram, 0x00023000u + i * 8, ((uint64_t)i << 12) | 7ULL);
+        st.rip = 0x00100000ULL;
+        st.rflags = 0x002;
+        st.cr0 = 0x80010033ULL;
+        st.cr3 = 0x00020000ULL;
+        st.cr4 = (1ULL << 5) | (1ULL << 9) | (1ULL << 10) | (1ULL << 18);
+        st.efer = (1ULL << 8) | (1ULL << 10) | (1ULL << 11);
+        st.gdt_base = 0x00010000ULL; st.gdt_limit = 0x47u;
+        st.idt_base = 0x00011000ULL; st.idt_limit = 0x7FFu;
+        st.tss_base = 0x00012000ULL; st.tss_limit = 0x67u;
+        st.tr = 0x38;
+        st.sel[0] = st.sel[2] = st.sel[3] = st.sel[4] = st.sel[5] = 0x10;
+        st.sel[1] = 0x08;
+        st.cpl = 0;
+        st.compat = 0;
+        st.mxcsr = 0x1F80; st.fcw = 0x037F; st.xcr0 = 7;
+        st.gpr[4] = 0x00018000ULL;
+    }
+
+    engine_set_state(h.engine, &st);
+    EngineRunResult rr = engine_run(h.engine);
+    uint32_t want_exit = is_leg32 ? 0xCAFE3232u : (is_wow64 ? 0xCAFE3264u : 0xCAFE6464u);
+    if (rr != ENGINE_RUN_EXIT || !h.exited || h.exit_val != want_exit) {
+        fprintf(stderr, "FAIL mode=%s rr=%d exit=0x%x want=0x%x err=%s\n",
+                mode, rr, h.exit_val, want_exit,
+                engine_error_text(h.engine) ? engine_error_text(h.engine) : "");
+        return 1;
+    }
+
+    if (is_wow64) {
+        static const uint64_t want_r[8] = {
+            0x08080808CAFEBABEULL, 0x09090909DEADBEEFULL,
+            0x10101010AAAABBBBULL, 0x11111111CCCCDDDDULL,
+            0x1212121200288000ULL, 0x131313130009FDA0ULL,
+            0xFFFFFFFFFFFFFFFFULL, 0x15151515ABCD1234ULL,
+        };
+        for (int i = 0; i < 8; i++) {
+            uint64_t got = r64(ram, 0x00030200u + (uint32_t)i * 8u);
+            if (got != want_r[i]) {
+                fprintf(stderr, "FAIL wow64 R%d clobbered want=%016llx got=%016llx\n",
+                        8 + i, (unsigned long long)want_r[i], (unsigned long long)got);
+                return 2;
+            }
+            uint64_t wlo = ((uint64_t)(8 + i) << 56) | 0x11223344ULL;
+            uint64_t whi = ((uint64_t)(8 + i) << 56) | 0x55667788ULL;
+            uint64_t glo = r64(ram, 0x00030280u + (uint32_t)i * 16u);
+            uint64_t ghi = r64(ram, 0x00030288u + (uint32_t)i * 16u);
+            if (glo != wlo || ghi != whi) {
+                fprintf(stderr, "FAIL wow64 XMM%d clobbered want=%016llx:%016llx got=%016llx:%016llx\n",
+                        8 + i, (unsigned long long)whi, (unsigned long long)wlo,
+                        (unsigned long long)ghi, (unsigned long long)glo);
+                return 3;
+            }
+        }
+    } else if (is_leg32) {
+        double want_x87[3] = { 3.141592653589793, -271.8281828459045, 42.625 };
+        for (int i = 0; i < 3; i++) {
+            uint64_t wbits = 0; memcpy(&wbits, &want_x87[i], 8);
+            uint64_t gbits = r64(ram, 0x00030200u + (uint32_t)i * 8u);
+            if (gbits != wbits) {
+                fprintf(stderr, "FAIL legacy32 resident x87[%d] clobbered want=%016llx got=%016llx\n",
+                        i, (unsigned long long)wbits, (unsigned long long)gbits);
+                return 4;
+            }
+        }
+    }
+
+    if (is_pe64) {
+        printf("RESULTS %016llx %016llx\n",
+               (unsigned long long)r64(ram, 0x00030100u),
+               (unsigned long long)r64(ram, 0x00030108u));
+    } else {
+        printf("RESULTS %08x %08x %08x %08x\n",
+               r32(ram, 0x00030100u), r32(ram, 0x00030104u),
+               r32(ram, 0x00030108u), r32(ram, 0x0003010Cu));
+    }
+    if (bench) {
+        printf("BENCH sum_i32_32 %.3f\n", (double)h.t_ns[0] / 1e6);
+        printf("BENCH lzma_mix_32 %.3f\n", (double)h.t_ns[1] / 1e6);
+        printf("BENCH saxpy_f32_32 %.3f\n", (double)h.t_ns[2] / 1e6);
+    }
+    engine_destroy(h.engine);
+    return 0;
+}
+'''
+
+# ---- Bare-metal Ring-3 64-bit host guest to execute an ASLR-relocated PE32+ .text page live ----
+PE_HOST64_S = r'''
+.code64
+.text
+.globl _start
+_start:
+    movq $0x00018000, %rax
+    movq %rax, 0x00012004
+    movw $0x002B, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    pushq $0x0000002B
+    pushq $0x00088000
+    pushq $0x00003202
+    pushq $0x00000033
+    leaq pe64_user_main(%rip), %rax
+    pushq %rax
+    iretq
+
+.balign 16
+pe64_user_main:
+    /* Call PE32+ fn0: sum_i32(rdi=0x40000, rcx=4096) -> rax */
+    movq $0x00040000, %rdi
+    movq $4096, %rcx
+    movq 0x00030008, %r11
+    call *%r11
+    movq %rax, 0x00030100
+
+    /* Call PE32+ fn1: crc_mix(rax=0xCAFEBABE12345678, rcx=4096) -> rax */
+    movabsq $0xCAFEBABE12345678, %rax
+    movq $4096, %rcx
+    movq 0x00030010, %r11
+    call *%r11
+    movq %rax, 0x00030108
+
+    movl $0xCAFE6464, %eax
+    outl %eax, $0xF4
+1:  hlt
+    jmp 1b
+'''
+
+# ---- PE32 (.text page 0 clean + page 1 relocated) and PE32+ (.text page 0 clean + page 1 relocated) payloads ----
+PE32_TEXT_S = r'''
+.code32
+.text
+/* Page 0 (offset 0x0000..0x0FFF): CLEAN hot loops (zero base relocations!) */
+.globl pe32_fn_sum
+pe32_fn_sum:
+    pushl %esi
+    movl %eax, %esi
+    movl %edx, %ecx
+    xorl %eax, %eax
+    testl %ecx, %ecx
+    jz 2f
+.balign 16
+.globl pe32_loop_sum
+pe32_loop_sum:
+    addl (%esi), %eax
+    addl $4, %esi
+    decl %ecx
+    jnz pe32_loop_sum
+2:
+    popl %esi
+    ret
+
+.balign 16
+.globl pe32_fn_saxpy
+pe32_fn_saxpy:
+    pushl %esi
+    pushl %edi
+    movl %edx, %esi
+    movl %eax, %edi
+    testl %ecx, %ecx
+    jz 2f
+.balign 16
+.globl pe32_loop_saxpy
+pe32_loop_saxpy:
+    movss (%esi), %xmm1
+    mulss %xmm0, %xmm1
+    addss (%edi), %xmm1
+    movss %xmm1, (%edi)
+    addl $4, %esi
+    addl $4, %edi
+    decl %ecx
+    jnz pe32_loop_saxpy
+2:
+    popl %edi
+    popl %esi
+    ret
+
+/* Page 1 (offset 0x1000..0x1FFF): RELOCATED page (DataDirectory[5] targets offset 0x1004!) */
+.org 0x1000
+.globl pe32_reloc_fn
+pe32_reloc_fn:
+    movl $0x12345678, %edx
+.balign 16
+.globl pe32_reloc_loop
+pe32_reloc_loop:
+    addl %edx, %eax
+    roll $3, %eax
+    xorl $0x9E3779B9, %eax
+    decl %ecx
+    jnz pe32_reloc_loop
+    ret
+'''
+
+PE64_TEXT_S = r'''
+.code64
+.text
+/* Page 0 (offset 0x0000..0x0FFF): CLEAN 64-bit hot loops (zero base relocations!) */
+.globl pe64_fn_sum
+pe64_fn_sum:
+    xorl %eax, %eax
+    testq %rcx, %rcx
+    jz 2f
+.balign 16
+.globl pe64_loop_sum
+pe64_loop_sum:
+    addl (%rdi), %eax
+    addq $4, %rdi
+    decq %rcx
+    jnz pe64_loop_sum
+2:
+    ret
+
+.balign 16
+.globl pe64_fn_crc
+pe64_fn_crc:
+    movq %rax, %rdx
+    xorq $0x1E3779B9, %rdx
+    testq %rcx, %rcx
+    jz 2f
+.balign 16
+.globl pe64_loop_crc
+pe64_loop_crc:
+    movq %rdx, %r8
+    shrq $1, %rdx
+    testq $1, %r8
+    jz 1f
+    xorq $0x5A5A5A5A, %rdx
+1:
+    rolq $7, %rax
+    addq %rdx, %rax
+    imulq $0x2545F491, %rax, %rax
+    decq %rcx
+    jnz pe64_loop_crc
+2:
+    xorq %rdx, %rax
+    ret
+
+/* Page 1 (offset 0x1000..0x1FFF): RELOCATED page (DataDirectory[5] targets offset 0x1002!) */
+.org 0x1000
+.globl pe64_reloc_fn
+pe64_reloc_fn:
+    movabsq $0x0000000140001000, %rdx
+.balign 16
+.globl pe64_reloc_loop
+pe64_reloc_loop:
+    addq %rdx, %rax
+    rolq $5, %rax
+    xorq $0x13579BDF, %rax
+    decq %rcx
+    jnz pe64_reloc_loop
+    ret
+'''
+
+
+def build_minimal_pe(
+    out_path: Path,
+    is_pe64: bool,
+    image_base: int,
+    text_bytes: bytes,
+    reloc_page_rva: int | None = None,
+    reloc_offset_in_page: int = 0,
+    dynamic_base: bool = True,
+) -> None:
+    """Construct a valid minimal Windows PE32 (0x10B) or PE32+ (0x20B) binary with .text and optional .reloc."""
+    sect_align = 0x1000
+    file_align = 0x200
+    text_rva = 0x1000
+    text_vsize = max(len(text_bytes), 1)
+    text_raw = text_bytes + b"\x00" * ((file_align - (len(text_bytes) % file_align)) % file_align)
+    if len(text_raw) == 0:
+        text_raw = b"\x00" * file_align
+
+    has_reloc = reloc_page_rva is not None
+    reloc_raw = b""
+    reloc_vsize = 0
+    reloc_rva = ((text_rva + text_vsize + sect_align - 1) // sect_align) * sect_align
+    if has_reloc:
+        reloc_type = 10 if is_pe64 else 3  # IMAGE_REL_BASED_DIR64 / IMAGE_REL_BASED_HIGHLOW
+        entry = ((reloc_type & 0xF) << 12) | (reloc_offset_in_page & 0xFFF)
+        block = struct.pack("<IIHH", reloc_page_rva, 12, entry, 0)
+        reloc_vsize = len(block)
+        reloc_raw = block + b"\x00" * ((file_align - (len(block) % file_align)) % file_align)
+
+    num_sections = 2 if has_reloc else 1
+    size_of_headers = file_align
+    text_ptr = size_of_headers
+    reloc_ptr = text_ptr + len(text_raw)
+    size_of_image = reloc_rva + (sect_align if has_reloc else 0)
+    dll_chars = 0x0040 if dynamic_base else 0x0000
+
+    # DOS header (0x80 bytes, e_lfanew = 0x80)
+    dos = bytearray(0x80)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+
+    # COFF FileHeader
+    machine = 0x8664 if is_pe64 else 0x014C
+    opt_size = 240 if is_pe64 else 224
+    coff = struct.pack("<4sHHIIIHH", b"PE\0\0", machine, num_sections, 0, 0, 0, opt_size, 0x0022)
+
+    # OptionalHeader (PE32 or PE32+) with 16 data directories
+    opt = bytearray(opt_size)
+    if is_pe64:
+        struct.pack_into("<HBBIIIIIQIIHHHHHHIIIIHHQQQQII", opt, 0,
+                         0x020B, 14, 0, len(text_raw), 0, 0, text_rva, text_rva,
+                         image_base, sect_align, file_align,
+                         6, 0, 0, 0, 6, 0, 0, size_of_image, size_of_headers, 0,
+                         3, dll_chars, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+        dd_off = 112
+    else:
+        struct.pack_into("<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII", opt, 0,
+                         0x010B, 14, 0, len(text_raw), 0, 0, text_rva, text_rva, 0,
+                         image_base & 0xFFFFFFFF, sect_align, file_align,
+                         5, 1, 0, 0, 5, 1, 0, size_of_image, size_of_headers, 0,
+                         3, dll_chars, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+        dd_off = 96
+
+    if has_reloc:
+        struct.pack_into("<II", opt, dd_off + 5 * 8, reloc_rva, reloc_vsize)
+
+    # Section Headers
+    sh_text = struct.pack("<8sIIIIIIHHI", b".text\0\0\0", text_vsize, text_rva,
+                          len(text_raw), text_ptr, 0, 0, 0, 0, 0x60000020)
+    sh_reloc = b""
+    if has_reloc:
+        sh_reloc = struct.pack("<8sIIIIIIHHI", b".reloc\0\0", reloc_vsize, reloc_rva,
+                               len(reloc_raw), reloc_ptr, 0, 0, 0, 0, 0x42000040)
+
+    hdrs = bytes(dos) + coff + bytes(opt) + sh_text + sh_reloc
+    assert len(hdrs) <= size_of_headers
+    hdrs += b"\x00" * (size_of_headers - len(hdrs))
+    out_path.write_bytes(hdrs + text_raw + reloc_raw)
+
+
 def run_flat(cmd: list[str], extra_env: dict[str, str], label: str) -> tuple[str, dict[str, float], str]:
     env = os.environ.copy()
     for k in list(env):
@@ -874,17 +2127,18 @@ def main() -> int:
 
         # Verify ALL 6 Tier-3 LLVM blocks attached directly via AOT (5 T2 aot_direct + 1 T1 multi-block JMP diamond, compiled=0!)
         t3_summary = next((l for l in t3_err.splitlines() if "[hvdbt-t2-summary]" in l), "")
+        t3_aot_st = parse_aot_summary(t3_err)
         m_aotd = re.search(r"aot_direct=(\d+)", t3_summary)
         m_comp = re.search(r"compiled=(\d+)", t3_summary)
         aot_direct = int(m_aotd.group(1)) if m_aotd else 0
         compiled = int(m_comp.group(1)) if m_comp else -1
-        if aot_direct < 5 or compiled != 0:
-            sys.stderr.write(f"FAIL [tier3-aot] expected aot_direct>=5 and compiled=0, got:\n{t3_err}\n")
+        if aot_direct < 5 or compiled != 0 or t3_aot_st.get("loaded_t3", 0) < 6 or t3_aot_st.get("hits_t3", 0) < 6:
+            sys.stderr.write(f"FAIL [tier3-aot] expected aot_direct>=5, compiled=0, loaded_t3>=6, hits_t3>=6, got:\n{t3_err}\n")
             return 1
 
         print(f"PASS [correctness]: 100% Rosetta 2 bit-for-bit match on ALL 6 kernels + edges(0..1000) + flags + alias + XMM sentinels!")
         print(f"  Checksums: {t3_chk}")
-        print(f"  Tier-3 AOT telemetry (NO T2_EAGER): {t3_summary}")
+        print(f"  Tier-3 AOT telemetry (NO T2_EAGER): loaded_t3={t3_aot_st['loaded_t3']} hits_t3={t3_aot_st['hits_t3']} aot_direct={aot_direct} compiled={compiled}")
 
         # ---- 2b. Existing-Cache Merge Verification (--seed into real engine-run .aot) ----
         seed_aot = work / "seed_t2.aot"
@@ -908,18 +2162,39 @@ def main() -> int:
             sys.stderr.write(f"FAIL [seed-merge] expected replaced>=5 and carried>=1, got:\n{merge_res.stderr}\n")
             return 1
         insp = subprocess.run([str(t3_inject_bin), "--inspect", str(merged_aot)], capture_output=True, text=True, check=True)
+        m_t3c = re.search(r"t3_entry_count=(\d+)", insp.stdout)
+        assert m_t3c and int(m_t3c.group(1)) >= 6 and "[T3/" in insp.stdout, f"unexpected --inspect output:\n{insp.stdout}"
         merged_chk, _, merged_err = run_flat(
             [str(engine_run), str(bench_img), "0"],
             {"ENGINE_FAST_FLAGS": "1", "LC_HVDBT_AOT_CACHE": str(merged_aot), "LC_HVDBT_T2_STATS": "1"},
             "hvdbt-merged-aot",
         )
         m_sum = next((l for l in merged_err.splitlines() if "[hvdbt-t2-summary]" in l), "")
+        m_aot_st = parse_aot_summary(merged_err)
         mm_aotd = re.search(r"aot_direct=(\d+)", m_sum)
         mm_comp = re.search(r"compiled=(\d+)", m_sum)
-        if merged_chk != ro_chk or (int(mm_aotd.group(1)) if mm_aotd else 0) < 5 or (int(mm_comp.group(1)) if mm_comp else -1) != 0:
+        if (merged_chk != ro_chk or (int(mm_aotd.group(1)) if mm_aotd else 0) < 5 or
+                (int(mm_comp.group(1)) if mm_comp else -1) != 0 or m_aot_st.get("hits_t3", 0) < 6):
             sys.stderr.write(f"FAIL [seed-merge-run] mismatch or compile fallback:\n{merged_chk}\n{merged_err}\n")
             return 1
-        print(f"PASS [seed-merge]: Replaced {replaced} T2 blocks & carried {carried} T1 blocks in existing HVDBTAOT v2 cache ({insp.stdout.splitlines()[0].strip()})")
+        print(f"PASS [seed-merge]: Replaced {replaced} T2 blocks & carried {carried} T1 blocks in HVDBTAOT v2 (loaded_t3={m_aot_st['loaded_t3']} hits_t3={m_aot_st['hits_t3']})")
+
+        # ---- 2c. AOT_PRIO_TIER3 Persistence, Contiguous-First Layout, Eviction & Non-Overwrite Unit Test ----
+        aot_unit_c = work / "aot_prio_unit.c"
+        aot_unit_exe = work / "aot_prio_unit"
+        aot_unit_file = work / "aot_prio_unit.aot"
+        aot_unit_c.write_text(AOT_PRIO_UNIT_C)
+        subprocess.run([
+            "xcrun", "clang", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-I", str(hv / "Sources/CEngine"), "-I", str(hv / "Sources/CEngine/include"),
+            str(aot_unit_c), str(hv / ".build/tier3/aot_cache.o"), "-lpthread",
+            "-o", str(aot_unit_exe),
+        ], check=True)
+        u_res = subprocess.run([str(aot_unit_exe), str(aot_unit_file)], capture_output=True, text=True)
+        if u_res.returncode != 0 or "AOT_PRIO_UNIT_OK" not in u_res.stdout:
+            sys.stderr.write(f"FAIL [aot-prio-unit] rc={u_res.returncode}\nSTDOUT:\n{u_res.stdout}\nSTDERR:\n{u_res.stderr}\n")
+            return 1
+        print("PASS [aot-prio-tier3]: 72B v2 header, T3>PINNED>T2>T1 contiguous-first layout, eviction survival, non-overwrite & T2->T3 upgrade verified!")
 
         # ---- 3. Bare-Metal Guest #PF Trap-Safety Verification Inside NEON-Vectorized Tier-3 Block ----
         pf_s, pf_o, pf_bin = work / "pf.S", work / "pf.o", work / "pf.bin"
@@ -973,18 +2248,278 @@ def main() -> int:
             sys.stderr.write(f"FAIL [pf:tier3-aot] mismatch vs Tier-1 reference!\nRef: {pf_ref}\nT3:  {pf_t3}\n{pf_t3_err}\n")
             return 1
         pf_sum = next((l for l in pf_t3_err.splitlines() if "[hvdbt-t2-summary]" in l), "")
+        pf_aot_st = parse_aot_summary(pf_t3_err)
         pm_aotd = re.search(r"aot_direct=(\d+)", pf_sum)
         pm_comp = re.search(r"compiled=(\d+)", pf_sum)
         pf_aotd = int(pm_aotd.group(1)) if pm_aotd else 0
         pf_comp = int(pm_comp.group(1)) if pm_comp else -1
-        if pf_aotd < 1 or pf_comp != 0 or "cnt=1 " not in pf_t3 or "pf_rdi=0000000000090000 pf_rcx=000000000000001c" not in pf_t3:
+        if (pf_aotd < 1 or pf_comp != 0 or pf_aot_st.get("hits_t3", 0) < 1 or
+                "cnt=1 " not in pf_t3 or "pf_rdi=0000000000090000 pf_rcx=000000000000001c" not in pf_t3):
             sys.stderr.write(f"FAIL [pf:tier3-aot] unexpected #PF state or aot_direct:\n{pf_t3}\n{pf_t3_err}\n")
             return 1
-        print(f"PASS [pf-safety]: Mid-array #PF inside NEON-vectorized Tier-3 LLVM block matches Tier-1 BIT-FOR-BIT!")
+        print(f"PASS [pf-safety]: Mid-array #PF inside NEON-vectorized Tier-3 LLVM block matches Tier-1 BIT-FOR-BIT! (hits_t3={pf_aot_st['hits_t3']})")
         print(f"  {pf_t3}")
-        print(f"  Tier-3 #PF telemetry: {pf_sum}")
 
-        # ---- 4. Benchmarks: Rosetta 2 vs HVDBT Tier-2 vs HVDBT Tier-3 LLVM -O3 ----
+        # ---- 3b. 32-bit WOW64 (--compat) & Legacy32 XP (--legacy32) Verification + Benchmarks ----
+        mode_runner_c = work / "mode_runner.c"
+        mode_runner_exe = work / "mode_runner"
+        mode_runner_c.write_text(MODE_RUNNER_C)
+        subprocess.run([
+            "xcrun", "clang", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-target", "arm64-apple-macosx11.0",
+            "-I", str(hv / "Sources/CEngine/include"),
+            str(mode_runner_c), str(lib_engine), "-lc++", "-lpthread",
+            "-L", str(swift_libs), "-L/usr/lib/swift",
+            "-lswiftCompatibility56", "-lswiftCompatibilityConcurrency",
+            "-Wl,-rpath,/usr/lib/swift",
+            "-framework", "Foundation", "-framework", "Hypervisor",
+            "-o", str(mode_runner_exe),
+        ], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--entitlements", str(hv / "Engine.entitlements"), str(mode_runner_exe)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def run_mode_guest(mode: str, guest_bin: Path, bench_flag: int, env_extra: dict[str, str],
+                           label: str, extra_args: list[str] | None = None) -> tuple[str, dict[str, float], str]:
+            env = os.environ.copy()
+            for k in list(env):
+                if k.startswith("LC_HVDBT") or k.startswith("ENGINE_"):
+                    env.pop(k)
+            env.update(env_extra)
+            cmd = [str(mode_runner_exe), mode, str(guest_bin), str(bench_flag)]
+            if extra_args:
+                cmd.extend(extra_args)
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                sys.stderr.write(f"FAIL [{label}] rc={r.returncode}\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}\n")
+                raise SystemExit(1)
+            res_line = next((l for l in r.stdout.splitlines() if l.startswith("RESULTS ")), "")
+            if not res_line:
+                sys.stderr.write(f"FAIL [{label}] missing RESULTS\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}\n")
+                raise SystemExit(1)
+            bmap: dict[str, float] = {}
+            for l in r.stdout.splitlines():
+                if l.startswith("BENCH "):
+                    p = l.split()
+                    bmap[p[1]] = float(p[2])
+            return res_line, bmap, r.stderr
+
+        # Assemble WOW64 (ELF64 with .code64 + .code32) and Legacy32 (ELF32 .code32) guests
+        wow_s, wow_o, wow_bin = work / "wow64.S", work / "wow64.o", work / "wow64.bin"
+        wow_s.write_text(WOW64_GUEST_S)
+        subprocess.run(["xcrun", "clang", "-target", "x86_64-unknown-none-elf", "-c", str(wow_s), "-o", str(wow_o)], check=True)
+        wow_syms = link_elf64_flat(0x00100000, wow_o, wow_bin)
+
+        leg_s, leg_o, leg_bin = work / "leg32.S", work / "leg32.o", work / "leg32.bin"
+        leg_s.write_text(LEGACY32_GUEST_S)
+        subprocess.run(["xcrun", "clang", "-target", "i386-unknown-none-elf", "-c", str(leg_s), "-o", str(leg_o)], check=True)
+        leg_syms = link_elf32_flat(0x00100000, leg_o, leg_bin)
+
+        bench32_tables: dict[str, dict[str, dict[str, list[float]]]] = {}
+        for mode_name, gbin, gsyms, cli_flag in [
+            ("wow64", wow_bin, wow_syms, "--compat"),
+            ("legacy32", leg_bin, leg_syms, "--legacy32"),
+        ]:
+            rips_32 = ",".join(hex(gsyms[s]) for s in ("loop_sum_i32_32", "loop_lzma_mix_32", "loop_saxpy_f32_32"))
+            cold_aot = work / f"{mode_name}_cold_t3.aot"
+            seed32_aot = work / f"{mode_name}_seed_t2.aot"
+            seeded_aot = work / f"{mode_name}_seeded_t3.aot"
+
+            # 1) Cold Tier-3 compile & inject WITHOUT --seed!
+            opt32 = subprocess.run([
+                str(tier3_opt), "--raw", str(gbin), "--base", "0x100000",
+                "--rips", rips_32, cli_flag, "--cpl", "3",
+                "--out", str(cold_aot), "--work-dir", str(work / f"ir_{mode_name}"),
+            ], capture_output=True, text=True, check=True)
+            assert "add.4s" in opt32.stderr, f"Expected 32-bit NEON add.4s in {mode_name}:\n{opt32.stderr}"
+            assert "fmul.4s" in opt32.stderr or "fmla.4s" in opt32.stderr, f"Expected 32-bit NEON fmul.4s/fmla.4s in {mode_name}:\n{opt32.stderr}"
+            if args.verbose:
+                print(opt32.stderr)
+
+            # 2) Verify Tier-1 ref, Tier-2 (+ generate seed), Cold Tier-3 (NO --seed!), and Seeded Tier-3!
+            ref_r, _, _ = run_mode_guest(mode_name, gbin, 0, {"LC_HVDBT_NO_T2": "1", "LC_HVDBT_NO_AOT": "1"}, f"{mode_name}:t1-ref")
+            t2_r, _, _ = run_mode_guest(mode_name, gbin, 0, {"LC_HVDBT_T2_EAGER": "1", "LC_HVDBT_AOT_CACHE": str(seed32_aot)}, f"{mode_name}:t2-seed")
+            assert t2_r == ref_r and seed32_aot.is_file(), f"FAIL [{mode_name}:t2] mismatch:\nRef: {ref_r}\nT2:  {t2_r}"
+
+            # Cold Tier-3 (WITHOUT --seed, WITHOUT T2_EAGER!)
+            cold_r, _, cold_err = run_mode_guest(mode_name, gbin, 0, {"LC_HVDBT_AOT_CACHE": str(cold_aot), "LC_HVDBT_T2_STATS": "1"}, f"{mode_name}:cold-t3")
+            cold_aot_st = parse_aot_summary(cold_err)
+            cold_t2_sum = next((l for l in cold_err.splitlines() if "[hvdbt-t2-summary]" in l), "")
+            cold_comp = int(re.search(r"compiled=(\d+)", cold_t2_sum).group(1)) if re.search(r"compiled=(\d+)", cold_t2_sum) else -1
+            if cold_r != ref_r or cold_aot_st.get("loaded_t3", 0) < 3 or cold_aot_st.get("hits_t3", 0) < 3 or cold_comp != 0:
+                sys.stderr.write(f"FAIL [{mode_name}:cold-t3] Ref={ref_r} Got={cold_r}\n{cold_err}\n")
+                return 1
+
+            # Seeded Tier-3 (WITH --seed!)
+            m32 = subprocess.run([
+                str(tier3_opt), "--raw", str(gbin), "--base", "0x100000",
+                "--rips", rips_32, cli_flag, "--cpl", "3",
+                "--seed", str(seed32_aot), "--out", str(seeded_aot),
+            ], capture_output=True, text=True, check=True)
+            rep32 = int(re.search(r"replaced=(\d+)", m32.stderr).group(1)) if re.search(r"replaced=(\d+)", m32.stderr) else 0
+            car32 = int(re.search(r"carried=(\d+)", m32.stderr).group(1)) if re.search(r"carried=(\d+)", m32.stderr) else 0
+            seed_r, _, seed_err = run_mode_guest(mode_name, gbin, 0, {"LC_HVDBT_AOT_CACHE": str(seeded_aot), "LC_HVDBT_T2_STATS": "1"}, f"{mode_name}:seeded-t3")
+            seed_aot_st = parse_aot_summary(seed_err)
+            seed_t2_sum = next((l for l in seed_err.splitlines() if "[hvdbt-t2-summary]" in l), "")
+            seed_comp = int(re.search(r"compiled=(\d+)", seed_t2_sum).group(1)) if re.search(r"compiled=(\d+)", seed_t2_sum) else -1
+            if seed_r != ref_r or rep32 < 2 or car32 < 1 or seed_aot_st.get("hits_t3", 0) < 3 or seed_comp != 0:
+                sys.stderr.write(f"FAIL [{mode_name}:seeded-t3] rep={rep32} car={car32} Ref={ref_r} Got={seed_r}\n{seed_err}\n")
+                return 1
+
+            sent_note = "R8..R15 + XMM8..15 preserved across Heaven's Gate" if mode_name == "wow64" else "resident x87 st(0..2) preserved"
+            print(f"PASS [32-bit {mode_name}]: Bit-for-bit match on sum_i32_32 + lzma_mix_32 + saxpy_f32_32 ({sent_note})!")
+            print(f"  Cold (no --seed):   loaded_t3={cold_aot_st['loaded_t3']} hits_t3={cold_aot_st['hits_t3']} compiled={cold_comp}")
+            print(f"  Seeded (--seed):    replaced={rep32} carried={car32} hits_t3={seed_aot_st['hits_t3']} compiled={seed_comp}")
+
+            if not args.no_bench:
+                w32_list = ["sum_i32_32", "lzma_mix_32", "saxpy_f32_32"]
+                s32 = {"t2": {w: [] for w in w32_list}, "t3": {w: [] for w in w32_list}}
+                for _ in range(args.runs):
+                    r_t2, b_t2, _ = run_mode_guest(mode_name, gbin, 1, {"LC_HVDBT_T2_EAGER": "1", "LC_HVDBT_NO_AOT": "1"}, f"{mode_name}:bench-t2")
+                    r_t3, b_t3, _ = run_mode_guest(mode_name, gbin, 1, {"LC_HVDBT_AOT_CACHE": str(cold_aot)}, f"{mode_name}:bench-t3")
+                    assert r_t2 == ref_r and r_t3 == ref_r, f"FAIL [{mode_name}:bench] result mismatch!"
+                    for w in w32_list:
+                        s32["t2"][w].append(b_t2[w])
+                        s32["t3"][w].append(b_t3[w])
+                bench32_tables[mode_name] = s32
+
+        # ---- 3c. Direct Windows PE32 & PE32+ (--pe / --pe-dir) Auto-Scan + Reloc Skip + Live Exec ----
+        pe_dir = work / "pe_samples"
+        pe_dir.mkdir()
+
+        # Assemble PE32 .text (clean page 0 + relocated page 1)
+        pe32_s, pe32_o, pe32_raw = work / "pe32_text.S", work / "pe32_text.o", work / "pe32_text.bin"
+        pe32_s.write_text(PE32_TEXT_S)
+        subprocess.run(["xcrun", "clang", "-target", "i386-unknown-none-elf", "-c", str(pe32_s), "-o", str(pe32_o)], check=True)
+        pe32_syms = link_elf32_flat(0x00120000, pe32_o, pe32_raw)
+        pe32_text_bytes = pe32_raw.read_bytes()
+        assert len(pe32_text_bytes) > 0x1000
+        pe32_exe = pe_dir / "sample_wow32.exe"
+        # ImageBase = 0x0011F000, .text RVA = 0x1000 -> preferred VA 0x00120000 (matches Legacy32 direct load!);
+        # Page 1 (RVA 0x2000) has a real HIGHLOW base relocation entry at offset +1 of mov imm32.
+        build_minimal_pe(pe32_exe, is_pe64=False, image_base=0x0011F000,
+                         text_bytes=pe32_text_bytes, reloc_page_rva=0x2000, reloc_offset_in_page=1, dynamic_base=True)
+
+        # Assemble PE32+ .text (clean page 0 + relocated page 1)
+        pe64_s, pe64_o, pe64_raw = work / "pe64_text.S", work / "pe64_text.o", work / "pe64_text.bin"
+        pe64_s.write_text(PE64_TEXT_S)
+        subprocess.run(["xcrun", "clang", "-target", "x86_64-unknown-none-elf", "-c", str(pe64_s), "-o", str(pe64_o)], check=True)
+        pe64_syms = link_elf64_flat(0x140001000, pe64_o, pe64_raw)
+        pe64_text_bytes = pe64_raw.read_bytes()
+        assert len(pe64_text_bytes) > 0x1000
+        pe64_dll = pe_dir / "sample_win64.dll"
+        build_minimal_pe(pe64_dll, is_pe64=True, image_base=0x140000000,
+                         text_bytes=pe64_text_bytes, reloc_page_rva=0x2000, reloc_offset_in_page=2, dynamic_base=True)
+
+        # 0-loop PE32+ (tests clean exit 0 & seed preservation)
+        pe_empty = pe_dir / "empty_noloops.dll"
+        build_minimal_pe(pe_empty, is_pe64=True, image_base=0x180000000,
+                         text_bytes=b"\x31\xC0\xC3", reloc_page_rva=None, dynamic_base=True)
+
+        pe_auto_aot = work / "pe_auto.aot"
+        pe_work_dir = work / "pe_scan_work"
+        pe_cmd = [
+            str(tier3_opt),
+            "--pe-dir", str(pe_dir),
+            "--guest-mode", "auto",
+            "--max-loops", "16",
+            "--jobs", "2",
+            "--tools-dir", str(hv / ".build/tier3"),
+            "--llvm-bin", "/opt/homebrew/opt/llvm/bin",
+            "--progress-json",
+            "--work-dir", str(pe_work_dir),
+            "--out", str(pe_auto_aot),
+        ]
+        pe_res = subprocess.run(pe_cmd, capture_output=True, text=True, check=True)
+        prog_lines = [json.loads(l) for l in pe_res.stdout.splitlines() if l.strip()]
+        assert prog_lines and prog_lines[-1]["stage"] == "done", f"bad --progress-json:\n{pe_res.stdout}"
+        done_ev = prog_lines[-1]
+        assert done_ev["scanned_files"] == 3, f"expected 3 scanned PEs, got {done_ev}"
+        assert done_ev["lifted"] == 4 and done_ev["compiled"] == 4 and done_ev["injected"] == 4, (
+            f"expected exactly 4 clean loops (2 PE32 + 2 PE32+, 2 relocated loops skipped), got {done_ev}\nSTDERR:\n{pe_res.stderr}"
+        )
+
+        # Inspect manifests to prove relocated pages were skipped & reloc-page loops were NOT lifted!
+        reloc_skipped_total = 0
+        lifted_rips: set[int] = set()
+        for mf in sorted(pe_work_dir.glob("pe_*/manifest.json")):
+            mdata = json.loads(mf.read_text())
+            reloc_skipped_total += int(mdata.get("skipped_reloc_pages", 0))
+            for lp in mdata.get("loops", []):
+                lifted_rips.add(int(lp["head_rip"]))
+        assert reloc_skipped_total == 2, f"expected 2 skipped reloc pages (1 PE32 + 1 PE32+), got {reloc_skipped_total}"
+        assert pe32_syms["pe32_reloc_loop"] not in lifted_rips, "PE32 relocated-page loop MUST be skipped!"
+        assert pe64_syms["pe64_reloc_loop"] not in lifted_rips, "PE32+ relocated-page loop MUST be skipped!"
+        assert pe32_syms["pe32_loop_sum"] in lifted_rips and pe32_syms["pe32_loop_saxpy"] in lifted_rips
+        assert pe64_syms["pe64_loop_sum"] in lifted_rips and pe64_syms["pe64_loop_crc"] in lifted_rips
+
+        # Test 0-loop PE clean exit-0 + seed preservation
+        pe_zero_out = work / "pe_zero_preserved.aot"
+        z_res = subprocess.run([
+            str(tier3_opt), "--pe", str(pe_empty), "--seed", str(pe_auto_aot),
+            "--out", str(pe_zero_out), "--progress-json",
+        ], capture_output=True, text=True, check=True)
+        z_done = json.loads(z_res.stdout.splitlines()[-1])
+        assert z_done["stage"] == "done" and z_done["injected"] == 0
+        assert pe_zero_out.read_bytes() == pe_auto_aot.read_bytes(), "0-loop PE must preserve --seed to --out!"
+
+        # Test --guest-mode legacy32 on --pe-dir (skips PE32+, injects PE32 with AOT_FLAG_LEGACY32!)
+        pe_leg32_aot = work / "pe_leg32.aot"
+        leg_pe_res = subprocess.run([
+            str(tier3_opt), "--pe-dir", str(pe_dir), "--guest-mode", "legacy32",
+            "--max-loops", "16", "--jobs", "2", "--progress-json", "--out", str(pe_leg32_aot),
+        ], capture_output=True, text=True, check=True)
+        leg_pe_done = json.loads(leg_pe_res.stdout.splitlines()[-1])
+        assert leg_pe_done["scanned_files"] == 1 and leg_pe_done["injected"] >= 2, f"unexpected legacy32 PE scan: {leg_pe_done}"
+        leg_pe_insp = subprocess.run([str(t3_inject_bin), "--inspect", str(pe_leg32_aot)], capture_output=True, text=True, check=True)
+        assert "[T3/leg32]" in leg_pe_insp.stdout, f"expected [T3/leg32] in {leg_pe_insp.stdout}"
+
+        # LIVE HybridHypervisor execution of auto-scanned PE32 & PE32+ clean .text pages!
+        pe32_page0 = work / "pe32_page0.bin"
+        pe32_page0.write_bytes(pe32_text_bytes[:4096].ljust(4096, b"\x00"))
+        pe64_page0 = work / "pe64_page0.bin"
+        pe64_page0.write_bytes(pe64_text_bytes[:4096].ljust(4096, b"\x00"))
+
+        pe32_fn0_off = pe32_syms["pe32_fn_sum"] - 0x00120000
+        pe32_fn1_off = pe32_syms["pe32_fn_saxpy"] - 0x00120000
+        pe64_fn0_off = pe64_syms["pe64_fn_sum"] - 0x140001000
+        pe64_fn1_off = pe64_syms["pe64_fn_crc"] - 0x140001000
+
+        # 1) Live PE32 under WOW64 at ASLR-SHIFTED VA 0x00130000 (PE preferred was 0x00120000, delta=+0x10000!)
+        pe32_wow_args = [str(pe32_page0), "0x00130000", hex(pe32_fn0_off), hex(pe32_fn1_off)]
+        pe32_wow_ref, _, _ = run_mode_guest("wow64", wow_bin, 0, {"LC_HVDBT_NO_T2": "1", "LC_HVDBT_NO_AOT": "1"}, "pe32:wow64-ref", pe32_wow_args)
+        pe32_wow_t3, _, pe32_wow_err = run_mode_guest("wow64", wow_bin, 0, {"LC_HVDBT_AOT_CACHE": str(pe_auto_aot), "LC_HVDBT_T2_STATS": "1"}, "pe32:wow64-t3", pe32_wow_args)
+        pe32_wow_st = parse_aot_summary(pe32_wow_err)
+        assert pe32_wow_t3 == pe32_wow_ref and pe32_wow_st.get("hits_t3", 0) >= 2, (
+            f"FAIL [pe32:wow64-aslr] ref={pe32_wow_ref} got={pe32_wow_t3}\n{pe32_wow_err}"
+        )
+
+        # 2) Live PE32 under Legacy32 XP at preferred VA 0x00120000 (delta=0)
+        pe32_leg_args = [str(pe32_page0), "0x00120000", hex(pe32_fn0_off), hex(pe32_fn1_off)]
+        pe32_leg_ref, _, _ = run_mode_guest("legacy32", leg_bin, 0, {"LC_HVDBT_NO_T2": "1", "LC_HVDBT_NO_AOT": "1"}, "pe32:leg32-ref", pe32_leg_args)
+        pe32_leg_t3, _, pe32_leg_err = run_mode_guest("legacy32", leg_bin, 0, {"LC_HVDBT_AOT_CACHE": str(pe_leg32_aot), "LC_HVDBT_T2_STATS": "1"}, "pe32:leg32-t3", pe32_leg_args)
+        pe32_leg_st = parse_aot_summary(pe32_leg_err)
+        assert pe32_leg_t3 == pe32_leg_ref and pe32_leg_st.get("hits_t3", 0) >= 2, (
+            f"FAIL [pe32:leg32] ref={pe32_leg_ref} got={pe32_leg_t3}\n{pe32_leg_err}"
+        )
+
+        # 3) Live PE32+ under 64-bit Ring-3 at ASLR-SHIFTED VA 0x00130000 (PE preferred was 0x140001000!)
+        pe64_host_s, pe64_host_o, pe64_host_bin = work / "pe_host64.S", work / "pe_host64.o", work / "pe_host64.bin"
+        pe64_host_s.write_text(PE_HOST64_S)
+        subprocess.run(["xcrun", "clang", "-target", "x86_64-unknown-none-elf", "-c", str(pe64_host_s), "-o", str(pe64_host_o)], check=True)
+        link_elf64_flat(0x00100000, pe64_host_o, pe64_host_bin)
+        pe64_args = [str(pe64_page0), "0x00130000", hex(pe64_fn0_off), hex(pe64_fn1_off)]
+        pe64_ref, _, _ = run_mode_guest("pe64", pe64_host_bin, 0, {"LC_HVDBT_NO_T2": "1", "LC_HVDBT_NO_AOT": "1"}, "pe64:ref", pe64_args)
+        pe64_t3, _, pe64_err = run_mode_guest("pe64", pe64_host_bin, 0, {"LC_HVDBT_AOT_CACHE": str(pe_auto_aot), "LC_HVDBT_T2_STATS": "1"}, "pe64:t3", pe64_args)
+        pe64_st = parse_aot_summary(pe64_err)
+        assert pe64_t3 == pe64_ref and pe64_st.get("hits_t3", 0) >= 2, (
+            f"FAIL [pe64:aslr] ref={pe64_ref} got={pe64_t3}\n{pe64_err}"
+        )
+
+        print("PASS [pe-autoscan]: Direct PE32 & PE32+ --pe-dir auto-scan + DYNAMIC_BASE reloc-page skip + 0-loop preservation + LIVE ASLR hits_t3!")
+        print(f"  Auto-scan JSON:     scanned={done_ev['scanned_files']} lifted={done_ev['lifted']} compiled={done_ev['compiled']} injected={done_ev['injected']} skipped_reloc_pages={reloc_skipped_total}")
+        print(f"  Live ASLR hits_t3:  PE32(WOW64 ASLR)={pe32_wow_st['hits_t3']} PE32(Legacy32)={pe32_leg_st['hits_t3']} PE32+(Win64 ASLR)={pe64_st['hits_t3']}")
+
+        # ---- 4. Benchmarks: Rosetta 2 vs HVDBT Tier-2 vs HVDBT Tier-3 LLVM -O3 (64-bit + 32-bit WOW64/Legacy32) ----
         if not args.no_bench:
             workloads = [
                 "poly_crc_hash",
@@ -1008,7 +2543,7 @@ def main() -> int:
                     for w in workloads:
                         samples[name][w].append(b[w])
 
-            print(f"\n=== Benchmark Results (Median of {args.runs} runs) ===")
+            print(f"\n=== 64-bit Benchmark Results (Median of {args.runs} runs) ===")
             print("| Workload | Rosetta 2 | HVDBT Tier-2 | HVDBT Tier-3 LLVM -O3 | T3 Speedup vs T2 | T3 vs Rosetta |")
             print("|---|---:|---:|---:|---:|---:|")
             for w in workloads:
@@ -1018,6 +2553,17 @@ def main() -> int:
                 spd_t2 = t2 / t3 if t3 > 0 else 0.0
                 vs_ro = ro / t3 if t3 > 0 else 0.0
                 print(f"| `{w}` | {ro:.2f} ms | {t2:.2f} ms | **{t3:.2f} ms** | **{spd_t2:.2f}x** | **{vs_ro:.2f}x** |")
+
+            print(f"\n=== 32-bit WOW64 & Legacy32 Benchmark Results (Median of {args.runs} runs) ===")
+            print("| Mode / Workload | HVDBT Tier-2 | HVDBT Tier-3 LLVM -O3 | T3 Speedup vs T2 |")
+            print("|---|---:|---:|---:|")
+            for mode_name in ("wow64", "legacy32"):
+                s32 = bench32_tables[mode_name]
+                for w in ("sum_i32_32", "lzma_mix_32", "saxpy_f32_32"):
+                    t2 = statistics.median(s32["t2"][w])
+                    t3 = statistics.median(s32["t3"][w])
+                    spd = t2 / t3 if t3 > 0 else 0.0
+                    print(f"| `{mode_name}/{w}` | {t2:.2f} ms | **{t3:.2f} ms** | **{spd:.2f}x** |")
 
     return 0
 

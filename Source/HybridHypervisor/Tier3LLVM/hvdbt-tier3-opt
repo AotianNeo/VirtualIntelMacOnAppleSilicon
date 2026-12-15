@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """hvdbt-tier3-opt: End-to-end Offline Tier-3 LLVM 23 AOT Optimizer for HVDBT.
 
-Lifts hot x86-64 loops -> LLVM 23 SSA IR -> opt -O3 -> llc (apple-m4) ->
-HVDBT EL0 ABI wrapper -> HVDBTAOT v2 cache file (.aot).
+Lifts hot x86 / x86-64 loops (Mach-O, flat raw, or Windows PE32 / PE32+)
+-> LLVM 23 SSA IR -> opt -O3 -> llc (apple-m4) -> HVDBT EL0 ABI wrapper
+-> HVDBTAOT v2 cache file (.aot) with AOT_PRIO_TIER3 persistence.
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import os
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,8 +24,23 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 import t3_compile
 
+AOT_FLAG_LEGACY32 = 1 << 6
 
-def ensure_tools_built() -> tuple[Path, Path]:
+
+def ensure_tools_built(tools_dir: Path | None = None) -> tuple[Path, Path]:
+    if tools_dir is not None:
+        t3_lift = tools_dir / "t3_lift"
+        t3_inject = tools_dir / "t3_aot_inject"
+        if not t3_lift.is_file() or not t3_inject.is_file():
+            sys.exit(f"error: t3_lift / t3_aot_inject not found in --tools-dir {tools_dir}")
+        return t3_lift, t3_inject
+
+    # Check bundled tools right beside hvdbt-tier3-opt BEFORE falling back to .build/tier3 + make.
+    bundled_lift = HERE / "t3_lift"
+    bundled_inject = HERE / "t3_aot_inject"
+    if bundled_lift.is_file() and bundled_inject.is_file():
+        return bundled_lift, bundled_inject
+
     out_dir = HERE.parent / ".build/tier3"
     t3_lift = out_dir / "t3_lift"
     t3_inject = out_dir / "t3_aot_inject"
@@ -29,27 +49,125 @@ def ensure_tools_built() -> tuple[Path, Path]:
     return t3_lift, t3_inject
 
 
+def detect_pe_arch(pe_path: Path) -> str | None:
+    """Return 'pe32', 'pe32+', or None if not a valid x86/x86-64 PE file."""
+    try:
+        with pe_path.open("rb") as f:
+            dos = f.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return None
+            (e_lfanew,) = struct.unpack_from("<I", dos, 60)
+            if e_lfanew < 64 or e_lfanew > (16 << 20):
+                return None
+            f.seek(e_lfanew)
+            hdr = f.read(26)
+            if len(hdr) < 26 or hdr[:4] != b"PE\0\0":
+                return None
+            machine = struct.unpack_from("<H", hdr, 4)[0]
+            opt_magic = struct.unpack_from("<H", hdr, 24)[0]
+            if opt_magic == 0x020B and machine == 0x8664:
+                return "pe32+"
+            if opt_magic == 0x010B and machine == 0x014C:
+                return "pe32"
+            return None
+    except OSError:
+        return None
+
+
+def seed_has_legacy32(seed_path: Path | None) -> bool:
+    """Inspect an existing HVDBTAOT v2 seed file to see if any record has AOT_FLAG_LEGACY32."""
+    if not seed_path or not seed_path.is_file():
+        return False
+    try:
+        raw = seed_path.read_bytes()
+        if len(raw) < 72:
+            return False
+        magic, ver, hbytes, _abi, buckets, _entries, _t2, _pin, idx_off, _pay_off, file_bytes, _crc = (
+            struct.unpack_from("<8sIIQIIIIQQQQ", raw, 0)
+        )
+        if magic != b"HVDBTAOT" or ver != 2 or hbytes != 72 or file_bytes != len(raw):
+            return False
+        for i in range(buckets):
+            pos = idx_off + i * 16
+            if pos + 16 > len(raw):
+                break
+            _kh, rec_off = struct.unpack_from("<QQ", raw, pos)
+            if rec_off == 0 or rec_off + 24 > len(raw):
+                continue
+            flags = struct.unpack_from("<H", raw, rec_off + 22)[0]
+            if flags & AOT_FLAG_LEGACY32:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def emit_progress(enabled: bool, payload: dict) -> None:
+    if enabled:
+        print(json.dumps(payload, separators=(",", ":")), flush=True)
+
+
+def collect_pe_files(pe_list: list[Path], pe_dirs: list[Path]) -> list[Path]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in pe_list:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            out.append(p)
+    for d in pe_dirs:
+        if not d.is_dir():
+            continue
+        candidates = sorted(
+            (p for p in d.rglob("*") if p.is_file() and p.suffix.lower() in (".exe", ".dll")),
+            key=lambda p: str(p).lower(),
+        )
+        for p in candidates:
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                out.append(p)
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="HVDBT Offline Tier-3 LLVM 23 Optimizer")
     ap.add_argument("--image", type=Path, help="x86-64 Mach-O image")
-    ap.add_argument("--raw", type=Path, help="Raw flat x86-64 binary")
+    ap.add_argument("--raw", type=Path, help="Raw flat x86/x86-64 binary")
     ap.add_argument("--base", help="Base VA for --raw (hex)")
+    ap.add_argument("--pe", action="append", default=[], type=Path, help="Windows PE32 / PE32+ executable or DLL (repeatable)")
+    ap.add_argument("--pe-dir", action="append", default=[], type=Path, help="Directory of Windows PE32 / PE32+ (.exe/.dll) files")
+    ap.add_argument("--guest-mode", choices=("auto", "win64", "wow64", "legacy32"), default="auto",
+                    help="Target guest mode for PE scanning (default: auto)")
+    ap.add_argument("--compat", action="store_true", help="Lift 32-bit WOW64 compat mode (for --raw/--pe)")
+    ap.add_argument("--legacy32", action="store_true", help="Lift 32-bit Legacy32 XP protected mode (for --raw/--pe)")
+    ap.add_argument("--allow-reloc-pages", action="store_true", help="Allow scanning PE pages with base relocations")
+    ap.add_argument("--max-loops", type=int, default=64, help="Maximum total loops to lift in PE auto-scan mode (default: 64)")
+    ap.add_argument("--jobs", type=int, default=2, help="Parallel LLVM opt+llc worker count (default: 2)")
     ap.add_argument("--syms", help="Comma-separated symbol names containing target loops")
     ap.add_argument("--rips", help="Comma-separated hex loop head RIPs")
     ap.add_argument("--out", required=True, type=Path, help="Output HVDBTAOT .aot cache path")
     ap.add_argument("--seed", type=Path, help="Optional existing .aot cache to inherit mode_bits/carry blocks")
     ap.add_argument("--cpl", type=int, default=3)
+    ap.add_argument("--no-tzcnt", action="store_true", help="Do not set AOT_MODE_TZCNT_LZCNT in cold default mode_bits")
+    ap.add_argument("--hybrid", action="store_true", help="Set AOT_MODE_HYBRID in cold default mode_bits")
+    ap.add_argument("--smp", action="store_true", help="Set AOT_MODE_SMP in cold default mode_bits")
     ap.add_argument("--mode-bits", help="Override AotKey.mode_bits (hex)")
     ap.add_argument("--flags", help="Override AotKey.flags (hex)")
     ap.add_argument("--mcpu", default="apple-m4")
     ap.add_argument("--opt-passes", default="default<O3>")
+    ap.add_argument("--tools-dir", type=Path, help="Directory containing prebuilt t3_lift and t3_aot_inject")
+    ap.add_argument("--llvm-bin", type=Path, help="Path to LLVM bin directory (opt, llc, llvm-objdump)")
     ap.add_argument("--no-chunk", action="store_true", help="Disable page-safe chunk loop in wrapper")
     ap.add_argument("--work-dir", type=Path, help="Keep intermediate .ll/.opt.ll/.o/.t3bin.json here")
+    ap.add_argument("--progress-json", action="store_true", help="Emit single-line JSON progress updates to stdout")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
-    if not args.image and not args.raw:
-        sys.exit("error: specify --image or --raw")
+    pe_mode = bool(args.pe or args.pe_dir)
+    if not args.image and not args.raw and not pe_mode:
+        sys.exit("error: specify --image, --raw, --pe, or --pe-dir")
+
     targets: list[tuple[str, str]] = []
     if args.syms:
         for s in args.syms.split(","):
@@ -61,10 +179,11 @@ def main() -> int:
             r = r.strip()
             if r:
                 targets.append(("rip", r))
-    if not targets:
+
+    if not pe_mode and not targets:
         sys.exit("error: specify --syms and/or --rips")
 
-    t3_lift, t3_inject = ensure_tools_built()
+    t3_lift, t3_inject = ensure_tools_built(args.tools_dir)
 
     tmp_ctx = None
     if args.work_dir:
@@ -75,37 +194,210 @@ def main() -> int:
         work = Path(tmp_ctx.name)
 
     try:
+        compile_jobs: list[tuple[Path, Path, Path]] = []  # (ll_path, meta_path, out_json)
+        scanned_files = 0
+        auto_pe_scan = pe_mode and not targets
+
+        if auto_pe_scan:
+            pe_files = collect_pe_files(args.pe, args.pe_dir)
+            seed_leg32 = seed_has_legacy32(args.seed) if args.guest_mode == "auto" else False
+            remaining_budget = max(0, args.max_loops)
+
+            for f_idx, pe_path in enumerate(pe_files):
+                if remaining_budget <= 0:
+                    break
+                arch = detect_pe_arch(pe_path)
+                if arch is None:
+                    continue
+                if args.guest_mode == "legacy32" and arch == "pe32+":
+                    continue
+
+                scanned_files += 1
+                pe_work = work / f"pe_{f_idx}"
+                pe_work.mkdir(parents=True, exist_ok=True)
+                manifest_path = pe_work / "manifest.json"
+
+                lift_cmd = [
+                    str(t3_lift),
+                    "--pe", str(pe_path),
+                    "--scan-pe",
+                    "--max-loops", str(remaining_budget),
+                    "--out-dir", str(pe_work),
+                    "--out-manifest", str(manifest_path),
+                ]
+                if args.allow_reloc_pages:
+                    lift_cmd.append("--allow-reloc-pages")
+
+                if arch == "pe32":
+                    if args.legacy32 or args.guest_mode == "legacy32" or (args.guest_mode == "auto" and seed_leg32):
+                        lift_cmd.append("--legacy32")
+                    else:
+                        lift_cmd.append("--compat")
+
+                res = subprocess.run(lift_cmd, check=False)
+                if res.returncode != 0 or not manifest_path.is_file():
+                    sys.stderr.write(f"[hvdbt-tier3-opt] warn: scan failed for {pe_path} (rc={res.returncode}), skipping\n")
+                    continue
+
+                man = json.loads(manifest_path.read_text())
+                loops = man.get("loops", [])
+                for l_idx, lp in enumerate(loops):
+                    ll_p = Path(lp["ll"])
+                    meta_p = Path(lp["meta"])
+                    out_j = pe_work / f"loop_{l_idx}.t3bin.json"
+                    compile_jobs.append((ll_p, meta_p, out_j))
+                remaining_budget = max(0, args.max_loops - len(compile_jobs))
+                emit_progress(args.progress_json, {
+                    "stage": "scan",
+                    "file": str(pe_path),
+                    "scanned_files": scanned_files,
+                    "lifted": len(compile_jobs),
+                })
+        else:
+            # Explicit --syms / --rips targeting (--image, --raw, or single --pe)
+            if pe_mode:
+                scanned_files = 1
+                pe_path = args.pe[0]
+            for idx, (kind, val) in enumerate(targets):
+                tag = f"loop_{idx}_{val.replace('0x', '')}"
+                ll_path = work / f"{tag}.ll"
+                meta_path = work / f"{tag}.meta.json"
+                out_json = work / f"{tag}.t3bin.json"
+
+                lift_cmd = [str(t3_lift)]
+                if args.raw:
+                    lift_cmd += ["--raw", str(args.raw), "--base", args.base or "0x100000"]
+                elif pe_mode:
+                    lift_cmd += ["--pe", str(args.pe[0])]
+                    if args.allow_reloc_pages:
+                        lift_cmd.append("--allow-reloc-pages")
+                else:
+                    lift_cmd += ["--image", str(args.image)]
+
+                if args.legacy32 or args.guest_mode == "legacy32":
+                    lift_cmd.append("--legacy32")
+                elif args.compat or args.guest_mode == "wow64":
+                    lift_cmd.append("--compat")
+                elif pe_mode and args.guest_mode == "auto" and detect_pe_arch(args.pe[0]) == "pe32" and seed_has_legacy32(args.seed):
+                    lift_cmd.append("--legacy32")
+
+                if kind == "sym":
+                    lift_cmd += ["--sym", val]
+                else:
+                    lift_cmd += ["--rip", val]
+                lift_cmd += ["--out-ll", str(ll_path), "--out-meta", str(meta_path)]
+                subprocess.run(lift_cmd, check=True)
+                compile_jobs.append((ll_path, meta_path, out_json))
+
+        lifted_total = len(compile_jobs)
+
+        # Handle 0 liftable loops cleanly (exit 0, preserve --seed to --out if present)
+        if lifted_total == 0:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            if args.seed and args.seed.is_file():
+                if args.seed.resolve() != args.out.resolve():
+                    shutil.copy2(args.seed, args.out)
+            emit_progress(args.progress_json, {
+                "stage": "done",
+                "scanned_files": scanned_files,
+                "lifted": 0,
+                "compiled": 0,
+                "injected": 0,
+                "out": str(args.out),
+            })
+            return 0
+
+        # Compile lifted loops with LLVM 23 (parallel via ThreadPoolExecutor)
         t3bin_paths: list[Path] = []
-        for idx, (kind, val) in enumerate(targets):
-            tag = f"loop_{idx}_{val.replace('0x', '')}"
-            ll_path = work / f"{tag}.ll"
-            meta_path = work / f"{tag}.meta.json"
-            out_json = work / f"{tag}.t3bin.json"
+        keep_temps = bool(args.work_dir)
+        max_workers = max(1, min(args.jobs, lifted_total))
 
-            lift_cmd = [str(t3_lift)]
-            if args.raw:
-                lift_cmd += ["--raw", str(args.raw), "--base", args.base or "0x100000"]
-            else:
-                lift_cmd += ["--image", str(args.image)]
-            if kind == "sym":
-                lift_cmd += ["--sym", val]
-            else:
-                lift_cmd += ["--rip", val]
-            lift_cmd += ["--out-ll", str(ll_path), "--out-meta", str(meta_path)]
-            subprocess.run(lift_cmd, check=True)
-
+        def _run_one(job: tuple[Path, Path, Path]) -> Path:
+            ll_p, meta_p, out_j = job
             t3_compile.compile_loop(
-                ll_path, meta_path, out_json,
+                ll_p, meta_p, out_j,
                 mcpu=args.mcpu, opt_pipeline=args.opt_passes,
                 disable_chunking=args.no_chunk,
-                keep_temps=bool(args.work_dir),
+                keep_temps=keep_temps,
                 verbose=args.verbose,
+                llvm_bin=args.llvm_bin,
             )
-            t3bin_paths.append(out_json.with_suffix(".t3bin"))
+            return out_j.with_suffix(".t3bin")
 
+        if max_workers == 1:
+            for done_i, job in enumerate(compile_jobs, 1):
+                try:
+                    t3bin_paths.append(_run_one(job))
+                except Exception as exc:
+                    if auto_pe_scan:
+                        sys.stderr.write(f"[hvdbt-tier3-opt] warn: compile skipped for {job[0].name}: {exc}\n")
+                    else:
+                        raise
+                emit_progress(args.progress_json, {
+                    "stage": "compile",
+                    "completed": done_i,
+                    "total": lifted_total,
+                    "compiled": len(t3bin_paths),
+                })
+        else:
+            done_i = 0
+            results_ordered: list[Path | None] = [None] * lifted_total
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                fut_map = {pool.submit(_run_one, job): idx for idx, job in enumerate(compile_jobs)}
+                for fut in as_completed(fut_map):
+                    idx = fut_map[fut]
+                    done_i += 1
+                    try:
+                        results_ordered[idx] = fut.result()
+                    except Exception as exc:
+                        if auto_pe_scan:
+                            sys.stderr.write(f"[hvdbt-tier3-opt] warn: compile skipped for {compile_jobs[idx][0].name}: {exc}\n")
+                        else:
+                            raise
+                    emit_progress(args.progress_json, {
+                        "stage": "compile",
+                        "completed": done_i,
+                        "total": lifted_total,
+                        "compiled": sum(1 for r in results_ordered if r is not None),
+                    })
+            t3bin_paths = [r for r in results_ordered if r is not None]
+
+        compiled_total = len(t3bin_paths)
+        if compiled_total == 0:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            if args.seed and args.seed.is_file():
+                if args.seed.resolve() != args.out.resolve():
+                    shutil.copy2(args.seed, args.out)
+            emit_progress(args.progress_json, {
+                "stage": "done",
+                "scanned_files": scanned_files,
+                "lifted": lifted_total,
+                "compiled": 0,
+                "injected": 0,
+                "out": str(args.out),
+            })
+            return 0
+
+        emit_progress(args.progress_json, {
+            "stage": "inject",
+            "blocks": compiled_total,
+            "out": str(args.out),
+        })
+
+        args.out.parent.mkdir(parents=True, exist_ok=True)
         inj_cmd = [str(t3_inject), "--out", str(args.out), "--cpl", str(args.cpl)]
-        if args.seed:
+        if args.seed and args.seed.is_file():
             inj_cmd += ["--seed", str(args.seed)]
+        if args.legacy32 or args.guest_mode == "legacy32":
+            inj_cmd.append("--legacy32")
+        elif args.compat:
+            inj_cmd.append("--compat")
+        if args.no_tzcnt:
+            inj_cmd.append("--no-tzcnt")
+        if args.hybrid:
+            inj_cmd.append("--hybrid")
+        if args.smp:
+            inj_cmd.append("--smp")
         if args.mode_bits:
             inj_cmd += ["--mode-bits", args.mode_bits]
         if args.flags:
@@ -113,6 +405,15 @@ def main() -> int:
         for bp in t3bin_paths:
             inj_cmd += ["--block", str(bp)]
         subprocess.run(inj_cmd, check=True)
+
+        emit_progress(args.progress_json, {
+            "stage": "done",
+            "scanned_files": scanned_files,
+            "lifted": lifted_total,
+            "compiled": compiled_total,
+            "injected": compiled_total,
+            "out": str(args.out),
+        })
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()

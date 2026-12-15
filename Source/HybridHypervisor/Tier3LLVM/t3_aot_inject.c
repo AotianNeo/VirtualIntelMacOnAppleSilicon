@@ -24,7 +24,7 @@ typedef struct {
     uint32_t index_buckets;
     uint32_t entry_count;
     uint32_t t2_entry_count;
-    uint32_t flags;
+    uint32_t pinned_entry_count;
     uint64_t index_offset;
     uint64_t payload_offset;
     uint64_t file_bytes;
@@ -59,13 +59,17 @@ _Static_assert(sizeof(DiskIdxSlot) == 16, "DiskIdxSlot mismatch");
 _Static_assert(sizeof(DiskRecHdr) == 64, "DiskRecHdr mismatch");
 
 // Compact binary input produced by t3_compile.py (.t3bin).
+#define T3BIN_FLAG_AS_T1    (1u << 0) // multi-block OP_JMP diamond loop (inject under T1 key, prio=AOT_PRIO_TIER3)
+#define T3BIN_FLAG_COMPAT   (1u << 1) // 32-bit WOW64 compat / Legacy32 (AOT_MODE_COMPAT)
+#define T3BIN_FLAG_LEGACY32 (1u << 2) // 32-bit Legacy32 XP protected mode (AOT_MODE_COMPAT | AOT_FLAG_LEGACY32)
+
 typedef struct __attribute__((packed)) {
     char     magic[8]; // "HVDBTT3B"
     uint64_t head_rip;
     uint16_t page_offset;
     uint16_t min_off;
     uint16_t span_bytes;
-    uint16_t t3_flags; // bit 0: inject as Tier-1 AOT record (for multi-block OP_JMP diamond loops)
+    uint16_t t3_flags; // T3BIN_FLAG_*
     uint32_t code_words;
     uint32_t pcm_count;
     uint32_t reloc_count;
@@ -82,26 +86,32 @@ static bool probe_sysctl_u32(const char *name) {
 #endif
 }
 
-// Compute default engine-run (ENGINE_FAST_FLAGS=1, CPL=3, 64-bit, Tier-2) AotKey mode_bits & flags.
-static void default_mode_and_flags(int cpl, bool precise_flags, bool tzcnt,
+// Compute exact default HybridHypervisor runtime AotKey mode_bits & flags on this Apple Silicon host.
+static void default_mode_and_flags(int cpl, bool compat, bool legacy32,
+                                   bool precise_flags, bool tzcnt,
+                                   bool hybrid, bool smp,
                                    uint32_t *out_mode, uint16_t *out_flags) {
     uint32_t m = (uint32_t)(cpl & 3);
+    if (compat || legacy32) m |= AOT_MODE_COMPAT;
     m |= AOT_MODE_IS_T2;
+    if (smp) m |= AOT_MODE_SMP;
     if (precise_flags) m |= AOT_MODE_PRECISE_FLAGS;
     if (tzcnt) m |= AOT_MODE_TZCNT_LZCNT;
+    if (hybrid) m |= AOT_MODE_HYBRID;
     if (probe_sysctl_u32("hw.optional.arm.FEAT_AFP")) m |= AOT_MODE_FPCR_MERGE;
     m |= AOT_MODE_NATIVE_DAG;
     m |= AOT_MODE_NATIVE_L1;
     m |= AOT_MODE_OPT_PEEP;
     m |= AOT_MODE_OPT_YMM_CACHE;
     if (!precise_flags) m |= AOT_MODE_T2_ENABLED;
-    m |= AOT_MODE_KEEP_KPTI; // Engine.swift sets keep_kernel_tables = !options.hybrid
+    if (!hybrid) m |= AOT_MODE_KEEP_KPTI; // Engine.swift sets keep_kernel_tables = !options.hybrid
     if (probe_sysctl_u32("hw.optional.arm.FEAT_DotProd")) m |= AOT_MODE_ISA_DP;
     if (probe_sysctl_u32("hw.optional.arm.FEAT_I8MM")) m |= AOT_MODE_ISA_I8MM;
     m |= AOT_MODE_HW_POPCNT;
     m |= AOT_MODE_INLINE_PIC;
 
     uint16_t f = 0;
+    if (legacy32) f |= AOT_FLAG_LEGACY32;
     if (probe_sysctl_u32("hw.optional.arm.FEAT_CSSC")) f |= AOT_FLAG_HOST_CSSC;
 
     *out_mode = m;
@@ -177,9 +187,27 @@ static int cmd_inspect(const char *path) {
         return 1;
     }
     uint64_t local_abi = aot_compute_abi_hash(0);
+    // Count leading AOT_PRIO_TIER3 records starting at payload_offset
+    uint32_t t3_leading = 0;
+    uint64_t walk = fh->payload_offset;
+    while (t3_leading < fh->entry_count && walk + sizeof(DiskRecHdr) <= fsz) {
+        const DiskRecHdr *rh = (const DiskRecHdr *)(buf + walk);
+        if (rh->code_words == 0 || rh->priority != AOT_PRIO_TIER3) break;
+        size_t rsz = sizeof(DiskRecHdr) + (size_t)rh->code_words * 4 +
+                     (size_t)rh->pcm_count * sizeof(PcMap) +
+                     (size_t)rh->reloc_count * sizeof(AotReloc);
+        rsz = align8(rsz);
+        if (rh->has_t2_meta) rsz += sizeof(T2TrapMeta);
+        rsz = align8(rsz);
+        if (walk + rsz > fsz) break;
+        t3_leading++;
+        walk += rsz;
+    }
+
     printf("AOT file: %s\n", path);
-    printf("  format_version=%u entry_count=%u t2_entry_count=%u buckets=%u file_bytes=%" PRIu64 "\n",
-           fh->format_version, fh->entry_count, fh->t2_entry_count, fh->index_buckets, fh->file_bytes);
+    printf("  format_version=%u entry_count=%u t2_entry_count=%u pinned_entry_count=%u t3_entry_count=%u buckets=%u file_bytes=%" PRIu64 "\n",
+           fh->format_version, fh->entry_count, fh->t2_entry_count, fh->pinned_entry_count,
+           t3_leading, fh->index_buckets, fh->file_bytes);
     printf("  abi_hash=0x%016" PRIx64 " (local=0x%016" PRIx64 ", match=%s)\n",
            fh->abi_hash, local_abi, fh->abi_hash == local_abi ? "YES" : "NO");
 
@@ -188,8 +216,13 @@ static int cmd_inspect(const char *path) {
         if (!idx[i].rec_off) continue;
         AotBlockView v;
         if (!unpack_disk_rec(buf, fsz, idx[i].rec_off, &v)) continue;
-        printf("  [%s] rip=0x%012" PRIx64 " page_hash=0x%016" PRIx64 " off=0x%03x mode=0x%08x flags=0x%04x words=%u pcm=%u relocs=%u prio=%u\n",
-               (v.key.mode_bits & AOT_MODE_IS_T2) ? "T2" : "T1",
+        const char *ptag = (v.priority >= AOT_PRIO_TIER3) ? "T3" :
+                           (v.priority >= AOT_PRIO_PINNED) ? "PIN" :
+                           (v.key.mode_bits & AOT_MODE_IS_T2) ? "T2" : "T1";
+        const char *mtag = (v.key.flags & AOT_FLAG_LEGACY32) ? "leg32" :
+                           (v.key.mode_bits & AOT_MODE_COMPAT) ? "wow64" : "x64";
+        printf("  [%s/%s] rip=0x%012" PRIx64 " page_hash=0x%016" PRIx64 " off=0x%03x mode=0x%08x flags=0x%04x words=%u pcm=%u relocs=%u prio=%u\n",
+               ptag, mtag,
                v.orig_rip, v.key.page_hash, v.key.page_offset,
                v.key.mode_bits, v.key.flags, v.code_words, v.pcm_count, v.reloc_count, v.priority);
     }
@@ -200,9 +233,28 @@ static int cmd_inspect(const char *path) {
 typedef struct {
     AotBlockView view;
     uint8_t *raw_buf;
+    bool also_as_t1;
 } LoadedT3Block;
 
-static bool load_t3bin(const char *path, uint64_t abi_hash, uint32_t mode_bits, uint16_t flags, LoadedT3Block *out) {
+typedef struct {
+    bool found;
+    uint32_t mode_bits;
+    uint16_t flags;
+} SeedModeInfo;
+
+static int mode_bucket(bool compat, bool legacy32) {
+    if (legacy32) return 2;
+    if (compat) return 1;
+    return 0;
+}
+
+static bool load_t3bin(const char *path, uint64_t abi_hash,
+                       int cpl, bool cli_compat, bool cli_legacy32,
+                       bool no_tzcnt, bool hybrid, bool smp,
+                       bool have_cli_mode, uint32_t cli_mode,
+                       bool have_cli_flags, uint16_t cli_flags,
+                       const SeedModeInfo seed_modes[3], const SeedModeInfo *seed_any_cpl,
+                       LoadedT3Block *out) {
     size_t fsz = 0;
     uint8_t *buf = read_whole_file(path, &fsz);
     if (!buf || fsz < sizeof(T3BinHdr) + 4096) {
@@ -231,15 +283,48 @@ static bool load_t3bin(const char *path, uint64_t abi_hash, uint32_t mode_bits, 
         return false;
     }
 
-    bool as_t1 = (h->t3_flags & 1u) != 0;
+    bool as_t1 = (h->t3_flags & T3BIN_FLAG_AS_T1) != 0;
+    bool blk_legacy32 = cli_legacy32 || ((h->t3_flags & T3BIN_FLAG_LEGACY32) != 0);
+    bool blk_compat = blk_legacy32 || cli_compat || ((h->t3_flags & T3BIN_FLAG_COMPAT) != 0);
+    int mb = mode_bucket(blk_compat, blk_legacy32);
+
+    uint32_t mode_bits = 0;
+    uint16_t flags = 0;
+    if (seed_modes[mb].found) {
+        mode_bits = seed_modes[mb].mode_bits;
+        flags = seed_modes[mb].flags;
+    } else if (seed_any_cpl->found) {
+        mode_bits = seed_any_cpl->mode_bits;
+        flags = seed_any_cpl->flags;
+        if (blk_compat) mode_bits |= AOT_MODE_COMPAT;
+        else mode_bits &= ~AOT_MODE_COMPAT;
+        if (blk_legacy32) flags |= AOT_FLAG_LEGACY32;
+        else flags &= (uint16_t)~AOT_FLAG_LEGACY32;
+    } else {
+        default_mode_and_flags(cpl, blk_compat, blk_legacy32, false, !no_tzcnt, hybrid, smp,
+                               &mode_bits, &flags);
+    }
+
+    if (have_cli_mode) {
+        mode_bits = cli_mode;
+        if (blk_compat) mode_bits |= AOT_MODE_COMPAT;
+    }
+    if (have_cli_flags) {
+        flags = cli_flags;
+        if (blk_legacy32) flags |= AOT_FLAG_LEGACY32;
+    }
+    mode_bits |= AOT_MODE_IS_T2;
+    flags &= (uint16_t)~(AOT_FLAG_T2_MULTIPAGE | AOT_FLAG_T2_PRIO_MAX);
+
     memset(out, 0, sizeof *out);
     out->raw_buf = buf;
+    out->also_as_t1 = as_t1;
     out->view.key.page_hash = aot_hash_page(page);
     out->view.key.abi_hash = abi_hash;
-    out->view.key.mode_bits = as_t1 ? (mode_bits & ~AOT_MODE_IS_T2) : (mode_bits | AOT_MODE_IS_T2);
+    out->view.key.mode_bits = mode_bits;
     out->view.key.page_offset = h->page_offset;
     out->view.key.flags = flags;
-    out->view.orig_rip = h->head_rip;
+    out->view.orig_rip = blk_compat ? (uint64_t)(uint32_t)h->head_rip : h->head_rip;
     out->view.code = code;
     out->view.code_words = h->code_words;
     out->view.pcm = pcm;
@@ -252,7 +337,7 @@ static bool load_t3bin(const char *path, uint64_t abi_hash, uint32_t mode_bits, 
     out->view.t2_head_off = 0; // pcm_base_rip == head_rip
     out->view.t2_min_off = h->min_off;
     out->view.t2_span_bytes = h->span_bytes;
-    out->view.priority = as_t1 ? AOT_PRIO_TIER1 : AOT_PRIO_TIER2;
+    out->view.priority = AOT_PRIO_TIER3;
     out->view.has_t2_meta = false;
     return true;
 }
@@ -266,16 +351,20 @@ static void usage(void) {
     fprintf(stderr,
             "Usage:\n"
             "  t3_aot_inject --inspect <cache.aot>\n"
-            "  t3_aot_inject --out <tier3.aot> [--seed <seed.aot>] [--cpl <0..3>] [--mode-bits <hex>] [--flags <hex>] --block <a.t3bin> [--block <b.t3bin> ...]\n");
+            "  t3_aot_inject --out <tier3.aot> [--seed <seed.aot>] [--cpl <0..3>] [--compat | --legacy32]\n"
+            "                [--no-tzcnt] [--hybrid] [--smp] [--mode-bits <hex>] [--flags <hex>]\n"
+            "                --block <a.t3bin> [--block <b.t3bin> ...]\n");
 }
 
 int main(int argc, char **argv) {
     const char *inspect_path = NULL;
     const char *out_path = NULL;
     const char *seed_path = NULL;
-    const char *blocks[256];
-    int block_cnt = 0;
+    const char **blocks = NULL;
+    int block_cnt = 0, block_cap = 0;
     int cpl = 3;
+    bool cli_compat = false, cli_legacy32 = false;
+    bool no_tzcnt = false, hybrid = false, smp = false;
     bool have_mode = false, have_flags = false;
     uint32_t cli_mode = 0;
     uint16_t cli_flags = 0;
@@ -286,24 +375,36 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed_path = argv[++i];
         else if (!strcmp(argv[i], "--block") && i + 1 < argc) {
-            if (block_cnt < 256) blocks[block_cnt++] = argv[++i];
+            if (block_cnt == block_cap) {
+                block_cap = block_cap ? block_cap * 2 : 64;
+                blocks = (const char **)realloc(blocks, (size_t)block_cap * sizeof(const char *));
+                if (!blocks) return 1;
+            }
+            blocks[block_cnt++] = argv[++i];
         }
         else if (!strcmp(argv[i], "--cpl") && i + 1 < argc) cpl = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--compat")) cli_compat = true;
+        else if (!strcmp(argv[i], "--legacy32")) { cli_legacy32 = true; cli_compat = true; }
+        else if (!strcmp(argv[i], "--no-tzcnt")) no_tzcnt = true;
+        else if (!strcmp(argv[i], "--hybrid")) hybrid = true;
+        else if (!strcmp(argv[i], "--smp")) smp = true;
         else if (!strcmp(argv[i], "--mode-bits") && i + 1 < argc) { cli_mode = (uint32_t)strtoull(argv[++i], NULL, 0); have_mode = true; }
         else if (!strcmp(argv[i], "--flags") && i + 1 < argc) { cli_flags = (uint16_t)strtoull(argv[++i], NULL, 0); have_flags = true; }
         else if (!strcmp(argv[i], "--build-stamp") && i + 1 < argc) build_stamp = strtoull(argv[++i], NULL, 0);
-        else { usage(); return 2; }
+        else { free(blocks); usage(); return 2; }
     }
 
-    if (inspect_path) return cmd_inspect(inspect_path);
-    if (!out_path || block_cnt == 0) { usage(); return 2; }
+    if (inspect_path) { free(blocks); return cmd_inspect(inspect_path); }
+    if (!out_path || block_cnt == 0) { free(blocks); usage(); return 2; }
 
     uint64_t abi_hash = aot_compute_abi_hash(build_stamp);
-    uint32_t mode_bits = 0;
-    uint16_t flags = 0;
-    default_mode_and_flags(cpl, false, true, &mode_bits, &flags);
 
-    // Optionally load seed .aot to inherit exact runtime mode_bits/flags and preserve existing blocks
+    // Optionally load seed .aot to inherit exact per-mode runtime mode_bits/flags and carry existing blocks.
+    SeedModeInfo seed_modes[3];
+    SeedModeInfo seed_any_cpl;
+    memset(seed_modes, 0, sizeof seed_modes);
+    memset(&seed_any_cpl, 0, sizeof seed_any_cpl);
+
     uint8_t *seed_buf = NULL;
     size_t seed_sz = 0;
     if (seed_path) {
@@ -317,23 +418,37 @@ int main(int argc, char **argv) {
                     if (!idx[i].rec_off) continue;
                     AotBlockView sv;
                     if (unpack_disk_rec(seed_buf, seed_sz, idx[i].rec_off, &sv)) {
-                        if ((int)(sv.key.mode_bits & AOT_MODE_CPL_MASK) == cpl) {
-                            if (!have_mode) mode_bits = sv.key.mode_bits | AOT_MODE_IS_T2;
-                            if (!have_flags) flags = (uint16_t)(sv.key.flags & ~AOT_FLAG_T2_MULTIPAGE);
-                            break;
+                        if ((int)(sv.key.mode_bits & AOT_MODE_CPL_MASK) != cpl)
+                            continue;
+                        bool s_leg32 = (sv.key.flags & AOT_FLAG_LEGACY32) != 0;
+                        bool s_compat = s_leg32 || ((sv.key.mode_bits & AOT_MODE_COMPAT) != 0);
+                        int mb = mode_bucket(s_compat, s_leg32);
+                        uint32_t sm = sv.key.mode_bits | AOT_MODE_IS_T2;
+                        uint16_t sf = (uint16_t)(sv.key.flags & ~(AOT_FLAG_T2_MULTIPAGE | AOT_FLAG_T2_PRIO_MAX));
+                        if (!seed_modes[mb].found) {
+                            seed_modes[mb].found = true;
+                            seed_modes[mb].mode_bits = sm;
+                            seed_modes[mb].flags = sf;
+                        }
+                        if (!seed_any_cpl.found) {
+                            seed_any_cpl.found = true;
+                            seed_any_cpl.mode_bits = sm;
+                            seed_any_cpl.flags = sf;
                         }
                     }
                 }
             }
         }
     }
-    if (have_mode) mode_bits = cli_mode | AOT_MODE_IS_T2;
-    if (have_flags) flags = cli_flags;
 
     LoadedT3Block *loaded = (LoadedT3Block *)calloc((size_t)block_cnt, sizeof(LoadedT3Block));
     for (int i = 0; i < block_cnt; i++) {
-        if (!load_t3bin(blocks[i], abi_hash, mode_bits, flags, &loaded[i])) {
+        if (!load_t3bin(blocks[i], abi_hash, cpl, cli_compat, cli_legacy32,
+                        no_tzcnt, hybrid, smp,
+                        have_mode, cli_mode, have_flags, cli_flags,
+                        seed_modes, &seed_any_cpl, &loaded[i])) {
             free(seed_buf);
+            free(blocks);
             for (int j = 0; j < i; j++) free(loaded[j].raw_buf);
             free(loaded);
             return 1;
@@ -345,15 +460,42 @@ int main(int argc, char **argv) {
     AotCache *cache = aot_open(out_path, abi_hash, AOT_DEFAULT_MAX_BYTES);
     if (!cache) {
         fprintf(stderr, "t3_aot_inject: aot_open(%s) failed\n", out_path);
+        free(seed_buf);
+        free(blocks);
+        for (int i = 0; i < block_cnt; i++) free(loaded[i].raw_buf);
+        free(loaded);
         return 1;
     }
 
-    // 1. Record all Tier-3 LLVM blocks first (AOT_PRIO_TIER2)
+    // 1. Record all Tier-3 LLVM blocks first (AOT_PRIO_TIER3 = 4).
+    // For multi-block OP_JMP diamond loops without bailout (`also_as_t1`), record under BOTH
+    // T2 (AOT_MODE_IS_T2=1, hit when translate.c DAG-expands from prologue) and T1 (AOT_MODE_IS_T2=0,
+    // hit when entered directly at head_rip), ensuring 100% 0-ms cold-start attachment either way!
+    int injected_cnt = 0;
     for (int i = 0; i < block_cnt; i++) {
         if (!aot_record(cache, &loaded[i].view)) {
             fprintf(stderr, "t3_aot_inject: aot_record failed for block %d\n", i);
             aot_close(cache, false);
+            free(seed_buf);
+            free(blocks);
+            for (int j = 0; j < block_cnt; j++) free(loaded[j].raw_buf);
+            free(loaded);
             return 1;
+        }
+        injected_cnt++;
+        if (loaded[i].also_as_t1) {
+            AotBlockView t1v = loaded[i].view;
+            t1v.key.mode_bits &= ~AOT_MODE_IS_T2;
+            if (!aot_record(cache, &t1v)) {
+                fprintf(stderr, "t3_aot_inject: aot_record(t1 alias) failed for block %d\n", i);
+                aot_close(cache, false);
+                free(seed_buf);
+                free(blocks);
+                for (int j = 0; j < block_cnt; j++) free(loaded[j].raw_buf);
+                free(loaded);
+                return 1;
+            }
+            injected_cnt++;
         }
     }
 
@@ -371,6 +513,11 @@ int main(int argc, char **argv) {
                 bool dup = false;
                 for (int k = 0; k < block_cnt; k++) {
                     if (key_eq(&sv.key, &loaded[k].view.key)) { dup = true; break; }
+                    if (loaded[k].also_as_t1) {
+                        AotKey tk = loaded[k].view.key;
+                        tk.mode_bits &= ~AOT_MODE_IS_T2;
+                        if (key_eq(&sv.key, &tk)) { dup = true; break; }
+                    }
                 }
                 if (dup) { replaced++; continue; }
                 if (aot_record(cache, &sv)) carried++;
@@ -381,11 +528,14 @@ int main(int argc, char **argv) {
     bool ok = aot_save(cache);
     aot_close(cache, false);
 
+    uint32_t rep_mode = loaded[0].view.key.mode_bits;
+    uint16_t rep_flags = loaded[0].view.key.flags;
     fprintf(stderr,
-            "[t3_aot_inject] %s out=%s injected=%d replaced=%u carried=%u abi=0x%016" PRIx64 " mode=0x%08x flags=0x%04x\n",
-            ok ? "OK" : "FAIL", out_path, block_cnt, replaced, carried, abi_hash, mode_bits, flags);
+            "[t3_aot_inject] %s out=%s injected=%d blocks=%d replaced=%u carried=%u abi=0x%016" PRIx64 " mode=0x%08x flags=0x%04x prio=%u\n",
+            ok ? "OK" : "FAIL", out_path, injected_cnt, block_cnt, replaced, carried, abi_hash, rep_mode, rep_flags, AOT_PRIO_TIER3);
 
     free(seed_buf);
+    free(blocks);
     for (int i = 0; i < block_cnt; i++) free(loaded[i].raw_buf);
     free(loaded);
     return ok ? 0 : 1;
