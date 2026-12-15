@@ -18,6 +18,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property(nonatomic, weak, nullable) id<VIMPerformanceMonitorDataSource> dataSource;
 @property(nonatomic, readonly) VIMMachine *machine;
+@property(nonatomic, readonly) uint32_t cachedTier3BlockCount;
 
 - (instancetype)initWithMachine:(VIMMachine *)machine
                      dataSource:(id<VIMPerformanceMonitorDataSource>)dataSource;
