@@ -12,6 +12,7 @@
 #import "VIMAutomaticSetup.h"
 #import "VIMOSNaming.h"
 #import "VIMPackagePublication.h"
+#import "VIMNTFSFormatter.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -1161,10 +1162,30 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     uint64_t virtualBytes = (uint64_t)diskGiB << 30;
     ssize_t wrote = pwrite(fd, mbr.bytes, mbr.length, 0);
     int truncErr = (wrote == (ssize_t)mbr.length && ftruncate(fd, (off_t)virtualBytes) == 0) ? 0 : errno;
+    char fmtErr[256] = {0};
+    BOOL formatted = NO;
+    if (wrote == (ssize_t)mbr.length && truncErr == 0) {
+        uint32_t startLE = 0, lenLE = 0;
+        memcpy(&startLE, (const uint8_t *)mbr.bytes + 454, 4);
+        memcpy(&lenLE, (const uint8_t *)mbr.bytes + 458, 4);
+        formatted = VIMNTFSFormatPartitionInFD(fd,
+                                               (uint64_t)OSSwapLittleToHostInt32(startLE),
+                                               (uint64_t)OSSwapLittleToHostInt32(lenLE),
+                                               "Windows XP",
+                                               fmtErr,
+                                               sizeof(fmtErr)) ? YES : NO;
+    }
     close(fd);
     if (wrote != (ssize_t)mbr.length || truncErr != 0) {
         unlink(seed.fileSystemRepresentation);
         return Fail(error, @"Could not initialize aligned Windows XP partition table.");
+    }
+    if (!formatted) {
+        unlink(seed.fileSystemRepresentation);
+        NSString *detail = fmtErr[0]
+            ? [NSString stringWithFormat:@"Could not pre-format Windows XP NTFS volume: %s", fmtErr]
+            : @"Could not pre-format Windows XP NTFS volume.";
+        return Fail(error, detail);
     }
     BOOL ok = Run(qemuImage, @[@"convert", @"-f", @"raw", @"-O", @"qcow2", seed.path, diskURL.path],
                   [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"], error);
