@@ -7,6 +7,7 @@
 #import "VIMDisplayConnection.h"
 #import "VIMSession.h"
 #import "VIMMachine.h"
+#import "../probes/windows-sharing-fixture.h"
 #include "../vendor/qemu/hw/display/apple-gfx-app-wire.h"
 
 static int gFailures = 0;
@@ -139,9 +140,48 @@ static BOOL SendHelloWithFD(int sock, int memfd) {
     return sendmsg(sock, &msg, 0) == (ssize_t)sizeof(hello);
 }
 
+// Exercise the existing Settings window without displaying it or opening a VM.
+@interface VIMConfigurationWindow : NSWindowController
+- (instancetype)initWithMachine:(VIMMachine *)machine;
+- (void)selectSection:(NSToolbarItem *)sender;
+- (void)sessionStateChanged:(NSNotification *)notification;
+@property(readonly) VIMMachine *machine;
+@property(readonly) NSTextField *feedback;
+@property(readonly) NSTextView *descriptionEditor;
+@end
+
+static void CheckQueuedSettingsInEditor(void) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                              legacyOnly:NO locked:YES];
+    @try {
+        VIMMachine *machine = fixture.machine;
+        NSURL *pending = [machine.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+        NSDictionary *queue = @{@"Settings":@{@"Description":@"Queued description", @"CPUCount":@0}};
+        CHECK([queue writeToURL:pending atomically:YES], "Seed a mixed queue");
+        VIMConfigurationWindow *editor = [[VIMConfigurationWindow alloc] initWithMachine:machine];
+        for (NSString *section in @[@"General", @"Sharing"]) {
+            [editor selectSection:[[NSToolbarItem alloc] initWithItemIdentifier:section]];
+            CHECK(!editor.feedback.hidden && [editor.feedback.stringValue containsString:@"CPUCount"],
+                  "Show the blocked setting in %@", section);
+            if ([section isEqual:@"General"])
+                CHECK([editor.descriptionEditor.string isEqual:@"Queued description"], "Display the independent valid group");
+        }
+        CHECK([fixture.snapshot[@"Pending"] isEqual:queue], "Moving between panes must not change the queue");
+        NSMutableDictionary *replacement = [machine.configuration mutableCopy];
+        replacement[@"Identifier"] = NSUUID.UUID.UUIDString;
+        CHECK([replacement writeToURL:[machine.URL URLByAppendingPathComponent:@"Machine.plist"] atomically:YES],
+              "Replace the machine at the same URL");
+        [editor sessionStateChanged:nil];
+        CHECK([editor.machine.configuration[@"Identifier"] isEqual:machine.configuration[@"Identifier"]],
+              "A refresh cannot retarget the open editor to a different machine");
+        [editor close];
+    } @finally { [fixture tearDown]; }
+}
+
 int main(void) { @autoreleasepool {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    CheckQueuedSettingsInEditor();
 
     // --- 3(a) Windows Natural Scrolling & momentumPhase cancellation ---
     VIMMetalView *view = [[VIMMetalView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
@@ -406,6 +446,7 @@ int main(void) { @autoreleasepool {
         fprintf(stderr, "TOTAL FAILURES: %d\n", gFailures);
         return 1;
     }
+    puts("PASS: Settings displays valid queued groups, flags invalid groups and retains machine identity");
     puts("PASS: Items 3 & 5 UX/USB/RelativeMouse (scroll, Ctrl shortcuts, UHCI companions, CURSOR_STATE x/y, relative mouse & pointer selection)");
     return 0;
 }}

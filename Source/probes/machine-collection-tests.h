@@ -1,0 +1,89 @@
+#import "VIMMachineCollections.h"
+#import "windows-sharing-fixture.h"
+
+static void TestMachineCollections(NSURL *root) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+        legacyOnly:NO locked:YES];
+    @try {
+        NSError *error = nil;
+        VIMMachine *a = fixture.machine;
+        VIMMachine *b = [VIMMachine loadURL:a.URL error:&error];
+        NSCAssert(b, @"Second writer loads: %@", error);
+        NSDictionary *launch = a.configuration;
+        NSDictionary *online = launch[@"SharedFolders"][0];
+        NSDictionary *offline = @{@"Name":@"aDDeD", @"Path":@"/missing/folder/../backup",
+                                  @"ReadOnly":@YES, @"Metadata":@{@"keep":@42}};
+        NSDictionary *seed = @{@"SharedFolders":@[online, offline], @"SharedFoldersEnabled":@NO};
+        VIMCollectionEdit add = VIMAddSharedFolder(fixture.addURL);
+        NSCAssert([b saveSettings:seed error:&error] && [a saveCollectionEdit:add error:&error],
+                  @"Add uses the latest list and enable state: %@", error);
+        NSArray *entries = b.editableConfiguration[@"SharedFolders"];
+        NSCAssert(entries.count == 3 && [entries[1] isEqual:offline] && [entries[2][@"Name"] isEqual:@"Added-2"] &&
+                  [entries[2][@"Path"] isEqual:fixture.addURL.path] && [b.editableConfiguration[@"SharedFoldersEnabled"] isEqual:@YES],
+                  @"Resolve ASCII name collisions against unavailable shares without changing their paths");
+
+        VIMCollectionEdit change = VIMChangeSharedFolder(offline, @NO);
+        NSCAssert([b saveCollectionEdit:VIMChangeSharedFolder(online, nil) error:&error] &&
+                  [a saveCollectionEdit:change error:&error], @"Removing a different row must not invalidate a selection: %@", error);
+        NSMutableDictionary *edited = [offline mutableCopy];
+        edited[@"ReadOnly"] = @NO;
+        NSArray *after = @[edited, entries[2]];
+        NSCAssert([b.editableConfiguration[@"SharedFolders"] isEqual:after], @"Keep unrelated edits, order, paths and metadata");
+        NSDictionary *before = fixture.snapshot;
+        NSURL *missing = [root URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSCAssert(![b saveCollectionEdit:VIMChangeSharedFolder(offline, nil) error:&error] &&
+                  [error.userInfo[@"Setting"] isEqual:@"SharedFolders"] &&
+                  ![a saveCollectionEdit:VIMChangeSharedFolder(online, @YES) error:&error] &&
+                  ![b saveCollectionEdit:VIMChangeSharedFolder(edited, @2) error:&error] &&
+                  ![a saveCollectionEdit:VIMAddSharedFolder(missing) error:&error] && [before isEqual:fixture.snapshot],
+                  @"Changed or missing selections and invalid edits leave older queued work intact");
+        NSDictionary *replacement = @{@"Name":edited[@"Name"], @"Path":@"/different", @"ReadOnly":@NO};
+        NSDictionary *duplicate = @{@"Name":@"ADDED", @"Path":@"/ambiguous"};
+        for (NSArray *list in @[@[replacement], @[edited, duplicate]]) {
+            NSCAssert([b saveSettings:@{@"SharedFolders":list} error:&error], @"Seed a conflicting target: %@", error);
+            before = fixture.snapshot;
+            NSCAssert(![a saveCollectionEdit:VIMChangeSharedFolder(edited, nil) error:&error] &&
+                      ![a saveCollectionEdit:VIMChangeSharedFolder(edited, @YES) error:&error] &&
+                      [before isEqual:fixture.snapshot], @"Reject replaced or ambiguous targets");
+        }
+        NSCAssert([a saveSettings:@{@"SharedFolders":after} error:&error], @"Restore unique list");
+
+        NSArray *defaults = @[@{@"Name":@"first.exe", @"Metadata":@"keep"}, @{@"Name":@"other.exe", @"Enabled":@NO}];
+        VIMCollectionEdit promote = VIMPriorityEdit(defaults, defaults[0], @{@"Level":@"tier3"});
+        NSCAssert([a saveCollectionEdit:VIMPriorityEdit(defaults, defaults[1], @{@"Enabled":@YES}) error:&error] &&
+                  [b saveCollectionEdit:promote error:&error], @"Merge priority edits using implicit defaults: %@", error);
+        NSArray *priority = a.editableConfiguration[@"PriorityExecutables"];
+        NSCAssert([priority[0][@"Level"] isEqual:@"tier3"] && [priority[0][@"Metadata"] isEqual:@"keep"] &&
+                  !priority[0][@"Enabled"] && [priority[1][@"Enabled"] isEqual:@YES], @"Preserve implicit values and metadata");
+        before = fixture.snapshot;
+        NSCAssert(![a saveCollectionEdit:VIMRestorePriorityDefaults(defaults, defaults) error:&error] &&
+                  ![a saveCollectionEdit:VIMPriorityEdit(defaults, defaults[0], nil) error:&error] &&
+                  ![a saveCollectionEdit:VIMPriorityEdit(defaults, nil, @{@"Name":@"FIRST.EXE"}) error:&error] &&
+                  [before isEqual:fixture.snapshot], @"Reject stale priority resets, removals and duplicate names");
+        NSCAssert([a saveCollectionEdit:VIMPriorityEdit(defaults, priority[1], nil) error:&error] &&
+                  [b saveCollectionEdit:VIMPriorityEdit(defaults, nil, @{@"Name":@"new.exe"}) error:&error] &&
+                  [a.editableConfiguration[@"PriorityExecutables"][1][@"Name"] isEqual:@"new.exe"], @"Remove and add one executable");
+
+        VIMCollectionEdit insert = VIMImageSlotEdit(3, @"", @"/images/third.iso");
+        NSCAssert([b saveCollectionEdit:VIMImageSlotEdit(1, @"", @"/images/first.iso") error:&error] &&
+                  [a saveCollectionEdit:insert error:&error], @"Independent slots merge across writers: %@", error);
+        NSArray *images = @[@"/images/first.iso", @"", @"/images/third.iso"];
+        NSCAssert([b.editableConfiguration[@"AdditionalMedia"] isEqual:images], @"Retain the earlier slot");
+        before = fixture.snapshot;
+        NSCAssert(![b saveCollectionEdit:insert error:&error] && [before isEqual:fixture.snapshot],
+                  @"Reject changes when the displayed slot has been replaced");
+        NSDictionary *removed = @{@1:@"/images/previous.iso", @3:@"/images/third.iso"};
+        NSCAssert([b saveCollectionEdit:VIMForgetImages(removed) error:&error] &&
+                  [a.editableConfiguration[@"AdditionalMedia"] isEqual:@[@"/images/first.iso"]],
+                  @"Background cleanup skips newer selections and trims cleared slots");
+
+        NSDictionary *queued = a.editableConfiguration;
+        NSCAssert([launch isEqual:a.configuration] && [launch isEqual:b.configuration], @"Launch snapshots stay frozen");
+        [fixture unlock];
+        NSCAssert([b applyPendingChanges:&error] && [[[VIMMachine loadURL:a.URL error:&error] configuration] isEqual:queued],
+                  @"Publish and reopen all independent collection changes: %@", error);
+    } @finally {
+        [fixture tearDown];
+    }
+    puts("PASS: two-writer folder, priority and image edits preserve independent changes and reject stale selections");
+}

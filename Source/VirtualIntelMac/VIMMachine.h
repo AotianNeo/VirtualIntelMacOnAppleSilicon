@@ -1,5 +1,23 @@
 #import <Foundation/Foundation.h>
 NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSUInteger, VIMSettingsState) {
+    VIMSettingsRejected,
+    VIMSettingsQueued,
+    VIMSettingsPublished,
+    VIMSettingsUnchanged,
+    VIMSettingsSuperseded,
+};
+
+/// A publication error can follow durable staging. Check state before retrying.
+@interface VIMSettingsResult : NSObject
+@property(nonatomic, readonly, copy) NSDictionary *changes;
+/// NSNull denotes an absent key, distinct from a stored false or empty value.
+@property(nonatomic, readonly, copy) NSDictionary *previousValues;
+@property(nonatomic, readonly) VIMSettingsState state;
+@property(nonatomic, readonly, nullable) NSError *error;
+@end
+
 @interface VIMMachine : NSObject
 @property(nonatomic, readonly) NSURL *URL;
 @property(nonatomic, readonly) NSDictionary *configuration;
@@ -17,6 +35,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Explicit CLI-only legacy research session; never enables graphics setup.
 @property(nonatomic, readonly) BOOL openGLResearchGuest;
 @property(nonatomic, readonly) NSDictionary *editableConfiguration;
+/// Includes independent valid groups even if another queued group has an error.
+- (NSDictionary *)editableConfigurationWithError:(NSError **)error;
 /// Configured capacity, not sparse-file allocation. Zero means unavailable.
 /// Imported QCOW2 capacity is read once per loaded model, without qemu-img.
 @property(nonatomic, readonly) uint64_t diskCapacityBytes;
@@ -24,6 +44,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Applies queued changes / migrates legacy package names only while stopped.
 /// A running VM is a successful deferred operation, never moved in use.
 - (BOOL)applyPendingChanges:(NSError **)error;
+/// Publish the queue and migrate legacy forwarding defaults before a full load.
+- (BOOL)prepareConfigurationForLaunch:(NSError **)error;
+/// Called after acquiring Session.lock, before starting the guest.
+- (BOOL)verifyLaunchConfiguration:(NSError **)error;
 /// Media ownership and display selection are independent: a completed native
 /// installation boots PVG for verification while its ISO is still retained.
 @property(nonatomic, readonly) BOOL requiresInstallerDisplay;
@@ -82,6 +106,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable instancetype)publishHostInstallJob:(NSURL *)job library:(NSURL *)library guest:(NSString *)guest
     name:(NSString *)name cores:(NSUInteger)cores memoryMiB:(NSUInteger)memory error:(NSError **)error;
 - (BOOL)rename:(NSString *)name error:(NSError **)error;
+- (VIMSettingsResult *)saveSettingsWithResult:(NSDictionary *)settings;
 - (BOOL)saveSettings:(NSDictionary *)settings error:(NSError **)error;
 /// Pre-first-boot, non-secret policy only; credentials stay private on the host.
 - (BOOL)saveAutomaticSetup:(NSDictionary *)profile error:(NSError **)error;

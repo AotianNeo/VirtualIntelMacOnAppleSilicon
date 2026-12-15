@@ -22318,6 +22318,24 @@
         }
       }
     },
+    "vimmachine.collection-changed": {
+      "comment": "VIMMachineCollections.h: The selected item in %@ has changed or is ambiguous. Refresh the list and try again.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The selected item in %@ has changed or is ambiguous. Refresh the list and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所选的%@项目已更改或不明确。请刷新列表并重试。"
+          }
+        }
+      }
+    },
     "vimmachine.conflicting-aliases": {
       "comment": "VIMMachineValidation.h: %@ and %@ must have the same value.",
       "extractionState": "manual",
@@ -22354,6 +22372,24 @@
         }
       }
     },
+    "vimmachine.folder-unavailable": {
+      "comment": "VIMMachineCollections.h: The selected folder is unavailable. Choose an accessible folder.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The selected folder is unavailable. Choose an accessible folder."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所选文件夹不可用。请选择可访问的文件夹。"
+          }
+        }
+      }
+    },
     "vimmachine.invalid-setting": {
       "comment": "VIMMachineValidation.h: Invalid value for %@.",
       "extractionState": "manual",
@@ -22368,6 +22404,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@的值无效。"
+          }
+        }
+      }
+    },
+    "vimmachine.launch-changed": {
+      "comment": "VIMMachine.m: Settings changed while this virtual machine was starting. Try starting it again.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Settings changed while this virtual machine was starting. Try starting it again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此虚拟机启动时设置发生了更改。请尝试重新启动。"
           }
         }
       }
@@ -22402,6 +22456,96 @@
           "stringUnit": {
             "state": "translated",
             "value": "找不到完整且准备好的Mac。请尝试重新准备。"
+          }
+        }
+      }
+    },
+    "vimmachine.package-replaced": {
+      "comment": "VIMMachine.m: A different virtual machine is now at this location. Reopen the correct machine and try again.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A different virtual machine is now at this location. Reopen the correct machine and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此位置已被另一台虚拟机占用。请重新打开正确的虚拟机并重试。"
+          }
+        }
+      }
+    },
+    "vimmachine.pending-blocked": {
+      "comment": "VIMMachine.m: The queued settings cannot be applied because of %@. %@",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The queued settings cannot be applied because of %@. %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由于%@存在问题，无法应用待处理的设置。%@"
+          }
+        }
+      }
+    },
+    "vimmachine.pending-invalid": {
+      "comment": "VIMMachine.m: The queued settings file is damaged. Restore PendingConfiguration.plist from a backup. The file was left unchanged.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The queued settings file is damaged. Restore PendingConfiguration.plist from a backup. The file was left unchanged."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待应用的设置文件已损坏。请从备份中恢复PendingConfiguration.plist。文件未更改。"
+          }
+        }
+      }
+    },
+    "vimmachine.pending-unreadable": {
+      "comment": "VIMMachine.m: The queued settings could not be read. Check access to PendingConfiguration.plist or restore it from a backup. The file was left unchanged.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The queued settings could not be read. Check access to PendingConfiguration.plist or restore it from a backup. The file was left unchanged."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取待应用的设置。请检查PendingConfiguration.plist的访问权限或从备份中恢复该文件。文件未更改。"
+          }
+        }
+      }
+    },
+    "vimmachine.setting-superseded": {
+      "comment": "VIMMachine.m: A newer edit changed %@. Review the current value.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A newer edit changed %@. Review the current value."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "较新的编辑已更改%@。请检查当前值。"
           }
         }
       }

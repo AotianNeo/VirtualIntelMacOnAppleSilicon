@@ -7,6 +7,7 @@
 #import "VIMDeviceToolbarControl.h"
 #import "AppDelegate.h"
 #import "VIMMachine.h"
+#import "VIMMachineCollections.h"
 #import "VIMMetalView.h"
 #import "VIMDisplayConnection.h"
 #import "VIMQMPConnection.h"
@@ -95,6 +96,11 @@ static BOOL VIMSkipsDevelopmentPowerConfirmation(void) {
         [NSProcessInfo.processInfo.arguments containsObject:@"--development-no-power-confirmation"];
 }
 typedef NS_ENUM(NSUInteger,VIMBootOperation) {VIMBootStart,VIMBootStartToFirmware,VIMBootPrepare,VIMBootInstall,VIMBootRepair};
+static BOOL VIMLaunchIdentityChanged(NSError **error) {
+    if (error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1 userInfo:@{
+        NSLocalizedDescriptionKey:VIMLocalized(@"vimmachine.package-replaced", @"A different virtual machine is now at this location. Reopen the correct machine and try again.")}];
+    return NO;
+}
 static NSString *SessionKey(VIMMachine *machine) {return machine.configuration[@"Identifier"]?:machine.URL.URLByResolvingSymlinksInPath.path;}
 static NSString *VIMOptionPath(NSString *path) { return [path stringByReplacingOccurrencesOfString:@"," withString:@",,"]; }
 static NSError *VIMSessionError(NSString *message) {
@@ -1177,17 +1183,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                             error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
     [[VIMAOTOptimizerController sharedController] noteMachineWillStart:machine];
-    if(![machine applyPendingChanges:error])return NO;
-    machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
     if(!sessions)sessions=[NSMutableDictionary dictionary];
     NSString *key=SessionKey(machine);
     VIMSession *existing=sessions[key];
     if(existing.task.running||existing.networkStarting) { [existing showWindow:nil];[existing.window makeKeyAndOrderFront:nil];return YES; }
+    if(![machine prepareConfigurationForLaunch:error])return NO;
+    machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
+    if(![machine.configuration[@"Identifier"] isEqual:key])return VIMLaunchIdentityChanged(error);
     NSError *cleanupError=nil;
     [machine retryInstallerCleanup:&cleanupError];
     // Cleanup may have retired routing even when deletion failed. Reload before
     // constructing arguments so a stale library model cannot remount the ISO.
     machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
+    if(![machine.configuration[@"Identifier"] isEqual:key])return VIMLaunchIdentityChanged(error);
     // Each boot owns fresh asynchronous transports; transfer the native window
     // and rebind any open Performance Monitor controller to the new session.
     if(!performanceMonitors)performanceMonitors=[NSMutableDictionary dictionary];
@@ -1698,7 +1706,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     // Keep the lock file in place: unlinking it would allow two processes to
     // lock different inodes for the same package. Do not follow a planted link.
-    [NSFileManager.defaultManager createDirectoryAtURL:[self.machine.URL URLByAppendingPathComponent:@"State"] withIntermediateDirectories:YES attributes:nil error:nil];
     NSURL *lockURL=[self.machine.URL URLByAppendingPathComponent:@"State/Session.lock"];
     self.machineLock=open(lockURL.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
     struct stat lockInfo;
@@ -1706,6 +1713,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
        lockInfo.st_nlink!=1||flock(self.machineLock,LOCK_EX|LOCK_NB)) {
         if(self.machineLock>=0)close(self.machineLock);self.machineLock=-1;
         if(error)*error=VIMSessionError(VIMLocalized(@"session.this-mac-is-already-in-use-or-its-session-lock", @"This Mac is already in use, or its session lock could not be opened. Close its other session before starting it here."));
+        return NO;
+    }
+    if(![self.machine verifyLaunchConfiguration:error]) {
+        close(self.machineLock);self.machineLock=-1;
         return NO;
     }
     char directory[]="/tmp/vim-session.XXXXXX";
@@ -1937,10 +1948,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     if(path.length)removed[@(slot)]=path;
                     [session.additionalMedia removeObjectForKey:@(slot)];
                 }
-            NSDictionary *settings=VIMImageClearedSelections(session.machine.editableConfiguration,removed);
-            NSError *failure=nil;
-            if(settings.count&&![session.machine saveSettings:settings error:&failure])VIMPresentError(failure,session.window);
-            if(settings.count)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+            if(removed.count) {
+                NSError *failure=nil;
+                if(![session.machine saveCollectionEdit:VIMForgetImages(removed) error:&failure])VIMPresentError(failure,session.window);
+                else [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+            }
         }
         NSData *json=[NSJSONSerialization dataWithJSONObject:event options:0 error:NULL];
         NSString *line=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
@@ -3000,10 +3012,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.displayView updateWindowVisibility];
     [self updateVMActivity];
     if(unavailableImages.count) {
-        NSDictionary *settings=VIMImageClearedSelections(self.machine.editableConfiguration,unavailableImages);
         NSError *failure=nil;
-        BOOL forgotten=!settings.count||[self.machine saveSettings:settings error:&failure];
-        if(settings.count)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+        BOOL forgotten=[self.machine saveCollectionEdit:VIMForgetImages(unavailableImages) error:&failure];
+        if(forgotten)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
         NSAlert *alert=[NSAlert new];
         alert.messageText=forgotten?(unavailableImages.count==1?VIMLocalized(@"session.an-unavailable-image-was-disconnected", @"An unavailable image was disconnected"):VIMLocalized(@"session.unavailable-images-were-disconnected", @"Unavailable images were disconnected")):VIMLocalized(@"session.an-image-couldn-t-be-found", @"An image couldn’t be found");
         NSMutableArray *names=[NSMutableArray new];
@@ -5347,7 +5358,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
             roItem.target=self;roItem.representedObject=folder;roItem.state=ro?NSControlStateValueOn:NSControlStateValueOff;[sub addItem:roItem];
             [sub addItem:NSMenuItem.separatorItem];
             NSMenuItem *remove=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"session.remove", @"Remove") action:@selector(removeSharedFolder:) keyEquivalent:@""];
-            remove.target=self;remove.representedObject=name;[sub addItem:remove];
+            remove.target=self;remove.representedObject=folder;[sub addItem:remove];
             item.submenu=sub;
         }
     }
@@ -5384,6 +5395,12 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
     [self refreshSharingToolbarMenu];
 }
+- (void)saveSharedFolderEdit:(VIMCollectionEdit)edit {
+    NSError *error=nil;
+    if(![self.machine saveCollectionEdit:edit error:&error])VIMPresentError(error,self.window);
+    else [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+    [self refreshSharingToolbarMenu];
+}
 - (void)toggleSharedFolders:(id)sender {
     BOOL next=self.vmwareTools?!self.vmwareTools.sharedFoldersEnabled:![self.machine.editableConfiguration[@"SharedFoldersEnabled"]?:@YES boolValue];
     if(self.vmwareTools)self.vmwareTools.sharedFoldersEnabled=next;
@@ -5396,32 +5413,24 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
 }
 - (void)toggleSharedFolderReadOnly:(NSMenuItem *)sender {
     NSDictionary *folder=sender.representedObject;
+    if(![folder isKindOfClass:NSDictionary.class])return;
     NSString *name=folder[@"Name"];
     BOOL next=![folder[@"ReadOnly"] boolValue];
     if(![name isKindOfClass:NSString.class]||!name.length)return;
     if(self.vmwareTools) {
         [self.vmwareTools setReadOnly:next forSharedFolderNamed:name];
         [self saveVMwareToolsSettingsDictionary:nil];
-    } else {
-        NSMutableArray *list=[self.machine.editableConfiguration[@"SharedFolders"] mutableCopy]?:[NSMutableArray array];
-        for(NSUInteger i=0;i<list.count;i++)if([list[i][@"Name"] isEqual:name]) {
-            NSMutableDictionary *d=[list[i] mutableCopy];d[@"ReadOnly"]=@(next);list[i]=d;
-        }
-        [self saveVMwareToolsSettingsDictionary:@{@"SharedFolders":list}];
-    }
+    } else [self saveSharedFolderEdit:VIMChangeSharedFolder(folder,@(next))];
 }
 - (void)removeSharedFolder:(NSMenuItem *)sender {
-    NSString *name=sender.representedObject;
+    NSDictionary *folder=sender.representedObject;
+    if(![folder isKindOfClass:NSDictionary.class])return;
+    NSString *name=folder[@"Name"];
     if(![name isKindOfClass:NSString.class]||!name.length)return;
     if(self.vmwareTools) {
         [self.vmwareTools removeSharedFolderNamed:name];
         [self saveVMwareToolsSettingsDictionary:nil];
-    } else {
-        NSMutableArray *list=[NSMutableArray array];
-        for(NSDictionary *d in self.machine.editableConfiguration[@"SharedFolders"]?:@[])
-            if(![d[@"Name"] isEqual:name])[list addObject:d];
-        [self saveVMwareToolsSettingsDictionary:@{@"SharedFolders":list}];
-    }
+    } else [self saveSharedFolderEdit:VIMChangeSharedFolder(folder,nil)];
 }
 - (void)addSharedFolder:(id)sender {
     NSOpenPanel *panel=[NSOpenPanel openPanel];
@@ -5429,28 +5438,26 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     panel.prompt=VIMLocalized(@"session.add-folder", @"Add Folder");
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
         if(response!=NSModalResponseOK||!panel.URL)return;
+        if(!self.vmwareTools) {
+            [self saveSharedFolderEdit:VIMAddSharedFolder(panel.URL)];
+            return;
+        }
         NSString *path=panel.URL.path;
         NSString *baseName=panel.URL.lastPathComponent.length?panel.URL.lastPathComponent:@"SharedFolder";
         baseName=[[baseName componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:\0"]] componentsJoinedByString:@"-"];
         if(!baseName.length||[baseName isEqual:@"."]||[baseName isEqual:@".."])baseName=@"SharedFolder";
-        NSArray *existing=self.vmwareTools?self.vmwareTools.sharedFolders:(self.machine.editableConfiguration[@"SharedFolders"]?:@[]);
+        NSArray *existing=self.vmwareTools.sharedFolders;
         NSMutableSet *names=[NSMutableSet set];
         for(NSDictionary *d in existing)if(d[@"Name"])[names addObject:d[@"Name"]];
         NSString *name=baseName;
         for(NSUInteger idx=2;[names containsObject:name];idx++)
             name=[NSString stringWithFormat:@"%@-%lu",baseName,(unsigned long)idx];
-        if(self.vmwareTools) {
-            NSError *err=nil;
-            if(![self.vmwareTools addSharedFolderNamed:name path:path readOnly:NO error:&err]) {
-                VIMPresentError(err,self.window);return;
-            }
-            self.vmwareTools.sharedFoldersEnabled=YES;
-            [self saveVMwareToolsSettingsDictionary:nil];
-        } else {
-            NSMutableArray *updated=[existing mutableCopy];
-            [updated addObject:@{@"Name":name,@"Path":path,@"ReadOnly":@NO}];
-            [self saveVMwareToolsSettingsDictionary:@{@"SharedFolders":updated,@"SharedFoldersEnabled":@YES}];
+        NSError *err=nil;
+        if(![self.vmwareTools addSharedFolderNamed:name path:path readOnly:NO error:&err]) {
+            VIMPresentError(err,self.window);return;
         }
+        self.vmwareTools.sharedFoldersEnabled=YES;
+        [self saveVMwareToolsSettingsDictionary:nil];
     }];
 }
 - (void)toggleVMwareClipboardSync:(id)sender {
@@ -6156,7 +6163,13 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     NSString *format=path.length?VIMOpticalImageFormat(path,&validation):nil;
     if(path.length&&!format){completion(validation);return;}
     VIMSession *session=sessions[SessionKey(machine)];
-    void (^save)(NSError *)=^(NSError *failure){NSError *error=failure;if(!error)[machine saveSettings:VIMImageSlotSettings(machine.editableConfiguration,slot,path) error:&error];if(!error)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];completion(error);};
+    NSString *expected=[self imageRecordForMachine:machine slot:slot][@"Path"]?:@"";
+    void (^save)(NSError *)=^(NSError *failure){
+        NSError *error=failure;
+        if(!error)[machine saveCollectionEdit:VIMImageSlotEdit(slot,expected,path) error:&error];
+        if(!error)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+        completion(error);
+    };
     void (^apply)(NSError *)=^(NSError *error){
         if(error){completion(error);return;}
         NSString *current=[self imageRecordForMachine:machine slot:slot][@"Path"];
@@ -7000,33 +7013,27 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         if(completion)completion(NO,@{@"error":@"empty_process_name"});
         return;
     }
-    [self ensureLiveTier3State];
     NSString *low=exeName.lowercaseString;
+    if(persistAlways) {
+        NSArray *defaults=[VIMPerformanceMonitorController defaultPriorityExecutables];
+        NSDictionary *expected=nil;
+        for(NSDictionary *entry in self.machine.editableConfiguration[@"PriorityExecutables"]?:defaults)
+            if([VIMEntryIdentity(@"PriorityExecutables",entry[@"Name"]) isEqual:low]){expected=entry;break;}
+        NSDictionary *patch=@{@"Name":expected[@"Name"]?:exeName,@"Enabled":@YES,@"Level":@"tier3"};
+        NSError *error=nil;
+        if(![self.machine saveCollectionEdit:VIMPriorityEdit(defaults,expected,patch) error:&error]) {
+            if(completion)completion(NO,@{@"error":error.localizedDescription?:@"priority_save_failed"});
+            else VIMPresentError(error,self.window);
+            return;
+        }
+    }
+
+    [self ensureLiveTier3State];
     [self.sessionTier3BoostedExes addObject:low];
     [self.sessionTier3BoostingExes addObject:low];
     self.liveProcessTierOverrides[low]=@3;
     if(self.liveActiveMaxTier<3)self.liveActiveMaxTier=3;
     self.liveTier3Enabled=YES;
-
-    if(persistAlways) {
-        NSArray *existing=[VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:(self.machine.editableConfiguration?:self.machine.configuration)];
-        NSMutableArray *updated=[NSMutableArray arrayWithCapacity:existing.count+1];
-        BOOL found=NO;
-        for(id item in existing) {
-            if(![item isKindOfClass:NSDictionary.class])continue;
-            NSMutableDictionary *d=[(NSDictionary *)item mutableCopy];
-            if([[d[@"Name"] lowercaseString] isEqualToString:low]) {
-                d[@"Enabled"]=@YES;
-                d[@"Level"]=@"tier3";
-                found=YES;
-            }
-            [updated addObject:d];
-        }
-        if(!found) {
-            [updated addObject:@{@"Name":exeName,@"Enabled":@YES,@"Level":@"tier3"}];
-        }
-        [self.machine saveSettings:@{@"PriorityExecutables":updated} error:NULL];
-    }
 
     [self.performanceMonitor noteSessionStateChanged];
     [self rebuildAndReloadLivePriorityPagesWithReason:[NSString stringWithFormat:@"promote-t3:%@",exeName]

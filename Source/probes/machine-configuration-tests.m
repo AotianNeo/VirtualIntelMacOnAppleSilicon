@@ -20,6 +20,8 @@ static NSURL *Fixture(NSURL *root,NSString *name) {
         writeToURL:[URL URLByAppendingPathComponent:@"Machine.plist"] atomically:YES];return URL;
 }
 #import "machine-validation-tests.h"
+#import "machine-lifecycle-tests.h"
+#import "machine-collection-tests.h"
 
 static void CheckModernSetupProfiles(NSURL *root) {
     for(NSString *guest in @[@"mojave",@"catalina",@"bigsur"]){
@@ -300,6 +302,8 @@ int main(int argc,const char **argv) {@autoreleasepool {
         return 0;
     }
     TestMachineValidation();
+    TestMachineLifecycle(root);
+    TestMachineCollections(root);
     CheckUpdateRepairs(root);
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);
@@ -323,12 +327,16 @@ int main(int argc,const char **argv) {@autoreleasepool {
     NSCAssert([machine applyPendingChanges:&error],@"Stopped changes publish: %@",error);
     NSCAssert([machine.name isEqual:@"Work Mac"]&&[machine.URL.lastPathComponent isEqual:@"Work Mac.vintelmac"],@"Name is the package filename");
     NSCAssert(!machine.configuration[@"Name"]&&[machine.configuration[@"CPUCount"] isEqual:@8]&&!machine.pendingName,@"No duplicated name; changes persisted");
+    NSCAssert(!machine.configuration[@"SSHPort"] && !machine.configuration[@"FileSharingPort"] &&
+              !machine.configuration[@"SSHEnabled"] && !machine.configuration[@"FileSharingEnabled"],
+              @"Ordinary publication leaves legacy network defaults absent");
+    NSCAssert([machine prepareConfigurationForLaunch:&error], @"Explicit prelaunch migration: %@", error);
     NSCAssert([machine.configuration[@"SSHEnabled"] boolValue]&&[machine.configuration[@"FileSharingEnabled"] boolValue]&&
         machine.configuration[@"SSHPort"]&&machine.configuration[@"FileSharingPort"],@"Stopped legacy packages gain persistent local forwarding before launch");
     NSDictionary *networkSnapshot=machine.configuration;
-    NSCAssert([machine applyPendingChanges:&error]&&[machine.configuration isEqual:networkSnapshot],@"Assigned ports remain stable on later starts");
+    NSCAssert([machine prepareConfigurationForLaunch:&error]&&[machine.configuration isEqual:networkSnapshot],@"Assigned ports remain stable on later starts");
     NSCAssert(([machine saveSettings:@{@"SSHEnabled":@NO,@"FileSharingEnabled":@NO} error:&error]),@"Users may opt out");
-    NSCAssert([machine applyPendingChanges:&error]&&![machine.configuration[@"SSHEnabled"] boolValue]&&![machine.configuration[@"FileSharingEnabled"] boolValue],@"Later boots preserve explicit opt-outs");
+    NSCAssert([machine prepareConfigurationForLaunch:&error]&&![machine.configuration[@"SSHEnabled"] boolValue]&&![machine.configuration[@"FileSharingEnabled"] boolValue],@"Later boots preserve explicit opt-outs");
     NSCAssert([machine.configuration[@"Description"] isEqual:@"Personal Mac"]&&[VIMMachine loadURL:machine.URL error:nil],@"Fresh reader accepts nameless configuration");
     NSCAssert([[NSString stringWithContentsOfURL:[machine.URL URLByAppendingPathComponent:@"Disks/System.qcow2"] encoding:NSUTF8StringEncoding error:nil] isEqual:@"fixture"],@"Disk contents untouched");
     VIMMachine *legacy=[VIMMachine loadURL:Fixture(root,@"Mojave") error:nil];NSCAssert([legacy applyPendingChanges:&error]&&[legacy.URL.lastPathComponent isEqual:@"Mojave.vintelmac"]&&!legacy.configuration[@"Name"],@"Legacy migration");
