@@ -98,6 +98,24 @@ typedef enum {
 #define AOT_PRIO_MAGIC_STR "HVPRIO01"
 #define AOT_PRIO_FORMAT_VERSION 1U
 
+// Per-page priority & live tier override values in AotPrioFileEntry.tier.
+#define AOT_PRIO_TIER_NONE    0U // unconfigured (follows global tr_live_max_tier)
+#define AOT_PRIO_TIER_HIGH    1U // High (fast Tier-2 promotion, follows global tr_live_max_tier)
+#define AOT_PRIO_TIER_MAX     2U // Max (Max-Aggression Tier-2 + AOT Pin, follows global tr_live_max_tier)
+#define AOT_PRIO_TIER_LIVE_T3 3U // Live online Tier-3 LLVM promotion + Max-Aggression T2 + AOT Pin
+#define AOT_PRIO_TIER_CAP_T1  4U // Force Tier-1 ONLY for this page (overrides global tr_live_max_tier)
+#define AOT_PRIO_TIER_CAP_T2  5U // Cap at Tier-2 for this page (min(global tr_live_max_tier, 2))
+
+static inline bool aot_prio_is_boosted(uint8_t tier) {
+    return tier >= AOT_PRIO_TIER_HIGH && tier <= AOT_PRIO_TIER_LIVE_T3;
+}
+static inline bool aot_prio_is_max_t2(uint8_t tier) {
+    return tier == AOT_PRIO_TIER_MAX || tier == AOT_PRIO_TIER_LIVE_T3;
+}
+static inline bool aot_prio_is_live_t3(uint8_t tier) {
+    return tier == AOT_PRIO_TIER_LIVE_T3;
+}
+
 typedef struct {
     char     magic[8];   // "HVPRIO01"
     uint32_t version;    // 1
@@ -106,7 +124,7 @@ typedef struct {
 
 typedef struct {
     uint64_t page_hash;  // aot_hash_page(page4096)
-    uint8_t  tier;       // 1 = High, 2 = Max
+    uint8_t  tier;       // 1=High, 2=Max, 3=LiveT3, 4=CapT1, 5=CapT2
     uint8_t  pad[7];     // reserved (0)
 } AotPrioFileEntry;
 
@@ -231,6 +249,7 @@ typedef struct {
 // Per-process priority page registry telemetry.
 typedef struct {
     uint64_t pages_loaded;
+    uint64_t tier3_pages;
     uint64_t pages_matched;
     uint64_t t2_promoted;
     uint64_t aot_pinned;
@@ -254,16 +273,17 @@ uint64_t aot_xxh64(const void *data, size_t len, uint64_t seed);
 uint64_t aot_hash_page(const void *page4096);
 uint64_t aot_compute_abi_hash(uint64_t build_stamp);
 
-// ---- Lock-Free Read-Only Priority Page Hash Registry ----
+// ---- Lock-Free Hot-Reloadable Priority Page Hash Registry ----
 extern bool aot_prio_active_flag;
 static inline bool aot_priority_active(void) {
-    return __builtin_expect(aot_prio_active_flag, 0);
+    return __builtin_expect(__atomic_load_n(&aot_prio_active_flag, __ATOMIC_ACQUIRE), 0);
 }
 void             aot_priority_init_from_env(void);
 bool             aot_priority_load_file(const char *path);
 bool             aot_priority_load_env_spec(const char *spec);
 void             aot_priority_reset(void);
 uint8_t          aot_priority_lookup(uint64_t page_hash);
+uint64_t         aot_priority_tier3_count(void);
 void             aot_priority_note_page_matched(void);
 void             aot_priority_note_t2_promoted(void);
 void             aot_priority_note_aot_pinned(void);
