@@ -22,8 +22,8 @@ $(OUT)/x86_decode.o: $(CENGINE)/x86_decode.c $(CENGINE)/tr_internal.h $(CENGINE)
 $(OUT)/aot_cache.o: $(CENGINE)/aot_cache.c $(CENGINE)/aot_cache.h $(CENGINE)/include/engine_abi.h | $(OUT)
 	$(CC) $(CFLAGS) -w -c $< -o $@
 
-$(OUT)/t3_lift: t3_lift.c $(OUT)/x86_decode.o $(OUT)/zydis.o $(CENGINE)/tr_internal.h | $(OUT)
-	$(CC) $(CFLAGS) $< $(OUT)/x86_decode.o $(OUT)/zydis.o -o $@
+$(OUT)/t3_lift: t3_lift.c $(OUT)/x86_decode.o $(OUT)/zydis.o $(OUT)/aot_cache.o $(CENGINE)/tr_internal.h $(CENGINE)/aot_cache.h | $(OUT)
+	$(CC) $(CFLAGS) $< $(OUT)/x86_decode.o $(OUT)/zydis.o $(OUT)/aot_cache.o -lpthread -o $@
 
 $(OUT)/t3_aot_inject: t3_aot_inject.c $(OUT)/aot_cache.o $(CENGINE)/aot_cache.h $(CENGINE)/include/engine_abi.h | $(OUT)
 	$(CC) $(CFLAGS) $< $(OUT)/aot_cache.o -lpthread -o $@

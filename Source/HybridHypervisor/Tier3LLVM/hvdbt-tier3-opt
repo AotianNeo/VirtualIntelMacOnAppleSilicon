@@ -74,32 +74,65 @@ def detect_pe_arch(pe_path: Path) -> str | None:
         return None
 
 
-def seed_has_legacy32(seed_path: Path | None) -> bool:
-    """Inspect an existing HVDBTAOT v2 seed file to see if any record has AOT_FLAG_LEGACY32."""
+def inspect_seed_aot(seed_path: Path | None, out_seed_pages: Path | None = None) -> tuple[bool, int]:
+    """Inspect an existing HVDBTAOT v2 seed file in a single pass.
+    Returns (has_legacy32, hint_count). When out_seed_pages is given, writes
+    Seed-Guided page/loop hints ('L <ph> <off>', 'H <ph>', 'P <ph>') for t3_lift --seed-pages.
+    """
     if not seed_path or not seed_path.is_file():
-        return False
+        return False, 0
+    has_leg32 = False
+    t2_loops: set[tuple[int, int]] = set()
+    t2_pages: set[int] = set()
+    t1_pages: set[int] = set()
     try:
-        raw = seed_path.read_bytes()
-        if len(raw) < 72:
-            return False
-        magic, ver, hbytes, _abi, buckets, _entries, _t2, _pin, idx_off, _pay_off, file_bytes, _crc = (
-            struct.unpack_from("<8sIIQIIIIQQQQ", raw, 0)
-        )
-        if magic != b"HVDBTAOT" or ver != 2 or hbytes != 72 or file_bytes != len(raw):
-            return False
-        for i in range(buckets):
-            pos = idx_off + i * 16
-            if pos + 16 > len(raw):
+        with seed_path.open("rb") as f:
+            hdr = f.read(72)
+            if len(hdr) < 72:
+                return False, 0
+            magic, ver, hbytes, _abi, _buckets, entry_cnt, _t2, _pin, _idx_off, pay_off, file_bytes, _crc = (
+                struct.unpack_from("<8sIIQIIIIQQQQ", hdr, 0)
+            )
+            if magic != b"HVDBTAOT" or ver != 2 or hbytes != 72:
+                return False, 0
+            f.seek(pay_off)
+            payload = f.read()
+        pos = 0
+        plen = len(payload)
+        for _ in range(entry_cnt):
+            if pos + 64 > plen:
                 break
-            _kh, rec_off = struct.unpack_from("<QQ", raw, pos)
-            if rec_off == 0 or rec_off + 24 > len(raw):
-                continue
-            flags = struct.unpack_from("<H", raw, rec_off + 22)[0]
+            ph, _r_abi, _mb, poff, flags, _orig_rip, cw, pcm_c, rel_c = struct.unpack_from("<QQIHHQIHH", payload, pos)
+            prio = struct.unpack_from("<I", payload, pos + 52)[0]
+            has_meta = payload[pos + 60]
             if flags & AOT_FLAG_LEGACY32:
-                return True
+                has_leg32 = True
+            if prio in (2, 3):
+                t2_loops.add((ph, poff))
+                t2_pages.add(ph)
+            elif prio == 1:
+                t1_pages.add(ph)
+            stride = 64 + cw * 4 + pcm_c * 4 + rel_c * 8 + (64 if has_meta else 0)
+            pos += (stride + 7) & ~7
     except OSError:
-        return False
-    return False
+        return False, 0
+
+    hint_count = len(t2_loops) + len(t1_pages)
+    if out_seed_pages is not None and hint_count > 0:
+        with out_seed_pages.open("w") as sf:
+            for ph, poff in t2_loops:
+                sf.write(f"L {ph:016x} {poff:03x}\n")
+            for ph in t2_pages:
+                sf.write(f"H {ph:016x}\n")
+            for ph in t1_pages:
+                if ph not in t2_pages:
+                    sf.write(f"P {ph:016x}\n")
+    return has_leg32, hint_count
+
+
+def seed_has_legacy32(seed_path: Path | None) -> bool:
+    has_leg32, _ = inspect_seed_aot(seed_path, None)
+    return has_leg32
 
 
 def emit_progress(enabled: bool, payload: dict) -> None:
@@ -200,11 +233,21 @@ def main() -> int:
 
         if auto_pe_scan:
             pe_files = collect_pe_files(args.pe, args.pe_dir)
-            seed_leg32 = seed_has_legacy32(args.seed) if args.guest_mode == "auto" else False
-            remaining_budget = max(0, args.max_loops)
+            seed_pages_file = work / "seed_pages.txt"
+            seed_leg32, seed_hint_cnt = inspect_seed_aot(args.seed, seed_pages_file)
+            use_seed_pages = seed_hint_cnt > 0 and seed_pages_file.is_file()
+            total_budget = max(0, args.max_loops)
+            # Fair per-file quota so a single early binary (e.g. 000_7z.exe) never starves
+            # companion DLLs (7z.dll, chrome.dll, msedge.dll, ucrtbase.dll) of loop budget!
+            per_file_cap = total_budget if len(pe_files) <= 1 else max(12, min(24, total_budget // 3))
+
+            # Collect candidates across ALL PE files, then select top total_budget globally
+            # (seed-matched live-executed hot loops ALWAYS win first; remaining slots round-robin).
+            per_file_cands: list[list[tuple[bool, int, Path, Path, Path]]] = []
+            total_seed_hits = 0
 
             for f_idx, pe_path in enumerate(pe_files):
-                if remaining_budget <= 0:
+                if total_budget <= 0:
                     break
                 arch = detect_pe_arch(pe_path)
                 if arch is None:
@@ -221,10 +264,12 @@ def main() -> int:
                     str(t3_lift),
                     "--pe", str(pe_path),
                     "--scan-pe",
-                    "--max-loops", str(remaining_budget),
+                    "--max-loops", str(per_file_cap),
                     "--out-dir", str(pe_work),
                     "--out-manifest", str(manifest_path),
                 ]
+                if use_seed_pages:
+                    lift_cmd += ["--seed-pages", str(seed_pages_file)]
                 if args.allow_reloc_pages:
                     lift_cmd.append("--allow-reloc-pages")
 
@@ -241,18 +286,63 @@ def main() -> int:
 
                 man = json.loads(manifest_path.read_text())
                 loops = man.get("loops", [])
+                file_list: list[tuple[bool, int, Path, Path, Path]] = []
                 for l_idx, lp in enumerate(loops):
                     ll_p = Path(lp["ll"])
                     meta_p = Path(lp["meta"])
                     out_j = pe_work / f"loop_{l_idx}.t3bin.json"
-                    compile_jobs.append((ll_p, meta_p, out_j))
-                remaining_budget = max(0, args.max_loops - len(compile_jobs))
+                    is_sh = bool(lp.get("seed_hit", False))
+                    sc = int(lp.get("score", 0))
+                    if is_sh:
+                        total_seed_hits += 1
+                    file_list.append((is_sh, sc, ll_p, meta_p, out_j))
+                if file_list:
+                    per_file_cands.append(file_list)
                 emit_progress(args.progress_json, {
                     "stage": "scan",
                     "file": str(pe_path),
                     "scanned_files": scanned_files,
-                    "lifted": len(compile_jobs),
+                    "total": len(pe_files),
+                    "lifted": sum(len(fl) for fl in per_file_cands),
+                    "seed_hits": total_seed_hits,
                 })
+
+            # Global selection: (1) ALL seed-matched real hot loops sorted by score desc,
+            # then (2) fair round-robin across remaining PE files so every app DLL gets represented!
+            seed_selected: list[tuple[int, Path, Path, Path]] = []
+            cold_queues: list[list[tuple[int, Path, Path, Path]]] = []
+            for fl in per_file_cands:
+                cold_f: list[tuple[int, Path, Path, Path]] = []
+                for is_sh, sc, ll_p, meta_p, out_j in fl:
+                    if is_sh:
+                        seed_selected.append((sc, ll_p, meta_p, out_j))
+                    else:
+                        cold_f.append((sc, ll_p, meta_p, out_j))
+                if cold_f:
+                    cold_f.sort(key=lambda x: -x[0])
+                    cold_queues.append(cold_f)
+
+            seed_selected.sort(key=lambda x: -x[0])
+            for _sc, ll_p, meta_p, out_j in seed_selected:
+                if len(compile_jobs) >= total_budget:
+                    break
+                compile_jobs.append((ll_p, meta_p, out_j))
+
+            rr_idx = 0
+            while len(compile_jobs) < total_budget and cold_queues:
+                progressed = False
+                next_queues: list[list[tuple[int, Path, Path, Path]]] = []
+                for q in cold_queues:
+                    if len(compile_jobs) < total_budget and q:
+                        _sc, ll_p, meta_p, out_j = q.pop(0)
+                        compile_jobs.append((ll_p, meta_p, out_j))
+                        progressed = True
+                    if q:
+                        next_queues.append(q)
+                cold_queues = next_queues
+                rr_idx += 1
+                if not progressed:
+                    break
         else:
             # Explicit --syms / --rips targeting (--image, --raw, or single --pe)
             if pe_mode:

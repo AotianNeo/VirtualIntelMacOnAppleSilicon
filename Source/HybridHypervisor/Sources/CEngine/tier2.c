@@ -6589,6 +6589,9 @@ static void t2_live_write_status(u64 now_ms) {
     u64 t2_prom = __atomic_load_n(&t2_stat_promoted, __ATOMIC_RELAXED);
     u64 hot_rec = t2_count_hot_recent(now_ms);
     u64 seq_out = t2_live_ctl_last_seq;
+    AotStats aot_st;
+    memset(&aot_st, 0, sizeof(aot_st));
+    (void)tr_aot_get_stats(&aot_st);
 
     char tmp_path[PATH_MAX + 32];
     snprintf(tmp_path, sizeof tmp_path, "%s.tmp.%ld", t2_live_status_path, (long)getpid());
@@ -6602,6 +6605,8 @@ static void t2_live_write_status(u64 now_ms) {
                     "\"t3_queue_depth\":%u,\"t3_compiled_live\":%llu,\"t3_hotpatched_live\":%llu,"
                     "\"t3_errors\":%llu,\"t3_busy\":%s,\"t2_promotions_total\":%llu,"
                     "\"t2_hot_recent\":%llu,\"prio_pages_loaded\":%llu,\"prio_tier3_pages\":%llu,"
+                    "\"aot_loaded\":%llu,\"aot_hits_t1\":%llu,\"aot_hits_t2\":%llu,"
+                    "\"aot_hits_t3\":%llu,\"aot_misses\":%llu,"
                     "\"hot_pages\":[",
                     (unsigned long long)seq_out,
                     max_t,
@@ -6616,7 +6621,12 @@ static void t2_live_write_status(u64 now_ms) {
                     (unsigned long long)t2_prom,
                     (unsigned long long)hot_rec,
                     (unsigned long long)ps.pages_loaded,
-                    (unsigned long long)ps.tier3_pages);
+                    (unsigned long long)ps.tier3_pages,
+                    (unsigned long long)aot_st.loaded_from_disk,
+                    (unsigned long long)aot_st.hits_t1,
+                    (unsigned long long)aot_st.hits_t2,
+                    (unsigned long long)aot_st.hits_t3,
+                    (unsigned long long)aot_st.misses);
             for (u32 i = 0; i < agg_n; i++) {
                 const HotPageAgg *hp = &agg[i];
                 u8 pt = aot_priority_lookup(hp->page_hash);

@@ -344,6 +344,7 @@ bool   tr_t3_publish_live(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch,
 bool   tr_aot_record_t3_live(const AotBlockView *view, bool also_as_t1);
 u32    tr_invalidate_direct_hi_blocks(void);
 void   tr_t2_set_pub_opt_hint(u32 opt_bits);
+bool   tr_aot_get_stats(AotStats *out);
 
 typedef struct {
     u32 word_off;

@@ -121,6 +121,16 @@ bool tr_aot_active;
 _Thread_local AotCapture tr_aot_cap;
 _Thread_local u32 *tr_aot_block_start;
 static AotCache *aot_cache;
+
+bool tr_aot_get_stats(AotStats *out) {
+    if (!out) return false;
+    if (!aot_cache) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    *out = aot_get_stats(aot_cache);
+    return true;
+}
 static AotStubTable aot_stubs;
 static u64 aot_abi_hash;
 static bool aot_eager_link = true;

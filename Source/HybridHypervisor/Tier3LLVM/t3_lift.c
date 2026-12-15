@@ -3515,7 +3515,113 @@ typedef struct {
     int score;
     int insn_count;
     bool chunk_ok;
+    bool seed_hit;
 } ScanCandidate;
+
+typedef struct {
+    uint64_t *keys;
+    size_t cap;
+    size_t count;
+} U64Set;
+
+static void u64set_init(U64Set *s, size_t init_cap) {
+    size_t cap = 64;
+    while (cap < init_cap) cap <<= 1;
+    s->keys = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    s->cap = s->keys ? cap : 0;
+    s->count = 0;
+}
+
+static void u64set_free(U64Set *s) {
+    free(s->keys);
+    s->keys = NULL;
+    s->cap = s->count = 0;
+}
+
+static void u64set_add(U64Set *s, uint64_t k) {
+    if (k == 0) k = 1;
+    if (!s->cap) u64set_init(s, 256);
+    if (!s->keys) return;
+    if ((s->count + 1) * 10 >= s->cap * 7) {
+        size_t ncap = s->cap * 2;
+        uint64_t *nk = (uint64_t *)calloc(ncap, sizeof(uint64_t));
+        if (!nk) return;
+        size_t nmask = ncap - 1;
+        for (size_t i = 0; i < s->cap; i++) {
+            uint64_t ok = s->keys[i];
+            if (!ok) continue;
+            size_t h = (size_t)((ok ^ (ok >> 33)) * 0xff51afd7ed558ccdULL) & nmask;
+            while (nk[h]) h = (h + 1) & nmask;
+            nk[h] = ok;
+        }
+        free(s->keys);
+        s->keys = nk;
+        s->cap = ncap;
+    }
+    size_t mask = s->cap - 1;
+    size_t h = (size_t)((k ^ (k >> 33)) * 0xff51afd7ed558ccdULL) & mask;
+    while (s->keys[h]) {
+        if (s->keys[h] == k) return;
+        h = (h + 1) & mask;
+    }
+    s->keys[h] = k;
+    s->count++;
+}
+
+static bool u64set_has(const U64Set *s, uint64_t k) {
+    if (!s->keys || s->count == 0) return false;
+    if (k == 0) k = 1;
+    size_t mask = s->cap - 1;
+    size_t h = (size_t)((k ^ (k >> 33)) * 0xff51afd7ed558ccdULL) & mask;
+    while (s->keys[h]) {
+        if (s->keys[h] == k) return true;
+        h = (h + 1) & mask;
+    }
+    return false;
+}
+
+static uint64_t seed_loop_key(uint64_t ph, uint16_t off) {
+    uint64_t k = ph ^ ((uint64_t)off * 0x9e3779b97f4a7c15ULL);
+    return k ? k : 1;
+}
+
+typedef struct {
+    U64Set t2_loops;
+    U64Set t2_pages;
+    U64Set t1_pages;
+    bool active;
+} SeedHints;
+
+static void seed_hints_load(SeedHints *sh, const char *path) {
+    memset(sh, 0, sizeof(*sh));
+    if (!path || !path[0]) return;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long ph = 0;
+        unsigned int off = 0;
+        if (line[0] == 'L' && sscanf(line + 1, " %llx %x", &ph, &off) == 2) {
+            u64set_add(&sh->t2_loops, seed_loop_key((uint64_t)ph, (uint16_t)(off & 0xFFFU)));
+            u64set_add(&sh->t2_pages, (uint64_t)ph);
+            sh->active = true;
+        } else if (line[0] == 'H' && sscanf(line + 1, " %llx", &ph) == 1) {
+            u64set_add(&sh->t2_pages, (uint64_t)ph);
+            sh->active = true;
+        } else if (line[0] == 'P' && sscanf(line + 1, " %llx", &ph) == 1) {
+            u64set_add(&sh->t1_pages, (uint64_t)ph);
+            sh->active = true;
+        }
+    }
+    fclose(f);
+}
+
+static void seed_hints_free(SeedHints *sh) {
+    u64set_free(&sh->t2_loops);
+    u64set_free(&sh->t2_pages);
+    u64set_free(&sh->t1_pages);
+    sh->active = false;
+}
 
 static int cmp_scan_cand(const void *a, const void *b) {
     const ScanCandidate *ca = (const ScanCandidate *)a;
@@ -3559,9 +3665,12 @@ static void json_write_escaped(FILE *f, const char *s) {
 }
 
 static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const char *out_manifest,
-                             int max_loops, bool legacy32) {
+                             int max_loops, bool legacy32, const char *seed_pages_path) {
     ensure_zydis();
     mkdir(out_dir, 0755);
+
+    SeedHints seeds;
+    seed_hints_load(&seeds, seed_pages_path);
 
     // Collect unique 4KB executable page VAs across all executable PE sections
     size_t page_cap = 256, page_cnt = 0;
@@ -3598,6 +3707,8 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
     if (!cands) { free(exec_pages); return false; }
 
     size_t scanned_pages = 0, skipped_reloc_pages = 0, raw_candidates = 0;
+    size_t seed_pages_matched = 0, cold_pages_decoded = 0;
+    const size_t cold_page_cap = (seeds.active && page_cnt > 512) ? 192 : (page_cnt > 2048 ? 1024 : page_cnt);
     ZydisDecoder *zdec = tr_compat ? &g_zdec32 : &g_zdec64;
     bool forbid_abs = g_img.pe_filter_reloc_pages;
     uint8_t pg[4096];
@@ -3609,6 +3720,16 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
         if (g_img.pe_filter_reloc_pages && img_page_has_reloc(page_va)) {
             skipped_reloc_pages++;
             continue;
+        }
+        uint64_t ph = seeds.active ? aot_hash_page(pg) : 0ULL;
+        bool is_seed_t2 = seeds.active && u64set_has(&seeds.t2_pages, ph);
+        bool is_seed_t1 = !is_seed_t2 && seeds.active && u64set_has(&seeds.t1_pages, ph);
+        if (is_seed_t2 || is_seed_t1) {
+            seed_pages_matched++;
+        } else {
+            if (cold_pages_decoded >= cold_page_cap)
+                continue;
+            cold_pages_decoded++;
         }
         scanned_pages++;
 
@@ -3651,7 +3772,10 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
                                 loop_has_real_work(&lr)) {
                                 analyze_loop(&lr, legacy32);
                                 if (emit_llvm_ir(&lr, NULL, true, forbid_abs)) {
-                                    int sc = (lr.chunk_ok ? 200 : 0) +
+                                    bool exact_t2_loop = seeds.active && u64set_has(&seeds.t2_loops, seed_loop_key(ph, h_off));
+                                    bool seed_hit = exact_t2_loop || is_seed_t2 || is_seed_t1;
+                                    int sc = (exact_t2_loop ? 5000 : (is_seed_t2 ? 2000 : (is_seed_t1 ? 500 : 0))) +
+                                             (lr.chunk_ok ? 200 : 0) +
                                              ((lr.xmm_read_mask | lr.xmm_write_mask) ? 60 : 0) +
                                              (lr.has_mem_ops ? 30 : 0) +
                                              (lr.count < 64 ? lr.count : 64);
@@ -3666,6 +3790,7 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
                                         .score = sc,
                                         .insn_count = lr.count,
                                         .chunk_ok = lr.chunk_ok,
+                                        .seed_hit = seed_hit,
                                     };
                                 }
                             }
@@ -3699,11 +3824,12 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
     fprintf(mf, "  \"filter_reloc_pages\": %s,\n", g_img.pe_filter_reloc_pages ? "true" : "false");
     fprintf(mf, "  \"image_base\": %" PRIu64 ",\n", g_img.pe_image_base);
     fprintf(mf, "  \"scanned_pages\": %zu,\n", scanned_pages);
+    fprintf(mf, "  \"seed_pages_matched\": %zu,\n", seed_pages_matched);
     fprintf(mf, "  \"skipped_reloc_pages\": %zu,\n", skipped_reloc_pages);
     fprintf(mf, "  \"candidates_found\": %zu,\n", cand_cnt);
     fprintf(mf, "  \"loops\": [\n");
 
-    size_t lifted = 0;
+    size_t lifted = 0, lifted_seed_hits = 0;
     for (size_t i = 0; i < limit; i++) {
         LoopRegion lr;
         if (!decode_loop_region(cands[i].head_rip, &lr, true))
@@ -3716,12 +3842,15 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
             continue;
         if (!write_meta_json(&lr, meta_path))
             continue;
+        if (cands[i].seed_hit) lifted_seed_hits++;
         if (lifted > 0) fprintf(mf, ",\n");
         fprintf(mf, "    {\"head_rip\": %" PRIu64 ", \"page_va\": %" PRIu64 ", \"page_offset\": %u, "
-                    "\"x86_insn_count\": %d, \"chunk_ok\": %s, \"compat\": %s, \"legacy32\": %s, \"score\": %d, \"ll\": ",
+                    "\"x86_insn_count\": %d, \"chunk_ok\": %s, \"compat\": %s, \"legacy32\": %s, "
+                    "\"seed_hit\": %s, \"score\": %d, \"ll\": ",
                 lr.head_rip, lr.page_va, (unsigned)(lr.head_rip & 0xFFFULL),
                 lr.count, lr.chunk_ok ? "true" : "false",
                 lr.compat ? "true" : "false", lr.legacy32 ? "true" : "false",
+                cands[i].seed_hit ? "true" : "false",
                 cands[i].score);
         json_write_escaped(mf, ll_path);
         fprintf(mf, ", \"meta\": ");
@@ -3730,17 +3859,19 @@ static bool scan_pe_and_lift(const char *pe_path, const char *out_dir, const cha
         lifted++;
     }
     fprintf(mf, "\n  ],\n");
+    fprintf(mf, "  \"lifted_seed_hits\": %zu,\n", lifted_seed_hits);
     fprintf(mf, "  \"lifted_count\": %zu\n", lifted);
     fprintf(mf, "}\n");
     fclose(mf);
 
     fprintf(stderr,
-            "[t3_lift] scan_pe=%s arch=%s mode=%s dyn_base=%d scanned_pages=%zu skipped_reloc_pages=%zu raw_cand=%zu liftable=%zu lifted=%zu\n",
+            "[t3_lift] scan_pe=%s arch=%s mode=%s dyn_base=%d scanned_pages=%zu seed_pages=%zu skipped_reloc_pages=%zu raw_cand=%zu liftable=%zu lifted=%zu (seed_hits=%zu)\n",
             pe_path, g_img.is_pe64 ? "pe32+" : "pe32",
             legacy32 ? "legacy32" : (tr_compat ? "compat32" : "x64"),
             g_img.pe_dynamic_base ? 1 : 0,
-            scanned_pages, skipped_reloc_pages, raw_candidates, cand_cnt, lifted);
+            scanned_pages, seed_pages_matched, skipped_reloc_pages, raw_candidates, cand_cnt, lifted, lifted_seed_hits);
 
+    seed_hints_free(&seeds);
     free(cands);
     free(exec_pages);
     return true;
@@ -3762,6 +3893,7 @@ int main(int argc, char **argv) {
     const char *out_meta = NULL;
     const char *out_dir = NULL;
     const char *out_manifest = NULL;
+    const char *seed_pages_path = NULL;
     bool is_raw = false;
     bool is_pe = false;
     bool scan_pe = false;
@@ -3784,6 +3916,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--max-loops") && i + 1 < argc) { max_loops = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--out-dir") && i + 1 < argc) { out_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--out-manifest") && i + 1 < argc) { out_manifest = argv[++i]; }
+        else if (!strcmp(argv[i], "--seed-pages") && i + 1 < argc) { seed_pages_path = argv[++i]; }
         else if (!strcmp(argv[i], "--base") && i + 1 < argc) { raw_base = strtoull(argv[++i], NULL, 0); }
         else if (!strcmp(argv[i], "--sym") && i + 1 < argc) { sym_name = argv[++i]; }
         else if (!strcmp(argv[i], "--rip") && i + 1 < argc) { rip = strtoull(argv[++i], NULL, 0); have_rip = true; }
@@ -3807,7 +3940,7 @@ int main(int argc, char **argv) {
 
         if (scan_pe) {
             if (!out_dir || !out_manifest) { usage(); return 2; }
-            return scan_pe_and_lift(img_path, out_dir, out_manifest, max_loops, use_legacy32) ? 0 : 1;
+            return scan_pe_and_lift(img_path, out_dir, out_manifest, max_loops, use_legacy32, seed_pages_path) ? 0 : 1;
         }
         if (!out_ll || !out_meta || !have_rip) { usage(); return 2; }
         LoopRegion lr;

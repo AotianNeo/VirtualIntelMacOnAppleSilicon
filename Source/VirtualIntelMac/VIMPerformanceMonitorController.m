@@ -2581,7 +2581,8 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     uint64_t liveQDepth = [liveSt[@"t3_queue_depth"] unsignedLongLongValue];
     uint64_t liveBusy = [liveSt[@"t3_busy"] unsignedLongLongValue];
     uint64_t livePrioT3Pages = [liveSt[@"prio_tier3_pages"] unsignedLongLongValue];
-    BOOL hasLiveT3Activity = vmRunning && (liveAnchorsT3 > 0 || liveCompiled > 0 || livePatched > 0 || liveBusy > 0 || liveQDepth > 0);
+    uint64_t liveAOTHitsT3 = [liveSt[@"aot_hits_t3"] unsignedLongLongValue];
+    BOOL hasLiveT3Activity = vmRunning && (liveAnchorsT3 > 0 || liveCompiled > 0 || livePatched > 0 || liveBusy > 0 || liveQDepth > 0 || liveAOTHitsT3 > 0);
 
     if (optimizingThis) {
         self.kpiTier3Value.stringValue = [NSString stringWithFormat:@"%.0f%%", opt.progress * 100.0];
@@ -2596,6 +2597,10 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
             self.kpiTier3Sub.stringValue = [NSString stringWithFormat:
                 VIMPerfText(@"Live: compiling (Q:%llu) · T3:%llu", @"实时编译中 (队列:%llu) · T3:%llu"),
                 liveQDepth, liveAnchorsT3];
+        } else if (liveAOTHitsT3 > 0) {
+            self.kpiTier3Sub.stringValue = [NSString stringWithFormat:
+                VIMPerfText(@"%@ hits · T2:%llu T3:%llu", @"命中 %@ · T2:%llu T3:%llu"),
+                VIMFormatCountWithCommas(liveAOTHitsT3), liveAnchorsT2, liveAnchorsT3];
         } else {
             self.kpiTier3Sub.stringValue = [NSString stringWithFormat:
                 VIMPerfText(@"Live: %llu patched · T1:%llu T2:%llu T3:%llu", @"实时 %llu 热替换 · T1:%llu T2:%llu T3:%llu"),
@@ -3213,7 +3218,17 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
             self.kpiAOTValue.stringValue = [NSString stringWithFormat:@"%.0f KB / %.0f MB",
                                             (double)self.aotFileBytes / 1024.0, budgetMB];
         }
-        if (prioPinned > 0) {
+        uint64_t aotHitsT1 = [liveSt[@"aot_hits_t1"] unsignedLongLongValue];
+        uint64_t aotHitsT2 = [liveSt[@"aot_hits_t2"] unsignedLongLongValue];
+        uint64_t aotMisses = [liveSt[@"aot_misses"] unsignedLongLongValue];
+        uint64_t aotHitsTotal = aotHitsT1 + aotHitsT2;
+        uint64_t aotLookups = aotHitsTotal + aotMisses;
+        if (running && aotHitsTotal > 0) {
+            double hitPct = aotLookups > 0 ? (100.0 * (double)aotHitsTotal / (double)aotLookups) : 100.0;
+            self.kpiAOTSub.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ hits (%.0f%%) · %@ blk", @"命中 %@ (%.0f%%) · %@ 块"),
+                                          VIMFormatCountWithCommas(aotHitsTotal), hitPct,
+                                          VIMFormatCountWithCommas(self.aotEntryCount)];
+        } else if (prioPinned > 0) {
             self.kpiAOTSub.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ blk · %@ pinned", @"共 %@ 块 · %@ 锁定"),
                                           VIMFormatCountWithCommas(self.aotEntryCount),
                                           VIMFormatCountWithCommas(prioPinned)];

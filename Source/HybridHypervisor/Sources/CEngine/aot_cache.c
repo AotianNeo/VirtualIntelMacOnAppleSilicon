@@ -704,33 +704,40 @@ void aot_close(AotCache *c, bool save_dirty) {
             (void)aot_save(c);
     }
 
-    const char *env_t2_stats = getenv("LC_HVDBT_T2_STATS");
-    const char *env_aot_stats = getenv("LC_HVDBT_AOT_STATS");
-    if ((env_t2_stats && !strcmp(env_t2_stats, "1")) || (env_aot_stats && !strcmp(env_aot_stats, "1"))) {
+    {
         AotStats st = aot_get_stats(c);
-        fprintf(stderr,
-                "[hvdbt-aot-summary] loaded=%llu loaded_t2=%llu loaded_pinned=%llu loaded_t3=%llu "
-                "lookups=%llu hits_t1=%llu hits_t2=%llu hits_t3=%llu misses=%llu "
-                "rec_t1=%llu rec_t2=%llu rec_pinned=%llu rec_t3=%llu "
-                "saved=%llu saved_t2=%llu saved_pinned=%llu saved_t3=%llu reloc_fail=%llu\n",
-                (unsigned long long)st.loaded_from_disk,
-                (unsigned long long)st.loaded_t2_from_disk,
-                (unsigned long long)st.loaded_pinned_from_disk,
-                (unsigned long long)st.loaded_t3_from_disk,
-                (unsigned long long)st.lookups,
-                (unsigned long long)st.hits_t1,
-                (unsigned long long)st.hits_t2,
-                (unsigned long long)st.hits_t3,
-                (unsigned long long)st.misses,
-                (unsigned long long)st.recorded_t1,
-                (unsigned long long)st.recorded_t2,
-                (unsigned long long)st.recorded_pinned,
-                (unsigned long long)st.recorded_t3,
-                (unsigned long long)st.saved_blocks_last,
-                (unsigned long long)st.saved_t2_last,
-                (unsigned long long)st.saved_pinned_last,
-                (unsigned long long)st.saved_t3_last,
-                (unsigned long long)st.reloc_failures);
+        const char *env_t2_stats = getenv("LC_HVDBT_T2_STATS");
+        const char *env_aot_stats = getenv("LC_HVDBT_AOT_STATS");
+        bool force_log = (env_t2_stats && !strcmp(env_t2_stats, "1")) ||
+                         (env_aot_stats && !strcmp(env_aot_stats, "1"));
+        if (force_log || st.loaded_from_disk > 0 || st.lookups > 0) {
+            uint64_t hits_total = st.hits_t1 + st.hits_t2;
+            double hit_pct = st.lookups ? (100.0 * (double)hits_total / (double)st.lookups) : 0.0;
+            fprintf(stderr,
+                    "[hvdbt-aot-summary] loaded=%llu loaded_t2=%llu loaded_pinned=%llu loaded_t3=%llu "
+                    "lookups=%llu hits_t1=%llu hits_t2=%llu hits_t3=%llu misses=%llu hit_rate=%.1f%% "
+                    "rec_t1=%llu rec_t2=%llu rec_pinned=%llu rec_t3=%llu "
+                    "saved=%llu saved_t2=%llu saved_pinned=%llu saved_t3=%llu reloc_fail=%llu\n",
+                    (unsigned long long)st.loaded_from_disk,
+                    (unsigned long long)st.loaded_t2_from_disk,
+                    (unsigned long long)st.loaded_pinned_from_disk,
+                    (unsigned long long)st.loaded_t3_from_disk,
+                    (unsigned long long)st.lookups,
+                    (unsigned long long)st.hits_t1,
+                    (unsigned long long)st.hits_t2,
+                    (unsigned long long)st.hits_t3,
+                    (unsigned long long)st.misses,
+                    hit_pct,
+                    (unsigned long long)st.recorded_t1,
+                    (unsigned long long)st.recorded_t2,
+                    (unsigned long long)st.recorded_pinned,
+                    (unsigned long long)st.recorded_t3,
+                    (unsigned long long)st.saved_blocks_last,
+                    (unsigned long long)st.saved_t2_last,
+                    (unsigned long long)st.saved_pinned_last,
+                    (unsigned long long)st.saved_t3_last,
+                    (unsigned long long)st.reloc_failures);
+        }
     }
 
     if (c->disk_map)
