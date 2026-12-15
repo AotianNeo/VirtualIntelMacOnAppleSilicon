@@ -447,6 +447,46 @@ static void VIMDebugWriteJSONLine(int fd, NSDictionary *obj) {
         return;
     }
 
+    if ([op isEqualToString:@"set_live_tier"]) {
+        NSInteger tier = [req[@"tier"] isKindOfClass:NSNumber.class] ? [req[@"tier"] integerValue] : 0;
+        if (tier < 1 || tier > 3) {
+            completion(@{@"ok": @NO, @"error": @"tier_must_be_1_2_or_3"});
+            return;
+        }
+        NSString *scope = [req[@"scope"] isKindOfClass:NSString.class] ? req[@"scope"] : @"priority";
+        [VIMSession debugSetLiveTierForMachineQuery:vmQuery tier:tier scope:scope completion:completion];
+        return;
+    }
+
+    if ([op isEqualToString:@"promote_process_tier3"]) {
+        NSString *proc = [req[@"process"] isKindOfClass:NSString.class] ? req[@"process"] : @"";
+        BOOL always = [req[@"always"] isKindOfClass:NSNumber.class] && [req[@"always"] boolValue];
+        if (!proc.length) {
+            completion(@{@"ok": @NO, @"error": @"missing_process_field"});
+            return;
+        }
+        [VIMSession debugPromoteProcessTier3ForMachineQuery:vmQuery process:proc always:always completion:completion];
+        return;
+    }
+
+    if ([op isEqualToString:@"set_process_tier"]) {
+        NSString *proc = [req[@"process"] isKindOfClass:NSString.class] ? req[@"process"] : @"";
+        NSInteger tier = [req[@"tier"] isKindOfClass:NSNumber.class] ? [req[@"tier"] integerValue] : 0;
+        if (!proc.length || tier < 1 || tier > 3) {
+            completion(@{@"ok": @NO, @"error": @"invalid_process_or_tier"});
+            return;
+        }
+        [VIMSession debugSetProcessTierForMachineQuery:vmQuery process:proc tier:tier completion:completion];
+        return;
+    }
+
+    if ([op isEqualToString:@"trigger_tier3_prompt"]) {
+        NSString *proc = [req[@"process"] isKindOfClass:NSString.class] ? req[@"process"] : @"7zFM.exe";
+        double cpuPct = [req[@"cpu_percent"] isKindOfClass:NSNumber.class] ? [req[@"cpu_percent"] doubleValue] : 142.0;
+        [VIMSession debugTriggerTier3PromptForMachineQuery:vmQuery process:proc cpuPercent:cpuPct completion:completion];
+        return;
+    }
+
     if ([op isEqualToString:@"tclo"]) {
         NSString *app = [req[@"app"] isKindOfClass:NSString.class] ? req[@"app"] : @"toolbox";
         NSTimeInterval timeout = [req[@"timeout"] isKindOfClass:NSNumber.class] ? [req[@"timeout"] doubleValue] : 15.0;

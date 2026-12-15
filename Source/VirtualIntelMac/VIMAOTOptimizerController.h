@@ -83,6 +83,17 @@ extern NSNotificationName const VIMAOTOptimizerDidUpdateNotification;
                  pinnedBlocks:(nullable uint32_t *)outPinned
                   tier3Blocks:(nullable uint32_t *)outTier3;
 
+/// Cached (by path + mtime + size) read-only HVDBTAOT v2 per-page block histogram.
+/// Maps @(page_hash) -> @{@"t1": @(u32), @"t2": @(u32), @"pinned": @(u32), @"t3": @(u32)}.
+/// priority == 1 -> t1, 2 -> t2, 3 -> pinned, 4 -> t3.
++ (NSDictionary<NSNumber *, NSDictionary<NSString *, NSNumber *> *> *)inspectAOTPageHistogramAtPath:(NSString *)aotPath;
+
+/// Resolves the bundled or repo-local hvdbt-tier3-opt script path (nil if unavailable).
++ (nullable NSString *)resolvedTier3OptimizerScriptPath;
+
+/// Resolves the Homebrew/system LLVM bin directory containing opt + llc (nil if unavailable).
++ (nullable NSString *)resolvedLLVMBinPath;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -527,6 +528,199 @@ static void VIMPowerSourceChangedCallback(void *context) {
     if (outPinned) *outPinned = hdr.pinned_entry_count;
     if (outTier3) *outTier3 = t3Count;
     return YES;
+}
+
+typedef struct {
+    uint32_t t1;
+    uint32_t t2;
+    uint32_t pinned;
+    uint32_t t3;
+} VIMAotPageCounts;
+
+typedef struct {
+    uint64_t page_hash;
+    VIMAotPageCounts counts;
+    uint8_t used;
+} VIMAotHistSlot;
+
+static BOOL VIMAotHistAdd(VIMAotHistSlot **slotsPtr, size_t *capPtr, size_t *cntPtr,
+                          uint64_t pageHash, uint32_t priority) {
+    if (*capPtr == 0 || ((*cntPtr + 1U) * 10U >= (*capPtr) * 6U)) {
+        size_t ncap = (*capPtr > 0) ? (*capPtr * 2U) : 1024U;
+        VIMAotHistSlot *ns = (VIMAotHistSlot *)calloc(ncap, sizeof(VIMAotHistSlot));
+        if (!ns) return NO;
+        size_t nmask = ncap - 1U;
+        for (size_t i = 0; i < *capPtr; i++) {
+            if (!(*slotsPtr)[i].used) continue;
+            size_t idx = (size_t)(((*slotsPtr)[i].page_hash * 11400714819323198485ULL) >> 32) & nmask;
+            while (ns[idx].used) idx = (idx + 1U) & nmask;
+            ns[idx] = (*slotsPtr)[i];
+        }
+        free(*slotsPtr);
+        *slotsPtr = ns;
+        *capPtr = ncap;
+    }
+    VIMAotHistSlot *slots = *slotsPtr;
+    size_t mask = *capPtr - 1U;
+    size_t idx = (size_t)((pageHash * 11400714819323198485ULL) >> 32) & mask;
+    while (slots[idx].used && slots[idx].page_hash != pageHash) {
+        idx = (idx + 1U) & mask;
+    }
+    if (!slots[idx].used) {
+        slots[idx].used = 1;
+        slots[idx].page_hash = pageHash;
+        (*cntPtr)++;
+    }
+    if (priority >= VIM_AOT_PRIO_TIER3) {
+        slots[idx].counts.t3++;
+    } else if (priority == 3U) {
+        slots[idx].counts.pinned++;
+    } else if (priority == 2U) {
+        slots[idx].counts.t2++;
+    } else {
+        slots[idx].counts.t1++;
+    }
+    return YES;
+}
+
++ (NSDictionary<NSNumber *, NSDictionary<NSString *, NSNumber *> *> *)inspectAOTPageHistogramAtPath:(NSString *)aotPath {
+    if (!aotPath.length) return @{};
+
+    static NSLock *cacheLock = nil;
+    static NSMutableDictionary<NSString *, NSDictionary *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cacheLock = [[NSLock alloc] init];
+        cache = [NSMutableDictionary dictionary];
+    });
+
+    struct stat st;
+    if (stat(aotPath.fileSystemRepresentation, &st) != 0 ||
+        !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(VIMAotFileHeaderV2)) {
+        return @{};
+    }
+
+    int64_t mtimeSec = (int64_t)st.st_mtimespec.tv_sec;
+    int64_t mtimeNsec = (int64_t)st.st_mtimespec.tv_nsec;
+    uint64_t fileLen = (uint64_t)st.st_size;
+
+    [cacheLock lock];
+    NSDictionary *cached = cache[aotPath];
+    if (cached &&
+        [cached[@"mtimeSec"] longLongValue] == mtimeSec &&
+        [cached[@"mtimeNsec"] longLongValue] == mtimeNsec &&
+        [cached[@"size"] unsignedLongLongValue] == fileLen) {
+        NSDictionary *hist = cached[@"hist"];
+        [cacheLock unlock];
+        return hist ?: @{};
+    }
+    [cacheLock unlock];
+
+    int fd = open(aotPath.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return @{};
+
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || (uint64_t)fst.st_size < sizeof(VIMAotFileHeaderV2)) {
+        close(fd);
+        return @{};
+    }
+    fileLen = (uint64_t)fst.st_size;
+    mtimeSec = (int64_t)fst.st_mtimespec.tv_sec;
+    mtimeNsec = (int64_t)fst.st_mtimespec.tv_nsec;
+
+    void *mapped = mmap(NULL, (size_t)fileLen, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) return @{};
+
+    const uint8_t *base = (const uint8_t *)mapped;
+    VIMAotFileHeaderV2 hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+
+    BOOL headerValid = (memcmp(hdr.magic, "HVDBTAOT", 8) == 0 &&
+                        hdr.format_version == VIM_AOT_FORMAT_VERSION_V2 &&
+                        hdr.header_bytes == (uint32_t)sizeof(VIMAotFileHeaderV2) &&
+                        hdr.file_bytes == fileLen &&
+                        hdr.index_buckets > 0 &&
+                        (hdr.index_buckets & (hdr.index_buckets - 1U)) == 0 &&
+                        hdr.index_offset == (uint64_t)sizeof(VIMAotFileHeaderV2));
+    uint64_t indexBytes = (uint64_t)hdr.index_buckets * 16ULL;
+    if (!headerValid ||
+        hdr.payload_offset != hdr.index_offset + indexBytes ||
+        hdr.payload_offset > fileLen ||
+        (hdr.payload_offset & 7ULL) != 0ULL) {
+        munmap(mapped, (size_t)fileLen);
+        return @{};
+    }
+
+    VIMAotHistSlot *slots = NULL;
+    size_t cap = 0;
+    size_t cnt = 0;
+
+    uint64_t off = hdr.payload_offset;
+    uint32_t walked = 0;
+    while (walked < hdr.entry_count &&
+           off <= fileLen &&
+           fileLen - off >= sizeof(VIMAotDiskRecordHeaderV2)) {
+        VIMAotDiskRecordHeaderV2 rec;
+        memcpy(&rec, base + off, sizeof(rec));
+        if (rec.code_words == 0) break;
+
+        uint64_t recSize = (uint64_t)sizeof(VIMAotDiskRecordHeaderV2)
+                         + (uint64_t)rec.code_words * 4ULL
+                         + (uint64_t)rec.pcm_count * VIM_AOT_PCMAP_BYTES
+                         + (uint64_t)rec.reloc_count * VIM_AOT_RELOC_BYTES;
+        recSize = VIMAotAlign8(recSize);
+        if (rec.has_t2_meta) {
+            recSize += VIM_AOT_T2_TRAP_META_BYTES;
+        }
+        recSize = VIMAotAlign8(recSize);
+        if (recSize < sizeof(VIMAotDiskRecordHeaderV2) || recSize > fileLen - off) {
+            break;
+        }
+
+        if (!VIMAotHistAdd(&slots, &cap, &cnt, rec.key.page_hash, rec.priority)) {
+            break;
+        }
+        walked++;
+        off += recSize;
+    }
+
+    munmap(mapped, (size_t)fileLen);
+
+    NSMutableDictionary<NSNumber *, NSDictionary<NSString *, NSNumber *> *> *result =
+        [NSMutableDictionary dictionaryWithCapacity:cnt];
+    for (size_t i = 0; i < cap; i++) {
+        if (!slots[i].used) continue;
+        VIMAotPageCounts c = slots[i].counts;
+        result[@(slots[i].page_hash)] = @{
+            @"t1": @(c.t1),
+            @"t2": @(c.t2),
+            @"pinned": @(c.pinned),
+            @"t3": @(c.t3),
+        };
+    }
+    free(slots);
+
+    NSDictionary<NSNumber *, NSDictionary<NSString *, NSNumber *> *> *immutable = [result copy];
+    [cacheLock lock];
+    if (cache.count >= 8) [cache removeAllObjects];
+    cache[aotPath] = @{
+        @"mtimeSec": @(mtimeSec),
+        @"mtimeNsec": @(mtimeNsec),
+        @"size": @(fileLen),
+        @"hist": immutable,
+    };
+    [cacheLock unlock];
+    return immutable;
+}
+
++ (nullable NSString *)resolvedTier3OptimizerScriptPath {
+    return VIMResolveTier3ScriptPath();
+}
+
++ (nullable NSString *)resolvedLLVMBinPath {
+    return VIMResolveLLVMBinPath();
 }
 
 #pragma mark - Host Properties & LLVM Discovery

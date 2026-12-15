@@ -1,5 +1,6 @@
 #import "VIMPerformanceMonitorController.h"
 #import "VIMAOTOptimizerController.h"
+#import "VIMProcessHeatmapView.h"
 #import "VIMGuestDiskScanner.h"
 #import "VIMMachine.h"
 #import "VIMSession.h"
@@ -1080,7 +1081,11 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 
 // Optimization Engine KPI strip
 @property(nonatomic, strong) NSTextField *optBadgeLabel;
+@property(nonatomic, strong) NSSegmentedControl *liveTierControl;
 @property(nonatomic, strong) NSButton *clearAOTButton;
+@property(nonatomic, copy) NSDictionary<NSString *, id> *lastLiveHVDBTStatus;
+@property(nonatomic) NSInteger lastLiveActiveMaxTier;
+@property(nonatomic, copy) NSString *lastLiveTierScope;
 @property(nonatomic, strong) NSTextField *kpiEngineValue;
 @property(nonatomic, strong) NSTextField *kpiEngineSub;
 @property(nonatomic, strong) NSTextField *kpiAOTValue;
@@ -1103,13 +1108,22 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 @property(nonatomic) BOOL userSelectedTab;
 
 @property(nonatomic, strong) NSView *liveProcessesContainer;
+@property(nonatomic, strong) NSSegmentedControl *procViewModeControl;
+@property(nonatomic, strong) NSSegmentedControl *heatmapSizeControl;
 @property(nonatomic, strong) NSSearchField *procSearchField;
 @property(nonatomic, strong) NSTextField *procSourceLabel;
 @property(nonatomic, strong) NSButton *procRefreshButton;
+@property(nonatomic, strong) NSView *heatmapContainer;
+@property(nonatomic, strong) NSTextField *heatmapLegendLabel;
+@property(nonatomic, strong) VIMProcessHeatmapView *heatmapView;
+@property(nonatomic, strong) NSTextField *heatmapSelectedLabel;
+@property(nonatomic, strong) NSButton *heatmapBoostButton;
+@property(nonatomic, copy, nullable) NSString *selectedHeatmapProcessName;
+@property(nonatomic, strong) NSScrollView *procScrollView;
 @property(nonatomic, strong) NSTableView *procTableView;
 @property(nonatomic, strong) NSTextField *emptyProcLabel;
-@property(nonatomic, strong) NSArray<NSDictionary<NSString *, NSString *> *> *rawGuestProcesses;
-@property(nonatomic, strong) NSArray<NSDictionary<NSString *, NSString *> *> *filteredGuestProcesses;
+@property(nonatomic, strong) NSArray<NSDictionary<NSString *, id> *> *rawGuestProcesses;
+@property(nonatomic, strong) NSArray<NSDictionary<NSString *, id> *> *filteredGuestProcesses;
 @property(nonatomic, copy) NSString *lastAppInfoPublishTime;
 @property(nonatomic) BOOL lastToolsConnected;
 @property(nonatomic) BOOL lastIsHVDBT;
@@ -1230,7 +1244,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         if (!name.length) return NO;
         if (d[@"Enabled"] && ![d[@"Enabled"] isKindOfClass:NSNumber.class]) return NO;
         if (d[@"Level"] && (![d[@"Level"] isKindOfClass:NSString.class] ||
-                            ![@[@"max", @"high"] containsObject:d[@"Level"]])) return NO;
+                            ![@[@"max", @"high", @"tier3"] containsObject:d[@"Level"]])) return NO;
     }
     return YES;
 }
@@ -1273,7 +1287,8 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         NSString *key = name.lowercaseString;
         if ([seen containsObject:key]) continue;
         [seen addObject:key];
-        NSString *level = ([d[@"Level"] isKindOfClass:NSString.class] && [d[@"Level"] isEqualToString:@"high"]) ? @"high" : @"max";
+        NSString *rawLvl = [d[@"Level"] isKindOfClass:NSString.class] ? d[@"Level"] : @"max";
+        NSString *level = [rawLvl isEqualToString:@"tier3"] ? @"tier3" : ([rawLvl isEqualToString:@"high"] ? @"high" : @"max");
         [parts addObject:[NSString stringWithFormat:@"%@:%@", name, level]];
     }
     return [parts componentsJoinedByString:@","];
@@ -1283,7 +1298,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 
 - (instancetype)initWithMachine:(VIMMachine *)machine
                      dataSource:(id<VIMPerformanceMonitorDataSource>)dataSource {
-    NSRect frame = NSMakeRect(0, 0, 810, 830);
+    NSRect frame = NSMakeRect(0, 0, 860, 860);
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:frame
                                                 styleMask:(NSWindowStyleMaskTitled |
                                                            NSWindowStyleMaskClosable |
@@ -1293,7 +1308,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
                                                     defer:NO];
     panel.title = [NSString stringWithFormat:VIMPerfText(@"%@ — Performance Monitor", @"“%@” 性能监控器"),
                    machine.name ?: @"ChimeraVM"];
-    panel.minSize = NSMakeSize(720, 700);
+    panel.minSize = NSMakeSize(740, 720);
     panel.releasedWhenClosed = NO;
     panel.hidesOnDeactivate = NO;
     panel.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorMoveToActiveSpace;
@@ -1311,6 +1326,9 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         _lastAppInfoPublishTime = @"";
         _launchedPriorityEnvString = @"";
         _lastSnapshot = @{};
+        _lastLiveHVDBTStatus = @{};
+        _lastLiveActiveMaxTier = 3;
+        _lastLiveTierScope = @"priority";
         _tier3ModuleNamesLower = [NSSet set];
         _lastIsHVDBT = ![VIMCPUBackend(machine.configuration) isEqualToString:@"tcg"];
         panel.delegate = self;
@@ -1346,7 +1364,8 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
             NSString *name = [self.class sanitizedExecutableName:item[@"Name"]];
             if (!name.length) continue;
             BOOL enabled = item[@"Enabled"] ? [item[@"Enabled"] boolValue] : YES;
-            NSString *level = ([item[@"Level"] isKindOfClass:NSString.class] && [item[@"Level"] isEqualToString:@"high"]) ? @"high" : @"max";
+            NSString *rawLvl = [item[@"Level"] isKindOfClass:NSString.class] ? item[@"Level"] : @"max";
+            NSString *level = [rawLvl isEqualToString:@"tier3"] ? @"tier3" : ([rawLvl isEqualToString:@"high"] ? @"high" : @"max");
             [self.priorityEntries addObject:[@{@"Name": name, @"Enabled": @(enabled), @"Level": level} mutableCopy]];
         }
     }
@@ -1474,6 +1493,17 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     self.optBadgeLabel = VIMMakeLabel(@"", 10.5, NSFontWeightMedium, NSColor.systemBlueColor, NO);
     self.optBadgeLabel.alignment = NSTextAlignmentRight;
 
+    self.liveTierControl = [NSSegmentedControl segmentedControlWithLabels:@[@"Tier-1", @"Tier-2", @"Tier-3"]
+                                                             trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                   target:self
+                                                                   action:@selector(liveExecutionTierChanged:)];
+    self.liveTierControl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.liveTierControl.controlSize = NSControlSizeSmall;
+    self.liveTierControl.selectedSegment = 2;
+    self.liveTierControl.enabled = NO;
+    self.liveTierControl.toolTip = VIMPerfText(@"Switch maximum live execution tier immediately without restarting the VM",
+                                               @"免重启实时切换最高执行层级（Tier-1 / Tier-2 / Tier-3）");
+
     self.clearAOTButton = [NSButton buttonWithTitle:VIMPerfText(@"Clear AOT Cache", @"清空 AOT 缓存")
                                              target:self
                                              action:@selector(clearAOTCache:)];
@@ -1484,6 +1514,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     [optCard addSubview:optIcon];
     [optCard addSubview:optTitle];
     [optCard addSubview:self.optBadgeLabel];
+    [optCard addSubview:self.liveTierControl];
     [optCard addSubview:self.clearAOTButton];
 
     NSView *kpi1 = [self makeKPITileWithTitle:VIMPerfText(@"Engine & vCPUs", @"执行引擎") valueOut:&_kpiEngineValue subOut:&_kpiEngineSub meterOut:NULL tint:NSColor.systemBlueColor];
@@ -1545,15 +1576,40 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     [exeCard addSubview:self.bottomTabControl];
     [exeCard addSubview:self.bottomSummaryBadge];
 
-    // -- Tab 0: Live Processes Container (VMware Tools appInfo) --
+    // -- Tab 0: Live Processes Container (Heatmap + Detailed Process List) --
     self.liveProcessesContainer = [[NSView alloc] initWithFrame:NSZeroRect];
     self.liveProcessesContainer.translatesAutoresizingMaskIntoConstraints = NO;
     [exeCard addSubview:self.liveProcessesContainer];
 
+    self.procViewModeControl = [NSSegmentedControl segmentedControlWithLabels:@[
+        VIMPerfText(@"Heatmap", @"热力图"),
+        VIMPerfText(@"List", @"列表"),
+    ]
+                                                                 trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                       target:self
+                                                                       action:@selector(liveProcessesViewModeChanged:)];
+    self.procViewModeControl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.procViewModeControl.controlSize = NSControlSizeSmall;
+    self.procViewModeControl.selectedSegment = 0;
+
+    self.heatmapSizeControl = [NSSegmentedControl segmentedControlWithLabels:@[
+        @"CPU",
+        @"AOT",
+        VIMPerfText(@"Mem", @"内存"),
+    ]
+                                                                trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                      target:self
+                                                                      action:@selector(heatmapSizeMetricChanged:)];
+    self.heatmapSizeControl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.heatmapSizeControl.controlSize = NSControlSizeSmall;
+    self.heatmapSizeControl.selectedSegment = 0;
+    self.heatmapSizeControl.toolTip = VIMPerfText(@"Size heatmap tiles by CPU %, AOT blocks, or Memory",
+                                                  @"按 CPU、AOT 块数或内存占用缩放热力图块大小");
+
     self.procSearchField = [[NSSearchField alloc] initWithFrame:NSZeroRect];
     self.procSearchField.translatesAutoresizingMaskIntoConstraints = NO;
     self.procSearchField.controlSize = NSControlSizeSmall;
-    self.procSearchField.placeholderString = VIMPerfText(@"Filter running processes…", @"筛选运行中进程…");
+    self.procSearchField.placeholderString = VIMPerfText(@"Filter processes…", @"筛选进程…");
     self.procSearchField.delegate = self;
 
     self.procSourceLabel = VIMMakeLabel(VIMPerfText(@"VMware Tools appInfo", @"VMware Tools 进程监控"),
@@ -1567,12 +1623,47 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     self.procRefreshButton.bezelStyle = NSBezelStyleRounded;
     self.procRefreshButton.controlSize = NSControlSizeSmall;
 
+    // Heatmap sub-container
+    self.heatmapContainer = [[NSView alloc] initWithFrame:NSZeroRect];
+    self.heatmapContainer.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.heatmapLegendLabel = VIMMakeLabel(@"", 10.0, NSFontWeightMedium, NSColor.secondaryLabelColor, NO);
+    [self populateHeatmapLegendLabel];
+
+    self.heatmapView = [[VIMProcessHeatmapView alloc] initWithFrame:NSZeroRect];
+    __weak typeof(self) weakSelfForHeatmap = self;
+    self.heatmapView.onSelectProcess = ^(NSDictionary<NSString *, id> * _Nullable proc) {
+        [weakSelfForHeatmap handleHeatmapSelectionChanged:proc];
+    };
+    self.heatmapView.onChangeProcessTier = ^(NSString *exeName, NSInteger targetTier) {
+        [weakSelfForHeatmap handleHeatmapDragProcess:exeName toTier:targetTier];
+    };
+
+    self.heatmapSelectedLabel = VIMMakeLabel(VIMPerfText(@"Click a tile to inspect · Drag between Tier zones to switch live",
+                                                         @"点击色块查看详情 · 跨 Tier 分区拖放即可免重启切换优化层级"),
+                                             10.5, NSFontWeightRegular, NSColor.secondaryLabelColor, YES);
+
+    self.heatmapBoostButton = [NSButton buttonWithTitle:VIMPerfText(@"Boost to Tier-3 Live", @"实时升级 Tier-3")
+                                                 target:self
+                                                 action:@selector(boostSelectedHeatmapProcess:)];
+    self.heatmapBoostButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.heatmapBoostButton.bezelStyle = NSBezelStyleRounded;
+    self.heatmapBoostButton.controlSize = NSControlSizeSmall;
+    self.heatmapBoostButton.contentTintColor = NSColor.systemPurpleColor;
+    self.heatmapBoostButton.hidden = YES;
+
+    [self.heatmapContainer addSubview:self.heatmapLegendLabel];
+    [self.heatmapContainer addSubview:self.heatmapView];
+    [self.heatmapContainer addSubview:self.heatmapSelectedLabel];
+    [self.heatmapContainer addSubview:self.heatmapBoostButton];
+
     NSScrollView *procScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
     procScroll.translatesAutoresizingMaskIntoConstraints = NO;
     procScroll.hasVerticalScroller = YES;
     procScroll.autohidesScrollers = YES;
     procScroll.drawsBackground = NO;
     procScroll.borderType = NSBezelBorder;
+    self.procScrollView = procScroll;
 
     self.procTableView = [[NSTableView alloc] initWithFrame:NSZeroRect];
     self.procTableView.dataSource = self;
@@ -1581,29 +1672,62 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     self.procTableView.usesAlternatingRowBackgroundColors = YES;
     self.procTableView.columnAutoresizingStyle = NSTableViewUniformColumnAutoresizingStyle;
     self.procTableView.gridStyleMask = NSTableViewGridNone;
-    self.procTableView.selectionHighlightStyle = NSTableViewSelectionHighlightStyleNone;
+    self.procTableView.selectionHighlightStyle = NSTableViewSelectionHighlightStyleRegular;
     if (@available(macOS 11.0, *)) {
         self.procTableView.style = NSTableViewStylePlain;
     }
 
+    NSMenu *procCtxMenu = [[NSMenu alloc] initWithTitle:@"Process"];
+    [procCtxMenu addItemWithTitle:VIMPerfText(@"Boost to Tier-3 LLVM (Session)", @"实时升级至 Tier-3 LLVM（本次会话）")
+                           action:@selector(contextBoostProcessTier3Session:)
+                    keyEquivalent:@""];
+    [procCtxMenu addItemWithTitle:VIMPerfText(@"Always Boost to Tier-3 LLVM (Save)", @"始终升级至 Tier-3 LLVM（保存名单）")
+                           action:@selector(contextBoostProcessTier3Always:)
+                    keyEquivalent:@""];
+    [procCtxMenu addItem:[NSMenuItem separatorItem]];
+    [procCtxMenu addItemWithTitle:VIMPerfText(@"Set Tier-2 Hot Loops (Live)", @"切换至 Tier-2 热循环（实时）")
+                           action:@selector(contextSetProcessTier2:)
+                    keyEquivalent:@""];
+    [procCtxMenu addItemWithTitle:VIMPerfText(@"Force Tier-1 Base JIT (Live)", @"强制降级至 Tier-1 基础 JIT（实时）")
+                           action:@selector(contextSetProcessTier1:)
+                    keyEquivalent:@""];
+    [procCtxMenu addItem:[NSMenuItem separatorItem]];
+    [procCtxMenu addItemWithTitle:VIMPerfText(@"Ignore Tier-3 Suggestions", @"忽略该应用的 Tier-3 提示")
+                           action:@selector(contextIgnoreProcessTier3:)
+                    keyEquivalent:@""];
+    for (NSMenuItem *mi in procCtxMenu.itemArray) {
+        if (!mi.isSeparatorItem) mi.target = self;
+    }
+    self.procTableView.menu = procCtxMenu;
+
     NSTableColumn *pColName = [[NSTableColumn alloc] initWithIdentifier:@"proc_name"];
     pColName.title = VIMPerfText(@"Process", @"进程名");
-    pColName.width = 200; pColName.minWidth = 130;
+    pColName.width = 165; pColName.minWidth = 115;
     [self.procTableView addTableColumn:pColName];
 
-    NSTableColumn *pColVer = [[NSTableColumn alloc] initWithIdentifier:@"proc_ver"];
-    pColVer.title = VIMPerfText(@"PID / User", @"PID / 用户");
-    pColVer.width = 135; pColVer.minWidth = 90; pColVer.maxWidth = 175;
-    [self.procTableView addTableColumn:pColVer];
+    NSTableColumn *pColCPU = [[NSTableColumn alloc] initWithIdentifier:@"proc_cpu"];
+    pColCPU.title = @"CPU";
+    pColCPU.width = 58; pColCPU.minWidth = 48; pColCPU.maxWidth = 74;
+    [self.procTableView addTableColumn:pColCPU];
 
-    NSTableColumn *pColTier = [[NSTableColumn alloc] initWithIdentifier:@"proc_tier"];
-    pColTier.title = VIMPerfText(@"Optimization Tier", @"当前优化等级");
-    pColTier.width = 240; pColTier.minWidth = 170;
-    [self.procTableView addTableColumn:pColTier];
+    NSTableColumn *pColMem = [[NSTableColumn alloc] initWithIdentifier:@"proc_mem"];
+    pColMem.title = VIMPerfText(@"Memory", @"内存/PID");
+    pColMem.width = 76; pColMem.minWidth = 62; pColMem.maxWidth = 96;
+    [self.procTableView addTableColumn:pColMem];
+
+    NSTableColumn *pColAOT = [[NSTableColumn alloc] initWithIdentifier:@"proc_aot"];
+    pColAOT.title = VIMPerfText(@"AOT Blocks", @"AOT 块数");
+    pColAOT.width = 152; pColAOT.minWidth = 110;
+    [self.procTableView addTableColumn:pColAOT];
+
+    NSTableColumn *pColOpt = [[NSTableColumn alloc] initWithIdentifier:@"proc_opt"];
+    pColOpt.title = VIMPerfText(@"Optimizations", @"当前生效优化");
+    pColOpt.width = 185; pColOpt.minWidth = 135;
+    [self.procTableView addTableColumn:pColOpt];
 
     NSTableColumn *pColAct = [[NSTableColumn alloc] initWithIdentifier:@"proc_action"];
-    pColAct.title = VIMPerfText(@"Priority", @"加速");
-    pColAct.width = 105; pColAct.minWidth = 90; pColAct.maxWidth = 125;
+    pColAct.title = @"Tier-3";
+    pColAct.width = 88; pColAct.minWidth = 78; pColAct.maxWidth = 104;
     [self.procTableView addTableColumn:pColAct];
 
     procScroll.documentView = self.procTableView;
@@ -1612,9 +1736,12 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     self.emptyProcLabel.alignment = NSTextAlignmentCenter;
     self.emptyProcLabel.maximumNumberOfLines = 2;
 
+    [self.liveProcessesContainer addSubview:self.procViewModeControl];
+    [self.liveProcessesContainer addSubview:self.heatmapSizeControl];
     [self.liveProcessesContainer addSubview:self.procSearchField];
     [self.liveProcessesContainer addSubview:self.procSourceLabel];
     [self.liveProcessesContainer addSubview:self.procRefreshButton];
+    [self.liveProcessesContainer addSubview:self.heatmapContainer];
     [self.liveProcessesContainer addSubview:procScroll];
     [self.liveProcessesContainer addSubview:self.emptyProcLabel];
 
@@ -1842,7 +1969,10 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         [self.clearAOTButton.trailingAnchor constraintEqualToAnchor:optCard.trailingAnchor constant:-12],
         [self.clearAOTButton.centerYAnchor constraintEqualToAnchor:optIcon.centerYAnchor],
 
-        [self.optBadgeLabel.trailingAnchor constraintEqualToAnchor:self.clearAOTButton.leadingAnchor constant:-10],
+        [self.liveTierControl.trailingAnchor constraintEqualToAnchor:self.clearAOTButton.leadingAnchor constant:-8],
+        [self.liveTierControl.centerYAnchor constraintEqualToAnchor:optIcon.centerYAnchor],
+
+        [self.optBadgeLabel.trailingAnchor constraintEqualToAnchor:self.liveTierControl.leadingAnchor constant:-8],
         [self.optBadgeLabel.centerYAnchor constraintEqualToAnchor:optIcon.centerYAnchor],
         [self.optBadgeLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:optTitle.trailingAnchor constant:8],
 
@@ -1876,18 +2006,46 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         [self.liveProcessesContainer.trailingAnchor constraintEqualToAnchor:exeCard.trailingAnchor constant:-12],
         [self.liveProcessesContainer.bottomAnchor constraintEqualToAnchor:exeCard.bottomAnchor constant:-10],
 
-        [self.procSearchField.leadingAnchor constraintEqualToAnchor:self.liveProcessesContainer.leadingAnchor],
-        [self.procSearchField.topAnchor constraintEqualToAnchor:self.liveProcessesContainer.topAnchor],
-        [self.procSearchField.widthAnchor constraintEqualToConstant:230],
+        [self.procViewModeControl.leadingAnchor constraintEqualToAnchor:self.liveProcessesContainer.leadingAnchor],
+        [self.procViewModeControl.topAnchor constraintEqualToAnchor:self.liveProcessesContainer.topAnchor],
+
+        [self.heatmapSizeControl.leadingAnchor constraintEqualToAnchor:self.procViewModeControl.trailingAnchor constant:6],
+        [self.heatmapSizeControl.centerYAnchor constraintEqualToAnchor:self.procViewModeControl.centerYAnchor],
+
+        [self.procSearchField.leadingAnchor constraintEqualToAnchor:self.heatmapSizeControl.trailingAnchor constant:8],
+        [self.procSearchField.centerYAnchor constraintEqualToAnchor:self.procViewModeControl.centerYAnchor],
+        [self.procSearchField.widthAnchor constraintEqualToConstant:165],
 
         [self.procRefreshButton.trailingAnchor constraintEqualToAnchor:self.liveProcessesContainer.trailingAnchor],
-        [self.procRefreshButton.centerYAnchor constraintEqualToAnchor:self.procSearchField.centerYAnchor],
+        [self.procRefreshButton.centerYAnchor constraintEqualToAnchor:self.procViewModeControl.centerYAnchor],
 
         [self.procSourceLabel.trailingAnchor constraintEqualToAnchor:self.procRefreshButton.leadingAnchor constant:-8],
-        [self.procSourceLabel.centerYAnchor constraintEqualToAnchor:self.procSearchField.centerYAnchor],
-        [self.procSourceLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.procSearchField.trailingAnchor constant:10],
+        [self.procSourceLabel.centerYAnchor constraintEqualToAnchor:self.procViewModeControl.centerYAnchor],
+        [self.procSourceLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.procSearchField.trailingAnchor constant:8],
 
-        [procScroll.topAnchor constraintEqualToAnchor:self.procSearchField.bottomAnchor constant:8],
+        [self.heatmapContainer.topAnchor constraintEqualToAnchor:self.procViewModeControl.bottomAnchor constant:6],
+        [self.heatmapContainer.leadingAnchor constraintEqualToAnchor:self.liveProcessesContainer.leadingAnchor],
+        [self.heatmapContainer.trailingAnchor constraintEqualToAnchor:self.liveProcessesContainer.trailingAnchor],
+        [self.heatmapContainer.bottomAnchor constraintEqualToAnchor:self.liveProcessesContainer.bottomAnchor],
+
+        [self.heatmapLegendLabel.topAnchor constraintEqualToAnchor:self.heatmapContainer.topAnchor],
+        [self.heatmapLegendLabel.leadingAnchor constraintEqualToAnchor:self.heatmapContainer.leadingAnchor],
+        [self.heatmapLegendLabel.trailingAnchor constraintEqualToAnchor:self.heatmapContainer.trailingAnchor],
+
+        [self.heatmapView.topAnchor constraintEqualToAnchor:self.heatmapLegendLabel.bottomAnchor constant:4],
+        [self.heatmapView.leadingAnchor constraintEqualToAnchor:self.heatmapContainer.leadingAnchor],
+        [self.heatmapView.trailingAnchor constraintEqualToAnchor:self.heatmapContainer.trailingAnchor],
+        [self.heatmapView.bottomAnchor constraintEqualToAnchor:self.heatmapBoostButton.topAnchor constant:-5],
+
+        [self.heatmapBoostButton.trailingAnchor constraintEqualToAnchor:self.heatmapContainer.trailingAnchor],
+        [self.heatmapBoostButton.bottomAnchor constraintEqualToAnchor:self.heatmapContainer.bottomAnchor],
+        [self.heatmapBoostButton.heightAnchor constraintEqualToConstant:20],
+
+        [self.heatmapSelectedLabel.leadingAnchor constraintEqualToAnchor:self.heatmapContainer.leadingAnchor],
+        [self.heatmapSelectedLabel.centerYAnchor constraintEqualToAnchor:self.heatmapBoostButton.centerYAnchor],
+        [self.heatmapSelectedLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.heatmapBoostButton.leadingAnchor constant:-8],
+
+        [procScroll.topAnchor constraintEqualToAnchor:self.procViewModeControl.bottomAnchor constant:6],
         [procScroll.leadingAnchor constraintEqualToAnchor:self.liveProcessesContainer.leadingAnchor],
         [procScroll.trailingAnchor constraintEqualToAnchor:self.liveProcessesContainer.trailingAnchor],
         [procScroll.bottomAnchor constraintEqualToAnchor:self.liveProcessesContainer.bottomAnchor],
@@ -1937,6 +2095,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     ]];
 
     [self applyBottomTabSelection:0];
+    [self applyLiveProcessesViewMode:0];
     [self refreshPriorityTableUI];
     [self refreshLiveProcessesUI];
     [self refreshTier3OptimizerUI];
@@ -2038,6 +2197,128 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     self.userSelectedTab = YES;
     self.bottomTabControl.selectedSegment = clamped;
     [self applyBottomTabSelection:clamped];
+}
+
+- (void)selectLiveProcessesViewMode:(NSInteger)viewMode {
+    NSInteger clamped = (viewMode == 1) ? 1 : 0;
+    self.procViewModeControl.selectedSegment = clamped;
+    [self applyLiveProcessesViewMode:clamped];
+}
+
+- (void)liveProcessesViewModeChanged:(NSSegmentedControl *)sender {
+    [self applyLiveProcessesViewMode:sender.selectedSegment];
+}
+
+- (void)applyLiveProcessesViewMode:(NSInteger)viewMode {
+    BOOL showHeatmap = (viewMode == 0);
+    self.heatmapContainer.hidden = !showHeatmap;
+    self.heatmapSizeControl.hidden = !showHeatmap;
+    self.procScrollView.hidden = showHeatmap;
+    if (showHeatmap) {
+        self.emptyProcLabel.hidden = YES;
+        self.heatmapView.processes = self.filteredGuestProcesses;
+        [self.heatmapView setNeedsDisplay:YES];
+    } else {
+        self.emptyProcLabel.hidden = (self.filteredGuestProcesses.count > 0);
+    }
+}
+
+- (void)populateHeatmapLegendLabel {
+    NSArray<NSDictionary *> *items = @[
+        @{@"c": NSColor.systemPurpleColor, @"t": @"Tier-3"},
+        @{@"c": [NSColor colorWithSRGBRed:0.85 green:0.47 blue:0.02 alpha:1.0], @"t": @"T2 Max"},
+        @{@"c": NSColor.systemBlueColor, @"t": @"Tier-2"},
+        @{@"c": [NSColor colorWithSRGBRed:0.88 green:0.31 blue:0.20 alpha:1.0], @"t": @"Hot CPU"},
+        @{@"c": NSColor.systemTealColor, @"t": @"AOT"},
+        @{@"c": NSColor.secondaryLabelColor, @"t": @"Idle"},
+    ];
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] init];
+    NSFont *font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightMedium];
+    for (NSUInteger i = 0; i < items.count; i++) {
+        if (i > 0) {
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:@"  " attributes:@{NSFontAttributeName: font}]];
+        }
+        [attr appendAttributedString:[[NSAttributedString alloc] initWithString:@"● " attributes:@{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: items[i][@"c"],
+        }]];
+        [attr appendAttributedString:[[NSAttributedString alloc] initWithString:items[i][@"t"] attributes:@{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: NSColor.secondaryLabelColor,
+        }]];
+    }
+    self.heatmapLegendLabel.attributedStringValue = attr;
+}
+
+- (void)heatmapSizeMetricChanged:(NSSegmentedControl *)sender {
+    NSInteger seg = sender.selectedSegment;
+    if (seg == 1) self.heatmapView.sizeMetric = VIMHeatmapSizeMetricAOT;
+    else if (seg == 2) self.heatmapView.sizeMetric = VIMHeatmapSizeMetricMemory;
+    else self.heatmapView.sizeMetric = VIMHeatmapSizeMetricCPU;
+}
+
+- (void)handleHeatmapSelectionChanged:(nullable NSDictionary<NSString *, id> *)proc {
+    NSString *name = [proc[@"name"] isKindOfClass:NSString.class] ? proc[@"name"] : nil;
+    self.selectedHeatmapProcessName = name;
+    if (!proc || !name.length) {
+        self.heatmapSelectedLabel.stringValue = VIMPerfText(@"Click a tile to inspect · Drag between Tier zones to switch live",
+                                                            @"点击色块查看详情 · 跨 Tier 分区拖放即可免重启切换优化层级");
+        self.heatmapBoostButton.hidden = YES;
+        return;
+    }
+    double cpu = [proc[@"cpu_percent"] doubleValue];
+    uint64_t aotTotal = [proc[@"aot_total"] unsignedLongLongValue];
+    uint64_t aotT2 = [proc[@"aot_t2"] unsignedLongLongValue];
+    uint64_t aotT3 = [proc[@"aot_t3"] unsignedLongLongValue];
+    NSInteger tier = [proc[@"assigned_tier"] integerValue] ?: 2;
+    self.heatmapSelectedLabel.stringValue = [NSString stringWithFormat:
+        @"%@ · Tier-%ld · CPU %.0f%% · %llu AOT (T2:%llu · T3:%llu)",
+        name, (long)tier, isfinite(cpu) ? cpu : 0.0, aotTotal, aotT2, aotT3];
+
+    BOOL canBoost = self.lastRunningState && self.lastIsHVDBT && (tier != 3);
+    self.heatmapBoostButton.hidden = !canBoost;
+    if (canBoost) {
+        self.heatmapBoostButton.title = [NSString stringWithFormat:
+            VIMPerfText(@"Boost “%@” to Tier-3 Live", @"将 “%@” 升至 Tier-3"), name];
+    }
+
+    // Sync selection with Live Processes table
+    for (NSUInteger i = 0; i < self.filteredGuestProcesses.count; i++) {
+        NSString *n = [self.filteredGuestProcesses[i][@"name"] isKindOfClass:NSString.class] ? self.filteredGuestProcesses[i][@"name"] : @"";
+        if ([n.lowercaseString isEqualToString:name.lowercaseString]) {
+            [self.procTableView selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
+            break;
+        }
+    }
+}
+
+- (void)handleHeatmapDragProcess:(NSString *)exeName toTier:(NSInteger)targetTier {
+    if (!exeName.length || targetTier < 1 || targetTier > 3) return;
+    if ([self.dataSource respondsToSelector:@selector(performanceMonitorSetLiveTier:forProcess:)]) {
+        [self.dataSource performanceMonitorSetLiveTier:targetTier forProcess:exeName];
+        [self sampleNow];
+    }
+}
+
+- (void)boostSelectedHeatmapProcess:(id)sender {
+    (void)sender;
+    if (!self.selectedHeatmapProcessName.length) return;
+    if ([self.dataSource respondsToSelector:@selector(performanceMonitorPromoteProcessToTier3:persistAlways:)]) {
+        [self.dataSource performanceMonitorPromoteProcessToTier3:self.selectedHeatmapProcessName persistAlways:NO];
+        [self sampleNow];
+    }
+}
+
+- (void)liveExecutionTierChanged:(NSSegmentedControl *)sender {
+    NSInteger tier = sender.selectedSegment + 1;
+    if (tier < 1 || tier > 3) return;
+    if ([self.dataSource respondsToSelector:@selector(performanceMonitorSetLiveExecutionTier:scope:)]) {
+        NSString *scope = self.lastLiveTierScope.length ? self.lastLiveTierScope : @"priority";
+        if ([self.dataSource performanceMonitorSetLiveExecutionTier:tier scope:scope]) {
+            self.lastLiveActiveMaxTier = tier;
+            [self sampleNow];
+        }
+    }
 }
 
 - (void)bottomTabChanged:(NSSegmentedControl *)sender {
@@ -2290,11 +2571,36 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     NSString *relTime = VIMFormatTimeAgo(lastEpoch);
     uint32_t t3Blocks = self.aotTier3EntryCount;
 
-    // 1. Update Tier-3 LLVM KPI tile
+    // 1. Update Tier-3 LLVM KPI tile (combines offline AOT count + live CEngine hvdbt-ctl.status!)
+    NSDictionary *liveSt = self.lastLiveHVDBTStatus ?: @{};
+    uint64_t liveAnchorsT1 = [liveSt[@"anchors_t1"] unsignedLongLongValue];
+    uint64_t liveAnchorsT2 = [liveSt[@"anchors_t2"] unsignedLongLongValue];
+    uint64_t liveAnchorsT3 = [liveSt[@"anchors_t3"] unsignedLongLongValue];
+    uint64_t liveCompiled = [liveSt[@"t3_compiled_live"] unsignedLongLongValue];
+    uint64_t livePatched = [liveSt[@"t3_hotpatched_live"] unsignedLongLongValue];
+    uint64_t liveQDepth = [liveSt[@"t3_queue_depth"] unsignedLongLongValue];
+    uint64_t liveBusy = [liveSt[@"t3_busy"] unsignedLongLongValue];
+    uint64_t livePrioT3Pages = [liveSt[@"prio_tier3_pages"] unsignedLongLongValue];
+    BOOL hasLiveT3Activity = vmRunning && (liveAnchorsT3 > 0 || liveCompiled > 0 || livePatched > 0 || liveBusy > 0 || liveQDepth > 0);
+
     if (optimizingThis) {
         self.kpiTier3Value.stringValue = [NSString stringWithFormat:@"%.0f%%", opt.progress * 100.0];
         self.kpiTier3Value.textColor = NSColor.systemPurpleColor;
         self.kpiTier3Sub.stringValue = VIMPerfText(@"LLVM -O3 optimizing…", @"LLVM -O3 优化中…");
+    } else if (hasLiveT3Activity) {
+        self.kpiTier3Value.stringValue = (t3Blocks > 0)
+            ? [NSString stringWithFormat:VIMPerfText(@"%@ blocks", @"%@ 块"), VIMFormatCountWithCommas(t3Blocks)]
+            : [NSString stringWithFormat:VIMPerfText(@"%llu live", @"%llu 实时"), MAX(livePatched, liveAnchorsT3)];
+        self.kpiTier3Value.textColor = NSColor.systemPurpleColor;
+        if (liveBusy > 0 || liveQDepth > 0) {
+            self.kpiTier3Sub.stringValue = [NSString stringWithFormat:
+                VIMPerfText(@"Live: compiling (Q:%llu) · T3:%llu", @"实时编译中 (队列:%llu) · T3:%llu"),
+                liveQDepth, liveAnchorsT3];
+        } else {
+            self.kpiTier3Sub.stringValue = [NSString stringWithFormat:
+                VIMPerfText(@"Live: %llu patched · T1:%llu T2:%llu T3:%llu", @"实时 %llu 热替换 · T1:%llu T2:%llu T3:%llu"),
+                livePatched, liveAnchorsT1, liveAnchorsT2, liveAnchorsT3];
+        }
     } else if (t3Blocks > 0) {
         self.kpiTier3Value.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ blocks", @"%@ 块"),
                                           VIMFormatCountWithCommas(t3Blocks)];
@@ -2318,6 +2624,12 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     NSMutableArray<NSString *> *tipLines = [NSMutableArray array];
     [tipLines addObject:[NSString stringWithFormat:VIMPerfText(@"Tier-3 LLVM AOT blocks: %@", @"Tier-3 LLVM AOT 块数：%@"),
                          VIMFormatCountWithCommas(t3Blocks)]];
+    if (vmRunning && liveSt.count > 0) {
+        [tipLines addObject:[NSString stringWithFormat:
+            @"Live Runtime: max_tier=%ld · compiled=%llu · hotpatched=%llu · queue=%llu · T1:%llu T2:%llu T3:%llu · T3 prio pages:%llu",
+            (long)self.lastLiveActiveMaxTier, liveCompiled, livePatched, liveQDepth,
+            liveAnchorsT1, liveAnchorsT2, liveAnchorsT3, livePrioT3Pages]];
+    }
     if (lastEpoch > 0.0) {
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateStyle = NSDateFormatterShortStyle;
@@ -2878,10 +3190,29 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         self.kpiEngineSub.stringValue = [NSString stringWithFormat:@"%lu vCPU", (unsigned long)vcpus];
     }
 
+    // Live HVDBT control telemetry (zero-reboot switcher)
+    NSDictionary *liveSt = [snap[@"liveHVDBTStatus"] isKindOfClass:NSDictionary.class] ? snap[@"liveHVDBTStatus"] : @{};
+    self.lastLiveHVDBTStatus = liveSt;
+    NSInteger liveMaxTier = [snap[@"liveActiveMaxTier"] isKindOfClass:NSNumber.class]
+        ? [snap[@"liveActiveMaxTier"] integerValue]
+        : ([liveSt[@"active_max_tier"] isKindOfClass:NSNumber.class] ? [liveSt[@"active_max_tier"] integerValue] : 3);
+    if (liveMaxTier < 1 || liveMaxTier > 3) liveMaxTier = 3;
+    self.lastLiveActiveMaxTier = liveMaxTier;
+    self.lastLiveTierScope = [snap[@"liveTierScope"] isKindOfClass:NSString.class] ? snap[@"liveTierScope"] : @"priority";
+    self.liveTierControl.enabled = (running && isHVDBT);
+    self.liveTierControl.selectedSegment = liveMaxTier - 1;
+
     // KPI 2: AOT Disk Cache
     if (self.aotValid) {
         double aotFrac = (double)self.aotFileBytes / (double)kVIMAOTDefaultBudgetBytes;
-        self.kpiAOTValue.stringValue = [NSString stringWithFormat:@"%@ / 512M", VIMFormatBytesCompact(self.aotFileBytes)];
+        double aotMB = (double)self.aotFileBytes / (1024.0 * 1024.0);
+        double budgetMB = (double)kVIMAOTDefaultBudgetBytes / (1024.0 * 1024.0);
+        if (aotMB >= 1.0) {
+            self.kpiAOTValue.stringValue = [NSString stringWithFormat:@"%.1f / %.0f MB", aotMB, budgetMB];
+        } else {
+            self.kpiAOTValue.stringValue = [NSString stringWithFormat:@"%.0f KB / %.0f MB",
+                                            (double)self.aotFileBytes / 1024.0, budgetMB];
+        }
         if (prioPinned > 0) {
             self.kpiAOTSub.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ blk · %@ pinned", @"共 %@ 块 · %@ 锁定"),
                                           VIMFormatCountWithCommas(self.aotEntryCount),
@@ -2992,7 +3323,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
             [self.dataSource performanceMonitorRefreshGuestProcesses];
         }
     }
-    NSArray<NSDictionary<NSString *, NSString *> *> *guestProcs =
+    NSArray<NSDictionary<NSString *, id> *> *guestProcs =
         [snap[@"guestProcesses"] isKindOfClass:NSArray.class] ? snap[@"guestProcesses"] : @[];
     NSString *pubTime = [snap[@"guestAppInfoPublishTime"] isKindOfClass:NSString.class] ? snap[@"guestAppInfoPublishTime"] : @"";
     BOOL procsChanged = ![guestProcs isEqualToArray:self.rawGuestProcesses]
@@ -3063,49 +3394,60 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     return NO;
 }
 
-- (NSInteger)tierRankForProcessName:(NSString *)name {
+- (NSInteger)tierRankForProcess:(NSDictionary<NSString *, id> *)proc {
     if (!self.lastIsHVDBT) return 0;
-    if ([self processHasTier3LLVM:name]) return 4;
+    NSString *name = [proc[@"name"] isKindOfClass:NSString.class] ? proc[@"name"] : @"";
+    NSInteger assigned = [proc[@"assigned_tier"] integerValue];
+    if (assigned == 3 || [proc[@"aot_t3"] unsignedLongLongValue] > 0 || [proc[@"live_t3_loops"] unsignedLongLongValue] > 0 || [self processHasTier3LLVM:name]) {
+        return 5;
+    }
+    if (assigned == 1) return 1;
     NSDictionary *match = [self priorityEntryMatchingName:name];
     if (match && [match[@"Enabled"] boolValue]) {
-        return [match[@"Level"] isEqualToString:@"high"] ? 2 : 3;
+        if ([match[@"Level"] isEqualToString:@"tier3"]) return 5;
+        return [match[@"Level"] isEqualToString:@"high"] ? 3 : 4;
     }
+    if ([proc[@"aot_total"] unsignedLongLongValue] > 0) return 2;
     return 1;
 }
 
 - (void)refreshLiveProcessesUI {
     NSString *q = [[self.procSearchField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString] ?: @"";
-    NSMutableArray<NSDictionary<NSString *, NSString *> *> *filtered = [NSMutableArray array];
-    for (NSDictionary<NSString *, NSString *> *p in self.rawGuestProcesses) {
-        NSString *name = p[@"name"] ?: @"";
+    NSMutableArray<NSDictionary<NSString *, id> *> *filtered = [NSMutableArray array];
+    for (NSDictionary<NSString *, id> *p in self.rawGuestProcesses) {
+        NSString *name = [p[@"name"] isKindOfClass:NSString.class] ? p[@"name"] : @"";
         if (q.length && [name.lowercaseString rangeOfString:q].location == NSNotFound) continue;
         [filtered addObject:p];
     }
     [filtered sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        NSInteger ra = [self tierRankForProcessName:a[@"name"]];
-        NSInteger rb = [self tierRankForProcessName:b[@"name"]];
+        double ca = [a[@"cpu_percent"] doubleValue];
+        double cb = [b[@"cpu_percent"] doubleValue];
+        if (fabs(ca - cb) >= 1.0) return (ca > cb) ? NSOrderedAscending : NSOrderedDescending;
+        NSInteger ra = [self tierRankForProcess:a];
+        NSInteger rb = [self tierRankForProcess:b];
         if (ra != rb) return (ra > rb) ? NSOrderedAscending : NSOrderedDescending;
+        uint64_t aa = [a[@"aot_total"] unsignedLongLongValue];
+        uint64_t ab = [b[@"aot_total"] unsignedLongLongValue];
+        if (aa != ab) return (aa > ab) ? NSOrderedAscending : NSOrderedDescending;
         return [[a[@"name"] lowercaseString] compare:[b[@"name"] lowercaseString]];
     }];
     self.filteredGuestProcesses = filtered;
     self.procRefreshButton.enabled = self.lastRunningState && self.lastToolsConnected;
 
+    NSString *emptyMsg = @"";
     if (!self.lastRunningState) {
         self.procSourceLabel.stringValue = VIMPerfText(@"VM stopped", @"虚拟机未运行");
-        self.emptyProcLabel.stringValue = VIMPerfText(@"Start the virtual machine to view live Windows processes and their optimization tiers.",
-                                                      @"启动虚拟机后可实时查看客户机进程列表及每个进程的优化等级。");
-        self.emptyProcLabel.hidden = NO;
+        emptyMsg = VIMPerfText(@"Start the virtual machine to view live Windows processes and their optimization tiers.",
+                               @"启动虚拟机后可实时查看客户机进程列表及每个进程的优化等级。");
     } else if (!self.lastToolsConnected) {
         self.procSourceLabel.stringValue = VIMPerfText(@"VMware Tools disconnected", @"VMware Tools 未连接");
-        self.emptyProcLabel.stringValue = VIMPerfText(@"Waiting for VMware Tools (appInfo) to connect…",
-                                                      @"正在等待 VMware Tools (appInfo) 建立连接…");
-        self.emptyProcLabel.hidden = NO;
+        emptyMsg = VIMPerfText(@"Waiting for VMware Tools (appInfo) to connect…",
+                               @"正在等待 VMware Tools (appInfo) 建立连接…");
     } else if (self.rawGuestProcesses.count == 0) {
         self.procSourceLabel.stringValue = VIMPerfText(@"VMware Tools connected · Awaiting appInfo",
                                                        @"VMware Tools 已连接 · 等待 appInfo 上报");
-        self.emptyProcLabel.stringValue = VIMPerfText(@"Waiting for VMware Tools appInfo snapshot… Click Refresh (older XP Tools may not include appInfo).",
-                                                      @"正在获取 VMware Tools 进程快照… 可点右上角“刷新”（老版 XP Tools 可能不含 appInfo 插件）。");
-        self.emptyProcLabel.hidden = NO;
+        emptyMsg = VIMPerfText(@"Waiting for VMware Tools appInfo snapshot… Click Refresh (older XP Tools may not include appInfo).",
+                               @"正在获取 VMware Tools 进程快照… 可点右上角“刷新”（老版 XP Tools 可能不含 appInfo 插件）。");
     } else {
         NSString *timeShort = @"";
         NSRange tPos = [self.lastAppInfoPublishTime rangeOfString:@"T"];
@@ -3120,11 +3462,25 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
             ? [NSString stringWithFormat:@"%@ · %@", srcName, timeShort]
             : srcName;
         if (self.filteredGuestProcesses.count == 0) {
-            self.emptyProcLabel.stringValue = VIMPerfText(@"No running processes match your filter.", @"没有匹配的运行中进程。");
-            self.emptyProcLabel.hidden = NO;
-        } else {
-            self.emptyProcLabel.hidden = YES;
+            emptyMsg = VIMPerfText(@"No running processes match your filter.", @"没有匹配的运行中进程。");
         }
+    }
+
+    self.emptyProcLabel.stringValue = emptyMsg;
+    self.heatmapView.emptyMessage = emptyMsg;
+    BOOL showHeatmap = (self.procViewModeControl.selectedSegment == 0);
+    self.emptyProcLabel.hidden = showHeatmap || (emptyMsg.length == 0);
+
+    self.heatmapView.processes = self.filteredGuestProcesses;
+    if (self.selectedHeatmapProcessName.length) {
+        NSDictionary *foundSel = nil;
+        for (NSDictionary *p in self.filteredGuestProcesses) {
+            if ([[p[@"name"] lowercaseString] isEqualToString:self.selectedHeatmapProcessName.lowercaseString]) {
+                foundSel = p;
+                break;
+            }
+        }
+        [self handleHeatmapSelectionChanged:foundSel];
     }
 
     [self.procTableView reloadData];
@@ -3138,17 +3494,73 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     }
 }
 
-- (void)toggleProcessBoost:(NSButton *)sender {
+- (nullable NSString *)clickedOrSelectedProcessName {
+    NSInteger row = self.procTableView.clickedRow;
+    if (row < 0) row = self.procTableView.selectedRow;
+    if (row < 0 || (NSUInteger)row >= self.filteredGuestProcesses.count) return nil;
+    NSString *name = self.filteredGuestProcesses[(NSUInteger)row][@"name"];
+    return [name isKindOfClass:NSString.class] && name.length ? name : nil;
+}
+
+- (void)contextBoostProcessTier3Session:(id)sender {
+    (void)sender;
+    NSString *name = [self clickedOrSelectedProcessName];
+    if (name.length && [self.dataSource respondsToSelector:@selector(performanceMonitorPromoteProcessToTier3:persistAlways:)]) {
+        [self.dataSource performanceMonitorPromoteProcessToTier3:name persistAlways:NO];
+        [self sampleNow];
+    }
+}
+
+- (void)contextBoostProcessTier3Always:(id)sender {
+    (void)sender;
+    NSString *name = [self clickedOrSelectedProcessName];
+    if (name.length && [self.dataSource respondsToSelector:@selector(performanceMonitorPromoteProcessToTier3:persistAlways:)]) {
+        [self.dataSource performanceMonitorPromoteProcessToTier3:name persistAlways:YES];
+        [self loadPriorityEntriesFromMachine];
+        [self refreshPriorityTableUI];
+        [self sampleNow];
+    }
+}
+
+- (void)contextSetProcessTier2:(id)sender {
+    (void)sender;
+    NSString *name = [self clickedOrSelectedProcessName];
+    if (name.length && [self.dataSource respondsToSelector:@selector(performanceMonitorSetLiveTier:forProcess:)]) {
+        [self.dataSource performanceMonitorSetLiveTier:2 forProcess:name];
+        [self sampleNow];
+    }
+}
+
+- (void)contextSetProcessTier1:(id)sender {
+    (void)sender;
+    NSString *name = [self clickedOrSelectedProcessName];
+    if (name.length && [self.dataSource respondsToSelector:@selector(performanceMonitorSetLiveTier:forProcess:)]) {
+        [self.dataSource performanceMonitorSetLiveTier:1 forProcess:name];
+        [self sampleNow];
+    }
+}
+
+- (void)contextIgnoreProcessTier3:(id)sender {
+    (void)sender;
+    NSString *name = [self clickedOrSelectedProcessName];
+    if (name.length && [self.dataSource respondsToSelector:@selector(performanceMonitorIgnoreTier3PromptForProcess:)]) {
+        [self.dataSource performanceMonitorIgnoreTier3PromptForProcess:name];
+    }
+}
+
+- (void)boostProcessTier3FromTable:(NSButton *)sender {
     NSInteger row = [self.procTableView rowForView:sender];
     if (row < 0 || (NSUInteger)row >= self.filteredGuestProcesses.count) return;
-    NSString *name = self.filteredGuestProcesses[(NSUInteger)row][@"name"];
+    NSDictionary *proc = self.filteredGuestProcesses[(NSUInteger)row];
+    NSString *name = [proc[@"name"] isKindOfClass:NSString.class] ? proc[@"name"] : @"";
     if (!name.length) return;
-    NSMutableDictionary *existing = [self priorityEntryMatchingName:name];
-    if (existing) {
-        BOOL cur = [existing[@"Enabled"] boolValue];
-        existing[@"Enabled"] = @(!cur);
-        if (!cur) existing[@"Level"] = @"max";
-        [self persistPriorityEntries];
+    NSInteger assigned = [proc[@"assigned_tier"] integerValue];
+    if (assigned == 3 && [self.dataSource respondsToSelector:@selector(performanceMonitorSetLiveTier:forProcess:)]) {
+        [self.dataSource performanceMonitorSetLiveTier:2 forProcess:name];
+        [self sampleNow];
+    } else if ([self.dataSource respondsToSelector:@selector(performanceMonitorPromoteProcessToTier3:persistAlways:)]) {
+        [self.dataSource performanceMonitorPromoteProcessToTier3:name persistAlways:NO];
+        [self sampleNow];
     } else {
         [self addExecutableName:name];
     }
@@ -3172,6 +3584,9 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     NSError *err = nil;
     if (![self.machine saveSettings:@{@"PriorityExecutables": serialized} error:&err] && err) {
         VIMPresentError(err, self.window);
+    }
+    if (self.lastRunningState && [self.dataSource respondsToSelector:@selector(performanceMonitorReloadPriorityExecutablesLive)]) {
+        [self.dataSource performanceMonitorReloadPriorityExecutablesLive];
     }
     [self refreshPriorityTableUI];
     [self refreshLiveProcessesUI];
@@ -3288,7 +3703,8 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 - (void)changePriorityRowLevel:(NSPopUpButton *)sender {
     NSInteger row = [self.exeTableView rowForView:sender];
     if (row < 0 || (NSUInteger)row >= self.priorityEntries.count) return;
-    NSString *level = (sender.indexOfSelectedItem == 1) ? @"high" : @"max";
+    NSInteger sel = sender.indexOfSelectedItem;
+    NSString *level = (sel == 0) ? @"tier3" : ((sel == 2) ? @"high" : @"max");
     self.priorityEntries[(NSUInteger)row][@"Level"] = level;
     [self persistPriorityEntries];
 }
@@ -3321,7 +3737,8 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 - (BOOL)isEntryActiveInRunningEnv:(NSDictionary *)entry {
     if (!self.lastRunningState || ![entry[@"Enabled"] boolValue]) return NO;
     NSString *name = [entry[@"Name"] lowercaseString] ?: @"";
-    NSString *level = [entry[@"Level"] isEqualToString:@"high"] ? @"high" : @"max";
+    NSString *rawLvl = [entry[@"Level"] isKindOfClass:NSString.class] ? entry[@"Level"] : @"max";
+    NSString *level = [rawLvl isEqualToString:@"tier3"] ? @"tier3" : ([rawLvl isEqualToString:@"high"] ? @"high" : @"max");
     NSString *needle = [NSString stringWithFormat:@"%@:%@", name, level];
     for (NSString *tok in [self.launchedPriorityEnvString.lowercaseString componentsSeparatedByString:@","]) {
         if ([tok isEqualToString:needle]) return YES;
@@ -3329,33 +3746,82 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     return NO;
 }
 
+- (NSString *)processDetailTooltip:(NSDictionary<NSString *, id> *)proc {
+    NSString *name = [proc[@"name"] isKindOfClass:NSString.class] ? proc[@"name"] : @"";
+    NSString *pid = [proc[@"pid"] isKindOfClass:NSString.class] ? proc[@"pid"] : @"";
+    NSString *user = [proc[@"user"] isKindOfClass:NSString.class] ? proc[@"user"] : @"";
+    uint64_t aotTotal = [proc[@"aot_total"] unsignedLongLongValue];
+    uint64_t aotT1 = [proc[@"aot_t1"] unsignedLongLongValue];
+    uint64_t aotT2 = [proc[@"aot_t2"] unsignedLongLongValue];
+    uint64_t aotPin = [proc[@"aot_pinned"] unsignedLongLongValue];
+    uint64_t aotT3 = [proc[@"aot_t3"] unsignedLongLongValue];
+    uint64_t sysAot = [proc[@"sys_aot_total"] unsignedLongLongValue];
+    uint64_t liveHits = [proc[@"live_aot_hits"] unsignedLongLongValue];
+    NSArray *mods = [proc[@"modules"] isKindOfClass:NSArray.class] ? proc[@"modules"] : @[];
+    NSArray *opts = [proc[@"optimizations"] isKindOfClass:NSArray.class] ? proc[@"optimizations"] : @[];
+
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    if (pid.length && user.length) {
+        [lines addObject:[NSString stringWithFormat:@"%@ · PID %@ (%@)", name, pid, user]];
+    } else if (pid.length) {
+        [lines addObject:[NSString stringWithFormat:@"%@ · PID %@", name, pid]];
+    } else {
+        [lines addObject:name];
+    }
+    [lines addObject:[NSString stringWithFormat:@"Own AOT: %llu blk (T1:%llu · T2:%llu · Pin:%llu · T3:%llu)",
+                      aotTotal, aotT1, aotT2, aotPin, aotT3]];
+    if (sysAot > 0) {
+        [lines addObject:[NSString stringWithFormat:@"Shared System DLL AOT: %llu blk (separate)", sysAot]];
+    }
+    if (liveHits > 0) {
+        [lines addObject:[NSString stringWithFormat:@"Live AOT Hits: %@", VIMFormatCountWithCommas(liveHits)]];
+    }
+    if (mods.count > 0) {
+        NSArray *head = mods.count > 6 ? [mods subarrayWithRange:NSMakeRange(0, 6)] : mods;
+        [lines addObject:[NSString stringWithFormat:@"Modules: %@%@", [head componentsJoinedByString:@", "], mods.count > 6 ? @"…" : @""]];
+    }
+    if (opts.count > 0) {
+        [lines addObject:[NSString stringWithFormat:@"Active Optimizations: %@", [opts componentsJoinedByString:@", "]]];
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
 - (nullable NSView *)processTableView:(NSTableView *)tableView viewForTableColumn:(nullable NSTableColumn *)tableColumn row:(NSInteger)row {
     (void)tableView;
     if (row < 0 || (NSUInteger)row >= self.filteredGuestProcesses.count) return nil;
-    NSDictionary<NSString *, NSString *> *proc = self.filteredGuestProcesses[(NSUInteger)row];
-    NSString *name = proc[@"name"] ?: @"";
-    NSString *ver = proc[@"version"] ?: @"";
+    NSDictionary<NSString *, id> *proc = self.filteredGuestProcesses[(NSUInteger)row];
+    NSString *name = [proc[@"name"] isKindOfClass:NSString.class] ? proc[@"name"] : @"";
     NSString *cid = tableColumn.identifier;
 
     NSDictionary *match = [self priorityEntryMatchingName:name];
     BOOL boosted = (match != nil && [match[@"Enabled"] boolValue]);
-    BOOL hasTier3 = [self processHasTier3LLVM:name];
+    BOOL boosting = [proc[@"tier3_boosting"] boolValue];
+    NSInteger assignedTier = [proc[@"assigned_tier"] integerValue];
+    uint64_t aotTotal = [proc[@"aot_total"] unsignedLongLongValue];
+    uint64_t aotT2 = [proc[@"aot_t2"] unsignedLongLongValue];
+    uint64_t aotPin = [proc[@"aot_pinned"] unsignedLongLongValue];
+    uint64_t aotT3 = [proc[@"aot_t3"] unsignedLongLongValue];
+    uint64_t liveT3 = [proc[@"live_t3_loops"] unsignedLongLongValue];
+    BOOL hasTier3 = (assignedTier == 3 || aotT3 > 0 || liveT3 > 0 || boosting || [self processHasTier3LLVM:name]);
+    BOOL isTier1Cap = (assignedTier == 1);
     BOOL isMax = boosted && ![match[@"Level"] isEqualToString:@"high"];
-    BOOL activeInEnv = boosted && [self isEntryActiveInRunningEnv:match];
+    NSString *detailTip = [self processDetailTooltip:proc];
 
     if ([cid isEqualToString:@"proc_name"]) {
         NSTableCellView *cell = [[NSTableCellView alloc] initWithFrame:NSZeroRect];
         NSImageView *icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
         icon.translatesAutoresizingMaskIntoConstraints = NO;
-        icon.image = [NSImage imageWithSystemSymbolName:(hasTier3 ? @"bolt.fill" : (boosted ? @"flame.fill" : @"gearshape.fill"))
-                               accessibilityDescription:nil];
+        NSString *sym = hasTier3 ? @"sparkles" : (isTier1Cap ? @"tortoise.fill" : (boosted ? @"flame.fill" : @"gearshape.fill"));
+        icon.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:nil]
+                  ?: [NSImage imageWithSystemSymbolName:@"bolt.fill" accessibilityDescription:nil];
         icon.contentTintColor = hasTier3
             ? NSColor.systemPurpleColor
-            : (boosted ? (isMax ? NSColor.systemOrangeColor : NSColor.systemBlueColor) : NSColor.secondaryLabelColor);
+            : (isTier1Cap ? NSColor.systemTealColor : (boosted ? (isMax ? NSColor.systemOrangeColor : NSColor.systemBlueColor) : NSColor.secondaryLabelColor));
         icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightMedium];
 
-        NSTextField *lbl = VIMMakeLabel(name, 11.5, boosted ? NSFontWeightSemibold : NSFontWeightRegular, NSColor.labelColor, NO);
-        lbl.font = [NSFont monospacedSystemFontOfSize:11.5 weight:boosted ? NSFontWeightSemibold : NSFontWeightRegular];
+        NSTextField *lbl = VIMMakeLabel(name, 11.5, (hasTier3 || boosted) ? NSFontWeightSemibold : NSFontWeightRegular, NSColor.labelColor, NO);
+        lbl.font = [NSFont monospacedSystemFontOfSize:11.5 weight:(hasTier3 || boosted) ? NSFontWeightSemibold : NSFontWeightRegular];
+        cell.toolTip = detailTip;
         [cell addSubview:icon];
         [cell addSubview:lbl];
         [NSLayoutConstraint activateConstraints:@[
@@ -3370,19 +3836,62 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         return cell;
     }
 
-    if ([cid isEqualToString:@"proc_ver"]) {
-        NSString *pidStr = proc[@"pid"] ?: @"";
-        NSString *user = proc[@"user"] ?: @"";
-        NSString *meta = nil;
-        if (pidStr.length && user.length) {
-            meta = [NSString stringWithFormat:@"%@ · %@", pidStr, user];
-        } else if (pidStr.length) {
-            meta = pidStr;
-        } else {
-            meta = ver.length ? ver : @"—";
-        }
-        NSTextField *lbl = VIMMakeLabel(meta, 10.5, NSFontWeightRegular, NSColor.secondaryLabelColor, YES);
+    if ([cid isEqualToString:@"proc_cpu"]) {
+        double cpu = [proc[@"cpu_percent"] doubleValue];
+        NSString *txt = (isfinite(cpu) && cpu >= 0.05)
+            ? (cpu >= 100.0 ? [NSString stringWithFormat:@"%.0f%%", cpu] : [NSString stringWithFormat:@"%.1f%%", cpu])
+            : @"—";
+        NSColor *col = (isfinite(cpu) && cpu >= 35.0)
+            ? (hasTier3 ? NSColor.systemPurpleColor : NSColor.systemRedColor)
+            : NSColor.secondaryLabelColor;
+        NSTextField *lbl = VIMMakeLabel(txt, 10.5, (isfinite(cpu) && cpu >= 35.0) ? NSFontWeightSemibold : NSFontWeightRegular, col, YES);
+        lbl.alignment = NSTextAlignmentRight;
         NSView *wrap = [[NSView alloc] initWithFrame:NSZeroRect];
+        wrap.toolTip = detailTip;
+        [wrap addSubview:lbl];
+        [NSLayoutConstraint activateConstraints:@[
+            [lbl.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:2],
+            [lbl.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-4],
+            [lbl.centerYAnchor constraintEqualToAnchor:wrap.centerYAnchor],
+        ]];
+        return wrap;
+    }
+
+    if ([cid isEqualToString:@"proc_mem"]) {
+        uint64_t memBytes = [proc[@"memory_bytes"] unsignedLongLongValue];
+        NSString *pidStr = [proc[@"pid"] isKindOfClass:NSString.class] ? proc[@"pid"] : @"";
+        NSString *txt = (memBytes > 0) ? VIMFormatBytesCompact(memBytes)
+                      : (pidStr.length ? [NSString stringWithFormat:@"PID %@", pidStr] : @"—");
+        NSTextField *lbl = VIMMakeLabel(txt, 10.5, NSFontWeightRegular, NSColor.secondaryLabelColor, YES);
+        lbl.alignment = NSTextAlignmentRight;
+        NSView *wrap = [[NSView alloc] initWithFrame:NSZeroRect];
+        wrap.toolTip = detailTip;
+        [wrap addSubview:lbl];
+        [NSLayoutConstraint activateConstraints:@[
+            [lbl.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:2],
+            [lbl.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-4],
+            [lbl.centerYAnchor constraintEqualToAnchor:wrap.centerYAnchor],
+        ]];
+        return wrap;
+    }
+
+    if ([cid isEqualToString:@"proc_aot"]) {
+        NSString *aotText = @"—";
+        NSColor *aotColor = NSColor.tertiaryLabelColor;
+        if (aotTotal > 0) {
+            NSMutableArray<NSString *> *parts = [NSMutableArray array];
+            if (aotT2 + aotPin > 0) [parts addObject:[NSString stringWithFormat:@"T2:%llu", aotT2 + aotPin]];
+            if (aotT3 > 0) [parts addObject:[NSString stringWithFormat:@"T3:%llu", aotT3]];
+            if (parts.count > 0) {
+                aotText = [NSString stringWithFormat:@"%llu blk (%@)", aotTotal, [parts componentsJoinedByString:@" · "]];
+            } else {
+                aotText = [NSString stringWithFormat:@"%llu blk", aotTotal];
+            }
+            aotColor = (aotT3 > 0) ? NSColor.systemPurpleColor : ((aotT2 + aotPin > 0) ? NSColor.labelColor : NSColor.secondaryLabelColor);
+        }
+        NSTextField *lbl = VIMMakeLabel(aotText, 10.5, (aotT3 > 0) ? NSFontWeightSemibold : NSFontWeightRegular, aotColor, YES);
+        NSView *wrap = [[NSView alloc] initWithFrame:NSZeroRect];
+        wrap.toolTip = detailTip;
         [wrap addSubview:lbl];
         [NSLayoutConstraint activateConstraints:@[
             [lbl.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:4],
@@ -3392,39 +3901,50 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         return wrap;
     }
 
-    if ([cid isEqualToString:@"proc_tier"]) {
-        NSString *tierText = nil;
-        NSColor *tierColor = NSColor.secondaryLabelColor;
+    if ([cid isEqualToString:@"proc_opt"]) {
+        NSArray<NSString *> *opts = [proc[@"optimizations"] isKindOfClass:NSArray.class] ? proc[@"optimizations"] : @[];
+        NSString *optText = nil;
+        NSColor *optColor = NSColor.secondaryLabelColor;
         NSFontWeight weight = NSFontWeightMedium;
         if (!self.lastIsHVDBT) {
-            tierText = VIMPerfText(@"○ Standard (QEMU TCG)", @"○ 标准 (QEMU TCG)");
-            tierColor = NSColor.secondaryLabelColor;
-        } else if (hasTier3) {
+            optText = @"QEMU TCG";
+        } else if (boosting) {
+            optText = VIMPerfText(@"⚡ Boosting Tier-3…", @"⚡ 正在编译 Tier-3…");
+            optColor = NSColor.systemPurpleColor;
             weight = NSFontWeightSemibold;
-            tierText = VIMPerfText(@"● Tier-3 LLVM", @"● Tier-3 LLVM");
-            tierColor = NSColor.systemPurpleColor;
-        } else if (boosted) {
-            weight = NSFontWeightSemibold;
-            if (isMax) {
-                tierText = activeInEnv
-                    ? VIMPerfText(@"● Max (Tier-2 + AOT Pin)", @"● 极限 (Tier-2 + AOT 锁定)")
-                    : VIMPerfText(@"◐ Max (Next Boot)", @"◐ 极限 (下次启动生效)");
-                tierColor = NSColor.systemOrangeColor;
+        } else if (opts.count > 0) {
+            NSArray *head = opts.count > 4 ? [opts subarrayWithRange:NSMakeRange(0, 4)] : opts;
+            optText = [head componentsJoinedByString:@" · "];
+            if (hasTier3) {
+                optColor = NSColor.systemPurpleColor;
+                weight = NSFontWeightSemibold;
+            } else if (isTier1Cap) {
+                optColor = NSColor.systemTealColor;
+                weight = NSFontWeightSemibold;
+            } else if (boosted || aotPin > 0) {
+                optColor = NSColor.systemOrangeColor;
+                weight = NSFontWeightSemibold;
+            } else if (aotT2 > 0) {
+                optColor = NSColor.systemBlueColor;
             } else {
-                tierText = activeInEnv
-                    ? VIMPerfText(@"● High (Tier-2 Priority)", @"● 优先 (Tier-2 快速晋升)")
-                    : VIMPerfText(@"◐ High (Next Boot)", @"◐ 优先 (下次启动生效)");
-                tierColor = NSColor.systemBlueColor;
+                optColor = NSColor.systemGreenColor;
             }
+        } else if (hasTier3) {
+            optText = @"● Tier-3 LLVM";
+            optColor = NSColor.systemPurpleColor;
+            weight = NSFontWeightSemibold;
+        } else if (isTier1Cap) {
+            optText = @"● Tier-1 Cap";
+            optColor = NSColor.systemTealColor;
         } else if (self.hvdbtTakenOver) {
-            tierText = VIMPerfText(@"● Standard (HVDBT Tier-1/2)", @"● 标准 (HVDBT Tier-1/2)");
-            tierColor = NSColor.systemGreenColor;
+            optText = @"HVDBT Tier-1/2";
+            optColor = NSColor.systemGreenColor;
         } else {
-            tierText = VIMPerfText(@"○ Booting (TCG -> HVDBT)", @"○ 引导中 (等待移交 HVDBT)");
-            tierColor = NSColor.secondaryLabelColor;
+            optText = @"Booting…";
         }
-        NSTextField *lbl = VIMMakeLabel(tierText, 11.0, weight, tierColor, NO);
+        NSTextField *lbl = VIMMakeLabel(optText, 10.5, weight, optColor, NO);
         NSView *wrap = [[NSView alloc] initWithFrame:NSZeroRect];
+        wrap.toolTip = detailTip;
         [wrap addSubview:lbl];
         [NSLayoutConstraint activateConstraints:@[
             [lbl.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:4],
@@ -3435,14 +3955,19 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
     }
 
     if ([cid isEqualToString:@"proc_action"]) {
-        NSString *title = boosted
-            ? VIMPerfText(@"Boosted ✓", @"已加速 ✓")
-            : VIMPerfText(@"+ Boost", @"+ 加速");
-        NSButton *btn = [NSButton buttonWithTitle:title target:self action:@selector(toggleProcessBoost:)];
+        NSString *title = boosting
+            ? VIMPerfText(@"Boosting…", @"编译中…")
+            : (hasTier3 ? VIMPerfText(@"● Tier-3", @"● Tier-3")
+                        : VIMPerfText(@"⚡ Tier-3", @"⚡ Tier-3"));
+        NSButton *btn = [NSButton buttonWithTitle:title target:self action:@selector(boostProcessTier3FromTable:)];
         btn.translatesAutoresizingMaskIntoConstraints = NO;
         btn.bezelStyle = NSBezelStyleRounded;
         btn.controlSize = NSControlSizeMini;
-        btn.contentTintColor = boosted ? NSColor.systemOrangeColor : nil;
+        btn.enabled = self.lastRunningState && self.lastIsHVDBT && !boosting;
+        btn.contentTintColor = hasTier3 ? NSColor.systemPurpleColor : nil;
+        btn.toolTip = hasTier3
+            ? VIMPerfText(@"Click to revert to Tier-2 (or right-click for more options)", @"点击恢复至 Tier-2（右键更多选项）")
+            : VIMPerfText(@"Promote process hot loops to Live Tier-3 LLVM without restarting VM", @"免重启将该进程热循环实时升级为 Tier-3 LLVM");
         NSView *wrap = [[NSView alloc] initWithFrame:NSZeroRect];
         [wrap addSubview:btn];
         [NSLayoutConstraint activateConstraints:@[
@@ -3509,10 +4034,13 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         pop.controlSize = NSControlSizeSmall;
         pop.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
         [pop addItemsWithTitles:@[
+            VIMPerfText(@"Tier-3 LLVM (Live + AOT)", @"Tier-3 LLVM (实时 + AOT 锁定)"),
             VIMPerfText(@"Max (Tier-2 + AOT Pin)", @"极限 (Tier-2 优先 + AOT 锁定)"),
             VIMPerfText(@"High (Tier-2 Priority)", @"优先 (Tier-2 快速晋升)"),
         ]];
-        [pop selectItemAtIndex:[entry[@"Level"] isEqualToString:@"high"] ? 1 : 0];
+        NSString *lvl = [entry[@"Level"] isKindOfClass:NSString.class] ? entry[@"Level"] : @"max";
+        NSInteger selIdx = [lvl isEqualToString:@"tier3"] ? 0 : ([lvl isEqualToString:@"high"] ? 2 : 1);
+        [pop selectItemAtIndex:selIdx];
         pop.enabled = enabled;
         pop.target = self;
         pop.action = @selector(changePriorityRowLevel:);
@@ -3530,6 +4058,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
         NSString *text = nil;
         NSColor *color = NSColor.secondaryLabelColor;
         NSString *tip = nil;
+        BOOL isTier3Entry = [entry[@"Level"] isEqualToString:@"tier3"];
         if (!enabled) {
             text = VIMPerfText(@"Disabled", @"已停用");
             color = NSColor.tertiaryLabelColor;
@@ -3537,7 +4066,10 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
             if ([self isEntryActiveInRunningEnv:entry]) {
                 uint64_t prioPages = MAX(self.hvdbtPrioLoaded, (uint64_t)self.prioSidecarPageCount);
                 uint64_t prioPinned = MAX(self.hvdbtPrioPinned, (uint64_t)self.aotPinnedEntryCount);
-                if (self.hvdbtPrioPromoted > 0) {
+                if (isTier3Entry) {
+                    text = VIMPerfText(@"● Tier-3 Live", @"● Tier-3 实时");
+                    color = NSColor.systemPurpleColor;
+                } else if (self.hvdbtPrioPromoted > 0) {
                     text = VIMPerfText(@"● Boosted", @"● 已加速");
                     color = NSColor.systemGreenColor;
                 } else {
@@ -3554,12 +4086,12 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
                            VIMFormatCountWithCommas(prioPinned)];
                 }
             } else {
-                text = VIMPerfText(@"● Next Boot", @"● 下次启动生效");
+                text = VIMPerfText(@"● Live Reload", @"● 正在重载");
                 color = NSColor.systemOrangeColor;
             }
         } else {
-            text = VIMPerfText(@"Ready", @"就绪");
-            color = NSColor.systemBlueColor;
+            text = isTier3Entry ? VIMPerfText(@"Tier-3 Ready", @"Tier-3 就绪") : VIMPerfText(@"Ready", @"就绪");
+            color = isTier3Entry ? NSColor.systemPurpleColor : NSColor.systemBlueColor;
         }
         NSTextField *lbl = VIMMakeLabel(text, 11.0, NSFontWeightMedium, color, NO);
         if (tip.length) lbl.toolTip = tip;
