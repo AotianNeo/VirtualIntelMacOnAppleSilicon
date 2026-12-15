@@ -330,7 +330,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL winLiveHiDPI=self.machine.windowsGuest&&VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
     BOOL defaultOn=([key isEqual:@"RetinaEnabled"]||[key isEqual:@"AutoDisplayScalingEnabled"])
         ?winLiveHiDPI
-        :[@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoTier3AOTOnIdleAC"] containsObject:key];
+        :[@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled"] containsObject:key];
     button.state=value?[value boolValue]:(defaultOn?NSControlStateValueOn:NSControlStateValueOff);
     self.fields[key]=button;return button;
 }
@@ -454,8 +454,12 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSTextField *autoTier3Caption=VIMText(VIMLocalized(@"settings.cpu.auto-tier3-aot.caption", @"Runs at background priority on Priority Executables and their companion/imported DLLs. Stops immediately if the VM launches, power is unplugged, or you resume using your Mac."),NO);
             autoTier3Caption.font=[NSFont systemFontOfSize:11];
             autoTier3Caption.textColor=NSColor.secondaryLabelColor;
+            NSButton *hotPrompts=[self toggle:@"Tier3HotProcessPromptsEnabled"
+                                        title:VIMLocalized(@"settings.cpu.tier3-hot-prompts", @"Suggest Tier-3 LLVM boost from Performance Monitor icon for sustained high-CPU apps")];
+            hotPrompts.lineBreakMode=NSLineBreakByWordWrapping;
+            [hotPrompts setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
             tier3Block=[NSView new];
-            for(NSView *v in @[autoTier3,autoTier3Caption]){v.translatesAutoresizingMaskIntoConstraints=NO;[tier3Block addSubview:v];}
+            for(NSView *v in @[autoTier3,autoTier3Caption,hotPrompts]){v.translatesAutoresizingMaskIntoConstraints=NO;[tier3Block addSubview:v];}
             [NSLayoutConstraint activateConstraints:@[
                 [autoTier3.topAnchor constraintEqualToAnchor:tier3Block.topAnchor],
                 [autoTier3.leadingAnchor constraintEqualToAnchor:tier3Block.leadingAnchor],
@@ -463,7 +467,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 [autoTier3Caption.topAnchor constraintEqualToAnchor:autoTier3.bottomAnchor constant:4],
                 [autoTier3Caption.leadingAnchor constraintEqualToAnchor:tier3Block.leadingAnchor constant:20],
                 [autoTier3Caption.trailingAnchor constraintEqualToAnchor:tier3Block.trailingAnchor],
-                [autoTier3Caption.bottomAnchor constraintEqualToAnchor:tier3Block.bottomAnchor],
+                [hotPrompts.topAnchor constraintEqualToAnchor:autoTier3Caption.bottomAnchor constant:10],
+                [hotPrompts.leadingAnchor constraintEqualToAnchor:tier3Block.leadingAnchor],
+                [hotPrompts.trailingAnchor constraintEqualToAnchor:tier3Block.trailingAnchor],
+                [hotPrompts.bottomAnchor constraintEqualToAnchor:tier3Block.bottomAnchor],
             ]];
             [views addObject:tier3Block];
 
@@ -1289,7 +1296,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     else {self.feedback.stringValue=@"";if(self.completion)self.completion();if(port)dispatch_async(dispatch_get_main_queue(),^{[self render];});}
 }
 - (void)saveToggle:(NSButton *)sender {
-    BOOL defaultOn=[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoTier3AOTOnIdleAC"] containsObject:sender.identifier];
+    BOOL defaultOn=[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled"] containsObject:sender.identifier];
     BOOL prior=self.machine.editableConfiguration[sender.identifier]?[self.machine.editableConfiguration[sender.identifier] boolValue]:defaultOn;
     BOOL val=(sender.state==NSControlStateValueOn);
     NSMutableDictionary *settings=[NSMutableDictionary dictionaryWithObject:@(val) forKey:sender.identifier];
@@ -1439,7 +1446,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL retina=!isXP&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
     NSUInteger defaultCores=MIN((NSUInteger)(isXP?6:4),NSProcessInfo.processInfo.processorCount);
     NSNumber *defaultMemory=isXP?@3072:@4096;
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory,@"AutoTier3AOTOnIdleAC":@YES}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
+    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory,@"AutoTier3AOTOnIdleAC":@YES,@"Tier3HotProcessPromptsEnabled":@YES}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1)[VIMSession displayScalingPreferencesChangedForMachine:self.machine];
         if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];

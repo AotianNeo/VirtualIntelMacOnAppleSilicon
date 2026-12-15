@@ -2,6 +2,63 @@
 @class VIMMachine;
 @class VIMVMwareToolsController;
 NS_ASSUME_NONNULL_BEGIN
+
+/// Pure, side-effect-free helper for the HVDBT live control channel (`LC_HVDBT_LIVE_CTL`)
+/// and per-process AOT / `hot_pages` attribution.
+@interface VIMLiveHVDBTControl : NSObject
+
+/// Atomically writes `hvdbt-ctl` (`.tmp.<pid>` + `fsync` + `rename`).
++ (BOOL)writeControlFileAtPath:(NSString *)path
+                           seq:(uint64_t)seq
+                       maxTier:(NSInteger)maxTier
+                         scope:(NSString *)scope
+                      t3Enable:(BOOL)t3Enable
+                prioReloadPath:(nullable NSString *)prioReloadPath
+                         error:(NSError *_Nullable *_Nullable)error;
+
+/// Reads and parses `<controlPath>.status` JSON written atomically by CEngine.
++ (nullable NSDictionary<NSString *, id> *)readStatusFileForControlPath:(NSString *)controlPath;
+
+/// Maps Priority List level strings ("high"->1, "max"->2, "tier3"->3) to HVPRIO01 tier bytes.
++ (uint8_t)hvprioTierForPriorityLevel:(nullable NSString *)level;
+
+/// Maps live per-process drag-and-drop overrides (1->4 CAP_T1, 2->5 CAP_T2, 3->3 LIVE_T3).
++ (uint8_t)hvprioTierForLiveOverrideTier:(NSInteger)tier;
+
+/// Intersects a process's own executable page hashes (`ownHashes`) and imported OS DLL hashes
+/// (`sysHashes`, counted separately to avoid System32 double-counting) against the AOT disk
+/// histogram and live `hvdbt-ctl.status` `hot_pages` array.
++ (NSDictionary<NSString *, id> *)attributeProcessStatsForOwnHashes:(NSSet<NSNumber *> *)ownHashes
+                                                          sysHashes:(NSSet<NSNumber *> *)sysHashes
+                                                         ownModules:(NSArray<NSString *> *)ownModules
+                                                       aotHistogram:(NSDictionary<NSNumber *, NSDictionary<NSString *, NSNumber *> *> *)histogram
+                                                         liveStatus:(nullable NSDictionary<NSString *, id> *)liveStatus;
+
+@end
+
+/// Pure, stateful detector that identifies sustained high-CPU non-system Windows apps
+/// eligible for a non-activating Tier-3 LLVM suggestion bubble (never auto-promotes).
+@interface VIMHotProcessDetector : NSObject
+
+@property(nonatomic) double cpuThresholdPercent;          // default 35.0
+@property(nonatomic) NSUInteger requiredConsecutiveSamples; // default 3 (~6s at 2s poll)
+@property(nonatomic) NSTimeInterval globalCooldownSeconds;  // default 60.0
+
++ (NSSet<NSString *> *)systemNoiseDenylist;
++ (BOOL)isSystemNoiseProcessName:(NSString *)exeName;
+
+- (nullable NSDictionary<NSString *, id> *)evaluateProcesses:(NSArray<NSDictionary<NSString *, id> *> *)processes
+                                                 atTimestamp:(NSTimeInterval)now
+                                                boostedExes:(NSSet<NSString *> *)boostedLower
+                                                ignoredExes:(NSSet<NSString *> *)ignoredLower
+                                             promptsEnabled:(BOOL)promptsEnabled
+                                              llvmAvailable:(BOOL)llvmAvailable
+                                              bubbleVisible:(BOOL)bubbleVisible;
+
+- (void)reset;
+
+@end
+
 @interface VIMSession : NSWindowController <NSMenuItemValidation>
 @property(nonatomic, readonly) BOOL retinaEnabled;
 @property(nonatomic, readonly) NSString *displayMode;
@@ -47,6 +104,23 @@ NS_ASSUME_NONNULL_BEGIN
                              payload:(NSData *)payload
                              timeout:(NSTimeInterval)timeout
                           completion:(void (^)(NSDictionary *result))completion;
++ (void)debugSetLiveTierForMachineQuery:(NSString *)query
+                                   tier:(NSInteger)tier
+                                  scope:(nullable NSString *)scope
+                             completion:(void (^)(NSDictionary *result))completion;
++ (void)debugPromoteProcessTier3ForMachineQuery:(NSString *)query
+                                        process:(NSString *)processName
+                                         always:(BOOL)always
+                                     completion:(void (^)(NSDictionary *result))completion;
++ (void)debugSetProcessTierForMachineQuery:(NSString *)query
+                                   process:(NSString *)processName
+                                      tier:(NSInteger)tier
+                                completion:(void (^)(NSDictionary *result))completion;
++ (void)debugTriggerTier3PromptForMachineQuery:(NSString *)query
+                                       process:(NSString *)processName
+                                    cpuPercent:(double)cpuPercent
+                                    completion:(void (^)(NSDictionary *result))completion;
+- (NSRect)performanceMonitorToolbarAnchorRectInScreen;
 + (BOOL)machineSupportsUEFIFirmwareBoot:(VIMMachine *)machine;
 + (BOOL)machineSupportsSeaBIOSBootMenu:(VIMMachine *)machine;
 + (BOOL)machineSupportsFirmwareBootMenu:(VIMMachine *)machine;

@@ -1062,7 +1062,7 @@ static bool prio_set_grow(PrioHashSet *s) {
 
 static bool prio_set_insert(PrioHashSet *s, uint64_t hash, uint8_t tier) {
     if (tier < 1) return false;
-    if (tier > 2) tier = 2;
+    if (tier > 5) tier = 5;
     if (s->count >= VIM_PRIO_MAX_TOTAL_PAGES) return false;
     if ((s->count + 1) * 10 >= s->cap * 6) {
         if (!prio_set_grow(s)) return false;
@@ -2246,7 +2246,7 @@ static ssize_t pdisc_upsert(PartDiscoveredMap *m,
                             bool is_dll,
                             int path_pref) {
     if (tier < 1U) return -1;
-    if (tier > 2U) tier = 2U;
+    if (tier > 5U) tier = 5U;
     ssize_t existing = pdisc_find(m, rec_id);
     if (existing >= 0) {
         DiscoveredPE *e = &m->items[existing];
@@ -2950,25 +2950,30 @@ static bool scan_partition_priority_closure(DiskReader *disk,
                 }
             }
 
-            // (b) Architecture-matched Windows system directory on the same NTFS partition
-            if (!found_local) {
-                resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
-                                        system32_dir_id, syswow64_dir_id,
-                                        imp_name, seed_is_pe64, seed_tier, &disc);
-            }
+            // (b) Architecture-matched Windows system directory on the same NTFS partition.
+            // Never propagate per-process Tier-1/Tier-2 cap overrides (tier 4/5) to shared System32/SysWOW64 DLLs,
+            // and keep shared OS DLLs capped at tier 2 when an app is promoted to live Tier-3 (tier 3).
+            if (seed_tier <= 3U) {
+                uint8_t sys_tier = (seed_tier > 2U) ? 2U : seed_tier;
+                if (!found_local) {
+                    resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
+                                            system32_dir_id, syswow64_dir_id,
+                                            imp_name, seed_is_pe64, sys_tier, &disc);
+                }
 
-            // Windows API-Set virtual DLL resolution
-            if (starts_with_ci(imp_name, "api-ms-win-crt-")) {
-                resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
-                                        system32_dir_id, syswow64_dir_id,
-                                        "ucrtbase.dll", seed_is_pe64, seed_tier, &disc);
-            } else if (starts_with_ci(imp_name, "api-ms-win-core-")) {
-                resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
-                                        system32_dir_id, syswow64_dir_id,
-                                        "kernelbase.dll", seed_is_pe64, seed_tier, &disc);
-                resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
-                                        system32_dir_id, syswow64_dir_id,
-                                        "ntdll.dll", seed_is_pe64, seed_tier, &disc);
+                // Windows API-Set virtual DLL resolution
+                if (starts_with_ci(imp_name, "api-ms-win-crt-")) {
+                    resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
+                                            system32_dir_id, syswow64_dir_id,
+                                            "ucrtbase.dll", seed_is_pe64, sys_tier, &disc);
+                } else if (starts_with_ci(imp_name, "api-ms-win-core-")) {
+                    resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
+                                            system32_dir_id, syswow64_dir_id,
+                                            "kernelbase.dll", seed_is_pe64, sys_tier, &disc);
+                    resolve_and_add_sys_dll(disk, out_pctx, &dirs, &dll_map, all_dlls, &arena,
+                                            system32_dir_id, syswow64_dir_id,
+                                            "ntdll.dll", seed_is_pe64, sys_tier, &disc);
+                }
             }
         }
 
@@ -3054,7 +3059,7 @@ static bool parse_priority_targets(const char *const *exeNames,
         if (!raw || !raw[0]) continue;
         uint8_t tier = tiers ? tiers[i] : 2U;
         if (tier == 0) continue;
-        if (tier > 2U) tier = 2U;
+        if (tier > 5U) tier = 5U;
 
         size_t rlen = strlen(raw);
         char *norm = (char *)malloc(rlen + 1U);
@@ -3591,4 +3596,203 @@ int VIMGuestDiskExtractPriorityPEFiles(const char *diskPath,
         memcpy(outList->error, saved_err, sizeof(saved_err));
     }
     return rc;
+}
+
+static int cmp_u64_asc(const void *a, const void *b) {
+    uint64_t ua = *(const uint64_t *)a;
+    uint64_t ub = *(const uint64_t *)b;
+    if (ua < ub) return -1;
+    if (ua > ub) return 1;
+    return 0;
+}
+
+static bool prio_set_contains(const PrioHashSet *s, uint64_t hash) {
+    if (!s || !s->slots || s->cap == 0) return false;
+    size_t mask = s->cap - 1U;
+    size_t idx = (size_t)hash & mask;
+    while (s->slots[idx].tier != 0) {
+        if (s->slots[idx].hash == hash) return true;
+        idx = (idx + 1U) & mask;
+    }
+    return false;
+}
+
+static bool export_sorted_hashes(const PrioHashSet *src,
+                                 const PrioHashSet *exclude,
+                                 uint64_t **out_hashes,
+                                 size_t *out_count) {
+    if (out_hashes) *out_hashes = NULL;
+    if (out_count) *out_count = 0;
+    if (!out_hashes && !out_count) return true;
+
+    size_t n = 0;
+    for (size_t i = 0; i < src->cap; i++) {
+        if (src->slots[i].tier == 0) continue;
+        if (exclude && prio_set_contains(exclude, src->slots[i].hash)) continue;
+        n++;
+    }
+    if (out_count) *out_count = n;
+    if (!out_hashes || n == 0) return true;
+
+    uint64_t *arr = (uint64_t *)malloc(n * sizeof(uint64_t));
+    if (!arr) {
+        if (out_count) *out_count = 0;
+        return false;
+    }
+    size_t w = 0;
+    for (size_t i = 0; i < src->cap; i++) {
+        if (src->slots[i].tier == 0) continue;
+        if (exclude && prio_set_contains(exclude, src->slots[i].hash)) continue;
+        arr[w++] = src->slots[i].hash;
+    }
+    if (w > 1U) qsort(arr, w, sizeof(uint64_t), cmp_u64_asc);
+    *out_hashes = arr;
+    if (out_count) *out_count = w;
+    return true;
+}
+
+void VIMGuestFreeProcessPageHashes(uint64_t *ownHashes,
+                                   uint64_t *sysHashes,
+                                   char **ownModules,
+                                   size_t ownModuleCount) {
+    free(ownHashes);
+    free(sysHashes);
+    if (ownModules) {
+        for (size_t i = 0; i < ownModuleCount; i++) {
+            free(ownModules[i]);
+        }
+        free(ownModules);
+    }
+}
+
+int VIMGuestDiskExtractProcessPageHashes(const char *diskPath,
+                                         const char *exeName,
+                                         uint64_t **outOwnHashes,
+                                         size_t *outOwnCount,
+                                         uint64_t **outSysHashes,
+                                         size_t *outSysCount,
+                                         char ***outOwnModules,
+                                         size_t *outOwnModuleCount) {
+    if (outOwnHashes) *outOwnHashes = NULL;
+    if (outOwnCount) *outOwnCount = 0;
+    if (outSysHashes) *outSysHashes = NULL;
+    if (outSysCount) *outSysCount = 0;
+    if (outOwnModules) *outOwnModules = NULL;
+    if (outOwnModuleCount) *outOwnModuleCount = 0;
+
+    if (!diskPath || !diskPath[0] || !exeName || !exeName[0]) return -1;
+
+    const char *names[1] = { exeName };
+    const uint8_t tiers[1] = { VIM_HVPRIO_TIER_MAX };
+    PrioTargetSpec *targets = NULL;
+    size_t tcnt = 0;
+    if (!parse_priority_targets(names, tiers, 1U, &targets, &tcnt)) {
+        return -1;
+    }
+    if (tcnt == 0) {
+        free_priority_targets(targets, tcnt);
+        return 0;
+    }
+
+    char err[256];
+    memset(err, 0, sizeof(err));
+    DiskReader disk;
+    if (!disk_reader_open(&disk, diskPath, NULL, err, sizeof(err))) {
+        free_priority_targets(targets, tcnt);
+        return -1;
+    }
+
+    PrioHashSet own_set;
+    PrioHashSet sys_set;
+    if (!prio_set_init(&own_set, 512U)) {
+        disk_reader_close(&disk);
+        free_priority_targets(targets, tcnt);
+        return -1;
+    }
+    if (!prio_set_init(&sys_set, 512U)) {
+        prio_set_free(&own_set);
+        disk_reader_close(&disk);
+        free_priority_targets(targets, tcnt);
+        return -1;
+    }
+
+    NtfsPartitionCtx *parts = NULL;
+    size_t part_cnt = 0;
+    DiscoveredPE *pes = NULL;
+    size_t pe_cnt = 0;
+    discover_disk_priority_closure(&disk, targets, tcnt, &parts, &part_cnt, &pes, &pe_cnt);
+
+    uint8_t *scratch_256k = (uint8_t *)malloc(256U * 1024U);
+    char **mods = NULL;
+    size_t mod_cnt = 0, mod_cap = 0;
+
+    for (size_t i = 0; i < pe_cnt; i++) {
+        const DiscoveredPE *pe = &pes[i];
+        const NtfsPartitionCtx *pctx = &parts[pe->part_idx];
+        bool is_own = (pe->role == PE_ROLE_DIRECT_TARGET || pe->role == PE_ROLE_APP_COMPANION);
+        PrioHashSet *dst = is_own ? &own_set : &sys_set;
+        if (!is_own && !outSysHashes && !outSysCount) continue;
+
+        NtfsFileData fd;
+        if (ntfs_extract_file_data(&disk, pctx->part_off, pctx->cluster_bytes,
+                                   &pctx->mft_runs, pctx->mft_rec_size, pctx->bps,
+                                   pe->rec_id, &fd)) {
+            bool hashed = pe_hash_executable_pages(&disk, pctx->part_off, pctx->cluster_bytes,
+                                                   &fd, VIM_HVPRIO_TIER_MAX, dst, scratch_256k);
+            ntfs_file_data_free(&fd);
+            if (hashed && is_own && outOwnModules && pe->name && pe->name[0]) {
+                bool dup = false;
+                for (size_t m = 0; m < mod_cnt; m++) {
+                    if (strcasecmp(mods[m], pe->name) == 0) { dup = true; break; }
+                }
+                if (!dup) {
+                    if (mod_cnt == mod_cap) {
+                        size_t ncap = mod_cap ? mod_cap * 2U : 16U;
+                        char **nm = (char **)realloc(mods, ncap * sizeof(char *));
+                        if (nm) { mods = nm; mod_cap = ncap; }
+                    }
+                    if (mod_cnt < mod_cap) {
+                        char *copy = strdup(pe->name);
+                        if (copy) mods[mod_cnt++] = copy;
+                    }
+                }
+            }
+        }
+    }
+
+    free(scratch_256k);
+    for (size_t i = 0; i < pe_cnt; i++) discovered_pe_free(&pes[i]);
+    free(pes);
+    for (size_t i = 0; i < part_cnt; i++) ntfs_part_ctx_free(&parts[i]);
+    free(parts);
+    disk_reader_close(&disk);
+    free_priority_targets(targets, tcnt);
+
+    uint64_t *own_arr = NULL;
+    size_t own_n = 0;
+    uint64_t *sys_arr = NULL;
+    size_t sys_n = 0;
+    bool ok = export_sorted_hashes(&own_set, NULL, outOwnHashes ? &own_arr : NULL, &own_n)
+           && export_sorted_hashes(&sys_set, &own_set, outSysHashes ? &sys_arr : NULL, &sys_n);
+
+    prio_set_free(&own_set);
+    prio_set_free(&sys_set);
+
+    if (!ok) {
+        VIMGuestFreeProcessPageHashes(own_arr, sys_arr, mods, mod_cnt);
+        return -1;
+    }
+
+    if (outOwnHashes) *outOwnHashes = own_arr;
+    if (outOwnCount) *outOwnCount = own_n;
+    if (outSysHashes) *outSysHashes = sys_arr;
+    if (outSysCount) *outSysCount = sys_n;
+    if (outOwnModules) {
+        *outOwnModules = mods;
+        if (outOwnModuleCount) *outOwnModuleCount = mod_cnt;
+    } else {
+        if (outOwnModuleCount) *outOwnModuleCount = mod_cnt;
+        VIMGuestFreeProcessPageHashes(NULL, NULL, mods, mod_cnt);
+    }
+    return 0;
 }

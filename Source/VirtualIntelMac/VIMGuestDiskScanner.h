@@ -88,6 +88,33 @@ int VIMGuestDiskExtractPriorityPEFiles(const char *diskPath,
 
 void VIMGuestFreeExtractedPEList(VIMGuestExtractedPEList *list);
 
+#define VIM_HVPRIO_TIER_HIGH   1U  /* Tier-2 fast promotion */
+#define VIM_HVPRIO_TIER_MAX    2U  /* Tier-2 + AOT Pin */
+#define VIM_HVPRIO_TIER_LIVE3  3U  /* Live Tier-3 LLVM + AOT Pin */
+#define VIM_HVPRIO_TIER_CAP_T1 4U  /* Force own process pages to Tier-1 Base JIT (no System32 propagation) */
+#define VIM_HVPRIO_TIER_CAP_T2 5U  /* Cap own process pages at Tier-2 Hot Loops (no System32 propagation) */
+
+/// Strictly read-only (O_RDONLY) per-process executable 4KB page XXH64 hash extractor.
+/// Splits hashes cleanly into:
+///   - outOwnHashes: sorted unique executable page hashes of exeName + non-system companion DLLs
+///   - outSysHashes: sorted unique executable page hashes of imported System32/SysWOW64 DLLs (disjoint from own)
+///   - outOwnModules: deduplicated basenames of matched own modules (e.g. "7zFM.exe", "7z.dll")
+/// Any output pointer may be NULL when not needed.
+/// Returns 0 on success (including when 0 modules matched), -1 on invalid args or open/format/IO error.
+int VIMGuestDiskExtractProcessPageHashes(const char *diskPath,
+                                         const char *exeName,
+                                         uint64_t **outOwnHashes,
+                                         size_t *outOwnCount,
+                                         uint64_t **outSysHashes,
+                                         size_t *outSysCount,
+                                         char ***outOwnModules,
+                                         size_t *outOwnModuleCount);
+
+void VIMGuestFreeProcessPageHashes(uint64_t *ownHashes,
+                                   uint64_t *sysHashes,
+                                   char **ownModules,
+                                   size_t ownModuleCount);
+
 #ifdef __cplusplus
 }
 #endif

@@ -12,6 +12,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL passthroughOpenGLEnabled;
 /// Automatically run offline Tier-3 LLVM AOT optimization when shut down, idle, and on AC power (defaults to YES).
 @property(nonatomic, readonly) BOOL autoTier3AOTOnIdleAC;
+/// Suggest live Tier-3 LLVM boost from the Performance Monitor toolbar icon for sustained high-CPU apps (defaults to YES).
+@property(nonatomic, readonly) BOOL tier3HotProcessPromptsEnabled;
 /// Explicit CLI-only legacy research session; never enables graphics setup.
 @property(nonatomic, readonly) BOOL openGLResearchGuest;
 @property(nonatomic, readonly) NSDictionary *editableConfiguration;
