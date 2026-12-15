@@ -22,7 +22,7 @@ extern "C" {
 
 #define AOT_MAGIC_STR "HVDBTAOT"
 #define AOT_FORMAT_VERSION 2U
-#define AOT_EMITTER_EPOCH 19U
+#define AOT_EMITTER_EPOCH 20U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU
@@ -85,6 +85,7 @@ typedef struct {
 #define AOT_FLAG_T2_NO_IC        (1U << 12)  // LC_HVDBT_T2_NO_IC=1
 #define AOT_FLAG_T2_MULTIPAGE    (1U << 13)  // Multi-page Tier-2 record (combined multi-page content/layout hash)
 #define AOT_FLAG_T2_PRIO_MAX     (1U << 14)  // Max-Aggression Tier-2 block compiled for a priority page (tier=2)
+#define AOT_FLAG_FP_TRAP         (1U << 15)  // TR_WALK_FP_TRAP ((CR0 & 0xC) != 0: TS=1 or EM=1 trapping view)
 
 // Record persistence priority (higher persisted first; TIER3 > PINNED > TIER2 > TIER1).
 typedef enum {

@@ -2594,7 +2594,7 @@ void ext_emit_pmovmskb_exact(int rd, int src_vec, bool is256, int hi_vreg) {
 }
 
 bool ext_try_emit_pmovmskb_tzcnt(const Insn *prev, const Insn *in0, const Insn *in1, bool in0_is_target, int live1) {
-    if (!tr_opt_pmovmskb_shrn || tr_precise_flags || live1 != 0)
+    if (!tr_opt_pmovmskb_shrn || tr_precise_flags || tr_is_fp_trap() || live1 != 0)
         return false;
     int rd = -1, src = -1;
     bool is256 = false;
@@ -4334,6 +4334,31 @@ bool ext_insn_writes_256_public(const Insn *in) {
     return in->op == OP_EXT && ext_insn_writes_256(in);
 }
 
+bool ext_insn_is_pure_gpr(u16 mnem) {
+    switch ((ZydisMnemonic)mnem) {
+        case ZYDIS_MNEMONIC_XGETBV:
+        case ZYDIS_MNEMONIC_XSETBV:
+        case ZYDIS_MNEMONIC_ANDN:
+        case ZYDIS_MNEMONIC_BEXTR:
+        case ZYDIS_MNEMONIC_BLSI:
+        case ZYDIS_MNEMONIC_BLSMSK:
+        case ZYDIS_MNEMONIC_BLSR:
+        case ZYDIS_MNEMONIC_BZHI:
+        case ZYDIS_MNEMONIC_MULX:
+        case ZYDIS_MNEMONIC_RORX:
+        case ZYDIS_MNEMONIC_SARX:
+        case ZYDIS_MNEMONIC_SHLX:
+        case ZYDIS_MNEMONIC_SHRX:
+        case ZYDIS_MNEMONIC_PDEP:
+        case ZYDIS_MNEMONIC_PEXT:
+        case ZYDIS_MNEMONIC_ADCX:
+        case ZYDIS_MNEMONIC_ADOX:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void emit_ext(const Insn *in, int live) {
     const ExtDecoded *ex = &in->ext;
     ZydisMnemonic mnem = (ZydisMnemonic)ex->mnem;
@@ -4344,6 +4369,10 @@ void emit_ext(const Insn *in, int live) {
     }
     if (!tr_avx_cap && ext_insn_requires_avx(in)) {
         svc(SVC_UD);
+        return;
+    }
+    if (tr_is_fp_trap() && !ext_insn_is_pure_gpr(ex->mnem)) {
+        svc(ext_insn_requires_avx(in) ? SVC_AVX_TRAP : SVC_SIMD_TRAP);
         return;
     }
     if (!tr_avx_active && ext_insn_writes_256(in)) {
@@ -7182,6 +7211,8 @@ static bool ymm_reg_is_pinned(int xreg) {
 }
 
 bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_target, int *out_consumed) {
+    if (tr_is_fp_trap())
+        return false;
     if (!tr_has_isa_i8mm && !tr_has_isa_dp)
         return false;
     if (idx + 1 >= count)
@@ -7491,7 +7522,7 @@ static void ext_emit_sxt_sdot_lane(int dst, int n, int s_masked_t0, bool accum) 
 bool ext_try_emit_sxt_madd_dot(const Insn *list, int idx, int count, const bool *is_target,
                                int *out_consumed, int *out_dead_until) {
     *out_dead_until = -1;
-    if (!tr_has_isa_dp || !tr_opt_sdot_gemm)
+    if (tr_is_fp_trap() || !tr_has_isa_dp || !tr_opt_sdot_gemm)
         return false;
     const Insn *in0 = &list[idx];
     if (in0->op != OP_EXT || in0->memop)

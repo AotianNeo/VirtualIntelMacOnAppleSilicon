@@ -26,11 +26,8 @@ static void patch_b(u32 *at, const u32 *target) {
 }
 
 // Monitor mxcsr_apply, for the value Geekbench actually writes: exceptions masked,
-// no reserved bits, CR0.TS clear. Anything else is still the SVC.
+// no reserved bits. Dual-view FP_TRAP guarantees CR0.TS=0 && CR0.EM=0 here (0 runtime CR0 checks).
 void emit_ldmxcsr_s0(void) {
-    ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
-    u32 *to_slow_ts = tr_cc;
-    tbz(1, S1, 3, 0);
     lsr_imm(0, S1, S0, 16);
     u32 *to_slow_hi = tr_cc;
     cbz(1, 0, S1, 0);
@@ -94,29 +91,16 @@ void emit_ldmxcsr_s0(void) {
 
     u32 *slow = tr_cc;
     svc(SVC_LDMXCSR);
-    patch_tb(to_slow_ts, slow);
     patch_cb(to_slow_hi, slow);
     patch_cb(to_slow_mask, slow);
     patch_b(skip_svc, tr_cc);
 }
 
 void emit_stmxcsr_ctrl_only_s0(void) {
-    ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
-    u32 *to_slow = tr_cc;
-    tbz(1, S1, 3, 0);
     ldst(1, 4, S0, (Addr){.base = CTX, .imm = offsetof(EngineCtx, mxcsr)});
-    u32 *skip_svc = tr_cc;
-    b_rel(0);
-    u32 *slow = tr_cc;
-    svc(SVC_STMXCSR);
-    patch_tb(to_slow, slow);
-    patch_b(skip_svc, tr_cc);
 }
 
 void emit_stmxcsr_s0(void) {
-    ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
-    u32 *to_slow = tr_cc;
-    tbz(1, S1, 3, 0);
     E(0xD53B4420u | S0); // mrs x, fpsr
     ldst(1, 4, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, mxcsr)});
     logic_imm(1, 0, S2, S0, 1);
@@ -125,12 +109,6 @@ void emit_stmxcsr_s0(void) {
     ubfx(0, S3, S0, 1, 4);
     logic_sh(0, 1, 0, S2, S2, S3, 0, 2);
     logic_reg(0, 1, 0, S0, S1, S2);
-    u32 *skip_svc = tr_cc;
-    b_rel(0);
-    u32 *slow = tr_cc;
-    svc(SVC_STMXCSR);
-    patch_tb(to_slow, slow);
-    patch_b(skip_svc, tr_cc);
 }
 
 // kind: 2 s, 3 d, 4 q
@@ -1580,6 +1558,11 @@ static void emit_mmx(const Insn *in, int live) {
 }
 
 void emit_sse(const Insn *in, int live) {
+    if (tr_is_fp_trap()) {
+        sse_mmx_seq_break();
+        svc(SVC_SIMD_TRAP);
+        return;
+    }
     bool intop = in->op == OP_SSE && in->sub == 0 &&
                  ((in->opc >= 0x60 && in->opc <= 0x76) || (in->opc >= 0xD1 && in->opc <= 0xFE && in->opc != 0xE6));
     bool is_mmx = in->op == OP_SSE && in->sub == 0 && in->pfx == 0 &&
@@ -2327,6 +2310,8 @@ static bool sse_xmm_dead_after(const Insn *list, int after_idx, int count, const
 }
 
 bool sse_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_target, int *out_consumed) {
+    if (tr_is_fp_trap())
+        return false;
     if (!tr_has_isa_i8mm && !tr_has_isa_dp)
         return false;
     if (idx + 1 >= count || (is_target && is_target[idx + 1]))

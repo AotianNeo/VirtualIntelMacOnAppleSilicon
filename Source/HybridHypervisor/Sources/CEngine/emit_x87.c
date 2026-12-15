@@ -1935,6 +1935,17 @@ static bool try_fast_reg(const Insn *in) {
 
 void emit_x87(const Insn *in) {
     sse_mmx_cache_reset();
+    if (!in->rm_reg && mem_kind(in->sub, (in->opc >> 3) & 7) == NONE) {
+        emit_stop(in->rip, "x87: reserved memory form");
+        return;
+    }
+    if (tr_is_fp_trap()) {
+        if (in->sub == 8)
+            call_monitor(in);
+        else
+            svc(SVC_NM);
+        return;
+    }
     if (in->rm_reg) {
         if (try_fast_reg(in))
             return;
@@ -1944,10 +1955,6 @@ void emit_x87(const Insn *in) {
         return;
     }
     int reg = (in->opc >> 3) & 7, kind = mem_kind(in->sub, reg);
-    if (kind == NONE) {
-        emit_stop(in->rip, "x87: reserved memory form");
-        return;
-    }
     // Resident 32-bit fast paths skip upfront V_MEM/addr_reg so addr_prepare([ebp/esp+disp], SXTW, tr_ad_page) applies directly;
     // slow tails still emit V_MEM first for exact #NM > #PF ordering.
     if (tr_x87_resident) {
@@ -3422,7 +3429,7 @@ int emit_x87_try_fold_ex(const Insn *list, int idx, int count, const bool *is_ta
                          int max_lookahead, X87FoldColdBail *cold_bail) {
     if (cold_bail)
         memset(cold_bail, 0, sizeof(*cold_bail));
-    if (!tr_x87_resident || tr_single_step || idx >= count || list[idx].op != OP_X87)
+    if (!tr_x87_resident || tr_single_step || tr_is_fp_trap() || idx >= count || list[idx].op != OP_X87)
         return 0;
     {
         static int inited = 0;

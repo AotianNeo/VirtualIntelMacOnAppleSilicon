@@ -1085,6 +1085,7 @@ static bool is_ram(u64 gpa) { return gpa < cfg.ram_size && (cfg.priv[OFF_PAGEINF
 // those entries identical, and a change to them invalidates through the page-table write path. Everything else belongs to one view.
 #define KEY_DOMAIN 0x40000000
 #define KEY_USER_FRAME (KEY_DOMAIN | 0x20000000)
+#define KEY_FP_TRAP (1 << 26)
 static int view_high;
 // A rip under a page directory that several address spaces share maps the same bytes in all of them, so one translation serves them all. The last page stays out,
 // as a block starting there could run into the next directory.
@@ -1094,6 +1095,10 @@ void tr_set_walk_mode(uint32_t flags) {
 
 bool tr_walk_is_legacy32(void) {
     return (walk_paging_flags & TR_WALK_LEGACY32) != 0;
+}
+
+bool tr_is_fp_trap(void) {
+    return (walk_paging_flags & TR_WALK_FP_TRAP) != 0;
 }
 
 static int shared_user_key(u64 cr3, int cpl, u64 rip) {
@@ -1127,10 +1132,12 @@ static int shared_user_key(u64 cr3, int cpl, u64 rip) {
         if (cpl == 0)
             directory |= SHARED_COMPAT_KERNEL;
     }
+    int fp_bit = (walk_paging_flags & TR_WALK_FP_TRAP) ? KEY_FP_TRAP : 0;
     u32 shared_cnt = __atomic_load_n(&ctx_ptr->shared_dir_count, __ATOMIC_ACQUIRE);
     for (u32 i = 0; i < shared_cnt; i++)
         if (ctx_ptr->shared_dirs[i] == directory)
-            return compat ? (int)(0xC0000000u | i) : KEY_DOMAIN | (int)((directory >> 12) & 0x3FFFFFFF);
+            return (compat ? (int)(0xC0000000u | (i & 0x03FFFFFFu))
+                           : (KEY_DOMAIN | (int)((directory >> 12) & 0x03FFFFFF))) | fp_bit;
     return 0;
 }
 
@@ -1237,9 +1244,10 @@ static int shared_user_frame_key(u64 cr3, int cpl, u64 rip) {
         if (!is_ram(gpa))
             return 0;
         u64 pfn = gpa >> 12;
-        if (pfn >= (1ULL << 27) || uframe_cross_is_set(pfn))
+        if (pfn >= (1ULL << 26) || uframe_cross_is_set(pfn))
             return 0;
-        return KEY_USER_FRAME | (1 << 28) | (kern32 ? (1 << 27) : 0) | (int)pfn;
+        int fp_bit = (walk_paging_flags & TR_WALK_FP_TRAP) ? KEY_FP_TRAP : 0;
+        return KEY_USER_FRAME | (1 << 28) | (kern32 ? (1 << 27) : 0) | fp_bit | (int)pfn;
     }
     if (cpl != 3)
         return 0;
@@ -1283,9 +1291,10 @@ static int shared_user_frame_key(u64 cr3, int cpl, u64 rip) {
     if (!is_ram(gpa))
         return 0;
     u64 pfn = gpa >> 12;
-    if (pfn >= (1ULL << 29) || uframe_cross_is_set(pfn))
+    if (pfn >= (1ULL << 26) || uframe_cross_is_set(pfn))
         return 0;
-    return KEY_USER_FRAME | (int)pfn;
+    int fp_bit = (walk_paging_flags & TR_WALK_FP_TRAP) ? KEY_FP_TRAP : 0;
+    return KEY_USER_FRAME | fp_bit | (int)pfn;
 }
 
 static int block_key(int view, u64 cr3, int cpl, u64 rip) {
@@ -1297,7 +1306,8 @@ static int block_key(int view, u64 cr3, int cpl, u64 rip) {
         u64 table = cr3 & 0x000FFFFFFFFFF000ULL;
         if (is_ram(table)) {
             u64 e = *(u64 *)(ram_at(table) + ((rip >> 39) & 0x1ff) * 8);
-            return KEY_DOMAIN | (int)((e >> 12) & 0x3FFFFFFF);
+            int fp_bit = (walk_paging_flags & TR_WALK_FP_TRAP) ? KEY_FP_TRAP : 0;
+            return KEY_DOMAIN | fp_bit | (int)(((e & 0x000FFFFFFFFFF000ULL) >> 12) & 0x03FFFFFF);
         }
     }
     int shared = shared_user_key(cr3, cpl, rip);
@@ -1671,7 +1681,7 @@ int tr_fetch(u64 va, u8 *out, int n) {
         u64 gpa;
         if (fetch_cache_valid && cur_pg == fetch_cache_va_page &&
             walk_cr3 == fetch_cache_cr3 && walk_cpl == fetch_cache_cpl &&
-            walk_paging_flags == fetch_cache_paging_flags) {
+            (walk_paging_flags & ~TR_WALK_FP_TRAP) == (fetch_cache_paging_flags & ~TR_WALK_FP_TRAP)) {
             gpa = fetch_cache_gpa_page | (cur & 0xfffULL);
         } else {
             if (!fetch_walk(cur, &gpa)) {
@@ -1708,7 +1718,7 @@ const u8 *tr_fetch_fast(u64 va, int *avail) {
     u64 cur_pg = va & ~0xfffULL;
     if (__builtin_expect(!(fetch_cache_valid && cur_pg == fetch_cache_va_page &&
                            walk_cr3 == fetch_cache_cr3 && walk_cpl == fetch_cache_cpl &&
-                           walk_paging_flags == fetch_cache_paging_flags), 0)) {
+                           (walk_paging_flags & ~TR_WALK_FP_TRAP) == (fetch_cache_paging_flags & ~TR_WALK_FP_TRAP)), 0)) {
         u64 gpa;
         if (!fetch_walk(va, &gpa))
             return NULL;
@@ -3212,6 +3222,12 @@ static int stmxcsr_ctrl_only_until(const Insn *list, int idx, int count, const b
 bool tr_t2_op_hard_forbidden(const Insn *in) {
     if (in->lock || is_monitor_or_stop_op(in->op))
         return true;
+    if (tr_is_fp_trap()) {
+        if (in->op == OP_X87 || in->op == OP_SSE || in->op == OP_LDMXCSR || in->op == OP_STMXCSR)
+            return true;
+        if (in->op == OP_EXT && !ext_insn_is_pure_gpr(in->ext.mnem))
+            return true;
+    }
     switch (in->op) {
         case OP_BAD: case OP_UD:
         case OP_POPF: case OP_PUSHF: case OP_LAHF: case OP_SAHF:
@@ -3833,6 +3849,7 @@ static u16 aot_build_flags(void) {
     if (walk_paging_flags & TR_WALK_LEGACY32) f |= AOT_FLAG_LEGACY32;
     if (tr_no_x87_res || tr_no_x87_fold) f |= AOT_FLAG_NO_X87_OPT;
     if (__atomic_load_n(&tr_has_isa_cssc, __ATOMIC_RELAXED)) f |= AOT_FLAG_HOST_CSSC;
+    if (walk_paging_flags & TR_WALK_FP_TRAP) f |= AOT_FLAG_FP_TRAP;
     return f;
 }
 
@@ -4004,17 +4021,28 @@ AotKey tr_build_t3_key(u64 page_hash, u64 head_rip, u8 cpl, bool compat, bool le
     return k;
 }
 
-bool tr_aot_record_t3_live(const AotBlockView *view, bool also_as_t1) {
+bool tr_aot_record_t3_live(const AotBlockView *view, bool also_as_t1, bool guest_fp) {
     if (!tr_aot_active || !aot_cache || !view)
         return false;
     AotBlockView v = *view;
     v.key.abi_hash = aot_abi_hash;
+    v.key.flags &= (u16)~(AOT_FLAG_T2_MULTIPAGE | AOT_FLAG_T2_PRIO_MAX | AOT_FLAG_FP_TRAP);
     v.priority = AOT_PRIO_TIER3;
     bool ok = aot_record(aot_cache, &v);
     if (ok && also_as_t1) {
         AotBlockView t1v = v;
         t1v.key.mode_bits &= ~AOT_MODE_IS_T2;
         (void)aot_record(aot_cache, &t1v);
+    }
+    if (ok && !guest_fp) {
+        AotBlockView v_ts = v;
+        v_ts.key.flags |= AOT_FLAG_FP_TRAP;
+        (void)aot_record(aot_cache, &v_ts);
+        if (also_as_t1) {
+            AotBlockView t1v_ts = v_ts;
+            t1v_ts.key.mode_bits &= ~AOT_MODE_IS_T2;
+            (void)aot_record(aot_cache, &t1v_ts);
+        }
     }
     if (ok) {
         // Persist immediately on the low-priority t3_worker thread so live Tier-3 hits at 0 ms on restart!
@@ -4562,7 +4590,7 @@ static bool emit_peep_stack_and_mem_pair(const Insn *in, const Insn *nx) {
 
 static bool tr_try_emit_pmovmskb_jcc_t1(const Insn *list, int i, int count, const bool *is_target,
                                         const u8 *live_after, u32 **insn_arm) {
-    if (!tr_opt_pmovmskb_shrn || tr_precise_flags || tr_sha1_rev_mask || i + 2 >= count)
+    if (!tr_opt_pmovmskb_shrn || tr_precise_flags || tr_is_fp_trap() || tr_sha1_rev_mask || i + 2 >= count)
         return false;
     const Insn *in0 = &list[i], *in1 = &list[i + 1], *in2 = &list[i + 2];
     if (is_target[i + 1] || is_target[i + 2] || in0->next != in1->rip || in1->next != in2->rip)
@@ -5312,7 +5340,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
     bool peel_ymm_wrote256 = false;
     int loop_L = -1, loop_R = -1;
     bool peel_self_loop = false;
-    if (tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active &&
+    if (tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active && !tr_is_fp_trap() &&
         find_unique_ymm_loop(list, count, tgt_idx, fall_idx, &loop_L, &loop_R) &&
         (!pcm_cap || (u32)(count + (loop_R - loop_L + 1) + 8) <= pcm_cap)) {
         peel_ymm_cnt = detect_peel_ymm_loop(list, loop_L, loop_R, is_target, peel_ymm_regs, &peel_ymm_wrote256);
@@ -5350,7 +5378,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
         tr_peel_loop_rip = (ph_kind == 1) ? list[loop_L].rip : 0;
         tr_peel_phase_lo = ph_lo;
 
-        if (tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active)
+        if (tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active && !tr_is_fp_trap())
             compute_ymm_hints(list, ph_lo, ph_hi, is_target, loop_L, ph_kind, tr_ymm_hints);
 
         if (ph_kind == 2) {
@@ -5750,7 +5778,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
                         tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                         break;
                     case OP_STMXCSR: {
-                        int dk = !single ? stmxcsr_ctrl_only_until(list, i, ph_hi + 1, is_target) : -1;
+                        int dk = (!single && !tr_is_fp_trap()) ? stmxcsr_ctrl_only_until(list, i, ph_hi + 1, is_target) : -1;
                         if (dk > i) {
                             Addr a = addr_prepare(in, 4);
                             emit_stmxcsr_ctrl_only_s0();
@@ -5790,7 +5818,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
                         break;
                     }
                     case OP_EXT:
-                        if (!single && tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
+                        if (!single && !tr_is_fp_trap() && tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
                             in->ext.op_type[0] == EXT_OP_VEC && in->ext.op_bytes[0] == 16) {
                             int dr = in->ext.op_reg[0];
                             int dk = ext_ymm_hi_dead_until(list, i, ph_hi + 1, is_target, dr);
@@ -7969,7 +7997,7 @@ retry_rekey:
     u32 pcm_limit = (cur_part == 0 && p0_ring_enabled)
                         ? ((alloc_slot + 1U) * P0_PCMAP_PER_SLOT)
                         : ((cur_part ? (u32)((OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)) : 0U) + (u32)PCMAP_ENTRIES);
-    if (tr_opt_ymm_cache && !single && !any_hot_smc && !tr_compat && tr_avx_cap && tr_avx_active &&
+    if (tr_opt_ymm_cache && !single && !any_hot_smc && !tr_compat && tr_avx_cap && tr_avx_active && !tr_is_fp_trap() &&
         find_unique_ymm_loop(list, count, tgt_idx, fall_idx, &loop_L, &loop_R) &&
         (*pcm_cursor_p + (u32)(count + (loop_R - loop_L + 1) + 8) <= pcm_limit)) {
         peel_ymm_cnt = detect_peel_ymm_loop(list, loop_L, loop_R, is_target, peel_ymm_regs, &peel_ymm_wrote256);
@@ -8006,7 +8034,7 @@ retry_rekey:
         tr_peel_loop_rip = (ph_kind == 1) ? list[loop_L].rip : 0;
         tr_peel_phase_lo = ph_lo;
 
-        if (tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active)
+        if (tr_opt_ymm_cache && !single && !tr_compat && tr_avx_cap && tr_avx_active && !tr_is_fp_trap())
             compute_ymm_hints(list, ph_lo, ph_hi, is_target, loop_L, ph_kind, tr_ymm_hints);
 
         if (ph_kind == 2) {
@@ -8406,7 +8434,7 @@ retry_rekey:
                         tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                         break;
                     case OP_STMXCSR: {
-                        int dk = !single ? stmxcsr_ctrl_only_until(list, i, ph_hi + 1, is_target) : -1;
+                        int dk = (!single && !tr_is_fp_trap()) ? stmxcsr_ctrl_only_until(list, i, ph_hi + 1, is_target) : -1;
                         if (dk > i) {
                             Addr a = addr_prepare(in, 4);
                             emit_stmxcsr_ctrl_only_s0();
@@ -8447,7 +8475,7 @@ retry_rekey:
                         break;
                     }
                     case OP_EXT:
-                        if (!single && tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
+                        if (!single && !tr_is_fp_trap() && tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
                             in->ext.op_type[0] == EXT_OP_VEC && in->ext.op_bytes[0] == 16) {
                             int dr = in->ext.op_reg[0];
                             int dk = ext_ymm_hi_dead_until(list, i, ph_hi + 1, is_target, dr);
@@ -9296,8 +9324,23 @@ static void emit_monitor_op(const Insn *in) {
             break;
         case OP_FXSAVE:
         case OP_FXRSTOR: {
-            // Probe both ends, so the monitor's access cannot fault for the guest's reasons. TS comes before any fault, hence the NEON word first.
-            E(0x4F00E400u | V_MEM);
+            if (tr_is_fp_trap()) {
+                if (!in->sub) {
+                    svc(SVC_NM);
+                    break;
+                }
+                ldst(1, 8, S0, (Addr){.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)});
+                tbz(1, S0, 18, 2);
+                svc(SVC_UD);
+                ldst(1, 8, S0, (Addr){.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr0)});
+                tbz(0, S0, 3, 2);
+                svc(SVC_NM);
+            } else if (in->sub) {
+                ldst(1, 8, S0, (Addr){.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)});
+                tbz(1, S0, 18, 2);
+                svc(SVC_UD);
+            }
+            // Probe both ends, so the monitor's access cannot fault for the guest's reasons.
             int r = addr_reg(in);
             if (r != S0)
                 mov_reg(1, S0, r);

@@ -62,6 +62,7 @@ _Static_assert(sizeof(DiskRecHdr) == 64, "DiskRecHdr mismatch");
 #define T3BIN_FLAG_AS_T1    (1u << 0) // multi-block OP_JMP diamond loop (inject under T1 key, prio=AOT_PRIO_TIER3)
 #define T3BIN_FLAG_COMPAT   (1u << 1) // 32-bit WOW64 compat / Legacy32 (AOT_MODE_COMPAT)
 #define T3BIN_FLAG_LEGACY32 (1u << 2) // 32-bit Legacy32 XP protected mode (AOT_MODE_COMPAT | AOT_FLAG_LEGACY32)
+#define T3BIN_FLAG_GUEST_FP (1u << 3) // loop reads/writes guest XMM/YMM (TS=0 view ONLY; pure-int=0 records BOTH TS=0 and TS=1)
 
 typedef struct __attribute__((packed)) {
     char     magic[8]; // "HVDBTT3B"
@@ -234,6 +235,7 @@ typedef struct {
     AotBlockView view;
     uint8_t *raw_buf;
     bool also_as_t1;
+    bool guest_fp;
 } LoadedT3Block;
 
 typedef struct {
@@ -284,6 +286,7 @@ static bool load_t3bin(const char *path, uint64_t abi_hash,
     }
 
     bool as_t1 = (h->t3_flags & T3BIN_FLAG_AS_T1) != 0;
+    bool guest_fp = (h->t3_flags & T3BIN_FLAG_GUEST_FP) != 0;
     bool blk_legacy32 = cli_legacy32 || ((h->t3_flags & T3BIN_FLAG_LEGACY32) != 0);
     bool blk_compat = blk_legacy32 || cli_compat || ((h->t3_flags & T3BIN_FLAG_COMPAT) != 0);
     int mb = mode_bucket(blk_compat, blk_legacy32);
@@ -314,11 +317,12 @@ static bool load_t3bin(const char *path, uint64_t abi_hash,
         if (blk_legacy32) flags |= AOT_FLAG_LEGACY32;
     }
     mode_bits |= AOT_MODE_IS_T2;
-    flags &= (uint16_t)~(AOT_FLAG_T2_MULTIPAGE | AOT_FLAG_T2_PRIO_MAX);
+    flags &= (uint16_t)~(AOT_FLAG_T2_MULTIPAGE | AOT_FLAG_T2_PRIO_MAX | AOT_FLAG_FP_TRAP);
 
     memset(out, 0, sizeof *out);
     out->raw_buf = buf;
     out->also_as_t1 = as_t1;
+    out->guest_fp = guest_fp;
     out->view.key.page_hash = aot_hash_page(page);
     out->view.key.abi_hash = abi_hash;
     out->view.key.mode_bits = mode_bits;
@@ -426,7 +430,7 @@ int main(int argc, char **argv) {
                         bool s_compat = s_leg32 || ((sv.key.mode_bits & AOT_MODE_COMPAT) != 0);
                         int mb = mode_bucket(s_compat, s_leg32);
                         uint32_t sm = sv.key.mode_bits | AOT_MODE_IS_T2;
-                        uint16_t sf = (uint16_t)(sv.key.flags & ~(AOT_FLAG_T2_MULTIPAGE | AOT_FLAG_T2_PRIO_MAX));
+                        uint16_t sf = (uint16_t)(sv.key.flags & ~(AOT_FLAG_T2_MULTIPAGE | AOT_FLAG_T2_PRIO_MAX | AOT_FLAG_FP_TRAP));
                         if (!seed_modes[mb].found) {
                             seed_modes[mb].found = true;
                             seed_modes[mb].mode_bits = sm;
@@ -499,6 +503,34 @@ int main(int argc, char **argv) {
             }
             injected_cnt++;
         }
+        if (!loaded[i].guest_fp) {
+            AotBlockView v_ts = loaded[i].view;
+            v_ts.key.flags |= AOT_FLAG_FP_TRAP;
+            if (!aot_record(cache, &v_ts)) {
+                fprintf(stderr, "t3_aot_inject: aot_record(fp_trap alias) failed for block %d\n", i);
+                aot_close(cache, false);
+                free(seed_buf);
+                free(blocks);
+                for (int j = 0; j < block_cnt; j++) free(loaded[j].raw_buf);
+                free(loaded);
+                return 1;
+            }
+            injected_cnt++;
+            if (loaded[i].also_as_t1) {
+                AotBlockView t1v_ts = v_ts;
+                t1v_ts.key.mode_bits &= ~AOT_MODE_IS_T2;
+                if (!aot_record(cache, &t1v_ts)) {
+                    fprintf(stderr, "t3_aot_inject: aot_record(t1 fp_trap alias) failed for block %d\n", i);
+                    aot_close(cache, false);
+                    free(seed_buf);
+                    free(blocks);
+                    for (int j = 0; j < block_cnt; j++) free(loaded[j].raw_buf);
+                    free(loaded);
+                    return 1;
+                }
+                injected_cnt++;
+            }
+        }
     }
 
     // 2. Carry forward non-overridden blocks from seed_path (if any)
@@ -515,11 +547,21 @@ int main(int argc, char **argv) {
                 if (replace_tier3 && sv.priority == AOT_PRIO_TIER3) { replaced++; continue; }
                 bool dup = false;
                 for (int k = 0; k < block_cnt; k++) {
-                    if (key_eq(&sv.key, &loaded[k].view.key)) { dup = true; break; }
+                    AotKey k0 = loaded[k].view.key;
+                    if (key_eq(&sv.key, &k0)) { dup = true; break; }
                     if (loaded[k].also_as_t1) {
-                        AotKey tk = loaded[k].view.key;
+                        AotKey tk = k0;
                         tk.mode_bits &= ~AOT_MODE_IS_T2;
                         if (key_eq(&sv.key, &tk)) { dup = true; break; }
+                    }
+                    if (!loaded[k].guest_fp) {
+                        AotKey kts = k0;
+                        kts.flags |= AOT_FLAG_FP_TRAP;
+                        if (key_eq(&sv.key, &kts)) { dup = true; break; }
+                        if (loaded[k].also_as_t1) {
+                            kts.mode_bits &= ~AOT_MODE_IS_T2;
+                            if (key_eq(&sv.key, &kts)) { dup = true; break; }
+                        }
                     }
                 }
                 if (dup) { replaced++; continue; }

@@ -333,6 +333,8 @@ void t2_page_note_activity(u64 page_hash, u32 add_aot_hits, u32 add_t3_direct,
 void t2_page_clear_direct_t3(u64 page_hash);
 
 // translate.c live-patching & Tier-3 materialization helpers (called by tier2.c / t3_worker).
+bool   tr_is_fp_trap(void);
+bool   ext_insn_is_pure_gpr(u16 mnem);
 AotKey tr_build_t3_key(u64 page_hash, u64 head_rip, u8 cpl, bool compat, bool legacy32);
 bool   tr_live_patch_anchor(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch,
                             u32 patch_word, u64 target_va, bool *out_dead);
@@ -341,7 +343,7 @@ bool   tr_t3_publish_live(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch,
                           u64 frame0, u16 snap_off, u16 snap_len, const u8 *snap_bytes,
                           const AotBlockView *view, bool patch_now,
                           u32 **out_code_ptr, u64 *out_code_va, bool *out_patched);
-bool   tr_aot_record_t3_live(const AotBlockView *view, bool also_as_t1);
+bool   tr_aot_record_t3_live(const AotBlockView *view, bool also_as_t1, bool guest_fp);
 u32    tr_invalidate_direct_hi_blocks(void);
 void   tr_t2_set_pub_opt_hint(u32 opt_bits);
 bool   tr_aot_get_stats(AotStats *out);

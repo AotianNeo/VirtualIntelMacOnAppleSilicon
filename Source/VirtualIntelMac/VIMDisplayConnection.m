@@ -389,7 +389,6 @@ static NSError *VIMDisplayError(NSString *message) {
     });
     if (!installed) return installationError ?: VIMDisplayError(VIMLocalized(@"displayconnection.the-guest-display-was-closed", @"The guest display was closed."));
     dispatch_async(dispatch_get_main_queue(), ^{
-        if(self.requestedRefreshMHz)[self requestRefreshRateMHz:self.requestedRefreshMHz];
         if(self.requestedWidth)[self requestWidth:self.requestedWidth height:self.requestedHeight density:self.requestedDensity];
         if(self.hasRequestedWindowVisible || self.requestedHostHz)
             [self sendWindowVisible:self.requestedWindowVisible focused:self.requestedWindowFocused
@@ -535,12 +534,12 @@ static NSError *VIMDisplayError(NSString *message) {
     NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");
     if(refreshMHz<24000||refreshMHz>240000||self.stopped)return;
     self.requestedRefreshMHz=refreshMHz;
-    dispatch_async(self.writer, ^{
-        [self.lock lock];BOOL connected=self.peer>=0;[self.lock unlock];
-        if(!connected)return;
-        VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=10,.width=(uint32_t)refreshMHz};
-        [self sendMessage:message];
-    });
+    uint32_t hostHz=(uint32_t)((refreshMHz+500)/1000);
+    if(self.hasRequestedWindowVisible)
+        [self requestWindowVisible:self.requestedWindowVisible focused:self.requestedWindowFocused
+                            hostHz:hostHz inputPulse:NO];
+    else
+        self.requestedHostHz=hostHz;
 }
 - (void)requestDisplaySleeping:(BOOL)sleeping {
     NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");

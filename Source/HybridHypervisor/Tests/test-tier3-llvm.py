@@ -436,7 +436,7 @@ _start:
     movw $0x38, %ax
     ltr %ax
 
-    /* Install IDT entry 14 (#PF) -> pf_handler */
+    /* Install IDT entry 14 (#PF) -> pf_handler, entry 7 (#NM) -> nm_handler, entry 0x31 (DPL=3) -> set_ts_handler */
     movq $0x00011000, %rdi
     leaq pf_handler(%rip), %rax
     movw %ax, 14*16(%rdi)
@@ -448,6 +448,28 @@ _start:
     shrq $16, %rax
     movl %eax, 14*16+8(%rdi)
     movl $0, 14*16+12(%rdi)
+
+    leaq nm_handler(%rip), %rax
+    movw %ax, 7*16(%rdi)
+    movw $0x0008, 7*16+2(%rdi)
+    movb $0, 7*16+4(%rdi)
+    movb $0x8E, 7*16+5(%rdi)
+    shrq $16, %rax
+    movw %ax, 7*16+6(%rdi)
+    shrq $16, %rax
+    movl %eax, 7*16+8(%rdi)
+    movl $0, 7*16+12(%rdi)
+
+    leaq set_ts_handler(%rip), %rax
+    movw %ax, 0x31*16(%rdi)
+    movw $0x0008, 0x31*16+2(%rdi)
+    movb $0, 0x31*16+4(%rdi)
+    movb $0xEE, 0x31*16+5(%rdi)
+    shrq $16, %rax
+    movw %ax, 0x31*16+6(%rdi)
+    shrq $16, %rax
+    movl %eax, 0x31*16+8(%rdi)
+    movl $0, 0x31*16+12(%rdi)
 
     movq $0x0007F000, 0x00012004 /* TSS RSP0 */
 
@@ -472,7 +494,12 @@ pf_handler:
     movq %cr2, %rax
     andq $~0xFFF, %rax
     cmpq $0x00090000, %rax
-    jne .Lpf_bad
+    je .Lpf_page90
+    cmpq $0x00091000, %rax
+    je .Lpf_page91
+    jmp .Lpf_bad
+
+.Lpf_page90:
     incl 0x00030100
     movq %cr2, %rbx;          movq %rbx, 0x00030200
     movq %rdi, 0x00030208
@@ -485,6 +512,37 @@ pf_handler:
     popq %rbx
     popq %rax
     addq $8, %rsp
+    iretq
+
+.Lpf_page91:
+    incl 0x00030104
+    movq %rcx, 0x00030320     /* RCX must equal StubVtbl[3] (0x91FF0), NOT clobbered across M! */
+    movq 24(%rsp), %rbx
+    movq %rbx, 0x00030328     /* exact faulting RIP must equal ole32_pass2c_l3_rip! */
+    movq $0x00091007, 0x00023000 + 0x91*8
+    invlpg 0x00091000
+    popq %rbx
+    popq %rax
+    addq $8, %rsp
+    iretq
+
+.balign 16
+nm_handler:
+    incl 0x00030304
+    pushq %rax
+    movq 8(%rsp), %rax
+    movq %rax, 0x00030310     /* exact faulting RIP of SSE insn */
+    popq %rax
+    clts
+    iretq
+
+.balign 16
+set_ts_handler:
+    pushq %rax
+    movq %cr0, %rax
+    orq $8, %rax
+    movq %rax, %cr0
+    popq %rax
     iretq
 
 .Lpf_bad:
@@ -524,6 +582,81 @@ user64_main:
     movq %rdi, 0x00030010
     movq %rcx, 0x00030018
     movdqu %xmm0, 0x00030240
+
+    /* ---- Test B: 64-bit CR0.TS=1 Zero-Trap Lazy-FPU + Tier-3 NEON v24..v31 + POPCNT + REP STOSB ---- */
+    movdqu 0x00031000 + 0*16,  %xmm0
+    movdqu 0x00031000 + 1*16,  %xmm1
+    movdqu 0x00031000 + 2*16,  %xmm2
+    movdqu 0x00031000 + 3*16,  %xmm3
+    movdqu 0x00031000 + 4*16,  %xmm4
+    movdqu 0x00031000 + 5*16,  %xmm5
+    movdqu 0x00031000 + 6*16,  %xmm6
+    movdqu 0x00031000 + 7*16,  %xmm7
+    movdqu 0x00031000 + 8*16,  %xmm8
+    movdqu 0x00031000 + 9*16,  %xmm9
+    movdqu 0x00031000 + 10*16, %xmm10
+    movdqu 0x00031000 + 11*16, %xmm11
+    movdqu 0x00031000 + 12*16, %xmm12
+    movdqu 0x00031000 + 13*16, %xmm13
+    movdqu 0x00031000 + 14*16, %xmm14
+    movdqu 0x00031000 + 15*16, %xmm15
+
+    int $0x31                 /* CR0.TS = 1 (switches to FP_TRAP=1 view) */
+    movabsq $0xF0F0F0F055AA55AA, %rax
+    popcntq %rax, %rdx        /* Ring-3 hardware POPCNT (uses v29 in v24..v31): MUST NOT trap #NM! */
+    movq %rdx, 0x00030318
+    movq $0x00031400, %rdi
+    movl $0x5A, %eax
+    movl $128, %ecx
+    rep stosb                 /* rep_stub: MUST NOT trap #NM! */
+    movq $0x0008F000, %rdi
+    movq $256, %rcx
+    call sum_i32_pf           /* Tier-3 NEON in v24..v31 under CR0.TS=1: 0 #NM, 0 bailouts, 0 XMM clobber! */
+    movq %rax, 0x00030308
+    movl 0x00030304, %eax
+    movl %eax, 0x00030300     /* nm_after_pure_int MUST be 0! */
+
+.balign 16
+.globl sse_ts1_probe
+sse_ts1_probe:
+    movdqu %xmm0, 0x00031200  /* Real guest SSE with CR0.TS=1 -> exact #NM -> CLTS -> TS=0 view! */
+    movdqu %xmm1,  0x00031200 + 1*16
+    movdqu %xmm2,  0x00031200 + 2*16
+    movdqu %xmm3,  0x00031200 + 3*16
+    movdqu %xmm4,  0x00031200 + 4*16
+    movdqu %xmm5,  0x00031200 + 5*16
+    movdqu %xmm6,  0x00031200 + 6*16
+    movdqu %xmm7,  0x00031200 + 7*16
+    movdqu %xmm8,  0x00031200 + 8*16
+    movdqu %xmm9,  0x00031200 + 9*16
+    movdqu %xmm10, 0x00031200 + 10*16
+    movdqu %xmm11, 0x00031200 + 11*16
+    movdqu %xmm12, 0x00031200 + 12*16
+    movdqu %xmm13, 0x00031200 + 13*16
+    movdqu %xmm14, 0x00031200 + 14*16
+    movdqu %xmm15, 0x00031200 + 15*16
+
+    /* ---- Test C: Tier-2 Pass 2C Demand-Paged #PF Base-Clobber Guard (Win7 ole32.dll+0x16fb4d) ---- */
+    movq $0x00032000, %r13
+    xorl %edi, %edi
+    xorl %ebx, %ebx
+    movl $4, %r12d
+.balign 16
+.globl ole32_pass2c_pf_loop
+ole32_pass2c_pf_loop:
+    movq (%r13), %rcx
+    xorl %ebp, %ebp
+    movq 0x8(%rcx), %rax
+    movq (%rdi,%rax), %rcx
+.globl ole32_pass2c_l3_rip
+ole32_pass2c_l3_rip:
+    movq 0x8(%rcx), %rax
+    movq (%rax), %rax
+    addq %rax, %rbx
+    addq $8, %rdi
+    decq %r12
+    jnz ole32_pass2c_pf_loop
+    movq %rbx, 0x00030330
 
     movl $0xCAFE7300, %eax
     outl %eax, $0xF4
@@ -636,6 +769,29 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < 1024; i++)
         w32(ram, 0x00090000u + i * 4u, 0x10000u + i * 7u);
 
+    /* XMM0..15 distinct 128-bit sentinels at 0x00031000 */
+    for (uint32_t r = 0; r < 16; r++) {
+        w64(ram, 0x00031000u + r * 16u,      0xA5A5000011223344ULL ^ ((uint64_t)r << 48));
+        w64(ram, 0x00031000u + r * 16u + 8u, 0x5A5A000099AABBCCULL ^ ((uint64_t)r << 48));
+    }
+
+    /* Win7 ole32.dll+0x16fb4d ProxyFileInfo / StubVtbl demand-paged pointer chain:
+     *   *R13 (0x32000) -> ProxyFileInfo (0x32010), pStubVtblList ([0x32018]) -> 0x32040
+     *   pStubVtblList[0..2] -> 0x32100, 0x32110, 0x32120 (mapped, -> pServerInfo 0x32200 = 0x1111222233334444)
+     *   pStubVtblList[3]    -> 0x00091FF0 (unmapped page 0x91000! [0x91FF8] -> 0x32208 = 0x5555666677778888) */
+    w64(ram, 0x00032000u, 0x00032010ULL);
+    w64(ram, 0x00032018u, 0x00032040ULL);
+    w64(ram, 0x00032040u, 0x00032100ULL);
+    w64(ram, 0x00032048u, 0x00032110ULL);
+    w64(ram, 0x00032050u, 0x00032120ULL);
+    w64(ram, 0x00032058u, 0x00091FF0ULL);
+    w64(ram, 0x00032108u, 0x00032200ULL);
+    w64(ram, 0x00032118u, 0x00032200ULL);
+    w64(ram, 0x00032128u, 0x00032200ULL);
+    w64(ram, 0x00091FF8u, 0x00032208ULL);
+    w64(ram, 0x00032200u, 0x1111222233334444ULL);
+    w64(ram, 0x00032208u, 0x5555666677778888ULL);
+
     FILE *f = fopen(argv[1], "rb");
     if (!f) return 2;
     size_t nr = fread(ram + 0x00100000u, 1, 0x00080000u, f);
@@ -657,7 +813,7 @@ int main(int argc, char **argv) {
     w64(ram, 0x00021000u, 0x00022007ULL);
     w64(ram, 0x00022000u, 0x00023007ULL);
     for (uint32_t i = 0; i < 512; i++) {
-        if (i == 0x90u) continue; /* unmapped for #PF test */
+        if (i == 0x90u || i == 0x91u) continue; /* unmapped for #PF tests */
         w64(ram, 0x00023000u + i * 8, ((uint64_t)i << 12) | 7ULL);
     }
 
@@ -688,9 +844,28 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (memcmp(ram + 0x00031000u, ram + 0x00031200u, 256) != 0) {
+        fprintf(stderr, "FAIL pf_runner: XMM0..15 corrupted across CR0.TS=1 Tier-3 NEON / POPCNT / rep_stub!\n");
+        return 2;
+    }
+    for (uint32_t k = 0; k < 128; k++) {
+        if (ram[0x00031400u + k] != 0x5Au) {
+            fprintf(stderr, "FAIL pf_runner: rep stosb under CR0.TS=1 mismatch at %u\n", k);
+            return 3;
+        }
+    }
+    if (r32(ram, 0x30300) != 0u || r32(ram, 0x30304) != 1u || r64(ram, 0x30318) != 32ULL ||
+        r32(ram, 0x30104) != 1u || r64(ram, 0x30320) != 0x00091FF0ULL) {
+        fprintf(stderr, "FAIL pf_runner invariants: nm_pure=%u nm_tot=%u popcnt=%llu pf91=%u p2c_rcx=0x%llx\n",
+                r32(ram, 0x30300), r32(ram, 0x30304), (unsigned long long)r64(ram, 0x30318),
+                r32(ram, 0x30104), (unsigned long long)r64(ram, 0x30320));
+        return 4;
+    }
+
     printf("PF_RESULTS cnt=%u sum=%016llx end_rdi=%016llx end_rcx=%016llx "
            "pf_cr2=%016llx pf_rdi=%016llx pf_rcx=%016llx pf_rax=%016llx pf_rip=%016llx "
-           "pf_x0=%016llx%016llx end_x0=%016llx%016llx\n",
+           "pf_x0=%016llx%016llx end_x0=%016llx%016llx "
+           "ts1_sum=%016llx nm_rip=%016llx p2c_sum=%016llx p2c_rip=%016llx\n",
            r32(ram, 0x30100),
            (unsigned long long)r64(ram, 0x30008),
            (unsigned long long)r64(ram, 0x30010),
@@ -701,7 +876,11 @@ int main(int argc, char **argv) {
            (unsigned long long)r64(ram, 0x30218),
            (unsigned long long)r64(ram, 0x30220),
            (unsigned long long)r64(ram, 0x30238), (unsigned long long)r64(ram, 0x30230),
-           (unsigned long long)r64(ram, 0x30248), (unsigned long long)r64(ram, 0x30240));
+           (unsigned long long)r64(ram, 0x30248), (unsigned long long)r64(ram, 0x30240),
+           (unsigned long long)r64(ram, 0x30308),
+           (unsigned long long)r64(ram, 0x30310),
+           (unsigned long long)r64(ram, 0x30330),
+           (unsigned long long)r64(ram, 0x30328));
     engine_destroy(h.engine);
     return 0;
 }
@@ -1499,26 +1678,49 @@ leg32_user_entry:
     cmpl $0, 0x0003000C
     je .Lleg_normal_dispatch
 
-    /* CR0.TS=1 + live Hardware IRQ stress across Tier-3 Legacy32 MON_FP_RES_X87!
-     * 1) Preload xmm0 while TS=0, then set CR0.TS=1 via int $0x31.
-     * 2) Run pure-integer NEON-vectorized fn_sum_i32_32 -> MUST cause 0 #NM traps!
-     * 3) With CR0.TS still 1, run SSE fn_saxpy_f32_32 on scratch 0x70000 -> MUST trap #NM once at loop_saxpy_f32_32!
-     * 4) Arm host IRQ storm (port 0xF6 = 1) and run 24 full workload passes with live x87 st(0..2) resident! */
-    movss alpha_pos, %xmm0
-    int $0x31
+    /* CR0.TS=1 + live Hardware IRQ stress across Tier-3 Legacy32 MON_FP_RES_X87 & XMM0..7!
+     * 1) Preload XMM0..XMM7 sentinels while TS=0, arm live 60us IRQ storm (port 0xF6 = 1), then set CR0.TS=1 (int $0x31).
+     * 2) Run NEON-vectorized pure-integer fn_sum_i32_32 AND fn_lzma_mix_32 while CR0.TS=1 under active Lirq interrupts ->
+     *    MUST run at full Tier-3 NEON speed in v24..v31 with 0 #NM traps and 0 bytes of XMM0..7 / x87 st(0..2) modified!
+     * 3) Trigger exact #NM at sse_leg32_ts1_probe (`movdqu %xmm0, 0x30300`), dump XMM1..7 for bit-exact verification,
+     *    then run fn_saxpy_f32_32 + 24 full workload passes under active Lirq storm! */
+    movdqu 0x00030400 + 0*16, %xmm0
+    movdqu 0x00030400 + 1*16, %xmm1
+    movdqu 0x00030400 + 2*16, %xmm2
+    movdqu 0x00030400 + 3*16, %xmm3
+    movdqu 0x00030400 + 4*16, %xmm4
+    movdqu 0x00030400 + 5*16, %xmm5
+    movdqu 0x00030400 + 6*16, %xmm6
+    movdqu 0x00030400 + 7*16, %xmm7
+    movl $1, %eax
+    outl %eax, $0xF6          /* Arm live Lirq storm BEFORE CR0.TS=1 pure-int NEON! */
+    int $0x31                 /* CR0.TS = 1 */
     movl $0x00040000, %eax
     movl $4096, %edx
     call fn_sum_i32_32
+    movl $0x12345678, %eax
+    movl $2048, %edx
+    call fn_lzma_mix_32
     movl 0x00030224, %edx
-    movl %edx, 0x0003022C
+    movl %edx, 0x0003022C     /* nm_after_int MUST be 0! */
 
+    int $0x31                 /* ensure CR0.TS = 1 for real SSE trap test */
+    movss alpha_pos, %xmm0    /* MUST trap #NM at this exact SSE RIP, CLTS in handler, then load alpha_pos! */
+    /* XMM1..XMM7 were NEVER touched by alpha_pos load: dump & verify all 7 XMM1..7 sentinels! */
+    movdqu %xmm1, 0x00030500 + 1*16
+    movdqu %xmm2, 0x00030500 + 2*16
+    movdqu %xmm3, 0x00030500 + 3*16
+    movdqu %xmm4, 0x00030500 + 4*16
+    movdqu %xmm5, 0x00030500 + 5*16
+    movdqu %xmm6, 0x00030500 + 6*16
+    movdqu %xmm7, 0x00030500 + 7*16
+
+    int $0x31                 /* set CR0.TS = 1 again -> fn_saxpy_f32_32 MUST trap #NM at loop_saxpy_f32_32! */
     movl $0x00070000, %eax
     movl $0x00050000, %edx
     movl $64, %ecx
     call fn_saxpy_f32_32
 
-    movl $1, %eax
-    outl %eax, $0xF6
     pushl %esi
     movl $24, %esi
 .Lleg_irq_stress_loop:
@@ -1738,8 +1940,13 @@ int main(int argc, char **argv) {
     memset(ram, 0, RAM_BYTES);
     init_arrays(ram);
     w32(ram, 0x00030000u, (uint32_t)bench);
-    if (test_irq_ts)
+    if (test_irq_ts) {
         w32(ram, 0x0003000Cu, 1u);
+        for (uint32_t r = 0; r < 8; r++) {
+            w64(ram, 0x00030400u + r * 16u,      0xC3C3000013572468ULL ^ ((uint64_t)r << 48));
+            w64(ram, 0x00030400u + r * 16u + 8u, 0x3C3C0000FDB97531ULL ^ ((uint64_t)r << 48));
+        }
+    }
 
     FILE *f = fopen(guest_path, "rb");
     if (!f) return 2;
@@ -1895,8 +2102,12 @@ int main(int argc, char **argv) {
             uint32_t nm_tot  = r32(ram, 0x00030224u);
             uint32_t nm_eip  = r32(ram, 0x00030228u);
             uint32_t nm_int  = r32(ram, 0x0003022Cu);
-            if (nm_int != 0u || nm_tot != 1u || irq_cnt == 0u) {
-                fprintf(stderr, "FAIL legacy32 IRQ/CR0.TS check: irq_cnt=%u nm_after_int=%u (want 0) nm_tot=%u (want 1) nm_eip=0x%x\n",
+            if (memcmp(ram + 0x00030400u + 16u, ram + 0x00030500u + 16u, 7u * 16u) != 0) {
+                fprintf(stderr, "FAIL legacy32 XMM1..7 clobbered by CR0.TS=1 Tier-3 NEON + Lirq!\n");
+                return 6;
+            }
+            if (nm_int != 0u || nm_tot != 2u || irq_cnt == 0u) {
+                fprintf(stderr, "FAIL legacy32 IRQ/CR0.TS check: irq_cnt=%u nm_after_int=%u (want 0) nm_tot=%u (want 2) nm_eip=0x%x\n",
                         irq_cnt, nm_int, nm_tot, nm_eip);
                 return 5;
             }
@@ -2412,6 +2623,10 @@ def main() -> int:
             return line, r.stderr
 
         pf_ref, _ = run_pf({"LC_HVDBT_NO_T2": "1", "LC_HVDBT_NO_AOT": "1"}, "t1-ref")
+        pf_t2, pf_t2_err = run_pf({"LC_HVDBT_T2_EAGER": "1", "LC_HVDBT_NO_AOT": "1", "LC_HVDBT_T2_STATS": "1"}, "t2-pass2c-pf")
+        if pf_t2 != pf_ref:
+            sys.stderr.write(f"FAIL [pf:t2-pass2c-pf] Tier-2 Pass 2C #PF base-clobber mismatch vs Tier-1!\nRef: {pf_ref}\nT2:  {pf_t2}\n{pf_t2_err}\n")
+            return 1
         pf_t3, pf_t3_err = run_pf({"LC_HVDBT_AOT_CACHE": str(pf_aot), "LC_HVDBT_T2_STATS": "1"}, "tier3-aot")
         if pf_t3 != pf_ref:
             sys.stderr.write(f"FAIL [pf:tier3-aot] mismatch vs Tier-1 reference!\nRef: {pf_ref}\nT3:  {pf_t3}\n{pf_t3_err}\n")
@@ -2422,11 +2637,15 @@ def main() -> int:
         pm_comp = re.search(r"compiled=(\d+)", pf_sum)
         pf_aotd = int(pm_aotd.group(1)) if pm_aotd else 0
         pf_comp = int(pm_comp.group(1)) if pm_comp else -1
-        if (pf_aotd < 1 or pf_comp != 0 or pf_aot_st.get("hits_t3", 0) < 1 or
-                "cnt=1 " not in pf_t3 or "pf_rdi=0000000000090000 pf_rcx=000000000000001c" not in pf_t3):
-            sys.stderr.write(f"FAIL [pf:tier3-aot] unexpected #PF state or aot_direct:\n{pf_t3}\n{pf_t3_err}\n")
+        want_sse_nm_rip = f"nm_rip={sym_addrs['sse_ts1_probe']:016x}"
+        want_p2c_rip = f"p2c_rip={sym_addrs['ole32_pass2c_l3_rip']:016x}"
+        if (pf_aotd < 2 or pf_comp != 0 or pf_aot_st.get("hits_t3", 0) < 2 or
+                "[hvdbt-flush]" in pf_t3_err or
+                "cnt=1 " not in pf_t3 or "pf_rdi=0000000000090000 pf_rcx=000000000000001c" not in pf_t3 or
+                want_sse_nm_rip not in pf_t3 or want_p2c_rip not in pf_t3):
+            sys.stderr.write(f"FAIL [pf:tier3-aot] unexpected #PF/#NM state or dual-view hits_t3:\n{pf_t3}\n{pf_t3_err}\n")
             return 1
-        print(f"PASS [pf-safety]: Mid-array #PF inside NEON-vectorized Tier-3 LLVM block matches Tier-1 BIT-FOR-BIT! (hits_t3={pf_aot_st['hits_t3']})")
+        print(f"PASS [pf+dual-view+pass2c]: Mid-array #PF + 64-bit CR0.TS=1 Zero-Trap Tier-3 NEON (hits_t3={pf_aot_st['hits_t3']}, 0 flushes, XMM0..15 intact) + Tier-2 Pass 2C #PF base-clobber guard all match Tier-1 BIT-FOR-BIT!")
         print(f"  {pf_t3}")
 
         # ---- 3b. 32-bit WOW64 (--compat) & Legacy32 XP (--legacy32) Verification + Benchmarks ----
@@ -2791,10 +3010,13 @@ def main() -> int:
         assert not re.search(r"\b[vqdsbh](?:8|9|1[0-5])\b", ren_txt), f"Residual v8..v15 in {ren_txt}"
         assert "{ v24, v25 }" in ren_txt, f"Expected contiguous scratch v24,v25 for ld2 list: {ren_txt}"
 
-        #     2) Real compiled Legacy32 loops: ZERO x8/x9/v8..v15 in fn_words, ZERO w8/w9 save/restore, ZERO mon_fp_mode overhead!
-        #        Auto-vectorized integer loop (`loop_sum_i32_32`): words[4..5] = `ldr w22, [x18, #416]; tbnz w22, #3, bail`
-        #        Real SSE loop (`loop_saxpy_f32_32`): words[4] = `fmov x20, d0` (0x9e660014) BEFORE any stp x / stp q!
-        for sym_nm, expect_fmov in (("loop_sum_i32_32", False), ("loop_saxpy_f32_32", True)):
+        #     2) Real compiled Tier-3 loops under Ultimate Zero-Trap Dual-View Lazy-FPU:
+        #        - Pure-integer NEON loop (`loop_sum_i32_32` & 64-bit `sum_i32_pf_loop`):
+        #          strictly isolated to `v24..v31` (`vreg_mask & 0x00FFFFFF == 0`), `save_xmms == 0`, `save_ymm_hi == 0`,
+        #          ZERO `CR0.TS` check/bailout instructions, and `t3_flags & 8 == 0` (recorded under BOTH TS=0 and TS=1)!
+        #        - Real guest SSE loop (`loop_saxpy_f32_32`):
+        #          ZERO `fmov x20, d0` pre-probe instructions on TS=0 hotpath, `t3_flags & 8 != 0` (`T3BIN_FLAG_GUEST_FP`, TS=0 view only)!
+        for sym_nm, is_guest_fp in (("loop_sum_i32_32", False), ("loop_saxpy_f32_32", True)):
             s_rip = hex(leg_syms[sym_nm])
             a_ll = work / f"audit_{sym_nm}.ll"
             a_meta = work / f"audit_{sym_nm}.meta.json"
@@ -2808,20 +3030,33 @@ def main() -> int:
             fn_start = t3d["stats"]["wrapper_arm_insns"]
             wrapper_w = cw[:fn_start]
             assert t3d["stats"]["legacy32_x87_static_clean"] is True, f"Expected static clean rename for {sym_nm}"
-            a_audit = _t3c.analyze_objdump(a_ll.with_suffix(".o"), had_rewritten_adrp=True, legacy32_x87_clean=True)
+            a_audit = _t3c.analyze_objdump(
+                a_ll.with_suffix(".o"),
+                had_rewritten_adrp=True,
+                legacy32_x87_clean=True,
+                pure_int_v24_only=(not is_guest_fp),
+            )
             assert (a_audit["gpr_mask"] & ((1 << 8) | (1 << 9))) == 0, f"fn_words touched x8/x9 in {sym_nm}"
             assert (a_audit["vreg_mask"] & 0xFF00) == 0, f"fn_words touched v8..v15 in {sym_nm}"
             assert (t3d["stats"]["save_gprs_mask"] & ((1 << 8) | (1 << 9))) == 0, f"Unexpected x8/x9 save/restore in {sym_nm}"
             assert 0xB912E656 not in wrapper_w, f"Unexpected mon_fp_mode store overhead in {sym_nm}"
-            first_save = next(i for i, w in enumerate(wrapper_w) if (w & 0xFFC00000) in (0xA9000000, 0xAD000000))
-            if expect_fmov:
-                assert cw[4] == 0x9E660014 and 4 < first_save, f"Expected fmov x20, d0 at word +4 before save in {sym_nm}"
+            # ZERO CR0.TS check/pre-probe instructions on BOTH pure-int NEON and TS=0 guest-FP Tier-3 blocks!
+            assert 0x9E660014 not in wrapper_w, f"Unexpected fmov x20, d0 pre-probe in {sym_nm}"
+            assert _t3c.enc_ldr_w(22, 18, 416) not in wrapper_w, f"Unexpected CTX_CR0 load in {sym_nm}"
+            t3bin_hdr = struct.unpack_from("<8sQHHHHIII", a_out.with_suffix(".t3bin").read_bytes(), 0)
+            t3_flags_val = t3bin_hdr[5]
+            if is_guest_fp:
+                assert (t3_flags_val & 8) != 0, f"Expected T3BIN_FLAG_GUEST_FP on {sym_nm}"
             else:
-                assert cw[4] == _t3c.enc_ldr_w(22, 18, 416) and (cw[5] & 0xFFF8001F) == 0x37180016 and 5 < first_save, (
-                    f"Expected CR0.TS ldr+tbnz bailout at words +4..+5 before save in {sym_nm}: {hex(cw[4])} {hex(cw[5])}"
+                assert (t3_flags_val & 8) == 0, f"Pure-int {sym_nm} must NOT set T3BIN_FLAG_GUEST_FP"
+                assert (a_audit["vreg_mask"] & 0x00FFFFFF) == 0 and (a_audit["vreg_mask"] >> 24) != 0, (
+                    f"Expected pure-int NEON strictly in v24..v31 for {sym_nm}: vreg_mask=0x{a_audit['vreg_mask']:08x}"
+                )
+                assert t3d["stats"]["save_xmms_mask"] == 0 and t3d["stats"]["save_ymm_hi_mask"] == 0, (
+                    f"Expected 0 XMM/YMM save/restore on pure-int {sym_nm}: {t3d['stats']}"
                 )
 
-        print("PASS [t3-safety-guards]: KUSER_SHARED_DATA seqlock, pre-increment #PF, XP ole32 conditional stream, Legacy32 0-overhead static x8/x9/v8..v15 rename, CR0.TS=1, and ARM64 self-branch verifier all enforced!")
+        print("PASS [t3-safety-guards]: KUSER_SHARED_DATA seqlock, pre-increment #PF, XP ole32 conditional stream, strict v24..v31 pure-int NEON isolation, 0-check Dual-View Lazy-FPU, and ARM64 self-branch verifier all enforced!")
 
         # ---- 4. Benchmarks: Rosetta 2 vs HVDBT Tier-2 vs HVDBT Tier-3 LLVM -O3 (64-bit + 32-bit WOW64/Legacy32) ----
         if not args.no_bench:

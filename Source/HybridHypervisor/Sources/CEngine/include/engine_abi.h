@@ -298,6 +298,9 @@ enum {
     SVC_MOV_DR_READ = 73, // x16 dr number (0..7), result in x16
     SVC_MOV_DR_WRITE = 74, // x16 dr number (0..7), x17 value
     SVC_AVX_MODE = 75, // x16: 0=set avx_active=0 (VZEROALL), 1=set avx_active=1 (256-bit VEX write), 2=XSETBV sync
+    SVC_NM = 76, // #NM (vector 7) at rip_here(c->elr - 4)
+    SVC_SIMD_TRAP = 77, // MMX/SSE/AES/SHA/LDMXCSR/STMXCSR under FP_TRAP: CR0.EM=1 -> #UD, else #NM
+    SVC_AVX_TRAP = 78, // VEX vector ops under FP_TRAP: CR0.TS=1 -> #NM, else #UD
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and

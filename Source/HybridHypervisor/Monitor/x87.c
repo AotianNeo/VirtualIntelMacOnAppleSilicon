@@ -1815,19 +1815,19 @@ static void x87_op(void) {
 // fxsave and fxrstor, in 64-bit (REX.W, x22 set) or 32-bit format. Leaves bytes 416 up alone, as the CPU does: software
 // may keep its own there.
 static void do_fx(bool save) {
-    if (save)
-        x87_flush_fast_cache();
-    else
-        c->fp_d_valid = 0;
     u8 *area = me->fx_area;
     u64 va = c->x[R_S0], here = rip_here(c->elr - 4);
     bool wide = (c->x[R_S2] & 1) != 0;
     bool is_xsave = (c->x[R_S2] & 2) != 0;
-    if (c->cr0 & 0xC) {
+    if (c->cr0 & (is_xsave ? 8ULL : 0xCULL)) {
         c->stat_nm++;
         deliver(7, 0, false, here, false);
         return;
     }
+    if (save)
+        x87_flush_fast_cache();
+    else
+        c->fp_d_valid = 0;
     if (is_xsave && !(c->cr4 & (1ULL << 18)))
         stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
     if ((c->hybrid && !is_xsave && !(c->cr4 & 0x200)) || (c->efer & (1ULL << 14)))

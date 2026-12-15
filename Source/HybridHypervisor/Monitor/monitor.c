@@ -2045,6 +2045,8 @@ static inline u32 view_mode(void) {
     u32 m = c->cpl | (c->compat ? 4u : 0u) | (is_legacy32() ? 8u : 0u) | (is_pae32() ? 16u : 0u);
     if ((c->cr4 & (1ULL << 18)) && (c->xcr0 & 4ULL))
         m |= 32u;
+    if (c->cr0 & 0xCULL)
+        m |= 64u;
     return m;
 }
 
@@ -7243,12 +7245,13 @@ static void do_mov_cr_write(void) {
     u64 here = rip_here(c->elr - 4);
     bool leg32 = is_legacy32();
     switch (cr) {
-        case 0:
+        case 0: {
             if (leg32)
                 v = (u32)v;
             if ((v & 0x80000001ULL) != 0x80000001ULL)
                 stop(STOP_UNSUPPORTED, here, 10, v, 0); // paging or protection off
-            if ((c->cr0 ^ v) & (1ULL << 16)) {
+            u64 old_cr0 = c->cr0;
+            if ((old_cr0 ^ v) & (1ULL << 16)) {
                 c->cr0 = v;
                 mon_lock();
                 shadow_drop_all();
@@ -7258,7 +7261,15 @@ static void do_mov_cr_write(void) {
             }
             fp_trap_sync();
             mon_sync_fp_mode();
+            if ((old_cr0 ^ v) & 0xCULL) {
+                view_switch(cr3_key(c->cr3), view_mode());
+                u64 next = next_rip_lit();
+                if (c->hybrid && dr_state_needs_tcg(c->dr))
+                    stop(STOP_FALLBACK, next, FB_DR, 0, c->cr0);
+                c->elr = translate_here(next, 0, 0, false);
+            }
             break;
+        }
         case 2:
             c->cr2 = leg32 ? (u32)v : v;
             break;
@@ -8475,9 +8486,10 @@ static u32 mxcsr_read(void) {
     return v;
 }
 
-// CR0.TS: lazy FP switching in a real kernel relies on #NM. FPEN traps EL0's SIMD to EL1, whichever x86 instruction it belongs to.
+// Keep CPACR_EL1.FPEN=3 permanently enabled: CR0.TS / CR0.EM trapping is enforced at zero hotpath overhead
+// by dual-view translation (FP_TRAP view bit), allowing pure-integer NEON (v24..v31) to run trap-free under TS=1.
 static void fp_trap_sync(void) {
-    WSR(cpacr_el1, (c->cr0 & 8) ? 1ULL << 20 : 3ULL << 20);
+    WSR(cpacr_el1, 3ULL << 20);
     __asm__ volatile("isb");
 }
 
@@ -9688,11 +9700,42 @@ void mon_sync(void) {
             case SVC_INVPCID:
             case SVC_WBINVD:
                 break; // the shadow is always in step: see the CR3 note
-            case SVC_CLTS:
+            case SVC_CLTS: {
                 if (c->clts_on_host)
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CLTS, 0, 0);
+                u64 old_cr0 = c->cr0;
                 c->cr0 &= ~8ULL;
                 fp_trap_sync();
+                mon_sync_fp_mode();
+                if (old_cr0 & 8ULL) {
+                    view_switch(cr3_key(c->cr3), view_mode());
+                    c->elr = translate_here(next_rip_lit(), 0, 0, false);
+                }
+                break;
+            }
+            case SVC_NM:
+                c->stat_nm++;
+                deliver(7, 0, false, rip_here(c->elr - 4), false);
+                break;
+            case SVC_SIMD_TRAP:
+                if (c->cr0 & 4ULL) {
+                    if (c->hybrid)
+                        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_UD, 0, 0);
+                    x86_ud();
+                } else {
+                    c->stat_nm++;
+                    deliver(7, 0, false, rip_here(c->elr - 4), false);
+                }
+                break;
+            case SVC_AVX_TRAP:
+                if (c->cr0 & 8ULL) {
+                    c->stat_nm++;
+                    deliver(7, 0, false, rip_here(c->elr - 4), false);
+                } else {
+                    if (c->hybrid)
+                        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_UD, 0, 0);
+                    x86_ud();
+                }
                 break;
             case SVC_LGDT:
                 c->gdtr_base = is_legacy32() ? (u32)c->x[R_S0] : c->x[R_S0];
@@ -10040,26 +10083,9 @@ void mon_sync(void) {
             default:
                 stop(STOP_UNSUPPORTED, 0, 15, n, c->elr);
         }
-    } else if (ec == 0x07) { // SIMD with CR0.TS set
-        if (in_rep_stub(c->elr)) { // no x86 FP here, only rep stos's stub, which hybrid mode does not use: on with the plain loop at the call site
-            c->elr = c->x[R_LR];
-        } else if (in_code_cache(c->elr, 16) &&
-                   *(const u32 *)c->elr == 0x9E67023Bu &&
-                   *(const u32 *)(c->elr + 4) == 0x0E205B7Bu &&
-                   *(const u32 *)(c->elr + 8) == 0x0E31BB7Bu &&
-                   *(const u32 *)(c->elr + 12) == 0x1E260376u) {
-            // Ring-3 hardware POPCNT trapped because CR0.TS=1; x86 POPCNT never raises #NM.
-            // Compute exact 64-bit integer popcount in EL1 without touching NEON and advance past the 4-word sequence.
-            u64 v = c->x[R_S1];
-            v = v - ((v >> 1) & 0x5555555555555555ULL);
-            v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
-            v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
-            c->x[R_S2] = (v * 0x0101010101010101ULL) >> 56;
-            c->elr += 16;
-        } else {
-            c->stat_nm++;
-            deliver(7, 0, false, rip_here(c->elr), false);
-        }
+    } else if (ec == 0x07) { // defensive fallback: CPACR_EL1.FPEN=3 is permanently on
+        c->stat_nm++;
+        deliver(7, 0, false, rip_here(c->elr), false);
     } else if (ec == 0x32) { // software step
         if (pt_step_slot)
             shadow_write_finish();

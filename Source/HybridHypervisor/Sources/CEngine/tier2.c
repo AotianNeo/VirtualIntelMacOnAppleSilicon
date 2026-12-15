@@ -86,6 +86,7 @@ typedef struct {
     bool has_backedge;
     bool compat;
     bool legacy32;
+    bool fp_trap;
     bool x87_resident;
     u8 state;
     u8 attempts;
@@ -1392,7 +1393,7 @@ static bool t2_try_emit_ldp_stp_pair(const Insn *in, const Insn *nx) {
         int sz = in->sz;
         i64 d1 = in->disp, d2 = nx->disp;
         bool fwd_pair = (d2 == d1 + sz);
-        bool rev_pair = (d1 == d2 + sz);
+        bool rev_pair = tr_t2_same_page_mem && (d1 == d2 + sz);
         if (!fwd_pair && !rev_pair)
             return false;
         i64 lo_disp = fwd_pair ? d1 : d2;
@@ -1432,7 +1433,7 @@ static bool t2_try_emit_ldp_stp_pair(const Insn *in, const Insn *nx) {
         int sz = (int)b1;
         i64 d1 = in->disp, d2 = nx->disp;
         bool fwd_pair = (d2 == d1 + sz);
-        bool rev_pair = (d1 == d2 + sz);
+        bool rev_pair = tr_t2_same_page_mem && (d1 == d2 + sz);
         if (!fwd_pair && !rev_pair)
             return false;
         if (ld1 && v1 == v2)
@@ -1965,7 +1966,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     tr_t2_mode = true;
     tr_cpl = (int)d->cpl;
     tr_compat = d->compat;
-    tr_set_walk_mode(d->legacy32 ? TR_WALK_LEGACY32 : 0);
+    tr_set_walk_mode((d->legacy32 ? TR_WALK_LEGACY32 : 0) | (d->fp_trap ? TR_WALK_FP_TRAP : 0));
     x87_set_resident_mode(d->x87_resident);
     cur_part = (int)d->part;
     tr_t2_set_snapshot_slices(snap_cnt, base_vas, snap_ptrs, snap_lens);
@@ -3696,6 +3697,8 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                     continue;
                 u16 l_addr = t2_insn_addr_gprs(&ulist[j]);
                 bool l_non_trap = iv_fold_active && (u_copy_idx[j] >= 1);
+                if (!l_non_trap)
+                    continue;
 
                 // Don't hoist a load that is ALREADY immediately paired with the preceding active load!
                 int prev_act = j - 1;
@@ -3794,6 +3797,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                     int tmp_orig = u_orig_body_idx[j];
                     int tmp_copy = u_copy_idx[j];
                     T2IvFixup tmp_fx = u_iv_fix[j];
+                    bool best_k_no_pcm = u_sched_no_pcmap[best_k];
                     u64 earliest_rip = u_sched_pcm_rip[best_k];
                     for (int m = j; m > best_k; m--) {
                         ulist[m] = ulist[m - 1];
@@ -3813,6 +3817,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                     u_orig_body_idx[best_k] = tmp_orig;
                     u_copy_idx[best_k] = tmp_copy;
                     u_iv_fix[best_k] = tmp_fx;
+                    u_sched_no_pcmap[best_k] = best_k_no_pcm;
                     u_sched_pcm_rip[best_k] = earliest_rip;
                     sched_hoisted++;
                     ir_modified = true;
@@ -5240,6 +5245,7 @@ static T2LoopDesc *t2_find_by_word_locked(u32 word) {
 #define T3BIN_FLAG_AS_T1    (1u << 0)
 #define T3BIN_FLAG_COMPAT   (1u << 1)
 #define T3BIN_FLAG_LEGACY32 (1u << 2)
+#define T3BIN_FLAG_GUEST_FP (1u << 3)
 
 typedef struct __attribute__((packed)) {
     char     magic[8]; // "HVDBTT3B"
@@ -6317,10 +6323,15 @@ static void t3_process_job(const T3Job *job) {
         slen = 4096U;
     }
 
+    bool also_t1 = (hdr.t3_flags & T3BIN_FLAG_AS_T1) != 0;
+    bool guest_fp = (hdr.t3_flags & T3BIN_FLAG_GUEST_FP) != 0;
+    bool job_fp_trap = (job->t2_key.flags & AOT_FLAG_FP_TRAP) != 0;
+    bool allow_patch = !(guest_fp && job_fp_trap);
     u32 *t3_ptr = NULL;
     u64 t3_va = 0ULL;
     bool patched_live = false;
-    bool pub_ok = tr_t3_publish_live(job->t1_idx, job->part, job->p0_slot, job->epoch,
+    bool pub_ok = allow_patch &&
+                  tr_t3_publish_live(job->t1_idx, job->part, job->p0_slot, job->epoch,
                                      job->head_rip, job->key, job->cpl, job->compat,
                                      job->t1_patch_word, job->frame0,
                                      soff, slen, job->page_snap + soff,
@@ -6352,8 +6363,7 @@ static void t3_process_job(const T3Job *job) {
         __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
 
         // Persist as AOT_PRIO_TIER3 = 4 so next boot hits at 0 ms!
-        bool also_t1 = (hdr.t3_flags & T3BIN_FLAG_AS_T1) != 0;
-        (void)tr_aot_record_t3_live(&view, also_t1);
+        (void)tr_aot_record_t3_live(&view, also_t1, guest_fp);
 
         if (t2_log_enabled || t2_live_log_enabled) {
             fprintf(stderr,
@@ -7388,6 +7398,7 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             ld->has_backedge = (rp->has_backedge != 0);
             ld->compat = compat;
             ld->legacy32 = tr_walk_is_legacy32();
+            ld->fp_trap = tr_is_fp_trap();
             ld->x87_resident = tr_x87_resident;
             ld->state = T2_IDLE;
             t2_bucket_cnt[b] = cnt + 1U;

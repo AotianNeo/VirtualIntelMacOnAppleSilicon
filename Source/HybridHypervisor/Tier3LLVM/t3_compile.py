@@ -425,19 +425,22 @@ def parse_macho_arm64_obj(obj_path: Path) -> tuple[list[int], list[int]]:
     return words, pool_words
 
 
-def rename_legacy32_asm(asm_text: str) -> tuple[str, bool]:
-    """Zero-runtime-overhead static register renaming for Legacy32 (MON_FP_RES_X87):
-    - Renames GPR scratch x8/w8 -> x15/w15 (llc reserves x9 and x15, leaf fn has zero bl calls).
-    - Remaps any NEON/FP v8..v15 (q/d/s/h/b/v8..15) to unused registers, prioritizing caller-saved
-      scratch v24..v31 first (0 save/restore cost!), then v16..v23, then unused v0..v7, preserving
-      contiguity for ARM64 multi-register list instructions (`ld2 { v8.4s, v9.4s }`, `{ v8.16b - v11.16b }`).
-    Returns (rewritten_asm, True) on success, or (asm_text, False) to trigger mon_fp_mode fallback.
+def rewrite_tier3_asm(asm_text: str, strict_v24_31: bool, rename_leg32_x8: bool) -> tuple[str, bool]:
+    """Zero-runtime-overhead static register renaming on LLVM .s output:
+    - When `strict_v24_31=True` (ALL pure-integer loops on x64, WOW64, and Legacy32):
+      remaps EVERY vector register `v0..v23` strictly into caller-saved scratch `v24..v31` (0 guest XMM/YMM/x87
+      touches, 0 save/restore, 0 CR0.TS traps/bailouts under CPACR_EL1.FPEN=3).
+    - When `strict_v24_31=False` (Legacy32 guest-FP loops): remaps `v8..v15` away from resident x87 `d8..d15`,
+      prioritizing `v24..v31`, then `v16..v23`, then unused `v0..v7`.
+    - When `rename_leg32_x8=True` (Legacy32): also renames GPR scratch `x8/w8 -> x15/w15` (with `x9,x15` reserved).
+    Preserves contiguity for ARM64 multi-register list instructions (`ld2 { v0.4s, v1.4s }`, `{ v0.16b - v3.16b }`).
     """
     lines = asm_text.splitlines()
     parsed: list[tuple[bool, str, str, str]] = []  # (is_insn, code_part, sep, comment)
     used_vregs: set[int] = set()
     brace_ranges: list[tuple[int, int]] = []
 
+    forbid_v_lo, forbid_v_hi = (0, 23) if strict_v24_31 else (8, 15)
     vreg_re = re.compile(r"\b([vqdsbh])([0-9]{1,2})(?=\b|\.)")
     gpr_forbid_re = re.compile(r"\b[xw](?:9|15)\b")
 
@@ -453,7 +456,7 @@ def rename_legacy32_asm(asm_text: str) -> tuple[str, bool]:
             if not rest.strip() or rest.strip().startswith("."):
                 parsed.append((False, code_part, sep, comment))
                 continue
-        if gpr_forbid_re.search(code_part):
+        if rename_leg32_x8 and gpr_forbid_re.search(code_part):
             return asm_text, False
         for vm in vreg_re.finditer(code_part):
             vn = int(vm.group(2))
@@ -465,34 +468,23 @@ def rename_legacy32_asm(asm_text: str) -> tuple[str, bool]:
             bnums = [int(m.group(2)) for m in vreg_re.finditer(bbody) if 0 <= int(m.group(2)) <= 31]
             if len(bnums) >= 2:
                 lo, hi = min(bnums), max(bnums)
-                # Reject wrap-around lists (`{ v31.16b, v0.16b }`) overlapping 8..15
                 if "-" in bbody and bnums[0] > bnums[-1]:
-                    if any(8 <= x <= 15 for x in range(bnums[0], 32)) or any(8 <= x <= 15 for x in range(0, bnums[-1] + 1)):
+                    if (
+                        any(forbid_v_lo <= x <= forbid_v_hi for x in range(bnums[0], 32))
+                        or any(forbid_v_lo <= x <= forbid_v_hi for x in range(0, bnums[-1] + 1))
+                    ):
                         return asm_text, False
                 elif hi - lo != len(bnums) - 1 and "-" not in bbody:
-                    # Non-contiguous or wraparound list
-                    if any(8 <= x <= 15 for x in bnums):
+                    if any(forbid_v_lo <= x <= forbid_v_hi for x in bnums):
                         return asm_text, False
-                if lo <= 15 and hi >= 8:
+                if lo <= forbid_v_hi and hi >= forbid_v_lo:
                     brace_ranges.append((lo, hi))
         parsed.append((True, code_part, sep, comment))
 
     vmap: dict[int, int] = {}
-    need_remap = {v for v in used_vregs if 8 <= v <= 15}
+    need_remap = {v for v in used_vregs if forbid_v_lo <= v <= forbid_v_hi}
     if need_remap:
-        # Merge overlapping intervals covering all registers in need_remap + any spanning brace_ranges
-        intervals: list[list[int]] = [[v, v] for v in sorted(need_remap)]
-        for lo, hi in brace_ranges:
-            intervals.append([lo, hi])
-        intervals.sort()
-        merged: list[list[int]] = []
-        for lo, hi in intervals:
-            if not merged or lo > merged[-1][1] + 1:
-                merged.append([lo, hi])
-            else:
-                # Only merge adjacent intervals if required by a brace_range; singletons need not be contiguous
-                pass
-        # Rebuild exact minimal contiguous components from brace_ranges + remaining singletons
+        # Build exact minimal contiguous components from brace_ranges + remaining singletons
         parent = {v: v for v in range(32)}
         active = set(need_remap)
         for lo, hi in brace_ranges:
@@ -515,9 +507,13 @@ def rename_legacy32_asm(asm_text: str) -> tuple[str, bool]:
         # Allocate longest contiguous groups first
         groups.sort(key=lambda g: -(g[1] - g[0] + 1))
 
-        avail = set(range(32)) - set(range(8, 16)) - (used_vregs - active)
-        # Candidate start order: v24..v31 first (0 save/restore!), then v16..v23, then v0..v7
-        cand_windows = [range(24, 32), range(16, 32), range(0, 8)]
+        if strict_v24_31:
+            avail = set(range(24, 32)) - (used_vregs - active)
+            cand_windows = [range(24, 32)]
+        else:
+            avail = set(range(32)) - set(range(8, 16)) - (used_vregs - active)
+            cand_windows = [range(24, 32), range(16, 32), range(0, 8)]
+
         for lo, hi in groups:
             width = hi - lo + 1
             placed = None
@@ -536,13 +532,20 @@ def rename_legacy32_asm(asm_text: str) -> tuple[str, bool]:
                 vmap[src_r] = dst_r
                 avail.remove(dst_r)
 
-    token_re = re.compile(r"\b([xw])8\b|\b([vqdsbh])([0-9]{1,2})(?=\b|\.)")
+    if rename_leg32_x8:
+        token_re = re.compile(r"\b([xw])8\b|\b([vqdsbh])([0-9]{1,2})(?=\b|\.)")
+    else:
+        token_re = re.compile(r"(?!x)x|\b([vqdsbh])([0-9]{1,2})(?=\b|\.)")
 
     def repl_tok(m: re.Match) -> str:
-        if m.group(1) is not None:
-            return f"{m.group(1)}15"
-        pfx = m.group(2)
-        vn = int(m.group(3))
+        if rename_leg32_x8:
+            if m.group(1) is not None:
+                return f"{m.group(1)}15"
+            pfx = m.group(2)
+            vn = int(m.group(3))
+        else:
+            pfx = m.group(1)
+            vn = int(m.group(2))
         return f"{pfx}{vmap.get(vn, vn)}"
 
     out_lines: list[str] = []
@@ -551,7 +554,6 @@ def rename_legacy32_asm(asm_text: str) -> tuple[str, bool]:
             out_lines.append(code_part + sep + comment)
             continue
         if ":" in code_part and not code_part.lstrip().startswith(":"):
-            # Preserve any leading label token untouched before `:`
             first_ws = code_part.strip().split(None, 1)[0]
             if first_ws.endswith(":"):
                 lbl_part, colon, rest_part = code_part.partition(":")
@@ -564,8 +566,16 @@ def rename_legacy32_asm(asm_text: str) -> tuple[str, bool]:
     return "\n".join(out_lines) + "\n", True
 
 
+def isolate_pure_int_asm(asm_text: str, is_legacy32: bool = False) -> tuple[str, bool]:
+    return rewrite_tier3_asm(asm_text, strict_v24_31=True, rename_leg32_x8=is_legacy32)
+
+
+def rename_legacy32_asm(asm_text: str) -> tuple[str, bool]:
+    return rewrite_tier3_asm(asm_text, strict_v24_31=False, rename_leg32_x8=True)
+
+
 def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path = OBJDUMP_BIN,
-                    legacy32_x87_clean: bool = False) -> dict:
+                    legacy32_x87_clean: bool = False, pure_int_v24_only: bool = False) -> dict:
     """Use llvm-objdump to audit every instruction in <loop>.o and collect exact clobbered reg masks."""
     res = subprocess.run(
         [str(objdump_bin), "-d", "--no-show-raw-insn", str(obj_path)],
@@ -609,9 +619,14 @@ def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path 
         for vm in re.finditer(r"\b[vqdsbh]([0-9]{1,2})\b", ops):
             v = int(vm.group(1))
             if v <= 31:
+                if pure_int_v24_only and v < 24:
+                    raise RuntimeError(f"Pure-integer Tier-3 loop touched guest-visible v{v} (must stay in v24..v31): {line}")
                 if legacy32_x87_clean and 8 <= v <= 15:
                     raise RuntimeError(f"Legacy32 static x87 rename left forbidden v{v} (d8..d15) in LLVM output: {line}")
                 vreg_mask |= (1 << v)
+
+    if pure_int_v24_only and (vreg_mask & 0x00FFFFFF) != 0:
+        raise RuntimeError(f"Pure-integer Tier-3 loop vreg_mask=0x{vreg_mask:08x} touched v0..v23")
 
     # Also treat x0 as always clobbered (carries &T3State in and exit_id out)
     gpr_mask |= 1
@@ -707,7 +722,12 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     save_ymm_hi = (clob_vreg >> 16) & 0xFF  # v16..v23
     save_x19 = bool(clob_gpr & (1 << 19))
     guest_uses_fp_simd = bool((xmm_read | xmm_write) != 0 or uses_vex)
-    llvm_uses_fp_simd = bool(clob_vreg != 0 or save_xmms != 0 or save_ymm_hi != 0)
+    if not guest_uses_fp_simd:
+        if (clob_vreg & 0x00FFFFFF) != 0 or save_xmms != 0 or save_ymm_hi != 0:
+            raise RuntimeError(
+                f"Pure-integer Tier-3 loop at 0x{meta.get('head_rip', 0):x} violated v24..v31 isolation "
+                f"(clob_vreg=0x{clob_vreg:08x}, save_xmms=0x{save_xmms:x}, save_ymm_hi=0x{save_ymm_hi:x})"
+            )
 
     def emit_x16_t3state() -> None:
         emit(enc_add_imm(16, 18, 8, shift12=True))  # x16 = x18 + 0x8000
@@ -789,16 +809,12 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
 
     bail_fixups: list[tuple[str, int, int]] = []  # (kind, site, reg)
 
-    # CR0.TS=1 (EC=0x07 #NM) safety BEFORE touching any guest register or q0..q15:
-    # - Real guest SSE/AVX loops MUST trap #NM cleanly at head_rip (word +4, NZCV & x0..x15 pristine).
-    # - Pure-integer loops auto-vectorized by LLVM into NEON MUST NEVER raise spurious #NM (which
-    #   bugchecks Windows XP _KiTrap07 with STOP 0x12 in CPL=0); bail out to Tier-1 if CR0.TS == 1!
-    if guest_uses_fp_simd:
-        emit(enc_fmov_x_d(20, 0))
-    elif llvm_uses_fp_simd:
-        emit(enc_ldr_w(22, 18, CTX_CR0_OFF))
-        s_ts = emit(0)
-        bail_fixups.append(("tbnz_w3", s_ts, 22))
+    # Zero-Trap Dual-View Lazy-FPU invariant:
+    # - CPACR_EL1.FPEN=3 is permanently enabled.
+    # - Pure-integer Tier-3 loops (`not guest_uses_fp_simd`) isolate all NEON strictly to scratch v24..v31
+    #   (0 guest XMM/YMM/x87 touches, 0 CR0.TS checks/bailouts, full NEON speed under both TS=0 and TS=1).
+    # - Guest-FP/SIMD Tier-3 loops (`guest_uses_fp_simd`, tagged T3BIN_FLAG_GUEST_FP) attach ONLY in TS=0&&EM=0
+    #   views (0 fmov/CR0 checks!), while TS=1/EM=1 views stay in Tier-1 and deliver exact #NM/#UD.
 
     if chunk_ok:
         # Guard: if counter == 0 (2^64 or 2^32 wraps in dec;jnz), bail out immediately to Tier-1
@@ -990,6 +1006,7 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
         "span_bytes": meta["span_bytes"],
         "compat": compat or legacy32,
         "legacy32": legacy32,
+        "guest_uses_fp_simd": guest_uses_fp_simd,
         "has_internal_jmp": has_internal_jmp,
         "has_bailout": bool(bail_fixups),
         "page_hex": meta["page_hex"],
@@ -1050,59 +1067,84 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
         check=True,
     )
 
-    # 2. Run LLVM 23 llc -> ARM64 Mach-O object (with zero-overhead static x8/x9/v8..v15 renaming in Legacy32!)
+    # 2. Run LLVM 23 llc -> ARM64 Mach-O object:
+    #    - Pure-integer loops (`not guest_uses_fp_simd`, across x64, WOW64, AND Legacy32): auto-vectorize with NEON
+    #      and statically remap ALL vector registers strictly into scratch `v24..v31` (plus `x8->x15` in Legacy32).
+    #      If a pure-int loop exceeds 8 live vector registers or uses a 4-bit `.h[lane]` v0..v15-only indexed op,
+    #      fall back cleanly to `,-neon` scalar GPRs so `v0..v23` remain 100% untouched.
+    #    - Guest-FP/SIMD loops (`guest_uses_fp_simd`): in Legacy32 remap `v8..v15` + `x8->x15`; in x64/WOW64 emit `.o` directly.
     base_mattr = "+reserve-x18,+reserve-x26,+reserve-x27,+reserve-x28"
-    # Unanchored multi-BB OP_JMP pure-integer diamond loops (including stack fixed_mem_ok like lzma_mix_32)
-    # attach as T3BIN_FLAG_AS_T1 without a t1_patch+1 bailout target: keep scalar GPRs (-neon)
-    # so CR0.TS=1 never traps EC=0x07 and T3BIN_FLAG_AS_T1 stays enabled!
-    no_neon_attr = ""
-    if (
-        bool(meta.get("has_internal_jmp", False))
-        and not (meta.get("xmm_read_mask", 0) or meta.get("xmm_write_mask", 0) or meta.get("uses_vex", False))
-    ):
-        no_neon_attr = ",-neon"
-
+    guest_uses_fp_simd = bool(
+        meta.get("xmm_read_mask", 0) or meta.get("xmm_write_mask", 0) or meta.get("uses_vex", False)
+    )
     legacy32_x87_clean = False
-    if is_legacy32:
-        mattr_ren = base_mattr + ",+reserve-x9,+reserve-x15" + no_neon_attr
+
+    def try_asm_pipeline(mattr: str, strict_v24_31: bool) -> bool:
         subprocess.run([
             str(llc_bin),
             "-mtriple=arm64-apple-macosx",
             f"-mcpu={mcpu}",
-            f"-mattr={mattr_ren}",
+            f"-mattr={mattr}",
             "-fp-contract=off",
             "-aarch64-enable-promote-const=false",
             "-filetype=asm",
             str(opt_ll),
             "-o", str(asm_s),
         ], check=True)
-        rewritten, ok = rename_legacy32_asm(asm_s.read_text())
-        if ok:
-            ren_s.write_text(rewritten)
-            mc_res = subprocess.run([
-                str(mc_bin),
-                "-triple=arm64-apple-macosx",
-                f"-mcpu={mcpu}",
-                "-filetype=obj",
-                str(ren_s),
-                "-o", str(obj_o),
-            ], capture_output=True, text=True)
-            if mc_res.returncode == 0:
-                legacy32_x87_clean = True
-
-    if not legacy32_x87_clean:
-        mattr_obj = base_mattr + (",+reserve-x9" if is_legacy32 else "") + no_neon_attr
-        subprocess.run([
-            str(llc_bin),
-            "-mtriple=arm64-apple-macosx",
+        rewritten, ok = rewrite_tier3_asm(
+            asm_s.read_text(),
+            strict_v24_31=strict_v24_31,
+            rename_leg32_x8=is_legacy32,
+        )
+        if not ok:
+            return False
+        ren_s.write_text(rewritten)
+        mc_res = subprocess.run([
+            str(mc_bin),
+            "-triple=arm64-apple-macosx",
             f"-mcpu={mcpu}",
-            f"-mattr={mattr_obj}",
-            "-fp-contract=off",
-            "-aarch64-enable-promote-const=false",
             "-filetype=obj",
-            str(opt_ll),
+            str(ren_s),
             "-o", str(obj_o),
-        ], check=True)
+        ], capture_output=True, text=True)
+        return mc_res.returncode == 0
+
+    if not guest_uses_fp_simd:
+        leg_gpr_attr = ",+reserve-x9,+reserve-x15" if is_legacy32 else ""
+        if try_asm_pipeline(base_mattr + leg_gpr_attr, strict_v24_31=True):
+            if is_legacy32:
+                legacy32_x87_clean = True
+        elif is_legacy32 and try_asm_pipeline(base_mattr + leg_gpr_attr + ",-neon", strict_v24_31=True):
+            legacy32_x87_clean = True
+        else:
+            mattr_scalar = base_mattr + (",+reserve-x9" if is_legacy32 else "") + ",-neon"
+            subprocess.run([
+                str(llc_bin),
+                "-mtriple=arm64-apple-macosx",
+                f"-mcpu={mcpu}",
+                f"-mattr={mattr_scalar}",
+                "-fp-contract=off",
+                "-aarch64-enable-promote-const=false",
+                "-filetype=obj",
+                str(opt_ll),
+                "-o", str(obj_o),
+            ], check=True)
+    else:
+        if is_legacy32 and try_asm_pipeline(base_mattr + ",+reserve-x9,+reserve-x15", strict_v24_31=False):
+            legacy32_x87_clean = True
+        else:
+            mattr_obj = base_mattr + (",+reserve-x9" if is_legacy32 else "")
+            subprocess.run([
+                str(llc_bin),
+                "-mtriple=arm64-apple-macosx",
+                f"-mcpu={mcpu}",
+                f"-mattr={mattr_obj}",
+                "-fp-contract=off",
+                "-aarch64-enable-promote-const=false",
+                "-filetype=obj",
+                str(opt_ll),
+                "-o", str(obj_o),
+            ], check=True)
 
     # 3. Extract raw ARM64 code + resolve any local constant pool
     fn_words, pool_words = parse_macho_arm64_obj(obj_o)
@@ -1110,12 +1152,13 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
     # 3b. Hard post-compile verifier: reject ANY zero-offset self-branch (e.g. LICM-hoisted `b #0`)
     verify_no_self_branches(fn_words, int(meta.get("head_rip", 0)))
 
-    # 4. Audit EVERY instruction with llvm-objdump (exact clobbered regs + zero forbidden insns)
+    # 4. Audit EVERY instruction with llvm-objdump (exact clobbered regs + zero forbidden insns + strict v24..v31 on pure-int)
     audit = analyze_objdump(
         obj_o,
         had_rewritten_adrp=(len(pool_words) > 0),
         objdump_bin=objdump_bin,
         legacy32_x87_clean=legacy32_x87_clean,
+        pure_int_v24_only=(not guest_uses_fp_simd),
     )
 
     # 5. Assemble HVDBT EL0 wrapper + exit stubs + bailout + embedded LLVM body
@@ -1136,6 +1179,8 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
             t3_flags |= 2
         if t3bin["legacy32"]:
             t3_flags |= 4 | 2
+        if t3bin["guest_uses_fp_simd"]:
+            t3_flags |= 8
         bf.write(struct.pack(
             "<8sQHHHHIII",
             b"HVDBTT3B",
