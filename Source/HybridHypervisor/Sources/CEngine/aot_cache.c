@@ -842,8 +842,16 @@ void aot_clear_frame_hashes(AotCache *c) {
 
 // ---- Lookup & Recording ----
 
-bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
-    if (!c || !key || key->abi_hash != c->abi_hash)
+static inline bool aot_prio_allowed_for_tier(uint32_t prio, uint32_t mode_bits, int max_tier) {
+    if (prio >= AOT_PRIO_TIER3 && max_tier < 3)
+        return false;
+    if (((mode_bits & AOT_MODE_IS_T2) != 0 || prio == AOT_PRIO_TIER2) && max_tier < 2)
+        return false;
+    return true;
+}
+
+bool aot_lookup_tiered(AotCache *c, const AotKey *key, int max_tier, AotBlockView *out_view) {
+    if (!c || !key || key->abi_hash != c->abi_hash || max_tier < 1)
         return false;
     uint64_t kh = aot_hash_key(key);
     __atomic_fetch_add(&c->stats.lookups, 1ULL, __ATOMIC_RELAXED);
@@ -851,7 +859,7 @@ bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
     // If an in-session AOT_PRIO_TIER3 upgrade superseded a disk record, check staging table first.
     if (__builtin_expect(__atomic_load_n(&c->stage_has_override, __ATOMIC_ACQUIRE), 0)) {
         const AotDiskRecordHeader *staged_ov = aot_stage_find_lockfree(c, key, kh);
-        if (staged_ov) {
+        if (staged_ov && aot_prio_allowed_for_tier(staged_ov->priority, key->mode_bits, max_tier)) {
             if (out_view)
                 aot_view_from_hdr(staged_ov, out_view);
             if (staged_ov->priority == AOT_PRIO_TIER3) {
@@ -868,7 +876,8 @@ bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
 
     // Lock-free fast path 1: immutable read-only mmap'd disk index.
     AotBlockView dv;
-    if (aot_disk_find(c, key, kh, &dv)) {
+    if (aot_disk_find(c, key, kh, &dv) &&
+        aot_prio_allowed_for_tier(dv.priority, key->mode_bits, max_tier)) {
         if (out_view)
             *out_view = dv;
         if (dv.priority == AOT_PRIO_TIER3) {
@@ -884,7 +893,7 @@ bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
 
     // Lock-free fast path 2: immutable-record in-memory staging table.
     const AotDiskRecordHeader *staged = aot_stage_find_lockfree(c, key, kh);
-    if (staged) {
+    if (staged && aot_prio_allowed_for_tier(staged->priority, key->mode_bits, max_tier)) {
         if (out_view)
             aot_view_from_hdr(staged, out_view);
         if (staged->priority == AOT_PRIO_TIER3) {
@@ -900,6 +909,10 @@ bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
 
     __atomic_fetch_add(&c->stats.misses, 1ULL, __ATOMIC_RELAXED);
     return false;
+}
+
+bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
+    return aot_lookup_tiered(c, key, 3, out_view);
 }
 
 bool aot_record(AotCache *c, const AotBlockView *view) {

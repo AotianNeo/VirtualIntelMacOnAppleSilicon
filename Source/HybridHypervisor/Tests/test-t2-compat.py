@@ -597,6 +597,88 @@ test_shift_alu_edge:
     popl %ebp
     ret
 
+/* ---- Test 11: 32-bit IV-Fold + LICM + 0xFFFFF000 4 GiB Wrap Safety + Scaled-Index Bt4 LDP/STP ---- */
+.balign 16
+test_32bit_iv_licm_wrap_and_scaled_ldp:
+    pushl %ebp
+    movl %esp, %ebp
+    subl $16, %esp
+    /* Seed LICM invariant struct at 0x00030700 and 64-word array at 0x00030800 */
+    movl $0x00030700, %ebx
+    movl $0x13572468, 8(%ebx)
+    movl $0x00030800, %edi
+    xorl %ecx, %ecx
+.Lseed11:
+    leal 0x1001(,%ecx,8), %eax
+    movl %eax, (%edi,%ecx,8)
+    xorl $0x5A5AA5A5, %eax
+    movl %eax, 4(%edi,%ecx,8)
+    incl %ecx
+    cmpl $32, %ecx
+    jl .Lseed11
+
+    /* 11A) Scaled-index [base + idx*8 + 0/+4] STP & LDP pair loop (7z Bt4 son[cur*2..+1]) */
+    xorl %edx, %edx
+    xorl %esi, %esi
+.Lbt4_ldp_loop:
+    movl (%edi,%edx,8), %eax
+    movl 4(%edi,%edx,8), %ecx
+    addl $0x01010101, %eax
+    xorl $0x02020202, %ecx
+    movl %eax, (%edi,%edx,8)
+    movl %ecx, 4(%edi,%edx,8)
+    addl %eax, %esi
+    xorl %ecx, %esi
+    incl %edx
+    cmpl $32, %edx
+    jl .Lbt4_ldp_loop
+    movl %esi, 0x0003019C
+
+    /* 11B) Seed top page 0xFFFFF000 (+0xFF0..0xFFF) and page 0 (+0x000..0x01F) for 4 GiB wrap test! */
+    movl $0xFFFFFFF0, %edi
+    movl $0x11110001, (%edi)
+    movl $0x22220002, 4(%edi)
+    movl $0x33330003, 8(%edi)
+    movl $0x44440004, 12(%edi)
+    xorl %edi, %edi
+    movl $0x55550005, (%edi)
+    movl $0x66660006, 4(%edi)
+    movl $0x77770007, 8(%edi)
+    movl $0x88880008, 12(%edi)
+    movl $0x99990009, 16(%edi)
+    movl $0xAAAA000A, 20(%edi)
+
+    /* First run 64 normal iterations at 0x00030800 so T2 promotes .Liv32_wrap_loop with 4x iv_fold + licm_ptr! */
+    movl $0x00030800, %esi
+    movl $64, %ecx
+    xorl %eax, %eax
+    call fn_iv32_licm_sum
+    movl %eax, 0x000301A0
+
+    /* Now run the EXACT SAME promoted 4x iv_fold loop across 0xFFFFFFF4 -> 0x00000014 (4 GiB wrap!) */
+    movl $0xFFFFFFF4, %esi
+    movl $8, %ecx
+    xorl %eax, %eax
+    call fn_iv32_licm_sum
+    xorl %esi, %eax            /* mixes exact wrapped final %esi (MUST be 0x00000014!) */
+    movl %eax, 0x000301A4
+
+    movl %ebp, %esp
+    popl %ebp
+    ret
+
+.balign 16
+fn_iv32_licm_sum:
+.balign 16
+.Liv32_wrap_loop:
+    movl 8(%ebx), %edx         /* loop-invariant pointer load -> 32-bit LICM */
+    xorl (%esi), %edx          /* IV-folded 32-bit load */
+    addl %edx, %eax
+    addl $4, %esi
+    decl %ecx
+    jnz .Liv32_wrap_loop
+    ret
+
 .balign 16
 user_main:
     call test_stk4_trap
@@ -609,6 +691,7 @@ user_main:
     call test_prev_page_inline
     call test_winrar_2inner
     call test_shift_alu_edge
+    call test_32bit_iv_licm_wrap_and_scaled_ldp
 
     movl $0xCAFE3202, %eax
     outl %eax, $0xF4
@@ -711,13 +794,16 @@ int main(int argc, char **argv) {
     gdt[4] = make_desc(0, 0xFFFFFu, 0xF2, 0xC); /* 0x20 R3 data */
     gdt[5] = make_desc(0x00012000u, 0x67u, 0x89, 0x0); /* 0x28 TSS */
 
-    /* Non-PAE PD at 0x20000, PT0 at 0x21000: map 0..2MB except 0x00090000; map 0x102..0x109 R/O user to test KEY_USER_FRAME */
+    /* Non-PAE PD at 0x20000, PT0 at 0x21000: map 0..2MB except 0x00090000; map 0x102..0x109 R/O user to test KEY_USER_FRAME.
+     * Also map virtual page 0xFFFFF000 (PD[0x3FF] -> PT_top at 0x22000, PT_top[0x3FF] -> physical 0x00040000) for 32-bit 4 GiB wrap test! */
     w32(ram, 0x00020000u, 0x00021007u);
     for (uint32_t i = 0; i < 512; i++) {
         if (i == 0x90u) continue;
         uint32_t flags = (i >= 0x102u && i <= 0x109u) ? 5u : 7u;
         w32(ram, 0x00021000u + i * 4, (i << 12) | flags);
     }
+    w32(ram, 0x00020000u + 0x3FFu * 4u, 0x00022007u);
+    w32(ram, 0x00022000u + 0x3FFu * 4u, 0x00040007u);
 
     EngineX86State st = {0};
     st.rip = 0x00100000u;
@@ -745,7 +831,7 @@ int main(int argc, char **argv) {
     }
 
     printf("RESULTS");
-    for (uint32_t off = 0x00030100u; off <= 0x00030198u; off += 4)
+    for (uint32_t off = 0x00030100u; off <= 0x000301A4u; off += 4)
         printf(" %08x", r32(ram, off));
     printf("\n");
     TrStats ts = tr_stats();
@@ -867,16 +953,21 @@ def main() -> int:
         pair64 = stat_val(summary_line, 'pair64')
         inline = stat_val(summary_line, 'inline')
         x87_loops = stat_val(summary_line, 'x87')
+        iv_fold32 = stat_val(summary_line, 'iv_fold')
+        licm_ptr32 = stat_val(summary_line, 'licm_ptr')
+        ldp_stp32 = stat_val(summary_line, 'ldp_stp')
         compiled = stat_val(summary_line, 'compiled')
+        wrap_res = int(vals[1 + 0xA4 // 4], 16)     # 0x000301A4 (32-bit 0xFFFFF000 -> 0x00000014 wrap result)
         aot_hit_t1 = stat_val(aot_warm_out, 'hits_t1')
         aot_hit_t2 = stat_val(aot_warm_out, 'hits_t2')
         aot_reloc_fail = stat_val(aot_warm_out, 'reloc_fail')
 
-        print(f't2-eager stats: compiled={compiled} stk_promo={stk_promo} pair64={pair64} inline={inline} x87={x87_loops} pf_trap={pf_cnt} esp=0x{esp_after:08x} neg=0x{neg_alias_val:08x} esp_prev=0x{esp_prev_pg:08x} wr2=0x{wr_2inner:08x} sae=(0x{sae_res1:08x},0x{sae_res2:08x})')
+        print(f't2-eager stats: compiled={compiled} stk_promo={stk_promo} pair64={pair64} inline={inline} x87={x87_loops} iv_fold={iv_fold32} licm_ptr={licm_ptr32} ldp_stp={ldp_stp32} wrap=0x{wrap_res:08x} pf_trap={pf_cnt} esp=0x{esp_after:08x} neg=0x{neg_alias_val:08x} esp_prev=0x{esp_prev_pg:08x} wr2=0x{wr_2inner:08x} sae=(0x{sae_res1:08x},0x{sae_res2:08x})')
         print(f'aot-cold: {aot_cold_out.splitlines()[-1]}')
         print(f'aot-warm: {aot_warm_out.splitlines()[-1]}')
         if (pf_cnt != 2 or neg_alias_val != 0xCAFE0006 or compiled < 12 or stk_promo < 6 or pair64 <= 0 or
-                inline < 3 or x87_loops <= 0 or aot_hit_t1 <= 0 or aot_reloc_fail != 0):
+                inline < 3 or x87_loops <= 0 or iv_fold32 < 1 or licm_ptr32 < 1 or ldp_stp32 < 2 or
+                aot_hit_t1 <= 0 or aot_reloc_fail != 0):
             sys.stderr.write(f'FAIL telemetry assertion!\n--- t2_err ---\n{t2_err}\n--- aot_warm_out ---\n{aot_warm_out}\n')
             return 1
 

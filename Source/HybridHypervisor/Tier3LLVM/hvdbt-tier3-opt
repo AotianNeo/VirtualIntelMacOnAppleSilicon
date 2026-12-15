@@ -193,6 +193,10 @@ def main() -> int:
     ap.add_argument("--tools-dir", type=Path, help="Directory containing prebuilt t3_lift and t3_aot_inject")
     ap.add_argument("--llvm-bin", type=Path, help="Path to LLVM bin directory (opt, llc, llvm-objdump)")
     ap.add_argument("--no-chunk", action="store_true", help="Disable page-safe chunk loop in wrapper")
+    ap.add_argument("--profitability-gate", action="store_true",
+                    help="Enforce Tier-3 static profitability gate even with explicit --syms/--rips")
+    ap.add_argument("--no-profitability-gate", action="store_true",
+                    help="Disable Tier-3 static profitability gate during PE auto-scan")
     ap.add_argument("--work-dir", type=Path, help="Keep intermediate .ll/.opt.ll/.o/.t3bin.json here")
     ap.add_argument("--progress-json", action="store_true", help="Emit single-line JSON progress updates to stdout")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -405,6 +409,12 @@ def main() -> int:
         keep_temps = bool(args.work_dir)
         max_workers = max(1, min(args.jobs, lifted_total))
 
+        use_prof_gate = (
+            (auto_pe_scan or args.profitability_gate)
+            and (not args.no_profitability_gate)
+            and (os.environ.get("LC_HVDBT_T3_NO_GATE") != "1")
+        )
+
         def _run_one(job: tuple[Path, Path, Path]) -> Path:
             ll_p, meta_p, out_j = job
             t3_compile.compile_loop(
@@ -414,6 +424,7 @@ def main() -> int:
                 keep_temps=keep_temps,
                 verbose=args.verbose,
                 llvm_bin=args.llvm_bin,
+                profitability_gate=use_prof_gate,
             )
             return out_j.with_suffix(".t3bin")
 

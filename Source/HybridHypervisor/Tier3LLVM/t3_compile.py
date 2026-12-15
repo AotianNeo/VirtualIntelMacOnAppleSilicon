@@ -605,8 +605,15 @@ def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path 
     vreg_mask = 0
     uses_sp = False
     neon_ops: dict[str, int] = {}
+    hw_scalar_ops: dict[str, int] = {}
     insn_cnt = 0
     forbidden_mnems = {"svc", "hvc", "smc", "brk", "hlt", "mrs", "msr", "bl", "blr", "br"}
+    hw_scalar_mnems = {
+        "crc32b", "crc32h", "crc32w", "crc32x",
+        "crc32cb", "crc32ch", "crc32cw", "crc32cx",
+        "rbit", "clz", "cls", "cnt", "ctz",
+        "udiv", "sdiv", "umulh", "smulh",
+    }
     reserved_gprs = {18, 26, 27, 28}
     if legacy32_x87_clean:
         reserved_gprs |= {8, 9}
@@ -625,8 +632,12 @@ def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path 
             raise RuntimeError(f"Forbidden instruction '{mnem}' in LLVM output: {line}")
 
         if mnem in ("fmla.4s", "fmla.2d", "fmul.4s", "fmul.2d", "fadd.4s", "fadd.2d",
-                    "add.4s", "add.2d", "addv.4s", "csel", "csinc", "csinv", "madd", "msub"):
+                    "add.4s", "add.2d", "addv.4s", "csel", "csinc", "csinv", "madd", "msub") or (
+            "." in mnem and not mnem.startswith("b.")
+        ):
             neon_ops[mnem] = neon_ops.get(mnem, 0) + 1
+        if mnem in hw_scalar_mnems:
+            hw_scalar_ops[mnem] = hw_scalar_ops.get(mnem, 0) + 1
 
         if re.search(r"\bsp\b", ops):
             uses_sp = True
@@ -656,6 +667,7 @@ def analyze_objdump(obj_path: Path, had_rewritten_adrp: bool, objdump_bin: Path 
         "vreg_mask": vreg_mask,
         "uses_sp": uses_sp,
         "neon_ops": neon_ops,
+        "hw_scalar_ops": hw_scalar_ops,
         "disasm": res.stdout,
     }
 
@@ -735,9 +747,15 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
     # - Fallback (`need_x87_mode_sync=True`, e.g. all 32 vector regs full): save/restore x8/x9 and temporarily
     #   flush/clear MON_FP_RES_X87 across fn_words.
     need_x87_mode_sync = bool(legacy32 and not legacy32_x87_clean)
-    save_gprs = (gpr_read | gpr_write | clob_gpr) & 0xFFFF
+    arch_gpr_mask = (0x00FF | (0x0300 if need_x87_mode_sync else 0)) if legacy32 else 0xFFFF
+    guest_rd_mask = (gpr_read & 0x00FF) if is_32 else (gpr_read & 0xFFFF)
+    guest_wr_mask = (gpr_write & 0x00FF) if is_32 else (gpr_write & 0xFFFF)
+    clob_arch = (clob_gpr | 1) & arch_gpr_mask
+    restore_gprs = (guest_wr_mask | clob_arch) & arch_gpr_mask
+    save_gprs = (guest_rd_mask | restore_gprs) & arch_gpr_mask
     if need_x87_mode_sync:
         save_gprs |= (1 << 8) | (1 << 9)
+        restore_gprs |= (1 << 8) | (1 << 9)
     save_xmms = (xmm_read | xmm_write | clob_vreg) & 0xFFFF
     save_ymm_hi = (clob_vreg >> 16) & 0xFF  # v16..v23
     save_x19 = bool(clob_gpr & (1 << 19))
@@ -803,9 +821,9 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
             emit(enc_ldr_x(19, 16, T3_OFF_X19))
         # Restore R_PF (x21), R_AF (x25)
         emit(enc_ldp_x(21, 25, 16, T3_OFF_PFR))
-        # Restore guest GPRs (x0..x15)
+        # Restore modified/clobbered guest GPRs (x0..x15; x10..x15 never touched on Legacy32)
         for p in range(0, 16, 2):
-            if save_gprs & (3 << p):
+            if restore_gprs & (3 << p):
                 emit(enc_ldp_x(p, p + 1, 16, p * 8))
         # Guarantee zero upper 32 bits on modified 32-bit architectural GPRs (x0..x7)
         if is_32:
@@ -1073,8 +1091,11 @@ def emit_wrapper_and_link(meta: dict, fn_words: list[int], pool_words: list[int]
             "legacy32": legacy32,
             "legacy32_x87_static_clean": bool(legacy32 and legacy32_x87_clean),
             "neon_ops": audit["neon_ops"],
+            "hw_scalar_ops": audit.get("hw_scalar_ops", {}),
+            "has_vector_regs": bool(clob_vreg != 0),
             "lit_pool_words": len(pool_words),
             "save_gprs_mask": save_gprs,
+            "restore_gprs_mask": restore_gprs,
             "save_xmms_mask": save_xmms,
             "save_ymm_hi_mask": save_ymm_hi,
         },
@@ -1096,10 +1117,38 @@ def verify_no_self_branches(fn_words: list[int], head_rip: int) -> None:
             raise RuntimeError(f"Refusing Tier-3 loop at 0x{head_rip:x}: LLVM emitted `tbz/tbnz #0` self-branch at word {idx}")
 
 
+def check_profitability_gate(meta: dict, audit: dict, guest_uses_fp_simd: bool) -> None:
+    """Reject scalar loops where T3State marshaling + chunk wrapper costs more than Tier-1/Tier-2."""
+    head_rip = int(meta.get("head_rip", 0))
+    has_vec = bool(audit.get("vreg_mask", 0) != 0) or guest_uses_fp_simd
+    if has_vec:
+        return
+    hw_ops = audit.get("hw_scalar_ops", {})
+    x86_insns = int(meta.get("x86_insn_count", 0))
+    has_mem = bool(meta.get("has_mem_ops", False))
+    has_ijmp = bool(meta.get("has_internal_jmp", False))
+    exits = meta.get("exits", [])
+    arm_insns = int(audit.get("insn_count", 0))
+
+    # Hardware-accelerated scalar instructions (CRC32, UDIV/SDIV, RBIT/CLZ, UMULH/SMULH)
+    if hw_ops and x86_insns >= 4:
+        return
+
+    # Dense pure-register arithmetic / branchless-if-converted CRC/ALU loops (0 memory probes, 1 exit)
+    if (not has_mem) and len(exits) == 1 and x86_insns >= 10 and arm_insns <= x86_insns * 3:
+        return
+
+    raise RuntimeError(
+        f"Tier-3 profitability gate rejected scalar loop at 0x{head_rip:x} "
+        f"(x86={x86_insns}, arm={arm_insns}, mem={int(has_mem)}, ijmp={int(has_ijmp)}, vec=0, hw_ops=0)"
+    )
+
+
 def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
                  mcpu: str = "apple-m4", opt_pipeline: str = "default<O3>",
                  disable_chunking: bool = False, keep_temps: bool = False,
-                 verbose: bool = False, llvm_bin: Path | None = None) -> dict:
+                 verbose: bool = False, llvm_bin: Path | None = None,
+                 profitability_gate: bool = False) -> dict:
     bin_dir = Path(llvm_bin) if llvm_bin else LLVM_BIN
     opt_bin = bin_dir / "opt"
     llc_bin = bin_dir / "llc"
@@ -1213,6 +1262,17 @@ def compile_loop(ll_path: Path, meta_path: Path, out_json: Path,
         pure_int_v24_only=(not guest_uses_fp_simd),
     )
 
+    if profitability_gate and os.environ.get("LC_HVDBT_T3_NO_GATE") != "1":
+        try:
+            check_profitability_gate(meta, audit, guest_uses_fp_simd)
+        except Exception:
+            if not keep_temps:
+                opt_ll.unlink(missing_ok=True)
+                asm_s.unlink(missing_ok=True)
+                ren_s.unlink(missing_ok=True)
+                obj_o.unlink(missing_ok=True)
+            raise
+
     # 5. Assemble HVDBT EL0 wrapper + exit stubs + bailout + embedded LLVM body
     t3bin = emit_wrapper_and_link(
         meta, fn_words, pool_words, audit,
@@ -1281,12 +1341,15 @@ def main() -> int:
     ap.add_argument("--opt-passes", default="default<O3>")
     ap.add_argument("--llvm-bin", type=Path, help="Path to LLVM bin directory containing opt/llc/llvm-objdump")
     ap.add_argument("--no-chunk", action="store_true")
+    ap.add_argument("--profitability-gate", action="store_true",
+                    help="Reject unvectorized scalar memory/branchy loops where T3 wrapper overhead dominates")
     ap.add_argument("--keep-temps", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
     compile_loop(args.ll, args.meta, args.out, mcpu=args.mcpu,
                  opt_pipeline=args.opt_passes, disable_chunking=args.no_chunk,
-                 keep_temps=args.keep_temps, verbose=args.verbose, llvm_bin=args.llvm_bin)
+                 keep_temps=args.keep_temps, verbose=args.verbose, llvm_bin=args.llvm_bin,
+                 profitability_gate=args.profitability_gate)
     return 0
 
 

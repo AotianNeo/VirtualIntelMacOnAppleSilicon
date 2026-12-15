@@ -1139,7 +1139,7 @@ static bool t2_is_pure_load(const Insn *in, bool *out_is_vec, u8 *out_dst, int *
 
 static bool t2_mem_provably_disjoint(const Insn *a, int a_bytes, const Insn *b, int b_bytes) {
     if (!a->memop || !b->memop || a->riprel || b->riprel || a->no_base || b->no_base ||
-        a->seg != b->seg || a->addr32 || b->addr32 || a->addr16 || b->addr16 || a->vsib || b->vsib)
+        a->seg != b->seg || t2_addr32_bad(a) || t2_addr32_bad(b) || a->addr16 || b->addr16 || a->vsib || b->vsib)
         return false;
     if (a->base != b->base || a->no_index != b->no_index)
         return false;
@@ -1155,7 +1155,7 @@ static bool t2_mem_provably_disjoint(const Insn *a, int a_bytes, const Insn *b, 
 static bool t2_insn_iv_addr_only(const Insn *in, u8 r, i64 *out_scale_mult) {
     if (t2_insn_written_gprs(in) & (1u << r))
         return false;
-    if ((!in->memop && in->op != OP_LEA) || in->riprel || in->seg || in->addr32 || in->addr16 || in->vsib)
+    if ((!in->memop && in->op != OP_LEA) || in->riprel || in->seg || t2_addr32_bad(in) || in->addr16 || in->vsib)
         return false;
     i64 mult = 0;
     if (!in->no_base && in->base == r)
@@ -1317,10 +1317,10 @@ static bool t2_collect_licm_alias_guards(const Insn *body, const u8 *b_kind, int
                 goto fail;
             continue;
         }
-        if (in->seg || in->addr32 || in->addr16 || in->vsib)
+        if (in->seg || t2_addr32_bad(in) || in->addr16 || in->vsib)
             goto fail;
         if (in->no_base && in->no_index) {
-            u64 abs_pg = (u64)in->disp & ~0xFFFULL;
+            u64 abs_pg = (tr_compat ? (u64)(u32)in->disp : (u64)in->disp) & ~0xFFFULL;
             if (ref_reg == 0xFF) {
                 if (abs_pg == ref_abs_page)
                     goto fail;
@@ -1384,7 +1384,7 @@ static bool t2_try_emit_ldp_stp_pair(const Insn *in, const Insn *nx) {
         in->addr16 || nx->addr16 || in->no_base || nx->no_base || in->base != nx->base ||
         in->no_index != nx->no_index)
         return false;
-    if (!in->no_index && (tr_compat || in->index != nx->index || in->scale != nx->scale))
+    if (!in->no_index && (in->index != nx->index || in->scale != nx->scale))
         return false;
     if (!(tr_cpl == 3 || in->base == 4 || in->base == 5 || tr_t2_same_page_mem))
         return false;
@@ -1412,7 +1412,7 @@ static bool t2_try_emit_ldp_stp_pair(const Insn *in, const Insn *nx) {
             return false;
         int ea_reg = in->base;
         if (!in->no_index) {
-            add_reg(1, 0, 0, S0, in->base, in->index, in->scale);
+            add_reg(!tr_compat, 0, 0, S0, in->base, in->index, in->scale);
             ea_reg = S0;
         }
         u32 imm7 = (u32)(lo_disp / sz) & 0x7fu;
@@ -1448,7 +1448,7 @@ static bool t2_try_emit_ldp_stp_pair(const Insn *in, const Insn *nx) {
             return false;
         int ea_reg = in->base;
         if (!in->no_index) {
-            add_reg(1, 0, 0, S0, in->base, in->index, in->scale);
+            add_reg(!tr_compat, 0, 0, S0, in->base, in->index, in->scale);
             ea_reg = S0;
         }
         u32 imm7 = (u32)(lo_disp / sz) & 0x7fu;
@@ -2522,28 +2522,45 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
             borrow_vregs[borrow_cnt++] = x87_plan.borrow_vreg[j];
     }
 
-    // Decide unroll factor: 4x for ultra-tight loops (<=10 insns), 2x up to 144 insns (within est_words*2<=2400), 1x up to 256 insns.
+    // Decide unroll factor with branch-density gating so branchy state machines (e.g. 7z LZMA bit-trees)
+    // never blow up Apple Silicon L1I/BTB while tight arithmetic/IV/SIMD/x87 loops unroll 4x or 2x.
     const Insn *latch = &body[bcnt - 1];
     bool clean_latch = !is_acyclic && (backedge_cnt == 1) && (b_kind[bcnt - 1] == T2_K_NORMAL) &&
                        (b_tgt[bcnt - 1] == -2) &&
                        (latch->op == OP_JMP || latch->op == OP_JCC ||
                         (latch->op == OP_JRCXZ && latch->sub == 2 && !latch->addr16));
+    int internal_br_cnt = 0;
+    int side_exit_cnt = 0;
+    for (int i = 0; i < bcnt - 1; i++) {
+        const Insn *bi = &body[i];
+        if (b_kind[i] == T2_K_NORMAL &&
+            (bi->op == OP_JCC || bi->op == OP_JRCXZ || bi->op == OP_JMP) &&
+            b_tgt[i] >= 0)
+            internal_br_cnt++;
+        if (b_tgt[i] == -1 || b_fall[i] == -1 || b_kind[i] == T2_K_COLD_EXIT)
+            side_exit_cnt++;
+    }
     int copies = 1;
     if (clean_latch && !has_inner) {
         if (prio_max) {
-            // Max-Aggression priority tier: prefer 4x unroll whenever bcnt <= 40 and code fits T2_MAX_CODE_WORDS.
             if (!t2_no_unroll4 && ic_inlined == 0 && ic_direct == 0 &&
-                bcnt <= 40 &&
+                internal_br_cnt == 0 && side_exit_cnt <= 1 &&
+                (bcnt <= 24 || (touched_vecs != 0 && bcnt <= 40)) &&
                 est_words * 4 <= (T2_MAX_CODE_WORDS - 2048) && bcnt * 4 <= T2_MAX_UNROLL_INSNS)
                 copies = 4;
-            else if (bcnt <= 256 && est_words * 2 <= (T2_MAX_CODE_WORDS - 2048) && bcnt * 2 <= T2_MAX_UNROLL_INSNS)
+            else if (internal_br_cnt <= 2 && side_exit_cnt <= 2 &&
+                     bcnt <= (touched_vecs != 0 ? 128 : 48) &&
+                     est_words * 2 <= (T2_MAX_CODE_WORDS - 2048) && bcnt * 2 <= T2_MAX_UNROLL_INSNS)
                 copies = 2;
         } else {
             if (!t2_no_unroll4 && ic_inlined == 0 && ic_direct == 0 &&
+                internal_br_cnt == 0 && side_exit_cnt <= 1 &&
                 (bcnt <= 10 || (x87_cnt > 0 && bcnt <= 24)) &&
                 est_words * 4 <= 2048 && bcnt * 4 <= T2_MAX_UNROLL_INSNS)
                 copies = 4;
-            else if (bcnt <= 144 && est_words * 2 <= 2400 && bcnt * 2 <= T2_MAX_UNROLL_INSNS)
+            else if (internal_br_cnt <= 2 && side_exit_cnt <= 2 &&
+                     bcnt <= (touched_vecs != 0 ? 96 : 36) &&
+                     est_words * 2 <= 2400 && bcnt * 2 <= T2_MAX_UNROLL_INSNS)
                 copies = 2;
         }
     }
@@ -3068,7 +3085,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     u8 licm_ptr_phys_of_gpr[16];
     memset(licm_ptr_phys_of_gpr, 0xFF, sizeof licm_ptr_phys_of_gpr);
 
-    if (!t2_no_licm && !is_acyclic && !has_inner && !tr_precise_flags && !tr_compat &&
+    if (!t2_no_licm && !is_acyclic && !has_inner && !tr_precise_flags &&
         x87_cnt == 0 && inlined_calls == 0 && body_loop_ok) {
         // 1) Vector constant / broadcast LICM (into borrowed unused XMM regs backed by T2TrapMeta)
         u16 used_borrow_v = 0;
@@ -3094,7 +3111,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
             if (b_kind[j] != T2_K_NORMAL || !body_uncond[j])
                 continue;
             const Insn *in = &body[j];
-            if (!in->memop || in->seg || in->addr32 || in->addr16 || in->vsib || in->lock)
+            if (!in->memop || in->seg || t2_addr32_bad(in) || in->addr16 || in->vsib || in->lock)
                 continue;
             bool is_riprel = in->riprel;
             bool is_inv_base = !in->riprel && !in->no_base && in->no_index &&
@@ -3186,7 +3203,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
             if (b_kind[j] != T2_K_NORMAL || !body_uncond[j])
                 continue;
             const Insn *in = &body[j];
-            if (!in->memop || in->rm_reg || in->seg || in->addr32 || in->addr16 || in->vsib || in->lock)
+            if (!in->memop || in->rm_reg || in->seg || t2_addr32_bad(in) || in->addr16 || in->vsib || in->lock)
                 continue;
             if (in->high_reg || in->high_rm || (in->sz != 4 && in->sz != 8))
                 continue;
@@ -3203,11 +3220,21 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                                !(gpr_written & (1u << in->base));
             if (!is_riprel && !is_inv_base)
                 continue;
-            // Pick physical register: S5 first (zero save/restore), else cold borrowed R15..R8.
+            // Pick physical register: S5 first (zero save/restore), else free Legacy32 x10..x15 or borrowed cold GPRs.
             u8 phys = 0xFF;
             bool uses_borrow = false;
             if (!s5_claimed) {
                 phys = S5;
+            } else if (tr_compat) {
+                if (d->legacy32 || stk_cnt < (int)T2_MAX_STK_SLOTS_32) {
+                    for (u8 r = 10; r <= 15; r++) {
+                        if (!(claimed_cold & (1u << r))) {
+                            phys = r;
+                            uses_borrow = !d->legacy32;
+                            break;
+                        }
+                    }
+                }
             } else if (stk_cnt < (int)T2_MAX_BORROW_GPR) {
                 for (int p = 0; p < cold64_cnt; p++) {
                     u8 r = cold64_phys[p];
@@ -3230,16 +3257,18 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 continue;
             if (phys == S5) {
                 s5_claimed = true;
-            } else if (uses_borrow) {
+            } else {
                 claimed_cold |= (u16)(1u << phys);
-                T2StkSlot *bs = &stk_slots[stk_cnt++];
-                memset(bs, 0, sizeof *bs);
-                bs->disp = 0;
-                bs->sz = 8;
-                bs->phys = phys;
-                bs->writes = false;
-                bs->is_licm_borrow = true;
-                borrow_gpr = true;
+                if (uses_borrow) {
+                    T2StkSlot *bs = &stk_slots[stk_cnt++];
+                    memset(bs, 0, sizeof *bs);
+                    bs->disp = 0;
+                    bs->sz = tr_compat ? 4 : 8;
+                    bs->phys = phys;
+                    bs->writes = false;
+                    bs->is_licm_borrow = true;
+                    borrow_gpr = true;
+                }
             }
             T2LicmPtr *lp = &licm_ptrs[licm_ptr_cnt++];
             lp->body_idx = j;
@@ -3251,7 +3280,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
             lp->dst_gpr = in->reg;
             lp->is_mov = is_mov;
             lp->only_writer = is_mov && (gpr_wr_cnt[in->reg] == 1);
-            if (lp->only_writer && in->sz == 8)
+            if (lp->only_writer && in->sz == (tr_compat ? 4 : 8))
                 licm_ptr_phys_of_gpr[in->reg] = phys;
         }
     }
@@ -3276,7 +3305,9 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     bool ir_modified = false;
 
     if (!t2_no_iv_fold && copies > 1 && !is_acyclic && !has_inner && inlined_calls == 0 &&
-        x87_cnt == 0 && !tr_precise_flags && !tr_compat && body_loop_ok) {
+        x87_cnt == 0 && !tr_precise_flags && body_loop_ok) {
+        const u8 ptr_sz = tr_compat ? 4 : 8;
+        const u8 max_iv_gpr = tr_compat ? 8 : 16;
         // Verify single-BB straight-line body (optional external side-exits only; no internal branches or trapping ops).
         bool iv_body_ok = (b_kind[bcnt - 1] == T2_K_NORMAL && b_tgt[bcnt - 1] == -2 && b_fall[bcnt - 1] == -1 &&
                            (body[bcnt - 1].op == OP_JCC));
@@ -3346,8 +3377,8 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                                     st = (u->sub == ALU_ADD) ? u->imm : -u->imm; step_ok = true;
                                 } else if (u->op == OP_INCDEC && u->rm_reg && !u->high_rm && u->rm == lr && u->sz == cm->sz) {
                                     st = (u->sub == 0) ? 1 : -1; step_ok = true;
-                                } else if (u->op == OP_LEA && u->reg == lr && u->sz == 8 && cm->sz == 8 && !u->riprel &&
-                                           !u->no_base && u->no_index && u->base == lr && !u->seg && !u->addr32 && !u->addr16) {
+                                } else if (u->op == OP_LEA && u->reg == lr && u->sz == ptr_sz && cm->sz == ptr_sz && !u->riprel &&
+                                           !u->no_base && u->no_index && u->base == lr && !u->seg && !t2_addr32_bad(u) && !u->addr16) {
                                     st = u->disp; step_ok = true;
                                 }
                                 // Ensure no insn strictly between wpos and bcnt-2 reads flags.
@@ -3377,8 +3408,8 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 }
             }
 
-            // Scan candidate IV registers r in 0..15 (excluding RSP=4).
-            for (u8 r = 0; r < 16 && fold_iv_cnt < T2_MAX_FOLD_IV; r++) {
+            // Scan candidate IV registers r in 0..max_iv_gpr-1 (excluding RSP/ESP=4).
+            for (u8 r = 0; r < max_iv_gpr && fold_iv_cnt < T2_MAX_FOLD_IV; r++) {
                 if (r == 4)
                     continue;
                 int wcnt = 0, u_pos = -1;
@@ -3394,16 +3425,18 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 i64 step = 0;
                 u8 iv_sz = 0;
                 if (u->op == OP_ALU && u->rm_reg && !u->high_rm && u->rm == r && !u->to_reg && u->has_imm &&
-                    (u->sz == 8 || u->sz == 4) && (u->sub == ALU_ADD || u->sub == ALU_SUB)) {
+                    (tr_compat ? (u->sz == 4) : (u->sz == 8 || u->sz == 4)) &&
+                    (u->sub == ALU_ADD || u->sub == ALU_SUB)) {
                     step = (u->sub == ALU_ADD) ? u->imm : -u->imm;
                     iv_sz = u->sz;
-                } else if (u->op == OP_INCDEC && u->rm_reg && !u->high_rm && u->rm == r && (u->sz == 8 || u->sz == 4)) {
+                } else if (u->op == OP_INCDEC && u->rm_reg && !u->high_rm && u->rm == r &&
+                           (tr_compat ? (u->sz == 4) : (u->sz == 8 || u->sz == 4))) {
                     step = (u->sub == 0) ? 1 : -1;
                     iv_sz = u->sz;
-                } else if (u->op == OP_LEA && u->reg == r && u->sz == 8 && !u->riprel &&
-                           !u->no_base && u->no_index && u->base == r && !u->seg && !u->addr32 && !u->addr16) {
+                } else if (u->op == OP_LEA && u->reg == r && u->sz == ptr_sz && !u->riprel &&
+                           !u->no_base && u->no_index && u->base == r && !u->seg && !t2_addr32_bad(u) && !u->addr16) {
                     step = u->disp;
-                    iv_sz = 8;
+                    iv_sz = ptr_sz;
                 } else {
                     continue;
                 }
@@ -3415,7 +3448,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                     // Non-latch IV: flags written by u_pos must be completely dead across all copies!
                     if ((live_after[u_pos] & u->writes) != 0)
                         continue;
-                    if (iv_sz != 8)
+                    if (iv_sz != ptr_sz)
                         continue;
                 }
                 // Verify EVERY other use of r in body[0..bcnt-1] is either latch CMP or pure address-only (disp fits!).
@@ -3428,7 +3461,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                         continue;
                     if (!(t2_insn_used_gprs(&body[j]) & (1u << r)))
                         continue;
-                    if (iv_sz != 8) { uses_ok = false; break; }
+                    if (iv_sz != ptr_sz) { uses_ok = false; break; }
                     i64 mult = 0;
                     if (!t2_insn_iv_addr_only(&body[j], r, &mult)) { uses_ok = false; break; }
                     i64 d_end = body[j].disp + (i64)(copies - 1) * step * mult;
@@ -3470,7 +3503,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                         continue;
                     if (in->riprel)
                         continue; // constant VA: copy 0 touches exact same page as copies 1..U-1
-                    if (in->seg || in->addr32 || in->addr16 || in->vsib) { pg_ok = false; break; }
+                    if (in->seg || t2_addr32_bad(in) || in->addr16 || in->vsib) { pg_ok = false; break; }
                     if (in->no_base && in->no_index)
                         continue; // constant absolute VA
                     u16 ag = t2_insn_addr_gprs(in);
@@ -3921,8 +3954,8 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     int pre_bail_cnt = 0;
     u32 *body_bail_sites[16];
     int body_bail_cnt = 0;
-    u32 *slow_1x_sites[8];
-    int slow_1x_forms[8];
+    u32 *slow_1x_sites[16];
+    int slow_1x_forms[16];
     int slow_1x_cnt = 0;
     u32 bail_sites[T2_MAX_BAIL];
     u32 bail_cnt = 0;
@@ -4117,6 +4150,13 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
             }
             u32 span_m1 = (u32)(pc->max_end - pc->min_off - 1);
             add_imm(1, 0, 0, S1, ea, span_m1);
+            if (tr_compat) {
+                // Reject any 32-bit 4 GiB / negative underflow wrap (0 <= ea_lo <= ea_hi <= 0xFFFFFFFF).
+                lsr_imm(1, S3, S1, 32);
+                slow_1x_sites[slow_1x_cnt] = tr_cc;
+                slow_1x_forms[slow_1x_cnt++] = 0;
+                cbz(1, 1, S3, 0);
+            }
             if (pg_check_cnt == 1) {
                 logic_reg(1, 2, 0, S1, S1, ea);
                 acc_reg = S1;
@@ -4136,6 +4176,8 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
 
     int dirty_limit = dirty_ymm_boost ? 24 : 8;
     int pcmap_suppress_until = -1;
+    int local_ldp_stp = 0;
+    int local_pair64 = 0;
     tr_t2_same_page_mem = iv_fold_active;
 
     for (int i = 0; i < ucnt; i++) {
@@ -4315,6 +4357,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 if (!(u_in_callee[nx_i] && stk_base == 4))
                     sk_nx_p = t2_match_stk_slot(&ulist[nx_i], stk_base, stk_slots, stk_cnt);
                 if (!is_licm_nx && sk_nx_p < 0 && t2_try_emit_ldp_stp_pair(in, &ulist[nx_i])) {
+                    local_ldp_stp++;
                     for (int k = i + 1; k <= nx_i; k++)
                         insn_arm[k] = insn_arm[i];
                     i = nx_i;
@@ -4597,6 +4640,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
             }
             // 6) 32-bit 64-bit integer-pair fusion (ADD+ADC, SUB+SBB, SHLD+SHL, SHRD+SHR/SAR)
             if (!fused && t2_pair64_enabled() && tr_try_emit_pair64(&eff, &nx_eff, live_after[i + 1])) {
+                local_pair64++;
                 tr_update_zext(&eff);
                 tr_update_zext(&nx_eff);
                 insn_arm[i + 1] = insn_arm[i];
@@ -5147,6 +5191,16 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     tr_t2_mode = false;
 
     if (overflow || code_words == 0 || code_words >= T2_MAX_CODE_WORDS) {
+        tr_aot_cap.active = false;
+        return T2_RES_REJECT;
+    }
+
+    bool t2_profitable = is_acyclic || (copies > 1) || (res_ymm_cnt > 0) || (ro_pin_cnt > 0) ||
+                         (rw_preload_cnt > 0) || x87_plan.active || (x87_cnt >= 2) || (stk_cnt > 0) ||
+                         (inlined_calls > 0) || (ic_inlined > 0) || (ic_direct > 0) || iv_fold_active ||
+                         (licm_vec_cnt > 0) || (licm_ptr_cnt > 0) || (licm_ad_page != ~0ULL) ||
+                         (sched_hoisted > 0) || (local_ldp_stp >= 2) || (local_pair64 >= 2);
+    if (!t2_profitable && !getenv("LC_HVDBT_T2_ALLOW_UNOPT")) {
         tr_aot_cap.active = false;
         return T2_RES_REJECT;
     }
@@ -6268,6 +6322,9 @@ static void t3_process_job(const T3Job *job) {
     comp_argv[ca++] = json_p;
     comp_argv[ca++] = "--llvm-bin";
     comp_argv[ca++] = llvm_dir;
+    const char *no_t3_gate = getenv("LC_HVDBT_T3_NO_GATE");
+    if (!(no_t3_gate && !strcmp(no_t3_gate, "1")))
+        comp_argv[ca++] = "--profitability-gate";
     comp_argv[ca] = NULL;
 
     if (!t3_run_cmd_timeout(comp_argv, T3_SUBPROC_TIMEOUT_MS))

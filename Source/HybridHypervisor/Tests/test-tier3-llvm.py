@@ -3061,11 +3061,16 @@ def main() -> int:
                 str(t3_lift_bin), "--raw", str(leg_bin), "--base", "0x00100000", "--rip", s_rip,
                 "--legacy32", "--out-ll", str(a_ll), "--out-meta", str(a_meta),
             ], check=True, capture_output=True)
-            t3d = _t3c.compile_loop(a_ll, a_meta, a_out, keep_temps=True)
+            t3d = _t3c.compile_loop(a_ll, a_meta, a_out, keep_temps=True, profitability_gate=True)
             cw = t3d["code_words"]
             fn_start = t3d["stats"]["wrapper_arm_insns"]
             wrapper_w = cw[:fn_start]
             assert t3d["stats"]["legacy32_x87_static_clean"] is True, f"Expected static clean rename for {sym_nm}"
+            assert (t3d["stats"]["save_gprs_mask"] & 0xFC00) == 0, f"Unexpected x10..x15 save on Legacy32 {sym_nm}: {t3d['stats']}"
+            assert (t3d["stats"]["restore_gprs_mask"] & 0xFC00) == 0, f"Unexpected x10..x15 restore on Legacy32 {sym_nm}: {t3d['stats']}"
+            assert (t3d["stats"]["restore_gprs_mask"] & ~t3d["stats"]["save_gprs_mask"]) == 0, (
+                f"restore_gprs_mask must be subset of save_gprs_mask in {sym_nm}: {t3d['stats']}"
+            )
             a_audit = _t3c.analyze_objdump(
                 a_ll.with_suffix(".o"),
                 had_rewritten_adrp=True,
@@ -3092,7 +3097,113 @@ def main() -> int:
                     f"Expected 0 XMM/YMM save/restore on pure-int {sym_nm}: {t3d['stats']}"
                 )
 
-        print("PASS [t3-safety-guards]: KUSER_SHARED_DATA seqlock, pre-increment #PF, XP ole32 conditional stream, strict v24..v31 pure-int NEON isolation, 0-check Dual-View Lazy-FPU, and ARM64 self-branch verifier all enforced!")
+        # (f) Tier-3 Static Profitability Gate (`--profitability-gate`) + `aot_lookup_tiered` (`max_tier < 3`):
+        #     1) Unvectorized short scalar memory loops (7z.exe 0x402e0f LZMA 16-bit match-copy) MUST be rejected under --profitability-gate,
+        #        while HW-accelerated scalar CRC32 (`crc32l (%esi), %eax; addl $4, %esi; decl %ecx; jnz`) MUST be accepted!
+        gate_s = work / "gate_probe.S"
+        gate_o = work / "gate_probe.o"
+        gate_bin = work / "gate_probe.bin"
+        gate_s.write_text(
+            ".code32\n.text\n"
+            ".balign 16\n.globl lzma_copy16_loop\nlzma_copy16_loop:\n"
+            "  movw (%esi), %ax\n"
+            "  movw %ax, (%edi)\n"
+            "  addl $2, %esi\n"
+            "  addl $2, %edi\n"
+            "  decl %ecx\n"
+            "  jnz lzma_copy16_loop\n"
+            "  ret\n"
+            ".balign 16\n.globl clz_hw_loop\nclz_hw_loop:\n"
+            "  movl (%esi), %edx\n"
+            "  orl $1, %edx\n"
+            "  bsrl %edx, %edx\n"
+            "  addl %edx, %eax\n"
+            "  addl $4, %esi\n"
+            "  decl %ecx\n"
+            "  jnz clz_hw_loop\n"
+            "  ret\n"
+            ".balign 16\n.globl tiny_scalar_loop\ntiny_scalar_loop:\n"
+            "  addl $3, %eax\n"
+            "  xorl %ecx, %eax\n"
+            "  decl %ecx\n"
+            "  jnz tiny_scalar_loop\n"
+            "  ret\n"
+        )
+        subprocess.run([
+            "xcrun", "clang", "-target", "i386-unknown-none-elf",
+            "-c", str(gate_s), "-o", str(gate_o),
+        ], check=True)
+        gate_syms = link_elf32_flat(0x00401000, gate_o, gate_bin)
+        gate_bin.write_bytes(gate_bin.read_bytes().ljust(4096, b"\x90"))
+        lz_ll, lz_meta, lz_out = work / "lz.ll", work / "lz.meta.json", work / "lz.out.json"
+        subprocess.run([
+            str(t3_lift_bin), "--raw", str(gate_bin), "--base", "0x00401000",
+            "--rip", hex(gate_syms["lzma_copy16_loop"]),
+            "--legacy32", "--out-ll", str(lz_ll), "--out-meta", str(lz_meta),
+        ], check=True, capture_output=True)
+        lz_gated = subprocess.run([
+            sys.executable, str(t3_comp_py), "--ll", str(lz_ll), "--meta", str(lz_meta),
+            "--out", str(lz_out), "--profitability-gate",
+        ], capture_output=True, text=True)
+        assert lz_gated.returncode != 0 and "profitability gate rejected" in lz_gated.stderr, (
+            f"Expected --profitability-gate to reject scalar LZMA match-copy loop, got rc={lz_gated.returncode}: {lz_gated.stderr}"
+        )
+
+        ts_ll, ts_meta, ts_out = work / "ts.ll", work / "ts.meta.json", work / "ts.out.json"
+        subprocess.run([
+            str(t3_lift_bin), "--raw", str(gate_bin), "--base", "0x00401000",
+            "--rip", hex(gate_syms["tiny_scalar_loop"]),
+            "--legacy32", "--out-ll", str(ts_ll), "--out-meta", str(ts_meta),
+        ], check=True, capture_output=True)
+        ts_gated = subprocess.run([
+            sys.executable, str(t3_comp_py), "--ll", str(ts_ll), "--meta", str(ts_meta),
+            "--out", str(ts_out), "--profitability-gate",
+        ], capture_output=True, text=True)
+        assert ts_gated.returncode != 0 and "profitability gate rejected" in ts_gated.stderr, (
+            f"Expected --profitability-gate to reject tiny scalar loop, got rc={ts_gated.returncode}: {ts_gated.stderr}"
+        )
+
+        # Verify HW-accelerated scalar loop (`bsrl` -> ARM64 `clz`) AND `kern_poly_crc_hash` (`crc32_poly`) pass `--profitability-gate`!
+        clz_ll, clz_meta, clz_out = work / "clz.ll", work / "clz.meta.json", work / "clz.out.json"
+        subprocess.run([
+            str(t3_lift_bin), "--raw", str(gate_bin), "--base", "0x00401000",
+            "--rip", hex(gate_syms["clz_hw_loop"]),
+            "--legacy32", "--out-ll", str(clz_ll), "--out-meta", str(clz_meta),
+        ], check=True, capture_output=True)
+        clz_t3 = _t3c.compile_loop(clz_ll, clz_meta, clz_out, profitability_gate=True)
+        assert clz_t3["stats"]["has_vector_regs"] or "clz" in clz_t3["stats"]["hw_scalar_ops"], (
+            f"Expected vectorization or hardware clz op in clz_hw_loop stats: {clz_t3['stats']}"
+        )
+        assert (clz_t3["stats"]["save_gprs_mask"] & 0xFC00) == 0 and (clz_t3["stats"]["restore_gprs_mask"] & 0xFC00) == 0
+
+        poly_ir_ll = next((work / "ir").glob("*poly_crc_hash*.ll"))
+        poly_ir_meta = poly_ir_ll.with_suffix(".meta.json")
+        poly_t3 = _t3c.compile_loop(poly_ir_ll, poly_ir_meta, work / "poly_gate.out.json", profitability_gate=True)
+        assert poly_t3["stats"]["x86_insns"] >= 10, f"Expected poly_crc_hash accepted by profitability gate: {poly_t3['stats']}"
+
+        #     2) `aot_lookup_tiered`: running with `LC_HVDBT_LIVE_MAX_TIER=2` (or `1`) against a warm Tier-3 `.aot`
+        #        MUST keep `hits_t3 == 0` (and `hits_t2 == 0` at `MAX_TIER=1`) while matching Rosetta 2 bit-for-bit!
+        cap2_chk, _, cap2_err = run_flat(
+            [str(engine_run), str(bench_img), "0"],
+            {"ENGINE_FAST_FLAGS": "1", "ENGINE_STATS": "1", "LC_HVDBT_AOT_CACHE": str(merged_aot), "LC_HVDBT_LIVE_MAX_TIER": "2"},
+            "hvdbt-max-tier-2",
+        )
+        assert cap2_chk == ro_chk, f"MAX_TIER=2 checksum mismatch: {cap2_chk} vs {ro_chk}"
+        cap2_st = parse_aot_summary(cap2_err)
+        assert cap2_st.get("hits_t3", -1) == 0, f"Expected hits_t3==0 under LC_HVDBT_LIVE_MAX_TIER=2, got: {cap2_err}"
+
+        cap1_chk, _, cap1_err = run_flat(
+            [str(engine_run), str(bench_img), "0"],
+            {"ENGINE_FAST_FLAGS": "1", "ENGINE_STATS": "1", "LC_HVDBT_AOT_CACHE": str(merged_aot), "LC_HVDBT_LIVE_MAX_TIER": "1"},
+            "hvdbt-max-tier-1",
+        )
+        assert cap1_chk == ro_chk, f"MAX_TIER=1 checksum mismatch: {cap1_chk} vs {ro_chk}"
+        cap1_st = parse_aot_summary(cap1_err)
+        assert cap1_st.get("hits_t3", -1) == 0 and cap1_st.get("hits_t2", -1) == 0, (
+            f"Expected hits_t3==0 & hits_t2==0 under LC_HVDBT_LIVE_MAX_TIER=1, got: {cap1_err}"
+        )
+
+        print("PASS [t3-safety-guards]: KUSER_SHARED_DATA seqlock, pre-increment #PF, XP ole32 conditional stream, strict v24..v31 pure-int NEON isolation, 0-check Dual-View Lazy-FPU, minimal T3State saves, profitability gate, aot_lookup_tiered, and ARM64 self-branch verifier all enforced!")
 
         # ---- 4. Benchmarks: Rosetta 2 vs HVDBT Tier-2 vs HVDBT Tier-3 LLVM -O3 (64-bit + 32-bit WOW64/Legacy32) ----
         if not args.no_bench:

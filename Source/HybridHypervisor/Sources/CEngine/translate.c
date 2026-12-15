@@ -1141,24 +1141,51 @@ static int shared_user_key(u64 cr3, int cpl, u64 rip) {
     return 0;
 }
 
-static u64 *uframe_cross_bits;
-static u32 uframe_cross_words;
+#define UFRAME_PRIV_CAP 131072U // power-of-2 per-RIP open-addressed table: ((pfn << 12) | (rip & 0xfffULL)) + 1ULL
+static u64 *uframe_priv_rips;
 
-static inline bool uframe_cross_is_set(u64 pfn) {
-    if (!uframe_cross_bits)
-        return false;
-    u64 wi = pfn >> 6;
-    if (wi >= uframe_cross_words)
-        return false;
-    return (__atomic_load_n(&uframe_cross_bits[wi], __ATOMIC_RELAXED) & (1ULL << (pfn & 63U))) != 0;
+static inline u32 uframe_priv_hash(u64 tok) {
+    tok ^= tok >> 33;
+    tok *= 0xff51afd7ed558ccdULL;
+    tok ^= tok >> 33;
+    return (u32)tok & (UFRAME_PRIV_CAP - 1U);
 }
 
-static inline void uframe_cross_mark(u64 pfn) {
-    if (!uframe_cross_bits)
+static inline bool uframe_priv_is_set(u64 pfn, u64 rip) {
+    if (!uframe_priv_rips)
+        return false;
+    u64 tok = ((pfn << 12) | (rip & 0xfffULL)) + 1ULL;
+    u32 mask = UFRAME_PRIV_CAP - 1U;
+    u32 s = uframe_priv_hash(tok);
+    for (u32 step = 0; step < 256U; step++) {
+        u64 cur = __atomic_load_n(&uframe_priv_rips[(s + step) & mask], __ATOMIC_RELAXED);
+        if (cur == tok)
+            return true;
+        if (cur == 0ULL)
+            return false;
+    }
+    return false;
+}
+
+static inline void uframe_priv_mark(u64 pfn, u64 rip) {
+    if (!uframe_priv_rips)
         return;
-    u64 wi = pfn >> 6;
-    if (wi < uframe_cross_words)
-        __atomic_fetch_or(&uframe_cross_bits[wi], 1ULL << (pfn & 63U), __ATOMIC_RELAXED);
+    u64 tok = ((pfn << 12) | (rip & 0xfffULL)) + 1ULL;
+    u32 mask = UFRAME_PRIV_CAP - 1U;
+    u32 s = uframe_priv_hash(tok);
+    for (u32 step = 0; step < 256U; step++) {
+        u32 idx = (s + step) & mask;
+        u64 cur = __atomic_load_n(&uframe_priv_rips[idx], __ATOMIC_RELAXED);
+        if (cur == tok)
+            return;
+        if (cur == 0ULL) {
+            u64 expected = 0ULL;
+            if (__atomic_compare_exchange_n(&uframe_priv_rips[idx], &expected, tok, false,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED) ||
+                expected == tok)
+                return;
+        }
+    }
 }
 
 static inline bool key_counts_shared(int key, int cpl) {
@@ -1244,14 +1271,14 @@ static int shared_user_frame_key(u64 cr3, int cpl, u64 rip) {
         if (!is_ram(gpa))
             return 0;
         u64 pfn = gpa >> 12;
-        if (pfn >= (1ULL << 26) || uframe_cross_is_set(pfn))
+        if (pfn >= (1ULL << 26) || uframe_priv_is_set(pfn, rip))
             return 0;
         int fp_bit = (walk_paging_flags & TR_WALK_FP_TRAP) ? KEY_FP_TRAP : 0;
         return KEY_USER_FRAME | (1 << 28) | (kern32 ? (1 << 27) : 0) | fp_bit | (int)pfn;
     }
     if (cpl != 3)
         return 0;
-    if (tr_compat || (rip >> 47))
+    if (tr_compat ? ((rip >> 32) != 0) : ((rip >> 47) != 0))
         return 0;
     u64 table = cr3 & 0x000FFFFFFFFFF000ULL;
     if (!is_ram(table))
@@ -1291,10 +1318,10 @@ static int shared_user_frame_key(u64 cr3, int cpl, u64 rip) {
     if (!is_ram(gpa))
         return 0;
     u64 pfn = gpa >> 12;
-    if (pfn >= (1ULL << 26) || uframe_cross_is_set(pfn))
+    if (pfn >= (1ULL << 26) || uframe_priv_is_set(pfn, rip))
         return 0;
     int fp_bit = (walk_paging_flags & TR_WALK_FP_TRAP) ? KEY_FP_TRAP : 0;
-    return KEY_USER_FRAME | fp_bit | (int)pfn;
+    return KEY_USER_FRAME | (tr_compat ? (1 << 27) : 0) | fp_bit | (int)pfn;
 }
 
 static int block_key(int view, u64 cr3, int cpl, u64 rip) {
@@ -2695,6 +2722,10 @@ static bool t2_backedge_worth_break(const Insn *list, int count, u64 target_rip,
     int inner_h[T2_MAX_INNER_LOOPS], inner_t[T2_MAX_INNER_LOOPS];
     int inner_cnt = 0;
     int ic_cnt = 0;
+    int jcc_cnt = 0;
+    int ext_cnt = 0;
+    int sse_cnt = 0;
+    int inline_cnt = 0;
     bool has_x87 = false;
     for (int k = head_i; k < count; k++) {
         const Insn *in = &list[k];
@@ -2713,8 +2744,17 @@ static bool t2_backedge_worth_break(const Insn *list, int count, u64 target_rip,
             if ((!tr_x87_resident && !t2_x87_res_enabled()) || tr_no_x87_fold || !tr_x87_insn_info(in, NULL, NULL, NULL, NULL, NULL))
                 return false;
         }
-        if (in->op == OP_CALL && !t2_call_inline_candidate(in, target_rip, page, allow_prev_page))
-            return false;
+        if (in->op == OP_EXT)
+            ext_cnt++;
+        else if (in->op == OP_SSE)
+            sse_cnt++;
+        if (in->op == OP_CALL) {
+            if (!t2_call_inline_candidate(in, target_rip, page, allow_prev_page))
+                return false;
+            inline_cnt++;
+        }
+        if (k < count - 1 && (in->op == OP_JCC || in->op == OP_JRCXZ))
+            jcc_cnt++;
         if (k < count - 1 && (in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP) &&
             in->target >= target_rip && in->target < in->rip) {
             if (in->target == target_rip || inner_cnt >= T2_MAX_INNER_LOOPS)
@@ -2754,6 +2794,9 @@ static bool t2_backedge_worth_break(const Insn *list, int count, u64 target_rip,
             }
         }
     }
+    if (!has_x87 && ext_cnt == 0 && sse_cnt == 0 && inline_cnt == 0 && ic_cnt == 0 &&
+        (body_cnt > 48 || jcc_cnt > 6))
+        return false;
     return true;
 }
 
@@ -4551,30 +4594,38 @@ static bool emit_peep_stack_and_mem_pair(const Insn *in, const Insn *nx) {
         sse_mmx_cache_reset();
         return true;
     }
-    // 6) Adjacent MOV [base+d], r1; MOV [base+d±sz], r2 -> STP/LDP (prologues/epilogues & struct spills).
+    // 6) Adjacent MOV [base(+idx*scale)+d], r1; MOV [base(+idx*scale)+d±sz], r2 -> STP/LDP (prologues/epilogues, structs & Bt4 son[cur*2..+1]).
     if (in->op == OP_MOV && nx->op == OP_MOV &&
         !in->has_imm && !nx->has_imm && !in->rm_reg && !nx->rm_reg &&
         in->sz == nx->sz && (in->sz == 4 || in->sz == 8) &&
         in->to_reg == nx->to_reg &&
         !in->riprel && !nx->riprel && !in->no_base && !nx->no_base &&
-        in->no_index && nx->no_index && in->seg == 0 && nx->seg == 0 &&
+        in->no_index == nx->no_index &&
+        (in->no_index || (in->index == nx->index && in->scale == nx->scale)) &&
+        in->seg == 0 && nx->seg == 0 &&
         !(in->addr32 && !tr_compat) && !(nx->addr32 && !tr_compat) && !in->addr16 && !nx->addr16 &&
         in->base == nx->base &&
         (tr_cpl == 3 || in->base == 4 || in->base == 5)) {
         int sz = in->sz;
         bool fwd_pair = (nx->disp == in->disp + sz);
-        bool rev_pair = (in->disp == nx->disp + sz);
+        bool rev_pair = in->no_index && (in->base == 4 || in->base == 5) && (in->disp == nx->disp + sz);
         if (fwd_pair || rev_pair) {
             i64 lo = fwd_pair ? in->disp : nx->disp;
             int rt1 = fwd_pair ? in->reg : nx->reg;
             int rt2 = fwd_pair ? nx->reg : in->reg;
             bool load = in->to_reg;
-            bool ldp_ok = !load || (rt1 != rt2 && in->reg != in->base && nx->reg != in->base);
+            bool ldp_ok = !load || (rt1 != rt2 && in->reg != in->base && nx->reg != in->base &&
+                                    (in->no_index || (in->reg != in->index && nx->reg != in->index)));
             if (ldp_ok && (lo & (sz - 1)) == 0 && lo >= -64 * sz && lo <= 63 * sz) {
+                int ea_reg = in->base;
+                if (!in->no_index) {
+                    add_reg(!tr_compat, 0, 0, S0, in->base, in->index, in->scale);
+                    ea_reg = S0;
+                }
                 u32 imm7 = (u32)(lo / sz) & 0x7fu;
                 u32 base_opc = sz == 8 ? (load ? 0xA9400000u : 0xA9000000u)
                                        : (load ? 0x29400000u : 0x29000000u);
-                E(base_opc | imm7 << 15 | (u32)rt2 << 10 | (u32)in->base << 5 | (u32)rt1);
+                E(base_opc | imm7 << 15 | (u32)rt2 << 10 | (u32)ea_reg << 5 | (u32)rt1);
                 if (load) {
                     u16 clr = (u16)((1u << rt1) | (1u << rt2));
                     tr_zext8 &= (u16)~clr;
@@ -6140,7 +6191,7 @@ static bool tr_aot_promote_t2_mp(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key
         //    so persisted/offline AOT_PRIO_TIER3 hits at 0 ms regardless of whether HVPRIO01 is currently loaded!
         if (eff_max >= 3 && rp->n_pages == 1 && page0_hash != 0ULL) {
             AotKey t3key = tr_build_t3_key(page0_hash, head_rip, cpl, compat, leg32);
-            if (aot_lookup(aot_cache, &t3key, &t2view) &&
+            if (aot_lookup_tiered(aot_cache, &t3key, eff_max, &t2view) &&
                 t2view.priority >= AOT_PRIO_TIER3 &&
                 t2view.code_words > 0 && t2view.code_words <= 12288U && t2view.pcm_count <= 1536U) {
                 have_view = true;
@@ -6161,7 +6212,7 @@ static bool tr_aot_promote_t2_mp(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key
                                    (rp->n_pages > 1 ? AOT_FLAG_T2_MULTIPAGE : 0U) |
                                    (aot_prio_is_max_t2(rp->prio_tier) ? AOT_FLAG_T2_PRIO_MAX : 0U)),
                 };
-                if (aot_lookup(aot_cache, &t2key, &t2view) &&
+                if (aot_lookup_tiered(aot_cache, &t2key, eff_max, &t2view) &&
                     t2view.code_words > 0 && t2view.code_words <= 12288U && t2view.pcm_count <= 1536U) {
                     if (t2view.priority >= AOT_PRIO_TIER3) {
                         if (eff_max >= 3) {
@@ -6551,9 +6602,7 @@ void tr_translate_prepare(void) {
             .flags = aot_build_flags(),
         };
         AotBlockView aview;
-        if (aot_lookup(aot_cache, &akey, &aview) &&
-            !(aview.priority >= AOT_PRIO_TIER3 && eff_max_page < 3) &&
-            !(((aview.key.mode_bits & AOT_MODE_IS_T2) != 0 || aview.priority == AOT_PRIO_TIER2) && eff_max_page < 2) &&
+        if (aot_lookup_tiered(aot_cache, &akey, eff_max_page, &aview) &&
             aview.code_words > 0 && aview.code_words <= PAR_CODE_CAP &&
             aview.pcm_count <= PAR_PCM_CAP) {
             if (aot_materialize(aot_cache, &aview, ps->rip, ps->code, PAR_CODE_CAP,
@@ -6770,8 +6819,8 @@ void tr_translate_prepare(void) {
                 return;
             }
             if ((ps->key & KEY_USER_FRAME) == KEY_USER_FRAME && ps->frame0 < cfg.ram_size) {
-                uframe_cross_mark(ps->frame0 >> 12);
-                ps->res_kind = PAR_RES_COLD;
+                uframe_priv_mark(ps->frame0 >> 12, ps->rip);
+                ps->res_kind = PAR_RES_FALLBACK_LOCKED;
                 ps->prep_ticks = mach_absolute_time() - prep_t0;
                 return;
             }
@@ -6820,8 +6869,8 @@ void tr_translate_prepare(void) {
     }
     if (ceo.t2_rp_ok && (ceo.t2_rp.n_pages > 1 || ceo.t2_rp.ic_cnt > 0)) {
         if ((ps->key & KEY_USER_FRAME) == KEY_USER_FRAME && ps->frame0 < cfg.ram_size) {
-            uframe_cross_mark(ps->frame0 >> 12);
-            ps->res_kind = PAR_RES_COLD;
+            uframe_priv_mark(ps->frame0 >> 12, ps->rip);
+            ps->res_kind = PAR_RES_FALLBACK_LOCKED;
             ps->prep_ticks = mach_absolute_time() - prep_t0;
             return;
         }
@@ -7489,9 +7538,7 @@ retry_rekey:
             .flags = aot_build_flags(),
         };
         AotBlockView aview;
-        if (aot_lookup(aot_cache, &akey, &aview) &&
-            !(aview.priority >= AOT_PRIO_TIER3 && eff_max_page < 3) &&
-            !(((aview.key.mode_bits & AOT_MODE_IS_T2) != 0 || aview.priority == AOT_PRIO_TIER2) && eff_max_page < 2)) {
+        if (aot_lookup_tiered(aot_cache, &akey, eff_max_page, &aview)) {
             u32 *start = tr_cc;
             u32 *pcm_cursor_p = (cur_part == 0 && p0_ring_enabled) ? &p0_pcmap_used[alloc_slot] : &pc_map_used[cur_part];
             u32 map0 = *pcm_cursor_p;
@@ -7765,8 +7812,8 @@ retry_rekey:
                 return res;
             }
             if ((key & KEY_USER_FRAME) == KEY_USER_FRAME && !did_rekey && res.frames[0] < cfg.ram_size) {
-                uframe_cross_mark(res.frames[0] >> 12);
-                key = block_key(view, cr3, cpl, rip);
+                uframe_priv_mark(res.frames[0] >> 12, rip);
+                key = view;
                 did_rekey = true;
                 goto retry_rekey;
             }
@@ -7941,9 +7988,9 @@ retry_rekey:
             if (t2_rp.n_pages > 1 || t2_rp.ic_cnt > 0) {
                 t2_no_aot = true;
                 if ((key & KEY_USER_FRAME) == KEY_USER_FRAME && !did_rekey && res.frames[0] < cfg.ram_size) {
-                    uframe_cross_mark(res.frames[0] >> 12);
+                    uframe_priv_mark(res.frames[0] >> 12, rip);
                     tr_aot_cap.active = false;
-                    key = block_key(view, cr3, cpl, rip);
+                    key = view;
                     did_rekey = true;
                     goto retry_rekey;
                 }
@@ -9629,9 +9676,8 @@ void tr_init(const TrConfig *config) {
     }
     block_map = calloc(MAP_SIZE, sizeof(MapEntry));
     frame_head = calloc(cfg.ram_size >> 12, sizeof(u32));
-    free(uframe_cross_bits);
-    uframe_cross_words = (u32)(((cfg.ram_size >> 12) + 63ULL) / 64ULL);
-    uframe_cross_bits = uframe_cross_words ? calloc(uframe_cross_words, sizeof(u64)) : NULL;
+    free(uframe_priv_rips);
+    uframe_priv_rips = calloc(UFRAME_PRIV_CAP, sizeof(u64));
     dead_slots = calloc(DEAD_SLOTS, sizeof(u32));
     read_copies = mmap(NULL, READ_COPY_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     page_head = calloc(PAGE_HEADS, sizeof(u32));
@@ -11223,6 +11269,8 @@ void tr_flush_parked(bool everything) {
         pic_reset_p0_slot(victim);
 
         if (reset_p1) {
+            if (uframe_priv_rips)
+                memset(uframe_priv_rips, 0, UFRAME_PRIV_CAP * sizeof(u64));
             clear_code(cc_base + CC_PART2_WORD, cc_cursor[1]);
             clear_code(cc_base + CC_T2_WORD1, cc_t2_cursor[1]);
             cc_cursor[1] = cc_base + CC_PART2_WORD;
@@ -11327,11 +11375,11 @@ void tr_flush_parked(bool everything) {
     // cursor before the next translation lands there, and with old code left
     // in place that stale fetch would run silently. A zero traps, and the
     // monitor retries it once after synchronizing.
+    if (uframe_priv_rips)
+        memset(uframe_priv_rips, 0, UFRAME_PRIV_CAP * sizeof(u64));
     clear_code(cc_base + CC_PART2_WORD, cc_cursor[1]);
     clear_code(cc_base + CC_T2_WORD1, cc_t2_cursor[1]);
     if (everything) {
-        if (uframe_cross_bits && uframe_cross_words)
-            memset(uframe_cross_bits, 0, uframe_cross_words * sizeof(u64));
         if (p0_ring_enabled) {
             for (u32 s = 0; s < P0_SLOTS; s++)
                 clear_code(cc_base + engine_p0_slot_word_base(s), p0_cc_cursor[s]);

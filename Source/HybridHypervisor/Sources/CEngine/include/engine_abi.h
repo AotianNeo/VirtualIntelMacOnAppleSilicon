@@ -74,7 +74,7 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 16 KB guard (unmapped), then a 16 KB shadow return stack (1280..1408 MB)
 #define OFF_BLOCKS (792ULL << 20) // EL1 ro: block table (32 MB for shared part 0), then pc maps at 824 MB
 #define BLOCKS_MAX (1ULL << 20) // 1,048,576 shared blocks = 32 MB (matches 248 MB p0)
-#define BLOCKS_MAX_PRIV (1ULL << 19) // 524,288 private blocks = 16 MB
+#define BLOCKS_MAX_PRIV (1ULL << 20) // 1,048,576 private blocks = 32 MB
 #define OFF_PCMAP (824ULL << 20)
 #define PCMAP_BYTES (128ULL << 20) // 33,554,432 PcMap entries per partition
 #define OFF_PT (256ULL << 20) // EL1 rw: static hole tables, then the shadow pool
@@ -86,8 +86,8 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_STUBS2 (1408ULL << 20)
 #define OFF_CC2 (1410ULL << 20)
 #define OFF_STUBS2_HI (OFF_CC2 + CC_SIZE) // 1658 MB: stub copy for upper half of OFF_CC2
-#define OFF_BLOCKS2 (1660ULL << 20) // 16 MB (1660..1676 MB)
-#define OFF_PCMAP2 (1676ULL << 20) // 128 MB (1676..1804 MB < 2048 MB PRIV_SIZE)
+#define OFF_BLOCKS2 (1660ULL << 20) // 32 MB (1660..1692 MB)
+#define OFF_PCMAP2 (1692ULL << 20) // 128 MB (1692..1820 MB < 2048 MB PRIV_SIZE)
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
 
 // Part 0 4-slot chronological ring-generation layout + mid-cache 4 MiB Tier-2 islands:
