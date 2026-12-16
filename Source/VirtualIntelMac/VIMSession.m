@@ -43,6 +43,7 @@
 #import "VIMWindowGeometry.h"
 #import "VIMVMwareToolsController.h"
 #import "VIMWin11Unattend.h"
+#import "VIMXPUnattend.h"
 #import "../compat/VIMForceTermination.h"
 #import "../compat/VIMTigerSoftwareUpdatePolicy.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -1976,6 +1977,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.debugQGAPath=nil;
     self.debugSessionID=self.machine.configuration[@"Identifier"]?:SessionKey(self.machine);
     NSString *win11UnattendLog=nil;
+    NSString *xpUnattendLog=nil;
     NSString *prioPagesLog=nil;
     if(windowsGuest) {
         BOOL isWinXP=VIMIsXPWindowsGuest(self.machine.guest);
@@ -2164,6 +2166,21 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 win11UnattendLog=@"Win11 AutoUnattend: attached Autounattend.xml helper ISO on ide.2 (TPM/SecureBoot/RAM/CPU/Storage bypass + interactive local account OOBE)";
             } else {
                 win11UnattendLog=[NSString stringWithFormat:@"Win11 AutoUnattend: failed to stage helper ISO (%@)",unattendError.localizedDescription?:@"unknown error"];
+            }
+        }
+        if(VIMShouldAttachXPUnattendFloppy(self.machine.guest,config,optical,NSProcessInfo.processInfo.environment)) {
+            NSString *unattendFloppy=[self.runtimeDirectory stringByAppendingPathComponent:@"xp-unattend.img"];
+            NSError *unattendError=nil;
+            BOOL mergedISO=NO;
+            if(VIMWriteXPUnattendFloppy(unattendFloppy,optical,&mergedISO,&unattendError)) {
+                [baseArguments addObjectsFromArray:@[
+                    @"-drive",[NSString stringWithFormat:@"id=xp-unattend,if=none,format=raw,readonly=on,file=%@",VIMOptionPath(unattendFloppy)],
+                    @"-device",@"floppy,unit=0,drive=xp-unattend"]];
+                xpUnattendLog=mergedISO
+                    ? @"XP AutoUnattend: attached virtual FAT12 floppy A:\\WINNT.SIF (merged ISO WINNT.SIF + aligned NTFS LeaveAlone)"
+                    : @"XP AutoUnattend: attached virtual FAT12 floppy A:\\WINNT.SIF (DefaultHide + aligned NTFS LeaveAlone)";
+            } else {
+                xpUnattendLog=[NSString stringWithFormat:@"XP AutoUnattend: failed to stage helper floppy (%@)",unattendError.localizedDescription?:@"unknown error"];
             }
         }
         self.insertedMediaPath=optical?:@"";self.insertedMediaFormat=opticalFormat;
@@ -2728,6 +2745,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
     if(win11UnattendLog.length)
         [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] %@\n",win11UnattendLog] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(xpUnattendLog.length)
+        [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] %@\n",xpUnattendLog] dataUsingEncoding:NSUTF8StringEncoding]];
     if(prioPagesLog.length)
         [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] %@\n",prioPagesLog] dataUsingEncoding:NSUTF8StringEncoding]];
     if(self.bootToFirmwareOnStart)

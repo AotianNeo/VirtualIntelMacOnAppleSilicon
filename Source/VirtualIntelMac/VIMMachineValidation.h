@@ -101,7 +101,7 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             @"AudioEnabled": flag, @"RetinaEnabled": flag, @"AutoDisplayScalingEnabled": flag,
             @"ClipboardSyncEnabled": flag, @"ClipboardEnabled": flag,
             @"AutoFitEnabled": flag, @"DynamicResolutionEnabled": flag,
-            @"PassthroughOpenGLEnabled": flag, @"Win11AutoUnattend": flag, @"PassPowerStatus": flag,
+            @"PassthroughOpenGLEnabled": flag, @"Win11AutoUnattend": flag, @"XPAutoUnattend": flag, @"PassPowerStatus": flag,
             @"WindowsFirmware": ^BOOL(id value, NSString *guest) {
                 return VIMIsWindowsGuest(guest) && [VIMWindowsFirmwareModes() containsObject:value];
             },

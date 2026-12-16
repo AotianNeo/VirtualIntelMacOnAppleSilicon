@@ -411,7 +411,7 @@ static NSDictionary *VIMAdaptiveWindowsProfile(NSDictionary *image,NSURL *media,
     NSUInteger cores=4,memGiB=4,diskGiB=64;
     NSString *diskBus=@"ahci";
     int major=0,minor=0,build=0,arch=9;
-    BOOL directSupported=(image!=nil);
+    BOOL directSupported=(image!=nil && [image[@"major"] intValue]!=5);
     if(image) {
         arch=[image[@"arch"] intValue];
         major=[image[@"major"] intValue];
@@ -1950,6 +1950,8 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         if(self.installer&&self.activeWindowsProfile) {
             if([self.activeWindowsProfile[@"directSupported"] boolValue])
                 self.configurationIntro.stringValue=[NSString stringWithFormat:VIMLocalized(@"windows.install.auto-detected", @"Auto-adapted from %@ — adjust any setting below before creating."),self.installer.lastPathComponent];
+            else if([self.activeWindowsProfile[@"major"] intValue]==5)
+                self.configurationIntro.stringValue=[NSString stringWithFormat:VIMLocalized(@"windows.install.xp-unattend", @"Auto-adapted from %@ — installs from ISO with automatic WINNT.SIF answer file injection."),self.installer.lastPathComponent];
             else
                 self.configurationIntro.stringValue=[NSString stringWithFormat:VIMLocalized(@"windows.install.unrecognized-iso", @"Custom or non-standard ISO — using classic ISO boot (%@)."),self.installer.lastPathComponent];
         } else {
@@ -2283,7 +2285,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         if(started&&!task.terminationStatus)for(NSString *line in [text componentsSeparatedByString:@"\n"]) {
             NSArray<NSString *> *f=[line componentsSeparatedByString:@"\t"];
             if(f.count==6&&f[0].integerValue>0&&[@[@"0",@"9"] containsObject:f[1]]&&
-               [@[@"5",@"6",@"10"] containsObject:f[2]])[images addObject:f];
+               [@[@"6",@"10"] containsObject:f[2]])[images addObject:f];
         }
         dispatch_async(dispatch_get_main_queue(),^{
             self.creating=NO;
