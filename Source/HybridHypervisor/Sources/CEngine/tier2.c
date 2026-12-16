@@ -6288,12 +6288,36 @@ static void tr_live_reconcile_all(bool check_direct_downgrade) {
     __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
 }
 
-void tr_live_switch_tier(int new_max_tier, int new_scope) {
+typedef enum { T3_FORCE_KEEP, T3_FORCE_SET, T3_FORCE_CLEAR } T3ForceAction;
+
+static void tr_live_switch_tier(int new_max_tier, int new_scope, int t3_enable, T3ForceAction action) {
     if (new_max_tier < 1) new_max_tier = 1;
     if (new_max_tier > 3) new_max_tier = 3;
     if (new_scope != 0) new_scope = 1;
+
+    // Both the sweep and Tier-2 publication select jobs under this lock.
+    // Already selected jobs keep their own force_t3 copy.
+    pthread_mutex_lock(&t2_anchor_lock);
+    if (action != T3_FORCE_KEEP) {
+        bool force = action == T3_FORCE_SET;
+        for (u32 i = 0; i < t2_anchor_cnt; i++) {
+            T2TierAnchor *a = t2_anchors[i];
+            if (!a) continue;
+            if (!force) {
+                a->t3_force = false;
+            } else if (!a->dead && !a->t3_code_va) {
+                a->t3_attempted = false;
+                a->t3_failed = false;
+                a->t3_skip_reason = 0;
+                a->t3_force = true;
+            }
+        }
+        atomic_store_explicit(&t3_force_live, force, memory_order_release);
+    }
     int old_max = atomic_exchange_explicit(&tr_live_max_tier, new_max_tier, memory_order_acq_rel);
+    atomic_store_explicit(&tr_live_t3_enable, t3_enable, memory_order_release);
     atomic_store_explicit(&tr_live_tier_scope, new_scope, memory_order_release);
+    pthread_mutex_unlock(&t2_anchor_lock);
     // Always run direct-T3 downgrade check on global downgrade OR whenever per-page overrides are active.
     tr_live_reconcile_all(new_max_tier < old_max || aot_priority_active());
 }
@@ -7206,24 +7230,11 @@ static void t2_live_ctl_poll(u64 now_ms, bool force_status) {
                                 }
                             }
                         }
-                        if (has_t3)
-                            atomic_store_explicit(&tr_live_t3_enable, t3_en, memory_order_release);
-                        if (force_t3) {
-                            atomic_store_explicit(&t3_force_live, 1, memory_order_release);
-                            pthread_mutex_lock(&t2_anchor_lock);
-                            for (u32 ai = 0; ai < t2_anchor_cnt; ai++) {
-                                T2TierAnchor *aa = t2_anchors[ai];
-                                if (aa && !aa->dead && aa->t3_code_va == 0ULL) {
-                                    aa->t3_attempted = false;
-                                    aa->t3_failed = false;
-                                    aa->t3_skip_reason = 0;
-                                    aa->t3_force = true;
-                                }
-                            }
-                            pthread_mutex_unlock(&t2_anchor_lock);
+                        if (has_max || has_scope || has_prio || has_t3 || force_t3) {
+                            T3ForceAction action = force_t3 ? T3_FORCE_SET : T3_FORCE_KEEP;
+                            if (has_scope && scope == 0) action = T3_FORCE_CLEAR;
+                            tr_live_switch_tier(max_t, scope, t3_en, action);
                         }
-                        if (has_max || has_scope || has_prio || has_t3 || force_t3)
-                            tr_live_switch_tier(max_t, scope);
                         status_dirty = true;
                         if (t2_log_enabled || t2_live_log_enabled) {
                             fprintf(stderr,

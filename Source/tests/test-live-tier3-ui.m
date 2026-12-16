@@ -351,7 +351,14 @@ typedef struct {
 
 #pragma mark - Mock Performance Monitor DataSource
 
-@interface MockLivePerfDataSource : NSObject <VIMPerformanceMonitorDataSource>
+// Mock the running guest snapshot, but send scope changes through VIMSession.
+@interface VIMSession (LiveTierControlTest) <VIMPerformanceMonitorDataSource>
+@property(nonatomic, readonly) NSInteger liveActiveMaxTier;
+@property(nonatomic, readonly) NSString *liveTierScope;
+@property(nonatomic, readonly) BOOL liveTier3Enabled;
+@end
+
+@interface MockLivePerfDataSource : VIMSession
 @property(nonatomic, copy) NSDictionary<NSString *, id> *snapshot;
 @property(nonatomic) NSInteger lastSetTier;
 @property(nonatomic, copy) NSString *lastSetScope;
@@ -368,12 +375,13 @@ typedef struct {
     if (completion) completion(nil);
 }
 - (BOOL)performanceMonitorSetLiveExecutionTier:(NSInteger)tier scope:(NSString *)scope {
-    self.lastSetTier = tier;
-    self.lastSetScope = scope;
+    if (![super performanceMonitorSetLiveExecutionTier:tier scope:scope]) return NO;
+    self.lastSetTier = self.liveActiveMaxTier;
+    self.lastSetScope = self.liveTierScope;
     NSMutableDictionary *mut = [self.snapshot mutableCopy] ?: [NSMutableDictionary dictionary];
-    mut[@"liveActiveMaxTier"] = @(tier);
-    mut[@"liveTierScope"] = scope ?: @"priority";
-    mut[@"liveTier3Enabled"] = @(tier >= 3);
+    mut[@"liveActiveMaxTier"] = @(self.liveActiveMaxTier);
+    mut[@"liveTierScope"] = self.liveTierScope;
+    mut[@"liveTier3Enabled"] = @(self.liveTier3Enabled);
     self.snapshot = mut;
     return YES;
 }
@@ -389,6 +397,17 @@ typedef struct {
     self.liveReloadCount++;
 }
 @end
+
+static void CheckLiveControl(NSString *path, unsigned seq, int tier, BOOL all) {
+    NSString *body = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSString *expected = [NSString stringWithFormat:@"seq=%u\nmax_tier=%d\ntier_scope=%@\nt3_enable=%d\n%@",
+                          seq, tier, all ? @"all" : @"priority", tier == 3,
+                          all && tier == 3 ? @"force_t3=1\n" : @""];
+    CHECK([body isEqualToString:expected], "Session control mismatch. Got %@ expected %@", body, expected);
+    NSString *trace = [body stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    printf("T16 Performance Monitor -> VIMSession -> %s\n",
+           [trace stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String ?: "(missing)");
+}
 
 static NSURL *CreateWindowsVMFixture(NSURL *root, NSString *name) {
     NSString *ident = NSUUID.UUID.UUIDString;
@@ -887,7 +906,10 @@ int main(void) { @autoreleasepool {
         // ====================================================================
         // 8. Performance Monitor (Heatmap + List) & VIMMachineSettings Pane Cycling
         // ====================================================================
-        MockLivePerfDataSource *ds = [[MockLivePerfDataSource alloc] init];
+        MockLivePerfDataSource *ds = [[MockLivePerfDataSource alloc] initWithWindow:nil];
+        NSString *sessionCtlPath = [tmpRoot stringByAppendingPathComponent:@"session-ctl"];
+        [ds setValue:sessionCtlPath forKey:@"liveControlPath"];
+        [ds setValue:reloaded forKey:@"machine"];
         ds.snapshot = @{
             @"running": @YES,
             @"pid": @(getpid()),
@@ -953,24 +975,31 @@ int main(void) { @autoreleasepool {
         CHECK(allT2Btn.enabled && [allT2Btn.title containsString:@"T2"] && [allT2Btn.title containsString:@"T3"],
               "upgradeAllT2ToT3Button must be enabled with clear T2 -> T3 label, got: %@", allT2Btn.title);
 
-        // Toggle scope control -> All (segment 1)
+        // Submit Priority, All, Priority through the production writer.
+        [scopeCtl sendAction:scopeCtl.action to:scopeCtl.target];
+        CheckLiveControl(sessionCtlPath, 1, 3, NO);
+
         scopeCtl.selectedSegment = 1;
         [scopeCtl sendAction:scopeCtl.action to:scopeCtl.target];
         CHECK(ds.lastSetTier == 3 && [ds.lastSetScope isEqualToString:@"all"],
               "Selecting All on scope toggle must set maxTier=3 scope=all (got tier=%ld scope=%@)",
               (long)ds.lastSetTier, ds.lastSetScope);
+        CheckLiveControl(sessionCtlPath, 2, 3, YES);
 
         // Toggle back to Priority (segment 0), switch to Tier-2, then click "All T2 -> T3" button
         scopeCtl.selectedSegment = 0;
         [scopeCtl sendAction:scopeCtl.action to:scopeCtl.target];
         CHECK([ds.lastSetScope isEqualToString:@"priority"],
               "Selecting Priority on scope toggle must set scope=priority, got %@", ds.lastSetScope);
+        CheckLiveControl(sessionCtlPath, 3, 3, NO);
 
         tierCtl.selectedSegment = 1; // Tier-2
         [tierCtl sendAction:tierCtl.action to:tierCtl.target];
         CHECK(ds.lastSetTier == 2, "Selecting Tier-2 segment must set lastSetTier=2");
+        CheckLiveControl(sessionCtlPath, 4, 2, NO);
 
         [allT2Btn performClick:nil];
+        CheckLiveControl(sessionCtlPath, 5, 3, YES);
         CHECK(ds.lastSetTier == 3 && [ds.lastSetScope isEqualToString:@"all"] &&
               tierCtl.selectedSegment == 2 && scopeCtl.selectedSegment == 1,
               "Clicking 'All T2 -> T3' must immediately switch to Tier-3 + All (tier=%ld scope=%@ seg=%ld/%ld)",
@@ -1015,6 +1044,14 @@ int main(void) { @autoreleasepool {
               [kpiTier3Tile.toolTip containsString:@"3 reloc"],
               "kpiTier3Tile tooltip must include scope, T3/T2, skipped, and reject summary, got: %@",
               kpiTier3Tile.toolTip);
+
+        scopeCtl.selectedSegment = 0;
+        [scopeCtl sendAction:scopeCtl.action to:scopeCtl.target];
+        CheckLiveControl(sessionCtlPath, 6, 3, NO);
+        CHECK(scopeCtl.selectedSegment == 0 && tierCtl.selectedSegment == 2,
+              "Priority after Upgrade All must keep Tier-3 selected");
+        CHECK([[[VIMMachine loadURL:vmURL error:nil] configuration][@"PriorityExecutables"] isEqual:prioTier3],
+              "Live scope actions must preserve the saved priority list");
 
         [perf stopMonitoring];
         [perf.window close];

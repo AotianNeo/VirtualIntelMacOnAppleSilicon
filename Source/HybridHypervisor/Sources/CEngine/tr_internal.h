@@ -312,7 +312,6 @@ static inline int tr_effective_max_tier_for_page(uint64_t page_hash) {
 }
 
 // Live Tier-2/Tier-3 OSR anchor registry + zero-reboot switching hooks (tier2.c <-> translate.c).
-void tr_live_switch_tier(int new_max_tier, int new_scope);
 void tr_live_apply_page_overrides(void);
 void t2_anchor_on_t2_published(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch,
                                u32 patch_word, u32 *t1_patch_ptr, u64 t1_patch_va,
