@@ -552,6 +552,10 @@ int main(int argc,const char **argv) {@autoreleasepool {
         const uint8_t *rb=lba0.bytes;
         uint32_t rStart=0,rLen=0;memcpy(&rStart,rb+454,4);memcpy(&rLen,rb+458,4);
         NSCAssert(lba0.length==512&&rb[446]==0x80&&rb[450]==0x07&&rb[510]==0x55&&rb[511]==0xAA&&OSSwapLittleToHostInt32(rStart)==2048u&&OSSwapLittleToHostInt32(rLen)==32u*2097152u-2048u,@"qcow2 virtual LBA 0 holds aligned MBR");
+        NSURL *missingISO=[root URLByAppendingPathComponent:@"missing-xp.iso"];
+        NSError *uefiErr=nil,*biosErr=nil;
+        NSCAssert(![VIMMachine createWindowsGuest:@"winxp" name:@"XP-UEFI-Reject" diskGiB:32 cores:4 memoryMiB:2048 diskBus:@"ide" installerISO:missingISO firmwareMode:@"uefi64" imageIndex:1 library:root qemuImage:qemuImg error:&uefiErr]&&[uefiErr.localizedDescription containsString:@"firmware"],@"XP direct deploy rejects UEFI: %@",uefiErr);
+        NSCAssert(![VIMMachine createWindowsGuest:@"winxp" name:@"XP-BIOS-Allow" diskGiB:32 cores:4 memoryMiB:2048 diskBus:@"ide" installerISO:missingISO firmwareMode:@"bios" imageIndex:1 library:root qemuImage:qemuImg error:&biosErr]&&[biosErr.localizedDescription containsString:@"ISO"],@"XP direct deploy accepts BIOS firmware gate: %@",biosErr);
     }
     [fm removeItemAtURL:root error:nil];puts("PASS: live staging, safe deferred rename, filename-only identity, legacy/collision migration, installer matching, XP LBA 2048 aligned MBR");
 }return 0;}

@@ -181,7 +181,7 @@ static void RelocatedPackage(NSURL *old,NSURL *new,NSString *identifier) {
 // file, so errors and file names cannot be mistaken for progress records.
 static void ReadDeploymentProgress(NSFileHandle *handle,VIMWindowsDeploymentProgress progress,
                                    NSString **architecture) {
-    char chunk[1024], line[128];
+    char chunk[1024], line[512];
     size_t used=0;
     for (;;) {
         ssize_t n=read(handle.fileDescriptor,chunk,sizeof(chunk));
@@ -189,7 +189,7 @@ static void ReadDeploymentProgress(NSFileHandle *handle,VIMWindowsDeploymentProg
         if(n<=0)break;
         for(ssize_t i=0;i<n;i++) {
             if(chunk[i]!='\n') {
-                if(used<sizeof(line))line[used++]=chunk[i];
+                if(used<sizeof(line)-1)line[used++]=chunk[i];
                 continue;
             }
             if(used<sizeof(line)) {
@@ -198,7 +198,10 @@ static void ReadDeploymentProgress(NSFileHandle *handle,VIMWindowsDeploymentProg
                 line[used]=0;
                 if(!strcmp(line,"VIMARCH x86"))*architecture=@"x86";
                 else if(!strcmp(line,"VIMARCH x64"))*architecture=@"x64";
-                else if(progress&&sscanf(line,"VIMDEPLOY %23[a-z] %llu %llu%c",phase,&done,&total,&extra)==3 &&
+                else if(progress&&!strncmp(line,"VIMDETAIL ",10)&&line[10]) {
+                    NSString *detail=[NSString stringWithUTF8String:line+10];
+                    if(detail.length)progress([@"detail:" stringByAppendingString:detail],0,0);
+                } else if(progress&&sscanf(line,"VIMDEPLOY %23[a-z] %llu %llu%c",phase,&done,&total,&extra)==3 &&
                    done<=total && total<=INT64_MAX)
                     progress([NSString stringWithUTF8String:phase],done,total);
             }
@@ -1991,7 +1994,7 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     library:(NSURL *)library qemuImage:(NSURL *)qemuImage progress:(VIMWindowsDeploymentProgress)progress
     error:(NSError **)error {
     if(![VIMWindowsFirmwareModes() containsObject:mode] ||
-       (imageIndex && (!installerISO || VIMIsXPWindowsGuest(guest)))) {
+       (imageIndex && (!installerISO || (VIMIsXPWindowsGuest(guest) && ![mode isEqual:@"bios"])))) {
         Fail(error,@"Select compatible Windows media and firmware.");return nil;
     }
     if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {

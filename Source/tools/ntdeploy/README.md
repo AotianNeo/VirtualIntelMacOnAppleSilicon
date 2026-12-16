@@ -10,7 +10,8 @@ For a stopped Windows guest, use **Settings → Hard Disk → Firmware**. Changi
 
 | Boot mode | Table | System | MSR | OS |
 | --- | --- | --- | --- | --- |
-| BIOS | MBR | Same as OS | — | One active NTFS partition with Windows, `bootmgr` and `Boot/BCD` |
+| BIOS (NT 5.x) | MBR | Same as OS | — | One active NTFS partition with offline-expanded `\WINDOWS` (Stage 1 complete), compiled `regf 1.5` hives (`system`/`software`/`default`/`userdiff`), `$winnt$.inf`, local Stage 2 source (`$WIN_NT$.~LS`), real `NTLDR`, `NTDETECT.COM`, `boot.ini` and NT52 boot records — boots directly into GUI-Mode Stage 2 Setup |
+| BIOS (NT 6.x/10.x) | MBR | Same as OS | — | One active NTFS partition with Windows, `bootmgr` and `Boot/BCD` |
 | 32-bit or 64-bit UEFI | GPT | 300 MiB FAT32 ESP | 128 MiB for NT 6.x, 16 MiB for NT 10.x | Remaining aligned space, NTFS |
 
 Partition starts and lengths are multiples of 1 MiB. NTFS and FAT32 clusters are 4096 bytes. Logical sectors are 512 bytes. Windows extends to the end of the MBR disk or the last 1 MiB boundary before the backup GPT. No separate recovery partition is created.
@@ -19,14 +20,14 @@ Windows 10 x86 uses the standard AVX/AVX2 CPU profile under both BIOS and IA32 U
 
 ## Input requirements
 
-* Single-file WIM or ESD, or an ISO containing `sources/install.wim` or `sources/install.esd`. The ISO is mounted read-only for the duration of the operation.
-* NT 6.x or 10.x, x86 or AMD64. UEFI must match the selected image architecture. Use BIOS for Vista and Windows 7 x86. XP retains its ISO setup path.
-* Boot files and the BCD template must be present. BIOS requires compatible NT60 records in `Windows/System32/bootsect.exe` or the ISO's `boot/bootsect.exe`. For older standalone images missing these records, use the full installation ISO. UEFI requires matching `bootmgfw.efi` and `winload.efi`.
+* Single-file WIM or ESD, an ISO containing `sources/install.wim` or `sources/install.esd`, or an original Windows 2000/XP/Server 2003 ISO containing `I386/` or `AMD64/` with `DOSNET.INF` and `TXTSETUP.SIF`. The ISO is mounted read-only for the duration of the operation.
+* NT 5.x (2000/XP/Server 2003), 6.x or 10.x, x86 or AMD64. NT 5.x, Vista and Windows 7 x86 require BIOS. UEFI must match the selected image architecture.
+* Boot files and the BCD template must be present. NT 5.x BIOS extracts the NT52 NTFS boot record from the ISO's `AUTOFMT.EXE` or `UNTFS.DL_`. NT 6.x/10.x BIOS requires compatible NT60 records in `Windows/System32/bootsect.exe` or the ISO's `boot/bootsect.exe`. For older standalone images missing these records, use the full installation ISO. UEFI requires matching `bootmgfw.efi` and `winload.efi`.
 * Split SWM, encrypted files and unsupported extended attributes are outside this deployment path. No guest program is executed during offline deployment.
 
 ## Implementation
 
-The helper opens a private Unix socket to a single QEMU NBD export of a new staging file. Its partition device enforces the volume bounds for NTFS-3G, mkntfs and FatFs. wimlib applies to NTFS directly with strict ACL, short-name and timestamp handling. The helper builds BCD from the selected image using the disk signature and byte offsets for MBR, or disk and partition GUIDs for GPT. It reopens the volumes, checks partition tables, closes NBD and checks QCOW2 before an exclusive rename. An existing destination is rejected.
+The helper opens a private Unix socket to a single QEMU NBD export of a new staging file. Its partition device enforces the volume bounds for NTFS-3G, mkntfs and FatFs. For NT 6.x/10.x, wimlib applies to NTFS directly with strict ACL, short-name and timestamp handling, and the helper builds BCD from the selected image using the disk signature and byte offsets for MBR, or disk and partition GUIDs for GPT. For NT 5.x (2000/XP/Server 2003), the helper performs Stage 1 offline: expanding `TXTSETUP.SIF` directories and files (using libmspack for CAB/SZDD/KWAJ single-file compression and `DriverCabName` fallback), staging `$WIN_NT$.~LS`, compiling `HIVE*.INF` and migrated `SETUPREG.HIV` keys into compact `regf 1.5` hives verified with libhivex, and writing `\WINDOWS\system32\$winnt$.inf`, real `\NTLDR`, `\boot.ini`, and the ISO's NT52 boot code so first boot enters GUI-Mode Stage 2 Setup directly. Both NT 5.x and NT 6.x/10.x emit bounded `VIMDEPLOY` and `VIMDETAIL` events for the wizard's live scrolling progress view. It reopens the volumes, checks partition tables, closes NBD and checks QCOW2 before an exclusive rename. An existing destination is rejected.
 
 ## Checks
 
@@ -45,4 +46,4 @@ bin="$APP/Contents/Resources/Runtime/bin"
 python3 tests/test-nt-deploy.py "$scratch/test.qcow2" bios
 ```
 
-For GPT, use `uefi32` or `uefi64` in both commands. Pass `--nt 6` to the Python check for NT 6.x media. The structural checks do not boot the guest. Use a snapshot with no network, shared folders or installation media for the boot check.
+For GPT, use `uefi32` or `uefi64` in both commands. Pass `--nt 5` for Windows XP/2003 or `--nt 6` for NT 6.x media to the Python check. The structural checks do not boot the guest. Use a snapshot with no network, shared folders or installation media for the boot check.

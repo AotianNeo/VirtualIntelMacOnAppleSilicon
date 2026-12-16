@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <signal.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,8 +17,19 @@ typedef struct {
     uint8_t id[16];
     Partition esp, msr, windows; // esp and msr are empty for BIOS.
 } Layout;
+typedef struct {
+    int index;
+    int arch;                          // 0 = x86, 9 = x64
+    int major;                         // 5 (Windows 2000/XP/2003)
+    int minor;                         // 0, 1, or 2
+    int build;                         // e.g. 2195, 2600, 3790
+    char arch_dir[64];                 // ISO directory name ("I386" or "AMD64")
+    char name[256];
+} NT5Image;
 void fail(const char *fmt, ...) __attribute__((noreturn,format(printf,1,2)));
 void check(int ok, const char *what);
+void report_progress(const char *phase, uint64_t completed, uint64_t total);
+void report_detail(const char *fmt, ...) __attribute__((format(printf,1,2)));
 void nbd_open(const char *path, uint64_t size);
 void nbd_close(void);
 int flush_disk(void);
@@ -32,3 +44,31 @@ void write_layout(const Layout *disk, const uint8_t *mbr);
 void verify_layout(const Layout *disk);
 void verify_ntfs(Partition p);
 void install_boot(const Layout *disk, int arch, const char *scratch, const char *bootsect);
+int nt5_probe_iso(const char *mountpoint, NT5Image out[4]);
+uint64_t nt5_estimate_bytes(const char *mountpoint, const NT5Image *img);
+void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *img,
+                    const char *scratch_dir, volatile sig_atomic_t *cancelled);
+void nt5_verify_disk(const Layout *disk, const NT5Image *img);
+
+typedef struct {
+    char ansi_cp[16];        // e.g. "1252", "936"
+    char ansi_file[32];      // e.g. "c_1252.nls"
+    char oem_cp[16];         // e.g. "437"
+    char oem_file[32];       // e.g. "c_437.nls"
+    char oem_cp2[16];        // optional secondary OEM cp e.g. "850"
+    char oem_file2[32];      // e.g. "c_850.nls"
+    char mac_cp[16];         // e.g. "10000"
+    char mac_file[32];       // e.g. "c_10000.nls"
+    char lang_id[16];        // e.g. "0409", "0804"
+    char intl_file[32];      // e.g. "l_intl.nls"
+    char oem_font[32];       // e.g. "vgaoem.fon"
+    char default_layout[16]; // e.g. "00000409"
+    char product_type[16];   // "WinNt", "ServerNt", "LanmanNt"
+    char setup_pid[32];      // SETUPP.INI [Pid] Pid (e.g. "76487270")
+} NT5Config;
+
+void nt5_build_hives(const Layout *disk, const char *mountpoint, const NT5Image *img,
+                     const char *txtsetup_text, const NT5Config *cfg,
+                     const char *scratch_dir,
+                     void (*write_ntfs_file)(void *vol, const char *rel, const uint8_t *data, size_t len),
+                     void *ntfs_vol, volatile sig_atomic_t *cancelled);

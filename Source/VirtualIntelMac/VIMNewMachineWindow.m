@@ -1464,9 +1464,8 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
 - (void)createWindowsMachineWithGuest:(NSString *)guest installerISO:(NSURL *)installerISO {
     if(self.creating)return;
     BOOL native=[@[@"wim",@"esd"] containsObject:installerISO.pathExtension.lowercaseString];
-    if(VIMIsXPWindowsGuest(guest)) {
-        if(native) { [self presentCreationTitle:@"Windows XP" detail:VIMLocalized(@"windows.install.xp", @"Select a Windows XP installation ISO.")];return; }
-        [self createWindowsMachineWithGuest:guest installerISO:installerISO mode:@"bios" index:0];
+    if(VIMIsXPWindowsGuest(guest)&&native) {
+        [self presentCreationTitle:@"Windows XP" detail:VIMLocalized(@"windows.install.xp", @"Select a Windows XP installation ISO.")];
         return;
     }
     if(!native) {
@@ -1505,22 +1504,55 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     bar.style=NSProgressIndicatorStyleBar;
     bar.minValue=0;bar.maxValue=1;
     NSStackView *stack=[NSStackView stackViewWithViews:@[heading,source,status,bar,detail]];
+    NSScrollView *logScroll=nil;
+    NSTextView *logView=nil;
     if(applying) {
+        logScroll=[NSScrollView new];
+        logScroll.hasVerticalScroller=YES;
+        logScroll.hasHorizontalScroller=NO;
+        logScroll.autohidesScrollers=YES;
+        logScroll.borderType=NSNoBorder;
+        logScroll.drawsBackground=YES;
+        logScroll.backgroundColor=[NSColor.controlBackgroundColor colorWithAlphaComponent:0.85];
+        logScroll.wantsLayer=YES;
+        logScroll.layer.cornerRadius=8;
+        logScroll.layer.borderWidth=1;
+        logScroll.layer.borderColor=NSColor.separatorColor.CGColor;
+        logScroll.layer.masksToBounds=YES;
+        logView=[[NSTextView alloc] initWithFrame:NSMakeRect(0,0,420,132)];
+        logView.editable=NO;
+        logView.selectable=YES;
+        logView.drawsBackground=NO;
+        logView.automaticQuoteSubstitutionEnabled=NO;
+        logView.automaticDashSubstitutionEnabled=NO;
+        logView.textContainerInset=NSMakeSize(10,8);
+        logView.minSize=NSMakeSize(0,132);
+        logView.maxSize=NSMakeSize(FLT_MAX,FLT_MAX);
+        logView.verticallyResizable=YES;
+        logView.horizontallyResizable=NO;
+        logView.autoresizingMask=NSViewWidthSizable;
+        logView.textContainer.widthTracksTextView=YES;
+        logView.textContainer.lineFragmentPadding=0;
+        logScroll.documentView=logView;
+        [logScroll.heightAnchor constraintEqualToConstant:132].active=YES;
+        [stack addArrangedSubview:logScroll];
+
         NSTextField *hint=AssistantText(VIMLocalized(@"windows.install.first-boot", @"Windows will finish setup on first boot. This may take several minutes and the virtual machine may restart automatically."),13,NSFontWeightRegular);
         hint.textColor=NSColor.secondaryLabelColor;
         [stack addArrangedSubview:hint];
     }
     stack.orientation=NSUserInterfaceLayoutOrientationVertical;
     stack.alignment=NSLayoutAttributeLeading;
-    stack.spacing=16;
+    stack.spacing=12;
     [stack setCustomSpacing:4 afterView:status];
     [stack setCustomSpacing:4 afterView:bar];
+    if(logScroll)[stack setCustomSpacing:8 afterView:detail];
     AddAssistantView(page,stack);
     for(NSView *view in stack.arrangedSubviews)[view.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active=YES;
     [NSLayoutConstraint activateConstraints:@[
         [stack.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:432],
         [stack.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-40],
-        [stack.centerYAnchor constraintEqualToAnchor:page.centerYAnchor constant:-10]]];
+        [stack.centerYAnchor constraintEqualToAnchor:page.centerYAnchor constant:-8]]];
     NSDictionary *labels=@{
         @"read":VIMLocalized(@"windows.install.read", @"Reading Windows image…"),
         @"apply":VIMLocalized(@"windows.install.writing", @"Applying Windows to the new disk…"),
@@ -1529,20 +1561,84 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         @"structure":VIMLocalized(@"windows.install.structure", @"Creating folders and file records…"),
         @"extract":VIMLocalized(@"windows.install.extract", @"Extracting Windows files…"),
         @"metadata":VIMLocalized(@"windows.install.metadata", @"Applying file permissions and attributes…"),
+        @"hive":VIMLocalized(@"windows.install.hive", @"Building Windows registry hives…"),
         @"boot":VIMLocalized(@"windows.install.boot", @"Installing boot files…"),
         @"verify":VIMLocalized(@"windows.install.verify", @"Checking the disk layout…"),
         @"save":VIMLocalized(@"windows.install.save", @"Saving virtual machine settings…"),
     };
+    NSTimeInterval startedAt=NSProcessInfo.processInfo.systemUptime;
+    __block NSTimeInterval extractStartedAt=0;
+    __block NSString *lastPhase=nil;
+    __block NSMutableArray<NSString *> *logLines=[NSMutableArray array];
+    NSFont *monoFont=[NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+    NSMutableParagraphStyle *para=[NSMutableParagraphStyle new];
+    para.lineBreakMode=NSLineBreakByTruncatingMiddle;
+    para.lineSpacing=2;
+    NSDictionary *dimAttrs=@{NSFontAttributeName:monoFont,NSForegroundColorAttributeName:NSColor.secondaryLabelColor,NSParagraphStyleAttributeName:para};
+    NSDictionary *brightAttrs=@{NSFontAttributeName:monoFont,NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:para};
+    void (^appendLog)(NSString *)=^(NSString *lineText) {
+        if(!logView||!lineText.length)return;
+        NSInteger elapsed=(NSInteger)MAX(0,NSProcessInfo.processInfo.systemUptime-startedAt);
+        NSString *entry=[NSString stringWithFormat:@"[%02ld:%02ld] %@",
+            (long)(elapsed/60),(long)(elapsed%60),lineText];
+        if([logLines.lastObject isEqualToString:entry])return;
+        [logLines addObject:entry];
+        static const NSUInteger kMaxLogLines=250;
+        NSTextStorage *storage=logView.textStorage;
+        [storage beginEditing];
+        if(storage.length>0) {
+            [storage addAttribute:NSForegroundColorAttributeName
+                            value:NSColor.secondaryLabelColor
+                            range:NSMakeRange(0,storage.length)];
+        }
+        if(logLines.count>kMaxLogLines) {
+            [logLines removeObjectsInRange:NSMakeRange(0,logLines.count-kMaxLogLines)];
+            NSMutableAttributedString *rebuilt=[NSMutableAttributedString new];
+            for(NSUInteger i=0;i<logLines.count;i++) {
+                NSString *row=[logLines[i] stringByAppendingString:@"\n"];
+                NSDictionary *attrs=(i+1==logLines.count)?brightAttrs:dimAttrs;
+                [rebuilt appendAttributedString:[[NSAttributedString alloc] initWithString:row attributes:attrs]];
+            }
+            [storage setAttributedString:rebuilt];
+        } else {
+            NSString *row=[entry stringByAppendingString:@"\n"];
+            [storage appendAttributedString:[[NSAttributedString alloc] initWithString:row attributes:brightAttrs]];
+        }
+        [storage endEditing];
+        [logView scrollRangeToVisible:NSMakeRange(storage.length,0)];
+    };
     return ^(NSString *phase,uint64_t done,uint64_t total) {
         if([phase isEqual:@"stop"]){[bar stopAnimation:nil];return;}
+        if([phase hasPrefix:@"detail:"]) {
+            appendLog([phase substringFromIndex:7]);
+            return;
+        }
         if(!labels[phase])return;
         status.stringValue=labels[phase];
         bar.accessibilityLabel=status.stringValue;
+        if(![phase isEqual:lastPhase]) {
+            lastPhase=phase;
+            if([phase isEqual:@"extract"]&&extractStartedAt==0)
+                extractStartedAt=NSProcessInfo.processInfo.systemUptime;
+            appendLog([@"▸ " stringByAppendingString:labels[phase]]);
+        }
         if([phase isEqual:@"extract"] && total) {
-            double fraction=(double)done/total;
+            double fraction=fmin(1.0,fmax(0.0,(double)done/total));
             VIMSetDeterminateCreationProgress(bar,fraction);
-            detail.stringValue=[NSString localizedStringWithFormat:@"%d%%    %.2f / %.2f GiB",
-                (int)(100*fraction),done/1073741824.0,total/1073741824.0];
+            NSTimeInterval dt=NSProcessInfo.processInfo.systemUptime-extractStartedAt;
+            if(dt>0.25 && done>0) {
+                double mbps=(done/1048576.0)/dt;
+                detail.stringValue=[NSString localizedStringWithFormat:@"%d%%  ·  %.2f / %.2f GiB  ·  %.0f MB/s",
+                    (int)(100*fraction),done/1073741824.0,total/1073741824.0,mbps];
+            } else {
+                detail.stringValue=[NSString localizedStringWithFormat:@"%d%%  ·  %.2f / %.2f GiB",
+                    (int)(100*fraction),done/1073741824.0,total/1073741824.0];
+            }
+        } else if(total>0) {
+            double fraction=fmin(1.0,fmax(0.0,(double)done/total));
+            VIMSetDeterminateCreationProgress(bar,fraction);
+            detail.stringValue=[NSString localizedStringWithFormat:@"%d%%  ·  %llu / %llu",
+                (int)(100*fraction),(unsigned long long)done,(unsigned long long)total];
         } else {
             detail.stringValue=@"";
             bar.indeterminate=YES;
@@ -1570,7 +1666,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         if(started&&!task.terminationStatus)for(NSString *line in [text componentsSeparatedByString:@"\n"]) {
             NSArray<NSString *> *f=[line componentsSeparatedByString:@"\t"];
             if(f.count==6&&f[0].integerValue>0&&[@[@"0",@"9"] containsObject:f[1]]&&
-               [@[@"6",@"10"] containsObject:f[2]])[images addObject:f];
+               [@[@"5",@"6",@"10"] containsObject:f[2]])[images addObject:f];
         }
         dispatch_async(dispatch_get_main_queue(),^{
             self.creating=NO;
@@ -1579,7 +1675,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
             self.window.contentView=configuration;
             if(!images.count) {
                 [self presentCreationTitle:VIMLocalized(@"windows.install.unavailable",@"No supported Windows image found")
-                                     detail:error.localizedDescription?:(started && task.terminationStatus && text.length ? text : VIMLocalized(@"windows.install.supported", @"Choose an x86 or x64 image of Windows NT 6.x or 10.x."))];
+                                     detail:error.localizedDescription?:(started && task.terminationStatus && text.length ? text : VIMLocalized(@"windows.install.supported", @"Choose an x86 or x64 image of Windows XP/Server 2003 (NT 5.x), NT 6.x or 10.x."))];
                 return;
             }
             NSAlert *panel=[NSAlert new];
@@ -1591,7 +1687,8 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                 editions.lastItem.representedObject=f;
             }
             [modes addItemsWithTitles:VIMWindowsFirmwareLabels()];
-            [modes selectItemAtIndex:VIMIsUEFIWindowsGuest(guest)?(images.firstObject[1].intValue?2:1):0];
+            BOOL firstNT5=images.firstObject[2].intValue==5;
+            [modes selectItemAtIndex:(VIMIsUEFIWindowsGuest(guest)&&!firstNT5)?(images.firstObject[1].intValue?2:1):0];
             NSGridView *grid=[NSGridView gridViewWithViews:@[
                 @[[NSTextField labelWithString:VIMLocalized(@"windows.install.edition",@"Edition")],editions],
                 @[[NSTextField labelWithString:VIMLocalized(@"windows.firmware.label",@"Firmware")],modes]]];
@@ -1603,10 +1700,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                 if(response!=NSAlertFirstButtonReturn)return;
                 NSArray<NSString *> *f=editions.selectedItem.representedObject;
                 NSString *mode=VIMWindowsFirmwareModes()[modes.indexOfSelectedItem];
-                if(![mode isEqual:@"bios"]&&(![mode isEqual:f[1].intValue?@"uefi64":@"uefi32"]||
+                if(![mode isEqual:@"bios"]&&(f[2].intValue==5||![mode isEqual:f[1].intValue?@"uefi64":@"uefi32"]||
                    (!f[1].intValue&&f[2].intValue==6&&f[3].intValue<2))) {
                     [self presentCreationTitle:VIMLocalized(@"windows.firmware.label",@"Firmware")
-                                         detail:VIMLocalized(@"windows.install.mismatch",@"Choose BIOS or a UEFI matching this Windows edition. Vista and Windows 7 x86 require BIOS.")];
+                                         detail:VIMLocalized(@"windows.install.mismatch",@"Choose BIOS or a UEFI matching this Windows edition. Windows XP, Server 2003, Vista and Windows 7 x86 require BIOS.")];
                     return;
                 }
                 [self createWindowsMachineWithGuest:guest installerISO:media mode:mode index:f[0].integerValue];

@@ -217,6 +217,24 @@
         }
       }
     },
+    "windows.install.hive": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Building Windows registry hives…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在构建Windows注册表配置单元…"
+          }
+        }
+      }
+    },
     "windows.install.boot": {
       "comment": "VIMNewMachineWindow.m",
       "extractionState": "manual",
@@ -494,13 +512,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose an x86 or x64 image of Windows NT 6.x or 10.x."
+            "value": "Choose an x86 or x64 image of Windows XP/Server 2003 (NT 5.x), NT 6.x or 10.x."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请选取Windows NT 6.x或10.x的x86或x64镜像。"
+            "value": "请选取Windows XP/Server 2003（NT 5.x）、NT 6.x或10.x的x86或x64镜像。"
           }
         }
       }
@@ -686,19 +704,19 @@
       }
     },
     "windows.install.mismatch": {
-      "comment": "VIMNewMachineWindow.m: Choose BIOS or a UEFI matching this Windows edition. Vista and Windows 7 x86 require BIOS.",
+      "comment": "VIMNewMachineWindow.m: Choose BIOS or a UEFI matching this Windows edition. Windows XP, Server 2003, Vista and Windows 7 x86 require BIOS.",
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose BIOS or a UEFI matching this Windows edition. Vista and Windows 7 x86 require BIOS."
+            "value": "Choose BIOS or a UEFI matching this Windows edition. Windows XP, Server 2003, Vista and Windows 7 x86 require BIOS."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请选择BIOS或与此Windows版本位数匹配的UEFI。32位Vista和Windows 7需要BIOS。"
+            "value": "请选择BIOS或与此Windows版本位数匹配的UEFI。Windows XP、Server 2003、32位Vista和Windows 7需要BIOS。"
           }
         }
       }
