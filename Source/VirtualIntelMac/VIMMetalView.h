@@ -28,6 +28,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (uint32_t)currentHostRefreshHz;
 /// Explicit diagnostic only; the session reports the normal QMP input reply.
 @property(nonatomic, copy, nullable) void (^diagnosticInputObserver)(CFTimeInterval queued, NSError * _Nullable error);
+/// Thread-safe snapshot for receivers. Main-thread retirement advances the
+/// epoch so a delayed handoff cannot present or capture an obsolete frame.
+@property(atomic, readonly) NSUInteger displayEpoch;
 @property(nonatomic) BOOL displaySleeping;
 /// PVG display power is independent of the emulator's system run state.
 @property(nonatomic) BOOL guestDisplaySleeping;
