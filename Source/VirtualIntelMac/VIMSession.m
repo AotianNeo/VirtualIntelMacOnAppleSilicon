@@ -2466,6 +2466,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL referenceTCG=NO;
     if(windowsGuest) {
         [environment addEntriesFromDictionary:VIMWindowsHybridEnvironment()];
+        environment[@"VIM_Q35_IA32"]=[VIMWindowsFirmwareMode(config,self.machine.guest) isEqual:@"uefi32"]?@"1":@"0";
         environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
         if ([self.machine.guest isEqual:@"winxp"])
             environment[@"LC_HVDBT_XP_SMP"] = @"1";

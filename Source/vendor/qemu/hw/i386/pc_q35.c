@@ -159,7 +159,13 @@ static void pc_q35_init(MachineState *machine)
      * In any case, try to make sure that guest addresses aligned at
      * 1G boundaries get mapped to host addresses aligned at 1G boundaries.
      */
-    if (machine->ram_size >= 0xb0000000) {
+    /* The bundled IA32 OVMF maps MMCFG at 0xe0000000. Reserve the
+     * preceding 512 MiB for the SVGA BARs and other PCI devices instead
+     * of moving half of a 4 GiB guest's RAM above the 32-bit limit.
+     * Preserve the standard map for all other Q35 machines. */
+    if (g_strcmp0(g_getenv("VIM_Q35_IA32"), "1") == 0) {
+        lowmem = 3 * GiB;
+    } else if (machine->ram_size >= 0xb0000000) {
         lowmem = 0x80000000;
     } else {
         lowmem = 0xb0000000;
