@@ -1598,8 +1598,33 @@ static void ensure_pnp_driver_service(RegKey *svcs, const char *name, const char
     if (image_path && *image_path) rk_set_ascii_str(sk, "ImagePath", 2, image_path);
 }
 
+static void read_setupdd_licensing(const char *setupreg_path, uint32_t *out_eval_minutes,
+                                   uint32_t *out_licensed_cpus)
+{
+    *out_eval_minutes = 0;
+    *out_licensed_cpus = 0;
+    hive_h *h = hivex_open(setupreg_path, 0);
+    if (!h) return;
+    hive_node_h node = hivex_open_rel(h, hivex_root(h), "ControlSet001\\Services\\setupdd");
+    if (node) {
+        hive_value_h vh = hivex_node_get_value(h, node, "");
+        if (vh) {
+            hive_type t = 0;
+            size_t len = 0;
+            char *raw = hivex_value_value(h, vh, &t, &len);
+            if (raw && t == hive_t_binary && len == 16) {
+                *out_eval_minutes = OSReadLittleInt32(raw, 0);
+                *out_licensed_cpus = OSReadLittleInt32(raw, 8);
+            }
+            free(raw);
+        }
+    }
+    hivex_close(h);
+}
+
 static void populate_stage2_system_overrides(RegKey *sys, const Layout *disk, const NT5Image *img,
-                                             const char *txtsetup_text, const NT5Config *cfg)
+                                             const char *txtsetup_text, const NT5Config *cfg,
+                                             uint32_t eval_minutes, uint32_t licensed_cpus)
 {
     // 1. SYSTEM\Select
     RegKey *sel = rk_open_path(sys, "Select", true);
@@ -1615,8 +1640,33 @@ static void populate_stage2_system_overrides(RegKey *sys, const Layout *disk, co
     rk_set_ascii_str(setup, "CmdLine", 1, "setup -newsetup");
     rk_set_ascii_str(setup, "SystemPartition", 1, "\\Device\\Harddisk0\\Partition1");
     rk_set_dword(setup, "RestartSetup", 0);
+    // Construct bit-exact NT5 SystemPrefix matching setupdd.sys SpSetSystemPrefix():
+    //   - random bits only in mask 0xFBFFE0000000181F (bits 0..4, 11..12, 45..57, 59..63)
+    //   - bits 13..44: 32-bit evaluation duration in minutes (0 = non-evaluation retail/VLK!)
+    //   - bits 5..10 : licensed CPU count (x86: ~(N-1)&0x1F, cap 32; x64: log2(N)&0x1F, cap 64)
+    //   - bit  58    : Server SKU flag (HighPart bit 26 = 0x04000000)
+    uint64_t r = 0;
+    arc4random_buf(&r, sizeof(r));
+    uint64_t sp = r & 0xFBFFE0000000181FULL;
+    sp |= ((uint64_t)eval_minutes << 13);
+    bool is_server = cfg->product_type[0] && strcasecmp(cfg->product_type, "WinNT") != 0;
+    uint32_t max_cpus = licensed_cpus;
+    bool over_limit = false;
+    if (img->arch == 9) {
+        if (max_cpus == 0) max_cpus = 2;
+        else if (max_cpus > 64) { max_cpus = 64; over_limit = true; }
+        uint32_t l2 = 0, tmp = max_cpus;
+        while (tmp > 1) { tmp >>= 1; l2++; }
+        sp |= ((uint64_t)(l2 & 0x1FU) << 5);
+    } else {
+        if (max_cpus == 0) max_cpus = (img->major == 5 && img->minor == 0 && is_server) ? 4U : 2U;
+        else if (max_cpus > 32) { max_cpus = 32; over_limit = true; }
+        sp |= ((uint64_t)((~(max_cpus - 1U)) & 0x1FU) << 5);
+    }
+    if (over_limit) sp |= (1ULL << 10);
+    if (is_server) sp |= (1ULL << 58);
     uint8_t prefix[8];
-    arc4random_buf(prefix, sizeof(prefix));
+    OSWriteLittleInt64(prefix, 0, sp);
     rk_set_val(setup, "SystemPrefix", 3, prefix, sizeof(prefix), false, false);
     if (cfg->setup_pid[0]) {
         RegKey *pidk = rk_open_path(setup, "Pid", true);
@@ -2310,8 +2360,10 @@ void nt5_build_hives(const Layout *disk, const char *mountpoint, const NT5Image 
     report_progress("hive", ntasks, total_steps);
     report_detail("Migrating SETUPREG.HIV arbiters, HAL, PCI, and hardware profiles");
     migrate_setupreg_keys(hs.system, setupreg_path, txtsetup_text);
+    uint32_t eval_minutes = 0, licensed_cpus = 0;
+    read_setupdd_licensing(setupreg_path, &eval_minutes, &licensed_cpus);
     report_detail("Configuring NT5 boot drivers, PnP database, keyboard layout, fonts, and Stage 2 handoff");
-    populate_stage2_system_overrides(hs.system, disk, img, txtsetup_text, cfg);
+    populate_stage2_system_overrides(hs.system, disk, img, txtsetup_text, cfg, eval_minutes, licensed_cpus);
     populate_stage2_keyboard_and_fonts(&hs, txtsetup_text, cfg);
     apply_oem_mass_storage_hive(hs.system, cfg);
 
