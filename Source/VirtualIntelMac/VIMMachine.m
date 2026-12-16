@@ -97,7 +97,7 @@ static BOOL SettingsValid(NSDictionary *c) {
     NSInteger cpu=[c[@"CPUCount"] integerValue], memory=[c[@"MemoryMiB"] integerValue];
     NSInteger minMemory=VIMIsXPWindowsGuest(c[@"Guest"])?512:1024;
     if(cpu<1||cpu>64||memory<minMemory||memory>1048576)return NO;
-    for(NSString *key in @[@"SSHEnabled",@"FileSharingEnabled",@"AudioEnabled",@"RetinaEnabled",@"NetworkConnected",@"ClipboardEnabled",@"PassthroughOpenGLEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DiskExternal",@"Win11AutoUnattend",@"PassPowerStatus",@"AutoTier3AOTOnIdleAC",@"autoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled",@"tier3HotProcessPromptsEnabled"])
+    for(NSString *key in @[@"SSHEnabled",@"FileSharingEnabled",@"AudioEnabled",@"RetinaEnabled",@"NetworkConnected",@"ClipboardEnabled",@"PassthroughOpenGLEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DiskExternal",@"Win11AutoUnattend",@"PassPowerStatus"])
         if(c[key] && (![c[key] isKindOfClass:NSNumber.class] || ([c[key] doubleValue]!=0 && [c[key] doubleValue]!=1)))return NO;
     for(NSString *key in @[@"SSHPort",@"FileSharingPort"])
         if(c[key] && ([c[key] integerValue]<1024||[c[key] integerValue]>65535))return NO;
@@ -135,6 +135,8 @@ static BOOL SettingsValid(NSDictionary *c) {
                [exeName rangeOfCharacterFromSet:badChars].location!=NSNotFound)return NO;
             if(item[@"Enabled"]&&(![item[@"Enabled"] isKindOfClass:NSNumber.class]||
                ([item[@"Enabled"] doubleValue]!=0&&[item[@"Enabled"] doubleValue]!=1)))return NO;
+            // Existing machine packages can name the former highest priority.
+            // Accept it on load so an upgrade never hides the machine from the library.
             if(item[@"Level"]&&(![item[@"Level"] isKindOfClass:NSString.class]||
                ![@[@"max",@"high",@"tier3"] containsObject:item[@"Level"]]))return NO;
         }
@@ -157,7 +159,7 @@ static NSSet *BaseEditableSettingKeys(void) {
     static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus",@"Win11AutoUnattend",@"PassPowerStatus",@"PriorityExecutables",@"AutoTier3AOTOnIdleAC",@"autoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled",@"tier3HotProcessPromptsEnabled"]];return keys;
+    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus",@"Win11AutoUnattend",@"PassPowerStatus",@"PriorityExecutables"]];return keys;
 }
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
@@ -295,16 +297,6 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
 - (BOOL)passthroughOpenGLEnabled {
     id choice=self.configuration[@"PassthroughOpenGLEnabled"]?:self.configuration[@"LegacyDirectGLBridge"];
     return choice?[choice boolValue]:[self.guest isEqual:@"mojave"];
-}
-- (BOOL)autoTier3AOTOnIdleAC {
-    NSDictionary *cfg=self.editableConfiguration?:self.configuration;
-    id choice=cfg[@"AutoTier3AOTOnIdleAC"]?:cfg[@"autoTier3AOTOnIdleAC"];
-    return choice?[choice boolValue]:YES;
-}
-- (BOOL)tier3HotProcessPromptsEnabled {
-    NSDictionary *cfg=self.editableConfiguration?:self.configuration;
-    id choice=cfg[@"Tier3HotProcessPromptsEnabled"]?:cfg[@"tier3HotProcessPromptsEnabled"];
-    return choice?[choice boolValue]:YES;
 }
 - (BOOL)openGLResearchGuest { return self.preMetalGuest&&OpenGLResearchEnabled(); }
 - (uint64_t)diskCapacityBytes {
@@ -708,18 +700,6 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     if([passPower isKindOfClass:NSNumber.class]&&[passPower doubleValue]==1&&
        !VIMGuestSupportsBatteryPassthrough(self.guest))
         return Fail(error,VIMLocalized(@"vimmachine.battery-passthrough-is-not-supported-for-this-guest", @"Battery status passthrough is only available for Windows virtual machines."));
-    if(settings[@"autoTier3AOTOnIdleAC"]||settings[@"tier3HotProcessPromptsEnabled"]) {
-        NSMutableDictionary *normalized=[settings mutableCopy];
-        if(normalized[@"autoTier3AOTOnIdleAC"]) {
-            if(!normalized[@"AutoTier3AOTOnIdleAC"])normalized[@"AutoTier3AOTOnIdleAC"]=normalized[@"autoTier3AOTOnIdleAC"];
-            [normalized removeObjectForKey:@"autoTier3AOTOnIdleAC"];
-        }
-        if(normalized[@"tier3HotProcessPromptsEnabled"]) {
-            if(!normalized[@"Tier3HotProcessPromptsEnabled"])normalized[@"Tier3HotProcessPromptsEnabled"]=normalized[@"tier3HotProcessPromptsEnabled"];
-            [normalized removeObjectForKey:@"tier3HotProcessPromptsEnabled"];
-        }
-        settings=normalized;
-    }
     NSSet *allowed=EditableSettingKeys();
     for(NSString *key in settings)if(![allowed containsObject:key])return Fail(error,VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting."));
     // Stage edits independently of the live launch snapshot. Never rewrite the
@@ -1324,8 +1304,6 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         @"SharedFoldersEnabled":@YES,
         @"ClipboardSyncEnabled":@YES,
         @"AutoFitEnabled":@YES,
-        @"AutoTier3AOTOnIdleAC":@YES,
-        @"Tier3HotProcessPromptsEnabled":@YES,
         @"SharedFolders":defaultShares,
     } mutableCopy];
     if(installerISO.path.length)base[@"OpticalMedia"]=installerISO.URLByResolvingSymlinksInPath.path;

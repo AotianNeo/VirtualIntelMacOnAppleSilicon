@@ -73,7 +73,7 @@ typedef struct {
 } VIMGuestExtractedPEList;
 
 /// Strictly read-only (O_RDONLY) extractor of matched priority .exe/.dll binaries and their companion/imported
-/// .dll closure from RAW/QCOW2 NTFS disk images into a host staging directory (e.g. for offline Tier-3 LLVM
+/// .dll closure from RAW/QCOW2 NTFS disk images into a host staging directory (e.g. for offline PE
 /// optimization). Extracts matched targets and non-system companion DLLs first, then imported system DLLs,
 /// enforcing maxTotalBytes (default 512 MiB when 0) and maxSingleFileBytes (default 256 MiB when 0).
 /// Returns 0 on success, -1 on invalid args or open/format/IO error (details in outList->error).
@@ -90,9 +90,6 @@ void VIMGuestFreeExtractedPEList(VIMGuestExtractedPEList *list);
 
 #define VIM_HVPRIO_TIER_HIGH   1U  /* Tier-2 fast promotion */
 #define VIM_HVPRIO_TIER_MAX    2U  /* Tier-2 + AOT Pin */
-#define VIM_HVPRIO_TIER_LIVE3  3U  /* Live Tier-3 LLVM + AOT Pin */
-#define VIM_HVPRIO_TIER_CAP_T1 4U  /* Force own process pages to Tier-1 Base JIT (no System32 propagation) */
-#define VIM_HVPRIO_TIER_CAP_T2 5U  /* Cap own process pages at Tier-2 Hot Loops (no System32 propagation) */
 
 /// Strictly read-only (O_RDONLY) per-process executable 4KB page XXH64 hash extractor.
 /// Splits hashes cleanly into:

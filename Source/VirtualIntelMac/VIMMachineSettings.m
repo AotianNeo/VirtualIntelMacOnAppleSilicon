@@ -13,7 +13,6 @@
 #import "VIMAlerts.h"
 #import "VIMConfigurationTabs.h"
 #import "VIMDiskMaintenance.h"
-#import "VIMAOTOptimizerController.h"
 #import "VIMHostSupport.h"
 #include <fcntl.h>
 #include <unistd.h>
@@ -330,7 +329,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL winLiveHiDPI=self.machine.windowsGuest&&VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
     BOOL defaultOn=([key isEqual:@"RetinaEnabled"]||[key isEqual:@"AutoDisplayScalingEnabled"])
         ?winLiveHiDPI
-        :[@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled"] containsObject:key];
+        :[@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled"] containsObject:key];
     button.state=value?[value boolValue]:(defaultOn?NSControlStateValueOn:NSControlStateValueOff);
     self.fields[key]=button;return button;
 }
@@ -445,35 +444,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         grid.columnSpacing=12;grid.rowSpacing=22;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;[grid rowAtIndex:1].yPlacement=NSGridCellPlacementTop;
         NSMutableArray *views=[NSMutableArray arrayWithObject:grid];
         NSTextField *credit=nil;
-        NSView *tier3Block=nil;
         if(appleSilicon&&!VIMCPUUsesEmulation(c,appleSilicon)) {
-            NSButton *autoTier3=[self toggle:@"AutoTier3AOTOnIdleAC"
-                                       title:VIMLocalized(@"settings.cpu.auto-tier3-aot", @"Automatically optimize AOT cache (Tier-3 LLVM) when shut down, idle, and plugged in")];
-            autoTier3.lineBreakMode=NSLineBreakByWordWrapping;
-            [autoTier3 setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-            NSTextField *autoTier3Caption=VIMText(VIMLocalized(@"settings.cpu.auto-tier3-aot.caption", @"Runs at background priority on Priority Executables and their companion/imported DLLs. Stops immediately if the VM launches, power is unplugged, or you resume using your Mac."),NO);
-            autoTier3Caption.font=[NSFont systemFontOfSize:11];
-            autoTier3Caption.textColor=NSColor.secondaryLabelColor;
-            NSButton *hotPrompts=[self toggle:@"Tier3HotProcessPromptsEnabled"
-                                        title:VIMLocalized(@"settings.cpu.tier3-hot-prompts", @"Suggest Tier-3 LLVM boost from Performance Monitor icon for sustained high-CPU apps")];
-            hotPrompts.lineBreakMode=NSLineBreakByWordWrapping;
-            [hotPrompts setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-            tier3Block=[NSView new];
-            for(NSView *v in @[autoTier3,autoTier3Caption,hotPrompts]){v.translatesAutoresizingMaskIntoConstraints=NO;[tier3Block addSubview:v];}
-            [NSLayoutConstraint activateConstraints:@[
-                [autoTier3.topAnchor constraintEqualToAnchor:tier3Block.topAnchor],
-                [autoTier3.leadingAnchor constraintEqualToAnchor:tier3Block.leadingAnchor],
-                [autoTier3.trailingAnchor constraintEqualToAnchor:tier3Block.trailingAnchor],
-                [autoTier3Caption.topAnchor constraintEqualToAnchor:autoTier3.bottomAnchor constant:4],
-                [autoTier3Caption.leadingAnchor constraintEqualToAnchor:tier3Block.leadingAnchor constant:20],
-                [autoTier3Caption.trailingAnchor constraintEqualToAnchor:tier3Block.trailingAnchor],
-                [hotPrompts.topAnchor constraintEqualToAnchor:autoTier3Caption.bottomAnchor constant:10],
-                [hotPrompts.leadingAnchor constraintEqualToAnchor:tier3Block.leadingAnchor],
-                [hotPrompts.trailingAnchor constraintEqualToAnchor:tier3Block.trailingAnchor],
-                [hotPrompts.bottomAnchor constraintEqualToAnchor:tier3Block.bottomAnchor],
-            ]];
-            [views addObject:tier3Block];
-
             NSString *copy=VIMLocalized(@"vimmachinesettings.hybrid-hypervisor-is-invented-by-sam-henri-gold-the", @"Hybrid Hypervisor is developed by Sam Henri Gold.");
             credit=VIMText(copy,NO);credit.selectable=YES;credit.allowsEditingTextAttributes=YES;
             NSMutableAttributedString *text=[[NSMutableAttributedString alloc] initWithString:copy
@@ -483,7 +454,6 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         }
         [views addObject:VIMText(VIMLocalized(@"settings.changes-take-effect-the-next-time-this-virtual-mac-starts", @"Changes take effect the next time this virtual Mac starts."),NO)];
         NSStackView *column=VIMColumn(views);
-        if(tier3Block)[tier3Block.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         if(credit)[credit.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         return column;
     }
@@ -1296,7 +1266,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     else {self.feedback.stringValue=@"";if(self.completion)self.completion();if(port)dispatch_async(dispatch_get_main_queue(),^{[self render];});}
 }
 - (void)saveToggle:(NSButton *)sender {
-    BOOL defaultOn=[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoTier3AOTOnIdleAC",@"Tier3HotProcessPromptsEnabled"] containsObject:sender.identifier];
+    BOOL defaultOn=[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled"] containsObject:sender.identifier];
     BOOL prior=self.machine.editableConfiguration[sender.identifier]?[self.machine.editableConfiguration[sender.identifier] boolValue]:defaultOn;
     BOOL val=(sender.state==NSControlStateValueOn);
     NSMutableDictionary *settings=[NSMutableDictionary dictionaryWithObject:@(val) forKey:sender.identifier];
@@ -1324,8 +1294,6 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
     if(self.machine.windowsGuest&&([sender.identifier isEqual:@"RetinaEnabled"]||[sender.identifier isEqual:@"AutoDisplayScalingEnabled"]))
         [VIMSession windowsDisplayPreferencesChangedForMachine:self.machine];
-    if([sender.identifier isEqual:@"AutoTier3AOTOnIdleAC"])
-        [[VIMAOTOptimizerController sharedController] noteSettingsChangedForMachine:self.machine];
     if(self.completion)self.completion();[self render];
 }
 - (void)windowsRefreshRateChanged:(NSPopUpButton *)sender {
@@ -1446,7 +1414,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL retina=!isXP&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
     NSUInteger defaultCores=MIN((NSUInteger)(isXP?6:4),NSProcessInfo.processInfo.processorCount);
     NSNumber *defaultMemory=isXP?@3072:@4096;
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory,@"AutoTier3AOTOnIdleAC":@YES,@"Tier3HotProcessPromptsEnabled":@YES}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
+    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1)[VIMSession displayScalingPreferencesChangedForMachine:self.machine];
         if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];

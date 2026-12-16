@@ -11,22 +11,15 @@ extern NSNotificationName const VIMPerformanceMonitorDataSourceDidChangeNotifica
 - (void)performanceMonitorQueryBlockStats:(void (^)(NSArray<NSDictionary *> *_Nullable stats))completion;
 @optional
 - (void)performanceMonitorRefreshGuestProcesses;
-- (BOOL)performanceMonitorSetLiveExecutionTier:(NSInteger)tier scope:(NSString *)scope;
-- (void)performanceMonitorPromoteProcessToTier3:(NSString *)exeName persistAlways:(BOOL)persistAlways;
-- (void)performanceMonitorSetLiveTier:(NSInteger)tier forProcess:(NSString *)exeName;
-- (void)performanceMonitorReloadPriorityExecutablesLive;
-- (void)performanceMonitorIgnoreTier3PromptForProcess:(NSString *)exeName;
 @end
 
 /// Native macOS live Performance Monitor & Optimization Engine panel for a VM session.
 /// Displays rolling real-time CPU, Memory, Metal GPU/FPS, Storage I/O & Power charts,
-/// HVDBT / Tier-2 / Tier-3 / AOT cache telemetry, a 3-tier drag-and-drop process heatmap,
-/// and a persistent per-VM priority .exe optimizer list.
+/// HVDBT / Tier-2 / AOT cache telemetry, and a persistent per-VM priority .exe optimizer list.
 @interface VIMPerformanceMonitorController : NSWindowController
 
 @property(nonatomic, weak, nullable) id<VIMPerformanceMonitorDataSource> dataSource;
 @property(nonatomic, readonly) VIMMachine *machine;
-@property(nonatomic, readonly) uint32_t cachedTier3BlockCount;
 
 - (instancetype)initWithMachine:(VIMMachine *)machine
                      dataSource:(nullable id<VIMPerformanceMonitorDataSource>)dataSource;
@@ -49,7 +42,6 @@ extern NSNotificationName const VIMPerformanceMonitorDataSourceDidChangeNotifica
 
 - (void)showMonitorRelativeToWindow:(nullable NSWindow *)parentWindow;
 - (void)selectBottomTab:(NSInteger)tabIndex; // 0 = Live Processes, 1 = Priority List
-- (void)selectLiveProcessesViewMode:(NSInteger)viewMode; // 0 = Heatmap, 1 = List
 - (void)noteSessionStateChanged;
 - (void)stopMonitoring;
 

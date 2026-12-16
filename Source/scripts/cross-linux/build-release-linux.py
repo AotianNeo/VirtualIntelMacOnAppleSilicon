@@ -1007,18 +1007,6 @@ def build_appkit_and_package(
         (runtime / "GuestTools").mkdir(parents=True, exist_ok=True)
         shutil.copyfile(xp_iso, runtime / "GuestTools/VMware-Tools-XP-winPreVista.iso")
 
-    # 4b. Bundle Tier-3 LLVM AOT optimizer scripts safely into Runtime/tier3/.
-    tier3_src = src / "HybridHypervisor/Tier3LLVM"
-    if tier3_src.is_dir():
-        dest_tier3 = runtime / "tier3"
-        dest_tier3.mkdir(parents=True, exist_ok=True)
-        for script_name in ("hvdbt-tier3-opt", "t3_compile.py"):
-            sf = tier3_src / script_name
-            if sf.is_file():
-                df = dest_tier3 / script_name
-                shutil.copyfile(sf, df)
-                df.chmod(0o755)
-
     # 5. Bottom-up codesigning via rcodesign with Hypervisor entitlement on qemu-system-x86_64
     ent = qemu_src / "accel/hvf/entitlements.plist"
     if not ent.is_file():

@@ -78,7 +78,6 @@ bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t ri
 void tr_translate_prepare(void);
 int tr_translate_commit(TrResult *out);
 void tr_translate_post(void);
-void tr_t3_deopt_invalidate(int view, uint64_t rip);
 
 // Patches an exit stub: site is the guest VA reported in the request, kind the svc number, arm the linked target.
 void tr_link(uint64_t site, int kind, uint64_t arm, int key);

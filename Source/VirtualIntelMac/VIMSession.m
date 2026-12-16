@@ -28,8 +28,6 @@
 #import "VIMOpenGLRestartEvidence.h"
 #import "VIMMachineSettings.h"
 #import "VIMPerformanceMonitorController.h"
-#import "VIMAOTOptimizerController.h"
-#import "VIMTier3SuggestionPopover.h"
 #import "VIMGuestDiskScanner.h"
 #import "VIMDiskMaintenance.h"
 #import "VIMPlayButton.h"
@@ -54,10 +52,6 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
-#include <libproc.h>
-#include <mach/mach_time.h>
-#include <math.h>
-#include <stdlib.h>
 #import "VIMResearchInput.h"
 #import "VIMAutomaticSetup.h"
 #import "VIMModernSetup.h"
@@ -390,38 +384,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property uint32_t lastRequestedRefreshMHz;
 @property(weak) NSToolbarItem *performanceMonitorToolbarItem;
 @property(weak) NSToolbarItem *pauseToolbarItem;
-@property(copy) NSString *liveControlPath;
-@property uint64_t liveControlSeq;
-@property NSInteger liveActiveMaxTier;
-@property(copy) NSString *liveTierScope;
-@property BOOL liveTier3Enabled;
-@property(copy) NSDictionary<NSString *, id> *lastLiveHVDBTStatus;
-@property NSTimer *liveTier3PollTimer;
-@property VIMHotProcessDetector *hotProcessDetector;
-@property VIMTier3SuggestionPopover *tier3SuggestionPopover;
-@property dispatch_queue_t processHashQueue;
-@property NSLock *processHashLock;
-@property NSMutableDictionary<NSString *, NSDictionary *> *processPageHashCache;
-@property NSMutableSet<NSString *> *processPageHashInFlight;
-@property NSMutableDictionary<NSString *, NSNumber *> *liveProcessTierOverrides;
-@property NSMutableSet<NSString *> *sessionTier3BoostedExes;
-@property NSMutableSet<NSString *> *sessionTier3BoostingExes;
-@property NSMutableSet<NSString *> *sessionIgnoredTier3Exes;
-@property NSMutableDictionary<NSString *, NSNumber *> *prevHotPageHitsByExe;
-@property BOOL hasPrevLiveCPU;
-@property double prevLiveCPUTime;
-@property uint64_t prevLiveCPUUserTicks;
-@property uint64_t prevLiveCPUSysTicks;
-@property double lastQemuHostCPUPercent;
-@property(copy) NSString *lastLivePrioSidecarPath;
-@property(copy) NSArray<NSDictionary<NSString *, id> *> *lastEnrichedGuestProcesses;
 - (void)refreshSharingToolbarMenu;
-- (void)configureLiveHVDBTControlInEnvironment:(NSMutableDictionary *)environment;
-- (void)startLiveTier3Telemetry;
-- (BOOL)setLiveExecutionTier:(NSInteger)tier scope:(NSString *)scope;
-- (void)promoteRunningProcessToTier3:(NSString *)exeName persistAlways:(BOOL)persistAlways completion:(nullable void (^)(BOOL ok,NSDictionary *_Nullable details))completion;
-- (void)setLiveTier:(NSInteger)tier forProcess:(NSString *)exeName completion:(nullable void (^)(BOOL ok,NSDictionary *_Nullable details))completion;
-- (void)presentTier3SuggestionForProcess:(NSString *)exeName cpuPercent:(double)cpuPercent;
 @end
 
 @interface VIMVMwareToolsDownloader : NSObject <NSURLSessionDownloadDelegate>
@@ -437,344 +400,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL finished;
 @property (copy) void (^completion)(NSString *_Nullable isoPath,NSError *_Nullable error);
 - (void)startWithURL:(NSURL *)url;
-@end
-
-@implementation VIMLiveHVDBTControl
-
-+ (BOOL)writeControlFileAtPath:(NSString *)path
-                           seq:(uint64_t)seq
-                       maxTier:(NSInteger)maxTier
-                         scope:(NSString *)scope
-                      t3Enable:(BOOL)t3Enable
-                prioReloadPath:(nullable NSString *)prioReloadPath
-                         error:(NSError *_Nullable *_Nullable)error {
-    return [self writeControlFileAtPath:path
-                                    seq:seq
-                                maxTier:maxTier
-                                  scope:scope
-                               t3Enable:t3Enable
-                                forceT3:NO
-                         prioReloadPath:prioReloadPath
-                                  error:error];
-}
-
-+ (BOOL)writeControlFileAtPath:(NSString *)path
-                           seq:(uint64_t)seq
-                       maxTier:(NSInteger)maxTier
-                         scope:(NSString *)scope
-                      t3Enable:(BOOL)t3Enable
-                       forceT3:(BOOL)forceT3
-                prioReloadPath:(nullable NSString *)prioReloadPath
-                         error:(NSError *_Nullable *_Nullable)error {
-    if (!path.length) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"com.aotianneo.chimeravm.live-ctl"
-                                         code:1
-                                     userInfo:@{NSLocalizedDescriptionKey: @"Missing hvdbt-ctl path"}];
-        }
-        return NO;
-    }
-    NSInteger clampedTier = MAX((NSInteger)1, MIN((NSInteger)3, maxTier));
-    NSString *normScope = [scope isEqualToString:@"all"] ? @"all" : @"priority";
-    NSMutableString *body = [NSMutableString stringWithFormat:
-        @"seq=%llu\nmax_tier=%ld\ntier_scope=%@\nt3_enable=%d\n",
-        (unsigned long long)seq,
-        (long)clampedTier,
-        normScope,
-        t3Enable ? 1 : 0];
-    if (forceT3 && t3Enable) {
-        [body appendString:@"force_t3=1\n"];
-    }
-    if (prioReloadPath.length) {
-        [body appendFormat:@"prio_reload=%@\n", prioReloadPath];
-    }
-    NSData *data = [body dataUsingEncoding:NSUTF8StringEncoding];
-    NSString *tmpPath = [path stringByAppendingFormat:@".tmp.%d.%llu", getpid(), (unsigned long long)seq];
-    int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
-        return NO;
-    }
-    const uint8_t *ptr = (const uint8_t *)data.bytes;
-    size_t rem = data.length;
-    BOOL ok = YES;
-    while (rem > 0) {
-        ssize_t w = write(fd, ptr, rem);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            ok = NO;
-            break;
-        }
-        ptr += (size_t)w;
-        rem -= (size_t)w;
-    }
-    if (ok && fsync(fd) != 0) ok = NO;
-    if (close(fd) != 0) ok = NO;
-    if (!ok || rename(tmpPath.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
-        int savedErrno = errno;
-        unlink(tmpPath.fileSystemRepresentation);
-        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:savedErrno userInfo:nil];
-        return NO;
-    }
-    return YES;
-}
-
-+ (nullable NSDictionary<NSString *, id> *)readStatusFileForControlPath:(NSString *)controlPath {
-    if (!controlPath.length) return nil;
-    NSString *statusPath = [controlPath stringByAppendingString:@".status"];
-    NSData *data = [NSData dataWithContentsOfFile:statusPath];
-    if (!data.length) return nil;
-    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    return [obj isKindOfClass:NSDictionary.class] ? (NSDictionary<NSString *, id> *)obj : nil;
-}
-
-+ (uint8_t)hvprioTierForPriorityLevel:(nullable NSString *)level {
-    if ([level isKindOfClass:NSString.class]) {
-        if ([level isEqualToString:@"tier3"]) return VIM_HVPRIO_TIER_LIVE3;
-        if ([level isEqualToString:@"high"]) return VIM_HVPRIO_TIER_HIGH;
-    }
-    return VIM_HVPRIO_TIER_MAX;
-}
-
-+ (uint8_t)hvprioTierForLiveOverrideTier:(NSInteger)tier {
-    if (tier == 1) return VIM_HVPRIO_TIER_CAP_T1;
-    if (tier == 2) return VIM_HVPRIO_TIER_CAP_T2;
-    return VIM_HVPRIO_TIER_LIVE3;
-}
-
-+ (BOOL)parsePageHashValue:(id)val outHash:(uint64_t *)outHash {
-    if (!val || !outHash) return NO;
-    if ([val isKindOfClass:NSNumber.class]) {
-        *outHash = [(NSNumber *)val unsignedLongLongValue];
-        return YES;
-    }
-    if ([val isKindOfClass:NSString.class]) {
-        const char *s = [(NSString *)val UTF8String];
-        if (!s || !s[0]) return NO;
-        char *end = NULL;
-        unsigned long long parsed = strtoull(s, &end, 16);
-        if (end && end != s) {
-            *outHash = (uint64_t)parsed;
-            return YES;
-        }
-    }
-    return NO;
-}
-
-+ (NSDictionary<NSString *, id> *)attributeProcessStatsForOwnHashes:(NSSet<NSNumber *> *)ownHashes
-                                                          sysHashes:(NSSet<NSNumber *> *)sysHashes
-                                                         ownModules:(NSArray<NSString *> *)ownModules
-                                                       aotHistogram:(NSDictionary<NSNumber *, NSDictionary<NSString *, NSNumber *> *> *)histogram
-                                                         liveStatus:(nullable NSDictionary<NSString *, id> *)liveStatus {
-    uint64_t aotT1 = 0, aotT2 = 0, aotPin = 0, aotT3 = 0;
-    for (NSNumber *h in ownHashes) {
-        NSDictionary<NSString *, NSNumber *> *rec = histogram[h];
-        if (!rec) continue;
-        aotT1 += [rec[@"t1"] unsignedLongLongValue];
-        aotT2 += [rec[@"t2"] unsignedLongLongValue];
-        aotPin += [rec[@"pinned"] unsignedLongLongValue];
-        aotT3 += [rec[@"t3"] unsignedLongLongValue];
-    }
-    uint64_t aotTotal = aotT1 + aotT2 + aotPin + aotT3;
-
-    uint64_t sysAotTotal = 0;
-    for (NSNumber *h in sysHashes) {
-        if ([ownHashes containsObject:h]) continue; // Strict anti-double-count guard
-        NSDictionary<NSString *, NSNumber *> *rec = histogram[h];
-        if (!rec) continue;
-        sysAotTotal += [rec[@"t1"] unsignedLongLongValue]
-                     + [rec[@"t2"] unsignedLongLongValue]
-                     + [rec[@"pinned"] unsignedLongLongValue]
-                     + [rec[@"t3"] unsignedLongLongValue];
-    }
-
-    uint64_t liveHits = 0;
-    uint64_t liveT1 = 0, liveT2 = 0, liveT3 = 0;
-    NSMutableArray<NSString *> *opts = [NSMutableArray array];
-    NSMutableSet<NSString *> *optSeen = [NSMutableSet set];
-
-    void (^addOpt)(NSString *) = ^(NSString *tag) {
-        if (![tag isKindOfClass:NSString.class] || !tag.length) return;
-        if (![optSeen containsObject:tag]) {
-            [optSeen addObject:tag];
-            [opts addObject:tag];
-        }
-    };
-
-    NSArray *hotPages = [liveStatus[@"hot_pages"] isKindOfClass:NSArray.class] ? liveStatus[@"hot_pages"] : nil;
-    if (hotPages.count && ownHashes.count) {
-        for (id item in hotPages) {
-            if (![item isKindOfClass:NSDictionary.class]) continue;
-            NSDictionary *hp = (NSDictionary *)item;
-            uint64_t ph = 0;
-            if (![self parsePageHashValue:hp[@"ph"] outHash:&ph]) continue;
-            if (![ownHashes containsObject:@(ph)]) continue;
-            liveHits += [hp[@"aot_hits"] unsignedLongLongValue];
-            uint64_t ht1 = [hp[@"t1"] unsignedLongLongValue];
-            uint64_t ht2 = [hp[@"t2"] unsignedLongLongValue];
-            uint64_t ht3 = [hp[@"t3"] unsignedLongLongValue];
-            NSInteger activeTier = [hp[@"active_tier"] integerValue];
-            liveT1 += ht1;
-            liveT2 += (ht2 > 0) ? ht2 : ((activeTier == 2) ? 1ULL : 0ULL);
-            liveT3 += (ht3 > 0) ? ht3 : ((activeTier == 3) ? 1ULL : 0ULL);
-            if ([hp[@"opts"] isKindOfClass:NSArray.class]) {
-                for (id o in (NSArray *)hp[@"opts"]) {
-                    if ([o isKindOfClass:NSString.class]) addOpt((NSString *)o);
-                }
-            }
-        }
-    }
-
-    // Add factual tier tags derived from measured AOT/live counters if not already emitted by hot_pages.
-    if (aotT3 > 0 || liveT3 > 0) addOpt(@"Tier-3 LLVM");
-    if (aotPin > 0) addOpt(@"AOT-Pin");
-    if (aotT2 > 0 || liveT2 > 0) addOpt(@"T2-Loop");
-    if (aotT1 > 0 && opts.count == 0) addOpt(@"Tier-1 AOT");
-
-    return @{
-        @"aot_total": @(aotTotal),
-        @"aot_t1": @(aotT1),
-        @"aot_t2": @(aotT2),
-        @"aot_pinned": @(aotPin),
-        @"aot_t3": @(aotT3),
-        @"sys_aot_total": @(sysAotTotal),
-        @"live_aot_hits": @(liveHits),
-        @"live_t1_loops": @(liveT1),
-        @"live_t2_loops": @(liveT2),
-        @"live_t3_loops": @(liveT3),
-        @"optimizations": [opts copy],
-        @"modules": ownModules ? [ownModules copy] : @[],
-    };
-}
-
-@end
-
-@interface VIMHotProcessDetector ()
-@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *consecutiveCounts;
-@property(nonatomic, strong) NSMutableSet<NSString *> *promptedThisSession;
-@property(nonatomic) BOOL hasPromptedOnce;
-@property(nonatomic) NSTimeInterval lastPromptTimestamp;
-@end
-
-@implementation VIMHotProcessDetector
-
-+ (NSSet<NSString *> *)systemNoiseDenylist {
-    static NSSet<NSString *> *deny = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        deny = [NSSet setWithArray:@[
-            @"system", @"idle", @"system idle process", @"registry", @"memory compression",
-            @"smss.exe", @"csrss.exe", @"wininit.exe", @"winlogon.exe", @"services.exe",
-            @"lsass.exe", @"svchost.exe", @"dwm.exe", @"explorer.exe", @"taskhostw.exe",
-            @"taskhost.exe", @"runtimebroker.exe", @"searchindexer.exe", @"searchui.exe",
-            @"searchapp.exe", @"tiworker.exe", @"trustedinstaller.exe", @"msmpeng.exe",
-            @"mpcmdrun.exe", @"smartscreen.exe", @"spoolsv.exe", @"conhost.exe",
-            @"wmprvs.exe", @"wmiprvse.exe", @"audiodg.exe", @"fontdrvhost.exe",
-            @"sihost.exe", @"ctfmon.exe", @"vmtoolsd.exe", @"vm3dservice.exe",
-            @"vgauthservice.exe", @"qemu-ga.exe", @"taskmgr.exe",
-        ]];
-    });
-    return deny;
-}
-
-+ (BOOL)isSystemNoiseProcessName:(NSString *)exeName {
-    if (![exeName isKindOfClass:NSString.class] || !exeName.length) return YES;
-    NSString *low = [[exeName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
-    if (!low.length) return YES;
-    return [[self systemNoiseDenylist] containsObject:low];
-}
-
-- (instancetype)init {
-    if ((self = [super init])) {
-        _cpuThresholdPercent = 35.0;
-        _requiredConsecutiveSamples = 3;
-        _globalCooldownSeconds = 60.0;
-        _consecutiveCounts = [NSMutableDictionary dictionary];
-        _promptedThisSession = [NSMutableSet set];
-    }
-    return self;
-}
-
-- (void)reset {
-    [self.consecutiveCounts removeAllObjects];
-    [self.promptedThisSession removeAllObjects];
-    self.hasPromptedOnce = NO;
-    self.lastPromptTimestamp = 0.0;
-}
-
-- (nullable NSDictionary<NSString *, id> *)evaluateProcesses:(NSArray<NSDictionary<NSString *, id> *> *)processes
-                                                 atTimestamp:(NSTimeInterval)now
-                                                boostedExes:(NSSet<NSString *> *)boostedLower
-                                                ignoredExes:(NSSet<NSString *> *)ignoredLower
-                                             promptsEnabled:(BOOL)promptsEnabled
-                                              llvmAvailable:(BOOL)llvmAvailable
-                                              bubbleVisible:(BOOL)bubbleVisible {
-    if (!promptsEnabled || !llvmAvailable) {
-        [self.consecutiveCounts removeAllObjects];
-        return nil;
-    }
-
-    // Aggregate CPU per lowercase exe name for eligible non-system, unboosted, non-ignored processes.
-    NSMutableDictionary<NSString *, NSNumber *> *cpuByLower = [NSMutableDictionary dictionary];
-    NSMutableDictionary<NSString *, NSString *> *displayByLower = [NSMutableDictionary dictionary];
-
-    for (NSDictionary<NSString *, id> *p in processes) {
-        NSString *name = [p[@"name"] isKindOfClass:NSString.class] ? p[@"name"] : @"";
-        if (!name.length || [self.class isSystemNoiseProcessName:name]) continue;
-        NSString *low = name.lowercaseString;
-        if ([boostedLower containsObject:low] ||
-            [ignoredLower containsObject:low] ||
-            [self.promptedThisSession containsObject:low]) {
-            continue;
-        }
-        id cpuObj = p[@"cpu_percent"] ?: p[@"cpuPercent"];
-        double cpu = [cpuObj isKindOfClass:NSNumber.class] ? [(NSNumber *)cpuObj doubleValue] : 0.0;
-        if (!isfinite(cpu) || cpu < 0.0) cpu = 0.0;
-        cpuByLower[low] = @([cpuByLower[low] doubleValue] + cpu);
-        if (!displayByLower[low]) displayByLower[low] = name;
-    }
-
-    // Remove streaks for processes that exited or cooled down below threshold.
-    for (NSString *tracked in [self.consecutiveCounts.allKeys copy]) {
-        NSNumber *c = cpuByLower[tracked];
-        if (!c || c.doubleValue < self.cpuThresholdPercent) {
-            [self.consecutiveCounts removeObjectForKey:tracked];
-        }
-    }
-
-    // Increment streaks for hot eligible processes.
-    for (NSString *low in cpuByLower) {
-        if (cpuByLower[low].doubleValue >= self.cpuThresholdPercent) {
-            NSUInteger next = [self.consecutiveCounts[low] unsignedIntegerValue] + 1;
-            self.consecutiveCounts[low] = @(next);
-        }
-    }
-
-    if (bubbleVisible) return nil;
-    if (self.hasPromptedOnce && (now - self.lastPromptTimestamp) < self.globalCooldownSeconds) {
-        return nil;
-    }
-
-    NSString *bestLow = nil;
-    double bestCPU = 0.0;
-    for (NSString *low in self.consecutiveCounts) {
-        if ([self.consecutiveCounts[low] unsignedIntegerValue] < self.requiredConsecutiveSamples) continue;
-        double c = cpuByLower[low].doubleValue;
-        if (!bestLow || c > bestCPU) {
-            bestLow = low;
-            bestCPU = c;
-        }
-    }
-    if (!bestLow) return nil;
-
-    NSString *bestName = displayByLower[bestLow] ?: bestLow;
-    self.hasPromptedOnce = YES;
-    self.lastPromptTimestamp = now;
-    [self.promptedThisSession addObject:bestLow];
-    [self.consecutiveCounts removeObjectForKey:bestLow];
-    return @{@"name": bestName, @"cpu_percent": @(bestCPU)};
-}
-
 @end
 
 @interface VIMInputCoalescer ()
@@ -1073,7 +698,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             VIMPerformanceMonitorController *cand=performanceMonitors[candKey];
             if(!cand.window.isVisible||cand.window.attachedSheet)continue;
             if([self isRunningMachine:cand.machine])continue;
-            if([[VIMAOTOptimizerController sharedController] isOptimizingMachine:cand.machine])continue;
             idleKey=candKey;
             idleMonitor=cand;
             idleCount++;
@@ -1297,9 +921,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         item.toolTip=[NSString stringWithFormat:@"%@ (⌘⌥P)", label];
         item.image=[NSImage imageWithSystemSymbolName:@"gauge.with.dots.needle.67percent" accessibilityDescription:label]?:
             [NSImage imageWithSystemSymbolName:@"waveform.path.ecg" accessibilityDescription:label];
-        item.target=self;item.action=@selector(showPerformanceMonitor:);
-        self.performanceMonitorToolbarItem=item;
-        return item;
+        item.target=self;item.action=@selector(showPerformanceMonitor:);return item;
     }
     NSDictionary *devices=@{@"GuestApps":@[VIMLocalized(@"menu.download-apps", @"Download Apps…"),@"appstore",@"downloadApps:"],@"GuestCPU":@[VIMLocalizedLabel(@"CPU & Memory"),@"cpu",@"showCPUSettings:"],@"GuestSharing":@[VIMLocalized(@"session.shared-folders", @"Shared Folders"),@"folder",@"showSharingSettings:"]};
     NSArray *device=devices[identifier];if(device){NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];item.label=device[0];item.toolTip=device[0];item.image=[identifier isEqual:@"GuestApps"]?VIMAppsSymbolImage():[NSImage imageWithSystemSymbolName:device[1] accessibilityDescription:device[0]];item.target=self;item.action=NSSelectorFromString(device[2]);return item;}
@@ -1476,7 +1098,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                  extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment
                             error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
-    [[VIMAOTOptimizerController sharedController] noteMachineWillStart:machine];
     if(![machine applyPendingChanges:error])return NO;
     machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
     if(!sessions)sessions=[NSMutableDictionary dictionary];
@@ -1614,12 +1235,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         completion(@{@"ok":@NO,@"error":@"vm_session_not_open"});return;
     }
     [session showPerformanceMonitor:nil];
-    if([tabName isEqualToString:@"heatmap"]) {
+    if([tabName isEqualToString:@"processes"]) {
         [session.performanceMonitor selectBottomTab:0];
-        [session.performanceMonitor selectLiveProcessesViewMode:0];
-    } else if([tabName isEqualToString:@"processes"]) {
-        [session.performanceMonitor selectBottomTab:0];
-        [session.performanceMonitor selectLiveProcessesViewMode:1];
     } else if([tabName isEqualToString:@"priority"]) {
         [session.performanceMonitor selectBottomTab:1];
     }
@@ -1634,15 +1251,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(![png writeToFile:dest options:NSDataWritingAtomic error:&writeErr]) {
             completion(@{@"ok":@NO,@"error":writeErr.localizedDescription?:@"write_failed"});return;
         }
-        NSDictionary *snap=[session performanceMonitorSnapshot];
-        completion(@{
-            @"ok":@YES,
-            @"path":dest,
-            @"bytes":@(png.length),
-            @"tier3_blocks":snap[@"tier3_blocks"]?:@0,
-            @"auto_tier3_idle_ac":snap[@"auto_tier3_idle_ac"]?:@YES,
-            @"snapshot":snap,
-        });
+        completion(@{@"ok":@YES,@"path":dest,@"bytes":@(png.length),@"snapshot":[session performanceMonitorSnapshot]});
     });
 }
 + (void)debugSendTCLOForMachineQuery:(NSString *)query
@@ -1665,116 +1274,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSString *utf8=reply.length?([[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding]?:@""):@"";
         completion(@{@"ok":@YES,@"reply_b64":b64,@"reply_utf8":utf8,@"bytes":@(reply.length)});
     }];
-}
-+ (void)debugSetLiveTierForMachineQuery:(NSString *)query
-                                   tier:(NSInteger)tier
-                                  scope:(nullable NSString *)scope
-                             completion:(void (^)(NSDictionary *result))completion {
-    VIMSession *session=[self debugFindRunningSessionForQuery:query];
-    if(!session) {
-        completion(@{@"ok":@NO,@"error":@"vm_not_running"});return;
-    }
-    if(!session.liveControlPath.length) {
-        completion(@{@"ok":@NO,@"error":@"hvdbt_live_control_unavailable"});return;
-    }
-    NSString *effectiveScope=[scope isEqualToString:@"all"]?@"all":@"priority";
-    if(![session setLiveExecutionTier:tier scope:effectiveScope]) {
-        completion(@{@"ok":@NO,@"error":@"write_live_control_failed"});return;
-    }
-    uint64_t expectedSeq=session.liveControlSeq;
-    NSString *ctlPath=[session.liveControlPath copy];
-    NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:0.5];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-        NSDictionary *status=nil;
-        BOOL acked=NO;
-        while(YES) {
-            status=[VIMLiveHVDBTControl readStatusFileForControlPath:ctlPath];
-            if(status&&[status[@"seq"] unsignedLongLongValue]>=expectedSeq) {
-                acked=YES;break;
-            }
-            if(deadline.timeIntervalSinceNow<=0)break;
-            usleep(20000);
-        }
-        dispatch_async(dispatch_get_main_queue(),^{
-            if(status)session.lastLiveHVDBTStatus=status;
-            [session.performanceMonitor noteSessionStateChanged];
-            completion(@{
-                @"ok":@YES,
-                @"seq":@(expectedSeq),
-                @"acked":@(acked),
-                @"tier":@(session.liveActiveMaxTier),
-                @"scope":session.liveTierScope?:@"priority",
-                @"status":status?:@{},
-            });
-        });
-    });
-}
-+ (void)debugPromoteProcessTier3ForMachineQuery:(NSString *)query
-                                        process:(NSString *)processName
-                                         always:(BOOL)always
-                                     completion:(void (^)(NSDictionary *result))completion {
-    VIMSession *session=[self debugFindRunningSessionForQuery:query];
-    if(!session) {
-        completion(@{@"ok":@NO,@"error":@"vm_not_running"});return;
-    }
-    if(!processName.length) {
-        completion(@{@"ok":@NO,@"error":@"missing_process_field"});return;
-    }
-    [session promoteRunningProcessToTier3:processName persistAlways:always completion:^(BOOL ok,NSDictionary *details) {
-        NSMutableDictionary *res=[@{@"ok":@(ok),@"process":processName,@"always":@(always)} mutableCopy];
-        if(details)[res addEntriesFromDictionary:details];
-        completion(res);
-    }];
-}
-+ (void)debugSetProcessTierForMachineQuery:(NSString *)query
-                                   process:(NSString *)processName
-                                      tier:(NSInteger)tier
-                                completion:(void (^)(NSDictionary *result))completion {
-    VIMSession *session=[self debugFindRunningSessionForQuery:query];
-    if(!session) {
-        completion(@{@"ok":@NO,@"error":@"vm_not_running"});return;
-    }
-    if(!processName.length||tier<1||tier>3) {
-        completion(@{@"ok":@NO,@"error":@"invalid_process_or_tier"});return;
-    }
-    [session setLiveTier:tier forProcess:processName completion:^(BOOL ok,NSDictionary *details) {
-        NSMutableDictionary *res=[@{@"ok":@(ok),@"process":processName,@"tier":@(tier)} mutableCopy];
-        if(details)[res addEntriesFromDictionary:details];
-        completion(res);
-    }];
-}
-+ (void)debugTriggerTier3PromptForMachineQuery:(NSString *)query
-                                       process:(NSString *)processName
-                                    cpuPercent:(double)cpuPercent
-                                    completion:(void (^)(NSDictionary *result))completion {
-    VIMSession *session=[self debugFindRunningSessionForQuery:query];
-    if(!session) {
-        for(VIMSession *s in sessions.allValues) {
-            if([s.machine.name isEqualToString:query]||[s.machine.configuration[@"Identifier"] isEqualToString:query]) {
-                session=s;break;
-            }
-        }
-    }
-    if(!session||!session.window) {
-        completion(@{@"ok":@NO,@"error":@"vm_session_not_open"});return;
-    }
-    NSString *exe=processName.length?processName:@"7zFM.exe";
-    double pct=(isfinite(cpuPercent)&&cpuPercent>0.0)?cpuPercent:142.0;
-    [session presentTier3SuggestionForProcess:exe cpuPercent:pct];
-    NSRect anchor=[session performanceMonitorToolbarAnchorRectInScreen];
-    NSRect popFrame=session.tier3SuggestionPopover.panel.frame;
-    NSPoint tip=session.tier3SuggestionPopover.arrowTipScreenPoint;
-    completion(@{
-        @"ok":@YES,
-        @"process":exe,
-        @"cpu_percent":@(pct),
-        @"shown":@(session.tier3SuggestionPopover.isShown),
-        @"parent_window_key":@(session.window.isKeyWindow),
-        @"popover_is_key":@(session.tier3SuggestionPopover.panel.isKeyWindow),
-        @"anchor_rect":@{@"x":@(anchor.origin.x),@"y":@(anchor.origin.y),@"w":@(anchor.size.width),@"h":@(anchor.size.height)},
-        @"popover_frame":@{@"x":@(popFrame.origin.x),@"y":@(popFrame.origin.y),@"w":@(popFrame.size.width),@"h":@(popFrame.size.height)},
-        @"arrow_tip":@{@"x":@(tip.x),@"y":@(tip.y)},
-    });
 }
 + (BOOL)hasRunningMachines {
     for(VIMSession *session in sessions.allValues)if(session.task.running||session.networkStarting)return YES;
@@ -2099,7 +1598,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     self.guestComputeActive=NO;
     [self.performanceMonitor noteSessionStateChanged];
-    if(!self.task.running&&self.machine)[[VIMAOTOptimizerController sharedController] noteMachineDidStop:self.machine];
     self.displayConnection.computeStateHandler=^(BOOL computeActive) {
         VIMSession *session=weakSelf;if(!session)return;
         session.guestComputeActive=computeActive;
@@ -2943,6 +2441,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(windowsGuest) {
         [environment addEntriesFromDictionary:VIMWindowsHybridEnvironment()];
         environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
+        if ([self.machine.guest isEqual:@"winxp"])
+            environment[@"LC_HVDBT_XP_SMP"] = @"1";
         environment[@"LC_HVDBT_AOT_CACHE"]=[self.machine.URL.path stringByAppendingPathComponent:
             [NSString stringWithFormat:@"State/%@-hvdbt.aot",self.machine.guest]];
         NSArray *resolvedPrio=[VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:self.machine.configuration];
@@ -2973,7 +2473,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     if([seen containsObject:low])continue;
                     [seen addObject:low];
                     [names addObject:nm];
-                    tiers[exeCnt++]=[VIMLiveHVDBTControl hvprioTierForPriorityLevel:d[@"Level"]];
+                    BOOL isHigh=[d[@"Level"] isKindOfClass:NSString.class]&&[d[@"Level"] isEqualToString:@"high"];
+                    tiers[exeCnt++]=isHigh?1:2;
                 }
                 if(exeCnt>0) {
                     const char *cNames[128];
@@ -3080,17 +2581,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [weakSession scheduleResize];
             }];
         }
-        if(appleSilicon&&!emulation) {
-            [self configureLiveHVDBTControlInEnvironment:environment];
-        }
         if(self.debugLaunchEnvironment.count)[environment addEntriesFromDictionary:self.debugLaunchEnvironment];
         self.task.environment=environment;
     } else {
     [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
     environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
-    if(appleSilicon&&!emulation) {
-        [self configureLiveHVDBTControlInEnvironment:environment];
-    }
     [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] CPU backend: %@\n",
         emulation?@"Emulation (TCG)":appleSilicon?@"Hybrid Hypervisor (TCG fallback)":@"Native Hypervisor"] dataUsingEncoding:NSUTF8StringEncoding]];
     if(headlessOpenGL) {
@@ -3255,9 +2750,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     });};
     if(![self.task launchAndReturnError:error]) { [self cleanUp];return NO; }
     [self publishDebugSessionSnapshot];
-    if(appleSilicon&&!emulation) {
-        [self startLiveTier3Telemetry];
-    }
     [self.class syncPerformanceMonitorForSession:self];
     [self.performanceMonitor noteSessionStateChanged];
     if(windowsGuest) {
@@ -6778,681 +6270,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     [alert addButtonWithTitle:VIMLocalized(@"ui.done", @"Done")];[alert addButtonWithTitle:VIMLocalized(@"session.show-diagnostic-files", @"Show Diagnostic Files")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result){if(result==NSAlertSecondButtonReturn)[self showGuestDiagnostics:self];}];
 }
-- (void)ensureLiveTier3State {
-    if(!self.processHashQueue) {
-        dispatch_queue_attr_t attr=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0);
-        self.processHashQueue=dispatch_queue_create("com.aotianneo.chimeravm.live-proc-hashes",attr);
-    }
-    if(!self.processHashLock)self.processHashLock=[[NSLock alloc] init];
-    if(!self.processPageHashCache)self.processPageHashCache=[NSMutableDictionary dictionary];
-    if(!self.processPageHashInFlight)self.processPageHashInFlight=[NSMutableSet set];
-    if(!self.liveProcessTierOverrides)self.liveProcessTierOverrides=[NSMutableDictionary dictionary];
-    if(!self.sessionTier3BoostedExes)self.sessionTier3BoostedExes=[NSMutableSet set];
-    if(!self.sessionTier3BoostingExes)self.sessionTier3BoostingExes=[NSMutableSet set];
-    if(!self.prevHotPageHitsByExe)self.prevHotPageHitsByExe=[NSMutableDictionary dictionary];
-    if(!self.hotProcessDetector)self.hotProcessDetector=[[VIMHotProcessDetector alloc] init];
-    if(!self.sessionIgnoredTier3Exes) {
-        self.sessionIgnoredTier3Exes=[NSMutableSet set];
-        NSString *key=[@"VIMTier3IgnoredProcesses-" stringByAppendingString:(self.machine.configuration[@"Identifier"]?:self.machine.name?:@"VM")];
-        NSArray *saved=[NSUserDefaults.standardUserDefaults arrayForKey:key];
-        for(id item in saved) {
-            if([item isKindOfClass:NSString.class]&&[(NSString *)item length]) {
-                [self.sessionIgnoredTier3Exes addObject:[(NSString *)item lowercaseString]];
-            }
-        }
-    }
-}
-- (void)configureLiveHVDBTControlInEnvironment:(NSMutableDictionary *)environment {
-    [self ensureLiveTier3State];
-    if(!self.runtimeDirectory.length)return;
-    NSString *ctlPath=[self.runtimeDirectory stringByAppendingPathComponent:@"hvdbt-ctl"];
-    self.liveControlPath=ctlPath;
-    self.liveControlSeq=1;
-    self.liveActiveMaxTier=3;
-    self.liveTierScope=@"priority";
-    self.liveTier3Enabled=YES;
-    self.lastLiveHVDBTStatus=@{};
-    [self.liveProcessTierOverrides removeAllObjects];
-    [self.sessionTier3BoostedExes removeAllObjects];
-    [self.sessionTier3BoostingExes removeAllObjects];
-    [self.prevHotPageHitsByExe removeAllObjects];
-    [self.hotProcessDetector reset];
-    self.hasPrevLiveCPU=NO;
-    self.lastQemuHostCPUPercent=0.0;
-    self.lastEnrichedGuestProcesses=@[];
-
-    [VIMLiveHVDBTControl writeControlFileAtPath:ctlPath
-                                            seq:self.liveControlSeq
-                                        maxTier:self.liveActiveMaxTier
-                                          scope:self.liveTierScope
-                                       t3Enable:self.liveTier3Enabled
-                                 prioReloadPath:nil
-                                          error:NULL];
-    environment[@"LC_HVDBT_LIVE_CTL"]=ctlPath;
-    NSString *t3Opt=[VIMAOTOptimizerController resolvedTier3OptimizerScriptPath];
-    if(t3Opt.length)environment[@"LC_HVDBT_TIER3_OPT"]=t3Opt;
-    NSString *llvmBin=[VIMAOTOptimizerController resolvedLLVMBinPath];
-    if(llvmBin.length)environment[@"LC_HVDBT_LLVM_BIN"]=llvmBin;
-}
-- (NSString *)resolvedDiskImagePath {
-    NSDictionary *cfg=self.machine.configuration?:@{};
-    NSString *diskCfg=[cfg[@"Disk"] isKindOfClass:NSString.class]?cfg[@"Disk"]:@"";
-    if(!diskCfg.length)return @"";
-    if([cfg[@"DiskExternal"] isEqual:@YES]&&diskCfg.isAbsolutePath)return diskCfg;
-    return [self.machine.URL.path stringByAppendingPathComponent:diskCfg];
-}
-- (void)startLiveTier3Telemetry {
-    [self ensureLiveTier3State];
-    [self.liveTier3PollTimer invalidate];
-    self.liveTier3PollTimer=nil;
-    if(!self.liveControlPath.length)return;
-    __weak VIMSession *weakSelf=self;
-    self.liveTier3PollTimer=[NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
-        (void)timer;
-        [weakSelf pollLiveTier3Telemetry];
-    }];
-    self.liveTier3PollTimer.tolerance=0.25;
-}
-- (void)sampleLiveQemuCPUPercent {
-    if(!self.task.running) {
-        self.lastQemuHostCPUPercent=0.0;
-        self.hasPrevLiveCPU=NO;
-        return;
-    }
-    pid_t pid=self.task.processIdentifier;
-    if(pid<=0)return;
-    struct rusage_info_v4 ri;
-    memset(&ri,0,sizeof(ri));
-    if(proc_pid_rusage(pid,RUSAGE_INFO_V4,(rusage_info_t *)&ri)!=0)return;
-    double now=CACurrentMediaTime();
-    if(self.hasPrevLiveCPU&&now>self.prevLiveCPUTime+0.1) {
-        static mach_timebase_info_data_t tb;
-        static dispatch_once_t once;
-        dispatch_once(&once,^{ mach_timebase_info(&tb); });
-        double dt=now-self.prevLiveCPUTime;
-        uint64_t dUser=(ri.ri_user_time>=self.prevLiveCPUUserTicks)?(ri.ri_user_time-self.prevLiveCPUUserTicks):0;
-        uint64_t dSys=(ri.ri_system_time>=self.prevLiveCPUSysTicks)?(ri.ri_system_time-self.prevLiveCPUSysTicks):0;
-        double nsScale=(tb.denom>0)?((double)tb.numer/(double)tb.denom):1.0;
-        double cpuSec=((double)(dUser+dSys)*nsScale)/1e9;
-        self.lastQemuHostCPUPercent=fmax(0.0,(cpuSec/dt)*100.0);
-    }
-    self.prevLiveCPUTime=now;
-    self.prevLiveCPUUserTicks=ri.ri_user_time;
-    self.prevLiveCPUSysTicks=ri.ri_system_time;
-    self.hasPrevLiveCPU=YES;
-}
-- (void)scheduleProcessPageHashScanForExecutable:(NSString *)exeName {
-    if(!exeName.length||!self.machine.windowsGuest)return;
-    NSString *low=exeName.lowercaseString;
-    NSString *diskPath=[self resolvedDiskImagePath];
-    if(!diskPath.length||![NSFileManager.defaultManager fileExistsAtPath:diskPath])return;
-
-    [self.processHashLock lock];
-    BOOL cached=(self.processPageHashCache[low]!=nil);
-    BOOL inFlight=[self.processPageHashInFlight containsObject:low];
-    if(!cached&&!inFlight) {
-        [self.processPageHashInFlight addObject:low];
-    }
-    [self.processHashLock unlock];
-    if(cached||inFlight)return;
-
-    NSString *nameCopy=[exeName copy];
-    __weak VIMSession *weakSelf=self;
-    dispatch_async(self.processHashQueue,^{
-        uint64_t *ownH=NULL,*sysH=NULL;
-        size_t ownN=0,sysN=0;
-        char **mods=NULL;
-        size_t modN=0;
-        int rc=VIMGuestDiskExtractProcessPageHashes(diskPath.fileSystemRepresentation,
-                                                    nameCopy.UTF8String,
-                                                    &ownH,&ownN,
-                                                    &sysH,&sysN,
-                                                    &mods,&modN);
-        NSMutableSet<NSNumber *> *ownSet=[NSMutableSet setWithCapacity:ownN];
-        NSMutableSet<NSNumber *> *sysSet=[NSMutableSet setWithCapacity:sysN];
-        NSMutableArray<NSString *> *modArr=[NSMutableArray arrayWithCapacity:modN];
-        if(rc==0) {
-            for(size_t i=0;i<ownN;i++)[ownSet addObject:@(ownH[i])];
-            for(size_t i=0;i<sysN;i++)[sysSet addObject:@(sysH[i])];
-            for(size_t i=0;i<modN;i++) {
-                if(mods[i]&&mods[i][0])[modArr addObject:@(mods[i])];
-            }
-        }
-        VIMGuestFreeProcessPageHashes(ownH,sysH,mods,modN);
-        NSDictionary *entry=@{@"own":[ownSet copy],@"sys":[sysSet copy],@"modules":[modArr copy]};
-        VIMSession *s=weakSelf;
-        if(!s)return;
-        [s.processHashLock lock];
-        s.processPageHashCache[low]=entry;
-        [s.processPageHashInFlight removeObject:low];
-        [s.processHashLock unlock];
-    });
-}
-- (NSArray<NSDictionary<NSString *, id> *> *)enrichedGuestProcessesWithAOTPath:(NSString *)aotPath {
-    [self ensureLiveTier3State];
-    NSArray *raw=self.vmwareTools.runningGuestApplications?:@[];
-    if(!raw.count)return @[];
-
-    NSDictionary<NSNumber *, NSDictionary<NSString *, NSNumber *> *> *hist=
-        aotPath.length?[VIMAOTOptimizerController inspectAOTPageHistogramAtPath:aotPath]:@{};
-    NSDictionary<NSString *, id> *liveStatus=self.lastLiveHVDBTStatus;
-    NSArray *prioList=[VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:(self.machine.editableConfiguration?:self.machine.configuration)];
-    NSMutableDictionary<NSString *, NSString *> *prioLevelByLower=[NSMutableDictionary dictionary];
-    for(id item in prioList) {
-        if(![item isKindOfClass:NSDictionary.class])continue;
-        if(item[@"Enabled"]&&![item[@"Enabled"] boolValue])continue;
-        NSString *nm=[item[@"Name"] isKindOfClass:NSString.class]?item[@"Name"]:@"";
-        if(!nm.length)continue;
-        NSString *lvl=[item[@"Level"] isKindOfClass:NSString.class]?item[@"Level"]:@"max";
-        prioLevelByLower[nm.lowercaseString]=lvl;
-    }
-
-    NSMutableArray<NSMutableDictionary<NSString *, id> *> *enriched=[NSMutableArray arrayWithCapacity:raw.count];
-    NSMutableDictionary<NSString *, NSNumber *> *activityWeightByLower=[NSMutableDictionary dictionary];
-    double totalActivityWeight=0.0;
-    BOOL anyExplicitCPU=NO;
-
-    for(id item in raw) {
-        if(![item isKindOfClass:NSDictionary.class])continue;
-        NSMutableDictionary<NSString *, id> *proc=[(NSDictionary *)item mutableCopy];
-        NSString *name=[proc[@"name"] isKindOfClass:NSString.class]?proc[@"name"]:@"";
-        if(!name.length)continue;
-        NSString *low=name.lowercaseString;
-
-        [self.processHashLock lock];
-        NSDictionary *cached=self.processPageHashCache[low];
-        [self.processHashLock unlock];
-        if(!cached) {
-            [self scheduleProcessPageHashScanForExecutable:name];
-        }
-
-        NSSet<NSNumber *> *ownHashes=cached[@"own"]?:[NSSet set];
-        NSSet<NSNumber *> *sysHashes=cached[@"sys"]?:[NSSet set];
-        NSArray<NSString *> *ownMods=cached[@"modules"]?:@[];
-
-        NSDictionary<NSString *, id> *attr=[VIMLiveHVDBTControl attributeProcessStatsForOwnHashes:ownHashes
-                                                                                        sysHashes:sysHashes
-                                                                                       ownModules:ownMods
-                                                                                     aotHistogram:hist
-                                                                                       liveStatus:liveStatus];
-        [proc addEntriesFromDictionary:attr];
-
-        NSString *prioLvl=prioLevelByLower[low]?:@"";
-        proc[@"priority_level"]=prioLvl;
-        BOOL boosting=[self.sessionTier3BoostingExes containsObject:low];
-        BOOL sessionBoosted=[self.sessionTier3BoostedExes containsObject:low];
-        proc[@"tier3_boosting"]=@(boosting);
-
-        NSNumber *overrideTier=self.liveProcessTierOverrides[low];
-        NSInteger assignedTier=2;
-        if(overrideTier) {
-            assignedTier=overrideTier.integerValue;
-        } else if(sessionBoosted||boosting||[prioLvl isEqualToString:@"tier3"]||
-                  [attr[@"aot_t3"] unsignedLongLongValue]>0||[attr[@"live_t3_loops"] unsignedLongLongValue]>0) {
-            assignedTier=3;
-        }
-        proc[@"assigned_tier"]=@(assignedTier);
-
-        // Reflect active per-process override or priority tier in optimization tags cleanly.
-        NSMutableArray<NSString *> *opts=[proc[@"optimizations"] mutableCopy]?:[NSMutableArray array];
-        if(assignedTier==1) {
-            if(![opts containsObject:@"Tier-1 Cap"])[opts insertObject:@"Tier-1 Cap" atIndex:0];
-        } else if(assignedTier==3&&![opts containsObject:@"Tier-3 LLVM"]) {
-            [opts insertObject:(boosting?@"Tier-3 Boosting":@"Tier-3 LLVM") atIndex:0];
-        } else if([prioLvl isEqualToString:@"max"]&&![opts containsObject:@"T2-Max"]) {
-            [opts insertObject:@"T2-Max" atIndex:0];
-        }
-        proc[@"optimizations"]=[opts copy];
-
-        id explicitCPU=proc[@"cpu_percent"]?:proc[@"cpuPercent"];
-        if([explicitCPU isKindOfClass:NSNumber.class]&&[(NSNumber *)explicitCPU doubleValue]>0.0) {
-            anyExplicitCPU=YES;
-            proc[@"cpu_percent"]=explicitCPU;
-        } else {
-            uint64_t curHits=[attr[@"live_aot_hits"] unsignedLongLongValue];
-            uint64_t prevHits=[self.prevHotPageHitsByExe[low] unsignedLongLongValue];
-            uint64_t deltaHits=(curHits>=prevHits)?(curHits-prevHits):curHits;
-            self.prevHotPageHitsByExe[low]=@(curHits);
-            double w=(double)deltaHits
-                   +(double)[attr[@"live_t3_loops"] unsignedLongLongValue]*12.0
-                   +(double)[attr[@"live_t2_loops"] unsignedLongLongValue]*6.0;
-            if(w>0.0&&![VIMHotProcessDetector isSystemNoiseProcessName:name]) {
-                activityWeightByLower[low]=@([activityWeightByLower[low] doubleValue]+w);
-                totalActivityWeight+=w;
-            }
-        }
-        [enriched addObject:proc];
-    }
-
-    if(!anyExplicitCPU&&self.lastQemuHostCPUPercent>=1.0&&totalActivityWeight>0.0) {
-        for(NSMutableDictionary<NSString *, id> *proc in enriched) {
-            NSString *low=[proc[@"name"] lowercaseString];
-            NSNumber *w=activityWeightByLower[low];
-            if(w&&w.doubleValue>0.0) {
-                double share=(w.doubleValue/totalActivityWeight)*self.lastQemuHostCPUPercent;
-                proc[@"cpu_percent"]=@(share);
-            }
-        }
-    }
-    self.lastEnrichedGuestProcesses=[enriched copy];
-    return self.lastEnrichedGuestProcesses;
-}
-- (void)pollLiveTier3Telemetry {
-    if(!self.task.running||!self.liveControlPath.length)return;
-    [self ensureLiveTier3State];
-    [self sampleLiveQemuCPUPercent];
-
-    NSDictionary *status=[VIMLiveHVDBTControl readStatusFileForControlPath:self.liveControlPath];
-    if(status) {
-        self.lastLiveHVDBTStatus=status;
-        if([status[@"active_max_tier"] isKindOfClass:NSNumber.class]) {
-            NSInteger t=[status[@"active_max_tier"] integerValue];
-            if(t>=1&&t<=3)self.liveActiveMaxTier=t;
-        }
-        if([status[@"tier_scope"] isKindOfClass:NSString.class]) {
-            self.liveTierScope=status[@"tier_scope"];
-        }
-        if([status[@"t3_enable"] isKindOfClass:NSNumber.class]) {
-            self.liveTier3Enabled=[status[@"t3_enable"] boolValue];
-        }
-    }
-
-    if(self.machine.windowsGuest&&self.vmwareTools.connected) {
-        if(!self.vmwareTools.runningGuestApplications.count||self.lastQemuHostCPUPercent>=20.0) {
-            [self.vmwareTools refreshGuestAppInfo];
-        }
-    }
-
-    NSString *aotPath=[self.machine.URL.path stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"State/%@-hvdbt.aot",self.machine.guest?:@"vm"]];
-    NSArray<NSDictionary<NSString *, id> *> *procs=[self enrichedGuestProcessesWithAOTPath:aotPath];
-
-    // Check sustained hot process suggestion (NEVER auto-promotes unasked processes!).
-    if(self.machine.windowsGuest&&procs.count&&self.window.isVisible) {
-        NSMutableSet<NSString *> *boosted=[self.sessionTier3BoostedExes mutableCopy];
-        NSArray *prioList=[VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:(self.machine.editableConfiguration?:self.machine.configuration)];
-        for(id item in prioList) {
-            if(![item isKindOfClass:NSDictionary.class])continue;
-            if(item[@"Enabled"]&&![item[@"Enabled"] boolValue])continue;
-            if([item[@"Level"] isEqualToString:@"tier3"]&&[item[@"Name"] isKindOfClass:NSString.class]) {
-                [boosted addObject:[(NSString *)item[@"Name"] lowercaseString]];
-            }
-        }
-        for(NSString *low in self.liveProcessTierOverrides) {
-            if(self.liveProcessTierOverrides[low].integerValue==3)[boosted addObject:low];
-        }
-        BOOL llvmOK=[[VIMAOTOptimizerController sharedController] llvmAvailable];
-        NSDictionary *candidate=[self.hotProcessDetector evaluateProcesses:procs
-                                                               atTimestamp:CACurrentMediaTime()
-                                                               boostedExes:boosted
-                                                               ignoredExes:self.sessionIgnoredTier3Exes
-                                                            promptsEnabled:self.machine.tier3HotProcessPromptsEnabled
-                                                             llvmAvailable:llvmOK
-                                                             bubbleVisible:self.tier3SuggestionPopover.isShown];
-        if(candidate) {
-            NSString *exe=candidate[@"name"];
-            double pct=[candidate[@"cpu_percent"] doubleValue];
-            if(exe.length)[self presentTier3SuggestionForProcess:exe cpuPercent:pct];
-        }
-    }
-}
-- (nullable NSView *)findPerformanceToolbarViewInSubtree:(NSView *)root
-                                            skipSubtree:(nullable NSView *)skipView
-                                               perfItem:(nullable NSToolbarItem *)perfItem
-                                            outSubRect:(NSRect *)outSubRect {
-    if(!root||root==skipView||root.hidden)return nil;
-    if([root isKindOfClass:VIMDeviceToolbarControl.class]) {
-        VIMDeviceToolbarControl *ctrl=(VIMDeviceToolbarControl *)root;
-        NSInteger idx=NSNotFound;
-        for(NSUInteger i=0;i<ctrl.items.count;i++) {
-            if([ctrl.items[i].itemIdentifier isEqualToString:@"GuestPerformance"]) {
-                idx=(NSInteger)i;break;
-            }
-        }
-        if(idx!=NSNotFound&&idx<ctrl.segmentCount) {
-            CGFloat totalW=0;
-            for(NSInteger i=0;i<ctrl.segmentCount;i++) {
-                CGFloat sw=[ctrl widthForSegment:i];
-                totalW+=(sw>0?sw:32.0);
-            }
-            CGFloat scale=(totalW>0&&NSWidth(ctrl.bounds)>0)?(NSWidth(ctrl.bounds)/totalW):1.0;
-            CGFloat x=0;
-            for(NSInteger i=0;i<idx;i++) {
-                CGFloat sw=[ctrl widthForSegment:i];
-                x+=(sw>0?sw:32.0)*scale;
-            }
-            CGFloat w=([ctrl widthForSegment:idx]>0?[ctrl widthForSegment:idx]:32.0)*scale;
-            if(outSubRect)*outSubRect=NSMakeRect(x,0,w,NSHeight(ctrl.bounds));
-            return ctrl;
-        }
-    }
-    if([root isKindOfClass:NSControl.class]&&[(NSControl *)root action]==@selector(showPerformanceMonitor:)) {
-        if(outSubRect)*outSubRect=root.bounds;
-        return root;
-    }
-    if([root isKindOfClass:NSSegmentedControl.class]&&perfItem) {
-        NSSegmentedControl *seg=(NSSegmentedControl *)root;
-        NSString *tip=perfItem.toolTip?:@"";
-        NSString *lbl=perfItem.label?:@"";
-        for(NSInteger i=0;i<seg.segmentCount;i++) {
-            NSString *st=[seg toolTipForSegment:i]?:@"";
-            NSString *sl=[seg labelForSegment:i]?:@"";
-            if((tip.length&&[st isEqualToString:tip])||(lbl.length&&([sl isEqualToString:lbl]||[st containsString:lbl]))) {
-                CGFloat segW=NSWidth(seg.bounds)/MAX((NSInteger)1,seg.segmentCount);
-                if(outSubRect)*outSubRect=NSMakeRect(i*segW,0,segW,NSHeight(seg.bounds));
-                return seg;
-            }
-        }
-    }
-    if(perfItem.toolTip.length&&[root.toolTip isEqualToString:perfItem.toolTip]) {
-        if(outSubRect)*outSubRect=root.bounds;
-        return root;
-    }
-    for(NSView *sub in root.subviews) {
-        NSRect r=NSZeroRect;
-        NSView *found=[self findPerformanceToolbarViewInSubtree:sub skipSubtree:skipView perfItem:perfItem outSubRect:&r];
-        if(found) {
-            if(outSubRect)*outSubRect=r;
-            return found;
-        }
-    }
-    return nil;
-}
-- (nullable NSView *)findControlWithAction:(SEL)action inSubtree:(NSView *)root skipSubtree:(nullable NSView *)skipView {
-    if(!root||root==skipView||root.hidden)return nil;
-    if([root isKindOfClass:NSControl.class]&&[(NSControl *)root action]==action)return root;
-    for(NSView *sub in root.subviews) {
-        NSView *hit=[self findControlWithAction:action inSubtree:sub skipSubtree:skipView];
-        if(hit)return hit;
-    }
-    return nil;
-}
-- (NSRect)performanceMonitorToolbarAnchorRectInScreen {
-    NSWindow *win=self.window;
-    if(!win)return NSZeroRect;
-    [win.contentView.superview layoutSubtreeIfNeeded];
-
-    // 1. Direct VIMDeviceToolbarControl lookup on macOS 13..15
-    for(NSToolbarItem *item in win.toolbar.items) {
-        if([item.view isKindOfClass:VIMDeviceToolbarControl.class]) {
-            NSRect subRect=NSZeroRect;
-            NSView *v=[self findPerformanceToolbarViewInSubtree:item.view skipSubtree:nil perfItem:self.performanceMonitorToolbarItem outSubRect:&subRect];
-            if(v&&!NSIsEmptyRect(subRect)) {
-                NSRect inWin=[v convertRect:subRect toView:nil];
-                return [win convertRectToScreen:inWin];
-            }
-        }
-    }
-
-    // 2. Native toolbar view hierarchy walk (macOS 26.0+/27.x & standalone items)
-    NSView *themeFrame=win.contentView.superview;
-    if(themeFrame) {
-        NSRect subRect=NSZeroRect;
-        NSView *found=[self findPerformanceToolbarViewInSubtree:themeFrame
-                                                    skipSubtree:win.contentView
-                                                       perfItem:self.performanceMonitorToolbarItem
-                                                     outSubRect:&subRect];
-        if(found&&!NSIsEmptyRect(subRect)) {
-            NSRect inWin=[found convertRect:subRect toView:nil];
-            return [win convertRectToScreen:inWin];
-        }
-        // Fallback when devices group is collapsed: anchor to Expand or Settings button
-        NSView *fallback=[self findControlWithAction:@selector(toggleDeviceToolbar:) inSubtree:themeFrame skipSubtree:win.contentView]
-                      ?: [self findControlWithAction:@selector(configureMachine:) inSubtree:themeFrame skipSubtree:win.contentView];
-        if(fallback&&!NSIsEmptyRect(fallback.bounds)) {
-            NSRect inWin=[fallback convertRect:fallback.bounds toView:nil];
-            return [win convertRectToScreen:inWin];
-        }
-    }
-
-    NSRect wf=win.frame;
-    return NSMakeRect(NSMaxX(wf)-180.0,NSMaxY(wf)-34.0,32.0,24.0);
-}
-- (void)presentTier3SuggestionForProcess:(NSString *)exeName cpuPercent:(double)cpuPercent {
-    if(!self.window||!exeName.length)return;
-    [self ensureLiveTier3State];
-    if(!self.tier3SuggestionPopover) {
-        self.tier3SuggestionPopover=[[VIMTier3SuggestionPopover alloc] init];
-        __weak VIMSession *weakSelf=self;
-        self.tier3SuggestionPopover.anchorRectProvider=^NSRect {
-            VIMSession *s=weakSelf;
-            return s?[s performanceMonitorToolbarAnchorRectInScreen]:NSZeroRect;
-        };
-        self.tier3SuggestionPopover.onBoostNow=^(NSString *exe) {
-            [weakSelf promoteRunningProcessToTier3:exe persistAlways:NO completion:nil];
-        };
-        self.tier3SuggestionPopover.onBoostAlways=^(NSString *exe) {
-            [weakSelf promoteRunningProcessToTier3:exe persistAlways:YES completion:nil];
-        };
-        self.tier3SuggestionPopover.onIgnore=^(NSString *exe) {
-            [weakSelf ignoreTier3PromptForProcess:exe];
-        };
-    }
-    NSRect anchor=[self performanceMonitorToolbarAnchorRectInScreen];
-    [self.tier3SuggestionPopover showRelativeToAnchorRectInScreen:anchor
-                                                     parentWindow:self.window
-                                                      processName:exeName
-                                                       cpuPercent:cpuPercent];
-}
-- (BOOL)setLiveExecutionTier:(NSInteger)tier scope:(NSString *)scope {
-    [self ensureLiveTier3State];
-    if(!self.liveControlPath.length)return NO;
-    NSInteger clamped=MAX((NSInteger)1,MIN((NSInteger)3,tier));
-    NSString *normScope=[scope isEqualToString:@"all"]?@"all":@"priority";
-    uint64_t nextSeq=self.liveControlSeq+1;
-    BOOL t3En=(clamped>=3);
-    BOOL forceT3=(t3En && [normScope isEqualToString:@"all"]);
-    if(![VIMLiveHVDBTControl writeControlFileAtPath:self.liveControlPath
-                                                seq:nextSeq
-                                            maxTier:clamped
-                                              scope:normScope
-                                           t3Enable:t3En
-                                            forceT3:forceT3
-                                     prioReloadPath:nil
-                                              error:NULL]) {
-        return NO;
-    }
-    self.liveControlSeq=nextSeq;
-    self.liveActiveMaxTier=clamped;
-    self.liveTierScope=normScope;
-    self.liveTier3Enabled=t3En;
-    [self.performanceMonitor noteSessionStateChanged];
-    return YES;
-}
-- (void)ignoreTier3PromptForProcess:(NSString *)exeName {
-    if(!exeName.length)return;
-    [self ensureLiveTier3State];
-    NSString *low=exeName.lowercaseString;
-    [self.sessionIgnoredTier3Exes addObject:low];
-    NSString *key=[@"VIMTier3IgnoredProcesses-" stringByAppendingString:(self.machine.configuration[@"Identifier"]?:self.machine.name?:@"VM")];
-    [NSUserDefaults.standardUserDefaults setObject:self.sessionIgnoredTier3Exes.allObjects forKey:key];
-}
-- (void)rebuildAndReloadLivePriorityPagesWithReason:(NSString *)reason
-                                         completion:(nullable void (^)(BOOL ok,NSDictionary *_Nullable details))completion {
-    [self ensureLiveTier3State];
-    NSString *diskPath=[self resolvedDiskImagePath];
-    NSString *ctlPath=[self.liveControlPath copy];
-    if(!self.task.running||!ctlPath.length) {
-        if(completion)completion(NO,@{@"error":@"vm_not_running_or_no_live_ctl"});
-        return;
-    }
-
-    // Build merged (exeName -> hvprio tier 1..5) list:
-    // Priority List entries + session Tier-3 boosts + explicit per-process drag-and-drop tier overrides.
-    NSMutableArray<NSString *> *names=[NSMutableArray array];
-    NSMutableArray<NSNumber *> *tierNums=[NSMutableArray array];
-    NSMutableDictionary<NSString *, NSNumber *> *indexByLower=[NSMutableDictionary dictionary];
-
-    NSArray *resolvedPrio=[VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:(self.machine.editableConfiguration?:self.machine.configuration)];
-    for(id item in resolvedPrio) {
-        if(![item isKindOfClass:NSDictionary.class])continue;
-        if(item[@"Enabled"]&&![item[@"Enabled"] boolValue])continue;
-        NSString *nm=[item[@"Name"] isKindOfClass:NSString.class]?item[@"Name"]:@"";
-        if(!nm.length)continue;
-        NSString *low=nm.lowercaseString;
-        if(indexByLower[low])continue;
-        if(names.count>=128)break;
-        indexByLower[low]=@(names.count);
-        [names addObject:nm];
-        [tierNums addObject:@([VIMLiveHVDBTControl hvprioTierForPriorityLevel:item[@"Level"]])];
-    }
-    for(NSString *low in self.sessionTier3BoostedExes) {
-        NSNumber *idx=indexByLower[low];
-        if(idx) {
-            tierNums[idx.unsignedIntegerValue]=@(VIM_HVPRIO_TIER_LIVE3);
-        } else if(names.count<128) {
-            indexByLower[low]=@(names.count);
-            [names addObject:low];
-            [tierNums addObject:@(VIM_HVPRIO_TIER_LIVE3)];
-        }
-    }
-    for(NSString *low in self.liveProcessTierOverrides) {
-        NSInteger ov=self.liveProcessTierOverrides[low].integerValue;
-        uint8_t hvTier=[VIMLiveHVDBTControl hvprioTierForLiveOverrideTier:ov];
-        NSNumber *idx=indexByLower[low];
-        if(idx) {
-            tierNums[idx.unsignedIntegerValue]=@(hvTier);
-        } else if(names.count<128) {
-            indexByLower[low]=@(names.count);
-            [names addObject:low];
-            [tierNums addObject:@(hvTier)];
-        }
-    }
-
-    self.launchedPriorityExecutables=[VIMPerformanceMonitorController environmentStringForPriorityExecutables:resolvedPrio];
-    NSString *stateDir=[self.machine.URL.path stringByAppendingPathComponent:@"State"];
-    NSString *guestName=self.machine.guest?:@"vm";
-    uint64_t nextSeq=self.liveControlSeq+1;
-    self.liveControlSeq=nextSeq;
-    NSString *outBin=[stateDir stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"%@-priority-pages.bin",guestName]];
-    NSInteger maxTier=self.liveActiveMaxTier>0?self.liveActiveMaxTier:3;
-    NSString *scope=self.liveTierScope.length?self.liveTierScope:@"priority";
-    BOOL t3En=(maxTier>=3);
-
-    __weak VIMSession *weakSelf=self;
-    dispatch_async(self.processHashQueue,^{
-        size_t matchedExes=0,hashedPages=0;
-        int rc=-1;
-        double ms=0.0;
-        if(diskPath.length&&[NSFileManager.defaultManager fileExistsAtPath:diskPath]) {
-            [NSFileManager.defaultManager createDirectoryAtPath:stateDir withIntermediateDirectories:YES attributes:nil error:nil];
-            const char *cNames[128];
-            uint8_t cTiers[128];
-            size_t cnt=MIN((size_t)128,names.count);
-            for(size_t i=0;i<cnt;i++) {
-                cNames[i]=names[i].UTF8String;
-                cTiers[i]=(uint8_t)tierNums[i].unsignedCharValue;
-            }
-            CFAbsoluteTime t0=CFAbsoluteTimeGetCurrent();
-            rc=VIMGuestDiskExtractPriorityPageHashes(diskPath.fileSystemRepresentation,
-                                                     cNames,cTiers,cnt,
-                                                     outBin.fileSystemRepresentation,
-                                                     &matchedExes,&hashedPages);
-            ms=(CFAbsoluteTimeGetCurrent()-t0)*1000.0;
-        }
-        NSError *ctlErr=nil;
-        BOOL wroteCtl=NO;
-        if(rc==0) {
-            BOOL forceT3=(t3En && [scope isEqualToString:@"all"]);
-            wroteCtl=[VIMLiveHVDBTControl writeControlFileAtPath:ctlPath
-                                                             seq:nextSeq
-                                                         maxTier:maxTier
-                                                           scope:scope
-                                                        t3Enable:t3En
-                                                         forceT3:forceT3
-                                                  prioReloadPath:outBin
-                                                           error:&ctlErr];
-        }
-        dispatch_async(dispatch_get_main_queue(),^{
-            VIMSession *s=weakSelf;
-            if(!s)return;
-            [s.sessionTier3BoostingExes removeAllObjects];
-            if(wroteCtl) {
-                s.lastLivePrioSidecarPath=outBin;
-                [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Live priority reload (%@): seq=%llu matched_exes=%zu hashed_pages=%zu (%.1f ms)\n",
-                    reason?:@"live", (unsigned long long)nextSeq, matchedExes, hashedPages, ms] dataUsingEncoding:NSUTF8StringEncoding]];
-            }
-            [s.performanceMonitor noteSessionStateChanged];
-            if(completion) {
-                completion(wroteCtl,@{
-                    @"seq":@(nextSeq),
-                    @"matched_exes":@(matchedExes),
-                    @"hashed_pages":@(hashedPages),
-                    @"extract_ms":@(ms),
-                    @"prio_reload":outBin?:@"",
-                    @"status":s.lastLiveHVDBTStatus?:@{},
-                });
-            }
-        });
-    });
-}
-- (void)promoteRunningProcessToTier3:(NSString *)exeName
-                       persistAlways:(BOOL)persistAlways
-                          completion:(nullable void (^)(BOOL ok,NSDictionary *_Nullable details))completion {
-    if(!exeName.length) {
-        if(completion)completion(NO,@{@"error":@"empty_process_name"});
-        return;
-    }
-    [self ensureLiveTier3State];
-    NSString *low=exeName.lowercaseString;
-    [self.sessionTier3BoostedExes addObject:low];
-    [self.sessionTier3BoostingExes addObject:low];
-    self.liveProcessTierOverrides[low]=@3;
-    if(self.liveActiveMaxTier<3)self.liveActiveMaxTier=3;
-    self.liveTier3Enabled=YES;
-
-    if(persistAlways) {
-        NSArray *existing=[VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:(self.machine.editableConfiguration?:self.machine.configuration)];
-        NSMutableArray *updated=[NSMutableArray arrayWithCapacity:existing.count+1];
-        BOOL found=NO;
-        for(id item in existing) {
-            if(![item isKindOfClass:NSDictionary.class])continue;
-            NSMutableDictionary *d=[(NSDictionary *)item mutableCopy];
-            if([[d[@"Name"] lowercaseString] isEqualToString:low]) {
-                d[@"Enabled"]=@YES;
-                d[@"Level"]=@"tier3";
-                found=YES;
-            }
-            [updated addObject:d];
-        }
-        if(!found) {
-            [updated addObject:@{@"Name":exeName,@"Enabled":@YES,@"Level":@"tier3"}];
-        }
-        [self.machine saveSettings:@{@"PriorityExecutables":updated} error:NULL];
-    }
-
-    [self.performanceMonitor noteSessionStateChanged];
-    [self rebuildAndReloadLivePriorityPagesWithReason:[NSString stringWithFormat:@"promote-t3:%@",exeName]
-                                           completion:completion];
-}
-- (void)setLiveTier:(NSInteger)tier
-         forProcess:(NSString *)exeName
-         completion:(nullable void (^)(BOOL ok,NSDictionary *_Nullable details))completion {
-    if(!exeName.length||tier<1||tier>3) {
-        if(completion)completion(NO,@{@"error":@"invalid_process_or_tier"});
-        return;
-    }
-    [self ensureLiveTier3State];
-    NSString *low=exeName.lowercaseString;
-    self.liveProcessTierOverrides[low]=@(tier);
-    if(tier==3) {
-        [self.sessionTier3BoostedExes addObject:low];
-        [self.sessionTier3BoostingExes addObject:low];
-        if(self.liveActiveMaxTier<3)self.liveActiveMaxTier=3;
-        self.liveTier3Enabled=YES;
-    } else {
-        [self.sessionTier3BoostedExes removeObject:low];
-        [self.sessionTier3BoostingExes removeObject:low];
-    }
-    [self.performanceMonitor noteSessionStateChanged];
-    [self rebuildAndReloadLivePriorityPagesWithReason:[NSString stringWithFormat:@"set-proc-tier:%@=%ld",exeName,(long)tier]
-                                           completion:completion];
-}
-- (void)reloadPriorityExecutablesLive {
-    [self rebuildAndReloadLivePriorityPagesWithReason:@"priority-list-edit" completion:nil];
-}
-- (IBAction)showPerformanceMonitor:(nullable id)sender {
+- (IBAction)showPerformanceMonitor:(id)sender {
     (void)sender;
     self.performanceMonitor=[self.class showPerformanceMonitorForMachine:self.machine relativeToWindow:self.window];
 }
@@ -7471,23 +6289,6 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     NSString *diskFormat=[cfg[@"DiskFormat"] isKindOfClass:NSString.class]?cfg[@"DiskFormat"]:@"";
     NSDictionary *disp=self.displayView?[self.displayView livePerformanceSnapshot]:@{};
     uint32_t scalePct=self.vmwareTools.lastAppliedDisplayScalePercent?:self.lastRequestedScalePercent;
-    uint32_t tier3Blocks=0;
-    [VIMAOTOptimizerController inspectAOTCacheAtPath:aotPath totalBlocks:NULL tier2Blocks:NULL pinnedBlocks:NULL tier3Blocks:&tier3Blocks];
-    if(self.task.running&&self.liveControlPath.length) {
-        NSDictionary *freshStatus=[VIMLiveHVDBTControl readStatusFileForControlPath:self.liveControlPath];
-        if(freshStatus)self.lastLiveHVDBTStatus=freshStatus;
-    }
-    NSDictionary *liveStatus=self.lastLiveHVDBTStatus?:@{};
-    NSInteger activeMaxTier=[liveStatus[@"active_max_tier"] isKindOfClass:NSNumber.class]
-        ?[liveStatus[@"active_max_tier"] integerValue]
-        :(self.liveActiveMaxTier>0?self.liveActiveMaxTier:3);
-    NSString *liveScope=[liveStatus[@"tier_scope"] isKindOfClass:NSString.class]
-        ?liveStatus[@"tier_scope"]
-        :(self.liveTierScope.length?self.liveTierScope:@"priority");
-    BOOL liveT3En=[liveStatus[@"t3_enable"] isKindOfClass:NSNumber.class]
-        ?[liveStatus[@"t3_enable"] boolValue]
-        :self.liveTier3Enabled;
-    NSArray<NSDictionary<NSString *, id> *> *enrichedProcs=[self enrichedGuestProcessesWithAOTPath:aotPath];
     return @{
         @"running":@(self.task.running),
         @"runState":self.lastRunState?:(self.task.running?@"running":@"stopped"),
@@ -7501,9 +6302,6 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         @"cpuBackend":VIMCPUBackend(cfg),
         @"x87Mode":VIMX87Mode(cfg),
         @"aotCachePath":aotPath,
-        @"tier3_blocks":@(tier3Blocks),
-        @"auto_tier3_idle_ac":@(self.machine.autoTier3AOTOnIdleAC),
-        @"tier3_hot_prompts_enabled":@(self.machine.tier3HotProcessPromptsEnabled),
         @"priorityPagesPath":prioPagesPath,
         @"sessionLogPath":logPath,
         @"diskImagePath":diskPath,
@@ -7512,35 +6310,15 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         @"displayScalePercent":@(scalePct),
         @"vmtoolsConnected":@(self.vmwareTools.connected),
         @"tcloApps":self.vmwareTools.identifiedTCLOApps?:@[],
-        @"guestProcesses":enrichedProcs?:@[],
+        @"guestProcesses":self.vmwareTools.runningGuestApplications?:@[],
         @"guestAppInfoPublishTime":self.vmwareTools.guestAppInfoPublishTime?:@"",
         @"guestIPs":self.guestIPAddresses?:@[],
         @"relativeMouse":@(self.displayView.relativeMouseMode),
         @"launchedPriorityExecutables":self.launchedPriorityExecutables?:@"",
-        @"liveControlPath":self.liveControlPath?:@"",
-        @"liveHVDBTStatus":liveStatus,
-        @"liveActiveMaxTier":@(activeMaxTier),
-        @"liveTierScope":liveScope,
-        @"liveTier3Enabled":@(liveT3En),
     };
 }
 - (void)performanceMonitorRefreshGuestProcesses {
     [self.vmwareTools refreshGuestAppInfo];
-}
-- (BOOL)performanceMonitorSetLiveExecutionTier:(NSInteger)tier scope:(NSString *)scope {
-    return [self setLiveExecutionTier:tier scope:scope];
-}
-- (void)performanceMonitorPromoteProcessToTier3:(NSString *)exeName persistAlways:(BOOL)persistAlways {
-    [self promoteRunningProcessToTier3:exeName persistAlways:persistAlways completion:nil];
-}
-- (void)performanceMonitorSetLiveTier:(NSInteger)tier forProcess:(NSString *)exeName {
-    [self setLiveTier:tier forProcess:exeName completion:nil];
-}
-- (void)performanceMonitorReloadPriorityExecutablesLive {
-    [self reloadPriorityExecutablesLive];
-}
-- (void)performanceMonitorIgnoreTier3PromptForProcess:(NSString *)exeName {
-    [self ignoreTier3PromptForProcess:exeName];
 }
 - (void)performanceMonitorQueryBlockStats:(void (^)(NSArray<NSDictionary *> *_Nullable stats))completion {
     if(!self.task.running||!self.control){completion(nil);return;}
@@ -7773,22 +6551,12 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     self.sleepActivity=nil;
     self.guestComputeActive=NO;
     [self.performanceMonitor noteSessionStateChanged];
-    if(!self.task.running&&self.machine)[[VIMAOTOptimizerController sharedController] noteMachineDidStop:self.machine];
     [self.vmActivityLock lock];
     if(self.vmActivity){id token=self.vmActivity;self.vmActivity=nil;[NSProcessInfo.processInfo endActivity:token];}
     [self.vmActivityLock unlock];
     self.displaySelectedBoot=nil;self.displaySelectionRetryAfter=nil;self.displayPolicyRestartRequired=NO;
     self.hostAssemblyDisplayBootstrap=NO;
     [self.handoffTimer invalidate];self.handoffTimer=nil;
-    [self.liveTier3PollTimer invalidate];self.liveTier3PollTimer=nil;
-    [self.tier3SuggestionPopover dismissAnimated:NO];
-    self.lastLiveHVDBTStatus=@{};
-    self.hasPrevLiveCPU=NO;self.lastQemuHostCPUPercent=0.0;
-    [self.liveProcessTierOverrides removeAllObjects];
-    [self.sessionTier3BoostedExes removeAllObjects];
-    [self.sessionTier3BoostingExes removeAllObjects];
-    [self.prevHotPageHitsByExe removeAllObjects];
-    [self.hotProcessDetector reset];
     [self.guestTimer invalidate];self.guestTimer=nil;[self.guestAgent close];
     [self.statusTimer invalidate];self.statusTimer=nil;
     [self.resizeTimer invalidate];self.resizeTimer=nil;
@@ -7822,11 +6590,8 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"debug-qmp.sock"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"recovery-agent"].fileSystemRepresentation);
-        unlink([self.runtimeDirectory stringByAppendingPathComponent:@"hvdbt-ctl"].fileSystemRepresentation);
-        unlink([self.runtimeDirectory stringByAppendingPathComponent:@"hvdbt-ctl.status"].fileSystemRepresentation);
         rmdir(self.runtimeDirectory.fileSystemRepresentation);
     }
-    self.liveControlPath=nil;
     // Only called before launch or after NSTask reports termination.
     if(self.machineLock>=0){close(self.machineLock);self.machineLock=-1;}
     if(self.completionGuestReport&&!self.task.running) {

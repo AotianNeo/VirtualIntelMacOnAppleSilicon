@@ -76,12 +76,13 @@ static NSURL *CreateWindows7Fixture(NSURL *root, NSString *name) {
         @"DiskBus": @"ahci",
         @"FirmwareSource": @"seabios",
         @"InstallState": @"installed",
+        @"PriorityExecutables": @[@{@"Name": @"sample.exe", @"Level": @"tier3", @"Enabled": @YES}],
     };
     [cfg writeToURL:[pkg URLByAppendingPathComponent:@"Machine.plist"] atomically:YES];
     return pkg;
 }
 
-static void SetupMockDevelopmentRuntime(NSURL *rootURL, NSString *bootTagFile) {
+static void SetupMockDevelopmentRuntime(NSURL *rootURL) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *qemuDir = [rootURL URLByAppendingPathComponent:@"Build/qemu-win-appkit"];
     NSURL *biosDir = [rootURL URLByAppendingPathComponent:@"vendor/qemu/pc-bios"];
@@ -93,18 +94,12 @@ static void SetupMockDevelopmentRuntime(NSURL *rootURL, NSString *bootTagFile) {
                   atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
     NSString *qemuPath = [qemuDir URLByAppendingPathComponent:@"qemu-system-x86_64"].path;
-    NSString *script = [NSString stringWithFormat:
+    NSString *script =
         @"#!/bin/sh\n"
         @"trap 'exit 0' TERM INT HUP\n"
-        @"HITS=$(cat \"%@\" 2>/dev/null || echo 4200)\n"
         @"echo \"hvdbt: the engine takes over\"\n"
         @"echo \"hvdbt: vCPU 0 joined\"\n"
-        @"CTL_PATH=\"${LC_HVDBT_LIVE_CTL:-$LC_HVDBT_CONTROL_PATH}\"\n"
-        @"if [ -n \"$CTL_PATH\" ]; then\n"
-        @"  printf '{\"seq\":1,\"active_max_tier\":3,\"tier_scope\":\"priority\",\"t3_enable\":true,\"anchors_t1\":120,\"anchors_t2\":48,\"anchors_t3\":19,\"aot_hits_t1\":800,\"aot_hits_t2\":1400,\"aot_hits_t3\":%%s,\"aot_misses\":50}\\n' \"$HITS\" > \"${CTL_PATH}.status\"\n"
-        @"fi\n"
-        @"exec /bin/sleep 60\n",
-        bootTagFile];
+        @"exec /bin/sleep 60\n";
     [script writeToFile:qemuPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     chmod(qemuPath.fileSystemRepresentation, 0755);
 }
@@ -149,11 +144,9 @@ int main(void) { @autoreleasepool {
                          [NSString stringWithFormat:@"vim-perf-late-attach-%@", NSUUID.UUID.UUIDString]];
     NSURL *rootURL = [NSURL fileURLWithPath:tmpRoot isDirectory:YES];
     [NSFileManager.defaultManager createDirectoryAtURL:rootURL withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *bootTagFile = [tmpRoot stringByAppendingPathComponent:@"boot_hits.txt"];
-    [@"4200" writeToFile:bootTagFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
     @try {
-        SetupMockDevelopmentRuntime(rootURL, bootTagFile);
+        SetupMockDevelopmentRuntime(rootURL);
         [defaults setBool:YES forKey:@"VIMDebugMode"];
         [defaults setObject:tmpRoot forKey:@"VIMDevelopmentSourceRoot"];
         [defaults setBool:YES forKey:@"VIMSkipPowerConfirmation"];
@@ -161,6 +154,11 @@ int main(void) { @autoreleasepool {
         NSURL *vmAURL = CreateWindows7Fixture(rootURL, @"Win7-LateAttachA");
         NSURL *vmBURL = CreateWindows7Fixture(rootURL, @"Win7-LateAttachB");
         NSURL *vmCURL = CreateWindows7Fixture(rootURL, @"Win7-LateAttachC");
+        NSDictionary *oldConfig = [NSDictionary dictionaryWithContentsOfURL:[vmAURL URLByAppendingPathComponent:@"Machine.plist"]];
+        NSArray *resolved = [VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:oldConfig];
+        CHECK([resolved.firstObject[@"Level"] isEqual:@"max"] &&
+              [oldConfig[@"PriorityExecutables"][0][@"Level"] isEqual:@"tier3"],
+              "Legacy priority must resolve to max without mutating the saved configuration");
         NSError *err = nil;
         VIMMachine *vmA = [VIMMachine loadURL:vmAURL error:&err];
         VIMMachine *vmB = [VIMMachine loadURL:vmBURL error:&err];
@@ -208,21 +206,17 @@ int main(void) { @autoreleasepool {
             BOOL attachedBoot1 = WaitUntil(2.5, ^BOOL {
                 BOOL running = [[mon valueForKey:@"lastRunningState"] boolValue];
                 pid_t pid = [[mon valueForKey:@"lastPID"] intValue];
-                NSDictionary *st = [mon valueForKey:@"lastLiveHVDBTStatus"];
-                return running && pid > 0 && [st[@"aot_hits_t3"] unsignedLongLongValue] == 4200ULL;
+                return running && pid > 0;
             });
             VIMSession *runningSession1 = FindWindowSessionForMachine(vmA);
             CHECK(mon.dataSource == (id<VIMPerformanceMonitorDataSource>)runningSession1,
                   "Already-open monitor must auto-bind dataSource to newly started VIMSession (got %@ vs %@)",
                   mon.dataSource, runningSession1);
             CHECK(attachedBoot1,
-                  "Already-open monitor must receive live running state, PID, and hvdbt-ctl.status telemetry (running=%@ pid=%@ status=%@)",
+                  "Already-open monitor must receive live running state and PID (running=%@ pid=%@)",
                   [mon valueForKey:@"lastRunningState"],
-                  [mon valueForKey:@"lastPID"],
-                  [mon valueForKey:@"lastLiveHVDBTStatus"]);
-            NSSegmentedControl *tierCtrl = [mon valueForKey:@"liveTierControl"];
+                  [mon valueForKey:@"lastPID"]);
             NSTextField *metaLbl = [mon valueForKey:@"vmMetaLabel"];
-            CHECK(tierCtrl.isEnabled, "liveTierControl must enable automatically once VM starts");
             CHECK([metaLbl.stringValue containsString:@"PID "],
                   "Header meta label must switch from Stopped to live PID (got '%@')", metaLbl.stringValue);
             pid_t boot1PID = [[mon valueForKey:@"lastPID"] intValue];
@@ -244,7 +238,6 @@ int main(void) { @autoreleasepool {
                   "Monitor sampleTimer must remain active while monitor window stays open after VM shutdown");
 
             // Restart VM A (Boot #2 with new PID & new telemetry) while monitor stays open!
-            [@"9900" writeToFile:bootTagFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
             @autoreleasepool {
                 NSError *restartErr = nil;
                 BOOL restarted = [VIMSession openMachine:vmA error:&restartErr];
@@ -253,16 +246,13 @@ int main(void) { @autoreleasepool {
             BOOL attachedBoot2 = WaitUntil(2.5, ^BOOL {
                 BOOL running = [[mon valueForKey:@"lastRunningState"] boolValue];
                 pid_t pid = [[mon valueForKey:@"lastPID"] intValue];
-                NSDictionary *st = [mon valueForKey:@"lastLiveHVDBTStatus"];
-                return running && pid > 0 && pid != boot1PID &&
-                       [st[@"aot_hits_t3"] unsignedLongLongValue] == 9900ULL;
+                return running && pid > 0 && pid != boot1PID;
             });
             CHECK(weakMon != nil && attachedBoot2,
-                  "Already-open monitor must auto-reattach on VM restart with new PID & fresh telemetry (running=%@ pid=%@ prevPID=%d status=%@)",
+                  "Already-open monitor must auto-reattach on VM restart with new PID (running=%@ pid=%@ prevPID=%d)",
                   [mon valueForKey:@"lastRunningState"],
                   [mon valueForKey:@"lastPID"],
-                  (int)boot1PID,
-                  [mon valueForKey:@"lastLiveHVDBTStatus"]);
+                  (int)boot1PID);
 
             // Stop VM A again -> now monitor is open & idle (0 VMs running).
             // Start VM B -> single idle open monitor should adopt newly started VM B!
@@ -274,7 +264,6 @@ int main(void) { @autoreleasepool {
                        lockFd < 0 &&
                        [[mon valueForKey:@"lastRunningState"] boolValue] == NO;
             });
-            [@"7777" writeToFile:bootTagFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
             @autoreleasepool {
                 NSError *startBErr = nil;
                 BOOL startedB = [VIMSession openMachine:vmB error:&startBErr];
@@ -283,13 +272,12 @@ int main(void) { @autoreleasepool {
             BOOL adoptedB = WaitUntil(2.5, ^BOOL {
                 return [[mon valueForKey:@"lastRunningState"] boolValue] == YES &&
                        [mon.machine.name isEqualToString:@"Win7-LateAttachB"] &&
-                       [[mon valueForKey:@"lastLiveHVDBTStatus"][@"aot_hits_t3"] unsignedLongLongValue] == 7777ULL;
+                       [[mon valueForKey:@"lastPID"] intValue] > 0;
             });
             CHECK(adoptedB,
-                  "Single idle open Performance Monitor should auto-attach to newly started VM B (machine=%@ running=%@ status=%@)",
+                  "Single idle open Performance Monitor should auto-attach to newly started VM B (machine=%@ running=%@)",
                   mon.machine.name,
-                  [mon valueForKey:@"lastRunningState"],
-                  [mon valueForKey:@"lastLiveHVDBTStatus"]);
+                  [mon valueForKey:@"lastRunningState"]);
         }
 
         StopAllFast();
@@ -308,7 +296,6 @@ int main(void) { @autoreleasepool {
         NSURL *vmDURL = CreateWindows7Fixture(rootURL, @"Win7-LibraryFirst");
         VIMMachine *vmD = [VIMMachine loadURL:vmDURL error:&err];
         CHECK(vmD != nil && err == nil, "Load vmD fixture failed: %@", err);
-        [@"5566" writeToFile:bootTagFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
         VIMPerformanceMonitorController *libMon =
             [VIMSession showPerformanceMonitorForMachine:vmD relativeToWindow:nil];
         CHECK(libMon != nil && libMon.dataSource == nil &&
@@ -322,7 +309,7 @@ int main(void) { @autoreleasepool {
         BOOL attachedD = WaitUntil(2.5, ^BOOL {
             return libMon.dataSource != nil &&
                    [[libMon valueForKey:@"lastRunningState"] boolValue] == YES &&
-                   [[libMon valueForKey:@"lastLiveHVDBTStatus"][@"aot_hits_t3"] unsignedLongLongValue] == 5566ULL;
+                   [[libMon valueForKey:@"lastPID"] intValue] > 0;
         });
         CHECK(attachedD, "Library-first monitor must auto-bind when VM starts afterward");
         StopAllFast();
@@ -362,12 +349,11 @@ int main(void) { @autoreleasepool {
                 @"cpuBackend": @"hybrid",
                 @"x87Mode": @"fast",
                 @"vmtoolsConnected": @YES,
-                @"liveHVDBTStatus": @{@"active_max_tier": @3, @"aot_hits_t3": @12345},
             };
             ((void (*)(id, SEL, id, id))objc_msgSend)(VIMPerformanceMonitorController.class, regSel, mockDS, vmC);
             CHECK(standalone.dataSource == mockDS &&
                   [[standalone valueForKey:@"lastRunningState"] boolValue] == YES &&
-                  [[standalone valueForKey:@"lastLiveHVDBTStatus"][@"aot_hits_t3"] unsignedLongLongValue] == 12345ULL,
+                  [[standalone valueForKey:@"lastPID"] intValue] == getpid(),
                   "Standalone monitor must auto-bind immediately when dataSource registers for machine");
             CHECK(mockDS.refreshCalls >= 1,
                   "Auto-attached monitor must trigger initial guest process refresh when vmtoolsConnected == YES");

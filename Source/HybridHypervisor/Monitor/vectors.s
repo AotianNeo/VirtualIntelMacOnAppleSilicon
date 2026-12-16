@@ -297,22 +297,6 @@ _mon_fp_save_all:
     stp q30, q31, [x0, #480]
     ret
 
-    .globl _mon_fp_restore_ymm24
-_mon_fp_restore_ymm24:
-    ldp q0, q1, [x0, #0]
-    ldp q2, q3, [x0, #32]
-    ldp q4, q5, [x0, #64]
-    ldp q6, q7, [x0, #96]
-    ldp q8, q9, [x0, #128]
-    ldp q10, q11, [x0, #160]
-    ldp q12, q13, [x0, #192]
-    ldp q14, q15, [x0, #224]
-    ldp q16, q17, [x0, #256]
-    ldp q18, q19, [x0, #288]
-    ldp q20, q21, [x0, #320]
-    ldp q22, q23, [x0, #352]
-    ret
-
 // ---- EL0 stubs. Fixed offsets, the translator calls them by address; see EngineLayout. ----
     .section __EL0,__stubs,regular,pure_instructions
     .p2align 12

@@ -54,8 +54,6 @@ static void Expect(BOOL cond, int line, NSString *msg) {
 @property BOOL requiresInstallerDisplay;
 @property CGFloat guestDisplayMaxWidth;
 @property uint64_t diskCapacityBytes;
-@property BOOL autoTier3AOTOnIdleAC;
-@property BOOL tier3HotProcessPromptsEnabled;
 @property BOOL hasPendingHostAssemblyVerification;
 @property BOOL hasPendingGuestUpdate;
 @end

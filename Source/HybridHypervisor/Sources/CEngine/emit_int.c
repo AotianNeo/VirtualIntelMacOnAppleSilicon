@@ -2908,10 +2908,8 @@ void emit_int(const Insn *in, int live) {
         case OP_BSF:
         case OP_BSR:
         case OP_POPCNT:
-            if (tr_hybrid && tr_cpl == 0) {
-                emit_stop(in->rip, "popcnt");
-                break;
-            }
+            // Early Windows boot needs kernel bit scans. emit_bitscan uses
+            // scalar CNT or integer SWAR for hybrid CPL 0, even with CR0.TS.
             emit_bitscan(in, live);
             break;
         case OP_TZCNT:

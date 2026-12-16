@@ -1,6 +1,5 @@
 // Translator internals: AArch64 encoders, the decoded x86 instruction, and what the emit files share.
 #pragma once
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "engine_abi.h"
@@ -246,6 +245,9 @@ void ext_emit_licm_vec_materialize(int dst_xreg, int dst_bytes, int src_vr_lo, i
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
 extern bool tr_page_rep;
+bool tr_is_fp_trap(void);
+bool tr_use_native_l1(int cpl, bool compat);
+bool ext_insn_is_pure_gpr(u16 mnem);
 extern _Thread_local int tr_cpl;
 extern _Thread_local bool tr_compat; // the block being built is 32-bit user code
 extern _Thread_local bool tr_t2_mode; // true on Tier-2 background optimizer thread
@@ -278,77 +280,12 @@ typedef struct {
 typedef struct {
     u8  n_pages;                        // 1..T2_MAX_PAGES
     u8  ic_cnt;                         // 0..T2_MAX_IC_SITES
-    u8  prio_tier;                      // 0=normal, 1=High, 2=Max, 3=LiveT3 (boost tier; caps 4/5 map to 0)
+    u8  prio_tier;                      // 0 = normal, 1 = High priority, 2 = Max priority
     u8  has_backedge;                   // 1 = true loop with backward branch to head_rip; 0 = acyclic superblock
     u16 view;                           // guest address-space view ID (for code-page lookup)
     T2PageSlice pages[T2_MAX_PAGES];    // pages[0] is always the head_rip page
     T2IcSite    ic[T2_MAX_IC_SITES];
 } T2RegionPages;
-
-// Genuine optimization tag bitmask reported per hot page in <LC_HVDBT_LIVE_CTL>.status.
-#define TR_OPT_BIT_T3_LLVM    (1U << 0)
-#define TR_OPT_BIT_T2_MAX     (1U << 1)
-#define TR_OPT_BIT_T2_LOOP    (1U << 2)
-#define TR_OPT_BIT_AOT_PIN    (1U << 3)
-#define TR_OPT_BIT_X87_RES    (1U << 4)
-#define TR_OPT_BIT_INLINE_PIC (1U << 5)
-#define TR_OPT_BIT_YMM_CACHE  (1U << 6)
-#define TR_OPT_BIT_COMPAT32   (1U << 7)
-#define TR_OPT_BIT_LEGACY32   (1U << 8)
-
-// Runtime live tier switching & online Tier-3 controls (defined in translate.c).
-extern _Atomic int tr_live_max_tier;   // default 3, valid 1 | 2 | 3
-extern _Atomic int tr_live_tier_scope; // 0 = priority, 1 = all
-extern _Atomic int tr_live_t3_enable;  // 0 or 1
-
-static inline int tr_effective_max_tier_for_page(uint64_t page_hash) {
-    int g = atomic_load_explicit(&tr_live_max_tier, memory_order_relaxed);
-    if (g < 1) g = 1;
-    if (g > 3) g = 3;
-    uint8_t p = aot_priority_lookup(page_hash);
-    if (p == AOT_PRIO_TIER_CAP_T1) return 1;
-    if (p == AOT_PRIO_TIER_CAP_T2) return g < 2 ? g : 2;
-    return g;
-}
-
-// Live Tier-2/Tier-3 OSR anchor registry + zero-reboot switching hooks (tier2.c <-> translate.c).
-void tr_live_switch_tier(int new_max_tier, int new_scope);
-void tr_live_apply_page_overrides(void);
-void t2_anchor_on_t2_published(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch,
-                               u32 patch_word, u32 *t1_patch_ptr, u64 t1_patch_va,
-                               u32 *t2_code_ptr, u64 t2_code_va,
-                               u64 page_hash, u64 frame0, u64 entry_rip, u64 head_rip,
-                               u32 key, u8 cpl, bool compat, bool legacy32,
-                               u8 active_tier, u32 opt_bits, u16 min_off, u16 span_bytes,
-                               const AotKey *t2_key, const u8 page_snap[4096]);
-void t2_anchor_on_t3_published(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch,
-                               u32 patch_word, u32 *t1_patch_ptr, u64 t1_patch_va,
-                               u32 *t3_code_ptr, u64 t3_code_va,
-                               u64 page_hash, u64 frame0, u64 entry_rip, u64 head_rip,
-                               u32 key, u8 cpl, bool compat, bool legacy32,
-                               u8 active_tier, u32 opt_bits, u16 min_off, u16 span_bytes,
-                               const AotKey *t2_key, const u8 page_snap[4096]);
-void t2_page_note_activity(u64 page_hash, u32 add_aot_hits, u32 add_t3_direct,
-                           u32 add_pinned, u32 add_opt_bits);
-void t2_page_clear_direct_t3(u64 page_hash);
-
-// translate.c live-patching & Tier-3 materialization helpers (called by tier2.c / t3_worker).
-bool   tr_is_fp_trap(void);
-bool   ext_insn_is_pure_gpr(u16 mnem);
-AotKey tr_build_t3_key(u64 page_hash, u64 head_rip, u8 cpl, bool compat, bool legacy32);
-bool   tr_live_patch_anchor(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch,
-                            u32 patch_word, u64 target_va, bool *out_dead);
-bool   tr_t3_publish_live(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch,
-                          u64 head_rip, u32 key, u8 cpl, bool compat, u32 patch_word,
-                          u64 frame0, u16 snap_off, u16 snap_len, const u8 *snap_bytes,
-                          const AotBlockView *view, bool patch_now,
-                          u32 **out_code_ptr, u64 *out_code_va, bool *out_patched);
-bool   tr_aot_record_t3_live(const AotBlockView *view, bool also_as_t1, bool guest_fp);
-u32    tr_invalidate_direct_hi_blocks(void);
-void   tr_t2_set_pub_opt_hint(u32 opt_bits);
-bool   tr_use_native_l1(int cpl, bool compat);
-bool   tr_aot_get_stats(AotStats *out);
-bool   tr_t3_is_deopt_blacklisted(uint64_t rip);
 
 typedef struct {
     u32 word_off;

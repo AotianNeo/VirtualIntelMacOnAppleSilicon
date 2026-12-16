@@ -3438,7 +3438,7 @@ int VIMGuestDiskExtractPriorityPageHashes(const char *diskPath,
 }
 
 // ============================================================================
-// Read-Only Priority PE Binary Extractor (for Offline Tier-3 LLVM Optimization)
+// Read-Only Priority PE Binary Extractor
 // ============================================================================
 
 static bool ensure_dir_exists(const char *path) {

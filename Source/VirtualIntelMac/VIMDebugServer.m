@@ -1,5 +1,4 @@
 #import "VIMDebugServer.h"
-#import "VIMAOTOptimizerController.h"
 #import "VIMLibraryLocation.h"
 #import "VIMMachine.h"
 #import "VIMSession.h"
@@ -20,7 +19,7 @@ static NSString *VIMDebugSanitizedFilename(NSString *identifier) {
         unichar c = [identifier characterAtIndex:i];
         BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '-' || c == '_';
-        [out appendFormat:@"%C", (unichar)(ok ? c : '_')];
+        [out appendFormat:@"%C", ok ? c : (unichar)'_'];
     }
     return out.length ? out : @"session";
 }
@@ -346,89 +345,7 @@ static void VIMDebugWriteJSONLine(int fd, NSDictionary *obj) {
         return;
     }
 
-    if ([op isEqualToString:@"aot_status"]) {
-        NSString *query = [req[@"machine"] isKindOfClass:NSString.class] ? req[@"machine"]
-                        : ([req[@"vm"] isKindOfClass:NSString.class] ? req[@"vm"] : @"");
-        VIMMachine *machine = nil;
-        if (query.length) {
-            machine = [self findMachineForQuery:query];
-            if (!machine) {
-                completion(@{@"ok": @NO, @"error": @"vm_not_found"});
-                return;
-            }
-        } else {
-            for (VIMMachine *m in [self allLibraryMachines]) {
-                if (m.windowsGuest) { machine = m; break; }
-            }
-        }
-        NSMutableDictionary *res = [[[VIMAOTOptimizerController sharedController] statusDictionaryForMachine:machine] mutableCopy];
-        res[@"ok"] = @YES;
-        if (machine) {
-            res[@"machine"] = machine.name ?: @"";
-            res[@"id"] = machine.configuration[@"Identifier"] ?: @"";
-        }
-        completion(res);
-        return;
-    }
-
-    if ([op isEqualToString:@"aot_optimize"]) {
-        NSString *query = [req[@"machine"] isKindOfClass:NSString.class] ? req[@"machine"]
-                        : ([req[@"vm"] isKindOfClass:NSString.class] ? req[@"vm"] : @"");
-        BOOL cancel = [req[@"cancel"] isKindOfClass:NSNumber.class] && [req[@"cancel"] boolValue];
-        VIMAOTOptimizerController *opt = [VIMAOTOptimizerController sharedController];
-
-        VIMMachine *machine = nil;
-        if (query.length) {
-            machine = [self findMachineForQuery:query];
-            if (!machine) {
-                completion(@{@"ok": @NO, @"error": @"vm_not_found"});
-                return;
-            }
-        }
-
-        if (cancel) {
-            if (machine) {
-                [opt cancelOptimizationForMachine:machine reason:@"Cancelled via debug server"];
-            } else {
-                [opt cancelAllOptimizationsWithReason:@"Cancelled via debug server"];
-            }
-            NSMutableDictionary *res = [[opt statusDictionaryForMachine:machine] mutableCopy];
-            res[@"ok"] = @YES;
-            res[@"cancelled"] = @YES;
-            completion(res);
-            return;
-        }
-
-        if (!machine) {
-            for (VIMMachine *m in [self allLibraryMachines]) {
-                if (m.windowsGuest && ![VIMSession isRunningMachine:m]) {
-                    machine = m;
-                    break;
-                }
-            }
-            if (!machine) {
-                completion(@{@"ok": @NO, @"error": @"no_stopped_windows_vm_found"});
-                return;
-            }
-        }
-
-        NSError *err = nil;
-        BOOL started = [opt startOptimizationForMachine:machine manual:YES error:&err];
-        if (!started) {
-            completion(@{@"ok": @NO, @"error": err.localizedDescription ?: @"aot_optimize_failed"});
-            return;
-        }
-        NSMutableDictionary *res = [[opt statusDictionaryForMachine:machine] mutableCopy];
-        res[@"ok"] = @YES;
-        res[@"started"] = @YES;
-        res[@"machine"] = machine.name ?: @"";
-        res[@"id"] = machine.configuration[@"Identifier"] ?: @"";
-        completion(res);
-        return;
-    }
-
-    NSString *vmQuery = [req[@"vm"] isKindOfClass:NSString.class] ? req[@"vm"]
-                      : ([req[@"machine"] isKindOfClass:NSString.class] ? req[@"machine"] : @"");
+    NSString *vmQuery = [req[@"vm"] isKindOfClass:NSString.class] ? req[@"vm"] : @"";
     if (!vmQuery.length) {
         completion(@{@"ok": @NO, @"error": @"missing_vm_field"});
         return;
@@ -444,46 +361,6 @@ static void VIMDebugWriteJSONLine(int fd, NSDictionary *obj) {
         NSString *outPath = [req[@"out"] isKindOfClass:NSString.class] ? req[@"out"] : nil;
         NSString *tabName = [req[@"tab"] isKindOfClass:NSString.class] ? req[@"tab"] : nil;
         [VIMSession debugShowPerformanceMonitorForMachineQuery:vmQuery tab:tabName toPath:outPath completion:completion];
-        return;
-    }
-
-    if ([op isEqualToString:@"set_live_tier"]) {
-        NSInteger tier = [req[@"tier"] isKindOfClass:NSNumber.class] ? [req[@"tier"] integerValue] : 0;
-        if (tier < 1 || tier > 3) {
-            completion(@{@"ok": @NO, @"error": @"tier_must_be_1_2_or_3"});
-            return;
-        }
-        NSString *scope = [req[@"scope"] isKindOfClass:NSString.class] ? req[@"scope"] : @"priority";
-        [VIMSession debugSetLiveTierForMachineQuery:vmQuery tier:tier scope:scope completion:completion];
-        return;
-    }
-
-    if ([op isEqualToString:@"promote_process_tier3"]) {
-        NSString *proc = [req[@"process"] isKindOfClass:NSString.class] ? req[@"process"] : @"";
-        BOOL always = [req[@"always"] isKindOfClass:NSNumber.class] && [req[@"always"] boolValue];
-        if (!proc.length) {
-            completion(@{@"ok": @NO, @"error": @"missing_process_field"});
-            return;
-        }
-        [VIMSession debugPromoteProcessTier3ForMachineQuery:vmQuery process:proc always:always completion:completion];
-        return;
-    }
-
-    if ([op isEqualToString:@"set_process_tier"]) {
-        NSString *proc = [req[@"process"] isKindOfClass:NSString.class] ? req[@"process"] : @"";
-        NSInteger tier = [req[@"tier"] isKindOfClass:NSNumber.class] ? [req[@"tier"] integerValue] : 0;
-        if (!proc.length || tier < 1 || tier > 3) {
-            completion(@{@"ok": @NO, @"error": @"invalid_process_or_tier"});
-            return;
-        }
-        [VIMSession debugSetProcessTierForMachineQuery:vmQuery process:proc tier:tier completion:completion];
-        return;
-    }
-
-    if ([op isEqualToString:@"trigger_tier3_prompt"]) {
-        NSString *proc = [req[@"process"] isKindOfClass:NSString.class] ? req[@"process"] : @"7zFM.exe";
-        double cpuPct = [req[@"cpu_percent"] isKindOfClass:NSNumber.class] ? [req[@"cpu_percent"] doubleValue] : 142.0;
-        [VIMSession debugTriggerTier3PromptForMachineQuery:vmQuery process:proc cpuPercent:cpuPct completion:completion];
         return;
     }
 

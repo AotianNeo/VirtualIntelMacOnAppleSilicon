@@ -11,6 +11,13 @@ python3 "$here/test-flag-decode-reuse.py" && echo "pass decoded-input flag analy
 }
 
 policy=$(mktemp -d "${TMPDIR:-/tmp}/engine-segment-policy.XXXXXX") || exit 1
+if clang -O2 -Wall -Wextra -Werror "$here/hlt-poll.c" -o "$policy/hlt-poll" && "$policy/hlt-poll"; then
+    echo "pass adaptive HLT polling"
+else
+    echo "FAIL adaptive HLT polling"
+    fail=1
+fi
+rm -f "$policy/hlt-poll"
 if clang -O2 -Wall -Wextra -Werror "$here/compat-segment-policy.c" -o "$policy/check" && "$policy/check"; then
     echo "pass supervisor/user segment policies"
 else
