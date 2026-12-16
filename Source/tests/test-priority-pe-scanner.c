@@ -388,7 +388,7 @@ int main(void) {
     VIMGuestFreeProcessPageHashes(ownH, sysH, mods, modN);
 
     // ------------------------------------------------------------------------
-    // Test 4: Offline PE file extraction never tags System32\ntdll.dll as AOT_PRIO_TIER_MAX (2)
+    // Test 4: Offline PE file extraction excludes core OS DLLs (System32\ntdll.dll)
     // ------------------------------------------------------------------------
     char out_pe_dir[512];
     snprintf(out_pe_dir, sizeof(out_pe_dir), "%s/extracted-pes", tmp_dir);
@@ -408,9 +408,9 @@ int main(void) {
         } else if (strcasecmp(bname, "small_helper.dll") == 0) {
             saw_small = true;
             CHECK(list.items[i].tier == VIM_HVPRIO_TIER_MAX, "small_helper.dll offline tier expected 2");
-        } else if (strcasecmp(bname, "ntdll.dll") == 0) {
-            CHECK(list.items[i].tier < VIM_HVPRIO_TIER_MAX,
-                  "ntdll.dll offline tier must NOT be AOT_PRIO_TIER_MAX (got %u)", list.items[i].tier);
+        } else {
+            CHECK(strcasecmp(bname, "ntdll.dll") != 0,
+                  "Core OS DLL ntdll.dll must NOT be extracted for offline Tier-3!");
         }
         CHECK(strcasecmp(bname, "tensorrt_rtx_1_6.dll") != 0,
               "tensorrt_rtx_1_6.dll >32 MiB must NOT be extracted by Phase B");
@@ -512,10 +512,18 @@ int main(void) {
             const char *gp = flist.items[i].guest_path ? flist.items[i].guest_path : "";
             if (strcasecmp(gp, "C:\\Windows\\SYSTEM32\\NTDLL.DLL") == 0) {
                 saw_nt_ci = true;
-                CHECK(flist.items[i].tier < VIM_HVPRIO_TIER_MAX, "Case-varied NTDLL.DLL must stay below tier 2");
             }
         }
-        CHECK(saw_nt_ci, "Case-varied SYSTEM32\\NTDLL.DLL must resolve via Phase C");
+        CHECK(!saw_nt_ci, "Core OS DLL SYSTEM32\\NTDLL.DLL must NOT be extracted for offline Tier-3");
+        // Verify case-insensitive SYSTEM32\NTDLL.DLL still resolves for PerfMon process page attribution
+        uint64_t *fown = NULL, *fsys = NULL;
+        size_t fownN = 0, fsysN = 0, fmodN = 0;
+        char **fmods = NULL;
+        rc = VIMGuestDiskExtractProcessPageHashes(flood_disk, "floodapp.exe",
+                                                  &fown, &fownN, &fsys, &fsysN, &fmods, &fmodN);
+        CHECK(rc == 0 && fsysN == 1 && fsys[0] == h_fnt,
+              "Case-varied SYSTEM32\\NTDLL.DLL must resolve via Phase C for PerfMon (rc=%d fsysN=%zu)", rc, fsysN);
+        VIMGuestFreeProcessPageHashes(fown, fsys, fmods, fmodN);
         VIMGuestFreeExtractedPEList(&flist);
         unlink(fhvp);
         unlink(flood_disk);

@@ -332,10 +332,14 @@ final class HybridHarness {
                 let tally = (try? String(contentsOfFile: tallyPath, encoding: .utf8)) ?? ""
                 for reason in [
                     "unknown opcode", "x87: fcos", "hlt", "far return", "mov cr8", "rdmsr 0x1b", "wrmsr 0x277",
-                    "popcnt", "mmio form", "verr", "BCD adjust"
+                    "mmio form", "verr", "BCD adjust"
                 ]
                 where !tally.contains(reason) {
                     FileHandle.standardError.write(Data("tally lacks \(reason)\n".utf8))
+                    return 6
+                }
+                if tally.contains("popcnt") {
+                    FileHandle.standardError.write(Data("unexpected kernel bit-scan fallback\n".utf8))
                     return 6
                 }
                 if ProcessInfo.processInfo.environment["LC_HVDBT_NO_SHARE"] != "1",

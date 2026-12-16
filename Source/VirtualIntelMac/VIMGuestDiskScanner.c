@@ -3562,7 +3562,9 @@ int VIMGuestDiskExtractPriorityPEFiles(const char *diskPath,
     size_t part_cnt = 0;
     DiscoveredPE *pes = NULL;
     size_t pe_cnt = 0;
-    discover_disk_priority_closure(&disk, targets, tcnt, VIM_HVPRIO_TIER_HIGH, &parts, &part_cnt, &pes, &pe_cnt);
+    // Never extract Windows core OS DLLs (ntdll/kernel32/user32/gdi32/...) into offline Tier-3:
+    // keep 100% of Tier-3 loop budget on user target apps and never touch boot-critical OS DLLs.
+    discover_disk_priority_closure(&disk, targets, tcnt, 0U, &parts, &part_cnt, &pes, &pe_cnt);
 
     const size_t io_chunk = 256U * 1024U;
     uint8_t *io_buf = (uint8_t *)malloc(io_chunk);

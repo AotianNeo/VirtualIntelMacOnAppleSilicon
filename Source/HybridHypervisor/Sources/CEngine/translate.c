@@ -10393,12 +10393,12 @@ static TrResult translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t
     return r;
 }
 
-static u64 t3_deopt_blacklist[64];
+static u64 t3_deopt_blacklist[256];
 static _Atomic u32 t3_deopt_bl_cnt;
 
 bool tr_t3_is_deopt_blacklisted(uint64_t rip) {
     u32 cnt = atomic_load_explicit(&t3_deopt_bl_cnt, memory_order_acquire);
-    u32 lim = cnt < 64U ? cnt : 64U;
+    u32 lim = cnt < 256U ? cnt : 256U;
     for (u32 i = 0; i < lim; i++) {
         if (t3_deopt_blacklist[i] == rip)
             return true;
@@ -10411,7 +10411,7 @@ static void kill_block(u32 idx);
 void tr_t3_deopt_invalidate(int view, uint64_t rip) {
     bool seen = false;
     u32 cnt = atomic_load_explicit(&t3_deopt_bl_cnt, memory_order_relaxed);
-    u32 lim = cnt < 64U ? cnt : 64U;
+    u32 lim = cnt < 256U ? cnt : 256U;
     for (u32 i = 0; i < lim; i++) {
         if (t3_deopt_blacklist[i] == rip) {
             seen = true;
@@ -10419,7 +10419,7 @@ void tr_t3_deopt_invalidate(int view, uint64_t rip) {
         }
     }
     if (!seen) {
-        u32 slot = cnt & 63U;
+        u32 slot = cnt & 255U;
         t3_deopt_blacklist[slot] = rip;
         atomic_store_explicit(&t3_deopt_bl_cnt, cnt + 1U, memory_order_release);
     }
@@ -10429,6 +10429,7 @@ void tr_t3_deopt_invalidate(int view, uint64_t rip) {
         if (hb->aot_direct_t3 || hb->t3_entry_word != 0U || hb->t2_entry_word != 0U)
             kill_block(hit - 1U);
     }
+    t2_anchor_demote_deopt_rip(rip);
 }
 
 TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single) {

@@ -214,12 +214,6 @@ static void test_fallback_state(void) {
                      :
                      :
                      : "r13", "r14", "rcx", "rax", "rdx");
-    rax = 1;
-    __asm__ volatile("mov $5, %%r13\n mov $5, %%r14\n .byte 0xF3, 0x48, 0x0F, 0xB8, 0xC1\n"
-                     : "=a"(rax)
-                     :
-                     : "r13", "r14"); // popcnt rax, rcx
-    CHECK(rax == 7);
     // lretq, played by the host: it takes the target from r11 and CS from r10.
     rax = 0;
     __asm__ volatile("mov $3, %%r13\n mov $0, %%r14\n"
@@ -366,6 +360,27 @@ static void test_fbt_patch(u64 root) {
     }
 }
 
+// Windows uses these integer instructions in early kernel startup. Test with
+// TS set so any unintended SIMD use also shows up as a spurious #NM.
+static void test_kernel_bitscan(void) {
+    u64 result;
+    u8 zero;
+    const u64 bits = (1ULL << 48) | (1ULL << 12);
+    // Action 5 returns 7 on an unexpected fallback, distinct from all answers.
+    __asm__ volatile("mov $5, %%r13\n mov $4, %%r14\n bsfq %%rcx, %%rax\n setz %1"
+                     : "=a"(result), "=qm"(zero) : "c"(bits) : "r13", "r14", "cc");
+    CHECK(result == 12 && !zero);
+    __asm__ volatile("mov $5, %%r13\n mov $4, %%r14\n bsrq %%rcx, %%rax\n setz %1"
+                     : "=a"(result), "=qm"(zero) : "c"(bits) : "r13", "r14", "cc");
+    CHECK(result == 48 && !zero);
+    __asm__ volatile("mov $5, %%r13\n mov $5, %%r14\n popcntq %%rcx, %%rax\n setz %1"
+                     : "=a"(result), "=qm"(zero) : "c"(bits) : "r13", "r14", "cc");
+    CHECK(result == 2 && !zero);
+    __asm__ volatile("mov $5, %%r13\n mov $5, %%r14\n popcntq %%rcx, %%rax\n setz %1"
+                     : "=a"(result), "=qm"(zero) : "c"(0ULL) : "r13", "r14", "cc");
+    CHECK(result == 0 && zero);
+}
+
 static void test_ts(void) {
     u64 cr0;
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
@@ -373,6 +388,8 @@ static void test_ts(void) {
     __asm__ volatile("movaps %%xmm1, %%xmm0" : : : "xmm0");
     CHECK(nm_count == 1); // the handler cleared TS and the instruction ran
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | 8));
+    test_kernel_bitscan();
+    CHECK(nm_count == 1);
     // A kernel's bcopy with TS set: nothing x86 touched SIMD, so no #NM.
     static u64 from[64], to[64];
     for (int i = 0; i < 64; i++)

@@ -349,6 +349,7 @@ void   tr_t2_set_pub_opt_hint(u32 opt_bits);
 bool   tr_use_native_l1(int cpl, bool compat);
 bool   tr_aot_get_stats(AotStats *out);
 bool   tr_t3_is_deopt_blacklisted(uint64_t rip);
+void   t2_anchor_demote_deopt_rip(uint64_t head_rip);
 
 typedef struct {
     u32 word_off;

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Gate 2 Adversarial Regression Suite (Shard 1: Tier-3 / Tier-2 / AOT Epoch).
 
-Probes R3 architectural invariants, AOT Epoch-23 integrity, and boundary/differential
+Probes R3 architectural invariants, AOT epoch integrity, and boundary/differential
 edge cases against Tier-1 reference:
   1. R3 static invariants (0 PC-literal LDR, 0 sret/[x8], pure-int v24..v31 isolation).
-  2. AOT Epoch-23 integrity & stale Epoch-22 seed rejection.
+  2. AOT epoch integrity & stale ABI seed rejection.
   3. T3 guarded_mem_ok (#PF on unprobed conditional pointer inside fn_start: 3a1, 3a2).
   4. T3 page-aligned Chunk >= 2 #PF at probe_word (3b) and inline_straddle straddle_lbl (3c).
   5. T3 VEX128->SSE->AVX2 entry live-in XMM preservation (3f) & untaken VEX128/vzeroupper (3d, 3g).
   6. T2 polymorphic OP_CALLI + cross-page SMC target invalidation (4a).
   7. T2 Legacy32 Pass 3B t2_emit_stk_alias_chk + iv_fold_active u_iv_fix preservation (4b).
+  8. Tier-3 long register loops resume across multiple exits in x64 and Legacy32.
 """
 from __future__ import annotations
 
@@ -261,8 +262,21 @@ user_main:
     cmpl $5, %eax; je t_3d
     cmpl $6, %eax; je t_3f
     cmpl $7, %eax; je t_3g
+    cmpl $8, %eax; je t_slice
     movl $0xBAD00002, %eax; outl %eax, $0xF4
 
+t_slice:
+    movq $65539, %rcx
+    movl $0x12345678, %eax
+    movl $0x9abcdef0, %edx
+    call loop_slice
+    pushfq
+    popq %rdx
+    andl $0x8d5, %edx
+    movq %rax, 0x34100
+    movq %rcx, 0x34108
+    movq %rdx, 0x34110
+    jmp done
 t_3a1:
     movq $0x0008E000, %rsi
     movq $0x0008FFE0, %rdi
@@ -393,6 +407,17 @@ loop_3g:
     vaddps %xmm2, %xmm1, %xmm1
 1:  addl $1, %eax; decq %rcx; jnz loop_3g; ret
 
+.balign 16
+.globl loop_slice
+loop_slice:
+    .rept 20
+    addl %edx, %eax
+    xorl %edx, %eax
+    .endr
+    decq %rcx
+    jnz loop_slice
+    ret
+
 .balign 32
 f_a: .float 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
 f_b: .float 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5
@@ -475,7 +500,20 @@ _start:
     iretl
 
 user_main:
-    call test_stk_chk_ivfold
+    cmpl $8, 0x00030000
+    jne 2f
+    movl $65539, %ecx
+    movl $0x12345678, %eax
+    movl $0x9abcdef0, %edx
+    call loop_slice32
+    pushfl
+    popl %edx
+    andl $0x8d5, %edx
+    movl %eax, 0x34100
+    movl %ecx, 0x34108
+    movl %edx, 0x34110
+    movl $0xCAFE4B4C, %eax; outl %eax, $0xF4
+2:  call test_stk_chk_ivfold
     movl %eax, 0x34100; movl %edi, 0x34108
     movl $0xCAFE4B4B, %eax; outl %eax, $0xF4
 1:  hlt; jmp 1b
@@ -497,6 +535,16 @@ test_stk_chk_ivfold:
     jnz .L2_loop
     addl -4(%ebp), %eax
     movl %ebp, %esp; popl %ebp; ret
+
+.org 0x200
+loop_slice32:
+    .rept 20
+    addl %edx, %eax
+    xorl %edx, %eax
+    .endr
+    decl %ecx
+    jnz loop_slice32
+    ret
 '''
 
 
@@ -543,13 +591,13 @@ def main() -> int:
     failures: list[str] = []
     swift_libs = Path(subprocess.check_output(["xcrun", "-f", "swiftc"], text=True).strip()).resolve().parent.parent / "lib/swift/macosx"
 
-    # 1. Epoch-23 & Stale Epoch-22 Seed Rejection
+    # 1. Epoch-26 & Stale Seed Rejection
     aot_h = (HYBRID / "Sources" / "CEngine" / "aot_cache.h").read_text()
     m = re.search(r"#define\s+AOT_EMITTER_EPOCH\s+(\d+)U", aot_h)
-    if not (m and int(m.group(1)) == 23):
-        failures.append(f"epoch: expected AOT_EMITTER_EPOCH==23U, got {m.group(1) if m else None}")
+    if not (m and int(m.group(1)) == 26):
+        failures.append(f"epoch: expected AOT_EMITTER_EPOCH==26U, got {m.group(1) if m else None}")
     else:
-        print("PASS [epoch-23]: AOT_EMITTER_EPOCH == 23U")
+        print("PASS [epoch-26]: AOT_EMITTER_EPOCH == 26U")
 
     with tempfile.TemporaryDirectory(prefix="gate2-adv-") as td:
         w = Path(td)
@@ -572,20 +620,20 @@ def main() -> int:
         subprocess.run(["xcrun", "clang", "-target", "x86_64-unknown-none-elf", "-c", str(gs), "-o", str(go)], check=True)
         syms = link_elf64_flat(0x100000, go, gb)
 
-        # Verify stale Epoch-22 rejection
+        # Verify stale ABI rejection
         ll, meta, outj = w / "ep.ll", w / "ep.meta.json", w / "ep.out.json"
         subprocess.run([str(T3_LIFT), "--raw", str(gb), "--base", "0x100000", "--rip", hex(syms["loop_3b"]), "--out-ll", str(ll), "--out-meta", str(meta)], check=True, capture_output=True)
         t3_compile.compile_loop(ll, meta, outj, mcpu="apple-m4", profitability_gate=False)
-        aot23, aot22, aot_re = w / "23.aot", w / "22.aot", w / "re.aot"
-        subprocess.run([str(T3_INJECT), "--out", str(aot23), "--block", str(w / "ep.out.t3bin")], check=True, capture_output=True)
-        raw22 = bytearray(aot23.read_bytes())
-        struct.pack_into("<Q", raw22, 16, struct.unpack_from("<Q", raw22, 16)[0] ^ 1)
-        aot22.write_bytes(raw22)
-        inj = subprocess.run([str(T3_INJECT), "--seed", str(aot22), "--out", str(aot_re), "--block", str(w / "ep.out.t3bin")], capture_output=True, text=True, check=True)
+        current_aot, stale_aot, aot_re = w / "current.aot", w / "stale.aot", w / "re.aot"
+        subprocess.run([str(T3_INJECT), "--out", str(current_aot), "--block", str(w / "ep.out.t3bin")], check=True, capture_output=True)
+        stale_header = bytearray(current_aot.read_bytes())
+        struct.pack_into("<Q", stale_header, 16, struct.unpack_from("<Q", stale_header, 16)[0] ^ 1)
+        stale_aot.write_bytes(stale_header)
+        inj = subprocess.run([str(T3_INJECT), "--seed", str(stale_aot), "--out", str(aot_re), "--block", str(w / "ep.out.t3bin")], capture_output=True, text=True, check=True)
         if "carried=0 skipped_seed=1" not in inj.stderr:
-            failures.append(f"epoch22-reject: {inj.stderr.strip()}")
+            failures.append(f"stale-abi-reject: {inj.stderr.strip()}")
         else:
-            print("PASS [epoch22-reject]: t3_aot_inject rejected stale Epoch-22 seed (carried=0 skipped_seed=1)")
+            print("PASS [stale-abi-reject]: t3_aot_inject rejected stale ABI seed (carried=0 skipped_seed=1)")
 
         # R3 static + live Tier-3 boundary probes
         t3_cases = [
@@ -596,6 +644,7 @@ def main() -> int:
             (5, "loop_3d", "untaken_vzeroupper"),
             (6, "loop_3f", "vex128_sse_avx2_livein"),
             (7, "loop_3g", "untaken_vex128_ymm_hi"),
+            (8, "loop_slice", "bounded_register_loop_restart"),
         ]
         for tid, lname, desc in t3_cases:
             aot_p = w / f"{lname}.aot"
@@ -606,6 +655,11 @@ def main() -> int:
                 "--work-dir", str(wdir), "--out", str(aot_p),
             ], check=True, capture_output=True)
             tj = json.loads(next(wdir.glob("*.t3bin.json")).read_text())
+            if tid == 8:
+                # The synthetic exit must commit registers and re-enter at the guest head.
+                ir = next(path for path in wdir.glob("*.ll") if not path.name.endswith(".opt.ll")).read_text()
+                if "slice_left" not in ir or "slice_body" not in ir:
+                    failures.append("long register loop is missing its periodic exit")
             bad_ldr = [idx for idx, wd in enumerate(tj["code_words"]) if (wd & 0x3B000000) == 0x18000000]
             if bad_ldr:
                 failures.append(f"r3-pc-literal[{lname}]: {bad_ldr}")
@@ -616,7 +670,9 @@ def main() -> int:
                 print(f"FAIL [{desc} / {lname}]: T3 timed out (infinite loop)")
                 failures.append(f"{desc}: timeout")
                 continue
-            if r1.returncode != r3.returncode or r1.stdout.strip() != r3.stdout.strip():
+            if tid == 8 and not re.search(r"hits_t3=[1-9]", r3.stderr):
+                failures.append("long loop did not use cached Tier-3 code")
+            if r1.returncode or r3.returncode or r1.stdout.strip() != r3.stdout.strip():
                 t1_msg = r1.stdout.strip() or f"<empty stdout rc={r1.returncode} stderr={r1.stderr.strip()!r}>"
                 t3_msg = r3.stdout.strip() or f"<empty stdout rc={r3.returncode} stderr={r3.stderr.strip()!r}>"
                 print(f"FAIL [{desc} / {lname}]:\n  T1(rc={r1.returncode}): {t1_msg}\n  T3(rc={r3.returncode}): {t3_msg}")
@@ -656,6 +712,21 @@ def main() -> int:
             failures.append("t2_leg32_stk_alias_ivfold")
         else:
             print("PASS [t2_leg32_stk_alias_ivfold]")
+
+        # Re-run the same arithmetic at the fixed .org offset in XP's 32-bit mode.
+        seed32 = w / "slice32.aot"
+        subprocess.run([str(TIER3_OPT), "--raw", str(b4b), "--base", "0x100000", "--legacy32",
+                        "--rips", "0x100200", "--cpl", "3", "--work-dir", str(w / "slice32"),
+                        "--out", str(seed32)], check=True, capture_output=True)
+        cmd32 = [str(rexe), "leg32", str(b4b), "8"]
+        ref32 = subprocess.run(cmd32, env={**os.environ, "LC_HVDBT_NO_T2": "1", "LC_HVDBT_NO_AOT": "1"},
+                               capture_output=True, text=True, timeout=5, check=True)
+        run32 = subprocess.run(cmd32, env={**os.environ, "LC_HVDBT_AOT_CACHE": str(seed32)},
+                               capture_output=True, text=True, timeout=5, check=True)
+        if run32.stdout != ref32.stdout or not re.search(r"hits_t3=[1-9]", run32.stderr):
+            failures.append(f"legacy32 slice mismatch or missing T3 hit: {run32.stdout} {run32.stderr}")
+        else:
+            print("PASS [bounded_register_loop_restart / legacy32]")
 
     if failures:
         print(f"\nSUMMARY: {len(failures)} adversarial probe(s) FAILED: {failures}")

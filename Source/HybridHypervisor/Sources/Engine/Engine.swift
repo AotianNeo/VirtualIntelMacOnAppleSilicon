@@ -535,6 +535,7 @@ public final class Engine {
         ctx.pointee.hybrid = options.hybrid ? 1 : 0
         let environment = ProcessInfo.processInfo.environment
         ctx.pointee.profile_mmu_observations = latencyTracing || environment["LC_HVDBT_MMU_OBSERVATIONS"] == "1" ? 1 : 0
+        ctx.pointee.hybrid_xp_smp = environment["LC_HVDBT_XP_SMP"] == "1" ? 1 : 0
         ctx.pointee.profile_el1_ticks = tr_profile_enabled() ? 1 : 0
         ctx.pointee.keeper_inactive_guard = environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] == "1" ? 1 : 0
         ctx.pointee.profile_shift_helpers = environment["LC_HVDBT_PROFILE_SHIFT_HELPERS"] == "1" ? 1 : 0

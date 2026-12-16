@@ -2943,6 +2943,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(windowsGuest) {
         [environment addEntriesFromDictionary:VIMWindowsHybridEnvironment()];
         environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
+        if ([self.machine.guest isEqual:@"winxp"])
+            environment[@"LC_HVDBT_XP_SMP"] = @"1";
         environment[@"LC_HVDBT_AOT_CACHE"]=[self.machine.URL.path stringByAppendingPathComponent:
             [NSString stringWithFormat:@"State/%@-hvdbt.aot",self.machine.guest]];
         NSArray *resolvedPrio=[VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:self.machine.configuration];

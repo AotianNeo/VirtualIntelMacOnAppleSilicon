@@ -5791,6 +5791,56 @@ void t2_page_note_activity(u64 page_hash, u32 add_aot_hits, u32 add_t3_direct,
     __atomic_fetch_add(&t2_anchor_change_gen, 1ULL, __ATOMIC_RELAXED);
 }
 
+void t2_anchor_demote_deopt_rip(uint64_t head_rip) {
+    typedef struct {
+        u32 anchor_idx;
+        u32 t1_idx;
+        u32 part;
+        u32 p0_slot;
+        u64 epoch;
+        u32 patch_word;
+        u64 want_va;
+        u8  want_tier;
+    } DemoteWork;
+    DemoteWork work[16];
+    u32 wn = 0;
+    pthread_mutex_lock(&t2_anchor_lock);
+    for (u32 i = 0; i < t2_anchor_cnt && wn < 16U; i++) {
+        T2TierAnchor *a = t2_anchors[i];
+        if (!a || a->dead || a->head_rip != head_rip || a->t3_code_va == 0ULL)
+            continue;
+        a->t3_code_va = 0ULL;
+        a->t3_code_ptr = NULL;
+        u64 want_va = a->t2_code_va;
+        u8 want_tier = want_va ? 2U : 1U;
+        work[wn++] = (DemoteWork){
+            .anchor_idx = i,
+            .t1_idx = a->t1_idx,
+            .part = (u32)a->part,
+            .p0_slot = a->p0_slot,
+            .epoch = a->epoch,
+            .patch_word = a->t1_patch_word,
+            .want_va = want_va,
+            .want_tier = want_tier,
+        };
+    }
+    pthread_mutex_unlock(&t2_anchor_lock);
+    for (u32 k = 0; k < wn; k++) {
+        bool dead = false;
+        bool ok = tr_live_patch_anchor(work[k].t1_idx, work[k].part, work[k].p0_slot,
+                                       work[k].epoch, work[k].patch_word, work[k].want_va, &dead);
+        pthread_mutex_lock(&t2_anchor_lock);
+        T2TierAnchor *a = (work[k].anchor_idx < t2_anchor_cnt) ? t2_anchors[work[k].anchor_idx] : NULL;
+        if (a && a->t1_idx == work[k].t1_idx && a->epoch == work[k].epoch) {
+            if (dead)
+                a->dead = true;
+            else if (ok)
+                a->active_tier = work[k].want_tier;
+        }
+        pthread_mutex_unlock(&t2_anchor_lock);
+    }
+}
+
 void t2_page_clear_direct_t3(u64 page_hash) {
     if (!page_hash)
         return;
@@ -6160,6 +6210,8 @@ static void tr_live_reconcile_all(bool check_direct_downgrade) {
         if (!a || a->dead)
             continue;
         int eff = tr_effective_max_tier_for_page(a->page_hash);
+        if (eff >= 3 && tr_t3_is_deopt_blacklisted(a->head_rip))
+            eff = 2;
         u64 want_va = 0ULL;
         u8 want_tier = 1U;
         bool need_t2 = false;

@@ -652,6 +652,7 @@ typedef struct {
     bool has_internal_jmp;
     bool single_bb;
     bool has_inner_backedge;
+    int slice_exit;        // resume the loop head after a bounded run, or -1
     bool flags_live_in;
     bool flags_modified;
     bool compat;
@@ -1616,6 +1617,9 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
             } else {
                 out_live = (i + 1 < lr->count) ? lr->live_flags_before[i + 1] : F_ARITH;
             }
+            // A taken outer backedge can also commit guest state to service an IRQ.
+            if (lr->tgt_idx[i] == 0)
+                out_live = F_ARITH;
             uint8_t in_live = (uint8_t)((out_live & ~in->writes) | in->reads);
             if (out_live != lr->live_flags_after[i] || in_live != lr->live_flags_before[i]) {
                 lr->live_flags_after[i] = out_live;
@@ -1941,11 +1945,23 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
     }
 
     // Read-Only / Zero-Store Entry-Snapshot Deopt (`T3_DEOPT_RO`):
-    // Any read-only loop (`!has_mem_writes`) that is NOT an uncounted spin-wait (must make register/counter progress)
+    // Any read-only loop (`!has_mem_writes`) that genuinely advances at least one memory address
+    // (base or index register modified inside the loop — NEVER a loop-invariant spinlock/poll-wait!)
     // and isn't already covered by chunk_ok/fixed_mem_ok runs at full LLVM speed with 0 pre-probes and deopts cleanly on #PF!
     lr->deopt_ro = false;
     if (lr->has_mem_ops && !lr->has_mem_writes && !lr->chunk_ok && !lr->fixed_mem_ok &&
         (!has_inner_backedge || lr->nested_inner_ok)) {
+        bool has_varying_mem_addr = false;
+        for (int i = 0; i < lr->count; i++) {
+            const Insn *in = &lr->list[i];
+            if (!in->memop || in->riprel) continue;
+            bool base_varies = !in->no_base && ((lr->gpr_write_mask & (1u << in->base)) != 0);
+            bool idx_varies  = !in->no_index && ((lr->gpr_write_mask & (1u << in->index)) != 0);
+            if (base_varies || idx_varies) {
+                has_varying_mem_addr = true;
+                break;
+            }
+        }
         bool has_alu_progress = counted_ok || lr->nested_inner_ok;
         for (int i = 0; i < lr->count && !has_alu_progress; i++) {
             const Insn *in = &lr->list[i];
@@ -1955,7 +1971,7 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
             }
         }
         bool has_ptr_chase = (used_as_base & lr->gpr_write_mask) != 0;
-        if (has_alu_progress || has_ptr_chase)
+        if ((has_varying_mem_addr || counted_ok) && (has_alu_progress || has_ptr_chase))
             lr->deopt_ro = true;
     }
 
@@ -1973,6 +1989,14 @@ static void analyze_loop(LoopRegion *lr, bool legacy32) {
         lr->guarded_mem_ok = false;
         lr->deopt_ro = false;
     }
+
+    // LLVM runs the whole body with host temporaries live. Only its outer
+    // entry has an exact guest PC. Give long, unchunked loops a regular
+    // committed boundary instead of single-stepping to the end of the loop
+    // when another CPU sends an interrupt or the VM requests a pause.
+    lr->slice_exit = -1;
+    if (!lr->chunk_ok && !lr->has_inner_backedge && n_outer_back > 0)
+        lr->slice_exit = add_exit(lr, lr->head_rip);
 
     // ---- Exact Upward-Exposed Live-In Analysis + Direct Register-Passing ABI Plan ----
     uint16_t gpr_li = 0, xmm_li = 0, ymm_li = 0;
@@ -2463,7 +2487,12 @@ static int read_rm(Emitter *e, const Insn *in, int sz, int *out_ptr) {
     int p = emit_mem_ptr(e, in);
     if (out_ptr) *out_ptr = p;
     int v = nt(e);
-    fprintf(e->fp, "  %%t%d = load %s, ptr %%t%d, align 1\n", v, ity(sz), p);
+    bool inv_shared = e->lr->deopt_ro &&
+        (in->riprel ||
+         ((in->no_base || (in->base != 4 && in->base != 5 && !(e->lr->gpr_write_mask & (1u << in->base)))) &&
+          (in->no_index || !(e->lr->gpr_write_mask & (1u << in->index)))));
+    fprintf(e->fp, "  %%t%d = load %s%s, ptr %%t%d, align 1\n",
+            v, inv_shared ? "volatile " : "", ity(sz), p);
     return v;
 }
 
@@ -4963,6 +4992,13 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, 
                 ax, afr, pfr, as, ax, af, as, af);
     }
 
+    if (lr->slice_exit >= 0) {
+        // Independent of all guest registers, including wrapping counters.
+        // mem2reg folds this counter into an SSA induction variable.
+        int trips = 2048 / lr->count;
+        fprintf(mem_fp, "  %%slice_left = alloca i32, align 4\n");
+        fprintf(mem_fp, "  store i32 %d, ptr %%slice_left\n", trips > 0 ? trips : 1);
+    }
     fprintf(mem_fp, "  br label %%bb_0\n\n");
 
     // 5. Emit Basic Blocks for the Loop Region
@@ -4971,10 +5007,18 @@ static bool emit_llvm_ir(const LoopRegion *lr, const char *ll_path, bool quiet, 
             e.cmp_valid = false;
             if (i > 0) {
                 const Insn *prev = &lr->list[i - 1];
-                if (prev->op != OP_JMP && prev->op != OP_JCC && prev->op != OP_JRCXZ)
+                if (prev->op != OP_JMP && prev->op != OP_JCC && prev->op != OP_JRCXZ && prev->op != OP_CALL)
                     fprintf(mem_fp, "  br label %%bb_%d\n\n", i);
             }
             fprintf(mem_fp, "bb_%d:\n", i);
+            if (i == 0 && lr->slice_exit >= 0) {
+                fprintf(mem_fp, "  %%left = load i32, ptr %%slice_left\n"
+                                "  %%more = icmp ne i32 %%left, 0\n"
+                                "  br i1 %%more, label %%slice_body, label %%exit_%d\n\n"
+                                "slice_body:\n"
+                                "  %%next_left = sub i32 %%left, 1\n"
+                                "  store i32 %%next_left, ptr %%slice_left\n", lr->slice_exit);
+            }
         }
         const Insn *in = &lr->list[i];
         if (in->op == OP_CALL) {

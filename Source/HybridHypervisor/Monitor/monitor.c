@@ -7,6 +7,7 @@
 #include "engine_abi.h"
 #include "compat_segments.h"
 #include "monitor-code-fault.h"
+#include "hlt-poll.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -9060,9 +9061,6 @@ static void rep_page_service(bool movs) {
 }
 // ---- End experimental page REP service ----
 
-#define HLT_POLL_STEP_TICKS 120u  // 5 us initial step on rapid (<100 us) wakeups
-#define HLT_POLL_MAX_TICKS  480u  // 20 us max adaptive poll window
-#define HLT_FAST_WAKE_TICKS 2400u // < 100 us sleep+ISR grows poll; >= 100 us resets to 0 for zero idle burn
 static bool retry_unknown_code_fetch(void) {
     // See engine_code_fetch_can_retry: a stale fetch of translated code that
     // another vCPU has just written. Re-synchronize this executing alias and
@@ -9449,19 +9447,17 @@ void mon_sync(void) {
                 u64 hlt_rip = rip_here(c->elr - 4);
                 u64 next = next_rip_lit();
                 if (c->hybrid) {
-                    // Adaptive KVM-style halt polling: grow up to 80 us only during rapid (<100 us) IPI/IO ping-pong;
-                    // drop immediately to 0 ticks on genuine idle/timer/VSync sleeps (>=100 us) to save watts.
+                    // Poll only after short wakes. Preserve the STIMER deadline and
+                    // stop polling on a real sleep, including a spurious long wake.
+                    HltPollPolicy poll = hlt_poll_policy(c->hybrid_xp_smp != 0, c0->vcpu_count);
+                    if (me->hlt_poll_cur > poll.cap)
+                        me->hlt_poll_cur = poll.cap;
                     u64 entry_cnt = RSR(cntvct_el0);
                     if (me->hlt_sleep_enter_cnt != 0) {
                         // Previous HLT took the FB_HLT fallback path.
                         u64 wake_delta = entry_cnt - me->hlt_sleep_enter_cnt;
                         me->hlt_sleep_enter_cnt = 0;
-                        if (wake_delta < HLT_FAST_WAKE_TICKS) {
-                            u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
-                            me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
-                        } else {
-                            me->hlt_poll_cur = 0;
-                        }
+                        me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, wake_delta, true);
                     }
                     // Fall back to TCG FB_HLT when IF=0 (e.g. cli;hlt waiting on NMI/INIT/SIPI/shutdown)
                     // or while single-stepping.
@@ -9497,8 +9493,7 @@ void mon_sync(void) {
                         if (apic_ready_vector()) {
                             if (did_poll) {
                                 c->stat_hlt_polled++;
-                                u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
-                                me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                                me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
                             }
                             c->elr = translate_here(next, 0, 0, false);
                             break;
@@ -9507,8 +9502,7 @@ void mon_sync(void) {
                             sync_host_irq(true); // HLT retires before accepting the wake interrupt
                             if (c->irq_pending && did_poll) {
                                 c->stat_hlt_polled++;
-                                u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
-                                me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                                me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
                             }
                         }
                     }
@@ -9591,12 +9585,7 @@ void mon_sync(void) {
                         }
                         apic_merge_host();
                         bool woke_irq = apic_ready_vector() != 0 || c->irq_pending != 0;
-                        if (sleep_ticks >= HLT_FAST_WAKE_TICKS) {
-                            me->hlt_poll_cur = 0;
-                        } else if (woke_irq) {
-                            u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
-                            me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
-                        }
+                        me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, sleep_ticks, woke_irq);
                         if (woke_irq)
                             break;
                     }
@@ -9982,7 +9971,11 @@ void mon_sync(void) {
                 // clock crosses the next tick (<=279 ns, bounded at 64 CNTVCT ticks / ~2.67 us before falling back).
                 if (c->hybrid && n == SVC_IN && c->x[R_S1] == 4ULL) {
                     u32 pm_port = __atomic_load_n(&c0->pmtmr_fast_port, __ATOMIC_RELAXED);
-                    if (pm_port != 0u && port == (u16)pm_port) {
+                    // Keep XP's per-CPU HAL calibration on a single clock (the ACPI device
+                    // via HC_PORT). Even one bad sample across fast/slow handoffs can
+                    // disqualify the timer for every remaining AP. pin[1] is zero until
+                    // this vCPU first enters a CPL3 view and stays populated thereafter.
+                    if (pm_port != 0u && port == (u16)pm_port && (!is_legacy32() || me->pin[1])) {
                         u32 s1 = __atomic_load_n(&c0->pmtmr_fast_seq, __ATOMIC_ACQUIRE);
                         if (!(s1 & 1u) && __atomic_load_n(&c0->pmtmr_fast_port, __ATOMIC_RELAXED) == (u32)port) {
                             i64 off_ns = c0->pmtmr_fast_offset_ns;

@@ -577,7 +577,7 @@ typedef struct {
     uint32_t hybrid_apic_ldr;        // Mirrored QEMU apic->log_dest (8-bit logical dest)
     uint32_t hybrid_apic_dfr;        // Mirrored QEMU apic->dest_mode (0xf=flat, 0x0=cluster)
     uint32_t hybrid_fast_irr_prio;   // Highest priority (vec & 0xf0) across fast-IPI apic_host_irr|apic_irr
-    uint32_t hybrid_fast_ipi_pad;
+    uint32_t hybrid_xp_smp;          // XP family (x86 and x64), replaces padding without moving fields
     uint64_t stat_fast_ipi_el1;      // Fast IPIs delivered purely in EL1 with 0 VM exits
     uint64_t stat_fast_ipi_kick;     // Fast IPIs delivered via lockless batched HC_IPI_KICK
     // Architectural debug registers DR0..DR7. Append-only to preserve all earlier assembly/emitter offsets.
