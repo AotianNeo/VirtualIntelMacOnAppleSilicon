@@ -89,6 +89,7 @@ static const uint32_t kVMPortCPV4MaxPayload = (kVMPortCPV4MaxPacket - kVMPortCPV
 static const uint32_t kVMPortCPV4MaxBinary = (1u << 22); /* 4 MiB */
 static const int64_t kVMPortCPPollTimeoutUs = 5000000LL;
 static const NSUInteger kVMPortTCLOMaxPending = 64u;
+static const int64_t kResolutionTimeoutUs = 5000000LL;
 enum { kVIMStageWriteChunkSize = 262144u }; /* 256 KiB (safely within HGFS_LARGE_IO_MAX = 508 KiB) */
 static const int64_t kVIMStageStallTimeoutUs = 15000000LL; /* 15s watchdog so guest Explorer never deadlocks */
 static const NSUInteger kVIMMaxStageFiles = 4096u;
@@ -557,6 +558,8 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 @property(nonatomic, copy) NSString *app;
 @property(nonatomic) BOOL lastWasTopo;
 @property(nonatomic) uint64_t resolutionGeneration;
+@property(nonatomic) int64_t resolutionReplyDeadlineUs;
+@property(nonatomic) BOOL awaitingResolutionReset;
 @property(nonatomic) BOOL lastWasCpPoll;
 @property(nonatomic) BOOL lastWasHGFS;
 @property(nonatomic) uint32_t lastHGFSReqSeq;
@@ -2859,6 +2862,21 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
     }
 }
 
+- (void)waitForResolutionReplyOnQueue:(VIMTCLOChannel *)ch seq:(uint32_t)seq
+{
+    // TCLO has no command IDs. A lost reply requires a new reset/ATR handshake
+    // before the channel can safely carry another command. Its deadline must
+    // survive cancellation, mode confirmation and superseding targets.
+    int64_t now = [self resolutionTimeUs];
+    BOOL reset = now >= ch.resolutionReplyDeadlineUs;
+    if (reset) {
+        ch.awaitingResolutionReset = YES;
+        ch.resolutionReplyDeadlineUs = now + kResolutionTimeoutUs;
+    }
+    [self sendWireOpOnQueue:VIM_VMPORT_TCLO_CMD seq:seq
+                      bytes:reset ? "reset" : NULL length:reset ? 5 : 0];
+}
+
 - (void)handleTCLOPollOnQueue:(uint32_t)seq payload:(NSData *)payload
 {
     if (payload.length < sizeof(VimVmportTcloPollHeader)) {
@@ -2884,6 +2902,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
         ch.app = @"";
         ch.lastWasTopo = NO;
         ch.resolutionGeneration = 0;
+        ch.awaitingResolutionReset = NO;
         ch.lastWasCpPoll = NO;
         ch.lastWasHGFS = NO;
         ch.lastHGFSReqSeq = 0;
@@ -2903,9 +2922,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
 
     NSUInteger replyLen = payload.length - sizeof(VimVmportTcloPollHeader);
     if (ch.resolutionGeneration && replyLen == 0) {
-        // TCLO replies carry no command ID. An idle poll is not an ACK, so
-        // leave this channel's reply slot intact until it answers or reopens.
-        [self sendWireOpOnQueue:VIM_VMPORT_TCLO_CMD seq:seq bytes:NULL length:0];
+        [self waitForResolutionReplyOnQueue:ch seq:seq];
         return;
     }
     if (replyLen > 0) {
@@ -2942,17 +2959,23 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
                                                           length:cleanLen
                                                         encoding:NSUTF8StringEncoding] ?: @"";
 
+            NSString *app = nil;
             if ([replyStr hasPrefix:@"OK ATR "]) {
                 NSString *rest = [replyStr substringFromIndex:7];
                 NSCharacterSet *ws = [NSCharacterSet characterSetWithCharactersInString:@" \r\n\t"];
                 NSRange sep = [rest rangeOfCharacterFromSet:ws];
-                NSString *app = (sep.location == NSNotFound) ? rest : [rest substringToIndex:sep.location];
+                app = (sep.location == NSNotFound) ? rest : [rest substringToIndex:sep.location];
                 if (app.length > 31) {
                     app = [app substringToIndex:31];
                 }
-                if (app.length > 0) {
-                    [self onGuestIdentifiedOnQueue:ch app:app];
-                }
+            }
+            if (app.length > 0) {
+                ch.awaitingResolutionReset = NO;
+                [self onGuestIdentifiedOnQueue:ch app:app];
+            } else if (ch.awaitingResolutionReset) {
+                // A generic OK or ERROR may be the original command's late reply.
+                [self waitForResolutionReplyOnQueue:ch seq:seq];
+                return;
             } else if (ch.lastWasDisplayScaling) {
                 uint32_t sentPct = ch.lastDisplayScalingPercent;
                 ch.lastWasDisplayScaling = NO;
@@ -3030,7 +3053,8 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
         _pendingResFallback = NO;
         ch.lastWasTopo = useTopo;
         ch.resolutionGeneration = ++_resolutionGeneration;
-        _resolutionDeadlineUs = [self resolutionTimeUs] + 5000000LL;
+        _resolutionDeadlineUs = [self resolutionTimeUs] + kResolutionTimeoutUs;
+        ch.resolutionReplyDeadlineUs = _resolutionDeadlineUs;
         nextCmd = [resStr dataUsingEncoding:NSUTF8StringEncoding];
     }
 

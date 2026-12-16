@@ -92,14 +92,19 @@ static NSString *pollDisplay(int fd, uint32_t channel, NSString *reply)
     return cmd;
 }
 
-static void openDisplayChannel(int fd, uint32_t channel)
+static NSString *identifyDisplayChannel(int fd, uint32_t channel)
 {
-    CHECK([tcloPollStr(fd, channel, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqualToString:@"reset"]);
     CHECK([tcloPollStr(fd, channel, 0, @"OK ATR toolbox") isEqualToString:@"Capabilities_Register"]);
     for (int i = 0; i < 5; i++) {
         CHECK([tcloPollStr(fd, channel, 0, @"OK ") hasPrefix:@"Set_Option "]);
     }
-    CHECK(!tcloPollStr(fd, channel, 0, @"OK ").length);
+    return pollDisplay(fd, channel, @"OK ");
+}
+
+static void openDisplayChannel(int fd, uint32_t channel)
+{
+    CHECK([tcloPollStr(fd, channel, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqualToString:@"reset"]);
+    CHECK(!identifyDisplayChannel(fd, channel).length);
 }
 
 static int connectDisplay(VIMVMwareToolsController *ctrl)
@@ -201,6 +206,34 @@ static void testDisplayOrdering(void)
     CHECK([pollDisplay(fd, 1, @"ERROR Unknown") isEqual:resizeCommand]);
     CHECK(!pollDisplay(fd, 1, @"OK ").length);
     reportMode(ctrl, fd, 1280, 720);
+
+    printf("T14 missing reply, independent channel deadline, slow reset and stale replies\n");
+    [ctrl requestGuestResolution:CGSizeMake(1440, 900)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:@"DisplayTopology_Set 1 , 0 0 1440 900"]);
+    // A new target has its own lifecycle. It must not erase the older channel timeout.
+    [ctrl requestGuestResolution:CGSizeMake(1920, 1080)];
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    ctrl.clockUs += 5000000;
+    CHECK([pollDisplay(fd, 1, nil) isEqual:@"reset"]);
+    CHECK(!pollDisplay(fd, 1, @"ERROR Unknown").length);
+    CHECK(!pollDisplay(fd, 1, @"OK ").length);
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    ctrl.clockUs += 5000000;
+    CHECK([pollDisplay(fd, 1, nil) isEqual:@"reset"]);
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    CHECK([identifyDisplayChannel(fd, 1) isEqual:restoreCommand]);
+    reportMode(ctrl, fd, 1920, 1080);
+    CHECK(!pollDisplay(fd, 1, @"OK ").length);
+
+    // Even a confirmed or cancelled target can leave an unanswered TCLO slot.
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:resizeCommand]);
+    ctrl.autoFitEnabled = NO;
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    ctrl.clockUs += 5000000;
+    CHECK([pollDisplay(fd, 1, nil) isEqual:@"reset"]);
+    CHECK(!identifyDisplayChannel(fd, 1).length);
+    ctrl.autoFitEnabled = YES;
 
     printf("T14 same size, standalone refresh, repeated refresh, Auto-Fit off\n");
     reportMode(ctrl, fd, 1920, 1080);
