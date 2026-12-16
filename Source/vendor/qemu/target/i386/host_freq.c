@@ -1035,37 +1035,20 @@ uint32_t x86_host_freq_tsc_khz(int64_t user_tsc_khz)
 void x86_host_freq_get_cpuid15(int64_t user_tsc_khz, uint32_t *eax,
                                uint32_t *ebx, uint32_t *ecx, uint32_t *edx)
 {
-    if (user_tsc_khz > 0) {
-        uint64_t hz = (uint64_t)user_tsc_khz * 1000ULL;
-        if (hz <= UINT32_MAX) {
-            *eax = 1u;
-            *ebx = 1u;
-            *ecx = (uint32_t)hz;
-            *edx = 0u;
-        } else {
-            *eax = 1u;
-            *ebx = (uint32_t)user_tsc_khz;
-            *ecx = 1000u;
-            *edx = 0u;
-        }
-        return;
-    }
+    /*
+     * Intel guests may derive the pre-divider local APIC frequency from
+     * CPUID.15H:ECX without doing a calibration. The software LAPIC counts
+     * virtual nanoseconds (apic_next_timer), independent of host CNTFRQ.
+     * Report its 1 GHz crystal and express the unchanged TSC as a reduced
+     * ratio in kHz. This also works above 4.29 GHz and with -cpu tsc-freq.
+     */
+    const uint32_t apic_khz = 1000000u;
+    uint32_t tsc_khz = x86_host_freq_tsc_khz(user_tsc_khz);
+    uint32_t divisor = hf_gcd_u32(tsc_khz, apic_khz);
 
-    uint32_t max_mhz = x86_host_freq_max_mhz();
-    if (max_mhz >= 1000u && max_mhz <= 10000u) {
-        /* 24 MHz crystal matches Intel Alder Lake & Apple Silicon cntfrq_el0
-         * and avoids uint32 ECX overflow above 4.29 GHz. */
-        uint32_t g = hf_gcd_u32(max_mhz, 24u);
-        *eax = 24u / g;
-        *ebx = max_mhz / g;
-        *ecx = 24000000u;
-        *edx = 0u;
-        return;
-    }
-
-    *eax = 1u;
-    *ebx = 1u;
-    *ecx = 1000000000u;
+    *eax = apic_khz / divisor;
+    *ebx = tsc_khz / divisor;
+    *ecx = apic_khz * 1000u;
     *edx = 0u;
 }
 
