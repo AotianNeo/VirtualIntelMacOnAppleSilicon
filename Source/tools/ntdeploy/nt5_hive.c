@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Offline Windows NT 5.x (2000/XP/Server 2003) registry hive compiler.
 // Parses TXTSETUP.SIF [HiveInfs.Fresh] INF files (HIVESYS, HIVESFT, HIVECLS,
-// HIVEDEF, HIVEUSD, HIVESXS, DMREG, HIVSFT32, HIVCLS32) into compact regf v1.5
-// hives using the security descriptor from ISO SETUPREG.HIV, then applies the
-// Stage 1 -> Stage 2 (GUI setup) boot handoff configuration.
+// HIVEDEF, HIVEUSD, HIVESXS, DMREG, HIVSFT32, HIVCLS32) into compact regf v1.3
+// (Windows 2000) or regf v1.5 (XP/Server 2003) hives using the security
+// descriptor from ISO SETUPREG.HIV, then applies the Stage 1 -> Stage 2
+// (GUI setup) boot handoff configuration.
 // Never executes any guest binary.
 #include "disk.h"
 #include <ctype.h>
@@ -203,7 +204,7 @@ static void rk_set_ascii_multisz(RegKey *k, const char *name, const char *const 
     free(buf);
 }
 
-// ---------------- Compact regf v1.5 writer ----------------
+// ---------------- Compact regf v1.3 / v1.5 writer ----------------
 
 typedef struct {
     uint8_t *buf;
@@ -215,6 +216,7 @@ typedef struct {
     uint32_t sk_off;     // shared sk cell offset (relative to 0x1000)
     uint32_t sk_refcnt;  // count of nk nodes referencing sk_off
     uint64_t filetime;   // Windows FILETIME
+    uint32_t minor_ver;  // 3 for NT 5.0 (Win2000: lf, no db), 5 for NT 5.1/5.2 (XP/2003: lh, db)
 } HiveWriter;
 
 static void hw_grow_hbin(HiveWriter *hw, size_t min_cell_bytes)
@@ -323,10 +325,44 @@ static uint32_t lh_hash(const char *name)
     return h;
 }
 
-// Allocate data cell (supports regf 1.5 Big Data 'db' blocks when len > 16344).
+static void lf_hint(const char *name, uint8_t out[4])
+{
+    memset(out, 0, 4);
+    if (is_pure_ascii(name)) {
+        for (size_t i = 0; i < 4 && name[i]; i++) out[i] = (uint8_t)name[i];
+        return;
+    }
+    uint8_t *u16 = NULL;
+    size_t ulen = utf8_to_utf16le_raw(name, &u16);
+    for (size_t i = 0; i < 4 && i * 2 + 2 <= ulen; i++) {
+        uint16_t c = OSReadLittleInt16(u16, i * 2);
+        out[i] = (c < 256) ? (uint8_t)c : 0;
+    }
+    free(u16);
+}
+
+static uint32_t hw_emit_subkey_leaf(HiveWriter *hw, RegKey **kids, size_t count)
+{
+    uint32_t off = hw_alloc_cell(hw, 4 + count * 8);
+    uint8_t *leaf = hw->buf + 0x1000 + off + 4;
+    leaf[0] = 'l';
+    leaf[1] = (hw->minor_ver >= 5) ? 'h' : 'f';
+    OSWriteLittleInt16(leaf, 2, (uint16_t)count);
+    for (size_t i = 0; i < count; i++) {
+        OSWriteLittleInt32(leaf, 4 + i * 8, kids[i]->nk_off);
+        if (hw->minor_ver >= 5) {
+            OSWriteLittleInt32(leaf, 4 + i * 8 + 4, lh_hash(kids[i]->name));
+        } else {
+            lf_hint(kids[i]->name, leaf + 4 + i * 8 + 4);
+        }
+    }
+    return off;
+}
+
+// Allocate data cell (supports regf 1.5 Big Data 'db' blocks when minor_ver >= 5 && len > 16344).
 static uint32_t hw_write_data(HiveWriter *hw, const uint8_t *data, size_t len)
 {
-    if (len <= 16344) {
+    if (len <= 16344 || hw->minor_ver < 5) {
         uint32_t off = hw_alloc_cell(hw, len);
         memcpy(hw->buf + 0x1000 + off + 4, data, len);
         return off;
@@ -452,42 +488,27 @@ static uint32_t hw_emit_key(HiveWriter *hw, RegKey *k, uint32_t parent_off, bool
             hw_emit_key(hw, c, nk_off, false);
         }
 
-        enum { kMaxLhEntries = 500 };
-        if (k->nkids <= kMaxLhEntries) {
-            subkey_list_off = hw_alloc_cell(hw, 4 + k->nkids * 8);
-            uint8_t *lh = hw->buf + 0x1000 + subkey_list_off + 4;
-            lh[0] = 'l'; lh[1] = 'h';
-            OSWriteLittleInt16(lh, 2, (uint16_t)k->nkids);
-            for (size_t i = 0; i < k->nkids; i++) {
-                OSWriteLittleInt32(lh, 4 + i * 8, k->kids[i]->nk_off);
-                OSWriteLittleInt32(lh, 4 + i * 8 + 4, lh_hash(k->kids[i]->name));
-            }
+        enum { kMaxLeafEntries = 500 };
+        if (k->nkids <= kMaxLeafEntries) {
+            subkey_list_off = hw_emit_subkey_leaf(hw, k->kids, k->nkids);
         } else {
-            size_t nblocks = (k->nkids + kMaxLhEntries - 1) / kMaxLhEntries;
-            uint32_t *lh_offs = malloc(nblocks * sizeof(uint32_t));
-            check(lh_offs != NULL, "ri blocks");
+            size_t nblocks = (k->nkids + kMaxLeafEntries - 1) / kMaxLeafEntries;
+            uint32_t *leaf_offs = malloc(nblocks * sizeof(uint32_t));
+            check(leaf_offs != NULL, "ri blocks");
             for (size_t b = 0; b < nblocks; b++) {
-                size_t start = b * kMaxLhEntries;
+                size_t start = b * kMaxLeafEntries;
                 size_t cnt = k->nkids - start;
-                if (cnt > kMaxLhEntries) cnt = kMaxLhEntries;
-                lh_offs[b] = hw_alloc_cell(hw, 4 + cnt * 8);
-                uint8_t *lh = hw->buf + 0x1000 + lh_offs[b] + 4;
-                lh[0] = 'l'; lh[1] = 'h';
-                OSWriteLittleInt16(lh, 2, (uint16_t)cnt);
-                for (size_t i = 0; i < cnt; i++) {
-                    RegKey *c = k->kids[start + i];
-                    OSWriteLittleInt32(lh, 4 + i * 8, c->nk_off);
-                    OSWriteLittleInt32(lh, 4 + i * 8 + 4, lh_hash(c->name));
-                }
+                if (cnt > kMaxLeafEntries) cnt = kMaxLeafEntries;
+                leaf_offs[b] = hw_emit_subkey_leaf(hw, k->kids + start, cnt);
             }
             subkey_list_off = hw_alloc_cell(hw, 4 + nblocks * 4);
             uint8_t *ri = hw->buf + 0x1000 + subkey_list_off + 4;
             ri[0] = 'r'; ri[1] = 'i';
             OSWriteLittleInt16(ri, 2, (uint16_t)nblocks);
             for (size_t b = 0; b < nblocks; b++) {
-                OSWriteLittleInt32(ri, 4 + b * 4, lh_offs[b]);
+                OSWriteLittleInt32(ri, 4 + b * 4, leaf_offs[b]);
             }
-            free(lh_offs);
+            free(leaf_offs);
         }
     }
 
@@ -502,8 +523,9 @@ static uint32_t hw_emit_key(HiveWriter *hw, RegKey *k, uint32_t parent_off, bool
     return nk_off;
 }
 
-static void serialize_hive_regf15(RegKey *root, const uint8_t *sd, size_t sd_len,
-                                  const char *hive_label, uint8_t **out_data, size_t *out_size)
+static void serialize_hive(RegKey *root, const uint8_t *sd, size_t sd_len,
+                           const char *hive_label, uint32_t minor_ver,
+                           uint8_t **out_data, size_t *out_size)
 {
     HiveWriter hw = {0};
     hw.cap = 65536;
@@ -511,6 +533,7 @@ static void serialize_hive_regf15(RegKey *root, const uint8_t *sd, size_t sd_len
     check(hw.buf != NULL, "hive buffer");
     // Windows FILETIME: 100ns ticks since 1601-01-01
     hw.filetime = ((uint64_t)time(NULL) + 11644473600ULL) * 10000000ULL;
+    hw.minor_ver = minor_ver;
 
     // Reserve first hbin, emit root nk first at 0x20, then sk right after, wait:
     // Root nk needs hw->sk_off, so allocate sk at 0x20? No: Windows puts root nk at 0x20!
@@ -589,40 +612,25 @@ static void serialize_hive_regf15(RegKey *root, const uint8_t *sd, size_t sd_len
             if (cn_u16 > max_cname) max_cname = cn_u16;
             hw_emit_key(&hw, root->kids[i], root_off, false);
         }
-        enum { kMaxLh = 500 };
-        if (root->nkids <= kMaxLh) {
-            sub_off = hw_alloc_cell(&hw, 4 + root->nkids * 8);
-            uint8_t *lh = hw.buf + 0x1000 + sub_off + 4;
-            lh[0] = 'l'; lh[1] = 'h';
-            OSWriteLittleInt16(lh, 2, (uint16_t)root->nkids);
-            for (size_t i = 0; i < root->nkids; i++) {
-                OSWriteLittleInt32(lh, 4 + i * 8, root->kids[i]->nk_off);
-                OSWriteLittleInt32(lh, 4 + i * 8 + 4, lh_hash(root->kids[i]->name));
-            }
+        enum { kMaxLeaf = 500 };
+        if (root->nkids <= kMaxLeaf) {
+            sub_off = hw_emit_subkey_leaf(&hw, root->kids, root->nkids);
         } else {
-            size_t nblocks = (root->nkids + kMaxLh - 1) / kMaxLh;
-            uint32_t *lh_offs = malloc(nblocks * sizeof(uint32_t));
-            check(lh_offs != NULL, "root ri");
+            size_t nblocks = (root->nkids + kMaxLeaf - 1) / kMaxLeaf;
+            uint32_t *leaf_offs = malloc(nblocks * sizeof(uint32_t));
+            check(leaf_offs != NULL, "root ri");
             for (size_t b = 0; b < nblocks; b++) {
-                size_t start = b * kMaxLh;
+                size_t start = b * kMaxLeaf;
                 size_t cnt = root->nkids - start;
-                if (cnt > kMaxLh) cnt = kMaxLh;
-                lh_offs[b] = hw_alloc_cell(&hw, 4 + cnt * 8);
-                uint8_t *lh = hw.buf + 0x1000 + lh_offs[b] + 4;
-                lh[0] = 'l'; lh[1] = 'h';
-                OSWriteLittleInt16(lh, 2, (uint16_t)cnt);
-                for (size_t i = 0; i < cnt; i++) {
-                    RegKey *c = root->kids[start + i];
-                    OSWriteLittleInt32(lh, 4 + i * 8, c->nk_off);
-                    OSWriteLittleInt32(lh, 4 + i * 8 + 4, lh_hash(c->name));
-                }
+                if (cnt > kMaxLeaf) cnt = kMaxLeaf;
+                leaf_offs[b] = hw_emit_subkey_leaf(&hw, root->kids + start, cnt);
             }
             sub_off = hw_alloc_cell(&hw, 4 + nblocks * 4);
             uint8_t *ri = hw.buf + 0x1000 + sub_off + 4;
             ri[0] = 'r'; ri[1] = 'i';
             OSWriteLittleInt16(ri, 2, (uint16_t)nblocks);
-            for (size_t b = 0; b < nblocks; b++) OSWriteLittleInt32(ri, 4 + b * 4, lh_offs[b]);
-            free(lh_offs);
+            for (size_t b = 0; b < nblocks; b++) OSWriteLittleInt32(ri, 4 + b * 4, leaf_offs[b]);
+            free(leaf_offs);
         }
     }
 
@@ -638,7 +646,7 @@ static void serialize_hive_regf15(RegKey *root, const uint8_t *sd, size_t sd_len
         OSWriteLittleInt32(hw.buf, 0x1000 + hw.cur_pos, (uint32_t)rem);
     }
 
-    // Populate regf v1.5 header (4096 bytes)
+    // Populate regf v1.3 / v1.5 header (4096 bytes)
     uint8_t *hdr = hw.buf;
     memset(hdr, 0, 4096);
     memcpy(hdr, "regf", 4);
@@ -646,7 +654,7 @@ static void serialize_hive_regf15(RegKey *root, const uint8_t *sd, size_t sd_len
     OSWriteLittleInt32(hdr, 8, 1);                // seq2
     OSWriteLittleInt64(hdr, 12, hw.filetime);     // last write timestamp
     OSWriteLittleInt32(hdr, 20, 1);               // major version = 1
-    OSWriteLittleInt32(hdr, 24, 5);               // minor version = 5 (supports lh/ri/db)
+    OSWriteLittleInt32(hdr, 24, minor_ver);       // 3 for Win2000 (lf), 5 for XP/2003 (lh/db)
     OSWriteLittleInt32(hdr, 28, 0);               // type = standard
     OSWriteLittleInt32(hdr, 32, 1);               // format = direct memory load
     OSWriteLittleInt32(hdr, 36, root_off);        // root cell offset (0x20)
@@ -1903,13 +1911,14 @@ void nt5_build_hives(const Layout *disk, const char *mountpoint, const NT5Image 
         {"userdiff", "WINDOWS\\SYSTEM32\\CONFIG\\userdiff", "WINDOWS/system32/config/userdiff", NULL,                                   hs.userdiff},
     };
 
+    uint32_t regf_minor = (img->major == 5 && img->minor == 0) ? 3U : 5U;
     for (size_t i = 0; i < 4; i++) {
         if (cancelled && *cancelled) fail("cancelled");
         uint8_t *blob = NULL;
         size_t blen = 0;
-        serialize_hive_regf15(out_hives[i].root, sd, sd_len, out_hives[i].label, &blob, &blen);
+        serialize_hive(out_hives[i].root, sd, sd_len, out_hives[i].label, regf_minor, &blob, &blen);
         verify_hive_with_hivex(scratch_dir, out_hives[i].name, blob, blen);
-        report_detail("Writing %s (%zu KiB, regf 1.5)", out_hives[i].ntfs_path, (blen + 1023) / 1024);
+        report_detail("Writing %s (%zu KiB, regf 1.%u)", out_hives[i].ntfs_path, (blen + 1023) / 1024, regf_minor);
         write_ntfs_file(ntfs_vol, out_hives[i].ntfs_path, blob, blen);
         if (out_hives[i].sav_path) {
             write_ntfs_file(ntfs_vol, out_hives[i].sav_path, blob, blen);

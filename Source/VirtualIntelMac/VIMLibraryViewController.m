@@ -379,8 +379,11 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         [table setDropRow:MAX(0,MIN(row,(NSInteger)self.visibleMachines.count)) dropOperation:NSTableViewDropAbove];return NSDragOperationMove;
     }
     [table setDropRow:-1 dropOperation:NSTableViewDropOn];
-    for(NSURL *URL in [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}])
-        if([URL.pathExtension.lowercaseString isEqual:@"vintelmac"])return NSDragOperationLink;
+    for(NSURL *URL in [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}]) {
+        NSString *ext=URL.pathExtension.lowercaseString;
+        if([ext isEqual:@"vintelmac"])return NSDragOperationLink;
+        if([@[@"iso",@"wim",@"esd"] containsObject:ext])return NSDragOperationCopy;
+    }
     return NSDragOperationNone;
 }
 - (BOOL)tableView:(NSTableView *)table acceptDrop:(id<NSDraggingInfo>)info row:(NSInteger)row dropOperation:(NSTableViewDropOperation)operation {
@@ -389,8 +392,11 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         return [self moveMachineAtPath:path beforeVisibleRow:row];
     }
     BOOL accepted=NO;
-    for(NSURL *URL in [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}])
-        if([URL.pathExtension.lowercaseString isEqual:@"vintelmac"]){[self registerPackageURL:URL];accepted=YES;}
+    for(NSURL *URL in [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}]) {
+        NSString *ext=URL.pathExtension.lowercaseString;
+        if([ext isEqual:@"vintelmac"]){[self registerPackageURL:URL];accepted=YES;}
+        else if([@[@"iso",@"wim",@"esd"] containsObject:ext]){[VIMNewMachineWindow showWithInstaller:URL guest:nil];accepted=YES;break;}
+    }
     return accepted;
 }
 - (id<NSPasteboardWriting>)tableView:(NSTableView *)table pasteboardWriterForRow:(NSInteger)row {

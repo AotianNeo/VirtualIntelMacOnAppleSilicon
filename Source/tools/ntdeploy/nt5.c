@@ -1858,14 +1858,17 @@ static void install_stage2_root_boot_files(ntfs_volume *v, const char *mountpoin
     }
 
     const char *label = (load_id && *load_id) ? load_id : img->name;
+    const char *load_opts = (img->major == 5 && img->minor == 0)
+                            ? "/fastdetect"
+                            : "/noexecute=optin /fastdetect";
     char boot_ini[512];
     int n = snprintf(boot_ini, sizeof(boot_ini),
                      "[boot loader]\r\n"
                      "timeout=1\r\n"
                      "default=multi(0)disk(0)rdisk(0)partition(1)\\WINDOWS\r\n"
                      "[operating systems]\r\n"
-                     "multi(0)disk(0)rdisk(0)partition(1)\\WINDOWS=\"%s\" /noexecute=optin /fastdetect\r\n",
-                     label);
+                     "multi(0)disk(0)rdisk(0)partition(1)\\WINDOWS=\"%s\" %s\r\n",
+                     label, load_opts);
     check(n > 0 && n < (int)sizeof(boot_ini), "boot.ini");
     ntfs_write_buffer(v, "boot.ini", (const uint8_t *)boot_ini, (size_t)n);
 }
