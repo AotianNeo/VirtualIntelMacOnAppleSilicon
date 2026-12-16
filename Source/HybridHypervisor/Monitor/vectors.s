@@ -177,7 +177,8 @@ _mon_enter_guest:
     tst w1, #0xc
     cset w1, eq
     bfi w9, w1, #8, #1
-    movz w1, #0x0e3f
+    // Same FP64 eligibility as res_update_w9_fcw: masked RNE and PC=53.
+    movz w1, #0x0f3f
     and w1, w1, w9, lsr #16
     cmp w1, #0x023f
     cset w1, eq

@@ -245,15 +245,17 @@ static NOINLINE i64 do_fild64_fadd_fistp64(const i64 *pv, const double *pbias, u
     return w;
 }
 
-static NOINLINE i64 do_midspan_fld_fild64_faddp_fisttp64(const double *pa, const i64 *pb) {
+static NOINLINE i64 do_midspan_fld_fild64_faddp_fisttp64(const double *pa, const i64 *pb, u16 cw) {
     i64 w = 0;
     __asm__ __volatile__(
+        "fldcw %[cw]\n\t"
         "fldl (%[pa])\n\t"
         "fildll (%[pb])\n\t"
         "faddp %%st(0), %%st(1)\n\t"
         "fisttpll %[w]\n\t"
+        "fldcw %[rn]\n\t"
         : [w] "=m"(w)
-        : [pa] "r"(pa), [pb] "r"(pb)
+        : [pa] "r"(pa), [pb] "r"(pb), [cw] "m"(cw), [rn] "m"(g_cw_rn)
         : "memory"
     );
     return w;
@@ -551,20 +553,23 @@ static u32 run_fild64_suite(u32 mode_id, int bench_only) {
         {
             double a = 10.75;
             i64 s1 = 123456789012LL;
-            i64 r1 = do_midspan_fld_fild64_faddp_fisttp64(&a, &s1);
+            i64 r1 = do_midspan_fld_fild64_faddp_fisttp64(&a, &s1, 0x037F);
             if (r1 != 123456789022LL) { t_fail("midspan_small", 0, (u64)r1, 123456789022ULL, 0); fails++; }
-            // Wide value: in accurate, 2^53+1 + 10.75 = 2^53+11.75 -> trunc = 2^53+11;
-            // in balanced/fast, faddp uses f64 -> (double)(2^53+1) = 2^53, + 10.75 -> 2^53 + 10 (or 2^53+12 RNE)
+            // PC=64 keeps the odd integer exactly. PC=53 rounds the
+            // halfway sum to its even neighbour, regardless of host mode.
             i64 w1 = (1LL << 53) + 1LL;
-            double a2 = 8.0; // exact in both f64 and f80 when added to 2^53 (2^53+8 vs 2^53+9)
-            i64 r2 = do_midspan_fld_fild64_faddp_fisttp64(&a2, &w1);
-            i64 want2 = (mode_id == 0) ? ((1LL << 53) + 9LL) : ((1LL << 53) + 8LL);
-            if (r2 != want2) { t_fail("midspan_wide", 1, (u64)r2, (u64)want2, mode_id); fails++; }
-            // Zero bias with wide value: fldl 0.0; fildll (2^53+1); faddp; fisttpll
-            double az = 0.0;
-            i64 r3 = do_midspan_fld_fild64_faddp_fisttp64(&az, &w1);
-            i64 want3 = (mode_id == 0) ? ((1LL << 53) + 1LL) : (1LL << 53);
-            if (r3 != want3) { t_fail("midspan_wide_zero", 2, (u64)r3, (u64)want3, mode_id); fails++; }
+            for (int wide = 0; wide <= 1; ++wide) {
+                u16 cw = wide ? 0x037Fu : 0x027Fu;
+                for (int bias = 0; bias <= 8; bias += 8) {
+                    double addend = bias;
+                    i64 got = do_midspan_fld_fild64_faddp_fisttp64(&addend, &w1, cw);
+                    i64 want = (1LL << 53) + bias + wide;
+                    if (got != want) {
+                        t_fail("midspan_wide", bias, (u64)got, (u64)want, cw);
+                        fails++;
+                    }
+                }
+            }
         }
 
         // Test E: Stack-full #IS overflow (small & wide, standalone & fused)

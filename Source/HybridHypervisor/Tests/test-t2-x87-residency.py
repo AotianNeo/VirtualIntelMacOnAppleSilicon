@@ -15,9 +15,9 @@ Correctness torture tests (64-bit, WOW64 32-bit, AND Legacy32):
       Ring-0 #PF handler runs FXSAVE and verifies exact ST(0)..ST(2), TOP, FTW, FSW, MXCSR
       (plus R8..R15 / XMM8..15 sentinels in WOW64), maps the page, and resumes to exact result.
   - 8-slot x87 loop (exercises borrowed guest XMM save/restore on mid-loop #PF & normal exit).
-  - FCW unmasked exception (#MF on CR0.NE=1) & non-RNE rounding modes (RM 0x077F / RP 0x0B7F):
-      Loop first warms & promotes under FCW=0x037F, then re-enters under unmasked/non-RNE FCW
-      and verifies Preheader safely bails to Tier-1, delivering exact #MF and exact rounded bits.
+  - FCW unmasked exception (#MF on CR0.NE=1) & non-RNE rounding modes (RM 0x067F / RP 0x0A7F):
+      Check FCW changes on the same promoted loop, including PC=53 to PC=64.
+      Verify that the preheader exits to Tier-1 for unmasked exceptions and extended precision.
   - MXCSR preservation: verifies MXCSR=0x1F80 and MXCSR=0x1F81 remain bit-exact after
       100,000 iterations of an inexact x87-resident Tier-2 loop.
 
@@ -591,6 +591,7 @@ user64_main:
     /* --- 64-bit Torture 1: Mid-loop #PF inside x87-resident Tier-2 loop --- */
     /* Seed MXCSR=0x1F81 (IE=1, PE=0) and sentinel below stack! */
     fninit
+    fldcw 0x002301D0           /* PC=53: exercise the resident path */
     ldmxcsr 0x0023004C         /* 0x1F81 */
     fldl 0x00230050            /* sentinel 123.5 -> ST(1) during dot */
     /* Point rsi to g_a[0..1023], rdi to 0x0008F000 (512 doubles copied from g_b[0..511], then 0x90000 unmapped!) */
@@ -604,6 +605,7 @@ user64_main:
 
     /* --- 64-bit Torture 1B: 8-slot x87 loop with borrowed XMM15 + mid-loop #PF --- */
     fninit
+    fldcw 0x002301D0           /* PC=53: exercise the resident path */
     ldmxcsr 0x00230048
     movdqa 0x00230080, %xmm15  /* sentinel XMM15 = {0xDEADBEEF11223344, 0xCAFEBABE55667788} */
     movdqa 0x00230090, %xmm14  /* sentinel XMM14 */
@@ -619,36 +621,54 @@ user64_main:
 
     /* --- 64-bit Torture 2A: FCW unmasked #ZM -> Preheader bail -> #MF delivery --- */
     fninit
-    /* First warm k64_div_loop with masked FCW=0x037F so it promotes to Tier-2! */
-    fldcw 0x00230040
+    /* First warm k64_div_loop with masked FCW=0x027F so it promotes to Tier-2! */
+    fldcw 0x002301D0
     movq $0x002300A0, %rsi     /* non-zero divisors (16 doubles = 2.0) */
     movl $16, %ecx
     call k64_div_loop
     fstp %st(0)
-    /* Now unmask #ZM (FCW=0x037B) and divide by 0.0 inside the SAME Tier-2-promoted loop! */
-    fldcw 0x00230042           /* 0x037B: ZM unmasked! */
+    /* Now unmask #ZM (FCW=0x027B) and divide by 0.0 inside the SAME Tier-2-promoted loop! */
+    fldcw 0x00230042           /* 0x027B: ZM unmasked! */
     movq $0x00230120, %rsi     /* zeros (16 doubles = 0.0) */
     movl $16, %ecx
     call k64_div_loop
     fstp %st(0)
     fldcw 0x00230040
 
-    /* --- 64-bit Torture 2B: Non-RNE rounding modes (RM 0x077F and RP 0x0B7F) --- */
-    /* First warm k64_round_loop under RNE (0x037F) so it promotes to Tier-2! */
+    /* --- 64-bit Torture 2B: Non-RNE rounding modes (RM 0x067F and RP 0x0A7F) --- */
+    /* First warm k64_round_loop under RNE (0x027F) so it promotes to Tier-2! */
     fninit
-    fldcw 0x00230040           /* 0x037F RNE */
+    fldcw 0x002301D0           /* 0x027F RNE */
     movq $0x002301A0, %rsi     /* 1.0, 1e-16 */
     movl $1000, %ecx
     call k64_round_loop
     fstpl 0x00030290           /* RNE: 1.0 + 1000 * 1e-16 = 1.0 */
 
-    fldcw 0x00230044           /* 0x0B7F RP (+inf) */
+    /* Change only PC, then reuse the same translated backedge. */
+    fldcw 0x00230040           /* 0x037F RNE */
+    movq $0x002301A0, %rsi     /* 1.0, 1e-16 */
+    movl $1000, %ecx
+    call k64_round_loop
+    fstpl 0x000302D0           /* PC=64: keep the extra bits until the binary64 store */
+
+    /* Preserve every bit across a plain 80-bit load/store even in PC=53.
+       Then change precision in a straight-line span with a live ST(0). */
+    fldcw 0x002301D0
+    fldt 0x002301E0
+    fstpt 0x000302E0
+    fldl 0x002301A0
+    fldcw 0x00230040
+    faddl 0x002301A8
+    fsubl 0x002301A0
+    fstpl 0x000302D8
+
+    fldcw 0x00230044           /* 0x0A7F RP (+inf) */
     movq $0x002301A0, %rsi     /* 1.0, +1e-16 */
     movl $1000, %ecx
     call k64_round_loop
     fstpl 0x00030298           /* RP: 1.0 + 1000 * 2^-52 */
 
-    fldcw 0x00230046           /* 0x077F RM (-inf) */
+    fldcw 0x00230046           /* 0x067F RM (-inf) */
     movq $0x002301B0, %rsi     /* -1.0, -1e-16 */
     movl $1000, %ecx
     call k64_round_loop
@@ -657,6 +677,7 @@ user64_main:
 
     /* --- 64-bit Torture 3: MXCSR preservation after 100,000 iterations --- */
     fninit
+    fldcw 0x002301D0           /* PC=53: exercise the resident path */
     ldmxcsr 0x00230048         /* 0x1F80 (all sticky flags clear) */
     movl $100000, %ecx
     call k64_mxcsr_100k
@@ -987,6 +1008,7 @@ compat32_main:
 
     /* --- WOW64 Torture 1: Mid-loop #PF on 0x92000 (with R8..R15 + XMM8..15 sentinels!) --- */
     fninit
+    fldcw 0x002301D0           /* PC=53: exercise the resident path */
     ldmxcsr 0x0023004C         /* 0x1F81 */
     fldl 0x00230050
     movl $0x00200000, %esi
@@ -1016,6 +1038,7 @@ compat32_main:
 
     /* --- WOW64 Torture 1B: 8-slot x87 + #PF on 0x93000 --- */
     fninit
+    fldcw 0x002301D0           /* PC=53: exercise the resident path */
     ldmxcsr 0x00230048
     movl $0x00092000, %esi     /* 0x92000 has g_b[512..1023], 0x93000 is UNMAPPED -> Case D #PF! */
     movl $1024, %ecx
@@ -1024,7 +1047,7 @@ compat32_main:
 
     /* --- WOW64 Torture 2A: FCW unmasked #ZM -> #MF --- */
     fninit
-    fldcw 0x00230040
+    fldcw 0x002301D0
     movl $0x002300A0, %esi
     movl $16, %ecx
     call k32_div_loop
@@ -1038,11 +1061,29 @@ compat32_main:
 
     /* --- WOW64 Torture 2B: Non-RNE rounding modes --- */
     fninit
-    fldcw 0x00230040
+    fldcw 0x002301D0
     movl $0x002301A0, %esi
     movl $1000, %ecx
     call k32_round_loop
     fstpl 0x00030390
+
+    /* Change only PC, then reuse the same translated backedge. */
+    fldcw 0x00230040
+    movl $0x002301A0, %esi
+    movl $1000, %ecx
+    call k32_round_loop
+    fstpl 0x000303D0
+
+    /* Preserve every bit across a plain 80-bit load/store even in PC=53.
+       Then change precision in a straight-line span with a live ST(0). */
+    fldcw 0x002301D0
+    fldt 0x002301E0
+    fstpt 0x000303E0
+    fldl 0x002301A0
+    fldcw 0x00230040
+    faddl 0x002301A8
+    fsubl 0x002301A0
+    fstpl 0x000303D8
 
     fldcw 0x00230044
     movl $0x002301A0, %esi
@@ -1059,6 +1100,7 @@ compat32_main:
 
     /* --- WOW64 Torture 3: MXCSR preservation 100k --- */
     fninit
+    fldcw 0x002301D0           /* PC=53: exercise the resident path */
     ldmxcsr 0x00230048
     movl $100000, %ecx
     call k32_mxcsr_100k
@@ -1472,6 +1514,7 @@ leg32_user:
 
     /* Torture 1: Mid-loop #PF on 0x90000 */
     fninit
+    fldcw 0x002301D0           /* PC=53: exercise the resident path */
     ldmxcsr 0x0023004C         /* 0x1F81 */
     fldl 0x00230050
     movl $0x00200000, %esi
@@ -1484,6 +1527,7 @@ leg32_user:
 
     /* Torture 1B: 8-slot x87 + #PF on 0x91000 (borrows XMM7 in Legacy32!) */
     fninit
+    fldcw 0x002301D0           /* PC=53: exercise the resident path */
     ldmxcsr 0x00230048
     movdqa 0x00230080, %xmm7
     movdqa 0x00230090, %xmm6
@@ -1496,7 +1540,7 @@ leg32_user:
 
     /* Torture 2A: FCW unmasked #ZM -> #MF */
     fninit
-    fldcw 0x00230040
+    fldcw 0x002301D0
     movl $0x002300A0, %esi
     movl $16, %ecx
     call kl_div_loop
@@ -1510,11 +1554,29 @@ leg32_user:
 
     /* Torture 2B: Non-RNE rounding */
     fninit
-    fldcw 0x00230040
+    fldcw 0x002301D0
     movl $0x002301A0, %esi
     movl $1000, %ecx
     call kl_round_loop
     fstpl 0x00030290
+
+    /* Change only PC, then reuse the same translated backedge. */
+    fldcw 0x00230040
+    movl $0x002301A0, %esi
+    movl $1000, %ecx
+    call kl_round_loop
+    fstpl 0x000302D0
+
+    /* Preserve every bit across a plain 80-bit load/store even in PC=53.
+       Then change precision in a straight-line span with a live ST(0). */
+    fldcw 0x002301D0
+    fldt 0x002301E0
+    fstpt 0x000302E0
+    fldl 0x002301A0
+    fldcw 0x00230040
+    faddl 0x002301A8
+    fsubl 0x002301A0
+    fstpl 0x000302D8
 
     fldcw 0x00230044
     movl $0x002301A0, %esi
@@ -1531,6 +1593,7 @@ leg32_user:
 
     /* Torture 3: MXCSR preservation 100k */
     fninit
+    fldcw 0x002301D0           /* PC=53: exercise the resident path */
     ldmxcsr 0x00230048
     movl $100000, %ecx
     call kl_mxcsr_100k
@@ -1851,7 +1914,7 @@ static int run_64_and_wow64(const char *bin_path, uint32_t reps) {
     wd(ram, 0x00230030u, -1.1429805025399011);  // a1
     wd(ram, 0x00230038u, 0.4128015980961888);   // a2
     w16(ram, 0x00230040u, 0x037Fu);             // FCW masked RNE
-    w16(ram, 0x00230042u, 0x037Bu);             // FCW unmasked #ZM
+    w16(ram, 0x00230042u, 0x027Bu);             // FCW unmasked #ZM
     w16(ram, 0x00230044u, 0x0A7Fu);             // FCW round +inf (53-bit double precision)
     w16(ram, 0x00230046u, 0x067Fu);             // FCW round -inf (53-bit double precision)
     w32(ram, 0x00230048u, 0x00001F80u);         // MXCSR clean
@@ -1875,6 +1938,8 @@ static int run_64_and_wow64(const char *bin_path, uint32_t reps) {
     wd(ram, 0x002301B8u, -1e-16);
     wd(ram, 0x002301C0u, 0.125);                // fcomi thresh
     wd(ram, 0x002301C8u, -1e9);                 // fcomi -1e9
+    w64(ram, 0x002301E0u, 0x8000000000000008ULL); // 2^60 + 1
+    w16(ram, 0x002301E8u, 0x403Bu);
     w16(ram, 0x002301D0u, 0x027Fu);             // FCW masked RNE PC=53 (Win32 CRT / IEEE-754 f64)
 
     /* GDT at 0x10000 */
@@ -1992,6 +2057,10 @@ static int run_64_and_wow64(const char *bin_path, uint32_t reps) {
         memcpy(&x, ram + 0x00201000u + (uint32_t)i * 8u, 8); // 0x91000 held g_a[512..1023]
         ref_slot8_64 += x + 7.0;
     }
+    // At 1.0, a PC=64 significand has a step of 2^-63. 1e-16 rounds
+    // to 922 such steps. Storing after 1000 additions rounds 922000/2048
+    // to 450 binary64 steps. PC=53 instead rounds each addition away.
+    const uint64_t ref_pc64 = d2u(1.0) + 450;
     double ref_rp = 1.0 + 1000.0 * ldexp(1.0, -52);
     double ref_rm = -1.0 - 1000.0 * ldexp(1.0, -52);
 
@@ -2042,6 +2111,20 @@ static int run_64_and_wow64(const char *bin_path, uint32_t reps) {
         if (r64(ram, res_base + 0x60u) != d2u(ref_slot8_64)) {
             fprintf(stderr, "FAIL %s 8-slot #PF result: got=%016llx want=%016llx\n",
                     mname, (unsigned long long)r64(ram, res_base + 0x60u), (unsigned long long)d2u(ref_slot8_64));
+            err++;
+        }
+        if (r64(ram, res_base + 0xE0u) != 0x8000000000000008ULL || r16(ram, res_base + 0xE8u) != 0x403Bu) {
+            fprintf(stderr, "FAIL %s FLDT/FSTPT lost low bits\n", mname);
+            err++;
+        }
+        if (r64(ram, res_base + 0xD8u) != d2u(ldexp(922.0, -63))) {
+            fprintf(stderr, "FAIL %s changed FCW in straight-line arithmetic, got=%016llx\n",
+                    mname, (unsigned long long)r64(ram, res_base + 0xD8u));
+            err++;
+        }
+        if (r64(ram, res_base + 0xD0u) != ref_pc64) {
+            fprintf(stderr, "FAIL %s RNE PC=64: got=%016llx want=%016llx\n", mname,
+                    (unsigned long long)r64(ram, res_base + 0xD0u), (unsigned long long)ref_pc64);
             err++;
         }
         // Rounding checks
@@ -2128,7 +2211,7 @@ static int run_legacy32(const char *bin_path, uint32_t reps) {
     wd(ram, 0x00230030u, -1.1429805025399011);
     wd(ram, 0x00230038u, 0.4128015980961888);
     w16(ram, 0x00230040u, 0x037Fu);
-    w16(ram, 0x00230042u, 0x037Bu);
+    w16(ram, 0x00230042u, 0x027Bu);
     w16(ram, 0x00230044u, 0x0A7Fu);
     w16(ram, 0x00230046u, 0x067Fu);
     w32(ram, 0x00230048u, 0x00001F80u);
@@ -2152,6 +2235,8 @@ static int run_legacy32(const char *bin_path, uint32_t reps) {
     wd(ram, 0x002301B8u, -1e-16);
     wd(ram, 0x002301C0u, 0.125);
     wd(ram, 0x002301C8u, -1e9);
+    w64(ram, 0x002301E0u, 0x8000000000000008ULL); // 2^60 + 1
+    w16(ram, 0x002301E8u, 0x403Bu);
     w16(ram, 0x002301D0u, 0x027Fu);
 
     /* Legacy 32-bit GDT at 0x10000 */
@@ -2246,6 +2331,10 @@ static int run_legacy32(const char *bin_path, uint32_t reps) {
     for (int i = 0; i < 512; i++) {
         double x; memcpy(&x, ram + 0x00201000u + (uint32_t)i * 8u, 8); ref_slot8 += x + 7.0;
     }
+    // At 1.0, a PC=64 significand has a step of 2^-63. 1e-16 rounds
+    // to 922 such steps. Storing after 1000 additions rounds 922000/2048
+    // to 450 binary64 steps. PC=53 instead rounds each addition away.
+    const uint64_t ref_pc64 = d2u(1.0) + 450;
     double ref_rp = 1.0 + 1000.0 * ldexp(1.0, -52);
     double ref_rm = -1.0 - 1000.0 * ldexp(1.0, -52);
 
@@ -2275,6 +2364,20 @@ static int run_legacy32(const char *bin_path, uint32_t reps) {
         r64(ram, 0x00030280u) != 0x0123456789ABCDEFULL || r64(ram, 0x00030288u) != 0xFEDCBA9876543210ULL) {
         fprintf(stderr, "FAIL LEG32 8-slot #PF / XMM7/6 sentinel: res=%016llx(want %016llx)\n",
                 (unsigned long long)r64(ram, 0x00030260u), (unsigned long long)d2u(ref_slot8));
+        err++;
+    }
+    if (r64(ram, 0x00030200u + 0xE0u) != 0x8000000000000008ULL || r16(ram, 0x00030200u + 0xE8u) != 0x403Bu) {
+        fprintf(stderr, "FAIL %s FLDT/FSTPT lost low bits\n", "LEG32");
+        err++;
+    }
+    if (r64(ram, 0x00030200u + 0xD8u) != d2u(ldexp(922.0, -63))) {
+        fprintf(stderr, "FAIL %s changed FCW in straight-line arithmetic, got=%016llx\n",
+                "LEG32", (unsigned long long)r64(ram, 0x00030200u + 0xD8u));
+        err++;
+    }
+    if (r64(ram, 0x000302D0u) != ref_pc64) {
+        fprintf(stderr, "FAIL LEG32 RNE PC=64: got=%016llx want=%016llx\n",
+                (unsigned long long)r64(ram, 0x000302D0u), (unsigned long long)ref_pc64);
         err++;
     }
     if (r64(ram, 0x00030290u) != d2u(1.0) || r64(ram, 0x00030298u) != d2u(ref_rp) || r64(ram, 0x000302A0u) != d2u(ref_rm)) {
@@ -2380,6 +2483,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=250, help="Outer reps per 4096-elem benchmark (default 250 = 1.024M iters)")
     ap.add_argument("--allow-torture-fail", action="store_true", help="Print BEFORE baseline even if baseline torture fails")
+    ap.add_argument("--check-tier1", action="store_true", help="Also verify the rounding/trap probes without Tier-2")
     ap.add_argument("--skip-ablation", action="store_true", help="Skip LC_HVDBT_T2_NO_X87_RES=1 ablation run")
     args = ap.parse_args()
 
@@ -2431,11 +2535,26 @@ def main() -> int:
             "--entitlements", str(HV_ROOT / "Engine.entitlements"), str(run_exe),
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+        # run_harness deliberately strips inherited LC_HVDBT options.
+        if args.check_tier1:
+            t1 = {"LC_HVDBT_NO_T2": "1", "LC_HVDBT_T2_STATS": "1", "LC_HVDBT_NO_AOT": "1"}
+            for mode, image in (("64", g64_bin), ("leg32", g32_bin)):
+                trial = run_harness(run_exe, mode, image, args.reps, t1)
+                if not re.search(r"\[hvdbt-t2-summary\].*\bpromoted=0\b", trial.stderr):
+                    raise RuntimeError(f"Expected Tier-1 only for {mode}")
+                print(f"PASS [Tier-1 {mode}] rounding and trap checks, 0 promotions")
+
         # 3. Run HVDBT T2-EAGER (default = x87 residency enabled)
         env_t2 = {"LC_HVDBT_T2_EAGER": "1", "LC_HVDBT_T2_STATS": "1", "LC_HVDBT_NO_AOT": "1"}
         r64 = run_harness(run_exe, "64", g64_bin, args.reps, env_t2, check_ok=not args.allow_torture_fail)
         r32 = run_harness(run_exe, "leg32", g32_bin, args.reps, env_t2, check_ok=not args.allow_torture_fail)
 
+        def check_residency(trials, enabled):
+            for trial in trials:
+                stat = re.search(r"\[hvdbt-t2-summary\].*\bx87_res=(\d+)\b", trial.stderr)
+                if not stat or (int(stat.group(1)) > 0) != enabled:
+                    raise RuntimeError(f"Expected x87 residency enabled={enabled}: {trial.stderr[-600:]}")
+        check_residency((r64, r32), True)
         b_m64 = parse_benches(r64.stdout, "M64")
         b_wow = parse_benches(r64.stdout, "WOW64")
         b_leg = parse_benches(r32.stdout, "LEG32")
@@ -2443,12 +2562,17 @@ def main() -> int:
         # 4. Run Ablation (LC_HVDBT_T2_NO_X87_RES=1) if requested
         b_m64_ab = b_wow_ab = b_leg_ab = {}
         if not args.skip_ablation:
-            env_ab = {"LC_HVDBT_T2_EAGER": "1", "LC_HVDBT_T2_NO_X87_RES": "1", "LC_HVDBT_NO_AOT": "1"}
+            env_ab = {"LC_HVDBT_T2_STATS": "1", "LC_HVDBT_T2_EAGER": "1", "LC_HVDBT_T2_NO_X87_RES": "1", "LC_HVDBT_NO_AOT": "1"}
             r64_ab = run_harness(run_exe, "64", g64_bin, args.reps, env_ab, check_ok=not args.allow_torture_fail)
             r32_ab = run_harness(run_exe, "leg32", g32_bin, args.reps, env_ab, check_ok=not args.allow_torture_fail)
+            check_residency((r64_ab, r32_ab), False)
             b_m64_ab = parse_benches(r64_ab.stdout, "M64")
             b_wow_ab = parse_benches(r64_ab.stdout, "WOW64")
             b_leg_ab = parse_benches(r32_ab.stdout, "LEG32")
+
+            if r64_ab.returncode or r32_ab.returncode:
+                print(f"FAIL: no residency torture rc64={r64_ab.returncode} rc32={r32_ab.returncode}")
+                return 1
 
         # 5. Bit-for-bit verification against Rosetta 2 oracle across ALL 3 modes!
         kernels = ["x87_dot_f64", "x87_poly_horner", "x87_biquad_dsp", "x87_fcomi_branch"]

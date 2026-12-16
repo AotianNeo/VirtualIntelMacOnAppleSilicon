@@ -1,6 +1,7 @@
-// x87 in the monitor: 80-bit arithmetic on integers, included by monitor.c. Every exception here is masked: an
-// operation with one unmasked, or one pending, goes to TCG before it starts (see x87_op), since only TCG raises #MF. So
-// each response below is the SDM's masked one, and all state is in EngineCtx.
+// x87 in the monitor: 80-bit arithmetic on integers. With CR0.NE set,
+// waiting x87 ops deliver pending #MF here. Explicit hybrid FWAIT stays
+// with TCG, which checks it correctly. Replaying other instructions
+// in TCG can lose the trap for register forms such as FLD ST(i).
 #include "x87_helper_profile.h"
 typedef unsigned __int128 u128;
 typedef int32_t i32;
@@ -1389,7 +1390,7 @@ static void x87_op(void) {
             return;
         }
         if (c->fsw & FE_ES) {
-            if (!c->hybrid && (c->cr0 & 0x20)) { // CR0.NE (standalone: deliver #MF; hybrid: hand pending ES to TCG)
+            if (!c->hybrid && (c->cr0 & 0x20)) { // explicit FWAIT is supported by TCG
                 deliver(16, 0, false, rip, false);
                 return;
             }
@@ -1410,7 +1411,7 @@ static void x87_op(void) {
     if (!control) {
         if (c->fsw & FE_ES) {
             // QEMU TCG does not check ES in every waiting opcode (e.g., register FLD).
-            if (!c->hybrid && (c->cr0 & 0x20)) { // CR0.NE (standalone: deliver #MF; hybrid: hand pending ES to TCG)
+            if (c->cr0 & 0x20) {
                 deliver(16, 0, false, rip, false);
                 return;
             }
