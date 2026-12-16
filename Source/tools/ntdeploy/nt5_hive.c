@@ -1497,8 +1497,8 @@ static bool is_boot_cdd_service(const char *svc)
     static const char *const kAllow[] = {
         "acpi", "pci", "isapnp", "intelide", "pciide", "atapi",
         "disk", "cdrom", "i8042prt", "volsnap", "fdc", "flpydisk",
-        "sfloppy", "usbehci", "usbohci", "usbuhci", "usbhub",
-        "usbccgp", "hidusb", "kbdhid", "mouhid", "usbstor",
+        "sfloppy", "uhcd", "openhci", "usbehci", "usbohci", "usbuhci",
+        "usbhub", "usbhub20", "usbccgp", "hidusb", "kbdhid", "mouhid", "usbstor",
         NULL
     };
     for (size_t i = 0; kAllow[i]; i++) {
@@ -1520,7 +1520,19 @@ static void add_cdd_entry(RegKey *cdd, const char *hwid, const char *service, co
     if (class_guid && *class_guid) rk_set_ascii_str(k, "ClassGUID", 1, class_guid);
 }
 
-static void populate_stage2_system_overrides(RegKey *sys, const Layout *disk,
+static void ensure_pnp_driver_service(RegKey *svcs, const char *name, const char *image_path,
+                                      uint32_t start_type, uint32_t err_ctrl, const char *group)
+{
+    RegKey *sk = rk_open_path(svcs, name, true);
+    if (!sk) return;
+    rk_set_dword(sk, "Type", 1);
+    rk_set_dword(sk, "Start", start_type);
+    rk_set_dword(sk, "ErrorControl", err_ctrl);
+    if (group && *group) rk_set_ascii_str(sk, "Group", 1, group);
+    if (image_path && *image_path) rk_set_ascii_str(sk, "ImagePath", 2, image_path);
+}
+
+static void populate_stage2_system_overrides(RegKey *sys, const Layout *disk, const NT5Image *img,
                                              const char *txtsetup_text, const NT5Config *cfg)
 {
     // 1. SYSTEM\Select
@@ -1559,8 +1571,16 @@ static void populate_stage2_system_overrides(RegKey *sys, const Layout *disk,
 
     // 4. ControlSet001\Control\{ProductOptions, ComputerName, Nls, Session Manager, Windows}
     RegKey *prod = rk_open_path(sys, "ControlSet001\\Control\\ProductOptions", true);
-    rk_set_ascii_str(prod, "ProductType", 1, cfg->product_type[0] ? cfg->product_type : "WinNt");
-    rk_set_ascii_multisz(prod, "ProductSuite", NULL, 0);
+    rk_set_ascii_str(prod, "ProductType", 1, cfg->product_type[0] ? cfg->product_type : "WinNT");
+    if (cfg->product_suite_count > 0) {
+        const char *suites[4];
+        for (size_t i = 0; i < cfg->product_suite_count && i < 4; i++) {
+            suites[i] = cfg->product_suites[i];
+        }
+        rk_set_ascii_multisz(prod, "ProductSuite", suites, cfg->product_suite_count);
+    } else {
+        rk_set_ascii_multisz(prod, "ProductSuite", NULL, 0);
+    }
 
     RegKey *comp = rk_open_path(sys, "ControlSet001\\Control\\ComputerName\\ComputerName", true);
     rk_set_ascii_str(comp, "ComputerName", 1, "MACHINENAME");
@@ -1605,12 +1625,31 @@ static void populate_stage2_system_overrides(RegKey *sys, const Layout *disk,
     // 5. Boot-critical Services (HIVESYS.INF ships ACPI/PCI/IntelIde/PCIIde/atapi disabled with Start=4)
     RegKey *svcs = rk_open_path(sys, "ControlSet001\\Services", true);
 
-    // i8042prt is not declared in HIVESYS.INF; usetup creates it explicitly.
-    RegKey *i8042 = rk_open_path(svcs, "i8042prt", true);
-    rk_set_dword(i8042, "Type", 1);
-    rk_set_dword(i8042, "Start", 1);
-    rk_set_dword(i8042, "ErrorControl", 0);
-    rk_set_ascii_str(i8042, "Group", 1, "Pointer Port");
+    // i8042prt and USB/HID services are not declared in HIVESYS.INF; usetup creates them
+    // explicitly so both PS/2 and USB HID mouse/tablet/keyboard work immediately in Stage 2!
+    ensure_pnp_driver_service(svcs, "i8042prt", "System32\\Drivers\\i8042prt.sys", 1, 0, "Pointer Port");
+    if (img->major == 5 && img->minor == 0) {
+        // Windows 2000 USB stack: uhcd.sys (UHCI) + usbehci.sys (SP4 EHCI) + usbhub/usbhub20
+        ensure_pnp_driver_service(svcs, "uhcd",     "System32\\Drivers\\uhcd.sys",     3, 1, "Base");
+        ensure_pnp_driver_service(svcs, "usbehci",  "System32\\Drivers\\usbehci.sys",  3, 1, "Base");
+        ensure_pnp_driver_service(svcs, "usbhub",   "System32\\Drivers\\usbhub.sys",   3, 1, "Base");
+        ensure_pnp_driver_service(svcs, "usbhub20", "System32\\Drivers\\usbhub20.sys", 3, 1, "Base");
+    } else {
+        // Windows XP / Server 2003 USB stack: usbuhci.sys + usbehci.sys + usbhub.sys + usbccgp.sys
+        ensure_pnp_driver_service(svcs, "usbuhci",  "System32\\Drivers\\usbuhci.sys",  3, 1, "Base");
+        ensure_pnp_driver_service(svcs, "usbehci",  "System32\\Drivers\\usbehci.sys",  3, 1, "Base");
+        ensure_pnp_driver_service(svcs, "usbhub",   "System32\\Drivers\\usbhub.sys",   3, 1, "Base");
+        ensure_pnp_driver_service(svcs, "usbccgp",  "System32\\Drivers\\usbccgp.sys",  3, 1, "Base");
+    }
+    ensure_pnp_driver_service(svcs, "HidUsb", "System32\\Drivers\\hidusb.sys", 3, 0, "extended base");
+    ensure_pnp_driver_service(svcs, "kbdhid", "System32\\Drivers\\kbdhid.sys", 3, 0, "Keyboard Port");
+    ensure_pnp_driver_service(svcs, "mouhid", "System32\\Drivers\\mouhid.sys", 3, 0, "Pointer Port");
+    {
+        RegKey *mp = rk_open_path(svcs, "mouhid\\Parameters", true);
+        rk_set_dword(mp, "UseOnlyMice", 0);
+        rk_set_dword(mp, "TreatAbsoluteAsRelative", 0);
+        rk_set_dword(mp, "TreatAbsolutePointerAsAbsolute", 0);
+    }
 
     static const char *const kStart0[] = {
         "ACPI", "PCI", "isapnp", "IntelIde", "PCIIde", "atapi",
@@ -1722,9 +1761,25 @@ static void populate_stage2_system_overrides(RegKey *sys, const Layout *disk,
         {"*PNP0F13",              "i8042prt", "{4D36E96F-E325-11CE-BFC1-08002BE10318}"},
         {"PS2_KEYBOARD",          "i8042prt", "{4D36E96B-E325-11CE-BFC1-08002BE10318}"},
         {"PS2_MOUSE",             "i8042prt", "{4D36E96F-E325-11CE-BFC1-08002BE10318}"},
+        {"PCI#CC_0C0320",         "usbehci",  "{36FC9E60-C465-11CF-8056-444553540000}"},
+        {"USB#ROOT_HUB",          "usbhub",   "{36FC9E60-C465-11CF-8056-444553540000}"},
+        {"USB#CLASS_09",          "usbhub",   "{36FC9E60-C465-11CF-8056-444553540000}"},
+        {"USB#CLASS_09&SUBCLASS_01", "usbhub", "{36FC9E60-C465-11CF-8056-444553540000}"},
+        {"USB#Class_03",          "HidUsb",   "{745A17A0-74D3-11D0-B6FE-00A0C90F57DA}"},
+        {"USB#Class_03&SubClass_01", "HidUsb", "{745A17A0-74D3-11D0-B6FE-00A0C90F57DA}"},
+        {"USB#Class_03&SubClass_01&Prot_02", "HidUsb", "{745A17A0-74D3-11D0-B6FE-00A0C90F57DA}"},
+        {"HID_DEVICE_SYSTEM_MOUSE", "mouhid", "{4D36E96F-E325-11CE-BFC1-08002BE10318}"},
+        {"HID_DEVICE_SYSTEM_KEYBOARD", "kbdhid", "{4D36E96B-E325-11CE-BFC1-08002BE10318}"},
     };
     for (size_t i = 0; i < sizeof(kCoreCDD) / sizeof(*kCoreCDD); i++) {
         add_cdd_entry(cdd, kCoreCDD[i].id, kCoreCDD[i].svc, kCoreCDD[i].guid);
+    }
+    if (img->major == 5 && img->minor == 0) {
+        add_cdd_entry(cdd, "PCI#CC_0C0300", "uhcd", "{36FC9E60-C465-11CF-8056-444553540000}");
+        add_cdd_entry(cdd, "USB#ROOT_HUB20", "usbhub20", "{36FC9E60-C465-11CF-8056-444553540000}");
+    } else {
+        add_cdd_entry(cdd, "PCI#CC_0C0300", "usbuhci", "{36FC9E60-C465-11CF-8056-444553540000}");
+        add_cdd_entry(cdd, "USB#ROOT_HUB20", "usbhub", "{36FC9E60-C465-11CF-8056-444553540000}");
     }
 
     // 8. Minimal root-enumerated devices matching Stage 1 handoff (ACPI_HAL, ftdisk, dmio).
@@ -1892,7 +1947,7 @@ void nt5_build_hives(const Layout *disk, const char *mountpoint, const NT5Image 
     report_detail("Migrating SETUPREG.HIV arbiters, HAL, PCI, and hardware profiles");
     migrate_setupreg_keys(hs.system, setupreg_path, txtsetup_text);
     report_detail("Configuring NT5 boot drivers, PnP database, and Stage 2 setup handoff");
-    populate_stage2_system_overrides(hs.system, disk, txtsetup_text, cfg);
+    populate_stage2_system_overrides(hs.system, disk, img, txtsetup_text, cfg);
 
     // Also ensure SOFTWARE\Microsoft\Windows\CurrentVersion\Setup has DriverCachePath
     RegKey *sw_setup = rk_open_path(hs.software, "Microsoft\\Windows\\CurrentVersion\\Setup", true);

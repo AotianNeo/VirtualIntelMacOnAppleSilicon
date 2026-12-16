@@ -1229,7 +1229,35 @@ static void s1_add(Stage1List *l, const char *src_dir, const char *src_name, con
     strlcpy(f->dst_rel, dst_rel, sizeof(f->dst_rel));
 }
 
-static void parse_nt5_config(const char *txt, NT5Config *cfg, char *load_id, size_t load_cap,
+static void cfg_add_suite(NT5Config *cfg, const char *suite)
+{
+    for (size_t i = 0; i < cfg->product_suite_count; i++) {
+        if (!strcasecmp(cfg->product_suites[i], suite)) return;
+    }
+    if (cfg->product_suite_count < 4) {
+        strlcpy(cfg->product_suites[cfg->product_suite_count++], suite,
+                sizeof(cfg->product_suites[0]));
+    }
+}
+
+static bool has_ci_substr(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        if (!strncasecmp(p, needle, nlen)) return true;
+    }
+    return false;
+}
+
+static bool iso_root_file_exists(const char *mountpoint, const char *name)
+{
+    char resolved[PATH_MAX];
+    return iso_resolve_ci(mountpoint, name, resolved, sizeof(resolved)) && is_regular_file(resolved);
+}
+
+static void parse_nt5_config(const char *txt, const char *mountpoint, NT5Config *cfg,
+                             char *load_id, size_t load_cap,
                              char *primary_lang_id, size_t plang_cap)
 {
     memset(cfg, 0, sizeof(*cfg));
@@ -1243,7 +1271,7 @@ static void parse_nt5_config(const char *txt, NT5Config *cfg, char *load_id, siz
     strlcpy(cfg->intl_file, "l_intl.nls", sizeof(cfg->intl_file));
     strlcpy(cfg->oem_font, "vgaoem.fon", sizeof(cfg->oem_font));
     strlcpy(cfg->default_layout, "00000409", sizeof(cfg->default_layout));
-    strlcpy(cfg->product_type, "WinNt", sizeof(cfg->product_type));
+    strlcpy(cfg->product_type, "WinNT", sizeof(cfg->product_type));
 
     char buf[256];
     char *f[8];
@@ -1277,11 +1305,6 @@ static void parse_nt5_config(const char *txt, NT5Config *cfg, char *load_id, siz
     unsigned long lid = strtoul(cfg->lang_id, NULL, 16);
     snprintf(primary_lang_id, plang_cap, "%04lx", lid & 0x03FFUL);
 
-    if (inf_get_value(txt, "SetupData", "ProductType", buf, sizeof(buf)) && *buf) {
-        int pt = atoi(buf);
-        if (pt != 0) strlcpy(cfg->product_type, "ServerNt", sizeof(cfg->product_type));
-    }
-
     load_id[0] = '\0';
     if (inf_get_value(txt, "SetupData", "LoadIdentifier", buf, sizeof(buf)) && *buf) {
         if (buf[0] == '%' && buf[strlen(buf) - 1] == '%' && strlen(buf) > 2) {
@@ -1290,6 +1313,55 @@ static void parse_nt5_config(const char *txt, NT5Config *cfg, char *load_id, siz
         } else {
             strlcpy(load_id, buf, load_cap);
         }
+    }
+
+    int pt = 0;
+    if (inf_get_value(txt, "SetupData", "ProductType", buf, sizeof(buf)) && *buf) {
+        pt = atoi(buf);
+    }
+    if (pt != 0 && pt != 4) {
+        strlcpy(cfg->product_type, "ServerNT", sizeof(cfg->product_type));
+    }
+
+    // Derive Control\ProductOptions\ProductSuite (VER_SUITE_* flags) so edition-specific
+    // optional components (e.g. clusocm on Win2000/2003 Datacenter & Enterprise, XP Home
+    // Personal, Server 2003 Web Edition) recognize the exact Windows SKU on Boot #1.
+    bool is_datacenter = (pt == 3) ||
+                         iso_root_file_exists(mountpoint, "CDROM_ID.5") ||
+                         iso_root_file_exists(mountpoint, "WIN51ID") ||
+                         iso_root_file_exists(mountpoint, "WIN51AD") ||
+                         has_ci_substr(load_id, "Datacenter");
+    bool is_enterprise = (pt == 2) ||
+                         iso_root_file_exists(mountpoint, "CDROM_IA.5") ||
+                         iso_root_file_exists(mountpoint, "WIN51IA") ||
+                         iso_root_file_exists(mountpoint, "WIN51AA") ||
+                         has_ci_substr(load_id, "Advanced Server") ||
+                         has_ci_substr(load_id, "Enterprise");
+    bool is_personal   = (pt == 4) ||
+                         iso_root_file_exists(mountpoint, "WIN51IC") ||
+                         has_ci_substr(load_id, "Home Edition");
+    bool is_blade      = (pt == 6) ||
+                         iso_root_file_exists(mountpoint, "WIN51IB") ||
+                         has_ci_substr(load_id, "Web Edition");
+    bool is_sbs        = (pt == 7) ||
+                         has_ci_substr(load_id, "Small Business");
+
+    if (is_datacenter) {
+        strlcpy(cfg->product_type, "ServerNT", sizeof(cfg->product_type));
+        cfg_add_suite(cfg, "Enterprise");
+        cfg_add_suite(cfg, "DataCenter");
+    } else if (is_enterprise) {
+        strlcpy(cfg->product_type, "ServerNT", sizeof(cfg->product_type));
+        cfg_add_suite(cfg, "Enterprise");
+    } else if (is_blade) {
+        strlcpy(cfg->product_type, "ServerNT", sizeof(cfg->product_type));
+        cfg_add_suite(cfg, "Blade");
+    } else if (is_sbs) {
+        strlcpy(cfg->product_type, "ServerNT", sizeof(cfg->product_type));
+        cfg_add_suite(cfg, "Small Business");
+    } else if (is_personal) {
+        strlcpy(cfg->product_type, "WinNT", sizeof(cfg->product_type));
+        cfg_add_suite(cfg, "Personal");
     }
 }
 
@@ -1502,7 +1574,9 @@ static void parse_stage1_files(const char *txt, const NT5Image *img, const NT5Co
     // Add [files.*] hardware driver lists required for boot & Stage 2 input/display/storage.
     static const char *const kFileSecs[] = {
         "files.acpi", "files.pci", "files.intelide", "files.pciide",
-        "files.i8042", "files.vga", "files.isapnp", NULL
+        "files.i8042", "files.vga", "files.isapnp",
+        "files.uhcd", "files.openhci", "files.usbuhci", "files.usbehci",
+        "files.usbhub", "files.hidusb", "files.mouhid", "files.kbdhid", NULL
     };
     for (size_t sidx = 0; kFileSecs[sidx]; sidx++) {
         bool active = false;
@@ -1543,8 +1617,9 @@ static void parse_stage1_files(const char *txt, const NT5Image *img, const NT5Co
         "ntfs.sys", "fastfat.sys", "cdfs.sys", "cdrom.sys",
         "fdc.sys", "flpydisk.sys", "sfloppy.sys", "classpnp.sys",
         "scsiport.sys", "storport.sys", "i8042prt.sys", "kbdclass.sys", "mouclass.sys",
-        "vga.sys", "usbehci.sys", "usbohci.sys", "usbuhci.sys", "usbhub.sys",
-        "usbccgp.sys", "hidusb.sys", "kbdhid.sys", "mouhid.sys", "usbstor.sys",
+        "vga.sys", "uhcd.sys", "openhci.sys", "usbehci.sys", "usbohci.sys", "usbuhci.sys",
+        "usbport.sys", "usbd.sys", "usbhub.sys", "usbhub20.sys", "usbccgp.sys",
+        "hidusb.sys", "hidclass.sys", "hidparse.sys", "kbdhid.sys", "mouhid.sys", "usbstor.sys",
         "swenum.sys", "update.sys", "mssmbios.sys", NULL
     };
     for (size_t i = 0; kBootDrivers[i]; i++) {
@@ -2005,7 +2080,7 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
 
     NT5Config cfg;
     char load_id[256] = {0}, primary_lang_id[16] = {0};
-    parse_nt5_config(txt_text, &cfg, load_id, sizeof(load_id), primary_lang_id, sizeof(primary_lang_id));
+    parse_nt5_config(txt_text, mountpoint, &cfg, load_id, sizeof(load_id), primary_lang_id, sizeof(primary_lang_id));
 
     char setupp_path[PATH_MAX], rel_setupp[128];
     snprintf(rel_setupp, sizeof(rel_setupp), "%s/SETUPP.INI", img->arch_dir);

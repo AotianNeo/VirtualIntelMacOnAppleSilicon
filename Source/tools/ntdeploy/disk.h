@@ -63,7 +63,9 @@ typedef struct {
     char intl_file[32];      // e.g. "l_intl.nls"
     char oem_font[32];       // e.g. "vgaoem.fon"
     char default_layout[16]; // e.g. "00000409"
-    char product_type[16];   // "WinNt", "ServerNt", "LanmanNt"
+    char product_type[16];   // "WinNT", "ServerNT", "LanmanNT"
+    char product_suites[4][32]; // e.g. "Enterprise", "DataCenter", "Personal", "Blade"
+    size_t product_suite_count;
     char setup_pid[32];      // SETUPP.INI [Pid] Pid (e.g. "76487270")
 } NT5Config;
 
