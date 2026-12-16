@@ -4,7 +4,7 @@ Run x86 and x86-64 Windows (`XP`, `Vista`, `7`, `8`, `10`, `11`, `Server`) on Ap
 
 ## Performance at a Glance
 
-![ChimeraVM Performance Benchmarks on Apple M5 Pro](docs/benchmarks.svg)
+![ChimeraVM Geekbench 7 Benchmarks vs. Intel Core i9-12900K and Native Apple M5 Pro](docs/benchmarks.svg)
 
 ## Download the Latest Build
 

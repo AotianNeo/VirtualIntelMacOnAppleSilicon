@@ -1,16 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="980" height="1609" viewBox="0 0 980 1609" role="img" aria-label="ChimeraVM Performance Benchmarks">
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="1388" viewBox="0 0 980 1388" role="img" aria-label="ChimeraVM Geekbench 7 Benchmarks vs Intel Core i9-12900K and Native Apple M5 Pro">
   <defs>
     <linearGradient id="gBlue" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#0969da"/>
       <stop offset="100%" stop-color="#218bff"/>
     </linearGradient>
-    <linearGradient id="gGray" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#8c959f"/>
-      <stop offset="100%" stop-color="#afb8c1"/>
+    <linearGradient id="gAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#bf8700"/>
+      <stop offset="100%" stop-color="#e3a008"/>
     </linearGradient>
     <linearGradient id="gSlate" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#57606a"/>
-      <stop offset="100%" stop-color="#6e7781"/>
+      <stop offset="100%" stop-color="#768390"/>
     </linearGradient>
   </defs>
 
@@ -18,290 +18,387 @@
     text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Helvetica, Arial, sans-serif; }
   </style>
 
-  <!-- Solid White Card Background (readable in both GitHub light & dark themes) -->
-  <rect x="0.5" y="0.5" width="979" height="1608" rx="16" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <!-- Solid White Card Background -->
+  <rect x="0.5" y="0.5" width="979" height="1387" rx="16" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
 
-  <!-- Top Brand Accent & Header -->
-  <rect x="32" y="19" width="144" height="22" rx="11" fill="#ddf4ff" stroke="#54aeff" stroke-width="1"/>
-  <text x="104" y="34" text-anchor="middle" fill="#0969da" font-size="10" font-weight="800" letter-spacing="0.5">CHIMERAVM · HVDBT</text>
-  <text x="188" y="36" fill="#1f2328" font-size="20.5" font-weight="800">ChimeraVM Performance Benchmarks</text>
-  <text x="32" y="59" fill="#59636e" font-size="12.2">Apple M5 Pro · 18C · 48 GB · LLVM 23.1.4 · git f2cb0ab4 · 2026-12-15 · Head-to-head vs. Rosetta 2 &amp; Native ARM64</text>
-  <!-- Legend Row -->
+  <!-- Header -->
+  <rect x="32" y="19" width="150" height="22" rx="11" fill="#ddf4ff" stroke="#54aeff" stroke-width="1"/>
+  <text x="107" y="34" text-anchor="middle" fill="#0969da" font-size="10" font-weight="800" letter-spacing="0.5">CHIMERAVM · HVDBT</text>
+  <text x="194" y="36" fill="#1f2328" font-size="20.5" font-weight="800">Geekbench 7 Sub-Tests vs. i9-12900K &amp; Native M5 Pro</text>
+  <text x="32" y="59" fill="#59636e" font-size="12.2">Host: MacBook Pro (Mac17,8 · Apple M5 Pro 18C · 48 GB) · git d12f63cd · 2026-12-16 · x86_64 Dynamic Binary Translation</text>
+
+  <!-- Legend -->
   <g transform="translate(32, 74)">
     <rect x="0" y="0" width="12" height="12" rx="3" fill="url(#gBlue)"/>
-    <text x="17" y="10" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (Apple M5 Pro)</text>
-    <rect x="248" y="0" width="12" height="12" rx="3" fill="url(#gGray)"/>
-    <text x="265" y="10" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2</text>
-    <rect x="416" y="0" width="12" height="12" rx="3" fill="url(#gSlate)"/>
-    <text x="433" y="10" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (Apple M5 Pro)</text>
+    <text x="17" y="10" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM x86_64 (Apple M5 Pro)</text>
+    <rect x="270" y="0" width="12" height="12" rx="3" fill="url(#gAmber)"/>
+    <text x="287" y="10" fill="#1f2328" font-size="11.8" font-weight="600">Intel Core i9-12900K (Native x86_64)</text>
+    <rect x="550" y="0" width="12" height="12" rx="3" fill="url(#gSlate)"/>
+    <text x="567" y="10" fill="#59636e" font-size="11.8" font-weight="500">Native macOS ARM64 (Apple M5 Pro 18C)</text>
   </g>
 
   <!-- KPI Hero Strip -->
   <g transform="translate(32, 102)">
     <rect x="0" y="0" width="217" height="70" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="14" y="21" fill="#59636e" font-size="10.2" font-weight="700">GEEKBENCH 7 MC vs ROSETTA 2</text>
-    <text x="14" y="46" fill="#0969da" font-size="22" font-weight="800">91.9%</text>
-    <text x="14" y="62" fill="#59636e" font-size="10.3">12,521 pts vs 13,618 pts</text>
+    <text x="14" y="21" fill="#59636e" font-size="10.0" font-weight="700">GB7 SINGLE-CORE vs i9-12900K</text>
+    <text x="14" y="46" fill="#0969da" font-size="22" font-weight="800">69.8%</text>
+    <text x="14" y="62" fill="#59636e" font-size="10.3">1,692 vs 2,424 pts (geomean)</text>
+
     <rect x="233" y="0" width="217" height="70" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="247" y="21" fill="#59636e" font-size="10.2" font-weight="700">GEEKBENCH 7 SC vs ROSETTA 2</text>
-    <text x="247" y="46" fill="#1a7f37" font-size="22" font-weight="800">97.0%</text>
-    <text x="247" y="62" fill="#59636e" font-size="10.3">1,487 pts vs 1,533 pts</text>
+    <text x="247" y="21" fill="#59636e" font-size="10.0" font-weight="700">GB7 MULTI-CORE vs i9-12900K</text>
+    <text x="247" y="46" fill="#1a7f37" font-size="22" font-weight="800">69.8%</text>
+    <text x="247" y="62" fill="#59636e" font-size="10.3">12,564 vs 18,009 pts (16T)</text>
+
     <rect x="466" y="0" width="217" height="70" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="480" y="21" fill="#59636e" font-size="10.2" font-weight="700">7-ZIP 16T vs ROSETTA 2</text>
-    <text x="480" y="46" fill="#8250df" font-size="22" font-weight="800">1.04×</text>
-    <text x="480" y="62" fill="#59636e" font-size="10.3">111.0k MIPS vs 106.9k MIPS</text>
+    <text x="480" y="21" fill="#59636e" font-size="10.0" font-weight="700">GB7 SINGLE-CORE vs M5 PRO</text>
+    <text x="480" y="46" fill="#8250df" font-size="22" font-weight="800">45.2%</text>
+    <text x="480" y="62" fill="#59636e" font-size="10.3">1,692 vs 3,746 pts (native)</text>
+
     <rect x="699" y="0" width="217" height="70" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="713" y="21" fill="#59636e" font-size="10.2" font-weight="700">7-ZIP 1T vs ROSETTA 2</text>
-    <text x="713" y="46" fill="#d45500" font-size="22" font-weight="800">1.22×</text>
-    <text x="713" y="62" fill="#59636e" font-size="10.3">7,963 MIPS vs 6,523 MIPS</text>
+    <text x="713" y="21" fill="#59636e" font-size="10.0" font-weight="700">GB7 MULTI-CORE vs M5 PRO</text>
+    <text x="713" y="46" fill="#d45500" font-size="22" font-weight="800">36.2%</text>
+    <text x="713" y="62" fill="#59636e" font-size="10.3">12,564 vs 34,667 pts (native)</text>
   </g>
 
-  <!-- Section 1: Real-World Head-to-Head Comparisons -->
-  <rect x="32" y="188" width="916" height="845" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="50" y="212" fill="#1f2328" font-size="15" font-weight="700">Real-World Windows Workloads vs. macOS Rosetta 2 &amp; Native Apple Silicon</text>
-  <text x="50" y="236" fill="#59636e" font-size="11" font-weight="700">GEEKBENCH 7.1 MULTI-CORE (16T — SCORE, HIGHER IS BETTER)</text>
-  <text x="50" y="262" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64</text>
-  <rect x="286" y="248" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="248" width="300" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="595" y="262" fill="#59636e" font-size="11.8" font-weight="500">32,366 pts</text>
-  <text x="50" y="289" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WIN10 x64 · 16T)</text>
-  <rect x="286" y="275" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="275" width="116" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="411" y="289" fill="#1f2328" font-size="11.8" font-weight="700">12,521 pts</text>
-  <rect x="700" y="275.5" width="230" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="815" y="288" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">92% Rosetta 2 · 38.7% Native</text>
-  <text x="50" y="316" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2</text>
-  <rect x="286" y="302" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="302" width="126" height="20" rx="5" fill="url(#gGray)"/>
-  <text x="421" y="316" fill="#59636e" font-size="11.8" font-weight="500">13,618 pts</text>
-  <line x1="50" y1="331" x2="930" y2="331" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="351" fill="#59636e" font-size="11" font-weight="700">GEEKBENCH 7.1 SINGLE-CORE (SCORE, HIGHER IS BETTER)</text>
-  <text x="50" y="377" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64</text>
-  <rect x="286" y="363" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="363" width="300" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="595" y="377" fill="#59636e" font-size="11.8" font-weight="500">3,439 pts</text>
-  <text x="50" y="404" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WIN10 x64)</text>
-  <rect x="286" y="390" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="390" width="130" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="425" y="404" fill="#1f2328" font-size="11.8" font-weight="700">1,487 pts</text>
-  <rect x="700" y="390.5" width="230" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="815" y="403" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">97% Rosetta 2 · 43.2% Native</text>
-  <text x="50" y="431" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2</text>
-  <rect x="286" y="417" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="417" width="134" height="20" rx="5" fill="url(#gGray)"/>
-  <text x="429" y="431" fill="#59636e" font-size="11.8" font-weight="500">1,533 pts</text>
-  <line x1="50" y1="446" x2="930" y2="446" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="466" fill="#59636e" font-size="11" font-weight="700">7-ZIP 64-BIT MULTI-THREAD (16T, 32MB DICT — MIPS, HIGHER IS BETTER)</text>
-  <text x="50" y="492" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (16T)</text>
-  <rect x="286" y="478" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="478" width="300" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="595" y="492" fill="#59636e" font-size="11.8" font-weight="500">156,281 MIPS</text>
-  <text x="50" y="519" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WIN7 x64 · 16T)</text>
-  <rect x="286" y="505" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="505" width="213" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="508" y="519" fill="#1f2328" font-size="11.8" font-weight="700">110,952 MIPS</text>
-  <rect x="700" y="505.5" width="230" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="815" y="518" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">1.04× vs Rosetta 2 · 71.0% Native</text>
-  <text x="50" y="546" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2 (16T)</text>
-  <rect x="286" y="532" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="532" width="205" height="20" rx="5" fill="url(#gGray)"/>
-  <text x="500" y="546" fill="#59636e" font-size="11.8" font-weight="500">106,860 MIPS</text>
-  <line x1="50" y1="561" x2="930" y2="561" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="581" fill="#59636e" font-size="11" font-weight="700">7-ZIP 64-BIT SINGLE-THREAD (1T, 32MB DICT — MIPS, HIGHER IS BETTER)</text>
-  <text x="50" y="607" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (1T)</text>
-  <rect x="286" y="593" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="593" width="300" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="595" y="607" fill="#59636e" font-size="11.8" font-weight="500">10,644 MIPS</text>
-  <text x="50" y="634" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WIN7 x64 · 1T)</text>
-  <rect x="286" y="620" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="620" width="224" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="519" y="634" fill="#1f2328" font-size="11.8" font-weight="700">7,963 MIPS</text>
-  <rect x="700" y="620.5" width="230" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="815" y="633" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">1.22× vs Rosetta 2 · 74.8% Native</text>
-  <text x="50" y="661" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2 (1T)</text>
-  <rect x="286" y="647" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="647" width="184" height="20" rx="5" fill="url(#gGray)"/>
-  <text x="479" y="661" fill="#59636e" font-size="11.8" font-weight="500">6,523 MIPS</text>
-  <line x1="50" y1="676" x2="930" y2="676" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="696" fill="#59636e" font-size="11" font-weight="700">7-ZIP 32-BIT LEGACY WINDOWS XP (16T, 16MB DICT — MIPS, HIGHER IS BETTER)</text>
-  <text x="50" y="722" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (64-bit · 16T)</text>
-  <rect x="286" y="708" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="708" width="300" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="595" y="722" fill="#59636e" font-size="11.8" font-weight="500">153,124 MIPS</text>
-  <text x="50" y="749" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WINXP x86 · 16T)</text>
-  <rect x="286" y="735" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="735" width="97" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="392" y="749" fill="#1f2328" font-size="11.8" font-weight="700">49,348 MIPS</text>
-  <rect x="700" y="735.5" width="230" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="815" y="748" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">32-bit IA-32 · 46% of x64 R2</text>
-  <text x="50" y="776" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2 (64-bit · 16T)</text>
-  <rect x="286" y="762" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="762" width="210" height="20" rx="5" fill="url(#gGray)"/>
-  <text x="505" y="776" fill="#59636e" font-size="11.8" font-weight="500">107,152 MIPS</text>
-  <line x1="50" y1="791" x2="930" y2="791" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="811" fill="#59636e" font-size="11" font-weight="700">7-ZIP 32-BIT LEGACY WINDOWS XP SINGLE-THREAD (1T, 16MB DICT — MIPS, HIGHER IS BETTER)</text>
-  <text x="50" y="837" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (64-bit · 1T)</text>
-  <rect x="286" y="823" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="823" width="300" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="595" y="837" fill="#59636e" font-size="11.8" font-weight="500">10,542 MIPS</text>
-  <text x="50" y="864" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WINXP x86 · 1T)</text>
-  <rect x="286" y="850" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="850" width="165" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="460" y="864" fill="#1f2328" font-size="11.8" font-weight="700">5,808 MIPS</text>
-  <rect x="700" y="850.5" width="230" height="19" rx="9.5" fill="#eff6ff" stroke="#80ccff" stroke-width="1"/>
-  <text x="815" y="863" text-anchor="middle" fill="#0969da" font-size="10.3" font-weight="700">32-bit IA-32 · 85% of x64 R2</text>
-  <text x="50" y="891" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2 (64-bit · 1T)</text>
-  <rect x="286" y="877" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="877" width="195" height="20" rx="5" fill="url(#gGray)"/>
-  <text x="490" y="891" fill="#59636e" font-size="11.8" font-weight="500">6,837 MIPS</text>
-  <line x1="50" y1="906" x2="930" y2="906" stroke="#d8dee4" stroke-width="1"/>
-  <text x="50" y="926" fill="#59636e" font-size="11" font-weight="700">LEGACY X87 FPU — GAUSS-LEGENDRE PI (2M ITER — SECONDS, LOWER IS BETTER)</text>
-  <text x="50" y="952" fill="#59636e" font-size="11.8" font-weight="500">Native ARM64 (FP64)</text>
-  <rect x="286" y="938" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="938" width="5" height="20" rx="5" fill="url(#gSlate)"/>
-  <text x="300" y="952" fill="#59636e" font-size="11.8" font-weight="500">0.009 s</text>
-  <text x="50" y="979" fill="#1f2328" font-size="11.8" font-weight="700">ChimeraVM (WINXP 32-bit)</text>
-  <rect x="286" y="965" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="965" width="31" height="20" rx="5" fill="url(#gBlue)"/>
-  <text x="326" y="979" fill="#1f2328" font-size="11.8" font-weight="700">0.321 s</text>
-  <rect x="700" y="965.5" width="230" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="815" y="978" text-anchor="middle" fill="#116329" font-size="10.3" font-weight="700">9.81× faster vs Rosetta 2</text>
-  <text x="50" y="1006" fill="#59636e" font-size="11.8" font-weight="500">macOS Rosetta 2 (x86_64 x87)</text>
-  <rect x="286" y="992" width="300" height="20" rx="5" fill="#eaeef2"/>
-  <rect x="286" y="992" width="300" height="20" rx="5" fill="url(#gGray)"/>
-  <text x="595" y="1006" fill="#59636e" font-size="11.8" font-weight="500">3.15 s</text>
-  <!-- Section 2: Layer 1 x86-64 Engine Head-to-Head -->
-  <rect x="32" y="1049" width="916" height="512" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="50" y="1073" fill="#1f2328" font-size="15" font-weight="700">x86-64 Translation Engine Head-to-Head vs. macOS Rosetta 2 &amp; Native Apple Silicon</text>
-  <rect x="50" y="1095" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="64" y="1115" fill="#1f2328" font-size="10.5" font-weight="700">SSE2 · SAXPY (lower is better)</text>
-  <rect x="328" y="1102" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="399" y="1114" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">8.86× vs Rosetta 2</text>
-  <text x="64" y="1139" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
-  <rect x="146" y="1126" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1126" width="16" height="16" rx="4" fill="url(#gSlate)"/>
-  <text x="170" y="1139" fill="#59636e" font-size="11" font-weight="500">0.044 ns/op</text>
-  <text x="64" y="1161" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
-  <rect x="146" y="1148" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1148" width="23" height="16" rx="4" fill="url(#gBlue)"/>
-  <text x="177" y="1161" fill="#1f2328" font-size="11" font-weight="700">0.063 ns/op</text>
-  <text x="64" y="1183" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
-  <rect x="146" y="1170" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1170" width="206" height="16" rx="4" fill="url(#gGray)"/>
-  <text x="360" y="1183" fill="#59636e" font-size="11" font-weight="500">0.562 ns/op</text>
-  <rect x="498" y="1095" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="512" y="1115" fill="#1f2328" font-size="10.5" font-weight="700">AVX2 · SGEMM 4x4 (lower is better)</text>
-  <rect x="776" y="1102" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="847" y="1114" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">3.74× vs Rosetta 2</text>
-  <text x="512" y="1139" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
-  <rect x="594" y="1126" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1126" width="43" height="16" rx="4" fill="url(#gSlate)"/>
-  <text x="645" y="1139" fill="#59636e" font-size="11" font-weight="500">0.127 ns/op</text>
-  <text x="512" y="1161" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
-  <rect x="594" y="1148" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1148" width="55" height="16" rx="4" fill="url(#gBlue)"/>
-  <text x="657" y="1161" fill="#1f2328" font-size="11" font-weight="700">0.164 ns/op</text>
-  <text x="512" y="1183" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
-  <rect x="594" y="1170" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1170" width="206" height="16" rx="4" fill="url(#gGray)"/>
-  <text x="808" y="1183" fill="#59636e" font-size="11" font-weight="500">0.615 ns/op</text>
-  <rect x="50" y="1211" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="64" y="1231" fill="#1f2328" font-size="10.5" font-weight="700">X87 FPU · HORNER (lower is better)</text>
-  <rect x="328" y="1218" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="399" y="1230" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">160.2× vs Rosetta 2</text>
-  <text x="64" y="1255" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
-  <rect x="146" y="1242" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1242" width="5" height="16" rx="4" fill="url(#gSlate)"/>
-  <text x="159" y="1255" fill="#59636e" font-size="11" font-weight="500">0.537 ns/op</text>
-  <text x="64" y="1277" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
-  <rect x="146" y="1264" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1264" width="5" height="16" rx="4" fill="url(#gBlue)"/>
-  <text x="159" y="1277" fill="#1f2328" font-size="11" font-weight="700">0.630 ns/op</text>
-  <text x="64" y="1299" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
-  <rect x="146" y="1286" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1286" width="206" height="16" rx="4" fill="url(#gGray)"/>
-  <text x="360" y="1299" fill="#59636e" font-size="11" font-weight="500">100.9 ns/op</text>
-  <rect x="498" y="1211" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="512" y="1231" fill="#1f2328" font-size="10.5" font-weight="700">CRC32 · CRC32C (lower is better)</text>
-  <rect x="776" y="1218" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="847" y="1230" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">1.99× vs Rosetta 2</text>
-  <text x="512" y="1255" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
-  <rect x="594" y="1242" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1242" width="98" height="16" rx="4" fill="url(#gSlate)"/>
-  <text x="700" y="1255" fill="#59636e" font-size="11" font-weight="500">1.135 ns/op</text>
-  <text x="512" y="1277" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
-  <rect x="594" y="1264" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1264" width="104" height="16" rx="4" fill="url(#gBlue)"/>
-  <text x="706" y="1277" fill="#1f2328" font-size="11" font-weight="700">1.200 ns/op</text>
-  <text x="512" y="1299" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
-  <rect x="594" y="1286" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1286" width="206" height="16" rx="4" fill="url(#gGray)"/>
-  <text x="808" y="1299" fill="#59636e" font-size="11" font-weight="500">2.385 ns/op</text>
-  <rect x="50" y="1327" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="64" y="1347" fill="#1f2328" font-size="10.5" font-weight="700">SSE2 · DOT FP64 (lower is better)</text>
-  <rect x="328" y="1334" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="399" y="1346" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">1.69× vs Rosetta 2</text>
-  <text x="64" y="1371" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
-  <rect x="146" y="1358" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1358" width="114" height="16" rx="4" fill="url(#gSlate)"/>
-  <text x="268" y="1371" fill="#59636e" font-size="11" font-weight="500">0.385 ns/op</text>
-  <text x="64" y="1393" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
-  <rect x="146" y="1380" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1380" width="122" height="16" rx="4" fill="url(#gBlue)"/>
-  <text x="276" y="1393" fill="#1f2328" font-size="11" font-weight="700">0.411 ns/op</text>
-  <text x="64" y="1415" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
-  <rect x="146" y="1402" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1402" width="206" height="16" rx="4" fill="url(#gGray)"/>
-  <text x="360" y="1415" fill="#59636e" font-size="11" font-weight="500">0.697 ns/op</text>
-  <rect x="498" y="1327" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="512" y="1347" fill="#1f2328" font-size="10.5" font-weight="700">AVX2 · FMA DOT (lower is better)</text>
-  <rect x="776" y="1334" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="847" y="1346" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">1.45× vs Rosetta 2</text>
-  <text x="512" y="1371" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
-  <rect x="594" y="1358" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1358" width="112" height="16" rx="4" fill="url(#gSlate)"/>
-  <text x="714" y="1371" fill="#59636e" font-size="11" font-weight="500">0.258 ns/op</text>
-  <text x="512" y="1393" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
-  <rect x="594" y="1380" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1380" width="142" height="16" rx="4" fill="url(#gBlue)"/>
-  <text x="744" y="1393" fill="#1f2328" font-size="11" font-weight="700">0.328 ns/op</text>
-  <text x="512" y="1415" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
-  <rect x="594" y="1402" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1402" width="206" height="16" rx="4" fill="url(#gGray)"/>
-  <text x="808" y="1415" fill="#59636e" font-size="11" font-weight="500">0.475 ns/op</text>
-  <rect x="50" y="1443" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="64" y="1463" fill="#1f2328" font-size="10.5" font-weight="700">SMP 8C · ATOMIC (higher is better)</text>
-  <rect x="328" y="1450" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="399" y="1462" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">1.10× vs Rosetta 2</text>
-  <text x="64" y="1487" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
-  <rect x="146" y="1474" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1474" width="206" height="16" rx="4" fill="url(#gSlate)"/>
-  <text x="360" y="1487" fill="#59636e" font-size="11" font-weight="500">2757.6 Mops/s</text>
-  <text x="64" y="1509" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
-  <rect x="146" y="1496" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1496" width="206" height="16" rx="4" fill="url(#gBlue)"/>
-  <text x="360" y="1509" fill="#1f2328" font-size="11" font-weight="700">2758.0 Mops/s</text>
-  <text x="64" y="1531" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
-  <rect x="146" y="1518" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="146" y="1518" width="188" height="16" rx="4" fill="url(#gGray)"/>
-  <text x="342" y="1531" fill="#59636e" font-size="11" font-weight="500">2517.9 Mops/s</text>
-  <rect x="498" y="1443" width="432" height="104" rx="9" fill="#ffffff" stroke="#d8dee4"/>
-  <text x="512" y="1463" fill="#1f2328" font-size="10.5" font-weight="700">AES-NI · AES-CBC (higher is better)</text>
-  <rect x="776" y="1450" width="142" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-  <text x="847" y="1462" text-anchor="middle" fill="#116329" font-size="9.8" font-weight="700">1.06× vs Rosetta 2</text>
-  <text x="512" y="1487" fill="#59636e" font-size="11" font-weight="500">Native M5</text>
-  <rect x="594" y="1474" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1474" width="206" height="16" rx="4" fill="url(#gSlate)"/>
-  <text x="808" y="1487" fill="#59636e" font-size="11" font-weight="500">2696.3 MB/s</text>
-  <text x="512" y="1509" fill="#1f2328" font-size="11" font-weight="700">ChimeraVM</text>
-  <rect x="594" y="1496" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1496" width="97" height="16" rx="4" fill="url(#gBlue)"/>
-  <text x="699" y="1509" fill="#1f2328" font-size="11" font-weight="700">1267.2 MB/s</text>
-  <text x="512" y="1531" fill="#59636e" font-size="11" font-weight="500">Rosetta 2</text>
-  <rect x="594" y="1518" width="206" height="16" rx="4" fill="#eaeef2"/>
-  <rect x="594" y="1518" width="91" height="16" rx="4" fill="url(#gGray)"/>
-  <text x="693" y="1531" fill="#59636e" font-size="11" font-weight="500">1194.9 MB/s</text>
+  <!-- Section 1: Geekbench 7 Single-Core (16 Sub-Tests) -->
+  <rect x="32" y="190" width="916" height="730" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="50" y="214" fill="#1f2328" font-size="14.5" font-weight="700">Geekbench 7 Single-Core Sub-Tests (16 Workloads)</text>
+  <text x="676" y="214" fill="#59636e" font-size="9.8" font-weight="700">CHIMERAVM / 12900K / M5 PRO</text>
+  <text x="897" y="214" text-anchor="middle" fill="#59636e" font-size="9.8" font-weight="700">vs 12900K</text>
+  <line x1="50" y1="225" x2="930" y2="225" stroke="#d8dee4" stroke-width="1"/>
+  <text x="50" y="253" fill="#1f2328" font-size="12.2" font-weight="600">Navigation</text>
+  <rect x="216" y="237.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="248.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="259.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="237.0" width="260.7" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="248.0" width="224.4" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="259.0" width="335.2" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="248" fill="#0969da" font-size="11.0" font-weight="700">3,156</text>
+  <text x="724" y="248" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,717</text>
+  <text x="781" y="248" fill="#57606a" font-size="10.8" font-weight="500">/ 4,059</text>
+  <text x="676" y="262" fill="#59636e" font-size="9.8">vs M5 Pro: 77.8%</text>
+  <rect x="862" y="241" width="70" height="20" rx="10" fill="#dafbe1" stroke="#4ac26b" stroke-width="0.8"/>
+  <text x="897" y="254.5" text-anchor="middle" fill="#1a7f37" font-size="10.2" font-weight="700">116.2%</text>
+  <rect x="42" y="273" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="295" fill="#1f2328" font-size="12.2" font-weight="600">PDF Viewer</text>
+  <rect x="216" y="279.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="290.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="301.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="279.0" width="212.3" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="290.0" width="215.6" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="301.0" width="356.3" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="290" fill="#0969da" font-size="11.0" font-weight="700">2,570</text>
+  <text x="724" y="290" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,610</text>
+  <text x="781" y="290" fill="#57606a" font-size="10.8" font-weight="500">/ 4,314</text>
+  <text x="676" y="304" fill="#59636e" font-size="9.8">vs M5 Pro: 59.6%</text>
+  <rect x="862" y="283" width="70" height="20" rx="10" fill="#dafbe1" stroke="#4ac26b" stroke-width="0.8"/>
+  <text x="897" y="296.5" text-anchor="middle" fill="#1a7f37" font-size="10.2" font-weight="700">98.5%</text>
+  <text x="50" y="337" fill="#1f2328" font-size="12.2" font-weight="600">File Compression</text>
+  <rect x="216" y="321.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="332.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="343.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="321.0" width="188.5" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="332.0" width="196.5" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="343.0" width="258.6" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="332" fill="#0969da" font-size="11.0" font-weight="700">2,282</text>
+  <text x="724" y="332" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,379</text>
+  <text x="781" y="332" fill="#57606a" font-size="10.8" font-weight="500">/ 3,131</text>
+  <text x="676" y="346" fill="#59636e" font-size="9.8">vs M5 Pro: 72.9%</text>
+  <rect x="862" y="325" width="70" height="20" rx="10" fill="#dafbe1" stroke="#4ac26b" stroke-width="0.8"/>
+  <text x="897" y="338.5" text-anchor="middle" fill="#1a7f37" font-size="10.2" font-weight="700">95.9%</text>
+  <rect x="42" y="357" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="379" fill="#1f2328" font-size="12.2" font-weight="600">Structure from Motion</text>
+  <rect x="216" y="363.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="374.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="385.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="363.0" width="175.8" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="374.0" width="250.4" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="385.0" width="374.0" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="374" fill="#0969da" font-size="11.0" font-weight="700">2,128</text>
+  <text x="724" y="374" fill="#9a6700" font-size="10.8" font-weight="600">/ 3,032</text>
+  <text x="781" y="374" fill="#57606a" font-size="10.8" font-weight="500">/ 4,528</text>
+  <text x="676" y="388" fill="#59636e" font-size="9.8">vs M5 Pro: 47.0%</text>
+  <rect x="862" y="367" width="70" height="20" rx="10" fill="#ddf4ff" stroke="#54aeff" stroke-width="0.8"/>
+  <text x="897" y="380.5" text-anchor="middle" fill="#0969da" font-size="10.2" font-weight="700">70.2%</text>
+  <text x="50" y="421" fill="#1f2328" font-size="12.2" font-weight="600">HTML5 Browser</text>
+  <rect x="216" y="405.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="416.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="427.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="405.0" width="148.7" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="416.0" width="183.9" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="427.0" width="332.7" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="416" fill="#0969da" font-size="11.0" font-weight="700">1,800</text>
+  <text x="724" y="416" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,227</text>
+  <text x="781" y="416" fill="#57606a" font-size="10.8" font-weight="500">/ 4,028</text>
+  <text x="676" y="430" fill="#59636e" font-size="9.8">vs M5 Pro: 44.7%</text>
+  <rect x="862" y="409" width="70" height="20" rx="10" fill="#ddf4ff" stroke="#54aeff" stroke-width="0.8"/>
+  <text x="897" y="422.5" text-anchor="middle" fill="#0969da" font-size="10.2" font-weight="700">80.8%</text>
+  <rect x="42" y="441" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="463" fill="#1f2328" font-size="12.2" font-weight="600">Text Processing</text>
+  <rect x="216" y="447.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="458.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="469.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="447.0" width="144.7" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="458.0" width="195.7" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="469.0" width="307.2" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="458" fill="#0969da" font-size="11.0" font-weight="700">1,752</text>
+  <text x="724" y="458" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,370</text>
+  <text x="781" y="458" fill="#57606a" font-size="10.8" font-weight="500">/ 3,720</text>
+  <text x="676" y="472" fill="#59636e" font-size="9.8">vs M5 Pro: 47.1%</text>
+  <rect x="862" y="451" width="70" height="20" rx="10" fill="#ddf4ff" stroke="#54aeff" stroke-width="0.8"/>
+  <text x="897" y="464.5" text-anchor="middle" fill="#0969da" font-size="10.2" font-weight="700">73.9%</text>
+  <text x="50" y="505" fill="#1f2328" font-size="12.2" font-weight="600">HDR</text>
+  <rect x="216" y="489.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="500.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="511.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="489.0" width="143.2" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="500.0" width="179.7" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="511.0" width="285.9" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="500" fill="#0969da" font-size="11.0" font-weight="700">1,734</text>
+  <text x="724" y="500" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,176</text>
+  <text x="781" y="500" fill="#57606a" font-size="10.8" font-weight="500">/ 3,461</text>
+  <text x="676" y="514" fill="#59636e" font-size="9.8">vs M5 Pro: 50.1%</text>
+  <rect x="862" y="493" width="70" height="20" rx="10" fill="#ddf4ff" stroke="#54aeff" stroke-width="0.8"/>
+  <text x="897" y="506.5" text-anchor="middle" fill="#0969da" font-size="10.2" font-weight="700">79.7%</text>
+  <rect x="42" y="525" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="547" fill="#1f2328" font-size="12.2" font-weight="600">Game Physics</text>
+  <rect x="216" y="531.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="542.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="553.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="531.0" width="138.3" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="542.0" width="191.4" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="553.0" width="313.7" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="542" fill="#0969da" font-size="11.0" font-weight="700">1,675</text>
+  <text x="724" y="542" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,317</text>
+  <text x="781" y="542" fill="#57606a" font-size="10.8" font-weight="500">/ 3,798</text>
+  <text x="676" y="556" fill="#59636e" font-size="9.8">vs M5 Pro: 44.1%</text>
+  <rect x="862" y="535" width="70" height="20" rx="10" fill="#ddf4ff" stroke="#54aeff" stroke-width="0.8"/>
+  <text x="897" y="548.5" text-anchor="middle" fill="#0969da" font-size="10.2" font-weight="700">72.3%</text>
+  <text x="50" y="589" fill="#1f2328" font-size="12.2" font-weight="600">Asset Compression</text>
+  <rect x="216" y="573.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="584.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="595.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="573.0" width="136.3" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="584.0" width="202.7" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="595.0" width="294.9" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="584" fill="#0969da" font-size="11.0" font-weight="700">1,650</text>
+  <text x="724" y="584" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,454</text>
+  <text x="781" y="584" fill="#57606a" font-size="10.8" font-weight="500">/ 3,570</text>
+  <text x="676" y="598" fill="#59636e" font-size="9.8">vs M5 Pro: 46.2%</text>
+  <rect x="862" y="577" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="590.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">67.2%</text>
+  <rect x="42" y="609" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="631" fill="#1f2328" font-size="12.2" font-weight="600">Video Player</text>
+  <rect x="216" y="615.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="626.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="637.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="615.0" width="134.5" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="626.0" width="217.9" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="637.0" width="439.6" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="626" fill="#0969da" font-size="11.0" font-weight="700">1,628</text>
+  <text x="724" y="626" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,638</text>
+  <text x="781" y="626" fill="#57606a" font-size="10.8" font-weight="500">/ 5,322</text>
+  <text x="676" y="640" fill="#59636e" font-size="9.8">vs M5 Pro: 30.6%</text>
+  <rect x="862" y="619" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="632.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">61.7%</text>
+  <text x="50" y="673" fill="#1f2328" font-size="12.2" font-weight="600">Clang</text>
+  <rect x="216" y="657.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="668.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="679.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="657.0" width="126.9" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="668.0" width="171.9" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="679.0" width="341.4" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="668" fill="#0969da" font-size="11.0" font-weight="700">1,536</text>
+  <text x="724" y="668" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,081</text>
+  <text x="781" y="668" fill="#57606a" font-size="10.8" font-weight="500">/ 4,133</text>
+  <text x="676" y="682" fill="#59636e" font-size="9.8">vs M5 Pro: 37.2%</text>
+  <rect x="862" y="661" width="70" height="20" rx="10" fill="#ddf4ff" stroke="#54aeff" stroke-width="0.8"/>
+  <text x="897" y="674.5" text-anchor="middle" fill="#0969da" font-size="10.2" font-weight="700">73.8%</text>
+  <rect x="42" y="693" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="715" fill="#1f2328" font-size="12.2" font-weight="600">Video Encoder</text>
+  <rect x="216" y="699.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="710.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="721.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="699.0" width="125.8" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="710.0" width="205.6" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="721.0" width="306.2" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="710" fill="#0969da" font-size="11.0" font-weight="700">1,523</text>
+  <text x="724" y="710" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,489</text>
+  <text x="781" y="710" fill="#57606a" font-size="10.8" font-weight="500">/ 3,707</text>
+  <text x="676" y="724" fill="#59636e" font-size="9.8">vs M5 Pro: 41.1%</text>
+  <rect x="862" y="703" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="716.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">61.2%</text>
+  <text x="50" y="757" fill="#1f2328" font-size="12.2" font-weight="600">Audio Encoder</text>
+  <rect x="216" y="741.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="752.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="763.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="741.0" width="109.7" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="752.0" width="193.6" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="763.0" width="236.1" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="752" fill="#0969da" font-size="11.0" font-weight="700">1,328</text>
+  <text x="724" y="752" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,344</text>
+  <text x="781" y="752" fill="#57606a" font-size="10.8" font-weight="500">/ 2,859</text>
+  <text x="676" y="766" fill="#59636e" font-size="9.8">vs M5 Pro: 46.4%</text>
+  <rect x="862" y="745" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="758.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">56.7%</text>
+  <rect x="42" y="777" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="799" fill="#1f2328" font-size="12.2" font-weight="600">Ray Tracer</text>
+  <rect x="216" y="783.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="794.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="805.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="783.0" width="107.4" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="794.0" width="187.2" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="805.0" width="257.3" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="794" fill="#0969da" font-size="11.0" font-weight="700">1,300</text>
+  <text x="724" y="794" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,267</text>
+  <text x="781" y="794" fill="#57606a" font-size="10.8" font-weight="500">/ 3,115</text>
+  <text x="676" y="808" fill="#59636e" font-size="9.8">vs M5 Pro: 41.7%</text>
+  <rect x="862" y="787" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="800.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">57.3%</text>
+  <text x="50" y="841" fill="#1f2328" font-size="12.2" font-weight="600">Photo Editor</text>
+  <rect x="216" y="825.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="836.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="847.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="825.0" width="97.9" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="836.0" width="201.0" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="847.0" width="272.0" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="836" fill="#0969da" font-size="11.0" font-weight="700">1,185</text>
+  <text x="724" y="836" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,434</text>
+  <text x="781" y="836" fill="#57606a" font-size="10.8" font-weight="500">/ 3,293</text>
+  <text x="676" y="850" fill="#59636e" font-size="9.8">vs M5 Pro: 36.0%</text>
+  <rect x="862" y="829" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="842.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">48.7%</text>
+  <rect x="42" y="861" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="883" fill="#1f2328" font-size="12.2" font-weight="600">Photo Library</text>
+  <rect x="216" y="867.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="878.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="889.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="867.0" width="80.4" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="878.0" width="198.4" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="889.0" width="297.3" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="878" fill="#0969da" font-size="11.0" font-weight="700">974</text>
+  <text x="724" y="878" fill="#9a6700" font-size="10.8" font-weight="600">/ 2,402</text>
+  <text x="781" y="878" fill="#57606a" font-size="10.8" font-weight="500">/ 3,600</text>
+  <text x="676" y="892" fill="#59636e" font-size="9.8">vs M5 Pro: 27.1%</text>
+  <rect x="862" y="871" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="884.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">40.5%</text>
+
+  <!-- Section 2: Geekbench 7 Multi-Core (8 Sub-Tests) -->
+  <rect x="32" y="938" width="916" height="394" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="50" y="962" fill="#1f2328" font-size="14.5" font-weight="700">Geekbench 7 Multi-Core Sub-Tests (8 Workloads · ChimeraVM 16 vCPU)</text>
+  <text x="676" y="962" fill="#59636e" font-size="9.8" font-weight="700">CHIMERAVM / 12900K / M5 PRO</text>
+  <text x="897" y="962" text-anchor="middle" fill="#59636e" font-size="9.8" font-weight="700">vs 12900K</text>
+  <line x1="50" y1="973" x2="930" y2="973" stroke="#d8dee4" stroke-width="1"/>
+  <text x="50" y="1001" fill="#1f2328" font-size="12.2" font-weight="600">Photo Editor</text>
+  <rect x="216" y="985.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="996.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1007.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="985.0" width="102.7" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="996.0" width="68.9" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="1007.0" width="279.5" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="996" fill="#0969da" font-size="11.0" font-weight="700">11,630</text>
+  <text x="724" y="996" fill="#9a6700" font-size="10.8" font-weight="600">/ 7,807</text>
+  <text x="781" y="996" fill="#57606a" font-size="10.8" font-weight="500">/ 31,652</text>
+  <text x="676" y="1010" fill="#59636e" font-size="9.8">vs M5 Pro: 36.7%</text>
+  <rect x="862" y="989" width="70" height="20" rx="10" fill="#dafbe1" stroke="#4ac26b" stroke-width="0.8"/>
+  <text x="897" y="1002.5" text-anchor="middle" fill="#1a7f37" font-size="10.2" font-weight="700">149.0%</text>
+  <rect x="42" y="1021" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="1043" fill="#1f2328" font-size="12.2" font-weight="600">HDR</text>
+  <rect x="216" y="1027.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1038.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1049.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1027.0" width="86.0" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="1038.0" width="87.8" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="1049.0" width="204.0" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="1038" fill="#0969da" font-size="11.0" font-weight="700">9,740</text>
+  <text x="724" y="1038" fill="#9a6700" font-size="10.8" font-weight="600">/ 9,936</text>
+  <text x="781" y="1038" fill="#57606a" font-size="10.8" font-weight="500">/ 23,098</text>
+  <text x="676" y="1052" fill="#59636e" font-size="9.8">vs M5 Pro: 42.2%</text>
+  <rect x="862" y="1031" width="70" height="20" rx="10" fill="#dafbe1" stroke="#4ac26b" stroke-width="0.8"/>
+  <text x="897" y="1044.5" text-anchor="middle" fill="#1a7f37" font-size="10.2" font-weight="700">98.0%</text>
+  <text x="50" y="1085" fill="#1f2328" font-size="12.2" font-weight="600">File Compression</text>
+  <rect x="216" y="1069.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1080.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1091.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1069.0" width="97.1" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="1080.0" width="104.0" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="1091.0" width="181.7" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="1080" fill="#0969da" font-size="11.0" font-weight="700">10,998</text>
+  <text x="724" y="1080" fill="#9a6700" font-size="10.8" font-weight="600">/ 11,779</text>
+  <text x="781" y="1080" fill="#57606a" font-size="10.8" font-weight="500">/ 20,571</text>
+  <text x="676" y="1094" fill="#59636e" font-size="9.8">vs M5 Pro: 53.5%</text>
+  <rect x="862" y="1073" width="70" height="20" rx="10" fill="#ddf4ff" stroke="#54aeff" stroke-width="0.8"/>
+  <text x="897" y="1086.5" text-anchor="middle" fill="#0969da" font-size="10.2" font-weight="700">93.4%</text>
+  <rect x="42" y="1105" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="1127" fill="#1f2328" font-size="12.2" font-weight="600">Asset Compression</text>
+  <rect x="216" y="1111.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1122.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1133.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1111.0" width="174.6" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="1122.0" width="275.3" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="1133.0" width="438.7" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="1122" fill="#0969da" font-size="11.0" font-weight="700">19,766</text>
+  <text x="724" y="1122" fill="#9a6700" font-size="10.8" font-weight="600">/ 31,167</text>
+  <text x="781" y="1122" fill="#57606a" font-size="10.8" font-weight="500">/ 49,669</text>
+  <text x="676" y="1136" fill="#59636e" font-size="9.8">vs M5 Pro: 39.8%</text>
+  <rect x="862" y="1115" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="1128.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">63.4%</text>
+  <text x="50" y="1169" fill="#1f2328" font-size="12.2" font-weight="600">Text Processing</text>
+  <rect x="216" y="1153.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1164.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1175.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1153.0" width="104.5" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="1164.0" width="186.9" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="1175.0" width="294.4" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="1164" fill="#0969da" font-size="11.0" font-weight="700">11,834</text>
+  <text x="724" y="1164" fill="#9a6700" font-size="10.8" font-weight="600">/ 21,162</text>
+  <text x="781" y="1164" fill="#57606a" font-size="10.8" font-weight="500">/ 33,339</text>
+  <text x="676" y="1178" fill="#59636e" font-size="9.8">vs M5 Pro: 35.5%</text>
+  <rect x="862" y="1157" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="1170.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">55.9%</text>
+  <rect x="42" y="1189" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="1211" fill="#1f2328" font-size="12.2" font-weight="600">Ray Tracer</text>
+  <rect x="216" y="1195.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1206.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1217.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1195.0" width="170.7" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="1206.0" width="315.7" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="1217.0" width="440.7" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="1206" fill="#0969da" font-size="11.0" font-weight="700">19,328</text>
+  <text x="724" y="1206" fill="#9a6700" font-size="10.8" font-weight="600">/ 35,747</text>
+  <text x="781" y="1206" fill="#57606a" font-size="10.8" font-weight="500">/ 49,904</text>
+  <text x="676" y="1220" fill="#59636e" font-size="9.8">vs M5 Pro: 38.7%</text>
+  <rect x="862" y="1199" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="1212.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">54.1%</text>
+  <text x="50" y="1253" fill="#1f2328" font-size="12.2" font-weight="600">Clang</text>
+  <rect x="216" y="1237.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1248.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1259.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1237.0" width="108.0" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="1248.0" width="216.0" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="1259.0" width="429.6" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="1248" fill="#0969da" font-size="11.0" font-weight="700">12,234</text>
+  <text x="724" y="1248" fill="#9a6700" font-size="10.8" font-weight="600">/ 24,453</text>
+  <text x="781" y="1248" fill="#57606a" font-size="10.8" font-weight="500">/ 48,642</text>
+  <text x="676" y="1262" fill="#59636e" font-size="9.8">vs M5 Pro: 25.2%</text>
+  <rect x="862" y="1241" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="1254.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">50.0%</text>
+  <rect x="42" y="1273" width="896" height="40" rx="6" fill="#ffffff" opacity="0.65"/>
+  <text x="50" y="1295" fill="#1f2328" font-size="12.2" font-weight="600">Photo Library</text>
+  <rect x="216" y="1279.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1290.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1301.0" width="446" height="8.5" rx="3" fill="#eaeef2"/>
+  <rect x="216" y="1279.0" width="79.6" height="8.5" rx="3" fill="url(#gBlue)"/>
+  <rect x="216" y="1290.0" width="185.5" height="8.5" rx="3" fill="url(#gAmber)"/>
+  <rect x="216" y="1301.0" width="304.8" height="8.5" rx="3" fill="url(#gSlate)"/>
+  <text x="676" y="1290" fill="#0969da" font-size="11.0" font-weight="700">9,008</text>
+  <text x="724" y="1290" fill="#9a6700" font-size="10.8" font-weight="600">/ 21,003</text>
+  <text x="781" y="1290" fill="#57606a" font-size="10.8" font-weight="500">/ 34,511</text>
+  <text x="676" y="1304" fill="#59636e" font-size="9.8">vs M5 Pro: 26.1%</text>
+  <rect x="862" y="1283" width="70" height="20" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="0.8"/>
+  <text x="897" y="1296.5" text-anchor="middle" fill="#9a6700" font-size="10.2" font-weight="700">42.9%</text>
+
   <!-- Footer -->
-  <text x="32" y="1591" fill="#59636e" font-size="10.5" font-weight="500">All figures measured on the same Apple M5 Pro (macOS 27.2 (26B123)) · git:f2cb0ab4</text>
-  <text x="948" y="1591" text-anchor="end" fill="#6e7781" font-size="10.5">Head-to-head comparisons only — generated automatically by chimerabench</text>
+  <text x="32" y="1360" fill="#59636e" font-size="10.5">Sources: ChimeraVM release A/B avg (639f306b / merged d12f63cd) · Intel Core i9-12900K (Geekbench 7 #1105703, SC 2,424 / MC 18,009) · Native Apple M5 Pro 18C Mac17,8 (Geekbench 7 #1109881, SC 3,746 / MC 34,667).</text>
+  <text x="32" y="1375" fill="#8c959f" font-size="10.0">Badge colors: Green ≥ 95% of i9-12900K · Blue 70–95% · Amber &lt; 70%. Equivalent overall x86_64 class: AMD Ryzen 9 3950X (SC 1,692 ≈ i7-10700K / MC 12,564 ≈ R9 3950X).</text>
 </svg>
