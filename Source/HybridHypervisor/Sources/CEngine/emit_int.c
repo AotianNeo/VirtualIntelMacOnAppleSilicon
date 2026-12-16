@@ -451,6 +451,16 @@ static int imm_to(const Insn *in, int scratch) {
         v &= 0xff;
     if (!v)
         return XZR;
+    // Materialize masks such as 0x00ffffff in one word. ORR from ZR
+    // does not set flags, and the W form still zero-extends the result.
+    if (v > 0xffff && tr_opt_peep) {
+        u32 enc;
+        int wide = v > 0xffffffffULL;
+        if (logimm(v, wide, &enc)) {
+            E(((u32)wide << 31) | 0x32000000u | enc | (XZR << 5) | scratch);
+            return scratch;
+        }
+    }
     movimm(scratch, v);
     return scratch;
 }
@@ -613,6 +623,16 @@ static void emit_alu(const Insn *in, int live) {
                     cfinv();
                 return;
             }
+        }
+        // SBC(d, all_ones) = AddWithCarry(d, 0, C). Our host C
+        // already represents !CF. This preserves NZCV and avoids loading
+        // the all-ones register. Keep the normal lazy AF path when needed.
+        if (tr_opt_peep && use_imm && alu == ALU_SBB && !(live & F_A) &&
+            imm == (sf ? -1LL : 0xffffffffLL)) {
+            adc(sf, 0, sets, rd, dst, XZR);
+            if ((live & F_P) && rd != R_PF)
+                mov_reg(0, R_PF, rd);
+            return;
         }
         if (use_imm)
             src = imm_to(in, S1);
@@ -996,14 +1016,25 @@ static u64 shift_helper_descriptor(const Insn *in, int kind) {
     return descriptor;
 }
 
+// The count has already been masked by the decoder. A zero count
+// preserves flags and data, but the memory form still checks write access.
+// Match the existing CL=0 path and keep faults at the guest instruction.
+static void emit_zero_count_shift(const Insn *in) {
+    if (!in->rm_reg) {
+        Addr a = addr_prepare(in, in->sz);
+        ldst(1, in->sz, S0, a);
+        ldst(0, in->sz, S0, a);
+    } else if (in->sz == 4) {
+        mov_reg(0, in->rm, in->rm);
+    }
+}
+
 static void emit_shift(const Insn *in, int live) {
     int sz = in->sz, sf = sz == 8, bits = sz * 8, kind = in->sub == SH_SAL ? SH_SHL : in->sub;
     bool mem = !in->rm_reg, rot = kind < SH_SHL, thru = kind == SH_RCL || kind == SH_RCR;
     Addr a = {0};
-    if (in->has_imm && !in->imm && !(thru && false)) {
-        // Masked count of zero: nothing happens except the implicit zero-extension of a 32-bit register.
-        if (!mem && sz == 4)
-            mov_reg(0, in->rm, in->rm);
+    if (in->has_imm && !in->imm) {
+        emit_zero_count_shift(in);
         return;
     }
     if (mem) {
@@ -1508,8 +1539,7 @@ static void emit_shd(const Insn *in, int live) {
     bool mem = !in->rm_reg, right = in->sub;
     Addr a = {0};
     if (in->has_imm && !in->imm) {
-        if (!mem && sz == 4)
-            mov_reg(0, in->rm, in->rm);
+        emit_zero_count_shift(in);
         return;
     }
     if (mem) {
@@ -1957,8 +1987,9 @@ static void emit_bitscan(const Insn *in, int live) {
     if (!in->rm_reg)
         ldst(1, sz, S0, addr_prepare(in, sz));
     int s0 = in->rm_reg ? in->rm : S0;
-    int s1 = (sz == 8) ? s0 : S1;
-    if (sz != 8)
+    bool direct = in->op == OP_POPCNT && tr_opt_hw_popcnt && tr_has_isa_cssc && sz >= 4;
+    int s1 = (sz == 8 || direct) ? s0 : S1;
+    if (sz != 8 && !direct)
         uext(S1, s0, sz);
     if (in->op == OP_BSF || in->op == OP_BSR) {
         logic_reg(1, 3, 0, XZR, s1, s1); // Z set for a zero source; the other flags are undefined
@@ -1986,11 +2017,13 @@ static void emit_bitscan(const Insn *in, int live) {
             mov_reg(0, R_PF, s1);
         return;
     }
-    if (sz == 8 && s1 != S1)
+    // CNT Wd, Wn ignores the upper half. Preserve other guest bits
+    // only for a 16-bit destination. The result also supplies ZF even
+    // when the input register aliases the destination.
+    if (sz == 8 && !direct)
         mov_reg(1, S1, s1);
     if (tr_opt_hw_popcnt && tr_has_isa_cssc) {
-        // FEAT_CSSC scalar CNT Wd/Xd (1 insn, no FP/SIMD crossing, works in Ring-0 & Ring-3).
-        cnt(sf, S2, S1);
+        cnt(sf, direct ? in->reg : S2, s1);
     } else if (tr_opt_hw_popcnt && (!tr_hybrid || tr_cpl == 3)) {
         // Hardware NEON POPCNT (4 insns vs 13-insn SWAR): ZF for a zero source, other arith flags clear.
         // Uses v27 (outside YMM8..15 cache pool {v24,v25,v29,v31}) so YMM cache stays warm.
@@ -2004,7 +2037,7 @@ static void emit_bitscan(const Insn *in, int live) {
         E(0x1E260000u | V_POP << 5 | (u32)S2);
     } else {
         // Pure-integer 64-bit SWAR popcnt (Ring-0 hybrid or LC_HVDBT_NO_HW_POPCNT=1).
-        // Preserves S1 for the ZF check below.
+        // The final count fits in the low byte of S2.
         lsr_imm(1, S2, S1, 1);
         and_imm_x(S2, S2, 0x5555555555555555ULL);
         add_reg(1, 1, 0, S2, S1, S2, 0);          // S2 = S1 - ((S1 >> 1) & 0x5555...)
@@ -2019,17 +2052,19 @@ static void emit_bitscan(const Insn *in, int live) {
         add_reg_sh(1, 0, 0, S2, S2, S2, 1, 32);
         and_imm_x(S2, S2, 0x7fULL);
     }
-    gpr_write(in->reg, sz, false, S2);
-    if (live) {
-        logic_reg(1, 3, 0, XZR, S1, S1); // N from the source's sign bit is wrong for popcnt: clear N below
-        rmif(XZR, 0, 8);
-        cfinv();
-        if (live & F_P) {
-            movimm(R_PF, 1);
-        }
-        if (live & F_A)
-            mov_reg(1, R_AF, R_PF);
+    if (!direct)
+        gpr_write(in->reg, sz, false, S2);
+    if (live & F_NZCV) {
+        // Count is in 0..64, so TST clears N and V along with host C.
+        int count = direct ? in->reg : S2;
+        logic_reg(0, 3, 0, XZR, count, count);
+        if (live & F_C)
+            cfinv();
     }
+    if (live & F_P)
+        movimm(R_PF, 1);
+    if (live & F_A)
+        mov_reg(1, R_AF, R_PF);
 }
 
 // ---- strings ----

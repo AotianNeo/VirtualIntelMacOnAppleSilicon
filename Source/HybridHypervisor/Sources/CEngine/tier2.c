@@ -429,24 +429,47 @@ void t2_note_aot_direct(bool is_multipage) {
     if (is_multipage)
         __atomic_add_fetch(&t2_stat_multipage, 1, __ATOMIC_RELAXED);
 }
+// Only idle descriptors contribute to pending counts. All transitions are
+// serialized by t2_meta_lock, including eager compilation and invalidation.
+// A single job must not rescan all five buckets while the vCPUs wait.
+static void t2_clear_pending_locked(T2LoopDesc *ld) {
+    if (ld->has_pending_ic) {
+        ld->has_pending_ic = false;
+        __atomic_fetch_sub(&t2_pending_ic_cnt, 1U, __ATOMIC_RELEASE);
+    }
+    if (ld->prio_eager_pending) {
+        ld->prio_eager_pending = false;
+        __atomic_fetch_sub(&t2_pending_prio_cnt, 1U, __ATOMIC_RELEASE);
+    }
+}
+
+static void t2_claim_locked(T2LoopDesc *ld) {
+    t2_clear_pending_locked(ld);
+    ld->state = T2_COMPILING;
+    ld->attempts++;
+}
+
+static void t2_finish_locked(T2LoopDesc *ld, int res) {
+    if (res != T2_RES_DEFER_IC) {
+        ld->state = res == T2_RES_PROMOTED ? T2_PROMOTED : T2_REJECTED;
+        return;
+    }
+    ld->state = T2_IDLE;
+    if (ld->attempts > 0) ld->attempts--;
+    ld->ic_defer_cnt++;
+    if (!ld->ic_wait_start_ms)
+        ld->ic_wait_start_ms = t2_now_ms();
+    ld->has_pending_ic = true;
+    __atomic_fetch_add(&t2_pending_ic_cnt, 1U, __ATOMIC_RELEASE);
+}
+
 void t2_mark_promoted(u32 t1_idx) {
     if (!t2_is_enabled || !t2_t1_map)
         return;
     pthread_mutex_lock(&t2_meta_lock);
     T2LoopDesc *ld = t2_t1_map_find(t1_idx);
     if (ld && ld->state != T2_DEAD) {
-        if (ld->has_pending_ic) {
-            ld->has_pending_ic = false;
-            u32 prev = __atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_RELAXED);
-            if (prev > 0)
-                __atomic_store_n(&t2_pending_ic_cnt, prev - 1U, __ATOMIC_RELEASE);
-        }
-        if (ld->prio_eager_pending) {
-            ld->prio_eager_pending = false;
-            u32 prev = __atomic_load_n(&t2_pending_prio_cnt, __ATOMIC_RELAXED);
-            if (prev > 0)
-                __atomic_store_n(&t2_pending_prio_cnt, prev - 1U, __ATOMIC_RELEASE);
-        }
+        t2_clear_pending_locked(ld);
         ld->state = T2_PROMOTED;
     }
     pthread_mutex_unlock(&t2_meta_lock);
@@ -1199,6 +1222,13 @@ static bool t2_is_pure_load(const Insn *in, bool *out_is_vec, u8 *out_dst, int *
     return false;
 }
 
+// BT/BTS/BTR/BTC with a register bit index address a bit string. The
+// signed word offset added by emit_bt is absent from the decoded ModR/M
+// address. Neither stack substitution nor page guards can bound it.
+static inline bool t2_dynamic_bit_address(const Insn *in) {
+    return in->op == OP_BT && !in->rm_reg && !in->has_imm;
+}
+
 static bool t2_mem_provably_disjoint(const Insn *a, int a_bytes, const Insn *b, int b_bytes) {
     if (!a->memop || !b->memop || a->riprel || b->riprel || a->no_base || b->no_base ||
         a->seg != b->seg || t2_addr32_bad(a) || t2_addr32_bad(b) || a->addr16 || b->addr16 || a->vsib || b->vsib)
@@ -1207,6 +1237,12 @@ static bool t2_mem_provably_disjoint(const Insn *a, int a_bytes, const Insn *b, 
         return false;
     if (!a->no_index && (a->index != b->index || a->scale != b->scale))
         return false;
+    // Effective addresses wrap modulo 2^32 in legacy/compat mode. Two
+    // signed disp32 values near opposite limits can name adjacent bytes.
+    if (tr_compat) {
+        u32 delta = (u32)a->disp - (u32)b->disp;
+        return delta >= (u32)b_bytes && (0U - delta) >= (u32)a_bytes;
+    }
     i64 alo = a->disp, ahi = a->disp + (i64)a_bytes;
     i64 blo = b->disp, bhi = b->disp + (i64)b_bytes;
     return ahi <= blo || bhi <= alo;
@@ -1354,11 +1390,16 @@ static bool t2_add_guard_unique(T2GuardExpr *arr, int *cnt, int cap, T2GuardExpr
 }
 
 // Verify all stores in `body` can be soundly ±8 KiB alias-guarded against a read-only LICM source
-// (either `[ref_reg + ref_disp]` with ref_reg<16, or RIP-rel `ref_abs_page` with ref_reg==0xFF).
+// The full RIP-relative address is needed before reducing it to a page guard.
 static bool t2_collect_licm_alias_guards(const Insn *body, const u8 *b_kind, int bcnt, int copies,
-                                         u16 gpr_written, u8 ref_reg, i64 ref_disp, u64 ref_abs_page,
+                                         u16 gpr_written, u8 ref_reg, i64 ref_disp, u64 ref_va, u8 ref_bytes,
                                          T2GuardExpr *pre_g, int *pre_cnt, int pre_cap,
                                          T2GuardExpr *iter_g, int *iter_cnt, int iter_cap) {
+    // A page-only dependency is not sufficient when a load also touches
+    // the following page. Leave those loads at their original guest PC.
+    if (ref_reg == 0xFF && (!ref_bytes || (ref_va & 4095U) + ref_bytes > 4096U))
+        return false;
+    u64 ref_abs_page = ref_va & ~4095ULL;
     int save_pre = *pre_cnt, save_iter = *iter_cnt;
     for (int i = 0; i < bcnt; i++) {
         if (b_kind[i] != T2_K_NORMAL)
@@ -1366,6 +1407,8 @@ static bool t2_collect_licm_alias_guards(const Insn *body, const u8 *b_kind, int
         const Insn *in = &body[i];
         if (!t2_insn_stores_mem(in))
             continue;
+        if (in->seg || t2_addr32_bad(in) || in->addr16 || in->vsib)
+            goto fail;
         if (in->riprel) {
             if (ref_reg == 0xFF) {
                 u64 st_va = in->next + (u64)in->disp;
@@ -1381,16 +1424,11 @@ static bool t2_collect_licm_alias_guards(const Insn *body, const u8 *b_kind, int
                 goto fail;
             continue;
         }
-        if (in->seg || t2_addr32_bad(in) || in->addr16 || in->vsib)
-            goto fail;
         if (in->no_base && in->no_index) {
+            // An absolute store stays fixed when AOT code is rebased, but
+            // the RIP-relative source moves. Compare both at execution.
             u64 abs_pg = (tr_compat ? (u64)(u32)in->disp : (u64)in->disp) & ~0xFFFULL;
-            if (ref_reg == 0xFF) {
-                if (abs_pg == ref_abs_page)
-                    goto fail;
-                continue;
-            }
-            T2GuardExpr g = {0xFF, 0xFF, 0, ref_reg, abs_pg, 0};
+            T2GuardExpr g = {0xFF, 0xFF, 0, ref_reg, abs_pg, ref_abs_page};
             if (!t2_add_guard_unique(pre_g, pre_cnt, pre_cap, g))
                 goto fail;
         } else if (!in->no_base && in->no_index) {
@@ -2805,7 +2843,8 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
         if (b_kind[i] != T2_K_NORMAL)
             continue;
         const Insn *in = &body[i];
-        if (in->lock || in->op == OP_FENCE || in->op == OP_PUSH || in->op == OP_POP) {
+        if (in->lock || in->op == OP_FENCE || in->op == OP_PUSH || in->op == OP_POP ||
+            t2_dynamic_bit_address(in)) {
             body_loop_ok = false;
             break;
         }
@@ -3297,9 +3336,9 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 continue;
             u8 ref_reg = is_riprel ? 0xFF : in->base;
             i64 ref_disp = is_riprel ? 0 : in->disp;
-            u64 ref_pg = is_riprel ? ((in->next + (u64)in->disp) & ~0xFFFULL) : 0ULL;
+            u64 ref_va = is_riprel ? in->next + (u64)in->disp : 0ULL;
             if (!t2_collect_licm_alias_guards(body, b_kind, bcnt, copies, gpr_written,
-                                              ref_reg, ref_disp, ref_pg,
+                                              ref_reg, ref_disp, ref_va, mem_b,
                                               pre_guards, &pre_guard_cnt, T2_MAX_PRE_GUARDS,
                                               iter_guards, &iter_guard_cnt, T2_MAX_ITER_GUARDS))
                 continue;
@@ -3397,9 +3436,9 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 continue;
             u8 ref_reg = is_riprel ? 0xFF : in->base;
             i64 ref_disp = is_riprel ? 0 : in->disp;
-            u64 ref_pg = is_riprel ? ((in->next + (u64)in->disp) & ~0xFFFULL) : 0ULL;
+            u64 ref_va = is_riprel ? in->next + (u64)in->disp : 0ULL;
             if (!t2_collect_licm_alias_guards(body, b_kind, bcnt, copies, gpr_written,
-                                              ref_reg, ref_disp, ref_pg,
+                                              ref_reg, ref_disp, ref_va, in->sz,
                                               pre_guards, &pre_guard_cnt, T2_MAX_PRE_GUARDS,
                                               iter_guards, &iter_guard_cnt, T2_MAX_ITER_GUARDS))
                 continue;
@@ -5683,29 +5722,24 @@ static void *t2_worker_main(void *arg) {
 
         pthread_mutex_lock(&t2_meta_lock);
         if (has_prio_now) {
-            u32 still_prio = 0;
-            for (u32 b = 0; b < T2_BUCKETS; b++) {
+            for (u32 b = 0; b < T2_BUCKETS && batch_n < prio_batch_max; b++) {
                 T2LoopDesc *arr = t2_buckets[b];
                 u32 cnt = t2_bucket_cnt[b];
                 if (!arr)
                     continue;
-                for (u32 i = 0; i < cnt; i++) {
+                for (u32 i = 0; i < cnt && batch_n < prio_batch_max; i++) {
                     T2LoopDesc *ld = &arr[i];
                     if (ld->state != T2_IDLE || !ld->prio_eager_pending)
                         continue;
-                    if (batch_n < prio_batch_max && ld->attempts < 2) {
-                        ld->prio_eager_pending = false;
-                        ld->state = T2_COMPILING;
-                        ld->attempts++;
+                    if (ld->attempts < 2) {
+                        t2_claim_locked(ld);
                         batch[batch_n++] = *ld;
-                    } else if (ld->attempts < 2) {
-                        still_prio++;
                     } else {
                         ld->prio_eager_pending = false;
+                        __atomic_fetch_sub(&t2_pending_prio_cnt, 1U, __ATOMIC_RELEASE);
                     }
                 }
             }
-            __atomic_store_n(&t2_pending_prio_cnt, still_prio, __ATOMIC_RELEASE);
         }
         if (any_samples) {
             for (u32 vi = 0; vi < vc; vi++) {
@@ -5741,9 +5775,7 @@ static void *t2_worker_main(void *arg) {
                                    (ld->hits >= t2_hit_thresh) ||
                                    (fast_burst_ok && ld->hits >= 2U && (now - ld->first_hit_ms) <= fast_ms);
                     if (hot_now && ld->attempts < 2 && batch_n < batch_max) {
-                        ld->prio_eager_pending = false;
-                        ld->state = T2_COMPILING;
-                        ld->attempts++;
+                        t2_claim_locked(ld);
                         batch[batch_n++] = *ld;
                     }
                 }
@@ -5751,14 +5783,13 @@ static void *t2_worker_main(void *arg) {
             }
         }
         if (has_pic && batch_n < batch_max) {
-            u32 still_pending = 0;
             bool young_ic = false;
-            for (u32 b = 0; b < T2_BUCKETS; b++) {
+            for (u32 b = 0; b < T2_BUCKETS && batch_n < batch_max; b++) {
                 T2LoopDesc *arr = t2_buckets[b];
                 u32 cnt = t2_bucket_cnt[b];
                 if (!arr)
                     continue;
-                for (u32 i = 0; i < cnt; i++) {
+                for (u32 i = 0; i < cnt && batch_n < batch_max; i++) {
                     T2LoopDesc *ld = &arr[i];
                     if (ld->state != T2_IDLE || !ld->has_pending_ic)
                         continue;
@@ -5770,21 +5801,19 @@ static void *t2_worker_main(void *arg) {
                             break;
                         }
                     }
-                    if (ready && batch_n < batch_max) {
-                        ld->state = T2_COMPILING;
-                        ld->attempts++;
+                    if (ready) {
+                        t2_claim_locked(ld);
                         batch[batch_n++] = *ld;
                     } else if (now - ld->ic_wait_start_ms > 500ULL) {
-                        ld->has_pending_ic = false; // expire cold IC wait cleanly so idle sleep resumes
-                    } else {
-                        still_pending++;
-                        if (now - ld->ic_wait_start_ms < 5ULL)
-                            young_ic = true;
+                        ld->has_pending_ic = false;
+                        ld->ic_wait_start_ms = 0;
+                        __atomic_fetch_sub(&t2_pending_ic_cnt, 1U, __ATOMIC_RELEASE);
+                    } else if (now - ld->ic_wait_start_ms < 5ULL) {
+                        young_ic = true;
                     }
                 }
             }
-            __atomic_store_n(&t2_pending_ic_cnt, still_pending, __ATOMIC_RELEASE);
-            if (still_pending == 0)
+            if (!__atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_RELAXED))
                 poll_us = base_us;
             else if (young_ic)
                 poll_us = 200U;
@@ -5796,21 +5825,9 @@ static void *t2_worker_main(void *arg) {
             pthread_mutex_lock(&t2_meta_lock);
             T2LoopDesc *ld = t2_t1_map_find(batch[i].t1_idx);
             if (ld && ld->epoch == batch[i].epoch && ld->state == T2_COMPILING) {
-                if (res == T2_RES_DEFER_IC) {
-                    ld->state = T2_IDLE;
-                    if (ld->attempts > 0) ld->attempts--;
-                    ld->ic_defer_cnt++;
-                    if (!ld->has_pending_ic) {
-                        ld->has_pending_ic = true;
-                        ld->ic_wait_start_ms = t2_now_ms();
-                    }
+                t2_finish_locked(ld, res);
+                if (res == T2_RES_DEFER_IC)
                     poll_us = 200U;
-                } else {
-                    ld->has_pending_ic = false;
-                    ld->prio_eager_pending = false;
-                    ld->state = (res == T2_RES_PROMOTED) ? T2_PROMOTED : T2_REJECTED;
-                }
-                t2_recount_pending_ic_locked();
             }
             pthread_mutex_unlock(&t2_meta_lock);
         }
@@ -6049,8 +6066,10 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             ld->avx_cap = tr_avx_cap;
             ld->state = T2_IDLE;
             t2_bucket_cnt[b] = cnt + 1U;
+            // Moving a dead descriptor must not restore its removed map key.
             for (u32 k = ins; k <= cnt; k++)
-                t2_t1_map_insert(arr[k].t1_idx, b, k);
+                if (arr[k].state != T2_DEAD)
+                    t2_t1_map_insert(arr[k].t1_idx, b, k);
             t2_stat_registered++;
             if (ld->prio_tier >= 1)
                 aot_priority_note_page_matched();
@@ -6106,13 +6125,9 @@ void t2_on_kill(u32 t1_idx) {
     T2LoopDesc *ld = t2_t1_map_find(t1_idx);
     if (ld) {
         t2_kill_hist_note_locked(ld->key, ld->head_rip);
-        bool was_pic = ld->has_pending_ic || ld->prio_eager_pending;
-        ld->has_pending_ic = false;
-        ld->prio_eager_pending = false;
+        t2_clear_pending_locked(ld);
         ld->state = T2_DEAD;
         t2_t1_map_remove(t1_idx);
-        if (was_pic)
-            t2_recount_pending_ic_locked();
     }
     pthread_mutex_unlock(&t2_meta_lock);
 }
@@ -6145,6 +6160,7 @@ void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new
                             arr[i].has_pending_ic = false;
                             arr[i].prio_eager_pending = false;
                             arr[i].ic_defer_cnt = 0;
+                            arr[i].ic_wait_start_ms = 0;
                             arr[i].epoch = (new_epoch0 << 32) | (arr[i].epoch & 0xFFFFFFFFULL);
                         }
                     }
@@ -6185,14 +6201,9 @@ void t2_eager_promote_now(u32 t1_idx) {
     pthread_mutex_lock(&t2_meta_lock);
     T2LoopDesc *ld = t2_t1_map_find(t1_idx);
     if (ld && ld->state == T2_IDLE) {
-        bool had_prio = ld->prio_eager_pending;
-        ld->prio_eager_pending = false;
-        ld->state = T2_COMPILING;
-        ld->attempts++;
+        t2_claim_locked(ld);
         desc = *ld;
         found = true;
-        if (had_prio)
-            t2_recount_pending_ic_locked();
     }
     pthread_mutex_unlock(&t2_meta_lock);
     if (!found)
@@ -6202,19 +6213,11 @@ void t2_eager_promote_now(u32 t1_idx) {
     pthread_mutex_lock(&t2_meta_lock);
     ld = t2_t1_map_find(t1_idx);
     if (ld && ld->epoch == desc.epoch && ld->state == T2_COMPILING) {
+        t2_finish_locked(ld, res);
         if (res == T2_RES_DEFER_IC) {
-            ld->state = T2_IDLE;
-            if (ld->attempts > 0) ld->attempts--;
-            ld->ic_defer_cnt++;
-            ld->has_pending_ic = true;
-            ld->ic_wait_start_ms = t2_now_ms();
-            t2_recount_pending_ic_locked();
             t2_wake_gen++;
             pthread_cond_signal(&t2_wake_cond);
             need_worker = true;
-        } else {
-            ld->has_pending_ic = false;
-            ld->state = (res == T2_RES_PROMOTED) ? T2_PROMOTED : T2_REJECTED;
         }
     }
     pthread_mutex_unlock(&t2_meta_lock);

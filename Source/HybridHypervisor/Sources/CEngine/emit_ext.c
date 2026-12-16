@@ -7134,64 +7134,21 @@ static void ext_emit_madd_dot_pair256(int dst_lo, int dst_hi, int u_lo, int u_hi
     *br_done |= (u32)(tr_cc - br_done) & 0x3ffffffu;
 }
 
-// Conservative straight-line deadness proof: returns true iff VEC reg `r` is unconditionally
-// fully overwritten (all 256 bits via VEX write) by a subsequent OP_EXT insn before any read or branch.
-static bool ext_vec_dead_after(const Insn *list, int after_idx, int count, const bool *is_target, int r) {
-    u16 bit = (u16)(1u << r);
-    for (int k = after_idx + 1; k < count; k++) {
-        if (is_target && is_target[k])
+// No PcMap suppression follows this fusion. Only omit the intermediate
+// product if we can also consume its unconditional register clear now.
+// A memory overwrite is not a kill on its faulting path.
+static bool ext_clears_product(const Insn *in, int tmp, u8 width) {
+    if (in->op != OP_EXT || in->memop || in->vsib)
+        return false;
+    const ExtDecoded *ex = &in->ext;
+    if (ex->op_cnt != 3 || ex->op_bytes[0] != width ||
+        (ex->mnem != ZYDIS_MNEMONIC_VPXOR && ex->mnem != ZYDIS_MNEMONIC_VXORPS &&
+         ex->mnem != ZYDIS_MNEMONIC_VXORPD))
+        return false;
+    for (int k = 0; k < 3; k++)
+        if (ex->op_type[k] != EXT_OP_VEC || ex->op_reg[k] != tmp)
             return false;
-        const Insn *nk = &list[k];
-        if (nk->op != OP_EXT) {
-            if (nk->op == OP_SSE || nk->op == OP_X87 || nk->op == OP_JCC || nk->op == OP_JRCXZ ||
-                nk->op == OP_JMP || nk->op == OP_JMPI || nk->op == OP_CALL || nk->op == OP_CALLI ||
-                nk->op == OP_RET || insn_is_terminator(nk) || nk->op >= OP_SYSCALL)
-                return false;
-            continue;
-        }
-        const ExtDecoded *ex = &nk->ext;
-        ZydisMnemonic m = (ZydisMnemonic)ex->mnem;
-        if (nk->vsib)
-            return false;
-        // Check if any source operand reads `r`.
-        int fma_o = 0, fma_k = 0;
-        bool fma_s = false, fma_d = false;
-        bool op0_reads = is_fma_mnemonic(m, &fma_o, &fma_k, &fma_s, &fma_d) ||
-                         (vnni_kind(m) != 0) ||
-                         m == ZYDIS_MNEMONIC_VPTEST || m == ZYDIS_MNEMONIC_VTESTPS ||
-                         m == ZYDIS_MNEMONIC_VTESTPD || m == ZYDIS_MNEMONIC_VUCOMISS ||
-                         m == ZYDIS_MNEMONIC_VUCOMISD || m == ZYDIS_MNEMONIC_VCOMISS ||
-                         m == ZYDIS_MNEMONIC_VCOMISD || m == ZYDIS_MNEMONIC_VPCMPISTRI;
-        for (u8 j = 0; j < ex->op_cnt; j++) {
-            if (ex->op_type[j] != EXT_OP_VEC)
-                continue;
-            if ((j > 0 || op0_reads) && ex->op_reg[j] == (u8)r)
-                return false;
-        }
-        if (m == ZYDIS_MNEMONIC_VZEROALL)
-            return true;
-        // Full 256-bit VEX overwrite (any VEX write to XMM or YMM overwrites/zeroes full YMM).
-        if (!op0_reads && ex->op_cnt >= 2 && ex->op_type[0] == EXT_OP_VEC && ex->op_reg[0] == (u8)r &&
-            (is_lanewise_vex(m) ||
-             m == ZYDIS_MNEMONIC_VMOVDQU || m == ZYDIS_MNEMONIC_VMOVDQA ||
-             m == ZYDIS_MNEMONIC_VMOVUPS || m == ZYDIS_MNEMONIC_VMOVAPS ||
-             m == ZYDIS_MNEMONIC_VMOVUPD || m == ZYDIS_MNEMONIC_VMOVAPD ||
-             m == ZYDIS_MNEMONIC_VLDDQU || m == ZYDIS_MNEMONIC_VPBROADCASTB ||
-             m == ZYDIS_MNEMONIC_VPBROADCASTW || m == ZYDIS_MNEMONIC_VPBROADCASTD ||
-             m == ZYDIS_MNEMONIC_VPBROADCASTQ || m == ZYDIS_MNEMONIC_VBROADCASTSS ||
-             m == ZYDIS_MNEMONIC_VBROADCASTSD || m == ZYDIS_MNEMONIC_VBROADCASTI128 ||
-             m == ZYDIS_MNEMONIC_VBROADCASTF128 ||
-             m == ZYDIS_MNEMONIC_VPMOVSXBW || m == ZYDIS_MNEMONIC_VPMOVSXBD ||
-             m == ZYDIS_MNEMONIC_VPMOVSXBQ || m == ZYDIS_MNEMONIC_VPMOVSXWD ||
-             m == ZYDIS_MNEMONIC_VPMOVSXWQ || m == ZYDIS_MNEMONIC_VPMOVSXDQ ||
-             m == ZYDIS_MNEMONIC_VPMOVZXBW || m == ZYDIS_MNEMONIC_VPMOVZXBD ||
-             m == ZYDIS_MNEMONIC_VPMOVZXBQ || m == ZYDIS_MNEMONIC_VPMOVZXWD ||
-             m == ZYDIS_MNEMONIC_VPMOVZXWQ || m == ZYDIS_MNEMONIC_VPMOVZXDQ)) {
-            (void)bit;
-            return true;
-        }
-    }
-    return false;
+    return true;
 }
 
 static bool ymm_cache_can_hold_regs_limit(u16 hi_mask, int lim) {
@@ -7227,7 +7184,7 @@ static bool ymm_reg_is_pinned(int xreg) {
 }
 
 bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_target, int *out_consumed) {
-    if (tr_is_fp_trap())
+    if (!tr_avx_cap || tr_is_fp_trap())
         return false;
     if (!tr_has_isa_i8mm && !tr_has_isa_dp)
         return false;
@@ -7250,6 +7207,9 @@ bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
         return false;
     u8 vbytes = e0->op_bytes[0];
     if ((vbytes != 16 && vbytes != 32) || e1->op_bytes[0] != vbytes)
+        return false;
+    // Let emit_ext perform the first-write transition, including after VZEROUPPER.
+    if (vbytes == 32 && (!tr_avx_active || !ext_ymm_armed))
         return false;
     if (e0->op_type[0] != EXT_OP_VEC || e0->op_type[1] != EXT_OP_VEC ||
         (e0->op_type[2] != EXT_OP_VEC && e0->op_type[2] != EXT_OP_MEM))
@@ -7277,8 +7237,9 @@ bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
     bool accum = false;
     int dst_reg = tmp;
     int consumed = 2;
-    if (!tr_precise_flags && idx + 2 < count && !(is_target && is_target[idx + 2]) &&
-        in1->next == list[idx + 2].rip) {
+    if (!tr_precise_flags && idx + 3 < count &&
+        !(is_target && (is_target[idx + 2] || is_target[idx + 3])) &&
+        in1->next == list[idx + 2].rip && list[idx + 2].next == list[idx + 3].rip) {
         const Insn *in2 = &list[idx + 2];
         const ExtDecoded *e2 = &in2->ext;
         if (in2->op == OP_EXT && (ZydisMnemonic)e2->mnem == ZYDIS_MNEMONIC_VPADDD &&
@@ -7290,10 +7251,10 @@ bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
             else if (e2->op_reg[2] == (u8)tmp && e2->op_reg[1] != (u8)tmp && e2->op_reg[0] == e2->op_reg[1])
                 acc = e2->op_reg[1];
             if (acc >= 0 && !ymm_reg_is_pinned(tmp) &&
-                ext_vec_dead_after(list, idx + 2, count, is_target, tmp)) {
+                ext_clears_product(&list[idx + 3], tmp, vbytes)) {
                 accum = true;
                 dst_reg = acc;
-                consumed = 3;
+                consumed = 4;
             }
         }
     }
@@ -7308,6 +7269,10 @@ bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
         int s = s_is_vec ? s_reg : ext_vec_src128(in0, 2, V_MEM);
         ext_emit_madd_dot_lane128(dst_reg, u_reg, s, ones_reg, accum, ones_known);
         ymm_zero_hi(dst_reg);
+        if (accum) {
+            VEORQ(tmp, tmp, tmp);
+            ymm_zero_hi(tmp);
+        }
         u16 clr = (u16)((1u << dst_reg) | (1u << tmp));
         ymm_allones128_mask &= (u16)~clr;
         ymm_allones256_mask &= (u16)~clr;
@@ -7352,7 +7317,7 @@ bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
         ext_emit_madd_dot_pair256(dst_reg, dst_hi, u_reg, u_hi, s_lo, s_hi, ones_reg, ones_hi, accum, ones_known);
         const YmmInsnHint *saved_hint = ymm_cur_hint;
         if (ymm_cur_hint)
-            ymm_cur_hint = saved_hint + (consumed - 1);
+            ymm_cur_hint = saved_hint + (accum ? 2 : 1); // instruction writing dst_reg
         ymm_cache_mark_written(dst_reg);
         ymm_cur_hint = saved_hint;
     } else {
@@ -7373,6 +7338,10 @@ bool ext_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
             ymm_zero_mask &= (u16)~(1u << dst_reg);
     }
 
+    if (accum) {
+        VEORQ(tmp, tmp, tmp);
+        ymm_zero_hi(tmp);
+    }
     u16 clr = (u16)((1u << dst_reg) | (1u << tmp));
     ymm_allones128_mask &= (u16)~clr;
     ymm_allones256_mask &= (u16)~clr;
@@ -7540,7 +7509,7 @@ static void ext_emit_sxt_sdot_lane(int dst, int n, int s_masked_t0, bool accum) 
 bool ext_try_emit_sxt_madd_dot(const Insn *list, int idx, int count, const bool *is_target,
                                int *out_consumed, int *out_dead_until) {
     *out_dead_until = -1;
-    if (tr_is_fp_trap() || !tr_has_isa_dp || !tr_opt_sdot_gemm)
+    if (!tr_avx_cap || tr_is_fp_trap() || !tr_has_isa_dp || !tr_opt_sdot_gemm)
         return false;
     const Insn *in0 = &list[idx];
     if (in0->op != OP_EXT || in0->memop)
@@ -7550,6 +7519,8 @@ bool ext_try_emit_sxt_madd_dot(const Insn *list, int idx, int count, const bool 
         return false;
     u8 vbytes = e0->op_bytes[0];
     if (vbytes != 16 && vbytes != 32)
+        return false;
+    if (vbytes == 32 && (!tr_avx_active || !ext_ymm_armed))
         return false;
     if (e0->op_type[0] != EXT_OP_VEC || e0->op_type[1] != EXT_OP_VEC || e0->op_type[2] != EXT_OP_VEC)
         return false;
