@@ -22,7 +22,7 @@ extern "C" {
 
 #define AOT_MAGIC_STR "HVDBTAOT"
 #define AOT_FORMAT_VERSION 2U
-#define AOT_EMITTER_EPOCH 33U
+#define AOT_EMITTER_EPOCH 34U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU
@@ -245,10 +245,22 @@ typedef struct {
 
 typedef struct AotCache AotCache;
 
+// Process-wide emitter switches have their own ABI field. Keep the
+// per-block mode/flags for changes that can occur while the VM runs.
+#define AOT_PROCESS_NO_YMM_CACHE  (1ULL << 0)
+#define AOT_PROCESS_X87_FAST      (1ULL << 1)
+#define AOT_PROCESS_NO_X87_RES    (1ULL << 2)
+#define AOT_PROCESS_NO_X87_FOLD   (1ULL << 3)
+#define AOT_PROCESS_T2_NO_BORROW64 (1ULL << 4)
+#define AOT_PROCESS_T2_NO_IV_FOLD (1ULL << 5)
+#define AOT_PROCESS_T2_NO_LDP     (1ULL << 6)
+#define AOT_PROCESS_T2_NO_LICM    (1ULL << 7)
+#define AOT_PROCESS_T2_NO_SCHED   (1ULL << 8)
+
 // ---- Fast XXHash64 & Translator ABI Fingerprint ----
 uint64_t aot_xxh64(const void *data, size_t len, uint64_t seed);
 uint64_t aot_hash_page(const void *page4096);
-uint64_t aot_compute_abi_hash(uint64_t build_stamp);
+uint64_t aot_compute_abi_hash(uint64_t build_stamp, uint64_t process_modes);
 
 // ---- Lock-Free Read-Only Priority Page Hash Registry ----
 extern bool aot_prio_active_flag;

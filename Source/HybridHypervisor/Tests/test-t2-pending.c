@@ -19,6 +19,143 @@ static void register_at(u32 key, u32 word) {
     assert(t2_t1_map_find(key)->entry_word == word);
 }
 
+// Simulate the monitor's ring producer and claim real descriptors without
+// starting the worker, compiling guest code, or depending on host timing.
+static void enqueue_samples(u32 vi, u32 start, u32 count) {
+    EngineCtx *ctx = (EngineCtx *)((u8 *)t2_ctx + vi * CTX_SLOT);
+    for (u32 i = 0; i < count; ++i) {
+        u32 head = ctx->t2_sample_head;
+        u32 word = t2_t1_map_find(start + i)->entry_word;
+        ctx->t2_sample_ring[head & (T2_SAMPLE_RING - 1U)] = PRIV_VA + OFF_CC + 4ULL * word;
+        __atomic_store_n(&ctx->t2_sample_head, head + 1U, __ATOMIC_RELEASE);
+    }
+}
+
+static void reset_jobs(void) {
+    t2_on_flush(true, -1, false, 3, 2);
+    memset(t2_ctx, 0, 2 * CTX_SLOT);
+    memset(t2_sample_tail, 0, sizeof t2_sample_tail);
+    t2_stat_samples = t2_stat_batch_backlog = t2_stat_ring_overrun = 0;
+    for (u32 i = 0; i < 96; ++i) register_at(i, i * 5);
+}
+
+static void collect(T2SampleCursor *cursor, int expected, bool backlog) {
+    T2LoopDesc batch[16];
+    pthread_mutex_lock(&t2_meta_lock);
+    int n = t2_collect_batch_locked(batch, t2_old_promo ? 4 : 16, 2,
+                                    t2_pending_prio_cnt != 0, true, 1000, cursor);
+    assert(n == expected && cursor->backlog == backlog);
+    for (int i = 0; i < n; ++i) {
+        T2LoopDesc *ld = t2_t1_map_find(batch[i].t1_idx);
+        assert(ld && ld->state == T2_COMPILING && ld->attempts == 1);
+        t2_finish_locked(ld, T2_RES_PROMOTED);
+    }
+    check_counts();
+    pthread_mutex_unlock(&t2_meta_lock);
+}
+
+static void check_priority_policy(void) {
+    T2RegionPages rp = {.n_pages = 1, .prio_tier = 2};
+    t2_configure_priority(4096, NULL);
+    assert(!t2_limit_priority && t2_allow_prio_max(2));
+    assert(t2_aot_region_flags(&rp) == AOT_FLAG_T2_PRIO_MAX);
+    rp.n_pages = 2;
+    assert(t2_aot_region_flags(&rp) == (AOT_FLAG_T2_PRIO_MAX | AOT_FLAG_T2_MULTIPAGE));
+    t2_configure_priority(4097, NULL);
+    assert(t2_limit_priority && !t2_allow_prio_max(2));
+    assert(t2_aot_region_flags(&rp) == AOT_FLAG_T2_MULTIPAGE);
+    rp.n_pages = 1;
+    assert(t2_aot_region_flags(&rp) == 0);
+
+    // A large table must not demote priority samples to normal samples.
+    // Disable fast-burst promotion so there is only one reason to claim.
+    reset_jobs();
+    t2_old_promo = true;
+    T2SampleCursor cursor = {0};
+    t2_t1_map_find(1)->prio_tier = 1;
+    t2_t1_map_find(2)->prio_tier = 2;
+    enqueue_samples(0, 0, 3);
+    collect(&cursor, 2, false);
+    assert(t2_t1_map_find(0)->state == T2_IDLE);
+    assert(t2_t1_map_find(1)->state == T2_PROMOTED && t2_t1_map_find(1)->hits == 1);
+    assert(t2_t1_map_find(2)->state == T2_PROMOTED && t2_t1_map_find(2)->hits == 1);
+    t2_old_promo = false;
+
+    t2_configure_priority(76416, "0"); // Presence alone restores the old override.
+    assert(!t2_limit_priority && t2_aot_region_flags(&rp) == AOT_FLAG_T2_PRIO_MAX);
+    rp.prio_tier = 1;
+    assert(!t2_allow_prio_max(1) && t2_aot_region_flags(&rp) == 0);
+    rp.prio_tier = 0;
+    assert(!t2_allow_prio_max(0) && t2_aot_region_flags(&rp) == 0);
+    t2_configure_priority(0, NULL);
+    assert(!t2_limit_priority);
+}
+
+static void check_sample_batches(void) {
+    t2_ctx = calloc(2, CTX_SLOT);
+    assert(t2_ctx);
+    check_priority_policy();
+    T2SampleCursor cursor = {0};
+
+    // Seventeen one-shot loops. A full batch must leave #17 unconsumed.
+    reset_jobs();
+    enqueue_samples(0, 0, 17);
+    collect(&cursor, 16, true);
+    assert(t2_sample_tail[0] == 16 && t2_t1_map_find(16)->hits == 0);
+    collect(&cursor, 1, false);
+    assert(t2_stat_samples == 17 && t2_stat_batch_backlog == 1);
+    for (u32 i = 0; i < 17; ++i)
+        assert(t2_t1_map_find(i)->state == T2_PROMOTED && t2_t1_map_find(i)->hits == 1);
+
+    // Exactly full at a ring boundary. Even if vCPU 0 refills immediately,
+    // the single vCPU 1 hit must run in the next batch.
+    reset_jobs();
+    cursor = (T2SampleCursor){0};
+    enqueue_samples(0, 0, 16);
+    enqueue_samples(1, 32, 1);
+    collect(&cursor, 16, true);
+    enqueue_samples(0, 16, 16);
+    collect(&cursor, 16, true);
+    assert(t2_sample_tail[0] == 31 && t2_sample_tail[1] == 1);
+    assert(t2_t1_map_find(32)->state == T2_PROMOTED);
+    collect(&cursor, 1, false);
+
+    // Priority and sampled work both make progress. A duplicate across
+    // rings and a sample of an already claimed priority job cost no slots.
+    reset_jobs();
+    cursor = (T2SampleCursor){0};
+    for (u32 i = 40; i < 60; ++i) {
+        t2_t1_map_find(i)->prio_eager_pending = true;
+        ++t2_pending_prio_cnt;
+    }
+    enqueue_samples(0, 40, 1);
+    enqueue_samples(0, 0, 24);
+    enqueue_samples(1, 0, 1);
+    enqueue_samples(1, 24, 1);
+    collect(&cursor, 16, true);
+    assert(t2_pending_prio_cnt == 12 && t2_sample_tail[0] == 9);
+    collect(&cursor, 16, true);
+    assert(t2_pending_prio_cnt == 4 && t2_sample_tail[1] == 2);
+    collect(&cursor, 13, false);
+    assert(!t2_pending_prio_cnt && t2_stat_samples == 27);
+
+    // Distinguish producer overwrite from a deferred batch, including
+    // unsigned head wrap. Keep the legacy four-job limit for sampled work.
+    reset_jobs();
+    cursor = (T2SampleCursor){0};
+    t2_old_promo = true;
+    t2_ctx->t2_sample_head = t2_sample_tail[0] = ~0U - 2U;
+    for (u32 i = 0; i <= T2_SAMPLE_RING; ++i) t2_t1_map_find(i)->prio_tier = 1;
+    enqueue_samples(0, 0, T2_SAMPLE_RING + 1);
+    for (u32 i = 0; i < T2_SAMPLE_RING; i += 4)
+        collect(&cursor, 4, i + 4 != T2_SAMPLE_RING);
+    assert(t2_stat_ring_overrun == 1 && t2_stat_samples == T2_SAMPLE_RING);
+    assert(t2_t1_map_find(0)->hits == 0 && t2_t1_map_find(T2_SAMPLE_RING)->hits == 1);
+    t2_old_promo = false;
+    free(t2_ctx);
+    t2_ctx = NULL;
+}
+
 int main(void) {
     t2_is_enabled = true;
     mach_timebase_info(&t2_tb);
@@ -68,7 +205,8 @@ int main(void) {
     assert(!t2_pending_ic_cnt && !t2_pending_prio_cnt);
     t2_on_flush(true, -1, false, 3, 2);
     assert(!t2_t1_map_find(1));
+    check_sample_batches();
     free(t2_t1_map);
     free(t2_buckets[0]);
-    puts("PASS Tier-2 pending counters, invalidation and out-of-order registration");
+    puts("PASS Tier-2 pending counters, invalidation, out-of-order registration, sample scheduling and AOT priority flags");
 }

@@ -251,7 +251,7 @@ bool ext_insn_is_pure_gpr(u16 mnem);
 extern _Thread_local int tr_cpl;
 extern _Thread_local bool tr_compat; // the block being built is 32-bit user code
 extern _Thread_local bool tr_t2_mode; // true on Tier-2 background optimizer thread
-extern _Thread_local bool tr_t2_same_page_mem; // true while emitting same-page-guarded T2 fast path
+extern _Thread_local bool tr_t2_same_page_mem; // true only when this T2 memory operand has a page guard
 extern _Thread_local bool tr_single_step; // true while compiling a single-step fallback block
 static inline void E(u32 v) { *tr_cc++ = v; }
 
@@ -315,9 +315,11 @@ bool t2_x87_res_enabled(void);
 bool t2_multipage_enabled(void);
 bool t2_ic_enabled(void);
 bool t2_aot_direct_enabled(void);
+u16 t2_aot_region_flags(const T2RegionPages *rp);
 void t2_note_aot_direct(bool is_multipage);
 void t2_mark_promoted(u32 t1_idx);
 u16 t2_ablation_flags(void);
+u64 t2_process_modes(void);
 void t2_eager_promote_now(u32 t1_idx);
 void t2_trigger_priority_promote(u32 t1_idx);
 void t2_quiesce_for_exit(void);
@@ -343,7 +345,7 @@ u8 tr_insn_reads(const Insn *in);
 void tr_update_zext(const Insn *in);
 bool tr_ad_page_safe_op(u8 op);
 bool tr_is_monitor_or_stop_op(u8 op);
-bool tr_try_emit_pair64(const Insn *in, const Insn *nx, int live_next);
+bool tr_try_emit_pair64(const Insn *in, const Insn *nx, int live_next, bool pair_page_safe);
 
 // ---- AArch64 encoders, integer ----
 static inline void add_imm(int sf, int sub, int s, int rd, int rn, u32 imm) {
@@ -585,11 +587,12 @@ extern bool tr_aot_active;
 extern _Thread_local AotCapture tr_aot_cap;
 extern _Thread_local u32 *tr_aot_block_start;
 u32 t2_ablation_bits(void);
-void tr_aot_record_t2(u64 frame0, u64 head_rip, u8 cpl, bool compat,
+void tr_aot_record_t2(u64 frame0, const u8 snapshot[4096], u64 head_rip, u8 cpl, bool compat,
                       const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
                       const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
                       const AotCapture *cap);
-void tr_aot_record_t2_mp(const T2RegionPages *rp, u64 head_rip, u64 pcm_base_rip, u8 cpl, bool compat,
+void tr_aot_record_t2_mp(const T2RegionPages *rp, const u8 *const *expected,
+                         u64 head_rip, u64 pcm_base_rip, u8 cpl, bool compat,
                          const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
                          const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
                          const AotCapture *cap);

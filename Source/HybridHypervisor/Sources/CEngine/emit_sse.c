@@ -959,10 +959,10 @@ static void emit_sse41(const Insn *in, int live) {
         static const u8 kind[6] = {3, 2, 1, 3, 2, 3}, from[6] = {0, 0, 0, 1, 1, 2}, to[6] = {1, 2, 3, 2, 3, 3};
         int k = opc & 7, s = src_op(in, kind[k], false);
         u32 base = opc < 0x30 ? 0x0F00A400u : 0x2F00A400u;
-        vmov(V_S0, s);
-        for (int w = from[k]; w < to[k]; w++)
-            RR(base | 1u << (19 + w), V_S0, V_S0);
-        vmov(d, V_S0);
+        for (int w = from[k]; w < to[k]; ++w) {
+            RR(base | (1u << (19 + w)), d, s);
+            s = d;
+        }
         return;
     }
     if (opc == 0x2A) { // movntdqa

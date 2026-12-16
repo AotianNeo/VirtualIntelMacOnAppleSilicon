@@ -288,6 +288,8 @@ static u32 t2_sample_tail[MAX_VCPUS];
 // Diagnostics (relaxed counters).
 static u64 t2_stat_registered;
 static u64 t2_stat_samples;
+static u64 t2_stat_batch_backlog;
+static u64 t2_stat_ring_overrun;
 static u64 t2_stat_compiled;
 static u64 t2_stat_promoted;
 static u64 t2_stat_unrolled;
@@ -484,6 +486,15 @@ u32 t2_ablation_bits(void) {
     if (t2_max96) b |= AOT_MODE_T2_MAX96;
     if (t2_no_wide_pool) b |= AOT_MODE_T2_NO_WIDE_POOL;
     return b;
+}
+u64 t2_process_modes(void) {
+    u64 modes = 0;
+    if (t2_no_borrow64) modes |= AOT_PROCESS_T2_NO_BORROW64;
+    if (t2_no_iv_fold) modes |= AOT_PROCESS_T2_NO_IV_FOLD;
+    if (t2_no_ldp) modes |= AOT_PROCESS_T2_NO_LDP;
+    if (t2_no_licm) modes |= AOT_PROCESS_T2_NO_LICM;
+    if (t2_no_sched) modes |= AOT_PROCESS_T2_NO_SCHED;
+    return modes;
 }
 u16 t2_ablation_flags(void) {
     u16 f = 0;
@@ -1479,7 +1490,11 @@ fail:
 }
 
 // Unified consecutive LDP/STP pairing for 64/32-bit GPR MOV and 128-bit/64-bit SIMD loads & stores.
-static bool t2_try_emit_ldp_stp_pair(const Insn *in, const Insn *nx) {
+static bool t2_try_emit_ldp_stp_pair(const Insn *in, const Insn *nx, u8 guard, u8 next_guard) {
+    // One host PC cannot describe two guest faults. A checked loop may
+    // still have invariant memory operands outside all checked ranges.
+    if (!guard || guard != next_guard)
+        return false;
     if (t2_no_ldp || tr_precise_flags)
         return false;
     if (in->seg || nx->seg || in->riprel || nx->riprel || t2_addr32_bad(in) || t2_addr32_bad(nx) ||
@@ -1487,8 +1502,6 @@ static bool t2_try_emit_ldp_stp_pair(const Insn *in, const Insn *nx) {
         in->no_index != nx->no_index)
         return false;
     if (!in->no_index && (in->index != nx->index || in->scale != nx->scale))
-        return false;
-    if (!(tr_cpl == 3 || in->base == 4 || in->base == 5 || tr_t2_same_page_mem))
         return false;
 
     // 1) GPR 64-bit / 32-bit MOV pairing (LDP X/W, STP X/W)
@@ -1498,7 +1511,7 @@ static bool t2_try_emit_ldp_stp_pair(const Insn *in, const Insn *nx) {
         int sz = in->sz;
         i64 d1 = in->disp, d2 = nx->disp;
         bool fwd_pair = (d2 == d1 + sz);
-        bool rev_pair = tr_t2_same_page_mem && (d1 == d2 + sz);
+        bool rev_pair = (d1 == d2 + sz);
         if (!fwd_pair && !rev_pair)
             return false;
         i64 lo_disp = fwd_pair ? d1 : d2;
@@ -1538,7 +1551,7 @@ static bool t2_try_emit_ldp_stp_pair(const Insn *in, const Insn *nx) {
         int sz = (int)b1;
         i64 d1 = in->disp, d2 = nx->disp;
         bool fwd_pair = (d2 == d1 + sz);
-        bool rev_pair = tr_t2_same_page_mem && (d1 == d2 + sz);
+        bool rev_pair = (d1 == d2 + sz);
         if (!fwd_pair && !rev_pair)
             return false;
         if (ld1 && v1 == v2)
@@ -1768,17 +1781,24 @@ static int t2_find_ic_site(const T2RegionPages *rp, u64 rip) {
 
 #define T2_WORD_NOP 0xD503201Fu
 
-static inline bool t2_prio_table_is_bloated(void) {
-    AotPriorityStats ps = aot_priority_get_stats();
-    return (ps.pages_loaded > 4096ULL && !getenv("LC_HVDBT_PRIO_UNBOUNDED"));
+// Large priority tables keep first-sample promotion but skip the eager
+// queue and the larger region/unroll budgets. The registry is read-only
+// after aot_priority_init_from_env() and is rebuilt before each t2_init().
+static bool t2_limit_priority;
+
+static void t2_configure_priority(u64 pages, const char *unbounded) {
+    // Historically the presence of the override (including "0") opts in.
+    t2_limit_priority = pages > 4096ULL && unbounded == NULL;
 }
 
 static inline bool t2_allow_prio_max(u8 prio_tier) {
-    if (prio_tier != 2)
-        return false;
-    if (t2_prio_table_is_bloated())
-        return false;
-    return true;
+    return prio_tier == 2 && !t2_limit_priority;
+}
+
+u16 t2_aot_region_flags(const T2RegionPages *rp) {
+    // Both lookup and publication must describe the actual codegen policy.
+    return (u16)((rp->n_pages > 1 ? AOT_FLAG_T2_MULTIPAGE : 0U) |
+                 (t2_allow_prio_max(rp->prio_tier) ? AOT_FLAG_T2_PRIO_MAX : 0U));
 }
 
 // Decode a clean single-entry loop (up to 3 distinct 4KB pages) OR acyclic hot superblock/diamond starting at head_rip.
@@ -3479,6 +3499,10 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     T2FoldIv fold_ivs[T2_MAX_FOLD_IV];
     int fold_iv_cnt = 0;
     T2PageCheck pg_checks[4];
+    // A nonzero ID identifies the single runtime check that covers all
+    // copies of this operand. Index by original body position so the
+    // association survives load scheduling and latch elimination.
+    u8 body_pg_guard[T2_MAX_BODY_INSNS] = {0};
     int pg_check_cnt = 0;
     bool iv_fold_active = false;
     bool iv_counted_latch = false;
@@ -3678,7 +3702,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 }
             }
 
-            // Build same-page checks covering EVERY memory access in body[0..bcnt-1] across copies 0..U-1.
+            // Build page checks for IV-dependent accesses across all copies.
             if (fold_iv_cnt > 0) {
                 u16 iv_mask = 0;
                 for (int m = 0; m < fold_iv_cnt; m++)
@@ -3722,7 +3746,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                         if (!in->no_base && in->base == fold_ivs[m].reg)
                             per_iter_delta += fold_ivs[m].step;
                         if (!in->no_index && in->index == fold_ivs[m].reg)
-                            per_iter_delta += fold_ivs[m].step << in->scale;
+                            per_iter_delta += fold_ivs[m].step * (1LL << in->scale);
                     }
                     int mb = t2_mem_access_bytes(in);
                     i64 d0 = in->disp;
@@ -3738,11 +3762,13 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                     }
                     if (found < 0) {
                         if (pg_check_cnt >= 4) { pg_ok = false; break; }
+                        found = pg_check_cnt;
                         pg_checks[pg_check_cnt++] = (T2PageCheck){chk_base, chk_idx, in->no_index ? 0 : in->scale, lo, hi};
                     } else {
                         if (lo < pg_checks[found].min_off) pg_checks[found].min_off = lo;
                         if (hi > pg_checks[found].max_end) pg_checks[found].max_end = hi;
                     }
+                    body_pg_guard[j] = (u8)(found + 1);
                 }
                 for (int g = 0; g < pg_check_cnt; g++) {
                     i64 span = pg_checks[g].max_end - pg_checks[g].min_off;
@@ -3838,7 +3864,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                                     if (!ulist[idx].no_base && ulist[idx].base == fold_ivs[m].reg)
                                         adj += dlt;
                                     if (!ulist[idx].no_index && ulist[idx].index == fold_ivs[m].reg)
-                                        adj += dlt << ulist[idx].scale;
+                                        adj += dlt * (1LL << ulist[idx].scale);
                                 }
                                 ulist[idx].disp += adj;
                             }
@@ -4393,7 +4419,6 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     int pcmap_suppress_until = -1;
     int local_ldp_stp = 0;
     int local_pair64 = 0;
-    tr_t2_same_page_mem = iv_fold_active;
 
     for (int i = 0; i < ucnt; i++) {
         if ((u32)(tr_cc - local_buf) >= T2_MAX_CODE_WORDS - 512) {
@@ -4402,6 +4427,8 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
         }
         const Insn *in = &ulist[i];
         u8 kind = u_kind[i];
+        u8 guard = iv_fold_active && !u_in_callee[i] ? body_pg_guard[u_orig_body_idx[i]] : 0;
+        tr_t2_same_page_mem = guard != 0;
         if (u_skip_nop[i]) {
             insn_arm[i] = tr_cc;
             continue;
@@ -4553,7 +4580,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
         }
         // Unified consecutive LDP/STP pairing (64/32-bit GPR X/W, 128-bit SIMD Q, 64-bit scalar FP D).
         // Runs outside next_same_seq so scheduled loads brought adjacent and loads separated by skipped IV NOPs also pair!
-        if (!fused && !has_stk_chk && tr_opt_peep && !t2_no_ldp && kind == T2_K_NORMAL && sk_in < 0 && !is_licm_i) {
+        if (guard && !fused && !has_stk_chk && tr_opt_peep && !t2_no_ldp && kind == T2_K_NORMAL && sk_in < 0 && !is_licm_i) {
             int nx_i = i + 1;
             bool path_ok = (u_fall[i] == nx_i);
             while (path_ok && nx_i < ucnt && u_skip_nop[nx_i]) {
@@ -4573,7 +4600,8 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 int sk_nx_p = -1;
                 if (!(u_in_callee[nx_i] && stk_base == 4))
                     sk_nx_p = t2_match_stk_slot(&ulist[nx_i], stk_base, stk_slots, stk_cnt);
-                if (!is_licm_nx && !body_stk_chk[ob_nx] && sk_nx_p < 0 && t2_try_emit_ldp_stp_pair(in, &ulist[nx_i])) {
+                if (!is_licm_nx && !body_stk_chk[ob_nx] && sk_nx_p < 0 && !u_in_callee[nx_i] &&
+                    t2_try_emit_ldp_stp_pair(in, &ulist[nx_i], guard, body_pg_guard[ob_nx])) {
                     local_ldp_stp++;
                     for (int k = i + 1; k <= nx_i; k++)
                         insn_arm[k] = insn_arm[i];
@@ -4857,7 +4885,9 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 fused = true;
             }
             // 6) 32-bit 64-bit integer-pair fusion (ADD+ADC, SUB+SBB, SHLD+SHL, SHRD+SHR/SAR)
-            if (!fused && t2_pair64_enabled() && tr_try_emit_pair64(&eff, &nx_eff, live_after[i + 1])) {
+            if (!fused && t2_pair64_enabled() &&
+                tr_try_emit_pair64(&eff, &nx_eff, live_after[i + 1],
+                                   guard && !u_in_callee[i + 1] && guard == body_pg_guard[u_orig_body_idx[i + 1]])) {
                 local_pair64++;
                 tr_update_zext(&eff);
                 tr_update_zext(&nx_eff);
@@ -5519,7 +5549,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                                stub_reloc_cnt ? stub_relocs : NULL, stub_reloc_cnt);
     if (ok) {
         if (allow_t2_aot && tr_aot_active && tr_aot_cap.active && !tr_aot_cap.ineligible) {
-            tr_aot_record_t2_mp(&d->rp, d->head_rip, pcm_base_rip, d->cpl, d->compat,
+            tr_aot_record_t2_mp(&d->rp, snap_ptrs, d->head_rip, pcm_base_rip, d->cpl, d->compat,
                                 local_buf, code_words, local_pcm, pcm_cnt,
                                 &tmeta, bail_sites, bail_cnt, &tr_aot_cap);
         }
@@ -5637,6 +5667,109 @@ static void t2_recount_pending_ic_locked(void) {
     __atomic_store_n(&t2_pending_prio_cnt, prio_cnt, __ATOMIC_RELEASE);
 }
 
+typedef struct {
+    u32 next_vcpu;
+    bool backlog;
+} T2SampleCursor;
+
+// Caller holds t2_meta_lock. Only retain ring positions between batches;
+// descriptor addresses can change during publication or invalidation.
+static int t2_collect_batch_locked(T2LoopDesc batch[16], int batch_max, u32 vc,
+                                   bool has_prio_now, bool any_samples, u64 now,
+                                   T2SampleCursor *cursor) {
+    u64 win_ms = t2_old_promo ? T2_OLD_WINDOW_MS : t2_steady_win_ms;
+    u64 fast_ms = t2_fast_win_ms;
+    bool fast_burst_ok = !t2_old_promo && !t2_thresh_overridden && (fast_ms <= 500ULL);
+    int batch_n = 0;
+    // Keep the original priority-only cap, including the shutdown drain.
+    // A continuous priority stream must still leave room for sampled loops.
+    const int prio_batch_max = any_samples ? batch_max / 2 : 16;
+    cursor->backlog = false;
+
+    if (has_prio_now) {
+        for (u32 b = 0; b < T2_BUCKETS && batch_n < prio_batch_max; b++) {
+            T2LoopDesc *arr = t2_buckets[b];
+            u32 cnt = t2_bucket_cnt[b];
+            if (!arr)
+                continue;
+            for (u32 i = 0; i < cnt && batch_n < prio_batch_max; i++) {
+                T2LoopDesc *ld = &arr[i];
+                if (ld->state != T2_IDLE || !ld->prio_eager_pending)
+                    continue;
+                if (ld->attempts < 2) {
+                    t2_claim_locked(ld);
+                    batch[batch_n++] = *ld;
+                } else {
+                    ld->prio_eager_pending = false;
+                    __atomic_fetch_sub(&t2_pending_prio_cnt, 1U, __ATOMIC_RELEASE);
+                }
+            }
+        }
+    }
+    if (any_samples) {
+        u32 first = cursor->next_vcpu < vc ? cursor->next_vcpu : 0;
+        for (u32 step = 0; step < vc; step++) {
+            u32 vi = first + step;
+            if (vi >= vc) vi -= vc;
+            const EngineCtx *vc_ctx = (const EngineCtx *)((const u8 *)t2_ctx + (u64)vi * CTX_SLOT);
+            u32 head = __atomic_load_n(&vc_ctx->t2_sample_head, __ATOMIC_ACQUIRE);
+            u32 tail = __atomic_load_n(&t2_sample_tail[vi], __ATOMIC_RELAXED);
+            if (head == tail)
+                continue;
+            if (batch_n == batch_max) {
+                cursor->backlog = true;
+                break;
+            }
+            if (head - tail > T2_SAMPLE_RING) {
+                __atomic_fetch_add(&t2_stat_ring_overrun, head - tail - T2_SAMPLE_RING, __ATOMIC_RELAXED);
+                tail = head - T2_SAMPLE_RING;
+            }
+            // Never account a hit unless a qualifying loop can be claimed.
+            while (tail != head && batch_n < batch_max) {
+                u64 pc = vc_ctx->t2_sample_ring[tail & (T2_SAMPLE_RING - 1U)];
+                tail++;
+                t2_stat_samples++;
+                if (pc < PRIV_VA + OFF_CC || pc >= PRIV_VA + OFF_CC2 + CC_SIZE)
+                    continue;
+                u32 word = (u32)((pc - (PRIV_VA + OFF_CC)) >> 2);
+                if ((word >= CC_T2_WORD0 && word < CC_T2_WORD0 + CC_T2_WORDS) ||
+                    (word >= CC_T2_WORD1 && word < CC_T2_WORD1 + CC_T2_WORDS))
+                    continue;
+                T2LoopDesc *ld = t2_find_by_word_locked(word);
+                if (!ld || ld->state != T2_IDLE)
+                    continue;
+                if (ld->hits == 0 || now - ld->win_start_ms > win_ms) {
+                    ld->win_start_ms = now;
+                    ld->first_hit_ms = now;
+                    ld->hits = (ld->hits == 0 || t2_old_promo) ? 1U : ((ld->hits >> 1) + 1U);
+                } else {
+                    ld->hits++;
+                }
+                bool hot_now = (ld->prio_tier >= 1 && ld->hits >= 1U) ||
+                               (fast_burst_ok && ld->has_backedge && ld->hits >= 1U) ||
+                               (ld->hits >= t2_hit_thresh) ||
+                               (fast_burst_ok && ld->hits >= 2U && (now - ld->first_hit_ms) <= fast_ms);
+                if (hot_now && ld->attempts < 2) {
+                    t2_claim_locked(ld);
+                    batch[batch_n++] = *ld;
+                }
+            }
+            __atomic_store_n(&t2_sample_tail[vi], tail, __ATOMIC_RELAXED);
+            if (batch_n == batch_max) {
+                // Resume with the next vCPU even if this ring is still busy.
+                cursor->next_vcpu = vi + 1U;
+                if (tail != head) {
+                    cursor->backlog = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (cursor->backlog)
+        __atomic_fetch_add(&t2_stat_batch_backlog, 1U, __ATOMIC_RELAXED);
+    return batch_n;
+}
+
 static void *t2_worker_main(void *arg) {
     (void)arg;
     pthread_set_qos_class_self_np(t2_old_promo ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
@@ -5645,6 +5778,7 @@ static void *t2_worker_main(void *arg) {
     u32 poll_us = __atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_ACQUIRE) ? 200U : base_us;
     const int batch_max = t2_old_promo ? 4 : 16;
     u32 last_wake_gen = 0;
+    T2SampleCursor cursor = {0};
 
     for (;;) {
         bool stopping = __atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE);
@@ -5654,7 +5788,8 @@ static void *t2_worker_main(void *arg) {
 
         bool fresh_ic_wake = false;
         bool woke_by_signal = false;
-        if (!has_prio_now) {
+        // Finish a partial drain without waiting for a new sample or timer.
+        if (!has_prio_now && !cursor.backlog) {
             struct timespec ts = {
                 (time_t)(poll_us / 1000000U),
                 (long)((poll_us % 1000000U) * 1000U)
@@ -5679,6 +5814,7 @@ static void *t2_worker_main(void *arg) {
             }
             pthread_mutex_unlock(&t2_meta_lock);
         }
+        cursor.backlog = false;
         stopping = __atomic_load_n(&t2_thread_stop, __ATOMIC_ACQUIRE);
         has_prio_now = __atomic_load_n(&t2_pending_prio_cnt, __ATOMIC_ACQUIRE) != 0;
         if (stopping && !has_prio_now)
@@ -5713,75 +5849,9 @@ static void *t2_worker_main(void *arg) {
         poll_us = has_pic ? (fresh_ic_wake ? 200U : 500U) : base_us;
 
         u64 now = t2_now_ms();
-        u64 win_ms = t2_old_promo ? T2_OLD_WINDOW_MS : t2_steady_win_ms;
-        u64 fast_ms = t2_fast_win_ms;
-        bool fast_burst_ok = !t2_old_promo && !t2_thresh_overridden && (fast_ms <= 500ULL);
         T2LoopDesc batch[16];
-        int batch_n = 0;
-        const int prio_batch_max = 16;
-
         pthread_mutex_lock(&t2_meta_lock);
-        if (has_prio_now) {
-            for (u32 b = 0; b < T2_BUCKETS && batch_n < prio_batch_max; b++) {
-                T2LoopDesc *arr = t2_buckets[b];
-                u32 cnt = t2_bucket_cnt[b];
-                if (!arr)
-                    continue;
-                for (u32 i = 0; i < cnt && batch_n < prio_batch_max; i++) {
-                    T2LoopDesc *ld = &arr[i];
-                    if (ld->state != T2_IDLE || !ld->prio_eager_pending)
-                        continue;
-                    if (ld->attempts < 2) {
-                        t2_claim_locked(ld);
-                        batch[batch_n++] = *ld;
-                    } else {
-                        ld->prio_eager_pending = false;
-                        __atomic_fetch_sub(&t2_pending_prio_cnt, 1U, __ATOMIC_RELEASE);
-                    }
-                }
-            }
-        }
-        if (any_samples) {
-            for (u32 vi = 0; vi < vc; vi++) {
-                const EngineCtx *vc_ctx = (const EngineCtx *)((const u8 *)t2_ctx + (u64)vi * CTX_SLOT);
-                u32 head = __atomic_load_n(&vc_ctx->t2_sample_head, __ATOMIC_ACQUIRE);
-                u32 tail = t2_sample_tail[vi];
-                if (head == tail)
-                    continue;
-                if (head - tail > T2_SAMPLE_RING)
-                    tail = head - T2_SAMPLE_RING;
-                while (tail != head) {
-                    u64 pc = vc_ctx->t2_sample_ring[tail & (T2_SAMPLE_RING - 1U)];
-                    tail++;
-                    t2_stat_samples++;
-                    if (pc < PRIV_VA + OFF_CC || pc >= PRIV_VA + OFF_CC2 + CC_SIZE)
-                        continue;
-                    u32 word = (u32)((pc - (PRIV_VA + OFF_CC)) >> 2);
-                    if ((word >= CC_T2_WORD0 && word < CC_T2_WORD0 + CC_T2_WORDS) ||
-                        (word >= CC_T2_WORD1 && word < CC_T2_WORD1 + CC_T2_WORDS))
-                        continue;
-                    T2LoopDesc *ld = t2_find_by_word_locked(word);
-                    if (!ld || ld->state != T2_IDLE)
-                        continue;
-                    if (ld->hits == 0 || now - ld->win_start_ms > win_ms) {
-                        ld->win_start_ms = now;
-                        ld->first_hit_ms = now;
-                        ld->hits = (ld->hits == 0 || t2_old_promo) ? 1U : ((ld->hits >> 1) + 1U);
-                    } else {
-                        ld->hits++;
-                    }
-                    bool hot_now = (ld->prio_tier >= 1 && ld->hits >= 1U) ||
-                                   (fast_burst_ok && ld->has_backedge && ld->hits >= 1U) ||
-                                   (ld->hits >= t2_hit_thresh) ||
-                                   (fast_burst_ok && ld->hits >= 2U && (now - ld->first_hit_ms) <= fast_ms);
-                    if (hot_now && ld->attempts < 2 && batch_n < batch_max) {
-                        t2_claim_locked(ld);
-                        batch[batch_n++] = *ld;
-                    }
-                }
-                __atomic_store_n(&t2_sample_tail[vi], tail, __ATOMIC_RELAXED);
-            }
-        }
+        int batch_n = t2_collect_batch_locked(batch, batch_max, vc, has_prio_now, any_samples, now, &cursor);
         if (has_pic && batch_n < batch_max) {
             bool young_ic = false;
             for (u32 b = 0; b < T2_BUCKETS && batch_n < batch_max; b++) {
@@ -5860,6 +5930,8 @@ static void t2_print_summary(void) {
     t2_quiesce_for_exit();
     u64 reg = __atomic_load_n(&t2_stat_registered, __ATOMIC_RELAXED);
     u64 smp = __atomic_load_n(&t2_stat_samples, __ATOMIC_RELAXED);
+    u64 backlog = __atomic_load_n(&t2_stat_batch_backlog, __ATOMIC_RELAXED);
+    u64 overrun = __atomic_load_n(&t2_stat_ring_overrun, __ATOMIC_RELAXED);
     u64 cmp = __atomic_load_n(&t2_stat_compiled, __ATOMIC_RELAXED);
     u64 pro = __atomic_load_n(&t2_stat_promoted, __ATOMIC_RELAXED);
     u64 unr = __atomic_load_n(&t2_stat_unrolled, __ATOMIC_RELAXED);
@@ -5886,7 +5958,7 @@ static void t2_print_summary(void) {
     u64 lpt  = __atomic_load_n(&t2_stat_licm_ptr_loops, __ATOMIC_RELAXED);
     u64 sch  = __atomic_load_n(&t2_stat_sched_hoisted, __ATOMIC_RELAXED);
     AotPriorityStats ps = aot_priority_get_stats();
-    fprintf(stderr, "[hvdbt-t2-summary] reg=%llu samples=%llu compiled=%llu promoted=%llu unroll2=%llu unroll4=%llu res_ymm=%llu wide_ymm=%llu large=%llu ro_ymm=%llu stk_promo=%llu licm_ad=%llu acyclic=%llu inline=%llu cold_exit=%llu pair64=%llu x87=%llu x87_res=%llu multipage=%llu ic_inline=%llu ic_direct=%llu aot_direct=%llu iv_fold=%llu ldp_stp=%llu licm_vec=%llu licm_ptr=%llu sched=%llu priority_pages_loaded=%llu priority_pages_matched=%llu priority_t2_promoted=%llu priority_aot_pinned=%llu\n",
+    fprintf(stderr, "[hvdbt-t2-summary] reg=%llu samples=%llu compiled=%llu promoted=%llu unroll2=%llu unroll4=%llu res_ymm=%llu wide_ymm=%llu large=%llu ro_ymm=%llu stk_promo=%llu licm_ad=%llu acyclic=%llu inline=%llu cold_exit=%llu pair64=%llu x87=%llu x87_res=%llu multipage=%llu ic_inline=%llu ic_direct=%llu aot_direct=%llu iv_fold=%llu ldp_stp=%llu licm_vec=%llu licm_ptr=%llu sched=%llu priority_pages_loaded=%llu priority_pages_matched=%llu priority_t2_promoted=%llu priority_aot_pinned=%llu batch_backlog=%llu ring_overrun=%llu\n",
             (unsigned long long)reg, (unsigned long long)smp, (unsigned long long)cmp,
             (unsigned long long)pro, (unsigned long long)unr, (unsigned long long)un4,
             (unsigned long long)res, (unsigned long long)wid, (unsigned long long)lrg,
@@ -5897,7 +5969,8 @@ static void t2_print_summary(void) {
             (unsigned long long)ivf, (unsigned long long)ldp,
             (unsigned long long)lvc, (unsigned long long)lpt, (unsigned long long)sch,
             (unsigned long long)ps.pages_loaded, (unsigned long long)ps.pages_matched,
-            (unsigned long long)ps.t2_promoted, (unsigned long long)ps.aot_pinned);
+            (unsigned long long)ps.t2_promoted, (unsigned long long)ps.aot_pinned,
+            (unsigned long long)backlog, (unsigned long long)overrun);
 }
 
 void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
@@ -5932,6 +6005,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
 
     t2_is_enabled = !(no_t2 && !strcmp(no_t2, "1")) && !cfg->precise_flags && !cfg->all_flags_live && !cfg->profile_compile_inputs;
     t2_is_eager = (eager && !strcmp(eager, "1"));
+    t2_configure_priority(aot_priority_get_stats().pages_loaded, getenv("LC_HVDBT_PRIO_UNBOUNDED"));
     t2_log_enabled = (log_e && !strcmp(log_e, "1"));
     t2_no_mem_ymm = (no_mem_ymm && !strcmp(no_mem_ymm, "1"));
     t2_no_stk_promo = (no_stk && !strcmp(no_stk, "1"));
@@ -5997,6 +6071,7 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
         t2_bucket_cnt[b] = 0;
     }
     t2_stat_registered = t2_stat_samples = t2_stat_compiled = t2_stat_promoted = 0;
+    t2_stat_batch_backlog = t2_stat_ring_overrun = 0;
     t2_stat_unrolled = t2_stat_unrolled4 = t2_stat_ro_ymm_loops = t2_stat_res_ymm_loops = 0;
     t2_stat_wide_ymm_loops = t2_stat_large_loops = 0;
     t2_stat_stk_promo_loops = t2_stat_licm_ad_loops = 0;
@@ -6175,13 +6250,12 @@ void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new
 }
 
 void t2_trigger_priority_promote(u32 t1_idx) {
-    if (!t2_is_enabled || !t2_t1_map)
+    if (!t2_is_enabled || !t2_t1_map || t2_limit_priority)
         return;
     bool wake = false;
     pthread_mutex_lock(&t2_meta_lock);
     T2LoopDesc *ld = t2_t1_map_find(t1_idx);
-    if (ld && ld->state == T2_IDLE && ld->prio_tier >= 1 &&
-        !t2_prio_table_is_bloated() && !ld->prio_eager_pending) {
+    if (ld && ld->state == T2_IDLE && ld->prio_tier >= 1 && !ld->prio_eager_pending) {
         ld->prio_eager_pending = true;
         __atomic_fetch_add(&t2_pending_prio_cnt, 1U, __ATOMIC_RELEASE);
         t2_wake_gen++;

@@ -551,6 +551,24 @@ BASELINE_TESTS = [
         vsqrtss xmm7, xmm5, xmm2
         vsqrtsd xmm8, xmm0, xmm3
     """),
+    ("avx2_gather_qword_indices_dword_data", """
+        ; XMM and YMM indices both use an XMM destination and mask.
+        lea rbx, [rel scratch_buf]
+        mov qword [rbx + 128], 1
+        mov qword [rbx + 136], 3
+        mov qword [rbx + 144], 5
+        mov qword [rbx + 152], 7
+        vmovdqu ymm1, [rbx + 128]
+        vpcmpeqd ymm2, ymm2, ymm2
+        vmovdqa ymm9, ymm2
+        ; XMM indices: read only two dwords, clear all bits above bit 63.
+        vpgatherqd xmm0, [rbx + xmm1*4], xmm2
+        ; A disabled mask retains just the low 64 destination bits.
+        vpxor xmm4, xmm4, xmm4
+        vgatherqps xmm3, [rbx + xmm1*4], xmm4
+        ; YMM indices: four dwords, including both upper indices.
+        vpgatherqd xmm8, [rbx + ymm1*4], xmm9
+    """),
     ("avx2_gather", """
         mov dword [rel scratch_buf + 0], 0x11111111
         mov dword [rel scratch_buf + 4], 0x22222222
@@ -668,6 +686,17 @@ BASELINE_TESTS = [
         lea rax, [rel scratch_buf + 64]
         vmaskmovps [rax], xmm8, xmm0
         vmaskmovps xmm2, xmm8, [rax]
+    """),
+    ("avx_vmovddup_m64_page_end", """
+        ; Last mapped qword. VEX.128 reads exactly 8 bytes and clears YMM.high.
+        mov ebx, 0x400000
+        vmovdqu ymm8, [rel scratch_buf]
+        vmovdqu [rbx - 32], ymm8
+        vmovddup xmm8, [rbx - 8]
+        vextracti128 xmm1, ymm8, 1
+        ; VEX.256 still takes one qword from each of two separate 128-bit lanes.
+        vmovddup ymm9, [rbx - 32]
+        vextracti128 xmm2, ymm9, 1
     """),
     ("page_edge_vex", """
         ; Each target starts at page offset 0xffe, so the opcode crosses into the next page.
@@ -880,6 +909,19 @@ BASELINE_TESTS = [
         vextractf128 xmm14, ymm7, 1
         vextractf128 xmm15, ymm12, 1
     """),
+    ("avx2_vmpsadbw_high_src1", """
+        ; src1.low = zeros, src1.high = 0xff bytes. The upper sums must all
+        ; be 4 * 255, even when src1.high has no dedicated host register.
+        vpxor ymm2, ymm2, ymm2
+        vpcmpeqd xmm3, xmm3, xmm3
+        vinserti128 ymm9, ymm2, xmm3, 1
+        vmpsadbw ymm4, ymm9, ymm2, 0
+        vextracti128 xmm5, ymm4, 1
+        ; Nonuniform bytes, distinct lane controls and dst == src1.
+        vmovdqu ymm10, [rel scratch_buf]
+        vmpsadbw ymm10, ymm10, [rel scratch_buf + 64], 0x2b
+        vextracti128 xmm6, ymm10, 1
+    """),
     ("vpcmpistri_mpsadbw_maskmovdqu", """
         lea rbx, [rel scratch_buf]
         ; Set up ASCII strings for VPCMPISTRI
@@ -947,6 +989,61 @@ BASELINE_TESTS = [
         vpmovzxbd xmm13, [rbx + 12]
         vpmovzxbq xmm14, [rbx + 14]
         vpmovsxdq xmm15, [rbx + 24]
+    """),
+    ("avx2_pmovsx_zx_widen_alias_256", """
+        ; Different low/high halves, including signed byte and word boundaries.
+        mov rax, 0x80017ffe00ff807f
+        vmovq xmm0, rax
+        vmovdqa xmm1, xmm0
+        vmovdqa xmm2, xmm0
+        vmovdqa xmm3, xmm0
+        vmovdqa xmm8, xmm0
+        vmovdqa xmm9, xmm0
+        vmovdqa xmm10, xmm0
+        vpmovsxbd ymm1, xmm1
+        vpmovzxbq ymm2, xmm2
+        vpmovsxwq ymm3, xmm3
+        vpmovzxbd ymm8, xmm8
+        vpmovsxbq ymm9, xmm9
+        vpmovzxwq ymm10, xmm10
+        ; Consume cached upper halves even when the harness dumps only XMM.
+        vextracti128 xmm4, ymm8, 1
+        vextracti128 xmm5, ymm9, 1
+        vextracti128 xmm6, ymm10, 1
+    """),
+    ("avx2_pmovsx_zx_widen_alias_128", """
+        ; Legacy PMOV preserves the old YMM high half. VEX.128 must zero it.
+        mov rax, 0x80017ffe00ff807f
+        vmovq xmm0, rax
+        vpbroadcastq ymm1, xmm0
+        vmovdqa ymm2, ymm1
+        vmovdqa ymm3, ymm1
+        vmovdqa ymm8, ymm1
+        vmovdqa ymm9, ymm1
+        vmovdqa ymm10, ymm1
+        pmovsxbd xmm1, xmm1
+        pmovzxbq xmm2, xmm2
+        pmovsxwq xmm3, xmm3
+        vpmovzxbd xmm8, xmm8
+        vpmovsxbq xmm9, xmm9
+        vpmovzxwq xmm10, xmm10
+        vextracti128 xmm4, ymm1, 1
+        vextracti128 xmm5, ymm8, 1
+    """),
+    ("avx2_pmovsx_zx_widen_page_end", """
+        ; The harness maps [0, 4 MiB). Any over-read touches the unmapped page.
+        mov ebx, 0x400000
+        mov rax, 0x807f00ff80017ffe
+        mov [rbx - 8], rax
+        pmovzxbd xmm0, [rbx - 4]
+        pmovsxbq xmm1, [rbx - 2]
+        pmovzxwq xmm2, [rbx - 4]
+        vpmovsxbd xmm3, [rbx - 4]
+        vpmovzxbq xmm4, [rbx - 2]
+        vpmovsxwq xmm5, [rbx - 4]
+        vpmovzxbd ymm8, [rbx - 8]
+        vpmovsxbq ymm9, [rbx - 4]
+        vpmovzxwq ymm10, [rbx - 8]
     """),
     ("shift_inline_8_16_rot_cl", """
         lea rbx, [rel scratch_buf]

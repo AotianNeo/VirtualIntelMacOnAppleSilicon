@@ -81,10 +81,63 @@ static void popcnt(int width, int src, int dst, bool memory, int live) {
     assert(i == words);
 }
 
-int main(void) {
-    unsigned shifts = 0, popcounts = 0;
+// F7 /4 and /5 write EDX:EAX. 0F AF, 6B and 69 write their explicit destination.
+// Source 3 denotes [EBX/RBX], the others denote EAX, ECX and EDX.
+static unsigned mul32(FILE *out, unsigned id) {
+    static const struct { int opcode, ext, imm; bool shortcut; } forms[] = {
+        {0xf7, 4}, {0xf7, 5}, {0xaf},
+        {0x6b, 0, 0, true}, {0x6b, 0, 1, true}, {0x6b, 0, -1, true},
+        {0x6b, 0, 3, true}, {0x6b, 0, 8, true}, {0x6b, 0, -7},
+        {0x69, 0, INT32_MIN}, {0x69, 0, 0x12345678}
+    };
+    const int masks[] = {0, F_C, F_V, F_C | F_V, F_N | F_Z | F_A | F_P, F_ARITH};
+    for (unsigned f = 0; f < sizeof(forms) / sizeof(*forms); ++f) {
+        int op = forms[f].opcode, imm = forms[f].imm;
+        bool wide = op == 0xf7;
+        int len = op == 0x69 ? 4 : op == 0x6b ? 1 : 0;
+        for (int dst = 0; dst <= (wide ? 0 : 2); dst += 2) {
+            for (int src = 0; src < 4; ++src) {
+                int n = 0;
+                if (op == 0xaf) bytes[n++] = 0x0f;
+                bytes[n++] = op;
+                bytes[n++] = (src == 3 ? 0 : 0xc0) | ((wide ? forms[f].ext : dst) << 3) | src;
+                for (int i = 0; i < len; ++i) bytes[n++] = (u32)imm >> (8 * i);
+                for (unsigned m = 0; m < sizeof(masks) / sizeof(*masks); ++m) {
+                    bool flags = masks[m] & (F_C | F_V);
+                    if (out) fprintf(out, "MUL32(%u, %d, %d, %d, %u, %d,\n",
+                                     id, wide ? forms[f].ext : op, dst, src, (u32)imm, flags);
+                    for (int peep = 0; peep <= 1; ++peep) {
+                        tr_opt_peep = peep;
+                        int words = generate(n, masks[m], wide ? OP_MUL : OP_IMUL);
+                        int first = src == 3;
+                        if (first) assert(code[0] == (0xb9400000u | 3 << 5 | S0)); // one LDR W before any writes
+                        int constant = len == 4 ? 2 : len; // both imm32 cases require two MOV-wide instructions
+                        if (wide)
+                            assert(words - first == (peep ? 3 : 7) + 4 * flags);
+                        else if (flags)
+                            assert(words - first == constant + (peep ? 6 : 9));
+                        else
+                            assert(words - first == 1 + (peep && forms[f].shortcut ? 0 : constant));
+                        if (out) {
+                            for (int i = 0; i < words; ++i) fprintf(out, "\".long 0x%08x\\n\"", code[i]);
+                            fputs(peep ? ")\n" : ",\n", out);
+                        }
+                    }
+                    ++id;
+                }
+            }
+        }
+    }
+    return id;
+}
+
+int main(int argc, char **argv) {
+    FILE *out = argc > 1 ? fopen(argv[1], "w") : NULL;
+    if (argc > 1 && !out) { perror(argv[1]); return 1; }
+    unsigned shifts = 0, popcounts = 0, multiplies = 0;
     for (int mode = 0; mode <= 1; ++mode) {
         tr_compat = mode;
+        multiplies = mul32(out, multiplies);
         for (int width = 1; width <= (mode ? 4 : 8); width *= 2) {
             for (int mem = 0; mem < 2; mem++) {
                 for (int count = 0; count < 256; count += width == 8 ? 64 : 32) {
@@ -102,6 +155,8 @@ int main(void) {
             }
         }
     }
+    if (out && fclose(out)) return 1;
+    printf("PASS %u MUL/IMUL length and load-order pairs\n", multiplies);
     printf("PASS %u masked-zero shifts, %u CSSC POPCNT forms and live-flag masks\n", shifts, popcounts);
     return 0;
 }

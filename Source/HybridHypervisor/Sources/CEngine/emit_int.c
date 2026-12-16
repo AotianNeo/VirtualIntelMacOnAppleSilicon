@@ -1645,14 +1645,30 @@ static void emit_shd(const Insn *in, int live) {
 }
 
 // ---- multiply and divide ----
-// Flags after multiply: CF=OF=(hi != cmp). The other arithmetic flags are undefined and left.
+// EQ means the product fits. ARM C is inverted x86 CF, so set C:V to 10 if it fits, 01 otherwise.
+static void mul_flags_from_eq(void) {
+    cset(S4, 0);
+    add_imm(1, 0, 0, S4, S4, 1);
+    rmif(S4, 0, 3);
+}
+
 static void mul_flags(int hi, int cmp_val, int live) {
     if (!(live & (F_C | F_V)))
         return;
     add_reg(1, 1, 1, XZR, hi, cmp_val, 0);
-    cset(S4, 0);
-    add_imm(1, 0, 0, S4, S4, 1);
-    rmif(S4, 0, 3);
+    mul_flags_from_eq();
+}
+
+// Both inputs are read before any guest register is written, including EAX/EDX aliases.
+static void mul32_wide(int a, int b, bool sign, int live) {
+    // SMULL/UMULL Xtmp, Wa, Wb ignores the upper halves and retains the full product.
+    E((sign ? 0x9B207C00u : 0x9BA07C00u) | b << 16 | a << 5 | S2);
+    if (live & (F_C | F_V)) {
+        // CMP Xtmp, Wtmp, SXTW/UXTW subtracts the same extended low half as mul_flags.
+        // Keep the resulting N/Z and leave lazy PF/AF untouched, as in the generic path.
+        E(0xEB20001Fu | S2 << 16 | (sign ? 6u : 2u) << 13 | S2 << 5);
+        mul_flags_from_eq();
+    }
 }
 
 static void emit_mul1(const Insn *in, int live) {
@@ -1661,6 +1677,12 @@ static void emit_mul1(const Insn *in, int live) {
     if (!in->rm_reg)
         ldst(1, sz, S0, addr_prepare(in, sz));
     int s = in->rm_reg ? gpr_read(in->rm, sz, in->high_rm, S0) : S0;
+    if (sz == 4 && tr_opt_peep) {
+        mul32_wide(0, s, sign, live);
+        mov_reg(0, 0, S2);
+        lsr_imm(1, 2, S2, 32); // logical shift also clears the upper half of RDX
+        return;
+    }
     if (sz == 8) {
         if (sign)
             smulh(S2, 0, s);
@@ -1753,6 +1775,11 @@ static void emit_imul(const Insn *in, int live) {
     }
     if (sz == 4 && !(live & (F_C | F_V))) {
         mul(0, in->reg, a, s);
+        return;
+    }
+    if (sz == 4 && tr_opt_peep) {
+        mul32_wide(a, s, true, live);
+        mov_reg(0, in->reg, S2);
         return;
     }
     sext64(S3, a, sz);

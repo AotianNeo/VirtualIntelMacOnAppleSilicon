@@ -216,11 +216,12 @@ static uint32_t aot_compute_record_xxh32(const AotDiskRecordHeader *hdr,
     return (uint32_t)(h ^ (h >> 32));
 }
 
-uint64_t aot_compute_abi_hash(uint64_t build_stamp) {
+uint64_t aot_compute_abi_hash(uint64_t build_stamp, uint64_t process_modes) {
     const uint64_t sig[] = {
         AOT_FORMAT_VERSION,
         AOT_EMITTER_EPOCH,
         build_stamp,
+        process_modes,
         (uint64_t)sizeof(EngineCtx),
         (uint64_t)sizeof(PcMap),
         (uint64_t)sizeof(AotReloc),
@@ -647,7 +648,12 @@ AotCache *aot_open(const char *path, uint64_t abi_hash, uint64_t max_bytes) {
     pthread_mutex_init(&c->lock, NULL);
     pthread_mutex_init(&c->save_lock, NULL);
     pthread_mutex_init(&c->frame_lock, NULL);
-    c->frame_cache = (AotFrameHashEntry *)calloc(AOT_FRAME_CACHE_SLOTS, sizeof(AotFrameHashEntry));
+    // The optional hot-SMC path can append beyond the last translated
+    // instruction without a host invalidation. Hash the actual page in
+    // that mode. The persistent code cache itself remains enabled.
+    const char *hot_smc = getenv("LC_HVDBT_HOT_SMC");
+    if (!hot_smc || strcmp(hot_smc, "1") != 0)
+        c->frame_cache = (AotFrameHashEntry *)calloc(AOT_FRAME_CACHE_SLOTS, sizeof(AotFrameHashEntry));
 #ifdef __APPLE__
     mach_timebase_info(&c->tb);
     if (!c->tb.denom) {
@@ -711,6 +717,25 @@ static inline uint32_t aot_frame_slot(uint64_t frame_gpa) {
     return (uint32_t)((pfn * 0x9E3779B97F4A7C15ULL) >> (64 - 14)) & (AOT_FRAME_CACHE_SLOTS - 1U);
 }
 
+// Only a miss takes frame_lock. Hashing stays outside it, so an invalidation
+// must also advance the sequence of an empty or colliding slot.
+static bool aot_try_publish_frame_hash(AotCache *c, AotFrameHashEntry *e, uint64_t before,
+                                       uint64_t aligned, uint64_t h) {
+    pthread_mutex_lock(&c->frame_lock);
+    uint64_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    if (s != before) {
+        pthread_mutex_unlock(&c->frame_lock);
+        return false;
+    }
+    __atomic_store_n(&e->seq, s + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&e->frame_gpa, aligned, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->page_hash, h, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->seq, s + 2ULL, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&c->frame_lock);
+    return true;
+}
+
 uint64_t aot_hash_frame_cached(AotCache *c, uint64_t frame_gpa, const uint8_t page[4096]) {
     if (!c || !c->frame_cache)
         return aot_hash_page(page);
@@ -734,18 +759,24 @@ uint64_t aot_hash_frame_cached(AotCache *c, uint64_t frame_gpa, const uint8_t pa
             break;
     }
 
+    uint64_t before = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
     uint64_t h = aot_hash_page(page);
-
-    pthread_mutex_lock(&c->frame_lock);
-    uint64_t s = e->seq;
-    __atomic_store_n(&e->seq, s + 1ULL, __ATOMIC_RELEASE);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&e->frame_gpa, aligned, __ATOMIC_RELAXED);
-    __atomic_store_n(&e->page_hash, h, __ATOMIC_RELAXED);
-    __atomic_store_n(&e->seq, s + 2ULL, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&c->frame_lock);
+    if (!aot_try_publish_frame_hash(c, e, before, aligned, h))
+        h = aot_hash_page(page); // Lost the race. Return a fresh hash without evicting a newer entry.
     __atomic_fetch_add(&c->stats.page_hash_cache_misses, 1ULL, __ATOMIC_RELAXED);
     return h;
+}
+
+// Called with frame_lock held. Never make the zero-filled, unused slot
+// look like a valid cache entry for physical frame zero.
+static void aot_invalidate_hash_slot(AotFrameHashEntry *e, uint64_t aligned, bool clear_all) {
+    uint64_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    if (clear_all || s == 0 || __atomic_load_n(&e->frame_gpa, __ATOMIC_RELAXED) == aligned) {
+        __atomic_store_n(&e->seq, s + 1ULL, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&e->frame_gpa, ~0ULL, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&e->seq, s + 2ULL, __ATOMIC_RELEASE);
 }
 
 void aot_invalidate_frame_hash(AotCache *c, uint64_t frame_gpa) {
@@ -754,14 +785,7 @@ void aot_invalidate_frame_hash(AotCache *c, uint64_t frame_gpa) {
     uint64_t aligned = frame_gpa & ~0xFFFULL;
     uint32_t slot = aot_frame_slot(aligned);
     pthread_mutex_lock(&c->frame_lock);
-    AotFrameHashEntry *e = &c->frame_cache[slot];
-    if (e->frame_gpa == aligned) {
-        uint64_t s = e->seq;
-        __atomic_store_n(&e->seq, s + 1ULL, __ATOMIC_RELEASE);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        __atomic_store_n(&e->frame_gpa, ~0ULL, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->seq, s + 2ULL, __ATOMIC_RELEASE);
-    }
+    aot_invalidate_hash_slot(&c->frame_cache[slot], aligned, false);
     pthread_mutex_unlock(&c->frame_lock);
 }
 
@@ -769,16 +793,8 @@ void aot_clear_frame_hashes(AotCache *c) {
     if (!c || !c->frame_cache)
         return;
     pthread_mutex_lock(&c->frame_lock);
-    for (uint32_t i = 0; i < AOT_FRAME_CACHE_SLOTS; i++) {
-        AotFrameHashEntry *e = &c->frame_cache[i];
-        if (e->seq != 0) {
-            uint64_t s = e->seq;
-            __atomic_store_n(&e->seq, s + 1ULL, __ATOMIC_RELEASE);
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            __atomic_store_n(&e->frame_gpa, ~0ULL, __ATOMIC_RELAXED);
-            __atomic_store_n(&e->seq, s + 2ULL, __ATOMIC_RELEASE);
-        }
-    }
+    for (uint32_t i = 0; i < AOT_FRAME_CACHE_SLOTS; i++)
+        aot_invalidate_hash_slot(&c->frame_cache[i], 0, true);
     pthread_mutex_unlock(&c->frame_lock);
 }
 

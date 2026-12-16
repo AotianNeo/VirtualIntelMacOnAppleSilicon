@@ -16,6 +16,7 @@ Verifies:
   5. x87 f80->f64 RNE rounding: 0.01*125 == 1.25 (0x3FF4000000000000), 0.01*375 == 3.75
      (0x400E000000000000), 1.25 + 2.5 == 3.75, ties-to-even LSB=0 and LSB=1 with carry -> 2.0
   6. AOT cold-save & warm-reload of T2TrapMeta with T2_META_FLAG_BORROW_GPR.
+  7. Disk cache isolation across independent code generation options.
 """
 import os
 import re
@@ -811,6 +812,44 @@ def main() -> int:
         aot_warm, aot_warm_out, _ = run_mode(exe, guest_bin, 'aot-warm', {
             'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(aot),
         })
+
+        # Keep the initial image identical for each trial. In-process AOT
+        # hits can refer to code generated during this run, so compare the
+        # two disk load counts, plus the guest result, on every switch.
+        def check_mode(label, options, seed, warm=False):
+            cache = work / 'mode.aot'
+            cache.write_bytes(seed)
+            got, out, _ = run_mode(exe, guest_bin, label, {
+                'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(cache), **options,
+            })
+            count, t2_count = stat_val(out, 'loaded'), stat_val(out, 'loaded_t2')
+            valid = count > t2_count > 0 if warm else count == t2_count == 0
+            if warm:
+                valid &= stat_val(out, 'hits_t1') > 0 and stat_val(out, 'hits_t2') > 0
+            valid = valid and stat_val(out, 'reloc_fail') == 0 and strip_irqs(got) == strip_irqs(ref)
+            print(f'{"PASS" if valid else "FAIL"} [aot-{label}] loaded={count} loaded_t2={t2_count}')
+            if not valid:
+                sys.stderr.write(f'FAIL [{label}] disk cache or guest result: {out}\n')
+            return valid, cache.read_bytes()
+
+        default = aot.read_bytes()
+        valid = True
+        for option in ('T2_NO_LDP', 'T2_NO_IV_FOLD', 'T2_NO_LICM', 'T2_NO_SCHED',
+                       'T2_NO_BORROW64', 'NO_YMM_CACHE'):
+            opts = {'LC_HVDBT_' + option: '1'}
+            cold_ok, switched = check_mode('switch-' + option, opts, default)
+            warm_ok, _ = check_mode('warm-' + option, opts, switched, warm=True)
+            valid &= cold_ok and warm_ok
+
+        # These two options previously shared the same per-block flag.
+        no_res = {'LC_HVDBT_NO_X87_RES': '1'}
+        no_fold = {'LC_HVDBT_NO_X87_FOLD': '1'}
+        for label, opts in [('no-res', no_res), ('no-fold', no_fold), ('both', {**no_res, **no_fold})]:
+            cold_ok, switched = check_mode('switch-' + label, opts, default)
+            warm_ok, default = check_mode('warm-' + label, opts, switched, warm=True)
+            valid &= cold_ok and warm_ok
+        if not valid:
+            return 1
 
         # Only the process-wide x87 mode changes. Neither tier may
         # reuse the code just saved by the default emitter.

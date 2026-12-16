@@ -869,6 +869,50 @@ def main() -> int:
         if c7_s.get('aot_direct', 0) >= 6:
             errs.append(f'Test C noise reload expected heavy eviction (aot_direct < 6), got: {c7_s}')
 
+        # The same tier-2 priority entry gets a different codegen budget
+        # when the registry grows past 4096 pages. Test both directions
+        # against a populated cache, with a positive control for each.
+        large = work / 'prio_large.bin'
+        write_hvprio_file(large, [(0xABCDEF0000000000 + i, 2) for i in range(4096)] +
+                          [(page_hashes['_asm_pinned_loop'], 2)])
+
+        def check_pinned(label, cfg, warm):
+            got, _, stats, _ = run_cmd([str(engine), str(img), '6', '3000'], cfg, label)
+            verify_hashes(label, got, ros_c6)
+            # Eager mode also compiles runtime loops and can attach one of
+            # them again in-process even on a cold start. Only the test loop
+            # is pinned. A miss must record it, a warm run must attach it.
+            valid = (stats.get('priority_t2_promoted') == 1 and
+                     stats.get('priority_aot_pinned') == int(not warm))
+            if warm:
+                valid &= stats.get('compiled') == 0 and stats.get('aot_direct', 0) > 0
+            else:
+                valid &= stats.get('compiled', 0) > 0
+            if not valid:
+                errs.append(f'{label}: unexpected reuse of pinned T2 code: {stats}')
+
+        for first, second in [(prio_c_file, large), (large, prio_c_file)]:
+            seed = work / (first.stem + '.aot')
+            for step, table in [('cold', first), ('warm', first), ('switch', second)]:
+                cfg = {**eager_env, 'LC_HVDBT_PRIORITY_PAGES': str(table),
+                       'LC_HVDBT_AOT_CACHE': str(seed)}
+                label = f'budget-{first.stem}-{step}'
+                check_pinned(label, cfg, step == 'warm')
+
+        # Other T2 switches live in the per-block key, so a compatible
+        # disk file may load but the old loop must not attach directly.
+        baseline = (work / (prio_c_file.stem + '.aot')).read_bytes()
+        for option in ('NO_MEM_YMM', 'NO_STK_PROMO', 'NO_UNROLL4', 'MAX96', 'NO_WIDE_POOL',
+                       'NO_ACYCLIC', 'NO_INLINE', 'NO_COLD_EXIT', 'NO_PAIR64',
+                       'NO_X87_RES', 'NO_MULTIPAGE', 'NO_IC'):
+            trial = work / 'option.aot'
+            trial.write_bytes(baseline)
+            cfg = {**eager_env, 'LC_HVDBT_PRIORITY_PAGES': str(prio_c_file),
+                   'LC_HVDBT_AOT_CACHE': str(trial), 'LC_HVDBT_T2_' + option: '1'}
+            for step in ('switch', 'warm'):
+                label = f'{option}-{step}'
+                check_pinned(label, cfg, step == 'warm')
+
         # ====================================================================
         # TEST D: Bloated >4096-page HVPRIO01 Boot-Storm / Prio-Max Throttle
         # ====================================================================

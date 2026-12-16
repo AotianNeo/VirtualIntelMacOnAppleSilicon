@@ -468,6 +468,7 @@ def run_case(elf_path, extra_env, hvdbt=True, tally_path=None):
     env.update(extra_env)
     cmd = [
         QEMU,
+        *(["-L", env["QEMU_BIOS"]] if env.get("QEMU_BIOS") else []),
         "-M", "q35,accel=tcg",
         "-cpu", "Skylake-Client-v3,+avx,+avx2,+avx-vnni,+x2apic",
         "-smp", "1",

@@ -879,7 +879,9 @@ static bool ext_populate_mem(const ZydisDecodedInstruction *zi, const ZydisDecod
     if (m->index == ZYDIS_REGISTER_NONE) {
         in->no_index = true;
     } else if (in->vsib) {
-        int ix = zydis_vec_idx(m->index, NULL);
+        // Qword-indexed dword gathers have an XMM destination for both
+        // vector lengths. Preserve the VSIB index width to distinguish them.
+        int ix = zydis_vec_idx(m->index, &in->srcsz);
         if (ix < 0)
             return false;
         in->no_index = false;
@@ -4632,7 +4634,11 @@ void emit_ext(const Insn *in, int live) {
 
         if (vbytes == 16) {
             int s = 0;
-            if (two_vec) {
+            if (mnem == ZYDIS_MNEMONIC_VMOVDDUP && in->memop) {
+                // VEX.128 duplicates one m64. Reading m128 can cross a page.
+                ext_vldst(3, true, V_MEM, addr_prepare(in, 8));
+                n = V_MEM;
+            } else if (two_vec) {
                 n = ext_vec_src128(in, 1, V_MEM);
             } else {
                 s = ext_vec_src128(in, s_idx, V_MEM);
@@ -6231,7 +6237,7 @@ void emit_ext(const Insn *in, int live) {
             return;
         }
 
-        // VPMOVSX* / VPMOVZX* (128-bit and 256-bit, YMM cache-aware + 2-insn UXTL2/SXTL2 fast path)
+        // VPMOVSX* / VPMOVZX* (128-bit and 256-bit, YMM cache-aware)
         case ZYDIS_MNEMONIC_VPMOVSXBW: case ZYDIS_MNEMONIC_VPMOVSXBD: case ZYDIS_MNEMONIC_VPMOVSXBQ:
         case ZYDIS_MNEMONIC_VPMOVSXWD: case ZYDIS_MNEMONIC_VPMOVSXWQ: case ZYDIS_MNEMONIC_VPMOVSXDQ:
         case ZYDIS_MNEMONIC_VPMOVZXBW: case ZYDIS_MNEMONIC_VPMOVZXBD: case ZYDIS_MNEMONIC_VPMOVZXBQ:
@@ -6256,30 +6262,20 @@ void emit_ext(const Insn *in, int live) {
                 ext_vldst(log2sz(load_bytes), true, V_MEM, addr_prepare(in, load_bytes));
             }
             u32 base = sx ? 0x0F00A400u : 0x2F00A400u;
-            if (vbytes == 32 && to - from == 1) {
-                u8 pin = 0;
-                int dh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, false, true, true, slot_limit, &pin) : ymm_resident(d);
-                int hi_dst = dh >= 0 ? dh : T1;
-                RR((base | 0x40000000u) | (1u << (19 + from)), hi_dst, s);
-                RR(base | (1u << (19 + from)), d, s);
-                if (dh >= 0) {
-                    if (d >= 8) ymm_cache_mark_written(d);
-                    else ymm_zero_mask &= (u16)~(1u << d);
-                } else {
-                    ymm_store_hi(hi_dst, d);
-                }
-                return;
+            // Each widening consumes the lower 64 bits. Share all but the last
+            // step, when the two 64-bit halves feed separate 128-bit results.
+            for (int w = from; w < to - 1; ++w) {
+                RR(base | (1u << (19 + w)), T0, s);
+                s = T0;
             }
-            vmov128(T0, s);
-            for (int w = from; w < to; w++)
-                RR(base | 1u << (19 + w), T0, T0);
+            u32 last = base | (1u << (19 + to - 1));
             if (vbytes == 32) {
                 u8 pin = 0;
                 int dh = (tr_opt_ymm_cache && !tr_single_step) ? ymm_cache_get_ex(d, false, true, true, slot_limit, &pin) : ymm_resident(d);
                 int hi_dst = dh >= 0 ? dh : T1;
-                VEXTQ_8(hi_dst, s, s, half_bytes);
-                for (int w = from; w < to; w++)
-                    RR(base | 1u << (19 + w), hi_dst, hi_dst);
+                // Read the upper half before overwriting s when d == s.
+                RR(last | 0x40000000u, hi_dst, s); // SXTL2 / UXTL2
+                RR(last, d, s);
                 if (dh >= 0) {
                     if (d >= 8) ymm_cache_mark_written(d);
                     else ymm_zero_mask &= (u16)~(1u << d);
@@ -6287,9 +6283,9 @@ void emit_ext(const Insn *in, int live) {
                     ymm_store_hi(hi_dst, d);
                 }
             } else {
+                RR(last, d, s);
                 ymm_zero_hi(d);
             }
-            vmov128(d, T0);
             return;
         }
 
@@ -6655,7 +6651,8 @@ void emit_ext(const Insn *in, int live) {
             int dest = ex->op_reg[0];
             int mask = ex->op_reg[2];
             int idx = in->index;
-            int nlanes = (int)db / data_sz;
+            bool two_dwords = qindex && !qdata && in->srcsz == 16;
+            int nlanes = two_dwords ? 2 : (int)db / data_sz;
             int index_bytes = nlanes * idx_sz;
             int sign = data_sz * 8 - 1;
             if (!in->vsib) {
@@ -6668,7 +6665,10 @@ void emit_ext(const Insn *in, int live) {
                 return;
             }
             // Stage dest low half in v27 and high half in V_S2 so a mid-gather #PF never leaves partial dest with stale mask.
-            vmov128(27, dest);
+            if (two_dwords)
+                RRR(0x0EA01C00u, 27, dest, dest); // MOV v27.8b, vDest.8b clears unused bits 127:64
+            else
+                vmov128(27, dest);
             if (index_bytes > 16)
                 ymm_load_hi(V_S0, idx);
             if (db == 32) {
@@ -6936,11 +6936,14 @@ void emit_ext(const Insn *in, int live) {
             } else {
                 ext_load256_pair(in, V_MEM, V_S0);
             }
+            // Both lane calls overwrite V_S1 with sliding byte windows. Keep
+            // src1.high in v28, which can take the result after the last window.
+            enum { T1 = 28 };
             int n_home = ymm_resident(n);
-            int n_hi = n_home >= 0 ? n_home : (ymm_load_hi(V_S1, n), V_S1);
+            int n_hi = n_home >= 0 ? n_home : (ymm_load_hi(T1, n), T1);
             emit_mpsadbw_lane(d, n, s_lo, imm & 7);
             int d_home = ymm_resident(d);
-            int d_hi = d_home >= 0 ? d_home : 28;
+            int d_hi = d_home >= 0 ? d_home : T1;
             emit_mpsadbw_lane(d_hi, n_hi, s_hi, (imm >> 3) & 7);
             if (d_home < 0)
                 ymm_store_hi(d_hi, d);
