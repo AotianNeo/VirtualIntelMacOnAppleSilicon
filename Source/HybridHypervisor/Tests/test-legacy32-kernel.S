@@ -109,6 +109,16 @@ _start:
     /* === Check 0 (0x001): 6-byte LGDT/SGDT/LIDT/SIDT + 8-byte LTR/STR/LLDT/SLDT === */
     movw $0x47, STATE_GDTR_TMP
     movl $GDT_BASE, STATE_GDTR_TMP + 2
+    /* As in early i386 Linux, shrink the GDT so the current SS selector
+     * no longer indexes a descriptor. A same-ring far jump reloads only CS.
+     * The cached 0x10 stack must stay usable until a new SS is loaded. */
+    movw $0x0f, STATE_GDTR_TMP
+    lgdt STATE_GDTR_TMP
+    ljmp $0x08, $after_cached_ss_jump
+after_cached_ss_jump:
+    pushl %eax
+    popl %eax
+    movw $0x47, STATE_GDTR_TMP
     lgdt STATE_GDTR_TMP
     movl $0, STATE_GDTR_TMP
     movl $0, STATE_GDTR_TMP + 4

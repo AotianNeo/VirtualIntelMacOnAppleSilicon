@@ -7040,8 +7040,15 @@ static void do_far(void) {
         // kernel jumps stay entirely within the Engine.
         if (privilege == 0 && !(c->seg_sel[SEG_SS] & ~3u))
             stop(STOP_UNSUPPORTED, here, 18, sel, cd);
-        if (!compat_entry_ok(cd, c->seg_sel[SEG_SS], privilege, here))
+        // In 32-bit protected mode a same-privilege far transfer only
+        // reloads CS. LGDT may have just replaced the entry for the cached
+        // SS (e.g. early i386 Linux). Reading it again can invent a #GP.
+        if (is_legacy32()) {
+            if (!desc_flat(cd) || engine_compat_segments_bad(c->seg_bad, privilege))
+                stop(STOP_UNSUPPORTED, here, 8, sel, cd);
+        } else if (!compat_entry_ok(cd, c->seg_sel[SEG_SS], privilege, here)) {
             return;
+        }
         off = (u32)off;
     } else if (!canonical(off)) {
         raise_gp(0, here);
