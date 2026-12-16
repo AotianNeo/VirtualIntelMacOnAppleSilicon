@@ -1392,8 +1392,10 @@ static void apply_addreg_line(HiveSet *hs, const char *line, const StrTable *st,
         if (nt >= 8) {
             for (size_t i = 0; i < 4; i++) {
                 char *r = unquote_inf_token(toks[4 + i]);
-                unsigned long bv = strtoul(r, NULL, 16);
+                char *e = expand_inf_strings(r, st);
+                unsigned long bv = strtoul(trim_ws(e), NULL, 16);
                 b[i] = (uint8_t)bv;
+                free(e);
                 free(r);
             }
         } else if (nt >= 5) {
@@ -1407,20 +1409,38 @@ static void apply_addreg_line(HiveSet *hs, const char *line, const StrTable *st,
         }
         rk_set_val(node, vname, 4, b, 4, noclobber, overwrite_only);
     } else {
-        // REG_BINARY / REG_NONE / REG_QWORD / RESOURCE_LIST: comma-separated hex bytes
-        size_t nbytes = (nt > 4) ? (nt - 4) : 0;
-        uint8_t *b = nbytes ? malloc(nbytes) : NULL;
-        if (nbytes) check(b != NULL, "bin val");
+        // REG_BINARY / REG_NONE / REG_QWORD / RESOURCE_LIST: comma-separated hex bytes.
+        // Expand [Strings] tokens first (e.g. %USER_PREF_MASK_0% = "9e" in HIVEDEF.INF /
+        // HIVEUSD.INF; otherwise UserPreferencesMask is truncated to 3 bytes and crashes
+        // post-EOL XP x64 win32k.sys xxxSystemParametersInfo with STOP 0x3B on Boot 2).
+        size_t cap = (nt > 4) ? (nt - 4) : 0;
+        uint8_t *b = cap ? malloc(cap) : NULL;
+        if (cap) check(b != NULL, "bin val");
         size_t out_n = 0;
         for (size_t i = 4; i < nt; i++) {
             char *r = unquote_inf_token(toks[i]);
-            char *tr = trim_ws(r);
-            if (*tr) {
-                char *end = NULL;
-                unsigned long bv = strtoul(tr, &end, 16);
-                if (end != tr) b[out_n++] = (uint8_t)bv;
-            }
+            char *e = expand_inf_strings(r, st);
             free(r);
+            char *p = e;
+            while (p && *p) {
+                char *comma = strchr(p, ',');
+                if (comma) *comma = '\0';
+                char *tr = trim_ws(p);
+                if (*tr) {
+                    char *end = NULL;
+                    unsigned long bv = strtoul(tr, &end, 16);
+                    if (end != tr) {
+                        if (out_n == cap) {
+                            cap = cap ? cap * 2 : 16;
+                            b = realloc(b, cap);
+                            check(b != NULL, "bin val realloc");
+                        }
+                        b[out_n++] = (uint8_t)bv;
+                    }
+                }
+                p = comma ? comma + 1 : NULL;
+            }
+            free(e);
         }
         rk_set_val(node, vname, reg_type, b, out_n, noclobber, overwrite_only);
         free(b);
@@ -1765,6 +1785,19 @@ static void populate_stage2_system_overrides(RegKey *sys, const Layout *disk, co
         rk_set_dword(mp, "UseOnlyMice", 0);
         rk_set_dword(mp, "TreatAbsoluteAsRelative", 0);
         rk_set_dword(mp, "TreatAbsolutePointerAsAbsolute", 0);
+    }
+    // Disable USB Selective Suspend globally so XP x64 / Server 2003 SP2 RTM
+    // usbhub.sys does not race on IOCTL_INTERNAL_USB_SUBMIT_IDLE_NOTIFICATION
+    // (STOP 0x44 MULTIPLE_IRP_COMPLETE_REQUESTS in USBH_CompletePendingIdleIrps)
+    // when Stage 2 PnP re-enumerates the pre-enabled USB HID stack on SMP guests.
+    {
+        RegKey *usbk = rk_open_path(svcs, "USB", true);
+        rk_set_dword(usbk, "DisableSelectiveSuspend", 1);
+        RegKey *hubg = rk_open_path(svcs, "usbhub\\HubG", true);
+        rk_set_dword(hubg, "DisableSelectiveSuspend", 1);
+        RegKey *hidp = rk_open_path(svcs, "HidUsb\\Parameters", true);
+        rk_set_dword(hidp, "SelectiveSuspendEnabled", 0);
+        rk_set_dword(hidp, "SelectiveSuspendOn", 0);
     }
 
     static const char *const kStart0[] = {
