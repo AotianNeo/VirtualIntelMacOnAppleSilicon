@@ -77,6 +77,7 @@ typedef struct {
     bool legacy32;
     bool fp_trap;
     bool x87_resident;
+    bool avx_cap;
     u8 state;
     u8 attempts;
     u8 ic_defer_cnt;
@@ -2057,14 +2058,11 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     tr_t2_mode = true;
     tr_cpl = (int)d->cpl;
     tr_compat = d->compat;
-    tr_set_walk_mode((d->legacy32 ? TR_WALK_LEGACY32 : 0) | (d->fp_trap ? TR_WALK_FP_TRAP : 0));
+    tr_set_walk_mode((d->legacy32 ? TR_WALK_LEGACY32 : 0) |
+                     (d->fp_trap ? TR_WALK_FP_TRAP : 0) |
+                     (d->avx_cap ? TR_WALK_AVX : 0));
     x87_set_resident_mode(d->x87_resident);
-    {
-        bool avx_cap = !d->x87_resident && t2_ctx &&
-                       ((__atomic_load_n(&t2_ctx->cr4, __ATOMIC_RELAXED) & (1ULL << 18)) != 0) &&
-                       ((__atomic_load_n(&t2_ctx->xcr0, __ATOMIC_RELAXED) & 4ULL) != 0);
-        ext_set_avx_mode(avx_cap, avx_cap);
-    }
+    ext_set_avx_mode(d->avx_cap, d->avx_cap);
     cur_part = (int)d->part;
     tr_t2_set_snapshot_slices(snap_cnt, base_vas, snap_ptrs, snap_lens);
 
@@ -6048,6 +6046,7 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             ld->legacy32 = tr_walk_is_legacy32();
             ld->fp_trap = tr_is_fp_trap();
             ld->x87_resident = tr_x87_resident;
+            ld->avx_cap = tr_avx_cap;
             ld->state = T2_IDLE;
             t2_bucket_cnt[b] = cnt + 1U;
             for (u32 k = ins; k <= cnt; k++)

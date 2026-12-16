@@ -54,6 +54,7 @@ void tr_init(const TrConfig *config);
 #define TR_WALK_PAE      (1U << 1) // CR4.PAE == 1
 #define TR_WALK_PSE      (1U << 2) // CR4.PSE == 1
 #define TR_WALK_NXE      (1U << 3) // EFER.NXE == 1
+#define TR_WALK_AVX      (1U << 5) // Requesting vCPU has CR4.OSXSAVE and XCR0.SSE+YMM
 #define TR_WALK_FP_TRAP  (1U << 4) // (CR0 & (CR0_TS | CR0_EM)) != 0 (0xC)
 void tr_set_walk_mode(uint32_t flags);
 

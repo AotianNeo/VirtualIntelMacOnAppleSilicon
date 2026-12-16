@@ -873,6 +873,9 @@ public final class Engine {
             if (c.pointee.cr4 & (1 << 4)) != 0 { walkMode |= UInt32(TR_WALK_PSE) }
             if (c.pointee.efer & (1 << 11)) != 0 { walkMode |= UInt32(TR_WALK_NXE) }
             if (c.pointee.cr0 & 0xC) != 0 { walkMode |= UInt32(TR_WALK_FP_TRAP) }
+            if (c.pointee.cr4 & (1 << 18)) != 0 && (c.pointee.xcr0 & 6) == 6 {
+                walkMode |= UInt32(TR_WALK_AVX)
+            }
             tr_set_walk_mode(walkMode)
             let coldBefore = tally != nil ? tr_stats().blocks : 0
             var result = TrResult()

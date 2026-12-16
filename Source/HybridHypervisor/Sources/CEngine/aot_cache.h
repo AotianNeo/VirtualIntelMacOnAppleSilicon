@@ -22,7 +22,7 @@ extern "C" {
 
 #define AOT_MAGIC_STR "HVDBTAOT"
 #define AOT_FORMAT_VERSION 2U
-#define AOT_EMITTER_EPOCH 27U
+#define AOT_EMITTER_EPOCH 28U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU
@@ -48,7 +48,7 @@ typedef struct {
 #define AOT_MODE_NATIVE_DAG      (1U << 9)   // native_dag
 #define AOT_MODE_NATIVE_L1       (1U << 10)  // native_l1
 #define AOT_MODE_OPT_PEEP        (1U << 11)  // tr_opt_peep
-#define AOT_MODE_OPT_YMM_CACHE   (1U << 12)  // tr_opt_ymm_cache
+#define AOT_MODE_AVX             (1U << 12)  // CR4.OSXSAVE and XCR0.SSE+YMM
 #define AOT_MODE_T2_ENABLED      (1U << 13)  // t2_enabled() (Tier-1 breaks at backedges & emits OSR anchor)
 #define AOT_MODE_KEEP_KPTI       (1U << 14)  // cfg.keep_kernel_tables
 #define AOT_MODE_NO_BULK_REP     (1U << 15)  // cfg.no_bulk_rep

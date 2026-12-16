@@ -12,11 +12,39 @@ _start:
     cmp $0x55667788, %eax
     jne user_fail
 
+    /* Keep both x87 and YMM state live across a real privilege change. */
+    cmpl $0, 0x40300
+    je 1f
+    fninit
+    fld1
+    fld1
+    vmovdqu 0x40320, %ymm0
+1:
     /* Test Ring-3 -> Ring-0 INT 0x2E -> Ring-3 IRETD */
     mov $1, %eax
     int $0x2E
     cmp $0x2E001234, %eax
     jne user_fail
+    cmpl $0, 0x40300
+    je 1f
+    /* Hot loop with upper lanes live and a pre-existing x87 stack. */
+    mov $20000, %ecx
+avx_loop:
+    vperm2f128 $1, %ymm0, %ymm0, %ymm1
+    vpshufd $0x1b, %ymm1, %ymm2
+    vpslld $3, %ymm2, %ymm3
+    vpsrld $1, %ymm3, %ymm4
+    dec %ecx
+    jnz avx_loop
+    vmovdqu %ymm4, 0x40340
+    vzeroupper
+    vmovdqu %ymm0, 0x40360
+    vmovdqu 0x40320, %ymm0
+    vzeroall
+    vmovdqu %ymm0, 0x40380
+    faddp
+    fistpl 0x403a0
+1:
     /* Verify FS TEB survived intact */
     mov %fs:0x18, %eax
     cmp $0x55667788, %eax

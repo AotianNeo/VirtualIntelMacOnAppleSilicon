@@ -5334,7 +5334,9 @@ void emit_ext(const Insn *in, int live) {
         case ZYDIS_MNEMONIC_VZEROALL: {
             bool all = mnem == ZYDIS_MNEMONIC_VZEROALL;
             if (all) {
-                for (int r = 0; r < 16; r++)
+                // 32-bit VZEROALL only clears registers 0..7. The host
+                // d8..d15 can contain live legacy x87 stack entries.
+                for (int r = 0; r < (tr_compat ? 8 : 16); r++)
                     VEORQ(r, r, r);
             }
             // If avx_active==0 already, ymm0-15 high halves and ymm_hi are already zero.
@@ -5347,7 +5349,16 @@ void emit_ext(const Insn *in, int live) {
                 }
                 ymm_dirty_run_cnt = 0;
                 u32 hi_need = tr_opt_ymm_cache ? (~(u32)(ymm_zero_mask >> 8) & 0xffu) : 0xffu;
-                if (__builtin_popcount(hi_need) >= 3) {
+                if (tr_compat) {
+                    // Leave YMM8..15 intact. Once we disarm SAVE_ALL below,
+                    // the next XSAVE or host exit will use these backing slots.
+                    tr_ad_page = ~0ULL;
+                    VEORQ(27, 27, 27);
+                    movimm(AD, ymm_hi_off(0));
+                    add_reg(1, 0, 0, AD, CTX, AD, 0);
+                    for (int off = 0; off < 128; off += 32)
+                        VSTP128_I7(27, 27, AD, off);
+                } else if (__builtin_popcount(hi_need) >= 3) {
                     tr_ad_page = ~0ULL;
                     VEORQ(27, 27, 27);
                     movimm(AD, ymm_hi_off(8));

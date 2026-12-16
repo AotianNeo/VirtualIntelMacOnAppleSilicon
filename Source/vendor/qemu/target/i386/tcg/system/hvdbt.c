@@ -1804,7 +1804,9 @@ static void hvdbt_get_state(CPUState *cs)
 
     if (env->tr.selector != s.tr) {
         env->tr.selector = s.tr;
-        env->tr.flags = DESC_P_MASK | (11 << DESC_TYPE_SHIFT);
+        /* Match helper_ltr: the GDT has the busy bit, but the TCG TR
+         * cache holds the available TSS type for protected-mode IRQs. */
+        env->tr.flags = (s.tr & ~3) ? DESC_P_MASK | (9 << DESC_TYPE_SHIFT) : 0;
     }
     env->tr.base = lma ? s.tss_base : (uint32_t)s.tss_base;
     env->tr.limit = s.tss_limit;

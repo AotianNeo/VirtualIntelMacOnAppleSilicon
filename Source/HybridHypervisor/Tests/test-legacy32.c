@@ -112,7 +112,7 @@ static void write_u64(uint8_t *ram, uint64_t gpa, uint64_t v) {
     memcpy(ram + gpa, &v, sizeof v);
 }
 
-static int run_legacy32(bool pae, const char *kbin, const char *ubin) {
+static int run_legacy32(bool pae, bool avx, const char *kbin, const char *ubin) {
     Harness h = {0};
     EngineConfig cfg = {
         .ram_bytes = GUEST_RAM_BYTES,
@@ -376,7 +376,13 @@ static int run_legacy32(bool pae, const char *kbin, const char *ubin) {
     st.compat = 1;
     st.mxcsr = 0x1F80;
     st.fcw = 0x037F;
-    st.xcr0 = 1;
+    st.xcr0 = avx ? 7 : 1;
+    if (avx) {
+        st.cr4 |= 1ULL << 18; /* OSXSAVE */
+        write_u32(ram, GPA_USTACK + 0x300, 1);
+        for (unsigned i = 0; i < 8; i++)
+            write_u32(ram, GPA_USTACK + 0x320 + 4 * i, i + 1);
+    }
     st.dr[6] = 0xFFFF0FF0ULL;
     st.dr[7] = 0x00000400ULL;
 
@@ -408,6 +414,25 @@ static int run_legacy32(bool pae, const char *kbin, const char *ubin) {
                 read_u32(ram, GPA_STATE + 0x4C),
                 read_u32(ram, GPA_STATE + 0x5C), read_u32(ram, GPA_STATE + 0x58));
         return 1;
+    }
+
+    if (avx) {
+        for (unsigned i = 0; i < 8; i++) {
+            uint32_t lane = read_u32(ram, GPA_USTACK + 0x340 + 4 * i);
+            uint32_t upper = read_u32(ram, GPA_USTACK + 0x360 + 4 * i);
+            uint32_t clear = read_u32(ram, GPA_USTACK + 0x380 + 4 * i);
+            if (lane != (8 - i) * 4 || upper != (i < 4 ? i + 1 : 0) || clear != 0) {
+                fprintf(stderr, "FAIL [AVX32] lane %u: got %u, %u, %u\n", i, lane, upper, clear);
+                return 1;
+            }
+        }
+        if (read_u32(ram, GPA_USTACK + 0x3a0) != 2 || out.xcr0 != 7 || out.ymm_hi[0][0] || out.ymm_hi[0][1]) {
+            fprintf(stderr, "FAIL [AVX32] after VZEROALL: x87=%u xcr0=%llx ymm_hi=%llx:%llx\n",
+                    read_u32(ram, GPA_USTACK + 0x3a0), (unsigned long long)out.xcr0,
+                    (unsigned long long)out.ymm_hi[0][1], (unsigned long long)out.ymm_hi[0][0]);
+            return 1;
+        }
+        printf("PASS [AVX32 %s] x87 + YMM, ring transitions, AVX2, VZEROUPPER and VZEROALL\n", pae ? "PAE" : "non-PAE");
     }
 
     /* Verify engine_get_state preserved EFER.LMA == 0, exact paging mode, and DR0..DR7 */
@@ -652,7 +677,10 @@ static int run_smp_mixed(void) {
     write_u32(ram, kpt1 + 0x100u * 4, (uint32_t)(0x112000ULL | 3u));
 
     emit_smp_loop32(ram + 0x110000ULL, 0xAAAA1111u, 0x80015100u, 0x80015104u, 0x5A5A0000u, 0xBAD00000u);
-    emit_smp_loop32(ram + 0x112000ULL, 0xBBBB2222u, 0x80015104u, 0x80015100u, 0x5A5A0001u, 0xBAD00001u);
+    /* Only the secondary vCPU can execute VEX. Consulting CPU0 here raises #UD. */
+    const uint8_t vpxor_ymm0[] = {0xc5, 0xfd, 0xef, 0xc0};
+    memcpy(ram + 0x112000ULL, vpxor_ymm0, sizeof vpxor_ymm0);
+    emit_smp_loop32(ram + 0x112000ULL + sizeof vpxor_ymm0, 0xBBBB2222u, 0x80015104u, 0x80015100u, 0x5A5A0001u, 0xBAD00001u);
 
     EngineX86State s0 = {0};
     s0.rip = VA_KERN_CODE;
@@ -672,6 +700,8 @@ static int run_smp_mixed(void) {
     SmpWorker w1 = { .first = h0.engine, .index = 1, .init_state = s0 };
     w1.init_state.cr3 = pd1;
     w1.init_state.cr4 = (1ULL << 4) | (1ULL << 9) | (1ULL << 10); /* PAE=0 (Non-PAE!) */
+    w1.init_state.cr4 |= 1ULL << 18;
+    w1.init_state.xcr0 = 7;
     w1.init_state.efer = 0ULL; /* LMA=0 */
 
     pthread_t thr;
@@ -709,8 +739,10 @@ static int spawn_mode(const char *self, const char *mode, const char *kbin, cons
 
 int main(int argc, char **argv) {
     if (argc == 4) {
-        if (!strcmp(argv[1], "--nonpae"))    return run_legacy32(false, argv[2], argv[3]);
-        if (!strcmp(argv[1], "--pae"))       return run_legacy32(true, argv[2], argv[3]);
+        if (!strcmp(argv[1], "--nonpae"))    return run_legacy32(false, false, argv[2], argv[3]);
+        if (!strcmp(argv[1], "--pae"))       return run_legacy32(true, false, argv[2], argv[3]);
+        if (!strcmp(argv[1], "--nonpae-avx")) return run_legacy32(false, true, argv[2], argv[3]);
+        if (!strcmp(argv[1], "--pae-avx"))    return run_legacy32(true, true, argv[2], argv[3]);
         if (!strcmp(argv[1], "--smp-mixed")) return run_smp_mixed();
         if (!strcmp(argv[1], "--long64"))    return run_long64_regression();
     }
@@ -718,10 +750,12 @@ int main(int argc, char **argv) {
         int fail = 0;
         fail |= spawn_mode(argv[0], "--nonpae",    argv[1], argv[2]);
         fail |= spawn_mode(argv[0], "--pae",       argv[1], argv[2]);
+        fail |= spawn_mode(argv[0], "--nonpae-avx", argv[1], argv[2]);
+        fail |= spawn_mode(argv[0], "--pae-avx", argv[1], argv[2]);
         fail |= spawn_mode(argv[0], "--smp-mixed", argv[1], argv[2]);
         fail |= spawn_mode(argv[0], "--long64",    argv[1], argv[2]);
         return fail;
     }
-    fprintf(stderr, "usage: %s [--nonpae|--pae|--smp-mixed|--long64] <kernel.bin> <user.bin>\n", argv[0]);
+    fprintf(stderr, "usage: %s [--nonpae|--pae|--nonpae-avx|--pae-avx|--smp-mixed|--long64] <kernel.bin> <user.bin>\n", argv[0]);
     return 64;
 }

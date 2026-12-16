@@ -6393,11 +6393,10 @@ static void host_resync(void) {
         c->avx_active = 1;
     } else {
         c->avx_active = 0;
-        if (c->compat || !(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL)) {
-            // Keep v16..v23 untouched in legacy32 (AVX off) unless zeroing 64-bit idle AVX.
-        } else {
+        // A 32-bit guest can read a zero YMM high half before its first
+        // vector write after a TCG handoff. x87 uses d8..d15 independently.
+        if ((c->cr4 & (1ULL << 18)) && (c->xcr0 & 4ULL))
             mon_ymm_zero();
-        }
     }
     mon_sync_fp_mode();
     if (c->mon_fp_mode & MON_FP_RES_X87)
@@ -7321,8 +7320,7 @@ static void do_mov_cr_write(void) {
                 }
                 if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL)) {
                     c->avx_active = 0;
-                    if (!is_legacy32())
-                        mon_ymm_zero();
+                    mon_ymm_zero();
                 }
                 mon_sync_fp_mode();
                 view_switch(cr3_key(c->cr3), view_mode());
@@ -10036,7 +10034,7 @@ void mon_sync(void) {
                 do_fx(false);
                 if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL))
                     c->avx_active = 0;
-                if (!c->avx_active && !is_legacy32())
+                if (!c->avx_active)
                     mon_ymm_zero();
                 mon_sync_fp_mode();
                 view_switch(cr3_key(c->cr3), view_mode());
@@ -10072,15 +10070,14 @@ void mon_sync(void) {
                 if (op == 2) {
                     if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL))
                         c->avx_active = 0;
-                    if (!c->avx_active && !is_legacy32())
+                    if (!c->avx_active)
                         mon_ymm_zero();
                     mon_sync_fp_mode();
                     view_switch(cr3_key(c->cr3), view_mode());
                     break;
                 }
                 memset(c->ymm_hi, 0, 256);
-                if (!is_legacy32())
-                    mon_ymm_zero();
+                mon_ymm_zero();
                 c->avx_active = 0;
                 mon_sync_fp_mode();
                 view_switch(cr3_key(c->cr3), view_mode());
@@ -10210,8 +10207,7 @@ void mon_init(void) {
         c->avx_active = 1;
     } else {
         c->avx_active = 0;
-        if (!is_legacy32())
-            mon_ymm_zero();
+        mon_ymm_zero();
     }
     mon_sync_fp_mode();
     if (c->mon_fp_mode & MON_FP_RES_X87)

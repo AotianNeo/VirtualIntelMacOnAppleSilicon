@@ -190,9 +190,9 @@ static inline void tr_refresh_isa_features(void) {
     __atomic_store_n(&tr_has_isa_i8mm, !tr_no_isa_i8mm && tr_host_i8mm && ((feats & ISA_FEAT_I8MM) != 0), __ATOMIC_RELAXED);
     __atomic_store_n(&tr_has_isa_cssc, !tr_no_isa_cssc && tr_host_cssc, __ATOMIC_RELAXED);
     bool res_x87 = !tr_no_x87_res && tr_compat && ((walk_paging_flags & TR_WALK_LEGACY32) != 0);
-    bool avx_cap = !res_x87 &&
-                   ((__atomic_load_n(&ctx_ptr->cr4, __ATOMIC_RELAXED) & (1ULL << 18)) != 0) &&
-                   ((__atomic_load_n(&ctx_ptr->xcr0, __ATOMIC_RELAXED) & 4ULL) != 0);
+    // In legacy mode x87 occupies d8..d15, YMM0..7 highs occupy q16..q23.
+    // Use the translating vCPU's snapshot, including on background workers.
+    bool avx_cap = (walk_paging_flags & TR_WALK_AVX) != 0;
     x87_set_resident_mode(res_x87);
     ext_set_avx_mode(avx_cap, avx_cap);
 }
@@ -1011,6 +1011,7 @@ static bool is_ram(u64 gpa) { return gpa < cfg.ram_size && (cfg.priv[OFF_PAGEINF
 #define KEY_DOMAIN 0x40000000
 #define KEY_USER_FRAME (KEY_DOMAIN | 0x20000000)
 #define KEY_FP_TRAP (1 << 26)
+#define KEY_LEGACY_AVX (1 << 25)
 static int view_high;
 // A rip under a page directory that several address spaces share maps the same bytes in all of them, so one translation serves them all. The last page stays out,
 // as a block starting there could run into the next directory.
@@ -1196,10 +1197,13 @@ static int shared_user_frame_key(u64 cr3, int cpl, u64 rip) {
         if (!is_ram(gpa))
             return 0;
         u64 pfn = gpa >> 12;
-        if (pfn >= (1ULL << 26) || uframe_priv_is_set(pfn, rip))
+        // Shared frames bypass the view ID. Keep disabled and enabled AVX
+        // translations separate, falling back to a view for very large PFNs.
+        if (pfn >= KEY_LEGACY_AVX || uframe_priv_is_set(pfn, rip))
             return 0;
         int fp_bit = (walk_paging_flags & TR_WALK_FP_TRAP) ? KEY_FP_TRAP : 0;
-        return KEY_USER_FRAME | (1 << 28) | (kern32 ? (1 << 27) : 0) | fp_bit | (int)pfn;
+        int avx_bit = (walk_paging_flags & TR_WALK_AVX) ? KEY_LEGACY_AVX : 0;
+        return KEY_USER_FRAME | (1 << 28) | (kern32 ? (1 << 27) : 0) | fp_bit | avx_bit | (int)pfn;
     }
     if (cpl != 3)
         return 0;
@@ -3844,12 +3848,7 @@ static u32 aot_build_mode_bits(int cpl, bool compat, bool is_t2) {
     if (native_dag) m |= AOT_MODE_NATIVE_DAG;
     if (native_l1) m |= AOT_MODE_NATIVE_L1;
     if (tr_opt_peep) m |= AOT_MODE_OPT_PEEP;
-    bool leg32 = (walk_paging_flags & TR_WALK_LEGACY32) != 0;
-    bool res_x87 = !tr_no_x87_res && compat && leg32;
-    bool avx_cap = !res_x87 && !leg32 && ctx_ptr &&
-                   ((__atomic_load_n(&ctx_ptr->cr4, __ATOMIC_RELAXED) & (1ULL << 18)) != 0) &&
-                   ((__atomic_load_n(&ctx_ptr->xcr0, __ATOMIC_RELAXED) & 4ULL) != 0);
-    if (tr_opt_ymm_cache && (leg32 || avx_cap)) m |= AOT_MODE_OPT_YMM_CACHE;
+    if (walk_paging_flags & TR_WALK_AVX) m |= AOT_MODE_AVX;
     if (t2_enabled()) m |= AOT_MODE_T2_ENABLED;
     if (cfg.keep_kernel_tables) m |= AOT_MODE_KEEP_KPTI;
     if (cfg.no_bulk_rep) m |= AOT_MODE_NO_BULK_REP;
@@ -9423,6 +9422,9 @@ void tr_init(const TrConfig *config) {
         }
         u64 stamp = (stamp_s && stamp_s[0]) ? strtoull(stamp_s, NULL, 0) : 0ULL;
         aot_eager_link = !(no_eager && !strcmp(no_eager, "1"));
+        // The YMM cache toggle is process-wide. Reserve the per-block
+        // key bit for the guest AVX enable state, which changes at runtime.
+        if (!tr_opt_ymm_cache) stamp ^= 0x594d4d4341434845ULL;
         aot_abi_hash = aot_compute_abi_hash(stamp);
         aot_stubs.va[AOT_STUB_LOOKUP] = tr_stub_lookup;
         aot_stubs.va[AOT_STUB_RET_MISS] = tr_stub_ret_miss;
