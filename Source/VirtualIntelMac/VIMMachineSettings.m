@@ -565,7 +565,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSString *hint=liveHiDPI
                 ?VIMLocalized(@"settings.windows-hidpi-live-hint", @"Windows 10/11 automatically matches this Mac’s Retina scale live via VMware Tools without signing out.")
                 :(supportsScaling
-                    ?VIMLocalized(@"settings.windows-hidpi-legacy-hint", @"Scaling filter and Auto-Fit apply immediately. Windows 7/8 caps DPI scaling at 150% and prompts to sign out when changed.")
+                    ?VIMLocalized(@"settings.windows-hidpi-legacy-hint", @"Scaling filter and Auto-Fit apply immediately. Windows 7/8 caps DPI scaling at 150%. Changing the scale prompts you to sign out.")
                     :VIMLocalized(@"settings.windows-svga3d-resolution-and-scaling", @"Scaling filter and Auto-Fit apply immediately via VMware Tools."));
             NSMutableArray<NSView *> *items=[NSMutableArray arrayWithObjects:grid,autofit,retinaBox,nil];
             if(supportsScaling)[items addObject:autoScaleBox];
@@ -1467,7 +1467,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)addWindowsSharedFolder:(id)sender {
     NSOpenPanel *panel=[NSOpenPanel openPanel];
     panel.canChooseDirectories=YES;panel.canChooseFiles=NO;panel.allowsMultipleSelection=NO;
-    panel.prompt=VIMLocalized(@"settings.add-folder", @"Add Folder");
+    panel.prompt=VIMLocalized(@"session.add-folder", @"Add Folder");
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
         if(response!=NSModalResponseOK||!panel.URL)return;
         [self commitSharedFolderEdit:VIMAddSharedFolder(panel.URL)];

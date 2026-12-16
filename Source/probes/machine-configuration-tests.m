@@ -5,6 +5,7 @@
 #import "VIMInstallerAssembly.h"
 #import "VIMNetworkDefaults.h"
 #import "VIMAutomaticSetup.h"
+#import "windows-sharing-fixture.h"
 #include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -287,6 +288,49 @@ static void CheckBatteryPassthrough(NSURL *root) {
     NSCAssert(![mojave.configuration[@"PassPowerStatus"] boolValue],@"Mojave configuration stays without PassPowerStatus");
     puts("PASS: PassPowerStatus persistence, live staging, and macOS rejection");
 }
+// Positive control for the folder toolbar regression. The two-key edit used by
+// View > Resolution must work with either preference layout, running or stopped.
+static void CheckWindowsSharingPersistence(void) {
+    NSDictionary *changes = @{@"AutoFitEnabled":@YES, @"DynamicResolutionEnabled":@YES};
+    for (NSNumber *legacy in @[@NO, @YES]) for (NSNumber *live in @[@NO, @YES]) {
+        WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                                 legacyOnly:legacy.boolValue
+                                                                                     locked:live.boolValue];
+        @try {
+            VIMMachine *machine = fixture.machine;
+            NSDictionary *before = fixture.snapshot;
+            NSMutableDictionary *expected = [before[@"Machine"] mutableCopy];
+            NSCAssert([expected isEqual:before[@"Launch"]] && ![expected[@"DynamicResolutionEnabled"] boolValue],
+                      @"Initial Windows 7 launch snapshot");
+            NSCAssert((expected[@"AutoFitEnabled"] == nil) == legacy.boolValue &&
+                      (expected[@"ClipboardSyncEnabled"] == nil) == legacy.boolValue, @"Preference layout");
+            NSError *error = nil;
+            NSCAssert([machine saveSettings:changes error:&error], @"Windows 7 accepts paired Auto-Fit edit: %@", error);
+            if (live.boolValue) {
+                NSDictionary *staged = fixture.snapshot;
+                NSCAssert([before[@"Machine"] isEqual:staged[@"Machine"]] && [before[@"Launch"] isEqual:staged[@"Launch"]],
+                          @"Live Auto-Fit edit leaves disk and launch settings untouched");
+                NSMutableDictionary *pending = [changes mutableCopy];
+                pending[@"Description"] = @"Existing edit";
+                NSCAssert([staged[@"Pending"] isEqual:@{@"Settings":pending}], @"Only the pair joins the existing edit");
+                [expected addEntriesFromDictionary:pending];
+                NSCAssert([machine.editableConfiguration isEqual:expected], @"Queued Auto-Fit visible before shutdown");
+                [fixture unlock];
+                NSCAssert([machine applyPendingChanges:&error], @"Publish after simulated shutdown: %@", error);
+            } else {
+                [expected addEntriesFromDictionary:changes];
+            }
+            NSDictionary *after = fixture.snapshot;
+            NSCAssert([after[@"Machine"] isEqual:expected] && [after[@"Launch"] isEqual:expected] &&
+                      ![after[@"Pending"] count], @"Published edit preserves both shares and unrelated settings");
+            VIMMachine *reloaded = [VIMMachine loadURL:machine.URL error:&error];
+            NSCAssert([reloaded.configuration isEqual:expected], @"Windows 7 reload retains both Auto-Fit keys: %@", error);
+        } @finally {
+            [fixture tearDown];
+        }
+    }
+    puts("PASS: Windows 7 paired Auto-Fit control, legacy and paired preferences, live and stopped");
+}
 int main(int argc,const char **argv) {@autoreleasepool {
     id previousKeep=[NSUserDefaults.standardUserDefaults objectForKey:@"VIMKeepInstallers"];
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"VIMKeepInstallers"];
@@ -308,6 +352,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);
     CheckBatteryPassthrough(root);
+    CheckWindowsSharingPersistence();
     NSURL *original=Fixture(root,@"Mojave");NSError *error=nil;VIMMachine *machine=[VIMMachine loadURL:original error:&error];NSCAssert(machine,@"Fixture loads: %@",error);
     NSString *defaultMAC=VIMNetworkMACAddress(machine.configuration);
     NSCAssert(VIMNetworkMACAddressIsValid(defaultMAC),@"UUID default MAC is valid");
