@@ -76,7 +76,7 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 /** Effective VSync refresh rate in Hz reported to WDDM/SVGA guestinfo. */
 @property(nonatomic, readonly) uint32_t effectiveVsyncHz;
 
-/** Last guest display dimensions observed via SVGA mode change or resize ack. */
+/** Last guest display dimensions reported by SVGA, or zero for a new peer. */
 @property(nonatomic, readonly) CGSize guestScreenSize;
 
 /** Snapshot of guestinfo.* key/value pairs reported by VMware Tools. */
@@ -90,6 +90,9 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 
 /** Invoked on the main queue when SetGuestInfo / info-set updates guest metadata. */
 @property(nonatomic, copy, nullable) void (^onGuestInfoChanged)(NSDictionary<NSString *, NSString *> *guestInfo);
+
+/** A new connection or VM reset needs the current window size on the main queue. */
+@property(nonatomic, copy, nullable) void (^onDisplayReset)(void);
 
 /** Invoked on the main queue if an active peer disconnects unexpectedly. */
 @property(nonatomic, copy, nullable) void (^onConnectionLost)(NSError * _Nullable error);

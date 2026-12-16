@@ -556,7 +556,7 @@ static NSError *VIMVMwareToolsError(int posixErr, NSString *message)
 @property(nonatomic) int64_t identifiedAtUs;
 @property(nonatomic, copy) NSString *app;
 @property(nonatomic) BOOL lastWasTopo;
-@property(nonatomic) BOOL lastWasRes;
+@property(nonatomic) uint64_t resolutionGeneration;
 @property(nonatomic) BOOL lastWasCpPoll;
 @property(nonatomic) BOOL lastWasHGFS;
 @property(nonatomic) uint32_t lastHGFSReqSeq;
@@ -972,6 +972,10 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     return manifest;
 }
 
+typedef NS_ENUM(uint8_t, VIMResolutionKind) {
+    VIMResolutionIdle, VIMResolutionAutoFit, VIMResolutionHzNudge, VIMResolutionHzRestore
+};
+
 @interface VIMVMwareToolsController () {
     os_unfair_lock _propLock;
     VIMHGFSServer *_hgfs;
@@ -1017,23 +1021,17 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     NSString *_resServerApp;
     BOOL _guestCanDisplayTopology;
     BOOL _guestCanResolutionSet;
+    // The final target survives dispatch and TCLO success until SVGA confirms it.
+    VIMResolutionKind _resolutionKind;
+    uint64_t _resolutionGeneration;
+    int64_t _resolutionDeadlineUs;
+    uint32_t _targetWidth;
+    uint32_t _targetHeight;
     BOOL _pendingResActive;
-    BOOL _resolutionIsAutoFit;
     BOOL _pendingResFallback;
-    BOOL _pendingResRestore;
-    uint32_t _pendingResW;
-    uint32_t _pendingResH;
-    uint32_t _pendingResRestoreW;
-    uint32_t _pendingResRestoreH;
+    BOOL _waitingForVmusr;
     uint32_t _pendingResNudgeW;
-    uint32_t _pendingResNudgeH;
-    uint32_t _hzRestoreTargetW;
-    uint32_t _hzRestoreTargetH;
     int64_t _pendingResNudgeUntilUs;
-    uint32_t _lastSentResW;
-    uint32_t _lastSentResH;
-    uint32_t _pendingResRetryW;
-    uint32_t _pendingResRetryH;
     uint8_t _pendingResRetryLeft;
     uint32_t _resolutionSeq;
 
@@ -1350,6 +1348,16 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     });
 }
 
+- (void)notifyDisplayReset
+{
+    __weak VIMVMwareToolsController *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        VIMVMwareToolsController *tools = weakSelf;
+        void (^callback)(void) = tools.onDisplayReset;
+        if (tools.connected && callback) callback();
+    });
+}
+
 #pragma mark - Socket Transport & Framing
 
 - (void)acceptPendingConnectionsOnQueue
@@ -1423,6 +1431,7 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
         os_unfair_lock_unlock(&_propLock);
 
         [self sendStateSyncOnQueue];
+        [self notifyDisplayReset];
         if (self.clipboardSyncEnabled && _pendingV1H2GData.length > 0) {
             [self sendWireOpOnQueue:VIM_VMPORT_CLIP_V1_H2G
                                 seq:0
@@ -1593,15 +1602,9 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     }
     uint32_t nudgeW = 0;
     uint32_t nudgeH = 0;
-    if (_pendingResNudgeW > 0 && _pendingResNudgeH > 0) {
-        if (VIMMonotonicUs() <= _pendingResNudgeUntilUs) {
-            nudgeW = _pendingResNudgeW;
-            nudgeH = _pendingResNudgeH;
-        } else {
-            _pendingResNudgeW = 0;
-            _pendingResNudgeH = 0;
-            _pendingResNudgeUntilUs = 0;
-        }
+    if (_pendingResNudgeW && [self resolutionTimeUs] <= _pendingResNudgeUntilUs) {
+        nudgeW = _pendingResNudgeW;
+        nudgeH = _targetHeight;
     }
 
     os_unfair_lock_lock(&_propLock);
@@ -1691,28 +1694,13 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     _guestCanResolutionSet = NO;
     _hgfsDndCapable = NO;
     _hgfsToolboxCapable = NO;
-    _pendingResActive = NO;
-    _resolutionIsAutoFit = NO;
-    _pendingResFallback = NO;
-    _pendingResRestore = NO;
-    _pendingResW = 0;
-    _pendingResH = 0;
-    _pendingResRestoreW = 0;
-    _pendingResRestoreH = 0;
-    _pendingResNudgeW = 0;
-    _pendingResNudgeH = 0;
-    _hzRestoreTargetW = 0;
-    _hzRestoreTargetH = 0;
-    _pendingResNudgeUntilUs = 0;
-    _lastSentResW = 0;
-    _lastSentResH = 0;
-    _pendingResRetryW = 0;
-    _pendingResRetryH = 0;
-    _pendingResRetryLeft = 0;
+    [self finishResolutionOnQueue];
     _waitingForModeBeforeScale = NO;
     _guestDisplayScalingUnsupported = NO;
     _scaleSyncGen++;
     os_unfair_lock_lock(&_propLock);
+    _guestScreenSize = CGSizeZero;
+    [_guestInfoDict removeObjectForKey:@"guestinfo.qemu.resolution"];
     _lastAppliedDisplayScalePercent = 0;
     os_unfair_lock_unlock(&_propLock);
 
@@ -1757,11 +1745,11 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
         vim_hgfs_reset(_hgfs);
         [self resetRuntimeStateOnQueue];
         os_unfair_lock_lock(&_propLock);
-        _guestScreenSize = CGSizeZero;
         [_guestInfoDict removeAllObjects];
         _guestIPAddresses = @[];
         os_unfair_lock_unlock(&_propLock);
         [self sendStateSyncOnQueue];
+        [self notifyDisplayReset];
         if (self.clipboardSyncEnabled && _pendingV1H2GData.length > 0) {
             [self sendWireOpOnQueue:VIM_VMPORT_CLIP_V1_H2G
                                 seq:0
@@ -1823,20 +1811,14 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
             os_unfair_lock_lock(&_propLock);
             _guestScreenSize = CGSizeMake(ev.width, ev.height);
             os_unfair_lock_unlock(&_propLock);
-            if (_pendingResNudgeW > 0 &&
-                ((!_pendingResRestore &&
-                  ev.width == _hzRestoreTargetW &&
-                  ev.height == _hzRestoreTargetH) ||
-                 VIMMonotonicUs() > _pendingResNudgeUntilUs)) {
-                _pendingResNudgeW = 0;
-                _pendingResNudgeH = 0;
-                _hzRestoreTargetW = 0;
-                _hzRestoreTargetH = 0;
-                _pendingResNudgeUntilUs = 0;
-                [self sendStateSyncOnQueue];
+            if (_resolutionKind != VIMResolutionIdle && _resolutionKind != VIMResolutionHzNudge &&
+                ev.width == _targetWidth && ev.height == _targetHeight) {
+                BOOL clearNudge = _pendingResNudgeW != 0;
+                [self finishResolutionOnQueue];
+                if (clearNudge) [self sendStateSyncOnQueue];
             }
             if (_desiredScalePercent >= 100 && !_guestDisplayScalingUnsupported &&
-                !_pendingResRestore && _pendingResNudgeW == 0 &&
+                _resolutionKind == VIMResolutionIdle &&
                 (_waitingForModeBeforeScale ||
                  (ev.width == _desiredScaleForW &&
                   ev.height == _desiredScaleForH &&
@@ -2810,19 +2792,14 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
     if ([app isEqualToString:@"toolbox-dnd"]) {
         [self cpV4ResetOnQueue];
         [self dndV4ResetOnQueue];
-        if (!_pendingResActive && _pendingResRetryLeft > 0 &&
-            _pendingResRetryW > 0 && _pendingResRetryH > 0) {
-            CGSize cur = self.guestScreenSize;
-            if ((uint32_t)cur.width != _pendingResRetryW ||
-                (uint32_t)cur.height != _pendingResRetryH) {
-                _pendingResW = _pendingResRetryW;
-                _pendingResH = _pendingResRetryH;
-                _pendingResActive = YES;
-                _pendingResFallback = NO;
-                _pendingResRetryLeft--;
-            } else {
-                _pendingResRetryLeft = 0;
-            }
+        if (!_pendingResActive && _pendingResRetryLeft > 0) {
+            // A newly identified vmusr can take over the current request on XP.
+            if (_waitingForVmusr && !_resServerApp.length) _resServerApp = app;
+            _resolutionGeneration++;
+            _pendingResActive = YES;
+            _pendingResFallback = _waitingForVmusr;
+            _waitingForVmusr = NO;
+            _pendingResRetryLeft--;
         }
     }
 
@@ -2889,6 +2866,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
         return;
     }
 
+    [self expireResolutionOnQueue];
     VimVmportTcloPollHeader pollHdr;
     memcpy(&pollHdr, payload.bytes, sizeof(pollHdr));
     NSNumber *chKey = @(pollHdr.channel_id);
@@ -2905,7 +2883,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
         ch.identified = NO;
         ch.app = @"";
         ch.lastWasTopo = NO;
-        ch.lastWasRes = NO;
+        ch.resolutionGeneration = 0;
         ch.lastWasCpPoll = NO;
         ch.lastWasHGFS = NO;
         ch.lastHGFSReqSeq = 0;
@@ -2924,6 +2902,12 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
     }
 
     NSUInteger replyLen = payload.length - sizeof(VimVmportTcloPollHeader);
+    if (ch.resolutionGeneration && replyLen == 0) {
+        // TCLO replies carry no command ID. An idle poll is not an ACK, so
+        // leave this channel's reply slot intact until it answers or reopens.
+        [self sendWireOpOnQueue:VIM_VMPORT_TCLO_CMD seq:seq bytes:NULL length:0];
+        return;
+    }
     if (replyLen > 0) {
         const char *replyPtr = (const char *)payload.bytes + sizeof(VimVmportTcloPollHeader);
         ch.lastWasCpPoll = NO;
@@ -2937,7 +2921,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
             ch.lastWasHGFS = NO;
             ch.lastHGFSReqSeq = 0;
             ch.lastWasTopo = NO;
-            ch.lastWasRes = NO;
+            ch.resolutionGeneration = 0;
             if (replyLen >= 3 && memcmp(replyPtr, "OK ", 3) == 0) {
                 [self handleGuestHGFSReplyOnQueue:(const uint8_t *)(replyPtr + 3)
                                            length:(size_t)(replyLen - 3)
@@ -2981,61 +2965,11 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
                 } else if ([replyStr hasPrefix:@"ERROR Unknown"]) {
                     _guestDisplayScalingUnsupported = YES;
                 }
-            } else if (ch.lastWasTopo && ![replyStr hasPrefix:@"OK"]) {
-                /* DisplayTopology_Set rejected by guest; retry Resolution_Set. */
-                if (!_pendingResActive && _lastSentResW > 0 && _lastSentResH > 0) {
-                    _pendingResW = _lastSentResW;
-                    _pendingResH = _lastSentResH;
-                    _pendingResActive = YES;
-                    _pendingResFallback = YES;
-                }
-            } else if (ch.lastWasRes && [replyStr hasPrefix:@"OK"]) {
-                _pendingResRetryLeft = 0;
-                if (_pendingResRestore && !_pendingResActive &&
-                    _pendingResRestoreW > 0 && _pendingResRestoreH > 0) {
-                    _pendingResW = _pendingResRestoreW;
-                    _pendingResH = _pendingResRestoreH;
-                    _pendingResActive = YES;
-                    _pendingResFallback = NO;
-                    _pendingResRestore = NO;
-                } else if (_pendingResNudgeW > 0 &&
-                           _lastSentResW == _hzRestoreTargetW &&
-                           _lastSentResH == _hzRestoreTargetH) {
-                    _pendingResNudgeW = 0;
-                    _pendingResNudgeH = 0;
-                    _hzRestoreTargetW = 0;
-                    _hzRestoreTargetH = 0;
-                    _pendingResNudgeUntilUs = 0;
-                    [self sendStateSyncOnQueue];
-                }
-            } else if (ch.lastWasRes && ![replyStr hasPrefix:@"OK"]) {
-                if (!_resServerApp.length &&
-                    [ch.app isEqualToString:@"toolbox"] &&
-                    _lastSentResW > 0 && _lastSentResH > 0 &&
-                    [self findTCLOChannelForAppOnQueue:@"toolbox-dnd"]) {
-                    /* Legacy Windows XP VMware Tools runs resolutionSet inside
-                     * vmusr (toolbox-dnd) and may not advertise resolution_server. */
-                    _resServerApp = @"toolbox-dnd";
-                    _pendingResW = _lastSentResW;
-                    _pendingResH = _lastSentResH;
-                    _pendingResActive = YES;
-                    _pendingResFallback = YES;
-                } else {
-                    CGSize cur = self.guestScreenSize;
-                    if (_pendingResRestore && !_pendingResActive &&
-                        _pendingResRestoreW > 0 && _pendingResRestoreH > 0 &&
-                        ((uint32_t)cur.width != _pendingResRestoreW ||
-                         (uint32_t)cur.height != _pendingResRestoreH)) {
-                        _pendingResW = _pendingResRestoreW;
-                        _pendingResH = _pendingResRestoreH;
-                        _pendingResActive = YES;
-                        _pendingResFallback = NO;
-                    }
-                    _pendingResRestore = NO;
-                }
+            } else if (ch.resolutionGeneration && ch.resolutionGeneration == _resolutionGeneration) {
+                [self handleResolutionReplyOnQueue:ch success:[replyStr hasPrefix:@"OK"]];
             }
             ch.lastWasTopo = NO;
-            ch.lastWasRes = NO;
+            ch.resolutionGeneration = 0;
             ch.lastWasDisplayScaling = NO;
             ch.lastDisplayScalingPercent = 0;
         }
@@ -3072,7 +3006,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
         [ch.rawQueue removeObjectAtIndex:0];
         ch.inflightRaw = rawReq;
         ch.lastWasTopo = NO;
-        ch.lastWasRes = NO;
+        ch.resolutionGeneration = 0;
         ch.lastWasCpPoll = NO;
         ch.lastWasHGFS = NO;
         ch.lastHGFSReqSeq = 0;
@@ -3083,33 +3017,21 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
                (!ch.identified || [ch.app isEqualToString:@"toolbox"])) {
         nextCmd = _globalTcloPending.firstObject;
         [_globalTcloPending removeObjectAtIndex:0];
-    } else if (_pendingResActive && (!_resolutionIsAutoFit || self.autoFitEnabled) &&
+    } else if (_pendingResActive && (_resolutionKind != VIMResolutionAutoFit || self.autoFitEnabled) &&
                [self channelOwnsResolutionOnQueue:ch]) {
-        CGSize cur = self.guestScreenSize;
-        if (!_pendingResFallback && !_pendingResRestore &&
-            cur.width > 0 && cur.height > 0 &&
-            (uint32_t)cur.width == _pendingResW &&
-            (uint32_t)cur.height == _pendingResH) {
-            _pendingResActive = NO;
-            _pendingResRetryLeft = 0;
-        } else {
-            const char *envCmd = getenv("VMPORT_RES_CMD");
-            BOOL useTopo = _guestCanDisplayTopology &&
-                           !_pendingResFallback &&
-                           !(envCmd && strcmp(envCmd, "Resolution_Set") == 0);
-            NSString *resStr = useTopo
-                ? [NSString stringWithFormat:@"DisplayTopology_Set 1 , 0 0 %u %u",
-                                             _pendingResW, _pendingResH]
-                : [NSString stringWithFormat:@"Resolution_Set %u %u",
-                                             _pendingResW, _pendingResH];
-            _lastSentResW = _pendingResW;
-            _lastSentResH = _pendingResH;
-            _pendingResActive = NO;
-            _pendingResFallback = NO;
-            ch.lastWasTopo = useTopo;
-            ch.lastWasRes = YES;
-            nextCmd = [resStr dataUsingEncoding:NSUTF8StringEncoding];
-        }
+        const char *envCmd = getenv("VMPORT_RES_CMD");
+        BOOL useTopo = _guestCanDisplayTopology && !_pendingResFallback &&
+                       !(envCmd && strcmp(envCmd, "Resolution_Set") == 0);
+        uint32_t width = _resolutionKind == VIMResolutionHzNudge ? _pendingResNudgeW : _targetWidth;
+        NSString *resStr = useTopo
+            ? [NSString stringWithFormat:@"DisplayTopology_Set 1 , 0 0 %u %u", width, _targetHeight]
+            : [NSString stringWithFormat:@"Resolution_Set %u %u", width, _targetHeight];
+        _pendingResActive = NO;
+        _pendingResFallback = NO;
+        ch.lastWasTopo = useTopo;
+        ch.resolutionGeneration = ++_resolutionGeneration;
+        _resolutionDeadlineUs = [self resolutionTimeUs] + 5000000LL;
+        nextCmd = [resStr dataUsingEncoding:NSUTF8StringEncoding];
     }
 
     [self sendWireOpOnQueue:VIM_VMPORT_TCLO_CMD
@@ -3118,24 +3040,96 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
                      length:nextCmd.length];
 }
 
-- (void)queueResolutionOnQueue:(uint32_t)width height:(uint32_t)height
+- (int64_t)resolutionTimeUs
 {
-    if (!self.autoFitEnabled || width == 0 || height == 0) {
-        return;
-    }
-    _resolutionIsAutoFit = YES;
-    _pendingResW = width;
-    _pendingResH = height;
+    return VIMMonotonicUs();
+}
+
+- (void)finishResolutionOnQueue
+{
+    // Invalidate replies even if another TCLO channel has already polled.
+    _resolutionGeneration++;
+    _resolutionKind = VIMResolutionIdle;
+    _resolutionDeadlineUs = 0;
+    _pendingResActive = NO;
+    _pendingResFallback = NO;
+    _pendingResRetryLeft = 0;
+    _waitingForVmusr = NO;
+    _pendingResNudgeW = 0;
+    _pendingResNudgeUntilUs = 0;
+}
+
+- (void)queueHzRestoreOnQueue
+{
+    // The last mode report may still show the original width. Once the nudge
+    // has gone out we must send the restore even in that case.
+    _resolutionGeneration++;
+    _resolutionKind = VIMResolutionHzRestore;
+    _resolutionDeadlineUs = 0;
     _pendingResActive = YES;
     _pendingResFallback = NO;
-    _pendingResRestore = NO;
-    _pendingResNudgeW = 0;
-    _pendingResNudgeH = 0;
-    _hzRestoreTargetW = 0;
-    _hzRestoreTargetH = 0;
-    _pendingResNudgeUntilUs = 0;
-    _pendingResRetryW = width;
-    _pendingResRetryH = height;
+}
+
+- (void)expireResolutionOnQueue
+{
+    // Some peers never report a mode. Bound suppression from dispatch, not
+    // from the initial request, since Tools can take time to start at boot.
+    if (!_resolutionDeadlineUs || [self resolutionTimeUs] < _resolutionDeadlineUs) return;
+    if (_resolutionKind == VIMResolutionHzNudge) {
+        [self queueHzRestoreOnQueue];
+    } else {
+        [self finishResolutionOnQueue];
+    }
+}
+
+- (void)handleResolutionReplyOnQueue:(VIMTCLOChannel *)ch success:(BOOL)success
+{
+    if (!success && ch.lastWasTopo) {
+        _pendingResActive = YES;
+        _pendingResFallback = YES;
+        return;
+    }
+    if (!success && !_resServerApp.length && [ch.app isEqualToString:@"toolbox"]) {
+        // Legacy Windows XP Tools may not advertise resolution_server. Keep
+        // the remaining retry budget if vmusr has not identified itself yet.
+        if ([self findTCLOChannelForAppOnQueue:@"toolbox-dnd"]) {
+            _resServerApp = @"toolbox-dnd";
+            _pendingResActive = YES;
+            _pendingResFallback = YES;
+            return;
+        }
+        if (_resolutionKind == VIMResolutionAutoFit && _pendingResRetryLeft) {
+            _waitingForVmusr = YES;
+            return;
+        }
+    }
+    if (success) _pendingResRetryLeft = 0;
+    if (_resolutionKind == VIMResolutionHzNudge) {
+        [self queueHzRestoreOnQueue];
+    } else if (!success) {
+        [self finishResolutionOnQueue];
+    } else if (_resolutionKind == VIMResolutionHzRestore && _pendingResNudgeW) {
+        _pendingResNudgeW = 0;
+        [self sendStateSyncOnQueue];
+    }
+}
+
+- (void)queueResolutionOnQueue:(uint32_t)width height:(uint32_t)height
+{
+    if (!self.autoFitEnabled || _peerFD < 0 || width == 0 || height == 0) return;
+    [self expireResolutionOnQueue];
+    if (_resolutionKind != VIMResolutionIdle) {
+        // Deduplicate the host's request and QEMU's matching REQUEST_RES echo.
+        if (!_waitingForVmusr && width == _targetWidth && height == _targetHeight) return;
+    } else if (CGSizeEqualToSize(self.guestScreenSize, CGSizeMake(width, height))) {
+        return;
+    }
+
+    [self finishResolutionOnQueue];
+    _resolutionKind = VIMResolutionAutoFit;
+    _targetWidth = width;
+    _targetHeight = height;
+    _pendingResActive = YES;
     _pendingResRetryLeft = 2;
 
     _resolutionSeq++;
@@ -3147,36 +3141,25 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
 
 - (void)triggerHzSyncOnQueue:(uint32_t)width height:(uint32_t)height
 {
-    if (_pendingResRestore &&
-        _pendingResRestoreW >= 640 && _pendingResRestoreH >= 480) {
-        width = _pendingResRestoreW;
-        height = _pendingResRestoreH;
-    }
-    if (width < 640 || height < 480) {
+    if (_peerFD < 0 || width < 640 || height < 480) return;
+    [self expireResolutionOnQueue];
+    // An active resize already prompts refresh negotiation. Repeated refresh
+    // requests during a nudge must also retain its original restore target.
+    if (_resolutionKind != VIMResolutionIdle) {
+        [self sendStateSyncOnQueue];
         return;
     }
     uint32_t nudgeW = (width > 648) ? (width - 8u) : (width + 8u);
     nudgeW &= ~7u;
-    if (nudgeW == width) {
-        nudgeW = width + 8u;
-    }
-    _resolutionIsAutoFit = NO;
-    _pendingResW = nudgeW;
-    _pendingResH = height;
-    _pendingResActive = YES;
-    _pendingResFallback = NO;
-    _pendingResRestore = YES;
-    _pendingResRestoreW = width;
-    _pendingResRestoreH = height;
-    _pendingResNudgeW = nudgeW;
-    _pendingResNudgeH = height;
-    _hzRestoreTargetW = width;
-    _hzRestoreTargetH = height;
-    _pendingResNudgeUntilUs = VIMMonotonicUs() + 2000000LL;
-    _pendingResRetryW = width;
-    _pendingResRetryH = height;
-    _pendingResRetryLeft = 2;
+    if (nudgeW == width) nudgeW = width + 8u;
 
+    _resolutionGeneration++;
+    _resolutionKind = VIMResolutionHzNudge;
+    _targetWidth = width;
+    _targetHeight = height;
+    _pendingResActive = YES;
+    _pendingResNudgeW = nudgeW;
+    _pendingResNudgeUntilUs = [self resolutionTimeUs] + 2000000LL;
     [self sendStateSyncOnQueue];
 }
 
@@ -5184,11 +5167,12 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
             // Drop unsent work, reconnect retries and fallback on a late reply.
             // A refresh-rate nudge has its own restore and must still finish.
             dispatch_async(_queue, ^{
-                if (self->_resolutionIsAutoFit) {
-                    self->_pendingResActive = NO;
-                    self->_pendingResRetryLeft = 0;
-                    self->_lastSentResW = self->_lastSentResH = 0;
+                if (self->_resolutionKind == VIMResolutionAutoFit) {
+                    [self finishResolutionOnQueue];
                 }
+                os_unfair_lock_lock(&self->_propLock);
+                [self->_guestInfoDict removeObjectForKey:@"guestinfo.qemu.resolution"];
+                os_unfair_lock_unlock(&self->_propLock);
             });
         }
         [self notifyStateChanged];

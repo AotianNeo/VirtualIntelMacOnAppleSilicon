@@ -2084,6 +2084,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(!windowsSurfaceService) { [self cleanUp];return NO; }
         self.vmwareTools=[[VIMVMwareToolsController alloc] initWithSocketDirectory:self.runtimeDirectory error:error];
         if(!self.vmwareTools) { [self cleanUp];return NO; }
+        [self observeWindowsDisplayReset];
         [self.vmwareTools loadConfiguration:self.machine.editableConfiguration];
         [self.vmwareTools setHostRefreshHz:[self.displayView currentHostRefreshHz]];
         self.vmwareTools.onGuestInfoChanged=^(NSDictionary<NSString *,NSString *> *info) {
@@ -6360,6 +6361,27 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     NSString *v=self.machine.editableConfiguration[@"DisplayRefreshRate"];
     return [v isKindOfClass:NSString.class]?v:@"auto";
 }
+- (void)observeWindowsDisplayReset {
+    __weak VIMSession *weakSelf=self;
+    __weak VIMVMwareToolsController *weakTools=self.vmwareTools;
+    self.vmwareTools.onDisplayReset=^{
+        VIMSession *session=weakSelf;
+        if(session.vmwareTools==weakTools&&session.task.running&&!session.shutdownRequested)
+            [session scheduleResize];
+    };
+}
+- (void)requestWindowsResolution:(NSSize)pixels {
+    if(!self.dynamicResolutionEnabled)return;
+    BOOL changed=!NSEqualSizes(pixels,self.lastRequestedSize);
+    if(changed) {
+        self.lastRequestedSize=pixels;
+        [self.displayConnection requestWidth:pixels.width height:pixels.height density:0];
+    }
+    // A bridge submission does not confirm a guest mode. Let the controller
+    // deduplicate pending work or retry a rejected request on the next resize.
+    if(changed||!NSEqualSizes(pixels,self.vmwareTools.guestScreenSize))
+        [self.vmwareTools requestGuestResolution:pixels];
+}
 - (void)syncWindowsRefreshRate {
     if(!self.machine.windowsGuest||!self.task.running)return;
     BOOL autoRate=[self.displayRefreshRate isEqual:@"auto"];
@@ -6391,11 +6413,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         if(session.task.running) {
             CGFloat factor=session.windowsEffectiveBackingScale;
             NSSize pixels=[session windowsRequestedPixelSizeForFactor:factor];
-            if(session.dynamicResolutionEnabled&&!NSEqualSizes(pixels,session.lastRequestedSize)) {
-                session.lastRequestedSize=pixels;
-                [session.displayConnection requestWidth:pixels.width height:pixels.height density:0];
-                [session.vmwareTools requestGuestResolution:pixels];
-            }
+            [session requestWindowsResolution:pixels];
             [session syncWindowsDisplayScalingExplicit:YES forPixelSize:pixels factor:factor];
         }
     }
@@ -8094,11 +8112,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
             if(timer!=session.resizeTimer||!session.dynamicResolutionEnabled)return;
             CGFloat factor=session.windowsEffectiveBackingScale;
             NSSize pixels=[session windowsRequestedPixelSizeForFactor:factor];
-            if(!NSEqualSizes(pixels,session.lastRequestedSize)) {
-                session.lastRequestedSize=pixels;
-                [session.displayConnection requestWidth:pixels.width height:pixels.height density:0];
-                [session.vmwareTools requestGuestResolution:pixels];
-            }
+            [session requestWindowsResolution:pixels];
             [session syncWindowsDisplayScalingExplicit:NO forPixelSize:pixels factor:factor];
             return;
         }

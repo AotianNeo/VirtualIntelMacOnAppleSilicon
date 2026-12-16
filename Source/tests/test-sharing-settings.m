@@ -6,6 +6,7 @@
 #import "VIMHostUSB.h"
 #import "VIMMenuController.h"
 #import "../probes/windows-sharing-fixture.h"
+#import "vmtools-test-peer.h"
 
 // Compile the private functions here so the trace uses the real rules.
 #pragma clang diagnostic push
@@ -378,6 +379,60 @@ static BOOL CheckRapidAutoFit(SharingSession *session, SharingTools *tools) {
            NSEqualSizes(session.lastRequestedSize, NSMakeSize(1280, 800));
 }
 
+// Exercise the actual resize timer and its lastRequestedSize suppression
+// against a guest that rejects the first resize, then reconnects.
+static BOOL CheckDisplayRetry(void) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                             legacyOnly:NO locked:YES];
+    SharingSession *session = [[SharingSession alloc] initWithWindow:nil];
+    session.machine = fixture.machine;
+    session.task = (id)[SharingTask new];
+    session.resizeArmed = YES;
+    VIMVMwareToolsController *tools = [VIMVMwareToolsController new];
+    [tools loadConfiguration:fixture.machine.editableConfiguration];
+    session.vmwareTools = tools;
+    sessions[SessionKey(fixture.machine)] = session;
+    int fd = connectUnixSocket(tools.socketPath);
+    @try {
+        recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
+        [session toggleWindowsAutoFit:nil];
+        [session.resizeTimer fire];
+        NSString *resize = @"Resolution_Set 1280 800";
+        CHECK([tcloPollStr(fd, 1, 0, nil) isEqual:resize]);
+        CHECK(!tcloPollStr(fd, 1, 0, @"ERROR Unknown").length);
+        [session scheduleResize];
+        [session.resizeTimer fire];
+        NSString *retry = tcloPollStr(fd, 1, 0, nil);
+        printf("T14 session retry after rejection cmd=%s\n", retry.length ? retry.UTF8String : "-");
+        CHECK([retry isEqual:resize]);
+        CHECK(!tcloPollStr(fd, 1, 0, @"OK ").length);
+        [session scheduleResize];
+        [session.resizeTimer fire];
+        CHECK(!tcloPollStr(fd, 1, 0, nil).length);
+
+        [session observeWindowsDisplayReset];
+        close(fd);
+        pumpMainLoopUntil(^BOOL { return !tools.connected; }, 2);
+        fd = connectUnixSocket(tools.socketPath);
+        recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
+        pumpMainLoopUntil(^BOOL { return session.resizeTimer.valid; }, 2);
+        [session.resizeTimer fire];
+        CHECK([tcloPollStr(fd, 1, 0, nil) isEqual:resize]);
+        [session toggleAutoFitResolution:nil];
+        sendFrame(fd, VIM_VMPORT_RESET, 0, NULL, 0);
+        CHECK(!tcloPollStr(fd, 1, 0, nil).length);
+        CHECK(!session.resizeTimer.valid && !tools.autoFitEnabled);
+        printf("PASS: T14 session retry, deduplication and effective Auto-Fit on reconnect\n");
+        return YES;
+    } @finally {
+        close(fd);
+        [session.resizeTimer invalidate];
+        [sessions removeObjectForKey:SessionKey(fixture.machine)];
+        [tools stop];
+        [fixture tearDown];
+    }
+}
+
 static BOOL RunCase(SEL action, EntryPoint entry, BOOL drag, BOOL legacy, BOOL withTools, BOOL offline) {
     BOOL fit = action == @selector(toggleAutoFitResolution:);
     BOOL clip = action == @selector(toggleVMwareClipboardSync:);
@@ -420,6 +475,8 @@ static BOOL RunCase(SEL action, EntryPoint entry, BOOL drag, BOOL legacy, BOOL w
     SharingEditor *editor = nil;
     __block NSUInteger libraryChanges = 0, notifications = 0;
     __block NSDictionary *change;
+    int peer = -1;
+    uint32_t handle = 0;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     id libraryObserver = [center addObserverForName:@"VIMLibraryChanged" object:nil queue:nil
                                         usingBlock:^(NSNotification *note) { libraryChanges++; }];
@@ -433,6 +490,14 @@ static BOOL RunCase(SEL action, EntryPoint entry, BOOL drag, BOOL legacy, BOOL w
         NSDictionary *before = fixture.snapshot;
         NSDictionary *config = machine.editableConfiguration;
         [tools loadConfiguration:config];
+        // Each UI action must leave an unrelated share's open handle usable.
+        if (fit && tools) {
+            peer = connectUnixSocket(tools.socketPath);
+            recvReplyFrame(peer, VIM_VMPORT_STATE_SYNC, 0);
+            const char name[] = "Online\0held.txt";
+            handle = openWritableFile(peer, name, sizeof(name) - 1);
+            CHECK(writeByte(peer, handle) == 0);
+        }
         tools.machine = machine;
         tools.calls = [NSMutableArray array];
         NSCAssert(!tools || (tools.sharedFolders.count == 1 && [tools.sharedFolders[0][@"Name"] isEqual:@"Online"]),
@@ -559,6 +624,10 @@ static BOOL RunCase(SEL action, EntryPoint entry, BOOL drag, BOOL legacy, BOOL w
              (unsigned long)notifications, (unsigned long)libraryChanges,
              (unsigned long)editor.renders, (unsigned long)session.refreshes, (unsigned long)session.resizes];
         if (fit && tools && entry == View) ok &= CheckRapidAutoFit(session, tools);
+        if (peer >= 0) {
+            ok &= writeByte(peer, handle) == 0;
+            printf("T14 %s Auto-Fit HGFS open handle %s\n", EntryNames[entry], ok ? "usable" : "check failed");
+        }
         [fixture unlock];
         RuleTrace replay = {0};
         activeTrace = &replay;
@@ -574,6 +643,7 @@ static BOOL RunCase(SEL action, EntryPoint entry, BOOL drag, BOOL legacy, BOOL w
         activeTrace = NULL;
         [center removeObserver:observer];
         [center removeObserver:libraryObserver];
+        if (peer >= 0) close(peer);
         [session.resizeTimer invalidate];
         [sessions removeObjectForKey:SessionKey(machine)];
         [tools stop];
@@ -946,7 +1016,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     IMP originalPicker = method_setImplementation(picker, stub);
     unsigned cases = 0, failures = 0;
     @try {
-        cases += 3;
+        cases += 4;
+        if (!CheckDisplayRetry()) failures++;
         if (!CheckRejectedMemoryField()) failures++;
         if (!CheckDelayedNotification()) failures++;
         if (!CheckSharingReentry()) failures++;
