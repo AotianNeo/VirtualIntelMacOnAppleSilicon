@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import os
 import shutil
 import struct
 import subprocess
@@ -17,7 +18,7 @@ HV_DIR = HERE.parent
 TIER3_DIR = HV_DIR / "Tier3LLVM"
 TOOLS_DIR = HV_DIR / ".build/tier3"
 OPT_SCRIPT = TIER3_DIR / "hvdbt-tier3-opt"
-LLVM_BIN = Path("/opt/homebrew/opt/llvm/bin")
+LLVM_BIN = Path(os.environ.get("LC_HVDBT_LLVM_BIN") or "/opt/homebrew/opt/llvm/bin")
 
 
 def load_hvdbt_tier3_opt():
