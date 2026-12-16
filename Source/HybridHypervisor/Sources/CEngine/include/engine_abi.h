@@ -225,6 +225,10 @@ static inline uint64_t engine_off_rstacks(uint32_t cpu) { return OFF_RSTACKS + (
 #define PI_HOT_SMC 32 // frame hit repeated cross-page SMC: stays writable (no PI_CODE), blocks verify guest bytes at entry
 
 // svc immediates from translated code and stubs. Translator requests come first, then x86 events and helpers.
+// SVC_X87 literal bit. For faultable stores, the emitter records the
+// saved instruction and operand addresses after writing guest memory.
+#define X87_DEFER_MEM_ENV (1u << 19)
+
 enum {
     SVC_DIRECT = 1, // literal target follows: fall through or jump stub. ELR points at the literal.
     SVC_JCC, // as above, a third word holds the distance back to the b.cond

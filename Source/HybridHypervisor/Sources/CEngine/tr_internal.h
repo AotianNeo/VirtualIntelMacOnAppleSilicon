@@ -500,6 +500,7 @@ typedef struct {
     bool *overflow;
 } TrX87PcMapCtx;
 void tr_x87_pcm_cb(void *vctx, u64 insn_rip);
+bool x87_nonres_fast(void);
 void x87_set_resident_mode(bool resident);
 void ext_set_avx_mode(bool avx_cap, bool avx_active);
 typedef struct {

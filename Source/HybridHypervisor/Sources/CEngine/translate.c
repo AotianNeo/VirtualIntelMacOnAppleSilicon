@@ -9425,6 +9425,8 @@ void tr_init(const TrConfig *config) {
         // The YMM cache toggle is process-wide. Reserve the per-block
         // key bit for the guest AVX enable state, which changes at runtime.
         if (!tr_opt_ymm_cache) stamp ^= 0x594d4d4341434845ULL;
+        // The opt-in x87 mode also changes which instructions run inline.
+        if (x87_nonres_fast()) stamp ^= 0x5838374641535401ULL;
         aot_abi_hash = aot_compute_abi_hash(stamp);
         aot_stubs.va[AOT_STUB_LOOKUP] = tr_stub_lookup;
         aot_stubs.va[AOT_STUB_RET_MISS] = tr_stub_ret_miss;

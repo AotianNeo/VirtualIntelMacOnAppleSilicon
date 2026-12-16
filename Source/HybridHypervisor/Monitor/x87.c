@@ -1417,14 +1417,16 @@ static void x87_op(void) {
             }
             fp_cannot(rip, op, FB_X87, 16);
         }
-        c->fop = (u16)op;
-        c->fip = rip;
-        c->fcs = c->seg_sel[1];
-        if (mem) {
-            c->fdp = c->x[R_AD]; // shortcut: holds an fs or gs base too, which a CPU's offset wouldn't. Nothing reads
-                                 // it for meaning; upgrade if something does.
-            u32 seg = lit0 >> 16 & 3;
-            c->fds = c->seg_sel[seg == 1 ? 4 : seg == 2 ? 5 : 3];
+        if (!(lit0 & X87_DEFER_MEM_ENV)) {
+            c->fop = (u16)op;
+            c->fip = rip;
+            c->fcs = c->seg_sel[1];
+            if (mem) {
+                c->fdp = c->x[R_AD]; // shortcut: holds an fs or gs base too, which a CPU's offset wouldn't. Nothing reads
+                                     // it for meaning; upgrade if something does.
+                u32 seg = lit0 >> 16 & 3;
+                c->fds = c->seg_sel[seg == 1 ? 4 : seg == 2 ? 5 : 3];
+            }
         }
     }
     c->elr += 12;

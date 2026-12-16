@@ -694,7 +694,8 @@ int main(int argc, char **argv) {
            r32(ram, 0x00030300u), r32(ram, 0x00030304u), r32(ram, 0x00030308u), r32(ram, 0x0003030Cu),
            r32(ram, 0x00030310u), r32(ram, 0x00030314u), r32(ram, 0x00030318u), r32(ram, 0x0003031Cu));
     TrStats ts = tr_stats();
-    printf("AOT hits_t1=%llu hits_t2=%llu reloc_fail=%llu\n",
+    printf("AOT loaded=%llu loaded_t2=%llu hits_t1=%llu hits_t2=%llu reloc_fail=%llu\n",
+           (unsigned long long)ts.aot_loaded, (unsigned long long)ts.aot_loaded_t2,
            (unsigned long long)ts.aot_hits_t1, (unsigned long long)ts.aot_hits_t2,
            (unsigned long long)ts.aot_reloc_failures);
     engine_destroy(h.engine);
@@ -738,7 +739,7 @@ def link_elf64_flat(load_va: int, obj: Path, out: Path) -> None:
 def run_mode(exe: Path, guest_bin: Path, label: str, extra_env: dict) -> tuple[str, str, str]:
     env = os.environ.copy()
     for k in list(env):
-        if k.startswith('LC_HVDBT'):
+        if k.startswith('LC_HVDBT') or k == 'VAG_X87_MODE':
             env.pop(k)
     env.update(extra_env)
     res = subprocess.run([str(exe), str(guest_bin)], env=env, capture_output=True, text=True, timeout=60)
@@ -811,7 +812,27 @@ def main() -> int:
             'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(aot),
         })
 
-        for label, got in [('t2-eager', t2), ('aot-cold', aot_cold), ('aot-warm', aot_warm)]:
+        # Only the process-wide x87 mode changes. Neither tier may
+        # reuse the code just saved by the default emitter.
+        fast, fast_out, _ = run_mode(exe, guest_bin, 'aot-switch-x87', {
+            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(aot), 'VAG_X87_MODE': 'fast',
+        })
+        fast_warm, fast_warm_out, _ = run_mode(exe, guest_bin, 'aot-fast-warm', {
+            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(aot), 'VAG_X87_MODE': 'fast',
+        })
+        # An in-process hit can reuse an entry compiled earlier this run.
+        # Only the count loaded from disk detects cross-mode contamination.
+        for label, out, warm in [('default-warm', aot_warm_out, True),
+                                 ('switch-x87', fast_out, False),
+                                 ('fast-warm', fast_warm_out, True)]:
+            total, t2_count = stat_val(out, 'loaded'), stat_val(out, 'loaded_t2')
+            if not ((total > t2_count > 0) if warm else (total == t2_count == 0)):
+                sys.stderr.write(f'FAIL [{label}] disk cache: {out}\n')
+                return 1
+            print(f'PASS [aot-{label}] loaded={total} loaded_t2={t2_count}')
+
+        for label, got in [('t2-eager', t2), ('aot-cold', aot_cold), ('aot-warm', aot_warm),
+                           ('aot-switch-x87', fast), ('aot-fast-warm', fast_warm)]:
             if strip_irqs(got) != strip_irqs(ref):
                 sys.stderr.write(f'FAIL [{label}] mismatch!\nref: {ref}\ngot: {got}\n')
                 return 1

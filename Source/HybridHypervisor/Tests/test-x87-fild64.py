@@ -6,7 +6,7 @@ Covers:
   - Edge-case int64 values: 0, +-1, +-42, INT32_MIN/MAX, +-(2^52-1), +-2^52,
     +-(2^53-1), +-2^53, +-(2^53+1), +-(2^53+3), +-(2^62-1), +-2^62, +-(2^62+1),
     INT64_MAX-1, INT64_MAX, INT64_MIN+1, INT64_MIN
-  - Exact 80-bit FXSAVE representation & zero MXCSR pollution (accurate & balanced)
+  - Exact 80-bit FXSAVE representation & zero MXCSR pollution in every mode
   - FILD m64 -> FSTP m80 exact 10-byte store
   - FILD m64 -> FISTTP/FISTP m64 round-trip (standalone & fused/folded)
   - FILD m64 -> FADD m64 -> FISTTP/FISTP m64 under all 4 FCW.RC modes (RN/RM/RP/RZ)
@@ -76,38 +76,6 @@ static void expected_f80_exact(i64 v, u64 *out_mm, u16 *out_exp) {
     int lz = __builtin_clzll(mag);
     *out_mm = mag << lz;
     *out_exp = (u16)(sign | (u16)(16383 + 63 - lz));
-}
-
-static void expected_f80_fast(i64 v, u64 *out_mm, u16 *out_exp) {
-    if (v == 0) { *out_mm = 0; *out_exp = 0; return; }
-    u16 sign = (v < 0) ? 0x8000u : 0u;
-    u64 mag = (v < 0) ? (u64)(-(u64)v) : (u64)v;
-    int lz = __builtin_clzll(mag);
-    u64 sig = mag << lz;
-    u32 exp = (u32)(16383 + 63 - lz);
-    u64 q = sig >> 11;
-    u64 rem = sig & 0x7FFULL;
-    if (rem > 0x400ULL || (rem == 0x400ULL && (q & 1ULL))) {
-        q++;
-        if (q == (1ULL << 53)) { q >>= 1; exp++; }
-    }
-    *out_mm = q << 11;
-    *out_exp = (u16)(sign | exp);
-}
-
-static i64 expected_i64_fast_roundtrip(i64 v) {
-    u64 mm; u16 se;
-    expected_f80_fast(v, &mm, &se);
-    if (se == 0) return 0;
-    u32 exp = se & 0x7FFFu;
-    u32 sign = se >> 15;
-    int e = (int)exp - 16383;
-    if (e >= 63) {
-        // +2^63 overflows -> 0x8000000000000000 (indefinite); -2^63 -> INT64_MIN
-        return (i64)0x8000000000000000ULL;
-    }
-    u64 mag = mm >> (63 - e);
-    return sign ? (i64)(-(u64)mag) : (i64)mag;
 }
 
 static const i64 EDGE_VALS[] = {
@@ -462,8 +430,7 @@ static u32 run_fild64_suite(u32 mode_id, int bench_only) {
             i64 v = EDGE_VALS[i];
             u64 want_mm = 0, got_mm = 0;
             u16 want_exp = 0, got_exp = 0;
-            if (mode_id == 2) expected_f80_fast(v, &want_mm, &want_exp);
-            else              expected_f80_exact(v, &want_mm, &want_exp);
+            expected_f80_exact(v, &want_mm, &want_exp);
 
             // A: FXSAVE 80-bit + TOP/FTW/C1/MXCSR
             mem_zero(&img, sizeof(img));
@@ -476,7 +443,11 @@ static u32 run_fild64_suite(u32 mode_id, int bench_only) {
                 t_fail("fxsave", i, got_mm, want_mm, ((u64)got_exp << 32) | ((u64)want_exp << 16) | img.sw);
                 fails++;
             }
-            if (mode_id < 2 && (img.mxcsr & 0x3Fu) != 0) {
+            if ((uintptr_t)img.dp != (uintptr_t)&v || (img.op & 0x738) != 0x728) {
+                t_fail("fild_env", i, (uintptr_t)img.dp, (uintptr_t)&v, img.op);
+                fails++;
+            }
+            if ((img.mxcsr & 0x3Fu) != 0) {
                 t_fail("mxcsr_polluted", i, img.mxcsr, 0x1F80u, (u64)v);
                 fails++;
             }
@@ -492,7 +463,7 @@ static u32 run_fild64_suite(u32 mode_id, int bench_only) {
             }
 
             // C: FILD m64 -> FISTTP/FISTP m64 (both fused & standalone)
-            i64 want_i = (mode_id == 2) ? expected_i64_fast_roundtrip(v) : v;
+            i64 want_i = v;
             i64 g1 = do_fild64_fisttp64_fused(&v);
             i64 g2 = do_fild64_fistp64_fused(&v);
             do_fild64_only(&v);
@@ -502,6 +473,92 @@ static u32 run_fild64_suite(u32 mode_id, int bench_only) {
             if (g1 != want_i || g2 != want_i || g3 != want_i || g4 != want_i) {
                 t_fail("roundtrip", i, (u64)g1, (u64)want_i, ((u64)(g2 != want_i) << 8) | ((u64)(g3 != want_i) << 4) | (u64)(g4 != want_i));
                 fails++;
+            }
+        }
+
+        // The integer result alone cannot detect a lost PE, a stale C1
+        // or a saved data pointer still referring to the input operand.
+        {
+            static const double offsets[] = {0, -0.5, 1.0, 17.75, -17.75, 0.5, 0};
+            static const i64 inputs[] = {0, 0, -1, 50, -50, (1LL<<51), (1LL<<55)};
+            static const i64 outputs[] = {0, 0, 0, 67, -67, (1LL<<51), (1LL<<55)};
+            for (int i = 0; i < 7; ++i) {
+                i64 out;
+                u16 pe = (i == 1 || i == 3 || i == 4 || i == 5) ? 0x20 : 0;
+                __asm__ __volatile__(
+                    "fninit\n\t"
+                    "fildll %[v]\n\t"
+                    "faddl %[b]\n\t"
+                    "fisttpll %[w]\n\t"
+#ifdef __x86_64__
+                    "fxsave64 %[img]\n\t"
+#else
+                    "fxsave %[img]\n\t"
+#endif
+                    "fninit\n\t"
+                    : [w] "=m"(out), [img] "=m"(img)
+                    : [v] "m"(inputs[i]), [b] "m"(offsets[i])
+                    : "memory");
+                if (out != outputs[i] || (img.sw & 0x3a3f) != pe || img.tags ||
+                    (img.op & 0x738) != 0x508 || (uintptr_t)img.dp != (uintptr_t)&out) {
+                    t_fail("fisttp_state", i, img.sw, pe, img.op);
+                    fails++;
+                }
+            }
+        }
+
+        // MM7 aliases the physical slot holding 1 + 0.5. Entering MMX
+        // discards x87 cache tags but must not discard the significand.
+        {
+            i64 v = 1;
+            double half = 0.5;
+            u64 bits;
+            __asm__ __volatile__(
+                "fninit\n\t"
+                "fildll %[v]\n\t"
+                "faddl %[b]\n\t"
+                "movq %%mm7, %[bits]\n\t"
+                "emms\n\t"
+                "fninit\n\t"
+                : [bits] "=m"(bits)
+                : [v] "m"(v), [b] "m"(half)
+                : "memory");
+            if (bits != 0xc000000000000000ULL) {
+                t_fail("fadd_mmx", 0, bits, 0xc000000000000000ULL, 0);
+                fails++;
+            }
+        }
+
+        // FISTP rounds per FCW, sets PE on a discarded fraction,
+        // and sets C1 only when rounding increased the magnitude.
+        {
+            static const double offsets[] = {0.75, -0.75, 0.25, -0.25, 0.0};
+            static const i64 rounded[4][5] = {
+                { 2, -2,  1, -1, 1}, { 1, -2,  1, -2, 1},
+                { 2, -1,  2, -1, 1}, { 1, -1,  1, -1, 1}
+            };
+            for (int rc = 0; rc < 4; ++rc) {
+                u16 cw = 0x037fu | (rc << 10);
+                for (int i = 0; i < 5; ++i) {
+                    i64 v = i & 1 ? -1 : 1, out;
+                    u16 sw;
+                    __asm__ __volatile__(
+                        "fninit\n\t"
+                        "fldcw %[cw]\n\t"
+                        "fildll %[v]\n\t"
+                        "faddl %[b]\n\t"
+                        "fistpll %[w]\n\t"
+                        "fnstsw %[sw]\n\t"
+                        "fninit\n\t"
+                        : [w] "=m"(out), [sw] "=m"(sw)
+                        : [v] "m"(v), [b] "m"(offsets[i]), [cw] "m"(cw)
+                        : "memory");
+                    u16 flags = i == 4 ? 0 : rounded[rc][i] == v ? 0x20 : 0x220;
+                    if (out != rounded[rc][i] || (sw & 0x3a3f) != flags) {
+                        t_fail("fistp_flags", rc*5+i, sw, flags, (u64)out);
+                        fails++;
+                    }
+                }
             }
         }
 
@@ -863,6 +920,7 @@ _isr\n:
 ISR 6, 0
 ISR 13, 1
 ISR 14, 1
+ISR 16, 0
 ISR 128, 0
 
 isr_common:
@@ -1037,7 +1095,7 @@ static Gate idt[256] __attribute__((aligned(16)));
 static uint8_t kstack[32768] __attribute__((aligned(16)));
 static uint64_t kernel_pml4[512] __attribute__((aligned(4096)));
 
-extern char isr6[], isr13[], isr14[], isr128[], user_blob[], user_blob_end[];
+extern char isr6[], isr13[], isr14[], isr16[], isr128[], user_blob[], user_blob_end[];
 extern void enter_compat(uint64_t eip, uint64_t esp, uint64_t eax, uint64_t ebx, uint64_t edx);
 extern __attribute__((noreturn)) void return_from_user(void);
 
@@ -1072,6 +1130,7 @@ static void setup_tables(void) {
     set_gate(6, isr6, 0);
     set_gate(13, isr13, 0);
     set_gate(14, isr14, 0);
+    set_gate(16, isr16, 0);
     set_gate(128, isr128, 3);
     d.limit = sizeof idt - 1; d.base = (uint64_t)idt;
     __asm__ __volatile__("lidt %0" : : "m"(d));
@@ -1109,6 +1168,13 @@ void trap_dispatch(Frame *f) {
             return;
         }
     }
+    if (f->vector == 16 && g_pf_recover_rip) {
+        g_pf_seen = 16;
+        __asm__ __volatile__("fnclex\n\tfninit" : : : "memory");
+        f->rip = g_pf_recover_rip;
+        g_pf_recover_rip = 0;
+        return;
+    }
     if (f->vector == 14) {
         g_pf_seen = 1;
         g_pf_cr2 = read_cr2();
@@ -1129,6 +1195,21 @@ void trap_dispatch(Frame *f) {
     kexit(99);
 }
 
+static uint32_t check_pf_after_add(const char *label) {
+    // ST0=59.75, ST1=1.5. The failed FISTTP must not raise PE, change
+    // the saved opcode, pop the stack or roll back the preceding FADD.
+    if (!g_pf_seen || g_pf_cr2 != UNMAPPED || (g_pf_fx.sw & 0x3a3f) != (6u << 11) ||
+        g_pf_fx.tags != 0xc0 || (g_pf_fx.op & 0x738) != 0x400 ||
+        *(const uint64_t *)g_pf_fx.regs[0] != 0xef00000000000000ULL ||
+        *(const uint16_t *)(g_pf_fx.regs[0]+8) != 0x4004 ||
+        *(const uint64_t *)g_pf_fx.regs[1] != 0xc000000000000000ULL ||
+        *(const uint16_t *)(g_pf_fx.regs[1]+8) != 0x3fff) {
+        t_fail(label, 0, g_pf_fx.sw, 6u << 11, g_pf_fx.op);
+        return 1;
+    }
+    return 0;
+}
+
 static uint32_t check_pf_x87_untouched(const char *label) {
     uint64_t mm = *(const uint64_t *)(g_pf_fx.regs[0]);
     uint16_t exp = *(const uint16_t *)(g_pf_fx.regs[0] + 8);
@@ -1147,6 +1228,33 @@ static uint32_t run_x64_pf_tests(void) {
     static const double v_1p5 = 1.5, v_bias = 17.75;
     static const i64 v_42 = 42;
     volatile i64 scratch = 0;
+
+    // A waiting load must deliver the pending #MF before #PF.
+    {
+        uint64_t saved;
+        FxImage pending;
+        __asm__ __volatile__("mov %%cr0, %0" : "=r"(saved));
+        __asm__ __volatile__("mov %0, %%cr0" : : "r"(saved | 0x20ULL) : "memory");
+        __asm__ __volatile__("fninit\n\tfxsave64 %0" : "=m"(pending) : : "memory");
+        pending.cw = 0x037e;
+        pending.sw = 0x8081;
+        g_pf_seen = 0;
+        __asm__ __volatile__(
+            "leaq 1f(%%rip), %%rax\n\t"
+            "movq %%rax, %[rec]\n\t"
+            "movq %[unm], %%rdx\n\t"
+            "fxrstor64 %[image]\n\t"
+            "fildll (%%rdx)\n\t"
+            "1:\n\t"
+            : [rec] "=m"(g_pf_recover_rip)
+            : [image] "m"(pending), [unm] "i"(UNMAPPED)
+            : "rax", "rdx", "memory");
+        __asm__ __volatile__("mov %0, %%cr0" : : "r"(saved) : "memory");
+        if (g_pf_seen != 16) {
+            t_fail("mf_before_pf", 0, g_pf_seen, 16, g_pf_cr2);
+            fails++;
+        }
+    }
 
     // 1. Standalone FILD m64 #PF
     g_pf_seen = 0; g_pf_cr2 = 0;
@@ -1198,17 +1306,27 @@ static uint32_t run_x64_pf_tests(void) {
         : [v15] "m"(v_1p5), [v42] "m"(v_42), [bias] "m"(v_bias), [unm] "i"(UNMAPPED)
         : "rax", "rdx", "memory"
     );
-    // Store #PF: must fault with CR2 == UNMAPPED; x87 state is either pre-region (TOP=7, 1.5) or post-fadd (TOP=6, 59.75).
-    {
-        uint16_t top = (g_pf_fx.sw >> 11) & 7u;
-        uint64_t mm = *(const uint64_t *)(g_pf_fx.regs[0]);
-        uint16_t exp = *(const uint16_t *)(g_pf_fx.regs[0] + 8);
-        bool pre_ok  = (top == 7 && g_pf_fx.tags == 0x80 && mm == 0xC000000000000000ULL && exp == 0x3FFFu);
-        bool post_ok = (top == 6 && g_pf_fx.tags == 0xC0 && mm == 0xEF00000000000000ULL && exp == 0x4004u);
-        if (!g_pf_seen || g_pf_cr2 != UNMAPPED || (!pre_ok && !post_ok)) {
-            t_fail("pf_x64_store_fused", 0, g_pf_cr2, UNMAPPED, ((uint64_t)top << 32) | ((uint64_t)g_pf_fx.tags << 24) | exp);
-            fails++;
-        }
+    fails += check_pf_after_add("pf_x64_store_fused");
+
+    // INT64_MIN takes the monitor path, which must defer its saved
+    // environment until after a successful guest store as well.
+    static const i64 wide = (i64)0x8000000000000000ULL;
+    g_pf_seen = 0; g_pf_cr2 = 0;
+    __asm__ __volatile__(
+        "fninit\n\t"
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rax, %[rec]\n\t"
+        "movq %[unm], %%rdx\n\t"
+        "fildll %[wide]\n\t"
+        "fisttpll (%%rdx)\n\t"
+        "1:\n\t"
+        : [rec] "=m"(g_pf_recover_rip)
+        : [wide] "m"(wide), [unm] "i"(UNMAPPED)
+        : "rax", "rdx", "memory");
+    if (!g_pf_seen || g_pf_cr2 != UNMAPPED || (g_pf_fx.sw & 0x3a3f) != (7u << 11) ||
+        g_pf_fx.tags != 0x80 || (g_pf_fx.op & 0x738) != 0x728 || g_pf_fx.dp != (uintptr_t)&wide) {
+        t_fail("pf_x64_wide_store", 0, g_pf_fx.dp, (uintptr_t)&wide, g_pf_fx.op);
+        fails++;
     }
     return fails;
 }
@@ -1266,12 +1384,7 @@ void kmain(uint64_t ram) {
             g_pf_seen = 0; g_pf_cr2 = 0;
             enter_compat(UCODE, USTACK_TOP - 64, t, 0, 0);
             if (t == 3) {
-                // On 32-bit folded store #PF: FILD already pushed & FADD ran before store #PF,
-                // so verify CR2 == UNMAPPED and TOP == 6 (or 7 before push in non-folded).
-                if (!g_pf_seen || g_pf_cr2 != UNMAPPED) {
-                    t_fail(pf_names[t - 1], 0, g_pf_cr2, UNMAPPED, g_pf_seen);
-                    fails++;
-                }
+                fails += check_pf_after_add(pf_names[t - 1]);
             } else {
                 fails += check_pf_x87_untouched(pf_names[t - 1]);
             }
@@ -1329,7 +1442,9 @@ def build_and_run_mode(mode: str, bench_only: bool, check_perf: bool = True) -> 
              "-o", img, os.path.join(td, "kentry.o"), os.path.join(td, "kernel.o"), os.path.join(td, "kstubs.o")])
 
         env = os.environ.copy()
-        if mode != "unified":
+        if mode == "unified":
+            env.pop("VAG_X87_MODE", None)
+        else:
             env["VAG_X87_MODE"] = mode
         env["ENGINE_ALARM"] = "60"
         res = subprocess.run([ENGINE, "--kernel", img], env=env, capture_output=True, text=True, timeout=60)
@@ -1349,7 +1464,7 @@ def build_and_run_mode(mode: str, bench_only: bool, check_perf: bool = True) -> 
             for arch in ("x64", "x86"):
                 tp = benches.get((arch, "x87_fild_fisttp_i64"), 0.0)
                 p = benches.get((arch, "x87_fild_fistp_i64"), 0.0)
-                if tp > 20.0 or (p > 0.0 and tp > p * 4.0 + 5.0):
+                if not (0.0 < tp <= 20.0 and p > 0.0 and tp <= p * 4.0 + 5.0):
                     print(f"=== FAILED inline FISTTP perf ({arch}): fisttp={tp:.3f} ns/op vs fistp={p:.3f} ns/op ===")
                     print(res.stdout)
                     raise SystemExit(1)

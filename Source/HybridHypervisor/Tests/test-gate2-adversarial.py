@@ -331,10 +331,10 @@ def main() -> int:
 
     aot_h = (HYBRID / "Sources" / "CEngine" / "aot_cache.h").read_text()
     m = re.search(r"#define\s+AOT_EMITTER_EPOCH\s+(\d+)U", aot_h)
-    if not (m and int(m.group(1)) == 32):
-        failures.append(f"epoch: expected AOT_EMITTER_EPOCH==32U, got {m.group(1) if m else None}")
+    if not (m and int(m.group(1)) == 33):
+        failures.append(f"epoch: expected AOT_EMITTER_EPOCH==33U, got {m.group(1) if m else None}")
     else:
-        print("PASS [epoch-32]: AOT_EMITTER_EPOCH == 32U")
+        print("PASS [epoch-33]: AOT_EMITTER_EPOCH == 33U")
 
     with tempfile.TemporaryDirectory(prefix="gate2-adv-") as td:
         w = Path(td)
