@@ -16,6 +16,23 @@ NS_INLINE BOOL VIMIsUEFIWindowsGuest(NSString *guest) {
     return [@[@"win8",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
 }
 
+/// A saved firmware choice overrides the guest-family default, even for Win10 BIOS.
+NS_INLINE NSArray<NSString *> *VIMWindowsFirmwareModes(void) {
+    return @[@"bios", @"uefi32", @"uefi64"];
+}
+NS_INLINE NSString *VIMWindowsFirmwareMode(NSDictionary *settings, NSString *guest) {
+    NSString *mode=settings[@"WindowsFirmware"];
+    if([VIMWindowsFirmwareModes() containsObject:mode])return mode;
+    NSString *source=settings[@"FirmwareSource"];
+    if([source isEqual:@"seabios"])return @"bios";
+    if([source isEqual:@"ovmf"]||[source isEqual:@"uefi"])return @"uefi64";
+    return VIMIsUEFIWindowsGuest(guest)?@"uefi64":@"bios";
+}
+NS_INLINE NSArray<NSString *> *VIMWindowsFirmwareLabels(void) {
+    return @[@"BIOS",NSLocalizedStringWithDefaultValue(@"windows.firmware.ia32",nil,NSBundle.mainBundle,@"32-bit UEFI",nil),
+        NSLocalizedStringWithDefaultValue(@"windows.firmware.x64",nil,NSBundle.mainBundle,@"64-bit UEFI",nil)];
+}
+
 /// Whether the guest family supports ACPI host battery & AC adapter passthrough
 /// (PNP0C0A + ACPI0003). Windows XP through Windows 11 ship inbox CmBatt.sys /
 /// Acpi.sys drivers that natively mirror host MacBook power telemetry.

@@ -2,6 +2,7 @@
 #import "VIMMachine.h"
 #import "VIMCPUBackend.h"
 #import "VIMGuestFamilies.h"
+#import "VIMWindowsTools.h"
 #import "VIMInstallerAssembly.h"
 #import "VIMNetworkDefaults.h"
 #import "VIMAutomaticSetup.h"
@@ -283,6 +284,58 @@ static void CheckBatteryPassthrough(NSURL *root) {
     NSCAssert(![mojave.configuration[@"PassPowerStatus"] boolValue],@"Mojave configuration stays without PassPowerStatus");
     puts("PASS: PassPowerStatus persistence, live staging, and macOS rejection");
 }
+static void CheckWindowsTools(void) {
+    NSString *x86=VIMWindowsKernelMode(@"EIP=0123 SMM=0\r\nCR0=80010033 CR4=000406e8\r\nEFER=0000000000000800\r\n");
+    NSString *wow=VIMWindowsKernelMode(@"CPL=3 SMM=0\nCS =0023 CS32\nCR0=80050033 CR4=000006f8\nEFER=0000000000000d01");
+    NSCAssert([x86 isEqual:@"x86"]&&[wow isEqual:@"x64"],@"PAE x86 and WOW64 kernel bitness");
+    NSCAssert(!VIMWindowsKernelMode(@"SMM=0\nCR0=00000011\nEFER=0"),@"Firmware has no paging");
+    NSCAssert(!VIMWindowsKernelMode(@"SMM=1\nCR0=80010033\nEFER=0800"),@"Ignore SMM");
+    NSString *page32=@"00000000ffdf0264: 0x00000001 0x00000001 0x0000000a 0x00000000";
+    NSString *page64=@"fffff78000000264: 0x00000001 0x00090001 0x0000000a 0x00000000";
+    NSCAssert([VIMWindowsSharedArchitecture(x86,page32) isEqual:x86],@"Windows 10 x86 kernel");
+    NSCAssert([VIMWindowsSharedArchitecture(wow,page64) isEqual:wow],@"Windows 10 x64 kernel");
+    NSCAssert(!VIMWindowsSharedArchitecture(x86,@"7ffe0264: 1 90001 a 0"),@"Reject conflicting native architecture");
+    NSCAssert(!VIMWindowsSharedArchitecture(x86,@"Cannot access memory"),@"Unmapped page");
+    NSCAssert([VIMWindowsSharedArchitecture(wow,@"7ffe0264: 1 1 6 1") isEqual:wow],@"Win7 shared user alias");
+    NSCAssert(!VIMKnownWindowsArchitecture(@"win7",@{@"WindowsFirmware":@"bios"}),@"BIOS alone is ambiguous");
+    for(NSString *g in @[@"win7",@"win8",@"win10"]) {
+        NSDictionary *x=VIMVMwareToolsSpecForGuest(g,@"x86"),*y=VIMVMwareToolsSpecForGuest(g,@"x64");
+        NSCAssert([x[@"url"] hasSuffix:@"-i386.exe"]&&[x[@"installerSHA256"] length]==64,@"Pinned x86 package");
+        NSCAssert(!x[@"indexURL"]&&!x[@"prefix"]&&![x[@"filename"] hasPrefix:y[@"prefix"]],@"Separate cache keys");
+    }
+    NSCAssert([VIMVMwareToolsSpecForGuest(@"winxp",x86)[@"filename"] containsString:@"PreVista"],@"XP keeps its ISO");
+    puts("PASS Windows native architecture, WOW64, unavailable registers, BIOS, VMware Tools media");
+}
+
+static void CheckWindowsFirmware(NSURL *root) {
+    NSString *standard=VIMEmulatedCPUModel(@"win10",YES);
+    for (NSString *feature in @[@"+xsave",@"+avx",@"+avx2"])
+        NSCAssert([[standard componentsSeparatedByString:@","] containsObject:feature],@"Windows CPU missing %@",feature);
+    NSCAssert([VIMWindowsFirmwareMode(@{},@"win7") isEqual:@"bios"],@"Legacy Win7 firmware");
+    NSCAssert([VIMWindowsFirmwareMode(@{},@"win10") isEqual:@"uefi64"],@"Legacy Win10 firmware");
+    NSURL *pkg=Fixture(root,@"Firmware");
+    NSURL *plist=[pkg URLByAppendingPathComponent:@"Machine.plist"];
+    NSURL *disk=[pkg URLByAppendingPathComponent:@"Disks/System.qcow2"];
+    NSData *original=[NSData dataWithContentsOfURL:disk];
+    NSMutableDictionary *cfg=[[NSDictionary dictionaryWithContentsOfURL:plist] mutableCopy];
+    cfg[@"Guest"]=@"win10"; cfg[@"FirmwareSource"]=@"ovmf";
+    NSCAssert([cfg writeToURL:plist atomically:YES],@"Create firmware fixture");
+    NSError *error=nil;
+    VIMMachine *vm=[VIMMachine loadURL:pkg error:&error];
+    for(NSString *mode in VIMWindowsFirmwareModes()) {
+        NSCAssert([vm saveSettings:@{@"WindowsFirmware":mode} error:&error],@"Save firmware: %@",error);
+        vm=[VIMMachine loadURL:vm.URL error:&error];
+        NSCAssert(vm!=nil,@"Reload firmware fixture: %@",error);
+        disk=[vm.URL URLByAppendingPathComponent:@"Disks/System.qcow2"];
+        NSCAssert([VIMWindowsFirmwareMode(vm.configuration,vm.guest) isEqual:mode],@"Persist %@",mode);
+        NSCAssert([vm.configuration[@"FirmwareSource"] isEqual:[mode isEqual:@"bios"]?@"seabios":@"ovmf"],@"Legacy source");
+        NSCAssert([original isEqual:[NSData dataWithContentsOfURL:disk]],@"Firmware edit must not touch the disk");
+    }
+    NSCAssert(![vm saveSettings:@{@"WindowsFirmware":@"invalid"} error:&error],@"Unknown firmware must fail");
+    VIMMachine *mac=[VIMMachine loadURL:Fixture(root,@"Mac-Firmware") error:nil];
+    NSCAssert(mac&&![mac saveSettings:@{@"WindowsFirmware":@"bios"} error:nil],@"Windows firmware on Mac");
+    puts("PASS: BIOS, UEFI IA32 and UEFI X64 settings, defaults, validation and unchanged disk");
+}
 int main(int argc,const char **argv) {@autoreleasepool {
     id previousKeep=[NSUserDefaults.standardUserDefaults objectForKey:@"VIMKeepInstallers"];
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"VIMKeepInstallers"];
@@ -301,6 +354,8 @@ int main(int argc,const char **argv) {@autoreleasepool {
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);
     CheckBatteryPassthrough(root);
+    CheckWindowsTools();
+    CheckWindowsFirmware(root);
     NSURL *original=Fixture(root,@"Mojave");NSError *error=nil;VIMMachine *machine=[VIMMachine loadURL:original error:&error];NSCAssert(machine,@"Fixture loads: %@",error);
     NSString *defaultMAC=VIMNetworkMACAddress(machine.configuration);
     NSCAssert(VIMNetworkMACAddressIsValid(defaultMAC),@"UUID default MAC is valid");

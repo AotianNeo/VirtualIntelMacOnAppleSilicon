@@ -1,5 +1,8 @@
 #import <Foundation/Foundation.h>
 NS_ASSUME_NONNULL_BEGIN
+/// Runs on the creation worker. Only the extract phase reports a known byte total.
+typedef void (^VIMWindowsDeploymentProgress)(NSString *phase, uint64_t completed, uint64_t total);
+
 @interface VIMMachine : NSObject
 @property(nonatomic, readonly) NSURL *URL;
 @property(nonatomic, readonly) NSDictionary *configuration;
@@ -62,6 +65,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(nullable NSString *)diskBus
     installerISO:(nullable NSURL *)installerISO library:(NSURL *)library qemuImage:(NSURL *)qemuImage
+    error:(NSError **)error;
+/// Index zero keeps the traditional optical installation path.
++ (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(nullable NSString *)diskBus
+    installerISO:(nullable NSURL *)installerISO firmwareMode:(NSString *)mode imageIndex:(NSUInteger)imageIndex
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error;
++ (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(nullable NSString *)diskBus
+    installerISO:(nullable NSURL *)installerISO firmwareMode:(NSString *)mode imageIndex:(NSUInteger)imageIndex
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage progress:(nullable VIMWindowsDeploymentProgress)progress
     error:(NSError **)error;
 + (NSData *)alignedXPMBRForDiskGiB:(NSUInteger)diskGiB;
 /// Creates an independent formatted disk and references shared installer media.

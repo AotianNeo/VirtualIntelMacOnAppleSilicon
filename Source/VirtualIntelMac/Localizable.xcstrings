@@ -1,6 +1,762 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "windows.tools.choose": {
+      "comment": "VIMSession.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Which version of Windows is installed?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装的是哪个版本的Windows？"
+          }
+        }
+      }
+    },
+    "windows.tools.x86": {
+      "comment": "VIMSession.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "32-bit Windows"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "32位Windows"
+          }
+        }
+      }
+    },
+    "windows.tools.x64": {
+      "comment": "VIMSession.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "64-bit Windows"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "64位Windows"
+          }
+        }
+      }
+    },
+    "windows.tools.mounted": {
+      "comment": "VIMSession.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The 32-bit VMware Tools disc is inserted. Open the CD/DVD drive in Windows and run setup.exe."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已插入32位VMware Tools光盘。请在Windows中打开光驱并运行setup.exe。"
+          }
+        }
+      }
+    },
+    "windows.tools.invalid": {
+      "comment": "VIMSession.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The VMware Tools installer failed verification."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VMware Tools安装程序校验失败。"
+          }
+        }
+      }
+    },
+    "windows.install.optical-help": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Boot from the ISO to use Windows Setup, or apply the Windows image directly to the new virtual disk."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从ISO启动可使用Windows安装程序，也可以将系统镜像直接释放到新虚拟磁盘。"
+          }
+        }
+      }
+    },
+    "windows.install.wait": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wait for Windows preparation to finish before closing this window."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请等Windows准备完成后再关闭此窗口。"
+          }
+        }
+      }
+    },
+    "windows.install.disk": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Creating virtual disk…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在创建虚拟磁盘…"
+          }
+        }
+      }
+    },
+    "windows.install.partition": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partitioning and formatting the disk…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在分区并格式化磁盘…"
+          }
+        }
+      }
+    },
+    "windows.install.structure": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Creating folders and file records…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在创建文件夹和文件记录…"
+          }
+        }
+      }
+    },
+    "windows.install.extract": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extracting Windows files…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在释放Windows文件…"
+          }
+        }
+      }
+    },
+    "windows.install.metadata": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applying file permissions and attributes…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在写入文件权限和属性…"
+          }
+        }
+      }
+    },
+    "windows.install.boot": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installing boot files…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在写入启动文件…"
+          }
+        }
+      }
+    },
+    "windows.install.verify": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the disk layout…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查磁盘布局…"
+          }
+        }
+      }
+    },
+    "windows.install.save": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving virtual machine settings…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在保存虚拟机设置…"
+          }
+        }
+      }
+    },
+    "windows.install.first-boot": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Windows will finish setup on first boot. This may take several minutes and the virtual machine may restart automatically."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "首次启动时，Windows还需几分钟完成设置，虚拟机可能会自动重启。"
+          }
+        }
+      }
+    },
+    "windows.install.choose": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Windows Image…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选取Windows镜像…"
+          }
+        }
+      }
+    },
+    "windows.install.change": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change Image…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更换镜像…"
+          }
+        }
+      }
+    },
+    "windows.install.open": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose %@ Installation Image"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选取%@安装镜像"
+          }
+        }
+      }
+    },
+    "windows.install.use": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use Image"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用镜像"
+          }
+        }
+      }
+    },
+    "windows.install.selected": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected image — %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选镜像 %@"
+          }
+        }
+      }
+    },
+    "windows.install.pending": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an image now or when you click Create."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请现在选取安装镜像，或在点按“创建”后选取。"
+          }
+        }
+      }
+    },
+    "windows.install.media": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select a Windows ISO, WIM or ESD. Windows XP requires an ISO."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可选取Windows的ISO、WIM或ESD镜像。Windows XP仅支持ISO。"
+          }
+        }
+      }
+    },
+    "windows.install.intro": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a Windows version, then select an ISO, WIM or ESD image."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择Windows版本，然后选取ISO、WIM或ESD镜像。"
+          }
+        }
+      }
+    },
+    "windows.install.help": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Click “Choose Windows Image…” to open the downloaded ISO."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点按“选取Windows镜像…”打开下载的ISO。"
+          }
+        }
+      }
+    },
+    "windows.install.xp": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select a Windows XP installation ISO."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选取Windows XP安装光盘的ISO镜像。"
+          }
+        }
+      }
+    },
+    "windows.install.prompt": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create & Install"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建并安装"
+          }
+        }
+      }
+    },
+    "windows.install.supported": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an x86 or x64 image of Windows NT 6.x or 10.x."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选取Windows NT 6.x或10.x的x86或x64镜像。"
+          }
+        }
+      }
+    },
+    "windows.firmware.tip": {
+      "comment": "VIMMachineSettings.m: Changes boot firmware only. The existing disk and partition table are preserved.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changes boot firmware only. The existing disk and partition table are preserved."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅切换启动固件，保留现有磁盘和分区表。"
+          }
+        }
+      }
+    },
+    "windows.firmware.label": {
+      "comment": "VIMNewMachineWindow.m: Firmware",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Firmware"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动固件"
+          }
+        }
+      }
+    },
+    "windows.install.method": {
+      "comment": "VIMNewMachineWindow.m: Windows installation",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Windows installation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装Windows"
+          }
+        }
+      }
+    },
+    "windows.install.optical": {
+      "comment": "VIMNewMachineWindow.m: Boot from ISO",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Boot from ISO"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从ISO启动"
+          }
+        }
+      }
+    },
+    "windows.install.apply": {
+      "comment": "VIMNewMachineWindow.m: Apply image directly",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apply image directly"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接释放系统镜像"
+          }
+        }
+      }
+    },
+    "windows.install.read": {
+      "comment": "VIMNewMachineWindow.m: Reading Windows image…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reading Windows image…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在读取Windows镜像…"
+          }
+        }
+      }
+    },
+    "windows.install.unavailable": {
+      "comment": "VIMNewMachineWindow.m: No supported Windows image found",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No supported Windows image found"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有找到支持的Windows镜像"
+          }
+        }
+      }
+    },
+    "windows.install.layout": {
+      "comment": "VIMNewMachineWindow.m: BIOS uses MBR. UEFI uses GPT and must match the image architecture. All partitions are aligned to 1 MiB.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BIOS uses MBR. UEFI uses GPT and must match the image architecture. All partitions are aligned to 1 MiB."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BIOS使用MBR，UEFI使用GPT。UEFI位数须与系统一致。所有分区按1 MiB对齐。"
+          }
+        }
+      }
+    },
+    "windows.install.edition": {
+      "comment": "VIMNewMachineWindow.m: Edition",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edition"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统版本"
+          }
+        }
+      }
+    },
+    "windows.install.create": {
+      "comment": "VIMNewMachineWindow.m: Create disk and install",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create disk and install"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建磁盘并安装"
+          }
+        }
+      }
+    },
+    "windows.install.mismatch": {
+      "comment": "VIMNewMachineWindow.m: Choose BIOS or a UEFI matching this Windows edition. Vista and Windows 7 x86 require BIOS.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose BIOS or a UEFI matching this Windows edition. Vista and Windows 7 x86 require BIOS."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择BIOS或与此Windows版本位数匹配的UEFI。32位Vista和Windows 7需要BIOS。"
+          }
+        }
+      }
+    },
+    "windows.install.writing": {
+      "comment": "VIMNewMachineWindow.m: Applying Windows to the new disk…",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applying Windows to the new disk…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在将Windows释放到新磁盘…"
+          }
+        }
+      }
+    },
+    "windows.firmware.ia32": {
+      "comment": "VIMGuestFamilies.h: 32-bit UEFI",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "32-bit UEFI"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "32位UEFI"
+          }
+        }
+      }
+    },
+    "windows.firmware.x64": {
+      "comment": "VIMGuestFamilies.h: 64-bit UEFI",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "64-bit UEFI"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "64位UEFI"
+          }
+        }
+      }
+    },
     "app.a-mac-is-being-created": {
       "comment": "AppDelegate.m: A Mac is being created",
       "extractionState": "manual",

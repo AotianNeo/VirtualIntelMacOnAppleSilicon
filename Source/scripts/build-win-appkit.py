@@ -336,7 +336,7 @@ def build_hybrid_engine(source, engine_output, skip=False):
 def configure_and_build_qemu(qemu_src, qemu_build, engine_package, jobs, *, reconfigure=False, skip=False):
     q_bin = qemu_build / 'qemu-system-x86_64'
     q_img = qemu_build / 'qemu-img'
-    if skip and q_bin.is_file() and q_img.is_file():
+    if skip and q_bin.is_file() and q_img.is_file() and (qemu_build / 'qemu-nbd').is_file():
         print(f'Reusing QEMU binaries at {qemu_build}', flush=True)
         return q_bin, q_img
 
@@ -393,7 +393,7 @@ def configure_and_build_qemu(qemu_src, qemu_build, engine_package, jobs, *, reco
         ]
         run(cmd, cwd=qemu_build, env=env)
 
-    run(['ninja', '-C', str(qemu_build), '-j', str(jobs), 'qemu-system-x86_64', 'qemu-img'], env=env)
+    run(['ninja', '-C', str(qemu_build), '-j', str(jobs), 'qemu-system-x86_64', 'qemu-img', 'qemu-nbd'], env=env)
 
     forbidden = ('AppKit.framework', 'Cocoa.framework', 'OpenGL.framework',
                  'ApplicationServices.framework', 'CoreGraphics.framework', 'libSDL2')
@@ -495,6 +495,7 @@ def stage_and_sign_bundle(
     qemu_src,
     q_bin,
     q_img,
+    deploy,
     ovmf_code,
     aero_src,
     entitlements,
@@ -519,7 +520,7 @@ def stage_and_sign_bundle(
         relocated = copy_with_closure_and_relocate(
             runtime / 'bin',
             runtime / 'lib',
-            [q_bin, q_img],
+            [q_bin, q_img, q_img.with_name('qemu-nbd'), deploy / 'vim-deploy'],
             strip_rpaths=True,
         )
 
@@ -528,6 +529,9 @@ def stage_and_sign_bundle(
         fw_dir = runtime / 'Firmware'
         fw_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ovmf_code, fw_dir / 'OVMF_CODE.fd')
+        for name in ('OVMF_IA32_CODE.fd', 'OVMF_IA32_VARS.fd'):
+            shutil.copyfile(deploy / name, fw_dir / name)
+        shutil.copytree(deploy / 'licenses', runtime / 'DeploymentLicenses')
 
         # 3. Bundle aero-runtime (DXVK / MoltenVK / ICD JSON).
         aero_dylibs = bundle_aero_runtime(
@@ -561,7 +565,8 @@ def stage_and_sign_bundle(
                 continue
             run(['/usr/bin/codesign', '--force', '--sign', identity, str(item)])
 
-        run(['/usr/bin/codesign', '--force', '--sign', identity, str(runtime / 'bin/qemu-img')])
+        for tool in ('qemu-img', 'qemu-nbd', 'vim-deploy'):
+            run(['/usr/bin/codesign', '--force', '--sign', identity, str(runtime / 'bin' / tool)])
         run([
             '/usr/bin/codesign', '--force', '--sign', identity,
             '--entitlements', str(entitlements),
@@ -589,6 +594,7 @@ def main():
     parser.add_argument('--build-root', type=Path, default=source / 'Build')
     parser.add_argument('--engine-output', type=Path, default=None)
     parser.add_argument('--qemu-build', type=Path, default=None)
+    parser.add_argument('--deploy-build', type=Path, default=None)
     parser.add_argument('--derived-data', type=Path, default=None)
     parser.add_argument('--output', type=Path, default=source / 'Build/WinAppKit/ChimeraVM.app')
     parser.add_argument('--jobs', type=int, default=min(os.cpu_count() or 8, 8))
@@ -625,6 +631,8 @@ def main():
         qemu_src, qemu_build, engine_package, args.jobs,
         reconfigure=args.reconfigure, skip=args.skip_qemu,
     )
+    deploy = (args.deploy_build or (build_root / 'ntdeploy')).resolve()
+    run(['/bin/bash', str(source / 'tools/ntdeploy/build.sh'), str(deploy)])
     built_app = build_release_app(
         source, derived_data,
         marketing_version=marketing_version, build_version=build_version,
@@ -637,6 +645,7 @@ def main():
         qemu_src=qemu_src,
         q_bin=q_bin,
         q_img=q_img,
+        deploy=deploy,
         ovmf_code=ovmf_code,
         aero_src=aero_src,
         entitlements=entitlements,

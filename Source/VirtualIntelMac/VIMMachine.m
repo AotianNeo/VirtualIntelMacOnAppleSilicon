@@ -149,6 +149,7 @@ static BOOL SettingsValid(NSDictionary *c) {
     if(c[@"DiskBus"]&&![@[@"virtio",@"virtio-blk",@"ahci",@"ide"] containsObject:c[@"DiskBus"]])return NO;
     if(c[@"NetworkAdapter"]&&![@[@"e1000",@"e1000e",@"virtio-net-pci",@"rtl8139"] containsObject:c[@"NetworkAdapter"]])return NO;
     if(c[@"WindowsGPU"]&&![@[@"vmware-svga",@"svga",@"qxl",@"vga"] containsObject:c[@"WindowsGPU"]])return NO;
+    if(c[@"WindowsFirmware"]&&(!VIMIsWindowsGuest(c[@"Guest"])||![VIMWindowsFirmwareModes() containsObject:c[@"WindowsFirmware"]]))return NO;
     if(c[@"FirmwareSource"]&&![@[@"application",@"package",@"seabios",@"ovmf",@"uefi"] containsObject:c[@"FirmwareSource"]])return NO;
     if(c[@"UEFIFirmware"]&&(![c[@"UEFIFirmware"] isKindOfClass:NSString.class]||([c[@"UEFIFirmware"] length]&&[c[@"UEFIFirmware"] length]>1024)))return NO;
     for(NSString *key in @[@"AudioOutputDevice",@"AudioInputDevice"])
@@ -159,7 +160,7 @@ static NSSet *BaseEditableSettingKeys(void) {
     static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus",@"Win11AutoUnattend",@"PassPowerStatus",@"PriorityExecutables"]];return keys;
+    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus",@"WindowsFirmware",@"Win11AutoUnattend",@"PassPowerStatus",@"PriorityExecutables"]];return keys;
 }
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
@@ -186,19 +187,57 @@ static void RelocatedPackage(NSURL *old,NSURL *new,NSString *identifier) {
     if([defaults objectForKey:oldKey]){[defaults setObject:[defaults objectForKey:oldKey] forKey:newKey];[defaults removeObjectForKey:oldKey];}
     dispatch_async(dispatch_get_main_queue(),^{[NSNotificationCenter.defaultCenter postNotificationName:@"VIMMachineRelocated" object:nil userInfo:@{@"OldURL":old,@"URL":new,@"Identifier":identifier}];});
 }
-static BOOL Run(NSURL *executable, NSArray *arguments, NSURL *log, NSError **error) {
+// Drain progress before waiting for the process. stderr remains a regular log
+// file, so errors and file names cannot be mistaken for progress records.
+static void ReadDeploymentProgress(NSFileHandle *handle,VIMWindowsDeploymentProgress progress,
+                                   NSString **architecture) {
+    char chunk[1024], line[128];
+    size_t used=0;
+    for (;;) {
+        ssize_t n=read(handle.fileDescriptor,chunk,sizeof(chunk));
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0)break;
+        for(ssize_t i=0;i<n;i++) {
+            if(chunk[i]!='\n') {
+                if(used<sizeof(line))line[used++]=chunk[i];
+                continue;
+            }
+            if(used<sizeof(line)) {
+                char phase[24],extra;
+                unsigned long long done,total;
+                line[used]=0;
+                if(!strcmp(line,"VIMARCH x86"))*architecture=@"x86";
+                else if(!strcmp(line,"VIMARCH x64"))*architecture=@"x64";
+                else if(progress&&sscanf(line,"VIMDEPLOY %23[a-z] %llu %llu%c",phase,&done,&total,&extra)==3 &&
+                   done<=total && total<=INT64_MAX)
+                    progress([NSString stringWithUTF8String:phase],done,total);
+            }
+            used=0;
+        }
+    }
+}
+static BOOL RunWithProgress(NSURL *executable,NSArray *arguments,NSURL *log,
+                            VIMWindowsDeploymentProgress progress,NSString **architecture,NSError **error) {
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm createFileAtPath:log.path contents:nil attributes:nil]) return Fail(error, VIMLocalized(@"ui.cannot-create-import-log", @"Cannot create import log."));
     NSFileHandle *output = [NSFileHandle fileHandleForWritingToURL:log error:error];
     if (!output) return NO;
     NSTask *task = [NSTask new]; task.executableURL = executable; task.arguments = arguments;
-    task.standardOutput = output; task.standardError = output;
+    NSPipe *events=architecture?[NSPipe pipe]:nil;
+    task.standardOutput=events?(id)events:output;
+    task.standardError=output;
     BOOL launched = [task launchAndReturnError:error];
-    if (launched) [task waitUntilExit];
+    if (launched) {
+        if(events)ReadDeploymentProgress(events.fileHandleForReading,progress,architecture);
+        [task waitUntilExit];
+    }
     [output closeFile];
     if (!launched) return NO;
     return task.terminationStatus == 0 || Fail(error, [NSString stringWithFormat:
         VIMLocalized(@"ui.the-disk-tool-could-not-complete-the-operation-see-source-disks-were", @"The disk tool could not complete the operation. See %@. Source disks were not modified."), log.path]);
+}
+static BOOL Run(NSURL *executable, NSArray *arguments, NSURL *log, NSError **error) {
+    return RunWithProgress(executable,arguments,log,nil,nil,error);
 }
 // Only called inside a freshly created, unpublished package. Never format an
 // existing guest disk. Sparse staging keeps large logical disks cheap on exFAT.
@@ -733,6 +772,8 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     if([pending[@"Settings"] isKindOfClass:NSDictionary.class]) {
         for(NSString *key in pending[@"Settings"])if(![EditableSettingKeys() containsObject:key])return Fail(error,VIMLocalized(@"ui.the-queued-configuration-contains-an-unsupported-setting", @"The queued configuration contains an unsupported setting."));
         [c addEntriesFromDictionary:pending[@"Settings"]];
+        if(pending[@"Settings"][@"WindowsFirmware"])
+            c[@"FirmwareSource"]=[c[@"WindowsFirmware"] isEqual:@"bios"]?@"seabios":@"ovmf";
     }
     if(!SettingsValid(c))return Fail(error,VIMLocalized(@"ui.use-1-64-processors-1-1024-gb-of-memory-and-distinct-ports", @"Use 1–64 processors, 1–1024 GB of memory and distinct ports from 1024–65535."));
     NSDictionary *network=VIMNetworkConfigurationWithDefaults(c,self.URL.URLByDeletingLastPathComponent,self.URL);
@@ -1226,6 +1267,27 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(NSString *)diskBus
     installerISO:(NSURL *)installerISO library:(NSURL *)library qemuImage:(NSURL *)qemuImage
     error:(NSError **)error {
+    return [self createWindowsGuest:guest name:name diskGiB:diskGiB cores:cores memoryMiB:memoryMiB
+        diskBus:diskBus installerISO:installerISO firmwareMode:VIMWindowsFirmwareMode(@{},guest)
+        imageIndex:0 library:library qemuImage:qemuImage error:error];
+}
++ (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(NSString *)diskBus
+    installerISO:(NSURL *)installerISO firmwareMode:(NSString *)mode imageIndex:(NSUInteger)imageIndex
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error {
+    return [self createWindowsGuest:guest name:name diskGiB:diskGiB cores:cores memoryMiB:memoryMiB
+        diskBus:diskBus installerISO:installerISO firmwareMode:mode imageIndex:imageIndex
+        library:library qemuImage:qemuImage progress:nil error:error];
+}
++ (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(NSString *)diskBus
+    installerISO:(NSURL *)installerISO firmwareMode:(NSString *)mode imageIndex:(NSUInteger)imageIndex
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage progress:(VIMWindowsDeploymentProgress)progress
+    error:(NSError **)error {
+    if(![VIMWindowsFirmwareModes() containsObject:mode] ||
+       (imageIndex && (!installerISO || VIMIsXPWindowsGuest(guest)))) {
+        Fail(error,@"Select compatible Windows media and firmware.");return nil;
+    }
     if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {
         Fail(error,@"Choose a supported Windows version, a valid name, and a disk size from 20 to 2048 GB.");return nil;
     }
@@ -1254,8 +1316,19 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         if(!(ok=[fm createDirectoryAtURL:[stage URLByAppendingPathComponent:folder] withIntermediateDirectories:NO attributes:nil error:error]))break;
     NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
     BOOL isXP=VIMIsXPWindowsGuest(guest);
+    NSString *architecture=nil;
     if(ok) {
-        if(isXP) {
+        if(imageIndex) {
+            NSURL *helper=[qemuImage.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"vim-deploy"];
+            NSURL *log=[stage URLByAppendingPathComponent:@"Logs/Deploy.log"];
+            ok=RunWithProgress(helper,@[installerISO.path,@(imageIndex).stringValue,mode,
+                @(diskGiB).stringValue,disk.path],log,progress,&architecture,error);
+            if(ok&&progress)progress(@"save",0,0);
+            if(!ok) {
+                NSString *details=[NSString stringWithContentsOfURL:log encoding:NSUTF8StringEncoding error:nil];
+                if(details.length)Fail(error,[details substringFromIndex:details.length>1600?details.length-1600:0]);
+            }
+        } else if(isXP) {
             ok=CreateAlignedXPDisk(stage,qemuImage,diskGiB,disk,error);
         } else {
             ok=Run(qemuImage,@[@"create",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
@@ -1268,7 +1341,7 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
 #else
     BOOL appleSilicon=NO;
 #endif
-    BOOL uefi=VIMIsUEFIWindowsGuest(guest);
+    BOOL uefi=![mode isEqual:@"bios"];
     NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?6:4),VIMMaximumProcessorCount(nil,appleSilicon)));
     NSString *resolvedBus=diskBus.length?diskBus:(isXP?@"ide":@"ahci");
     NSUInteger maxWinMem=VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon);
@@ -1290,7 +1363,7 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         @"DiskFormat":@"qcow2",
         @"DiskBus":resolvedBus,
         @"DiskGiB":@(diskGiB),
-        @"FirmwareSource":uefi?@"ovmf":@"seabios",
+        @"FirmwareSource":uefi?@"ovmf":@"seabios", @"WindowsFirmware":mode,
         @"NetworkAdapter":isXP?@"rtl8139":(uefi?@"e1000e":@"e1000"),
         @"WindowsGPU":@"vmware-svga",
         @"InstallState":@"installed",
@@ -1306,7 +1379,8 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         @"AutoFitEnabled":@YES,
         @"SharedFolders":defaultShares,
     } mutableCopy];
-    if(installerISO.path.length)base[@"OpticalMedia"]=installerISO.URLByResolvingSymlinksInPath.path;
+    if(architecture)base[@"WindowsImageArchitecture"]=architecture;
+    if(!imageIndex&&installerISO.path.length)base[@"OpticalMedia"]=installerISO.URLByResolvingSymlinksInPath.path;
     NSMutableDictionary *configuration=[VIMNetworkConfigurationWithDefaults(base,library,destination) mutableCopy];
     if(!configuration) {
         [fm removeItemAtURL:stage error:nil];

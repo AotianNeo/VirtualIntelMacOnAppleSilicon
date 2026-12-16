@@ -238,7 +238,7 @@ static NSImage *VIMGuestWallpaperImage(NSString *guest) {
     if(!VIMIsWindowsGuest(guest))return nil;
     NSArray<NSColor *> *colors=VIMWindowsPaletteForGuest(guest);
     NSString *title=VIMSystemTitleForGuest(guest)?:@"Windows";
-    NSString *subtitle=VIMIsUEFIWindowsGuest(guest)?@"UEFI (OVMF) · VMware SVGA3D · VMware Tools":(VIMIsXPWindowsGuest(guest)?@"BIOS (SeaBIOS) · PIIX3 IDE · VMware Tools":@"BIOS (SeaBIOS) · Aero Glass · VMware Tools");
+    NSString *subtitle=VIMIsUEFIWindowsGuest(guest)?@"VMware SVGA3D · VMware Tools":(VIMIsXPWindowsGuest(guest)?@"BIOS (SeaBIOS) · PIIX3 IDE · VMware Tools":@"Aero Glass · VMware Tools");
     return [NSImage imageWithSize:NSMakeSize(520,380) flipped:NO drawingHandler:^BOOL(NSRect rect){
         NSGradient *bg=[[NSGradient alloc] initWithStartingColor:colors[0] endingColor:colors[1]];
         [bg drawInRect:rect angle:-55];
@@ -441,6 +441,15 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 - (void)beginSetupCheckingHost;
 - (void)openHostInstalledMachine:(VIMMachine *)machine;
 @end
+static NSArray<UTType *> *WindowsInstallTypes(NSString *guest) {
+    NSMutableArray *types=[NSMutableArray array];
+    for(NSString *ext in VIMIsXPWindowsGuest(guest)?@[@"iso"]:@[@"iso",@"wim",@"esd"]) {
+        UTType *t=[UTType typeWithFilenameExtension:ext];
+        if(t)[types addObject:t];
+    }
+    return types.count?types:@[UTTypeDiskImage];
+}
+
 @implementation VIMNewMachineWindow
 static VIMNewMachineWindow *creationController;
 + (BOOL)isCreating {return creationController.creating;}
@@ -563,7 +572,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         for(NSTextField *field in @[self.cpuField,self.memoryField,self.diskField]) {
             [field.widthAnchor constraintEqualToConstant:56].active=YES;field.alignment=NSTextAlignmentRight;
         }
-        self.mediaLabel=AssistantText(windowsDefault?@"No ISO selected yet. Click Choose Windows ISO… or Create to select your installation ISO.":VIMLocalized(@"creation.downloaded-from-apple-your-mac-starts-automatically-when-its-installer", @"Downloaded from Apple. Your Mac starts automatically when its installer is ready."),12,NSFontWeightRegular);self.mediaLabel.textColor=NSColor.secondaryLabelColor;
+        self.mediaLabel=AssistantText(windowsDefault?VIMLocalized(@"windows.install.media", @"Select a Windows ISO, WIM or ESD. Windows XP requires an ISO."):VIMLocalized(@"creation.downloaded-from-apple-your-mac-starts-automatically-when-its-installer", @"Downloaded from Apple. Your Mac starts automatically when its installer is ready."),12,NSFontWeightRegular);self.mediaLabel.textColor=NSColor.secondaryLabelColor;
         self.chooseButton=[NSButton buttonWithTitle:VIMLocalized(@"creation.choose-installer", @"Choose Installer…") target:self action:@selector(choose:)];
         self.createButton=[NSButton buttonWithTitle:VIMLocalized(@"ui.create", @"Create") target:self action:@selector(beginSetup:)];self.createButton.keyEquivalent=@"\r";
         self.status=AssistantText(@"",12,NSFontWeightRegular);self.status.textColor=NSColor.secondaryLabelColor;
@@ -656,6 +665,10 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     }return self;
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
+    if(self.creating && VIMIsWindowsGuest(CreationGuests()[self.system.indexOfSelectedItem])) {
+        [self presentCreationError:VIMLocalized(@"windows.install.wait", @"Wait for Windows preparation to finish before closing this window.")];
+        return NO;
+    }
     if(self.creating){[self presentCreationError:VIMLocalized(@"creation.your-virtual-mac-is-being-created-wait-for-this-step", @"Your virtual Mac is being created. Wait for this step to finish before closing the window.")];return NO;}
     if(!self.showingProgress||!self.job)return YES;
     [self confirmCancellationClosing:YES];return NO;
@@ -946,7 +959,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     NSTextField *title=AssistantText(windowsMode?@"Create Windows Virtual Machine":VIMLocalized(@"creation.create-virtual-intel-mac", @"Create ChimeraVM"),27,NSFontWeightSemibold);
     NSImageView *appIcon=[NSImageView imageViewWithImage:NSApp.applicationIconImage];[appIcon.widthAnchor constraintEqualToConstant:48].active=YES;[appIcon.heightAnchor constraintEqualToConstant:48].active=YES;
     NSStackView *heading=[NSStackView stackViewWithViews:@[appIcon,title]];heading.spacing=12;AddAssistantView(page,heading);
-    NSTextField *intro=AssistantText(windowsMode?@"Choose a Windows version, then select your installation ISO image. Every version supports VMware SVGA3D Metal acceleration and VMware Tools.":VIMLocalized(@"creation.choose-a-version-to-run-the-intel-or-powerpc-apps", @"Choose a version to run the Intel or PowerPC apps you love and revisit classic Mac designs. Every version supports graphics acceleration."),13,NSFontWeightRegular);intro.alignment=NSTextAlignmentCenter;AddAssistantView(page,intro);
+    NSTextField *intro=AssistantText(windowsMode?VIMLocalized(@"windows.install.intro", @"Choose a Windows version, then select an ISO, WIM or ESD image."):VIMLocalized(@"creation.choose-a-version-to-run-the-intel-or-powerpc-apps", @"Choose a version to run the Intel or PowerPC apps you love and revisit classic Mac designs. Every version supports graphics acceleration."),13,NSFontWeightRegular);intro.alignment=NSTextAlignmentCenter;AddAssistantView(page,intro);
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];paragraph.alignment=NSTextAlignmentCenter;paragraph.lineSpacing=5;
     intro.attributedStringValue=[[NSAttributedString alloc] initWithString:intro.stringValue attributes:@{NSFontAttributeName:intro.font,NSParagraphStyleAttributeName:paragraph,NSForegroundColorAttributeName:NSColor.labelColor}];
     [NSLayoutConstraint activateConstraints:@[[heading.topAnchor constraintEqualToAnchor:page.topAnchor constant:25],[heading.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],[intro.topAnchor constraintEqualToAnchor:heading.bottomAnchor constant:windowsMode?10:(experimental?9:4)],[intro.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],[intro.widthAnchor constraintEqualToConstant:windowsMode?520:450]]];
@@ -1002,7 +1015,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     AddAssistantView(page,other);
     [NSLayoutConstraint activateConstraints:@[[other.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],
         [other.centerYAnchor constraintEqualToAnchor:page.bottomAnchor constant:experimental?-116:-105]]];
-    self.chooseButton.title=windowsMode?@"Choose Windows ISO…":VIMLocalized(@"creation.use-an-existing-installer", @"Use an Existing Installer…");self.chooseButton.bezelStyle=NSBezelStyleRounded;
+    self.chooseButton.title=windowsMode?VIMLocalized(@"windows.install.choose", @"Choose Windows Image…"):VIMLocalized(@"creation.use-an-existing-installer", @"Use an Existing Installer…");self.chooseButton.bezelStyle=NSBezelStyleRounded;
     NSButton *next=[NSButton buttonWithTitle:VIMLocalized(@"ui.continue", @"Continue") target:self action:@selector(continueToConfiguration:)];next.keyEquivalent=@"\r";
     [self footerOnPage:page leading:self.chooseButton trailing:@[next]];
     if(self.systemOptions.count)
@@ -1030,7 +1043,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     plain(@"\n");
     heading(@"Windows XP, Vista, 7 & 8");
     link(@"NTRiver Windows ISO Downloads",@"https://ntriver.org/download-windows-office");
-    plain(@"Select your downloaded x86/x64 ISO using “Choose Windows ISO…”.");
+    plain(VIMLocalized(@"windows.install.help", @"Click “Choose Windows Image…” to open the downloaded ISO."));
     CGFloat width=390;
     VIMRecommendationParagraph *body=[[VIMRecommendationParagraph alloc] initWithFrame:NSMakeRect(18,16,width,220)];
     body.editable=NO;body.selectable=NO;body.drawsBackground=NO;body.textContainerInset=NSZeroSize;body.textContainer.lineFragmentPadding=0;
@@ -1127,7 +1140,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     for(VIMSystemOption *option in self.systemOptions)option.state=option.tag==sender.tag?NSControlStateValueOn:NSControlStateValueOff;
     NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
     if(VIMIsWindowsGuest(guest)) {
-        self.mediaLabel.stringValue=@"No ISO selected yet. Click Choose Windows ISO… or Create to select your installation ISO.";
+        self.mediaLabel.stringValue=VIMLocalized(@"windows.install.media", @"Select a Windows ISO, WIM or ESD. Windows XP requires an ISO.");
     } else {
         self.mediaLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"creation.will-be-downloaded-from-and-prepared-automatically", @"%@ will be downloaded from %@ and prepared automatically."),
             VIMOperatingSystemName(guest),[@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest]?VIMLocalized(@"creation.the-internet-archive", @"the Internet Archive"):@"Apple"];
@@ -1320,11 +1333,11 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     if(isWindows) {
         self.diskBusPopup.hidden=!VIMIsXPWindowsGuest(guest);
         self.xpMemoryNote.hidden=!VIMIsXPWindowsGuest(guest)||self.memoryField.integerValue<=3;
-        self.advancedButton.title=self.installer?@"Change ISO…":@"Choose Windows ISO…";
+        self.advancedButton.title=self.installer?VIMLocalized(@"windows.install.change", @"Change Image…"):VIMLocalized(@"windows.install.choose", @"Choose Windows Image…");
         self.advancedButton.action=@selector(chooseISOForConfiguration:);
         self.systemTitle.stringValue=[NSString stringWithFormat:@"Configure %@",VIMSystemTitleForGuest(guest)];
         self.mediaLabel.hidden=NO;
-        self.mediaLabel.stringValue=self.installer?[NSString stringWithFormat:@"Installer ISO: %@",self.installer.lastPathComponent]:@"Installer ISO: Not selected yet (you will be prompted on Create).";
+        self.mediaLabel.stringValue=self.installer?[NSString stringWithFormat:VIMLocalized(@"windows.install.selected", @"Selected image — %@"),self.installer.lastPathComponent]:VIMLocalized(@"windows.install.pending", @"Choose an image now or when you click Create.");
     } else {
         self.diskBusPopup.hidden=YES;
         self.xpMemoryNote.hidden=YES;
@@ -1346,10 +1359,9 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     NSString *selectedGuest=CreationGuests()[self.system.indexOfSelectedItem];
     NSOpenPanel *panel=[NSOpenPanel openPanel];panel.canChooseDirectories=NO;panel.canChooseFiles=YES;panel.allowsMultipleSelection=NO;
     panel.canCreateDirectories=NO;panel.resolvesAliases=YES;
-    panel.title=[NSString stringWithFormat:@"Choose %@ Installer ISO",VIMSystemTitleForGuest(selectedGuest)];
-    UTType *isoType=[UTType typeWithFilenameExtension:@"iso"];
-    panel.allowedContentTypes=isoType?@[isoType,UTTypeDiskImage]:@[UTTypeDiskImage];
-    panel.prompt=@"Use ISO";
+    panel.title=[NSString stringWithFormat:VIMLocalized(@"windows.install.open", @"Choose %@ Installation Image"),VIMSystemTitleForGuest(selectedGuest)];
+    panel.allowedContentTypes=WindowsInstallTypes(selectedGuest);
+    panel.prompt=VIMLocalized(@"windows.install.use", @"Use Image");
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
         if(response!=NSModalResponseOK)return;
         self.installer=panel.URL;
@@ -1373,14 +1385,13 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     if(VIMIsWindowsGuest(selectedGuest)) {
         NSOpenPanel *panel=[NSOpenPanel openPanel];panel.canChooseDirectories=NO;panel.canChooseFiles=YES;panel.allowsMultipleSelection=NO;
         panel.canCreateDirectories=NO;panel.resolvesAliases=YES;
-        panel.title=[NSString stringWithFormat:@"Choose %@ Installer ISO",VIMSystemTitleForGuest(selectedGuest)];
-        UTType *isoType=[UTType typeWithFilenameExtension:@"iso"];
-        panel.allowedContentTypes=isoType?@[isoType,UTTypeDiskImage]:@[UTTypeDiskImage];
-        panel.prompt=@"Use ISO";
+        panel.title=[NSString stringWithFormat:VIMLocalized(@"windows.install.open", @"Choose %@ Installation Image"),VIMSystemTitleForGuest(selectedGuest)];
+        panel.allowedContentTypes=WindowsInstallTypes(selectedGuest);
+        panel.prompt=VIMLocalized(@"windows.install.use", @"Use Image");
         [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
             if(response!=NSModalResponseOK)return;
             self.installer=panel.URL;
-            self.mediaLabel.stringValue=[NSString stringWithFormat:@"Installer ISO: %@",panel.URL.lastPathComponent];
+            self.mediaLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"windows.install.selected", @"Selected image — %@"),panel.URL.lastPathComponent];
             [self continueToConfiguration:nil];
         }];
         return;
@@ -1451,6 +1462,159 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     return [scanner scanInteger:&value]&&scanner.isAtEnd&&value>=minimum&&value<=maximum;
 }
 - (void)createWindowsMachineWithGuest:(NSString *)guest installerISO:(NSURL *)installerISO {
+    if(self.creating)return;
+    BOOL native=[@[@"wim",@"esd"] containsObject:installerISO.pathExtension.lowercaseString];
+    if(VIMIsXPWindowsGuest(guest)) {
+        if(native) { [self presentCreationTitle:@"Windows XP" detail:VIMLocalized(@"windows.install.xp", @"Select a Windows XP installation ISO.")];return; }
+        [self createWindowsMachineWithGuest:guest installerISO:installerISO mode:@"bios" index:0];
+        return;
+    }
+    if(!native) {
+        NSAlert *options=[NSAlert new];
+        options.messageText=VIMLocalized(@"windows.install.method",@"Windows installation");
+        options.informativeText=[NSString stringWithFormat:@"%@\n\n%@",installerISO.lastPathComponent,
+            VIMLocalized(@"windows.install.optical-help", @"Boot from the ISO to use Windows Setup, or apply the Windows image directly to the new virtual disk.")];
+        [options addButtonWithTitle:VIMLocalized(@"windows.install.optical",@"Boot from ISO")];
+        [options addButtonWithTitle:VIMLocalized(@"windows.install.apply",@"Apply image directly")];
+        [options addButtonWithTitle:VIMLocalized(@"common.cancel",@"Cancel")];
+        VIMPresentAlert(options,self.window,^(NSModalResponse response){
+            if(response==NSAlertFirstButtonReturn)
+                [self createWindowsMachineWithGuest:guest installerISO:installerISO mode:VIMWindowsFirmwareMode(@{},guest) index:0];
+            if(response==NSAlertSecondButtonReturn)
+                [self chooseWindowsIndex:guest media:installerISO];
+        });
+    } else [self chooseWindowsIndex:guest media:installerISO];
+}
+// Keep the original configuration view alive while a worker owns the disk.
+// The returned block is called on the main queue, in helper event order.
+- (VIMWindowsDeploymentProgress)windowsProgressForGuest:(NSString *)guest media:(NSURL *)media
+                                          applyingImage:(BOOL)applying {
+    NSView *page=[VIMAssistantPage new];
+    self.window.contentView=page;
+    [self artworkForGuest:guest page:page];
+    NSTextField *title=AssistantText(VIMSystemTitleForGuest(guest),27,NSFontWeightSemibold);
+    NSStackView *heading=[self headingWithTitle:title guest:guest];
+    NSTextField *source=AssistantText(media.lastPathComponent,13,NSFontWeightRegular);
+    source.toolTip=media.path;
+    NSTextField *status=AssistantText(@"",13,NSFontWeightMedium);
+    NSTextField *detail=AssistantText(@"",12,NSFontWeightRegular);
+    detail.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    detail.textColor=source.textColor=NSColor.secondaryLabelColor;
+    for(NSTextField *label in @[source,status,detail])VIMConstrainCreationProgressRow(label);
+    NSProgressIndicator *bar=[NSProgressIndicator new];
+    bar.style=NSProgressIndicatorStyleBar;
+    bar.minValue=0;bar.maxValue=1;
+    NSStackView *stack=[NSStackView stackViewWithViews:@[heading,source,status,bar,detail]];
+    if(applying) {
+        NSTextField *hint=AssistantText(VIMLocalized(@"windows.install.first-boot", @"Windows will finish setup on first boot. This may take several minutes and the virtual machine may restart automatically."),13,NSFontWeightRegular);
+        hint.textColor=NSColor.secondaryLabelColor;
+        [stack addArrangedSubview:hint];
+    }
+    stack.orientation=NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment=NSLayoutAttributeLeading;
+    stack.spacing=16;
+    [stack setCustomSpacing:4 afterView:status];
+    [stack setCustomSpacing:4 afterView:bar];
+    AddAssistantView(page,stack);
+    for(NSView *view in stack.arrangedSubviews)[view.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active=YES;
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:432],
+        [stack.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-40],
+        [stack.centerYAnchor constraintEqualToAnchor:page.centerYAnchor constant:-10]]];
+    NSDictionary *labels=@{
+        @"read":VIMLocalized(@"windows.install.read", @"Reading Windows image…"),
+        @"apply":VIMLocalized(@"windows.install.writing", @"Applying Windows to the new disk…"),
+        @"disk":VIMLocalized(@"windows.install.disk", @"Creating virtual disk…"),
+        @"partition":VIMLocalized(@"windows.install.partition", @"Partitioning and formatting the disk…"),
+        @"structure":VIMLocalized(@"windows.install.structure", @"Creating folders and file records…"),
+        @"extract":VIMLocalized(@"windows.install.extract", @"Extracting Windows files…"),
+        @"metadata":VIMLocalized(@"windows.install.metadata", @"Applying file permissions and attributes…"),
+        @"boot":VIMLocalized(@"windows.install.boot", @"Installing boot files…"),
+        @"verify":VIMLocalized(@"windows.install.verify", @"Checking the disk layout…"),
+        @"save":VIMLocalized(@"windows.install.save", @"Saving virtual machine settings…"),
+    };
+    return ^(NSString *phase,uint64_t done,uint64_t total) {
+        if([phase isEqual:@"stop"]){[bar stopAnimation:nil];return;}
+        if(!labels[phase])return;
+        status.stringValue=labels[phase];
+        bar.accessibilityLabel=status.stringValue;
+        if([phase isEqual:@"extract"] && total) {
+            double fraction=(double)done/total;
+            VIMSetDeterminateCreationProgress(bar,fraction);
+            detail.stringValue=[NSString localizedStringWithFormat:@"%d%%    %.2f / %.2f GiB",
+                (int)(100*fraction),done/1073741824.0,total/1073741824.0];
+        } else {
+            detail.stringValue=@"";
+            bar.indeterminate=YES;
+            [bar startAnimation:nil];
+        }
+    };
+}
+- (void)chooseWindowsIndex:(NSString *)guest media:(NSURL *)media {
+    self.creating=YES;
+    self.createButton.enabled=self.chooseButton.enabled=self.advancedButton.enabled=self.system.enabled=NO;
+    NSView *configuration=self.window.contentView;
+    VIMWindowsDeploymentProgress update=[self windowsProgressForGuest:guest media:media applyingImage:NO];
+    update(@"read",0,0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSTask *task=[NSTask new];
+        task.executableURL=[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Runtime/bin/vim-deploy"];
+        task.arguments=@[@"--list",media.path];
+        NSPipe *output=[NSPipe pipe];
+        task.standardOutput=output;task.standardError=output;
+        NSError *error=nil;
+        BOOL started=[task launchAndReturnError:&error];
+        NSString *text=started?[[NSString alloc] initWithData:[output.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding]:nil;
+        if(started)[task waitUntilExit];
+        NSMutableArray<NSArray<NSString *> *> *images=[NSMutableArray array];
+        if(started&&!task.terminationStatus)for(NSString *line in [text componentsSeparatedByString:@"\n"]) {
+            NSArray<NSString *> *f=[line componentsSeparatedByString:@"\t"];
+            if(f.count==6&&f[0].integerValue>0&&[@[@"0",@"9"] containsObject:f[1]]&&
+               [@[@"6",@"10"] containsObject:f[2]])[images addObject:f];
+        }
+        dispatch_async(dispatch_get_main_queue(),^{
+            self.creating=NO;
+            self.createButton.enabled=self.chooseButton.enabled=self.advancedButton.enabled=self.system.enabled=YES;
+            update(@"stop",0,0);
+            self.window.contentView=configuration;
+            if(!images.count) {
+                [self presentCreationTitle:VIMLocalized(@"windows.install.unavailable",@"No supported Windows image found")
+                                     detail:error.localizedDescription?:(started && task.terminationStatus && text.length ? text : VIMLocalized(@"windows.install.supported", @"Choose an x86 or x64 image of Windows NT 6.x or 10.x."))];
+                return;
+            }
+            NSAlert *panel=[NSAlert new];
+            panel.messageText=VIMLocalized(@"windows.install.apply",@"Apply image directly");
+            panel.informativeText=VIMLocalized(@"windows.install.layout",@"BIOS uses MBR. UEFI uses GPT and must match the image architecture. All partitions are aligned to 1 MiB.");
+            NSPopUpButton *editions=[NSPopUpButton new],*modes=[NSPopUpButton new];
+            for(NSArray<NSString *> *f in images) {
+                [editions addItemWithTitle:[NSString stringWithFormat:@"%@ · %@ · %@ · %@",f[0],f[5],f[1].intValue?@"x64":@"x86",f[4]]];
+                editions.lastItem.representedObject=f;
+            }
+            [modes addItemsWithTitles:VIMWindowsFirmwareLabels()];
+            [modes selectItemAtIndex:VIMIsUEFIWindowsGuest(guest)?(images.firstObject[1].intValue?2:1):0];
+            NSGridView *grid=[NSGridView gridViewWithViews:@[
+                @[[NSTextField labelWithString:VIMLocalized(@"windows.install.edition",@"Edition")],editions],
+                @[[NSTextField labelWithString:VIMLocalized(@"windows.firmware.label",@"Firmware")],modes]]];
+            [editions.widthAnchor constraintEqualToConstant:300].active=YES;
+            grid.frame=(NSRect){NSZeroPoint,grid.fittingSize};panel.accessoryView=grid;
+            [panel addButtonWithTitle:VIMLocalized(@"windows.install.create",@"Create disk and install")];
+            [panel addButtonWithTitle:VIMLocalized(@"common.cancel",@"Cancel")];
+            VIMPresentAlert(panel,self.window,^(NSModalResponse response){
+                if(response!=NSAlertFirstButtonReturn)return;
+                NSArray<NSString *> *f=editions.selectedItem.representedObject;
+                NSString *mode=VIMWindowsFirmwareModes()[modes.indexOfSelectedItem];
+                if(![mode isEqual:@"bios"]&&(![mode isEqual:f[1].intValue?@"uefi64":@"uefi32"]||
+                   (!f[1].intValue&&f[2].intValue==6&&f[3].intValue<2))) {
+                    [self presentCreationTitle:VIMLocalized(@"windows.firmware.label",@"Firmware")
+                                         detail:VIMLocalized(@"windows.install.mismatch",@"Choose BIOS or a UEFI matching this Windows edition. Vista and Windows 7 x86 require BIOS.")];
+                    return;
+                }
+                [self createWindowsMachineWithGuest:guest installerISO:media mode:mode index:f[0].integerValue];
+            });
+        });
+    });
+}
+- (void)createWindowsMachineWithGuest:(NSString *)guest installerISO:(NSURL *)installerISO mode:(NSString *)mode index:(NSUInteger)index {
     if(![self.window makeFirstResponder:nil])return;
     NSString *name=[self.nameField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSString *recipient=name.length?name:@"this virtual machine";
@@ -1488,15 +1652,20 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     NSString *diskBus=VIMIsXPWindowsGuest(guest)?(self.diskBusPopup.selectedItem.representedObject?:@"ide"):nil;
     NSURL *library=VIMLibraryLocation.currentURL;
     self.creating=YES;self.createButton.enabled=self.chooseButton.enabled=self.advancedButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=self.diskBusPopup.enabled=NO;
-    self.status.stringValue=@"Creating virtual disk…";
-    [self.progress startAnimation:nil];
+    NSView *configuration=self.window.contentView;
+    VIMWindowsDeploymentProgress update=[self windowsProgressForGuest:guest media:installerISO applyingImage:index!=0];
+    update(index?@"apply":@"disk",0,0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         NSError *error=nil;
         VIMMachine *machine=[VIMMachine createWindowsGuest:guest name:name diskGiB:(NSUInteger)size
-            cores:cores memoryMiB:memoryMiB diskBus:diskBus installerISO:installerISO library:library qemuImage:image error:&error];
+            cores:cores memoryMiB:memoryMiB diskBus:diskBus installerISO:installerISO firmwareMode:mode imageIndex:index library:library qemuImage:image
+            progress:^(NSString *phase,uint64_t done,uint64_t total) {
+                dispatch_async(dispatch_get_main_queue(),^{update(phase,done,total);});
+            } error:&error];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.creating=NO;self.createButton.enabled=self.chooseButton.enabled=self.advancedButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=self.diskBusPopup.enabled=YES;
-            [self.progress stopAnimation:nil];
+            update(@"stop",0,0);
+            self.window.contentView=configuration;
             if(!machine){[self presentCreationTitle:@"Your virtual machine couldn’t be set up" detail:error.localizedDescription?:@"Could not create this Windows virtual machine."];return;}
             [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
             NSError *launchError=nil;
@@ -1515,10 +1684,9 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         }
         NSOpenPanel *panel=[NSOpenPanel openPanel];panel.canChooseDirectories=NO;panel.canChooseFiles=YES;panel.allowsMultipleSelection=NO;
         panel.canCreateDirectories=NO;panel.resolvesAliases=YES;
-        panel.title=[NSString stringWithFormat:@"Choose %@ Installer ISO",VIMSystemTitleForGuest(guest)];
-        UTType *isoType=[UTType typeWithFilenameExtension:@"iso"];
-        panel.allowedContentTypes=isoType?@[isoType,UTTypeDiskImage]:@[UTTypeDiskImage];
-        panel.prompt=@"Create & Install";
+        panel.title=[NSString stringWithFormat:VIMLocalized(@"windows.install.open", @"Choose %@ Installation Image"),VIMSystemTitleForGuest(guest)];
+        panel.allowedContentTypes=WindowsInstallTypes(guest);
+        panel.prompt=VIMLocalized(@"windows.install.prompt", @"Create & Install");
         [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
             if(response!=NSModalResponseOK)return;
             self.installer=panel.URL;

@@ -645,6 +645,17 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSMutableArray *rows=[NSMutableArray arrayWithObjects:
         @[[NSTextField labelWithString:VIMLocalized(@"settings.source", @"Source:")],source],
         @[NSGridCell.emptyContentView,[self button:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(reveal:)]], nil];
+    if(self.machine.windowsGuest) {
+        NSPopUpButton *firmware=[NSPopUpButton new];
+        [firmware addItemsWithTitles:VIMWindowsFirmwareLabels()];
+        NSString *mode=VIMWindowsFirmwareMode(self.machine.editableConfiguration,self.machine.guest);
+        [firmware selectItemAtIndex:[VIMWindowsFirmwareModes() indexOfObject:mode]];
+        firmware.enabled=!running&&![VIMDiskMaintenance hasActiveOperation];
+        firmware.target=self;firmware.action=@selector(windowsFirmwareChanged:);
+        firmware.toolTip=VIMLocalized(@"windows.firmware.tip",@"Changes boot firmware only. The existing disk and partition table are preserved.");
+        [firmware.widthAnchor constraintEqualToConstant:250].active=YES;
+        [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"windows.firmware.label",@"Firmware")],firmware]];
+    }
     if(isXP) {
         NSPopUpButton *bus=[NSPopUpButton new];
         [bus addItemWithTitle:@"PIIX3 IDE (Compatible — Recommended)"];bus.lastItem.representedObject=@"ide";
@@ -1358,6 +1369,12 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(self.completion)self.completion();return YES;
 }
 - (void)processorsChanged:(NSPopUpButton *)sender {[self commitSettings:@{@"CPUCount":@(sender.indexOfSelectedItem+1)}];}
+- (void)windowsFirmwareChanged:(NSPopUpButton *)sender {
+    NSUInteger i=(NSUInteger)sender.indexOfSelectedItem;
+    if(i<VIMWindowsFirmwareModes().count&&![VIMSession isRunningMachine:self.machine]&&![VIMDiskMaintenance hasActiveOperation])
+        [self commitSettings:@{@"WindowsFirmware":VIMWindowsFirmwareModes()[i]}];
+    [self render];
+}
 - (void)diskBusChanged:(NSPopUpButton *)sender {
     NSString *bus=sender.selectedItem.representedObject;
     if([bus isKindOfClass:NSString.class]&&[self commitSettings:@{@"DiskBus":bus}])[self render];

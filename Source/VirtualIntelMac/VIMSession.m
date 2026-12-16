@@ -1,5 +1,7 @@
 #import "VIMLocalization.h"
 #import "VIMGuestFamilies.h"
+#import "VIMWindowsTools.h"
+#import <CommonCrypto/CommonDigest.h>
 #import "VIMSession.h"
 #import "VIMDebugServer.h"
 #import "VIMSymbolImages.h"
@@ -235,6 +237,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property VIMMetalView *displayView;
 @property VIMDisplayConnection *displayConnection;
 @property VIMQMPConnection *control;
+@property(copy) NSString *windowsRuntimeArchitecture;
 @property VIMGuestAgent *guestAgent;
 @property(copy) NSDictionary<NSString *, NSString *> *debugLaunchEnvironment;
 @property(copy) NSString *debugQMPPath;
@@ -389,6 +392,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 
 @interface VIMVMwareToolsDownloader : NSObject <NSURLSessionDownloadDelegate>
 @property (copy) NSString *downloadKey;
+@property (copy) NSString *installerSHA256;
 @property (copy) NSString *destinationPath;
 @property (weak) NSWindow *parentWindow;
 @property NSWindow *sheetWindow;
@@ -992,9 +996,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 + (BOOL)machineSupportsUEFIFirmwareBoot:(VIMMachine *)machine {
     if(!machine||!machine.windowsGuest)return NO;
     NSDictionary *config=machine.editableConfiguration?:machine.configuration;
-    return VIMIsUEFIWindowsGuest(machine.guest)||
-        [config[@"FirmwareSource"] isEqual:@"ovmf"]||
-        [config[@"FirmwareSource"] isEqual:@"uefi"];
+    return ![VIMWindowsFirmwareMode(config,machine.guest) isEqual:@"bios"];
 }
 + (BOOL)machineSupportsSeaBIOSBootMenu:(VIMMachine *)machine {
     if(!machine||!machine.windowsGuest)return NO;
@@ -1715,6 +1717,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!installerDisplay)[self.displayConnection requestWidth:initialPixels.width height:initialPixels.height
         density:self.machine.preMetalGuest?([self.displayMode isEqual:@"retina"]?2:1):0];
     NSString *qmp=[self.runtimeDirectory stringByAppendingPathComponent:@"control"];
+    self.windowsRuntimeArchitecture=nil;
     self.control=[[VIMQMPConnection alloc] initWithSocketPath:qmp];
     __weak VIMSession *eventSession=self;
     self.control.lifecycleEventHandler=^(NSDictionary *event){
@@ -1965,7 +1968,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         BOOL isWin2022=[self.machine.guest isEqual:@"win2022"];
         BOOL isWin7=[self.machine.guest isEqual:@"win7"];
         BOOL isVista=[self.machine.guest isEqual:@"vista"];
-        BOOL uefiWindows=VIMIsUEFIWindowsGuest(self.machine.guest)||[config[@"FirmwareSource"] isEqual:@"ovmf"]||[config[@"FirmwareSource"] isEqual:@"uefi"];
+        NSString *firmwareMode=VIMWindowsFirmwareMode(config,self.machine.guest);
+        BOOL uefiWindows=![firmwareMode isEqual:@"bios"];
         NSString *diskFormat=[config[@"DiskFormat"] isEqual:@"raw"]?@"raw":@"qcow2";
         if(!config[@"DiskFormat"]&&[[config[@"Disk"] pathExtension].lowercaseString isEqual:@"raw"])diskFormat=@"raw";
         NSString *diskBus=config[@"DiskBus"];
@@ -2018,9 +2022,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [bios stringByAppendingPathComponent:@"OVMF_CODE.fd"],
                 root.length?[root stringByAppendingPathComponent:@"prebuilt/firmware/OVMF_CODE.fd"]:@"",
                 @"/Users/admin/.gemini/antigravity/scratch/win11-pe-test/OVMF_CODE.fd"];
+            BOOL ia32=[firmwareMode isEqual:@"uefi32"];
+            if(ia32)ovmfCandidates=@[[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/Firmware/OVMF_IA32_CODE.fd"],
+                root.length?[root stringByAppendingPathComponent:@"Build/ntdeploy/OVMF_IA32_CODE.fd"]:@""];
             NSString *foundOVMF=nil;
             for(NSString *cand in ovmfCandidates) {
                 if(cand.length&&[NSFileManager.defaultManager fileExistsAtPath:cand]){foundOVMF=cand;break;}
+            }
+            if(!foundOVMF&&ia32) {
+                if(error)*error=VIMSessionError(@"Missing OVMF_IA32_CODE.fd for 32-bit UEFI.");
+                [self cleanUp];return NO;
             }
             if(!foundOVMF) {
                 if(error)*error=VIMSessionError(VIMLocalized(@"session.this-app-is-missing-its-firmware-rebuild-or-reinstall-the", @"This app is missing OVMF_CODE.fd firmware. Rebuild or reinstall the complete app."));
@@ -2028,6 +2039,21 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
             [baseArguments addObjectsFromArray:@[
                 @"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,readonly=on,file=%@",VIMOptionPath(foundOVMF)]]];
+            if(ia32) {
+                NSURL *vars=[self.machine.URL URLByAppendingPathComponent:@"State/OVMF_IA32_VARS.fd"];
+                NSString *seed=[foundOVMF.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"OVMF_IA32_VARS.fd"];
+                NSFileManager *fm=NSFileManager.defaultManager;
+                if(![fm fileExistsAtPath:vars.path]&&![fm copyItemAtPath:seed toPath:vars.path error:error]) {
+                    [self cleanUp];return NO;
+                }
+                NSDictionary *attrs=[fm attributesOfItemAtPath:vars.path error:error];
+                if(![attrs[NSFileType] isEqual:NSFileTypeRegular]||[attrs[NSFileReferenceCount] unsignedIntegerValue]!=1||
+                   [attrs fileSize]!=[[fm attributesOfItemAtPath:seed error:nil] fileSize]) {
+                    if(error)*error=VIMSessionError(@"Invalid IA32 firmware variable store.");
+                    [self cleanUp];return NO;
+                }
+                [baseArguments addObjectsFromArray:@[@"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,file=%@",VIMOptionPath(vars.path)]]];
+            }
             if(self.bootToFirmwareOnStart) {
                 [baseArguments addObjectsFromArray:@[@"-boot",@"menu=on,splash-time=5000"]];
             }
@@ -4885,35 +4911,6 @@ static NSMutableSet<NSString *> *VIMActiveVMwareToolsDownloads(void) {
 static NSString *VIMVMwareToolsCacheDirectory(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Virtual Intel Mac/GuestTools"];
 }
-static NSDictionary<NSString *,NSString *> *VIMVMwareToolsSpecForGuest(NSString *guest) {
-    if(VIMIsXPWindowsGuest(guest)) {
-        return @{
-            @"filename":@"VMware-Tools-XP-winPreVista.iso",
-            @"url":@"https://packages-prod.broadcom.com/tools/frozen/windows/winPreVista.iso",
-            @"prefix":@"VMware-Tools-XP-winPreVista"
-        };
-    }
-    if([guest isEqual:@"vista"]) {
-        return @{
-            @"filename":@"VMware-tools-windows-11.0.6-15940789.iso",
-            @"url":@"https://packages-prod.broadcom.com/tools/releases/11.0.6/windows/VMware-tools-windows-11.0.6-15940789.iso",
-            @"prefix":@"VMware-tools-windows-11."
-        };
-    }
-    if([guest isEqual:@"win7"]||[guest isEqual:@"win8"]) {
-        return @{
-            @"filename":@"VMware-tools-windows-12.5.4-24964629.iso",
-            @"url":@"https://packages-prod.broadcom.com/tools/releases/12.5.4/windows/VMware-tools-windows-12.5.4-24964629.iso",
-            @"prefix":@"VMware-tools-windows-12."
-        };
-    }
-    return @{
-        @"filename":@"VMware-tools-windows-13.1.10-25901045.iso",
-        @"url":@"https://packages-prod.broadcom.com/tools/releases/13.1.10/windows/VMware-tools-windows-13.1.10-25901045.iso",
-        @"indexURL":@"https://packages-prod.broadcom.com/tools/releases/latest/windows/",
-        @"prefix":@"VMware-tools-windows-13."
-    };
-}
 static BOOL VIMIsValidLocalISOFile(NSString *path) {
     if(!path.length)return NO;
     BOOL isDir=NO;
@@ -4922,9 +4919,9 @@ static BOOL VIMIsValidLocalISOFile(NSString *path) {
     NSDictionary *attrs=[fm attributesOfItemAtPath:path error:nil];
     return [attrs fileSize]>=(1024ULL*1024ULL);
 }
-static NSString *VIMWindowsVMwareToolsISOPathForGuest(NSString *guest) {
+static NSString *VIMWindowsVMwareToolsISOPathForGuest(NSString *guest,NSString *arch) {
     if(!VIMIsWindowsGuest(guest))return nil;
-    NSDictionary<NSString *,NSString *> *spec=VIMVMwareToolsSpecForGuest(guest);
+    NSDictionary<NSString *,NSString *> *spec=VIMVMwareToolsSpecForGuest(guest,arch);
     NSString *filename=spec[@"filename"];
     NSString *prefix=spec[@"prefix"];
     NSString *bundleDir=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/GuestTools"];
@@ -4955,7 +4952,7 @@ static NSString *VIMWindowsVMwareToolsISOPathForGuest(NSString *guest) {
     return nil;
 }
 static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
-    return VIMWindowsVMwareToolsISOPathForGuest(@"winxp");
+    return VIMWindowsVMwareToolsISOPathForGuest(@"winxp",nil);
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if(item.action==@selector(startAgain:)){item.state=self.task.running?NSControlStateValueOn:NSControlStateValueOff;return !self.task.running;}
@@ -5001,7 +4998,8 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     if(item.action==@selector(ejectOpticalMedia:))return !self.mediaChangePending&&[self.class imageRecordForMachine:self.machine slot:[item.representedObject unsignedIntegerValue]]!=nil;
     if(item.action==@selector(installWindowsVMwareTools:)||item.action==@selector(insertXPWindowsVMwareToolsISO:)) {
         NSString *guest=self.machine.guest;
-        NSString *dlKey=VIMVMwareToolsSpecForGuest(guest)[@"filename"]?:@"";
+        NSString *arch=self.windowsRuntimeArchitecture?:VIMKnownWindowsArchitecture(guest,self.machine.configuration);
+        NSString *dlKey=VIMVMwareToolsSpecForGuest(guest,arch)[@"filename"]?:@"";
         return VIMIsWindowsGuest(guest)&&!self.mediaChangePending&&![VIMActiveVMwareToolsDownloads() containsObject:dlKey];
     }
     if(item.action==@selector(sendMenuShortcut:))return self.task.running&&!self.preparing;
@@ -5090,8 +5088,9 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
             }
         }
         if(VIMIsWindowsGuest(self.machine.guest)) {
-            NSString *toolsISO=VIMWindowsVMwareToolsISOPathForGuest(self.machine.guest);
-            NSString *dlKey=VIMVMwareToolsSpecForGuest(self.machine.guest)[@"filename"]?:@"";
+            NSString *arch=self.windowsRuntimeArchitecture?:VIMKnownWindowsArchitecture(self.machine.guest,self.machine.configuration);
+            NSString *toolsISO=VIMWindowsVMwareToolsISOPathForGuest(self.machine.guest,arch);
+            NSString *dlKey=VIMVMwareToolsSpecForGuest(self.machine.guest,arch)[@"filename"]?:@"";
             BOOL downloading=[VIMActiveVMwareToolsDownloads() containsObject:dlKey];
             NSString *currentSlot0=[VIMSession connectedOpticalMediaForMachine:self.machine];
             BOOL toolsInserted=toolsISO.length&&currentSlot0.length&&
@@ -6145,6 +6144,34 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
 - (void)insertXPWindowsVMwareToolsISO:(id)sender {[self installWindowsVMwareTools:sender];}
 + (void)installVMwareToolsForMachine:(VIMMachine *)machine window:(nullable NSWindow *)window {
     if(!machine||!VIMIsWindowsGuest(machine.guest))return;
+    VIMSession *session=sessions[SessionKey(machine)];
+    // XP and Vista already use dedicated, architecture-independent media.
+    if(VIMIsXPWindowsGuest(machine.guest)||[machine.guest isEqual:@"vista"]) {
+        [self insertToolsForMachine:machine architecture:nil window:window];return;
+    }
+    VIMQMPConnection *control=session.task.running?session.control:nil;
+    VIMProbeWindowsArchitecture(control,^(NSString *detected){
+        if(control&&(session.control!=control||!session.task.running))return;
+        session.windowsRuntimeArchitecture=detected;
+        NSString *arch=detected?:VIMKnownWindowsArchitecture(machine.guest,machine.configuration);
+        if(arch) {
+            [self insertToolsForMachine:machine architecture:arch window:window];return;
+        }
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"session.install-vmware-tools", @"Install VMware Tools");
+        alert.informativeText=VIMLocalized(@"windows.tools.choose", @"Which version of Windows is installed?");
+        [alert addButtonWithTitle:VIMLocalized(@"windows.tools.x86", @"32-bit Windows")];
+        [alert addButtonWithTitle:VIMLocalized(@"windows.tools.x64", @"64-bit Windows")];
+        [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+        VIMPresentAlert(alert,window,^(NSModalResponse response){
+            if(response!=NSAlertFirstButtonReturn&&response!=NSAlertSecondButtonReturn)return;
+            NSString *selected=response==NSAlertFirstButtonReturn?@"x86":@"x64";
+            session.windowsRuntimeArchitecture=selected;
+            [self insertToolsForMachine:machine architecture:selected window:window];
+        });
+    });
+}
++ (void)insertToolsForMachine:(VIMMachine *)machine architecture:(NSString *)arch window:(NSWindow *)window {
     void (^attachISO)(NSString *)=^(NSString *toolsISO){
         if(!toolsISO.length)return;
         NSString *resolved=toolsISO.stringByResolvingSymlinksInPath;
@@ -6152,7 +6179,9 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         if(current.length&&[current.stringByResolvingSymlinksInPath isEqual:resolved]) {
             NSAlert *alert=[NSAlert new];
             alert.messageText=VIMLocalized(@"session.install-vmware-tools", @"Install VMware Tools");
-            alert.informativeText=VIMLocalized(@"session.vmware-tools-already-mounted", @"VMware Tools disc is already inserted. Open the CD/DVD drive in Windows and run setup.exe or setup64.exe.");
+            alert.informativeText=[arch isEqual:@"x86"]?
+                VIMLocalized(@"windows.tools.mounted", @"The 32-bit VMware Tools disc is inserted. Open the CD/DVD drive in Windows and run setup.exe."):
+                VIMLocalized(@"session.vmware-tools-already-mounted", @"VMware Tools disc is already inserted. Open the CD/DVD drive in Windows and run setup.exe or setup64.exe.");
             VIMSetAppAlertIcon(alert);
             [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
             VIMPresentAlert(alert,window,nil);
@@ -6177,13 +6206,13 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         }
     };
 
-    NSString *existingISO=VIMWindowsVMwareToolsISOPathForGuest(machine.guest);
+    NSString *existingISO=VIMWindowsVMwareToolsISOPathForGuest(machine.guest,arch);
     if(existingISO.length) {
         attachISO(existingISO);
         return;
     }
 
-    NSDictionary<NSString *,NSString *> *spec=VIMVMwareToolsSpecForGuest(machine.guest);
+    NSDictionary<NSString *,NSString *> *spec=VIMVMwareToolsSpecForGuest(machine.guest,arch);
     NSString *fallbackName=spec[@"filename"];
     NSString *fallbackURL=spec[@"url"];
     NSString *indexURL=spec[@"indexURL"];
@@ -6194,6 +6223,7 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
     void (^startDownload)(NSURL *,NSString *)=^(NSURL *dlURL,NSString *destName){
         VIMVMwareToolsDownloader *dl=[VIMVMwareToolsDownloader new];
         dl.downloadKey=fallbackName;
+        dl.installerSHA256=spec[@"installerSHA256"];
         dl.destinationPath=[VIMVMwareToolsCacheDirectory() stringByAppendingPathComponent:destName];
         dl.parentWindow=window;
         dl.completion=^(NSString *isoPath,NSError *error){
@@ -6679,6 +6709,37 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
 }
 @end
 
+// The official x86 package is a standalone signed installer. Pin its
+// content, then build a read-only optical image without executing guest code.
+static BOOL VIMCreateWindowsToolsDisc(NSString *work,NSString *expected,NSError **error) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *content=[work stringByAppendingPathComponent:@"content"];
+    NSString *exe=[work stringByAppendingPathComponent:@"download"];
+    NSData *payload=[NSData dataWithContentsOfFile:exe options:NSDataReadingMappedIfSafe error:error];
+    if(!payload)return NO;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    if(payload.length>UINT32_MAX)return NO;
+    CC_SHA256(payload.bytes,(CC_LONG)payload.length,digest);
+    NSMutableString *hash=[NSMutableString string];
+    for(unsigned i=0;i<sizeof(digest);i++)[hash appendFormat:@"%02x",digest[i]];
+    if(![hash isEqual:expected]){
+        if(error)*error=VIMSessionError(VIMLocalized(@"windows.tools.invalid", @"The VMware Tools installer failed verification."));
+        return NO;
+    }
+    if(![fm createDirectoryAtPath:content withIntermediateDirectories:NO attributes:nil error:error]||
+       ![fm moveItemAtPath:exe toPath:[content stringByAppendingPathComponent:@"setup.exe"] error:error]||
+       ![@"[autorun]\r\nopen=setup.exe\r\nicon=setup.exe,0\r\n" writeToFile:[content stringByAppendingPathComponent:@"autorun.inf"]
+           atomically:YES encoding:NSASCIIStringEncoding error:error])return NO;
+    NSTask *task=[NSTask new];
+    task.executableURL=[NSURL fileURLWithPath:@"/usr/bin/hdiutil"];
+    task.arguments=@[@"makehybrid",@"-iso",@"-joliet",@"-default-volume-name",@"VMware Tools",
+        @"-o",[work stringByAppendingPathComponent:@"tools.iso"],content];
+    task.standardOutput=NSFileHandle.fileHandleWithNullDevice;
+    if(![task launchAndReturnError:error])return NO;
+    [task waitUntilExit];
+    return task.terminationStatus==0;
+}
+
 @implementation VIMVMwareToolsDownloader
 - (void)startWithURL:(NSURL *)url {
     dispatch_async(dispatch_get_main_queue(),^{
@@ -6782,27 +6843,32 @@ didFinishDownloadingToURL:(NSURL *)location {
         [self finishWithPath:nil error:fsError];
         return;
     }
-    NSString *partPath=[self.destinationPath stringByAppendingString:@".part"];
-    [fm removeItemAtPath:partPath error:nil];
-    if(![fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:partPath] error:&fsError]) {
-        [self finishWithPath:nil error:fsError];
-        return;
+    NSString *work=[dir stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSString *path=[work stringByAppendingPathComponent:@"tools.iso"];
+    NSString *download=self.installerSHA256?[work stringByAppendingPathComponent:@"download"]:path;
+    if(![fm createDirectoryAtPath:work withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:&fsError]){
+        [self finishWithPath:nil error:fsError];return;
     }
-    NSError *fmtError=nil;
-    if(!VIMIsValidLocalISOFile(partPath)||!VIMOpticalImageFormat(partPath,&fmtError)) {
-        [fm removeItemAtPath:partPath error:nil];
-        [self finishWithPath:nil error:VIMSessionError([NSString stringWithFormat:
-            VIMLocalized(@"session.vmware-tools-download-failed", @"Couldn’t download VMware Tools (%@). You can also place the ISO in ~/Downloads and try again."),
-            fmtError.localizedDescription?:@"Invalid ISO image"])];
-        return;
+    if(![fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:download] error:&fsError]) {
+        [fm removeItemAtPath:work error:nil];
+        [self finishWithPath:nil error:fsError];return;
     }
-    [fm removeItemAtPath:self.destinationPath error:nil];
-    if(![fm moveItemAtPath:partPath toPath:self.destinationPath error:&fsError]) {
-        [fm removeItemAtPath:partPath error:nil];
-        [self finishWithPath:nil error:fsError];
-        return;
-    }
-    [self finishWithPath:self.destinationPath.stringByResolvingSymlinksInPath error:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSError *problem=nil;
+        BOOL ok=(!self.installerSHA256||VIMCreateWindowsToolsDisc(work,self.installerSHA256,&problem))&&
+            VIMIsValidLocalISOFile(path)&&VIMOpticalImageFormat(path,&problem);
+        dispatch_async(dispatch_get_main_queue(),^{
+            NSError *failure=problem;
+            if(!self.cancelled&&!self.finished&&ok &&
+               rename(path.fileSystemRepresentation,self.destinationPath.fileSystemRepresentation)!=0)
+                failure=[NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+            [fm removeItemAtPath:work error:nil];
+            if(self.cancelled||self.finished)return;
+            if(!ok||failure) {
+                [self finishWithPath:nil error:failure?:VIMSessionError(VIMLocalized(@"windows.tools.invalid", @"The VMware Tools installer failed verification."))];
+            } else [self finishWithPath:self.destinationPath.stringByResolvingSymlinksInPath error:nil];
+        });
+    });
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     if(self.cancelled||self.finished)return;
