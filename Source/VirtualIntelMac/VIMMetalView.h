@@ -14,6 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) NSDragOperation (^dragUpdatedHandler)(NSArray<NSURL *> *fileURLs, CGPoint guestPoint);
 @property(nonatomic, copy, nullable) void (^dragExitedHandler)(void);
 @property(nonatomic, copy, nullable) BOOL (^dragDropHandler)(NSArray<NSURL *> *fileURLs, CGPoint guestPoint);
+/// Main-thread notification for a change in source dimensions, before host scaling.
+@property(nonatomic, copy, nullable) void (^guestPixelSizeChanged)(uint32_t width, uint32_t height);
 @property(nonatomic, readonly) CGSize currentGuestPixelSize;
 + (BOOL)convertViewPoint:(NSPoint)viewPoint
             inViewBounds:(CGRect)viewBounds
@@ -28,6 +30,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (uint32_t)currentHostRefreshHz;
 /// Explicit diagnostic only; the session reports the normal QMP input reply.
 @property(nonatomic, copy, nullable) void (^diagnosticInputObserver)(CFTimeInterval queued, NSError * _Nullable error);
+/// Thread-safe snapshot for receivers. Main-thread retirement advances the
+/// epoch so a delayed handoff cannot present or capture an obsolete frame.
+@property(atomic, readonly) NSUInteger displayEpoch;
 @property(nonatomic) BOOL displaySleeping;
 /// PVG display power is independent of the emulator's system run state.
 @property(nonatomic) BOOL guestDisplaySleeping;

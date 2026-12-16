@@ -45,6 +45,8 @@
         if(windows){[windows addItem:NSMenuItem.separatorItem];[windows addItemWithTitle:VIMLocalized(@"menu.library", @"Library") action:@selector(showLibrary:) keyEquivalent:@""].target=NSApp.delegate;}
         for(NSString *name in @[NSWindowDidBecomeKeyNotification,NSWindowDidResignKeyNotification,NSWindowWillCloseNotification,@"VIMLibraryChanged"])
             [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(contextChanged:) name:name object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMSharingStateInvalidated object:nil];
         [self refresh];
     }return self;
 }
@@ -57,6 +59,21 @@
     return window?:NSApp.mainWindow;
 }
 - (VIMSession *)session {id controller=self.activeWindow.windowController;return [controller isKindOfClass:VIMSession.class]?controller:nil;}
+- (void)machineSettingsChanged:(NSNotification *)note {
+    // Keep the current submenu intact, including during menu tracking.
+    NSDictionary *changes=note.userInfo[@"Changes"];
+    if(!changes[@"AutoFitEnabled"]&&!changes[@"RetinaEnabled"]&&!changes[@"AutoDisplayScalingEnabled"])return;
+    NSMenu *resolution=VIMMenuItem(self.viewMenu,@"vim.resolution").submenu;
+    for(NSMenuItem *item in resolution.itemArray) {
+        VIMSession *session=item.target;
+        if(![session isKindOfClass:VIMSession.class]||![session.machineIdentifier isEqual:note.userInfo[@"Identifier"]])continue;
+        if(item.action==@selector(toggleWindowsAutoFit:)&&changes[@"AutoFitEnabled"])
+            item.state=[changes[@"AutoFitEnabled"] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
+        if((item.action==@selector(toggleWindowsRetinaMode:)&&changes[@"RetinaEnabled"])||
+           (item.action==@selector(toggleWindowsAutoDisplayScaling:)&&(changes[@"RetinaEnabled"]||changes[@"AutoDisplayScalingEnabled"])))
+            item.enabled=[session validateMenuItem:item];
+    }
+}
 - (void)contextChanged:(NSNotification *)note {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(refresh) object:nil];
     // Menu tracking runs a nested run loop. A main-queue block can run inside
@@ -95,10 +112,10 @@
             NSMenuItem *res=[self.viewMenu addItemWithTitle:VIMLocalized(@"ui.resolution", @"Resolution") action:nil keyEquivalent:@""];res.identifier=@"vim.resolution";res.submenu=[NSMenu new];
             NSMenuItem *autofit=[self add:VIMLocalized(@"menu.auto-fit-window", @"Auto-Fit Window Resolution") action:@selector(toggleWindowsAutoFit:) key:@"" to:res.submenu target:session];
             autofit.state=session.dynamicResolutionEnabled?NSControlStateValueOn:NSControlStateValueOff;
-            NSMenuItem *retinaItem=[self add:VIMLocalized(@"settings.use-full-resolution-for-retina", @"Use Full Resolution for Retina Display") action:@selector(toggleWindowsRetinaMode:) key:@"" to:res.submenu target:session];
+            NSMenuItem *retinaItem=[self add:VIMLocalized(@"menu.use-full-resolution-for-retina", @"Use Full Resolution for Retina Display") action:@selector(toggleWindowsRetinaMode:) key:@"" to:res.submenu target:session];
             retinaItem.state=session.windowsRetinaEnabled?NSControlStateValueOn:NSControlStateValueOff;
             if(session.windowsSupportsDisplayScaling) {
-                NSMenuItem *dpiItem=[self add:VIMLocalized(@"settings.auto-adjust-windows-ui-size", @"Automatically Adjust Windows UI Size") action:@selector(toggleWindowsAutoDisplayScaling:) key:@"" to:res.submenu target:session];
+                NSMenuItem *dpiItem=[self add:VIMLocalized(@"menu.auto-adjust-windows-ui-size", @"Automatically Adjust Windows UI Size") action:@selector(toggleWindowsAutoDisplayScaling:) key:@"" to:res.submenu target:session];
                 dpiItem.state=session.windowsAutoDisplayScalingEnabled?NSControlStateValueOn:NSControlStateValueOff;
                 dpiItem.enabled=session.windowsRetinaEnabled;
             }

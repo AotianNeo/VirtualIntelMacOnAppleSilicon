@@ -76,7 +76,7 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 /** Effective VSync refresh rate in Hz reported to WDDM/SVGA guestinfo. */
 @property(nonatomic, readonly) uint32_t effectiveVsyncHz;
 
-/** Last guest display dimensions observed via SVGA mode change or resize ack. */
+/** Last guest display dimensions reported by SVGA, or zero for a new peer. */
 @property(nonatomic, readonly) CGSize guestScreenSize;
 
 /** Snapshot of guestinfo.* key/value pairs reported by VMware Tools. */
@@ -90,6 +90,9 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 
 /** Invoked on the main queue when SetGuestInfo / info-set updates guest metadata. */
 @property(nonatomic, copy, nullable) void (^onGuestInfoChanged)(NSDictionary<NSString *, NSString *> *guestInfo);
+
+/** A new connection or VM reset needs the current window size on the main queue. */
+@property(nonatomic, copy, nullable) void (^onDisplayReset)(void);
 
 /** Invoked on the main queue if an active peer disconnects unexpectedly. */
 @property(nonatomic, copy, nullable) void (^onConnectionLost)(NSError * _Nullable error);
@@ -120,6 +123,13 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
                     readOnly:(BOOL)readOnly
                        error:(NSError **)error;
 
+/** Register a share and optionally enable HGFS on success, refreshing the guest mapping once. */
+- (BOOL)addSharedFolderNamed:(NSString *)name
+                        path:(NSString *)path
+                    readOnly:(BOOL)readOnly
+               enableSharing:(BOOL)enableSharing
+                       error:(NSError **)error;
+
 - (BOOL)removeSharedFolderNamed:(NSString *)name;
 
 - (BOOL)setReadOnly:(BOOL)readOnly forSharedFolderNamed:(NSString *)name;
@@ -127,7 +137,7 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 /** Load SharedFolders / SharedFoldersEnabled / ClipboardEnabled / AutoFitEnabled from Machine.plist. */
 - (void)loadConfiguration:(NSDictionary *)config;
 
-/** Serialize current SharedFolders and toggle settings for Machine.plist persistence. */
+/** Snapshot live state only. Unavailable configured folders are absent. */
 - (NSDictionary<NSString *, id> *)configurationDictionary;
 
 #pragma mark - Event-Driven Clipboard (Zero Polling)
@@ -177,6 +187,9 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 - (void)cancelActiveFileTransfer;
 
 #pragma mark - Auto-Fit Resolution & ProMotion Refresh Rate Sync
+
+/** Observe actual guest pixels from the current display transport. */
+- (void)noteGuestDisplayWidth:(uint32_t)width height:(uint32_t)height;
 
 /** Queue a guest resolution change (DisplayTopology_Set or Resolution_Set) if Auto-Fit is enabled. */
 - (void)requestGuestResolution:(CGSize)pixels;

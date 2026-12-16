@@ -55,7 +55,7 @@ static NSError *VIMDisplayError(NSString *message) {
 @property(nonatomic) dispatch_source_t listener;
 @property(nonatomic) NSLock *lock;
 @property(nonatomic) int peer;
-@property(nonatomic) BOOL stopped;
+@property(atomic) BOOL stopped;
 @property(nonatomic, weak) VIMMetalView *view;
 @property(nonatomic, copy) void (^failure)(NSError *);
 @property(nonatomic) dispatch_queue_t writer;
@@ -72,8 +72,8 @@ static NSError *VIMDisplayError(NSString *message) {
 @property(nonatomic) dispatch_source_t surfaceProcessMonitor;
 @property(nonatomic) NSString *surfaceServiceName;
 @property(nonatomic) mach_port_t surfaceReceivePort;
-@property(nonatomic) pid_t surfaceRendererPID;
-@property(nonatomic) pid_t acceptedPeerPID;
+@property(atomic) pid_t surfaceRendererPID;
+@property(atomic) pid_t acceptedPeerPID;
 @property(nonatomic) uint64_t surfaceGeneration;
 @property(nonatomic) uint64_t surfaceTicket;
 @property(nonatomic) NSUInteger surfaceEndpointEpoch;
@@ -103,15 +103,17 @@ static NSError *VIMDisplayError(NSString *message) {
         return nil;
     }
     self.surfaceServiceName=name;
-    self.surfaceReceivePort=port;
     self.surfaceListener=dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV,port,0,dispatch_get_main_queue());
     if(!self.surfaceListener){
-        self.surfaceReceivePort=MACH_PORT_NULL;self.surfaceServiceName=nil;
+        self.surfaceServiceName=nil;
         mach_port_destroy(mach_task_self(),port);return nil;
     }
     __weak VIMDisplayConnection *weakSelf=self;
     dispatch_source_set_event_handler(self.surfaceListener,^{[weakSelf receiveSurface:port];});
     dispatch_source_set_cancel_handler(self.surfaceListener,^{mach_port_destroy(mach_task_self(),port);});
+    [self.surfaceCacheLock lock];
+    self.surfaceReceivePort=port;
+    [self.surfaceCacheLock unlock];
     dispatch_resume(self.surfaceListener);
     return name;
 }
@@ -161,7 +163,7 @@ static NSError *VIMDisplayError(NSString *message) {
     return texture;
 }
 - (void)cacheSurface:(IOSurfaceRef)surface forSlot:(uint32_t)slot generation:(uint64_t)generation
-    width:(uint32_t)width height:(uint32_t)height {
+    width:(uint32_t)width height:(uint32_t)height endpointEpoch:(NSUInteger)endpointEpoch {
     if(!surface || slot>=VIMSurfaceSlotCount || generation==0)return;
     id<MTLDevice> device=self.surfaceMetalDevice;
     if(!device)return;
@@ -179,7 +181,7 @@ static NSError *VIMDisplayError(NSString *message) {
     entry.surface=surface;entry.texture=texture;
     entry.generation=generation;entry.width=width;entry.height=height;
     [self.surfaceCacheLock lock];
-    self.surfaceSlotCache[slot]=entry;
+    if(endpointEpoch==self.surfaceEndpointEpoch)self.surfaceSlotCache[slot]=entry;
     [self.surfaceCacheLock unlock];
 }
 - (void)clearSurfaceSlotCache {
@@ -194,6 +196,12 @@ static NSError *VIMDisplayError(NSString *message) {
         memset(&packet,0,sizeof(packet));
         [self.surfaceCacheLock lock];
         BOOL active=!self.stopped && port==self.surfaceReceivePort;
+        // Both the main listener and the socket reader can drain this port.
+        // Snapshot before dequeue. Retirement can happen even before lookup
+        // finishes, and neither a new endpoint nor a wake owns that message.
+        NSUInteger endpointEpoch=self.surfaceEndpointEpoch;
+        NSUInteger displayEpoch=self.view.displayEpoch;
+        pid_t expectedPID=self.surfaceRendererPID?:self.acceptedPeerPID;
         kern_return_t kr=active?mach_msg(&packet.message.header,
             MACH_RCV_MSG|MACH_RCV_TIMEOUT|MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0)|
             MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
@@ -202,12 +210,13 @@ static NSError *VIMDisplayError(NSString *message) {
         if(kr==MACH_RCV_TIMED_OUT)break;
         if(kr) {
             if(kr==MACH_RCV_TOO_LARGE) {
-                dispatch_async(dispatch_get_main_queue(),^{ [self disableSurfaceTransport]; });
+                dispatch_async(dispatch_get_main_queue(),^{
+                    if(endpointEpoch==self.surfaceEndpointEpoch)[self disableSurfaceTransport];
+                });
             }
             break;
         }
         struct VIMSurfaceFrameMessage *m=&packet.message;
-        pid_t expectedPID=self.surfaceRendererPID?:self.acceptedPeerPID;
         mach_msg_audit_trailer_t *t=(void *)((char *)&packet+round_msg(m->header.msgh_size));
         BOOL trailerValid=m->header.msgh_size<=sizeof(*m) &&
             t->msgh_trailer_type==MACH_MSG_TRAILER_FORMAT_0 &&
@@ -224,7 +233,8 @@ static NSError *VIMDisplayError(NSString *message) {
             IOSurfaceRef surface=IOSurfaceLookupFromMachPort(m->surface.name);
             mach_port_deallocate(mach_task_self(),m->surface.name);
             if(surface) {
-                [self cacheSurface:surface forSlot:m->slot generation:m->generation width:m->width height:m->height];
+                [self cacheSurface:surface forSlot:m->slot generation:m->generation
+                             width:m->width height:m->height endpointEpoch:endpointEpoch];
                 CFRelease(surface);
             }
             continue;
@@ -241,14 +251,13 @@ static NSError *VIMDisplayError(NSString *message) {
             if(surface) {
                 __block struct VIMSurfaceFrameMessage frameCopy=*m;
                 dispatch_async(dispatch_get_main_queue(),^{
-                    if(self.stopped || frameCopy.generation<self.surfaceGeneration ||
+                    VIMMetalView *view=self.view;
+                    if(self.stopped || !view || endpointEpoch!=self.surfaceEndpointEpoch ||
+                       displayEpoch!=view.displayEpoch || frameCopy.generation<self.surfaceGeneration ||
                        (frameCopy.generation==self.surfaceGeneration && frameCopy.ticket<=self.surfaceTicket)) {
                         CFRelease(surface);VIMSurfaceFrameRelease(&frameCopy,VIMSurfaceSkipped,0);return;
                     }
                     self.surfaceGeneration=frameCopy.generation;self.surfaceTicket=frameCopy.ticket;
-                    VIMMetalView *view=self.view;
-                    if(!view){CFRelease(surface);VIMSurfaceFrameRelease(&frameCopy,VIMSurfaceSkipped,0);return;}
-                    NSUInteger endpointEpoch=self.surfaceEndpointEpoch;
                     [view presentSurface:surface width:frameCopy.width height:frameCopy.height completion:^(BOOL completed){
                         if(completed && !self.stopped && endpointEpoch==self.surfaceEndpointEpoch)self.surfaceActive=YES;
                         VIMSurfaceFrameRelease(&frameCopy,completed?VIMSurfaceGPUCompleted:VIMSurfaceSkipped,0);
@@ -272,10 +281,11 @@ static NSError *VIMDisplayError(NSString *message) {
     NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");
     [self.surfaceCacheLock lock];
     self.surfaceReceivePort=MACH_PORT_NULL;
+    self.surfaceEndpointEpoch++;
     [self.surfaceCacheLock unlock];
     if(self.surfaceListener){dispatch_source_cancel(self.surfaceListener);self.surfaceListener=nil;}
     if(self.surfaceProcessMonitor){dispatch_source_cancel(self.surfaceProcessMonitor);self.surfaceProcessMonitor=nil;}
-    self.surfaceEndpointEpoch++;self.surfaceActive=NO;self.zcSlotActive=NO;
+    self.surfaceActive=NO;self.zcSlotActive=NO;
     self.surfaceGeneration=0;self.surfaceTicket=0;self.surfaceRendererPID=0;self.surfaceServiceName=nil;
     [self clearSurfaceSlotCache];
     [self.view invalidatePresentation];
@@ -463,6 +473,7 @@ static NSError *VIMDisplayError(NSString *message) {
                 return VIMDisplayError(VIMLocalized(@"displayconnection.the-guest-display-sent-an-invalid-frame", @"The guest display sent an invalid frame."));
             sequence = frame.sequence;
             uint32_t slot = frame.stride, generation = frame.reserved;
+            NSUInteger displayEpoch=self.view.displayEpoch;
             id<MTLTexture> cachedTexture = [self textureForSlot:slot generation:generation width:frame.width height:frame.height];
             if(!cachedTexture) {
                 [self.surfaceCacheLock lock];
@@ -476,7 +487,7 @@ static NSError *VIMDisplayError(NSString *message) {
             dispatch_semaphore_t completed = dispatch_semaphore_create(0);
             dispatch_async(dispatch_get_main_queue(), ^{
                 VIMMetalView *view = self.view;
-                if(self.stopped || !view || !cachedTexture) { dispatch_semaphore_signal(completed); return; }
+                if(self.stopped || !view || !cachedTexture || displayEpoch!=view.displayEpoch) { dispatch_semaphore_signal(completed); return; }
                 self.zcSlotActive = YES;
                 [view presentTexture:cachedTexture width:frame.width height:frame.height completion:^(BOOL presented) {
                     (void)presented;

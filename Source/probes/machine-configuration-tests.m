@@ -6,6 +6,7 @@
 #import "VIMInstallerAssembly.h"
 #import "VIMNetworkDefaults.h"
 #import "VIMAutomaticSetup.h"
+#import "windows-sharing-fixture.h"
 #include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -20,6 +21,10 @@ static NSURL *Fixture(NSURL *root,NSString *name) {
       @"Disk":@"Disks/System.qcow2",@"NVRAM":@"Firmware/NVRAM.fd",@"Firmware":@"Firmware/CODE.fd",@"BootMedia":@"Firmware/EFI.img",@"FirmwareSource":@"application"}
         writeToURL:[URL URLByAppendingPathComponent:@"Machine.plist"] atomically:YES];return URL;
 }
+#import "machine-validation-tests.h"
+#import "machine-lifecycle-tests.h"
+#import "machine-collection-tests.h"
+
 static void CheckModernSetupProfiles(NSURL *root) {
     for(NSString *guest in @[@"mojave",@"catalina",@"bigsur"]){
         NSCAssert([VIMAutomaticSetup supportsGuest:guest],@"Modern creation controls are supported");
@@ -336,6 +341,49 @@ static void CheckWindowsFirmware(NSURL *root) {
     NSCAssert(mac&&![mac saveSettings:@{@"WindowsFirmware":@"bios"} error:nil],@"Windows firmware on Mac");
     puts("PASS: BIOS, UEFI IA32 and UEFI X64 settings, defaults, validation and unchanged disk");
 }
+// Positive control for the folder toolbar regression. The two-key edit used by
+// View > Resolution must work with either preference layout, running or stopped.
+static void CheckWindowsSharingPersistence(void) {
+    NSDictionary *changes = @{@"AutoFitEnabled":@YES, @"DynamicResolutionEnabled":@YES};
+    for (NSNumber *legacy in @[@NO, @YES]) for (NSNumber *live in @[@NO, @YES]) {
+        WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                                 legacyOnly:legacy.boolValue
+                                                                                     locked:live.boolValue];
+        @try {
+            VIMMachine *machine = fixture.machine;
+            NSDictionary *before = fixture.snapshot;
+            NSMutableDictionary *expected = [before[@"Machine"] mutableCopy];
+            NSCAssert([expected isEqual:before[@"Launch"]] && ![expected[@"DynamicResolutionEnabled"] boolValue],
+                      @"Initial Windows 7 launch snapshot");
+            NSCAssert((expected[@"AutoFitEnabled"] == nil) == legacy.boolValue &&
+                      (expected[@"ClipboardSyncEnabled"] == nil) == legacy.boolValue, @"Preference layout");
+            NSError *error = nil;
+            NSCAssert([machine saveSettings:changes error:&error], @"Windows 7 accepts paired Auto-Fit edit: %@", error);
+            if (live.boolValue) {
+                NSDictionary *staged = fixture.snapshot;
+                NSCAssert([before[@"Machine"] isEqual:staged[@"Machine"]] && [before[@"Launch"] isEqual:staged[@"Launch"]],
+                          @"Live Auto-Fit edit leaves disk and launch settings untouched");
+                NSMutableDictionary *pending = [changes mutableCopy];
+                pending[@"Description"] = @"Existing edit";
+                NSCAssert([staged[@"Pending"] isEqual:@{@"Settings":pending}], @"Only the pair joins the existing edit");
+                [expected addEntriesFromDictionary:pending];
+                NSCAssert([machine.editableConfiguration isEqual:expected], @"Queued Auto-Fit visible before shutdown");
+                [fixture unlock];
+                NSCAssert([machine applyPendingChanges:&error], @"Publish after simulated shutdown: %@", error);
+            } else {
+                [expected addEntriesFromDictionary:changes];
+            }
+            NSDictionary *after = fixture.snapshot;
+            NSCAssert([after[@"Machine"] isEqual:expected] && [after[@"Launch"] isEqual:expected] &&
+                      ![after[@"Pending"] count], @"Published edit preserves both shares and unrelated settings");
+            VIMMachine *reloaded = [VIMMachine loadURL:machine.URL error:&error];
+            NSCAssert([reloaded.configuration isEqual:expected], @"Windows 7 reload retains both Auto-Fit keys: %@", error);
+        } @finally {
+            [fixture tearDown];
+        }
+    }
+    puts("PASS: Windows 7 paired Auto-Fit control, legacy and paired preferences, live and stopped");
+}
 int main(int argc,const char **argv) {@autoreleasepool {
     id previousKeep=[NSUserDefaults.standardUserDefaults objectForKey:@"VIMKeepInstallers"];
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"VIMKeepInstallers"];
@@ -350,12 +398,16 @@ int main(int argc,const char **argv) {@autoreleasepool {
         else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMKeepInstallers"];
         return 0;
     }
+    TestMachineValidation();
+    TestMachineLifecycle(root);
+    TestMachineCollections(root);
     CheckUpdateRepairs(root);
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);
     CheckBatteryPassthrough(root);
     CheckWindowsTools();
     CheckWindowsFirmware(root);
+    CheckWindowsSharingPersistence();
     NSURL *original=Fixture(root,@"Mojave");NSError *error=nil;VIMMachine *machine=[VIMMachine loadURL:original error:&error];NSCAssert(machine,@"Fixture loads: %@",error);
     NSString *defaultMAC=VIMNetworkMACAddress(machine.configuration);
     NSCAssert(VIMNetworkMACAddressIsValid(defaultMAC),@"UUID default MAC is valid");
@@ -375,12 +427,16 @@ int main(int argc,const char **argv) {@autoreleasepool {
     NSCAssert([machine applyPendingChanges:&error],@"Stopped changes publish: %@",error);
     NSCAssert([machine.name isEqual:@"Work Mac"]&&[machine.URL.lastPathComponent isEqual:@"Work Mac.vintelmac"],@"Name is the package filename");
     NSCAssert(!machine.configuration[@"Name"]&&[machine.configuration[@"CPUCount"] isEqual:@8]&&!machine.pendingName,@"No duplicated name; changes persisted");
+    NSCAssert(!machine.configuration[@"SSHPort"] && !machine.configuration[@"FileSharingPort"] &&
+              !machine.configuration[@"SSHEnabled"] && !machine.configuration[@"FileSharingEnabled"],
+              @"Ordinary publication leaves legacy network defaults absent");
+    NSCAssert([machine prepareConfigurationForLaunch:&error], @"Explicit prelaunch migration: %@", error);
     NSCAssert([machine.configuration[@"SSHEnabled"] boolValue]&&[machine.configuration[@"FileSharingEnabled"] boolValue]&&
         machine.configuration[@"SSHPort"]&&machine.configuration[@"FileSharingPort"],@"Stopped legacy packages gain persistent local forwarding before launch");
     NSDictionary *networkSnapshot=machine.configuration;
-    NSCAssert([machine applyPendingChanges:&error]&&[machine.configuration isEqual:networkSnapshot],@"Assigned ports remain stable on later starts");
+    NSCAssert([machine prepareConfigurationForLaunch:&error]&&[machine.configuration isEqual:networkSnapshot],@"Assigned ports remain stable on later starts");
     NSCAssert(([machine saveSettings:@{@"SSHEnabled":@NO,@"FileSharingEnabled":@NO} error:&error]),@"Users may opt out");
-    NSCAssert([machine applyPendingChanges:&error]&&![machine.configuration[@"SSHEnabled"] boolValue]&&![machine.configuration[@"FileSharingEnabled"] boolValue],@"Later boots preserve explicit opt-outs");
+    NSCAssert([machine prepareConfigurationForLaunch:&error]&&![machine.configuration[@"SSHEnabled"] boolValue]&&![machine.configuration[@"FileSharingEnabled"] boolValue],@"Later boots preserve explicit opt-outs");
     NSCAssert([machine.configuration[@"Description"] isEqual:@"Personal Mac"]&&[VIMMachine loadURL:machine.URL error:nil],@"Fresh reader accepts nameless configuration");
     NSCAssert([[NSString stringWithContentsOfURL:[machine.URL URLByAppendingPathComponent:@"Disks/System.qcow2"] encoding:NSUTF8StringEncoding error:nil] isEqual:@"fixture"],@"Disk contents untouched");
     VIMMachine *legacy=[VIMMachine loadURL:Fixture(root,@"Mojave") error:nil];NSCAssert([legacy applyPendingChanges:&error]&&[legacy.URL.lastPathComponent isEqual:@"Mojave.vintelmac"]&&!legacy.configuration[@"Name"],@"Legacy migration");
@@ -479,9 +535,10 @@ int main(int argc,const char **argv) {@autoreleasepool {
         VIMMachine *xpVM=[VIMMachine createWindowsGuest:@"winxp" name:@"XP-Aligned-Test" diskGiB:32 cores:6 memoryMiB:0 diskBus:nil installerISO:nil library:root qemuImage:qemuImg error:&xpErr];
         NSCAssert(xpVM&&!xpErr,@"Aligned XP VM created: %@",xpErr);
         NSCAssert([xpVM.configuration[@"CPUCount"] isEqual:@6]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@3072]&&[xpVM.configuration[@"DiskBus"] isEqual:@"ide"],@"XP defaults 6 cores + 3072 MiB + ide");
-        NSCAssert([xpVM saveSettings:@{@"MemoryMiB":@16384} error:&xpErr]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@16384],@"XP accepts up to 16384 MiB: %@",xpErr);
-        NSUInteger expectedMax=MIN((NSUInteger)16384,(NSUInteger)(NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL)));
-        NSCAssert(VIMMaximumMemoryMiB(@{@"Guest":@"winxp"},YES)==expectedMax,@"XP max memory tracks 16384 MiB cap");
+        NSUInteger hostMiB=(NSUInteger)(NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL));
+        NSUInteger expectedMax=MIN((NSUInteger)(30*1024),hostMiB);
+        NSCAssert(VIMMaximumMemoryMiB(@{@"Guest":@"winxp"},YES)==expectedMax,@"XP memory is limited by host RAM and the 30 GiB cap");
+        NSCAssert([xpVM saveSettings:@{@"MemoryMiB":@(expectedMax)} error:&xpErr]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@(expectedMax)],@"XP accepts its maximum memory: %@",xpErr);
         NSString *xpCPU=VIMEmulatedCPUModel(@"winxp",YES);
         NSCAssert([xpCPU containsString:@"Westmere"]&&[xpCPU containsString:@"level=0xd"]&&[xpCPU containsString:@"12th Gen Intel(R) Core(TM) i9-12900K"]&&[xpCPU containsString:@"+avx-vnni"]&&[xpCPU containsString:@"-x2apic"]&&[xpCPU containsString:@"hv_relaxed"]&&[xpCPU containsString:@"hv_tlbflush"]&&![xpCPU containsString:@"hv_synic"],@"XP CPU matches dual-boot i9-12900K allowlist: %@",xpCPU);
         NSCAssert([VIMEmulatedCPUModel(@"win7",YES) containsString:@"+avx-vnni"]&&[VIMEmulatedCPUModel(@"win11",YES) containsString:@"+avx-vnni"],@"Win7/Win11 include +avx-vnni");

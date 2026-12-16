@@ -183,6 +183,10 @@ int main(void) { @autoreleasepool {
             CHECK(mon != nil, "showPerformanceMonitor: must create VIMPerformanceMonitorController");
             weakMon = mon;
             monitorPanel = mon.window;
+            NSDictionary *priorityRow = [[mon valueForKey:@"priorityEntries"] firstObject];
+            CHECK([priorityRow[@"Level"] isEqual:@"max"] &&
+                  [priorityRow[@"SavedEntry"] isEqual:oldConfig[@"PriorityExecutables"][0]],
+                  "A legacy row must retain its stored identity for scoped edits");
             CHECK(monitorPanel.isVisible, "Performance Monitor panel must be visible while 0 VMs run");
             CHECK([[mon valueForKey:@"lastRunningState"] boolValue] == NO,
                   "Monitor opened before VM boot must report running == NO initially");

@@ -75,8 +75,11 @@ static BOOL Available(uint16_t port) {
     BOOL available=bind(fd,(struct sockaddr *)&address,sizeof(address))==0;
     close(fd);return available;
 }
-static NSDictionary<NSString *,NSNumber *> *SuggestedPorts(NSURL *library,NSURL *excludingMachine,NSSet *additional) {
-    NSMutableSet *reserved=[additional mutableCopy];
+static NSDictionary<NSString *,NSNumber *> *SuggestedPorts(NSURL *library,NSURL *excludingMachine,
+                                                           NSDictionary *configuration,NSArray<NSString *> *keys) {
+    NSMutableSet *reserved=[NSMutableSet set];
+    for(NSString *key in @[@"SSHPort",@"FileSharingPort"])
+        if(configuration[key])[reserved addObject:configuration[key]];
     NSArray *entries=[NSFileManager.defaultManager contentsOfDirectoryAtURL:library
         includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
     for(NSURL *entry in entries) {
@@ -87,11 +90,9 @@ static NSDictionary<NSString *,NSNumber *> *SuggestedPorts(NSURL *library,NSURL 
             if([config[key] isKindOfClass:NSNumber.class])[reserved addObject:config[key]];
     }
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
-    for(NSString *key in @[@"SSHPort",@"FileSharingPort"]) {
+    for(NSString *key in keys) {
         NSUInteger first=[key isEqual:@"SSHPort"]?2222:1445;
-        // Bound work on the UI thread. Zero is visibly invalid rather than
-        // silently suggesting a known-conflicting port on an exhausted host.
-        result[key]=@0;
+        // Bound work on the UI thread. Leave exhausted ranges unassigned.
         for(NSUInteger port=first;port<first+256;port++) {
             if([reserved containsObject:@(port)]||!Available(port))continue;
             result[key]=@(port);[reserved addObject:@(port)];break;
@@ -100,26 +101,24 @@ static NSDictionary<NSString *,NSNumber *> *SuggestedPorts(NSURL *library,NSURL 
     return result;
 }
 NSDictionary<NSString *,NSNumber *> *VIMSuggestedForwardPorts(NSURL *library,NSURL *excludingMachine) {
-    return SuggestedPorts(library,excludingMachine,[NSSet set]);
+    return SuggestedPorts(library,excludingMachine,@{},@[@"SSHPort",@"FileSharingPort"]);
+}
+NSNumber *VIMSuggestedForwardPort(NSString *key,NSDictionary *configuration,NSURL *machine) {
+    if(![key isEqual:@"SSHPort"]&&![key isEqual:@"FileSharingPort"])return nil;
+    return configuration[key]?:SuggestedPorts(machine.URLByDeletingLastPathComponent,machine,configuration,@[key])[key];
 }
 NSDictionary *VIMNetworkConfigurationWithDefaults(NSDictionary *configuration,NSURL *library,NSURL *machine) {
-    NSMutableDictionary *result=[configuration mutableCopy];BOOL needsPorts=NO;
-    NSMutableSet *reserved=[NSMutableSet set];
-    for(NSString *key in @[@"SSHPort",@"FileSharingPort"])if(result[key])[reserved addObject:result[key]];
+    NSMutableDictionary *result=[configuration mutableCopy];
+    NSMutableArray *missing=[NSMutableArray array];
     for(NSString *key in @[@"SSH",@"FileSharing"]) {
         NSString *enabled=[key stringByAppendingString:@"Enabled"],*port=[key stringByAppendingString:@"Port"];
         if(!result[enabled])result[enabled]=@YES;
-        if(!result[port])needsPorts=YES;
+        if(!result[port])[missing addObject:port];
     }
-    if(needsPorts) {
-        NSDictionary *ports=SuggestedPorts(library,machine,reserved);
-        for(NSString *key in @[@"SSH",@"FileSharing"]) {
-            NSString *port=[key stringByAppendingString:@"Port"];
-            if(!result[port]) {
-                if([ports[port] unsignedIntegerValue]<1024)return nil;
-                result[port]=ports[port];
-            }
-        }
+    if(missing.count) {
+        NSDictionary *ports=SuggestedPorts(library,machine,configuration,missing);
+        if(ports.count!=missing.count)return nil;
+        [result addEntriesFromDictionary:ports];
     }
     return result;
 }

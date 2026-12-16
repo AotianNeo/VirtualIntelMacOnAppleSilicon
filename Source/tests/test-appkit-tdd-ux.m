@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <unistd.h>
@@ -7,6 +8,7 @@
 #import "VIMDisplayConnection.h"
 #import "VIMSession.h"
 #import "VIMMachine.h"
+#import "../probes/windows-sharing-fixture.h"
 #import "VIMMenuController.h"
 #import "VIMLibraryViewController.h"
 #import "VIMPerformanceMonitorController.h"
@@ -116,7 +118,13 @@ static void Expect(BOOL cond, int line, NSString *msg) {
 @implementation VIMTDDMockTask
 @end
 
+typedef void (^VIMTDDReply)(NSError *error);
+
 @interface VIMTDDMockControl : NSObject
+@property(copy) NSString *holdCommand;
+@property(copy) VIMTDDReply heldReply;
+- (void)replyWithError:(NSError *)error;
+- (void)trace:(NSString *)label;
 @property(strong) NSMutableArray<NSDictionary *> *commands;
 @property(strong) NSArray *mockMice;
 @property(copy) NSString *mockStatus;
@@ -131,21 +139,34 @@ static void Expect(BOOL cond, int line, NSString *msg) {
 }
 - (void)execute:(NSString *)command arguments:(NSDictionary *)arguments completion:(void (^)(id, NSError *))completion {
     [self.commands addObject:@{@"command": command ?: @"", @"arguments": arguments ?: @{}}];
-    if ([command isEqual:@"stop"]) {
-        self.mockStatus = @"paused";
-    } else if ([command isEqual:@"cont"]) {
-        self.mockStatus = @"running";
-    }
-    if ([command isEqual:@"query-status"]) {
-        if (completion) completion(@{@"status": self.mockStatus ?: @"running"}, nil);
-        return;
-    }
-    if ([command isEqual:@"query-mice"] && self.mockMice) {
-        if (completion) completion(self.mockMice, nil);
-        return;
-    }
-    if (completion) completion(@{}, nil);
+    __weak VIMTDDMockControl *weakSelf = self;
+    NSString *statusAtRequest = self.mockStatus;
+    VIMTDDReply reply = ^(NSError *error) {
+        id result = @{};
+        if (!error) {
+            if ([command isEqual:@"stop"]) weakSelf.mockStatus = @"paused";
+            if ([command isEqual:@"cont"]) weakSelf.mockStatus = @"running";
+            if ([command isEqual:@"query-status"]) result = @{@"status": statusAtRequest};
+            if ([command isEqual:@"query-mice"] && weakSelf.mockMice) result = weakSelf.mockMice;
+        }
+        if (completion) completion(result, error);
+    };
+    if ([command isEqual:self.holdCommand]) {
+        self.holdCommand = nil;
+        self.heldReply = reply;
+    } else reply(nil);
 }
+- (void)replyWithError:(NSError *)error {
+    VIMTDDReply reply = self.heldReply;
+    self.heldReply = nil;
+    CHECK(reply != nil, "Expected a delayed QMP reply");
+    if (reply) reply(error);
+}
+- (void)trace:(NSString *)label {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:self.commands options:NSJSONWritingSortedKeys error:nil];
+    fprintf(stderr, "T15 %s %s\n", label.UTF8String, [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
+}
+- (void)close {}
 @end
 
 @interface VIMTDDTrackingView : VIMMetalView
@@ -184,7 +205,13 @@ static void Expect(BOOL cond, int line, NSString *msg) {
 }
 @end
 
+@interface VIMMetalView (TDDPrivate)
+- (void)sendKey:(id)key down:(BOOL)down;
+@end
+
 @interface VIMSession (TDDPrivate)
+- (void)installInputHandler;
+- (NSError *)cleanUp;
 - (void)undo:(nullable id)sender;
 - (void)cut:(nullable id)sender;
 - (void)copy:(nullable id)sender;
@@ -265,6 +292,33 @@ static BOOL ReadNextStateSync(int fd, VimVmportHostState *outState) {
     return NO;
 }
 
+static NSDictionary *KeyEvent(NSString *key, BOOL down) {
+    return @{@"type": @"key", @"data": @{@"key": @{@"type": @"qcode", @"data": key}, @"down": @(down)}};
+}
+
+static NSDictionary *LeftButton(BOOL down) {
+    return @{@"type": @"btn", @"data": @{@"button": @"left", @"down": @(down)}};
+}
+
+static void CheckFreshKey(VIMMetalView *view, VIMTDDMockControl *control) {
+    [control.commands removeAllObjects];
+    [view sendKey:@"s" down:YES];
+    [view sendKey:@"s" down:NO];
+    CHECK(control.commands.count == 2 &&
+          [control.commands[0][@"arguments"][@"events"] isEqual:@[KeyEvent(@"s", YES)]] &&
+          [control.commands[1][@"arguments"][@"events"] isEqual:@[KeyEvent(@"s", NO)]],
+          "Fresh key must reach QMP exactly once in each direction");
+    [control trace:@"fresh-key"];
+}
+
+static void CheckBlockedInput(VIMSession *session, VIMMetalView *view, VIMTDDMockControl *control) {
+    NSUInteger count = control.commands.count;
+    [view sendKey:@"s" down:YES];
+    view.inputHandler(@[LeftButton(YES)]);
+    [session copy:nil];
+    CHECK(control.commands.count == count, "No guest input while paused or transitioning");
+}
+
 static NSArray<NSString *> *LastSentQCodes(VIMTDDMockControl *control) {
     NSDictionary *last = control.commands.lastObject;
     if (![last[@"command"] isEqual:@"send-key"]) return nil;
@@ -290,9 +344,94 @@ static BOOL SendHelloWithFD(int sock, int memfd) {
     return sendmsg(sock, &msg, 0) == (ssize_t)sizeof(hello);
 }
 
+// Exercise the existing Settings window without displaying it or opening a VM.
+@interface VIMConfigurationWindow : NSWindowController
+- (instancetype)initWithMachine:(VIMMachine *)machine;
+- (void)selectSection:(NSToolbarItem *)sender;
+- (void)sessionStateChanged:(NSNotification *)notification;
+@property(readonly) VIMMachine *machine;
+@property(readonly) NSTextField *feedback;
+@property(readonly) NSTextView *descriptionEditor;
+@property(readonly) NSDictionary *fields;
+@end
+
+static void CheckPreferenceNotifications(void) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                              legacyOnly:YES locked:YES];
+    WindowsSharingFixture *other = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                            legacyOnly:NO locked:NO];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    __block unsigned edits = 0, scans = 0;
+    id library = [center addObserverForName:@"VIMLibraryChanged" object:nil queue:nil
+                                usingBlock:^(NSNotification *note) { scans++; }];
+    id settings = [center addObserverForName:VIMMachineSettingsChanged object:fixture.machine queue:nil
+                                 usingBlock:^(NSNotification *note) {
+        edits++;
+        NSError *error = nil;
+        NSDictionary *values = [fixture.machine editableConfigurationWithError:&error];
+        CHECK(!error && [values[@"SharedFoldersEnabled"] isEqual:@NO] &&
+              [note.userInfo[@"Keys"] isEqual:[NSSet setWithObject:@"SharedFoldersEnabled"]],
+              "Deliver just the committed key after releasing the configuration lock");
+    }];
+    @try {
+        VIMMachine *reader = [VIMMachine loadURL:fixture.machine.URL error:nil];
+        VIMConfigurationWindow *editor = [[VIMConfigurationWindow alloc] initWithMachine:reader];
+        VIMConfigurationWindow *sibling = [[VIMConfigurationWindow alloc] initWithMachine:other.machine];
+        for (VIMConfigurationWindow *window in @[editor, sibling])
+            [window selectSection:[[NSToolbarItem alloc] initWithItemIdentifier:@"Sharing"]];
+        NSButton *button = editor.fields[@"SharedFoldersEnabled"];
+        NSButton *untouched = sibling.fields[@"SharedFoldersEnabled"];
+        CHECK(button.state && untouched.state, "Both editors begin with sharing enabled");
+        CHECK([fixture.machine saveSettings:@{@"SharedFoldersEnabled":@NO} error:nil] &&
+              ![fixture.machine saveSettings:@{@"SharedFoldersEnabled":@2} error:nil],
+              "Stage one accepted and one rejected edit");
+        CHECK(edits == 1 && !scans && editor.machine == reader &&
+              button == editor.fields[@"SharedFoldersEnabled"] && !button.state &&
+              untouched == sibling.fields[@"SharedFoldersEnabled"] && untouched.state,
+              "Update the matching checkmark in place without re-entry or a library scan");
+        [editor close];
+        [sibling close];
+    } @finally {
+        [center removeObserver:settings];
+        [center removeObserver:library];
+        [fixture tearDown];
+        [other tearDown];
+    }
+}
+
+static void CheckQueuedSettingsInEditor(void) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                              legacyOnly:NO locked:YES];
+    @try {
+        VIMMachine *machine = fixture.machine;
+        NSURL *pending = [machine.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+        NSDictionary *queue = @{@"Settings":@{@"Description":@"Queued description", @"CPUCount":@0}};
+        CHECK([queue writeToURL:pending atomically:YES], "Seed a mixed queue");
+        VIMConfigurationWindow *editor = [[VIMConfigurationWindow alloc] initWithMachine:machine];
+        for (NSString *section in @[@"General", @"Sharing"]) {
+            [editor selectSection:[[NSToolbarItem alloc] initWithItemIdentifier:section]];
+            CHECK(!editor.feedback.hidden && [editor.feedback.stringValue containsString:@"CPUCount"],
+                  "Show the blocked setting in %@", section);
+            if ([section isEqual:@"General"])
+                CHECK([editor.descriptionEditor.string isEqual:@"Queued description"], "Display the independent valid group");
+        }
+        CHECK([fixture.snapshot[@"Pending"] isEqual:queue], "Moving between panes must not change the queue");
+        NSMutableDictionary *replacement = [machine.configuration mutableCopy];
+        replacement[@"Identifier"] = NSUUID.UUID.UUIDString;
+        CHECK([replacement writeToURL:[machine.URL URLByAppendingPathComponent:@"Machine.plist"] atomically:YES],
+              "Replace the machine at the same URL");
+        [editor sessionStateChanged:nil];
+        CHECK([editor.machine.configuration[@"Identifier"] isEqual:machine.configuration[@"Identifier"]],
+              "A refresh cannot retarget the open editor to a different machine");
+        [editor close];
+    } @finally { [fixture tearDown]; }
+}
+
 int main(void) { @autoreleasepool {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    CheckQueuedSettingsInEditor();
+    CheckPreferenceNotifications();
 
     // --- 3(a) Windows Natural Scrolling & momentumPhase cancellation ---
     VIMMetalView *view = [[VIMMetalView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
@@ -595,11 +734,10 @@ int main(void) { @autoreleasepool {
             [pauseSession setValue:shutBtn forKey:@"shutdownButton"];
             [pauseSession installWindowControls:YES];
 
-            NSMutableArray *dispatchedInput = [NSMutableArray array];
-            pview.inputHandler = ^(NSArray *batch) {
-                [dispatchedInput addObjectsFromArray:batch];
-                [pctl execute:@"input-send-event" arguments:@{@"events": batch} completion:^(id res, NSError *err) { (void)res; (void)err; }];
-            };
+            [pauseSession installInputHandler];
+            VIMInputCoalescer *input = [pauseSession valueForKey:@"inputCoalescer"];
+            input.clockProvider = ^{ return 100.0; };
+            pctl.mockMice = control.mockMice;
             [pview captureInput];
             [pauseSession refreshRunState];
 
@@ -655,31 +793,43 @@ int main(void) { @autoreleasepool {
             CHECK(ctxPauseItem != nil && [ctxPauseItem.title isEqualToString:@"Pause"],
                   "VM list context menu must show Pause when running, got %@", ctxPauseItem.title);
 
-            // Hold a guest key before pausing
-            NSMutableSet *pressed = [pview valueForKey:@"pressedKeys"];
-            [pressed addObject:@"a"];
+            // Exercise the same guard, pointer selection and dispatch as a live session.
             [pctl.commands removeAllObjects];
+            NSMutableSet *pressed = [pview valueForKey:@"pressedKeys"];
+            [pview sendKey:@"shift" down:YES];
+            [pview sendKey:@"a" down:YES];
+            pview.inputHandler(@[LeftButton(YES)]);
+            NSDictionary *motion = @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @2345}};
+            pview.inputHandler(@[motion]);
+            CHECK(pressed.count == 2 && input.hasPendingPointerMove &&
+                  [pctl.commands.lastObject[@"arguments"][@"events"] isEqual:@[LeftButton(YES)]],
+                  "Hold Shift+A and left button with outstanding motion");
+            NSUInteger beforePause = pctl.commands.count;
 
-            // 1) running -> stop -> paused
+            // 1) running -> stop pending -> paused
+            pctl.holdCommand = @"stop";
             [pauseSession togglePause:pauseToolbarItem];
+            [pctl trace:@"held-input"];
+            NSDictionary *batch = beforePause < pctl.commands.count ? pctl.commands[beforePause] : nil;
+            NSArray *releases = batch[@"arguments"][@"events"];
+            CHECK([batch[@"command"] isEqual:@"input-send-event"] && [releases.firstObject isEqual:motion] && [releases containsObject:KeyEvent(@"a", NO)] &&
+                  [releases containsObject:KeyEvent(@"shift", NO)] && [releases containsObject:LeftButton(NO)] &&
+                  !input.hasPendingPointerMove, "Motion, key, modifier and button releases must reach QMP before stop");
+            CHECK(pressed.count == 0, "Pause must release all pressed guest keys");
+            CHECK(!pauseSession.isPaused && !pauseToolbarItem.enabled && [pauseToolbarItem.label isEqual:@"Pause"],
+                  "Pending stop keeps the confirmed running state");
+            [pauseSession togglePause:pauseToolbarItem];
+            CHECK(pctl.commands.count == beforePause + 2 && [pctl.commands.lastObject[@"command"] isEqual:@"stop"],
+                  "Exactly one release batch and one stop");
+            CheckBlockedInput(pauseSession, pview, pctl);
+            [pctl replyWithError:nil];
+            CheckBlockedInput(pauseSession, pview, pctl);
             CHECK(pauseSession.isPaused, "Session must transition to isPaused=YES after stop");
             CHECK([VIMSession isPausedMachine:(VIMMachine *)vm], "isPausedMachine must be YES after stop");
             CHECK([[pauseSession valueForKey:@"lastRunState"] isEqualToString:@"paused"], "lastRunState must be paused");
             CHECK([[VIMSession statusForMachine:(VIMMachine *)vm] isEqualToString:@"Paused"], "statusForMachine must report Paused");
             CHECK([statusField.stringValue isEqualToString:@"Paused"], "Window status field must report Paused");
             CHECK([pwin.subtitle isEqualToString:@"Paused"], "Window subtitle/status bar must report Paused, got %@", pwin.subtitle);
-            CHECK(pressed.count == 0, "Pause must release all pressed guest keys");
-
-            NSInteger releaseIdx = NSNotFound, stopIdx = NSNotFound;
-            for (NSUInteger i = 0; i < pctl.commands.count; i++) {
-                NSDictionary *cmd = pctl.commands[i];
-                if ([cmd[@"command"] isEqual:@"input-send-event"] && releaseIdx == NSNotFound) releaseIdx = (NSInteger)i;
-                if ([cmd[@"command"] isEqual:@"stop"] && stopIdx == NSNotFound) stopIdx = (NSInteger)i;
-            }
-            CHECK(releaseIdx != NSNotFound && stopIdx != NSNotFound && releaseIdx < stopIdx,
-                  "Pause must release pressed keys via input-send-event BEFORE sending QMP stop (rel=%ld stop=%ld)",
-                  (long)releaseIdx, (long)stopIdx);
-
             CHECK([pauseToolbarItem.label isEqualToString:@"Resume"],
                   "Toolbar item label when paused must be Resume, got %@", pauseToolbarItem.label);
             CHECK([pauseToolbarItem.image.accessibilityDescription isEqualToString:@"Resume"],
@@ -719,7 +869,14 @@ int main(void) { @autoreleasepool {
             [pctl.commands removeAllObjects];
             [pview releaseInputCapture];
             CHECK(!pview.inputCaptured, "Setup check: inputCaptured cleared before resume");
+            pctl.holdCommand = @"cont";
             [pauseSession togglePause:pauseToolbarItem];
+            [pauseSession togglePause:pauseToolbarItem];
+            CHECK(pauseSession.isPaused && !pauseToolbarItem.enabled && pctl.commands.count == 1,
+                  "Pending resume keeps the confirmed paused state and rejects duplicate requests");
+            CheckBlockedInput(pauseSession, pview, pctl);
+            [pctl replyWithError:nil];
+            [pctl trace:@"resume"];
             CHECK(!pauseSession.isPaused, "Session must transition back to isPaused=NO after cont");
             CHECK([[pauseSession valueForKey:@"lastRunState"] isEqualToString:@"running"], "lastRunState must be running after resume");
             CHECK([statusField.stringValue isEqualToString:@"Running"], "Status field must return to Running");
@@ -733,6 +890,7 @@ int main(void) { @autoreleasepool {
             CHECK(sentCont && queriedStatus, "Resume must send QMP cont and refreshRunState (query-status)");
             CHECK(pview.inputCaptured && pwin.firstResponder == pview,
                   "Resume must restore window input capture and firstResponder");
+            CheckFreshKey(pview, pctl);
             CHECK([pauseToolbarItem.label isEqualToString:@"Pause"],
                   "Toolbar item must switch back to Pause after resume");
             CHECK([pauseSession validateMenuItem:menuPauseItem] &&
@@ -757,6 +915,105 @@ int main(void) { @autoreleasepool {
 
             [perfMon close];
             [pauseSession setValue:nil forKey:@"performanceMonitor"];
+            // A release alone never starts a device query. Suppress just the
+            // AppKit error sheets during the two injected transport failures.
+            NSError *failure = [NSError errorWithDomain:@"T15" code:1 userInfo:nil];
+            Method sheet = class_getInstanceMethod(NSAlert.class, @selector(beginSheetModalForWindow:completionHandler:));
+            __block NSUInteger errors = 0;
+            IMP captureError = imp_implementationWithBlock(^(NSAlert *alert, NSWindow *window, id completion) {
+                errors++;
+            });
+            IMP original = method_setImplementation(sheet, captureError);
+            [pauseSession setValue:@NO forKey:@"pointerDeviceSynced"];
+            [pctl.commands removeAllObjects];
+            pctl.holdCommand = @"stop";
+            [pauseSession togglePause:pauseToolbarItem];
+            CheckBlockedInput(pauseSession, pview, pctl);
+            [pctl replyWithError:failure];
+            [pctl trace:@"failed-stop"];
+            CHECK(!pauseSession.isPaused && pauseToolbarItem.enabled &&
+                  ([[pctl.commands valueForKey:@"command"] isEqual:@[@"input-send-event", @"stop"]]) &&
+                  [pctl.commands.firstObject[@"arguments"][@"events"] containsObject:LeftButton(NO)],
+                  "Failed stop restores running input and a release-only batch skips pointer selection");
+            CheckFreshKey(pview, pctl);
+            [pctl.commands removeAllObjects];
+            [pauseSession togglePause:pauseToolbarItem];
+            pctl.holdCommand = @"cont";
+            [pauseSession togglePause:pauseToolbarItem];
+            [pctl replyWithError:failure];
+            CHECK(pauseSession.isPaused && pauseToolbarItem.enabled && [pauseToolbarItem.label isEqual:@"Resume"],
+                  "Failed cont stays paused and enables retry");
+            CheckBlockedInput(pauseSession, pview, pctl);
+            method_setImplementation(sheet, original);
+            imp_removeBlock(captureError);
+            CHECK(errors == 2, "Both transition errors must be presented");
+            [pauseSession togglePause:pauseToolbarItem];
+            [pctl trace:@"stop-retry-failed-cont-cont-retry"];
+            CHECK(!pauseSession.isPaused && pview.inputCaptured && pwin.firstResponder == pview,
+                  "Successful retry restores focus and capture");
+            CheckFreshKey(pview, pctl);
+
+            for (NSString *delayed in @[@"query-mice", @"human-monitor-command"]) {
+                [pauseSession setValue:@NO forKey:@"pointerDeviceSynced"];
+                [pctl.commands removeAllObjects];
+                pctl.holdCommand = delayed;
+                pview.inputHandler(@[LeftButton(YES)]);
+                CHECK(pctl.heldReply != nil, "Must defer %@", delayed);
+                [pauseSession togglePause:pauseToolbarItem];
+                CHECK(pauseSession.isPaused && pctl.commands.count >= 2 && [pctl.commands.lastObject[@"command"] isEqual:@"stop"] &&
+                      [pctl.commands[pctl.commands.count - 2][@"arguments"][@"events"] containsObject:LeftButton(NO)],
+                      "Release precedes stop even with delayed %@", delayed);
+                // Return after stop in one case and after resume in the other.
+                if ([delayed isEqual:@"human-monitor-command"]) [pauseSession togglePause:pauseToolbarItem];
+                NSUInteger submitted = pctl.commands.count;
+                [pctl replyWithError:nil];
+                [pctl trace:delayed];
+                CHECK(pctl.commands.count == submitted && !input.inFlightCount,
+                      "Late %@ cannot select a device or replay a press", delayed);
+                if (pauseSession.isPaused) [pauseSession togglePause:pauseToolbarItem];
+            }
+            // A fast click must not invert down/up while query-mice is pending.
+            [pauseSession setValue:@NO forKey:@"pointerDeviceSynced"];
+            [pctl.commands removeAllObjects];
+            pctl.holdCommand = @"query-mice";
+            pview.inputHandler(@[LeftButton(YES)]);
+            pview.inputHandler(@[LeftButton(NO)]);
+            [pctl replyWithError:nil];
+            [pctl trace:@"fast-click"];
+            CHECK(pctl.commands.count == 4 &&
+                  [pctl.commands[2][@"arguments"][@"events"] isEqual:@[LeftButton(YES)]] &&
+                  [pctl.commands[3][@"arguments"][@"events"] isEqual:@[LeftButton(NO)]],
+                  "Both halves of a fast click arrive in order");
+
+            // A status poll sent before stop or cont can no longer change the
+            // confirmed state after that command has completed.
+            for (NSNumber *paused in @[@YES, @NO]) {
+                [pctl.commands removeAllObjects];
+                pctl.holdCommand = @"query-status";
+                [pauseSession refreshRunState];
+                [pauseSession togglePause:pauseToolbarItem];
+                [pctl replyWithError:nil];
+                [pctl trace:@"late-status"];
+                CHECK(pauseSession.isPaused == paused.boolValue, "Late status cannot undo a confirmed transition");
+                [pauseSession refreshRunState];
+            }
+
+            // Finish a query after cleanup with a fresh connection on the same session.
+            [pauseSession setValue:@NO forKey:@"pointerDeviceSynced"];
+            pctl.holdCommand = @"query-mice";
+            pview.inputHandler(@[LeftButton(YES)]);
+            ptask.running = NO;
+            [pauseSession setValue:nil forKey:@"machine"];
+            [pauseSession cleanUp];
+            [pauseSession setValue:vm forKey:@"machine"];
+            VIMTDDMockControl *nextControl = [VIMTDDMockControl new];
+            [pauseSession setValue:nextControl forKey:@"control"];
+            ptask.running = YES;
+            [pauseSession installInputHandler];
+            [pctl replyWithError:nil];
+            [nextControl trace:@"restart-before-fresh-input"];
+            CHECK(!nextControl.commands.count, "Previous pointer query cannot target a restarted guest");
+            CheckFreshKey(pview, nextControl);
             ptask.running = NO;
             [pauseSession setValue:nil forKey:@"task"];
             [pauseSession setValue:nil forKey:@"control"];
@@ -808,8 +1065,9 @@ int main(void) { @autoreleasepool {
         // Wire VIMSession + VIMTDDRefreshWindow + VIMTDDMockScreen + VIMMetalView + tools
         VIMTDDMockScreen *mockScreen = [VIMTDDMockScreen new];
         mockScreen.mockFPS = 144;
+        // A title bar asks AppKit for the display gamut, which a synthetic NSScreen cannot supply.
         VIMTDDRefreshWindow *rwin = [[VIMTDDRefreshWindow alloc] initWithContentRect:NSMakeRect(0, 0, 800, 600)
-                                                                           styleMask:NSWindowStyleMaskTitled
+                                                                           styleMask:NSWindowStyleMaskBorderless
                                                                              backing:NSBackingStoreBuffered defer:NO];
         rwin.mockScreen = mockScreen;
         rwin.mockKey = YES;
@@ -1327,6 +1585,7 @@ int main(void) { @autoreleasepool {
         fprintf(stderr, "TOTAL FAILURES: %d\n", gFailures);
         return 1;
     }
+    puts("PASS: Settings displays valid queued groups, flags invalid groups and retains machine identity");
     puts("PASS: Items 3, 5, A1 (Pause/Resume), A2 (Bidirectional Refresh Rate), A3 (Input Coalescing & Cursor Caching)");
     return 0;
 }}

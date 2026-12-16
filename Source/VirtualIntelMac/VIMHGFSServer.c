@@ -4485,12 +4485,10 @@ static void hgfs_invalidate_share_handles_locked(VIMHGFSServer *hgfs,
     }
 }
 
-bool vim_hgfs_add_share(VIMHGFSServer *hgfs,
-                        const char *name,
-                        const char *host_path,
-                        bool read_only,
-                        char *errbuf,
-                        size_t errsz)
+static bool hgfs_add_share(VIMHGFSServer *hgfs, const char *name,
+                           const char *host_path, bool read_only,
+                           bool replace_existing, bool enable_sharing,
+                           char *errbuf, size_t errsz)
 {
     char resolved[PATH_MAX];
     struct stat st;
@@ -4522,10 +4520,15 @@ bool vim_hgfs_add_share(VIMHGFSServer *hgfs,
 
     pthread_mutex_lock(&hgfs->lock);
 
-    /* Replace existing share with same name (case-insensitive). */
+    /* Only deliberate configuration loads may replace an existing name. */
     for (size_t i = 0; i < hgfs->share_count; i++) {
         HgfsShare *existing = &hgfs->shares[i];
         if (hgfs_ascii_strcasecmp(existing->name, name) == 0) {
+            if (!replace_existing) {
+                pthread_mutex_unlock(&hgfs->lock);
+                hgfs_set_err(errbuf, errsz, "HGFS share name is already in use");
+                return false;
+            }
             bool path_changed = strcmp(existing->real_root, resolved) != 0;
             bool became_ro = (!existing->read_only && read_only);
             char *new_name = hgfs_strdup(name);
@@ -4577,8 +4580,25 @@ bool vim_hgfs_add_share(VIMHGFSServer *hgfs,
         return false;
     }
     hgfs->share_count++;
+    if (enable_sharing) {
+        hgfs->enabled = true;
+    }
     pthread_mutex_unlock(&hgfs->lock);
     return true;
+}
+
+bool vim_hgfs_add_share(VIMHGFSServer *hgfs, const char *name,
+                        const char *host_path, bool read_only,
+                        char *errbuf, size_t errsz)
+{
+    return hgfs_add_share(hgfs, name, host_path, read_only, true, false, errbuf, errsz);
+}
+
+bool vim_hgfs_register_share(VIMHGFSServer *hgfs, const char *name,
+                             const char *host_path, bool read_only,
+                             bool enable_sharing, char *errbuf, size_t errsz)
+{
+    return hgfs_add_share(hgfs, name, host_path, read_only, false, enable_sharing, errbuf, errsz);
 }
 
 bool vim_hgfs_remove_share(VIMHGFSServer *hgfs, const char *name)

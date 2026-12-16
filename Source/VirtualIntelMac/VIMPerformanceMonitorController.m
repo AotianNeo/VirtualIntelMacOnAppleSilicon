@@ -1,6 +1,8 @@
 #import "VIMPerformanceMonitorController.h"
 #import "VIMGuestDiskScanner.h"
 #import "VIMMachine.h"
+#import "VIMMachineCollections.h"
+#import "VIMSession.h"
 #import "VIMLocalization.h"
 #import "VIMCPUBackend.h"
 #import "VIMGuestFamilies.h"
@@ -1102,7 +1104,8 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 @property(nonatomic) BOOL lastHVDBTTakenOverForTable;
 
 @property(nonatomic, strong) NSView *priorityListContainer;
-@property(nonatomic, strong) NSMutableArray<NSMutableDictionary<NSString *, id> *> *priorityEntries;
+@property(nonatomic, copy) NSArray<NSDictionary *> *prioritySnapshot;
+@property(nonatomic, strong) NSMutableArray<NSDictionary<NSString *, id> *> *priorityEntries;
 @property(nonatomic, strong) NSTextField *addExeField;
 @property(nonatomic, strong) NSButton *addExeButton;
 @property(nonatomic, strong) NSButton *browseExeButton;
@@ -1496,7 +1499,9 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 
 - (void)loadPriorityEntriesFromMachine {
     [self.priorityEntries removeAllObjects];
-    NSArray *saved = [self.class resolvedPriorityExecutablesForConfiguration:self.machine.configuration];
+    // Compare edits with the stored row, not the display-normalized legacy level.
+    NSArray *saved = self.machine.editableConfiguration[@"PriorityExecutables"] ?: [self.class defaultPriorityExecutables];
+    self.prioritySnapshot = saved;
     if ([saved isKindOfClass:NSArray.class]) {
         for (id item in saved) {
             if (![item isKindOfClass:NSDictionary.class]) continue;
@@ -1504,7 +1509,9 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
             if (!name.length) continue;
             BOOL enabled = item[@"Enabled"] ? [item[@"Enabled"] boolValue] : YES;
             NSString *level = ([item[@"Level"] isKindOfClass:NSString.class] && [item[@"Level"] isEqualToString:@"high"]) ? @"high" : @"max";
-            [self.priorityEntries addObject:[@{@"Name": name, @"Enabled": @(enabled), @"Level": level} mutableCopy]];
+            // Keep the original row for stale-selection checks. Display defaults
+            // and sanitized names must not rewrite other fields on disk.
+            [self.priorityEntries addObject:@{@"Name": name, @"Enabled": @(enabled), @"Level": level, @"SavedEntry": item}];
         }
     }
 }
@@ -2951,10 +2958,10 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 
 #pragma mark - Live Guest Processes & Priority Executables Management
 
-- (nullable NSMutableDictionary<NSString *, id> *)priorityEntryMatchingName:(NSString *)name {
+- (nullable NSDictionary<NSString *, id> *)priorityEntryMatchingName:(NSString *)name {
     NSString *low = name.lowercaseString;
     if (!low.length) return nil;
-    for (NSMutableDictionary *d in self.priorityEntries) {
+    for (NSDictionary *d in self.priorityEntries) {
         if ([[d[@"Name"] lowercaseString] isEqualToString:low]) {
             return d;
         }
@@ -3041,12 +3048,10 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     if (row < 0 || (NSUInteger)row >= self.filteredGuestProcesses.count) return;
     NSString *name = self.filteredGuestProcesses[(NSUInteger)row][@"name"];
     if (!name.length) return;
-    NSMutableDictionary *existing = [self priorityEntryMatchingName:name];
+    NSDictionary *existing = [self priorityEntryMatchingName:name];
     if (existing) {
         BOOL cur = [existing[@"Enabled"] boolValue];
-        existing[@"Enabled"] = @(!cur);
-        if (!cur) existing[@"Level"] = @"max";
-        [self persistPriorityEntries];
+        [self editPriorityEntry:existing patch:cur ? @{@"Enabled": @NO} : @{@"Enabled": @YES, @"Level": @"max"}];
     } else {
         [self addExecutableName:name];
     }
@@ -3058,21 +3063,19 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     }
 }
 
-- (void)persistPriorityEntries {
-    NSMutableArray *serialized = [NSMutableArray arrayWithCapacity:self.priorityEntries.count];
-    for (NSDictionary *d in self.priorityEntries) {
-        [serialized addObject:@{
-            @"Name": d[@"Name"] ?: @"",
-            @"Enabled": d[@"Enabled"] ?: @YES,
-            @"Level": d[@"Level"] ?: @"max",
-        }];
-    }
+- (void)persistPriorityEdit:(VIMCollectionEdit)edit {
     NSError *err = nil;
-    if (![self.machine saveSettings:@{@"PriorityExecutables": serialized} error:&err] && err) {
+    BOOL saved = [self.machine saveCollectionEdit:edit error:&err];
+    [self loadPriorityEntriesFromMachine];
+    if (!saved && err) {
         VIMPresentError(err, self.window);
     }
     [self refreshPriorityTableUI];
     [self refreshLiveProcessesUI];
+}
+
+- (void)editPriorityEntry:(nullable NSDictionary *)entry patch:(nullable NSDictionary *)patch {
+    [self persistPriorityEdit:VIMPriorityEdit([self.class defaultPriorityExecutables], entry[@"SavedEntry"], patch)];
 }
 
 - (void)refreshPriorityTableUI {
@@ -3092,15 +3095,9 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     if (self.machine.windowsGuest && [clean rangeOfString:@"."].location == NSNotFound) {
         clean = [clean stringByAppendingString:@".exe"];
     }
-    for (NSMutableDictionary *existing in self.priorityEntries) {
-        if ([[existing[@"Name"] lowercaseString] isEqualToString:clean.lowercaseString]) {
-            existing[@"Enabled"] = @YES;
-            [self persistPriorityEntries];
-            return;
-        }
-    }
-    [self.priorityEntries addObject:[@{@"Name": clean, @"Enabled": @YES, @"Level": @"max"} mutableCopy]];
-    [self persistPriorityEntries];
+    NSDictionary *existing = [self priorityEntryMatchingName:clean];
+    [self editPriorityEntry:existing patch:existing ? @{@"Enabled": @YES} :
+        @{@"Name": clean, @"Enabled": @YES, @"Level": @"max"}];
 }
 
 - (void)addExecutableFromField:(id)sender {
@@ -3179,32 +3176,27 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 - (void)togglePriorityRowEnabled:(NSButton *)sender {
     NSInteger row = [self.exeTableView rowForView:sender];
     if (row < 0 || (NSUInteger)row >= self.priorityEntries.count) return;
-    self.priorityEntries[(NSUInteger)row][@"Enabled"] = @(sender.state == NSControlStateValueOn);
-    [self persistPriorityEntries];
+    [self editPriorityEntry:self.priorityEntries[(NSUInteger)row] patch:@{@"Enabled": @(sender.state == NSControlStateValueOn)}];
 }
 
 - (void)changePriorityRowLevel:(NSPopUpButton *)sender {
     NSInteger row = [self.exeTableView rowForView:sender];
     if (row < 0 || (NSUInteger)row >= self.priorityEntries.count) return;
-    NSString *level = (sender.indexOfSelectedItem == 1) ? @"high" : @"max";
-    self.priorityEntries[(NSUInteger)row][@"Level"] = level;
-    [self persistPriorityEntries];
+    NSInteger sel = sender.indexOfSelectedItem;
+    if (sel < 0 || sel > 1) return;
+    NSString *level = sel == 1 ? @"high" : @"max";
+    [self editPriorityEntry:self.priorityEntries[(NSUInteger)row] patch:@{@"Level": level}];
 }
 
 - (void)removePriorityRow:(NSButton *)sender {
     NSInteger row = [self.exeTableView rowForView:sender];
     if (row < 0 || (NSUInteger)row >= self.priorityEntries.count) return;
-    [self.priorityEntries removeObjectAtIndex:(NSUInteger)row];
-    [self persistPriorityEntries];
+    [self editPriorityEntry:self.priorityEntries[(NSUInteger)row] patch:nil];
 }
 
 - (void)restoreDefaultPriorityExecutables:(id)sender {
     (void)sender;
-    [self.priorityEntries removeAllObjects];
-    for (NSDictionary *item in [self.class defaultPriorityExecutables]) {
-        [self.priorityEntries addObject:[item mutableCopy]];
-    }
-    [self persistPriorityEntries];
+    [self persistPriorityEdit:VIMRestorePriorityDefaults([self.class defaultPriorityExecutables], self.prioritySnapshot)];
 }
 
 #pragma mark - NSTableViewDataSource / Delegate

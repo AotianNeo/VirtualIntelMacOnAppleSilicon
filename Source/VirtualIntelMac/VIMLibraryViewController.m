@@ -163,6 +163,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 @property NSButton *pendingSetup;
 @property NSSearchField *search;
 @property NSUInteger scanGeneration;
+@property NSMutableDictionary<NSString *,VIMMachine *> *hardwareEditsDuringScan;
 @property BOOL compact;
 @property NSScrollView *scroll;
 @property NSLayoutConstraint *footerHeight;
@@ -229,7 +230,34 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     self.machines=@[];self.visibleMachines=@[];
     for(NSString *name in @[@"VIMLibraryChanged",@"VIMMachineRelocated",NSApplicationDidBecomeActiveNotification])
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refresh:) name:name object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
     [self reloadLibrary];
+}
+- (void)machineSettingsChanged:(NSNotification *)note {
+    // The library displays published hardware. Queued edits wait for the
+    // normal stop notification. No directory scan is needed for a row edit.
+    NSSet *keys=note.userInfo[@"PublishedKeys"];
+    if(![keys containsObject:@"CPUCount"]&&![keys containsObject:@"MemoryMiB"])return;
+    VIMMachine *writer=note.object;
+    self.hardwareEditsDuringScan[note.userInfo[@"Identifier"]]=writer;
+    for(VIMMachine *machine in self.machines) {
+        if([machine isKindOfClass:VIMUnavailableMac.class]||
+           ![machine.configuration[@"Identifier"] isEqual:note.userInfo[@"Identifier"]])continue;
+        NSUInteger row=[self.visibleMachines indexOfObjectIdenticalTo:machine];
+        if(machine!=writer) {
+            NSMutableArray *updated=[self.machines mutableCopy];
+            updated[[updated indexOfObjectIdenticalTo:machine]]=writer;
+            self.machines=updated;
+            if(row!=NSNotFound) {
+                updated=[self.visibleMachines mutableCopy];
+                updated[row]=writer;
+                self.visibleMachines=updated;
+            }
+        }
+        if(row!=NSNotFound)[self.table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:row]
+            columnIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,self.table.numberOfColumns)]];
+        break;
+    }
 }
 - (void)viewDidAppear {
     [super viewDidAppear];
@@ -396,6 +424,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 - (void)reloadLibrary {
     if(!self.isViewLoaded)return;
     NSUInteger generation=++self.scanGeneration;NSURL *library=VIMLibraryLocation.machinesURL;
+    self.hardwareEditsDuringScan=[NSMutableDictionary dictionary];
     NSString *catalogKey=self.catalogKey;
     NSDictionary *known=[NSUserDefaults.standardUserDefaults dictionaryForKey:catalogKey]?:@{};
     NSArray *registered=[NSUserDefaults.standardUserDefaults arrayForKey:@"VIMRegisteredPackages"]?:@[];
@@ -445,6 +474,15 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         }];
         dispatch_async(dispatch_get_main_queue(),^{
             if(generation!=self.scanGeneration)return;
+            // A scan can read a row just before a stopped edit is published.
+            // Retain the new model without losing unrelated scan results.
+            if(self.hardwareEditsDuringScan.count)for(NSUInteger i=0;i<machines.count;i++) {
+                VIMMachine *row=machines[i];
+                if([row isKindOfClass:VIMUnavailableMac.class])continue;
+                VIMMachine *writer=self.hardwareEditsDuringScan[row.configuration[@"Identifier"]];
+                if([writer.URL isEqual:row.URL])machines[i]=writer;
+            }
+            self.hardwareEditsDuringScan=nil;
             // Retain known rows while the external library is disconnected.
             self.libraryLoaded=YES;self.machines=machines;[NSUserDefaults.standardUserDefaults setObject:updated forKey:catalogKey];[self applyFilter];
             self.notice.stringValue=error?VIMLocalized(@"library.library-unavailable-connect-its-drive-or-choose-a-library-in", @"Library unavailable. Connect its drive, or choose a library in Settings."):

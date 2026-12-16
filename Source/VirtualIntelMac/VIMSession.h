@@ -1,8 +1,12 @@
 #import <Cocoa/Cocoa.h>
-@class VIMMachine;
+#import "VIMMachine.h"
 @class VIMPerformanceMonitorController;
 @class VIMVMwareToolsController;
 NS_ASSUME_NONNULL_BEGIN
+
+/// Refresh the affected controls from storage after a failed action. This is
+/// separate from the notification that announces an accepted preference.
+FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 
 /// Lossless, low-latency pointer-move coalescer and discrete-event serializer
 /// for QEMU `input-send-event`. Coalesces consecutive pure `abs` moves to the
@@ -21,6 +25,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface VIMSession : NSWindowController <NSMenuItemValidation>
+@property(nonatomic, readonly) NSString *machineIdentifier;
 @property(nonatomic, readonly) BOOL retinaEnabled;
 @property(nonatomic, readonly) NSString *displayMode;
 @property(nonatomic, readonly) BOOL supportsRetinaDisplay;
@@ -36,9 +41,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, getter=isPaused) BOOL paused;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
-+ (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine;
-+ (void)vmwareToolsPreferencesChangedForMachine:(VIMMachine *)machine;
+/// Persist one preference or folder edit, then apply only its live effect.
++ (BOOL)saveSharingEdit:(VIMSettingsEdit)edit forMachine:(VIMMachine *)machine error:(NSError **)error;
++ (NSControlStateValue)readOnlyStateForFolder:(NSDictionary *)folder liveFolders:(nullable NSArray *)folders;
 + (nullable VIMVMwareToolsController *)runningVMwareToolsForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
 /// Opens/focuses the window without starting an emulator or acquiring the disk.
@@ -85,7 +91,6 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)changeNetworkMode:(NSString *)mode connected:(BOOL)connected machine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^)(NSError *_Nullable))completion;
 + (void)setNetworkConnected:(BOOL)connected machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (void)enableGuestRemoteLogin:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
-+ (void)clipboardPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)openGuestPreferences:(NSString *)pane machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (void)openHostConnection:(NSURL *)URL inMachine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (NSString *)statusForMachine:(VIMMachine *)machine;

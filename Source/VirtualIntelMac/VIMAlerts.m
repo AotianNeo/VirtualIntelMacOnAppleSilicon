@@ -1,4 +1,6 @@
 #import "VIMAlerts.h"
+#import "VIMLocalization.h"
+#import "VIMMachine.h"
 #import <objc/runtime.h>
 
 static char installerIconKey;
@@ -26,5 +28,22 @@ void VIMPresentAlert(NSAlert *alert,NSWindow *window,void (^completion)(NSModalR
     }
 }
 void VIMPresentError(NSError *error,NSWindow *window) {
-    if(error)VIMPresentAlert([NSAlert alertWithError:error],window,nil);
+    if(!error)return;
+    VIMMachine *machine=error.userInfo[@"RetryMachine"];
+    NSError *(^retryLiveEdit)(void)=error.userInfo[@"RetryLiveEdit"];
+    if(!machine&&!retryLiveEdit){VIMPresentAlert([NSAlert alertWithError:error],window,nil);return;}
+
+    // Retry the outstanding work only. Replaying the original action could
+    // invert a preference again, add a second share or repeat a rename.
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=error.localizedDescription;
+    [alert addButtonWithTitle:VIMLocalized(@"library.try-again", @"Try Again")];
+    [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+    VIMPresentAlert(alert,window,^(NSModalResponse response){
+        if(response!=NSAlertFirstButtonReturn)return;
+        NSError *failure=nil;
+        if(retryLiveEdit)failure=retryLiveEdit();
+        else [machine retrySettingsError:error error:&failure];
+        if(failure)VIMPresentError(failure,window);
+    });
 }

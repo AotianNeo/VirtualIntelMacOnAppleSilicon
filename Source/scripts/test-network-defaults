@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+source_dir="$(cd "$(dirname "$0")/.." && pwd)"
+probe="$source_dir/Build/Probes/test-network-defaults"
+mkdir -p "$source_dir/Build/Probes"
+xcrun clang -fobjc-arc -fmodules -mmacosx-version-min=11.0 -arch arm64 -arch x86_64 \
+  -I "$source_dir/VirtualIntelMac" "$source_dir/tools/test-network-defaults.m" \
+  "$source_dir/VirtualIntelMac/VIMNetworkDefaults.m" \
+  -framework Foundation -framework SystemConfiguration -framework vmnet -o "$probe"
+exec "$probe"

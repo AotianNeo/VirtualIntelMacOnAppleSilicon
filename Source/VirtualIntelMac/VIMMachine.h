@@ -3,6 +3,38 @@ NS_ASSUME_NONNULL_BEGIN
 /// Runs on the creation worker. Only the extract phase reports a known byte total.
 typedef void (^VIMWindowsDeploymentProgress)(NSString *phase, uint64_t completed, uint64_t total);
 
+/// Delivered on the main thread after a durable edit and outside both locks.
+/// The object is the writer. Match Identifier across models, then use Keys
+/// (NSSet) and Changes (NSDictionary) to refresh only the affected controls.
+/// PublishedKeys includes older queued edits published in the same batch.
+FOUNDATION_EXPORT NSNotificationName const VIMMachineSettingsChanged;
+
+/// Build a single edit under Configuration.lock. Only the base is trusted.
+/// Read the relevant pending keys first, preserving the original guest identity.
+/// Return an empty dictionary for a no-op. Never call UI or guest code here.
+typedef NSDictionary * _Nullable (^VIMSettingsEdit)(NSDictionary *base, NSDictionary *pending, NSError **error);
+
+typedef NS_ENUM(NSUInteger, VIMSettingsState) {
+    VIMSettingsRejected,
+    VIMSettingsQueued,
+    VIMSettingsPublished,
+    VIMSettingsUnchanged,
+    VIMSettingsSuperseded,
+};
+
+/// A publication error can follow durable staging. Check state before retrying.
+@interface VIMSettingsResult : NSObject
+@property(nonatomic, readonly, copy) NSDictionary *changes;
+/// NSNull denotes an absent key, distinct from a stored false or empty value.
+@property(nonatomic, readonly, copy) NSDictionary *previousValues;
+/// Only populated for single-folder actions. An add has no previous folder,
+/// and a removal has no replacement.
+@property(nonatomic, readonly, nullable, copy) NSDictionary *previousFolder;
+@property(nonatomic, readonly, nullable, copy) NSDictionary *replacementFolder;
+@property(nonatomic, readonly) VIMSettingsState state;
+@property(nonatomic, readonly, nullable) NSError *error;
+@end
+
 @interface VIMMachine : NSObject
 @property(nonatomic, readonly) NSURL *URL;
 @property(nonatomic, readonly) NSDictionary *configuration;
@@ -16,6 +48,8 @@ typedef void (^VIMWindowsDeploymentProgress)(NSString *phase, uint64_t completed
 /// Explicit CLI-only legacy research session; never enables graphics setup.
 @property(nonatomic, readonly) BOOL openGLResearchGuest;
 @property(nonatomic, readonly) NSDictionary *editableConfiguration;
+/// Includes independent valid groups even if another queued group has an error.
+- (NSDictionary *)editableConfigurationWithError:(NSError **)error;
 /// Configured capacity, not sparse-file allocation. Zero means unavailable.
 /// Imported QCOW2 capacity is read once per loaded model, without qemu-img.
 @property(nonatomic, readonly) uint64_t diskCapacityBytes;
@@ -23,6 +57,13 @@ typedef void (^VIMWindowsDeploymentProgress)(NSString *phase, uint64_t completed
 /// Applies queued changes / migrates legacy package names only while stopped.
 /// A running VM is a successful deferred operation, never moved in use.
 - (BOOL)applyPendingChanges:(NSError **)error;
+/// Retry publication of the current queue, or just retire the exact queue
+/// whose publication succeeded. Never resubmit the original UI action.
+- (BOOL)retrySettingsError:(NSError *)failure error:(NSError **)error;
+/// Publish the queue and migrate legacy forwarding defaults before a full load.
+- (BOOL)prepareConfigurationForLaunch:(NSError **)error;
+/// Called after acquiring Session.lock, before starting the guest.
+- (BOOL)verifyLaunchConfiguration:(NSError **)error;
 /// Media ownership and display selection are independent: a completed native
 /// installation boots PVG for verification while its ISO is still retained.
 @property(nonatomic, readonly) BOOL requiresInstallerDisplay;
@@ -91,6 +132,14 @@ typedef void (^VIMWindowsDeploymentProgress)(NSString *phase, uint64_t completed
 + (nullable instancetype)publishHostInstallJob:(NSURL *)job library:(NSURL *)library guest:(NSString *)guest
     name:(NSString *)name cores:(NSUInteger)cores memoryMiB:(NSUInteger)memory error:(NSError **)error;
 - (BOOL)rename:(NSString *)name error:(NSError **)error;
+- (VIMSettingsResult *)saveSettingsWithResult:(NSDictionary *)settings;
+- (VIMSettingsResult *)saveEditWithResult:(VIMSettingsEdit)edit;
+/// Session edits defer the success notification until the targeted host
+/// operation has finished. The result also guards retries and compensation.
+- (VIMSettingsResult *)saveSharingEditWithResult:(VIMSettingsEdit)edit;
+- (void)notifySettingsResult:(VIMSettingsResult *)result;
+- (BOOL)sharedFolderEditIsCurrent:(VIMSettingsResult *)result error:(NSError **)error;
+- (BOOL)restoreSharedFolderEdit:(VIMSettingsResult *)result error:(NSError **)error;
 - (BOOL)saveSettings:(NSDictionary *)settings error:(NSError **)error;
 /// Pre-first-boot, non-secret policy only; credentials stay private on the host.
 - (BOOL)saveAutomaticSetup:(NSDictionary *)profile error:(NSError **)error;

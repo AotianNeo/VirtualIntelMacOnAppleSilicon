@@ -1,7 +1,8 @@
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 #import "../VirtualIntelMac/VIMHGFSServer.h"
 #import "../VirtualIntelMac/VIMVMwareToolsController.h"
-#import "../Shared/vim-vmport-wire.h"
+#import "vmtools-test-peer.h"
 #import "../Shared/vim-vmport-clip-v1.h"
 
 #include <assert.h>
@@ -13,230 +14,6 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-#define CHECK(cond) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-        exit(1); \
-    } \
-} while (0)
-
-static inline uint32_t rd32(const void *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static inline uint64_t rd64(const void *p)
-{
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static inline void wr32(void *p, uint32_t v)
-{
-    memcpy(p, &v, sizeof(v));
-}
-
-static inline void wr64(void *p, uint64_t v)
-{
-    memcpy(p, &v, sizeof(v));
-}
-
-static void pumpMainLoopUntilAt(BOOL (^pred)(void), NSTimeInterval timeoutSec,
-                                const char *file, int line)
-{
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
-    BOOL ok = pred();
-    while (!ok && [deadline timeIntervalSinceNow] > 0) {
-        [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode
-                            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
-        ok = pred();
-    }
-    if (!ok) {
-        fprintf(stderr, "FAIL timeout at %s:%d\n", file, line);
-        exit(1);
-    }
-}
-#define pumpMainLoopUntil(pred, t) pumpMainLoopUntilAt((pred), (t), __FILE__, __LINE__)
-
-static BOOL writeFull(int fd, const void *buf, size_t len)
-{
-    const uint8_t *p = buf;
-    while (len > 0) {
-        ssize_t n = write(fd, p, len);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            return NO;
-        }
-        p += (size_t)n;
-        len -= (size_t)n;
-    }
-    return YES;
-}
-
-static BOOL readFull(int fd, void *buf, size_t len)
-{
-    uint8_t *p = buf;
-    while (len > 0) {
-        ssize_t n = read(fd, p, len);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            return NO;
-        }
-        p += (size_t)n;
-        len -= (size_t)n;
-    }
-    return YES;
-}
-
-static int connectUnixSocket(NSString *path)
-{
-    struct sockaddr_un addr = { .sun_family = AF_UNIX };
-    strlcpy(addr.sun_path, path.fileSystemRepresentation, sizeof(addr.sun_path));
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    CHECK(fd >= 0);
-    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    CHECK(connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
-    return fd;
-}
-
-static uint32_t g_seq = 1;
-static uint32_t g_last_host_hz = 0;
-static uint32_t g_last_nudge_w = 0;
-static uint32_t g_last_nudge_h = 0;
-static int g_state_sync_count = 0;
-static NSData *g_last_v1_h2g = nil;
-static int g_v1_h2g_count = 0;
-
-static void sendFrame(int fd, uint32_t op, uint32_t seq, const void *payload, uint32_t len)
-{
-    VimVmportMsgHeader hdr = {
-        .magic = VIM_VMPORT_MAGIC,
-        .op = op,
-        .seq = seq,
-        .payload_len = len,
-    };
-    CHECK(writeFull(fd, &hdr, sizeof(hdr)));
-    if (len > 0 && payload != NULL) {
-        CHECK(writeFull(fd, payload, len));
-    }
-}
-
-static NSData *recvReplyFrame(int fd, uint32_t expectedOp, uint32_t expectedSeq)
-{
-    for (;;) {
-        VimVmportMsgHeader hdr = { 0 };
-        CHECK(readFull(fd, &hdr, sizeof(hdr)));
-        CHECK(hdr.magic == VIM_VMPORT_MAGIC);
-        CHECK(hdr.payload_len <= VIM_VMPORT_MAX_PAYLOAD);
-
-        NSMutableData *payload = [NSMutableData dataWithLength:hdr.payload_len];
-        if (hdr.payload_len > 0) {
-            CHECK(readFull(fd, payload.mutableBytes, hdr.payload_len));
-        }
-
-        if (hdr.op == VIM_VMPORT_STATE_SYNC) {
-            CHECK(hdr.payload_len == sizeof(VimVmportHostState));
-            VimVmportHostState st;
-            memcpy(&st, payload.bytes, sizeof(st));
-            g_last_host_hz = st.host_refresh_hz;
-            g_last_nudge_w = st.hz_nudge_w;
-            g_last_nudge_h = st.hz_nudge_h;
-            g_state_sync_count++;
-            if (expectedOp == VIM_VMPORT_STATE_SYNC) {
-                return payload;
-            }
-            continue;
-        }
-        if (hdr.op == VIM_VMPORT_CLIP_V1_H2G) {
-            g_last_v1_h2g = payload;
-            g_v1_h2g_count++;
-            if (expectedOp == VIM_VMPORT_CLIP_V1_H2G) {
-                return payload;
-            }
-            continue;
-        }
-
-        CHECK(hdr.op == expectedOp);
-        CHECK(hdr.seq == expectedSeq);
-        return payload;
-    }
-}
-
-static NSData *rpcCallBytes(int fd, const void *req, uint32_t len)
-{
-    uint32_t seq = g_seq++;
-    sendFrame(fd, VIM_VMPORT_RPCI_REQ, seq, req, len);
-    return recvReplyFrame(fd, VIM_VMPORT_RPCI_REP, seq);
-}
-
-static NSString *rpcCallStr(int fd, NSString *cmd)
-{
-    NSData *d = [cmd dataUsingEncoding:NSUTF8StringEncoding];
-    NSData *rep = rpcCallBytes(fd, d.bytes, (uint32_t)d.length);
-    return [[NSString alloc] initWithData:rep encoding:NSUTF8StringEncoding];
-}
-
-static NSData *tcloPoll(int fd, uint32_t channelID, uint32_t flags, NSData *prevReply)
-{
-    uint32_t seq = g_seq++;
-    NSMutableData *buf = [NSMutableData dataWithLength:sizeof(VimVmportTcloPollHeader)];
-    VimVmportTcloPollHeader ph = {
-        .channel_id = channelID,
-        .flags = flags,
-    };
-    memcpy(buf.mutableBytes, &ph, sizeof(ph));
-    if (prevReply.length > 0) {
-        [buf appendData:prevReply];
-    }
-    sendFrame(fd, VIM_VMPORT_TCLO_POLL, seq, buf.bytes, (uint32_t)buf.length);
-    return recvReplyFrame(fd, VIM_VMPORT_TCLO_CMD, seq);
-}
-
-static NSString *tcloPollStr(int fd, uint32_t channelID, uint32_t flags, NSString *prevReply)
-{
-    NSData *d = prevReply.length ? [prevReply dataUsingEncoding:NSUTF8StringEncoding] : nil;
-    NSData *rep = tcloPoll(fd, channelID, flags, d);
-    if (!rep.length) {
-        return @"";
-    }
-    return [[NSString alloc] initWithData:rep encoding:NSUTF8StringEncoding];
-}
-
-/* HGFS wire helpers matching VIMHGFSServer.c */
-enum {
-    T_HGFS_OPEN_V3 = 24,
-    T_HGFS_READ_V3 = 25,
-    T_HGFS_WRITE_V3 = 26,
-    T_HGFS_CLOSE_V3 = 27,
-    T_HGFS_SEARCH_OPEN_V3 = 28,
-    T_HGFS_SEARCH_READ_V3 = 29,
-    T_HGFS_SEARCH_CLOSE_V3 = 30,
-    T_HGFS_GETATTR_V3 = 31,
-    T_HGFS_SETATTR_V3 = 32,
-    T_HGFS_CREATE_DIR_V3 = 33,
-    T_HGFS_DELETE_FILE_V3 = 34,
-    T_HGFS_DELETE_DIR_V3 = 35,
-    T_HGFS_RENAME_V3 = 36,
-    T_HGFS_QUERY_VOLUME_V3 = 37,
-    T_HGFS_SERVER_LOCK_CHANGE_V3 = 39,
-    T_HGFS_CREATE_SESSION_V4 = 41,
-    T_HGFS_DESTROY_SESSION_V4 = 42,
-    T_HGFS_OPEN_V1 = 0,
-    T_HGFS_READ_V1 = 1,
-    T_HGFS_WRITE_V1 = 2,
-    T_HGFS_CLOSE_V1 = 3,
-    T_HGFS_DELETE_FILE_V1 = 10,
-};
 
 static NSData *hgfsV4Call(int fd, uint64_t sessionID, uint32_t op, NSData *payload,
                           uint32_t *outStatus, uint64_t *outSessID)
@@ -276,27 +53,6 @@ static NSData *hgfsV4Call(int fd, uint64_t sessionID, uint32_t op, NSData *paylo
     return [NSData dataWithBytes:rh + 52 length:rep.length - (2 + 52)];
 }
 
-static NSData *hgfsV1Call(int fd, uint32_t op, NSData *body, uint32_t *outStatus)
-{
-    NSMutableData *rpc = [NSMutableData dataWithLength:2 + 8 + body.length];
-    uint8_t *p = rpc.mutableBytes;
-    p[0] = 'f';
-    p[1] = ' ';
-    wr32(p + 2, 77);
-    wr32(p + 6, op);
-    if (body.length > 0) {
-        memcpy(p + 10, body.bytes, body.length);
-    }
-    NSData *rep = rpcCallBytes(fd, rpc.bytes, (uint32_t)rpc.length);
-    const uint8_t *rb = rep.bytes;
-    CHECK(rep.length >= 2 + 8);
-    CHECK(rb[0] == '1' && rb[1] == ' ');
-    if (outStatus) {
-        *outStatus = rd32(rb + 6);
-    }
-    return [NSData dataWithBytes:rb + 10 length:rep.length - 10];
-}
-
 static void appendNameV3(NSMutableData *buf, const char *cpName, size_t cpLen,
                          uint32_t flags, uint32_t fid)
 {
@@ -313,16 +69,336 @@ static void appendNameV3(NSMutableData *buf, const char *cpName, size_t cpLen,
     [buf appendBytes:&nul length:1];
 }
 
-static void appendNameV1(NSMutableData *buf, const char *cpName, size_t cpLen)
+// Synchronize one-way SVGA events with a subsequent request on the same socket.
+static void sendDisplayEvent(int fd, uint32_t kind, uint32_t width, uint32_t height)
 {
-    uint8_t hdr[4];
-    wr32(hdr, (uint32_t)cpLen);
-    [buf appendBytes:hdr length:4];
-    if (cpLen > 0) {
-        [buf appendBytes:cpName length:cpLen];
+    VimVmportSvgaEvent event = { .kind = kind, .width = width, .height = height };
+    sendFrame(fd, VIM_VMPORT_SVGA_EVENT, 0, &event, sizeof(event));
+    CHECK([rpcCallStr(fd, @"tools.capability.resolution_set 1") isEqualToString:@"1 "]);
+}
+
+static void reportMode(VIMVMwareToolsController *ctrl, int fd, uint32_t w, uint32_t h)
+{
+    sendDisplayEvent(fd, VIM_VMPORT_SVGA_EVENT_MODE_CHANGED, w, h);
+    CHECK(CGSizeEqualToSize(ctrl.guestScreenSize, CGSizeMake(w, h)));
+}
+
+static NSString *pollDisplay(int fd, uint32_t channel, NSString *reply)
+{
+    NSString *cmd = tcloPollStr(fd, channel, 0, reply);
+    printf("T14 ch%u reply=%s cmd=%s Hz=%u nudge=%ux%u\n", channel,
+           reply.UTF8String ?: "-", cmd.length ? cmd.UTF8String : "-",
+           g_last_host_hz, g_last_nudge_w, g_last_nudge_h);
+    return cmd;
+}
+
+static NSString *identifyDisplayChannel(int fd, uint32_t channel)
+{
+    CHECK([tcloPollStr(fd, channel, 0, @"OK ATR toolbox") isEqualToString:@"Capabilities_Register"]);
+    for (int i = 0; i < 5; i++) {
+        CHECK([tcloPollStr(fd, channel, 0, @"OK ") hasPrefix:@"Set_Option "]);
     }
-    uint8_t nul = 0;
-    [buf appendBytes:&nul length:1];
+    return pollDisplay(fd, channel, @"OK ");
+}
+
+static void openDisplayChannel(int fd, uint32_t channel)
+{
+    CHECK([tcloPollStr(fd, channel, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqualToString:@"reset"]);
+    CHECK(!identifyDisplayChannel(fd, channel).length);
+}
+
+static int connectDisplay(VIMVMwareToolsController *ctrl)
+{
+    ctrl.hostRefreshHz = 60;
+    int fd = connectUnixSocket(ctrl.socketPath);
+    recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
+    CHECK(g_last_host_hz == 60 && g_last_nudge_w == 0);
+    CHECK([rpcCallStr(fd, @"tools.capability.resolution_server toolbox 1") isEqualToString:@"1 "]);
+    CHECK([rpcCallStr(fd, @"tools.capability.display_topology_set 2") isEqualToString:@"1 "]);
+    openDisplayChannel(fd, 1);
+    reportMode(ctrl, fd, 1920, 1080);
+    return fd;
+}
+
+static NSString *const resizeCommand = @"DisplayTopology_Set 1 , 0 0 1280 720";
+static NSString *const nudgeCommand = @"DisplayTopology_Set 1 , 0 0 1912 1080";
+static NSString *const restoreCommand = @"DisplayTopology_Set 1 , 0 0 1920 1080";
+
+static BOOL testRefreshDuringAutoFit(int ordering, BOOL guest)
+{
+    VIMVMwareToolsController *ctrl = [VIMVMwareToolsController new];
+    int fd = connectDisplay(ctrl);
+    printf("T14 %s %s: 1920x1080@60 request 1280x720\n", guest ? "SVGA HZ_SYNC" : "host 120Hz",
+           ordering == 0 ? "before poll" : ordering == 1 ? "before reply" : "after OK before mode");
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
+    NSString *cmd = nil;
+    if (ordering > 0) {
+        cmd = pollDisplay(fd, 1, nil);
+        CHECK([cmd isEqual:resizeCommand]);
+        if (ordering == 2) CHECK(!pollDisplay(fd, 1, @"OK ").length);
+    }
+    int syncs = g_state_sync_count;
+    if (guest) sendDisplayEvent(fd, VIM_VMPORT_SVGA_EVENT_HZ_SYNC, 1920, 1080);
+    else ctrl.hostRefreshHz = 120;
+    if (ordering == 0) cmd = pollDisplay(fd, 1, nil);
+    BOOL ok = [cmd isEqual:resizeCommand];
+    // Report the actual requested modes (including a faulty nudge and restore)
+    // so the regression trace shows the final observed size on both versions.
+    for (int count = 0; count < 4 && cmd.length; count++) {
+        unsigned w = 0, h = 0;
+        CHECK(sscanf(cmd.UTF8String, "DisplayTopology_Set 1 , 0 0 %u %u", &w, &h) == 2);
+        reportMode(ctrl, fd, w, h);
+        cmd = pollDisplay(fd, 1, ordering == 2 && count == 0 ? nil : @"OK ");
+        ok &= !cmd.length;
+    }
+    CGSize observed = ctrl.guestScreenSize;
+    printf("T14 final mode %.0fx%.0f@%u\n", observed.width, observed.height, g_last_host_hz);
+    ok &= g_state_sync_count > syncs && !cmd.length && !g_last_nudge_w && !g_last_nudge_h &&
+          g_last_host_hz == (guest ? 60 : 120) && CGSizeEqualToSize(observed, CGSizeMake(1280, 720));
+    close(fd);
+    [ctrl stop];
+    return ok;
+}
+
+// Drive expiry explicitly. The production clock is monotonic and queue-local.
+@interface DisplayProbe : VIMVMwareToolsController
+@property(atomic) int64_t clockUs;
+@end
+@implementation DisplayProbe
+- (int64_t)resolutionTimeUs { return self.clockUs; }
+@end
+
+static void testDisplayOrdering(void)
+{
+    BOOL latestSizeWins = YES;
+    for (int i = 0; i < 3; i++) {
+        latestSizeWins &= testRefreshDuringAutoFit(i, NO);
+        latestSizeWins &= testRefreshDuringAutoFit(i, YES);
+    }
+    CHECK(latestSizeWins);
+
+    DisplayProbe *ctrl = [DisplayProbe new];
+    int fd = connectDisplay(ctrl);
+    openDisplayChannel(fd, 3);
+    printf("T14 refresh first, then resize A and B, late replies on other channel\n");
+    ctrl.hostRefreshHz = 120;
+    CHECK([pollDisplay(fd, 1, nil) isEqual:nudgeCommand]);
+    [ctrl requestGuestResolution:CGSizeMake(1440, 900)];
+    CHECK([pollDisplay(fd, 3, nil) isEqual:@"DisplayTopology_Set 1 , 0 0 1440 900"]);
+    CHECK(!pollDisplay(fd, 1, @"OK ").length);
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:resizeCommand]);
+    CHECK(!pollDisplay(fd, 3, @"ERROR Unknown").length);
+    reportMode(ctrl, fd, 1440, 900);
+    [ctrl requestHzSyncForSize:CGSizeMake(1440, 900)];
+    CHECK([pollDisplay(fd, 1, @"ERROR Unknown") isEqual:@"Resolution_Set 1280 720"]);
+    ctrl.hostRefreshHz = 60;
+    CHECK(!pollDisplay(fd, 1, @"OK ").length && !g_last_nudge_w);
+    reportMode(ctrl, fd, 1280, 720);
+    CHECK(!pollDisplay(fd, 1, nil).length);
+
+    printf("T14 idle poll before late reply on the same channel\n");
+    [ctrl requestGuestResolution:CGSizeMake(1440, 900)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:@"DisplayTopology_Set 1 , 0 0 1440 900"]);
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    CHECK([pollDisplay(fd, 1, @"ERROR Unknown") isEqual:resizeCommand]);
+    CHECK(!pollDisplay(fd, 1, @"OK ").length);
+    reportMode(ctrl, fd, 1280, 720);
+
+    printf("T14 missing reply, independent channel deadline, slow reset and stale replies\n");
+    [ctrl requestGuestResolution:CGSizeMake(1440, 900)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:@"DisplayTopology_Set 1 , 0 0 1440 900"]);
+    // A new target has its own lifecycle. It must not erase the older channel timeout.
+    [ctrl requestGuestResolution:CGSizeMake(1920, 1080)];
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    ctrl.clockUs += 5000000;
+    CHECK([pollDisplay(fd, 1, nil) isEqual:@"reset"]);
+    CHECK(!pollDisplay(fd, 1, @"ERROR Unknown").length);
+    CHECK(!pollDisplay(fd, 1, @"OK ").length);
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    ctrl.clockUs += 5000000;
+    CHECK([pollDisplay(fd, 1, nil) isEqual:@"reset"]);
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    CHECK([identifyDisplayChannel(fd, 1) isEqual:restoreCommand]);
+    reportMode(ctrl, fd, 1920, 1080);
+    CHECK(!pollDisplay(fd, 1, @"OK ").length);
+
+    // Even a confirmed or cancelled target can leave an unanswered TCLO slot.
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:resizeCommand]);
+    ctrl.autoFitEnabled = NO;
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    ctrl.clockUs += 5000000;
+    CHECK([pollDisplay(fd, 1, nil) isEqual:@"reset"]);
+    CHECK(!identifyDisplayChannel(fd, 1).length);
+    ctrl.autoFitEnabled = YES;
+
+    printf("T14 same size, standalone refresh, repeated refresh, Auto-Fit off\n");
+    reportMode(ctrl, fd, 1920, 1080);
+    [ctrl requestGuestResolution:CGSizeMake(1920, 1080)];
+    ctrl.hostRefreshHz = 120;
+    CHECK([pollDisplay(fd, 1, nil) isEqual:nudgeCommand]);
+    ctrl.autoFitEnabled = NO;
+    // A delayed mode report must not cause the restore to be elided.
+    CHECK([pollDisplay(fd, 1, @"OK ") isEqual:restoreCommand]);
+    reportMode(ctrl, fd, 1912, 1080);
+    ctrl.hostRefreshHz = 75;
+    CHECK(!pollDisplay(fd, 1, @"OK ").length && g_last_host_hz == 75);
+    ctrl.hostRefreshHz = 90;
+    CHECK(!pollDisplay(fd, 1, nil).length && g_last_host_hz == 90);
+    reportMode(ctrl, fd, 1920, 1080);
+    ctrl.hostRefreshHz = 60;
+    CHECK([pollDisplay(fd, 1, nil) isEqual:nudgeCommand]);
+    reportMode(ctrl, fd, 1912, 1080);
+    CHECK([pollDisplay(fd, 1, @"OK ") isEqual:restoreCommand]);
+    reportMode(ctrl, fd, 1920, 1080);
+    CHECK(!pollDisplay(fd, 1, @"OK ").length && !g_last_nudge_w);
+    ctrl.autoFitEnabled = YES;
+
+    printf("T14 retry after rejection or missing mode, cancellation during fallback\n");
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:resizeCommand]);
+    CHECK([pollDisplay(fd, 1, @"ERROR Unknown") isEqual:@"Resolution_Set 1280 720"]);
+    CHECK(!pollDisplay(fd, 1, @"ERROR Unknown").length);
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:resizeCommand]);
+    CHECK(!pollDisplay(fd, 1, @"OK ").length);
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    ctrl.clockUs += 10000000;
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:resizeCommand]);
+    CHECK([pollDisplay(fd, 1, @"ERROR Unknown") isEqual:@"Resolution_Set 1280 720"]);
+    ctrl.autoFitEnabled = NO;
+    ctrl.autoFitEnabled = YES;
+    CHECK(!pollDisplay(fd, 1, @"ERROR Unknown").length);
+
+    printf("T14 disconnect during fallback, reconnect with Auto-Fit disabled\n");
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:resizeCommand]);
+    CHECK([pollDisplay(fd, 1, @"ERROR Unknown") isEqual:@"Resolution_Set 1280 720"]);
+    close(fd);
+    pumpMainLoopUntil(^BOOL { return !ctrl.connected; }, 2);
+    CHECK(CGSizeEqualToSize(ctrl.guestScreenSize, CGSizeZero));
+    ctrl.autoFitEnabled = NO;
+    fd = connectDisplay(ctrl);
+    sendDisplayEvent(fd, VIM_VMPORT_SVGA_EVENT_REQUEST_RES, 1280, 720);
+    CHECK(!pollDisplay(fd, 1, nil).length && !ctrl.autoFitEnabled);
+    ctrl.autoFitEnabled = YES;
+    CHECK(!pollDisplay(fd, 1, nil).length);
+    sendDisplayEvent(fd, VIM_VMPORT_SVGA_EVENT_REQUEST_RES, 1280, 720);
+    CHECK([pollDisplay(fd, 1, nil) isEqual:resizeCommand]);
+    reportMode(ctrl, fd, 1280, 720);
+    CHECK(!pollDisplay(fd, 1, @"ERROR Unknown").length);
+
+    printf("T14 unanswered final target, bounded handshake retries and source confirmation\n");
+    NSString *full = @"DisplayTopology_Set 1 , 0 0 3352 2092";
+    [ctrl requestGuestResolution:CGSizeMake(3352, 2092)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:full]);
+    for (int i = 0; i < 3; ++i) {
+        ctrl.clockUs += 5000001;
+        CHECK([pollDisplay(fd, 1, nil) isEqual:@"reset"]);
+        NSString *retry = identifyDisplayChannel(fd, 1);
+        CHECK(i < 2 ? [retry isEqual:full] : !retry.length);
+    }
+    [ctrl requestGuestResolution:CGSizeMake(3352, 2092)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:full]);
+    [ctrl noteGuestDisplayWidth:3352 height:2092];
+    CHECK(!pollDisplay(fd, 1, @"OK ").length);
+    CHECK(CGSizeEqualToSize(ctrl.guestScreenSize, CGSizeMake(3352, 2092)));
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:resizeCommand]);
+    [ctrl requestGuestResolution:CGSizeMake(3352, 2092)];
+    reportMode(ctrl, fd, 3352, 2092);
+    CHECK([pollDisplay(fd, 1, @"OK ") isEqual:full]);
+    reportMode(ctrl, fd, 1280, 720);
+    CHECK(!pollDisplay(fd, 1, @"OK ").length);
+    reportMode(ctrl, fd, 3352, 2092);
+
+    printf("T14 late legacy resolution server after rejected fallback\n");
+    CHECK([rpcCallStr(fd, @"tools.capability.resolution_server toolbox 0") isEqualToString:@"1 "]);
+    [ctrl requestGuestResolution:CGSizeMake(1920, 1080)];
+    CHECK([pollDisplay(fd, 1, nil) isEqual:restoreCommand]);
+    CHECK([pollDisplay(fd, 1, @"ERROR Unknown") isEqual:@"Resolution_Set 1920 1080"]);
+    CHECK(!pollDisplay(fd, 1, @"ERROR Unknown").length);
+    ctrl.hostRefreshHz = 120;
+    ctrl.clockUs += 5000001; // XP vmusr starts after the original command deadline.
+    CHECK([tcloPollStr(fd, 2, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqual:@"reset"]);
+    CHECK([tcloPollStr(fd, 2, 0, @"OK ATR toolbox-dnd") isEqual:@"Capabilities_Register"]);
+    for (int i = 0; i < 3; i++) CHECK([tcloPollStr(fd, 2, 0, @"OK ") hasPrefix:@"Set_Option "]);
+    CHECK([pollDisplay(fd, 2, @"OK ") isEqual:@"Resolution_Set 1920 1080"]);
+    reportMode(ctrl, fd, 1920, 1080);
+    CHECK(!pollDisplay(fd, 2, @"OK ").length);
+    close(fd);
+    [ctrl stop];
+    printf("PASS: T14 refresh, resize, fallback, retry and reconnect\n");
+}
+
+static void testLivePreferences(VIMVMwareToolsController *ctrl, int fd, NSString *baseDir)
+{
+    NSString *directory = [baseDir stringByAppendingPathComponent:@"second"];
+    CHECK([NSFileManager.defaultManager createDirectoryAtPath:directory
+                                withIntermediateDirectories:NO attributes:nil error:nil]);
+    ctrl.sharedFoldersEnabled = NO;
+    CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 0"]);
+
+    // Collision with an existing live name must neither replace it nor enable sharing.
+    NSArray *original = ctrl.sharedFolders;
+    NSError *error = nil;
+    CHECK(![ctrl addSharedFolderNamed:@"sHAREDrw" path:directory readOnly:YES
+                        enableSharing:YES error:&error]);
+    CHECK(error && !ctrl.sharedFoldersEnabled && [ctrl.sharedFolders isEqual:original]);
+    CHECK(tcloPoll(fd, 2, 0, nil).length == 0);
+    CHECK([ctrl addSharedFolderNamed:@"Second" path:directory readOnly:NO
+                       enableSharing:YES error:nil]);
+    CHECK(ctrl.sharedFoldersEnabled);
+    CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
+    CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+
+    const char fileA[] = "SharedRW\0first.txt", fileB[] = "Second\0other.txt";
+    uint32_t a = openWritableFile(fd, fileA, sizeof(fileA) - 1);
+    uint32_t b = openWritableFile(fd, fileB, sizeof(fileB) - 1);
+    CHECK(writeByte(fd, a) == 0 && writeByte(fd, b) == 0);
+    ctrl.clipboardSyncEnabled = NO;
+    CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option copypaste 0"]);
+    ctrl.clipboardSyncEnabled = YES;
+    CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option copypaste 1"]);
+    CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+    CHECK(writeByte(fd, a) == 0);
+
+    // Disable before the next poll and after an in-flight topology request.
+    // Neither a queued size nor a rejected command may provoke a late resize.
+    [ctrl requestGuestResolution:CGSizeMake(1280, 720)];
+    recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
+    ctrl.autoFitEnabled = NO;
+    ctrl.autoFitEnabled = YES;
+    CHECK(tcloPoll(fd, 1, 0, nil).length == 0);
+    [ctrl requestGuestResolution:CGSizeMake(1440, 900)];
+    CHECK([tcloPollStr(fd, 1, 0, nil) isEqualToString:@"DisplayTopology_Set 1 , 0 0 1440 900"]);
+    ctrl.autoFitEnabled = NO;
+    CHECK(tcloPollStr(fd, 1, 0, @"ERROR Unknown").length == 0);
+    ctrl.autoFitEnabled = YES;
+    CHECK(tcloPoll(fd, 1, 0, nil).length == 0);
+    CHECK(tcloPoll(fd, 2, 0, nil).length == 0);
+    CHECK(writeByte(fd, a) == 0 && writeByte(fd, b) == 0);
+
+    CHECK([ctrl setReadOnly:YES forSharedFolderNamed:@"Second"]);
+    CHECK(tcloPoll(fd, 2, 0, nil).length == 0);
+    CHECK(writeByte(fd, b) == 2); /* HGFS_STATUS_INVALID_HANDLE */
+    CHECK(writeByte(fd, a) == 0);
+    CHECK([ctrl removeSharedFolderNamed:@"Second"]);
+    CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
+    CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+    CHECK(writeByte(fd, a) == 0);
+    ctrl.sharedFoldersEnabled = NO;
+    CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 0"]);
+    ctrl.sharedFoldersEnabled = YES;
+    CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
+    CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+    CHECK(writeByte(fd, a) == 2); /* Global disable retires all file handles. */
+    printf("PASS: live preferences, guest options, resize cancellation and HGFS handle lifetime\n");
 }
 
 static NSData *transportMakePacket(const char *prefix, size_t prefixLen,
@@ -449,7 +525,19 @@ int main(int argc, const char *argv[])
     (void)argv;
     @autoreleasepool {
         [NSApplication sharedApplication];
-        NSString *savedPasteboardText = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        // Redirect the controller as well as the test, even on early CHECK failures.
+        NSPasteboard *clipboard = [NSPasteboard pasteboardWithUniqueName];
+        CHECK(clipboard != nil);
+        Method method = class_getClassMethod(NSPasteboard.class, @selector(generalPasteboard));
+        IMP replacement = imp_implementationWithBlock(^NSPasteboard *(id receiver) { return clipboard; });
+        IMP original = method_setImplementation(method, replacement);
+        atexit_b(^{
+            method_setImplementation(method, original);
+            imp_removeBlock(replacement);
+            [clipboard releaseGlobally];
+        });
+        CHECK(NSPasteboard.generalPasteboard == clipboard);
+        testDisplayOrdering();
 
         char tmpBase[] = "/tmp/vim-vmtools-test.XXXXXX";
         CHECK(mkdtemp(tmpBase) != NULL);
@@ -478,10 +566,14 @@ int main(int argc, const char *argv[])
             stateChanges++;
         };
 
+        [ctrl loadConfiguration:@{@"DynamicResolutionEnabled": @NO, @"ClipboardEnabled": @NO}];
+        CHECK(!ctrl.autoFitEnabled && !ctrl.clipboardSyncEnabled && ctrl.sharedFoldersEnabled);
         [ctrl loadConfiguration:@{
             @"SharedFoldersEnabled": @YES,
-            @"ClipboardEnabled": @YES,
+            @"ClipboardSyncEnabled": @YES,
+            @"ClipboardEnabled": @NO,
             @"AutoFitEnabled": @YES,
+            @"DynamicResolutionEnabled": @NO,
             @"SharedFolders": @[
                 @{@"Name": @"SharedRW", @"Path": rwDir, @"ReadOnly": @NO},
                 @{@"Name": @"SharedRO", @"Path": roDir, @"ReadOnly": @YES},
@@ -820,16 +912,8 @@ int main(int argc, const char *argv[])
         /* Legacy HGFS V1 Open/Write/Read/Close/Delete sanity check */
         {
             const char v1CP[] = "SharedRW\0legacy_v1.txt";
-            NSMutableData *ob = [NSMutableData dataWithLength:9];
-            uint8_t *p = ob.mutableBytes;
-            wr32(p + 0, 2); /* READ_WRITE */
-            wr32(p + 4, 4); /* CREATE_EMPTY */
-            p[8] = 6;
-            appendNameV1(ob, v1CP, sizeof(v1CP) - 1);
+            uint32_t fh = openWritableFile(fd, v1CP, sizeof(v1CP) - 1);
             uint32_t st = 999;
-            NSData *orep = hgfsV1Call(fd, T_HGFS_OPEN_V1, ob, &st);
-            CHECK(st == 0 && orep.length == 4);
-            uint32_t fh = rd32(orep.bytes);
 
             NSMutableData *wb = [NSMutableData dataWithLength:17 + 3];
             wr32((uint8_t *)wb.mutableBytes + 0, fh);
@@ -909,15 +993,19 @@ int main(int argc, const char *argv[])
         CHECK([tcloPollStr(fd, 1, 0, @"ERROR Unknown") isEqualToString:@"Resolution_Set 1920 1080"]);
         CHECK(tcloPollStr(fd, 1, 0, @"OK ").length == 0);
 
+        reportMode(ctrl, fd, 1920, 1080);
+
         /* Hz Sync Nudge + Restore */
         int priorSyncs = g_state_sync_count;
         [ctrl requestHzSyncForSize:CGSizeMake(1920, 1080)];
         recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
         CHECK(g_state_sync_count > priorSyncs && g_last_nudge_w == 1912 && g_last_nudge_h == 1080);
         CHECK([tcloPollStr(fd, 1, 0, nil) isEqualToString:@"DisplayTopology_Set 1 , 0 0 1912 1080"]);
+        ctrl.autoFitEnabled = NO; /* The independent Hz restore must still complete. */
         CHECK([tcloPollStr(fd, 1, 0, @"OK ") isEqualToString:@"DisplayTopology_Set 1 , 0 0 1920 1080"]);
         CHECK(tcloPollStr(fd, 1, 0, @"OK ").length == 0);
         CHECK(g_last_nudge_w == 0 && g_last_nudge_h == 0);
+        ctrl.autoFitEnabled = YES;
 
         /* 5. CopyPaste V4 Bidirectional Text Round-Trip */
         CHECK([tcloPollStr(fd, 2, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqualToString:@"reset"]);
@@ -936,12 +1024,7 @@ int main(int argc, const char *argv[])
         CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
         CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
 
-        /* Verify mapRootHgfsShare tracks SharedFoldersEnabled and share count live */
-        ctrl.sharedFoldersEnabled = NO;
-        CHECK([tcloPollStr(fd, 2, 0, nil) isEqualToString:@"Set_Option mapRootHgfsShare 0"]);
-        ctrl.sharedFoldersEnabled = YES;
-        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option mapRootHgfsShare 1"]);
-        CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+        testLivePreferences(ctrl, fd, baseDir);
         {
             NSDictionary *savedCfg = ctrl.configurationDictionary;
             [ctrl loadConfiguration:@{ @"SharedFoldersEnabled": @YES, @"SharedFolders": @[] }];
@@ -2107,15 +2190,25 @@ int main(int argc, const char *argv[])
         CHECK(ctrl.sharedFolders.count == 2);
         CHECK(stateChanges > 0);
 
+        // A fresh peer gets the current options, including edits with no peer.
+        close(fd);
+        pumpMainLoopUntil(^BOOL { return !ctrl.isConnected; }, 2.0);
+        ctrl.clipboardSyncEnabled = NO;
+        ctrl.sharedFoldersEnabled = NO;
+        ctrl.autoFitEnabled = NO;
+        fd = connectUnixSocket(ctrl.socketPath);
+        recvReplyFrame(fd, VIM_VMPORT_STATE_SYNC, 0);
+        CHECK(!ctrl.autoFitEnabled && !ctrl.sharedFoldersEnabled && !ctrl.clipboardSyncEnabled);
+        CHECK([tcloPollStr(fd, 2, VIM_VMPORT_TCLO_FLAG_OPEN, nil) isEqualToString:@"reset"]);
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ATR toolbox-dnd") isEqualToString:@"Capabilities_Register"]);
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option copypaste 0"]);
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option enableDnD 1"]);
+        CHECK([tcloPollStr(fd, 2, 0, @"OK ") isEqualToString:@"Set_Option mapRootHgfsShare 0"]);
+        CHECK(tcloPollStr(fd, 2, 0, @"OK ").length == 0);
+        printf("PASS: disconnected preference retention and reconnect handshake\n");
+
         close(fd);
         [ctrl stop];
-        if (savedPasteboardText) {
-            [NSPasteboard.generalPasteboard clearContents];
-            [NSPasteboard.generalPasteboard setString:savedPasteboardText
-                                              forType:NSPasteboardTypeString];
-        } else {
-            [NSPasteboard.generalPasteboard clearContents];
-        }
         [fm removeItemAtPath:baseDir error:nil];
 
         printf("ALL PASS: VIMHGFSServer + VIMVMwareToolsController Unix-socket integration verified!\n");
