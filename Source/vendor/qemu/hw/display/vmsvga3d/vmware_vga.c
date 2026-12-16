@@ -842,10 +842,7 @@ struct vmsvga_state_s {
     int64_t host_vsync_next_ns;
     int64_t host_vsync_last_dl_ns;
     int64_t host_vsync_last_irq_ns;
-    int64_t host_vsync_last_frame_ns;
-    int64_t host_vsync_last_input_ns;
-    int64_t host_vsync_active_until_ns;
-    int64_t host_vsync_last_nonframe_oneshot_ns;
+    int64_t host_vsync_last_gpu_wake_ns;
     uint32_t host_vsync_fallback_hz;
     uint32_t host_vsync_mode;
     bool host_vsync_fallback_active;
@@ -5864,13 +5861,16 @@ enum {
     VMSVGA_VSYNC_MODE_IDLE = 2,
 };
 
-#define VMSVGA_VSYNC_INPUT_HOLD_NS            350000000LL
-#define VMSVGA_VSYNC_FRAME_CADENCE_NS         300000000LL
-#define VMSVGA_VSYNC_ACTIVE_HOLD_NS           350000000LL
 #define VMSVGA_VSYNC_WATCHDOG_NS              500000000LL
-#define VMSVGA_VSYNC_IDLE_FOCUSED_NS          1000000000LL
 #define VMSVGA_VSYNC_IDLE_UNFOCUSED_NS        2000000000LL
-#define VMSVGA_VSYNC_NONFRAME_COOLDOWN_NS     50000000LL
+#define VMSVGA_VSYNC_GPU_WAKE_COOLDOWN_NS     50000000LL
+
+/* While subscribed, the foreground guest needs a continuous VBlank clock,
+ * including the interval before the first input or frame. */
+static bool vmsvga_host_vsync_foreground(void)
+{
+    return qemu_metal_zc_is_visible() && qemu_host_focus_is_active();
+}
 
 static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s);
 static void vmsvga_host_vsync_state_bh_cb(void *opaque);
@@ -5905,31 +5905,15 @@ static bool vmsvga_host_vsync_inject_now(struct vmsvga_state_s *s,
 static void vmsvga_host_vsync_input_cb(void *opaque)
 {
     struct vmsvga_state_s *s = opaque;
-    int64_t now_ns;
 
-    if (s == NULL) {
-        return;
-    }
-    now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    qatomic_set(&s->host_vsync_last_input_ns, now_ns);
+    /* Input can arrive in the same message as a focus transition, before
+     * the visibility BH has had a chance to rearm the display source. */
+    if (s && vmsvga_host_vsync_foreground() &&
+        qatomic_read(&s->host_vsync_mode) == VMSVGA_VSYNC_MODE_IDLE) {
+        int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        int64_t period_ns = 1000000000LL / vmsvga_host_vsync_effective_hz();
 
-    if (!vmsvga_host_vsync_irq_enabled() ||
-        (qatomic_read(&s->irq_mask) & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
-        return;
-    }
-    if (!qemu_metal_zc_is_visible()) {
-        return;
-    }
-    qatomic_set(&s->host_vsync_active_until_ns,
-                now_ns + VMSVGA_VSYNC_INPUT_HOLD_NS);
-    if (qatomic_read(&s->host_vsync_mode) != VMSVGA_VSYNC_MODE_ACTIVE) {
-        uint32_t hz = vmsvga_host_vsync_effective_hz();
-        int64_t period_ns = 1000000000LL / (int64_t)hz;
-        (void)vmsvga_host_vsync_inject_now(s, now_ns, period_ns,
-                                           "host-vsync-input");
-        if (s->host_vsync_state_bh != NULL) {
-            qemu_bh_schedule(s->host_vsync_state_bh);
-        }
+        vmsvga_host_vsync_inject_now(s, now_ns, period_ns, "host-vsync-input");
     }
 }
 
@@ -5947,66 +5931,29 @@ static void vmsvga_host_visibility_cb(void *opaque, bool visible, bool focused)
 static void vmsvga_host_vsync_note_gpu_wake(struct vmsvga_state_s *s,
                                             bool is_frame)
 {
-    int64_t now_ns;
-    uint32_t hz;
-    int64_t period_ns;
-    bool visible;
-    bool promote = false;
+    int64_t now_ns, last_wake, period_ns;
 
-    if (s == NULL || !vmsvga_host_vsync_irq_enabled() ||
-        (qatomic_read(&s->irq_mask) & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
+    if (!s || qatomic_read(&s->host_vsync_mode) != VMSVGA_VSYNC_MODE_IDLE ||
+        qatomic_read(&s->host_vsync_oneshot_pending)) {
         return;
     }
+
+    /* Keep background DWM work moving without promoting a stream of GPU
+     * commands or frame submissions back to full-rate VBlank. */
     now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    hz = vmsvga_host_vsync_effective_hz();
-    period_ns = 1000000000LL / (int64_t)hz;
-    visible = qemu_metal_zc_is_visible();
-
-    if (is_frame) {
-        int64_t prev_frame = qatomic_xchg(&s->host_vsync_last_frame_ns, now_ns);
-        if (visible && prev_frame > 0 && now_ns >= prev_frame &&
-            (now_ns - prev_frame) <= VMSVGA_VSYNC_FRAME_CADENCE_NS) {
-            promote = true;
-            qatomic_set(&s->host_vsync_active_until_ns,
-                        now_ns + VMSVGA_VSYNC_ACTIVE_HOLD_NS);
-        }
-    }
-
-    if (qatomic_read(&s->host_vsync_mode) == VMSVGA_VSYNC_MODE_ACTIVE) {
+    last_wake = qatomic_read(&s->host_vsync_last_gpu_wake_ns);
+    if (last_wake > 0 && now_ns >= last_wake &&
+        now_ns - last_wake < VMSVGA_VSYNC_GPU_WAKE_COOLDOWN_NS) {
         return;
     }
-
-    if (promote) {
-        (void)vmsvga_host_vsync_inject_now(s, now_ns, period_ns,
-                                           "host-vsync-promote");
-        if (s->host_vsync_state_bh != NULL) {
-            qemu_bh_schedule(s->host_vsync_state_bh);
-        }
-        return;
-    }
-
-    /* Lone frame (e.g. 530 ms blinking cursor) or FIFO/CB/cursor wake while
-     * VSync is idle: immediately inject 1 VSync if >=1 period elapsed and arm
-     * a single one-shot software pulse 1 period later without unpausing
-     * CADisplayLink. */
-    (void)vmsvga_host_vsync_inject_now(s, now_ns, period_ns,
-                                       is_frame ? "host-vsync-lone-frame"
-                                                : "host-vsync-gpu-wake");
-    if (is_frame) {
-        qatomic_set(&s->host_vsync_oneshot_req, true);
-        if (s->host_vsync_state_bh != NULL) {
-            qemu_bh_schedule(s->host_vsync_state_bh);
-        }
-    } else if (!qatomic_read(&s->host_vsync_oneshot_pending)) {
-        int64_t last_nf = qatomic_read(&s->host_vsync_last_nonframe_oneshot_ns);
-        if (last_nf == 0 || now_ns < last_nf ||
-            (now_ns - last_nf) >= VMSVGA_VSYNC_NONFRAME_COOLDOWN_NS) {
-            qatomic_set(&s->host_vsync_last_nonframe_oneshot_ns, now_ns);
-            qatomic_set(&s->host_vsync_oneshot_req, true);
-            if (s->host_vsync_state_bh != NULL) {
-                qemu_bh_schedule(s->host_vsync_state_bh);
-            }
-        }
+    qatomic_set(&s->host_vsync_last_gpu_wake_ns, now_ns);
+    period_ns = 1000000000LL / vmsvga_host_vsync_effective_hz();
+    vmsvga_host_vsync_inject_now(s, now_ns, period_ns,
+                                 is_frame ? "host-vsync-lone-frame"
+                                          : "host-vsync-gpu-wake");
+    qatomic_set(&s->host_vsync_oneshot_req, true);
+    if (s->host_vsync_state_bh != NULL) {
+        qemu_bh_schedule(s->host_vsync_state_bh);
     }
 }
 
@@ -6026,27 +5973,15 @@ static void vmsvga_host_vsync_notify_cb(void *opaque)
 {
     struct vmsvga_state_s *s = opaque;
     int64_t now_ns;
-    int64_t active_until;
 
-    if (s == NULL) {
+    /* A final callback may race the visibility BH or an IRQ mask write. */
+    if (!s || !vmsvga_host_vsync_foreground() ||
+        qatomic_read(&s->host_vsync_mode) != VMSVGA_VSYNC_MODE_ACTIVE ||
+        !(qatomic_read(&s->irq_mask) & SVGA_IRQFLAG_HOST_VSYNC)) {
         return;
     }
     now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     qatomic_set(&s->host_vsync_last_dl_ns, now_ns);
-    if ((qatomic_read(&s->irq_mask) & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
-        if (qatomic_read(&s->host_vsync_mode) != VMSVGA_VSYNC_MODE_OFF &&
-            s->host_vsync_state_bh != NULL) {
-            qemu_bh_schedule(s->host_vsync_state_bh);
-        }
-        return;
-    }
-    active_until = qatomic_read(&s->host_vsync_active_until_ns);
-    if (!qemu_metal_zc_is_visible() || active_until <= 0 ||
-        now_ns >= active_until) {
-        if (s->host_vsync_state_bh != NULL) {
-            qemu_bh_schedule(s->host_vsync_state_bh);
-        }
-    }
     qatomic_set(&s->host_vsync_last_irq_ns, now_ns);
     if ((qatomic_read(&s->render_pending_irq) & SVGA_IRQFLAG_HOST_VSYNC) != 0) {
         return;
@@ -6080,9 +6015,7 @@ static void vmsvga_host_vsync_fallback_cb(void *opaque)
     mode = qatomic_read(&s->host_vsync_mode);
 
     if (mode == VMSVGA_VSYNC_MODE_ACTIVE) {
-        int64_t active_until = qatomic_read(&s->host_vsync_active_until_ns);
-        if (!qemu_metal_zc_is_visible() || active_until <= 0 ||
-            now_ns >= active_until) {
+        if (!vmsvga_host_vsync_foreground()) {
             vmsvga_host_vsync_update_arm_bql(s);
             return;
         }
@@ -6115,17 +6048,13 @@ static void vmsvga_host_vsync_fallback_cb(void *opaque)
 
     if (mode == VMSVGA_VSYNC_MODE_IDLE) {
         bool was_oneshot = qatomic_xchg(&s->host_vsync_oneshot_pending, false);
-        bool visible = qemu_metal_zc_is_visible();
-        bool focused = qemu_host_focus_is_active();
-        int64_t idle_ns = (visible && focused) ? VMSVGA_VSYNC_IDLE_FOCUSED_NS
-                                               : VMSVGA_VSYNC_IDLE_UNFOCUSED_NS;
 
         qatomic_set(&s->host_vsync_last_irq_ns, now_ns);
         vmsvga_raise_irq_flags(s, SVGA_IRQFLAG_HOST_VSYNC,
                                was_oneshot ? "host-vsync-oneshot"
                                            : "host-vsync-idle-safety");
         s->host_vsync_fallback_hz = hz;
-        s->host_vsync_next_ns = now_ns + idle_ns;
+        s->host_vsync_next_ns = now_ns + VMSVGA_VSYNC_IDLE_UNFOCUSED_NS;
         timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
         return;
     }
@@ -6140,12 +6069,8 @@ static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
     uint32_t source_hz;
     uint32_t prev_mode;
     bool use_display_link;
-    bool visible;
-    bool focused;
-    bool want_active;
     int64_t now_ns;
     int64_t period_ns;
-    int64_t active_until;
 
     if (s == NULL) {
         return;
@@ -6172,15 +6097,11 @@ static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
     source_hz = qemu_host_vsync_get_source_hz();
     use_display_link = qemu_host_vsync_has_source() &&
                        source_hz >= 24 && eff_hz == source_hz;
-    visible = qemu_metal_zc_is_visible();
-    focused = qemu_host_focus_is_active();
     now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     period_ns = 1000000000LL / (int64_t)eff_hz;
-    active_until = qatomic_read(&s->host_vsync_active_until_ns);
-    want_active = visible && active_until > 0 && now_ns < active_until;
     prev_mode = qatomic_read(&s->host_vsync_mode);
 
-    if (want_active) {
+    if (vmsvga_host_vsync_foreground()) {
         qatomic_set(&s->host_vsync_mode, VMSVGA_VSYNC_MODE_ACTIVE);
         qatomic_set(&s->host_vsync_oneshot_pending, false);
         qatomic_set(&s->host_vsync_oneshot_req, false);
@@ -6216,10 +6137,8 @@ static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
         return;
     }
 
-    /* Idle or occluded: pause CADisplayLink (0 Hz), disable the active
-     * watchdog so it never fights the paused DisplayLink, and run only either
-     * a single 1-period follow-up one-shot pulse or the slow 1 Hz / 0.5 Hz
-     * DWM safety timer while SVGA_IRQFLAG_HOST_VSYNC remains unmasked. */
+    /* Background: pause DisplayLink and its watchdog. Keep the 0.5 Hz
+     * DWM safety timer and bounded one-shots while subscribed. */
     qatomic_set(&s->host_vsync_mode, VMSVGA_VSYNC_MODE_IDLE);
     s->host_vsync_watchdog_active = false;
     qemu_host_vsync_set_armed(false);
@@ -6232,18 +6151,9 @@ static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
             qatomic_set(&s->host_vsync_oneshot_pending, true);
             s->host_vsync_next_ns = now_ns + period_ns;
             timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
-        } else if (!qatomic_read(&s->host_vsync_oneshot_pending)) {
-            int64_t idle_ns = (visible && focused)
-                                  ? VMSVGA_VSYNC_IDLE_FOCUSED_NS
-                                  : VMSVGA_VSYNC_IDLE_UNFOCUSED_NS;
-            int64_t target_ns = now_ns + idle_ns;
-            if (prev_mode != VMSVGA_VSYNC_MODE_IDLE ||
-                s->host_vsync_next_ns <= now_ns ||
-                s->host_vsync_next_ns > target_ns + 50000000LL) {
-                s->host_vsync_next_ns = target_ns;
-                timer_mod_ns(s->host_vsync_fallback_timer,
-                             s->host_vsync_next_ns);
-            }
+        } else if (prev_mode != VMSVGA_VSYNC_MODE_IDLE) {
+            s->host_vsync_next_ns = now_ns + VMSVGA_VSYNC_IDLE_UNFOCUSED_NS;
+            timer_mod_ns(s->host_vsync_fallback_timer, s->host_vsync_next_ns);
         }
     }
 }
@@ -11609,10 +11519,8 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
             qatomic_and(&s->render_pending_irq, ~SVGA_IRQFLAG_HOST_VSYNC);
             s->irq_status &= ~SVGA_IRQFLAG_HOST_VSYNC;
         } else if ((old_mask & SVGA_IRQFLAG_HOST_VSYNC) == 0) {
-            /* Do not blindly wake CADisplayLink at 120 Hz for 350 ms on every
-             * WDDM 1.2+ idle 0->1 unmask toggle; arm a single 1-period one-shot
-             * pulse instead, promoting to CADisplayLink only on real host
-             * input or >=2 guest frames within 300 ms. */
+            /* Give background WDDM a first pulse. Foreground arming
+             * consumes this request in favor of the continuous clock. */
             qatomic_set(&s->host_vsync_oneshot_req, true);
         }
         vmsvga_host_vsync_update_arm_bql(s);
@@ -12201,10 +12109,7 @@ static void vmsvga_reset(DeviceState *dev)
     qatomic_set(&s->zc_occluded_dirty, false);
     qatomic_set(&s->zc_occluded_blit_sid, SVGA3D_INVALID_ID);
     qatomic_set(&s->host_vsync_last_irq_ns, 0);
-    qatomic_set(&s->host_vsync_last_frame_ns, 0);
-    qatomic_set(&s->host_vsync_last_input_ns, 0);
-    qatomic_set(&s->host_vsync_active_until_ns, 0);
-    qatomic_set(&s->host_vsync_last_nonframe_oneshot_ns, 0);
+    qatomic_set(&s->host_vsync_last_gpu_wake_ns, 0);
     qatomic_set(&s->host_vsync_oneshot_pending, false);
     qatomic_set(&s->host_vsync_oneshot_req, false);
     if (s->render_locks_inited) {
@@ -13564,10 +13469,7 @@ static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
     s->host_vsync_next_ns = 0;
     s->host_vsync_last_dl_ns = 0;
     s->host_vsync_last_irq_ns = 0;
-    s->host_vsync_last_frame_ns = 0;
-    s->host_vsync_last_input_ns = 0;
-    s->host_vsync_active_until_ns = 0;
-    s->host_vsync_last_nonframe_oneshot_ns = 0;
+    s->host_vsync_last_gpu_wake_ns = 0;
     s->host_vsync_fallback_hz = 0;
     s->host_vsync_mode = VMSVGA_VSYNC_MODE_OFF;
     s->host_vsync_fallback_active = false;

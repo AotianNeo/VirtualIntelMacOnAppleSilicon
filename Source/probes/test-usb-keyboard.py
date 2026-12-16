@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read real USB keyboard reports from a diskless QEMU through UHCI/QTest.
+"""Read USB keyboard reports or tablet descriptors from diskless QEMU through UHCI/QTest.
 
 The tiny CLI/HLT ROM never boots an OS. No host input, USB hardware or existing
 VM is touched. QMP uses the same key-value input path as the production app.
@@ -18,7 +18,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qemu', type=Path, required=True)
     parser.add_argument('--layout', choices=['ansi', 'iso', 'jis'], default='ansi')
+    parser.add_argument('--tablet', action='store_true', help='Check tablet polling intervals instead of keyboard reports')
     args = parser.parse_args()
+    hid = ('usb-tablet,bus=usb.0,usb_version=2' if args.tablet else
+           f'usb-kbd,id=keyboard,bus=usb.0,usb_version=1,apple-layout={args.layout}')
     with tempfile.TemporaryDirectory(prefix='vim-usb-keyboard-') as directory:
         work = Path(directory)
         rom = bytearray(65536)
@@ -27,7 +30,7 @@ def main():
         with (work/'stderr').open('wb') as log:
             process = subprocess.Popen([str(args.qemu.resolve()), '-machine', 'q35,i8042=off',
                 '-accel', 'tcg', '-nodefaults', '-display', 'none', '-bios', str(work/'bios'),
-                '-device', 'ich9-usb-uhci1,id=usb,bus=pcie.0,addr=0x1d', '-device', f'usb-kbd,id=keyboard,bus=usb.0,usb_version=1,apple-layout={args.layout}',
+                '-device', 'ich9-usb-uhci1,id=usb,bus=pcie.0,addr=0x1d', '-device', hid,
                 '-qtest', f'unix:{work}/test,server=on,wait=off',
                 '-qmp', f'unix:{work}/monitor,server=on,wait=off'],
                 stdout=subprocess.DEVNULL, stderr=log)
@@ -110,6 +113,15 @@ def main():
                     raise AssertionError(f'USB transfer did not complete: {statuses}')
 
                 control(0, 9, 1)  # SetConfiguration
+                if args.tablet:
+                    # UHCI enumerates at full speed. OTHER_SPEED_CONFIGURATION
+                    # exposes high speed, where bInterval=4 means 8 microframes.
+                    for kind, interval in [(2, 1), (7, 4)]:
+                        config = control(0x80, 6, kind << 8, 34)
+                        assert config[1] == kind and config[-7:] == bytes(
+                            [7, 5, 0x81, 3, 8, 0, interval]), config.hex()
+                    print('PASS: usb-tablet interrupt IN polls every 1 ms at full and high speed')
+                    return
                 descriptor = control(0x80, 6, 0x100, 18)
                 assert struct.unpack_from('<HH', descriptor, 8) == (0x05ac, {'ansi': 0x0220, 'iso': 0x0221, 'jis': 0x0222}[args.layout]), descriptor.hex()
 

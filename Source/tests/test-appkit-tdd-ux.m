@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <sys/socket.h>
@@ -207,7 +208,72 @@ typedef void (^VIMTDDReply)(NSError *error);
 
 @interface VIMMetalView (TDDPrivate)
 - (void)sendKey:(id)key down:(BOOL)down;
+- (void)noteGuestInputPulseForced:(BOOL)forced;
+- (void)handleVsyncDisplayLinkTickFromCADisplayLink:(BOOL)fromCA;
 @end
+
+// Drive foreground changes and display ticks without taking keyboard focus.
+@interface VIMTDDVsyncView : VIMMetalView
+@property BOOL visible, focused;
+@end
+@implementation VIMTDDVsyncView
+- (BOOL)isWindowVisiblyPresented { return self.visible; }
+- (BOOL)isWindowFocused { return self.focused; }
+- (uint32_t)currentHostRefreshHz { return 75; }
+- (void)ensureDisplayLinkCreated {}
+- (void)ensureLegacyDisplayLinkForDisplay:(CGDirectDisplayID)screenID {}
+@end
+
+static void CheckFocusedVsync(void) {
+    VIMTDDVsyncView *view = [[VIMTDDVsyncView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
+    view.visible = view.focused = YES;
+    [view updateWindowVisibility];
+    __block NSUInteger reports = 0, pulses = 0, ticks = 0;
+    view.windowVisibilityChanged = ^(BOOL visible, BOOL focused, uint32_t hz, BOOL pulse) {
+        reports++;
+        if (pulse) pulses++;
+    };
+    view.vsyncTickHandler = ^(uint64_t timestamp, uint32_t hz) {
+        CHECK(hz == 75, "Unexpected VSync rate %u", hz);
+        ticks++;
+    };
+    [view updateWindowVisibility];
+    CHECK(reports == 1, "Deliver initial visibility even if the view was attached before its handler");
+    [view setVsyncArmed:YES targetHz:75];
+    CHECK([[view frameDiagnostics][@"VsyncRunning"] boolValue], "Armed foreground must run without recent frames");
+    [view handleVsyncDisplayLinkTickFromCADisplayLink:YES];
+    [view noteGuestInputPulse];
+    [view noteGuestInputPulse];
+    CHECK(pulses == 1 && ticks == 1, "Coalesce continuous motion, forward every armed tick");
+    [view noteGuestInputPulseForced:YES];
+    CHECK(pulses == 2, "A button press must bypass motion throttling");
+
+    for (int i = 0; i < 2; i++) {
+        view.focused = i == 1;
+        view.visible = i == 0;
+        [view updateWindowVisibility];
+        CHECK(![[view frameDiagnostics][@"VsyncRunning"] boolValue], "Pause on focus loss or occlusion");
+        [view handleVsyncDisplayLinkTickFromCADisplayLink:YES];
+        CHECK(ticks == 1 + i, "A late callback must not send a background tick");
+        view.visible = view.focused = YES;
+        [view updateWindowVisibility];
+        [view noteGuestInputPulse];
+        [view handleVsyncDisplayLinkTickFromCADisplayLink:YES];
+        CHECK(pulses == 3 + i && ticks == 2 + i, "Forward the first pulse and tick immediately on return");
+    }
+    [view setValue:@(CACurrentMediaTime()) forKey:@"lastFrameSubmittedAt"];
+    view.focused = NO;
+    [view setVsyncArmed:NO targetHz:0];
+    CHECK(![[view frameDiagnostics][@"VsyncRunning"] boolValue], "Recent frames must not restart a background link");
+    [view updateWindowVisibility];
+    [view setValue:@(CACurrentMediaTime()) forKey:@"lastInputPulseAt"];
+    view.focused = YES;
+    [view noteGuestInputPulse];
+    CHECK(pulses == 5, "A focus-return event can precede the window notification");
+    [view setValue:@(CACurrentMediaTime() - 0.040) forKey:@"lastInputPulseAt"];
+    [view noteGuestInputPulse];
+    CHECK(pulses == 6, "Motion after a short pause must not wait for the old 80 ms interval");
+}
 
 @interface VIMSession (TDDPrivate)
 - (void)installInputHandler;
@@ -432,6 +498,7 @@ int main(void) { @autoreleasepool {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     CheckQueuedSettingsInEditor();
     CheckPreferenceNotifications();
+    CheckFocusedVsync();
 
     // --- 3(a) Windows Natural Scrolling & momentumPhase cancellation ---
     VIMMetalView *view = [[VIMMetalView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
@@ -1132,6 +1199,9 @@ int main(void) { @autoreleasepool {
         CHECK([hzView currentHostRefreshHz] == 75,
               "currentHostRefreshHz after 144->75 must be 75, got %u", [hzView currentHostRefreshHz]);
         CHECK(tools.hostRefreshHz == 75, "vmwareTools.hostRefreshHz must update to 75, got %u", tools.hostRefreshHz);
+        [hzSession installInputHandler];
+        VIMInputCoalescer *motion = [hzSession valueForKey:@"inputCoalescer"];
+        CHECK(motion.minDispatchInterval == 0.004, "75 Hz must allow 250 Hz motion dispatch");
         CHECK([[hzSession valueForKey:@"lastRequestedRefreshMHz"] unsignedIntValue] == 75000u,
               "lastRequestedRefreshMHz must update to 75000");
 
@@ -1158,6 +1228,7 @@ int main(void) { @autoreleasepool {
         CHECK([hzView currentHostRefreshHz] == 120,
               "currentHostRefreshHz after 75->120 must be 120, got %u", [hzView currentHostRefreshHz]);
         CHECK(tools.hostRefreshHz == 120, "vmwareTools.hostRefreshHz must update to 120, got %u", tools.hostRefreshHz);
+        CHECK(motion.minDispatchInterval == 0.004, "Switching screens must preserve the 4 ms motion interval");
         CHECK([[hzSession valueForKey:@"lastRequestedRefreshMHz"] unsignedIntValue] == 120000u,
               "lastRequestedRefreshMHz must update to 120000");
 
@@ -1233,7 +1304,6 @@ int main(void) { @autoreleasepool {
         NSMutableArray<void (^)(void)> *pendingDone = [NSMutableArray array];
 
         VIMInputCoalescer *coalescer = [VIMInputCoalescer new];
-        coalescer.minDispatchInterval = 0.008;
         coalescer.clockProvider = ^NSTimeInterval { return mockNow; };
         coalescer.dispatchHandler = ^(NSArray<NSDictionary *> *evBatch, void (^done)(void)) {
             [batches addObject:evBatch];
@@ -1274,6 +1344,22 @@ int main(void) { @autoreleasepool {
         [pendingDone removeObjectAtIndex:0];
         done2();
         CHECK(coalescer.inFlightCount == 0 && !coalescer.hasPendingPointerMove, "Coalescer idle after drain");
+
+        // With immediate QMP replies, a 1 kHz stream still sends only the
+        // latest position every 4 ms. Use a small offset at the boundary
+        // to avoid cancellation when subtracting the mock timestamps.
+        [batches removeAllObjects];
+        NSTimeInterval start = mockNow + 0.020;
+        for (int i = 0; i <= 8; i++) {
+            mockNow = start + i * 0.001001;
+            [coalescer enqueueEvents:@[@{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @(i)}}]];
+            CHECK(batches.count == 1 + i / 4 && [batches.lastObject[0][@"data"][@"value"] isEqual:@(i - i % 4)],
+                  "Unexpected motion dispatch at sample %d", i);
+            if (pendingDone.count) {
+                pendingDone.firstObject();
+                [pendingDone removeAllObjects];
+            }
+        }
 
         // 2) Pure rel moves accumulate dx/dy without loss
         [batches removeAllObjects];
@@ -1415,7 +1501,6 @@ int main(void) { @autoreleasepool {
             NSMutableArray<NSDictionary *> *emitted = [NSMutableArray array];
             NSMutableArray<void (^)(void)> *stressDone = [NSMutableArray array];
             VIMInputCoalescer *sc = [VIMInputCoalescer new];
-            sc.minDispatchInterval = 0.008;
             sc.clockProvider = ^NSTimeInterval { return stressNow; };
             sc.dispatchHandler = ^(NSArray<NSDictionary *> *evBatch, void (^done)(void)) {
                 [emitted addObjectsFromArray:evBatch];

@@ -432,7 +432,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 
 - (instancetype)init {
     if ((self = [super init])) {
-        _minDispatchInterval = 0.008;
+        // Sample motion independently of display refresh. Keep QMP backpressure
+        // for high-polling mice even when a reply takes longer than 4 ms.
+        _minDispatchInterval = 0.004;
     }
     return self;
 }
@@ -1629,10 +1631,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [session.displayConnection requestWindowVisible:visible focused:focused hostHz:hostHz inputPulse:inputPulse];
         if(hostHz>=24&&hostHz<=240) {
             [session.vmwareTools setHostRefreshHz:hostHz];
-            if(session.inputCoalescer) {
-                NSTimeInterval frameInterval=1.0/(double)hostHz;
-                session.inputCoalescer.minDispatchInterval=MAX(0.004,MIN(0.0167,frameInterval));
-            }
         }
         [session updateVMActivity];
     };
@@ -4793,8 +4791,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (VIMInputCoalescer *)ensureInputCoalescer {
     if(!self.inputCoalescer) {
         VIMInputCoalescer *coalescer=[VIMInputCoalescer new];
-        uint32_t hz=self.displayView?[self.displayView currentHostRefreshHz]:120;
-        if(hz>=24&&hz<=240)coalescer.minDispatchInterval=MAX(0.004,MIN(0.0167,1.0/(double)hz));
         __weak VIMSession *weakSelf=self;
         coalescer.dispatchHandler=^(NSArray<NSDictionary *> *dispatchEvents,void (^done)(void)){
             VIMSession *session=weakSelf;

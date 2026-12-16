@@ -6,6 +6,12 @@ Run x86 and x86-64 Windows (`XP`, `Vista`, `7`, `8`, `10`, `11`, `Server`) on Ap
 
 ![ChimeraVM Geekbench 7 Benchmarks vs. Intel Core i9-12900K and Native Apple M5 Pro](docs/benchmarks.svg)
 
+## Low-Latency Input & VSync
+
+`usb-tablet` supports 1000 Hz polling. `VIMInputCoalescer` uses a 4 ms minimum interval for pointer motion, independent of display refresh. When the guest enables SVGA IRQ `0x100`, a visible, focused VM keeps hardware VSync at the host refresh rate even between drags. Unfocused, occluded and minimized windows throttle VSync to save power.
+
+For experimental high-Hz VSync on Windows 10/11 x64, use [the patcher](Source/tools/patch-vm3dmp-hwvsync.py) on a supported stock `vm3dmp.sys`, then test-sign and install the patched driver in the guest. See [setup and verification](docs/win11-vsync.md) before changing the driver.
+
 ## Download the Latest Build
 
 Every push automatically builds the latest macOS Apple Silicon app in GitHub Actions:

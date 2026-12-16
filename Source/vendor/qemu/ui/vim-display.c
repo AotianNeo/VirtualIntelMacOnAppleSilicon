@@ -64,8 +64,6 @@ typedef struct VIMDisplay {
     uint64_t explicit_refresh_ns;
     uint32_t host_hz;
     uint64_t cur_refresh_ns;
-    int64_t last_input_ns;
-    int64_t last_2d_update_ns;
 
     bool vsync_arm_dirty;
     uint32_t vsync_arm_pending_val;
@@ -189,46 +187,25 @@ static void vim_guest_compute_cb(bool active, void *opaque)
     }
 }
 
-static void vim_update_dcl_refresh(VIMDisplay *s, int64_t now_ns)
+static void vim_update_dcl_refresh(VIMDisplay *s)
 {
-    uint64_t active_ns;
     uint64_t target_ns;
-    bool input_recent;
-    bool zc_active;
 
     if (!s || !s->dcl.con) {
         return;
     }
-    if (s->has_explicit_refresh_ms) {
-        active_ns = s->explicit_refresh_ns;
-    } else {
-        uint32_t hz = s->host_hz >= 24 && s->host_hz <= 240 ? s->host_hz : 60;
-        active_ns = 1000000000ULL / hz;
-    }
-    input_recent = s->window_visible && s->last_input_ns > 0 &&
-                   now_ns >= s->last_input_ns &&
-                   (now_ns - s->last_input_ns) < 350000000LL;
-    zc_active = qemu_metal_zc_is_active();
 
-    if (zc_active) {
-        if (input_recent) {
-            target_ns = active_ns;
-        } else if (s->window_visible && s->window_focused) {
-            target_ns = 1000000000ULL;
-        } else {
-            target_ns = 3000000000ULL;
-        }
+    /* The console refresh timer is separate from the guest VBlank IRQ.
+     * Keep foreground scanout ready even before the first input pulse. */
+    if (s->window_visible && s->window_focused) {
+        uint32_t hz = s->host_hz >= 24 && s->host_hz <= 240 ? s->host_hz : 60;
+        target_ns = s->has_explicit_refresh_ms ? s->explicit_refresh_ns
+                                               : 1000000000ULL / hz;
+    } else if (qemu_metal_zc_is_active()) {
+        /* Completed zero-copy frames already notify the bridge directly. */
+        target_ns = 3000000000ULL;
     } else {
-        bool upd_recent = s->window_visible && s->last_2d_update_ns > 0 &&
-                          now_ns >= s->last_2d_update_ns &&
-                          (now_ns - s->last_2d_update_ns) < 1200000000LL;
-        if (s->window_visible && (input_recent || upd_recent)) {
-            target_ns = active_ns;
-        } else if (s->window_visible) {
-            target_ns = 100000000ULL;
-        } else {
-            target_ns = 1000000000ULL;
-        }
+        target_ns = s->window_visible ? 100000000ULL : 1000000000ULL;
     }
 
     if (s->cur_refresh_ns != target_ns ||
@@ -595,14 +572,12 @@ static void vim_read(void *opaque)
                 m->reserved > 1) {
                 vim_fail("invalid visibility message");
             }
-            int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
             bool prev_visible = s->window_visible;
             s->window_visible = (m->width != 0);
             s->window_focused = (m->height != 0);
             qemu_metal_zc_set_visible(s->window_visible);
             qemu_host_focus_set(s->window_focused);
             if (m->reserved != 0) {
-                s->last_input_ns = now_ns;
                 qemu_host_vsync_note_input();
             }
             if (m->stride >= 24 && m->stride <= 240) {
@@ -624,7 +599,7 @@ static void vim_read(void *opaque)
                 s->dirty = true;
                 vim_kick(s);
             }
-            vim_update_dcl_refresh(s, now_ns);
+            vim_update_dcl_refresh(s);
         } else if (m->operation == APPLE_GFX_APP_VSYNC_TICK) {
             if (m->height || m->stride || m->reserved ||
                 (m->width != 0 && (m->width < 24 || m->width > 240))) {
@@ -664,7 +639,6 @@ static void vim_update(DisplayChangeListener *dcl, int x, int y, int w, int h)
         s->occluded_2d_dirty = true;
         return;
     }
-    s->last_2d_update_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     s->dirty = true;
     vim_kick(s);
     if (s->timing && w > 0 && h > 0) {
@@ -677,7 +651,6 @@ static void vim_switch(DisplayChangeListener *dcl, DisplaySurface *surface)
 {
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
     (void)surface;
-    s->last_2d_update_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     if (!s->window_visible) {
         s->occluded_2d_dirty = true;
     } else {
@@ -765,12 +738,12 @@ static void vim_refresh_work(DisplayChangeListener *dcl)
 static void vim_refresh(DisplayChangeListener *dcl)
 {
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     if (!s->timing) {
         vim_refresh_work(dcl);
-        vim_update_dcl_refresh(s, now);
+        vim_update_dcl_refresh(s);
         return;
     }
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     if (!s->timing_start) {
         s->timing_start = now;
     }
@@ -784,7 +757,7 @@ static void vim_refresh(DisplayChangeListener *dcl)
     s->refreshes++;
     vim_refresh_work(dcl);
     uint64_t end = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    vim_update_dcl_refresh(s, (int64_t)end);
+    vim_update_dcl_refresh(s);
     s->refresh_work_ns += end - now;
     if (end - s->timing_start >= 2 * NANOSECONDS_PER_SECOND) {
         /* Aggregate at most once per two seconds. Includes actual callback

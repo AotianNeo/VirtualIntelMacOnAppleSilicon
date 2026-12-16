@@ -341,7 +341,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
                !atomic_load_explicit(&_usingFallbackCVDisplayLinkAtomic, memory_order_acquire)) {
         return;
     }
-    BOOL armed = atomic_load_explicit(&_vsyncArmedAtomic, memory_order_relaxed);
+    BOOL armed = atomic_load_explicit(&_vsyncArmedAtomic, memory_order_acquire);
     uint32_t hostHz = atomic_load_explicit(&_vsyncHostHzAtomic, memory_order_relaxed);
     if (armed) {
         uint64_t nowNs = VIMMonotonicTimeNs();
@@ -719,10 +719,14 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     atomic_store_explicit(&_vsyncHostHzAtomic, hostHz, memory_order_relaxed);
     if(!self.window || !self.window.visible || self.window.miniaturized)[self cancelPendingSurface];
     [self updateDisplayLinkPauseState];
+    // The view can join an already-key window before the session installs
+    // its handler. The first report must still reach the display socket.
+    if(!self.windowVisibilityChanged)return;
     if(self.hasReportedWindowVisibility &&
        self.lastReportedVisible==visible &&
        self.lastReportedFocused==focused &&
        self.lastReportedHostHz==hostHz)return;
+    if(self.lastReportedVisible!=visible || self.lastReportedFocused!=focused)self.lastInputPulseAt=0;
     self.hasReportedWindowVisibility=YES;
     self.lastReportedVisible=visible;
     self.lastReportedFocused=focused;
@@ -730,19 +734,21 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(self.windowVisibilityChanged)self.windowVisibilityChanged(visible,focused,hostHz,NO);
 }
 - (void)noteGuestInputPulseForced:(BOOL)forced {
-    if(![self isWindowVisiblyPresented])return;
+    if(!self.windowVisibilityChanged || ![self isWindowVisiblyPresented])return;
     CFTimeInterval now=CACurrentMediaTime();
-    CFTimeInterval minInterval=forced?0.016:0.08;
-    if(self.lastInputPulseAt>0 && (now-self.lastInputPulseAt)<minInterval)return;
-    self.lastInputPulseAt=now;
-    BOOL visible=[self isWindowVisiblyPresented];
     BOOL focused=[self isWindowFocused];
+    // A mouse event may precede the key-window notification. Only coalesce
+    // motion hints within one focus session, never a press or wake-up.
+    BOOL transition=!self.lastReportedVisible || self.lastReportedFocused!=focused;
+    if(!forced && !transition && self.lastInputPulseAt>0 && now-self.lastInputPulseAt<0.016)return;
+    if(transition)[self updateDisplayLinkPauseState];
+    self.lastInputPulseAt=now;
     uint32_t hostHz=[self currentHostRefreshHz];
     self.hasReportedWindowVisibility=YES;
-    self.lastReportedVisible=visible;
+    self.lastReportedVisible=YES;
     self.lastReportedFocused=focused;
     self.lastReportedHostHz=hostHz;
-    if(self.windowVisibilityChanged)self.windowVisibilityChanged(visible,focused,hostHz,YES);
+    if(self.windowVisibilityChanged)self.windowVisibilityChanged(YES,focused,hostHz,YES);
 }
 - (void)noteGuestInputPulse {
     [self noteGuestInputPulseForced:NO];
@@ -764,15 +770,10 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 }
 - (void)setVsyncArmed:(BOOL)armed targetHz:(uint32_t)targetHz {
     NSAssert(NSThread.isMainThread,@"VSync arming is main-thread owned");
+    if(_vsyncArmed!=armed)self.lastInputPulseAt=0;
     _vsyncArmed=armed;
     _vsyncTargetHz=armed?(targetHz>=24&&targetHz<=240?targetHz:[self currentHostRefreshHz]):0;
     atomic_store_explicit(&_vsyncTargetHzAtomic, _vsyncTargetHz, memory_order_relaxed);
-    atomic_store_explicit(&_vsyncArmedAtomic, armed, memory_order_release);
-    atomic_store_explicit(&_vsyncHostHzAtomic, [self currentHostRefreshHz], memory_order_relaxed);
-    if (!armed) atomic_store_explicit(&_lastVsyncTickNsAtomic, 0, memory_order_relaxed);
-    if(armed && [self isWindowVisiblyPresented] && !self.displaySleeping) {
-        [self ensureDisplayLinkCreated];
-    }
     [self updateDisplayLinkPauseState];
 }
 - (void)ensureDisplayLinkCreated {
@@ -823,12 +824,19 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (void)updateDisplayLinkPauseState {
     uint32_t hostHz=[self currentHostRefreshHz];
     atomic_store_explicit(&_vsyncHostHzAtomic, hostHz, memory_order_relaxed);
-    BOOL visible=[self isWindowVisiblyPresented] && !self.displaySleeping;
-    BOOL armed=self.vsyncArmed && visible;
-    BOOL promo=!armed && visible && hostHz>60 && (self.targetRefreshRateHz==0 || self.targetRefreshRateHz>60) &&
+    BOOL foreground=[self isWindowVisiblyPresented] && [self isWindowFocused] && !self.displaySleeping;
+    // Keep the guest request across transitions, but gate callbacks locally
+    // before the asynchronous pause and QEMU's disarm message arrive.
+    BOOL armed=self.vsyncArmed && foreground;
+    atomic_store_explicit(&_vsyncArmedAtomic, armed, memory_order_release);
+    if(!armed)atomic_store_explicit(&_lastVsyncTickNsAtomic, 0, memory_order_relaxed);
+    BOOL promo=!armed && foreground && hostHz>60 && (self.targetRefreshRateHz==0 || self.targetRefreshRateHz>60) &&
         (CACurrentMediaTime()-self.lastFrameSubmittedAt)<=0.5;
     atomic_store_explicit(&_promotionActiveAtomic, promo, memory_order_relaxed);
     BOOL shouldRun=armed || promo;
+    if(shouldRun && !self.vsyncRunning) {
+        atomic_store_explicit(&_caDisplayLinkTickedAtomic, NO, memory_order_release);
+    }
     self.vsyncRunning=shouldRun;
     NSScreen *screen=self.window.screen;
     CGDirectDisplayID screenID=screen?[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]:CGMainDisplayID();
@@ -874,7 +882,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         if(!link)return;
         float maxHz=(float)hostHz;
         float prefHz=armed?(float)MIN(hostHz,MAX((uint32_t)24,self.vsyncTargetHz?:hostHz)):maxHz;
-        float minHz=MIN(prefHz, armed?(float)MIN((uint32_t)60, (uint32_t)prefHz):60.0f);
+        float minHz=armed?prefHz:60.0f;
         CAFrameRateRange range=CAFrameRateRangeMake(minHz, maxHz, prefHz);
         void (^apply)(void)=^{
             link.preferredFrameRateRange=range;
@@ -1082,6 +1090,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (BOOL)displaySleeping {return _displaySleeping||_guestDisplaySleeping;}
 - (void)retireSleepingFrame {
     if(self.displaySleeping) {
+        self.lastInputPulseAt=0;
         self.displayEpoch++;
         self.lastPresentedTexture=nil;
         self.lastGuestTexture=nil;
