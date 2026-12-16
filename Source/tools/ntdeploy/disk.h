@@ -45,10 +45,10 @@ void verify_layout(const Layout *disk);
 void verify_ntfs(Partition p);
 void install_boot(const Layout *disk, int arch, const char *scratch, const char *bootsect);
 int nt5_probe_iso(const char *mountpoint, NT5Image out[4]);
-uint64_t nt5_estimate_bytes(const char *mountpoint, const NT5Image *img);
+uint64_t nt5_estimate_bytes(const char *mountpoint, const NT5Image *img, bool cache_source);
 void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *img,
-                    const char *scratch_dir, volatile sig_atomic_t *cancelled);
-void nt5_verify_disk(const Layout *disk, const NT5Image *img);
+                    const char *scratch_dir, bool cache_source, volatile sig_atomic_t *cancelled);
+void nt5_verify_disk(const Layout *disk, const NT5Image *img, bool cache_source);
 
 typedef struct {
     char ansi_cp[16];        // e.g. "1252", "936"

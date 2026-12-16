@@ -252,8 +252,21 @@ static enum wimlib_progress_status progress(enum wimlib_progress_msg m,
 }
 int main(int argc,char **argv)
 {
-    if (!(argc==3 && !strcmp(argv[1],"--list")) && argc!=6)
-        fail("usage: vim-deploy --list IMAGE | IMAGE INDEX bios|uefi32|uefi64 GiB NEW.qcow2");
+    bool cache_source=false;
+    int argi=1;
+    if (argi<argc && !strcmp(argv[argi],"--cache-source")) {
+        cache_source=true;
+        argi++;
+    }
+    int rem=argc-argi;
+    bool list_only=(rem==2 && !cache_source && !strcmp(argv[argi],"--list"));
+    if (!list_only && rem!=5)
+        fail("usage: vim-deploy --list IMAGE | [--cache-source] IMAGE INDEX bios|uefi32|uefi64 GiB NEW.qcow2");
+    const char *image_arg=list_only?argv[argi+1]:argv[argi];
+    const char *index_arg=list_only?NULL:argv[argi+1];
+    const char *mode_arg=list_only?NULL:argv[argi+2];
+    const char *gib_arg=list_only?NULL:argv[argi+3];
+    const char *out_arg=list_only?NULL:argv[argi+4];
     umask(077); setlocale(LC_ALL,"");
     signal(SIGPIPE,SIG_IGN);
     signal(SIGINT,cancel); signal(SIGTERM,cancel);
@@ -261,9 +274,9 @@ int main(int argc,char **argv)
     check(mkdtemp(tmp)!=NULL,"private directory");
     strlcpy(dir,tmp,sizeof(dir)); owner=getpid(); atexit(cleanup);
     path(sockpath,dir,"nbd"); path(hive,dir,"BCD");
-    media(argc==3?argv[2]:argv[1]);
+    media(image_arg);
     if (nt5_count>0) {
-        if (argc==3) {
+        if (list_only) {
             for (int i=0;i<nt5_count;i++) {
                 const NT5Image *im=&nt5_images[i];
                 printf("%d\t%d\t%d\t%d\t%d\t",im->index,im->arch,im->major,im->minor,im->build);
@@ -273,19 +286,19 @@ int main(int argc,char **argv)
             }
             return 0;
         }
-        int index=number(argv[2],"index",(unsigned)nt5_count);
+        int index=number(index_arg,"index",(unsigned)nt5_count);
         check(index>0,"index");
         const NT5Image *im=&nt5_images[index-1];
-        if (!firmware_supported(im->major,im->minor,im->arch,argv[3]))
+        if (!firmware_supported(im->major,im->minor,im->arch,mode_arg))
             fail("unsupported image or firmware mismatch (NT %d.%d, arch %d, %s)",
-                 im->major,im->minor,im->arch,argv[3]);
-        uint64_t bytes=number(argv[4],"disk GiB",2048)*(1ULL<<30);
+                 im->major,im->minor,im->arch,mode_arg);
+        uint64_t bytes=number(gib_arg,"disk GiB",2048)*(1ULL<<30);
         Layout l=plan(bytes,false,im->major);
-        uint64_t need=nt5_estimate_bytes(mountpoint,im);
+        uint64_t need=nt5_estimate_bytes(mountpoint,im,cache_source);
         if (need*3>l.windows.bytes-256*MiB) fail("insufficient Windows partition");
         struct stat st;
-        if (!lstat(argv[5],&st) || errno!=ENOENT) fail("destination must be new");
-        const char *ext=strrchr(argv[5],'.');
+        if (!lstat(out_arg,&st) || errno!=ENOENT) fail("destination must be new");
+        const char *ext=strrchr(out_arg,'.');
         if (!ext || (strcasecmp(ext,".qcow2") && strcasecmp(ext,".raw"))) fail("use .qcow2 or .raw");
         char *format=strcasecmp(ext,".raw")?"qcow2":"raw";
         char tool[PATH_MAX],nbd[PATH_MAX],self[PATH_MAX],bin[PATH_MAX],sz[32];
@@ -295,28 +308,31 @@ int main(int argc,char **argv)
         path(tool,bin,"qemu-img"); path(nbd,bin,"qemu-nbd");
         snprintf(sz,sizeof(sz),"%llu",(unsigned long long)bytes);
         char candidate[PATH_MAX];
-        check(snprintf(candidate,sizeof(candidate),"%s.tmp.XXXXXX",argv[5])<(int)sizeof(candidate),"output path");
+        check(snprintf(candidate,sizeof(candidate),"%s.tmp.XXXXXX",out_arg)<(int)sizeof(candidate),"output path");
         int fd=mkstemp(candidate);
         check(fd>=0,"stage disk"); close(fd);
         strlcpy(stage,candidate,sizeof(stage));
         printf("VIMARCH %s\n",im->arch?"x64":"x86");
+        if (!cache_source) printf("VIMMOUNTISO 1\n");
+        fflush(stdout);
         report_progress("partition",0,0);
-        report_detail("Allocating %s GiB %s virtual disk (%s)",argv[4],format,im->name);
+        report_detail("Allocating %s GiB %s virtual disk (%s)",gib_arg,format,im->name);
         run((char *[]){tool,"create","-q","-f",format,stage,sz,NULL});
         server=launch((char *[]){nbd,"--socket",sockpath,"--format",format,"--cache=writeback",stage,NULL});
         nbd_open(sockpath,bytes);
-        fprintf(stderr,"NT %d.%d.%d %s %s (%s), Windows start LBA %llu\n",
-                im->major,im->minor,im->build,im->arch?"x64":"x86",argv[3],
-                im->arch_dir,(unsigned long long)(l.windows.start/512));
+        fprintf(stderr,"NT %d.%d.%d %s %s (%s, %s), Windows start LBA %llu\n",
+                im->major,im->minor,im->build,im->arch?"x64":"x86",mode_arg,
+                im->arch_dir,cache_source?"cached $WIN_NT$.~LS":"mounted ISO",
+                (unsigned long long)(l.windows.start/512));
         report_detail("Writing MBR partition table (Windows NTFS at LBA %llu)",
                       (unsigned long long)(l.windows.start/512));
         write_layout(&l,NULL);
         report_detail("Formatting NTFS 3.1 Windows volume (4 KiB clusters)");
         format_ntfs(l.windows,"Windows");
-        nt5_deploy_iso(&l,mountpoint,im,dir,&cancelled);
+        nt5_deploy_iso(&l,mountpoint,im,dir,cache_source,&cancelled);
         report_progress("verify",0,0);
         verify_layout(&l);
-        nt5_verify_disk(&l,im);
+        nt5_verify_disk(&l,im,cache_source);
         nbd_close();
         int success=wait_for(server); server=0;
         check(success,"qemu-nbd close");
@@ -325,19 +341,19 @@ int main(int argc,char **argv)
             run((char *[]){tool,"check","-q","-f",format,stage,NULL});
         }
         if (cancelled) fail("cancelled");
-        check(!renamex_np(stage,argv[5],RENAME_EXCL),"publish new disk");
+        check(!renamex_np(stage,out_arg,RENAME_EXCL),"publish new disk");
         stage[0]=0;
         report_detail("Deployment complete - ready for Windows GUI Setup");
-        fprintf(stderr,"Created %s\n",argv[5]);
+        fprintf(stderr,"Created %s\n",out_arg);
         return 0;
     }
     wcheck(wimlib_global_init(WIMLIB_INIT_FLAG_ASSUME_UTF8));
     wimlib_set_print_errors(true);
     WIMStruct *w=NULL;
-    wcheck(wimlib_open_wim(source,argc==3?0:WIMLIB_OPEN_FLAG_CHECK_INTEGRITY,&w));
+    wcheck(wimlib_open_wim(source,list_only?0:WIMLIB_OPEN_FLAG_CHECK_INTEGRITY,&w));
     struct wimlib_wim_info info;
     wcheck(wimlib_get_wim_info(w,&info));
-    if (argc==3) {
+    if (list_only) {
         for (unsigned i=1;i<=info.image_count;i++) {
             const char *keys[]={"WINDOWS/ARCH","WINDOWS/VERSION/MAJOR","WINDOWS/VERSION/MINOR",
                                 "WINDOWS/VERSION/BUILD","NAME"};
@@ -351,24 +367,24 @@ int main(int argc,char **argv)
         }
         wimlib_free(w); return 0;
     }
-    int index=number(argv[2],"index",info.image_count);
+    int index=number(index_arg,"index",info.image_count);
     check(index>0,"index");
     int major=number(prop(w,index,"WINDOWS/VERSION/MAJOR"),"NT major",10);
     int minor=number(prop(w,index,"WINDOWS/VERSION/MINOR"),"NT minor",99);
     int arch=number(prop(w,index,"WINDOWS/ARCH"),"architecture",9);
-    if (!firmware_supported(major,minor,arch,argv[3]))
+    if (!firmware_supported(major,minor,arch,mode_arg))
         fail("unsupported image or firmware mismatch (NT %d.%d, arch %d, %s)",
-             major,minor,arch,argv[3]);
-    bool gpt=strcmp(argv[3],"bios")!=0;
-    uint64_t bytes=number(argv[4],"disk GiB",2048)*(1ULL<<30);
+             major,minor,arch,mode_arg);
+    bool gpt=strcmp(mode_arg,"bios")!=0;
+    uint64_t bytes=number(gib_arg,"disk GiB",2048)*(1ULL<<30);
     Layout l=plan(bytes,gpt,major);
     const char *size=prop(w,index,"TOTALBYTES");
     if (*size && strtoull(size,NULL,10)>l.windows.bytes-256*MiB) fail("insufficient Windows partition");
     wcheck(wimlib_iterate_dir_tree(w,index,"/",WIMLIB_ITERATE_DIR_TREE_FLAG_RECURSIVE |
             WIMLIB_ITERATE_DIR_TREE_FLAG_RESOURCES_NEEDED,inspect,NULL));
     struct stat st;
-    if (!lstat(argv[5],&st) || errno!=ENOENT) fail("destination must be new");
-    const char *ext=strrchr(argv[5],'.');
+    if (!lstat(out_arg,&st) || errno!=ENOENT) fail("destination must be new");
+    const char *ext=strrchr(out_arg,'.');
     if (!ext || (strcasecmp(ext,".qcow2") && strcasecmp(ext,".raw"))) fail("use .qcow2 or .raw");
     char *format=strcasecmp(ext,".raw")?"qcow2":"raw";
     char tool[PATH_MAX],nbd[PATH_MAX],self[PATH_MAX],bin[PATH_MAX],sz[32];
@@ -378,19 +394,19 @@ int main(int argc,char **argv)
     path(tool,bin,"qemu-img"); path(nbd,bin,"qemu-nbd");
     snprintf(sz,sizeof(sz),"%llu",(unsigned long long)bytes);
     char candidate[PATH_MAX];
-    check(snprintf(candidate,sizeof(candidate),"%s.tmp.XXXXXX",argv[5])<(int)sizeof(candidate),"output path");
+    check(snprintf(candidate,sizeof(candidate),"%s.tmp.XXXXXX",out_arg)<(int)sizeof(candidate),"output path");
     int fd=mkstemp(candidate);
     check(fd>=0,"stage disk"); close(fd);
     strlcpy(stage,candidate,sizeof(stage));
     printf("VIMARCH %s\n",arch?"x64":"x86");
     report_progress("partition",0,0);
     report_detail("Allocating %s GiB %s disk (%llu entries in WIM image %d)",
-                  argv[4],format,(unsigned long long)wim_entry_count,index);
+                  gib_arg,format,(unsigned long long)wim_entry_count,index);
     run((char *[]){tool,"create","-q","-f",format,stage,sz,NULL});
     server=launch((char *[]){nbd,"--socket",sockpath,"--format",format,"--cache=writeback",stage,NULL});
     nbd_open(sockpath,bytes);
     fprintf(stderr,"NT %d.%d %s %s, Windows start LBA %llu\n",major,minor,
-        arch?"x64":"x86",argv[3],(unsigned long long)(l.windows.start/512));
+        arch?"x64":"x86",mode_arg,(unsigned long long)(l.windows.start/512));
     report_detail("Writing %s partition table (Windows at LBA %llu)",
                   gpt?"GPT/ESP":"MBR",(unsigned long long)(l.windows.start/512));
     write_layout(&l,NULL);
@@ -418,9 +434,9 @@ int main(int argc,char **argv)
         run((char *[]){tool,"check","-q","-f",format,stage,NULL});
     }
     if (cancelled) fail("cancelled");
-    check(!renamex_np(stage,argv[5],RENAME_EXCL),"publish new disk");
+    check(!renamex_np(stage,out_arg,RENAME_EXCL),"publish new disk");
     stage[0]=0;
     report_detail("Deployment complete - ready for Windows boot");
-    fprintf(stderr,"Created %s\n",argv[5]);
+    fprintf(stderr,"Created %s\n",out_arg);
     return 0;
 }

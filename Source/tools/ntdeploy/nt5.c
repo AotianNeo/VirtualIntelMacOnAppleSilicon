@@ -2,8 +2,11 @@
 // Offline Windows NT 5.x (2000/XP/Server 2003, x86 & x64) ISO deployment.
 // Performs Stage 1 (Text-Mode Setup) completely offline:
 //   1. Expands TXTSETUP.SIF [WinntDirectories] and [SourceDisksFiles*] into \WINDOWS\
-//      (including kernel, PAE kernel, ACPI APIC MP HAL, NLS, keyboard & boot drivers).
-//   2. Stages local installation media under \$WIN_NT$.~LS\ (auto-cleaned by Stage 2).
+//      (including kernel, PAE kernel, ACPI APIC MP HAL, NLS, keyboard & boot drivers,
+//      DriverCabName CAB fallback, and [asmcabs] WinSxS assemblies).
+//   2. By default leaves Stage 2 installation media on the mounted ISO (\Device\CdRom0,
+//      MsDosInitiated="0"), copying only $OEM$\$$ and $OEM$\$1 into the disk; optional
+//      --cache-source stages local installation media into \$WIN_NT$.~LS\ for disc-free runs.
 //   3. Compiles offline NT5 regf v1.5 registry hives (system, software, default, userdiff)
 //      via nt5_hive.c with SystemSetupInProgress=1 and CmdLine="setup -newsetup".
 //   4. Writes \WINDOWS\system32\$winnt$.inf, real \NTLDR, \NTDETECT.COM, \boot.ini,
@@ -1616,9 +1619,11 @@ static bool key_in_list(const char *key, const char *const *list)
 
 // Generate \WINDOWS\system32\$winnt$.inf matching Stage 1 -> Stage 2 handoff.
 // Preserves ISO WINNT.SIF sections ([UserData], [GuiUnattended], [RegionalSettings],
-// [Identification], etc.) while enforcing hard-disk local-source Stage 2 settings.
+// [Identification], etc.) while enforcing mounted-ISO (\Device\CdRom0) or cached
+// local-source (\$WIN_NT$.~LS) Stage 2 settings.
 static void write_stage2_winnt_inf(ntfs_volume *v, const char *mountpoint,
-                                   const NT5Image *img, const NT5Config *cfg)
+                                   const NT5Image *img, const NT5Config *cfg,
+                                   bool has_oem_dir, bool cache_source)
 {
     static const char *const kOverrideData[] = {
         "floppylessbootpath", "producttype", "standardserverupgrade", "winntupgrade",
@@ -1641,9 +1646,14 @@ static void write_stage2_winnt_inf(ntfs_volume *v, const char *mountpoint,
 
     StrBuf out = {0};
     bool has_unattend_mode = false;
+    bool want_oem_preinstall = has_oem_dir;
     if (existing) {
         char tmp[64];
         has_unattend_mode = inf_get_value(existing, "Unattended", "UnattendMode", tmp, sizeof(tmp)) && tmp[0];
+        if (inf_get_value(existing, "Unattended", "OemPreinstall", tmp, sizeof(tmp)) &&
+            !strcasecmp(tmp, "Yes")) {
+            want_oem_preinstall = true;
+        }
 
         // Preserve non-[Data]/non-[Unattended] sections first (same order as usetup output)
         bool copy_sec = false;
@@ -1682,13 +1692,16 @@ static void write_stage2_winnt_inf(ntfs_volume *v, const char *mountpoint,
         }
     }
 
-    sb_append(&out,
-              "[Unattended]\r\n"
-              "OemPreinstall = \"Yes\"\r\n"
-              "OemSkipEula = \"Yes\"\r\n"
-              "TargetPath = \"\\WINDOWS\"\r\n"
-              "FileSystem = \"LeaveAlone\"\r\n"
-              "WaitForReboot = \"No\"\r\n");
+    char unatt_hdr[512];
+    snprintf(unatt_hdr, sizeof(unatt_hdr),
+             "[Unattended]\r\n"
+             "OemPreinstall = \"%s\"\r\n"
+             "OemSkipEula = \"Yes\"\r\n"
+             "TargetPath = \"\\WINDOWS\"\r\n"
+             "FileSystem = \"LeaveAlone\"\r\n"
+             "WaitForReboot = \"No\"\r\n",
+             want_oem_preinstall ? "Yes" : "No");
+    sb_append(&out, unatt_hdr);
     if (!has_unattend_mode) sb_append(&out, "UnattendMode = \"ProvideDefault\"\r\n");
 
     if (existing) {
@@ -1726,23 +1739,41 @@ static void write_stage2_winnt_inf(ntfs_volume *v, const char *mountpoint,
 
     const char *ptype = (!strcasecmp(cfg->product_type, "ServerNt")) ? "servernt" : "winnt";
     char data_hdr[1024];
-    snprintf(data_hdr, sizeof(data_hdr),
-             "[Data]\r\n"
-             "floppylessbootpath = \"\\Device\\HardDisk0\\partition1\"\r\n"
-             "producttype = \"%s\"\r\n"
-             "standardserverupgrade = \"no\"\r\n"
-             "winntupgrade = \"no\"\r\n"
-             "win9xupgrade = \"no\"\r\n"
-             "win31upgrade = \"no\"\r\n"
-             "sourcepath = \"\\device\\harddisk0\\partition1\\$win_nt$.~ls\"\r\n"
-             "MsDosInitiated = \"1\"\r\n"
-             "FloppyLess = \"1\"\r\n"
-             "UnattendedInstall = \"yes\"\r\n"
-             "AutoPartition = \"1\"\r\n"
-             "EulaComplete = \"1\"\r\n"
-             "UseSignatures = \"yes\"\r\n"
-             "InstallDir = \"\\WINDOWS\"\r\n",
-             ptype);
+    if (cache_source) {
+        snprintf(data_hdr, sizeof(data_hdr),
+                 "[Data]\r\n"
+                 "floppylessbootpath = \"\\Device\\HardDisk0\\partition1\"\r\n"
+                 "producttype = \"%s\"\r\n"
+                 "standardserverupgrade = \"no\"\r\n"
+                 "winntupgrade = \"no\"\r\n"
+                 "win9xupgrade = \"no\"\r\n"
+                 "win31upgrade = \"no\"\r\n"
+                 "sourcepath = \"\\device\\harddisk0\\partition1\\$win_nt$.~ls\"\r\n"
+                 "MsDosInitiated = \"1\"\r\n"
+                 "FloppyLess = \"1\"\r\n"
+                 "UnattendedInstall = \"yes\"\r\n"
+                 "AutoPartition = \"1\"\r\n"
+                 "EulaComplete = \"1\"\r\n"
+                 "UseSignatures = \"yes\"\r\n"
+                 "InstallDir = \"\\WINDOWS\"\r\n",
+                 ptype);
+    } else {
+        snprintf(data_hdr, sizeof(data_hdr),
+                 "[Data]\r\n"
+                 "producttype = \"%s\"\r\n"
+                 "standardserverupgrade = \"no\"\r\n"
+                 "winntupgrade = \"no\"\r\n"
+                 "win9xupgrade = \"no\"\r\n"
+                 "win31upgrade = \"no\"\r\n"
+                 "sourcepath = \"\\device\\cdrom0\\\"\r\n"
+                 "MsDosInitiated = \"0\"\r\n"
+                 "UnattendedInstall = \"yes\"\r\n"
+                 "AutoPartition = \"1\"\r\n"
+                 "EulaComplete = \"1\"\r\n"
+                 "UseSignatures = \"yes\"\r\n"
+                 "InstallDir = \"\\WINDOWS\"\r\n",
+                 ptype);
+    }
     sb_append(&out, data_hdr);
 
     if (existing) {
@@ -1940,7 +1971,7 @@ static bool resolve_oem_dir(const char *mountpoint, const NT5Image *img, char *o
     return false;
 }
 
-uint64_t nt5_estimate_bytes(const char *mountpoint, const NT5Image *img)
+uint64_t nt5_estimate_bytes(const char *mountpoint, const NT5Image *img, bool cache_source)
 {
     uint64_t total = 0;
     const char *folders[] = {"I386", "AMD64", "CMPNENTS", "OEM"};
@@ -1949,7 +1980,7 @@ uint64_t nt5_estimate_bytes(const char *mountpoint, const NT5Image *img)
         if (iso_resolve_ci(mountpoint, folders[i], path, sizeof(path)) && is_directory(path)) {
             uint64_t sz = sum_tree_bytes(path, 0);
             total += sz;
-            if (!strcmp(folders[i], "OEM")) total += sz;
+            if (cache_source && !strcmp(folders[i], "OEM")) total += sz;
         }
     }
     char oem_path[PATH_MAX];
@@ -1959,7 +1990,7 @@ uint64_t nt5_estimate_bytes(const char *mountpoint, const NT5Image *img)
 }
 
 void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *img,
-                    const char *scratch_dir, volatile sig_atomic_t *cancelled)
+                    const char *scratch_dir, bool cache_source, volatile sig_atomic_t *cancelled)
 {
     check(!disk->gpt && img->major == 5, "NT5 requires BIOS/MBR layout");
 
@@ -1988,16 +2019,18 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
     parse_source_disk_names(txt_text, img, &dnt);
     parse_stage1_files(txt_text, img, &cfg, &wdt, &dnt, &s1);
 
+    size_t extra_dir_count = cache_source ? 4 : 3;
     select_partition(disk->windows);
-    report_progress("structure", 0, wdt.count + 4);
-    report_detail("Parsing %s/TXTSETUP.SIF (%zu directories, %zu Stage 1 files)",
-                  img->arch_dir, wdt.count, s1.count);
+    report_progress("structure", 0, wdt.count + extra_dir_count);
+    report_detail("Parsing %s/TXTSETUP.SIF (%zu directories, %zu Stage 1 files, %s)",
+                  img->arch_dir, wdt.count, s1.count,
+                  cache_source ? "cached $WIN_NT$.~LS" : "mounted ISO");
 
     ntfs_volume *v = ntfs_mount("@partition", 0);
     check(v != NULL, "mount NTFS for NT5");
     NVolClearCaseSensitive(v);
 
-    // Phase 1: Create Windows directory skeleton ([WinntDirectories] + repair/Temp/WinSxS/$WIN_NT$.~LS)
+    // Phase 1: Create Windows directory skeleton ([WinntDirectories] + repair/Temp/WinSxS)
     uint64_t last_dir_ms = 0;
     for (size_t i = 0; i < wdt.count; i++) {
         if (cancelled && *cancelled) fail("cancelled");
@@ -2009,21 +2042,20 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
         uint64_t now = monotonic_ms();
         if (now - last_dir_ms >= 65) {
             last_dir_ms = now;
-            report_progress("structure", i + 1, wdt.count + 4);
+            report_progress("structure", i + 1, wdt.count + extra_dir_count);
             report_detail("Creating %s", rel);
         }
     }
     static const char *const kExtraDirs[] = {
-        "WINDOWS/repair", "WINDOWS/Temp", "WINDOWS/WinSxS", "$WIN_NT$.~LS/$OEM$", NULL
+        "WINDOWS/repair", "WINDOWS/Temp", "WINDOWS/WinSxS", "$WIN_NT$.~LS/$OEM$"
     };
-    for (size_t i = 0; kExtraDirs[i]; i++) {
+    for (size_t i = 0; i < extra_dir_count; i++) {
         ntfs_inode *d = ntfs_ensure_dir(v, kExtraDirs[i]);
         check(!ntfs_inode_close(d), kExtraDirs[i]);
     }
-    report_progress("structure", wdt.count + 4, wdt.count + 4);
+    report_progress("structure", wdt.count + extra_dir_count, wdt.count + extra_dir_count);
 
-    // Phase 2: Resolve Stage 1 ISO paths & calculate exact combined byte budget
-    // (Stage 1 expansion into \WINDOWS + local source staging into \$WIN_NT$.~LS).
+    // Phase 2: Resolve Stage 1 ISO paths & calculate exact byte budget for what will be copied.
     IsoDirCache cache = {.mountpoint = mountpoint};
     char **s1_host = calloc(s1.count, sizeof(char *));
     bool *s1_comp = calloc(s1.count, sizeof(bool));
@@ -2054,8 +2086,17 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
         s1_resolved++;
     }
 
-    uint64_t ls_bytes = nt5_estimate_bytes(mountpoint, img);
-    uint64_t total_bytes = s1_bytes + ls_bytes;
+    char oem_dir[PATH_MAX];
+    bool has_oem_dir = resolve_oem_dir(mountpoint, img, oem_dir, sizeof(oem_dir));
+    uint64_t extra_bytes = cache_source ? nt5_estimate_bytes(mountpoint, img, true) : 0;
+    if (has_oem_dir) {
+        char sub[PATH_MAX];
+        if (iso_resolve_ci(oem_dir, "$$", sub, sizeof(sub)) && is_directory(sub))
+            extra_bytes += sum_tree_bytes(sub, 0);
+        if (iso_resolve_ci(oem_dir, "$1", sub, sizeof(sub)) && is_directory(sub))
+            extra_bytes += sum_tree_bytes(sub, 0);
+    }
+    uint64_t total_bytes = s1_bytes + extra_bytes;
     uint8_t *io_buf = malloc(kCopyChunk);
     check(io_buf != NULL, "copy buffer");
     CopyCtx ctx = {
@@ -2231,24 +2272,29 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
     }
     iso_cache_free(&cache);
 
-    // Stage local installation media under \$WIN_NT$.~LS so GUI Stage 2 never prompts for CD.
-    report_detail("Staging local Stage 2 source media into \\$WIN_NT$.~LS");
-    const char *folders[] = {"I386", "AMD64", "CMPNENTS", "OEM"};
-    for (size_t i = 0; i < sizeof(folders) / sizeof(*folders); i++) {
-        char host_dir[PATH_MAX];
-        if (!iso_resolve_ci(mountpoint, folders[i], host_dir, sizeof(host_dir)) || !is_directory(host_dir))
-            continue;
-        char dst_ls[128];
-        snprintf(dst_ls, sizeof(dst_ls), "$WIN_NT$.~LS/%s", folders[i]);
-        copy_tree_to_ntfs(v, host_dir, dst_ls, &ctx, 0);
-        if (!strcmp(folders[i], "OEM")) {
-            copy_tree_to_ntfs(v, host_dir, "OEM", &ctx, 0);
+    if (cache_source) {
+        // Optional disc-free mode: stage installation media under \$WIN_NT$.~LS.
+        report_detail("Staging local Stage 2 source media into \\$WIN_NT$.~LS");
+        const char *folders[] = {"I386", "AMD64", "CMPNENTS", "OEM"};
+        for (size_t i = 0; i < sizeof(folders) / sizeof(*folders); i++) {
+            char host_dir[PATH_MAX];
+            if (!iso_resolve_ci(mountpoint, folders[i], host_dir, sizeof(host_dir)) || !is_directory(host_dir))
+                continue;
+            char dst_ls[128];
+            snprintf(dst_ls, sizeof(dst_ls), "$WIN_NT$.~LS/%s", folders[i]);
+            copy_tree_to_ntfs(v, host_dir, dst_ls, &ctx, 0);
+            if (!strcmp(folders[i], "OEM")) {
+                copy_tree_to_ntfs(v, host_dir, "OEM", &ctx, 0);
+            }
         }
+        if (has_oem_dir) {
+            copy_tree_to_ntfs(v, oem_dir, "$WIN_NT$.~LS/$OEM$", &ctx, 0);
+        }
+    } else {
+        report_detail("Stage 2 will read setup media directly from mounted ISO (\\Device\\CdRom0)");
     }
-    char oem_dir[PATH_MAX];
-    if (resolve_oem_dir(mountpoint, img, oem_dir, sizeof(oem_dir))) {
-        copy_tree_to_ntfs(v, oem_dir, "$WIN_NT$.~LS/$OEM$", &ctx, 0);
-        // Also apply $OEM$\$$ -> \WINDOWS and $OEM$\$1 -> \ root just like Text-Mode Setup.
+    if (has_oem_dir) {
+        // Apply $OEM$\$$ -> \WINDOWS and $OEM$\$1 -> \ root just like Text-Mode Setup.
         char sub[PATH_MAX];
         if (iso_resolve_ci(oem_dir, "$$", sub, sizeof(sub)) && is_directory(sub))
             copy_tree_to_ntfs(v, sub, "WINDOWS", &ctx, 0);
@@ -2263,7 +2309,7 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
     }
     if (total_bytes) report_progress("extract", total_bytes, total_bytes);
 
-    apply_ie8_mui_fix(v, mountpoint);
+    if (cache_source) apply_ie8_mui_fix(v, mountpoint);
 
     // Phase 3: Compile offline regf v1.5 registry hives (SYSTEM, SOFTWARE, DEFAULT, userdiff).
     nt5_build_hives(disk, mountpoint, img, txt_text, &cfg, scratch_dir,
@@ -2271,8 +2317,9 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
 
     // Phase 4: Stage 2 handoff files + real \NTLDR + \boot.ini + NT52 boot sectors.
     report_progress("boot", 0, 0);
-    report_detail("Writing WINDOWS/system32/$winnt$.inf and WINDOWS/repair/setup.log");
-    write_stage2_winnt_inf(v, mountpoint, img, &cfg);
+    report_detail("Writing WINDOWS/system32/$winnt$.inf (%s) and WINDOWS/repair/setup.log",
+                  cache_source ? "$WIN_NT$.~LS" : "\\Device\\CdRom0");
+    write_stage2_winnt_inf(v, mountpoint, img, &cfg, has_oem_dir, cache_source);
     write_repair_setup_log(v, img);
     install_stage2_root_boot_files(v, mountpoint, img, load_id);
 
@@ -2285,7 +2332,7 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
     install_nt52_boot_records(disk, mountpoint, img);
 }
 
-void nt5_verify_disk(const Layout *disk, const NT5Image *img)
+void nt5_verify_disk(const Layout *disk, const NT5Image *img, bool cache_source)
 {
     report_detail("Verifying NT52 boot sector, NTLDR, kernel, HAL, and registry hives");
     uint8_t vbr[8192];
@@ -2300,12 +2347,11 @@ void nt5_verify_disk(const Layout *disk, const NT5Image *img)
     check(v != NULL, "reopen NTFS for NT5 verification");
     NVolClearCaseSensitive(v);
 
-    char ls_dosnet[128];
-    snprintf(ls_dosnet, sizeof(ls_dosnet), "$WIN_NT$.~LS/%s/DOSNET.INF", img->arch_dir);
     const char *required[] = {
         "NTLDR",
         "NTDETECT.COM",
         "boot.ini",
+        "WINDOWS/inf/layout.inf",
         "WINDOWS/system32/ntoskrnl.exe",
         "WINDOWS/system32/hal.dll",
         "WINDOWS/system32/smss.exe",
@@ -2322,11 +2368,24 @@ void nt5_verify_disk(const Layout *disk, const NT5Image *img)
         "WINDOWS/system32/drivers/atapi.sys",
         "WINDOWS/system32/drivers/disk.sys",
         "WINDOWS/system32/drivers/ntfs.sys",
-        ls_dosnet
+        "WINDOWS/system32/drivers/cdrom.sys",
+        "WINDOWS/system32/drivers/cdfs.sys",
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(*required); i++) {
         check(ntfs_file_exists(v, required[i]), required[i]);
     }
+    if (cache_source) {
+        char ls_dosnet[128];
+        snprintf(ls_dosnet, sizeof(ls_dosnet), "$WIN_NT$.~LS/%s/DOSNET.INF", img->arch_dir);
+        check(ntfs_file_exists(v, ls_dosnet), ls_dosnet);
+    } else {
+        ntfs_inode *ls_ni = ntfs_pathname_to_inode(v, NULL, "/$WIN_NT$.~LS");
+        if (ls_ni) {
+            ntfs_inode_close(ls_ni);
+            fail("unexpected $WIN_NT$.~LS in mounted-ISO mode");
+        }
+    }
     check(!ntfs_umount(v, 0), "close verified NT5 NTFS");
-    report_detail("NT5 Stage 2 ready: verified boot loader, kernel, drivers, and 4 hives");
+    report_detail("NT5 Stage 2 ready (%s): verified boot loader, kernel, drivers, and 4 hives",
+                  cache_source ? "cached source" : "mounted ISO");
 }

@@ -1626,13 +1626,17 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
             double fraction=fmin(1.0,fmax(0.0,(double)done/total));
             VIMSetDeterminateCreationProgress(bar,fraction);
             NSTimeInterval dt=NSProcessInfo.processInfo.systemUptime-extractStartedAt;
+            BOOL useMB=total<1073741824ULL;
+            NSString *sizeText=useMB
+                ?[NSString localizedStringWithFormat:@"%.1f / %.1f MB",done/1048576.0,total/1048576.0]
+                :[NSString localizedStringWithFormat:@"%.2f / %.2f GiB",done/1073741824.0,total/1073741824.0];
             if(dt>0.25 && done>0) {
                 double mbps=(done/1048576.0)/dt;
-                detail.stringValue=[NSString localizedStringWithFormat:@"%d%%  ·  %.2f / %.2f GiB  ·  %.0f MB/s",
-                    (int)(100*fraction),done/1073741824.0,total/1073741824.0,mbps];
+                detail.stringValue=[NSString localizedStringWithFormat:@"%d%%  ·  %@  ·  %.0f MB/s",
+                    (int)(100*fraction),sizeText,mbps];
             } else {
-                detail.stringValue=[NSString localizedStringWithFormat:@"%d%%  ·  %.2f / %.2f GiB",
-                    (int)(100*fraction),done/1073741824.0,total/1073741824.0];
+                detail.stringValue=[NSString localizedStringWithFormat:@"%d%%  ·  %@",
+                    (int)(100*fraction),sizeText];
             }
         } else if(total>0) {
             double fraction=fmin(1.0,fmax(0.0,(double)done/total));

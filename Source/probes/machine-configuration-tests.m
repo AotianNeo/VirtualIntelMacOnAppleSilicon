@@ -557,5 +557,31 @@ int main(int argc,const char **argv) {@autoreleasepool {
         NSCAssert(![VIMMachine createWindowsGuest:@"winxp" name:@"XP-UEFI-Reject" diskGiB:32 cores:4 memoryMiB:2048 diskBus:@"ide" installerISO:missingISO firmwareMode:@"uefi64" imageIndex:1 library:root qemuImage:qemuImg error:&uefiErr]&&[uefiErr.localizedDescription containsString:@"firmware"],@"XP direct deploy rejects UEFI: %@",uefiErr);
         NSCAssert(![VIMMachine createWindowsGuest:@"winxp" name:@"XP-BIOS-Allow" diskGiB:32 cores:4 memoryMiB:2048 diskBus:@"ide" installerISO:missingISO firmwareMode:@"bios" imageIndex:1 library:root qemuImage:qemuImg error:&biosErr]&&[biosErr.localizedDescription containsString:@"ISO"],@"XP direct deploy accepts BIOS firmware gate: %@",biosErr);
     }
+    // Verify VIMMOUNTISO 1 preserves OpticalMedia on direct deploy (NT5 mounted-ISO mode)
+    // while standard WIM direct deploy (without VIMMOUNTISO 1) leaves OpticalMedia unset.
+    {
+        NSURL *mockBin=[root URLByAppendingPathComponent:@"mock-bin"];
+        [fm createDirectoryAtURL:mockBin withIntermediateDirectories:YES attributes:nil error:nil];
+        NSURL *mockQemu=[mockBin URLByAppendingPathComponent:@"qemu-img"];
+        NSURL *mockDeploy=[mockBin URLByAppendingPathComponent:@"vim-deploy"];
+        NSURL *mockISO=[root URLByAppendingPathComponent:@"mock-xp.iso"];
+        [@"iso" writeToURL:mockISO atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"#!/bin/sh\nexit 0\n" writeToURL:mockQemu atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod(mockQemu.fileSystemRepresentation,0755);
+        NSString *nt5Stub=@"#!/bin/sh\necho 'VIMARCH x86'\necho 'VIMMOUNTISO 1'\necho 'VIMDETAIL Mounted ISO mode'\ntouch \"$5\"\n";
+        [nt5Stub writeToURL:mockDeploy atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod(mockDeploy.fileSystemRepresentation,0755);
+        NSError *mErr=nil;
+        VIMMachine *xpMounted=[VIMMachine createWindowsGuest:@"winxp" name:@"XP-MountISO-Test" diskGiB:32 cores:4 memoryMiB:2048 diskBus:@"ide" installerISO:mockISO firmwareMode:@"bios" imageIndex:1 library:root qemuImage:mockQemu error:&mErr];
+        NSCAssert(xpMounted&&!mErr,@"NT5 mounted-ISO direct deploy succeeds: %@",mErr);
+        NSCAssert([xpMounted.configuration[@"OpticalMedia"] isEqual:mockISO.URLByResolvingSymlinksInPath.path],@"NT5 mounted-ISO direct deploy retains OpticalMedia: %@",xpMounted.configuration[@"OpticalMedia"]);
+        NSCAssert([xpMounted.configuration[@"WindowsImageArchitecture"] isEqual:@"x86"],@"NT5 direct deploy records x86 arch");
+        NSString *nt10Stub=@"#!/bin/sh\necho 'VIMARCH x64'\ntouch \"$5\"\n";
+        [nt10Stub writeToURL:mockDeploy atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod(mockDeploy.fileSystemRepresentation,0755);
+        VIMMachine *w10VM=[VIMMachine createWindowsGuest:@"win10" name:@"Win10-NoMount-Test" diskGiB:64 cores:4 memoryMiB:4096 diskBus:nil installerISO:mockISO firmwareMode:@"uefi64" imageIndex:1 library:root qemuImage:mockQemu error:&mErr];
+        NSCAssert(w10VM&&!mErr,@"NT10 direct deploy succeeds: %@",mErr);
+        NSCAssert(w10VM.configuration[@"OpticalMedia"]==nil,@"NT10 direct deploy leaves OpticalMedia unset: %@",w10VM.configuration[@"OpticalMedia"]);
+    }
     [fm removeItemAtURL:root error:nil];puts("PASS: live staging, safe deferred rename, filename-only identity, legacy/collision migration, installer matching, XP LBA 2048 aligned MBR");
 }return 0;}
