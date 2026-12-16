@@ -39,14 +39,24 @@ int main(void)
     assert(!firmware_supported(10,0,0,"uefi64"));
     assert(!firmware_supported(10,0,9,"uefi32"));
     assert(!firmware_supported(10,0,12,"bios"));
-    assert(!firmware_supported(5,1,0,"bios"));
+    for (int minor=0;minor<=2;minor++) {
+        assert(firmware_supported(5,minor,0,"bios"));
+        assert(firmware_supported(5,minor,9,"bios"));
+        assert(!firmware_supported(5,minor,0,"uefi32"));
+        assert(!firmware_supported(5,minor,9,"uefi64"));
+        assert(!firmware_supported(5,minor,9,"uefi32"));
+        assert(!firmware_supported(5,minor,0,"uefi64"));
+    }
+    assert(!firmware_supported(5,3,0,"bios"));
     assert(!firmware_supported(6,1,9,"efi"));
-    puts("PASS NT 6.x and 10.x firmware and architecture checks");
+    puts("PASS NT 5.x, 6.x and 10.x firmware and architecture checks");
     const unsigned sizes[]={20,24,64,2048};
     for(size_t i=0;i<sizeof(sizes)/sizeof(*sizes);i++) {
         uint64_t bytes=(uint64_t)sizes[i]<<30;
-        for(int generation=6;generation<=10;generation+=4) {
-            for(int uefi=0;uefi<=1;uefi++) {
+        const int gens[]={5,6,10};
+        for(size_t g=0;g<sizeof(gens)/sizeof(*gens);g++) {
+            int generation=gens[g];
+            for(int uefi=0;uefi<=(generation==5?0:1);uefi++) {
                 Layout l=plan(bytes,uefi,generation);
                 assert(l.esp.start==(uefi?MiB:0) && l.esp.bytes==(uefi?300*MiB:0));
                 assert(l.msr.bytes==(uefi?(generation==6?128:16):0)*MiB);
@@ -74,5 +84,5 @@ int main(void)
             }
         }
     }
-    puts("PASS 16 BIOS/UEFI layouts, NT 6.x and 10.x, 20-2048 GiB");
+    puts("PASS 20 BIOS/UEFI layouts, NT 5.x, 6.x and 10.x, 20-2048 GiB");
 }

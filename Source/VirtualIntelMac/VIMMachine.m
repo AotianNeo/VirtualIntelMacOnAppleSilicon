@@ -180,8 +180,8 @@ static void RelocatedPackage(NSURL *old,NSURL *new,NSString *identifier) {
 // Drain progress before waiting for the process. stderr remains a regular log
 // file, so errors and file names cannot be mistaken for progress records.
 static void ReadDeploymentProgress(NSFileHandle *handle,VIMWindowsDeploymentProgress progress,
-                                   NSString **architecture) {
-    char chunk[1024], line[128];
+                                   NSString **architecture,BOOL *mountISO) {
+    char chunk[1024], line[512];
     size_t used=0;
     for (;;) {
         ssize_t n=read(handle.fileDescriptor,chunk,sizeof(chunk));
@@ -189,7 +189,7 @@ static void ReadDeploymentProgress(NSFileHandle *handle,VIMWindowsDeploymentProg
         if(n<=0)break;
         for(ssize_t i=0;i<n;i++) {
             if(chunk[i]!='\n') {
-                if(used<sizeof(line))line[used++]=chunk[i];
+                if(used<sizeof(line)-1)line[used++]=chunk[i];
                 continue;
             }
             if(used<sizeof(line)) {
@@ -198,7 +198,11 @@ static void ReadDeploymentProgress(NSFileHandle *handle,VIMWindowsDeploymentProg
                 line[used]=0;
                 if(!strcmp(line,"VIMARCH x86"))*architecture=@"x86";
                 else if(!strcmp(line,"VIMARCH x64"))*architecture=@"x64";
-                else if(progress&&sscanf(line,"VIMDEPLOY %23[a-z] %llu %llu%c",phase,&done,&total,&extra)==3 &&
+                else if(mountISO&&!strcmp(line,"VIMMOUNTISO 1"))*mountISO=YES;
+                else if(progress&&!strncmp(line,"VIMDETAIL ",10)&&line[10]) {
+                    NSString *detail=[NSString stringWithUTF8String:line+10];
+                    if(detail.length)progress([@"detail:" stringByAppendingString:detail],0,0);
+                } else if(progress&&sscanf(line,"VIMDEPLOY %23[a-z] %llu %llu%c",phase,&done,&total,&extra)==3 &&
                    done<=total && total<=INT64_MAX)
                     progress([NSString stringWithUTF8String:phase],done,total);
             }
@@ -207,7 +211,8 @@ static void ReadDeploymentProgress(NSFileHandle *handle,VIMWindowsDeploymentProg
     }
 }
 static BOOL RunWithProgress(NSURL *executable,NSArray *arguments,NSURL *log,
-                            VIMWindowsDeploymentProgress progress,NSString **architecture,NSError **error) {
+                            VIMWindowsDeploymentProgress progress,NSString **architecture,
+                            BOOL *mountISO,NSError **error) {
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm createFileAtPath:log.path contents:nil attributes:nil]) return Fail(error, VIMLocalized(@"ui.cannot-create-import-log", @"Cannot create import log."));
     NSFileHandle *output = [NSFileHandle fileHandleForWritingToURL:log error:error];
@@ -218,7 +223,7 @@ static BOOL RunWithProgress(NSURL *executable,NSArray *arguments,NSURL *log,
     task.standardError=output;
     BOOL launched = [task launchAndReturnError:error];
     if (launched) {
-        if(events)ReadDeploymentProgress(events.fileHandleForReading,progress,architecture);
+        if(events)ReadDeploymentProgress(events.fileHandleForReading,progress,architecture,mountISO);
         [task waitUntilExit];
     }
     [output closeFile];
@@ -227,7 +232,7 @@ static BOOL RunWithProgress(NSURL *executable,NSArray *arguments,NSURL *log,
         VIMLocalized(@"ui.the-disk-tool-could-not-complete-the-operation-see-source-disks-were", @"The disk tool could not complete the operation. See %@. Source disks were not modified."), log.path]);
 }
 static BOOL Run(NSURL *executable, NSArray *arguments, NSURL *log, NSError **error) {
-    return RunWithProgress(executable,arguments,log,nil,nil,error);
+    return RunWithProgress(executable,arguments,log,nil,nil,nil,error);
 }
 // Only called inside a freshly created, unpublished package. Never format an
 // existing guest disk. Sparse staging keeps large logical disks cheap on exFAT.
@@ -1991,7 +1996,7 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     library:(NSURL *)library qemuImage:(NSURL *)qemuImage progress:(VIMWindowsDeploymentProgress)progress
     error:(NSError **)error {
     if(![VIMWindowsFirmwareModes() containsObject:mode] ||
-       (imageIndex && (!installerISO || VIMIsXPWindowsGuest(guest)))) {
+       (imageIndex && (!installerISO || (VIMIsXPWindowsGuest(guest) && ![mode isEqual:@"bios"])))) {
         Fail(error,@"Select compatible Windows media and firmware.");return nil;
     }
     if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {
@@ -2022,13 +2027,22 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         if(!(ok=[fm createDirectoryAtURL:[stage URLByAppendingPathComponent:folder] withIntermediateDirectories:NO attributes:nil error:error]))break;
     NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
     BOOL isXP=VIMIsXPWindowsGuest(guest);
+#if defined(__arm64__)
+    BOOL appleSilicon=YES;
+#else
+    BOOL appleSilicon=NO;
+#endif
+    BOOL uefi=![mode isEqual:@"bios"];
+    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?6:4),VIMMaximumProcessorCount(nil,appleSilicon)));
     NSString *architecture=nil;
+    BOOL mountISO=NO;
     if(ok) {
         if(imageIndex) {
             NSURL *helper=[qemuImage.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"vim-deploy"];
             NSURL *log=[stage URLByAppendingPathComponent:@"Logs/Deploy.log"];
             ok=RunWithProgress(helper,@[installerISO.path,@(imageIndex).stringValue,mode,
-                @(diskGiB).stringValue,disk.path],log,progress,&architecture,error);
+                @(diskGiB).stringValue,disk.path,@"--cpus",@(clampedCores).stringValue],
+                log,progress,&architecture,&mountISO,error);
             if(ok&&progress)progress(@"save",0,0);
             if(!ok) {
                 NSString *details=[NSString stringWithContentsOfURL:log encoding:NSUTF8StringEncoding error:nil];
@@ -2042,13 +2056,6 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         }
     }
     if(!ok){[fm removeItemAtURL:stage error:nil];return nil;}
-#if defined(__arm64__)
-    BOOL appleSilicon=YES;
-#else
-    BOOL appleSilicon=NO;
-#endif
-    BOOL uefi=![mode isEqual:@"bios"];
-    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?6:4),VIMMaximumProcessorCount(nil,appleSilicon)));
     NSString *resolvedBus=diskBus.length?diskBus:(isXP?@"ide":@"ahci");
     NSUInteger maxWinMem=VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon);
     NSUInteger clampedMemory=MAX((NSUInteger)(isXP?512:1024),MIN(memoryMiB?:(isXP?3072:4096),maxWinMem));
@@ -2086,7 +2093,7 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         @"SharedFolders":defaultShares,
     } mutableCopy];
     if(architecture)base[@"WindowsImageArchitecture"]=architecture;
-    if(!imageIndex&&installerISO.path.length)base[@"OpticalMedia"]=installerISO.URLByResolvingSymlinksInPath.path;
+    if((!imageIndex||mountISO)&&installerISO.path.length)base[@"OpticalMedia"]=installerISO.URLByResolvingSymlinksInPath.path;
     NSMutableDictionary *configuration=[VIMNetworkConfigurationWithDefaults(base,library,destination) mutableCopy];
     if(!configuration) {
         [fm removeItemAtURL:stage error:nil];

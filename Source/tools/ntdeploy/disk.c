@@ -213,7 +213,21 @@ struct ntfs_device_operations ntfs_device_unix_io_ops = {
     .pread=dev_pread,.pwrite=dev_pwrite,.sync=dev_sync,.stat=dev_stat,.ioctl=dev_ioctl
 };
 extern int vim_mkntfs(int, char **);
-void format_ntfs(Partition p,const char *name)
+uint8_t vim_ntfs_minor = 1;
+static void verify_ntfs_version(Partition p, uint8_t expected_minor)
+{
+    select_partition(p);
+    unsigned char bs[512],backup[512];
+    get(p,0,bs,512); get(p,p.bytes-512,backup,512);
+    check(!memcmp(bs+3,"NTFS    ",8) && OSReadLittleInt16(bs,11)==512 &&
+          bs[13]==8 && OSReadLittleInt32(bs,28)==p.start/512 &&
+          OSReadLittleInt64(bs,40)==p.bytes/512-1 && !memcmp(bs,backup,512) &&
+          bs[510]==0x55 && bs[511]==0xaa, "NTFS geometry or backup boot sector");
+    ntfs_volume *v=ntfs_mount("@partition",NTFS_MNT_RDONLY);
+    check(v && v->major_ver==3 && v->minor_ver==expected_minor && v->cluster_size==4096 && !ntfs_umount(v,0),
+          "reopen NTFS");
+}
+void format_ntfs_version(Partition p,const char *name,uint8_t minor_ver)
 {
     select_partition(p);
     char start[32], length[32];
@@ -221,6 +235,7 @@ void format_ntfs(Partition p,const char *name)
     snprintf(length,sizeof(length),"%llu",(unsigned long long)(p.bytes/Sector));
     char *args[]={"mkntfs","-Q","-q","-s","512","-c","4096","-p",start,
                   "-H","255","-S","63","-L",(char *)name,"@partition",length,NULL};
+    vim_ntfs_minor = minor_ver;
     // mkntfs uses process globals, getopt and exit(). Isolate it before opening
     // a WIM for extraction. Parent does no I/O until the child has flushed.
     fflush(NULL);
@@ -244,20 +259,15 @@ void format_ntfs(Partition p,const char *name)
     do { arc4random_buf(&serial,sizeof(serial)); } while (!serial);
     put(p,72,&serial,sizeof(serial));
     put(p,p.bytes-512+72,&serial,sizeof(serial));
-    verify_ntfs(p);
+    verify_ntfs_version(p, minor_ver);
+}
+void format_ntfs(Partition p,const char *name)
+{
+    format_ntfs_version(p, name, 1);
 }
 void verify_ntfs(Partition p)
 {
-    select_partition(p);
-    unsigned char bs[512],backup[512];
-    get(p,0,bs,512); get(p,p.bytes-512,backup,512);
-    check(!memcmp(bs+3,"NTFS    ",8) && OSReadLittleInt16(bs,11)==512 &&
-          bs[13]==8 && OSReadLittleInt32(bs,28)==p.start/512 &&
-          OSReadLittleInt64(bs,40)==p.bytes/512-1 && !memcmp(bs,backup,512) &&
-          bs[510]==0x55 && bs[511]==0xaa, "NTFS geometry or backup boot sector");
-    ntfs_volume *v=ntfs_mount("@partition",NTFS_MNT_RDONLY);
-    check(v && v->major_ver==3 && v->cluster_size==4096 && !ntfs_umount(v,0),
-          "reopen NTFS");
+    verify_ntfs_version(p, vim_ntfs_minor);
 }
 
 DSTATUS disk_initialize(BYTE d) { return d ? STA_NOINIT : 0; }

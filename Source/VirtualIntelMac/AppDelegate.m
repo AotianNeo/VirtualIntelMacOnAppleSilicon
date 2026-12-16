@@ -331,7 +331,12 @@
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)URLs {
     for(NSURL *URL in URLs) {
         NSError *error=nil;
-        if(!URL.isFileURL||![URL.pathExtension.lowercaseString isEqual:@"vintelmac"]) {
+        NSString *ext=URL.isFileURL?URL.pathExtension.lowercaseString:@"";
+        if([@[@"iso",@"wim",@"esd"] containsObject:ext]) {
+            [VIMNewMachineWindow showWithInstaller:URL guest:nil];
+            continue;
+        }
+        if(!URL.isFileURL||![ext isEqual:@"vintelmac"]) {
             error=[NSError errorWithDomain:@"VirtualIntelMac.Documents" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"app.choose-a-virtual-intel-mac-package-vintelmac", @"Choose a ChimeraVM package (.vintelmac).")}];
         } else {
             [self.libraryController registerPackageURL:URL];

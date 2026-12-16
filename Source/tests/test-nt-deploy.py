@@ -75,8 +75,13 @@ def verify(path, mode, nt):
             parts.append(struct.unpack_from('<II', mbr, 454))
             assert parts == [(2048, size // 512 - 2048)]
             assert not any(mbr[462:510])
-            assert 'BOOTMGR'.encode('utf-16le') in read(2048*512, 8192)
+            vbr = read(2048*512, 8192)
+            if nt == 5:
+                assert vbr[:3] == b'\xeb\x52\x90' and 'NTLDR'.encode('utf-16le') in vbr
+            else:
+                assert 'BOOTMGR'.encode('utf-16le') in vbr
         else:
+            assert nt != 5, 'NT 5.x requires BIOS/MBR'
             assert mbr[450] == 0xee and struct.unpack_from('<II', mbr, 454) == (1, last)
             primary = partition_table(read, last, 1, last)
             assert primary == partition_table(read, last, last, 1)
@@ -132,6 +137,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('disk', type=Path)
     parser.add_argument('mode', choices=['bios', 'uefi32', 'uefi64'])
-    parser.add_argument('--nt', type=int, choices=[6, 10], default=10)
+    parser.add_argument('--nt', type=int, choices=[5, 6, 10], default=10)
     args = parser.parse_args()
     verify(args.disk, args.mode, args.nt)

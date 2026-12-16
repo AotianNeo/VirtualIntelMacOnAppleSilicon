@@ -217,6 +217,24 @@
         }
       }
     },
+    "windows.install.hive": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Building Windows registry hives…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在构建Windows注册表配置单元…"
+          }
+        }
+      }
+    },
     "windows.install.boot": {
       "comment": "VIMNewMachineWindow.m",
       "extractionState": "manual",
@@ -494,13 +512,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose an x86 or x64 image of Windows NT 6.x or 10.x."
+            "value": "Choose an x86 or x64 image of Windows XP/Server 2003 (NT 5.x), NT 6.x or 10.x."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请选取Windows NT 6.x或10.x的x86或x64镜像。"
+            "value": "请选取Windows XP/Server 2003（NT 5.x）、NT 6.x或10.x的x86或x64镜像。"
           }
         }
       }
@@ -686,19 +704,19 @@
       }
     },
     "windows.install.mismatch": {
-      "comment": "VIMNewMachineWindow.m: Choose BIOS or a UEFI matching this Windows edition. Vista and Windows 7 x86 require BIOS.",
+      "comment": "VIMNewMachineWindow.m: Choose BIOS or a UEFI matching this Windows edition. Windows XP, Server 2003, Vista and Windows 7 x86 require BIOS.",
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose BIOS or a UEFI matching this Windows edition. Vista and Windows 7 x86 require BIOS."
+            "value": "Choose BIOS or a UEFI matching this Windows edition. Windows XP, Server 2003, Vista and Windows 7 x86 require BIOS."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请选择BIOS或与此Windows版本位数匹配的UEFI。32位Vista和Windows 7需要BIOS。"
+            "value": "请选择BIOS或与此Windows版本位数匹配的UEFI。Windows XP、Server 2003、32位Vista和Windows 7需要BIOS。"
           }
         }
       }
@@ -25930,6 +25948,186 @@
           "stringUnit": {
             "state": "translated",
             "value": "不支持“%@”设置。"
+          }
+        }
+      }
+    },
+    "windows.drop.title": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drop Windows ISO, WIM, or ESD Here"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将Windows镜像（ISO/WIM/ESD）拖放到此处"
+          }
+        }
+      }
+    },
+    "windows.drop.subtitle": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically detects Windows 2000, XP, Server 2003, Vista, 7, 8, 10, 11 & Server and adapts CPU, memory, firmware, and storage."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动识别Windows 2000、XP、Server 2003、Vista、7、8、10、11与Server，并自适应配置处理器、内存、固件与存储。"
+          }
+        }
+      }
+    },
+    "windows.drop.intro": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drop a Windows installation image below or click to browse. ChimeraVM adapts the hardware profile automatically."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖入或选择Windows安装镜像，ChimeraVM将自动识别系统版本并匹配最佳硬件配置。"
+          }
+        }
+      }
+    },
+    "windows.drop.inspecting": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inspecting Windows image…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在识别Windows镜像…"
+          }
+        }
+      }
+    },
+    "windows.drop.or-browse": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "or click anywhere in this area to choose a file"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "或点击此区域选择本地镜像文件"
+          }
+        }
+      }
+    },
+    "windows.install.method-label": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装方式"
+          }
+        }
+      }
+    },
+    "windows.install.direct-fast": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Direct Install (Fast)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接部署到硬盘（快速）"
+          }
+        }
+      }
+    },
+    "windows.install.iso-classic": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Boot from ISO"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从ISO引导安装"
+          }
+        }
+      }
+    },
+    "windows.install.auto-detected": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-adapted from %@ — adjust any setting below before creating."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已根据%@自动匹配配置，可在下方微调后直接创建。"
+          }
+        }
+      }
+    },
+    "windows.install.unrecognized-iso": {
+      "comment": "VIMNewMachineWindow.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom or non-standard ISO — using classic ISO boot (%@)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义或非标准镜像，将使用经典ISO引导安装（%@）。"
           }
         }
       }

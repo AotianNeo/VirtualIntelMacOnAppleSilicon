@@ -184,8 +184,12 @@ void install_boot(const Layout *l,int arch,const char *tmp,const char *iso_boots
     select_partition(l->windows);
     ntfs_volume *v=ntfs_mount("@partition",NTFS_MNT_RDONLY);
     check(v!=NULL,"open applied Windows");
+    report_detail("Building Boot Configuration Data (BCD) from BCD-Template");
     Blob hive=read_ntfs(v,"/Windows/System32/config/BCD-Template",true);
     Blob bcd=make_bcd(l,tmp,hive); free(hive.data);
+    report_detail("Reading %s and %s",
+                  l->gpt?"bootmgfw.efi":"bootmgr",
+                  l->gpt?"winload.efi":"winload.exe");
     Blob mgr=read_ntfs(v,l->gpt?"/Windows/Boot/EFI/bootmgfw.efi":"/Windows/Boot/PCAT/bootmgr",true);
     Blob loader=read_ntfs(v,l->gpt?"/Windows/System32/winload.efi":"/Windows/System32/winload.exe",true);
     check_pe(loader,arch,"winload architecture");
@@ -210,6 +214,8 @@ void install_boot(const Layout *l,int arch,const char *tmp,const char *iso_boots
     FATFS fs;
     if (l->gpt) {
         select_partition(l->esp);
+        report_detail("Formatting FAT32 EFI System Partition and installing %s",
+                      arch?"BOOTX64.EFI":"BOOTIA32.EFI");
         fat32(l->esp,&fs);
         fat_file("EFI/Microsoft/Boot/bootmgfw.efi",mgr);
         fat_file(arch?"EFI/Boot/BOOTX64.EFI":"EFI/Boot/BOOTIA32.EFI",mgr);
@@ -217,16 +223,19 @@ void install_boot(const Layout *l,int arch,const char *tmp,const char *iso_boots
     } else {
         v=ntfs_mount("@partition",0);
         check(v!=NULL,"reopen Windows for boot files");
+        report_detail("Writing BIOS bootmgr and Boot/BCD");
         write_ntfs(v,"bootmgr",mgr); write_ntfs(v,"Boot/BCD",bcd);
     }
     for (size_t i=0;i<sizeof(files)/sizeof(*files);i++) if (files[i].data) {
         snprintf(path,sizeof(path),"%s/%s",l->gpt?"EFI/Microsoft/Boot":"Boot",extras[i]);
+        report_detail("Installing %s",path);
         if (l->gpt) fat_file(path,files[i]); else write_ntfs(v,path,files[i]);
         free(files[i].data);
     }
     if (l->gpt) check(f_mount(NULL,"",0)==FR_OK,"unmount ESP");
     else {
         check(!ntfs_umount(v,0),"close Windows boot files");
+        report_detail("Writing NT60 MBR and NTFS BOOTMGR boot record");
         bios_code(l,exe); free(exe.data);
     }
     free(bcd.data); free(mgr.data);

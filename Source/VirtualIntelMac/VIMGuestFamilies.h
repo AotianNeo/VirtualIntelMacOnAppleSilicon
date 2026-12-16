@@ -90,7 +90,7 @@ NS_INLINE NSArray<NSString *> *VIMCreationGuestChoices(BOOL experimental) {
         }
         return guests;
     }
-    return @[@"winxp",@"vista",@"win7",@"win8",@"win10",@"win11"];
+    return @[@"winxp",@"vista",@"win7",@"win8",@"win10",@"win11",@"win2022"];
 }
 
 // Budget populated System/Data bytes, their sparse QCOW2 export and working

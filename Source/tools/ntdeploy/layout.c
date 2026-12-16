@@ -23,7 +23,9 @@ static Partition region(uint64_t start,uint64_t bytes)
 }
 bool firmware_supported(int major,int minor,int arch,const char *mode)
 {
-    if ((major!=6 && major!=10) || (arch!=0 && arch!=9)) return false;
+    if (arch!=0 && arch!=9) return false;
+    if (major==5) return minor>=0 && minor<=2 && !strcmp(mode,"bios");
+    if (major!=6 && major!=10) return false;
     if (!strcmp(mode,"bios")) return true;
     if (arch==9) return !strcmp(mode,"uefi64");
     return !strcmp(mode,"uefi32") && (major!=6 || minor>=2);
