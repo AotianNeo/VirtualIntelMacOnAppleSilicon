@@ -3,6 +3,7 @@
 #import "VIMProcessHeatmapView.h"
 #import "VIMGuestDiskScanner.h"
 #import "VIMMachine.h"
+#import "VIMMachineCollections.h"
 #import "VIMSession.h"
 #import "VIMLocalization.h"
 #import "VIMCPUBackend.h"
@@ -1132,7 +1133,8 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 @property(nonatomic) BOOL lastHVDBTTakenOverForTable;
 
 @property(nonatomic, strong) NSView *priorityListContainer;
-@property(nonatomic, strong) NSMutableArray<NSMutableDictionary<NSString *, id> *> *priorityEntries;
+@property(nonatomic, copy) NSArray<NSDictionary *> *prioritySnapshot;
+@property(nonatomic, strong) NSMutableArray<NSDictionary<NSString *, id> *> *priorityEntries;
 @property(nonatomic, strong) NSTextField *addExeField;
 @property(nonatomic, strong) NSButton *addExeButton;
 @property(nonatomic, strong) NSButton *browseExeButton;
@@ -1550,7 +1552,8 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 
 - (void)loadPriorityEntriesFromMachine {
     [self.priorityEntries removeAllObjects];
-    NSArray *saved = [self.class resolvedPriorityExecutablesForConfiguration:self.machine.configuration];
+    NSArray *saved = [self.class resolvedPriorityExecutablesForConfiguration:self.machine.editableConfiguration];
+    self.prioritySnapshot = saved;
     if ([saved isKindOfClass:NSArray.class]) {
         for (id item in saved) {
             if (![item isKindOfClass:NSDictionary.class]) continue;
@@ -1559,7 +1562,9 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
             BOOL enabled = item[@"Enabled"] ? [item[@"Enabled"] boolValue] : YES;
             NSString *rawLvl = [item[@"Level"] isKindOfClass:NSString.class] ? item[@"Level"] : @"max";
             NSString *level = [rawLvl isEqualToString:@"tier3"] ? @"tier3" : ([rawLvl isEqualToString:@"high"] ? @"high" : @"max");
-            [self.priorityEntries addObject:[@{@"Name": name, @"Enabled": @(enabled), @"Level": level} mutableCopy]];
+            // Keep the original row for stale-selection checks. Display defaults
+            // and sanitized names must not rewrite other fields on disk.
+            [self.priorityEntries addObject:@{@"Name": name, @"Enabled": @(enabled), @"Level": level, @"SavedEntry": item}];
         }
     }
 }
@@ -1698,8 +1703,8 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
                                                @"免重启实时切换最高执行层级（Tier-1 / Tier-2 / Tier-3）");
 
     self.liveTierScopeControl = [NSSegmentedControl segmentedControlWithLabels:@[
-        VIMIsChineseLocale() ? VIMLocalized(@"perf.tier-scope.priority", @"仅加速名单") : VIMLocalized(@"perf.tier-scope.priority", @"Priority"),
-        VIMIsChineseLocale() ? VIMLocalized(@"perf.tier-scope.all", @"全部") : VIMLocalized(@"perf.tier-scope.all", @"All"),
+        VIMLocalized(@"perf.tier-scope.priority", @"Priority"),
+        VIMLocalized(@"perf.tier-scope.all", @"All"),
     ]
                                                                   trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                         target:self
@@ -1708,14 +1713,10 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     self.liveTierScopeControl.controlSize = NSControlSizeSmall;
     self.liveTierScopeControl.selectedSegment = 0;
     self.liveTierScopeControl.enabled = NO;
-    self.liveTierScopeControl.toolTip = VIMIsChineseLocale()
-        ? VIMLocalized(@"perf.tier-scope.tooltip", @"切换实时 Tier-3 优化范围：仅加速名单 或 全部热 Tier-2 循环")
-        : VIMLocalized(@"perf.tier-scope.tooltip", @"Switch live Tier-3 scope between Priority list only or All hot Tier-2 loops");
+    self.liveTierScopeControl.toolTip = VIMLocalized(@"perf.tier-scope.tooltip", @"Switch live Tier-3 scope between Priority list only or All hot Tier-2 loops");
     self.liveTierScopeControl.accessibilityLabel = VIMPerfText(@"Tier-3 Scope", @"Tier-3 优化范围");
 
-    self.upgradeAllT2ToT3Button = [NSButton buttonWithTitle:VIMIsChineseLocale()
-                                       ? VIMLocalized(@"perf.upgrade-all-t2-t3", @"全部 T2 → T3")
-                                       : VIMLocalized(@"perf.upgrade-all-t2-t3", @"All T2 → T3")
+    self.upgradeAllT2ToT3Button = [NSButton buttonWithTitle:VIMLocalized(@"perf.upgrade-all-t2-t3", @"All T2 → T3")
                                                      target:self
                                                      action:@selector(upgradeAllTier2ToTier3Clicked:)];
     self.upgradeAllT2ToT3Button.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1723,9 +1724,7 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     self.upgradeAllT2ToT3Button.controlSize = NSControlSizeSmall;
     self.upgradeAllT2ToT3Button.contentTintColor = NSColor.systemPurpleColor;
     self.upgradeAllT2ToT3Button.enabled = NO;
-    self.upgradeAllT2ToT3Button.toolTip = VIMIsChineseLocale()
-        ? VIMLocalized(@"perf.upgrade-all-t2-t3.tooltip", @"立即将所有可优化的实时 Tier-2 循环升级至 Tier-3 LLVM（设置 tier_scope=all, max_tier=3, t3_enable=1）")
-        : VIMLocalized(@"perf.upgrade-all-t2-t3.tooltip", @"Upgrade all eligible live Tier-2 loops to Tier-3 LLVM (sets tier_scope=all, max_tier=3, t3_enable=1)");
+    self.upgradeAllT2ToT3Button.toolTip = VIMLocalized(@"perf.upgrade-all-t2-t3.tooltip", @"Upgrade all eligible live Tier-2 loops to Tier-3 LLVM (sets tier_scope=all, max_tier=3, t3_enable=1)");
     self.upgradeAllT2ToT3Button.accessibilityLabel = self.upgradeAllT2ToT3Button.title;
 
     self.clearAOTButton = [NSButton buttonWithTitle:VIMPerfText(@"Clear AOT Cache", @"清空 AOT 缓存")
@@ -2816,7 +2815,7 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 - (void)handleTier3OptimizerUpdate:(NSNotification *)note {
     (void)note;
     VIMMachine *fresh = [VIMMachine loadURL:self.machine.URL error:NULL];
-    if (fresh) self.machine = fresh;
+    if ([fresh.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]]) self.machine = fresh;
     self.lastAOTMTime = 0;
     self.lastAOTSize = 0;
     NSString *aotPath = [[VIMAOTOptimizerController sharedController] aotCachePathForMachine:self.machine];
@@ -3710,10 +3709,10 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 
 #pragma mark - Live Guest Processes & Priority Executables Management
 
-- (nullable NSMutableDictionary<NSString *, id> *)priorityEntryMatchingName:(NSString *)name {
+- (nullable NSDictionary<NSString *, id> *)priorityEntryMatchingName:(NSString *)name {
     NSString *low = name.lowercaseString;
     if (!low.length) return nil;
-    for (NSMutableDictionary *d in self.priorityEntries) {
+    for (NSDictionary *d in self.priorityEntries) {
         if ([[d[@"Name"] lowercaseString] isEqualToString:low]) {
             return d;
         }
@@ -3908,24 +3907,27 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     }
 }
 
-- (void)persistPriorityEntries {
-    NSMutableArray *serialized = [NSMutableArray arrayWithCapacity:self.priorityEntries.count];
-    for (NSDictionary *d in self.priorityEntries) {
-        [serialized addObject:@{
-            @"Name": d[@"Name"] ?: @"",
-            @"Enabled": d[@"Enabled"] ?: @YES,
-            @"Level": d[@"Level"] ?: @"max",
-        }];
-    }
+- (void)persistPriorityEdit:(VIMCollectionEdit)edit {
     NSError *err = nil;
-    if (![self.machine saveSettings:@{@"PriorityExecutables": serialized} error:&err] && err) {
+    BOOL saved = [self.machine saveCollectionEdit:edit error:&err];
+    if (!saved) {
+        VIMMachine *fresh = [VIMMachine loadURL:self.machine.URL error:nil];
+        if ([fresh.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])
+            self.machine = fresh;
+    }
+    [self loadPriorityEntriesFromMachine];
+    if (!saved && err) {
         VIMPresentError(err, self.window);
     }
-    if (self.lastRunningState && [self.dataSource respondsToSelector:@selector(performanceMonitorReloadPriorityExecutablesLive)]) {
+    if (saved && self.lastRunningState && [self.dataSource respondsToSelector:@selector(performanceMonitorReloadPriorityExecutablesLive)]) {
         [self.dataSource performanceMonitorReloadPriorityExecutablesLive];
     }
     [self refreshPriorityTableUI];
     [self refreshLiveProcessesUI];
+}
+
+- (void)editPriorityEntry:(nullable NSDictionary *)entry patch:(nullable NSDictionary *)patch {
+    [self persistPriorityEdit:VIMPriorityEdit([self.class defaultPriorityExecutables], entry[@"SavedEntry"], patch)];
 }
 
 - (void)refreshPriorityTableUI {
@@ -3945,15 +3947,9 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     if (self.machine.windowsGuest && [clean rangeOfString:@"."].location == NSNotFound) {
         clean = [clean stringByAppendingString:@".exe"];
     }
-    for (NSMutableDictionary *existing in self.priorityEntries) {
-        if ([[existing[@"Name"] lowercaseString] isEqualToString:clean.lowercaseString]) {
-            existing[@"Enabled"] = @YES;
-            [self persistPriorityEntries];
-            return;
-        }
-    }
-    [self.priorityEntries addObject:[@{@"Name": clean, @"Enabled": @YES, @"Level": @"max"} mutableCopy]];
-    [self persistPriorityEntries];
+    NSDictionary *existing = [self priorityEntryMatchingName:clean];
+    [self editPriorityEntry:existing patch:existing ? @{@"Enabled": @YES} :
+        @{@"Name": clean, @"Enabled": @YES, @"Level": @"max"}];
 }
 
 - (void)addExecutableFromField:(id)sender {
@@ -4032,33 +4028,27 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 - (void)togglePriorityRowEnabled:(NSButton *)sender {
     NSInteger row = [self.exeTableView rowForView:sender];
     if (row < 0 || (NSUInteger)row >= self.priorityEntries.count) return;
-    self.priorityEntries[(NSUInteger)row][@"Enabled"] = @(sender.state == NSControlStateValueOn);
-    [self persistPriorityEntries];
+    [self editPriorityEntry:self.priorityEntries[(NSUInteger)row] patch:@{@"Enabled": @(sender.state == NSControlStateValueOn)}];
 }
 
 - (void)changePriorityRowLevel:(NSPopUpButton *)sender {
     NSInteger row = [self.exeTableView rowForView:sender];
     if (row < 0 || (NSUInteger)row >= self.priorityEntries.count) return;
     NSInteger sel = sender.indexOfSelectedItem;
+    if (sel < 0 || sel > 2) return;
     NSString *level = (sel == 0) ? @"tier3" : ((sel == 2) ? @"high" : @"max");
-    self.priorityEntries[(NSUInteger)row][@"Level"] = level;
-    [self persistPriorityEntries];
+    [self editPriorityEntry:self.priorityEntries[(NSUInteger)row] patch:@{@"Level": level}];
 }
 
 - (void)removePriorityRow:(NSButton *)sender {
     NSInteger row = [self.exeTableView rowForView:sender];
     if (row < 0 || (NSUInteger)row >= self.priorityEntries.count) return;
-    [self.priorityEntries removeObjectAtIndex:(NSUInteger)row];
-    [self persistPriorityEntries];
+    [self editPriorityEntry:self.priorityEntries[(NSUInteger)row] patch:nil];
 }
 
 - (void)restoreDefaultPriorityExecutables:(id)sender {
     (void)sender;
-    [self.priorityEntries removeAllObjects];
-    for (NSDictionary *item in [self.class defaultPriorityExecutables]) {
-        [self.priorityEntries addObject:[item mutableCopy]];
-    }
-    [self persistPriorityEntries];
+    [self persistPriorityEdit:VIMRestorePriorityDefaults([self.class defaultPriorityExecutables], self.prioritySnapshot)];
 }
 
 #pragma mark - NSTableViewDataSource / Delegate

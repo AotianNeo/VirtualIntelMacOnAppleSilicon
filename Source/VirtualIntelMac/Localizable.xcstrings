@@ -16950,6 +16950,42 @@
         }
       }
     },
+    "settings.cpu.auto-tier3-aot": {
+      "comment": "VIMMachineSettings.m: Automatically optimize AOT cache (Tier-3 LLVM) when shut down, idle, and plugged in",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically optimize AOT cache (Tier-3 LLVM) when shut down, idle, and plugged in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "虚拟机关机且Mac空闲并接通电源时自动优化AOT缓存（Tier-3 LLVM）"
+          }
+        }
+      }
+    },
+    "settings.cpu.auto-tier3-aot.caption": {
+      "comment": "VIMMachineSettings.m: Runs at background priority on Priority Executables and their local companion DLLs. Stops immediately if the VM launches, power is unplugged, or you resume using your Mac.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Runs at background priority on Priority Executables and their local companion DLLs. Stops immediately if the VM launches, power is unplugged, or you resume using your Mac."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以后台优先级优化“加速名单”中的可执行文件及其本地配套DLL。虚拟机启动、Mac断开电源或你重新开始使用Mac时，优化会立即停止。"
+          }
+        }
+      }
+    },
     "settings.cpu.backend.hvf": {
       "extractionState": "manual",
       "localizations": {
@@ -17014,6 +17050,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "软件TCG模拟器"
+          }
+        }
+      }
+    },
+    "settings.cpu.tier3-hot-prompts": {
+      "comment": "VIMMachineSettings.m: Suggest Tier-3 LLVM boost from Performance Monitor icon for sustained high-CPU apps",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suggest Tier-3 LLVM boost from Performance Monitor icon for sustained high-CPU apps"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过性能监控器图标提示为持续占用大量CPU资源的应用启用Tier-3 LLVM加速"
           }
         }
       }
@@ -22426,6 +22480,24 @@
         }
       }
     },
+    "vimmachine.collection-changed": {
+      "comment": "VIMMachineCollections.h: The selected item in %@ has changed or is ambiguous. Refresh the list and try again.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The selected item in %@ has changed or is ambiguous. Refresh the list and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所选的%@项目已更改或不明确。请刷新列表并重试。"
+          }
+        }
+      }
+    },
     "vimmachine.local-connection-ports-could-not-be-reserved-for-this": {
       "extractionState": "manual",
       "localizations": {
@@ -23713,7 +23785,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "切换实时 Tier-3 优化范围：仅加速名单 或 全部热 Tier-2 循环"
+            "value": "切换实时Tier-3优化范围：仅加速名单或全部热Tier-2循环"
           }
         }
       }
@@ -23730,7 +23802,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "全部 T2 → T3"
+            "value": "全部T2 → T3"
           }
         }
       }
@@ -23747,7 +23819,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "立即将所有可优化的实时 Tier-2 循环升级至 Tier-3 LLVM（设置 tier_scope=all, max_tier=3, t3_enable=1）"
+            "value": "立即将所有可优化的实时Tier-2循环升级至Tier-3 LLVM（设置tier_scope=all, max_tier=3, t3_enable=1）"
           }
         }
       }

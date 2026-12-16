@@ -2,6 +2,7 @@
 #import "VIMGuestFamilies.h"
 #import "VIMCPUBackend.h"
 #import "VIMMachine.h"
+#import "VIMMachineCollections.h"
 #import "VIMToolPropertyList.h"
 #import "VIMImageSlots.h"
 #import "VIMNetworkDefaults.h"
@@ -85,6 +86,24 @@ static NSURL *NewPackageURL(NSURL *library, NSString *name) {
         if(![NSFileManager.defaultManager fileExistsAtPath:url.path])return url;
     }
 }
+static NSDictionary *Tier3Aliases(void) {
+    return @{@"autoTier3AOTOnIdleAC": @"AutoTier3AOTOnIdleAC",
+             @"tier3HotProcessPromptsEnabled": @"Tier3HotProcessPromptsEnabled"};
+}
+
+static NSDictionary *CanonicalTier3Settings(NSDictionary *settings) {
+    NSDictionary *aliases = Tier3Aliases();
+    NSMutableDictionary *changes = nil;
+    for (NSString *alias in aliases) {
+        if (!settings[alias]) continue;
+        if (!changes) changes = [settings mutableCopy];
+        NSString *canonical = aliases[alias];
+        if (!changes[canonical]) changes[canonical] = changes[alias];
+        [changes removeObjectForKey:alias];
+    }
+    return changes ?: settings;
+}
+
 static BOOL SettingsValid(NSDictionary *c) {
     if(c[@"CPUBackend"]&&![@[@"hybrid",@"tcg"] containsObject:c[@"CPUBackend"]])return NO;
     if(c[@"X87Mode"]&&![@[@"accurate",@"balanced",@"fast"] containsObject:c[@"X87Mode"]])return NO;
@@ -333,9 +352,12 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     self.cachedDiskCapacity=@(capacity);return capacity;
 }
 - (NSDictionary *)editableConfiguration {
-    NSMutableDictionary *result=[self.configuration mutableCopy];
+    NSMutableDictionary *result=[CanonicalTier3Settings(self.configuration) mutableCopy];
     NSDictionary *pending=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"]];
-    if([pending[@"Settings"] isKindOfClass:NSDictionary.class])for(NSString *key in pending[@"Settings"])if([EditableSettingKeys() containsObject:key])result[key]=pending[@"Settings"][key];
+    if ([pending[@"Settings"] isKindOfClass:NSDictionary.class]) {
+        NSDictionary *queued = CanonicalTier3Settings(pending[@"Settings"]);
+        for (NSString *key in queued) if ([EditableSettingKeys() containsObject:key]) result[key] = queued[key];
+    }
     return SettingsValid(result)?result:self.configuration;
 }
 - (NSString *)pendingName {id value=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"]][@"RequestedBundleName"];return NameValid(value)?value:nil;}
@@ -708,32 +730,51 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     if([passPower isKindOfClass:NSNumber.class]&&[passPower doubleValue]==1&&
        !VIMGuestSupportsBatteryPassthrough(self.guest))
         return Fail(error,VIMLocalized(@"vimmachine.battery-passthrough-is-not-supported-for-this-guest", @"Battery status passthrough is only available for Windows virtual machines."));
-    if(settings[@"autoTier3AOTOnIdleAC"]||settings[@"tier3HotProcessPromptsEnabled"]) {
-        NSMutableDictionary *normalized=[settings mutableCopy];
-        if(normalized[@"autoTier3AOTOnIdleAC"]) {
-            if(!normalized[@"AutoTier3AOTOnIdleAC"])normalized[@"AutoTier3AOTOnIdleAC"]=normalized[@"autoTier3AOTOnIdleAC"];
-            [normalized removeObjectForKey:@"autoTier3AOTOnIdleAC"];
-        }
-        if(normalized[@"tier3HotProcessPromptsEnabled"]) {
-            if(!normalized[@"Tier3HotProcessPromptsEnabled"])normalized[@"Tier3HotProcessPromptsEnabled"]=normalized[@"tier3HotProcessPromptsEnabled"];
-            [normalized removeObjectForKey:@"tier3HotProcessPromptsEnabled"];
-        }
-        settings=normalized;
-    }
+    settings = CanonicalTier3Settings(settings);
     NSSet *allowed=EditableSettingKeys();
     for(NSString *key in settings)if(![allowed containsObject:key])return Fail(error,VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting."));
-    // Stage edits independently of the live launch snapshot. Never rewrite the
-    // active configuration or move a live package. Session locking decides when
-    // publication is safe, including when another app process owns the VM.
-    int edit=ConfigurationLock(self.URL,error);if(edit<0)return NO;
+    return [self stageSettings:settings priorityEdit:nil error:error];
+}
+
+- (BOOL)saveCollectionEdit:(VIMCollectionEdit)edit error:(NSError **)error {
+    return [self stageSettings:nil priorityEdit:edit error:error];
+}
+
+// Select and validate a priority row while holding the same lock as the write.
+// The running VM keeps its launch snapshot until pending changes are published.
+- (BOOL)stageSettings:(NSDictionary *)settings priorityEdit:(VIMCollectionEdit)edit error:(NSError **)error {
+    int fd = ConfigurationLock(self.URL, error);
+    if (fd < 0) return NO;
     @try {
-    NSMutableDictionary *candidate=[self.editableConfiguration mutableCopy];[candidate addEntriesFromDictionary:settings];
-    if(!SettingsValid(candidate))return Fail(error,VIMLocalized(@"ui.use-1-64-processors-1-1024-gb-of-memory-and-distinct-ports", @"Use 1–64 processors, 1–1024 GB of memory and distinct ports from 1024–65535."));
-    NSURL *pendingURL=[self.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
-    NSMutableDictionary *pending=[[NSDictionary dictionaryWithContentsOfURL:pendingURL] mutableCopy]?:[NSMutableDictionary dictionary];
-    NSMutableDictionary *values=[pending[@"Settings"] mutableCopy]?:[NSMutableDictionary dictionary];[values addEntriesFromDictionary:settings];pending[@"Settings"]=values;
-    if(!Save(pending,pendingURL,error))return NO;
-    } @finally {close(edit);}
+        NSURL *url = [self.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+        NSMutableDictionary *pending = [NSMutableDictionary dictionaryWithContentsOfURL:url];
+        if ((!pending && [NSFileManager.defaultManager fileExistsAtPath:url.path]) ||
+            (pending[@"Settings"] && ![pending[@"Settings"] isKindOfClass:NSDictionary.class]))
+            return Fail(error, VIMLocalized(@"ui.the-queued-configuration-contains-an-unsupported-setting", @"The queued configuration contains an unsupported setting."));
+        if (!pending) pending = [NSMutableDictionary dictionary];
+        NSMutableDictionary *values = [CanonicalTier3Settings(pending[@"Settings"]) mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSDictionary *base = self.configuration;
+        if (edit) {
+            VIMMachine *fresh = [VIMMachine loadURL:self.URL error:error];
+            if (!fresh) return NO;
+            base = fresh.configuration;
+            if (![base[@"Identifier"] isEqual:self.configuration[@"Identifier"]]) {
+                VIMCollectionConflict(@"PriorityExecutables", error);
+                return NO;
+            }
+            settings = edit(base, values, error);
+            if (!settings) return NO;
+            if (settings.count != 1 || !settings[@"PriorityExecutables"])
+                return Fail(error, VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting."));
+        }
+        [values addEntriesFromDictionary:settings];
+        NSMutableDictionary *candidate = [base mutableCopy];
+        [candidate addEntriesFromDictionary:values];
+        if (!SettingsValid(candidate))
+            return Fail(error, VIMLocalized(@"ui.use-1-64-processors-1-1024-gb-of-memory-and-distinct-ports", @"Use 1–64 processors, 1–1024 GB of memory and distinct ports from 1024–65535."));
+        pending[@"Settings"] = values;
+        if (!Save(pending, url, error)) return NO;
+    } @finally { close(fd); }
     return [self applyPendingChanges:error];
 }
 - (BOOL)applyPendingChanges:(NSError **)error {
@@ -752,7 +793,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     NSMutableDictionary *c=[fresh.configuration mutableCopy];
     if([pending[@"Settings"] isKindOfClass:NSDictionary.class]) {
         for(NSString *key in pending[@"Settings"])if(![EditableSettingKeys() containsObject:key])return Fail(error,VIMLocalized(@"ui.the-queued-configuration-contains-an-unsupported-setting", @"The queued configuration contains an unsupported setting."));
-        [c addEntriesFromDictionary:pending[@"Settings"]];
+        [c addEntriesFromDictionary:CanonicalTier3Settings(pending[@"Settings"])];
     }
     if(!SettingsValid(c))return Fail(error,VIMLocalized(@"ui.use-1-64-processors-1-1024-gb-of-memory-and-distinct-ports", @"Use 1–64 processors, 1–1024 GB of memory and distinct ports from 1024–65535."));
     NSDictionary *network=VIMNetworkConfigurationWithDefaults(c,self.URL.URLByDeletingLastPathComponent,self.URL);

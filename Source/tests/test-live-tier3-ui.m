@@ -1,6 +1,9 @@
 #import <Cocoa/Cocoa.h>
 #import <objc/message.h>
 #import "VIMMachine.h"
+#import "VIMMachineCollections.h"
+#include <fcntl.h>
+#include <sys/file.h>
 #import "VIMMachineSettings.h"
 #import "VIMAOTOptimizerController.h"
 #import "VIMPerformanceMonitorController.h"
@@ -435,6 +438,61 @@ static NSURL *CreateWindowsVMFixture(NSURL *root, NSString *name) {
     return pkg;
 }
 
+@interface VIMSession (PriorityProbe)
+- (void)promoteRunningProcessToTier3:(NSString *)name persistAlways:(BOOL)always
+                         completion:(void (^)(BOOL, NSDictionary *))completion;
+@end
+
+static void CheckPriorityEdits(NSURL *root, BOOL running) {
+    NSURL *url = CreateWindowsVMFixture(root, running ? @"Priority-Running" : @"Priority-Stopped");
+    NSURL *plist = [url URLByAppendingPathComponent:@"Machine.plist"];
+    NSMutableDictionary *legacy = [NSMutableDictionary dictionaryWithContentsOfURL:plist];
+    legacy[@"autoTier3AOTOnIdleAC"] = @NO;
+    CHECK([legacy writeToURL:plist atomically:YES], "Cannot prepare legacy settings");
+    VIMMachine *a = [VIMMachine loadURL:url error:nil];
+    CHECK([a.editableConfiguration[@"AutoTier3AOTOnIdleAC"] isEqual:@NO], "Legacy checkbox state lost");
+    VIMMachine *b = [VIMMachine loadURL:url error:nil];
+    NSError *error = nil;
+    int fd = -1;
+    if (running) {
+        NSURL *lock = [url URLByAppendingPathComponent:@"State/Session.lock"];
+        fd = open(lock.fileSystemRepresentation, O_RDWR | O_CREAT, 0600);
+        CHECK(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), "Cannot lock fixture");
+    }
+    NSArray *defaults = @[@{@"Name":@"first.exe", @"Metadata":@"keep"}, @{@"Name":@"second.exe"}];
+    VIMCollectionEdit promote = VIMPriorityEdit(defaults, defaults[0], @{@"Level":@"tier3"});
+    CHECK([a saveCollectionEdit:VIMPriorityEdit(defaults, defaults[1], @{@"Enabled":@YES}) error:&error] &&
+          [b saveCollectionEdit:promote error:&error], "Concurrent priority edits failed: %@", error);
+    NSArray *priority = b.editableConfiguration[@"PriorityExecutables"];
+    CHECK([priority[0][@"Level"] isEqual:@"tier3"] && [priority[0][@"Metadata"] isEqual:@"keep"] &&
+          !priority[0][@"Enabled"] && [priority[1][@"Enabled"] isEqual:@YES], "Lost implicit values or metadata");
+    CHECK(![a saveCollectionEdit:VIMRestorePriorityDefaults(defaults, defaults) error:&error] &&
+          ![a saveCollectionEdit:VIMPriorityEdit(defaults, defaults[0], nil) error:&error] &&
+          ![a saveCollectionEdit:VIMPriorityEdit(defaults, nil, @{@"Name":@"FIRST.EXE"}) error:&error] &&
+          [error.userInfo[@"Reason"] isEqual:@"Conflict"], "Stale or duplicate priority edit accepted");
+    VIMSession *session = [[VIMSession alloc] initWithWindow:nil];
+    [session setValue:b forKey:@"machine"];
+    __block BOOL rejected = NO;
+    [session promoteRunningProcessToTier3:@"bad,name.exe" persistAlways:YES completion:^(BOOL ok, NSDictionary *details) {
+        rejected = !ok && details[@"error"] != nil;
+    }];
+    CHECK(rejected && ![[session valueForKey:@"sessionTier3BoostedExes"] containsObject:@"bad,name.exe"],
+          "Failed save must not promote a live process");
+    CHECK([a saveCollectionEdit:VIMPriorityEdit(defaults, priority[1], nil) error:&error] &&
+          [b saveCollectionEdit:VIMPriorityEdit(defaults, nil, @{@"Name":@"new.exe"}) error:&error],
+          "Failed to remove or add a priority row");
+    if (running) {
+        CHECK(![VIMMachine loadURL:url error:nil].configuration[@"PriorityExecutables"], "Changed launch snapshot");
+        close(fd);
+        CHECK([b applyPendingChanges:&error], "Cannot publish priority edits: %@", error);
+    }
+    NSArray *final = [VIMMachine loadURL:url error:nil].configuration[@"PriorityExecutables"];
+    CHECK(final.count == 2 && [final[0] isEqual:priority[0]] && [final[1][@"Name"] isEqual:@"new.exe"],
+          "Independent updates did not survive publication");
+    CHECK([b saveCollectionEdit:VIMRestorePriorityDefaults(defaults, final) error:&error] &&
+          [b.editableConfiguration[@"PriorityExecutables"] isEqual:defaults], "Restore priority defaults failed");
+}
+
 int main(void) { @autoreleasepool {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -473,6 +531,20 @@ int main(void) { @autoreleasepool {
 
         CHECK(![reloaded saveSettings:@{@"Tier3HotProcessPromptsEnabled": @2} error:&err],
               "Non-boolean Tier3HotProcessPromptsEnabled must be rejected");
+
+        CheckPriorityEdits(rootURL, NO);
+        CheckPriorityEdits(rootURL, YES);
+        NSDictionary *aliases = @{@"autoTier3AOTOnIdleAC":@"AutoTier3AOTOnIdleAC",
+                                  @"tier3HotProcessPromptsEnabled":@"Tier3HotProcessPromptsEnabled"};
+        for (NSString *alias in aliases) {
+            NSString *canonical = aliases[alias];
+            NSDictionary *both = @{alias:@YES, canonical:@NO};
+            CHECK([reloaded saveSettings:both error:nil] && [reloaded.configuration[canonical] isEqual:@NO] &&
+                  !reloaded.configuration[alias], "Canonical Tier-3 value must win for %@", alias);
+            CHECK([reloaded saveSettings:@{alias:@YES} error:nil] &&
+                  [reloaded.configuration[canonical] isEqual:@YES], "Tier-3 alias failed for %@", alias);
+        }
+        err = nil;
 
         // PriorityExecutables "tier3" level validation & persistence
         NSArray *prioTier3 = @[

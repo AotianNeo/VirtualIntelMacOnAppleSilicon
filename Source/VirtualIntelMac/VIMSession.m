@@ -7,6 +7,7 @@
 #import "VIMDeviceToolbarControl.h"
 #import "AppDelegate.h"
 #import "VIMMachine.h"
+#import "VIMMachineCollections.h"
 #import "VIMMetalView.h"
 #import "VIMDisplayConnection.h"
 #import "VIMQMPConnection.h"
@@ -7396,33 +7397,27 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         if(completion)completion(NO,@{@"error":@"empty_process_name"});
         return;
     }
-    [self ensureLiveTier3State];
     NSString *low=exeName.lowercaseString;
+    if(persistAlways) {
+        NSArray *defaults=[VIMPerformanceMonitorController defaultPriorityExecutables];
+        NSDictionary *expected=nil;
+        for(NSDictionary *entry in self.machine.editableConfiguration[@"PriorityExecutables"]?:defaults)
+            if([VIMPriorityIdentity(entry[@"Name"]) isEqual:low]){expected=entry;break;}
+        NSDictionary *patch=@{@"Name":expected[@"Name"]?:exeName,@"Enabled":@YES,@"Level":@"tier3"};
+        NSError *error=nil;
+        if(![self.machine saveCollectionEdit:VIMPriorityEdit(defaults,expected,patch) error:&error]) {
+            if(completion)completion(NO,@{@"error":error.localizedDescription?:@"priority_save_failed"});
+            else VIMPresentError(error,self.window);
+            return;
+        }
+    }
+
+    [self ensureLiveTier3State];
     [self.sessionTier3BoostedExes addObject:low];
     [self.sessionTier3BoostingExes addObject:low];
     self.liveProcessTierOverrides[low]=@3;
     if(self.liveActiveMaxTier<3)self.liveActiveMaxTier=3;
     self.liveTier3Enabled=YES;
-
-    if(persistAlways) {
-        NSArray *existing=[VIMPerformanceMonitorController resolvedPriorityExecutablesForConfiguration:(self.machine.editableConfiguration?:self.machine.configuration)];
-        NSMutableArray *updated=[NSMutableArray arrayWithCapacity:existing.count+1];
-        BOOL found=NO;
-        for(id item in existing) {
-            if(![item isKindOfClass:NSDictionary.class])continue;
-            NSMutableDictionary *d=[(NSDictionary *)item mutableCopy];
-            if([[d[@"Name"] lowercaseString] isEqualToString:low]) {
-                d[@"Enabled"]=@YES;
-                d[@"Level"]=@"tier3";
-                found=YES;
-            }
-            [updated addObject:d];
-        }
-        if(!found) {
-            [updated addObject:@{@"Name":exeName,@"Enabled":@YES,@"Level":@"tier3"}];
-        }
-        [self.machine saveSettings:@{@"PriorityExecutables":updated} error:NULL];
-    }
 
     [self.performanceMonitor noteSessionStateChanged];
     [self rebuildAndReloadLivePriorityPagesWithReason:[NSString stringWithFormat:@"promote-t3:%@",exeName]

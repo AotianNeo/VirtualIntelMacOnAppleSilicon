@@ -451,7 +451,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                                        title:VIMLocalized(@"settings.cpu.auto-tier3-aot", @"Automatically optimize AOT cache (Tier-3 LLVM) when shut down, idle, and plugged in")];
             autoTier3.lineBreakMode=NSLineBreakByWordWrapping;
             [autoTier3 setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-            NSTextField *autoTier3Caption=VIMText(VIMLocalized(@"settings.cpu.auto-tier3-aot.caption", @"Runs at background priority on Priority Executables and their companion/imported DLLs. Stops immediately if the VM launches, power is unplugged, or you resume using your Mac."),NO);
+            NSTextField *autoTier3Caption=VIMText(VIMLocalized(@"settings.cpu.auto-tier3-aot.caption", @"Runs at background priority on Priority Executables and their local companion DLLs. Stops immediately if the VM launches, power is unplugged, or you resume using your Mac."),NO);
             autoTier3Caption.font=[NSFont systemFontOfSize:11];
             autoTier3Caption.textColor=NSColor.secondaryLabelColor;
             NSButton *hotPrompts=[self toggle:@"Tier3HotProcessPromptsEnabled"
