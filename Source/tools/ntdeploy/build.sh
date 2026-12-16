@@ -73,8 +73,29 @@ if [[ ! -f libmspack.a ]]; then
     done
     ar rcs libmspack.a mspack-obj/*.o
 fi
+# Patch a working copy of mkntfs.c so vim-deploy can format genuine NTFS 3.0
+# for Windows 2000 (RTM/SP1/SP2/SP3/SP4) and NTFS 3.1 for XP/2003/Vista+.
+cp "$N/ntfsprogs/mkntfs.c" "$W/mk.c"
+python3 - "$W/mk.c" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, 'r', encoding='utf-8').read()
+r1 = ('\t\tif ((type == AT_DATA)\n'
+      '\t\t    && (m->mft_record_number\n'
+      '\t\t\t\t == const_cpu_to_le32(FILE_LogFile)))')
+t1 = ('\t\tif ((type == AT_DATA)\n'
+      '\t\t    && (m == (MFT_RECORD *)(g_buf + FILE_LogFile * g_vol->mft_record_size)))')
+r2 = '\t\t\tm->mft_record_number = cpu_to_le32(i);'
+t2 = '\t\t\tif (g_vol->minor_ver >= 1) m->mft_record_number = cpu_to_le32(i);'
+r3 = '\tg_vol->major_ver = 3;\n\tg_vol->minor_ver = 1;'
+t3 = '\textern u8 vim_ntfs_minor;\n\tg_vol->major_ver = 3;\n\tg_vol->minor_ver = vim_ntfs_minor;'
+for old, new in ((r1, t1), (r2, t2), (r3, t3)):
+    assert old in s, f'mkntfs patch anchor missing: {old!r}'
+    s = s.replace(old, new, 1)
+open(p, 'w', encoding='utf-8').write(s)
+PY
 clang -O2 -I"$N" -I"$N/include" -I"$N/include/ntfs-3g" -I"$N/ntfsprogs" -DHAVE_CONFIG_H \
-    -Dmain=vim_mkntfs -c "$N/ntfsprogs/mkntfs.c" -o mk.o
+    -Dmain=vim_mkntfs -c "$W/mk.c" -o mk.o
 clang -O2 -Wall -Wextra -Werror -I"$N" -DHAVE_CONFIG_H -Ilib/include -Isource -I"$M/include" -I"$H/include" -I"$P/mspack" \
     "$D"/*.c mk.o "$N"/ntfsprogs/mkntfs-{attrdef,boot,sd,utils}.o ff.o ffunicode.o \
     "$M/.libs/libwim.a" lib/lib/libntfs-3g.a "$H/lib/.libs/libhivex.a" "$H/gnulib/lib/.libs/libgnu.a" libmspack.a \

@@ -18,6 +18,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <iconv.h>
 #include <libkern/OSByteOrder.h>
 #include <limits.h>
 #include <mspack.h>
@@ -238,6 +239,15 @@ static bool decompress_nt5_buffer(const uint8_t *in, size_t in_size, Buffer *out
     }
     out->data = ms.out_buf;
     out->size = ms.out_size;
+    return true;
+}
+
+bool nt5_decompress_buffer(const uint8_t *in, size_t in_size, uint8_t **out_data, size_t *out_size)
+{
+    Buffer out = {0};
+    if (!decompress_nt5_buffer(in, in_size, &out)) return false;
+    *out_data = out.data;
+    *out_size = out.size;
     return true;
 }
 
@@ -504,6 +514,30 @@ static const char *iso_dir_find_name(const CachedIsoDir *cd, const char *name)
     return hit ? *hit : NULL;
 }
 
+// Exact Microsoft SetupAPI / setupdd.sys SpGenerateCompressedName() rule:
+//   - no dot:            "networks"    -> "networks._"
+//   - ext len <= 2:      "autoexec.nt" -> "autoexec.nt_", "perfci.h" -> "perfci.h_"
+//   - ext len >= 3:      "ntoskrnl.exe"-> "ntoskrnl.ex_"
+static bool make_compressed_name(const char *name, char *out, size_t out_cap)
+{
+    size_t len = strlen(name);
+    if (!len || name[len - 1] == '_' || name[len - 1] == '/') return false;
+    const char *slash = strrchr(name, '/');
+    const char *base = slash ? slash + 1 : name;
+    const char *dot = strrchr(base, '.');
+    if (!dot) {
+        return snprintf(out, out_cap, "%s._", name) < (int)out_cap;
+    }
+    size_t ext_len = strlen(dot + 1);
+    if (ext_len <= 2) {
+        return snprintf(out, out_cap, "%s_", name) < (int)out_cap;
+    }
+    if (len >= out_cap) return false;
+    memcpy(out, name, len + 1);
+    out[len - 1] = '_';
+    return true;
+}
+
 static bool iso_cache_resolve_file(IsoDirCache *c, const char *dir_rel, const char *name,
                                    char *out_host, size_t out_cap, bool *out_compressed)
 {
@@ -512,15 +546,10 @@ static bool iso_cache_resolve_file(IsoDirCache *c, const char *dir_rel, const ch
     const char *hit = iso_dir_find_name(cd, name);
     bool comp = false;
     if (!hit) {
-        size_t len = strlen(name);
-        if (len >= 2 && name[len - 1] != '_') {
-            char alt[NAME_MAX + 1];
-            if (len < sizeof(alt)) {
-                memcpy(alt, name, len + 1);
-                alt[len - 1] = '_';
-                hit = iso_dir_find_name(cd, alt);
-                if (hit) comp = true;
-            }
+        char alt[NAME_MAX + 4];
+        if (make_compressed_name(name, alt, sizeof(alt))) {
+            hit = iso_dir_find_name(cd, alt);
+            if (hit) comp = true;
         }
     }
     if (!hit) return false;
@@ -544,13 +573,11 @@ static bool iso_resolve_file_or_compressed(const char *mountpoint, const char *d
         if (out_compressed) *out_compressed = false;
         return true;
     }
-    size_t len = strlen(rel);
-    if (len >= 2 && rel[len - 1] != '/' && rel[len - 1] != '_') {
-        rel[len - 1] = '_';
-        if (iso_resolve_ci(mountpoint, rel, out, out_cap) && is_regular_file(out)) {
-            if (out_compressed) *out_compressed = true;
-            return true;
-        }
+    char comp_rel[PATH_MAX];
+    if (make_compressed_name(rel, comp_rel, sizeof(comp_rel)) &&
+        iso_resolve_ci(mountpoint, comp_rel, out, out_cap) && is_regular_file(out)) {
+        if (out_compressed) *out_compressed = true;
+        return true;
     }
     return false;
 }
@@ -575,30 +602,136 @@ static Buffer read_host_file(const char *path, size_t max_bytes)
     return b;
 }
 
-static char *read_text_file(const char *path)
+static char *decode_bytes_to_utf8(const uint8_t *raw, size_t sz, const char *ansi_cp)
+{
+    const char *src_enc = NULL;
+    size_t start = 0;
+    char cp_name[32];
+    if (sz >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        src_enc = "UTF-16LE";
+        start = 2;
+    } else if (sz >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        size_t len = sz - 3;
+        char *u = malloc(len + 1);
+        check(u != NULL, "utf8 text");
+        if (len) memcpy(u, raw + 3, len);
+        u[len] = '\0';
+        for (size_t i = 0; i < len; i++) if (!u[i]) u[i] = ' ';
+        return u;
+    } else {
+        snprintf(cp_name, sizeof(cp_name), "CP%s", (ansi_cp && *ansi_cp) ? ansi_cp : "1252");
+        src_enc = cp_name;
+    }
+
+    iconv_t cd = iconv_open("UTF-8", src_enc);
+    if (cd == (iconv_t)-1) cd = iconv_open("UTF-8", "WINDOWS-1252");
+    if (cd == (iconv_t)-1) cd = iconv_open("UTF-8", "ISO-8859-1");
+    check(cd != (iconv_t)-1, "iconv text->UTF-8");
+
+    size_t out_cap = (sz - start + 1) * 4 + 64;
+    char *out = malloc(out_cap);
+    check(out != NULL, "utf8 text out");
+    char *inptr = (char *)(raw + start);
+    size_t inleft = sz - start;
+    char *outptr = out;
+    size_t outleft = out_cap - 1;
+    while (inleft > 0) {
+        size_t r = iconv(cd, &inptr, &inleft, &outptr, &outleft);
+        if (r == (size_t)-1) {
+            if (errno == EILSEQ || errno == EINVAL) {
+                if (outleft > 0) { *outptr++ = '?'; outleft--; }
+                size_t step = (!strcmp(src_enc, "UTF-16LE") && inleft >= 2) ? 2 : 1;
+                inptr += step;
+                inleft -= step;
+            } else {
+                break;
+            }
+        }
+    }
+    *outptr = '\0';
+    for (char *p = out; p < outptr; p++) {
+        if (!*p) *p = ' ';
+    }
+    iconv_close(cd);
+    return out;
+}
+
+static char *read_text_file_cp(const char *path, const char *ansi_cp)
 {
     Buffer b = read_host_file(path, 16 * MiB);
-    char *text = NULL;
-    if (b.size >= 2 && b.data[0] == 0xFF && b.data[1] == 0xFE) {
-        size_t chars = (b.size - 2) / 2;
-        text = malloc(chars + 1);
-        check(text != NULL, "text buffer");
-        for (size_t i = 0; i < chars; i++) {
-            uint16_t w = OSReadLittleInt16(b.data, 2 + i * 2);
-            text[i] = (w < 128 && w != 0) ? (char)w : (w == 0 ? ' ' : '?');
-        }
-        text[chars] = '\0';
-    } else {
-        size_t start = (b.size >= 3 && b.data[0] == 0xEF && b.data[1] == 0xBB && b.data[2] == 0xBF) ? 3 : 0;
-        size_t len = b.size - start;
-        text = malloc(len + 1);
-        check(text != NULL, "text buffer");
-        if (len) memcpy(text, b.data + start, len);
-        text[len] = '\0';
-        for (size_t i = 0; i < len; i++) if (!text[i]) text[i] = ' ';
-    }
+    char *text = decode_bytes_to_utf8(b.data, b.size, ansi_cp);
     free(b.data);
     return text;
+}
+
+static void encode_utf8_to_cp(const char *utf8, const char *ansi_cp, char *out, size_t out_cap)
+{
+    if (!out_cap) return;
+    bool pure_ascii = true;
+    for (const unsigned char *p = (const unsigned char *)utf8; *p; p++) {
+        if (*p >= 128) { pure_ascii = false; break; }
+    }
+    if (pure_ascii) {
+        strlcpy(out, utf8, out_cap);
+        return;
+    }
+    char cp_name[32];
+    snprintf(cp_name, sizeof(cp_name), "CP%s", (ansi_cp && *ansi_cp) ? ansi_cp : "1252");
+    iconv_t cd = iconv_open(cp_name, "UTF-8");
+    if (cd == (iconv_t)-1) cd = iconv_open("WINDOWS-1252", "UTF-8");
+    if (cd == (iconv_t)-1) {
+        size_t j = 0;
+        for (const unsigned char *p = (const unsigned char *)utf8; *p && j + 1 < out_cap; p++) {
+            out[j++] = (*p < 128) ? (char)*p : '?';
+        }
+        out[j] = '\0';
+        return;
+    }
+    char *inptr = (char *)utf8;
+    size_t inleft = strlen(utf8);
+    char *outptr = out;
+    size_t outleft = out_cap - 1;
+    while (inleft > 0 && outleft > 0) {
+        size_t r = iconv(cd, &inptr, &inleft, &outptr, &outleft);
+        if (r == (size_t)-1) {
+            if (errno == EILSEQ || errno == EINVAL) {
+                if (outleft > 0) { *outptr++ = '?'; outleft--; }
+                inptr++;
+                inleft--;
+            } else {
+                break;
+            }
+        }
+    }
+    *outptr = '\0';
+    iconv_close(cd);
+}
+
+static bool inf_get_value(const char *text, const char *section, const char *key,
+                          char *out, size_t out_cap);
+static int split_csv_preserve_empty(char *line, char *fields[], int max_fields);
+
+// Read TXTSETUP.SIF into UTF-8 by first detecting its [NLS] AnsiCodepage (always ASCII).
+static char *read_txtsetup_utf8(const char *path, char *out_cp, size_t out_cp_cap)
+{
+    Buffer raw = read_host_file(path, 16 * MiB);
+    char *probe = decode_bytes_to_utf8(raw.data, raw.size, "1252");
+    char cp[16] = "1252";
+    char buf[128];
+    char *f[4] = {0};
+    if (inf_get_value(probe, "NLS", "AnsiCodepage", buf, sizeof(buf))) {
+        int nf = split_csv_preserve_empty(buf, f, 4);
+        if (nf >= 2 && *f[1]) strlcpy(cp, f[1], sizeof(cp));
+    }
+    if (out_cp && out_cp_cap) strlcpy(out_cp, cp, out_cp_cap);
+    bool is_bom = (raw.size >= 2 && raw.data[0] == 0xFF && raw.data[1] == 0xFE) ||
+                  (raw.size >= 3 && raw.data[0] == 0xEF && raw.data[1] == 0xBB && raw.data[2] == 0xBF);
+    if (!is_bom && strcasecmp(cp, "1252") != 0) {
+        free(probe);
+        probe = decode_bytes_to_utf8(raw.data, raw.size, cp);
+    }
+    free(raw.data);
+    return probe;
 }
 
 // ---------------- INF / SIF parsing helpers ----------------
@@ -744,8 +877,9 @@ static void probe_nt5_arch(const char *mountpoint, const char *cand_dir, int arc
     const char *base = strrchr(dir_path, '/');
     strlcpy(img.arch_dir, base ? base + 1 : cand_dir, sizeof(img.arch_dir));
 
-    char *dos_text = read_text_file(dos_path);
-    char *txt_text = read_text_file(txt_path);
+    char ansi_cp[16] = "1252";
+    char *txt_text = read_txtsetup_utf8(txt_path, ansi_cp, sizeof(ansi_cp));
+    char *dos_text = read_text_file_cp(dos_path, ansi_cp);
 
     char ver[128] = {0};
     if (!inf_get_value(dos_text, "Version", "DriverVer", ver, sizeof(ver)))
@@ -763,7 +897,7 @@ static void probe_nt5_arch(const char *mountpoint, const char *cand_dir, int arc
     char prod_path[PATH_MAX], rel_prod[128];
     snprintf(rel_prod, sizeof(rel_prod), "%s/PRODSPEC.INI", img.arch_dir);
     if (iso_resolve_ci(mountpoint, rel_prod, prod_path, sizeof(prod_path)) && is_regular_file(prod_path)) {
-        char *ps = read_text_file(prod_path);
+        char *ps = read_text_file_cp(prod_path, ansi_cp);
         inf_get_value(ps, "Product Specification", "Product", prod, sizeof(prod));
         free(ps);
     }
@@ -786,7 +920,7 @@ static void probe_nt5_arch(const char *mountpoint, const char *cand_dir, int arc
     char setupp_path[PATH_MAX], rel_setupp[128];
     snprintf(rel_setupp, sizeof(rel_setupp), "%s/SETUPP.INI", img.arch_dir);
     if (iso_resolve_ci(mountpoint, rel_setupp, setupp_path, sizeof(setupp_path)) && is_regular_file(setupp_path)) {
-        char *sp_text = read_text_file(setupp_path);
+        char *sp_text = read_text_file_cp(setupp_path, ansi_cp);
         char pid[64] = {0};
         if (inf_get_value(sp_text, "Pid", "Pid", pid, sizeof(pid)) && strlen(pid) >= 3) {
             const char *tail = pid + strlen(pid) - 3;
@@ -946,8 +1080,93 @@ static void copy_ctx_advance(CopyCtx *ctx, uint64_t delta, const char *detail_ta
     }
 }
 
-static void stream_host_file_to_ntfs(ntfs_volume *v, const char *host_path,
-                                     const char *ntfs_rel, CopyCtx *ctx, const char *tag)
+// Standard Windows NT5 Setup / PE 16-bit one's-complement checksum (for repair\setup.log).
+typedef struct {
+    uint32_t sum;
+    uint64_t total_len;
+    uint8_t carry_byte;
+    bool has_carry;
+} SetupChecksum;
+
+static void sc_update(SetupChecksum *sc, const uint8_t *buf, size_t len)
+{
+    if (!sc || !len) return;
+    sc->total_len += len;
+    size_t i = 0;
+    if (sc->has_carry) {
+        uint16_t w = (uint16_t)sc->carry_byte | ((uint16_t)buf[0] << 8);
+        sc->sum += w;
+        sc->sum = (sc->sum & 0xFFFFU) + (sc->sum >> 16);
+        sc->has_carry = false;
+        i = 1;
+    }
+    while (i + 2 <= len) {
+        uint16_t w = (uint16_t)buf[i] | ((uint16_t)buf[i + 1] << 8);
+        sc->sum += w;
+        sc->sum = (sc->sum & 0xFFFFU) + (sc->sum >> 16);
+        i += 2;
+    }
+    if (i < len) {
+        sc->carry_byte = buf[i];
+        sc->has_carry = true;
+    }
+}
+
+static uint32_t sc_finish(SetupChecksum *sc)
+{
+    uint32_t sum = sc->sum;
+    if (sc->has_carry) {
+        sum += sc->carry_byte;
+        sum = (sum & 0xFFFFU) + (sum >> 16);
+    }
+    sum = (sum & 0xFFFFU) + (sum >> 16);
+    return sum + (uint32_t)sc->total_len;
+}
+
+static uint32_t sc_buffer(const uint8_t *buf, size_t len)
+{
+    SetupChecksum sc = {0};
+    sc_update(&sc, buf, len);
+    return sc_finish(&sc);
+}
+
+typedef struct {
+    bool is_syspart;
+    char dst_rel[512];
+    char src_name[128];
+    uint32_t checksum;
+} SetupLogEntry;
+
+typedef struct {
+    SetupLogEntry *items;
+    size_t count, cap;
+} SetupLogList;
+
+static void slog_record(SetupLogList *log, bool is_syspart, const char *dst_rel,
+                        const char *src_name, uint32_t checksum)
+{
+    if (!log || !dst_rel || !*dst_rel) return;
+    for (size_t i = 0; i < log->count; i++) {
+        if (log->items[i].is_syspart == is_syspart && !strcasecmp(log->items[i].dst_rel, dst_rel)) {
+            if (src_name && *src_name) strlcpy(log->items[i].src_name, src_name, sizeof(log->items[i].src_name));
+            log->items[i].checksum = checksum;
+            return;
+        }
+    }
+    if (log->count == log->cap) {
+        log->cap = log->cap ? log->cap * 2 : 1024;
+        log->items = realloc(log->items, log->cap * sizeof(*log->items));
+        check(log->items != NULL, "SetupLogList");
+    }
+    SetupLogEntry *e = &log->items[log->count++];
+    e->is_syspart = is_syspart;
+    strlcpy(e->dst_rel, dst_rel, sizeof(e->dst_rel));
+    strlcpy(e->src_name, (src_name && *src_name) ? src_name : dst_rel, sizeof(e->src_name));
+    e->checksum = checksum;
+}
+
+static uint32_t stream_host_file_to_ntfs(ntfs_volume *v, const char *host_path,
+                                         const char *ntfs_rel, CopyCtx *ctx, const char *tag)
 {
     if (ctx && ctx->cancelled && *ctx->cancelled) fail("cancelled");
     char copy[PATH_MAX];
@@ -964,6 +1183,7 @@ static void stream_host_file_to_ntfs(ntfs_volume *v, const char *host_path,
     struct stat st;
     check(!fstat(fd, &st) && S_ISREG(st.st_mode), host_path);
 
+    SetupChecksum sc = {0};
     ntfs_inode *dir = ntfs_ensure_dir(v, slash ? p : "");
     ntfs_inode *node = ntfs_open_or_create_file(v, dir, leaf);
     if (st.st_size > 0) {
@@ -984,6 +1204,7 @@ static void stream_host_file_to_ntfs(ntfs_volume *v, const char *host_path,
             ssize_t r = read(fd, buf, buf_cap);
             if (r < 0 && errno == EINTR) continue;
             check(r > 0, host_path);
+            sc_update(&sc, buf, (size_t)r);
             s64 w = ntfs_attr_pwrite(a, off, r, buf);
             check(w == r, ntfs_rel);
             off += r;
@@ -994,26 +1215,30 @@ static void stream_host_file_to_ntfs(ntfs_volume *v, const char *host_path,
     close(fd);
     check(!ntfs_inode_close_in_dir(node, dir), ntfs_rel);
     check(!ntfs_inode_close(dir), ntfs_rel);
+    return sc_finish(&sc);
 }
 
-static void expand_or_copy_to_ntfs(ntfs_volume *v, const char *host_path, const char *ntfs_rel,
-                                   bool is_compressed, CopyCtx *ctx, const char *tag)
+static uint32_t expand_or_copy_to_ntfs(ntfs_volume *v, const char *host_path, const char *ntfs_rel,
+                                       bool is_compressed, CopyCtx *ctx, const char *tag)
 {
     if (!is_compressed) {
-        stream_host_file_to_ntfs(v, host_path, ntfs_rel, ctx, tag);
-        return;
+        return stream_host_file_to_ntfs(v, host_path, ntfs_rel, ctx, tag);
     }
     Buffer raw = read_host_file(host_path, kMaxNT5Blob);
     Buffer out = {0};
+    uint32_t csum = 0;
     if (decompress_nt5_buffer(raw.data, raw.size, &out)) {
+        csum = sc_buffer(out.data, out.size);
         ntfs_write_buffer(v, ntfs_rel, out.data, out.size);
         free(out.data);
     } else {
         // Fallback: write raw if a trailing-'_' file wasn't actually compressed.
+        csum = sc_buffer(raw.data, raw.size);
         ntfs_write_buffer(v, ntfs_rel, raw.data, raw.size);
     }
     copy_ctx_advance(ctx, raw.size, tag, ntfs_rel);
     free(raw.data);
+    return csum;
 }
 
 static uint64_t sum_tree_bytes(const char *host_dir, int depth)
@@ -1256,11 +1481,12 @@ static bool iso_root_file_exists(const char *mountpoint, const char *name)
     return iso_resolve_ci(mountpoint, name, resolved, sizeof(resolved)) && is_regular_file(resolved);
 }
 
-static void parse_nt5_config(const char *txt, const char *mountpoint, NT5Config *cfg,
-                             char *load_id, size_t load_cap,
+static void parse_nt5_config(const char *txt, const char *mountpoint, unsigned cpu_count,
+                             NT5Config *cfg, char *load_id, size_t load_cap,
                              char *primary_lang_id, size_t plang_cap)
 {
     memset(cfg, 0, sizeof(*cfg));
+    strlcpy(cfg->win_dir, "WINDOWS", sizeof(cfg->win_dir));
     strlcpy(cfg->ansi_cp, "1252", sizeof(cfg->ansi_cp));
     strlcpy(cfg->ansi_file, "c_1252.nls", sizeof(cfg->ansi_file));
     strlcpy(cfg->oem_cp, "437", sizeof(cfg->oem_cp));
@@ -1272,9 +1498,19 @@ static void parse_nt5_config(const char *txt, const char *mountpoint, NT5Config 
     strlcpy(cfg->oem_font, "vgaoem.fon", sizeof(cfg->oem_font));
     strlcpy(cfg->default_layout, "00000409", sizeof(cfg->default_layout));
     strlcpy(cfg->product_type, "WinNT", sizeof(cfg->product_type));
+    cfg->cpu_count = cpu_count ? cpu_count : 2;
 
     char buf[256];
     char *f[8];
+    if (inf_get_value(txt, "SetupData", "DefaultPath", buf, sizeof(buf)) && *buf) {
+        char *dp = buf;
+        while (*dp == '\\' || *dp == '/') dp++;
+        size_t dlen = strlen(dp);
+        while (dlen > 0 && (dp[dlen - 1] == '\\' || dp[dlen - 1] == '/')) dp[--dlen] = '\0';
+        if (dlen > 0 && dlen < sizeof(cfg->win_dir) && !strpbrk(dp, "/\\:") && strcmp(dp, ".") && strcmp(dp, "..")) {
+            strlcpy(cfg->win_dir, dp, sizeof(cfg->win_dir));
+        }
+    }
     if (inf_get_value(txt, "NLS", "AnsiCodepage", buf, sizeof(buf))) {
         int nf = split_csv_preserve_empty(buf, f, 4);
         if (nf >= 1 && *f[0]) strlcpy(cfg->ansi_file, f[0], sizeof(cfg->ansi_file));
@@ -1456,12 +1692,18 @@ static void parse_source_disk_names(const char *txt, const NT5Image *img, DiskNa
     }
 }
 
-static void make_win_dst_path(const WinntDirTable *wdt, const char *dir_id, const char *name,
+static void make_win_dst_path(const NT5Config *cfg, const WinntDirTable *wdt,
+                              const char *dir_id, const char *name,
                               char *out, size_t out_cap)
 {
     const char *sub = wdt_lookup(wdt, dir_id);
-    if (sub && *sub) snprintf(out, out_cap, "WINDOWS/%s/%s", sub, name);
-    else snprintf(out, out_cap, "WINDOWS/%s", name);
+    if (sub && *sub) snprintf(out, out_cap, "%s/%s/%s", cfg->win_dir, sub, name);
+    else snprintf(out, out_cap, "%s/%s", cfg->win_dir, name);
+}
+
+static bool is_stage1_extra_template(const char *src_name)
+{
+    return !strcasecmp(src_name, "autoexec.nt") || !strcasecmp(src_name, "config.nt");
 }
 
 static void parse_stage1_files(const char *txt, const NT5Image *img, const NT5Config *cfg,
@@ -1499,12 +1741,19 @@ static void parse_stage1_files(const char *txt, const NT5Image *img, const NT5Co
 
             char *f[16] = {0};
             int nf = split_csv_preserve_empty(eq + 1, f, 16);
-            if (nf < 10) continue;
+            if (nf < 8) continue;
             const char *tdir = f[7];
-            const char *disp = f[9];
-            if (!*tdir || !strcmp(tdir, "0")) continue;
-            // Clean-install Stage 1 copy disposition: 0 = always, 2 = if not present.
-            if (strcmp(disp, "0") != 0 && strcmp(disp, "2") != 0) continue;
+            const char *disp = (nf >= 10) ? f[9] : "";
+            // If cols[7] is empty, honor text-mode cols[11]=1 / cols[12] target dir.
+            if ((!tdir || !*tdir || !strcmp(tdir, "0")) && nf >= 13 &&
+                !strcmp(f[11], "1") && *f[12] && strcmp(f[12], "0") != 0) {
+                tdir = f[12];
+            }
+            if (!tdir || !*tdir || !strcmp(tdir, "0")) continue;
+            // Clean-install Stage 1 copy disposition: 0 = always, 2 = if not present,
+            // plus core NTVDM templates (autoexec.nt/config.nt) marked empty on XP.
+            if (strcmp(disp, "0") != 0 && strcmp(disp, "2") != 0 && !is_stage1_extra_template(src_name))
+                continue;
 
             const char *disk_dir = dnt_lookup(dnt, f[0]);
             if (!disk_dir || !*disk_dir) disk_dir = img->arch_dir;
@@ -1534,39 +1783,58 @@ static void parse_stage1_files(const char *txt, const NT5Image *img, const NT5Co
             // Ignore any unsafe rename tokens
             if (strpbrk(dst_name, "/\\:")) continue;
             char dst_rel[512];
-            make_win_dst_path(wdt, tdir, dst_name, dst_rel, sizeof(dst_rel));
+            make_win_dst_path(cfg, wdt, tdir, dst_name, dst_rel, sizeof(dst_rel));
             s1_add(out, src_dir, src_name, dst_rel);
         }
     }
 
-    // Add [SpecialFiles]: MP kernel -> ntoskrnl.exe, PAE kernel -> ntkrnlpa.exe, kbd/mou class.
+    // Add [SpecialFiles]: select UP vs MP kernel & PAE kernel matching VM vCPU count,
+    // plus mouseclass & keyboardclass.
     char val[256], *sf[4];
-    if (inf_get_value(txt, "SpecialFiles", "Multiprocessor", val, sizeof(val)) ||
-        inf_get_value(txt, "SpecialFiles", "Uniprocessor", val, sizeof(val))) {
+    bool want_up = (cfg->cpu_count == 1);
+    const char *krnl_pri = want_up ? "Uniprocessor" : "Multiprocessor";
+    const char *krnl_alt = want_up ? "Multiprocessor" : "Uniprocessor";
+    if (inf_get_value(txt, "SpecialFiles", krnl_pri, val, sizeof(val)) ||
+        inf_get_value(txt, "SpecialFiles", krnl_alt, val, sizeof(val))) {
         int nf = split_csv_preserve_empty(val, sf, 4);
         if (nf >= 2 && *sf[0] && *sf[1]) {
             char dst[512];
-            make_win_dst_path(wdt, sf[1], (nf >= 3 && *sf[2]) ? sf[2] : "ntoskrnl.exe", dst, sizeof(dst));
+            make_win_dst_path(cfg, wdt, sf[1], (nf >= 3 && *sf[2]) ? sf[2] : "ntoskrnl.exe", dst, sizeof(dst));
             s1_add(out, img->arch_dir, sf[0], dst);
         }
     }
-    if (inf_get_value(txt, "SpecialFiles", "MPKrnlPa", val, sizeof(val)) ||
-        inf_get_value(txt, "SpecialFiles", "UPKrnlPa", val, sizeof(val))) {
+    const char *pae_pri = want_up ? "UPKrnlPa" : "MPKrnlPa";
+    const char *pae_alt = want_up ? "MPKrnlPa" : "UPKrnlPa";
+    if (inf_get_value(txt, "SpecialFiles", pae_pri, val, sizeof(val)) ||
+        inf_get_value(txt, "SpecialFiles", pae_alt, val, sizeof(val))) {
         int nf = split_csv_preserve_empty(val, sf, 4);
         if (nf >= 2 && *sf[0] && *sf[1]) {
             char dst[512];
-            make_win_dst_path(wdt, sf[1], (nf >= 3 && *sf[2]) ? sf[2] : "ntkrnlpa.exe", dst, sizeof(dst));
+            make_win_dst_path(cfg, wdt, sf[1], (nf >= 3 && *sf[2]) ? sf[2] : "ntkrnlpa.exe", dst, sizeof(dst));
             s1_add(out, img->arch_dir, sf[0], dst);
+        }
+    }
+    static const char *const kSpecialClass[] = {"mouseclass", "keyboardclass", NULL};
+    for (size_t i = 0; kSpecialClass[i]; i++) {
+        if (inf_get_value(txt, "SpecialFiles", kSpecialClass[i], val, sizeof(val))) {
+            int nf = split_csv_preserve_empty(val, sf, 4);
+            if (nf >= 2 && *sf[0] && *sf[1]) {
+                char dst[512];
+                make_win_dst_path(cfg, wdt, sf[1], (nf >= 3 && *sf[2]) ? sf[2] : sf[0], dst, sizeof(dst));
+                s1_add(out, img->arch_dir, sf[0], dst);
+            }
         }
     }
 
-    // Add [Hal]: ACPI APIC Multiprocessor HAL -> WINDOWS/system32/hal.dll
-    if (inf_get_value(txt, "Hal", "acpiapic_mp", val, sizeof(val)) ||
-        inf_get_value(txt, "Hal", "acpiapic_up", val, sizeof(val))) {
+    // Add [Hal]: select ACPI APIC UP or MP HAL matching VM vCPU count -> <win_dir>/system32/hal.dll
+    const char *hal_pri = want_up ? "acpiapic_up" : "acpiapic_mp";
+    const char *hal_alt = want_up ? "acpiapic_mp" : "acpiapic_up";
+    if (inf_get_value(txt, "Hal", hal_pri, val, sizeof(val)) ||
+        inf_get_value(txt, "Hal", hal_alt, val, sizeof(val))) {
         int nf = split_csv_preserve_empty(val, sf, 4);
         if (nf >= 2 && *sf[0] && *sf[1]) {
             char dst[512];
-            make_win_dst_path(wdt, sf[1], (nf >= 3 && *sf[2]) ? sf[2] : "hal.dll", dst, sizeof(dst));
+            make_win_dst_path(cfg, wdt, sf[1], (nf >= 3 && *sf[2]) ? sf[2] : "hal.dll", dst, sizeof(dst));
             s1_add(out, img->arch_dir, sf[0], dst);
         }
     }
@@ -1602,7 +1870,7 @@ static void parse_stage1_files(const char *txt, const NT5Image *img, const NT5Co
             int nf = split_csv_preserve_empty(s, ff, 4);
             if (nf >= 2 && *ff[0] && *ff[1]) {
                 char dst[512];
-                make_win_dst_path(wdt, ff[1], (nf >= 3 && *ff[2]) ? ff[2] : ff[0], dst, sizeof(dst));
+                make_win_dst_path(cfg, wdt, ff[1], (nf >= 3 && *ff[2]) ? ff[2] : ff[0], dst, sizeof(dst));
                 s1_add(out, img->arch_dir, ff[0], dst);
             }
         }
@@ -1624,7 +1892,7 @@ static void parse_stage1_files(const char *txt, const NT5Image *img, const NT5Co
     };
     for (size_t i = 0; kBootDrivers[i]; i++) {
         char dst[512];
-        snprintf(dst, sizeof(dst), "WINDOWS/system32/drivers/%s", kBootDrivers[i]);
+        snprintf(dst, sizeof(dst), "%s/system32/drivers/%s", cfg->win_dir, kBootDrivers[i]);
         s1_add(out, img->arch_dir, kBootDrivers[i], dst);
     }
 
@@ -1633,29 +1901,60 @@ static void parse_stage1_files(const char *txt, const NT5Image *img, const NT5Co
     };
     for (size_t i = 0; kBootSys32[i]; i++) {
         char dst[512];
-        snprintf(dst, sizeof(dst), "WINDOWS/system32/%s", kBootSys32[i]);
+        snprintf(dst, sizeof(dst), "%s/system32/%s", cfg->win_dir, kBootSys32[i]);
         s1_add(out, img->arch_dir, kBootSys32[i], dst);
     }
 
-    // NLS codepages, OEM font, and default keyboard layout DLL.
+    // NLS codepages, OEM font, [FontListE] early GUI fonts (incl. CJK), and default keyboard layout DLL.
     const char *nls_sys32[] = {cfg->ansi_file, cfg->oem_file, cfg->oem_file2, cfg->mac_file, cfg->intl_file};
     for (size_t i = 0; i < 5; i++) {
         if (*nls_sys32[i]) {
             char dst[512];
-            snprintf(dst, sizeof(dst), "WINDOWS/system32/%s", nls_sys32[i]);
+            snprintf(dst, sizeof(dst), "%s/system32/%s", cfg->win_dir, nls_sys32[i]);
             s1_add(out, img->arch_dir, nls_sys32[i], dst);
         }
     }
     if (*cfg->oem_font) {
         char dst[512];
-        snprintf(dst, sizeof(dst), "WINDOWS/Fonts/%s", cfg->oem_font);
+        snprintf(dst, sizeof(dst), "%s/Fonts/%s", cfg->win_dir, cfg->oem_font);
         s1_add(out, img->arch_dir, cfg->oem_font, dst);
+    }
+    // Parse [FontListE] to ensure every early Stage 2 GUI font (COURE/SSERIFE/TAHOMA/SIMSUN/etc.) is copied.
+    {
+        bool in_fl = false;
+        const char *p = txt;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            char line[512];
+            if (len >= sizeof(line)) len = sizeof(line) - 1;
+            memcpy(line, p, len);
+            line[len] = '\0';
+            p = nl ? nl + 1 : p + strlen(p);
+            strip_comment(line);
+            char *s = trim_inplace(line);
+            if (!*s) continue;
+            if (s[0] == '[') {
+                char *rb = strchr(s, ']');
+                if (rb) { *rb = '\0'; in_fl = !strcasecmp(trim_inplace(s + 1), "FontListE"); }
+                continue;
+            }
+            if (!in_fl) continue;
+            char *eq = strchr(s, '=');
+            if (!eq) continue;
+            char *ff = unquote_inplace(eq + 1);
+            if (*ff && !strpbrk(ff, "/\\:")) {
+                char dst[512];
+                snprintf(dst, sizeof(dst), "%s/Fonts/%s", cfg->win_dir, ff);
+                s1_add(out, img->arch_dir, ff, dst);
+            }
+        }
     }
     if (inf_get_value(txt, "Files.KeyboardLayout", cfg->default_layout, val, sizeof(val))) {
         int nf = split_csv_preserve_empty(val, sf, 4);
         if (nf >= 2 && *sf[0] && *sf[1]) {
             char dst[512];
-            make_win_dst_path(wdt, sf[1], sf[0], dst, sizeof(dst));
+            make_win_dst_path(cfg, wdt, sf[1], sf[0], dst, sizeof(dst));
             s1_add(out, img->arch_dir, sf[0], dst);
         }
     }
@@ -1692,10 +1991,37 @@ static bool key_in_list(const char *key, const char *const *list)
     return false;
 }
 
-// Generate \WINDOWS\system32\$winnt$.inf matching Stage 1 -> Stage 2 handoff.
-// Preserves ISO WINNT.SIF sections ([UserData], [GuiUnattended], [RegionalSettings],
-// [Identification], etc.) while enforcing mounted-ISO (\Device\CdRom0) or cached
-// local-source (\$WIN_NT$.~LS) Stage 2 settings.
+// Read WINNT.SIF preserving native ANSI bytes (or converting UTF-16LE -> CP<ansi_cp>)
+// so localized [UserData] / [Identification] values stay readable by Windows Stage 2.
+static char *read_winnt_sif_ansi(const char *path, const char *ansi_cp)
+{
+    Buffer b = read_host_file(path, 16 * MiB);
+    if (b.size >= 2 && b.data[0] == 0xFF && b.data[1] == 0xFE) {
+        char *u8 = decode_bytes_to_utf8(b.data, b.size, ansi_cp);
+        free(b.data);
+        size_t cap = strlen(u8) * 2 + 64;
+        char *out = malloc(cap);
+        check(out != NULL, "winnt.sif ansi");
+        encode_utf8_to_cp(u8, ansi_cp, out, cap);
+        free(u8);
+        return out;
+    }
+    size_t start = (b.size >= 3 && b.data[0] == 0xEF && b.data[1] == 0xBB && b.data[2] == 0xBF) ? 3 : 0;
+    size_t len = b.size - start;
+    char *out = malloc(len + 1);
+    check(out != NULL, "winnt.sif raw");
+    if (len) memcpy(out, b.data + start, len);
+    out[len] = '\0';
+    for (size_t i = 0; i < len; i++) if (!out[i]) out[i] = ' ';
+    free(b.data);
+    return out;
+}
+
+// Generate \<win_dir>\system32\$winnt$.inf matching Stage 1 -> Stage 2 handoff.
+// On a pure retail CD with no WINNT.SIF/$OEM$/F6 driver, matches native usetup
+// (UnattendedInstall="no", no [Unattended] section). When WINNT.SIF, $OEM$,
+// TXTSETUP.OEM, or --cache-source is present, emits [Unattended] + UnattendedInstall="yes"
+// while preserving ISO WINNT.SIF sections ([UserData], [GuiUnattended], etc.).
 static void write_stage2_winnt_inf(ntfs_volume *v, const char *mountpoint,
                                    const NT5Image *img, const NT5Config *cfg,
                                    bool has_oem_dir, bool cache_source)
@@ -1716,12 +2042,13 @@ static void write_stage2_winnt_inf(ntfs_volume *v, const char *mountpoint,
     bool comp = false;
     if (iso_resolve_file_or_compressed(mountpoint, img->arch_dir, "WINNT.SIF",
                                        existing_path, sizeof(existing_path), &comp)) {
-        existing = read_text_file(existing_path);
+        existing = read_winnt_sif_ansi(existing_path, cfg->ansi_cp);
     }
 
     StrBuf out = {0};
     bool has_unattend_mode = false;
-    bool want_oem_preinstall = has_oem_dir;
+    bool want_oem_preinstall = has_oem_dir || (cfg->oem_driver_dir[0] != '\0');
+    bool need_unattended = (existing != NULL) || want_oem_preinstall || cache_source;
     if (existing) {
         char tmp[64];
         has_unattend_mode = inf_get_value(existing, "Unattended", "UnattendMode", tmp, sizeof(tmp)) && tmp[0];
@@ -1767,48 +2094,51 @@ static void write_stage2_winnt_inf(ntfs_volume *v, const char *mountpoint,
         }
     }
 
-    char unatt_hdr[512];
-    snprintf(unatt_hdr, sizeof(unatt_hdr),
-             "[Unattended]\r\n"
-             "OemPreinstall = \"%s\"\r\n"
-             "OemSkipEula = \"Yes\"\r\n"
-             "TargetPath = \"\\WINDOWS\"\r\n"
-             "FileSystem = \"LeaveAlone\"\r\n"
-             "WaitForReboot = \"No\"\r\n",
-             want_oem_preinstall ? "Yes" : "No");
-    sb_append(&out, unatt_hdr);
-    if (!has_unattend_mode) sb_append(&out, "UnattendMode = \"ProvideDefault\"\r\n");
+    if (need_unattended) {
+        char unatt_hdr[512];
+        snprintf(unatt_hdr, sizeof(unatt_hdr),
+                 "[Unattended]\r\n"
+                 "OemPreinstall = \"%s\"\r\n"
+                 "OemSkipEula = \"Yes\"\r\n"
+                 "TargetPath = \"\\%s\"\r\n"
+                 "FileSystem = \"LeaveAlone\"\r\n"
+                 "WaitForReboot = \"No\"\r\n",
+                 want_oem_preinstall ? "Yes" : "No",
+                 cfg->win_dir);
+        sb_append(&out, unatt_hdr);
+        if (!has_unattend_mode) sb_append(&out, "UnattendMode = \"ProvideDefault\"\r\n");
 
-    if (existing) {
-        bool in_unatt = false;
-        const char *p = existing;
-        while (*p) {
-            const char *nl = strchr(p, '\n');
-            size_t len = nl ? (size_t)(nl - p) : strlen(p);
-            char raw[1024];
-            if (len >= sizeof(raw)) len = sizeof(raw) - 1;
-            memcpy(raw, p, len);
-            raw[len] = '\0';
-            p = nl ? nl + 1 : p + strlen(p);
-            while (len > 0 && (raw[len - 1] == '\r' || raw[len - 1] == '\n')) raw[--len] = '\0';
+        if (existing) {
+            bool in_unatt = false;
+            const char *p = existing;
+            while (*p) {
+                const char *nl = strchr(p, '\n');
+                size_t len = nl ? (size_t)(nl - p) : strlen(p);
+                char raw[1024];
+                if (len >= sizeof(raw)) len = sizeof(raw) - 1;
+                memcpy(raw, p, len);
+                raw[len] = '\0';
+                p = nl ? nl + 1 : p + strlen(p);
+                while (len > 0 && (raw[len - 1] == '\r' || raw[len - 1] == '\n')) raw[--len] = '\0';
 
-            char probe[1024];
-            strlcpy(probe, raw, sizeof(probe));
-            strip_comment(probe);
-            char *s = trim_inplace(probe);
-            if (!*s) continue;
-            if (s[0] == '[') {
-                char *rb = strchr(s, ']');
-                if (rb) { *rb = '\0'; in_unatt = !strcasecmp(trim_inplace(s + 1), "Unattended"); }
-                continue;
+                char probe[1024];
+                strlcpy(probe, raw, sizeof(probe));
+                strip_comment(probe);
+                char *s = trim_inplace(probe);
+                if (!*s) continue;
+                if (s[0] == '[') {
+                    char *rb = strchr(s, ']');
+                    if (rb) { *rb = '\0'; in_unatt = !strcasecmp(trim_inplace(s + 1), "Unattended"); }
+                    continue;
+                }
+                if (!in_unatt) continue;
+                char *eq = strchr(s, '=');
+                if (!eq) continue;
+                *eq = '\0';
+                if (key_in_list(trim_inplace(s), kOverrideUnattended)) continue;
+                sb_append(&out, raw);
+                sb_append(&out, "\r\n");
             }
-            if (!in_unatt) continue;
-            char *eq = strchr(s, '=');
-            if (!eq) continue;
-            *eq = '\0';
-            if (key_in_list(trim_inplace(s), kOverrideUnattended)) continue;
-            sb_append(&out, raw);
-            sb_append(&out, "\r\n");
         }
     }
 
@@ -1830,8 +2160,8 @@ static void write_stage2_winnt_inf(ntfs_volume *v, const char *mountpoint,
                  "AutoPartition = \"1\"\r\n"
                  "EulaComplete = \"1\"\r\n"
                  "UseSignatures = \"yes\"\r\n"
-                 "InstallDir = \"\\WINDOWS\"\r\n",
-                 ptype);
+                 "InstallDir = \"\\%s\"\r\n",
+                 ptype, cfg->win_dir);
     } else {
         snprintf(data_hdr, sizeof(data_hdr),
                  "[Data]\r\n"
@@ -1842,12 +2172,12 @@ static void write_stage2_winnt_inf(ntfs_volume *v, const char *mountpoint,
                  "win31upgrade = \"no\"\r\n"
                  "sourcepath = \"\\device\\cdrom0\\\"\r\n"
                  "MsDosInitiated = \"0\"\r\n"
-                 "UnattendedInstall = \"yes\"\r\n"
+                 "UnattendedInstall = \"%s\"\r\n"
                  "AutoPartition = \"1\"\r\n"
                  "EulaComplete = \"1\"\r\n"
                  "UseSignatures = \"yes\"\r\n"
-                 "InstallDir = \"\\WINDOWS\"\r\n",
-                 ptype);
+                 "InstallDir = \"\\%s\"\r\n",
+                 ptype, need_unattended ? "yes" : "no", cfg->win_dir);
     }
     sb_append(&out, data_hdr);
 
@@ -1884,68 +2214,284 @@ static void write_stage2_winnt_inf(ntfs_volume *v, const char *mountpoint,
         }
     }
 
-    ntfs_write_buffer(v, "WINDOWS/system32/$winnt$.inf", (const uint8_t *)out.data, out.len);
+    char dst_inf[128];
+    snprintf(dst_inf, sizeof(dst_inf), "%s/system32/$winnt$.inf", cfg->win_dir);
+    ntfs_write_buffer(v, dst_inf, (const uint8_t *)out.data, out.len);
     free(out.data);
     free(existing);
 }
 
-static void write_repair_setup_log(ntfs_volume *v, const NT5Image *img)
+static void write_repair_setup_log(ntfs_volume *v, const NT5Image *img,
+                                   const NT5Config *cfg, const SetupLogList *slog)
 {
-    char content[512];
-    int n = snprintf(content, sizeof(content),
-                     "[Paths]\r\n"
-                     "TargetDirectory = \"\\WINDOWS\"\r\n"
-                     "TargetDevice = \"\\Device\\Harddisk0\\Partition1\"\r\n"
-                     "SystemPartitionDirectory = \"\\\"\r\n"
-                     "SystemPartition = \"\\Device\\Harddisk0\\Partition1\"\r\n"
-                     "[Signature]\r\n"
-                     "Version = \"WinNt%d.%d\"\r\n"
-                     "[Files.SystemPartition]\r\n"
-                     "[Files.WinNt]\r\n",
-                     img->major, img->minor);
-    check(n > 0 && n < (int)sizeof(content), "setup.log");
-    ntfs_write_buffer(v, "WINDOWS/repair/setup.log", (const uint8_t *)content, (size_t)n);
+    StrBuf out = {0};
+    char hdr[512];
+    snprintf(hdr, sizeof(hdr),
+             "[Paths]\r\n"
+             "TargetDirectory = \"\\%s\"\r\n"
+             "TargetDevice = \"\\Device\\Harddisk0\\Partition1\"\r\n"
+             "SystemPartitionDirectory = \"\\\"\r\n"
+             "SystemPartition = \"\\Device\\Harddisk0\\Partition1\"\r\n"
+             "[Signature]\r\n"
+             "Version = \"WinNt%d.%d\"\r\n"
+             "[Files.SystemPartition]\r\n",
+             cfg->win_dir, img->major, img->minor);
+    sb_append(&out, hdr);
+    if (slog) {
+        for (size_t i = 0; i < slog->count; i++) {
+            if (!slog->items[i].is_syspart) continue;
+            char win_path[512], line[768];
+            strlcpy(win_path, slog->items[i].dst_rel, sizeof(win_path));
+            for (char *c = win_path; *c; c++) if (*c == '/') *c = '\\';
+            snprintf(line, sizeof(line), "\\%s = \"%s\",\"%x\"\r\n",
+                     win_path[0] == '\\' ? win_path + 1 : win_path,
+                     slog->items[i].src_name, slog->items[i].checksum);
+            sb_append(&out, line);
+        }
+    }
+    sb_append(&out, "[Files.WinNt]\r\n");
+    if (slog) {
+        for (size_t i = 0; i < slog->count; i++) {
+            if (slog->items[i].is_syspart) continue;
+            char win_path[512], line[768];
+            strlcpy(win_path, slog->items[i].dst_rel, sizeof(win_path));
+            for (char *c = win_path; *c; c++) if (*c == '/') *c = '\\';
+            snprintf(line, sizeof(line), "\\%s = \"%s\",\"%x\"\r\n",
+                     win_path[0] == '\\' ? win_path + 1 : win_path,
+                     slog->items[i].src_name, slog->items[i].checksum);
+            sb_append(&out, line);
+        }
+    }
+    char dst_log[128];
+    snprintf(dst_log, sizeof(dst_log), "%s/repair/setup.log", cfg->win_dir);
+    ntfs_write_buffer(v, dst_log, (const uint8_t *)out.data, out.len);
+    free(out.data);
 }
 
 static void install_stage2_root_boot_files(ntfs_volume *v, const char *mountpoint,
-                                           const NT5Image *img, const char *load_id)
+                                           const NT5Image *img, const NT5Config *cfg,
+                                           const char *txt_text, const char *load_id,
+                                           SetupLogList *slog)
 {
     char host[PATH_MAX];
     bool comp = false;
 
-    // Install REAL \NTLDR (arch_dir first so x64 gets 64-bit NTLDR, NOT x86 SETUPLDR.BIN!).
+    // Parse [SystemPartitionFiles] (e.g. ntldr,"\" plus any extra x86/x64 root files present on ISO).
     report_detail("Installing real NTLDR, NTDETECT.COM, and boot.ini");
-    check(iso_resolve_file_or_compressed(mountpoint, img->arch_dir, "NTLDR", host, sizeof(host), &comp) ||
-          iso_resolve_file_or_compressed(mountpoint, "I386", "NTLDR", host, sizeof(host), &comp),
-          "NTLDR");
-    expand_or_copy_to_ntfs(v, host, "NTLDR", comp, NULL, NULL);
+    {
+        bool in_spf = false;
+        const char *p = txt_text;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            char line[256];
+            if (len >= sizeof(line)) len = sizeof(line) - 1;
+            memcpy(line, p, len);
+            line[len] = '\0';
+            p = nl ? nl + 1 : p + strlen(p);
+            strip_comment(line);
+            char *s = trim_inplace(line);
+            if (!*s) continue;
+            if (s[0] == '[') {
+                char *rb = strchr(s, ']');
+                if (rb) { *rb = '\0'; in_spf = !strcasecmp(trim_inplace(s + 1), "SystemPartitionFiles"); }
+                continue;
+            }
+            if (!in_spf) continue;
+            char *ff[4] = {0};
+            int nf = split_csv_preserve_empty(s, ff, 4);
+            if (nf < 1 || !*ff[0] || strpbrk(ff[0], "/\\:")) continue;
+            if (iso_resolve_file_or_compressed(mountpoint, img->arch_dir, ff[0], host, sizeof(host), &comp) ||
+                iso_resolve_file_or_compressed(mountpoint, "I386", ff[0], host, sizeof(host), &comp)) {
+                uint32_t cs = expand_or_copy_to_ntfs(v, host, ff[0], comp, NULL, NULL);
+                slog_record(slog, true, ff[0], ff[0], cs);
+            }
+        }
+    }
+
+    // Guarantee REAL \NTLDR (arch_dir first so x64 gets 64-bit NTLDR, NOT x86 SETUPLDR.BIN!).
+    if (!ntfs_file_exists(v, "NTLDR")) {
+        check(iso_resolve_file_or_compressed(mountpoint, img->arch_dir, "NTLDR", host, sizeof(host), &comp) ||
+              iso_resolve_file_or_compressed(mountpoint, "I386", "NTLDR", host, sizeof(host), &comp),
+              "NTLDR");
+        uint32_t cs = expand_or_copy_to_ntfs(v, host, "NTLDR", comp, NULL, NULL);
+        slog_record(slog, true, "NTLDR", "NTLDR", cs);
+    }
 
     check(iso_resolve_file_or_compressed(mountpoint, img->arch_dir, "NTDETECT.COM", host, sizeof(host), &comp) ||
           iso_resolve_file_or_compressed(mountpoint, "I386", "NTDETECT.COM", host, sizeof(host), &comp),
           "NTDETECT.COM");
-    expand_or_copy_to_ntfs(v, host, "NTDETECT.COM", comp, NULL, NULL);
+    {
+        uint32_t cs = expand_or_copy_to_ntfs(v, host, "NTDETECT.COM", comp, NULL, NULL);
+        slog_record(slog, true, "NTDETECT.COM", "NTDETECT.COM", cs);
+    }
 
     // Optional CJK boot font (BOOTFONT.BIN) when present in ISO root or arch dir.
     if (iso_resolve_file_or_compressed(mountpoint, "", "BOOTFONT.BIN", host, sizeof(host), &comp) ||
         iso_resolve_file_or_compressed(mountpoint, img->arch_dir, "BOOTFONT.BIN", host, sizeof(host), &comp) ||
         iso_resolve_file_or_compressed(mountpoint, "I386", "BOOTFONT.BIN", host, sizeof(host), &comp)) {
-        expand_or_copy_to_ntfs(v, host, "BOOTFONT.BIN", comp, NULL, NULL);
+        uint32_t cs = expand_or_copy_to_ntfs(v, host, "BOOTFONT.BIN", comp, NULL, NULL);
+        slog_record(slog, true, "BOOTFONT.BIN", "BOOTFONT.BIN", cs);
     }
 
-    const char *label = (load_id && *load_id) ? load_id : img->name;
+    const char *label_utf8 = (load_id && *load_id) ? load_id : img->name;
+    char label_cp[256];
+    encode_utf8_to_cp(label_utf8, cfg->ansi_cp, label_cp, sizeof(label_cp));
+    if (!label_cp[0]) strlcpy(label_cp, "Microsoft Windows", sizeof(label_cp));
     const char *load_opts = (img->major == 5 && img->minor == 0)
                             ? "/fastdetect"
                             : "/noexecute=optin /fastdetect";
-    char boot_ini[512];
+    char boot_ini[768];
     int n = snprintf(boot_ini, sizeof(boot_ini),
                      "[boot loader]\r\n"
                      "timeout=1\r\n"
-                     "default=multi(0)disk(0)rdisk(0)partition(1)\\WINDOWS\r\n"
+                     "default=multi(0)disk(0)rdisk(0)partition(1)\\%s\r\n"
                      "[operating systems]\r\n"
-                     "multi(0)disk(0)rdisk(0)partition(1)\\WINDOWS=\"%s\" %s\r\n",
-                     label, load_opts);
+                     "multi(0)disk(0)rdisk(0)partition(1)\\%s=\"%s\" %s\r\n",
+                     cfg->win_dir, cfg->win_dir, label_cp, load_opts);
     check(n > 0 && n < (int)sizeof(boot_ini), "boot.ini");
     ntfs_write_buffer(v, "boot.ini", (const uint8_t *)boot_ini, (size_t)n);
+}
+
+// Stage F6 / $OEM$/TEXTMODE mass-storage driver binaries from TXTSETUP.OEM into
+// <win_dir>\system32\drivers, <win_dir>\inf, and <win_dir>\system32.
+static void stage_oem_mass_storage_files(ntfs_volume *v, const NT5Config *cfg,
+                                         CopyCtx *ctx, SetupLogList *slog)
+{
+    if (!cfg->oem_driver_dir[0]) return;
+    char oem_inf[PATH_MAX];
+    if (!iso_resolve_ci(cfg->oem_driver_dir, "TXTSETUP.OEM", oem_inf, sizeof(oem_inf)) ||
+        !is_regular_file(oem_inf))
+        return;
+
+    char *text = read_text_file_cp(oem_inf, cfg->ansi_cp);
+    char scsi_id[128] = {0};
+    if (!inf_get_value(text, "Defaults", "scsi", scsi_id, sizeof(scsi_id)) || !scsi_id[0]) {
+        // Fallback: pick first entry under [scsi]
+        bool in_scsi = false;
+        const char *p = text;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            char line[256];
+            if (len >= sizeof(line)) len = sizeof(line) - 1;
+            memcpy(line, p, len);
+            line[len] = '\0';
+            p = nl ? nl + 1 : p + strlen(p);
+            strip_comment(line);
+            char *s = trim_inplace(line);
+            if (!*s) continue;
+            if (s[0] == '[') {
+                char *rb = strchr(s, ']');
+                if (rb) { *rb = '\0'; in_scsi = !strcasecmp(trim_inplace(s + 1), "scsi"); }
+                continue;
+            }
+            if (!in_scsi) continue;
+            char *eq = strchr(s, '=');
+            if (eq) {
+                *eq = '\0';
+                strlcpy(scsi_id, unquote_inplace(s), sizeof(scsi_id));
+                break;
+            }
+        }
+    }
+    if (!scsi_id[0]) { free(text); return; }
+
+    // Parse [Disks] directory overrides
+    DiskNameTable disks = {0};
+    {
+        bool in_d = false;
+        const char *p = text;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            char line[512];
+            if (len >= sizeof(line)) len = sizeof(line) - 1;
+            memcpy(line, p, len);
+            line[len] = '\0';
+            p = nl ? nl + 1 : p + strlen(p);
+            strip_comment(line);
+            char *s = trim_inplace(line);
+            if (!*s) continue;
+            if (s[0] == '[') {
+                char *rb = strchr(s, ']');
+                if (rb) { *rb = '\0'; in_d = !strcasecmp(trim_inplace(s + 1), "Disks"); }
+                continue;
+            }
+            if (!in_d) continue;
+            char *eq = strchr(s, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char *id = trim_inplace(s);
+            char *ff[4] = {0};
+            int nf = split_csv_preserve_empty(eq + 1, ff, 4);
+            char sub[256] = {0};
+            if (nf >= 3 && *ff[2]) {
+                strlcpy(sub, ff[2], sizeof(sub));
+                for (char *c = sub; *c; c++) if (*c == '\\') *c = '/';
+                char *q = sub;
+                while (*q == '/') q++;
+                size_t ql = strlen(q);
+                while (ql > 0 && q[ql - 1] == '/') q[--ql] = '\0';
+                dnt_add(&disks, id, q);
+            } else {
+                dnt_add(&disks, id, "");
+            }
+        }
+    }
+
+    char files_sec[192];
+    snprintf(files_sec, sizeof(files_sec), "Files.scsi.%s", scsi_id);
+    report_detail("Staging F6 OEM storage driver [%s] from TXTSETUP.OEM", scsi_id);
+    bool in_fs = false;
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[512];
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        p = nl ? nl + 1 : p + strlen(p);
+        strip_comment(line);
+        char *s = trim_inplace(line);
+        if (!*s) continue;
+        if (s[0] == '[') {
+            char *rb = strchr(s, ']');
+            if (rb) { *rb = '\0'; in_fs = !strcasecmp(trim_inplace(s + 1), files_sec); }
+            continue;
+        }
+        if (!in_fs) continue;
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *kind = trim_inplace(s);
+        char *ff[4] = {0};
+        int nf = split_csv_preserve_empty(eq + 1, ff, 4);
+        if (nf < 2 || !*ff[1] || strpbrk(ff[1], "/\\:")) continue;
+
+        const char *sub = dnt_lookup(&disks, ff[0]);
+        char src_host[PATH_MAX];
+        bool comp = false;
+        if (!iso_resolve_file_or_compressed(cfg->oem_driver_dir, sub ? sub : "", ff[1], src_host, sizeof(src_host), &comp) &&
+            !iso_resolve_file_or_compressed(cfg->oem_driver_dir, "", ff[1], src_host, sizeof(src_host), &comp))
+            continue;
+
+        char dst_rel[512];
+        if (!strcasecmp(kind, "driver")) {
+            snprintf(dst_rel, sizeof(dst_rel), "%s/system32/drivers/%s", cfg->win_dir, ff[1]);
+        } else if (!strcasecmp(kind, "inf") || !strcasecmp(kind, "catalog")) {
+            snprintf(dst_rel, sizeof(dst_rel), "%s/inf/%s", cfg->win_dir, ff[1]);
+        } else if (!strcasecmp(kind, "dll")) {
+            snprintf(dst_rel, sizeof(dst_rel), "%s/system32/%s", cfg->win_dir, ff[1]);
+        } else {
+            continue;
+        }
+        uint32_t cs = expand_or_copy_to_ntfs(v, src_host, dst_rel, comp, ctx, "Staging OEM");
+        slog_record(slog, false, dst_rel, ff[1], cs);
+    }
+    free(disks.items);
+    free(text);
 }
 
 static void apply_ie8_mui_fix(ntfs_volume *v, const char *mountpoint)
@@ -2068,7 +2614,9 @@ uint64_t nt5_estimate_bytes(const char *mountpoint, const NT5Image *img, bool ca
 }
 
 void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *img,
-                    const char *scratch_dir, bool cache_source, volatile sig_atomic_t *cancelled)
+                    const char *scratch_dir, bool cache_source, unsigned cpu_count,
+                    const char *oem_driver_dir, char *out_win_dir, size_t out_win_dir_cap,
+                    volatile sig_atomic_t *cancelled)
 {
     check(!disk->gpt && img->major == 5, "NT5 requires BIOS/MBR layout");
 
@@ -2076,23 +2624,40 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
     snprintf(rel_txt, sizeof(rel_txt), "%s/TXTSETUP.SIF", img->arch_dir);
     check(iso_resolve_ci(mountpoint, rel_txt, txt_path, sizeof(txt_path)) &&
           is_regular_file(txt_path), "TXTSETUP.SIF");
-    char *txt_text = read_text_file(txt_path);
+    char ansi_cp[16] = "1252";
+    char *txt_text = read_txtsetup_utf8(txt_path, ansi_cp, sizeof(ansi_cp));
 
     NT5Config cfg;
     char load_id[256] = {0}, primary_lang_id[16] = {0};
-    parse_nt5_config(txt_text, mountpoint, &cfg, load_id, sizeof(load_id), primary_lang_id, sizeof(primary_lang_id));
+    parse_nt5_config(txt_text, mountpoint, cpu_count, &cfg, load_id, sizeof(load_id), primary_lang_id, sizeof(primary_lang_id));
+    if (out_win_dir && out_win_dir_cap) strlcpy(out_win_dir, cfg.win_dir, out_win_dir_cap);
 
     char setupp_path[PATH_MAX], rel_setupp[128];
     snprintf(rel_setupp, sizeof(rel_setupp), "%s/SETUPP.INI", img->arch_dir);
     if (iso_resolve_ci(mountpoint, rel_setupp, setupp_path, sizeof(setupp_path)) && is_regular_file(setupp_path)) {
-        char *sp_text = read_text_file(setupp_path);
+        char *sp_text = read_text_file_cp(setupp_path, ansi_cp);
         inf_get_value(sp_text, "Pid", "Pid", cfg.setup_pid, sizeof(cfg.setup_pid));
         free(sp_text);
+    }
+
+    char oem_dir[PATH_MAX];
+    bool has_oem_dir = resolve_oem_dir(mountpoint, img, oem_dir, sizeof(oem_dir));
+    if (oem_driver_dir && *oem_driver_dir) {
+        char resolved_drv[PATH_MAX];
+        check(realpath(oem_driver_dir, resolved_drv) && is_directory(resolved_drv), "OEM driver directory");
+        strlcpy(cfg.oem_driver_dir, resolved_drv, sizeof(cfg.oem_driver_dir));
+    } else if (has_oem_dir) {
+        char tm_dir[PATH_MAX], tm_oem[PATH_MAX];
+        if (iso_resolve_ci(oem_dir, "TEXTMODE", tm_dir, sizeof(tm_dir)) && is_directory(tm_dir) &&
+            iso_resolve_ci(tm_dir, "TXTSETUP.OEM", tm_oem, sizeof(tm_oem)) && is_regular_file(tm_oem)) {
+            strlcpy(cfg.oem_driver_dir, tm_dir, sizeof(cfg.oem_driver_dir));
+        }
     }
 
     WinntDirTable wdt = {0};
     DiskNameTable dnt = {0};
     Stage1List s1 = {0};
+    SetupLogList slog = {0};
     parse_winnt_directories(txt_text, primary_lang_id, &wdt);
     parse_source_disk_names(txt_text, img, &dnt);
     parse_stage1_files(txt_text, img, &cfg, &wdt, &dnt, &s1);
@@ -2100,9 +2665,9 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
     size_t extra_dir_count = cache_source ? 4 : 3;
     select_partition(disk->windows);
     report_progress("structure", 0, wdt.count + extra_dir_count);
-    report_detail("Parsing %s/TXTSETUP.SIF (%zu directories, %zu Stage 1 files, %s)",
-                  img->arch_dir, wdt.count, s1.count,
-                  cache_source ? "cached $WIN_NT$.~LS" : "mounted ISO");
+    report_detail("Parsing %s/TXTSETUP.SIF (%zu directories, %zu Stage 1 files, \\%s, %s, %u vCPU)",
+                  img->arch_dir, wdt.count, s1.count, cfg.win_dir,
+                  cache_source ? "cached $WIN_NT$.~LS" : "mounted ISO", cfg.cpu_count);
 
     ntfs_volume *v = ntfs_mount("@partition", 0);
     check(v != NULL, "mount NTFS for NT5");
@@ -2113,8 +2678,8 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
     for (size_t i = 0; i < wdt.count; i++) {
         if (cancelled && *cancelled) fail("cancelled");
         char rel[512];
-        if (wdt.items[i].rel[0]) snprintf(rel, sizeof(rel), "WINDOWS/%s", wdt.items[i].rel);
-        else strlcpy(rel, "WINDOWS", sizeof(rel));
+        if (wdt.items[i].rel[0]) snprintf(rel, sizeof(rel), "%s/%s", cfg.win_dir, wdt.items[i].rel);
+        else strlcpy(rel, cfg.win_dir, sizeof(rel));
         ntfs_inode *d = ntfs_ensure_dir(v, rel);
         check(!ntfs_inode_close(d), rel);
         uint64_t now = monotonic_ms();
@@ -2124,12 +2689,14 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
             report_detail("Creating %s", rel);
         }
     }
-    static const char *const kExtraDirs[] = {
-        "WINDOWS/repair", "WINDOWS/Temp", "WINDOWS/WinSxS", "$WIN_NT$.~LS/$OEM$"
-    };
+    char extra_dirs[4][128];
+    snprintf(extra_dirs[0], sizeof(extra_dirs[0]), "%s/repair", cfg.win_dir);
+    snprintf(extra_dirs[1], sizeof(extra_dirs[1]), "%s/Temp", cfg.win_dir);
+    snprintf(extra_dirs[2], sizeof(extra_dirs[2]), "%s/WinSxS", cfg.win_dir);
+    strlcpy(extra_dirs[3], "$WIN_NT$.~LS/$OEM$", sizeof(extra_dirs[3]));
     for (size_t i = 0; i < extra_dir_count; i++) {
-        ntfs_inode *d = ntfs_ensure_dir(v, kExtraDirs[i]);
-        check(!ntfs_inode_close(d), kExtraDirs[i]);
+        ntfs_inode *d = ntfs_ensure_dir(v, extra_dirs[i]);
+        check(!ntfs_inode_close(d), extra_dirs[i]);
     }
     report_progress("structure", wdt.count + extra_dir_count, wdt.count + extra_dir_count);
 
@@ -2164,8 +2731,6 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
         s1_resolved++;
     }
 
-    char oem_dir[PATH_MAX];
-    bool has_oem_dir = resolve_oem_dir(mountpoint, img, oem_dir, sizeof(oem_dir));
     uint64_t extra_bytes = cache_source ? nt5_estimate_bytes(mountpoint, img, true) : 0;
     if (has_oem_dir) {
         char sub[PATH_MAX];
@@ -2186,11 +2751,12 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
         .io_buf = io_buf
     };
 
-    report_detail("Expanding %zu Stage 1 system files into \\WINDOWS", s1_resolved);
+    report_detail("Expanding %zu Stage 1 system files into \\%s", s1_resolved, cfg.win_dir);
     for (size_t i = 0; i < s1.count; i++) {
         if (!s1_host[i]) continue;
         if (cancelled && *cancelled) fail("cancelled");
-        expand_or_copy_to_ntfs(v, s1_host[i], s1.items[i].dst_rel, s1_comp[i], &ctx, "Expanding");
+        uint32_t cs = expand_or_copy_to_ntfs(v, s1_host[i], s1.items[i].dst_rel, s1_comp[i], &ctx, "Expanding");
+        slog_record(&slog, false, s1.items[i].dst_rel, s1.items[i].src_name, cs);
         free(s1_host[i]);
         s1_host[i] = NULL;
     }
@@ -2249,6 +2815,8 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
                         extracted = true;
                     }
                     ntfs_write_buffer(v, s1.items[i].dst_rel, hcs.out_buf, hcs.out_size);
+                    slog_record(&slog, false, s1.items[i].dst_rel, s1.items[i].src_name,
+                                sc_buffer(hcs.out_buf, hcs.out_size));
                     s1_needed[i] = false;
                     missing_cnt--;
                     copy_ctx_advance(&ctx, 0, "Extracting CAB", s1.items[i].dst_rel);
@@ -2307,8 +2875,8 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
 
             const char *dst_sub = wdt_lookup(&wdt, ff[1]);
             char dst_base[256];
-            if (dst_sub && *dst_sub) snprintf(dst_base, sizeof(dst_base), "WINDOWS/%s", dst_sub);
-            else strlcpy(dst_base, "WINDOWS/WinSxS", sizeof(dst_base));
+            if (dst_sub && *dst_sub) snprintf(dst_base, sizeof(dst_base), "%s/%s", cfg.win_dir, dst_sub);
+            else snprintf(dst_base, sizeof(dst_base), "%s/WinSxS", cfg.win_dir);
 
             HostCabSys hcs = {
                 .sys = {
@@ -2337,6 +2905,7 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
                     check(snprintf(dst_path, sizeof(dst_path), "%s/%s", dst_base, rm) < (int)sizeof(dst_path),
                           "asmcab dst");
                     ntfs_write_buffer(v, dst_path, hcs.out_buf, hcs.out_size);
+                    slog_record(&slog, false, dst_path, rm, sc_buffer(hcs.out_buf, hcs.out_size));
                     free(hcs.out_buf);
                     hcs.out_buf = NULL;
                     hcs.out_size = hcs.out_cap = 0;
@@ -2372,13 +2941,14 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
         report_detail("Stage 2 will read setup media directly from mounted ISO (\\Device\\CdRom0)");
     }
     if (has_oem_dir) {
-        // Apply $OEM$\$$ -> \WINDOWS and $OEM$\$1 -> \ root just like Text-Mode Setup.
+        // Apply $OEM$\$$ -> \<win_dir> and $OEM$\$1 -> \ root just like Text-Mode Setup.
         char sub[PATH_MAX];
         if (iso_resolve_ci(oem_dir, "$$", sub, sizeof(sub)) && is_directory(sub))
-            copy_tree_to_ntfs(v, sub, "WINDOWS", &ctx, 0);
+            copy_tree_to_ntfs(v, sub, cfg.win_dir, &ctx, 0);
         if (iso_resolve_ci(oem_dir, "$1", sub, sizeof(sub)) && is_directory(sub))
             copy_tree_to_ntfs(v, sub, "", &ctx, 0);
     }
+    stage_oem_mass_storage_files(v, &cfg, &ctx, &slog);
     free(io_buf);
 
     if (cancelled && *cancelled) {
@@ -2389,19 +2959,21 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
 
     if (cache_source) apply_ie8_mui_fix(v, mountpoint);
 
-    // Phase 3: Compile offline regf v1.5 registry hives (SYSTEM, SOFTWARE, DEFAULT, userdiff).
+    // Phase 3: Compile offline regf v1.3/v1.5 registry hives (SYSTEM, SOFTWARE, DEFAULT, userdiff).
     nt5_build_hives(disk, mountpoint, img, txt_text, &cfg, scratch_dir,
                     ntfs_write_buffer_cb, v, cancelled);
 
-    // Phase 4: Stage 2 handoff files + real \NTLDR + \boot.ini + NT52 boot sectors.
+    // Phase 4: Stage 2 handoff files + real \NTLDR + \boot.ini + complete repair\setup.log + NT52 VBR.
     report_progress("boot", 0, 0);
-    report_detail("Writing WINDOWS/system32/$winnt$.inf (%s) and WINDOWS/repair/setup.log",
-                  cache_source ? "$WIN_NT$.~LS" : "\\Device\\CdRom0");
+    install_stage2_root_boot_files(v, mountpoint, img, &cfg, txt_text, load_id, &slog);
+    report_detail("Writing %s/system32/$winnt$.inf (%s) and %s/repair/setup.log (%zu entries)",
+                  cfg.win_dir, cache_source ? "$WIN_NT$.~LS" : "\\Device\\CdRom0",
+                  cfg.win_dir, slog.count);
     write_stage2_winnt_inf(v, mountpoint, img, &cfg, has_oem_dir, cache_source);
-    write_repair_setup_log(v, img);
-    install_stage2_root_boot_files(v, mountpoint, img, load_id);
+    write_repair_setup_log(v, img, &cfg, &slog);
 
     check(!ntfs_umount(v, 0), "unmount NTFS after NT5 deploy");
+    free(slog.items);
     free(wdt.items);
     free(dnt.items);
     free(s1.items);
@@ -2410,9 +2982,10 @@ void nt5_deploy_iso(const Layout *disk, const char *mountpoint, const NT5Image *
     install_nt52_boot_records(disk, mountpoint, img);
 }
 
-void nt5_verify_disk(const Layout *disk, const NT5Image *img, bool cache_source)
+void nt5_verify_disk(const Layout *disk, const NT5Image *img, bool cache_source, const char *win_dir)
 {
-    report_detail("Verifying NT52 boot sector, NTLDR, kernel, HAL, and registry hives");
+    const char *wdir = (win_dir && *win_dir) ? win_dir : "WINDOWS";
+    report_detail("Verifying NT52 boot sector, NTLDR, kernel, HAL, and registry hives (\\%s)", wdir);
     uint8_t vbr[8192];
     get(disk->windows, 0, vbr, sizeof(vbr));
     check(vbr[0] == 0xeb && vbr[1] == 0x52 && vbr[2] == 0x90 &&
@@ -2423,34 +2996,48 @@ void nt5_verify_disk(const Layout *disk, const NT5Image *img, bool cache_source)
     select_partition(disk->windows);
     ntfs_volume *v = ntfs_mount("@partition", NTFS_MNT_RDONLY);
     check(v != NULL, "reopen NTFS for NT5 verification");
+    uint8_t expect_ntfs_minor = (img->major == 5 && img->minor == 0) ? 0 : 1;
+    check(v->major_ver == 3 && v->minor_ver == expect_ntfs_minor, "NTFS volume version");
     NVolClearCaseSensitive(v);
 
-    const char *required[] = {
-        "NTLDR",
-        "NTDETECT.COM",
-        "boot.ini",
-        "WINDOWS/inf/layout.inf",
-        "WINDOWS/system32/ntoskrnl.exe",
-        "WINDOWS/system32/hal.dll",
-        "WINDOWS/system32/smss.exe",
-        "WINDOWS/system32/winlogon.exe",
-        "WINDOWS/system32/setup.exe",
-        "WINDOWS/system32/$winnt$.inf",
-        "WINDOWS/system32/config/system",
-        "WINDOWS/system32/config/software",
-        "WINDOWS/system32/config/default",
-        "WINDOWS/system32/config/userdiff",
-        "WINDOWS/system32/drivers/acpi.sys",
-        "WINDOWS/system32/drivers/pci.sys",
-        "WINDOWS/system32/drivers/intelide.sys",
-        "WINDOWS/system32/drivers/atapi.sys",
-        "WINDOWS/system32/drivers/disk.sys",
-        "WINDOWS/system32/drivers/ntfs.sys",
-        "WINDOWS/system32/drivers/cdrom.sys",
-        "WINDOWS/system32/drivers/cdfs.sys",
+    static const char *const kRootRequired[] = {
+        "NTLDR", "NTDETECT.COM", "boot.ini", NULL
     };
-    for (size_t i = 0; i < sizeof(required) / sizeof(*required); i++) {
-        check(ntfs_file_exists(v, required[i]), required[i]);
+    for (size_t i = 0; kRootRequired[i]; i++) {
+        check(ntfs_file_exists(v, kRootRequired[i]), kRootRequired[i]);
+    }
+    static const char *const kWinRequired[] = {
+        "inf/layout.inf",
+        "repair/setup.log",
+        "system32/ntoskrnl.exe",
+        "system32/hal.dll",
+        "system32/smss.exe",
+        "system32/winlogon.exe",
+        "system32/setup.exe",
+        "system32/$winnt$.inf",
+        "system32/config/system",
+        "system32/config/software",
+        "system32/config/default",
+        "system32/config/userdiff",
+        "system32/drivers/acpi.sys",
+        "system32/drivers/pci.sys",
+        "system32/drivers/intelide.sys",
+        "system32/drivers/atapi.sys",
+        "system32/drivers/disk.sys",
+        "system32/drivers/ntfs.sys",
+        "system32/drivers/cdrom.sys",
+        "system32/drivers/cdfs.sys",
+        NULL
+    };
+    for (size_t i = 0; kWinRequired[i]; i++) {
+        char rel[256];
+        snprintf(rel, sizeof(rel), "%s/%s", wdir, kWinRequired[i]);
+        check(ntfs_file_exists(v, rel), rel);
+    }
+    if (img->major == 5 && img->minor == 0) {
+        char alt[256];
+        snprintf(alt, sizeof(alt), "%s/system32/config/system.alt", wdir);
+        check(ntfs_file_exists(v, alt), alt);
     }
     if (cache_source) {
         char ls_dosnet[128];
@@ -2464,6 +3051,6 @@ void nt5_verify_disk(const Layout *disk, const NT5Image *img, bool cache_source)
         }
     }
     check(!ntfs_umount(v, 0), "close verified NT5 NTFS");
-    report_detail("NT5 Stage 2 ready (%s): verified boot loader, kernel, drivers, and 4 hives",
-                  cache_source ? "cached source" : "mounted ISO");
+    report_detail("NT5 Stage 2 ready (%s, \\%s, NTFS 3.%u): verified boot loader, kernel, drivers, and hives",
+                  cache_source ? "cached source" : "mounted ISO", wdir, expect_ntfs_minor);
 }

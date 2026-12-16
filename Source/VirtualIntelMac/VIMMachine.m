@@ -2027,6 +2027,13 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         if(!(ok=[fm createDirectoryAtURL:[stage URLByAppendingPathComponent:folder] withIntermediateDirectories:NO attributes:nil error:error]))break;
     NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
     BOOL isXP=VIMIsXPWindowsGuest(guest);
+#if defined(__arm64__)
+    BOOL appleSilicon=YES;
+#else
+    BOOL appleSilicon=NO;
+#endif
+    BOOL uefi=![mode isEqual:@"bios"];
+    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?6:4),VIMMaximumProcessorCount(nil,appleSilicon)));
     NSString *architecture=nil;
     BOOL mountISO=NO;
     if(ok) {
@@ -2034,7 +2041,8 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
             NSURL *helper=[qemuImage.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"vim-deploy"];
             NSURL *log=[stage URLByAppendingPathComponent:@"Logs/Deploy.log"];
             ok=RunWithProgress(helper,@[installerISO.path,@(imageIndex).stringValue,mode,
-                @(diskGiB).stringValue,disk.path],log,progress,&architecture,&mountISO,error);
+                @(diskGiB).stringValue,disk.path,@"--cpus",@(clampedCores).stringValue],
+                log,progress,&architecture,&mountISO,error);
             if(ok&&progress)progress(@"save",0,0);
             if(!ok) {
                 NSString *details=[NSString stringWithContentsOfURL:log encoding:NSUTF8StringEncoding error:nil];
@@ -2048,13 +2056,6 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         }
     }
     if(!ok){[fm removeItemAtURL:stage error:nil];return nil;}
-#if defined(__arm64__)
-    BOOL appleSilicon=YES;
-#else
-    BOOL appleSilicon=NO;
-#endif
-    BOOL uefi=![mode isEqual:@"bios"];
-    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?6:4),VIMMaximumProcessorCount(nil,appleSilicon)));
     NSString *resolvedBus=diskBus.length?diskBus:(isXP?@"ide":@"ahci");
     NSUInteger maxWinMem=VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon);
     NSUInteger clampedMemory=MAX((NSUInteger)(isXP?512:1024),MIN(memoryMiB?:(isXP?3072:4096),maxWinMem));

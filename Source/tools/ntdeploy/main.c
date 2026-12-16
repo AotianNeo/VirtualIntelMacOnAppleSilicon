@@ -253,21 +253,50 @@ static enum wimlib_progress_status progress(enum wimlib_progress_msg m,
 int main(int argc,char **argv)
 {
     bool cache_source=false;
-    int argi=1;
-    if (argi<argc && !strcmp(argv[argi],"--cache-source")) {
-        cache_source=true;
-        argi++;
+    bool list_only=false;
+    unsigned cpu_count=2;
+    const char *oem_driver_dir=NULL;
+    const char *pos[6]={0};
+    int npos=0;
+    for (int i=1;i<argc;i++) {
+        if (!strcmp(argv[i],"--cache-source")) {
+            cache_source=true;
+        } else if (!strcmp(argv[i],"--list")) {
+            list_only=true;
+        } else if (!strcmp(argv[i],"--cpus")) {
+            if (i+1>=argc) fail("--cpus requires a count");
+            cpu_count=number(argv[++i],"cpu count",64);
+            if (cpu_count==0) cpu_count=1;
+        } else if (!strcmp(argv[i],"--oem-driver")) {
+            if (i+1>=argc) fail("--oem-driver requires a directory");
+            oem_driver_dir=argv[++i];
+        } else if (argv[i][0]=='-' && argv[i][1]=='-') {
+            fail("unknown option: %s",argv[i]);
+        } else if (npos<6) {
+            pos[npos++]=argv[i];
+        } else {
+            fail("too many arguments");
+        }
     }
-    int rem=argc-argi;
-    bool list_only=(rem==2 && !cache_source && !strcmp(argv[argi],"--list"));
-    if (!list_only && rem!=5)
-        fail("usage: vim-deploy --list IMAGE | [--cache-source] IMAGE INDEX bios|uefi32|uefi64 GiB NEW.qcow2");
-    const char *image_arg=list_only?argv[argi+1]:argv[argi];
-    const char *index_arg=list_only?NULL:argv[argi+1];
-    const char *mode_arg=list_only?NULL:argv[argi+2];
-    const char *gib_arg=list_only?NULL:argv[argi+3];
-    const char *out_arg=list_only?NULL:argv[argi+4];
-    umask(077); setlocale(LC_ALL,"");
+    if (list_only) {
+        if (npos!=1 || cache_source || oem_driver_dir)
+            fail("usage: vim-deploy --list IMAGE");
+    } else if (npos!=5) {
+        fail("usage: vim-deploy --list IMAGE | IMAGE INDEX bios|uefi32|uefi64 GiB NEW.qcow2 [--cpus N] [--cache-source] [--oem-driver DIR]");
+    }
+    const char *image_arg=pos[0];
+    const char *index_arg=list_only?NULL:pos[1];
+    const char *mode_arg=list_only?NULL:pos[2];
+    const char *gib_arg=list_only?NULL:pos[3];
+    const char *out_arg=list_only?NULL:pos[4];
+    umask(077);
+    setlocale(LC_ALL,"");
+    // GUI apps launched by Finder/LaunchServices omit LANG/LC_CTYPE, leaving "C"
+    // locale where ntfs_mbstoucs rejects non-ASCII UTF-8 filenames (CJK/European ISOs).
+    const char *ct=setlocale(LC_CTYPE,NULL);
+    if (!ct || !strcmp(ct,"C") || !strcmp(ct,"POSIX")) {
+        if (!setlocale(LC_CTYPE,"UTF-8")) setlocale(LC_CTYPE,"en_US.UTF-8");
+    }
     signal(SIGPIPE,SIG_IGN);
     signal(SIGINT,cancel); signal(SIGTERM,cancel);
     char tmp[]="/private/tmp/vim-deploy.XXXXXX";
@@ -327,12 +356,15 @@ int main(int argc,char **argv)
         report_detail("Writing MBR partition table (Windows NTFS at LBA %llu)",
                       (unsigned long long)(l.windows.start/512));
         write_layout(&l,NULL);
-        report_detail("Formatting NTFS 3.1 Windows volume (4 KiB clusters)");
-        format_ntfs(l.windows,"Windows");
-        nt5_deploy_iso(&l,mountpoint,im,dir,cache_source,&cancelled);
+        uint8_t ntfs_minor=(im->major==5 && im->minor==0)?0:1;
+        report_detail("Formatting NTFS 3.%u Windows volume (4 KiB clusters)",ntfs_minor);
+        format_ntfs_version(l.windows,"Windows",ntfs_minor);
+        char win_dir[64]="WINDOWS";
+        nt5_deploy_iso(&l,mountpoint,im,dir,cache_source,cpu_count,oem_driver_dir,
+                       win_dir,sizeof(win_dir),&cancelled);
         report_progress("verify",0,0);
         verify_layout(&l);
-        nt5_verify_disk(&l,im,cache_source);
+        nt5_verify_disk(&l,im,cache_source,win_dir);
         nbd_close();
         int success=wait_for(server); server=0;
         check(success,"qemu-nbd close");

@@ -170,6 +170,22 @@ static void rk_set_val(RegKey *k, const char *name, uint32_t type,
     }
 }
 
+static void rk_del_val(RegKey *k, const char *name)
+{
+    for (size_t i = 0; i < k->nvals; i++) {
+        if (!ci_cmp(k->vals[i].name, name)) {
+            free(k->vals[i].name);
+            free(k->vals[i].data);
+            if (i + 1 < k->nvals) {
+                memmove(&k->vals[i], &k->vals[i + 1],
+                        (k->nvals - i - 1) * sizeof(*k->vals));
+            }
+            k->nvals--;
+            return;
+        }
+    }
+}
+
 static void rk_set_dword(RegKey *k, const char *name, uint32_t val)
 {
     uint8_t b[4];
@@ -717,6 +733,37 @@ static bool resolve_ci_in(const char *root, const char *rel, char *out, size_t c
     return strlcpy(out, rcand, cap) < cap;
 }
 
+static bool resolve_ci_file_or_comp(const char *root, const char *dir_rel, const char *name,
+                                    char *out, size_t cap, bool *out_comp)
+{
+    char rel[PATH_MAX];
+    if (dir_rel && *dir_rel) {
+        if (snprintf(rel, sizeof(rel), "%s/%s", dir_rel, name) >= (int)sizeof(rel)) return false;
+    } else {
+        if (strlcpy(rel, name, sizeof(rel)) >= sizeof(rel)) return false;
+    }
+    if (resolve_ci_in(root, rel, out, cap)) {
+        if (out_comp) *out_comp = false;
+        return true;
+    }
+    char comp_rel[PATH_MAX];
+    const char *slash = strrchr(rel, '/');
+    const char *base = slash ? slash + 1 : rel;
+    const char *dot = strrchr(base, '.');
+    size_t len = strlen(rel);
+    if (len > 0 && rel[len - 1] != '_' && rel[len - 1] != '/') {
+        bool ok = false;
+        if (!dot) ok = snprintf(comp_rel, sizeof(comp_rel), "%s._", rel) < (int)sizeof(comp_rel);
+        else if (strlen(dot + 1) <= 2) ok = snprintf(comp_rel, sizeof(comp_rel), "%s_", rel) < (int)sizeof(comp_rel);
+        else if (len < sizeof(comp_rel)) { memcpy(comp_rel, rel, len + 1); comp_rel[len - 1] = '_'; ok = true; }
+        if (ok && resolve_ci_in(root, comp_rel, out, cap)) {
+            if (out_comp) *out_comp = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void extract_setupreg_sd(const char *setupreg_path,
                                 uint8_t **sd_out, size_t *sd_len_out)
 {
@@ -941,8 +988,8 @@ static void strip_inf_comment(char *s)
     }
 }
 
-// Read an INF file from ISO into UTF-8 (decoding UTF-16LE BOM or CP<ansi_cp>).
-static char *read_inf_utf8(const char *path, const char *ansi_cp)
+// Read an INF file from ISO into UTF-8 (expanding .in_ if compressed, then decoding UTF-16LE BOM or CP<ansi_cp>).
+static char *read_inf_utf8(const char *path, const char *ansi_cp, bool is_compressed)
 {
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     check(fd >= 0, path);
@@ -959,6 +1006,15 @@ static char *read_inf_utf8(const char *path, const char *ansi_cp)
         off += (size_t)r;
     }
     close(fd);
+    if (is_compressed) {
+        uint8_t *dec = NULL;
+        size_t dec_sz = 0;
+        if (nt5_decompress_buffer(raw, sz, &dec, &dec_sz)) {
+            free(raw);
+            raw = dec;
+            sz = dec_sz;
+        }
+    }
 
     const char *src_enc = NULL;
     size_t start = 0;
@@ -1154,6 +1210,14 @@ static size_t utf8_to_utf16le_z(const char *s, uint8_t **out)
     return n + 2;
 }
 
+static void rk_set_utf8_str(RegKey *k, const char *name, uint32_t type, const char *utf8, bool noclobber)
+{
+    uint8_t *u16 = NULL;
+    size_t ulen = utf8_to_utf16le_z(utf8, &u16);
+    rk_set_val(k, name, type, u16, ulen, noclobber, false);
+    free(u16);
+}
+
 static void apply_addreg_line(HiveSet *hs, const char *line, const StrTable *st, bool is_userdiff)
 {
     char **toks = NULL;
@@ -1231,12 +1295,14 @@ static void apply_addreg_line(HiveSet *hs, const char *line, const StrTable *st,
         free(fexp);
     }
 
-    // FLG_ADDREG_KEYONLY (0x10) or FLG_ADDREG_DELVAL (0x04)
-    if (flags & 0x00000010U) {
+    // FLG_ADDREG_DELVAL (0x04): delete existing value from this key.
+    if (flags & 0x00000004U) {
+        rk_del_val(node, vname);
         free(vname);
         goto done;
     }
-    if (nt < 5 && (flags & 0x00000010U)) {
+    // FLG_ADDREG_KEYONLY (0x10) or FLG_ADDREG_KEYONLY_COMMON (0x2000): key already created.
+    if (flags & 0x00002010U) {
         free(vname);
         goto done;
     }
@@ -1367,9 +1433,9 @@ done:
 }
 
 static void process_hive_inf(HiveSet *hs, const char *inf_path, const char *target_section,
-                             const char *ansi_cp, bool is_userdiff)
+                             const char *ansi_cp, bool is_userdiff, bool is_compressed)
 {
-    char *text = read_inf_utf8(inf_path, ansi_cp);
+    char *text = read_inf_utf8(inf_path, ansi_cp, is_compressed);
 
     // Pass 1: collect [Strings]
     StrTable st = {0};
@@ -1789,7 +1855,7 @@ static void populate_stage2_system_overrides(RegKey *sys, const Layout *disk, co
     rk_set_dword(hal0, "DeviceReported", 1);
     rk_set_dword(hal0, "Capabilities", 0);
     rk_set_ascii_str(hal0, "Service", 1, "\\Driver\\ACPI_HAL");
-    const char *hal_hwid[] = {"acpiapic_mp"};
+    const char *hal_hwid[] = {(cfg->cpu_count == 1) ? "acpiapic_up" : "acpiapic_mp"};
     const char *hal_cid[] = {"DETECTEDInternal\\ACPI_HAL", "DETECTED\\ACPI_HAL"};
     rk_set_ascii_multisz(hal0, "HardwareID", hal_hwid, 1);
     rk_set_ascii_multisz(hal0, "CompatibleIDs", hal_cid, 2);
@@ -1820,6 +1886,306 @@ static void populate_stage2_system_overrides(RegKey *sys, const Layout *disk, co
     rk_set_ascii_multisz(dm0, "HardwareID", dm_hwid, 1);
     rk_set_ascii_multisz(dm0, "CompatibleIDs", dm_cid, 2);
     rk_open_path(dm0, "LogConf", true);
+}
+
+static bool sif_get_value(const char *text, const char *section, const char *key,
+                          char *out, size_t out_cap)
+{
+    bool active = false;
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[512];
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        p = nl ? nl + 1 : p + strlen(p);
+        strip_inf_comment(line);
+        char *s = trim_ws(line);
+        if (!*s) continue;
+        if (s[0] == '[') {
+            char *rb = strchr(s, ']');
+            if (rb) {
+                *rb = '\0';
+                active = !strcasecmp(trim_ws(s + 1), section);
+            }
+            continue;
+        }
+        if (!active) continue;
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *k = unquote_inf_token(s);
+        bool match = !strcasecmp(k, key);
+        free(k);
+        if (match) {
+            char *v = unquote_inf_token(eq + 1);
+            strlcpy(out, v, out_cap);
+            free(v);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Register default keyboard layout (fixing Stage 2 "<unknown> keyboard layout" and
+// supporting non-US/CJK layouts) and [FontListE] early GUI fonts (COURE/SSERIFE/TAHOMA/SIMSUN/etc.).
+static void populate_stage2_keyboard_and_fonts(HiveSet *hs, const char *txtsetup_text,
+                                               const NT5Config *cfg)
+{
+    const char *layout_id = cfg->default_layout[0] ? cfg->default_layout : "00000409";
+
+    // 1. DEFAULT\Keyboard Layout\Preload\1 and Active
+    RegKey *kl_root = rk_open_path(hs->defuser, "Keyboard Layout", true);
+    rk_set_utf8_str(kl_root, "Active", 1, layout_id, false);
+    RegKey *kl_preload = rk_open_path(hs->defuser, "Keyboard Layout\\Preload", true);
+    rk_set_utf8_str(kl_preload, "1", 1, layout_id, false);
+
+    // 2. SYSTEM\ControlSet001\Control\Keyboard Layouts\<layout_id> (noclobber preserves HIVESYS.INF!)
+    char kbd_file_raw[256] = {0}, kbd_text[256] = {0}, kbd_subid[64] = {0};
+    sif_get_value(txtsetup_text, "Files.KeyboardLayout", layout_id, kbd_file_raw, sizeof(kbd_file_raw));
+    char *comma = strchr(kbd_file_raw, ',');
+    if (comma) *comma = '\0';
+    char *kbd_file = trim_ws(kbd_file_raw);
+
+    if (!sif_get_value(txtsetup_text, "\"Keyboard Layout\"", layout_id, kbd_text, sizeof(kbd_text))) {
+        sif_get_value(txtsetup_text, "Keyboard Layout", layout_id, kbd_text, sizeof(kbd_text));
+    }
+    sif_get_value(txtsetup_text, "KeyboardLayoutId", layout_id, kbd_subid, sizeof(kbd_subid));
+
+    char kl_sys_path[128];
+    snprintf(kl_sys_path, sizeof(kl_sys_path), "ControlSet001\\Control\\Keyboard Layouts\\%s", layout_id);
+    RegKey *kl_sys = rk_open_path(hs->system, kl_sys_path, true);
+    if (*kbd_file) rk_set_utf8_str(kl_sys, "Layout File", 1, kbd_file, true);
+    if (*kbd_text) rk_set_utf8_str(kl_sys, "Layout Text", 1, kbd_text, true);
+    if (*kbd_subid) rk_set_utf8_str(kl_sys, "Layout Id", 1, kbd_subid, true);
+
+    // 3. SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts from [FontListE]
+    RegKey *fonts = rk_open_path(hs->software, "Microsoft\\Windows NT\\CurrentVersion\\Fonts", true);
+    bool in_fl = false;
+    const char *p = txtsetup_text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[512];
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        p = nl ? nl + 1 : p + strlen(p);
+        strip_inf_comment(line);
+        char *s = trim_ws(line);
+        if (!*s) continue;
+        if (s[0] == '[') {
+            char *rb = strchr(s, ']');
+            if (rb) {
+                *rb = '\0';
+                in_fl = !strcasecmp(trim_ws(s + 1), "FontListE");
+            }
+            continue;
+        }
+        if (!in_fl) continue;
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *fname = unquote_inf_token(s);
+        char *ffile = unquote_inf_token(eq + 1);
+        if (*fname && *ffile) {
+            rk_set_utf8_str(fonts, fname, 1, ffile, false);
+        }
+        free(fname);
+        free(ffile);
+    }
+}
+
+// Register F6 / $OEM$/TEXTMODE mass-storage driver from TXTSETUP.OEM into Services & CDD.
+static void apply_oem_mass_storage_hive(RegKey *sys, const NT5Config *cfg)
+{
+    if (!cfg->oem_driver_dir[0]) return;
+    char oem_inf[PATH_MAX];
+    if (!resolve_ci_in(cfg->oem_driver_dir, "TXTSETUP.OEM", oem_inf, sizeof(oem_inf))) return;
+
+    char *text = read_inf_utf8(oem_inf, cfg->ansi_cp, false);
+    char scsi_id[128] = {0};
+    if (!sif_get_value(text, "Defaults", "scsi", scsi_id, sizeof(scsi_id)) || !scsi_id[0]) {
+        bool in_scsi = false;
+        const char *p = text;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            char line[256];
+            if (len >= sizeof(line)) len = sizeof(line) - 1;
+            memcpy(line, p, len);
+            line[len] = '\0';
+            p = nl ? nl + 1 : p + strlen(p);
+            strip_inf_comment(line);
+            char *s = trim_ws(line);
+            if (!*s) continue;
+            if (s[0] == '[') {
+                char *rb = strchr(s, ']');
+                if (rb) { *rb = '\0'; in_scsi = !strcasecmp(trim_ws(s + 1), "scsi"); }
+                continue;
+            }
+            if (!in_scsi) continue;
+            char *eq = strchr(s, '=');
+            if (eq) {
+                *eq = '\0';
+                char *k = unquote_inf_token(s);
+                strlcpy(scsi_id, k, sizeof(scsi_id));
+                free(k);
+                break;
+            }
+        }
+    }
+    if (!scsi_id[0]) { free(text); return; }
+
+    RegKey *svcs = rk_open_path(sys, "ControlSet001\\Services", true);
+    RegKey *cdd = rk_open_path(sys, "ControlSet001\\Control\\CriticalDeviceDatabase", true);
+    char primary_svc[128] = {0};
+
+    // 1. [Files.scsi.<id>] -> driver = <disk>, <file.sys>, <svc>
+    char sec_files[192];
+    snprintf(sec_files, sizeof(sec_files), "Files.scsi.%s", scsi_id);
+    {
+        bool active = false;
+        const char *p = text;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            char line[512];
+            if (len >= sizeof(line)) len = sizeof(line) - 1;
+            memcpy(line, p, len);
+            line[len] = '\0';
+            p = nl ? nl + 1 : p + strlen(p);
+            strip_inf_comment(line);
+            char *s = trim_ws(line);
+            if (!*s) continue;
+            if (s[0] == '[') {
+                char *rb = strchr(s, ']');
+                if (rb) { *rb = '\0'; active = !strcasecmp(trim_ws(s + 1), sec_files); }
+                continue;
+            }
+            if (!active) continue;
+            char *eq = strchr(s, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            if (strcasecmp(trim_ws(s), "driver") != 0) continue;
+            char **toks = NULL;
+            size_t nt = split_inf_csv(eq + 1, &toks);
+            if (nt >= 3) {
+                char *sysfile = unquote_inf_token(toks[1]);
+                char *svc = unquote_inf_token(toks[2]);
+                if (*sysfile && *svc) {
+                    char img_path[256];
+                    snprintf(img_path, sizeof(img_path), "System32\\Drivers\\%s", sysfile);
+                    ensure_pnp_driver_service(svcs, svc, img_path, 0, 1, "SCSI miniport");
+                    if (!primary_svc[0]) strlcpy(primary_svc, svc, sizeof(primary_svc));
+                }
+                free(sysfile);
+                free(svc);
+            }
+            for (size_t i = 0; i < nt; i++) free(toks[i]);
+            free(toks);
+        }
+    }
+
+    // 2. [HardwareIds.scsi.<id>] -> id = "PCI\VEN_...", "svc"
+    char sec_hwid[192];
+    snprintf(sec_hwid, sizeof(sec_hwid), "HardwareIds.scsi.%s", scsi_id);
+    {
+        bool active = false;
+        const char *p = text;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            char line[512];
+            if (len >= sizeof(line)) len = sizeof(line) - 1;
+            memcpy(line, p, len);
+            line[len] = '\0';
+            p = nl ? nl + 1 : p + strlen(p);
+            strip_inf_comment(line);
+            char *s = trim_ws(line);
+            if (!*s) continue;
+            if (s[0] == '[') {
+                char *rb = strchr(s, ']');
+                if (rb) { *rb = '\0'; active = !strcasecmp(trim_ws(s + 1), sec_hwid); }
+                continue;
+            }
+            if (!active) continue;
+            char *eq = strchr(s, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            if (strcasecmp(trim_ws(s), "id") != 0) continue;
+            char **toks = NULL;
+            size_t nt = split_inf_csv(eq + 1, &toks);
+            if (nt >= 2) {
+                char *hwid = unquote_inf_token(toks[0]);
+                char *svc = unquote_inf_token(toks[1]);
+                if (*hwid && *svc) {
+                    add_cdd_entry(cdd, hwid, svc, "{4D36E97B-E325-11CE-BFC1-08002BE10318}");
+                }
+                free(hwid);
+                free(svc);
+            }
+            for (size_t i = 0; i < nt; i++) free(toks[i]);
+            free(toks);
+        }
+    }
+
+    // 3. [Config.<svc>] -> value = subkey, name, REG_*, data
+    if (primary_svc[0]) {
+        char sec_cfg[192];
+        snprintf(sec_cfg, sizeof(sec_cfg), "Config.%s", primary_svc);
+        RegKey *svc_node = rk_open_path(svcs, primary_svc, true);
+        bool active = false;
+        const char *p = text;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            char line[512];
+            if (len >= sizeof(line)) len = sizeof(line) - 1;
+            memcpy(line, p, len);
+            line[len] = '\0';
+            p = nl ? nl + 1 : p + strlen(p);
+            strip_inf_comment(line);
+            char *s = trim_ws(line);
+            if (!*s) continue;
+            if (s[0] == '[') {
+                char *rb = strchr(s, ']');
+                if (rb) { *rb = '\0'; active = !strcasecmp(trim_ws(s + 1), sec_cfg); }
+                continue;
+            }
+            if (!active) continue;
+            char *eq = strchr(s, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            if (strcasecmp(trim_ws(s), "value") != 0) continue;
+            char **toks = NULL;
+            size_t nt = split_inf_csv(eq + 1, &toks);
+            if (nt >= 4) {
+                char *sub = unquote_inf_token(toks[0]);
+                char *vname = unquote_inf_token(toks[1]);
+                char *vtype = unquote_inf_token(toks[2]);
+                char *vdata = unquote_inf_token(toks[3]);
+                RegKey *dst = *sub ? rk_open_path(svc_node, sub, true) : svc_node;
+                if (dst) {
+                    if (!strcasecmp(vtype, "REG_DWORD")) {
+                        uint32_t dv = 0;
+                        parse_u32_inf(vdata, &dv);
+                        rk_set_dword(dst, vname, dv);
+                    } else if (!strcasecmp(vtype, "REG_EXPAND_SZ")) {
+                        rk_set_utf8_str(dst, vname, 2, vdata, false);
+                    } else if (!strcasecmp(vtype, "REG_SZ")) {
+                        rk_set_utf8_str(dst, vname, 1, vdata, false);
+                    }
+                }
+                free(sub); free(vname); free(vtype); free(vdata);
+            }
+            for (size_t i = 0; i < nt; i++) free(toks[i]);
+            free(toks);
+        }
+    }
+    free(text);
 }
 
 // Verify each emitted regf v1.5 hive parses cleanly with libhivex before writing to NTFS.
@@ -1931,52 +2297,61 @@ void nt5_build_hives(const Layout *disk, const char *mountpoint, const NT5Image 
     for (size_t i = 0; i < ntasks; i++) {
         if (cancelled && *cancelled) fail("cancelled");
         report_progress("hive", i, total_steps);
-        char rel[256], host[PATH_MAX];
-        snprintf(rel, sizeof(rel), "%s/%s", img->arch_dir, tasks[i].inf);
-        if (!resolve_ci_in(mountpoint, rel, host, sizeof(host))) {
-            char alt[256];
-            snprintf(alt, sizeof(alt), "I386/%s", tasks[i].inf);
-            if (!resolve_ci_in(mountpoint, alt, host, sizeof(host))) continue;
-        }
+        char host[PATH_MAX];
+        bool comp = false;
+        if (!resolve_ci_file_or_comp(mountpoint, img->arch_dir, tasks[i].inf, host, sizeof(host), &comp) &&
+            !resolve_ci_file_or_comp(mountpoint, "I386", tasks[i].inf, host, sizeof(host), &comp))
+            continue;
         report_detail("Compiling registry %s [%s]", tasks[i].inf, tasks[i].sec);
         bool is_usd = !strcasecmp(tasks[i].inf, "hiveusd.inf");
-        process_hive_inf(&hs, host, tasks[i].sec, cfg->ansi_cp, is_usd);
+        process_hive_inf(&hs, host, tasks[i].sec, cfg->ansi_cp, is_usd, comp);
     }
 
     report_progress("hive", ntasks, total_steps);
     report_detail("Migrating SETUPREG.HIV arbiters, HAL, PCI, and hardware profiles");
     migrate_setupreg_keys(hs.system, setupreg_path, txtsetup_text);
-    report_detail("Configuring NT5 boot drivers, PnP database, and Stage 2 setup handoff");
+    report_detail("Configuring NT5 boot drivers, PnP database, keyboard layout, fonts, and Stage 2 handoff");
     populate_stage2_system_overrides(hs.system, disk, img, txtsetup_text, cfg);
+    populate_stage2_keyboard_and_fonts(&hs, txtsetup_text, cfg);
+    apply_oem_mass_storage_hive(hs.system, cfg);
 
     // Also ensure SOFTWARE\Microsoft\Windows\CurrentVersion\Setup has DriverCachePath
     RegKey *sw_setup = rk_open_path(hs.software, "Microsoft\\Windows\\CurrentVersion\\Setup", true);
     rk_set_ascii_str(sw_setup, "DriverCachePath", 2, "%SystemRoot%\\Driver Cache");
 
+    const char *wdir = cfg->win_dir[0] ? cfg->win_dir : "WINDOWS";
     struct {
         const char *name;
-        const char *label;
-        const char *ntfs_path;
-        const char *sav_path;
+        bool write_sav;
+        bool write_alt;
         RegKey *root;
     } out_hives[] = {
-        {"system",   "WINDOWS\\SYSTEM32\\CONFIG\\system",   "WINDOWS/system32/config/system",   "WINDOWS/system32/config/system.sav",   hs.system},
-        {"software", "WINDOWS\\SYSTEM32\\CONFIG\\software", "WINDOWS/system32/config/software", "WINDOWS/system32/config/software.sav", hs.software},
-        {"default",  "WINDOWS\\SYSTEM32\\CONFIG\\default",  "WINDOWS/system32/config/default",  "WINDOWS/system32/config/default.sav",  hs.defuser},
-        {"userdiff", "WINDOWS\\SYSTEM32\\CONFIG\\userdiff", "WINDOWS/system32/config/userdiff", NULL,                                   hs.userdiff},
+        {"system",   true,  (img->major == 5 && img->minor == 0), hs.system},
+        {"software", true,  false,                                hs.software},
+        {"default",  true,  false,                                hs.defuser},
+        {"userdiff", false, false,                                hs.userdiff},
     };
 
     uint32_t regf_minor = (img->major == 5 && img->minor == 0) ? 3U : 5U;
     for (size_t i = 0; i < 4; i++) {
         if (cancelled && *cancelled) fail("cancelled");
+        char label[128], ntfs_path[128], sav_path[128], alt_path[128];
+        snprintf(label, sizeof(label), "%s\\SYSTEM32\\CONFIG\\%s", wdir, out_hives[i].name);
+        snprintf(ntfs_path, sizeof(ntfs_path), "%s/system32/config/%s", wdir, out_hives[i].name);
+        snprintf(sav_path, sizeof(sav_path), "%s/system32/config/%s.sav", wdir, out_hives[i].name);
+        snprintf(alt_path, sizeof(alt_path), "%s/system32/config/%s.alt", wdir, out_hives[i].name);
+
         uint8_t *blob = NULL;
         size_t blen = 0;
-        serialize_hive(out_hives[i].root, sd, sd_len, out_hives[i].label, regf_minor, &blob, &blen);
+        serialize_hive(out_hives[i].root, sd, sd_len, label, regf_minor, &blob, &blen);
         verify_hive_with_hivex(scratch_dir, out_hives[i].name, blob, blen);
-        report_detail("Writing %s (%zu KiB, regf 1.%u)", out_hives[i].ntfs_path, (blen + 1023) / 1024, regf_minor);
-        write_ntfs_file(ntfs_vol, out_hives[i].ntfs_path, blob, blen);
-        if (out_hives[i].sav_path) {
-            write_ntfs_file(ntfs_vol, out_hives[i].sav_path, blob, blen);
+        report_detail("Writing %s (%zu KiB, regf 1.%u)", ntfs_path, (blen + 1023) / 1024, regf_minor);
+        write_ntfs_file(ntfs_vol, ntfs_path, blob, blen);
+        if (out_hives[i].write_sav) {
+            write_ntfs_file(ntfs_vol, sav_path, blob, blen);
+        }
+        if (out_hives[i].write_alt) {
+            write_ntfs_file(ntfs_vol, alt_path, blob, blen);
         }
         free(blob);
         report_progress("hive", ntasks + 1 + i, total_steps);
