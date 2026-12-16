@@ -34,7 +34,6 @@ extern bool tr_walk_is_legacy32(void);
 #define T2_MAX_PCMAP 1536
 #define T2_MAX_PEND 384
 #define T2_MAX_FWD 768
-#define T2_MAX_BAIL 24
 #define T2_MAX_INNER_LOOPS 4
 #define T2_MAX_INNER_LEN 80
 #define T2_WINDOW_MS 2000ULL
@@ -116,8 +115,10 @@ typedef struct {
 
 static void t2_add_pend_full(T2Pend *pend, int *pend_cnt, u32 *site, u64 target, int form, bool has_t2_dirty,
                              bool force_direct, u8 x87_rel_top, u8 x87_occ, const T2IvFixup *iv_fix) {
-    if (*pend_cnt >= T2_MAX_PEND)
+    if (*pend_cnt >= T2_MAX_PEND) {
+        *pend_cnt = T2_MAX_PEND + 1; // Reject the region instead of publishing an unpatched branch.
         return;
+    }
     T2Pend *p = &pend[(*pend_cnt)++];
     p->site = site;
     p->target = target;
@@ -146,8 +147,10 @@ static inline void t2_add_pend_iv(T2Pend *pend, int *pend_cnt, u32 *site, u64 ta
 }
 
 static inline void t2_add_call_pend(T2Pend *pend, int *pend_cnt, u32 *site, u64 target) {
-    if (*pend_cnt >= T2_MAX_PEND)
+    if (*pend_cnt >= T2_MAX_PEND) {
+        *pend_cnt = T2_MAX_PEND + 1;
         return;
+    }
     T2Pend *p = &pend[(*pend_cnt)++];
     p->site = site;
     p->target = target;
@@ -1552,14 +1555,53 @@ static inline void t2_stub_lit(u64 v) {
     E((u32)(v >> 32));
 }
 
-static inline void t2_fix(u32 *site, int form, u32 *to) {
+typedef struct {
+    u32 *start;
+    u64 head_rip;
+    u32 bail_sites[T2_MAX_BAIL];
+    u32 bail_cnt;
+} T2Exits;
+
+static bool t2_record_bail(T2Exits *exits, u32 *site) {
+    if (exits->bail_cnt >= T2_MAX_BAIL)
+        return false;
+    exits->bail_sites[exits->bail_cnt++] = (u32)(site - exits->start);
+    return true;
+}
+
+static bool t2_emit_bail(T2Exits *exits) {
+    if (!t2_record_bail(exits, tr_cc))
+        return false;
+    b_rel(0);
+    return true;
+}
+
+// Emit only the terminal transfer, after this exit's fixups and restores. A
+// linkable exit to the head would re-enter the OSR patch without executing
+// the guarded instruction. Both JIT and AOT publication patch B to t1_patch+1.
+static bool t2_emit_exit(T2Exits *exits, u32 kind, u64 target, const u32 *site) {
+    if (kind != SVC_CALL && target == exits->head_rip)
+        return t2_emit_bail(exits);
+    u32 *stub = tr_cc;
+    svc(kind);
+    t2_stub_lit(target);
+    if (kind == SVC_JCC)
+        E((u32)(stub - site));
+    return true;
+}
+
+static inline bool t2_fix(u32 *site, int form, u32 *to) {
     i64 d = to - site;
     if (form == 0)
         *site = (*site & ~(0x7ffffu << 5)) | (((u32)d & 0x7ffffu) << 5);
-    else if (form == 2)
+    else if (form == 2) {
+        // Only TBZ/TBNZ can run out of reach within T2_MAX_CODE_WORDS.
+        if (d < -(1 << 13) || d >= (1 << 13))
+            return false;
         *site = (*site & ~(0x3fffu << 5)) | (((u32)d & 0x3fffu) << 5);
-    else
+    } else
         *site = (*site & 0xFC000000u) | ((u32)d & 0x3ffffffu);
+    return true;
 }
 
 static inline bool t2_is_uncond_term(u8 op) {
@@ -4107,8 +4149,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     u32 *slow_1x_sites[16];
     int slow_1x_forms[16];
     int slow_1x_cnt = 0;
-    u32 bail_sites[T2_MAX_BAIL];
-    u32 bail_cnt = 0;
+    T2Exits exits = { .start = local_buf, .head_rip = d->head_rip };
     T2StubReloc stub_relocs[T2_MAX_STUB_RELOCS];
     u32 stub_reloc_cnt = 0;
     struct {
@@ -4176,10 +4217,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     // 1b. Preheader x87 residency guards + live-in loads (0 guest state modified on bail -> direct B to T1_body!).
     if (x87_plan.active) {
         u32 *x87_pre_bail = t2_x87_emit_preheader_guards(&x87_plan);
-        if (bail_cnt < T2_MAX_BAIL)
-            bail_sites[bail_cnt++] = (u32)(x87_pre_bail - local_buf);
-        else
-            overflow = true;
+        overflow |= !t2_record_bail(&exits, x87_pre_bail);
     }
     // 2. Save borrowed unused guest XMM regs and borrowed architectural GPRs (PRIV_VA only: cannot fault).
     for (int j = 0; j < borrow_cnt; j++)
@@ -5239,7 +5277,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
 
     // Resolve internal forward jumps.
     for (int k = 0; k < fwd_cnt; k++)
-        t2_fix(fwd[k].site, fwd[k].form, insn_arm[fwd[k].target_idx]);
+        overflow |= !t2_fix(fwd[k].site, fwd[k].form, insn_arm[fwd[k].target_idx]);
 
     u32 stub_headroom = x87_plan.active ? 256U : 48U;
 
@@ -5269,8 +5307,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                     ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
                 if (x87_plan.active)
                     t2_x87_emit_fpsr_restore();
-                svc(SVC_DIRECT);
-                t2_stub_lit(u_ext_fall[ucnt - 1]);
+                overflow |= !t2_emit_exit(&exits, SVC_DIRECT, u_ext_fall[ucnt - 1], NULL);
             }
         }
     }
@@ -5282,7 +5319,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
             break;
         }
         u32 *stub = tr_cc;
-        t2_fix(ic_miss_l1[m].site, 0, stub);
+        overflow |= !t2_fix(ic_miss_l1[m].site, 0, stub);
         tr_emit_movimm_gva(S1, ic_miss_l1[m].ret_rip, tr_compat);
         if (pcm_cnt < T2_MAX_PCMAP && ic_miss_l1[m].call_rip >= pcm_base_rip)
             local_pcm[pcm_cnt++] = (PcMap){ (u32)(tr_cc - local_buf), (u16)(ic_miss_l1[m].call_rip - pcm_base_rip) };
@@ -5313,17 +5350,15 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
     }
 
     // Emit side-exit stubs (with exact deferred IV fixups + dirty YMM8..15 + stack/GPR + x87 + borrowed XMM + FPSR restore).
+    if (pend_cnt > T2_MAX_PEND)
+        overflow = true;
     for (int k = 0; !overflow && k < pend_cnt; k++) {
         if ((u32)(tr_cc - local_buf) >= T2_MAX_CODE_WORDS - (stub_headroom + 16U)) {
             overflow = true;
             break;
         }
         u32 *stub = tr_cc;
-        if (pend[k].kind == SVC_CALL) {
-            svc(SVC_CALL);
-            t2_stub_lit(pend[k].target);
-            t2_fix(pend[k].site, 1, stub);
-        } else if (pend[k].dirty_cnt > 0 || has_t2_dirty || pend[k].iv_fix.cnt > 0) {
+        if (pend[k].kind != SVC_CALL && (pend[k].dirty_cnt > 0 || has_t2_dirty || pend[k].iv_fix.cnt > 0)) {
             t2_emit_iv_fixup(&pend[k].iv_fix);
             if (pend[k].dirty_cnt > 0)
                 ext_ymm_emit_flush_list(pend[k].dirty_cnt, pend[k].dirty_vreg, pend[k].dirty_xreg);
@@ -5343,37 +5378,29 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
             if (x87_plan.active)
                 t2_x87_emit_fpsr_restore();
-            svc(SVC_DIRECT);
-            t2_stub_lit(pend[k].target);
-            t2_fix(pend[k].site, pend[k].form, stub);
-        } else {
-            svc(pend[k].kind);
-            t2_stub_lit(pend[k].target);
-            if (pend[k].kind == SVC_JCC)
-                E((u32)(stub - pend[k].site));
-            t2_fix(pend[k].site, pend[k].form, stub);
         }
+        overflow |= !t2_emit_exit(&exits, pend[k].kind, pend[k].target, pend[k].site);
+        overflow |= !t2_fix(pend[k].site, pend[k].form, stub);
     }
 
     // Emit alias-guard & IV-fold tail/page-boundary Tier-1 fallback trampolines (patched by tr_t2_publish to direct B (t1_patch + 1)).
     if (!overflow && pre_bail_cnt > 0) {
-        if ((u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - 8 && bail_cnt < T2_MAX_BAIL) {
+        if ((u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - 8) {
             u32 *stub = tr_cc;
             for (int g = 0; g < pre_bail_cnt; g++)
-                t2_fix(pre_bail_sites[g], 0, stub);
-            bail_sites[bail_cnt++] = (u32)(tr_cc - local_buf);
-            b_rel(0);
+                overflow |= !t2_fix(pre_bail_sites[g], 0, stub);
+            overflow |= !t2_emit_bail(&exits);
         } else {
             overflow = true;
         }
     }
     if (!overflow && (body_bail_cnt > 0 || slow_1x_cnt > 0)) {
-        if ((u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - stub_headroom && bail_cnt < T2_MAX_BAIL) {
+        if ((u32)(tr_cc - local_buf) < T2_MAX_CODE_WORDS - stub_headroom) {
             u32 *stub = tr_cc;
             for (int g = 0; g < body_bail_cnt; g++)
-                t2_fix(body_bail_sites[g], 0, stub);
+                overflow |= !t2_fix(body_bail_sites[g], 0, stub);
             for (int g = 0; g < slow_1x_cnt; g++)
-                t2_fix(slow_1x_sites[g], slow_1x_forms[g], stub);
+                overflow |= !t2_fix(slow_1x_sites[g], slow_1x_forms[g], stub);
             if (res_ymm_wr_mask)
                 ext_ymm_emit_resident_flush(res_ymm_wr_mask);
             for (int sk = 0; sk < stk_cnt; sk++)
@@ -5390,8 +5417,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                 ext_emit_t2_borrow_restore(j, borrow_vregs[j]);
             if (x87_plan.active)
                 t2_x87_emit_fpsr_restore();
-            bail_sites[bail_cnt++] = (u32)(tr_cc - local_buf);
-            b_rel(0);
+            overflow |= !t2_emit_bail(&exits);
         } else {
             overflow = true;
         }
@@ -5476,13 +5502,13 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                                d->key, d->cpl, d->compat, d->patch_word,
                                snaps, snap_cnt, snap_ptrs,
                                local_buf, code_words, local_pcm, pcm_cnt,
-                               &tmeta, bail_sites, bail_cnt,
+                               &tmeta, exits.bail_sites, exits.bail_cnt,
                                stub_reloc_cnt ? stub_relocs : NULL, stub_reloc_cnt);
     if (ok) {
         if (allow_t2_aot && tr_aot_active && tr_aot_cap.active && !tr_aot_cap.ineligible) {
             tr_aot_record_t2_mp(&d->rp, d->head_rip, pcm_base_rip, d->cpl, d->compat,
                                 local_buf, code_words, local_pcm, pcm_cnt,
-                                &tmeta, bail_sites, bail_cnt, &tr_aot_cap);
+                                &tmeta, exits.bail_sites, exits.bail_cnt, &tr_aot_cap);
         }
         tr_aot_cap.active = false;
         __atomic_add_fetch(&t2_stat_promoted, 1, __ATOMIC_RELAXED);

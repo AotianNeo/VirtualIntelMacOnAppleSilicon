@@ -6076,7 +6076,7 @@ static bool tr_aot_promote_t2_mp(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key
                 t2view.code_words > 0 && t2view.code_words <= 12288U && t2view.pcm_count <= 1536U) {
                 u32 t2_buf[12288];
                 PcMap t2_pcm[1536];
-                u32 bail_sites[32];
+                u32 bail_sites[T2_MAX_BAIL];
                 u32 bail_cnt = 0;
                 T2StubReloc stub_relocs[T2_MAX_STUB_RELOCS];
                 u32 stub_cnt = 0;
@@ -6084,7 +6084,7 @@ static bool tr_aot_promote_t2_mp(u32 idx, u32 part, u32 slot, u64 t2_ep, u32 key
                 for (u16 ri = 0; ri < t2view.reloc_count; ri++) {
                     const AotReloc *r = &t2view.relocs[ri];
                     if (r->type == AOT_RELOC_T2_BAILOUT) {
-                        if (bail_cnt >= 32U) { reloc_ok = false; break; }
+                        if (bail_cnt >= T2_MAX_BAIL) { reloc_ok = false; break; }
                         bail_sites[bail_cnt++] = r->word_off;
                     } else if (r->type == AOT_RELOC_STUB_BRANCH) {
                         if (stub_cnt >= T2_MAX_STUB_RELOCS) { reloc_ok = false; break; }
@@ -9512,7 +9512,9 @@ bool tr_t2_publish_mp(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 he
     i64 dist = t2_start - t1_patch;
     if (dist < -(1 << 25) || dist >= (1 << 25))
         goto out;
-    // Validate all alias-guard / IC-miss Tier-1 fallback branch sites fit in +-128 MiB relative B before publishing.
+    // All head deopts must bypass the OSR branch, including those reloaded from AOT.
+    if (bail_cnt > T2_MAX_BAIL)
+        goto out;
     u32 *t1_body = t1_patch + 1;
     for (u32 k = 0; k < bail_cnt; k++) {
         if (!bail_sites || bail_sites[k] >= code_words)

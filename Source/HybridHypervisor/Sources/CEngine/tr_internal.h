@@ -262,6 +262,7 @@ u64 tr_cc_va(const u32 *p);
 #define T2_MAX_PAGES 3U
 #define T2_MAX_IC_SITES 4U
 #define T2_MAX_STUB_RELOCS 16U
+#define T2_MAX_BAIL 24U
 
 typedef struct {
     u64 page_va;   // 4KB-aligned guest VA

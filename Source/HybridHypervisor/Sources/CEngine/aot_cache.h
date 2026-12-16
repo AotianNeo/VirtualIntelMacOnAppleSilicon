@@ -22,7 +22,7 @@ extern "C" {
 
 #define AOT_MAGIC_STR "HVDBTAOT"
 #define AOT_FORMAT_VERSION 2U
-#define AOT_EMITTER_EPOCH 28U
+#define AOT_EMITTER_EPOCH 29U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU
@@ -128,7 +128,7 @@ typedef enum {
     AOT_RELOC_STUB_BRANCH = 5,
     // Optional eager cross-block link hint at load time.
     AOT_RELOC_CC_BRANCH = 6,
-    // Tier-2 Round 2 alias-guard bailout site: patched by tr_t2_publish() to B (t1_patch + 1).
+    // Tier-2 head bailout site: patched by tr_t2_publish_mp() to B (t1_patch + 1).
     AOT_RELOC_T2_BAILOUT = 7,
     // Monomorphic inline PIC slot binding: word_off = ADD+LDR pair, aux2 = Lpic_init meta[2] word_off.
     AOT_RELOC_PIC_SLOT = 8,
