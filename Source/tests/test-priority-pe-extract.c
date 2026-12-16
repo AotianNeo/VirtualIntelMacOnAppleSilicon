@@ -681,12 +681,12 @@ static void test_dll_closure_and_pe_extract(void) {
         snprintf(np_prio,   sizeof(np_prio),   "%s/np-%d.hvprio", dir, k);
         snprintf(np_dir,    sizeof(np_dir),    "%s/np-out-%d", dir, k);
 
-        // 1. HVPRIO01 page hash closure verification
+        // 1. Live priority covers only selected targets and eligible local companions.
         size_t matched = 0, hashed = 0;
         CHECK(VIMGuestDiskExtractPriorityPageHashes(disks[k], app_targets, app_tiers, 4,
                                                     prio_path, &matched, &hashed) == 0);
-        CHECK(matched == 14);
-        CHECK(hashed == 14);
+        CHECK(matched == 6);
+        CHECK(hashed == 6);
 
         aot_priority_reset();
         CHECK(aot_priority_load_file(prio_path));
@@ -696,14 +696,15 @@ static void test_dll_closure_and_pe_extract(void) {
         CHECK(aot_priority_lookup(fx_chdll.hash)    == 1); // 1-level child companion
         CHECK(aot_priority_lookup(fx_tool32.hash)   == 2);
         CHECK(aot_priority_lookup(fx_expl.hash)     == 1); // explicit .dll
-        CHECK(aot_priority_lookup(fx_k32_64.hash)   == 2); // max(T2 from 7zFM, T1 from chrome)
-        CHECK(aot_priority_lookup(fx_ucrt_64.hash)  == 2); // API-Set api-ms-win-crt-* from 7z.dll
-        CHECK(aot_priority_lookup(fx_delay_64.hash) == 2); // Delay-Load from 7z.dll
-        CHECK(aot_priority_lookup(fx_kbase_64.hash) == 1); // API-Set api-ms-win-core-* from chrome.dll
-        CHECK(aot_priority_lookup(fx_ntdll_64.hash) == 1); // API-Set api-ms-win-core-* from chrome.dll
-        CHECK(aot_priority_lookup(fx_k32_32.hash)   == 2); // SysWOW64 PE32 import
-        CHECK(aot_priority_lookup(fx_wowdep_32.hash)== 2); // SysWOW64 PE32 import
-        CHECK(aot_priority_lookup(fx_ucrt_32.hash)  == 2); // SysWOW64 API-Set PE32 import
+        // Shared Windows DLLs remain unlisted even for direct, API-set and delay imports.
+        CHECK(aot_priority_lookup(fx_k32_64.hash)   == 0);
+        CHECK(aot_priority_lookup(fx_ucrt_64.hash)  == 0); // API-Set api-ms-win-crt-* from 7z.dll
+        CHECK(aot_priority_lookup(fx_delay_64.hash) == 0); // Delay-Load from 7z.dll
+        CHECK(aot_priority_lookup(fx_kbase_64.hash) == 0); // API-Set api-ms-win-core-* from chrome.dll
+        CHECK(aot_priority_lookup(fx_ntdll_64.hash) == 0); // API-Set api-ms-win-core-* from chrome.dll
+        CHECK(aot_priority_lookup(fx_k32_32.hash)   == 0); // SysWOW64 PE32 import
+        CHECK(aot_priority_lookup(fx_wowdep_32.hash)== 0); // SysWOW64 PE32 import
+        CHECK(aot_priority_lookup(fx_ucrt_32.hash)  == 0); // SysWOW64 API-Set PE32 import
         // Negative anti-bloat & isolation checks
         CHECK(aot_priority_lookup(fx_chdeep.hash)    == 0); // 2-level child NOT collected
         CHECK(aot_priority_lookup(fx_expl_sib.hash)  == 0); // sibling of explicit .dll NOT collected
@@ -720,12 +721,13 @@ static void test_dll_closure_and_pe_extract(void) {
                                                  pe_dir, 0, 0, &list) == 0);
         CHECK(list.count == 14);
 
-        size_t idx_7zfm = 0, idx_7zdll = 0, idx_chdll = 0, idx_tool32 = 0, idx_expl = 0;
+        size_t idx_7zfm = 0, idx_chrome = 0, idx_7zdll = 0, idx_chdll = 0, idx_tool32 = 0, idx_expl = 0;
         size_t idx_k32_64 = 0, idx_ucrt_64 = 0, idx_delay_64 = 0, idx_kbase_64 = 0, idx_ntdll_64 = 0;
         size_t idx_k32_32 = 0, idx_wowdep = 0, idx_ucrt_32 = 0;
 
         const VIMGuestExtractedPE *e_7zfm   = find_extracted_by_path(&list, "C:\\Program Files\\7-Zip\\7zFM.exe", &idx_7zfm);
         const VIMGuestExtractedPE *e_7zdll  = find_extracted_by_path(&list, "C:\\Program Files\\7-Zip\\7z.dll", &idx_7zdll);
+        const VIMGuestExtractedPE *e_chrome = find_extracted_by_path(&list, "C:\\Program Files\\Chrome\\chrome.exe", &idx_chrome);
         const VIMGuestExtractedPE *e_chdll  = find_extracted_by_path(&list, "C:\\Program Files\\Chrome\\124.0\\chrome.dll", &idx_chdll);
         const VIMGuestExtractedPE *e_tool32 = find_extracted_by_path(&list, "C:\\Program Files\\App32\\tool32.exe", &idx_tool32);
         const VIMGuestExtractedPE *e_expl   = find_extracted_by_path(&list, "C:\\Program Files\\Standalone\\explicit_mod.dll", &idx_expl);
@@ -740,20 +742,21 @@ static void test_dll_closure_and_pe_extract(void) {
 
         CHECK(e_7zfm && !e_7zfm->is_dll && e_7zfm->is_pe64 && e_7zfm->tier == 2 && e_7zfm->size == fx_7zfm.len);
         CHECK(e_7zdll && e_7zdll->is_dll && e_7zdll->is_pe64 && e_7zdll->tier == 2 && e_7zdll->size == fx_7zdll.len);
+        CHECK(e_chrome && !e_chrome->is_dll && e_chrome->is_pe64 && e_chrome->tier == 1 && e_chrome->size == fx_chrome.len);
         CHECK(e_chdll && e_chdll->is_dll && e_chdll->is_pe64 && e_chdll->tier == 1 && e_chdll->size == fx_chdll.len);
         CHECK(e_tool32 && !e_tool32->is_dll && !e_tool32->is_pe64 && e_tool32->tier == 2 && e_tool32->size == fx_tool32.len);
         CHECK(e_expl && e_expl->is_dll && e_expl->is_pe64 && e_expl->tier == 1 && e_expl->size == fx_expl.len);
-        CHECK(e_k32_64 && e_k32_64->is_dll && e_k32_64->is_pe64 && e_k32_64->tier == 2);
-        CHECK(e_ucrt64 && e_ucrt64->is_dll && e_ucrt64->is_pe64 && e_ucrt64->tier == 2);
-        CHECK(e_del64 && e_del64->is_dll && e_del64->is_pe64 && e_del64->tier == 2);
-        CHECK(e_kb64 && e_kb64->is_dll && e_kb64->is_pe64 && e_kb64->tier == 1);
-        CHECK(e_nt64 && e_nt64->is_dll && e_nt64->is_pe64 && e_nt64->tier == 1);
-        CHECK(e_k32_32 && e_k32_32->is_dll && !e_k32_32->is_pe64 && e_k32_32->tier == 2);
-        CHECK(e_wowdep && e_wowdep->is_dll && !e_wowdep->is_pe64 && e_wowdep->tier == 2);
-        CHECK(e_ucrt32 && e_ucrt32->is_dll && !e_ucrt32->is_pe64 && e_ucrt32->tier == 2);
+        CHECK(e_k32_64 && e_k32_64->is_dll && e_k32_64->is_pe64 && e_k32_64->tier == VIM_HVPRIO_TIER_HIGH);
+        CHECK(e_ucrt64 && e_ucrt64->is_dll && e_ucrt64->is_pe64 && e_ucrt64->tier == VIM_HVPRIO_TIER_HIGH);
+        CHECK(e_del64 && e_del64->is_dll && e_del64->is_pe64 && e_del64->tier == VIM_HVPRIO_TIER_HIGH);
+        CHECK(e_kb64 && e_kb64->is_dll && e_kb64->is_pe64 && e_kb64->tier == VIM_HVPRIO_TIER_HIGH);
+        CHECK(e_nt64 && e_nt64->is_dll && e_nt64->is_pe64 && e_nt64->tier == VIM_HVPRIO_TIER_HIGH);
+        CHECK(e_k32_32 && e_k32_32->is_dll && !e_k32_32->is_pe64 && e_k32_32->tier == VIM_HVPRIO_TIER_HIGH);
+        CHECK(e_wowdep && e_wowdep->is_dll && !e_wowdep->is_pe64 && e_wowdep->tier == VIM_HVPRIO_TIER_HIGH);
+        CHECK(e_ucrt32 && e_ucrt32->is_dll && !e_ucrt32->is_pe64 && e_ucrt32->tier == VIM_HVPRIO_TIER_HIGH);
 
         // Ordering check: direct targets (0..3) < app companions (4..5) < imported system DLLs (6..13)
-        CHECK(idx_7zfm < 4 && idx_tool32 < 4 && idx_expl < 4);
+        CHECK(idx_7zfm < 4 && idx_chrome < 4 && idx_tool32 < 4 && idx_expl < 4);
         CHECK(idx_7zdll >= 4 && idx_7zdll < 6);
         CHECK(idx_chdll >= 4 && idx_chdll < 6);
         CHECK(idx_k32_64 >= 6 && idx_ucrt_64 >= 6 && idx_delay_64 >= 6 && idx_kbase_64 >= 6 && idx_ntdll_64 >= 6);
@@ -762,9 +765,16 @@ static void test_dll_closure_and_pe_extract(void) {
         // Byte-exact extracted file contents verification (PE32+ & PE32)
         verify_extracted_bytes_exact(e_7zfm->local_path,   fx_7zfm.buf,    fx_7zfm.len);
         verify_extracted_bytes_exact(e_7zdll->local_path,  fx_7zdll.buf,   fx_7zdll.len);
+        verify_extracted_bytes_exact(e_chrome->local_path, fx_chrome.buf, fx_chrome.len);
+        verify_extracted_bytes_exact(e_expl->local_path,   fx_expl.buf,   fx_expl.len);
         verify_extracted_bytes_exact(e_chdll->local_path,  fx_chdll.buf,   fx_chdll.len);
         verify_extracted_bytes_exact(e_tool32->local_path, fx_tool32.buf,  fx_tool32.len);
         verify_extracted_bytes_exact(e_k32_64->local_path, fx_k32_64.buf,  fx_k32_64.len);
+        verify_extracted_bytes_exact(e_ucrt64->local_path, fx_ucrt_64.buf, fx_ucrt_64.len);
+        verify_extracted_bytes_exact(e_del64->local_path,  fx_delay_64.buf, fx_delay_64.len);
+        verify_extracted_bytes_exact(e_kb64->local_path,   fx_kbase_64.buf, fx_kbase_64.len);
+        verify_extracted_bytes_exact(e_nt64->local_path,   fx_ntdll_64.buf, fx_ntdll_64.len);
+        verify_extracted_bytes_exact(e_wowdep->local_path, fx_wowdep_32.buf, fx_wowdep_32.len);
         verify_extracted_bytes_exact(e_k32_32->local_path, fx_k32_32.buf,  fx_k32_32.len);
         verify_extracted_bytes_exact(e_ucrt32->local_path, fx_ucrt_32.buf, fx_ucrt_32.len);
 
@@ -809,14 +819,14 @@ static void test_dll_closure_and_pe_extract(void) {
         size_t np_matched = 0, np_hashed = 0;
         CHECK(VIMGuestDiskExtractPriorityPageHashes(disks[k], np_targets, np_tiers, 1,
                                                     np_prio, &np_matched, &np_hashed) == 0);
-        CHECK(np_matched == 4); // notepad.exe + kernel32.dll + comdlg32.dll (delay) + ucrtbase.dll (api-set)
-        CHECK(np_hashed == 4);
+        CHECK(np_matched == 1); // The explicitly selected executable alone gets live priority.
+        CHECK(np_hashed == 1);
         aot_priority_reset();
         CHECK(aot_priority_load_file(np_prio));
         CHECK(aot_priority_lookup(fx_notepad.hash)   == 2);
-        CHECK(aot_priority_lookup(fx_k32_64.hash)    == 2);
-        CHECK(aot_priority_lookup(fx_comdlg_64.hash) == 2);
-        CHECK(aot_priority_lookup(fx_ucrt_64.hash)   == 2);
+        CHECK(aot_priority_lookup(fx_k32_64.hash)    == 0);
+        CHECK(aot_priority_lookup(fx_comdlg_64.hash) == 0);
+        CHECK(aot_priority_lookup(fx_ucrt_64.hash)   == 0);
         CHECK(aot_priority_lookup(fx_unrel_sys.hash) == 0); // MUST NOT pull unrelated_sys.dll!
         CHECK(aot_priority_lookup(fx_delay_64.hash)  == 0);
         CHECK(aot_priority_lookup(fx_k32_32.hash)    == 0);
@@ -832,11 +842,17 @@ static void test_dll_closure_and_pe_extract(void) {
         CHECK(find_extracted_by_path(&np_list, "C:\\Windows\\System32\\comdlg32.dll", NULL) != NULL);
         CHECK(find_extracted_by_path(&np_list, "C:\\Windows\\System32\\ucrtbase.dll", NULL) != NULL);
         CHECK(find_extracted_by_path(&np_list, "C:\\Windows\\System32\\unrelated_sys.dll", NULL) == NULL);
-        for (size_t i = 0; i < np_list.count; i++) unlink(np_list.items[i].local_path);
+        CHECK(!np_list.items[0].is_dll && np_list.items[0].tier == VIM_HVPRIO_TIER_MAX);
+        for (size_t i = 0; i < np_list.count; i++) {
+            const VIMGuestExtractedPE *item = &np_list.items[i];
+            CHECK(item->is_pe64);
+            if (i) CHECK(item->is_dll && item->tier == VIM_HVPRIO_TIER_HIGH);
+            unlink(item->local_path);
+        }
         rmdir(np_dir);
         VIMGuestFreeExtractedPEList(&np_list);
 
-        printf("PASS [CLOSURE+%s]: 14-module app closure, WinSxS hardlinks, anti-bloat (4/9 System32), byte-exact PE extract & caps verified!\n",
+        printf("PASS [CLOSURE+%s]: apps live 6/6, offline 14; Notepad live 1/1, offline 4; WinSxS hardlinks, exact bytes & caps verified!\n",
                labels[k]);
     }
 
@@ -885,12 +901,12 @@ static void test_dll_closure_and_pe_extract(void) {
     const uint8_t xp_tiers[] = { 2 };
     size_t xm = 0, xh = 0;
     CHECK(VIMGuestDiskExtractPriorityPageHashes(xp_raw, xp_targets, xp_tiers, 1, xp_prio, &xm, &xh) == 0);
-    CHECK(xm == 3 && xh == 3);
+    CHECK(xm == 1 && xh == 1);
     aot_priority_reset();
     CHECK(aot_priority_load_file(xp_prio));
     CHECK(aot_priority_lookup(xp_exe.hash)   == 2);
-    CHECK(aot_priority_lookup(xp_k32.hash)   == 2);
-    CHECK(aot_priority_lookup(xp_del.hash)   == 2);
+    CHECK(aot_priority_lookup(xp_k32.hash)   == 0);
+    CHECK(aot_priority_lookup(xp_del.hash)   == 0);
     CHECK(aot_priority_lookup(xp_unrel.hash) == 0);
     unlink(xp_prio);
 
@@ -900,16 +916,16 @@ static void test_dll_closure_and_pe_extract(void) {
     const VIMGuestExtractedPE *xe = find_extracted_by_path(&xlist, "C:\\Program Files\\LegacyApp\\legacy32.exe", NULL);
     const VIMGuestExtractedPE *xk = find_extracted_by_path(&xlist, "C:\\WINDOWS\\system32\\kernel32.dll", NULL);
     const VIMGuestExtractedPE *xd = find_extracted_by_path(&xlist, "C:\\WINDOWS\\system32\\xp_delay.dll", NULL);
-    CHECK(xe && !xe->is_dll && !xe->is_pe64);
-    CHECK(xk && xk->is_dll && !xk->is_pe64);
-    CHECK(xd && xd->is_dll && !xd->is_pe64);
+    CHECK(xe && !xe->is_dll && !xe->is_pe64 && xe->tier == VIM_HVPRIO_TIER_MAX);
+    CHECK(xk && xk->is_dll && !xk->is_pe64 && xk->tier == VIM_HVPRIO_TIER_HIGH);
+    CHECK(xd && xd->is_dll && !xd->is_pe64 && xd->tier == VIM_HVPRIO_TIER_HIGH);
     verify_extracted_bytes_exact(xe->local_path, xp_exe.buf, xp_exe.len);
     verify_extracted_bytes_exact(xk->local_path, xp_k32.buf, xp_k32.len);
     verify_extracted_bytes_exact(xd->local_path, xp_del.buf, xp_del.len);
     for (size_t i = 0; i < xlist.count; i++) unlink(xlist.items[i].local_path);
     rmdir(xp_out);
     VIMGuestFreeExtractedPEList(&xlist);
-    printf("PASS [XP32_FALLBACK]: PE32 System32 fallback (no SysWOW64) + legacy VA delay-import + anti-bloat verified!\n");
+    printf("PASS [XP32_FALLBACK]: live 1/1, offline 3; PE32 System32 fallback (no SysWOW64) + legacy VA delay-import + anti-bloat verified!\n");
 
     unlink(xp_raw);
     rmdir(dir);
