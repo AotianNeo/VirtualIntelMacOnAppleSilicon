@@ -525,13 +525,14 @@ static bool t2_insn_preserves_ad(const Insn *in) {
         return false;
     if (in->op == OP_ALU && (in->sub == ALU_ADC || in->sub == ALU_SBB) && in->sz < 4)
         return false; // narrow ADC/SBB alu_flags clobbers AD
-    if (in->op == OP_LEA && !in->riprel)
-        return false;
-    if (in->op == OP_LEA && in->riprel) {
-        if (in->seg || in->addr32 || in->addr16 || tr_compat)
-            return false;
-        return true;
+    if (in->op == OP_LEA) {
+        // Only emit_lea's direct 32/64-bit RIP-relative path preserves AD.
+        // LEA16 calls addr_reg, which puts the full address in AD.
+        return in->riprel && (in->sz == 4 || in->sz == 8) &&
+               !in->seg && !in->addr32 && !in->addr16 && !tr_compat;
     }
+    if (in->op == OP_EXT && ext_insn_uses_ad_scratch(in))
+        return false;
     if (!in->memop)
         return true;
     if (in->seg || in->addr32 || in->addr16 || in->vsib)
@@ -562,7 +563,9 @@ static bool t2_insn_preserves_ad(const Insn *in) {
         }
     }
     if (in->riprel) {
-        if (tr_compat)
+        // Without native peepholes, addr_prepare uses addr_reg for scalar
+        // RIP-relative operands, leaving a full address in AD.
+        if (tr_compat || (!tr_opt_peep && in->op != OP_SSE && in->op != OP_EXT))
             return false;
         u64 target = in->next + (u64)in->disp;
         u32 off = (u32)(target & 0xfffULL);
@@ -3909,6 +3912,10 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                                         adj += dlt * (1LL << ulist[idx].scale);
                                 }
                                 ulist[idx].disp += adj;
+                                // A folded displacement can turn a plain [base] into
+                                // an address calculation that overwrites AD.
+                                if (adj && licm_ad_page != ~0ULL && !t2_insn_preserves_ad(&ulist[idx]))
+                                    licm_ad_page = ~0ULL;
                             }
                         }
                     }
@@ -4329,14 +4336,15 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
             ldst(1, lp->sz, lp->phys, addr_prepare(&body[lp->body_idx], lp->sz));
     }
     // 4. Preheader LICM: hoist RIP-relative page base into AD (x20).
-    if (licm_ad_page != ~0ULL && tr_ad_page != licm_ad_page) {
+    if (licm_ad_page != ~0ULL && tr_ad_page != licm_ad_page)
         tr_emit_movimm_gva(AD, licm_ad_page, false);
-        tr_ad_page = licm_ad_page;
-    }
     if (dirty_ymm_boost)
         ext_ymm_set_dirty_limit(24);
 
+    // Backedges skip the one-time preloads. Only the page proven invariant
+    // by LICM is known in AD on every entry to the loop body.
     u32 *loop_hdr_arm = tr_cc;
+    tr_ad_page = licm_ad_page;
     u32 body_start_word = (u32)(loop_hdr_arm - local_buf);
     if (loop_hdr_arm > local_buf && pcm_cnt < T2_MAX_PCMAP)
         local_pcm[pcm_cnt++] = (PcMap){(u16)body_start_word, (u16)(d->head_rip - pcm_base_rip)};

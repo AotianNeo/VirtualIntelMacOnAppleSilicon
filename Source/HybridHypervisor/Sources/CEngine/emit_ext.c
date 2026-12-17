@@ -3985,6 +3985,22 @@ u16 ext_insn_used_gprs(const Insn *in) {
     return m;
 }
 
+// Exceptions to the ordinary addr_prepare / ext_load256_pair rules in Tier-2.
+bool ext_insn_uses_ad_scratch(const Insn *in) {
+    switch ((ZydisMnemonic)in->ext.mnem) {
+        case ZYDIS_MNEMONIC_VZEROUPPER: case ZYDIS_MNEMONIC_VZEROALL:
+            // Clearing upper halves can use AD to address the YMM backing slots.
+            return true;
+        case ZYDIS_MNEMONIC_VPMASKMOVD: case ZYDIS_MNEMONIC_VPMASKMOVQ:
+        case ZYDIS_MNEMONIC_VMASKMOVPS: case ZYDIS_MNEMONIC_VMASKMOVPD:
+            // Masked memory operations call addr_reg even for an empty mask.
+            // A plain [base] needs no address calculation.
+            return in->riprel || in->no_base || !in->no_index || in->disp != 0;
+        default:
+            return false;
+    }
+}
+
 bool ext_insn_t2_forbidden(const Insn *in) {
     if (in->op != OP_EXT)
         return false;

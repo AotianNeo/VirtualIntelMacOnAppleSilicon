@@ -234,6 +234,7 @@ bool ext_insn_s4_free(const Insn *in);
 u16 ext_insn_written_gprs(const Insn *in);
 u16 ext_insn_used_gprs(const Insn *in);
 bool ext_insn_t2_forbidden(const Insn *in);
+bool ext_insn_uses_ad_scratch(const Insn *in);
 bool ext_avx_is_active(void);
 bool ext_insn_vec_rw(const Insn *in, u16 *out_read, u16 *out_write);
 bool ext_insn_pure_vec_load_store(const Insn *in, bool *out_is_load, u8 *out_vreg, u8 *out_bytes);
