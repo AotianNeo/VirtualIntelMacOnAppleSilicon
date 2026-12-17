@@ -25,7 +25,8 @@ PF_HANDLER = 0x800
 PF_FRAME = 0xff00 - 6 * 8
 REGS = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15 rip rflags".split()
 STATE = struct.Struct("<18Q")
-UNROLL = {"W10": 2, "W7": 2, "SAFE": 4, "FAULT": 2, "BOTH": 4, "BRANCH": 2, "FORK": 1}
+UNROLL = {"W10": 2, "W7": 2, "SAFE": 4, "FAULT": 2, "BOTH": 4, "BRANCH": 2, "FORK": 1,
+          "LATCH": 2}
 PAGE_HOIST = {"SAFE", "LEA32", "LEA64"}
 LOOPS = {
     # The exit after the count check keeps the pointer load conditional.
@@ -59,6 +60,20 @@ LOOPS = {
         addl %edx, %ebx
         subl $1, %ecx
         jnz head
+    """,
+    # A taken branch skips the reload of page A and lands on a JMP that
+    # vanishes between unrolled copies. The next copy must reload A.
+    "LATCH": """
+        movzbl slot(%rip), %edx
+        addl %edx, %eax
+        subl $1, %ecx
+        jz done
+        movzbl flag(%rip), %ebx
+        testl $1, %ecx
+        jnz latch
+        movzbl slot(%rip), %edx
+    latch:
+        jmp head
     """,
     # Narrow loads keep both data reads in the loop while permitting
     # independent hoisting of their common page. For positive counts JA
@@ -320,6 +335,13 @@ def fixture(case, code, n):
         final[:4] = [entries[-1], 0, 3, 3 * n]
         final[6] += 8 * n
         final[7] += 8 * n
+    elif case == "LATCH":
+        image[A + SLOT] = 0x11
+        image[B + SLOT] = 0x77
+        image[B + 0x180] = 7
+        want = image
+        final = regs.copy()
+        final[:4] = [n * 0x11, 0, 0x11, 7 if n > 1 else 0]
     elif case in LEAS:
         image[A + 0x80] = 7
         image[A + SLOT + 0x80] = 0x55  # decoy if AD retained the full LEA target
@@ -373,7 +395,7 @@ def values(case, n, result):
         return f"index={regs[2]} #PF={err} fault_rip={rip:#x} flags={flags:#x}"
     if case in PATHS:
         return f"sum={regs[0]} stop={regs[1]} slot={regs[2]:#x} flag={regs[3]}"
-    if case in ("SAFE", "MIX", "MIXOFF") or case in AVX_HELPERS:
+    if case in ("SAFE", "MIX", "MIXOFF", "LATCH") or case in AVX_HELPERS:
         return f"sum={regs[0]}"
     if case == "W10":
         pairs = [struct.unpack_from("<II", result, STATE.size + DST + i * 8) for i in range(n)]

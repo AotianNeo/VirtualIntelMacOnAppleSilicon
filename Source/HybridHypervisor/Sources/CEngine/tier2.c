@@ -4475,10 +4475,6 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
         u8 kind = u_kind[i];
         u8 guard = iv_fold_active && !u_in_callee[i] ? body_pg_guard[u_orig_body_idx[i]] : 0;
         tr_t2_same_page_mem = guard != 0;
-        if (u_skip_nop[i]) {
-            insn_arm[i] = tr_cc;
-            continue;
-        }
         bool prev_fell = i > 0 && !u_skip_nop[i - 1] &&
                          !t2_ir_uncond_term(&ulist[i - 1], u_kind[i - 1]) &&
                          u_fall[i - 1] == i;
@@ -4507,11 +4503,17 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
             ext_ymm_cache_reset_unpinned();
             sse_mmx_cache_reset();
             ext_sha1_reset();
-        } else if (x87_plan.active && i > 0 && !prev_fell) {
+        } else if (!u_skip_nop[i] && x87_plan.active && i > 0 && !prev_fell) {
             for (int r = 0; r < 8; r++)
                 x87_plan.vmap[r] = x87_plan.dreg[r];
             x87_plan.cur_rel_top = body_x87_rt[i % bcnt];
             x87_plan.cur_occ = body_x87_occ[i % bcnt];
+        }
+        // An eliminated mid-loop JMP can still be a branch target. Merge
+        // incoming state before binding its label to the next unrolled copy.
+        if (u_skip_nop[i]) {
+            insn_arm[i] = tr_cc;
+            continue;
         }
         if (x87_plan.active && t2_x87_vmap_dirty(&x87_plan)) {
             bool next_is_br = (i + 1 < ucnt) && !u_skip_nop[i + 1] && u_kind[i + 1] == T2_K_NORMAL &&

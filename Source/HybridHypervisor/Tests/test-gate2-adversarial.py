@@ -331,7 +331,7 @@ def main() -> int:
 
     aot_h = (HYBRID / "Sources" / "CEngine" / "aot_cache.h").read_text()
     m = re.search(r"#define\s+AOT_EMITTER_EPOCH\s+(\d+)U", aot_h)
-    expected_epoch = 37
+    expected_epoch = 38
     if not (m and int(m.group(1)) == expected_epoch):
         failures.append(f"epoch: expected AOT_EMITTER_EPOCH=={expected_epoch}U, got {m.group(1) if m else None}")
     else:
