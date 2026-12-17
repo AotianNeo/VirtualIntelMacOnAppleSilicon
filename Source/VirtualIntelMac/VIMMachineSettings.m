@@ -450,7 +450,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSUInteger maxCores=VIMMaximumProcessorCount(c,appleSilicon);
         NSUInteger maxMemoryMiB=VIMMaximumMemoryMiB(c,appleSilicon);
         BOOL isXP=VIMIsXPWindowsGuest(c[@"Guest"]);
-        NSUInteger recCores=MIN((NSUInteger)(isXP?6:4),maxCores);
+        NSUInteger recCores=MIN((NSUInteger)(isXP?2:4),maxCores);
         NSPopUpButton *cpu=[NSPopUpButton new];cpu.identifier=@"CPUCount";cpu.target=self;cpu.action=@selector(processorsChanged:);
         for(NSUInteger i=1;i<=maxCores;i++)[cpu addItemWithTitle:[NSString stringWithFormat:@"%lu%@",(unsigned long)i,i==recCores?VIMLocalized(@"ui.recommended", @" (Recommended)"):@""]];
         [cpu selectItemAtIndex:MIN((NSInteger)maxCores-1,MAX(0,[c[@"CPUCount"] integerValue]-1))];[cpu.widthAnchor constraintEqualToConstant:170].active=YES;self.fields[@"CPUCount"]=cpu;
@@ -1536,7 +1536,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
     BOOL retina=!isXP&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
-    NSUInteger defaultCores=MIN((NSUInteger)(isXP?6:4),NSProcessInfo.processInfo.processorCount);
+    NSUInteger defaultCores=MIN((NSUInteger)(isXP?2:4),NSProcessInfo.processInfo.processorCount);
     NSNumber *defaultMemory=isXP?@3072:@4096;
     NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
     if([self commitSettings:settings]) {

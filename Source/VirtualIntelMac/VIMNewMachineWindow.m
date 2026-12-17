@@ -425,16 +425,14 @@ static NSDictionary *VIMAdaptiveWindowsProfile(NSDictionary *image,NSURL *media,
             guest=@"winxp";
             firmware=@"bios";
             diskBus=@"ide";
+            cores=2;
             if(minor==0) {
-                cores=isServer?4:2;
                 memGiB=isServer?3:2;
                 diskGiB=20;
             } else if(arch==9) {
-                cores=6;
                 memGiB=4;
                 diskGiB=32;
             } else {
-                cores=MIN((NSUInteger)6,MAX((NSUInteger)4,maxCores>=8?6:4));
                 memGiB=3;
                 diskGiB=32;
             }
@@ -465,12 +463,12 @@ static NSDictionary *VIMAdaptiveWindowsProfile(NSDictionary *image,NSURL *media,
             guest=@"winxp";firmware=@"bios";diskBus=@"ide";cores=2;memGiB=2;diskGiB=20;arch=0;major=5;minor=0;
             title=@"Windows 2000";
         } else if([fname containsString:@"2003"]) {
-            guest=@"winxp";firmware=@"bios";diskBus=@"ide";cores=4;memGiB=3;diskGiB=32;arch=[fname containsString:@"x64"]||[fname containsString:@"64"]?9:0;major=5;minor=2;
+            guest=@"winxp";firmware=@"bios";diskBus=@"ide";cores=2;memGiB=3;diskGiB=32;arch=[fname containsString:@"x64"]||[fname containsString:@"64"]?9:0;major=5;minor=2;
             title=@"Windows Server 2003";
         } else if([fname containsString:@"xp"]) {
             guest=@"winxp";firmware=@"bios";diskBus=@"ide";
             arch=([fname containsString:@"x64"]||[fname containsString:@"64"])?9:0;
-            cores=arch==9?6:4;memGiB=arch==9?4:3;diskGiB=32;major=5;minor=arch==9?2:1;
+            cores=2;memGiB=arch==9?4:3;diskGiB=32;major=5;minor=arch==9?2:1;
             title=arch==9?@"Windows XP x64":@"Windows XP";
         } else if([fname containsString:@"vista"]) {
             guest=@"vista";firmware=@"bios";cores=4;memGiB=4;diskGiB=64;major=6;minor=0;title=@"Windows Vista";
@@ -888,12 +886,14 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         self.editionPopup.target=self;self.editionPopup.action=@selector(windowsEditionChanged:);
         [self.editionPopup.widthAnchor constraintEqualToConstant:265].active=YES;
         self.installMethodPopup=[NSPopUpButton new];
+        self.installMethodPopup.autoenablesItems=NO;
         [self.installMethodPopup addItemWithTitle:VIMLocalized(@"windows.install.direct-fast", @"Direct Install (Fast)")];
         self.installMethodPopup.lastItem.representedObject=@"direct";
         [self.installMethodPopup addItemWithTitle:VIMLocalized(@"windows.install.iso-classic", @"Boot from ISO")];
         self.installMethodPopup.lastItem.representedObject=@"iso";
         self.installMethodPopup.target=self;self.installMethodPopup.action=@selector(windowsInstallOptionChanged:);
         self.firmwarePopup=[NSPopUpButton new];
+        self.firmwarePopup.autoenablesItems=NO;
         [self.firmwarePopup addItemsWithTitles:VIMWindowsFirmwareLabels()];
         self.firmwarePopup.target=self;self.firmwarePopup.action=@selector(windowsInstallOptionChanged:);
         NSStackView *installControls=[NSStackView stackViewWithViews:@[self.installMethodPopup,self.firmwarePopup]];
@@ -1786,13 +1786,27 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
 
     BOOL directOK=[profile[@"directSupported"] boolValue];
     BOOL isoOK=[profile[@"isoBootSupported"] boolValue];
-    [self.installMethodPopup itemAtIndex:0].enabled=directOK;
-    [self.installMethodPopup itemAtIndex:1].enabled=isoOK;
-    if(reset) {
-        [self.installMethodPopup selectItemAtIndex:directOK?0:1];
-    } else if(![self.installMethodPopup selectedItem].enabled) {
-        [self.installMethodPopup selectItemAtIndex:directOK?0:1];
+    NSString *prevMethod=reset?nil:self.installMethodPopup.selectedItem.representedObject;
+    [self.installMethodPopup removeAllItems];
+    if(directOK) {
+        [self.installMethodPopup addItemWithTitle:VIMLocalized(@"windows.install.direct-fast", @"Direct Install (Fast)")];
+        self.installMethodPopup.lastItem.representedObject=@"direct";
     }
+    if(isoOK) {
+        NSString *isoTitle=([profile[@"major"] intValue]==5)
+            ? VIMLocalized(@"windows.install.iso-unattend", @"Boot from ISO (Auto)")
+            : VIMLocalized(@"windows.install.iso-classic", @"Boot from ISO");
+        [self.installMethodPopup addItemWithTitle:isoTitle];
+        self.installMethodPopup.lastItem.representedObject=@"iso";
+    }
+    NSInteger selIdx=0;
+    if(prevMethod.length) {
+        for(NSInteger i=0;i<self.installMethodPopup.numberOfItems;i++) {
+            if([[self.installMethodPopup itemAtIndex:i].representedObject isEqual:prevMethod]) { selIdx=i; break; }
+        }
+    }
+    if(self.installMethodPopup.numberOfItems>0)[self.installMethodPopup selectItemAtIndex:selIdx];
+    self.installMethodPopup.enabled=(self.installMethodPopup.numberOfItems>1);
 
     NSString *fw=profile[@"firmware"];
     NSUInteger fwIdx=[VIMWindowsFirmwareModes() indexOfObject:fw];
@@ -1896,7 +1910,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     self.memorySlider.numberOfTickMarks=maxNewMemoryGiB<=64?(NSInteger)maxNewMemoryGiB:0;
     self.memorySlider.allowsTickMarkValuesOnly=maxNewMemoryGiB<=64;
     self.nameField.stringValue=isWindows?VIMSystemTitleForGuest(guest):CreationNames()[index];
-    self.cpuField.doubleValue=MIN(isXP?6:4,self.cpuSlider.maxValue);
+    self.cpuField.doubleValue=MIN(isXP?2:4,self.cpuSlider.maxValue);
     self.cpuSlider.doubleValue=self.cpuField.doubleValue;
     double recommendedMem=isXP?3:((VIMIsUEFIWindowsGuest(guest)&&hostGiB>=16)?8:4);
     self.memoryField.doubleValue=MIN(recommendedMem,self.memorySlider.maxValue);
@@ -2379,7 +2393,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                 dispatch_async(dispatch_get_main_queue(),^{update(phase,done,total);});
             } error:&error];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.creating=NO;self.createButton.enabled=self.chooseButton.enabled=self.advancedButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=self.diskBusPopup.enabled=self.editionPopup.enabled=self.installMethodPopup.enabled=self.firmwarePopup.enabled=YES;
+            self.creating=NO;self.createButton.enabled=self.chooseButton.enabled=self.advancedButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=self.diskBusPopup.enabled=self.editionPopup.enabled=self.firmwarePopup.enabled=YES;self.installMethodPopup.enabled=(self.installMethodPopup.numberOfItems>1);
             update(@"stop",0,0);
             self.window.contentView=configuration;
             if(!machine){[self presentCreationTitle:@"Your virtual machine couldn’t be set up" detail:error.localizedDescription?:@"Could not create this Windows virtual machine."];return;}

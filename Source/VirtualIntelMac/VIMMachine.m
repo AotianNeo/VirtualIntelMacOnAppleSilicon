@@ -2038,7 +2038,7 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     BOOL appleSilicon=NO;
 #endif
     BOOL uefi=![mode isEqual:@"bios"];
-    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?6:4),VIMMaximumProcessorCount(nil,appleSilicon)));
+    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?2:4),VIMMaximumProcessorCount(nil,appleSilicon)));
     NSString *architecture=nil;
     BOOL mountISO=NO;
     if(ok) {
