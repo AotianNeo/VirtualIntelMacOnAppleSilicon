@@ -1946,7 +1946,12 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     uint64_t partSectors64 = totalSectors > startLBA ? (totalSectors - startLBA) : 0;
     uint32_t partSectors = (uint32_t)MIN(partSectors64, (uint64_t)UINT32_MAX);
     uint64_t endLBA = (uint64_t)startLBA + partSectors - 1ULL;
-    mbr[446] = 0x80;
+    // Leave the empty pre-aligned partition inactive (0x00) so:
+    //  1. SeaBIOS falls through via INT 18h directly to the XP installer CD on first boot.
+    //  2. XP's I386\BOOTFIX.BIN finds no active 0x80 partition and skips "Press any key to boot from CD...".
+    //  3. XP Stage 1 Setup automatically marks this partition active (0x80) after writing NTLDR,
+    //     so Boot 2+ boots straight from disk and BOOTFIX.BIN protects the installed OS.
+    mbr[446] = 0x00;
     mbr[447] = 32;
     mbr[448] = 33;
     mbr[449] = 0;

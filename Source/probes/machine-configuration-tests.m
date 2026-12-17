@@ -526,7 +526,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     memcpy(&xpStartLBA,mb+454,4);
     memcpy(&xpSectors,mb+458,4);
     NSCAssert(mb[510]==0x55&&mb[511]==0xAA&&OSSwapLittleToHostInt32(xpSig)!=0,@"XP MBR signature present");
-    NSCAssert(mb[446]==0x80&&mb[450]==0x07&&mb[447]==32&&mb[448]==33&&mb[449]==0,@"Active 0x07 NTFS partition at LBA 2048");
+    NSCAssert(mb[446]==0x00&&mb[450]==0x07&&mb[447]==32&&mb[448]==33&&mb[449]==0,@"Inactive 0x07 NTFS partition at LBA 2048 so BOOTFIX.BIN skips CD prompt");
     NSCAssert(OSSwapLittleToHostInt32(xpStartLBA)==2048u&&OSSwapLittleToHostInt32(xpSectors)==32u*2097152u-2048u,@"XP MBR exact LBA 2048 start and sector count");
     NSCAssert(((uint64_t)OSSwapLittleToHostInt32(xpStartLBA)*512ULL)%4096ULL==0&&((uint64_t)OSSwapLittleToHostInt32(xpStartLBA)*512ULL)%65536ULL==0,@"4K and 64K aligned");
     NSURL *qemuImg=[NSURL fileURLWithPath:@"/Applications/Virtual Intel Mac.app/Contents/Resources/Runtime/bin/qemu-img"];
@@ -551,7 +551,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
         NSData *lba0=[rfh readDataOfLength:512];[rfh closeFile];
         const uint8_t *rb=lba0.bytes;
         uint32_t rStart=0,rLen=0;memcpy(&rStart,rb+454,4);memcpy(&rLen,rb+458,4);
-        NSCAssert(lba0.length==512&&rb[446]==0x80&&rb[450]==0x07&&rb[510]==0x55&&rb[511]==0xAA&&OSSwapLittleToHostInt32(rStart)==2048u&&OSSwapLittleToHostInt32(rLen)==32u*2097152u-2048u,@"qcow2 virtual LBA 0 holds aligned MBR");
+        NSCAssert(lba0.length==512&&rb[446]==0x00&&rb[450]==0x07&&rb[510]==0x55&&rb[511]==0xAA&&OSSwapLittleToHostInt32(rStart)==2048u&&OSSwapLittleToHostInt32(rLen)==32u*2097152u-2048u,@"qcow2 virtual LBA 0 holds aligned inactive MBR");
         NSURL *missingISO=[root URLByAppendingPathComponent:@"missing-xp.iso"];
         NSError *uefiErr=nil,*biosErr=nil;
         NSCAssert(![VIMMachine createWindowsGuest:@"winxp" name:@"XP-UEFI-Reject" diskGiB:32 cores:4 memoryMiB:2048 diskBus:@"ide" installerISO:missingISO firmwareMode:@"uefi64" imageIndex:1 library:root qemuImage:qemuImg error:&uefiErr]&&[uefiErr.localizedDescription containsString:@"firmware"],@"XP direct deploy rejects UEFI: %@",uefiErr);
