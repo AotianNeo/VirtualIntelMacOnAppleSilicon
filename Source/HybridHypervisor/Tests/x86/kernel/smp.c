@@ -795,6 +795,118 @@ static void test_shootdown(u32 me) {
     }
 }
 
+// ---- Accessed cleared by the guest: after its flush, the next access must set the bit again, whatever instruction cleared it ----
+#define A 0x20ULL
+#define D 0x40ULL
+#define AD_VA 0xFFFF900300000000ULL
+static void clear_accessed(u64 *slot, int form) {
+    u64 old = *slot;
+    switch (form) {
+        case 0: *(volatile u64 *)slot = old & ~A; break;
+        case 1: __atomic_exchange_n(slot, old & ~A, __ATOMIC_SEQ_CST); break;
+        case 2: __atomic_compare_exchange_n(slot, &old, old & ~A, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); break;
+        case 3: __asm__ volatile("lock andq %1, %0" : "+m"(*slot) : "er"(~A) : "cc"); break;
+        case 4: __asm__ volatile("lock btrq $5, %0" : "+m"(*slot) : : "cc"); break;
+        case 5: __asm__ volatile("lock xorq %1, %0" : "+m"(*slot) : "er"(A) : "cc"); break;
+        case 6: __asm__ volatile("lock andl %1, %0" : "+m"(*(u32 *)slot) : "er"((u32)~A) : "cc"); break;
+        case 7: __asm__ volatile("andb %1, %0" : "+m"(*(u8 *)slot) : "iq"((u8)~A) : "cc"); break;
+    }
+}
+
+// A live page moved as Windows moves a kernel stack: clear A, flush everywhere, copy, and swap the PTE only if A is still clear.
+// The other vCPUs write the page and read back what they wrote.
+static u64 move_frames[2];
+static volatile u64 moves, moves_refused;
+static void test_accessed(u32 me) {
+    u64 va = AD_VA + me * 0x200000ULL;
+    u64 *slot = pte_slot(boot_root, va);
+    barrier();
+    *slot = frame_alloc() | P | W | NX;
+    for (int write = 0; write < 2; write++)
+        for (int form = 0; form < 8; form++)
+            for (int round = 0; round < 50; round++) {
+                *(volatile u64 *)va = round;
+                CHECK((*slot & (A | D)) == (A | D), "A and D after a write", *slot);
+                clear_accessed(slot, form);
+                invlpg(va);
+                if (*slot & A) {
+                    CHECK(false, "Accessed did not clear, form", form);
+                    break;
+                }
+                if (write)
+                    *(volatile u64 *)(va + 8) = round;
+                else
+                    CHECK(*(volatile u64 *)(va + 8) == 0, "a page read after its Accessed bit was cleared", form);
+                if (!(*slot & A)) {
+                    CHECK(false, "Accessed not set by an access after the guest cleared it, form", form);
+                    break;
+                }
+            }
+    barrier();
+    if (me == 0)
+        puts_("PASS accessed bit\n");
+    if (ncpus < 2)
+        return;
+    va = AD_VA + MAX_CPUS * 0x200000ULL;
+    if (me == 0) {
+        move_frames[0] = frame_alloc();
+        move_frames[1] = frame_alloc();
+        *pte_slot(boot_root, va) = move_frames[0] | P | W | NX | A | D;
+        lit.stop = 0;
+        ping_replies = false;
+        shoot_va = va;
+    }
+    barrier();
+    sti();
+    if (me == 0) {
+        slot = pte_slot(boot_root, va);
+        for (u32 r = 0; r < 20000; r++) {
+            u64 seen = *slot, quiet = seen & ~A, to = move_frames[(seen & ADDR) == move_frames[0]];
+            if (!__atomic_compare_exchange_n(slot, &seen, quiet, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                continue;
+            invlpg(va);
+            u32 want = acks + ncpus - 1;
+            send_ipi_others(V_IPI);
+            while (acks != want)
+                pause();
+            for (u32 i = 0; i < 512; i++)
+                phys(to)[i] = ((volatile u64 *)phys(quiet & ADDR))[i];
+            u64 expect = quiet;
+            if (__atomic_compare_exchange_n(slot, &expect, (quiet & ~ADDR) | to | A, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                moves++;
+            else
+                moves_refused++;
+            invlpg(va);
+            want = acks + ncpus - 1;
+            send_ipi_others(V_IPI);
+            while (acks != want)
+                pause();
+        }
+        lit.stop = 9;
+        say("  pages moved under the other vCPUs: ", moves, "");
+        say("    refused, the page was in use: ", moves_refused, "");
+    } else {
+        volatile u64 *mine = (volatile u64 *)(va + me * 256);
+        u64 n = 0, lost = 0;
+        while (lit.stop != 9) {
+            for (u32 i = 0; i < 32; i++)
+                mine[i] = n + i;
+            for (u32 i = 0; i < 32; i++)
+                lost += mine[i] != n + i;
+            n += 32;
+            if (!(n & 0x3e0))
+                spin(2000 + (n & 0x7000)); // long enough now and then for a move to go through
+        }
+        CHECK(lost == 0, "writes lost when their page was moved", lost);
+    }
+    cli();
+    barrier();
+    if (me == 0) {
+        shoot_va = 0;
+        puts_("PASS moving a page in use\n");
+    }
+}
+
 // ---- Code changed under a running vCPU ----
 typedef u32 (*CodeFn)(void);
 static volatile u64 smc_gen;
@@ -1243,6 +1355,7 @@ void kmain(u64 ram, u64 me) {
         test_clock((u32)me);
         test_ipi((u32)me);
         test_shootdown((u32)me);
+        test_accessed((u32)me);
         test_smc((u32)me);
         test_smc_visible((u32)me);
         test_mixed_page(me);

@@ -3228,8 +3228,14 @@ static inline bool shadow_desc_nobody_home(const ShadowDesc *d) {
     return d->view != c->view && is_user_va && !view_pinned(d->view);
 }
 
+// The guest clearing Accessed is a change like any other: after its TLB flush the next access must set the bit again, and a shadow
+// entry left in place never would. Windows moves a live kernel stack page this way (MiSwapStackPageNoDpc): clear A, flush, copy the
+// page, then swap the PTE only if A is still clear. With the bit lost, the thread runs on in the old page and its writes are gone.
+static inline bool pte_a_cleared(u64 old, u64 next) { return (old & X_A) && !(next & X_A); }
 static inline bool pte_arch_same(u64 old, u64 next, u32 level) {
     if (!(old & X_P))
+        return false;
+    if ((level == 0 || (old & X_PS)) && pte_a_cleared(old, next))
         return false;
     if (level == 0)
         return (old & X_ARCH_LEAF) == (next & X_ARCH_LEAF);
@@ -3259,8 +3265,7 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
                 continue;
         }
         if (!v_nonpae32 && !(v_pae32 && d->level == 3) && has_old_next &&
-            pte_arch_same(old_val, next_val, d->level) &&
-            !(d->level == 0 && (old_val & X_A) && !(next_val & X_A) && (t[i] & PTE_X_MARK)))
+            pte_arch_same(old_val, next_val, d->level))
             continue;
         // A user table of an address space no vCPU is in: it is being torn down or its frame reused, and every store would trap. It refills if that address space ever runs.
         bool nobody_home = shadow_desc_nobody_home(d);
@@ -4098,7 +4103,13 @@ static inline void mmu_observe_store(u32 kind, u64 before, u64 after) {
     c->stat_mmu_store_unchanged[kind] += before == after;
 }
 
+// Accessed is ignored in the tables above the leaf, but the leaf must still have it: a mapping installed after the guest cleared it
+// would never set it again.
 static inline bool walk_still_valid(const Walk *w) {
+    u64 leaf_a = w->walk_mode == 2 ? (u64)__atomic_load_n((const u32 *)w->chain[w->leaf_level], __ATOMIC_ACQUIRE)
+                                   : __atomic_load_n(w->chain[w->leaf_level], __ATOMIC_ACQUIRE);
+    if (!(leaf_a & X_A))
+        return false;
     if (w->walk_mode == 2) {
         for (int l = 1; l >= w->leaf_level; l--) {
             u32 cur = __atomic_load_n((const u32 *)w->chain[l], __ATOMIC_ACQUIRE);
@@ -4975,14 +4986,6 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                 any_arch_diff = true;
     } else {
         any_arch_diff = !pte_arch_same(old_val, next_val, lvl);
-        if (!any_arch_diff && lvl == 0u && (old_val & X_A) && !(next_val & X_A)) {
-            for (u32 k = 0; k < nm; k++) {
-                if (m_flags[k] & 4u) {
-                    any_arch_diff = true;
-                    break;
-                }
-            }
-        }
     }
 
     if (run_zap && any_arch_diff) {
@@ -5376,7 +5379,7 @@ static void handle_data_abort(bool lower) {
         return;
     }
     // Lock-free fast path for aligned 64-bit guest page-table updates that do not invalidate any shadow mapping:
-    // (A) Arch-bit-preserving updates on present PTEs (e.g. Windows clearing X_A or updating software bits)
+    // (A) Arch-bit-preserving updates on present PTEs that do not clear Accessed (e.g. software bits)
     // (B) Populating a brand-new present RAM PTE into a previously non-present slot, verified via mon_lock_word + per-frame mirror seqlock.
     if (smp && !is_nonpae32() && write && is_ram(w.gpa) && !(w.gpa & 7ULL) && !c->profile_mmu_observations && !c->pte_same64 && !in_rep_stub(c->elr)) {
         u32 fr_fast = (u32)(w.gpa >> 12);
@@ -5392,7 +5395,7 @@ static void handle_data_abort(bool lower) {
                 u32 ms1 = c->global_mon_lock ? 0u : __atomic_load_n(&mirror_locks[mb].word, __ATOMIC_ACQUIRE);
                 u64 peek = __atomic_load_n(slot8, __ATOMIC_ACQUIRE);
                 bool arch_same = (peek & X_P) && (((peek ^ val) & X_ARCH_ALL) == 0) &&
-                                 !((peek & X_A) && !(val & X_A));
+                                 !pte_a_cleared(peek, val);
                 bool pop_new = !(peek & X_P) && (val & X_P) &&
                                ((val & X_ADDR) >= 0x1000ULL) && ((val & X_ADDR) < c->ram_size) &&
                                !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE) &&
@@ -5421,7 +5424,7 @@ static void handle_data_abort(bool lower) {
                 u32 s1 = __atomic_load_n(&mon_lock_word, __ATOMIC_ACQUIRE);
                 u32 ms1 = c->global_mon_lock ? 0u : __atomic_load_n(&mirror_locks[mb].word, __ATOMIC_ACQUIRE);
                 bool arch_same = (rs_v & X_P) && (((rs_v ^ rt_v) & X_ARCH_ALL) == 0) &&
-                                 !((rs_v & X_A) && !(rt_v & X_A));
+                                 !pte_a_cleared(rs_v, rt_v);
                 bool pop_new = !(rs_v & X_P) && (rt_v & X_P) &&
                                ((rt_v & X_ADDR) >= 0x1000ULL) && ((rt_v & X_ADDR) < c->ram_size) &&
                                !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE) &&
@@ -5451,7 +5454,7 @@ static void handle_data_abort(bool lower) {
                 u64 rs_v = rs == 31 ? 0 : c->x[rs];
                 u64 *slot8 = (u64 *)RAM(w.gpa);
                 u64 peek = __atomic_load_n(slot8, __ATOMIC_ACQUIRE);
-                if ((peek & X_P) && (((peek ^ rs_v) & X_ARCH_ALL) == 0)) {
+                if ((peek & X_P) && (((peek ^ rs_v) & X_ARCH_ALL) == 0) && !pte_a_cleared(peek, rs_v)) {
                     u64 expected = peek;
                     if (__atomic_compare_exchange_n(slot8, &expected, rs_v, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
                         if (rt != 31)
@@ -5464,7 +5467,7 @@ static void handle_data_abort(bool lower) {
             } else if ((word & 0xFF20CC00u) == 0xF8200000u) { // 64-bit LSE LDADD/LDCLR/LDEOR/LDSET
                 u32 rs = (word >> 16) & 31, rt = word & 31, op = (word >> 12) & 3;
                 u64 v = rs == 31 ? 0 : c->x[rs];
-                if (op != 0 && !(v & X_ARCH_ALL)) {
+                if (op != 0 && !(v & X_ARCH_ALL) && (op == 3 || !(v & X_A))) { // LDCLR and LDEOR can clear Accessed
                     u64 *slot8 = (u64 *)RAM(w.gpa);
                     u64 old = op == 1 ? __atomic_fetch_and(slot8, ~v, __ATOMIC_SEQ_CST) :
                               op == 2 ? __atomic_fetch_xor(slot8, v, __ATOMIC_SEQ_CST) :
