@@ -22,6 +22,7 @@
 #include <signal.h>
 
 static NSMutableSet<NSNumber *> *busyLocations;
+static NSMutableDictionary<NSNumber *,id> *busyWorkers;
 static NSObject *ownershipLock;
 
 static id Property(io_registry_entry_t entry,CFStringRef key) {
@@ -31,10 +32,16 @@ static id Property(io_registry_entry_t entry,CFStringRef key) {
 static BOOL NumberInRange(id value,uint64_t maximum) {
     return [value isKindOfClass:NSNumber.class]&&[value longLongValue]>0&&[value unsignedLongLongValue]<=maximum;
 }
+static NSString *TrimmedString(id value) {
+    if(![value isKindOfClass:NSString.class])return @"";
+    return [(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
 static NSDictionary *ResolveDevice(NSDictionary *identity,NSError **error) {
     if(!NumberInRange(identity[@"LocationID"],UINT32_MAX)||!NumberInRange(identity[@"VendorID"],UINT16_MAX)||!NumberInRange(identity[@"ProductID"],UINT16_MAX)) {
         *error=VIMUSBError(@"The USB device identity is invalid.");return nil;
     }
+    NSString *expectedSerial=TrimmedString(identity[@"SerialNumber"]);
+    NSNumber *expectedEntry=[identity[@"RegistryEntryID"] isKindOfClass:NSNumber.class]?identity[@"RegistryEntryID"]:nil;
     io_iterator_t iterator=0;NSDictionary *resolved=nil;
     if(IOServiceGetMatchingServices(MACH_PORT_NULL,IOServiceMatching("IOUSBHostDevice"),&iterator)!=KERN_SUCCESS) {
         *error=VIMUSBError(@"USB devices are unavailable.");return nil;
@@ -43,6 +50,14 @@ static NSDictionary *ResolveDevice(NSDictionary *identity,NSError **error) {
         if([Property(device,CFSTR("locationID")) unsignedIntValue]!=[identity[@"LocationID"] unsignedIntValue]||
            ![Property(device,CFSTR("idVendor")) isEqual:identity[@"VendorID"]]||
            ![Property(device,CFSTR("idProduct")) isEqual:identity[@"ProductID"]])continue;
+        if(expectedSerial.length) {
+            NSString *actualSerial=TrimmedString(Property(device,CFSTR("USB Serial Number"))?:Property(device,CFSTR("kUSBSerialNumberString")));
+            if(![actualSerial isEqual:expectedSerial])continue;
+        } else if(expectedEntry&&expectedEntry.unsignedLongLongValue>0) {
+            uint64_t entryID=0;
+            if(IORegistryEntryGetRegistryEntryID(device,&entryID)!=KERN_SUCCESS||
+               entryID!=expectedEntry.unsignedLongLongValue)continue;
+        }
         if(VIMUSBIsInternal(device)||[Property(device,CFSTR("bDeviceClass")) integerValue]==9) {
             *error=VIMUSBError(@"Built-in USB devices and hubs cannot be assigned to a virtual machine.");continue;
         }
@@ -62,11 +77,31 @@ static NSDictionary *ResolveDevice(NSDictionary *identity,NSError **error) {
         struct statfs *mounts=NULL;int count=getmntinfo_r_np(&mounts,MNT_NOWAIT);BOOL mounted=count<=0;
         for(int i=0;i<count;i++)if([disks containsObject:@(mounts[i].f_mntfromname)])mounted=YES;
         free(mounts);
-        if(mounted){*error=VIMUSBError(@"Eject this device’s disks on this Mac before connecting it to the virtual machine.");continue;}
+        if(mounted){*error=VIMUSBErrorWithCode(VIMUSBErrorCodeMountedStorage,@"Eject this device’s disks on this Mac before connecting it to the virtual machine.");continue;}
         NSNumber *address=Property(device,CFSTR("USB Address"));
         if(!NumberInRange(address,127)){*error=VIMUSBError(@"The USB device was disconnected.");continue;}
-        resolved=@{@"LocationID":identity[@"LocationID"],@"VendorID":identity[@"VendorID"],@"ProductID":identity[@"ProductID"],
-            @"Bus":@([identity[@"LocationID"] unsignedIntValue]>>24),@"Address":address};
+        NSNumber *sessionID=Property(device,CFSTR("sessionID"));
+        if(!NumberInRange(sessionID,UINT64_MAX)||sessionID.unsignedLongLongValue==0) {
+            *error=VIMUSBError(@"The USB device identity could not be verified. Reconnect it and try again.");continue;
+        }
+        NSMutableDictionary *matched=[@{
+            @"LocationID":identity[@"LocationID"],
+            @"VendorID":identity[@"VendorID"],
+            @"ProductID":identity[@"ProductID"],
+            @"Bus":@([identity[@"LocationID"] unsignedIntValue]>>24),
+            @"Address":address,
+            @"SessionID":sessionID,
+        } mutableCopy];
+        if(expectedSerial.length) {
+            matched[@"SerialNumber"]=expectedSerial;
+        } else {
+            uint64_t matchedEntryID=0;
+            if(expectedEntry&&expectedEntry.unsignedLongLongValue>0)matched[@"RegistryEntryID"]=expectedEntry;
+            else if(IORegistryEntryGetRegistryEntryID(device,&matchedEntryID)==KERN_SUCCESS&&matchedEntryID>0)matched[@"RegistryEntryID"]=@(matchedEntryID);
+        }
+        resolved=matched;
+        IOObjectRelease(device);
+        break;
     }
     IOObjectRelease(iterator);
     if(!resolved&&!*error)*error=VIMUSBError(@"The USB device was disconnected or changed. Reconnect it and try again.");
@@ -89,6 +124,7 @@ static NSDictionary *ResolveDevice(NSDictionary *identity,NSError **error) {
 @property NSUInteger warningCount;
 @property BOOL traceStorageMetadata;
 @property dispatch_semaphore_t ready;
+@property dispatch_group_t finishedGroup;
 @property unsigned backendInfoCount;
 - (void)run;
 - (void)cancel;
@@ -140,12 +176,12 @@ static int USBWrite(void *context,uint8_t *bytes,int count) {
     return result>0?(int)result:-1;
 }
 @implementation VIMUSBWorker
-- (instancetype)init {if((self=[super init])){_socket=-1;_ready=dispatch_semaphore_create(0);}return self;}
+- (instancetype)init {if((self=[super init])){_socket=-1;_ready=dispatch_semaphore_create(0);_finishedGroup=dispatch_group_create();}return self;}
 - (void)cancel {@synchronized(self){self.cancelled=YES;}}
 - (BOOL)isCancelled {@synchronized(self){return self.cancelled;}}
 - (void)run {
     @autoreleasepool {
-    libusb_context *usb=NULL;libusb_device_handle *handle=NULL;struct usbredirhost *host=NULL;NSError *failure=nil;NSDictionary *device=nil;
+    libusb_context *usb=NULL;libusb_device_handle *handle=NULL;struct usbredirhost *host=NULL;NSError *failure=nil;NSDictionary *device=nil;NSNumber *expectedSession=nil;
     int listener=self.listener.fileDescriptor;
     struct sockaddr_un local;socklen_t length=sizeof(local);int type=0;socklen_t optionLength=sizeof(type);
     if(getsockname(listener,(struct sockaddr *)&local,&length)||local.sun_family!=AF_UNIX||
@@ -176,11 +212,14 @@ static int USBWrite(void *context,uint8_t *bytes,int count) {
     currentUSBWorker=(__bridge void *)self;
     libusb_set_log_cb(usb,USBBackendLog,LIBUSB_LOG_CB_CONTEXT);
     libusb_set_option(usb,LIBUSB_OPTION_LOG_LEVEL,LIBUSB_LOG_LEVEL_WARNING);
+    expectedSession=[device[@"SessionID"] isKindOfClass:NSNumber.class]?device[@"SessionID"]:nil;
+    if(!expectedSession||expectedSession.unsignedLongLongValue==0){failure=VIMUSBError(@"The USB device identity could not be verified.");goto finished;}
     libusb_device **list=NULL;ssize_t count=libusb_get_device_list(usb,&list);
     if(count>=0) {
         for(ssize_t index=0;index<count;index++) {
             struct libusb_device_descriptor desc;
             if(libusb_get_bus_number(list[index])==[device[@"Bus"] intValue]&&libusb_get_device_address(list[index])==[device[@"Address"] intValue]&&
+               libusb_get_session_data(list[index])==(unsigned long)expectedSession.unsignedLongLongValue&&
                !libusb_get_device_descriptor(list[index],&desc)&&desc.idVendor==[device[@"VendorID"] intValue]&&desc.idProduct==[device[@"ProductID"] intValue]) {
                 int result=libusb_open(list[index],&handle);
                 if(result)failure=VIMUSBError([NSString stringWithFormat:@"The USB device could not be opened (%s).",libusb_error_name(result)]);
@@ -208,6 +247,7 @@ static int USBWrite(void *context,uint8_t *bytes,int count) {
         if(result<0&&result!=LIBUSB_ERROR_INTERRUPTED)break;
     }
 finished:
+    [self cancel];
     if(failure)NSLog(@"USB connection ended before capture: %@",failure.localizedDescription);
     @synchronized(self){if(!self.captured)self.failure=failure?:VIMUSBError(@"The USB connection was cancelled.");}
     dispatch_semaphore_signal(self.ready);
@@ -216,7 +256,14 @@ finished:
     currentUSBWorker=NULL;
     if(_socket>=0){close(_socket);_socket=-1;}
     [self.listener closeFile];self.listener=nil;
-    @synchronized(ownershipLock){[busyLocations removeObject:self.identity[@"LocationID"]];}
+    @synchronized(ownershipLock){
+        NSNumber *locationID=self.identity[@"LocationID"];
+        if(locationID&&busyWorkers[locationID]==self){
+            [busyLocations removeObject:locationID];
+            [busyWorkers removeObjectForKey:locationID];
+        }
+    }
+    dispatch_group_leave(self.finishedGroup);
     }
 }
 @end
@@ -224,12 +271,13 @@ finished:
 @interface VIMUSBService : NSObject <VIMHelperService,VIMUSBHelperProtocol>
 @property pid_t clientPID;
 @property uid_t clientUID;
+@property BOOL invalidated;
 @property NSMutableDictionary<NSString *,VIMUSBWorker *> *workers;
 @end
 @implementation VIMUSBService
 - (instancetype)init {if((self=[super init]))_workers=[NSMutableDictionary new];return self;}
 - (void)connectionInvalidated {
-    @synchronized(self){for(VIMUSBWorker *worker in self.workers.allValues)[worker cancel];[self.workers removeAllObjects];}
+    @synchronized(self){self.invalidated=YES;for(VIMUSBWorker *worker in self.workers.allValues)[worker cancel];[self.workers removeAllObjects];}
 }
 - (void)handleMessage:(xpc_object_t)message {
     xpc_connection_t peer=xpc_dictionary_get_remote_connection(message);
@@ -295,26 +343,95 @@ finished:
     }});
 }
 - (void)beginDevice:(NSDictionary *)identity listener:(NSFileHandle *)listener processID:(NSNumber *)processID reply:(void (^)(NSString *,NSError *))reply {
-    if(![identity isKindOfClass:NSDictionary.class]||![listener isKindOfClass:NSFileHandle.class]||!NumberInRange(processID,INT_MAX)) {reply(nil,VIMUSBError(@"The USB request is invalid."));return;}
+    if(![identity isKindOfClass:NSDictionary.class]||![listener isKindOfClass:NSFileHandle.class]||!NumberInRange(processID,INT_MAX)||
+       !NumberInRange(identity[@"LocationID"],UINT32_MAX)||!NumberInRange(identity[@"VendorID"],UINT16_MAX)||!NumberInRange(identity[@"ProductID"],UINT16_MAX)) {
+        reply(nil,VIMUSBError(@"The USB request is invalid."));return;
+    }
     NSError *accessError=[self consoleUserError];
     if(accessError){reply(nil,accessError);return;}
-    NSError *failure=nil;NSDictionary *current=ResolveDevice(identity,&failure);if(!current){reply(nil,failure);return;}
     // NSXPC owns the received message's descriptor lifetime. Pin a distinct
     // descriptor before returning the reply and handing work to another queue.
     int listenerFD=dup(listener.fileDescriptor);
     if(listenerFD<0){reply(nil,VIMUSBError(@"The USB socket could not be retained."));return;}
     fcntl(listenerFD,F_SETFD,FD_CLOEXEC);
     NSFileHandle *ownedListener=[[NSFileHandle alloc] initWithFileDescriptor:listenerFD closeOnDealloc:YES];
+    NSNumber *locationID=identity[@"LocationID"];
+    BOOL traceStorage=[identity[@"TraceStorageMetadata"] isEqual:@YES];
+    pid_t childPID=processID.intValue;
+    NSString *(^claimAndStart)(NSDictionary *,VIMUSBWorker **)=^NSString *(NSDictionary *resolved,VIMUSBWorker **retiringWorker){
+        if(retiringWorker)*retiringWorker=nil;
+        VIMUSBWorker *worker=nil;
+        NSString *identifier=nil;
+        @synchronized(ownershipLock){
+            if([busyLocations containsObject:locationID]){
+                VIMUSBWorker *existing=busyWorkers[locationID];
+                if(existing&&existing.isCancelled&&retiringWorker)*retiringWorker=existing;
+                return nil;
+            }
+            if(busyLocations.count>=8)return nil;
+            worker=[VIMUSBWorker new];worker.identity=resolved;worker.listener=ownedListener;
+            worker.traceStorageMetadata=traceStorage;
+            worker.clientPID=self.clientPID;worker.clientUID=self.clientUID;worker.childPID=childPID;
+            @synchronized(self){
+                if(self.invalidated)return nil;
+                identifier=NSUUID.UUID.UUIDString;
+                self.workers[identifier]=worker;
+            }
+            [busyLocations addObject:locationID];
+            busyWorkers[locationID]=worker;
+            dispatch_group_enter(worker.finishedGroup);
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{[worker run];});
+        return identifier;
+    };
+    VIMUSBWorker *retiring=nil;
     @synchronized(ownershipLock){
-        if(busyLocations.count>=8||[busyLocations containsObject:identity[@"LocationID"]]){reply(nil,VIMUSBError(@"This device is already connected to a virtual machine, or all USB connections are in use."));return;}
-        [busyLocations addObject:identity[@"LocationID"]];
+        if([busyLocations containsObject:locationID]){
+            VIMUSBWorker *existing=busyWorkers[locationID];
+            if(existing&&existing.isCancelled)retiring=existing;
+            else {
+                [ownedListener closeFile];
+                reply(nil,VIMUSBError(@"This device is already connected to a virtual machine, or all USB connections are in use."));
+                return;
+            }
+        }
     }
-    VIMUSBWorker *worker=[VIMUSBWorker new];worker.identity=current;worker.listener=ownedListener;
-    worker.traceStorageMetadata=[identity[@"TraceStorageMetadata"] isEqual:@YES];
-    worker.clientPID=self.clientPID;worker.clientUID=self.clientUID;worker.childPID=processID.intValue;
-    NSString *identifier=NSUUID.UUID.UUIDString;@synchronized(self){self.workers[identifier]=worker;}
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{[worker run];});
-    reply(identifier,nil);
+    if(!retiring){
+        NSError *failure=nil;NSDictionary *current=ResolveDevice(identity,&failure);
+        if(!current){[ownedListener closeFile];reply(nil,failure);return;}
+        NSString *identifier=claimAndStart(current,&retiring);
+        if(identifier){reply(identifier,nil);return;}
+        if(!retiring){
+            [ownedListener closeFile];
+            reply(nil,VIMUSBError(@"This device is already connected to a virtual machine, or all USB connections are in use."));
+            return;
+        }
+    }
+    // During VM reboot or rapid reconnect, wait for the previous session's
+    // cancelled worker to finish unwinding usbredirhost_close()/libusb_exit()
+    // before resolving storage state and claiming the device. That ensures any
+    // host driver reattachment/remount is reported cleanly before accept().
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool {
+        BOOL exited=dispatch_group_wait(retiring.finishedGroup,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC))==0;
+        if(!exited){
+            [ownedListener closeFile];
+            reply(nil,VIMUSBError(@"This device is already connected to a virtual machine, or all USB connections are in use."));
+            return;
+        }
+        BOOL clientGone=NO;@synchronized(self){clientGone=self.invalidated;}
+        if(clientGone){[ownedListener closeFile];reply(nil,VIMUSBError(@"The USB connection was cancelled."));return;}
+        NSError *recheckAccess=[self consoleUserError];
+        if(recheckAccess){[ownedListener closeFile];reply(nil,recheckAccess);return;}
+        NSError *recheckError=nil;NSDictionary *fresh=ResolveDevice(identity,&recheckError);
+        if(!fresh){[ownedListener closeFile];reply(nil,recheckError);return;}
+        NSString *claimed=claimAndStart(fresh,NULL);
+        if(!claimed){
+            [ownedListener closeFile];
+            reply(nil,VIMUSBError(@"This device is already connected to a virtual machine, or all USB connections are in use."));
+            return;
+        }
+        reply(claimed,nil);
+    }});
 }
 - (void)waitForCapture:(NSString *)sessionID reply:(void (^)(NSError *))reply {
     VIMUSBWorker *worker;@synchronized(self){worker=self.workers[sessionID];}
@@ -335,7 +452,7 @@ int main(int argc,const char *argv[]) {@autoreleasepool {
         if(!strcmp(argv[1],"--interface-policy-probe"))return VIMUSBRunPolicyProbe(argc,argv);
         return 64;
     }
-    signal(SIGPIPE,SIG_IGN);ownershipLock=[NSObject new];busyLocations=[NSMutableSet new];
+    signal(SIGPIPE,SIG_IGN);ownershipLock=[NSObject new];busyLocations=[NSMutableSet new];busyWorkers=[NSMutableDictionary new];
     __attribute__((objc_precise_lifetime)) xpc_connection_t listener=VIMHelperCreateListener(VIM_USB_SERVICE,VIM_USB_CLIENT_REQUIREMENT,^{return [VIMUSBService new];});
     [[NSRunLoop currentRunLoop] run];(void)listener;
 }return 0;}

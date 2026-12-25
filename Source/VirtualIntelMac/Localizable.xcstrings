@@ -38416,6 +38416,108 @@
           }
         }
       }
+    },
+    "session.the-control-connection-did-not-confirm-guest-startup" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The control connection did not confirm guest startup."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "控制连接未能确认客户机已启动。"
+          }
+        }
+      }
+    },
+    "session.the-control-connection-was-interrupted-while-verifying-boot-usb-devices" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The control connection was interrupted while verifying boot USB devices."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "验证启动USB设备时控制连接中断。"
+          }
+        }
+      }
+    },
+    "session.the-virtual-machine-entered-an-unexpected-state-during-startup" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The virtual machine entered an unexpected state (%@) during startup."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟机在启动过程中进入了意外状态（%@）。"
+          }
+        }
+      }
+    },
+    "session.usb-storage-access-could-not-be-verified" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB storage access could not be verified before unmounting."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "卸载前无法验证USB存储设备的访问权限。"
+          }
+        }
+      }
+    },
+    "usbclient.the-usb-device-identity-is-invalid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The USB device identity is invalid."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB设备标识无效。"
+          }
+        }
+      }
+    },
+    "usbclient.the-usb-request-is-invalid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The USB request is invalid."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB请求无效。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

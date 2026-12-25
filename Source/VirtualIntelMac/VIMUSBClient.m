@@ -17,6 +17,7 @@
 @interface VIMUSBClient ()
 @property VIMPrivilegedConnection *connection;
 @property NSMutableDictionary<NSString *,NSDictionary *> *sessions;
+@property NSMutableDictionary<NSString *,NSDictionary *> *preparedBootDevices;
 @property NSMutableDictionary<NSString *,NSString *> *retiringCharacters;
 @property NSMutableSet<NSString *> *pendingIdentifiers;
 @property NSMutableDictionary<NSString *,NSString *> *unresolvedCleanups;
@@ -64,6 +65,28 @@ static NSError *USBCleanupPendingError(void) {
     return VIMUSBError([bundle localizedStringForKey:@"usbclient.previous-cleanup-pending" value:fallback table:nil]);
 }
 
+static NSString *USBQEMUOptionValue(NSString *value) {
+    return [value stringByReplacingOccurrencesOfString:@"," withString:@",,"];
+}
+
+static NSDictionary *USBHelperIdentityPayload(NSDictionary *device,BOOL requireExactRegistryIfNoSerial) {
+    NSMutableDictionary *payload=[NSMutableDictionary dictionaryWithDictionary:@{
+        @"LocationID":device[@"LocationID"],
+        @"VendorID":device[@"VendorID"],
+        @"ProductID":device[@"ProductID"],
+        @"TraceStorageMetadata":@([NSProcessInfo.processInfo.arguments containsObject:@"--trace-usb-storage"]),
+    }];
+    id rawSerial=device[@"SerialNumber"];
+    NSString *serial=[rawSerial isKindOfClass:NSString.class]?[(NSString *)rawSerial stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]:@"";
+    if(serial.length) {
+        payload[@"SerialNumber"]=serial;
+    } else if(requireExactRegistryIfNoSerial) {
+        NSNumber *entryID=[device[@"RegistryEntryID"] isKindOfClass:NSNumber.class]?device[@"RegistryEntryID"]:nil;
+        if(entryID&&entryID.unsignedLongLongValue>0)payload[@"RegistryEntryID"]=entryID;
+    }
+    return payload;
+}
+
 static NSArray<NSString *> *USBRootPorts(NSString *bus,BOOL xhciOnly,BOOL superSpeed) {
     if([bus isEqual:@"usb.0"])return @[@"1",@"2",@"3",@"4",@"5",@"6"];
     // QEMU registers MAX(p2,p3) shared USBPort paths, not p2+p3.
@@ -103,7 +126,24 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
 }
 
 @implementation VIMUSBClient
-- (instancetype)init {if((self=[super init])){_sessions=[NSMutableDictionary new];_retiringCharacters=[NSMutableDictionary new];_pendingIdentifiers=[NSMutableSet new];_unresolvedCleanups=[NSMutableDictionary new];_cleanupTimers=[NSMutableDictionary new];}return self;}
+- (instancetype)init {if((self=[super init])){_sessions=[NSMutableDictionary new];_preparedBootDevices=[NSMutableDictionary new];_retiringCharacters=[NSMutableDictionary new];_pendingIdentifiers=[NSMutableSet new];_unresolvedCleanups=[NSMutableDictionary new];_cleanupTimers=[NSMutableDictionary new];}return self;}
+- (void)routingForDevice:(NSDictionary *)device bus:(NSString **)outBus ports:(NSArray<NSString *> **)outPorts bulkOnly:(BOOL *)outBulkOnly {
+    // v1 storage compatibility keeps a device's existing BOT alternate
+    // instead of entering the unreliable UAS path.
+    unsigned int speed=[device[@"ConnectionSpeed"] unsignedIntValue];
+    BOOL compatibility=[device[@"StorageInterface"] boolValue]&&speed>=kIOUSBHostConnectionSpeedSuper;
+    // Preserve SuperSpeed where the guest has xHCI. On earlier guests,
+    // usb-redir adapts the physical BOT packet boundary. Windows Vista/7
+    // ship inbox EHCI+UHCI drivers (no inbox xHCI); useUSB2Only routes all
+    // speeds to usb.0, whose ICH9 UHCI companions handle Low/Full-Speed
+    // devices alongside EHCI. Windows 8+/10/11 expose only qemu-xhci (no
+    // usb.0 bus); useXHCIOnly routes all speeds (incl. USB 2.0) to xhci.0.
+    BOOL highSpeed=self.useUSB2Only||speed==kIOUSBHostConnectionSpeedHigh||(compatibility&&self.useUSB2Storage);
+    NSString *bus=self.useXHCIOnly?@"xhci.0":(highSpeed?@"usb.0":@"xhci.0");
+    if(outBus)*outBus=bus;
+    if(outPorts)*outPorts=USBRootPorts(bus,self.useXHCIOnly,speed>=kIOUSBHostConnectionSpeedSuper);
+    if(outBulkOnly)*outBulkOnly=compatibility;
+}
 - (void)openConnection {
     [self.connection invalidate];
     NSString *requirement=NSBundle.mainBundle.infoDictionary[@"SMPrivilegedExecutables"][VIM_USB_SERVICE];
@@ -164,31 +204,61 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
     }];
 }
 - (void)waitForAttachment:(NSString *)identifier control:(VIMQMPConnection *)control completion:(void (^)(NSError *))completion {
+    [self waitForAttachment:identifier control:control preserveTransportError:NO completion:completion];
+}
+- (void)waitForAttachment:(NSString *)identifier control:(VIMQMPConnection *)control
+   preserveTransportError:(BOOL)preserveTransportError completion:(void (^)(NSError *))completion {
     // usb-redir realizes detached. Its asynchronous protocol handshake can
     // reject the device after device_add has already returned success.
     NSDictionary *query=@{@"path":[@"/machine/peripheral/" stringByAppendingString:identifier],@"property":@"attached"};
     NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+3.0;
+    // When preserving QMP transport errors for boot prelaunch, never preempt an
+    // in-flight qom-get before QMP's own 5-second response deadline produces a
+    // code-3 transport timeout error.
+    NSTimeInterval inFlightDeadline=deadline+5.5;
     dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_main_queue());
     __block BOOL pending=NO;
     dispatch_source_set_timer(timer,DISPATCH_TIME_NOW,100*NSEC_PER_MSEC,0);
     dispatch_source_set_event_handler(timer,^{
-        // Bound even a stalled QMP request and never queue overlapping polls.
-        if(self.stopped||NSProcessInfo.processInfo.systemUptime>=deadline){
+        NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+        if(self.stopped) {
             dispatch_source_cancel(timer);
-            completion(self.stopped?USBMachineStopped():USBAttachmentError());
+            completion(USBMachineStopped());
             return;
         }
-        if(pending)return;
+        if(pending) {
+            if(preserveTransportError) {
+                if(now>=inFlightDeadline) {
+                    dispatch_source_cancel(timer);
+                    completion([NSError errorWithDomain:@"VirtualIntelMac.Control" code:3
+                        userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"qmpconnection.the-control-response-timed-out", @"The control response timed out.")}]);
+                }
+                return;
+            }
+            if(now>=deadline) {
+                dispatch_source_cancel(timer);
+                completion(USBAttachmentError());
+            }
+            return;
+        }
+        if(now>=deadline) {
+            dispatch_source_cancel(timer);
+            completion(USBAttachmentError());
+            return;
+        }
         pending=YES;
         [control execute:@"qom-get" arguments:query completion:^(id attached,NSError *error){
             pending=NO;
             if(dispatch_source_testcancel(timer))return;
+            BOOL isBool=(attached==(__bridge id)kCFBooleanTrue||attached==(__bridge id)kCFBooleanFalse);
             BOOL expired=NSProcessInfo.processInfo.systemUptime>=deadline;
             if(!self.stopped&&!expired&&!error&&attached==(__bridge id)kCFBooleanFalse)return;
             dispatch_source_cancel(timer);
             if(self.stopped)completion(USBMachineStopped());
-            else if(expired||error||attached!=(__bridge id)kCFBooleanTrue)completion(USBAttachmentError());
-            else completion(nil);
+            else if(preserveTransportError&&USBErrorIsQMPTransportUncertain(error))completion(error);
+            else if(!error&&attached==(__bridge id)kCFBooleanTrue)completion(nil);
+            else if(!error&&!isBool&&preserveTransportError)completion([NSError errorWithDomain:@"VirtualIntelMac.Control" code:3 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"qmpconnection.invalid-control-response", @"Invalid control response.")}]);
+            else completion(USBAttachmentError());
         }];
     });
     dispatch_resume(timer);
@@ -344,8 +414,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
             removeCharacterAndFinish(error);
         };
         id<VIMUSBHelperProtocol> proxy=[self.connection remoteObjectProxyWithErrorHandler:^(NSError *error){dispatch_async(dispatch_get_main_queue(),^{finish(error);});}];
-        [proxy beginDevice:@{@"LocationID":device[@"LocationID"],@"VendorID":device[@"VendorID"],@"ProductID":device[@"ProductID"],
-            @"TraceStorageMetadata":@([NSProcessInfo.processInfo.arguments containsObject:@"--trace-usb-storage"])}
+        [proxy beginDevice:USBHelperIdentityPayload(device,NO)
             listener:listener processID:@(pid) reply:^(NSString *sessionID,NSError *failure){dispatch_async(dispatch_get_main_queue(),^{
             rootSession=sessionID;
             if(failure||self.stopped){finish(failure?:USBMachineStopped());return;}
@@ -361,20 +430,8 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
                 chardevAdded=YES;
                 [proxy waitForCapture:sessionID reply:^(NSError *captureError){dispatch_async(dispatch_get_main_queue(),^{
                     if(captureError||self.stopped){finish(captureError?:USBMachineStopped());return;}
-                    // v1 storage compatibility keeps a device's existing BOT
-                    // alternate instead of entering the unreliable UAS path.
-                    unsigned int speed=[device[@"ConnectionSpeed"] unsignedIntValue];
-                    BOOL compatibility=[device[@"StorageInterface"] boolValue]&&speed>=kIOUSBHostConnectionSpeedSuper;
-                    // Preserve SuperSpeed where the guest has xHCI. On earlier
-                    // guests, usb-redir adapts the physical BOT packet boundary.
-                    // Windows Vista/7 ship inbox EHCI+UHCI drivers (no inbox xHCI);
-                    // useUSB2Only routes all speeds to usb.0, whose ICH9 UHCI
-                    // companions handle Low/Full-Speed devices alongside EHCI.
-                    // Windows 8+/10/11 expose only qemu-xhci (no usb.0 bus);
-                    // useXHCIOnly routes all speeds (incl. USB 2.0) to xhci.0.
-                    BOOL highSpeed=self.useUSB2Only||speed==kIOUSBHostConnectionSpeedHigh||(compatibility&&self.useUSB2Storage);
-                    NSString *bus=self.useXHCIOnly?@"xhci.0":(highSpeed?@"usb.0":@"xhci.0");
-                    NSArray *ports=USBRootPorts(bus,self.useXHCIOnly,speed>=kIOUSBHostConnectionSpeedSuper);
+                    NSString *bus=nil;NSArray<NSString *> *ports=nil;BOOL compatibility=NO;
+                    [self routingForDevice:device bus:&bus ports:&ports bulkOnly:&compatibility];
                     NSDictionary *arguments=@{@"driver":@"usb-redir",@"id":identifier,@"bus":bus,@"chardev":character,@"bulk-only":@(compatibility)};
                     [self tryUSBPorts:ports index:0 arguments:arguments control:control onAttempt:^{deviceUncertain=YES;} completion:^(NSError *addError){
                         if(addError){
@@ -389,6 +446,440 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
                 });}];
             }];
         });}];
+    }];
+}
+- (NSDictionary *)prepareBootDevice:(NSDictionary *)device directory:(NSString *)directory
+                      occupiedPorts:(NSDictionary<NSString *,NSSet<NSString *> *> *)occupiedPorts
+                              error:(NSError **)error {
+    if(self.stopped){if(error)*error=USBMachineStopped();return nil;}
+    NSString *identifier=device[@"Identifier"];
+    if(![identifier isKindOfClass:NSString.class]||!identifier.length) {
+        if(error)*error=VIMUSBError(VIMLocalized(@"usbclient.the-usb-device-identity-is-invalid", @"The USB device identity is invalid."));
+        return nil;
+    }
+    if(self.sessions[identifier]||self.preparedBootDevices[identifier]||[self.pendingIdentifiers containsObject:identifier]) {
+        if(error)*error=VIMUSBError(VIMLocalized(@"usbclient.this-usb-device-is-already-connected", @"This USB device is already connected."));
+        return nil;
+    }
+    NSString *bus=nil;NSArray<NSString *> *ports=nil;BOOL compatibility=NO;
+    [self routingForDevice:device bus:&bus ports:&ports bulkOnly:&compatibility];
+    NSSet<NSString *> *occupied=occupiedPorts[bus];
+    NSString *selectedPort=nil;
+    for(NSString *candidate in ports)if(![occupied containsObject:candidate]){selectedPort=candidate;break;}
+    if(!selectedPort) {
+        if(error)*error=VIMUSBError(VIMLocalized(@"discimage.this-virtual-mac-s-usb-ports-are-in-use-disconnect", @"This virtual machine’s USB ports are in use. Disconnect another image or USB device, then try again."));
+        return nil;
+    }
+    NSString *character=[NSString stringWithFormat:@"char-%@-%@",identifier,NSUUID.UUID.UUIDString];
+    NSString *path=[directory stringByAppendingPathComponent:[NSString stringWithFormat:@"usb-%@",NSUUID.UUID.UUIDString]];
+    struct sockaddr_un address={0};address.sun_family=AF_UNIX;
+    if([path lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>=sizeof(address.sun_path)) {
+        if(error)*error=VIMUSBError(VIMLocalized(@"usbclient.the-usb-connection-path-is-too-long", @"The USB connection path is too long."));
+        return nil;
+    }
+    strlcpy(address.sun_path,path.fileSystemRepresentation,sizeof(address.sun_path));
+    int fd=socket(AF_UNIX,SOCK_STREAM,0);
+    if(fd<0||bind(fd,(struct sockaddr *)&address,sizeof(address))||chmod(path.fileSystemRepresentation,0600)||listen(fd,1)) {
+        if(fd>=0)close(fd);unlink(path.fileSystemRepresentation);
+        if(error)*error=VIMUSBError(VIMLocalized(@"usbclient.the-local-usb-connection-could-not-be-created", @"The local USB connection could not be created."));
+        return nil;
+    }
+    fcntl(fd,F_SETFD,FD_CLOEXEC);
+    NSFileHandle *listener=[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+    NSArray<NSString *> *cliArgs=@[
+        @"-chardev",[NSString stringWithFormat:@"socket,id=%@,path=%@,server=off",character,USBQEMUOptionValue(path)],
+        @"-device",[NSString stringWithFormat:@"usb-redir,id=%@,chardev=%@,bus=%@,port=%@,bulk-only=%@",
+            identifier,character,bus,selectedPort,compatibility?@"true":@"false"],
+    ];
+    NSDictionary *prepared=@{
+        @"Device":device,
+        @"Identifier":identifier,
+        @"Character":character,
+        @"Path":path,
+        @"Directory":directory,
+        @"Bus":bus,
+        @"Port":selectedPort,
+        @"BulkOnly":@(compatibility),
+        @"Listener":listener,
+        @"Arguments":cliArgs,
+    };
+    [self.pendingIdentifiers addObject:identifier];
+    self.preparedBootDevices[identifier]=prepared;
+    return prepared;
+}
+- (void)abortBootDevice:(NSDictionary *)prepared control:(VIMQMPConnection *)control completion:(void (^)(void))completion {
+    if(![prepared isKindOfClass:NSDictionary.class]){if(completion)completion();return;}
+    NSString *identifier=prepared[@"Identifier"];
+    NSString *character=prepared[@"Character"];
+    NSString *path=prepared[@"Path"];
+    NSFileHandle *listener=prepared[@"Listener"];
+    [listener closeAndReturnError:NULL];
+    if(path.length)unlink(path.fileSystemRepresentation);
+    if(identifier.length)[self.preparedBootDevices removeObjectForKey:identifier];
+    void (^done)(void)=^{
+        if(identifier.length) {
+            [self.sessions removeObjectForKey:identifier];
+            [self.pendingIdentifiers removeObject:identifier];
+        }
+        if(completion)completion();
+    };
+    if(self.stopped||!control||!identifier.length||!character.length){done();return;}
+    [control execute:@"device_del" arguments:@{@"id":identifier} completion:^(id ignored,NSError *delError){
+        if(!self.stopped&&delError&&!USBErrorMeansNotFound(delError)) {
+            [self scheduleCleanupReconciliationForIdentifier:identifier character:character control:control];
+            done();
+            return;
+        }
+        [control execute:@"chardev-remove" arguments:@{@"id":character} completion:^(id ignored2,NSError *rmError){
+            if(!self.stopped&&rmError&&!USBErrorMeansNotFound(rmError))
+                [self scheduleCleanupReconciliationForIdentifier:identifier character:character control:control];
+            done();
+        }];
+    }];
+}
+- (void)completeBootDevice:(NSDictionary *)prepared device:(NSDictionary *)currentDevice processID:(pid_t)pid control:(VIMQMPConnection *)control completion:(void (^)(NSError *))completion {
+    [self completeBootDevice:prepared device:currentDevice processID:pid control:control releaseMountedStorage:nil completion:completion];
+}
+- (void)completeBootDevice:(NSDictionary *)prepared device:(NSDictionary *)currentDevice processID:(pid_t)pid
+                   control:(VIMQMPConnection *)control
+     releaseMountedStorage:(void (^)(void (^done)(NSError *error)))releaseMountedStorage
+                completion:(void (^)(NSError *))completion {
+    [self completeBootDevice:prepared device:currentDevice processID:pid control:control
+       releaseMountedStorage:releaseMountedStorage shouldAbort:nil completion:completion];
+}
+- (void)completeBootDevice:(NSDictionary *)prepared device:(NSDictionary *)currentDevice processID:(pid_t)pid
+                   control:(VIMQMPConnection *)control
+     releaseMountedStorage:(void (^)(void (^done)(NSError *error)))releaseMountedStorage
+               shouldAbort:(BOOL (^)(void))shouldAbort
+                completion:(void (^)(NSError *))completion {
+    NSDictionary *device=[currentDevice isKindOfClass:NSDictionary.class]?currentDevice:prepared[@"Device"];
+    NSString *identifier=prepared[@"Identifier"];
+    NSString *directory=prepared[@"Directory"]?:[prepared[@"Path"] stringByDeletingLastPathComponent];
+    NSString *bus=prepared[@"Bus"];
+    NSString *port=prepared[@"Port"];
+    BOOL bulkOnly=[prepared[@"BulkOnly"] boolValue];
+    __block NSString *activeCharacter=prepared[@"Character"];
+    __block NSString *activePath=prepared[@"Path"];
+    __block NSFileHandle *activeListener=prepared[@"Listener"];
+    __block BOOL completed=NO;
+    __block NSString *rootSession=nil;
+    void (^finalizeFailure)(NSError *)=^(NSError *error){
+        id<VIMUSBHelperProtocol> cleanup=[self.connection remoteObjectProxyWithErrorHandler:^(NSError *ignored){}];
+        if(rootSession)[cleanup endSession:rootSession reply:^{}];
+        [self.sessions removeObjectForKey:identifier];
+        [self.preparedBootDevices removeObjectForKey:identifier];
+        [self.pendingIdentifiers removeObject:identifier];
+        completion(error);
+    };
+    void (^finish)(NSError *)=^(NSError *error){
+        if(completed)return;completed=YES;
+        [activeListener closeAndReturnError:NULL];
+        if(activePath.length)unlink(activePath.fileSystemRepresentation);
+        [self.preparedBootDevices removeObjectForKey:identifier];
+        if(!error) {
+            NSDictionary *existing=self.sessions[identifier];
+            if([existing isKindOfClass:NSDictionary.class]) {
+                NSMutableDictionary *confirmed=[existing mutableCopy];
+                confirmed[@"AttachmentConfirmed"]=@YES;
+                self.sessions[identifier]=[confirmed copy];
+            }
+            [self.pendingIdentifiers removeObject:identifier];
+            completion(nil);
+            return;
+        }
+        if(USBErrorIsQMPTransportUncertain(error)&&rootSession&&self.sessions[identifier]) {
+            // Helper already captured the device, but QMP transport failed
+            // while verifying attachment. Keep the live session intact without
+            // tearing down QEMU so the startup coordinator can reconnect QMP
+            // and reconcile actual attachment state.
+            [self.pendingIdentifiers removeObject:identifier];
+            completion(error);
+            return;
+        }
+        if(self.stopped||!control) {
+            finalizeFailure(error);
+            return;
+        }
+        NSString *characterToRemove=activeCharacter;
+        // Remove the CLI-created usb-redir device and its chardev before
+        // resuming the guest so a failed boot attachment leaves no orphan port.
+        [control execute:@"device_del" arguments:@{@"id":identifier} completion:^(id ignored,NSError *delError){
+            if(!self.stopped&&delError&&!USBErrorMeansNotFound(delError)) {
+                [self scheduleCleanupReconciliationForIdentifier:identifier character:characterToRemove control:control];
+                finalizeFailure(error);
+                return;
+            }
+            [control execute:@"chardev-remove" arguments:@{@"id":characterToRemove} completion:^(id ignored2,NSError *rmError){
+                if(!self.stopped&&rmError&&!USBErrorMeansNotFound(rmError))
+                    [self scheduleCleanupReconciliationForIdentifier:identifier character:characterToRemove control:control];
+                finalizeFailure(error);
+            }];
+        }];
+    };
+    if(!self.prepared||self.stopped||(shouldAbort&&shouldAbort())){finish((self.stopped||(shouldAbort&&shouldAbort()))?USBMachineStopped():VIMUSBError(VIMLocalized(@"usbclient.usb-capture-is-not-ready", @"USB capture is not ready.")));return;}
+    if(!device||!identifier.length||!activeCharacter.length||!activeListener||!control){finish(VIMUSBError(VIMLocalized(@"usbclient.the-usb-request-is-invalid", @"The USB request is invalid.")));return;}
+    [self attemptBeginBootDevice:device identifier:identifier directory:directory bus:bus port:port bulkOnly:bulkOnly
+                       character:activeCharacter path:activePath listener:activeListener
+                       processID:pid control:control releaseMountedStorage:releaseMountedStorage
+                     shouldAbort:shouldAbort attempt:0
+                     isCompleted:^BOOL{return completed;}
+                   updateBinding:^(NSString *newCharacter,NSString *newPath,NSFileHandle *newListener){
+                       activeCharacter=newCharacter;activePath=newPath;activeListener=newListener;
+                   }
+                  setRootSession:^(NSString *sessionID){rootSession=sessionID;}
+                          finish:finish];
+}
+- (void)attemptBeginBootDevice:(NSDictionary *)device identifier:(NSString *)identifier directory:(NSString *)directory
+                           bus:(NSString *)bus port:(NSString *)port bulkOnly:(BOOL)bulkOnly
+                     character:(NSString *)character path:(NSString *)path listener:(NSFileHandle *)listener
+                     processID:(pid_t)pid control:(VIMQMPConnection *)control
+         releaseMountedStorage:(void (^)(void (^done)(NSError *error)))releaseMountedStorage
+                   shouldAbort:(BOOL (^)(void))shouldAbort
+                       attempt:(NSUInteger)attempt
+                   isCompleted:(BOOL (^)(void))isCompleted
+                 updateBinding:(void (^)(NSString *character,NSString *path,NSFileHandle *listener))updateBinding
+                setRootSession:(void (^)(NSString *sessionID))setRootSession
+                        finish:(void (^)(NSError *))finish {
+    BOOL (^isCancelled)(void)=^BOOL{return self.stopped||isCompleted()||(shouldAbort&&shouldAbort());};
+    if(isCancelled()){finish(USBMachineStopped());return;}
+    __weak VIMUSBClient *weakSelf=self;
+    id<VIMUSBHelperProtocol> proxy=[self.connection remoteObjectProxyWithErrorHandler:^(NSError *error){
+        dispatch_async(dispatch_get_main_queue(),^{finish(error);});
+    }];
+    [proxy beginDevice:USBHelperIdentityPayload(device,YES)
+        listener:listener processID:@(pid) reply:^(NSString *sessionID,NSError *failure){dispatch_async(dispatch_get_main_queue(),^{
+        VIMUSBClient *client=weakSelf;
+        if(!client||isCancelled()) {
+            if(sessionID){id<VIMUSBHelperProtocol> cleanup=[client.connection remoteObjectProxyWithErrorHandler:^(NSError *ignored){}];[cleanup endSession:sessionID reply:^{}];}
+            finish(USBMachineStopped());
+            return;
+        }
+        BOOL mountedRemount=(failure&&!sessionID&&releaseMountedStorage&&attempt<2&&
+            ([failure.domain isEqual:@"VirtualIntelMac.USB"]&&failure.code==VIMUSBErrorCodeMountedStorage));
+        if(mountedRemount) {
+            // Previous worker teardown can reattach the host driver and
+            // remount a storage volume right before fresh resolution.
+            // Release non-protected volumes once the old worker has exited
+            // and retry beginDevice on the still-open listener socket.
+            releaseMountedStorage(^(NSError *releaseError){dispatch_async(dispatch_get_main_queue(),^{
+                VIMUSBClient *cur=weakSelf;
+                if(!cur||isCancelled()){finish(USBMachineStopped());return;}
+                if(releaseError){finish(releaseError);return;}
+                [cur attemptBeginBootDevice:device identifier:identifier directory:directory bus:bus port:port bulkOnly:bulkOnly
+                                  character:character path:path listener:listener processID:pid control:control
+                      releaseMountedStorage:releaseMountedStorage shouldAbort:shouldAbort attempt:attempt+1
+                                isCompleted:isCompleted updateBinding:updateBinding setRootSession:setRootSession finish:finish];
+            });});
+            return;
+        }
+        setRootSession(sessionID);
+        if(failure||client.stopped){finish(failure?:USBMachineStopped());return;}
+        client.sessions[identifier]=@{@"RootID":sessionID,@"Character":character,@"Path":path,@"AttachmentConfirmed":@NO};
+        [proxy waitForCapture:sessionID reply:^(NSError *captureError){dispatch_async(dispatch_get_main_queue(),^{
+            VIMUSBClient *cur=weakSelf;
+            if(!cur||isCancelled()){finish(USBMachineStopped());return;}
+            BOOL workerMountedRemount=(captureError&&releaseMountedStorage&&attempt<2&&
+                directory.length&&bus.length&&port.length&&
+                ([captureError.domain isEqual:@"VirtualIntelMac.USB"]&&captureError.code==VIMUSBErrorCodeMountedStorage));
+            if(workerMountedRemount) {
+                // If macOS remounted storage between beginDevice and worker
+                // capture (after accept consumed the first listener), tear down
+                // the paused QEMU endpoint, release authorized storage, and
+                // re-bind a fresh socket+chardev+device before retrying.
+                id<VIMUSBHelperProtocol> cleanup=[cur.connection remoteObjectProxyWithErrorHandler:^(NSError *ignored){}];
+                [cleanup endSession:sessionID reply:^{}];
+                setRootSession(nil);
+                [cur.sessions removeObjectForKey:identifier];
+                [listener closeAndReturnError:NULL];
+                if(path.length)unlink(path.fileSystemRepresentation);
+                [control execute:@"device_del" arguments:@{@"id":identifier} completion:^(id ignored,NSError *delError){
+                    VIMUSBClient *c1=weakSelf;
+                    if(!c1||isCancelled()){finish(USBMachineStopped());return;}
+                    if(delError&&!USBErrorMeansNotFound(delError)){finish(captureError);return;}
+                    [control execute:@"chardev-remove" arguments:@{@"id":character} completion:^(id ignored2,NSError *rmError){
+                        VIMUSBClient *c2=weakSelf;
+                        if(!c2||isCancelled()){finish(USBMachineStopped());return;}
+                        if(rmError&&!USBErrorMeansNotFound(rmError)){finish(captureError);return;}
+                        releaseMountedStorage(^(NSError *releaseError){dispatch_async(dispatch_get_main_queue(),^{
+                            VIMUSBClient *c3=weakSelf;
+                            if(!c3||isCancelled()){finish(USBMachineStopped());return;}
+                            if(releaseError){finish(releaseError);return;}
+                            NSString *newCharacter=[NSString stringWithFormat:@"char-%@-%@",identifier,NSUUID.UUID.UUIDString];
+                            NSString *newPath=[directory stringByAppendingPathComponent:[NSString stringWithFormat:@"usb-%@",NSUUID.UUID.UUIDString]];
+                            struct sockaddr_un addr={0};addr.sun_family=AF_UNIX;
+                            if([newPath lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>=sizeof(addr.sun_path)){finish(captureError);return;}
+                            strlcpy(addr.sun_path,newPath.fileSystemRepresentation,sizeof(addr.sun_path));
+                            int fd=socket(AF_UNIX,SOCK_STREAM,0);
+                            if(fd<0||bind(fd,(struct sockaddr *)&addr,sizeof(addr))||chmod(newPath.fileSystemRepresentation,0600)||listen(fd,1)) {
+                                if(fd>=0)close(fd);unlink(newPath.fileSystemRepresentation);finish(captureError);return;
+                            }
+                            fcntl(fd,F_SETFD,FD_CLOEXEC);
+                            NSFileHandle *newListener=[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+                            updateBinding(newCharacter,newPath,newListener);
+                            [control execute:@"chardev-add" arguments:@{@"id":newCharacter,@"backend":@{@"type":@"socket",@"data":@{
+                                @"addr":@{@"type":@"unix",@"data":@{@"path":newPath}},@"server":@NO}}} completion:^(id r1,NSError *e1){
+                                VIMUSBClient *c4=weakSelf;
+                                if(!c4||isCancelled()){finish(USBMachineStopped());return;}
+                                if(e1){finish(e1);return;}
+                                [control execute:@"device_add" arguments:@{@"driver":@"usb-redir",@"id":identifier,@"bus":bus,@"port":port,@"chardev":newCharacter,@"bulk-only":@(bulkOnly)} completion:^(id r2,NSError *e2){
+                                    VIMUSBClient *c5=weakSelf;
+                                    if(!c5||isCancelled()){finish(USBMachineStopped());return;}
+                                    if(e2){finish(e2);return;}
+                                    [c5 attemptBeginBootDevice:device identifier:identifier directory:directory bus:bus port:port bulkOnly:bulkOnly
+                                                     character:newCharacter path:newPath listener:newListener processID:pid control:control
+                                         releaseMountedStorage:releaseMountedStorage shouldAbort:shouldAbort attempt:attempt+1
+                                                   isCompleted:isCompleted updateBinding:updateBinding setRootSession:setRootSession finish:finish];
+                                }];
+                            }];
+                        });});
+                    }];
+                }];
+                return;
+            }
+            if(captureError){finish(captureError);return;}
+            // Wait for QEMU to finish attaching the usb-redir device while
+            // still paused in RUN_STATE_PRELAUNCH (-S), so guest firmware
+            // always sees the device on instruction 0 after QMP cont.
+            [cur waitForAttachment:identifier control:control preserveTransportError:YES completion:finish];
+        });}];
+    });}];
+}
+- (void)reconcileBootDevices:(NSArray<NSString *> *)identifiers control:(VIMQMPConnection *)control
+                  completion:(void (^)(NSSet<NSString *> *droppedIdentifiers))completion {
+    [self reconcileBootDevices:identifiers control:control resultCompletion:^(NSSet<NSString *> *dropped,BOOL transportUncertain){
+        (void)transportUncertain;
+        if(completion)completion(dropped);
+    }];
+}
+- (void)reconcileBootDevices:(NSArray<NSString *> *)identifiers control:(VIMQMPConnection *)control
+            resultCompletion:(void (^)(NSSet<NSString *> *droppedIdentifiers,BOOL transportUncertain))completion {
+    if(self.stopped||!control||!identifiers.count){if(completion)completion([NSSet set],NO);return;}
+    [self reconcileBootDevices:[identifiers copy] index:0 dropped:[NSMutableSet set] control:control resultCompletion:completion];
+}
+- (void)reconcileBootDevices:(NSArray<NSString *> *)identifiers index:(NSUInteger)index
+                     dropped:(NSMutableSet<NSString *> *)dropped control:(VIMQMPConnection *)control
+            resultCompletion:(void (^)(NSSet<NSString *> *droppedIdentifiers,BOOL transportUncertain))completion {
+    if(self.stopped||index>=identifiers.count) {
+        if(completion)completion([dropped copy],NO);
+        return;
+    }
+    NSString *identifier=identifiers[index];
+    NSDictionary *session=self.sessions[identifier];
+    if(!session) {
+        [dropped addObject:identifier];
+        [self reconcileBootDevices:identifiers index:index+1 dropped:dropped control:control resultCompletion:completion];
+        return;
+    }
+    __weak VIMUSBClient *weakSelf=self;
+    NSString *path=[@"/machine/peripheral/" stringByAppendingString:identifier];
+    [control execute:@"qom-get" arguments:@{@"path":path,@"property":@"attached"} completion:^(id result,NSError *error){
+        VIMUSBClient *cur=weakSelf;
+        if(!cur||cur.stopped){if(completion)completion([dropped copy],NO);return;}
+        if(!error&&result==(__bridge id)kCFBooleanTrue) {
+            if(![session[@"AttachmentConfirmed"] boolValue]) {
+                NSMutableDictionary *confirmed=[session mutableCopy];
+                confirmed[@"AttachmentConfirmed"]=@YES;
+                cur.sessions[identifier]=[confirmed copy];
+            }
+            [cur reconcileBootDevices:identifiers index:index+1 dropped:dropped control:control resultCompletion:completion];
+            return;
+        }
+        // If QMP transport itself died, is not ready, or returned a malformed
+        // non-boolean attachment value, stop immediately and signal
+        // uncertainty to the startup coordinator rather than fabricating
+        // unplug events or tearing down captured helper sessions.
+        BOOL resultIsBool=(result==(__bridge id)kCFBooleanTrue||result==(__bridge id)kCFBooleanFalse);
+        if(USBErrorIsQMPTransportUncertain(error)||(!error&&!resultIsBool)) {
+            if(completion)completion([dropped copy],YES);
+            return;
+        }
+        // If QMP was interrupted before initial attachment confirmation, the
+        // helper's asynchronous usb_redir_hello handshake may still be in
+        // flight after reconnect. Wait the normal attachment window before
+        // declaring the device disconnected.
+        if(!error&&![session[@"AttachmentConfirmed"] boolValue]) {
+            [cur waitForAttachment:identifier control:control preserveTransportError:YES completion:^(NSError *waitError){
+                VIMUSBClient *afterWait=weakSelf;
+                if(!afterWait||afterWait.stopped){if(completion)completion([dropped copy],NO);return;}
+                if(!waitError) {
+                    NSDictionary *liveSession=afterWait.sessions[identifier];
+                    if([liveSession isKindOfClass:NSDictionary.class]) {
+                        NSMutableDictionary *confirmed=[liveSession mutableCopy];
+                        confirmed[@"AttachmentConfirmed"]=@YES;
+                        afterWait.sessions[identifier]=[confirmed copy];
+                    }
+                    [afterWait reconcileBootDevices:identifiers index:index+1 dropped:dropped control:control resultCompletion:completion];
+                    return;
+                }
+                if(USBErrorIsQMPTransportUncertain(waitError)) {
+                    if(completion)completion([dropped copy],YES);
+                    return;
+                }
+                [afterWait dropUnattachedBootDevice:identifier session:session identifiers:identifiers index:index dropped:dropped control:control notFound:NO resultCompletion:completion];
+            }];
+            return;
+        }
+        [cur dropUnattachedBootDevice:identifier session:session identifiers:identifiers index:index dropped:dropped control:control notFound:USBErrorMeansNotFound(error) resultCompletion:completion];
+    }];
+}
+- (void)dropUnattachedBootDevice:(NSString *)identifier session:(NSDictionary *)session
+                     identifiers:(NSArray<NSString *> *)identifiers index:(NSUInteger)index
+                         dropped:(NSMutableSet<NSString *> *)dropped control:(VIMQMPConnection *)control
+                        notFound:(BOOL)notFound
+                resultCompletion:(void (^)(NSSet<NSString *> *droppedIdentifiers,BOOL transportUncertain))completion {
+    // Device disconnected while another boot device was preparing, or
+    // was already removed from QEMU. Tear down QEMU objects and helper.
+    __weak VIMUSBClient *weakSelf=self;
+    [dropped addObject:identifier];
+    NSString *character=session[@"Character"];
+    NSString *rootID=session[@"RootID"];
+    NSString *sockPath=session[@"Path"];
+    id<VIMUSBHelperProtocol> cleanup=[self.connection remoteObjectProxyWithErrorHandler:^(NSError *ignored){}];
+    if(rootID.length)[cleanup endSession:rootID reply:^{}];
+    [self.sessions removeObjectForKey:identifier];
+    if(sockPath.length)unlink(sockPath.fileSystemRepresentation);
+    if(notFound) {
+        if(character.length) {
+            [control execute:@"chardev-remove" arguments:@{@"id":character} completion:^(id ignored2,NSError *rmError){
+                VIMUSBClient *nextCur=weakSelf;
+                if(!nextCur||nextCur.stopped){if(completion)completion([dropped copy],NO);return;}
+                if(rmError&&!USBErrorMeansNotFound(rmError))
+                    [nextCur scheduleCleanupReconciliationForIdentifier:identifier character:character control:control];
+                if(USBErrorIsQMPTransportUncertain(rmError)) {
+                    if(completion)completion([dropped copy],YES);
+                    return;
+                }
+                [nextCur reconcileBootDevices:identifiers index:index+1 dropped:dropped control:control resultCompletion:completion];
+            }];
+        } else {
+            [self reconcileBootDevices:identifiers index:index+1 dropped:dropped control:control resultCompletion:completion];
+        }
+        return;
+    }
+    [control execute:@"device_del" arguments:@{@"id":identifier} completion:^(id ignored,NSError *delError){
+        VIMUSBClient *nextCur=weakSelf;
+        if(!nextCur||nextCur.stopped){if(completion)completion([dropped copy],NO);return;}
+        if(delError&&!USBErrorMeansNotFound(delError)) {
+            if(character.length)[nextCur scheduleCleanupReconciliationForIdentifier:identifier character:character control:control];
+            if(USBErrorIsQMPTransportUncertain(delError)) {
+                if(completion)completion([dropped copy],YES);
+                return;
+            }
+            [nextCur reconcileBootDevices:identifiers index:index+1 dropped:dropped control:control resultCompletion:completion];
+            return;
+        }
+        if(!character.length){[nextCur reconcileBootDevices:identifiers index:index+1 dropped:dropped control:control resultCompletion:completion];return;}
+        [control execute:@"chardev-remove" arguments:@{@"id":character} completion:^(id ignored2,NSError *rmError){
+            VIMUSBClient *afterCur=weakSelf;
+            if(!afterCur||afterCur.stopped){if(completion)completion([dropped copy],NO);return;}
+            if(rmError&&!USBErrorMeansNotFound(rmError))
+                [afterCur scheduleCleanupReconciliationForIdentifier:identifier character:character control:control];
+            if(USBErrorIsQMPTransportUncertain(rmError)) {
+                if(completion)completion([dropped copy],YES);
+                return;
+            }
+            [afterCur reconcileBootDevices:identifiers index:index+1 dropped:dropped control:control resultCompletion:completion];
+        }];
     }];
 }
 - (void)disconnectDevice:(NSString *)identifier control:(VIMQMPConnection *)control completion:(void (^)(NSError *))completion {
@@ -415,6 +906,12 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
     for(dispatch_source_t timer in self.cleanupTimers.allValues)dispatch_source_cancel(timer);
     [self.cleanupTimers removeAllObjects];
     [self.unresolvedCleanups removeAllObjects];
+    for(NSDictionary *prepared in self.preparedBootDevices.allValues) {
+        [prepared[@"Listener"] closeAndReturnError:NULL];
+        NSString *preparedPath=prepared[@"Path"];
+        if(preparedPath.length)unlink(preparedPath.fileSystemRepresentation);
+    }
+    [self.preparedBootDevices removeAllObjects];
     for(NSDictionary *session in self.sessions.allValues)unlink([session[@"Path"] fileSystemRepresentation]);
     [self.sessions removeAllObjects];
     [self.retiringCharacters removeAllObjects];

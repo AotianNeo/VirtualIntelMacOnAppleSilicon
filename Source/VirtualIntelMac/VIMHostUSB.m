@@ -59,7 +59,20 @@ NSDictionary *VIMHostUSBStorageInfo(NSDictionary *device,NSArray<NSURL *> *prote
             NSNumber *location=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("locationID"),NULL,0));
             NSNumber *vendor=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("idVendor"),NULL,0));
             NSNumber *product=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("idProduct"),NULL,0));
-            if([location unsignedIntValue]==[device[@"LocationID"] unsignedIntValue]&&[vendor isEqual:device[@"VendorID"]]&&[product isEqual:device[@"ProductID"]]){selected=service;IOObjectRetain(selected);}
+            if([location unsignedIntValue]!=[device[@"LocationID"] unsignedIntValue]||![vendor isEqual:device[@"VendorID"]]||![product isEqual:device[@"ProductID"]])continue;
+            NSString *expectedSerial=VIMUSBTrimmedStringProperty(device[@"SerialNumber"]);
+            if(expectedSerial.length) {
+                id rawSerial=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("USB Serial Number"),NULL,0))
+                    ?:CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("kUSBSerialNumberString"),NULL,0));
+                if(![VIMUSBTrimmedStringProperty(rawSerial) isEqual:expectedSerial])continue;
+            } else if([device[@"RequireExactRegistryEntry"] boolValue]) {
+                uint64_t entryID=0;
+                NSNumber *expectedEntry=device[@"RegistryEntryID"];
+                if(![expectedEntry isKindOfClass:NSNumber.class]||expectedEntry.unsignedLongLongValue==0||
+                   IORegistryEntryGetRegistryEntryID(service,&entryID)!=KERN_SUCCESS||
+                   entryID!=expectedEntry.unsignedLongLongValue)continue;
+            }
+            selected=service;break;
         }IOObjectRelease(devices);
     }
     if(!selected){if(error)*error=USBReleaseError(VIMLocalized(@"hostusb.the-device-is-no-longer-connected-reconnect-it-and-try", @"The device is no longer connected. Reconnect it and try again."));return nil;}
@@ -97,6 +110,12 @@ NSDictionary *VIMHostUSBStorageInfo(NSDictionary *device,NSArray<NSURL *> *prote
     return @{@"Disks":names,@"MountedVolumes":mounted,@"Protected":@(protected),@"StorageInterface":@(storageInterface)};
 }
 void VIMHostRequestUSBStorageAccess(NSDictionary *device,NSArray<NSURL *> *protectedURLs,void (^completion)(NSError *)) {
+    VIMHostRequestUSBStorageAccessWithResult(device,protectedURLs,^(BOOL verifiedStorageAccess,NSError *error){
+        (void)verifiedStorageAccess;
+        if(completion)completion(error);
+    });
+}
+void VIMHostRequestUSBStorageAccessWithResult(NSDictionary *device,NSArray<NSURL *> *protectedURLs,void (^completion)(BOOL verifiedStorageAccess,NSError *error)) {
     // A launchd root helper does not acquire removable-volume privacy consent
     // merely by being root. The authenticated user-session plugin preflight
     // requests the actual IOKit permission without opening any raw disk/file.
@@ -109,7 +128,10 @@ void VIMHostRequestUSBStorageAccess(NSDictionary *device,NSArray<NSURL *> *prote
         dispatch_async(dispatch_get_main_queue(),^{
             // A blank, unmounted or recently reset USB drive may have an
             // interface but no IOMedia yet. Consent must not depend on disks.
-            if(failure||(![info[@"StorageInterface"] boolValue]&&![info[@"Disks"] count])){completion(failure);return;}
+            // If neither storage interfaces nor disks are visible yet, report
+            // verifiedStorageAccess=NO so callers never cache an empty snapshot
+            // as positive storage authorization.
+            if(failure||(![info[@"StorageInterface"] boolValue]&&![info[@"Disks"] count])){completion(NO,failure);return;}
             // IOKit's storage-interface policy is distinct from raw-file FDA.
             // A launchd daemon with a self-signed identity cannot be attributed
             // through TCC's same-Team-ID heuristic. Request normal scoped consent
@@ -120,30 +142,37 @@ void VIMHostRequestUSBStorageAccess(NSDictionary *device,NSArray<NSURL *> *prote
             NSDictionary *identity=@{@"LocationID":device[@"LocationID"],@"VendorID":device[@"VendorID"],@"ProductID":device[@"ProductID"]};
             [access checkStorageInterface:identity inUserSession:YES completion:^(NSDictionary *result,NSError *error){
                 (void)access; // own the XPC client through the bounded reply
-                if(error){completion(error);return;}
-                if(![result[@"Found"] boolValue]){completion(USBReleaseError(VIMLocalized(@"hostusb.the-usb-drive-was-disconnected-reconnect-it-and-try-again", @"The USB drive was disconnected. Reconnect it and try again.")));return;}
+                if(error){completion(NO,error);return;}
+                if(![result[@"Found"] boolValue]){completion(NO,USBReleaseError(VIMLocalized(@"hostusb.the-usb-drive-was-disconnected-reconnect-it-and-try-again", @"The USB drive was disconnected. Reconnect it and try again.")));return;}
                 if(![result[@"AuditAvailable"] boolValue]||[result[@"AuditUID"] unsignedIntValue]!=getuid()||
                    [result[@"EffectiveUID"] unsignedIntValue]!=0||![result[@"UserSessionRequested"] boolValue]) {
-                    completion(USBReleaseError(VIMLocalized(@"hostusb.usb-access-could-not-be-checked-in-your-signed-in", @"USB access could not be checked in your signed-in session. Sign in to this Mac and try again.")));return;
+                    completion(NO,USBReleaseError(VIMLocalized(@"hostusb.usb-access-could-not-be-checked-in-your-signed-in", @"USB access could not be checked in your signed-in session. Sign in to this Mac and try again.")));return;
                 }
                 NSArray *interfaces=[result[@"StorageInterfaces"] isKindOfClass:NSArray.class]?result[@"StorageInterfaces"]:nil;
                 if(!interfaces.count||[result[@"WorkerExitStatus"] integerValue]!=0) {
-                    completion(USBReleaseError(VIMLocalized(@"hostusb.the-usb-drive-changed-while-checking-access-reconnect-it-and", @"The USB drive changed while checking access. Reconnect it and try again.")));return;
+                    completion(NO,USBReleaseError(VIMLocalized(@"hostusb.the-usb-drive-changed-while-checking-access-reconnect-it-and", @"The USB drive changed while checking access. Reconnect it and try again.")));return;
                 }
-                for(NSDictionary *interface in interfaces)if(![interface isKindOfClass:NSDictionary.class]||![interface[@"PluginCreated"] boolValue]) {
-                    uint32_t status=[interface[@"IOReturn"] unsignedIntValue];
+                BOOL verifiedPlugin=NO;
+                for(NSDictionary *interface in interfaces) {
+                    if([interface isKindOfClass:NSDictionary.class]&&[interface[@"PluginCreated"] boolValue]) {
+                        verifiedPlugin=YES;
+                        continue;
+                    }
+                    uint32_t status=[interface isKindOfClass:NSDictionary.class]?[interface[@"IOReturn"] unsignedIntValue]:kIOReturnError;
                     // Some older IOUSBLib versions cannot create a legacy
                     // client directly on this native registry interface. The
                     // helper recovered Start's actual Unsupported result;
                     // libusb's capture/compatibility iterator remains the real
-                    // access decision. Never skip an actual denied/busy error.
+                    // access decision for interactive capture. Never treat an
+                    // unsupported-only result as verified storage authorization
+                    // for automatic reboot capture.
                     if(status==kIOReturnUnsupported)continue;
                     BOOL denied=status==kIOReturnNotPermitted||status==kIOReturnNotPrivileged;
-                    completion([NSError errorWithDomain:@"VirtualIntelMac.USB" code:status userInfo:@{
+                    completion(NO,[NSError errorWithDomain:@"VirtualIntelMac.USB" code:status userInfo:@{
                         NSLocalizedDescriptionKey:denied?VIMLocalized(@"hostusb.allow-access-to-this-usb-drive", @"Allow access to this USB drive"):VIMLocalized(@"hostusb.this-mac-couldn-t-open-the-usb-interface", @"This Mac couldn’t open the USB interface"),
                         NSLocalizedRecoverySuggestionErrorKey:denied?VIMLocalized(@"hostusb.allow-removable-volumes-for-virtual-intel-mac-usb-helper-in", @"Allow Removable Volumes for Virtual Aero Glass USB Helper in System Settings → Privacy & Security → Files and Folders, then try again."):VIMLocalized(@"hostusb.disconnect-it-from-other-virtual-machines-and-close-apps-using", @"Disconnect it from other virtual machines and close apps using it. If that doesn’t help, unplug the device, reconnect it, and try again. macOS did not report a denied privacy permission.")}]);return;
                 }
-                completion(nil);
+                completion(verifiedPlugin,nil);
             }];
         });
     });

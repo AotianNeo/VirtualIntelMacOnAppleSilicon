@@ -8,7 +8,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithSocketPath:(NSString *)path;
 /// QGA has no greeting and Apple's implementation may omit response IDs.
 - (instancetype)initWithGuestAgentSocketPath:(NSString *)path;
+@property(nonatomic,readonly) BOOL isReady;
 - (void)connectWithCompletion:(void (^)(NSError *_Nullable error))completion;
+- (void)reconnectWithCompletion:(void (^)(NSError *_Nullable error))completion;
 - (void)execute:(NSString *)command arguments:(NSDictionary *)arguments
     completion:(void (^)(id _Nullable result, NSError *_Nullable error))completion;
 /// After the owned emulator has exited, consume already queued lifecycle events

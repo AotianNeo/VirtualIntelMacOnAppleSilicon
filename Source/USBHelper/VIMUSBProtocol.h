@@ -17,6 +17,12 @@
 - (void)endSession:(NSString *)sessionID reply:(void (^)(void))reply;
 @end
 
+static const NSInteger VIMUSBErrorCodeMountedStorage = 3;
+
+static inline NSError *VIMUSBErrorWithCode(NSInteger code,NSString *message) {
+    return [NSError errorWithDomain:@"VirtualIntelMac.USB" code:code userInfo:@{NSLocalizedDescriptionKey:message}];
+}
+
 static inline NSError *VIMUSBError(NSString *message) {
-    return [NSError errorWithDomain:@"VirtualIntelMac.USB" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
+    return VIMUSBErrorWithCode(1,message);
 }
