@@ -31,7 +31,7 @@ Virtual Aero Glass (`Virtual Aero Glass.app`, `vag-agent.exe`, `Setup.exe`, and 
 ## QEMU
 
 - **Source**: <https://gitlab.com/qemu-project/qemu>
-- **License**: GNU General Public License v2.0 (or later)
+- **License**: GNU General Public License v2.0
 - **Usage**: Vendored out-of-process emulator (`qemu-system-x86_64`, `qemu-img`) including the in-process macOS `virtio-fs-pci` device (`Source/vendor/qemu/hw/virtio/virtio-fs*.{c,h}`) and TPM emulator backend (`--enable-tpm`). Communicates with the MIT-licensed macOS host app solely over QMP and Unix domain sockets. QEMU is strictly kept free of Apache-2.0 OpenSSL (`libcrypto`/`libssl`) and `libtpms` linkage.
 
 ---
@@ -119,7 +119,10 @@ Virtual Aero Glass (`Virtual Aero Glass.app`, `vag-agent.exe`, `Setup.exe`, and 
 
 - **libusb**: <https://libusb.info> — **GNU Lesser General Public License v2.1 (or later)** (`Source/vendor/patches/libusb-darwin-cancel-bulk-stream.patch`)
 - **usbredir**: <https://www.spice-space.org/usbredir.html> — **GNU Lesser General Public License v2.1 (or later)**
-- **Usage**: USB device capture and redirection in the macOS USB helper.
+- `qemu-system-x86_64` statically links libusb and the usbredir parser for USB passthrough (`usb-redir`). The macOS USB helper, when included, statically links libusb, the usbredir parser and the usbredir host library.
+- Every app with the runtime includes `libusb-LGPL-2.1.txt`, `usbredir-LGPL-2.1.txt`, `QEMU-GPL-2.0.txt`, and `THIRD_PARTY_NOTICES.md` under `Contents/Resources/Licenses/`, including ad-hoc builds without the helper.
+- Corresponding source code for every release (including QEMU, libusb, usbredir, patches, and build/relinking scripts) is published at <https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon> under the matching release tag. The libusb sources are in `libusb/` inside `Source/vendor/qemu-dependency-sources.tar.gz`, with patches in `Source/vendor/patches/libusb-*.patch`. The usbredir, QEMU and helper sources are in `Source/vendor/usbredir/`, `Source/vendor/qemu/` and `Source/USBHelper/`.
+- To relink with modified libraries, run `python3 Source/scripts/build_usb_deps.py --rebuild` (update `Source/vendor/qemu-dependency-sources.sha256` if replacing the source archive), then rebuild QEMU with `python3 Source/scripts/build-host-runtime.py --component qemu` and package the app and helper with `python3 Source/scripts/build-app --signing-identity local`. See [LGPL 2.1, section 6](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html) and [GPL 2.0, sections 1–3](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html) for distribution and relinking terms.
 
 ---
 

@@ -309,6 +309,15 @@ jobs:
           path: Source/Build/GPU-arm64/libexec/swtpm
           key: ${{ steps.cache-keys.outputs.vtpm_key }}
 
+      - name: Cache host static USB passthrough dependencies (libusb + usbredir)
+        id: usb-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            Source/Build/USBDeps-arm64/arm64
+            Source/Build/USBDeps-arm64/.usb-inputs-sha256
+          key: ${{ steps.cache-keys.outputs.usb_key }}
+
       - name: Install Homebrew dependencies
         run: |
           BREW_PKGS=(meson ninja pkg-config zstd pixman glib libslirp sdl2 libusb openssl@3 json-glib)
@@ -409,16 +418,23 @@ jobs:
           tar_path = runner_temp / "macos-runtime.tar.gz"
           qemu_src = pathlib.Path("Source/Build/QEMU-arm64")
           gpu_src = pathlib.Path("Source/Build/GPU-arm64")
+          usb_src = pathlib.Path("Source/Build/USBDeps-arm64")
           angle_rel = pathlib.Path("ANGLE.xcarchive/Products/usr/local/lib")
 
           with tempfile.TemporaryDirectory(prefix="vag-rt-stage-", dir=runner_temp) as tmp_str:
               stage = pathlib.Path(tmp_str) / "stage"
               q_dst = stage / "Source/Build/QEMU-arm64"
               g_dst = stage / "Source/Build/GPU-arm64"
+              u_dst = stage / "Source/Build/USBDeps-arm64"
               q_dst.mkdir(parents=True)
               (g_dst / "libexec").mkdir(parents=True)
               (g_dst / "lib").mkdir(parents=True)
               (g_dst / angle_rel).mkdir(parents=True)
+              if (usb_src / "arm64").is_dir():
+                  shutil.copytree(usb_src / "arm64", u_dst / "arm64")
+                  usb_stamp = usb_src / ".usb-inputs-sha256"
+                  if usb_stamp.is_file():
+                      shutil.copy2(usb_stamp, u_dst / ".usb-inputs-sha256")
 
               for name in ("qemu-system-x86_64", "qemu-img"):
                   shutil.copy2(qemu_src / name, q_dst / name)

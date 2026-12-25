@@ -15,6 +15,8 @@ import secrets
 import subprocess
 import tempfile
 
+from build_signing import LOCAL_NAME, find_identity, inspect_certificate
+
 source = Path(__file__).resolve().parents[1]
 receipt = source / "Build/DevelopmentSigning.plist"
 shared = source / "Private/DevelopmentSigning"
@@ -31,8 +33,12 @@ def helper():
                     'Foundation', '-framework', 'Security', '-o', str(output)], check=True)
     return output
 
-def identities():
-    return subprocess.check_output(['security', 'find-identity', '-v', '-p', 'codesigning'], text=True)
+# Reject ambiguous local identities even if there is a stale build receipt.
+existing = find_identity(LOCAL_NAME)
+if existing:
+    certificate = inspect_certificate(existing)
+    if certificate.common_name != LOCAL_NAME or certificate.issuer != LOCAL_NAME:
+        raise RuntimeError('Unexpected certificate for the local development identity.')
 
 if args.export_shared:
     if not receipt.is_file():
@@ -40,7 +46,7 @@ if args.export_shared:
     if shared.exists():
         parser.error('The shared identity already exists; refusing to replace it.')
     identity = plistlib.loads(receipt.read_bytes())['Identity']
-    if identity not in identities():
+    if not find_identity(identity):
         parser.error('The configured identity is not available in the Keychain.')
     shared.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='signing-', dir=shared.parent) as temporary:
@@ -58,12 +64,11 @@ if args.export_shared:
             str(certificate), '-noout', '-subject', '-issuer', '-nameopt', 'RFC2253'], text=True)
         normalized = [line.split('=', 1)[0]+'='+line.split('=', 1)[1].strip()
                       for line in fields.splitlines() if line]
-        if normalized != ['subject=CN=Virtual Intel Mac Local Development',
-                          'issuer=CN=Virtual Intel Mac Local Development']:
+        if normalized != [f'subject=CN={LOCAL_NAME}', f'issuer=CN={LOCAL_NAME}']:
             raise SystemExit('Certificate contains unexpected identity metadata; not checking it in.')
         (directory/'Password.txt').write_text(password+'\n')
         (directory/'Identity.plist').write_bytes(plistlib.dumps({
-            'Identity': identity, 'Name': 'Virtual Intel Mac Local Development'}))
+            'Identity': identity, 'Name': LOCAL_NAME}))
         for path in directory.iterdir(): path.chmod(0o600)
         subprocess.run([str(helper()), 'verify', identity, str(archive)], check=True,
                        env=dict(os.environ, VIM_KEY_EXPORT_PASSWORD=password))
@@ -77,14 +82,16 @@ if args.export_shared:
 if (shared/'Identity.plist').is_file():
     metadata = plistlib.loads((shared/'Identity.plist').read_bytes())
     identity = metadata['Identity']
-    if identity not in identities():
+    if existing and existing != identity.upper():
+        raise RuntimeError('Restoring the shared key would create duplicate local development identities.')
+    if not find_identity(identity):
         password = (shared/'Password.txt').read_text().strip()
         subprocess.run([str(helper()), 'import', identity, str(shared/'Identity.p12')], check=True,
                        env=dict(os.environ, VIM_KEY_EXPORT_PASSWORD=password))
         keychain = subprocess.check_output(['security', 'default-keychain', '-d', 'user'], text=True).strip().strip('"')
         subprocess.run(['security', 'add-trusted-cert', '-r', 'trustRoot', '-p', 'codeSign',
                         '-k', keychain, str(shared/'Identity.p12.cer')], check=True)
-        if identity not in identities():
+        if not find_identity(identity):
             raise SystemExit('Imported identity is not available for code signing; check Keychain trust.')
     receipt.parent.mkdir(parents=True, exist_ok=True)
     receipt.write_bytes(plistlib.dumps(metadata))
@@ -93,25 +100,31 @@ if (shared/'Identity.plist').is_file():
 
 if receipt.exists():
     identity = plistlib.loads(receipt.read_bytes())["Identity"]
-    identities = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], text=True)
-    if identity not in identities:
+    if existing != identity.upper():
         raise SystemExit("The configured identity is unavailable. Restore its Keychain certificate/private key before rebuilding; silently replacing it would invalidate existing permissions.")
     print(f"Development signing is already configured: {identity}")
     raise SystemExit(0)
 
 keychain = subprocess.check_output(["security", "default-keychain", "-d", "user"],
                                   text=True).strip().strip('"')
-name = "Virtual Intel Mac Local Development"
+name = LOCAL_NAME
+if existing:
+    identity = existing
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_bytes(plistlib.dumps({"Identity": identity, "Name": name,
+                                       "Keychain": keychain}))
+    print(f"Reusing existing local development identity: {identity}")
+    raise SystemExit(0)
 environment = dict(os.environ, VIM_KEY_EXPORT_PASSWORD=secrets.token_hex(32))
 with tempfile.TemporaryDirectory(prefix="vim-signing-") as temporary:
     directory = Path(temporary)
     config = directory / "certificate.cnf"
-    config.write_text("""[req]
+    config.write_text(f"""[req]
 prompt = no
 distinguished_name = subject
 x509_extensions = extensions
 [subject]
-CN = Virtual Intel Mac Local Development
+CN = {name}
 [extensions]
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
@@ -140,6 +153,8 @@ subjectKeyIdentifier = hash
                     "codeSign", "-k", keychain, str(cert)], check=True)
     der = subprocess.check_output(["openssl", "x509", "-in", str(cert), "-outform", "DER"])
     identity = hashlib.sha1(der).hexdigest().upper()
+    if find_identity(name) != identity:
+        raise RuntimeError("New local identity is unavailable for code signing. Check Keychain trust.")
     receipt.parent.mkdir(parents=True, exist_ok=True)
     receipt.write_bytes(plistlib.dumps({"Identity": identity, "Name": name,
                                        "Keychain": keychain}))

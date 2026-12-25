@@ -22,6 +22,9 @@ DEFAULT_SUITES: tuple[str, ...] = (
     "Source/tests/test_win7_pe_imports.py",
     "Source/tests/test_win7_kernel_stack_audit.py",
     "Source/tests/test_check_wddm_kernel_safety.py",
+    "Source/tests/test_usb_archive_identity.py",
+    "Source/tests/test_usb_passthrough_packaging.py",
+    "Source/tests/test_usb_passthrough_runtime.py",
     "Source/tests/test_vag_ctl.py",
 )
 

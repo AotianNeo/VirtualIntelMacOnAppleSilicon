@@ -11,7 +11,14 @@ on:
       - 'Source/vendor/patches/virglrenderer-*.patch'
       - 'Source/vendor/patches/libtpms-*.patch'
       - 'Source/vendor/patches/swtpm-*.patch'
+      - 'Source/vendor/patches/libusb-*.patch'
+      - 'Source/vendor/qemu-dependency-sources.sha256'
+      - 'Source/vendor/usbredir/**'
       - 'Source/scripts/build-host-runtime.py'
+      - 'Source/scripts/build_usb_deps.py'
+      - 'Source/scripts/deployment_target.py'
+      - 'Source/scripts/build-universal-dependencies.py'
+      - 'Source/scripts/usb_dependency_state.py'
       - 'Source/scripts/prepare-zydis.py'
       - 'Source/scripts/build-win7-drivers.ps1'
       - 'Source/scripts/ci-cache-keys.py'
@@ -261,8 +268,17 @@ jobs:
           path: Source/Build/GPU-arm64/libexec/swtpm
           key: ${{ steps.cache-keys.outputs.vtpm_key }}
 
+      - name: Restore host static USB passthrough dependencies cache
+        id: usb-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            Source/Build/USBDeps-arm64/arm64
+            Source/Build/USBDeps-arm64/.usb-inputs-sha256
+          key: ${{ steps.cache-keys.outputs.usb_key }}
+
       - name: Select compatible Xcode toolchain (Xcode 26+)
-        if: steps.gpu-cache.outputs.cache-hit != 'true' || steps.vtpm-cache.outputs.cache-hit != 'true'
+        if: steps.gpu-cache.outputs.cache-hit != 'true' || steps.vtpm-cache.outputs.cache-hit != 'true' || steps.usb-cache.outputs.cache-hit != 'true'
         run: |
           ACTIVE_MAJOR="$(xcodebuild -version | awk '/^Xcode / {split($2, v, "."); print v[1]}')"
           echo "Active Xcode: $(xcodebuild -version | tr '\n' ' ') (SDK $(xcrun --show-sdk-version))"
@@ -279,7 +295,7 @@ jobs:
           fi
 
       - name: Install Homebrew dependencies for cache miss
-        if: steps.gpu-cache.outputs.cache-hit != 'true' || steps.vtpm-cache.outputs.cache-hit != 'true'
+        if: steps.gpu-cache.outputs.cache-hit != 'true' || steps.vtpm-cache.outputs.cache-hit != 'true' || steps.usb-cache.outputs.cache-hit != 'true'
         run: |
           BREW_PKGS=(pkg-config)
           if [ "${{ steps.gpu-cache.outputs.cache-hit }}" != "true" ]; then
@@ -287,6 +303,9 @@ jobs:
           fi
           if [ "${{ steps.vtpm-cache.outputs.cache-hit }}" != "true" ]; then
             BREW_PKGS+=(autoconf automake libtool openssl@3 json-glib libtasn1 glib)
+          fi
+          if [ "${{ steps.usb-cache.outputs.cache-hit }}" != "true" ]; then
+            BREW_PKGS+=(meson ninja glib)
           fi
           echo "Installing Homebrew packages for cache warming: ${BREW_PKGS[*]}"
           brew install "${BREW_PKGS[@]}"
@@ -324,3 +343,9 @@ jobs:
         if: steps.vtpm-cache.outputs.cache-hit != 'true'
         run: |
           python3 Source/scripts/build-host-runtime.py --component vtpm
+
+      - name: Build host static USB passthrough dependencies cache on miss
+        if: steps.usb-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 Source/scripts/build-host-runtime.py --component usb
+          test -s Source/Build/USBDeps-arm64/arm64/share/licenses/libusb-LGPL-2.1.txt

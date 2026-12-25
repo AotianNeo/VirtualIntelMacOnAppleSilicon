@@ -2,11 +2,19 @@
 """Fail closed on incomplete runtime packaging or inconsistent host signing."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import plistlib
 import runpy
 import subprocess
+import sys
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
 from build_launch_policy import LAUNCH_MINIMUM, BINARY_MINIMUM
+import build_usb_deps
 
 
 def run(*command):
@@ -137,16 +145,96 @@ def verify_opengl_runtime(runtime, source, receipt):
             verify_linkage(path)
 
 
+USB_HELPER_LABEL = 'com.hongyus.virtualaeroglass.usb-helper'
+LEGACY_USB_HELPER_LABEL = 'com.mac.virtualintelmac.usb-helper'
+REQUIRED_USB_LICENSES = (
+    'libusb-LGPL-2.1.txt',
+    'usbredir-LGPL-2.1.txt',
+    'QEMU-GPL-2.0.txt',
+    'THIRD_PARTY_NOTICES.md',
+)
+
+
+def verify_usb_runtime(app: Path, runtime: Path, *, require_helper: bool = False, forbid_helper: bool = False) -> None:
+    """Verify static libusb/usbredir QEMU linkage, usb-redir support, notices, and USB helper policy."""
+    qemu = runtime / 'bin/qemu-system-x86_64'
+    if not qemu.is_file():
+        raise RuntimeError(f'Missing QEMU executable in runtime: {qemu}')
+    build_usb_deps.verify_qemu_linkage(qemu, bundle=app)
+
+    clean_env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': os.environ.get('HOME', '/tmp')}
+    usb_help = subprocess.run([str(qemu), '-device', 'usb-redir,help'],
+                              env=clean_env, capture_output=True, text=True)
+    if usb_help.returncode != 0 or 'chardev' not in (usb_help.stdout + usb_help.stderr):
+        raise RuntimeError(f'Packaged QEMU lacks usb-redir support:\n{usb_help.stdout}\n{usb_help.stderr}')
+
+    licenses_dir = app / 'Contents/Resources/Licenses'
+    for name in REQUIRED_USB_LICENSES:
+        notice = licenses_dir / name
+        if not notice.is_file() or not notice.stat().st_size:
+            raise RuntimeError(f'Missing required license/notice file in bundle: {notice}')
+
+    info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+    privileged = info.get('SMPrivilegedExecutables') or {}
+    legacy_helper = app / 'Contents/Library/LaunchServices' / LEGACY_USB_HELPER_LABEL
+    if legacy_helper.exists() or LEGACY_USB_HELPER_LABEL in privileged:
+        raise RuntimeError(f'Legacy USB helper identifier {LEGACY_USB_HELPER_LABEL} found in bundle')
+
+    helper = app / 'Contents/Library/LaunchServices' / USB_HELPER_LABEL
+    if helper.exists():
+        if forbid_helper:
+            raise RuntimeError(f'Unexpected USB helper embedded when forbidden: {helper}')
+        run('codesign', '--verify', '--strict', helper)
+        for dep in build_usb_deps.otool_deps(helper):
+            build_usb_deps.reject_dynamic_usb(helper, dep)
+            if not build_usb_deps.is_system_dep(dep):
+                raise RuntimeError(f'Non-system dependency in privileged USB helper {helper}: {dep}')
+        helper_req = privileged.get(USB_HELPER_LABEL)
+        if not helper_req or not info.get('VIMUSBHelperSourceHash'):
+            raise RuntimeError('Embedded USB helper missing SMPrivilegedExecutables or VIMUSBHelperSourceHash in Info.plist')
+        run('codesign', '--verify', '--strict', '-R', '=' + helper_req, helper)
+    else:
+        if require_helper:
+            raise RuntimeError(f'Required privileged USB helper missing: {helper}')
+        if USB_HELPER_LABEL in privileged or 'VIMUSBHelperSourceHash' in info:
+            raise RuntimeError('Bundle omits USB helper binary but retains SMPrivilegedExecutables or VIMUSBHelperSourceHash')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, required=True)
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--configuration', choices=('Release', 'Debug'), required=True)
+    parser.add_argument('--usb-helper', choices=('auto', 'require', 'skip'), default='auto',
+                        help='USB helper expectation for Virtual Aero Glass arm64 bundles')
     args = parser.parse_args()
     app = args.app
     runtime = app/'Contents/Resources/Runtime'
     if (runtime/'ResearchRuntime.plist').exists():
         raise RuntimeError('A research-only app cannot be packaged as a release')
+    if not (runtime/'Packaging.plist').exists() and (app/'Contents/MacOS/Virtual Aero Glass').is_file():
+        info = plistlib.loads((app/'Contents/Info.plist').read_bytes())
+        if not info.get('LSMinimumSystemVersion'):
+            raise RuntimeError('App bundle is missing LSMinimumSystemVersion')
+        run('codesign', '--verify', '--deep', '--strict', app)
+        for path in (app/'Contents/MacOS/Virtual Aero Glass', runtime/'bin/qemu-system-x86_64', runtime/'bin/qemu-img'):
+            if not path.is_file():
+                raise RuntimeError(f'Missing required Virtual Aero Glass binary: {path}')
+            if 'arm64' not in set(run('lipo', '-archs', path).split()):
+                raise RuntimeError(f'Expected arm64 architecture in {path}')
+            if args.configuration == 'Release':
+                entitlements = subprocess.run(['codesign', '-d', '--entitlements', ':-', str(path)],
+                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+                if b'cross-architecture-support' in entitlements or b'get-task-allow' in entitlements:
+                    raise RuntimeError(f'Development/restricted entitlement in shipped executable: {path.name}')
+        verify_usb_runtime(app, runtime,
+                           require_helper=(args.usb_helper == 'require'),
+                           forbid_helper=(args.usb_helper == 'skip'))
+        for path in app.rglob('*'):
+            if path.is_file() and path.suffix.lower() in ('.p12', '.pfx', '.keychain', '.keychain-db'):
+                raise RuntimeError('Private credential file in app: ' + path.name)
+        print('Verified: Virtual Aero Glass arm64 app, static QEMU usb-redir linkage, LGPL-2.1/GPLv2 notices, and USB helper policy.')
+        return
     receipt = plistlib.loads((runtime/'Packaging.plist').read_bytes())
     info = plistlib.loads((app/'Contents/Info.plist').read_bytes())
     if (info.get('LSMinimumSystemVersion') != LAUNCH_MINIMUM or
@@ -182,7 +270,7 @@ def main():
              runtime/'HostInstall/mountainlion-cache', runtime/'HostInstall/mavericks-cache',
              runtime/'HostInstall/yosemite-cache', runtime/'HostInstall/elcapitan-cache', runtime/'HostInstall/sierra-cache',
              runtime/'HostInstall/highsierra-cache', runtime/'HostInstall/mojave-cache', runtime/'HostInstall/catalina-cache',
-             app/'Contents/Library/LaunchServices/com.mac.virtualintelmac.usb-helper',
+             app/'Contents/Library/LaunchServices/com.hongyus.virtualaeroglass.usb-helper',
              app/'Contents/Library/LaunchServices/com.mac.virtualintelmac.network-helper']
     for path in hosts:
         architectures = set(run('lipo', '-archs', path).split())
@@ -222,6 +310,7 @@ def main():
     tiger=runpy.run_path(str(args.source/'scripts/package-tiger-guest-support.py'))['verify'](runtime/'OpenGLGuests/tiger',args.source,packaged=True)
     if receipt.get('TigerGuestSupport')!=tiger:
         raise RuntimeError('Tiger native support packaging receipt mismatch')
+    verify_usb_runtime(app, runtime, require_helper=(args.usb_helper != 'skip'), forbid_helper=(args.usb_helper == 'skip'))
     # A build must not accidentally copy the private key or local receipts into
     # the app. The helper policy contains only a public certificate fingerprint.
     for path in app.rglob('*'):

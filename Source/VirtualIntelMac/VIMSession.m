@@ -3708,22 +3708,29 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             else {if(!self.usbAttached)self.usbAttached=[NSMutableDictionary new];self.usbAttached[identifier]=selected[@"Name"];}
         }finish(error?@{@"Error":error.localizedDescription}:@{@"Attached":self.usbAttached?:@{}});};
         if([command[@"Action"] isEqual:@"usb-disconnect"]){[self.usbClient disconnectDevice:identifier control:self.control completion:done];return;}
-        NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
-        for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
-        NSError *error=nil;NSDictionary *storage=VIMHostUSBStorageInfo(selected,protected,&error);
-        if(!storage||[storage[@"Protected"] boolValue]){done(error?:VIMSessionError(@"The selected USB device contains the app or a virtual Mac library."));return;}
-        void (^connect)(void)=^{[self.usbClient prepareWithCompletion:^(NSError *failure){if(failure){done(failure);return;}
-            [self.usbClient connectDevice:selected processID:self.task.processIdentifier directory:self.runtimeDirectory control:self.control completion:done];
-        }];};
-        BOOL mounted=[storage[@"MountedVolumes"] count]>0;
-        if(mounted&&![command[@"Unmount"] isEqual:@YES]){done(VIMSessionError(@"Explicit normal-unmount confirmation is required."));return;}
-        VIMHostRequestUSBStorageAccess(selected,protected,^(NSError *failure){
-            if(failure){done(failure);return;}
-            if(!self.task.running){done(VIMSessionError(@"This virtual Mac has stopped."));return;}
-            // Developer harness can confirm only normal unmount, never force.
-            if(mounted)VIMHostReleaseUSBDisks(selected,protected,NO,^(NSError *error){if(error)done(error);else connect();});
-            else connect();
-        });return;
+        [self ensureUSBClient];
+        [self.usbClient verifyGuestRunningWithControl:self.control completion:^(NSError *runError){
+            if(runError){done(runError);return;}
+            NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+            for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
+            NSError *error=nil;NSDictionary *storage=VIMHostUSBStorageInfo(selected,protected,&error);
+            if(!storage||[storage[@"Protected"] boolValue]){done(error?:VIMSessionError(@"The selected USB device contains the app or a virtual Mac library."));return;}
+            void (^connect)(void)=^{[self.usbClient prepareWithCompletion:^(NSError *failure){if(failure){done(failure);return;}
+                [self.usbClient connectDevice:selected processID:self.task.processIdentifier directory:self.runtimeDirectory control:self.control completion:done];
+            }];};
+            BOOL mounted=[storage[@"MountedVolumes"] count]>0;
+            if(mounted&&![command[@"Unmount"] isEqual:@YES]){done(VIMSessionError(@"Explicit normal-unmount confirmation is required."));return;}
+            VIMHostRequestUSBStorageAccess(selected,protected,^(NSError *failure){
+                if(failure){done(failure);return;}
+                if(!self.task.running){done(VIMSessionError(@"This virtual Mac has stopped."));return;}
+                [self.usbClient verifyGuestRunningWithControl:self.control completion:^(NSError *stillRunningError){
+                    if(stillRunningError){done(stillRunningError);return;}
+                    // Developer harness can confirm only normal unmount, never force.
+                    if(mounted)VIMHostReleaseUSBDisks(selected,protected,NO,^(NSError *error){if(error)done(error);else connect();});
+                    else connect();
+                }];
+            });
+        }];return;
     }
     if([command[@"Action"] isEqual:@"insert-disc"]) {
         NSString *path=command[@"Path"];
@@ -5932,48 +5939,78 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }];
         return;
     }
-    NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
-    for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
-    NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
-    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Aero Glass, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
-    void (^connect)(void)=^{
-        VIMSession *session=weakSelf;if(!session.task.running)return;
-        session.usbOperationPending=YES;
-        [session ensureUSBClient];
-        [session.usbClient prepareWithCompletion:^(NSError *error){
-            if(error||!weakSelf.task.running){weakSelf.usbOperationPending=NO;if(error)VIMPresentError(error,weakSelf.window);return;}
-            [weakSelf.usbClient connectDevice:device processID:weakSelf.task.processIdentifier directory:weakSelf.runtimeDirectory control:weakSelf.control completion:^(NSError *captureError){
-                weakSelf.usbOperationPending=NO;
-                if(captureError)VIMPresentError(captureError,weakSelf.window);else weakSelf.usbAttached[identifier]=device[@"Name"];
+    self.usbOperationPending=YES;
+    [self ensureUSBClient];
+    [self.usbClient verifyGuestRunningWithControl:self.control completion:^(NSError *runError){
+        VIMSession *session=weakSelf;
+        if(!session)return;
+        session.usbOperationPending=NO;
+        if(runError){VIMPresentError(runError,session.window);return;}
+        if(!session.task.running)return;
+        NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+        for(VIMSession *other in sessions.allValues)if(other.machine.URL)[protected addObject:other.machine.URL];
+        NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
+        if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Aero Glass, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first.")),session.window);return;}
+        void (^connect)(void)=^{
+            VIMSession *active=weakSelf;if(!active.task.running)return;
+            active.usbOperationPending=YES;
+            [active ensureUSBClient];
+            [active.usbClient prepareWithCompletion:^(NSError *error){
+                if(error||!weakSelf.task.running){weakSelf.usbOperationPending=NO;if(error)VIMPresentError(error,weakSelf.window);return;}
+                [weakSelf.usbClient connectDevice:device processID:weakSelf.task.processIdentifier directory:weakSelf.runtimeDirectory control:weakSelf.control completion:^(NSError *captureError){
+                    weakSelf.usbOperationPending=NO;
+                    if(captureError)VIMPresentError(captureError,weakSelf.window);else weakSelf.usbAttached[identifier]=device[@"Name"];
+                }];
             }];
-        }];
-    };
-    void (^requestAccess)(void (^)(void))=^(void (^next)(void)){
-        weakSelf.usbOperationPending=YES;
-        VIMHostRequestUSBStorageAccess(device,protected,^(NSError *error){
-            weakSelf.usbOperationPending=NO;
-            if(error){VIMPresentError(error,weakSelf.window);return;}
-            if(weakSelf.task.running)next();
-        });
-    };
-    if(![storage[@"MountedVolumes"] count]){requestAccess(connect);return;}
-    NSAlert *alert=[NSAlert new];alert.messageText=[NSString stringWithFormat:VIMLocalized(@"session.connect-to-this-virtual-mac", @"Connect “%@” to this virtual machine?"),device[@"Name"]];
-    alert.informativeText=VIMLocalized(@"session.its-disks-must-first-be-unmounted-from-this-mac-save", @"Its disks must first be unmounted from this Mac. Save your work on this device before continuing. They’ll be available to the virtual machine instead.");
-    [alert addButtonWithTitle:VIMLocalized(@"session.unmount-and-connect", @"Unmount and Connect")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-unmount", @"Force Unmount…")];
-    VIMPresentAlert(alert,self.window,^(NSModalResponse response){
-        if(response==NSAlertSecondButtonReturn)return;
-        void (^unmount)(BOOL)=^(BOOL force){
-            requestAccess(^{
-                weakSelf.usbOperationPending=YES;
-                [weakSelf releaseUSBDisks:device protected:protected force:force completion:^{connect();}];
+        };
+        void (^requestAccess)(void (^)(void))=^(void (^next)(void)){
+            weakSelf.usbOperationPending=YES;
+            VIMHostRequestUSBStorageAccess(device,protected,^(NSError *error){
+                VIMSession *active=weakSelf;
+                if(!active)return;
+                active.usbOperationPending=NO;
+                if(error){VIMPresentError(error,active.window);return;}
+                if(active.task.running)next();
             });
         };
-        if(response==NSAlertFirstButtonReturn){unmount(NO);return;}
-        NSAlert *confirm=[NSAlert new];confirm.messageText=[NSString stringWithFormat:VIMLocalized(@"session.force-unmount-2", @"Force unmount “%@”?"),device[@"Name"]];
-        confirm.informativeText=VIMLocalized(@"session.unsaved-changes-on-this-device-may-be-lost-close-apps", @"Unsaved changes on this device may be lost. Close apps using it first if possible.");
-        [confirm addButtonWithTitle:VIMLocalized(@"session.force-unmount-and-connect", @"Force Unmount and Connect")];[confirm addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
-        VIMPresentAlert(confirm,weakSelf.window,^(NSModalResponse answer){if(answer==NSAlertFirstButtonReturn)unmount(YES);});
-    });
+        if(![storage[@"MountedVolumes"] count]){requestAccess(connect);return;}
+        NSAlert *alert=[NSAlert new];alert.messageText=[NSString stringWithFormat:VIMLocalized(@"session.connect-to-this-virtual-mac", @"Connect “%@” to this virtual machine?"),device[@"Name"]];
+        alert.informativeText=VIMLocalized(@"session.its-disks-must-first-be-unmounted-from-this-mac-save", @"Its disks must first be unmounted from this Mac. Save your work on this device before continuing. They’ll be available to the virtual machine instead.");
+        [alert addButtonWithTitle:VIMLocalized(@"session.unmount-and-connect", @"Unmount and Connect")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-unmount", @"Force Unmount…")];
+        VIMPresentAlert(alert,session.window,^(NSModalResponse response){
+            if(response==NSAlertSecondButtonReturn)return;
+            void (^unmount)(BOOL)=^(BOOL force){
+                if(!weakSelf.task.running)return;
+                weakSelf.usbOperationPending=YES;
+                [weakSelf ensureUSBClient];
+                [weakSelf.usbClient verifyGuestRunningWithControl:weakSelf.control completion:^(NSError *stillRunningError){
+                    VIMSession *active=weakSelf;
+                    if(!active)return;
+                    active.usbOperationPending=NO;
+                    if(stillRunningError){VIMPresentError(stillRunningError,active.window);return;}
+                    if(!active.task.running)return;
+                    requestAccess(^{
+                        VIMSession *ready=weakSelf;
+                        if(!ready||!ready.task.running)return;
+                        ready.usbOperationPending=YES;
+                        [ready ensureUSBClient];
+                        [ready.usbClient verifyGuestRunningWithControl:ready.control completion:^(NSError *postAuthError){
+                            VIMSession *live=weakSelf;
+                            if(!live)return;
+                            if(postAuthError){live.usbOperationPending=NO;VIMPresentError(postAuthError,live.window);return;}
+                            if(!live.task.running){live.usbOperationPending=NO;return;}
+                            [live releaseUSBDisks:device protected:protected force:force completion:^{connect();}];
+                        }];
+                    });
+                }];
+            };
+            if(response==NSAlertFirstButtonReturn){unmount(NO);return;}
+            NSAlert *confirm=[NSAlert new];confirm.messageText=[NSString stringWithFormat:VIMLocalized(@"session.force-unmount-2", @"Force unmount “%@”?"),device[@"Name"]];
+            confirm.informativeText=VIMLocalized(@"session.unsaved-changes-on-this-device-may-be-lost-close-apps", @"Unsaved changes on this device may be lost. Close apps using it first if possible.");
+            [confirm addButtonWithTitle:VIMLocalized(@"session.force-unmount-and-connect", @"Force Unmount and Connect")];[confirm addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+            VIMPresentAlert(confirm,weakSelf.window,^(NSModalResponse answer){if(answer==NSAlertFirstButtonReturn)unmount(YES);});
+        });
+    }];
 }
 - (void)releaseUSBDisks:(NSDictionary *)device protected:(NSArray *)protected force:(BOOL)force completion:(void (^)(void))completion {
     __weak VIMSession *weakSelf=self;
@@ -5987,7 +6024,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMPresentAlert(alert,session.window,^(NSModalResponse answer){
             if(answer==NSAlertSecondButtonReturn&&weakSelf.task.running) {
                 weakSelf.usbOperationPending=YES;
-                [weakSelf releaseUSBDisks:device protected:protected force:YES completion:completion];
+                [weakSelf ensureUSBClient];
+                [weakSelf.usbClient verifyGuestRunningWithControl:weakSelf.control completion:^(NSError *recheckError){
+                    if(!weakSelf)return;
+                    if(recheckError){weakSelf.usbOperationPending=NO;VIMPresentError(recheckError,weakSelf.window);return;}
+                    if(!weakSelf.task.running){weakSelf.usbOperationPending=NO;return;}
+                    [weakSelf releaseUSBDisks:device protected:protected force:YES completion:completion];
+                }];
             }
         });
     });

@@ -2734,7 +2734,7 @@ int main(int argc, const char *argv[]) {
             if name.startswith(("Select compatible Xcode", "Install Homebrew", "Build host ")):
                 self.assertIn("cache-hit != 'true'", str(st.get("if", "")))
 
-        # 5. Parallel unittest runner includes all 11 host suites and every file exists.
+        # 5. Parallel unittest runner includes all 14 host suites and every file exists.
         runner_path = REPO_ROOT / "Source/scripts/run-host-unit-tests.py"
         spec_r = importlib.util.spec_from_file_location("run_host_unit_tests", runner_path)
         assert spec_r and spec_r.loader
@@ -2752,6 +2752,9 @@ int main(int argc, const char *argv[]) {
             "Source/tests/test_vag_ctl.py",
             "Source/tests/test_vim_display_metal.py",
             "Source/tests/test_express_install_ux.py",
+            "Source/tests/test_usb_archive_identity.py",
+            "Source/tests/test_usb_passthrough_packaging.py",
+            "Source/tests/test_usb_passthrough_runtime.py",
         }
         self.assertEqual(set(runner_mod.DEFAULT_SUITES), expected_suites)
         for rel in runner_mod.DEFAULT_SUITES:
@@ -2769,8 +2772,17 @@ int main(int argc, const char *argv[]) {
             (root / "Source/vendor/patches").mkdir(parents=True)
             (root / "Source/scripts").mkdir(parents=True)
             shutil.copy2(REPO_ROOT / "Source/vendor/upstream-sources.json", root / "Source/vendor/upstream-sources.json")
+            shutil.copy2(REPO_ROOT / "Source/vendor/qemu-dependency-sources.sha256", root / "Source/vendor/qemu-dependency-sources.sha256")
+            shutil.copytree(REPO_ROOT / "Source/vendor/usbredir", root / "Source/vendor/usbredir")
             shutil.copy2(REPO_ROOT / "Source/scripts/build-host-runtime.py", root / "Source/scripts/build-host-runtime.py")
             shutil.copy2(REPO_ROOT / "Source/scripts/prepare-zydis.py", root / "Source/scripts/prepare-zydis.py")
+            for usb_script in (
+                "build-universal-dependencies.py",
+                "deployment_target.py",
+                "usb_dependency_state.py",
+                "build_usb_deps.py",
+            ):
+                shutil.copy2(REPO_ROOT / "Source/scripts" / usb_script, root / "Source/scripts" / usb_script)
             for patch in (REPO_ROOT / "Source/vendor/patches").glob("*.patch"):
                 shutil.copy2(patch, root / "Source/vendor/patches" / patch.name)
 
@@ -2779,16 +2791,18 @@ int main(int argc, const char *argv[]) {
             base_keys = ck_mod.compute_cache_keys(root, "xcode-27")
             self.assertTrue(base_keys["gpu_key"].startswith("xcode-27-gpu-v2-"))
             self.assertTrue(base_keys["vtpm_key"].startswith("xcode-27-vtpm-v2-"))
+            self.assertTrue(base_keys["usb_key"].startswith("xcode-27-usb-v1-"))
             self.assertEqual(base_keys["win_wdk_key"], "windows-2022-wdk-22621-km-x86-kmdf19-v2")
             self.assertEqual(base_keys["win_winfsp_key"], "windows-2022-winfsp-2.2.26323")
             self.assertEqual(base_keys["win_yy_thunks_key"], "windows-2022-yy-thunks-v1.2.3")
 
-            # Editing build_qemu() must NOT bust either GPU or vTPM cache key.
+            # Editing build_qemu() must NOT bust GPU, vTPM, or USB cache keys.
             self.assertIn("'--enable-hmp',", orig_rt)
             rt.write_text(orig_rt.replace("'--enable-hmp',", "'--enable-hmp',\n        '--enable-debug-info',", 1), encoding="utf-8")
             qemu_keys = ck_mod.compute_cache_keys(root, "xcode-27")
             self.assertEqual(qemu_keys["gpu_key"], base_keys["gpu_key"])
             self.assertEqual(qemu_keys["vtpm_key"], base_keys["vtpm_key"])
+            self.assertEqual(qemu_keys["usb_key"], base_keys["usb_key"])
 
             # Editing build_vtpm() must bust ONLY vtpm_key, leaving gpu_key warm.
             self.assertIn("'--without-selinux',", orig_rt)

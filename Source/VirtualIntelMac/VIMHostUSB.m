@@ -3,6 +3,7 @@
 #import "VIMLibraryLocation.h"
 #import "VIMUSBClient.h"
 @import DiskArbitration;
+#include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -80,8 +81,7 @@ NSDictionary *VIMHostUSBStorageInfo(NSDictionary *device,NSArray<NSURL *> *prote
         IOObjectRelease(selected);
         if(error)*error=USBReleaseError(VIMLocalized(@"hostusb.this-mac-couldn-t-check-the-usb-device-reconnect-it", @"This Mac couldn’t check the USB device. Reconnect it and try again."));return nil;
     }IOObjectRelease(selected);
-    struct statfs *mounts=NULL;int count=getmntinfo(&mounts,MNT_NOWAIT);
-    if(count<=0){if(error)*error=USBReleaseError(VIMLocalized(@"hostusb.this-mac-s-mounted-disks-could-not-be-checked-try", @"This Mac’s mounted disks could not be checked. Try again shortly."));return nil;}
+    struct statfs *mounts=NULL;int count=getmntinfo_r_np(&mounts,MNT_NOWAIT);
     NSMutableArray *mounted=[NSMutableArray new];BOOL protected=NO;
     for(int i=0;i<count;i++)if([allMedia containsObject:@(mounts[i].f_mntfromname)]) {
         NSString *path=@(mounts[i].f_mntonname);[mounted addObject:path];
@@ -92,6 +92,8 @@ NSDictionary *VIMHostUSBStorageInfo(NSDictionary *device,NSArray<NSURL *> *prote
             if([volume.URLByResolvingSymlinksInPath.path isEqual:path]||[resolved isEqual:path]||[resolved hasPrefix:[path stringByAppendingString:@"/"]])protected=YES;
         }
     }
+    free(mounts);
+    if(count<=0){if(error)*error=USBReleaseError(VIMLocalized(@"hostusb.this-mac-s-mounted-disks-could-not-be-checked-try", @"This Mac’s mounted disks could not be checked. Try again shortly."));return nil;}
     return @{@"Disks":names,@"MountedVolumes":mounted,@"Protected":@(protected),@"StorageInterface":@(storageInterface)};
 }
 void VIMHostRequestUSBStorageAccess(NSDictionary *device,NSArray<NSURL *> *protectedURLs,void (^completion)(NSError *)) {

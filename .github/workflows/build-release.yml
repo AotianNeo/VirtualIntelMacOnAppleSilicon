@@ -337,6 +337,15 @@ jobs:
           path: Source/Build/GPU-arm64/libexec/swtpm
           key: ${{ steps.cache-keys.outputs.vtpm_key }}
 
+      - name: Cache host static USB passthrough dependencies (libusb + usbredir)
+        id: usb-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            Source/Build/USBDeps-arm64/arm64
+            Source/Build/USBDeps-arm64/.usb-inputs-sha256
+          key: ${{ steps.cache-keys.outputs.usb_key }}
+
       - name: Install Homebrew dependencies
         run: |
           BREW_PKGS=(meson ninja pkg-config zstd pixman glib libslirp sdl2 libusb openssl@3 json-glib)
@@ -437,16 +446,23 @@ jobs:
           tar_path = runner_temp / "macos-runtime.tar.gz"
           qemu_src = pathlib.Path("Source/Build/QEMU-arm64")
           gpu_src = pathlib.Path("Source/Build/GPU-arm64")
+          usb_src = pathlib.Path("Source/Build/USBDeps-arm64")
           angle_rel = pathlib.Path("ANGLE.xcarchive/Products/usr/local/lib")
 
           with tempfile.TemporaryDirectory(prefix="vag-rt-stage-", dir=runner_temp) as tmp_str:
               stage = pathlib.Path(tmp_str) / "stage"
               q_dst = stage / "Source/Build/QEMU-arm64"
               g_dst = stage / "Source/Build/GPU-arm64"
+              u_dst = stage / "Source/Build/USBDeps-arm64"
               q_dst.mkdir(parents=True)
               (g_dst / "libexec").mkdir(parents=True)
               (g_dst / "lib").mkdir(parents=True)
               (g_dst / angle_rel).mkdir(parents=True)
+              if (usb_src / "arm64").is_dir():
+                  shutil.copytree(usb_src / "arm64", u_dst / "arm64")
+                  usb_stamp = usb_src / ".usb-inputs-sha256"
+                  if usb_stamp.is_file():
+                      shutil.copy2(usb_stamp, u_dst / ".usb-inputs-sha256")
 
               for name in ("qemu-system-x86_64", "qemu-img"):
                   shutil.copy2(qemu_src / name, q_dst / name)
@@ -709,6 +725,18 @@ jobs:
           fi
           python3 Source/scripts/build-app "${BUILD_ARGS[@]}"
 
+      - name: Verify packaged Virtual Aero Glass.app (signing, static USB linkage, notices)
+        run: |
+          USB_HELPER_MODE="require"
+          if [ "$SIGNING_IDENTITY" = "-" ]; then
+            USB_HELPER_MODE="skip"
+          fi
+          python3 Source/scripts/verify-release-build.py \
+            --app "release-out/Virtual Aero Glass.app" \
+            --source Source \
+            --configuration Release \
+            --usb-helper "$USB_HELPER_MODE"
+
       - name: Notarize and staple Virtual Aero Glass.app (optional)
         env:
           APPLE_NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_B64 }}
@@ -788,9 +816,10 @@ jobs:
           fi
           python3 Source/scripts/write-release-manifest.py "${MANIFEST_ARGS[@]}"
           rm -f "$KEY_PATH"
+          cp THIRD_PARTY_NOTICES.md release-out/THIRD_PARTY_NOTICES.md
           (
             cd release-out
-            shasum -a 256 VirtualAeroGlass.dmg VirtualAeroGlass.zip VirtualAeroGlassTools.iso release-manifest.json > SHA256SUMS
+            shasum -a 256 VirtualAeroGlass.dmg VirtualAeroGlass.zip VirtualAeroGlassTools.iso THIRD_PARTY_NOTICES.md release-manifest.json > SHA256SUMS
             cat SHA256SUMS
           )
 
@@ -810,6 +839,7 @@ jobs:
             release-out/VirtualAeroGlass.dmg
             release-out/VirtualAeroGlass.zip
             release-out/VirtualAeroGlassTools.iso
+            release-out/THIRD_PARTY_NOTICES.md
             release-out/release-manifest.json
             release-out/SHA256SUMS
           retention-days: 14
@@ -833,6 +863,17 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
           elif [ -n "${{ github.event.inputs.release_tag }}" ]; then
             TAG="${{ github.event.inputs.release_tag }}"
+            if ! LS_REMOTE_OUT=$(git ls-remote "https://github.com/${{ github.repository }}.git" "refs/tags/${TAG}" "refs/tags/${TAG}^{}"); then
+              echo "Refusing to publish: failed to query existing tag $TAG on origin." >&2
+              exit 1
+            fi
+            PEELED_SHA=$(printf '%s\n' "$LS_REMOTE_OUT" | awk -v ref="refs/tags/${TAG}^{}" '$2 == ref { print $1; exit }')
+            LIGHTWEIGHT_SHA=$(printf '%s\n' "$LS_REMOTE_OUT" | awk -v ref="refs/tags/${TAG}" '$2 == ref { print $1; exit }')
+            EXISTING_SHA="${PEELED_SHA:-$LIGHTWEIGHT_SHA}"
+            if [ -n "$EXISTING_SHA" ] && [ "$EXISTING_SHA" != "$GITHUB_SHA" ]; then
+              echo "Refusing to publish: existing tag $TAG points to $EXISTING_SHA instead of built commit $GITHUB_SHA." >&2
+              exit 1
+            fi
           else
             echo "release_tag input is required when publish_release=true on manual workflow_dispatch." >&2
             exit 1
@@ -860,6 +901,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           prerelease: ${{ steps.tag.outputs.prerelease }}
           make_latest: ${{ steps.tag.outputs.make_latest }}
           generate_release_notes: true
@@ -867,5 +909,6 @@ jobs:
             dist/VirtualAeroGlass.dmg
             dist/VirtualAeroGlass.zip
             dist/VirtualAeroGlassTools.iso
+            dist/THIRD_PARTY_NOTICES.md
             dist/release-manifest.json
             dist/SHA256SUMS

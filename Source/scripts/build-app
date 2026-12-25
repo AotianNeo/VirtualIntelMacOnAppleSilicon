@@ -36,6 +36,10 @@ def main() -> int:
     parser.add_argument('--output', type=Path, help='Destination .app path (or folder with --package-release)')
     parser.add_argument('--qemu-build', type=Path, default=source / 'Build/QEMU-arm64')
     parser.add_argument('--gpu-build', type=Path, default=source / 'Build/GPU-arm64')
+    parser.add_argument('--usb-deps', type=Path, default=source / 'Build/USBDeps-arm64',
+                        help='Static arm64 libusb/usbredir dependency prefix for USBHelper')
+    parser.add_argument('--usb-helper', choices=('auto', 'require', 'skip'), default='auto',
+                        help='Embed SMJobBless USBHelper (auto: embed when --signing-identity is persistent)')
     parser.add_argument('--build-manifest', type=Path, help='build-manifest.json from build-win7-drivers.ps1 for multi-OS ISO build')
     parser.add_argument('--win7-drivers', type=Path, help='Pre-signed Win7 driver pkgNNNNN directory')
     parser.add_argument('--win7-agent', type=Path, help='Pre-built vag-agent.exe path')
@@ -54,8 +58,14 @@ def main() -> int:
                         help='Optional ECDSA P-256 PEM private key to sign VirtualAeroGlass.zip in release-manifest.json')
     parser.add_argument('--update-public-key-spki', default=os.environ.get('VAG_UPDATE_PUBLIC_KEY_SPKI', ''),
                         help='Optional base64 DER SPKI ECDSA P-256 public key to embed in Info.plist')
-    parser.add_argument('--signing-identity', default=os.environ.get('VIM_CODESIGN_IDENTITY', '-'))
+    parser.add_argument('--signing-identity', default=os.environ.get('VIM_CODESIGN_IDENTITY', '-'),
+                        help='Codesigning identity ("-", "local" for persistent self-signed dev cert, or cert name/SHA-1)')
     args = parser.parse_args()
+
+    sys.path.insert(0, str(source / 'scripts'))
+    import build_signing
+    cert_info = build_signing.resolve_certificate(source, args.signing_identity)
+    args.signing_identity = cert_info.fingerprint
 
     release_version = args.marketing_version.strip()
     if release_version.startswith('v') and len(release_version) > 1 and release_version[1].isdigit():
@@ -135,9 +145,7 @@ def main() -> int:
                 shutil.rmtree(target)
             target.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(['/usr/bin/ditto', str(built_app), str(target)], check=True)
-        sign_cmd = ['codesign', '--force', '--sign', args.signing_identity or '-']
-        if (args.signing_identity or '-') == '-':
-            sign_cmd.append('--timestamp=none')
+        sign_cmd = build_signing.codesign_flags(cert_info)
         subprocess.run(sign_cmd + [str(target)], check=True)
         print(f'UI-only build ready: {target}')
         return 0
@@ -159,7 +167,9 @@ def main() -> int:
         '--output', str(out_app),
         '--qemu-build', str(args.qemu_build),
         '--gpu-build', str(args.gpu_build),
-        '--signing-identity', args.signing_identity or '-',
+        '--usb-deps', str(args.usb_deps),
+        '--usb-helper', args.usb_helper,
+        '--signing-identity', args.signing_identity,
     ]
     if args.build_manifest:
         pkg_cmd += ['--build-manifest', str(args.build_manifest)]
@@ -201,7 +211,7 @@ def main() -> int:
                 '--app', str(out_app),
                 '--output', str(dmg_path),
                 '--volume-name', 'Virtual Aero Glass',
-                '--signing-identity', args.signing_identity or '-',
+                '--signing-identity', args.signing_identity,
             ]
             subprocess.run(dmg_cmd, check=True)
             dmg_sha = hashlib.sha256(dmg_path.read_bytes()).hexdigest()

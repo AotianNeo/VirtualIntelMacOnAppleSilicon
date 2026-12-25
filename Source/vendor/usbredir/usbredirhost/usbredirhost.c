@@ -5,6 +5,9 @@
    Red Hat Authors:
    Hans de Goede <hdegoede@redhat.com>
 
+   Modified 2026-12-25 by Virtual Aero Glass contributors: map libusb
+   SuperSpeedPlus (10 Gbps / 20 Gbps) speeds to usb_redir_speed_super.
+
    This library is free software; you can redistribute it and/or
    modify it under the terms of the GNU Lesser General Public
    License as published by the Free Software Foundation; either
@@ -424,6 +427,15 @@ static void usbredirhost_send_device_connect(struct usbredirhost *host)
     case LIBUSB_SPEED_HIGH:
         device_connect.speed = usb_redir_speed_high; break;
     case LIBUSB_SPEED_SUPER:
+#if LIBUSB_API_VERSION >= 0x01000106 /* libusb 1.0.22 */
+    case LIBUSB_SPEED_SUPER_PLUS:
+#endif
+    /* 1.0.28 added Gen 2x2 and the SSPlus descriptor together, but
+     * shared 1.0.27's API version until the bump in 1.0.29. */
+#if LIBUSB_API_VERSION >= 0x0100010B || \
+    (LIBUSB_API_VERSION == 0x0100010A && defined(LIBUSB_BT_SSPLUS_USB_DEVICE_CAPABILITY_SIZE))
+    case LIBUSB_SPEED_SUPER_PLUS_X2:
+#endif
         device_connect.speed = usb_redir_speed_super; break;
     default:
         device_connect.speed = usb_redir_speed_unknown;

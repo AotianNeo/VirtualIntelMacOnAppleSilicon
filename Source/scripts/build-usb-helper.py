@@ -10,17 +10,17 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from usb_dependency_state import usb_inputs_hash
+import build_signing
+import build_usb_deps
 import build_freshness as freshness
 
-LABEL = 'com.mac.virtualintelmac.usb-helper'
+LABEL = 'com.hongyus.virtualaeroglass.usb-helper'
 
 
 def static_archive_hash(path):
@@ -52,36 +52,27 @@ def static_archive_hash(path):
     return digest.digest()
 
 
-def build(source, app, identity, dependencies=None, kind='usb'):
-    from build_signing import resolve_identity
-    identity = resolve_identity(source, identity)
+def build(source, app, identity, dependencies=None, kind='usb', archs=('arm64', 'x86_64'),
+          check_freshness=True):
+    cert_info = build_signing.resolve_certificate(source, identity)
     if kind not in ('usb', 'network'):
         raise ValueError('Unknown privileged service')
+    archs = tuple(archs)
+    if not archs:
+        raise ValueError('At least one helper architecture is required')
     label = LABEL if kind == 'usb' else 'com.mac.virtualintelmac.network-helper'
     folder = source/('USBHelper' if kind == 'usb' else 'NetworkHelper')
     token = kind.upper()
-    if identity == '-' or not identity:
-        raise RuntimeError('USB helper requires a persistent signing identity, not an ad-hoc signature.')
-    fingerprint = identity
-    if not re.fullmatch(r'[a-fA-F0-9]{40}', fingerprint):
-        identities = subprocess.check_output(['security', 'find-identity', '-v', '-p', 'codesigning'], text=True)
-        matches = re.findall(r'\b([A-Fa-f0-9]{40})\s+"'+re.escape(identity)+'"', identities)
-        if len(matches) != 1:
-            raise RuntimeError('Select one unambiguous codesigning identity for the USB helper.')
-        fingerprint = matches[0]
-    fingerprint = fingerprint.upper()
     app_id = plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleIdentifier']
-    if not re.fullmatch(r'[A-Za-z0-9.-]+', app_id):
-        raise RuntimeError('Invalid application identifier')
-    client_requirement = f'identifier "{app_id}" and certificate leaf = H"{fingerprint}"'
-    helper_requirement = f'identifier "{label}" and certificate leaf = H"{fingerprint}"'
+    client_requirement, helper_requirement = build_signing.build_smjobbless_requirements(
+        app_id, label, cert_info)
     deps = Path(dependencies or source/'Build/UniversalDependencies').resolve()
-    if kind == 'usb':
+    if kind == 'usb' and check_freshness:
         deps = freshness.ensure_dependencies(source, deps)
-    for arch in (('arm64', 'x86_64') if kind == 'usb' else ()):
+    for arch in (archs if kind == 'usb' else ()):
         for name in ('libusb-1.0.a', 'libusbredirhost.a', 'libusbredirparser.a'):
             if not (deps/arch/'lib'/name).is_file():
-                raise RuntimeError('Build universal dependencies (including usbredir) before packaging.')
+                raise RuntimeError(f'Build USB dependencies (including usbredir) for {arch} before packaging: missing {deps/arch/"lib"/name}')
     inputs = [folder/'main.m', folder/f'VIM{kind.title()}Protocol.h', Path(__file__).resolve()] if kind == 'network' else [folder/'main.m', folder/'VIMUSBProtocol.h', folder/'VIMUSBDevicePolicy.h', folder/'VIMUSBPolicyProbe.h', folder/'VIMUSBPluginProbe.h', Path(__file__).resolve()]
     inputs.append(source/'compat/VIMHelperXPC.h')
     digest = hashlib.sha256()
@@ -91,7 +82,7 @@ def build(source, app, identity, dependencies=None, kind='usb'):
         # The installed service statically contains these backends. A source-
         # only handshake otherwise incorrectly accepts an old installed helper
         # after a usbredir/libusb fix, even though the bundled service changed.
-        for arch in ('arm64', 'x86_64'):
+        for arch in archs:
             for name in ('libusb-1.0.a', 'libusbredirhost.a', 'libusbredirparser.a'):
                 digest.update((arch+'/'+name).encode())
                 digest.update(static_archive_hash(deps/arch/'lib'/name))
@@ -109,12 +100,12 @@ def build(source, app, identity, dependencies=None, kind='usb'):
             f'#define VIM_{token}_CLIENT_REQUIREMENT @'+json.dumps(client_requirement)+'\n'
             f'#define VIM_{token}_SOURCE_HASH @'+json.dumps(source_hash)+'\n')
         helper_info = {
-            'CFBundleIdentifier': label, 'CFBundleName': 'Virtual Intel Mac '+kind.title()+' Helper',
+            'CFBundleIdentifier': label, 'CFBundleName': 'Virtual Aero Glass '+('USB' if kind == 'usb' else kind.title())+' Helper',
             'CFBundleVersion': version, 'CFBundleShortVersionString': '1.0',
             'SMAuthorizedClients': [client_requirement],
         }
         if kind == 'usb':
-            helper_info['NSRemovableVolumesUsageDescription'] = 'Connect the USB drive you selected to your virtual Mac.'
+            helper_info['NSRemovableVolumesUsageDescription'] = 'Connect the USB drive you selected to your Windows virtual machine.'
         (work/'Info.plist').write_bytes(plistlib.dumps(helper_info))
         (work/'Launchd.plist').write_bytes(plistlib.dumps({
             'Label': label, 'MachServices': {label: True}, 'UserName': 'root',
@@ -122,7 +113,7 @@ def build(source, app, identity, dependencies=None, kind='usb'):
             'AssociatedBundleIdentifiers': [app_id],
         }))
         slices = []
-        for arch in ('arm64', 'x86_64'):
+        for arch in archs:
             prefix = deps/arch
             output = work/arch
             libraries = [str(prefix/'lib/libusbredirhost.a'), str(prefix/'lib/libusbredirparser.a'), str(prefix/'lib/libusb-1.0.a')] if kind == 'usb' else ['-framework', 'vmnet']
@@ -136,18 +127,21 @@ def build(source, app, identity, dependencies=None, kind='usb'):
                 '-Wl,-sectcreate,__TEXT,__launchd_plist,'+str(work/'Launchd.plist'),
                 '-o', str(output)], check=True)
             slices.append(output)
-        subprocess.run(['lipo', '-create', *map(str, slices), '-output', str(destination)], check=True)
+        if len(slices) == 1:
+            shutil.copyfile(slices[0], destination)
+        else:
+            subprocess.run(['lipo', '-create', *map(str, slices), '-output', str(destination)], check=True)
     destination.chmod(0o755)
-    subprocess.run(['codesign', '--force', '--sign', identity, '--identifier', label, '--timestamp=none', str(destination)], check=True)
+    sign_cmd = build_signing.codesign_flags(cert_info) + ['--identifier', label]
+    subprocess.run([*sign_cmd, str(destination)], check=True)
     subprocess.run(['codesign', '--verify', '--strict', '-R', '='+helper_requirement, str(destination)], check=True)
     info_path = app/'Contents/Info.plist'
     info = plistlib.loads(info_path.read_bytes())
     info.setdefault('SMPrivilegedExecutables', {})[label] = helper_requirement
     info['VIM'+('USB' if kind == 'usb' else 'Network')+'HelperSourceHash'] = source_hash
     info_path.write_bytes(plistlib.dumps(info))
-    notices = app/'Contents/Resources/Licenses'
-    notices.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source/'vendor/usbredir/COPYING.LIB', notices/'usbredir-LGPL-2.1.txt')
+    if kind == 'usb':
+        build_usb_deps.stage_usb_licenses(source, app, deps)
     result = {'Protocol': 2, 'SourceHash': source_hash, 'SigningRequirement': helper_requirement, 'Version': version}
     receipt_path = app/'Contents/Resources/Runtime/Packaging.plist'
     if receipt_path.is_file():

@@ -8,6 +8,7 @@
 #import <os/log.h>
 #include <libusb.h>
 #include <usbredirhost.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/mount.h>
@@ -43,7 +44,7 @@ static NSDictionary *ResolveDevice(NSDictionary *identity,NSError **error) {
            ![Property(device,CFSTR("idVendor")) isEqual:identity[@"VendorID"]]||
            ![Property(device,CFSTR("idProduct")) isEqual:identity[@"ProductID"]])continue;
         if(VIMUSBIsInternal(device)||[Property(device,CFSTR("bDeviceClass")) integerValue]==9) {
-            *error=VIMUSBError(@"Built-in USB devices and hubs cannot be assigned to a virtual Mac.");continue;
+            *error=VIMUSBError(@"Built-in USB devices and hubs cannot be assigned to a virtual machine.");continue;
         }
         NSMutableSet *disks=[NSMutableSet new];io_iterator_t descendants=0;
         if(IORegistryEntryCreateIterator(device,kIOServicePlane,kIORegistryIterateRecursively,&descendants)!=KERN_SUCCESS) {
@@ -58,9 +59,10 @@ static NSDictionary *ResolveDevice(NSDictionary *identity,NSError **error) {
         IOObjectRelease(descendants);
         // Independently refuse all mounted storage. The unprivileged app may
         // normally eject a selected disk, but root never unmounts or opens one.
-        struct statfs *mounts=NULL;int count=getmntinfo(&mounts,MNT_NOWAIT);BOOL mounted=count<=0;
+        struct statfs *mounts=NULL;int count=getmntinfo_r_np(&mounts,MNT_NOWAIT);BOOL mounted=count<=0;
         for(int i=0;i<count;i++)if([disks containsObject:@(mounts[i].f_mntfromname)])mounted=YES;
-        if(mounted){*error=VIMUSBError(@"Eject this device’s disks on this Mac before connecting it to the virtual Mac.");continue;}
+        free(mounts);
+        if(mounted){*error=VIMUSBError(@"Eject this device’s disks on this Mac before connecting it to the virtual machine.");continue;}
         NSNumber *address=Property(device,CFSTR("USB Address"));
         if(!NumberInRange(address,127)){*error=VIMUSBError(@"The USB device was disconnected.");continue;}
         resolved=@{@"LocationID":identity[@"LocationID"],@"VendorID":identity[@"VendorID"],@"ProductID":identity[@"ProductID"],
@@ -161,11 +163,11 @@ static int USBWrite(void *context,uint8_t *bytes,int count) {
         if(available>0&&(pending.revents&POLLIN)){_socket=accept(listener,NULL,NULL);break;}
         if(available<0||pending.revents&(POLLHUP|POLLERR|POLLNVAL))break;
     }
-    if(_socket<0){failure=VIMUSBError(@"The virtual Mac did not connect to its USB service. Try connecting the device again.");goto finished;}
+    if(_socket<0){failure=VIMUSBError(@"The virtual machine did not connect to its USB service. Try connecting the device again.");goto finished;}
     uid_t uid;gid_t gid;pid_t peer=0;optionLength=sizeof(peer);struct proc_bsdinfo child;
     if(getpeereid(_socket,&uid,&gid)||uid!=self.clientUID||getsockopt(_socket,SOL_LOCAL,LOCAL_PEERPID,&peer,&optionLength)||peer!=self.childPID||
        proc_pidinfo(peer,PROC_PIDTBSDINFO,0,&child,sizeof(child))!=sizeof(child)||child.pbi_uid!=uid||child.pbi_ppid!=(uint32_t)self.clientPID) {
-        failure=VIMUSBError(@"The USB connection does not belong to this app’s virtual Mac.");goto finished;
+        failure=VIMUSBError(@"The USB connection does not belong to this app’s virtual machine.");goto finished;
     }
     int noSignal=1;setsockopt(_socket,SOL_SOCKET,SO_NOSIGPIPE,&noSignal,sizeof(noSignal));fcntl(_socket,F_SETFL,O_NONBLOCK);fcntl(_socket,F_SETFD,FD_CLOEXEC);
     device=ResolveDevice(self.identity,&failure);
@@ -190,7 +192,7 @@ static int USBWrite(void *context,uint8_t *bytes,int count) {
     if(!handle){if(!failure)failure=VIMUSBError(@"The USB device disappeared before it could be connected.");goto finished;}
     // usbredirhost takes ownership, including on failure. Its normal Darwin
     // libusb capture path runs here as root, never inside the emulator.
-    host=usbredirhost_open(usb,handle,USBLog,USBRead,USBWrite,(__bridge void *)self,"Virtual Intel Mac USB",
+    host=usbredirhost_open(usb,handle,USBLog,USBRead,USBWrite,(__bridge void *)self,"Virtual Aero Glass USB",
         self.traceStorageMetadata?usbredirparser_info:usbredirparser_warning,
         self.traceStorageMetadata?usbredirhost_fl_scsi_metadata:0);handle=NULL;
     if(!host){failure=VIMUSBError([NSString stringWithFormat:@"This Mac could not release the USB device. %@%@",self.transportFailure?:@"",self.backendFailure?[@" " stringByAppendingString:self.backendFailure]:@""]);goto finished;}
@@ -254,15 +256,19 @@ finished:
     @synchronized(self){for(VIMUSBWorker *worker in self.workers.allValues)@synchronized(worker){if(worker.failure)status[@"LastConnectionError"]=worker.failure.localizedDescription;}}
     reply(status);
 }
+- (NSError *)consoleUserError {
+    struct stat console;
+    if(stat("/dev/console",&console)||console.st_uid!=self.clientUID)
+        return VIMUSBError(@"Sign in to this Mac before connecting USB devices.");
+    return nil;
+}
 - (void)checkStorageInterface:(NSDictionary *)identity inUserSession:(BOOL)userSession reply:(void (^)(NSDictionary *,NSError *))reply {
     if(![identity isKindOfClass:NSDictionary.class]||!NumberInRange(identity[@"LocationID"],UINT32_MAX)||
        !NumberInRange(identity[@"VendorID"],UINT16_MAX)||!NumberInRange(identity[@"ProductID"],UINT16_MAX)) {
         reply(nil,VIMUSBError(@"The USB device identity is invalid."));return;
     }
-    struct stat console;
-    if(stat("/dev/console",&console)||console.st_uid!=self.clientUID) {
-        reply(nil,VIMUSBError(@"Sign in to this Mac before checking USB access."));return;
-    }
+    NSError *accessError=[self consoleUserError];
+    if(accessError){reply(nil,accessError);return;}
     // Only our root-owned installed executable and numerical device identity.
     // No client-supplied paths, commands, environment or output files.
     NSString *program=[@"/Library/PrivilegedHelperTools/" stringByAppendingString:VIM_USB_SERVICE];
@@ -290,6 +296,8 @@ finished:
 }
 - (void)beginDevice:(NSDictionary *)identity listener:(NSFileHandle *)listener processID:(NSNumber *)processID reply:(void (^)(NSString *,NSError *))reply {
     if(![identity isKindOfClass:NSDictionary.class]||![listener isKindOfClass:NSFileHandle.class]||!NumberInRange(processID,INT_MAX)) {reply(nil,VIMUSBError(@"The USB request is invalid."));return;}
+    NSError *accessError=[self consoleUserError];
+    if(accessError){reply(nil,accessError);return;}
     NSError *failure=nil;NSDictionary *current=ResolveDevice(identity,&failure);if(!current){reply(nil,failure);return;}
     // NSXPC owns the received message's descriptor lifetime. Pin a distinct
     // descriptor before returning the reply and handing work to another queue.
@@ -298,7 +306,7 @@ finished:
     fcntl(listenerFD,F_SETFD,FD_CLOEXEC);
     NSFileHandle *ownedListener=[[NSFileHandle alloc] initWithFileDescriptor:listenerFD closeOnDealloc:YES];
     @synchronized(ownershipLock){
-        if(busyLocations.count>=8||[busyLocations containsObject:identity[@"LocationID"]]){reply(nil,VIMUSBError(@"This device is already connected to a virtual Mac, or all USB connections are in use."));return;}
+        if(busyLocations.count>=8||[busyLocations containsObject:identity[@"LocationID"]]){reply(nil,VIMUSBError(@"This device is already connected to a virtual machine, or all USB connections are in use."));return;}
         [busyLocations addObject:identity[@"LocationID"]];
     }
     VIMUSBWorker *worker=[VIMUSBWorker new];worker.identity=current;worker.listener=ownedListener;

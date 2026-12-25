@@ -171,7 +171,15 @@ def compute_cache_keys(repo_root: Path, runner: str) -> dict[str, str]:
     )
     _hash_files(h_vtpm, repo_root, vtpm_patches)
 
-    # 3. Windows driver build dependency keys
+    # 3. macOS static USB passthrough dependencies (patched libusb + usbredir)
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import build_usb_deps
+
+    usb_fp = build_usb_deps.compute_usb_deps_fingerprint(repo_root / "Source")
+
+    # 4. Windows driver build dependency keys
     winfsp_ver = str(manifest["winfsp_msi"]["version"]).strip()
     if not winfsp_ver:
         raise ValueError("Missing winfsp_msi.version in Source/vendor/upstream-sources.json")
@@ -179,6 +187,7 @@ def compute_cache_keys(repo_root: Path, runner: str) -> dict[str, str]:
     return {
         "gpu_key": f"{runner}-gpu-v2-{h_gpu.hexdigest()}",
         "vtpm_key": f"{runner}-vtpm-v2-{h_vtpm.hexdigest()}",
+        "usb_key": f"{runner}-usb-v1-{usb_fp}",
         "win_wdk_key": WIN_WDK_CACHE_KEY,
         "win_winfsp_key": f"windows-2022-winfsp-{winfsp_ver}",
         "win_yy_thunks_key": WIN_YY_THUNKS_CACHE_KEY,
