@@ -6514,6 +6514,14 @@ again:
     if (!stop_now && !waiting)
         return;
     if (found && exact) {
+        // A vector taken from QEMU's APIC goes in before a stop is honoured. It is in service already, so if it left with the vCPU,
+        // QEMU could deliver a higher one first and this one would land inside that handler, above its own priority. The handler's
+        // EOI then ends the wrong vector and this one stays in service for ever. The stop comes at the handler's first boundary.
+        if (c->hybrid && c->irq_pending && if_open && rip != c->irq_shadow_rip) {
+            irq_deliver_now(rip, 0);
+            after_sync_progress = false;
+            goto again;
+        }
         if (stop_now && rip != c->irq_shadow_rip) { // the host wants the vCPU at an x86 boundary, with all state in place. Not inside sti's shadow, which resuming would lose: the next boundary will do
             c->stop_requested = 0;
             c->req_a[0] = rip;
