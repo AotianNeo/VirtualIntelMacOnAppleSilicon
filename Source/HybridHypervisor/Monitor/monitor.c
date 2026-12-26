@@ -1717,7 +1717,7 @@ _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
     if (reason == STOP_MONITOR_FAULT)
         c->req_a[5] = engine_capture_code_fault(d, PRIV_VA + OFF_CC, PRIV_VA + OFF_CC2, CC_SIZE);
     mon_unlock_all();
-    bool resumable = c->hybrid && rip && (reason == STOP_UNTRANSLATED || reason == STOP_UNSUPPORTED || reason == STOP_FALLBACK);
+    bool resumable = c->hybrid && (rip || c->fallback_irq) && (reason == STOP_UNTRANSLATED || reason == STOP_UNSUPPORTED || reason == STOP_FALLBACK);
     // A vector already taken from QEMU's APIC goes first. The instruction restarts on return from the handler, and the host never sits on
     // an interrupt it cannot see through a long stay on TCG.
     if (resumable && c->irq_pending && (c->rflags_sys & RF_IF) && rip != c->irq_shadow_rip) {
@@ -6438,6 +6438,55 @@ static void sync_host_irq(bool can_acknowledge) {
         c->irq_pending = (u32)c->req_r[0] + 1;
 }
 
+static inline bool hybrid_fast_beats_host(u32 apic_vector) {
+    return c->hybrid && apic_vector != 0 && !c->irq_pending &&
+        (!__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) ||
+         (apic_vector & 0xf0u) >= __atomic_load_n(&c->apic_irr_prio, __ATOMIC_ACQUIRE));
+}
+
+// Arbitrate waking interrupts in hybrid SVC_HLT using the same priority and
+// stop_requested rules as exit_check():
+//   1. An already-acknowledged host vector (c->irq_pending) always delivers at
+//      return RIP `next` before any stop or instruction fetch of `next`.
+//   2. Otherwise, if stop_requested is set, do not consume an unacknowledged
+//      fast IPI or acknowledge a new host IRQ (caller honours HC_BOUNDARY at hlt_rip).
+//   3. Otherwise, compare ready fast IPI vs pending host IRQ via hybrid_fast_beats_host():
+//      acknowledge and deliver host IRQ if it wins, or deliver fast IPI if it wins.
+// Returns true iff an interrupt was delivered (c->elr now points to its handler).
+static bool hlt_try_deliver_hybrid(u64 next) {
+    hv_stimer_check();
+    apic_merge_host();
+    if (c->irq_pending) {
+        irq_deliver_now(next, 0);
+        return true;
+    }
+    if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+        return false;
+    u32 vec = apic_ready_vector();
+    if (hybrid_fast_beats_host(vec)) {
+        irq_deliver_now(next, vec);
+        return true;
+    }
+    if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
+        sync_host_irq(true);
+        if (c->irq_pending) {
+            irq_deliver_now(next, 0);
+            return true;
+        }
+        if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+            return false;
+        // Host line produced no deliverable vector (spurious or masked); re-check fast IPI.
+        hv_stimer_check();
+        apic_merge_host();
+        vec = apic_ready_vector();
+        if (hybrid_fast_beats_host(vec)) {
+            irq_deliver_now(next, vec);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void exit_check(bool after_sync_progress, bool refresh_host_irq);
 
 // Reached through mon_restart with the monitor's stack reset: a stop abandons whatever called it.
@@ -6515,8 +6564,7 @@ again:
     // Do not dequeue an interrupt before a complete x86 boundary. In the
     // shadowed fallback case the pending vector must stay visible to TCG.
     bool can_acknowledge = !stop_now && if_open && found && exact && rip != c->irq_shadow_rip;
-    bool fast_beats_host = c->hybrid && apic_vector != 0 && !c->irq_pending &&
-        (!c->irq_line || (apic_vector & 0xf0u) >= __atomic_load_n(&c->apic_irr_prio, __ATOMIC_ACQUIRE));
+    bool fast_beats_host = hybrid_fast_beats_host(apic_vector);
     if (fast_beats_host) {
         if (refresh_host_irq) {
             sync_host_irq(false); // drop HVF virtual IRQ line without BQL; fast-IPI delivers in EL1
@@ -9460,67 +9508,35 @@ void mon_sync(void) {
                         me->hlt_sleep_enter_cnt = RSR(cntvct_el0);
                         stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
                     }
-                    hv_stimer_check();
-                    if (!c->irq_pending) {
-                        apic_merge_host();
-                        bool did_poll = false;
-                        if (!apic_ready_vector() &&
-                            !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
-                            !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) &&
-                            me->hlt_poll_cur > 0) {
-                            did_poll = true;
-                            __atomic_store_n(&c->hybrid_hlt_polling, 1u, __ATOMIC_SEQ_CST);
-                            u64 until = entry_cnt + me->hlt_poll_cur;
-                            u64 st_dl = hv_stimer_earliest_deadline();
-                            if (st_dl != 0 && st_dl < until)
-                                until = st_dl;
-                            while (!apic_host_irr_any() &&
-                                   !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
-                                   !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED) &&
-                                   RSR(cntvct_el0) < until)
-                                __asm__ volatile("yield");
-                            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                            __atomic_store_n(&c->hybrid_hlt_polling, 0u, __ATOMIC_SEQ_CST);
-                            hv_stimer_check();
-                            apic_merge_host();
-                        }
-                        u32 vec = apic_ready_vector();
-                        if (vec) {
-                            if (did_poll) {
-                                c->stat_hlt_polled++;
-                                me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
-                            }
-                            irq_deliver_now(next, vec);
+                    if (hlt_try_deliver_hybrid(next))
+                        break;
+                    if (!__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) && me->hlt_poll_cur > 0) {
+                        __atomic_store_n(&c->hybrid_hlt_polling, 1u, __ATOMIC_SEQ_CST);
+                        u64 until = entry_cnt + me->hlt_poll_cur;
+                        u64 st_dl = hv_stimer_earliest_deadline();
+                        if (st_dl != 0 && st_dl < until)
+                            until = st_dl;
+                        while (!apic_host_irr_any() &&
+                               !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
+                               !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED) &&
+                               RSR(cntvct_el0) < until)
+                            __asm__ volatile("yield");
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        __atomic_store_n(&c->hybrid_hlt_polling, 0u, __ATOMIC_SEQ_CST);
+                        if (hlt_try_deliver_hybrid(next)) {
+                            c->stat_hlt_polled++;
+                            me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
                             break;
                         }
-                        if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
-                            sync_host_irq(true); // HLT retires before accepting the wake interrupt
-                            if (c->irq_pending && did_poll) {
-                                c->stat_hlt_polled++;
-                                me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
-                            }
-                        }
-                    }
-                    if (c->irq_pending) { // sti; hlt with a vector already in hand: deliver at return RIP `next` before fetching `next`
-                        irq_deliver_now(next, 0);
-                        break;
                     }
                     // Flush lazy T2/FEX/x87 state once before HC_HLT so any boundary return exposes exact state.
                     t2_sync_on_trap();
                     if (c->x[R_FS] == (u64)c + 32768ULL)
                         fex_unspill_state();
                     x87_flush_fast_cache();
-                    bool hlt_boundary = false;
                     for (;;) {
-                        hv_stimer_check();
-                        apic_merge_host();
-                        if (apic_ready_vector() || c->irq_pending)
+                        if (hlt_try_deliver_hybrid(next))
                             break;
-                        if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
-                            sync_host_irq(true);
-                            if (c->irq_pending)
-                                break;
-                        }
                         if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
                             c->stop_requested = 0;
                             c->req_a[0] = hlt_rip;
@@ -9528,7 +9544,6 @@ void mon_sync(void) {
                             hostcall(HC_BOUNDARY);
                             c->fp_d_valid = 0;
                             host_resync();
-                            hlt_boundary = true;
                             break;
                         }
                         u64 st_dl = hv_stimer_earliest_deadline();
@@ -9547,7 +9562,6 @@ void mon_sync(void) {
                             // Engine.swift returned .boundary(rip: hlt_rip) and QEMU re-entered via setState(req_r[0]).
                             c->fp_d_valid = 0;
                             host_resync();
-                            hlt_boundary = true;
                             break;
                         }
                         if (c->req_r[1] == 1ULL) {
@@ -9578,25 +9592,10 @@ void mon_sync(void) {
                                 hv_stimer_check();
                             }
                         }
-                        apic_merge_host();
-                        bool woke_irq = apic_ready_vector() != 0 || c->irq_pending != 0;
+                        bool woke_irq = hlt_try_deliver_hybrid(next);
                         me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, sleep_ticks, woke_irq);
                         if (woke_irq)
                             break;
-                    }
-                    if (!hlt_boundary) {
-                        // Deliver the waking interrupt at return RIP `next` before fetching `next`:
-                        // matches x86 HLT wakeup semantics and prevents a #PF/#GP on `next` from
-                        // clearing IF while an acknowledged vector sits in irq_pending.
-                        if (c->irq_pending)
-                            irq_deliver_now(next, 0);
-                        else {
-                            u32 vec = apic_ready_vector();
-                            if (vec)
-                                irq_deliver_now(next, vec);
-                            else
-                                c->elr = translate_here(next, 0, 0, false);
-                        }
                     }
                     break;
                 }

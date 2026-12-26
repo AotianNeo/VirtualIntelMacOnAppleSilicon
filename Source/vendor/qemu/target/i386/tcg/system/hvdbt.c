@@ -40,6 +40,7 @@
 #include "system/physmem.h"
 #include "system/runstate.h"
 #include "system/tcg.h"
+#include "tcg/helper-tcg.h"
 #include "ui/console.h"
 #include "ui/vim-host-bridge.h"
 #include "ui/qemu-pixman.h"
@@ -2869,15 +2870,9 @@ static void hvdbt_run(CPUState *cs)
     case ENGINE_RUN_FALLBACK:
         if (cpu->pending_irq) {
             /* EL1 could not deliver this legacy32 gate/segment form for a vector already
-             * acknowledged into APIC ISR. Queue it directly into TCG's exception path so
-             * cpu_handle_exception() delivers it before any instruction or higher IRQ runs. */
-            CPUX86State *env = cpu_env(cs);
-            cs->exception_index = (int)(cpu->pending_irq - 1);
-            cpu->pending_irq = 0;
-            env->exception_is_int = 0;
-            env->error_code = 0;
-            env->exception_next_eip = env->eip;
-            env->old_exception = -1;
+             * acknowledged into APIC ISR. hvdbt_deliver_pending_irq() delivers it via
+             * do_interrupt_x86_hardirq(env, vec, 1) inside cpu_handle_interrupt() with
+             * jmp_env armed, before any TB or other IRQ runs. */
             cpu->transition_guard = true;
             break;
         }
@@ -3233,6 +3228,23 @@ static void *hvdbt_watchdog(void *arg)
     return NULL;
 }
 
+static bool hvdbt_deliver_pending_irq(CPUState *cs)
+{
+    if (cs->cpu_index >= HVDBT_MAX_CPUS) {
+        return false;
+    }
+    HvCpu *cpu = HV(cs);
+    if (likely(!cpu->pending_irq)) {
+        return false;
+    }
+    int vec = (int)(cpu->pending_irq - 1);
+    cpu->pending_irq = 0;
+    bql_lock();
+    do_interrupt_x86_hardirq(cpu_env(cs), vec, 1);
+    bql_unlock();
+    return true;
+}
+
 static const TcgHandoffOps hvdbt_ops = {
     .want_engine = hvdbt_want_engine,
     .select_cflags = hvdbt_select_cflags,
@@ -3242,6 +3254,7 @@ static const TcgHandoffOps hvdbt_ops = {
     .note_write = hvdbt_note_write,
     .sync_tlb_flush = hvdbt_sync_tlb_flush,
     .trip_fallback = hvdbt_trip_fallback,
+    .deliver_pending_irq = hvdbt_deliver_pending_irq,
 };
 
 static void __attribute__((constructor)) hvdbt_init(void)

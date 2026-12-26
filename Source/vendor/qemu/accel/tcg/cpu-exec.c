@@ -904,6 +904,18 @@ static inline bool icount_exit_request(CPUState *cpu)
 static inline bool cpu_handle_interrupt(CPUState *cpu,
                                         TranslationBlock **last_tb)
 {
+#ifndef CONFIG_USER_ONLY
+    if (unlikely(tcg_handoff && tcg_handoff->deliver_pending_irq) &&
+        tcg_handoff->deliver_pending_irq(cpu)) {
+        cpu->exception_index = -1;
+        *last_tb = NULL;
+        if (unlikely(cpu_single_stepping(cpu))) {
+            cpu->exception_index = EXCP_DEBUG;
+            return true;
+        }
+        return false;
+    }
+#endif
     /*
      * If we have requested custom cflags with CF_NOIRQ we should
      * skip checking here. Any pending interrupts will get picked up
