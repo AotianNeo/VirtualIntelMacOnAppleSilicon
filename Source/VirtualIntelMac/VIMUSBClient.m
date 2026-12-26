@@ -69,6 +69,17 @@ static NSString *USBQEMUOptionValue(NSString *value) {
     return [value stringByReplacingOccurrencesOfString:@"," withString:@",,"];
 }
 
+static void USBConfigureLocalSocketBuffers(int fd) {
+    if(fd<0)return;
+    const int target=512*1024;
+    int current=0;socklen_t len=sizeof(current);
+    if(getsockopt(fd,SOL_SOCKET,SO_SNDBUF,&current,&len)<0||current<target)
+        setsockopt(fd,SOL_SOCKET,SO_SNDBUF,&target,sizeof(target));
+    current=0;len=sizeof(current);
+    if(getsockopt(fd,SOL_SOCKET,SO_RCVBUF,&current,&len)<0||current<target)
+        setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&target,sizeof(target));
+}
+
 static NSDictionary *USBHelperIdentityPayload(NSDictionary *device,BOOL requireExactRegistryIfNoSerial) {
     NSMutableDictionary *payload=[NSMutableDictionary dictionaryWithDictionary:@{
         @"LocationID":device[@"LocationID"],
@@ -344,6 +355,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
             completion(VIMUSBError(VIMLocalized(@"usbclient.the-local-usb-connection-could-not-be-created", @"The local USB connection could not be created.")));return;
         }
         fcntl(fd,F_SETFD,FD_CLOEXEC);
+        USBConfigureLocalSocketBuffers(fd);
         NSFileHandle *listener=[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
         __block BOOL completed=NO,chardevAdded=NO,deviceAdded=NO,deviceUncertain=NO;__block NSString *rootSession=nil;
         void (^finalizeFailure)(NSError *)=^(NSError *error){
@@ -485,6 +497,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
         return nil;
     }
     fcntl(fd,F_SETFD,FD_CLOEXEC);
+    USBConfigureLocalSocketBuffers(fd);
     NSFileHandle *listener=[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
     NSArray<NSString *> *cliArgs=@[
         @"-chardev",[NSString stringWithFormat:@"socket,id=%@,path=%@,server=off",character,USBQEMUOptionValue(path)],
@@ -714,6 +727,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
                                 if(fd>=0)close(fd);unlink(newPath.fileSystemRepresentation);finish(captureError);return;
                             }
                             fcntl(fd,F_SETFD,FD_CLOEXEC);
+                            USBConfigureLocalSocketBuffers(fd);
                             NSFileHandle *newListener=[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
                             updateBinding(newCharacter,newPath,newListener);
                             [control execute:@"chardev-add" arguments:@{@"id":newCharacter,@"backend":@{@"type":@"socket",@"data":@{

@@ -20,6 +20,19 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
+
+static void USBConfigureSocketBuffers(int fd) {
+    if(fd<0)return;
+    const int target=512*1024;
+    int current=0;socklen_t len=sizeof(current);
+    if(getsockopt(fd,SOL_SOCKET,SO_SNDBUF,&current,&len)<0||current<target)
+        setsockopt(fd,SOL_SOCKET,SO_SNDBUF,&target,sizeof(target));
+    current=0;len=sizeof(current);
+    if(getsockopt(fd,SOL_SOCKET,SO_RCVBUF,&current,&len)<0||current<target)
+        setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&target,sizeof(target));
+}
 
 static NSMutableSet<NSNumber *> *busyLocations;
 static NSMutableDictionary<NSNumber *,id> *busyWorkers;
@@ -110,6 +123,13 @@ static NSDictionary *ResolveDevice(NSDictionary *identity,NSError **error) {
 
 @interface VIMUSBWorker : NSObject {
 @public int _socket;
+@public int _wakeReadFD;
+@public int _wakeWriteFD;
+@public pthread_mutex_t _pollLock;
+@public struct pollfd *_usbPollFDs;
+@public size_t _usbPollCount;
+@public size_t _usbPollCapacity;
+@public _Atomic BOOL _cancelledFlag;
 }
 @property NSDictionary *identity;
 @property NSFileHandle *listener;
@@ -127,7 +147,9 @@ static NSDictionary *ResolveDevice(NSDictionary *identity,NSError **error) {
 @property dispatch_group_t finishedGroup;
 @property unsigned backendInfoCount;
 - (void)run;
+- (void)runEventLoopWithContext:(libusb_context *)usb host:(struct usbredirhost *)host;
 - (void)cancel;
+- (void)wakeEventLoop;
 @end
 
 static _Thread_local void *currentUSBWorker;
@@ -165,23 +187,176 @@ static void USBLog(void *context,int level,const char *message) {
 }
 static int USBRead(void *context,uint8_t *bytes,int count) {
     VIMUSBWorker *worker=(__bridge VIMUSBWorker *)context;
+    if(atomic_load_explicit(&worker->_cancelledFlag,memory_order_relaxed))return -1;
     ssize_t result=recv(worker->_socket,bytes,count,0);
     if(result<0&&(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR))return 0;
     return result>0?(int)result:-1;
 }
 static int USBWrite(void *context,uint8_t *bytes,int count) {
     VIMUSBWorker *worker=(__bridge VIMUSBWorker *)context;
+    if(atomic_load_explicit(&worker->_cancelledFlag,memory_order_relaxed))return -1;
     ssize_t result=send(worker->_socket,bytes,count,0);
     if(result<0&&(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR))return 0;
     return result>0?(int)result:-1;
 }
+static void USBPollFDAdded(int fd,short events,void *userData) {
+    VIMUSBWorker *worker=(__bridge VIMUSBWorker *)userData;
+    if(!worker||fd<0)return;
+    pthread_mutex_lock(&worker->_pollLock);
+    BOOL updated=NO;
+    for(size_t i=0;i<worker->_usbPollCount;i++) {
+        if(worker->_usbPollFDs[i].fd==fd) {
+            worker->_usbPollFDs[i].events=events;
+            updated=YES;
+            break;
+        }
+    }
+    if(!updated) {
+        if(worker->_usbPollCount==worker->_usbPollCapacity) {
+            size_t nextCap=worker->_usbPollCapacity?worker->_usbPollCapacity*2:8;
+            struct pollfd *grown=realloc(worker->_usbPollFDs,nextCap*sizeof(*grown));
+            if(grown){worker->_usbPollFDs=grown;worker->_usbPollCapacity=nextCap;}
+        }
+        if(worker->_usbPollCount<worker->_usbPollCapacity) {
+            worker->_usbPollFDs[worker->_usbPollCount++]=(struct pollfd){fd,events,0};
+        }
+    }
+    pthread_mutex_unlock(&worker->_pollLock);
+    [worker wakeEventLoop];
+}
+static void USBPollFDRemoved(int fd,void *userData) {
+    VIMUSBWorker *worker=(__bridge VIMUSBWorker *)userData;
+    if(!worker||fd<0)return;
+    pthread_mutex_lock(&worker->_pollLock);
+    for(size_t i=0;i<worker->_usbPollCount;i++) {
+        if(worker->_usbPollFDs[i].fd==fd) {
+            worker->_usbPollFDs[i]=worker->_usbPollFDs[--worker->_usbPollCount];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&worker->_pollLock);
+    [worker wakeEventLoop];
+}
 @implementation VIMUSBWorker
-- (instancetype)init {if((self=[super init])){_socket=-1;_ready=dispatch_semaphore_create(0);_finishedGroup=dispatch_group_create();}return self;}
-- (void)cancel {@synchronized(self){self.cancelled=YES;}}
-- (BOOL)isCancelled {@synchronized(self){return self.cancelled;}}
+- (instancetype)init {
+    if((self=[super init])) {
+        _socket=-1;_wakeReadFD=-1;_wakeWriteFD=-1;
+        atomic_init(&_cancelledFlag,NO);
+        pthread_mutex_init(&_pollLock,NULL);
+        int wake[2]={-1,-1};
+        if(pipe(wake)==0) {
+            int rFlags=fcntl(wake[0],F_GETFL,0),wFlags=fcntl(wake[1],F_GETFL,0);
+            if(rFlags>=0&&wFlags>=0&&
+               fcntl(wake[0],F_SETFL,rFlags|O_NONBLOCK)==0&&
+               fcntl(wake[1],F_SETFL,wFlags|O_NONBLOCK)==0) {
+                fcntl(wake[0],F_SETFD,FD_CLOEXEC);
+                fcntl(wake[1],F_SETFD,FD_CLOEXEC);
+                _wakeReadFD=wake[0];_wakeWriteFD=wake[1];
+            } else {
+                close(wake[0]);close(wake[1]);
+            }
+        }
+        _ready=dispatch_semaphore_create(0);
+        _finishedGroup=dispatch_group_create();
+    }
+    return self;
+}
+- (void)dealloc {
+    if(_wakeReadFD>=0){close(_wakeReadFD);_wakeReadFD=-1;}
+    if(_wakeWriteFD>=0){close(_wakeWriteFD);_wakeWriteFD=-1;}
+    free(_usbPollFDs);_usbPollFDs=NULL;
+    pthread_mutex_destroy(&_pollLock);
+}
+- (void)wakeEventLoop {
+    @synchronized(self) {
+        if(_wakeWriteFD>=0) {
+            uint8_t signalByte=1;
+            ssize_t ignored=write(_wakeWriteFD,&signalByte,1);
+            (void)ignored;
+        }
+    }
+}
+- (void)cancel {
+    atomic_store_explicit(&_cancelledFlag,YES,memory_order_release);
+    @synchronized(self) {
+        self.cancelled=YES;
+        if(_wakeWriteFD>=0) {
+            uint8_t signalByte=1;
+            ssize_t ignored=write(_wakeWriteFD,&signalByte,1);
+            (void)ignored;
+        }
+    }
+}
+- (BOOL)isCancelled {return atomic_load_explicit(&_cancelledFlag,memory_order_acquire);}
+- (void)runEventLoopWithContext:(libusb_context *)usb host:(struct usbredirhost *)host {
+    struct pollfd stackFDs[16];
+    struct pollfd *pollFDs=stackFDs;
+    size_t pollCapacity=sizeof(stackFDs)/sizeof(stackFDs[0]);
+    while(!self.isCancelled) {
+        if(usbredirhost_has_data_to_write(host)&&usbredirhost_write_guest_data(host)<0)break;
+        size_t usbCount=0;
+        pthread_mutex_lock(&_pollLock);
+        size_t needed=2+_usbPollCount;
+        if(needed>pollCapacity) {
+            struct pollfd *grown=realloc(pollFDs==stackFDs?NULL:pollFDs,needed*sizeof(*pollFDs));
+            if(!grown){pthread_mutex_unlock(&_pollLock);break;}
+            pollFDs=grown;pollCapacity=needed;
+        }
+        pollFDs[0]=(struct pollfd){_socket,(short)(POLLIN|(usbredirhost_has_data_to_write(host)?POLLOUT:0)),0};
+        pollFDs[1]=(struct pollfd){_wakeReadFD,(short)(_wakeReadFD>=0?POLLIN:0),0};
+        usbCount=_usbPollCount;
+        if(usbCount>0)memcpy(pollFDs+2,_usbPollFDs,usbCount*sizeof(*pollFDs));
+        pthread_mutex_unlock(&_pollLock);
+
+        int timeoutMs=(usbCount>0&&_wakeReadFD>=0)?250:(usbCount>0?10:1);
+        BOOL libusbTimeoutExpired=NO;
+        struct timeval nextTimeout={0,0};
+        if(libusb_get_next_timeout(usb,&nextTimeout)>0) {
+            if(nextTimeout.tv_sec<0||(nextTimeout.tv_sec==0&&nextTimeout.tv_usec<=0)) {
+                libusbTimeoutExpired=YES;
+                timeoutMs=0;
+            } else {
+                int64_t ms=(int64_t)nextTimeout.tv_sec*1000+(nextTimeout.tv_usec+999)/1000;
+                if(ms<0)ms=0;
+                if(ms<timeoutMs)timeoutMs=(int)ms;
+            }
+        }
+        int available=poll(pollFDs,(nfds_t)(2+usbCount),timeoutMs);
+        if(available<0) {
+            if(errno==EINTR)continue;
+            break;
+        }
+        if(_wakeReadFD>=0&&(pollFDs[1].revents&POLLIN)) {
+            uint8_t drain[64];
+            while(read(_wakeReadFD,drain,sizeof(drain))>0){}
+            if(self.isCancelled)break;
+        }
+        if(pollFDs[0].revents&(POLLERR|POLLNVAL))break;
+        if(pollFDs[0].revents&POLLIN) {
+            if(usbredirhost_read_guest_data(host)<0)break;
+        } else if(pollFDs[0].revents&POLLHUP) {
+            break;
+        }
+        BOOL usbReady=(available==0||usbCount==0||libusbTimeoutExpired);
+        if(!usbReady) {
+            for(size_t i=0;i<usbCount;i++) {
+                if(pollFDs[2+i].revents){usbReady=YES;break;}
+            }
+        }
+        if(usbReady) {
+            struct timeval zero={0,0};
+            int result=libusb_handle_events_timeout_completed(usb,&zero,NULL);
+            if(result<0&&result!=LIBUSB_ERROR_INTERRUPTED)break;
+        }
+        if(usbredirhost_has_data_to_write(host)&&usbredirhost_write_guest_data(host)<0)break;
+        if(pollFDs[0].revents&POLLHUP)break;
+    }
+    if(pollFDs!=stackFDs)free(pollFDs);
+}
 - (void)run {
     @autoreleasepool {
     libusb_context *usb=NULL;libusb_device_handle *handle=NULL;struct usbredirhost *host=NULL;NSError *failure=nil;NSDictionary *device=nil;NSNumber *expectedSession=nil;
+    BOOL pollNotifiersInstalled=NO;
     int listener=self.listener.fileDescriptor;
     struct sockaddr_un local;socklen_t length=sizeof(local);int type=0;socklen_t optionLength=sizeof(type);
     if(getsockname(listener,(struct sockaddr *)&local,&length)||local.sun_family!=AF_UNIX||
@@ -194,10 +369,15 @@ static int USBWrite(void *context,uint8_t *bytes,int count) {
     fcntl(listener,F_SETFL,O_NONBLOCK);
     // Bound accept without blocking the service or its invalidation handlers.
     for(int ticks=0;ticks<300&&!self.isCancelled;ticks++) {
-        struct pollfd pending={listener,POLLIN,0};int available=poll(&pending,1,100);
+        struct pollfd pending[2]={{listener,POLLIN,0},{_wakeReadFD,(short)(_wakeReadFD>=0?POLLIN:0),0}};
+        int available=poll(pending,_wakeReadFD>=0?2:1,100);
         if(available<0&&errno==EINTR)continue;
-        if(available>0&&(pending.revents&POLLIN)){_socket=accept(listener,NULL,NULL);break;}
-        if(available<0||pending.revents&(POLLHUP|POLLERR|POLLNVAL))break;
+        if(_wakeReadFD>=0&&(pending[1].revents&POLLIN)) {
+            uint8_t drain[32];while(read(_wakeReadFD,drain,sizeof(drain))>0){}
+            if(self.isCancelled)break;
+        }
+        if(available>0&&(pending[0].revents&POLLIN)){_socket=accept(listener,NULL,NULL);break;}
+        if(available<0||pending[0].revents&(POLLHUP|POLLERR|POLLNVAL))break;
     }
     if(_socket<0){failure=VIMUSBError(@"The virtual machine did not connect to its USB service. Try connecting the device again.");goto finished;}
     uid_t uid;gid_t gid;pid_t peer=0;optionLength=sizeof(peer);struct proc_bsdinfo child;
@@ -206,6 +386,7 @@ static int USBWrite(void *context,uint8_t *bytes,int count) {
         failure=VIMUSBError(@"The USB connection does not belong to this app’s virtual machine.");goto finished;
     }
     int noSignal=1;setsockopt(_socket,SOL_SOCKET,SO_NOSIGPIPE,&noSignal,sizeof(noSignal));fcntl(_socket,F_SETFL,O_NONBLOCK);fcntl(_socket,F_SETFD,FD_CLOEXEC);
+    USBConfigureSocketBuffers(_socket);
     device=ResolveDevice(self.identity,&failure);
     if(!device||self.isCancelled)goto finished;
     if(libusb_init(&usb)){failure=VIMUSBError(@"The USB capture service could not start.");goto finished;}
@@ -236,18 +417,23 @@ static int USBWrite(void *context,uint8_t *bytes,int count) {
         self.traceStorageMetadata?usbredirhost_fl_scsi_metadata:0);handle=NULL;
     if(!host){failure=VIMUSBError([NSString stringWithFormat:@"This Mac could not release the USB device. %@%@",self.transportFailure?:@"",self.backendFailure?[@" " stringByAppendingString:self.backendFailure]:@""]);goto finished;}
     @synchronized(self){self.captured=YES;}dispatch_semaphore_signal(self.ready);
-    while(!self.isCancelled) {
-        struct pollfd input={_socket,POLLIN|(usbredirhost_has_data_to_write(host)?POLLOUT:0),0};
-        int available=poll(&input,1,1);
-        if(available<0&&errno==EINTR)continue;
-        if(available<0||input.revents&(POLLHUP|POLLERR|POLLNVAL))break;
-        if((input.revents&POLLIN)&&usbredirhost_read_guest_data(host)<0)break;
-        if((input.revents&POLLOUT)&&usbredirhost_write_guest_data(host)<0)break;
-        struct timeval timeout={0,0};int result=libusb_handle_events_timeout(usb,&timeout);
-        if(result<0&&result!=LIBUSB_ERROR_INTERRUPTED)break;
+    // Subscribe to libusb's event file descriptors (Darwin's internal event
+    // pipe) so completed async USB transfers wake poll() immediately rather
+    // than stalling on a 1 ms polling interval for every CBW/DATA/CSW phase.
+    libusb_set_pollfd_notifiers(usb,USBPollFDAdded,USBPollFDRemoved,(__bridge void *)self);
+    pollNotifiersInstalled=YES;
+    const struct libusb_pollfd **initialPollFDs=libusb_get_pollfds(usb);
+    if(initialPollFDs) {
+        for(size_t i=0;initialPollFDs[i];i++)
+            USBPollFDAdded(initialPollFDs[i]->fd,initialPollFDs[i]->events,(__bridge void *)self);
+        libusb_free_pollfds(initialPollFDs);
     }
+    // Flush initial hello / device_connect packets immediately before sleeping.
+    if(usbredirhost_has_data_to_write(host)&&usbredirhost_write_guest_data(host)<0)goto finished;
+    [self runEventLoopWithContext:usb host:host];
 finished:
     [self cancel];
+    if(pollNotifiersInstalled&&usb)libusb_set_pollfd_notifiers(usb,NULL,NULL,NULL);
     if(failure)NSLog(@"USB connection ended before capture: %@",failure.localizedDescription);
     @synchronized(self){if(!self.captured)self.failure=failure?:VIMUSBError(@"The USB connection was cancelled.");}
     dispatch_semaphore_signal(self.ready);
@@ -255,6 +441,13 @@ finished:
     if(usb)libusb_exit(usb);
     currentUSBWorker=NULL;
     if(_socket>=0){close(_socket);_socket=-1;}
+    @synchronized(self) {
+        if(_wakeWriteFD>=0){close(_wakeWriteFD);_wakeWriteFD=-1;}
+        if(_wakeReadFD>=0){close(_wakeReadFD);_wakeReadFD=-1;}
+    }
+    pthread_mutex_lock(&_pollLock);
+    free(_usbPollFDs);_usbPollFDs=NULL;_usbPollCount=0;_usbPollCapacity=0;
+    pthread_mutex_unlock(&_pollLock);
     [self.listener closeFile];self.listener=nil;
     @synchronized(ownershipLock){
         NSNumber *locationID=self.identity[@"LocationID"];

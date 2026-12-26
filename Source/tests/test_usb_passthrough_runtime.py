@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -138,22 +139,512 @@ int main(void) {
                            input=probe, text=True, check=True)
             subprocess.run([work / "speed"], check=True)
 
+    def test_usb_transport_event_driven_and_bulk_socket_tuning(self):
+        helper_code = HELPER.read_text()
+        self.assertIn("USBConfigureSocketBuffers(", helper_code)
+        self.assertIn("SO_SNDBUF", helper_code)
+        self.assertIn("SO_RCVBUF", helper_code)
+        self.assertIn("libusb_set_pollfd_notifiers(", helper_code)
+        self.assertIn("libusb_get_pollfds(", helper_code)
+        self.assertIn("libusb_get_next_timeout(", helper_code)
+        self.assertIn("libusbTimeoutExpired", helper_code)
+        self.assertIn("libusb_handle_events_timeout_completed(", helper_code)
+        self.assertIn("F_GETFL", helper_code)
+        self.assertIn("_wakeReadFD", helper_code)
+        self.assertIn("_wakeWriteFD", helper_code)
+        self.assertNotIn("poll(&input,1,1)", re.sub(r"\s+", "", helper_code))
+
+        client_code = (APP / "VIMUSBClient.m").read_text()
+        self.assertIn("USBConfigureLocalSocketBuffers(", client_code)
+        self.assertGreaterEqual(client_code.count("USBConfigureLocalSocketBuffers("), 4)
+
+        chardev_code = (SOURCE / "vendor/qemu/chardev/char-socket.c").read_text()
+        self.assertIn("tcp_chr_tune_unix_buffers(", chardev_code)
+        self.assertIn("TCP_CHR_BULK_READ_BUF_LEN", chardev_code)
+        self.assertIn("TCP_CHR_BULK_READ_MAX_BYTES", chardev_code)
+        self.assertIn("s->max_size > CHR_READ_BUF_LEN &&", chardev_code)
+        self.assertIn("!s->is_websock", chardev_code)
+        self.assertIn("s->ioc == QIO_CHANNEL(s->sioc)", chardev_code)
+        self.assertIn("s->read_watch_gen", chardev_code)
+        self.assertIn("g_source_is_destroyed(orig_source)", chardev_code)
+        self.assertIn("object_ref(OBJECT(chr));", chardev_code)
+        self.assertIn("object_unref(OBJECT(chr));", chardev_code)
+        self.assertIn("chr->fe != fe", chardev_code)
+        self.assertIn("had_msgfds", chardev_code)
+        self.assertIn("g_free(s->bulk_read_buf);", chardev_code)
+
+    @unittest.skipUnless(MACOS, "requires the macOS SDK")
+    def test_usb_helper_event_loop_harness(self):
+        # Compile and execute the real VIMUSBWorker event loop from USBHelper/main.m
+        # against mock libusb/usbredirhost symbols (no root, no physical USB device).
+        harness = (
+            "#define main usb_helper_orig_main\n"
+            f'#import "{HELPER}"\n'
+            "#undef main\n"
+        ) + r"""
+#include <assert.h>
+#include <stdatomic.h>
+#include <sys/time.h>
+
+static uint64_t now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)tv.tv_usec / 1000ULL;
+}
+
+typedef struct {
+    VIMUSBWorker * __unsafe_unretained worker;
+    _Atomic int read_calls;
+    _Atomic int write_calls;
+    _Atomic int handle_events_calls;
+    _Atomic int timeout_query_calls;
+    _Atomic int first_handle_at_query;
+    int libusb_pipe_r;
+    int libusb_pipe_w;
+    int extra_pipe_r;
+    int extra_pipe_w;
+    _Atomic int expired_timeout;
+    _Atomic int pending_timeout_ms;
+    _Atomic int pending_write_bytes;
+    uint8_t *write_buf;
+    size_t write_len;
+    size_t write_off;
+    _Atomic size_t guest_bytes_read;
+    _Atomic int drain_guest_until_blocked;
+    _Atomic int handle_drains_libusb_pipe;
+    _Atomic int handle_enqueues_reply;
+    _Atomic int require_extra_pipe_data;
+    _Atomic int extra_pipe_drained;
+} MockState;
+
+static MockState *G;
+
+int libusb_init(libusb_context **ctx) { (void)ctx; return 0; }
+void libusb_exit(libusb_context *ctx) { (void)ctx; }
+void libusb_set_log_cb(libusb_context *ctx, libusb_log_cb cb, int mode) { (void)ctx; (void)cb; (void)mode; }
+int libusb_set_option(libusb_context *ctx, enum libusb_option opt, ...) { (void)ctx; (void)opt; return 0; }
+ssize_t libusb_get_device_list(libusb_context *ctx, libusb_device ***list) { (void)ctx; *list = NULL; return 0; }
+void libusb_free_device_list(libusb_device **list, int unref) { (void)list; (void)unref; }
+uint8_t libusb_get_bus_number(libusb_device *dev) { (void)dev; return 0; }
+uint8_t libusb_get_device_address(libusb_device *dev) { (void)dev; return 0; }
+unsigned long libusb_get_session_data(libusb_device *dev) { (void)dev; return 0; }
+int libusb_get_device_descriptor(libusb_device *dev, struct libusb_device_descriptor *desc) { (void)dev; (void)desc; return -1; }
+int libusb_open(libusb_device *dev, libusb_device_handle **h) { (void)dev; (void)h; return -1; }
+void libusb_close(libusb_device_handle *h) { (void)h; }
+const char *libusb_error_name(int errcode) { (void)errcode; return "MOCK_ERR"; }
+void libusb_set_pollfd_notifiers(libusb_context *ctx, libusb_pollfd_added_cb a, libusb_pollfd_removed_cb r, void *ud) {
+    (void)ctx; (void)a; (void)r; (void)ud;
+}
+const struct libusb_pollfd **libusb_get_pollfds(libusb_context *ctx) { (void)ctx; return NULL; }
+void libusb_free_pollfds(const struct libusb_pollfd **pollfds) { (void)pollfds; }
+
+int libusb_get_next_timeout(libusb_context *ctx, struct timeval *tv) {
+    (void)ctx;
+    atomic_fetch_add(&G->timeout_query_calls, 1);
+    if (atomic_load(&G->expired_timeout)) {
+        tv->tv_sec = 0; tv->tv_usec = 0;
+        return 1;
+    }
+    int ms = atomic_load(&G->pending_timeout_ms);
+    if (ms > 0) {
+        tv->tv_sec = ms / 1000;
+        tv->tv_usec = (ms % 1000) * 1000;
+        return 1;
+    }
+    return 0;
+}
+
+int libusb_handle_events_timeout_completed(libusb_context *ctx, struct timeval *tv, int *completed) {
+    (void)ctx; (void)tv; (void)completed;
+    int prev = atomic_fetch_add(&G->handle_events_calls, 1);
+    if (prev == 0) {
+        atomic_store(&G->first_handle_at_query, atomic_load(&G->timeout_query_calls));
+    }
+    if (atomic_exchange(&G->expired_timeout, 0)) {
+        // Timeout processed.
+    }
+    if (atomic_load(&G->pending_timeout_ms) > 0) {
+        atomic_store(&G->pending_timeout_ms, 0);
+    }
+    int drained_extra = 0;
+    if (atomic_load(&G->handle_drains_libusb_pipe)) {
+        uint8_t tmp[64];
+        ssize_t n;
+        if (G->libusb_pipe_r >= 0) while (read(G->libusb_pipe_r, tmp, sizeof(tmp)) > 0) {}
+        if (G->extra_pipe_r >= 0) {
+            while ((n = read(G->extra_pipe_r, tmp, sizeof(tmp))) > 0) {
+                drained_extra += (int)n;
+                atomic_fetch_add(&G->extra_pipe_drained, (int)n);
+            }
+        }
+    }
+    if ((!atomic_load(&G->require_extra_pipe_data) || drained_extra > 0) &&
+        atomic_exchange(&G->handle_enqueues_reply, 0)) {
+        static uint8_t reply[4] = {'O', 'K', '!', '\n'};
+        G->write_buf = reply;
+        G->write_len = sizeof(reply);
+        G->write_off = 0;
+        atomic_store(&G->pending_write_bytes, (int)sizeof(reply));
+    }
+    return 0;
+}
+
+struct usbredirhost *usbredirhost_open(libusb_context *ctx, libusb_device_handle *h,
+    usbredirparser_log log_f, usbredirparser_read read_f, usbredirparser_write write_f,
+    void *priv, const char *ver, int verbose, int flags) {
+    (void)ctx; (void)h; (void)log_f; (void)read_f; (void)write_f; (void)priv; (void)ver; (void)verbose; (void)flags;
+    return NULL;
+}
+void usbredirhost_close(struct usbredirhost *host) { (void)host; }
+
+int usbredirhost_has_data_to_write(struct usbredirhost *host) {
+    (void)host;
+    return atomic_load(&G->pending_write_bytes) > 0 ? 1 : 0;
+}
+
+int usbredirhost_read_guest_data(struct usbredirhost *host) {
+    (void)host;
+    atomic_fetch_add(&G->read_calls, 1);
+    uint8_t buf[4096];
+    do {
+        int r = USBRead((__bridge void *)G->worker, buf, sizeof(buf));
+        if (r < 0) return -1;
+        if (r == 0) break;
+        atomic_fetch_add(&G->guest_bytes_read, (size_t)r);
+    } while (atomic_load(&G->drain_guest_until_blocked));
+    return 0;
+}
+
+int usbredirhost_write_guest_data(struct usbredirhost *host) {
+    (void)host;
+    atomic_fetch_add(&G->write_calls, 1);
+    while (G->write_off < G->write_len) {
+        int remain = (int)(G->write_len - G->write_off);
+        int w = USBWrite((__bridge void *)G->worker, G->write_buf + G->write_off, remain);
+        if (w < 0) return -1;
+        if (w == 0) break; // EAGAIN
+        G->write_off += (size_t)w;
+    }
+    atomic_store(&G->pending_write_bytes, (int)(G->write_len - G->write_off));
+    return 0;
+}
+
+static void set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    assert(fl >= 0);
+    assert(fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0);
+}
+
+int main(void) { @autoreleasepool {
+    // 1. Buffer tuning test on AF_UNIX socketpair.
+    int sp[2] = {-1, -1};
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    USBConfigureSocketBuffers(sp[0]);
+    int snd = 0, rcv = 0; socklen_t sl = sizeof(snd);
+    assert(getsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &snd, &sl) == 0 && snd >= 512 * 1024);
+    sl = sizeof(rcv);
+    assert(getsockopt(sp[0], SOL_SOCKET, SO_RCVBUF, &rcv, &sl) == 0 && rcv >= 512 * 1024);
+    close(sp[0]); close(sp[1]);
+
+    // 2. Simultaneous guest socket + libusb pollfd readiness & immediate reply flush.
+    {
+        int sock[2] = {-1, -1}, lp[2] = {-1, -1};
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sock) == 0);
+        assert(pipe(lp) == 0);
+        set_nonblock(sock[0]); set_nonblock(lp[0]); set_nonblock(lp[1]);
+        VIMUSBWorker *worker = [VIMUSBWorker new];
+        worker->_socket = sock[0];
+        MockState st = {0};
+        st.worker = worker; st.libusb_pipe_r = lp[0]; st.libusb_pipe_w = lp[1];
+        st.extra_pipe_r = -1; st.extra_pipe_w = -1;
+        atomic_store(&st.handle_drains_libusb_pipe, 1);
+        atomic_store(&st.handle_enqueues_reply, 1);
+        G = &st;
+        USBPollFDAdded(lp[0], POLLIN, (__bridge void *)worker);
+        uint8_t msg[8] = "GUESTREQ";
+        assert(write(sock[1], msg, sizeof(msg)) == (ssize_t)sizeof(msg));
+        uint8_t b = 1;
+        assert(write(lp[1], &b, 1) == 1);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        uint64_t t0 = now_ms();
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [worker runEventLoopWithContext:(libusb_context *)0x1 host:(struct usbredirhost *)0x1];
+            dispatch_semaphore_signal(done);
+        });
+        struct pollfd p = { sock[1], POLLIN, 0 };
+        assert(poll(&p, 1, 500) == 1);
+        uint8_t got[4] = {0};
+        assert(read(sock[1], got, 4) == 4 && memcmp(got, "OK!\n", 4) == 0);
+        uint64_t dt = now_ms() - t0;
+        assert(dt < 120);
+        [worker cancel];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0);
+        assert(atomic_load(&st.guest_bytes_read) == sizeof(msg));
+        assert(atomic_load(&st.handle_events_calls) >= 1);
+        close(sock[0]); close(sock[1]); close(lp[0]); close(lp[1]);
+    }
+
+    // 3. Expired libusb timeout (tv={0,0}) must fire even when guest socket is simultaneously ready.
+    {
+        int sock[2] = {-1, -1}, lp[2] = {-1, -1};
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sock) == 0);
+        assert(pipe(lp) == 0);
+        set_nonblock(sock[0]); set_nonblock(lp[0]); set_nonblock(lp[1]);
+        VIMUSBWorker *worker = [VIMUSBWorker new];
+        worker->_socket = sock[0];
+        MockState st = {0};
+        st.worker = worker; st.libusb_pipe_r = lp[0]; st.libusb_pipe_w = lp[1];
+        st.extra_pipe_r = -1; st.extra_pipe_w = -1;
+        atomic_store(&st.expired_timeout, 1);
+        atomic_store(&st.handle_enqueues_reply, 1);
+        G = &st;
+        USBPollFDAdded(lp[0], POLLIN, (__bridge void *)worker);
+        // Make guest socket immediately readable while libusb fd stays idle.
+        uint8_t msg[4] = "PING";
+        assert(write(sock[1], msg, 4) == 4);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [worker runEventLoopWithContext:(libusb_context *)0x1 host:(struct usbredirhost *)0x1];
+            dispatch_semaphore_signal(done);
+        });
+        struct pollfd p = { sock[1], POLLIN, 0 };
+        assert(poll(&p, 1, 500) == 1);
+        uint8_t got[4] = {0};
+        assert(read(sock[1], got, 4) == 4 && memcmp(got, "OK!\n", 4) == 0);
+        [worker cancel];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0);
+        assert(atomic_load(&st.guest_bytes_read) == 4);
+        assert(atomic_load(&st.handle_events_calls) >= 1);
+        assert(atomic_load(&st.first_handle_at_query) == 1);
+        close(sock[0]); close(sock[1]); close(lp[0]); close(lp[1]);
+    }
+
+    // 4. Dynamic pollfd replacement wakes poll() and dispatches new fd promptly.
+    // Keep a sentinel pollfd registered throughout so removing lp1 never triggers
+    // the usbCount == 0 1ms fallback; verify idle before writing lp2 and require
+    // actual lp2 readiness to enqueue the reply well below the 250ms idle cap.
+    {
+        int sock[2] = {-1, -1}, sentinel[2] = {-1, -1}, lp1[2] = {-1, -1}, lp2[2] = {-1, -1};
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sock) == 0);
+        assert(pipe(sentinel) == 0); assert(pipe(lp1) == 0); assert(pipe(lp2) == 0);
+        set_nonblock(sock[0]); set_nonblock(sentinel[0]); set_nonblock(lp1[0]); set_nonblock(lp2[0]);
+        VIMUSBWorker *worker = [VIMUSBWorker new];
+        worker->_socket = sock[0];
+        MockState st = {0};
+        st.worker = worker; st.libusb_pipe_r = lp1[0]; st.libusb_pipe_w = lp1[1];
+        st.extra_pipe_r = lp2[0]; st.extra_pipe_w = lp2[1];
+        atomic_store(&st.handle_drains_libusb_pipe, 1);
+        atomic_store(&st.handle_enqueues_reply, 1);
+        atomic_store(&st.require_extra_pipe_data, 1);
+        G = &st;
+        USBPollFDAdded(sentinel[0], POLLIN, (__bridge void *)worker);
+        USBPollFDAdded(lp1[0], POLLIN, (__bridge void *)worker);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [worker runEventLoopWithContext:(libusb_context *)0x1 host:(struct usbredirhost *)0x1];
+            dispatch_semaphore_signal(done);
+        });
+        usleep(20000); // Let event loop enter 250ms poll().
+        USBPollFDRemoved(lp1[0], (__bridge void *)worker);
+        USBPollFDAdded(lp2[0], POLLIN, (__bridge void *)worker);
+        usleep(20000); // Replacement alone must NOT activate 1ms fallback or dispatch libusb.
+        assert(atomic_load(&st.handle_events_calls) == 0);
+        uint64_t t0 = now_ms();
+        uint8_t b = 1;
+        assert(write(lp2[1], &b, 1) == 1);
+        struct pollfd p = { sock[1], POLLIN, 0 };
+        assert(poll(&p, 1, 500) == 1);
+        uint8_t got[4] = {0};
+        assert(read(sock[1], got, 4) == 4 && memcmp(got, "OK!\n", 4) == 0);
+        assert(now_ms() - t0 < 120);
+        assert(atomic_load(&st.extra_pipe_drained) == 1);
+        assert(atomic_load(&st.handle_events_calls) >= 1);
+        [worker cancel];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0);
+        close(sock[0]); close(sock[1]); close(sentinel[0]); close(sentinel[1]);
+        close(lp1[0]); close(lp1[1]); close(lp2[0]); close(lp2[1]);
+    }
+
+    // 5. Blocked writes (EAGAIN -> POLLOUT) drain full 64 KiB payload once peer reads.
+    {
+        int sock[2] = {-1, -1}, lp[2] = {-1, -1};
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sock) == 0);
+        assert(pipe(lp) == 0);
+        int small = 4096;
+        setsockopt(sock[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+        setsockopt(sock[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+        set_nonblock(sock[0]); set_nonblock(lp[0]);
+        VIMUSBWorker *worker = [VIMUSBWorker new];
+        worker->_socket = sock[0];
+        const size_t total = 65536;
+        uint8_t *payload = malloc(total);
+        for (size_t i = 0; i < total; i++) payload[i] = (uint8_t)((i * 29 + 7) & 0xFF);
+        MockState st = {0};
+        st.worker = worker; st.libusb_pipe_r = lp[0]; st.libusb_pipe_w = lp[1];
+        st.extra_pipe_r = -1; st.extra_pipe_w = -1;
+        st.write_buf = payload; st.write_len = total; st.write_off = 0;
+        atomic_store(&st.pending_write_bytes, (int)total);
+        G = &st;
+        USBPollFDAdded(lp[0], POLLIN, (__bridge void *)worker);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [worker runEventLoopWithContext:(libusb_context *)0x1 host:(struct usbredirhost *)0x1];
+            dispatch_semaphore_signal(done);
+        });
+        usleep(20000); // Force EAGAIN & POLLOUT registration before peer starts reading.
+        uint8_t *received = malloc(total);
+        size_t got = 0;
+        uint64_t deadline = now_ms() + 2000;
+        while (got < total && now_ms() < deadline) {
+            struct pollfd p = { sock[1], POLLIN, 0 };
+            if (poll(&p, 1, 200) > 0) {
+                ssize_t r = read(sock[1], received + got, total - got);
+                assert(r > 0);
+                got += (size_t)r;
+            }
+        }
+        assert(got == total);
+        assert(memcmp(received, payload, total) == 0);
+        [worker cancel];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0);
+        assert(atomic_load(&st.write_calls) >= 2);
+        free(payload); free(received);
+        close(sock[0]); close(sock[1]); close(lp[0]); close(lp[1]);
+    }
+
+    // 6. Immediate cancellation during idle 250ms poll() AND during continuous guest input.
+    {
+        int sock[2] = {-1, -1}, lp[2] = {-1, -1};
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sock) == 0);
+        assert(pipe(lp) == 0);
+        set_nonblock(sock[0]); set_nonblock(sock[1]); set_nonblock(lp[0]);
+        VIMUSBWorker *worker = [VIMUSBWorker new];
+        worker->_socket = sock[0];
+        MockState st = {0};
+        st.worker = worker; st.libusb_pipe_r = lp[0]; st.libusb_pipe_w = lp[1];
+        st.extra_pipe_r = -1; st.extra_pipe_w = -1;
+        atomic_store(&st.drain_guest_until_blocked, 1);
+        G = &st;
+        USBPollFDAdded(lp[0], POLLIN, (__bridge void *)worker);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [worker runEventLoopWithContext:(libusb_context *)0x1 host:(struct usbredirhost *)0x1];
+            dispatch_semaphore_signal(done);
+        });
+        usleep(20000);
+        uint64_t t0 = now_ms();
+        [worker cancel];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0);
+        assert(now_ms() - t0 < 100);
+        // Cancelled worker must make USBRead return -1 immediately even if data is queued.
+        uint8_t dummy[8] = "ABCDEFGH";
+        assert(write(sock[1], dummy, 8) == 8);
+        assert(USBRead((__bridge void *)worker, dummy, 8) == -1);
+        close(sock[0]); close(sock[1]); close(lp[0]); close(lp[1]);
+    }
+
+    // 6b. Immediate cancellation during continuous guest input stream (hot loop).
+    {
+        int sock[2] = {-1, -1}, lp[2] = {-1, -1};
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sock) == 0);
+        assert(pipe(lp) == 0);
+        set_nonblock(sock[0]); set_nonblock(sock[1]); set_nonblock(lp[0]);
+        VIMUSBWorker *worker = [VIMUSBWorker new];
+        worker->_socket = sock[0];
+        MockState st = {0};
+        st.worker = worker; st.libusb_pipe_r = lp[0]; st.libusb_pipe_w = lp[1];
+        st.extra_pipe_r = -1; st.extra_pipe_w = -1;
+        atomic_store(&st.drain_guest_until_blocked, 1);
+        G = &st;
+        USBPollFDAdded(lp[0], POLLIN, (__bridge void *)worker);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_semaphore_t feeder_done = dispatch_semaphore_create(0);
+        __block _Atomic int stop_feeder = 0;
+        int feed_fd = sock[1];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [worker runEventLoopWithContext:(libusb_context *)0x1 host:(struct usbredirhost *)0x1];
+            dispatch_semaphore_signal(done);
+        });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            uint8_t chunk[4096];
+            memset(chunk, 0x5A, sizeof(chunk));
+            while (!atomic_load(&stop_feeder)) {
+                ssize_t w = write(feed_fd, chunk, sizeof(chunk));
+                if (w < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        usleep(100);
+                        continue;
+                    }
+                    break;
+                }
+            }
+            dispatch_semaphore_signal(feeder_done);
+        });
+        uint64_t wait_start = now_ms();
+        while (atomic_load(&st.guest_bytes_read) < 16384 && now_ms() - wait_start < 500) {
+            usleep(1000);
+        }
+        assert(atomic_load(&st.guest_bytes_read) >= 16384);
+        uint64_t t0 = now_ms();
+        [worker cancel];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0);
+        assert(now_ms() - t0 < 100);
+        atomic_store(&stop_feeder, 1);
+        assert(dispatch_semaphore_wait(feeder_done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0);
+        close(sock[0]); close(sock[1]); close(lp[0]); close(lp[1]);
+    }
+
+    return 0;
+} }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "VIMUSBTrust.h").write_text(
+                '#define VIM_USB_CLIENT_REQUIREMENT @"runtime-test"\n'
+                '#define VIM_USB_SOURCE_HASH @"runtime-test"\n')
+            (work / "config.h").write_text("#define USBREDIR_VISIBLE\n")
+            driver = work / "harness.m"
+            driver.write_text(harness)
+            exe = work / "helper_harness"
+            includes = ["-I", work, "-I", HELPER.parent, "-I", pinned_include(work),
+                        "-I", HOST.parent, "-I", USBREDIR / "usbredirparser"]
+            subprocess.run(
+                [*OBJC, "-arch", "arm64", "-Wno-unused-function", *includes, driver,
+                 "-framework", "Foundation", "-framework", "Security",
+                 "-framework", "IOKit", "-framework", "CoreFoundation", "-lbsm",
+                 "-o", exe],
+                check=True,
+            )
+            subprocess.run([exe], check=True, timeout=10)
+
 
 # Stub only the privileged helper. Exercise real VIMUSBClient socket setup, port selection,
 # timer, teardown and VIMQMPConnection's normal request/event dispatch on the main queue.
 CLIENT_PROBE = r"""
 #import "VIMUSBClient.h"
 #import "VIMQMPConnection.h"
+#import <sys/socket.h>
 #import <unistd.h>
 
 @interface Helper : NSObject
 @property int begun;
 @property int ended;
+@property int listenerSendBuf;
+@property int listenerRecvBuf;
 @end
 @implementation Helper
 - (id)remoteObjectProxyWithErrorHandler:(void (^)(NSError *))handler { return self; }
 - (void)beginDevice:(NSDictionary *)device listener:(NSFileHandle *)listener processID:(NSNumber *)pid
-              reply:(void (^)(NSString *,NSError *))reply { self.begun++; reply(@"capture",nil); }
+              reply:(void (^)(NSString *,NSError *))reply {
+    int fd = listener.fileDescriptor;
+    int snd = 0, rcv = 0;
+    socklen_t len = sizeof(snd);
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, &len) == 0) self.listenerSendBuf = snd;
+    len = sizeof(rcv);
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, &len) == 0) self.listenerRecvBuf = rcv;
+    self.begun++;
+    reply(@"capture",nil);
+}
 - (void)waitForCapture:(NSString *)session reply:(void (^)(NSError *))reply { reply(nil); }
 - (void)endSession:(NSString *)session reply:(void (^)(void))reply {
     if ([session isEqual:@"capture"]) self.ended++;
@@ -189,6 +680,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
             [qmp execute:@"query-status" arguments:@{} completion:^(id result,NSError *failure) {
                 NSDictionary *state = @{@"error":error.localizedDescription ?: @"", @"begun":@(helper.begun),
                     @"ended":@(helper.ended), @"deletions":@(deletions),
+                    @"listenerSendBuf":@(helper.listenerSendBuf),
+                    @"listenerRecvBuf":@(helper.listenerRecvBuf),
                     @"sessions":@([[client valueForKey:@"sessions"] count]),
                     @"retiring":@([[client valueForKey:@"retiringCharacters"] count]),
                     @"unresolved":@([[client valueForKey:@"unresolvedCleanups"] count])};
@@ -367,6 +860,8 @@ class USBClientTests(unittest.TestCase):
                 self.assertNotIn("chardev-remove", commands)
                 return state["error"], polls
             self.assertEqual(state["begun"], 1)
+            self.assertGreaterEqual(state["listenerSendBuf"], 512 * 1024)
+            self.assertGreaterEqual(state["listenerRecvBuf"], 512 * 1024)
             self.assertEqual(state["deletions"], 0 if outcome in ("full", "add-error", "gone", "add-timeout-other") else 1)
             self.assertEqual(state["ended"], 0 if outcome == "stop" else 1)
             self.assertEqual(ports, [str(port) for port in expected_ports])
@@ -2044,6 +2539,772 @@ class USBBootPersistenceTests(unittest.TestCase):
         run_qemu_case(attach_before_cont=True)
         run_qemu_case(attach_before_cont=False)
         run_qemu_prelaunch_reconnect_case()
+
+    def test_live_qemu_usb_bulk_chardev_integrity(self):
+        qemu = SOURCE / "Build/QEMU-arm64/qemu-system-x86_64"
+        if not qemu.is_file():
+            self.skipTest("built qemu-system-x86_64 not present")
+
+        # 120 sectors (61440 bytes) with per-sector/per-byte unique data and an
+        # order- and position-sensitive 16-bit rolling hash verified inside guest
+        # RAM by the MBR, plus a recvmsg interposer that independently verifies
+        # QEMU's tcp_chr_read() bulk-read request and received chunk sizes.
+        sector_count = 120
+        payload_sectors = b"".join(
+            bytes(((lba * 131 + i * 17 + (lba ^ (i >> 3))) & 0xFF) for i in range(512))
+            for lba in range(1, sector_count + 1)
+        )
+
+        def rolling_hash16(data):
+            h = 0
+            for off in range(0, len(data), 2):
+                word = struct.unpack_from("<H", data, off)[0]
+                h = (((h << 1) | (h >> 15)) & 0xFFFF)
+                h = (h + word) & 0xFFFF
+                h ^= off & 0xFFFF
+            return h
+
+        expected_hash = rolling_hash16(payload_sectors)
+        # Guard against weak checksums: repeated 4 KiB pages or swapped halves must differ.
+        self.assertNotEqual(rolling_hash16(payload_sectors[:4096] * 15), expected_hash)
+        self.assertNotEqual(rolling_hash16(payload_sectors[30720:] + payload_sectors[:30720]), expected_hash)
+
+        sector0 = bytearray(512)
+        dap_addr = 0x7C50
+        ok_addr = 0x7C60
+        err_addr = 0x7C78
+        mbr = bytes([
+            0xFA,                                           # 0x00: cli
+            0x31, 0xC0,                                     # 0x01: xor ax, ax
+            0x8E, 0xD8,                                     # 0x03: mov ds, ax
+            0x8E, 0xD0,                                     # 0x05: mov ss, ax
+            0xBC, 0x00, 0x7C,                               # 0x07: mov sp, 0x7C00
+            0xBE, dap_addr & 0xFF, dap_addr >> 8,           # 0x0A: mov si, dap_addr
+            0xB4, 0x42,                                     # 0x0D: mov ah, 0x42 (INT 13h ext read)
+            0xCD, 0x13,                                     # 0x0F: int 0x13
+            0x72, 0x22,                                     # 0x11: jc print_err (0x35)
+            0xB8, 0x00, 0x10,                               # 0x13: mov ax, 0x1000
+            0x8E, 0xC0,                                     # 0x16: mov es, ax
+            0x31, 0xDB,                                     # 0x18: xor bx, bx
+            0x31, 0xC0,                                     # 0x1A: xor ax, ax
+            0xB9, 0x00, 0x78,                               # 0x1C: mov cx, 30720 words (61440 bytes)
+            0xD1, 0xC0,                                     # 0x1F: rol ax, 1
+            0x26, 0x03, 0x07,                               # 0x21: add ax, es:[bx]
+            0x31, 0xD8,                                     # 0x24: xor ax, bx
+            0x83, 0xC3, 0x02,                               # 0x26: add bx, 2
+            0xE2, 0xF4,                                     # 0x29: loop 0x1F (-12)
+            0x3D, expected_hash & 0xFF, expected_hash >> 8, # 0x2B: cmp ax, expected_hash
+            0x75, 0x05,                                     # 0x2E: jne print_err (0x35)
+            0xBE, ok_addr & 0xFF, ok_addr >> 8,             # 0x30: mov si, ok_addr
+            0xEB, 0x03,                                     # 0x33: jmp print_loop (0x38)
+            0xBE, err_addr & 0xFF, err_addr >> 8,           # 0x35: print_err: mov si, err_addr
+            0xBA, 0x02, 0x04,                               # 0x38: print_loop: mov dx, 0x0402
+            0xFC,                                           # 0x3B: cld
+            0xAC,                                           # 0x3C: lodsb
+            0x84, 0xC0,                                     # 0x3D: test al, al
+            0x74, 0x03,                                     # 0x3F: jz halt (0x44)
+            0xEE,                                           # 0x41: out dx, al
+            0xEB, 0xF8,                                     # 0x42: jmp lodsb (0x3C)
+            0xF4,                                           # 0x44: halt: hlt
+            0xEB, 0xFD,                                     # 0x45: jmp halt (0x44)
+        ])
+        self.assertLessEqual(len(mbr), 0x50)
+        sector0[:len(mbr)] = mbr
+        sector0[0x50:0x60] = struct.pack("<BBHHHQ", 16, 0, sector_count, 0x0000, 0x1000, 1)
+        ok_msg = b"VAG_BULK60K_OK\n\x00"
+        err_msg = b"VAG_BULK60K_ERR\n\x00"
+        sector0[0x60:0x60 + len(ok_msg)] = ok_msg
+        sector0[0x78:0x78 + len(err_msg)] = err_msg
+        sector0[510] = 0x55
+        sector0[511] = 0xAA
+
+        disk_image = bytes(sector0) + payload_sectors
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            qmp_path = Path(directory) / "qmp.sock"
+            usb_path = Path(directory) / "usb.sock"
+            debug_path = Path(directory) / "seabios.log"
+            stats_path = Path(directory) / "recvmsg.stats"
+            interpose_c = Path(directory) / "recvmsg_probe.c"
+            interpose_dylib = Path(directory) / "recvmsg_probe.dylib"
+            interpose_c.write_text(
+                "#include <sys/socket.h>\n"
+                "#include <sys/types.h>\n"
+                "#include <sys/un.h>\n"
+                "#include <stdatomic.h>\n"
+                "#include <stdio.h>\n"
+                "#include <stdlib.h>\n"
+                "#include <string.h>\n"
+                "static _Atomic size_t g_max_req = 0;\n"
+                "static _Atomic ssize_t g_max_ret = 0;\n"
+                "static _Atomic size_t g_total_bytes = 0;\n"
+                "static _Atomic size_t g_large_calls = 0;\n"
+                "static int is_target_unix_fd(int fd) {\n"
+                "    const char *target = getenv(\"VAG_RECVMSG_TARGET_PATH\");\n"
+                "    if (!target || !target[0]) return 0;\n"
+                "    struct sockaddr_un peer;\n"
+                "    socklen_t plen = sizeof(peer);\n"
+                "    memset(&peer, 0, sizeof(peer));\n"
+                "    if (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0 && peer.sun_family == AF_UNIX) {\n"
+                "        if (strcmp(peer.sun_path, target) == 0) return 1;\n"
+                "    }\n"
+                "    struct sockaddr_un local;\n"
+                "    socklen_t llen = sizeof(local);\n"
+                "    memset(&local, 0, sizeof(local));\n"
+                "    if (getsockname(fd, (struct sockaddr *)&local, &llen) == 0 && local.sun_family == AF_UNIX) {\n"
+                "        if (strcmp(local.sun_path, target) == 0) return 1;\n"
+                "    }\n"
+                "    return 0;\n"
+                "}\n"
+                "static ssize_t vag_recvmsg(int fd, struct msghdr *msg, int flags) {\n"
+                "    ssize_t ret = recvmsg(fd, msg, flags);\n"
+                "    if (ret > 0 && msg && is_target_unix_fd(fd)) {\n"
+                "        size_t total_req = 0;\n"
+                "        for (int i = 0; i < msg->msg_iovlen; i++) total_req += msg->msg_iov[i].iov_len;\n"
+                "        size_t cur_req = atomic_load(&g_max_req);\n"
+                "        while (total_req > cur_req && !atomic_compare_exchange_weak(&g_max_req, &cur_req, total_req)) {}\n"
+                "        ssize_t cur_ret = atomic_load(&g_max_ret);\n"
+                "        while (ret > cur_ret && !atomic_compare_exchange_weak(&g_max_ret, &cur_ret, ret)) {}\n"
+                "        atomic_fetch_add(&g_total_bytes, (size_t)ret);\n"
+                "        if (ret > 4096) atomic_fetch_add(&g_large_calls, 1);\n"
+                "    }\n"
+                "    return ret;\n"
+                "}\n"
+                "__attribute__((destructor))\n"
+                "static void vag_dump_stats(void) {\n"
+                "    const char *path = getenv(\"VAG_RECVMSG_STATS_PATH\");\n"
+                "    if (!path || !path[0]) return;\n"
+                "    FILE *f = fopen(path, \"w\");\n"
+                "    if (f) {\n"
+                "        fprintf(f, \"%zu %zd %zu %zu\\n\",\n"
+                "                atomic_load(&g_max_req), atomic_load(&g_max_ret),\n"
+                "                atomic_load(&g_total_bytes), atomic_load(&g_large_calls));\n"
+                "        fclose(f);\n"
+                "    }\n"
+                "}\n"
+                "__attribute__((used))\n"
+                "static const struct { const void *replacement; const void *replacee; } interposers[]\n"
+                "    __attribute__((section(\"__DATA,__interpose\"))) = {\n"
+                "        { (const void *)vag_recvmsg, (const void *)recvmsg },\n"
+                "    };\n"
+            )
+            subprocess.run(
+                ["clang", "-shared", "-O2", "-o", str(interpose_dylib), str(interpose_c)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+
+            srv = None
+            proc = None
+            conn = None
+            qmp = None
+            qmp_f = None
+            stop_msc = threading.Event()
+            msc_thread = None
+            responder_errors = []
+            try:
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+                srv.bind(str(usb_path))
+                srv.listen(1)
+                srv.settimeout(5)
+                cmd = [
+                    str(qemu), "-nodefaults", "-display", "none", "-S",
+                    "-machine", "q35", "-accel", "tcg", "-m", "128",
+                    "-device", "qemu-xhci,id=xhci,p2=8,p3=8",
+                    "-chardev", f"socket,id=chr0,path={usb_path},server=off",
+                    "-device", "usb-redir,id=usb0,chardev=chr0,bus=xhci.0,port=8,bulk-only=true",
+                    "-chardev", f"file,id=dbg,path={debug_path}",
+                    "-device", "isa-debugcon,iobase=0x402,chardev=dbg",
+                    "-qmp", f"unix:{qmp_path},server=on,wait=off",
+                ]
+                env = os.environ.copy()
+                env["DYLD_INSERT_LIBRARIES"] = str(interpose_dylib)
+                env["VAG_RECVMSG_STATS_PATH"] = str(stats_path)
+                env["VAG_RECVMSG_TARGET_PATH"] = str(usb_path)
+                proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                conn, _ = srv.accept()
+                conn.settimeout(3)
+                deadline = time.monotonic() + 10
+                while not qmp_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                qmp.settimeout(5)
+                qmp.connect(str(qmp_path))
+                qmp_f = qmp.makefile("rwb", buffering=0)
+
+                def qmp_cmd(cmd_name, args=None):
+                    req = {"execute": cmd_name}
+                    if args is not None:
+                        req["arguments"] = args
+                    qmp_f.write((json.dumps(req) + "\n").encode())
+                    while True:
+                        msg = json.loads(qmp_f.readline().decode())
+                        if "event" not in msg:
+                            return msg
+
+                def recv_exact(sock, n, stop_evt=None, deadline=None):
+                    buf = bytearray()
+                    while len(buf) < n:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError(f"timed out reading {n} bytes (got {len(buf)})")
+                        try:
+                            chunk = sock.recv(n - len(buf))
+                        except socket.timeout:
+                            if stop_evt is not None and stop_evt.is_set():
+                                if not buf:
+                                    return None
+                                raise EOFError("truncated usbredir packet on shutdown")
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise TimeoutError(f"timed out reading {n} bytes (got {len(buf)})")
+                            continue
+                        if not chunk:
+                            if not buf and stop_evt is not None and stop_evt.is_set():
+                                return None
+                            raise EOFError("unexpected EOF from QEMU usbredir")
+                        buf.extend(chunk)
+                    return bytes(buf)
+
+                def pkt32(ptype, body, pid=0):
+                    return struct.pack("<III", ptype, len(body), pid) + body
+
+                def pkt64(ptype, body, pid=0):
+                    return struct.pack("<IIQ", ptype, len(body), pid) + body
+
+                qmp_f.readline()
+                self.assertIn("return", qmp_cmd("qmp_capabilities"))
+
+                hello = b"test-usbredir".ljust(64, b"\x00") + struct.pack("<I", 0xFF)
+                conn.sendall(pkt32(0, hello))
+                handshake_deadline = time.monotonic() + 5.0
+                q_type, q_len, _ = struct.unpack("<III", recv_exact(conn, 12, deadline=handshake_deadline))
+                self.assertEqual(q_type, 0)
+                recv_exact(conn, q_len, deadline=handshake_deadline)
+
+                if_num = [0] * 32
+                if_cls = [0x08] + [0] * 31
+                if_sub = [0x06] + [0] * 31
+                if_pro = [0x50] + [0] * 31
+                iface = struct.pack("<I32B32B32B32B", 1, *if_num, *if_cls, *if_sub, *if_pro)
+                ep_type = [0xFF] * 32
+                ep_int = [0] * 32
+                ep_if = [0] * 32
+                ep_mps = [0] * 32
+                ep_streams = [0] * 32
+                ep_type[0] = 0; ep_mps[0] = 64
+                ep_type[16] = 0; ep_mps[16] = 64
+                ep_type[2] = 2; ep_mps[2] = 512
+                ep_type[17] = 2; ep_mps[17] = 512
+                ep = struct.pack("<32B32B32B32H32I", *ep_type, *ep_int, *ep_if, *ep_mps, *ep_streams)
+                dev_conn = struct.pack("<BBBBHHH", 2, 0, 0, 0, 0x0781, 0x5583, 0x0100)
+                conn.sendall(pkt64(4, iface) + pkt64(5, ep) + pkt64(1, dev_conn))
+
+                attached = False
+                for _ in range(30):
+                    if qmp_cmd("qom-get", {"path": "/machine/peripheral/usb0", "property": "attached"}).get("return") is True:
+                        attached = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(attached)
+
+                dev_desc = struct.pack(
+                    "<BBHBBBBHHHBBBB",
+                    18, 1, 0x0200, 0, 0, 0, 64, 0x0781, 0x5583, 0x0100, 1, 2, 3, 1,
+                )
+                cfg_desc = (
+                    struct.pack("<BBHBBBBB", 9, 2, 32, 1, 1, 0, 0x80, 50)
+                    + struct.pack("<BBBBBBBBB", 9, 4, 0, 0, 2, 0x08, 0x06, 0x50, 0)
+                    + struct.pack("<BBBBHB", 7, 5, 0x81, 0x02, 512, 0)
+                    + struct.pack("<BBBBHB", 7, 5, 0x02, 0x02, 512, 0)
+                )
+                def utf16_str_desc(text):
+                    enc = text.encode("utf-16le")
+                    return struct.pack("<BB", 2 + len(enc), 3) + enc
+                str_descs = {
+                    0: struct.pack("<BBH", 4, 3, 0x0409),
+                    1: utf16_str_desc("VAGTEST"),
+                    2: utf16_str_desc("BULK USB DISK"),
+                    3: utf16_str_desc("000012345679"),
+                }
+                stats = {"max_bulk_in": 0, "total_bulk_in": 0, "pending_in": b"", "pending_csw": b""}
+
+                def msc_loop():
+                    conn.settimeout(0.2)
+                    try:
+                        while not stop_msc.is_set():
+                            hdr = recv_exact(conn, 16, stop_msc)
+                            if hdr is None:
+                                break
+                            ptype, plen, pid = struct.unpack("<IIQ", hdr)
+                            body = recv_exact(conn, plen, stop_msc) if plen else b""
+                            if body is None:
+                                raise EOFError("unexpected shutdown mid-packet")
+                            if ptype == 6:
+                                cfg = body[0] if body else 1
+                                conn.sendall(pkt64(8, struct.pack("<BB", 0, cfg), pid))
+                            elif ptype == 100:
+                                ep_addr, req, reqtype, _st, val, idx, length = struct.unpack("<BBBBHHH", body[:10])
+                                resp_data = b""
+                                st = 0
+                                if reqtype == 0x80 and req == 0x06:
+                                    dtype = (val >> 8) & 0xFF
+                                    didx = val & 0xFF
+                                    if dtype == 1:
+                                        resp_data = dev_desc[:length]
+                                    elif dtype == 2:
+                                        resp_data = cfg_desc[:length]
+                                    elif dtype == 3 and didx in str_descs:
+                                        resp_data = str_descs[didx][:length]
+                                    else:
+                                        st = 3
+                                elif reqtype == 0xA1 and req == 0xFE:
+                                    resp_data = b"\x00"[:length]
+                                elif reqtype == 0x21 and req == 0xFF:
+                                    stats["pending_in"] = b""
+                                    stats["pending_csw"] = b""
+                                reply_hdr = struct.pack("<BBBBHHH", ep_addr, req, reqtype, st, val, idx, len(resp_data))
+                                conn.sendall(pkt64(100, reply_hdr + resp_data, pid))
+                            elif ptype == 101:
+                                ep_addr, _st, len_lo, stream_id, len_hi = struct.unpack("<BBHIH", body[:10])
+                                data = body[10:]
+                                if ep_addr == 0x02:
+                                    if len(data) >= 31 and data[:4] == b"USBC":
+                                        tag = struct.unpack("<I", data[4:8])[0]
+                                        cdb = data[15:31]
+                                        opcode = cdb[0]
+                                        if opcode == 0x12:
+                                            inq = bytearray(36)
+                                            inq[1] = 0x80; inq[2] = 0x04; inq[3] = 0x02; inq[4] = 31
+                                            inq[8:16] = b"VAGTEST "
+                                            inq[16:32] = b"BULK USB DISK   "
+                                            inq[32:36] = b"1.00"
+                                            stats["pending_in"] = bytes(inq)
+                                        elif opcode == 0x25:
+                                            stats["pending_in"] = struct.pack(">II", 0x7FFF, 512)
+                                        elif opcode == 0x1A:
+                                            stats["pending_in"] = b"\x03\x00\x00\x00"
+                                        elif opcode == 0x28:
+                                            lba = struct.unpack(">I", cdb[2:6])[0]
+                                            blocks = struct.unpack(">H", cdb[7:9])[0] or 1
+                                            start = lba * 512
+                                            end = start + blocks * 512
+                                            chunk_data = disk_image[start:end]
+                                            if len(chunk_data) < blocks * 512:
+                                                chunk_data += b"\x00" * (blocks * 512 - len(chunk_data))
+                                            stats["pending_in"] = chunk_data
+                                        else:
+                                            stats["pending_in"] = b""
+                                        stats["pending_csw"] = struct.pack("<4sIIB", b"USBS", tag, 0, 0)
+                                    reply_hdr = struct.pack("<BBHIH", ep_addr, 0, len(data) & 0xFFFF, stream_id, (len(data) >> 16) & 0xFFFF)
+                                    conn.sendall(pkt64(101, reply_hdr, pid))
+                                elif ep_addr == 0x81:
+                                    req_len = len_lo | (len_hi << 16)
+                                    if stats["pending_in"]:
+                                        chunk = stats["pending_in"][:req_len]
+                                        stats["pending_in"] = stats["pending_in"][len(chunk):]
+                                        stats["total_bulk_in"] += len(chunk)
+                                        if len(chunk) > stats["max_bulk_in"]:
+                                            stats["max_bulk_in"] = len(chunk)
+                                    else:
+                                        chunk = stats["pending_csw"][:req_len]
+                                        stats["pending_csw"] = b""
+                                    reply_hdr = struct.pack("<BBHIH", ep_addr, 0, len(chunk) & 0xFFFF, stream_id, (len(chunk) >> 16) & 0xFFFF)
+                                    conn.sendall(pkt64(101, reply_hdr + chunk, pid))
+                    except Exception as exc:
+                        responder_errors.append(exc)
+
+                msc_thread = threading.Thread(target=msc_loop, daemon=True)
+                msc_thread.start()
+
+                self.assertIn("return", qmp_cmd("cont"))
+                seabios_log = ""
+                bios_deadline = time.monotonic() + 8
+                while time.monotonic() < bios_deadline:
+                    if debug_path.exists():
+                        seabios_log = debug_path.read_text(errors="ignore")
+                        if "VAG_BULK60K_OK" in seabios_log or "VAG_BULK60K_ERR" in seabios_log:
+                            break
+                    time.sleep(0.05)
+
+                self.assertIn("VAG_BULK60K_OK", seabios_log, f"60 KiB USB bulk checksum failed:\n{seabios_log}")
+                self.assertGreater(stats["max_bulk_in"], 4096, f"expected multi-page bulk IN read > 4096 bytes, got {stats}")
+                self.assertGreaterEqual(stats["total_bulk_in"], len(payload_sectors))
+                stop_msc.set()
+                qmp_cmd("quit")
+                proc.wait(timeout=5)
+                msc_thread.join(timeout=2)
+                self.assertEqual(responder_errors, [], f"MSC responder raised errors: {responder_errors}")
+                self.assertTrue(stats_path.is_file(), "QEMU recvmsg interposer did not emit stats")
+                max_req, max_ret, total_bytes, large_calls = (int(tok) for tok in stats_path.read_text().strip().split())
+                self.assertGreaterEqual(max_req, 65536, f"expected USB AF_UNIX recvmsg request >= 64 KiB, got {max_req}")
+                self.assertGreater(max_ret, 4096, f"expected USB AF_UNIX recvmsg single-call read > 4 KiB, got {max_ret}")
+                self.assertGreaterEqual(total_bytes, len(payload_sectors))
+                self.assertGreaterEqual(large_calls, 1)
+            finally:
+                stop_msc.set()
+                if msc_thread:
+                    msc_thread.join(timeout=2)
+                for sock in (qmp_f, qmp, conn, srv):
+                    if sock:
+                        sock.close()
+                if proc is not None:
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+
+    def test_live_qemu_websock_ping_and_over_budget_dispatch(self):
+        qemu = SOURCE / "Build/QEMU-arm64/qemu-system-x86_64"
+        if not qemu.is_file():
+            self.skipTest("built qemu-system-x86_64 not present")
+
+        def build_usb_descriptors():
+            if_num = [0] * 32
+            if_cls = [0x08] + [0] * 31
+            if_sub = [0x06] + [0] * 31
+            if_pro = [0x50] + [0] * 31
+            iface = struct.pack("<I32B32B32B32B", 1, *if_num, *if_cls, *if_sub, *if_pro)
+            ep_type = [0xFF] * 32
+            ep_int = [0] * 32
+            ep_if = [0] * 32
+            ep_mps = [0] * 32
+            ep_streams = [0] * 32
+            ep_type[0] = 0; ep_mps[0] = 64
+            ep_type[16] = 0; ep_mps[16] = 64
+            ep_type[2] = 2; ep_mps[2] = 512
+            ep_type[17] = 2; ep_mps[17] = 512
+            ep = struct.pack("<32B32B32B32H32I", *ep_type, *ep_int, *ep_if, *ep_mps, *ep_streams)
+            dev_conn = struct.pack("<BBBBHHH", 2, 0, 0, 0, 0x0781, 0x5583, 0x0100)
+            return iface, ep, dev_conn
+
+        def ws_client_frame(opcode, payload):
+            mask = b"\x12\x34\x56\x78"
+            hdr = bytearray([0x80 | opcode])
+            n = len(payload)
+            if n < 126:
+                hdr.append(0x80 | n)
+            elif n < 65536:
+                hdr.append(0x80 | 126)
+                hdr.extend(struct.pack("!H", n))
+            else:
+                hdr.append(0x80 | 127)
+                hdr.extend(struct.pack("!Q", n))
+            hdr.extend(mask)
+            masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            return bytes(hdr) + masked
+
+        def ws_recv_frame(sock, pending, deadline):
+            def r_exact(n):
+                while len(pending) < n:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("websocket frame timeout")
+                    try:
+                        chunk = sock.recv(max(4096, n - len(pending)))
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        raise EOFError("websocket EOF")
+                    pending.extend(chunk)
+                out = bytes(pending[:n])
+                del pending[:n]
+                return out
+
+            b0, b1 = r_exact(2)
+            opcode = b0 & 0x0F
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", r_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", r_exact(8))[0]
+            payload = r_exact(length) if length else b""
+            return opcode, payload
+
+        # Subtest 1 (WebSocket P1 regression): 4,088-byte binary frame immediately
+        # followed by a WebSocket PING frame must NOT disconnect usb-redir.
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            qmp_path = Path(directory) / "qmp.sock"
+            ws_path = Path(directory) / "usb-ws.sock"
+            cmd = [
+                str(qemu), "-nodefaults", "-display", "none", "-S",
+                "-machine", "q35", "-accel", "tcg", "-m", "128",
+                "-device", "qemu-xhci,id=xhci,p2=8,p3=8",
+                "-chardev", f"socket,id=chr0,path={ws_path},server=on,wait=off,websocket=on",
+                "-device", "usb-redir,id=usb0,chardev=chr0,bus=xhci.0,port=8,bulk-only=true",
+                "-qmp", f"unix:{qmp_path},server=on,wait=off",
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ws = None
+            qmp = None
+            qmp_f = None
+            try:
+                deadline = time.monotonic() + 10
+                while (not qmp_path.exists() or not ws_path.exists()) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                qmp.settimeout(5)
+                qmp.connect(str(qmp_path))
+                qmp_f = qmp.makefile("rwb", buffering=0)
+                qmp_f.readline()
+
+                def qmp_cmd(cmd_name, args=None):
+                    req = {"execute": cmd_name}
+                    if args is not None:
+                        req["arguments"] = args
+                    qmp_f.write((json.dumps(req) + "\n").encode())
+                    while True:
+                        msg = json.loads(qmp_f.readline().decode())
+                        if "event" not in msg:
+                            return msg
+
+                self.assertIn("return", qmp_cmd("qmp_capabilities"))
+
+                ws = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                ws.settimeout(1.0)
+                ws.connect(str(ws_path))
+                req = (
+                    "GET / HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode()
+                ws.sendall(req)
+                resp = b""
+                hs_deadline = time.monotonic() + 5.0
+                while b"\r\n\r\n" not in resp and time.monotonic() < hs_deadline:
+                    resp += ws.recv(4096)
+                head, sep, extra = resp.partition(b"\r\n\r\n")
+                self.assertEqual(sep, b"\r\n\r\n")
+                self.assertIn(b"101 Switching Protocols", head)
+                ws_pending = bytearray(extra)
+
+                # Wait for QEMU's unsolicited server hello first, sending zero
+                # client frames beforehand so the first wire frame starts at
+                # byte 0 of the WebSocket stream.
+                op, q_hello_frame = ws_recv_frame(ws, ws_pending, time.monotonic() + 5.0)
+                self.assertEqual(op, 0x02)
+                self.assertEqual(struct.unpack("<III", q_hello_frame[:12])[0], 0)
+
+                hello = b"test-usbredir".ljust(64, b"\x00") + struct.pack("<I", 0xFF)
+                hello_pkt = struct.pack("<III", 0, len(hello), 0) + hello
+                iface, ep, dev_conn = build_usb_descriptors()
+                ep_pkt = struct.pack("<IIQ", 5, len(ep), 0) + ep
+                # Pack client hello + idempotent ep_info packets into a single
+                # >4088-byte stream and emit an exact 4,096-byte wire frame
+                # (8-byte WS header + 4,088-byte payload) followed immediately by
+                # a WebSocket PING frame. Because no prior client bytes exist,
+                # the 4,096-byte read boundary lands strictly between the binary
+                # frame and PING, forcing the zero-byte control-frame read path.
+                stream = (
+                    hello_pkt
+                    + ep_pkt * 16
+                    + struct.pack("<IIQ", 4, len(iface), 0) + iface
+                    + ep_pkt
+                    + struct.pack("<IIQ", 1, len(dev_conn), 0) + dev_conn
+                )
+                self.assertGreater(len(stream), 4088)
+                first_bin = ws_client_frame(0x02, stream[:4088])
+                self.assertEqual(len(first_bin), 4096)
+                ws.sendall(first_bin + ws_client_frame(0x09, b"ping"))
+                pong_op, pong_payload = ws_recv_frame(ws, ws_pending, time.monotonic() + 5.0)
+                self.assertEqual(pong_op, 0x0A, "Expected WebSocket PONG after 4096B wire frame + PING")
+                self.assertEqual(pong_payload, b"ping")
+                ws.sendall(ws_client_frame(0x02, stream[4088:]))
+
+                attached = False
+                for _ in range(30):
+                    if qmp_cmd("qom-get", {"path": "/machine/peripheral/usb0", "property": "attached"}).get("return") is True:
+                        attached = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(attached, "WebSocket PING disconnected usb-redir before device_connect completed")
+                # Confirm the WebSocket chardev remained open by detaching and re-attaching.
+                ws.sendall(ws_client_frame(0x02, struct.pack("<IIQ", 2, 0, 0)))
+                detached = False
+                for _ in range(30):
+                    if qmp_cmd("qom-get", {"path": "/machine/peripheral/usb0", "property": "attached"}).get("return") is False:
+                        detached = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(detached, "WebSocket channel failed to deliver post-PING disconnect")
+                qmp_cmd("quit")
+            finally:
+                for sock in (qmp_f, qmp, ws):
+                    if sock:
+                        sock.close()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+        # Subtest 2 (>256 KiB single-burst over-budget continuation + scoped interposer):
+        # Send >300 KiB in one burst on raw AF_UNIX usb-redir, exceeding
+        # TCP_CHR_BULK_READ_MAX_BYTES (256 KiB), and verify QEMU drains across
+        # multiple dispatches and reaches attached=True.
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            qmp_path = Path(directory) / "qmp.sock"
+            usb_path = Path(directory) / "usb-burst.sock"
+            stats_path = Path(directory) / "burst.stats"
+            interpose_c = Path(directory) / "burst_probe.c"
+            interpose_dylib = Path(directory) / "burst_probe.dylib"
+            interpose_c.write_text(
+                "#include <sys/socket.h>\n"
+                "#include <sys/types.h>\n"
+                "#include <sys/un.h>\n"
+                "#include <stdatomic.h>\n"
+                "#include <stdio.h>\n"
+                "#include <stdlib.h>\n"
+                "#include <string.h>\n"
+                "static _Atomic size_t g_max_req = 0;\n"
+                "static _Atomic ssize_t g_max_ret = 0;\n"
+                "static _Atomic size_t g_total_bytes = 0;\n"
+                "static _Atomic size_t g_large_calls = 0;\n"
+                "static int is_target_unix_fd(int fd) {\n"
+                "    const char *target = getenv(\"VAG_RECVMSG_TARGET_PATH\");\n"
+                "    if (!target || !target[0]) return 0;\n"
+                "    struct sockaddr_un addr;\n"
+                "    socklen_t len = sizeof(addr);\n"
+                "    memset(&addr, 0, sizeof(addr));\n"
+                "    if (getpeername(fd, (struct sockaddr *)&addr, &len) == 0 && addr.sun_family == AF_UNIX && strcmp(addr.sun_path, target) == 0) return 1;\n"
+                "    len = sizeof(addr);\n"
+                "    memset(&addr, 0, sizeof(addr));\n"
+                "    if (getsockname(fd, (struct sockaddr *)&addr, &len) == 0 && addr.sun_family == AF_UNIX && strcmp(addr.sun_path, target) == 0) return 1;\n"
+                "    return 0;\n"
+                "}\n"
+                "static ssize_t vag_recvmsg(int fd, struct msghdr *msg, int flags) {\n"
+                "    ssize_t ret = recvmsg(fd, msg, flags);\n"
+                "    if (ret > 0 && msg && is_target_unix_fd(fd)) {\n"
+                "        size_t total_req = 0;\n"
+                "        for (int i = 0; i < msg->msg_iovlen; i++) total_req += msg->msg_iov[i].iov_len;\n"
+                "        size_t cur_req = atomic_load(&g_max_req);\n"
+                "        while (total_req > cur_req && !atomic_compare_exchange_weak(&g_max_req, &cur_req, total_req)) {}\n"
+                "        ssize_t cur_ret = atomic_load(&g_max_ret);\n"
+                "        while (ret > cur_ret && !atomic_compare_exchange_weak(&g_max_ret, &cur_ret, ret)) {}\n"
+                "        atomic_fetch_add(&g_total_bytes, (size_t)ret);\n"
+                "        if (ret > 4096) atomic_fetch_add(&g_large_calls, 1);\n"
+                "    }\n"
+                "    return ret;\n"
+                "}\n"
+                "__attribute__((destructor))\n"
+                "static void vag_dump_stats(void) {\n"
+                "    const char *path = getenv(\"VAG_RECVMSG_STATS_PATH\");\n"
+                "    if (!path || !path[0]) return;\n"
+                "    FILE *f = fopen(path, \"w\");\n"
+                "    if (f) { fprintf(f, \"%zu %zd %zu %zu\\n\", atomic_load(&g_max_req), atomic_load(&g_max_ret), atomic_load(&g_total_bytes), atomic_load(&g_large_calls)); fclose(f); }\n"
+                "}\n"
+                "__attribute__((used))\n"
+                "static const struct { const void *replacement; const void *replacee; } interposers[]\n"
+                "    __attribute__((section(\"__DATA,__interpose\"))) = {\n"
+                "        { (const void *)vag_recvmsg, (const void *)recvmsg },\n"
+                "    };\n"
+            )
+            subprocess.run(
+                ["clang", "-shared", "-O2", "-o", str(interpose_dylib), str(interpose_c)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            srv = None
+            proc = None
+            conn = None
+            qmp = None
+            qmp_f = None
+            try:
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+                srv.bind(str(usb_path))
+                srv.listen(1)
+                srv.settimeout(5)
+                cmd = [
+                    str(qemu), "-nodefaults", "-display", "none", "-S",
+                    "-machine", "q35", "-accel", "tcg", "-m", "128",
+                    "-device", "qemu-xhci,id=xhci,p2=8,p3=8",
+                    "-chardev", f"socket,id=chr0,path={usb_path},server=off",
+                    "-device", "usb-redir,id=usb0,chardev=chr0,bus=xhci.0,port=8,bulk-only=true",
+                    "-qmp", f"unix:{qmp_path},server=on,wait=off",
+                ]
+                env = os.environ.copy()
+                env["DYLD_INSERT_LIBRARIES"] = str(interpose_dylib)
+                env["VAG_RECVMSG_STATS_PATH"] = str(stats_path)
+                env["VAG_RECVMSG_TARGET_PATH"] = str(usb_path)
+                proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                conn, _ = srv.accept()
+                conn.settimeout(3)
+                deadline = time.monotonic() + 10
+                while not qmp_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                qmp.settimeout(5)
+                qmp.connect(str(qmp_path))
+                qmp_f = qmp.makefile("rwb", buffering=0)
+                qmp_f.readline()
+
+                def qmp_cmd(cmd_name, args=None):
+                    req = {"execute": cmd_name}
+                    if args is not None:
+                        req["arguments"] = args
+                    qmp_f.write((json.dumps(req) + "\n").encode())
+                    while True:
+                        msg = json.loads(qmp_f.readline().decode())
+                        if "event" not in msg:
+                            return msg
+
+                self.assertIn("return", qmp_cmd("qmp_capabilities"))
+                hello = b"test-usbredir".ljust(64, b"\x00") + struct.pack("<I", 0xFF)
+                conn.sendall(struct.pack("<III", 0, len(hello), 0) + hello)
+                hdr = b""
+                hs_deadline = time.monotonic() + 5.0
+                while len(hdr) < 12 and time.monotonic() < hs_deadline:
+                    hdr += conn.recv(12 - len(hdr))
+                q_type, q_len, _ = struct.unpack("<III", hdr)
+                self.assertEqual(q_type, 0)
+                rem = b""
+                while len(rem) < q_len and time.monotonic() < hs_deadline:
+                    rem += conn.recv(q_len - len(rem))
+
+                iface, ep, dev_conn = build_usb_descriptors()
+                ep_pkt = struct.pack("<IIQ", 5, len(ep), 0) + ep
+                # 900 * 336 = 302,400 bytes > 256 KiB TCP_CHR_BULK_READ_MAX_BYTES.
+                burst = (
+                    ep_pkt * 900
+                    + struct.pack("<IIQ", 4, len(iface), 0) + iface
+                    + ep_pkt
+                    + struct.pack("<IIQ", 1, len(dev_conn), 0) + dev_conn
+                )
+                self.assertGreater(len(burst), 256 * 1024)
+                conn.sendall(burst)
+
+                attached = False
+                for _ in range(40):
+                    if qmp_cmd("qom-get", {"path": "/machine/peripheral/usb0", "property": "attached"}).get("return") is True:
+                        attached = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(attached, "over-budget >256 KiB usbredir burst stalled before device_connect")
+                qmp_cmd("quit")
+                proc.wait(timeout=5)
+                self.assertTrue(stats_path.is_file())
+                max_req, max_ret, total_bytes, large_calls = (int(tok) for tok in stats_path.read_text().strip().split())
+                self.assertGreaterEqual(max_req, 65536)
+                self.assertGreaterEqual(max_ret, 32768)
+                self.assertGreaterEqual(total_bytes, len(burst))
+                self.assertGreaterEqual(large_calls, 4)
+            finally:
+                for sock in (qmp_f, qmp, conn, srv):
+                    if sock:
+                        sock.close()
+                if proc is not None:
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
 
 
 if __name__ == "__main__":
