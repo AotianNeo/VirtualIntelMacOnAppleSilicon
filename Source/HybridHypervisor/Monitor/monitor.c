@@ -1084,8 +1084,11 @@ static Walk x86_walk_mode(u64 cr3, u64 va, u32 access, bool set_ad, u8 mode) {
             if (set_ad) {
                 for (int l = 3; l >= level; l--) {
                     u64 want = w.read[l] | X_A | (l == level && (access & 2) ? X_D : 0);
-                    if (want != w.read[l] && !__atomic_compare_exchange_n(w.chain[l], &w.read[l], want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-                        return x86_walk_mode(cr3, va, access, set_ad, 0);
+                    if (want != w.read[l]) {
+                        if (!__atomic_compare_exchange_n(w.chain[l], &w.read[l], want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                            return x86_walk_mode(cr3, va, access, set_ad, 0);
+                        w.read[l] = want;
+                    }
                 }
                 w.dirty = w.dirty || (access & 2);
             }
@@ -2922,8 +2925,15 @@ again:;
         code_cache_reset = true;
         reset_all_return_stacks();
     }
-    if (single)
+    if (single) {
+        if (c->req_r[3]) {
+            u64 next_va = (rip & ~0xfffULL) + 4096ULL;
+            if (is_legacy32())
+                next_va = (u32)next_va;
+            x86_walk(c->cr3, next_va, 16u | (c->cpl == 3 ? 4u : 0u), true);
+        }
         return c->req_r[0]; // runs once and stays unregistered: nothing to protect, and its page must stay writable
+    }
     u64 tr_arm = c->req_r[0], tr_f0 = c->req_r[2], tr_f1 = c->req_r[3];
     mon_lock();
     me->lock_site = 3;
@@ -2982,12 +2992,22 @@ again:;
         goto again;
     }
     track_root(v, rip, &w);
+    u32 fetch_access = 16u | (c->cpl == 3 ? 4u : 0u);
+    u64 next_va = (rip & ~0xfffULL) + 4096ULL;
+    if (is_legacy32())
+        next_va = (u32)next_va;
+    bool missed_x_mark = false;
     if (shared >= 0) { // this view just needs its own path built, so that a change to its slot above the directory reaches zap_entry
         shadow_slot(v, rip, &w, 0, 0);
         v->sees_shared = 1;
         shared_mark(shared, rip, v);
-        if (tr_f1)
-            shared_mark(shared, (rip & ~0xfffULL) + 4096, v);
+        if (tr_f1) {
+            Walk w2 = x86_walk(c->cr3, next_va, fetch_access, true);
+            if (w2.ok)
+                shared_mark(shared, next_va, v);
+            else
+                missed_x_mark = true;
+        }
     } else if (!is_legacy32() && c->share_user && c->cpl == 0 && (rip >> 47)) {
         // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
         shadow_slot(v, rip, &w, 0, 0);
@@ -2995,60 +3015,60 @@ again:;
         View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
         mark_x_slot(keeper, rip, &w);
         if (tr_f1) {
-            u64 next = (rip & ~0xfffULL) + 4096;
-            Walk w2 = x86_walk(c->cr3, next, 0, false);
+            Walk w2 = x86_walk(c->cr3, next_va, fetch_access, true);
             if (w2.ok)
-                mark_x_slot(keeper, next, &w2);
+                mark_x_slot(keeper, next_va, &w2);
+            else
+                missed_x_mark = true;
         }
     } else {
         mark_x_slot(v, rip, &w);
-        if (!is_legacy32() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
-            View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
-            if (keeper != v)
-                mark_x_slot(keeper, rip, &w);
-        }
+        View *keeper = (!is_legacy32() && c->cpl == 0 && (rip >> 47)) ? domain_keeper(w.read[3] & X_ADDR, v) : NULL;
+        if (keeper && keeper != v) // shared with other views: the domain's keeper must see writes to this mapping too
+            mark_x_slot(keeper, rip, &w);
         if (tr_f1) { // a straddling instruction: a change to the next page's mapping must invalidate this block as well
-            u64 next = (rip & ~0xfffULL) + 4096;
-            if (is_legacy32())
-                next = (u32)next;
-            Walk w2 = x86_walk(c->cr3, next, 0, false);
-            if (w2.ok)
-                mark_x_slot(v, next, &w2);
+            Walk w2 = x86_walk(c->cr3, next_va, fetch_access, true);
+            if (w2.ok) {
+                mark_x_slot(v, next_va, &w2);
+                if (keeper && keeper != v)
+                    mark_x_slot(keeper, next_va, &w2);
+            } else {
+                missed_x_mark = true;
+            }
         }
     }
+    bool retry_translation = missed_x_mark;
     if (smp) {
         // The host read tables with nothing protecting them, and a frame's mark may have gone since. From here a store or remap finds this block, and anything earlier
         // shows now: look again, and if it moved or the frame needed marking again, what was translated may be stale.
-        Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
+        Walk now = x86_walk(c->cr3, rip, fetch_access, true);
         bool moved = !now.ok || (now.gpa & ~0xfffULL) != (tr_f0 & ~1ULL);
         if (tr_f1) { // a block that runs onto the next page
-            u64 next_va = (rip & ~0xfffULL) + 4096;
-            if (is_legacy32())
-                next_va = (u32)next_va;
-            Walk next = x86_walk(c->cr3, next_va, 16 | (c->cpl == 3 ? 4 : 0), false);
+            Walk next = x86_walk(c->cr3, next_va, fetch_access, true);
             moved = moved || !next.ok || (next.gpa & ~0xfffULL) != (tr_f1 & ~1ULL);
         }
-        if (newly_code || moved) {
-            mon_unlock();
-            c->req_a[1] = KILL_STORE;
+        retry_translation = retry_translation || newly_code || moved;
+    }
+    if (retry_translation) {
+        mon_unlock();
+        c->req_a[1] = KILL_STORE;
+        c->req_a[2] = 4096u;
+        c->req_a[3] = ~0u;
+        c->req_a[0] = tr_f0 & ~1ULL;
+        hostcall(HC_SMC);
+        if (tr_f1 & 1) {
+            c->req_a[0] = tr_f1 & ~1ULL;
             c->req_a[2] = 4096u;
             c->req_a[3] = ~0u;
-            c->req_a[0] = tr_f0 & ~1ULL;
             hostcall(HC_SMC);
-            if (tr_f1 & 1) {
-                c->req_a[0] = tr_f1 & ~1ULL;
-                c->req_a[2] = 4096u;
-                c->req_a[3] = ~0u;
-                hostcall(HC_SMC);
-            }
-            reset_all_return_stacks();
-            // Over again, unless another vCPU keeps storing to this frame, as with code and busy data on one page. Then one instruction, from a one-off block no store can take
-            // away, is progress however often that happens.
-            site = 0;
-            kind = 0;
-            single = ++attempts >= 8;
-            goto again;
         }
+        reset_all_return_stacks();
+        // Over again, unless another vCPU keeps storing to this frame, as with code and busy data on one page. Then one instruction, from a one-off block no store can take
+        // away, is progress however often that happens.
+        site = 0;
+        kind = 0;
+        single = ++attempts >= 8;
+        goto again;
     }
     mon_unlock();
     return tr_arm;
@@ -3228,8 +3248,12 @@ static inline bool shadow_desc_nobody_home(const ShadowDesc *d) {
     return d->view != c->view && is_user_va && !view_pinned(d->view);
 }
 
+// The guest clearing Accessed is a change like any other: after its TLB flush the next access must set the bit again, and a shadow
+// entry left in place never would. Windows moves a live kernel stack page this way (MiSwapStackPageNoDpc): clear A, flush, copy the
+// page, then swap the PTE only if A is still clear. With the bit lost, the thread runs on in the old page and its writes are gone.
+static inline bool pte_a_cleared(u64 old, u64 next) { return (old & X_A) && !(next & X_A); }
 static inline bool pte_arch_same(u64 old, u64 next, u32 level) {
-    if (!(old & X_P))
+    if (!(old & X_P) || pte_a_cleared(old, next))
         return false;
     if (level == 0)
         return (old & X_ARCH_LEAF) == (next & X_ARCH_LEAF);
@@ -3259,8 +3283,7 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
                 continue;
         }
         if (!v_nonpae32 && !(v_pae32 && d->level == 3) && has_old_next &&
-            pte_arch_same(old_val, next_val, d->level) &&
-            !(d->level == 0 && (old_val & X_A) && !(next_val & X_A) && (t[i] & PTE_X_MARK)))
+            pte_arch_same(old_val, next_val, d->level))
             continue;
         // A user table of an address space no vCPU is in: it is being torn down or its frame reused, and every store would trap. It refills if that address space ever runs.
         bool nobody_home = shadow_desc_nobody_home(d);
@@ -4098,11 +4121,13 @@ static inline void mmu_observe_store(u32 kind, u64 before, u64 after) {
     c->stat_mmu_store_unchanged[kind] += before == after;
 }
 
+// Every walked paging-structure entry that carries an Accessed bit must still have it set:
+// a shadow mapping installed after the guest cleared A would never set it again.
 static inline bool walk_still_valid(const Walk *w) {
     if (w->walk_mode == 2) {
         for (int l = 1; l >= w->leaf_level; l--) {
             u32 cur = __atomic_load_n((const u32 *)w->chain[l], __ATOMIC_ACQUIRE);
-            if ((cur & ~(u32)X_A) != ((u32)w->read[l] & ~(u32)X_A))
+            if (!(cur & (u32)X_A) || (cur & ~(u32)X_A) != ((u32)w->read[l] & ~(u32)X_A))
                 return false;
         }
         return true;
@@ -4111,13 +4136,15 @@ static inline bool walk_still_valid(const Walk *w) {
         if (__atomic_load_n(w->chain[2], __ATOMIC_ACQUIRE) != w->read[2])
             return false;
         for (int l = 1; l >= w->leaf_level; l--) {
-            if ((__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE) & ~X_A) != (w->read[l] & ~X_A))
+            u64 cur = __atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE);
+            if (!(cur & X_A) || (cur & ~X_A) != (w->read[l] & ~X_A))
                 return false;
         }
         return true;
     }
     for (int l = 3; l >= w->leaf_level; l--) {
-        if ((__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE) & ~X_A) != (w->read[l] & ~X_A))
+        u64 cur = __atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE);
+        if (!(cur & X_A) || (cur & ~X_A) != (w->read[l] & ~X_A))
             return false;
     }
     return true;
@@ -4975,14 +5002,6 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                 any_arch_diff = true;
     } else {
         any_arch_diff = !pte_arch_same(old_val, next_val, lvl);
-        if (!any_arch_diff && lvl == 0u && (old_val & X_A) && !(next_val & X_A)) {
-            for (u32 k = 0; k < nm; k++) {
-                if (m_flags[k] & 4u) {
-                    any_arch_diff = true;
-                    break;
-                }
-            }
-        }
     }
 
     if (run_zap && any_arch_diff) {
@@ -5376,7 +5395,7 @@ static void handle_data_abort(bool lower) {
         return;
     }
     // Lock-free fast path for aligned 64-bit guest page-table updates that do not invalidate any shadow mapping:
-    // (A) Arch-bit-preserving updates on present PTEs (e.g. Windows clearing X_A or updating software bits)
+    // (A) Arch-bit-preserving updates on present PTEs that do not clear Accessed (e.g. software bits)
     // (B) Populating a brand-new present RAM PTE into a previously non-present slot, verified via mon_lock_word + per-frame mirror seqlock.
     if (smp && !is_nonpae32() && write && is_ram(w.gpa) && !(w.gpa & 7ULL) && !c->profile_mmu_observations && !c->pte_same64 && !in_rep_stub(c->elr)) {
         u32 fr_fast = (u32)(w.gpa >> 12);
@@ -5392,7 +5411,7 @@ static void handle_data_abort(bool lower) {
                 u32 ms1 = c->global_mon_lock ? 0u : __atomic_load_n(&mirror_locks[mb].word, __ATOMIC_ACQUIRE);
                 u64 peek = __atomic_load_n(slot8, __ATOMIC_ACQUIRE);
                 bool arch_same = (peek & X_P) && (((peek ^ val) & X_ARCH_ALL) == 0) &&
-                                 !((peek & X_A) && !(val & X_A));
+                                 !pte_a_cleared(peek, val);
                 bool pop_new = !(peek & X_P) && (val & X_P) &&
                                ((val & X_ADDR) >= 0x1000ULL) && ((val & X_ADDR) < c->ram_size) &&
                                !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE) &&
@@ -5421,7 +5440,7 @@ static void handle_data_abort(bool lower) {
                 u32 s1 = __atomic_load_n(&mon_lock_word, __ATOMIC_ACQUIRE);
                 u32 ms1 = c->global_mon_lock ? 0u : __atomic_load_n(&mirror_locks[mb].word, __ATOMIC_ACQUIRE);
                 bool arch_same = (rs_v & X_P) && (((rs_v ^ rt_v) & X_ARCH_ALL) == 0) &&
-                                 !((rs_v & X_A) && !(rt_v & X_A));
+                                 !pte_a_cleared(rs_v, rt_v);
                 bool pop_new = !(rs_v & X_P) && (rt_v & X_P) &&
                                ((rt_v & X_ADDR) >= 0x1000ULL) && ((rt_v & X_ADDR) < c->ram_size) &&
                                !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE) &&
@@ -5451,7 +5470,7 @@ static void handle_data_abort(bool lower) {
                 u64 rs_v = rs == 31 ? 0 : c->x[rs];
                 u64 *slot8 = (u64 *)RAM(w.gpa);
                 u64 peek = __atomic_load_n(slot8, __ATOMIC_ACQUIRE);
-                if ((peek & X_P) && (((peek ^ rs_v) & X_ARCH_ALL) == 0)) {
+                if ((peek & X_P) && (((peek ^ rs_v) & X_ARCH_ALL) == 0) && !pte_a_cleared(peek, rs_v)) {
                     u64 expected = peek;
                     if (__atomic_compare_exchange_n(slot8, &expected, rs_v, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
                         if (rt != 31)
@@ -5464,7 +5483,7 @@ static void handle_data_abort(bool lower) {
             } else if ((word & 0xFF20CC00u) == 0xF8200000u) { // 64-bit LSE LDADD/LDCLR/LDEOR/LDSET
                 u32 rs = (word >> 16) & 31, rt = word & 31, op = (word >> 12) & 3;
                 u64 v = rs == 31 ? 0 : c->x[rs];
-                if (op != 0 && !(v & X_ARCH_ALL)) {
+                if (op != 0 && !(v & X_ARCH_ALL) && (op == 3 || !(v & X_A))) { // LDCLR and LDEOR can clear Accessed
                     u64 *slot8 = (u64 *)RAM(w.gpa);
                     u64 old = op == 1 ? __atomic_fetch_and(slot8, ~v, __ATOMIC_SEQ_CST) :
                               op == 2 ? __atomic_fetch_xor(slot8, v, __ATOMIC_SEQ_CST) :
@@ -5700,33 +5719,45 @@ static void handle_data_abort(bool lower) {
             mon_unlock();
             return;
         }
-        // Compare-and-swap and swap are how kernels update live PTEs. Both
-        // W and X forms can hit a tracked frame (including either PTE half).
+        // Compare-and-swap and swap are how kernels update live PTEs. All
+        // B/H/W/X forms can hit a tracked frame (including sub-word PTE updates).
         // Lock-free walkers update A/D outside mon_lock, so the memory operation
         // itself must be atomic; a locked load followed by a store can lose A/D.
         u32 word = *(u32 *)c->elr;
-        bool is_cas = (word & 0xBFE0FC00u) == 0x88E0FC00u;
-        bool is_swap = (word & 0xBFE0FC00u) == 0xB8E08000u;
-        bool wide_atomic = (word >> 30) & 1;
-        if (!(w.gpa & (wide_atomic ? 7 : 3)) && (is_cas || is_swap)) {
+        bool is_cas = (word & 0x3FA07C00u) == 0x08A07C00u;
+        bool is_swap = (word & 0x3F20FC00u) == 0x38208000u;
+        u32 atomic_bytes = 1u << (word >> 30);
+        if (!(w.gpa & (u64)(atomic_bytes - 1u)) && (is_cas || is_swap)) {
             u32 rs = (word >> 16) & 31, rt = word & 31;
             u64 rs_v = rs == 31 ? 0 : c->x[rs], rt_v = rt == 31 ? 0 : c->x[rt];
             u64 old, next;
-            if (wide_atomic) {
+            if (atomic_bytes == 8u) {
                 u64 expected = rs_v;
                 bool changed = is_cas && __atomic_compare_exchange_n((u64 *)RAM(w.gpa), &expected, rt_v,
                     false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
                 old = is_cas ? expected : __atomic_exchange_n((u64 *)RAM(w.gpa), rs_v, __ATOMIC_SEQ_CST);
                 next = is_cas ? (changed ? rt_v : old) : rs_v;
-            } else {
+            } else if (atomic_bytes == 4u) {
                 u32 expected = (u32)rs_v;
                 bool changed = is_cas && __atomic_compare_exchange_n((u32 *)RAM(w.gpa), &expected, (u32)rt_v,
                     false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
                 old = is_cas ? expected : __atomic_exchange_n((u32 *)RAM(w.gpa), (u32)rs_v, __ATOMIC_SEQ_CST);
                 next = is_cas ? (changed ? (u32)rt_v : old) : (u32)rs_v;
+            } else if (atomic_bytes == 2u) {
+                u16 expected = (u16)rs_v;
+                bool changed = is_cas && __atomic_compare_exchange_n((u16 *)RAM(w.gpa), &expected, (u16)rt_v,
+                    false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                old = is_cas ? expected : __atomic_exchange_n((u16 *)RAM(w.gpa), (u16)rs_v, __ATOMIC_SEQ_CST);
+                next = is_cas ? (changed ? (u16)rt_v : old) : (u16)rs_v;
+            } else {
+                u8 expected = (u8)rs_v;
+                bool changed = is_cas && __atomic_compare_exchange_n((u8 *)RAM(w.gpa), &expected, (u8)rt_v,
+                    false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                old = is_cas ? expected : __atomic_exchange_n((u8 *)RAM(w.gpa), (u8)rs_v, __ATOMIC_SEQ_CST);
+                next = is_cas ? (changed ? (u8)rt_v : old) : (u8)rs_v;
             }
             if (next != old)
-                pt_slot_changed_impl(w.gpa & ~7ULL, false, wide_atomic && !is_legacy32(), old, next);
+                pt_slot_changed_impl(w.gpa & ~7ULL, false, atomic_bytes == 8u && !is_legacy32(), old, next);
             if (is_cas) {
                 if (rs != 31)
                     c->x[rs] = old;
@@ -5736,31 +5767,51 @@ static void handle_data_abort(bool lower) {
             mon_unlock();
             return;
         }
-        // LOCK AND/OR/XOR/ADD as LSE. Guest stores trap, but the independent
+        // LOCK AND/OR/XOR/ADD as LSE (B/H/W/X). Guest stores trap, but the independent
         // A/D walkers do not: use the corresponding atomic RMW on the RAM alias.
-        if ((word & 0xBF20CC00u) == 0xB8200000u && !(far & ((word >> 30) & 1 ? 7 : 3))) {
-            bool wide = (word >> 30) & 1;
+        if ((word & 0x3F20CC00u) == 0x38200000u && !(far & (u64)(atomic_bytes - 1u)) && !(w.gpa & (u64)(atomic_bytes - 1u))) {
             u32 rs = (word >> 16) & 31, rt = word & 31, op = (word >> 12) & 3;
-            u64 *slot8 = (u64 *)RAM(w.gpa);
-            u32 *slot4 = (u32 *)RAM(w.gpa);
             u64 v = rs == 31 ? 0 : c->x[rs];
-            if (!wide) v = (u32)v;
-            u64 old;
-            if (wide)
+            u64 old, next;
+            if (atomic_bytes == 8u) {
+                u64 *slot8 = (u64 *)RAM(w.gpa);
                 old = op == 0 ? __atomic_fetch_add(slot8, v, __ATOMIC_SEQ_CST) :
                     op == 1 ? __atomic_fetch_and(slot8, ~v, __ATOMIC_SEQ_CST) :
                     op == 2 ? __atomic_fetch_xor(slot8, v, __ATOMIC_SEQ_CST) :
                               __atomic_fetch_or(slot8, v, __ATOMIC_SEQ_CST);
-            else
-                old = op == 0 ? __atomic_fetch_add(slot4, (u32)v, __ATOMIC_SEQ_CST) :
-                    op == 1 ? __atomic_fetch_and(slot4, ~(u32)v, __ATOMIC_SEQ_CST) :
-                    op == 2 ? __atomic_fetch_xor(slot4, (u32)v, __ATOMIC_SEQ_CST) :
-                              __atomic_fetch_or(slot4, (u32)v, __ATOMIC_SEQ_CST);
-            u64 next = op == 0 ? old + v : op == 1 ? old & ~v : op == 2 ? old ^ v : old | v;
-            if (!wide) next = (u32)next;
-            mmu_observe_store(wide ? 3 : 2, old, next);
+                next = op == 0 ? old + v : op == 1 ? old & ~v : op == 2 ? old ^ v : old | v;
+                mmu_observe_store(3, old, next);
+            } else if (atomic_bytes == 4u) {
+                u32 *slot4 = (u32 *)RAM(w.gpa);
+                u32 v32 = (u32)v;
+                u32 o32 = op == 0 ? __atomic_fetch_add(slot4, v32, __ATOMIC_SEQ_CST) :
+                    op == 1 ? __atomic_fetch_and(slot4, ~v32, __ATOMIC_SEQ_CST) :
+                    op == 2 ? __atomic_fetch_xor(slot4, v32, __ATOMIC_SEQ_CST) :
+                              __atomic_fetch_or(slot4, v32, __ATOMIC_SEQ_CST);
+                old = o32;
+                next = (u32)(op == 0 ? o32 + v32 : op == 1 ? o32 & ~v32 : op == 2 ? o32 ^ v32 : o32 | v32);
+                mmu_observe_store(2, old, next);
+            } else if (atomic_bytes == 2u) {
+                u16 *slot2 = (u16 *)RAM(w.gpa);
+                u16 v16 = (u16)v;
+                u16 o16 = op == 0 ? __atomic_fetch_add(slot2, v16, __ATOMIC_SEQ_CST) :
+                    op == 1 ? __atomic_fetch_and(slot2, (u16)~v16, __ATOMIC_SEQ_CST) :
+                    op == 2 ? __atomic_fetch_xor(slot2, v16, __ATOMIC_SEQ_CST) :
+                              __atomic_fetch_or(slot2, v16, __ATOMIC_SEQ_CST);
+                old = o16;
+                next = (u16)(op == 0 ? o16 + v16 : op == 1 ? o16 & ~v16 : op == 2 ? o16 ^ v16 : o16 | v16);
+            } else {
+                u8 *slot1 = (u8 *)RAM(w.gpa);
+                u8 v8 = (u8)v;
+                u8 o8 = op == 0 ? __atomic_fetch_add(slot1, v8, __ATOMIC_SEQ_CST) :
+                    op == 1 ? __atomic_fetch_and(slot1, (u8)~v8, __ATOMIC_SEQ_CST) :
+                    op == 2 ? __atomic_fetch_xor(slot1, v8, __ATOMIC_SEQ_CST) :
+                              __atomic_fetch_or(slot1, v8, __ATOMIC_SEQ_CST);
+                old = o8;
+                next = (u8)(op == 0 ? o8 + v8 : op == 1 ? o8 & ~v8 : op == 2 ? o8 ^ v8 : o8 | v8);
+            }
             if (next != old)
-                pt_slot_changed_impl(w.gpa & ~7ULL, false, wide && !is_legacy32(), old, next);
+                pt_slot_changed_impl(w.gpa & ~7ULL, false, atomic_bytes == 8u && !is_legacy32(), old, next);
             if (rt != 31)
                 c->x[rt] = old;
             c->elr += 4;
