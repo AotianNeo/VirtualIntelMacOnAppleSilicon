@@ -6438,10 +6438,14 @@ static void sync_host_irq(bool can_acknowledge) {
         c->irq_pending = (u32)c->req_r[0] + 1;
 }
 
-static inline bool hybrid_fast_beats_host(u32 apic_vector) {
+static inline bool hybrid_fast_beats_host_with_line(u32 apic_vector, bool line) {
     return c->hybrid && apic_vector != 0 && !c->irq_pending &&
-        (!__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) ||
+        (!line ||
          (apic_vector & 0xf0u) >= __atomic_load_n(&c->apic_irr_prio, __ATOMIC_ACQUIRE));
+}
+
+static inline bool hybrid_fast_beats_host(u32 apic_vector) {
+    return hybrid_fast_beats_host_with_line(apic_vector, __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE));
 }
 
 // Arbitrate waking interrupts in hybrid SVC_HLT using the same priority and
@@ -6450,8 +6454,10 @@ static inline bool hybrid_fast_beats_host(u32 apic_vector) {
 //      return RIP `next` before any stop or instruction fetch of `next`.
 //   2. Otherwise, if stop_requested is set, do not consume an unacknowledged
 //      fast IPI or acknowledge a new host IRQ (caller honours HC_BOUNDARY at hlt_rip).
-//   3. Otherwise, compare ready fast IPI vs pending host IRQ via hybrid_fast_beats_host():
-//      acknowledge and deliver host IRQ if it wins, or deliver fast IPI if it wins.
+//   3. Otherwise, snapshot irq_line once and compare ready fast IPI vs pending
+//      host IRQ: deliver the winning interrupt (re-checking stop_requested right
+//      before consuming/acknowledging), and if a host ack yields no deliverable
+//      vector, fall back to delivering any ready fast IPI unless stop_requested.
 // Returns true iff an interrupt was delivered (c->elr now points to its handler).
 static bool hlt_try_deliver_hybrid(u64 next) {
     hv_stimer_check();
@@ -6463,11 +6469,16 @@ static bool hlt_try_deliver_hybrid(u64 next) {
     if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
         return false;
     u32 vec = apic_ready_vector();
-    if (hybrid_fast_beats_host(vec)) {
+    bool line = __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE);
+    if (hybrid_fast_beats_host_with_line(vec, line)) {
+        if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+            return false;
         irq_deliver_now(next, vec);
         return true;
     }
-    if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
+    if (line) {
+        if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+            return false;
         sync_host_irq(true);
         if (c->irq_pending) {
             irq_deliver_now(next, 0);
@@ -6475,11 +6486,14 @@ static bool hlt_try_deliver_hybrid(u64 next) {
         }
         if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
             return false;
-        // Host line produced no deliverable vector (spurious or masked); re-check fast IPI.
+        // Host line produced no deliverable vector (spurious, masked, or dropped);
+        // re-merge and deliver any ready fast IPI so a wakeup is never lost.
         hv_stimer_check();
         apic_merge_host();
         vec = apic_ready_vector();
-        if (hybrid_fast_beats_host(vec)) {
+        if (vec) {
+            if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+                return false;
             irq_deliver_now(next, vec);
             return true;
         }

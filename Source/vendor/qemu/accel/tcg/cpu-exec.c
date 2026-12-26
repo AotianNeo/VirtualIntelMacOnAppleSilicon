@@ -913,7 +913,7 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
             cpu->exception_index = EXCP_DEBUG;
             return true;
         }
-        return false;
+        goto check_exit_request;
     }
 #endif
     /*
@@ -1006,6 +1006,9 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
     }
 #endif /* !CONFIG_USER_ONLY */
 
+#ifndef CONFIG_USER_ONLY
+check_exit_request:
+#endif
     /*
      * Finally, check if we need to exit to the main loop.
      * The corresponding store-release is in cpu_exit.

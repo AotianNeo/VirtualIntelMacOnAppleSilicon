@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-CASE_COUNT = 11
+CASE_COUNT = 12
 CASE_TIMEOUT_S = 30
 
 

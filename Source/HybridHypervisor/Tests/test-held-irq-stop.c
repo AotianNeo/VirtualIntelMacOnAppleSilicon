@@ -8,11 +8,13 @@
  *   4: SVC_HLT waking only on stop_requested (no IRQ) stops at hlt_rip without false delivery
  *   5: deliver() target FB_FETCH_NOT_RAM clears stop_requested on HC_FALLBACK
  *   6: legacy32 unsupported task gate (with valid TSS descriptor) surfaces vector via state.pending_irq
- *   7: engine_forget_all() clears nonzero irq_pending (non-hybrid) and irq_shadow
+ *   7: engine_forget_all() clears nonzero irq_pending (non-hybrid) and irq_line
  *   8: engine_forget_all() clears nonzero fallback_irq (pending_irq) and irq_line
  *   9: SVC_HLT hybrid wakeup lets higher-priority host IRQ (0xD0) beat lower fast IPI (0x40)
  *  10: SVC_HLT hybrid wakeup lets stop_requested beat an unacknowledged fast IPI (0x40)
+ *      and engine_forget_all() clears verified nonzero irq_shadow (1 -> 0)
  *  11: legacy32 unsupported task gate at valid return eip == 0 still hands off via HC_FALLBACK
+ *  12: SVC_HLT hybrid fast-IPI positive control (0x40 with no host IRQ or stop delivers cleanly)
  */
 #include "engine_api.h"
 #include <errno.h>
@@ -533,7 +535,7 @@ static void test_hlt_unmapped_next_delivers_irq_first(void) {
     CHECK((s.rflags & 0x200) == 0, "expected IF=0 after interrupt gate");
     CHECK(parse_debug_int(dbg, "irq_pending ") == 0, "expected irq_pending=0, dbg=%s", dbg);
     CHECK(ctx.ack_calls == 1 && ctx.wait_calls == 1, "expected 1 ack & 1 wait");
-    CHECK(s.gpr[4] >= STACK_PG && s.gpr[4] + 40 <= STACK_PG + 4096,
+    CHECK(s.gpr[4] >= STACK_PG && s.gpr[4] <= STACK_PG + 4096 - 40,
           "unexpected stack pointer 0x%" PRIx64 " outside stack page", s.gpr[4]);
     uint64_t saved_rip = 0;
     memcpy(&saved_rip, ctx.ram + s.gpr[4], sizeof(saved_rip));
@@ -653,8 +655,8 @@ static void test_legacy32_task_gate_preserves_vector(void) {
     engine_destroy(h);
 }
 
-/* Case 7: engine_forget_all() clears verified nonzero irq_pending (non-hybrid) and irq_shadow */
-static void test_forget_all_clears_irq_pending_and_shadow(void) {
+/* Case 7: engine_forget_all() clears verified nonzero irq_pending (non-hybrid) and irq_line */
+static void test_forget_all_clears_irq_pending_and_line(void) {
     /* Part A: non-hybrid IF=0 + ack + boundary leaves genuine nonzero irq_pending == 0x41 */
     Harness ctx = {0};
     ctx.pending_vec = -1;
@@ -681,6 +683,10 @@ static void test_forget_all_clears_irq_pending_and_shadow(void) {
           "expected verified nonzero irq_pending=0x41 before forgetAll, dbg=%s", dbg1);
 
     engine_set_irq_line(h, true);
+    char dbg_line[2048] = {0};
+    engine_debug_text(h, dbg_line, sizeof(dbg_line));
+    CHECK(parse_debug_int(dbg_line, "irq_line ") == 1,
+          "expected verified nonzero irq_line=1 before forgetAll, dbg=%s", dbg_line);
     engine_forget_all(h);
 
     char dbg2[2048] = {0};
@@ -701,8 +707,8 @@ static void test_forget_all_clears_irq_pending_and_shadow(void) {
     engine_destroy(h);
 }
 
-/* Case 8: engine_forget_all() clears verified nonzero fallback_irq (pending_irq), irq_line, and irq_shadow */
-static void test_forget_all_clears_fallback_irq_and_shadow(void) {
+/* Case 8: engine_forget_all() clears verified nonzero fallback_irq (pending_irq) and irq_line */
+static void test_forget_all_clears_fallback_irq_and_line(void) {
     Harness ctx = {0};
     ctx.pending_vec = -1;
     ctx.stop_in_ack = true;
@@ -727,8 +733,12 @@ static void test_forget_all_clears_fallback_irq_and_shadow(void) {
     CHECK(s1.pending_irq == 0x41u && parse_debug_int(dbg1, "fallback_irq ") == 0x41,
           "expected verified nonzero fallback_irq=0x41 before forgetAll");
 
-    /* Also arm irq_line and verify forgetAll clears both */
+    /* Also arm irq_line and verify both are nonzero before forgetAll clears them */
     engine_set_irq_line(h, true);
+    char dbg_line[2048] = {0};
+    engine_debug_text(h, dbg_line, sizeof(dbg_line));
+    CHECK(parse_debug_int(dbg_line, "irq_line ") == 1,
+          "expected verified nonzero irq_line=1 before forgetAll, dbg=%s", dbg_line);
     engine_forget_all(h);
 
     EngineX86State s2;
@@ -736,7 +746,6 @@ static void test_forget_all_clears_fallback_irq_and_shadow(void) {
     char dbg2[2048] = {0};
     engine_debug_text(h, dbg2, sizeof(dbg2));
     CHECK(s2.pending_irq == 0, "expected pending_irq=0 after forgetAll");
-    CHECK(s2.irq_shadow == 0, "expected irq_shadow=0 after forgetAll");
     CHECK(parse_debug_int(dbg2, "fallback_irq ") == 0, "expected fallback_irq=0 after forgetAll");
     CHECK(parse_debug_int(dbg2, "irq_line ") == 0, "expected irq_line=0 after forgetAll");
     CHECK(parse_debug_int(dbg2, "irq_pending ") == 0, "expected irq_pending=0 after forgetAll");
@@ -869,6 +878,47 @@ static void test_legacy32_task_gate_eip_zero(void) {
     engine_destroy(h);
 }
 
+/* Case 12: SVC_HLT hybrid fast-IPI positive control (ensures Cases 9-10 cannot pass vacuously) */
+static void test_hlt_fast_ipi_delivers_control(void) {
+    Harness ctx = {0};
+    ctx.pending_vec = -1;
+    ctx.allow_hc_hlt = true;
+    ctx.wait_sets_fast_ipi = true;
+    ctx.wait_fast_ipi_vec = 0x40;
+    EngineHandle *h = make_engine(&ctx, false);
+
+    engine_apic_shared_ptrs(h, &ctx.sh_tpr, &ctx.sh_irr_prio);
+    engine_apic_fast_ipi_ptrs(h, &ctx.fast_host_irr, &ctx.fast_irr, &ctx.fast_irr_prio,
+                              &ctx.fast_in_engine, &ctx.fast_apic_active,
+                              &ctx.fast_apic_id, &ctx.fast_apic_ldr, &ctx.fast_apic_dfr);
+    __atomic_store_n(ctx.sh_tpr, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(ctx.sh_irr_prio, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(ctx.fast_apic_active, 1u, __ATOMIC_SEQ_CST);
+
+    ctx.ram[CODE_MAIN] = 0xFB;     /* sti */
+    ctx.ram[CODE_MAIN + 1] = 0xF4; /* hlt */
+    ctx.ram[CODE_MAIN + 2] = 0xE6; /* out 0xF4, al */
+    ctx.ram[CODE_MAIN + 3] = 0xF4;
+    ctx.ram[CODE_MAIN + 4] = 0xEB; /* jmp $ */
+    ctx.ram[CODE_MAIN + 5] = 0xFE;
+    init_state64(h, CODE_MAIN, 0x002ULL);
+
+    EngineRunResult r1 = engine_run(h);
+    uint64_t *cnt = (uint64_t *)(ctx.ram + SHARED_PG);
+    CHECK(ctx.wait_calls == 1 && !ctx.wait_sets_fast_ipi,
+          "expected HC_HLT wait to post fast IPI 0x40");
+    CHECK(r1 == ENGINE_RUN_EXIT && ctx.normal_exit && ctx.fault_exit == 0,
+          "expected clean normal EXIT after fast IPI delivery, got r1=%d normal=%d fault=0x%x",
+          (int)r1, ctx.normal_exit, ctx.fault_exit);
+    CHECK(ctx.ack_calls == 0, "expected no host IRQ ack for fast IPI, got %d", ctx.ack_calls);
+    CHECK(cnt[0] == 1, "expected irq40_cnt=1, got %" PRIu64, cnt[0]);
+    CHECK(ctx.eoi_calls == 1, "expected eois=1, got %d", ctx.eoi_calls);
+    bool fast_still_queued =
+        ((ctx.fast_host_irr[0x40 >> 5] | ctx.fast_irr[0x40 >> 5]) & (1u << (0x40 & 31))) != 0;
+    CHECK(!fast_still_queued, "expected fast IPI 0x40 to be consumed after delivery");
+    engine_destroy(h);
+}
+
 int main(int argc, char **argv) {
     int which = argc > 1 ? atoi(argv[1]) : 1;
     switch (which) {
@@ -878,11 +928,12 @@ int main(int argc, char **argv) {
         case 4: test_hlt_stop_only_no_false_irq(); break;
         case 5: test_deliver_fallback_clears_stop_requested(); break;
         case 6: test_legacy32_task_gate_preserves_vector(); break;
-        case 7: test_forget_all_clears_irq_pending_and_shadow(); break;
-        case 8: test_forget_all_clears_fallback_irq_and_shadow(); break;
+        case 7: test_forget_all_clears_irq_pending_and_line(); break;
+        case 8: test_forget_all_clears_fallback_irq_and_line(); break;
         case 9: test_hlt_host_irq_beats_lower_fast_ipi(); break;
         case 10: test_hlt_stop_beats_unacked_fast_ipi(); break;
         case 11: test_legacy32_task_gate_eip_zero(); break;
+        case 12: test_hlt_fast_ipi_delivers_control(); break;
         default:
             fprintf(stderr, "unknown test case %d\n", which);
             return 2;
