@@ -68,7 +68,7 @@ typedef struct {
 typedef struct {
     bool mon_resync, walk_any_tables, evicting, event_delivered, code_cache_reset, t2_synced;
     u64 trap_pc;
-    u32 zap_why, deliver_depth;
+    u32 zap_why, deliver_depth, hw_irq_delivering;
     u64 pt_step_slot, *pt_step_pte, pt_step_va;
     u64 note_wait_cr3, note_wait_status;
     u64 rs_saved[MAX_VIEWS]; // where this vCPU's return stack stood when it left each view. 0: not been there yet
@@ -1730,9 +1730,13 @@ _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
     c->req_a[3] = b;
     c->req_a[4] = d;
     if (resumable) {
+        // Leaving the engine for TCG already satisfies any pending boundary request.
+        c->stop_requested = 0;
+        me->hw_irq_delivering = 0;
         c->req_r[0] = rip;
         x87_flush_fast_cache();
         hostcall(HC_FALLBACK);
+        c->fallback_irq = 0;
         c->fp_d_valid = 0;
         mon_resync = true;
         mon_restart();
@@ -6026,6 +6030,17 @@ static void fex_unspill_state(void) {
     mon_sync_fp_mode();
 }
 
+_Noreturn static void deliver_unsupported_legacy32(u64 fault_rip, u64 a, u64 b) {
+    // If we were delivering an already-acknowledged hardware IRQ (APIC ISR bit already set),
+    // hand the vector back to the host via fallback_irq so TCG delivers it instead of dropping it.
+    if (c->hybrid && me->hw_irq_delivering) {
+        c->fallback_irq = me->hw_irq_delivering;
+        me->hw_irq_delivering = 0;
+    }
+    deliver_depth--;
+    stop(STOP_UNSUPPORTED, fault_rip, 20, a, b);
+}
+
 static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int) {
     t2_sync_on_trap();
     bool was_fex = (c->x[R_FS] == (u64)c + 32768ULL);
@@ -6108,8 +6123,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         }
         if (type == 5u || type == 6u || type == 7u) {
             // Task gates (e.g. XP #DF/NMI/#MC) and 16-bit gates hand cleanly to TCG.
-            deliver_depth--;
-            stop(STOP_UNSUPPORTED, fault_rip, 20, vector, 0);
+            deliver_unsupported_legacy32(fault_rip, vector, 0);
         }
         u64 target = (gate & 0xffffULL) | ((gate >> 32) & 0xffff0000ULL);
         u32 sel = (u32)((gate >> 16) & 0xffffu);
@@ -6126,8 +6140,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         }
         u32 new_cpl = (cdesc & DESC_CONFORMING) ? c->cpl : desc_dpl(cdesc);
         if ((new_cpl != 0 && new_cpl != 3) || (cdesc & DESC_L) || !(cdesc & DESC_D) || !desc_flat(cdesc)) {
-            deliver_depth--;
-            stop(STOP_UNSUPPORTED, fault_rip, 20, sel, cdesc);
+            deliver_unsupported_legacy32(fault_rip, sel, cdesc);
         }
         u32 esp = (u32)c->x[4], old_esp = esp;
         u32 eflags = (u32)rflags_get();
@@ -6158,8 +6171,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
                 return;
             }
             if (!desc_flat(sd) || !(sd & DESC_D) || (sd & DESC_CONFORMING)) {
-                deliver_depth--;
-                stop(STOP_UNSUPPORTED, fault_rip, 20, tss_ss, sd);
+                deliver_unsupported_legacy32(fault_rip, tss_ss, sd);
             }
             esp = tss_esp;
             new_ss = (u32)((tss_ss & ~3u) | new_cpl);
@@ -6195,6 +6207,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
         set_mode(new_cpl, true);
         c->halted = 0;
         deliver_depth--;
+        me->hw_irq_delivering = 0;
         c->elr = translate_here(target, 0, 0, false);
         return;
     }
@@ -6273,6 +6286,7 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
     set_mode(new_cpl, false);
     c->halted = 0;
     deliver_depth--;
+    me->hw_irq_delivering = 0;
     c->elr = translate_here(target, 0, 0, false);
 }
 
@@ -6294,7 +6308,9 @@ static void irq_deliver_now(u64 rip, u32 apic_vector) {
         c->irq_pending = 0;
     }
     c->stat_irq++;
+    me->hw_irq_delivering = vector + 1;
     deliver(vector, 0, false, rip, false);
+    me->hw_irq_delivering = 0;
 }
 
 // Frames written behind the monitor's back. Same treatment as a store that traps, except that nothing has to be re-run.
@@ -6405,6 +6421,7 @@ static void host_resync(void) {
     c->irq_shadow_rip = ~0ULL;
     me->shadow_stepping = false;
     deliver_depth = 0;
+    me->hw_irq_delivering = 0;
     if (c->tr_flushed) { // the code cache was reset while this vCPU was out: its return stacks hold old addresses
         c->tr_flushed = 0;
         code_cache_reset = true;
@@ -6430,6 +6447,7 @@ void mon_after_stop(void) {
         host_resync();
     }
     deliver_depth = 0;
+    me->hw_irq_delivering = 0;
     exit_check(false, false);
 }
 
@@ -9466,12 +9484,13 @@ void mon_sync(void) {
                             hv_stimer_check();
                             apic_merge_host();
                         }
-                        if (apic_ready_vector()) {
+                        u32 vec = apic_ready_vector();
+                        if (vec) {
                             if (did_poll) {
                                 c->stat_hlt_polled++;
                                 me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
                             }
-                            c->elr = translate_here(next, 0, 0, false);
+                            irq_deliver_now(next, vec);
                             break;
                         }
                         if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
@@ -9482,8 +9501,8 @@ void mon_sync(void) {
                             }
                         }
                     }
-                    if (c->irq_pending) { // sti; hlt with a vector already in hand: the hlt is over before it starts
-                        c->elr = translate_here(next, 0, 0, false);
+                    if (c->irq_pending) { // sti; hlt with a vector already in hand: deliver at return RIP `next` before fetching `next`
+                        irq_deliver_now(next, 0);
                         break;
                     }
                     // Flush lazy T2/FEX/x87 state once before HC_HLT so any boundary return exposes exact state.
@@ -9565,8 +9584,20 @@ void mon_sync(void) {
                         if (woke_irq)
                             break;
                     }
-                    if (!hlt_boundary)
-                        c->elr = translate_here(next, 0, 0, false);
+                    if (!hlt_boundary) {
+                        // Deliver the waking interrupt at return RIP `next` before fetching `next`:
+                        // matches x86 HLT wakeup semantics and prevents a #PF/#GP on `next` from
+                        // clearing IF while an acknowledged vector sits in irq_pending.
+                        if (c->irq_pending)
+                            irq_deliver_now(next, 0);
+                        else {
+                            u32 vec = apic_ready_vector();
+                            if (vec)
+                                irq_deliver_now(next, vec);
+                            else
+                                c->elr = translate_here(next, 0, 0, false);
+                        }
+                    }
                     break;
                 }
                 for (;;) {
@@ -9584,7 +9615,15 @@ void mon_sync(void) {
                     else if (c->req_r[1])
                         stop(STOP_GUEST_HALT, next, c->x[0], 0, 0);
                 }
-                c->elr = translate_here(next, 0, 0, false);
+                if (c->irq_pending)
+                    irq_deliver_now(next, 0);
+                else {
+                    u32 vec = apic_ready_vector();
+                    if (vec)
+                        irq_deliver_now(next, vec);
+                    else
+                        c->elr = translate_here(next, 0, 0, false);
+                }
                 break;
             }
             case SVC_CPUID: {

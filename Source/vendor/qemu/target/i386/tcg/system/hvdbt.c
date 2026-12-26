@@ -143,6 +143,7 @@ typedef struct {
     uint64_t stat_tcg_insns_exec;
     uint64_t stat_tcg_insns_saved_est;
     bool transition_guard; /* temporary selector/interrupt state, checked at every TB */
+    uint32_t pending_irq; /* vector + 1: acknowledged hardware IRQ handed back by EL1 on fallback */
     /* Pages TCG wrote since DIRTY_MEMORY_CODE was last cleared for them. Only the vCPU thread touches this. */
     HvdbtWriteSpan written;
     bool protect_all;
@@ -1761,6 +1762,7 @@ static void hvdbt_get_state(CPUState *cs)
     hvdbt_sync_eoi_to_apic(cs);
     hvdbt_drain_fast_ipi_to_apic(cs, true);
     engine_get_state(HV(cs)->engine, &s);
+    HV(cs)->pending_irq = s.pending_irq;
     bool lma = !!(s.efer & MSR_EFER_LMA);
     if (lma) {
         memcpy(env->regs, s.gpr, sizeof s.gpr);
@@ -2113,6 +2115,7 @@ static void hvdbt_reset(void *opaque)
         memset(hv_cpus[i].fallback_hist, 0, sizeof(hv_cpus[i].fallback_hist));
         hv_cpus[i].fallback_hist_next = 0;
         hv_cpus[i].transition_guard = false;
+        hv_cpus[i].pending_irq = 0;
         hv_cpus[i].hlt_sleeping = false;
         hv_cpus[i].hlt_woken = false;
         if (hv_cpus[i].fast_in_engine) {
@@ -2864,6 +2867,20 @@ static void hvdbt_run(CPUState *cs)
 
     switch (result) {
     case ENGINE_RUN_FALLBACK:
+        if (cpu->pending_irq) {
+            /* EL1 could not deliver this legacy32 gate/segment form for a vector already
+             * acknowledged into APIC ISR. Queue it directly into TCG's exception path so
+             * cpu_handle_exception() delivers it before any instruction or higher IRQ runs. */
+            CPUX86State *env = cpu_env(cs);
+            cs->exception_index = (int)(cpu->pending_irq - 1);
+            cpu->pending_irq = 0;
+            env->exception_is_int = 0;
+            env->error_code = 0;
+            env->exception_next_eip = env->eip;
+            env->old_exception = -1;
+            cpu->transition_guard = true;
+            break;
+        }
         if (!hvdbt_try_vmport_hb_bulk(cs)) {
             hvdbt_prepare_step(cs);
         }

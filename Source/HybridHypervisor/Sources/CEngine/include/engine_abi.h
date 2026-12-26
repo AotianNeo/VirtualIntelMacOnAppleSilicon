@@ -599,6 +599,10 @@ typedef struct {
     uint64_t msr_spec_ctrl;
     // Tier-2 x87 cross-backedge residency saved guest FPSR (restored on exit stubs & t2_sync_on_trap). Append-only.
     uint64_t t2_saved_fpsr;
+    // Acknowledged hardware IRQ vector + 1 that EL1 could not deliver (e.g. legacy32 task/16-bit gate
+    // or non-flat CS/SS) and is handed to the host on HC_FALLBACK. 0 = none. Append-only.
+    uint32_t fallback_irq;
+    uint32_t pad_fallback_irq;
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {

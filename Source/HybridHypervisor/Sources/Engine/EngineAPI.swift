@@ -434,6 +434,7 @@ extension Engine {
         s.sysenter_esp = c.pointee.sysenter_esp
         s.sysenter_eip = c.pointee.sysenter_eip
         s.dr = c.pointee.dr
+        s.pending_irq = c.pointee.fallback_irq
         return s
     }
 
@@ -500,6 +501,7 @@ extension Engine {
         c.pointee.fip = s.fip
         c.pointee.fdp = s.fdp
         c.pointee.dr = s.dr
+        c.pointee.fallback_irq = s.pending_irq
         c.pointee.req_r.0 = s.rip
     }
 
