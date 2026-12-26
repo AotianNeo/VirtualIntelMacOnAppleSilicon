@@ -33,6 +33,11 @@ typedef struct TcgHandoffOps {
      * sysexit/int/iret/CR3 switch) during a fallback quantum: immediately zero
      * remaining TCG quota and return to the engine on the next boundary. */
     void (*trip_fallback)(CPUState *cpu);
+    /* Deliver an already-acknowledged hardware IRQ that the engine could not
+     * deliver in EL1 (e.g. legacy32 task/16-bit gate or non-flat CS/SS). Runs
+     * inside cpu_handle_interrupt() with cpu->jmp_env armed, before polling
+     * QEMU's APIC or executing a TB. Returns true iff a vector was delivered. */
+    bool (*deliver_pending_irq)(CPUState *cpu);
 } TcgHandoffOps;
 
 extern const TcgHandoffOps *tcg_handoff;

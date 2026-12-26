@@ -40,6 +40,7 @@
 #include "system/physmem.h"
 #include "system/runstate.h"
 #include "system/tcg.h"
+#include "tcg/helper-tcg.h"
 #include "ui/console.h"
 #include "ui/vim-host-bridge.h"
 #include "ui/qemu-pixman.h"
@@ -143,6 +144,7 @@ typedef struct {
     uint64_t stat_tcg_insns_exec;
     uint64_t stat_tcg_insns_saved_est;
     bool transition_guard; /* temporary selector/interrupt state, checked at every TB */
+    uint32_t pending_irq; /* vector + 1: acknowledged hardware IRQ handed back by EL1 on fallback */
     /* Pages TCG wrote since DIRTY_MEMORY_CODE was last cleared for them. Only the vCPU thread touches this. */
     HvdbtWriteSpan written;
     bool protect_all;
@@ -1761,6 +1763,7 @@ static void hvdbt_get_state(CPUState *cs)
     hvdbt_sync_eoi_to_apic(cs);
     hvdbt_drain_fast_ipi_to_apic(cs, true);
     engine_get_state(HV(cs)->engine, &s);
+    HV(cs)->pending_irq = s.pending_irq;
     bool lma = !!(s.efer & MSR_EFER_LMA);
     if (lma) {
         memcpy(env->regs, s.gpr, sizeof s.gpr);
@@ -2113,6 +2116,7 @@ static void hvdbt_reset(void *opaque)
         memset(hv_cpus[i].fallback_hist, 0, sizeof(hv_cpus[i].fallback_hist));
         hv_cpus[i].fallback_hist_next = 0;
         hv_cpus[i].transition_guard = false;
+        hv_cpus[i].pending_irq = 0;
         hv_cpus[i].hlt_sleeping = false;
         hv_cpus[i].hlt_woken = false;
         if (hv_cpus[i].fast_in_engine) {
@@ -2864,6 +2868,14 @@ static void hvdbt_run(CPUState *cs)
 
     switch (result) {
     case ENGINE_RUN_FALLBACK:
+        if (cpu->pending_irq) {
+            /* EL1 could not deliver this legacy32 gate/segment form for a vector already
+             * acknowledged into APIC ISR. hvdbt_deliver_pending_irq() delivers it via
+             * do_interrupt_x86_hardirq(env, vec, 1) inside cpu_handle_interrupt() with
+             * jmp_env armed, before any TB or other IRQ runs. */
+            cpu->transition_guard = true;
+            break;
+        }
         if (!hvdbt_try_vmport_hb_bulk(cs)) {
             hvdbt_prepare_step(cs);
         }
@@ -3216,6 +3228,23 @@ static void *hvdbt_watchdog(void *arg)
     return NULL;
 }
 
+static bool hvdbt_deliver_pending_irq(CPUState *cs)
+{
+    if (cs->cpu_index >= HVDBT_MAX_CPUS) {
+        return false;
+    }
+    HvCpu *cpu = HV(cs);
+    if (likely(!cpu->pending_irq)) {
+        return false;
+    }
+    int vec = (int)(cpu->pending_irq - 1);
+    cpu->pending_irq = 0;
+    bql_lock();
+    do_interrupt_x86_hardirq(cpu_env(cs), vec, 1);
+    bql_unlock();
+    return true;
+}
+
 static const TcgHandoffOps hvdbt_ops = {
     .want_engine = hvdbt_want_engine,
     .select_cflags = hvdbt_select_cflags,
@@ -3225,6 +3254,7 @@ static const TcgHandoffOps hvdbt_ops = {
     .note_write = hvdbt_note_write,
     .sync_tlb_flush = hvdbt_sync_tlb_flush,
     .trip_fallback = hvdbt_trip_fallback,
+    .deliver_pending_irq = hvdbt_deliver_pending_irq,
 };
 
 static void __attribute__((constructor)) hvdbt_init(void)

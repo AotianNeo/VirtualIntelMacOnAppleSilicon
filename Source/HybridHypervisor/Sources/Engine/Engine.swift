@@ -1246,7 +1246,9 @@ public final class Engine {
                     engine_ctx_set_irq_line(c, false)
                     let line = machine?.hasInterruptWaiting() ?? false
                     if line { engine_ctx_set_irq_line(c, true) }
-                    if line && c.pointee.irq_pending == 0 && c.pointee.rflags_sys & 0x200 != 0 {
+                    if line && c.pointee.irq_pending == 0 && c.pointee.rflags_sys & 0x200 != 0
+                        && c.pointee.stop_requested == 0 && !(machine?.shouldStopRun ?? false)
+                    {
                         if let vector = machine?.acknowledgeInterrupt() { c.pointee.req_r.0 = UInt64(vector) }
                         engine_ctx_set_irq_line(c, false)
                         if machine?.hasInterruptWaiting() ?? false { engine_ctx_set_irq_line(c, true) }
@@ -1405,6 +1407,10 @@ public final class Engine {
         for engine in gate.engines {
             engine.ctx.pointee.tr_flushed = 1
             engine.ctx.pointee.direct_flush = 1 // the next run drops its shadows too
+            engine.ctx.pointee.irq_pending = 0
+            engine.ctx.pointee.fallback_irq = 0
+            engine.ctx.pointee.irq_line = 0
+            engine.ctx.pointee.irq_shadow_rip = ~0
         }
         gate.condition.unlock()
         translatorLock.unlock()
@@ -1589,7 +1595,7 @@ public final class Engine {
         var o = "in hv_vcpu_run: \(inVCPURun), last host call \(lastHostCall), exits \(exitCount), progress \(progress())\n"
         o += "at the last kick: pc \(hex(pcAtKick)) lr \(hex(lrAtKick))\n"
         o += "monitor: elr \(hex(c.elr)) esr \(hex(c.esr)) far \(hex(c.far)) spsr \(hex(c.spsr)) cpl \(c.cpl) compat \(c.compat) view \(c.view) cr0 \(hex(c.cr0)) cr3 \(hex(c.cr3)) cr4 \(hex(c.cr4)) efer \(hex(c.efer))\n"
-        o += "interrupts: rflags_sys \(hex(c.rflags_sys)) irq_line \(c.irq_line) irq_pending \(c.irq_pending) stop_requested \(c.stop_requested) stepping \(c.stepping) steps \(c.stat_steps) irqs \(c.stat_irq)\n"
+        o += "interrupts: rflags_sys \(hex(c.rflags_sys)) irq_line \(c.irq_line) irq_pending \(c.irq_pending) stop_requested \(c.stop_requested) stepping \(c.stepping) steps \(c.stat_steps) irqs \(c.stat_irq) fallback_irq \(c.fallback_irq)\n"
         o += "engine TSC by its formula: \(hex(tsc))\n"
         // When the vCPU will not stop, this says what it last entered the monitor from. The monitor's own loops do not move elr.
         let codeBase = kPrivVA + UInt64(kOffCC)

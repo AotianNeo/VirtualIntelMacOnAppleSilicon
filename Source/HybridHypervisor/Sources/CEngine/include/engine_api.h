@@ -96,6 +96,10 @@ typedef struct {
     uint64_t xcr0;
     uint64_t ymm_hi[16][2];
     uint64_t dr[8];
+    // Hybrid fallback only: 0 = none; vector + 1 = an already-acknowledged APIC ISR vector that EL1
+    // could not deliver (e.g. legacy32 task/16-bit gate or non-flat CS/SS) and must be delivered
+    // by the host/TCG before executing `rip`.
+    uint32_t pending_irq;
 } EngineX86State;
 
 EngineHandle *engine_create(const EngineConfig *config, const EngineMachineOps *ops);
