@@ -43,7 +43,7 @@ static inline u64 read_cr3(void) {
     return v;
 }
 static inline void write_cr3(u64 v) { __asm__ volatile("mov %0, %%cr3" : : "r"(v)); }
-static inline void invlpg(u64 va) { __asm__ volatile("invlpg (%0)" : : "r"(va)); }
+static inline void invlpg(u64 va) { __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory"); }
 static inline void sti(void) { __asm__ volatile("sti"); }
 static inline void cli(void) { __asm__ volatile("cli"); }
 static inline void pause(void) { __asm__ volatile("pause"); }
@@ -798,18 +798,55 @@ static void test_shootdown(u32 me) {
 // ---- Accessed cleared by the guest: after its flush, the next access must set the bit again, whatever instruction cleared it ----
 #define A 0x20ULL
 #define D 0x40ULL
+#define PS 0x80ULL
 #define AD_VA 0xFFFF900300000000ULL
+#define AD_FORMS 10
+
+typedef u32 (*CodeFn)(void);
+static void write_code_mov_ret(u64 at, u32 imm);
+
+static inline u64 pte_load(const u64 *slot) { return __atomic_load_n(slot, __ATOMIC_ACQUIRE); }
+
+static u64 *pt_entry_at(u64 root, u64 va, int target_level) {
+    u64 table = root;
+    for (int level = 3; level > target_level; level--) {
+        u64 *e = phys(table) + ((va >> (12 + 9 * level)) & 0x1ff);
+        if (!(*e & P)) {
+            u64 f = frame_alloc();
+            u64 want = f | P | W | U, none = 0;
+            __atomic_compare_exchange_n(e, &none, want, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+        table = *e & ADDR;
+    }
+    return phys(table) + ((va >> (12 + 9 * target_level)) & 0x1ff);
+}
+
+static u64 frame_alloc_2m(void) {
+    lock(&frame_lock);
+    u64 f = (next_frame + 0x1fffffULL) & ~0x1fffffULL;
+    next_frame = f + 0x200000ULL;
+    unlock(&frame_lock);
+    if (f + 0x200000ULL > ram_size) {
+        say("out of 2M frames ", f, "");
+        outl(0xF4, 90);
+    }
+    memset(phys(f), 0, 0x200000ULL);
+    return f;
+}
+
 static void clear_accessed(u64 *slot, int form) {
-    u64 old = *slot;
+    u64 old = pte_load(slot);
     switch (form) {
         case 0: *(volatile u64 *)slot = old & ~A; break;
         case 1: __atomic_exchange_n(slot, old & ~A, __ATOMIC_SEQ_CST); break;
         case 2: __atomic_compare_exchange_n(slot, &old, old & ~A, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); break;
-        case 3: __asm__ volatile("lock andq %1, %0" : "+m"(*slot) : "er"(~A) : "cc"); break;
-        case 4: __asm__ volatile("lock btrq $5, %0" : "+m"(*slot) : : "cc"); break;
-        case 5: __asm__ volatile("lock xorq %1, %0" : "+m"(*slot) : "er"(A) : "cc"); break;
-        case 6: __asm__ volatile("lock andl %1, %0" : "+m"(*(u32 *)slot) : "er"((u32)~A) : "cc"); break;
-        case 7: __asm__ volatile("andb %1, %0" : "+m"(*(u8 *)slot) : "iq"((u8)~A) : "cc"); break;
+        case 3: __asm__ volatile("lock andq %1, %0" : "+m"(*slot) : "er"(~A) : "cc", "memory"); break;
+        case 4: __asm__ volatile("lock btrq $5, %0" : "+m"(*slot) : : "cc", "memory"); break;
+        case 5: __asm__ volatile("lock xorq %1, %0" : "+m"(*slot) : "er"(A) : "cc", "memory"); break;
+        case 6: __asm__ volatile("lock andl %1, %0" : "+m"(*(u32 *)slot) : "er"((u32)~A) : "cc", "memory"); break;
+        case 7: __asm__ volatile("andb %1, %0" : "+m"(*(u8 *)slot) : "iq"((u8)~A) : "cc", "memory"); break;
+        case 8: __asm__ volatile("lock andb %1, %0" : "+m"(*(u8 *)slot) : "iq"((u8)~A) : "cc", "memory"); break;
+        case 9: __asm__ volatile("lock btrw $5, %0" : "+m"(*(u16 *)slot) : : "cc", "memory"); break;
     }
 }
 
@@ -823,13 +860,14 @@ static void test_accessed(u32 me) {
     barrier();
     *slot = frame_alloc() | P | W | NX;
     for (int write = 0; write < 2; write++)
-        for (int form = 0; form < 8; form++)
+        for (int form = 0; form < AD_FORMS; form++)
             for (int round = 0; round < 50; round++) {
                 *(volatile u64 *)va = round;
-                CHECK((*slot & (A | D)) == (A | D), "A and D after a write", *slot);
+                u64 cur = pte_load(slot);
+                CHECK((cur & (A | D)) == (A | D), "A and D after a write", cur);
                 clear_accessed(slot, form);
                 invlpg(va);
-                if (*slot & A) {
+                if (pte_load(slot) & A) {
                     CHECK(false, "Accessed did not clear, form", form);
                     break;
                 }
@@ -837,14 +875,88 @@ static void test_accessed(u32 me) {
                     *(volatile u64 *)(va + 8) = round;
                 else
                     CHECK(*(volatile u64 *)(va + 8) == 0, "a page read after its Accessed bit was cleared", form);
-                if (!(*slot & A)) {
+                if (!(pte_load(slot) & A)) {
                     CHECK(false, "Accessed not set by an access after the guest cleared it, form", form);
                     break;
                 }
             }
     barrier();
-    if (me == 0)
+    if (me == 0) {
+        // Non-leaf PDE Accessed-bit clearing across all forms (64-bit, 32-bit, sub-word locked/unlocked).
+        u64 pde_va = AD_VA + (MAX_CPUS + 1) * 0x200000ULL;
+        u64 *leaf = pte_slot(boot_root, pde_va);
+        u64 *pde = pt_entry_at(boot_root, pde_va, 1);
+        *leaf = frame_alloc() | P | W | NX;
+        for (int form = 0; form < AD_FORMS; form++) {
+            *(volatile u64 *)pde_va = form;
+            CHECK((pte_load(pde) & A) != 0, "non-leaf PDE A before clear, form", form);
+            clear_accessed(pde, form);
+            invlpg(pde_va);
+            CHECK(!(pte_load(pde) & A), "non-leaf PDE A did not clear, form", form);
+            (void)*(volatile u64 *)pde_va;
+            CHECK((pte_load(pde) & A) != 0, "non-leaf PDE A not set by access after clear, form", form);
+        }
+
+        // 2 MiB large page (PS) Accessed-bit clearing (read and write, all forms).
+        u64 va2m = AD_VA + (MAX_CPUS + 2) * 0x200000ULL;
+        u64 pa2m = frame_alloc_2m();
+        u64 *pde2m = pt_entry_at(boot_root, va2m, 1);
+        *pde2m = pa2m | P | W | PS | NX;
+        for (int wr = 0; wr < 2; wr++) {
+            for (int form = 0; form < AD_FORMS; form++) {
+                *(volatile u64 *)va2m = form;
+                CHECK((pte_load(pde2m) & (A | D)) == (A | D), "2M A and D after write, form", form);
+                clear_accessed(pde2m, form);
+                invlpg(va2m);
+                CHECK(!(pte_load(pde2m) & A), "2M Accessed did not clear, form", form);
+                if (wr)
+                    *(volatile u64 *)(va2m + 8) = form;
+                else
+                    CHECK(*(volatile u64 *)(va2m + 8) == 0, "2M read after Accessed cleared, form", form);
+                CHECK((pte_load(pde2m) & A) != 0, "2M Accessed not set after clear, form", form);
+            }
+        }
+
+        // Executable code page Accessed-bit clearing across all forms.
+        u64 cva = AD_VA + (MAX_CPUS + 3) * 0x200000ULL;
+        u64 *cslot = pte_slot(boot_root, cva);
+        *cslot = frame_alloc() | P | W;
+        write_code_mov_ret(cva, 42);
+        for (int form = 0; form < AD_FORMS; form++) {
+            CHECK(((CodeFn)cva)() == 42, "code call before A clear, form", form);
+            CHECK((pte_load(cslot) & A) != 0, "code A before clear, form", form);
+            clear_accessed(cslot, form);
+            invlpg(cva);
+            CHECK(!(pte_load(cslot) & A), "code Accessed did not clear, form", form);
+            CHECK(((CodeFn)cva)() == 42, "code call after A clear, form", form);
+            CHECK((pte_load(cslot) & A) != 0, "code Accessed not set by fetch after clear, form", form);
+        }
+
+        // Page-straddling instruction fetch (5-byte jmp rel32 across p0+0xffd..p1+0x001 back to p0+0x000) must set page 2's A bit.
+        u64 p0 = AD_VA + (MAX_CPUS + 4) * 0x200000ULL;
+        u64 p1 = p0 + 0x1000ULL;
+        u64 f0 = frame_alloc(), f1 = frame_alloc();
+        u64 *s0 = pte_slot(boot_root, p0);
+        u64 *s1 = pte_slot(boot_root, p1);
+        *s0 = f0 | P | W;
+        *s1 = f1 | P | W;
+        write_code_mov_ret(PHYSMAP + f0, 99);
+        u8 *m0 = (u8 *)(PHYSMAP + f0), *m1 = (u8 *)(PHYSMAP + f1);
+        m0[0xffd] = 0xE9; m0[0xffe] = 0xFE; m0[0xfff] = 0xEF;
+        m1[0x000] = 0xFF; m1[0x001] = 0xFF;
+        invlpg(p0);
+        invlpg(p1);
+        CHECK(((CodeFn)(p0 + 0xffd))() == 99, "straddling fetch initial call", 0);
+        CHECK((pte_load(s0) & A) != 0 && (pte_load(s1) & A) != 0, "straddling fetch initial A bits", (pte_load(s0) & A) | ((pte_load(s1) & A) << 8));
+        clear_accessed(s1, 4);
+        invlpg(p1);
+        CHECK(!(pte_load(s1) & A), "straddling page2 A did not clear", pte_load(s1));
+        CHECK(((CodeFn)(p0 + 0xffd))() == 99, "straddling fetch call after clear", 0);
+        CHECK((pte_load(s1) & A) != 0, "straddling fetch did not re-set page2 A", pte_load(s1));
+
         puts_("PASS accessed bit\n");
+    }
+    barrier();
     if (ncpus < 2)
         return;
     va = AD_VA + MAX_CPUS * 0x200000ULL;
@@ -852,6 +964,8 @@ static void test_accessed(u32 me) {
         move_frames[0] = frame_alloc();
         move_frames[1] = frame_alloc();
         *pte_slot(boot_root, va) = move_frames[0] | P | W | NX | A | D;
+        moves = 0;
+        moves_refused = 0;
         lit.stop = 0;
         ping_replies = false;
         shoot_va = va;
@@ -861,7 +975,7 @@ static void test_accessed(u32 me) {
     if (me == 0) {
         slot = pte_slot(boot_root, va);
         for (u32 r = 0; r < 20000; r++) {
-            u64 seen = *slot, quiet = seen & ~A, to = move_frames[(seen & ADDR) == move_frames[0]];
+            u64 seen = pte_load(slot), quiet = seen & ~A, to = move_frames[(seen & ADDR) == move_frames[0]];
             if (!__atomic_compare_exchange_n(slot, &seen, quiet, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
                 continue;
             invlpg(va);
@@ -885,17 +999,19 @@ static void test_accessed(u32 me) {
         lit.stop = 9;
         say("  pages moved under the other vCPUs: ", moves, "");
         say("    refused, the page was in use: ", moves_refused, "");
+        CHECK(moves > 0, "no page moves succeeded", moves);
     } else {
         volatile u64 *mine = (volatile u64 *)(va + me * 256);
         u64 n = 0, lost = 0;
+        u64 pause_scale = (u64)ncpus * 2500ULL;
         while (lit.stop != 9) {
             for (u32 i = 0; i < 32; i++)
                 mine[i] = n + i;
             for (u32 i = 0; i < 32; i++)
                 lost += mine[i] != n + i;
             n += 32;
-            if (!(n & 0x3e0))
-                spin(2000 + (n & 0x7000)); // long enough now and then for a move to go through
+            if (!(n & 0x1e0))
+                spin(pause_scale + (n & 0x7000)); // long enough now and then for a move to go through even at 8 vCPUs
         }
         CHECK(lost == 0, "writes lost when their page was moved", lost);
     }
@@ -908,7 +1024,6 @@ static void test_accessed(u32 me) {
 }
 
 // ---- Code changed under a running vCPU ----
-typedef u32 (*CodeFn)(void);
 static volatile u64 smc_gen;
 static volatile u32 in_helper, helper_go;
 static void write_code_mov_ret(u64 at, u32 imm) { // mov eax, imm32; ret
