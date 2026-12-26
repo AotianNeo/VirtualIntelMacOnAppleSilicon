@@ -1015,6 +1015,7 @@ static void test_accessed(u32 me) {
             u64 expect = quiet;
             bool swapped = __atomic_compare_exchange_n(slot, &expect, (quiet & ~ADDR) | to | A, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
             CHECK(swapped, "deterministic quiet move CAS failed", expect);
+            CHECK((pte_load(slot) & ADDR) == to, "deterministic quiet move PTE frame mismatch", pte_load(slot));
             invlpg(va);
             want = acks + ncpus - 1;
             send_ipi_others(V_IPI);
@@ -1039,15 +1040,17 @@ static void test_accessed(u32 me) {
             u64 after = pte_load(slot);
             serialize();
             CHECK(after == quiet, "deterministic busy move A not clear after shootdown", after);
+            // Copy stale pre-write contents into `to` before releasing worker 1 so a wrongly installed swap cannot match its write.
+            for (u32 i = 0; i < 512; i++)
+                phys(to)[i] = ((volatile u64 *)phys(quiet & ADDR))[i];
             __atomic_store_n(&move_stage, 2, __ATOMIC_RELEASE);
             while (__atomic_load_n(&move_stage, __ATOMIC_ACQUIRE) < 3)
                 pause();
             CHECK((pte_load(slot) & A) != 0, "remote write after shootdown did not set Accessed", pte_load(slot));
-            for (u32 i = 0; i < 512; i++)
-                phys(to)[i] = ((volatile u64 *)phys(quiet & ADDR))[i];
             u64 expect = quiet;
             bool swapped = __atomic_compare_exchange_n(slot, &expect, (quiet & ~ADDR) | to | A, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
             CHECK(!swapped, "deterministic busy move unexpectedly succeeded", expect);
+            CHECK((pte_load(slot) & ADDR) == (quiet & ADDR), "deterministic busy move PTE frame changed", pte_load(slot));
             CHECK(*(volatile u64 *)(va + 256) == 0xBEEF12345678ULL, "remote write lost after refused move", *(volatile u64 *)(va + 256));
         }
         __atomic_store_n(&move_stage, 4, __ATOMIC_RELEASE);
@@ -1059,6 +1062,7 @@ static void test_accessed(u32 me) {
         if (me == 1) {
             while (__atomic_load_n(&move_stage, __ATOMIC_ACQUIRE) < 2)
                 pause();
+            serialize();
             *(volatile u64 *)(va + 256) = 0xBEEF12345678ULL;
             __atomic_store_n(&move_stage, 3, __ATOMIC_RELEASE);
         }
