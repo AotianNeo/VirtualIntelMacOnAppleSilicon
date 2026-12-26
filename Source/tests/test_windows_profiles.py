@@ -1835,6 +1835,166 @@ int main(int argc, const char *argv[]) {
             self.assertEqual((mode_msgs[0].get("width"), mode_msgs[0].get("height"), mode_msgs[0].get("bpp")), (1280, 720, 32))
             self.assertTrue(mode_msgs[0].get("id"))
 
+    def test_com2_silent_before_resident_agent_and_probes_on_reconnect(self):
+        probe_src = r'''
+#import <Foundation/Foundation.h>
+#import "VIMWindowsGuestAgent.h"
+
+#define EXPECT(cond, msg) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL: %s\n", (msg)); return 1; } \
+} while (0)
+
+static BOOL spinUntil(NSTimeInterval timeoutSec, BOOL (^pred)(void)) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
+    while (!pred() && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+    return pred();
+}
+
+static void spinFor(NSTimeInterval durationSec) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:durationSec];
+    while ([deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        if (argc < 2) return 2;
+        NSString *sockPath = [NSString stringWithUTF8String:argv[1]];
+        VIMWindowsGuestAgent *agent = [VIMWindowsGuestAgent new];
+        __block int expressCount = 0;
+        agent.onExpressEvent = ^(NSDictionary<NSString *, id> *ev) {
+            (void)ev;
+            expressCount++;
+        };
+        NSError *err = nil;
+        EXPECT([agent startWithSocketPath:sockPath error:&err], "startWithSocketPath succeeds");
+
+        // 1. Cold boot silence (>2.0s probe interval) + one-shot express-event silence.
+        EXPECT(spinUntil(6.0, ^BOOL { return expressCount == 1; }), "express-event delivered");
+        EXPECT(!agent.isConnected, "express-event must not mark agent connected");
+
+        // 2. Resident hello brings agent online.
+        EXPECT(spinUntil(6.0, ^BOOL { return agent.isConnected; }), "resident hello connects agent");
+
+        // 3. Server drops socket to trigger reconnect -> host must probe query-status and recover via status.
+        EXPECT(spinUntil(5.0, ^BOOL { return !agent.isConnected; }), "socket drop marks agent disconnected");
+        EXPECT(spinUntil(6.0, ^BOOL { return agent.isConnected; }), "reconnect probe recovers connected state");
+
+        // 4. stop resets hasSeenResidentAgent; restarting on a fresh socket must stay silent again.
+        [agent stop];
+        EXPECT([agent startWithSocketPath:sockPath error:&err], "restart after stop succeeds");
+        spinFor(2.6);
+        EXPECT(!agent.isConnected, "fresh session after stop stays disconnected without hello");
+        [agent stop];
+        return 0;
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="vag-test-com2-silence-", dir="/tmp") as td:
+            root = Path(td)
+            src = root / "com2_silence_probe.m"
+            bin_path = root / "com2_silence_probe"
+            sock_path = root / "com2.sock"
+            src.write_text(probe_src)
+            subprocess.run(
+                (
+                    "xcrun", "clang", "-fobjc-arc",
+                    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                    "-I", str(VIM_DIR),
+                    str(src),
+                    str(VIM_DIR / "VIMWindowsGuestAgent.m"),
+                    "-framework", "Cocoa",
+                    "-o", str(bin_path),
+                ),
+                check=True,
+            )
+
+            server_err: list[str] = []
+            reconnect_probes: list[dict] = []
+            conn3_completed = False
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(10.0)
+
+            def assert_no_host_bytes(conn: socket.socket, duration: float, label: str) -> None:
+                deadline = time.monotonic() + duration
+                while time.monotonic() < deadline:
+                    rem = max(0.05, deadline - time.monotonic())
+                    conn.settimeout(rem)
+                    try:
+                        data = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if data:
+                        raise AssertionError(f"Unexpected unsolicited COM2 bytes during {label}: {data!r}")
+                    raise AssertionError(f"Host unexpectedly closed COM2 during {label}")
+
+            def serve():
+                nonlocal conn3_completed
+                try:
+                    # Connection 1: cold boot -> express-event -> resident hello -> drop.
+                    conn1, _ = srv.accept()
+                    with conn1:
+                        assert_no_host_bytes(conn1, 2.3, "cold boot pre-hello")
+                        ev = {"type": "express-event", "phase": "specialize", "step": 1, "total": 2}
+                        conn1.sendall((json.dumps(ev) + "\n").encode("utf-8"))
+                        assert_no_host_bytes(conn1, 2.3, "post-express-event pre-hello")
+                        hello = {"type": "hello", "os": "Windows 11", "agentVersion": "3.0.0"}
+                        conn1.sendall((json.dumps(hello) + "\n").encode("utf-8"))
+                        time.sleep(0.15)
+                    # Connection 2: after drop, host has seen resident agent and MUST probe query-status.
+                    conn2, _ = srv.accept()
+                    with conn2:
+                        conn2.settimeout(5.0)
+                        buf = bytearray()
+                        while b"\n" not in buf:
+                            chunk = conn2.recv(4096)
+                            if not chunk:
+                                raise AssertionError("Host closed reconnect socket before sending query-status")
+                            buf.extend(chunk)
+                        line, _, _ = buf.partition(b"\n")
+                        msg = json.loads(line.decode("utf-8"))
+                        reconnect_probes.append(msg)
+                        if msg.get("type") != "query-status":
+                            raise AssertionError(f"Expected query-status probe on reconnect, got {msg}")
+                        conn2.sendall((json.dumps({"type": "status", "ips": ["10.0.2.15"]}) + "\n").encode("utf-8"))
+                        # Wait for host [agent stop] to close connection 2.
+                        conn2.settimeout(5.0)
+                        while conn2.recv(4096):
+                            pass
+                    # Connection 3: after [agent stop], host must return to silent cold-boot behavior until EOF.
+                    conn3, _ = srv.accept()
+                    with conn3:
+                        start = time.monotonic()
+                        conn3.settimeout(6.0)
+                        while True:
+                            data = conn3.recv(4096)
+                            if not data:
+                                break
+                            raise AssertionError(f"Unexpected unsolicited COM2 bytes during post-stop restart: {data!r}")
+                        elapsed = time.monotonic() - start
+                        if elapsed < 2.0:
+                            raise AssertionError(f"Post-stop restart connection closed too early ({elapsed:.2f}s < 2.0s)")
+                        conn3_completed = True
+                except Exception as exc:
+                    server_err.append(str(exc))
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            res = subprocess.run((str(bin_path), str(sock_path)), capture_output=True, text=True, timeout=25.0)
+            t.join(timeout=12.0)
+            self.assertFalse(t.is_alive(), msg="COM2 silence server thread did not terminate")
+            self.assertEqual(server_err, [], msg=f"COM2 silence server errors: {server_err}")
+            self.assertEqual(res.returncode, 0, msg=f"com2_silence_probe failed: {res.stderr}")
+            self.assertTrue(conn3_completed, msg="COM2 silence test did not complete post-stop restart connection")
+            self.assertEqual([m.get("type") for m in reconnect_probes], ["query-status"])
+
     @unittest.skipUnless(QEMU_BIN.exists(), "Prebuilt QEMU binary not present")
     def test_qemu_qmp_display_globals_vgamem32_and_pci_hole64(self):
         with tempfile.TemporaryDirectory(prefix="vag-test-hypervisor-compat-disp-", dir="/tmp") as td:

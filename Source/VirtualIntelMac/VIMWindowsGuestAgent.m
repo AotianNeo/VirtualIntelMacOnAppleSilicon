@@ -124,6 +124,7 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 @property NSTimeInterval lastStatusProbeUptime;
 @property int64_t pingSeq;
 @property BOOL awaitingPong;
+@property BOOL hasSeenResidentAgent;
 @property NSUInteger clipSentCount;
 @property NSUInteger clipRecvCount;
 @property BOOL lastClockSyncOK;
@@ -273,7 +274,13 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         [stream open];
     }
     self.lastStatusProbeUptime = NSProcessInfo.processInfo.systemUptime;
-    [self sendMessage:@{@"type": @"query-status"}];
+    // Never write unsolicited bytes to COM2 before a resident guest agent has
+    // announced itself: OVMF TerminalDxe / serial consoles (UEFI Boot Manager,
+    // UEFI Shell, GRUB, WinPE) attach ISA COM2 to ConIn and turn host probes
+    // into phantom keystrokes. Resident vag-agent pushes hello+status on open.
+    if (self.hasSeenResidentAgent) {
+        [self sendMessage:@{@"type": @"query-status"}];
+    }
     return YES;
 }
 
@@ -408,6 +415,7 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 - (void)stop {
     [self.timer invalidate];
     self.timer = nil;
+    self.hasSeenResidentAgent = NO;
     [self closeStreams];
     [self failAllPendingOperationsWithReason:VIMLocalized(@"winagent.stopped", @"Agent stopped")];
 }
@@ -1304,7 +1312,11 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         if (self.outgoing.length) {
             [self flush];
         }
-        if ((now - self.lastStatusProbeUptime) >= 2.0) {
+        // Only probe COM2 after a resident guest agent has been observed in
+        // this VM session (e.g. to recover after pause/sleep ping timeout or
+        // socket reconnect). Keeping COM2 silent prior to hello/status prevents
+        // OVMF and WinPE serial consoles from typing {"type":"query-status"}.
+        if (self.hasSeenResidentAgent && (now - self.lastStatusProbeUptime) >= 2.0) {
             self.lastStatusProbeUptime = now;
             if (self.outgoing.length == 0) {
                 [self sendMessage:@{@"type": @"query-status"}];
@@ -1498,6 +1510,7 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     }
 
     if ([type isEqualToString:@"hello"]) {
+        self.hasSeenResidentAgent = YES;
         self.connected = YES;
         self.awaitingPong = NO;
         self.lastPongReceived = NSProcessInfo.processInfo.systemUptime;
@@ -1515,10 +1528,15 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     if ([type isEqualToString:@"pong"]) {
         self.awaitingPong = NO;
         self.lastPongReceived = NSProcessInfo.processInfo.systemUptime;
+        if (self.hasSeenResidentAgent && !self.connected && self.outgoing.length == 0) {
+            self.lastStatusProbeUptime = self.lastPongReceived;
+            [self sendMessage:@{@"type": @"query-status"}];
+        }
         return;
     }
 
     if ([type isEqualToString:@"status"]) {
+        self.hasSeenResidentAgent = YES;
         if (!self.connected) {
             self.connected = YES;
             self.awaitingPong = NO;
