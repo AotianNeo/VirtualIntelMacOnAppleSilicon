@@ -49,7 +49,7 @@ static inline void cli(void) { __asm__ volatile("cli"); }
 static inline void pause(void) { __asm__ volatile("pause"); }
 static inline void serialize(void) {
     u32 a = 0, b, c = 0, d;
-    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d) : : "memory");
 }
 void *memset(void *d, int v, unsigned long n) {
     u8 *p = d;
@@ -854,6 +854,7 @@ static void clear_accessed(u64 *slot, int form) {
 // The other vCPUs write the page and read back what they wrote.
 static u64 move_frames[2];
 static volatile u64 moves, moves_refused;
+static volatile u32 move_stage, move_parked;
 static void test_accessed(u32 me) {
     u64 va = AD_VA + me * 0x200000ULL;
     u64 *slot = pte_slot(boot_root, va);
@@ -863,12 +864,14 @@ static void test_accessed(u32 me) {
         for (int form = 0; form < AD_FORMS; form++)
             for (int round = 0; round < 50; round++) {
                 *(volatile u64 *)va = round;
-                u64 cur = pte_load(slot);
-                CHECK((cur & (A | D)) == (A | D), "A and D after a write", cur);
+                u64 before = pte_load(slot);
+                CHECK((before & (A | D)) == (A | D), "A and D after a write", before);
                 clear_accessed(slot, form);
                 invlpg(va);
-                if (pte_load(slot) & A) {
-                    CHECK(false, "Accessed did not clear, form", form);
+                u64 after = pte_load(slot);
+                serialize();
+                if (after != (before & ~A)) {
+                    CHECK(false, "Accessed clear corrupted or left A set, form", form);
                     break;
                 }
                 if (write)
@@ -889,10 +892,13 @@ static void test_accessed(u32 me) {
         *leaf = frame_alloc() | P | W | NX;
         for (int form = 0; form < AD_FORMS; form++) {
             *(volatile u64 *)pde_va = form;
-            CHECK((pte_load(pde) & A) != 0, "non-leaf PDE A before clear, form", form);
+            u64 before = pte_load(pde);
+            CHECK((before & A) != 0, "non-leaf PDE A before clear, form", form);
             clear_accessed(pde, form);
             invlpg(pde_va);
-            CHECK(!(pte_load(pde) & A), "non-leaf PDE A did not clear, form", form);
+            u64 after = pte_load(pde);
+            serialize();
+            CHECK(after == (before & ~A), "non-leaf PDE clear mismatch, form", form);
             (void)*(volatile u64 *)pde_va;
             CHECK((pte_load(pde) & A) != 0, "non-leaf PDE A not set by access after clear, form", form);
         }
@@ -905,10 +911,13 @@ static void test_accessed(u32 me) {
         for (int wr = 0; wr < 2; wr++) {
             for (int form = 0; form < AD_FORMS; form++) {
                 *(volatile u64 *)va2m = form;
-                CHECK((pte_load(pde2m) & (A | D)) == (A | D), "2M A and D after write, form", form);
+                u64 before = pte_load(pde2m);
+                CHECK((before & (A | D)) == (A | D), "2M A and D after write, form", form);
                 clear_accessed(pde2m, form);
                 invlpg(va2m);
-                CHECK(!(pte_load(pde2m) & A), "2M Accessed did not clear, form", form);
+                u64 after = pte_load(pde2m);
+                serialize();
+                CHECK(after == (before & ~A), "2M Accessed clear mismatch, form", form);
                 if (wr)
                     *(volatile u64 *)(va2m + 8) = form;
                 else
@@ -924,10 +933,13 @@ static void test_accessed(u32 me) {
         write_code_mov_ret(cva, 42);
         for (int form = 0; form < AD_FORMS; form++) {
             CHECK(((CodeFn)cva)() == 42, "code call before A clear, form", form);
-            CHECK((pte_load(cslot) & A) != 0, "code A before clear, form", form);
+            u64 before = pte_load(cslot);
+            CHECK((before & A) != 0, "code A before clear, form", form);
             clear_accessed(cslot, form);
             invlpg(cva);
-            CHECK(!(pte_load(cslot) & A), "code Accessed did not clear, form", form);
+            u64 after = pte_load(cslot);
+            serialize();
+            CHECK(after == (before & ~A), "code Accessed clear mismatch, form", form);
             CHECK(((CodeFn)cva)() == 42, "code call after A clear, form", form);
             CHECK((pte_load(cslot) & A) != 0, "code Accessed not set by fetch after clear, form", form);
         }
@@ -946,11 +958,15 @@ static void test_accessed(u32 me) {
         m1[0x000] = 0xFF; m1[0x001] = 0xFF;
         invlpg(p0);
         invlpg(p1);
+        serialize();
         CHECK(((CodeFn)(p0 + 0xffd))() == 99, "straddling fetch initial call", 0);
         CHECK((pte_load(s0) & A) != 0 && (pte_load(s1) & A) != 0, "straddling fetch initial A bits", (pte_load(s0) & A) | ((pte_load(s1) & A) << 8));
+        u64 before_s1 = pte_load(s1);
         clear_accessed(s1, 4);
         invlpg(p1);
-        CHECK(!(pte_load(s1) & A), "straddling page2 A did not clear", pte_load(s1));
+        u64 after_s1 = pte_load(s1);
+        serialize();
+        CHECK(after_s1 == (before_s1 & ~A), "straddling page2 A clear mismatch", after_s1);
         CHECK(((CodeFn)(p0 + 0xffd))() == 99, "straddling fetch call after clear", 0);
         CHECK((pte_load(s1) & A) != 0, "straddling fetch did not re-set page2 A", pte_load(s1));
 
@@ -964,12 +980,92 @@ static void test_accessed(u32 me) {
         move_frames[0] = frame_alloc();
         move_frames[1] = frame_alloc();
         *pte_slot(boot_root, va) = move_frames[0] | P | W | NX | A | D;
+        for (u32 i = 0; i < 512; i++)
+            ((volatile u64 *)va)[i] = 0xA5000000ULL + i;
         moves = 0;
         moves_refused = 0;
+        move_stage = 0;
+        move_parked = 0;
         lit.stop = 0;
         ping_replies = false;
         shoot_va = va;
     }
+    barrier();
+    sti();
+    // Deterministic coordinated phases: (a) quiet move succeeds, (b) remote write during copy sets A and refuses move.
+    if (me == 0) {
+        slot = pte_slot(boot_root, va);
+        while (__atomic_load_n(&move_parked, __ATOMIC_ACQUIRE) != ncpus - 1)
+            pause();
+        // (a) Quiet move: all other vCPUs are parked with IF=1 and do not touch va.
+        {
+            u64 seen = pte_load(slot), quiet = seen & ~A, to = move_frames[(seen & ADDR) == move_frames[0]];
+            bool cleared = __atomic_compare_exchange_n(slot, &seen, quiet, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            CHECK(cleared, "deterministic quiet move initial clear CAS failed", seen);
+            invlpg(va);
+            u32 want = acks + ncpus - 1;
+            send_ipi_others(V_IPI);
+            while (acks != want)
+                pause();
+            u64 after = pte_load(slot);
+            serialize();
+            CHECK(after == quiet, "deterministic quiet move A set while workers parked", after);
+            for (u32 i = 0; i < 512; i++)
+                phys(to)[i] = ((volatile u64 *)phys(quiet & ADDR))[i];
+            u64 expect = quiet;
+            bool swapped = __atomic_compare_exchange_n(slot, &expect, (quiet & ~ADDR) | to | A, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            CHECK(swapped, "deterministic quiet move CAS failed", expect);
+            invlpg(va);
+            want = acks + ncpus - 1;
+            send_ipi_others(V_IPI);
+            while (acks != want)
+                pause();
+            u64 bad = 0;
+            for (u32 i = 0; i < 512; i++)
+                bad += ((volatile u64 *)va)[i] != 0xA5000000ULL + i;
+            CHECK(bad == 0, "deterministic quiet move corrupted page contents", bad);
+        }
+        __atomic_store_n(&move_stage, 1, __ATOMIC_RELEASE);
+        // (b) Busy move: worker 1 writes va after first shootdown, before final CAS -> A must be set and CAS must fail.
+        {
+            u64 seen = pte_load(slot), quiet = seen & ~A, to = move_frames[(seen & ADDR) == move_frames[0]];
+            bool cleared = __atomic_compare_exchange_n(slot, &seen, quiet, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            CHECK(cleared, "deterministic busy move initial clear CAS failed", seen);
+            invlpg(va);
+            u32 want = acks + ncpus - 1;
+            send_ipi_others(V_IPI);
+            while (acks != want)
+                pause();
+            u64 after = pte_load(slot);
+            serialize();
+            CHECK(after == quiet, "deterministic busy move A not clear after shootdown", after);
+            __atomic_store_n(&move_stage, 2, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&move_stage, __ATOMIC_ACQUIRE) < 3)
+                pause();
+            CHECK((pte_load(slot) & A) != 0, "remote write after shootdown did not set Accessed", pte_load(slot));
+            for (u32 i = 0; i < 512; i++)
+                phys(to)[i] = ((volatile u64 *)phys(quiet & ADDR))[i];
+            u64 expect = quiet;
+            bool swapped = __atomic_compare_exchange_n(slot, &expect, (quiet & ~ADDR) | to | A, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            CHECK(!swapped, "deterministic busy move unexpectedly succeeded", expect);
+            CHECK(*(volatile u64 *)(va + 256) == 0xBEEF12345678ULL, "remote write lost after refused move", *(volatile u64 *)(va + 256));
+        }
+        __atomic_store_n(&move_stage, 4, __ATOMIC_RELEASE);
+    } else {
+        (void)*(volatile u64 *)(va + me * 256); // warm shadow/TLB before parking
+        __atomic_fetch_add(&move_parked, 1, __ATOMIC_ACQ_REL);
+        while (__atomic_load_n(&move_stage, __ATOMIC_ACQUIRE) < 1)
+            pause();
+        if (me == 1) {
+            while (__atomic_load_n(&move_stage, __ATOMIC_ACQUIRE) < 2)
+                pause();
+            *(volatile u64 *)(va + 256) = 0xBEEF12345678ULL;
+            __atomic_store_n(&move_stage, 3, __ATOMIC_RELEASE);
+        }
+        while (__atomic_load_n(&move_stage, __ATOMIC_ACQUIRE) < 4)
+            pause();
+    }
+    cli();
     barrier();
     sti();
     if (me == 0) {
@@ -1009,9 +1105,16 @@ static void test_accessed(u32 me) {
                 mine[i] = n + i;
             for (u32 i = 0; i < 32; i++)
                 lost += mine[i] != n + i;
+            if (!((n + 32) & 0x1e0)) {
+                spin(pause_scale + ((n + 32) & 0x7000)); // long enough now and then for a move to go through even at 8 vCPUs
+                for (u32 i = 0; i < 32; i++)
+                    lost += mine[i] != n + i;
+            }
             n += 32;
-            if (!(n & 0x1e0))
-                spin(pause_scale + (n & 0x7000)); // long enough now and then for a move to go through even at 8 vCPUs
+        }
+        if (n >= 32) {
+            for (u32 i = 0; i < 32; i++)
+                lost += mine[i] != (n - 32) + i;
         }
         CHECK(lost == 0, "writes lost when their page was moved", lost);
     }

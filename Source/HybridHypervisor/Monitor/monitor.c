@@ -2996,13 +2996,17 @@ again:;
     u64 next_va = (rip & ~0xfffULL) + 4096ULL;
     if (is_legacy32())
         next_va = (u32)next_va;
+    bool missed_x_mark = false;
     if (shared >= 0) { // this view just needs its own path built, so that a change to its slot above the directory reaches zap_entry
         shadow_slot(v, rip, &w, 0, 0);
         v->sees_shared = 1;
         shared_mark(shared, rip, v);
         if (tr_f1) {
-            x86_walk(c->cr3, next_va, fetch_access, true);
-            shared_mark(shared, next_va, v);
+            Walk w2 = x86_walk(c->cr3, next_va, fetch_access, true);
+            if (w2.ok)
+                shared_mark(shared, next_va, v);
+            else
+                missed_x_mark = true;
         }
     } else if (!is_legacy32() && c->share_user && c->cpl == 0 && (rip >> 47)) {
         // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
@@ -3014,6 +3018,8 @@ again:;
             Walk w2 = x86_walk(c->cr3, next_va, fetch_access, true);
             if (w2.ok)
                 mark_x_slot(keeper, next_va, &w2);
+            else
+                missed_x_mark = true;
         }
     } else {
         mark_x_slot(v, rip, &w);
@@ -3026,9 +3032,12 @@ again:;
                 mark_x_slot(v, next_va, &w2);
                 if (keeper && keeper != v)
                     mark_x_slot(keeper, next_va, &w2);
+            } else {
+                missed_x_mark = true;
             }
         }
     }
+    bool retry_translation = missed_x_mark;
     if (smp) {
         // The host read tables with nothing protecting them, and a frame's mark may have gone since. From here a store or remap finds this block, and anything earlier
         // shows now: look again, and if it moved or the frame needed marking again, what was translated may be stale.
@@ -3038,27 +3047,28 @@ again:;
             Walk next = x86_walk(c->cr3, next_va, fetch_access, true);
             moved = moved || !next.ok || (next.gpa & ~0xfffULL) != (tr_f1 & ~1ULL);
         }
-        if (newly_code || moved) {
-            mon_unlock();
-            c->req_a[1] = KILL_STORE;
+        retry_translation = retry_translation || newly_code || moved;
+    }
+    if (retry_translation) {
+        mon_unlock();
+        c->req_a[1] = KILL_STORE;
+        c->req_a[2] = 4096u;
+        c->req_a[3] = ~0u;
+        c->req_a[0] = tr_f0 & ~1ULL;
+        hostcall(HC_SMC);
+        if (tr_f1 & 1) {
+            c->req_a[0] = tr_f1 & ~1ULL;
             c->req_a[2] = 4096u;
             c->req_a[3] = ~0u;
-            c->req_a[0] = tr_f0 & ~1ULL;
             hostcall(HC_SMC);
-            if (tr_f1 & 1) {
-                c->req_a[0] = tr_f1 & ~1ULL;
-                c->req_a[2] = 4096u;
-                c->req_a[3] = ~0u;
-                hostcall(HC_SMC);
-            }
-            reset_all_return_stacks();
-            // Over again, unless another vCPU keeps storing to this frame, as with code and busy data on one page. Then one instruction, from a one-off block no store can take
-            // away, is progress however often that happens.
-            site = 0;
-            kind = 0;
-            single = ++attempts >= 8;
-            goto again;
         }
+        reset_all_return_stacks();
+        // Over again, unless another vCPU keeps storing to this frame, as with code and busy data on one page. Then one instruction, from a one-off block no store can take
+        // away, is progress however often that happens.
+        site = 0;
+        kind = 0;
+        single = ++attempts >= 8;
+        goto again;
     }
     mon_unlock();
     return tr_arm;
@@ -5714,8 +5724,8 @@ static void handle_data_abort(bool lower) {
         // Lock-free walkers update A/D outside mon_lock, so the memory operation
         // itself must be atomic; a locked load followed by a store can lose A/D.
         u32 word = *(u32 *)c->elr;
-        bool is_cas = (word & 0x3FE0FC00u) == 0x08E0FC00u;
-        bool is_swap = (word & 0x3FE0FC00u) == 0x38E08000u;
+        bool is_cas = (word & 0x3FA07C00u) == 0x08A07C00u;
+        bool is_swap = (word & 0x3F20FC00u) == 0x38208000u;
         u32 atomic_bytes = 1u << (word >> 30);
         if (!(w.gpa & (u64)(atomic_bytes - 1u)) && (is_cas || is_swap)) {
             u32 rs = (word >> 16) & 31, rt = word & 31;
