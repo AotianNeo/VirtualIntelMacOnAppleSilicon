@@ -246,8 +246,8 @@ enum {
     SVC_IRET,
     SVC_INT, // x16 next rip, x17 vector
     SVC_INT3,
-    SVC_INTO_UNUSED,
-    SVC_UD, // #UD at this instruction, literal rip
+    SVC_UD2, // architectural UD2 (0F 0B): unconditional #UD delivered directly in EL1
+    SVC_UD, // #UD at this instruction, literal rip (hybrid mode delegates oracle to TCG)
     SVC_DE, // #DE
     SVC_GP0, // #GP(0)
     SVC_HLT,
@@ -305,6 +305,9 @@ enum {
     SVC_NM = 76, // #NM (vector 7) at rip_here(c->elr - 4)
     SVC_SIMD_TRAP = 77, // MMX/SSE/AES/SHA/LDMXCSR/STMXCSR under FP_TRAP: CR0.EM=1 -> #UD, else #NM
     SVC_AVX_TRAP = 78, // VEX vector ops under FP_TRAP: CR0.TS=1 -> #NM, else #UD
+    SVC_RDRAND = 79, // x16: 0=RDRAND 1=RDSEED, x17: operand size (2,4,8); returns value in x16, updates flags (CF=0/1, rest=0)
+    SVC_RDPID = 80, // returns IA32_TSC_AUX (32-bit zero-extended) in x16 without touching flags
+    SVC_XGETBV1 = 81, // ECX=1 XGETBV: checks CPUID.(0DH,1):EAX[2] (#GP(0) if absent) and returns XCR0 in EAX:EDX
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -345,6 +348,7 @@ enum {
     HC_APIC_TPR, // a[0] new TPR (bits 7:4): hybrid mode fast-path for CR8/TPR writes without TCG fallback
     HC_VMPORT, // a[0] port (0x5658), a[1] size, a[2] is write; syncs RAX/RCX/RDX/RBX/RBP/RSI/RDI directly with QEMU vmport (r[1]=1 handled, r[0]=EAX)
     HC_IPI_KICK, // a[0] bitmask of target vCPUs in engine needing batched hv_vcpus_exit (0 BQL); a[1] bitmask of targets off-engine needing TCG wake
+    HC_RDRAND, // a[0] operand size (2,4,8); r[0] CSPRNG value, r[1] 1 on success (CF=1) or 0 on failure (CF=0)
 };
 
 // Stop reasons for HC_STOP.
@@ -603,6 +607,17 @@ typedef struct {
     // or non-flat CS/SS) and is handed to the host on HC_FALLBACK. 0 = none. Append-only.
     uint32_t fallback_irq;
     uint32_t pad_fallback_irq;
+    // Hyper-V SynIC SINT AutoEOI vector bitmaps (append-only, preserving all fixed offsets).
+    uint32_t apic_auto_eoi[8];
+    uint32_t apic_host_auto_eoi[8] __attribute__((aligned(8)));
+    // Non-zero when the VM advertises AVX/VEX support (options.tzcntLzcnt); monitor separates views when AVX is disabled.
+    uint32_t avx_cap, avx_cap_pad;
+    // Non-zero when HC_BOUNDARY exited from SVC_HLT: holds the post-HLT RIP so QEMU can retire HLT cleanly.
+    uint64_t hlt_boundary_next_rip;
+    // Higher-level (L1/L2/L3) PT write classification & fast-path telemetry. Append-only.
+    uint64_t stat_pt_high_class[3][7];
+    uint64_t stat_pt_sw_lockfree;
+    uint64_t stat_view_forget_skip;
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
@@ -672,3 +687,104 @@ typedef struct {
     uint16_t arm_word;
     uint16_t rip_off;
 } PcMap;
+
+// ---- Hyper-V Enlightenments shared block (OFF_MON_DATA + 0x81000, 16 KiB) ----
+// Shared across Monitor/monitor.c (EL1), CEngine/api_atomics.c, Engine.swift, and Tally.swift.
+#define HV_SHARED_OFF (OFF_MON_DATA + 0x81000ULL)
+#define HV_SHARED_SIZE 16384u
+#define HV_SHARED_MAGIC 0x4856454E4C494748ULL // "HVENLIGH"
+#define HV_SHARED_VERSION 1u
+
+#define HV_FEAT_VP_RUNTIME        (1u << 0)
+#define HV_FEAT_TIME_REF_COUNT    (1u << 1)
+#define HV_FEAT_SYNIC             (1u << 2)
+#define HV_FEAT_SYNTIMERS         (1u << 3)
+#define HV_FEAT_APIC_ACCESS       (1u << 4)
+#define HV_FEAT_HYPERCALL         (1u << 5)
+#define HV_FEAT_VP_INDEX          (1u << 6)
+#define HV_FEAT_REFERENCE_TSC     (1u << 9)
+#define HV_FEAT_ACCESS_FREQ_MSRS  (1u << 11)
+#define HV_FEAT_STIMER_DIRECT_EDX (1u << 19)
+
+typedef struct {
+    uint64_t apic_assist_msr;
+    uint64_t stat_msr_time_ref;
+    uint64_t stat_msr_ref_tsc_w;
+    uint64_t stat_msr_eoi;
+    uint64_t stat_msr_eoi_fast;
+    uint64_t stat_msr_tpr_r;
+    uint64_t stat_msr_tpr_w;
+    uint64_t stat_msr_icr_r;
+    uint64_t stat_msr_icr_w;
+    uint64_t stat_msr_apic_assist_w;
+    uint64_t stat_msr_vp_index;
+    uint64_t stat_msr_guest_os_id_w;
+    uint64_t stat_msr_hypercall_w;
+    uint64_t stat_hc_spinwait;
+    uint64_t stat_hc_flush_space;
+    uint64_t stat_hc_flush_list;
+    uint64_t stat_hc_flush_space_ex;
+    uint64_t stat_hc_flush_list_ex;
+    uint64_t stat_hc_flush_gva_reps;
+    uint64_t stat_hc_unknown;
+    uint64_t last_unknown_code;
+    uint64_t pending_apic_assist_val;
+    uint32_t pending_apic_assist;
+    uint32_t pad_u32;
+    uint64_t pad_u64;
+} HvCpuShared __attribute__((aligned(64)));
+
+typedef struct {
+    uint64_t handoff_cfg[4];
+    uint64_t handoff_cnt[4];
+    uint64_t handoff_pending_exp[4];
+    uint64_t adopt_cfg[4];
+    uint64_t adopt_cnt[4];
+    uint64_t adopt_pending_exp[4];
+    uint64_t synic_simp;
+    uint64_t synic_sint[16];
+    uint32_t handoff_mask;
+    uint32_t handoff_pending_mask;
+    uint32_t adopt_mask;
+    uint32_t adopt_pending_mask;
+    uint32_t synic_valid;
+    uint32_t pad_u32;
+    uint64_t handoff_next_exp_ns[4];
+    uint64_t adopt_next_exp_ns[4];
+    uint32_t handoff_next_exp_mask;
+    uint32_t adopt_next_exp_mask;
+    uint32_t pad_align[6]; // 448 bytes (7 cache lines)
+} HvStimerHandoff __attribute__((aligned(64)));
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t enabled;
+    uint32_t feat_eax;
+    uint32_t feat_edx;
+    uint32_t enlighten_eax;
+    uint32_t spinlock_attempts;
+    uint64_t guest_os_id;
+    uint64_t hypercall_msr;
+    uint64_t ref_tsc_msr;
+    uint32_t tsc_seq;
+    uint32_t fast_stimer_ctl; // bit 0: EL1 direct-mode/msg-mode STIMER enabled; bits 31:1: VM reset generation
+    HvCpuShared cpu[MAX_VCPUS];
+    // Partition-wide host->EL1 sync mailbox (host writes under gate.hvSyncLock; EL1 drains under mon_lock).
+    uint64_t part_sync_seq;
+    uint64_t part_sync_done_gen;
+    uint64_t part_sync_gen_os_id;
+    uint64_t part_sync_gen_hypercall;
+    uint64_t part_sync_gen_ref_tsc;
+    uint64_t pending_guest_os_id;
+    uint64_t pending_hypercall_msr;
+    uint64_t pending_ref_tsc_msr;
+    uint64_t part_sync_gen_os_id_zero; // latest seq where host wrote guest_os_id == 0 (preserves mandatory hypercall disable across 0->nonzero coalescing)
+    // Per-vCPU STIMER0..3 & SynIC handoff/adoption mailbox (keeps EngineCtx small).
+    HvStimerHandoff stimer_handoff[MAX_VCPUS];
+} HvSharedBlock;
+
+_Static_assert(sizeof(HvCpuShared) == 192, "HvCpuShared must be 192 bytes (3 cache lines) to match Swift");
+_Static_assert(__builtin_offsetof(HvSharedBlock, cpu) == 64, "HvSharedBlock.cpu offset must be 64 to match Swift");
+_Static_assert(sizeof(HvSharedBlock) <= HV_SHARED_SIZE, "HvSharedBlock must fit within 16 KiB reservation");
+_Static_assert(HV_SHARED_OFF + HV_SHARED_SIZE <= OFF_MON_CPU, "HvSharedBlock overlaps OFF_MON_CPU");

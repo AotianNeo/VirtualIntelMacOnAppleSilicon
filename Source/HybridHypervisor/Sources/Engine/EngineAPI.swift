@@ -80,6 +80,7 @@ public func engine_create(_ config: UnsafePointer<EngineConfig>, _ ops: UnsafePo
     }
     let machine = CMachine(ops: ops.pointee)
     engine.machine = machine
+    engine.initHyperVSharedBlock()
     return OpaquePointer(Unmanaged.passRetained(Handle(engine: engine, machine: machine)).toOpaque())
 }
 
@@ -104,6 +105,7 @@ public func engine_create_secondary(_ first: OpaquePointer, _ index: UInt32, _ o
     }
     let machine = CMachine(ops: ops.pointee)
     engine.machine = machine
+    engine.initHyperVSharedBlock()
     return OpaquePointer(Unmanaged.passRetained(Handle(engine: engine, machine: machine)).toOpaque())
 }
 
@@ -166,6 +168,11 @@ public func engine_error_text(_ h: OpaquePointer) -> UnsafePointer<CChar>? { Uns
 @_cdecl("engine_map_direct")
 public func engine_map_direct(_ h: OpaquePointer, _ gpa: UInt64, _ host: UnsafeMutableRawPointer, _ bytes: UInt64) -> Bool {
     handle(h).engine.mapDirect(gpa: gpa, host: host, bytes: bytes)
+}
+
+@_cdecl("engine_remap_direct")
+public func engine_remap_direct(_ h: OpaquePointer, _ gpa: UInt64, _ host: UnsafeMutableRawPointer, _ bytes: UInt64) -> Bool {
+    handle(h).engine.remapDirect(gpa: gpa, host: host, bytes: bytes)
 }
 
 @_cdecl("engine_forget_all")
@@ -355,9 +362,60 @@ public func engine_request_boundary_local(_ h: OpaquePointer) { handle(h).engine
 @_cdecl("engine_kick")
 public func engine_kick(_ h: OpaquePointer) { handle(h).engine.interruptRequested() }
 
+@_cdecl("engine_apic_auto_eoi_ptrs")
+public func engine_apic_auto_eoi_ptrs(
+    _ h: OpaquePointer,
+    _ hostAutoEoiOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ autoEoiOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>
+) {
+    let e = handle(h).engine
+    engine_ctx_apic_auto_eoi_ptrs(e.ctx, hostAutoEoiOut, autoEoiOut)
+}
+
+@_cdecl("engine_get_hlt_boundary_next_rip")
+public func engine_get_hlt_boundary_next_rip(_ h: OpaquePointer) -> UInt64 {
+    let c = handle(h).engine.ctx
+    let v = c.pointee.hlt_boundary_next_rip
+    c.pointee.hlt_boundary_next_rip = 0
+    return v
+}
+
+@_cdecl("engine_get_hv_state")
+public func engine_get_hv_state(_ h: OpaquePointer, _ out: UnsafeMutablePointer<EngineHyperVState>) {
+    let e = handle(h).engine
+    engine_hv_get_state(e.priv, e.cpuIndex, out)
+}
+
+@_cdecl("engine_sync_hv_from_host")
+public func engine_sync_hv_from_host(_ h: OpaquePointer, _ state: UnsafePointer<EngineHyperVState>, _ mask: UInt32) {
+    handle(h).engine.syncHyperVFromHost(state.pointee, mask: mask)
+}
+
+@_cdecl("engine_hv_fast_stimer_enabled")
+public func engine_hv_fast_stimer_enabled(_ h: OpaquePointer) -> Bool {
+    engine_hv_fast_stimer_enabled_priv(handle(h).engine.priv)
+}
+
+@_cdecl("engine_get_hv_stimer_handoff")
+public func engine_get_hv_stimer_handoff(_ h: OpaquePointer, _ out: UnsafeMutablePointer<EngineHvStimerState>) {
+    let e = handle(h).engine
+    engine_hv_get_stimer_handoff_priv(e.priv, e.cpuIndex, out)
+}
+
+@_cdecl("engine_set_hv_stimer_adopt")
+public func engine_set_hv_stimer_adopt(_ h: OpaquePointer, _ state: UnsafePointer<EngineHvStimerState>) {
+    let e = handle(h).engine
+    engine_hv_set_stimer_adopt_priv(e.priv, e.cpuIndex, state)
+}
+
 @_cdecl("engine_post_vector")
 public func engine_post_vector(_ h: OpaquePointer, _ vector: UInt8, _ level: Bool) {
-    handle(h).engine.postVector(vector, level: level)
+    handle(h).engine.postVector(vector, level: level, autoEOI: false)
+}
+
+@_cdecl("engine_post_vector_ex")
+public func engine_post_vector_ex(_ h: OpaquePointer, _ vector: UInt8, _ level: Bool, _ autoEOI: Bool) {
+    handle(h).engine.postVector(vector, level: level, autoEOI: autoEOI)
 }
 
 extension Engine {

@@ -1822,7 +1822,11 @@ static void do_fx(bool save) {
     u64 va = c->x[R_S0], here = rip_here(c->elr - 4);
     bool wide = (c->x[R_S2] & 1) != 0;
     bool is_xsave = (c->x[R_S2] & 2) != 0;
-    if (c->cr0 & (is_xsave ? 8ULL : 0xCULL)) {
+    if (is_xsave && !(c->cr4 & (1ULL << 18))) { // CR4.OSXSAVE required (#UD has priority over #NM)
+        deliver(6, 0, false, here, false);
+        return;
+    }
+    if (c->cr0 & (is_xsave ? 8ULL : 0xCULL)) { // XSAVE/XRSTOR trap #NM on CR0.TS only (CR0.EM does not fault)
         c->stat_nm++;
         deliver(7, 0, false, here, false);
         return;
@@ -1831,8 +1835,6 @@ static void do_fx(bool save) {
         x87_flush_fast_cache();
     else
         c->fp_d_valid = 0;
-    if (is_xsave && !(c->cr4 & (1ULL << 18)))
-        stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
     if ((c->hybrid && !is_xsave && !(c->cr4 & 0x200)) || (c->efer & (1ULL << 14)))
         stop(STOP_FALLBACK, here, FB_FX, 0, 0); // what these leave out then is QEMU's to decide
     u64 rfbm = is_xsave ? (((c->x[2] << 32) | (u32)c->x[0]) & c->xcr0) : 3ULL;
@@ -1960,7 +1962,10 @@ static void do_fx(bool save) {
     if (rfbm & 2) {
         if (!(xstate_bv & 2))
             memset(area + 160, 0, 256);
-        mon_fp_restore(area + 160);
+        if (c->compat)
+            mon_fp_restore_low8(area + 160);
+        else
+            mon_fp_restore(area + 160);
         if (c->mon_fp_mode & MON_FP_RES_X87)
             c->mon_fp_mode |= MON_FP_RELOAD_X87;
     }

@@ -227,6 +227,14 @@ _mon_fp_restore:
     ldp q14, q15, [x0, #224]
     ret
 
+    .globl _mon_fp_restore_low8
+_mon_fp_restore_low8:
+    ldp q0, q1, [x0, #0]
+    ldp q2, q3, [x0, #32]
+    ldp q4, q5, [x0, #64]
+    ldp q6, q7, [x0, #96]
+    ret
+
     .globl _mon_x87_spill // x0: EngineCtx.fp_d (64 bytes)
 _mon_x87_spill:
     stp d8, d9, [x0, #0]
@@ -309,10 +317,12 @@ _stub_lookup:
     crc32cx w17, wzr, x16
     and w17, w17, #HASH_MASK
 1:  add x23, x19, x17, lsl #4
-    ldp x20, x22, [x23]
+    ldr x20, [x23]
     cbz x20, 2f
     eor x20, x20, x16
     cbnz x20, 3f
+    add x23, x23, x20 // addr dep: order arm load after key load
+    ldr x22, [x23, #8]
     cbz x22, 2f // a matching key whose value isn't there: let the monitor resolve it, never branch to 0
     eor x20, x22, x22
     ldr x20, [x23, x20]

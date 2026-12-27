@@ -2505,6 +2505,7 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     map_insert((int)key, rip, idx + 1);
     res->arm = tr_cc_va(entry);
     res->frames[0] = hb->frame[0];
+    res->key = (int)key;
     stats.reused++;
     return true;
 }
@@ -2563,6 +2564,7 @@ void tr_set_lock_hooks(void (*unlock)(void *), void (*relock)(void *), void *ctx
 static bool is_monitor_or_stop_op(u8 op) {
     switch (op) {
         case OP_BAD: case OP_UD:
+        case OP_SERIALIZE: case OP_RDRAND: case OP_RDPID:
         case OP_SYSCALL: case OP_SYSRET: case OP_IRET: case OP_INT: case OP_INT3:
         case OP_HLT: case OP_CPUID: case OP_RDTSC: case OP_RDTSCP:
         case OP_RDMSR: case OP_WRMSR: case OP_CLI: case OP_STI:
@@ -5788,7 +5790,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
                         tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                         break;
                     case OP_UD:
-                        svc(SVC_UD);
+                        svc(in->sub == 1 ? SVC_UD2 : SVC_UD);
                         tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                         break;
                     case OP_SSE:
@@ -8271,7 +8273,7 @@ retry_rekey:
                         tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                         break;
                     case OP_UD:
-                        svc(SVC_UD);
+                        svc(in->sub == 1 ? SVC_UD2 : SVC_UD);
                         tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                         break;
                     case OP_SSE:
@@ -9881,6 +9883,7 @@ typedef struct {
     u8 part;
     bool compat;
     bool valid;
+    u32 entry_word;
 } BlockInfo;
 
 static BlockInfo block_info_at(u32 word) {
@@ -9909,6 +9912,7 @@ static BlockInfo block_info_at(u32 word) {
                     bi.part = (u8)part;
                     bi.compat = m->compat;
                     bi.valid = true;
+                    bi.entry_word = m->entry_word;
                     return bi;
                 }
             }
@@ -9924,6 +9928,7 @@ static BlockInfo block_info_at(u32 word) {
     bi.part = word >= CC_PART2_WORD ? 1U : 0U;
     bi.compat = hb->compat;
     bi.valid = true;
+    bi.entry_word = hb->entry_word;
     return bi;
 }
 
@@ -10016,21 +10021,25 @@ void tr_lookup_tail(uint64_t site, uint64_t target) {
     }
 }
 
-void tr_link(uint64_t site, int kind, uint64_t arm, int key) {
+void tr_link(uint64_t site, int kind, uint64_t arm, int key, uint64_t target) {
     u32 *s = cc_host(site);
     // A link is forever, so it may only join blocks of one domain and safe ring generation order.
     BlockInfo from = block_info_at((u32)(s - cc_base));
     u32 was = *s;
     BlockInfo to = block_info_at((u32)(cc_host(arm) - cc_base));
-    bool bad_ring_order = p0_ring_enabled && from.valid && to.valid && from.part == 0 && to.part == 0 &&
+    bool valid_site = (kind == SVC_CALL)
+                          ? ((was & 0xFC000000u) == 0x94000000u)
+                          : ((was & 0xFFE0001Fu) == 0xD4000001u);
+    if (site == arm || !valid_site || !to.valid || cc_base + to.entry_word != cc_host(arm) || to.rip != target)
+        return; // revived/mismatched entry or invalid call/jump site: run on as it is
+    bool bad_ring_order = p0_ring_enabled && from.valid && from.part == 0 && to.part == 0 &&
                           p0_slot_gen[from.p0_slot] > p0_slot_gen[to.p0_slot];
     if (from.valid && ((int)from.view != key || bad_ring_order) &&
         (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
-        if (to.valid)
-            tr_lookup_tail(site, to.rip);
+        tr_lookup_tail(site, to.rip);
         return;
     }
-    if (!from.valid || (int)from.view != key || site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u))
+    if (!from.valid || (int)from.view != key)
         return;
     i64 d = ((i64)arm - (i64)site) >> 2;
     if (d < -(1 << 25) || d >= (1 << 25)) {
@@ -10067,8 +10076,8 @@ static u32 hash_slots_used[MAX_VIEWS];
 static void hash_empty(int view) {
     u64 *t = hash_table(view);
     for (u32 i = 0; i < HASH_ENTRIES; i++)
-        t[i * 2] = 0;
-    __sync_synchronize();
+        __atomic_store_n(&t[i * 2], 0ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
 // Called under the existing translator lock, before publishing any hash value/key. Unknown targets disable the

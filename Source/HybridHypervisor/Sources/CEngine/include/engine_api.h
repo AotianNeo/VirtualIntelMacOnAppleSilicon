@@ -116,6 +116,7 @@ void *engine_ram(EngineHandle *engine);
 // Maps device memory that is plain host RAM into the VM, so that guest access needs no exit. The caller keeps it coherent with anything that watches
 // it, such as a display's dirty log. Page-aligned to the host's page. False if it cannot be done, and the device path goes on serving it.
 bool engine_map_direct(EngineHandle *engine, uint64_t gpa, void *host, uint64_t bytes);
+bool engine_remap_direct(EngineHandle *engine, uint64_t gpa, void *host, uint64_t bytes);
 // Takes it out again, while no guest code is running on the vCPU.
 void engine_unmap_direct(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
 void engine_mark_device(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
@@ -136,6 +137,7 @@ void engine_request_boundary(EngineHandle *engine); // kick: engine_run returns 
 void engine_request_boundary_local(EngineHandle *engine); // same-thread hostcall: set stop_requested without self-canceling hv_vcpu_run
 void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pending vectors
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
+void engine_post_vector_ex(EngineHandle *engine, uint8_t vector, bool level, bool auto_eoi);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
 // monitor exit after a kick; a guest polling the written memory could see the old state for that long.
 void engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
@@ -153,6 +155,38 @@ void engine_apic_fast_ipi_ptrs(EngineHandle *engine,
                                uint32_t **fast_irr_prio_out, uint32_t **in_engine_out,
                                uint32_t **apic_active_out, uint32_t **apic_id_out,
                                uint32_t **apic_ldr_out, uint32_t **apic_dfr_out);
+// Hybrid: shared pointers to ctx->apic_host_auto_eoi[8] and ctx->apic_auto_eoi[8] for Hyper-V SynIC AUTO_EOI.
+void engine_apic_auto_eoi_ptrs(EngineHandle *engine, uint32_t **host_auto_eoi_out, uint32_t **auto_eoi_out);
+// Non-zero when HC_BOUNDARY exited from SVC_HLT: holds the post-HLT RIP so QEMU can retire HLT cleanly.
+uint64_t engine_get_hlt_boundary_next_rip(EngineHandle *engine);
+// Hyper-V enlightenment MSR synchronization & STIMER0..3 / SynIC handoff ABI.
+#define ENGINE_HV_SYNC_GUEST_OS_ID  (1u << 0)
+#define ENGINE_HV_SYNC_HYPERCALL    (1u << 1)
+#define ENGINE_HV_SYNC_REF_TSC      (1u << 2)
+#define ENGINE_HV_SYNC_APIC_ASSIST  (1u << 3)
+typedef struct {
+    uint64_t guest_os_id;
+    uint64_t hypercall_msr;
+    uint64_t ref_tsc_msr;
+    uint64_t apic_assist_msr;
+} EngineHyperVState;
+void engine_get_hv_state(EngineHandle *engine, EngineHyperVState *out);
+void engine_sync_hv_from_host(EngineHandle *engine, const EngineHyperVState *state, uint32_t mask);
+bool engine_hv_fast_stimer_enabled(EngineHandle *engine);
+typedef struct {
+    uint64_t cfg[4];
+    uint64_t cnt[4];
+    uint64_t pending_exp[4];
+    uint32_t mask;
+    uint32_t pending_mask;
+    uint64_t synic_simp;
+    uint64_t synic_sint[16];
+    uint32_t synic_valid;
+    uint32_t next_exp_mask;
+    uint64_t next_exp_ns[4];
+} EngineHvStimerState;
+void engine_get_hv_stimer_handoff(EngineHandle *engine, EngineHvStimerState *out);
+void engine_set_hv_stimer_adopt(EngineHandle *engine, const EngineHvStimerState *state);
 // Hybrid: publish constant/rarely-changing platform MSR values for EL1 RDMSR fast path.
 void engine_set_platform_msrs(EngineHandle *engine, uint64_t apic_base_msr, uint64_t core_thread_count);
 // Hybrid: mirror IA32_ARCH_CAPABILITIES (0x10A) and IA32_SPEC_CTRL (0x48) into EL1 fast path.
@@ -224,10 +258,23 @@ bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code
 
 // Atomic helpers the Swift side needs, implemented in C.
 void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
+void engine_ctx_post_vector_ex(void *ctx, uint8_t vector, bool level, bool auto_eoi);
 void engine_ctx_set_stop(void *ctx);
+bool engine_ctx_stop_requested(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
+void engine_ctx_apic_auto_eoi_ptrs(void *ctx, uint32_t **host_auto_eoi_out, uint32_t **auto_eoi_out);
+void engine_hv_init_block(void *priv, bool enabled, uint32_t feat_eax, uint32_t feat_edx,
+                          uint32_t enlighten_eax, uint32_t spinlock_attempts, bool fast_stimer);
+void engine_hv_reset_state(void *priv);
+void engine_hv_get_state(void *priv, uint32_t cpu_index, EngineHyperVState *out);
+void engine_hv_sync_from_host(void *priv, uint32_t cpu_index, const EngineHyperVState *state, uint32_t mask);
+bool engine_hv_fast_stimer_enabled_priv(void *priv);
+void engine_hv_get_stimer_handoff_priv(void *priv, uint32_t cpu_index, EngineHvStimerState *out);
+void engine_hv_set_stimer_adopt_priv(void *priv, uint32_t cpu_index, const EngineHvStimerState *state);
 bool engine_ctx_has_fast_ipi(void *ctx);
+bool engine_ctx_wake_due(void *ctx, uint64_t guest_cnt);
 void engine_spin_hint(void);
+bool engine_csprng_fill(void *out, size_t bytes);
 bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint32_t *note_ring, uint64_t *note_summary, uint64_t gpa, uint64_t bytes);
 void *engine_test_shared_ram(uint64_t bytes);
 

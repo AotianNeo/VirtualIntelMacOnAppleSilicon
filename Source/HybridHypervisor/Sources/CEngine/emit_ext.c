@@ -1019,6 +1019,9 @@ static bool is_lanewise_vex(ZydisMnemonic m) {
         case ZYDIS_MNEMONIC_VAESDEC: case ZYDIS_MNEMONIC_VAESDECLAST:
         case ZYDIS_MNEMONIC_VAESIMC: case ZYDIS_MNEMONIC_VAESKEYGENASSIST:
         case ZYDIS_MNEMONIC_VPCLMULQDQ:
+        case ZYDIS_MNEMONIC_VGF2P8MULB:
+        case ZYDIS_MNEMONIC_VGF2P8AFFINEQB:
+        case ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB:
             return true;
         default:
             return false;
@@ -1037,6 +1040,11 @@ static bool ext_is_supported(const ZydisDecodedInstruction *zi, const ZydisDecod
         return true;
     if (vnni_kind(zi->mnemonic))
         return true;
+    if ((zi->mnemonic == ZYDIS_MNEMONIC_VAESIMC || zi->mnemonic == ZYDIS_MNEMONIC_VAESKEYGENASSIST) &&
+        (zi->attributes & ZYDIS_ATTRIB_HAS_VEX) &&
+        (zi->raw.vex.L != 0 || zi->raw.vex.vvvv != 15)) {
+        return false; // Intel SDM: 128-bit only and VEX.vvvv must be 1111b -> #UD
+    }
     if (is_lanewise_vex(zi->mnemonic))
         return true;
     switch (zi->mnemonic) {
@@ -1084,6 +1092,12 @@ static bool ext_is_supported(const ZydisDecodedInstruction *zi, const ZydisDecod
         case ZYDIS_MNEMONIC_SHA256MSG1:
         case ZYDIS_MNEMONIC_SHA256MSG2:
         case ZYDIS_MNEMONIC_SHA256RNDS2:
+            return true;
+
+        // Legacy 128-bit GFNI (VEX forms go through is_lanewise_vex above)
+        case ZYDIS_MNEMONIC_GF2P8MULB:
+        case ZYDIS_MNEMONIC_GF2P8AFFINEQB:
+        case ZYDIS_MNEMONIC_GF2P8AFFINEINVQB:
             return true;
 
         // Stage 5: Special / cross-lane / scalar VEX AVX & AVX2
@@ -3237,6 +3251,79 @@ static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm
             ins_elem(T1, 0, s, (imm >> 4) & 1, 8);
             RRR(0x0EE0E000u, d, T0, T1);
             return;
+        case ZYDIS_MNEMONIC_VGF2P8MULB:
+        case ZYDIS_MNEMONIC_VGF2P8AFFINEQB:
+        case ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB: {
+            // Helper uses v24..v27 (mul/affine scratch) and v28,v29,v31 (inv chain); leaves v30 (V_MEM) untouched.
+            if (m == ZYDIS_MNEMONIC_VGF2P8MULB) {
+                RRR(0x0E20E000u, V_S0, n, s);          // pmull  V_S0.8h, n.8b, s.8b
+                RRR(0x4E20E000u, V_S1, n, s);          // pmull2 V_S1.8h, n.16b, s.16b
+                RRR(0x4E001800u, V_S2, V_S0, V_S1);    // uzp1   V_S2.16b, V_S0.16b, V_S1.16b
+                RRR(0x4E005800u, V_S0, V_S0, V_S1);    // uzp2   V_S0.16b, V_S0.16b, V_S1.16b
+                E(0x4F00E400u | ((0x1Bu & 0xE0u) << 11) | ((0x1Bu & 0x1Fu) << 5) | (u32)T0);
+                RRR(0x0E20E000u, V_S1, V_S0, T0);
+                RRR(0x4E20E000u, V_S0, V_S0, T0);
+                RRR(0x4E001800u, d, V_S1, V_S0);
+                RRR(0x4E005800u, V_S0, V_S1, V_S0);
+                RRR(0x6E209C00u, V_S0, V_S0, T0);
+                RRR(0x6E201C00u, d, d, V_S2);
+                RRR(0x6E201C00u, d, d, V_S0);
+                return;
+            }
+            int src_a = n;
+            if (m == ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB) {
+                // Fermat addition chain in GF(2^8) mod 0x11B: inv(x) = x^254 (inv(0) = 0).
+                // Uses {24..27} mul temps + {28, 29, 31}; preserves s (even V_MEM=30) and d.
+                vmov128(31, n);
+                static const u8 chain[11][3] = {
+                    {28, 31, 31}, {29, 28, 31}, {31, 29, 29}, {31, 31, 31},
+                    {28, 31, 28}, {29, 31, 29}, {29, 29, 29}, {29, 29, 29},
+                    {29, 29, 29}, {29, 29, 29}, {31, 29, 28}
+                };
+                for (int step = 0; step < 11; step++) {
+                    int md = chain[step][0], ma = chain[step][1], mb = chain[step][2];
+                    RRR(0x0E20E000u, V_S0, ma, mb);
+                    RRR(0x4E20E000u, V_S1, ma, mb);
+                    RRR(0x4E001800u, V_S2, V_S0, V_S1);
+                    RRR(0x4E005800u, V_S0, V_S0, V_S1);
+                    E(0x4F00E400u | ((0x1Bu & 0xE0u) << 11) | ((0x1Bu & 0x1Fu) << 5) | (u32)T0);
+                    RRR(0x0E20E000u, V_S1, V_S0, T0);
+                    RRR(0x4E20E000u, V_S0, V_S0, T0);
+                    RRR(0x4E001800u, md, V_S1, V_S0);
+                    RRR(0x4E005800u, V_S0, V_S1, V_S0);
+                    RRR(0x6E209C00u, V_S0, V_S0, T0);
+                    RRR(0x6E201C00u, md, md, V_S2);
+                    RRR(0x6E201C00u, md, md, V_S0);
+                }
+                src_a = 31;
+            }
+            E(0x4F00E400u | ((1u & 0xE0u) << 11) | ((1u & 0x1Fu) << 5) | (u32)T0);
+            E(0x4F00E400u | ((8u & 0xE0u) << 11) | ((8u & 0x1Fu) << 5) | (u32)V_S2);
+            VEORQ(V_S0, V_S0, V_S0);
+            ins_elem(V_S2, 0, V_S0, 0, 8);
+            for (int k = 0; k < 8; k++) {
+                RRR(0x4E000000u, V_S0, s, V_S2);
+                RRR(0x4E201C00u, V_S0, V_S0, src_a);
+                RR(0x4E205800u, V_S0, V_S0);
+                if (k == 0) {
+                    RRR(0x4E201C00u, V_S1, V_S0, T0);
+                } else {
+                    RRR(0x4E201C00u, V_S0, V_S0, T0);
+                    RR(0x4F095400u, V_S1, V_S1);
+                    RRR(0x4EA01C00u, V_S1, V_S1, V_S0);
+                }
+                if (k < 7)
+                    RRR(0x4E208400u, V_S2, V_S2, T0);
+            }
+            u8 im = (u8)(imm & 0xFF);
+            if (im != 0) {
+                E(0x4F00E400u | (((u32)im & 0xE0u) << 11) | (((u32)im & 0x1Fu) << 5) | (u32)V_S0);
+                VEORQ(d, V_S1, V_S0);
+            } else {
+                vmov128(d, V_S1);
+            }
+            return;
+        }
         case ZYDIS_MNEMONIC_VDPPS:
         case ZYDIS_MNEMONIC_VDPPD: {
             // FEX VDPPSOpImpl: mask products, pairwise-add against zero, broadcast.
@@ -3542,7 +3629,10 @@ int ext_insn_ymm_slot_limit(const Insn *in) {
                        mnem == ZYDIS_MNEMONIC_VPSIGND ||
                        (tr_precise_flags && (mnem == ZYDIS_MNEMONIC_VADDSUBPS || mnem == ZYDIS_MNEMONIC_VADDSUBPD)) ||
                        (mnem == ZYDIS_MNEMONIC_VPERMILPS && !has_imm) ||
-                       mnem == ZYDIS_MNEMONIC_VAESKEYGENASSIST;
+                       mnem == ZYDIS_MNEMONIC_VAESKEYGENASSIST ||
+                       mnem == ZYDIS_MNEMONIC_VGF2P8MULB ||
+                       mnem == ZYDIS_MNEMONIC_VGF2P8AFFINEQB ||
+                       mnem == ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB;
         if (uses_t2)
             return 0;
         if (!in->memop)
@@ -4331,6 +4421,10 @@ static bool ext_insn_requires_avx(const Insn *in) {
         return true;
     if (is_sha_mnemonic(mnem))
         return false;
+    if (mnem == ZYDIS_MNEMONIC_GF2P8MULB ||
+        mnem == ZYDIS_MNEMONIC_GF2P8AFFINEQB ||
+        mnem == ZYDIS_MNEMONIC_GF2P8AFFINEINVQB)
+        return false;
     for (u8 i = 0; i < ex->op_cnt && i < 4; i++) {
         if (ex->op_type[i] == EXT_OP_VEC)
             return true;
@@ -4340,6 +4434,13 @@ static bool ext_insn_requires_avx(const Insn *in) {
 
 bool ext_insn_is_vex_avx(const Insn *in) {
     return in->op == OP_EXT && ext_insn_requires_avx(in);
+}
+
+bool ext_insn_is_heavy_terminator(const Insn *in) {
+    if (in->op != OP_EXT)
+        return false;
+    ZydisMnemonic m = (ZydisMnemonic)in->ext.mnem;
+    return m == ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB || m == ZYDIS_MNEMONIC_GF2P8AFFINEINVQB;
 }
 
 static bool ext_insn_writes_256(const Insn *in) {
@@ -4648,6 +4749,63 @@ void emit_ext(const Insn *in, int live) {
         if (uses_t2)
             ymm_cache_evict_vreg(29);
 
+        if (mnem == ZYDIS_MNEMONIC_VGF2P8MULB ||
+            mnem == ZYDIS_MNEMONIC_VGF2P8AFFINEQB ||
+            mnem == ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB) {
+            // GFNI helper uses {v24..v27} (plus {v28,v29,v31} for AFFINEINVQB); leaves v30 (V_MEM) untouched.
+            // Flush and drop cached YMM high slots so live values in {v24,v25,v26,v29,v31} are never clobbered.
+            ext_ymm_cache_flush_and_drop();
+            if (vbytes == 16) {
+                int s = ext_vec_src128(in, s_idx, V_MEM);
+                emit_lane128_op(mnem, d, n, s, 0, imm, has_imm);
+                ymm_zero_hi(d);
+                return;
+            }
+            if (ex->op_type[s_idx] != EXT_OP_VEC) {
+                // Fault-safe 32B probe: read low 128b and probe byte +31 before modifying d.
+                int ar = addr_reg(in);
+                ext_vldst(4, true, V_MEM, (Addr){.base = ar, .imm = 0});
+                ldst(1, 1, S0, (Addr){.base = ar, .imm = 31});
+                ext_vldst(4, true, V_MEM, (Addr){.base = ar, .imm = 16});
+                int n_hi = ymm_resident(n);
+                if (n_hi < 0) {
+                    ymm_load_hi(28, n);
+                    n_hi = 28;
+                }
+                int d_home = ymm_resident(d);
+                int out_h = d_home >= 0 ? d_home : 28;
+                emit_lane128_op(mnem, out_h, n_hi, V_MEM, 0, imm, has_imm);
+                if (d_home < 0)
+                    ymm_store_hi(out_h, d);
+                else
+                    ymm_zero_mask &= (u16)~(1u << d);
+                int ar2 = addr_reg(in);
+                ext_vldst(4, true, V_MEM, (Addr){.base = ar2, .imm = 0});
+                emit_lane128_op(mnem, d, n, V_MEM, 0, imm, has_imm);
+                return;
+            }
+            int sr = ex->op_reg[s_idx];
+            int n_hi = ymm_resident(n);
+            if (n_hi < 0) {
+                ymm_load_hi(28, n);
+                n_hi = 28;
+            }
+            int s_hi = ymm_resident(sr);
+            if (s_hi < 0) {
+                ymm_load_hi(V_MEM, sr);
+                s_hi = V_MEM;
+            }
+            int d_home = ymm_resident(d);
+            int out_h = d_home >= 0 ? d_home : 28;
+            emit_lane128_op(mnem, out_h, n_hi, s_hi, 0, imm, has_imm);
+            emit_lane128_op(mnem, d, n, sr, 0, imm, has_imm);
+            if (d_home < 0)
+                ymm_store_hi(out_h, d);
+            else
+                ymm_zero_mask &= (u16)~(1u << d);
+            return;
+        }
+
         if (vbytes == 16) {
             int s = 0;
             if (mnem == ZYDIS_MNEMONIC_VMOVDDUP && in->memop) {
@@ -4838,20 +4996,50 @@ void emit_ext(const Insn *in, int live) {
 
     switch (mnem) {
         case ZYDIS_MNEMONIC_XGETBV: {
-            u32 *bad_ecx = tr_cc;
-            cbz(1, 0, 1, 0);
+            // Intel SDM: check CR4.OSXSAVE (#UD) before ECX (#GP(0)); ECX=0 runs inline,
+            // ECX!=0 verifies ECX==1 and CPUID.(0DH,1):EAX[2] in monitor (#GP(0) otherwise).
             LDRx_U12(S0, CTX, (u32)offsetof(EngineCtx, cr4));
             u32 *bad_cr4 = tr_cc;
             tbz(0, S0, 18, 0);
+            u32 *ecx_zero = tr_cc;
+            cbz(0, 0, 1, 0); // wECX == 0? (ignores upper 32 bits of RCX, preserves flags)
+            svc(SVC_XGETBV1);
+            u32 *done_svc = tr_cc;
+            b_rel(0);
+            *ecx_zero |= ((u32)(tr_cc - ecx_zero) & 0x7ffff) << 5;
             LDRx_U12(S0, CTX, (u32)offsetof(EngineCtx, xcr0));
             mov_reg(0, 0, S0);
             lsr_imm(1, 2, S0, 32);
             u32 *done = tr_cc;
             b_rel(0);
-            *bad_ecx |= ((u32)(tr_cc - bad_ecx) & 0x7ffff) << 5;
             *bad_cr4 |= ((u32)(tr_cc - bad_cr4) & 0x3fff) << 5;
             svc(SVC_UD);
+            *done_svc |= (u32)(tr_cc - done_svc) & 0x3ffffff;
             *done |= (u32)(tr_cc - done) & 0x3ffffff;
+            return;
+        }
+        case ZYDIS_MNEMONIC_GF2P8MULB:
+        case ZYDIS_MNEMONIC_GF2P8AFFINEQB:
+        case ZYDIS_MNEMONIC_GF2P8AFFINEINVQB: {
+            ext_ymm_cache_flush_and_drop();
+            int vd = ex->op_reg[0];
+            int vs;
+            if (ex->op_type[1] == EXT_OP_VEC) {
+                vs = ex->op_reg[1];
+            } else {
+                // Intel SDM: legacy 128-bit GFNI memory operand requires 16-byte alignment (#GP(0) otherwise).
+                int ar = addr_reg(in);
+                E(0x92400C00u | ((u32)ar << 5) | (u32)S1); // and xS1, xar, #0xf (preserves NZCV)
+                cbz(0, 1, S1, 2); // aligned -> skip svc(SVC_GP0)
+                svc(SVC_GP0);
+                ext_vldst(4, true, V_MEM, (Addr){.base = ar, .imm = 0});
+                vs = V_MEM;
+            }
+            ZydisMnemonic vm = mnem == ZYDIS_MNEMONIC_GF2P8MULB ? ZYDIS_MNEMONIC_VGF2P8MULB
+                             : mnem == ZYDIS_MNEMONIC_GF2P8AFFINEQB ? ZYDIS_MNEMONIC_VGF2P8AFFINEQB
+                             : ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB;
+            int imm = (ex->op_cnt >= 3 && ex->op_type[2] == EXT_OP_IMM) ? (int)(in->imm & 0xFF) : 0;
+            emit_lane128_op(vm, vd, vd, vs, 0, imm, ex->op_cnt >= 3);
             return;
         }
         case ZYDIS_MNEMONIC_XSETBV: {

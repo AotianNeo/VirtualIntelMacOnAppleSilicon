@@ -80,8 +80,9 @@ void tr_translate_prepare(void);
 int tr_translate_commit(TrResult *out);
 void tr_translate_post(void);
 
-// Patches an exit stub: site is the guest VA reported in the request, kind the svc number, arm the linked target.
-void tr_link(uint64_t site, int kind, uint64_t arm, int key);
+// Patches an exit stub: site is the guest VA reported in the request, kind the svc number, arm the linked target,
+// and target the expected guest RIP of the target block (defense-in-depth against stale/mismatched targets).
+void tr_link(uint64_t site, int kind, uint64_t arm, int key, uint64_t target);
 
 // Installs a lookup entry in the view's indirect-branch table.
 void tr_hash_insert(int view, uint64_t rip, uint64_t arm);
