@@ -2,6 +2,33 @@
 #import "VIMDiagnostics.h"
 #import "VIMLibraryLocation.h"
 #import "VIMAlerts.h"
+#import "VIMD3DMetalManager.h"
+
+static NSDictionary *D3DMetalDiagnosticsSummary(void) {
+    NSMutableDictionary *summary=[NSMutableDictionary new];
+    Class d3dClass=NSClassFromString(@"VIMD3DMetalManager");
+    if(d3dClass) {
+        NSString *configured=[d3dClass configuredFrameworkPath];
+        NSString *nativeLib=[d3dClass bundledD3DMetalNativeLibraryPath];
+        VIMD3DMetalValidationResult *validation=[d3dClass validateConfiguredFramework];
+        summary[@"Configured"]=@(configured.length>0);
+        summary[@"Available"]=@(validation.valid);
+        summary[@"NativeWrapperPresent"]=@(nativeLib.length>0);
+        if(configured.length) {
+            summary[@"ManagedCopy"]=@(validation.isManagedCopy);
+            summary[@"Version"]=validation.displayVersion?:@"";
+            if(validation.sourceVersionDisplay.length)summary[@"SourceVersion"]=validation.sourceVersionDisplay;
+            if(validation.requiredMinOSString.length)summary[@"RequiredMinOS"]=validation.requiredMinOSString;
+            summary[@"ARM64SliceCount"]=@(validation.arm64SliceCount);
+            summary[@"ExpectedBinaryCount"]=@(validation.expectedBinaryCount);
+        }
+        if(!validation.valid&&validation.failureReason.length)summary[@"Status"]=validation.failureReason;
+    } else {
+        NSString *configured=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMD3DMetalFrameworkPath"];
+        summary[@"Configured"]=@(configured.length>0);
+    }
+    return summary;
+}
 
 static NSString *Redact(NSString *text) {
     // Logs can mention a guest username, home/library path, MAC or forwarded IP.
@@ -83,7 +110,8 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
                 BOOL ok=WriteRecord(@{@"AppVersion":info[@"CFBundleShortVersionString"]?:@"",
                     @"AppBuild":info[@"CFBundleVersion"]?:@"",@"HostOS":NSProcessInfo.processInfo.operatingSystemVersionString,
                     @"AppArchitecture":architecture,
-                    @"ExportedAt":NSDate.date},[folder URLByAppendingPathComponent:@"App.plist"],&error);
+                    @"ExportedAt":NSDate.date,
+                    @"D3DMetal":D3DMetalDiagnosticsSummary()},[folder URLByAppendingPathComponent:@"App.plist"],&error);
                 NSArray *keys=@[@"Guest",@"CPUCount",@"MemoryMiB",@"DiskGiB",@"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"DisplayFSRSharpness",@"DisplayRefreshRate",@"DisplayAdaptiveRefresh",@"WindowsGPU",@"VirtIOGPUBackend",@"TPMEnabled",@"SecureBootEnabled",@"DriverSignatureCompat",@"NetworkConnected",@"NetworkMode",@"BridgeInterface",@"AudioEnabled"];
                 NSArray *records=@[@"GuestStatus.plist",@"GuestInstallation.plist",@"GuestPreparation.plist"];
                 NSArray *reportKeys=@[@"Phase",@"Guest",@"ProductVersion",@"ProductBuildVersion",@"KernelBuild",@"DesktopRunning",@"SetupComplete",@"RebootRequired",@"ProtocolVersion",@"UpdatedAt",@"Error",@"Message"];

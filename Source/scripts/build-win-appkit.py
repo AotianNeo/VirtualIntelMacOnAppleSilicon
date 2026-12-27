@@ -486,6 +486,82 @@ def find_xp_vmware_tools_iso(explicit):
     return None
 
 
+def bundle_gpu_runtime(gpu_src: Path | None, runtime_dir: Path):
+    """Bundle VirtIO-GPU / Neptune runtime dylibs (libd3dmetal-native, libdxmt-native, KosmicKrisp, ANGLE)
+    and libexec helpers (virgl_render_server, swtpm) into Runtime/{lib,libexec}."""
+    if not gpu_src or not gpu_src.is_dir():
+        return []
+
+    dest_lib = runtime_dir / 'lib'
+    dest_libexec = runtime_dir / 'libexec'
+    dest_lib.mkdir(parents=True, exist_ok=True)
+    dest_libexec.mkdir(parents=True, exist_ok=True)
+
+    extra_binaries = []
+    src_lib = gpu_src / 'lib'
+    angle_lib = gpu_src / 'ANGLE.xcarchive/Products/usr/local/lib'
+    for lib_root in (src_lib, angle_lib):
+        if not lib_root.is_dir():
+            continue
+        for entry in sorted(lib_root.iterdir()):
+            if entry.is_symlink():
+                link_path = dest_lib / entry.name
+                if not link_path.exists() and not link_path.is_symlink():
+                    os.symlink(os.path.basename(os.readlink(entry)), link_path)
+            elif entry.is_file() and entry.suffix == '.dylib':
+                dest_file = dest_lib / entry.name
+                if dest_file.is_file():
+                    continue
+                shutil.copyfile(entry, dest_file)
+                dest_file.chmod(0o755)
+                cur_id = macho_id(dest_file)
+                if cur_id and not cur_id.startswith('@loader_path/'):
+                    run(['/usr/bin/install_name_tool', '-id', f'@loader_path/{dest_file.name}', str(dest_file)])
+                for dep in macho_dependencies(dest_file):
+                    if dep == cur_id or dep.startswith(('/System/Library/', '/usr/lib/', '@loader_path/')):
+                        continue
+                    dep_name = os.path.basename(dep)
+                    if (dest_lib / dep_name).is_file() or (src_lib / dep_name).is_file():
+                        run(['/usr/bin/install_name_tool', '-change', dep, f'@loader_path/{dep_name}', str(dest_file)])
+                strip_dev_rpaths(dest_file)
+                for attr in ('com.apple.FinderInfo', 'com.apple.ResourceFork'):
+                    if subprocess.run(['/usr/bin/xattr', '-p', attr, str(dest_file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                        run(['/usr/bin/xattr', '-d', attr, str(dest_file)])
+                extra_binaries.append(dest_file)
+
+    src_libexec = gpu_src / 'libexec'
+    if src_libexec.is_dir():
+        for entry in sorted(src_libexec.iterdir()):
+            if not entry.is_file() or entry.name.startswith('.'):
+                continue
+            dest_file = dest_libexec / entry.name
+            shutil.copyfile(entry, dest_file)
+            dest_file.chmod(0o755)
+            for dep in macho_dependencies(dest_file):
+                if dep.startswith(('/System/Library/', '/usr/lib/', '@loader_path/')):
+                    continue
+                dep_name = os.path.basename(dep)
+                if (dest_lib / dep_name).is_file():
+                    run(['/usr/bin/install_name_tool', '-change', dep, f'@loader_path/../lib/{dep_name}', str(dest_file)])
+            strip_dev_rpaths(dest_file)
+            for attr in ('com.apple.FinderInfo', 'com.apple.ResourceFork'):
+                if subprocess.run(['/usr/bin/xattr', '-p', attr, str(dest_file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    run(['/usr/bin/xattr', '-d', attr, str(dest_file)])
+            extra_binaries.append(dest_file)
+
+    for link_name, target_name in (
+        ('libSDL3.dylib', 'libSDL3.0.dylib'),
+        ('libepoxy.dylib', 'libepoxy.0.dylib'),
+        ('libvirglrenderer.dylib', 'libvirglrenderer.1.dylib'),
+    ):
+        link_path = dest_lib / link_name
+        if (dest_lib / target_name).is_file() and not link_path.exists() and not link_path.is_symlink():
+            os.symlink(target_name, link_path)
+
+    print(f'Bundled {len(extra_binaries)} GPU runtime binaries from {gpu_src}', flush=True)
+    return extra_binaries
+
+
 def bundle_viogpu_drivers(drivers_src: Path, dest_root: Path):
     """Copy VirtIO GPU 3D Windows driver packages (win2022-pkg / win7-pkg) into Runtime/Drivers/viogpu3d."""
     if not drivers_src or not drivers_src.is_dir():
@@ -526,6 +602,7 @@ def stage_and_sign_bundle(
     auto_open_vm=None,
     xp_tools_iso=None,
     viogpu_drivers_src=None,
+    gpu_runtime_src=None,
     allow_missing_aero=False,
 ):
     output_app.parent.mkdir(parents=True, exist_ok=True)
@@ -563,14 +640,19 @@ def stage_and_sign_bundle(
             allow_missing=allow_missing_aero,
         )
 
-        # 3b. Optionally bundle Windows XP VMware Tools ISO if present on build host.
-        if xp_tools_iso and xp_tools_iso.is_file():
+        # 3b. Bundle VirtIO-GPU / Neptune runtime (libd3dmetal-native, libdxmt-native, KosmicKrisp, ANGLE, virgl_render_server, swtpm).
+        gpu_binaries = bundle_gpu_runtime(gpu_runtime_src, runtime)
+
+        # 3c. Optionally bundle Windows XP VMware Tools ISO if present on build host or existing output bundle.
+        existing_xp_iso = output_app / 'Contents/Resources/Runtime/GuestTools/VMware-Tools-XP-winPreVista.iso'
+        resolved_xp_iso = xp_tools_iso if (xp_tools_iso and xp_tools_iso.is_file()) else (existing_xp_iso if existing_xp_iso.is_file() else None)
+        if resolved_xp_iso and resolved_xp_iso.is_file():
             guest_tools_dir = runtime / 'GuestTools'
             guest_tools_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(xp_tools_iso, guest_tools_dir / 'VMware-Tools-XP-winPreVista.iso')
-            print(f'Bundled Windows XP VMware Tools ISO: {xp_tools_iso}', flush=True)
+            shutil.copyfile(resolved_xp_iso, guest_tools_dir / 'VMware-Tools-XP-winPreVista.iso')
+            print(f'Bundled Windows XP VMware Tools ISO: {resolved_xp_iso}', flush=True)
 
-        # 3c. Bundle VirtIO GPU 3D Windows driver packages (skipping macOS codesign on PE binaries).
+        # 3d. Bundle VirtIO GPU 3D Windows driver packages (skipping macOS codesign on PE binaries).
         bundle_viogpu_drivers(
             viogpu_drivers_src or (source / 'drivers/viogpu3d'),
             runtime / 'Drivers/viogpu3d',
@@ -589,7 +671,7 @@ def stage_and_sign_bundle(
         info_path.write_bytes(plistlib.dumps(info, sort_keys=False, fmt=fmt))
 
         # 5. Bottom-up codesigning with Hypervisor entitlement on qemu-system-x86_64 and app bundle.
-        for item in sorted(relocated + aero_dylibs):
+        for item in sorted(set(relocated + aero_dylibs + gpu_binaries)):
             if item.parent == runtime / 'bin':
                 continue
             run(['/usr/bin/codesign', '--force', '--sign', identity, str(item)])
@@ -621,6 +703,8 @@ def main():
     parser.add_argument('--xp-vmware-tools-iso', type=Path, default=None)
     parser.add_argument('--viogpu-drivers', type=Path, default=None,
                         help='Directory containing viogpu3d win2022-pkg / win7-pkg driver packages')
+    parser.add_argument('--gpu-runtime', type=Path, default=None,
+                        help='Directory containing Neptune/VirtIO-GPU runtime (libd3dmetal-native, libdxmt-native, virgl_render_server)')
     parser.add_argument('--entitlements', type=Path, default=None)
     parser.add_argument('--build-root', type=Path, default=source / 'Build')
     parser.add_argument('--engine-output', type=Path, default=None)
@@ -669,6 +753,13 @@ def main():
         marketing_version=marketing_version, build_version=build_version,
         skip=args.skip_xcode,
     )
+    gpu_runtime_src = args.gpu_runtime.resolve() if args.gpu_runtime else None
+    if gpu_runtime_src is None:
+        for cand in (source.parent / 'build-out/gpu-arm64', source / 'Build/GPU-arm64'):
+            if cand.is_dir():
+                gpu_runtime_src = cand.resolve()
+                break
+
     stage_and_sign_bundle(
         source=source,
         built_app=built_app,
@@ -686,6 +777,7 @@ def main():
         auto_open_vm=args.auto_open_vm,
         xp_tools_iso=xp_tools_iso,
         viogpu_drivers_src=args.viogpu_drivers.resolve() if args.viogpu_drivers else (source / 'drivers/viogpu3d'),
+        gpu_runtime_src=gpu_runtime_src,
         allow_missing_aero=args.allow_missing_aero_runtime,
     )
     print(f'Built and signed Windows AppKit bundle: {output_app}', flush=True)

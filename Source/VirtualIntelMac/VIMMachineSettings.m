@@ -18,6 +18,8 @@
 #import "VIMConfigurationTabs.h"
 #import "VIMDiskMaintenance.h"
 #import "VIMHostSupport.h"
+#import "VIMD3DMetalManager.h"
+#import "VIMD3DMetalSetupWindow.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -267,6 +269,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:@"VIMNetworkChanged" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMSharingStateInvalidated object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:VIMD3DMetalConfigurationChangedNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(packageRelocated:) name:@"VIMMachineRelocated" object:nil];
         window.title=[NSString stringWithFormat:VIMLocalized(@"ui.configuration", @"“%@” Configuration"),machine.name];
         NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:@"VIMConfigurationToolbar"];
@@ -521,6 +524,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSUInteger gpuIdx=[gpuValues indexOfObject:curGPU];
             [gpuPopup selectItemAtIndex:gpuIdx!=NSNotFound?gpuIdx:0];
             gpuPopup.target=self;gpuPopup.action=@selector(windowsGPUChanged:);
+            NSView *dxBackendView=nil;
             NSPopUpButton *dxBackendPopup=nil;
             if([curGPU isEqual:@"virtio-gpu"]) {
                 dxBackendPopup=[NSPopUpButton new];
@@ -534,6 +538,42 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 NSUInteger dxIdx=[dxValues indexOfObject:curDX];
                 [dxBackendPopup selectItemAtIndex:dxIdx!=NSNotFound?dxIdx:0];
                 dxBackendPopup.target=self;dxBackendPopup.action=@selector(virtioDXBackendChanged:);
+
+                NSButton *d3dSetupBtn=[NSButton buttonWithTitle:VIMLocalized(@"settings.directx-backend.setup-button", @"Configure…")
+                                                         target:self
+                                                         action:@selector(openD3DMetalSetup:)];
+                d3dSetupBtn.bezelStyle=NSBezelStyleRounded;
+                d3dSetupBtn.toolTip=VIMLocalized(@"settings.directx-backend.setup-tooltip", @"Open Apple D3DMetal Setup…");
+                NSStackView *dxRow=[NSStackView stackViewWithViews:@[dxBackendPopup,d3dSetupBtn]];
+                dxRow.spacing=8;dxRow.alignment=NSLayoutAttributeFirstBaseline;
+
+                VIMD3DMetalValidationResult *d3dmStatus=[VIMD3DMetalManager validateConfiguredFramework];
+                NSString *hintText=nil;
+                NSString *hintTip=nil;
+                NSColor *hintColor=NSColor.secondaryLabelColor;
+                if([curDX isEqual:@"d3dmetal"]||[curDX isEqual:@"auto"]) {
+                    if(d3dmStatus.valid) {
+                        hintText=[NSString stringWithFormat:VIMLocalized(@"settings.directx-backend.hint-ready", @"D3DMetal %@ ready."),d3dmStatus.displayVersion];
+                        hintColor=NSColor.systemGreenColor;
+                    } else if([curDX isEqual:@"d3dmetal"]) {
+                        hintText=VIMLocalized(@"settings.directx-backend.hint-missing", @"Not configured (requires D3DMetal 4.0b4+ on macOS 27+; falls back to DXMT).");
+                        hintTip=d3dmStatus.failureReason;
+                        hintColor=NSColor.systemOrangeColor;
+                    } else {
+                        hintText=VIMLocalized(@"settings.directx-backend.hint-auto-dxmt", @"Uses D3DMetal 4.0b4+ if configured, otherwise built-in DXMT.");
+                        hintTip=d3dmStatus.failureReason;
+                    }
+                } else {
+                    hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Built-in DirectX 9–11 backend.");
+                }
+                NSTextField *dxHint=VIMText(hintText,NO);
+                dxHint.font=[NSFont systemFontOfSize:11];
+                dxHint.textColor=hintColor;
+                dxHint.toolTip=hintTip;
+                [dxHint.widthAnchor constraintEqualToConstant:300].active=YES;
+                NSStackView *dxCol=VIMColumn(@[dxRow,dxHint]);
+                dxCol.spacing=4;
+                dxBackendView=dxCol;
             }
             NSPopUpButton *filter=[NSPopUpButton new];
             [filter addItemsWithTitles:@[
@@ -584,8 +624,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             if(!supportsScaling||retinaBox.state!=NSControlStateValueOn)autoScaleBox.enabled=NO;
             NSMutableArray *rows=[NSMutableArray arrayWithObjects:
                 @[[NSTextField labelWithString:VIMLocalized(@"settings.graphics-adapter", @"Graphics Adapter:")],gpuPopup], nil];
-            if(dxBackendPopup)
-                [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.gpu.dx-backend", @"DirectX Backend:")],dxBackendPopup]];
+            if(dxBackendView)
+                [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.gpu.dx-backend", @"DirectX Backend:")],dxBackendView]];
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter]];
             if([curFilter isEqual:@"fsr1"])
                 [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.fsr-sharpness", @"FSR Sharpness:")],sharpRow]];
@@ -1579,6 +1619,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSInteger idx=sender.indexOfSelectedItem;
     if(idx<0||idx>=(NSInteger)values.count)return;
     [self commitSettings:@{@"VirtIOGPUBackend":values[idx]}];
+}
+- (void)openD3DMetalSetup:(id)sender {
+    (void)sender;
+    __weak typeof(self) weakSelf=self;
+    [VIMD3DMetalSetupWindow showFromWindow:self.window completion:^{
+        [weakSelf render];
+    }];
 }
 - (void)dseCompatChanged:(NSPopUpButton *)sender {
     NSArray *values=@[@"off",@"whitelist",@"permissive"];

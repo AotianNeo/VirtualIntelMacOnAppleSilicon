@@ -15,6 +15,7 @@
 #import "VIMDiskMaintenance.h"
 #import "VIMUSBClient.h"
 #import "VIMNetworkClient.h"
+#import "VIMD3DMetalSetupWindow.h"
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <stdint.h>
@@ -141,6 +142,8 @@
         if([item.keyEquivalent isEqual:@","])[appMenu removeItem:item];
     NSMenuItem *settings=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.settings", @"Settings…") action:@selector(showSettings:) keyEquivalent:@","];
     settings.target=self;[appMenu insertItem:settings atIndex:MIN(2,appMenu.numberOfItems)];
+    NSMenuItem *d3dmetalSetup=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"menu.d3dmetal-setup", @"D3DMetal Setup…") action:@selector(showD3DMetalSetup:) keyEquivalent:@""];
+    d3dmetalSetup.target=self;[appMenu insertItem:d3dmetalSetup atIndex:MIN(3,appMenu.numberOfItems)];
     NSMenu *help = [[NSMenu alloc] initWithTitle:VIMLocalized(@"app.help", @"Help")];
     [help addItemWithTitle:VIMLocalized(@"app.virtual-intel-mac-project", @"ChimeraVM Project") action:@selector(visitProject:) keyEquivalent:@""].target = self;
     [help addItemWithTitle:VIMLocalized(@"app.get-help-from-community", @"Get Help from Community") action:@selector(reportIssue:) keyEquivalent:@""].target = self;
@@ -195,6 +198,7 @@
         }
     }
     if([arguments containsObject:@"--about"])[self showAbout:nil];
+    if([arguments containsObject:@"--d3dmetal-setup"])[self showD3DMetalSetup:nil];
     for(NSUInteger openIndex=1;openIndex<arguments.count;openIndex++) {
         BOOL prepare=[arguments[openIndex] isEqual:@"--prepare-vm"];
         BOOL install=[arguments[openIndex] isEqual:@"--install-vm"];
@@ -328,6 +332,7 @@
 - (void)showInstallers:(id)sender { [VIMNewMachineWindow showWithInstaller:nil guest:nil]; }
 - (void)newMac:(id)sender { [VIMNewMachineWindow showWithInstaller:nil guest:nil]; }
 - (void)showLibrary:(id)sender { [self.libraryController showLibrary]; }
+- (IBAction)showD3DMetalSetup:(id)sender { (void)sender; [VIMD3DMetalSetupWindow showFromWindow:NSApp.keyWindow?:self.window]; }
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)URLs {
     for(NSURL *URL in URLs) {
         NSError *error=nil;

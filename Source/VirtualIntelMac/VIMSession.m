@@ -33,6 +33,7 @@
 #import "VIMOpenGLRestartEvidence.h"
 #import "VIMMachineSettings.h"
 #import "VIMPerformanceMonitorController.h"
+#import "VIMD3DMetalManager.h"
 #import "VIMGuestDiskScanner.h"
 #import "VIMDiskMaintenance.h"
 #import "VIMPlayButton.h"
@@ -2885,12 +2886,44 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [environment removeObjectForKey:@"VKR_VULKAN_LIBRARY"];
             }
             NSString *dxBackend=self.launchedVirtIOGPUBackend?:@"auto";
-            if([dxBackend isEqual:@"dxmt"]||[dxBackend isEqual:@"d3dmetal"]) {
-                environment[@"NPT_BACKEND"]=dxBackend;
-                environment[@"VAG_DIRECTX_BACKEND"]=dxBackend;
-                environment[@"VIM_NEPTUNE_BACKEND"]=dxBackend;
-            } else {
+            BOOL wantD3DMetal=([dxBackend isEqual:@"d3dmetal"]||[dxBackend isEqual:@"auto"]);
+            BOOL d3dMetalActive=NO;
+            if(wantD3DMetal) {
+                NSString *resolvedFW=[VIMD3DMetalManager resolvedFrameworkPathForEnvironment:environment];
+                VIMD3DMetalValidationResult *d3dVal=[VIMD3DMetalManager validateFrameworkAtPath:resolvedFW];
+                BOOL hasBridge=NO;
+                for(NSString *dir in [resolvedVirtIOLibPath componentsSeparatedByString:@":"]) {
+                    if(dir.length&&[fm isReadableFileAtPath:[dir stringByAppendingPathComponent:@"libd3dmetal-native.dylib"]]) {
+                        hasBridge=YES;break;
+                    }
+                }
+                if(!hasBridge&&[VIMD3DMetalManager bundledD3DMetalNativeLibraryPath].length)hasBridge=YES;
+                if(d3dVal.valid&&hasBridge) {
+                    d3dMetalActive=YES;
+                    self.launchedVirtIOGPUBackend=@"d3dmetal";
+                    environment[@"NPT_BACKEND"]=@"d3dmetal";
+                    environment[@"NEPTUNE_DX_BACKEND"]=@"d3dmetal";
+                    environment[@"VAG_DIRECTX_BACKEND"]=@"d3dmetal";
+                    environment[@"VIM_NEPTUNE_BACKEND"]=@"d3dmetal";
+                    environment[@"D3DMETAL_FRAMEWORK_PATH"]=d3dVal.frameworkPath;
+                    [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] Neptune backend: d3dmetal (%@, %@)\n",
+                        d3dVal.displayVersion,d3dVal.frameworkPath] dataUsingEncoding:NSUTF8StringEncoding]];
+                } else {
+                    NSString *fallbackReason=!d3dVal.valid
+                        ?(d3dVal.failureReason?:@"D3DMetal.framework not configured or incompatible")
+                        :@"libd3dmetal-native.dylib bridge library not found";
+                    [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] Neptune backend %@ falling back to dxmt: %@\n",
+                        dxBackend,fallbackReason] dataUsingEncoding:NSUTF8StringEncoding]];
+                }
+            }
+            if(!d3dMetalActive) {
+                self.launchedVirtIOGPUBackend=@"dxmt";
                 environment[@"NPT_BACKEND"]=@"dxmt";
+                environment[@"NEPTUNE_DX_BACKEND"]=@"dxmt";
+                environment[@"VAG_DIRECTX_BACKEND"]=@"dxmt";
+                environment[@"VIM_NEPTUNE_BACKEND"]=@"dxmt";
+                [environment removeObjectForKey:@"D3DMETAL_FRAMEWORK_PATH"];
+                [environment removeObjectForKey:@"VAG_D3DMETAL_FRAMEWORK_PATH"];
             }
             if([environment[@"NPT_BACKEND"] isEqual:@"dxmt"]&&![environment[@"DXMT_SHADER_CACHE_PATH"] length]) {
                 NSString *cacheDir=[self.machine.URL.path stringByAppendingPathComponent:@"State/dxmt-shader-cache"];
@@ -2980,7 +3013,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             NSArray<NSString *> *protectedVirtIOKeys=@[
                 @"VK_DRIVER_FILES",@"VK_ICD_FILENAMES",@"DYLD_LIBRARY_PATH",@"AERO_RUNTIME_DIR",@"VMVGA_LIBDIR",
                 @"VIM_DISPLAY_GL",@"VIM_DISPLAY_SURFACE_ENDPOINT",@"ANGLE_DEFAULT_PLATFORM",
-                @"NPT_BACKEND",@"VAG_DIRECTX_BACKEND",@"VIM_NEPTUNE_BACKEND",
+                @"NPT_BACKEND",@"NEPTUNE_DX_BACKEND",@"VAG_DIRECTX_BACKEND",@"VIM_NEPTUNE_BACKEND",@"D3DMETAL_FRAMEWORK_PATH",
                 @"RENDER_SERVER_EXEC_PATH",@"DYLD_FALLBACK_LIBRARY_PATH",@"VKR_VULKAN_LIBRARY"];
             for(NSString *k in self.debugLaunchEnvironment) {
                 if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&[protectedVirtIOKeys containsObject:k])

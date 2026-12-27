@@ -4,6 +4,7 @@
 #import "VIMLibraryLocation.h"
 #import "VIMInstallerAssembly.h"
 #import "VIMAutomaticSetup.h"
+#import "VIMD3DMetalManager.h"
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,17 @@
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+        if((args.count==3||args.count==4)&&([args[1] isEqual:@"--d3dmetal-selftest"]||[args[1] isEqual:@"--d3dmetal-self-test"])) {
+            NSString *frameworkPath=args[2];
+            NSString *libraryPath=args.count==4?args[3]:nil;
+            VIMD3DMetalSelfTestResult *result=[VIMD3DMetalManager runInProcessSelfTestForFrameworkAtPath:frameworkPath libraryPath:libraryPath];
+            NSDictionary *payload=[VIMD3DMetalManager dictionaryForSelfTestResult:result];
+            NSData *json=[NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            NSString *jsonString=json?[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]:@"{\"passed\":false,\"errorMessage\":\"JSON serialization failed\"}";
+            fprintf(stdout,"\nVIM_D3DMETAL_SELFTEST_JSON:%s\n",jsonString.UTF8String);
+            fflush(stdout);
+            return result.passed?0:1;
+        }
         if(args.count==3&&[args[1] isEqual:@"--identify-installer"]) {
             NSError *error=nil;
             NSString *guest=[VIMInstallerAssembly guestForInstallerApplication:[NSURL fileURLWithPath:args[2]] error:&error];
