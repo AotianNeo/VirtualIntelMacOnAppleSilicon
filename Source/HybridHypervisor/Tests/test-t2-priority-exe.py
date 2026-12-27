@@ -699,7 +699,7 @@ def read_aot_header(path: Path) -> dict[str, int]:
         struct.unpack_from('<8sIIQIIIIQQQQ', raw, 0)
     )
     assert magic == b'HVDBTAOT', f'bad AOT magic {magic!r}'
-    assert ver == 2 and hbytes == 72
+    assert ver == 3 and hbytes == 72
     return {
         'entry_count': entries,
         't2_entry_count': t2_entries,

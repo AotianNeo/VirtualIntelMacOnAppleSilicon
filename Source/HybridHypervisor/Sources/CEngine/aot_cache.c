@@ -361,6 +361,8 @@ struct AotCache {
     size_t          staged_t2_bytes;
     size_t          staged_pinned_bytes;
     AotStageTable  *stage_cur;
+    AotStageSlot   *stage_order;
+    uint32_t        stage_order_cap;
     uint32_t        stage_count;
     uint32_t        stage_t2_count;
     uint32_t        stage_pinned_count;
@@ -702,6 +704,7 @@ void aot_close(AotCache *c, bool save_dirty) {
         free(st);
         st = prev;
     }
+    free(c->stage_order);
     free(c->frame_cache);
     free(c->path);
     pthread_mutex_destroy(&c->frame_lock);
@@ -884,6 +887,22 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
         }
     }
 
+    if (c->stage_count >= c->stage_order_cap) {
+        uint32_t new_cap = c->stage_order_cap ? c->stage_order_cap * 2U : AOT_STAGE_INIT_BUCKETS;
+        if (new_cap <= c->stage_order_cap ||
+            (size_t)new_cap > SIZE_MAX / sizeof(AotStageSlot)) {
+            pthread_mutex_unlock(&c->lock);
+            return false;
+        }
+        AotStageSlot *no = (AotStageSlot *)realloc(c->stage_order, (size_t)new_cap * sizeof(AotStageSlot));
+        if (!no) {
+            pthread_mutex_unlock(&c->lock);
+            return false;
+        }
+        c->stage_order = no;
+        c->stage_order_cap = new_cap;
+    }
+
     uint8_t *buf = (uint8_t *)aot_arena_alloc_locked(c, rec_sz);
     if (!buf) {
         pthread_mutex_unlock(&c->lock);
@@ -931,6 +950,8 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
     st->slots[h].key_hash = kh;
     __atomic_store_n(&st->slots[h].rec, hdr, __ATOMIC_RELEASE);
 
+    c->stage_order[c->stage_count].key_hash = kh;
+    c->stage_order[c->stage_count].rec = hdr;
     __atomic_store_n(&c->stage_count, c->stage_count + 1U, __ATOMIC_RELEASE);
     c->staged_bytes += rec_sz;
     if (is_pinned) {
@@ -1254,44 +1275,39 @@ bool aot_save(AotCache *c) {
     }
 
     // 1. Snapshot ONLY staged pointers under short c->lock (arena chunks & disk_map are immutable!).
-    if (c->stage_cur) {
-        const AotStageTable *st = c->stage_cur;
-        for (uint32_t i = 0; i < st->buckets; i++) {
-            const AotDiskRecordHeader *hdr = st->slots[i].rec;
-            if (!hdr)
-                continue;
-            size_t rsz = aot_record_disk_size(hdr->code_words, hdr->pcm_count, hdr->reloc_count, hdr->has_t2_meta);
-            AotEmitItem it = { (const uint8_t *)hdr, rsz, st->slots[i].key_hash, hdr->priority };
-            if (hdr->priority >= AOT_PRIO_PINNED)
-                pin_items[pin_n++] = it;
-            else if (hdr->priority >= AOT_PRIO_TIER2)
-                t2_items[t2_n++] = it;
-            else
-                t1_items[t1_n++] = it;
-        }
+    // Emit newest-first so partial truncation drops the oldest records rather than high hash slots.
+    for (uint32_t i = c->stage_count; i-- > 0;) {
+        const AotDiskRecordHeader *hdr = c->stage_order[i].rec;
+        size_t rsz = aot_record_disk_size(hdr->code_words, hdr->pcm_count, hdr->reloc_count, hdr->has_t2_meta);
+        AotEmitItem it = { (const uint8_t *)hdr, rsz, c->stage_order[i].key_hash, hdr->priority };
+        if (hdr->priority >= AOT_PRIO_PINNED)
+            pin_items[pin_n++] = it;
+        else if (hdr->priority >= AOT_PRIO_TIER2)
+            t2_items[t2_n++] = it;
+        else
+            t1_items[t1_n++] = it;
     }
     pthread_mutex_unlock(&c->lock);
 
     // 2. Collect surviving entries from immutable mmap'd disk file WITHOUT holding c->lock!
     // Note: aot_record() already skips keys present in disk_map, so staged and disk keys are disjoint.
-    if (c->disk_map && c->disk_index) {
-        for (uint32_t i = 0; i < c->disk_buckets; i++) {
-            uint64_t off = c->disk_index[i].rec_off;
-            if (!off)
-                continue;
-            AotBlockView dv;
-            if (!aot_unpack_record(c->disk_map, c->disk_size, off, false, &dv))
-                continue;
-            uint64_t kh = c->disk_index[i].key_hash;
-            size_t rsz = aot_record_disk_size(dv.code_words, dv.pcm_count, dv.reloc_count, dv.has_t2_meta ? 1U : 0U);
-            AotEmitItem it = { c->disk_map + off, rsz, kh, dv.priority };
-            if (dv.priority >= AOT_PRIO_PINNED)
-                pin_items[pin_n++] = it;
-            else if (dv.priority >= AOT_PRIO_TIER2)
-                t2_items[t2_n++] = it;
-            else
-                t1_items[t1_n++] = it;
-        }
+    // Read them in file order, newest first, so that a full cache drops its oldest blocks. In index
+    // order it would drop the highest hash slots at every save, until the low ones are one solid run
+    // that every insert and every lookup miss has to walk.
+    uint64_t off = c->disk_payload_off;
+    for (uint32_t i = 0; c->disk_map && i < c->disk_entry_count; i++) {
+        AotBlockView dv;
+        if (!aot_unpack_record(c->disk_map, c->disk_size, off, false, &dv))
+            break;
+        size_t rsz = aot_record_disk_size(dv.code_words, dv.pcm_count, dv.reloc_count, dv.has_t2_meta ? 1U : 0U);
+        AotEmitItem it = { c->disk_map + off, rsz, aot_hash_key(&dv.key), dv.priority };
+        if (dv.priority >= AOT_PRIO_PINNED)
+            pin_items[pin_n++] = it;
+        else if (dv.priority >= AOT_PRIO_TIER2)
+            t2_items[t2_n++] = it;
+        else
+            t1_items[t1_n++] = it;
+        off += rsz;
     }
 
     // Strict persistence order: AOT_PRIO_PINNED > AOT_PRIO_TIER2 > AOT_PRIO_TIER1.
