@@ -467,7 +467,6 @@ def find_ovmf(source, explicit):
     candidates = [
         explicit,
         source / 'prebuilt/firmware/OVMF_CODE.fd',
-        Path('/Users/admin/.gemini/antigravity/scratch/win11-pe-test/OVMF_CODE.fd'),
     ]
     for cand in candidates:
         if cand and cand.is_file():
@@ -530,7 +529,8 @@ def stage_and_sign_bundle(
         fw_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ovmf_code, fw_dir / 'OVMF_CODE.fd')
         for name in ('OVMF_IA32_CODE.fd', 'OVMF_IA32_VARS.fd'):
-            shutil.copyfile(deploy / name, fw_dir / name)
+            prebuilt_ia32 = source / 'prebuilt/firmware' / name
+            shutil.copyfile(prebuilt_ia32 if prebuilt_ia32.is_file() else deploy / name, fw_dir / name)
         shutil.copytree(deploy / 'licenses', runtime / 'DeploymentLicenses')
 
         # 3. Bundle aero-runtime (DXVK / MoltenVK / ICD JSON).
