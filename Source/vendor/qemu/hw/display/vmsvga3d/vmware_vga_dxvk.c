@@ -2256,13 +2256,14 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
         goto out;
     }
 
-    /* MoltenVK 1.4.2 advertises pipelineStatisticsQuery=1 in physical device
-     * features while vkCreateQueryPool(VK_QUERY_TYPE_PIPELINE_STATISTICS)
-     * unconditionally returns VK_ERROR_FEATURE_NOT_PRESENT (-8), which causes
-     * DXVK's DxvkGpuQueryPool::allocQuery() to dereference a NULL pool head.
-     * Probe actual query-pool creation once here so D3D11 pipeline-statistics
-     * queries fall back to synthetic zero results when unsupported (while
-     * staying native on KosmicKrisp / Linux Vulkan / fixed MoltenVK). */
+    /* On MoltenVK 1.4.2, pipelineStatisticsQuery (VkPhysicalDeviceFeatures[24])
+     * is 0 and vkCreateQueryPool(VK_QUERY_TYPE_PIPELINE_STATISTICS) returns
+     * VK_ERROR_FEATURE_NOT_PRESENT (-8), yet DXVK still admits
+     * D3D11_QUERY_PIPELINE_STATISTICS queries and dereferences a NULL pool head
+     * in DxvkGpuQueryPool::allocQuery() after createQueryPool() fails.
+     * Probe actual feature + query-pool support once here so pipeline-statistics
+     * queries fall back to synthetic zero results when unsupported while
+     * staying native on KosmicKrisp / Linux Vulkan / fixed MoltenVK. */
     {
         VMSVGA3DDxvkVkGetPhysicalDeviceFeatures get_device_features = NULL;
         VMSVGA3DDxvkVkCreateDevice create_device = NULL;
@@ -2284,14 +2285,14 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
             vmsvga3d_dxvk_load_symbol(vulkan, "vkDestroyQueryPool",
                                       &destroy_query_pool,
                                       sizeof(destroy_query_pool), NULL)) {
-            /* VkPhysicalDeviceFeatures is 55 VkBool32 fields; index 18 is
+            /* VkPhysicalDeviceFeatures is 55 VkBool32 fields; index 24 is
              * pipelineStatisticsQuery. Enable it only if advertised so strict
              * Vulkan drivers/validation layers accept the probe device. */
             uint32_t advertised_features[55] = { 0 };
             uint32_t enabled_features[55] = { 0 };
 
             get_device_features(physical_devices[i], advertised_features);
-            if (advertised_features[18] != 0) {
+            if (advertised_features[24] != 0) {
                 float queue_prio = 1.0f;
                 VMSVGA3DDxvkVkDeviceQueueCreateInfo queue_ci = {
                     .s_type =
@@ -2308,7 +2309,7 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
                 };
                 VMSVGA3DDxvkVkDevice probe_dev = NULL;
 
-                enabled_features[18] = 1u;
+                enabled_features[24] = 1u;
                 if (create_device(physical_devices[i], &dev_ci, NULL,
                                   &probe_dev) == VMSVGA3D_DXVK_VK_SUCCESS &&
                     probe_dev != NULL) {
@@ -11901,28 +11902,6 @@ bool vmsvga3d_dxvk_d3d11_query_define(
     query = g_try_new0(VMSVGA3DDxvkQuery, 1);
     if (query == NULL) {
         return false;
-    }
-
-    if (d3d_query == VMSVGA3D_DXVK_D3D11_QUERY_PIPELINE_STATISTICS &&
-        (misc_flags & VMSVGA3D_D3D10_QUERY_MISC_PREDICATEHINT) == 0 &&
-        !g_vmsvga3d_vk_pipeline_stats_supported) {
-        query = g_try_new0(VMSVGA3DDxvkQuery, 1);
-        if (query == NULL) {
-            return false;
-        }
-        query->cid = cid;
-        query->query_id = query_id;
-        query->d3d_query = d3d_query;
-        query->misc_flags = misc_flags;
-        query->synthetic_zero = true;
-        query->next = dxvk->d3d11_queries;
-        dxvk->d3d11_queries = query;
-        VMVGA_TRACE_LOCAL(
-            VMVGA_TRACE_3D,
-            "DX-QUERY-NATIVE-DEFINE cid=%u query=%u d3d=%u misc=0x%08x "
-            "native=0 synthetic=zero result=OK",
-            cid, query_id, d3d_query, misc_flags);
-        return true;
     }
 
     if ((misc_flags & VMSVGA3D_D3D10_QUERY_MISC_PREDICATEHINT) != 0) {

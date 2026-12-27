@@ -15,8 +15,9 @@ win2022-pkg (Windows 10/11/Server 2022 WDDM 2.x, test-signed for HVDBT Split-R/X
   neptune_umd_x86.dll cf0c7e4641e0c6e95d310057d81ca2a31219404cf77e87968e83bc424628b9ab
   vgpusrv.exe         b8bb0e53278b7a08bb17f4650018176b5cec3c595e85d7b242d3f2271cc34a98
   viogpuap.exe        73684ecc4e527daf8c09002477253c27b9a822b4f8056d309197abdf3da8db31
-  viogpu3d.cat        7dd416c99217d4ab7ef0526c931bc58a5d3711ce01e09118badd1ebb9ae6011e
-  viogpu3d.inf        fa98a148c197f099fac8a001b74c46e5b72d463656bc2b83790af72c554b220d
+  viogpu_vm3ddevapi64.dll 2f2279e7a17b722ceff67733d0718e55b74f268b6b706374e4c651ceaa8a897c
+  viogpu3d.cat        f526f8a75e69d909497cc6502dfbfd66415c5eeee750de7ea256c1244681a55c
+  viogpu3d.inf        7632d21facac2820c759ff54770b0698919335f16650f778aa26d765b66937ad
   viogpu_test.cer     c962e1927461efb680d8e01e231bb7317782f411a17a8ed915959a03b9dc4772
 
 win7-pkg (Windows 7 SP1 WDDM 1.1):
@@ -43,5 +44,13 @@ Notes:
   viogpu_test.cer (SHA-256 C962E192...).
   m_vsyncTimerPeriod100ns intentionally remains bound to host EDID/60 Hz via
   GetActiveRefreshRate() so software VSync matches physical scanout cadence.
+- win2022-pkg includes viogpu_vm3ddevapi64.dll (built from vm3ddevapi/, test-signed
+  with viogpu_test.cer) registered via HKR,,DevAPIDriverName=%13%\viogpu_vm3ddevapi64.dll
+  and DeviceDesc "VMware SVGA 3D (VirtIO GPU)" so stock VMware Tools 13.1.10
+  VMwareResolutionSet.exe resizes viogpu3d end-to-end (D3DKMTEscape cmd=0x06 +
+  D3DKMTInvalidateActiveVidPn + ChangeDisplaySettingsExW) with zero PCI ID spoofing.
+  viogpu3d.cat holds 14 RFC-2315 entries (7 files x SHA-1/SHA-256).
+  Source/drivers/viogpu3d/.gitattributes marks *.inf/*.sys/*.cat/*.dll/*.exe/*.cer
+  -text so Git checkouts preserve exact CRLF INF bytes matching the catalog hashes.
 - Keep Source/vendor/win7-drivers/*.inf synced with aeroglass/main (includes Win10/11 modern INFs, Win8, Win7, Vista).
 - Pre-built packages above provide WDDM 2.x (win2022-pkg) and WDDM 1.1 (win7-pkg) for immediate dual-GPU testing; Vulkan 1.4 ICD / OpenGL updates follow mesa-triton-win7-ddi.patch + Source/vendor/upstream-sources.json.
