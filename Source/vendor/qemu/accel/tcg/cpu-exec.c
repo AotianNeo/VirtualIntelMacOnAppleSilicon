@@ -660,6 +660,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
                     CF_NOIRQ | CF_STEP_ATOMIC | 1;
 #ifndef CONFIG_USER_ONLY
         if (unlikely(tcg_handoff)) {
+            tcg_handoff_prepare_tcg(cpu);
             s.cflags |= CF_HANDOFF_GUARD;
         }
 #endif
@@ -778,6 +779,7 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
 static inline bool cpu_handle_halt(CPUState *cpu)
 {
     const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+    tcg_handoff_prepare_tcg(cpu);
     bool leave_halt = tcg_ops->cpu_exec_halt(cpu);
 
     if (!leave_halt) {
@@ -847,6 +849,7 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *excp)
         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
 
         bql_lock();
+        tcg_handoff_prepare_tcg(cpu);
         tcg_ops->do_interrupt(cpu);
         bql_unlock();
         cpu->exception_index = -1;

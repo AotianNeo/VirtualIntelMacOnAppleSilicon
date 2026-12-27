@@ -64,11 +64,14 @@ typedef QemuConsoleClass QemuGraphicConsoleClass;
 
 OBJECT_DEFINE_TYPE(QemuGraphicConsole, qemu_graphic_console, QEMU_GRAPHIC_CONSOLE, QEMU_CONSOLE)
 
+/* Nanosecond phase-locked GUI refresh timer adapted from
+ * AotianNeo/VirtualIntelMacOnAppleSilicon@5657dbb6. */
 struct DisplayState {
     QEMUTimer *gui_timer;
     uint64_t last_update;
-    int64_t last_update_ns;
     uint64_t update_interval;
+    uint64_t update_interval_ns;
+    uint64_t next_update_ns;
     bool refreshing;
     bool initialized;
 
@@ -98,11 +101,19 @@ void qemu_console_notify(QemuConsoleEventType type, QemuConsole *con)
     notifier_list_notify(&ds->console_notifiers, &event);
 }
 
+static uint64_t dcl_refresh_interval_ns(const DisplayChangeListener *dcl)
+{
+    if (dcl->update_interval_ns) {
+        return dcl->update_interval_ns;
+    }
+    return (dcl->update_interval ? dcl->update_interval : GUI_REFRESH_INTERVAL_DEFAULT) *
+           SCALE_MS;
+}
+
 static void gui_update(void *opaque)
 {
-    uint64_t interval = GUI_REFRESH_INTERVAL_IDLE;
-    uint64_t dcl_interval;
-    uint64_t interval_ns = UINT64_MAX;
+    uint64_t interval_ns = (uint64_t)GUI_REFRESH_INTERVAL_IDLE * SCALE_MS;
+    uint64_t dcl_interval_ns;
     DisplayState *ds = opaque;
     DisplayChangeListener *dcl;
 
@@ -111,20 +122,31 @@ static void gui_update(void *opaque)
     ds->refreshing = false;
 
     QLIST_FOREACH(dcl, &ds->listeners, next) {
-        if (dcl->update_interval_ns && dcl->update_interval_ns < interval_ns)
-            interval_ns = dcl->update_interval_ns;
-        dcl_interval = dcl->update_interval ?
-            dcl->update_interval : GUI_REFRESH_INTERVAL_DEFAULT;
-        if (interval > dcl_interval) {
-            interval = dcl_interval;
+        dcl_interval_ns = dcl_refresh_interval_ns(dcl);
+        if (interval_ns > dcl_interval_ns) {
+            interval_ns = dcl_interval_ns;
         }
     }
-    if (ds->update_interval != interval) {
-        ds->update_interval = interval;
-        trace_console_refresh(interval);
+    uint64_t interval_ms = MAX(1ULL, (interval_ns + SCALE_MS / 2) / SCALE_MS);
+    if (ds->update_interval != interval_ms) {
+        ds->update_interval = interval_ms;
+        trace_console_refresh(interval_ms);
     }
-    ds->last_update = (ds->last_update_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME)) / 1000000ULL;
-    timer_mod_ns(ds->gui_timer, ds->last_update_ns + MIN(interval_ns, interval * 1000000ULL));
+    bool interval_changed = (ds->update_interval_ns != interval_ns);
+    ds->update_interval_ns = interval_ns;
+
+    uint64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    ds->last_update = now_ns / SCALE_MS;
+    if (interval_changed || ds->next_update_ns == 0) {
+        ds->next_update_ns = now_ns + interval_ns;
+    } else {
+        ds->next_update_ns += interval_ns;
+        if (ds->next_update_ns <= now_ns ||
+            ds->next_update_ns - now_ns > interval_ns * 2) {
+            ds->next_update_ns = now_ns + interval_ns;
+        }
+    }
+    timer_mod_ns(ds->gui_timer, ds->next_update_ns);
 }
 
 static void gui_setup_refresh(DisplayState *ds)
@@ -139,12 +161,14 @@ static void gui_setup_refresh(DisplayState *ds)
     }
 
     if (need_timer && ds->gui_timer == NULL) {
+        ds->next_update_ns = 0;
         ds->gui_timer = timer_new_ns(QEMU_CLOCK_REALTIME, gui_update, ds);
         timer_mod_ns(ds->gui_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
     }
     if (!need_timer && ds->gui_timer != NULL) {
         timer_free(ds->gui_timer);
         ds->gui_timer = NULL;
+        ds->next_update_ns = 0;
     }
 }
 
@@ -664,17 +688,31 @@ void qemu_console_listener_set_refresh(DisplayChangeListener *dcl,
     DisplayState *ds = dcl->ds;
 
     dcl->update_interval = interval;
-    if (!ds->refreshing && ds->update_interval > interval) {
-        timer_mod(ds->gui_timer, ds->last_update + interval);
+    dcl->update_interval_ns = interval ? interval * SCALE_MS : 0;
+    if (ds && !ds->refreshing && ds->gui_timer &&
+        ds->update_interval > interval) {
+        uint64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        ds->next_update_ns = now_ns + dcl_refresh_interval_ns(dcl);
+        timer_mod_ns(ds->gui_timer, ds->next_update_ns);
     }
 }
 
-void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl, uint64_t ns)
+void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl,
+                                          uint64_t interval_ns)
 {
     DisplayState *ds = dcl->ds;
-    dcl->update_interval = (dcl->update_interval_ns = ns) ? (ns + 999999ULL) / 1000000ULL : 0;
-    if (ns && !ds->refreshing && ds->gui_timer && (!ds->update_interval || ns < ds->update_interval * 1000000ULL))
-        timer_mod_ns(ds->gui_timer, (ds->last_update_ns ?: qemu_clock_get_ns(QEMU_CLOCK_REALTIME)) + (int64_t)ns);
+    uint64_t eff_ns;
+
+    dcl->update_interval_ns = interval_ns;
+    dcl->update_interval = interval_ns ? MAX(1ULL, (interval_ns + SCALE_MS / 2) / SCALE_MS) : 0;
+    eff_ns = dcl_refresh_interval_ns(dcl);
+    if (ds && !ds->refreshing && ds->gui_timer &&
+        (!ds->update_interval_ns || eff_ns < ds->update_interval_ns)) {
+        uint64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        ds->update_interval_ns = eff_ns;
+        ds->next_update_ns = now_ns + eff_ns;
+        timer_mod_ns(ds->gui_timer, ds->next_update_ns);
+    }
 }
 
 /*
@@ -740,6 +778,17 @@ int qemu_console_set_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay)
     con->ui_info = *info;
     timer_mod(con->ui_timer,
               qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + (delay ? 1000 : 0));
+    return 0;
+}
+
+int qemu_console_reannounce_ui_info(QemuConsole *con, const QemuUIInfo *info)
+{
+    if (!qemu_console_ui_info_supported(con) || !info) {
+        return -1;
+    }
+
+    con->ui_info = *info;
+    timer_mod(con->ui_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
     return 0;
 }
 
@@ -1498,6 +1547,12 @@ void qemu_display_early_init(DisplayOptions *opts)
 {
     assert(opts->type < DISPLAY_TYPE__MAX);
     if (opts->type == DISPLAY_TYPE_NONE) {
+#if defined(__APPLE__) && defined(CONFIG_PIXMAN) && defined(CONFIG_OPENGL)
+        if (g_strcmp0(getenv("VIM_DISPLAY_GL"), "1") == 0) {
+            extern int display_opengl;
+            display_opengl = 1;
+        }
+#endif
         return;
     }
     if (dpys[opts->type] == NULL) {

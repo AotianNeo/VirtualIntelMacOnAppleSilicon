@@ -170,6 +170,7 @@ struct APICCommonState {
     uint32_t isr[8];  /* in service register */
     uint32_t tmr[8];  /* trigger mode register */
     uint32_t irr[8]; /* interrupt request register */
+    uint32_t auto_eoi[8]; /* Hyper-V SynIC SINT AutoEOI vectors */
     uint32_t lvt[APIC_LVT_NB];
     uint32_t esr; /* error register */
     uint32_t icr[2];

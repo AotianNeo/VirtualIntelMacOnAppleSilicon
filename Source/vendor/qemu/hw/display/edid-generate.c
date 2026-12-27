@@ -220,17 +220,17 @@ static void edid_desc_text(uint8_t *desc, uint8_t type,
     desc[5 + len] = '\n';
 }
 
-static void edid_desc_ranges(uint8_t *desc)
+static void edid_desc_ranges(uint8_t *desc, uint32_t max_vrate)
 {
     edid_desc_type(desc, 0xfd);
 
-    /* vertical (50 -> 125 Hz) */
-    desc[5] =  50;
-    desc[6] = 125;
+    /* vertical (24 -> max(125, min(240, max_vrate)) Hz) */
+    desc[5] = 24;
+    desc[6] = (uint8_t)MAX(125u, MIN(240u, max_vrate));
 
-    /* horizontal (30 -> 160 kHz) */
-    desc[7] =  30;
-    desc[8] = 160;
+    /* horizontal (26 -> 255 kHz; uint8 EDID max, covers up to ~1080p@228Hz) */
+    desc[7] =  26;
+    desc[8] = 255;
 
     /* max dot clock (2550 MHz) */
     desc[9] = 2550 / 10;
@@ -513,7 +513,7 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
      * so dta descriptor offsets don't move any more.
      */
 
-    edid_desc_ranges(desc);
+    edid_desc_ranges(desc, (refresh_rate + 999) / 1000);
     desc = edid_desc_next(edid, dta, desc);
 
     if (desc && info->name) {

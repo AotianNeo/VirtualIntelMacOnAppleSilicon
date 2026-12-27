@@ -850,7 +850,8 @@ if get_option('hvdbt_engine') != ''
                 '-L' + hvdbt_swift_libs, '-L/usr/lib/swift',
                 '-lswiftCompatibility56', '-lswiftCompatibilityConcurrency',
                 '-Wl,-rpath,/usr/lib/swift',
-                '-framework', 'Foundation', '-framework', 'Hypervisor'])
+                '-framework', 'Foundation', '-framework', 'Hypervisor',
+                '-framework', 'AudioToolbox'])
   hvdbt_link_depends = files(hvdbt_library)
 endif
 midl = not_found
@@ -2565,6 +2566,15 @@ if virgl.found()
   config_host_data.set('VIRGL_VERSION_MAJOR', virgl.version().split('.')[0])
   config_host_data.set('VIRGL_VERSION_MINOR', virgl.version().split('.')[1])
   config_host_data.set('VIRGL_VERSION_MICRO', virgl.version().split('.')[2])
+  config_host_data.set('HAVE_VIRGL_RENDERER_NEPTUNE',
+                       cc.has_header_symbol('virglrenderer.h',
+                                            'VIRGL_RENDERER_NEPTUNE',
+                                            dependencies: virgl))
+  config_host_data.set('HAVE_VIRGL_RENDERER_NATIVE_SCANOUT',
+                       cc.has_function('virgl_renderer_create_handle_for_scanout',
+                                       args: '-DVIRGL_RENDERER_UNSTABLE_APIS',
+                                       prefix: '#include <virglrenderer.h>',
+                                       dependencies: virgl))
 endif
 config_host_data.set('CONFIG_VIRTFS', have_virtfs)
 config_host_data.set('CONFIG_VTE', vte.found())

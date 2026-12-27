@@ -193,6 +193,7 @@ void apic_init_reset(APICCommonState *s)
     memset(s->isr, 0, sizeof(s->isr));
     memset(s->tmr, 0, sizeof(s->tmr));
     memset(s->irr, 0, sizeof(s->irr));
+    memset(s->auto_eoi, 0, sizeof(s->auto_eoi));
     for (i = 0; i < APIC_LVT_NB; i++) {
         s->lvt[i] = APIC_LVT_MASKED;
     }
@@ -327,6 +328,7 @@ static int apic_pre_load(void *opaque)
      * absent.
      */
     s->wait_for_sipi = 0;
+    memset(s->auto_eoi, 0, sizeof(s->auto_eoi));
     return 0;
 }
 
@@ -371,6 +373,29 @@ static const VMStateDescription vmstate_apic_common_sipi = {
     }
 };
 
+static bool apic_common_auto_eoi_needed(void *opaque)
+{
+    APICCommonState *s = opaque;
+
+    for (int i = 0; i < 8; i++) {
+        if (s->auto_eoi[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription vmstate_apic_common_auto_eoi = {
+    .name = "apic_auto_eoi",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = apic_common_auto_eoi_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(auto_eoi, APICCommonState, 8),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_apic_common = {
     .name = "apic",
     .version_id = 3,
@@ -404,6 +429,7 @@ static const VMStateDescription vmstate_apic_common = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_apic_common_sipi,
+        &vmstate_apic_common_auto_eoi,
         NULL
     }
 };

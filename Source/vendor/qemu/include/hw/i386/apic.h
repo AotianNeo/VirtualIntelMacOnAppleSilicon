@@ -8,6 +8,11 @@ void apic_set_max_apic_id(uint32_t max_apic_id);
 int apic_accept_pic_intr(APICCommonState *s);
 void apic_deliver_pic_intr(APICCommonState *s, int level);
 void apic_deliver_nmi(APICCommonState *s);
+#define APIC_TRIGGER_EDGE     0
+#define APIC_TRIGGER_LEVEL    1
+#define APIC_TRIGGER_AUTO_EOI 2
+void apic_deliver_edge_irq(APICCommonState *s, int vector_num);
+void apic_deliver_sint_irq(APICCommonState *s, int vector_num, bool auto_eoi);
 int apic_get_interrupt(APICCommonState *s);
 int cpu_set_apic_base(APICCommonState *s, uint64_t val);
 uint64_t cpu_get_apic_base(APICCommonState *s);

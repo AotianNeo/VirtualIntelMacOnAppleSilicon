@@ -995,3 +995,277 @@
 ##
 { 'enum': 'VMAppleVirtioBlkVariant',
   'data': [ 'unspecified', 'root', 'aux' ] }
+
+##
+# @VirtioFSShare:
+#     Host directory entry exported under the virtual root of an
+#     in-process `virtio-fs-pci` device.
+#
+# @name: top-level share name visible under the virtual root
+#
+# @path: host directory path to export
+#
+# @readonly: whether write operations are rejected with EROFS
+#     (default: false)
+#
+# Since: 11.1
+##
+{ 'struct': 'VirtioFSShare',
+  'data': { 'name': 'str',
+            'path': 'str',
+            '*readonly': 'bool' },
+  'if': 'CONFIG_POSIX' }
+
+##
+# @VirtioFSShareInfo:
+#     Active share information reported by `query-virtiofs-shares`.
+#
+# @name: top-level share name visible under the virtual root
+#
+# @path: canonical host directory path
+#
+# @readonly: whether the share is exported read-only
+#
+# @case-sensitive: whether the host filesystem is case-sensitive
+#
+# @slot-id: monotonic internal slot identifier
+#
+# @root-nodeid: FUSE nodeid of the share root directory
+#
+# Since: 11.1
+##
+{ 'struct': 'VirtioFSShareInfo',
+  'data': { 'name': 'str',
+            'path': 'str',
+            'readonly': 'bool',
+            'case-sensitive': 'bool',
+            'slot-id': 'uint32',
+            'root-nodeid': 'uint64' },
+  'if': 'CONFIG_POSIX' }
+
+##
+# @VirtioFSUpdateSharesResult:
+#     Result of `virtiofs-update-shares`.
+#
+# @generation: monotonic share-table generation after the update
+#
+# @count: number of active shares after the update
+#
+# @revoked-pending: number of revoked share slots draining handles
+#
+# Since: 11.1
+##
+{ 'struct': 'VirtioFSUpdateSharesResult',
+  'data': { 'generation': 'uint64',
+            'count': 'uint32',
+            'revoked-pending': 'uint32' },
+  'if': 'CONFIG_POSIX' }
+
+##
+# @VirtioFSOpcodeStats:
+#     Per-FUSE-opcode performance telemetry entry.
+#
+# @opcode: FUSE opcode number
+#
+# @name: symbolic opcode name
+#
+# @count: total requests processed
+#
+# @errors: requests returning a non-zero FUSE error
+#
+# @bytes: total payload bytes read or written
+#
+# @total-ns: cumulative request execution time in nanoseconds
+#
+# @max-ns: maximum single-request execution time in nanoseconds
+#
+# Since: 11.1
+##
+{ 'struct': 'VirtioFSOpcodeStats',
+  'data': { 'opcode': 'uint32',
+            'name': 'str',
+            'count': 'uint64',
+            'errors': 'uint64',
+            'bytes': 'uint64',
+            'total-ns': 'uint64',
+            'max-ns': 'uint64' },
+  'if': 'CONFIG_POSIX' }
+
+##
+# @VirtioFSStats:
+#     Runtime telemetry snapshot for a `virtio-fs-pci` device.
+#
+# @generation: current share-table generation
+#
+# @fuse-initialized: whether FUSE_INIT completed for this session
+#
+# @inflight-reqs: requests currently executing in backend workers
+#
+# @max-inflight-reqs: high-water mark of concurrent requests
+#
+# @active-inodes: live inodes in the inode table
+#
+# @active-handles: live open file handles
+#
+# @active-dir-handles: live open directory handles
+#
+# @tier1-fd-count: currently open Tier-1 anchor file descriptors
+#
+# @tier1-fd-limit: Tier-1 anchor FD LRU cap
+#
+# @tier1-fd-hits: Tier-1 anchor FD cache hits
+#
+# @tier1-fd-misses: Tier-1 anchor FD cache misses (reopens)
+#
+# @tier1-fd-evictions: Tier-1 anchor FD LRU evictions
+#
+# @tier2-fd-count: currently open Tier-2 handle file descriptors
+#
+# @tier2-fd-limit: Tier-2 handle FD LRU cap
+#
+# @tier2-fd-hits: Tier-2 handle FD cache hits
+#
+# @tier2-fd-misses: Tier-2 handle FD cache misses (lazy reopens)
+#
+# @tier2-fd-evictions: Tier-2 handle FD LRU evictions
+#
+# @latency-buckets: 6-bucket request latency histogram (<50us,
+#     <200us, <1ms, <5ms, <20ms, >=20ms)
+#
+# @opcodes: non-zero per-opcode telemetry records
+#
+# @stage-sample-count: completed requests timed across pipeline stages
+#
+# @inline-fastpath-reqs: requests completed inline on VQ notify thread
+#
+# @direct-complete-reqs: async requests completed via bql_trylock
+#
+# @dispatch-queue-avg-us: mean dispatch queue+wakeup latency (us)
+#
+# @dispatch-queue-p99-us: p99 dispatch queue+wakeup latency (us)
+#
+# @dispatch-queue-max-us: max dispatch queue+wakeup latency (us)
+#
+# @posix-exec-avg-us: mean POSIX backend execution latency (us)
+#
+# @posix-exec-p99-us: p99 POSIX backend execution latency (us)
+#
+# @posix-exec-max-us: max POSIX backend execution latency (us)
+#
+# @bh-complete-avg-us: mean worker-done to virtio_notify latency (us)
+#
+# @bh-complete-p99-us: p99 worker-done to virtio_notify latency (us)
+#
+# @bh-complete-max-us: max worker-done to virtio_notify latency (us)
+#
+# @bh-wait-avg-us: mean BH wakeup + BQL wait latency (us)
+#
+# @bh-wait-p99-us: p99 BH wakeup + BQL wait latency (us)
+#
+# @bh-wait-max-us: max BH wakeup + BQL wait latency (us)
+#
+# @bh-push-avg-us: mean virtqueue_push + virtio_notify latency (us)
+#
+# @bh-push-p99-us: p99 virtqueue_push + virtio_notify latency (us)
+#
+# @bh-push-max-us: max virtqueue_push + virtio_notify latency (us)
+#
+# Since: 11.1
+##
+{ 'struct': 'VirtioFSStats',
+  'data': { 'generation': 'uint64',
+            'fuse-initialized': 'bool',
+            'inflight-reqs': 'uint64',
+            'max-inflight-reqs': 'uint64',
+            'active-inodes': 'uint64',
+            'active-handles': 'uint64',
+            'active-dir-handles': 'uint64',
+            'tier1-fd-count': 'uint64',
+            'tier1-fd-limit': 'uint64',
+            'tier1-fd-hits': 'uint64',
+            'tier1-fd-misses': 'uint64',
+            'tier1-fd-evictions': 'uint64',
+            'tier2-fd-count': 'uint64',
+            'tier2-fd-limit': 'uint64',
+            'tier2-fd-hits': 'uint64',
+            'tier2-fd-misses': 'uint64',
+            'tier2-fd-evictions': 'uint64',
+            'latency-buckets': ['uint64'],
+            'opcodes': ['VirtioFSOpcodeStats'],
+            'stage-sample-count': 'uint64',
+            'inline-fastpath-reqs': 'uint64',
+            'direct-complete-reqs': 'uint64',
+            'dispatch-queue-avg-us': 'number',
+            'dispatch-queue-p99-us': 'number',
+            'dispatch-queue-max-us': 'number',
+            'posix-exec-avg-us': 'number',
+            'posix-exec-p99-us': 'number',
+            'posix-exec-max-us': 'number',
+            'bh-complete-avg-us': 'number',
+            'bh-complete-p99-us': 'number',
+            'bh-complete-max-us': 'number',
+            'bh-wait-avg-us': 'number',
+            'bh-wait-p99-us': 'number',
+            'bh-wait-max-us': 'number',
+            'bh-push-avg-us': 'number',
+            'bh-push-p99-us': 'number',
+            'bh-push-max-us': 'number' },
+  'if': 'CONFIG_POSIX' }
+
+##
+# @virtiofs-update-shares:
+#     Atomically replace the exported share list of an in-process
+#     `virtio-fs-pci` device without rebooting the guest.
+#
+# @id: optional device id, QOM path, or filesystem tag (defaults to
+#     the sole realized `virtio-fs-device` when omitted)
+#
+# @shares: complete replacement list of exported host directories
+#     (may be empty to revoke all shares and unmount guest `Z:`)
+#
+# Returns: updated generation, share count, and pending revoked
+#     slot count.
+#
+# Since: 11.1
+##
+{ 'command': 'virtiofs-update-shares',
+  'data': { '*id': 'str',
+            'shares': ['VirtioFSShare'] },
+  'returns': 'VirtioFSUpdateSharesResult',
+  'if': 'CONFIG_POSIX' }
+
+##
+# @query-virtiofs-shares:
+#     List active shares exported by an in-process `virtio-fs-pci`
+#     device.
+#
+# @id: optional device id, QOM path, or filesystem tag
+#
+# Returns: list of active `VirtioFSShareInfo` entries.
+#
+# Since: 11.1
+##
+{ 'command': 'query-virtiofs-shares',
+  'data': { '*id': 'str' },
+  'returns': ['VirtioFSShareInfo'],
+  'if': 'CONFIG_POSIX' }
+
+##
+# @query-virtiofs-stats:
+#     Return performance counters and FD-cache telemetry for an
+#     in-process `virtio-fs-pci` device.
+#
+# @id: optional device id, QOM path, or filesystem tag
+#
+# @reset: if true, reset cumulative counters after reading
+#     (default: false)
+#
+# Returns: `VirtioFSStats` snapshot.
+#
+# Since: 11.1
+##
+{ 'command': 'query-virtiofs-stats',
+  'data': { '*id': 'str',
+            '*reset': 'bool' },
+  'returns': 'VirtioFSStats',
+  'if': 'CONFIG_POSIX' }

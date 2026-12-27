@@ -635,6 +635,9 @@ void helper_rdmsr(CPUX86State *env)
         }
         val = env->spec_ctrl;
         break;
+    case MSR_IA32_PRED_CMD:
+        /* IA32_PRED_CMD (0x49) is write-only. */
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
     case MSR_IA32_ARCH_CAPABILITIES:
         if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES)) {
             raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());

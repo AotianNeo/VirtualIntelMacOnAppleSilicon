@@ -175,6 +175,25 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
         return false;
     }
 
+    /*
+     * Before delivering a waking interrupt in TCG after an HVDBT boundary exit:
+     * 1. Retire an in-engine SVC_HLT boundary to the instruction following HLT
+     *    so IRETQ does not re-execute HLT.
+     * 2. Flush any deferred TCG soft-TLB / jump-cache invalidation so IDT/GDT/
+     *    TSS reads and hardware interrupt-frame stack pushes never hit a stale
+     *    translation left over from before HVDBT remapped pages.
+     */
+    if (interrupt_request != CPU_INTERRUPT_POLL &&
+        interrupt_request != CPU_INTERRUPT_SIPI) {
+        if (cpu->hv_hlt_next_rip && env->eip == cpu->hv_hlt_rip) {
+            bool lma = (env->efer & MSR_EFER_LMA) != 0;
+            env->eip = lma ? cpu->hv_hlt_next_rip : (uint32_t)cpu->hv_hlt_next_rip;
+        }
+        cpu->hv_hlt_rip = 0;
+        cpu->hv_hlt_next_rip = 0;
+        tcg_handoff_prepare_tcg(cs);
+    }
+
     /* Don't process multiple interrupt requests in a single call.
      * This is required to make icount-driven execution deterministic.
      */

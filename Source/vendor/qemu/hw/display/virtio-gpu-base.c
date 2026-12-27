@@ -101,11 +101,27 @@ static void virtio_gpu_notify_event(VirtIOGPUBase *g, uint32_t event_type)
 static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
 {
     VirtIOGPUBase *g = opaque;
+    int new_bitmask;
 
     if (idx >= g->conf.max_outputs) {
         return;
     }
 
+    if (info->width && info->height) {
+        new_bitmask = g->enabled_output_bitmask | (1 << idx);
+    } else {
+        new_bitmask = g->enabled_output_bitmask & ~(1 << idx);
+    }
+
+    /*
+     * A request that matches the command-line xres/yres is still a real
+     * frontend announcement. The values seeded at realize time configure the
+     * device, but they did not raise a config interrupt. Windows' WDDM driver
+     * boots at its own 1024x768 fallback until it receives this event, and
+     * the explicit reannouncement path is allowed to deliver it again after
+     * the guest is ready. Assignments below are idempotent, so always notify
+     * when the console layer actually invokes this callback.
+     */
     g->req_state[idx].x = info->xoff;
     g->req_state[idx].y = info->yoff;
     g->req_state[idx].refresh_rate = info->refresh_rate;
@@ -113,12 +129,7 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
     g->req_state[idx].height = info->height;
     g->req_state[idx].width_mm = info->width_mm;
     g->req_state[idx].height_mm = info->height_mm;
-
-    if (info->width && info->height) {
-        g->enabled_output_bitmask |= (1 << idx);
-    } else {
-        g->enabled_output_bitmask &= ~(1 << idx);
-    }
+    g->enabled_output_bitmask = new_bitmask;
 
     /* send event to guest */
     virtio_gpu_notify_event(g, VIRTIO_GPU_EVENT_DISPLAY);
@@ -199,6 +210,7 @@ virtio_gpu_base_device_realize(DeviceState *qdev,
 
     g->req_state[0].width = g->conf.xres;
     g->req_state[0].height = g->conf.yres;
+    g->req_state[0].refresh_rate = g->conf.refresh_rate;
 
     for (output_idx = 0, node = g->conf.outputs;
          node; output_idx++, node = node->next) {

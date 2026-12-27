@@ -494,13 +494,22 @@ void apic_poll_irq(APICCommonState *s)
 
 static void apic_set_irq(APICCommonState *s, int vector_num, int trigger_mode)
 {
+    bool auto_eoi = (trigger_mode == APIC_TRIGGER_AUTO_EOI);
+    bool level = (trigger_mode == APIC_TRIGGER_LEVEL);
+
     kvm_report_irq_delivered(!apic_get_bit(s->irr, vector_num));
 
     apic_set_bit(s->irr, vector_num);
-    if (trigger_mode)
+    if (level) {
         apic_set_bit(s->tmr, vector_num);
-    else
+    } else {
         apic_reset_bit(s->tmr, vector_num);
+    }
+    if (auto_eoi) {
+        apic_set_bit(s->auto_eoi, vector_num);
+    } else {
+        apic_reset_bit(s->auto_eoi, vector_num);
+    }
     if (s->vapic_paddr) {
         apic_sync_vapic(s, SYNC_ISR_IRR_TO_VAPIC);
         /*
@@ -515,11 +524,23 @@ static void apic_set_irq(APICCommonState *s, int vector_num, int trigger_mode)
     apic_update_irq(s);
 }
 
+void apic_deliver_edge_irq(APICCommonState *s, int vector_num)
+{
+    apic_deliver_sint_irq(s, vector_num, false);
+}
+
+void apic_deliver_sint_irq(APICCommonState *s, int vector_num, bool auto_eoi)
+{
+    if (!s || vector_num < 16 || vector_num > 255) {
+        return;
+    }
+    apic_set_irq(s, vector_num,
+                 auto_eoi ? APIC_TRIGGER_AUTO_EOI : APIC_TRIGGER_EDGE);
+}
+
 void apic_hvdbt_inject_edge_irq(APICCommonState *s, int vector_num)
 {
-    if (s && vector_num >= 16 && vector_num < 256) {
-        apic_set_irq(s, vector_num, 0);
-    }
+    apic_deliver_edge_irq(s, vector_num);
 }
 
 static void apic_eoi(APICCommonState *s)
@@ -760,7 +781,11 @@ int apic_get_interrupt(APICCommonState *s)
         return s->spurious_vec & 0xff;
     }
     apic_reset_bit(s->irr, intno);
-    apic_set_bit(s->isr, intno);
+    if (apic_get_bit(s->auto_eoi, intno)) {
+        apic_reset_bit(s->auto_eoi, intno);
+    } else {
+        apic_set_bit(s->isr, intno);
+    }
     apic_sync_vapic(s, SYNC_TO_VAPIC);
 
     apic_hvdbt_publish_irr(s);

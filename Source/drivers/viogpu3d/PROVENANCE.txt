@@ -1,0 +1,34 @@
+viogpu3d test-signed driver packages staged from:
+  /Users/admin/.gemini/antigravity/scratch/viogpu3d-neptune-macos-pack/drivers/{win2022-pkg,win7-pkg}
+
+Signing Certificate (identical in win2022-pkg and win7-pkg):
+  Subject/Issuer: CN=VirtualAeroGlass VioGpu3D Test Signing
+  Serial:         2880CE9843D75EFF43243F36F2B106494D0BAEC4
+  NotBefore:      Dec 10 09:53:41 2026 GMT
+  NotAfter:       Dec  9 09:53:41 2031 GMT
+  SHA-1:          285A0B0730224474086CCF84290F1E52AD39AE28
+  SHA-256:        C962E1927461EFB680D8E01E231BB7317782F411A17A8ED915959A03B9DC4772
+
+win2022-pkg (Windows 10/11/Server 2022 WDDM 2.x, test-signed for HVDBT Split-R/X DSE compat):
+  viogpu3d.sys        425dc58eab7526d8660424246bba8ff37e57b4e1620bcf443a6fdc1318802643
+  neptune_umd.dll     29a61a0911fb9fc53fc9c163772bf08d1ebd99303f8dfc5a8eb319d3b69b8da9
+  neptune_umd_x86.dll cf0c7e4641e0c6e95d310057d81ca2a31219404cf77e87968e83bc424628b9ab
+  vgpusrv.exe         b8bb0e53278b7a08bb17f4650018176b5cec3c595e85d7b242d3f2271cc34a98
+  viogpuap.exe        73684ecc4e527daf8c09002477253c27b9a822b4f8056d309197abdf3da8db31
+  viogpu3d.cat        c802741579a8aa935598bac9d5f0c2106beaa26cb3da77bdbb22c43b34b4a5b5
+  viogpu3d.inf        fa98a148c197f099fac8a001b74c46e5b72d463656bc2b83790af72c554b220d
+  viogpu_test.cer     c962e1927461efb680d8e01e231bb7317782f411a17a8ed915959a03b9dc4772
+
+win7-pkg (Windows 7 SP1 WDDM 1.1):
+  viogpu3d.sys        3e9d084aa34f25e8a948a6e9a5c1de5440b718a21f0afbaa6035c450655b3f5c
+  neptune_umd.dll     e0b6cf80b7503615330a1f5472721ca5aec20e01252c29f78accc77141f00d80
+  neptune_umd_x86.dll 65ebc9f5f5abcc27dedcac826e7f3b3211ff122da2b30b493c9102f7fb986fb5
+  vgpusrv.exe         18343504bcae1cc0fc2627958a0b17b5f808c1080bd86adf9576b343f6013677
+  viogpuap.exe        7813c555dc4d254739b4d3b8096b5da597c2d979d21bc9afa0ea717c11d5cd7e
+  viogpu3d.cat        c94beb42628c555a221844c61570b1d3a3df9fc036f2642fdbce2eb80485d4da
+  viogpu3d.inf        fb364caff1f8b4c9e2365a55efe8d396a53c81bf70037a58342e5aa9928ce092
+  viogpu_test.cer     c962e1927461efb680d8e01e231bb7317782f411a17a8ed915959a03b9dc4772
+
+Notes:
+- Keep Source/vendor/win7-drivers/*.inf synced with aeroglass/main (includes Win10/11 modern INFs, Win8, Win7, Vista).
+- Pre-built packages above provide WDDM 2.x (win2022-pkg) and WDDM 1.1 (win7-pkg) for immediate dual-GPU testing; Vulkan 1.4 ICD / OpenGL updates follow mesa-triton-win7-ddi.patch + Source/vendor/upstream-sources.json.
