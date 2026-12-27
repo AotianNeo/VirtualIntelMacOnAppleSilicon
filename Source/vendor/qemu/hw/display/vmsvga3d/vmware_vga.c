@@ -5797,9 +5797,54 @@ static void vmsvga_raise_irq_flags(struct vmsvga_state_s *s, uint32_t flags,
 #endif
 }
 
+static uint32_t vmsvga_hvdbt_explicit_hz;
+static uint32_t vmsvga_hvdbt_live_hz;
+static int vmsvga_hvdbt_vsync_irq_active;
+
 static bool vmsvga_host_vsync_irq_enabled(void)
 {
     return g_strcmp0(g_getenv("VMVGA_HOST_VSYNC_IRQ"), "0") != 0;
+}
+
+static uint32_t vmsvga_host_vsync_current_hz(void);
+
+static void vmsvga_hvdbt_sync_vsync_state(bool active)
+{
+    uint32_t hz = active ? vmsvga_host_vsync_current_hz() : 0;
+
+    if (hz < 24 || hz > 240) {
+        hz = 0;
+    }
+    qatomic_set(&vmsvga_hvdbt_live_hz, hz);
+    qatomic_set(&vmsvga_hvdbt_vsync_irq_active, active ? 1 : 0);
+}
+
+uint32_t vmsvga_hvdbt_get_live_hz(void)
+{
+    uint32_t hz;
+
+    if (!qatomic_read(&vmsvga_hvdbt_vsync_irq_active)) {
+        return 0;
+    }
+    hz = qatomic_read(&vmsvga_hvdbt_explicit_hz);
+    if (hz >= 24 && hz <= 240) {
+        return hz;
+    }
+    hz = qemu_host_vsync_get_source_hz();
+    if (hz >= 24 && hz <= 240) {
+        return hz;
+    }
+    hz = qemu_vmport_get_effective_vsync_hz();
+    if (hz >= 24 && hz <= 240) {
+        return hz;
+    }
+    hz = qatomic_read(&vmsvga_hvdbt_live_hz);
+    return (hz >= 24 && hz <= 240) ? hz : 0;
+}
+
+int vmsvga_hvdbt_host_vsync_irq_enabled(void)
+{
+    return qatomic_read(&vmsvga_hvdbt_vsync_irq_active);
 }
 
 static bool vmsvga_host_vsync_explicit_hz(uint32_t *out_hz)
@@ -6078,6 +6123,7 @@ static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
 
     want = vmsvga_host_vsync_irq_enabled() &&
            (s->irq_mask & SVGA_IRQFLAG_HOST_VSYNC) != 0;
+    vmsvga_hvdbt_sync_vsync_state(vmsvga_host_vsync_irq_enabled());
     if (!want) {
         qatomic_set(&s->host_vsync_mode, VMSVGA_VSYNC_MODE_OFF);
         qatomic_set(&s->host_vsync_oneshot_pending, false);
@@ -11122,6 +11168,7 @@ static uint32_t vmsvga_value_read(void *opaque, uint32_t address)
         break;
     case SVGA_REG_HOST_VSYNC_HZ:
         ret = vmsvga_host_vsync_current_hz();
+        qatomic_set(&vmsvga_hvdbt_live_hz, (ret >= 24 && ret <= 240) ? ret : 0);
         VPRINT("SVGA_REG_HOST_VSYNC_HZ register %u with the return of %u\n",
                s->index, ret);
         break;
@@ -13481,6 +13528,12 @@ static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
     s->zc_force_submit_once = false;
     s->zc_occluded_blit_sid = SVGA3D_INVALID_ID;
     vmsvga_primary_state = s;
+    {
+        uint32_t explicit_hz = 0;
+        qatomic_set(&vmsvga_hvdbt_explicit_hz,
+                    vmsvga_host_vsync_explicit_hz(&explicit_hz) ? explicit_hz : 0);
+        vmsvga_hvdbt_sync_vsync_state(vmsvga_host_vsync_irq_enabled());
+    }
     s->hz_sync_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
                                     vmsvga_hz_sync_timer_cb, s);
     s->pending_hz_sync = false;
@@ -13834,6 +13887,8 @@ static void pci_vmsvga_uninit(PCIDevice *dev)
     qemu_host_visibility_register_consumer(NULL, NULL);
     if (vmsvga_primary_state == &s->chip) {
         vmsvga_primary_state = NULL;
+        qatomic_set(&vmsvga_hvdbt_explicit_hz, 0);
+        vmsvga_hvdbt_sync_vsync_state(false);
     }
     if (s->chip.host_vsync_state_bh != NULL) {
         qemu_bh_cancel(s->chip.host_vsync_state_bh);

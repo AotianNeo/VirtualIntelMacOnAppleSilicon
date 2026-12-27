@@ -82,6 +82,10 @@ void qemu_host_vsync_register_refresh_consumer(QemuHostVsyncRefreshCb cb,
 void qemu_host_vsync_notify_refresh_change(uint32_t new_hz, uint32_t old_hz,
                                            bool immediate);
 
+/* Lock-free HVDBT Split-R/X vm3dmp.sys bridge (implemented in vmware_vga.c). */
+uint32_t vmsvga_hvdbt_get_live_hz(void);
+int vmsvga_hvdbt_host_vsync_irq_enabled(void);
+
 /* Host window focus & Metal zero-copy visibility state (AppKit <-> devices). */
 typedef void (*QemuHostFocusCb)(void *opaque, bool focused);
 typedef void (*QemuHostVisibilityCb)(void *opaque, bool visible, bool focused);
