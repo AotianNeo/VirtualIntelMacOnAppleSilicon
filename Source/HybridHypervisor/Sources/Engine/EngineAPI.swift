@@ -257,6 +257,26 @@ public func engine_set_spec_msrs(_ h: OpaquePointer, _ archCapabilities: UInt64,
     c.pointee.msr_spec_ctrl = specCtrl
 }
 
+@_cdecl("engine_set_dse_compat_mode")
+public func engine_set_dse_compat_mode(_ h: OpaquePointer, _ mode: UInt32) {
+    dse_compat_set_mode_for_ctx(mode, handle(h).engine.ctx)
+}
+
+@_cdecl("engine_get_dse_compat_mode")
+public func engine_get_dse_compat_mode(_ h: OpaquePointer) -> UInt32 {
+    return dse_compat_get_mode()
+}
+
+@_cdecl("engine_dse_compat_add_cert_sha256")
+public func engine_dse_compat_add_cert_sha256(_ h: OpaquePointer, _ sha256: UnsafePointer<UInt8>) -> Bool {
+    return dse_compat_add_cert_sha256(sha256)
+}
+
+@_cdecl("engine_dse_compat_add_image_sha256")
+public func engine_dse_compat_add_image_sha256(_ h: OpaquePointer, _ sha256: UnsafePointer<UInt8>) -> Bool {
+    return dse_compat_add_image_sha256(sha256)
+}
+
 @_cdecl("engine_get_spec_ctrl")
 public func engine_get_spec_ctrl(_ h: OpaquePointer) -> UInt64 {
     return handle(h).engine.ctx.pointee.msr_spec_ctrl

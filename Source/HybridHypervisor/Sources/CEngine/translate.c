@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include "tr_internal.h"
+#include "dse_compat.h"
 
 extern void sse_mmx_cache_reset(void);
 
@@ -2442,6 +2443,8 @@ static inline void smc_max_note_block(const HostBlock *hb, int f) {
 }
 
 static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
+    if (__builtin_expect(dse_compat_match_hook(rip, NULL), 0))
+        return reuse_rejected(TR_REUSE_DISABLED);
     if (cfg.profile_invalidations)
         stats.reuse_attempts++;
     u32 it = cfg.no_reuse ? 0 : dead_slots[dead_slot(key, rip)];
@@ -6236,6 +6239,8 @@ bool tr_translate_try_prepare_unlocked(int view, uint64_t cr3, int cpl, bool com
     tr_refresh_isa_features();
 
     int key = block_key(view, cr3, cpl, rip);
+    if (__builtin_expect(dse_compat_needs_slow_path(cpl, rip), 0))
+        return false;
     // Advisory lock-free hit check (78% of Win2022 HC_TRANSLATE): skip prepare and let locked fast path return in ~150 ns.
     if (map_find_hint(key, rip))
         return false;
@@ -6286,9 +6291,252 @@ bool tr_translate_try_prepare_unlocked(int view, uint64_t cr3, int cpl, bool com
     return true;
 }
 
+// ---- DSE compatibility engine glue (zero guest RAM writes) ----
+static void kill_block(u32 idx);
+static uint64_t tr_dse_inval_gen;
+static uint64_t tr_dse_inval_seen;
+
+static void tr_dse_on_mode_change(void *opaque, uint64_t gva) {
+    (void)opaque;
+    (void)gva;
+    __atomic_fetch_add(&tr_dse_inval_gen, 1ULL, __ATOMIC_RELEASE);
+}
+
+static bool tr_dse_data_walk(u64 va, u64 *gpa) {
+    if (!(walk_paging_flags & TR_WALK_LEGACY32)) {
+        u64 table = walk_cr3 & X_ADDR;
+        for (int level = 3; level >= 0; level--) {
+            if (!is_ram(table))
+                return false;
+            u64 e = *(const u64 *)(ram_at(table) + ((va >> (12 + 9 * level)) & 0x1ff) * 8);
+            if (!(e & X_P))
+                return false;
+            if (level && level < 3 && (e & X_PS)) {
+                u64 size = 1ULL << (12 + 9 * level);
+                *gpa = (e & X_ADDR & ~(size - 1)) | (va & (size - 1));
+                return is_ram(*gpa);
+            }
+            if (!level) {
+                *gpa = (e & X_ADDR) | (va & 0xfff);
+                return is_ram(*gpa);
+            }
+            table = e & X_ADDR;
+        }
+        return false;
+    }
+    return fetch_walk(va, gpa);
+}
+
+static bool tr_dse_read_va(void *opaque, uint64_t va, void *out, size_t len) {
+    (void)opaque;
+    uint8_t *dst = (uint8_t *)out;
+    size_t done = 0;
+    while (done < len) {
+        u64 cur = va + done;
+        u64 gpa = 0;
+        if (!tr_dse_data_walk(cur, &gpa))
+            return false;
+        size_t page_rem = 4096U - (size_t)(cur & 0xFFFULL);
+        size_t chunk = len - done < page_rem ? len - done : page_rem;
+        if (!is_ram(gpa + chunk - 1))
+            return false;
+        const uint8_t *src = (const uint8_t *)ram_at(gpa);
+        memcpy(dst + done, src, chunk);
+        done += chunk;
+    }
+    return true;
+}
+
+static void tr_dse_invalidate_gva_locked(uint64_t gva) {
+    if (!hblocks)
+        return;
+    bool killed = false;
+    if (p0_ring_enabled) {
+        for (u32 s = 0; s < P0_SLOTS; s++) {
+            u32 base = s * P0_BLOCKS_PER_SLOT;
+            for (u32 i = 0; i < p0_block_count[s]; i++) {
+                HostBlock *hb = &hblocks[base + i];
+                if (!hb->dead && hb->rip == gva) {
+                    kill_block(base + i);
+                    dead_slots[dead_slot(hb->view, hb->rip)] = 0;
+                    killed = true;
+                }
+            }
+        }
+    } else {
+        for (u32 i = 0; i < hblock_count[0]; i++) {
+            HostBlock *hb = &hblocks[i];
+            if (!hb->dead && hb->rip == gva) {
+                kill_block(i);
+                dead_slots[dead_slot(hb->view, hb->rip)] = 0;
+                killed = true;
+            }
+        }
+    }
+    for (u32 i = 0; i < hblock_count[1]; i++) {
+        u32 idx = BLOCK_BASE(1) + i;
+        HostBlock *hb = &hblocks[idx];
+        if (!hb->dead && hb->rip == gva) {
+            kill_block(idx);
+            dead_slots[dead_slot(hb->view, hb->rip)] = 0;
+            killed = true;
+        }
+    }
+    if (killed)
+        code_published();
+}
+
+static void tr_dse_sync_pending_inval_locked(void) {
+    uint64_t g = __atomic_load_n(&tr_dse_inval_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(g == tr_dse_inval_seen, 1))
+        return;
+    tr_dse_inval_seen = g;
+    if (!hblocks)
+        return;
+    bool killed = false;
+    if (p0_ring_enabled) {
+        for (u32 s = 0; s < P0_SLOTS; s++) {
+            u32 base = s * P0_BLOCKS_PER_SLOT;
+            for (u32 i = 0; i < p0_block_count[s]; i++) {
+                HostBlock *hb = &hblocks[base + i];
+                if (!hb->dead && hb->cpl == 0) {
+                    kill_block(base + i);
+                    dead_slots[dead_slot(hb->view, hb->rip)] = 0;
+                    killed = true;
+                }
+            }
+        }
+    } else {
+        for (u32 i = 0; i < hblock_count[0]; i++) {
+            HostBlock *hb = &hblocks[i];
+            if (!hb->dead && hb->cpl == 0) {
+                kill_block(i);
+                dead_slots[dead_slot(hb->view, hb->rip)] = 0;
+                killed = true;
+            }
+        }
+    }
+    for (u32 i = 0; i < hblock_count[1]; i++) {
+        u32 idx = BLOCK_BASE(1) + i;
+        HostBlock *hb = &hblocks[idx];
+        if (!hb->dead && hb->cpl == 0) {
+            kill_block(idx);
+            dead_slots[dead_slot(hb->view, hb->rip)] = 0;
+            killed = true;
+        }
+    }
+    dse_compat_flush_stubs();
+    if (killed)
+        code_published();
+}
+
+static EngineCtx *tr_dse_find_caller_ctx(int view, uint64_t cr3, uint64_t rip) {
+    if (!ctx_ptr || !cfg.priv)
+        return ctx_ptr;
+    u32 vc = ctx_ptr->vcpu_count ? ctx_ptr->vcpu_count : 1;
+    if (vc > MAX_VCPUS) vc = MAX_VCPUS;
+    for (u32 i = 0; i < vc; i++) {
+        EngineCtx *c = (EngineCtx *)(cfg.priv + OFF_CTX + (u64)i * CTX_SLOT);
+        if (c->req_a[1] == rip && (int)c->view == view && c->req_a[5] == cr3)
+            return c;
+    }
+    return ctx_ptr;
+}
+
+static TrResult tr_dse_emit_ret0_block(int key, int view, int cpl, u64 rip,
+                                       u64 frame0, u32 alloc_slot, bool uncached) {
+    TrResult res;
+    memset(&res, 0, sizeof res);
+    res.frames[0] = frame0;
+    res.frames[1] = ~0ULL;
+    res.key = uncached ? (int)DSE_UNCACHED_KEY : key;
+
+    u32 *start = tr_cc;
+    // Defensive capacity check alongside tr_needs_flush() before mutating code cache, pc_map, or hblocks.
+    if (cur_part == 0 && p0_ring_enabled) {
+        u32 *slot_end = cc_base + engine_p0_slot_word_base(alloc_slot) + P0_SLOT_WORDS;
+        if (start + 64 > slot_end ||
+            p0_block_count[alloc_slot] >= P0_BLOCKS_PER_SLOT ||
+            p0_pcmap_used[alloc_slot] >= (alloc_slot + 1U) * P0_PCMAP_PER_SLOT) {
+            res.needs_flush = true;
+            return res;
+        }
+    } else {
+        u32 first_map = cur_part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
+        u64 lim = cur_part == 1 && cc_limit >= CC_SIZE ? CC_SIZE - (4ULL << 20) : cc_limit;
+        u32 *part_end = cc_base + cur_part * CC_PART2_WORD + (u32)(lim / 4ULL);
+        if (start + 64 > part_end ||
+            hblock_count[cur_part] >= PART_BLOCKS_MAX(cur_part) ||
+            pc_map_used[cur_part] >= first_map + PCMAP_ENTRIES) {
+            res.needs_flush = true;
+            return res;
+        }
+    }
+    u64 base_va = tr_cc_va(start);
+    bool use_l1 = use_native_l1(cpl, tr_compat);
+    u64 ret_miss_va = use_l1 ? STUB(PRIV_VA + OFF_STUBS + STUB_OFF_RET_MISS_L1) : STUB(tr_stub_ret_miss);
+    size_t nwords = dse_emit_return_success_stub_ex(start, 64, base_va, ret_miss_va, tr_compat);
+    if (!nwords)
+        return res;
+    tr_cc = start + nwords;
+
+    u32 *pcm_cursor_p = (cur_part == 0 && p0_ring_enabled) ? &p0_pcmap_used[alloc_slot] : &pc_map_used[cur_part];
+    u32 map0 = *pcm_cursor_p;
+    pc_map[map0].arm_word = 0;
+    pc_map[map0].rip_off = 0;
+    *pcm_cursor_p = map0 + 1U;
+
+    u32 idx = (cur_part == 0 && p0_ring_enabled)
+                  ? (alloc_slot * P0_BLOCKS_PER_SLOT + p0_block_count[alloc_slot]++)
+                  : (BLOCK_BASE(cur_part) + hblock_count[cur_part]++);
+    HostBlock *hb = &hblocks[idx];
+    memset(hb, 0, sizeof *hb);
+    hb->rip = rip;
+    hb->view = (u32)key;
+    hb->entry_word = (u32)(start - cc_base);
+    for (int f = 0; f < HB_MAX_FRAMES; f++) hb->frame[f] = ~0ULL;
+    for (int f = 0; f < HB_MAX_FRAMES - 1; f++) hb->extra_page[f] = ~0ULL;
+    hb->frame[0] = frame0;
+    hb->cpl = (u8)cpl;
+    hb->p0_slot = (u8)alloc_slot;
+    hb->compat = tr_compat;
+    hb->first_word = start[0];
+    hb->t2_patch_word = ~0U;
+    hb->read_bytes = 0; // never revive via dead_slots
+    link_block(idx);
+    if (!uncached)
+        tr_code_page_note(view, cpl, tr_compat, rip & ~0xfffULL, frame0);
+    BlockEntry *be = &block_table[cur_part ? BLOCK_TABLE_PART2 + (idx - BLOCK_BASE(1)) : idx];
+    be->rip = rip;
+    be->key = uncached ? DSE_UNCACHED_KEY : hb->view;
+    be->arm_off = hb->entry_word;
+    be->arm_words = (u32)nwords;
+    be->map_off = map0;
+    be->map_count = 1U;
+    if (!uncached) {
+        map_insert((int)hb->view, rip, idx + 1);
+        hb->registered = true;
+    }
+    __sync_synchronize();
+    if (cur_part == 0 && p0_ring_enabled) {
+        __atomic_store_n(&ctx_ptr->p0_slot_block_count[alloc_slot], (u64)p0_block_count[alloc_slot], __ATOMIC_RELEASE);
+        p0_cc_cursor[alloc_slot] = tr_cc;
+    } else {
+        if (cur_part == 0)
+            __atomic_store_n(&ctx_ptr->block_count, (u64)hblock_count[0], __ATOMIC_RELEASE);
+        else
+            __atomic_store_n(&ctx_ptr->block_count_private, (u64)hblock_count[1], __ATOMIC_RELEASE);
+        cc_cursor[cur_part] = tr_cc;
+    }
+    code_published();
+    res.arm = base_va;
+    return res;
+}
+
 bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single, TrResult *out) {
     memset(out, 0, sizeof *out);
     out->frames[0] = out->frames[1] = ~0ULL;
+    tr_dse_sync_pending_inval_locked();
     tr_compat = compat;
     tr_cpl = cpl;
     walk_cr3 = cr3;
@@ -6300,6 +6548,13 @@ bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t ri
         view_high = view;
     int key = block_key(view, cr3, cpl, rip);
     out->key = key;
+
+    if (!single && __builtin_expect(dse_compat_needs_slow_path(cpl, rip), 0)) {
+        *out = do_translate(key, view, cr3, cpl, rip, false);
+        if (!out->key)
+            out->key = key;
+        return true;
+    }
 
     if (!single) {
         u32 hit = map_find(key, rip);
@@ -7290,6 +7545,7 @@ retry_rekey:
     tr_cpl = cpl;
     tr_single_step = single;
     fetch_cache_valid = false;
+    tr_dse_sync_pending_inval_locked();
     if (tr_needs_flush()) {
         if (ctx_ptr->vcpu_count > 1) {
             res.needs_flush = true;
@@ -7342,12 +7598,69 @@ retry_rekey:
     u64 gpa0 = 0, gpa1 = ~0ULL;
     bool have_gpa0 = fetch_walk(rip, &gpa0);
     res.frames[0] = have_gpa0 ? (gpa0 & ~0xfffULL) : ~0ULL;
-    bool hot_smc = !single && have_gpa0 && frame_allows_hot_smc(res.frames[0], cpl, tr_compat);
+    bool dse_no_aot = false;
+    bool dse_uncached = false;
+    if (__builtin_expect(!single && dse_compat_enabled() && cpl == 0 && !tr_compat && have_gpa0, 0)) {
+        uint64_t dse_new_gvas[16];
+        size_t dse_new_cnt = 0;
+        if (dse_compat_discover_at_va(cpl, rip, tr_dse_read_va, NULL, dse_new_gvas, 16, &dse_new_cnt)) {
+            for (size_t di = 0; di < dse_new_cnt; di++)
+                tr_dse_invalidate_gva_locked(dse_new_gvas[di]);
+        }
+        DseHookEntry dse_hook;
+        if (dse_compat_match_hook(rip, &dse_hook)) {
+            dse_no_aot = true;
+            uint32_t dse_mode = dse_compat_get_mode();
+            if (dse_mode == DSE_MODE_PERMISSIVE && dse_hook.kind != DSE_HOOK_CI_INITIALIZE) {
+                return tr_dse_emit_ret0_block(key, view, cpl, rip, res.frames[0], alloc_slot, false);
+            }
+            if (dse_mode == DSE_MODE_WHITELIST) {
+                EngineCtx *caller = tr_dse_find_caller_ctx(view, cr3, rip);
+                if (dse_hook.kind == DSE_HOOK_CI_INITIALIZE) {
+                    if (caller && caller->x[9]) {
+                        size_t cb_new = 0;
+                        dse_compat_note_ci_callbacks(dse_hook.image_base, caller->x[9],
+                                                     tr_dse_read_va, NULL, dse_new_gvas, 16, &cb_new);
+                        for (size_t di = 0; di < cb_new; di++)
+                            tr_dse_invalidate_gva_locked(dse_new_gvas[di]);
+                    }
+                } else {
+                    DseDecision dec = dse_compat_eval_call_ex(&dse_hook,
+                                                              caller ? caller->x[1] : 0,
+                                                              caller ? caller->x[2] : 0,
+                                                              caller ? caller->x[8] : 0,
+                                                              caller ? caller->x[9] : 0,
+                                                              caller ? caller->x[4] : 0,
+                                                              tr_dse_read_va, NULL);
+                    uint64_t cached_allow = 0, cached_pass = 0;
+                    dse_compat_lookup_stub((u32)cur_part, (u32)key, rip, &cached_allow, &cached_pass);
+                    if (dec == DSE_DECISION_ALLOW) {
+                        if (cached_allow) {
+                            res.arm = cached_allow;
+                            res.key = (int)DSE_UNCACHED_KEY;
+                            return res;
+                        }
+                        TrResult sr = tr_dse_emit_ret0_block(key, view, cpl, rip, res.frames[0], alloc_slot, true);
+                        if (sr.arm)
+                            dse_compat_record_stub((u32)cur_part, (u32)key, rip, sr.arm, cached_pass);
+                        return sr;
+                    }
+                    if (cached_pass) {
+                        res.arm = cached_pass;
+                        res.key = (int)DSE_UNCACHED_KEY;
+                        return res;
+                    }
+                    dse_uncached = true;
+                }
+            }
+        }
+    }
+    bool hot_smc = !single && !dse_no_aot && have_gpa0 && frame_allows_hot_smc(res.frames[0], cpl, tr_compat);
 
     // ---- Persistent AOT Cache Fast Path (single-page content hash lookup + ASLR relocation) ----
     u64 aot_page_hash = 0;
     bool aot_have_page_hash = false;
-    if (tr_aot_active && aot_cache && !single && !hot_smc && have_gpa0 && res.frames[0] < cfg.ram_size && !cfg.profile_compile_inputs) {
+    if (tr_aot_active && aot_cache && !single && !dse_no_aot && !hot_smc && have_gpa0 && res.frames[0] < cfg.ram_size && !cfg.profile_compile_inputs) {
         aot_page_hash = aot_hash_frame_cached(aot_cache, res.frames[0], ram_at(res.frames[0]));
         aot_have_page_hash = true;
         AotKey akey = {
@@ -7646,7 +7959,7 @@ retry_rekey:
     tr_peel_phase_lo = 0;
     tr_ad_page = ~0ULL;
     u32 *start = tr_cc;
-    if (tr_aot_active && !single && !any_hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
+    if (tr_aot_active && !single && !dse_no_aot && !any_hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
         tr_aot_block_start = start;
         aot_capture_begin(&tr_aot_cap);
     } else {
@@ -8689,13 +9002,13 @@ retry_rekey:
     hb->hot_smc = any_hot_smc;
     hb->t2_patch_word = t2_patch_word;
     hb->on_frame = hb->on_page = hb->on_view = true;
-    if (!single)
+    if (!single && !dse_uncached)
         remember_reads(hb, rip);
 
     // Record clean unlinked template into persistent AOT cache BEFORE applying any live direct links.
     u16 aot_t2_patch_off = AOT_NO_PATCH_WORD;
     u16 aot_t2_head_off = 0, aot_t2_min_off = 0, aot_t2_span_bytes = 0;
-    if (t2_head_i >= 0 && t2_patch_word != ~0U && t2_rp_ok) {
+    if (t2_head_i >= 0 && t2_patch_word != ~0U && t2_rp_ok && !dse_no_aot) {
         if (!t2_no_aot && t2_patch_word >= hb->entry_word && (t2_patch_word - hb->entry_word) < AOT_NO_PATCH_WORD) {
             aot_t2_patch_off = (u16)(t2_patch_word - hb->entry_word);
             aot_t2_head_off = (u16)(list[t2_head_i].rip - rip);
@@ -8752,21 +9065,27 @@ retry_rekey:
     }
 
     link_block(idx);
-    tr_code_page_note(view, cpl, tr_compat, page, hb->frame[0]);
-    for (int e = 0; e < HB_MAX_FRAMES - 1; e++) {
-        if (hb->frame[1 + e] != ~0ULL && hb->extra_page[e] != ~0ULL)
-            tr_code_page_note(view, cpl, tr_compat, hb->extra_page[e], hb->frame[1 + e]);
+    if (!dse_uncached) {
+        tr_code_page_note(view, cpl, tr_compat, page, hb->frame[0]);
+        for (int e = 0; e < HB_MAX_FRAMES - 1; e++) {
+            if (hb->frame[1 + e] != ~0ULL && hb->extra_page[e] != ~0ULL)
+                tr_code_page_note(view, cpl, tr_compat, hb->extra_page[e], hb->frame[1 + e]);
+        }
     }
     BlockEntry *be = &block_table[cur_part ? BLOCK_TABLE_PART2 + (idx - BLOCK_BASE(1)) : idx];
     be->rip = rip;
-    be->key = hb->view;
+    be->key = dse_uncached ? DSE_UNCACHED_KEY : hb->view;
     be->arm_off = (u32)(start - cc_base);
     be->arm_words = (u32)(tr_cc - start);
     be->map_off = map0;
     be->map_count = *pcm_cursor_p - map0;
-    if (!single) {
+    if (!single && !dse_uncached) {
         map_insert((int)hb->view, rip, idx + 1);
         hb->registered = true;
+    }
+    if (dse_uncached) {
+        dse_compat_record_stub((u32)cur_part, (u32)key, rip, 0, tr_cc_va(start));
+        res.key = (int)DSE_UNCACHED_KEY;
     }
     __sync_synchronize();
     if (cur_part == 0 && p0_ring_enabled) {
@@ -8781,7 +9100,7 @@ retry_rekey:
     }
     sys_icache_invalidate(start, (u8 *)tr_cc - (u8 *)start);
     code_published();
-    if (t2_head_i >= 0 && t2_patch_word != ~0U && t2_rp_ok) {
+    if (t2_head_i >= 0 && t2_patch_word != ~0U && t2_rp_ok && !dse_no_aot) {
         t2_rp.prio_tier = tr_t2_detect_priority(&t2_rp, aot_have_page_hash, aot_page_hash);
         u64 ep = t2_current_epoch((u32)cur_part, alloc_slot);
         t2_register_loop_mp(idx, (u32)cur_part, alloc_slot, hb->entry_word, be->arm_words,
@@ -9473,6 +9792,7 @@ void tr_init(const TrConfig *config) {
     aot_priority_init_from_env();
     t2_init(&cfg, ctx_ptr, cc_base);
     tr_profile_init_mem(cfg.priv, cfg.ram, cfg.ram_size, cfg.ram_below_4g, ctx_ptr, NULL);
+    dse_compat_init(cfg.priv, cfg.ram, cfg.ram_size, cfg.ram_below_4g, ctx_ptr, tr_dse_on_mode_change, NULL);
 
     // Optional persistent AOT code cache (default OFF unless LC_HVDBT_AOT_CACHE=<path>).
     if (aot_cache) {
@@ -9806,6 +10126,14 @@ static TrResult translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t
     if (view > view_high)
         view_high = view;
     int key = block_key(view, cr3, cpl, rip);
+    tr_dse_sync_pending_inval_locked();
+    if (!single && __builtin_expect(dse_compat_needs_slow_path(cpl, rip), 0)) {
+        TrResult r = do_translate(key, view, cr3, cpl, rip, false);
+        if (!r.key)
+            r.key = key;
+        return r;
+    }
+
     if (!single) {
         u32 hit = map_find(key, rip);
         if (hit) {
@@ -10022,6 +10350,8 @@ void tr_lookup_tail(uint64_t site, uint64_t target) {
 }
 
 void tr_link(uint64_t site, int kind, uint64_t arm, int key, uint64_t target) {
+    if (__builtin_expect(dse_compat_is_stub_arm(arm), 0))
+        return;
     u32 *s = cc_host(site);
     // A link is forever, so it may only join blocks of one domain and safe ring generation order.
     BlockInfo from = block_info_at((u32)(s - cc_base));
@@ -10113,6 +10443,8 @@ static void membership_clear_all(void) {
 }
 
 void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
+    if (__builtin_expect(dse_compat_is_stub_arm(arm), 0))
+        return;
     if (cfg.invalidation_membership) {
         membership_track(view, rip, arm);
         __atomic_thread_fence(__ATOMIC_RELEASE); // Publish membership before an existing-key value as well as a new key.
@@ -10649,6 +10981,7 @@ static void clear_code(u32 *from, u32 *to) {
 
 void tr_flush_parked(bool everything) {
     __atomic_fetch_add(&tr_flush_gen, 1ULL, __ATOMIC_RELEASE);
+    dse_compat_flush_stubs();
     bool ring_evict = p0_ring_enabled && p0_ring_need_evict;
     if (ring_evict) {
         // Part 0 4-slot ring wrap: recycle ONLY the oldest 61 MiB slot (25%), keeping 3 newest slots (183 MiB) + live T2 hot loops!

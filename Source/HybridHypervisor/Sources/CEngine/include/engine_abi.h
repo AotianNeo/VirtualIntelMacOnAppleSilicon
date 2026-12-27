@@ -618,6 +618,9 @@ typedef struct {
     uint64_t stat_pt_high_class[3][7];
     uint64_t stat_pt_sw_lockfree;
     uint64_t stat_view_forget_skip;
+    // Translation-layer DSE compatibility mode (0 = off, 1 = whitelist, 2 = permissive). Append-only.
+    uint32_t dse_compat_mode;
+    uint32_t pad_dse_compat;
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
