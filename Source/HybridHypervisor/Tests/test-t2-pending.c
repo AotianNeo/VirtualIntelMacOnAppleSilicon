@@ -124,10 +124,8 @@ static void check_sample_batches(void) {
     // rings and a sample of an already claimed priority job cost no slots.
     reset_jobs();
     cursor = (T2SampleCursor){0};
-    for (u32 i = 40; i < 60; ++i) {
-        t2_t1_map_find(i)->prio_eager_pending = true;
-        ++t2_pending_prio_cnt;
-    }
+    for (u32 i = 40; i < 60; ++i)
+        assert(t2_prio_add_locked(t2_t1_map_find(i)));
     enqueue_samples(0, 40, 1);
     enqueue_samples(0, 0, 24);
     enqueue_samples(1, 0, 1);
@@ -175,10 +173,8 @@ int main(void) {
         t2_claim_locked(ld);
         t2_finish_locked(ld, T2_RES_DEFER_IC);
         assert(ld->attempts == 0 && ld->ic_defer_cnt == 1);
-        if (i % 2 == 0) {
-            ld->prio_eager_pending = true;
-            ++t2_pending_prio_cnt;
-        }
+        if (i % 2 == 0)
+            assert(t2_prio_add_locked(ld));
         check_counts();
     }
     assert(t2_pending_ic_cnt == 96 && t2_pending_prio_cnt == 48);

@@ -81,6 +81,8 @@ typedef struct {
     u8 attempts;
     u8 ic_defer_cnt;
     bool has_pending_ic;
+    u32 pic_pos;
+    u32 prio_pos;
     u32 hits;
     u64 win_start_ms;
     u64 first_hit_ms;
@@ -201,6 +203,13 @@ static bool t2_worker_exited;
 static u32 t2_wake_gen;
 static u32 t2_pending_ic_cnt;
 static u32 t2_pending_prio_cnt;
+typedef struct {
+    u32 *items;
+    u32 len;
+    u32 cap;
+} T2IdxList;
+static T2IdxList t2_pending_ic_list;
+static T2IdxList t2_pending_prio_list;
 static T2LoopDesc *t2_buckets[T2_BUCKETS];
 static u32 t2_bucket_cnt[T2_BUCKETS];
 
@@ -434,18 +443,106 @@ void t2_note_aot_direct(bool is_multipage) {
     if (is_multipage)
         __atomic_add_fetch(&t2_stat_multipage, 1, __ATOMIC_RELAXED);
 }
+static bool t2_idx_list_push_locked(T2IdxList *list, u32 t1_idx, u32 *out_pos) {
+    if (list->len == list->cap) {
+        u32 ncap = list->cap ? list->cap * 2U : 64U;
+        if (ncap < list->len + 1U)
+            return false;
+        u32 *p = realloc(list->items, (size_t)ncap * sizeof(u32));
+        if (!p)
+            return false;
+        list->items = p;
+        list->cap = ncap;
+    }
+    u32 pos = list->len++;
+    list->items[pos] = t1_idx;
+    *out_pos = pos;
+    return true;
+}
+
+static void t2_idx_list_drop_at_locked(T2IdxList *list, u32 pos, bool is_ic) {
+    u32 last = --list->len;
+    if (pos < last) {
+        u32 moved_t1 = list->items[last];
+        list->items[pos] = moved_t1;
+        T2LoopDesc *moved = t2_t1_map_find(moved_t1);
+        if (moved) {
+            if (is_ic)
+                moved->pic_pos = pos;
+            else
+                moved->prio_pos = pos;
+        }
+    }
+}
+
+static bool t2_pic_add_locked(T2LoopDesc *ld) {
+    if (ld->has_pending_ic)
+        return true;
+    u32 pos = ~0U;
+    if (!t2_idx_list_push_locked(&t2_pending_ic_list, ld->t1_idx, &pos))
+        return false;
+    ld->pic_pos = pos;
+    ld->has_pending_ic = true;
+    __atomic_store_n(&t2_pending_ic_cnt, t2_pending_ic_list.len, __ATOMIC_RELEASE);
+    return true;
+}
+
+static void t2_pic_remove_locked(T2LoopDesc *ld) {
+    if (!ld->has_pending_ic)
+        return;
+    u32 pos = ld->pic_pos;
+    if (pos < t2_pending_ic_list.len && t2_pending_ic_list.items[pos] == ld->t1_idx) {
+        t2_idx_list_drop_at_locked(&t2_pending_ic_list, pos, true);
+    } else {
+        for (u32 i = 0; i < t2_pending_ic_list.len; i++) {
+            if (t2_pending_ic_list.items[i] == ld->t1_idx) {
+                t2_idx_list_drop_at_locked(&t2_pending_ic_list, i, true);
+                break;
+            }
+        }
+    }
+    ld->pic_pos = ~0U;
+    ld->has_pending_ic = false;
+    __atomic_store_n(&t2_pending_ic_cnt, t2_pending_ic_list.len, __ATOMIC_RELEASE);
+}
+
+static bool t2_prio_add_locked(T2LoopDesc *ld) {
+    if (ld->prio_eager_pending)
+        return true;
+    u32 pos = ~0U;
+    if (!t2_idx_list_push_locked(&t2_pending_prio_list, ld->t1_idx, &pos))
+        return false;
+    ld->prio_pos = pos;
+    ld->prio_eager_pending = true;
+    __atomic_store_n(&t2_pending_prio_cnt, t2_pending_prio_list.len, __ATOMIC_RELEASE);
+    return true;
+}
+
+static void t2_prio_remove_locked(T2LoopDesc *ld) {
+    if (!ld->prio_eager_pending)
+        return;
+    u32 pos = ld->prio_pos;
+    if (pos < t2_pending_prio_list.len && t2_pending_prio_list.items[pos] == ld->t1_idx) {
+        t2_idx_list_drop_at_locked(&t2_pending_prio_list, pos, false);
+    } else {
+        for (u32 i = 0; i < t2_pending_prio_list.len; i++) {
+            if (t2_pending_prio_list.items[i] == ld->t1_idx) {
+                t2_idx_list_drop_at_locked(&t2_pending_prio_list, i, false);
+                break;
+            }
+        }
+    }
+    ld->prio_pos = ~0U;
+    ld->prio_eager_pending = false;
+    __atomic_store_n(&t2_pending_prio_cnt, t2_pending_prio_list.len, __ATOMIC_RELEASE);
+}
+
 // Only idle descriptors contribute to pending counts. All transitions are
 // serialized by t2_meta_lock, including eager compilation and invalidation.
 // A single job must not rescan all five buckets while the vCPUs wait.
 static void t2_clear_pending_locked(T2LoopDesc *ld) {
-    if (ld->has_pending_ic) {
-        ld->has_pending_ic = false;
-        __atomic_fetch_sub(&t2_pending_ic_cnt, 1U, __ATOMIC_RELEASE);
-    }
-    if (ld->prio_eager_pending) {
-        ld->prio_eager_pending = false;
-        __atomic_fetch_sub(&t2_pending_prio_cnt, 1U, __ATOMIC_RELEASE);
-    }
+    t2_pic_remove_locked(ld);
+    t2_prio_remove_locked(ld);
 }
 
 static void t2_claim_locked(T2LoopDesc *ld) {
@@ -464,8 +561,7 @@ static void t2_finish_locked(T2LoopDesc *ld, int res) {
     ld->ic_defer_cnt++;
     if (!ld->ic_wait_start_ms)
         ld->ic_wait_start_ms = t2_now_ms();
-    ld->has_pending_ic = true;
-    __atomic_fetch_add(&t2_pending_ic_cnt, 1U, __ATOMIC_RELEASE);
+    (void)t2_pic_add_locked(ld);
 }
 
 void t2_mark_promoted(u32 t1_idx) {
@@ -5683,24 +5779,37 @@ static void t2_ensure_worker_started(void) {
 }
 
 static void t2_recount_pending_ic_locked(void) {
-    u32 ic_cnt = 0;
-    u32 prio_cnt = 0;
+    t2_pending_ic_list.len = 0;
+    t2_pending_prio_list.len = 0;
     for (u32 b = 0; b < T2_BUCKETS; b++) {
         T2LoopDesc *arr = t2_buckets[b];
         u32 n = t2_bucket_cnt[b];
         if (!arr)
             continue;
         for (u32 i = 0; i < n; i++) {
-            if (arr[i].state == T2_IDLE) {
-                if (arr[i].has_pending_ic)
-                    ic_cnt++;
-                if (arr[i].prio_eager_pending)
-                    prio_cnt++;
+            T2LoopDesc *ld = &arr[i];
+            ld->pic_pos = ~0U;
+            ld->prio_pos = ~0U;
+            if (ld->state == T2_IDLE) {
+                if (ld->has_pending_ic) {
+                    u32 pos = ~0U;
+                    if (t2_idx_list_push_locked(&t2_pending_ic_list, ld->t1_idx, &pos))
+                        ld->pic_pos = pos;
+                    else
+                        ld->has_pending_ic = false;
+                }
+                if (ld->prio_eager_pending) {
+                    u32 pos = ~0U;
+                    if (t2_idx_list_push_locked(&t2_pending_prio_list, ld->t1_idx, &pos))
+                        ld->prio_pos = pos;
+                    else
+                        ld->prio_eager_pending = false;
+                }
             }
         }
     }
-    __atomic_store_n(&t2_pending_ic_cnt, ic_cnt, __ATOMIC_RELEASE);
-    __atomic_store_n(&t2_pending_prio_cnt, prio_cnt, __ATOMIC_RELEASE);
+    __atomic_store_n(&t2_pending_ic_cnt, t2_pending_ic_list.len, __ATOMIC_RELEASE);
+    __atomic_store_n(&t2_pending_prio_cnt, t2_pending_prio_list.len, __ATOMIC_RELEASE);
 }
 
 typedef struct {
@@ -5723,22 +5832,23 @@ static int t2_collect_batch_locked(T2LoopDesc batch[16], int batch_max, u32 vc,
     cursor->backlog = false;
 
     if (has_prio_now) {
-        for (u32 b = 0; b < T2_BUCKETS && batch_n < prio_batch_max; b++) {
-            T2LoopDesc *arr = t2_buckets[b];
-            u32 cnt = t2_bucket_cnt[b];
-            if (!arr)
-                continue;
-            for (u32 i = 0; i < cnt && batch_n < prio_batch_max; i++) {
-                T2LoopDesc *ld = &arr[i];
-                if (ld->state != T2_IDLE || !ld->prio_eager_pending)
-                    continue;
-                if (ld->attempts < 2) {
-                    t2_claim_locked(ld);
-                    batch[batch_n++] = *ld;
-                } else {
+        u32 i = 0;
+        while (i < t2_pending_prio_list.len && batch_n < prio_batch_max) {
+            T2LoopDesc *ld = t2_t1_map_find(t2_pending_prio_list.items[i]);
+            if (!ld || ld->state != T2_IDLE || !ld->prio_eager_pending) {
+                t2_idx_list_drop_at_locked(&t2_pending_prio_list, i, false);
+                if (ld) {
+                    ld->prio_pos = ~0U;
                     ld->prio_eager_pending = false;
-                    __atomic_fetch_sub(&t2_pending_prio_cnt, 1U, __ATOMIC_RELEASE);
                 }
+                __atomic_store_n(&t2_pending_prio_cnt, t2_pending_prio_list.len, __ATOMIC_RELEASE);
+                continue;
+            }
+            if (ld->attempts < 2) {
+                t2_claim_locked(ld);
+                batch[batch_n++] = *ld;
+            } else {
+                t2_prio_remove_locked(ld);
             }
         }
     }
@@ -5890,33 +6000,36 @@ static void *t2_worker_main(void *arg) {
         int batch_n = t2_collect_batch_locked(batch, batch_max, vc, has_prio_now, any_samples, now, &cursor);
         if (has_pic && batch_n < batch_max) {
             bool young_ic = false;
-            for (u32 b = 0; b < T2_BUCKETS && batch_n < batch_max; b++) {
-                T2LoopDesc *arr = t2_buckets[b];
-                u32 cnt = t2_bucket_cnt[b];
-                if (!arr)
-                    continue;
-                for (u32 i = 0; i < cnt && batch_n < batch_max; i++) {
-                    T2LoopDesc *ld = &arr[i];
-                    if (ld->state != T2_IDLE || !ld->has_pending_ic)
-                        continue;
-                    bool ready = false;
-                    for (u8 k = 0; k < ld->rp.ic_cnt && k < T2_MAX_IC_SITES; k++) {
-                        bool poly = false;
-                        if (tr_t2_ic_lookup_target_ex(ld->key, ld->rp.ic[k].site_rip, ld->rp.ic[k].pic_slot, &poly) != 0ULL || poly) {
-                            ready = true;
-                            break;
-                        }
-                    }
-                    if (ready) {
-                        t2_claim_locked(ld);
-                        batch[batch_n++] = *ld;
-                    } else if (now - ld->ic_wait_start_ms > 500ULL) {
+            u32 i = 0;
+            while (i < t2_pending_ic_list.len && batch_n < batch_max) {
+                T2LoopDesc *ld = t2_t1_map_find(t2_pending_ic_list.items[i]);
+                if (!ld || ld->state != T2_IDLE || !ld->has_pending_ic) {
+                    t2_idx_list_drop_at_locked(&t2_pending_ic_list, i, true);
+                    if (ld) {
+                        ld->pic_pos = ~0U;
                         ld->has_pending_ic = false;
-                        ld->ic_wait_start_ms = 0;
-                        __atomic_fetch_sub(&t2_pending_ic_cnt, 1U, __ATOMIC_RELEASE);
-                    } else if (now - ld->ic_wait_start_ms < 5ULL) {
-                        young_ic = true;
                     }
+                    __atomic_store_n(&t2_pending_ic_cnt, t2_pending_ic_list.len, __ATOMIC_RELEASE);
+                    continue;
+                }
+                bool ready = false;
+                for (u8 k = 0; k < ld->rp.ic_cnt && k < T2_MAX_IC_SITES; k++) {
+                    bool poly = false;
+                    if (tr_t2_ic_lookup_target_ex(ld->key, ld->rp.ic[k].site_rip, ld->rp.ic[k].pic_slot, &poly) != 0ULL || poly) {
+                        ready = true;
+                        break;
+                    }
+                }
+                if (ready) {
+                    t2_claim_locked(ld);
+                    batch[batch_n++] = *ld;
+                } else if (now - ld->ic_wait_start_ms > 500ULL) {
+                    ld->ic_wait_start_ms = 0;
+                    t2_pic_remove_locked(ld);
+                } else {
+                    if (now - ld->ic_wait_start_ms < 5ULL)
+                        young_ic = true;
+                    i++;
                 }
             }
             if (!__atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_RELAXED))
@@ -6095,6 +6208,8 @@ void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p) {
     memset(t2_sample_tail, 0, sizeof t2_sample_tail);
     memset(t2_kill_hist, 0, sizeof t2_kill_hist);
     t2_kill_hist_cursor = 0;
+    t2_pending_ic_list.len = 0;
+    t2_pending_prio_list.len = 0;
     __atomic_store_n(&t2_pending_ic_cnt, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&t2_pending_prio_cnt, 0U, __ATOMIC_RELEASE);
     if (!t2_t1_map)
@@ -6175,6 +6290,8 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
             ld->fp_trap = tr_is_fp_trap();
             ld->x87_resident = tr_x87_resident;
             ld->avx_cap = tr_avx_cap;
+            ld->pic_pos = ~0U;
+            ld->prio_pos = ~0U;
             ld->state = T2_IDLE;
             t2_bucket_cnt[b] = cnt + 1U;
             // Moving a dead descriptor must not restore its removed map key.
@@ -6292,11 +6409,11 @@ void t2_trigger_priority_promote(u32 t1_idx) {
     pthread_mutex_lock(&t2_meta_lock);
     T2LoopDesc *ld = t2_t1_map_find(t1_idx);
     if (ld && ld->state == T2_IDLE && ld->prio_tier >= 1 && !ld->prio_eager_pending) {
-        ld->prio_eager_pending = true;
-        __atomic_fetch_add(&t2_pending_prio_cnt, 1U, __ATOMIC_RELEASE);
-        t2_wake_gen++;
-        pthread_cond_signal(&t2_wake_cond);
-        wake = true;
+        if (t2_prio_add_locked(ld)) {
+            t2_wake_gen++;
+            pthread_cond_signal(&t2_wake_cond);
+            wake = true;
+        }
     }
     pthread_mutex_unlock(&t2_meta_lock);
     if (wake)

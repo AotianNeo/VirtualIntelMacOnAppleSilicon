@@ -10241,7 +10241,15 @@ static void invalidate_shared_hashes(u32 idx, bool sample) {
     }
 }
 
+#define L1_BATCH_CAP 128U
+typedef struct {
+    u64 rips[L1_BATCH_CAP];
+    u32 n;
+    bool overflow;
+} L1Batch;
+static L1Batch *active_l1_batch;
 static void fex_l1_remove_rip(u64 rip);
+static void fex_l1_batch_flush(const L1Batch *b);
 
 static void kill_block(u32 idx) {
     HostBlock *hb = &hblocks[idx];
@@ -10377,6 +10385,9 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
         return 0;
     u32 fr = (u32)(gpa >> 12);
     u64 frame = gpa & ~0xfffULL;
+    L1Batch l1b = {0};
+    L1Batch *prev_l1b = active_l1_batch;
+    active_l1_batch = &l1b;
     // Kill any Tier-2 block that dynamically inlined an IC callee residing on this modified physical frame.
     if (__builtin_expect(t2_watches_after_invalidation(), 0)) {
         u32 to_kill[T2_EXTRA_WATCH_MAX];
@@ -10434,6 +10445,8 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
             u8 chunk = max_end >= 4080U ? 255U : (u8)((max_end + 15U) >> 4);
             __atomic_store_n(&cfg.priv[OFF_SMC_MAX + fr], chunk, __ATOMIC_RELEASE);
         }
+        active_l1_batch = prev_l1b;
+        fex_l1_batch_flush(&l1b);
         stats.killed[why] += (u64)n;
         return n;
     }
@@ -10455,6 +10468,8 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
     }
     if (cfg.priv)
         __atomic_store_n(&cfg.priv[OFF_SMC_MAX + fr], 0U, __ATOMIC_RELEASE);
+    active_l1_batch = prev_l1b;
+    fex_l1_batch_flush(&l1b);
     stats.killed[why] += (u64)n;
     return n;
 }
@@ -10464,16 +10479,58 @@ int tr_invalidate_frame(uint64_t gpa, uint32_t why) {
 }
 
 static void fex_l1_remove_rip(u64 rip) {
+    if (active_l1_batch) {
+        if (!active_l1_batch->overflow) {
+            if (active_l1_batch->n < L1_BATCH_CAP) {
+                active_l1_batch->rips[active_l1_batch->n++] = rip;
+                return;
+            }
+            active_l1_batch->overflow = true;
+        }
+        return;
+    }
     // Pairs with _stub_lookup_l1's stp -> dmb ish -> ldr [hash_slot] (Dekker):
     // ensures prior hash_remove store is visible before loading l1[idx + 1].
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     u32 vc = ctx_ptr->vcpu_count ? ctx_ptr->vcpu_count : 1;
+    if (vc > MAX_VCPUS)
+        vc = MAX_VCPUS;
     u64 slot = (rip ^ (rip >> 4)) & (FEX_L1_ENTRIES - 1);
     u64 idx = slot * 2;
-    for (u32 vi = 0; vi < vc && vi < MAX_VCPUS; vi++) {
+    for (u32 vi = 0; vi < vc; vi++) {
         u64 *l1 = (u64 *)(cfg.priv + OFF_FEX_L1 + (u64)vi * FEX_L1_BYTES);
         if (__atomic_load_n(&l1[idx + 1], __ATOMIC_RELAXED) == rip)
             __atomic_store_n(&l1[idx + 1], 0ULL, __ATOMIC_RELEASE);
+    }
+}
+
+static void fex_l1_batch_flush(const L1Batch *b) {
+    if (!b->overflow && b->n == 0)
+        return;
+    u32 vc = ctx_ptr->vcpu_count ? ctx_ptr->vcpu_count : 1;
+    if (vc > MAX_VCPUS)
+        vc = MAX_VCPUS;
+    // One Dekker SEQ_CST fence after all hash_remove stores in the batch, then clear L1 per vCPU.
+    // On overflow, clear every vCPU's L1 (tr_invalidate_view_va does not bump fex_view_gen, so
+    // skipping vCPUs currently in CPL=0 would leave stale L1 entries on SYSRET back to view).
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (b->overflow) {
+        for (u32 vi = 0; vi < vc; vi++) {
+            u64 *l1 = (u64 *)(cfg.priv + OFF_FEX_L1 + (u64)vi * FEX_L1_BYTES);
+            for (size_t i = 0; i < FEX_L1_ENTRIES; i++)
+                __atomic_store_n(&l1[i * 2 + 1], 0ULL, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    for (u32 vi = 0; vi < vc; vi++) {
+        u64 *l1 = (u64 *)(cfg.priv + OFF_FEX_L1 + (u64)vi * FEX_L1_BYTES);
+        for (u32 k = 0; k < b->n; k++) {
+            u64 rip = b->rips[k];
+            u64 slot = (rip ^ (rip >> 4)) & (FEX_L1_ENTRIES - 1);
+            u64 idx = slot * 2;
+            if (__atomic_load_n(&l1[idx + 1], __ATOMIC_RELAXED) == rip)
+                __atomic_store_n(&l1[idx + 1], 0ULL, __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -10508,6 +10565,9 @@ int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, boo
     tr_code_page_inval_view_va(view, va);
     bool unmapped_shared = false;
     u64 page = va & ~0xfffULL;
+    L1Batch l1b = {0};
+    L1Batch *prev_l1b = active_l1_batch;
+    active_l1_batch = &l1b;
     // Kill any Tier-2 block that dynamically inlined an IC callee mapped at this VA in this view.
     if (__builtin_expect(t2_watches_after_invalidation(), 0)) {
         u32 to_kill[T2_EXTRA_WATCH_MAX];
@@ -10575,6 +10635,8 @@ int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, boo
         }
         link = next;
     }
+    active_l1_batch = prev_l1b;
+    fex_l1_batch_flush(&l1b);
     if (unmapped_shared) {
         if (!unmoved || why != KILL_RECLAIM)
             pic_bump_view_epoch(view);
