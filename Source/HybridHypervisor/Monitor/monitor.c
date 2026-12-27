@@ -8261,6 +8261,8 @@ static void hv_stimer_clear_handoff(void) {
 static void hv_stimer_commit_staged_after_boundary(void) {
     for (int i = 0; i < 4; i++) {
         HvFastStimer *st = &me->stimer[i];
+        st->msg_pending = false;
+        st->pending_exp_time = 0;
         if (!st->fast_owned)
             continue;
         st->saved_exp_ns = st->exp_ns;
@@ -8270,8 +8272,6 @@ static void hv_stimer_commit_staged_after_boundary(void) {
         st->checked_host_cfg = false;
         st->exp_ns = 0;
         st->deadline_cnt = 0;
-        st->msg_pending = false;
-        st->pending_exp_time = 0;
     }
     me->hv_synic_simp_valid = false;
     me->hv_synic_sint_valid_mask = 0;
@@ -8393,22 +8393,17 @@ static void hv_stimer_adopt_from_host(void) {
 
 static void hv_prepare_guest_page_write(u64 gpa) {
     LOCK_REQUIRED();
+    u64 saved_a[5] = { c->req_a[0], c->req_a[1], c->req_a[2], c->req_a[3], c->req_a[4] };
+    u64 saved_r0 = c->req_r[0];
     u32 fr = (u32)(gpa >> 12);
     u8 pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
     if (pi & PI_CODE) {
-        u64 saved_a[4] = { c->req_a[0], c->req_a[1], c->req_a[2], c->req_a[3] };
-        u64 saved_r0 = c->req_r[0];
         c->req_a[0] = gpa;
         c->req_a[1] = KILL_STORE;
         c->req_a[2] = 4096u;
         c->req_a[3] = ~0u;
         __atomic_fetch_and(&page_info[fr], (u8)~PI_CODE, __ATOMIC_RELEASE);
         hostcall(HC_SMC);
-        c->req_a[0] = saved_a[0];
-        c->req_a[1] = saved_a[1];
-        c->req_a[2] = saved_a[2];
-        c->req_a[3] = saved_a[3];
-        c->req_r[0] = saved_r0;
         reset_all_return_stacks();
         pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
     }
@@ -8420,6 +8415,12 @@ static void hv_prepare_guest_page_write(u64 gpa) {
                 pt_slot_changed(gpa + (u64)i * 8);
         }
     }
+    c->req_a[0] = saved_a[0];
+    c->req_a[1] = saved_a[1];
+    c->req_a[2] = saved_a[2];
+    c->req_a[3] = saved_a[3];
+    c->req_a[4] = saved_a[4];
+    c->req_r[0] = saved_r0;
 }
 
 static bool hv_setup_hypercall_page_locked(u64 val) {
@@ -8546,6 +8547,7 @@ static void hv_drain_host_sync_slow(void) {
             u64 g_os = hv_blk->part_sync_gen_os_id;
             u64 g_os_zero = hv_blk->part_sync_gen_os_id_zero;
             u64 g_hc = hv_blk->part_sync_gen_hypercall;
+            u64 g_hc_nz = hv_blk->part_sync_gen_hc_nonzero_os;
             u64 g_tsc = hv_blk->part_sync_gen_ref_tsc;
             u64 v_os = hv_blk->pending_guest_os_id;
             u64 v_hc = hv_blk->pending_hypercall_msr;
@@ -8554,18 +8556,23 @@ static void hv_drain_host_sync_slow(void) {
             if (__atomic_load_n(&hv_blk->part_sync_seq, __ATOMIC_ACQUIRE) != s1)
                 continue;
             bool os_zero_pending = g_os_zero > cur_done && g_os_zero <= s1;
+            bool hc_nz_after_zero = g_hc_nz > g_os_zero && g_hc_nz <= s1;
             if (g_os > cur_done && g_os <= s1) {
                 __atomic_store_n(&hv_blk->guest_os_id, v_os, __ATOMIC_RELEASE);
-                if (!v_os || os_zero_pending) {
+                if (!v_os || (os_zero_pending && !hc_nz_after_zero)) {
                     __atomic_store_n(&hv_blk->hypercall_msr,
                                      __atomic_load_n(&hv_blk->hypercall_msr, __ATOMIC_RELAXED) & ~1ULL,
                                      __ATOMIC_RELEASE);
                 }
+            } else if (os_zero_pending && !hc_nz_after_zero) {
+                __atomic_store_n(&hv_blk->hypercall_msr,
+                                 __atomic_load_n(&hv_blk->hypercall_msr, __ATOMIC_RELAXED) & ~1ULL,
+                                 __ATOMIC_RELEASE);
             }
             if (g_hc > cur_done && g_hc <= s1) {
                 me->hv_hc_va_cached = 0;
                 me->hv_hc_gpa_cached = 0;
-                u64 eff_hc = (os_zero_pending && g_hc < g_os_zero) ? (v_hc & ~1ULL) : v_hc;
+                u64 eff_hc = (os_zero_pending && !hc_nz_after_zero) ? (v_hc & ~1ULL) : v_hc;
                 (void)hv_setup_hypercall_page_locked(eff_hc);
             }
             if (g_tsc > cur_done && g_tsc <= s1) {
@@ -8877,7 +8884,9 @@ static bool hv_wrmsr(u32 m, u64 v) {
                             st->checked_host_cfg = true;
                             if (!c->req_r[1]) {
                                 u64 hcfg = c->req_r[0] & HV_STIMER_CFG_VALID_MASK;
-                                if (hcfg != 0 && hv_fast_stimer_cfg_ready(hcfg)) {
+                                // Only reclaim direct-mode STIMERs on COUNT write; message-mode timers may carry
+                                // an undelivered pending expiration on QEMU that cannot be queried via MSR.
+                                if (hcfg != 0 && (hcfg & HV_STIMER_CFG_DIRECT_MODE) && hv_fast_stimer_cfg_ready(hcfg)) {
                                     c->req_a[0] = cfg_msr;
                                     c->req_a[1] = 0;
                                     hostcall(HC_WRMSR);
@@ -10273,6 +10282,8 @@ void mon_sync(void) {
                     x86_gp0();
                     break;
                 }
+                // Returns XCR0 (architectural upper bound; live XINUSE tracking is not modeled in Monitor,
+                // acceptable for non-MPX Windows guests).
                 c->x[0] = (u32)c->xcr0;
                 c->x[2] = c->xcr0 >> 32;
                 break;

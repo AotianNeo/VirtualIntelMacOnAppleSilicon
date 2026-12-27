@@ -1357,6 +1357,7 @@ static bool fast_decode_vex(u64 rip, Insn *in, const u8 *b, int avail) {
     u8 vb = L ? 32 : 16;
     Insn tmp = *in;
     tmp.op = OP_EXT;
+    tmp.sub = 0;
     tmp.reads = 0;
     tmp.writes = 0;
     tmp.memop = false;
@@ -1980,6 +1981,7 @@ int x86_decode_ext(u64 rip, Insn *in, const u8 *b, int avail) {
         ZyanStatus st = ZydisDecoderDecodeFull(active_decoder(), b, avail > 0 ? (ZyanUSize)avail : 0, &zi, ops);
         Insn z_in = *in;
         z_in.op = OP_EXT;
+        z_in.sub = 0;
         z_in.next = rip + zi.length;
         z_in.reads = 0; z_in.writes = 0; z_in.memop = false; z_in.riprel = false;
         z_in.no_base = false; z_in.no_index = true; z_in.vsib = false;
@@ -2063,6 +2065,9 @@ int x86_decode_ext(u64 rip, Insn *in, const u8 *b, int avail) {
         return ext_reject(rip);
     if (!ext_fill_from_zydis(&zi, ops, &tmp))
         return ext_reject(rip);
+    // Mark heavy GFNI inverse ops via in->sub so standalone x86_decode.c stays free of emit_ext.c symbols.
+    tmp.sub = (zi.mnemonic == ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB ||
+               zi.mnemonic == ZYDIS_MNEMONIC_GF2P8AFFINEINVQB) ? 1 : 0;
 
     *in = tmp;
     return 1;
@@ -3903,6 +3908,14 @@ void ext_insn_ymm_rw(const Insn *in, u16 *out_read_256, u16 *out_write_any) {
         *out_write_any = 0xFFFFu;
         return;
     }
+    if (mnem == ZYDIS_MNEMONIC_GF2P8MULB ||
+        mnem == ZYDIS_MNEMONIC_GF2P8AFFINEQB ||
+        mnem == ZYDIS_MNEMONIC_GF2P8AFFINEINVQB) {
+        // Legacy 128-bit SSE-encoded GFNI preserves the upper 128 bits of YMM[d].
+        *out_read_256 = 0;
+        *out_write_any = 0;
+        return;
+    }
     // Zeroing idiom (vpxor/vxorps/vxorpd d, r, r): overwrites full YMM[d] without reading r!
     if ((mnem == ZYDIS_MNEMONIC_VPXOR || mnem == ZYDIS_MNEMONIC_VXORPS || mnem == ZYDIS_MNEMONIC_VXORPD) &&
         ex->op_cnt == 3 && ex->op_type[0] == EXT_OP_VEC &&
@@ -4086,6 +4099,12 @@ bool ext_insn_uses_ad_scratch(const Insn *in) {
             // Masked memory operations call addr_reg even for an empty mask.
             // A plain [base] needs no address calculation.
             return in->riprel || in->no_base || !in->no_index || in->disp != 0;
+        case ZYDIS_MNEMONIC_GF2P8MULB: case ZYDIS_MNEMONIC_GF2P8AFFINEQB:
+        case ZYDIS_MNEMONIC_GF2P8AFFINEINVQB:
+        case ZYDIS_MNEMONIC_VGF2P8MULB: case ZYDIS_MNEMONIC_VGF2P8AFFINEQB:
+        case ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB:
+            // GFNI memory paths call addr_reg(in) directly (clobbering AD).
+            return in->memop;
         default:
             return false;
     }
@@ -4436,13 +4455,6 @@ bool ext_insn_is_vex_avx(const Insn *in) {
     return in->op == OP_EXT && ext_insn_requires_avx(in);
 }
 
-bool ext_insn_is_heavy_terminator(const Insn *in) {
-    if (in->op != OP_EXT)
-        return false;
-    ZydisMnemonic m = (ZydisMnemonic)in->ext.mnem;
-    return m == ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB || m == ZYDIS_MNEMONIC_GF2P8AFFINEINVQB;
-}
-
 static bool ext_insn_writes_256(const Insn *in) {
     const ExtDecoded *ex = &in->ext;
     ZydisMnemonic mnem = (ZydisMnemonic)ex->mnem;
@@ -4775,12 +4787,12 @@ void emit_ext(const Insn *in, int live) {
                 int d_home = ymm_resident(d);
                 int out_h = d_home >= 0 ? d_home : 28;
                 emit_lane128_op(mnem, out_h, n_hi, V_MEM, 0, imm, has_imm);
+                int ar2 = addr_reg(in);
+                ext_vldst(4, true, V_MEM, (Addr){.base = ar2, .imm = 0});
                 if (d_home < 0)
                     ymm_store_hi(out_h, d);
                 else
                     ymm_zero_mask &= (u16)~(1u << d);
-                int ar2 = addr_reg(in);
-                ext_vldst(4, true, V_MEM, (Addr){.base = ar2, .imm = 0});
                 emit_lane128_op(mnem, d, n, V_MEM, 0, imm, has_imm);
                 return;
             }
@@ -4798,11 +4810,12 @@ void emit_ext(const Insn *in, int live) {
             int d_home = ymm_resident(d);
             int out_h = d_home >= 0 ? d_home : 28;
             emit_lane128_op(mnem, out_h, n_hi, s_hi, 0, imm, has_imm);
-            emit_lane128_op(mnem, d, n, sr, 0, imm, has_imm);
+            // Store high half before low lane runs (VGF2P8AFFINEINVQB overwrites v28 in its Fermat chain).
             if (d_home < 0)
                 ymm_store_hi(out_h, d);
             else
                 ymm_zero_mask &= (u16)~(1u << d);
+            emit_lane128_op(mnem, d, n, sr, 0, imm, has_imm);
             return;
         }
 
@@ -7617,6 +7630,8 @@ static inline bool ext_insn_cannot_fault_or_branch(const Insn *nk) {
     if (nk->memop || nk->op == OP_PUSH || nk->op == OP_POP || nk->op == OP_DIV ||
         tr_is_monitor_or_stop_op(nk->op) || insn_is_terminator(nk))
         return false;
+    if (nk->op == OP_EXT && (ZydisMnemonic)nk->ext.mnem == ZYDIS_MNEMONIC_XGETBV)
+        return false; // XGETBV can #UD (!CR4.OSXSAVE) or #GP(0) (ECX!=0 / !XG1)
     if (nk->op == OP_SSE || nk->op == OP_X87 || nk->op == OP_FXSAVE || nk->op == OP_FXRSTOR ||
         nk->op == OP_JCC || nk->op == OP_JRCXZ || nk->op == OP_JMP || nk->op == OP_JMPI ||
         nk->op == OP_CALL || nk->op == OP_CALLI || nk->op == OP_RET || nk->op == OP_STRING)
