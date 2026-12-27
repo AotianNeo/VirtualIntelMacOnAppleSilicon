@@ -150,9 +150,11 @@ static kern_return_t vim_surface_frame_send(mach_port_t destination,
          * MOVE_SEND_ONCE local port right (never touch our RECEIVE right) and
          * destroy descriptor rights (e.g. surface port) to prevent leaks. */
         if (MACH_MSGH_BITS_LOCAL(m.header.msgh_bits) == MACH_MSG_TYPE_MOVE_SEND_ONCE &&
-            m.header.msgh_local_port != MACH_PORT_NULL &&
-            m.header.msgh_local_port != reply) {
-            mach_port_deallocate(mach_task_self(), m.header.msgh_local_port);
+            m.header.msgh_local_port != MACH_PORT_NULL) {
+            /* In Mach, SEND_ONCE and RECEIVE share the same port name; drop only
+             * the returned SEND_ONCE right so our RECEIVE right stays valid. */
+            mach_port_mod_refs(mach_task_self(), m.header.msgh_local_port,
+                               MACH_PORT_RIGHT_SEND_ONCE, -1);
             m.header.msgh_local_port = MACH_PORT_NULL;
         }
         mach_msg_destroy(&m.header);
@@ -255,7 +257,29 @@ static void *vim_surface_reaper_main(void *opaque)
             if (big) {
                 if (mach_msg(big, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
                              0, big_sz, g_port_set, 0, 0) == KERN_SUCCESS) {
+                    mach_port_t local_port = big->msgh_local_port;
                     mach_msg_destroy(big);
+                    vim_metal_surface_release_cb cb = NULL;
+                    void *cb_opaque = NULL;
+                    bool released = false;
+                    pthread_mutex_lock(&g_surf_lock);
+                    for (uint32_t i = 0; i < VIM_SURFACE_SLOT_COUNT; i++) {
+                        VIMSurfaceSlot *slot = &g_slots[i];
+                        if (slot->in_flight && slot->reply_port == local_port) {
+                            slot->reply_port = MACH_PORT_NULL;
+                            slot->in_flight = false;
+                            cb = g_release_cb;
+                            cb_opaque = g_release_opaque;
+                            released = true;
+                            mach_port_mod_refs(mach_task_self(), local_port,
+                                               MACH_PORT_RIGHT_RECEIVE, -1);
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&g_surf_lock);
+                    if (released && cb) {
+                        cb(cb_opaque, 0);
+                    }
                 }
                 free(big);
             }

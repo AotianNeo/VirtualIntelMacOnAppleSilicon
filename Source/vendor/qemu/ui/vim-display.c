@@ -1378,6 +1378,20 @@ void vim_display_init(void)
             s->glctx.ops = &vim_gl_ctx_ops;
             qemu_console_set_display_gl_ctx(s->dcl.con, &s->glctx);
         } else {
+#ifdef CONFIG_OPENGL
+            if (s->egl_dpy != EGL_NO_DISPLAY) {
+                if (s->egl_ctx != EGL_NO_CONTEXT) {
+                    eglDestroyContext(s->egl_dpy, s->egl_ctx);
+                    s->egl_ctx = EGL_NO_CONTEXT;
+                }
+                if (s->egl_surf != EGL_NO_SURFACE) {
+                    eglDestroySurface(s->egl_dpy, s->egl_surf);
+                    s->egl_surf = EGL_NO_SURFACE;
+                }
+                eglTerminate(s->egl_dpy);
+                s->egl_dpy = EGL_NO_DISPLAY;
+            }
+#endif
             /* Keep glctx registered (returning NULL contexts) instead of clearing
              * display_opengl = 0 after early init, so VirGL realize won't assert. */
             s->glctx.ops = &vim_gl_ctx_ops;
