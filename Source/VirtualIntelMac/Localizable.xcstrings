@@ -26672,6 +26672,24 @@
         }
       }
     },
+    "session.virtio-gpu-drivers-x86-unsupported": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VirtIO GPU 3D drivers only support 64-bit Windows guests."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VirtIO GPU 3D 驱动仅支持 64 位 Windows 客户机。"
+          }
+        }
+      }
+    },
     "session.secure-boot-vars-missing": {
       "comment": "lane/app-ui-dual-gpu",
       "extractionState": "manual",
