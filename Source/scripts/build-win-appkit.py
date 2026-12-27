@@ -86,7 +86,12 @@ def macho_rpaths(path):
 
 
 def is_dev_rpath(rp):
-    return rp.startswith(('/opt/homebrew', '/usr/local', '/Users/', '/private/')) or 'Cellar' in rp or 'Build/' in rp
+    return (
+        rp.startswith(('/opt/homebrew', '/usr/local', '/Users/', '/private/'))
+        or 'Cellar' in rp
+        or 'Build/' in rp
+        or ('..' in rp and '/opt/' in rp)
+    )
 
 
 def strip_dev_rpaths(binary):
@@ -164,6 +169,39 @@ def copy_with_closure_and_relocate(bin_dir, lib_dir, binary_sources, strip_rpath
             rel_ref = '@loader_path/' + os.path.relpath(target, dest.parent)
             if dep != rel_ref:
                 run(['/usr/bin/install_name_tool', '-change', dep, rel_ref, str(dest)])
+
+        # sdl2-compat (Homebrew's libSDL2-2.0.0.dylib) loads @loader_path/libSDL3.dylib
+        # via dlopen() in its constructor dllinit() instead of LC_LOAD_DYLIB. Bundle
+        # libSDL3.0.dylib + libSDL3.dylib symlink whenever sdl2-compat is present.
+        if is_dylib and dest.name.startswith('libSDL2') and b'libSDL3.dylib' in orig.read_bytes():
+            sdl3_resolved = None
+            sdl3_candidates = []
+            for rp in orig_rpaths:
+                base = rp.replace('@loader_path', str(orig.parent)).replace('@executable_path', str(orig.parent))
+                sdl3_candidates.append(Path(base) / 'libSDL3.0.dylib')
+                sdl3_candidates.append(Path(base) / 'libSDL3.dylib')
+            sdl3_candidates.extend([
+                orig.parent / 'libSDL3.0.dylib',
+                orig.parent / 'libSDL3.dylib',
+                Path('/opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib'),
+                Path('/usr/local/opt/sdl3/lib/libSDL3.0.dylib'),
+            ])
+            for cand in sdl3_candidates:
+                if cand.is_file():
+                    sdl3_resolved = cand.resolve()
+                    break
+            if not sdl3_resolved:
+                raise RuntimeError(f'sdl2-compat {orig} requires libSDL3.0.dylib, but it was not found')
+            sdl3_target = lib_dir / sdl3_resolved.name
+            if sdl3_resolved.name not in copied_libs:
+                copied_libs[sdl3_resolved.name] = sdl3_resolved
+                shutil.copyfile(sdl3_resolved, sdl3_target)
+                sdl3_target.chmod(0o755)
+                queue.append((sdl3_resolved, sdl3_target, True))
+                binaries.append(sdl3_target)
+            sdl3_link = lib_dir / 'libSDL3.dylib'
+            if sdl3_resolved.name != 'libSDL3.dylib' and not sdl3_link.exists() and not sdl3_link.is_symlink():
+                os.symlink(sdl3_resolved.name, sdl3_link)
 
     for binary in binaries:
         if strip_rpaths:
@@ -698,6 +736,22 @@ def stage_and_sign_bundle(
         strip_dev_rpaths(staged / 'Contents/MacOS/ChimeraVM')
         run(['/usr/bin/codesign', '--force', '--sign', identity, str(staged)])
         run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(staged)])
+
+        # 6. Smoke-test bundled QEMU in a clean environment (catches dlopen constructor
+        #    failures such as sdl2-compat missing @loader_path/libSDL3.dylib).
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith('DYLD_')}
+        smoke = subprocess.run(
+            [str(runtime / 'bin/qemu-system-x86_64'), '--version'],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if smoke.returncode != 0:
+            raise RuntimeError(
+                f'Bundled qemu-system-x86_64 --version failed (rc={smoke.returncode}): '
+                f'{smoke.stderr.strip() or smoke.stdout.strip()}'
+            )
 
         if output_app.exists() or output_app.is_symlink():
             shutil.rmtree(output_app)

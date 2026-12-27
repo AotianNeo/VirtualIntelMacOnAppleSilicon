@@ -1,7 +1,7 @@
-"""Automated Objective-C unit & integration tests for VIMD3DMetalManager & DownloadsWatcher.
+"""Automated Objective-C unit & integration tests for VIMD3DMetalManager.
 
 Compiles a pure-arm64 Objective-C harness directly against
-Source/VirtualIntelMac/VIMD3DMetalManager.m and VIMD3DMetalAppleDownloader.m
+Source/VirtualIntelMac/VIMD3DMetalManager.m
 and verifies:
   1. Version gate (>= 4.0b4 / 4.0 GM / 4.0.x / > 4.0 vs < 4.0 and 4.0b1-b3).
   2. Direct Mach-O fat/thin header validation across all 5 required binaries
@@ -12,9 +12,10 @@ and verifies:
   4. Direct DMG import AND nested DMG import (outer Game_Porting_Toolkit_*.dmg
      containing inner Evaluation environment for Windows games 4.0b4.dmg) with
      verified zero leftover hdiutil mounts on both success and failure.
-  5. VIMD3DMetalDownloadsWatcher filename filter + live directory completion detection.
-  6. Isolated out-of-process live self-test when real 4.0b4 framework + bridge exist.
+  5. Isolated out-of-process live self-test when real 4.0b4 framework + bridge exist.
 """
+
+from __future__ import annotations
 
 from pathlib import Path
 import json
@@ -167,7 +168,6 @@ def build_synthetic_framework_macho(
 HARNESS_OBJC = r"""
 #import <Foundation/Foundation.h>
 #import "VIMD3DMetalManager.h"
-#import "VIMD3DMetalAppleDownloader.h"
 
 static NSDictionary *SerializeValidation(VIMD3DMetalValidationResult *v) {
     return @{
@@ -225,37 +225,6 @@ int main(int argc, const char *argv[]) {
         if ([cmd isEqualToString:@"check-version"] && argc == 3) {
             BOOL ok = [VIMD3DMetalManager isSupportedVersionString:@(argv[2])];
             EmitJSON(@{@"supported": @(ok)});
-            return 0;
-        }
-
-        if ([cmd isEqualToString:@"check-dmg-name"] && argc == 3) {
-            BOOL ok = [VIMD3DMetalDownloadsWatcher isCandidateGPTKDMGFileName:@(argv[2])];
-            EmitJSON(@{@"candidate": @(ok)});
-            return 0;
-        }
-
-        if ([cmd isEqualToString:@"watch-dir"] && argc == 4) {
-            NSURL *dirURL = [NSURL fileURLWithPath:@(argv[2]) isDirectory:YES];
-            double timeoutSec = strtod(argv[3], NULL);
-            VIMD3DMetalDownloadsWatcher *watcher = [[VIMD3DMetalDownloadsWatcher alloc] initWithDirectoryURL:dirURL];
-            __block NSString *detectedPath = nil;
-            watcher.onCandidateDMGDetected = ^(NSURL *dmgURL) {
-                detectedPath = dmgURL.path;
-            };
-            NSError *err = nil;
-            if (![watcher startWatchingWithError:&err]) {
-                EmitJSON(@{@"ok": @NO, @"error": err.localizedDescription ?: @"watch failed"});
-                return 0;
-            }
-            // Signal readiness via stderr so parent Python process can drop a file.
-            fprintf(stderr, "WATCHER_READY\n");
-            fflush(stderr);
-            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
-            while (!detectedPath && [deadline timeIntervalSinceNow] > 0) {
-                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-            }
-            [watcher stopWatching];
-            EmitJSON(@{@"ok": @(detectedPath != nil), @"detectedPath": detectedPath ?: @""});
             return 0;
         }
 
@@ -406,15 +375,12 @@ class D3DMetalManagerTests(unittest.TestCase):
                 str(APP_SRC),
                 str(harness_src),
                 str(APP_SRC / "VIMD3DMetalManager.m"),
-                str(APP_SRC / "VIMD3DMetalAppleDownloader.m"),
                 "-framework",
                 "Foundation",
                 "-framework",
                 "Cocoa",
                 "-framework",
                 "Metal",
-                "-framework",
-                "WebKit",
                 "-o",
                 str(cls._harness),
             ],
@@ -508,7 +474,7 @@ class D3DMetalManagerTests(unittest.TestCase):
             self.assertFalse(res_missing["valid"])
             self.assertIn("libdxilconv.dylib", res_missing["failureReason"])
 
-            # 9. In-memory Mach-O header parser (used by Partial ZIP pre-flight)
+            # 9. In-memory Mach-O header parser
             mem_res = self.run_harness("inspect-mem", str(fw_fat / "Versions/A/D3DMetal"))
             self.assertTrue(mem_res["hasARM64"])
             self.assertTrue(mem_res["hasX86_64"])
@@ -580,57 +546,6 @@ class D3DMetalManagerTests(unittest.TestCase):
         after_mounts = hdiutil_attached_images()
         leftover = after_mounts - before_mounts
         self.assertEqual(leftover, set(), f"Leftover hdiutil mounts: {leftover}")
-
-    def test_downloads_watcher_filter_and_live_detection(self) -> None:
-        accepted_names = [
-            "Evaluation environment for Windows games 4.0 beta 4.dmg",
-            "Evaluation_environment_for_Windows_games_4.0.dmg",
-            "Game_Porting_Toolkit_4.0_beta_4.dmg",
-            "GPTK_4.0b4.dmg",
-        ]
-        rejected_names = [
-            "Evaluation environment for Windows games 4.0.dmg.download",
-            "Game_Porting_Toolkit_4.0.dmg.crdownload",
-            "Game_Porting_Toolkit_4.0.dmg.part",
-            ".Game_Porting_Toolkit_4.0.dmg",
-            "Chrome.dmg",
-            "Game_Porting_Toolkit_4.0.zip",
-        ]
-        for name in accepted_names:
-            self.assertTrue(self.run_harness("check-dmg-name", name)["candidate"], f"Expected {name!r} matched")
-        for name in rejected_names:
-            self.assertFalse(self.run_harness("check-dmg-name", name)["candidate"], f"Expected {name!r} rejected")
-
-        # Live watcher test: drop a .dmg.download first (ignored), then rename to final .dmg (detected!)
-        with tempfile.TemporaryDirectory(prefix="chimera-d3dm-watch-") as td:
-            watch_dir = Path(td)
-            proc = subprocess.Popen(
-                [str(self._harness), "watch-dir", str(watch_dir), "8.0"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            assert proc.stderr is not None
-            ready_line = proc.stderr.readline().strip()
-            self.assertEqual(ready_line, "WATCHER_READY")
-
-            partial = watch_dir / "Evaluation_environment_for_Windows_games_4.0b4.dmg.download"
-            partial.write_bytes(b"fake-dmg-bytes")
-            time.sleep(0.4)
-            final = watch_dir / "Evaluation_environment_for_Windows_games_4.0b4.dmg"
-            partial.rename(final)
-            # Simulate active incremental writes after rename; watcher must wait for 1.5s quiet window
-            for chunk in (b"-chunk1", b"-chunk2", b"-chunk3"):
-                time.sleep(0.35)
-                with final.open("ab") as f:
-                    f.write(chunk)
-
-            stdout, _ = proc.communicate(timeout=12)
-            self.assertEqual(proc.returncode, 0)
-            res = json.loads(stdout)
-            self.assertTrue(res["ok"], f"Watcher failed to detect completed DMG: {res}")
-            self.assertEqual(Path(res["detectedPath"]).resolve(), final.resolve())
-            self.assertEqual(final.read_bytes(), b"fake-dmg-bytes-chunk1-chunk2-chunk3")
 
     def test_security_symlink_containment_and_dmg_escape_rejection(self) -> None:
         before_mounts = hdiutil_attached_images()

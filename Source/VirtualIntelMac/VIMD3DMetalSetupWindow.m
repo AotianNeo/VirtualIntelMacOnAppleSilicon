@@ -1,10 +1,11 @@
 #import "VIMD3DMetalSetupWindow.h"
 #import "VIMD3DMetalManager.h"
-#import "VIMD3DMetalAppleDownloader.h"
-#import "VIMD3DMetalPartialZipDownloader.h"
 #import "VIMAlerts.h"
 #import "VIMLocalization.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+static NSString *const VIMD3DMetalAppleDownloadsURLString =
+    @"https://developer.apple.com/download/all/?q=Evaluation%20environment%20for%20Windows%20games";
 
 typedef NS_ENUM(NSInteger, VIMD3DMetalBadgeState) {
     VIMD3DMetalBadgeNeutral = 0,
@@ -113,33 +114,11 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 @property(nonatomic, strong) VIMD3DMetalStatusRow *selfTestRow;
 @property(nonatomic, strong) NSTextField *diagnosticLabel;
 
-// Acquisition tabs
-@property(nonatomic, strong) NSTabView *acquisitionTabs;
-
-// Tab 1: Apple Developer Official GPTK Downloader
-@property(nonatomic, strong) NSButton *inAppAppleDownloadButton;
-@property(nonatomic, strong) NSButton *openAppleBrowserButton;
-@property(nonatomic, strong) NSButton *watchDownloadsCheckbox;
-@property(nonatomic, strong) NSTextField *watchDownloadsStatusLabel;
-@property(nonatomic, strong, nullable) VIMD3DMetalAppleDownloader *activeAppleDownloader;
-@property(nonatomic, strong, nullable) VIMD3DMetalDownloadsWatcher *downloadsWatcher;
-
-// Tab 2: Partial ZIP Downloader
-@property(nonatomic, strong) NSTextField *partialZipURLField;
-@property(nonatomic, strong) NSButton *partialZipDownloadButton;
-@property(nonatomic, strong) NSButton *crossoverFeedButton;
-@property(nonatomic, strong) NSButton *partialZipCancelButton;
-@property(nonatomic, strong) NSProgressIndicator *partialZipProgressBar;
-@property(nonatomic, strong) NSTextField *partialZipStatusLabel;
-@property(nonatomic, strong, nullable) VIMD3DMetalPartialZipDownloader *activePartialZipDownloader;
-@property(nonatomic, strong, nullable) NSURLSessionDataTask *activeAppcastTask;
-@property(nonatomic, assign) uint64_t appcastGeneration;
-@property(nonatomic, strong, nullable) NSURL *deferredDetectedDMGURL;
-
-// Tab 3: Local Import & Detection
+// Local import controls
 @property(nonatomic, strong) NSButton *importDMGButton;
 @property(nonatomic, strong) NSButton *chooseFrameworkButton;
 @property(nonatomic, strong) NSButton *autoDetectButton;
+@property(nonatomic, strong) NSButton *openAppleDownloadsButton;
 
 // Global footer controls
 @property(nonatomic, strong) NSButton *selfTestButton;
@@ -180,7 +159,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 }
 
 - (instancetype)init {
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 620)
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 620, 520)
                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
                                                      backing:NSBackingStoreBuffered
                                                        defer:NO];
@@ -188,7 +167,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         window.releasedWhenClosed = NO;
         window.delegate = self;
         window.windowController = self;
-        window.minSize = NSMakeSize(600, 580);
+        window.minSize = NSMakeSize(580, 480);
         window.title = VIMLocalized(@"d3dmetal.setup.window-title", @"Apple D3DMetal Setup");
         window.tabbingMode = NSWindowTabbingModeDisallowed;
         window.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
@@ -205,9 +184,6 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 }
 
 - (void)dealloc {
-    [self.downloadsWatcher stopWatching];
-    [self.activePartialZipDownloader cancel];
-    [self.activeAppcastTask cancel];
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
@@ -323,13 +299,68 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     }
     [NSLayoutConstraint activateConstraints:statusConstraints];
 
-    // 4. Three Acquisition Paths in a clean NSTabView
-    self.acquisitionTabs = [NSTabView new];
-    self.acquisitionTabs.translatesAutoresizingMaskIntoConstraints = NO;
+    // 4. Local Import Card
+    NSBox *importBox = [NSBox new];
+    importBox.boxType = NSBoxCustom;
+    importBox.cornerRadius = 8;
+    importBox.borderWidth = 0.75;
+    importBox.borderColor = NSColor.separatorColor;
+    importBox.fillColor = NSColor.controlBackgroundColor;
+    importBox.contentViewMargins = NSMakeSize(14, 10);
+    importBox.translatesAutoresizingMaskIntoConstraints = NO;
 
-    [self.acquisitionTabs addTabViewItem:[self buildAppleDeveloperTab]];
-    [self.acquisitionTabs addTabViewItem:[self buildPartialZipTab]];
-    [self.acquisitionTabs addTabViewItem:[self buildLocalImportTab]];
+    NSTextField *importHeading = [NSTextField labelWithString:VIMLocalized(@"d3dmetal.setup.local.heading", @"Local Import")];
+    importHeading.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    importHeading.textColor = NSColor.labelColor;
+
+    NSTextField *importDesc = [NSTextField wrappingLabelWithString:VIMLocalized(@"d3dmetal.setup.local.desc", @"Download Apple’s “Evaluation environment for Windows games 4.0 beta 4+” .dmg yourself from Apple Developer, then import the .dmg (nested GPTK DMGs supported), choose an existing D3DMetal.framework, or scan local apps.")];
+    importDesc.font = [NSFont systemFontOfSize:11.5];
+    importDesc.textColor = NSColor.secondaryLabelColor;
+
+    self.importDMGButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.import-dmg", @"Import DMG…")
+                                              target:self
+                                              action:@selector(importFromDMG:)];
+    self.importDMGButton.bezelStyle = NSBezelStyleRounded;
+
+    self.chooseFrameworkButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.choose-framework", @"Choose Framework…")
+                                                    target:self
+                                                    action:@selector(chooseFramework:)];
+    self.chooseFrameworkButton.bezelStyle = NSBezelStyleRounded;
+
+    self.autoDetectButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.auto-detect", @"Auto-Detect")
+                                               target:self
+                                               action:@selector(autoDetect:)];
+    self.autoDetectButton.bezelStyle = NSBezelStyleRounded;
+
+    self.openAppleDownloadsButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.local.open-apple", @"Apple Developer…")
+                                                       target:self
+                                                       action:@selector(openAppleDeveloperDownloads:)];
+    self.openAppleDownloadsButton.bezelStyle = NSBezelStyleRounded;
+    self.openAppleDownloadsButton.image = [NSImage imageWithSystemSymbolName:@"arrow.up.right.square" accessibilityDescription:nil];
+    self.openAppleDownloadsButton.imagePosition = NSImageLeading;
+
+    NSStackView *importBtnRow = [NSStackView stackViewWithViews:@[
+        self.importDMGButton,
+        self.chooseFrameworkButton,
+        self.autoDetectButton,
+        self.openAppleDownloadsButton
+    ]];
+    importBtnRow.spacing = 8;
+    importBtnRow.alignment = NSLayoutAttributeCenterY;
+
+    NSStackView *importStack = [NSStackView stackViewWithViews:@[importHeading, importDesc, importBtnRow]];
+    importStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    importStack.alignment = NSLayoutAttributeLeading;
+    importStack.spacing = 8;
+    importStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [importBox.contentView addSubview:importStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [importStack.leadingAnchor constraintEqualToAnchor:importBox.contentView.leadingAnchor],
+        [importStack.trailingAnchor constraintEqualToAnchor:importBox.contentView.trailingAnchor],
+        [importStack.topAnchor constraintEqualToAnchor:importBox.contentView.topAnchor],
+        [importStack.bottomAnchor constraintEqualToAnchor:importBox.contentView.bottomAnchor],
+        [importDesc.widthAnchor constraintEqualToAnchor:importStack.widthAnchor]
+    ]];
 
     // 5. Global management row (Self-Test + Remove)
     self.selfTestButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.run-selftest", @"Run Self-Test") target:self action:@selector(runSelfTest:)];
@@ -371,7 +402,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     separator.boxType = NSBoxSeparator;
     separator.translatesAutoresizingMaskIntoConstraints = NO;
 
-    for (NSView *sub in @[headerRow, bannerBox, statusBox, self.acquisitionTabs, manageRow, separator, footerRow]) {
+    for (NSView *sub in @[headerRow, bannerBox, statusBox, importBox, manageRow, separator, footerRow]) {
         [content addSubview:sub];
     }
 
@@ -388,13 +419,12 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         [statusBox.trailingAnchor constraintEqualToAnchor:headerRow.trailingAnchor],
         [statusBox.topAnchor constraintEqualToAnchor:bannerBox.bottomAnchor constant:10],
 
-        [self.acquisitionTabs.leadingAnchor constraintEqualToAnchor:headerRow.leadingAnchor],
-        [self.acquisitionTabs.trailingAnchor constraintEqualToAnchor:headerRow.trailingAnchor],
-        [self.acquisitionTabs.topAnchor constraintEqualToAnchor:statusBox.bottomAnchor constant:12],
-        [self.acquisitionTabs.heightAnchor constraintGreaterThanOrEqualToConstant:156],
+        [importBox.leadingAnchor constraintEqualToAnchor:headerRow.leadingAnchor],
+        [importBox.trailingAnchor constraintEqualToAnchor:headerRow.trailingAnchor],
+        [importBox.topAnchor constraintEqualToAnchor:statusBox.bottomAnchor constant:10],
 
         [manageRow.leadingAnchor constraintEqualToAnchor:headerRow.leadingAnchor],
-        [manageRow.topAnchor constraintEqualToAnchor:self.acquisitionTabs.bottomAnchor constant:10],
+        [manageRow.topAnchor constraintEqualToAnchor:importBox.bottomAnchor constant:10],
 
         [separator.leadingAnchor constraintEqualToAnchor:headerRow.leadingAnchor],
         [separator.trailingAnchor constraintEqualToAnchor:headerRow.trailingAnchor],
@@ -407,165 +437,6 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     ]];
 }
 
-- (NSTabViewItem *)buildAppleDeveloperTab {
-    NSTabViewItem *tab = [[NSTabViewItem alloc] initWithIdentifier:@"apple-developer"];
-    tab.label = VIMLocalized(@"d3dmetal.setup.tab.apple", @"Apple Developer");
-
-    NSView *view = [NSView new];
-    NSTextField *desc = [NSTextField wrappingLabelWithString:VIMLocalized(@"d3dmetal.setup.apple.desc", @"Download Apple’s official “Evaluation environment for Windows games 4.0 beta 4+” DMG directly using your Apple Account, or open it in your browser while watching ~/Downloads.")];
-    desc.font = [NSFont systemFontOfSize:11.5];
-    desc.textColor = NSColor.secondaryLabelColor;
-
-    self.inAppAppleDownloadButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.apple.in-app-button", @"Sign In & Download (In-App)…")
-                                                       target:self
-                                                       action:@selector(openInAppAppleDownloader:)];
-    self.inAppAppleDownloadButton.bezelStyle = NSBezelStyleRounded;
-    self.inAppAppleDownloadButton.image = [NSImage imageWithSystemSymbolName:@"arrow.down.circle.fill" accessibilityDescription:nil];
-    self.inAppAppleDownloadButton.imagePosition = NSImageLeading;
-
-    self.openAppleBrowserButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.apple.browser-button", @"Open in Browser…")
-                                                     target:self
-                                                     action:@selector(openAppleDeveloperDownloads:)];
-    self.openAppleBrowserButton.image = [NSImage imageWithSystemSymbolName:@"arrow.up.right.square" accessibilityDescription:nil];
-    self.openAppleBrowserButton.imagePosition = NSImageLeading;
-
-    NSStackView *btnRow = [NSStackView stackViewWithViews:@[self.inAppAppleDownloadButton, self.openAppleBrowserButton]];
-    btnRow.spacing = 8;
-
-    self.watchDownloadsCheckbox = [NSButton checkboxWithTitle:VIMLocalized(@"d3dmetal.setup.apple.watch-downloads", @"Watch ~/Downloads for completed GPTK DMG and import automatically")
-                                                       target:self
-                                                       action:@selector(toggleWatchDownloads:)];
-    self.watchDownloadsCheckbox.state = NSControlStateValueOff;
-
-    self.watchDownloadsStatusLabel = [NSTextField wrappingLabelWithString:@""];
-    self.watchDownloadsStatusLabel.font = [NSFont systemFontOfSize:11];
-    self.watchDownloadsStatusLabel.textColor = NSColor.secondaryLabelColor;
-
-    NSStackView *col = [NSStackView stackViewWithViews:@[desc, btnRow, self.watchDownloadsCheckbox, self.watchDownloadsStatusLabel]];
-    col.orientation = NSUserInterfaceLayoutOrientationVertical;
-    col.alignment = NSLayoutAttributeLeading;
-    col.spacing = 8;
-    col.translatesAutoresizingMaskIntoConstraints = NO;
-    [view addSubview:col];
-    [NSLayoutConstraint activateConstraints:@[
-        [col.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:12],
-        [col.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-12],
-        [col.topAnchor constraintEqualToAnchor:view.topAnchor constant:10],
-        [col.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-10],
-        [desc.widthAnchor constraintEqualToAnchor:col.widthAnchor],
-        [self.watchDownloadsStatusLabel.widthAnchor constraintEqualToAnchor:col.widthAnchor],
-    ]];
-
-    tab.view = view;
-    return tab;
-}
-
-- (NSTabViewItem *)buildPartialZipTab {
-    NSTabViewItem *tab = [[NSTabViewItem alloc] initWithIdentifier:@"partial-zip"];
-    tab.label = VIMLocalized(@"d3dmetal.setup.tab.partial-zip", @"Partial ZIP");
-
-    NSView *view = [NSView new];
-    NSTextField *desc = [NSTextField wrappingLabelWithString:VIMLocalized(@"d3dmetal.setup.pzip.desc", @"Uses HTTP Range requests to probe version/ARM64 compatibility in a few hundred KB and extract only D3DMetal.framework from a remote .zip archive.")];
-    desc.font = [NSFont systemFontOfSize:11.5];
-    desc.textColor = NSColor.secondaryLabelColor;
-
-    self.partialZipURLField = [NSTextField textFieldWithString:@""];
-    self.partialZipURLField.placeholderString = @"https://example.com/archive-with-D3DMetal.zip";
-    self.partialZipURLField.font = [NSFont systemFontOfSize:12];
-    self.partialZipURLField.translatesAutoresizingMaskIntoConstraints = NO;
-
-    self.partialZipDownloadButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.pzip.download-button", @"Download & Extract")
-                                                       target:self
-                                                       action:@selector(startPartialZipDownload:)];
-    self.partialZipDownloadButton.bezelStyle = NSBezelStyleRounded;
-
-    self.crossoverFeedButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.pzip.crossover-feed-button", @"Check CrossOver Official Feed")
-                                                  target:self
-                                                  action:@selector(checkCrossOverOfficialFeed:)];
-    self.crossoverFeedButton.bezelStyle = NSBezelStyleRounded;
-
-    self.partialZipCancelButton = [NSButton buttonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")
-                                                     target:self
-                                                     action:@selector(cancelPartialZipOperation:)];
-    self.partialZipCancelButton.bezelStyle = NSBezelStyleRounded;
-    self.partialZipCancelButton.hidden = YES;
-
-    NSStackView *btnRow = [NSStackView stackViewWithViews:@[self.partialZipDownloadButton, self.crossoverFeedButton, self.partialZipCancelButton]];
-    btnRow.spacing = 8;
-
-    self.partialZipProgressBar = [NSProgressIndicator new];
-    self.partialZipProgressBar.style = NSProgressIndicatorStyleBar;
-    self.partialZipProgressBar.minValue = 0.0;
-    self.partialZipProgressBar.maxValue = 1.0;
-    self.partialZipProgressBar.hidden = YES;
-    self.partialZipProgressBar.translatesAutoresizingMaskIntoConstraints = NO;
-
-    self.partialZipStatusLabel = [NSTextField wrappingLabelWithString:@""];
-    self.partialZipStatusLabel.font = [NSFont systemFontOfSize:11];
-    self.partialZipStatusLabel.textColor = NSColor.secondaryLabelColor;
-
-    NSStackView *col = [NSStackView stackViewWithViews:@[desc, self.partialZipURLField, btnRow, self.partialZipProgressBar, self.partialZipStatusLabel]];
-    col.orientation = NSUserInterfaceLayoutOrientationVertical;
-    col.alignment = NSLayoutAttributeLeading;
-    col.spacing = 7;
-    col.translatesAutoresizingMaskIntoConstraints = NO;
-    [view addSubview:col];
-    [NSLayoutConstraint activateConstraints:@[
-        [col.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:12],
-        [col.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-12],
-        [col.topAnchor constraintEqualToAnchor:view.topAnchor constant:10],
-        [col.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-10],
-        [desc.widthAnchor constraintEqualToAnchor:col.widthAnchor],
-        [self.partialZipURLField.widthAnchor constraintEqualToAnchor:col.widthAnchor],
-        [self.partialZipProgressBar.widthAnchor constraintEqualToAnchor:col.widthAnchor],
-        [self.partialZipStatusLabel.widthAnchor constraintEqualToAnchor:col.widthAnchor],
-    ]];
-
-    tab.view = view;
-    return tab;
-}
-
-- (NSTabViewItem *)buildLocalImportTab {
-    NSTabViewItem *tab = [[NSTabViewItem alloc] initWithIdentifier:@"local-import"];
-    tab.label = VIMLocalized(@"d3dmetal.setup.tab.local", @"Local Import");
-
-    NSView *view = [NSView new];
-    NSTextField *desc = [NSTextField wrappingLabelWithString:VIMLocalized(@"d3dmetal.setup.local.desc", @"Import a downloaded Apple GPTK .dmg (including nested Game Porting Toolkit DMGs), pick an existing D3DMetal.framework bundle, or scan standard local apps.")];
-    desc.font = [NSFont systemFontOfSize:11.5];
-    desc.textColor = NSColor.secondaryLabelColor;
-
-    self.importDMGButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.import-dmg", @"Import DMG…")
-                                              target:self
-                                              action:@selector(importFromDMG:)];
-    self.importDMGButton.bezelStyle = NSBezelStyleRounded;
-    self.chooseFrameworkButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.choose-framework", @"Choose Framework…")
-                                                    target:self
-                                                    action:@selector(chooseFramework:)];
-    self.autoDetectButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.auto-detect", @"Auto-Detect")
-                                               target:self
-                                               action:@selector(autoDetect:)];
-
-    NSStackView *btnRow = [NSStackView stackViewWithViews:@[self.importDMGButton, self.chooseFrameworkButton, self.autoDetectButton]];
-    btnRow.spacing = 8;
-
-    NSStackView *col = [NSStackView stackViewWithViews:@[desc, btnRow]];
-    col.orientation = NSUserInterfaceLayoutOrientationVertical;
-    col.alignment = NSLayoutAttributeLeading;
-    col.spacing = 10;
-    col.translatesAutoresizingMaskIntoConstraints = NO;
-    [view addSubview:col];
-    [NSLayoutConstraint activateConstraints:@[
-        [col.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:12],
-        [col.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-12],
-        [col.topAnchor constraintEqualToAnchor:view.topAnchor constant:12],
-        [col.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-10],
-        [desc.widthAnchor constraintEqualToAnchor:col.widthAnchor],
-    ]];
-
-    tab.view = view;
-    return tab;
-}
-
 #pragma mark - State & Rendering
 
 - (void)configurationDidChange:(NSNotification *)notification {
@@ -575,17 +446,13 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     }
 }
 
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    return !self.busy;
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
-    [self.downloadsWatcher stopWatching];
-    self.deferredDetectedDMGURL = nil;
-    self.watchDownloadsCheckbox.state = NSControlStateValueOff;
-    self.watchDownloadsStatusLabel.stringValue = @"";
-    [self cancelPartialZipOperation:nil];
-    if (self.activeAppleDownloader) {
-        [self.activeAppleDownloader closeSheet:nil];
-        self.activeAppleDownloader = nil;
-    }
     if (self.completionHandler) {
         void (^cb)(void) = self.completionHandler;
         self.completionHandler = nil;
@@ -593,7 +460,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     }
 }
 
-- (void)setBusyState:(BOOL)busy message:(nullable NSString *)message drainDeferred:(BOOL)drainDeferred {
+- (void)setBusyState:(BOOL)busy message:(nullable NSString *)message {
     self.busy = busy;
     if (busy) {
         [self.spinner startAnimation:nil];
@@ -603,31 +470,15 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         if (message.length) self.footerStatusLabel.stringValue = message;
     }
     [self updateButtons];
-    if (!busy && drainDeferred && self.deferredDetectedDMGURL && self.window.visible) {
-        NSURL *queuedURL = self.deferredDetectedDMGURL;
-        self.deferredDetectedDMGURL = nil;
-        self.watchDownloadsStatusLabel.stringValue = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.apple.watch-detected", @"Detected %@ — importing…"), queuedURL.lastPathComponent];
-        [self performDMGImportFromURL:queuedURL];
-    }
-}
-
-- (void)setBusyState:(BOOL)busy message:(nullable NSString *)message {
-    [self setBusyState:busy message:message drainDeferred:!busy];
 }
 
 - (void)updateButtons {
     BOOL hasConfigured = [VIMD3DMetalManager configuredFrameworkPath].length > 0
         || [NSFileManager.defaultManager fileExistsAtPath:[VIMD3DMetalManager managedFrameworkURL].path];
-    self.inAppAppleDownloadButton.enabled = !self.busy;
-    self.openAppleBrowserButton.enabled = !self.busy;
-    self.watchDownloadsCheckbox.enabled = !self.busy;
-    self.partialZipURLField.enabled = !self.busy;
-    self.partialZipDownloadButton.enabled = !self.busy;
-    self.crossoverFeedButton.enabled = !self.busy;
-    self.partialZipCancelButton.hidden = !(self.activePartialZipDownloader != nil || self.activeAppcastTask != nil);
     self.importDMGButton.enabled = !self.busy;
     self.chooseFrameworkButton.enabled = !self.busy;
     self.autoDetectButton.enabled = !self.busy;
+    self.openAppleDownloadsButton.enabled = !self.busy;
     self.selfTestButton.enabled = !self.busy && self.lastValidation.valid;
     self.removeButton.enabled = !self.busy && hasConfigured;
     self.closeButton.enabled = !self.busy;
@@ -758,201 +609,15 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     [self updateButtons];
 }
 
-#pragma mark - Tab 1: Apple Developer Official Downloader
-
-- (void)openInAppAppleDownloader:(id)sender {
-    (void)sender;
-    if (self.busy) return;
-    __weak typeof(self) weakSelf = self;
-    self.activeAppleDownloader = [VIMD3DMetalAppleDownloader presentFromWindow:self.window
-                                                                    completion:^(VIMD3DMetalValidationResult *result, NSError *error) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.activeAppleDownloader = nil;
-        if (result.valid && !error) {
-            strongSelf.lastSelfTest = nil;
-            [strongSelf refreshStatus];
-            [strongSelf runSelfTest:nil];
-        } else if (error) {
-            VIMPresentError(error, strongSelf.window);
-        }
-    }];
-}
+#pragma mark - Local Import & Detection
 
 - (void)openAppleDeveloperDownloads:(id)sender {
     (void)sender;
-    NSURL *url = [VIMD3DMetalAppleDownloader evaluationEnvironmentSearchURL];
-    if (url) [NSWorkspace.sharedWorkspace openURL:url];
-    if (self.watchDownloadsCheckbox.state == NSControlStateValueOff) {
-        self.watchDownloadsCheckbox.state = NSControlStateValueOn;
-        [self toggleWatchDownloads:self.watchDownloadsCheckbox];
+    NSURL *url = [NSURL URLWithString:VIMD3DMetalAppleDownloadsURLString];
+    if (url) {
+        [NSWorkspace.sharedWorkspace openURL:url];
     }
 }
-
-- (void)toggleWatchDownloads:(NSButton *)sender {
-    if (sender.state == NSControlStateValueOn) {
-        if (!self.downloadsWatcher) {
-            self.downloadsWatcher = [[VIMD3DMetalDownloadsWatcher alloc] initWithDirectoryURL:[VIMD3DMetalDownloadsWatcher defaultDownloadsDirectoryURL]];
-            __weak typeof(self) weakSelf = self;
-            self.downloadsWatcher.onCandidateDMGDetected = ^(NSURL *dmgURL) {
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) return;
-                if (strongSelf.busy) {
-                    strongSelf.deferredDetectedDMGURL = dmgURL;
-                    return;
-                }
-                strongSelf.watchDownloadsStatusLabel.stringValue = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.apple.watch-detected", @"Detected %@ — importing…"), dmgURL.lastPathComponent];
-                [strongSelf performDMGImportFromURL:dmgURL];
-            };
-        }
-        NSError *err = nil;
-        if ([self.downloadsWatcher startWatchingWithError:&err]) {
-            self.watchDownloadsStatusLabel.stringValue = VIMLocalized(@"d3dmetal.setup.apple.watch-active", @"Watching ~/Downloads for Evaluation environment / Game Porting Toolkit .dmg…");
-        } else {
-            sender.state = NSControlStateValueOff;
-            self.watchDownloadsStatusLabel.stringValue = err.localizedDescription ?: @"";
-        }
-    } else {
-        [self.downloadsWatcher stopWatching];
-        self.watchDownloadsStatusLabel.stringValue = @"";
-    }
-}
-
-#pragma mark - Tab 2: Partial ZIP & CrossOver Official Feed
-
-- (void)startPartialZipDownload:(id)sender {
-    (void)sender;
-    if (self.busy) return;
-    NSString *raw = [self.partialZipURLField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSURL *url = raw.length ? [NSURL URLWithString:raw] : nil;
-    if (!url || (![url.scheme.lowercaseString isEqualToString:@"https"] && ![url.scheme.lowercaseString isEqualToString:@"http"])) {
-        NSAlert *alert = [NSAlert new];
-        alert.alertStyle = NSAlertStyleWarning;
-        alert.messageText = VIMLocalized(@"d3dmetal.setup.pzip.invalid-url-title", @"Invalid Archive URL");
-        alert.informativeText = VIMLocalized(@"d3dmetal.pzip.invalid-url", @"Please enter a valid HTTP or HTTPS URL to a .zip archive.");
-        [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
-        VIMPresentAlert(alert, self.window, nil);
-        return;
-    }
-    [self runPartialZipInstallFromURL:url sourceSummary:nil];
-}
-
-- (void)checkCrossOverOfficialFeed:(id)sender {
-    (void)sender;
-    if (self.busy) return;
-
-    [self setBusyState:YES message:VIMLocalized(@"d3dmetal.setup.pzip.fetching-feed", @"Checking CrossOver official feed (cxmac.xml)…")];
-    self.partialZipProgressBar.hidden = NO;
-    self.partialZipProgressBar.indeterminate = YES;
-    [self.partialZipProgressBar startAnimation:nil];
-    self.partialZipStatusLabel.textColor = NSColor.secondaryLabelColor;
-    self.partialZipStatusLabel.stringValue = VIMLocalized(@"d3dmetal.setup.pzip.fetching-feed", @"Checking CrossOver official feed (cxmac.xml)…");
-
-    self.appcastGeneration += 1;
-    uint64_t generation = self.appcastGeneration;
-    __weak typeof(self) weakSelf = self;
-    self.activeAppcastTask = [VIMD3DMetalPartialZipDownloader fetchCrossOverAppcastCompletion:^(VIMD3DMetalAppcastEntry *latest, NSError *error) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.appcastGeneration != generation) return;
-        strongSelf.activeAppcastTask = nil;
-        if (error || !latest) {
-            [strongSelf.partialZipProgressBar stopAnimation:nil];
-            strongSelf.partialZipProgressBar.hidden = YES;
-            [strongSelf setBusyState:NO message:nil];
-            strongSelf.partialZipStatusLabel.textColor = NSColor.systemRedColor;
-            strongSelf.partialZipStatusLabel.stringValue = error.localizedDescription ?: VIMLocalized(@"d3dmetal.pzip.appcast-parse-failed", @"Could not parse CrossOver appcast XML feed.");
-            return;
-        }
-        strongSelf.partialZipURLField.stringValue = latest.enclosureURL.absoluteString ?: @"";
-        NSString *feedLabel = latest.title.length ? latest.title : (latest.shortVersion ?: @"CrossOver");
-        // Keep busy=YES across the transition so deferred DMG imports cannot race with Partial ZIP.
-        [strongSelf runPartialZipInstallFromURL:latest.enclosureURL sourceSummary:feedLabel];
-    }];
-    [self updateButtons];
-}
-
-- (void)runPartialZipInstallFromURL:(NSURL *)url sourceSummary:(nullable NSString *)sourceSummary {
-    VIMD3DMetalPartialZipDownloader *dl = [VIMD3DMetalPartialZipDownloader new];
-    self.activePartialZipDownloader = dl;
-    self.partialZipProgressBar.hidden = NO;
-    self.partialZipProgressBar.indeterminate = NO;
-    self.partialZipProgressBar.doubleValue = 0.02;
-    self.partialZipStatusLabel.textColor = NSColor.secondaryLabelColor;
-    NSString *startMsg = sourceSummary.length
-        ? [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.pzip.probing-named", @"Probing %@ via Partial ZIP…"), sourceSummary]
-        : VIMLocalized(@"d3dmetal.pzip.stage.probe-server", @"Probing remote archive capabilities…");
-    self.partialZipStatusLabel.stringValue = startMsg;
-    [self setBusyState:YES message:startMsg];
-
-    __weak typeof(self) weakSelf = self;
-    [dl downloadAndInstallFromURL:url
-             destinationDirectory:nil
-                  persistDefaults:YES
-                         progress:^(NSString *stage, double fraction, uint64_t bytesTransferred) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.partialZipProgressBar.doubleValue = MIN(1.0, MAX(0.0, fraction));
-        NSString *bytesStr = [NSByteCountFormatter stringFromByteCount:(long long)bytesTransferred countStyle:NSByteCountFormatterCountStyleFile];
-        NSString *line = [NSString stringWithFormat:@"%@ · %@", stage, bytesStr];
-        strongSelf.partialZipStatusLabel.stringValue = line;
-        strongSelf.footerStatusLabel.stringValue = line;
-    } completion:^(VIMD3DMetalPartialZipResult *result, NSError *error) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.activePartialZipDownloader = nil;
-        [strongSelf.partialZipProgressBar stopAnimation:nil];
-        strongSelf.partialZipProgressBar.hidden = YES;
-
-        if (result.validation.valid && !error) {
-            [strongSelf setBusyState:NO message:nil drainDeferred:NO];
-            NSString *transferred = [NSByteCountFormatter stringFromByteCount:(long long)result.bytesTransferred countStyle:NSByteCountFormatterCountStyleFile];
-            NSString *total = [NSByteCountFormatter stringFromByteCount:(long long)result.archiveSize countStyle:NSByteCountFormatterCountStyleFile];
-            strongSelf.partialZipStatusLabel.textColor = NSColor.systemGreenColor;
-            strongSelf.partialZipStatusLabel.stringValue = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.pzip.installed-summary", @"Installed D3DMetal %@ (transferred %@ of %@)."),
-                                                            result.validation.displayVersion, transferred, total];
-            strongSelf.lastSelfTest = nil;
-            [strongSelf refreshStatus];
-            [strongSelf runSelfTest:nil];
-            return;
-        }
-        [strongSelf setBusyState:NO message:nil];
-
-        if (error.domain == VIMD3DMetalPartialZipErrorDomain && error.code == VIMD3DMetalPartialZipErrorCancelled) {
-            strongSelf.partialZipStatusLabel.textColor = NSColor.secondaryLabelColor;
-            strongSelf.partialZipStatusLabel.stringValue = VIMLocalized(@"d3dmetal.pzip.cancelled", @"Download cancelled.");
-            return;
-        }
-
-        strongSelf.partialZipStatusLabel.textColor = NSColor.systemOrangeColor;
-        NSString *errText = error.localizedDescription ?: VIMLocalized(@"d3dmetal.error.invalid-framework", @"The selected D3DMetal.framework is not compatible.");
-        if (sourceSummary.length) {
-            strongSelf.partialZipStatusLabel.stringValue = [NSString stringWithFormat:@"%@: %@", sourceSummary, errText];
-        } else {
-            strongSelf.partialZipStatusLabel.stringValue = errText;
-        }
-        [strongSelf refreshStatus];
-    }];
-}
-
-- (void)cancelPartialZipOperation:(id)sender {
-    (void)sender;
-    if (self.activeAppcastTask) {
-        self.appcastGeneration += 1;
-        [self.activeAppcastTask cancel];
-        self.activeAppcastTask = nil;
-        [self.partialZipProgressBar stopAnimation:nil];
-        self.partialZipProgressBar.hidden = YES;
-        self.partialZipStatusLabel.textColor = NSColor.secondaryLabelColor;
-        self.partialZipStatusLabel.stringValue = VIMLocalized(@"d3dmetal.pzip.cancelled", @"Download cancelled.");
-        [self setBusyState:NO message:nil];
-    }
-    if (self.activePartialZipDownloader) {
-        [self.activePartialZipDownloader cancel];
-    }
-    [self updateButtons];
-}
-
-#pragma mark - Tab 3: Local Import & Detection
 
 - (void)performDMGImportFromURL:(NSURL *)dmgURL {
     [self setBusyState:YES message:VIMLocalized(@"d3dmetal.setup.busy.importing-dmg", @"Importing D3DMetal.framework…")];
@@ -963,6 +628,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         if (error || !result.valid) {
             [strongSelf setBusyState:NO message:nil];
             [strongSelf refreshStatus];
+            if (!strongSelf.window.visible) return;
             NSAlert *alert = [NSAlert new];
             alert.alertStyle = NSAlertStyleWarning;
             alert.messageText = VIMLocalized(@"d3dmetal.setup.alert.import-failed-title", @"Could Not Import D3DMetal.framework");
@@ -971,7 +637,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
             VIMPresentAlert(alert, strongSelf.window, nil);
             return;
         }
-        [strongSelf setBusyState:NO message:nil drainDeferred:NO];
+        [strongSelf setBusyState:NO message:nil];
         strongSelf.lastSelfTest = nil;
         [strongSelf refreshStatus];
         [strongSelf runSelfTest:nil];
@@ -1067,10 +733,12 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
             if (error || !result.valid) {
                 [strongSelf setBusyState:NO message:nil];
                 [strongSelf refreshStatus];
-                VIMPresentError(error, strongSelf.window);
+                if (strongSelf.window.visible) {
+                    VIMPresentError(error, strongSelf.window);
+                }
                 return;
             }
-            [strongSelf setBusyState:NO message:nil drainDeferred:NO];
+            [strongSelf setBusyState:NO message:nil];
             strongSelf.lastSelfTest = nil;
             [strongSelf refreshStatus];
             [strongSelf runSelfTest:nil];
@@ -1104,15 +772,15 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         if (incompatibleSummary.length) {
             alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@",
                                      incompatibleSummary,
-                                     VIMLocalized(@"d3dmetal.setup.detect.import-hint", @"Download Apple’s D3DMetal 4.0 beta 4+ DMG from the Apple Developer tab or import a local DMG.")];
+                                     VIMLocalized(@"d3dmetal.setup.detect.import-hint", @"Download Apple’s D3DMetal 4.0 beta 4+ DMG from Apple Developer, then use Import DMG… or Choose Framework… here.")];
         } else {
-            alert.informativeText = VIMLocalized(@"d3dmetal.setup.detect.none-detail", @"No local D3DMetal.framework was found. Use the Apple Developer tab or Partial ZIP tab to acquire D3DMetal 4.0 beta 4+.");
+            alert.informativeText = VIMLocalized(@"d3dmetal.setup.detect.none-detail", @"No local D3DMetal.framework was found. Download Apple’s D3DMetal 4.0 beta 4+ DMG from Apple Developer, then click Import DMG….");
         }
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
-        [alert addButtonWithTitle:VIMLocalized(@"d3dmetal.setup.apple.in-app-button", @"Sign In & Download (In-App)…")];
+        [alert addButtonWithTitle:VIMLocalized(@"d3dmetal.setup.local.open-apple", @"Apple Developer…")];
         __weak typeof(self) weakSelf = self;
         VIMPresentAlert(alert, self.window, ^(NSModalResponse resp) {
-            if (resp == NSAlertSecondButtonReturn) [weakSelf openInAppAppleDownloader:nil];
+            if (resp == NSAlertSecondButtonReturn) [weakSelf openAppleDeveloperDownloads:nil];
         });
         return;
     }
@@ -1209,6 +877,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 
 - (void)closeWindow:(id)sender {
     (void)sender;
+    if (self.busy) return;
     [self.window close];
 }
 
