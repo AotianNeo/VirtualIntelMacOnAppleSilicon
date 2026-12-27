@@ -133,6 +133,8 @@ static NSDictionary<NSString *, VIMSettingRule> *PackageSettingRules(void) {
         all[@"DiskExternal"] = ^BOOL(id value, NSString *guest) { return ValidSettingBoolean(value); };
         all[@"FirmwareSource"] = SettingChoice(@[@"application", @"package", @"seabios", @"ovmf", @"uefi"]);
         all[@"UEFIFirmware"] = SettingText(1024);
+        // Legacy read alias: allow existing VM plists with "qxl" to validate so VIMEffectiveWindowsGPU() falls back to vmware-svga.
+        all[@"WindowsGPU"] = SettingChoice(@[@"vmware-svga", @"virtio-gpu", @"svga", @"qxl", @"vga"]);
         rules = [all copy];
     });
     return rules;
@@ -255,6 +257,10 @@ static NSDictionary *ValidatedSettings(NSDictionary *request, NSDictionary *base
     for (NSString *key in changes) {
         if (!SettingValueValid(key, changes[key], guest, error)) return nil;
         if ([ForwardingKeys() containsObject:key]) checkForwarding = YES;
+    }
+    if ([changes[@"WindowsGPU"] isEqual:@"qxl"]) {
+        SettingError(error, @"InvalidValue", @"WindowsGPU", [NSString stringWithFormat:VIMLocalized(@"vimmachine.invalid-setting", @"Invalid value for %@."), @"WindowsGPU"]);
+        return nil;
     }
     if ([changes[@"PassPowerStatus"] boolValue] && !VIMGuestSupportsBatteryPassthrough(guest)) {
         SettingError(error, @"GuestRestriction", @"PassPowerStatus", VIMLocalized(@"vimmachine.battery-passthrough-is-not-supported-for-this-guest", @"Battery status passthrough is only available for Windows virtual machines."));

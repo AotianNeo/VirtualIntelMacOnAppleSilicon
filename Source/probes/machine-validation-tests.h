@@ -116,6 +116,10 @@ static void CheckSettingBounds(NSDictionary *windows, NSDictionary *mac) {
     legacy[@"PassthroughOpenGLEnabled"] = @NO;
     NSCAssert(SettingsValid(legacy) && !ValidatedSettings(@{@"PassthroughOpenGLEnabled":@NO}, windows, nil, NULL),
               @"Legacy package reads retain renderer values. Writes require Mojave");
+    legacy = [windows mutableCopy];
+    legacy[@"WindowsGPU"] = @"qxl";
+    NSCAssert(SettingsValid(legacy) && !ValidatedSettings(@{@"WindowsGPU":@"qxl"}, windows, nil, NULL),
+              @"Legacy package reads retain qxl for fallback. New writes cannot select qxl");
     puts("PASS: numeric, enum, media, folder, executable and guest limits");
 }
 

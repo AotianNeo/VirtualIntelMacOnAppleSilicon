@@ -68,7 +68,17 @@ static const CGFloat VIMPreviewHeight=100,VIMPreviewDiameter=60,VIMPreviewSpacin
     [CATransaction commit];
 }
 - (void)windowWillClose:(NSNotification *)note { (void)note; [self stopLink]; }
-- (void)windowDidChangeScreen:(NSNotification *)note { (void)note; [self restart]; }
+- (void)windowDidChangeScreen:(NSNotification *)note {
+    (void)note;
+    if(self.screenChanged)self.screenChanged();
+    [self restart];
+}
+- (void)windowVisibilityChanged:(NSNotification *)note {
+    (void)note;
+    BOOL visible=self.window&&self.window.visible&&((self.window.occlusionState&NSWindowOcclusionStateVisible)!=0);
+    if(visible&&!self.link)[self restart];
+    else if(!visible&&self.link)[self stopLink];
+}
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     if(self.observedWindow!=self.window) {
@@ -77,10 +87,13 @@ static const CGFloat VIMPreviewHeight=100,VIMPreviewDiameter=60,VIMPreviewSpacin
         if(self.observedWindow) {
             [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowWillClose:) name:NSWindowWillCloseNotification object:self.observedWindow];
             [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidChangeScreen:) name:NSWindowDidChangeScreenNotification object:self.observedWindow];
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidChangeOcclusion:) name:NSWindowDidChangeOcclusionStateNotification object:self.observedWindow];
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowVisibilityChanged:) name:NSWindowDidBecomeKeyNotification object:self.observedWindow];
         }
     }
     [self restart];
 }
+- (void)windowDidChangeOcclusion:(NSNotification *)note { [self windowVisibilityChanged:note]; }
 - (void)setRate:(NSInteger)rate {if(rate==_rate)return;_rate=rate;self.due=0;}
 - (void)restart {
     [self stopLink];[self park];

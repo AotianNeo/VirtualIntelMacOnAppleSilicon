@@ -563,6 +563,14 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             VIMRefreshPreview *preview=[[VIMRefreshPreview alloc] initWithFrame:NSZeroRect];
             NSInteger hostHz=VIMHostRefreshRate(self.window.screen?:NSScreen.mainScreen);
             preview.rate=[curRate isEqual:@"auto"]?hostHz:curRate.integerValue;
+            __weak typeof(self) weakSelf=self;
+            preview.screenChanged=^{
+                typeof(self) s=weakSelf;
+                if(!s||!s.refreshPreview)return;
+                NSString *configured=s.machine.editableConfiguration[@"DisplayRefreshRate"]?:@"auto";
+                if([configured isEqual:@"auto"])
+                    s.refreshPreview.rate=VIMHostRefreshRate(s.window.screen?:NSScreen.mainScreen);
+            };
             self.refreshPreview=preview;
             NSButton *adaptiveBox=[self toggle:@"DisplayAdaptiveRefresh" title:VIMLocalized(@"settings.adaptive-refresh", @"Adaptive refresh rate (VRR)")];
             adaptiveBox.target=self;adaptiveBox.action=@selector(adaptiveRefreshChanged:);
@@ -1674,12 +1682,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [VIMSession changeNetworkMode:@"shared" connected:YES machine:self.machine window:self.window completion:^(NSError *error){if(error){VIMPresentError(error,self.window);[self render];}}];return;
     }
     BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
-    BOOL retina=!isXP&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
+    BOOL retina=!isXP&&(self.machine.windowsGuest?VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest):VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration));
     NSUInteger defaultCores=MIN((NSUInteger)(isXP?2:4),NSProcessInfo.processInfo.processorCount);
     NSNumber *defaultMemory=isXP?@3072:@4096;
     NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest",@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":@"auto",@"DisplayAdaptiveRefresh":@NO,@"WindowsGPU":@"vmware-svga",@"VirtIOGPUBackend":@"auto"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
     if([self commitSettings:settings]) {
-        if(self.hardwareIndex==1){[VIMSession displayScalingPreferencesChangedForMachine:self.machine];[VIMSession displayRefreshPreferencesChangedForMachine:self.machine];}
+        if(self.hardwareIndex==1){
+            [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
+            [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
+            if(self.machine.windowsGuest)[VIMSession windowsDisplayPreferencesChangedForMachine:self.machine];
+        }
         if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];
         if(self.hardwareIndex==0||self.hardwareIndex==7)[self render];
     }

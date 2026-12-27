@@ -123,6 +123,11 @@ static uint64_t VIMMonotonicTimeNs(void) {
 @property id<MTLBuffer> frameBuffer;
 @property CAMetalLayer *presentationLayer;
 @property BOOL frameInFlight;
+@property BOOL syntheticRedrawInFlight;
+@property BOOL pendingCPUFrameValid;
+@property NSUInteger pendingCPUWidth,pendingCPUHeight,pendingCPUStride,pendingCPUEpoch;
+@property CFTimeInterval pendingCPUOfferedAt;
+@property(nonatomic,copy) void (^pendingCPUCompletion)(BOOL);
 @property(nonatomic,strong) dispatch_queue_t drawableAcquisitionQueue;
 @property NSUInteger coalescedBeforeEncoding;
 // One latest immutable GPU source, held through the caller's completion
@@ -356,6 +361,11 @@ static void VIMRawMouseAttach(GCMouse *mouse) {
             atomic_load_explicit(&gVIMMenuTrackingActive, memory_order_relaxed)) return;
         if (!isfinite(deltaX) || !isfinite(deltaY) || (deltaX == 0.0f && deltaY == 0.0f)) return;
         os_unfair_lock_lock(&gVIMRawMouseDeltaLock);
+        if (atomic_load_explicit(&gVIMRawMouseActiveCount, memory_order_relaxed) <= 0 ||
+            atomic_load_explicit(&gVIMMenuTrackingActive, memory_order_relaxed)) {
+            os_unfair_lock_unlock(&gVIMRawMouseDeltaLock);
+            return;
+        }
         gVIMRawPendingDX += (double)deltaX;
         gVIMRawPendingDY += (double)deltaY;
         BOOL needDispatch = !gVIMRawDrainScheduled;
@@ -761,9 +771,12 @@ static void VIMRawMouseUnregisterCount(void) {
                  "    float4 c = tex.sample(s, in.uv);\n"
                  "    return float4(c.rgb, 1.0);\n"
                  "}\n"
-                 "fragment float4 vim_linear_fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], constant float2 &uvScale [[buffer(0)]]) {\n"
+                 "fragment float4 vim_linear_fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], constant float4 &sizes [[buffer(0)]]) {\n"
                  "    constexpr sampler s(address::clamp_to_edge, filter::linear);\n"
-                 "    float4 c = tex.sample(s, in.uv * uvScale);\n"
+                 "    float2 texSize = max(sizes.zw, float2(1.0));\n"
+                 "    float2 maxUV = max(sizes.xy - 0.5, float2(0.0)) / texSize;\n"
+                 "    float2 uv = min(in.uv * (sizes.xy / texSize), maxUV);\n"
+                 "    float4 c = tex.sample(s, uv);\n"
                  "    return float4(c.rgb, 1.0);\n"
                  "}\n"
                  "static inline void vim_fsr1_easu_set(thread float2 &dir, thread float &len,\n"
@@ -1419,6 +1432,7 @@ static void VIMRawMouseUnregisterCount(void) {
     self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;self.lastFrameStride=0;
     self.spatialInputTexture=nil;self.fsrEasuTexture=nil;
     self.presentationLayer.hidden=YES;self.frameBuffer=nil;
+    [self cancelPendingCPUFrame];
     [self cancelPendingSurface];
     [self setVsyncArmed:NO targetHz:0];
 }
@@ -1426,6 +1440,7 @@ static void VIMRawMouseUnregisterCount(void) {
     NSAssert(NSThread.isMainThread,@"Presentation is main-thread owned");
     self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;self.lastFrameStride=0;
     self.spatialInputTexture=nil;self.fsrEasuTexture=nil;self.presentationLayer.hidden=YES;
+    [self cancelPendingCPUFrame];
     [self cancelPendingSurface];
 }
 - (void)setSoftwareCursor:(BOOL)value {
@@ -1895,10 +1910,11 @@ static CGPoint VIMHardwareCursor(void) {
         if(!self.hasCachedCursorState||!self.cachedCursorRelative||!self.cachedCursorActive||!self.hostCursorHidden) {
             [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
         }
-        // When GCMouse is actively delivering raw unaccelerated deltas (physical
-        // mouse), avoid double-reporting NSEvent deltas; trackpads fall through.
-        if(self.relativeMouseRawInput&&self.lastGCMouseDeltaTime>0.0&&
-           (CACurrentMediaTime()-self.lastGCMouseDeltaTime)<0.08) {
+        // When a physical GCMouse is attached and recently delivered raw unaccelerated
+        // deltas, suppress NSEvent deltas across pauses (5 s presence timeout) so the
+        // first stroke after stopping is not double-reported; trackpads still fall through.
+        if(self.relativeMouseRawInput&&gVIMAttachedGCMice.count>0&&self.lastGCMouseDeltaTime>0.0&&
+           (CACurrentMediaTime()-self.lastGCMouseDeltaTime)<5.0) {
             return;
         }
         int dx=(int)MAX(-127,MIN(127,llround(event.deltaX))),dy=(int)MAX(-127,MIN(127,llround(event.deltaY)));
@@ -2077,14 +2093,21 @@ static CGPoint VIMHardwareCursor(void) {
     [self setScalingFilter:nearestNeighborScaling?VIMMetalScalingFilterNearest:VIMMetalScalingFilterLinear];
 }
 - (void)reapplyScalingFilterIfIdle {
-    if(!NSThread.isMainThread||self.frameInFlight||self.pendingSurfaceCompletion||self.displaySleeping||!self.window||!self.window.visible)return;
-    if(self.guestPixelSize.width<320||self.guestPixelSize.height<200)return;
+    if(!NSThread.isMainThread||self.frameInFlight||self.pendingSurfaceCompletion||self.displaySleeping||!self.window||!self.window.visible||self.window.miniaturized)return;
+    if(self.guestPixelSize.width<320||self.guestPixelSize.height<200||self.guestPixelSize.width>8192||self.guestPixelSize.height>8192)return;
     // Only redraw from our own immutable private texture snapshot, never a producer-owned buffer after ACK.
+    // When spatialInputTexture is nil (e.g. switching to FSR while idle after linear/nearest), wait for the next frame.
     id<MTLTexture> tex=self.lastGuestTexture;
     if(tex && tex==self.spatialInputTexture &&
        tex.width>=(NSUInteger)self.guestPixelSize.width && tex.height>=(NSUInteger)self.guestPixelSize.height) {
+        self.syntheticRedrawInFlight=YES;
+        __weak typeof(self) weakSelf=self;
         [self presentWidth:(NSUInteger)self.guestPixelSize.width height:(NSUInteger)self.guestPixelSize.height
-                    stride:0 sourceTexture:tex offered:0 completion:^(BOOL presented){ (void)presented; }];
+                    stride:0 sourceTexture:tex offered:0 completion:^(BOOL presented){
+            (void)presented;
+            typeof(self) s=weakSelf;
+            if(s&&!s.frameInFlight)s.syntheticRedrawInFlight=NO;
+        }];
     }
 }
 - (void)presentWidth:(NSUInteger)width height:(NSUInteger)height stride:(NSUInteger)stride
@@ -2119,6 +2142,32 @@ static CGPoint VIMHardwareCursor(void) {
     }
     [self presentWidth:width height:height stride:0 sourceTexture:texture offered:offered completion:completion];
 }
+- (void)cancelPendingCPUFrame {
+    void (^completion)(BOOL)=self.pendingCPUCompletion;
+    self.pendingCPUCompletion=nil;self.pendingCPUFrameValid=NO;
+    self.pendingCPUWidth=self.pendingCPUHeight=self.pendingCPUStride=self.pendingCPUEpoch=0;
+    self.pendingCPUOfferedAt=0;
+    if(completion)completion(NO);
+}
+- (void)drainPendingCPUFrame {
+    NSAssert(NSThread.isMainThread,@"Presentation queue is main-thread owned");
+    if(self.frameInFlight||!self.pendingCPUFrameValid)return;
+    NSUInteger width=self.pendingCPUWidth,height=self.pendingCPUHeight,stride=self.pendingCPUStride,epoch=self.pendingCPUEpoch;
+    CFTimeInterval offered=self.pendingCPUOfferedAt;
+    void (^completion)(BOOL)=self.pendingCPUCompletion;
+    self.pendingCPUCompletion=nil;self.pendingCPUFrameValid=NO;
+    self.pendingCPUWidth=self.pendingCPUHeight=self.pendingCPUStride=self.pendingCPUEpoch=0;
+    self.pendingCPUOfferedAt=0;
+    if(epoch!=self.displayEpoch||!completion){if(completion)completion(NO);return;}
+    [self presentWidth:width height:height stride:stride sourceTexture:nil offered:offered completion:completion];
+}
+- (void)finishFailedFrameAndDrain:(void (^)(BOOL))completion {
+    self.frameInFlight=NO;
+    self.syntheticRedrawInFlight=NO;
+    [self drainPendingCPUFrame];
+    if(!self.frameInFlight)[self drainPendingSurface];
+    completion(NO);
+}
 - (void)cancelPendingSurface {
     void (^completion)(BOOL)=self.pendingSurfaceCompletion;
     self.pendingSurfaceCompletion=nil;self.pendingSurfaceTexture=nil;
@@ -2147,10 +2196,21 @@ static CGPoint VIMHardwareCursor(void) {
         stride > self.frameBuffer.length / height))) { completion(NO); return; }
     if (!self.window || !self.window.visible || self.window.miniaturized) { completion(NO); return; }
     if(self.frameInFlight) {
-        // CPU shared storage has one writer and its own ACK backpressure;
-        // never retain it as a mutable queued image. GPU versions are
-        // immutable until their completion callback releases the producer.
-        if(!sourceTexture){completion(NO);return;}
+        if(!sourceTexture){
+            // If an internal filter redraw (reading only private spatialInputTexture)
+            // is in flight, hold the CPU frame without ACKing so the writer keeps
+            // frameBuffer untouched until we present it immediately afterward.
+            if(self.syntheticRedrawInFlight) {
+                void (^superseded)(BOOL)=self.pendingCPUCompletion;
+                self.pendingCPUFrameValid=YES;
+                self.pendingCPUWidth=width;self.pendingCPUHeight=height;self.pendingCPUStride=stride;
+                self.pendingCPUEpoch=self.displayEpoch;self.pendingCPUOfferedAt=offered;
+                self.pendingCPUCompletion=completion;
+                if(superseded)superseded(NO);
+                return;
+            }
+            completion(NO);return;
+        }
         void (^superseded)(BOOL)=self.pendingSurfaceCompletion;
         self.pendingSurfaceTexture=sourceTexture;self.pendingSurfaceWidth=width;self.pendingSurfaceHeight=height;
         self.pendingSurfaceEpoch=self.displayEpoch;self.pendingSurfaceCompletion=completion;
@@ -2225,7 +2285,7 @@ static CGPoint VIMHardwareCursor(void) {
        drawable.texture.width!=drawableW || drawable.texture.height!=drawableH ||
        (self.pendingSurfaceCompletion && (self.pendingSurfaceWidth!=width || self.pendingSurfaceHeight!=height ||
                                          self.pendingSurfaceEpoch!=acquisitionEpoch))){
-        self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return;
+        [self finishFailedFrameAndDrain:completion];return;
     }
     if(self.pendingSurfaceCompletion){
         // Acquisition may wait for scanout. No pixel source was consumed on
@@ -2236,12 +2296,13 @@ static CGPoint VIMHardwareCursor(void) {
         self.pendingSurfaceTexture=nil;self.pendingSurfaceCompletion=nil;
         self.pendingSurfaceWidth=self.pendingSurfaceHeight=self.pendingSurfaceEpoch=0;
         offered=self.pendingSurfaceOfferedAt;self.pendingSurfaceOfferedAt=0;
+        self.syntheticRedrawInFlight=NO;
         self.coalescedBeforeEncoding++;
         if(self.measurePresentation)submitted=CACurrentMediaTime();
         superseded(NO);
     }
     id<MTLCommandBuffer> command = [self.queue commandBuffer];
-    if (!command) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+    if (!command) { [self finishFailedFrameAndDrain:completion];return; }
     // Obtain/retain the texture before presentation. CAMetalDrawable forbids
     // querying texture after present; the completion handler needs this same
     // resource, not a new drawable or an additional copy.
@@ -2267,7 +2328,7 @@ static CGPoint VIMHardwareCursor(void) {
             guestTexture=fsrInput;
             if(fsrInput) {
                 id<MTLBlitCommandEncoder> upload=[command blitCommandEncoder];
-                if(!upload) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+                if(!upload) { [self finishFailedFrameAndDrain:completion];return; }
                 if(sourceTexture) {
                     [upload copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
                         sourceSize:MTLSizeMake(width,height,1) toTexture:fsrInput destinationSlice:0
@@ -2280,7 +2341,7 @@ static CGPoint VIMHardwareCursor(void) {
                 [upload endEncoding];
             }
         }
-        if(!fsrInput) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        if(!fsrInput) { [self finishFailedFrameAndDrain:completion];return; }
         BOOL upscaling=(drawableW!=width || drawableH!=height);
         float sharpness=MAX(0.0f,MIN(1.0f,self.fsrSharpness));
         BOOL runRcas=(self.fsrRcasPipeline!=nil && sharpness>0.001f);
@@ -2295,14 +2356,14 @@ static CGPoint VIMHardwareCursor(void) {
                     self.fsrEasuTexture=[self.device newTextureWithDescriptor:easuDesc];
                 }
                 easuTarget=self.fsrEasuTexture;
-                if(!easuTarget) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+                if(!easuTarget) { [self finishFailedFrameAndDrain:completion];return; }
             }
             MTLRenderPassDescriptor *easuRpd=[MTLRenderPassDescriptor renderPassDescriptor];
             easuRpd.colorAttachments[0].texture=easuTarget;
             easuRpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
             easuRpd.colorAttachments[0].storeAction=MTLStoreActionStore;
             id<MTLRenderCommandEncoder> easuEnc=[command renderCommandEncoderWithDescriptor:easuRpd];
-            if(!easuEnc) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+            if(!easuEnc) { [self finishFailedFrameAndDrain:completion];return; }
             float sizes[4]={(float)width,(float)height,(float)drawableW,(float)drawableH};
             [easuEnc setRenderPipelineState:self.fsrEasuPipeline];
             [easuEnc setFragmentTexture:fsrInput atIndex:0];
@@ -2317,7 +2378,7 @@ static CGPoint VIMHardwareCursor(void) {
             rcasRpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
             rcasRpd.colorAttachments[0].storeAction=MTLStoreActionStore;
             id<MTLRenderCommandEncoder> rcasEnc=[command renderCommandEncoderWithDescriptor:rcasRpd];
-            if(!rcasEnc) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+            if(!rcasEnc) { [self finishFailedFrameAndDrain:completion];return; }
             [rcasEnc setRenderPipelineState:self.fsrRcasPipeline];
             [rcasEnc setFragmentTexture:rcasSource atIndex:0];
             [rcasEnc setFragmentBytes:&sharpness length:sizeof(sharpness) atIndex:0];
@@ -2334,13 +2395,13 @@ static CGPoint VIMHardwareCursor(void) {
             tdesc.usage=MTLTextureUsageShaderRead;
             guestTexture=[self.frameBuffer newTextureWithDescriptor:tdesc offset:0 bytesPerRow:stride];
         }
-        if(!guestTexture) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        if(!guestTexture) { [self finishFailedFrameAndDrain:completion];return; }
         MTLRenderPassDescriptor *rpd=[MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture=presentedTexture;
         rpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
         rpd.colorAttachments[0].storeAction=MTLStoreActionStore;
         id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:rpd];
-        if(!enc) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        if(!enc) { [self finishFailedFrameAndDrain:completion];return; }
         [enc setRenderPipelineState:self.nearestPipeline];
         [enc setFragmentTexture:guestTexture atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -2354,22 +2415,22 @@ static CGPoint VIMHardwareCursor(void) {
             tdesc.usage=MTLTextureUsageShaderRead;
             guestTexture=[self.frameBuffer newTextureWithDescriptor:tdesc offset:0 bytesPerRow:stride];
         }
-        if(!guestTexture) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        if(!guestTexture) { [self finishFailedFrameAndDrain:completion];return; }
         MTLRenderPassDescriptor *rpd=[MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture=presentedTexture;
         rpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
         rpd.colorAttachments[0].storeAction=MTLStoreActionStore;
         id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:rpd];
-        if(!enc) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
-        float uvScale[2]={(float)width/(float)MAX(1UL,guestTexture.width),(float)height/(float)MAX(1UL,guestTexture.height)};
+        if(!enc) { [self finishFailedFrameAndDrain:completion];return; }
+        float sizes[4]={(float)width,(float)height,(float)MAX(1UL,guestTexture.width),(float)MAX(1UL,guestTexture.height)};
         [enc setRenderPipelineState:self.linearPipeline];
         [enc setFragmentTexture:guestTexture atIndex:0];
-        [enc setFragmentBytes:uvScale length:sizeof(uvScale) atIndex:0];
+        [enc setFragmentBytes:sizes length:sizeof(sizes) atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
     } else {
         id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
-        if (!blit) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        if (!blit) { [self finishFailedFrameAndDrain:completion];return; }
         // Same GPU copy required by the command-line renderer; no CPU readback,
         // new pixel allocation, network frame encoding or intermediate texture.
         NSUInteger copyW=MIN(width,presentedTexture.width),copyH=MIN(height,presentedTexture.height);
@@ -2477,6 +2538,7 @@ static CGPoint VIMHardwareCursor(void) {
                 fingerprint.completionObservedAt=cpuCompleted;
                 fingerprint.gpuReady=YES;[self resolveFingerprint:fingerprint];}
             self.frameInFlight = NO;
+            self.syntheticRedrawInFlight = NO;
             BOOL current=finished.status==MTLCommandBufferStatusCompleted&&epoch==self.displayEpoch&&!self.displaySleeping;
             if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;self.lastFrameUsedFSR1=usedFSR1;self.lastFrameWasDirectSurface=(sourceTexture!=nil);self.lastFrameStride=stride;self.presentationLayer.hidden=NO;
                 CFTimeInterval doneAt=CACurrentMediaTime();
@@ -2512,7 +2574,8 @@ static CGPoint VIMHardwareCursor(void) {
             // Start the held newest version before invoking the old owner's
             // callback. Reentrant newer submissions then queue behind that
             // blit instead of allowing an older pending image to run last.
-            [self drainPendingSurface];
+            [self drainPendingCPUFrame];
+            if(!self.frameInFlight)[self drainPendingSurface];
             completion(current);
         });
     }];

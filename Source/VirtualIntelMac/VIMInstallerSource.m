@@ -355,9 +355,10 @@ static BOOL ArchiveItem(NSURL *URL,NSString **item,NSString **file) {
         // gone, the item's own servers may stand in, but only if every one
         // that answers reports the same file: they then are that item's file.
         VIMArchiveProbe *original=probes.firstObject;
-        NSString *expectedTag=[etag hasPrefix:@"\""]?etag:(original.status==206?original.etag:nil);
-        int64_t expectedLength=length>0?length:(original.status==206?original.total:-1);
-        if(!expectedTag.length&&original.status!=206&&!(length>0)) {
+        BOOL originalOK=!original.failed&&original.status==206;
+        NSString *expectedTag=[etag hasPrefix:@"\""]?etag:(originalOK?original.etag:nil);
+        int64_t expectedLength=length>0?length:(originalOK?original.total:-1);
+        if(!expectedTag.length&&!originalOK&&!(length>0)) {
             NSString *agreedTag=nil;int64_t agreedLength=-1;BOOL agree=YES;
             for(VIMArchiveProbe *probe in [probes subarrayWithRange:NSMakeRange(1,probes.count-1)]) {
                 if(probe.status!=206||![probe.etag hasPrefix:@"\""]||probe.total<=0)continue;

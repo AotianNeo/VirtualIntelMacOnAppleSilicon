@@ -2174,7 +2174,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-state-dir-unsafe", @"The virtual TPM directory must be a private folder owned by your Mac account."));
                 [self cleanUp];return NO;
             }
-            // Never blindly unlink an actively held swtpm .lock; probe with non-blocking flock first.
+            // Never unlink swtpm's .lock so concurrent starters serialize on the same inode; probe with non-blocking flock.
             NSURL *staleLockURL=[tpmDirURL URLByAppendingPathComponent:@".lock"];
             int tpmLockFD=open(staleLockURL.fileSystemRepresentation,O_RDWR|O_NOFOLLOW|O_CLOEXEC);
             if(tpmLockFD>=0) {
@@ -2183,7 +2183,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-state-locked", @"Virtual TPM state is already in use by another swtpm process."));
                     [self cleanUp];return NO;
                 }
-                unlink(staleLockURL.fileSystemRepresentation);
                 close(tpmLockFD);
             }
             NSString *swtpmSock=[self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.sock"];
@@ -2299,19 +2298,29 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             } else {
                 NSString *seed=[foundOVMF.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"OVMF_VARS.fd"];
                 NSFileManager *fm=NSFileManager.defaultManager;
-                if([fm fileExistsAtPath:seed]) {
-                    NSURL *vars=[self.machine.URL URLByAppendingPathComponent:@"State/OVMF_VARS.fd"];
-                    if(![fm fileExistsAtPath:vars.path]&&![fm copyItemAtPath:seed toPath:vars.path error:error]) {
-                        [self cleanUp];return NO;
-                    }
+                NSURL *vars=[self.machine.URL URLByAppendingPathComponent:@"State/OVMF_VARS.fd"];
+                BOOL seedExists=[fm fileExistsAtPath:seed];
+                if(![fm fileExistsAtPath:vars.path]&&seedExists&&![fm copyItemAtPath:seed toPath:vars.path error:error]) {
+                    [self cleanUp];return NO;
+                }
+                BOOL varsAttached=NO;
+                if([fm fileExistsAtPath:vars.path]) {
                     NSDictionary *attrs=[fm attributesOfItemAtPath:vars.path error:nil];
-                    if([attrs[NSFileType] isEqual:NSFileTypeRegular]&&[attrs[NSFileReferenceCount] unsignedIntegerValue]==1&&
-                       [attrs fileSize]==[[fm attributesOfItemAtPath:seed error:nil] fileSize]) {
+                    unsigned long long size=[attrs fileSize];
+                    BOOL sizeValid=seedExists?(size==[[fm attributesOfItemAtPath:seed error:nil] fileSize]):(size>=131072ULL&&size<=16ULL*1024ULL*1024ULL);
+                    if([attrs[NSFileType] isEqual:NSFileTypeRegular]&&[attrs[NSFileReferenceCount] unsignedIntegerValue]==1&&sizeValid) {
                         [baseArguments addObjectsFromArray:@[@"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,file=%@",VIMOptionPath(vars.path)]]];
+                        varsAttached=YES;
                     }
                 }
                 if([config[@"SecureBootEnabled"] boolValue]) {
+                    if(!varsAttached) {
+                        if(error)*error=VIMSessionError(VIMLocalized(@"session.secure-boot-vars-missing", @"Secure Boot is enabled, but OVMF_VARS.fd is missing or invalid. Restore the firmware variable store or disable Secure Boot."));
+                        [self cleanUp];return NO;
+                    }
                     tpmLaunchLog=[NSString stringWithFormat:@"%@; SecureBoot requested (requires enrolled PK/KEK/DB in OVMF_VARS.fd)",tpmLaunchLog?:@"UEFI Secure Boot"];
+                } else if(!varsAttached&&!seedExists) {
+                    tpmLaunchLog=[NSString stringWithFormat:@"%@; OVMF_VARS.fd not bundled (booting without persistent UEFI variable store)",tpmLaunchLog?:@"UEFI"];
                 }
             }
             if(self.bootToFirmwareOnStart) {
@@ -2925,9 +2934,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }];
         }
         if(self.debugLaunchEnvironment.count) {
+            NSArray<NSString *> *protectedVirtIOKeys=@[
+                @"VK_DRIVER_FILES",@"VK_ICD_FILENAMES",@"DYLD_LIBRARY_PATH",@"AERO_RUNTIME_DIR",@"VMVGA_LIBDIR",
+                @"VIM_DISPLAY_GL",@"VIM_DISPLAY_SURFACE_ENDPOINT",@"ANGLE_DEFAULT_PLATFORM",
+                @"NPT_BACKEND",@"VAG_DIRECTX_BACKEND",@"VIM_NEPTUNE_BACKEND",
+                @"RENDER_SERVER_EXEC_PATH",@"DYLD_FALLBACK_LIBRARY_PATH",@"VKR_VULKAN_LIBRARY"];
             for(NSString *k in self.debugLaunchEnvironment) {
-                if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&
-                   [@[@"VK_DRIVER_FILES",@"VK_ICD_FILENAMES",@"DYLD_LIBRARY_PATH",@"AERO_RUNTIME_DIR",@"VMVGA_LIBDIR"] containsObject:k])
+                if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&[protectedVirtIOKeys containsObject:k])
                     continue;
                 environment[k]=self.debugLaunchEnvironment[k];
             }

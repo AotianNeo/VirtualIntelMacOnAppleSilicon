@@ -37,6 +37,8 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
 @property(nonatomic) VIMDownloadRange *range;
 /// Exclusive end the current request asked for, or -1 for an open-ended request.
 @property(nonatomic) int64_t requestedEnd;
+/// Exclusive end promised by the server's Content-Range header, or -1 if absent.
+@property(nonatomic) int64_t responseEnd;
 @property(nonatomic) int64_t startNext;
 @property(nonatomic) BOOL accepted;
 /// The server has accepted at least one request on this connection.
@@ -339,6 +341,7 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
     // A split range's requested end is fixed now. If a later split shrinks the
     // range, the worker stops at the new end and cancels the rest.
     worker.requestedEnd=self.segmented?range.end:-1;
+    worker.responseEnd=-1;
     worker.startNext=range.next;
     NSMutableURLRequest *request=[NSMutableURLRequest requestWithURL:self.requestURL cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:30];
     [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
@@ -422,17 +425,20 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
             first==offset && last>=first && total>last && total<=VIMDownloadMaximumLength && last==total-1;
         if(valid && response.expectedContentLength!=NSURLResponseUnknownLength &&
            response.expectedContentLength!=(last-first+1))valid=NO;
-        self.total=total;
-        int64_t storedLength=[self.metadata[@"Length"] longLongValue];
-        NSString *previousTag=self.metadata[@"ETag"],*currentTag=[http valueForHTTPHeaderField:@"ETag"];
-        NSString *previousDate=self.metadata[@"LastModified"],*currentDate=[http valueForHTTPHeaderField:@"Last-Modified"];
-        BOOL strong=[previousTag isKindOfClass:NSString.class]&&previousTag.length&&![previousTag hasPrefix:@"W/"];
-        BOOL validatorMismatch=strong?(currentTag&&![previousTag isEqual:currentTag]):
-            ([previousDate isKindOfClass:NSString.class]&&previousDate.length&&currentDate&&![previousDate isEqual:currentDate]);
-        if((storedLength>0&&total!=storedLength)||validatorMismatch) {
-            // Incompatible file version: discard partial bytes and restart cleanly.
-            completionHandler(NSURLSessionResponseCancel);
-            [self restartFromBeginning:NO];return;
+        if(valid) {
+            worker.responseEnd=last+1;
+            self.total=total;
+            int64_t storedLength=[self.metadata[@"Length"] longLongValue];
+            NSString *previousTag=self.metadata[@"ETag"],*currentTag=[http valueForHTTPHeaderField:@"ETag"];
+            NSString *previousDate=self.metadata[@"LastModified"],*currentDate=[http valueForHTTPHeaderField:@"Last-Modified"];
+            BOOL strong=[previousTag isKindOfClass:NSString.class]&&previousTag.length&&![previousTag hasPrefix:@"W/"];
+            BOOL validatorMismatch=strong?(currentTag&&![previousTag isEqual:currentTag]):
+                ([previousDate isKindOfClass:NSString.class]&&previousDate.length&&currentDate&&![previousDate isEqual:currentDate]);
+            if((storedLength>0&&total!=storedLength)||validatorMismatch) {
+                // Incompatible file version: discard partial bytes and restart cleanly.
+                completionHandler(NSURLSessionResponseCancel);
+                [self restartFromBeginning:NO];return;
+            }
         }
     } else if(valid) {
         // If-Range mismatch or ignored Range: replace, never append a full body.
@@ -489,6 +495,7 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
             first==range.next && last>=first && total==self.total && last<worker.requestedEnd;
         if(valid&&http.expectedContentLength!=NSURLResponseUnknownLength&&
            http.expectedContentLength!=(last-first+1))valid=NO;
+        if(valid)worker.responseEnd=last+1;
     }
     NSString *encoding=[http valueForHTTPHeaderField:@"Content-Encoding"];
     if(encoding.length && ![encoding.lowercaseString isEqual:@"identity"])valid=NO;
@@ -508,9 +515,15 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
     VIMDownloadRange *range=worker.range;if(!range)return;
     size_t remaining=data.length;
     if(self.segmented) {
+        if(worker.responseEnd>=0 &&
+           (range.next>=worker.responseEnd || (int64_t)remaining>worker.responseEnd-range.next)) {
+            worker.failure=DownloadError(VIMLocalized(@"download.the-download-exceeded-its-expected-length", @"The download exceeded its expected length."));
+            [task cancel];return;
+        }
         // A split may have moved this range's end below what was requested.
         remaining=(size_t)MIN((int64_t)remaining,range.end-range.next);
     } else if(self.received>VIMDownloadMaximumLength-(int64_t)data.length ||
+        (worker.responseEnd>=0 && (int64_t)data.length>worker.responseEnd-range.next) ||
         (self.total>=0 && (int64_t)data.length>self.total-self.received)) {
         self.failure=DownloadError(VIMLocalized(@"download.the-download-exceeded-its-expected-length", @"The download exceeded its expected length."));[task cancel];return;
     }
@@ -576,9 +589,12 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
     self.workerFailures++;
     BOOL budget=self.workerFailures<=4*[VIMDownload configuredConnections];
     if(worker.served&&budget&&[self isRetryableError:error]) {
-        // A connection that was transferring hit a dropped connection, or a
-        // server still counting its last request: keep its range and retry.
-        [self retryWorker:worker range:range error:error];return;
+        NSTimeInterval delay=[self retryDelayForError:error consecutiveRetry:worker.retries+1];
+        if(isfinite(delay)&&delay>=0&&delay<=300.) {
+            // A connection that was transferring hit a dropped connection, or a
+            // server still counting its last request: keep its range and retry.
+            [self retryWorker:worker range:range error:error delay:delay];return;
+        }
     }
     [self retireWorker:worker];
     if(!self.workers.count) {
@@ -590,9 +606,9 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
     self.connectionLimit=self.learnedLimit=MAX((NSUInteger)1,self.workers.count);
     [self scheduleWorkers];
 }
-- (void)retryWorker:(VIMDownloadWorker *)worker range:(VIMDownloadRange *)range error:(NSError *)error {
+- (void)retryWorker:(VIMDownloadWorker *)worker range:(VIMDownloadRange *)range error:(NSError *)error delay:(NSTimeInterval)delay {
+    (void)error;
     worker.retries++;worker.waiting=YES;worker.range=range;range.worker=worker;
-    NSTimeInterval delay=MIN(300.,[self retryDelayForError:error consecutiveRetry:worker.retries]);
     NSUInteger generation=self.generation;
     __weak typeof(self) weakSelf=self;__weak VIMDownloadWorker *weakWorker=worker;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{

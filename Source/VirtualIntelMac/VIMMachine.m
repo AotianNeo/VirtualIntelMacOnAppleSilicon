@@ -2010,6 +2010,9 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     if(diskBus&&![@[@"ide",@"ahci",@"virtio",@"virtio-blk",@"nvme"] containsObject:diskBus]) {
         Fail(error,@"Unsupported Windows disk controller.");return nil;
     }
+    if([mode isEqual:@"bios"]&&[diskBus isEqual:@"nvme"]) {
+        Fail(error,@"NVMe boot requires UEFI firmware.");return nil;
+    }
     NSFileManager *fm=NSFileManager.defaultManager;
     library=[VIMLibraryLocation machinesURLForLibrary:library];
     if(![fm createDirectoryAtURL:library withIntermediateDirectories:YES attributes:nil error:error])return nil;
