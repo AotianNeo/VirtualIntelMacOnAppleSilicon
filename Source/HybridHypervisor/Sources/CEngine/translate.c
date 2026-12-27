@@ -6630,17 +6630,19 @@ static bool tr_vm3d_stub_has_capacity(u32 alloc_slot) {
            pc_map_used[cur_part] < first_map + PCMAP_ENTRIES;
 }
 
-static TrResult tr_vm3d_emit_jump_block(int key, int view, int cpl, u64 rip,
-                                        u64 frame0, u32 alloc_slot,
-                                        u64 target_rip, bool push_rs_zero) {
+static TrResult tr_vm3d_emit_trap_block(int key, int view, int cpl, u64 rip,
+                                        u64 frame0, u32 alloc_slot) {
     TrResult res;
     memset(&res, 0, sizeof res);
     res.frames[0] = frame0;
     res.frames[1] = ~0ULL;
     res.key = (int)DSE_UNCACHED_KEY;
 
+    // Pure 3-word EL0 trap block: zero side effects during HC_TRANSLATE so Monitor
+    // retries (newly_code/moved/missed_x_mark/flush) can NEVER double-eval Hook 2/3/5.
+    const u64 trap_key = 1ULL;
     uint64_t cached = 0;
-    if (vm3d_hwvsync_lookup_stub((u32)cur_part, (u32)key, rip, target_rip, push_rs_zero, &cached)) {
+    if (vm3d_hwvsync_lookup_stub((u32)cur_part, (u32)key, rip, trap_key, false, &cached)) {
         if (tr_dse_stub_arm_live(cur_part, cached)) {
             res.arm = cached;
             return res;
@@ -6655,8 +6657,7 @@ static TrResult tr_vm3d_emit_jump_block(int key, int view, int cpl, u64 rip,
         return res;
     }
     u64 base_va = tr_cc_va(start);
-    size_t nwords = vm3d_hwvsync_emit_jump_stub(start, 64, base_va, STUB(tr_stub_lookup),
-                                                target_rip, push_rs_zero);
+    size_t nwords = vm3d_hwvsync_emit_trap_stub(start, 64, SVC_VM3D_HWVSYNC, rip);
     if (!nwords)
         return res;
     tr_cc = start + nwords;
@@ -6704,10 +6705,53 @@ static TrResult tr_vm3d_emit_jump_block(int key, int view, int cpl, u64 rip,
         cc_cursor[cur_part] = tr_cc;
     }
     code_published();
-    vm3d_hwvsync_record_stub((u32)cur_part, (u32)key, rip, target_rip, push_rs_zero, base_va);
+    vm3d_hwvsync_record_stub((u32)cur_part, (u32)key, rip, trap_key, false, base_va);
     res.arm = base_va;
     (void)view;
     return res;
+}
+
+void tr_vm3d_hwvsync_eval_host(void *ctx, uint64_t rip, uint64_t cr3) {
+    EngineCtx *caller = (EngineCtx *)ctx;
+    if (!caller)
+        return;
+    caller->req_r[0] = 0;
+    caller->req_r[1] = 0;
+    if (caller->cpl != 0 || caller->compat != 0)
+        return;
+    Vm3dHookEntry hw_hook;
+    if (!vm3d_hwvsync_match_hook(rip, &hw_hook))
+        return;
+    walk_cr3 = cr3;
+    walk_cpl = 0;
+    tr_cpl = 0;
+    tr_compat = false;
+    fetch_cache_valid = false;
+    u32 vcpu_idx = 0;
+    if (cfg.priv && (uintptr_t)caller >= (uintptr_t)(cfg.priv + OFF_CTX)) {
+        uintptr_t delta = (uintptr_t)caller - (uintptr_t)(cfg.priv + OFF_CTX);
+        u32 cand = (u32)(delta / CTX_SLOT);
+        if (cand < MAX_VCPUS) vcpu_idx = cand;
+    }
+    Vm3dCpuRegs regs;
+    for (int ri = 0; ri < 16; ri++)
+        regs.x[ri] = caller->x[ri];
+    regs.spsr = caller->spsr;
+    regs.pf = caller->x[R_PF];
+    regs.af = caller->x[R_AF];
+    regs.cr8 = (uint8_t)(caller->apic_tpr >> 4);
+    Vm3dEvalResult act = vm3d_hwvsync_eval(&hw_hook, vcpu_idx, &regs,
+                                           tr_dse_read_va, tr_dse_write_va,
+                                           tr_dse_rmw_u32_va, NULL);
+    for (int ri = 0; ri < 16; ri++)
+        caller->x[ri] = regs.x[ri];
+    caller->spsr = regs.spsr;
+    caller->x[R_PF] = regs.pf;
+    caller->x[R_AF] = regs.af;
+    if (act.kind == VM3D_ACT_JUMP && act.target_rip != 0) {
+        caller->req_r[0] = act.target_rip;
+        caller->req_r[1] = act.push_rs_zero ? 1ULL : 0ULL;
+    }
 }
 
 static EngineCtx *tr_dse_find_caller_ctx(int view, uint64_t cr3, uint64_t rip) {
@@ -8011,42 +8055,7 @@ retry_rekey:
         Vm3dHookEntry hw_hook;
         if (vm3d_hwvsync_match_hook(rip, &hw_hook)) {
             dse_no_aot = true;
-            EngineCtx *caller = tr_caller_ctx ? tr_caller_ctx : tr_dse_find_caller_ctx(view, cr3, rip);
-            if (caller) {
-                // Guarantee stub capacity BEFORE vm3d_hwvsync_eval mutates guest stack/regs/irqMask/reentry.
-                if (!tr_vm3d_stub_has_capacity(alloc_slot)) {
-                    res.key = key;
-                    res.needs_flush = true;
-                    return res;
-                }
-                u32 vcpu_idx = 0;
-                if (cfg.priv && (uintptr_t)caller >= (uintptr_t)(cfg.priv + OFF_CTX)) {
-                    uintptr_t delta = (uintptr_t)caller - (uintptr_t)(cfg.priv + OFF_CTX);
-                    u32 cand = (u32)(delta / CTX_SLOT);
-                    if (cand < MAX_VCPUS) vcpu_idx = cand;
-                }
-                Vm3dCpuRegs regs;
-                for (int ri = 0; ri < 16; ri++)
-                    regs.x[ri] = caller->x[ri];
-                regs.spsr = caller->spsr;
-                regs.pf = caller->x[R_PF];
-                regs.af = caller->x[R_AF];
-                regs.cr8 = (uint8_t)(caller->apic_tpr >> 4);
-                Vm3dEvalResult act = vm3d_hwvsync_eval(&hw_hook, vcpu_idx, &regs,
-                                                       tr_dse_read_va, tr_dse_write_va,
-                                                       tr_dse_rmw_u32_va, NULL);
-                for (int ri = 0; ri < 16; ri++)
-                    caller->x[ri] = regs.x[ri];
-                caller->spsr = regs.spsr;
-                caller->x[R_PF] = regs.pf;
-                caller->x[R_AF] = regs.af;
-                if (act.kind == VM3D_ACT_JUMP) {
-                    return tr_vm3d_emit_jump_block(key, view, cpl, rip, res.frames[0], alloc_slot,
-                                                   act.target_rip, act.push_rs_zero);
-                }
-                dse_uncached = true;
-                hw_uncached = true;
-            }
+            return tr_vm3d_emit_trap_block(key, view, cpl, rip, res.frames[0], alloc_slot);
         }
     }
     bool hot_smc = !single && !dse_no_aot && have_gpa0 && frame_allows_hot_smc(res.frames[0], cpl, tr_compat);

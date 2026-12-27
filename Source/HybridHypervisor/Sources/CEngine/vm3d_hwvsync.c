@@ -237,6 +237,7 @@ static uint32_t g_active_reentries; // atomic: outstanding Hook 3 / Hook 5 Phase
 
 static uint32_t g_wanted;
 static uint64_t g_irq_count;
+static uint64_t g_irq_p2_count;
 static uint64_t g_sync_count;
 static uint64_t g_stat_modules_scanned;
 static uint64_t g_stat_modules_skipped_patched;
@@ -340,6 +341,7 @@ void vm3d_hwvsync_init(Vm3dInvalidateFn inval_cb, void *inval_opaque) {
     g_hw_inval_opaque = inval_opaque;
     reset_runtime_locked();
     __atomic_store_n(&g_irq_count, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_irq_p2_count, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_sync_count, 0ULL, __ATOMIC_RELAXED);
     g_stat_modules_scanned = 0;
     g_stat_modules_skipped_patched = 0;
@@ -1213,6 +1215,9 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
                 regs->af = slots[s].saved_af;
                 slots[s].active = 0;
                 __atomic_fetch_sub(&g_active_reentries, 1u, __ATOMIC_RELEASE);
+                uint64_t p2 = __atomic_fetch_add(&g_irq_p2_count, 1ULL, __ATOMIC_RELAXED) + 1ULL;
+                if (p2 == 1ULL)
+                    fprintf(stderr, "[hvdbt-hwvsync] ISR VSync Phase-2 restored (irq_p2=1)\n");
                 out.kind = VM3D_ACT_JUMP;
                 out.target_rip = next_rip;
                 return out;
@@ -1395,6 +1400,17 @@ static size_t emit_mov64(uint32_t *out, size_t n, int rd, uint64_t val) {
     out[n++] = 0xF2C00000u | (((uint32_t)((val >> 32) & 0xFFFFu)) << 5) | (uint32_t)rd;
     out[n++] = 0xF2E00000u | (((uint32_t)((val >> 48) & 0xFFFFu)) << 5) | (uint32_t)rd;
     return n;
+}
+
+size_t vm3d_hwvsync_emit_trap_stub(uint32_t *out, size_t cap_words,
+                                   uint32_t svc_num, uint64_t rip) {
+    if (!out || cap_words < 3)
+        return 0;
+    out[0] = 0xD4000001u | ((svc_num & 0xFFFFu) << 5);
+    out[1] = (uint32_t)(rip & 0xFFFFFFFFu);
+    out[2] = (uint32_t)(rip >> 32);
+    sys_icache_invalidate(out, 3 * sizeof(uint32_t));
+    return 3;
 }
 
 size_t vm3d_hwvsync_emit_jump_stub(uint32_t *out, size_t cap_words,

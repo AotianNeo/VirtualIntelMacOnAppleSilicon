@@ -121,7 +121,9 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
                                  Vm3dReadFn read_va, Vm3dWriteFn write_va,
                                  Vm3dRmwU32Fn rmw_u32, void *mem_opaque);
 
-// Host ARM64 jump stub emitter & stub cache.
+// Host ARM64 stub emitters & stub cache.
+size_t vm3d_hwvsync_emit_trap_stub(uint32_t *out, size_t cap_words,
+                                   uint32_t svc_num, uint64_t rip);
 size_t vm3d_hwvsync_emit_jump_stub(uint32_t *out, size_t cap_words,
                                    uint64_t stub_va, uint64_t stub_lookup_va,
                                    uint64_t target_rip, bool push_rs_zero);

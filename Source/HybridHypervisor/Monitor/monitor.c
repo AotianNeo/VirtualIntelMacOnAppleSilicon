@@ -10213,6 +10213,35 @@ void mon_sync(void) {
             case SVC_H_DIV:
                 h_div();
                 break;
+            case SVC_VM3D_HWVSYNC: {
+                // Executes only when EL0 reaches the hook RIP (immune to translate_here retries).
+                u64 rip = *lit(c->elr);
+                c->req_a[0] = c->view;
+                c->req_a[1] = rip;
+                c->req_a[5] = c->cr3;
+                hostcall(HC_VM3D_HWVSYNC);
+                u64 target = c->req_r[0];
+                u64 push_rs = c->req_r[1];
+                event_delivered = false;
+                code_cache_reset = false;
+                if (!target) {
+                    c->elr = translate_here(rip, 0, 0, true);
+                    break;
+                }
+                if (push_rs) {
+                    u64 rs_top = c->rs_top;
+                    u64 rs = c->x[R_RS];
+                    if (rs_top >= RSTACK_BYTES && rs > rs_top - RSTACK_BYTES + 16ULL && rs <= rs_top) {
+                        rs -= 16ULL;
+                        u64 *slot = (u64 *)rs;
+                        slot[0] = 0ULL;
+                        slot[1] = 0ULL;
+                        c->x[R_RS] = rs;
+                    }
+                }
+                c->elr = translate_here(target, 0, SVC_LOOKUP_MISS, false);
+                break;
+            }
             default:
                 stop(STOP_UNSUPPORTED, 0, 15, n, c->elr);
         }
@@ -10230,7 +10259,7 @@ void mon_sync(void) {
     // An invalidated block's entry trap relinks the same x86 instruction;
     // it has not executed even if the new ARM PC is an exact x86 boundary.
     // A retryable data abort or internal REP service can also make no progress.
-    exit_check(ec == 0x32 || (ec == 0x15 && !page_rep && n != SVC_DEAD), false);
+    exit_check(ec == 0x32 || (ec == 0x15 && !page_rep && n != SVC_DEAD && n != SVC_VM3D_HWVSYNC), false);
     if (c->profile_el1_ticks) {
         u64 total = RSR(cntvct_el0) - prof_t0;
         u64 hvc_dt = me->hvc_ticks_local - prof_hvc0;

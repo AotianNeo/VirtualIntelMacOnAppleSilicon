@@ -305,6 +305,7 @@ enum {
     SVC_NM = 76, // #NM (vector 7) at rip_here(c->elr - 4)
     SVC_SIMD_TRAP = 77, // MMX/SSE/AES/SHA/LDMXCSR/STMXCSR under FP_TRAP: CR0.EM=1 -> #UD, else #NM
     SVC_AVX_TRAP = 78, // VEX vector ops under FP_TRAP: CR0.TS=1 -> #NM, else #UD
+    SVC_VM3D_HWVSYNC = 79, // EL0 Split-R/X vm3dmp HW-IRQ VSync trap; literal u64 guest RIP follows
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -345,6 +346,7 @@ enum {
     HC_APIC_TPR, // a[0] new TPR (bits 7:4): hybrid mode fast-path for CR8/TPR writes without TCG fallback
     HC_VMPORT, // a[0] port (0x5658), a[1] size, a[2] is write; syncs RAX/RCX/RDX/RBX/RBP/RSI/RDI directly with QEMU vmport (r[1]=1 handled, r[0]=EAX)
     HC_IPI_KICK, // a[0] bitmask of target vCPUs in engine needing batched hv_vcpus_exit (0 BQL); a[1] bitmask of targets off-engine needing TCG wake
+    HC_VM3D_HWVSYNC, // a[0] view, a[1] hook rip, a[5] cr3 -> r[0] target_rip (0=fallback single-step), r[1] push_rs_zero
 };
 
 // Stop reasons for HC_STOP.
