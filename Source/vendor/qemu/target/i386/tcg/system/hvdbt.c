@@ -549,15 +549,26 @@ static uint64_t hv_hostmem_gpa;
 void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size);
 void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size)
 {
-    if (!hv.engine || !hv_hostmem_gpa || !host_ptr || !size) {
+    EngineHandle *engine = __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE);
+    uint64_t base_gpa = qatomic_read(&hv_hostmem_gpa);
+    if (!engine || !base_gpa || !host_ptr || !size) {
         return;
     }
     uint64_t page = qemu_real_host_page_size();
     uint64_t aligned = (size + page - 1) & ~(page - 1);
-    bool ok = engine_remap_direct(hv.engine, hv_hostmem_gpa + offset, host_ptr, aligned);
+    /* Drop BQL while engine_remap_direct() parks active vCPUs so a vCPU
+     * blocked waiting on BQL in MMIO cannot deadlock the remap barrier. */
+    bool had_bql = bql_locked();
+    if (had_bql) {
+        bql_unlock();
+    }
+    bool ok = engine_remap_direct(engine, base_gpa + offset, host_ptr, aligned);
+    if (had_bql) {
+        bql_lock();
+    }
     if (!ok) {
         fprintf(stderr, "hvdbt: remap hostmem blob gpa=0x%llx size=0x%llx failed\n",
-                (unsigned long long)(hv_hostmem_gpa + offset), (unsigned long long)aligned);
+                (unsigned long long)(base_gpa + offset), (unsigned long long)aligned);
     }
 }
 
@@ -608,8 +619,8 @@ static void hvdbt_direct_commit(MemoryListener *listener)
         }
         if (!matched && hv_direct_del_q[d].size) {
             if (strcmp(hv_direct_del_q[d].name, "hostmem-background") == 0 &&
-                hv_hostmem_gpa == hv_direct_del_q[d].gpa) {
-                hv_hostmem_gpa = 0;
+                qatomic_read(&hv_hostmem_gpa) == hv_direct_del_q[d].gpa) {
+                qatomic_set(&hv_hostmem_gpa, 0);
             }
             engine_unmap_direct(hv.engine, hv_direct_del_q[d].gpa, hv_direct_del_q[d].size);
         }
@@ -621,7 +632,7 @@ static void hvdbt_direct_commit(MemoryListener *listener)
         bool done = engine_map_direct(hv.engine, hv_direct_add_q[a].gpa,
                                       hv_direct_add_q[a].host, hv_direct_add_q[a].size);
         if (done && strcmp(hv_direct_add_q[a].name, "hostmem-background") == 0) {
-            hv_hostmem_gpa = hv_direct_add_q[a].gpa;
+            qatomic_set(&hv_hostmem_gpa, hv_direct_add_q[a].gpa);
         }
         char line[120];
         snprintf(line, sizeof(line), "direct map of '%s' at 0x%llx: %s", hv_direct_add_q[a].name,
@@ -851,6 +862,9 @@ static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
     CPUState *cs = opaque;
     CPUX86State *env = cpu_env(cs);
     switch (msr) {
+    case MSR_TSC_AUX:
+        *value = env->tsc_aux;
+        return true;
     case MSR_IA32_MPERF:
         *value = x86_host_freq_read_mperf(cs->cpu_index);
         return true;
