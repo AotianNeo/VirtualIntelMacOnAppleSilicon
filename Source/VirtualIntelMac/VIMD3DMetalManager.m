@@ -484,15 +484,21 @@ static NSString *VIMD3DMetalNormalizeWholeDiskDevice(NSString *dev) {
 
 static NSDictionary *_Nullable VIMD3DMetalExtractPlistDictionary(NSData *data);
 
-static NSSet<NSString *> *VIMD3DMetalAttachedWholeDiskDevices(void) {
-    NSMutableSet<NSString *> *devices = [NSMutableSet new];
+static NSSet<NSString *> *_Nullable VIMD3DMetalAttachedWholeDiskDevices(void) {
     VIMSubprocessOutput *infoOut = VIMD3DMetalRunSubprocess(@"/usr/bin/hdiutil", @[@"info", @"-plist"], nil, @{@"LC_ALL": @"C"}, 15.0);
     if (infoOut.launchError || infoOut.timedOut || infoOut.exitCode != 0) {
-        return devices;
+        return nil;
     }
     NSDictionary *plist = VIMD3DMetalExtractPlistDictionary(infoOut.stdoutData);
-    NSArray *images = [plist[@"images"] isKindOfClass:NSArray.class] ? plist[@"images"] : nil;
-    for (id imgObj in images) {
+    if (![plist isKindOfClass:NSDictionary.class]) {
+        return nil;
+    }
+    id imagesObj = plist[@"images"];
+    if (imagesObj != nil && ![imagesObj isKindOfClass:NSArray.class]) {
+        return nil;
+    }
+    NSMutableSet<NSString *> *devices = [NSMutableSet new];
+    for (id imgObj in (NSArray *)imagesObj) {
         if (![imgObj isKindOfClass:NSDictionary.class]) continue;
         NSArray *entities = [((NSDictionary *)imgObj)[@"system-entities"] isKindOfClass:NSArray.class] ? ((NSDictionary *)imgObj)[@"system-entities"] : nil;
         for (id entObj in entities) {
@@ -1056,7 +1062,14 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
         [dirRelStack removeLastObject];
         NSString *absDir = relDir.length ? [canonicalRoot stringByAppendingPathComponent:relDir] : canonicalRoot;
 
-        NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:absDir error:nil];
+        NSError *dirErr = nil;
+        NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:absDir error:&dirErr];
+        if (!children) {
+            if (outFailureReason) {
+                *outFailureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.unsafe-symlink", @"Rejected unsafe symlink inside D3DMetal.framework (%@)."), relDir.length ? relDir : canonicalRoot.lastPathComponent];
+            }
+            return NO;
+        }
         for (NSString *child in children) {
             visitedEntries++;
             if (visitedEntries > kMaxEntries) {
@@ -1082,6 +1095,18 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
             }
 
             if (S_ISLNK(st.st_mode)) {
+                // First require the OS kernel's true POSIX realpath(childAbs) to resolve within canonicalRoot.
+                // This catches intermediate symlink/.. escapes (e.g. hop1 -> ../.., hop2 -> hop1/../..),
+                // dangling symlinks, and symlink loops directly via OS path resolution.
+                NSString *osReal = VIMD3DMetalRealpath(childAbs);
+                if (!osReal.length || !VIMD3DMetalPathIsWithinCanonicalRoot(osReal, canonicalRoot)) {
+                    if (outFailureReason) {
+                        *outFailureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.unsafe-symlink", @"Rejected unsafe symlink inside D3DMetal.framework (%@)."), childRel];
+                    }
+                    return NO;
+                }
+
+                // Also verify each symlink's raw target is non-absolute and relative hops never escape.
                 NSString *curRel = childRel;
                 NSString *curAbs = childAbs;
                 NSMutableSet<NSString *> *seenLinks = [NSMutableSet new];
@@ -1452,7 +1477,13 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
     if (backupURL) {
         [fm removeItemAtURL:backupURL error:nil];
     }
-    [self clearRecordedSelfTestFailure];
+    NSString *configuredNow = [self configuredFrameworkPath];
+    BOOL matchesConfigured = configuredNow.length &&
+        ([configuredNow isEqualToString:finalResult.frameworkPath] ||
+         [VIMD3DMetalRealpath(configuredNow) isEqualToString:VIMD3DMetalRealpath(finalResult.frameworkPath)]);
+    if (persistDefaults || matchesConfigured) {
+        [self clearRecordedSelfTestFailure];
+    }
     if (persistDefaults) {
         [NSUserDefaults.standardUserDefaults setObject:finalResult.frameworkPath forKey:VIMD3DMetalFrameworkPathDefaultsKey];
         VIMD3DMetalPostConfigurationChanged();
@@ -1630,6 +1661,10 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
     }
 
     NSSet<NSString *> *preAttachedDevices = VIMD3DMetalAttachedWholeDiskDevices();
+    if (!preAttachedDevices) {
+        if (error) *error = VIMD3DMetalMakeError(21, [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.dmg-mount-failed", @"Could not mount the selected disk image: %@"), @"hdiutil info failed"]);
+        return nil;
+    }
 
     NSData *acceptSLA = [@"Y\n" dataUsingEncoding:NSUTF8StringEncoding];
     VIMSubprocessOutput *attach = VIMD3DMetalRunSubprocess(

@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -642,12 +643,18 @@ class D3DMetalManagerTests(unittest.TestCase):
             res_esc = self.run_harness("validate", str(fw_esc), "27", "2", "0")
             self.assertFalse(res_esc["valid"], f"Escaping symlink must fail: {res_esc}")
 
-            # 2. Chained symlink escaping root
+            # 2. Chained symlink escaping root (including intermediate symlink/.. POSIX bypass — P0-R1)
             fw_chain = build_synthetic_framework_macho(root / "chain/D3DMetal.framework")
             (fw_chain / "Versions/A/hop1").symlink_to("..")
             (fw_chain / "Versions/A/hop2").symlink_to("hop1/../../../etc/hosts")
             res_chain = self.run_harness("validate", str(fw_chain), "27", "2", "0")
             self.assertFalse(res_chain["valid"], f"Chained escaping symlink must fail: {res_chain}")
+
+            fw_inter = build_synthetic_framework_macho(root / "inter/D3DMetal.framework")
+            (fw_inter / "Versions/A/hop1").symlink_to("../..")
+            (fw_inter / "Versions/A/hop2").symlink_to("hop1/../..")
+            res_inter = self.run_harness("validate", str(fw_inter), "27", "2", "0")
+            self.assertFalse(res_inter["valid"], f"Intermediate symlink/.. escape must fail: {res_inter}")
 
             # 3. Dangling symlink inside framework
             fw_dang = build_synthetic_framework_macho(root / "dang/D3DMetal.framework")
@@ -695,7 +702,9 @@ class D3DMetalManagerTests(unittest.TestCase):
             pre_dev = next(
                 e["dev-entry"] for e in plist["system-entities"] if e.get("dev-entry", "").startswith("/dev/disk")
             )
-            whole_dev = pre_dev.split("s")[0] if "s" in pre_dev.removeprefix("/dev/disk") else pre_dev
+            m_dev = re.match(r"^(/dev/disk\d+)", pre_dev)
+            assert m_dev is not None
+            whole_dev = m_dev.group(1)
             try:
                 # Place a broken symlink at destination to also verify P2-2 replacement
                 dest = root / "Runtime"

@@ -764,12 +764,18 @@ class D3DMetalPartialZipTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="chimera-pzip-hard-") as td:
             root = Path(td)
 
-            # 1. Chained symlink escape (P0-1)
+            # 1. Chained symlink escape (P0-1 & P0-R1 intermediate symlink/.. bypass)
             chain_zip = root / "chain.zip"
             with zipfile.ZipFile(chain_zip, "w") as zf:
                 add_framework_to_zip(zf, "D3DMetal.framework")
                 add_zip_symlink(zf, "D3DMetal.framework/Versions/A/hop1", "..")
                 add_zip_symlink(zf, "D3DMetal.framework/Versions/A/hop2", "hop1/../../../etc/hosts")
+
+            inter_zip = root / "inter-chain.zip"
+            with zipfile.ZipFile(inter_zip, "w") as zf:
+                add_framework_to_zip(zf, "D3DMetal.framework")
+                add_zip_symlink(zf, "D3DMetal.framework/Versions/A/hop1", "../..")
+                add_zip_symlink(zf, "D3DMetal.framework/Versions/A/hop2", "hop1/../..")
 
             # 2. Case-insensitive colliding entry paths (P0-1)
             coll_zip = root / "collision.zip"
@@ -847,6 +853,7 @@ class D3DMetalPartialZipTests(unittest.TestCase):
 
             with RangeTestServer({
                 "/chain.zip": chain_zip,
+                "/inter.zip": inter_zip,
                 "/coll.zip": coll_zip,
                 "/shadow.zip": shadow_zip,
                 "/bomb.zip": bomb_zip,
@@ -858,6 +865,11 @@ class D3DMetalPartialZipTests(unittest.TestCase):
                 r1 = self.run_harness("download", srv.url("/chain.zip"), str(root / "OutChain"))
                 self.assertFalse(r1["ok"])
                 self.assertEqual(r1["errorCode"], 108)
+
+                r1b = self.run_harness("download", srv.url("/inter.zip"), str(root / "OutInter"))
+                self.assertFalse(r1b["ok"])
+                self.assertEqual(r1b["errorCode"], 108)
+                self.assertFalse((root / "OutInter/D3DMetal.framework").exists())
 
                 r2 = self.run_harness("download", srv.url("/coll.zip"), str(root / "OutColl"))
                 self.assertFalse(r2["ok"])

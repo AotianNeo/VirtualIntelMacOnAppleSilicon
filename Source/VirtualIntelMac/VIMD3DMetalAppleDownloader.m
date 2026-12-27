@@ -34,7 +34,7 @@ static BOOL VIMIsAllowedAppleURL(NSURL *_Nullable url, BOOL allowBlank) {
 @interface VIMD3DMetalDownloadsWatcher ()
 @property(nonatomic, strong, readwrite) NSURL *directoryURL;
 @property(nonatomic, assign) _Atomic BOOL watchingAtomic;
-@property(nonatomic, assign) uint64_t watchGeneration;
+@property(nonatomic, assign) _Atomic uint64_t watchGenerationAtomic;
 @property(nonatomic, assign) int dirFD;
 @property(nonatomic, strong, nullable) dispatch_source_t vnodeSource;
 @property(nonatomic, strong, nullable) dispatch_source_t pollTimer;
@@ -140,7 +140,7 @@ static NSString *VIMFormatMTimeKey(const struct timespec *ts) {
 }
 
 - (void)scanDirectoryOnWatchQueueForGeneration:(uint64_t)generation {
-    if (!atomic_load(&_watchingAtomic) || self.watchGeneration != generation) return;
+    if (!atomic_load(&_watchingAtomic) || atomic_load(&_watchGenerationAtomic) != generation) return;
     NSString *dirPath = self.directoryURL.path;
     NSArray<NSString *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dirPath error:nil];
     NSMutableSet<NSString *> *stillPresent = [NSMutableSet new];
@@ -197,7 +197,7 @@ static NSString *VIMFormatMTimeKey(const struct timespec *ts) {
         void (^cb)(NSURL *) = self.onCandidateDMGDetected;
         if (cb) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (atomic_load(&self->_watchingAtomic)) {
+                if (atomic_load(&self->_watchingAtomic) && atomic_load(&self->_watchGenerationAtomic) == generation) {
                     cb(detectedURL);
                 }
             });
@@ -228,8 +228,7 @@ static NSString *VIMFormatMTimeKey(const struct timespec *ts) {
         }
 
         self.dirFD = fd;
-        self.watchGeneration += 1;
-        uint64_t gen = self.watchGeneration;
+        uint64_t gen = atomic_fetch_add(&self->_watchGenerationAtomic, 1ULL) + 1ULL;
         [self.baselineMTimeKeyByName removeAllObjects];
         [self.baselineMTimeKeyByName addEntriesFromDictionary:[self snapshotCandidateMTimesOnWatchQueue]];
         [self.candidateLastSizeByName removeAllObjects];
@@ -272,8 +271,8 @@ static NSString *VIMFormatMTimeKey(const struct timespec *ts) {
 
 - (void)stopWatching {
     atomic_store(&_watchingAtomic, NO);
+    atomic_fetch_add(&_watchGenerationAtomic, 1ULL);
     dispatch_sync(self.watchQueue, ^{
-        self.watchGeneration += 1;
         if (self.pollTimer) {
             dispatch_source_cancel(self.pollTimer);
             self.pollTimer = nil;
@@ -307,6 +306,7 @@ static void *kVIMDownloadProgressKVOContext = &kVIMDownloadProgressKVOContext;
 @property(nonatomic, strong) NSButton *forwardButton;
 @property(nonatomic, strong) NSButton *reloadButton;
 @property(nonatomic, strong) NSButton *openInBrowserButton;
+@property(nonatomic, strong) NSButton *closeSheetButton;
 @property(nonatomic, strong) NSTextField *pageHintLabel;
 @property(nonatomic, strong) NSView *downloadBar;
 @property(nonatomic, strong) NSProgressIndicator *downloadProgressBar;
@@ -401,17 +401,17 @@ static void *kVIMDownloadProgressKVOContext = &kVIMDownloadProgressKVOContext;
                                                   action:@selector(openCurrentInBrowser:)];
     self.openInBrowserButton.bezelStyle = NSBezelStyleRounded;
 
-    NSButton *closeButton = [NSButton buttonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")
+    self.closeSheetButton = [NSButton buttonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")
                                                target:self
                                                action:@selector(closeSheet:)];
-    closeButton.bezelStyle = NSBezelStyleRounded;
+    self.closeSheetButton.bezelStyle = NSBezelStyleRounded;
 
     NSView *spacer = [NSView new];
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
 
     NSStackView *toolbar = [NSStackView stackViewWithViews:@[
         self.backButton, self.forwardButton, self.reloadButton,
-        self.queryToggle, spacer, self.openInBrowserButton, closeButton
+        self.queryToggle, spacer, self.openInBrowserButton, self.closeSheetButton
     ]];
     toolbar.spacing = 8;
     toolbar.alignment = NSLayoutAttributeCenterY;
@@ -545,8 +545,14 @@ static void *kVIMDownloadProgressKVOContext = &kVIMDownloadProgressKVOContext;
 
 - (void)closeSheet:(id)sender {
     (void)sender;
+    if (self.importing) return;
     [self cancelActiveDownload];
     [self finishWithResult:nil error:nil dismissWindow:YES];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    return !self.importing;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -828,6 +834,7 @@ completionHandler:(void (^)(NSURL *_Nullable destination))completionHandler API_
 
     self.importing = YES;
     self.cancelDownloadButton.enabled = NO;
+    self.closeSheetButton.enabled = NO;
     self.downloadProgressBar.indeterminate = YES;
     [self.downloadProgressBar startAnimation:nil];
     self.downloadStatusLabel.stringValue = VIMLocalized(@"d3dmetal.apple.validating-importing", @"Validating and importing D3DMetal.framework (5/5 ARM64, 4.0 beta 4+)…");
@@ -840,6 +847,7 @@ completionHandler:(void (^)(NSURL *_Nullable destination))completionHandler API_
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         strongSelf.importing = NO;
+        strongSelf.closeSheetButton.enabled = YES;
         if (strongSelf.completed) return;
         if (result.valid && !error) {
             [strongSelf finishWithResult:result error:nil dismissWindow:YES];

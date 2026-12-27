@@ -513,7 +513,12 @@ def bundle_gpu_runtime(gpu_src: Path | None, runtime_dir: Path):
                 if not target_name.endswith('.dylib'):
                     continue
                 link_path = dest_lib / entry.name
-                if not link_path.exists() and not link_path.is_symlink():
+                if target_name == entry.name:
+                    resolved = entry.resolve()
+                    if resolved.is_file() and resolved.suffix == '.dylib' and not link_path.exists() and not link_path.is_symlink():
+                        shutil.copyfile(resolved, link_path)
+                        link_path.chmod(0o755)
+                elif not link_path.exists() and not link_path.is_symlink():
                     os.symlink(target_name, link_path)
             elif entry.is_file() and entry.suffix == '.dylib':
                 dest_file = dest_lib / entry.name

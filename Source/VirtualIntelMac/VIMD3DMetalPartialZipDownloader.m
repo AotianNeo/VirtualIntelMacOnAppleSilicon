@@ -1379,9 +1379,11 @@ static BOOL VIMIsFatalPreflightError(NSError *_Nullable err) {
     const uint8_t *cd = (const uint8_t *)cdData.bytes;
     size_t cdLen = cdData.length;
     size_t pos = 0;
+    uint64_t parsedEntryCount = 0;
 
     while (pos <= cdLen && (cdLen - pos) >= 46u) {
         if (VIMReadLE32(cd + pos) != kZipSigCDFH) break;
+        parsedEntryCount++;
 
         uint16_t verMadeBy = VIMReadLE16(cd + pos + 4);
         uint16_t flags = VIMReadLE16(cd + pos + 8);
@@ -1509,7 +1511,11 @@ static BOOL VIMIsFatalPreflightError(NSError *_Nullable err) {
         pos = nextPos;
     }
 
-    (void)entryCount;
+    BOOL checkEntryCount = (locatorPtr != NULL || entryCount != 0xFFFFu);
+    if (pos != cdLen || (checkEntryCount && parsedEntryCount != entryCount)) {
+        if (error) *error = VIMPartialZipError(VIMD3DMetalPartialZipErrorCorruptZip, VIMLocalized(@"d3dmetal.pzip.corrupt-cd", @"ZIP Central Directory bounds are invalid."));
+        return nil;
+    }
     return cdData;
 }
 

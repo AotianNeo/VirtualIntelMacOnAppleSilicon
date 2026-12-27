@@ -593,7 +593,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     }
 }
 
-- (void)setBusyState:(BOOL)busy message:(nullable NSString *)message {
+- (void)setBusyState:(BOOL)busy message:(nullable NSString *)message drainDeferred:(BOOL)drainDeferred {
     self.busy = busy;
     if (busy) {
         [self.spinner startAnimation:nil];
@@ -603,12 +603,16 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         if (message.length) self.footerStatusLabel.stringValue = message;
     }
     [self updateButtons];
-    if (!busy && self.deferredDetectedDMGURL && self.window.visible) {
+    if (!busy && drainDeferred && self.deferredDetectedDMGURL && self.window.visible) {
         NSURL *queuedURL = self.deferredDetectedDMGURL;
         self.deferredDetectedDMGURL = nil;
         self.watchDownloadsStatusLabel.stringValue = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.apple.watch-detected", @"Detected %@ — importing…"), queuedURL.lastPathComponent];
         [self performDMGImportFromURL:queuedURL];
     }
+}
+
+- (void)setBusyState:(BOOL)busy message:(nullable NSString *)message {
+    [self setBusyState:busy message:message drainDeferred:!busy];
 }
 
 - (void)updateButtons {
@@ -861,7 +865,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         }
         strongSelf.partialZipURLField.stringValue = latest.enclosureURL.absoluteString ?: @"";
         NSString *feedLabel = latest.title.length ? latest.title : (latest.shortVersion ?: @"CrossOver");
-        [strongSelf setBusyState:NO message:nil];
+        // Keep busy=YES across the transition so deferred DMG imports cannot race with Partial ZIP.
         [strongSelf runPartialZipInstallFromURL:latest.enclosureURL sourceSummary:feedLabel];
     }];
     [self updateButtons];
@@ -898,9 +902,9 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         strongSelf.activePartialZipDownloader = nil;
         [strongSelf.partialZipProgressBar stopAnimation:nil];
         strongSelf.partialZipProgressBar.hidden = YES;
-        [strongSelf setBusyState:NO message:nil];
 
         if (result.validation.valid && !error) {
+            [strongSelf setBusyState:NO message:nil drainDeferred:NO];
             NSString *transferred = [NSByteCountFormatter stringFromByteCount:(long long)result.bytesTransferred countStyle:NSByteCountFormatterCountStyleFile];
             NSString *total = [NSByteCountFormatter stringFromByteCount:(long long)result.archiveSize countStyle:NSByteCountFormatterCountStyleFile];
             strongSelf.partialZipStatusLabel.textColor = NSColor.systemGreenColor;
@@ -911,6 +915,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
             [strongSelf runSelfTest:nil];
             return;
         }
+        [strongSelf setBusyState:NO message:nil];
 
         if (error.domain == VIMD3DMetalPartialZipErrorDomain && error.code == VIMD3DMetalPartialZipErrorCancelled) {
             strongSelf.partialZipStatusLabel.textColor = NSColor.secondaryLabelColor;
@@ -955,8 +960,8 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     [VIMD3DMetalManager importFromDMGAtURL:dmgURL completion:^(VIMD3DMetalValidationResult *result, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        [strongSelf setBusyState:NO message:nil];
         if (error || !result.valid) {
+            [strongSelf setBusyState:NO message:nil];
             [strongSelf refreshStatus];
             NSAlert *alert = [NSAlert new];
             alert.alertStyle = NSAlertStyleWarning;
@@ -966,6 +971,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
             VIMPresentAlert(alert, strongSelf.window, nil);
             return;
         }
+        [strongSelf setBusyState:NO message:nil drainDeferred:NO];
         strongSelf.lastSelfTest = nil;
         [strongSelf refreshStatus];
         [strongSelf runSelfTest:nil];
@@ -1058,12 +1064,13 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
                                        completion:^(VIMD3DMetalValidationResult *result, NSError *error) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
-            [strongSelf setBusyState:NO message:nil];
             if (error || !result.valid) {
+                [strongSelf setBusyState:NO message:nil];
                 [strongSelf refreshStatus];
                 VIMPresentError(error, strongSelf.window);
                 return;
             }
+            [strongSelf setBusyState:NO message:nil drainDeferred:NO];
             strongSelf.lastSelfTest = nil;
             [strongSelf refreshStatus];
             [strongSelf runSelfTest:nil];
