@@ -223,15 +223,28 @@ static uint32_t aot_compute_record_xxh32(const AotDiskRecordHeader *hdr,
 // AOT_EMITTER_EPOCH.
 static uint64_t aot_build_id(void) {
 #ifdef __APPLE__
+    static const unsigned char anchor = 0;
     Dl_info info;
-    if (!dladdr((const void *)aot_build_id, &info) || !info.dli_fbase)
+    if (!dladdr(&anchor, &info) || !info.dli_fbase)
         return 0;
     const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
-    const struct load_command *lc = (const struct load_command *)(mh + 1);
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        if (lc->cmd == LC_UUID)
-            return aot_xxh64(((const struct uuid_command *)lc)->uuid, 16, AOT_XXH_ABI_SEED);
-        lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+    if (mh->magic != MH_MAGIC_64)
+        return 0;
+    const uint8_t *cmds = (const uint8_t *)(mh + 1);
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < mh->ncmds && mh->sizeofcmds - off >= sizeof(struct load_command); i++) {
+        struct load_command lc;
+        memcpy(&lc, cmds + off, sizeof(lc));
+        if (lc.cmdsize < sizeof(struct load_command) || lc.cmdsize > mh->sizeofcmds - off)
+            break;
+        if (lc.cmd == LC_UUID) {
+            if (lc.cmdsize < sizeof(struct uuid_command))
+                return 0;
+            struct uuid_command uc;
+            memcpy(&uc, cmds + off, sizeof(uc));
+            return aot_xxh64(uc.uuid, sizeof(uc.uuid), AOT_XXH_ABI_SEED);
+        }
+        off += lc.cmdsize;
     }
 #endif
     return 0;

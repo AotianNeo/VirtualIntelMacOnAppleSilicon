@@ -3,8 +3,9 @@
 // A second run of the same build has to print the same one.
 #include "../Sources/CEngine/aot_cache.c"
 
-volatile int build = BUILD;
+__attribute__((used)) volatile int build = BUILD;
 
 int main(void) {
+    (void)build;
     printf("%016llx\n", (unsigned long long)aot_compute_abi_hash(0, 0));
 }
