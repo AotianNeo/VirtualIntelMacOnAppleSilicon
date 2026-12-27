@@ -2564,7 +2564,7 @@ void tr_set_lock_hooks(void (*unlock)(void *), void (*relock)(void *), void *ctx
 static bool is_monitor_or_stop_op(u8 op) {
     switch (op) {
         case OP_BAD: case OP_UD:
-        case OP_SERIALIZE: case OP_RDRAND:
+        case OP_SERIALIZE: case OP_RDRAND: case OP_RDPID:
         case OP_SYSCALL: case OP_SYSRET: case OP_IRET: case OP_INT: case OP_INT3:
         case OP_HLT: case OP_CPUID: case OP_RDTSC: case OP_RDTSCP:
         case OP_RDMSR: case OP_WRMSR: case OP_CLI: case OP_STI:
@@ -2580,7 +2580,7 @@ static bool is_monitor_or_stop_op(u8 op) {
 }
 
 static inline bool is_uncond_term_op(u8 op) {
-    return op == OP_JMP || op == OP_JMPI || op == OP_RET || op == OP_BAD || op == OP_UD || op == OP_IRET || op == OP_SERIALIZE;
+    return op == OP_JMP || op == OP_JMPI || op == OP_RET || op == OP_BAD || op == OP_UD || op == OP_IRET;
 }
 
 static int idx_of_rip(const Insn *list, int count, u64 target) {

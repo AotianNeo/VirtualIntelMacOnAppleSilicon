@@ -305,7 +305,9 @@ enum {
     SVC_NM = 76, // #NM (vector 7) at rip_here(c->elr - 4)
     SVC_SIMD_TRAP = 77, // MMX/SSE/AES/SHA/LDMXCSR/STMXCSR under FP_TRAP: CR0.EM=1 -> #UD, else #NM
     SVC_AVX_TRAP = 78, // VEX vector ops under FP_TRAP: CR0.TS=1 -> #NM, else #UD
-    SVC_RDRAND = 79, // x16: 0=RDRAND 1=RDSEED, x17: operand size (2,4,8); returns value in x16, updates flags (CF=1, rest=0)
+    SVC_RDRAND = 79, // x16: 0=RDRAND 1=RDSEED, x17: operand size (2,4,8); returns value in x16, updates flags (CF=0/1, rest=0)
+    SVC_RDPID = 80, // returns IA32_TSC_AUX (32-bit zero-extended) in x16 without touching flags
+    SVC_XGETBV1 = 81, // ECX=1 XGETBV: checks CPUID.(0DH,1):EAX[2] (#GP(0) if absent) and returns XCR0 in EAX:EDX
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -346,6 +348,7 @@ enum {
     HC_APIC_TPR, // a[0] new TPR (bits 7:4): hybrid mode fast-path for CR8/TPR writes without TCG fallback
     HC_VMPORT, // a[0] port (0x5658), a[1] size, a[2] is write; syncs RAX/RCX/RDX/RBX/RBP/RSI/RDI directly with QEMU vmport (r[1]=1 handled, r[0]=EAX)
     HC_IPI_KICK, // a[0] bitmask of target vCPUs in engine needing batched hv_vcpus_exit (0 BQL); a[1] bitmask of targets off-engine needing TCG wake
+    HC_RDRAND, // a[0] operand size (2,4,8); r[0] CSPRNG value, r[1] 1 on success (CF=1) or 0 on failure (CF=0)
 };
 
 // Stop reasons for HC_STOP.
@@ -746,7 +749,11 @@ typedef struct {
     uint32_t adopt_pending_mask;
     uint32_t synic_valid;
     uint32_t pad_u32;
-    uint32_t pad_align[8]; // 384 bytes (6 cache lines)
+    uint64_t handoff_next_exp_ns[4];
+    uint64_t adopt_next_exp_ns[4];
+    uint32_t handoff_next_exp_mask;
+    uint32_t adopt_next_exp_mask;
+    uint32_t pad_align[6]; // 448 bytes (7 cache lines)
 } HvStimerHandoff __attribute__((aligned(64)));
 
 typedef struct {
@@ -772,6 +779,7 @@ typedef struct {
     uint64_t pending_guest_os_id;
     uint64_t pending_hypercall_msr;
     uint64_t pending_ref_tsc_msr;
+    uint64_t part_sync_gen_os_id_zero; // latest seq where host wrote guest_os_id == 0 (preserves mandatory hypercall disable across 0->nonzero coalescing)
     // Per-vCPU STIMER0..3 & SynIC handoff/adoption mailbox (keeps EngineCtx small).
     HvStimerHandoff stimer_handoff[MAX_VCPUS];
 } HvSharedBlock;

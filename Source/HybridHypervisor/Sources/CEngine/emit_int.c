@@ -3211,8 +3211,9 @@ void emit_int(const Insn *in, int live) {
             E(0xD5033FDFu); // isb
             break;
         case OP_RDPID:
-            // Match SVC_RDTSCP: IA32_TSC_AUX is 0; w-form zero-extends into 64-bit guest GPR without touching flags.
-            mov_reg(0, in->rm, XZR);
+            // Returns IA32_TSC_AUX (zero-extended to 64-bit) without touching flags.
+            svc(SVC_RDPID);
+            mov_reg(0, in->rm, S0);
             break;
         case OP_RDRAND:
             movimm(S0, (u64)in->sub); // 0=RDRAND, 1=RDSEED

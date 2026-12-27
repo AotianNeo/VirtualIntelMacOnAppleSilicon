@@ -182,7 +182,8 @@ typedef struct {
     uint64_t synic_simp;
     uint64_t synic_sint[16];
     uint32_t synic_valid;
-    uint32_t pad;
+    uint32_t next_exp_mask;
+    uint64_t next_exp_ns[4];
 } EngineHvStimerState;
 void engine_get_hv_stimer_handoff(EngineHandle *engine, EngineHvStimerState *out);
 void engine_set_hv_stimer_adopt(EngineHandle *engine, const EngineHvStimerState *state);
@@ -273,6 +274,7 @@ void engine_hv_set_stimer_adopt_priv(void *priv, uint32_t cpu_index, const Engin
 bool engine_ctx_has_fast_ipi(void *ctx);
 bool engine_ctx_wake_due(void *ctx, uint64_t guest_cnt);
 void engine_spin_hint(void);
+bool engine_csprng_fill(void *out, size_t bytes);
 bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint32_t *note_ring, uint64_t *note_summary, uint64_t gpa, uint64_t bytes);
 void *engine_test_shared_ram(uint64_t bytes);
 

@@ -202,7 +202,7 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
         }                                                                                                              \
     } while (0)
 #define IMMSZ(s) ((s) == 8 ? 4 : (s))
-#define BADUD(msg) do { in->op = OP_UD; in->sub = 0; in->why = msg; } while (0)
+#define BADUD(msg) do { in->op = OP_UD; in->sub = 0; in->writes = 0; in->why = msg; } while (0)
     // A byte-register number 4-7 without any REX prefix means ah, ch, dh, bh.
 #define MARK_HIGH()                                                                                                    \
     do {                                                                                                               \
@@ -1035,8 +1035,8 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 in->sub = 0;
                 in->writes = F_ARITH;
             } else if ((in->reg & 7) == 7 && in->rm_reg) {
-                if (last_mand == 0xF3 && !p66 && !in->lock) {
-                    // F3 0F C7 /7: RDPID (32-bit zero-extended IA32_TSC_AUX, no flags modified).
+                if (last_mand == 0xF3 && !in->lock) {
+                    // F3 0F C7 /7: RDPID (ignores 66H prefix per Intel SDM; 32-bit zero-extended IA32_TSC_AUX, no flags modified).
                     in->op = OP_RDPID;
                     in->rep = 0;
                     w = tr_compat ? 4 : 8;
@@ -1794,6 +1794,9 @@ bool insn_is_terminator(const Insn *in) {
         case OP_CPUID:
         case OP_RDTSC:
         case OP_RDTSCP:
+        case OP_SERIALIZE:
+        case OP_RDRAND:
+        case OP_RDPID:
         case OP_RDMSR:
         case OP_WRMSR:
         case OP_MOV_CR:
@@ -1815,6 +1818,8 @@ bool insn_is_terminator(const Insn *in) {
         case OP_FXSAVE:
         case OP_FXRSTOR:
             return true;
+        case OP_EXT:
+            return ext_insn_is_heavy_terminator(in);
         default:
             return false;
     }

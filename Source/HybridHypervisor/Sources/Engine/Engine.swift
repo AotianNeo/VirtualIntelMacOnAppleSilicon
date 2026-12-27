@@ -69,6 +69,7 @@ public enum RunOutcome: Equatable, Sendable {
 final class CodeCacheGate: @unchecked Sendable {
     let condition = NSCondition()
     var inside = 0
+    var insideThreads: [UInt: Int] = [:]
     var flushing = false
     var flushGeneration: UInt64 = 0
     var engines: [Engine] = []
@@ -100,15 +101,23 @@ final class CodeCacheGate: @unchecked Sendable {
     }
 
     func enter() {
+        let tid = UInt(bitPattern: pthread_self())
         condition.lock()
         while flushing { condition.wait() }
         inside += 1
+        insideThreads[tid, default: 0] += 1
         condition.unlock()
     }
 
     func leave() {
+        let tid = UInt(bitPattern: pthread_self())
         condition.lock()
         inside -= 1
+        if let n = insideThreads[tid], n > 1 {
+            insideThreads[tid] = n - 1
+        } else {
+            insideThreads.removeValue(forKey: tid)
+        }
         condition.broadcast()
         condition.unlock()
     }
@@ -1199,6 +1208,15 @@ public final class Engine {
             if tcgWakeMask != 0 {
                 machine?.apicFastIpiWake(tcgWakeMask)
             }
+        case Int(HC_RDRAND):
+            let rawSz = Int(c.pointee.req_a.0)
+            let sz = (rawSz == 2 || rawSz == 4 || rawSz == 8) ? rawSz : 8
+            var rnd: UInt64 = 0
+            let ok = withUnsafeMutableBytes(of: &rnd) { buf in
+                engine_csprng_fill(buf.baseAddress, sz)
+            }
+            c.pointee.req_r.0 = ok ? rnd : 0
+            c.pointee.req_r.1 = ok ? 1 : 0
         case Int(HC_BOUNDARY):
             if !options.hybrid && severalVCPUs && machine?.shouldStopRun != true { // a cache reset keeps this vCPU in the monitor; an explicit machine stop does not
                 gate.leave()
@@ -1405,20 +1423,41 @@ public final class Engine {
         for frame in stride(from: startFrame, to: endFrame, by: 1) where pageInfo[Int(frame)] & UInt8(PI_RAM) != 0 {
             return false
         }
+        let caller = UInt(bitPattern: pthread_self())
         gate.condition.lock()
+        while gate.flushing { gate.condition.wait() }
+        gate.flushing = true
         let engines = gate.engines
         for engine in engines { engine.ctx.pointee.direct_flush = 1 }
+        let selfInside = gate.insideThreads[caller] ?? 0
+        while gate.inside > selfInside {
+            for engine in engines { engine.requestBoundary() }
+            gate.condition.wait(until: Date(timeIntervalSinceNow: 0.001))
+        }
         gate.condition.unlock()
-        for engine in engines { engine.interruptRequested() }
+        defer {
+            gate.condition.lock()
+            gate.flushing = false
+            gate.condition.broadcast()
+            gate.condition.unlock()
+        }
+        var hadDirect = false
+        for frame in stride(from: startFrame, to: endFrame, by: 1) {
+            if pageInfo[Int(frame)] & UInt8(PI_DIRECT) != 0 { hadDirect = true; break }
+        }
         let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
         let rcUnmap = hv_vm_unmap(gpa, Int(bytes))
+        if rcUnmap != HV_SUCCESS && hadDirect {
+            // Leave PI_DIRECT intact while the previous stage-2 mapping remains live.
+            return false
+        }
         let rcMap = hv_vm_map(host, gpa, Int(bytes), rwx)
         if rcMap == HV_SUCCESS {
             for frame in stride(from: startFrame, to: endFrame, by: 1) { pageInfo[Int(frame)] |= UInt8(PI_DIRECT) }
         } else {
             for frame in stride(from: startFrame, to: endFrame, by: 1) { pageInfo[Int(frame)] &= ~UInt8(PI_DIRECT) }
         }
-        return rcUnmap == HV_SUCCESS && rcMap == HV_SUCCESS
+        return rcMap == HV_SUCCESS
     }
 
     public func forgetAll() {

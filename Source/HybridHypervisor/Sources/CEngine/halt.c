@@ -97,10 +97,12 @@ void engine_burst_resume(void) {
     os_unfair_lock_unlock(&lock);
     if (!cur)
         return;
+    if (os_workgroup_join(cur, &token) != 0)
+        return;
     counted = true;
-    joined = os_workgroup_join(cur, &token) == 0;
+    joined = true;
     os_unfair_lock_lock(&lock);
-    if (running++ == 0 && joined) {
+    if (running++ == 0) {
         uint64_t now = mach_absolute_time();
         (void)os_workgroup_interval_start(cur, now, now + dl, NULL);
     }
