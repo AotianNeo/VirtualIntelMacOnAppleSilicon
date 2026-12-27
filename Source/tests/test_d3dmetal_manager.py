@@ -282,11 +282,31 @@ int main(int argc, const char *argv[]) {
                 @"exists": @(c.exists),
                 @"hasARM64": @(c.hasARM64),
                 @"hasX86_64": @(c.hasX86_64),
+                @"arm64HeaderParsed": @(c.arm64HeaderParsed),
                 @"arm64SliceOffset": @(c.arm64SliceOffset),
                 @"sourceVersionDecimal": @(c.sourceVersionDecimal),
                 @"sourceVersionDisplay": c.sourceVersionDisplay ?: @"",
                 @"hasMinOS": @(c.hasMinOS),
                 @"minOSString": c.minOSString ?: @"",
+            });
+            return 0;
+        }
+
+        if ([cmd isEqualToString:@"selftest-persistence"] && argc == 3) {
+            NSString *fwPath = @(argv[2]);
+            [VIMD3DMetalManager clearRecordedSelfTestFailure];
+            NSString *before = [VIMD3DMetalManager lastSelfTestFailureForFrameworkAtPath:fwPath];
+            VIMD3DMetalSelfTestResult *failRes = [VIMD3DMetalManager runInProcessSelfTestForFrameworkAtPath:fwPath libraryPath:@"/nonexistent/libd3dmetal-native.dylib"];
+            [VIMD3DMetalManager recordSelfTestResult:failRes forFrameworkAtPath:fwPath];
+            NSString *afterFail = [VIMD3DMetalManager lastSelfTestFailureForFrameworkAtPath:fwPath];
+            NSString *otherPath = [VIMD3DMetalManager lastSelfTestFailureForFrameworkAtPath:@"/tmp/other/D3DMetal.framework"];
+            [VIMD3DMetalManager clearRecordedSelfTestFailure];
+            NSString *afterClear = [VIMD3DMetalManager lastSelfTestFailureForFrameworkAtPath:fwPath];
+            EmitJSON(@{
+                @"before": before ?: @"",
+                @"afterFail": afterFail ?: @"",
+                @"otherPath": otherPath ?: @"",
+                @"afterClear": afterClear ?: @"",
             });
             return 0;
         }
@@ -598,12 +618,139 @@ class D3DMetalManagerTests(unittest.TestCase):
             time.sleep(0.4)
             final = watch_dir / "Evaluation_environment_for_Windows_games_4.0b4.dmg"
             partial.rename(final)
+            # Simulate active incremental writes after rename; watcher must wait for 1.5s quiet window
+            for chunk in (b"-chunk1", b"-chunk2", b"-chunk3"):
+                time.sleep(0.35)
+                with final.open("ab") as f:
+                    f.write(chunk)
 
             stdout, _ = proc.communicate(timeout=12)
             self.assertEqual(proc.returncode, 0)
             res = json.loads(stdout)
             self.assertTrue(res["ok"], f"Watcher failed to detect completed DMG: {res}")
             self.assertEqual(Path(res["detectedPath"]).resolve(), final.resolve())
+            self.assertEqual(final.read_bytes(), b"fake-dmg-bytes-chunk1-chunk2-chunk3")
+
+    def test_security_symlink_containment_and_dmg_escape_rejection(self) -> None:
+        before_mounts = hdiutil_attached_images()
+        with tempfile.TemporaryDirectory(prefix="chimera-d3dm-symsec-") as td:
+            root = Path(td)
+
+            # 1. Direct escaping symlink inside framework
+            fw_esc = build_synthetic_framework_macho(root / "esc/D3DMetal.framework")
+            (fw_esc / "Versions/A/escape").symlink_to("../../../../../etc/hosts")
+            res_esc = self.run_harness("validate", str(fw_esc), "27", "2", "0")
+            self.assertFalse(res_esc["valid"], f"Escaping symlink must fail: {res_esc}")
+
+            # 2. Chained symlink escaping root
+            fw_chain = build_synthetic_framework_macho(root / "chain/D3DMetal.framework")
+            (fw_chain / "Versions/A/hop1").symlink_to("..")
+            (fw_chain / "Versions/A/hop2").symlink_to("hop1/../../../etc/hosts")
+            res_chain = self.run_harness("validate", str(fw_chain), "27", "2", "0")
+            self.assertFalse(res_chain["valid"], f"Chained escaping symlink must fail: {res_chain}")
+
+            # 3. Dangling symlink inside framework
+            fw_dang = build_synthetic_framework_macho(root / "dang/D3DMetal.framework")
+            (fw_dang / "Versions/A/dangling").symlink_to("does-not-exist")
+            res_dang = self.run_harness("validate", str(fw_dang), "27", "2", "0")
+            self.assertFalse(res_dang["valid"], f"Dangling symlink must fail: {res_dang}")
+
+            # 4. Symlink loop inside framework
+            fw_loop = build_synthetic_framework_macho(root / "loop/D3DMetal.framework")
+            (fw_loop / "Versions/A/a").symlink_to("b")
+            (fw_loop / "Versions/A/b").symlink_to("a")
+            res_loop = self.run_harness("validate", str(fw_loop), "27", "2", "0")
+            self.assertFalse(res_loop["valid"], f"Symlink loop must fail: {res_loop}")
+
+            # 5. DMG containing a symlink pointing to an external framework outside the DMG
+            ext_fw = build_synthetic_framework_macho(root / "external/D3DMetal.framework")
+            evil_dmg_stage = root / "evil-dmg-stage"
+            (evil_dmg_stage / "redist/lib/external").mkdir(parents=True)
+            (evil_dmg_stage / "redist/lib/external/D3DMetal.framework").symlink_to(ext_fw)
+            evil_dmg = root / "EvilSymlink.dmg"
+            create_readonly_dmg(evil_dmg_stage, evil_dmg, "EvilSym")
+
+            res_dmg = self.run_harness("import-dmg", str(evil_dmg), str(root / "RuntimeEvil"))
+            self.assertFalse(res_dmg["ok"], f"DMG symlink escape must fail: {res_dmg}")
+            self.assertFalse((root / "RuntimeEvil/D3DMetal.framework").exists())
+
+        after_mounts = hdiutil_attached_images()
+        self.assertEqual(after_mounts - before_mounts, set())
+
+    def test_preexisting_dmg_mount_preserved_and_broken_dest_symlink_replaced(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="chimera-d3dm-premount-") as td:
+            root = Path(td)
+            stage = root / "stage"
+            build_synthetic_framework_macho(stage / "redist/lib/external/D3DMetal.framework")
+            dmg = root / "PreMounted.dmg"
+            create_readonly_dmg(stage, dmg, "PreMount4b4")
+
+            # Pre-attach the DMG externally
+            attach_proc = subprocess.run(
+                ["hdiutil", "attach", "-readonly", "-nobrowse", "-noverify", "-noautoopen", "-plist", str(dmg)],
+                capture_output=True,
+                check=True,
+            )
+            plist = plistlib.loads(attach_proc.stdout)
+            pre_dev = next(
+                e["dev-entry"] for e in plist["system-entities"] if e.get("dev-entry", "").startswith("/dev/disk")
+            )
+            whole_dev = pre_dev.split("s")[0] if "s" in pre_dev.removeprefix("/dev/disk") else pre_dev
+            try:
+                # Place a broken symlink at destination to also verify P2-2 replacement
+                dest = root / "Runtime"
+                dest.mkdir()
+                (dest / "D3DMetal.framework").symlink_to("/nonexistent/broken/target")
+
+                res = self.run_harness("import-dmg", str(dmg), str(dest))
+                self.assertTrue(res["ok"], f"Import over broken symlink & pre-mounted DMG failed: {res}")
+                self.assertTrue((dest / "D3DMetal.framework").is_dir())
+                self.assertFalse((dest / "D3DMetal.framework").is_symlink())
+
+                # Verify our pre-existing mount was NOT detached by importFrameworkFromDMGAtURL:
+                info_proc = subprocess.run(["hdiutil", "info", "-plist"], capture_output=True, check=True)
+                still_attached = any(
+                    e.get("dev-entry", "").startswith(whole_dev)
+                    for img in plistlib.loads(info_proc.stdout).get("images", [])
+                    for e in img.get("system-entities", [])
+                )
+                self.assertTrue(still_attached, "Pre-existing DMG mount was unexpectedly detached!")
+            finally:
+                subprocess.run(["hdiutil", "detach", "-force", "-quiet", whole_dev], check=False)
+
+    def test_macho_load_command_overflow_and_fat_unparsed_arm64_and_selftest_persistence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="chimera-d3dm-edge-") as td:
+            root = Path(td)
+
+            # 1. Malformed Mach-O with cmdsize=0xFFFFFFF0 (uint32 overflow regression - P1-9)
+            bad_cmd = struct.pack("<II", 0x1, 0xFFFFFFF0) + b"\x00" * 16
+            bad_hdr = struct.pack("<IIIIIIII", MH_MAGIC_64, CPU_TYPE_ARM64, 0, 6, 2, len(bad_cmd), 0, 0)
+            bad_path = root / "overflow.macho"
+            bad_path.write_bytes(bad_hdr + bad_cmd)
+            res_ov = self.run_harness("inspect-mem", str(bad_path))
+            self.assertTrue(res_ov["hasARM64"])
+            self.assertEqual(res_ov["sourceVersionDecimal"], 0)
+
+            # 2. Universal Fat Mach-O where x86_64 (source 32.47) precedes arm64 slice beyond 64 KiB buffer (P2-1)
+            x86_slice = make_thin_macho(CPU_TYPE_X86_64, source_ver=(32, 47), minos=(14, 0, 0), pad_bytes=70000)
+            arm_slice = make_thin_macho(CPU_TYPE_ARM64, source_ver=(44, 5), minos=(27, 0, 0), pad_bytes=4096)
+            fat_bytes = make_fat_macho([(CPU_TYPE_X86_64, 3, x86_slice), (CPU_TYPE_ARM64, 0, arm_slice)])
+            trunc_path = root / "trunc-fat.macho"
+            trunc_path.write_bytes(fat_bytes[:65536])
+            res_trunc = self.run_harness("inspect-mem", str(trunc_path))
+            self.assertTrue(res_trunc["hasARM64"])
+            self.assertTrue(res_trunc["hasX86_64"])
+            self.assertFalse(res_trunc["arm64HeaderParsed"])
+            self.assertEqual(res_trunc["sourceVersionDecimal"], 0, "Must NOT inherit x86_64 sourceVersion for unparsed arm64 slice")
+            self.assertGreaterEqual(res_trunc["arm64SliceOffset"], 65536)
+
+            # 3. Self-test failure persistence round-trip (P2-4)
+            fw_ok = build_synthetic_framework_macho(root / "ok/D3DMetal.framework")
+            pers = self.run_harness("selftest-persistence", str(fw_ok))
+            self.assertEqual(pers["before"], "")
+            self.assertTrue(len(pers["afterFail"]) > 0)
+            self.assertEqual(pers["otherPath"], "")
+            self.assertEqual(pers["afterClear"], "")
 
     @unittest.skipUnless(CROSSOVER_4B4.is_dir(), "Requires real 4.0b4 framework for live self-test")
     def test_isolated_self_test_live(self) -> None:

@@ -17,15 +17,20 @@ NSString *const VIMD3DMetalFrameworkPathDefaultsKey = @"VIMD3DMetalFrameworkPath
 NSErrorDomain const VIMD3DMetalErrorDomain = @"VirtualIntelMac.D3DMetal";
 const uint64_t VIMD3DMetalMinimumSourceVersionDecimal = 44005000000000ULL;
 
+static NSString *const kVIMSelfTestFailedPathDefaultsKey = @"VIMD3DMetalSelfTestFailedPath";
+static NSString *const kVIMSelfTestFailureMessageDefaultsKey = @"VIMD3DMetalSelfTestFailureMessage";
+
 static const uint32_t kVIMExpectedDXNABIVersion = 1u;
 static const NSUInteger kVIMMaxLoadCommandBytes = 4u * 1024u * 1024u;
 static const NSUInteger kVIMMaxNestedDMGDepth = 2u;
+static const NSUInteger kVIMMaxSymlinkDepth = 16u;
 
 @interface VIMD3DMetalBinaryCheck ()
 @property(nonatomic, copy, readwrite) NSString *relativePath;
 @property(nonatomic, readwrite) BOOL exists;
 @property(nonatomic, readwrite) BOOL hasARM64;
 @property(nonatomic, readwrite) BOOL hasX86_64;
+@property(nonatomic, readwrite) BOOL arm64HeaderParsed;
 @property(nonatomic, readwrite) uint64_t arm64SliceOffset;
 @property(nonatomic, readwrite) uint64_t arm64SliceSize;
 @property(nonatomic, readwrite) uint64_t sourceVersionDecimal;
@@ -175,12 +180,12 @@ typedef struct {
 static void VIMD3DMetalParseLoadCommands(const uint8_t *cmdBuf, uint32_t ncmds, uint32_t sizeofcmds, BOOL swap, VIMMachOSliceInfo *info) {
     uint32_t pos = 0;
     for (uint32_t i = 0; i < ncmds; i++) {
-        if (pos + sizeof(struct load_command) > sizeofcmds) break;
+        if (sizeof(struct load_command) > sizeofcmds - pos) break;
         struct load_command lc;
         memcpy(&lc, cmdBuf + pos, sizeof(lc));
         uint32_t cmd = swap ? OSSwapInt32(lc.cmd) : lc.cmd;
         uint32_t cmdsize = swap ? OSSwapInt32(lc.cmdsize) : lc.cmdsize;
-        if (cmdsize < sizeof(struct load_command) || pos + cmdsize > sizeofcmds) break;
+        if (cmdsize < sizeof(struct load_command) || cmdsize > sizeofcmds - pos) break;
 
         if (cmd == LC_SOURCE_VERSION && cmdsize >= sizeof(struct source_version_command)) {
             struct source_version_command svc;
@@ -431,9 +436,74 @@ static VIMSubprocessOutput *VIMD3DMetalRunSubprocess(NSString *executablePath,
     dispatch_group_wait(ioGroup, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
     out.stdoutData = capturedOut ?: [NSData data];
     out.stderrData = capturedErr ?: [NSData data];
-    out.exitCode = task.terminationStatus;
-    out.terminationReason = task.terminationReason;
+    if (!task.isRunning) {
+        out.exitCode = task.terminationStatus;
+        out.terminationReason = task.terminationReason;
+    } else {
+        out.exitCode = -1;
+        out.terminationReason = NSTaskTerminationReasonUncaughtSignal;
+    }
     return out;
+}
+
+static NSString *_Nullable VIMD3DMetalRealpath(NSString *path) {
+    if (!path.length) return nil;
+    char resolved[PATH_MAX];
+    if (!realpath(path.fileSystemRepresentation, resolved)) return nil;
+    return [NSFileManager.defaultManager stringWithFileSystemRepresentation:resolved length:strlen(resolved)];
+}
+
+static BOOL VIMD3DMetalPathIsWithinCanonicalRoot(NSString *candidateCanonicalPath, NSString *canonicalRoot) {
+    if (!candidateCanonicalPath.length || !canonicalRoot.length) return NO;
+    if ([candidateCanonicalPath isEqualToString:canonicalRoot]) return YES;
+    NSString *prefix = [canonicalRoot hasSuffix:@"/"] ? canonicalRoot : [canonicalRoot stringByAppendingString:@"/"];
+    return [candidateCanonicalPath hasPrefix:prefix];
+}
+
+static BOOL VIMD3DMetalHasNoSymlinkComponentsFromRoot(NSString *canonicalRoot, NSString *relativeSubpath) {
+    NSString *cur = canonicalRoot;
+    for (NSString *comp in [relativeSubpath componentsSeparatedByString:@"/"]) {
+        if (!comp.length || [comp isEqualToString:@"."]) continue;
+        if ([comp isEqualToString:@".."]) return NO;
+        cur = [cur stringByAppendingPathComponent:comp];
+        struct stat st;
+        if (lstat(cur.fileSystemRepresentation, &st) != 0) return NO;
+        if (S_ISLNK(st.st_mode)) return NO;
+    }
+    return YES;
+}
+
+static NSString *VIMD3DMetalNormalizeWholeDiskDevice(NSString *dev) {
+    NSRegularExpression *wholeDisk = [NSRegularExpression regularExpressionWithPattern:@"^(/dev/disk[0-9]+)" options:0 error:nil];
+    NSTextCheckingResult *match = [wholeDisk firstMatchInString:dev options:0 range:NSMakeRange(0, dev.length)];
+    if (match && match.numberOfRanges > 1) {
+        return [dev substringWithRange:[match rangeAtIndex:1]];
+    }
+    return dev;
+}
+
+static NSDictionary *_Nullable VIMD3DMetalExtractPlistDictionary(NSData *data);
+
+static NSSet<NSString *> *VIMD3DMetalAttachedWholeDiskDevices(void) {
+    NSMutableSet<NSString *> *devices = [NSMutableSet new];
+    VIMSubprocessOutput *infoOut = VIMD3DMetalRunSubprocess(@"/usr/bin/hdiutil", @[@"info", @"-plist"], nil, @{@"LC_ALL": @"C"}, 15.0);
+    if (infoOut.launchError || infoOut.timedOut || infoOut.exitCode != 0) {
+        return devices;
+    }
+    NSDictionary *plist = VIMD3DMetalExtractPlistDictionary(infoOut.stdoutData);
+    NSArray *images = [plist[@"images"] isKindOfClass:NSArray.class] ? plist[@"images"] : nil;
+    for (id imgObj in images) {
+        if (![imgObj isKindOfClass:NSDictionary.class]) continue;
+        NSArray *entities = [((NSDictionary *)imgObj)[@"system-entities"] isKindOfClass:NSArray.class] ? ((NSDictionary *)imgObj)[@"system-entities"] : nil;
+        for (id entObj in entities) {
+            if (![entObj isKindOfClass:NSDictionary.class]) continue;
+            NSString *dev = [((NSDictionary *)entObj)[@"dev-entry"] isKindOfClass:NSString.class] ? ((NSDictionary *)entObj)[@"dev-entry"] : nil;
+            if (dev.length) {
+                [devices addObject:VIMD3DMetalNormalizeWholeDiskDevice(dev)];
+            }
+        }
+    }
+    return devices;
 }
 
 static NSDictionary *_Nullable VIMD3DMetalExtractPlistDictionary(NSData *data) {
@@ -555,6 +625,7 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
 + (BOOL)setConfiguredFrameworkPath:(nullable NSString *)path error:(NSError **)error {
     if (!path.length) {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:VIMD3DMetalFrameworkPathDefaultsKey];
+        [self clearRecordedSelfTestFailure];
         VIMD3DMetalPostConfigurationChanged();
         return YES;
     }
@@ -565,8 +636,43 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
         return NO;
     }
     [NSUserDefaults.standardUserDefaults setObject:normalized forKey:VIMD3DMetalFrameworkPathDefaultsKey];
+    [self clearRecordedSelfTestFailure];
     VIMD3DMetalPostConfigurationChanged();
     return YES;
+}
+
++ (void)recordSelfTestResult:(VIMD3DMetalSelfTestResult *)result forFrameworkAtPath:(nullable NSString *)path {
+    NSString *norm = VIMD3DMetalNormalizeFrameworkPath(path.length ? path : result.frameworkPath);
+    if (!norm.length) return;
+    NSString *canonical = VIMD3DMetalRealpath(norm) ?: norm;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (result.passed) {
+        [self clearRecordedSelfTestFailure];
+    } else {
+        [defaults setObject:canonical forKey:kVIMSelfTestFailedPathDefaultsKey];
+        [defaults setObject:(result.errorMessage ?: VIMLocalized(@"d3dmetal.setup.status.selftest-fail", @"Self-test failed."))
+                     forKey:kVIMSelfTestFailureMessageDefaultsKey];
+    }
+}
+
++ (nullable NSString *)lastSelfTestFailureForFrameworkAtPath:(nullable NSString *)path {
+    if (!path.length) return nil;
+    NSString *norm = VIMD3DMetalNormalizeFrameworkPath(path);
+    if (!norm.length) return nil;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *failedPath = [defaults stringForKey:kVIMSelfTestFailedPathDefaultsKey];
+    if (!failedPath.length) return nil;
+    NSString *canonical = VIMD3DMetalRealpath(norm) ?: norm;
+    if (![failedPath isEqualToString:canonical] && ![failedPath isEqualToString:norm]) {
+        return nil;
+    }
+    return [defaults stringForKey:kVIMSelfTestFailureMessageDefaultsKey];
+}
+
++ (void)clearRecordedSelfTestFailure {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults removeObjectForKey:kVIMSelfTestFailedPathDefaultsKey];
+    [defaults removeObjectForKey:kVIMSelfTestFailureMessageDefaultsKey];
 }
 
 #pragma mark - Version & OS Comparison
@@ -667,7 +773,14 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
 + (void)finalizeBinaryCheck:(VIMD3DMetalBinaryCheck *)check
                   arm64Info:(VIMMachOSliceInfo)arm64Info
                fallbackInfo:(VIMMachOSliceInfo)fallbackInfo {
-    VIMMachOSliceInfo chosen = arm64Info.validMachO ? arm64Info : fallbackInfo;
+    check.arm64HeaderParsed = arm64Info.validMachO;
+    VIMMachOSliceInfo chosen;
+    memset(&chosen, 0, sizeof(chosen));
+    if (arm64Info.validMachO) {
+        chosen = arm64Info;
+    } else if (!check.hasARM64) {
+        chosen = fallbackInfo;
+    }
     if (chosen.hasSourceVersion) {
         uint64_t dec = 0;
         check.sourceVersionDisplay = VIMD3DMetalFormatSourceVersion(chosen.sourceVersionRaw, &dec);
@@ -913,7 +1026,134 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
     return check;
 }
 
-#pragma mark - Full Validation Gate
+#pragma mark - Symlink Containment & Full Validation Gate
+
++ (BOOL)validateFrameworkSymlinkContainmentAtPath:(NSString *)frameworkPath
+                                    failureReason:(NSString *_Nullable *_Nullable)outFailureReason {
+    NSString *canonicalRoot = VIMD3DMetalRealpath(frameworkPath);
+    if (!canonicalRoot.length) {
+        if (outFailureReason) {
+            *outFailureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.not-found-at-path", @"No D3DMetal.framework bundle was found at “%@”."), frameworkPath ?: @""];
+        }
+        return NO;
+    }
+
+    struct stat rootSt;
+    if (stat(canonicalRoot.fileSystemRepresentation, &rootSt) != 0 || !S_ISDIR(rootSt.st_mode)) {
+        if (outFailureReason) {
+            *outFailureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.not-found-at-path", @"No D3DMetal.framework bundle was found at “%@”."), frameworkPath ?: @""];
+        }
+        return NO;
+    }
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *dirRelStack = [NSMutableArray arrayWithObject:@""];
+    NSUInteger visitedEntries = 0;
+    const NSUInteger kMaxEntries = 4096;
+
+    while (dirRelStack.count > 0) {
+        NSString *relDir = dirRelStack.lastObject;
+        [dirRelStack removeLastObject];
+        NSString *absDir = relDir.length ? [canonicalRoot stringByAppendingPathComponent:relDir] : canonicalRoot;
+
+        NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:absDir error:nil];
+        for (NSString *child in children) {
+            visitedEntries++;
+            if (visitedEntries > kMaxEntries) {
+                if (outFailureReason) {
+                    *outFailureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.unsafe-symlink", @"Rejected unsafe symlink inside D3DMetal.framework (%@)."), relDir.length ? relDir : child];
+                }
+                return NO;
+            }
+            NSString *childRel = relDir.length ? [relDir stringByAppendingPathComponent:child] : child;
+            NSString *childAbs = [canonicalRoot stringByAppendingPathComponent:childRel];
+
+            struct stat st;
+            if (lstat(childAbs.fileSystemRepresentation, &st) != 0) {
+                if (outFailureReason) {
+                    *outFailureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.unsafe-symlink", @"Rejected unsafe symlink inside D3DMetal.framework (%@)."), childRel];
+                }
+                return NO;
+            }
+
+            if (S_ISDIR(st.st_mode)) {
+                [dirRelStack addObject:childRel];
+                continue;
+            }
+
+            if (S_ISLNK(st.st_mode)) {
+                NSString *curRel = childRel;
+                NSString *curAbs = childAbs;
+                NSMutableSet<NSString *> *seenLinks = [NSMutableSet new];
+                BOOL resolved = NO;
+
+                for (NSUInteger hop = 0; hop < kVIMMaxSymlinkDepth; hop++) {
+                    if ([seenLinks containsObject:curRel]) break;
+                    [seenLinks addObject:curRel];
+
+                    char linkBuf[PATH_MAX + 1];
+                    ssize_t linkLen = readlink(curAbs.fileSystemRepresentation, linkBuf, PATH_MAX);
+                    if (linkLen <= 0 || linkLen >= PATH_MAX) break;
+                    linkBuf[linkLen] = '\0';
+                    if (memchr(linkBuf, 0, (size_t)linkLen) != NULL) break;
+                    if (linkBuf[0] == '/') break; // Reject absolute symlink target.
+
+                    NSString *target = [fm stringWithFileSystemRepresentation:linkBuf length:(size_t)linkLen];
+                    if (!target.length || [target containsString:@"\\"]) break;
+
+                    // Resolve relative target component-by-component within canonicalRoot.
+                    NSMutableArray<NSString *> *stack = [NSMutableArray new];
+                    NSString *parentRel = [curRel stringByDeletingLastPathComponent];
+                    if (parentRel.length && ![parentRel isEqualToString:@"."]) {
+                        for (NSString *c in [parentRel componentsSeparatedByString:@"/"]) {
+                            if (c.length && ![c isEqualToString:@"."]) [stack addObject:c];
+                        }
+                    }
+
+                    BOOL escaped = NO;
+                    for (NSString *comp in [target componentsSeparatedByString:@"/"]) {
+                        if (!comp.length || [comp isEqualToString:@"."]) continue;
+                        if ([comp isEqualToString:@".."]) {
+                            if (stack.count == 0) {
+                                escaped = YES;
+                                break;
+                            }
+                            [stack removeLastObject];
+                        } else {
+                            [stack addObject:comp];
+                        }
+                    }
+                    if (escaped) break;
+
+                    NSString *nextRel = stack.count ? [stack componentsJoinedByString:@"/"] : @"";
+                    NSString *nextAbs = nextRel.length ? [canonicalRoot stringByAppendingPathComponent:nextRel] : canonicalRoot;
+                    struct stat nextSt;
+                    if (lstat(nextAbs.fileSystemRepresentation, &nextSt) != 0) {
+                        // Dangling symlink.
+                        break;
+                    }
+                    if (!S_ISLNK(nextSt.st_mode)) {
+                        NSString *finalReal = VIMD3DMetalRealpath(nextAbs);
+                        if (finalReal.length && VIMD3DMetalPathIsWithinCanonicalRoot(finalReal, canonicalRoot)) {
+                            resolved = YES;
+                        }
+                        break;
+                    }
+                    curRel = nextRel;
+                    curAbs = nextAbs;
+                }
+
+                if (!resolved) {
+                    if (outFailureReason) {
+                        *outFailureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.unsafe-symlink", @"Rejected unsafe symlink inside D3DMetal.framework (%@)."), childRel];
+                    }
+                    return NO;
+                }
+            }
+        }
+    }
+    return YES;
+}
 
 + (VIMD3DMetalValidationResult *)validateFrameworkAtPath:(nullable NSString *)path {
     return [self validateFrameworkAtPath:path hostOSVersion:NSProcessInfo.processInfo.operatingSystemVersion];
@@ -944,10 +1184,26 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
         return result;
     }
 
+    NSString *canonicalRoot = VIMD3DMetalRealpath(normalized);
+    NSString *symlinkError = nil;
+    if (!canonicalRoot.length || ![self validateFrameworkSymlinkContainmentAtPath:normalized failureReason:&symlinkError]) {
+        result.binaryChecks = @[];
+        result.failureReason = symlinkError ?: [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.unsafe-symlink", @"Rejected unsafe symlink inside D3DMetal.framework (%@)."), normalized.lastPathComponent];
+        return result;
+    }
+
     // 1. Parse Info.plist (Versions/A/Resources/Info.plist, fallback Resources/Info.plist).
     NSString *infoPlistPath = [normalized stringByAppendingPathComponent:@"Versions/A/Resources/Info.plist"];
     if (![fm isReadableFileAtPath:infoPlistPath]) {
         infoPlistPath = [normalized stringByAppendingPathComponent:@"Resources/Info.plist"];
+    }
+    if ([fm fileExistsAtPath:infoPlistPath]) {
+        NSString *realInfo = VIMD3DMetalRealpath(infoPlistPath);
+        if (!realInfo.length || !VIMD3DMetalPathIsWithinCanonicalRoot(realInfo, canonicalRoot)) {
+            result.binaryChecks = @[];
+            result.failureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.path-escape", @"D3DMetal.framework contains a file path escaping its bundle root (%@)."), @"Info.plist"];
+            return result;
+        }
     }
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPlistPath];
     NSString *shortVer = nil;
@@ -984,6 +1240,14 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
             NSString *altPath = [normalized stringByAppendingPathComponent:altRel];
             if ([fm fileExistsAtPath:altPath]) {
                 fullPath = altPath;
+            }
+        }
+        if ([fm fileExistsAtPath:fullPath]) {
+            NSString *realBin = VIMD3DMetalRealpath(fullPath);
+            if (!realBin.length || !VIMD3DMetalPathIsWithinCanonicalRoot(realBin, canonicalRoot)) {
+                result.binaryChecks = checks;
+                result.failureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.path-escape", @"D3DMetal.framework contains a file path escaping its bundle root (%@)."), rel];
+                return result;
             }
         }
         VIMD3DMetalBinaryCheck *check = [self inspectMachOBinaryAtPath:fullPath relativePath:rel];
@@ -1142,8 +1406,28 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
     NSURL *finalURL = [destinationDirectory URLByAppendingPathComponent:@"D3DMetal.framework" isDirectory:YES];
     NSError *replaceError = nil;
     NSURL *resultingURL = nil;
-    if ([fm fileExistsAtPath:finalURL.path]) {
-        if (![fm replaceItemAtURL:finalURL withItemAtURL:stagedFrameworkURL backupItemName:nil options:0 resultingItemURL:&resultingURL error:&replaceError]) {
+    NSURL *backupURL = nil;
+
+    struct stat dstSt;
+    BOOL dstExists = (lstat(finalURL.path.fileSystemRepresentation, &dstSt) == 0);
+    if (dstExists && S_ISLNK(dstSt.st_mode)) {
+        // Remove broken or valid symlink at destination before moving staged directory in place.
+        if (![fm removeItemAtURL:finalURL error:&replaceError]) {
+            if (error) *error = replaceError ?: VIMD3DMetalMakeError(13, VIMLocalized(@"d3dmetal.error.replace-failed", @"Failed to replace existing D3DMetal.framework."));
+            return nil;
+        }
+        dstExists = NO;
+    }
+
+    if (dstExists) {
+        NSString *backupName = [NSString stringWithFormat:@".D3DMetal.framework.backup.%@", NSUUID.UUID.UUIDString];
+        backupURL = [destinationDirectory URLByAppendingPathComponent:backupName isDirectory:YES];
+        if (![fm replaceItemAtURL:finalURL
+                    withItemAtURL:stagedFrameworkURL
+                   backupItemName:backupName
+                          options:NSFileManagerItemReplacementWithoutDeletingBackupItem
+                 resultingItemURL:&resultingURL
+                            error:&replaceError]) {
             if (error) *error = replaceError ?: VIMD3DMetalMakeError(13, VIMLocalized(@"d3dmetal.error.replace-failed", @"Failed to replace existing D3DMetal.framework."));
             return nil;
         }
@@ -1155,7 +1439,21 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
     }
 
     VIMD3DMetalValidationResult *finalResult = [self validateFrameworkAtPath:finalURL.path];
-    if (finalResult.valid && persistDefaults) {
+    if (!finalResult.valid) {
+        // Roll back to previous backup if post-replace validation fails.
+        [fm removeItemAtURL:finalURL error:nil];
+        if (backupURL && [fm fileExistsAtPath:backupURL.path]) {
+            [fm moveItemAtURL:backupURL toURL:finalURL error:nil];
+        }
+        if (error) *error = VIMD3DMetalMakeError(12, finalResult.failureReason ?: VIMLocalized(@"d3dmetal.error.copied-invalid", @"Copied D3DMetal.framework failed post-copy verification."));
+        return nil;
+    }
+
+    if (backupURL) {
+        [fm removeItemAtURL:backupURL error:nil];
+    }
+    [self clearRecordedSelfTestFailure];
+    if (persistDefaults) {
         [NSUserDefaults.standardUserDefaults setObject:finalResult.frameworkPath forKey:VIMD3DMetalFrameworkPathDefaultsKey];
         VIMD3DMetalPostConfigurationChanged();
     }
@@ -1209,6 +1507,9 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
 }
 
 + (nullable NSURL *)findD3DMetalFrameworkInsideMountPoint:(NSString *)mountPoint {
+    NSString *canonicalMount = VIMD3DMetalRealpath(mountPoint);
+    if (!canonicalMount.length) return nil;
+
     NSFileManager *fm = NSFileManager.defaultManager;
     NSArray<NSString *> *commonSubpaths = @[
         @"redist/lib/external/D3DMetal.framework",
@@ -1216,23 +1517,37 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
         @"D3DMetal.framework",
     ];
     for (NSString *sub in commonSubpaths) {
-        NSString *candidate = [mountPoint stringByAppendingPathComponent:sub];
-        BOOL isDir = NO;
-        if ([fm fileExistsAtPath:candidate isDirectory:&isDir] && isDir) {
-            return [NSURL fileURLWithPath:candidate isDirectory:YES];
+        if (!VIMD3DMetalHasNoSymlinkComponentsFromRoot(canonicalMount, sub)) continue;
+        NSString *candidate = [canonicalMount stringByAppendingPathComponent:sub];
+        struct stat st;
+        if (lstat(candidate.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode)) {
+            NSString *realCand = VIMD3DMetalRealpath(candidate);
+            if (realCand.length && VIMD3DMetalPathIsWithinCanonicalRoot(realCand, canonicalMount)) {
+                return [NSURL fileURLWithPath:realCand isDirectory:YES];
+            }
         }
     }
 
-    NSURL *rootURL = [NSURL fileURLWithPath:mountPoint isDirectory:YES];
+    NSURL *rootURL = [NSURL fileURLWithPath:canonicalMount isDirectory:YES];
     NSDirectoryEnumerator<NSURL *> *enumerator = [fm enumeratorAtURL:rootURL
-                                          includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                          includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey]
                                                              options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                        errorHandler:^BOOL(NSURL *url, NSError *err) { return YES; }];
+                                                        errorHandler:^BOOL(NSURL *url, NSError *err) { (void)url; (void)err; return YES; }];
     for (NSURL *item in enumerator) {
+        NSNumber *isSymlink = nil;
+        [item getResourceValue:&isSymlink forKey:NSURLIsSymbolicLinkKey error:nil];
+        if (isSymlink.boolValue) {
+            [enumerator skipDescendants];
+            continue;
+        }
         if ([item.lastPathComponent isEqualToString:@"D3DMetal.framework"]) {
-            NSNumber *isDir = nil;
-            [item getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-            if (isDir.boolValue) return item;
+            struct stat st;
+            if (lstat(item.path.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode)) {
+                NSString *realItem = VIMD3DMetalRealpath(item.path);
+                if (realItem.length && VIMD3DMetalPathIsWithinCanonicalRoot(realItem, canonicalMount)) {
+                    return [NSURL fileURLWithPath:realItem isDirectory:YES];
+                }
+            }
         }
         if ([item.pathExtension.lowercaseString isEqualToString:@"framework"] || enumerator.level >= 6) {
             [enumerator skipDescendants];
@@ -1242,14 +1557,23 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
 }
 
 + (NSArray<NSURL *> *)findNestedDMGsInsideMountPoint:(NSString *)mountPoint {
+    NSString *canonicalMount = VIMD3DMetalRealpath(mountPoint);
+    if (!canonicalMount.length) return @[];
+
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *rootURL = [NSURL fileURLWithPath:mountPoint isDirectory:YES];
+    NSURL *rootURL = [NSURL fileURLWithPath:canonicalMount isDirectory:YES];
     NSDirectoryEnumerator<NSURL *> *enumerator = [fm enumeratorAtURL:rootURL
-                                          includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLIsDirectoryKey]
+                                          includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey]
                                                              options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                        errorHandler:^BOOL(NSURL *url, NSError *err) { return YES; }];
+                                                        errorHandler:^BOOL(NSURL *url, NSError *err) { (void)url; (void)err; return YES; }];
     NSMutableArray<NSURL *> *dmgs = [NSMutableArray new];
     for (NSURL *item in enumerator) {
+        NSNumber *isSymlink = nil;
+        [item getResourceValue:&isSymlink forKey:NSURLIsSymbolicLinkKey error:nil];
+        if (isSymlink.boolValue) {
+            [enumerator skipDescendants];
+            continue;
+        }
         NSNumber *isDir = nil;
         [item getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
         if (isDir.boolValue) {
@@ -1261,7 +1585,13 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
             continue;
         }
         if ([item.pathExtension.lowercaseString isEqualToString:@"dmg"]) {
-            [dmgs addObject:item];
+            struct stat st;
+            if (lstat(item.path.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
+                NSString *realDMG = VIMD3DMetalRealpath(item.path);
+                if (realDMG.length && VIMD3DMetalPathIsWithinCanonicalRoot(realDMG, canonicalMount)) {
+                    [dmgs addObject:[NSURL fileURLWithPath:realDMG]];
+                }
+            }
         }
     }
 
@@ -1299,6 +1629,8 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
         return nil;
     }
 
+    NSSet<NSString *> *preAttachedDevices = VIMD3DMetalAttachedWholeDiskDevices();
+
     NSData *acceptSLA = [@"Y\n" dataUsingEncoding:NSUTF8StringEncoding];
     VIMSubprocessOutput *attach = VIMD3DMetalRunSubprocess(
         @"/usr/bin/hdiutil",
@@ -1330,18 +1662,11 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
         NSString *dev = [entity[@"dev-entry"] isKindOfClass:NSString.class] ? entity[@"dev-entry"] : nil;
         if (mp.length) [mountPoints addObject:mp];
         if (dev.length) {
-            NSRegularExpression *wholeDisk = [NSRegularExpression regularExpressionWithPattern:@"^(/dev/disk[0-9]+)" options:0 error:nil];
-            NSTextCheckingResult *match = [wholeDisk firstMatchInString:dev options:0 range:NSMakeRange(0, dev.length)];
-            if (match && match.numberOfRanges > 1) {
-                [detachDevices addObject:[dev substringWithRange:[match rangeAtIndex:1]]];
-            } else {
-                [detachDevices addObject:dev];
+            NSString *whole = VIMD3DMetalNormalizeWholeDiskDevice(dev);
+            if (![preAttachedDevices containsObject:whole]) {
+                [detachDevices addObject:whole];
             }
         }
-    }
-
-    if (!detachDevices.count && mountPoints.count) {
-        [detachDevices addObjectsFromArray:mountPoints];
     }
 
     VIMD3DMetalValidationResult *importedResult = nil;
@@ -1387,7 +1712,7 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
             }
         }
     } @finally {
-        [self detachDiskTargets:detachDevices.array];
+        [self detachDiskTargets:[detachDevices.array.reverseObjectEnumerator allObjects]];
     }
 
     if (!importedResult && error) {
@@ -1411,6 +1736,7 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
                                                                           error:&error];
         if (result.valid) {
             [NSUserDefaults.standardUserDefaults setObject:result.frameworkPath forKey:VIMD3DMetalFrameworkPathDefaultsKey];
+            [self clearRecordedSelfTestFailure];
             VIMD3DMetalPostConfigurationChanged();
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1439,6 +1765,7 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
         }
         if (result.valid) {
             [NSUserDefaults.standardUserDefaults setObject:result.frameworkPath forKey:VIMD3DMetalFrameworkPathDefaultsKey];
+            [self clearRecordedSelfTestFailure];
             VIMD3DMetalPostConfigurationChanged();
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1459,6 +1786,7 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
     }
     if (clearDefaults) {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:VIMD3DMetalFrameworkPathDefaultsKey];
+        [self clearRecordedSelfTestFailure];
         VIMD3DMetalPostConfigurationChanged();
     }
     return YES;

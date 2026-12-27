@@ -4,6 +4,8 @@
 #import "VIMAlerts.h"
 #import "VIMD3DMetalManager.h"
 
+static NSString *Redact(NSString *text);
+
 static NSDictionary *D3DMetalDiagnosticsSummary(void) {
     NSMutableDictionary *summary=[NSMutableDictionary new];
     Class d3dClass=NSClassFromString(@"VIMD3DMetalManager");
@@ -11,8 +13,9 @@ static NSDictionary *D3DMetalDiagnosticsSummary(void) {
         NSString *configured=[d3dClass configuredFrameworkPath];
         NSString *nativeLib=[d3dClass bundledD3DMetalNativeLibraryPath];
         VIMD3DMetalValidationResult *validation=[d3dClass validateConfiguredFramework];
+        NSString *selfTestFail=[d3dClass lastSelfTestFailureForFrameworkAtPath:configured];
         summary[@"Configured"]=@(configured.length>0);
-        summary[@"Available"]=@(validation.valid);
+        summary[@"Available"]=@(validation.valid && !selfTestFail.length);
         summary[@"NativeWrapperPresent"]=@(nativeLib.length>0);
         if(configured.length) {
             summary[@"ManagedCopy"]=@(validation.isManagedCopy);
@@ -22,7 +25,8 @@ static NSDictionary *D3DMetalDiagnosticsSummary(void) {
             summary[@"ARM64SliceCount"]=@(validation.arm64SliceCount);
             summary[@"ExpectedBinaryCount"]=@(validation.expectedBinaryCount);
         }
-        if(!validation.valid&&validation.failureReason.length)summary[@"Status"]=validation.failureReason;
+        if(!validation.valid&&validation.failureReason.length)summary[@"Status"]=Redact(validation.failureReason);
+        else if(selfTestFail.length)summary[@"Status"]=Redact(selfTestFail);
     } else {
         NSString *configured=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMD3DMetalFrameworkPath"];
         summary[@"Configured"]=@(configured.length>0);

@@ -6,6 +6,8 @@ x86 pc-bios firmware, and aero-runtime (DXVK / MoltenVK) inside
 Contents/Resources/Runtime/, strips development rpaths, and codesigns with
 com.apple.security.hypervisor.
 """
+from __future__ import annotations
+
 import argparse
 from datetime import datetime, timezone
 import os
@@ -505,9 +507,14 @@ def bundle_gpu_runtime(gpu_src: Path | None, runtime_dir: Path):
             continue
         for entry in sorted(lib_root.iterdir()):
             if entry.is_symlink():
+                if entry.suffix != '.dylib':
+                    continue
+                target_name = os.path.basename(os.readlink(entry))
+                if not target_name.endswith('.dylib'):
+                    continue
                 link_path = dest_lib / entry.name
                 if not link_path.exists() and not link_path.is_symlink():
-                    os.symlink(os.path.basename(os.readlink(entry)), link_path)
+                    os.symlink(target_name, link_path)
             elif entry.is_file() and entry.suffix == '.dylib':
                 dest_file = dest_lib / entry.name
                 if dest_file.is_file():
@@ -741,6 +748,15 @@ def main():
     marketing_version, build_version = resolve_git_version(source.parent)
     print(f'App version from git: {marketing_version} ({build_version})', flush=True)
 
+    gpu_runtime_src = args.gpu_runtime.resolve() if args.gpu_runtime else None
+    if args.gpu_runtime and not gpu_runtime_src.is_dir():
+        parser.error(f'--gpu-runtime directory does not exist: {gpu_runtime_src}')
+    if gpu_runtime_src is None:
+        for cand in (source.parent / 'build-out/gpu-arm64', source / 'Build/GPU-arm64'):
+            if cand.is_dir():
+                gpu_runtime_src = cand.resolve()
+                break
+
     engine_package = build_hybrid_engine(source, engine_output, skip=args.skip_hvdbt)
     q_bin, q_img = configure_and_build_qemu(
         qemu_src, qemu_build, engine_package, args.jobs,
@@ -753,12 +769,6 @@ def main():
         marketing_version=marketing_version, build_version=build_version,
         skip=args.skip_xcode,
     )
-    gpu_runtime_src = args.gpu_runtime.resolve() if args.gpu_runtime else None
-    if gpu_runtime_src is None:
-        for cand in (source.parent / 'build-out/gpu-arm64', source / 'Build/GPU-arm64'):
-            if cand.is_dir():
-                gpu_runtime_src = cand.resolve()
-                break
 
     stage_and_sign_bundle(
         source=source,

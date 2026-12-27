@@ -133,6 +133,8 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 @property(nonatomic, strong) NSTextField *partialZipStatusLabel;
 @property(nonatomic, strong, nullable) VIMD3DMetalPartialZipDownloader *activePartialZipDownloader;
 @property(nonatomic, strong, nullable) NSURLSessionDataTask *activeAppcastTask;
+@property(nonatomic, assign) uint64_t appcastGeneration;
+@property(nonatomic, strong, nullable) NSURL *deferredDetectedDMGURL;
 
 // Tab 3: Local Import & Detection
 @property(nonatomic, strong) NSButton *importDMGButton;
@@ -576,8 +578,14 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     [self.downloadsWatcher stopWatching];
+    self.deferredDetectedDMGURL = nil;
     self.watchDownloadsCheckbox.state = NSControlStateValueOff;
     self.watchDownloadsStatusLabel.stringValue = @"";
+    [self cancelPartialZipOperation:nil];
+    if (self.activeAppleDownloader) {
+        [self.activeAppleDownloader closeSheet:nil];
+        self.activeAppleDownloader = nil;
+    }
     if (self.completionHandler) {
         void (^cb)(void) = self.completionHandler;
         self.completionHandler = nil;
@@ -595,6 +603,12 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         if (message.length) self.footerStatusLabel.stringValue = message;
     }
     [self updateButtons];
+    if (!busy && self.deferredDetectedDMGURL && self.window.visible) {
+        NSURL *queuedURL = self.deferredDetectedDMGURL;
+        self.deferredDetectedDMGURL = nil;
+        self.watchDownloadsStatusLabel.stringValue = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.apple.watch-detected", @"Detected %@ — importing…"), queuedURL.lastPathComponent];
+        [self performDMGImportFromURL:queuedURL];
+    }
 }
 
 - (void)updateButtons {
@@ -692,6 +706,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
                              toolTip:nil];
     }
 
+    NSString *persistedSelfTestFailure = v.valid ? [VIMD3DMetalManager lastSelfTestFailureForFrameworkAtPath:configuredPath] : nil;
     if (self.lastSelfTest) {
         if (self.lastSelfTest.passed) {
             NSString *gpuDetail = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.status.selftest-pass", @"Passed · %@ (D3D %@)"),
@@ -704,6 +719,10 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
                                      detail:self.lastSelfTest.errorMessage ?: VIMLocalized(@"d3dmetal.setup.status.selftest-fail", @"Self-test failed.")
                                     toolTip:self.lastSelfTest.errorMessage];
         }
+    } else if (persistedSelfTestFailure.length) {
+        [self.selfTestRow setBadgeState:VIMD3DMetalBadgeFail
+                                 detail:persistedSelfTestFailure
+                                toolTip:persistedSelfTestFailure];
     } else if (v.valid) {
         [self.selfTestRow setBadgeState:VIMD3DMetalBadgeWarn
                                  detail:VIMLocalized(@"d3dmetal.setup.status.selftest-ready", @"Not run yet")
@@ -723,9 +742,14 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     }
 
     if (!self.busy) {
-        self.footerStatusLabel.stringValue = v.valid
-            ? VIMLocalized(@"d3dmetal.setup.footer.ready", @"Ready. Select Apple D3DMetal in a VM’s Graphics settings to use it.")
-            : VIMLocalized(@"d3dmetal.setup.footer.invalid", @"Unavailable. Windows VMs will use built-in DXMT.");
+        BOOL selfTestFailed = (self.lastSelfTest && !self.lastSelfTest.passed) || persistedSelfTestFailure.length > 0;
+        if (!v.valid) {
+            self.footerStatusLabel.stringValue = VIMLocalized(@"d3dmetal.setup.footer.invalid", @"Unavailable. Windows VMs will use built-in DXMT.");
+        } else if (selfTestFailed) {
+            self.footerStatusLabel.stringValue = VIMLocalized(@"d3dmetal.setup.footer.selftest-fail", @"Self-test failed. See status checklist for details.");
+        } else {
+            self.footerStatusLabel.stringValue = VIMLocalized(@"d3dmetal.setup.footer.ready", @"Ready. Select Apple D3DMetal in a VM’s Graphics settings to use it.");
+        }
     }
     [self updateButtons];
 }
@@ -768,7 +792,11 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
             __weak typeof(self) weakSelf = self;
             self.downloadsWatcher.onCandidateDMGDetected = ^(NSURL *dmgURL) {
                 __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf || strongSelf.busy) return;
+                if (!strongSelf) return;
+                if (strongSelf.busy) {
+                    strongSelf.deferredDetectedDMGURL = dmgURL;
+                    return;
+                }
                 strongSelf.watchDownloadsStatusLabel.stringValue = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.apple.watch-detected", @"Detected %@ — importing…"), dmgURL.lastPathComponent];
                 [strongSelf performDMGImportFromURL:dmgURL];
             };
@@ -816,10 +844,12 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     self.partialZipStatusLabel.textColor = NSColor.secondaryLabelColor;
     self.partialZipStatusLabel.stringValue = VIMLocalized(@"d3dmetal.setup.pzip.fetching-feed", @"Checking CrossOver official feed (cxmac.xml)…");
 
+    self.appcastGeneration += 1;
+    uint64_t generation = self.appcastGeneration;
     __weak typeof(self) weakSelf = self;
     self.activeAppcastTask = [VIMD3DMetalPartialZipDownloader fetchCrossOverAppcastCompletion:^(VIMD3DMetalAppcastEntry *latest, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf || strongSelf.appcastGeneration != generation) return;
         strongSelf.activeAppcastTask = nil;
         if (error || !latest) {
             [strongSelf.partialZipProgressBar stopAnimation:nil];
@@ -902,8 +932,14 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 - (void)cancelPartialZipOperation:(id)sender {
     (void)sender;
     if (self.activeAppcastTask) {
+        self.appcastGeneration += 1;
         [self.activeAppcastTask cancel];
         self.activeAppcastTask = nil;
+        [self.partialZipProgressBar stopAnimation:nil];
+        self.partialZipProgressBar.hidden = YES;
+        self.partialZipStatusLabel.textColor = NSColor.secondaryLabelColor;
+        self.partialZipStatusLabel.stringValue = VIMLocalized(@"d3dmetal.pzip.cancelled", @"Download cancelled.");
+        [self setBusyState:NO message:nil];
     }
     if (self.activePartialZipDownloader) {
         [self.activePartialZipDownloader cancel];
@@ -1129,6 +1165,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     [VIMD3DMetalManager runSelfTestForFrameworkAtPath:path completion:^(VIMD3DMetalSelfTestResult *result) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        [VIMD3DMetalManager recordSelfTestResult:result forFrameworkAtPath:path];
         strongSelf.lastSelfTest = result;
         [strongSelf setBusyState:NO message:result.passed
             ? [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.footer.selftest-pass", @"Self-test passed on %@."), result.gpuName ?: @"Apple GPU"]

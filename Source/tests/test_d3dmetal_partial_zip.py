@@ -253,7 +253,11 @@ class RangeTestServer:
                 self.send_header("Content-Length", str(size))
                 if server_ref.mode != "no_range":
                     self.send_header("Accept-Ranges", "bytes")
-                self.send_header("ETag", '"etag-v1"')
+                if server_ref.mode == "weak_etag":
+                    self.send_header("ETag", 'W/"weak-v1"')
+                    self.send_header("Last-Modified", "Mon, 01 Jan 2026 00:00:00 GMT")
+                else:
+                    self.send_header("ETag", '"etag-v1"')
                 self.end_headers()
 
             def do_GET(self):
@@ -269,7 +273,12 @@ class RangeTestServer:
                 with server_ref._lock:
                     server_ref.range_calls += 1
                     call_num = server_ref.range_calls
-                    server_ref.requests_log.append({"method": "GET", "path": self.path, "range": range_hdr})
+                    server_ref.requests_log.append({
+                        "method": "GET",
+                        "path": self.path,
+                        "range": range_hdr,
+                        "if_range": self.headers.get("If-Range"),
+                    })
 
                 if server_ref.mode == "no_range" or not range_hdr:
                     self.send_response(200)
@@ -301,12 +310,18 @@ class RangeTestServer:
                     self.end_headers()
                     return
 
-                etag = '"etag-v2"' if (server_ref.mode == "etag_flip" and call_num >= 2) else '"etag-v1"'
                 length = end - start + 1
                 self.send_response(206)
                 self.send_header("Content-Type", "application/zip")
                 self.send_header("Accept-Ranges", "bytes")
-                self.send_header("ETag", etag)
+                if server_ref.mode == "weak_etag":
+                    self.send_header("ETag", 'W/"weak-v1"')
+                    self.send_header("Last-Modified", "Mon, 01 Jan 2026 00:00:00 GMT")
+                elif server_ref.mode == "etag_drop" and call_num >= 2:
+                    pass  # Deliberately omit ETag on 2nd 206 response
+                else:
+                    etag = '"etag-v2"' if (server_ref.mode == "etag_flip" and call_num >= 2) else '"etag-v1"'
+                    self.send_header("ETag", etag)
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                 self.send_header("Content-Length", str(length))
                 self.end_headers()
@@ -732,14 +747,172 @@ class D3DMetalPartialZipTests(unittest.TestCase):
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["errorCode"], 103)  # ETagMismatch
 
+            # 4. Missing ETag on subsequent 206 when initial ETag was strong -> rejected (P1-3)
+            with RangeTestServer({"/v.zip": zip_path}, mode="etag_drop") as srv:
+                res = self.run_harness("download", srv.url("/v.zip"), str(root / "OutETagDrop"))
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["errorCode"], 103)  # ETagMismatch
+
+            # 5. Weak ETag ignored for If-Range; Last-Modified used instead (P1-3)
+            with RangeTestServer({"/v.zip": zip_path}, mode="weak_etag") as srv:
+                res = self.run_harness("download", srv.url("/v.zip"), str(root / "OutWeakETag"))
+                self.assertTrue(res["ok"], f"Weak ETag + Last-Modified failed: {res}")
+                if_ranges = [r.get("if_range") for r in srv.requests_log if r.get("method") == "GET"]
+                self.assertTrue(all(ir == "Mon, 01 Jan 2026 00:00:00 GMT" for ir in if_ranges), f"Unexpected If-Range: {if_ranges}")
+
+    def test_security_chained_symlink_case_collision_zip_bomb_and_format_strictness(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="chimera-pzip-hard-") as td:
+            root = Path(td)
+
+            # 1. Chained symlink escape (P0-1)
+            chain_zip = root / "chain.zip"
+            with zipfile.ZipFile(chain_zip, "w") as zf:
+                add_framework_to_zip(zf, "D3DMetal.framework")
+                add_zip_symlink(zf, "D3DMetal.framework/Versions/A/hop1", "..")
+                add_zip_symlink(zf, "D3DMetal.framework/Versions/A/hop2", "hop1/../../../etc/hosts")
+
+            # 2. Case-insensitive colliding entry paths (P0-1)
+            coll_zip = root / "collision.zip"
+            with zipfile.ZipFile(coll_zip, "w") as zf:
+                add_framework_to_zip(zf, "D3DMetal.framework")
+                add_zip_file(zf, "D3DMetal.framework/Versions/A/Resources/info.plist", b"evil")
+
+            # 3. Symlink directory shadowing (P0-1)
+            shadow_zip = root / "shadow.zip"
+            with zipfile.ZipFile(shadow_zip, "w") as zf:
+                add_framework_to_zip(zf, "D3DMetal.framework")
+                add_zip_symlink(zf, "D3DMetal.framework/Versions/A/sub", "..")
+                add_zip_file(zf, "D3DMetal.framework/Versions/A/sub/evil.txt", b"pwned")
+
+            # 4. Oversized Info.plist (> 2 MiB) blocked during pre-flight (P0-3)
+            bomb_zip = root / "plist-bomb.zip"
+            with zipfile.ZipFile(bomb_zip, "w") as zf:
+                add_zip_symlink(zf, "D3DMetal.framework/Versions/Current", "A")
+                add_zip_file(
+                    zf,
+                    "D3DMetal.framework/Versions/A/Resources/Info.plist",
+                    b"A" * (3 * 1024 * 1024),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+                add_zip_file(zf, "D3DMetal.framework/Versions/A/D3DMetal", make_thin_macho(CPU_TYPE_ARM64))
+
+            # 5. ZIP64 with 64-bit integer overflow EOCD offset (P0-2)
+            ov_zip = root / "zip64-overflow.zip"
+            ov_buf = bytearray(b"\x00" * 64)
+            ov_buf += struct.pack("<IIQI", 0x07064B50, 0, 0xFFFFFFFFFFFFFFF0, 1)
+            ov_buf += struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+            ov_zip.write_bytes(ov_buf)
+
+            # 6. Multi-disk ZIP rejected (P1-5)
+            md_zip = root / "multidisk.zip"
+            md_buf = bytearray(b"\x00" * 64)
+            md_buf += struct.pack("<IHHHHIIH", 0x06054B50, 1, 0, 1, 1, 46, 0, 0)
+            md_zip.write_bytes(md_buf)
+
+            # 7. LFH vs CD compression method mismatch rejected (P1-5)
+            lfh_zip = root / "lfh-mismatch.zip"
+            with zipfile.ZipFile(lfh_zip, "w") as zf:
+                add_framework_to_zip(zf, "D3DMetal.framework")
+            raw = bytearray(lfh_zip.read_bytes())
+            # Find LFH for Info.plist (stored as DEFLATE=8) and mutate its LFH method field (+8) to 0
+            idx = raw.find(b"D3DMetal.framework/Versions/A/Resources/Info.plist")
+            self.assertGreater(idx, 30)
+            lfh_start = idx - 30
+            self.assertEqual(struct.unpack_from("<I", raw, lfh_start)[0], 0x04034B50)
+            struct.pack_into("<H", raw, lfh_start + 8, 0)
+            lfh_zip.write_bytes(raw)
+
+            # 8. Universal Fat Mach-O (x86_64 32.47 before arm64 44.5 beyond 64 KiB, STORED) pre-flight (P2-1)
+            fat_zip = root / "fat-stored.zip"
+            x86_slice = make_thin_macho(CPU_TYPE_X86_64, source_ver=(32, 47), minos=(14, 0, 0), total_size=70000)
+            arm_slice = make_thin_macho(CPU_TYPE_ARM64, source_ver=(44, 5), minos=(27, 0, 0), total_size=8192)
+            # Build FAT binary with x86_64 at 4096 and arm64 at 77824 (> 64 KiB)
+            fat_hdr = bytearray(struct.pack(">II", 0xCAFEBABE, 2))
+            off1 = 4096
+            off2 = ((off1 + len(x86_slice) + 4095) // 4096) * 4096
+            fat_hdr += struct.pack(">IIIII", CPU_TYPE_X86_64, 3, off1, len(x86_slice), 12)
+            fat_hdr += struct.pack(">IIIII", CPU_TYPE_ARM64, 0, off2, len(arm_slice), 12)
+            fat_bin = bytearray(fat_hdr)
+            fat_bin += b"\x00" * (off1 - len(fat_bin)) + x86_slice
+            fat_bin += b"\x00" * (off2 - len(fat_bin)) + arm_slice
+            with zipfile.ZipFile(fat_zip, "w") as zf:
+                pfx = "D3DMetal.framework/"
+                add_zip_symlink(zf, pfx + "Versions/Current", "A")
+                add_zip_symlink(zf, pfx + "D3DMetal", "Versions/Current/D3DMetal")
+                add_zip_symlink(zf, pfx + "Resources", "Versions/Current/Resources")
+                add_zip_file(zf, pfx + "Versions/A/Resources/Info.plist", make_info_plist("4.0b4", "4.0b4"), compress_type=zipfile.ZIP_STORED)
+                add_zip_file(zf, pfx + "Versions/A/D3DMetal", bytes(fat_bin), mode=0o100755, compress_type=zipfile.ZIP_STORED)
+                for lib in ("libmetalirconverter.dylib", "libdxcompiler.dylib", "libdxilconv.dylib", "libdxccontainer.dylib"):
+                    add_zip_file(zf, pfx + "Versions/A/Resources/" + lib, arm_slice, mode=0o100755, compress_type=zipfile.ZIP_STORED)
+
+            with RangeTestServer({
+                "/chain.zip": chain_zip,
+                "/coll.zip": coll_zip,
+                "/shadow.zip": shadow_zip,
+                "/bomb.zip": bomb_zip,
+                "/ov.zip": ov_zip,
+                "/md.zip": md_zip,
+                "/lfh.zip": lfh_zip,
+                "/fat.zip": fat_zip,
+            }) as srv:
+                r1 = self.run_harness("download", srv.url("/chain.zip"), str(root / "OutChain"))
+                self.assertFalse(r1["ok"])
+                self.assertEqual(r1["errorCode"], 108)
+
+                r2 = self.run_harness("download", srv.url("/coll.zip"), str(root / "OutColl"))
+                self.assertFalse(r2["ok"])
+                self.assertEqual(r2["errorCode"], 108)
+
+                r3 = self.run_harness("download", srv.url("/shadow.zip"), str(root / "OutShadow"))
+                self.assertFalse(r3["ok"])
+                self.assertEqual(r3["errorCode"], 108)
+
+                r4 = self.run_harness("probe", srv.url("/bomb.zip"))
+                self.assertFalse(r4["ok"])
+                self.assertEqual(r4["errorCode"], 108)
+
+                r5 = self.run_harness("probe", srv.url("/ov.zip"))
+                self.assertFalse(r5["ok"])
+                self.assertEqual(r5["errorCode"], 105)
+
+                r6 = self.run_harness("probe", srv.url("/md.zip"))
+                self.assertFalse(r6["ok"])
+                self.assertEqual(r6["errorCode"], 105)
+
+                r7 = self.run_harness("download", srv.url("/lfh.zip"), str(root / "OutLFH"))
+                self.assertFalse(r7["ok"])
+
+                r8 = self.run_harness("probe", srv.url("/fat.zip"))
+                self.assertTrue(r8["ok"], f"Fat STORED preflight failed: {r8}")
+                self.assertTrue(r8["probe"]["compatible"], f"Expected compatible arm64 44.5 slice: {r8}")
+                self.assertEqual(r8["probe"]["candidates"][0]["sourceVersionDecimal"], 44005000000000)
+
     def test_sparkle_appcast_parser(self) -> None:
         sample_xml = """<?xml version="1.0" encoding="utf-8"?>
+        <!DOCTYPE rss [
+          <!ENTITY xxe SYSTEM "file:///etc/hosts">
+        ]>
         <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
           <channel>
             <item>
-              <title>CrossOver Mac 26.3.0</title>
+              <title>Insecure HTTP Archive</title>
+              <enclosure url="http://media.codeweavers.com/crossover-99.0.0.zip"
+                         sparkle:version="99.0.0" sparkle:shortVersionString="99.0.0" length="1234" />
+            </item>
+            <item>
+              <title>CrossOver Mac 25.1.0</title>
+              <enclosure url="https://media.codeweavers.com/pub/crossover/cxmac/demo/crossover-25.1.0.zip"
+                         sparkle:version="25.1.0.1" sparkle:shortVersionString="25.1.0" length="1000" />
+            </item>
+            <item>
+              <title>CrossOver Mac 26.3.0 &xxe;</title>
               <enclosure url="https://media.codeweavers.com/pub/crossover/cxmac/demo/crossover-26.3.0.zip"
                          sparkle:version="26.3.0.39832" sparkle:shortVersionString="26.3.0" length="387192026" />
+            </item>
+            <item>
+              <title>Non-ZIP DMG</title>
+              <enclosure url="https://media.codeweavers.com/pub/crossover/cxmac/demo/crossover-27.0.0.dmg"
+                         sparkle:version="27.0.0" sparkle:shortVersionString="27.0.0" length="555" />
             </item>
           </channel>
         </rss>"""
@@ -747,11 +920,20 @@ class D3DMetalPartialZipTests(unittest.TestCase):
             p = Path(td) / "cxmac.xml"
             p.write_text(sample_xml)
             res = self.run_harness("parse-appcast", str(p))
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["title"], "CrossOver Mac 26.3.0")
+            self.assertTrue(res["ok"], f"Appcast parse failed: {res}")
             self.assertEqual(res["shortVersion"], "26.3.0")
             self.assertEqual(res["expectedLength"], 387192026)
             self.assertTrue(res["enclosureURL"].endswith("crossover-26.3.0.zip"))
+            self.assertNotIn("localhost", res["title"])
+
+            # Non-zip / non-https only feed must be rejected cleanly
+            bad_xml = """<?xml version="1.0" encoding="utf-8"?>
+            <rss version="2.0"><channel><item><title>Only DMG</title>
+              <enclosure url="https://example.com/app.dmg" length="100" />
+            </item></channel></rss>"""
+            p_bad = Path(td) / "bad.xml"
+            p_bad.write_text(bad_xml)
+            self.assertFalse(self.run_harness("parse-appcast", str(p_bad))["ok"])
 
     def test_live_crossover_appcast_and_partial_zip_preflight(self) -> None:
         appcast = self.run_harness("fetch-crossover-appcast", timeout=30)

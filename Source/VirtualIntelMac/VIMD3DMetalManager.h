@@ -12,6 +12,7 @@ extern const uint64_t VIMD3DMetalMinimumSourceVersionDecimal;
 @property(nonatomic, copy, readonly) NSString *relativePath;
 @property(nonatomic, readonly) BOOL exists;
 @property(nonatomic, readonly) BOOL hasARM64;
+@property(nonatomic, readonly) BOOL arm64HeaderParsed;
 @property(nonatomic, readonly) BOOL hasX86_64;
 @property(nonatomic, readonly) uint64_t arm64SliceOffset;
 @property(nonatomic, readonly) uint64_t arm64SliceSize;
@@ -102,11 +103,14 @@ extern const uint64_t VIMD3DMetalMinimumSourceVersionDecimal;
 /// In-memory Mach-O fat/thin header parser (supports full binaries or 64 KiB prefix buffers for pre-flight probes).
 + (VIMD3DMetalBinaryCheck *)inspectMachOHeaderData:(NSData *)data relativePath:(NSString *)relativePath;
 
-/// Full multi-layer validation (5/5 arm64 slices + version >= 4.0b4 + LC_SOURCE_VERSION + dynamic minos).
+/// Full multi-layer validation (5/5 arm64 slices + version >= 4.0b4 + LC_SOURCE_VERSION + dynamic minos + symlink containment).
 + (VIMD3DMetalValidationResult *)validateFrameworkAtPath:(nullable NSString *)path;
 + (VIMD3DMetalValidationResult *)validateFrameworkAtPath:(nullable NSString *)path
                                           hostOSVersion:(NSOperatingSystemVersion)hostVersion;
 + (VIMD3DMetalValidationResult *)validateConfiguredFramework;
+/// Verifies every symlink and file inside frameworkPath resolves strictly within realpath(frameworkPath) (no escape, loop, or dangling symlink).
++ (BOOL)validateFrameworkSymlinkContainmentAtPath:(NSString *)frameworkPath
+                                    failureReason:(NSString *_Nullable *_Nullable)outFailureReason;
 
 /// Scans standard local paths, returning both valid ARM64 >= 4.0b4 and flagged incompatible copies.
 + (NSArray<VIMD3DMetalDetectedCandidate *> *)detectLocalInstallations;
@@ -156,6 +160,11 @@ extern const uint64_t VIMD3DMetalMinimumSourceVersionDecimal;
 /// Asynchronous isolated out-of-process self-test; completion runs on the main queue.
 + (void)runSelfTestForFrameworkAtPath:(NSString *)frameworkPath
                            completion:(void (^)(VIMD3DMetalSelfTestResult *result))completion;
+
+/// Records or clears the persisted self-test failure verdict for the given framework path.
++ (void)recordSelfTestResult:(VIMD3DMetalSelfTestResult *)result forFrameworkAtPath:(nullable NSString *)path;
++ (nullable NSString *)lastSelfTestFailureForFrameworkAtPath:(nullable NSString *)path;
++ (void)clearRecordedSelfTestFailure;
 
 /// Serializes/deserializes self-test results for subprocess IPC.
 + (NSDictionary<NSString *, id> *)dictionaryForSelfTestResult:(VIMD3DMetalSelfTestResult *)result;

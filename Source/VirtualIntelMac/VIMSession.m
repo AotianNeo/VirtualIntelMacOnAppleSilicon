@@ -2011,6 +2011,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSString *xpUnattendLog=nil;
     NSString *prioPagesLog=nil;
     NSString *gpuLaunchLog=nil;
+    NSString *neptuneLaunchLog=nil;
     NSString *dseLaunchLog=nil;
     NSString *tpmLaunchLog=nil;
     NSString *resolvedVirtIOBase=nil;
@@ -2891,14 +2892,27 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(wantD3DMetal) {
                 NSString *resolvedFW=[VIMD3DMetalManager resolvedFrameworkPathForEnvironment:environment];
                 VIMD3DMetalValidationResult *d3dVal=[VIMD3DMetalManager validateFrameworkAtPath:resolvedFW];
+                NSString *selfTestFailure=d3dVal.valid?[VIMD3DMetalManager lastSelfTestFailureForFrameworkAtPath:d3dVal.frameworkPath]:nil;
                 BOOL hasBridge=NO;
                 for(NSString *dir in [resolvedVirtIOLibPath componentsSeparatedByString:@":"]) {
                     if(dir.length&&[fm isReadableFileAtPath:[dir stringByAppendingPathComponent:@"libd3dmetal-native.dylib"]]) {
                         hasBridge=YES;break;
                     }
                 }
-                if(!hasBridge&&[VIMD3DMetalManager bundledD3DMetalNativeLibraryPath].length)hasBridge=YES;
-                if(d3dVal.valid&&hasBridge) {
+                if(!hasBridge) {
+                    NSString *bundledBridge=[VIMD3DMetalManager bundledD3DMetalNativeLibraryPath];
+                    if(bundledBridge.length&&[fm isReadableFileAtPath:bundledBridge]) {
+                        NSString *bridgeDir=bundledBridge.stringByDeletingLastPathComponent;
+                        if(bridgeDir.length) {
+                            NSString *curFallback=environment[@"DYLD_FALLBACK_LIBRARY_PATH"];
+                            environment[@"DYLD_FALLBACK_LIBRARY_PATH"]=curFallback.length
+                                ?[NSString stringWithFormat:@"%@:%@",curFallback,bridgeDir]
+                                :bridgeDir;
+                        }
+                        hasBridge=YES;
+                    }
+                }
+                if(d3dVal.valid&&!selfTestFailure.length&&hasBridge) {
                     d3dMetalActive=YES;
                     self.launchedVirtIOGPUBackend=@"d3dmetal";
                     environment[@"NPT_BACKEND"]=@"d3dmetal";
@@ -2906,14 +2920,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     environment[@"VAG_DIRECTX_BACKEND"]=@"d3dmetal";
                     environment[@"VIM_NEPTUNE_BACKEND"]=@"d3dmetal";
                     environment[@"D3DMETAL_FRAMEWORK_PATH"]=d3dVal.frameworkPath;
-                    [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] Neptune backend: d3dmetal (%@, %@)\n",
-                        d3dVal.displayVersion,d3dVal.frameworkPath] dataUsingEncoding:NSUTF8StringEncoding]];
+                    neptuneLaunchLog=[NSString stringWithFormat:@"Neptune backend: d3dmetal (%@, %@)",
+                        d3dVal.displayVersion,d3dVal.frameworkPath];
                 } else {
                     NSString *fallbackReason=!d3dVal.valid
                         ?(d3dVal.failureReason?:@"D3DMetal.framework not configured or incompatible")
-                        :@"libd3dmetal-native.dylib bridge library not found";
-                    [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] Neptune backend %@ falling back to dxmt: %@\n",
-                        dxBackend,fallbackReason] dataUsingEncoding:NSUTF8StringEncoding]];
+                        :(selfTestFailure.length
+                            ?[NSString stringWithFormat:@"D3DMetal self-test failed (%@)",selfTestFailure]
+                            :@"libd3dmetal-native.dylib bridge library not found");
+                    neptuneLaunchLog=[NSString stringWithFormat:@"Neptune backend %@ falling back to dxmt: %@",
+                        dxBackend,fallbackReason];
                 }
             }
             if(!d3dMetalActive) {
@@ -3013,7 +3029,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             NSArray<NSString *> *protectedVirtIOKeys=@[
                 @"VK_DRIVER_FILES",@"VK_ICD_FILENAMES",@"DYLD_LIBRARY_PATH",@"AERO_RUNTIME_DIR",@"VMVGA_LIBDIR",
                 @"VIM_DISPLAY_GL",@"VIM_DISPLAY_SURFACE_ENDPOINT",@"ANGLE_DEFAULT_PLATFORM",
-                @"NPT_BACKEND",@"NEPTUNE_DX_BACKEND",@"VAG_DIRECTX_BACKEND",@"VIM_NEPTUNE_BACKEND",@"D3DMETAL_FRAMEWORK_PATH",
+                @"NPT_BACKEND",@"NEPTUNE_DX_BACKEND",@"VAG_DIRECTX_BACKEND",@"VIM_NEPTUNE_BACKEND",@"D3DMETAL_FRAMEWORK_PATH",@"VAG_D3DMETAL_FRAMEWORK_PATH",
                 @"RENDER_SERVER_EXEC_PATH",@"DYLD_FALLBACK_LIBRARY_PATH",@"VKR_VULKAN_LIBRARY"];
             for(NSString *k in self.debugLaunchEnvironment) {
                 if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&[protectedVirtIOKeys containsObject:k])
@@ -3138,6 +3154,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] %@\n",prioPagesLog] dataUsingEncoding:NSUTF8StringEncoding]];
     if(gpuLaunchLog.length)
         [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] %@\n",gpuLaunchLog] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(neptuneLaunchLog.length)
+        [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] %@\n",neptuneLaunchLog] dataUsingEncoding:NSUTF8StringEncoding]];
     if(dseLaunchLog.length)
         [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] %@\n",dseLaunchLog] dataUsingEncoding:NSUTF8StringEncoding]];
     if(tpmLaunchLog.length)

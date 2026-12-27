@@ -3379,6 +3379,22 @@
         }
       }
     },
+    "d3dmetal.apple.blocked-host": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked navigation to non-Apple host “%@”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已阻止跳转到非Apple主机“%@”。"
+          }
+        }
+      }
+    },
     "d3dmetal.apple.cancel-download": {
       "extractionState": "manual",
       "localizations": {
@@ -3889,6 +3905,22 @@
         }
       }
     },
+    "d3dmetal.error.path-escape": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "D3DMetal.framework contains a file path escaping its bundle root (%@)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "D3DMetal.framework包含逃逸包根目录的文件路径（%@）。"
+          }
+        }
+      }
+    },
     "d3dmetal.error.replace-failed": {
       "extractionState": "manual",
       "localizations": {
@@ -3919,6 +3951,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "检测到D3DMetal %@（源码版本%@）。需要原生ARM64版D3DMetal 4.0 beta 4或更高版本。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.unsafe-symlink": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rejected unsafe symlink inside D3DMetal.framework (%@)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已拒绝D3DMetal.framework内的不安全符号链接（%@）。"
           }
         }
       }
@@ -4021,6 +4069,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法解析CrossOver appcast XML更新源。"
+          }
+        }
+      }
+    },
+    "d3dmetal.pzip.appcast-too-large": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appcast XML feed exceeded maximum allowed size."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appcast XML源超出允许的最大大小。"
           }
         }
       }
@@ -4144,6 +4208,22 @@
         }
       }
     },
+    "d3dmetal.pzip.duplicate-entry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rejected ZIP archive with duplicate or colliding entry path “%@”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已拒绝包含重复或冲突路径“%@”的ZIP压缩包。"
+          }
+        }
+      }
+    },
     "d3dmetal.pzip.etag-mismatch": {
       "extractionState": "manual",
       "localizations": {
@@ -4225,6 +4305,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "请输入有效的HTTP或HTTPS .zip压缩包链接。"
+          }
+        }
+      }
+    },
+    "d3dmetal.pzip.lfh-mismatch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP Local File Header does not match Central Directory metadata."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP本地文件头与中央目录元数据不匹配。"
+          }
+        }
+      }
+    },
+    "d3dmetal.pzip.multidisk-unsupported": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Multi-disk ZIP archives are not supported."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不支持多卷ZIP压缩包。"
           }
         }
       }
@@ -4382,6 +4494,22 @@
         }
       }
     },
+    "d3dmetal.pzip.redirect-blocked": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked unsafe HTTP redirect (protocol downgrade or non-HTTP scheme)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已阻止不安全的HTTP重定向（协议降级或非HTTP协议）。"
+          }
+        }
+      }
+    },
     "d3dmetal.pzip.short-read": {
       "extractionState": "manual",
       "localizations": {
@@ -4531,6 +4659,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "已拒绝越界符号链接“%@”->“%@”。"
+          }
+        }
+      }
+    },
+    "d3dmetal.pzip.zip-limit-exceeded": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP archive entry count or uncompressed size exceeded safety limits."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP压缩包条目数量或解压大小超出安全限制。"
           }
         }
       }

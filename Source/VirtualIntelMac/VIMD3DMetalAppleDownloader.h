@@ -29,6 +29,7 @@ NS_ASSUME_NONNULL_BEGIN
                        completion:(void (^)(VIMD3DMetalValidationResult *_Nullable result, NSError *_Nullable error))completion;
 
 - (void)cancelActiveDownload;
+- (void)closeSheet:(nullable id)sender;
 
 @end
 

@@ -2,7 +2,9 @@
 #import "VIMLocalization.h"
 #import <WebKit/WebKit.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static NSString *const kVIMAppleEvalEnvURLString =
@@ -10,21 +12,45 @@ static NSString *const kVIMAppleEvalEnvURLString =
 static NSString *const kVIMAppleGPTKURLString =
     @"https://developer.apple.com/download/all/?q=game%20porting%20toolkit";
 
+static const uint64_t kVIMWatcherQuietWindowNs = 1500000000ULL; // 1.5s unchanged size & mtime
+
+static BOOL VIMIsAllowedAppleURL(NSURL *_Nullable url, BOOL allowBlank) {
+    if (!url) return NO;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    if (allowBlank && [scheme isEqualToString:@"about"]) {
+        return [url.absoluteString.lowercaseString isEqualToString:@"about:blank"];
+    }
+    if (![scheme isEqualToString:@"https"]) return NO;
+    NSString *host = url.host.lowercaseString ?: @"";
+    if (!host.length) return NO;
+    if ([host isEqualToString:@"apple.com"] || [host hasSuffix:@".apple.com"]) return YES;
+    if ([host isEqualToString:@"cdn-apple.com"] || [host hasSuffix:@".cdn-apple.com"]) return YES;
+    if ([host isEqualToString:@"aaplimg.com"] || [host hasSuffix:@".aaplimg.com"]) return YES;
+    return NO;
+}
+
 #pragma mark - VIMD3DMetalDownloadsWatcher
 
 @interface VIMD3DMetalDownloadsWatcher ()
 @property(nonatomic, strong, readwrite) NSURL *directoryURL;
-@property(nonatomic, assign, readwrite) BOOL watching;
+@property(nonatomic, assign) _Atomic BOOL watchingAtomic;
+@property(nonatomic, assign) uint64_t watchGeneration;
 @property(nonatomic, assign) int dirFD;
 @property(nonatomic, strong, nullable) dispatch_source_t vnodeSource;
 @property(nonatomic, strong, nullable) dispatch_source_t pollTimer;
 @property(nonatomic, strong) dispatch_queue_t watchQueue;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *baselineMTimeByName;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *pendingSizeByName;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *baselineMTimeKeyByName;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *candidateLastSizeByName;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *candidateLastMTimeKeyByName;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *candidateFirstStableNsByName;
 @property(nonatomic, strong) NSMutableSet<NSString *> *notifiedKeys;
 @end
 
 @implementation VIMD3DMetalDownloadsWatcher
+
+- (BOOL)watching {
+    return atomic_load(&_watchingAtomic);
+}
 
 + (NSURL *)defaultDownloadsDirectoryURL {
     NSURL *url = [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
@@ -55,26 +81,44 @@ static NSString *const kVIMAppleGPTKURLString =
         _directoryURL = directoryURL ?: [self.class defaultDownloadsDirectoryURL];
         _dirFD = -1;
         _watchQueue = dispatch_queue_create("com.chimeravm.d3dmetal.downloadswatcher", DISPATCH_QUEUE_SERIAL);
-        _baselineMTimeByName = [NSMutableDictionary new];
-        _pendingSizeByName = [NSMutableDictionary new];
+        _baselineMTimeKeyByName = [NSMutableDictionary new];
+        _candidateLastSizeByName = [NSMutableDictionary new];
+        _candidateLastMTimeKeyByName = [NSMutableDictionary new];
+        _candidateFirstStableNsByName = [NSMutableDictionary new];
         _notifiedKeys = [NSMutableSet new];
     }
     return self;
 }
 
 - (void)dealloc {
-    [self stopWatching];
+    atomic_store(&_watchingAtomic, NO);
+    if (_pollTimer) {
+        dispatch_source_cancel(_pollTimer);
+        _pollTimer = nil;
+    }
+    if (_vnodeSource) {
+        dispatch_source_cancel(_vnodeSource);
+        _vnodeSource = nil;
+        _dirFD = -1;
+    } else if (_dirFD >= 0) {
+        close(_dirFD);
+        _dirFD = -1;
+    }
 }
 
-- (NSDictionary<NSString *, NSNumber *> *)snapshotCandidateMTimes {
-    NSMutableDictionary<NSString *, NSNumber *> *snap = [NSMutableDictionary new];
+static NSString *VIMFormatMTimeKey(const struct timespec *ts) {
+    return [NSString stringWithFormat:@"%lld.%09ld", (long long)ts->tv_sec, ts->tv_nsec];
+}
+
+- (NSDictionary<NSString *, NSString *> *)snapshotCandidateMTimesOnWatchQueue {
+    NSMutableDictionary<NSString *, NSString *> *snap = [NSMutableDictionary new];
     NSArray<NSString *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:self.directoryURL.path error:nil];
     for (NSString *name in items) {
         if (![self.class isCandidateGPTKDMGFileName:name]) continue;
         NSString *fullPath = [self.directoryURL.path stringByAppendingPathComponent:name];
         struct stat st;
         if (stat(fullPath.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
-            snap[name] = @((double)st.st_mtimespec.tv_sec + (double)st.st_mtimespec.tv_nsec / 1e9);
+            snap[name] = VIMFormatMTimeKey(&st.st_mtimespec);
         }
     }
     return snap;
@@ -89,128 +133,163 @@ static NSString *const kVIMAppleGPTKURLString =
     return NO;
 }
 
-- (void)scanDirectoryOnWatchQueue {
-    if (!self.watching) return;
+- (void)clearPendingCandidateOnWatchQueue:(NSString *)name {
+    [self.candidateLastSizeByName removeObjectForKey:name];
+    [self.candidateLastMTimeKeyByName removeObjectForKey:name];
+    [self.candidateFirstStableNsByName removeObjectForKey:name];
+}
+
+- (void)scanDirectoryOnWatchQueueForGeneration:(uint64_t)generation {
+    if (!atomic_load(&_watchingAtomic) || self.watchGeneration != generation) return;
     NSString *dirPath = self.directoryURL.path;
     NSArray<NSString *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dirPath error:nil];
     NSMutableSet<NSString *> *stillPresent = [NSMutableSet new];
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
     for (NSString *name in items) {
         if (![self.class isCandidateGPTKDMGFileName:name]) continue;
         [stillPresent addObject:name];
 
         if ([self hasPartialCompanionForFileName:name inDirectory:dirPath]) {
-            [self.pendingSizeByName removeObjectForKey:name];
+            [self clearPendingCandidateOnWatchQueue:name];
             continue;
         }
 
         NSString *fullPath = [dirPath stringByAppendingPathComponent:name];
         struct stat st;
         if (stat(fullPath.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            [self clearPendingCandidateOnWatchQueue:name];
             continue;
         }
 
-        double mtime = (double)st.st_mtimespec.tv_sec + (double)st.st_mtimespec.tv_nsec / 1e9;
-        NSNumber *baseline = self.baselineMTimeByName[name];
-        if (baseline && fabs(baseline.doubleValue - mtime) < 0.001) {
+        NSString *mtimeKey = VIMFormatMTimeKey(&st.st_mtimespec);
+        NSString *baseline = self.baselineMTimeKeyByName[name];
+        if (baseline && [baseline isEqualToString:mtimeKey]) {
             continue;
         }
 
-        NSString *notifyKey = [NSString stringWithFormat:@"%@#%lld#%.3f", name, (long long)st.st_size, mtime];
+        NSString *notifyKey = [NSString stringWithFormat:@"%@#%lld#%@", name, (long long)st.st_size, mtimeKey];
         if ([self.notifiedKeys containsObject:notifyKey]) {
             continue;
         }
 
-        NSNumber *prevSize = self.pendingSizeByName[name];
-        if (!prevSize || prevSize.longLongValue != (long long)st.st_size) {
-            // Require size to remain stable across two consecutive checks before notifying.
-            self.pendingSizeByName[name] = @((long long)st.st_size);
+        NSNumber *prevSize = self.candidateLastSizeByName[name];
+        NSString *prevMTime = self.candidateLastMTimeKeyByName[name];
+        NSNumber *firstStableNs = self.candidateFirstStableNsByName[name];
+        if (!prevSize || prevSize.longLongValue != (long long)st.st_size || !prevMTime || ![prevMTime isEqualToString:mtimeKey] || !firstStableNs) {
+            // Reset quiet window whenever size or mtime changes.
+            self.candidateLastSizeByName[name] = @((long long)st.st_size);
+            self.candidateLastMTimeKeyByName[name] = mtimeKey;
+            self.candidateFirstStableNsByName[name] = @(nowNs);
             continue;
         }
 
-        [self.pendingSizeByName removeObjectForKey:name];
+        if (nowNs < firstStableNs.unsignedLongLongValue ||
+            (nowNs - firstStableNs.unsignedLongLongValue) < kVIMWatcherQuietWindowNs) {
+            continue;
+        }
+
+        [self clearPendingCandidateOnWatchQueue:name];
         [self.notifiedKeys addObject:notifyKey];
-        self.baselineMTimeByName[name] = @(mtime);
+        self.baselineMTimeKeyByName[name] = mtimeKey;
 
         NSURL *detectedURL = [NSURL fileURLWithPath:fullPath];
         void (^cb)(NSURL *) = self.onCandidateDMGDetected;
         if (cb) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                cb(detectedURL);
+                if (atomic_load(&self->_watchingAtomic)) {
+                    cb(detectedURL);
+                }
             });
         }
     }
 
-    for (NSString *key in self.pendingSizeByName.allKeys.copy) {
+    for (NSString *key in self.candidateLastSizeByName.allKeys.copy) {
         if (![stillPresent containsObject:key]) {
-            [self.pendingSizeByName removeObjectForKey:key];
+            [self clearPendingCandidateOnWatchQueue:key];
         }
     }
 }
 
 - (BOOL)startWatchingWithError:(NSError **)error {
-    if (self.watching) return YES;
-    int fd = open(self.directoryURL.path.fileSystemRepresentation, O_EVTONLY | O_CLOEXEC);
-    if (fd < 0) {
-        if (error) {
-            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{
+    __block BOOL started = NO;
+    __block NSError *openError = nil;
+    dispatch_sync(self.watchQueue, ^{
+        if (atomic_load(&self->_watchingAtomic)) {
+            started = YES;
+            return;
+        }
+        int fd = open(self.directoryURL.path.fileSystemRepresentation, O_EVTONLY | O_CLOEXEC);
+        if (fd < 0) {
+            openError = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{
                 NSLocalizedDescriptionKey: [NSString stringWithFormat:VIMLocalized(@"d3dmetal.apple.watch-open-failed", @"Could not watch folder “%@”."), self.directoryURL.path]
             }];
+            return;
         }
-        return NO;
-    }
 
-    self.dirFD = fd;
-    [self.baselineMTimeByName removeAllObjects];
-    [self.baselineMTimeByName addEntriesFromDictionary:[self snapshotCandidateMTimes]];
-    [self.pendingSizeByName removeAllObjects];
-    [self.notifiedKeys removeAllObjects];
-    self.watching = YES;
+        self.dirFD = fd;
+        self.watchGeneration += 1;
+        uint64_t gen = self.watchGeneration;
+        [self.baselineMTimeKeyByName removeAllObjects];
+        [self.baselineMTimeKeyByName addEntriesFromDictionary:[self snapshotCandidateMTimesOnWatchQueue]];
+        [self.candidateLastSizeByName removeAllObjects];
+        [self.candidateLastMTimeKeyByName removeAllObjects];
+        [self.candidateFirstStableNsByName removeAllObjects];
+        [self.notifiedKeys removeAllObjects];
+        atomic_store(&self->_watchingAtomic, YES);
 
-    __weak typeof(self) weakSelf = self;
-    dispatch_source_t vnode = dispatch_source_create(
-        DISPATCH_SOURCE_TYPE_VNODE,
-        (uintptr_t)fd,
-        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_EXTEND,
-        self.watchQueue);
-    dispatch_source_set_event_handler(vnode, ^{
-        [weakSelf scanDirectoryOnWatchQueue];
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_t vnode = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_VNODE,
+            (uintptr_t)fd,
+            DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_EXTEND,
+            self.watchQueue);
+        dispatch_source_set_event_handler(vnode, ^{
+            [weakSelf scanDirectoryOnWatchQueueForGeneration:gen];
+        });
+        int closeFD = fd;
+        dispatch_source_set_cancel_handler(vnode, ^{
+            close(closeFD);
+        });
+        self.vnodeSource = vnode;
+        dispatch_resume(vnode);
+
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.watchQueue);
+        dispatch_source_set_timer(timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                                  (uint64_t)(500 * NSEC_PER_MSEC),
+                                  (uint64_t)(100 * NSEC_PER_MSEC));
+        dispatch_source_set_event_handler(timer, ^{
+            [weakSelf scanDirectoryOnWatchQueueForGeneration:gen];
+        });
+        self.pollTimer = timer;
+        dispatch_resume(timer);
+        started = YES;
     });
-    int closeFD = fd;
-    dispatch_source_set_cancel_handler(vnode, ^{
-        close(closeFD);
-    });
-    self.vnodeSource = vnode;
-    dispatch_resume(vnode);
-
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.watchQueue);
-    dispatch_source_set_timer(timer,
-                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                              (uint64_t)(1.0 * NSEC_PER_SEC),
-                              (uint64_t)(0.25 * NSEC_PER_SEC));
-    dispatch_source_set_event_handler(timer, ^{
-        [weakSelf scanDirectoryOnWatchQueue];
-    });
-    self.pollTimer = timer;
-    dispatch_resume(timer);
-
-    return YES;
+    if (!started && error) *error = openError;
+    return started;
 }
 
 - (void)stopWatching {
-    self.watching = NO;
-    if (self.pollTimer) {
-        dispatch_source_cancel(self.pollTimer);
-        self.pollTimer = nil;
-    }
-    if (self.vnodeSource) {
-        dispatch_source_cancel(self.vnodeSource);
-        self.vnodeSource = nil;
-        self.dirFD = -1;
-    } else if (self.dirFD >= 0) {
-        close(self.dirFD);
-        self.dirFD = -1;
-    }
+    atomic_store(&_watchingAtomic, NO);
+    dispatch_sync(self.watchQueue, ^{
+        self.watchGeneration += 1;
+        if (self.pollTimer) {
+            dispatch_source_cancel(self.pollTimer);
+            self.pollTimer = nil;
+        }
+        if (self.vnodeSource) {
+            dispatch_source_cancel(self.vnodeSource);
+            self.vnodeSource = nil;
+            self.dirFD = -1;
+        } else if (self.dirFD >= 0) {
+            close(self.dirFD);
+            self.dirFD = -1;
+        }
+        [self.candidateLastSizeByName removeAllObjects];
+        [self.candidateLastMTimeKeyByName removeAllObjects];
+        [self.candidateFirstStableNsByName removeAllObjects];
+    });
 }
 
 @end
@@ -503,6 +582,7 @@ static void *kVIMDownloadProgressKVOContext = &kVIMDownloadProgressKVOContext;
 }
 
 - (void)cleanupTempDownloadDirectory {
+    if (self.importing) return;
     if (self.tempDownloadDirectoryURL) {
         [NSFileManager.defaultManager removeItemAtURL:self.tempDownloadDirectoryURL error:nil];
         self.tempDownloadDirectoryURL = nil;
@@ -590,7 +670,8 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
    forNavigationAction:(WKNavigationAction *)navigationAction
         windowFeatures:(WKWindowFeatures *)windowFeatures {
     (void)configuration; (void)windowFeatures;
-    if (!navigationAction.targetFrame.isMainFrame && navigationAction.request.URL) {
+    NSURL *targetURL = navigationAction.request.URL;
+    if (!navigationAction.targetFrame.isMainFrame && VIMIsAllowedAppleURL(targetURL, NO)) {
         [webView loadRequest:navigationAction.request];
     }
     return nil;
@@ -600,8 +681,21 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
 decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     (void)webView;
+    NSURL *url = navigationAction.request.URL;
+    BOOL allowBlank = !navigationAction.targetFrame.isMainFrame;
+    if (!VIMIsAllowedAppleURL(url, allowBlank)) {
+        if (navigationAction.targetFrame.isMainFrame && url.host.length) {
+            self.pageHintLabel.stringValue = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.apple.blocked-host", @"Blocked navigation to non-Apple host “%@”."), url.host];
+        }
+        decisionHandler(WKNavigationActionPolicyCancel);
+        return;
+    }
     if (@available(macOS 11.3, *)) {
         if (navigationAction.shouldPerformDownload) {
+            if (self.importing) {
+                decisionHandler(WKNavigationActionPolicyCancel);
+                return;
+            }
             decisionHandler(WKNavigationActionPolicyDownload);
             return;
         }
@@ -614,6 +708,10 @@ decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
 decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     (void)webView;
     NSURLResponse *resp = navigationResponse.response;
+    if (!VIMIsAllowedAppleURL(resp.URL, !navigationResponse.forMainFrame)) {
+        decisionHandler(WKNavigationResponsePolicyCancel);
+        return;
+    }
     NSString *ext = resp.URL.pathExtension.lowercaseString ?: @"";
     NSString *suggested = resp.suggestedFilename.lowercaseString ?: @"";
     NSString *host = resp.URL.host.lowercaseString ?: @"";
@@ -625,11 +723,17 @@ decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     BOOL shouldDownload = isDMG || isAppleDownloadHost || !navigationResponse.canShowMIMEType;
 
     if (shouldDownload) {
+        if (self.importing) {
+            decisionHandler(WKNavigationResponsePolicyCancel);
+            return;
+        }
         if (@available(macOS 11.3, *)) {
             decisionHandler(WKNavigationResponsePolicyDownload);
             return;
         } else {
-            if (resp.URL) [NSWorkspace.sharedWorkspace openURL:resp.URL];
+            if (resp.URL && VIMIsAllowedAppleURL(resp.URL, NO)) {
+                [NSWorkspace.sharedWorkspace openURL:resp.URL];
+            }
             decisionHandler(WKNavigationResponsePolicyCancel);
             return;
         }
@@ -638,10 +742,13 @@ decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
 }
 
 - (void)attachDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+    if (self.importing || self.completed) {
+        [download cancel:^(NSData *resumeData) { (void)resumeData; }];
+        return;
+    }
     [self cancelActiveDownload];
     self.activeDownload = download;
     download.delegate = self;
-    self.importing = NO;
     self.downloadBar.hidden = NO;
     self.cancelDownloadButton.enabled = YES;
     self.downloadProgressBar.indeterminate = YES;
@@ -663,10 +770,25 @@ decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
 #pragma mark - WKDownloadDelegate
 
 - (void)download:(WKDownload *)download
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+      newRequest:(NSURLRequest *)request
+ decisionHandler:(void (^)(WKDownloadRedirectPolicy))decisionHandler API_AVAILABLE(macos(11.3)) {
+    (void)response;
+    if (download != self.activeDownload || !VIMIsAllowedAppleURL(request.URL, NO)) {
+        decisionHandler(WKDownloadRedirectPolicyCancel);
+        return;
+    }
+    decisionHandler(WKDownloadRedirectPolicyAllow);
+}
+
+- (void)download:(WKDownload *)download
 decideDestinationUsingResponse:(NSURLResponse *)response
 suggestedFilename:(NSString *)suggestedFilename
 completionHandler:(void (^)(NSURL *_Nullable destination))completionHandler API_AVAILABLE(macos(11.3)) {
-    (void)download; (void)response;
+    if (download != self.activeDownload || self.importing || self.completed || !VIMIsAllowedAppleURL(response.URL, NO)) {
+        completionHandler(nil);
+        return;
+    }
     [self cleanupTempDownloadDirectory];
 
     NSString *dirName = [NSString stringWithFormat:@"chimera-gptk-dl-%@", NSUUID.UUID.UUIDString];
@@ -695,8 +817,11 @@ completionHandler:(void (^)(NSURL *_Nullable destination))completionHandler API_
     [self stopObservingProgress];
 
     NSURL *dmgURL = self.tempDownloadFileURL;
+    NSURL *ownedTempDir = self.tempDownloadDirectoryURL;
+    self.tempDownloadDirectoryURL = nil;
+    self.tempDownloadFileURL = nil;
     if (!dmgURL) {
-        [self cleanupTempDownloadDirectory];
+        if (ownedTempDir) [NSFileManager.defaultManager removeItemAtURL:ownedTempDir error:nil];
         self.downloadBar.hidden = YES;
         return;
     }
@@ -709,10 +834,13 @@ completionHandler:(void (^)(NSURL *_Nullable destination))completionHandler API_
 
     __weak typeof(self) weakSelf = self;
     [VIMD3DMetalManager importFromDMGAtURL:dmgURL completion:^(VIMD3DMetalValidationResult *result, NSError *error) {
+        if (ownedTempDir) {
+            [NSFileManager.defaultManager removeItemAtURL:ownedTempDir error:nil];
+        }
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         strongSelf.importing = NO;
-        [strongSelf cleanupTempDownloadDirectory];
+        if (strongSelf.completed) return;
         if (result.valid && !error) {
             [strongSelf finishWithResult:result error:nil dismissWindow:YES];
         } else {
