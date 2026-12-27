@@ -510,7 +510,6 @@ void tr_x87_pcm_cb(void *vctx, u64 insn_rip);
 bool x87_nonres_fast(void);
 void x87_set_resident_mode(bool resident);
 void ext_set_avx_mode(bool avx_cap, bool avx_active);
-bool ext_insn_is_heavy_terminator(const Insn *in);
 typedef struct {
     int end;
     u8 guard_cnt;

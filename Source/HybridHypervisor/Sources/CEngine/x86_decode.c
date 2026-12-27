@@ -1819,7 +1819,7 @@ bool insn_is_terminator(const Insn *in) {
         case OP_FXRSTOR:
             return true;
         case OP_EXT:
-            return ext_insn_is_heavy_terminator(in);
+            return in->sub != 0;
         default:
             return false;
     }

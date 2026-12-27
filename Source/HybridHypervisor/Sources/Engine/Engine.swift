@@ -666,9 +666,8 @@ public final class Engine {
     }
 
     private func runLoop() throws -> RunOutcome {
-        let counted = severalVCPUs
-        if counted { gate.enter() }
-        defer { if counted { gate.leave() } }
+        gate.enter()
+        defer { gate.leave() }
         while true {
             // The hypervisor forgets a pending interrupt at each exit, so the line is held here until the monitor takes it.
             if irqLine { hv_vcpu_set_pending_interrupt(vcpu, HV_INTERRUPT_TYPE_IRQ, true) }
@@ -1078,12 +1077,11 @@ public final class Engine {
                     let now = mach_absolute_time() &- vtimerOffset
                     deadlineNanos = c.pointee.req_a.1 > now ? (c.pointee.req_a.1 - now) * 125 / 3 : 1
                 }
-                let asleep = severalVCPUs
-                if asleep { gate.leave() }
+                gate.leave()
                 engine_burst_halt()
                 let wake = machine.waitForInterrupt(deadlineNanos: deadlineNanos)
                 engine_burst_resume()
-                if asleep { gate.enter() }
+                gate.enter()
                 // Monitor exit_check runs immediately after SVC_HLT; clear stale virtual IRQ latch.
                 irqLine = false
                 if vtimerMasked {
@@ -1131,13 +1129,12 @@ public final class Engine {
                 let now = mach_absolute_time() &- vtimerOffset
                 deadlineNanos = c.pointee.req_a.1 > now ? (c.pointee.req_a.1 - now) * 125 / 3 : 1
             }
-            // Asleep it holds nothing in the code cache: it resumes through translate_here. A code cache reset need not wait for this vCPU's next interrupt.
-            let asleep = severalVCPUs
-            if asleep { gate.leave() }
+            // Asleep it holds nothing in the code cache: it resumes through translate_here. A code cache reset or remapDirect need not wait for this vCPU's next interrupt.
+            gate.leave()
             engine_burst_halt()
             let wake = machine.waitForInterrupt(deadlineNanos: deadlineNanos)
             engine_burst_resume()
-            if asleep { gate.enter() }
+            gate.enter()
             // With IF clear, the monitor can keep sleeping in the HLT host-call
             // loop without reaching HC_BOUNDARY. HLT has already completed here.
             if !options.hybrid && machine.shouldStopRun { return .halted(rax: c.pointee.x.0) }
@@ -1425,11 +1422,21 @@ public final class Engine {
         }
         let caller = UInt(bitPattern: pthread_self())
         gate.condition.lock()
-        while gate.flushing { gate.condition.wait() }
+        let selfInside = gate.insideThreads[caller] ?? 0
+        while gate.flushing {
+            if selfInside > 0 {
+                // Avoid deadlocking another active flusher waiting for inside <= 0/1.
+                gate.inside -= selfInside
+                gate.condition.broadcast()
+                gate.condition.wait()
+                gate.inside += selfInside
+            } else {
+                gate.condition.wait()
+            }
+        }
         gate.flushing = true
         let engines = gate.engines
         for engine in engines { engine.ctx.pointee.direct_flush = 1 }
-        let selfInside = gate.insideThreads[caller] ?? 0
         while gate.inside > selfInside {
             for engine in engines { engine.requestBoundary() }
             gate.condition.wait(until: Date(timeIntervalSinceNow: 0.001))

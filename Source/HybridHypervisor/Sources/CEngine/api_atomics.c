@@ -23,7 +23,7 @@ void engine_ctx_post_vector_ex(void *ctx, uint8_t vector, bool level, bool auto_
     // split/duplicated or stripped of AutoEOI by a concurrent post or consumer exchange.
     // SEQ_CST pairs with hybrid_fast_irr_prio_recompute() Dekker store-then-scan.
     if (auto_eoi) {
-        __atomic_fetch_and(&c->apic_host_level[idx], ~bit, __ATOMIC_SEQ_CST);
+        // Leave apic_host_level intact in case a level-triggered IRQ shares this vector.
         __atomic_fetch_or(&c->apic_host_auto_eoi[idx], bit, __ATOMIC_SEQ_CST);
     } else if (level) {
         __atomic_fetch_or(&c->apic_host_level[idx], bit, __ATOMIC_SEQ_CST);
@@ -127,6 +127,7 @@ void engine_hv_reset_state(void *priv) {
     }
     hv->part_sync_gen_os_id = 0ULL;
     hv->part_sync_gen_os_id_zero = 0ULL;
+    hv->part_sync_gen_hc_nonzero_os = 0ULL;
     hv->part_sync_gen_hypercall = 0ULL;
     hv->part_sync_gen_ref_tsc = 0ULL;
     hv->pending_guest_os_id = 0ULL;
@@ -159,7 +160,7 @@ void engine_hv_get_state(void *priv, uint32_t cpu_index, EngineHyperVState *out)
         __atomic_load_n(&hv->enabled, __ATOMIC_ACQUIRE) == 0)
         return;
     uint32_t feat = __atomic_load_n(&hv->feat_eax, __ATOMIC_RELAXED);
-    uint64_t s1, done, g_os, g_os_zero, g_hc, g_tsc, v_os, v_hc, v_tsc;
+    uint64_t s1, done, g_os, g_os_zero, g_hc, g_hc_nz, g_tsc, v_os, v_hc, v_tsc;
     for (;;) {
         s1 = __atomic_load_n(&hv->part_sync_seq, __ATOMIC_ACQUIRE);
         if (s1 & 1ULL) {
@@ -170,6 +171,7 @@ void engine_hv_get_state(void *priv, uint32_t cpu_index, EngineHyperVState *out)
         g_os = hv->part_sync_gen_os_id;
         g_os_zero = hv->part_sync_gen_os_id_zero;
         g_hc = hv->part_sync_gen_hypercall;
+        g_hc_nz = hv->part_sync_gen_hc_nonzero_os;
         g_tsc = hv->part_sync_gen_ref_tsc;
         v_os = hv->pending_guest_os_id;
         v_hc = hv->pending_hypercall_msr;
@@ -180,16 +182,17 @@ void engine_hv_get_state(void *priv, uint32_t cpu_index, EngineHyperVState *out)
     }
     bool os_pending = g_os > done && g_os <= s1;
     bool os_zero_pending = g_os_zero > done && g_os_zero <= s1;
+    bool hc_nz_after_zero = g_hc_nz > g_os_zero && g_hc_nz <= s1;
     bool hc_pending = g_hc > done && g_hc <= s1;
     bool tsc_pending = g_tsc > done && g_tsc <= s1;
     uint64_t os_id = os_pending ? v_os : __atomic_load_n(&hv->guest_os_id, __ATOMIC_ACQUIRE);
     uint64_t hc_msr;
     if (hc_pending) {
-        bool hc_disabled_by_zero = os_zero_pending && g_hc < g_os_zero;
+        bool hc_disabled_by_zero = os_zero_pending && !hc_nz_after_zero;
         hc_msr = (!hc_disabled_by_zero && os_id != 0 && (v_hc & 1ULL)) ? ((v_hc & ~0xFFFULL) | 1ULL) : (v_hc & ~1ULL);
     } else {
         hc_msr = __atomic_load_n(&hv->hypercall_msr, __ATOMIC_ACQUIRE);
-        if ((os_pending && !os_id) || os_zero_pending)
+        if ((os_pending && !os_id) || (os_zero_pending && !hc_nz_after_zero))
             hc_msr &= ~1ULL;
     }
     uint64_t tsc_msr = (tsc_pending && (feat & HV_FEAT_REFERENCE_TSC))
@@ -218,15 +221,27 @@ void engine_hv_sync_from_host(void *priv, uint32_t cpu_index, const EngineHyperV
         uint64_t next = s + 2ULL;
         __atomic_store_n(&hv->part_sync_seq, s + 1ULL, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        uint64_t done = __atomic_load_n(&hv->part_sync_done_gen, __ATOMIC_ACQUIRE);
+        uint64_t os_now;
         if (part_mask & ENGINE_HV_SYNC_GUEST_OS_ID) {
-            hv->pending_guest_os_id = state->guest_os_id;
+            os_now = state->guest_os_id;
+            hv->pending_guest_os_id = os_now;
             hv->part_sync_gen_os_id = next;
-            if (state->guest_os_id == 0ULL)
+            if (os_now == 0ULL) {
                 hv->part_sync_gen_os_id_zero = next;
+                hv->pending_hypercall_msr &= ~1ULL;
+                hv->part_sync_gen_hc_nonzero_os = 0ULL;
+            }
+        } else if (hv->part_sync_gen_os_id > done && hv->part_sync_gen_os_id <= s) {
+            os_now = hv->pending_guest_os_id;
+        } else {
+            os_now = __atomic_load_n(&hv->guest_os_id, __ATOMIC_ACQUIRE);
         }
         if (part_mask & ENGINE_HV_SYNC_HYPERCALL) {
-            hv->pending_hypercall_msr = state->hypercall_msr;
+            hv->pending_hypercall_msr = (os_now != 0ULL) ? state->hypercall_msr : (state->hypercall_msr & ~1ULL);
             hv->part_sync_gen_hypercall = next;
+            if (os_now != 0ULL)
+                hv->part_sync_gen_hc_nonzero_os = next;
         }
         if (part_mask & ENGINE_HV_SYNC_REF_TSC) {
             hv->pending_ref_tsc_msr = state->ref_tsc_msr;

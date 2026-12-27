@@ -783,6 +783,7 @@ typedef struct {
     uint64_t pending_hypercall_msr;
     uint64_t pending_ref_tsc_msr;
     uint64_t part_sync_gen_os_id_zero; // latest seq where host wrote guest_os_id == 0 (preserves mandatory hypercall disable across 0->nonzero coalescing)
+    uint64_t part_sync_gen_hc_nonzero_os; // latest seq where host wrote hypercall_msr while effective guest_os_id != 0
     // Per-vCPU STIMER0..3 & SynIC handoff/adoption mailbox (keeps EngineCtx small).
     HvStimerHandoff stimer_handoff[MAX_VCPUS];
 } HvSharedBlock;
