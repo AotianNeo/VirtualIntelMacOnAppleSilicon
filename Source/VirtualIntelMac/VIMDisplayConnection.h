@@ -4,6 +4,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// One helper per connection. All public methods are main-thread only unless noted.
 @interface VIMDisplayConnection : NSObject
 @property(nonatomic, readonly) NSString *socketPath;
+@property(nonatomic) NSInteger preferredRefreshRate;
+@property(nonatomic) BOOL adaptiveRefresh;
+/// When YES, incoming shared-memory software frames remain active if the same
+/// producer drops back from Mach IOSurface scanout (e.g. modeset/reboot to VGA).
+@property(nonatomic) BOOL surfaceAllowsSoftwareFallback;
+- (NSDictionary *)refreshDiagnostics;
 @property(nonatomic, copy, nullable) void (^computeStateHandler)(BOOL computeActive);
 /// Optional host renderer capability endpoint; absent on the normal CPU path.
 - (nullable NSString *)enableSurfaceTransportForRendererPID:(pid_t)pid error:(NSError **)error;

@@ -400,6 +400,7 @@ static NSError *VIMDisplayError(NSString *message) {
     if (!installed) return installationError ?: VIMDisplayError(VIMLocalized(@"displayconnection.the-guest-display-was-closed", @"The guest display was closed."));
     dispatch_async(dispatch_get_main_queue(), ^{
         if(self.requestedWidth)[self requestWidth:self.requestedWidth height:self.requestedHeight density:self.requestedDensity];
+        if(self.requestedRefreshMHz>=24000)[self requestRefreshRateMHz:self.requestedRefreshMHz];
         if(self.hasRequestedWindowVisible || self.requestedHostHz)
             [self sendWindowVisible:self.requestedWindowVisible focused:self.requestedWindowFocused
                              hostHz:self.requestedHostHz inputPulse:NO];
@@ -510,7 +511,11 @@ static NSError *VIMDisplayError(NSString *message) {
             VIMMetalView *view = self.view;
             BOOL current=frame.operation==APPLE_GFX_APP_FRAME?self.powerEpoch==0:frame.reserved==self.powerEpoch;
             self.zcSlotActive = NO;
-            if (self.stopped || !view || !current || self.surfaceActive) { dispatch_semaphore_signal(completed); return; }
+            if (self.stopped || !view || !current) { dispatch_semaphore_signal(completed); return; }
+            if (self.surfaceActive) {
+                if (!self.surfaceAllowsSoftwareFallback) { dispatch_semaphore_signal(completed); return; }
+                self.surfaceActive = NO;
+            }
             [view presentWidth:frame.width height:frame.height stride:frame.stride completion:^(BOOL presented) {
                 dispatch_semaphore_signal(completed);
             }];
@@ -541,16 +546,43 @@ static NSError *VIMDisplayError(NSString *message) {
         [self sendMessage:message];
     });
 }
+- (NSDictionary *)refreshDiagnostics {
+    return @{
+        @"PreferredRefreshRate": @(self.preferredRefreshRate),
+        @"AdaptiveRefresh": @(self.adaptiveRefresh),
+        @"RequestedRefreshMHz": @(self.requestedRefreshMHz),
+        @"RequestedHostHz": @(self.requestedHostHz),
+        @"SurfaceActive": @(self.surfaceActive),
+        @"ZeroCopySlotActive": @(self.zcSlotActive),
+        @"SurfaceAllowsSoftwareFallback": @(self.surfaceAllowsSoftwareFallback),
+    };
+}
 - (void)requestRefreshRateMHz:(NSUInteger)refreshMHz {
     NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");
     if(refreshMHz<24000||refreshMHz>240000||self.stopped)return;
     self.requestedRefreshMHz=refreshMHz;
+    self.preferredRefreshRate=(NSInteger)((refreshMHz+500)/1000);
     uint32_t hostHz=(uint32_t)((refreshMHz+500)/1000);
     if(self.hasRequestedWindowVisible)
         [self requestWindowVisible:self.requestedWindowVisible focused:self.requestedWindowFocused
                             hostHz:hostHz inputPulse:NO];
     else
         self.requestedHostHz=hostHz;
+    // Also notify QEMU backends that listen for APPLE_GFX_APP_SET_REFRESH (op 10),
+    // i.e. VirtIO-GPU/Neptune vim-display.c, without sending an unknown opcode to legacy SVGA3D.
+    if(self.surfaceAllowsSoftwareFallback) {
+        dispatch_async(self.writer,^{
+            [self.lock lock];BOOL connected=self.peer>=0;[self.lock unlock];
+            if(!connected)return;
+#ifdef APPLE_GFX_APP_SET_REFRESH
+            uint32_t op=APPLE_GFX_APP_SET_REFRESH;
+#else
+            uint32_t op=10;
+#endif
+            VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=op,.width=(uint32_t)refreshMHz};
+            [self sendMessage:message];
+        });
+    }
 }
 - (void)requestDisplaySleeping:(BOOL)sleeping {
     NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");

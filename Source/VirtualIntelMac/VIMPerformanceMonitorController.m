@@ -1167,6 +1167,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 @property(nonatomic) time_t lastAOTMTime;
 @property(nonatomic) off_t lastAOTSize;
 @property(nonatomic) BOOL aotValid;
+@property(nonatomic) uint32_t aotFormatVersion;
 @property(nonatomic) uint32_t aotEntryCount;
 @property(nonatomic) uint32_t aotT2EntryCount;
 @property(nonatomic) uint32_t aotPinnedEntryCount;
@@ -2310,14 +2311,17 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     self.lastAOTSize = st.st_size;
     self.aotFileBytes = (uint64_t)st.st_size;
     self.aotValid = NO;
+    self.aotFormatVersion = 0;
     self.aotPinnedEntryCount = 0;
     int fd = open(aotPath.fileSystemRepresentation, O_RDONLY);
     if (fd < 0) return;
     VIMAotDiskHeader hdr;
     ssize_t n = pread(fd, &hdr, sizeof(hdr), 0);
     close(fd);
-    if (n == (ssize_t)sizeof(hdr) && memcmp(hdr.magic, "HVDBTAOT", 8) == 0 && hdr.header_bytes == sizeof(hdr)) {
+    if (n == (ssize_t)sizeof(hdr) && memcmp(hdr.magic, "HVDBTAOT", 8) == 0 &&
+        hdr.format_version == 3 && hdr.header_bytes == sizeof(hdr)) {
         self.aotValid = YES;
+        self.aotFormatVersion = hdr.format_version;
         self.aotEntryCount = hdr.entry_count;
         self.aotT2EntryCount = hdr.t2_entry_count;
         self.aotPinnedEntryCount = hdr.pinned_entry_count;
@@ -2803,8 +2807,9 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
                                           VIMFormatCountWithCommas(self.aotEntryCount),
                                           VIMFormatCountWithCommas(prioPinned)];
         } else {
-            self.kpiAOTSub.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ blocks (v2)", @"共 %@ 个块"),
-                                          VIMFormatCountWithCommas(self.aotEntryCount)];
+            self.kpiAOTSub.stringValue = [NSString stringWithFormat:VIMPerfText(@"%@ blocks (v%u)", @"共 %@ 个块（v%u）"),
+                                          VIMFormatCountWithCommas(self.aotEntryCount),
+                                          self.aotFormatVersion];
         }
         self.kpiAOTMeter.fraction = aotFrac;
         self.clearAOTButton.enabled = !running;

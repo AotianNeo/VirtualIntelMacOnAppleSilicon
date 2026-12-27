@@ -26131,6 +26131,528 @@
           }
         }
       }
+    },
+    "download.partial-save-failed": {
+      "comment": "VIMDownload.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the partial download to disk."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法将部分下载内容保存到磁盘。"
+          }
+        }
+      }
+    },
+    "download.unsupported-redirect": {
+      "comment": "VIMDownload.m",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The download server redirected to an unsupported location."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载服务器重定向到了不受支持的位置。"
+          }
+        }
+      }
+    },
+    "settings.fsr1": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AMD FSR 1.0 (EASU + RCAS)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AMD FSR 1.0（EASU+RCAS）"
+          }
+        }
+      }
+    },
+    "settings.fsr-sharpness": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FSR Sharpness:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FSR锐化："
+          }
+        }
+      }
+    },
+    "settings.adaptive-refresh": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adaptive refresh rate (VRR)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自适应刷新率（VRR）"
+          }
+        }
+      }
+    },
+    "settings.graphics-adapter": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Graphics Adapter:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显卡适配器："
+          }
+        }
+      }
+    },
+    "settings.gpu.vmware-svga": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VMware SVGA 3D (DXVK)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VMware SVGA 3D（DXVK）"
+          }
+        }
+      }
+    },
+    "settings.gpu.virtio-gpu": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VirtIO GPU 3D (Neptune)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VirtIO GPU 3D（Neptune）"
+          }
+        }
+      }
+    },
+    "settings.gpu.vga": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standard VGA"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标准VGA"
+          }
+        }
+      }
+    },
+    "settings.gpu.dx-backend": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DirectX Backend:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DirectX后端："
+          }
+        }
+      }
+    },
+    "settings.gpu.dx-auto": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动"
+          }
+        }
+      }
+    },
+    "settings.gpu.restart-hint": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changing the Graphics Adapter or DirectX Backend takes effect on the next start without deleting installed guest drivers."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更改显卡适配器或DirectX后端将在下次启动时生效，不会删除客户机内已安装的驱动。"
+          }
+        }
+      }
+    },
+    "settings.gpu.switch-hint": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch between VMware SVGA 3D and VirtIO GPU 3D safely; both guest drivers remain installed inside Windows."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可在VMware SVGA 3D与VirtIO GPU 3D之间安全切换，Windows内的两种驱动都会保留。"
+          }
+        }
+      }
+    },
+    "settings.input.raw-mouse": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use raw mouse input (GCMouse) in Relative Mouse mode"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在相对鼠标模式下使用原始鼠标输入（GCMouse）"
+          }
+        }
+      }
+    },
+    "settings.security.label": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Security:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全："
+          }
+        }
+      }
+    },
+    "settings.security.tpm-enabled": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Virtual TPM 2.0 (swtpm)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用虚拟TPM 2.0（swtpm）"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable UEFI Secure Boot (OVMF)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用UEFI安全启动（OVMF）"
+          }
+        }
+      }
+    },
+    "settings.security.dse-label": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Driver Signature Compat:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "驱动签名兼容："
+          }
+        }
+      }
+    },
+    "settings.security.dse-off": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off (Strict Windows DSE)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭（严格Windows驱动签名校验）"
+          }
+        }
+      }
+    },
+    "settings.security.dse-whitelist": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Whitelist (Recommended)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "白名单（推荐）"
+          }
+        }
+      }
+    },
+    "settings.security.dse-permissive": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permissive (Allow All Local Drivers)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "宽松模式（允许所有本地驱动）"
+          }
+        }
+      }
+    },
+    "session.missing-virtio-gpu-runtime": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VirtIO GPU 3D runtime (virglrenderer / virgl_render_server) was not found. Switch Graphics Adapter back to VMware SVGA 3D or install the GPU runtime."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到VirtIO GPU 3D运行时（virglrenderer/virgl_render_server）。请将显卡适配器切换回VMware SVGA 3D或安装GPU运行时。"
+          }
+        }
+      }
+    },
+    "session.secure-boot-vars-missing": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Secure Boot is enabled, but OVMF_VARS.fd is missing or invalid. Restore the firmware variable store or disable Secure Boot."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已启用安全启动（Secure Boot），但 OVMF_VARS.fd 缺失或无效。请恢复固件变量存储或关闭安全启动。"
+          }
+        }
+      }
+    },
+    "session.swtpm-missing": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Virtual TPM 2.0 is enabled, but the swtpm helper binary was not found."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已启用虚拟TPM 2.0，但未找到swtpm辅助程序。"
+          }
+        }
+      }
+    },
+    "session.swtpm-state-dir-failed": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not prepare the virtual TPM directory: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法准备虚拟TPM目录：%@"
+          }
+        }
+      }
+    },
+    "session.swtpm-state-dir-unsafe": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The virtual TPM directory must be a private folder owned by your Mac account."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "虚拟TPM目录必须是归当前Mac账户所有的私有文件夹。"
+          }
+        }
+      }
+    },
+    "session.swtpm-socket-invalid": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not create a valid virtual TPM control socket path."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法创建有效的虚拟TPM控制套接字路径。"
+          }
+        }
+      }
+    },
+    "session.swtpm-launch-failed": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not start the virtual TPM 2.0 helper: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法启动虚拟TPM 2.0辅助程序：%@"
+          }
+        }
+      }
+    },
+    "session.swtpm-state-locked": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Virtual TPM state is already in use by another swtpm process."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "虚拟TPM状态正被另一个swtpm进程占用。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

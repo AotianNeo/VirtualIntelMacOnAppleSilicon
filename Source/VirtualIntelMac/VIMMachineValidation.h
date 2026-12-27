@@ -93,10 +93,17 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
                 return YES;
             },
             @"DisplayMode": SettingChoice(@[@"retina", @"scaled", @"space"]),
-            @"DisplayScalingFilter": SettingChoice(@[@"linear", @"nearest"]),
+            @"DisplayScalingFilter": SettingChoice(@[@"linear", @"nearest", @"fsr1"]),
+            @"DisplayFSRSharpness": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 100); },
             @"DisplayRefreshRate": SettingChoice(@[@"auto", @"60", @"75", @"90", @"120", @"144"]),
-            @"DiskBus": SettingChoice(@[@"virtio", @"virtio-blk", @"ahci", @"ide"]),
-            @"WindowsGPU": SettingChoice(@[@"vmware-svga", @"svga", @"qxl", @"vga"]),
+            @"DisplayAdaptiveRefresh": flag,
+            @"DiskBus": SettingChoice(@[@"virtio", @"virtio-blk", @"ahci", @"ide", @"nvme"]),
+            @"WindowsGPU": SettingChoice(@[@"vmware-svga", @"virtio-gpu", @"svga", @"vga"]),
+            @"VirtIOGPUBackend": SettingChoice(@[@"auto", @"dxmt", @"d3dmetal"]),
+            @"TPMEnabled": flag,
+            @"SecureBootEnabled": flag,
+            @"DriverSignatureCompat": SettingChoice(@[@"off", @"whitelist", @"permissive"]),
+            @"RelativeMouseRawInput": flag,
             @"AudioOutputDevice": SettingText(1024), @"AudioInputDevice": SettingText(1024),
             @"AudioEnabled": flag, @"RetinaEnabled": flag, @"AutoDisplayScalingEnabled": flag,
             @"ClipboardSyncEnabled": flag, @"ClipboardEnabled": flag,
@@ -126,6 +133,8 @@ static NSDictionary<NSString *, VIMSettingRule> *PackageSettingRules(void) {
         all[@"DiskExternal"] = ^BOOL(id value, NSString *guest) { return ValidSettingBoolean(value); };
         all[@"FirmwareSource"] = SettingChoice(@[@"application", @"package", @"seabios", @"ovmf", @"uefi"]);
         all[@"UEFIFirmware"] = SettingText(1024);
+        // Legacy read alias: allow existing VM plists with "qxl" to validate so VIMEffectiveWindowsGPU() falls back to vmware-svga.
+        all[@"WindowsGPU"] = SettingChoice(@[@"vmware-svga", @"virtio-gpu", @"svga", @"qxl", @"vga"]);
         rules = [all copy];
     });
     return rules;
@@ -248,6 +257,10 @@ static NSDictionary *ValidatedSettings(NSDictionary *request, NSDictionary *base
     for (NSString *key in changes) {
         if (!SettingValueValid(key, changes[key], guest, error)) return nil;
         if ([ForwardingKeys() containsObject:key]) checkForwarding = YES;
+    }
+    if ([changes[@"WindowsGPU"] isEqual:@"qxl"]) {
+        SettingError(error, @"InvalidValue", @"WindowsGPU", [NSString stringWithFormat:VIMLocalized(@"vimmachine.invalid-setting", @"Invalid value for %@."), @"WindowsGPU"]);
+        return nil;
     }
     if ([changes[@"PassPowerStatus"] boolValue] && !VIMGuestSupportsBatteryPassthrough(guest)) {
         SettingError(error, @"GuestRestriction", @"PassPowerStatus", VIMLocalized(@"vimmachine.battery-passthrough-is-not-supported-for-this-guest", @"Battery status passthrough is only available for Windows virtual machines."));

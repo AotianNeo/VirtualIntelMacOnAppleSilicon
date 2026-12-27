@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <sys/xattr.h>
 #include <sys/acl.h>
+#include <libkern/OSByteOrder.h>
 
 static NSURL *tool;
 static NSFileManager *fm;
@@ -14,13 +15,43 @@ static NSString *ACLText(NSURL *URL) {
     acl_t acl=acl_get_file(URL.fileSystemRepresentation,ACL_TYPE_EXTENDED);NSCAssert(acl,@"Read disk ACL");
     char *text=acl_to_text(acl,NULL);NSCAssert(text,@"Read ACL text");NSString *value=@(text);acl_free(text);acl_free(acl);return value;
 }
-static NSString *Run(NSArray *arguments) {
+static int RunStatus(NSArray *arguments,NSString **outputText) {
     NSTask *task=[NSTask new];task.executableURL=tool;task.arguments=arguments;
     NSPipe *pipe=[NSPipe pipe];task.standardOutput=pipe;task.standardError=pipe;
     NSError *error=nil;NSCAssert([task launchAndReturnError:&error],@"Launch: %@",error);
     NSData *output=[pipe.fileHandleForReading readDataToEndOfFile];[task waitUntilExit];
-    NSString *text=[[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding];
-    NSCAssert(task.terminationStatus==0,@"Tool %@: %@",arguments,text);return text;
+    if(outputText)*outputText=[[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding];
+    NSCAssert(task.terminationReason==NSTaskTerminationReasonExit,@"Tool %@ exited normally",arguments);
+    return task.terminationStatus;
+}
+static NSString *Run(NSArray *arguments) {
+    NSString *text=nil;int status=RunStatus(arguments,&text);
+    NSCAssert(status==0,@"Tool %@ (status %d): %@",arguments,status,text);return text;
+}
+static void MutateQCOW2Refcount(NSURL *disk,uint32_t leakCount,BOOL corruptHeaderRefcount) {
+    int fd=open(disk.fileSystemRepresentation,O_RDWR);NSCAssert(fd>=0,@"Open QCOW2 fixture");
+    uint8_t header[104];NSCAssert(pread(fd,header,sizeof(header),0)==sizeof(header),@"Read QCOW2 header");
+    uint32_t clusterBits=OSSwapBigToHostInt32(*(uint32_t *)(header+20));
+    uint64_t clusterSize=1ULL<<clusterBits;
+    uint64_t refTableOffset=OSSwapBigToHostInt64(*(uint64_t *)(header+48));
+    uint64_t refBlockRaw=0;NSCAssert(pread(fd,&refBlockRaw,sizeof(refBlockRaw),(off_t)refTableOffset)==sizeof(refBlockRaw),@"Read refcount table");
+    uint64_t refBlockOffset=OSSwapBigToHostInt64(refBlockRaw)&~0x1ffULL;
+    if(leakCount>0) {
+        struct stat st;NSCAssert(fstat(fd,&st)==0,@"Stat QCOW2 fixture");
+        uint64_t baseCluster=((uint64_t)st.st_size+clusterSize-1)/clusterSize;
+        NSMutableData *payload=[NSMutableData dataWithLength:(NSUInteger)(leakCount*clusterSize)];
+        memset(payload.mutableBytes,0x5a,payload.length);
+        NSCAssert(pwrite(fd,payload.bytes,payload.length,(off_t)(baseCluster*clusterSize))==(ssize_t)payload.length,@"Write leaked cluster payload");
+        uint16_t one=OSSwapHostToBigInt16(1);
+        for(uint32_t i=0;i<leakCount;i++) {
+            NSCAssert(pwrite(fd,&one,sizeof(one),(off_t)(refBlockOffset+(baseCluster+i)*2))==sizeof(one),@"Mark cluster leaked");
+        }
+    }
+    if(corruptHeaderRefcount) {
+        uint16_t zero=0;
+        NSCAssert(pwrite(fd,&zero,sizeof(zero),(off_t)refBlockOffset)==sizeof(zero),@"Corrupt cluster 0 refcount");
+    }
+    close(fd);
 }
 static NSURL *Fixture(NSURL *root,NSString *name) {
     NSURL *package=[root URLByAppendingPathComponent:[name stringByAppendingString:@".vintelmac"]];
@@ -107,6 +138,25 @@ int main(int argc,const char *argv[]) {@autoreleasepool {
         NSURL *backed=Fixture(root,@"Backing"),*backedDisk=[backed URLByAppendingPathComponent:@"Disks/System.qcow2"];
         [fm removeItemAtURL:backedDisk error:nil];Run(@[@"create",@"-f",@"qcow2",@"-F",@"qcow2",@"-b",reference.path,backedDisk.path]);UnchangedFailure(backed);
         NSURL *corrupt=Fixture(root,@"Corrupt");[@"invalid" writeToURL:[corrupt URLByAppendingPathComponent:@"Disks/System.qcow2"] atomically:YES encoding:NSUTF8StringEncoding error:nil];UnchangedFailure(corrupt);
+        NSURL *leakedCompress=Fixture(root,@"LeakedCompress"),*leakedCompressDisk=[leakedCompress URLByAppendingPathComponent:@"Disks/System.qcow2"];
+        MutateQCOW2Refcount(leakedCompressDisk,5,NO);
+        NSCAssert(RunStatus(@[@"check",@"-f",@"qcow2",leakedCompressDisk.path],nil)==3,@"Leaked compress fixture exits 3");
+        result=Maintain(leakedCompress,YES,YES);
+        NSCAssert([result[@"Changed"] boolValue]&&[result[@"AfterBytes"] unsignedLongLongValue]<[result[@"BeforeBytes"] unsignedLongLongValue],@"Compress disk with leaked clusters");
+        NSCAssert(RunStatus(@[@"check",@"-f",@"qcow2",leakedCompressDisk.path],nil)==0,@"Compressed disk has zero leaked clusters");
+        Run(@[@"compare",@"-f",@"qcow2",@"-F",@"qcow2",reference.path,leakedCompressDisk.path]);
+        NSURL *leakedReclaim=Fixture(root,@"LeakedReclaim"),*leakedReclaimDisk=[leakedReclaim URLByAppendingPathComponent:@"Disks/System.qcow2"];
+        Maintain(leakedReclaim,NO,YES);
+        MutateQCOW2Refcount(leakedReclaimDisk,5,NO);
+        NSCAssert(RunStatus(@[@"check",@"-f",@"qcow2",leakedReclaimDisk.path],nil)==3,@"Leaked reclaim fixture exits 3");
+        result=Maintain(leakedReclaim,NO,YES);
+        NSCAssert([result[@"Changed"] boolValue]&&[result[@"AfterBytes"] unsignedLongLongValue]<[result[@"BeforeBytes"] unsignedLongLongValue],@"Reclaim leaked clusters from otherwise sparse disk");
+        NSCAssert(RunStatus(@[@"check",@"-f",@"qcow2",leakedReclaimDisk.path],nil)==0,@"Reclaimed disk has zero leaked clusters");
+        Run(@[@"compare",@"-f",@"qcow2",@"-F",@"qcow2",reference.path,leakedReclaimDisk.path]);
+        NSURL *corruptRefcount=Fixture(root,@"CorruptRefcount"),*corruptRefcountDisk=[corruptRefcount URLByAppendingPathComponent:@"Disks/System.qcow2"];
+        MutateQCOW2Refcount(corruptRefcountDisk,0,YES);
+        NSCAssert(RunStatus(@[@"check",@"-f",@"qcow2",corruptRefcountDisk.path],nil)==2,@"Corrupted refcount fixture exits 2");
+        UnchangedFailure(corruptRefcount);
         NSURL *linked=Fixture(root,@"Linked"),*linkedDisk=[linked URLByAppendingPathComponent:@"Disks/System.qcow2"];
         [fm removeItemAtURL:linkedDisk error:nil];NSCAssert([fm createSymbolicLinkAtURL:linkedDisk withDestinationURL:reference error:nil],@"External link fixture");UnchangedFailure(linked);
         NSURL *hard=Fixture(root,@"Hard"),*hardDisk=[hard URLByAppendingPathComponent:@"Disks/System.qcow2"];
@@ -116,6 +166,7 @@ int main(int argc,const char *argv[]) {@autoreleasepool {
         tool=Proxy(root,@"if [ \"$1\" = convert ]; then\n  i=0; while [ $i -lt 3000 ]; do echo 'injected conversion failure'; i=$((i+1)); done\n  exit 23\nfi");
         UnchangedFailure(failed);
         tool=Proxy(root,@"if [ \"$1\" = measure ]; then echo '{\"required\":9223372036854775807}'; exit 0; fi");UnchangedFailure(failed);
+        tool=Proxy(root,@"if [ \"$1\" = check ]; then for target do :; done; case \"$target\" in */.DiskMaintenance-*/Image.qcow2) echo 'Leaked cluster 1 refcount=1 reference=0' >&2; exit 3;; esac; fi");UnchangedFailure(failed);
         tool=realTool;
         tool=Proxy(root,@"if [ \"$1\" = info ]; then \"$VIM_DISK_TEST_PROBE\" --check-lock || exit 24; fi");
         Maintain(failed,NO,YES);tool=realTool;

@@ -70,5 +70,19 @@ static inline NSString *VIMDisplayMode(NSDictionary *configuration) {
     return mode?:(configuration[@"RetinaEnabled"]&&![configuration[@"RetinaEnabled"] boolValue]?@"scaled":@"retina");
 }
 static inline NSString *VIMDisplayScalingFilter(NSDictionary *configuration) {
-    return configuration[@"DisplayScalingFilter"]?:(VIMGuestSupportsRetinaDisplay(configuration)?@"linear":@"nearest");
+    NSString *filter=configuration[@"DisplayScalingFilter"];
+    if([filter isKindOfClass:NSString.class]&&[@[@"nearest",@"linear",@"fsr1"] containsObject:filter])return filter;
+    return VIMGuestSupportsRetinaDisplay(configuration)?@"linear":@"nearest";
+}
+static inline NSInteger VIMDisplayFSRSharpness(NSDictionary *configuration) {
+    id value=configuration[@"DisplayFSRSharpness"];
+    if([value isKindOfClass:NSNumber.class]) {
+        NSInteger pct=[value integerValue];
+        return MAX(0,MIN(100,pct));
+    }
+    return 50;
+}
+static inline BOOL VIMDisplayAdaptiveRefresh(NSDictionary *configuration) {
+    id value=configuration[@"DisplayAdaptiveRefresh"];
+    return [value isKindOfClass:NSNumber.class]?[value boolValue]:NO;
 }

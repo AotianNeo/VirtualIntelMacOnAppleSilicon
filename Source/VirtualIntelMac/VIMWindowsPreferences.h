@@ -29,3 +29,39 @@ static inline BOOL VIMWindowsPreferenceEnabled(NSDictionary *configuration, NSSt
     NSNumber *value = configuration[primary] ?: (legacy ? configuration[legacy] : nil);
     return [value isKindOfClass:NSNumber.class] ? value.boolValue : YES;
 }
+
+static inline NSString *VIMEffectiveWindowsGPU(NSDictionary *configuration, NSDictionary<NSString *, NSString *> *environment) {
+    NSString *override = environment[@"VIM_WINDOWS_GPU"];
+    NSString *raw = override.length ? override : configuration[@"WindowsGPU"];
+    if ([raw isEqual:@"virtio-gpu"] || [raw isEqual:@"virtio-vga"] || [raw isEqual:@"virtio-gpu-gl"] || [raw isEqual:@"neptune"])
+        return @"virtio-gpu";
+    if ([raw isEqual:@"vga"] || [raw isEqual:@"std"]) return @"vga";
+    return @"vmware-svga";
+}
+
+static inline NSString *VIMEffectiveVirtIOGPUBackend(NSDictionary *configuration, NSDictionary<NSString *, NSString *> *environment) {
+    NSString *override = environment[@"VIM_VIRTIO_DX_BACKEND"] ?: environment[@"VAG_DIRECTX_BACKEND"];
+    id saved = configuration[@"VirtIOGPUBackend"];
+    NSString *raw = (override.length ? override : ([saved isKindOfClass:NSString.class] ? (NSString *)saved : nil)).lowercaseString;
+    if ([raw isEqual:@"dxmt"] || [raw isEqual:@"d3dmetal"]) return raw;
+    return @"auto";
+}
+
+static inline NSString *VIMEffectiveDriverSignatureCompat(NSDictionary *configuration, NSDictionary<NSString *, NSString *> *environment) {
+    NSString *override = environment[@"LC_HVDBT_DSE_COMPAT"].lowercaseString;
+    if ([override isEqual:@"0"] || [override isEqual:@"off"] || [override isEqual:@"false"]) return @"off";
+    if ([override isEqual:@"1"] || [override isEqual:@"whitelist"]) return @"whitelist";
+    if ([override isEqual:@"2"] || [override isEqual:@"permissive"]) return @"permissive";
+    NSString *saved = configuration[@"DriverSignatureCompat"];
+    if ([saved isKindOfClass:NSString.class] && [@[@"off", @"whitelist", @"permissive"] containsObject:saved])
+        return saved;
+    // Default whitelist supports VirtIO-GPU 3D / test-signed drivers safely;
+    // untrusted drivers fall through unmodified to CI.dll.
+    return @"whitelist";
+}
+
+static inline NSString *VIMDriverSignatureCompatEnvValue(NSString *mode) {
+    if ([mode isEqual:@"off"]) return @"0";
+    if ([mode isEqual:@"permissive"]) return @"2";
+    return @"1";
+}

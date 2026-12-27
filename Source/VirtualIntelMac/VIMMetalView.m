@@ -13,7 +13,9 @@
 #include <unistd.h>
 #include <math.h>
 #include <dlfcn.h>
+#include <os/lock.h>
 @import ApplicationServices;
+@import GameController;
 
 @class VIMMetalView;
 
@@ -121,6 +123,11 @@ static uint64_t VIMMonotonicTimeNs(void) {
 @property id<MTLBuffer> frameBuffer;
 @property CAMetalLayer *presentationLayer;
 @property BOOL frameInFlight;
+@property BOOL syntheticRedrawInFlight;
+@property BOOL pendingCPUFrameValid;
+@property NSUInteger pendingCPUWidth,pendingCPUHeight,pendingCPUStride,pendingCPUEpoch;
+@property CFTimeInterval pendingCPUOfferedAt;
+@property(nonatomic,copy) void (^pendingCPUCompletion)(BOOL);
 @property(nonatomic,strong) dispatch_queue_t drawableAcquisitionQueue;
 @property NSUInteger coalescedBeforeEncoding;
 // One latest immutable GPU source, held through the caller's completion
@@ -162,6 +169,18 @@ static uint64_t VIMMonotonicTimeNs(void) {
 @property id<MTLTexture> lastPresentedTexture;
 @property id<MTLTexture> lastGuestTexture;
 @property id<MTLRenderPipelineState> nearestPipeline;
+@property id<MTLRenderPipelineState> linearPipeline;
+@property id<MTLRenderPipelineState> fsrEasuPipeline;
+@property id<MTLRenderPipelineState> fsrRcasPipeline;
+@property id<MTLTexture> spatialInputTexture;
+@property id<MTLTexture> fsrEasuTexture;
+@property BOOL lastFrameUsedFSR1;
+@property BOOL lastFrameWasDirectSurface;
+@property NSUInteger lastFrameStride;
+@property double rawRelRemainderX;
+@property double rawRelRemainderY;
+@property CFTimeInterval lastGCMouseDeltaTime;
+@property BOOL countedAsRawMouseActive;
 @property CGSize guestPixelSize;
 @property(nonatomic, copy) NSString *diagnosticsDirectory;
 @property NSMutableSet *pressedKeys;
@@ -224,11 +243,16 @@ static uint64_t VIMMonotonicTimeNs(void) {
 @property NSPoint guestCursorHotspotPoints;
 @property NSImageView *relativeCursorView;
 @property NSPoint relativeCursorPoint;
+@property BOOL touchReturnPending;
+@property CGPoint touchReturnPoint;
 @property BOOL cursorDecoupled;
 - (void)routeCapturedKey:(NSEvent *)event;
 - (BOOL)releaseKeysTapped:(NSEvent *)event;
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
 - (void)applyRelativeMouseWarpAndAssociation:(BOOL)relative;
+- (void)handleRawRelativeMouseDeltaX:(double)deltaX deltaY:(double)deltaY;
+- (void)updateRawMouseActiveRegistration;
+- (void)reapplyScalingFilterIfIdle;
 - (void)cancelPendingSurface;
 - (void)drainPendingSurface;
 - (void)handleVsyncDisplayLinkTickFromCADisplayLink:(BOOL)fromCA;
@@ -305,6 +329,134 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         @[@(NSEventModifierFlagControl),@"ctrl",@"ctrl_r",@(NX_DEVICELCTLKEYMASK),@(NX_DEVICERCTLKEYMASK),@59,@62],
         @[@(NSEventModifierFlagOption),@"alt",@"alt_r",@(NX_DEVICELALTKEYMASK),@(NX_DEVICERALTKEYMASK),@58,@61]];});
     return groups;
+}
+
+static NSHashTable<VIMMetalView *> *gVIMRawMouseViews;
+static NSMutableSet<GCMouse *> *gVIMAttachedGCMice;
+static id gVIMGCMouseConnectObserver;
+static id gVIMGCMouseDisconnectObserver;
+static dispatch_queue_t gVIMRawMouseQueue;
+static NSInteger gVIMRawMouseViewCount = 0;
+static _Atomic(int) gVIMRawMouseActiveCount = 0;
+static _Atomic(BOOL) gVIMMenuTrackingActive = false;
+static os_unfair_lock gVIMRawMouseDeltaLock = OS_UNFAIR_LOCK_INIT;
+static double gVIMRawPendingDX = 0.0;
+static double gVIMRawPendingDY = 0.0;
+static BOOL gVIMRawDrainScheduled = NO;
+
+static void VIMRawMouseClearPendingDeltas(void) {
+    os_unfair_lock_lock(&gVIMRawMouseDeltaLock);
+    gVIMRawPendingDX = 0.0;
+    gVIMRawPendingDY = 0.0;
+    os_unfair_lock_unlock(&gVIMRawMouseDeltaLock);
+}
+
+static void VIMRawMouseAttach(GCMouse *mouse) {
+    if (!mouse || !mouse.mouseInput || [gVIMAttachedGCMice containsObject:mouse]) return;
+    [gVIMAttachedGCMice addObject:mouse];
+    if (gVIMRawMouseQueue) mouse.handlerQueue = gVIMRawMouseQueue;
+    mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput *mouseInput, float deltaX, float deltaY) {
+        (void)mouseInput;
+        if (atomic_load_explicit(&gVIMRawMouseActiveCount, memory_order_relaxed) <= 0 ||
+            atomic_load_explicit(&gVIMMenuTrackingActive, memory_order_relaxed)) return;
+        if (!isfinite(deltaX) || !isfinite(deltaY) || (deltaX == 0.0f && deltaY == 0.0f)) return;
+        os_unfair_lock_lock(&gVIMRawMouseDeltaLock);
+        if (atomic_load_explicit(&gVIMRawMouseActiveCount, memory_order_relaxed) <= 0 ||
+            atomic_load_explicit(&gVIMMenuTrackingActive, memory_order_relaxed)) {
+            os_unfair_lock_unlock(&gVIMRawMouseDeltaLock);
+            return;
+        }
+        gVIMRawPendingDX += (double)deltaX;
+        gVIMRawPendingDY += (double)deltaY;
+        BOOL needDispatch = !gVIMRawDrainScheduled;
+        gVIMRawDrainScheduled = YES;
+        os_unfair_lock_unlock(&gVIMRawMouseDeltaLock);
+        if (needDispatch) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                os_unfair_lock_lock(&gVIMRawMouseDeltaLock);
+                double dx = gVIMRawPendingDX;
+                double dy = gVIMRawPendingDY;
+                gVIMRawPendingDX = 0.0;
+                gVIMRawPendingDY = 0.0;
+                gVIMRawDrainScheduled = NO;
+                os_unfair_lock_unlock(&gVIMRawMouseDeltaLock);
+                if (dx == 0.0 && dy == 0.0) return;
+                for (VIMMetalView *view in gVIMRawMouseViews.allObjects) {
+                    if (view.relativeMouseMode && view.relativeMouseRawInput &&
+                        view.window.isKeyWindow && NSApp.isActive) {
+                        [view handleRawRelativeMouseDeltaX:dx deltaY:dy];
+                        break;
+                    }
+                }
+            });
+        }
+    };
+}
+
+static void VIMRawMouseDetach(GCMouse *mouse) {
+    if (!mouse) return;
+    mouse.mouseInput.mouseMovedHandler = nil;
+    [gVIMAttachedGCMice removeObject:mouse];
+}
+
+static void VIMRawMouseRegisterView(VIMMetalView *view) {
+    if (!gVIMRawMouseViews) gVIMRawMouseViews = [NSHashTable weakObjectsHashTable];
+    if (!gVIMAttachedGCMice) gVIMAttachedGCMice = [NSMutableSet set];
+    if (!gVIMRawMouseQueue) {
+        gVIMRawMouseQueue = dispatch_queue_create("com.aotianneo.chimeravm.raw-mouse",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    }
+    [gVIMRawMouseViews addObject:view];
+    gVIMRawMouseViewCount++;
+    if (!gVIMGCMouseConnectObserver) {
+        gVIMGCMouseConnectObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:GCMouseDidConnectNotification object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *note) {
+                if (gVIMRawMouseViewCount > 0 && [note.object isKindOfClass:GCMouse.class]) {
+                    VIMRawMouseAttach((GCMouse *)note.object);
+                }
+            }];
+    }
+    if (!gVIMGCMouseDisconnectObserver) {
+        gVIMGCMouseDisconnectObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:GCMouseDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *note) {
+                if ([note.object isKindOfClass:GCMouse.class]) {
+                    VIMRawMouseDetach((GCMouse *)note.object);
+                }
+            }];
+    }
+    for (GCMouse *mouse in GCMouse.mice) {
+        VIMRawMouseAttach(mouse);
+    }
+}
+
+static void VIMRawMouseUnregisterCountOnMain(void) {
+    if (gVIMRawMouseViewCount > 0) gVIMRawMouseViewCount--;
+    if (gVIMRawMouseViewCount > 0) return;
+    if (gVIMGCMouseConnectObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:gVIMGCMouseConnectObserver];
+        gVIMGCMouseConnectObserver = nil;
+    }
+    if (gVIMGCMouseDisconnectObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:gVIMGCMouseDisconnectObserver];
+        gVIMGCMouseDisconnectObserver = nil;
+    }
+    for (GCMouse *mouse in gVIMAttachedGCMice.allObjects) {
+        mouse.mouseInput.mouseMovedHandler = nil;
+    }
+    [gVIMAttachedGCMice removeAllObjects];
+    VIMRawMouseClearPendingDeltas();
+}
+
+static void VIMRawMouseUnregisterCount(void) {
+    if (NSThread.isMainThread) {
+        VIMRawMouseUnregisterCountOnMain();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            VIMRawMouseUnregisterCountOnMain();
+        });
+    }
 }
 
 @implementation VIMMetalView {
@@ -432,7 +584,13 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         @"CoalescedBeforeEncoding":@(self.coalescedBeforeEncoding),
         @"VsyncRunning":@(self.vsyncRunning),
         @"VsyncArmed":@(self.vsyncArmed),
-        @"VsyncTargetHz":@(self.vsyncTargetHz)} mutableCopy];
+        @"VsyncTargetHz":@(self.vsyncTargetHz),
+        @"AdaptiveRefresh":@(self.adaptiveRefresh),
+        @"ScalingFilterMode":@(self.scalingFilter),
+        @"FSRSharpness":@(self.fsrSharpness),
+        @"FSR1Active":@(self.lastFrameUsedFSR1),
+        @"DirectSurfaceActive":@(self.lastFrameWasDirectSurface),
+        @"RelativeMouseRawInput":@(self.relativeMouseRawInput)} mutableCopy];
     if(self.measurePresentation) {
         NSMutableArray *gaps=[NSMutableArray arrayWithCapacity:256];
         NSMutableArray *delays=[NSMutableArray arrayWithCapacity:256];
@@ -592,6 +750,8 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if ((self = [super initWithFrame:frame])) {
         self.releaseWithControlOption=YES;
         self.guestHasNaturalScrolling=YES;
+        _relativeMouseRawInput=YES;
+        _fsrSharpness=0.50f;
         self.diagnosticsDirectory=NSProcessInfo.processInfo.environment[@"VIM_FRAME_DIAGNOSTICS"];
         self.measurePresentation=[NSProcessInfo.processInfo.environment[@"VIM_DISPLAY_TIMING"] isEqualToString:@"1"];
         self.device = MTLCreateSystemDefaultDevice(); self.queue = [self.device newCommandQueue];
@@ -610,6 +770,140 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
                  "    constexpr sampler s(address::clamp_to_edge, filter::nearest);\n"
                  "    float4 c = tex.sample(s, in.uv);\n"
                  "    return float4(c.rgb, 1.0);\n"
+                 "}\n"
+                 "fragment float4 vim_linear_fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], constant float4 &sizes [[buffer(0)]]) {\n"
+                 "    constexpr sampler s(address::clamp_to_edge, filter::linear);\n"
+                 "    float2 texSize = max(sizes.zw, float2(1.0));\n"
+                 "    float2 maxUV = max(sizes.xy - 0.5, float2(0.0)) / texSize;\n"
+                 "    float2 uv = min(in.uv * (sizes.xy / texSize), maxUV);\n"
+                 "    float4 c = tex.sample(s, uv);\n"
+                 "    return float4(c.rgb, 1.0);\n"
+                 "}\n"
+                 "static inline void vim_fsr1_easu_set(thread float2 &dir, thread float &len,\n"
+                 "                                     float w, float b, float d, float e, float f, float h) {\n"
+                 "    float dc = f - d;\n"
+                 "    float lenX = max(abs(f - e), abs(e - d));\n"
+                 "    lenX = (lenX > 1e-5) ? (1.0 / lenX) : 0.0;\n"
+                 "    dir.x += dc * w;\n"
+                 "    lenX = saturate(abs(dc) * lenX);\n"
+                 "    len += (lenX * lenX) * w;\n"
+                 "    float ec = h - b;\n"
+                 "    float lenY = max(abs(h - e), abs(e - b));\n"
+                 "    lenY = (lenY > 1e-5) ? (1.0 / lenY) : 0.0;\n"
+                 "    dir.y += ec * w;\n"
+                 "    lenY = saturate(abs(ec) * lenY);\n"
+                 "    len += (lenY * lenY) * w;\n"
+                 "}\n"
+                 "static inline void vim_fsr1_easu_tap(thread float3 &aC, thread float &aW,\n"
+                 "                                     float2 off, float2 dir, float2 len2,\n"
+                 "                                     float lob, float clp, float3 c) {\n"
+                 "    float2 a = float2(off.x * dir.x + off.y * dir.y,\n"
+                 "                      -off.x * dir.y + off.y * dir.x) * len2;\n"
+                 "    float d2 = min(dot(a, a), clp);\n"
+                 "    float wB = 0.4 * d2 - 1.0;\n"
+                 "    float wA = lob * d2 - 1.0;\n"
+                 "    wB *= wB;\n"
+                 "    wA *= wA;\n"
+                 "    wB = (25.0 / 16.0) * wB - (25.0 / 16.0 - 1.0);\n"
+                 "    float w = wB * wA;\n"
+                 "    aC += c * w;\n"
+                 "    aW += w;\n"
+                 "}\n"
+                 "fragment float4 vim_fsr1_easu_fs(VOut in [[stage_in]],\n"
+                 "                                 texture2d<float> srcTex [[texture(0)]],\n"
+                 "                                 constant float4 &sizes [[buffer(0)]]) {\n"
+                 "    constexpr sampler sNear(address::clamp_to_edge, filter::nearest);\n"
+                 "    float2 srcSize = sizes.xy;\n"
+                 "    float2 dstSize = sizes.zw;\n"
+                 "    float2 texSize = float2(srcTex.get_width(), srcTex.get_height());\n"
+                 "    float2 invSrc = 1.0 / texSize;\n"
+                 "    float2 pp = in.pos.xy * (srcSize / dstSize) - 0.5;\n"
+                 "    float2 fp = floor(pp);\n"
+                 "    pp -= fp;\n"
+                 "    float2 maxUV = (srcSize - 0.5) * invSrc;\n"
+                 "    float3 b = srcTex.sample(sNear, min((fp + float2( 0.5, -0.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 c = srcTex.sample(sNear, min((fp + float2( 1.5, -0.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 e = srcTex.sample(sNear, min((fp + float2(-0.5,  0.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 f = srcTex.sample(sNear, min((fp + float2( 0.5,  0.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 g = srcTex.sample(sNear, min((fp + float2( 1.5,  0.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 h = srcTex.sample(sNear, min((fp + float2( 2.5,  0.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 i = srcTex.sample(sNear, min((fp + float2(-0.5,  1.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 j = srcTex.sample(sNear, min((fp + float2( 0.5,  1.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 k = srcTex.sample(sNear, min((fp + float2( 1.5,  1.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 l = srcTex.sample(sNear, min((fp + float2( 2.5,  1.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 n = srcTex.sample(sNear, min((fp + float2( 0.5,  2.5)) * invSrc, maxUV)).rgb;\n"
+                 "    float3 o = srcTex.sample(sNear, min((fp + float2( 1.5,  2.5)) * invSrc, maxUV)).rgb;\n"
+                 "    const float3 lumaW = float3(0.299, 0.587, 0.114);\n"
+                 "    float bL = dot(b, lumaW), cL = dot(c, lumaW);\n"
+                 "    float eL = dot(e, lumaW), fL = dot(f, lumaW), gL = dot(g, lumaW), hL = dot(h, lumaW);\n"
+                 "    float iL = dot(i, lumaW), jL = dot(j, lumaW), kL = dot(k, lumaW), lL = dot(l, lumaW);\n"
+                 "    float nL = dot(n, lumaW), oL = dot(o, lumaW);\n"
+                 "    float2 dir = float2(0.0);\n"
+                 "    float len = 0.0;\n"
+                 "    vim_fsr1_easu_set(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);\n"
+                 "    vim_fsr1_easu_set(dir, len, pp.x * (1.0 - pp.y),         cL, fL, gL, hL, kL);\n"
+                 "    vim_fsr1_easu_set(dir, len, (1.0 - pp.x) * pp.y,         fL, iL, jL, kL, nL);\n"
+                 "    vim_fsr1_easu_set(dir, len, pp.x * pp.y,                 gL, jL, kL, lL, oL);\n"
+                 "    float dirR = dot(dir, dir);\n"
+                 "    bool zro = (dirR < (1.0 / 32768.0));\n"
+                 "    dir = zro ? float2(1.0, 0.0) : (dir * rsqrt(dirR));\n"
+                 "    len = len * 0.5;\n"
+                 "    len *= len;\n"
+                 "    float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));\n"
+                 "    float2 len2 = float2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+                 "    float lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;\n"
+                 "    float clp = 1.0 / lob;\n"
+                 "    float3 aC = float3(0.0);\n"
+                 "    float aW = 0.0;\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 0.0,  0.0) - pp, dir, len2, lob, clp, f);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 1.0,  0.0) - pp, dir, len2, lob, clp, g);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 2.0,  0.0) - pp, dir, len2, lob, clp, h);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2(-1.0,  1.0) - pp, dir, len2, lob, clp, i);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 0.0,  1.0) - pp, dir, len2, lob, clp, j);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 1.0,  1.0) - pp, dir, len2, lob, clp, k);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 2.0,  1.0) - pp, dir, len2, lob, clp, l);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 1.0,  2.0) - pp, dir, len2, lob, clp, o);\n"
+                 "    float3 min4 = min(min(f, g), min(j, k));\n"
+                 "    float3 max4 = max(max(f, g), max(j, k));\n"
+                 "    return float4(clamp(aC / max(aW, 1e-5), min4, max4), 1.0);\n"
+                 "}\n"
+                 "fragment float4 vim_fsr1_rcas_fs(VOut in [[stage_in]],\n"
+                 "                                 texture2d<float> inTex [[texture(0)]],\n"
+                 "                                 constant float &sharpness [[buffer(0)]]) {\n"
+                 "    constexpr sampler sNear(address::clamp_to_edge, filter::nearest);\n"
+                 "    float2 texSize = float2(inTex.get_width(), inTex.get_height());\n"
+                 "    float2 invSize = 1.0 / texSize;\n"
+                 "    float2 p = floor(in.pos.xy) + 0.5;\n"
+                 "    float3 b = inTex.sample(sNear, (p + float2( 0.0, -1.0)) * invSize).rgb;\n"
+                 "    float3 d = inTex.sample(sNear, (p + float2(-1.0,  0.0)) * invSize).rgb;\n"
+                 "    float3 e = inTex.sample(sNear,  p                       * invSize).rgb;\n"
+                 "    float3 f = inTex.sample(sNear, (p + float2( 1.0,  0.0)) * invSize).rgb;\n"
+                 "    float3 h = inTex.sample(sNear, (p + float2( 0.0,  1.0)) * invSize).rgb;\n"
+                 "    float s = saturate(sharpness);\n"
+                 "    if (s <= 0.001) return float4(e, 1.0);\n"
+                 "    const float3 lumaW = float3(0.299, 0.587, 0.114);\n"
+                 "    float bL = dot(b, lumaW), dL = dot(d, lumaW), eL = dot(e, lumaW);\n"
+                 "    float fL = dot(f, lumaW), hL = dot(h, lumaW);\n"
+                 "    float nz = 0.25 * (bL + dL + fL + hL) - eL;\n"
+                 "    float rangeL = max(max(max(bL, dL), max(fL, hL)), eL) -\n"
+                 "                   min(min(min(bL, dL), min(fL, hL)), eL);\n"
+                 "    nz = (rangeL > 1e-5) ? saturate(abs(nz) / rangeL) : 0.0;\n"
+                 "    nz = -0.5 * nz + 1.0;\n"
+                 "    float3 mn4 = min(min(b, d), min(f, h));\n"
+                 "    float3 mx4 = max(max(b, d), max(f, h));\n"
+                 "    float3 mn4R = min(mn4, e);\n"
+                 "    float3 mx4R = max(mx4, e);\n"
+                 "    float3 hitMin = mn4R / max(4.0 * mx4, float3(1e-5));\n"
+                 "    float3 hitMax = (1.0 - mx4R) / min(4.0 * mn4 - 4.0, float3(-1e-5));\n"
+                 "    float3 lobeRGB = max(-hitMin, hitMax);\n"
+                 "    float3 lobe3 = max(float3(-0.1875), min(lobeRGB, float3(0.0))) * (s * nz);\n"
+                 "    float3 rcpL = 1.0 / (4.0 * lobe3 + 1.0);\n"
+                 "    float3 outColor = (lobe3 * (b + d + f + h) + e) * rcpL;\n"
+                 "    return float4(saturate(outColor), 1.0);\n"
                  "}\n";
             NSError *shaderErr=nil;
             id<MTLLibrary> lib=[self.device newLibraryWithSource:kNearestShader options:nil error:&shaderErr];
@@ -619,6 +913,21 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
                 pdesc.fragmentFunction=[lib newFunctionWithName:@"vim_nearest_fs"];
                 pdesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
                 self.nearestPipeline=[self.device newRenderPipelineStateWithDescriptor:pdesc error:&shaderErr];
+                MTLRenderPipelineDescriptor *ldesc=[MTLRenderPipelineDescriptor new];
+                ldesc.vertexFunction=[lib newFunctionWithName:@"vim_nearest_vs"];
+                ldesc.fragmentFunction=[lib newFunctionWithName:@"vim_linear_fs"];
+                ldesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+                self.linearPipeline=[self.device newRenderPipelineStateWithDescriptor:ldesc error:&shaderErr];
+                MTLRenderPipelineDescriptor *easuDesc=[MTLRenderPipelineDescriptor new];
+                easuDesc.vertexFunction=[lib newFunctionWithName:@"vim_nearest_vs"];
+                easuDesc.fragmentFunction=[lib newFunctionWithName:@"vim_fsr1_easu_fs"];
+                easuDesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+                self.fsrEasuPipeline=[self.device newRenderPipelineStateWithDescriptor:easuDesc error:&shaderErr];
+                MTLRenderPipelineDescriptor *rcasDesc=[MTLRenderPipelineDescriptor new];
+                rcasDesc.vertexFunction=[lib newFunctionWithName:@"vim_nearest_vs"];
+                rcasDesc.fragmentFunction=[lib newFunctionWithName:@"vim_fsr1_rcas_fs"];
+                rcasDesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+                self.fsrRcasPipeline=[self.device newRenderPipelineStateWithDescriptor:rcasDesc error:&shaderErr];
             }
         }
         self.drawableAcquisitionQueue=dispatch_queue_create("com.aotianneo.chimeravm.drawable-acquisition",
@@ -644,9 +953,10 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         }];
         self.appBecomeActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf captureInput];[weakSelf updateWindowVisibility];[weakSelf refreshNativeCursor];}];
         self.appResignActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:NSApp queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];[weakSelf updateWindowVisibility];}];
-        self.menuBeginTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){weakSelf.hasCachedCursorState=NO;[weakSelf setHostCursorHidden:NO];}];
-        self.menuEndTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
+        self.menuBeginTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){atomic_store_explicit(&gVIMMenuTrackingActive,true,memory_order_relaxed);VIMRawMouseClearPendingDeltas();weakSelf.hasCachedCursorState=NO;[weakSelf setHostCursorHidden:NO];}];
+        self.menuEndTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){atomic_store_explicit(&gVIMMenuTrackingActive,false,memory_order_relaxed);[weakSelf refreshNativeCursor];}];
         self.screenParamsObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf handleScreenChanged];}];
+        VIMRawMouseRegisterView(self);
     }
     return self;
 }
@@ -882,7 +1192,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         if(!link)return;
         float maxHz=(float)hostHz;
         float prefHz=armed?(float)MIN(hostHz,MAX((uint32_t)24,self.vsyncTargetHz?:hostHz)):maxHz;
-        float minHz=armed?prefHz:60.0f;
+        float minHz=self.adaptiveRefresh?MIN(24.0f,maxHz):(armed?prefHz:60.0f);
         CAFrameRateRange range=CAFrameRateRangeMake(minHz, maxHz, prefHz);
         void (^apply)(void)=^{
             link.preferredFrameRateRange=range;
@@ -946,6 +1256,11 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self updateWindowVisibility];
 }
 - (void)dealloc {
+    if(_countedAsRawMouseActive) {
+        _countedAsRawMouseActive=NO;
+        atomic_fetch_sub_explicit(&gVIMRawMouseActiveCount,1,memory_order_relaxed);
+    }
+    VIMRawMouseUnregisterCount();
     if(_cursorDecoupled){CGAssociateMouseAndMouseCursorPosition(true);_cursorDecoupled=NO;}
     atomic_store_explicit(&_vsyncArmedAtomic, NO, memory_order_release);
     atomic_store_explicit(&_promotionActiveAtomic, NO, memory_order_release);
@@ -1069,7 +1384,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 }
 - (void)capturePNG:(void (^)(NSData *))completion {
     NSUInteger epoch=self.displayEpoch;
-    id<MTLTexture> texture=self.lastGuestTexture?:self.lastPresentedTexture;
+    id<MTLTexture> texture=self.lastPresentedTexture?:self.lastGuestTexture;
     if(!texture||self.displaySleeping){completion(nil);return;}
     NSUInteger stride=(texture.width*4+255)&~255UL,length=stride*texture.height;
     id<MTLBuffer> buffer=[self.device newBufferWithLength:length options:MTLResourceStorageModeShared];
@@ -1114,14 +1429,18 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (void)discardFrameStorage {
     NSAssert(NSThread.isMainThread,@"Presentation is main-thread owned");
     self.displaySleeping=YES;
-    self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;
+    self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;self.lastFrameStride=0;
+    self.spatialInputTexture=nil;self.fsrEasuTexture=nil;
     self.presentationLayer.hidden=YES;self.frameBuffer=nil;
+    [self cancelPendingCPUFrame];
     [self cancelPendingSurface];
     [self setVsyncArmed:NO targetHz:0];
 }
 - (void)invalidatePresentation {
     NSAssert(NSThread.isMainThread,@"Presentation is main-thread owned");
-    self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;self.presentationLayer.hidden=YES;
+    self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;self.lastFrameStride=0;
+    self.spatialInputTexture=nil;self.fsrEasuTexture=nil;self.presentationLayer.hidden=YES;
+    [self cancelPendingCPUFrame];
     [self cancelPendingSurface];
 }
 - (void)setSoftwareCursor:(BOOL)value {
@@ -1146,23 +1465,71 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         self.cursorDecoupled=NO;
     }
 }
+- (void)updateRawMouseActiveRegistration {
+    BOOL wantActive=self.relativeMouseMode&&self.relativeMouseRawInput;
+    if(wantActive==self.countedAsRawMouseActive)return;
+    self.countedAsRawMouseActive=wantActive;
+    if(wantActive) {
+        atomic_fetch_add_explicit(&gVIMRawMouseActiveCount,1,memory_order_relaxed);
+    } else {
+        atomic_fetch_sub_explicit(&gVIMRawMouseActiveCount,1,memory_order_relaxed);
+    }
+}
+- (void)setRelativeMouseRawInput:(BOOL)relativeMouseRawInput {
+    if(_relativeMouseRawInput==relativeMouseRawInput)return;
+    _relativeMouseRawInput=relativeMouseRawInput;
+    self.rawRelRemainderX=0.0;
+    self.rawRelRemainderY=0.0;
+    self.lastGCMouseDeltaTime=0.0;
+    VIMRawMouseClearPendingDeltas();
+    [self updateRawMouseActiveRegistration];
+}
+- (void)handleRawRelativeMouseDeltaX:(double)deltaX deltaY:(double)deltaY {
+    if(!self.relativeMouseMode||!self.relativeMouseRawInput||
+       !self.window.isKeyWindow||!NSApp.isActive||!self.inputHandler)return;
+    if(!isfinite(deltaX)||!isfinite(deltaY))return;
+    if(!self.hasCachedCursorState||!self.cachedCursorRelative||!self.cachedCursorActive||!self.hostCursorHidden) {
+        [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
+    }
+    double dx=deltaX;
+    double dy=-deltaY;
+    self.lastGCMouseDeltaTime=CACurrentMediaTime();
+    self.rawRelRemainderX+=dx;
+    self.rawRelRemainderY+=dy;
+    int64_t ix=(int64_t)trunc(self.rawRelRemainderX);
+    int64_t iy=(int64_t)trunc(self.rawRelRemainderY);
+    self.rawRelRemainderX-=(double)ix;
+    self.rawRelRemainderY-=(double)iy;
+    if(ix||iy) {
+        [self noteGuestInputPulse];
+        [self emit:@[@{@"type":@"rel",@"data":@{@"axis":@"x",@"value":@(ix)}},
+                     @{@"type":@"rel",@"data":@{@"axis":@"y",@"value":@(iy)}}]];
+    }
+}
 - (void)setRelativeMouseMode:(BOOL)value {
     if(value&&(!self.supportsRelativeMouseMode||![self canCaptureInput]))return;
     if(_relativeMouseMode==value)return;
     _relativeMouseMode=value;
+    self.rawRelRemainderX=0.0;
+    self.rawRelRemainderY=0.0;
+    VIMRawMouseClearPendingDeltas();
     if(value) {
         CGRect frame=self.presentationLayer.frame;
         self.relativeCursorPoint=NSMakePoint(NSMidX(frame),NSMidY(frame));
         if(self.window){[self.window makeFirstResponder:self];[self captureInput];}
         if(!self.inputCaptured) {
             _relativeMouseMode=NO;
+            self.lastGCMouseDeltaTime=0.0;
+            [self updateRawMouseActiveRegistration];
             [self refreshNativeCursor];[self updateRelativeCursorView];
             return;
         }
         [self applyRelativeMouseWarpAndAssociation:YES];
     } else {
+        self.lastGCMouseDeltaTime=0.0;
         [self applyRelativeMouseWarpAndAssociation:NO];
     }
+    [self updateRawMouseActiveRegistration];
     [self refreshNativeCursor];[self updateRelativeCursorView];
     if(self.relativeMouseModeObserver)self.relativeMouseModeObserver();
 }
@@ -1522,11 +1889,33 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     // key/button when a menu opens or capture/focus is released.
     [self emit:events];
 }
+// Touchscreen input arrives as synthesized mouse events away from the hardware
+// cursor, which never moves. On lift macOS posts a move back to that cursor.
+static BOOL VIMSynthesizedPointer(NSEvent *event) {
+    CGEventRef cg=event.CGEvent;
+    return cg&&CGEventGetIntegerValueField(cg,kCGEventSourceStateID)!=kCGEventSourceStateHIDSystemState;
+}
+static CGPoint VIMHardwareCursor(void) {
+    CGEventRef now=CGEventCreate(NULL);CGPoint p=now?CGEventGetLocation(now):CGPointZero;
+    if(now)CFRelease(now);return p;
+}
 - (void)mouseMoved:(NSEvent *)event {
+    if(self.touchReturnPending) {
+        CGPoint q=CGEventGetLocation(event.CGEvent),r=self.touchReturnPoint;
+        if(event.type==NSEventTypeMouseMoved&&VIMSynthesizedPointer(event)&&hypot(q.x-r.x,q.y-r.y)<1)return;
+        self.touchReturnPending=NO;
+    }
     if(self.relativeMouseMode) {
         if(!self.window.isKeyWindow)return;
         if(!self.hasCachedCursorState||!self.cachedCursorRelative||!self.cachedCursorActive||!self.hostCursorHidden) {
             [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
+        }
+        // When a physical GCMouse is attached and recently delivered raw unaccelerated
+        // deltas, suppress NSEvent deltas across pauses (5 s presence timeout) so the
+        // first stroke after stopping is not double-reported; trackpads still fall through.
+        if(self.relativeMouseRawInput&&gVIMAttachedGCMice.count>0&&self.lastGCMouseDeltaTime>0.0&&
+           (CACurrentMediaTime()-self.lastGCMouseDeltaTime)<5.0) {
+            return;
         }
         int dx=(int)MAX(-127,MIN(127,llround(event.deltaX))),dy=(int)MAX(-127,MIN(127,llround(event.deltaY)));
         if(dx||dy){
@@ -1565,6 +1954,14 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (void)button:(NSString *)button event:(NSEvent *)event down:(BOOL)down {
     if(self.relativeMouseMode) {
         if(down&&!self.window.isKeyWindow)return;
+        // Flush any queued raw mouse delta synchronously before the button transition.
+        double pendingDX=0.0,pendingDY=0.0;
+        os_unfair_lock_lock(&gVIMRawMouseDeltaLock);
+        pendingDX=gVIMRawPendingDX;pendingDY=gVIMRawPendingDY;
+        gVIMRawPendingDX=0.0;gVIMRawPendingDY=0.0;
+        os_unfair_lock_unlock(&gVIMRawMouseDeltaLock);
+        if(self.relativeMouseRawInput&&(pendingDX!=0.0||pendingDY!=0.0))
+            [self handleRawRelativeMouseDeltaX:pendingDX deltaY:pendingDY];
         [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];
         [self noteGuestInputPulseForced:down];
         [self emit:@[@{@"type":@"btn",@"data":@{@"button":button,@"down":@(down)}}]];
@@ -1575,6 +1972,10 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];[self mouseMoved:event];
     [self noteGuestInputPulseForced:down];
     [self emit:@[@{@"type":@"btn",@"data":@{@"button":button,@"down":@(down)}}]];
+    if(!down&&VIMSynthesizedPointer(event)) {
+        CGPoint q=CGEventGetLocation(event.CGEvent),cursor=VIMHardwareCursor();
+        if(hypot(q.x-cursor.x,q.y-cursor.y)>=1){self.touchReturnPending=YES;self.touchReturnPoint=cursor;}
+    }
 }
 - (void)mouseDown:(NSEvent *)e { [self button:@"left" event:e down:YES]; }
 - (void)mouseUp:(NSEvent *)e { [self button:@"left" event:e down:NO]; }
@@ -1666,13 +2067,48 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     }
     [self updateGuestCursorScale];
 }
-- (void)setNearestNeighborScaling:(BOOL)nearestNeighborScaling {
-    _nearestNeighborScaling=nearestNeighborScaling;
+- (void)setAdaptiveRefresh:(BOOL)adaptiveRefresh {
+    if(_adaptiveRefresh==adaptiveRefresh)return;
+    _adaptiveRefresh=adaptiveRefresh;
+    [self updateDisplayLinkPauseState];
+}
+- (void)setFsrSharpness:(float)fsrSharpness {
+    float clamped=MAX(0.0f,MIN(1.0f,isfinite(fsrSharpness)?fsrSharpness:0.50f));
+    if(fabsf(_fsrSharpness-clamped)<0.0005f)return;
+    _fsrSharpness=clamped;
+    if(_scalingFilter==VIMMetalScalingFilterFSR1)[self reapplyScalingFilterIfIdle];
+}
+- (void)setScalingFilter:(VIMMetalScalingFilter)scalingFilter {
+    if(_scalingFilter==scalingFilter&&_nearestNeighborScaling==(scalingFilter==VIMMetalScalingFilterNearest))return;
+    _scalingFilter=scalingFilter;
+    _nearestNeighborScaling=(scalingFilter==VIMMetalScalingFilterNearest);
     [CATransaction begin];[CATransaction setDisableActions:YES];
-    NSString *filter=nearestNeighborScaling?kCAFilterNearest:kCAFilterLinear;
+    NSString *filter=(scalingFilter==VIMMetalScalingFilterNearest)?kCAFilterNearest:kCAFilterLinear;
     self.presentationLayer.magnificationFilter=filter;
     self.presentationLayer.minificationFilter=filter;
     [CATransaction commit];
+    [self reapplyScalingFilterIfIdle];
+}
+- (void)setNearestNeighborScaling:(BOOL)nearestNeighborScaling {
+    [self setScalingFilter:nearestNeighborScaling?VIMMetalScalingFilterNearest:VIMMetalScalingFilterLinear];
+}
+- (void)reapplyScalingFilterIfIdle {
+    if(!NSThread.isMainThread||self.frameInFlight||self.pendingSurfaceCompletion||self.displaySleeping||!self.window||!self.window.visible||self.window.miniaturized)return;
+    if(self.guestPixelSize.width<320||self.guestPixelSize.height<200||self.guestPixelSize.width>8192||self.guestPixelSize.height>8192)return;
+    // Only redraw from our own immutable private texture snapshot, never a producer-owned buffer after ACK.
+    // When spatialInputTexture is nil (e.g. switching to FSR while idle after linear/nearest), wait for the next frame.
+    id<MTLTexture> tex=self.lastGuestTexture;
+    if(tex && tex==self.spatialInputTexture &&
+       tex.width>=(NSUInteger)self.guestPixelSize.width && tex.height>=(NSUInteger)self.guestPixelSize.height) {
+        self.syntheticRedrawInFlight=YES;
+        __weak typeof(self) weakSelf=self;
+        [self presentWidth:(NSUInteger)self.guestPixelSize.width height:(NSUInteger)self.guestPixelSize.height
+                    stride:0 sourceTexture:tex offered:0 completion:^(BOOL presented){
+            (void)presented;
+            typeof(self) s=weakSelf;
+            if(s&&!s.frameInFlight)s.syntheticRedrawInFlight=NO;
+        }];
+    }
 }
 - (void)presentWidth:(NSUInteger)width height:(NSUInteger)height stride:(NSUInteger)stride
     completion:(void (^)(BOOL))completion {
@@ -1706,6 +2142,32 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     }
     [self presentWidth:width height:height stride:0 sourceTexture:texture offered:offered completion:completion];
 }
+- (void)cancelPendingCPUFrame {
+    void (^completion)(BOOL)=self.pendingCPUCompletion;
+    self.pendingCPUCompletion=nil;self.pendingCPUFrameValid=NO;
+    self.pendingCPUWidth=self.pendingCPUHeight=self.pendingCPUStride=self.pendingCPUEpoch=0;
+    self.pendingCPUOfferedAt=0;
+    if(completion)completion(NO);
+}
+- (void)drainPendingCPUFrame {
+    NSAssert(NSThread.isMainThread,@"Presentation queue is main-thread owned");
+    if(self.frameInFlight||!self.pendingCPUFrameValid)return;
+    NSUInteger width=self.pendingCPUWidth,height=self.pendingCPUHeight,stride=self.pendingCPUStride,epoch=self.pendingCPUEpoch;
+    CFTimeInterval offered=self.pendingCPUOfferedAt;
+    void (^completion)(BOOL)=self.pendingCPUCompletion;
+    self.pendingCPUCompletion=nil;self.pendingCPUFrameValid=NO;
+    self.pendingCPUWidth=self.pendingCPUHeight=self.pendingCPUStride=self.pendingCPUEpoch=0;
+    self.pendingCPUOfferedAt=0;
+    if(epoch!=self.displayEpoch||!completion){if(completion)completion(NO);return;}
+    [self presentWidth:width height:height stride:stride sourceTexture:nil offered:offered completion:completion];
+}
+- (void)finishFailedFrameAndDrain:(void (^)(BOOL))completion {
+    self.frameInFlight=NO;
+    self.syntheticRedrawInFlight=NO;
+    [self drainPendingCPUFrame];
+    if(!self.frameInFlight)[self drainPendingSurface];
+    completion(NO);
+}
 - (void)cancelPendingSurface {
     void (^completion)(BOOL)=self.pendingSurfaceCompletion;
     self.pendingSurfaceCompletion=nil;self.pendingSurfaceTexture=nil;
@@ -1734,10 +2196,21 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         stride > self.frameBuffer.length / height))) { completion(NO); return; }
     if (!self.window || !self.window.visible || self.window.miniaturized) { completion(NO); return; }
     if(self.frameInFlight) {
-        // CPU shared storage has one writer and its own ACK backpressure;
-        // never retain it as a mutable queued image. GPU versions are
-        // immutable until their completion callback releases the producer.
-        if(!sourceTexture){completion(NO);return;}
+        if(!sourceTexture){
+            // If an internal filter redraw (reading only private spatialInputTexture)
+            // is in flight, hold the CPU frame without ACKing so the writer keeps
+            // frameBuffer untouched until we present it immediately afterward.
+            if(self.syntheticRedrawInFlight) {
+                void (^superseded)(BOOL)=self.pendingCPUCompletion;
+                self.pendingCPUFrameValid=YES;
+                self.pendingCPUWidth=width;self.pendingCPUHeight=height;self.pendingCPUStride=stride;
+                self.pendingCPUEpoch=self.displayEpoch;self.pendingCPUOfferedAt=offered;
+                self.pendingCPUCompletion=completion;
+                if(superseded)superseded(NO);
+                return;
+            }
+            completion(NO);return;
+        }
         void (^superseded)(BOOL)=self.pendingSurfaceCompletion;
         self.pendingSurfaceTexture=sourceTexture;self.pendingSurfaceWidth=width;self.pendingSurfaceHeight=height;
         self.pendingSurfaceEpoch=self.displayEpoch;self.pendingSurfaceCompletion=completion;
@@ -1756,7 +2229,8 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     // scaler ignores CALayer.magnificationFilter=kCAFilterNearest while frames
     // are actively arriving. Render nearest-neighbor at native backing pixels so
     // the drawable is 1:1 with the physical panel and stays crisp at 120Hz.
-    if(self.nearestNeighborScaling&&self.nearestPipeline) {
+    if((self.scalingFilter==VIMMetalScalingFilterNearest&&self.nearestPipeline)||
+       (self.scalingFilter==VIMMetalScalingFilterFSR1&&self.fsrEasuPipeline)) {
         CGFloat backingScale=self.window.backingScaleFactor>0?self.window.backingScaleFactor:1.0;
         NSUInteger backingW=(NSUInteger)llround(self.presentationLayer.frame.size.width*backingScale);
         NSUInteger backingH=(NSUInteger)llround(self.presentationLayer.frame.size.height*backingScale);
@@ -1811,7 +2285,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
        drawable.texture.width!=drawableW || drawable.texture.height!=drawableH ||
        (self.pendingSurfaceCompletion && (self.pendingSurfaceWidth!=width || self.pendingSurfaceHeight!=height ||
                                          self.pendingSurfaceEpoch!=acquisitionEpoch))){
-        self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return;
+        [self finishFailedFrameAndDrain:completion];return;
     }
     if(self.pendingSurfaceCompletion){
         // Acquisition may wait for scanout. No pixel source was consumed on
@@ -1822,18 +2296,97 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         self.pendingSurfaceTexture=nil;self.pendingSurfaceCompletion=nil;
         self.pendingSurfaceWidth=self.pendingSurfaceHeight=self.pendingSurfaceEpoch=0;
         offered=self.pendingSurfaceOfferedAt;self.pendingSurfaceOfferedAt=0;
+        self.syntheticRedrawInFlight=NO;
         self.coalescedBeforeEncoding++;
         if(self.measurePresentation)submitted=CACurrentMediaTime();
         superseded(NO);
     }
     id<MTLCommandBuffer> command = [self.queue commandBuffer];
-    if (!command) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+    if (!command) { [self finishFailedFrameAndDrain:completion];return; }
     // Obtain/retain the texture before presentation. CAMetalDrawable forbids
     // querying texture after present; the completion handler needs this same
     // resource, not a new drawable or an additional copy.
     id<MTLTexture> presentedTexture=drawable.texture;
     id<MTLTexture> guestTexture=nil;
-    if(self.nearestNeighborScaling && self.nearestPipeline && (drawableW!=width || drawableH!=height)) {
+    BOOL usedFSR1=NO;
+    if(self.scalingFilter==VIMMetalScalingFilterFSR1 && self.fsrEasuPipeline &&
+       ((drawableW!=width || drawableH!=height) || (self.fsrRcasPipeline && self.fsrSharpness>0.001f))) {
+        id<MTLTexture> fsrInput=nil;
+        if(sourceTexture && (sourceTexture.usage & MTLTextureUsageShaderRead)) {
+            fsrInput=sourceTexture;
+            guestTexture=sourceTexture;
+        } else {
+            MTLTextureUsage inputUsage=MTLTextureUsageShaderRead;
+            if(!self.spatialInputTexture || self.spatialInputTexture.width!=width || self.spatialInputTexture.height!=height ||
+               (self.spatialInputTexture.usage & inputUsage)!=inputUsage) {
+                MTLTextureDescriptor *inDesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
+                inDesc.storageMode=MTLStorageModePrivate;
+                inDesc.usage=inputUsage;
+                self.spatialInputTexture=[self.device newTextureWithDescriptor:inDesc];
+            }
+            fsrInput=self.spatialInputTexture;
+            guestTexture=fsrInput;
+            if(fsrInput) {
+                id<MTLBlitCommandEncoder> upload=[command blitCommandEncoder];
+                if(!upload) { [self finishFailedFrameAndDrain:completion];return; }
+                if(sourceTexture) {
+                    [upload copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                        sourceSize:MTLSizeMake(width,height,1) toTexture:fsrInput destinationSlice:0
+                        destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                } else {
+                    [upload copyFromBuffer:self.frameBuffer sourceOffset:0 sourceBytesPerRow:stride
+                        sourceBytesPerImage:stride*height sourceSize:MTLSizeMake(width,height,1)
+                        toTexture:fsrInput destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                }
+                [upload endEncoding];
+            }
+        }
+        if(!fsrInput) { [self finishFailedFrameAndDrain:completion];return; }
+        BOOL upscaling=(drawableW!=width || drawableH!=height);
+        float sharpness=MAX(0.0f,MIN(1.0f,self.fsrSharpness));
+        BOOL runRcas=(self.fsrRcasPipeline!=nil && sharpness>0.001f);
+        id<MTLTexture> rcasSource=fsrInput;
+        if(upscaling) {
+            id<MTLTexture> easuTarget=presentedTexture;
+            if(runRcas) {
+                if(!self.fsrEasuTexture || self.fsrEasuTexture.width!=drawableW || self.fsrEasuTexture.height!=drawableH) {
+                    MTLTextureDescriptor *easuDesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:drawableW height:drawableH mipmapped:NO];
+                    easuDesc.storageMode=MTLStorageModePrivate;
+                    easuDesc.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+                    self.fsrEasuTexture=[self.device newTextureWithDescriptor:easuDesc];
+                }
+                easuTarget=self.fsrEasuTexture;
+                if(!easuTarget) { [self finishFailedFrameAndDrain:completion];return; }
+            }
+            MTLRenderPassDescriptor *easuRpd=[MTLRenderPassDescriptor renderPassDescriptor];
+            easuRpd.colorAttachments[0].texture=easuTarget;
+            easuRpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+            easuRpd.colorAttachments[0].storeAction=MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> easuEnc=[command renderCommandEncoderWithDescriptor:easuRpd];
+            if(!easuEnc) { [self finishFailedFrameAndDrain:completion];return; }
+            float sizes[4]={(float)width,(float)height,(float)drawableW,(float)drawableH};
+            [easuEnc setRenderPipelineState:self.fsrEasuPipeline];
+            [easuEnc setFragmentTexture:fsrInput atIndex:0];
+            [easuEnc setFragmentBytes:sizes length:sizeof(sizes) atIndex:0];
+            [easuEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [easuEnc endEncoding];
+            rcasSource=easuTarget;
+        }
+        if(runRcas) {
+            MTLRenderPassDescriptor *rcasRpd=[MTLRenderPassDescriptor renderPassDescriptor];
+            rcasRpd.colorAttachments[0].texture=presentedTexture;
+            rcasRpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+            rcasRpd.colorAttachments[0].storeAction=MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> rcasEnc=[command renderCommandEncoderWithDescriptor:rcasRpd];
+            if(!rcasEnc) { [self finishFailedFrameAndDrain:completion];return; }
+            [rcasEnc setRenderPipelineState:self.fsrRcasPipeline];
+            [rcasEnc setFragmentTexture:rcasSource atIndex:0];
+            [rcasEnc setFragmentBytes:&sharpness length:sizeof(sharpness) atIndex:0];
+            [rcasEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [rcasEnc endEncoding];
+        }
+        usedFSR1=YES;
+    } else if(self.scalingFilter==VIMMetalScalingFilterNearest && self.nearestPipeline && (drawableW!=width || drawableH!=height)) {
         if(sourceTexture) {
             guestTexture=sourceTexture;
         } else {
@@ -1842,28 +2395,52 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             tdesc.usage=MTLTextureUsageShaderRead;
             guestTexture=[self.frameBuffer newTextureWithDescriptor:tdesc offset:0 bytesPerRow:stride];
         }
-        if(!guestTexture) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        if(!guestTexture) { [self finishFailedFrameAndDrain:completion];return; }
         MTLRenderPassDescriptor *rpd=[MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture=presentedTexture;
         rpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
         rpd.colorAttachments[0].storeAction=MTLStoreActionStore;
         id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:rpd];
-        if(!enc) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        if(!enc) { [self finishFailedFrameAndDrain:completion];return; }
         [enc setRenderPipelineState:self.nearestPipeline];
         [enc setFragmentTexture:guestTexture atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
+    } else if((drawableW!=width || drawableH!=height) && self.linearPipeline) {
+        if(sourceTexture) {
+            guestTexture=sourceTexture;
+        } else {
+            MTLTextureDescriptor *tdesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
+            tdesc.storageMode=MTLStorageModeShared;
+            tdesc.usage=MTLTextureUsageShaderRead;
+            guestTexture=[self.frameBuffer newTextureWithDescriptor:tdesc offset:0 bytesPerRow:stride];
+        }
+        if(!guestTexture) { [self finishFailedFrameAndDrain:completion];return; }
+        MTLRenderPassDescriptor *rpd=[MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture=presentedTexture;
+        rpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction=MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:rpd];
+        if(!enc) { [self finishFailedFrameAndDrain:completion];return; }
+        float sizes[4]={(float)width,(float)height,(float)MAX(1UL,guestTexture.width),(float)MAX(1UL,guestTexture.height)};
+        [enc setRenderPipelineState:self.linearPipeline];
+        [enc setFragmentTexture:guestTexture atIndex:0];
+        [enc setFragmentBytes:sizes length:sizeof(sizes) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
     } else {
         id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
-        if (!blit) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        if (!blit) { [self finishFailedFrameAndDrain:completion];return; }
         // Same GPU copy required by the command-line renderer; no CPU readback,
         // new pixel allocation, network frame encoding or intermediate texture.
+        NSUInteger copyW=MIN(width,presentedTexture.width),copyH=MIN(height,presentedTexture.height);
         if(sourceTexture) {
+            guestTexture=sourceTexture;
             [blit copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-                sourceSize:MTLSizeMake(width,height,1) toTexture:presentedTexture destinationSlice:0
+                sourceSize:MTLSizeMake(copyW,copyH,1) toTexture:presentedTexture destinationSlice:0
                 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
         } else [blit copyFromBuffer:self.frameBuffer sourceOffset:0 sourceBytesPerRow:stride
-            sourceBytesPerImage:stride * height sourceSize:MTLSizeMake(width, height, 1)
+            sourceBytesPerImage:stride * height sourceSize:MTLSizeMake(copyW, copyH, 1)
             toTexture:presentedTexture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
     }
@@ -1961,8 +2538,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
                 fingerprint.completionObservedAt=cpuCompleted;
                 fingerprint.gpuReady=YES;[self resolveFingerprint:fingerprint];}
             self.frameInFlight = NO;
+            self.syntheticRedrawInFlight = NO;
             BOOL current=finished.status==MTLCommandBufferStatusCompleted&&epoch==self.displayEpoch&&!self.displaySleeping;
-            if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=(guestTexture!=sourceTexture)?guestTexture:nil;self.presentationLayer.hidden=NO;
+            if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;self.lastFrameUsedFSR1=usedFSR1;self.lastFrameWasDirectSurface=(sourceTexture!=nil);self.lastFrameStride=stride;self.presentationLayer.hidden=NO;
                 CFTimeInterval doneAt=CACurrentMediaTime();
                 self.completedFrames++;self.lastFrameCompletedAt=doneAt;
                 self->_recentCompletionTimes[self->_recentCompletionHead]=doneAt;
@@ -1996,7 +2574,8 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             // Start the held newest version before invoking the old owner's
             // callback. Reentrant newer submissions then queue behind that
             // blit instead of allowing an older pending image to run last.
-            [self drainPendingSurface];
+            [self drainPendingCPUFrame];
+            if(!self.frameInFlight)[self drainPendingSurface];
             completion(current);
         });
     }];

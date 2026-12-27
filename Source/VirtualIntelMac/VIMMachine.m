@@ -2007,8 +2007,11 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {
         Fail(error,@"Choose a supported Windows version, a valid name, and a disk size from 20 to 2048 GB.");return nil;
     }
-    if(diskBus&&![@[@"ide",@"ahci",@"virtio",@"virtio-blk"] containsObject:diskBus]) {
+    if(diskBus&&![@[@"ide",@"ahci",@"virtio",@"virtio-blk",@"nvme"] containsObject:diskBus]) {
         Fail(error,@"Unsupported Windows disk controller.");return nil;
+    }
+    if([mode isEqual:@"bios"]&&[diskBus isEqual:@"nvme"]) {
+        Fail(error,@"NVMe boot requires UEFI firmware.");return nil;
     }
     NSFileManager *fm=NSFileManager.defaultManager;
     library=[VIMLibraryLocation machinesURLForLibrary:library];
@@ -2062,6 +2065,9 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     }
     if(!ok){[fm removeItemAtURL:stage error:nil];return nil;}
     NSString *resolvedBus=diskBus.length?diskBus:(isXP?@"ide":@"ahci");
+    if(!diskBus.length&&uefi&&![mode isEqual:@"uefi32"]&&([guest isEqual:@"win10"]||[guest isEqual:@"win11"])&&![architecture isEqual:@"x86"]) {
+        resolvedBus=@"nvme";
+    }
     NSUInteger maxWinMem=VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon);
     NSUInteger clampedMemory=MAX((NSUInteger)(isXP?512:1024),MIN(memoryMiB?:(isXP?3072:4096),maxWinMem));
     NSMutableArray<NSDictionary *> *defaultShares=[NSMutableArray array];
@@ -2084,12 +2090,16 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         @"FirmwareSource":uefi?@"ovmf":@"seabios", @"WindowsFirmware":mode,
         @"NetworkAdapter":isXP?@"rtl8139":(uefi?@"e1000e":@"e1000"),
         @"WindowsGPU":@"vmware-svga",
+        @"VirtIOGPUBackend":@"auto",
+        @"DriverSignatureCompat":@"whitelist",
+        @"TPMEnabled":@(uefi&&[guest isEqual:@"win11"]),
         @"InstallState":@"installed",
         @"DisplayMode":liveHiDPI?@"retina":@"scaled",
         @"RetinaEnabled":@(liveHiDPI),
         @"AutoDisplayScalingEnabled":@(liveHiDPI),
         @"DynamicResolutionEnabled":@YES,
         @"DisplayRefreshRate":@"auto",
+        @"DisplayAdaptiveRefresh":@NO,
         @"AudioEnabled":@YES,
         @"NetworkConnected":@YES,
         @"SharedFoldersEnabled":@YES,
