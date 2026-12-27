@@ -2,6 +2,7 @@
 #import "VIMRefreshPreview.h"
 #import "VIMGuestFamilies.h"
 #import "VIMWindowsTools.h"
+#import "VIMVirtIOGPUDrivers.h"
 #import <CommonCrypto/CommonDigest.h>
 #import "VIMSession.h"
 #import "VIMDebugServer.h"
@@ -404,6 +405,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL launchedVirtIOTCLOResize;
 @property NSString *launchedDriverSignatureCompat;
 @property NSString *launchedGuestDriverPath;
+@property NSString *autoMountedOpticalPath;
 @property(weak) NSToolbarItem *performanceMonitorToolbarItem;
 @property(weak) NSToolbarItem *pauseToolbarItem;
 - (void)refreshSharingToolbarMenu;
@@ -1778,8 +1780,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             NSString *identifier=event[@"data"][@"id"]?:event[@"data"][@"device"];
             NSMutableDictionary *removed=[NSMutableDictionary new];
             if([identifier isEqual:VIMImageSlotDevice(0,session.insertedMediaFormat)]) {
-                if(session.insertedMediaPath.length)removed[@0]=session.insertedMediaPath;
+                BOOL wasAutoMounted=session.autoMountedOpticalPath.length&&[session.insertedMediaPath isEqual:session.autoMountedOpticalPath];
+                if(session.insertedMediaPath.length&&!wasAutoMounted)removed[@0]=session.insertedMediaPath;
                 session.insertedMediaPath=@"";session.insertedMediaFormat=nil;
+                if(wasAutoMounted)session.autoMountedOpticalPath=nil;
             }
             for(NSUInteger slot=1;slot<VIMImageSlotCount;slot++)
                 if([identifier isEqual:VIMImageSlotDevice(slot,@"raw")]||[identifier isEqual:VIMImageSlotDevice(slot,@"dmg")]) {
@@ -2009,8 +2013,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(windowsGuest) {
         BOOL isWinXP=VIMIsXPWindowsGuest(self.machine.guest);
         BOOL isWin2022=[self.machine.guest isEqual:@"win2022"];
-        BOOL isWin7=[self.machine.guest isEqual:@"win7"];
-        BOOL isVista=[self.machine.guest isEqual:@"vista"];
         NSString *firmwareMode=VIMWindowsFirmwareMode(config,self.machine.guest);
         BOOL uefiWindows=![firmwareMode isEqual:@"bios"];
         NSString *diskFormat=[config[@"DiskFormat"] isEqual:@"raw"]?@"raw":@"qcow2";
@@ -2101,17 +2103,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 if(error)*error=VIMSessionError(VIMLocalized(@"session.missing-virtio-gpu-runtime", @"VirtIO GPU 3D runtime (virglrenderer / virgl_render_server) was not found. Switch Graphics Adapter back to VMware SVGA 3D or install the GPU runtime."));
                 [self cleanUp];return NO;
             }
-            NSString *pkgSub=(isWin7||isVista)?@"win7-pkg":@"win2022-pkg";
-            NSArray *drvCandidates=@[
-                [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:[@"Runtime/Drivers/viogpu3d/" stringByAppendingString:pkgSub]],
-                [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:[@"Runtime/GuestTools/viogpu3d/" stringByAppendingString:pkgSub]],
-                root.length?[root stringByAppendingPathComponent:[@"drivers/viogpu3d/" stringByAppendingString:pkgSub]]:@"",
-                [@"/Users/admin/.gemini/antigravity/scratch/viogpu3d-neptune-macos-pack/drivers/" stringByAppendingPathComponent:pkgSub]];
-            for(NSString *cand in drvCandidates) {
-                if(cand.length&&[gpuFM fileExistsAtPath:[cand stringByAppendingPathComponent:@"viogpu3d.inf"]]){
-                    self.launchedGuestDriverPath=cand;break;
-                }
-            }
+            self.launchedGuestDriverPath=VIMVirtIOGPUPackageDirectoryForGuest(self.machine.guest,root);
         }
         NSString *winMemory=isWinXP?[NSString stringWithFormat:@"%lu",(unsigned long)MAX((NSUInteger)512,MIN((NSUInteger)memory.integerValue,VIMXPMaximumMemoryMiB))]:memory;
         uint32_t initialRefreshMHz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
@@ -2424,6 +2416,20 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             } else {
                 if(error)*error=VIMFriendlyDiscImageError(optical,opticalFailure);
                 [self cleanUp];return NO;
+            }
+        }
+        self.autoMountedOpticalPath=nil;
+        if(useVirtioGPU&&!isWinXP&&!optical.length&&!unavailableImages[@0]&&self.launchedGuestDriverPath.length) {
+            NSString *pkgSub=VIMVirtIOGPUPackageSubdirForGuest(self.machine.guest);
+            NSError *isoErr=nil;
+            NSString *driverISO=pkgSub.length?VIMBuildVirtIOGPUDriverISO(self.launchedGuestDriverPath,pkgSub,nil,&isoErr):nil;
+            if(driverISO.length) {
+                optical=driverISO;
+                opticalFormat=@"raw";
+                self.autoMountedOpticalPath=driverISO;
+                gpuLaunchLog=[gpuLaunchLog stringByAppendingFormat:@"; driver-iso=%@",driverISO.lastPathComponent];
+            } else {
+                gpuLaunchLog=[gpuLaunchLog stringByAppendingFormat:@"; driver-iso-skipped=%@",isoErr.localizedDescription?:@"build failed"];
             }
         }
         NSString *opticalDrive=optical.length?[NSString stringWithFormat:@"id=cdrom,if=none,media=cdrom,format=raw,readonly=on,file=%@",VIMOptionPath(optical)]:@"id=cdrom,if=none,media=cdrom,readonly=on";
@@ -5326,6 +5332,12 @@ static NSMutableSet<NSString *> *VIMActiveVMwareToolsDownloads(void) {
     dispatch_once(&once,^{active=[NSMutableSet set];});
     return active;
 }
+static NSMutableSet<NSString *> *VIMActiveVirtIOGPUDriverBuilds(void) {
+    static NSMutableSet<NSString *> *active=nil;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{active=[NSMutableSet set];});
+    return active;
+}
 static NSString *VIMVMwareToolsCacheDirectory(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Virtual Intel Mac/GuestTools"];
 }
@@ -5420,6 +5432,10 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         NSString *arch=self.windowsRuntimeArchitecture?:VIMKnownWindowsArchitecture(guest,self.machine.configuration);
         NSString *dlKey=VIMVMwareToolsSpecForGuest(guest,arch)[@"filename"]?:@"";
         return VIMIsWindowsGuest(guest)&&!self.mediaChangePending&&![VIMActiveVMwareToolsDownloads() containsObject:dlKey];
+    }
+    if(item.action==@selector(installWindowsVirtIOGPUDrivers:)) {
+        NSString *pkgSub=VIMVirtIOGPUPackageSubdirForGuest(self.machine.guest);
+        return pkgSub.length&&!self.mediaChangePending&&![VIMActiveVirtIOGPUDriverBuilds() containsObject:pkgSub];
     }
     if(item.action==@selector(changeRetinaMode:)) {
         item.state=[self.displayMode isEqual:@[@"space",@"retina",@"scaled"][item.tag]]?NSControlStateValueOn:NSControlStateValueOff;
@@ -5520,6 +5536,19 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
             NSMenuItem *toolsItem=[self addDeviceItem:title action:@selector(installWindowsVMwareTools:) toMenu:menu];
             toolsItem.image=[NSImage imageWithSystemSymbolName:@"wrench.and.screwdriver" accessibilityDescription:nil];
             toolsItem.state=toolsInserted?NSControlStateValueOn:NSControlStateValueOff;
+            NSString *pkgSub=VIMVirtIOGPUPackageSubdirForGuest(self.machine.guest);
+            if(pkgSub.length) {
+                NSString *driverISO=VIMVirtIOGPUDriverISOPath(pkgSub,nil);
+                BOOL building=[VIMActiveVirtIOGPUDriverBuilds() containsObject:pkgSub];
+                BOOL driverInserted=driverISO.length&&currentSlot0.length&&
+                    [currentSlot0.stringByResolvingSymlinksInPath isEqual:driverISO.stringByResolvingSymlinksInPath];
+                NSString *driverTitle=building
+                    ?VIMLocalized(@"session.preparing-virtio-gpu-drivers", @"Preparing VirtIO GPU Drivers…")
+                    :VIMLocalized(@"session.install-virtio-gpu-drivers", @"Install VirtIO GPU Drivers");
+                NSMenuItem *driverItem=[self addDeviceItem:driverTitle action:@selector(installWindowsVirtIOGPUDrivers:) toMenu:menu];
+                driverItem.image=[NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];
+                driverItem.state=driverInserted?NSControlStateValueOn:NSControlStateValueOff;
+            }
         }
         if(images.count<VIMImageSlotCount){[menu addItem:NSMenuItem.separatorItem];[self addDeviceItem:VIMLocalized(@"settings.connect-image", @"Connect Image…") action:@selector(chooseOpticalMedia:) toMenu:menu];}
         [menu addItem:NSMenuItem.separatorItem];[self addDeviceItem:VIMLocalized(@"library.configure", @"Configure…") action:@selector(showOpticalSettings:) toMenu:menu];return;
@@ -6634,9 +6663,20 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     if(path.length&&!format){completion(validation);return;}
     VIMSession *session=sessions[SessionKey(machine)];
     NSString *expected=[self imageRecordForMachine:machine slot:slot][@"Path"]?:@"";
+    BOOL isAutoMounted=(slot==0&&session&&session.autoMountedOpticalPath.length&&[expected isEqual:session.autoMountedOpticalPath]);
     void (^save)(NSError *)=^(NSError *failure){
         NSError *error=failure;
-        if(!error)[machine saveCollectionEdit:VIMImageSlotEdit(slot,expected,path) error:&error];
+        if(!error) {
+            if(isAutoMounted) {
+                session.autoMountedOpticalPath=nil;
+                if(path.length) {
+                    NSString *savedExpected=VIMImageSlotPath(machine.editableConfiguration,slot)?:@"";
+                    [machine saveCollectionEdit:VIMImageSlotEdit(slot,savedExpected,path) error:&error];
+                }
+            } else {
+                [machine saveCollectionEdit:VIMImageSlotEdit(slot,expected,path) error:&error];
+            }
+        }
         completion(error);
     };
     void (^apply)(NSError *)=^(NSError *error){
@@ -6743,6 +6783,86 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 - (void)ejectOpticalMedia:(NSMenuItem *)sender {[VIMSession ejectImageForMachine:self.machine slot:[sender.representedObject unsignedIntegerValue] window:self.window];}
 - (void)installWindowsVMwareTools:(id)sender {[VIMSession installVMwareToolsForMachine:self.machine window:self.window];}
 - (void)insertXPWindowsVMwareToolsISO:(id)sender {[self installWindowsVMwareTools:sender];}
+- (void)installWindowsVirtIOGPUDrivers:(id)sender {[VIMSession installVirtIOGPUDriversForMachine:self.machine window:self.window];}
++ (void)installVirtIOGPUDriversForMachine:(VIMMachine *)machine window:(nullable NSWindow *)window {
+    if(!machine)return;
+    NSString *pkgSub=VIMVirtIOGPUPackageSubdirForGuest(machine.guest);
+    if(!pkgSub.length) {
+        VIMPresentError(VIMSessionError(VIMLocalized(@"session.virtio-gpu-drivers-unsupported", @"VirtIO GPU 3D drivers are available for Windows Vista, 7, 8, 10, 11, and Server guests.")),window);
+        return;
+    }
+    NSString *pkgDir=VIMVirtIOGPUPackageDirectoryForGuest(machine.guest,VIMDevelopmentSourceRoot());
+    if(!pkgDir.length) {
+        VIMPresentError(VIMSessionError(VIMLocalized(@"session.missing-virtio-gpu-drivers", @"Bundled VirtIO GPU 3D driver files were not found. Rebuild or reinstall the complete app.")),window);
+        return;
+    }
+    if([VIMActiveVirtIOGPUDriverBuilds() containsObject:pkgSub])return;
+    [VIMActiveVirtIOGPUDriverBuilds() addObject:pkgSub];
+    VIMSession *initialSession=sessions[SessionKey(machine)];
+    if(initialSession&&initialSession.task.running) {
+        initialSession.guestStatus.stringValue=VIMLocalized(@"session.preparing-virtio-gpu-drivers", @"Preparing VirtIO GPU Drivers…");
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSError *buildError=nil;
+        NSString *driverISO=VIMBuildVirtIOGPUDriverISO(pkgDir,pkgSub,nil,&buildError);
+        dispatch_async(dispatch_get_main_queue(),^{
+            [VIMActiveVirtIOGPUDriverBuilds() removeObject:pkgSub];
+            VIMSession *session=sessions[SessionKey(machine)];
+            if(!driverISO.length) {
+                if(session)[session refreshGuestStatus];
+                VIMPresentError(buildError?:VIMSessionError(VIMLocalized(@"session.missing-virtio-gpu-drivers", @"Bundled VirtIO GPU 3D driver files were not found. Rebuild or reinstall the complete app.")),window);
+                return;
+            }
+            NSString *resolved=driverISO.stringByResolvingSymlinksInPath;
+            NSString *current=[VIMSession connectedOpticalMediaForMachine:machine];
+            if(current.length&&[current.stringByResolvingSymlinksInPath isEqual:resolved]) {
+                if(session)[session refreshGuestStatus];
+                NSAlert *alert=[NSAlert new];
+                alert.messageText=VIMLocalized(@"session.install-virtio-gpu-drivers", @"Install VirtIO GPU Drivers");
+                alert.informativeText=VIMLocalized(@"session.virtio-gpu-drivers-already-mounted", @"VirtIO GPU 3D driver disc is already inserted. Open the CD/DVD drive in Windows and run Install-VirtIO-GPU.cmd.");
+                VIMSetAppAlertIcon(alert);
+                [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+                VIMPresentAlert(alert,window,nil);
+                return;
+            }
+            void (^doInsert)(void)=^{
+                [VIMSession insertOpticalMedia:resolved machine:machine completion:^(NSError *error){
+                    VIMSession *active=sessions[SessionKey(machine)];
+                    if(error) {
+                        if(active)[active refreshGuestStatus];
+                        VIMPresentError(error,window);
+                        return;
+                    }
+                    BOOL running=active&&active.task.running;
+                    if(running) {
+                        active.guestStatus.stringValue=VIMLocalized(@"session.virtio-gpu-drivers-status", @"VirtIO GPU 3D driver disc inserted. Run Install-VirtIO-GPU.cmd inside Windows.");
+                    }
+                    NSAlert *alert=[NSAlert new];
+                    alert.messageText=VIMLocalized(@"session.install-virtio-gpu-drivers", @"Install VirtIO GPU Drivers");
+                    alert.informativeText=running
+                        ?VIMLocalized(@"session.virtio-gpu-drivers-mounted", @"The VirtIO GPU 3D driver disc is inserted. Open the CD/DVD drive in Windows and run Install-VirtIO-GPU.cmd to import the certificate and install the driver.")
+                        :VIMLocalized(@"session.virtio-gpu-drivers-mounted-stopped", @"The VirtIO GPU 3D driver disc is attached. Start Windows, open the CD/DVD drive, and run Install-VirtIO-GPU.cmd to import the certificate and install the driver.");
+                    VIMSetAppAlertIcon(alert);
+                    [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+                    VIMPresentAlert(alert,window,nil);
+                }];
+            };
+            if(current.length) {
+                [VIMSession insertOpticalMedia:@"" machine:machine completion:^(NSError *ejectError){
+                    if(ejectError) {
+                        VIMSession *active=sessions[SessionKey(machine)];
+                        if(active)[active refreshGuestStatus];
+                        VIMPresentError(ejectError,window);
+                        return;
+                    }
+                    doInsert();
+                }];
+            } else {
+                doInsert();
+            }
+        });
+    });
+}
 + (void)installVMwareToolsForMachine:(VIMMachine *)machine window:(nullable NSWindow *)window {
     if(!machine||!VIMIsWindowsGuest(machine.guest))return;
     VIMSession *session=sessions[SessionKey(machine)];
