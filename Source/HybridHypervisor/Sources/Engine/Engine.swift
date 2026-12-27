@@ -169,6 +169,7 @@ public final class Engine {
     private var r3ExcLogged: Int = 0
     private var localBackendCheckTicks: UInt64 = 0
     private static let hotReloadEnabled = ProcessInfo.processInfo.environment["LC_HVDBT_HOT_RELOAD"] == "1"
+    private static let logR3Exc = ProcessInfo.processInfo.environment["LC_HVDBT_LOG_R3_EXC"] != nil
     // Explicit component-research diagnostic. Disabled in normal launches;
     // the host already times exits, so only a slow enabled event writes RAM.
     let latencyTracing = ProcessInfo.processInfo.environment["VIM_HYBRID_LATENCY_TRACE"] == "1"
@@ -1239,7 +1240,7 @@ public final class Engine {
         case Int(HC_NOTE):
             tally?.processNote()
             let noteKind = c.pointee.req_a.0
-            if (noteKind == 3 || noteKind == 4) && ProcessInfo.processInfo.environment["LC_HVDBT_LOG_R3_EXC"] != nil {
+            if (noteKind == 3 || noteKind == 4) && Self.logR3Exc {
                 if r3ExcLogged < 16 {
                     r3ExcLogged += 1
                     let rip = c.pointee.req_a.1
