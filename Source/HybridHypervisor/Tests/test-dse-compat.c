@@ -960,6 +960,18 @@ static void build_synth_other_pe(uint8_t img[0x2000]) {
     memcpy(img + sec + 36, &schars, 4);
 }
 
+static bool nop_mapped_read_va(void *opaque, uint64_t va, void *out, size_t len) {
+    (void)opaque;
+    (void)va;
+    memset(out, 0x90, len);
+    return true;
+}
+
+static bool fail_all_read_va(void *opaque, uint64_t va, void *out, size_t len) {
+    (void)opaque; (void)va; (void)out; (void)len;
+    return false;
+}
+
 static void test_pinning_reset_and_short_ci(void) {
     EngineCtx ctx;
     memset(&ctx, 0, sizeof ctx);
@@ -981,15 +993,47 @@ static void test_pinning_reset_and_short_ci(void) {
     assert(dse_compat_match_hook(mg_short.image_base + exp_hdr, NULL));
     assert(dse_compat_match_hook(mg_short.image_base + exp_data, NULL));
 
-    // 2. Module pinning: >256 synthetic DSE_MOD_OTHER modules must not evict pinned CI module.
+    // 2. Module pinning: >512 synthetic DSE_MOD_OTHER modules must not evict pinned CI module.
     uint8_t other_pe[0x2000];
     build_synth_other_pe(other_pe);
-    for (uint32_t i = 0; i < 270; i++) {
+    for (uint32_t i = 0; i < 530; i++) {
         uint64_t base = 0xFFFFF80200000000ULL + (uint64_t)i * 0x10000ULL;
         MockGuest mg_o = { .base_ptr = other_pe, .image_base = base, .image_size = sizeof other_pe };
         (void)dse_compat_discover_at_va(0, base + 0x1000ULL, mock_read_va, &mg_o, new_gvas, 16, &n_new);
     }
     assert(!dse_compat_needs_slow_path(0, mg_short.image_base + 0x1300ULL));
+    // 2c. Once CI.dll is fully hooked (g_ci_settled == 1), unrelated CPL=0 VAs skip slow-path immediately.
+    assert(!dse_compat_needs_slow_path(0, 0xFFFFF80600001234ULL));
+    assert(dse_compat_needs_slow_path(0, mg_short.image_base + exp_hdr));
+
+    // 2b. Negative-page & negative-range cache safety before CI settles:
+    //   - Unreadable page 0 must NOT be negative-cached.
+    //   - Walk stopped at unmapped boundary caches only the starting page (no range blacklist).
+    //   - Full mapped walk without MZ caches the entire contiguous range.
+    dse_compat_reset_runtime();
+    uint64_t unmapped_va = 0xFFFFF80510000100ULL;
+    assert(!dse_compat_discover_at_va(0, unmapped_va, fail_all_read_va, NULL, new_gvas, 16, &n_new));
+    assert(dse_compat_needs_slow_path(0, unmapped_va));
+
+    uint8_t non_pe[0x4000];
+    memset(non_pe, 0x90, sizeof non_pe);
+    uint64_t neg_va = 0xFFFFF80500003234ULL;
+    uint64_t neg_earlier_va = 0xFFFFF80500001234ULL;
+    MockGuest mg_neg = { .base_ptr = non_pe, .image_base = 0xFFFFF80500000000ULL, .image_size = sizeof non_pe };
+    assert(dse_compat_needs_slow_path(0, neg_va));
+    assert(!dse_compat_discover_at_va(0, neg_va, mock_read_va, &mg_neg, new_gvas, 16, &n_new));
+    assert(!dse_compat_needs_slow_path(0, neg_va));
+    assert(dse_compat_needs_slow_path(0, neg_earlier_va)); // boundary-stopped walk must NOT blacklist range
+
+    uint64_t full_va = 0xFFFFF80522000234ULL;
+    uint64_t full_earlier_va = 0xFFFFF80521000234ULL; // 16 MiB below full_va (< 32 MiB walk)
+    assert(!dse_compat_discover_at_va(0, full_va, nop_mapped_read_va, NULL, new_gvas, 16, &n_new));
+    assert(!dse_compat_needs_slow_path(0, full_va));
+    assert(!dse_compat_needs_slow_path(0, full_earlier_va));
+    dse_compat_reset_runtime();
+    assert(dse_compat_needs_slow_path(0, neg_va));
+    assert(dse_compat_needs_slow_path(0, full_va));
+    assert(dse_compat_needs_slow_path(0, full_earlier_va));
 
     // 3. g_runtime_gen reset guard: reset inside read_va during note_ci_callbacks must abort stale hook write-back.
     dse_compat_reset_runtime();
@@ -1011,7 +1055,15 @@ static void test_pinning_reset_and_short_ci(void) {
     assert(!dse_compat_match_hook(fn_hdr, NULL));
     assert(!dse_compat_match_hook(fn_data, NULL));
 
-    printf("PASS module pinning (>256), set_mode_for_ctx, g_runtime_gen reset guard, and short CipInitialize scan\n");
+    // 3b. Lock-free stub fast path: record -> hit -> evict -> miss.
+    dse_compat_record_stub(0, 1, 0xFFFFF80150001100ULL, 0xF00000090000ULL, 0xF00000090040ULL);
+    assert(dse_compat_is_stub_arm(0xF00000090000ULL));
+    assert(dse_compat_is_stub_arm(0xF00000090040ULL));
+    assert(!dse_compat_is_stub_arm(0xF00000090080ULL));
+    dse_compat_evict_stubs_for_rip(0xFFFFF80150001100ULL);
+    assert(!dse_compat_is_stub_arm(0xF00000090000ULL));
+
+    printf("PASS module pinning (>512), negative-page cache, lock-free stubs, set_mode_for_ctx, g_runtime_gen reset guard, and short CipInitialize scan\n");
 }
 
 static EngineCtx g_smp_ctx;

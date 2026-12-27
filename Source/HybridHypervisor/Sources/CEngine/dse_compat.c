@@ -23,7 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define DSE_MAX_MODULES 256U
+#define DSE_MAX_MODULES 512U
+#define DSE_NEG_CACHE_SIZE 1024U
+#define DSE_NEG_RANGES 64U
 #define DSE_MAX_HOOKS 64U
 #define DSE_MAX_WHITELIST 32U
 #define DSE_MAX_STUB_CACHE 64U
@@ -144,9 +146,27 @@ static void *g_inval_opaque;
 static DseModuleRec g_modules[DSE_MAX_MODULES];
 static uint32_t g_module_count; // guarded by g_dse_lock
 static uint32_t g_module_next;
+static uint64_t g_mod_seq; // seqlock: even = stable, odd = updating
+static uint32_t g_mod_pub_count; // atomic relaxed under g_mod_seq
+static uint32_t g_mod_last_idx;  // atomic relaxed MRU hint
+static uint64_t g_mod_pub_base[DSE_MAX_MODULES]; // atomic relaxed under g_mod_seq
+static uint64_t g_mod_pub_end[DSE_MAX_MODULES];  // atomic relaxed under g_mod_seq
+static uint8_t  g_mod_pub_slow[DSE_MAX_MODULES]; // atomic relaxed under g_mod_seq
+static uint64_t g_neg_pages[DSE_NEG_CACHE_SIZE]; // atomic release/acquire: page | 1ULL
+static uint64_t g_neg_rng_seq; // seqlock for contiguous non-PE backward-walk ranges
+static uint64_t g_neg_rng_lo[DSE_NEG_RANGES];
+static uint64_t g_neg_rng_hi[DSE_NEG_RANGES];
+static uint32_t g_neg_rng_count;
+static uint32_t g_neg_rng_next;
+static uint32_t g_ci_settled; // atomic release/acquire: 1 once CI.dll fully hooked & pending_retry==0
 
 static DseHookEntry g_hooks[DSE_MAX_HOOKS];
 static uint32_t g_hook_count; // guarded by g_dse_lock
+static uint32_t g_hook_count_pub; // atomic release/acquire
+static uint64_t g_hook_seq;       // seqlock: even = stable, odd = updating
+static uint64_t g_hook_min_gva;   // atomic relaxed under g_hook_seq
+static uint64_t g_hook_max_gva;   // atomic relaxed under g_hook_seq
+static uint64_t g_hook_pub_gvas[DSE_MAX_HOOKS]; // atomic relaxed under g_hook_seq
 
 static uint8_t g_cert_hashes[DSE_MAX_WHITELIST][32];
 static uint32_t g_cert_hash_count;
@@ -158,6 +178,11 @@ static uint32_t g_image_hash_count;
 static DseStubRec g_stubs[DSE_MAX_STUB_CACHE];
 static uint32_t g_stub_count; // guarded by g_dse_lock
 static uint32_t g_stub_next;
+static uint32_t g_stub_live_count; // atomic release/acquire
+static uint64_t g_stub_seq;        // seqlock: even = stable, odd = updating
+static uint64_t g_stub_pub_allow[DSE_MAX_STUB_CACHE]; // atomic relaxed under g_stub_seq
+static uint64_t g_stub_pub_pass[DSE_MAX_STUB_CACHE];  // atomic relaxed under g_stub_seq
+static uint32_t g_stub_pub_count;  // atomic relaxed under g_stub_seq
 
 static uint64_t g_ci_base;
 static uint64_t g_se_ci_callbacks_gva;
@@ -395,10 +420,128 @@ void dse_compat_sync_ctx_mode(void *ctx) {
     pthread_mutex_unlock(&g_dse_lock);
 }
 
+static inline uint32_t dse_neg_hash(uint64_t page) {
+    return (uint32_t)(((page >> 12) ^ (page >> 21) ^ (page >> 30)) & (DSE_NEG_CACHE_SIZE - 1U));
+}
+
+static void publish_stubs_locked(void) {
+    uint64_t seq = __atomic_load_n(&g_stub_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_stub_seq, seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < g_stub_count; i++) {
+        uint64_t a = g_stubs[i].valid ? g_stubs[i].allow_arm : 0ULL;
+        uint64_t p = g_stubs[i].valid ? g_stubs[i].pass_arm : 0ULL;
+        __atomic_store_n(&g_stub_pub_allow[i], a, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_stub_pub_pass[i], p, __ATOMIC_RELAXED);
+        if (a || p)
+            live++;
+    }
+    __atomic_store_n(&g_stub_pub_count, g_stub_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_stub_seq, seq + 2ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_stub_live_count, live, __ATOMIC_RELEASE);
+}
+
+static void publish_hooks_locked(void) {
+    uint64_t seq = __atomic_load_n(&g_hook_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hook_seq, seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (uint32_t i = 0; i < g_hook_count; i++) {
+        uint64_t g = g_hooks[i].gva;
+        __atomic_store_n(&g_hook_pub_gvas[i], g, __ATOMIC_RELAXED);
+        if (g < lo) lo = g;
+        if (g > hi) hi = g;
+    }
+    __atomic_store_n(&g_hook_min_gva, g_hook_count ? lo : 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hook_max_gva, g_hook_count ? hi : 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hook_seq, seq + 2ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hook_count_pub, g_hook_count, __ATOMIC_RELEASE);
+}
+
+static bool ci_callbacks_registered_locked(uint64_t base);
+
+static void publish_mods_locked(void) {
+    uint64_t seq = __atomic_load_n(&g_mod_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mod_seq, seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint64_t cb_gva = g_se_ci_callbacks_gva;
+    bool ci_ok = false;
+    bool ci_pending = false;
+    for (uint32_t i = 0; i < g_module_count; i++) {
+        uint64_t b = g_modules[i].valid ? g_modules[i].base : 0ULL;
+        uint64_t e = g_modules[i].valid ? (b + (uint64_t)g_modules[i].size) : 0ULL;
+        uint8_t s = (g_modules[i].valid &&
+                     (g_modules[i].pending_retry != 0 ||
+                      (g_modules[i].kind == DSE_MOD_CI && cb_gva != 0))) ? 1u : 0u;
+        if (g_modules[i].valid && g_modules[i].kind == DSE_MOD_CI && g_modules[i].base == g_ci_base) {
+            ci_ok = true;
+            if (g_modules[i].pending_retry != 0)
+                ci_pending = true;
+        }
+        __atomic_store_n(&g_mod_pub_base[i], b, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_mod_pub_end[i], e, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_mod_pub_slow[i], s, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_mod_pub_count, g_module_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mod_seq, seq + 2ULL, __ATOMIC_RELEASE);
+    uint32_t settled = (g_ci_base != 0 && ci_ok && !ci_pending && cb_gva == 0 &&
+                        ci_callbacks_registered_locked(g_ci_base)) ? 1u : 0u;
+    __atomic_store_n(&g_ci_settled, settled, __ATOMIC_RELEASE);
+}
+
+static void reset_neg_ranges_locked(void) {
+    uint64_t seq = __atomic_load_n(&g_neg_rng_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_neg_rng_seq, seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    g_neg_rng_count = 0;
+    g_neg_rng_next = 0;
+    for (uint32_t i = 0; i < DSE_NEG_RANGES; i++) {
+        __atomic_store_n(&g_neg_rng_lo[i], 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_neg_rng_hi[i], 0ULL, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_neg_rng_seq, seq + 2ULL, __ATOMIC_RELEASE);
+}
+
+static void record_neg_range_locked(uint64_t lo, uint64_t hi) {
+    if (lo >= hi)
+        return;
+    uint64_t seq = __atomic_load_n(&g_neg_rng_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_neg_rng_seq, seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint32_t slot = (g_neg_rng_count < DSE_NEG_RANGES) ? g_neg_rng_count++
+                                                       : (g_neg_rng_next++ % DSE_NEG_RANGES);
+    __atomic_store_n(&g_neg_rng_lo[slot], lo, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_neg_rng_hi[slot], hi, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_neg_rng_seq, seq + 2ULL, __ATOMIC_RELEASE);
+}
+
+static bool neg_range_contains_lockfree(uint64_t page) {
+    for (;;) {
+        uint64_t s1 = __atomic_load_n(&g_neg_rng_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1ULL)
+            continue;
+        uint32_t n = __atomic_load_n(&g_neg_rng_count, __ATOMIC_RELAXED);
+        bool hit = false;
+        for (uint32_t i = 0; i < n && i < DSE_NEG_RANGES; i++) {
+            uint64_t lo = __atomic_load_n(&g_neg_rng_lo[i], __ATOMIC_RELAXED);
+            uint64_t hi = __atomic_load_n(&g_neg_rng_hi[i], __ATOMIC_RELAXED);
+            if (page >= lo && page < hi) {
+                hit = true;
+                break;
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (s1 == __atomic_load_n(&g_neg_rng_seq, __ATOMIC_RELAXED))
+            return hit;
+    }
+}
+
 static void reset_stubs_locked(void) {
     g_stub_count = 0;
     g_stub_next = 0;
     memset(g_stubs, 0, sizeof g_stubs);
+    publish_stubs_locked();
 }
 
 static void reset_runtime_locked(void) {
@@ -422,6 +565,13 @@ static void reset_runtime_locked(void) {
     g_matched_spki_count = 0;
     g_matched_spki_next = 0;
     memset(g_matched_spkis, 0, sizeof g_matched_spkis);
+    __atomic_store_n(&g_mod_last_idx, 0u, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < DSE_NEG_CACHE_SIZE; i++)
+        __atomic_store_n(&g_neg_pages[i], 0ULL, __ATOMIC_RELEASE);
+    reset_neg_ranges_locked();
+    __atomic_store_n(&g_ci_settled, 0u, __ATOMIC_RELEASE);
+    publish_hooks_locked();
+    publish_mods_locked();
 }
 
 void dse_compat_init(void *priv, const void *ram, uint64_t ram_size, uint64_t ram_below_4g,
@@ -564,15 +714,42 @@ bool dse_compat_enabled(void) {
     return __atomic_load_n(&g_dse_mode, __ATOMIC_RELAXED) != DSE_MODE_OFF;
 }
 
-bool dse_compat_match_hook(uint64_t rip, DseHookEntry *out) {
-    if (!dse_compat_enabled())
+static bool hook_gva_exists_lockfree(uint64_t rip) {
+    uint32_t hc = __atomic_load_n(&g_hook_count_pub, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(hc == 0u, 1))
         return false;
+    for (;;) {
+        uint64_t s1 = __atomic_load_n(&g_hook_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1ULL)
+            continue;
+        uint32_t n = __atomic_load_n(&g_hook_count_pub, __ATOMIC_RELAXED);
+        uint64_t lo = __atomic_load_n(&g_hook_min_gva, __ATOMIC_RELAXED);
+        uint64_t hi = __atomic_load_n(&g_hook_max_gva, __ATOMIC_RELAXED);
+        bool hit = false;
+        if (n > 0u && rip >= lo && rip <= hi) {
+            for (uint32_t i = 0; i < n && i < DSE_MAX_HOOKS; i++) {
+                if (__atomic_load_n(&g_hook_pub_gvas[i], __ATOMIC_RELAXED) == rip) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (s1 == __atomic_load_n(&g_hook_seq, __ATOMIC_RELAXED))
+            return hit;
+    }
+}
+
+bool dse_compat_match_hook(uint64_t rip, DseHookEntry *out) {
+    if (!dse_compat_enabled() || !hook_gva_exists_lockfree(rip))
+        return false;
+    if (!out)
+        return true;
     bool hit = false;
     pthread_mutex_lock(&g_dse_lock);
     for (uint32_t i = 0; i < g_hook_count; i++) {
         if (g_hooks[i].gva == rip) {
-            if (out)
-                *out = g_hooks[i];
+            *out = g_hooks[i];
             hit = true;
             break;
         }
@@ -584,27 +761,55 @@ bool dse_compat_match_hook(uint64_t rip, DseHookEntry *out) {
 bool dse_compat_needs_slow_path(int cpl, uint64_t rip) {
     if (!dse_compat_enabled() || cpl != 0)
         return false;
-    pthread_mutex_lock(&g_dse_lock);
-    for (uint32_t i = 0; i < g_hook_count; i++) {
-        if (g_hooks[i].gva == rip) {
-            pthread_mutex_unlock(&g_dse_lock);
-            return true;
-        }
-    }
-    // If inside an already-scanned module with no pending retry, stay on the fast parallel path.
-    for (uint32_t i = 0; i < g_module_count; i++) {
-        if (!g_modules[i].valid)
+    if (hook_gva_exists_lockfree(rip))
+        return true;
+    // Once CI.dll is fully hooked (pending_retry==0, SeCiCallbacks resolved), no other
+    // module or non-PE kernel region can produce a DSE hook.
+    if (__builtin_expect(__atomic_load_n(&g_ci_settled, __ATOMIC_ACQUIRE) != 0u, 1))
+        return false;
+    // Lock-free module range lookup (with 1-slot MRU hint) so settled drivers never lock g_dse_lock.
+    for (;;) {
+        uint64_t s1 = __atomic_load_n(&g_mod_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1ULL)
             continue;
-        uint64_t base = g_modules[i].base;
-        uint64_t end = base + (uint64_t)g_modules[i].size;
-        if (rip >= base && rip < end) {
-            bool slow = g_modules[i].pending_retry != 0 ||
-                        (g_modules[i].kind == DSE_MOD_CI && g_se_ci_callbacks_gva != 0);
-            pthread_mutex_unlock(&g_dse_lock);
-            return slow;
+        uint32_t n = __atomic_load_n(&g_mod_pub_count, __ATOMIC_RELAXED);
+        bool matched = false;
+        bool slow = false;
+        if (n > 0u) {
+            uint32_t hint = __atomic_load_n(&g_mod_last_idx, __ATOMIC_RELAXED);
+            if (hint < n && hint < DSE_MAX_MODULES) {
+                uint64_t b = __atomic_load_n(&g_mod_pub_base[hint], __ATOMIC_RELAXED);
+                uint64_t e = __atomic_load_n(&g_mod_pub_end[hint], __ATOMIC_RELAXED);
+                if (b && rip >= b && rip < e) {
+                    matched = true;
+                    slow = __atomic_load_n(&g_mod_pub_slow[hint], __ATOMIC_RELAXED) != 0;
+                }
+            }
+            if (!matched) {
+                for (uint32_t i = 0; i < n && i < DSE_MAX_MODULES; i++) {
+                    uint64_t b = __atomic_load_n(&g_mod_pub_base[i], __ATOMIC_RELAXED);
+                    uint64_t e = __atomic_load_n(&g_mod_pub_end[i], __ATOMIC_RELAXED);
+                    if (b && rip >= b && rip < e) {
+                        matched = true;
+                        slow = __atomic_load_n(&g_mod_pub_slow[i], __ATOMIC_RELAXED) != 0;
+                        __atomic_store_n(&g_mod_last_idx, i, __ATOMIC_RELAXED);
+                        break;
+                    }
+                }
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (s1 == __atomic_load_n(&g_mod_seq, __ATOMIC_RELAXED)) {
+            if (matched)
+                return slow;
+            break;
         }
     }
-    pthread_mutex_unlock(&g_dse_lock);
+    uint64_t page = rip & ~0xFFFULL;
+    if (__atomic_load_n(&g_neg_pages[dse_neg_hash(page)], __ATOMIC_ACQUIRE) == (page | 1ULL))
+        return false;
+    if (neg_range_contains_lockfree(page))
+        return false;
     // Unscanned CPL=0 region: route once through single-lock discovery.
     return true;
 }
@@ -612,18 +817,25 @@ bool dse_compat_needs_slow_path(int cpl, uint64_t rip) {
 bool dse_compat_is_stub_arm(uint64_t arm) {
     if (!arm || !dse_compat_enabled())
         return false;
-    bool hit = false;
-    pthread_mutex_lock(&g_dse_lock);
-    for (uint32_t i = 0; i < g_stub_count; i++) {
-        if (!g_stubs[i].valid)
+    if (__builtin_expect(__atomic_load_n(&g_stub_live_count, __ATOMIC_ACQUIRE) == 0u, 1))
+        return false;
+    for (;;) {
+        uint64_t s1 = __atomic_load_n(&g_stub_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1ULL)
             continue;
-        if (g_stubs[i].allow_arm == arm || g_stubs[i].pass_arm == arm) {
-            hit = true;
-            break;
+        uint32_t n = __atomic_load_n(&g_stub_pub_count, __ATOMIC_RELAXED);
+        bool hit = false;
+        for (uint32_t i = 0; i < n && i < DSE_MAX_STUB_CACHE; i++) {
+            if (__atomic_load_n(&g_stub_pub_allow[i], __ATOMIC_RELAXED) == arm ||
+                __atomic_load_n(&g_stub_pub_pass[i], __ATOMIC_RELAXED) == arm) {
+                hit = true;
+                break;
+            }
         }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (s1 == __atomic_load_n(&g_stub_seq, __ATOMIC_RELAXED))
+            return hit;
     }
-    pthread_mutex_unlock(&g_dse_lock);
-    return hit;
 }
 
 void dse_compat_record_stub(uint32_t part, uint32_t key, uint64_t rip,
@@ -633,6 +845,7 @@ void dse_compat_record_stub(uint32_t part, uint32_t key, uint64_t rip,
         if (g_stubs[i].valid && g_stubs[i].part == part && g_stubs[i].key == key && g_stubs[i].rip == rip) {
             if (allow_arm) g_stubs[i].allow_arm = allow_arm;
             if (pass_arm) g_stubs[i].pass_arm = pass_arm;
+            publish_stubs_locked();
             pthread_mutex_unlock(&g_dse_lock);
             return;
         }
@@ -649,6 +862,7 @@ void dse_compat_record_stub(uint32_t part, uint32_t key, uint64_t rip,
     g_stubs[slot].allow_arm = allow_arm;
     g_stubs[slot].pass_arm = pass_arm;
     g_stubs[slot].valid = 1u;
+    publish_stubs_locked();
     pthread_mutex_unlock(&g_dse_lock);
 }
 
@@ -669,14 +883,18 @@ bool dse_compat_lookup_stub(uint32_t part, uint32_t key, uint64_t rip,
 }
 
 void dse_compat_evict_stubs_for_rip(uint64_t rip) {
+    bool evicted = false;
     pthread_mutex_lock(&g_dse_lock);
     for (uint32_t i = 0; i < g_stub_count; i++) {
         if (g_stubs[i].valid && g_stubs[i].rip == rip) {
             g_stubs[i].allow_arm = 0;
             g_stubs[i].pass_arm = 0;
             g_stubs[i].valid = 0;
+            evicted = true;
         }
     }
+    if (evicted)
+        publish_stubs_locked();
     pthread_mutex_unlock(&g_dse_lock);
 }
 
@@ -1517,12 +1735,15 @@ static bool scan_ci(const PeAccessor *acc, DseHookEntry *out, size_t max_out,
                         ci_cat, DSE_HOOK_CI_VERIFY_HASH_IN_CATALOG, DSE_MOD_CI);
     }
     uint32_t root_fn_rva = 0, root_entry_rva = 0, verify_sig_rva = 0;
-    if (scan_ci_root_table(acc, &root_fn_rva, &root_entry_rva, &verify_sig_rva, out_incomplete)) {
+    bool root_incomplete = false;
+    if (scan_ci_root_table(acc, &root_fn_rva, &root_entry_rva, &verify_sig_rva, &root_incomplete)) {
         push_hook_local(out, max_out, out_cnt, acc->image_base, acc->pe->size_of_image,
                         root_fn_rva, DSE_HOOK_CI_LOOKUP_ROOT, DSE_MOD_CI);
         push_hook_local(out, max_out, out_cnt, acc->image_base, acc->pe->size_of_image,
                         verify_sig_rva, DSE_HOOK_CI_VERIFY_SIG, DSE_MOD_CI);
         if (out_root_entry_rva) *out_root_entry_rva = root_entry_rva;
+    } else if (root_incomplete && out_incomplete) {
+        *out_incomplete = true;
     }
     return *out_cnt > 0;
 }
@@ -1576,6 +1797,8 @@ static size_t register_hooks_locked(const DseHookEntry *hooks, size_t n,
         if (new_gvas && added < max_new)
             new_gvas[added++] = hooks[i].gva;
     }
+    if (added > 0)
+        publish_hooks_locked();
     return added;
 }
 
@@ -1611,12 +1834,14 @@ void dse_compat_note_ci_callbacks(uint64_t ci_base, uint64_t se_ci_callbacks_gva
             if (g_modules[i].valid && g_modules[i].kind == DSE_MOD_CI && g_modules[i].base == base)
                 g_modules[i].pending_retry = 0u;
         }
+        publish_mods_locked();
         pthread_mutex_unlock(&g_dse_lock);
         return;
     }
     if (g_se_ci_callbacks_gva != se_ci_callbacks_gva) {
         g_se_ci_callbacks_gva = se_ci_callbacks_gva;
         g_se_ci_cb_attempts = 0;
+        publish_mods_locked();
     }
     uint32_t mod_sz = 0;
     for (uint32_t i = 0; i < g_module_count; i++) {
@@ -1657,6 +1882,7 @@ void dse_compat_note_ci_callbacks(uint64_t ci_base, uint64_t se_ci_callbacks_gva
         if (++g_se_ci_cb_attempts >= DSE_MAX_CI_CB_ATTEMPTS) {
             g_se_ci_callbacks_gva = 0ULL;
             g_se_ci_cb_attempts = 0;
+            publish_mods_locked();
         }
         pthread_mutex_unlock(&g_dse_lock);
         return;
@@ -1672,6 +1898,7 @@ void dse_compat_note_ci_callbacks(uint64_t ci_base, uint64_t se_ci_callbacks_gva
                 g_modules[i].pending_retry = 0u;
         }
     }
+    publish_mods_locked();
     pthread_mutex_unlock(&g_dse_lock);
     if (out_new_count) *out_new_count = added;
 }
@@ -1693,6 +1920,7 @@ bool dse_compat_discover_at_va(int cpl, uint64_t va, DseReadFn read_va, void *re
         if (ci_callbacks_registered_locked(g_ci_base)) {
             g_se_ci_callbacks_gva = 0ULL;
             g_se_ci_cb_attempts = 0;
+            publish_mods_locked();
         } else if ((++g_se_ci_cb_poll_ctr % DSE_RETRY_STRIDE) == 1U) {
             pending_cb = g_se_ci_callbacks_gva;
             poll_cb = true;
@@ -1721,6 +1949,7 @@ bool dse_compat_discover_at_va(int cpl, uint64_t va, DseReadFn read_va, void *re
             }
             if (m->retry_ctr >= DSE_MAX_MOD_RETRIES) {
                 m->pending_retry = 0u;
+                publish_mods_locked();
                 pthread_mutex_unlock(&g_dse_lock);
                 return false;
             }
@@ -1739,17 +1968,28 @@ bool dse_compat_discover_at_va(int cpl, uint64_t va, DseReadFn read_va, void *re
     PeInfo pe;
     bool have_pe = false;
 
+    uint64_t walk_lo = va & ~0xFFFULL;
+    bool walk_valid = false;
+    bool cache_neg_page = false;
     if (mod_base) {
         if (read_va(read_opaque, mod_base, hdr, sizeof hdr) && pe_parse_headers(hdr, sizeof hdr, &pe))
             have_pe = true;
     } else {
         uint64_t page = va & ~0xFFFULL;
+        walk_lo = page;
+        bool stopped_unmapped = false;
+        uint32_t last_step = 0;
         for (uint32_t step = 0; step < DSE_MAX_WALK_PAGES; step++) {
             uint64_t cand = page - (uint64_t)step * 4096ULL;
             if (cand > page) break; // wrapped
             uint8_t sig[2];
-            if (!read_va(read_opaque, cand, sig, 2))
+            if (!read_va(read_opaque, cand, sig, 2)) {
+                stopped_unmapped = true;
+                last_step = step;
                 break; // stop cleanly at unmapped boundary
+            }
+            walk_lo = cand;
+            last_step = step;
             if (sig[0] != 'M' || sig[1] != 'Z')
                 continue;
             if (read_va(read_opaque, cand, hdr, sizeof hdr) && pe_parse_headers(hdr, sizeof hdr, &pe)) {
@@ -1760,9 +2000,25 @@ bool dse_compat_discover_at_va(int cpl, uint64_t va, DseReadFn read_va, void *re
                 }
             }
         }
+        // Only cache the single page if we read at least the starting page (never cache transient
+        // unmapped/faulted page 0). Only cache a contiguous negative range if the full walk stayed
+        // mapped without finding a matching PE header (never let a paged-out header blacklist text).
+        cache_neg_page = (!have_pe && (!stopped_unmapped || last_step > 0u));
+        walk_valid = (!have_pe && !stopped_unmapped);
     }
-    if (!have_pe)
+    if (!have_pe) {
+        if (!retry_base && cache_neg_page) {
+            uint64_t page = va & ~0xFFFULL;
+            pthread_mutex_lock(&g_dse_lock);
+            if (gen == g_runtime_gen) {
+                __atomic_store_n(&g_neg_pages[dse_neg_hash(page)], page | 1ULL, __ATOMIC_RELEASE);
+                if (walk_valid && walk_lo < page)
+                    record_neg_range_locked(walk_lo, page + 4096ULL);
+            }
+            pthread_mutex_unlock(&g_dse_lock);
+        }
         return false;
+    }
 
     PeAccessor acc = {
         .is_mapped = true,
@@ -1828,6 +2084,7 @@ bool dse_compat_discover_at_va(int cpl, uint64_t va, DseReadFn read_va, void *re
     }
 
     size_t added = register_hooks_locked(found, nf, new_gvas, max_new);
+    publish_mods_locked();
     pthread_mutex_unlock(&g_dse_lock);
     if (out_new_count) *out_new_count = added;
     return added > 0;

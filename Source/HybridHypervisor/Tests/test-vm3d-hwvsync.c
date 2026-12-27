@@ -827,6 +827,20 @@ static void test_audit_161_regressions(void) {
     assert(vm3d_hwvsync_is_stub_arm(0xF00000800000ULL));
     assert(vm3d_hwvsync_is_stub_arm(0xF00000700000ULL)); // entry 0 was NOT round-robin evicted!
 
+    // Unreadable starting page must NOT be negative-cached; mapped non-PE page IS negative-cached.
+    uint8_t *non_pe = calloc(1, 0x2000);
+    assert(non_pe);
+    MockMem mm_neg = { .regions = {{ 0xFFFFF80500000000ULL, non_pe, 0x2000 }}, .count = 1 };
+    uint64_t unmapped_va = 0xFFFFF80590001200ULL;
+    assert(!vm3d_hwvsync_discover_at_va(0, unmapped_va, mock_read, &mm_neg, new_gvas, 16, &nnew));
+    assert(vm3d_hwvsync_needs_slow_path(0, unmapped_va));
+    assert(vm3d_hwvsync_needs_slow_path(0, 0xFFFFF80500001200ULL));
+    assert(!vm3d_hwvsync_discover_at_va(0, 0xFFFFF80500001200ULL, mock_read, &mm_neg, new_gvas, 16, &nnew));
+    assert(!vm3d_hwvsync_needs_slow_path(0, 0xFFFFF80500001200ULL));
+    vm3d_hwvsync_reset_runtime();
+    assert(vm3d_hwvsync_needs_slow_path(0, 0xFFFFF80500001200ULL));
+    free(non_pe);
+
     // P1 #5: Multi-threaded TSan stress across hook_pages / needs_slow_path / match_hook / get_stats / reset.
     StressCtx sc = { .mm = &mm, .stop = 0 };
     pthread_t tw, tr[3];
