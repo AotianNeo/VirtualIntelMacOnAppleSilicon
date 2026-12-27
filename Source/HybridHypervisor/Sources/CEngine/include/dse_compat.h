@@ -146,6 +146,17 @@ bool dse_compat_lookup_stub(uint32_t part, uint32_t key, uint64_t rip,
                             uint64_t *allow_arm, uint64_t *pass_arm);
 void dse_compat_evict_stubs_for_rip(uint64_t rip);
 
+// Stock VMware vm3dmp.sys VSyncThreadProc Split-R/X compatibility fix (zero guest RAM writes).
+// Enabled by default even when DSE_COMPAT=0; opt out with LC_HVDBT_VM3D_VSYNC_FIX=0.
+extern const uint8_t DSE_VM3D_VSYNC_BUG_SIG[32];
+bool dse_vm3d_vsync_fix_enabled(void);
+void dse_vm3d_vsync_fix_set_enabled(bool enabled);
+void dse_vm3d_vsync_fix_init_from_env(void);
+bool dse_vm3d_vsync_patch_insn(int cpl, bool compat32, uint64_t pc,
+                               uint8_t *insn_bytes, size_t max_len,
+                               DseReadFn read_va, void *read_opaque);
+void dse_vm3d_vsync_get_stats(uint64_t *site1_hits, uint64_t *site2_hits);
+
 void dse_compat_get_stats(DseCompatStats *out);
 
 #ifdef __cplusplus

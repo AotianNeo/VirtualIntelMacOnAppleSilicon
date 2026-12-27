@@ -110,8 +110,28 @@ typedef struct {
     uint32_t pad;
 } DseStubRec;
 
+// Exact 32-byte buggy sequence in stock VMware vm3dmp.sys VSyncThreadProc (9.17.11.4 / 9.17.11.5+).
+//   +09: 48 0f 46 c1  cmovbe rax, rcx  -> 48 0f 47 c1  cmova rax, rcx
+//   +30: 7e 1f        jle +0x1f        -> 7d 1f        jge +0x1f
+const uint8_t DSE_VM3D_VSYNC_BUG_SIG[32] = {
+    0x4D, 0x03, 0xE6,                         // add r12, r14
+    0x49, 0x2B, 0xCC,                         // sub rcx, r12
+    0x4D, 0x3B, 0xE0,                         // cmp r12, r8
+    0x48, 0x0F, 0x46, 0xC1,                   // cmovbe rax, rcx
+    0xEB, 0x07,                               // jmp +7
+    0x48, 0xC7, 0xC0, 0x00, 0xBA, 0x3C, 0xDC, // mov rax, -600000000
+    0x48, 0x89, 0x44, 0x24, 0x30,             // mov [rsp+0x30], rax
+    0x48, 0x85, 0xC0,                         // test rax, rax
+    0x7E, 0x1F,                               // jle +0x1f
+};
+
 static pthread_mutex_t g_dse_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_dse_mode; // atomic
+static uint32_t g_vm3d_vsync_fix = 1u; // atomic, default ON even when DSE_COMPAT=0
+static uint64_t g_vm3d_site1_hits;
+static uint64_t g_vm3d_site2_hits;
+static uint32_t g_vm3d_site1_logged;
+static uint32_t g_vm3d_site2_logged;
 
 static uint8_t *g_priv;
 static const uint8_t *g_ram; // const: enforces zero guest RAM writes at compile time
@@ -344,6 +364,14 @@ static uint32_t parse_mode_env(const char *s) {
     return DSE_MODE_OFF;
 }
 
+static uint32_t parse_bool_default_on_env(const char *s) {
+    if (!s || !s[0]) return 1u;
+    if (!strcmp(s, "0") || !ascii_strcasecmp(s, "off") ||
+        !ascii_strcasecmp(s, "false") || !ascii_strcasecmp(s, "no"))
+        return 0u;
+    return 1u;
+}
+
 static void sync_all_ctx_mode(uint32_t mode) {
     if (!g_ctx0) return;
     uint32_t vc = __atomic_load_n(&g_ctx0->vcpu_count, __ATOMIC_ACQUIRE);
@@ -415,6 +443,12 @@ void dse_compat_init(void *priv, const void *ram, uint64_t ram_size, uint64_t ra
     seed_defaults_locked();
     uint32_t env_mode = parse_mode_env(getenv("LC_HVDBT_DSE_COMPAT"));
     __atomic_store_n(&g_dse_mode, env_mode, __ATOMIC_RELEASE);
+    uint32_t env_vm3d = parse_bool_default_on_env(getenv("LC_HVDBT_VM3D_VSYNC_FIX"));
+    __atomic_store_n(&g_vm3d_vsync_fix, env_vm3d, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vm3d_site1_hits, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vm3d_site2_hits, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vm3d_site1_logged, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vm3d_site2_logged, 0u, __ATOMIC_RELAXED);
     sync_all_ctx_mode(env_mode);
     pthread_mutex_unlock(&g_dse_lock);
 }
@@ -2653,6 +2687,86 @@ bool dse_patch_entry_branch(uint32_t *entry, uint64_t entry_va, uint64_t target_
     __atomic_store_n(entry, insn, __ATOMIC_RELEASE);
     sys_icache_invalidate(entry, sizeof(uint32_t));
     return true;
+}
+
+// ---- Stock vm3dmp.sys VSyncThreadProc Split-R/X fix (zero guest RAM writes) ----
+
+bool dse_vm3d_vsync_fix_enabled(void) {
+    return __atomic_load_n(&g_vm3d_vsync_fix, __ATOMIC_RELAXED) != 0u;
+}
+
+void dse_vm3d_vsync_fix_set_enabled(bool enabled) {
+    uint32_t next = enabled ? 1u : 0u;
+    DseInvalidateFn cb = NULL;
+    void *opaque = NULL;
+    bool changed = false;
+    pthread_mutex_lock(&g_dse_lock);
+    uint32_t old = __atomic_load_n(&g_vm3d_vsync_fix, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vm3d_vsync_fix, next, __ATOMIC_RELEASE);
+    if (old != next) {
+        changed = true;
+        cb = g_inval_cb;
+        opaque = g_inval_opaque;
+    }
+    pthread_mutex_unlock(&g_dse_lock);
+    if (changed && cb)
+        cb(opaque, 0);
+}
+
+void dse_vm3d_vsync_fix_init_from_env(void) {
+    dse_vm3d_vsync_fix_set_enabled(parse_bool_default_on_env(getenv("LC_HVDBT_VM3D_VSYNC_FIX")) != 0u);
+}
+
+bool dse_vm3d_vsync_patch_insn(int cpl, bool compat32, uint64_t pc,
+                               uint8_t *insn_bytes, size_t max_len,
+                               DseReadFn read_va, void *read_opaque) {
+    if (__builtin_expect(!dse_vm3d_vsync_fix_enabled() || cpl != 0 || compat32 ||
+                         !insn_bytes || !read_va, 1))
+        return false;
+    if (max_len >= 4U &&
+        insn_bytes[0] == 0x48u && insn_bytes[1] == 0x0Fu &&
+        insn_bytes[2] == 0x46u && insn_bytes[3] == 0xC1u) {
+        if (pc < 9ULL)
+            return false;
+        uint8_t win[32];
+        if (!read_va(read_opaque, pc - 9ULL, win, sizeof win))
+            return false;
+        if (memcmp(win, DSE_VM3D_VSYNC_BUG_SIG, sizeof win) != 0)
+            return false;
+        insn_bytes[2] = 0x47u; // cmova rax, rcx (translator-local copy only)
+        __atomic_fetch_add(&g_vm3d_site1_hits, 1ULL, __ATOMIC_RELAXED);
+        if (__atomic_exchange_n(&g_vm3d_site1_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+            fprintf(stderr,
+                    "[hvdbt-quirk] vm3dmp VSyncThreadProc cmovbe->cmova @ 0x%llx (zero guest RAM writes)\n",
+                    (unsigned long long)pc);
+        }
+        return true;
+    }
+    if (max_len >= 2U && insn_bytes[0] == 0x7Eu && insn_bytes[1] == 0x1Fu) {
+        if (pc < 30ULL)
+            return false;
+        uint8_t win[32];
+        if (!read_va(read_opaque, pc - 30ULL, win, sizeof win))
+            return false;
+        if (memcmp(win, DSE_VM3D_VSYNC_BUG_SIG, sizeof win) != 0)
+            return false;
+        insn_bytes[0] = 0x7Du; // jge +0x1f (translator-local copy only)
+        __atomic_fetch_add(&g_vm3d_site2_hits, 1ULL, __ATOMIC_RELAXED);
+        if (__atomic_exchange_n(&g_vm3d_site2_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+            fprintf(stderr,
+                    "[hvdbt-quirk] vm3dmp VSyncThreadProc jle->jge @ 0x%llx (zero guest RAM writes)\n",
+                    (unsigned long long)pc);
+        }
+        return true;
+    }
+    return false;
+}
+
+void dse_vm3d_vsync_get_stats(uint64_t *site1_hits, uint64_t *site2_hits) {
+    if (site1_hits)
+        *site1_hits = __atomic_load_n(&g_vm3d_site1_hits, __ATOMIC_RELAXED);
+    if (site2_hits)
+        *site2_hits = __atomic_load_n(&g_vm3d_site2_hits, __ATOMIC_RELAXED);
 }
 
 void dse_compat_get_stats(DseCompatStats *out) {

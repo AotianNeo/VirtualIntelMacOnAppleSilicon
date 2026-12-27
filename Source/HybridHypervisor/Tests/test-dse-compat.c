@@ -1055,6 +1055,118 @@ static void test_smp_concurrency(void) {
     printf("PASS SMP concurrent read/hook/stub/mode/recycle stress\n");
 }
 
+static uint32_t g_vm3d_inval_calls;
+static void vm3d_inval_cb(void *opaque, uint64_t gva) {
+    (void)opaque;
+    (void)gva;
+    g_vm3d_inval_calls++;
+}
+
+static void test_vm3d_vsync_unit(void) {
+    // Prepare a 2-page guest buffer with VSYNC_BUG_SIG straddling the page boundary.
+    uint8_t guest[8192];
+    memset(guest, 0x90, sizeof guest);
+    const uint64_t base = 0xFFFFF80010000000ULL;
+    const size_t sig_off = 4096 - 16; // +09 at 0xFF9 (page 0), +30 at 0x100E (page 1)
+    memcpy(guest + sig_off, DSE_VM3D_VSYNC_BUG_SIG, 32);
+
+    // Also place a near-miss copy (1 byte flipped) in page 1 well after the first.
+    const size_t bad_off = 4096 + 128;
+    memcpy(guest + bad_off, DSE_VM3D_VSYNC_BUG_SIG, 32);
+    guest[bad_off + 2] ^= 0x01; // corrupt add r12, r14
+
+    uint8_t sha_before[32], sha_after[32];
+    dse_sha256(guest, sizeof guest, sha_before);
+
+    // Default ON even when DSE_COMPAT=0.
+    unsetenv("LC_HVDBT_DSE_COMPAT");
+    unsetenv("LC_HVDBT_VM3D_VSYNC_FIX");
+    g_vm3d_inval_calls = 0;
+    dse_compat_init(NULL, NULL, 0, 0, NULL, vm3d_inval_cb, NULL);
+    assert(dse_compat_get_mode() == DSE_MODE_OFF);
+    assert(dse_vm3d_vsync_fix_enabled() == true);
+
+    MockGuest mg = { .base_ptr = guest, .image_base = base, .image_size = sizeof guest };
+
+    // Site 1 (+9): cmovbe -> cmova on local copy only (cross-page read).
+    uint8_t local1[4] = { 0x48, 0x0F, 0x46, 0xC1 };
+    assert(dse_vm3d_vsync_patch_insn(0, false, base + sig_off + 9, local1, sizeof local1, mock_read_va, &mg));
+    assert(local1[0] == 0x48 && local1[1] == 0x0F && local1[2] == 0x47 && local1[3] == 0xC1);
+
+    // Site 2 (+30): jle -> jge on local copy only (cross-page read back into page 0).
+    uint8_t local2[2] = { 0x7E, 0x1F };
+    assert(dse_vm3d_vsync_patch_insn(0, false, base + sig_off + 30, local2, sizeof local2, mock_read_va, &mg));
+    assert(local2[0] == 0x7D && local2[1] == 0x1F);
+
+    // Second placement with Site 1 itself on page 1 (0x1001) reading back into page 0 (0xFF8).
+    const size_t sig_off2 = 4096 - 8;
+    uint8_t guest2[8192];
+    memset(guest2, 0x90, sizeof guest2);
+    memcpy(guest2 + sig_off2, DSE_VM3D_VSYNC_BUG_SIG, 32);
+    uint8_t g2_before[32], g2_after[32];
+    dse_sha256(guest2, sizeof guest2, g2_before);
+    MockGuest mg2 = { .base_ptr = guest2, .image_base = base, .image_size = sizeof guest2 };
+    uint8_t l1b[4] = { 0x48, 0x0F, 0x46, 0xC1 };
+    assert(dse_vm3d_vsync_patch_insn(0, false, base + sig_off2 + 9, l1b, sizeof l1b, mock_read_va, &mg2));
+    assert(l1b[2] == 0x47);
+    dse_sha256(guest2, sizeof guest2, g2_after);
+    assert(memcmp(g2_before, g2_after, 32) == 0);
+
+    // Unmapped preceding page must fail cleanly without modifying local bytes.
+    mg.skip_page = true;
+    mg.skip_va = base;
+    uint8_t lu[2] = { 0x7E, 0x1F };
+    assert(!dse_vm3d_vsync_patch_insn(0, false, base + sig_off + 30, lu, sizeof lu, mock_read_va, &mg));
+    assert(lu[0] == 0x7E && lu[1] == 0x1F);
+    mg.skip_page = false;
+
+    // CPL=3, compat32, short max_len, wraparound pc, and 1-byte mismatch must all be untouched.
+    uint8_t lc[4] = { 0x48, 0x0F, 0x46, 0xC1 };
+    assert(!dse_vm3d_vsync_patch_insn(3, false, base + sig_off + 9, lc, sizeof lc, mock_read_va, &mg));
+    assert(!dse_vm3d_vsync_patch_insn(0, true, base + sig_off + 9, lc, sizeof lc, mock_read_va, &mg));
+    assert(!dse_vm3d_vsync_patch_insn(0, false, base + sig_off + 9, lc, 3, mock_read_va, &mg));
+    assert(!dse_vm3d_vsync_patch_insn(0, false, 4, lc, sizeof lc, mock_read_va, &mg));
+    assert(!dse_vm3d_vsync_patch_insn(0, false, base + bad_off + 9, lc, sizeof lc, mock_read_va, &mg));
+    assert(lc[2] == 0x46);
+    uint8_t lbad2[2] = { 0x7E, 0x1F };
+    assert(!dse_vm3d_vsync_patch_insn(0, false, 16, lbad2, sizeof lbad2, mock_read_va, &mg));
+    assert(!dse_vm3d_vsync_patch_insn(0, false, base + bad_off + 30, lbad2, sizeof lbad2, mock_read_va, &mg));
+    assert(lbad2[0] == 0x7E);
+
+    // Hit counters reflect the exact 2 site1 hits + 1 site2 hit.
+    uint64_t s1 = 0, s2 = 0;
+    dse_vm3d_vsync_get_stats(&s1, &s2);
+    assert(s1 == 2 && s2 == 1);
+
+    // API toggle off invalidates CPL0 blocks & disables patching; toggle on restores.
+    dse_vm3d_vsync_fix_set_enabled(false);
+    assert(!dse_vm3d_vsync_fix_enabled());
+    assert(g_vm3d_inval_calls == 1);
+    uint8_t loff[4] = { 0x48, 0x0F, 0x46, 0xC1 };
+    assert(!dse_vm3d_vsync_patch_insn(0, false, base + sig_off + 9, loff, sizeof loff, mock_read_va, &mg));
+    assert(loff[2] == 0x46);
+
+    dse_vm3d_vsync_fix_set_enabled(true);
+    assert(dse_vm3d_vsync_fix_enabled());
+    assert(g_vm3d_inval_calls == 2);
+
+    // Env toggle LC_HVDBT_VM3D_VSYNC_FIX=0 disables even when DSE_COMPAT=0.
+    setenv("LC_HVDBT_VM3D_VSYNC_FIX", "0", 1);
+    dse_vm3d_vsync_fix_init_from_env();
+    assert(!dse_vm3d_vsync_fix_enabled());
+    assert(g_vm3d_inval_calls == 3);
+    dse_compat_init(NULL, NULL, 0, 0, NULL, vm3d_inval_cb, NULL);
+    assert(!dse_vm3d_vsync_fix_enabled());
+    unsetenv("LC_HVDBT_VM3D_VSYNC_FIX");
+    dse_vm3d_vsync_fix_init_from_env();
+    assert(dse_vm3d_vsync_fix_enabled());
+
+    // Zero bytes modified in guest memory.
+    dse_sha256(guest, sizeof guest, sha_after);
+    assert(memcmp(sha_before, sha_after, 32) == 0);
+    printf("PASS vm3dmp VSyncThreadProc unit & cross-page/toggle/immutability checks\n");
+}
+
 int main(void) {
     test_sha256_vector();
     test_engine_ctx_size();
@@ -1062,6 +1174,7 @@ int main(void) {
     test_whitelist_real_and_synthetic();
     test_real_win11_binaries();
     test_pinning_reset_and_short_ci();
+    test_vm3d_vsync_unit();
     test_smp_concurrency();
     printf("ALL test-dse-compat checks PASSED\n");
     return 0;

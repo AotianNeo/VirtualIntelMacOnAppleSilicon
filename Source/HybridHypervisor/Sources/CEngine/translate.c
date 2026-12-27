@@ -115,6 +115,10 @@ bool tr_page_rep;
 _Thread_local int tr_cpl;
 _Thread_local bool tr_compat;
 _Thread_local bool tr_t2_mode;
+static _Thread_local bool tr_vm3d_vsync_patched;
+static bool tr_aot_vm3d_vsync_fix;
+static void tr_vm3d_vsync_check_insn(u64 rip, Insn *in);
+#define TR_AOT_PROCESS_VM3D_VSYNC_FIX (1ULL << 63)
 _Thread_local bool tr_single_step;
 _Thread_local bool tr_par_active;
 _Thread_local u32 *tr_par_block_start;
@@ -1746,8 +1750,10 @@ static void flags_decode(u64 rip, Insn *out, const Insn *block, int count) {
     }
     if (lo < count && block[lo].rip == rip)
         *out = block[lo];
-    else
+    else {
         x86_decode(rip, out);
+        tr_vm3d_vsync_check_insn(rip, out);
+    }
 }
 
 static int flags_needed_at(u64 rip, u64 page, int depth, const Insn *block, int count) {
@@ -2834,6 +2840,7 @@ static void expand_forward_dag(Insn *list, int *count_p, int key, u64 entry_rip,
                 break;
             }
             x86_decode(spc, &tmp[tc]);
+            tr_vm3d_vsync_check_insn(spc, &tmp[tc]);
             Insn *in = &tmp[tc];
             if (in->next > page + 4096 || in->next <= in->rip ||
                 is_monitor_or_stop_op(in->op) || in->op == OP_POPF) {
@@ -3635,6 +3642,7 @@ static bool t2_probe_multipage_loop(int view, int key, const Insn *list, int cou
             }
             memset(&bb[bc], 0, sizeof(Insn));
             x86_decode(spc, &bb[bc]);
+            tr_vm3d_vsync_check_insn(spc, &bb[bc]);
             Insn *in = &bb[bc];
             if (in->op == OP_BAD || in->op == OP_UD || in->next <= in->rip || tr_t2_op_hard_forbidden(in)) {
                 ok = false; break;
@@ -5209,7 +5217,8 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
     tr_peel_loop_rip = 0;
     tr_peel_phase_lo = 0;
     tr_ad_page = ~0ULL;
-    if (tr_aot_active && !single && frame1 == ~0ULL && !cfg.profile_compile_inputs) {
+    if (tr_aot_active && !single && frame1 == ~0ULL && !cfg.profile_compile_inputs &&
+        !tr_vm3d_vsync_patched && dse_vm3d_vsync_fix_enabled() == tr_aot_vm3d_vsync_fix) {
         tr_aot_block_start = start;
         aot_capture_begin(&tr_aot_cap);
     } else {
@@ -5217,6 +5226,8 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
     }
     if (native_dag && !single && count > 0 && count < MAX_INSNS && frame1 == ~0ULL) {
         expand_forward_dag(list, &count, key, rip, page);
+        if (tr_vm3d_vsync_patched)
+            tr_aot_cap.ineligible = true;
         insn_total = count;
         last = &list[count - 1];
         fallthrough_end = !is_uncond_term_op(last->op);
@@ -5319,7 +5330,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
     memset(&t2_rp, 0, sizeof t2_rp);
     bool t2_rp_ok = false;
     cur_t2_ic_cnt = 0;
-    if (!single && (cpl == 3 || t2_eager_mode()) &&
+    if (!single && !tr_vm3d_vsync_patched && (cpl == 3 || t2_eager_mode()) &&
         frame0 != ~0ULL && frame0 < cfg.ram_size &&
         !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs) {
         if (frame1 == ~0ULL) {
@@ -5340,8 +5351,12 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
         }
         if (t2_head_i >= 0 && !t2_rp_ok) {
             t2_rp_ok = t2_build_region_pages(list, count, tgt_idx, t2_head_i, view, page, frame0, frame1, cpl, &t2_rp);
-            if (!t2_rp_ok)
+            if (!t2_rp_ok || tr_vm3d_vsync_patched) {
+                t2_rp_ok = false;
                 t2_head_i = -1;
+                if (tr_vm3d_vsync_patched)
+                    tr_aot_cap.ineligible = true;
+            }
         }
         if (t2_head_i >= 0 && t2_rp_ok) {
             for (u8 k = 0; k < t2_rp.ic_cnt && k < T2_MAX_IC_SITES; k++)
@@ -6345,6 +6360,30 @@ static bool tr_dse_read_va(void *opaque, uint64_t va, void *out, size_t len) {
     return true;
 }
 
+static void tr_vm3d_vsync_check_insn(u64 rip, Insn *in) {
+    if (__builtin_expect(!dse_vm3d_vsync_fix_enabled() || tr_cpl != 0 || tr_compat ||
+                         (walk_paging_flags & TR_WALK_LEGACY32) || tr_t2_mode, 1))
+        return;
+    bool is_site1 = (in->op == OP_CMOV && in->cc == 6 && in->sz == 8 &&
+                     in->next == rip + 4 && in->reg == 0 && in->rm == 1);
+    bool is_site2 = (in->op == OP_JCC && in->cc == 14 && in->next == rip + 2 && in->imm == 0x1f);
+    if (__builtin_expect(!is_site1 && !is_site2, 1))
+        return;
+    uint8_t local[4] = {0};
+    size_t len = is_site1 ? 4U : 2U;
+    if (!tr_dse_read_va(NULL, rip, local, len))
+        return;
+    if (!dse_vm3d_vsync_patch_insn(tr_cpl, tr_compat, rip, local, len, tr_dse_read_va, NULL))
+        return;
+    if (is_site1 && local[2] == 0x47u) {
+        in->cc = 7; // cmova rax, rcx (cc_reads[6] == cc_reads[7] == F_C | F_Z)
+    } else if (is_site2 && local[0] == 0x7Du) {
+        in->cc = 13; // jge +0x1f
+        in->reads = F_N | F_V;
+    }
+    tr_vm3d_vsync_patched = true;
+}
+
 static void tr_dse_invalidate_gva_locked(uint64_t gva) {
     if (!hblocks)
         return;
@@ -6726,7 +6765,8 @@ void tr_translate_prepare(void) {
     }
 
     // ---- Lock-Free Persistent AOT Fast Path (mmap disk + lock-free stage table + seqlock frame hash) ----
-    if (tr_aot_active && aot_cache && ps->have_gpa0 && ps->frame0 < cfg.ram_size) {
+    if (tr_aot_active && aot_cache && ps->have_gpa0 && ps->frame0 < cfg.ram_size &&
+        dse_vm3d_vsync_fix_enabled() == tr_aot_vm3d_vsync_fix) {
         ps->aot_page_hash = aot_hash_frame_cached(aot_cache, ps->frame0, ram_at(ps->frame0));
         ps->aot_have_page_hash = true;
         AotKey akey = {
@@ -6814,6 +6854,7 @@ void tr_translate_prepare(void) {
     bool inner_lookahead = false;
     int inner_saved_cnt = 0, inner_limit = 0;
     u64 inner_saved_pc = 0, inner_saved_hi = 0, inner_target = 0;
+    tr_vm3d_vsync_patched = false;
     do {
         if (crossed_t2_probe && pc >= page + 8192ULL - 15ULL)
             break;
@@ -6835,6 +6876,7 @@ void tr_translate_prepare(void) {
         }
         u64 prev_fetch_hi = fetch_hi;
         x86_decode(pc, &list[count]);
+        tr_vm3d_vsync_check_insn(pc, &list[count]);
         Insn *in = &list[count];
         if (in->op == OP_BAD && in->why && !strcmp(in->why, "FETCH_FAULT")) {
             if (crossed_t2_probe || inner_lookahead)
@@ -6977,6 +7019,7 @@ void tr_translate_prepare(void) {
                     &ps->sdelta, &ceo);
     u32 emitted_words = (u32)(tr_cc - ps->code);
     bool aot_ok = tr_aot_active && tr_aot_cap.active && !tr_aot_cap.ineligible && !ceo.t2_no_aot &&
+                  !tr_vm3d_vsync_patched &&
                   ps->frame1 == ~0ULL && ps->frame0 < cfg.ram_size &&
                   ps->aot_have_page_hash && fetch_lo >= page && fetch_hi <= page + 4096;
     if (aot_ok)
@@ -7011,7 +7054,7 @@ void tr_translate_prepare(void) {
     ps->code_words = emitted_words;
     ps->pcm_count = ceo.pcm_written;
     ps->aot_record_eligible = aot_ok;
-    ps->t2_has_loop = (ceo.t2_head_i >= 0 && ceo.t2_patch_off != ~0U && ceo.t2_rp_ok);
+    ps->t2_has_loop = !tr_vm3d_vsync_patched && (ceo.t2_head_i >= 0 && ceo.t2_patch_off != ~0U && ceo.t2_rp_ok);
     ps->t2_rp_ok = ceo.t2_rp_ok;
     ps->t2_rp = ceo.t2_rp;
     if (ps->t2_has_loop && ps->t2_rp_ok)
@@ -7713,7 +7756,8 @@ retry_rekey:
     // ---- Persistent AOT Cache Fast Path (single-page content hash lookup + ASLR relocation) ----
     u64 aot_page_hash = 0;
     bool aot_have_page_hash = false;
-    if (tr_aot_active && aot_cache && !single && !dse_no_aot && !hot_smc && have_gpa0 && res.frames[0] < cfg.ram_size && !cfg.profile_compile_inputs) {
+    if (tr_aot_active && aot_cache && !single && !dse_no_aot && !hot_smc && have_gpa0 && res.frames[0] < cfg.ram_size &&
+        !cfg.profile_compile_inputs && dse_vm3d_vsync_fix_enabled() == tr_aot_vm3d_vsync_fix) {
         aot_page_hash = aot_hash_frame_cached(aot_cache, res.frames[0], ram_at(res.frames[0]));
         aot_have_page_hash = true;
         AotKey akey = {
@@ -7837,6 +7881,7 @@ retry_rekey:
     bool inner_lookahead = false;
     int inner_saved_cnt = 0, inner_limit = 0;
     u64 inner_saved_pc = 0, inner_saved_hi = 0, inner_target = 0;
+    tr_vm3d_vsync_patched = false;
     do {
         if (crossed_t2_probe && pc >= page + 8192ULL - 15ULL)
             break;
@@ -7854,6 +7899,7 @@ retry_rekey:
         }
         u64 prev_fetch_hi = fetch_hi;
         x86_decode(pc, &list[count]);
+        tr_vm3d_vsync_check_insn(pc, &list[count]);
         Insn *in = &list[count];
         if (in->op == OP_BAD && in->why && !strcmp(in->why, "FETCH_FAULT")) {
             if (crossed_t2_probe || inner_lookahead)
@@ -7997,6 +8043,8 @@ retry_rekey:
         return res;
     }
 
+    if (tr_vm3d_vsync_patched)
+        dse_no_aot = true;
     Insn *last = &list[count - 1];
     bool hot_smc1 = !single && res.frames[1] != ~0ULL && frame_allows_hot_smc(res.frames[1], cpl, tr_compat);
     bool any_hot_smc = hot_smc || hot_smc1;
@@ -8012,7 +8060,8 @@ retry_rekey:
     tr_peel_phase_lo = 0;
     tr_ad_page = ~0ULL;
     u32 *start = tr_cc;
-    if (tr_aot_active && !single && !dse_no_aot && !any_hot_smc && res.frames[1] == ~0ULL && !cfg.profile_compile_inputs) {
+    if (tr_aot_active && !single && !dse_no_aot && !any_hot_smc && res.frames[1] == ~0ULL &&
+        !cfg.profile_compile_inputs && dse_vm3d_vsync_fix_enabled() == tr_aot_vm3d_vsync_fix) {
         tr_aot_block_start = start;
         aot_capture_begin(&tr_aot_cap);
     } else {
@@ -8023,6 +8072,10 @@ retry_rekey:
     u32 map0 = *pcm_cursor_p;
     if (native_dag && !single && !any_hot_smc && count > 0 && count < MAX_INSNS && res.frames[1] == ~0ULL) {
         expand_forward_dag(list, &count, key, rip, page);
+        if (tr_vm3d_vsync_patched) {
+            dse_no_aot = true;
+            tr_aot_cap.ineligible = true;
+        }
         insn_total = count;
         last = &list[count - 1];
         fallthrough_end = !is_uncond_term_op(last->op);
@@ -8125,7 +8178,7 @@ retry_rekey:
     bool t2_rp_ok = false;
     bool t2_no_aot = (res.frames[1] != ~0ULL);
     cur_t2_ic_cnt = 0;
-    if (!single && !any_hot_smc && (cpl == 3 || t2_eager_mode()) &&
+    if (!single && !any_hot_smc && !dse_no_aot && (cpl == 3 || t2_eager_mode()) &&
         res.frames[0] != ~0ULL && res.frames[0] < cfg.ram_size &&
         !tr_precise_flags && !cfg.all_flags_live && !cfg.profile_compile_inputs) {
         if (res.frames[1] == ~0ULL) {
@@ -8146,8 +8199,14 @@ retry_rekey:
         }
         if (t2_head_i >= 0 && !t2_rp_ok) {
             t2_rp_ok = t2_build_region_pages(list, count, tgt_idx, t2_head_i, view, page, res.frames[0], res.frames[1], cpl, &t2_rp);
-            if (!t2_rp_ok)
+            if (!t2_rp_ok || tr_vm3d_vsync_patched) {
+                t2_rp_ok = false;
                 t2_head_i = -1;
+                if (tr_vm3d_vsync_patched) {
+                    dse_no_aot = true;
+                    tr_aot_cap.ineligible = true;
+                }
+            }
         }
         if (t2_head_i >= 0 && t2_rp_ok) {
             if (t2_rp.n_pages > 1 || t2_rp.ic_cnt > 0) {
@@ -9070,7 +9129,7 @@ retry_rekey:
         }
     }
     if (tr_aot_active && aot_cache && tr_aot_cap.active) {
-        if (!tr_aot_cap.ineligible && !t2_no_aot && !single && res.frames[1] == ~0ULL && res.frames[0] < cfg.ram_size &&
+        if (!tr_aot_cap.ineligible && !t2_no_aot && !tr_vm3d_vsync_patched && !single && res.frames[1] == ~0ULL && res.frames[0] < cfg.ram_size &&
             aot_have_page_hash && fetch_lo >= page && fetch_hi <= page + 4096) {
             AotBlockView rec;
             memset(&rec, 0, sizeof rec);
@@ -9846,6 +9905,7 @@ void tr_init(const TrConfig *config) {
     t2_init(&cfg, ctx_ptr, cc_base);
     tr_profile_init_mem(cfg.priv, cfg.ram, cfg.ram_size, cfg.ram_below_4g, ctx_ptr, NULL);
     dse_compat_init(cfg.priv, cfg.ram, cfg.ram_size, cfg.ram_below_4g, ctx_ptr, tr_dse_on_mode_change, NULL);
+    tr_aot_vm3d_vsync_fix = dse_vm3d_vsync_fix_enabled();
 
     // Optional persistent AOT code cache (default OFF unless LC_HVDBT_AOT_CACHE=<path>).
     if (aot_cache) {
@@ -9879,6 +9939,7 @@ void tr_init(const TrConfig *config) {
         if (x87_nonres_fast()) modes |= AOT_PROCESS_X87_FAST;
         if (tr_no_x87_res) modes |= AOT_PROCESS_NO_X87_RES;
         if (tr_no_x87_fold) modes |= AOT_PROCESS_NO_X87_FOLD;
+        if (tr_aot_vm3d_vsync_fix) modes |= TR_AOT_PROCESS_VM3D_VSYNC_FIX;
         aot_abi_hash = aot_compute_abi_hash(stamp, modes);
         aot_stubs.va[AOT_STUB_LOOKUP] = tr_stub_lookup;
         aot_stubs.va[AOT_STUB_RET_MISS] = tr_stub_ret_miss;
