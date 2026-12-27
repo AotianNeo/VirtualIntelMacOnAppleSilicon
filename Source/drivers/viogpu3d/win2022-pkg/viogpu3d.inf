@@ -6,7 +6,7 @@ Signature="$Windows NT$"
 Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%RHEL%
-DriverVer=12/27/2026,100.6.101.58075
+DriverVer=12/27/2026,100.6.101.58074
 CatalogFile=viogpu3d.cat
 PnpLockdown     = 1
 
