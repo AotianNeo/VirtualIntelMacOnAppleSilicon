@@ -1274,24 +1274,23 @@ bool aot_save(AotCache *c) {
 
     // 2. Collect surviving entries from immutable mmap'd disk file WITHOUT holding c->lock!
     // Note: aot_record() already skips keys present in disk_map, so staged and disk keys are disjoint.
-    if (c->disk_map && c->disk_index) {
-        for (uint32_t i = 0; i < c->disk_buckets; i++) {
-            uint64_t off = c->disk_index[i].rec_off;
-            if (!off)
-                continue;
-            AotBlockView dv;
-            if (!aot_unpack_record(c->disk_map, c->disk_size, off, false, &dv))
-                continue;
-            uint64_t kh = c->disk_index[i].key_hash;
-            size_t rsz = aot_record_disk_size(dv.code_words, dv.pcm_count, dv.reloc_count, dv.has_t2_meta ? 1U : 0U);
-            AotEmitItem it = { c->disk_map + off, rsz, kh, dv.priority };
-            if (dv.priority >= AOT_PRIO_PINNED)
-                pin_items[pin_n++] = it;
-            else if (dv.priority >= AOT_PRIO_TIER2)
-                t2_items[t2_n++] = it;
-            else
-                t1_items[t1_n++] = it;
-        }
+    // Read them in file order, newest first, so that a full cache drops its oldest blocks. In index
+    // order it would drop the highest hash slots at every save, until the low ones are one solid run
+    // that every insert and every lookup miss has to walk.
+    uint64_t off = c->disk_payload_off;
+    for (uint32_t i = 0; c->disk_map && i < c->disk_entry_count; i++) {
+        AotBlockView dv;
+        if (!aot_unpack_record(c->disk_map, c->disk_size, off, false, &dv))
+            break;
+        size_t rsz = aot_record_disk_size(dv.code_words, dv.pcm_count, dv.reloc_count, dv.has_t2_meta ? 1U : 0U);
+        AotEmitItem it = { c->disk_map + off, rsz, aot_hash_key(&dv.key), dv.priority };
+        if (dv.priority >= AOT_PRIO_PINNED)
+            pin_items[pin_n++] = it;
+        else if (dv.priority >= AOT_PRIO_TIER2)
+            t2_items[t2_n++] = it;
+        else
+            t1_items[t1_n++] = it;
+        off += rsz;
     }
 
     // Strict persistence order: AOT_PRIO_PINNED > AOT_PRIO_TIER2 > AOT_PRIO_TIER1.

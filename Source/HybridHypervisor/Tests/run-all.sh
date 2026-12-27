@@ -18,6 +18,14 @@ else
     fail=1
 fi
 rm -f "$policy/hlt-poll"
+if clang -O2 -Wl,-dead_strip -I"$here/../Sources/CEngine" -I"$here/../Sources/CEngine/include" \
+    "$here/test-aot-save-full.c" -o "$policy/aot-save-full" && "$policy/aot-save-full"; then
+    echo "pass saving a full AOT cache"
+else
+    echo "FAIL saving a full AOT cache"
+    fail=1
+fi
+rm -f "$policy/aot-save-full"
 if clang -O2 -Wall -Wextra -Werror "$here/compat-segment-policy.c" -o "$policy/check" && "$policy/check"; then
     echo "pass supervisor/user segment policies"
 else
