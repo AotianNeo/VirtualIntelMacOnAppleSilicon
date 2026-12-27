@@ -6874,27 +6874,31 @@ bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t ri
     int key = block_key(view, cr3, cpl, rip);
     out->key = key;
 
-    if (!single && !tr_compat &&
-        __builtin_expect(dse_compat_needs_slow_path(cpl, rip) || vm3d_hwvsync_needs_slow_path(cpl, rip), 0)) {
-        uint64_t dse_new_gvas[16];
-        size_t dse_new_cnt = 0;
-        if (dse_compat_needs_slow_path(cpl, rip) &&
-            dse_compat_discover_at_va(cpl, rip, tr_dse_read_va, NULL, dse_new_gvas, 16, &dse_new_cnt)) {
-            for (size_t di = 0; di < dse_new_cnt; di++)
-                tr_dse_invalidate_gva_locked(dse_new_gvas[di]);
+    if (!single && !tr_compat) {
+        bool dse_slow = dse_compat_needs_slow_path(cpl, rip);
+        bool hw_slow = vm3d_hwvsync_needs_slow_path(cpl, rip);
+        if (__builtin_expect(dse_slow || hw_slow, 0)) {
+            uint64_t dse_new_gvas[16];
+            size_t dse_new_cnt = 0;
+            if (dse_slow &&
+                dse_compat_discover_at_va(cpl, rip, tr_dse_read_va, NULL, dse_new_gvas, 16, &dse_new_cnt)) {
+                for (size_t di = 0; di < dse_new_cnt; di++)
+                    tr_dse_invalidate_gva_locked(dse_new_gvas[di]);
+            }
+            if (hw_slow &&
+                vm3d_hwvsync_discover_at_va(cpl, rip, tr_dse_read_va, NULL, dse_new_gvas, 16, &dse_new_cnt)) {
+                for (size_t di = 0; di < dse_new_cnt; di++)
+                    tr_vm3d_invalidate_page_locked(dse_new_gvas[di]);
+            }
+            if ((dse_slow && dse_compat_match_hook(rip, NULL)) ||
+                (hw_slow && vm3d_hwvsync_match_hook(rip, NULL))) {
+                *out = do_translate(key, view, cr3, cpl, rip, false);
+                if (!out->key)
+                    out->key = key;
+                return true;
+            }
+            // Non-hook block: fall through to map_find() so already-translated blocks stay cached.
         }
-        if (vm3d_hwvsync_needs_slow_path(cpl, rip) &&
-            vm3d_hwvsync_discover_at_va(cpl, rip, tr_dse_read_va, NULL, dse_new_gvas, 16, &dse_new_cnt)) {
-            for (size_t di = 0; di < dse_new_cnt; di++)
-                tr_vm3d_invalidate_page_locked(dse_new_gvas[di]);
-        }
-        if (dse_compat_match_hook(rip, NULL) || vm3d_hwvsync_match_hook(rip, NULL)) {
-            *out = do_translate(key, view, cr3, cpl, rip, false);
-            if (!out->key)
-                out->key = key;
-            return true;
-        }
-        // Non-hook block: fall through to map_find() so already-translated blocks stay cached.
     }
 
     if (!single) {
