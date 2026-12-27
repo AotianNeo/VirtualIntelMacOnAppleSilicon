@@ -6450,10 +6450,30 @@ static TrResult tr_dse_emit_ret0_block(int key, int view, int cpl, u64 rip,
     res.key = uncached ? (int)DSE_UNCACHED_KEY : key;
 
     u32 *start = tr_cc;
+    // Defensive capacity check alongside tr_needs_flush() before mutating code cache, pc_map, or hblocks.
+    if (cur_part == 0 && p0_ring_enabled) {
+        u32 *slot_end = cc_base + engine_p0_slot_word_base(alloc_slot) + P0_SLOT_WORDS;
+        if (start + 64 > slot_end ||
+            p0_block_count[alloc_slot] >= P0_BLOCKS_PER_SLOT ||
+            p0_pcmap_used[alloc_slot] >= (alloc_slot + 1U) * P0_PCMAP_PER_SLOT) {
+            res.needs_flush = true;
+            return res;
+        }
+    } else {
+        u32 first_map = cur_part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
+        u64 lim = cur_part == 1 && cc_limit >= CC_SIZE ? CC_SIZE - (4ULL << 20) : cc_limit;
+        u32 *part_end = cc_base + cur_part * CC_PART2_WORD + (u32)(lim / 4ULL);
+        if (start + 64 > part_end ||
+            hblock_count[cur_part] >= PART_BLOCKS_MAX(cur_part) ||
+            pc_map_used[cur_part] >= first_map + PCMAP_ENTRIES) {
+            res.needs_flush = true;
+            return res;
+        }
+    }
     u64 base_va = tr_cc_va(start);
     bool use_l1 = use_native_l1(cpl, tr_compat);
     u64 ret_miss_va = use_l1 ? STUB(PRIV_VA + OFF_STUBS + STUB_OFF_RET_MISS_L1) : STUB(tr_stub_ret_miss);
-    size_t nwords = dse_emit_return_success_stub(start, 64, base_va, ret_miss_va);
+    size_t nwords = dse_emit_return_success_stub_ex(start, 64, base_va, ret_miss_va, tr_compat);
     if (!nwords)
         return res;
     tr_cc = start + nwords;
@@ -7578,7 +7598,7 @@ retry_rekey:
     res.frames[0] = have_gpa0 ? (gpa0 & ~0xfffULL) : ~0ULL;
     bool dse_no_aot = false;
     bool dse_uncached = false;
-    if (__builtin_expect(!single && dse_compat_enabled() && cpl == 0 && have_gpa0, 0)) {
+    if (__builtin_expect(!single && dse_compat_enabled() && cpl == 0 && !tr_compat && have_gpa0, 0)) {
         uint64_t dse_new_gvas[16];
         size_t dse_new_cnt = 0;
         if (dse_compat_discover_at_va(cpl, rip, tr_dse_read_va, NULL, dse_new_gvas, 16, &dse_new_cnt)) {
@@ -7603,12 +7623,13 @@ retry_rekey:
                             tr_dse_invalidate_gva_locked(dse_new_gvas[di]);
                     }
                 } else {
-                    DseDecision dec = dse_compat_eval_call(&dse_hook,
-                                                           caller ? caller->x[1] : 0,
-                                                           caller ? caller->x[2] : 0,
-                                                           caller ? caller->x[8] : 0,
-                                                           caller ? caller->x[9] : 0,
-                                                           tr_dse_read_va, NULL);
+                    DseDecision dec = dse_compat_eval_call_ex(&dse_hook,
+                                                              caller ? caller->x[1] : 0,
+                                                              caller ? caller->x[2] : 0,
+                                                              caller ? caller->x[8] : 0,
+                                                              caller ? caller->x[9] : 0,
+                                                              caller ? caller->x[4] : 0,
+                                                              tr_dse_read_va, NULL);
                     uint64_t cached_allow = 0, cached_pass = 0;
                     dse_compat_lookup_stub((u32)cur_part, (u32)key, rip, &cached_allow, &cached_pass);
                     if (dec == DSE_DECISION_ALLOW) {

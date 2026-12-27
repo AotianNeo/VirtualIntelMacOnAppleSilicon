@@ -23,14 +23,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define DSE_MAX_MODULES 64U
+#define DSE_MAX_MODULES 256U
 #define DSE_MAX_HOOKS 64U
 #define DSE_MAX_WHITELIST 32U
 #define DSE_MAX_STUB_CACHE 64U
 #define DSE_MAX_PE_SIZE (64U << 20)
+#define DSE_MAX_WIN_CERT_SIZE (16U << 20)
 #define DSE_MAX_SCAN_IMAGE (32U << 20)
 #define DSE_MAX_WALK_PAGES 8192U
 #define DSE_RETRY_STRIDE 32U
+
+#define DSE_CALG_SHA_256 0x0000800Cu
+#define DSE_WIN_CERT_REV_2_0 0x0200u
 
 #define DSE_STATUS_IMAGE_HASH_INVALID 0xC0000428u
 #define DSE_STATUS_IMAGE_CERT_EXPIRED 0xC0000605u
@@ -92,11 +96,11 @@ static DseInvalidateFn g_inval_cb;
 static void *g_inval_opaque;
 
 static DseModuleRec g_modules[DSE_MAX_MODULES];
-static uint32_t g_module_count; // atomic
+static uint32_t g_module_count; // guarded by g_dse_lock
 static uint32_t g_module_next;
 
 static DseHookEntry g_hooks[DSE_MAX_HOOKS];
-static uint32_t g_hook_count; // atomic
+static uint32_t g_hook_count; // guarded by g_dse_lock
 
 static uint8_t g_cert_hashes[DSE_MAX_WHITELIST][32];
 static uint32_t g_cert_hash_count;
@@ -104,11 +108,12 @@ static uint8_t g_image_hashes[DSE_MAX_WHITELIST][32];
 static uint32_t g_image_hash_count;
 
 static DseStubRec g_stubs[DSE_MAX_STUB_CACHE];
-static uint32_t g_stub_count; // atomic
+static uint32_t g_stub_count; // guarded by g_dse_lock
 static uint32_t g_stub_next;
 
 static uint64_t g_ci_base;
 static uint64_t g_se_ci_callbacks_gva;
+static uint64_t g_runtime_gen; // incremented on init/reset under g_dse_lock
 
 static uint64_t g_stat_modules_scanned;
 static uint64_t g_stat_hooks_registered;
@@ -307,8 +312,28 @@ static void sync_all_ctx_mode(uint32_t mode) {
 
 void dse_compat_sync_ctx_mode(void *ctx) {
     if (!ctx) return;
-    uint32_t m = __atomic_load_n(&g_dse_mode, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_dse_lock);
+    uint32_t m = __atomic_load_n(&g_dse_mode, __ATOMIC_RELAXED);
     __atomic_store_n(&((EngineCtx *)ctx)->dse_compat_mode, m, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_dse_lock);
+}
+
+static void reset_stubs_locked(void) {
+    g_stub_count = 0;
+    g_stub_next = 0;
+    memset(g_stubs, 0, sizeof g_stubs);
+}
+
+static void reset_runtime_locked(void) {
+    g_runtime_gen++;
+    g_module_count = 0;
+    g_module_next = 0;
+    g_hook_count = 0;
+    reset_stubs_locked();
+    memset(g_modules, 0, sizeof g_modules);
+    memset(g_hooks, 0, sizeof g_hooks);
+    g_ci_base = 0;
+    g_se_ci_callbacks_gva = 0;
 }
 
 void dse_compat_init(void *priv, const void *ram, uint64_t ram_size, uint64_t ram_below_4g,
@@ -321,16 +346,7 @@ void dse_compat_init(void *priv, const void *ram, uint64_t ram_size, uint64_t ra
     g_ctx0 = (EngineCtx *)ctx0;
     g_inval_cb = inval_cb;
     g_inval_opaque = inval_opaque;
-    memset(g_modules, 0, sizeof g_modules);
-    memset(g_hooks, 0, sizeof g_hooks);
-    memset(g_stubs, 0, sizeof g_stubs);
-    __atomic_store_n(&g_module_count, 0u, __ATOMIC_RELEASE);
-    g_module_next = 0;
-    __atomic_store_n(&g_hook_count, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_stub_count, 0u, __ATOMIC_RELEASE);
-    g_stub_next = 0;
-    g_ci_base = 0;
-    g_se_ci_callbacks_gva = 0;
+    reset_runtime_locked();
     g_stat_modules_scanned = 0;
     g_stat_hooks_registered = 0;
     g_stat_calls_allowed = 0;
@@ -349,24 +365,13 @@ void dse_compat_init_from_env(void) {
 
 void dse_compat_reset_runtime(void) {
     pthread_mutex_lock(&g_dse_lock);
-    memset(g_modules, 0, sizeof g_modules);
-    memset(g_hooks, 0, sizeof g_hooks);
-    memset(g_stubs, 0, sizeof g_stubs);
-    __atomic_store_n(&g_module_count, 0u, __ATOMIC_RELEASE);
-    g_module_next = 0;
-    __atomic_store_n(&g_hook_count, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_stub_count, 0u, __ATOMIC_RELEASE);
-    g_stub_next = 0;
-    g_ci_base = 0;
-    g_se_ci_callbacks_gva = 0;
+    reset_runtime_locked();
     pthread_mutex_unlock(&g_dse_lock);
 }
 
 void dse_compat_flush_stubs(void) {
     pthread_mutex_lock(&g_dse_lock);
-    memset(g_stubs, 0, sizeof g_stubs);
-    __atomic_store_n(&g_stub_count, 0u, __ATOMIC_RELEASE);
-    g_stub_next = 0;
+    reset_stubs_locked();
     pthread_mutex_unlock(&g_dse_lock);
 }
 
@@ -374,7 +379,7 @@ uint32_t dse_compat_get_mode(void) {
     return __atomic_load_n(&g_dse_mode, __ATOMIC_RELAXED);
 }
 
-void dse_compat_set_mode(uint32_t mode) {
+static void set_mode_impl(uint32_t mode, EngineCtx *ctx) {
     if (mode > DSE_MODE_PERMISSIVE)
         mode = DSE_MODE_OFF;
     uint64_t inval_list[DSE_MAX_HOOKS];
@@ -385,12 +390,11 @@ void dse_compat_set_mode(uint32_t mode) {
     uint32_t old = __atomic_load_n(&g_dse_mode, __ATOMIC_RELAXED);
     __atomic_store_n(&g_dse_mode, mode, __ATOMIC_RELEASE);
     sync_all_ctx_mode(mode);
+    if (ctx)
+        __atomic_store_n(&ctx->dse_compat_mode, mode, __ATOMIC_RELEASE);
     if (old != mode) {
-        memset(g_stubs, 0, sizeof g_stubs);
-        __atomic_store_n(&g_stub_count, 0u, __ATOMIC_RELEASE);
-        g_stub_next = 0;
-        uint32_t hc = __atomic_load_n(&g_hook_count, __ATOMIC_RELAXED);
-        for (uint32_t i = 0; i < hc && n_inval < DSE_MAX_HOOKS; i++)
+        reset_stubs_locked();
+        for (uint32_t i = 0; i < g_hook_count && n_inval < DSE_MAX_HOOKS; i++)
             inval_list[n_inval++] = g_hooks[i].gva;
         cb = g_inval_cb;
         opaque = g_inval_opaque;
@@ -400,6 +404,14 @@ void dse_compat_set_mode(uint32_t mode) {
         for (size_t i = 0; i < n_inval; i++)
             cb(opaque, inval_list[i]);
     }
+}
+
+void dse_compat_set_mode(uint32_t mode) {
+    set_mode_impl(mode, NULL);
+}
+
+void dse_compat_set_mode_for_ctx(uint32_t mode, void *ctx) {
+    set_mode_impl(mode, (EngineCtx *)ctx);
 }
 
 void dse_compat_clear_whitelist(void) {
@@ -441,7 +453,7 @@ bool dse_compat_add_image_sha256(const uint8_t sha256[32]) {
     return ok;
 }
 
-// ---- Lock-free fast-path predicates ----
+// ---- Fast-path predicates (OFF mode is a single lock-free relaxed load) ----
 
 bool dse_compat_enabled(void) {
     return __atomic_load_n(&g_dse_mode, __ATOMIC_RELAXED) != DSE_MODE_OFF;
@@ -450,39 +462,44 @@ bool dse_compat_enabled(void) {
 bool dse_compat_match_hook(uint64_t rip, DseHookEntry *out) {
     if (!dse_compat_enabled())
         return false;
-    uint32_t n = __atomic_load_n(&g_hook_count, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < n; i++) {
-        uint64_t gva = __atomic_load_n(&g_hooks[i].gva, __ATOMIC_ACQUIRE);
-        if (gva == rip) {
+    bool hit = false;
+    pthread_mutex_lock(&g_dse_lock);
+    for (uint32_t i = 0; i < g_hook_count; i++) {
+        if (g_hooks[i].gva == rip) {
             if (out)
                 *out = g_hooks[i];
-            return true;
+            hit = true;
+            break;
         }
     }
-    return false;
+    pthread_mutex_unlock(&g_dse_lock);
+    return hit;
 }
 
 bool dse_compat_needs_slow_path(int cpl, uint64_t rip) {
     if (!dse_compat_enabled() || cpl != 0)
         return false;
-    if (dse_compat_match_hook(rip, NULL))
-        return true;
+    pthread_mutex_lock(&g_dse_lock);
+    for (uint32_t i = 0; i < g_hook_count; i++) {
+        if (g_hooks[i].gva == rip) {
+            pthread_mutex_unlock(&g_dse_lock);
+            return true;
+        }
+    }
     // If inside an already-scanned module with no pending retry, stay on the fast parallel path.
-    uint32_t mc = __atomic_load_n(&g_module_count, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < mc; i++) {
-        if (!__atomic_load_n(&g_modules[i].valid, __ATOMIC_ACQUIRE))
+    for (uint32_t i = 0; i < g_module_count; i++) {
+        if (!g_modules[i].valid)
             continue;
         uint64_t base = g_modules[i].base;
         uint64_t end = base + (uint64_t)g_modules[i].size;
         if (rip >= base && rip < end) {
-            if (__atomic_load_n(&g_modules[i].pending_retry, __ATOMIC_RELAXED))
-                return true;
-            if (g_modules[i].kind == DSE_MOD_CI &&
-                __atomic_load_n(&g_se_ci_callbacks_gva, __ATOMIC_ACQUIRE) != 0)
-                return true;
-            return false;
+            bool slow = g_modules[i].pending_retry != 0 ||
+                        (g_modules[i].kind == DSE_MOD_CI && g_se_ci_callbacks_gva != 0);
+            pthread_mutex_unlock(&g_dse_lock);
+            return slow;
         }
     }
+    pthread_mutex_unlock(&g_dse_lock);
     // Unscanned CPL=0 region: route once through single-lock discovery.
     return true;
 }
@@ -490,21 +507,24 @@ bool dse_compat_needs_slow_path(int cpl, uint64_t rip) {
 bool dse_compat_is_stub_arm(uint64_t arm) {
     if (!arm || !dse_compat_enabled())
         return false;
-    uint32_t n = __atomic_load_n(&g_stub_count, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < n; i++) {
-        if (!__atomic_load_n(&g_stubs[i].valid, __ATOMIC_ACQUIRE))
+    bool hit = false;
+    pthread_mutex_lock(&g_dse_lock);
+    for (uint32_t i = 0; i < g_stub_count; i++) {
+        if (!g_stubs[i].valid)
             continue;
-        if (g_stubs[i].allow_arm == arm || g_stubs[i].pass_arm == arm)
-            return true;
+        if (g_stubs[i].allow_arm == arm || g_stubs[i].pass_arm == arm) {
+            hit = true;
+            break;
+        }
     }
-    return false;
+    pthread_mutex_unlock(&g_dse_lock);
+    return hit;
 }
 
 void dse_compat_record_stub(uint32_t part, uint32_t key, uint64_t rip,
                             uint64_t allow_arm, uint64_t pass_arm) {
     pthread_mutex_lock(&g_dse_lock);
-    uint32_t n = __atomic_load_n(&g_stub_count, __ATOMIC_RELAXED);
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < g_stub_count; i++) {
         if (g_stubs[i].valid && g_stubs[i].part == part && g_stubs[i].key == key && g_stubs[i].rip == rip) {
             if (allow_arm) g_stubs[i].allow_arm = allow_arm;
             if (pass_arm) g_stubs[i].pass_arm = pass_arm;
@@ -513,9 +533,8 @@ void dse_compat_record_stub(uint32_t part, uint32_t key, uint64_t rip,
         }
     }
     uint32_t slot;
-    if (n < DSE_MAX_STUB_CACHE) {
-        slot = n;
-        __atomic_store_n(&g_stub_count, n + 1U, __ATOMIC_RELEASE);
+    if (g_stub_count < DSE_MAX_STUB_CACHE) {
+        slot = g_stub_count++;
     } else {
         slot = g_stub_next++ % DSE_MAX_STUB_CACHE;
     }
@@ -524,15 +543,14 @@ void dse_compat_record_stub(uint32_t part, uint32_t key, uint64_t rip,
     g_stubs[slot].rip = rip;
     g_stubs[slot].allow_arm = allow_arm;
     g_stubs[slot].pass_arm = pass_arm;
-    __atomic_store_n(&g_stubs[slot].valid, 1u, __ATOMIC_RELEASE);
+    g_stubs[slot].valid = 1u;
     pthread_mutex_unlock(&g_dse_lock);
 }
 
 bool dse_compat_lookup_stub(uint32_t part, uint32_t key, uint64_t rip,
                             uint64_t *allow_arm, uint64_t *pass_arm) {
     pthread_mutex_lock(&g_dse_lock);
-    uint32_t n = __atomic_load_n(&g_stub_count, __ATOMIC_RELAXED);
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < g_stub_count; i++) {
         if (g_stubs[i].valid && g_stubs[i].part == part && g_stubs[i].key == key && g_stubs[i].rip == rip) {
             if (allow_arm) *allow_arm = g_stubs[i].allow_arm;
             if (pass_arm) *pass_arm = g_stubs[i].pass_arm;
@@ -999,36 +1017,59 @@ static bool scan_winload(const PeAccessor *acc, DseHookEntry *out, size_t max_ou
     return filter_rva != 0 || validate_rva != 0;
 }
 
+static size_t read_va_prefix(const PeAccessor *acc, uint32_t rva, uint8_t *dst,
+                             size_t max_len, size_t chunk_sz, bool *out_truncated) {
+    size_t got = 0;
+    bool trunc = false;
+    while (got < max_len) {
+        size_t take = max_len - got < chunk_sz ? max_len - got : chunk_sz;
+        if (!pe_acc_read(acc, rva + (uint32_t)got, dst + got, take)) {
+            trunc = true;
+            break;
+        }
+        got += take;
+    }
+    if (out_truncated) *out_truncated = trunc;
+    return got;
+}
+
 static bool scan_ci_init_callbacks(const PeAccessor *acc, uint32_t ci_init_rva,
                                    uint32_t *out_hdr_rva, uint32_t *out_data_rva,
                                    bool *out_incomplete) {
     *out_hdr_rva = 0;
     *out_data_rva = 0;
     uint8_t stub[0x60];
-    if (!pe_acc_read(acc, ci_init_rva, stub, sizeof stub)) {
+    bool stub_trunc = false;
+    size_t stub_len = read_va_prefix(acc, ci_init_rva, stub, sizeof stub, 16, &stub_trunc);
+    if (stub_len < 5) {
         if (out_incomplete) *out_incomplete = true;
         return false;
     }
-    // Check CiInitialize itself and any direct E8 callees within its first 0x60 bytes (e.g. CipInitialize).
+    // Check CiInitialize itself and any direct E8 callees within its first stub_len bytes (e.g. CipInitialize).
     uint32_t cands[8];
     size_t ncands = 0;
     cands[ncands++] = ci_init_rva;
-    for (size_t i = 0; i + 5 <= sizeof stub && ncands < 8; i++) {
+    for (size_t i = 0; i + 5 <= stub_len && ncands < 8; i++) {
         if (stub[i] != 0xE8) continue;
         int32_t rel = rd_i32(stub + i + 1);
         int64_t tgt = (int64_t)(ci_init_rva + i + 5) + rel;
         if (tgt > 0 && (uint64_t)tgt < acc->pe->size_of_image && pe_rva_is_exec(acc->pe, (uint32_t)tgt))
             cands[ncands++] = (uint32_t)tgt;
     }
+    bool any_trunc = stub_trunc;
     for (size_t c = 0; c < ncands; c++) {
         uint8_t body[0x600];
-        if (!pe_acc_read(acc, cands[c], body, sizeof body)) {
-            if (out_incomplete) *out_incomplete = true;
+        bool body_trunc = false;
+        size_t body_len = read_va_prefix(acc, cands[c], body, sizeof body, 64, &body_trunc);
+        if (body_len < 14) {
+            any_trunc = true;
             continue;
         }
+        if (body_trunc)
+            any_trunc = true;
         uint32_t h_rva = 0, d_rva = 0;
-        for (size_t i = 0; i + 14 <= sizeof body; i++) {
-            // Match `lea rax/rcx/rdx/..., [rip+disp32]` (48 8D ModRM where mod=00, rm=101).
+        for (size_t i = 0; i + 14 <= body_len; i++) {
+            // Match `lea rax/rcx/rdx/..., [rip+disp32]` (48/4C 8D ModRM where mod=00, rm=101).
             if (body[i] != 0x48 && body[i] != 0x4C)
                 continue;
             if (body[i + 1] != 0x8D)
@@ -1061,6 +1102,8 @@ static bool scan_ci_init_callbacks(const PeAccessor *acc, uint32_t ci_init_rva,
             return true;
         }
     }
+    if (any_trunc && out_incomplete)
+        *out_incomplete = true;
     return false;
 }
 
@@ -1128,7 +1171,7 @@ static size_t register_hooks_locked(const DseHookEntry *hooks, size_t n,
                                     uint64_t *new_gvas, size_t max_new) {
     size_t added = 0;
     for (size_t i = 0; i < n; i++) {
-        uint32_t hc = __atomic_load_n(&g_hook_count, __ATOMIC_RELAXED);
+        uint32_t hc = g_hook_count;
         bool exists = false;
         for (uint32_t j = 0; j < hc; j++) {
             if (g_hooks[j].gva == hooks[i].gva) {
@@ -1138,18 +1181,17 @@ static size_t register_hooks_locked(const DseHookEntry *hooks, size_t n,
         }
         if (exists || hc >= DSE_MAX_HOOKS)
             continue;
-        g_hooks[hc].image_base = hooks[i].image_base;
-        g_hooks[hc].image_size = hooks[i].image_size;
-        g_hooks[hc].rva = hooks[i].rva;
-        g_hooks[hc].kind = hooks[i].kind;
-        g_hooks[hc].module = hooks[i].module;
-        __atomic_store_n(&g_hooks[hc].gva, hooks[i].gva, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_hook_count, hc + 1U, __ATOMIC_RELEASE);
+        g_hooks[hc] = hooks[i];
+        g_hook_count = hc + 1U;
         g_stat_hooks_registered++;
         if (new_gvas && added < max_new)
             new_gvas[added++] = hooks[i].gva;
     }
     return added;
+}
+
+static bool is_pinned_module_kind(uint32_t kind) {
+    return kind == DSE_MOD_WINLOAD || kind == DSE_MOD_CI || kind == DSE_MOD_NTOSKRNL;
 }
 
 void dse_compat_note_ci_callbacks(uint64_t ci_base, uint64_t se_ci_callbacks_gva,
@@ -1158,12 +1200,12 @@ void dse_compat_note_ci_callbacks(uint64_t ci_base, uint64_t se_ci_callbacks_gva
     if (out_new_count) *out_new_count = 0;
     if (!se_ci_callbacks_gva || !read_va) return;
     pthread_mutex_lock(&g_dse_lock);
+    uint64_t gen = g_runtime_gen;
     if (ci_base) g_ci_base = ci_base;
-    __atomic_store_n(&g_se_ci_callbacks_gva, se_ci_callbacks_gva, __ATOMIC_RELEASE);
+    g_se_ci_callbacks_gva = se_ci_callbacks_gva;
     uint64_t base = g_ci_base;
     uint32_t mod_sz = 0;
-    uint32_t mc = __atomic_load_n(&g_module_count, __ATOMIC_RELAXED);
-    for (uint32_t i = 0; i < mc; i++) {
+    for (uint32_t i = 0; i < g_module_count; i++) {
         if (g_modules[i].valid && g_modules[i].kind == DSE_MOD_CI && g_modules[i].base == base) {
             mod_sz = g_modules[i].size;
             break;
@@ -1191,9 +1233,13 @@ void dse_compat_note_ci_callbacks(uint64_t ci_base, uint64_t se_ci_callbacks_gva
     if (nf == 0) return;
 
     pthread_mutex_lock(&g_dse_lock);
+    if (gen != g_runtime_gen || g_se_ci_callbacks_gva != se_ci_callbacks_gva) {
+        pthread_mutex_unlock(&g_dse_lock);
+        return;
+    }
     size_t added = register_hooks_locked(found, nf, new_gvas, max_new);
     if (added > 0)
-        __atomic_store_n(&g_se_ci_callbacks_gva, 0ULL, __ATOMIC_RELEASE);
+        g_se_ci_callbacks_gva = 0ULL;
     pthread_mutex_unlock(&g_dse_lock);
     if (out_new_count) *out_new_count = added;
 }
@@ -1204,8 +1250,15 @@ bool dse_compat_discover_at_va(int cpl, uint64_t va, DseReadFn read_va, void *re
     if (!dse_compat_enabled() || cpl != 0 || !read_va)
         return false;
 
-    // Poll dynamic SeCiCallbacks if CiInitialize was observed without static callback extraction.
-    uint64_t pending_cb = __atomic_load_n(&g_se_ci_callbacks_gva, __ATOMIC_ACQUIRE);
+    // Check pending dynamic SeCiCallbacks and module cache atomically under g_dse_lock.
+    uint64_t pending_cb = 0;
+    uint64_t retry_base = 0;
+    uint64_t gen = 0;
+    pthread_mutex_lock(&g_dse_lock);
+    gen = g_runtime_gen;
+    pending_cb = g_se_ci_callbacks_gva;
+    pthread_mutex_unlock(&g_dse_lock);
+
     if (pending_cb) {
         size_t added = 0;
         dse_compat_note_ci_callbacks(0, pending_cb, read_va, read_opaque, new_gvas, max_new, &added);
@@ -1215,11 +1268,9 @@ bool dse_compat_discover_at_va(int cpl, uint64_t va, DseReadFn read_va, void *re
         }
     }
 
-    // Check module cache first.
-    uint64_t retry_base = 0;
     pthread_mutex_lock(&g_dse_lock);
-    uint32_t mc = __atomic_load_n(&g_module_count, __ATOMIC_RELAXED);
-    for (uint32_t i = 0; i < mc; i++) {
+    gen = g_runtime_gen;
+    for (uint32_t i = 0; i < g_module_count; i++) {
         DseModuleRec *m = &g_modules[i];
         if (!m->valid) continue;
         if (va >= m->base && va < m->base + (uint64_t)m->size) {
@@ -1284,31 +1335,43 @@ bool dse_compat_discover_at_va(int cpl, uint64_t va, DseReadFn read_va, void *re
         scan_ci(&acc, found, 16, &nf, &incomplete);
 
     pthread_mutex_lock(&g_dse_lock);
+    if (gen != g_runtime_gen) {
+        pthread_mutex_unlock(&g_dse_lock);
+        return false;
+    }
     uint32_t slot = DSE_MAX_MODULES;
-    mc = __atomic_load_n(&g_module_count, __ATOMIC_RELAXED);
-    for (uint32_t i = 0; i < mc; i++) {
+    for (uint32_t i = 0; i < g_module_count; i++) {
         if (g_modules[i].valid && g_modules[i].base == mod_base) {
             slot = i;
             break;
         }
     }
     if (slot == DSE_MAX_MODULES) {
-        if (mc < DSE_MAX_MODULES) {
-            slot = mc;
-            __atomic_store_n(&g_module_count, mc + 1U, __ATOMIC_RELEASE);
+        if (g_module_count < DSE_MAX_MODULES) {
+            slot = g_module_count++;
         } else {
-            slot = g_module_next++ % DSE_MAX_MODULES;
+            // Never evict pinned WINLOAD/CI/NTOSKRNL slots under driver churn.
+            for (uint32_t off = 0; off < DSE_MAX_MODULES; off++) {
+                uint32_t cand = (g_module_next + off) % DSE_MAX_MODULES;
+                if (!is_pinned_module_kind(g_modules[cand].kind)) {
+                    slot = cand;
+                    g_module_next = (cand + 1U) % DSE_MAX_MODULES;
+                    break;
+                }
+            }
         }
-        g_stat_modules_scanned++;
+        if (slot < DSE_MAX_MODULES)
+            g_stat_modules_scanned++;
     }
-    g_modules[slot].base = mod_base;
-    g_modules[slot].size = pe.size_of_image;
-    g_modules[slot].timestamp = pe.timestamp;
-    g_modules[slot].kind = (uint32_t)kind;
-    __atomic_store_n(&g_modules[slot].pending_retry,
-                     (kind == DSE_MOD_WINLOAD || kind == DSE_MOD_CI) && (incomplete || nf == 0) ? 1u : 0u,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&g_modules[slot].valid, 1u, __ATOMIC_RELEASE);
+    if (slot < DSE_MAX_MODULES) {
+        g_modules[slot].base = mod_base;
+        g_modules[slot].size = pe.size_of_image;
+        g_modules[slot].timestamp = pe.timestamp;
+        g_modules[slot].kind = (uint32_t)kind;
+        g_modules[slot].pending_retry =
+            (kind == DSE_MOD_WINLOAD || kind == DSE_MOD_CI) && (incomplete || nf == 0) ? 1u : 0u;
+        g_modules[slot].valid = 1u;
+    }
     if (kind == DSE_MOD_CI)
         g_ci_base = mod_base;
 
@@ -1749,6 +1812,9 @@ bool dse_compat_verify_pe_whitelist(const uint8_t *pe, size_t pe_len, const char
 
 static bool try_eval_guest_pe(uint64_t va, uint64_t sz_hint, DseReadFn read_va, void *read_opaque) {
     if (!va || !read_va) return false;
+    uint8_t sig[2];
+    if (!read_va(read_opaque, va, sig, sizeof sig) || sig[0] != 'M' || sig[1] != 'Z')
+        return false;
     uint8_t hdr[4096];
     if (!read_va(read_opaque, va, hdr, sizeof hdr))
         return false;
@@ -1769,10 +1835,56 @@ static bool try_eval_guest_pe(uint64_t va, uint64_t sz_hint, DseReadFn read_va, 
     return ok;
 }
 
-DseDecision dse_compat_eval_call(const DseHookEntry *hook,
-                                 uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
-                                 DseReadFn read_va, void *read_opaque) {
-    (void)r9;
+// Win11 26H2/25H2 CI!CiCheckSignedFile(DigestBuffer=RCX, DigestSize=RDX, DigestAlgId=R8D,
+//                                       WinCert=R9, [RSP+0x28]=WinCertSize, ...).
+static bool try_eval_ci_signed_file(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                                    uint64_t rsp, DseReadFn read_va, void *read_opaque) {
+    if (!rcx || !r9 || !rsp || !read_va)
+        return false;
+    if ((rdx & 0xFFFFFFFFULL) != 32ULL || (r8 & 0xFFFFFFFFULL) != DSE_CALG_SHA_256)
+        return false;
+    uint8_t auth_sha256[32];
+    if (!read_va(read_opaque, rcx, auth_sha256, sizeof auth_sha256))
+        return false;
+    uint8_t sz_raw[4];
+    if (!read_va(read_opaque, rsp + 0x28ULL, sz_raw, sizeof sz_raw))
+        return false;
+    uint32_t win_cert_sz = rd_u32(sz_raw);
+    if (win_cert_sz < 12u || win_cert_sz > DSE_MAX_WIN_CERT_SIZE)
+        return false;
+    uint8_t wc_hdr[8];
+    if (!read_va(read_opaque, r9, wc_hdr, sizeof wc_hdr))
+        return false;
+    uint32_t dw_len = rd_u32(wc_hdr);
+    uint16_t w_rev = rd_u16(wc_hdr + 4);
+    uint16_t w_type = rd_u16(wc_hdr + 6);
+    if (w_rev != DSE_WIN_CERT_REV_2_0 || w_type != DSE_WIN_CERT_TYPE_PKCS7 ||
+        dw_len <= 8u || dw_len > win_cert_sz)
+        return false;
+
+    uint8_t cert_wl[DSE_MAX_WHITELIST][32];
+    uint32_t cert_wl_n = 0;
+    pthread_mutex_lock(&g_dse_lock);
+    cert_wl_n = g_cert_hash_count;
+    memcpy(cert_wl, g_cert_hashes, (size_t)cert_wl_n * 32);
+    pthread_mutex_unlock(&g_dse_lock);
+    if (cert_wl_n == 0)
+        return false;
+
+    size_t p7_len = (size_t)dw_len - 8u;
+    uint8_t *p7 = malloc(p7_len);
+    if (!p7)
+        return false;
+    bool ok = false;
+    if (read_va(read_opaque, r9 + 8ULL, p7, p7_len))
+        ok = pkcs7_verify_authenticode(p7, p7_len, auth_sha256, cert_wl, cert_wl_n, NULL);
+    free(p7);
+    return ok;
+}
+
+DseDecision dse_compat_eval_call_ex(const DseHookEntry *hook,
+                                    uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                                    uint64_t rsp, DseReadFn read_va, void *read_opaque) {
     uint32_t mode = dse_compat_get_mode();
     if (!hook || mode == DSE_MODE_OFF)
         return DSE_DECISION_PASSTHROUGH;
@@ -1794,27 +1906,45 @@ DseDecision dse_compat_eval_call(const DseHookEntry *hook,
         allow = false;
         break;
     case DSE_HOOK_CI_CHECK_SIGNED_FILE:
-        // CiCheckSignedFile(ImageBase=RCX, ImageSize=RDX, ...)
-        allow = try_eval_guest_pe(rcx, rdx & 0xFFFFFFFFULL, read_va, read_opaque);
+        // Primary real Win11 26H2/25H2 5-arg signature:
+        //   (DigestBuffer=RCX, DigestSize=32, DigestAlgId=0x800C, WinCert=R9, [RSP+0x28]=WinCertSize)
+        if ((rdx & 0xFFFFFFFFULL) == 32ULL && r9 != 0 && rsp != 0) {
+            allow = try_eval_ci_signed_file(rcx, rdx, r8, r9, rsp, read_va, read_opaque);
+        } else if ((rdx & 0xFFFFFFFFULL) >= 0x100ULL && (rdx & 0xFFFFFFFFULL) <= DSE_MAX_PE_SIZE) {
+            // Raw PE fallback for synthetic/legacy callers where (RCX=ImageBase, RDX=ImageSize).
+            allow = try_eval_guest_pe(rcx, rdx & 0xFFFFFFFFULL, read_va, read_opaque);
+        }
         break;
     case DSE_HOOK_CI_VERIFY_HASH_IN_CATALOG:
-        // CiVerifyHashInCatalog(Hash=RCX, HashLen=RDX, ...)
-        if (rcx && (rdx & 0xFFFFFFFFULL) == 32 && read_va) {
+        // CiVerifyHashInCatalog(Hash=RCX, HashLen=RDX, AlgId=R8D, ...)
+        if (rcx && (rdx & 0xFFFFFFFFULL) == 32ULL && read_va) {
             uint8_t digest[32];
             if (read_va(read_opaque, rcx, digest, 32))
                 allow = dse_compat_verify_digest_whitelist(digest, 32);
         }
         break;
     case DSE_HOOK_WINLOAD_VALIDATE_IMAGE_HASH:
-        // ImgpValidateImageHash(FileName=RCX, ImageBase=RDX, ImageSize=R8D, ...)
+        // ImgpValidateImageHash(FileName=RCX, ImageBase=RDX, ImageSize=R8D, 0)
         allow = try_eval_guest_pe(rdx, r8 & 0xFFFFFFFFULL, read_va, read_opaque);
         break;
     case DSE_HOOK_CI_VALIDATE_IMAGE_HEADER:
     case DSE_HOOK_CI_VALIDATE_IMAGE_DATA: {
-        // Inspect direct PE pointer candidates (RCX, RDX) safely without faulting.
-        allow = try_eval_guest_pe(rcx, rdx & 0xFFFFFFFFULL, read_va, read_opaque);
-        if (!allow && rdx >= 0xFFFF800000000000ULL)
-            allow = try_eval_guest_pe(rdx, r8 & 0xFFFFFFFFULL, read_va, read_opaque);
+        // Real Win11 26H2/25H2 contract (verified against ci.dll 0x5c800 / 0x94c20 and
+        // ntoskrnl!SeValidateImageHeader):
+        //   - CiValidateImageHeader: RCX=PFILE_OBJECT, RDX=MappedImageHeader (section-aligned,
+        //     DataDirectory[4] file offset is NOT mapped), R8D=ImageSize, [RSP+0x70]=OutSigningLevel
+        //     (pre-set to 1), [RSP+0x80]=OutPolicyInfo (pre-zeroed NULL), [RSP+0x88]=OutStatus (0).
+        //     Internally calls CipValidateFileObject rather than exported CiCheckSignedFile.
+        //   - CiValidateImageData: RCX=ContextStruct* (flags at [rcx], sub-struct at [rcx+0x10]).
+        // In permissive mode returning 0 is safe because SeValidateImageHeader pre-initializes
+        // out-params. In whitelist mode, only allow if an argument genuinely points to a complete
+        // raw PE buffer passing Authenticode/hash verification; otherwise pass through to CI.dll.
+        uint64_t sz_c = rdx & 0xFFFFFFFFULL;
+        uint64_t sz_d = r8 & 0xFFFFFFFFULL;
+        if (rcx && sz_c >= 0x100ULL && sz_c <= DSE_MAX_PE_SIZE)
+            allow = try_eval_guest_pe(rcx, sz_c, read_va, read_opaque);
+        if (!allow && rdx >= 0xFFFF800000000000ULL && sz_d >= 0x100ULL && sz_d <= DSE_MAX_PE_SIZE)
+            allow = try_eval_guest_pe(rdx, sz_d, read_va, read_opaque);
         break;
     }
     default:
@@ -1829,17 +1959,26 @@ DseDecision dse_compat_eval_call(const DseHookEntry *hook,
     return allow ? DSE_DECISION_ALLOW : DSE_DECISION_PASSTHROUGH;
 }
 
+DseDecision dse_compat_eval_call(const DseHookEntry *hook,
+                                 uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                                 DseReadFn read_va, void *read_opaque) {
+    return dse_compat_eval_call_ex(hook, rcx, rdx, r8, r9, 0, read_va, read_opaque);
+}
+
 // ---- ARM64 translation-layer stub emitter & atomic patch helper ----
 
-size_t dse_emit_return_success_stub(uint32_t *out, size_t cap_words,
-                                    uint64_t stub_va, uint64_t ret_miss_va) {
+size_t dse_emit_return_success_stub_ex(uint32_t *out, size_t cap_words,
+                                       uint64_t stub_va, uint64_t ret_miss_va,
+                                       bool compat32) {
     if (!out || cap_words < 7)
         return 0;
     size_t n = 0;
-    out[n++] = 0xAA1F03E0u; // mov  x0, xzr              (RAX = STATUS_SUCCESS = 0)
-    out[n++] = 0xF8408490u; // ldr  x16, [x4], #8        (pop guest return RIP into x16, RSP += 8)
+    out[n++] = 0xAA1F03E0u; // mov  x0, xzr              (RAX/EAX = STATUS_SUCCESS = 0)
+    out[n++] = compat32
+        ? 0xB8404490u       // ldr  w16, [x4], #4        (compat32: pop EIP, ESP += 4; matches translate.c)
+        : 0xF8408490u;      // ldr  x16, [x4], #8        (64-bit: pop RIP, RSP += 8)
     out[n++] = 0xA8C17B51u; // ldp  x17, x30, [x26], #16 (pop shadow return stack entry)
-    out[n++] = 0xCA100231u; // eor  x17, x17, x16        (0 iff prediction matches guest RIP)
+    out[n++] = 0xCA100231u; // eor  x17, x17, x16        (0 iff prediction matches guest RIP/EIP)
     out[n++] = 0xB5000051u; // cbnz x17, +8              (mismatch -> branch to ret_miss)
     out[n++] = 0xD65F03C0u; // ret  x30                  (fast predicted return)
     if (ret_miss_va != 0) {
@@ -1860,6 +1999,11 @@ size_t dse_emit_return_success_stub(uint32_t *out, size_t cap_words,
     }
     sys_icache_invalidate(out, n * sizeof(uint32_t));
     return n;
+}
+
+size_t dse_emit_return_success_stub(uint32_t *out, size_t cap_words,
+                                    uint64_t stub_va, uint64_t ret_miss_va) {
+    return dse_emit_return_success_stub_ex(out, cap_words, stub_va, ret_miss_va, false);
 }
 
 bool dse_patch_entry_branch(uint32_t *entry, uint64_t entry_va, uint64_t target_va) {

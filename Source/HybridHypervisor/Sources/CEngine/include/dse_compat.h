@@ -81,6 +81,7 @@ void dse_compat_flush_stubs(void);
 
 uint32_t dse_compat_get_mode(void);
 void dse_compat_set_mode(uint32_t mode);
+void dse_compat_set_mode_for_ctx(uint32_t mode, void *ctx);
 void dse_compat_sync_ctx_mode(void *ctx);
 
 bool dse_compat_add_cert_sha256(const uint8_t sha256[32]);
@@ -110,11 +111,17 @@ bool dse_compat_verify_digest_whitelist(const uint8_t *digest, size_t digest_len
 DseDecision dse_compat_eval_call(const DseHookEntry *hook,
                                  uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
                                  DseReadFn read_va, void *read_opaque);
+DseDecision dse_compat_eval_call_ex(const DseHookEntry *hook,
+                                    uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                                    uint64_t rsp, DseReadFn read_va, void *read_opaque);
 
 // Host ARM64 translation-layer stub emission & atomic entry patching.
 // Returns words written (0 if insufficient capacity).
 size_t dse_emit_return_success_stub(uint32_t *out, size_t cap_words,
                                     uint64_t stub_va, uint64_t ret_miss_va);
+size_t dse_emit_return_success_stub_ex(uint32_t *out, size_t cap_words,
+                                       uint64_t stub_va, uint64_t ret_miss_va,
+                                       bool compat32);
 bool dse_patch_entry_branch(uint32_t *entry, uint64_t entry_va, uint64_t target_va);
 
 // Per-(part, key, rip) trampoline cache for whitelist mode (prevents code-cache growth).

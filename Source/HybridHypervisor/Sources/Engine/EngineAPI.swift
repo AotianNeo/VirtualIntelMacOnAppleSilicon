@@ -252,8 +252,7 @@ public func engine_set_spec_msrs(_ h: OpaquePointer, _ archCapabilities: UInt64,
 
 @_cdecl("engine_set_dse_compat_mode")
 public func engine_set_dse_compat_mode(_ h: OpaquePointer, _ mode: UInt32) {
-    dse_compat_set_mode(mode)
-    dse_compat_sync_ctx_mode(handle(h).engine.ctx)
+    dse_compat_set_mode_for_ctx(mode, handle(h).engine.ctx)
 }
 
 @_cdecl("engine_get_dse_compat_mode")
