@@ -104,6 +104,10 @@ bool dse_compat_scan_pe_buffer(const uint8_t *pe, size_t pe_len, uint64_t image_
 void dse_compat_note_ci_callbacks(uint64_t ci_base, uint64_t se_ci_callbacks_gva,
                                   DseReadFn read_va, void *read_opaque,
                                   uint64_t *new_gvas, size_t max_new, size_t *out_new_count);
+// Returns true once CI.dll's lazy initialization (discovered dynamically from CiValidateImageHeader)
+// has completed so permissive mode never leaves internal LIST_ENTRY/ERESOURCE globals NULL.
+bool dse_compat_ci_ready_for_stub(uint64_t ci_base, uint64_t ci_hdr_rva,
+                                  DseReadFn read_va, void *read_opaque);
 
 // Whitelist policy evaluation (read-only).
 bool dse_compat_verify_pe_whitelist(const uint8_t *pe, size_t pe_len, const char **out_reason);
@@ -129,6 +133,7 @@ void dse_compat_record_stub(uint32_t part, uint32_t key, uint64_t rip,
                             uint64_t allow_arm, uint64_t pass_arm);
 bool dse_compat_lookup_stub(uint32_t part, uint32_t key, uint64_t rip,
                             uint64_t *allow_arm, uint64_t *pass_arm);
+void dse_compat_evict_stubs_for_rip(uint64_t rip);
 
 void dse_compat_get_stats(DseCompatStats *out);
 

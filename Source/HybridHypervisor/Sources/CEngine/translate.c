@@ -6384,6 +6384,19 @@ static void tr_dse_invalidate_gva_locked(uint64_t gva) {
     }
     if (killed)
         code_published();
+    dse_compat_evict_stubs_for_rip(gva);
+}
+
+static bool tr_dse_stub_arm_live(int part, uint64_t arm) {
+    if (!arm || !cc_base || (arm & 3ULL) != 0 || arm < PRIV_VA + OFF_CC || (part != 0 && part != 1))
+        return false;
+    uint64_t off_words = (arm - (PRIV_VA + OFF_CC)) / 4ULL;
+    uint64_t lo = (uint64_t)part * CC_PART2_WORD;
+    uint64_t hi = lo + CC_SIZE / 4ULL;
+    if (off_words < lo || off_words >= hi)
+        return false;
+    u32 insn = __atomic_load_n(cc_base + off_words, __ATOMIC_ACQUIRE);
+    return insn != WORD_DEAD && insn != 0;
 }
 
 static void tr_dse_sync_pending_inval_locked(void) {
@@ -6549,11 +6562,20 @@ bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t ri
     int key = block_key(view, cr3, cpl, rip);
     out->key = key;
 
-    if (!single && __builtin_expect(dse_compat_needs_slow_path(cpl, rip), 0)) {
-        *out = do_translate(key, view, cr3, cpl, rip, false);
-        if (!out->key)
-            out->key = key;
-        return true;
+    if (!single && !tr_compat && __builtin_expect(dse_compat_needs_slow_path(cpl, rip), 0)) {
+        uint64_t dse_new_gvas[16];
+        size_t dse_new_cnt = 0;
+        if (dse_compat_discover_at_va(cpl, rip, tr_dse_read_va, NULL, dse_new_gvas, 16, &dse_new_cnt)) {
+            for (size_t di = 0; di < dse_new_cnt; di++)
+                tr_dse_invalidate_gva_locked(dse_new_gvas[di]);
+        }
+        if (dse_compat_match_hook(rip, NULL)) {
+            *out = do_translate(key, view, cr3, cpl, rip, false);
+            if (!out->key)
+                out->key = key;
+            return true;
+        }
+        // Non-hook block: fall through to map_find() so already-translated blocks stay cached.
     }
 
     if (!single) {
@@ -7612,7 +7634,27 @@ retry_rekey:
             dse_no_aot = true;
             uint32_t dse_mode = dse_compat_get_mode();
             if (dse_mode == DSE_MODE_PERMISSIVE && dse_hook.kind != DSE_HOOK_CI_INITIALIZE) {
-                return tr_dse_emit_ret0_block(key, view, cpl, rip, res.frames[0], alloc_slot, false);
+                if (dse_hook.kind == DSE_HOOK_CI_VALIDATE_IMAGE_HEADER &&
+                    !dse_compat_ci_ready_for_stub(dse_hook.image_base, dse_hook.rva, tr_dse_read_va, NULL)) {
+                    // Win11 CI.dll runs one-time lazy init inside CiValidateImageHeader (e.g. list head
+                    // at +0x46828 and ERESOURCE at +0x46840); pass through until initialized.
+                    uint64_t cached_allow = 0, cached_pass = 0;
+                    dse_compat_lookup_stub((u32)cur_part, (u32)key, rip, &cached_allow, &cached_pass);
+                    if (cached_pass && !tr_dse_stub_arm_live(cur_part, cached_pass)) {
+                        dse_compat_evict_stubs_for_rip(rip);
+                        cached_pass = 0;
+                    }
+                    if (cached_pass) {
+                        res.arm = cached_pass;
+                        res.key = (int)DSE_UNCACHED_KEY;
+                        return res;
+                    }
+                    dse_uncached = true;
+                } else {
+                    if (dse_hook.kind == DSE_HOOK_CI_VALIDATE_IMAGE_HEADER)
+                        dse_compat_evict_stubs_for_rip(rip);
+                    return tr_dse_emit_ret0_block(key, view, cpl, rip, res.frames[0], alloc_slot, false);
+                }
             }
             if (dse_mode == DSE_MODE_WHITELIST) {
                 EngineCtx *caller = tr_dse_find_caller_ctx(view, cr3, rip);
@@ -7634,6 +7676,14 @@ retry_rekey:
                                                               tr_dse_read_va, NULL);
                     uint64_t cached_allow = 0, cached_pass = 0;
                     dse_compat_lookup_stub((u32)cur_part, (u32)key, rip, &cached_allow, &cached_pass);
+                    if ((cached_allow && !tr_dse_stub_arm_live(cur_part, cached_allow)) ||
+                        (cached_pass && !tr_dse_stub_arm_live(cur_part, cached_pass))) {
+                        // Block was killed/poisoned with WORD_DEAD (e.g. SMC/PT zap/invalidation);
+                        // evict stale stub entries so SVC_DEAD can never loop back into HC_TRANSLATE.
+                        dse_compat_evict_stubs_for_rip(rip);
+                        cached_allow = 0;
+                        cached_pass = 0;
+                    }
                     if (dec == DSE_DECISION_ALLOW) {
                         if (cached_allow) {
                             res.arm = cached_allow;

@@ -337,11 +337,16 @@ static void test_whitelist_real_and_synthetic(void) {
     dse_compat_init(NULL, NULL, 0, 0, NULL, test_inval_cb, NULL);
     dse_compat_set_mode(DSE_MODE_WHITELIST);
 
-    const char *sys_path = "/Users/admin/.gemini/antigravity/scratch/viogpu3d-neptune-macos-pack/drivers/win2022-pkg/viogpu3d.sys";
-    const char *cer_path = "/Users/admin/.gemini/antigravity/scratch/viogpu3d-neptune-macos-pack/drivers/win2022-pkg/viogpu_test.cer";
+    const char *repo_sys = "/Users/admin/.gemini/antigravity/scratch/ChimeraVM-wt-qemu/Source/drivers/viogpu3d/win2022-pkg/viogpu3d.sys";
+    const char *repo_cer = "/Users/admin/.gemini/antigravity/scratch/ChimeraVM-wt-qemu/Source/drivers/viogpu3d/win2022-pkg/viogpu_test.cer";
+    const char *pack_sys = "/Users/admin/.gemini/antigravity/scratch/viogpu3d-neptune-macos-pack/drivers/win2022-pkg/viogpu3d.sys";
+    const char *pack_cer = "/Users/admin/.gemini/antigravity/scratch/viogpu3d-neptune-macos-pack/drivers/win2022-pkg/viogpu_test.cer";
     size_t sys_len = 0, cer_len = 0;
-    uint8_t *sys_buf = load_file(sys_path, &sys_len);
-    uint8_t *cer_buf = load_file(cer_path, &cer_len);
+    uint8_t *sys_buf = load_file(repo_sys, &sys_len);
+    bool using_repo_sys = (sys_buf != NULL);
+    if (!sys_buf) sys_buf = load_file(pack_sys, &sys_len);
+    uint8_t *cer_buf = load_file(repo_cer, &cer_len);
+    if (!cer_buf) cer_buf = load_file(pack_cer, &cer_len);
     if (!sys_buf || !cer_buf) {
         printf("SKIP viogpu3d.sys whitelist test (driver files absent)\n");
         free(sys_buf); free(cer_buf);
@@ -353,7 +358,8 @@ static void test_whitelist_real_and_synthetic(void) {
     dse_sha256(cer_buf, cer_len, cer_sha);
     dse_sha256(sys_buf, sys_len, sys_sha);
     assert(memcmp(cer_sha, DSE_VIOGPU_TEST_CERT_SHA256, 32) == 0);
-    assert(memcmp(sys_sha, DSE_VIOGPU_WIN2022_SYS_SHA256, 32) == 0);
+    if (using_repo_sys)
+        assert(memcmp(sys_sha, DSE_VIOGPU_WIN2022_SYS_SHA256, 32) == 0);
 
     // 1. Default pre-seeded whitelist matches real win2022 viogpu3d.sys.
     const char *reason = NULL;
@@ -469,7 +475,8 @@ static void test_whitelist_real_and_synthetic(void) {
     assert(dse_compat_eval_call_ex(&ci_check_hook, dig_va, 32, 0x800Cu, wc_va, rsp_va, multi_read_va, &mmg) == DSE_DECISION_PASSTHROUGH);
     free(bad_wc);
 
-    // 7c. Win11 CiValidateImageHeader / Data with PFILE_OBJECT + mapped PE header must NOT misclassify in whitelist mode.
+    // 7c. Win11 CiValidateImageHeader / Data with PFILE_OBJECT + mapped PE header must NOT misclassify in whitelist mode
+    // and must fast-reject without copying multi-MB mapped sections (at most 2 header/cert peeks).
     dse_compat_seed_default_whitelist();
     size_t mapped_sys_sz = 0;
     uint8_t *mapped_sys = map_pe_image(sys_buf, sys_len, &mapped_sys_sz);
@@ -577,9 +584,23 @@ static void test_real_win11_binaries(void) {
     assert(dse_compat_match_hook(mg_ci.image_base + 0x5c800ULL, NULL));
     assert(dse_compat_match_hook(mg_ci.image_base + 0x94c20ULL, NULL));
 
+    // Bug #2 regression: Win11 26H2 CI.dll lazy init (LIST_ENTRY at +0x46828 inside CiValidateImageHeader -> 0x55a1c).
+    // Must stay false while Flink == 0, then return true after lazy init populates Flink + 2 calls complete.
+    uint64_t ci_base = mg_ci.image_base;
+    dse_compat_reset_runtime();
+    uint64_t saved_flink = 0, zero_flink = 0;
+    memcpy(&saved_flink, ci_img + 0x46828, 8);
+    memcpy(ci_img + 0x46828, &zero_flink, 8);
+    assert(!dse_compat_ci_ready_for_stub(ci_base, 0x5c800u, mock_read_va, &mg_ci));
+    assert(!dse_compat_ci_ready_for_stub(ci_base, 0x5c800u, mock_read_va, &mg_ci));
+    uint64_t init_flink = ci_base + 0x46828ULL;
+    memcpy(ci_img + 0x46828, &init_flink, 8);
+    assert(!dse_compat_ci_ready_for_stub(ci_base, 0x5c800u, mock_read_va, &mg_ci)); // call #1 post-init waits for SMP safety
+    assert(dse_compat_ci_ready_for_stub(ci_base, 0x5c800u, mock_read_va, &mg_ci));  // call #2+ ready to stub!
+    memcpy(ci_img + 0x46828, &saved_flink, 8); // restore ci_img before RAM immutability SHA-256 check
+
     // Test dynamic SeCiCallbacks fallback directly.
     dse_compat_reset_runtime();
-    uint64_t ci_base = mg_ci.image_base;
     // Register CI module first with paged-out CiInitialize page so static extraction misses.
     mg_ci.skip_page = true;
     mg_ci.skip_va = ci_base + 0x559c0ULL;
@@ -597,15 +618,46 @@ static void test_real_win11_binaries(void) {
     assert(n_new == 2);
     assert(dse_compat_match_hook(fn_hdr, NULL) && dse_compat_match_hook(fn_data, NULL));
 
-    // Stub cache & mode-change invalidation check.
+    // Bug #1 regression: re-noting SeCiCallbacks when hooks are already registered (added == 0)
+    // must clear g_se_ci_callbacks_gva immediately so non-hook ci.dll blocks stay on the fast path.
+    dse_compat_note_ci_callbacks(ci_base, mg_cb.image_base, mock_read_va, &mg_cb, new_gvas, 16, &n_new);
+    assert(n_new == 0);
+    assert(!dse_compat_needs_slow_path(0, ci_base + 0x2000ULL));
+
+    // Bug #1 regression: invalid/unreadable SeCiCallbacks AND persistently incomplete module must both
+    // clear after bounded retries (no permanent slow-path livelock).
+    dse_compat_reset_runtime();
+    mg_ci.skip_page = true;
+    mg_ci.skip_va = ci_base + 0x559c0ULL;
+    dse_compat_discover_at_va(0, ci_base + 0x1000ULL, mock_read_va, &mg_ci, new_gvas, 16, &n_new);
+    uint8_t bad_cb[0x30];
+    memset(bad_cb, 0, sizeof bad_cb);
+    MockGuest mg_bad_cb = { .base_ptr = bad_cb, .image_base = 0xFFFFF801AA000000ULL, .image_size = sizeof bad_cb };
+    for (int t = 0; t < 20; t++)
+        dse_compat_note_ci_callbacks(ci_base, mg_bad_cb.image_base, mock_read_va, &mg_bad_cb, new_gvas, 16, &n_new);
+    for (int t = 0; t < 520; t++)
+        dse_compat_discover_at_va(0, ci_base + 0x2000ULL, mock_read_va, &mg_ci, new_gvas, 16, &n_new);
+    mg_ci.skip_page = false;
+    assert(!dse_compat_needs_slow_path(0, ci_base + 0x2000ULL));
+
+    // Restore valid hooks before stub-cache & mode-change invalidation check.
+    dse_compat_note_ci_callbacks(ci_base, mg_cb.image_base, mock_read_va, &mg_cb, new_gvas, 16, &n_new);
+    assert(n_new == 2);
+
+    // Stub cache, per-RIP eviction, & mode-change invalidation check.
     dse_compat_record_stub(0, 1, fn_hdr, 0xF00000010000ULL, 0xF00000010040ULL);
+    dse_compat_record_stub(0, 1, fn_data, 0xF00000011000ULL, 0xF00000011040ULL);
     assert(dse_compat_is_stub_arm(0xF00000010000ULL));
     assert(dse_compat_is_stub_arm(0xF00000010040ULL));
     uint64_t aa = 0, pa = 0;
     assert(dse_compat_lookup_stub(0, 1, fn_hdr, &aa, &pa) && aa == 0xF00000010000ULL && pa == 0xF00000010040ULL);
+    dse_compat_evict_stubs_for_rip(fn_hdr);
+    assert(!dse_compat_lookup_stub(0, 1, fn_hdr, &aa, &pa));
+    assert(!dse_compat_is_stub_arm(0xF00000010000ULL));
+    assert(dse_compat_lookup_stub(0, 1, fn_data, &aa, &pa) && aa == 0xF00000011000ULL);
     dse_compat_set_mode(DSE_MODE_OFF);
     assert(!dse_compat_enabled());
-    assert(!dse_compat_is_stub_arm(0xF00000010000ULL));
+    assert(!dse_compat_is_stub_arm(0xF00000011000ULL));
     assert(g_inval_cnt >= 2);
 
     // Byte-for-byte guest RAM immutability assertion.
@@ -748,6 +800,11 @@ static void test_pinning_reset_and_short_ci(void) {
     assert(!dse_compat_needs_slow_path(0, mg_short.image_base + 0x1300ULL));
 
     // 3. g_runtime_gen reset guard: reset inside read_va during note_ci_callbacks must abort stale hook write-back.
+    dse_compat_reset_runtime();
+    mg_short.skip_page = true;
+    mg_short.skip_va = mg_short.image_base + 0x1200ULL;
+    (void)dse_compat_discover_at_va(0, mg_short.image_base + 0x1000ULL, mock_read_va, &mg_short, new_gvas, 16, &n_new);
+    mg_short.skip_page = false;
     uint8_t fake_cb[0x118];
     memset(fake_cb, 0, sizeof fake_cb);
     uint32_t cb_sz = 0x118;
