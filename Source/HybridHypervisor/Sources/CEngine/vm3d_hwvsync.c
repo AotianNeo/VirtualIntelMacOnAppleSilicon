@@ -299,6 +299,7 @@ static void reset_stubs_locked(void) {
 static void hook_pages_begin_write_locked(void) {
     uint64_t seq = __atomic_load_n(&g_hook_page_seq, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hook_page_seq, seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
 static void hook_pages_end_write_locked(void) {
