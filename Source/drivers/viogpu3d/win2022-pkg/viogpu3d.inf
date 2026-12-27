@@ -6,7 +6,7 @@ Signature="$Windows NT$"
 Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%RHEL%
-DriverVer=12/27/2026,100.6.101.58074
+DriverVer=12/28/2026,100.6.101.58075
 CatalogFile=viogpu3d.cat
 PnpLockdown     = 1
 
@@ -78,7 +78,7 @@ HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
 HKR,,TypesSupported,%REG_DWORD%,7
 
 [VioGpu3D_DeviceSettings]
-HKR,, HWCursor,                    %REG_DWORD%, 0
+HKR,, HWCursor,                    %REG_DWORD%, 1
 HKR,, FlexResolution,              %REG_DWORD%, 1
 HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
 HKR,, DevAPIDriverName,            %REG_MULTI_SZ%, %13%\viogpu_vm3ddevapi64.dll

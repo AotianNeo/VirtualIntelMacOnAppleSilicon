@@ -1217,6 +1217,14 @@ static uint64_t vmport_ioport_read(void *opaque, hwaddr addr, unsigned size)
         return -1;
     }
 
+    /* vmport_ext_transact() briefly drops BQL during poll() with
+     * disable_reentrancy_guard set; serialize concurrent vCPU port accesses. */
+    while (s->tx_in_poll) {
+        bql_unlock();
+        g_usleep(1000);
+        bql_lock();
+    }
+
     env = &cpu->env;
     cpu_synchronize_state(cs);
 
@@ -1478,6 +1486,7 @@ static void vmport_realizefn(DeviceState *dev, Error **errp)
     VMPortState *s = VMPORT(dev);
 
     memory_region_init_io(&s->io, OBJECT(s), &vmport_ops, s, "vmport", 1);
+    s->io.disable_reentrancy_guard = true;
     isa_register_ioport(isadev, &s->io, VMPORT_IOPORT);
 
     memory_region_init_io(&s->io_hb, OBJECT(s), &vmport_hb_ops, s,

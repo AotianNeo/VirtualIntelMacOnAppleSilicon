@@ -43,10 +43,24 @@ static void virtio_gpu_gl_update_cursor_data(VirtIOGPU *g,
         return;
     }
 
-    if (width != s->current_cursor->width ||
-        height != s->current_cursor->height) {
+    if (width == 0 || height == 0 || width > 128 || height > 128) {
         free(data);
         return;
+    }
+
+    if (s->current_cursor->width != width ||
+        s->current_cursor->height != height) {
+        uint32_t hot_x = s->current_cursor->hot_x;
+        uint32_t hot_y = s->current_cursor->hot_y;
+        QEMUCursor *resized = cursor_alloc(width, height);
+        if (!resized) {
+            free(data);
+            return;
+        }
+        resized->hot_x = hot_x;
+        resized->hot_y = hot_y;
+        cursor_unref(s->current_cursor);
+        s->current_cursor = resized;
     }
 
     pixels = s->current_cursor->width * s->current_cursor->height;

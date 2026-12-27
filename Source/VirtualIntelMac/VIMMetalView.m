@@ -1623,7 +1623,31 @@ static void VIMRawMouseUnregisterCount(void) {
     self.cursorPixelsPerPoint=scale;
     NSUInteger width=self.cursorSize.width,height=self.cursorSize.height;NSPoint hotspot=self.cursorHotspot;
     NSData *pixels=self.cursorPixels;
-    CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);
+    // CGImageCreate with kCGImageAlphaPremultipliedFirst expects premultiplied BGRA.
+    // Windows WDDM Color cursors may arrive as straight alpha (RGB > A); premultiply
+    // only when needed so translucent cursor shadows never halo bright.
+    NSData *renderPixels=pixels;
+    const uint8_t *srcBytes=(const uint8_t *)pixels.bytes;
+    NSUInteger pixelCount=width*height;
+    BOOL needsPremultiply=NO;
+    for(NSUInteger i=0;i<pixelCount;i++) {
+        const uint8_t *p=srcBytes+i*4;
+        uint8_t a=p[3];
+        if(p[0]>a||p[1]>a||p[2]>a){needsPremultiply=YES;break;}
+    }
+    if(needsPremultiply) {
+        NSMutableData *premul=[NSMutableData dataWithData:pixels];
+        uint8_t *dst=(uint8_t *)premul.mutableBytes;
+        for(NSUInteger i=0;i<pixelCount;i++) {
+            uint8_t *p=dst+i*4;
+            uint32_t a=p[3];
+            p[0]=(uint8_t)((p[0]*a+127u)/255u);
+            p[1]=(uint8_t)((p[1]*a+127u)/255u);
+            p[2]=(uint8_t)((p[2]*a+127u)/255u);
+        }
+        renderPixels=premul;
+    }
+    CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)renderPixels);
     CGColorSpaceRef color=CGColorSpaceCreateDeviceRGB();
     CGImageRef cg=CGImageCreate(width,height,8,32,width*4,color,
         kCGBitmapByteOrder32Little|(CGBitmapInfo)kCGImageAlphaPremultipliedFirst,provider,NULL,NO,kCGRenderingIntentDefault);

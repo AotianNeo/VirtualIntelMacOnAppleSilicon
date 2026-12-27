@@ -1,0 +1,665 @@
+--- a/common/viogpu_queue.cpp	2026-12-28 03:11:28
++++ b/common/viogpu_queue.cpp	2026-12-28 03:08:56
+@@ -852,6 +852,64 @@
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+ }
+ 
++BOOLEAN CtrlQueue::TransferToHost2DSync(UINT res_id, ULONG offset, UINT width, UINT height, UINT x, UINT y)
++{
++    PAGED_CODE();
++
++    PGPU_RES_TRANSF_TO_HOST_2D cmd;
++    PGPU_VBUFFER vbuf;
++    cmd = (PGPU_RES_TRANSF_TO_HOST_2D)AllocCmd(&vbuf, sizeof(*cmd));
++    if (!cmd)
++    {
++        return FALSE;
++    }
++    RtlZeroMemory(cmd, sizeof(*cmd));
++
++    cmd->hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
++    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
++    cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr /*[0]*/);
++    cmd->resource_id = res_id;
++    cmd->offset = offset;
++    cmd->r.width = width;
++    cmd->r.height = height;
++    cmd->r.x = x;
++    cmd->r.y = y;
++
++    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx();
++    if (!waitCtx)
++    {
++        ReleaseBuffer(vbuf);
++        return FALSE;
++    }
++    waitCtx->vbuf = vbuf;
++    InterlockedIncrement(&waitCtx->refCount);
++    vbuf->complete_cb = VioGpuWaitCtxCompleteCB;
++    vbuf->complete_ctx = waitCtx;
++    vbuf->auto_release = false;
++
++    if (QueueBuffer(vbuf) == (UINT)-1)
++    {
++        VioGpuWaitCtxFinish(waitCtx, vbuf, this, STATUS_UNSUCCESSFUL);
++        ReleaseBuffer(vbuf);
++        return FALSE;
++    }
++
++    LARGE_INTEGER timeout = {0};
++    timeout.QuadPart = Int32x32To64(2000, -10000); // 2 s
++    NTSTATUS status = KeWaitForSingleObject(&waitCtx->event, Executive, KernelMode, FALSE, &timeout);
++    if (status == STATUS_TIMEOUT)
++    {
++        VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
++        return FALSE;
++    }
++    VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
++
++    PGPU_CTRL_HDR resp = (PGPU_CTRL_HDR)vbuf->resp_buf;
++    bool error = resp && resp->type >= VIRTIO_GPU_RESP_ERR_UNSPEC;
++    ReleaseBuffer(vbuf);
++    return !error;
++}
++
+ void CtrlQueue::TransferToHost3D(UINT res_id, GPU_BOX *box)
+ {
+     PAGED_CODE();
+@@ -2211,7 +2269,6 @@
+ 
+     PGPU_VBUFFER vbuf;
+     vbuf = m_pBuf->GetBuf(sizeof(GPU_UPDATE_CURSOR), 0, NULL);
+-    ASSERT(vbuf);
+     *buf = vbuf;
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s  vbuf = %p\n", __FUNCTION__, vbuf));
+@@ -2227,12 +2284,11 @@
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
+ 
+-    UINT res = 0;
+     KIRQL SavedIrql;
+ 
+     VirtIOBufferDescriptor sg[1];
+     int outcnt = 0;
+-    UINT ret = 0;
++    int ret = -1;
+ 
+     ASSERT(buf->size <= PAGE_SIZE);
+     if (BuildSGElement(&sg[outcnt], (PVOID)buf->buf, buf->size))
+@@ -2241,13 +2297,27 @@
+     }
+ 
+     ASSERT(outcnt);
++    if (!outcnt)
++    {
++        ReleaseBuffer(buf);
++        return (UINT)-1;
++    }
+     Lock(&SavedIrql);
+     ret = AddBuf(&sg[0], outcnt, 0, buf, NULL, 0);
+-    Kick();
++    if (ret >= 0)
++    {
++        Kick();
++    }
+     Unlock(SavedIrql);
++    if (ret < 0)
++    {
++        ReleaseBuffer(buf);
++        DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s cursor queue full ret = %d\n", __FUNCTION__, ret));
++        return (UINT)-1;
++    }
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s vbuf = %p outcnt = %d, ret = %d\n", __FUNCTION__, buf, outcnt, ret));
+-    return res;
++    return 0;
+ }
+ 
+ PGPU_VBUFFER CrsrQueue::DequeueCursor(_Out_ UINT *len)
+--- a/common/viogpu_queue.h	2026-12-28 03:11:28
++++ b/common/viogpu_queue.h	2026-12-28 03:08:20
+@@ -333,6 +333,7 @@
+ 		ResFlush(res_id, rect.width, rect.height, rect.x, rect.y);
+ 	}
+     void TransferToHost2D(UINT res_id, ULONG offset, UINT width, UINT height, UINT x, UINT y);
++    BOOLEAN TransferToHost2DSync(UINT res_id, ULONG offset, UINT width, UINT height, UINT x, UINT y);
+     void TransferToHost3D(UINT res_id, GPU_BOX *box);
+ 
+     BOOLEAN AttachBacking(UINT res_id, PGPU_MEM_ENTRY ents, UINT nents);
+--- a/viogpu3d/driver.cpp	2026-12-28 03:11:28
++++ b/viogpu3d/driver.cpp	2026-12-28 03:08:07
+@@ -578,7 +578,6 @@
+ VioGpu3DSetPointerPosition(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition)
+ {
+     PAGED_CODE();
+-    UNREFERENCED_PARAMETER(pSetPointerPosition);
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+ 
+     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
+@@ -590,12 +589,7 @@
+         VioGpuDbgBreak();
+         return STATUS_UNSUCCESSFUL;
+     }
+-    // Positioning alone never draws anything (no shape is ever programmed --
+-    // see the zeroed PointerCaps in QueryAdapterInfo), and the DDI is
+-    // documented to return STATUS_SUCCESS while making no state changes.
+-    // DxgkDdiSetPointerShape deliberately keeps returning an error instead:
+-    // success there would claim a hardware pointer had been drawn.
+-    return STATUS_SUCCESS;
++    return pAdapter->SetPointerPosition(pSetPointerPosition);
+ }
+ 
+ NTSTATUS
+@@ -603,7 +597,6 @@
+ VioGpu3DSetPointerShape(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape)
+ {
+     PAGED_CODE();
+-    UNREFERENCED_PARAMETER(pSetPointerShape);
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+ 
+     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
+@@ -615,7 +608,7 @@
+                  ("<---> %s VioGpu (%p) is being called when not active!\n", __FUNCTION__, pAdapter));
+         return STATUS_UNSUCCESSFUL;
+     }
+-    return STATUS_NOT_IMPLEMENTED;
++    return pAdapter->SetPointerShape(pSetPointerShape);
+ }
+ 
+ NTSTATUS
+--- a/viogpu3d/viogpu3d.inx	2026-12-28 03:11:28
++++ b/viogpu3d/viogpu3d.inx	2026-12-28 03:08:07
+@@ -100,7 +100,7 @@
+ HKR,,TypesSupported,%REG_DWORD%,7
+ 
+ [VioGpu3D_DeviceSettings]
+-HKR,, HWCursor,                    %REG_DWORD%, 0
++HKR,, HWCursor,                    %REG_DWORD%, 1
+ HKR,, FlexResolution,              %REG_DWORD%, 1
+ HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
+ ; The D3D9 slot is "<>" (dxgkrnl's no-driver token): Windows then serves
+--- a/viogpu3d/viogpu_adapter.cpp	2026-12-28 03:11:28
++++ b/viogpu3d/viogpu_adapter.cpp	2026-12-28 03:08:44
+@@ -456,6 +456,14 @@
+     m_ResolutionEventHandle = NULL;
+     m_u32NumCapsets = 0;
+     m_u32NumScanouts = 0;
++    m_pCursorBuf = NULL;
++    m_CursorResWidth = 0;
++    m_CursorResHeight = 0;
++    m_LastCursorX = 0;
++    m_LastCursorY = 0;
++    m_LastCursorVisible = FALSE;
++    m_CursorActive = FALSE;
++    ExInitializeFastMutex(&m_CursorLock);
+     KeInitializeSpinLock(&m_ThreadTokenLock);
+     KeInitializeSpinLock(&m_PresentTokenLock);
+     // Present-fence completion contexts: fixed-size, allocated at Escape
+@@ -1042,9 +1050,6 @@
+                 // DXGKDDI_WDDMv1 is the only WDDMVersion value Win7 dxgkrnl accepts
+                 // (0, 0x1100, 0x1105, and 0x1200 all fail adapter start with Code 43).
+                 pDriverCaps->WDDMVersion = DXGKDDI_WDDMv1;
+-                pDriverCaps->MaxPointerWidth = 256;
+-                pDriverCaps->MaxPointerHeight = 256;
+-                pDriverCaps->PointerCaps.Value = 3;
+                 pDriverCaps->InterruptMessageNumber = 0;
+                 pDriverCaps->NumberOfSwizzlingRanges = 0;
+                 pDriverCaps->MaxOverlays = 0;
+@@ -1106,13 +1111,15 @@
+                 pDriverCaps->SupportNonVGA = TRUE;
+ #endif
+ 
+-                // Disable pointer on viogpu3d for now
+-                // if (IsPointerEnabled()) {
+-                //    pDriverCaps->MaxPointerWidth = POINTER_SIZE;
+-                //    pDriverCaps->MaxPointerHeight = POINTER_SIZE;
+-                //    pDriverCaps->PointerCaps.Value = 0;
+-                //    pDriverCaps->PointerCaps.Color = 1;
+-                //}
++                if (IsPointerEnabled())
++                {
++                    pDriverCaps->MaxPointerWidth = 128;
++                    pDriverCaps->MaxPointerHeight = 128;
++                    pDriverCaps->PointerCaps.Value = 0;
++                    pDriverCaps->PointerCaps.Color = 1;
++                    pDriverCaps->PointerCaps.Monochrome = 1;
++                    pDriverCaps->PointerCaps.MaskedColor = 1;
++                }
+ 
+                 // Surely this is enough...
+                 // pDriverCaps->NumberOfSwizzlingRanges = 1024;
+@@ -3555,6 +3562,7 @@
+ 
+     if (IsHardwareInit())
+     {
++        DestroyCursor();
+         // The ISR samples IsHardwareInit() and then dereferences
+         // ctrlQueue / m_CursorQueue / m_VioDev. Flip the flag and
+         // disable interrupts under DxgkCb-synchronisation so the
+@@ -3873,6 +3881,12 @@
+         return status;
+     }
+ 
++    if (IsPointerEnabled() && !m_CursorSegment.Init(128u * 128u * 4u, NULL))
++    {
++        DbgPrint(TRACE_LEVEL_ERROR, ("%s failed to allocate cursor memory segment; disabling HWCursor\n", __FUNCTION__));
++        SetPointerEnabled(FALSE);
++    }
++
+     return status;
+ }
+ 
+@@ -3924,9 +3938,382 @@
+     }
+ 
+     frameSegment.Close();
++    m_CursorSegment.Close();
+ 
+     DbgPrint(TRACE_LEVEL_INFORMATION, ("<--- %s\n", __FUNCTION__));
+ 
++    return STATUS_SUCCESS;
++}
++
++#pragma code_seg(push)
++#pragma code_seg()
++static void NotifyCursorResourceDestroyed(void *ctx, void *cmd, void *resp)
++{
++    UNREFERENCED_PARAMETER(resp);
++    if (ctx != NULL && cmd != NULL)
++    {
++        VioGpuIdr *idr = (VioGpuIdr *)ctx;
++        PGPU_RES_UNREF unref = (PGPU_RES_UNREF)cmd;
++        idr->PutId(unref->resource_id);
++    }
++}
++#pragma code_seg(pop)
++
++BOOLEAN VioGpuAdapter::CursorObjectAttach(_In_ UINT resId, _In_ VioGpuObj *obj)
++{
++    PAGED_CODE();
++    PSCATTER_GATHER_LIST sgl = obj->GetSGList();
++    if (!sgl || sgl->NumberOfElements == 0)
++    {
++        return FALSE;
++    }
++    UINT size = sizeof(GPU_MEM_ENTRY) * sgl->NumberOfElements;
++    PGPU_MEM_ENTRY ents = reinterpret_cast<PGPU_MEM_ENTRY>(new (NonPagedPoolNx) BYTE[size]);
++    if (!ents)
++    {
++        return FALSE;
++    }
++    RtlZeroMemory(ents, size);
++    for (UINT i = 0; i < sgl->NumberOfElements; i++)
++    {
++        ents[i].addr = sgl->Elements[i].Address.QuadPart;
++        ents[i].length = sgl->Elements[i].Length;
++        ents[i].padding = 0;
++    }
++    if (!ctrlQueue.AttachBacking(resId, ents, sgl->NumberOfElements))
++    {
++        return FALSE;
++    }
++    obj->SetId(resId);
++    return TRUE;
++}
++
++void VioGpuAdapter::DestroyCursor(void)
++{
++    PAGED_CODE();
++    ExAcquireFastMutex(&m_CursorLock);
++    if (m_CursorActive && IsHardwareInit())
++    {
++        SubmitCursorCommand(VIRTIO_GPU_CMD_UPDATE_CURSOR, 0, 0, 0, 0, 0);
++    }
++    m_CursorActive = FALSE;
++    if (m_pCursorBuf != NULL)
++    {
++        UINT id = (UINT)m_pCursorBuf->GetId();
++        if (IsHardwareInit())
++        {
++            ctrlQueue.DetachBacking(id);
++            ctrlQueue.DestroyResource(id, NotifyCursorResourceDestroyed, &resourceIdr);
++        }
++        delete m_pCursorBuf;
++        m_pCursorBuf = NULL;
++    }
++    m_CursorResWidth = 0;
++    m_CursorResHeight = 0;
++    ExReleaseFastMutex(&m_CursorLock);
++}
++
++BOOLEAN VioGpuAdapter::CreateCursor(_In_ UINT width, _In_ UINT height)
++{
++    PAGED_CODE();
++    UINT size = width * height * 4u;
++    UINT format = ColorFormat(D3DDDIFMT_A8R8G8B8);
++    UINT resid = resourceIdr.GetId();
++    ctrlQueue.CreateResource(resid, format, width, height);
++    VioGpuObj *obj = new (NonPagedPoolNx) VioGpuObj();
++    if (!obj || !obj->Init(size, &m_CursorSegment))
++    {
++        delete obj;
++        ctrlQueue.DestroyResource(resid, NotifyCursorResourceDestroyed, &resourceIdr);
++        return FALSE;
++    }
++    if (!CursorObjectAttach(resid, obj))
++    {
++        delete obj;
++        ctrlQueue.DestroyResource(resid, NotifyCursorResourceDestroyed, &resourceIdr);
++        return FALSE;
++    }
++    m_pCursorBuf = obj;
++    m_CursorResWidth = width;
++    m_CursorResHeight = height;
++    return TRUE;
++}
++
++void VioGpuAdapter::SubmitCursorCommand(_In_ UINT type,
++                                        _In_ UINT resId,
++                                        _In_ INT x,
++                                        _In_ INT y,
++                                        _In_ UINT hotX,
++                                        _In_ UINT hotY)
++{
++    PAGED_CODE();
++    if (!IsHardwareInit())
++    {
++        return;
++    }
++    UINT len = 0;
++    PGPU_VBUFFER done = NULL;
++    while ((done = m_CursorQueue.DequeueCursor(&len)) != NULL)
++    {
++        m_CursorQueue.ReleaseBuffer(done);
++    }
++    PGPU_VBUFFER vbuf = NULL;
++    PGPU_UPDATE_CURSOR crsr = (PGPU_UPDATE_CURSOR)m_CursorQueue.AllocCursor(&vbuf);
++    if (!crsr || !vbuf)
++    {
++        return;
++    }
++    RtlZeroMemory(crsr, sizeof(*crsr));
++    crsr->hdr.type = type;
++    crsr->pos.scanout_id = 0;
++    crsr->pos.x = (x >= 0) ? (UINT)x : 0u;
++    crsr->pos.y = (y >= 0) ? (UINT)y : 0u;
++    crsr->resource_id = resId;
++    crsr->hot_x = hotX;
++    crsr->hot_y = hotY;
++    m_CursorQueue.QueueCursor(vbuf);
++}
++
++BOOLEAN VioGpuAdapter::UpdateCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape)
++{
++    PAGED_CODE();
++    UINT w = pSetPointerShape->Width;
++    UINT h = pSetPointerShape->Height;
++    UINT pitch = pSetPointerShape->Pitch;
++    const BYTE *src = (const BYTE *)pSetPointerShape->pPixels;
++    if (w == 0 || h == 0 || w > 128 || h > 128 || src == NULL)
++    {
++        return FALSE;
++    }
++    UINT cw = (w <= POINTER_SIZE && h <= POINTER_SIZE) ? POINTER_SIZE : 128u;
++    UINT ch = cw;
++    UINT minPitch = pSetPointerShape->Flags.Monochrome ? ((w + 7u) / 8u) : (w * 4u);
++    if (pitch < minPitch)
++    {
++        return FALSE;
++    }
++
++    // Validate & convert into a stack-free scratch check on the target canvas.
++    // Wait: allocate/resize m_pCursorBuf only after verifying format support
++    // so XOR monochrome/masked cursors cleanly fall back without tearing state.
++    if (pSetPointerShape->Flags.Monochrome)
++    {
++        const BYTE *andPlane = src;
++        const BYTE *xorPlane = src + (SIZE_T)h * pitch;
++        for (UINT y = 0; y < h; y++)
++        {
++            for (UINT x = 0; x < w; x++)
++            {
++                BYTE mask = (BYTE)(0x80u >> (x & 7u));
++                BOOLEAN andBit = (andPlane[(SIZE_T)y * pitch + (x >> 3)] & mask) != 0;
++                BOOLEAN xorBit = (xorPlane[(SIZE_T)y * pitch + (x >> 3)] & mask) != 0;
++                if (andBit && xorBit)
++                {
++                    return FALSE; // invert/XOR pixel: let DWM render exact software cursor
++                }
++            }
++        }
++    }
++    else if (pSetPointerShape->Flags.MaskedColor)
++    {
++        for (UINT y = 0; y < h; y++)
++        {
++            const BYTE *row = src + (SIZE_T)y * pitch;
++            for (UINT x = 0; x < w; x++)
++            {
++                const BYTE *px = row + (SIZE_T)x * 4u;
++                if (px[3] != 0 && (px[0] | px[1] | px[2]) != 0)
++                {
++                    return FALSE; // XOR color pixel: let DWM render exact software cursor
++                }
++            }
++        }
++    }
++    else if (!pSetPointerShape->Flags.Color)
++    {
++        return FALSE;
++    }
++
++    if (m_pCursorBuf == NULL || m_CursorResWidth != cw || m_CursorResHeight != ch)
++    {
++        if (m_pCursorBuf != NULL)
++        {
++            UINT oldId = (UINT)m_pCursorBuf->GetId();
++            ctrlQueue.DetachBacking(oldId);
++            ctrlQueue.DestroyResource(oldId, NotifyCursorResourceDestroyed, &resourceIdr);
++            delete m_pCursorBuf;
++            m_pCursorBuf = NULL;
++            m_CursorResWidth = 0;
++            m_CursorResHeight = 0;
++        }
++        if (!CreateCursor(cw, ch))
++        {
++            return FALSE;
++        }
++    }
++
++    BYTE *dstBase = (BYTE *)m_pCursorBuf->GetVirtualAddress();
++    if (!dstBase)
++    {
++        return FALSE;
++    }
++    UINT dstPitch = cw * 4u;
++    RtlZeroMemory(dstBase, (SIZE_T)dstPitch * ch);
++
++    if (pSetPointerShape->Flags.Color)
++    {
++        BOOLEAN anyAlpha = FALSE;
++        BOOLEAN anyRgb = FALSE;
++        for (UINT y = 0; y < h; y++)
++        {
++            const BYTE *srow = src + (SIZE_T)y * pitch;
++            BYTE *drow = dstBase + (SIZE_T)y * dstPitch;
++            RtlCopyMemory(drow, srow, (SIZE_T)w * 4u);
++            for (UINT x = 0; x < w; x++)
++            {
++                const BYTE *px = drow + (SIZE_T)x * 4u;
++                if (px[3] != 0) anyAlpha = TRUE;
++                if (px[0] | px[1] | px[2]) anyRgb = TRUE;
++            }
++        }
++        if (!anyAlpha && anyRgb)
++        {
++            for (UINT y = 0; y < h; y++)
++            {
++                BYTE *drow = dstBase + (SIZE_T)y * dstPitch;
++                for (UINT x = 0; x < w; x++)
++                {
++                    drow[(SIZE_T)x * 4u + 3u] = 0xFFu;
++                }
++            }
++        }
++    }
++    else if (pSetPointerShape->Flags.MaskedColor)
++    {
++        for (UINT y = 0; y < h; y++)
++        {
++            const BYTE *srow = src + (SIZE_T)y * pitch;
++            BYTE *drow = dstBase + (SIZE_T)y * dstPitch;
++            for (UINT x = 0; x < w; x++)
++            {
++                const BYTE *sp = srow + (SIZE_T)x * 4u;
++                BYTE *dp = drow + (SIZE_T)x * 4u;
++                if (sp[3] == 0)
++                {
++                    dp[0] = sp[0];
++                    dp[1] = sp[1];
++                    dp[2] = sp[2];
++                    dp[3] = 0xFFu;
++                }
++            }
++        }
++    }
++    else if (pSetPointerShape->Flags.Monochrome)
++    {
++        const BYTE *andPlane = src;
++        const BYTE *xorPlane = src + (SIZE_T)h * pitch;
++        for (UINT y = 0; y < h; y++)
++        {
++            BYTE *drow = dstBase + (SIZE_T)y * dstPitch;
++            for (UINT x = 0; x < w; x++)
++            {
++                BYTE mask = (BYTE)(0x80u >> (x & 7u));
++                BOOLEAN andBit = (andPlane[(SIZE_T)y * pitch + (x >> 3)] & mask) != 0;
++                BOOLEAN xorBit = (xorPlane[(SIZE_T)y * pitch + (x >> 3)] & mask) != 0;
++                BYTE *dp = drow + (SIZE_T)x * 4u;
++                if (!andBit)
++                {
++                    BYTE v = xorBit ? 0xFFu : 0x00u;
++                    dp[0] = v;
++                    dp[1] = v;
++                    dp[2] = v;
++                    dp[3] = 0xFFu;
++                }
++            }
++        }
++    }
++
++    // Fence TransferToHost2D on ctrlQueue (vq[0]) before posting UPDATE_CURSOR
++    // on m_CursorQueue (vq[1]) so the host never samples stale cursor pixels.
++    ctrlQueue.TransferToHost2DSync((UINT)m_pCursorBuf->GetId(), 0, cw, ch, 0, 0);
++    return TRUE;
++}
++
++NTSTATUS VioGpuAdapter::SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape)
++{
++    PAGED_CODE();
++    if (!IsPointerEnabled() || pSetPointerShape == NULL || pSetPointerShape->VidPnSourceId != 0)
++    {
++        return STATUS_NOT_IMPLEMENTED;
++    }
++
++    ExAcquireFastMutex(&m_CursorLock);
++    if (!IsHardwareInit())
++    {
++        ExReleaseFastMutex(&m_CursorLock);
++        return STATUS_UNSUCCESSFUL;
++    }
++    if (pSetPointerShape->pPixels == NULL)
++    {
++        m_CursorActive = FALSE;
++        m_LastCursorVisible = FALSE;
++        SubmitCursorCommand(VIRTIO_GPU_CMD_UPDATE_CURSOR, 0, 0, 0, 0, 0);
++        ExReleaseFastMutex(&m_CursorLock);
++        return STATUS_SUCCESS;
++    }
++    if (!UpdateCursor(pSetPointerShape))
++    {
++        if (m_CursorActive)
++        {
++            m_CursorActive = FALSE;
++            SubmitCursorCommand(VIRTIO_GPU_CMD_UPDATE_CURSOR, 0, 0, 0, 0, 0);
++        }
++        ExReleaseFastMutex(&m_CursorLock);
++        return STATUS_NOT_SUPPORTED;
++    }
++
++    UINT hotX = (pSetPointerShape->XHot < m_CursorResWidth) ? pSetPointerShape->XHot : 0u;
++    UINT hotY = (pSetPointerShape->YHot < m_CursorResHeight) ? pSetPointerShape->YHot : 0u;
++    m_CursorActive = TRUE;
++    UINT resId = m_LastCursorVisible ? (UINT)m_pCursorBuf->GetId() : 0u;
++    SubmitCursorCommand(VIRTIO_GPU_CMD_UPDATE_CURSOR, resId, m_LastCursorX, m_LastCursorY, hotX, hotY);
++    ExReleaseFastMutex(&m_CursorLock);
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS VioGpuAdapter::SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition)
++{
++    PAGED_CODE();
++    if (!IsPointerEnabled() || pSetPointerPosition == NULL || pSetPointerPosition->VidPnSourceId != 0)
++    {
++        return STATUS_SUCCESS;
++    }
++
++    ExAcquireFastMutex(&m_CursorLock);
++    if (!IsHardwareInit())
++    {
++        ExReleaseFastMutex(&m_CursorLock);
++        return STATUS_UNSUCCESSFUL;
++    }
++
++    CURRENT_MODE curMode = {};
++    vidpn.GetCurrentMode(0, &curMode);
++    BOOLEAN inBounds = (pSetPointerPosition->Flags.Visible != 0) &&
++                       (pSetPointerPosition->X >= 0) &&
++                       (pSetPointerPosition->Y >= 0) &&
++                       (curMode.SrcModeWidth == 0 || (UINT)pSetPointerPosition->X < curMode.SrcModeWidth) &&
++                       (curMode.SrcModeHeight == 0 || (UINT)pSetPointerPosition->Y < curMode.SrcModeHeight);
++
++    m_LastCursorX = pSetPointerPosition->X;
++    m_LastCursorY = pSetPointerPosition->Y;
++    m_LastCursorVisible = inBounds;
++
++    if (m_CursorActive && m_pCursorBuf != NULL)
++    {
++        UINT resId = inBounds ? (UINT)m_pCursorBuf->GetId() : 0u;
++        SubmitCursorCommand(VIRTIO_GPU_CMD_MOVE_CURSOR, resId, pSetPointerPosition->X, pSetPointerPosition->Y, 0, 0);
++    }
++    ExReleaseFastMutex(&m_CursorLock);
+     return STATUS_SUCCESS;
+ }
+ 
+--- a/viogpu3d/viogpu_adapter.h	2026-12-28 03:11:28
++++ b/viogpu3d/viogpu_adapter.h	2026-12-28 03:09:05
+@@ -126,6 +126,13 @@
+ 
+     VioGpuObj *m_pCursorBuf;
+     VioGpuMemSegment m_CursorSegment;
++    FAST_MUTEX m_CursorLock;
++    UINT m_CursorResWidth;
++    UINT m_CursorResHeight;
++    INT m_LastCursorX;
++    INT m_LastCursorY;
++    BOOLEAN m_LastCursorVisible;
++    BOOLEAN m_CursorActive;
+ 
+     ULONG m_PciBus;
+     ULONG m_PciDev;
+@@ -211,6 +218,13 @@
+     template <typename DESC> void FillShmemSegment(DESC *pDesc);
+     NTSTATUS Escape(_In_ CONST DXGKARG_ESCAPE *pEscape);
+     BOOLEAN TryHandleVm3dEscape(_In_ CONST DXGKARG_ESCAPE *pEscape, _Out_ NTSTATUS *pStatus);
++    NTSTATUS SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition);
++    NTSTATUS SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape);
++    BOOLEAN CreateCursor(_In_ UINT width, _In_ UINT height);
++    BOOLEAN UpdateCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape);
++    void DestroyCursor(void);
++    void SubmitCursorCommand(_In_ UINT type, _In_ UINT resId, _In_ INT x, _In_ INT y, _In_ UINT hotX, _In_ UINT hotY);
++    BOOLEAN CursorObjectAttach(_In_ UINT resId, _In_ VioGpuObj *obj);
+     NTSTATUS QueryInterface(_In_ CONST PQUERY_INTERFACE QueryInterface);
+     NTSTATUS StopDeviceAndReleasePostDisplayOwnership(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+                                                       _Out_ DXGK_DISPLAY_INFORMATION *pDisplayInfo);
