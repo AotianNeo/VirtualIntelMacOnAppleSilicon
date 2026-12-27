@@ -1021,6 +1021,18 @@ public final class Engine {
             gate.enter()
         case Int(HC_CALL_TAIL):
             if !tr_needs_flush() { tr_lookup_tail(c.pointee.req_a.0, c.pointee.req_a.1) }
+        case Int(HC_VM3D_HWVSYNC):
+            var walkMode: UInt32 = 0
+            if (c.pointee.efer & (1 << 10)) == 0 { walkMode |= UInt32(TR_WALK_LEGACY32) }
+            if (c.pointee.cr4 & (1 << 5)) != 0 { walkMode |= UInt32(TR_WALK_PAE) }
+            if (c.pointee.cr4 & (1 << 4)) != 0 { walkMode |= UInt32(TR_WALK_PSE) }
+            if (c.pointee.efer & (1 << 11)) != 0 { walkMode |= UInt32(TR_WALK_NXE) }
+            if (c.pointee.cr0 & 0xC) != 0 { walkMode |= UInt32(TR_WALK_FP_TRAP) }
+            if (c.pointee.cr4 & (1 << 18)) != 0 && (c.pointee.xcr0 & 6) == 6 {
+                walkMode |= UInt32(TR_WALK_AVX)
+            }
+            tr_set_walk_mode(walkMode)
+            tr_vm3d_hwvsync_eval_host(c, c.pointee.req_a.1, c.pointee.req_a.5)
         case Int(HC_VIEW_FORGET):
             tr_view_forget(Int32(c.pointee.req_a.0))
         case Int(HC_VIEW_DROP):

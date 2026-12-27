@@ -308,6 +308,7 @@ enum {
     SVC_RDRAND = 79, // x16: 0=RDRAND 1=RDSEED, x17: operand size (2,4,8); returns value in x16, updates flags (CF=0/1, rest=0)
     SVC_RDPID = 80, // returns IA32_TSC_AUX (32-bit zero-extended) in x16 without touching flags
     SVC_XGETBV1 = 81, // ECX=1 XGETBV: checks CPUID.(0DH,1):EAX[2] (#GP(0) if absent) and returns XCR0 in EAX:EDX
+    SVC_VM3D_HWVSYNC = 82, // EL0 Split-R/X vm3dmp HW-IRQ VSync trap; literal u64 guest RIP follows
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -349,6 +350,7 @@ enum {
     HC_VMPORT, // a[0] port (0x5658), a[1] size, a[2] is write; syncs RAX/RCX/RDX/RBX/RBP/RSI/RDI directly with QEMU vmport (r[1]=1 handled, r[0]=EAX)
     HC_IPI_KICK, // a[0] bitmask of target vCPUs in engine needing batched hv_vcpus_exit (0 BQL); a[1] bitmask of targets off-engine needing TCG wake
     HC_RDRAND, // a[0] operand size (2,4,8); r[0] CSPRNG value, r[1] 1 on success (CF=1) or 0 on failure (CF=0)
+    HC_VM3D_HWVSYNC, // a[0] view, a[1] hook rip, a[5] cr3 -> r[0] target_rip (0=fallback single-step), r[1] push_rs_zero
 };
 
 // Stop reasons for HC_STOP.

@@ -558,6 +558,14 @@ static void test_arm64_jump_stub_and_cache(void) {
     assert(buf[11] == 0xD61F02C0u); // br x22
 
     // Stub cache record/lookup/is_stub_arm/evict (incl. fallback arm target_rip==0).
+    uint32_t trap_buf[8];
+    const uint64_t trap_rip = 0xFFFFF80314911C7DULL;
+    assert(vm3d_hwvsync_emit_trap_stub(trap_buf, 2, 79u, trap_rip) == 0);
+    assert(vm3d_hwvsync_emit_trap_stub(trap_buf, 8, 79u, trap_rip) == 3);
+    assert(trap_buf[0] == (0xD4000001u | (79u << 5)));
+    assert(trap_buf[1] == (uint32_t)(trap_rip & 0xFFFFFFFFu));
+    assert(trap_buf[2] == (uint32_t)(trap_rip >> 32));
+
     vm3d_hwvsync_flush_stubs();
     uint64_t arm = 0;
     assert(!vm3d_hwvsync_is_stub_arm(0xF00000601000ULL));
