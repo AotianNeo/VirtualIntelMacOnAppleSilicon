@@ -1137,6 +1137,16 @@ static void mm_ldst(bool load, int v, int mm) {
     movimm(S1, 0xFFFF);
     ldst(0, 2, S1, e);
 }
+static void mmx_nonres_ensure_flushed(void) {
+    // Flush all dirty non-resident lazy fp_d[] slots to physical mm[]/fp_exp[] before
+    // any MMX read/write or mmx_enter()/mmx_emms() clears fp_d_valid.
+    ldst(1, 8, S1, (Addr){.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_d_valid)});
+    u32 *no_flush = tr_cc;
+    cbz(0, 1, S1, 0);
+    movimm(S0, 3);
+    svc(SVC_AVX_MODE);
+    patch_cb(no_flush, tr_cc);
+}
 // TOP cleared and every tag valid; emms empties every tag and leaves TOP.
 static void mmx_enter(void) {
     ldst(0, 8, XZR, (Addr){.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_d_valid)});
@@ -1247,6 +1257,7 @@ static void emit_mmx(const Insn *in, int live) {
             logic_imm(0, 0, 9, 9, 0xFFFFFF00ULL);
             logic_imm(0, 0, 8, 8, 0xFFFF00FFULL);
         } else {
+            mmx_nonres_ensure_flushed();
             mm_ldst(true, A, 0);
             mmx_emms();
         }
@@ -1465,6 +1476,8 @@ static void emit_mmx(const Insn *in, int live) {
         }
         return;
     }
+
+    mmx_nonres_ensure_flushed();
 
     switch (opc) {
         case 0x6E:

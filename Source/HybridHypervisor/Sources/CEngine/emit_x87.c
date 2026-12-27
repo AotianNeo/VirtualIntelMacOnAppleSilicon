@@ -15,15 +15,31 @@
 _Thread_local bool tr_x87_resident = false;
 static u32 tr_x87_fold_mask = 7;
 
-bool x87_nonres_fast(void) {
+// 0 = accurate (or unset, strict exact/80-bit default for differential tests)
+// 1 = balanced (non-resident EL0 fast paths + PC=53 inexact inline scalar arith)
+// 2 = fast     (non-resident EL0 fast paths + PC=53 inexact inline scalar arith)
+int x87_emitter_mode(void) {
     static int mode = -1;
     int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
     if (__builtin_expect(m < 0, 0)) {
         const char *e = getenv("VAG_X87_MODE");
-        m = (e && strcmp(e, "fast") == 0) ? 1 : 0;
+        if (e && strcmp(e, "fast") == 0)
+            m = 2;
+        else if (e && strcmp(e, "balanced") == 0)
+            m = 1;
+        else
+            m = 0;
         __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
     }
-    return m != 0;
+    return m;
+}
+
+bool x87_nonres_fast(void) {
+    return x87_emitter_mode() >= 1;
+}
+
+static inline bool x87_allow_inexact_pc53(void) {
+    return x87_emitter_mode() >= 1;
 }
 
 void x87_set_resident_mode(bool resident) {
@@ -1009,10 +1025,12 @@ static void sync_exact_mem_result(void) {
     ldst(0, 2, S5, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_exp)});
 }
 
-// Only commit exact arithmetic. Isolate sticky SSE flags for a single
-// register-only instruction. With finite normal/zero inputs, add/sub/mul
-// can set only OFC, UFC and IXC (bits 2..4). Unrelated sticky flags need
-// no serializing write. All other paths check the entire FPSR.
+// Only commit exact arithmetic in accurate mode or under PC=64.
+// In balanced/fast mode under guarded PC=53/RNE/masked FCW, ARM64 FP64
+// arithmetic is bit-exact with x87 PC=53; allow inexact (FPSR.IXC bit 4)
+// inline, setting FSW.PE while still bailing to the monitor on real faults
+// (IOC|DZC|OFC|UFC|IDC = 0x8F) and restoring host FPSR so guest SSE MXCSR
+// sticky flags are never polluted.
 static void begin_x87_scalar_arith(bool finite_basic) {
     mrs_fpsr(S1);
     if (finite_basic)
@@ -1021,20 +1039,49 @@ static void begin_x87_scalar_arith(bool finite_basic) {
     msr_fpsr(XZR);
 }
 
-static void finish_x87_scalar_arith(SlowList *sl, bool finite_basic) {
+static void finish_x87_scalar_arith(SlowList *sl, bool finite_basic, bool allow_inexact, bool check_pc64_on_ixc) {
     mrs_fpsr(S2);
     logic_reg(1, 2, 0, S5, S1, S2);
     cbz(0, 1, S5, 2);
     msr_fpsr(S1);
     // Test the operation's flags, not the XOR. It can re-raise a flag
     // that was already set before the operation.
+    if (allow_inexact) {
+        if (finite_basic) {
+            // Normal/zero inputs for add/sub/mul can only raise OFC(2), UFC(3), IXC(4).
+            ubfx(0, S5, S2, 2, 2);
+            add_cbz(sl, 1, 0, S5);
+        } else {
+            // Bail on IOC(0), DZC(1), OFC(2), UFC(3), IDC(7); allow IXC(4).
+            movimm(S5, 0x8Fu);
+            logic_reg(0, 0, 0, S5, S2, S5);
+            add_cbz(sl, 1, 0, S5);
+        }
+        if (check_pc64_on_ixc) {
+            // When the entry guard allowed both PC=53 and PC=64 (exact64 m64 path),
+            // bail to the 80-bit monitor if the result is inexact under PC=64 (fcw bit 8 == 1).
+            u32 *exact_ok = tr_cc;
+            tbz(0, S2, 4, 0);
+            ldst(1, 2, S5, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
+            add_tbz(sl, 1, S5, 8);
+            *exact_ok |= ((u32)(tr_cc - exact_ok) & 0x3fffu) << 5;
+        }
+        return;
+    }
     if (finite_basic)
         ubfx(0, S2, S2, 2, 3);
     add_cbz(sl, 1, 1, S2);
 }
 
-static void commit_exact_status(void) {
-    bfi(0, sw_reg(), XZR, 25, 1); // exact result clears FSW.C1
+static void commit_arith_status(bool allow_inexact, int ixc_reg) {
+    if (allow_inexact) {
+        // If this operation raised FPSR.IXC (bit 4), latch x87 FSW.PE (bit 21 of packed sw_reg).
+        u32 *no_pe = tr_cc;
+        tbz(0, ixc_reg, 4, 0);
+        emit_logic_imm32(1, sw_reg(), sw_reg(), 1u << 21);
+        *no_pe |= ((u32)(tr_cc - no_pe) & 0x3fffu) << 5;
+    }
+    bfi(0, sw_reg(), XZR, 25, 1); // clear FSW.C1
     emit_commit_sw();
 }
 
@@ -1055,6 +1102,7 @@ static void guard_normal_or_zero(SlowList *sl, int bits) {
 // kind_mode: 0=m64, 1=m32, 2=int32, 3=int16
 static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
     SlowList sl = {.n = 0};
+    bool allow_inexact = x87_allow_inexact_pc53();
     bool exact64 = !tr_x87_resident && kind_mode == 0 && reg != 2 && reg != 3;
     bool finite_basic = exact64 && reg < 6;
     // Keep the already loaded operand unchanged even on guard failure.
@@ -1112,14 +1160,26 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
             case 6: fdiv_d(V_S0, V_S0, V_S1); break;
             case 7: fdiv_d(V_S0, V_S1, V_S0); break;
         }
-        finish_x87_scalar_arith(&sl, finite_basic);
+        finish_x87_scalar_arith(&sl, finite_basic, allow_inexact, exact64);
         if (exact64) {
             // An exact result can still be subnormal in binary64.
+            // Preserve FPSR in S5 across guard_normal_or_zero (which only clobbers S1/S2)
+            // so sw_reg() is never mutated before the final bail point.
+            if (allow_inexact)
+                mov_reg(0, S5, S2);
             fmov_x_d(S4, V_S0);
             guard_normal_or_zero(&sl, S4);
+            if (allow_inexact) {
+                u32 *no_pe = tr_cc;
+                tbz(0, S5, 4, 0);
+                emit_logic_imm32(1, sw_reg(), sw_reg(), 1u << 21);
+                *no_pe |= ((u32)(tr_cc - no_pe) & 0x3fffu) << 5;
+            }
             sync_exact_mem_result();
+            commit_arith_status(false, S2);
+        } else {
+            commit_arith_status(allow_inexact, S2);
         }
-        commit_exact_status();
         emit_store_cached_d(V_S0, S0);
         nonres_mem_env(in, S1);
     }
@@ -1588,7 +1648,6 @@ static bool try_fast_reg(const Insn *in) {
         fcvtzs_x_d(S4, V_S2);
         fmsub_d(V_S0, V_S2, V_S1, V_S0);
         emit_fpsr_restore_if_changed(S1, S2);
-        emit_store_cached_d(V_S0, S0);
         add_reg(1, 1, 0, S1, XZR, S4, 0);
         u32 *q_pos = tr_cc;
         tbz(1, S4, 63, 0);
@@ -1603,6 +1662,7 @@ static bool try_fast_reg(const Insn *in) {
         ubfx(0, S1, S4, 2, 1);
         bfi(0, sr, S1, 24, 1);
         emit_commit_sw();
+        emit_store_cached_d(V_S0, S0);
         u32 *done = tr_cc;
         b_rel(0);
         patch_slow(&sl);
@@ -2077,6 +2137,7 @@ static bool try_fast_reg(const Insn *in) {
         emit_load_cached_d(S0, V_S0, &sl);
         emit_load_cached_d(AD, V_S1, &sl);
         int dst_phys = (esc == 0) ? S0 : AD;
+        bool allow_inexact = x87_allow_inexact_pc53();
         begin_x87_scalar_arith(false);
         if (esc == 0) {
             switch (reg) {
@@ -2097,8 +2158,8 @@ static bool try_fast_reg(const Insn *in) {
                 case 7: fdiv_d(V_S0, V_S1, V_S0); break;
             }
         }
-        finish_x87_scalar_arith(&sl, false);
-        commit_exact_status();
+        finish_x87_scalar_arith(&sl, false, allow_inexact, false);
+        commit_arith_status(allow_inexact, S2);
         emit_store_cached_d(V_S0, dst_phys);
         if (esc == 6)
             emit_pop_st0(S0);

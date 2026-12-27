@@ -2789,12 +2789,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     for(NSString *key in environment.allKeys)
         if(([key hasPrefix:@"LC_HVDBT"]&&![key isEqual:@"LC_HVDBT_VM3D_VSYNC_FIX"]&&
             !(isVMwareSVGA&&[key isEqual:@"LC_HVDBT_VM3D_HWVSYNC"]))||[key hasPrefix:@"ENGINE_"]||
-           [key isEqual:@"VIM_HYBRID_WATCHDOG"])[environment removeObjectForKey:key];
+           [key isEqual:@"VIM_HYBRID_WATCHDOG"]||[key isEqual:@"VAG_X87_MODE"])[environment removeObjectForKey:key];
     BOOL referenceTCG=NO;
     if(windowsGuest) {
         [environment addEntriesFromDictionary:VIMWindowsHybridEnvironment()];
         environment[@"VIM_Q35_IA32"]=[VIMWindowsFirmwareMode(config,self.machine.guest) isEqual:@"uefi32"]?@"1":@"0";
         environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
+        environment[@"VAG_X87_MODE"]=VIMX87Mode(config);
         environment[@"LC_HVDBT_DSE_COMPAT"]=VIMDriverSignatureCompatEnvValue(self.launchedDriverSignatureCompat?:@"whitelist");
         if ([self.machine.guest isEqual:@"winxp"])
             environment[@"LC_HVDBT_XP_SMP"] = @"1";
@@ -3047,6 +3048,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     } else {
     [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
     environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
+    environment[@"VAG_X87_MODE"]=VIMX87Mode(config);
     [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] CPU backend: %@\n",
         emulation?@"Emulation (TCG)":appleSilicon?@"Hybrid Hypervisor (TCG fallback)":@"Native Hypervisor"] dataUsingEncoding:NSUTF8StringEncoding]];
     if(headlessOpenGL) {

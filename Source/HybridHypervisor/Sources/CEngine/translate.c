@@ -10264,7 +10264,9 @@ void tr_init(const TrConfig *config) {
         // change to the stamp cannot cancel a change in emitter options.
         u64 modes = t2_process_modes();
         if (!tr_opt_ymm_cache) modes |= AOT_PROCESS_NO_YMM_CACHE;
-        if (x87_nonres_fast()) modes |= AOT_PROCESS_X87_FAST;
+        int x87m = x87_emitter_mode();
+        if (x87m == 1) modes |= AOT_PROCESS_X87_BALANCED;
+        else if (x87m >= 2) modes |= AOT_PROCESS_X87_FAST;
         if (tr_no_x87_res) modes |= AOT_PROCESS_NO_X87_RES;
         if (tr_no_x87_fold) modes |= AOT_PROCESS_NO_X87_FOLD;
         if (tr_aot_vm3d_vsync_fix) modes |= TR_AOT_PROCESS_VM3D_VSYNC_FIX;
