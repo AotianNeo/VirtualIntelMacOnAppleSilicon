@@ -1570,17 +1570,24 @@ static void virtio_gpu_fence_poll(void *opaque)
         if (gl->async_fence_enabled) {
             struct virtio_gpu_ctrl_command *cmd;
             bool poll_needed = !QTAILQ_EMPTY(&g->cmdq);
+            bool has_render_server = virtio_gpu_venus_enabled(g->parent_obj.conf);
+#ifdef VIRGL_RENDERER_NEPTUNE
+            has_render_server = has_render_server ||
+                                virtio_gpu_neptune_enabled(g->parent_obj.conf);
+#endif
             QTAILQ_FOREACH(cmd, &g->fenceq, next) {
-#ifdef __APPLE__
-                /* macOS vrend lacks eventfd wakeups for ring fences; keep 1ms poll. */
-                poll_needed = true;
-                break;
-#else
-                if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX)) {
+                /*
+                 * Render-server (Neptune/Venus) ring fences are retired
+                 * asynchronously via proxy_context_sync_thread ->
+                 * async_fence_bh; only keep the 100ms safety poll for them.
+                 * Non-ring context-0 fences and non-render-server backends
+                 * stay on the 1ms poll so vrend queries/fences never stall.
+                 */
+                if (!has_render_server ||
+                    !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX)) {
                     poll_needed = true;
                     break;
                 }
-#endif
             }
             if (!poll_needed) {
                 period_ms = 100;
