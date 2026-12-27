@@ -105,7 +105,7 @@ static const USBDescIface desc_iface_mouse = {
             .bEndpointAddress      = USB_DIR_IN | 0x01,
             .bmAttributes          = USB_ENDPOINT_XFER_INT,
             .wMaxPacketSize        = 4,
-            .bInterval             = 0x0a,
+            .bInterval             = 0x02, /* 2 ms (500 Hz) */
         },
     },
 };
@@ -136,7 +136,7 @@ static const USBDescIface desc_iface_mouse2 = {
             .bEndpointAddress      = USB_DIR_IN | 0x01,
             .bmAttributes          = USB_ENDPOINT_XFER_INT,
             .wMaxPacketSize        = 4,
-            .bInterval             = 7, /* 2 ^ (8-1) * 125 usecs = 8 ms */
+            .bInterval             = 5, /* 2 ^ (5-1) * 125 usecs = 2 ms (500 Hz) */
         },
     },
 };
@@ -227,7 +227,7 @@ static const USBDescIface desc_iface_keyboard = {
             .bEndpointAddress      = USB_DIR_IN | 0x01,
             .bmAttributes          = USB_ENDPOINT_XFER_INT,
             .wMaxPacketSize        = 8,
-            .bInterval             = 0x0a,
+            .bInterval             = 0x02, /* 2 ms (500 Hz) on UHCI */
         },
     },
 };

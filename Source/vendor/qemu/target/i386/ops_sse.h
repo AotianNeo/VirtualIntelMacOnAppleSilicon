@@ -2539,6 +2539,140 @@ SSE_HELPER_FMAS(helper_fma4sd,  ZMM_D, float64_muladd)
 #if SHIFT >= 1
 SSE_HELPER_FMAP(helper_fma4ps,  ZMM_S, 2 << SHIFT, float32_muladd)
 SSE_HELPER_FMAP(helper_fma4pd,  ZMM_D, 1 << SHIFT, float64_muladd)
+
+/* AVX-VNNI helpers */
+void glue(helper_vpdpbusd, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+{
+    for (int i = 0; i < (2 << SHIFT); i++) {
+        int32_t acc = (int32_t)(uint8_t)v->B(4 * i + 0) * (int8_t)s->B(4 * i + 0)
+                    + (int32_t)(uint8_t)v->B(4 * i + 1) * (int8_t)s->B(4 * i + 1)
+                    + (int32_t)(uint8_t)v->B(4 * i + 2) * (int8_t)s->B(4 * i + 2)
+                    + (int32_t)(uint8_t)v->B(4 * i + 3) * (int8_t)s->B(4 * i + 3);
+        d->L(i) = (uint32_t)(d->L(i) + (uint32_t)acc);
+    }
+}
+
+void glue(helper_vpdpbusds, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+{
+    for (int i = 0; i < (2 << SHIFT); i++) {
+        int64_t acc = (int64_t)(uint8_t)v->B(4 * i + 0) * (int8_t)s->B(4 * i + 0)
+                    + (int64_t)(uint8_t)v->B(4 * i + 1) * (int8_t)s->B(4 * i + 1)
+                    + (int64_t)(uint8_t)v->B(4 * i + 2) * (int8_t)s->B(4 * i + 2)
+                    + (int64_t)(uint8_t)v->B(4 * i + 3) * (int8_t)s->B(4 * i + 3)
+                    + (int64_t)(int32_t)d->L(i);
+        if (acc > INT32_MAX) {
+            acc = INT32_MAX;
+        } else if (acc < INT32_MIN) {
+            acc = INT32_MIN;
+        }
+        d->L(i) = (uint32_t)(int32_t)acc;
+    }
+}
+
+void glue(helper_vpdpwssd, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+{
+    for (int i = 0; i < (2 << SHIFT); i++) {
+        int64_t acc = (int64_t)(int16_t)v->W(2 * i + 0) * (int16_t)s->W(2 * i + 0)
+                    + (int64_t)(int16_t)v->W(2 * i + 1) * (int16_t)s->W(2 * i + 1)
+                    + (int64_t)(int32_t)d->L(i);
+        d->L(i) = (uint32_t)acc;
+    }
+}
+
+void glue(helper_vpdpwssds, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+{
+    for (int i = 0; i < (2 << SHIFT); i++) {
+        int64_t acc = (int64_t)(int16_t)v->W(2 * i + 0) * (int16_t)s->W(2 * i + 0)
+                    + (int64_t)(int16_t)v->W(2 * i + 1) * (int16_t)s->W(2 * i + 1)
+                    + (int64_t)(int32_t)d->L(i);
+        if (acc > INT32_MAX) {
+            acc = INT32_MAX;
+        } else if (acc < INT32_MIN) {
+            acc = INT32_MIN;
+        }
+        d->L(i) = (uint32_t)(int32_t)acc;
+    }
+}
+
+/* GFNI helpers */
+#if SHIFT == 1
+static inline uint8_t gf2p8_mul(uint8_t a, uint8_t b)
+{
+    uint8_t p = 0;
+    for (int bit = 0; bit < 8; bit++) {
+        if (b & 1) {
+            p ^= a;
+        }
+        a = (uint8_t)((a << 1) ^ ((a & 0x80) ? 0x1b : 0));
+        b >>= 1;
+    }
+    return p;
+}
+
+static uint8_t gf2p8_inv(uint8_t x)
+{
+    /* In GF(2^8) mod 0x11B, x^254 == x^(-1) for x != 0 and 0^254 == 0. */
+    uint8_t x2 = gf2p8_mul(x, x);
+    uint8_t x3 = gf2p8_mul(x2, x);
+    uint8_t x6 = gf2p8_mul(x3, x3);
+    uint8_t x12 = gf2p8_mul(x6, x6);
+    uint8_t x15 = gf2p8_mul(x12, x3);
+    uint8_t x30 = gf2p8_mul(x15, x15);
+    uint8_t x60 = gf2p8_mul(x30, x30);
+    uint8_t x63 = gf2p8_mul(x60, x3);
+    uint8_t x126 = gf2p8_mul(x63, x63);
+    uint8_t x127 = gf2p8_mul(x126, x);
+    return gf2p8_mul(x127, x127);
+}
+
+static inline uint8_t gf2p8_affine_byte(uint64_t matrix, uint8_t x, uint8_t imm)
+{
+    uint8_t out = 0;
+    for (int bit = 0; bit < 8; bit++) {
+        uint8_t row = (uint8_t)(matrix >> (8 * (7 - bit)));
+        uint8_t parity = (uint8_t)(__builtin_parity((unsigned)(row & x)) & 1);
+        out |= (uint8_t)((parity ^ ((imm >> bit) & 1)) << bit);
+    }
+    return out;
+}
+#endif
+
+void glue(helper_gf2p8mulb, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+{
+    for (int i = 0; i < (8 << SHIFT); i++) {
+        d->B(i) = gf2p8_mul((uint8_t)v->B(i), (uint8_t)s->B(i));
+    }
+}
+
+void glue(helper_gf2p8affineqb, SUFFIX)(CPUX86State *env, Reg *d, Reg *v,
+                                        Reg *s, uint32_t imm)
+{
+    for (int q = 0; q < (1 << SHIFT); q++) {
+        uint64_t xq = v->Q(q);
+        uint64_t matrix = s->Q(q);
+        uint64_t res = 0;
+        for (int b = 0; b < 8; b++) {
+            uint8_t xb = (uint8_t)(xq >> (8 * b));
+            res |= (uint64_t)gf2p8_affine_byte(matrix, xb, (uint8_t)imm) << (8 * b);
+        }
+        d->Q(q) = res;
+    }
+}
+
+void glue(helper_gf2p8affineinvqb, SUFFIX)(CPUX86State *env, Reg *d, Reg *v,
+                                           Reg *s, uint32_t imm)
+{
+    for (int q = 0; q < (1 << SHIFT); q++) {
+        uint64_t xq = v->Q(q);
+        uint64_t matrix = s->Q(q);
+        uint64_t res = 0;
+        for (int b = 0; b < 8; b++) {
+            uint8_t xb = gf2p8_inv((uint8_t)(xq >> (8 * b)));
+            res |= (uint64_t)gf2p8_affine_byte(matrix, xb, (uint8_t)imm) << (8 * b);
+        }
+        d->Q(q) = res;
+    }
+}
 #endif
 
 #if SHIFT == 1

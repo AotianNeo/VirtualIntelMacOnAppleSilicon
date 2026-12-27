@@ -22,6 +22,10 @@
 #include <pthread_np.h>
 #endif
 
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+
 /*
  * This is not defined on Linux, but the man page indicates
  * the buffer must be at least 16 bytes, including the NUL
@@ -381,6 +385,17 @@ typedef struct {
     char *name;
 } QemuThreadArgs;
 
+#ifdef __APPLE__
+static bool qemu_thread_is_background_helper(const char *name)
+{
+    return strcmp(name, "worker") == 0 ||
+           strcmp(name, "call_rcu") == 0 ||
+           strcmp(name, "IO mon_iothread") == 0 ||
+           strcmp(name, "mon_iothread") == 0 ||
+           strncmp(name, "vfs-req-", 8) == 0;
+}
+#endif
+
 static void *qemu_thread_start(void *args)
 {
     QemuThreadArgs *qemu_thread_args = args;
@@ -390,6 +405,11 @@ static void *qemu_thread_start(void *args)
 
     if (qemu_thread_args->name) {
         qemu_thread_set_name(qemu_thread_args->name);
+#ifdef __APPLE__
+        if (qemu_thread_is_background_helper(qemu_thread_args->name)) {
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        }
+#endif
     }
     QEMU_TSAN_ANNOTATE_THREAD_NAME(qemu_thread_args->name);
     g_free(qemu_thread_args->name);

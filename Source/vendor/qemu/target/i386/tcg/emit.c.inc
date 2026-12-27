@@ -793,6 +793,8 @@ BINARY_IMM_SSE(VDPPS,      dpps)
 BINARY_IMM_SSE(VDPPD,      dppd)
 BINARY_IMM_SSE(VMPSADBW,   mpsadbw)
 BINARY_IMM_SSE(PCLMULQDQ,  pclmulqdq)
+BINARY_IMM_SSE(GF2P8AFFINEQB,    gf2p8affineqb)
+BINARY_IMM_SSE(GF2P8AFFINEINVQB, gf2p8affineinvqb)
 
 
 #define UNARY_INT_GVEC(uname, func, ...)                                           \
@@ -966,6 +968,12 @@ BINARY_INT_SSE(VAESDEC, aesdec)
 BINARY_INT_SSE(VAESDECLAST, aesdeclast)
 BINARY_INT_SSE(VAESENC, aesenc)
 BINARY_INT_SSE(VAESENCLAST, aesenclast)
+
+BINARY_INT_SSE(VPDPBUSD,  vpdpbusd)
+BINARY_INT_SSE(VPDPBUSDS, vpdpbusds)
+BINARY_INT_SSE(VPDPWSSD,  vpdpwssd)
+BINARY_INT_SSE(VPDPWSSDS, vpdpwssds)
+BINARY_INT_SSE(GF2P8MULB, gf2p8mulb)
 
 #define UNARY_CMP_SSE(uname, lname)                                                \
 static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                   \

@@ -150,6 +150,7 @@ typedef struct DisasContext {
     int cpuid_ext3_features;
     int cpuid_7_0_ebx_features;
     int cpuid_7_0_ecx_features;
+    int cpuid_7_0_edx_features;
     int cpuid_7_1_eax_features;
     int cpuid_xsave_features;
 
@@ -2845,12 +2846,13 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
                 goto illegal_op;
             }
             if (s->prefix & PREFIX_REPZ) {
-                if (!(s->cpuid_7_0_ecx_features & CPUID_7_0_ECX_RDPID)) {
+                if ((s->prefix & PREFIX_DATA) ||
+                    !(s->cpuid_7_0_ecx_features & CPUID_7_0_ECX_RDPID)) {
                     goto illegal_op;
                 }
                 gen_helper_rdpid(s->T0, tcg_env);
                 rm = (modrm & 7) | REX_B(s);
-                gen_op_mov_reg_v(s, dflag, rm, s->T0);
+                gen_op_mov_reg_v(s, MO_32, rm, s->T0);
                 break;
             } else {
                 if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_RDSEED)) {
@@ -3215,6 +3217,14 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             mod = (modrm >> 6) & 3;
             ot = (mod != 3 ? MO_16 : s->dflag);
             gen_st_modrm(s, decode, ot);
+            break;
+        case 0xe8: /* serialize */
+            if (!(s->cpuid_7_0_edx_features & CPUID_7_0_EDX_SERIALIZE) ||
+                (s->prefix & (PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ))) {
+                goto illegal_op;
+            }
+            tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
+            s->base.is_jmp = DISAS_EOB_NEXT;
             break;
         case 0xee: /* rdpkru */
             if (s->prefix & (PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ)) {
@@ -3618,6 +3628,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->cpuid_ext3_features = env->features[FEAT_8000_0001_ECX];
     dc->cpuid_7_0_ebx_features = env->features[FEAT_7_0_EBX];
     dc->cpuid_7_0_ecx_features = env->features[FEAT_7_0_ECX];
+    dc->cpuid_7_0_edx_features = env->features[FEAT_7_0_EDX];
     dc->cpuid_7_1_eax_features = env->features[FEAT_7_1_EAX];
     dc->cpuid_xsave_features = env->features[FEAT_XSAVE];
     dc->jmp_opt = !((cflags & CF_NO_GOTO_TB) ||

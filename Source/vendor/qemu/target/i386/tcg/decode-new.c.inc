@@ -757,6 +757,11 @@ static const X86OpEntry opcodes_0F38_00toEF[240] = {
     [0x46] = X86_OP_ENTRY3(VPSRAV,      V,x,  H,x,       W,x,  vex6 chk(W0) cpuid(AVX2) p_66),
     [0x47] = X86_OP_ENTRY3(VPSLLV,      V,x,  H,x,       W,x,  vex6 cpuid(AVX2) p_66),
 
+    [0x50] = X86_OP_ENTRY3(VPDPBUSD,    V,x,  H,x,       W,x,  vex6 chk(W0) cpuid(AVX_VNNI) p_66),
+    [0x51] = X86_OP_ENTRY3(VPDPBUSDS,   V,x,  H,x,       W,x,  vex6 chk(W0) cpuid(AVX_VNNI) p_66),
+    [0x52] = X86_OP_ENTRY3(VPDPWSSD,    V,x,  H,x,       W,x,  vex6 chk(W0) cpuid(AVX_VNNI) p_66),
+    [0x53] = X86_OP_ENTRY3(VPDPWSSDS,   V,x,  H,x,       W,x,  vex6 chk(W0) cpuid(AVX_VNNI) p_66),
+
     [0x90] = X86_OP_ENTRY3(VPGATHERD, V,x,  H,x,  M,d,  vex12 cpuid(AVX2) p_66), /* vpgatherdd/q */
     [0x91] = X86_OP_ENTRY3(VPGATHERQ, V,x,  H,x,  M,q,  vex12 cpuid(AVX2) p_66), /* vpgatherqd/q */
     [0x92] = X86_OP_ENTRY3(VPGATHERD, V,x,  H,x,  M,d,  vex12 cpuid(AVX2) p_66), /* vgatherdps/d */
@@ -853,6 +858,7 @@ static const X86OpEntry opcodes_0F38_00toEF[240] = {
     [0xcb] = X86_OP_ENTRY2(SHA256RNDS2, V,dq, W,dq, cpuid(SHA_NI)),
     [0xcc] = X86_OP_ENTRY2(SHA256MSG1,  V,dq, W,dq, cpuid(SHA_NI)),
     [0xcd] = X86_OP_ENTRY2(SHA256MSG2,  V,dq, W,dq, cpuid(SHA_NI)),
+    [0xcf] = X86_OP_ENTRY3(GF2P8MULB,   V,x,  H,x,       W,x,  vex4 chk(W0) cpuid(GFNI) p_66),
 
     [0xdb] = X86_OP_ENTRY3(VAESIMC,     V,dq, None,None, W,dq, vex4 cpuid(AES) p_66),
     [0xdc] = X86_OP_ENTRY3(VAESENC,     V,x,  H,x,       W,x,  vex4 cpuid(AES) p_66),
@@ -979,7 +985,7 @@ static const X86OpEntry opcodes_0F3A[256] = {
     [0x40] = X86_OP_ENTRY4(VDPPS,      V,x,  H,x,  W,x,  vex2 cpuid(SSE41) p_66),
     [0x41] = X86_OP_ENTRY4(VDPPD,      V,dq, H,dq, W,dq, vex2 cpuid(SSE41) p_66),
     [0x42] = X86_OP_ENTRY4(VMPSADBW,   V,x,  H,x,  W,x,  vex2 cpuid(SSE41) avx2_256 p_66),
-    [0x44] = X86_OP_ENTRY4(PCLMULQDQ,  V,dq, H,dq, W,dq, vex4 cpuid(PCLMULQDQ) p_66),
+    [0x44] = X86_OP_ENTRY4(PCLMULQDQ,  V,x,  H,x,  W,x,  vex4 cpuid(PCLMULQDQ) p_66),
     [0x46] = X86_OP_ENTRY4(VPERM2x128, V,qq, H,qq, W,qq, vex6 chk(W0) cpuid(AVX2) p_66),
 
     [0x60] = X86_OP_ENTRY4(PCMPESTRM,  None,None, V,dq, W,dq, vex4_unal cpuid(SSE42) p_66),
@@ -1015,6 +1021,8 @@ static const X86OpEntry opcodes_0F3A[256] = {
     [0x4c] = X86_OP_ENTRY4(VPBLENDVB, V,x,  H,x,  W,x,   vex6 chk(W0) cpuid(AVX) p_66 avx2_256),
 
     [0xcc] = X86_OP_ENTRY3(SHA1RNDS4,  V,dq, W,dq, I,b,  cpuid(SHA_NI)),
+    [0xce] = X86_OP_ENTRY4(GF2P8AFFINEQB,    V,x,  H,x,  W,x,  vex4 chk(W1) cpuid(GFNI) p_66),
+    [0xcf] = X86_OP_ENTRY4(GF2P8AFFINEINVQB, V,x,  H,x,  W,x,  vex4 chk(W1) cpuid(GFNI) p_66),
 
     [0xdf] = X86_OP_ENTRY3(VAESKEYGEN, V,dq, W,dq, I,b,  vex4 cpuid(AES) p_66),
 
@@ -2590,7 +2598,15 @@ static bool has_cpuid_feature(DisasContext *s, X86CPUIDFeature cpuid)
     case X86_FEAT_MOVBE:
         return (s->cpuid_ext_features & CPUID_EXT_MOVBE);
     case X86_FEAT_PCLMULQDQ:
-        return (s->cpuid_ext_features & CPUID_EXT_PCLMULQDQ);
+        if (!(s->cpuid_ext_features & CPUID_EXT_PCLMULQDQ)) {
+            return false;
+        } else if (!(s->prefix & PREFIX_VEX)) {
+            return true;
+        } else if (!(s->cpuid_ext_features & CPUID_EXT_AVX)) {
+            return false;
+        } else {
+            return !s->vex_l || (s->cpuid_7_0_ecx_features & CPUID_7_0_ECX_VPCLMULQDQ);
+        }
     case X86_FEAT_POPCNT:
         return (s->cpuid_ext_features & CPUID_EXT_POPCNT);
     case X86_FEAT_SSE:
@@ -2642,7 +2658,15 @@ static bool has_cpuid_feature(DisasContext *s, X86CPUIDFeature cpuid)
         return (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_FSGSBASE);
     case X86_FEAT_SHA_NI:
         return (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_SHA_NI);
+    case X86_FEAT_GFNI:
+        if (!(s->cpuid_7_0_ecx_features & CPUID_7_0_ECX_GFNI)) {
+            return false;
+        }
+        return !(s->prefix & PREFIX_VEX) || (s->cpuid_ext_features & CPUID_EXT_AVX);
 
+    case X86_FEAT_AVX_VNNI:
+        return (s->cpuid_ext_features & CPUID_EXT_AVX) &&
+               (s->cpuid_7_1_eax_features & CPUID_7_1_EAX_AVX_VNNI);
     case X86_FEAT_CMPCCXADD:
         return (s->cpuid_7_1_eax_features & CPUID_7_1_EAX_CMPCCXADD);
 
@@ -3020,11 +3044,13 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         if ((decode.e.check & X86_CHECK_VEX128) && s->vex_l) {
             goto illegal_op;
         }
-        if ((decode.e.check & X86_CHECK_W0) && s->vex_w) {
-            goto illegal_op;
-        }
-        if ((decode.e.check & X86_CHECK_W1) && !s->vex_w) {
-            goto illegal_op;
+        if (s->prefix & PREFIX_VEX) {
+            if ((decode.e.check & X86_CHECK_W0) && s->vex_w) {
+                goto illegal_op;
+            }
+            if ((decode.e.check & X86_CHECK_W1) && !s->vex_w) {
+                goto illegal_op;
+            }
         }
     }
 
