@@ -57,6 +57,7 @@ void tr_init(const TrConfig *config);
 #define TR_WALK_AVX      (1U << 5) // Requesting vCPU has CR4.OSXSAVE and XCR0.SSE+YMM
 #define TR_WALK_FP_TRAP  (1U << 4) // (CR0 & (CR0_TS | CR0_EM)) != 0 (0xC)
 void tr_set_walk_mode(uint32_t flags);
+void tr_set_caller_ctx(void *ctx);
 
 // Translates x86 `rip` in the given view. `cr3` and `cpl` describe the view. With `single` the block is exactly one
 // instruction, never registered for lookup: it runs once after a self-modifying write.

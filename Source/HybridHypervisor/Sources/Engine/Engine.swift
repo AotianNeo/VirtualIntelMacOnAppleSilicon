@@ -876,6 +876,7 @@ public final class Engine {
                 walkMode |= UInt32(TR_WALK_AVX)
             }
             tr_set_walk_mode(walkMode)
+            tr_set_caller_ctx(c)
             let coldBefore = tally != nil ? tr_stats().blocks : 0
             var result = TrResult()
             var needPost = false
