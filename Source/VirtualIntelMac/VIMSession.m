@@ -401,6 +401,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL tpmDeviceAttached;
 @property NSString *launchedWindowsGPU;
 @property NSString *launchedVirtIOGPUBackend;
+@property BOOL launchedVirtIOTCLOResize;
 @property NSString *launchedDriverSignatureCompat;
 @property NSString *launchedGuestDriverPath;
 @property(weak) NSToolbarItem *performanceMonitorToolbarItem;
@@ -1195,6 +1196,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         @"display_scale_percent":@(self.vmwareTools.lastAppliedDisplayScalePercent),
         @"windows_gpu":self.launchedWindowsGPU?:@"",
         @"virtio_dx_backend":self.launchedVirtIOGPUBackend?:@"",
+        @"virtio_tclo_resize":@(self.launchedVirtIOTCLOResize),
+        @"vmtools_resolution_capable":@(self.vmwareTools.guestResolutionCapable),
         @"dse_compat":self.launchedDriverSignatureCompat?:@"",
         @"tpm_enabled":@(self.tpmDeviceAttached),
         @"app_socket":VIMDebugServer.sharedServer.socketPath?:@"",
@@ -2051,10 +2054,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSString *dseCompatMode=VIMEffectiveDriverSignatureCompat(config,effectiveEnv);
         BOOL useVirtioGPU=[gpuPref isEqual:@"virtio-gpu"];
         BOOL stdVGA=[gpuPref isEqual:@"vga"];
+        BOOL virtioTCLOResize=useVirtioGPU&&[effectiveEnv[@"VIM_VIRTIO_TCLO_RESIZE"] isEqual:@"1"];
         self.launchedWindowsGPU=gpuPref;
         self.launchedVirtIOGPUBackend=useVirtioGPU?virtioDXBackend:@"";
+        self.launchedVirtIOTCLOResize=virtioTCLOResize;
         self.launchedDriverSignatureCompat=dseCompatMode;
         self.displayConnection.surfaceAllowsSoftwareFallback=useVirtioGPU;
+        // Single-channel resize arbitration for VirtIO GPU (per VMwareResolutionSet.exe
+        // adapter filter RE): default to native QEMU dpy_set_ui_info -> viogpuap so
+        // TCLO doesn't spam failed Resolution_Set calls or race EDID. Set
+        // VIM_VIRTIO_TCLO_RESIZE=1 only when a viogpu-aware TCLO helper is installed.
+        self.vmwareTools.resolutionRequestsEnabled=(!useVirtioGPU||virtioTCLOResize);
         if(useVirtioGPU) {
             NSFileManager *gpuFM=NSFileManager.defaultManager;
             NSString *envGPURT=effectiveEnv[@"AERO_GPU_RUNTIME_DIR"];
@@ -2132,9 +2142,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 @"-device",[NSString stringWithFormat:@"virtio-vga-gl,id=video0,hostmem=4G,blob=true,neptune=true%@,xres=%lu,yres=%lu,refresh_rate=%u",
                     virtioVenusActive?@",venus=true":@"",
                     (unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
-            gpuLaunchLog=[NSString stringWithFormat:@"Graphics backend: VirtIO GPU 3D (Neptune%@%@; runtime=%@; driver=%@)",
+            gpuLaunchLog=[NSString stringWithFormat:@"Graphics backend: VirtIO GPU 3D (Neptune%@%@; resize=%@; runtime=%@; driver=%@)",
                 virtioVenusActive?@" + Venus/KosmicKrisp":@"",
                 [virtioDXBackend isEqual:@"auto"]?@"":([NSString stringWithFormat:@", dx=%@",virtioDXBackend]),
+                virtioTCLOResize?@"tclo-opt-in":@"virtio-display",
                 resolvedVirtIOBase,
                 self.launchedGuestDriverPath?:@"not bundled"];
         } else if(!stdVGA) {
@@ -6210,6 +6221,18 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 - (void)requestWindowsResolution:(NSSize)pixels {
     if(!self.dynamicResolutionEnabled)return;
     BOOL changed=!NSEqualSizes(pixels,self.lastRequestedSize);
+    if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]) {
+        // Keep a single authoritative resize channel per event to avoid dual-driver races.
+        if(self.launchedVirtIOTCLOResize&&self.vmwareTools.guestResolutionCapable) {
+            if(changed)self.lastRequestedSize=pixels;
+            if(changed||!NSEqualSizes(pixels,self.vmwareTools.guestScreenSize))
+                [self.vmwareTools requestGuestResolution:pixels];
+        } else if(changed) {
+            self.lastRequestedSize=pixels;
+            [self.displayConnection requestWidth:pixels.width height:pixels.height density:0];
+        }
+        return;
+    }
     if(changed) {
         self.lastRequestedSize=pixels;
         [self.displayConnection requestWidth:pixels.width height:pixels.height density:0];

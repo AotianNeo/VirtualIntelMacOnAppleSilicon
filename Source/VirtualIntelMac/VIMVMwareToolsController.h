@@ -61,6 +61,17 @@ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
 /** Enable or disable automatic guest resize on window changes (default YES). */
 @property(nonatomic) BOOL autoFitEnabled;
 
+/**
+ * Enable or disable outgoing TCLO resolution and Hz-nudge commands
+ * (DisplayTopology_Set / Resolution_Set). Default YES. Set NO on VirtIO GPU
+ * when QEMU dpy_set_ui_info -> viogpuap is the authoritative resize channel so
+ * HGFS, clipboard, DnD, GuestInfo, and DPI scaling stay active without racing.
+ */
+@property(nonatomic) BOOL resolutionRequestsEnabled;
+
+/** YES when connected and guest advertised resolution_server, display_topology_set, or resolution_set. */
+@property(nonatomic, readonly) BOOL guestResolutionCapable;
+
 /** Enable or disable automatic Windows guest UI DPI scaling via desktopEvents.dll. */
 @property(nonatomic) BOOL autoDisplayScalingEnabled;
 
