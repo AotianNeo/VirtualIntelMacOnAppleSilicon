@@ -30,6 +30,7 @@
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
 #include "qemu/rcu.h"
+#include "accel/tcg/handoff.h"
 #include "system/cpu-timers.h"
 #include "system/memory.h"
 #include "system/address-spaces.h"
@@ -504,8 +505,16 @@ static bool x86_hv_stimer_try_post_sint_bql(X86CPU *cpu, int idx,
         }
         if (posted) {
             memory_region_set_dirty(mr, xlat, 40);
+            if (tcg_handoff && tcg_handoff->note_write) {
+                tcg_handoff->note_write(memory_region_get_ram_addr(mr) + xlat,
+                                        40, false);
+            }
         } else if (marked_pending) {
             memory_region_set_dirty(mr, xlat, sizeof(struct hyperv_message_header));
+            if (tcg_handoff && tcg_handoff->note_write) {
+                tcg_handoff->note_write(memory_region_get_ram_addr(mr) + xlat,
+                                        sizeof(struct hyperv_message_header), false);
+            }
         }
     }
 

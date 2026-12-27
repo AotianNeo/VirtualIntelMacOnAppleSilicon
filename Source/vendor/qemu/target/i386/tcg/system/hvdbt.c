@@ -306,16 +306,27 @@ static void hvdbt_drain_fast_ipi_to_apic(CPUState *cs, bool include_local_irr)
     }
     bool drained = false;
     for (int i = 0; i < 8; i++) {
-        uint32_t bits = __atomic_exchange_n(&cpu->fast_host_irr[i], 0u, __ATOMIC_SEQ_CST);
+        uint32_t host_bits = __atomic_exchange_n(&cpu->fast_host_irr[i], 0u, __ATOMIC_SEQ_CST);
+        uint32_t host_ae = (host_bits && cpu->host_auto_eoi)
+            ? __atomic_fetch_and(&cpu->host_auto_eoi[i], ~host_bits, __ATOMIC_SEQ_CST)
+            : 0u;
+        uint32_t local_bits = 0u;
+        uint32_t local_ae = 0u;
         if (include_local_irr) {
-            bits |= __atomic_exchange_n(&cpu->fast_irr[i], 0u, __ATOMIC_SEQ_CST);
+            local_bits = __atomic_exchange_n(&cpu->fast_irr[i], 0u, __ATOMIC_SEQ_CST);
+            local_ae = (local_bits && cpu->auto_eoi)
+                ? __atomic_fetch_and(&cpu->auto_eoi[i], ~local_bits, __ATOMIC_SEQ_CST)
+                : 0u;
         }
+        uint32_t bits = host_bits | local_bits;
+        uint32_t ae = (host_bits & host_ae) | (local_bits & local_ae);
         while (bits) {
             int b = ctz32(bits);
+            uint32_t mask = 1u << b;
             bits &= bits - 1u;
             int vec = i * 32 + b;
             if (vec >= 16) {
-                apic_hvdbt_inject_edge_irq(apic, vec);
+                apic_deliver_sint_irq(apic, vec, (ae & mask) != 0);
                 drained = true;
             }
         }
@@ -590,6 +601,10 @@ static void hvdbt_direct_commit(MemoryListener *listener)
             }
         }
         if (!matched && hv_direct_del_q[d].size) {
+            if (strcmp(hv_direct_del_q[d].name, "hostmem-background") == 0 &&
+                hv_hostmem_gpa == hv_direct_del_q[d].gpa) {
+                hv_hostmem_gpa = 0;
+            }
             engine_unmap_direct(hv.engine, hv_direct_del_q[d].gpa, hv_direct_del_q[d].size);
         }
     }
@@ -1811,17 +1826,21 @@ static void hvdbt_put_state(CPUState *cs)
      * SynIC message-mode Hyper-V synthetic timers into EL1. */
     {
         X86CPU *x86_cpu = X86_CPU(cs);
+        APICCommonState *apic = x86_cpu->apic_state;
+        bool apic_ready = apic && (apic->apicbase & MSR_IA32_APICBASE_ENABLE) &&
+                          !(apic->apicbase & MSR_IA32_APICBASE_EXTD) &&
+                          !apic->vapic_paddr;
         bool has_synic = hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_SYNIC);
         bool has_stimer = hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_STIMER);
         if (has_synic || has_stimer) {
             EngineHvStimerState st = { 0 };
-            QEMU_BUILD_BUG_ON(sizeof(st.hv_synic_sint) !=
+            QEMU_BUILD_BUG_ON(sizeof(st.synic_sint) !=
                               sizeof(env->msr_hv_synic_sint));
-            st.hv_synic_valid = 1;
-            st.hv_synic_simp = env->msr_hv_synic_msg_page;
-            memcpy(st.hv_synic_sint, env->msr_hv_synic_sint,
-                   sizeof(st.hv_synic_sint));
-            if (has_stimer &&
+            st.synic_valid = 1;
+            st.synic_simp = env->msr_hv_synic_msg_page;
+            memcpy(st.synic_sint, env->msr_hv_synic_sint,
+                   sizeof(st.synic_sint));
+            if (has_stimer && apic_ready &&
                 engine_hv_fast_stimer_enabled(HV(cs)->engine) &&
                 !x86_cpu->hv_stimer_due_mask &&
                 !x86_cpu->hv_stimer_work_queued) {
@@ -1837,12 +1856,12 @@ static void hvdbt_put_state(CPUState *cs)
                     if (!((scfg & direct_mode) ? can_direct : can_msg)) {
                         continue;
                     }
-                    st.hv_stimer_cfg[i] = scfg;
-                    st.hv_stimer_cnt[i] = env->msr_hv_stimer_count[i];
-                    st.hv_stimer_mask |= (1u << i);
+                    st.cfg[i] = scfg;
+                    st.cnt[i] = env->msr_hv_stimer_count[i];
+                    st.mask |= (1u << i);
                     if (pending) {
-                        st.hv_stimer_pending_mask |= (1u << i);
-                        st.hv_stimer_pending_exp[i] =
+                        st.pending_mask |= (1u << i);
+                        st.pending_exp[i] =
                             x86_cpu->hv_stimers[i].pending_exp_time;
                         x86_cpu->hv_stimers[i].msg_pending = false;
                         x86_cpu->hv_stimers[i].pending_exp_time = 0;
@@ -1924,18 +1943,18 @@ static void hvdbt_get_state(CPUState *cs)
     {
         EngineHvStimerState st;
         engine_get_hv_stimer_handoff(HV(cs)->engine, &st);
-        if (st.hv_stimer_mask) {
+        if (st.mask || st.pending_mask) {
             X86CPU *x86_cpu = X86_CPU(cs);
             for (int i = 0; i < HV_STIMER_COUNT; i++) {
-                if (st.hv_stimer_mask & (1u << i)) {
+                if (st.mask & (1u << i)) {
                     x86_hv_stimer_restore_bql(x86_cpu, i,
-                                              st.hv_stimer_cfg[i],
-                                              st.hv_stimer_cnt[i]);
-                    if (st.hv_stimer_pending_mask & (1u << i)) {
-                        x86_cpu->hv_stimers[i].msg_pending = true;
-                        x86_cpu->hv_stimers[i].pending_exp_time =
-                            st.hv_stimer_pending_exp[i];
-                    }
+                                              st.cfg[i],
+                                              st.cnt[i]);
+                }
+                if (st.pending_mask & (1u << i)) {
+                    x86_cpu->hv_stimers[i].msg_pending = true;
+                    x86_cpu->hv_stimers[i].pending_exp_time =
+                        st.pending_exp[i];
                 }
             }
         }
@@ -2684,6 +2703,7 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
     }
     HvCpu *cpu = HV(cs);
     if (!cpu->fallback_quantum && !cpu->transition_guard) {
+        hvdbt_prepare_tcg(cs);
         return cflags;
     }
     bool legacy = hvdbt_legacy_tcg_quantum();
