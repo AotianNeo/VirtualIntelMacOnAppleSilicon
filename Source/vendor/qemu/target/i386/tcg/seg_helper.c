@@ -1244,6 +1244,11 @@ void do_interrupt_all(X86CPU *cpu, int intno, int is_int,
             count++;
         }
     }
+#if !defined(CONFIG_USER_ONLY)
+    /* Defense-in-depth: never walk IDT/GDT/TSS or push an interrupt frame
+     * through a deferred stale TCG soft-TLB after returning from HVDBT. */
+    tcg_handoff_prepare_tcg(CPU(cpu));
+#endif
     if (env->cr[0] & CR0_PE_MASK) {
 #if !defined(CONFIG_USER_ONLY)
         if (env->hflags & HF_GUEST_MASK) {

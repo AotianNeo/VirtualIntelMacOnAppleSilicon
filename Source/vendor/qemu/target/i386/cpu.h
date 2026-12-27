@@ -2352,6 +2352,7 @@ typedef struct X86HvStimer {
     int index;
     QEMUTimer *qtimer;
     uint64_t next_exp_ns;
+    uint64_t pending_exp_time;
     bool msg_pending;
 } X86HvStimer;
 
@@ -2551,6 +2552,10 @@ struct ArchCPU {
 
     bool xen_vapic;
     X86HvStimer hv_stimers[HV_STIMER_COUNT];
+    uint32_t hv_stimer_due_mask;
+    bool hv_stimer_work_queued;
+    uint64_t hv_hlt_rip;
+    uint64_t hv_hlt_next_rip;
 };
 
 #ifndef CONFIG_USER_ONLY
@@ -2558,6 +2563,7 @@ void x86_hv_synic_reset(X86CPU *cpu);
 void x86_hv_synic_unrealize(X86CPU *cpu);
 bool x86_hv_synic_msr_read_bql(X86CPU *cpu, uint32_t msr, uint64_t *val_out);
 bool x86_hv_synic_msr_write_bql(X86CPU *cpu, uint32_t msr, uint64_t val);
+void x86_hv_stimer_restore_bql(X86CPU *cpu, int idx, uint64_t cfg, uint64_t cnt);
 #endif
 
 typedef struct X86CPUModel X86CPUModel;

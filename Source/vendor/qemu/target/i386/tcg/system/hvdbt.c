@@ -121,6 +121,7 @@ typedef struct {
     bool in_engine;
     bool until_kernel; /* after a reset: firmware and boot loaders stay on TCG, as on a first boot */
     bool tcg_ran; /* normal TBs have been generated: engine writes may have made them stale, and nothing tells TCG */
+    bool tlb_stale; /* engine ran since last TCG soft-TLB flush; flush lazily before TCG runs */
     bool fallback_quantum;
     bool fallback_isolated;
     bool fallback_hard_tripped;
@@ -155,6 +156,10 @@ typedef struct {
     /* Per-vCPU shared pointers into EngineCtx for lockless Fast-IPI delivery. */
     uint32_t *fast_host_irr, *fast_irr, *fast_irr_prio, *fast_in_engine;
     uint32_t *fast_apic_active, *fast_apic_id, *fast_apic_ldr, *fast_apic_dfr;
+    /* Per-vCPU shared pointers into EngineCtx for SynIC SINT AutoEOI sync. */
+    uint32_t *host_auto_eoi, *auto_eoi;
+    /* Last Hyper-V MSR values mirrored between CPUX86State and EL1 shared block. */
+    EngineHyperVState last_hv;
     /* Per-vCPU lockless HC_HLT wait state (ZERO BQL; strict leaf lock). */
     QemuMutex hlt_lock;
     QemuCond hlt_cond;
@@ -502,7 +507,8 @@ static bool hvdbt_direct_section(MemoryRegionSection *section)
 
     if (!name || (strcmp(name, "vga.vram") && strcmp(name, "vmvga.vram") &&
                   strcmp(name, "vmsvga.fifo") && strcmp(name, "vmvga.fifo") &&
-                  strcmp(name, "vim-gl-headless-mailbox")) || !memory_region_is_ram(section->mr)) {
+                  strcmp(name, "vim-gl-headless-mailbox") &&
+                  strcmp(name, "hostmem-background")) || !memory_region_is_ram(section->mr)) {
         return false;
     }
     /* Whole, aligned and at its BAR: the low VGA window is an alias of the same RAM, and it keeps its device path. */
@@ -521,6 +527,22 @@ typedef struct {
 static HvDirectSlot hv_direct_add_q[16];
 static HvDirectSlot hv_direct_del_q[16];
 static int hv_direct_add_n, hv_direct_del_n;
+static uint64_t hv_hostmem_gpa;
+
+void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size);
+void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size)
+{
+    if (!hv.engine || !hv_hostmem_gpa || !host_ptr || !size) {
+        return;
+    }
+    uint64_t page = qemu_real_host_page_size();
+    uint64_t aligned = (size + page - 1) & ~(page - 1);
+    bool ok = engine_remap_direct(hv.engine, hv_hostmem_gpa + offset, host_ptr, aligned);
+    if (!ok) {
+        fprintf(stderr, "hvdbt: remap hostmem blob gpa=0x%llx size=0x%llx failed\n",
+                (unsigned long long)(hv_hostmem_gpa + offset), (unsigned long long)aligned);
+    }
+}
 
 static void hvdbt_direct_begin(MemoryListener *listener)
 {
@@ -577,6 +599,9 @@ static void hvdbt_direct_commit(MemoryListener *listener)
         }
         bool done = engine_map_direct(hv.engine, hv_direct_add_q[a].gpa,
                                       hv_direct_add_q[a].host, hv_direct_add_q[a].size);
+        if (done && strcmp(hv_direct_add_q[a].name, "hostmem-background") == 0) {
+            hv_hostmem_gpa = hv_direct_add_q[a].gpa;
+        }
         char line[120];
         snprintf(line, sizeof(line), "direct map of '%s' at 0x%llx: %s", hv_direct_add_q[a].name,
                  (unsigned long long)hv_direct_add_q[a].gpa, done ? "done" : "refused");
@@ -1729,6 +1754,8 @@ static void hvdbt_put_state(CPUState *cs)
         s.dr[i] = lma ? env->dr[i] : (uint32_t)env->dr[i];
     }
     engine_set_state(HV(cs)->engine, &s);
+    X86_CPU(cs)->hv_hlt_rip = 0;
+    X86_CPU(cs)->hv_hlt_next_rip = 0;
     hvdbt_mirror_apic_to_ctx(cs);
     {
         APICCommonState *apic = X86_CPU(cs)->apic_state;
@@ -1738,6 +1765,96 @@ static void hvdbt_put_state(CPUState *cs)
         uint64_t arch_cap = (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES)
                             ? env->features[FEAT_ARCH_CAPABILITIES] : 0;
         engine_set_spec_msrs(HV(cs)->engine, arch_cap, env->spec_ctrl);
+    }
+
+    /* Push only Hyper-V MSRs modified in QEMU TCG since the last handoff so an
+     * AP joining with zeroed TCG MSRs never clobbers live partition-wide state. */
+    {
+        HvCpu *cpu = HV(cs);
+        EngineHyperVState cur = {
+            .guest_os_id = env->msr_hv_guest_os_id,
+            .hypercall_msr = env->msr_hv_hypercall,
+            .ref_tsc_msr = env->msr_hv_tsc,
+            .apic_assist_msr = env->msr_hv_vapic,
+        };
+        EngineHyperVState live;
+        engine_get_hv_state(cpu->engine, &live);
+        uint32_t mask = 0;
+        if (cur.guest_os_id != cpu->last_hv.guest_os_id &&
+            cur.guest_os_id != live.guest_os_id) {
+            mask |= ENGINE_HV_SYNC_GUEST_OS_ID;
+        }
+        if (cur.hypercall_msr != cpu->last_hv.hypercall_msr &&
+            cur.hypercall_msr != live.hypercall_msr) {
+            mask |= ENGINE_HV_SYNC_HYPERCALL;
+        }
+        if (cur.ref_tsc_msr != cpu->last_hv.ref_tsc_msr &&
+            cur.ref_tsc_msr != live.ref_tsc_msr) {
+            mask |= ENGINE_HV_SYNC_REF_TSC;
+        }
+        if (cur.apic_assist_msr != cpu->last_hv.apic_assist_msr &&
+            cur.apic_assist_msr != live.apic_assist_msr) {
+            mask |= ENGINE_HV_SYNC_APIC_ASSIST;
+        }
+        if (mask != 0) {
+            engine_sync_hv_from_host(cpu->engine, &cur, mask);
+            engine_get_hv_state(cpu->engine, &live);
+        }
+        cpu->last_hv = live;
+        env->msr_hv_guest_os_id = live.guest_os_id;
+        env->msr_hv_hypercall = live.hypercall_msr;
+        env->msr_hv_tsc = live.ref_tsc_msr;
+        env->msr_hv_vapic = live.apic_assist_msr;
+    }
+
+    /* Sync SynIC SIMP/SINT snapshots and adopt eligible direct-mode and classic
+     * SynIC message-mode Hyper-V synthetic timers into EL1. */
+    {
+        X86CPU *x86_cpu = X86_CPU(cs);
+        bool has_synic = hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_SYNIC);
+        bool has_stimer = hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_STIMER);
+        if (has_synic || has_stimer) {
+            EngineHvStimerState st = { 0 };
+            QEMU_BUILD_BUG_ON(sizeof(st.hv_synic_sint) !=
+                              sizeof(env->msr_hv_synic_sint));
+            st.hv_synic_valid = 1;
+            st.hv_synic_simp = env->msr_hv_synic_msg_page;
+            memcpy(st.hv_synic_sint, env->msr_hv_synic_sint,
+                   sizeof(st.hv_synic_sint));
+            if (has_stimer &&
+                engine_hv_fast_stimer_enabled(HV(cs)->engine) &&
+                !x86_cpu->hv_stimer_due_mask &&
+                !x86_cpu->hv_stimer_work_queued) {
+                const uint64_t direct_mode = 1ULL << 12; /* HV_STIMER_CFG_DIRECT_MODE */
+                bool can_direct = hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_STIMER_DIRECT);
+                bool can_msg = has_synic;
+                for (int i = 0; i < HV_STIMER_COUNT; i++) {
+                    uint64_t scfg = env->msr_hv_stimer_config[i];
+                    bool pending = x86_cpu->hv_stimers[i].msg_pending;
+                    if (!(scfg || pending)) {
+                        continue;
+                    }
+                    if (!((scfg & direct_mode) ? can_direct : can_msg)) {
+                        continue;
+                    }
+                    st.hv_stimer_cfg[i] = scfg;
+                    st.hv_stimer_cnt[i] = env->msr_hv_stimer_count[i];
+                    st.hv_stimer_mask |= (1u << i);
+                    if (pending) {
+                        st.hv_stimer_pending_mask |= (1u << i);
+                        st.hv_stimer_pending_exp[i] =
+                            x86_cpu->hv_stimers[i].pending_exp_time;
+                        x86_cpu->hv_stimers[i].msg_pending = false;
+                        x86_cpu->hv_stimers[i].pending_exp_time = 0;
+                    }
+                    x86_hv_synic_msr_write_bql(
+                        x86_cpu,
+                        HV_X64_MSR_STIMER0_CONFIG + (uint32_t)i * 2u,
+                        0);
+                }
+            }
+            engine_set_hv_stimer_adopt(HV(cs)->engine, &st);
+        }
     }
 
     /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */
@@ -1795,6 +1912,39 @@ static void hvdbt_get_state(CPUState *cs)
     if (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES) {
         env->spec_ctrl = engine_get_spec_ctrl(HV(cs)->engine);
     }
+    {
+        EngineHyperVState live;
+        engine_get_hv_state(HV(cs)->engine, &live);
+        env->msr_hv_guest_os_id = live.guest_os_id;
+        env->msr_hv_hypercall = live.hypercall_msr;
+        env->msr_hv_tsc = live.ref_tsc_msr;
+        env->msr_hv_vapic = live.apic_assist_msr;
+        HV(cs)->last_hv = live;
+    }
+    {
+        EngineHvStimerState st;
+        engine_get_hv_stimer_handoff(HV(cs)->engine, &st);
+        if (st.hv_stimer_mask) {
+            X86CPU *x86_cpu = X86_CPU(cs);
+            for (int i = 0; i < HV_STIMER_COUNT; i++) {
+                if (st.hv_stimer_mask & (1u << i)) {
+                    x86_hv_stimer_restore_bql(x86_cpu, i,
+                                              st.hv_stimer_cfg[i],
+                                              st.hv_stimer_cnt[i]);
+                    if (st.hv_stimer_pending_mask & (1u << i)) {
+                        x86_cpu->hv_stimers[i].msg_pending = true;
+                        x86_cpu->hv_stimers[i].pending_exp_time =
+                            st.hv_stimer_pending_exp[i];
+                    }
+                }
+            }
+        }
+    }
+    {
+        uint64_t next_rip = engine_get_hlt_boundary_next_rip(HV(cs)->engine);
+        X86_CPU(cs)->hv_hlt_next_rip = next_rip;
+        X86_CPU(cs)->hv_hlt_rip = next_rip ? (lma ? s.rip : (uint32_t)s.rip) : 0;
+    }
     env->gdt.base = lma ? s.gdt_base : (uint32_t)s.gdt_base;
     env->gdt.limit = s.gdt_limit;
     env->idt.base = lma ? s.idt_base : (uint32_t)s.idt_base;
@@ -1809,7 +1959,9 @@ static void hvdbt_get_state(CPUState *cs)
         env->tr.selector = s.tr;
         /* Match helper_ltr: the GDT has the busy bit, but the TCG TR
          * cache holds the available TSS type for protected-mode IRQs. */
-        env->tr.flags = (s.tr & ~3) ? DESC_P_MASK | (9 << DESC_TYPE_SHIFT) : 0;
+        env->tr.flags = (s.tr & 0xfffc) ? (DESC_P_MASK | (9 << DESC_TYPE_SHIFT)) : 0;
+    } else if ((s.tr & 0xfffc) && (((env->tr.flags >> DESC_TYPE_SHIFT) & 0xf) == 11)) {
+        env->tr.flags = DESC_P_MASK | (9 << DESC_TYPE_SHIFT);
     }
     env->tr.base = lma ? s.tss_base : (uint32_t)s.tss_base;
     env->tr.limit = s.tss_limit;
@@ -1882,8 +2034,27 @@ static void hvdbt_get_state(CPUState *cs)
             cpu_x86_update_dr7(env, new_dr7);
         }
     }
-    /* shortcut: a whole TLB flush at every return to TCG, since guest tables changed unseen. Measure before narrowing it. */
-    tlb_flush(cs);
+    /* Defer the soft-TLB flush until TCG actually runs (hvdbt_prepare_tcg). */
+    HV(cs)->tlb_stale = true;
+}
+
+static void hvdbt_flush_stale_tlb(CPUState *cs)
+{
+    HvCpu *cpu = HV(cs);
+    if (cpu->tlb_stale) {
+        cpu->tlb_stale = false;
+        tlb_flush(cs);
+    }
+}
+
+static void hvdbt_prepare_tcg(CPUState *cs)
+{
+    if (cs->cpu_index >= HVDBT_MAX_CPUS) {
+        return;
+    }
+    hvdbt_flush_stale_tlb(cs);
+    X86_CPU(cs)->hv_hlt_rip = 0;
+    X86_CPU(cs)->hv_hlt_next_rip = 0;
 }
 
 /* ---- The other direction: TCG and DMA writing what the engine translated or shadows ---- */
@@ -2116,7 +2287,9 @@ static void hvdbt_reset(void *opaque)
         memset(hv_cpus[i].fallback_hist, 0, sizeof(hv_cpus[i].fallback_hist));
         hv_cpus[i].fallback_hist_next = 0;
         hv_cpus[i].transition_guard = false;
+        hv_cpus[i].tlb_stale = false;
         hv_cpus[i].pending_irq = 0;
+        memset(&hv_cpus[i].last_hv, 0, sizeof(hv_cpus[i].last_hv));
         hv_cpus[i].hlt_sleeping = false;
         hv_cpus[i].hlt_woken = false;
         if (hv_cpus[i].fast_in_engine) {
@@ -2562,6 +2735,7 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
                 cpu->fallback_isolated = false;
                 cpu->fallback_left = 0;
                 cpu->fallback_hard_tripped = false;
+                hvdbt_prepare_tcg(cs);
                 return cflags;
             } else {
                 bool was_tripped = tripped_now || cpu->fallback_hard_tripped;
@@ -2585,6 +2759,7 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
         count = (cpu->fallback_quantum && cpu->fallback_left > 0)
             ? MIN(cpu->fallback_left, 256u) : 256u;
     }
+    hvdbt_prepare_tcg(cs);
     return (cflags & ~CF_COUNT_MASK) | CF_HANDOFF_GUARD |
         CF_NO_GOTO_TB | CF_NO_GOTO_PTR | count;
 }
@@ -2831,6 +3006,9 @@ static void hvdbt_run(CPUState *cs)
                                   &cpu->fast_apic_active, &cpu->fast_apic_id,
                                   &cpu->fast_apic_ldr, &cpu->fast_apic_dfr);
     }
+    if (!cpu->auto_eoi) {
+        engine_apic_auto_eoi_ptrs(cpu->engine, &cpu->host_auto_eoi, &cpu->auto_eoi);
+    }
     if (cpu->tcg_ran) { /* the flush runs from the work queue, then the TB miss brings control back. It is exclusive: with several vCPUs, it stops the others at a boundary */
         cpu->tcg_ran = false;
         queue_tb_flush(cs);
@@ -2883,10 +3061,12 @@ static void hvdbt_run(CPUState *cs)
     case ENGINE_RUN_BOUNDARY: /* whatever asked for the stop is in TCG's loop now */
         break;
     case ENGINE_RUN_ERROR:
+        hvdbt_flush_stale_tlb(cs);
         error_report("hvdbt: %s", engine_error_text(cpu->engine));
         hvdbt_finish(cs);
         break;
     default:
+        hvdbt_flush_stale_tlb(cs);
         error_report("hvdbt: engine_run returned %d", result);
         hvdbt_finish(cs);
         break;
@@ -3239,6 +3419,7 @@ static bool hvdbt_deliver_pending_irq(CPUState *cs)
     }
     int vec = (int)(cpu->pending_irq - 1);
     cpu->pending_irq = 0;
+    hvdbt_flush_stale_tlb(cs);
     bql_lock();
     do_interrupt_x86_hardirq(cpu_env(cs), vec, 1);
     bql_unlock();
@@ -3255,6 +3436,7 @@ static const TcgHandoffOps hvdbt_ops = {
     .sync_tlb_flush = hvdbt_sync_tlb_flush,
     .trip_fallback = hvdbt_trip_fallback,
     .deliver_pending_irq = hvdbt_deliver_pending_irq,
+    .prepare_tcg = hvdbt_prepare_tcg,
 };
 
 static void __attribute__((constructor)) hvdbt_init(void)

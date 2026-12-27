@@ -38,6 +38,9 @@ typedef struct TcgHandoffOps {
      * inside cpu_handle_interrupt() with cpu->jmp_env armed, before polling
      * QEMU's APIC or executing a TB. Returns true iff a vector was delivered. */
     bool (*deliver_pending_irq)(CPUState *cpu);
+    /* Flush any deferred soft-TLB invalidation recorded when HVDBT returned
+     * before TCG reads guest IDT/GDT/TSS/stack or translates/executes a TB. */
+    void (*prepare_tcg)(CPUState *cpu);
 } TcgHandoffOps;
 
 extern const TcgHandoffOps *tcg_handoff;
@@ -46,6 +49,13 @@ static inline void tcg_handoff_trip_fallback(CPUState *cpu)
 {
     if (unlikely(tcg_handoff && tcg_handoff->trip_fallback)) {
         tcg_handoff->trip_fallback(cpu);
+    }
+}
+
+static inline void tcg_handoff_prepare_tcg(CPUState *cpu)
+{
+    if (unlikely(tcg_handoff && tcg_handoff->prepare_tcg)) {
+        tcg_handoff->prepare_tcg(cpu);
     }
 }
 

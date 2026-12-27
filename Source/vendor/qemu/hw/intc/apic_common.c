@@ -193,6 +193,7 @@ void apic_init_reset(APICCommonState *s)
     memset(s->isr, 0, sizeof(s->isr));
     memset(s->tmr, 0, sizeof(s->tmr));
     memset(s->irr, 0, sizeof(s->irr));
+    memset(s->auto_eoi, 0, sizeof(s->auto_eoi));
     for (i = 0; i < APIC_LVT_NB; i++) {
         s->lvt[i] = APIC_LVT_MASKED;
     }
