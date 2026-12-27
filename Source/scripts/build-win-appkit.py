@@ -486,6 +486,28 @@ def find_xp_vmware_tools_iso(explicit):
     return None
 
 
+def bundle_viogpu_drivers(drivers_src: Path, dest_root: Path):
+    """Copy VirtIO GPU 3D Windows driver packages (win2022-pkg / win7-pkg) into Runtime/Drivers/viogpu3d."""
+    if not drivers_src or not drivers_src.is_dir():
+        return []
+    copied = []
+    for pkg in ('win2022-pkg', 'win7-pkg'):
+        src = drivers_src / pkg
+        if not (src / 'viogpu3d.inf').is_file():
+            continue
+        dst = dest_root / pkg
+        if dst.exists():
+            shutil.rmtree(dst)
+        dst.mkdir(parents=True, exist_ok=True)
+        for entry in sorted(src.iterdir()):
+            if entry.name.startswith('.') or not entry.is_file():
+                continue
+            shutil.copy2(entry, dst / entry.name)
+        copied.append(pkg)
+        print(f'Bundled VirtIO GPU 3D driver package: {src} -> {dst}', flush=True)
+    return copied
+
+
 def stage_and_sign_bundle(
     *,
     source,
@@ -503,6 +525,7 @@ def stage_and_sign_bundle(
     build_version,
     auto_open_vm=None,
     xp_tools_iso=None,
+    viogpu_drivers_src=None,
     allow_missing_aero=False,
 ):
     output_app.parent.mkdir(parents=True, exist_ok=True)
@@ -547,6 +570,12 @@ def stage_and_sign_bundle(
             shutil.copyfile(xp_tools_iso, guest_tools_dir / 'VMware-Tools-XP-winPreVista.iso')
             print(f'Bundled Windows XP VMware Tools ISO: {xp_tools_iso}', flush=True)
 
+        # 3c. Bundle VirtIO GPU 3D Windows driver packages (skipping macOS codesign on PE binaries).
+        bundle_viogpu_drivers(
+            viogpu_drivers_src or (source / 'drivers/viogpu3d'),
+            runtime / 'Drivers/viogpu3d',
+        )
+
 
         # 4. Stamp deterministic git version and optional VIMAutoOpenMachine into Info.plist.
         info_path = staged / 'Contents/Info.plist'
@@ -590,6 +619,8 @@ def main():
     parser.add_argument('--aero-runtime', type=Path, default=Path('/Users/admin/.gemini/antigravity/scratch/aero-runtime'))
     parser.add_argument('--ovmf', type=Path, default=None)
     parser.add_argument('--xp-vmware-tools-iso', type=Path, default=None)
+    parser.add_argument('--viogpu-drivers', type=Path, default=None,
+                        help='Directory containing viogpu3d win2022-pkg / win7-pkg driver packages')
     parser.add_argument('--entitlements', type=Path, default=None)
     parser.add_argument('--build-root', type=Path, default=source / 'Build')
     parser.add_argument('--engine-output', type=Path, default=None)
@@ -654,6 +685,7 @@ def main():
         build_version=build_version,
         auto_open_vm=args.auto_open_vm,
         xp_tools_iso=xp_tools_iso,
+        viogpu_drivers_src=args.viogpu_drivers.resolve() if args.viogpu_drivers else (source / 'drivers/viogpu3d'),
         allow_missing_aero=args.allow_missing_aero_runtime,
     )
     print(f'Built and signed Windows AppKit bundle: {output_app}', flush=True)

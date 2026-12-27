@@ -608,6 +608,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                     :VIMLocalized(@"settings.windows-svga3d-resolution-and-scaling", @"Scaling filter and Auto-Fit apply immediately via VMware Tools."));
             NSMutableArray<NSView *> *items=[NSMutableArray arrayWithObjects:grid,preview,adaptiveBox,autofit,retinaBox,nil];
             if(supportsScaling)[items addObject:autoScaleBox];
+            if([curGPU isEqual:@"virtio-gpu"]&&!isXP)
+                [items addObject:[self button:VIMLocalized(@"session.install-virtio-gpu-drivers", @"Install VirtIO GPU Drivers") action:@selector(installVirtIOGPUDrivers:)]];
             [items addObject:VIMText(gpuHint,NO)];
             [items addObject:VIMText(hint,NO)];
             NSStackView *col=VIMColumn(items);
@@ -745,7 +747,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [source.widthAnchor constraintEqualToConstant:280].active=YES;
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.source", @"Source:")],source]];
         } else if(images.count<VIMImageSlotCount)[rows addObject:@[NSGridCell.emptyContentView,[self button:VIMLocalized(@"settings.connect-image", @"Connect Image…") action:@selector(chooseDisc:)]]];
-        if(self.machine.windowsGuest)[rows addObject:@[NSGridCell.emptyContentView,[self button:VIMLocalized(@"session.install-vmware-tools", @"Install VMware Tools") action:@selector(installVMwareTools:)]]];
+        if(self.machine.windowsGuest) {
+            NSButton *toolsBtn=[self button:VIMLocalized(@"session.install-vmware-tools", @"Install VMware Tools") action:@selector(installVMwareTools:)];
+            if(!VIMIsXPWindowsGuest(self.machine.guest)) {
+                NSButton *gpuBtn=[self button:VIMLocalized(@"session.install-virtio-gpu-drivers", @"Install VirtIO GPU Drivers") action:@selector(installVirtIOGPUDrivers:)];
+                NSStackView *driverBtns=[NSStackView stackViewWithViews:@[toolsBtn,gpuBtn]];driverBtns.spacing=8;
+                [rows addObject:@[NSGridCell.emptyContentView,driverBtns]];
+            } else {
+                [rows addObject:@[NSGridCell.emptyContentView,toolsBtn]];
+            }
+        }
         NSGridView *grid=[NSGridView gridViewWithViews:rows];grid.columnSpacing=12;grid.rowSpacing=14;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
         return VIMColumn(@[grid,VIMText(VIMLocalized(@"vimmachinesettings.connect-iso-cdr-toast-or-unencrypted-dmg-images", @"Connect ISO, CDR, Toast or unencrypted DMG images."),NO)]);
     }
@@ -1711,6 +1722,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)chooseDisc:(id)sender {[VIMSession chooseOpticalMediaForMachine:self.machine window:self.window];}
 - (void)ejectDisc:(id)sender {[VIMSession ejectOpticalMediaForMachine:self.machine window:self.window];}
 - (void)installVMwareTools:(id)sender {[VIMSession installVMwareToolsForMachine:self.machine window:self.window];}
+- (void)installVirtIOGPUDrivers:(id)sender {[VIMSession installVirtIOGPUDriversForMachine:self.machine window:self.window];}
 - (void)copyConnection:(NSButton *)sender {[NSPasteboard.generalPasteboard clearContents];[NSPasteboard.generalPasteboard setString:sender.identifier forType:NSPasteboardTypeString];}
 - (void)openConnection:(NSButton *)sender {
     if(self.hardwareIndex==1&&self.machine.preMetalGuest){

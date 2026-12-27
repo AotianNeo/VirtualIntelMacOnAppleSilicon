@@ -26528,6 +26528,168 @@
         }
       }
     },
+    "session.install-virtio-gpu-drivers": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install VirtIO GPU Drivers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装 VirtIO GPU 驱动"
+          }
+        }
+      }
+    },
+    "session.missing-virtio-gpu-drivers": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bundled VirtIO GPU 3D driver files were not found. Rebuild or reinstall the complete app."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到内置的 VirtIO GPU 3D 驱动文件。请重新构建或重新安装完整的应用。"
+          }
+        }
+      }
+    },
+    "session.preparing-virtio-gpu-drivers": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing VirtIO GPU Drivers…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在准备 VirtIO GPU 驱动…"
+          }
+        }
+      }
+    },
+    "session.virtio-gpu-drivers-already-mounted": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The VIOGPU3D driver disc is already inserted. Open the CD/DVD drive in Windows and run Install-VirtIO-GPU.cmd."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已插入 VIOGPU3D 驱动光盘。请在 Windows 中打开光驱并运行 Install-VirtIO-GPU.cmd。"
+          }
+        }
+      }
+    },
+    "session.virtio-gpu-drivers-mounted": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The VIOGPU3D driver disc is inserted. Open the CD/DVD drive in Windows and run Install-VirtIO-GPU.cmd."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已插入 VIOGPU3D 驱动光盘。请在 Windows 中打开光驱并运行 Install-VirtIO-GPU.cmd。"
+          }
+        }
+      }
+    },
+    "session.virtio-gpu-drivers-mounted-stopped": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The VIOGPU3D driver disc is attached. Start Windows, open the CD/DVD drive, and run Install-VirtIO-GPU.cmd."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已挂载 VIOGPU3D 驱动光盘。请启动 Windows，打开光驱并运行 Install-VirtIO-GPU.cmd。"
+          }
+        }
+      }
+    },
+    "session.virtio-gpu-drivers-status": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VIOGPU3D disc inserted. Run Install-VirtIO-GPU.cmd inside Windows."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已插入 VIOGPU3D 光盘。请在 Windows 中运行 Install-VirtIO-GPU.cmd。"
+          }
+        }
+      }
+    },
+    "session.virtio-gpu-drivers-unsupported": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VirtIO GPU 3D drivers are available for Windows Vista, 7, 8, 10, 11, and Server guests."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VirtIO GPU 3D 驱动适用于 Windows Vista、7、8、10、11 及 Server 客户机。"
+          }
+        }
+      }
+    },
+    "session.virtio-gpu-drivers-x86-unsupported": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VirtIO GPU 3D drivers only support 64-bit Windows guests."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VirtIO GPU 3D 驱动仅支持 64 位 Windows 客户机。"
+          }
+        }
+      }
+    },
     "session.secure-boot-vars-missing": {
       "comment": "lane/app-ui-dual-gpu",
       "extractionState": "manual",
