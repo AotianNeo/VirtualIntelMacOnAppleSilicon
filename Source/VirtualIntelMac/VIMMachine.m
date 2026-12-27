@@ -2062,6 +2062,9 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     }
     if(!ok){[fm removeItemAtURL:stage error:nil];return nil;}
     NSString *resolvedBus=diskBus.length?diskBus:(isXP?@"ide":@"ahci");
+    if(!diskBus.length&&uefi&&([guest isEqual:@"win10"]||[guest isEqual:@"win11"])&&![architecture isEqual:@"x86"]) {
+        resolvedBus=@"nvme";
+    }
     NSUInteger maxWinMem=VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon);
     NSUInteger clampedMemory=MAX((NSUInteger)(isXP?512:1024),MIN(memoryMiB?:(isXP?3072:4096),maxWinMem));
     NSMutableArray<NSDictionary *> *defaultShares=[NSMutableArray array];
@@ -2084,12 +2087,16 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         @"FirmwareSource":uefi?@"ovmf":@"seabios", @"WindowsFirmware":mode,
         @"NetworkAdapter":isXP?@"rtl8139":(uefi?@"e1000e":@"e1000"),
         @"WindowsGPU":@"vmware-svga",
+        @"VirtIOGPUBackend":@"auto",
+        @"DriverSignatureCompat":@"whitelist",
+        @"TPMEnabled":@(uefi&&[guest isEqual:@"win11"]),
         @"InstallState":@"installed",
         @"DisplayMode":liveHiDPI?@"retina":@"scaled",
         @"RetinaEnabled":@(liveHiDPI),
         @"AutoDisplayScalingEnabled":@(liveHiDPI),
         @"DynamicResolutionEnabled":@YES,
         @"DisplayRefreshRate":@"auto",
+        @"DisplayAdaptiveRefresh":@NO,
         @"AudioEnabled":@YES,
         @"NetworkConnected":@YES,
         @"SharedFoldersEnabled":@YES,

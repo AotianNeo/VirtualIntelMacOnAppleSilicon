@@ -38,6 +38,8 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 @property(nonatomic, readonly) BOOL supportsSeaBIOSBootMenu;
 @property(nonatomic, readonly) BOOL supportsFirmwareBootMenu;
 @property(nonatomic, readonly) NSString *displayScalingFilter;
+@property(nonatomic, readonly) NSInteger displayFSRSharpness;
+@property(nonatomic, readonly) BOOL displayAdaptiveRefresh;
 @property(nonatomic, readonly, getter=isPaused) BOOL paused;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;

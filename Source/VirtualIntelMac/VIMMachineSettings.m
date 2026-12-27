@@ -12,6 +12,8 @@
 #import "VIMNetworkDefaults.h"
 #import "VIMSMBService.h"
 #import "VIMHostAudio.h"
+#import "VIMRefreshPreview.h"
+#import "VIMWindowsPreferences.h"
 #import "VIMAlerts.h"
 #import "VIMConfigurationTabs.h"
 #import "VIMDiskMaintenance.h"
@@ -150,6 +152,9 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
 @property NSString *guestUsername;
 @property NSSlider *memorySlider;
 @property NSTextField *memoryValue;
+@property NSSlider *fsrSharpnessSlider;
+@property NSTextField *fsrSharpnessValue;
+@property VIMRefreshPreview *refreshPreview;
 @property NSTextView *descriptionEditor;
 @property uint64_t diskBytes;
 @property uint64_t otherBytes;
@@ -295,7 +300,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(![self.section isEqual:@"Hardware"])return;
     // Only rebuild panes whose layout or available choices depend on the edit.
     NSDictionary *paneKeys=@{
-        @1:@[@"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter"],
+        @1:@[@"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"WindowsGPU",@"VirtIOGPUBackend",@"DisplayRefreshRate",@"DisplayAdaptiveRefresh"],
         @3:@[@"NetworkMode",@"NetworkConnected"],
         @4:@[@"AudioInputDevice",@"AudioOutputDevice"],
         @6:@[@"OpticalMedia",@"AdditionalMedia"]
@@ -504,10 +509,50 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     if(self.hardwareIndex==1) {
         if(self.machine.windowsGuest) {
+            BOOL running=[VIMSession isRunningMachine:self.machine];
+            NSPopUpButton *gpuPopup=[NSPopUpButton new];
+            NSArray *gpuValues=@[@"vmware-svga",@"virtio-gpu",@"vga",@"qxl"];
+            NSArray *gpuTitles=@[
+                VIMLocalized(@"settings.gpu.vmware-svga", @"VMware SVGA 3D (DXVK)"),
+                VIMLocalized(@"settings.gpu.virtio-gpu", @"VirtIO GPU 3D (Neptune)"),
+                VIMLocalized(@"settings.gpu.vga", @"Standard VGA"),
+                VIMLocalized(@"settings.gpu.qxl", @"QXL")];
+            [gpuPopup addItemsWithTitles:gpuTitles];
+            NSString *curGPU=VIMEffectiveWindowsGPU(c,@{});
+            NSUInteger gpuIdx=[gpuValues indexOfObject:curGPU];
+            [gpuPopup selectItemAtIndex:gpuIdx!=NSNotFound?gpuIdx:0];
+            gpuPopup.target=self;gpuPopup.action=@selector(windowsGPUChanged:);
+            NSPopUpButton *dxBackendPopup=nil;
+            if([curGPU isEqual:@"virtio-gpu"]) {
+                dxBackendPopup=[NSPopUpButton new];
+                NSArray *dxValues=@[@"auto",@"dxmt",@"d3dmetal"];
+                NSArray *dxTitles=@[
+                    VIMLocalized(@"settings.gpu.dx-auto", @"Automatic"),
+                    @"DXMT",
+                    @"D3DMetal"];
+                [dxBackendPopup addItemsWithTitles:dxTitles];
+                NSString *curDX=VIMEffectiveVirtIOGPUBackend(c,@{});
+                NSUInteger dxIdx=[dxValues indexOfObject:curDX];
+                [dxBackendPopup selectItemAtIndex:dxIdx!=NSNotFound?dxIdx:0];
+                dxBackendPopup.target=self;dxBackendPopup.action=@selector(virtioDXBackendChanged:);
+            }
             NSPopUpButton *filter=[NSPopUpButton new];
-            [filter addItemsWithTitles:@[VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"),VIMLocalized(@"ui.linear", @"Linear")]];
-            [filter selectItemAtIndex:[VIMDisplayScalingFilter(c) isEqual:@"nearest"]?0:1];
+            [filter addItemsWithTitles:@[
+                VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"),
+                VIMLocalized(@"ui.linear", @"Linear"),
+                VIMLocalized(@"settings.fsr1", @"AMD FSR 1.0 (EASU + RCAS)")]];
+            NSString *curFilter=VIMDisplayScalingFilter(c);
+            NSInteger filterIdx=[curFilter isEqual:@"nearest"]?0:([curFilter isEqual:@"fsr1"]?2:1);
+            [filter selectItemAtIndex:filterIdx];
             filter.target=self;filter.action=@selector(scalingFilterChanged:);
+            NSSlider *sharpSlider=[NSSlider sliderWithValue:VIMDisplayFSRSharpness(c) minValue:0 maxValue:100 target:self action:@selector(fsrSharpnessChanged:)];
+            sharpSlider.continuous=YES;
+            NSTextField *sharpValue=[NSTextField labelWithString:[NSString stringWithFormat:@"%ld%%",(long)VIMDisplayFSRSharpness(c)]];
+            sharpValue.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+            self.fsrSharpnessSlider=sharpSlider;
+            self.fsrSharpnessValue=sharpValue;
+            NSStackView *sharpRow=[NSStackView stackViewWithViews:@[sharpSlider,sharpValue]];sharpRow.spacing=8;
+            [sharpSlider.widthAnchor constraintEqualToConstant:170].active=YES;
             NSPopUpButton *refresh=[NSPopUpButton new];
             NSArray *rates=@[@"auto",@"60",@"75",@"90",@"120",@"144"];
             NSArray *rateTitles=@[@"Automatic (Host ProMotion)",@"60 Hz",@"75 Hz",@"90 Hz",@"120 Hz",@"144 Hz"];
@@ -516,6 +561,11 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSUInteger rateIdx=[rates indexOfObject:curRate];
             [refresh selectItemAtIndex:rateIdx!=NSNotFound?rateIdx:0];
             refresh.target=self;refresh.action=@selector(windowsRefreshRateChanged:);
+            VIMRefreshPreview *preview=[[VIMRefreshPreview alloc] initWithFrame:NSZeroRect];
+            NSInteger hostHz=VIMHostRefreshRate(self.window.screen?:NSScreen.mainScreen);
+            preview.rate=[curRate isEqual:@"auto"]?hostHz:curRate.integerValue;
+            self.refreshPreview=preview;
+            NSButton *adaptiveBox=[self toggle:@"DisplayAdaptiveRefresh" title:VIMLocalized(@"settings.adaptive-refresh", @"Adaptive refresh rate (VRR)")];
             NSButton *autofit=[self toggle:@"AutoFitEnabled" title:VIMLocalized(@"settings.auto-fit-guest-resolution", @"Automatically resize Windows desktop to match window")];
             BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
             BOOL supportsScaling=VIMWindowsGuestSupportsDisplayScaling(self.machine.guest);
@@ -524,23 +574,37 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             if(isXP){retinaBox.state=NSControlStateValueOff;retinaBox.enabled=NO;}
             NSButton *autoScaleBox=[self toggle:@"AutoDisplayScalingEnabled" title:VIMLocalized(@"settings.auto-adjust-windows-ui-size", @"Automatically adjust user interface size in Windows")];
             if(!supportsScaling||retinaBox.state!=NSControlStateValueOn)autoScaleBox.enabled=NO;
-            NSGridView *grid=[NSGridView gridViewWithViews:@[
-                @[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter],
-                @[[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")],refresh]]];
-            grid.columnSpacing=12;grid.rowSpacing=16;
-            [filter.widthAnchor constraintEqualToConstant:220].active=YES;
-            [refresh.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
+            NSMutableArray *rows=[NSMutableArray arrayWithObjects:
+                @[[NSTextField labelWithString:VIMLocalized(@"settings.graphics-adapter", @"Graphics Adapter:")],gpuPopup], nil];
+            if(dxBackendPopup)
+                [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.gpu.dx-backend", @"DirectX Backend:")],dxBackendPopup]];
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter]];
+            if([curFilter isEqual:@"fsr1"])
+                [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.fsr-sharpness", @"FSR Sharpness:")],sharpRow]];
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")],refresh]];
+            NSGridView *grid=[NSGridView gridViewWithViews:rows];
+            grid.columnSpacing=12;grid.rowSpacing=14;
+            [gpuPopup.widthAnchor constraintEqualToConstant:220].active=YES;
+            if(dxBackendPopup)[dxBackendPopup.widthAnchor constraintEqualToAnchor:gpuPopup.widthAnchor].active=YES;
+            [filter.widthAnchor constraintEqualToAnchor:gpuPopup.widthAnchor].active=YES;
+            [refresh.widthAnchor constraintEqualToAnchor:gpuPopup.widthAnchor].active=YES;
             [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
             [grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
+            NSString *gpuHint=running
+                ?VIMLocalized(@"settings.gpu.restart-hint", @"Changing the Graphics Adapter or DirectX Backend takes effect on the next start without deleting installed guest drivers.")
+                :VIMLocalized(@"settings.gpu.switch-hint", @"Switch between VMware SVGA 3D and VirtIO GPU 3D safely; both guest drivers remain installed inside Windows.");
             NSString *hint=liveHiDPI
                 ?VIMLocalized(@"settings.windows-hidpi-live-hint", @"Windows 10/11 automatically matches this Mac’s Retina scale live via VMware Tools without signing out.")
                 :(supportsScaling
                     ?VIMLocalized(@"settings.windows-hidpi-legacy-hint", @"Scaling filter and Auto-Fit apply immediately. Windows 7/8 caps DPI scaling at 150%. Changing the scale prompts you to sign out.")
                     :VIMLocalized(@"settings.windows-svga3d-resolution-and-scaling", @"Scaling filter and Auto-Fit apply immediately via VMware Tools."));
-            NSMutableArray<NSView *> *items=[NSMutableArray arrayWithObjects:grid,autofit,retinaBox,nil];
+            NSMutableArray<NSView *> *items=[NSMutableArray arrayWithObjects:grid,preview,adaptiveBox,autofit,retinaBox,nil];
             if(supportsScaling)[items addObject:autoScaleBox];
+            [items addObject:VIMText(gpuHint,NO)];
             [items addObject:VIMText(hint,NO)];
-            return VIMColumn(items);
+            NSStackView *col=VIMColumn(items);
+            [preview.widthAnchor constraintEqualToConstant:360].active=YES;
+            return col;
         }
         NSMutableArray *views=[NSMutableArray new];
         NSArray *modes=@[@"space",@"retina",@"scaled"],*titles=@[VIMLocalized(@"settings.more-space", @"More Space"),VIMLocalized(@"settings.best-for-retina-display", @"Best for Retina display"),VIMLocalized(@"ui.scaled", @"Scaled")];
@@ -574,8 +638,12 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [options.topAnchor constraintEqualToAnchor:form.topAnchor],
             [options.bottomAnchor constraintEqualToAnchor:form.bottomAnchor]]];
         NSPopUpButton *filter=[NSPopUpButton new];
-        [filter addItemsWithTitles:@[VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"),VIMLocalized(@"ui.linear", @"Linear")]];
-        [filter selectItemAtIndex:[VIMDisplayScalingFilter(c) isEqual:@"nearest"]?0:1];
+        [filter addItemsWithTitles:@[
+            VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"),
+            VIMLocalized(@"ui.linear", @"Linear"),
+            VIMLocalized(@"settings.fsr1", @"AMD FSR 1.0 (EASU + RCAS)")]];
+        NSString *curFilter=VIMDisplayScalingFilter(c);
+        [filter selectItemAtIndex:[curFilter isEqual:@"nearest"]?0:([curFilter isEqual:@"fsr1"]?2:1)];
         filter.target=self;filter.action=@selector(scalingFilterChanged:);
         NSTextField *samplingLabel=[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")];
         CGFloat labelWidth=MAX(label.intrinsicContentSize.width,samplingLabel.intrinsicContentSize.width);
@@ -640,7 +708,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.mouse-region-accommodation", @"Mouse Region Accommodation:")],region],
             @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.release-mouse-keyboard", @"Release Mouse & Keyboard:")],release]]];
         grid.columnSpacing=12;grid.rowSpacing=18;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
-        return VIMColumn(@[grid]);
+        NSButton *rawMouse=[self toggle:@"RelativeMouseRawInput" title:VIMLocalized(@"settings.input.raw-mouse", @"Use raw mouse input (GCMouse) in Relative Mouse mode")];
+        if(!c[@"RelativeMouseRawInput"])rawMouse.state=NSControlStateValueOn;
+        return VIMColumn(@[grid,rawMouse]);
     }
     if(self.hardwareIndex==6) {
         NSArray *images=[VIMSession connectedImagesForMachine:self.machine];NSMutableArray *rows=[NSMutableArray new];
@@ -691,27 +761,54 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         @[[NSTextField labelWithString:VIMLocalized(@"settings.source", @"Source:")],source],
         @[NSGridCell.emptyContentView,[self button:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(reveal:)]], nil];
     if(self.machine.windowsGuest) {
+        NSString *fwMode=VIMWindowsFirmwareMode(self.machine.editableConfiguration,self.machine.guest);
+        BOOL uefiWin=![fwMode isEqual:@"bios"];
         NSPopUpButton *firmware=[NSPopUpButton new];
         [firmware addItemsWithTitles:VIMWindowsFirmwareLabels()];
-        NSString *mode=VIMWindowsFirmwareMode(self.machine.editableConfiguration,self.machine.guest);
-        [firmware selectItemAtIndex:[VIMWindowsFirmwareModes() indexOfObject:mode]];
+        [firmware selectItemAtIndex:[VIMWindowsFirmwareModes() indexOfObject:fwMode]];
         firmware.enabled=!running&&![VIMDiskMaintenance hasActiveOperation];
         firmware.target=self;firmware.action=@selector(windowsFirmwareChanged:);
         firmware.toolTip=VIMLocalized(@"windows.firmware.tip",@"Changes boot firmware only. The existing disk and partition table are preserved.");
         [firmware.widthAnchor constraintEqualToConstant:250].active=YES;
         [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"windows.firmware.label",@"Firmware")],firmware]];
-    }
-    if(isXP) {
+
         NSPopUpButton *bus=[NSPopUpButton new];
-        [bus addItemWithTitle:@"PIIX3 IDE (Compatible — Recommended)"];bus.lastItem.representedObject=@"ide";
-        [bus addItemWithTitle:@"SATA AHCI (ICH9 — High Performance)"];bus.lastItem.representedObject=@"ahci";
-        NSString *curBus=(self.renderValues?:self.machine.editableConfiguration)[@"DiskBus"]?:@"ide";
-        [bus selectItemAtIndex:[curBus isEqual:@"ahci"]?1:0];
+        [bus addItemWithTitle:@"PIIX3 IDE (Compatible)"];bus.lastItem.representedObject=@"ide";
+        [bus addItemWithTitle:@"SATA AHCI (ICH9)"];bus.lastItem.representedObject=@"ahci";
+        if(uefiWin){[bus addItemWithTitle:@"NVMe (Win10/11)"];bus.lastItem.representedObject=@"nvme";}
+        [bus addItemWithTitle:@"VirtIO Block"];bus.lastItem.representedObject=@"virtio";
+        NSString *curBus=(self.renderValues?:self.machine.editableConfiguration)[@"DiskBus"]?:(isXP?@"ide":@"ahci");
+        NSInteger busIdx=0;
+        for(NSInteger i=0;i<bus.numberOfItems;i++)
+            if([[bus itemAtIndex:i].representedObject isEqual:curBus]){busIdx=i;break;}
+        [bus selectItemAtIndex:busIdx];
         bus.target=self;bus.action=@selector(diskBusChanged:);
         bus.enabled=!running;
-        bus.toolTip=@"PIIX3 IDE works with all retail Windows XP discs. Use SATA AHCI (ICH9) only if your XP guest includes ICH7–ICH10 AHCI drivers (e.g. Integral Edition).";
         [bus.widthAnchor constraintEqualToConstant:250].active=YES;
         [rows addObject:@[[NSTextField labelWithString:@"Controller:"],bus]];
+
+        NSButton *tpmToggle=[self toggle:@"TPMEnabled" title:VIMLocalized(@"settings.security.tpm-enabled", @"Enable Virtual TPM 2.0 (swtpm)")];
+        tpmToggle.enabled=uefiWin&&!running;
+        [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.security.label", @"Security:")],tpmToggle]];
+
+        NSButton *sbToggle=[self toggle:@"SecureBootEnabled" title:VIMLocalized(@"settings.security.secure-boot", @"Enable UEFI Secure Boot (OVMF)")];
+        sbToggle.enabled=uefiWin&&!running;
+        [rows addObject:@[NSGridCell.emptyContentView,sbToggle]];
+
+        NSPopUpButton *dsePopup=[NSPopUpButton new];
+        NSArray *dseValues=@[@"off",@"whitelist",@"permissive"];
+        NSArray *dseTitles=@[
+            VIMLocalized(@"settings.security.dse-off", @"Off (Strict Windows DSE)"),
+            VIMLocalized(@"settings.security.dse-whitelist", @"Whitelist (Recommended)"),
+            VIMLocalized(@"settings.security.dse-permissive", @"Permissive (Allow All Local Drivers)")];
+        [dsePopup addItemsWithTitles:dseTitles];
+        NSString *curDSE=VIMEffectiveDriverSignatureCompat(self.renderValues?:self.machine.editableConfiguration,@{});
+        NSUInteger dseIdx=[dseValues indexOfObject:curDSE];
+        [dsePopup selectItemAtIndex:dseIdx!=NSNotFound?dseIdx:1];
+        dsePopup.enabled=!running;
+        dsePopup.target=self;dsePopup.action=@selector(dseCompatChanged:);
+        [dsePopup.widthAnchor constraintEqualToConstant:250].active=YES;
+        [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.security.dse-label", @"Driver Signature Compat:")],dsePopup]];
     }
     [rows addObjectsFromArray:@[
         @[[NSTextField labelWithString:VIMLocalized(@"diskmaintenance.capacity", @"Capacity:")],[NSTextField labelWithString:capacity?[NSString stringWithFormat:@"%g GB",capacity/(double)(1ULL<<30)]:VIMLocalized(@"settings.not-recorded", @"Not recorded")]],
@@ -1434,8 +1531,37 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSArray *rates=@[@"auto",@"60",@"75",@"90",@"120",@"144"];
     NSInteger idx=sender.indexOfSelectedItem;
     if(idx<0||idx>=(NSInteger)rates.count)return;
-    if([self commitSettings:@{@"DisplayRefreshRate":rates[idx]}])
+    NSString *rate=rates[idx];
+    if(self.refreshPreview) {
+        NSInteger hostHz=VIMHostRefreshRate(self.window.screen?:NSScreen.mainScreen);
+        self.refreshPreview.rate=[rate isEqual:@"auto"]?hostHz:rate.integerValue;
+    }
+    if([self commitSettings:@{@"DisplayRefreshRate":rate}])
         [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
+}
+- (void)windowsGPUChanged:(NSPopUpButton *)sender {
+    NSArray *values=@[@"vmware-svga",@"virtio-gpu",@"vga",@"qxl"];
+    NSInteger idx=sender.indexOfSelectedItem;
+    if(idx<0||idx>=(NSInteger)values.count)return;
+    if([self commitSettings:@{@"WindowsGPU":values[idx]}])[self render];
+}
+- (void)virtioDXBackendChanged:(NSPopUpButton *)sender {
+    NSArray *values=@[@"auto",@"dxmt",@"d3dmetal"];
+    NSInteger idx=sender.indexOfSelectedItem;
+    if(idx<0||idx>=(NSInteger)values.count)return;
+    [self commitSettings:@{@"VirtIOGPUBackend":values[idx]}];
+}
+- (void)dseCompatChanged:(NSPopUpButton *)sender {
+    NSArray *values=@[@"off",@"whitelist",@"permissive"];
+    NSInteger idx=sender.indexOfSelectedItem;
+    if(idx<0||idx>=(NSInteger)values.count)return;
+    [self commitSettings:@{@"DriverSignatureCompat":values[idx]}];
+}
+- (void)fsrSharpnessChanged:(NSSlider *)sender {
+    NSInteger pct=MAX(0,MIN(100,(NSInteger)llround(sender.doubleValue)));
+    if(self.fsrSharpnessValue)self.fsrSharpnessValue.stringValue=[NSString stringWithFormat:@"%ld%%",(long)pct];
+    if([self commitSettings:@{@"DisplayFSRSharpness":@(pct)}])
+        [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
 }
 - (void)commitSharedFolderEdit:(VIMCollectionEdit)edit {
     NSError *error=nil;
@@ -1526,7 +1652,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([self commitSettings:@{@"PassthroughOpenGLEnabled":@(sender.indexOfSelectedItem==0)}])[self render];
 }
 - (void)scalingFilterChanged:(NSPopUpButton *)sender {
-    if([self commitSettings:@{@"DisplayScalingFilter":sender.indexOfSelectedItem==0?@"nearest":@"linear"}])
+    NSArray *values=@[@"nearest",@"linear",@"fsr1"];
+    NSInteger idx=sender.indexOfSelectedItem;
+    if(idx<0||idx>=(NSInteger)values.count)return;
+    if([self commitSettings:@{@"DisplayScalingFilter":values[idx]}])
         [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
 }
 - (void)restoreDefaults:(id)sender {
@@ -1538,7 +1667,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL retina=!isXP&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
     NSUInteger defaultCores=MIN((NSUInteger)(isXP?2:4),NSProcessInfo.processInfo.processorCount);
     NSNumber *defaultMemory=isXP?@3072:@4096;
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
+    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest",@"DisplayFSRSharpness":@50,@"DisplayAdaptiveRefresh":@NO}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1)[VIMSession displayScalingPreferencesChangedForMachine:self.machine];
         if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];

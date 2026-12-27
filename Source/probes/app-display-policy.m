@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import "../VirtualIntelMac/VIMHostAudio.h"
 #import "../VirtualIntelMac/VIMWindowGeometry.h"
+#import "../VirtualIntelMac/VIMWindowsPreferences.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -33,6 +34,24 @@ int main(void) { @autoreleasepool {
         assert([VIMDisplayMode(base) isEqual:@"retina"]);
         assert([VIMDisplayScalingFilter(base) isEqual:@"linear"]);
     }
-    puts("PASS: pre-HiDPI guests default to Scaled/Nearest; newer guest defaults are unchanged");
+    assert([VIMDisplayScalingFilter(@{@"Guest":@"win7",@"DisplayScalingFilter":@"fsr1"}) isEqual:@"fsr1"]);
+    assert(VIMDisplayFSRSharpness(@{})==50);
+    assert(VIMDisplayFSRSharpness(@{@"DisplayFSRSharpness":@0})==0);
+    assert(VIMDisplayFSRSharpness(@{@"DisplayFSRSharpness":@120})==100);
+    assert(!VIMDisplayAdaptiveRefresh(@{}));
+    assert(VIMDisplayAdaptiveRefresh(@{@"DisplayAdaptiveRefresh":@YES}));
+    assert([VIMEffectiveWindowsGPU(@{},@{}) isEqual:@"vmware-svga"]);
+    assert([VIMEffectiveWindowsGPU(@{@"WindowsGPU":@"virtio-gpu"},@{}) isEqual:@"virtio-gpu"]);
+    assert([VIMEffectiveWindowsGPU(@{@"WindowsGPU":@"vmware-svga"},@{@"VIM_WINDOWS_GPU":@"virtio-gpu"}) isEqual:@"virtio-gpu"]);
+    assert([VIMEffectiveWindowsGPU(@{@"WindowsGPU":@"virtio-gpu"},@{@"VIM_WINDOWS_GPU":@"vmware-svga"}) isEqual:@"vmware-svga"]);
+    assert([VIMEffectiveVirtIOGPUBackend(@{},@{}) isEqual:@"auto"]);
+    assert([VIMEffectiveVirtIOGPUBackend(@{@"VirtIOGPUBackend":@"d3dmetal"},@{}) isEqual:@"d3dmetal"]);
+    assert([VIMEffectiveDriverSignatureCompat(@{},@{}) isEqual:@"whitelist"]);
+    assert([VIMEffectiveDriverSignatureCompat(@{@"DriverSignatureCompat":@"off"},@{}) isEqual:@"off"]);
+    assert([VIMEffectiveDriverSignatureCompat(@{@"DriverSignatureCompat":@"off"},@{@"LC_HVDBT_DSE_COMPAT":@"2"}) isEqual:@"permissive"]);
+    assert([VIMDriverSignatureCompatEnvValue(@"off") isEqual:@"0"]);
+    assert([VIMDriverSignatureCompatEnvValue(@"whitelist") isEqual:@"1"]);
+    assert([VIMDriverSignatureCompatEnvValue(@"permissive") isEqual:@"2"]);
+    puts("PASS: pre-HiDPI guests default to Scaled/Nearest; FSR 1.0, VRR, dual-GPU, and DSE compat policies pass");
     return 0;
 }}

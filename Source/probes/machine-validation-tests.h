@@ -26,11 +26,14 @@ static void CheckSettingRules(NSDictionary *windows, NSDictionary *mac) {
         @"Description":@"", @"OpticalMedia":@"", @"AdditionalMedia":@[@"", @"/a", @"/b"],
         @"SharedFoldersEnabled":@YES, @"SharedFolders":@[@{@"Name":@"Offline", @"Path":@"/offline", @"ReadOnly":@1}],
         @"PriorityExecutables":@[@{@"Name":@"App.exe", @"Enabled":@0, @"Level":@"high"}],
-        @"DisplayMode":@"space", @"DisplayScalingFilter":@"nearest", @"DisplayRefreshRate":@"60",
-        @"DiskBus":@"ide", @"WindowsGPU":@"vmware-svga", @"AudioOutputDevice":@"", @"AudioInputDevice":@"",
+        @"DisplayMode":@"space", @"DisplayScalingFilter":@"fsr1", @"DisplayFSRSharpness":@50,
+        @"DisplayRefreshRate":@"60", @"DisplayAdaptiveRefresh":@YES,
+        @"DiskBus":@"nvme", @"WindowsGPU":@"virtio-gpu", @"VirtIOGPUBackend":@"dxmt",
+        @"TPMEnabled":@YES, @"SecureBootEnabled":@NO, @"DriverSignatureCompat":@"whitelist",
+        @"RelativeMouseRawInput":@YES, @"AudioOutputDevice":@"", @"AudioInputDevice":@"",
         @"AudioEnabled":@1.0, @"RetinaEnabled":@YES, @"AutoDisplayScalingEnabled":@NO,
         @"ClipboardSyncEnabled":@0, @"ClipboardEnabled":@1, @"AutoFitEnabled":@1, @"DynamicResolutionEnabled":@0,
-        @"PassthroughOpenGLEnabled":@NO, @"Win11AutoUnattend":@NO, @"PassPowerStatus":@YES,
+        @"PassthroughOpenGLEnabled":@NO, @"Win11AutoUnattend":@NO, @"XPAutoUnattend":@NO, @"PassPowerStatus":@YES,
         @"WindowsFirmware":@"uefi32",
     };
     NSCAssert([EditableSettingKeys() isEqualToSet:[NSSet setWithArray:samples.allKeys]],
@@ -68,11 +71,27 @@ static void CheckSettingBounds(NSDictionary *windows, NSDictionary *mac) {
     NSDictionary *xp = @{@"Guest":@"winxp", @"MemoryMiB":@512, @"CPUCount":@1};
     CheckSettingValue(xp, @"MemoryMiB", @512, YES);
     CheckSettingValue(xp, @"MemoryMiB", @511, NO);
+    CheckSettingValue(windows, @"DiskBus", @"ide", YES);
+    CheckSettingValue(windows, @"DiskBus", @"nvme", YES);
+    CheckSettingValue(windows, @"WindowsGPU", @"vmware-svga", YES);
+    CheckSettingValue(windows, @"WindowsGPU", @"virtio-gpu", YES);
+    CheckSettingValue(windows, @"VirtIOGPUBackend", @"auto", YES);
+    CheckSettingValue(windows, @"VirtIOGPUBackend", @"d3dmetal", YES);
+    CheckSettingValue(windows, @"DisplayScalingFilter", @"linear", YES);
+    CheckSettingValue(windows, @"DisplayScalingFilter", @"nearest", YES);
+    CheckSettingValue(windows, @"DisplayScalingFilter", @"fsr1", YES);
+    CheckSettingValue(windows, @"DisplayFSRSharpness", @0, YES);
+    CheckSettingValue(windows, @"DisplayFSRSharpness", @100, YES);
+    CheckSettingValue(windows, @"DriverSignatureCompat", @"off", YES);
+    CheckSettingValue(windows, @"DriverSignatureCompat", @"whitelist", YES);
+    CheckSettingValue(windows, @"DriverSignatureCompat", @"permissive", YES);
     NSDictionary *invalid = @{
         @"CPUCount":@[@0, @65, @1.5, @"2"], @"MemoryMiB":@[@1023, @1048577, @4096.5],
         @"SSHPort":@[@1023, @65536, @2222.5], @"FileSharingPort":@[@0, @"1445"],
         @"ClipboardEnabled":@[@2, @"1", @0.5], @"PassPowerStatus":@[@-1, @"true"],
-        @"DiskBus":@[@"nvme"], @"DisplayRefreshRate":@[@60, @"100"],
+        @"DiskBus":@[@"scsi"], @"WindowsGPU":@[@"bochs"], @"VirtIOGPUBackend":@[@"vkd3d"],
+        @"DriverSignatureCompat":@[@"bypass"], @"DisplayFSRSharpness":@[@-1, @101, @50.5, @"50"],
+        @"DisplayRefreshRate":@[@60, @"100"], @"DisplayScalingFilter":@[@"bicubic", @1],
         @"MACAddress":@[@"01:00:00:00:00:00", @"00:00:00:00:00:00"],
         @"OpticalMedia":@[@"relative.iso"], @"AdditionalMedia":@[@[@"", @"", @"", @""], @[@"relative"]],
         @"SharedFolders":@[@[@{@"Name":@"..", @"Path":@"/a"}], @[@{@"Name":@"A", @"Path":@"a"}],
