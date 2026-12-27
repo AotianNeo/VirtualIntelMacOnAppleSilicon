@@ -269,6 +269,8 @@ struct VirtIOGPUGL {
     QEMUBH *async_fence_bh;
     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
     bool async_fence_enabled;
+    /* Set of active ctx_ids initialized with a render-server proxy capset. */
+    GHashTable *proxy_ctx_ids;
 
     MemoryRegion hostmem_background;
     void *hostmem_mmap;
