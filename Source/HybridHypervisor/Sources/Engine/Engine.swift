@@ -991,7 +991,7 @@ public final class Engine {
                     // Only the source site went away on a flush. The new target can be looked up.
                     tr_hash_insert(view, rip, result.arm)
                 } else if !result.flushed && site != 0 {
-                    if !cacheWasReset { tr_link(site, kind, result.arm, result.key) } // or the site is in the old cache
+                    if !cacheWasReset { tr_link(site, kind, result.arm, result.key, rip) } // or the site is in the old cache
                     tr_hash_insert(view, rip, result.arm) // so the next site with this target links in the monitor
                 }
             }
@@ -1593,8 +1593,8 @@ public final class Engine {
     }
 
     /// Any thread: a vector for the virtual APIC's IRR, as an IO-APIC or MSI would deliver.
-    public func postVector(_ vector: UInt8, level: Bool) {
-        engine_ctx_post_vector(ctx, vector, level)
+    public func postVector(_ vector: UInt8, level: Bool, autoEOI: Bool = false) {
+        engine_ctx_post_vector_ex(ctx, vector, level, autoEOI)
         interruptRequested()
     }
 

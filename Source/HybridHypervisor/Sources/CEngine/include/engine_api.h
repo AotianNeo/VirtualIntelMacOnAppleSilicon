@@ -137,6 +137,7 @@ void engine_request_boundary(EngineHandle *engine); // kick: engine_run returns 
 void engine_request_boundary_local(EngineHandle *engine); // same-thread hostcall: set stop_requested without self-canceling hv_vcpu_run
 void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pending vectors
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
+void engine_post_vector_ex(EngineHandle *engine, uint8_t vector, bool level, bool auto_eoi);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
 // monitor exit after a kick; a guest polling the written memory could see the old state for that long.
 void engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
@@ -154,6 +155,10 @@ void engine_apic_fast_ipi_ptrs(EngineHandle *engine,
                                uint32_t **fast_irr_prio_out, uint32_t **in_engine_out,
                                uint32_t **apic_active_out, uint32_t **apic_id_out,
                                uint32_t **apic_ldr_out, uint32_t **apic_dfr_out);
+// Hybrid: shared pointers to ctx->apic_host_auto_eoi[8] and ctx->apic_auto_eoi[8] for Hyper-V SynIC AUTO_EOI.
+void engine_apic_auto_eoi_ptrs(EngineHandle *engine, uint32_t **host_auto_eoi_out, uint32_t **auto_eoi_out);
+// Non-zero when HC_BOUNDARY exited from SVC_HLT: holds the post-HLT RIP so QEMU can retire HLT cleanly.
+uint64_t engine_get_hlt_boundary_next_rip(EngineHandle *engine);
 // Hybrid: publish constant/rarely-changing platform MSR values for EL1 RDMSR fast path.
 void engine_set_platform_msrs(EngineHandle *engine, uint64_t apic_base_msr, uint64_t core_thread_count);
 // Hybrid: mirror IA32_ARCH_CAPABILITIES (0x10A) and IA32_SPEC_CTRL (0x48) into EL1 fast path.
@@ -225,8 +230,11 @@ bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code
 
 // Atomic helpers the Swift side needs, implemented in C.
 void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
+void engine_ctx_post_vector_ex(void *ctx, uint8_t vector, bool level, bool auto_eoi);
 void engine_ctx_set_stop(void *ctx);
+bool engine_ctx_stop_requested(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
+void engine_ctx_apic_auto_eoi_ptrs(void *ctx, uint32_t **host_auto_eoi_out, uint32_t **auto_eoi_out);
 bool engine_ctx_has_fast_ipi(void *ctx);
 bool engine_ctx_wake_due(void *ctx, uint64_t guest_cnt);
 void engine_spin_hint(void);

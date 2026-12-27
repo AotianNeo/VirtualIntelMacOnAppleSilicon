@@ -411,6 +411,15 @@ public final class Tally: @unchecked Sendable {
         o += "pte_same64_nonempty_leaf_skips \(c.stat_pte_same64_leaf_skips)\n"
         o += "pte_same64_xmark_skips \(c.stat_pte_same64_xmark_skips)\n"
         o += "Leaf/xmark skips count shadow mirrors, not saved body kills or elapsed time. Flood/root/higher-level actions remain enabled.\n"
+        let ptHigh = withUnsafeBytes(of: c.stat_pt_high_class) { Array($0.bindMemory(to: UInt64.self)) }
+        o += "\n== higher-level PT write census (this vCPU; L1=PD, L2=PDPT, L3=PML4) ==\n"
+        o += "pt_sw_lockfree \(c.stat_pt_sw_lockfree) view_forget_skip \(c.stat_view_forget_skip)\n"
+        o += "level   preserved  rw_downgrd   pfn_remap    ps_split       us_nx     p_clear     unknown\n"
+        for lvl in 0..<3 {
+            let b = lvl * 7
+            o += String(format: "  L%d  %11llu %11llu %11llu %11llu %11llu %11llu %11llu\n",
+                        lvl + 1, ptHigh[b], ptHigh[b + 1], ptHigh[b + 2], ptHigh[b + 3], ptHigh[b + 4], ptHigh[b + 5], ptHigh[b + 6])
+        }
         let repInvocations = withUnsafeBytes(of: c.stat_svc) { $0.bindMemory(to: UInt64.self)[Int(SVC_REP_PAGE)] }
         o += "\n== experimental page REP service (this vCPU; enabled is repeated global configuration) ==\n"
         o += "page_rep_enabled \(t.page_rep_enabled)\n"

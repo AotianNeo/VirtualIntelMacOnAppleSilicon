@@ -2522,10 +2522,18 @@ static u64 *shadow_install(View *v, u64 va, const Walk *w, bool want_write) {
     if (writable && (pi & (PI_CODE | PI_PT)))
         writable = false;
     pte |= writable ? AP_RW : AP_RO;
-    if ((old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) != gpa)
+    if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != gpa))
         rmap_remove(old & PTE_ADDR, slot);
+    if ((old & 1) && (old & PTE_ADDR) != gpa) {
+        // ARMv8 Break-Before-Make: changing a valid 4 KiB descriptor's output address
+        // must break to invalid and broadcast TLBI before installing the new GPA.
+        *slot = old & PTE_X_MARK;
+        tlbi_va(view_asid(desc[pool_index(slot)].view), va);
+    }
     bool was_rw = (old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) == gpa;
     *slot = pte;
+    if (was_rw && !writable)
+        tlbi_va(view_asid(desc[pool_index(slot)].view), va);
     if (writable && !was_rw && gpa < c->ram_size && !(pi & PI_DIRECT)) // nothing write-protects these, and there can be far more than rmap holds
         rmap_add(gpa, slot);
     return slot;
@@ -2606,22 +2614,23 @@ static void raise_pf(u64 va, u32 err, u64 rip) {
 // The view's indirect-branch table answers for control transfers made here too: a hit was validated at translation time, and any later
 // change to that mapping invalidates the entry (PTE_X_MARK). No host exit, no walk.
 static u64 view_lookup(u64 rip) {
-    u64 *t = (u64 *)view_current()->hash_va;
+    const u64 *t = (const u64 *)view_current()->hash_va;
     u32 h;
     __asm__ volatile(".arch_extension crc\n crc32cx %w0, wzr, %x1" : "=r"(h) : "r"(rip));
     h &= HASH_ENTRIES - 1;
-    for (;;) {
-        u64 key = t[h * 2];
+    for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
+        u64 key = __atomic_load_n(&t[h * 2], __ATOMIC_ACQUIRE);
         if (!key)
             return 0;
         if (key == rip) {
-            u64 val = __atomic_load_n(&t[h * 2 + 1], __ATOMIC_ACQUIRE);
+            u64 val = __atomic_load_n(&t[h * 2 + 1], __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__atomic_load_n(&t[h * 2], __ATOMIC_RELAXED) != rip)
                 return 0;
             return val & ~1ULL;
         }
-        h = (h + 1) & (HASH_ENTRIES - 1);
     }
+    return 0;
 }
 
 static inline void code_changed(u32 *word) {
@@ -2657,20 +2666,24 @@ static inline bool bad_ring_link(u64 site, u64 arm) {
 }
 
 // tr_link, for a target this view already knows, with no way out of the VM. Half of all host calls in a fork loop did only this.
-static void link_here(u64 site, u32 kind, u64 arm) {
+static void link_here(u64 site, u32 kind, u64 arm, u64 target) {
     BlockEntry *from = find_block(site), *to = find_block(arm);
+    u32 *s = (u32 *)site, was = *s;
+    bool valid_site = (kind == SVC_CALL)
+                          ? ((was & 0xFC000000u) == 0x94000000u)
+                          : ((was & 0xFFE0001Fu) == 0xD4000001u);
+    if (site == arm || !valid_site || !to || to->rip != target ||
+        (PRIV_VA + OFF_CC + (u64)to->arm_off * 4ULL) != arm)
+        return; // as in tr_link: a dead block's entry may have come back or target changed
     bool bad_ring = bad_ring_link(site, arm);
-    if (from && to && (from->key != to->key || bad_ring) && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
+    if (from && (from->key != to->key || bad_ring) && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
         c->req_a[0] = site;
         c->req_a[1] = to->rip;
         hostcall(HC_CALL_TAIL);
         return;
     }
-    if (!from || !to || from->key != to->key || bad_ring)
+    if (!from || from->key != to->key || bad_ring)
         return; // a link is forever, so it may only join blocks of one domain and safe ring generation order
-    u32 *s = (u32 *)site, was = *s;
-    if (site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // as in tr_link: a dead block's entry may have come back
-        return;
     i64 d = ((i64)arm - (i64)site) >> 2;
     if (d < -(1 << 25) || d >= (1 << 25)) { // out of ±128 MiB reach: install inline lookup tail instead of trapping forever
         if (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC) {
@@ -2867,7 +2880,7 @@ again:;
         u64 hit = view_lookup(rip);
         if (hit && in_code_cache(hit, 4) && *(const u32 *)hit != (0xD4000001u | (SVC_DEAD << 5))) {
             if (site && kind)
-                link_here(site, kind, hit);
+                link_here(site, kind, hit, rip);
             return hit;
         }
         if (!site && !kind)
@@ -3294,6 +3307,101 @@ static inline bool pte_arch_same(u64 old, u64 next, u32 level) {
     return (old & X_ARCH_UPPER) == (next & X_ARCH_UPPER);
 }
 
+// Downgrades all writable (AP_RW) shadow data mappings under a higher-level entry to AP_RO
+// without disturbing PTE_X_MARK or invalidating translated code blocks. Used when a live
+// higher-level guest PT entry clears X_RW (1->0) or a 2 MiB/1 GiB PS=1 entry clears X_D (1->0)
+// while preserving (X_P | X_US | X_PS | X_NX | X_ADDR) and X_A (never downgrades on X_A 1->0).
+static bool downgrade_table_rw(u32 idx) {
+    ShadowDesc *d = &desc[idx];
+    u64 *t = pool_page(idx);
+    bool changed = false;
+    if (d->level == 0) {
+        for (int i = 0; i < 512; i += 4) {
+            if ((t[i] | t[i + 1] | t[i + 2] | t[i + 3]) == 0)
+                continue;
+            for (int k = 0; k < 4; k++) {
+                u64 sv = t[i + k];
+                if ((sv & 1) && (sv & AP_RO) == AP_RW) {
+                    if (sv & PTE_CONT) {
+                        break_cont_group(&t[i + k], d, true);
+                        changed = true;
+                    } else {
+                        if ((sv & PTE_ADDR) < c->ram_size)
+                            rmap_remove(sv & PTE_ADDR, &t[i + k]);
+                        t[i + k] = sv | AP_RO;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return changed;
+    }
+    for (int i = 0; i < 512; i++) {
+        u64 sv = t[i];
+        if (!sv)
+            continue;
+        if (d->level == 1 && is_block_desc(sv)) {
+            if ((sv & AP_RO) == AP_RW) {
+                if ((sv & PTE_ADDR) < c->ram_size)
+                    rmap2m_remove(sv & PTE_ADDR, &t[i]);
+                t[i] = sv | AP_RO;
+                changed = true;
+            }
+        } else if (is_table_desc(sv)) {
+            if (downgrade_table_rw(pool_index((void *)IPA_TO_VA(sv & PTE_ADDR))))
+                changed = true;
+        }
+    }
+    return changed;
+}
+
+static void downgrade_entry_rw(u64 *e, const ShadowDesc *d) {
+    u64 v = *e;
+    if (d->level == 1 && is_block_desc(v)) {
+        if ((v & AP_RO) == AP_RW) {
+            if ((v & PTE_ADDR) < c->ram_size)
+                rmap2m_remove(v & PTE_ADDR, e);
+            *e = v | AP_RO;
+            tlbi_va(view_asid(d->view), pte_va(e, d));
+        }
+        return;
+    }
+    if (is_table_desc(v)) {
+        if (downgrade_table_rw(pool_index((void *)IPA_TO_VA(v & PTE_ADDR)))) {
+            __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb"
+                             : : "r"((u64)view_asid(d->view) << 48) : "memory");
+        }
+    }
+}
+
+// Classifies a higher-level (level 1=PD, 2=PDPT, 3=PML4) guest PT slot mutation:
+//   0: live-to-live preserved (same64 / sw bits / X_A 0->1 / non-leaf X_D / X_RW 0->1)
+//   1: live-to-live RW-clear or 2M/1G PS=1 D-clear (needs AP_RW->AP_RO downgrade only)
+//   2: live-to-live PFN/ADDR changed
+//   3: live-to-live PS changed (2M/1G split or collapse)
+//   4: live-to-live US, NX, or X_A 1->0 (PR #9 working-set aging: MUST full-zap!)
+//   5: present -> non-present
+//   6: unknown old value
+static inline u32 classify_high_pt_write(u32 level, bool has_vals, u64 old_val, u64 next_val) {
+    if (!has_vals)
+        return 6u;
+    if (!(next_val & X_P))
+        return 5u;
+    if (!(old_val & X_P))
+        return 2u;
+    u64 diff = old_val ^ next_val;
+    if (diff & X_ADDR)
+        return 2u;
+    if (diff & X_PS)
+        return 3u;
+    if ((diff & (X_US | X_NX)) || ((old_val & X_A) && !(next_val & X_A)))
+        return 4u;
+    bool rw_cleared = ((old_val & X_RW) != 0) && ((next_val & X_RW) == 0);
+    bool is_leaf_ps = (level == 1u || level == 2u) && ((next_val & X_PS) != 0);
+    bool dirty_cleared = is_leaf_ps && ((old_val & X_D) != 0) && ((next_val & X_D) == 0);
+    return (rw_cleared || dirty_cleared) ? 1u : 0u;
+}
+
 static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u64 old_val, u64 next_val) {
     u32 fr = (u32)(gpa_slot >> 12), i = (u32)((gpa_slot & 0xfff) >> 3);
     bool populate_present = has_old_next && !(old_val & X_P) && (next_val & X_P) &&
@@ -3315,8 +3423,24 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
                 continue;
         }
         if (!v_nonpae32 && !(v_pae32 && d->level == 3) && has_old_next &&
-            pte_arch_same(old_val, next_val, d->level))
+            pte_arch_same(old_val, next_val, d->level)) {
+            if (d->level >= 1u && d->level <= 3u)
+                c->stat_pt_high_class[d->level - 1u][0]++;
+            c->stat_pt_sw_lockfree++;
             continue;
+        }
+        // Live-to-live non-exec-changing writes on higher-level (L1=PD, L2=PDPT) entries preserve
+        // shadow tables and PTE_X_MARK (downgrading AP_RW->AP_RO only when X_RW or PS=1 X_D clears)
+        // before pt_flood_decision. X_A 1->0 returns class 4 and falls through to full zap (PR #9).
+        if (!v_nonpae32 && (d->level == 1u || d->level == 2u) && t[i] && has_old_next) {
+            u32 hcls = classify_high_pt_write(d->level, true, old_val, next_val);
+            if (hcls <= 1u) {
+                c->stat_pt_high_class[d->level - 1u][hcls]++;
+                if (hcls == 1u)
+                    downgrade_entry_rw(&t[i], d);
+                continue;
+            }
+        }
         // A user table of an address space no vCPU is in: it is being torn down or its frame reused, and every store would trap. It refills if that address space ever runs.
         bool nobody_home = shadow_desc_nobody_home(d);
         bool skip_flood = !v_nonpae32 && populate_present && !nobody_home;
@@ -3367,20 +3491,32 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
             }
             if ((i < 256) != (d->va_base == 0))
                 continue;
-            if (++d->writes > PT_FLOOD_WRITES) {
-                root_untrack(fr);
-                if (!(__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & PI_PT))
-                    break;
-            }
             u64 *r = (i < 256) ? (u64 *)v->root0 : (u64 *)v->root1;
             if (r[i]) {
                 ShadowDesc rd = *d;
                 rd.level = 3;
+                u32 hcls = classify_high_pt_write(3u, has_old_next, old_val, next_val);
+                if (hcls <= 1u) {
+                    c->stat_pt_high_class[2][hcls]++;
+                    if (hcls == 1u)
+                        downgrade_entry_rw(&r[i], &rd);
+                    continue;
+                }
+                if (++d->writes > PT_FLOOD_WRITES) {
+                    root_untrack(fr);
+                    if (!(__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & PI_PT))
+                        break;
+                }
+                c->stat_pt_high_class[2][hcls]++;
                 zap_why = KILL_PT_TABLE;
                 zap_entry(&r[i], &rd);
                 zap_why = KILL_PT_LEAF;
                 __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb" : : "r"((u64)view_asid(d->view) << 48));
                 next = d->next_mirror;
+            } else if (++d->writes > PT_FLOOD_WRITES) {
+                root_untrack(fr);
+                if (!(__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & PI_PT))
+                    break;
             }
             continue;
         }
@@ -3433,6 +3569,10 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
                 continue;
             }
             bool table = d->level > 0;
+            if (table && d->level <= 2u) {
+                u32 hcls = classify_high_pt_write(d->level, has_old_next, old_val, next_val);
+                c->stat_pt_high_class[d->level - 1u][hcls]++;
+            }
             zap_why = table ? KILL_PT_TABLE : KILL_PT_LEAF;
             zap_entry(&t[i], d);
             if (table) {
@@ -3769,11 +3909,20 @@ static u32 apic_ppr(void) {
 }
 
 static inline bool apic_host_irr_any(void) {
-    const u64 *irr64 = (const u64 *)c->apic_host_irr;
+    _Static_assert((offsetof(EngineCtx, apic_host_irr) & 7u) == 0 &&
+                   (offsetof(EngineCtx, apic_host_auto_eoi) & 7u) == 0,
+                   "apic_host_irr/apic_host_auto_eoi must be 8-byte aligned");
+    typedef u64 __attribute__((__may_alias__)) u64_ma;
+    const u64_ma *irr64 = (const u64_ma *)c->apic_host_irr;
+    const u64_ma *aeoi64 = (const u64_ma *)c->apic_host_auto_eoi;
     if ((__atomic_load_n(&irr64[0], __ATOMIC_RELAXED) |
          __atomic_load_n(&irr64[1], __ATOMIC_RELAXED) |
          __atomic_load_n(&irr64[2], __ATOMIC_RELAXED) |
-         __atomic_load_n(&irr64[3], __ATOMIC_RELAXED)) != 0ULL) {
+         __atomic_load_n(&irr64[3], __ATOMIC_RELAXED) |
+         __atomic_load_n(&aeoi64[0], __ATOMIC_RELAXED) |
+         __atomic_load_n(&aeoi64[1], __ATOMIC_RELAXED) |
+         __atomic_load_n(&aeoi64[2], __ATOMIC_RELAXED) |
+         __atomic_load_n(&aeoi64[3], __ATOMIC_RELAXED)) != 0ULL) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         return true;
     }
@@ -3791,9 +3940,10 @@ static inline void hybrid_fast_irr_prio_raise(EngineCtx *tc, u32 prio) {
 static void hybrid_fast_irr_prio_recompute(void) {
     u32 rem = apic_highest(c->apic_irr) & 0xf0u;
     __atomic_store_n(&c->hybrid_fast_irr_prio, rem, __ATOMIC_SEQ_CST);
-    // Re-scan apic_host_irr after SEQ_CST store so a concurrent sender's post is never lost (Dekker pair).
+    // Re-scan apic_host_irr | apic_host_auto_eoi after SEQ_CST store so a concurrent sender's post is never lost (Dekker pair).
     for (int i = 7; i >= 0; i--) {
-        u32 bits = __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_SEQ_CST);
+        u32 bits = __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_SEQ_CST) |
+                   __atomic_load_n(&c->apic_host_auto_eoi[i], __ATOMIC_SEQ_CST);
         if (bits) {
             u32 hi = ((u32)i * 32u + 31u - (u32)__builtin_clz(bits)) & 0xf0u;
             if (hi > rem)
@@ -3805,9 +3955,15 @@ static void hybrid_fast_irr_prio_recompute(void) {
 
 static void apic_merge_host(void) {
     for (int i = 0; i < 8; i++) {
-        if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_RELAXED)) {
-            u32 bits = __atomic_exchange_n(&c->apic_host_irr[i], 0, __ATOMIC_ACQ_REL);
-            c->apic_irr[i] |= bits;
+        u32 edge = __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_RELAXED);
+        u32 aeoi = __atomic_load_n(&c->apic_host_auto_eoi[i], __ATOMIC_RELAXED);
+        if (edge | aeoi) {
+            if (edge)
+                edge = __atomic_exchange_n(&c->apic_host_irr[i], 0, __ATOMIC_ACQ_REL);
+            if (aeoi)
+                aeoi = __atomic_exchange_n(&c->apic_host_auto_eoi[i], 0, __ATOMIC_ACQ_REL);
+            c->apic_irr[i] |= (edge | aeoi);
+            c->apic_auto_eoi[i] = (c->apic_auto_eoi[i] & ~edge) | aeoi;
         }
     }
 }
@@ -3827,7 +3983,16 @@ static u32 apic_ready_vector(void) {
     return v;
 }
 
-static inline void apic_set_irr(u32 vector) { c->apic_irr[vector / 32] |= 1u << (vector & 31); }
+static inline void apic_set_irr_ex(u32 vector, bool auto_eoi) {
+    u32 word = vector / 32;
+    u32 bit = 1u << (vector & 31);
+    c->apic_irr[word] |= bit;
+    if (auto_eoi)
+        c->apic_auto_eoi[word] |= bit;
+    else
+        c->apic_auto_eoi[word] &= ~bit;
+}
+static inline void apic_set_irr(u32 vector) { apic_set_irr_ex(vector, false); }
 
 // Hybrid lockless Fixed edge-triggered IPI fast path: posts directly into target EngineCtx.apic_host_irr
 // without acquiring QEMU BQL. HLT-polling targets wake in EL1 with 0 VM exits; running targets wake via
@@ -4584,9 +4749,15 @@ static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in
             }
         }
         u64 pte = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK) | (writable ? AP_RW : AP_RO);
-        if ((old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) != gpa)
+        if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != gpa))
             rmap_remove(old & PTE_ADDR, slot);
+        if ((old & 1) && (old & PTE_ADDR) != gpa) {
+            *slot = old & PTE_X_MARK;
+            tlbi_va(view_asid(vi), far);
+        }
         *slot = pte;
+        if (was_rw && !writable)
+            tlbi_va(view_asid(vi), far);
         if (need_rmap && !was_rw) {
             rmap_insert_node(gpa, slot, rnode);
             rnode = 0;
@@ -5877,6 +6048,10 @@ static void handle_data_abort(bool lower) {
             break_cont_group(slot, &desc[pool_index(slot)], true);
             old = *slot;
         }
+        if ((old & 1) && (old & PTE_ADDR) != (w.gpa & ~0xfffULL)) {
+            *slot = old & PTE_X_MARK;
+            tlbi_va(view_asid(c->view), far);
+        }
         *slot = (w.gpa & ~0xfffULL) | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK) | AP_RW;
         tlbi_va(view_asid(c->view), far);
         pt_step_slot = w.gpa | 1;
@@ -6378,14 +6553,21 @@ static void irq_deliver_now(u64 rip, u32 apic_vector) {
     u32 vector;
     if (apic_vector) {
         vector = apic_vector;
-        c->apic_irr[vector / 32] &= ~(1u << (vector & 31));
-        c->apic_isr[vector / 32] |= 1u << (vector & 31);
+        u32 word = vector / 32;
+        u32 bit = 1u << (vector & 31);
+        c->apic_irr[word] &= ~bit;
+        bool is_aeoi = (c->apic_auto_eoi[word] & bit) != 0;
+        if (is_aeoi)
+            c->apic_auto_eoi[word] &= ~bit;
+        else
+            c->apic_isr[word] |= bit;
         if (c->hybrid) {
-            c->apic_tmr[vector / 32] &= ~(1u << (vector & 31));
-            __atomic_store_n(&c->hybrid_eoi_pending, 1u, __ATOMIC_SEQ_CST);
+            c->apic_tmr[word] &= ~bit;
+            if (!is_aeoi)
+                __atomic_store_n(&c->hybrid_eoi_pending, 1u, __ATOMIC_SEQ_CST);
             hybrid_fast_irr_prio_recompute();
-        } else if (c->apic_host_level[vector / 32] & (1u << (vector & 31))) {
-            c->apic_tmr[vector / 32] |= 1u << (vector & 31);
+        } else if (!is_aeoi && (c->apic_host_level[word] & bit)) {
+            c->apic_tmr[word] |= bit;
         }
     } else {
         vector = c->irq_pending - 1;

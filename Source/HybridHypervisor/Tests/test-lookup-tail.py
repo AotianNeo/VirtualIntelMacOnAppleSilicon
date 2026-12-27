@@ -103,11 +103,11 @@ int main(void) {
     }
     for (int kind = SVC_DIRECT; kind <= SVC_CALL; kind++) {
         reset(); storage[36] = kind == SVC_CALL ? 0x94000001u : svc_word(kind);
-        tr_link(tr_cc_va(storage + 36), kind, tr_cc_va(storage + 2080), 7);
+        tr_link(tr_cc_va(storage + 36), kind, tr_cc_va(storage + 2080), 7, 0x7fff50000000ULL);
         assert(invalidations == 2 && (stats.call_tails + stats.jump_tails) == 1);
     }
     reset(); storage[36] = svc_word(SVC_DIRECT);
-    tr_link(tr_cc_va(storage + 36), SVC_DIRECT, tr_cc_va(storage + 2080), hblocks[0].view);
+    tr_link(tr_cc_va(storage + 36), SVC_DIRECT, tr_cc_va(storage + 2080), hblocks[0].view, 0x7fff50000000ULL);
     assert(invalidations == 1 && !stats.call_tails && !stats.jump_tails);
     puts("PASS actual cross-key call/direct/conditional tail encodings, LR/flags preservation, both cache parts, exact-site guards and same-key links");
     return 0;

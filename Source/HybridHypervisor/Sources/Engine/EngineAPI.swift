@@ -360,9 +360,32 @@ public func engine_request_boundary_local(_ h: OpaquePointer) { handle(h).engine
 @_cdecl("engine_kick")
 public func engine_kick(_ h: OpaquePointer) { handle(h).engine.interruptRequested() }
 
+@_cdecl("engine_apic_auto_eoi_ptrs")
+public func engine_apic_auto_eoi_ptrs(
+    _ h: OpaquePointer,
+    _ hostAutoEoiOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ autoEoiOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>
+) {
+    let e = handle(h).engine
+    engine_ctx_apic_auto_eoi_ptrs(e.ctx, hostAutoEoiOut, autoEoiOut)
+}
+
+@_cdecl("engine_get_hlt_boundary_next_rip")
+public func engine_get_hlt_boundary_next_rip(_ h: OpaquePointer) -> UInt64 {
+    let c = handle(h).engine.ctx
+    let v = c.pointee.hlt_boundary_next_rip
+    c.pointee.hlt_boundary_next_rip = 0
+    return v
+}
+
 @_cdecl("engine_post_vector")
 public func engine_post_vector(_ h: OpaquePointer, _ vector: UInt8, _ level: Bool) {
-    handle(h).engine.postVector(vector, level: level)
+    handle(h).engine.postVector(vector, level: level, autoEOI: false)
+}
+
+@_cdecl("engine_post_vector_ex")
+public func engine_post_vector_ex(_ h: OpaquePointer, _ vector: UInt8, _ level: Bool, _ autoEOI: Bool) {
+    handle(h).engine.postVector(vector, level: level, autoEOI: autoEOI)
 }
 
 extension Engine {

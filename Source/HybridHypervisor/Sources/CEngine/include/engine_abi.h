@@ -603,6 +603,17 @@ typedef struct {
     // or non-flat CS/SS) and is handed to the host on HC_FALLBACK. 0 = none. Append-only.
     uint32_t fallback_irq;
     uint32_t pad_fallback_irq;
+    // Hyper-V SynIC SINT AutoEOI vector bitmaps (append-only, preserving all fixed offsets).
+    uint32_t apic_auto_eoi[8];
+    uint32_t apic_host_auto_eoi[8] __attribute__((aligned(8)));
+    // Non-zero when the VM advertises AVX/VEX support (options.tzcntLzcnt); monitor separates views when AVX is disabled.
+    uint32_t avx_cap, avx_cap_pad;
+    // Non-zero when HC_BOUNDARY exited from SVC_HLT: holds the post-HLT RIP so QEMU can retire HLT cleanly.
+    uint64_t hlt_boundary_next_rip;
+    // Higher-level (L1/L2/L3) PT write classification & fast-path telemetry. Append-only.
+    uint64_t stat_pt_high_class[3][7];
+    uint64_t stat_pt_sw_lockfree;
+    uint64_t stat_view_forget_skip;
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
