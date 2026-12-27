@@ -32,6 +32,8 @@ typedef enum {
     DSE_HOOK_CI_VALIDATE_IMAGE_DATA = 5,     // SeCiCallbacks+0x28
     DSE_HOOK_CI_CHECK_SIGNED_FILE = 6,       // CI!CiCheckSignedFile(ImageBase, ImageSize, ...)
     DSE_HOOK_CI_VERIFY_HASH_IN_CATALOG = 7,  // CI!CiVerifyHashInCatalog(Hash, HashLen, ...)
+    DSE_HOOK_CI_LOOKUP_ROOT = 8,             // CI!MinCryptLookupKnownRoot(pSpkiBlob) -> RootEntry*
+    DSE_HOOK_CI_VERIFY_SIG = 9,              // CI!MinCryptVerifySignature(AlgId, Hash, HashLen, SigBlob, PubKeyBlob)
 } DseHookKind;
 
 typedef enum {
@@ -66,8 +68,9 @@ typedef void (*DseInvalidateFn)(void *opaque, uint64_t gva);
 // tr_link(), block_map, nor hash_table caches an allow/passthrough decision across calls.
 #define DSE_UNCACHED_KEY 0xFFFFFFFEu
 
-// Pre-seeded local test-signing cert (viogpu_test.cer) & driver PE (win2022-pkg/viogpu3d.sys) SHA-256.
+// Pre-seeded local test-signing cert (viogpu_test.cer), its DER SPKI, & driver PE (win2022-pkg/viogpu3d.sys) SHA-256.
 extern const uint8_t DSE_VIOGPU_TEST_CERT_SHA256[32];
+extern const uint8_t DSE_VIOGPU_TEST_SPKI_SHA256[32];
 extern const uint8_t DSE_VIOGPU_WIN2022_SYS_SHA256[32];
 
 void dse_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
@@ -85,6 +88,7 @@ void dse_compat_set_mode_for_ctx(uint32_t mode, void *ctx);
 void dse_compat_sync_ctx_mode(void *ctx);
 
 bool dse_compat_add_cert_sha256(const uint8_t sha256[32]);
+bool dse_compat_add_spki_sha256(const uint8_t sha256[32]);
 bool dse_compat_add_image_sha256(const uint8_t sha256[32]);
 void dse_compat_clear_whitelist(void);
 void dse_compat_seed_default_whitelist(void);
@@ -118,6 +122,10 @@ DseDecision dse_compat_eval_call(const DseHookEntry *hook,
 DseDecision dse_compat_eval_call_ex(const DseHookEntry *hook,
                                     uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
                                     uint64_t rsp, DseReadFn read_va, void *read_opaque);
+DseDecision dse_compat_eval_call_ret(const DseHookEntry *hook,
+                                     uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                                     uint64_t rsp, DseReadFn read_va, void *read_opaque,
+                                     uint64_t *out_ret);
 
 // Host ARM64 translation-layer stub emission & atomic entry patching.
 // Returns words written (0 if insufficient capacity).
@@ -126,6 +134,9 @@ size_t dse_emit_return_success_stub(uint32_t *out, size_t cap_words,
 size_t dse_emit_return_success_stub_ex(uint32_t *out, size_t cap_words,
                                        uint64_t stub_va, uint64_t ret_miss_va,
                                        bool compat32);
+size_t dse_emit_return_u64_stub_ex(uint32_t *out, size_t cap_words,
+                                   uint64_t stub_va, uint64_t ret_miss_va,
+                                   uint64_t ret_val, bool compat32);
 bool dse_patch_entry_branch(uint32_t *entry, uint64_t entry_va, uint64_t target_va);
 
 // Per-(part, key, rip) trampoline cache for whitelist mode (prevents code-cache growth).

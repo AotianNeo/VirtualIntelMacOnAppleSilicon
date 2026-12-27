@@ -6456,8 +6456,9 @@ static EngineCtx *tr_dse_find_caller_ctx(int view, uint64_t cr3, uint64_t rip) {
     return ctx_ptr;
 }
 
-static TrResult tr_dse_emit_ret0_block(int key, int view, int cpl, u64 rip,
-                                       u64 frame0, u32 alloc_slot, bool uncached) {
+static TrResult tr_dse_emit_ret_block(int key, int view, int cpl, u64 rip,
+                                      u64 frame0, u32 alloc_slot, bool uncached,
+                                      u64 ret_val) {
     TrResult res;
     memset(&res, 0, sizeof res);
     res.frames[0] = frame0;
@@ -6488,7 +6489,7 @@ static TrResult tr_dse_emit_ret0_block(int key, int view, int cpl, u64 rip,
     u64 base_va = tr_cc_va(start);
     bool use_l1 = use_native_l1(cpl, tr_compat);
     u64 ret_miss_va = use_l1 ? STUB(PRIV_VA + OFF_STUBS + STUB_OFF_RET_MISS_L1) : STUB(tr_stub_ret_miss);
-    size_t nwords = dse_emit_return_success_stub_ex(start, 64, base_va, ret_miss_va, tr_compat);
+    size_t nwords = dse_emit_return_u64_stub_ex(start, 64, base_va, ret_miss_va, ret_val, tr_compat);
     if (!nwords)
         return res;
     tr_cc = start + nwords;
@@ -7633,7 +7634,10 @@ retry_rekey:
         if (dse_compat_match_hook(rip, &dse_hook)) {
             dse_no_aot = true;
             uint32_t dse_mode = dse_compat_get_mode();
-            if (dse_mode == DSE_MODE_PERMISSIVE && dse_hook.kind != DSE_HOOK_CI_INITIALIZE) {
+            if (dse_mode == DSE_MODE_PERMISSIVE &&
+                dse_hook.kind != DSE_HOOK_CI_INITIALIZE &&
+                dse_hook.kind != DSE_HOOK_CI_LOOKUP_ROOT &&
+                dse_hook.kind != DSE_HOOK_CI_VERIFY_SIG) {
                 if (dse_hook.kind == DSE_HOOK_CI_VALIDATE_IMAGE_HEADER &&
                     !dse_compat_ci_ready_for_stub(dse_hook.image_base, dse_hook.rva, tr_dse_read_va, NULL)) {
                     // Win11 CI.dll runs one-time lazy init inside CiValidateImageHeader (e.g. list head
@@ -7653,7 +7657,7 @@ retry_rekey:
                 } else {
                     if (dse_hook.kind == DSE_HOOK_CI_VALIDATE_IMAGE_HEADER)
                         dse_compat_evict_stubs_for_rip(rip);
-                    return tr_dse_emit_ret0_block(key, view, cpl, rip, res.frames[0], alloc_slot, false);
+                    return tr_dse_emit_ret_block(key, view, cpl, rip, res.frames[0], alloc_slot, false, 0);
                 }
             }
             if (dse_mode == DSE_MODE_WHITELIST) {
@@ -7667,13 +7671,14 @@ retry_rekey:
                             tr_dse_invalidate_gva_locked(dse_new_gvas[di]);
                     }
                 } else {
-                    DseDecision dec = dse_compat_eval_call_ex(&dse_hook,
-                                                              caller ? caller->x[1] : 0,
-                                                              caller ? caller->x[2] : 0,
-                                                              caller ? caller->x[8] : 0,
-                                                              caller ? caller->x[9] : 0,
-                                                              caller ? caller->x[4] : 0,
-                                                              tr_dse_read_va, NULL);
+                    uint64_t dse_ret = 0;
+                    DseDecision dec = dse_compat_eval_call_ret(&dse_hook,
+                                                               caller ? caller->x[1] : 0,
+                                                               caller ? caller->x[2] : 0,
+                                                               caller ? caller->x[8] : 0,
+                                                               caller ? caller->x[9] : 0,
+                                                               caller ? caller->x[4] : 0,
+                                                               tr_dse_read_va, NULL, &dse_ret);
                     uint64_t cached_allow = 0, cached_pass = 0;
                     dse_compat_lookup_stub((u32)cur_part, (u32)key, rip, &cached_allow, &cached_pass);
                     if ((cached_allow && !tr_dse_stub_arm_live(cur_part, cached_allow)) ||
@@ -7690,7 +7695,7 @@ retry_rekey:
                             res.key = (int)DSE_UNCACHED_KEY;
                             return res;
                         }
-                        TrResult sr = tr_dse_emit_ret0_block(key, view, cpl, rip, res.frames[0], alloc_slot, true);
+                        TrResult sr = tr_dse_emit_ret_block(key, view, cpl, rip, res.frames[0], alloc_slot, true, dse_ret);
                         if (sr.arm)
                             dse_compat_record_stub((u32)cur_part, (u32)key, rip, sr.arm, cached_pass);
                         return sr;

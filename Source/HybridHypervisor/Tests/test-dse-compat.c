@@ -274,8 +274,38 @@ static void test_arm64_stub_execution(void) {
     assert(out_x4 == (uint64_t)(uintptr_t)&guest_stack32[1]);
     assert(out_x26 == (uint64_t)(uintptr_t)&shadow_rs32[2]);
 
+    // 64-bit non-zero return-value stub (used by DSE_HOOK_CI_LOOKUP_ROOT to return RootEntry*).
+    uint64_t stub_u64_va = (uint64_t)(uintptr_t)&jit[256];
+    const uint64_t exp_ret_ptr = 0xFFFFF801400FA230ULL;
+    pthread_jit_write_protect_np(0);
+    size_t nu64 = dse_emit_return_u64_stub_ex(&jit[256], 32, stub_u64_va, miss_va, exp_ret_ptr, false);
+    assert(nu64 == 10);
+    // Replace fast_ret_fn target temporarily with plain ret x25 so x0 is returned untouched.
+    uint32_t plain_ret[] = { 0xD65F0320u };
+    memcpy(&jit[32], plain_ret, sizeof plain_ret);
+    sys_icache_invalidate(&jit[32], sizeof plain_ret);
+    sys_icache_invalidate(&jit[256], nu64 * sizeof(uint32_t));
+    pthread_jit_write_protect_np(1);
+    shadow_rs[0] = 0xFFFFF80012345678ULL;
+    __asm__ volatile(
+        "mov x0, #0\n"
+        "mov x4, %[sp]\n"
+        "mov x26, %[rs]\n"
+        "adr x25, 1f\n"
+        "br %[tgt]\n"
+        "1:\n"
+        "mov %[ox0], x0\n"
+        "mov %[ox4], x4\n"
+        "mov %[ox26], x26\n"
+        : [ox0] "=r"(out_x0), [ox4] "=r"(out_x4), [ox26] "=r"(out_x26)
+        : [sp] "r"(guest_stack), [rs] "r"(shadow_rs), [tgt] "r"(stub_u64_va)
+        : "x0", "x4", "x9", "x16", "x17", "x25", "x26", "x30", "memory");
+    assert(out_x0 == exp_ret_ptr);
+    assert(out_x4 == (uint64_t)(uintptr_t)&guest_stack[1]);
+    assert(out_x26 == (uint64_t)(uintptr_t)&shadow_rs[2]);
+
     munmap(jit, pgsz);
-    printf("PASS ARM64 stub execution (fast-ret, ret-miss, entry-patch + icache, far-miss, compat32)\n");
+    printf("PASS ARM64 stub execution (fast-ret, ret-miss, entry-patch + icache, far-miss, compat32, u64-ret)\n");
 }
 
 typedef struct {
@@ -537,8 +567,8 @@ static void test_real_win11_binaries(void) {
     assert(got_filter && got_val);
 
     assert(dse_compat_scan_pe_buffer(ci, ci_len, 0xFFFFF80050000000ULL, &kind, hooks, 16, &n));
-    assert(kind == DSE_MOD_CI && n >= 5);
-    bool got_init = false, got_hdr = false, got_data = false, got_chk = false, got_cat = false;
+    assert(kind == DSE_MOD_CI && n >= 7);
+    bool got_init = false, got_hdr = false, got_data = false, got_chk = false, got_cat = false, got_root = false, got_vsig = false;
     for (size_t i = 0; i < n; i++) {
         printf("  ci.dll hook kind=%u rva=0x%x gva=0x%llx\n",
                hooks[i].kind, hooks[i].rva, (unsigned long long)hooks[i].gva);
@@ -547,8 +577,29 @@ static void test_real_win11_binaries(void) {
         if (hooks[i].kind == DSE_HOOK_CI_VALIDATE_IMAGE_DATA) { assert(hooks[i].rva == 0x94c20u); got_data = true; }
         if (hooks[i].kind == DSE_HOOK_CI_CHECK_SIGNED_FILE) { assert(hooks[i].rva == 0x8c080u); got_chk = true; }
         if (hooks[i].kind == DSE_HOOK_CI_VERIFY_HASH_IN_CATALOG) { assert(hooks[i].rva == 0x8c1b0u); got_cat = true; }
+        if (hooks[i].kind == DSE_HOOK_CI_LOOKUP_ROOT) { assert(hooks[i].rva == 0xdb318u); got_root = true; }
+        if (hooks[i].kind == DSE_HOOK_CI_VERIFY_SIG) { assert(hooks[i].rva == 0x93748u); got_vsig = true; }
     }
-    assert(got_init && got_hdr && got_data && got_chk && got_cat);
+    assert(got_init && got_hdr && got_data && got_chk && got_cat && got_root && got_vsig);
+
+    // Also verify Win11 25H2 (idx3) ci.dll if extracted.
+    size_t ci25_len = 0;
+    uint8_t *ci25 = load_file("/tmp/dse-samples/idx3/ci.dll", &ci25_len);
+    if (ci25) {
+        DseModuleKind k25 = DSE_MOD_NONE;
+        DseHookEntry h25[16];
+        size_t n25 = 0;
+        assert(dse_compat_scan_pe_buffer(ci25, ci25_len, 0xFFFFF80060000000ULL, &k25, h25, 16, &n25));
+        assert(k25 == DSE_MOD_CI);
+        bool r25 = false, v25 = false;
+        for (size_t i = 0; i < n25; i++) {
+            if (h25[i].kind == DSE_HOOK_CI_LOOKUP_ROOT && h25[i].rva == 0xdb318u) r25 = true;
+            if (h25[i].kind == DSE_HOOK_CI_VERIFY_SIG && h25[i].rva == 0x93748u) v25 = true;
+        }
+        assert(r25 && v25);
+        free(ci25);
+        printf("  ci.dll 25H2 (idx3) DSE_HOOK_CI_LOOKUP_ROOT=0xdb318 + VERIFY_SIG=0x93748 verified\n");
+    }
 
     // 2. Mapped guest VA downward page-walk discovery + byte-for-byte RAM immutability assertion.
     size_t wl_img_sz = 0, ci_img_sz = 0;
@@ -578,15 +629,156 @@ static void test_real_win11_binaries(void) {
     // CPL=3 must never trigger slow path.
     assert(!dse_compat_needs_slow_path(3, mg_wl.image_base + 0x19b198ULL));
 
-    // Discover CI.dll mid-.text.
-    assert(dse_compat_discover_at_va(0, mg_ci.image_base + 0x1000ULL, mock_read_va, &mg_ci, new_gvas, 16, &n_new));
-    assert(n_new >= 5);
-    assert(dse_compat_match_hook(mg_ci.image_base + 0x5c800ULL, NULL));
-    assert(dse_compat_match_hook(mg_ci.image_base + 0x94c20ULL, NULL));
+    // Discover CI.dll mid-.text (simulate relocated mapped image: relocate known-root table pb pointers
+    // in a temporary relocated copy just like the Windows kernel loader does, leaving ci_img untouched).
+    uint8_t *ci_reloc = malloc(ci_img_sz);
+    assert(ci_reloc != NULL);
+    memcpy(ci_reloc, ci_img, ci_img_sz);
+    uint64_t ci_base = mg_ci.image_base;
+    for (uint32_t k = 0; k < 19; k++) {
+        uint64_t pb = 0;
+        memcpy(&pb, ci_reloc + 0xfa140u + k * 0x28u + 0x18u, 8);
+        if (pb >= 0x180000000ULL && pb < 0x180000000ULL + ci_img_sz) {
+            pb = ci_base + (pb - 0x180000000ULL);
+            memcpy(ci_reloc + 0xfa140u + k * 0x28u + 0x18u, &pb, 8);
+        }
+    }
+    MockGuest mg_ci_reloc = { .base_ptr = ci_reloc, .image_base = ci_base, .image_size = ci_img_sz };
+    assert(dse_compat_discover_at_va(0, ci_base + 0x1000ULL, mock_read_va, &mg_ci_reloc, new_gvas, 16, &n_new));
+    assert(n_new >= 7);
+    assert(dse_compat_match_hook(ci_base + 0x5c800ULL, NULL));
+    assert(dse_compat_match_hook(ci_base + 0x94c20ULL, NULL));
+    DseHookEntry root_hook, vsig_hook;
+    assert(dse_compat_match_hook(ci_base + 0xdb318ULL, &root_hook));
+    assert(root_hook.kind == DSE_HOOK_CI_LOOKUP_ROOT);
+    assert(dse_compat_match_hook(ci_base + 0x93748ULL, &vsig_hook));
+    assert(vsig_hook.kind == DSE_HOOK_CI_VERIFY_SIG);
+
+    // Bug #5 regression: DSE_HOOK_CI_LOOKUP_ROOT + DSE_HOOK_CI_VERIFY_SIG must PASSTHROUGH in
+    // PERMISSIVE mode, and in WHITELIST mode return ci_base + 0xfa230 (flags=0x20, rid=13) and
+    // verify the real TBSCertificate RSA-SHA256 self-signature ONLY for viogpu_test.cer's SPKI.
+    uint64_t root_ret = 0x1234;
+    assert(dse_compat_eval_call_ret(&root_hook, 0, 0, 0, 0, 0, mock_read_va, &mg_ci_reloc, &root_ret) == DSE_DECISION_PASSTHROUGH);
+    assert(root_ret == 0);
+    assert(dse_compat_eval_call_ret(&vsig_hook, 0x800Cu, 0, 32, 0, 0, mock_read_va, &mg_ci_reloc, &root_ret) == DSE_DECISION_PASSTHROUGH);
+    // Extract exact 294-byte DER SPKI, TBSCertificate SHA-256, & 256-byte RSA sig from viogpu_test.cer.
+    const char *cer_path = "/Users/admin/.gemini/antigravity/scratch/viogpu3d-neptune-macos-pack/drivers/win2022-pkg/viogpu_test.cer";
+    size_t cer_len = 0;
+    uint8_t *cer_der = load_file(cer_path, &cer_len);
+    if (cer_der) {
+        // Parse outer Certificate SEQUENCE { TBSCertificate, signatureAlgorithm, signatureValue }.
+        assert(cer_len > 8 && cer_der[0] == 0x30 && cer_der[1] == 0x82);
+        size_t outer_hdr = 4;
+        assert(cer_der[outer_hdr] == 0x30 && cer_der[outer_hdr + 1] == 0x82);
+        size_t tbs_len = 4 + (((size_t)cer_der[outer_hdr + 2] << 8) | cer_der[outer_hdr + 3]);
+        const uint8_t *tbs_ptr = cer_der + outer_hdr;
+        uint8_t tbs_sha[32];
+        dse_sha256(tbs_ptr, tbs_len, tbs_sha);
+        size_t sig_alg_off = outer_hdr + tbs_len;
+        assert(cer_der[sig_alg_off] == 0x30);
+        size_t sig_alg_len = 2 + cer_der[sig_alg_off + 1];
+        size_t sig_bs_off = sig_alg_off + sig_alg_len;
+        assert(cer_der[sig_bs_off] == 0x03 && cer_der[sig_bs_off + 1] == 0x82);
+        size_t sig_bs_len = ((size_t)cer_der[sig_bs_off + 2] << 8) | cer_der[sig_bs_off + 3];
+        assert(sig_bs_len == 257 && cer_der[sig_bs_off + 4] == 0x00);
+        const uint8_t *sig_ptr = cer_der + sig_bs_off + 5;
+
+        // Locate RSA-2048 SubjectPublicKeyInfo ASN.1 header inside viogpu_test.cer DER.
+        static const uint8_t spki_hdr[] = { 0x30,0x82,0x01,0x22,0x30,0x0D,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x01,0x05,0x00 };
+        const uint8_t *spki_ptr = NULL;
+        for (size_t off = 0; off + 294 <= cer_len; off++) {
+            if (memcmp(cer_der + off, spki_hdr, sizeof spki_hdr) == 0) {
+                spki_ptr = cer_der + off;
+                break;
+            }
+        }
+        assert(spki_ptr != NULL);
+        uint8_t spki_sha[32];
+        dse_sha256(spki_ptr, 294, spki_sha);
+        assert(memcmp(spki_sha, DSE_VIOGPU_TEST_SPKI_SHA256, 32) == 0);
+        uint8_t bad_spki[294];
+        memcpy(bad_spki, spki_ptr, 294);
+        bad_spki[200] ^= 0x01u;
+        uint64_t blob_va = 0xFFFFB00001000000ULL, spki_va = 0xFFFFB00001001000ULL;
+        uint8_t spki_blob[16];
+        memset(spki_blob, 0, sizeof spki_blob);
+        uint32_t spki_cb = 294;
+        memcpy(spki_blob, &spki_cb, 4);
+        memcpy(spki_blob + 8, &spki_va, 8);
+        MultiMockGuest mg_spki = {
+            .segs = {
+                { spki_blob, blob_va, sizeof spki_blob },
+                { spki_ptr, spki_va, 294 },
+            },
+            .nsegs = 2,
+        };
+        dse_compat_set_mode(DSE_MODE_WHITELIST);
+        assert(dse_compat_eval_call_ret(&root_hook, blob_va, 0, 0, 0, 0, multi_read_va, &mg_spki, &root_ret) == DSE_DECISION_ALLOW);
+        assert(root_ret == ci_base + 0xfa230ULL);
+
+        // Verify companion DSE_HOOK_CI_VERIFY_SIG checks arg5 == ci_base + 0xfa240 + real RSA-SHA256 digest sig.
+        uint64_t hash_va = 0xFFFFB00002000000ULL, sblob_va = 0xFFFFB00002001000ULL;
+        uint64_t sbytes_va = 0xFFFFB00002002000ULL, vrsp_va = 0xFFFFB00002003000ULL;
+        uint8_t sblob[16];
+        memset(sblob, 0, sizeof sblob);
+        uint32_t sig_cb = 256;
+        memcpy(sblob, &sig_cb, 4);
+        memcpy(sblob + 8, &sbytes_va, 8);
+        uint8_t v_rsp[0x40];
+        memset(v_rsp, 0, sizeof v_rsp);
+        uint64_t syn_pk_va = ci_base + 0xfa240ULL;
+        memcpy(v_rsp + 0x28, &syn_pk_va, 8);
+        uint8_t bad_tbs_sha[32], bad_sig[256];
+        memcpy(bad_tbs_sha, tbs_sha, 32); bad_tbs_sha[0] ^= 0x01u;
+        memcpy(bad_sig, sig_ptr, 256); bad_sig[128] ^= 0x01u;
+        MultiMockGuest mg_vsig = {
+            .segs = {
+                { tbs_sha, hash_va, 32 },
+                { sblob, sblob_va, sizeof sblob },
+                { sig_ptr, sbytes_va, 256 },
+                { v_rsp, vrsp_va, sizeof v_rsp },
+            },
+            .nsegs = 4,
+        };
+        assert(dse_compat_eval_call_ret(&vsig_hook, 0x800Cu, hash_va, 32, sblob_va, vrsp_va, multi_read_va, &mg_vsig, &root_ret) == DSE_DECISION_ALLOW);
+        assert(root_ret == 0);
+        // Non-synthetic pubkey blob -> immediate PASSTHROUGH (normal ci.dll verification).
+        uint64_t other_pk_va = ci_base + 0xfa150ULL;
+        memcpy(v_rsp + 0x28, &other_pk_va, 8);
+        assert(dse_compat_eval_call_ret(&vsig_hook, 0x800Cu, hash_va, 32, sblob_va, vrsp_va, multi_read_va, &mg_vsig, &root_ret) == DSE_DECISION_PASSTHROUGH);
+        memcpy(v_rsp + 0x28, &syn_pk_va, 8);
+        // 1-bit flipped TBSCertificate hash -> PASSTHROUGH.
+        mg_vsig.segs[0].buf = bad_tbs_sha;
+        assert(dse_compat_eval_call_ret(&vsig_hook, 0x800Cu, hash_va, 32, sblob_va, vrsp_va, multi_read_va, &mg_vsig, &root_ret) == DSE_DECISION_PASSTHROUGH);
+        // 1-bit flipped RSA signature -> PASSTHROUGH.
+        mg_vsig.segs[0].buf = tbs_sha;
+        mg_vsig.segs[2].buf = bad_sig;
+        assert(dse_compat_eval_call_ret(&vsig_hook, 0x800Cu, hash_va, 32, sblob_va, vrsp_va, multi_read_va, &mg_vsig, &root_ret) == DSE_DECISION_PASSTHROUGH);
+        mg_vsig.segs[2].buf = sig_ptr;
+
+        // 1-bit flipped SPKI -> PASSTHROUGH.
+        mg_spki.segs[1].buf = bad_spki;
+        assert(dse_compat_eval_call_ret(&root_hook, blob_va, 0, 0, 0, 0, multi_read_va, &mg_spki, &root_ret) == DSE_DECISION_PASSTHROUGH);
+        assert(root_ret == 0);
+        // Cleared whitelist -> both LOOKUP_ROOT and VERIFY_SIG fail closed (PASSTHROUGH).
+        mg_spki.segs[1].buf = spki_ptr;
+        dse_compat_clear_whitelist();
+        assert(dse_compat_eval_call_ret(&root_hook, blob_va, 0, 0, 0, 0, multi_read_va, &mg_spki, &root_ret) == DSE_DECISION_PASSTHROUGH);
+        assert(dse_compat_eval_call_ret(&vsig_hook, 0x800Cu, hash_va, 32, sblob_va, vrsp_va, multi_read_va, &mg_vsig, &root_ret) == DSE_DECISION_PASSTHROUGH);
+        // Explicit SPKI add -> both ALLOW again.
+        assert(dse_compat_add_spki_sha256(spki_sha));
+        assert(dse_compat_eval_call_ret(&root_hook, blob_va, 0, 0, 0, 0, multi_read_va, &mg_spki, &root_ret) == DSE_DECISION_ALLOW);
+        assert(root_ret == ci_base + 0xfa230ULL);
+        assert(dse_compat_eval_call_ret(&vsig_hook, 0x800Cu, hash_va, 32, sblob_va, vrsp_va, multi_read_va, &mg_vsig, &root_ret) == DSE_DECISION_ALLOW);
+        dse_compat_seed_default_whitelist();
+        dse_compat_set_mode(DSE_MODE_PERMISSIVE);
+        free(cer_der);
+        printf("  Bug #5 DSE_HOOK_CI_LOOKUP_ROOT + VERIFY_SIG real RSA-SHA256 allow/reject/clear/re-add verified\n");
+    }
+    free(ci_reloc);
 
     // Bug #2 regression: Win11 26H2 CI.dll lazy init (LIST_ENTRY at +0x46828 inside CiValidateImageHeader -> 0x55a1c).
     // Must stay false while Flink == 0, then return true after lazy init populates Flink + 2 calls complete.
-    uint64_t ci_base = mg_ci.image_base;
     dse_compat_reset_runtime();
     uint64_t saved_flink = 0, zero_flink = 0;
     memcpy(&saved_flink, ci_img + 0x46828, 8);

@@ -58,7 +58,15 @@ const uint8_t DSE_VIOGPU_TEST_CERT_SHA256[32] = {
     0x15, 0x95, 0x9A, 0x03, 0xB9, 0xDC, 0x47, 0x72,
 };
 
-// win2022-pkg/viogpu3d.sys whole-file SHA-256 (current VM3D-capable build in Source/drivers/viogpu3d, #114).
+// VirtualAeroGlass VioGpu3D Test Signing certificate DER SPKI SHA-256 (294-byte RSA-2048 SubjectPublicKeyInfo).
+const uint8_t DSE_VIOGPU_TEST_SPKI_SHA256[32] = {
+    0xBD, 0x1A, 0x27, 0x7B, 0x2C, 0x2E, 0x19, 0x9B,
+    0xFC, 0x37, 0x81, 0x83, 0xAC, 0x35, 0x51, 0xFE,
+    0xCD, 0x8D, 0x80, 0xBA, 0xB6, 0x6F, 0xE8, 0x63,
+    0x77, 0xA9, 0x0D, 0xA0, 0x87, 0xA1, 0x32, 0xB7,
+};
+
+// win2022-pkg/viogpu3d.sys whole-file SHA-256 (current #114 build in lane/qemu-gpu 6fa7dfaf).
 const uint8_t DSE_VIOGPU_WIN2022_SYS_SHA256[32] = {
     0xBE, 0xDF, 0x78, 0x8C, 0x8C, 0x92, 0x6D, 0xF2,
     0xF0, 0x65, 0x19, 0x20, 0x9B, 0x8C, 0x93, 0xB0,
@@ -66,7 +74,7 @@ const uint8_t DSE_VIOGPU_WIN2022_SYS_SHA256[32] = {
     0x0A, 0x26, 0xE6, 0x90, 0x9D, 0xD8, 0x3C, 0x54,
 };
 
-// Previous win2022-pkg/viogpu3d.sys whole-file SHA-256 (#111, retained for existing guest installs).
+// Previous win2022-pkg/viogpu3d.sys whole-file SHA-256 (#111 build, retained for installed guests).
 static const uint8_t DSE_VIOGPU_WIN2022_SYS_PREV_SHA256[32] = {
     0xA7, 0x0F, 0x69, 0x28, 0x9A, 0x06, 0x0B, 0x87,
     0x6E, 0xFB, 0x2F, 0xB1, 0x15, 0xB4, 0x24, 0x41,
@@ -74,7 +82,7 @@ static const uint8_t DSE_VIOGPU_WIN2022_SYS_PREV_SHA256[32] = {
     0x57, 0x83, 0x17, 0xB8, 0x30, 0x4F, 0x98, 0xAA,
 };
 
-// Earlier win2022-pkg/viogpu3d.sys whole-file SHA-256 (retained for existing guest installs).
+// Legacy win2022-pkg/viogpu3d.sys whole-file SHA-256 (retained for existing guest installs).
 static const uint8_t DSE_VIOGPU_WIN2022_SYS_LEGACY_SHA256[32] = {
     0x42, 0x5D, 0xC5, 0x8E, 0xAB, 0x75, 0x26, 0xD8,
     0x66, 0x04, 0x24, 0x24, 0x6B, 0xBA, 0x8F, 0xF3,
@@ -122,6 +130,8 @@ static uint32_t g_hook_count; // guarded by g_dse_lock
 
 static uint8_t g_cert_hashes[DSE_MAX_WHITELIST][32];
 static uint32_t g_cert_hash_count;
+static uint8_t g_spki_hashes[DSE_MAX_WHITELIST][32];
+static uint32_t g_spki_hash_count;
 static uint8_t g_image_hashes[DSE_MAX_WHITELIST][32];
 static uint32_t g_image_hash_count;
 
@@ -137,6 +147,17 @@ static uint32_t g_ci_ready_rva;
 static uint64_t g_ci_ready_base;
 static uint32_t g_ci_ready_hits;
 static uint32_t g_ci_ready_scan_tries;
+static uint64_t g_ci_root_base;
+static uint32_t g_ci_root_entry_rva;
+#define DSE_MAX_MATCHED_SPKIS 8U
+typedef struct {
+    uint32_t len;
+    uint8_t sha256[32];
+    uint8_t der[1024];
+} DseMatchedSpki;
+static DseMatchedSpki g_matched_spkis[DSE_MAX_MATCHED_SPKIS];
+static uint32_t g_matched_spki_count;
+static uint32_t g_matched_spki_next;
 static uint64_t g_runtime_gen; // incremented on init/reset under g_dse_lock
 
 static uint64_t g_stat_modules_scanned;
@@ -303,8 +324,10 @@ static DseModuleKind classify_module_name(const char *raw_name) {
 
 static void seed_defaults_locked(void) {
     g_cert_hash_count = 0;
+    g_spki_hash_count = 0;
     g_image_hash_count = 0;
     memcpy(g_cert_hashes[g_cert_hash_count++], DSE_VIOGPU_TEST_CERT_SHA256, 32);
+    memcpy(g_spki_hashes[g_spki_hash_count++], DSE_VIOGPU_TEST_SPKI_SHA256, 32);
     memcpy(g_image_hashes[g_image_hash_count++], DSE_VIOGPU_WIN2022_SYS_SHA256, 32);
     memcpy(g_image_hashes[g_image_hash_count++], DSE_VIOGPU_WIN2022_SYS_PREV_SHA256, 32);
     memcpy(g_image_hashes[g_image_hash_count++], DSE_VIOGPU_WIN2022_SYS_LEGACY_SHA256, 32);
@@ -366,6 +389,11 @@ static void reset_runtime_locked(void) {
     g_ci_ready_base = 0;
     g_ci_ready_hits = 0;
     g_ci_ready_scan_tries = 0;
+    g_ci_root_base = 0;
+    g_ci_root_entry_rva = 0;
+    g_matched_spki_count = 0;
+    g_matched_spki_next = 0;
+    memset(g_matched_spkis, 0, sizeof g_matched_spkis);
 }
 
 void dse_compat_init(void *priv, const void *ram, uint64_t ram_size, uint64_t ram_below_4g,
@@ -449,7 +477,11 @@ void dse_compat_set_mode_for_ctx(uint32_t mode, void *ctx) {
 void dse_compat_clear_whitelist(void) {
     pthread_mutex_lock(&g_dse_lock);
     g_cert_hash_count = 0;
+    g_spki_hash_count = 0;
     g_image_hash_count = 0;
+    g_matched_spki_count = 0;
+    g_matched_spki_next = 0;
+    memset(g_matched_spkis, 0, sizeof g_matched_spkis);
     pthread_mutex_unlock(&g_dse_lock);
 }
 
@@ -474,6 +506,13 @@ static bool add_hash_unique(uint8_t table[DSE_MAX_WHITELIST][32], uint32_t *coun
 bool dse_compat_add_cert_sha256(const uint8_t sha256[32]) {
     pthread_mutex_lock(&g_dse_lock);
     bool ok = add_hash_unique(g_cert_hashes, &g_cert_hash_count, sha256);
+    pthread_mutex_unlock(&g_dse_lock);
+    return ok;
+}
+
+bool dse_compat_add_spki_sha256(const uint8_t sha256[32]) {
+    pthread_mutex_lock(&g_dse_lock);
+    bool ok = add_hash_unique(g_spki_hashes, &g_spki_hash_count, sha256);
     pthread_mutex_unlock(&g_dse_lock);
     return ok;
 }
@@ -625,6 +664,7 @@ typedef struct {
     uint32_t timestamp;
     uint32_t size_of_image;
     uint32_t size_of_headers;
+    uint64_t image_base;
     uint32_t checksum_off;
     uint32_t dd_off;
     uint32_t num_dd;
@@ -675,6 +715,7 @@ static bool pe_parse_headers(const uint8_t *hdr, size_t hdr_len, PeInfo *out) {
     out->timestamp = ts;
     out->size_of_image = size_img;
     out->size_of_headers = size_hdr;
+    out->image_base = is64 ? rd_u64(hdr + opt + 24) : (uint64_t)rd_u32(hdr + opt + 28);
     out->checksum_off = opt + 64u;
     out->dd_off = opt + dd_base;
     out->num_dd = num_dd;
@@ -1275,8 +1316,145 @@ bool dse_compat_ci_ready_for_stub(uint64_t ci_base, uint64_t ci_hdr_rva,
     return false;
 }
 
+// Version-independent scanner for CI.dll's internal known-root SPKI table lookup
+// (Win11 26H2/25H2: RVA 0xdb318 scanning 19 x 0x28-byte entries at 0xfa140).
+// Returns the function RVA and selects a preferred root entry RVA (flags == 0x20, fallback 0x40/0x02)
+// so DSE_MODE_WHITELIST lets CI.dll finish its own Authenticode PE hash + RSA-SHA256 verification
+// while trusting only SPKIs explicitly present in g_spki_hashes[].
+static bool scan_ci_root_table(const PeAccessor *acc, uint32_t *out_fn_rva,
+                               uint32_t *out_entry_rva, uint32_t *out_verify_sig_rva,
+                               bool *out_incomplete) {
+    *out_fn_rva = 0;
+    *out_entry_rva = 0;
+    *out_verify_sig_rva = 0;
+    static const uint8_t pat_loop[] = {
+        0x8B, 0x06,                         // mov eax, [rsi]
+        0x48, 0x8D, 0x3C, 0x9B,             // lea rdi, [rbx + rbx*4]
+        0x41, 0x3B, 0x44, 0xFE, 0x10,       // cmp [r14 + rdi*8 + 0x10], eax
+    };
+    const PeInfo *pe = acc->pe;
+    uint64_t ptr_base = acc->is_mapped ? acc->image_base : pe->image_base;
+    for (uint16_t s = 0; s < pe->num_sections; s++) {
+        if ((pe->secs[s].chars & DSE_SEC_MEM_EXECUTE) == 0)
+            continue;
+        uint32_t sec_va = pe->secs[s].va;
+        uint32_t sec_sz = pe->secs[s].vsize ? pe->secs[s].vsize : pe->secs[s].rsize;
+        if (sec_sz < 64) continue;
+        if (sec_sz > (4U << 20)) sec_sz = (4U << 20);
+        uint8_t *buf = malloc(sec_sz);
+        if (!buf) continue;
+        uint32_t mapped = 0;
+        for (uint32_t off = 0; off < sec_sz; off += 4096) {
+            size_t chunk = sec_sz - off < 4096 ? sec_sz - off : 4096;
+            if (pe_acc_read(acc, sec_va + off, buf + off, chunk)) {
+                mapped++;
+            } else {
+                memset(buf + off, 0xCC, chunk);
+                if (out_incomplete) *out_incomplete = true;
+            }
+        }
+        if (mapped == 0) {
+            free(buf);
+            continue;
+        }
+        for (uint32_t i = 0; i + sizeof pat_loop <= sec_sz; i++) {
+            if (buf[i] != pat_loop[0] || memcmp(buf + i, pat_loop, sizeof pat_loop) != 0)
+                continue;
+            uint32_t hit_rva = sec_va + i;
+            uint32_t fn_b = 0, fn_e = 0;
+            if (!pe_pdata_find_fn(acc, hit_rva, &fn_b, &fn_e) ||
+                (fn_e - fn_b) < 0x40u || (fn_e - fn_b) > 0x120u)
+                continue;
+            uint32_t win_start = i > 32u ? i - 32u : 0u;
+            uint32_t table_rva = 0, count = 0;
+            for (uint32_t j = i; j >= win_start + 7u; j--) {
+                uint32_t p = j - 7u;
+                if (buf[p] == 0x4C && buf[p + 1] == 0x8D && buf[p + 2] == 0x35) {
+                    int64_t t = (int64_t)(sec_va + p + 7u) + rd_i32(buf + p + 3u);
+                    if (t > 0 && (uint64_t)t < pe->size_of_image)
+                        table_rva = (uint32_t)t;
+                    break;
+                }
+            }
+            for (uint32_t j = i; j >= win_start + 3u; j--) {
+                uint32_t p = j - 3u;
+                if (buf[p] == 0x83 && buf[p + 1] == 0xFB) {
+                    count = buf[p + 2];
+                    break;
+                }
+            }
+            if (!table_rva || count == 0 || count > 64u ||
+                (uint64_t)table_rva + (uint64_t)count * 0x28ULL > pe->size_of_image)
+                continue;
+            uint32_t pick_20 = 0, pick_40 = 0, pick_02 = 0;
+            for (uint32_t k = 0; k < count; k++) {
+                uint32_t ent_rva = table_rva + k * 0x28u;
+                uint8_t ent[0x28];
+                if (!pe_acc_read(acc, ent_rva, ent, sizeof ent))
+                    continue;
+                uint32_t cb = rd_u32(ent + 0x10);
+                uint64_t pb = rd_u64(ent + 0x18);
+                uint32_t flags = rd_u32(ent + 0x20);
+                if (cb < 32u || cb > 1024u || (flags & 0xFFFF0000u) != 0)
+                    continue;
+                if (pb < ptr_base || pb - ptr_base >= pe->size_of_image ||
+                    cb > pe->size_of_image - (pb - ptr_base))
+                    continue;
+                uint8_t tag = 0;
+                if (!pe_acc_read(acc, (uint32_t)(pb - ptr_base), &tag, 1) || tag != 0x30u)
+                    continue;
+                if (flags == 0x20u && !pick_20) pick_20 = ent_rva;
+                else if (flags == 0x40u && !pick_40) pick_40 = ent_rva;
+                else if (flags == 0x02u && !pick_02) pick_02 = ent_rva;
+            }
+            uint32_t chosen = pick_20 ? pick_20 : (pick_40 ? pick_40 : pick_02);
+            if (!chosen)
+                continue;
+            // Locate MinCryptVerifySignature (0x93748) via the caller of lookup_root (0x92930):
+            // right before the call, `mov [rsp+0x20], r15` (4C 89 7C 24 20) passes pRootPubKeyBlob.
+            uint32_t verify_sig_rva = 0;
+            for (uint32_t ci = 0; ci + 5 <= sec_sz && !verify_sig_rva; ci++) {
+                if (buf[ci] != 0xE8) continue;
+                int64_t ct = (int64_t)(sec_va + ci + 5u) + rd_i32(buf + ci + 1u);
+                if (ct != (int64_t)fn_b) continue;
+                uint32_t cb_b = 0, cb_e = 0;
+                if (!pe_pdata_find_fn(acc, sec_va + ci, &cb_b, &cb_e) ||
+                    cb_b < sec_va || cb_e > sec_va + sec_sz || (cb_e - cb_b) < 0x100u)
+                    continue;
+                uint32_t f_off = cb_b - sec_va;
+                uint32_t f_len = cb_e - cb_b;
+                for (uint32_t j = 0; j + 5 <= f_len && !verify_sig_rva; j++) {
+                    if (buf[f_off + j] == 0x4C && buf[f_off + j + 1] == 0x89 &&
+                        buf[f_off + j + 2] == 0x7C && buf[f_off + j + 3] == 0x24 &&
+                        buf[f_off + j + 4] == 0x20) {
+                        uint32_t lim = j + 48u < f_len ? j + 48u : f_len;
+                        for (uint32_t k = j + 5u; k + 5u <= lim; k++) {
+                            if (buf[f_off + k] != 0xE8) continue;
+                            int64_t vt = (int64_t)(cb_b + k + 5u) + rd_i32(buf + f_off + k + 1u);
+                            if (vt > 0 && (uint64_t)vt < pe->size_of_image && pe_rva_is_exec(pe, (uint32_t)vt)) {
+                                verify_sig_rva = (uint32_t)vt;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (verify_sig_rva) {
+                *out_fn_rva = fn_b;
+                *out_entry_rva = chosen;
+                *out_verify_sig_rva = verify_sig_rva;
+                free(buf);
+                return true;
+            }
+        }
+        free(buf);
+    }
+    return false;
+}
+
 static bool scan_ci(const PeAccessor *acc, DseHookEntry *out, size_t max_out,
-                    size_t *out_cnt, bool *out_incomplete) {
+                    size_t *out_cnt, uint32_t *out_root_entry_rva, bool *out_incomplete) {
+    if (out_root_entry_rva) *out_root_entry_rva = 0;
     uint32_t ci_init = 0, ci_check = 0, ci_cat = 0;
     bool got_init = pe_find_export_rva(acc, "CiInitialize", &ci_init);
     bool got_check = pe_find_export_rva(acc, "CiCheckSignedFile", &ci_check);
@@ -1304,6 +1482,14 @@ static bool scan_ci(const PeAccessor *acc, DseHookEntry *out, size_t max_out,
         push_hook_local(out, max_out, out_cnt, acc->image_base, acc->pe->size_of_image,
                         ci_cat, DSE_HOOK_CI_VERIFY_HASH_IN_CATALOG, DSE_MOD_CI);
     }
+    uint32_t root_fn_rva = 0, root_entry_rva = 0, verify_sig_rva = 0;
+    if (scan_ci_root_table(acc, &root_fn_rva, &root_entry_rva, &verify_sig_rva, out_incomplete)) {
+        push_hook_local(out, max_out, out_cnt, acc->image_base, acc->pe->size_of_image,
+                        root_fn_rva, DSE_HOOK_CI_LOOKUP_ROOT, DSE_MOD_CI);
+        push_hook_local(out, max_out, out_cnt, acc->image_base, acc->pe->size_of_image,
+                        verify_sig_rva, DSE_HOOK_CI_VERIFY_SIG, DSE_MOD_CI);
+        if (out_root_entry_rva) *out_root_entry_rva = root_entry_rva;
+    }
     return *out_cnt > 0;
 }
 
@@ -1327,10 +1513,11 @@ bool dse_compat_scan_pe_buffer(const uint8_t *pe_buf, size_t pe_len, uint64_t im
     if (out_kind) *out_kind = kind;
     size_t cnt = 0;
     bool incomplete = false;
+    uint32_t root_entry_rva = 0;
     if (kind == DSE_MOD_WINLOAD)
         scan_winload(&acc, out_hooks, max_hooks, &cnt, &incomplete);
     else if (kind == DSE_MOD_CI)
-        scan_ci(&acc, out_hooks, max_hooks, &cnt, &incomplete);
+        scan_ci(&acc, out_hooks, max_hooks, &cnt, &root_entry_rva, &incomplete);
     if (out_count) *out_count = cnt;
     return kind != DSE_MOD_NONE;
 }
@@ -1554,10 +1741,11 @@ bool dse_compat_discover_at_va(int cpl, uint64_t va, DseReadFn read_va, void *re
     DseHookEntry found[16];
     size_t nf = 0;
     bool incomplete = false;
+    uint32_t root_entry_rva = 0;
     if (kind == DSE_MOD_WINLOAD)
         scan_winload(&acc, found, 16, &nf, &incomplete);
     else if (kind == DSE_MOD_CI)
-        scan_ci(&acc, found, 16, &nf, &incomplete);
+        scan_ci(&acc, found, 16, &nf, &root_entry_rva, &incomplete);
 
     pthread_mutex_lock(&g_dse_lock);
     if (gen != g_runtime_gen) {
@@ -1597,8 +1785,13 @@ bool dse_compat_discover_at_va(int cpl, uint64_t va, DseReadFn read_va, void *re
             (kind == DSE_MOD_WINLOAD || kind == DSE_MOD_CI) && (incomplete || nf == 0) ? 1u : 0u;
         g_modules[slot].valid = 1u;
     }
-    if (kind == DSE_MOD_CI)
+    if (kind == DSE_MOD_CI) {
         g_ci_base = mod_base;
+        if (root_entry_rva) {
+            g_ci_root_base = mod_base;
+            g_ci_root_entry_rva = root_entry_rva;
+        }
+    }
 
     size_t added = register_hooks_locked(found, nf, new_gvas, max_new);
     pthread_mutex_unlock(&g_dse_lock);
@@ -1712,16 +1905,24 @@ static bool parse_x509_cert_id(const DerElem *cert, ParsedCert *out) {
 // Cryptographic RSA-PKCS#1-v1.5-SHA256 verifier via Security.framework dlopen (zero Package.swift edits).
 typedef const void *DseCFTypeRef;
 typedef const void *DseCFDataRef;
+typedef const void *DseCFDictRef;
 typedef const void *DseCFAllocatorRef;
 typedef const void *DseCFErrorRef;
 typedef const void *DseSecCertRef;
 typedef const void *DseSecKeyRef;
 static DseCFDataRef (*g_pCFDataCreate)(DseCFAllocatorRef, const uint8_t *, long);
+static DseCFDictRef (*g_pCFDictCreate)(DseCFAllocatorRef, const void **, const void **, long, const void *, const void *);
 static void (*g_pCFRelease)(DseCFTypeRef);
 static DseSecCertRef (*g_pSecCertCreate)(DseCFAllocatorRef, DseCFDataRef);
 static DseSecKeyRef (*g_pSecCertCopyKey)(DseSecCertRef);
+static DseSecKeyRef (*g_pSecKeyCreateWithData)(DseCFDataRef, DseCFDictRef, DseCFErrorRef *);
 static unsigned char (*g_pSecKeyVerify)(DseSecKeyRef, DseCFTypeRef, DseCFDataRef, DseCFDataRef, DseCFErrorRef *);
 static DseCFTypeRef g_pAlgRsaSha256;
+static DseCFTypeRef g_pAlgRsaDigestSha256;
+static DseCFTypeRef g_pAttrKeyType;
+static DseCFTypeRef g_pAttrKeyTypeRSA;
+static DseCFTypeRef g_pAttrKeyClass;
+static DseCFTypeRef g_pAttrKeyClassPublic;
 static pthread_once_t g_sec_once = PTHREAD_ONCE_INIT;
 
 static void dse_sec_load_once(void) {
@@ -1729,13 +1930,71 @@ static void dse_sec_load_once(void) {
     void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY | RTLD_LOCAL);
     if (cf && sec) {
         g_pCFDataCreate = (DseCFDataRef (*)(DseCFAllocatorRef, const uint8_t *, long))dlsym(cf, "CFDataCreate");
+        g_pCFDictCreate = (DseCFDictRef (*)(DseCFAllocatorRef, const void **, const void **, long, const void *, const void *))dlsym(cf, "CFDictionaryCreate");
         g_pCFRelease = (void (*)(DseCFTypeRef))dlsym(cf, "CFRelease");
         g_pSecCertCreate = (DseSecCertRef (*)(DseCFAllocatorRef, DseCFDataRef))dlsym(sec, "SecCertificateCreateWithData");
         g_pSecCertCopyKey = (DseSecKeyRef (*)(DseSecCertRef))dlsym(sec, "SecCertificateCopyKey");
+        g_pSecKeyCreateWithData = (DseSecKeyRef (*)(DseCFDataRef, DseCFDictRef, DseCFErrorRef *))dlsym(sec, "SecKeyCreateWithData");
         g_pSecKeyVerify = (unsigned char (*)(DseSecKeyRef, DseCFTypeRef, DseCFDataRef, DseCFDataRef, DseCFErrorRef *))dlsym(sec, "SecKeyVerifySignature");
-        DseCFTypeRef *alg_p = (DseCFTypeRef *)dlsym(sec, "kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256");
-        g_pAlgRsaSha256 = alg_p ? *alg_p : NULL;
+        DseCFTypeRef *p;
+        p = (DseCFTypeRef *)dlsym(sec, "kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256");
+        g_pAlgRsaSha256 = p ? *p : NULL;
+        p = (DseCFTypeRef *)dlsym(sec, "kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256");
+        g_pAlgRsaDigestSha256 = p ? *p : NULL;
+        p = (DseCFTypeRef *)dlsym(sec, "kSecAttrKeyType");
+        g_pAttrKeyType = p ? *p : NULL;
+        p = (DseCFTypeRef *)dlsym(sec, "kSecAttrKeyTypeRSA");
+        g_pAttrKeyTypeRSA = p ? *p : NULL;
+        p = (DseCFTypeRef *)dlsym(sec, "kSecAttrKeyClass");
+        g_pAttrKeyClass = p ? *p : NULL;
+        p = (DseCFTypeRef *)dlsym(sec, "kSecAttrKeyClassPublic");
+        g_pAttrKeyClassPublic = p ? *p : NULL;
     }
+}
+
+static bool verify_rsa_sha256_spki_digest(const uint8_t *spki_der, size_t spki_len,
+                                          const uint8_t hash32[32],
+                                          const uint8_t *sig, size_t sig_len) {
+    if (!spki_der || spki_len < 32 || !hash32 || !sig || sig_len < 128)
+        return false;
+    DerElem seq, alg, bs;
+    size_t c = 0;
+    if (!der_read_elem(spki_der, spki_len, &seq, &c) || seq.tag != 0x30)
+        return false;
+    if (!der_read_elem(seq.val, seq.val_len, &alg, &c) || alg.tag != 0x30)
+        return false;
+    if (!der_read_elem(seq.val + c, seq.val_len - c, &bs, &c) || bs.tag != 0x03 ||
+        bs.val_len < 32 || bs.val[0] != 0x00 || bs.val[1] != 0x30)
+        return false;
+    const uint8_t *rsapub = bs.val + 1;
+    size_t rsapub_len = bs.val_len - 1;
+
+    pthread_once(&g_sec_once, dse_sec_load_once);
+    if (!g_pCFDataCreate || !g_pCFDictCreate || !g_pCFRelease || !g_pSecKeyCreateWithData ||
+        !g_pSecKeyVerify || !g_pAlgRsaDigestSha256 || !g_pAttrKeyType || !g_pAttrKeyTypeRSA ||
+        !g_pAttrKeyClass || !g_pAttrKeyClassPublic)
+        return false;
+
+    const void *keys[2] = { g_pAttrKeyType, g_pAttrKeyClass };
+    const void *vals[2] = { g_pAttrKeyTypeRSA, g_pAttrKeyClassPublic };
+    DseCFDictRef attrs = g_pCFDictCreate(NULL, keys, vals, 2, NULL, NULL);
+    DseCFDataRef kdata = g_pCFDataCreate(NULL, rsapub, (long)rsapub_len);
+    DseCFDataRef hdata = g_pCFDataCreate(NULL, hash32, 32);
+    DseCFDataRef sdata = g_pCFDataCreate(NULL, sig, (long)sig_len);
+    DseCFErrorRef err = NULL;
+    DseSecKeyRef key = (kdata && attrs) ? g_pSecKeyCreateWithData(kdata, attrs, &err) : NULL;
+    if (err) { g_pCFRelease(err); err = NULL; }
+    bool ok = false;
+    if (key && hdata && sdata) {
+        ok = g_pSecKeyVerify(key, g_pAlgRsaDigestSha256, hdata, sdata, &err) != 0;
+        if (err) g_pCFRelease(err);
+    }
+    if (key) g_pCFRelease(key);
+    if (sdata) g_pCFRelease(sdata);
+    if (hdata) g_pCFRelease(hdata);
+    if (kdata) g_pCFRelease(kdata);
+    if (attrs) g_pCFRelease(attrs);
+    return ok;
 }
 
 static bool verify_rsa_sha256_cert_sig(const uint8_t *cert_der, size_t cert_len,
@@ -2123,15 +2382,128 @@ static bool try_eval_ci_signed_file(uint64_t rcx, uint64_t rdx, uint64_t r8, uin
     return ok;
 }
 
-DseDecision dse_compat_eval_call_ex(const DseHookEntry *hook,
-                                    uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
-                                    uint64_t rsp, DseReadFn read_va, void *read_opaque) {
+static bool try_eval_ci_lookup_root(const DseHookEntry *hook, uint64_t rcx,
+                                    DseReadFn read_va, void *read_opaque,
+                                    uint64_t *out_ret) {
+    if (out_ret) *out_ret = 0;
+    if (!hook || !rcx || !read_va || !out_ret)
+        return false;
+    uint32_t entry_rva = 0;
+    uint8_t spki_wl[DSE_MAX_WHITELIST][32];
+    uint32_t spki_wl_n = 0;
+    pthread_mutex_lock(&g_dse_lock);
+    if (g_ci_root_base == hook->image_base && g_ci_root_entry_rva != 0)
+        entry_rva = g_ci_root_entry_rva;
+    spki_wl_n = g_spki_hash_count;
+    memcpy(spki_wl, g_spki_hashes, (size_t)spki_wl_n * 32);
+    pthread_mutex_unlock(&g_dse_lock);
+    if (!entry_rva || spki_wl_n == 0)
+        return false;
+
+    uint8_t blob[16];
+    if (!read_va(read_opaque, rcx, blob, sizeof blob))
+        return false;
+    uint32_t cb = rd_u32(blob);
+    uint64_t pb = rd_u64(blob + 8);
+    if (cb < 32u || cb > 1024u || !pb)
+        return false;
+    uint8_t spki[1024];
+    if (!read_va(read_opaque, pb, spki, cb))
+        return false;
+    uint8_t sha[32];
+    dse_sha256(spki, cb, sha);
+    for (uint32_t i = 0; i < spki_wl_n; i++) {
+        if (memcmp(sha, spki_wl[i], 32) == 0) {
+            pthread_mutex_lock(&g_dse_lock);
+            bool found = false;
+            for (uint32_t j = 0; j < g_matched_spki_count; j++) {
+                if (memcmp(g_matched_spkis[j].sha256, sha, 32) == 0) { found = true; break; }
+            }
+            if (!found) {
+                uint32_t slot = g_matched_spki_count < DSE_MAX_MATCHED_SPKIS
+                                    ? g_matched_spki_count++
+                                    : (g_matched_spki_next++ % DSE_MAX_MATCHED_SPKIS);
+                g_matched_spkis[slot].len = cb;
+                memcpy(g_matched_spkis[slot].sha256, sha, 32);
+                memcpy(g_matched_spkis[slot].der, spki, cb);
+            }
+            pthread_mutex_unlock(&g_dse_lock);
+            *out_ret = hook->image_base + (uint64_t)entry_rva;
+            return true;
+        }
+    }
+    return false;
+}
+
+// CI!MinCryptVerifySignature(AlgId=ECX, Hash=RDX, HashLen=R8D, SigBlob=R9, [RSP+0x28]=PubKeyBlob).
+// Only intercepts the exact synthetic root-entry PubKeyBlob returned by try_eval_ci_lookup_root()
+// and cryptographically verifies the self-signed root RSA-SHA256 digest signature against the
+// matched whitelisted SPKI DER bytes. Every other call passes straight through untouched.
+static bool try_eval_ci_verify_sig(const DseHookEntry *hook,
+                                   uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                                   uint64_t rsp, DseReadFn read_va, void *read_opaque) {
+    if (!hook || !rdx || !r9 || !rsp || !read_va)
+        return false;
+    if ((rcx & 0xFFFFFFFFULL) != DSE_CALG_SHA_256 || (r8 & 0xFFFFFFFFULL) != 32ULL)
+        return false;
+    uint32_t entry_rva = 0;
+    pthread_mutex_lock(&g_dse_lock);
+    if (g_ci_root_base == hook->image_base && g_ci_root_entry_rva != 0)
+        entry_rva = g_ci_root_entry_rva;
+    pthread_mutex_unlock(&g_dse_lock);
+    if (!entry_rva)
+        return false;
+
+    uint8_t pk_raw[8];
+    if (!read_va(read_opaque, rsp + 0x28ULL, pk_raw, sizeof pk_raw))
+        return false;
+    if (rd_u64(pk_raw) != hook->image_base + (uint64_t)entry_rva + 0x10ULL)
+        return false;
+
+    DseMatchedSpki snap[DSE_MAX_MATCHED_SPKIS];
+    uint32_t nsnap = 0;
+    pthread_mutex_lock(&g_dse_lock);
+    nsnap = g_matched_spki_count;
+    if (nsnap > 0)
+        memcpy(snap, g_matched_spkis, (size_t)nsnap * sizeof snap[0]);
+    pthread_mutex_unlock(&g_dse_lock);
+    if (nsnap == 0)
+        return false;
+
+    uint8_t hash32[32];
+    if (!read_va(read_opaque, rdx, hash32, sizeof hash32))
+        return false;
+    uint8_t sig_blob[16];
+    if (!read_va(read_opaque, r9, sig_blob, sizeof sig_blob))
+        return false;
+    uint32_t cb_sig = rd_u32(sig_blob);
+    uint64_t pb_sig = rd_u64(sig_blob + 8);
+    if (cb_sig < 128u || cb_sig > 1024u || !pb_sig)
+        return false;
+    uint8_t sig[1024];
+    if (!read_va(read_opaque, pb_sig, sig, cb_sig))
+        return false;
+
+    for (uint32_t i = 0; i < nsnap; i++) {
+        if (verify_rsa_sha256_spki_digest(snap[i].der, snap[i].len, hash32, sig, cb_sig))
+            return true;
+    }
+    return false;
+}
+
+DseDecision dse_compat_eval_call_ret(const DseHookEntry *hook,
+                                     uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                                     uint64_t rsp, DseReadFn read_va, void *read_opaque,
+                                     uint64_t *out_ret) {
+    if (out_ret) *out_ret = 0;
     uint32_t mode = dse_compat_get_mode();
     if (!hook || mode == DSE_MODE_OFF)
         return DSE_DECISION_PASSTHROUGH;
 
     if (mode == DSE_MODE_PERMISSIVE) {
-        if (hook->kind == DSE_HOOK_CI_INITIALIZE)
+        if (hook->kind == DSE_HOOK_CI_INITIALIZE ||
+            hook->kind == DSE_HOOK_CI_LOOKUP_ROOT ||
+            hook->kind == DSE_HOOK_CI_VERIFY_SIG)
             return DSE_DECISION_PASSTHROUGH;
         pthread_mutex_lock(&g_dse_lock);
         g_stat_calls_allowed++;
@@ -2145,6 +2517,18 @@ DseDecision dse_compat_eval_call_ex(const DseHookEntry *hook,
     case DSE_HOOK_CI_INITIALIZE:
         // Never suppress CiInitialize; caller lets it populate SeCiCallbacks cleanly.
         allow = false;
+        break;
+    case DSE_HOOK_CI_LOOKUP_ROOT:
+        // Real Win11 26H2/25H2 CiValidateImageHeader path:
+        //   ci.dll has already read WIN_CERTIFICATE, verified PE Authenticode SHA-256 against
+        //   SpcIndirectDataContent (0xe464c), and verified the signer RSA-SHA256 signature (0x92878).
+        //   Only the hardcoded known-root SPKI table lookup (0xdb318) fails on local test certs.
+        allow = try_eval_ci_lookup_root(hook, rcx, read_va, read_opaque, out_ret);
+        break;
+    case DSE_HOOK_CI_VERIFY_SIG:
+        // Companion to DSE_HOOK_CI_LOOKUP_ROOT: verifies self-signed root RSA-SHA256 signature
+        // against the matched whitelisted SPKI when arg5 points to the selected root entry.
+        allow = try_eval_ci_verify_sig(hook, rcx, rdx, r8, r9, rsp, read_va, read_opaque);
         break;
     case DSE_HOOK_CI_CHECK_SIGNED_FILE:
         // Primary real Win11 26H2/25H2 5-arg signature:
@@ -2170,16 +2554,8 @@ DseDecision dse_compat_eval_call_ex(const DseHookEntry *hook,
         break;
     case DSE_HOOK_CI_VALIDATE_IMAGE_HEADER:
     case DSE_HOOK_CI_VALIDATE_IMAGE_DATA: {
-        // Real Win11 26H2/25H2 contract (verified against ci.dll 0x5c800 / 0x94c20 and
-        // ntoskrnl!SeValidateImageHeader):
-        //   - CiValidateImageHeader: RCX=PFILE_OBJECT, RDX=MappedImageHeader (section-aligned,
-        //     DataDirectory[4] file offset is NOT mapped), R8D=ImageSize, [RSP+0x70]=OutSigningLevel
-        //     (pre-set to 1), [RSP+0x80]=OutPolicyInfo (pre-zeroed NULL), [RSP+0x88]=OutStatus (0).
-        //     Internally calls CipValidateFileObject rather than exported CiCheckSignedFile.
-        //   - CiValidateImageData: RCX=ContextStruct* (flags at [rcx], sub-struct at [rcx+0x10]).
-        // In permissive mode returning 0 is safe because SeValidateImageHeader pre-initializes
-        // out-params. In whitelist mode, peek WIN_CERTIFICATE before copying so mapped images
-        // fail closed in 16 bytes instead of reading multi-MB sections.
+        // Real Win11 26H2/25H2 mapped images pass through here so ci.dll completes
+        // Authenticode digest + RSA-SHA256 verification and hits DSE_HOOK_CI_LOOKUP_ROOT.
         uint64_t sz_c = rdx & 0xFFFFFFFFULL;
         uint64_t sz_d = r8 & 0xFFFFFFFFULL;
         if (rcx && sz_c >= 0x100ULL && sz_c <= DSE_MAX_PE_SIZE)
@@ -2200,6 +2576,12 @@ DseDecision dse_compat_eval_call_ex(const DseHookEntry *hook,
     return allow ? DSE_DECISION_ALLOW : DSE_DECISION_PASSTHROUGH;
 }
 
+DseDecision dse_compat_eval_call_ex(const DseHookEntry *hook,
+                                    uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                                    uint64_t rsp, DseReadFn read_va, void *read_opaque) {
+    return dse_compat_eval_call_ret(hook, rcx, rdx, r8, r9, rsp, read_va, read_opaque, NULL);
+}
+
 DseDecision dse_compat_eval_call(const DseHookEntry *hook,
                                  uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
                                  DseReadFn read_va, void *read_opaque) {
@@ -2208,13 +2590,21 @@ DseDecision dse_compat_eval_call(const DseHookEntry *hook,
 
 // ---- ARM64 translation-layer stub emitter & atomic patch helper ----
 
-size_t dse_emit_return_success_stub_ex(uint32_t *out, size_t cap_words,
-                                       uint64_t stub_va, uint64_t ret_miss_va,
-                                       bool compat32) {
-    if (!out || cap_words < 7)
+size_t dse_emit_return_u64_stub_ex(uint32_t *out, size_t cap_words,
+                                   uint64_t stub_va, uint64_t ret_miss_va,
+                                   uint64_t ret_val, bool compat32) {
+    size_t min_words = ret_val == 0 ? 7 : 10;
+    if (!out || cap_words < min_words)
         return 0;
     size_t n = 0;
-    out[n++] = 0xAA1F03E0u; // mov  x0, xzr              (RAX/EAX = STATUS_SUCCESS = 0)
+    if (ret_val == 0) {
+        out[n++] = 0xAA1F03E0u; // mov  x0, xzr              (RAX/EAX = STATUS_SUCCESS = 0)
+    } else {
+        out[n++] = 0xD2800000u | (((uint32_t)(ret_val & 0xFFFFu)) << 5);
+        out[n++] = 0xF2A00000u | (((uint32_t)((ret_val >> 16) & 0xFFFFu)) << 5);
+        out[n++] = 0xF2C00000u | (((uint32_t)((ret_val >> 32) & 0xFFFFu)) << 5);
+        out[n++] = 0xF2E00000u | (((uint32_t)((ret_val >> 48) & 0xFFFFu)) << 5);
+    }
     out[n++] = compat32
         ? 0xB8404490u       // ldr  w16, [x4], #4        (compat32: pop EIP, ESP += 4; matches translate.c)
         : 0xF8408490u;      // ldr  x16, [x4], #8        (64-bit: pop RIP, RSP += 8)
@@ -2240,6 +2630,12 @@ size_t dse_emit_return_success_stub_ex(uint32_t *out, size_t cap_words,
     }
     sys_icache_invalidate(out, n * sizeof(uint32_t));
     return n;
+}
+
+size_t dse_emit_return_success_stub_ex(uint32_t *out, size_t cap_words,
+                                       uint64_t stub_va, uint64_t ret_miss_va,
+                                       bool compat32) {
+    return dse_emit_return_u64_stub_ex(out, cap_words, stub_va, ret_miss_va, 0, compat32);
 }
 
 size_t dse_emit_return_success_stub(uint32_t *out, size_t cap_words,
