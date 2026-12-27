@@ -32,6 +32,21 @@ bool engine_ctx_has_fast_ipi(void *ctx) {
     return false;
 }
 
+bool engine_ctx_wake_due(void *ctx, uint64_t guest_cnt) {
+    EngineCtx *c = ctx;
+    if (__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(&c->hybrid_fast_irr_prio, __ATOMIC_ACQUIRE) != 0)
+        return true;
+    for (int i = 0; i < 8; i++) {
+        if ((__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE) |
+             __atomic_load_n(&c->apic_host_level[i], __ATOMIC_ACQUIRE)) != 0)
+            return true;
+    }
+    uint64_t dl = __atomic_load_n(&c->apic_deadline_cnt, __ATOMIC_ACQUIRE);
+    return dl != 0 && guest_cnt >= dl;
+}
+
 // Puts each frame of a written range that holds code or page tables on the monitor's list. True if there were any: the vCPU then needs a kick.
 // Uses CAS reservation on note_head (never advancing past NOTE_RING_CAP) + hierarchical note_summary bitmap so full-ring
 // overflow neither leaves permanent zero holes nor misses concurrent lower-frame writes.

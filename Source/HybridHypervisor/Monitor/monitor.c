@@ -3252,6 +3252,34 @@ static inline bool shadow_desc_nobody_home(const ShadowDesc *d) {
     return d->view != c->view && is_user_va && !view_pinned(d->view);
 }
 
+static void root_untrack(u32 fr) {
+    for (u32 it = mirror_head[fr]; it; it = desc[it - 1].next_mirror) {
+        const ShadowDesc *md = &desc[it - 1];
+        if (md->level != 3 || (views[md->view].cpl & 24u) != 0)
+            return;
+    }
+    zap_why = KILL_PT_FLOOD;
+    for (u32 it = mirror_head[fr]; it; it = desc[it - 1].next_mirror) {
+        ShadowDesc *md = &desc[it - 1];
+        u64 *t = pool_page(it - 1);
+        bool zapped = false;
+        for (u32 i = 0; i < 512; i++) {
+            if (!t[i])
+                continue;
+            if (!md->va_base && (i == ((PRIV_VA >> 39) & 0x1ff) || i == ((RAM_ALIAS_VA >> 39) & 0x1ff)))
+                continue;
+            zap_entry(&t[i], md);
+            zapped = true;
+        }
+        md->writes = 0;
+        if (zapped)
+            __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb" : : "r"((u64)view_asid(md->view) << 48));
+    }
+    zap_why = KILL_PT_LEAF;
+    c->stat_pt_unshadow++;
+    __atomic_fetch_and(&page_info[fr], (u8)~PI_PT, __ATOMIC_RELEASE);
+}
+
 // The guest clearing Accessed is a change like any other: after its TLB flush the next access must set the bit again, and a shadow
 // entry left in place never would. Windows moves a live kernel stack page this way (MiSwapStackPageNoDpc): clear A, flush, copy the
 // page, then swap the PTE only if A is still clear. With the bit lost, the thread runs on in the old page and its writes are gone.
@@ -3339,6 +3367,11 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
             }
             if ((i < 256) != (d->va_base == 0))
                 continue;
+            if (++d->writes > PT_FLOOD_WRITES) {
+                root_untrack(fr);
+                if (!(__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & PI_PT))
+                    break;
+            }
             u64 *r = (i < 256) ? (u64 *)v->root0 : (u64 *)v->root1;
             if (r[i]) {
                 ShadowDesc rd = *d;

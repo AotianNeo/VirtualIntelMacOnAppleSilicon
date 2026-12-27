@@ -1077,7 +1077,9 @@ public final class Engine {
                 }
                 let asleep = severalVCPUs
                 if asleep { gate.leave() }
+                engine_burst_halt()
                 let wake = machine.waitForInterrupt(deadlineNanos: deadlineNanos)
+                engine_burst_resume()
                 if asleep { gate.enter() }
                 // Monitor exit_check runs immediately after SVC_HLT; clear stale virtual IRQ latch.
                 irqLine = false
@@ -1129,7 +1131,9 @@ public final class Engine {
             // Asleep it holds nothing in the code cache: it resumes through translate_here. A code cache reset need not wait for this vCPU's next interrupt.
             let asleep = severalVCPUs
             if asleep { gate.leave() }
+            engine_burst_halt()
             let wake = machine.waitForInterrupt(deadlineNanos: deadlineNanos)
+            engine_burst_resume()
             if asleep { gate.enter() }
             // With IF clear, the monitor can keep sleeping in the HLT host-call
             // loop without reaching HC_BOUNDARY. HLT has already completed here.
@@ -1397,6 +1401,30 @@ public final class Engine {
         guard hv_vm_map(host, gpa, Int(bytes), rwx) == HV_SUCCESS else { return false }
         for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) { pageInfo[Int(frame)] |= UInt8(PI_DIRECT) }
         return true
+    }
+
+    public func remapDirect(gpa: UInt64, host: UnsafeMutableRawPointer, bytes: UInt64) -> Bool {
+        guard gpa <= kPrivIPA, bytes <= kPrivIPA - gpa, bytes > 0 else { return false }
+        let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
+        let startFrame = gpa >> 12
+        let endFrame = (gpa + bytes) >> 12
+        for frame in stride(from: startFrame, to: endFrame, by: 1) where pageInfo[Int(frame)] & UInt8(PI_RAM) != 0 {
+            return false
+        }
+        gate.condition.lock()
+        let engines = gate.engines
+        for engine in engines { engine.ctx.pointee.direct_flush = 1 }
+        gate.condition.unlock()
+        for engine in engines { engine.interruptRequested() }
+        let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
+        let rcUnmap = hv_vm_unmap(gpa, Int(bytes))
+        let rcMap = hv_vm_map(host, gpa, Int(bytes), rwx)
+        if rcMap == HV_SUCCESS {
+            for frame in stride(from: startFrame, to: endFrame, by: 1) { pageInfo[Int(frame)] |= UInt8(PI_DIRECT) }
+        } else {
+            for frame in stride(from: startFrame, to: endFrame, by: 1) { pageInfo[Int(frame)] &= ~UInt8(PI_DIRECT) }
+        }
+        return rcUnmap == HV_SUCCESS && rcMap == HV_SUCCESS
     }
 
     public func forgetAll() {
