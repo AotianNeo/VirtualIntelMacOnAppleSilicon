@@ -108,6 +108,12 @@ else
     echo "FAIL page REP and interrupt-shadow retry"
     fail=1
 fi
+if python3 "$here/test-vzeroupper-xsave.py"; then
+    echo "pass VZEROUPPER across XSAVE"
+else
+    echo "FAIL VZEROUPPER across XSAVE"
+    fail=1
+fi
 rm -f "$policy/page-rep" "$policy/page-rep.c" "$policy/page-rep.json"
 rmdir "$policy"
 
