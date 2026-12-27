@@ -131,7 +131,7 @@ def main():
         "#pragma once\n#include <stddef.h>\n"
         "static inline int sysctlbyname(const char *n, void *o, size_t *ol, void *np, size_t nl) { (void)n;(void)o;(void)ol;(void)np;(void)nl; return -1; }\n"
     )
-    c_srcs = sorted(p for p in cdir.rglob("*.c") if p.name != "monitor_blob.c")
+    c_srcs = sorted(p for p in cdir.rglob("*.c") if p.name not in ("monitor_blob.c", "halt.c"))  # halt.c is macOS scheduling (kqueue, os_workgroup)
     for src in c_srcs:
         subprocess.run([
             "clang", "-O2", "-march=armv8.5-a+crc",
