@@ -14,6 +14,8 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <dlfcn.h>
+#include <mach-o/loader.h>
 #include <mach/mach_time.h>
 #include <pthread/qos.h>
 #endif
@@ -216,11 +218,44 @@ static uint32_t aot_compute_record_xxh32(const AotDiskRecordHeader *hdr,
     return (uint32_t)(h ^ (h >> 32));
 }
 
+// The UUID of the binary the engine is linked into. The linker derives it from the contents, so a
+// build with a changed translator never reads the blocks of an older one, even if nobody raised
+// AOT_EMITTER_EPOCH.
+static uint64_t aot_build_id(void) {
+#ifdef __APPLE__
+    static const unsigned char anchor = 0;
+    Dl_info info;
+    if (!dladdr(&anchor, &info) || !info.dli_fbase)
+        return 0;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
+    if (mh->magic != MH_MAGIC_64)
+        return 0;
+    const uint8_t *cmds = (const uint8_t *)(mh + 1);
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < mh->ncmds && mh->sizeofcmds - off >= sizeof(struct load_command); i++) {
+        struct load_command lc;
+        memcpy(&lc, cmds + off, sizeof(lc));
+        if (lc.cmdsize < sizeof(struct load_command) || lc.cmdsize > mh->sizeofcmds - off)
+            break;
+        if (lc.cmd == LC_UUID) {
+            if (lc.cmdsize < sizeof(struct uuid_command))
+                return 0;
+            struct uuid_command uc;
+            memcpy(&uc, cmds + off, sizeof(uc));
+            return aot_xxh64(uc.uuid, sizeof(uc.uuid), AOT_XXH_ABI_SEED);
+        }
+        off += lc.cmdsize;
+    }
+#endif
+    return 0;
+}
+
 uint64_t aot_compute_abi_hash(uint64_t build_stamp, uint64_t process_modes) {
     const uint64_t sig[] = {
         AOT_FORMAT_VERSION,
         AOT_EMITTER_EPOCH,
         build_stamp,
+        aot_build_id(),
         process_modes,
         (uint64_t)sizeof(EngineCtx),
         (uint64_t)sizeof(PcMap),

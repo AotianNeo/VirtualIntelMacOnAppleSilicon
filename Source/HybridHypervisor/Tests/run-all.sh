@@ -42,6 +42,25 @@ else
 fi
 rm -f "$policy/check"
 rm -f "$policy/translation-lock"
+aot_ok=1
+for build in 1 2; do
+    mkdir -p "$policy/aot-$build" &&
+    clang -O2 -Wall -Wextra -Werror -DBUILD=$build -Wl,-dead_strip \
+        -I"$here/../Sources/CEngine" -I"$here/../Sources/CEngine/include" \
+        "$here/test-aot-build-id.c" -o "$policy/aot-$build/aot-build" || aot_ok=0
+done
+if [ "$aot_ok" -eq 1 ]; then
+    first=$("$policy/aot-1/aot-build") && again=$("$policy/aot-1/aot-build") && second=$("$policy/aot-2/aot-build") || aot_ok=0
+else
+    first="" again="" second=""
+fi
+if [ "$aot_ok" -eq 1 ] && [ -n "$first" ] && [ -n "$second" ] && [ "$first" = "$again" ] && [ "$first" != "$second" ]; then
+    echo "pass AOT cache tells engine builds apart"
+else
+    echo "FAIL AOT cache tells engine builds apart"
+    fail=1
+fi
+rm -rf "$policy/aot-1" "$policy/aot-2"
 if clang -O2 -Wall -Wextra -Werror -I"$here/../Sources/CEngine/include" \
     "$here/../Sources/CEngine/latency.c" "$here/latency-ring.c" -o "$policy/latency-ring" && "$policy/latency-ring"; then
     echo "pass bounded host latency recorder"
