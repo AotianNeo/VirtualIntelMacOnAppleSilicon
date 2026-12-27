@@ -357,6 +357,27 @@ public func engine_debug_text(_ h: OpaquePointer, _ out: UnsafeMutablePointer<CC
     strlcpy(out, handle(h).engine.debugText(), Int(size))
 }
 
+@_cdecl("engine_last_fallback_info")
+public func engine_last_fallback_info(
+    _ h: OpaquePointer,
+    _ stopCodeOut: UnsafeMutablePointer<UInt64>?,
+    _ ripOut: UnsafeMutablePointer<UInt64>?,
+    _ subcodeOut: UnsafeMutablePointer<UInt64>?,
+    _ detailOut: UnsafeMutablePointer<UInt64>?,
+    _ reasonOut: UnsafeMutablePointer<CChar>?,
+    _ reasonSize: UInt
+) {
+    let eng = handle(h).engine
+    let a = eng.ctx.pointee.req_a
+    stopCodeOut?.pointee = a.0
+    ripOut?.pointee = a.1
+    subcodeOut?.pointee = a.2
+    detailOut?.pointee = a.3
+    if let reasonOut, reasonSize > 0 {
+        strlcpy(reasonOut, eng.fallbackReason(), Int(reasonSize))
+    }
+}
+
 @_cdecl("engine_get_state")
 public func engine_get_state(_ h: OpaquePointer, _ out: UnsafeMutablePointer<EngineX86State>) {
     out.pointee = handle(h).engine.state()

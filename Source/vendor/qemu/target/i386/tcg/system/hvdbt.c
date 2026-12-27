@@ -72,6 +72,7 @@ static struct {
     bool logged_kernel;
     bool logged_user;
     FILE *bootprof;
+    FILE *no_tcg_log;
     /* Shared pointers into VM-wide EngineCtx c0 for EL1 HPET main counter fast read. */
     uint32_t *hpet_seq, *hpet_enabled;
     int64_t *hpet_offset_ns;
@@ -146,6 +147,10 @@ typedef struct {
     uint64_t stat_tcg_insns_saved_est;
     bool transition_guard; /* temporary selector/interrupt state, checked at every TB */
     uint32_t pending_irq; /* vector + 1: acknowledged hardware IRQ handed back by EL1 on fallback */
+    bool pending_ud; /* LC_HVDBT_NO_TCG=ud: inject #UD in cpu_handle_interrupt instead of running TCG */
+    bool no_tcg_tripped; /* LC_HVDBT_NO_TCG tripped in hvdbt_want_engine; handled under BQL in hvdbt_run */
+    bool no_tcg_skip_dup_refused; /* suppress double-count when select_cflags re-calls want_engine on same miss */
+    char no_tcg_reason[96];
     /* Pages TCG wrote since DIRTY_MEMORY_CODE was last cleared for them. Only the vCPU thread touches this. */
     HvdbtWriteSpan written;
     bool protect_all;
@@ -2261,9 +2266,12 @@ static void hvdbt_log_tcg_stats(void)
     }
 }
 
+static void hvdbt_no_tcg_dump_summary(bool is_exit);
+
 static void hvdbt_write_tally_at_exit(void)
 {
     hvdbt_log_tcg_stats();
+    hvdbt_no_tcg_dump_summary(true);
     for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
         if (hv_cpus[i].engine) {
             engine_tally_write(hv_cpus[i].engine);
@@ -2296,6 +2304,427 @@ static void hvdbt_set_ops(EngineMachineOps *ops, CPUState *cs)
 static void *hvdbt_watchdog(void *arg);
 static void *hvdbt_bootprof_thread(void *arg);
 static void hvdbt_find_kernel(CPUState *cs);
+static void hvdbt_resolve_pe(CPUState *cs, uint64_t rip, char *out, size_t out_sz);
+static size_t hvdbt_read_guest_code(CPUState *cs, vaddr pc, uint8_t *out, size_t max_len);
+static void hvdbt_finish(CPUState *cs);
+
+/*
+ * LC_HVDBT_NO_TCG: strict no-TCG mode and slow-instruction fallback profiler.
+ * After the initial firmware/bootloader handoff into HVDBT:
+ *   off / 0              : disabled (default)
+ *   1 / strict / stop    : forbid ALL post-handoff TCG execution; dump diagnostics and freeze VM
+ *   abort                : forbid ALL post-handoff TCG execution; dump diagnostics and abort()
+ *   user / ring3         : forbid CPL=3 TCG execution; dump diagnostics and freeze VM
+ *   user-abort           : forbid CPL=3 TCG execution; dump diagnostics and abort()
+ *   ud / user-ud         : forbid CPL=3 TCG execution; dump diagnostics and inject #UD (EXCP06_ILLOP)
+ *   trace / log          : allow TCG execution, log deduplicated fallback/refused sites + ranked Top-20
+ *   trace-user / log-user: allow TCG execution, log/rank CPL=3 fallback/refused sites only
+ * Optional LC_HVDBT_NO_TCG_LOG=<path> tees all [hvdbt-no-tcg] output to a file.
+ */
+typedef enum {
+    HVDBT_NO_TCG_OFF = 0,
+    HVDBT_NO_TCG_STOP,
+    HVDBT_NO_TCG_ABORT,
+    HVDBT_NO_TCG_USER_STOP,
+    HVDBT_NO_TCG_USER_ABORT,
+    HVDBT_NO_TCG_USER_UD,
+    HVDBT_NO_TCG_TRACE,
+    HVDBT_NO_TCG_TRACE_USER,
+} HvdbtNoTcgMode;
+
+#define HVDBT_NO_TCG_TABLE_SIZE 512
+
+typedef struct {
+    uint64_t rip;
+    uint64_t cr3;
+    uint64_t count;
+    int64_t first_ns;
+    int64_t last_ns;
+    uint8_t cpl;
+    uint8_t is_refused;
+    char mode_str[12];
+    char mod[64];
+    char reason[96];
+    char hex[48];
+} HvdbtNoTcgEntry;
+
+static pthread_mutex_t hv_no_tcg_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool hv_no_tcg_halting;
+static bool hv_no_tcg_final_dumped;
+static HvdbtNoTcgEntry hv_no_tcg_tab[HVDBT_NO_TCG_TABLE_SIZE];
+static int hv_no_tcg_tab_n;
+static uint64_t hv_no_tcg_total_events;
+static uint64_t hv_no_tcg_overflow_events;
+static int64_t hv_no_tcg_last_summary_ns;
+
+static const char *hvdbt_no_tcg_mode_name(HvdbtNoTcgMode m)
+{
+    switch (m) {
+    case HVDBT_NO_TCG_OFF:        return "off";
+    case HVDBT_NO_TCG_STOP:       return "strict";
+    case HVDBT_NO_TCG_ABORT:      return "abort";
+    case HVDBT_NO_TCG_USER_STOP:  return "user";
+    case HVDBT_NO_TCG_USER_ABORT: return "user-abort";
+    case HVDBT_NO_TCG_USER_UD:    return "user-ud";
+    case HVDBT_NO_TCG_TRACE:      return "trace";
+    case HVDBT_NO_TCG_TRACE_USER: return "trace-user";
+    default:                      return "unknown";
+    }
+}
+
+static HvdbtNoTcgMode hvdbt_no_tcg_mode(void)
+{
+    static int cached = -1;
+    int v = qatomic_read(&cached);
+    if (likely(v >= 0)) {
+        return (HvdbtNoTcgMode)v;
+    }
+    const char *env = getenv("LC_HVDBT_NO_TCG");
+    HvdbtNoTcgMode m = HVDBT_NO_TCG_OFF;
+    if (env && env[0]) {
+        if (!strcmp(env, "0") || !strcasecmp(env, "off") || !strcasecmp(env, "false")) {
+            m = HVDBT_NO_TCG_OFF;
+        } else if (!strcmp(env, "1") || !strcasecmp(env, "strict") || !strcasecmp(env, "stop") || !strcasecmp(env, "true")) {
+            m = HVDBT_NO_TCG_STOP;
+        } else if (!strcasecmp(env, "abort") || !strcasecmp(env, "crash")) {
+            m = HVDBT_NO_TCG_ABORT;
+        } else if (!strcasecmp(env, "user") || !strcasecmp(env, "ring3") || !strcasecmp(env, "user-stop")) {
+            m = HVDBT_NO_TCG_USER_STOP;
+        } else if (!strcasecmp(env, "user-abort") || !strcasecmp(env, "ring3-abort")) {
+            m = HVDBT_NO_TCG_USER_ABORT;
+        } else if (!strcasecmp(env, "ud") || !strcasecmp(env, "user-ud") || !strcasecmp(env, "ring3-ud")) {
+            m = HVDBT_NO_TCG_USER_UD;
+        } else if (!strcasecmp(env, "trace") || !strcasecmp(env, "log")) {
+            m = HVDBT_NO_TCG_TRACE;
+        } else if (!strcasecmp(env, "trace-user") || !strcasecmp(env, "log-user") || !strcasecmp(env, "user-trace")) {
+            m = HVDBT_NO_TCG_TRACE_USER;
+        } else {
+            warn_report("hvdbt: unknown LC_HVDBT_NO_TCG='%s', defaulting to strict", env);
+            m = HVDBT_NO_TCG_STOP;
+        }
+    }
+    qatomic_set(&cached, (int)m);
+    return m;
+}
+
+static inline bool hvdbt_no_tcg_is_blocking(HvdbtNoTcgMode m)
+{
+    return m == HVDBT_NO_TCG_STOP || m == HVDBT_NO_TCG_ABORT ||
+           m == HVDBT_NO_TCG_USER_STOP || m == HVDBT_NO_TCG_USER_ABORT ||
+           m == HVDBT_NO_TCG_USER_UD;
+}
+
+static inline bool hvdbt_no_tcg_matches_cpl(HvdbtNoTcgMode m, int cpl)
+{
+    switch (m) {
+    case HVDBT_NO_TCG_OFF:
+        return false;
+    case HVDBT_NO_TCG_USER_STOP:
+    case HVDBT_NO_TCG_USER_ABORT:
+    case HVDBT_NO_TCG_USER_UD:
+    case HVDBT_NO_TCG_TRACE_USER:
+        return cpl == 3;
+    default:
+        return true;
+    }
+}
+
+static const char *hvdbt_guest_mode_str(uint32_t hflags)
+{
+    if (hflags & HF_CS64_MASK) {
+        return "long64";
+    }
+    if (hflags & HF_LMA_MASK) {
+        return (hflags & HF_CS32_MASK) ? "compat32" : "compat16";
+    }
+    return (hflags & HF_CS32_MASK) ? "legacy32" : "16bit";
+}
+
+static void hvdbt_no_tcg_write_locked(const char *msg)
+{
+    fputs(msg, stderr);
+    fflush(stderr);
+    if (hv.no_tcg_log) {
+        fputs(msg, hv.no_tcg_log);
+        fflush(hv.no_tcg_log);
+    }
+}
+
+static void hvdbt_no_tcg_dump_summary_locked(bool is_exit)
+{
+    if (hv_no_tcg_total_events == 0) {
+        if (is_exit && hvdbt_no_tcg_mode() != HVDBT_NO_TCG_OFF) {
+            hvdbt_no_tcg_write_locked("[hvdbt-no-tcg] summary: 0 post-handoff TCG events recorded.\n");
+        }
+        return;
+    }
+    int order[HVDBT_NO_TCG_TABLE_SIZE];
+    int n = hv_no_tcg_tab_n;
+    for (int i = 0; i < n; i++) {
+        order[i] = i;
+    }
+    int top = MIN(n, 20);
+    for (int i = 0; i < top; i++) {
+        int best = i;
+        for (int j = i + 1; j < n; j++) {
+            if (hv_no_tcg_tab[order[j]].count > hv_no_tcg_tab[order[best]].count) {
+                best = j;
+            }
+        }
+        if (best != i) {
+            int tmp = order[i];
+            order[i] = order[best];
+            order[best] = tmp;
+        }
+    }
+    char line[512];
+    snprintf(line, sizeof(line),
+             "\n[hvdbt-no-tcg] %s top-%d hot TCG sites (total=%" PRIu64 " unique=%d overflow=%" PRIu64 "):\n",
+             is_exit ? "FINAL" : "periodic", top,
+             hv_no_tcg_total_events, n, hv_no_tcg_overflow_events);
+    hvdbt_no_tcg_write_locked(line);
+    for (int i = 0; i < top; i++) {
+        const HvdbtNoTcgEntry *e = &hv_no_tcg_tab[order[i]];
+        double pct = 100.0 * (double)e->count / (double)hv_no_tcg_total_events;
+        snprintf(line, sizeof(line),
+                 "  #%02d %9" PRIu64 " (%5.1f%%) cpl=%u %-8s %-8s rip=0x%016" PRIx64 " cr3=0x%" PRIx64
+                 " [%s] bytes=[%s] reason=\"%s\"\n",
+                 i + 1, e->count, pct, e->cpl, e->mode_str,
+                 e->is_refused ? "refused" : "fallback",
+                 e->rip, e->cr3, e->mod, e->hex, e->reason);
+        hvdbt_no_tcg_write_locked(line);
+    }
+}
+
+static void hvdbt_no_tcg_dump_summary(bool is_exit)
+{
+    if (hvdbt_no_tcg_mode() == HVDBT_NO_TCG_OFF) {
+        return;
+    }
+    pthread_mutex_lock(&hv_no_tcg_lock);
+    if (!is_exit || !hv_no_tcg_final_dumped) {
+        hvdbt_no_tcg_dump_summary_locked(is_exit);
+        if (is_exit) {
+            hv_no_tcg_final_dumped = true;
+        }
+    }
+    if (is_exit && hv.no_tcg_log) {
+        fclose(hv.no_tcg_log);
+        hv.no_tcg_log = NULL;
+    }
+    pthread_mutex_unlock(&hv_no_tcg_lock);
+}
+
+static void hvdbt_no_tcg_record_and_log(CPUState *cs, const char *kind, const char *reason,
+                                        uint64_t stop_code, uint64_t subcode, uint64_t detail,
+                                        bool detailed)
+{
+    CPUX86State *env = cpu_env(cs);
+    bool lma = !!(env->hflags & HF_LMA_MASK);
+    bool cs64 = !!(env->hflags & HF_CS64_MASK);
+    uint64_t rip = lma ? (uint64_t)env->eip : (uint32_t)env->eip;
+    uint64_t code_va = cs64 ? (uint64_t)env->eip
+                            : (uint32_t)(env->segs[R_CS].base + (uint32_t)env->eip);
+    uint64_t cr3 = lma ? (uint64_t)env->cr[3] : (uint32_t)env->cr[3];
+    int cpl = (int)(env->hflags & HF_CPL_MASK);
+    bool compat = !cs64;
+    const char *mstr = hvdbt_guest_mode_str(env->hflags);
+    uint8_t is_refused = (!strcmp(kind, "refused")) ? 1 : 0;
+    const char *rtext = (reason && reason[0]) ? reason : "(none)";
+    int64_t now_ns = g_get_monotonic_time() * 1000LL;
+
+    /* Fast path for repeat trace hits: avoid RAM-page walking, probing, and PE scan
+     * on hot sites that are already recorded unless this is a detailed/milestone log. */
+    if (!detailed) {
+        pthread_mutex_lock(&hv_no_tcg_lock);
+        int found = -1;
+        for (int i = 0; i < hv_no_tcg_tab_n; i++) {
+            HvdbtNoTcgEntry *e = &hv_no_tcg_tab[i];
+            if (e->rip == rip && e->cr3 == cr3 && e->cpl == (uint8_t)cpl &&
+                e->is_refused == is_refused && !strcmp(e->reason, rtext)) {
+                found = i;
+                break;
+            }
+        }
+        if (found >= 0) {
+            hv_no_tcg_total_events++;
+            HvdbtNoTcgEntry *e = &hv_no_tcg_tab[found];
+            e->count++;
+            e->last_ns = now_ns;
+            uint64_t hit_count = e->count;
+            if (hit_count == 100 || hit_count == 1000 || hit_count == 10000 ||
+                (hit_count >= 100000 && hit_count % 100000 == 0)) {
+                char buf[1024];
+                snprintf(buf, sizeof(buf),
+                         "[hvdbt-no-tcg] mode=%s kind=%s hits=%" PRIu64 " vcpu=%d cpl=%d %s "
+                         "cs:rip=%04x:0x%016" PRIx64 " cr3=0x%" PRIx64 " [%s] "
+                         "reason=\"%s\" (stop=%" PRIu64 " sub=%" PRIu64 " detail=0x%" PRIx64 ") "
+                         "bytes=[%s]\n",
+                         hvdbt_no_tcg_mode_name(hvdbt_no_tcg_mode()), kind, hit_count,
+                         cs->cpu_index, cpl, mstr,
+                         env->segs[R_CS].selector, rip, cr3, e->mod,
+                         rtext, stop_code, subcode, detail, e->hex);
+                hvdbt_no_tcg_write_locked(buf);
+            }
+            if (hv_no_tcg_last_summary_ns == 0) {
+                hv_no_tcg_last_summary_ns = now_ns;
+            } else if (now_ns - hv_no_tcg_last_summary_ns >= 5LL * 1000 * 1000 * 1000) {
+                hv_no_tcg_last_summary_ns = now_ns;
+                hvdbt_no_tcg_dump_summary_locked(false);
+            }
+            pthread_mutex_unlock(&hv_no_tcg_lock);
+            return;
+        }
+        pthread_mutex_unlock(&hv_no_tcg_lock);
+    }
+
+    /* Side-effect-free RAM-only read (never call cpu_memory_rw_debug to avoid MMIO side effects). */
+    uint8_t code[64];
+    memset(code, 0, sizeof(code));
+    size_t got = hvdbt_read_guest_code(cs, code_va, code, sizeof(code));
+    char hex[48];
+    size_t hpos = 0;
+    size_t show = MIN(got, (size_t)16);
+    if (show == 0) {
+        snprintf(hex, sizeof(hex), "unmapped");
+    } else {
+        for (size_t i = 0; i < show && hpos + 4 < sizeof(hex); i++) {
+            hpos += (size_t)snprintf(hex + hpos, sizeof(hex) - hpos, "%s%02x", i ? " " : "", code[i]);
+        }
+    }
+
+    EngineFallbackProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    if (got > 0) {
+        engine_probe_fallback_lookahead(code_va, code, got, cpl, compat,
+                                        HVDBT_FALLBACK_LOOKAHEAD_INSNS, &probe);
+    }
+
+    char mod[64];
+    hvdbt_resolve_pe(cs, code_va, mod, sizeof(mod));
+
+    bool is_new = false;
+    uint64_t hit_count = 1;
+
+    pthread_mutex_lock(&hv_no_tcg_lock);
+    hv_no_tcg_total_events++;
+    int found = -1;
+    for (int i = 0; i < hv_no_tcg_tab_n; i++) {
+        HvdbtNoTcgEntry *e = &hv_no_tcg_tab[i];
+        if (e->rip == rip && e->cr3 == cr3 && e->cpl == (uint8_t)cpl &&
+            e->is_refused == is_refused && !strcmp(e->reason, rtext)) {
+            found = i;
+            break;
+        }
+    }
+    if (found >= 0) {
+        hv_no_tcg_tab[found].count++;
+        hv_no_tcg_tab[found].last_ns = now_ns;
+        hit_count = hv_no_tcg_tab[found].count;
+    } else if (hv_no_tcg_tab_n < HVDBT_NO_TCG_TABLE_SIZE) {
+        HvdbtNoTcgEntry *e = &hv_no_tcg_tab[hv_no_tcg_tab_n++];
+        e->rip = rip;
+        e->cr3 = cr3;
+        e->count = 1;
+        e->first_ns = now_ns;
+        e->last_ns = now_ns;
+        e->cpl = (uint8_t)cpl;
+        e->is_refused = is_refused;
+        snprintf(e->mode_str, sizeof(e->mode_str), "%s", mstr);
+        snprintf(e->mod, sizeof(e->mod), "%s", mod);
+        snprintf(e->reason, sizeof(e->reason), "%s", rtext);
+        snprintf(e->hex, sizeof(e->hex), "%s", hex);
+        is_new = true;
+    } else {
+        hv_no_tcg_overflow_events++;
+    }
+
+    if (detailed || is_new || (hit_count == 100 || hit_count == 1000 || hit_count == 10000 ||
+                               (hit_count >= 100000 && hit_count % 100000 == 0))) {
+        char buf[1024];
+        snprintf(buf, sizeof(buf),
+                 "[hvdbt-no-tcg] mode=%s kind=%s hits=%" PRIu64 " vcpu=%d cpl=%d %s "
+                 "cs:rip=%04x:0x%016" PRIx64 " cr3=0x%" PRIx64 " [%s] "
+                 "reason=\"%s\" (stop=%" PRIu64 " sub=%" PRIu64 " detail=0x%" PRIx64 ") "
+                 "bytes=[%s] probe(dec=%d len=%u sup=%d priv=%d la=%u unsup=%u loop=%d)\n",
+                 hvdbt_no_tcg_mode_name(hvdbt_no_tcg_mode()), kind, hit_count,
+                 cs->cpu_index, cpl, mstr,
+                 env->segs[R_CS].selector, rip, cr3, mod,
+                 rtext, stop_code, subcode, detail, hex,
+                 probe.current_decoded ? 1 : 0, probe.current_len,
+                 probe.current_supported ? 1 : 0, probe.current_is_priv_or_io ? 1 : 0,
+                 probe.lookahead_scanned, probe.lookahead_unsupported,
+                 probe.tight_loop_backedge ? 1 : 0);
+        hvdbt_no_tcg_write_locked(buf);
+    }
+
+    if (detailed) {
+        uint16_t fsw = (uint16_t)((env->fpus & ~0x3800u) | ((env->fpstt & 7u) << 11));
+        uint64_t rflags = (env->cc_op == CC_OP_EFLAGS || env->cc_op == CC_OP_DYNAMIC)
+            ? (uint64_t)env->eflags
+            : (uint64_t)cpu_compute_eflags(env);
+        char regs[768];
+        snprintf(regs, sizeof(regs),
+                 "[hvdbt-no-tcg]   RAX=%016" PRIx64 " RBX=%016" PRIx64 " RCX=%016" PRIx64 " RDX=%016" PRIx64 "\n"
+                 "[hvdbt-no-tcg]   RSI=%016" PRIx64 " RDI=%016" PRIx64 " RBP=%016" PRIx64 " RSP=%016" PRIx64 "\n"
+                 "[hvdbt-no-tcg]   R8 =%016" PRIx64 " R9 =%016" PRIx64 " R10=%016" PRIx64 " R11=%016" PRIx64 "\n"
+                 "[hvdbt-no-tcg]   RFLAGS=%016" PRIx64 " CR0=%016" PRIx64 " CR4=%016" PRIx64 " EFER=%016" PRIx64 "\n"
+                 "[hvdbt-no-tcg]   FCW=%04x FSW=%04x FPTOP=%u MXCSR=%08x\n",
+                 (uint64_t)env->regs[R_EAX], (uint64_t)env->regs[R_EBX],
+                 (uint64_t)env->regs[R_ECX], (uint64_t)env->regs[R_EDX],
+                 (uint64_t)env->regs[R_ESI], (uint64_t)env->regs[R_EDI],
+                 (uint64_t)env->regs[R_EBP], (uint64_t)env->regs[R_ESP],
+                 (uint64_t)env->regs[8], (uint64_t)env->regs[9],
+                 (uint64_t)env->regs[10], (uint64_t)env->regs[11],
+                 rflags, (uint64_t)env->cr[0],
+                 (uint64_t)env->cr[4], (uint64_t)env->efer,
+                 (unsigned)env->fpuc, (unsigned)fsw, (unsigned)(env->fpstt & 7u),
+                 (unsigned)env->mxcsr);
+        hvdbt_no_tcg_write_locked(regs);
+    } else if (hv_no_tcg_last_summary_ns == 0) {
+        hv_no_tcg_last_summary_ns = now_ns;
+    } else if (now_ns - hv_no_tcg_last_summary_ns >= 5LL * 1000 * 1000 * 1000) {
+        hv_no_tcg_last_summary_ns = now_ns;
+        hvdbt_no_tcg_dump_summary_locked(false);
+    }
+    pthread_mutex_unlock(&hv_no_tcg_lock);
+}
+
+/* Must be called with BQL held (from hvdbt_run). */
+static void hvdbt_no_tcg_handle_block(CPUState *cs, HvdbtNoTcgMode mode,
+                                      const char *kind, const char *reason,
+                                      uint64_t stop_code, uint64_t subcode, uint64_t detail)
+{
+    HvCpu *cpu = HV(cs);
+    hvdbt_no_tcg_record_and_log(cs, kind, reason, stop_code, subcode, detail, true);
+    switch (mode) {
+    case HVDBT_NO_TCG_STOP:
+    case HVDBT_NO_TCG_USER_STOP:
+        /* Latch hv_no_tcg_halting instead of setting hv.dead so peer vCPUs cannot
+         * slip into TCG while vm_stop() pauses the VM, and system_reset can recover. */
+        qatomic_set(&hv_no_tcg_halting, true);
+        qatomic_set(&cs->hvdbt_active, false);
+        hvdbt_flush_stale_tlb(cs);
+        error_report("hvdbt: LC_HVDBT_NO_TCG=%s blocked TCG execution (%s: %s); freezing VM",
+                     hvdbt_no_tcg_mode_name(mode), kind, reason ? reason : "unknown");
+        cpu_dump_state(cs, stderr, CPU_DUMP_CODE | CPU_DUMP_CCOP);
+        hvdbt_no_tcg_dump_summary(true);
+        vm_stop(RUN_STATE_INTERNAL_ERROR);
+        break;
+    case HVDBT_NO_TCG_ABORT:
+    case HVDBT_NO_TCG_USER_ABORT:
+        hvdbt_no_tcg_dump_summary(true);
+        error_report("hvdbt: LC_HVDBT_NO_TCG=%s blocked TCG execution (%s: %s); aborting",
+                     hvdbt_no_tcg_mode_name(mode), kind, reason ? reason : "unknown");
+        abort();
+    case HVDBT_NO_TCG_USER_UD:
+        cpu->pending_ud = true;
+        cpu->transition_guard = true;
+        break;
+    default:
+        break;
+    }
+}
 
 static bool hvdbt_check_vga_bar(Int128 start, Int128 len, const MemoryRegion *mr, hwaddr offset, void *opaque)
 {
@@ -2357,6 +2786,10 @@ static void hvdbt_reset(void *opaque)
         hv_cpus[i].transition_guard = false;
         hv_cpus[i].tlb_stale = false;
         hv_cpus[i].pending_irq = 0;
+        hv_cpus[i].pending_ud = false;
+        hv_cpus[i].no_tcg_tripped = false;
+        hv_cpus[i].no_tcg_skip_dup_refused = false;
+        hv_cpus[i].no_tcg_reason[0] = 0;
         memset(&hv_cpus[i].last_hv, 0, sizeof(hv_cpus[i].last_hv));
         hv_cpus[i].hlt_sleeping = false;
         hv_cpus[i].hlt_woken = false;
@@ -2385,6 +2818,7 @@ static void hvdbt_reset(void *opaque)
             }
         }
     }
+    qatomic_set(&hv_no_tcg_halting, false);
 }
 
 static bool hvdbt_create(CPUState *cs)
@@ -2457,8 +2891,22 @@ static bool hvdbt_create(CPUState *cs)
     if (tally) {
         engine_tally_start(engine, tally);
     }
-    if (tally || hvdbt_tcg_stats_enabled()) {
+    if (tally || hvdbt_tcg_stats_enabled() || hvdbt_no_tcg_mode() != HVDBT_NO_TCG_OFF) {
         atexit(hvdbt_write_tally_at_exit);
+    }
+    if (hvdbt_no_tcg_mode() != HVDBT_NO_TCG_OFF) {
+        const char *log_path = getenv("LC_HVDBT_NO_TCG_LOG");
+        if (log_path && log_path[0] && !hv.no_tcg_log) {
+            hv.no_tcg_log = fopen(log_path, "w");
+            if (!hv.no_tcg_log) {
+                warn_report("hvdbt: failed to open LC_HVDBT_NO_TCG_LOG='%s': %s",
+                            log_path, strerror(errno));
+            }
+        }
+        info_report("hvdbt: LC_HVDBT_NO_TCG=%s active%s%s",
+                    hvdbt_no_tcg_mode_name(hvdbt_no_tcg_mode()),
+                    hv.no_tcg_log ? " log=" : "",
+                    hv.no_tcg_log ? log_path : "");
     }
     hvdbt_find_kernel(cs);
     if (getenv("LC_HVDBT_KERNEL")) {
@@ -2557,6 +3005,14 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
     HvCpu *cpu = HV(cs);
     bool ok;
 
+    if (cpu->pending_ud) {
+        /* Wait for hvdbt_deliver_pending_irq() to inject #UD inside cpu_handle_interrupt(). */
+        return false;
+    }
+    if (unlikely(qatomic_read(&hv_no_tcg_halting))) {
+        /* Peer vCPU froze the VM under LC_HVDBT_NO_TCG; bounce to hvdbt_run() without executing TCG. */
+        return true;
+    }
     if (hv.dead) {
         return false;
     }
@@ -2631,6 +3087,25 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
         snprintf(why, sizeof why, "refused: debugger attached");
     }
     ok = !why[0];
+    bool skip_dup_refused = cpu->no_tcg_skip_dup_refused;
+    cpu->no_tcg_skip_dup_refused = false;
+    if (!ok && cpu->engine && !cpu->until_kernel) {
+        HvdbtNoTcgMode ntm = hvdbt_no_tcg_mode();
+        int cpl = (int)(flags & HF_CPL_MASK);
+        if (hvdbt_no_tcg_matches_cpl(ntm, cpl)) {
+            if (hvdbt_no_tcg_is_blocking(ntm)) {
+                /* Do NOT acquire BQL or call vm_stop() inside tcg_cpu_exec().
+                 * Bounce straight to hvdbt_run() (0 TCG instructions executed)
+                 * where BQL is held and cpu_exec_end() has run. */
+                cpu->no_tcg_tripped = true;
+                snprintf(cpu->no_tcg_reason, sizeof(cpu->no_tcg_reason), "%s", why);
+                return true;
+            }
+            if (!skip_dup_refused) {
+                hvdbt_no_tcg_record_and_log(cs, "refused", why, 0, 0, 0, false);
+            }
+        }
+    }
     if (!ok) {
         /* i386 XNU's copyin/out and user-space selector changes can both
          * leave the engine's flat segment model. TCG must implement those
@@ -2640,6 +3115,9 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
          * Keep this ownership through the temporary state, then return to
          * the engine without a global TB flush/exclusive stop on every copy. */
         if (cpu->engine && guarded_transition) {
+            if (!cpu->transition_guard) {
+                cpu->no_tcg_skip_dup_refused = true;
+            }
             cpu->transition_guard = true;
         }
         if (!cpu->transition_guard) {
@@ -2751,6 +3229,30 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
         return cflags;
     }
     HvCpu *cpu = HV(cs);
+    if (unlikely(qatomic_read(&hv_no_tcg_halting))) {
+        cpu->fallback_left = 0;
+        *handoff = true;
+        return cflags;
+    }
+    HvdbtNoTcgMode ntm = hvdbt_no_tcg_mode();
+    if (unlikely(hvdbt_no_tcg_is_blocking(ntm) && cpu->engine &&
+                 !cpu->until_kernel && !cpu->pending_ud)) {
+        int cur_cpl = (int)(flags & HF_CPL_MASK);
+        if (hvdbt_no_tcg_matches_cpl(ntm, cur_cpl)) {
+            /* Enforce blocking no-TCG before ANY cached TB, exact cflags, or
+             * legacy fallback quota can execute a TCG instruction. */
+            cpu->fallback_left = 0;
+            cpu->fallback_quantum = false;
+            if (hvdbt_want_engine(cs, pc, flags)) {
+                *handoff = true;
+                return cflags;
+            }
+        } else {
+            /* Running in an allowed ring (e.g. CPL=0 under user mode):
+             * disable TB chaining so ring transitions re-enter select_cflags. */
+            cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR;
+        }
+    }
     if (!cpu->fallback_quantum && !cpu->transition_guard) {
         hvdbt_prepare_tcg(cs);
         return cflags;
@@ -3056,6 +3558,18 @@ static void hvdbt_run(CPUState *cs)
         hv.dead = true;
         return;
     }
+    if (unlikely(cpu->no_tcg_tripped)) {
+        char tripped_reason[sizeof(cpu->no_tcg_reason)];
+        snprintf(tripped_reason, sizeof(tripped_reason), "%s", cpu->no_tcg_reason);
+        cpu->no_tcg_tripped = false;
+        cpu->no_tcg_reason[0] = 0;
+        hvdbt_no_tcg_handle_block(cs, hvdbt_no_tcg_mode(), "refused", tripped_reason, 0, 0, 0);
+        return;
+    }
+    if (unlikely(qatomic_read(&hv_no_tcg_halting))) {
+        qatomic_set(&cs->hvdbt_active, false);
+        return;
+    }
     APICCommonState *apic = X86_CPU(cs)->apic_state;
     if (apic && !apic->hvdbt_tpr) {
         engine_apic_shared_ptrs(cpu->engine, &apic->hvdbt_tpr, &apic->hvdbt_irr_prio);
@@ -3124,6 +3638,19 @@ static void hvdbt_run(CPUState *cs)
             break;
         }
         if (!hvdbt_try_vmport_hb_bulk(cs)) {
+            HvdbtNoTcgMode ntm = hvdbt_no_tcg_mode();
+            int cpl = (int)(cpu_env(cs)->hflags & HF_CPL_MASK);
+            if (hvdbt_no_tcg_matches_cpl(ntm, cpl)) {
+                uint64_t sc = 0, fb_rip = 0, sub = 0, det = 0;
+                char reason[128] = { 0 };
+                engine_last_fallback_info(cpu->engine, &sc, &fb_rip, &sub, &det,
+                                          reason, sizeof(reason));
+                if (hvdbt_no_tcg_is_blocking(ntm)) {
+                    hvdbt_no_tcg_handle_block(cs, ntm, "fallback", reason, sc, sub, det);
+                    break;
+                }
+                hvdbt_no_tcg_record_and_log(cs, "fallback", reason, sc, sub, det, false);
+            }
             hvdbt_prepare_step(cs);
         }
         break;
@@ -3341,15 +3868,22 @@ static void hvdbt_dump_kernel(CPUState *cs, const char *path)
 
 static void hvdbt_resolve_pe(CPUState *cs, uint64_t rip, char *out, size_t out_sz)
 {
-    static struct { uint64_t base, end; char name[40]; } cache[64];
+    static pthread_mutex_t pe_lock = PTHREAD_MUTEX_INITIALIZER;
+    static struct { uint64_t base, end, cr3; char name[40]; } cache[64];
     static int cache_n;
+    CPUX86State *env = cpu_env(cs);
+    bool lma = !!(env->hflags & HF_LMA_MASK);
+    uint64_t cr3_key = (lma && (int64_t)rip < 0) ? 0 : (lma ? (uint64_t)env->cr[3] : (uint32_t)env->cr[3]);
 
+    pthread_mutex_lock(&pe_lock);
     for (int i = 0; i < cache_n; i++) {
-        if (rip >= cache[i].base && rip < cache[i].end) {
+        if (cache[i].cr3 == cr3_key && rip >= cache[i].base && rip < cache[i].end) {
             snprintf(out, out_sz, "%s+0x%" PRIx64, cache[i].name, rip - cache[i].base);
+            pthread_mutex_unlock(&pe_lock);
             return;
         }
     }
+    pthread_mutex_unlock(&pe_lock);
     uint64_t start = rip & ~0xfffULL;
     uint64_t limit = start > (32ULL << 20) ? start - (32ULL << 20) : 0;
     for (uint64_t at = start; at > limit; at -= 4096) {
@@ -3387,12 +3921,15 @@ static void hvdbt_resolve_pe(CPUState *cs, uint64_t rip, char *out, size_t out_s
                     }
                 }
             }
+            pthread_mutex_lock(&pe_lock);
             if (cache_n < 64) {
                 cache[cache_n].base = at;
                 cache[cache_n].end = at + img_size;
+                cache[cache_n].cr3 = cr3_key;
                 snprintf(cache[cache_n].name, sizeof cache[cache_n].name, "%s", name);
                 cache_n++;
             }
+            pthread_mutex_unlock(&pe_lock);
             snprintf(out, out_sz, "%s+0x%" PRIx64, name, rip - at);
             return;
         }
@@ -3483,6 +4020,13 @@ static bool hvdbt_deliver_pending_irq(CPUState *cs)
         return false;
     }
     HvCpu *cpu = HV(cs);
+    if (unlikely(cpu->pending_ud)) {
+        CPUX86State *env = cpu_env(cs);
+        cpu->pending_ud = false;
+        env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+        hvdbt_flush_stale_tlb(cs);
+        raise_exception(env, EXCP06_ILLOP);
+    }
     if (likely(!cpu->pending_irq)) {
         return false;
     }

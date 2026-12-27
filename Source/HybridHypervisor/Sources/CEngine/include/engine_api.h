@@ -228,6 +228,14 @@ void engine_tally_sample(EngineHandle *engine, uint64_t rip, uint32_t cpl, uint6
 uint64_t engine_progress(EngineHandle *engine);
 // Any thread, for a stall report: whether the vCPU is in hv_vcpu_run, the last host call, the monitor's interrupt state and its last-saved registers.
 void engine_debug_text(EngineHandle *engine, char *out, unsigned long size);
+// Returns the last fallback/stop reason recorded in EngineCtx (req_a.0..3 + human-readable text).
+void engine_last_fallback_info(EngineHandle *engine,
+                               uint64_t *stop_code_out,
+                               uint64_t *rip_out,
+                               uint64_t *subcode_out,
+                               uint64_t *detail_out,
+                               char *reason_out,
+                               unsigned long reason_size);
 
 // Static lookahead probe at a TCG fallback site (thread-safe, zero translator state mutation).
 // Scans the faulting instruction at `rip` plus up to `max_lookahead` subsequent instructions

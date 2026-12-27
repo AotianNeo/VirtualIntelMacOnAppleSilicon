@@ -545,6 +545,8 @@ static inline EF ef_zero(u32 sign) { return (EF){0, 0, sign}; }
 static inline EF ef_one(u32 sign) { return (EF){(u128)1 << 127, 0, sign}; }
 static inline EF ef_pi(u32 sign) { return (EF){ef_u128(0xC90FDAA22168C234ULL, 0xC4C6628B80DC1CD1ULL), 1, sign}; }
 static inline EF ef_log2e(void) { return (EF){ef_u128(0xB8AA3B295C17F0BBULL, 0xBE87FED0691D3E89ULL), 0, 0}; }
+static inline EF ef_ln2(void) { return (EF){ef_u128(0xB17217F7D1CF79ABULL, 0xC9E3B39803F2F6AFULL), -1, 0}; }
+static inline EF ef_inv_pi2(void) { return (EF){ef_u128(0xA2F9836E4E441529ULL, 0xFC2757D1F534DDC1ULL), -1, 0}; }
 
 static EF ef_norm(u32 sign, i32 exp, u128 m) {
     if (!m)
@@ -702,6 +704,144 @@ static EF ef_log2_from_u(EF u) {
     }
     sum.exp += 1;
     return ef_mul(sum, ef_log2e());
+}
+
+static EF ef_expm1_small(EF v) {
+    if (!v.m)
+        return ef_zero(v.sign);
+    EF sum = v, term = v;
+    for (u32 k = 2; k <= 28; k++) {
+        term = ef_div_u32(ef_mul(term, v), k);
+        if (!term.m || sum.exp - term.exp > 122)
+            break;
+        sum = ef_add(sum, term);
+    }
+    return sum;
+}
+
+static EF ef_exp2m1_unit(EF x) {
+    if (!x.m)
+        return ef_zero(x.sign);
+    EF u = ef_mul(x, ef_ln2());
+    u.exp -= 4;
+    EF r = ef_expm1_small(u);
+    for (int i = 0; i < 4; i++) {
+        EF r2 = r;
+        r2.exp += 1;
+        r = ef_add(r2, ef_mul(r, r));
+    }
+    return r;
+}
+
+static F f_2xm1(F a) {
+    if (f_unsupported(a))
+        return f_invalid();
+    if (f_isnan(a))
+        return quiet(a);
+    note_denormal(a);
+    if (f_iszero(a))
+        return a;
+    if (f_isinf(a))
+        return f_sign(a) ? f_make(1, BIAS, BIT63) : a;
+    if (f_exp(a) == BIAS && a.m == BIT63)
+        return f_sign(a) ? f_make(1, BIAS - 1, BIT63) : f_make(0, BIAS, BIT63);
+    if (f_exp(a) < BIAS)
+        return ef_to_f(ef_exp2m1_unit(ef_from_f(a)), true);
+    // Out-of-SDM range |a| > 1: evaluate 2^a - 1 cleanly without TCG fallback.
+    if (f_sign(a) && f_exp(a) >= BIAS + 7)
+        return ef_to_f(ef_one(1), true);
+    if (!f_sign(a) && f_exp(a) >= BIAS + 14)
+        return round_pack(0, BIAS + 16384, BIT63, 1, 64);
+    EF ax = ef_from_f(a);
+    EF half = {(u128)1 << 127, -1, ax.sign};
+    EF qh = ef_add(ax, half);
+    i64 k = 0;
+    if (qh.exp >= 0 && qh.exp < 63) {
+        u64 mag = (u64)(qh.m >> (127 - qh.exp));
+        k = qh.sign ? -(i64)mag : (i64)mag;
+    }
+    EF f = ef_add(ax, ef_from_i64(-k));
+    EF r = ef_exp2m1_unit(f);
+    EF p = ef_add(ef_one(0), r);
+    p.exp += (i32)k;
+    return ef_to_f(ef_add(p, ef_one(1)), true);
+}
+
+// Range-reduce finite |a| < 2^63 modulo pi/2 using 192-bit pi/2, returning r in [-pi/4, pi/4]
+// and quadrant q = k & 3. Returns false if |a| >= 2^63 (caller sets FSW.C2).
+static bool ef_trig_eval(F a, EF *sin_out, EF *cos_out) {
+    if (f_exp(a) >= BIAS + 63)
+        return false;
+    u32 orig_sign = f_sign(a);
+    EF abs_a = ef_from_f(a);
+    abs_a.sign = 0;
+    u32 q = 0;
+    EF r;
+    if (f_exp(a) < BIAS - 1 || (f_exp(a) == BIAS - 1 && a.m < 0xC90FDAA22168C235ULL)) {
+        r = abs_a;
+    } else {
+        EF qf = ef_mul(abs_a, ef_inv_pi2());
+        EF half = {(u128)1 << 127, -1, 0};
+        EF qh = ef_add(qf, half);
+        u64 k = (qh.exp < 0) ? 0ULL : (u64)(qh.m >> (127 - qh.exp));
+        q = (u32)(k & 3u);
+        // 192-bit pi/2: p0*2^-63 + p1*2^-127 + p2*2^-191 (err < 3e-60)
+        static const u64 P0 = 0xC90FDAA22168C234ULL;
+        static const u64 P1 = 0xC4C6628B80DC1CD1ULL;
+        static const u64 P2 = 0x29024E088A67CC74ULL;
+        EF t0 = ef_norm(1, 64, (u128)k * P0);
+        EF t1 = ef_norm(1, 0, (u128)k * P1);
+        EF t2 = ef_norm(1, -64, (u128)k * P2);
+        r = ef_add(ef_add(ef_add(abs_a, t0), t1), t2);
+    }
+    EF t = r;
+    t.exp -= 2; // |t| <= pi/16 < 0.1964
+    EF t2 = ef_mul(t, t);
+    EF s = t, sterm = t;
+    for (u32 k = 2; k <= 26; k += 2) {
+        sterm = ef_div_u32(ef_mul(sterm, t2), k * (k + 1));
+        sterm.sign ^= 1;
+        if (!sterm.m || s.exp - sterm.exp > 122)
+            break;
+        s = ef_add(s, sterm);
+    }
+    EF c = ef_one(0), cterm = ef_one(0);
+    for (u32 k = 1; k <= 25; k += 2) {
+        cterm = ef_div_u32(ef_mul(cterm, t2), k * (k + 1));
+        cterm.sign ^= 1;
+        if (!cterm.m || c.exp - cterm.exp > 122)
+            break;
+        c = ef_add(c, cterm);
+    }
+    for (int i = 0; i < 2; i++) {
+        EF ns = ef_mul(s, c);
+        ns.exp += 1;
+        EF s2 = ef_mul(s, s);
+        s2.exp += 1;
+        s2.sign = 1;
+        EF nc = ef_add(ef_one(0), s2);
+        s = ns;
+        c = nc;
+    }
+    EF sv, cv;
+    switch (q) {
+        case 0: sv = s; cv = c; break;
+        case 1: sv = c; cv = s; cv.sign ^= 1; break;
+        case 2: sv = s; sv.sign ^= 1; cv = c; cv.sign ^= 1; break;
+        default: sv = c; sv.sign ^= 1; cv = s; break;
+    }
+    if (orig_sign)
+        sv.sign ^= 1;
+    // For nonzero finite a, |cos(a)| < 1 and |sin(a)| < 1 (no rational multiple of pi/2).
+    // If 128-bit evaluation rounded to exact ±1.0, nudge down by 1 ULP (1 - 2^-128) so
+    // ef_to_f(..., inexact=true) under round-up never rounds above 1.0 (e.g. FCOS(2^-100)).
+    if (cv.exp == 0 && cv.m == ((u128)1 << 127))
+        cv = (EF){~(u128)0, -1, cv.sign};
+    if (sv.exp == 0 && sv.m == ((u128)1 << 127))
+        sv = (EF){~(u128)0, -1, sv.sign};
+    *sin_out = sv;
+    *cos_out = cv;
+    return true;
 }
 
 static F f_yl2x(F y, F x) {
@@ -1640,8 +1780,92 @@ static void x87_op(void) {
                     else if (adjust == 1 && (rc == 1 || rc == 3))
                         k.m--;
                     st_push(s, k);
-                } else if (m == 0xF0 || m == 0xF2 || m == 0xFB || m == 0xFE || m == 0xFF) { // f2xm1/fptan/fsincos/fsin/fcos slow-path
-                    fp_cannot(rip, op, FB_X87, 16);
+                } else if (m == 0xF0) { // f2xm1
+                    if (e0) {
+                        underflow();
+                        if (c->fcw & FE_I)
+                            st_set(s, 0, f_indef());
+                    } else if (f_isdenorm(a) && !(c->fcw & FE_D)) {
+                        xfl |= FE_D;
+                    } else {
+                        F r = f_2xm1(a);
+                        if (!(xfl & FE_I) || (c->fcw & FE_I))
+                            st_set(s, 0, r);
+                    }
+                } else if (m == 0xFE || m == 0xFF) { // fsin, fcos
+                    st.fsw &= ~FC2;
+                    if (e0) {
+                        underflow();
+                        if (c->fcw & FE_I)
+                            st_set(s, 0, f_indef());
+                    } else if (f_unsupported(a) || f_isinf(a)) {
+                        F inv = f_invalid();
+                        if (c->fcw & FE_I)
+                            st_set(s, 0, inv);
+                    } else if (f_isnan(a)) {
+                        F qn = quiet(a);
+                        if (!(xfl & FE_I) || (c->fcw & FE_I))
+                            st_set(s, 0, qn);
+                    } else if (f_iszero(a)) {
+                        st_set(s, 0, m == 0xFE ? a : f_make(0, BIAS, BIT63));
+                    } else if (f_isdenorm(a) && !(c->fcw & FE_D)) {
+                        xfl |= FE_D;
+                    } else {
+                        note_denormal(a);
+                        EF sv, cv;
+                        if (!ef_trig_eval(a, &sv, &cv)) {
+                            st.fsw |= FC2;
+                            c1_kept = true;
+                        } else {
+                            st_set(s, 0, ef_to_f(m == 0xFE ? sv : cv, true));
+                        }
+                    }
+                } else if (m == 0xFB || m == 0xF2) { // fsincos, fptan
+                    st.fsw &= ~FC2;
+                    if (e0) {
+                        underflow();
+                        if (c->fcw & FE_I) {
+                            st_set(s, 0, f_indef());
+                            st_push(s, f_indef());
+                        }
+                    } else if (st_full(s)) {
+                        xfl |= FE_I | FE_SF | FC1;
+                        note_denormal(a);
+                        if (c->fcw & FE_I) {
+                            st_set(s, 0, f_indef());
+                            st_push(s, f_indef());
+                        }
+                    } else if (f_unsupported(a) || f_isinf(a)) {
+                        F inv = f_invalid();
+                        if (c->fcw & FE_I) {
+                            st_set(s, 0, inv);
+                            st_push(s, m == 0xFB ? inv : f_indef());
+                        }
+                    } else if (f_isnan(a)) {
+                        F qn = quiet(a);
+                        if (!(xfl & FE_I) || (c->fcw & FE_I)) {
+                            st_set(s, 0, qn);
+                            st_push(s, qn);
+                        }
+                    } else if (f_iszero(a)) {
+                        st_set(s, 0, a);
+                        st_push(s, f_make(0, BIAS, BIT63));
+                    } else if (f_isdenorm(a) && !(c->fcw & FE_D)) {
+                        xfl |= FE_D;
+                    } else {
+                        note_denormal(a);
+                        EF sv, cv;
+                        if (!ef_trig_eval(a, &sv, &cv)) {
+                            st.fsw |= FC2;
+                            c1_kept = true;
+                        } else if (m == 0xFB) {
+                            st_set(s, 0, ef_to_f(sv, true));
+                            st_push(s, ef_to_f(cv, true));
+                        } else {
+                            st_set(s, 0, ef_to_f(ef_div(sv, cv), true));
+                            st_push(s, f_make(0, BIAS, BIT63));
+                        }
+                    }
                 } else if (m == 0xF1 || m == 0xF3 || m == 0xF9) { // fyl2x, fpatan, fyl2xp1
                     if (e0 || st_empty(s, 1)) {
                         underflow();

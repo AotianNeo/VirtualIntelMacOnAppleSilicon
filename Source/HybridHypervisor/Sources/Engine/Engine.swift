@@ -1298,7 +1298,7 @@ public final class Engine {
         return nil
     }
 
-    private func fallbackReason() -> String {
+    internal func fallbackReason() -> String {
         let a = ctx.pointee.req_a
         switch Int(a.0) {
         case Int(STOP_UNTRANSLATED):

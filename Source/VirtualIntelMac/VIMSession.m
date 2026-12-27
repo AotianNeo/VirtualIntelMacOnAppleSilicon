@@ -2788,6 +2788,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // backend. Keep optional experimental modes and diagnostic polling off.
     for(NSString *key in environment.allKeys)
         if(([key hasPrefix:@"LC_HVDBT"]&&![key isEqual:@"LC_HVDBT_VM3D_VSYNC_FIX"]&&
+            ![key isEqual:@"LC_HVDBT_NO_TCG"]&&![key isEqual:@"LC_HVDBT_NO_TCG_LOG"]&&
             !(isVMwareSVGA&&[key isEqual:@"LC_HVDBT_VM3D_HWVSYNC"]))||[key hasPrefix:@"ENGINE_"]||
            [key isEqual:@"VIM_HYBRID_WATCHDOG"]||[key isEqual:@"VAG_X87_MODE"])[environment removeObjectForKey:key];
     BOOL referenceTCG=NO;
@@ -2797,6 +2798,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
         environment[@"VAG_X87_MODE"]=VIMX87Mode(config);
         environment[@"LC_HVDBT_DSE_COMPAT"]=VIMDriverSignatureCompatEnvValue(self.launchedDriverSignatureCompat?:@"whitelist");
+        if (!environment[@"LC_HVDBT_NO_TCG"] && [config[@"HVDBTNoTCG"] isKindOfClass:NSString.class] && [config[@"HVDBTNoTCG"] length])
+            environment[@"LC_HVDBT_NO_TCG"] = config[@"HVDBTNoTCG"];
+        if (!environment[@"LC_HVDBT_NO_TCG_LOG"] && [config[@"HVDBTNoTCGLog"] isKindOfClass:NSString.class] && [config[@"HVDBTNoTCGLog"] length])
+            environment[@"LC_HVDBT_NO_TCG_LOG"] = config[@"HVDBTNoTCGLog"];
         if ([self.machine.guest isEqual:@"winxp"])
             environment[@"LC_HVDBT_XP_SMP"] = @"1";
         environment[@"LC_HVDBT_AOT_CACHE"]=[self.machine.URL.path stringByAppendingPathComponent:
